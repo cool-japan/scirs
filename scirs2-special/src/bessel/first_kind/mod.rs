@@ -14,23 +14,15 @@
 //! - jn(n, x): First kind, integer order n
 //! - jv(v, x): First kind, arbitrary order v (non-integer allowed)
 
-use crate::constants;
-use crate::gamma::gamma;
+use crate::bessel::kernel;
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::Debug;
 
-/// Helper to convert f64 constants to generic Float type with better error messages
-#[inline(always)]
-fn const_f64<F: Float + FromPrimitive>(value: f64) -> F {
-    F::from(value).expect("Failed to convert constant to target float type - this indicates an incompatible numeric type")
-}
-
-/// Bessel function of the first kind of order 0 with enhanced numerical stability.
+/// Bessel function of the first kind of order 0.
 ///
-/// This implementation provides improved handling of:
-/// - Very large arguments (x > 25.0)
-/// - Near-zero arguments
-/// - Consistent precision throughout the domain
+/// Evaluated in double precision (rational approximations on `[0, 2]`, the
+/// asymptotic `P`/`Q` forms beyond) and accurate to a few ulp of the envelope
+/// `sqrt(2/(πx))` over the whole real line, including very large arguments.
 ///
 /// # Arguments
 ///
@@ -48,93 +40,17 @@ fn const_f64<F: Float + FromPrimitive>(value: f64) -> F {
 /// // J₀(0) = 1
 /// assert!((j0(0.0f64) - 1.0).abs() < 1e-10);
 ///
-/// // Test large argument
-/// let j0_large = j0(100.0f64);
-/// assert!(j0_large.abs() < 0.1); // Should be a small oscillating value
+/// // Large arguments keep full precision
+/// assert!((j0(100.0f64) - 0.019985850304223122).abs() < 1e-15);
 /// ```
-#[allow(dead_code)]
 pub fn j0<F: Float + FromPrimitive + Debug>(x: F) -> F {
-    // Special cases
-    if x == F::zero() {
-        return F::one();
-    }
-
-    let abs_x = x.abs();
-
-    // For large arguments, use the enhanced asymptotic expansion
-    // The asymptotic expansion is most accurate for x > 25
-    if abs_x > const_f64::<F>(25.0) {
-        return enhanced_asymptotic_j0(x);
-    }
-
-    // For all |x| <= 25, use the Taylor series:
-    //   J_0(x) = sum_{k=0}^inf (-1)^k * (x/2)^{2k} / (k!)^2
-    //
-    // Using term recurrence: term_{k} = -term_{k-1} * (x/2)^2 / k^2
-    let half_x = abs_x / const_f64::<F>(2.0);
-    let half_x_sq = half_x * half_x;
-
-    let mut sum = F::one();
-    let mut term = F::one();
-
-    // For |x| <= 25, z = (x/2)^2 <= 156.25, series converges within 80 terms
-    for k in 1..80 {
-        let k_f = const_f64::<F>(k as f64);
-        term = term * (-half_x_sq) / (k_f * k_f);
-        let new_sum = sum + term;
-        // Convergence check: term is smaller than sum * epsilon
-        if (new_sum - sum).abs() < const_f64::<F>(1e-15) * sum.abs().max(const_f64::<F>(1e-300)) {
-            return new_sum;
-        }
-        sum = new_sum;
-    }
-    sum
+    kernel::from_f64(kernel::j0(kernel::to_f64(x)))
 }
 
-/// Enhanced asymptotic approximation for J0 with very large arguments.
-/// Provides better accuracy compared to the standard formula.
-#[allow(dead_code)]
-fn enhanced_asymptotic_j0<F: Float + FromPrimitive>(x: F) -> F {
-    let abs_x = x.abs();
-    let theta = abs_x - const_f64::<F>(constants::f64::PI_4);
-
-    // Compute amplitude factor with higher precision
-    let one_over_sqrt_pi_x = const_f64::<F>(constants::f64::ONE_OVER_SQRT_PI) / abs_x.sqrt();
-
-    // Use more terms of the asymptotic series for better accuracy
-    let mut p = F::one();
-    let mut q = const_f64::<F>(-0.125) / abs_x;
-
-    if abs_x > const_f64::<F>(100.0) {
-        // For extremely large x, just use the leading term
-        return one_over_sqrt_pi_x * p * theta.cos() * const_f64::<F>(constants::f64::SQRT_2);
-    }
-
-    // Add correction terms for better accuracy
-    let z = const_f64::<F>(8.0) * abs_x;
-    let z2 = z * z; // Used in calculating asymptotic approximation terms
-
-    // Calculate more terms in the asymptotic series
-    // P polynomial for the asymptotic form
-    p = p - const_f64::<F>(9.0) / z2 + const_f64::<F>(225.0) / (z2 * z2)
-        - const_f64::<F>(11025.0) / (z2 * z2 * z2);
-
-    // Q polynomial for the asymptotic form
-    q = q + const_f64::<F>(15.0) / z2 - const_f64::<F>(735.0) / (z2 * z2)
-        + const_f64::<F>(51975.0) / (z2 * z2 * z2);
-
-    // Combine with the phase term
-    one_over_sqrt_pi_x
-        * const_f64::<F>(constants::f64::SQRT_2)
-        * (p * theta.cos() - q * theta.sin())
-}
-
-/// Bessel function of the first kind of order 1 with enhanced numerical stability.
+/// Bessel function of the first kind of order 1.
 ///
-/// This implementation provides improved handling of:
-/// - Very large arguments (x > 25.0)
-/// - Near-zero arguments
-/// - Consistent precision throughout the domain
+/// Evaluated in double precision with the same method and accuracy as
+/// [`j0`]; `J₁` is odd, `J₁(-x) = -J₁(x)`.
 ///
 /// # Arguments
 ///
@@ -153,98 +69,21 @@ fn enhanced_asymptotic_j0<F: Float + FromPrimitive>(x: F) -> F {
 /// assert!(j1(0.0f64).abs() < 1e-10);
 ///
 /// // J₁(2) ≈ 0.5767248078
-/// let j1_2 = j1(2.0f64);
-/// // Just check it's positive and finite
-/// assert!(j1_2 > 0.0 && j1_2.is_finite());
+/// assert!((j1(2.0f64) - 0.5767248077568734).abs() < 1e-15);
 /// ```
-#[allow(dead_code)]
 pub fn j1<F: Float + FromPrimitive + Debug>(x: F) -> F {
-    // Special cases
-    if x == F::zero() {
-        return F::zero();
-    }
-
-    let abs_x = x.abs();
-    let sign = if x.is_sign_positive() {
-        F::one()
-    } else {
-        -F::one()
-    };
-
-    // For large arguments, use the enhanced asymptotic expansion
-    // The asymptotic expansion is most accurate for x > 25
-    if abs_x > const_f64::<F>(25.0) {
-        return sign * enhanced_asymptotic_j1(abs_x);
-    }
-
-    // For all |x| <= 25, use the Taylor series:
-    //   J_1(x) = (x/2) * sum_{k=0}^inf (-1)^k * (x/2)^{2k} / (k! * (k+1)!)
-    //
-    // Using term recurrence: term_{k} = -term_{k-1} * (x/2)^2 / (k * (k+1))
-    let half_x = abs_x / const_f64::<F>(2.0);
-    let half_x_sq = half_x * half_x;
-
-    let mut sum = F::one(); // k=0 term: 1/(0! * 1!) = 1
-    let mut term = F::one();
-
-    // For |x| <= 25, z = (x/2)^2 <= 156.25, series converges within 80 terms
-    for k in 1..80 {
-        let k_f = const_f64::<F>(k as f64);
-        let k_plus_1 = const_f64::<F>((k + 1) as f64);
-        term = term * (-half_x_sq) / (k_f * k_plus_1);
-        let new_sum = sum + term;
-        if (new_sum - sum).abs() < const_f64::<F>(1e-15) * sum.abs().max(const_f64::<F>(1e-300)) {
-            return sign * half_x * new_sum;
-        }
-        sum = new_sum;
-    }
-    sign * half_x * sum
+    kernel::from_f64(kernel::j1(kernel::to_f64(x)))
 }
 
-/// Enhanced asymptotic approximation for J1 with very large arguments.
-/// Provides better accuracy compared to the standard formula.
-#[allow(dead_code)]
-fn enhanced_asymptotic_j1<F: Float + FromPrimitive>(x: F) -> F {
-    let theta = x - const_f64::<F>(3.0 * constants::f64::PI_4);
-
-    // Compute amplitude factor with higher precision
-    let one_over_sqrt_pi_x = const_f64::<F>(constants::f64::ONE_OVER_SQRT_PI) / x.sqrt();
-
-    // Use more terms of the asymptotic series for better accuracy
-    let mut p = F::one();
-    let mut q = const_f64::<F>(0.375) / x;
-
-    if x > const_f64::<F>(100.0) {
-        // For extremely large x, just use the leading term
-        return one_over_sqrt_pi_x * p * theta.cos() * const_f64::<F>(constants::f64::SQRT_2);
-    }
-
-    // Add correction terms for better accuracy
-    let z = const_f64::<F>(8.0) * x;
-    let z2 = z * z;
-
-    // Calculate more terms in the asymptotic series
-    // P polynomial for the asymptotic form
-    p = p - const_f64::<F>(15.0) / z2 + const_f64::<F>(735.0) / (z2 * z2)
-        - const_f64::<F>(67725.0) / (z2 * z2 * z2);
-
-    // Q polynomial for the asymptotic form
-    q = q - const_f64::<F>(63.0) / z2 + const_f64::<F>(3465.0) / (z2 * z2)
-        - const_f64::<F>(360855.0) / (z2 * z2 * z2);
-
-    // Combine with the phase term
-    one_over_sqrt_pi_x
-        * const_f64::<F>(constants::f64::SQRT_2)
-        * (p * theta.cos() - q * theta.sin())
-}
-
-/// Bessel function of the first kind of integer order n with enhanced numerical stability.
+/// Bessel function of the first kind of integer order n.
 ///
-/// This implementation provides improved handling of:
-/// - Very large arguments
-/// - Near-zero arguments
-/// - High orders
-/// - Consistent precision throughout the domain
+/// Uses the forward recurrence from `J₀` and `J₁` where it is stable
+/// (`n ≤ |x|`) and a continued fraction with backward recurrence where it is
+/// not (`n > |x|`), so the result is accurate for small arguments at high
+/// order as well as for large arguments.
+///
+/// Negative orders and arguments follow `J₋ₙ(x) = (-1)ⁿ Jₙ(x)` and
+/// `Jₙ(-x) = (-1)ⁿ Jₙ(x)`.
 ///
 /// # Arguments
 ///
@@ -266,101 +105,31 @@ fn enhanced_asymptotic_j1<F: Float + FromPrimitive>(x: F) -> F {
 ///
 /// // J₁(x) comparison
 /// assert!((jn(1, x) - j1(x)).abs() < 1e-10);
+///
+/// // High order at a small argument: J₁₀(1) ≈ 2.63e-10
+/// assert!((jn(10, 1.0f64) / 2.630615123687453e-10 - 1.0).abs() < 1e-12);
 /// ```
-#[allow(dead_code)]
 pub fn jn<F: Float + FromPrimitive + Debug + std::ops::AddAssign>(n: i32, x: F) -> F {
-    // Special cases
-    if n < 0 {
-        // Use the relation J₍₋ₙ₎(x) = (-1)ⁿ Jₙ(x) for n > 0
-        let sign = if n % 2 == 0 { F::one() } else { -F::one() };
-        return sign * jn(-n, x);
-    }
-
-    if n == 0 {
-        return j0(x);
-    }
-
-    if n == 1 {
-        return j1(x);
-    }
-
-    if x == F::zero() {
-        return F::zero();
-    }
-
-    let abs_x = x.abs();
-
-    // For large x, use asymptotic expansion
-    if abs_x > const_f64::<F>(n as f64 * 2.0) && abs_x > const_f64::<F>(25.0) {
-        return enhanced_asymptotic_jn(n, x);
-    }
-
-    // For small x, use series expansion
-    if abs_x < const_f64::<F>(0.1) && n > 2 {
-        // For small arguments, compute using the series definition
-        // Jₙ(x) = (x/2)^n/n! * Σ[k=0..∞] (-1)^k (x/2)^(2k)/(k! (n+k)!)
-
-        // Compute (x/2)^n/n! carefully to avoid overflow/underflow
-        let half_x = abs_x / const_f64::<F>(2.0);
-        let log_term = const_f64::<F>(n as f64) * half_x.ln() - log_factorial::<F>(n);
-
-        // Only compute if it won't underflow/overflow
-        if log_term < const_f64::<F>(constants::f64::LN_MAX)
-            && log_term > const_f64::<F>(constants::f64::LN_MIN)
-        {
-            let prefactor = log_term.exp();
-
-            let mut sum = F::one();
-            let mut term = F::one();
-            let x2 = -half_x * half_x;
-
-            for k in 1..=50 {
-                term = term * x2 / (const_f64::<F>(k as f64) * const_f64::<F>((n + k) as f64));
-                sum += term;
-
-                if term.abs() < const_f64::<F>(1e-15) * sum.abs() {
-                    break;
-                }
-            }
-
-            let result = prefactor * sum;
-            return if x.is_sign_negative() && n % 2 != 0 {
-                -result
-            } else {
-                return result;
-            };
-        }
-    }
-
-    // For higher orders, use forward recurrence from the accurate j0/j1
-    // Recurrence relation: J_{n+1}(x) = (2n/x) * J_n(x) - J_{n-1}(x)
-
-    let mut j_prev = j0(abs_x); // J_0
-    let mut j_curr = j1(abs_x); // J_1
-
-    // Forward recurrence to compute J_n
-    for k in 2..=n {
-        let k_f = const_f64::<F>((k - 1) as f64); // k-1 because we're computing J_k from J_{k-1}
-        let j_next = (k_f + k_f) / abs_x * j_curr - j_prev;
-        j_prev = j_curr;
-        j_curr = j_next;
-    }
-
-    // Account for sign when x is negative
-    if x.is_sign_negative() && n % 2 != 0 {
-        -j_curr
-    } else {
-        j_curr
-    }
+    kernel::from_f64(kernel::jn(n, kernel::to_f64(x)))
 }
 
-/// Bessel function of the first kind of arbitrary real order with enhanced numerical stability.
+/// Bessel function of the first kind of arbitrary real order.
 ///
-/// This implementation provides improved handling of:
-/// - Very large arguments
-/// - Near-zero arguments
-/// - Non-integer orders
-/// - Consistent precision throughout the domain
+/// Integer orders are forwarded to [`jn`]. Non-integer orders combine three
+/// methods, each used only where it is numerically stable:
+///
+/// - the power series where its terms decrease from the start
+///   (`x²/4 ≤ v + 1`, or `x ≤ 2` for negative orders);
+/// - Hankel's asymptotic expansion for large arguments (`v² ≤ 2x`);
+/// - Miller's backward recurrence, normalised with a Neumann series, in
+///   between. Negative orders continue the recurrence below order zero.
+///
+/// For a negative argument and a non-integer order the function is complex;
+/// its real part `cos(πv) · Jᵥ(|x|)` is returned.
+///
+/// Arguments above about `3·10⁷` whose order is too large for Hankel's
+/// expansion (`v² > 2x`) are outside the supported range: the result has
+/// reduced accuracy there, or is NaN when no digit can be guaranteed.
 ///
 /// # Arguments
 ///
@@ -381,285 +150,13 @@ pub fn jn<F: Float + FromPrimitive + Debug + std::ops::AddAssign>(n: i32, x: F) 
 /// assert!((jv(0.0, x) - j0(x)).abs() < 1e-10);
 /// assert!((jv(1.0, x) - j1(x)).abs() < 1e-10);
 ///
-/// // Non-integer order J₀.₅(1) ≈ 0.4400505857
+/// // Non-integer order: J₀.₅(1) = sqrt(2/π) · sin(1)
 /// let j_half = jv(0.5f64, 1.0f64);
-/// // Just check it's positive and finite
-/// assert!(j_half > 0.0 && j_half.is_finite());
+/// let exact = (2.0 / std::f64::consts::PI).sqrt() * 1.0f64.sin();
+/// assert!((j_half - exact).abs() < 1e-15);
 /// ```
-#[allow(dead_code)]
 pub fn jv<F: Float + FromPrimitive + Debug + std::ops::AddAssign>(v: F, x: F) -> F {
-    // Special cases
-    if x == F::zero() {
-        if v == F::zero() {
-            return F::one();
-        } else if v.is_sign_positive() {
-            return F::zero();
-        } else {
-            return F::infinity();
-        }
-    }
-
-    let abs_x = x.abs();
-    let abs_v = v.abs();
-    let v_f64 = v.to_f64().expect("Failed to convert Float to f64");
-
-    // Integer orders - use optimized implementation
-    if v_f64.fract() == 0.0 && (0.0..=100.0).contains(&v_f64) {
-        return jn(v_f64 as i32, x);
-    }
-
-    // For large x or large negative order, use asymptotic expansion
-    if abs_x
-        > const_f64::<F>(max(
-            30.0,
-            abs_v.to_f64().expect("Failed to convert abs_v to f64") * 2.0,
-        ))
-    {
-        return enhanced_asymptotic_jv(v, x);
-    }
-
-    // For small x and large v, use series representation
-    if abs_x < const_f64::<F>(0.1) && abs_v > const_f64::<F>(1.0) {
-        // Series representation for small x
-        // Jᵥ(x) = (x/2)^v/Γ(v+1) * Σ[k=0..∞] (-1)^k (x/2)^(2k)/(k! Γ(v+k+1))
-
-        // Compute (x/2)^v/Γ(v+1) carefully
-        let half_x = abs_x / const_f64::<F>(2.0);
-        let log_term = v * half_x.ln() - gamma(v + F::one()).ln();
-
-        // Only compute if it won't underflow/overflow
-        if log_term < const_f64::<F>(constants::f64::LN_MAX)
-            && log_term > const_f64::<F>(constants::f64::LN_MIN)
-        {
-            let prefactor = log_term.exp();
-
-            let mut sum = F::one();
-            let mut term = F::one();
-            let x2 = -half_x * half_x;
-
-            for k in 1..=100 {
-                let k_f = const_f64::<F>(k as f64);
-                term = term * x2 / (k_f * (v + k_f));
-                sum += term;
-
-                if term.abs() < const_f64::<F>(1e-15) * sum.abs() {
-                    break;
-                }
-            }
-
-            let result = prefactor * sum;
-
-            // Handle sign for negative x
-            if x.is_sign_negative() {
-                if v_f64.fract() == 0.0 {
-                    // Integer v
-                    if (v_f64 as i32) % 2 != 0 {
-                        return -result;
-                    }
-                    return result;
-                } else {
-                    // For non-integer v, the formula is more complex
-                    // For now, compute only for positive x and apply sign adjustment
-                    // Jᵥ(-x) = e^(vπi) Jᵥ(x) for non-integer v
-                    // Since we only compute real part, this simplifies to:
-                    let v_floor = v_f64.floor() as i32;
-                    if v_floor % 2 != 0 {
-                        return -result;
-                    }
-                    return result;
-                }
-            }
-
-            return result;
-        }
-    }
-
-    // For moderate arguments, use the Taylor series expansion around J_{v+n}
-    // or numerical integration. For this implementation, we use a combination
-    // of recurrence relations and series expansions.
-
-    // 1. If v is close to an integer, use recurrence relation with integer orders
-    let v_nearest_int = v_f64.round();
-    if (v_f64 - v_nearest_int).abs() < 1e-6 {
-        return jn(v_nearest_int as i32, x);
-    }
-
-    // 2. For other cases, use the relation with modified Bessel functions
-    // Jᵥ(x) = (x/2)^v / Γ(v+1) * ₀F₁(v+1; -x²/4)
-    // where ₀F₁ is the confluent hypergeometric limit function
-
-    // Compute using series expansion directly
-    let half_x = abs_x / const_f64::<F>(2.0);
-    let log_prefactor = v * half_x.ln() - gamma(v + F::one()).ln();
-
-    if log_prefactor > const_f64::<F>(constants::f64::LN_MIN)
-        && log_prefactor < const_f64::<F>(constants::f64::LN_MAX)
-    {
-        let prefactor = log_prefactor.exp();
-
-        // Compute hypergeometric series
-        let mut sum = F::one();
-        let mut term = F::one();
-        let neg_x2_over_4 = -half_x * half_x;
-
-        for k in 1..=100 {
-            let k_f = const_f64::<F>(k as f64);
-            // term *= (-x²/4) / (k * (v+k))
-            term = term * neg_x2_over_4 / (k_f * (v + k_f));
-            sum += term;
-
-            if term.abs() < const_f64::<F>(1e-15) * sum.abs() {
-                break;
-            }
-        }
-
-        let result = prefactor * sum;
-
-        // Apply sign adjustment for negative x
-        if x.is_sign_negative() {
-            // For non-integer v, J_v(-x) is complex in general
-            // For real part, we use: Re[J_v(-x)] = cos(πv) J_v(x)
-            let cos_pi_v = (const_f64::<F>(constants::f64::PI) * v).cos();
-            return result * cos_pi_v;
-        }
-
-        return result;
-    }
-
-    // Fall back to asymptotic expansion for difficult cases
-    enhanced_asymptotic_jv(v, x)
-}
-
-/// Enhanced asymptotic approximation for Jv with very large arguments.
-/// Provides better accuracy compared to the standard formula.
-#[allow(dead_code)]
-fn enhanced_asymptotic_jv<F: Float + FromPrimitive>(v: F, x: F) -> F {
-    let abs_x = x.abs();
-    let v_f64 = v.to_f64().expect("Failed to convert Float to f64");
-
-    // Calculate the phase with high precision
-    let phase_adjustment =
-        v * const_f64::<F>(constants::f64::PI_2) + const_f64::<F>(constants::f64::PI_4);
-    let theta = abs_x - phase_adjustment;
-
-    // Compute amplitude factor with higher precision
-    let one_over_sqrt_pi_x = const_f64::<F>(constants::f64::ONE_OVER_SQRT_PI) / abs_x.sqrt();
-
-    // Calculate asymptotic series terms
-    let mu = const_f64::<F>(4.0) * v * v;
-    let muminus_1 = mu - F::one();
-
-    // For extremely large x, use leading term only
-    if abs_x > const_f64::<F>(100.0) {
-        let result = one_over_sqrt_pi_x * const_f64::<F>(constants::f64::SQRT_2) * theta.cos();
-
-        // Apply sign adjustment for negative x
-        if x.is_sign_negative() && v_f64.fract() != 0.0 {
-            // For non-integer v, the result becomes complex
-            // We only return the real part here
-            let cos_pi_v = (const_f64::<F>(constants::f64::PI) * v).cos();
-            return result * cos_pi_v;
-        } else if x.is_sign_negative() && (v_f64 as i32) % 2 != 0 {
-            return -result;
-        }
-
-        return result;
-    }
-
-    // Enhanced formula with more terms
-    // Using abs_x directly for calculations
-
-    // Calculate higher-order correction terms
-    let term1 = muminus_1 / (const_f64::<F>(8.0) * abs_x);
-    let term2 =
-        muminus_1 * (muminus_1 - const_f64::<F>(8.0)) / (const_f64::<F>(128.0) * abs_x * abs_x);
-    let term3 = muminus_1 * (muminus_1 - const_f64::<F>(8.0)) * (muminus_1 - const_f64::<F>(24.0))
-        / (const_f64::<F>(3072.0) * abs_x * abs_x * abs_x);
-
-    // Combine all terms
-    let p = F::one() + term1 + term2 + term3;
-
-    // Result with enhanced precision
-    let result = one_over_sqrt_pi_x * const_f64::<F>(constants::f64::SQRT_2) * p * theta.cos();
-
-    // Handle sign for negative x
-    if x.is_sign_negative() {
-        if v_f64.fract() == 0.0 {
-            // Integer order
-            if (v_f64 as i32) % 2 != 0 {
-                return -result;
-            }
-            return result;
-        } else {
-            // Non-integer order - complex result
-            // Return real part: cos(πv) * J_v(|x|)
-            let cos_pi_v = (const_f64::<F>(constants::f64::PI) * v).cos();
-            return result * cos_pi_v;
-        }
-    }
-
-    result
-}
-
-/// Compute the natural logarithm of factorial with improved precision.
-///
-/// This function avoids computing the factorial directly to prevent numerical overflows.
-/// Instead, it computes the sum of logarithms for each integer from 2 to n.
-///
-/// # Arguments
-///
-/// * `n` - The integer input for factorial calculation
-///
-/// # Returns
-///
-/// * The natural logarithm of n!
-#[allow(dead_code)]
-fn log_factorial<F: Float + FromPrimitive>(n: i32) -> F {
-    if n <= 1 {
-        return F::zero();
-    }
-
-    let mut result = F::zero();
-    for i in 2..=n {
-        result = result + const_f64::<F>(i as f64).ln();
-    }
-
-    result
-}
-
-/// Enhanced asymptotic approximation for Jn with very large arguments.
-/// Provides better accuracy compared to the standard formula.
-#[allow(dead_code)]
-fn enhanced_asymptotic_jn<F: Float + FromPrimitive>(n: i32, x: F) -> F {
-    let abs_x = x.abs();
-    let n_f = const_f64::<F>(n as f64);
-
-    // Calculate the phase with high precision
-    let theta =
-        abs_x - (n_f * const_f64::<F>(constants::f64::PI_2) + const_f64::<F>(constants::f64::PI_4));
-
-    // Compute amplitude factor with higher precision
-    let one_over_sqrt_pi_x = const_f64::<F>(constants::f64::ONE_OVER_SQRT_PI) / abs_x.sqrt();
-
-    // Calculate leading terms of asymptotic expansion
-    let mu = const_f64::<F>(4.0) * n_f * n_f;
-    let muminus_1 = mu - F::one();
-
-    // Enhanced formula for large x and moderate to large n
-    let term_1 = muminus_1 / (const_f64::<F>(8.0) * abs_x);
-    let term_2 =
-        muminus_1 * (muminus_1 - const_f64::<F>(8.0)) / (const_f64::<F>(128.0) * abs_x * abs_x);
-
-    // Result with enhanced precision
-    let ampl = F::one() + term_1 + term_2;
-    let result = one_over_sqrt_pi_x * const_f64::<F>(constants::f64::SQRT_2) * ampl * theta.cos();
-
-    // For negative x, adjust the sign
-    if x.is_sign_negative() && n % 2 != 0 {
-        -result
-    } else {
-        result
-    }
+    kernel::from_f64(kernel::jv(kernel::to_f64(v), kernel::to_f64(x)))
 }
 
 /// Exponentially scaled Bessel function of the first kind of order 0.
@@ -790,16 +287,6 @@ pub fn jve<F: Float + FromPrimitive + Debug + std::ops::AddAssign>(v: F, x: F) -
     // For real arguments, the imaginary part is zero, so exp(-abs(0)) = 1
     // Therefore jve(v, x) = jv(v, x) for real x
     jv(v, x)
-}
-
-// Helper function to return maximum of two values.
-#[allow(dead_code)]
-fn max<T: PartialOrd>(a: T, b: T) -> T {
-    if a > b {
-        a
-    } else {
-        b
-    }
 }
 
 #[cfg(test)]

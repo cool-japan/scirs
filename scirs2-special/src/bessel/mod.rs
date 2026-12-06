@@ -210,6 +210,7 @@ pub use self::spherical::{spherical_jn, spherical_jn_scaled, spherical_yn, spher
 pub mod asymptotic;
 pub mod derivatives;
 pub mod first_kind;
+mod kernel;
 pub mod modified;
 pub mod second_kind;
 pub mod spherical;

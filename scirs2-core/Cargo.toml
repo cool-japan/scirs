@@ -114,7 +114,6 @@ prometheus = { workspace = true, optional = true }  # Prometheus metrics
 # Memory profiling uses Pure Rust OS APIs (libc on Unix, windows-sys on Windows)
 
 # Testing and validation dependencies
-statrs = { workspace = true, optional = true }  # Statistical functions for validation
 quickcheck = { workspace = true, optional = true }  # Property-based testing
 
 # Arbitrary precision dependencies
@@ -171,6 +170,7 @@ libloading = { workspace = true }  # Runtime CUDA driver probe for PlatformCapab
 
 [dev-dependencies]
 approx = { workspace = true }
+statrs = { workspace = true }  # used by the examples only
 criterion = { workspace = true }
 tempfile = { workspace = true }
 proptest = { workspace = true }
@@ -189,7 +189,7 @@ ffi = ["std"]  # C ABI FFI for calling SciRS2 from C, Julia, and other languages
 simd = ["wide"]  # SIMD operations (works in no_std with alloc)
 parallel = ["std", "rayon", "crossbeam", "crossbeam-utils", "crossbeam-deque", "num_cpus"]  # Parallel processing with rayon (requires std)
 cache = ["std", "cached"]  # Caching and memoization functionality (requires std)
-validation = ["std", "regex", "statrs"]  # Validation utilities (requires std)
+validation = ["std", "regex"]  # Validation utilities (requires std)
 cross_platform = ["std", "libc", "sysinfo"]  # Cross-platform validation and compatibility (requires std)
 logging = ["log"]  # Structured logging and diagnostics (works with no_std)
 async = ["std", "tokio", "async-trait"]  # Async error handling and recovery mechanisms (requires std)

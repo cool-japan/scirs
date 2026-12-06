@@ -192,7 +192,7 @@ special = "0.13.1"
 unicode-normalization = "0.1"
 unicode-segmentation = "1.13"
 lazy_static = "1.5"
-statrs = "0.18.0"
+statrs = "0.19.1"
 petgraph = "0.8.3"
 
 # Additional dependencies for modules
