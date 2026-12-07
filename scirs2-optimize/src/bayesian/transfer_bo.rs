@@ -54,6 +54,7 @@
 //! ```
 
 use scirs2_core::ndarray::{Array1, Array2};
+use scirs2_core::numeric::erf::{norm_cdf, norm_pdf};
 use scirs2_core::random::rngs::StdRng;
 use scirs2_core::random::{Rng, RngExt, SeedableRng};
 
@@ -496,30 +497,6 @@ impl TransferBo {
 // EI helper (uses gp.predict internally)
 // ---------------------------------------------------------------------------
 
-fn erf_approx(x: f64) -> f64 {
-    let p = 0.3275911_f64;
-    let (a1, a2, a3, a4, a5) = (
-        0.254829592_f64,
-        -0.284496736_f64,
-        1.421413741_f64,
-        -1.453152027_f64,
-        1.061405429_f64,
-    );
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let xa = x.abs();
-    let t = 1.0 / (1.0 + p * xa);
-    let poly = (((a5 * t + a4) * t + a3) * t + a2) * t + a1;
-    sign * (1.0 - poly * t * (-xa * xa).exp())
-}
-
-fn norm_cdf(z: f64) -> f64 {
-    0.5 * (1.0 + erf_approx(z / std::f64::consts::SQRT_2))
-}
-
-fn norm_pdf(z: f64) -> f64 {
-    (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt()
-}
-
 fn ei_single(x_mat: &Array2<f64>, gp: &GpSurrogate, best_y: f64, xi: f64) -> OptimizeResult<f64> {
     let (mean, var) = gp.predict(x_mat)?;
     let mu = mean[0];
@@ -634,5 +611,33 @@ mod tests {
         // Softmax-normalized weights sum to approximately 1 (they're raw weights
         // that we normalised against w_sum).
         assert!((w_sum - 1.0).abs() < 1e-6, "source weights sum={}", w_sum);
+    }
+    #[test]
+    fn test_ei_single_far_lower_tail() {
+        // `ei_single` is private; this drives it with a GP prediction at z = -8.
+        let x = Array2::from_shape_vec((5, 1), vec![0.0, 1.0, 2.0, 3.0, 4.0]).expect("shape");
+        let y = array![1.0, 0.5, 0.2, 0.3, 0.8];
+        let mut gp = GpSurrogate::new(
+            Box::new(RbfKernel::default()),
+            GpSurrogateConfig {
+                optimize_hyperparams: false,
+                noise_variance: 1e-4,
+                ..Default::default()
+            },
+        );
+        gp.fit(&x, &y).expect("fit");
+        let x_cand = Array2::from_shape_vec((1, 1), vec![10.0]).expect("shape");
+        let (mean, var) = gp.predict(&x_cand).expect("predict");
+        let (mu, sigma) = (mean[0], var[0].max(0.0).sqrt());
+        assert!(sigma > 1e-3, "sigma = {sigma}");
+        let xi = 0.01;
+        let best = mu + xi - 8.0 * sigma;
+        let ei = ei_single(&x_cand, &gp, best, xi).expect("ei");
+        let want = crate::bayesian::acquisition::tail_reference::EI_PER_SIGMA_AT_MINUS_8;
+        assert!(
+            ((ei / sigma - want) / want).abs() < 1e-12,
+            "EI/sigma = {:e}, want {want:e}",
+            ei / sigma
+        );
     }
 }

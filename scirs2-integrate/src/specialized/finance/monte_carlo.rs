@@ -209,7 +209,7 @@ pub fn generate_gbm_paths(
 // ============================================================
 
 fn normal_cdf(x: f64) -> f64 {
-    0.5 * (1.0 + libm::erf(x / std::f64::consts::SQRT_2))
+    scirs2_core::numeric::erf::norm_cdf(x)
 }
 
 /// Analytical Black-Scholes European option price (used as control variate)

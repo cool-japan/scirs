@@ -36,9 +36,11 @@
 //! let x = Array1::<f64>::linspace(0.0, 10.0, 1000);
 //! let y = x.mapv(|x| x.sin() + 0.1 * (5.0 * x).cos());
 //!
-//! // Create GPU-accelerated RBF interpolator
+//! // Create GPU-accelerated RBF interpolator.  (A Gaussian of width 1 on 1000 points that
+//! // are 0.01 apart gives a numerically singular system, which is reported as an error; the
+//! // linear kernel has a well-conditioned matrix for any point spacing.)
 //! let mut interpolator = GpuRBFInterpolator::new()
-//!     .with_kernel(GpuRBFKernel::Gaussian)
+//!     .with_kernel(GpuRBFKernel::Linear)
 //!     .with_kernel_width(1.0)
 //!     .with_gpu_config(GpuConfig::default())
 //!     .with_batch_size(1024);

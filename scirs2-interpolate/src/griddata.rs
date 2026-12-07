@@ -58,7 +58,13 @@ pub enum GriddataMethod {
 /// * `values` - Data values at each point with shape (n_points,)  
 /// * `xi` - Points at which to interpolate data with shape (n_queries, n_dims)
 /// * `method` - Interpolation method to use
-/// * `fill_value` - Value to use for points outside convex hull (None uses NaN)
+/// * `fill_value` - Value to use for query points outside the convex hull of the data (None
+///   uses NaN).  Only the triangulation-based methods (`Linear`, `Cubic`) have an "outside"
+///   and honour it.  `Nearest` and the RBF methods (`Rbf`, `RbfCubic`, `RbfThinPlate`) are
+///   defined everywhere (the RBF methods extrapolate the fitted radial basis function), so
+///   they ignore `fill_value` (`Nearest` uses it only for a non-finite query point).  `Cubic`
+///   also ignores it where it falls back to the cubic RBF (data that are not 2-D, or fewer than
+///   3 points).
 ///
 /// # Returns
 ///
@@ -194,7 +200,13 @@ where
 /// * `values` - Data values at each point with shape (n_points,)  
 /// * `xi` - Points at which to interpolate data with shape (n_queries, n_dims)
 /// * `method` - Interpolation method to use
-/// * `fill_value` - Value to use for points outside convex hull (None uses NaN)
+/// * `fill_value` - Value to use for query points outside the convex hull of the data (None
+///   uses NaN).  Only the triangulation-based methods (`Linear`, `Cubic`) have an "outside"
+///   and honour it.  `Nearest` and the RBF methods (`Rbf`, `RbfCubic`, `RbfThinPlate`) are
+///   defined everywhere (the RBF methods extrapolate the fitted radial basis function), so
+///   they ignore `fill_value` (`Nearest` uses it only for a non-finite query point).  `Cubic`
+///   also ignores it where it falls back to the cubic RBF (data that are not 2-D, or fewer than
+///   3 points).
 /// * `workers` - Number of worker threads to use (None = automatic)
 ///
 /// # Returns
@@ -430,13 +442,11 @@ where
 {
     use scirs2_core::parallel_ops::*;
 
-    // First, set up the RBF interpolator (this is not parallelized)
-    let rbf_interpolator = RBFInterpolator::new(
-        points,
-        values,
-        kernel,
-        F::from_f64(1.0).expect("Operation failed"), // epsilon
-    )?;
+    // First, set up the RBF interpolator (this is not parallelized); same epsilon as the serial
+    // path.  The RBF methods are defined everywhere, so `fill_value` is not used here either.
+    let _ = fill_value;
+    let rbf_interpolator =
+        RBFInterpolator::new(points, values, kernel, estimate_rbf_epsilon(points))?;
 
     let n_queries = xi.nrows();
     let chunk_size = crate::parallel::estimate_chunk_size(n_queries, 10.0, config);
@@ -447,14 +457,14 @@ where
         .with_min_len(chunk_size)
         .map(|i| {
             let query_point = xi.slice(scirs2_core::ndarray::s![i, ..]);
-            let query_2d = query_point
-                .to_shape((1, query_point.len()))
-                .expect("Operation failed");
+            let query_2d = query_point.to_shape((1, query_point.len())).map_err(|e| {
+                InterpolateError::ComputationError(format!("cannot reshape query point: {e}"))
+            })?;
 
-            match rbf_interpolator.interpolate(&query_2d.view()) {
-                Ok(result) => Ok(result[0]),
-                Err(_) => Ok(fill_value.unwrap_or_else(|| F::nan())),
-            }
+            // errors are propagated, never replaced by a fill value
+            rbf_interpolator
+                .interpolate(&query_2d.view())
+                .map(|result| result[0])
         })
         .collect();
 
@@ -1272,13 +1282,18 @@ where
 }
 
 /// RBF-based interpolation
+///
+/// The interpolant `sum_j c_j phi(|x - x_j|)` is defined for every query point, so there is no
+/// "outside the convex hull" and `_fill_value` is deliberately unused (the RBF methods
+/// extrapolate; see the documentation of [`griddata`]).  The system is solved directly and a
+/// numerically singular system (e.g. duplicate points) is an error.
 #[allow(dead_code)]
 fn griddata_rbf<F>(
     points: &ArrayView2<F>,
     values: &ArrayView1<F>,
     xi: &ArrayView2<F>,
     kernel: RBFKernel,
-    value: Option<F>,
+    _fill_value: Option<F>,
 ) -> InterpolateResult<Array1<F>>
 where
     F: Float

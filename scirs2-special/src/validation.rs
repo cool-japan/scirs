@@ -8,22 +8,32 @@ use scirs2_core::ndarray::{ArrayBase, Dimension};
 use scirs2_core::numeric::{Float, Zero};
 use scirs2_core::validation;
 
-/// Check if a value is positive (> 0)
+/// Check if a value is positive (> 0); NaN is not
 #[allow(dead_code)]
 pub fn check_positive<T>(value: T, name: &str) -> SpecialResult<T>
 where
     T: Float + std::fmt::Display + Copy + Zero,
 {
+    if value.is_nan() {
+        return Err(SpecialError::DomainError(format!(
+            "{name} must be positive, got NaN"
+        )));
+    }
     validation::check_positive(value, name)
         .map_err(|_| SpecialError::DomainError(format!("{name} must be positive, got {value}")))
 }
 
-/// Check if a value is non-negative (>= 0)
+/// Check if a value is non-negative (>= 0); NaN is not
 #[allow(dead_code)]
 pub fn check_non_negative<T>(value: T, name: &str) -> SpecialResult<T>
 where
     T: Float + std::fmt::Display + Copy + Zero,
 {
+    if value.is_nan() {
+        return Err(SpecialError::DomainError(format!(
+            "{name} must be non-negative, got NaN"
+        )));
+    }
     validation::check_non_negative(value, name)
         .map_err(|_| SpecialError::DomainError(format!("{name} must be non-negative, got {value}")))
 }
@@ -49,12 +59,17 @@ where
     })
 }
 
-/// Check if a probability value is valid (0 <= p <= 1)
+/// Check if a probability value is valid (0 <= p <= 1); NaN is not
 #[allow(dead_code)]
 pub fn check_probability<T>(value: T, name: &str) -> SpecialResult<T>
 where
     T: Float + std::fmt::Display + Copy,
 {
+    if value.is_nan() {
+        return Err(SpecialError::DomainError(format!(
+            "{name} must be in [0, 1], got NaN"
+        )));
+    }
     validation::check_probability(value, name)
         .map_err(|_| SpecialError::DomainError(format!("{name} must be in [0, 1], got {value}")))
 }

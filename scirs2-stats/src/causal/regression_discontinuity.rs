@@ -208,25 +208,7 @@ fn cholesky_invert_rdd(a: &scirs2_core::ndarray::ArrayView2<f64>) -> StatsResult
 }
 
 fn normal_p_value_rdd(z: f64) -> f64 {
-    2.0 * (1.0 - normal_cdf_rdd(z.abs()))
-}
-
-fn normal_cdf_rdd(x: f64) -> f64 {
-    0.5 * (1.0 + erf_approx(x / std::f64::consts::SQRT_2))
-}
-
-fn erf_approx(x: f64) -> f64 {
-    let t = 1.0 / (1.0 + 0.3275911 * x.abs());
-    let y = 1.0
-        - (0.254829592
-            + (-0.284496736 + (1.421413741 + (-1.453152027 + 1.061405429 * t) * t) * t) * t)
-            * t
-            * (-x * x).exp();
-    if x >= 0.0 {
-        y
-    } else {
-        -y
-    }
+    2.0 * scirs2_core::numeric::erf::norm_sf(z.abs())
 }
 
 // ---------------------------------------------------------------------------

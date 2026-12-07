@@ -1,8 +1,9 @@
-//! Work-stealing scheduler implementation for dynamic load balancing
+//! Explicit-worker-count parallel operations.
 //!
-//! This module provides a work-stealing scheduler that dynamically balances
-//! work across threads, with timing analysis and adaptive chunking based on
-//! workload characteristics.
+//! Everything here runs on dedicated Rayon pools (through
+//! `scirs2_core::parallel_ops`, see `crate::parallel::worker_pool`); Rayon
+//! provides the work stealing. [`WorkStealingScheduler`] is a batch executor
+//! over such a pool.
 
 pub mod cache_aware;
 pub mod core;
@@ -15,7 +16,8 @@ pub mod scheduler;
 // Core types
 pub use core::*;
 
-// Queue implementation
+// Queue of the former hand-rolled scheduler (deprecated, unused)
+#[allow(deprecated)]
 pub use queue::WorkQueue;
 
 // Scheduler implementation

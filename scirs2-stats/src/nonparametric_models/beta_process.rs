@@ -187,7 +187,7 @@ impl BetaProcess {
         }
         let std_b = var_b.sqrt();
         let z = (threshold - mean_b) / std_b;
-        let p_above = normal_cdf_complement(z);
+        let p_above = scirs2_core::numeric::erf::norm_sf(z);
         self.n_atoms as f64 * p_above
     }
 
@@ -242,24 +242,6 @@ fn sample_uniform_01<R: Rng>(rng: &mut CoreRandom<R>) -> f64 {
     Uniform::new(0.0_f64, 1.0)
         .map(|d| d.sample(rng))
         .unwrap_or(0.5)
-}
-
-/// Complementary CDF of standard normal: P(Z > z).
-fn normal_cdf_complement(z: f64) -> f64 {
-    // Abramowitz & Stegun approximation
-    let t = 1.0 / (1.0 + 0.2316419 * z.abs());
-    let poly = t
-        * (0.319_381_53
-            + t * (-0.356_563_782
-                + t * (1.781_477_937
-                    + t * (-1.821_255_978 + t * 1.330_274_429))));
-    let pdf = (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt();
-    let result = pdf * poly;
-    if z >= 0.0 {
-        result
-    } else {
-        1.0 - result
-    }
 }
 
 // ---------------------------------------------------------------------------

@@ -25,7 +25,7 @@
 //! ```
 
 use crate::error::{IntegrateError, IntegrateResult as Result};
-use std::f64::consts::{PI, SQRT_2};
+use std::f64::consts::PI;
 
 /// SABR model parameters
 #[derive(Debug, Clone)]
@@ -152,43 +152,19 @@ pub fn vol_surface_arbitrage_free() -> Result<()> {
 
 /// Standard normal cumulative distribution function
 ///
-/// Uses rational approximation with max error < 1.5e-7
+/// Delegates to [`scirs2_core::numeric::erf::norm_cdf`] (`0.5 * erfc(-x / sqrt 2)`),
+/// which keeps relative accuracy in both tails.
+#[inline]
 pub fn norm_cdf(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    if x.is_infinite() {
-        return if x > 0.0 { 1.0 } else { 0.0 };
-    }
-
-    // Abramowitz and Stegun approximation (1964)
-    // Maximum error: 1.5×10^-7
-    let abs_x = x.abs();
-
-    if abs_x > 10.0 {
-        // For large |x|, return extremes directly
-        return if x > 0.0 { 1.0 } else { 0.0 };
-    }
-
-    let t = 1.0 / (1.0 + 0.2316419 * abs_x);
-    let poly = t
-        * (0.319381530
-            + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
-
-    let pdf = (-0.5 * x * x).exp() / (2.0 * PI).sqrt();
-    let cdf = 1.0 - pdf * poly;
-
-    if x >= 0.0 {
-        cdf
-    } else {
-        1.0 - cdf
-    }
+    scirs2_core::numeric::erf::norm_cdf(x)
 }
 
 /// Standard normal probability density function
+///
+/// Delegates to [`scirs2_core::numeric::erf::norm_pdf`].
 #[inline]
 pub fn norm_pdf(x: f64) -> f64 {
-    (2.0 * PI).sqrt().recip() * (-0.5 * x * x).exp()
+    scirs2_core::numeric::erf::norm_pdf(x)
 }
 
 /// Natural logarithm with protection against domain errors

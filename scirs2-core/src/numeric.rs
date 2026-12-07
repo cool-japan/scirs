@@ -1116,6 +1116,13 @@ pub mod scientific_types;
 #[cfg(feature = "arbitrary-precision")]
 pub mod arbitrary_precision;
 
+/// Accurate scalar erf / erfc and standard-normal cdf / sf / pdf (libm-based)
+pub mod erf;
+
+/// Regularized incomplete gamma functions P(a, x), Q(a, x), their inverses and the
+/// chi-square tails, accurate from shape 1e-300 to 1e15
+pub mod gammainc;
+
 /// Numerical stability improvements
 pub mod stability;
 

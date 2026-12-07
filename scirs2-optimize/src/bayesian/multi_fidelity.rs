@@ -58,6 +58,7 @@
 //! ```
 
 use scirs2_core::ndarray::{Array1, Array2};
+use scirs2_core::numeric::erf::{norm_cdf, norm_pdf};
 use scirs2_core::random::rngs::StdRng;
 use scirs2_core::random::{Rng, RngExt, SeedableRng};
 
@@ -700,34 +701,6 @@ pub fn mfbo_optimize(
 }
 
 // ---------------------------------------------------------------------------
-// Normal distribution helpers (local, no external dep)
-// ---------------------------------------------------------------------------
-
-fn erf_approx(x: f64) -> f64 {
-    let p = 0.3275911_f64;
-    let (a1, a2, a3, a4, a5) = (
-        0.254829592_f64,
-        -0.284496736_f64,
-        1.421413741_f64,
-        -1.453152027_f64,
-        1.061405429_f64,
-    );
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let xa = x.abs();
-    let t = 1.0 / (1.0 + p * xa);
-    let poly = (((a5 * t + a4) * t + a3) * t + a2) * t + a1;
-    sign * (1.0 - poly * t * (-xa * xa).exp())
-}
-
-fn norm_cdf(z: f64) -> f64 {
-    0.5 * (1.0 + erf_approx(z / std::f64::consts::SQRT_2))
-}
-
-fn norm_pdf(z: f64) -> f64 {
-    (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt()
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -851,5 +824,34 @@ mod tests {
             result.f_best
         );
         assert!(result.budget_spent <= 20.5); // allow small float tolerance
+    }
+    #[test]
+    fn test_extended_ei_far_lower_tail() {
+        // z = -8 exactly (best = mu + xi - 8 sigma); the cost-normalised EI must be
+        // sigma * 7.5502624119465e-17 / cost (mpmath: npdf(-8) + (-8) ncdf(-8)).
+        let levels = make_two_level_fidelities();
+        let mut ar_gp = AutoRegressiveGp::new(&levels);
+        let x0 = Array2::from_shape_vec((4, 1), vec![0.0, 1.0, 2.0, 3.0]).expect("shape");
+        let y0 = array![0.0, 1.0, 4.0, 9.0];
+        let x1 = Array2::from_shape_vec((2, 1), vec![1.0, 2.0]).expect("shape");
+        let y1 = array![1.0, 4.0];
+        ar_gp.fit(&[x0, x1], &[y0, y1]).expect("fit");
+
+        let x_cand = Array2::from_shape_vec((1, 1), vec![10.0]).expect("shape");
+        let xi = 0.01;
+        for (fidelity, cost) in [(0_usize, 1.0_f64), (1, 5.0)] {
+            let (mean, var) = ar_gp.predict(&x_cand, fidelity).expect("predict");
+            let (mu, sigma) = (mean[0], var[0].max(0.0).sqrt());
+            assert!(sigma > 1e-3, "sigma = {sigma}");
+            let best = mu + xi - 8.0 * sigma;
+            let z = (best - mu - xi) / sigma;
+            let ei = extended_ei(&x_cand, &ar_gp, fidelity, xi, best).expect("ei");
+            let per_sigma = ei * cost / sigma;
+            let want = crate::bayesian::acquisition::tail_reference::EI_PER_SIGMA_AT_MINUS_8;
+            assert!(
+                ((per_sigma - want) / want).abs() < 1e-12,
+                "fidelity {fidelity}: EI*cost/sigma = {per_sigma:e}, want {want:e} (z = {z})"
+            );
+        }
     }
 }

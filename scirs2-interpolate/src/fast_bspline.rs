@@ -321,35 +321,15 @@ where
         Ok(results)
     }
 
-    /// Fast knot span finding using optimized binary search
+    /// Knot span containing `x`: the interval search shared with `BSpline::evaluate`
+    /// (binary search; the right end `x = t[n]` and everything to its right use the last
+    /// interval, everything to the left of `t[k]` the first one).
     fn find_knot_span_fast(&self, x: T) -> usize {
-        let knots = self.spline.knot_vector();
-        let degree = self.spline.degree();
-        let n = knots.len() - degree - 1;
-
-        // Handle boundary cases first
-        if x >= knots[n] {
-            return n - 1;
-        }
-        if x <= knots[degree] {
-            return degree;
-        }
-
-        // Binary search with branch prediction optimization
-        let mut low = degree;
-        let mut high = n;
-
-        while high - low > 1 {
-            let mid = low + ((high - low) >> 1); // Use bit shift for division by 2
-
-            if x < knots[mid] {
-                high = mid;
-            } else {
-                low = mid;
-            }
-        }
-
-        low
+        crate::bspline_modules::core::find_interval(
+            &self.spline.knot_vector().view(),
+            self.spline.degree(),
+            x,
+        )
     }
 
     /// Fast evaluation at a specific knot span using de Boor's algorithm

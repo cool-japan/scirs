@@ -768,10 +768,16 @@ where
             * F::from(0.5).expect("Failed to convert constant to float");
         let se_z = F::one() / F::from(n - 3).expect("Failed to convert to float").sqrt();
 
-        // Critical value for given confidence level (simplified - would use proper t-distribution)
-        let _alpha =
-            F::one() - F::from(self.config.confidence_level).expect("Failed to convert to float");
-        let z_critical = F::from(1.96).expect("Failed to convert constant to float"); // Approximate for 95% confidence
+        // Two-sided normal critical value for the configured confidence level
+        // (Fisher's z is asymptotically normal; this used to be a fixed 1.96).
+        let level = crate::level_validation::check_open_unit(
+            "confidence_level",
+            self.config.confidence_level,
+        )?;
+        let alpha = F::one() - F::from(level).expect("Failed to convert to float");
+        let z_critical = scirs2_core::numeric::erf::norm_isf_generic(
+            alpha * F::from(0.5).expect("Failed to convert constant to float"),
+        );
 
         let z_lower = z - z_critical * se_z;
         let z_upper = z + z_critical * se_z;

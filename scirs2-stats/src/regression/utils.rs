@@ -1,9 +1,8 @@
 //! Utilities for regression analysis
 
-use crate::error::StatsResult;
+use crate::error::{StatsError, StatsResult};
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use scirs2_core::numeric::Float;
-use scirs2_linalg::inv;
 
 /// Helper functions for working with Float trait to avoid method ambiguity
 /// Returns the absolute value of a Float
@@ -60,68 +59,232 @@ where
     scirs2_core::numeric::Float::sqrt(x)
 }
 
-/// Calculate the standard errors for regression coefficients
-pub(crate) fn calculate_std_errors<F>(
+/// Bound shared by the ordinary-least-squares helpers below.
+pub(crate) trait OlsFloat:
+    Float
+    + std::iter::Sum<Self>
+    + std::fmt::Debug
+    + std::fmt::Display
+    + 'static
+    + scirs2_core::numeric::NumAssign
+    + scirs2_core::ndarray::ScalarOperand
+    + Send
+    + Sync
+{
+}
+
+impl<F> OlsFloat for F where
+    F: Float
+        + std::iter::Sum<F>
+        + std::fmt::Debug
+        + std::fmt::Display
+        + 'static
+        + scirs2_core::numeric::NumAssign
+        + scirs2_core::ndarray::ScalarOperand
+        + Send
+        + Sync
+{
+}
+
+/// The error returned for a design matrix whose coefficients are not
+/// identifiable.
+pub(crate) fn rank_deficient_error(rank: usize, p: usize) -> StatsError {
+    StatsError::ComputationError(format!(
+        "Design matrix is rank-deficient (rank {rank} with {p} predictors): the \
+         coefficients are not identifiable, so their standard errors, t statistics \
+         and confidence intervals do not exist. Remove the collinear predictors, or \
+         use `multilinear_regression` for the minimum-norm least-squares solution"
+    ))
+}
+
+/// Thin SVD of the column-equilibrated design matrix `X D^-1`, where `D` is
+/// the diagonal of the column 2-norms of `X`.
+///
+/// Equilibration makes the rank decision and the conditioning independent of
+/// the units of the columns: scaling a column by any factor leaves `X D^-1`
+/// unchanged. With `X D^-1 = U S V^T`:
+///
+/// * `beta = D^-1 V S^-1 U^T y`,
+/// * `(X^T X)^-1 = D^-1 V S^-2 V^T D^-1`, so
+///   `diag((X^T X)^-1)_j = sum_k (V_jk / s_k)^2 / d_j^2`.
+pub(crate) struct EquilibratedSvd<F> {
+    col_norms: Array1<F>,
+    u: Array2<F>,
+    s: Array1<F>,
+    vt: Array2<F>,
+    rank: usize,
+    p: usize,
+}
+
+impl<F: OlsFloat> EquilibratedSvd<F> {
+    /// Factor `x` (n x p). The numerical rank counts the singular values of
+    /// `X D^-1` above `max(n, p) * eps * s_max`; a zero column makes the
+    /// design rank-deficient by definition.
+    ///
+    /// Errors: empty or non-finite `x`, or an SVD failure (including a
+    /// non-finite singular value).
+    pub(crate) fn new(x: &ArrayView2<F>) -> StatsResult<Self> {
+        let (n, p) = x.dim();
+        if n == 0 || p == 0 {
+            return Err(StatsError::InvalidArgument(
+                "Design matrix must not be empty".to_string(),
+            ));
+        }
+        if x.iter().any(|v| !v.is_finite()) {
+            return Err(StatsError::InvalidArgument(
+                "Design matrix contains NaN or infinite values".to_string(),
+            ));
+        }
+
+        // Column 2-norms, scaled by the column's largest magnitude so that
+        // squaring can neither overflow nor underflow.
+        let mut col_norms = Array1::<F>::zeros(p);
+        for (j, col) in x.columns().into_iter().enumerate() {
+            let big = col.iter().fold(F::zero(), |m, &v| m.max(v.abs()));
+            if big > F::zero() {
+                let ss = col.iter().map(|&v| (v / big) * (v / big)).sum::<F>();
+                col_norms[j] = big * ss.sqrt();
+            }
+        }
+        let zero_columns = col_norms.iter().filter(|&&d| d == F::zero()).count();
+
+        let mut xs = x.to_owned();
+        for (j, mut col) in xs.columns_mut().into_iter().enumerate() {
+            let d = col_norms[j];
+            if d > F::zero() {
+                col.mapv_inplace(|v| v / d);
+            }
+        }
+
+        let (u, s, vt) = scirs2_linalg::svd(&xs.view(), false, None).map_err(|e| {
+            StatsError::ComputationError(format!("SVD of the design matrix failed: {e}"))
+        })?;
+        if s.iter().any(|v| !v.is_finite()) || u.ncols() != s.len() || vt.nrows() != s.len() {
+            return Err(StatsError::ComputationError(
+                "SVD of the design matrix returned non-finite or inconsistent factors".to_string(),
+            ));
+        }
+
+        let s_max = s.iter().fold(F::zero(), |m, &v| m.max(v));
+        let size = F::from(n.max(p)).ok_or_else(|| {
+            StatsError::ComputationError("matrix size not representable".to_string())
+        })?;
+        let tol = size * F::epsilon() * s_max;
+        let rank = if zero_columns > 0 {
+            // A zero column contributes an exact zero singular value.
+            s.iter().filter(|&&v| v > tol).count().min(p - zero_columns)
+        } else {
+            s.iter().filter(|&&v| v > tol).count()
+        };
+
+        Ok(Self {
+            col_norms,
+            u,
+            s,
+            vt,
+            rank,
+            p,
+        })
+    }
+
+    /// Numerical rank of the design.
+    pub(crate) fn rank(&self) -> usize {
+        self.rank
+    }
+
+    /// `Err(rank_deficient_error)` unless the design has full column rank.
+    pub(crate) fn require_full_rank(&self) -> StatsResult<()> {
+        if self.rank < self.p {
+            Err(rank_deficient_error(self.rank, self.p))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Least-squares coefficients `D^-1 V S^-1 U^T y` (full rank only).
+    pub(crate) fn solve(&self, y: &ArrayView1<F>) -> StatsResult<Array1<F>> {
+        self.require_full_rank()?;
+        if y.len() != self.u.nrows() {
+            return Err(StatsError::DimensionMismatch(format!(
+                "Design matrix has {} rows but y has length {}",
+                self.u.nrows(),
+                y.len()
+            )));
+        }
+        let uty = self.u.t().dot(y);
+        let mut beta = Array1::<F>::zeros(self.p);
+        for (k, (&c, &s)) in uty.iter().zip(self.s.iter()).enumerate() {
+            let w = c / s;
+            for j in 0..self.p {
+                beta[j] += self.vt[[k, j]] * w;
+            }
+        }
+        for j in 0..self.p {
+            beta[j] /= self.col_norms[j];
+        }
+        Ok(beta)
+    }
+
+    /// `diag((X^T X)^-1)` from the same factorisation (full rank only).
+    pub(crate) fn inverse_gram_diagonal(&self) -> StatsResult<Array1<F>> {
+        self.require_full_rank()?;
+        let mut diag = Array1::<F>::zeros(self.p);
+        for j in 0..self.p {
+            let mut acc = F::zero();
+            for (k, &s) in self.s.iter().enumerate() {
+                let v = self.vt[[k, j]] / s;
+                acc += v * v;
+            }
+            let d = self.col_norms[j];
+            diag[j] = acc / d / d;
+        }
+        if diag.iter().any(|v| !v.is_finite()) {
+            return Err(StatsError::ComputationError(
+                "Coefficient variances are not representable (overflow)".to_string(),
+            ));
+        }
+        Ok(diag)
+    }
+}
+
+/// Calculate the standard errors of ordinary-least-squares coefficients:
+/// `sqrt(mse * diag((X^T X)^-1))`, with `mse = sum(residuals^2) / df` and
+/// `(X^T X)^-1` taken from the SVD of the column-equilibrated design
+/// ([`EquilibratedSvd`]); `X^T X` is never formed or inverted.
+///
+/// Errors (instead of fabricated values): a rank-deficient design
+/// ([`rank_deficient_error`]), `df == 0`, or a factorisation failure.
+pub(crate) fn calculate_std_errors<F: OlsFloat>(
     x: &ArrayView2<F>,
     residuals: &ArrayView1<F>,
     df: usize,
-) -> StatsResult<Array1<F>>
-where
-    F: Float
-        + std::iter::Sum<F>
-        + std::ops::Div<Output = F>
-        + std::fmt::Debug
-        + 'static
-        + scirs2_core::numeric::NumAssign
-        + scirs2_core::numeric::One
-        + scirs2_core::ndarray::ScalarOperand
-        + std::fmt::Display
-        + Send
-        + Sync,
-{
-    // Calculate the mean squared error of the residuals
-    let mse = residuals
-        .iter()
-        .map(|&r| scirs2_core::numeric::Float::powi(r, 2))
-        .sum::<F>()
-        / F::from(df).expect("Failed to convert to float");
-
-    // Calculate X'X
-    let xtx = x.t().dot(x);
-
-    // Invert X'X to get (X'X)^-1
-    let xtx_inv = match inv(&xtx.view(), None) {
-        Ok(inv_result) => inv_result,
-        Err(_) => {
-            // If inversion fails, return zeros for standard errors
-            return Ok(Array1::<F>::zeros(x.ncols()));
-        }
-    };
-
-    // The diagonal elements of (X'X)^-1 * MSE are the variances of the coefficients
-    let std_errors = xtx_inv
-        .diag()
-        .mapv(|v| scirs2_core::numeric::Float::sqrt(v * mse));
-
-    Ok(std_errors)
+) -> StatsResult<Array1<F>> {
+    if df == 0 {
+        return Err(StatsError::InvalidArgument(
+            "Standard errors need at least one residual degree of freedom".to_string(),
+        ));
+    }
+    let df_f = F::from(df).ok_or_else(|| {
+        StatsError::ComputationError("degrees of freedom not representable".to_string())
+    })?;
+    let mse = residuals.iter().map(|&r| r * r).sum::<F>() / df_f;
+    let diag = EquilibratedSvd::new(x)?.inverse_gram_diagonal()?;
+    Ok(diag.mapv(|v| (v * mse).sqrt()))
 }
 
-/// Calculate t-values for regression coefficients
-pub(crate) fn calculate_t_values<F>(_coefficients: &Array1<F>, stderrors: &Array1<F>) -> Array1<F>
+/// Calculate t-values `coef / se` for regression coefficients.
+///
+/// Plain IEEE division: a zero standard error (an exact fit) gives `±inf`
+/// (or NaN for a zero coefficient), and a NaN standard error gives NaN. No
+/// placeholder value is substituted.
+pub(crate) fn calculate_t_values<F>(coefficients: &Array1<F>, stderrors: &Array1<F>) -> Array1<F>
 where
     F: Float + 'static + std::fmt::Display,
 {
-    // Calculate t-values for each coefficient
-    _coefficients
+    coefficients
         .iter()
         .zip(stderrors.iter())
-        .map(|(&coef, &se)| {
-            if se < F::epsilon() {
-                F::from(1e10).expect("Failed to convert constant to float") // Large t-value for small standard error
-            } else {
-                coef / se
-            }
-        })
+        .map(|(&coef, &se)| coef / se)
         .collect::<Array1<F>>()
 }
 
@@ -195,57 +358,25 @@ where
     }
 }
 
-/// Compute the normal distribution percent point function (inverse CDF)
-pub(crate) fn norm_ppf<F>(p: F) -> F
-where
-    F: Float + 'static + std::fmt::Display,
-{
-    // This is a simplified approximation of the normal inverse CDF
-    // For more accurate calculations, use the special functions in the stats module
-
-    // Handle edge cases
-    let p = p
-        .min(F::from(0.9999).expect("Failed to convert constant to float"))
-        .max(F::from(0.0001).expect("Failed to convert constant to float"));
-
-    // Constants for Abramowitz and Stegun formula
-    let a = [
-        F::from(2.515517).expect("Failed to convert constant to float"),
-        F::from(0.802853).expect("Failed to convert constant to float"),
-        F::from(0.010328).expect("Failed to convert constant to float"),
-    ];
-
-    let b = [
-        F::from(1.432788).expect("Failed to convert constant to float"),
-        F::from(0.189269).expect("Failed to convert constant to float"),
-        F::from(0.001308).expect("Failed to convert constant to float"),
-    ];
-
-    // Calculate intermediate values
-    let p_adj = if p <= F::from(0.5).expect("Failed to convert constant to float") {
-        p
-    } else {
-        F::one() - p
-    };
-    let t = scirs2_core::numeric::Float::sqrt(
-        -F::from(2.0).expect("Failed to convert constant to float")
-            * scirs2_core::numeric::Float::ln(p_adj),
-    );
-
-    // Apply Abramowitz and Stegun approximation
-    let v = t
-        - (a[0] + a[1] * t + a[2] * scirs2_core::numeric::Float::powi(t, 2))
-            / (F::one()
-                + b[0] * t
-                + b[1] * scirs2_core::numeric::Float::powi(t, 2)
-                + b[2] * scirs2_core::numeric::Float::powi(t, 3));
-
-    // Adjust sign for p > 0.5
-    if p <= F::from(0.5).expect("Failed to convert constant to float") {
-        -v
-    } else {
-        v
-    }
+/// Two-sided standard normal critical value for a confidence level `c`:
+/// `z = Phi^{-1}((1 + c) / 2)`, computed as `norm_isf((1 - c) / 2)` so that
+/// `1 + c` is never rounded (`scirs2_core::numeric::erf::norm_isf_generic`).
+///
+/// `name` is the caller's parameter name, used in the error message.
+///
+/// Errors: `c` outside the open interval `(0, 1)` or NaN
+/// ([`crate::level_validation::check_open_unit`]); `c = 1` would give an
+/// infinitely wide interval.
+pub(crate) fn two_sided_z<F: Float + std::fmt::Display>(
+    name: &str,
+    conf_level: F,
+) -> StatsResult<F> {
+    let c = crate::level_validation::check_open_unit(name, conf_level)?;
+    let half = F::from(0.5)
+        .ok_or_else(|| StatsError::ComputationError("0.5 not representable".to_string()))?;
+    Ok(scirs2_core::numeric::erf::norm_isf_generic(
+        (F::one() - c) * half,
+    ))
 }
 
 /// Compute the median absolute deviation from zero for a set of data

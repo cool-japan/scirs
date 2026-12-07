@@ -955,7 +955,9 @@ impl HardwareInfo {
             cpu_cores: num_cpus::get(),
             simd_support: SimdSupport::detect(),
             gpu_available: cfg!(feature = "cuda") || cfg!(feature = "opencl"),
-            total_memory: 16_000_000_000, // 16GB default
+            // 16GB default; saturates on 32-bit targets (e.g. wasm32), where
+            // `usize` cannot hold the value.
+            total_memory: usize::try_from(16_000_000_000_u64).unwrap_or(usize::MAX),
             cache_sizes: CacheSizes {
                 l1: 32_768,    // 32KB
                 l2: 262_144,   // 256KB

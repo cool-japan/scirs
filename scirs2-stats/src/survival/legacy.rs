@@ -58,7 +58,7 @@ impl KaplanMeierEstimator {
         }
 
         if let Some(conf) = confidence_level {
-            check_probability(conf, "confidence_level")?;
+            crate::level_validation::check_open_unit("confidence_level", conf)?;
         }
 
         // Create time-event pairs and sort by time
@@ -148,8 +148,8 @@ impl KaplanMeierEstimator {
         events: &Array1<usize>,
         confidence_level: f64,
     ) -> Result<(Array1<f64>, Array1<f64>)> {
-        let _alpha = 1.0 - confidence_level;
-        let z_score = 1.96; // Approximate 95% CI, should use proper inverse normal for other levels
+        let alpha = 1.0 - confidence_level;
+        let z_score = scirs2_core::numeric::erf::norm_isf(alpha / 2.0);
 
         let mut lower_bounds = Array1::zeros(survival_function.len());
         let mut upper_bounds = Array1::zeros(survival_function.len());
@@ -167,7 +167,12 @@ impl KaplanMeierEstimator {
             }
 
             let s_t = survival_function[i];
-            if s_t > 0.0 {
+            if s_t >= 1.0 {
+                // No event yet: S = 1 with zero Greenwood variance (the
+                // log-log transform is undefined there).
+                lower_bounds[i] = 1.0;
+                upper_bounds[i] = 1.0;
+            } else if s_t > 0.0 {
                 let se = s_t * cumulative_variance.sqrt();
 
                 // Using log-log transformation for better CI properties
@@ -177,8 +182,11 @@ impl KaplanMeierEstimator {
                 let lower_log_log = log_log_s - z_score * se_log_log;
                 let upper_log_log = log_log_s + z_score * se_log_log;
 
-                lower_bounds[i] = (-(-lower_log_log.exp()).exp()).max(0.0);
-                upper_bounds[i] = (-(-upper_log_log.exp()).exp()).min(1.0);
+                // S = exp(-exp(u)) decreases in u, so the upper bound on
+                // log(-log S) gives the LOWER bound on S (these two used to
+                // be swapped, giving lower > upper).
+                lower_bounds[i] = (-(upper_log_log.exp())).exp().max(0.0);
+                upper_bounds[i] = (-(lower_log_log.exp())).exp().min(1.0);
             } else {
                 lower_bounds[i] = 0.0;
                 upper_bounds[i] = 0.0;
@@ -361,30 +369,11 @@ impl LogRankTest {
         // Normal approximation for large df
         if df > 30.0 {
             let z = (x - mean) / std;
-            return 0.5 * (1.0 - Self::erf(z / std::f64::consts::SQRT_2));
+            return scirs2_core::numeric::erf::norm_sf(z);
         }
 
         // Simple exponential approximation for small df
         (-x / mean).exp()
-    }
-
-    /// Error function approximation
-    fn erf(x: f64) -> f64 {
-        // Abramowitz and Stegun approximation
-        let a1 = 0.254829592;
-        let a2 = -0.284496736;
-        let a3 = 1.421413741;
-        let a4 = -1.453152027;
-        let a5 = 1.061405429;
-        let p = 0.3275911;
-
-        let sign = if x >= 0.0 { 1.0 } else { -1.0 };
-        let x = x.abs();
-
-        let t = 1.0 / (1.0 + p * x);
-        let y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * (-x * x).exp();
-
-        sign * y
     }
 }
 
@@ -1128,12 +1117,12 @@ impl ExtendedCoxModel {
 
     /// Compute confidence intervals for coefficients
     pub fn coefficient_confidence_intervals(&self, confidencelevel: f64) -> Result<Array2<f64>> {
-        check_probability(confidencelevel, "confidence_level")?;
+        crate::level_validation::check_open_unit("confidence_level", confidencelevel)?;
 
         let n_features = self.coefficients.len();
         let mut intervals = Array2::zeros((n_features, 2));
-        let _alpha = (1.0 - confidencelevel) / 2.0;
-        let z_critical = 1.96; // Approximate 95% CI
+        let alpha = (1.0 - confidencelevel) / 2.0;
+        let z_critical = scirs2_core::numeric::erf::norm_isf(alpha);
 
         for i in 0..n_features {
             let coeff = self.coefficients[i];

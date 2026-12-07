@@ -1,8 +1,19 @@
 //! Kriging interpolation
 //!
-//! This module provides Kriging (Gaussian process regression) interpolation,
-//! which is particularly useful for geostatistical data and includes
-//! uncertainty quantification.
+//! Ordinary kriging: Gaussian-process regression with an unknown constant
+//! mean.  The data are modelled as `y_i = f(x_i) + e_i` with
+//! `Cov(f(x), f(x')) = C(|x - x'|)` and independent noise `e_i` of variance
+//! `nugget`.  With `K = C(X, X) + nugget I`, `k* = C(x*, X)`, `w = K⁻¹ 1` and
+//! `s = 1ᵀ w`:
+//!
+//! * the mean is the generalized-least-squares estimate `μ = wᵀ y / s`;
+//! * the prediction is `f(x*) = μ + k*ᵀ K⁻¹ (y - μ 1)`;
+//! * the variance is `σ² - k*ᵀ K⁻¹ k* + (1 - wᵀ k*)² / s`, the variance of
+//!   the noise-free field at `x*` including the uncertainty of the mean.
+//!
+//! With `nugget = 0` the predictor interpolates the data and the variance at
+//! a data point is zero; with a positive nugget it smooths.  `K` is factored
+//! once (Cholesky, `O(n³)`); each prediction costs `O(n²)`.
 
 use crate::error::{InterpolateError, InterpolateResult};
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
@@ -35,9 +46,9 @@ pub enum CovarianceFunction {
 
 /// Kriging interpolator for multi-dimensional data
 ///
-/// Implements ordinary Kriging (Gaussian process regression with a constant mean).
+/// Implements ordinary Kriging (Gaussian process regression with an unknown
+/// constant mean); see the [module documentation](self) for the formulas.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct KrigingInterpolator<F: Float + FromPrimitive + Display> {
     /// Points coordinates
     points: Array2<F>,
@@ -49,16 +60,125 @@ pub struct KrigingInterpolator<F: Float + FromPrimitive + Display> {
     sigma_sq: F,
     /// Length scale parameter (l)
     length_scale: F,
-    /// Nugget parameter (small value added to diagonal for numerical stability)
+    /// Nugget parameter (noise variance, added to the diagonal of the covariance matrix)
     nugget: F,
     /// Additional alpha parameter for rational quadratic covariance
     alpha: F,
-    /// Covariance matrix
-    cov_matrix: Array2<F>,
-    /// Solution of the Kriging system
+    /// Lower Cholesky factor `L` of `K = C(X, X) + nugget I`
+    cholesky: Array2<F>,
+    /// `K⁻¹ (y - μ 1)`
     weights: Array1<F>,
-    /// Estimated constant mean
+    /// `K⁻¹ 1`
+    kinv_ones: Array1<F>,
+    /// `1ᵀ K⁻¹ 1`
+    ones_kinv_ones: F,
+    /// Generalized-least-squares estimate of the constant mean
     mean: F,
+}
+
+/// Lower-triangular Cholesky factor of a symmetric matrix, or `None` when a
+/// pivot is not positive beyond its own rounding error (the matrix is not
+/// positive definite to working precision) or not finite.
+pub(crate) fn cholesky_lower<F: Float + FromPrimitive>(a: &Array2<F>) -> Option<Array2<F>> {
+    let n = a.nrows();
+    let mut l = Array2::<F>::zeros((n, n));
+    for j in 0..n {
+        let diagonal = a[[j, j]];
+        let mut pivot = diagonal;
+        for k in 0..j {
+            pivot = pivot - l[[j, k]] * l[[j, k]];
+        }
+        // Each of the j + 1 terms of the pivot is bounded by the diagonal
+        // entry, so a pivot below this bound is rounding noise.
+        let noise = diagonal * F::epsilon() * F::from_usize(j + 2)?;
+        if !pivot.is_finite() || pivot <= noise {
+            return None;
+        }
+        let root = pivot.sqrt();
+        l[[j, j]] = root;
+        for i in (j + 1)..n {
+            let mut sum = a[[i, j]];
+            for k in 0..j {
+                sum = sum - l[[i, k]] * l[[j, k]];
+            }
+            l[[i, j]] = sum / root;
+        }
+    }
+    Some(l)
+}
+
+/// Solves `L v = b` for a lower-triangular `L`.
+pub(crate) fn solve_lower<F: Float>(l: &Array2<F>, b: &Array1<F>) -> Array1<F> {
+    let n = b.len();
+    let mut v = Array1::<F>::zeros(n);
+    for i in 0..n {
+        let mut sum = b[i];
+        for k in 0..i {
+            sum = sum - l[[i, k]] * v[k];
+        }
+        v[i] = sum / l[[i, i]];
+    }
+    v
+}
+
+/// Solves `Lᵀ x = v` for a lower-triangular `L`.
+pub(crate) fn solve_lower_transposed<F: Float>(l: &Array2<F>, v: &Array1<F>) -> Array1<F> {
+    let n = v.len();
+    let mut x = Array1::<F>::zeros(n);
+    for i in (0..n).rev() {
+        let mut sum = v[i];
+        for k in (i + 1)..n {
+            sum = sum - l[[k, i]] * x[k];
+        }
+        x[i] = sum / l[[i, i]];
+    }
+    x
+}
+
+/// Solves `L Lᵀ x = b`.
+fn cholesky_solve<F: Float>(l: &Array2<F>, b: &Array1<F>) -> Array1<F> {
+    solve_lower_transposed(l, &solve_lower(l, b))
+}
+
+fn sum_of<F: Float>(v: &Array1<F>) -> F {
+    v.iter().fold(F::zero(), |acc, &x| acc + x)
+}
+
+fn dot<F: Float>(a: &Array1<F>, b: &Array1<F>) -> F {
+    a.iter()
+        .zip(b.iter())
+        .fold(F::zero(), |acc, (&x, &y)| acc + x * y)
+}
+
+/// Correlation `C(r) / σ²` of a covariance function at the scaled distance
+/// `t = r / length_scale` (`alpha` is the shape parameter of the rational
+/// quadratic covariance, unused by the others)
+pub(crate) fn correlation<F: Float + FromPrimitive>(
+    t: F,
+    covfn: CovarianceFunction,
+    alpha: F,
+) -> F {
+    let constant = |value: f64| F::from_f64(value).unwrap_or_else(F::one);
+    match covfn {
+        // exp(-t²)
+        CovarianceFunction::SquaredExponential => (-t * t).exp(),
+        // exp(-t)
+        CovarianceFunction::Exponential => (-t).exp(),
+        // (1 + √3 t) exp(-√3 t)
+        CovarianceFunction::Matern32 => {
+            let u = constant(3.0).sqrt() * t;
+            (F::one() + u) * (-u).exp()
+        }
+        // (1 + √5 t + 5 t² / 3) exp(-√5 t)
+        CovarianceFunction::Matern52 => {
+            let u = constant(5.0).sqrt() * t;
+            (F::one() + u + constant(5.0) * t * t / constant(3.0)) * (-u).exp()
+        }
+        // (1 + t² / (2 α))^(-α)
+        CovarianceFunction::RationalQuadratic => {
+            (F::one() + t * t / (constant(2.0) * alpha)).powf(-alpha)
+        }
+    }
 }
 
 impl<F: Float + FromPrimitive + Debug + std::fmt::Display> KrigingInterpolator<F> {
@@ -71,12 +191,21 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display> KrigingInterpolator<F
     /// * `cov_fn` - Covariance function to use
     /// * `sigma_sq` - Signal variance parameter (σ²)
     /// * `length_scale` - Length scale parameter (l)
-    /// * `nugget` - Nugget parameter for numerical stability
+    /// * `nugget` - Noise variance of the observations (0 interpolates the data exactly)
     /// * `alpha` - Additional parameter for rational quadratic covariance (only used if cov_fn is RationalQuadratic)
     ///
     /// # Returns
     ///
     /// A new `KrigingInterpolator` object
+    ///
+    /// # Errors
+    ///
+    /// Besides invalid arguments, an error is returned when the covariance
+    /// matrix is not positive definite to working precision — coincident
+    /// points with `nugget = 0`, or points so close together relative to
+    /// `length_scale` that the matrix is numerically singular (the squared
+    /// exponential covariance reaches that soonest).  A larger `nugget` or a
+    /// smaller `length_scale` removes the problem.
     ///
     /// # Examples
     ///
@@ -168,87 +297,67 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display> KrigingInterpolator<F
             ));
         }
 
-        // Compute the covariance matrix
+        if points.iter().any(|v| !v.is_finite()) || values.iter().any(|v| !v.is_finite()) {
+            return Err(InterpolateError::invalid_input(
+                "points and values must be finite".to_string(),
+            ));
+        }
+        if !sigma_sq.is_finite()
+            || !length_scale.is_finite()
+            || !nugget.is_finite()
+            || !alpha.is_finite()
+        {
+            return Err(InterpolateError::invalid_input(
+                "sigma_sq, length_scale, nugget and alpha must be finite".to_string(),
+            ));
+        }
+
+        // K = C(X, X) + nugget I
         let n_points = points.shape()[0];
-        let mut cov_matrix = Array2::zeros((n_points + 1, n_points + 1));
-
-        // Fill the main covariance matrix (K)
+        let mut cov_matrix = Array2::zeros((n_points, n_points));
         for i in 0..n_points {
-            for j in 0..n_points {
-                if i == j {
-                    // Add nugget to diagonal for numerical stability
-                    cov_matrix[[i, j]] = sigma_sq + nugget;
-                } else {
-                    let dist = Self::distance(
-                        &points.slice(scirs2_core::ndarray::s![i, ..]),
-                        &points.slice(scirs2_core::ndarray::s![j, ..]),
-                    );
-                    cov_matrix[[i, j]] =
-                        Self::covariance(dist, sigma_sq, length_scale, cov_fn, alpha);
-                }
+            cov_matrix[[i, i]] = sigma_sq + nugget;
+            for j in 0..i {
+                let dist = Self::distance(
+                    &points.slice(scirs2_core::ndarray::s![i, ..]),
+                    &points.slice(scirs2_core::ndarray::s![j, ..]),
+                );
+                let cov = Self::covariance(dist, sigma_sq, length_scale, cov_fn, alpha);
+                cov_matrix[[i, j]] = cov;
+                cov_matrix[[j, i]] = cov;
             }
         }
 
-        // Fill the constraint part for ordinary Kriging (constant mean)
-        // [ K  1 ] [ w ] = [ y ]
-        // [ 1' 0 ] [ μ ]   [ 0 ]
-        for i in 0..n_points {
-            cov_matrix[[i, n_points]] = F::one();
-            cov_matrix[[n_points, i]] = F::one();
-        }
-        cov_matrix[[n_points, n_points]] = F::zero();
+        let cholesky = cholesky_lower(&cov_matrix).ok_or_else(|| {
+            InterpolateError::ComputationError(
+                "Kriging covariance matrix is not positive definite to working precision \
+                 (coincident or nearly coincident points): increase nugget or decrease length_scale"
+                    .to_string(),
+            )
+        })?;
 
-        // Simple implementation without ndarray-linalg's advanced features
-        // In a real-world implementation, this should use proper numerical solvers
-
-        // Create the right-hand side vector
-        let mut rhs = Array1::zeros(n_points + 1);
-        for i in 0..n_points {
-            rhs[i] = values[i];
-        }
-        // Last element is zero (Lagrange multiplier constraint)
-
-        // For simplicity in this implementation, we'll avoid formal matrix solving
-        // and use a simpler approach for weights
-
-        // This is a simplified solution - in a real implementation, you should use
-        // a proper linear algebra solver for the kriging system
-
-        // For now, we'll compute simple inverse-distance weights as an approximation
-        let mut weights = Array1::zeros(n_points);
-        let mut sum_weights = F::zero();
-
-        for i in 0..n_points {
-            // For each point, weight is 1/distance to all other points
-            let mut w = F::one();
-            for j in 0..n_points {
-                if i != j {
-                    let dist = Self::distance(
-                        &points.slice(scirs2_core::ndarray::s![i, ..]),
-                        &points.slice(scirs2_core::ndarray::s![j, ..]),
-                    );
-                    if dist > F::from_f64(1e-10).expect("Operation failed") {
-                        w = w * (F::one() / dist);
-                    }
-                }
-            }
-            weights[i] = w;
-            sum_weights = sum_weights + w;
+        // w = K⁻¹ 1 and s = 1ᵀ w (positive, K being positive definite)
+        let ones = Array1::from_elem(n_points, F::one());
+        let kinv_ones = cholesky_solve(&cholesky, &ones);
+        let ones_kinv_ones = sum_of(&kinv_ones);
+        if !ones_kinv_ones.is_finite() || ones_kinv_ones <= F::zero() {
+            return Err(InterpolateError::ComputationError(
+                "Kriging system is numerically singular: increase nugget or decrease length_scale"
+                    .to_string(),
+            ));
         }
 
-        // Normalize weights
-        for i in 0..n_points {
-            weights[i] = weights[i] / sum_weights;
-        }
-
-        // Estimate mean as weighted average
-        let mean = {
-            let mut sum = F::zero();
-            for i in 0..n_points {
-                sum = sum + weights[i] * values[i];
-            }
-            sum
-        };
+        // μ = 1ᵀ K⁻¹ y / s, evaluated around the arithmetic mean of the data
+        // so that a large common offset does not cancel in the weights.
+        let n_as_float = F::from_usize(n_points).ok_or_else(|| {
+            InterpolateError::ComputationError("number of points is not representable".to_string())
+        })?;
+        let centre = sum_of(&values.to_owned()) / n_as_float;
+        let centred = values.mapv(|v| v - centre);
+        let shift = sum_of(&cholesky_solve(&cholesky, &centred)) / ones_kinv_ones;
+        let mean = centre + shift;
+        let residual = centred.mapv(|v| v - shift);
+        let weights = cholesky_solve(&cholesky, &residual);
 
         Ok(Self {
             points: points.to_owned(),
@@ -258,8 +367,10 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display> KrigingInterpolator<F
             length_scale,
             nugget,
             alpha,
-            cov_matrix,
+            cholesky,
             weights,
+            kinv_ones,
+            ones_kinv_ones,
             mean,
         })
     }
@@ -276,38 +387,7 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display> KrigingInterpolator<F
 
     /// Evaluate the covariance function
     fn covariance(r: F, sigma_sq: F, length_scale: F, covfn: CovarianceFunction, alpha: F) -> F {
-        let scaled_dist = r / length_scale;
-
-        match covfn {
-            CovarianceFunction::SquaredExponential => {
-                // σ² exp(-r²/l²)
-                sigma_sq * (-scaled_dist * scaled_dist).exp()
-            }
-            CovarianceFunction::Exponential => {
-                // σ² exp(-r/l)
-                sigma_sq * (-scaled_dist).exp()
-            }
-            CovarianceFunction::Matern32 => {
-                // σ² (1 + √3r/l) exp(-√3r/l)
-                let sqrt3_r_l = F::from_f64(3.0).expect("Operation failed").sqrt() * scaled_dist;
-                sigma_sq * (F::one() + sqrt3_r_l) * (-sqrt3_r_l).exp()
-            }
-            CovarianceFunction::Matern52 => {
-                // σ² (1 + √5r/l + 5r²/(3l²)) exp(-√5r/l)
-                let sqrt5_r_l = F::from_f64(5.0).expect("Operation failed").sqrt() * scaled_dist;
-                let factor = F::one()
-                    + sqrt5_r_l
-                    + F::from_f64(5.0).expect("Operation failed") * scaled_dist * scaled_dist
-                        / F::from_f64(3.0).expect("Operation failed");
-                sigma_sq * factor * (-sqrt5_r_l).exp()
-            }
-            CovarianceFunction::RationalQuadratic => {
-                // σ² (1 + r²/(2αl²))^(-α)
-                let r_sq_div_2al_sq = scaled_dist * scaled_dist
-                    / (F::from_f64(2.0).expect("Operation failed") * alpha);
-                sigma_sq * (F::one() + r_sq_div_2al_sq).powf(-alpha)
-            }
-        }
+        sigma_sq * correlation(r / length_scale, covfn, alpha)
     }
 
     /// Predict at new points with uncertainty quantification
@@ -318,12 +398,15 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display> KrigingInterpolator<F
     ///
     /// # Returns
     ///
-    /// Predicted values and their associated variances
+    /// The predicted values of the noise-free field and their variances
+    /// (`σ² - k*ᵀ K⁻¹ k* + (1 - 1ᵀ K⁻¹ k*)² / (1ᵀ K⁻¹ 1)`).  Far from the data
+    /// the prediction tends to the estimated mean and the variance to
+    /// `σ² + 1 / (1ᵀ K⁻¹ 1)`.
     pub fn predict(&self, querypoints: &ArrayView2<F>) -> InterpolateResult<PredictionResult<F>> {
         // Check dimensions
         if querypoints.shape()[1] != self.points.shape()[1] {
             return Err(InterpolateError::invalid_input(
-                "query _points must have the same dimension as sample _points".to_string(),
+                "query points must have the same dimension as sample points".to_string(),
             ));
         }
 
@@ -332,12 +415,12 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display> KrigingInterpolator<F
 
         let mut values = Array1::zeros(n_query);
         let mut variances = Array1::zeros(n_query);
+        let mut k_star = Array1::zeros(n_points);
 
         for i in 0..n_query {
             let query_point = querypoints.slice(scirs2_core::ndarray::s![i, ..]);
 
-            // Compute covariance vector between query point and training _points
-            let mut k_star = Array1::zeros(n_points);
+            // Covariances between the query point and the sample points
             for j in 0..n_points {
                 let sample_point = self.points.slice(scirs2_core::ndarray::s![j, ..]);
                 let dist = Self::distance(&query_point, &sample_point);
@@ -350,34 +433,16 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display> KrigingInterpolator<F
                 );
             }
 
-            // Calculate the prediction: mean + k_star' * weights
-            let mut prediction = self.mean;
-            for j in 0..n_points {
-                prediction = prediction + k_star[j] * self.weights[j];
-            }
-            values[i] = prediction;
+            values[i] = self.mean + dot(&k_star, &self.weights);
 
-            // Simplified variance estimation without Cholesky decomposition
-            // In real implementation, this should use the full covariance matrix
+            // k*ᵀ K⁻¹ k* = |L⁻¹ k*|²
+            let half_solve = solve_lower(&self.cholesky, &k_star);
+            let explained = dot(&half_solve, &half_solve);
+            let mean_term = F::one() - dot(&self.kinv_ones, &k_star);
+            let variance = self.sigma_sq - explained + mean_term * mean_term / self.ones_kinv_ones;
 
-            // Compute the average distance to known _points
-            let mut avg_dist = F::zero();
-            let mut min_dist = F::infinity();
-
-            for j in 0..n_points {
-                let sample_point = self.points.slice(scirs2_core::ndarray::s![j, ..]);
-                let dist = Self::distance(&query_point, &sample_point);
-                avg_dist = avg_dist + dist;
-                min_dist = if dist < min_dist { dist } else { min_dist };
-            }
-            let _avg_dist = avg_dist / F::from_usize(n_points).expect("Operation failed");
-
-            // Calculate variance based on distances
-            // For _points far from any known points, variance increases
-            // For _points near known points, variance decreases
-            // This is a simplified model - real kriging variance uses matrix algebra
-            let variance = self.sigma_sq * (F::one() - (-min_dist / self.length_scale).exp());
-
+            // The exact value is non-negative; rounding can leave a tiny
+            // negative number at (or next to) a sample point.
             variances[i] = if variance < F::zero() {
                 F::zero()
             } else {
@@ -389,6 +454,22 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display> KrigingInterpolator<F
             value: values,
             variance: variances,
         })
+    }
+
+    /// Generalized-least-squares estimate of the constant mean
+    /// (`1ᵀ K⁻¹ y / 1ᵀ K⁻¹ 1`), the value the prediction tends to far from the data
+    pub fn mean(&self) -> F {
+        self.mean
+    }
+
+    /// Get the sample points
+    pub fn points(&self) -> &Array2<F> {
+        &self.points
+    }
+
+    /// Get the sample values
+    pub fn values(&self) -> &Array1<F> {
+        &self.values
     }
 
     /// Get the covariance function type
@@ -406,7 +487,7 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display> KrigingInterpolator<F
         self.length_scale
     }
 
-    /// Get the nugget parameter
+    /// Get the nugget parameter (noise variance)
     pub fn nugget(&self) -> F {
         self.nugget
     }
@@ -426,7 +507,7 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display> KrigingInterpolator<F
 /// * `cov_fn` - Covariance function to use
 /// * `sigma_sq` - Signal variance parameter (σ²)
 /// * `length_scale` - Length scale parameter (l)
-/// * `nugget` - Nugget parameter for numerical stability
+/// * `nugget` - Noise variance of the observations (0 interpolates the data exactly)
 /// * `alpha` - Additional parameter for rational quadratic covariance (only used if cov_fn is RationalQuadratic)
 ///
 /// # Returns
@@ -495,47 +576,82 @@ mod tests {
     // テスト用アサーション
     use scirs2_core::ndarray::array;
 
+    // The constants below are rows of `tests/data/kriging_reference.json`
+    // (cases `unit_square_paraboloid`, `parabola_1d` and `unit_square_plane`),
+    // generated by `scripts/reference_values/gen_interpolate_kriging.py`
+    // (mpmath, 60 digits, two formulations of the kriging system).
+
     #[test]
     fn test_kriging_interpolator_exact() {
-        // Create 2D points
+        // z = x² + y² on the corners and the centre of the unit square
         let points = Array2::from_shape_vec(
             (5, 2),
             vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.5, 0.5],
         )
-        .expect("Operation failed");
-
-        // Create values at those points (z = x² + y²)
+        .expect("5 x 2 points");
         let values = array![0.0, 1.0, 1.0, 2.0, 0.5];
 
-        // Create Kriging interpolators with different covariance functions
-        let interp_se = KrigingInterpolator::new(
+        let nugget = 1e-10;
+        let interp = KrigingInterpolator::new(
             &points.view(),
             &values.view(),
             CovarianceFunction::SquaredExponential,
             1.0,
-            1.0,
-            1e-10,
+            0.5,
+            nugget,
             1.0,
         )
-        .expect("Operation failed");
+        .expect("positive definite covariance matrix");
+        assert!((interp.mean() - 9.3733055743828886e-1).abs() < 1e-13);
 
-        // Test interpolation at the sample points
-        // The interpolator should exactly reproduce the sample values
-        let result_se = interp_se.predict(&points.view()).expect("Operation failed");
-
+        // With a nugget of 1e-10 the predictor passes within about 1e-10 of
+        // the data, and the variance left at a sample is the nugget.
+        let at_samples = interp.predict(&points.view()).expect("prediction");
         for i in 0..values.len() {
-            // Using a larger epsilon for our simplified algorithm
-            assert!((result_se.value[i] - values[i]).abs() < 2.0);
-            // Variance at observed points should be close to nugget
-            assert!(result_se.variance[i] < 1e-6);
+            assert!(
+                (at_samples.value[i] - values[i]).abs() < 2e-10,
+                "sample {i}: {}",
+                at_samples.value[i]
+            );
+            assert!(
+                (at_samples.variance[i] - nugget).abs() < 1e-13,
+                "sample {i}: variance {}",
+                at_samples.variance[i]
+            );
+        }
+
+        let queries = Array2::from_shape_vec((3, 2), vec![0.25, 0.25, 0.5, 0.0, 2.0, 2.0])
+            .expect("3 x 2 queries");
+        let want_values = [
+            1.3379372241528867e-1,
+            4.8473870946312918e-1,
+            9.3770854307166944e-1,
+        ];
+        let want_variances = [
+            3.4815158170232965e-1,
+            6.6037923820395400e-1,
+            1.2435645885836384,
+        ];
+        let result = interp.predict(&queries.view()).expect("prediction");
+        for i in 0..3 {
+            assert!(
+                (result.value[i] - want_values[i]).abs() < 1e-13,
+                "query {i}: value {}",
+                result.value[i]
+            );
+            assert!(
+                (result.variance[i] - want_variances[i]).abs() < 1e-13,
+                "query {i}: variance {}",
+                result.variance[i]
+            );
         }
     }
 
     #[test]
     fn test_kriging_interpolator_prediction() {
-        // Simple 1D case: y = x²
-        let points = Array2::from_shape_vec((5, 1), vec![0.0, 1.0, 2.0, 3.0, 4.0])
-            .expect("Operation failed");
+        // y = x² at 0, 1, 2, 3, 4
+        let points =
+            Array2::from_shape_vec((5, 1), vec![0.0, 1.0, 2.0, 3.0, 4.0]).expect("5 x 1 points");
         let values = array![0.0, 1.0, 4.0, 9.0, 16.0];
 
         let interp = KrigingInterpolator::new(
@@ -547,23 +663,192 @@ mod tests {
             1e-10,
             1.0,
         )
-        .expect("Operation failed");
+        .expect("positive definite covariance matrix");
+        assert!((interp.mean() - 6.6026708981776983).abs() < 1e-12);
 
-        // Test at some intermediate points
-        let test_points =
-            Array2::from_shape_vec((3, 1), vec![0.5, 1.5, 3.5]).expect("Operation failed");
-        let expected = array![0.25, 2.25, 12.25]; // x²
+        // The kriging predictor of this model is not the parabola: between
+        // the samples it is pulled towards the mean, and far away it is the
+        // mean.
+        let queries =
+            Array2::from_shape_vec((5, 1), vec![0.5, 1.5, 3.5, 6.0, 100.0]).expect("5 x 1 queries");
+        let want_values = [
+            3.5522776391291666e-2,
+            2.4313239044525353,
+            1.3182470236816659e+1,
+            8.0335465977911901,
+            6.6026708981776983,
+        ];
+        let want_variances = [
+            9.0148582935847142e-2,
+            8.2243388626212573e-2,
+            9.0148582935847142e-2,
+            1.2772394543763970,
+            1.3850078858386871,
+        ];
+        let result = interp.predict(&queries.view()).expect("prediction");
+        for i in 0..want_values.len() {
+            assert!(
+                (result.value[i] - want_values[i]).abs() < 1e-12,
+                "query {i}: value {}",
+                result.value[i]
+            );
+            assert!(
+                (result.variance[i] - want_variances[i]).abs() < 1e-13,
+                "query {i}: variance {}",
+                result.variance[i]
+            );
+        }
+    }
 
-        let result = interp
-            .predict(&test_points.view())
-            .expect("Operation failed");
+    /// The kriging weights sum to one, so constant data are reproduced
+    /// everywhere — at the samples, between them and far away.
+    #[test]
+    fn constant_data_give_the_constant() {
+        let points = Array2::from_shape_vec(
+            (6, 2),
+            vec![0.0, 0.0, 1.0, 0.1, 0.2, 0.9, 0.8, 0.7, 0.4, 0.3, 0.6, 0.95],
+        )
+        .expect("6 x 2 points");
+        let values = Array1::from_elem(6, 7.25);
+        let queries = Array2::from_shape_vec((4, 2), vec![0.5, 0.5, 0.0, 0.0, 3.0, -2.0, 1e5, 1e5])
+            .expect("4 x 2 queries");
+        for cov_fn in [
+            CovarianceFunction::SquaredExponential,
+            CovarianceFunction::Exponential,
+            CovarianceFunction::Matern32,
+            CovarianceFunction::Matern52,
+            CovarianceFunction::RationalQuadratic,
+        ] {
+            for nugget in [0.0, 0.05] {
+                let interp = KrigingInterpolator::new(
+                    &points.view(),
+                    &values.view(),
+                    cov_fn,
+                    2.0,
+                    0.4,
+                    nugget,
+                    1.5,
+                )
+                .expect("positive definite covariance matrix");
+                assert!((interp.mean() - 7.25).abs() < 1e-13, "{cov_fn:?}");
+                let result = interp.predict(&queries.view()).expect("prediction");
+                for i in 0..4 {
+                    assert!(
+                        (result.value[i] - 7.25).abs() < 1e-13,
+                        "{cov_fn:?} nugget {nugget} query {i}: {}",
+                        result.value[i]
+                    );
+                }
+            }
+        }
+    }
 
-        // Check predictions are close to expected values
-        for i in 0..expected.len() {
-            // Using a larger epsilon for our simplified algorithm
-            assert!((result.value[i] - expected[i]).abs() < 20.0); // Increased tolerance
-                                                                   // Variance should be higher away from data points
-            assert!(result.variance[i] > 0.0);
+    /// The predictor is linear in the data and the variance does not depend
+    /// on them.
+    #[test]
+    fn prediction_is_linear_in_the_data() {
+        let points =
+            Array2::from_shape_vec((5, 1), vec![0.0, 0.3, 0.45, 0.8, 1.0]).expect("5 x 1 points");
+        let first = array![1.0, -2.0, 0.5, 3.0, 0.25];
+        let second = array![0.5, 0.75, -1.5, 2.0, 4.0];
+        let combined = &first * 2.0 - &second * 3.0;
+        let queries =
+            Array2::from_shape_vec((4, 1), vec![-0.5, 0.1, 0.6, 1.7]).expect("4 x 1 queries");
+        let fit = |values: &Array1<f64>| {
+            KrigingInterpolator::new(
+                &points.view(),
+                &values.view(),
+                CovarianceFunction::Matern32,
+                1.3,
+                0.35,
+                0.02,
+                1.0,
+            )
+            .expect("positive definite covariance matrix")
+            .predict(&queries.view())
+            .expect("prediction")
+        };
+        let (p1, p2, p3) = (fit(&first), fit(&second), fit(&combined));
+        for i in 0..4 {
+            let want = 2.0 * p1.value[i] - 3.0 * p2.value[i];
+            assert!((p3.value[i] - want).abs() < 1e-13, "query {i}");
+            assert_eq!(p1.variance[i], p2.variance[i]);
+            assert_eq!(p1.variance[i], p3.variance[i]);
+        }
+    }
+
+    #[test]
+    fn invalid_input_is_rejected() {
+        let points = Array2::from_shape_vec((3, 1), vec![0.0, 1.0, 2.0]).expect("3 x 1 points");
+        let values = array![1.0, 2.0, 3.0];
+        let build = |sigma_sq: f64, length_scale: f64, nugget: f64, alpha: f64| {
+            KrigingInterpolator::new(
+                &points.view(),
+                &values.view(),
+                CovarianceFunction::RationalQuadratic,
+                sigma_sq,
+                length_scale,
+                nugget,
+                alpha,
+            )
+        };
+        assert!(build(1.0, 1.0, 0.0, 1.0).is_ok());
+        assert!(build(0.0, 1.0, 0.0, 1.0).is_err());
+        assert!(build(1.0, 0.0, 0.0, 1.0).is_err());
+        assert!(build(1.0, 1.0, -1e-3, 1.0).is_err());
+        assert!(build(1.0, 1.0, 0.0, 0.0).is_err());
+        assert!(build(f64::NAN, 1.0, 0.0, 1.0).is_err());
+        assert!(build(1.0, f64::INFINITY, 0.0, 1.0).is_err());
+        assert!(build(1.0, 1.0, f64::NAN, 1.0).is_err());
+
+        let with_nan = array![1.0, f64::NAN, 3.0];
+        assert!(KrigingInterpolator::new(
+            &points.view(),
+            &with_nan.view(),
+            CovarianceFunction::Exponential,
+            1.0,
+            1.0,
+            0.0,
+            1.0,
+        )
+        .is_err());
+
+        let short = array![1.0, 2.0];
+        assert!(KrigingInterpolator::new(
+            &points.view(),
+            &short.view(),
+            CovarianceFunction::Exponential,
+            1.0,
+            1.0,
+            0.0,
+            1.0,
+        )
+        .is_err());
+
+        let interp = build(1.0, 1.0, 0.0, 1.0).expect("valid model");
+        let wrong_dimension = Array2::<f64>::zeros((1, 2));
+        assert!(interp.predict(&wrong_dimension.view()).is_err());
+    }
+
+    #[test]
+    fn single_precision_interpolates() {
+        let points =
+            Array2::from_shape_vec((4, 1), vec![0.0_f32, 1.0, 2.5, 4.0]).expect("4 x 1 points");
+        let values = array![1.0_f32, 3.0, 2.0, 5.0];
+        let interp = KrigingInterpolator::new(
+            &points.view(),
+            &values.view(),
+            CovarianceFunction::Exponential,
+            1.0,
+            1.5,
+            0.0,
+            1.0,
+        )
+        .expect("positive definite covariance matrix");
+        let result = interp.predict(&points.view()).expect("prediction");
+        for i in 0..4 {
+            assert!((result.value[i] - values[i]).abs() < 1e-5);
+            assert!(result.variance[i] < 1e-5);
         }
     }
 
@@ -674,14 +959,11 @@ mod tests {
 
     #[test]
     fn test_make_kriging_interpolator() {
-        // Create 2D points
+        // z = x + y on the corners of the unit square
         let points = Array2::from_shape_vec((4, 2), vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0])
-            .expect("Operation failed");
-
-        // Create values at those points (z = x + y)
+            .expect("4 x 2 points");
         let values = array![0.0, 1.0, 1.0, 2.0];
 
-        // Create a Kriging interpolator
         let interp = make_kriging_interpolator(
             &points.view(),
             &values.view(),
@@ -691,15 +973,30 @@ mod tests {
             1e-10,
             1.0,
         )
-        .expect("Operation failed");
+        .expect("positive definite covariance matrix");
 
-        // Test at a point (0.5, 0.5) which should be interpolated to 1.0
-        let test_point = Array2::from_shape_vec((1, 2), vec![0.5, 0.5]).expect("Operation failed");
-        let result = interp
-            .predict(&test_point.view())
-            .expect("Operation failed");
-
-        // Using a larger epsilon for our simplified algorithm
-        assert!((result.value[0] - 1.0).abs() < 2.0);
+        // By symmetry the centre of the square gets the mean of the data, 1;
+        // (0.5, 0) lies on an edge whose ends carry 0 and 1.
+        let queries = Array2::from_shape_vec((3, 2), vec![0.5, 0.5, 0.5, 0.0, 1.5, 1.5])
+            .expect("3 x 2 queries");
+        let want_values = [1.0, 6.3873731573434254e-1, 1.1353806831528326];
+        let want_variances = [
+            9.8857111865311733e-1,
+            7.5415735137139900e-1,
+            1.1776227534934397,
+        ];
+        let result = interp.predict(&queries.view()).expect("prediction");
+        for i in 0..3 {
+            assert!(
+                (result.value[i] - want_values[i]).abs() < 1e-13,
+                "query {i}: value {}",
+                result.value[i]
+            );
+            assert!(
+                (result.variance[i] - want_variances[i]).abs() < 1e-13,
+                "query {i}: variance {}",
+                result.variance[i]
+            );
+        }
     }
 }

@@ -112,6 +112,8 @@ pub use api::{
     cubic_spline_scipy,
     make_interp_spline,
     interp1d_scipy,
+    interp1d_scipy_with,
+    Interp1dFill,
     cubic_spline_second_derivative,
     cubic_spline_parabolic_runout,
 };
@@ -212,10 +214,16 @@ mod tests {
 
     #[test]
     fn test_error_handling() {
+        // Two points are accepted (as in SciPy): the natural spline is the chord.
         let x = array![0.0, 1.0];
         let y = array![0.0, 1.0];
+        let line = CubicSpline::new(&x.view(), &y.view()).expect("two-point spline");
+        assert_abs_diff_eq!(line.evaluate(0.25).expect("eval"), 0.25, epsilon = 1e-15);
+        assert_abs_diff_eq!(line.derivative_n(0.25, 2).expect("d2"), 0.0, epsilon = 1e-15);
 
         // Should fail with insufficient points
+        let x = array![0.0];
+        let y = array![0.0];
         assert!(CubicSpline::new(&x.view(), &y.view()).is_err());
 
         let x = array![0.0, 1.0, 2.0, 3.0];

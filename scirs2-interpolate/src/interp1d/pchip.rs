@@ -28,7 +28,14 @@ pub enum PchipExtrapolateMode {
 /// to be continuous, but the second derivatives may jump at the knot points.
 ///
 /// The algorithm determines the derivatives at points x_k by using the PCHIP algorithm
-/// from Fritsch and Butland (1984).
+/// from Fritsch and Butland (1984), exactly as `scipy.interpolate.PchipInterpolator` does:
+/// an interior derivative is zero where the two adjacent secant slopes have opposite signs
+/// or one of them is exactly zero, and the weighted harmonic mean of the two slopes
+/// otherwise; the end derivatives use the shape-preserving three-point formula of Moler.
+/// No absolute thresholds are involved, so data of any magnitude is treated alike.
+///
+/// Outside the data range (with `extrapolate = true`) the default is a *linear*
+/// continuation, unlike SciPy; see [`PchipExtrapolateMode`].
 ///
 /// # References
 ///
@@ -56,7 +63,15 @@ impl<F: Float + FromPrimitive + Debug> PchipInterpolator<F> {
     ///
     /// * `x` - The x coordinates (must be sorted in ascending order)
     /// * `y` - The y coordinates (must have the same length as x)
-    /// * `extrapolate` - Whether to extrapolate beyond the data range
+    /// * `extrapolate` - If `false`, evaluating outside `[x[0], x[n-1]]` returns an
+    ///   [`InterpolateError::OutOfBounds`] error.  If `true`, points outside the range are
+    ///   extrapolated **linearly** with the end-point derivative
+    ///   ([`PchipExtrapolateMode::Linear`], the default of this constructor), which stays
+    ///   bounded far from the data.  This differs from
+    ///   `scipy.interpolate.PchipInterpolator(extrapolate=True)`, which continues the end
+    ///   cubic; call [`with_extrapolate_mode`](Self::with_extrapolate_mode) with
+    ///   [`PchipExtrapolateMode::Polynomial`] for SciPy's behaviour.  (The two agree at the
+    ///   end point itself and in value and slope there, but not further out.)
     ///
     /// # Returns
     ///
@@ -101,9 +116,9 @@ impl<F: Float + FromPrimitive + Debug> PchipInterpolator<F> {
             ));
         }
 
-        // Check that x is sorted
+        // Check that x is strictly increasing (also rejects NaN)
         for i in 1..x.len() {
-            if x[i] <= x[i - 1] {
+            if x[i].partial_cmp(&x[i - 1]) != Some(std::cmp::Ordering::Greater) {
                 return Err(InterpolateError::invalid_input(
                     "x values must be sorted in ascending order".to_string(),
                 ));
@@ -115,7 +130,7 @@ impl<F: Float + FromPrimitive + Debug> PchipInterpolator<F> {
         let y_arr = y.to_owned();
 
         // Compute derivatives at points
-        let derivatives = Self::find_derivatives(&x_arr, &y_arr)?;
+        let derivatives = pchip_derivatives(&x_arr, &y_arr);
 
         Ok(PchipInterpolator {
             x: x_arr,
@@ -177,49 +192,19 @@ impl<F: Float + FromPrimitive + Debug> PchipInterpolator<F> {
             return Ok(self.y[n - 1]);
         }
 
-        // Find the segment index
-        let idx = if is_extrapolating {
-            // Polynomial extrapolation: use boundary segment
-            if xnew < self.x[0] {
-                0
-            } else {
-                n - 2
-            }
-        } else {
-            // In-bounds: binary/linear search
-            let mut seg = 0;
-            for i in 0..n - 1 {
-                if xnew >= self.x[i] && xnew <= self.x[i + 1] {
-                    seg = i;
-                    break;
-                }
-            }
-            seg
-        };
+        // Find the segment index (binary search; the end segments serve extrapolation)
+        let idx = find_segment(&self.x, xnew);
 
-        // Get coordinates and derivatives for the segment
-        let x1 = self.x[idx];
-        let x2 = self.x[idx + 1];
-        let y1 = self.y[idx];
-        let y2 = self.y[idx + 1];
-        let d1 = self.derivatives[idx];
-        let d2 = self.derivatives[idx + 1];
-
-        // Normalized position within the interval [x1, x2]
-        // For polynomial extrapolation t may be outside [0,1]
-        let h = x2 - x1;
-        let t = (xnew - x1) / h;
-
-        // Compute Hermite basis functions
-        let h00 = Self::h00(t);
-        let h10 = Self::h10(t);
-        let h01 = Self::h01(t);
-        let h11 = Self::h11(t);
-
-        // Evaluate cubic Hermite polynomial
-        let result = h00 * y1 + h10 * h * d1 + h01 * y2 + h11 * h * d2;
-
-        Ok(result)
+        // For polynomial extrapolation the Hermite parameter lies outside [0, 1]
+        Ok(hermite_eval(
+            self.x[idx],
+            self.x[idx + 1],
+            self.y[idx],
+            self.y[idx + 1],
+            self.derivatives[idx],
+            self.derivatives[idx + 1],
+            xnew,
+        ))
     }
 
     /// Evaluate the interpolation at multiple points
@@ -244,153 +229,6 @@ impl<F: Float + FromPrimitive + Debug> PchipInterpolator<F> {
         Ok(result)
     }
 
-    /// Hermite basis function h₀₀(t)
-    fn h00(t: F) -> F {
-        let two = F::from_f64(2.0).expect("Operation failed");
-        let three = F::from_f64(3.0).expect("Operation failed");
-        (two * t * t * t) - (three * t * t) + F::one()
-    }
-
-    /// Hermite basis function h₁₀(t)
-    fn h10(t: F) -> F {
-        let two = F::from_f64(2.0).expect("Operation failed");
-        // three is not used in this function
-        (t * t * t) - (two * t * t) + t
-    }
-
-    /// Hermite basis function h₀₁(t)
-    fn h01(t: F) -> F {
-        let two = F::from_f64(2.0).expect("Operation failed");
-        let three = F::from_f64(3.0).expect("Operation failed");
-        -(two * t * t * t) + (three * t * t)
-    }
-
-    /// Hermite basis function h₁₁(t)
-    fn h11(t: F) -> F {
-        // No constants needed for this function
-        (t * t * t) - (t * t)
-    }
-
-    /// Helper for edge case derivative estimation
-    ///
-    /// # Arguments
-    ///
-    /// * `h0` - Spacing: x[1] - x[0] for the first point, or x[n-1] - x[n-2] for the last point
-    /// * `h1` - Spacing: x[2] - x[1] for the first point, or x[n] - x[n-1] for the last point
-    /// * `m0` - Slope of the first segment
-    /// * `m1` - Slope of the second segment
-    ///
-    /// # Returns
-    ///
-    /// The estimated derivative at the endpoint
-    fn edge_case(h0: F, h1: F, m0: F, m1: F) -> F {
-        // One-sided three-point estimate for the derivative
-        let two = F::from_f64(2.0).expect("Operation failed");
-        let three = F::from_f64(3.0).expect("Operation failed");
-
-        let d = ((two * h0 + h1) * m0 - h0 * m1) / (h0 + h1);
-
-        // Try to preserve shape
-        let sign_d = if d >= F::zero() { F::one() } else { -F::one() };
-        let sign_m0 = if m0 >= F::zero() { F::one() } else { -F::one() };
-        let sign_m1 = if m1 >= F::zero() { F::one() } else { -F::one() };
-
-        // If the signs are different or abs(d) > 3*abs(m0), adjust d
-        if sign_d != sign_m0 {
-            F::zero()
-        } else if (sign_m0 != sign_m1) && (d.abs() > three * m0.abs()) {
-            three * m0
-        } else {
-            d
-        }
-    }
-
-    /// Compute derivatives at points for PCHIP interpolation
-    ///
-    /// # Arguments
-    ///
-    /// * `x` - X coordinates
-    /// * `y` - Y coordinates
-    ///
-    /// # Returns
-    ///
-    /// Array of derivatives, one for each point in x
-    fn find_derivatives(x: &Array1<F>, y: &Array1<F>) -> InterpolateResult<Array1<F>> {
-        let n = x.len();
-        let mut derivatives = Array1::zeros(n);
-
-        // Handle special case: only two points, use linear interpolation
-        if n == 2 {
-            let slope = (y[1] - y[0]) / (x[1] - x[0]);
-            derivatives[0] = slope;
-            derivatives[1] = slope;
-            return Ok(derivatives);
-        }
-
-        // Calculate slopes between segments: m_k = (y_{k+1} - y_k) / (x_{k+1} - x_k)
-        let mut slopes = Array1::zeros(n - 1);
-        for i in 0..n - 1 {
-            slopes[i] = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
-        }
-
-        // Calculate spacings: h_k = x_{k+1} - x_k
-        let mut h = Array1::zeros(n - 1);
-        for i in 0..n - 1 {
-            h[i] = x[i + 1] - x[i];
-        }
-
-        // For interior points, use PCHIP formula
-        let two = F::from_f64(2.0).expect("Operation failed");
-
-        for i in 1..n - 1 {
-            // Determine if slopes have different signs or if either is zero
-            let prev_slope = slopes[i - 1];
-            let curr_slope = slopes[i];
-
-            let sign_prev = if prev_slope > F::zero() {
-                F::one()
-            } else if prev_slope < F::zero() {
-                -F::one()
-            } else {
-                F::zero()
-            };
-
-            let sign_curr = if curr_slope > F::zero() {
-                F::one()
-            } else if curr_slope < F::zero() {
-                -F::one()
-            } else {
-                F::zero()
-            };
-
-            // If signs are different or either slope is zero, set derivative to zero
-            if sign_prev * sign_curr <= F::zero() {
-                derivatives[i] = F::zero();
-            } else {
-                // Use weighted harmonic mean
-                let w1 = two * h[i] + h[i - 1];
-                let w2 = h[i] + two * h[i - 1];
-
-                // Compute harmonic mean
-                if prev_slope.abs() < F::epsilon() || curr_slope.abs() < F::epsilon() {
-                    derivatives[i] = F::zero();
-                } else {
-                    let whmean_inv = (w1 / prev_slope + w2 / curr_slope) / (w1 + w2);
-                    derivatives[i] = F::one() / whmean_inv;
-                }
-            }
-        }
-
-        // Special case: endpoints
-        // For the first point
-        derivatives[0] = Self::edge_case(h[0], h[1], slopes[0], slopes[1]);
-
-        // For the last point
-        derivatives[n - 1] = Self::edge_case(h[n - 2], h[n - 3], slopes[n - 2], slopes[n - 3]);
-
-        Ok(derivatives)
-    }
-
     /// Convert the Hermite representation to power-basis piecewise-cubic coefficients.
     ///
     /// Returns `(breakpoints, coeffs)` where `coeffs` has shape `(n_seg, 4)` and
@@ -412,34 +250,126 @@ impl<F: Float + FromPrimitive + Debug> PchipInterpolator<F> {
         }
         let n_seg = n - 1;
         let mut coeffs = scirs2_core::ndarray::Array2::<F>::zeros((n_seg, 4));
-        let two = F::from_f64(2.0).ok_or_else(|| {
-            crate::error::InterpolateError::ComputationError(
-                "failed to convert 2.0 to float".to_string(),
-            )
-        })?;
-        let three = F::from_f64(3.0).ok_or_else(|| {
-            crate::error::InterpolateError::ComputationError(
-                "failed to convert 3.0 to float".to_string(),
-            )
-        })?;
+        let two = F::one() + F::one();
         for i in 0..n_seg {
             let h = self.x[i + 1] - self.x[i];
-            let y0 = self.y[i];
-            let y1 = self.y[i + 1];
+            let slope = (self.y[i + 1] - self.y[i]) / h;
             let m0 = self.derivatives[i];
             let m1 = self.derivatives[i + 1];
-            // Power-basis: a + b*t + c*t^2 + d*t^3, t = x - x_i
-            let a = y0;
-            let b = m0;
-            let c = (three * (y1 - y0) / h - two * m0 - m1) / h;
-            let d = (two * (y0 - y1) / h + m0 + m1) / (h * h);
-            coeffs[[i, 0]] = a;
-            coeffs[[i, 1]] = b;
-            coeffs[[i, 2]] = c;
-            coeffs[[i, 3]] = d;
+            // Same arrangement as SciPy's CubicHermiteSpline: exact (c = d = 0) for
+            // data on a straight line, and no cancellation between 3*slope and 2*m0 + m1.
+            let t = (m0 + m1 - two * slope) / h;
+            // Power-basis: a + b*s + c*s^2 + d*s^3, s = x - x_i
+            coeffs[[i, 0]] = self.y[i];
+            coeffs[[i, 1]] = m0;
+            coeffs[[i, 2]] = (slope - m0) / h - t;
+            coeffs[[i, 3]] = t / h;
         }
         Ok((self.x.clone(), coeffs))
     }
+}
+
+/// Index `i` of the segment `[x[i], x[i + 1])` that contains `xnew`, found by binary
+/// search.  A point equal to a knot belongs to the segment on its right; points left of
+/// the first knot map to segment 0 and points at or right of the last knot to the last
+/// segment `n - 2`, which is what polynomial extrapolation needs.  `x` must be strictly
+/// increasing with at least two entries.
+pub(crate) fn find_segment<F: Float>(x: &Array1<F>, xnew: F) -> usize {
+    let n = x.len();
+    let (mut lo, mut hi) = (0usize, n);
+    // invariant: x[..lo] <= xnew < x[hi..]
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if x[mid] <= xnew {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo.saturating_sub(1).min(n.saturating_sub(2))
+}
+
+/// Evaluate the cubic Hermite polynomial through `(x1, y1, d1)` and `(x2, y2, d2)` at `xnew`.
+///
+/// Every term is homogeneous in the scales of x and y (`t` depends on x ratios only and
+/// `h * d` scales like y), so scaling x and y by powers of two scales the result exactly.
+pub(crate) fn hermite_eval<F: Float>(x1: F, x2: F, y1: F, y2: F, d1: F, d2: F, xnew: F) -> F {
+    let two = F::one() + F::one();
+    let three = two + F::one();
+    let h = x2 - x1;
+    let t = (xnew - x1) / h;
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = two * t3 - three * t2 + F::one();
+    let h10 = t3 - two * t2 + t;
+    let h01 = three * t2 - two * t3;
+    let h11 = t3 - t2;
+    h00 * y1 + h10 * h * d1 + h01 * y2 + h11 * h * d2
+}
+
+/// `true` when `a` and `b` have the same sign in the sense of `numpy.sign` equality:
+/// both positive, both negative or both exactly zero.  NaN is never equal to anything.
+fn same_sign<F: Float>(a: F, b: F) -> bool {
+    (a > F::zero() && b > F::zero())
+        || (a < F::zero() && b < F::zero())
+        || (a == F::zero() && b == F::zero())
+}
+
+/// One-sided three-point end-point derivative with shape preservation
+/// (`scipy.interpolate.PchipInterpolator._edge_case`, after Moler's `pchiptx.m`).
+fn pchip_edge_derivative<F: Float>(h0: F, h1: F, m0: F, m1: F) -> F {
+    let two = F::one() + F::one();
+    let three = two + F::one();
+    let d = ((two * h0 + h1) * m0 - h0 * m1) / (h0 + h1);
+    if !same_sign(d, m0) {
+        F::zero()
+    } else if !same_sign(m0, m1) && d.abs() > three * m0.abs() {
+        three * m0
+    } else {
+        d
+    }
+}
+
+/// PCHIP knot derivatives (Fritsch-Butland / Moler), identical to
+/// `scipy.interpolate.PchipInterpolator._find_derivatives`.
+///
+/// With `m_k` the secant slopes and `h_k` the knot spacings, an interior derivative is
+/// zero where `m_{k-1}` and `m_k` have different signs or one of them is exactly zero,
+/// and otherwise the weighted harmonic mean
+/// `1 / d_k = (w1 / m_{k-1} + w2 / m_k) / (w1 + w2)`, `w1 = 2 h_k + h_{k-1}`,
+/// `w2 = h_k + 2 h_{k-1}`.  There is no absolute threshold anywhere: the result scales
+/// exactly with the data (x and y scaled by powers of two scale the derivatives
+/// accordingly).  With two points both derivatives equal the secant slope.
+///
+/// `x` must be strictly increasing and have the same length (>= 2) as `y`.
+pub(crate) fn pchip_derivatives<F: Float>(x: &Array1<F>, y: &Array1<F>) -> Array1<F> {
+    let n = x.len();
+    let mut d = Array1::zeros(n);
+    if n < 2 {
+        return d;
+    }
+    let h: Vec<F> = (0..n - 1).map(|k| x[k + 1] - x[k]).collect();
+    let m: Vec<F> = (0..n - 1).map(|k| (y[k + 1] - y[k]) / h[k]).collect();
+    if n == 2 {
+        d[0] = m[0];
+        d[1] = m[0];
+        return d;
+    }
+    let two = F::one() + F::one();
+    for k in 1..n - 1 {
+        let (m_prev, m_next) = (m[k - 1], m[k]);
+        let zero_derivative =
+            !same_sign(m_prev, m_next) || m_prev == F::zero() || m_next == F::zero();
+        if !zero_derivative {
+            let w1 = two * h[k] + h[k - 1];
+            let w2 = h[k] + two * h[k - 1];
+            let whmean = (w1 / m_prev + w2 / m_next) / (w1 + w2);
+            d[k] = F::one() / whmean;
+        }
+    }
+    d[0] = pchip_edge_derivative(h[0], h[1], m[0], m[1]);
+    d[n - 1] = pchip_edge_derivative(h[n - 2], h[n - 3], m[n - 2], m[n - 3]);
+    d
 }
 
 /// PCHIP (Piecewise Cubic Hermite Interpolating Polynomial) interpolation convenience function

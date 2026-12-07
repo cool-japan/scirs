@@ -852,48 +852,24 @@ fn simd_j1_approx_f32(x: &[f32]) -> Vec<f32> {
         .collect()
 }
 
+/// Element-wise erf for an f32 slice.
+///
+/// Evaluated with the accurate scalar kernel (fdlibm, in f64, rounded once to
+/// f32); this replaced a copy of the Abramowitz & Stegun 7.1.26 formula whose
+/// absolute error (~1.5e-7) exceeded f32 precision and whose relative error
+/// for small |x| was ~1e-4.
 #[cfg(feature = "simd")]
 #[allow(dead_code)]
 fn simd_erf_approx_f32(x: &[f32]) -> Vec<f32> {
-    x.iter()
-        .map(|&val| {
-            // Simplified erf approximation using erfc: erf(x) = 1 - erfc(x)
-            let t = 1.0 / (1.0 + 0.3275911 * val.abs());
-            let poly = t
-                * (0.254829592
-                    + t * (-0.284496736
-                        + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
-            let erfc_result = poly * (-val * val).exp();
-            let erf_result = if val >= 0.0 {
-                1.0 - erfc_result
-            } else {
-                erfc_result - 1.0
-            };
-            erf_result
-        })
-        .collect()
+    x.iter().map(|&val| crate::erf::erf(val)).collect()
 }
 
+/// Element-wise erfc for an f32 slice (accurate scalar kernel, full relative
+/// accuracy in the upper tail; see [`simd_erf_approx_f32`]).
 #[cfg(feature = "simd")]
 #[allow(dead_code)]
 fn simd_erfc_approx_f32(x: &[f32]) -> Vec<f32> {
-    x.iter()
-        .map(|&val| {
-            // Simplified erfc approximation
-            // In practice would use optimized rational approximation
-            let t = 1.0 / (1.0 + 0.3275911 * val.abs());
-            let poly = t
-                * (0.254829592
-                    + t * (-0.284496736
-                        + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
-            let result = poly * (-val * val).exp();
-            if val >= 0.0 {
-                result
-            } else {
-                2.0 - result
-            }
-        })
-        .collect()
+    x.iter().map(|&val| crate::erf::erfc(val)).collect()
 }
 
 #[cfg(feature = "simd")]

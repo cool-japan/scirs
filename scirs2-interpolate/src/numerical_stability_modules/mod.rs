@@ -9,6 +9,9 @@ pub mod types;
 /// Condition number estimation algorithms
 pub mod condition;
 
+/// Dense factorizations (LU, Cholesky, Householder QR, Jacobi SVD)
+pub mod dense;
+
 /// Regularization and stabilization methods
 pub mod regularization;
 
@@ -45,7 +48,9 @@ pub use edge_cases::{
     analyze_interpolation_edge_cases,
 };
 
-pub use solvers::{solve_with_enhanced_monitoring, solve_with_stability_monitoring};
+pub use solvers::{
+    solve_with_enhanced_monitoring, solve_with_explicit_strategy, solve_with_stability_monitoring,
+};
 
 pub use data_analysis::{
     analyze_interpolation_data, analyze_sampling_density, suggest_data_based_regularization,
@@ -243,7 +248,7 @@ mod integration_tests {
         assert!(!report.edge_case_report.is_nearly_singular);
         assert!(matches!(
             report.recommended_strategy,
-            SolveStrategy::DirectLU | SolveStrategy::IterativeCG
+            SolveStrategy::DirectLU | SolveStrategy::DirectCholesky
         ));
         assert!(report.convergence_info.expected_iterations > 0);
     }

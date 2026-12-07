@@ -4,6 +4,7 @@
 //! including quantile transformations and robust scaling methods.
 
 use scirs2_core::ndarray::{Array1, Array2, ArrayBase, Data, Ix2};
+use scirs2_core::numeric::erf::norm_ppf;
 use scirs2_core::numeric::{Float, NumCast};
 
 use crate::error::{Result, TransformError};
@@ -111,12 +112,12 @@ impl QuantileTransformer {
                 i as f64 / (self.n_quantiles - 1) as f64
             })
         } else {
-            // Normal distribution references (using inverse normal CDF approximation)
+            // Normal distribution references: Phi^-1 of the uniform references, with the
+            // probabilities clipped to [1e-7, 1 - 1e-7] (scikit-learn's BOUNDS_THRESHOLD)
+            // so the end references stay finite.
             Array1::from_shape_fn(self.n_quantiles, |i| {
                 let u = i as f64 / (self.n_quantiles - 1) as f64;
-                // Clamp u to avoid extreme values
-                let u_clamped = u.clamp(1e-7, 1.0 - 1e-7);
-                inverse_normal_cdf(u_clamped)
+                norm_ppf(u.clamp(1e-7, 1.0 - 1e-7))
             })
         };
 
@@ -242,52 +243,6 @@ impl QuantileTransformer {
     /// * `Option<&Array2<f64>>` - The quantiles, shape (n_features, n_quantiles)
     pub fn quantiles(&self) -> Option<&Array2<f64>> {
         self.quantiles.as_ref()
-    }
-}
-
-/// Approximation of the inverse normal cumulative distribution function
-///
-/// This uses the Beasley-Springer-Moro algorithm for approximating the inverse normal CDF
-#[allow(dead_code)]
-fn inverse_normal_cdf(u: f64) -> f64 {
-    // Constants for the Beasley-Springer-Moro algorithm
-    const A0: f64 = 2.50662823884;
-    const A1: f64 = -18.61500062529;
-    const A2: f64 = 41.39119773534;
-    const A3: f64 = -25.44106049637;
-    const B1: f64 = -8.47351093090;
-    const B2: f64 = 23.08336743743;
-    const B3: f64 = -21.06224101826;
-    const B4: f64 = 3.13082909833;
-    const C0: f64 = 0.3374754822726147;
-    const C1: f64 = 0.9761690190917186;
-    const C2: f64 = 0.1607979714918209;
-    const C3: f64 = 0.0276438810333863;
-    const C4: f64 = 0.0038405729373609;
-    const C5: f64 = 0.0003951896511919;
-    const C6: f64 = 0.0000321767881768;
-    const C7: f64 = 0.0000002888167364;
-    const C8: f64 = 0.0000003960315187;
-
-    let y = u - 0.5;
-
-    if y.abs() < 0.42 {
-        // Central region
-        let r = y * y;
-        y * (((A3 * r + A2) * r + A1) * r + A0) / ((((B4 * r + B3) * r + B2) * r + B1) * r + 1.0)
-    } else {
-        // Tail region
-        let r = if y > 0.0 { 1.0 - u } else { u };
-        let r = (-r.ln()).ln();
-
-        let result = C0
-            + r * (C1 + r * (C2 + r * (C3 + r * (C4 + r * (C5 + r * (C6 + r * (C7 + r * C8)))))));
-
-        if y < 0.0 {
-            -result
-        } else {
-            result
-        }
     }
 }
 
@@ -583,11 +538,32 @@ mod tests {
     }
 
     #[test]
-    fn test_inverse_normal_cdf() {
-        // Test some known values
-        assert_abs_diff_eq!(inverse_normal_cdf(0.5), 0.0, epsilon = 1e-6);
-        assert!(inverse_normal_cdf(0.1) < 0.0); // Should be negative
-        assert!(inverse_normal_cdf(0.9) > 0.0); // Should be positive
+    fn test_quantile_transformer_normal_references_exact() {
+        // Truth (SciPy 1.17.0 / mpmath 1.3.0):
+        //   python3 -c "import scipy.stats as st; [print(repr(float(st.norm.ppf(p)))) for p in
+        //   (1e-7, 0.025, 0.975, 1 - 1e-7)]"
+        // n_quantiles = 41 puts the references at u = i / 40, clipped to [1e-7, 1 - 1e-7]
+        // (scikit-learn's BOUNDS_THRESHOLD).
+        let data = Array::from_shape_vec((41, 1), (0..41).map(|v| v as f64).collect())
+            .expect("shape matches data length");
+        let mut transformer =
+            QuantileTransformer::new(41, "normal", true).expect("valid configuration");
+        transformer.fit(&data).expect("fit succeeds");
+        let refs = transformer.references.as_ref().expect("references fitted");
+        let cases = [
+            (0_usize, -5.199_337_582_192_816_5_f64),
+            (1, -1.959_963_984_540_054_5),
+            (39, 1.959_963_984_540_054),
+            (40, 5.199_337_582_290_661),
+        ];
+        for (idx, want) in cases {
+            let got = refs[idx];
+            assert!(
+                ((got - want) / want).abs() < 1e-12,
+                "references[{idx}] = {got:e}, want {want:e}"
+            );
+        }
+        assert!(refs[20].abs() < 1e-15, "median reference = {:e}", refs[20]);
     }
 
     #[test]

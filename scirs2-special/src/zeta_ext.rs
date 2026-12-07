@@ -5,15 +5,17 @@
 //! forms valid across the complex and real domains.
 
 use crate::error::{SpecialError, SpecialResult};
-use crate::gamma::gamma;
+use crate::zeta::{hurwitz_f64, zeta_f64};
+use scirs2_core::numeric::Complex64;
 use std::f64::consts::PI;
 
 /// Riemann zeta function for real argument (f64 specialisation).
 ///
 /// Computes ζ(s) for real s ≠ 1.  This is a convenience wrapper that returns
-/// `f64` directly (no generic type parameter) and uses the Euler-Maclaurin
-/// formula for s > 1, the functional equation for s < 1, and exact values at
-/// the negative even integers (trivial zeros).
+/// `f64` directly (no generic type parameter) and shares the double-precision
+/// kernel of [`crate::zeta()`]: Euler–Maclaurin summation for s ≥ −1e-3, the
+/// reflection formula below, exact values at the negative even integers
+/// (trivial zeros).  Relative error ≤ 1e-14 for s ≥ −170.
 ///
 /// # Arguments
 ///
@@ -21,8 +23,7 @@ use std::f64::consts::PI;
 ///
 /// # Returns
 ///
-/// * `Ok(f64)` – value of ζ(s)
-/// * `Err(SpecialError::DomainError)` – if `s` is NaN
+/// * `Ok(f64)` – value of ζ(s) (`+inf` at the pole s = 1, NaN for NaN)
 ///
 /// # Examples
 ///
@@ -32,98 +33,28 @@ use std::f64::consts::PI;
 ///
 /// // ζ(2) = π²/6
 /// let z2 = riemann_zeta(2.0).expect("riemann_zeta(2)");
-/// assert!((z2 - PI * PI / 6.0).abs() < 1e-8);
+/// assert!((z2 - PI * PI / 6.0).abs() < 4e-16);
 ///
 /// // ζ(-1) = -1/12
 /// let z_neg1 = riemann_zeta(-1.0).expect("riemann_zeta(-1)");
-/// assert!((z_neg1 - (-1.0 / 12.0)).abs() < 1e-8);
+/// assert!((z_neg1 - (-1.0 / 12.0)).abs() < 1e-17);
 /// ```
 pub fn riemann_zeta(s: f64) -> SpecialResult<f64> {
     if s.is_nan() {
-        return Err(SpecialError::DomainError(
-            "riemann_zeta: NaN argument".to_string(),
-        ));
+        // NaN in, NaN out (as `zeta`, `zetac` and SciPy)
+        return Ok(f64::NAN);
     }
-    if s == 1.0 {
-        return Ok(f64::INFINITY);
-    }
-    // Trivial zeros: negative even integers
-    if s < 0.0 && s.fract() == 0.0 && ((-s) as u64).is_multiple_of(2) {
-        return Ok(0.0);
-    }
-    if s > 1.0 {
-        riemann_zeta_em(s)
-    } else {
-        // Functional equation: ζ(s) = 2^s π^{s-1} sin(πs/2) Γ(1-s) ζ(1-s)
-        let t = 1.0 - s;
-        let zeta_t = riemann_zeta_em(t)?;
-        let result = 2.0_f64.powf(s) * PI.powf(s - 1.0) * (PI * s / 2.0).sin() * gamma(t) * zeta_t;
-        Ok(result)
-    }
-}
-
-/// Euler-Maclaurin summation for ζ(s), valid for s > 1.
-fn riemann_zeta_em(s: f64) -> SpecialResult<f64> {
-    // Number of initial terms in the direct sum.
-    let n: usize = if s > 30.0 {
-        5
-    } else if s > 5.0 {
-        30
-    } else {
-        80
-    };
-
-    let mut sum = 0.0_f64;
-    for k in 1..=n {
-        sum += (k as f64).powf(-s);
-    }
-
-    // Euler-Maclaurin tail: integrate from n onwards.
-    let nf = n as f64;
-    // ∫_n^∞ x^{-s} dx = n^{1-s} / (s-1)
-    sum += nf.powf(1.0 - s) / (s - 1.0);
-    // -1/2 n^{-s}  (boundary correction)
-    sum -= 0.5 * nf.powf(-s);
-
-    // Bernoulli corrections: B_{2k}/(2k)! * s^{(2k-1)} * n^{-s-2k+1}
-    // where s^{(m)} = s(s+1)…(s+m-1) is the rising factorial.
-    let bern: [(f64, f64); 6] = [
-        (1.0 / 6.0, 2.0),
-        (-1.0 / 30.0, 4.0),
-        (1.0 / 42.0, 6.0),
-        (-1.0 / 30.0, 8.0),
-        (5.0 / 66.0, 10.0),
-        (-691.0 / 2730.0, 12.0),
-    ];
-
-    let mut rising = s; // will accumulate s(s+1)…(s+2k-2)
-    for (b2k, two_k) in &bern {
-        // rising factorial s^{(2k-1)} for current k
-        // The coefficient is B_{2k} * s(s+1)…(s+2k-2) / (2k)! * n^{-s-2k+1}
-        let fact_denom = factorial_f64(*two_k as usize);
-        let correction = b2k * rising * nf.powf(-s - two_k + 1.0) / fact_denom;
-        sum += correction;
-        // Extend rising factorial by two more factors for next iteration
-        let last = *two_k - 1.0; // current top index (0-based: s+2k-2)
-        rising *= (s + last) * (s + last + 1.0);
-    }
-
-    Ok(sum)
-}
-
-fn factorial_f64(n: usize) -> f64 {
-    let mut f = 1.0_f64;
-    for i in 2..=n {
-        f *= i as f64;
-    }
-    f
+    Ok(zeta_f64(s))
 }
 
 /// Riemann zeta function for complex argument using Euler-Maclaurin.
 ///
 /// Takes a complex number `s = (re, im)` and returns `(re, im)` of ζ(s).
-/// Uses the Euler-Maclaurin formula suitable for Re(s) > 0.  For Re(s) ≤ 0
-/// the functional equation is applied first.
+/// Uses the Euler-Maclaurin formula (N ≥ (|s| + 30)/π direct terms plus up
+/// to 15 Bernoulli corrections) for Re(s) > 0.  For Re(s) ≤ 0 the functional
+/// equation is applied first.  Error ≤ 1e-13 · max(|ζ(s)|, 1) on the tested
+/// grid (|Im s| ≤ 30, including the first non-trivial zero; mpmath
+/// reference).
 ///
 /// # Arguments
 ///
@@ -142,8 +73,13 @@ fn factorial_f64(n: usize) -> f64 {
 ///
 /// // ζ(2+0i) = π²/6
 /// let (re, im) = riemann_zeta_complex((2.0, 0.0)).expect("zeta(2+0i)");
-/// assert!((re - PI * PI / 6.0).abs() < 1e-6);
+/// assert!((re - PI * PI / 6.0).abs() < 4e-16);
 /// assert!(im.abs() < 1e-10);
+///
+/// // ζ(2+3i) = 0.7980219851462757... − 0.1137443080529385...i (mpmath)
+/// let (re, im) = riemann_zeta_complex((2.0, 3.0)).expect("zeta(2+3i)");
+/// assert!((re - 0.7980219851462757).abs() < 1e-14);
+/// assert!((im + 0.1137443080529385).abs() < 1e-14);
 /// ```
 pub fn riemann_zeta_complex(s: (f64, f64)) -> SpecialResult<(f64, f64)> {
     let (sigma, t) = s;
@@ -170,55 +106,70 @@ pub fn riemann_zeta_complex(s: (f64, f64)) -> SpecialResult<(f64, f64)> {
     }
 }
 
-/// Euler-Maclaurin for complex ζ with Re(s) > 0.
+/// (2j)! / B_2j for j = 1 ..= 15 (Euler–Maclaurin denominators).
+const EM_DENOM: [f64; 15] = [
+    12.0,
+    -720.0,
+    30240.0,
+    -1209600.0,
+    47900160.0,
+    -1.892_437_580_318_379_2e9,
+    7.47242496e10,
+    -2.950_130_727_918_164_2e12,
+    1.164_678_281_435_006_7e14,
+    -4.597_978_722_407_472_6e15,
+    1.815_210_540_194_354_7e17,
+    -7.166_165_256_175_667e18,
+    2.829_088_772_530_430e20,
+    -1.116_879_492_500_044_6e22,
+    4.409_263_514_185_467e23,
+];
+
+/// Euler-Maclaurin for complex ζ with Re(s) > 0 (s ≠ 1).
+///
+/// ζ(s) = Σ_{k=1}^{N} k^(−s) + N^(1−s)/(s−1) − N^(−s)/2
+///        + Σ_j B_2j/(2j)! · s(s+1)…(s+2j−2) · N^(−s−2j+1),
+/// with N ≥ (|s| + 30)/π so that the Bernoulli tail converges geometrically.
 fn zeta_complex_em(sigma: f64, t: f64) -> SpecialResult<(f64, f64)> {
-    let n: usize = if sigma > 10.0 { 10 } else { 60 };
-
-    let mut sum_re = 0.0_f64;
-    let mut sum_im = 0.0_f64;
-
-    for k in 1..=n {
-        let kf = k as f64;
-        // k^{-s} = exp(-s * ln k) = exp(-(σ + it) ln k)
-        // = k^{-σ} * (cos(t ln k) - i sin(t ln k))
-        let ln_k = kf.ln();
-        let mag = (-sigma * ln_k).exp();
-        let phase = t * ln_k;
-        sum_re += mag * phase.cos();
-        sum_im -= mag * phase.sin();
-    }
-
-    // Integral tail: ∫_n^∞ x^{-s} dx = n^{1-s} / (s-1)
-    // n^{1-s} = n^{1-σ} * exp(-it ln n)
-    let nf = n as f64;
-    let ln_n = nf.ln();
-    let n_pow_re = ((1.0 - sigma) * ln_n).exp();
-    let n_pow_phase = -t * ln_n;
-    let n1ms_re = n_pow_re * n_pow_phase.cos();
-    let n1ms_im = n_pow_re * n_pow_phase.sin();
-
-    // (s-1) = (sigma-1, t)
-    let denom = (sigma - 1.0) * (sigma - 1.0) + t * t;
-    if denom < 1e-300 {
+    let s = Complex64::new(sigma, t);
+    let sm1 = Complex64::new(sigma - 1.0, t);
+    if sm1.norm() < 1e-300 {
         return Ok((f64::INFINITY, 0.0));
     }
-    let inv_re = (sigma - 1.0) / denom;
-    let inv_im = -t / denom;
-
-    // n^{1-s} / (s-1)
-    let tail_re = n1ms_re * inv_re - n1ms_im * inv_im;
-    let tail_im = n1ms_re * inv_im + n1ms_im * inv_re;
-
-    sum_re += tail_re;
-    sum_im += tail_im;
-
-    // Boundary correction: -1/2 * n^{-s}
-    let n_ms_re = ((-sigma) * ln_n).exp() * (t * ln_n).cos();
-    let n_ms_im = -((-sigma) * ln_n).exp() * (t * ln_n).sin();
-    sum_re -= 0.5 * n_ms_re;
-    sum_im -= 0.5 * n_ms_im;
-
-    Ok((sum_re, sum_im))
+    let n_terms = ((s.norm() + 30.0) / PI).ceil().max(10.0);
+    if !n_terms.is_finite() || n_terms > 1e7 {
+        return Err(SpecialError::DomainError(
+            "riemann_zeta_complex: |s| too large".to_string(),
+        ));
+    }
+    let n = n_terms as usize;
+    let mut sum = Complex64::new(0.0, 0.0);
+    let mut b = Complex64::new(1.0, 0.0);
+    for k in 1..=n {
+        // k^(−s) = exp(−s ln k)
+        b = (-s * (k as f64).ln()).exp();
+        sum += b;
+    }
+    let w = n as f64;
+    sum += b * w / sm1;
+    sum -= b * 0.5;
+    let mut rising = Complex64::new(1.0, 0.0);
+    let mut k = 0.0;
+    let mut wb = b;
+    for d in EM_DENOM {
+        rising *= s + k;
+        wb /= w;
+        let term = rising * wb / d;
+        sum += term;
+        if term.norm() <= 0.25 * f64::EPSILON * sum.norm() {
+            break;
+        }
+        k += 1.0;
+        rising *= s + k;
+        wb /= w;
+        k += 1.0;
+    }
+    Ok((sum.re, sum.im))
 }
 
 /// Apply functional equation prefactor for ζ(s) with Re(s) < 0.
@@ -357,8 +308,7 @@ fn complex_gamma(x: f64, y: f64) -> (f64, f64) {
 ///
 /// # Returns
 ///
-/// * `Ok(f64)` – value of η(s)
-/// * `Err` – if `s` is NaN
+/// * `Ok(f64)` – value of η(s) (NaN for NaN)
 ///
 /// # Examples
 ///
@@ -376,23 +326,30 @@ fn complex_gamma(x: f64, y: f64) -> (f64, f64) {
 /// ```
 pub fn dirichlet_eta(s: f64) -> SpecialResult<f64> {
     if s.is_nan() {
-        return Err(SpecialError::DomainError(
-            "dirichlet_eta: NaN argument".to_string(),
-        ));
+        // NaN in, NaN out (as `zeta`, `zetac` and SciPy)
+        return Ok(f64::NAN);
     }
-    // η(1) = ln 2
-    if (s - 1.0).abs() < 1e-15 {
+    // η(1) = ln 2 (removable singularity of (1 − 2^{1−s}) ζ(s))
+    if s == 1.0 {
         return Ok(std::f64::consts::LN_2);
     }
-    // η(0) = 1/2 (special case to avoid 0 * infinity from functional equation)
+    // η(0) = 1/2
     if s == 0.0 {
         return Ok(0.5);
     }
-    // Use the relation η(s) = (1 - 2^{1-s}) ζ(s) for all s.
-    // For s > 1, both riemann_zeta and the prefactor are well-behaved.
-    // For s ≤ 0 (except s=0 handled above), the relation also works.
-    let factor = 1.0 - 2.0_f64.powf(1.0 - s);
-    let z = riemann_zeta(s)?;
+    if s == f64::INFINITY {
+        return Ok(1.0);
+    }
+    // η(s) = (1 − 2^{1−s}) ζ(s).  The factor is −expm1((1 − s) ln 2), which
+    // is relatively accurate next to s = 1, where it vanishes like
+    // (s − 1) ln 2 and cancels the pole of ζ(s); both factors are relatively
+    // accurate, hence so is the product.
+    let z = zeta_f64(s);
+    if z == 0.0 {
+        // trivial zeros of ζ are zeros of η (and avoid 0 · ∞ for s ≪ 0)
+        return Ok(0.0);
+    }
+    let factor = -((1.0 - s) * std::f64::consts::LN_2).exp_m1();
     Ok(factor * z)
 }
 
@@ -417,19 +374,31 @@ fn eta_alternating(s: f64) -> SpecialResult<f64> {
 /// Φ(z, s, a) = ∑_{n=0}^∞ z^n / (n + a)^s
 ///
 /// This generalises the Hurwitz zeta (z=1) and the polylogarithm (a=1).
-/// Convergence requires |z| < 1, or |z| = 1 with Re(s) > 1 when z ≠ 1,
-/// or s ≠ 1 when z = 1 (reduces to Hurwitz zeta).
+///
+/// # Evaluation
+///
+/// * z = 1: the Hurwitz zeta function ζ(s, a) (same domain rules as
+///   [`crate::hurwitz_zeta`]).
+/// * a = 1: Li_s(z)/z with the crate's real polylogarithm (any |z| ≤ 1).
+/// * z = −1: Borwein's acceleration of the alternating series (s > 0;
+///   for s ≤ 0 only a = 1, i.e. the Dirichlet eta function, is implemented).
+/// * otherwise |z| < 1: the defining series, summed until the geometric tail
+///   bound is below one ulp.  For |z| so close to 1 that this needs more than
+///   2·10⁶ terms (|z| ≳ 1 − 2e-5) an error is returned rather than a
+///   truncated sum.
+///
+/// Relative error ≤ 1e-13 on the tested grid (mpmath reference).
 ///
 /// # Arguments
 ///
-/// * `z` – Base (real), typically |z| ≤ 1
+/// * `z` – Base (real), |z| ≤ 1
 /// * `s` – Exponent parameter (real)
 /// * `a` – Shift parameter (real, a > 0)
 ///
 /// # Returns
 ///
-/// * `Ok(f64)` – value of Φ(z, s, a)
-/// * `Err` – if arguments are out of domain or NaN
+/// * `Ok(f64)` – value of Φ(z, s, a) (NaN if an argument is NaN)
+/// * `Err` – if arguments are out of domain
 ///
 /// # Examples
 ///
@@ -439,17 +408,20 @@ fn eta_alternating(s: f64) -> SpecialResult<f64> {
 ///
 /// // Φ(1, 2, 1) = ζ(2) = π²/6
 /// let phi = lerch_phi(1.0, 2.0, 1.0).expect("Phi(1,2,1)");
-/// assert!((phi - PI * PI / 6.0).abs() < 1e-6);
+/// assert!((phi - PI * PI / 6.0).abs() < 4e-16);
 ///
 /// // Φ(-1, 1, 1) = ln 2 (Dirichlet eta at s=1)
 /// let phi2 = lerch_phi(-1.0, 1.0, 1.0).expect("Phi(-1,1,1)");
-/// assert!((phi2 - std::f64::consts::LN_2).abs() < 1e-8);
+/// assert!((phi2 - std::f64::consts::LN_2).abs() < 2e-16);
+///
+/// // Φ(1, 2, 1/2) = ζ(2, 1/2) = π²/2
+/// let phi3 = lerch_phi(1.0, 2.0, 0.5).expect("Phi(1,2,1/2)");
+/// assert!((phi3 - PI * PI / 2.0).abs() < 4e-15);
 /// ```
 pub fn lerch_phi(z: f64, s: f64, a: f64) -> SpecialResult<f64> {
     if z.is_nan() || s.is_nan() || a.is_nan() {
-        return Err(SpecialError::DomainError(
-            "lerch_phi: NaN argument".to_string(),
-        ));
+        // NaN in, NaN out (as the rest of the zeta family and SciPy)
+        return Ok(f64::NAN);
     }
     if a <= 0.0 {
         return Err(SpecialError::DomainError(
@@ -458,39 +430,58 @@ pub fn lerch_phi(z: f64, s: f64, a: f64) -> SpecialResult<f64> {
     }
     if z == 1.0 {
         // Reduces to Hurwitz zeta: Φ(1, s, a) = ζ(s, a)
-        // For a = 1 use our more accurate riemann_zeta from this module
-        if (a - 1.0).abs() < 1e-15 {
-            return riemann_zeta(s);
-        }
-        return crate::zeta::hurwitz_zeta(s, a);
+        return hurwitz_f64(s, a).map_err(|e| SpecialError::DomainError(e.message().to_string()));
     }
     if z.abs() > 1.0 {
         return Err(SpecialError::DomainError(
             "lerch_phi: |z| must be <= 1".to_string(),
         ));
     }
-    // For z = -1, use the Euler-Maclaurin accelerated alternating series
-    // Φ(-1, s, a) = ∑_{n=0}^∞ (-1)^n / (n+a)^s
-    if (z - (-1.0)).abs() < 1e-15 {
+    // a = 1: Φ(z, s, 1) = Li_s(z)/z, accurate for every |z| <= 1
+    if a == 1.0 && z != 0.0 {
+        return crate::zeta::li_real(s, z)
+            .map(|li| li / z)
+            .map_err(|msg| SpecialError::DomainError(msg.to_string()));
+    }
+    // For z = -1, use Borwein's acceleration of the alternating series
+    // Φ(-1, s, a) = ∑_{n=0}^∞ (-1)^n / (n+a)^s, valid (and accurate to
+    // ~1e-15) for s > 0, where (n+a)^{-s} is completely monotone.  For a = 1
+    // this is the Dirichlet eta function, which is available for every s.
+    if z == -1.0 {
+        if a == 1.0 {
+            return dirichlet_eta(s);
+        }
+        if s <= 0.0 {
+            return Err(SpecialError::DomainError(
+                "lerch_phi: z = -1 with s <= 0 is only implemented for a = 1".to_string(),
+            ));
+        }
         return lerch_phi_alternating(s, a);
     }
-    // Direct summation with acceleration for |z| < 1.
-    // For |z| close to 1 use more terms.
-    let max_terms: usize = if z.abs() > 0.99 { 10000 } else { 500 };
-    let tol = 1e-15;
-
+    // Direct summation for |z| < 1, until the geometric bound of the
+    // remaining tail, |term| · |z| / (1 − |z|), is below the tolerance.
+    const MAX_DIRECT_TERMS: usize = 2_000_000;
+    let tail_factor = z.abs() / (1.0 - z.abs());
     let mut sum = 0.0_f64;
     let mut z_pow = 1.0_f64; // z^n
-
-    for n in 0..max_terms {
+    for n in 0..MAX_DIRECT_TERMS {
         let term = z_pow / (n as f64 + a).powf(s);
         sum += term;
         z_pow *= z;
-        if term.abs() < tol * sum.abs() && n > 10 {
-            break;
+        if z_pow == 0.0 {
+            return Ok(sum);
+        }
+        // for s < 0 the terms grow polynomially before they decay; only stop
+        // once the geometric factor dominates
+        let n_f = n as f64 + a;
+        let shrinking = s >= 0.0 || (n_f + 1.0) * z.abs().ln().abs() > -s;
+        if shrinking && term.abs() * tail_factor <= 0.25 * f64::EPSILON * sum.abs() {
+            return Ok(sum);
         }
     }
-    Ok(sum)
+    Err(SpecialError::ConvergenceError(format!(
+        "lerch_phi: series did not converge for z = {z} (|z| too close to 1)"
+    )))
 }
 
 /// Euler acceleration for alternating Lerch Φ(-1, s, a) = ∑_{n=0}^∞ (-1)^n / (n+a)^s.

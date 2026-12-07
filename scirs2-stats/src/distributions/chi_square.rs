@@ -652,11 +652,9 @@ impl<F: Float + NumCast + Send + Sync + 'static + std::fmt::Display> ContinuousD
 
         // For other cases, use a general approximation
         // Wilson-Hilferty transformation
-        let z = if p > const_f64::<F>(0.5) {
-            (const_f64::<F>(-2.0) * (F::one() - p).ln()).sqrt()
-        } else {
-            -(const_f64::<F>(-2.0) * p.ln()).sqrt()
-        };
+        // (with the exact standard normal quantile; this used to be the crude
+        // tail form +-sqrt(-2 ln(min(p, 1 - p))))
+        let z = scirs2_core::numeric::erf::norm_ppf_generic(p);
 
         let term1 = df * (F::one() - const_f64::<F>(2.0) / (const_f64::<F>(9.0) * df));
         let term2 = const_f64::<F>(2.0) / const_f64::<F>(9.0) * z / df.sqrt();

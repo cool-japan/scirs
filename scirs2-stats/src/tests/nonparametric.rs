@@ -379,7 +379,7 @@ where
     // Calculate p-value based on the alternative hypothesis
     let p_value = match alternative {
         "less" => normal_cdf(z),
-        "greater" => F::one() - normal_cdf(z),
+        "greater" => scirs2_core::numeric::erf::norm_sf_generic(z),
         _ => F::from(2.0).expect("Failed to convert constant to float") * normal_cdf(-z.abs()),
     };
 
@@ -665,33 +665,9 @@ where
     Ok((chi2, p_value))
 }
 
-// Helper function: Standard normal CDF approximation
-#[allow(dead_code)]
+// Helper function: standard normal CDF (`scirs2_core::numeric::erf`)
 fn normal_cdf<F: Float + NumCast>(x: F) -> F {
-    let x_f64 = <f64 as NumCast>::from(x).expect("Operation failed");
-
-    // Approximation of the standard normal CDF
-    let cdf = if x_f64 < -8.0 {
-        0.0
-    } else if x_f64 > 8.0 {
-        1.0
-    } else {
-        // Abramowitz and Stegun approximation
-        let abs_x = x_f64.abs();
-        let t = 1.0 / (1.0 + 0.2316419 * abs_x);
-        let d = 0.3989423 * (-0.5 * x_f64 * x_f64).exp();
-        let p = t
-            * (0.319381530
-                + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
-
-        if x_f64 >= 0.0 {
-            1.0 - d * p
-        } else {
-            d * p
-        }
-    };
-
-    F::from(cdf).expect("Failed to convert to float")
+    scirs2_core::numeric::erf::norm_cdf_generic(x)
 }
 
 // Helper function: Chi-square survival function (1 - CDF)

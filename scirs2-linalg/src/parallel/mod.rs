@@ -18,6 +18,7 @@ pub mod iter;
 pub mod numa;
 pub mod scheduler;
 pub mod thread_pool;
+pub(crate) mod worker_pool;
 
 // Re-export submodule types
 pub use thread_pools::{
@@ -55,7 +56,10 @@ static GLOBAL_WORKERS: Mutex<Option<usize>> = Mutex::new(None);
 
 /// Set the global worker thread count for all operations
 ///
-/// This affects operations that don't explicitly specify a worker count.
+/// This only records the preference, which is returned by
+/// [`get_global_workers`] and used by [`configure_workers`] when an operation
+/// does not specify a worker count. It does not modify process environment
+/// variables or reconfigure any thread pool.
 /// If set to None, operations will use system defaults.
 ///
 /// # Arguments
@@ -77,14 +81,6 @@ static GLOBAL_WORKERS: Mutex<Option<usize>> = Mutex::new(None);
 pub fn set_global_workers(workers: Option<usize>) {
     if let Ok(mut global) = GLOBAL_WORKERS.lock() {
         *global = workers;
-
-        // Set OpenMP environment variable if specified
-        if let Some(num_workers) = workers {
-            std::env::set_var("OMP_NUM_THREADS", num_workers.to_string());
-        } else {
-            // Remove the environment variable to use system default
-            std::env::remove_var("OMP_NUM_THREADS");
-        }
     }
 }
 
@@ -109,23 +105,15 @@ pub fn get_global_workers() -> Option<usize> {
 ///
 /// # Returns
 ///
-/// * Effective worker count to use
+/// * Effective worker count to use (pure resolution of the operation-specific
+///   and global settings; no environment variable or thread pool is changed)
 #[allow(dead_code)]
 pub fn configure_workers(workers: Option<usize>) -> Option<usize> {
     match workers {
-        Some(count) => {
-            // Operation-specific setting takes precedence
-            std::env::set_var("OMP_NUM_THREADS", count.to_string());
-            Some(count)
-        }
-        None => {
-            // Use global setting if available
-            let global_workers = get_global_workers();
-            if let Some(count) = global_workers {
-                std::env::set_var("OMP_NUM_THREADS", count.to_string());
-            }
-            global_workers
-        }
+        // Operation-specific setting takes precedence
+        Some(count) => Some(count),
+        // Fall back to the global setting if available
+        None => get_global_workers(),
     }
 }
 

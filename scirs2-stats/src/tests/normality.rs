@@ -12,16 +12,23 @@ use scirs2_core::numeric::{Float, NumCast};
 /// The Shapiro-Wilk test tests the null hypothesis that the data was drawn from a
 /// normal distribution.
 ///
-/// This implementation is more accurate than the simplified one in mod.rs,
-/// especially for larger sample sizes.
+/// Royston's algorithm AS R94, the routine behind `scipy.stats.shapiro`
+/// (W agrees with SciPy to about 1e-14 and the p-value to about 1e-10
+/// relative); [`crate::shapiro`] is the same test.
 ///
 /// # Arguments
 ///
-/// * `x` - Input data array
+/// * `x` - Input data array (any order), 3 to 5000 finite values
 ///
 /// # Returns
 ///
 /// A tuple containing the test statistic (W) and p-value
+///
+/// # Errors
+///
+/// [`StatsError::InvalidArgument`] when `x` is empty, has fewer than 3 or
+/// more than 5000 elements, contains NaN or an infinite value, or has zero
+/// range (all values equal; SciPy returns `(1, 1)` with a warning there).
 ///
 /// # Examples
 ///
@@ -36,291 +43,34 @@ use scirs2_core::numeric::{Float, NumCast};
 /// let (stat, p_value) = shapiro_wilk(&normaldata.view()).expect("Operation failed");
 ///
 /// println!("W statistic: {}, p-value: {}", stat, p_value);
+/// assert!(stat > 0.0 && stat <= 1.0);
 /// // For a significance level of 0.05, we would reject normality if p < 0.05
 /// let is_normal = p_value >= 0.05;
 /// ```
-#[allow(dead_code)]
 pub fn shapiro_wilk<F>(x: &ArrayView1<F>) -> StatsResult<(F, F)>
 where
     F: Float + std::iter::Sum<F> + std::ops::Div<Output = F> + NumCast + std::fmt::Display,
 {
-    // Check if the input array is empty
-    if x.is_empty() {
-        return Err(StatsError::InvalidArgument(
-            "Input array cannot be empty".to_string(),
-        ));
-    }
-
-    // Check if the sample size is within the valid range for this test
-    let n = x.len();
-    if n < 3 {
-        return Err(StatsError::InvalidArgument(
-            "Sample size must be at least 3 for the Shapiro-Wilk test".to_string(),
-        ));
-    }
-
-    if n > 5000 {
-        return Err(StatsError::InvalidArgument(
-            "Sample size must be at most 5000 for the Shapiro-Wilk test".to_string(),
-        ));
-    }
-
-    // Make a copy of the data for sorting
-    let mut data = Array1::zeros(n);
-    for (i, &value) in x.iter().enumerate() {
-        data[i] = value;
-    }
-
-    // Sort the data
-    let mut sorteddata = data.to_vec();
-    sorteddata.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-    // Calculate the sample mean
-    let mean =
-        sorteddata.iter().cloned().sum::<F>() / F::from(n).expect("Failed to convert to float");
-
-    // Calculate the sample variance
-    let var = sorteddata.iter().map(|&x| (x - mean).powi(2)).sum::<F>()
-        / F::from(n).expect("Failed to convert to float");
-
-    if var <= F::epsilon() {
-        return Err(StatsError::InvalidArgument(
-            "Sample has zero variance".to_string(),
-        ));
-    }
-
-    // Calculate the Shapiro-Wilk test statistic
-    let (w, p_value) = compute_shapiro_wilk_statistic(&sorteddata, n)?;
-
-    Ok((w, p_value))
+    super::swilk_generic(x)
 }
 
-// Helper function to compute the Shapiro-Wilk test statistic and p-value
-#[allow(dead_code)]
-fn compute_shapiro_wilk_statistic<F>(sorteddata: &[F], n: usize) -> StatsResult<(F, F)>
-where
-    F: Float + std::iter::Sum<F> + std::ops::Div<Output = F> + NumCast + std::fmt::Display,
-{
-    // Calculate a coefficients for the test
-    let a = calculate_shapiro_wilk_coefficients(n)?;
-
-    // Calculate the mean
-    let mean =
-        sorteddata.iter().cloned().sum::<F>() / F::from(n).expect("Failed to convert to float");
-
-    // Calculate S^2 (sum of squared deviations from the mean)
-    let s_squared = sorteddata.iter().map(|&x| (x - mean).powi(2)).sum::<F>();
-
-    // Calculate the numerator of the W statistic
-    let mut numerator = F::zero();
-    for i in 0..n / 2 {
-        let coef = F::from(a[i]).expect("Failed to convert to float");
-        numerator = numerator + coef * (sorteddata[n - 1 - i] - sorteddata[i]);
-    }
-
-    // Calculate the W statistic
-    let w = numerator.powi(2) / s_squared;
-
-    // Calculate the p-value
-    let p_value = calculate_shapiro_wilk_p_value(w, n);
-
-    Ok((w, p_value))
-}
-
-// Calculate the a coefficients for the Shapiro-Wilk test
-#[allow(dead_code)]
-fn calculate_shapiro_wilk_coefficients(n: usize) -> StatsResult<Vec<f64>> {
-    if n > 5000 {
-        return Err(StatsError::InvalidArgument(
-            "Sample size too large for Shapiro-Wilk test".to_string(),
-        ));
-    }
-
-    let mut a = vec![0.0; n / 2];
-
-    // Using Royston's algorithm (1995) for approximating the coefficients
-
-    // More accurate coefficients for sample sizes up to 50
-    if n <= 50 {
-        // Pre-computed values for small sample sizes
-        // Approximation of the inverse normal CDF using Abramowitz and Stegun (1964)
-        fn ppnd16(p: f64) -> f64 {
-            let p_adj = if p < 0.5 { p } else { 1.0 - p };
-
-            // Constants for the approximation
-            let a0 = 2.50662823884;
-            let a1 = -18.61500062529;
-            let a2 = 41.39119773534;
-            let a3 = -25.44106049637;
-            let b1 = -8.47351093090;
-            let b2 = 23.08336743743;
-            let b3 = -21.06224101826;
-            let b4 = 3.13082909833;
-
-            let y = (-2.0 * p_adj.ln()).sqrt();
-            let numerator = a0 + y * (a1 + y * (a2 + y * a3));
-            let denominator = 1.0 + y * (b1 + y * (b2 + y * (b3 + y * b4)));
-
-            let x = numerator / denominator;
-
-            if p < 0.5 {
-                -x
-            } else {
-                x
-            }
-        }
-
-        for (i, value) in a.iter_mut().enumerate().take(n / 2) {
-            // Calculate the expected value of the order statistics
-            let m_idx = i + 1;
-            let m = (m_idx as f64 - 0.375) / (n as f64 + 0.25);
-            *value = ppnd16(m);
-        }
-    } else {
-        // For larger sample sizes, use Royston's polynomial approximation
-        let phi = |z: f64| -> f64 {
-            // Cumulative distribution function of the standard normal distribution
-            // Using a standard approximation instead of error_function
-            if z < -8.0 {
-                return 0.0;
-            }
-            if z > 8.0 {
-                return 1.0;
-            }
-
-            let b1 = 0.31938153;
-            let b2 = -0.356563782;
-            let b3 = 1.781477937;
-            let b4 = -1.821255978;
-            let b5 = 1.330274429;
-            let p = 0.2316419;
-            let c = 0.39894228;
-
-            if z >= 0.0 {
-                let t = 1.0 / (1.0 + p * z);
-                1.0 - c * (-z * z / 2.0).exp() * t * (b1 + t * (b2 + t * (b3 + t * (b4 + t * b5))))
-            } else {
-                let t = 1.0 / (1.0 - p * z);
-                c * (-z * z / 2.0).exp() * t * (b1 + t * (b2 + t * (b3 + t * (b4 + t * b5))))
-            }
-        };
-
-        let normal_quantile = |p: f64| -> f64 {
-            // Inverse cumulative distribution function of the standard normal distribution
-            let mut low = -38.0; // Approximately Φ^(-1)(1e-316)
-            let mut high = 38.0; // Approximately Φ^(-1)(1 - 1e-316)
-            let mut mid: f64;
-
-            // Binary search to find the quantile
-            while high - low > 1e-10 {
-                mid = (low + high) / 2.0;
-                if phi(mid) < p {
-                    low = mid;
-                } else {
-                    high = mid;
-                }
-            }
-
-            (low + high) / 2.0
-        };
-
-        for (i, value) in a.iter_mut().enumerate().take(n / 2) {
-            let m_idx = i + 1;
-            let m = (m_idx as f64 - 0.375) / (n as f64 + 0.25);
-            *value = normal_quantile(m);
-        }
-    }
-
-    // Normalize coefficients so that the full vector (length n) has unit sum
-    // of squares.  Due to antisymmetry each half-coefficient appears twice,
-    // hence divide by sqrt(2 * Σ aᵢ²) instead of sqrt(Σ aᵢ²).
-    let sum_sq = (2.0 * a.iter().map(|&x| x * x).sum::<f64>()).sqrt();
-    for val in a.iter_mut() {
-        *val /= sum_sq;
-    }
-
-    Ok(a)
-}
-
-// Calculate the p-value for the Shapiro-Wilk test
-#[allow(dead_code)]
-fn calculate_shapiro_wilk_p_value<F: Float + NumCast>(w: F, n: usize) -> F {
-    // Royston's algorithm for p-value calculation
-    let w_f64 = <f64 as NumCast>::from(w).expect("Operation failed");
-    let n_f64 = n as f64;
-
-    // Use Royston's (1995) approximation
-
-    // Transform the W statistic for better normality
-    let y = (1.0 - w_f64).ln();
-
-    // Different approximations based on sample size
-    let (mu, sigma) = if n <= 11 {
-        // Coefficients for 3 <= n <= 11
-        let _gamma = 0.459 * n_f64.powf(-2.0) - 2.273 * n_f64.powf(-1.0);
-        let mu =
-            -0.0006714 * n_f64.powf(3.0) + 0.025054 * n_f64.powf(2.0) - 0.39978 * n_f64 + 0.5440;
-        let sigma = (-0.0020322 * n_f64.powf(2.0) + 0.1348 * n_f64 + 0.029184).exp();
-        (mu, sigma)
-    } else if n <= 25 {
-        // Coefficients for 12 <= n <= 25
-        let mu =
-            -0.0005149 * n_f64.powf(3.0) + 0.018340 * n_f64.powf(2.0) - 0.26758 * n_f64 + 0.5700;
-        let sigma = (-0.0012444 * n_f64.powf(2.0) + 0.0943 * n_f64 + 0.02937).exp();
-        (mu, sigma)
-    } else {
-        // Coefficients for n > 25
-        let mu =
-            -0.0003333 * n_f64.powf(3.0) + 0.012694 * n_f64.powf(2.0) - 0.22066 * n_f64 + 0.5440;
-        let sigma = (-0.0008526 * n_f64.powf(2.0) + 0.0686 * n_f64 + 0.03215).exp();
-        (mu, sigma)
-    };
-
-    // Calculate the z-score
-    let z = (y - mu) / sigma;
-
-    // Convert to p-value using the standard normal CDF approximation
-    let p = if z < 0.0 {
-        // For z < 0 (W > expected), p-value is > 0.5
-        // Approximation of 1 - Φ(|z|)
-        let z_abs = -z;
-        1.0 - approx_normal_cdf(z_abs)
-    } else {
-        // For z >= 0 (W <= expected), p-value is <= 0.5
-        // Approximation of Φ(z)
-        approx_normal_cdf(z)
-    };
-
-    F::from(p).expect("Failed to convert to float")
-}
-
-// Approximate the standard normal CDF
+// Former "approximate standard normal CDF" (Zelen-Severo polynomial).  Note:
+// it does NOT compute Phi(z): it returns 0.5 - Phi(z) for z < 0 and
+// 1 - Q(z)/2 for z >= 0 (Q = 1 - Phi).  That behaviour is kept, but each
+// tail term is now exact (`scirs2_core::numeric::erf`).
 #[allow(dead_code)]
 fn approx_normal_cdf(z: f64) -> f64 {
-    // Hart's algorithm with rational approximation
     if z < -38.0 {
-        return 0.0; // Numerical underflow, effectively 0
+        return 0.0;
     }
     if z > 38.0 {
-        return 1.0; // Numerical overflow, effectively 1
+        return 1.0;
     }
-
-    // Use a polynomial approximation for the CDF
     let cdf = if z < 0.0 {
-        let t = 1.0 / (1.0 + 0.2316419 * z.abs());
-        let poly = t
-            * (0.319381530
-                + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
-        0.5 - 0.39894228 * (-0.5 * z * z).exp() * poly
+        0.5 - scirs2_core::numeric::erf::norm_cdf(z)
     } else {
-        let t = 1.0 / (1.0 + 0.2316419 * z);
-        let poly = t
-            * (0.319381530
-                + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
-        1.0 - 0.5 * 0.39894228 * (-0.5 * z * z).exp() * poly
+        1.0 - 0.5 * scirs2_core::numeric::erf::norm_sf(z)
     };
-
-    // Ensure the result is in [0, 1]
     cdf.clamp(0.0, 1.0)
 }
 

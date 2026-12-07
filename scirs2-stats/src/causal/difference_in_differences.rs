@@ -113,31 +113,12 @@ pub struct AttGt {
 }
 
 // ---------------------------------------------------------------------------
-// Utility: simple normal CDF and quantile
+// Utility: normal p-value and quantile
 // ---------------------------------------------------------------------------
 
-fn normal_cdf(x: f64) -> f64 {
-    0.5 * (1.0 + libm_erf(x / std::f64::consts::SQRT_2))
-}
-
-fn libm_erf(x: f64) -> f64 {
-    // Abramowitz & Stegun approximation 7.1.26, max |error| < 1.5e-7
-    let t = 1.0 / (1.0 + 0.3275911 * x.abs());
-    let y = 1.0
-        - (0.254829592
-            + (-0.284496736 + (1.421413741 + (-1.453152027 + 1.061405429 * t) * t) * t) * t)
-            * t
-            * (-x * x).exp();
-    if x >= 0.0 {
-        y
-    } else {
-        -y
-    }
-}
-
 fn normal_p_value(z: f64) -> f64 {
-    // Two-sided
-    2.0 * (1.0 - normal_cdf(z.abs()))
+    // Two-sided, tail-accurate (no `1 - Phi` cancellation)
+    2.0 * scirs2_core::numeric::erf::norm_sf(z.abs())
 }
 
 fn t_dist_p_value_did(t: f64, df: f64) -> f64 {

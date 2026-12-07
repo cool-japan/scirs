@@ -405,15 +405,12 @@ fn calculate_studentized_range_p_value<F: Float + NumCast>(q: F, k: F, df: F) ->
     // Adjusted q-statistic to approximate using normal distribution
     let z = q_f64 / adjustment;
 
-    // Approximation of standard normal CDF
+    // The former Zelen-Severo code computed 1 - Q(z)/2 (0.5 for z < 0);
+    // kept as is, computed exactly.
     let p = if z < 0.0 {
         0.5
     } else {
-        let t = 1.0 / (1.0 + 0.2316419 * z);
-        let poly = t
-            * (0.319381530
-                + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
-        1.0 - 0.5 * 0.39894228 * (-0.5 * z * z).exp() * poly
+        1.0 - 0.5 * scirs2_core::numeric::erf::norm_sf(z)
     };
 
     // Convert p-value for a single comparison to p-value for k groups

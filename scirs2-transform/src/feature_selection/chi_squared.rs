@@ -336,125 +336,14 @@ fn chi2_from_contingency(observed: &[Vec<usize>], n_total: usize) -> Chi2Result 
     }
 }
 
-/// Compute survival function (1 - CDF) for chi-squared distribution
-/// Uses a series expansion of the regularized incomplete gamma function
+/// Chi-squared survival function (1 - CDF) for `k` degrees of freedom: the regularized upper
+/// incomplete gamma function `Q(k / 2, x / 2)` from the workspace's one kernel
+/// (`scirs2_core::numeric::gammainc`). `x <= 0` or `k == 0` gives 1.
 fn chi2_survival(x: f64, k: usize) -> f64 {
     if x <= 0.0 || k == 0 {
         return 1.0;
     }
-
-    let a = k as f64 / 2.0;
-    let half_x = x / 2.0;
-
-    // Use the regularized upper incomplete gamma function Q(a, x)
-    // Q(a, x) = 1 - P(a, x) where P is the regularized lower incomplete gamma
-    upper_incomplete_gamma_reg(a, half_x)
-}
-
-/// Regularized upper incomplete gamma function Q(a, x) = Gamma(a, x) / Gamma(a)
-/// Uses series expansion for small x, continued fraction for large x
-fn upper_incomplete_gamma_reg(a: f64, x: f64) -> f64 {
-    if x < 0.0 {
-        return 1.0;
-    }
-    if x == 0.0 {
-        return 1.0;
-    }
-
-    if x < a + 1.0 {
-        // Use series expansion for P(a,x), then Q = 1 - P
-        1.0 - lower_gamma_series(a, x)
-    } else {
-        // Use continued fraction for Q(a,x)
-        upper_gamma_cf(a, x)
-    }
-}
-
-/// Lower regularized incomplete gamma via series expansion
-fn lower_gamma_series(a: f64, x: f64) -> f64 {
-    let max_iter = 200;
-    let eps = 1e-14;
-
-    let mut sum = 1.0 / a;
-    let mut term = 1.0 / a;
-
-    for n in 1..max_iter {
-        term *= x / (a + n as f64);
-        sum += term;
-        if term.abs() < eps * sum.abs() {
-            break;
-        }
-    }
-
-    // P(a,x) = exp(-x) * x^a * sum / Gamma(a)
-    let log_val = a * x.ln() - x - ln_gamma(a);
-    if log_val < -500.0 {
-        return 0.0;
-    }
-    log_val.exp() * sum
-}
-
-/// Upper regularized incomplete gamma via continued fraction (Lentz's method)
-fn upper_gamma_cf(a: f64, x: f64) -> f64 {
-    let max_iter = 200;
-    let eps = 1e-14;
-    let tiny = 1e-30;
-
-    let mut b_n = x + 1.0 - a;
-    let mut c = 1.0 / tiny;
-    let mut d = 1.0 / b_n;
-    let mut h = d;
-
-    for n in 1..max_iter {
-        let a_n = -(n as f64) * (n as f64 - a);
-        b_n += 2.0;
-        d = a_n * d + b_n;
-        if d.abs() < tiny {
-            d = tiny;
-        }
-        c = b_n + a_n / c;
-        if c.abs() < tiny {
-            c = tiny;
-        }
-        d = 1.0 / d;
-        let delta = d * c;
-        h *= delta;
-        if (delta - 1.0).abs() < eps {
-            break;
-        }
-    }
-
-    let log_val = a * x.ln() - x - ln_gamma(a);
-    if log_val < -500.0 {
-        return 1.0;
-    }
-    log_val.exp() * h
-}
-
-/// Lanczos approximation for log-gamma function
-fn ln_gamma(x: f64) -> f64 {
-    if x <= 0.0 {
-        return f64::INFINITY;
-    }
-
-    let coefficients = [
-        76.180_091_729_471_46,
-        -86.505_320_329_416_77,
-        24.014_098_240_830_91,
-        -1.231_739_572_450_155,
-        0.001_208_650_973_866_179,
-        -5.395_239_384_953_e-6,
-    ];
-
-    let g = 5.0;
-    let xx = x - 1.0;
-    let mut t = 1.000_000_000_190_015_f64;
-    for (i, &c) in coefficients.iter().enumerate() {
-        t += c / (xx + i as f64 + 1.0);
-    }
-
-    let tmp = xx + g + 0.5;
-    0.5 * (2.0 * std::f64::consts::PI).ln() + (xx + 0.5) * tmp.ln() - tmp + t.ln()
+    scirs2_core::numeric::gammainc::chi2_sf(x, k as f64)
 }
 
 #[cfg(test)]
@@ -550,12 +439,26 @@ mod tests {
     }
 
     #[test]
-    fn test_ln_gamma_values() {
-        // ln(Gamma(1)) = 0
-        assert!((ln_gamma(1.0)).abs() < 1e-10);
-        // ln(Gamma(2)) = ln(1!) = 0
-        assert!((ln_gamma(2.0)).abs() < 1e-10);
-        // ln(Gamma(3)) = ln(2!) = ln(2) ~ 0.6931
-        assert!((ln_gamma(3.0) - 2.0_f64.ln()).abs() < 1e-10);
+    fn test_chi2_survival_matches_exact_tail() {
+        // mpmath: gammainc(k/2, x/2, inf, regularized=True) at 40 digits
+        //   (100, 1) -> 1.5239706048321052e-23, (300, 40) -> 1.4955969722726266e-41,
+        //   (556, 278) -> 9.9838956509488823e-21, (1200, 1000) -> 1.2255942330622904e-5
+        // and x = scipy.stats.chi2.isf(0.05, 2) = 5.991464547107979 -> 0.05.
+        let rows: [(f64, usize, f64); 5] = [
+            (100.0, 1, 1.5239706048321052e-23),
+            (300.0, 40, 1.4955969722726266e-41),
+            (556.0, 278, 9.983_895_650_948_882e-21),
+            (1200.0, 1000, 1.225_594_233_062_290_4e-5),
+            (5.991464547107979, 2, 0.05),
+        ];
+        for (x, k, want) in rows {
+            let got = chi2_survival(x, k);
+            assert!(
+                ((got - want) / want).abs() < 1e-12,
+                "x={x} k={k}: got {got:e}, want {want:e}"
+            );
+        }
+        assert_eq!(chi2_survival(0.0, 3), 1.0);
+        assert_eq!(chi2_survival(5.0, 0), 1.0);
     }
 }

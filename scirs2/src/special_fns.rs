@@ -5,6 +5,7 @@
 
 // SCIRS2 POLICY: Use scirs2_core re-exports
 use scirs2_core::error::{check_domain, CoreError, CoreResult};
+use scirs2_core::numeric::erf::{erf_generic, erfc_generic};
 use scirs2_core::numeric::{Float, FloatConst, FromPrimitive};
 
 /// Local result type alias for this module
@@ -227,6 +228,9 @@ pub fn beta<T: Float + FromPrimitive + FloatConst>(a: T, b: T) -> SciRS2Result<T
 
 /// Error function
 ///
+/// Evaluated with the exact kernels of `scirs2_core::numeric::erf` (relative error of
+/// about 1e-16 over the whole real line).
+///
 /// # Arguments
 ///
 /// * `x` - Input value
@@ -244,24 +248,8 @@ pub fn beta<T: Float + FromPrimitive + FloatConst>(a: T, b: T) -> SciRS2Result<T
 /// ```
 #[allow(dead_code)]
 pub fn erf<T: Float + FromPrimitive>(x: T) -> T {
-    // Simple approximation of the error function
-    // For a more accurate implementation, use a series expansion or numerical approximation
-
-    if x == T::zero() {
-        return T::zero();
-    }
-
-    let x_abs = x.abs();
-    let sign = if x < T::zero() { -T::one() } else { T::one() };
-
-    // Simple polynomial approximation (not very accurate)
-    // A more comprehensive implementation would use a series expansion or numerical approximation
-    let t = T::one() / (T::one() + const_f64::<T>(0.47047) * x_abs);
-    let polynomial = t
-        * (const_f64::<T>(0.3480242)
-            - t * (const_f64::<T>(0.0958798) - t * const_f64::<T>(0.7478556)));
-
-    sign * (T::one() - polynomial * (-x_abs * x_abs).exp())
+    // Exact kernel of `scirs2_core::numeric::erf` (relative error ~1e-16 everywhere).
+    erf_generic(x)
 }
 
 /// Complementary error function
@@ -275,7 +263,8 @@ pub fn erf<T: Float + FromPrimitive>(x: T) -> T {
 /// * Complementary error function value at x
 #[allow(dead_code)]
 pub fn erfc<T: Float + FromPrimitive>(x: T) -> T {
-    T::one() - erf(x)
+    // Direct kernel, not `1 - erf(x)`: accurate in the far tail (erfc(10) = 2.09e-45).
+    erfc_generic(x)
 }
 
 /// Modified Bessel function of the first kind, order 0
@@ -878,6 +867,7 @@ pub fn ellipe<T: Float + FromPrimitive>(m: T) -> SciRS2Result<T> {
 }
 
 #[cfg(test)]
+#[allow(clippy::excessive_precision)]
 mod tests {
     use super::*;
 
@@ -1069,5 +1059,72 @@ mod tests {
         assert!((sinc(0.0) - 1.0).abs() < 1e-10);
         let x = std::f64::consts::PI;
         assert!((sinc(x) - 0.0).abs() < 1e-10);
+    }
+    // Reference values: mpmath 1.3.0 (40 digits),
+    //   from mpmath import mp, mpf, erf, erfc; mp.dps = 40
+    //   erf(mpf(x)), erfc(mpf(x)) for the doubles x below.
+    // The previous erf was the three-term formula A&S 7.1.25 (abs. error 2.5e-5) and
+    // erfc was `1 - erf`, i.e. 0 beyond x = 5.9 (true erfc(10) = 2.09e-45).
+    const ERF_CASES: [(f64, f64, f64); 11] = [
+        (1e-5, 1.1283791670579e-5, 0.99998871620832942),
+        (0.1, 0.1124629160182849, 0.8875370839817151),
+        (0.5, 0.52049987781304654, 0.47950012218695346),
+        (1.0, 0.84270079294971487, 0.15729920705028513),
+        (2.5, 0.99959304798255504, 0.00040695201744495894),
+        (5.0, 0.99999999999846254, 1.5374597944280349e-12),
+        (-0.7, -0.67780119383741844, 1.6778011938374184),
+        (10.0, 1.0, 2.0884875837625448e-45),
+        (26.0, 1.0, 5.6631924088561428e-296),
+        (-3.0, -0.99997790950300141, 1.9999779095030014),
+        (5.65685424949238, 0.99999999999999876, 1.244192114854364e-15),
+    ];
+
+    fn rel_err(got: f64, want: f64) -> f64 {
+        ((got - want) / want).abs()
+    }
+
+    #[test]
+    fn test_erf_matches_mpmath_to_1e15() {
+        for (x, want_erf, _) in ERF_CASES {
+            let got = erf(x);
+            assert!(
+                rel_err(got, want_erf) < 1e-15,
+                "erf({x}) = {got:e}, want {want_erf:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_erfc_matches_mpmath_to_1e15_including_far_tail() {
+        for (x, _, want_erfc) in ERF_CASES {
+            let got = erfc(x);
+            assert!(
+                rel_err(got, want_erfc) < 1e-15,
+                "erfc({x}) = {got:e}, want {want_erfc:e}"
+            );
+        }
+        // Explicitly: the far tail that `1 - erf` lost.
+        assert!(rel_err(erfc(10.0_f64), 2.0884875837625448e-45) < 1e-15);
+    }
+
+    #[test]
+    fn test_normal_far_tail_cdf_from_erfc() {
+        // Phi(-8) from the double x = 8 / sqrt(2): mpmath erfc(mpf(8 / 2**0.5)) / 2
+        // = 1.244192114854364e-15 / 2 (the exact Phi(-8) is 6.2209605742717841e-16; the
+        // 5e-15 difference is the rounding of x).
+        let x = 8.0_f64 / std::f64::consts::SQRT_2;
+        let cdf = 0.5 * erfc(x);
+        assert!(
+            rel_err(cdf, 6.22096057427182e-16) < 1e-15,
+            "Phi(-8) = {cdf:e}"
+        );
+    }
+
+    #[test]
+    fn test_erf_f32_is_accurate_too() {
+        let got = erf(1.0_f32);
+        assert!(((got as f64) - 0.84270079294971487).abs() < 1e-7);
+        let got = erfc(2.5_f32);
+        assert!(rel_err(got as f64, 0.00040695201744495894) < 1e-6);
     }
 }

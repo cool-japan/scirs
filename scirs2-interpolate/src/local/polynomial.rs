@@ -742,29 +742,20 @@ where
             };
 
             // Compute confidence interval if requested
-            let confidence_interval = self.config.confidence_level.map(|level| {
-                // Get t-critical value (approximate with normal distribution for simplicity)
+            let confidence_interval = self.config.confidence_level.and_then(|level| {
+                // No finite critical value exists unless 0 < level < 1.
+                if !(level > F::zero() && level < F::one()) {
+                    return None;
+                }
                 let alpha = F::one() - level;
                 let half_alpha = alpha / F::from_f64(2.0).expect("Operation failed");
 
-                // Approximate critical value assuming a normal distribution
-                // More accurate would be a t-distribution with n_effective degrees of freedom
-                let z_critical = if half_alpha <= F::from_f64(0.001).expect("Operation failed") {
-                    F::from_f64(3.09).expect("Operation failed") // ~99.9% CI
-                } else if half_alpha <= F::from_f64(0.005).expect("Operation failed") {
-                    F::from_f64(2.81).expect("Operation failed") // ~99% CI
-                } else if half_alpha <= F::from_f64(0.01).expect("Operation failed") {
-                    F::from_f64(2.58).expect("Operation failed") // ~98% CI
-                } else if half_alpha <= F::from_f64(0.025).expect("Operation failed") {
-                    F::from_f64(1.96).expect("Operation failed") // ~95% CI
-                } else if half_alpha <= F::from_f64(0.05).expect("Operation failed") {
-                    F::from_f64(1.645).expect("Operation failed") // ~90% CI
-                } else {
-                    F::from_f64(1.28).expect("Operation failed") // ~80% CI
-                };
+                // Normal critical value z = Phi^-1(1 - alpha / 2), taken from the upper tail.
+                // More accurate would be a t-distribution with n_effective degrees of freedom.
+                let z_critical = scirs2_core::numeric::erf::norm_isf_generic(half_alpha);
 
                 let margin = z_critical * std_error;
-                (fitted_value - margin, fitted_value + margin)
+                Some((fitted_value - margin, fitted_value + margin))
             });
 
             Ok(RegressionResult {

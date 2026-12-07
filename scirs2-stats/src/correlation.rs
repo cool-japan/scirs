@@ -1808,7 +1808,7 @@ where
             if tau >= F::zero() {
                 F::one() // tau is non-negative, so p-value = 1
             } else {
-                normal_cdf(z)
+                scirs2_core::numeric::erf::norm_cdf_generic(z)
             }
         }
         "greater" => {
@@ -1816,37 +1816,15 @@ where
             if tau <= F::zero() {
                 F::one() // tau is non-positive, so p-value = 1
             } else {
-                F::one() - normal_cdf(z)
+                scirs2_core::numeric::erf::norm_sf_generic(z)
             }
         }
         _ => {
             // Two-sided test: correlation is nonzero
-            const_f64::<F>(2.0) * F::min(normal_cdf(z.abs()), F::one() - normal_cdf(z.abs()))
+            // min(Phi(|z|), 1 - Phi(|z|)) is the upper tail Q(|z|)
+            const_f64::<F>(2.0) * scirs2_core::numeric::erf::norm_sf_generic(z.abs())
         }
     };
 
     Ok((tau, p_value))
-}
-
-// Standard normal cumulative distribution function
-#[allow(dead_code)]
-fn normal_cdf<F: Float + NumCast>(z: F) -> F {
-    let z_f64 = <f64 as NumCast>::from(z).expect("Test/example failed");
-
-    // Approximation of the standard normal CDF
-    // Based on Abramowitz and Stegun formula 26.2.17
-    let abs_z = z_f64.abs();
-    let t = 1.0 / (1.0 + 0.2316419 * abs_z);
-
-    let poly = t
-        * (0.319381530
-            + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
-
-    let p = if z_f64 >= 0.0 {
-        1.0 - (1.0 / (2.0 * std::f64::consts::PI).sqrt()) * (-0.5 * z_f64 * z_f64).exp() * poly
-    } else {
-        (1.0 / (2.0 * std::f64::consts::PI).sqrt()) * (-0.5 * z_f64 * z_f64).exp() * poly
-    };
-
-    F::from(p).expect("Failed to convert to float")
 }

@@ -11,6 +11,8 @@ use scirs2_core::ndarray::{array, Array1, Array2, ArrayView2, ScalarOperand};
 use scirs2_core::numeric::{Float, NumAssign};
 use std::iter::Sum;
 
+use crate::parallel::worker_pool::{accumulate_columns, for_each_row};
+
 /// LU decomposition structure
 pub struct LUDecomposition<F: Float> {
     /// LU decomposition result (combined L and U matrices)
@@ -74,6 +76,79 @@ pub fn lu_factor<F>(a: &ArrayView2<F>) -> LinalgResult<LUDecomposition<F>>
 where
     F: Float + NumAssign,
 {
+    lu_factor_impl(
+        a,
+        |rows_below, pivot_row, k, k_end| {
+            for row in rows_below.chunks_mut(pivot_row.len()) {
+                lu_eliminate_row(row, pivot_row, k, k_end);
+            }
+        },
+        |trailing_rows, panel_rows, k0, k1| {
+            let ncols = panel_rows.len() / (k1 - k0);
+            for row in trailing_rows.chunks_mut(ncols) {
+                lu_trailing_row(row, panel_rows, k0, k1);
+            }
+        },
+    )
+}
+
+/// [`lu_factor`] that runs the row updates of every step on the current
+/// `workers` pool when `parallel` is set. Bit-identical to [`lu_factor`].
+pub(crate) fn lu_factor_with<F>(
+    a: &ArrayView2<F>,
+    parallel: bool,
+) -> LinalgResult<LUDecomposition<F>>
+where
+    F: Float + NumAssign + Send + Sync,
+{
+    lu_factor_impl(
+        a,
+        |rows_below, pivot_row, k, k_end| {
+            let ncols = pivot_row.len();
+            for_each_row(rows_below, ncols, 0, parallel, k_end - k, |_, row| {
+                lu_eliminate_row(row, pivot_row, k, k_end)
+            });
+        },
+        |trailing_rows, panel_rows, k0, k1| {
+            let ncols = panel_rows.len() / (k1 - k0);
+            let work = (k1 - k0) * (ncols - k1);
+            for_each_row(trailing_rows, ncols, 0, parallel, work, |_, row| {
+                lu_trailing_row(row, panel_rows, k0, k1)
+            });
+        },
+    )
+}
+
+/// Panel width of the blocked LU, Cholesky and QR kernels. It changes the
+/// order in which independent elements are visited, never the operations
+/// applied to any one element, so results do not depend on it.
+const PANEL: usize = 32;
+
+/// Gaussian elimination with partial pivoting, blocked by column panels.
+///
+/// Every element receives exactly the updates of the textbook right-looking
+/// algorithm, `a[i][j] -= l[i][k] * u[k][j]` for `k = 0, 1, ...` in
+/// increasing order; blocking only delays the updates of the columns right
+/// of the current panel:
+///
+/// 1. Panel factorisation (columns `k0..k1`): pivot search, whole-row swaps
+///    (all rows `>= k0` lag by the same panel, so swapping unupdated trailing
+///    entries is consistent) and elimination restricted to panel columns.
+///    `eliminate(rows_below, pivot_row, k, k1)` must apply
+///    [`lu_eliminate_row`] to every row of `rows_below` (rows `k + 1..`).
+/// 2. The panel rows' trailing entries, row by row in increasing `k`.
+/// 3. The trailing rows `k1..`: `trailing(trailing_rows, panel_rows, k0, k1)`
+///    must apply [`lu_trailing_row`] to every row (rows are independent).
+fn lu_factor_impl<F, E, T>(
+    a: &ArrayView2<F>,
+    mut eliminate: E,
+    mut trailing: T,
+) -> LinalgResult<LUDecomposition<F>>
+where
+    F: Float + NumAssign,
+    E: FnMut(&mut [F], &[F], usize, usize),
+    T: FnMut(&mut [F], &[F], usize, usize),
+{
     let n = a.nrows();
     let m = a.ncols();
 
@@ -83,68 +158,124 @@ where
         ));
     }
 
-    // Create a copy of the input matrix that we'll update in-place
-    let mut lu = a.to_owned();
+    // Row-major copy of the input matrix that we'll update in-place
+    let mut lu = standard_copy(a);
 
     // Initialize permutation vector
     let mut piv = (0..n).collect::<Vec<usize>>();
     let mut sign = F::one(); // Keeps track of the permutation sign
 
-    // Gaussian elimination with partial pivoting
-    for k in 0..n.min(m) {
-        // Find pivot
-        let mut p = k;
-        let mut max_val = lu[[k, k]].abs();
+    let data = lu.as_slice_mut().ok_or_else(layout_error)?;
+    let steps = n.min(m);
 
-        for i in k + 1..n {
-            let abs_val = lu[[i, k]].abs();
-            if abs_val > max_val {
-                max_val = abs_val;
-                p = i;
-            }
-        }
+    for k0 in (0..steps).step_by(PANEL) {
+        let k1 = (k0 + PANEL).min(steps);
 
-        // Check for singularity
-        if max_val < F::epsilon() {
-            // Calculate condition number estimate based on pivot ratio
-            let condition_estimate = if max_val > F::zero() {
-                Some((F::one() / max_val).to_f64().unwrap_or(1e16))
-            } else {
-                None
-            };
+        // 1. Panel factorisation.
+        for k in k0..k1 {
+            // Find pivot
+            let mut p = k;
+            let mut max_val = data[k * m + k].abs();
 
-            return Err(LinalgError::singularmatrix_with_suggestions(
-                "LU decomposition",
-                (n, m),
-                condition_estimate,
-            ));
-        }
-
-        // Swap rows if necessary
-        if p != k {
-            for j in 0..m {
-                let temp = lu[[k, j]];
-                lu[[k, j]] = lu[[p, j]];
-                lu[[p, j]] = temp;
+            for i in k + 1..n {
+                let abs_val = data[i * m + k].abs();
+                if abs_val > max_val {
+                    max_val = abs_val;
+                    p = i;
+                }
             }
 
-            piv.swap(k, p);
+            // Check for singularity
+            if max_val < F::epsilon() {
+                // Calculate condition number estimate based on pivot ratio
+                let condition_estimate = if max_val > F::zero() {
+                    Some((F::one() / max_val).to_f64().unwrap_or(1e16))
+                } else {
+                    None
+                };
 
-            // Update permutation sign
-            sign = -sign;
+                return Err(LinalgError::singularmatrix_with_suggestions(
+                    "LU decomposition",
+                    (n, m),
+                    condition_estimate,
+                ));
+            }
+
+            // Swap whole rows if necessary
+            if p != k {
+                for j in 0..m {
+                    data.swap(k * m + j, p * m + j);
+                }
+
+                piv.swap(k, p);
+
+                // Update permutation sign
+                sign = -sign;
+            }
+
+            // Compute multipliers and eliminate k-th column (panel columns)
+            let (head, rows_below) = data.split_at_mut((k + 1) * m);
+            eliminate(rows_below, &head[k * m..], k, k1);
         }
 
-        // Compute multipliers and eliminate k-th column
-        for i in (k + 1)..n {
-            lu[[i, k]] = lu[[i, k]] / lu[[k, k]];
+        if k1 < m {
+            // 2. Trailing entries of the panel rows, in increasing k.
+            for k in k0..k1 {
+                let (head, rest) = data.split_at_mut((k + 1) * m);
+                let u_row = &head[k * m..];
+                for row in rest[..(k1 - k - 1) * m].chunks_mut(m) {
+                    let factor = row[k];
+                    for (x, &u) in row[k1..].iter_mut().zip(&u_row[k1..]) {
+                        *x -= factor * u;
+                    }
+                }
+            }
 
-            for j in k + 1..m {
-                lu[[i, j]] = lu[[i, j]] - lu[[i, k]] * lu[[k, j]];
+            // 3. Trailing rows.
+            if k1 < n {
+                let (head, trailing_rows) = data.split_at_mut(k1 * m);
+                trailing(trailing_rows, &head[k0 * m..], k0, k1);
             }
         }
     }
 
     Ok(LUDecomposition { lu, piv, sign })
+}
+
+/// Panel step `k` of LU for one row below the pivot row: store the
+/// multiplier and update the panel columns `k + 1..k_end`.
+#[inline]
+fn lu_eliminate_row<F: Float>(row: &mut [F], pivot_row: &[F], k: usize, k_end: usize) {
+    let factor = row[k] / pivot_row[k];
+    row[k] = factor;
+    for (x, &p) in row[k + 1..k_end].iter_mut().zip(&pivot_row[k + 1..k_end]) {
+        *x = *x - factor * p;
+    }
+}
+
+/// Delayed update of one trailing row with the panel `k0..k1`: for each `k`
+/// in increasing order, `row[j] -= row[k] * u[k][j]` for `j >= k1`.
+#[inline]
+fn lu_trailing_row<F: Float>(row: &mut [F], panel_rows: &[F], k0: usize, k1: usize) {
+    let ncols = row.len();
+    for k in k0..k1 {
+        let factor = row[k];
+        let u_row = &panel_rows[(k - k0) * ncols..(k - k0 + 1) * ncols];
+        for (x, &u) in row[k1..].iter_mut().zip(&u_row[k1..]) {
+            *x = *x - factor * u;
+        }
+    }
+}
+
+/// Row-major contiguous copy of `a`.
+fn standard_copy<F: Float>(a: &ArrayView2<F>) -> Array2<F> {
+    let mut out = Array2::<F>::zeros(a.raw_dim());
+    out.assign(a);
+    out
+}
+
+fn layout_error() -> LinalgError {
+    LinalgError::ComputationError("internal: workspace matrix is not contiguous".to_string())
 }
 
 /// Performs QR decomposition using Householder reflections.
@@ -174,6 +305,18 @@ pub fn qr_factor<F>(a: &ArrayView2<F>) -> LinalgResult<QRDecomposition<F>>
 where
     F: Float + NumAssign + Sum + Send + Sync + ScalarOperand + 'static,
 {
+    qr_factor_with(a, false)
+}
+
+/// [`qr_factor`] that applies every Householder reflector on the current
+/// `workers` pool when `parallel` is set. Bit-identical to [`qr_factor`].
+pub(crate) fn qr_factor_with<F>(
+    a: &ArrayView2<F>,
+    parallel: bool,
+) -> LinalgResult<QRDecomposition<F>>
+where
+    F: Float + NumAssign + Sum + Send + Sync + ScalarOperand + 'static,
+{
     let n = a.nrows();
     let m = a.ncols();
 
@@ -190,69 +333,129 @@ where
         ));
     }
 
-    // Make a copy of the input matrix
-    let mut r = a.to_owned();
+    // Work on R^T (row j = column j of R) so that every reflector acts on
+    // contiguous rows. Reflector k is applied to column j as
+    // `dot = sum_i v[i] * x[i]` (rows k.. in increasing order) followed by
+    // `x[i] -= two * v[i] * dot`: the arithmetic of the textbook column loop.
+    let mut rt = Array2::<F>::zeros((m, n));
+    rt.assign(&a.t());
+    let two = F::one() + F::one();
+    let mut reflectors: Vec<(usize, Vec<F>)> = Vec::with_capacity(m);
 
-    // Initialize Q as identity matrix
-    let mut q = Array2::zeros((n, n));
-    for i in 0..n {
-        q[[i, i]] = F::one();
-    }
+    let rt_data = rt.as_slice_mut().ok_or_else(layout_error)?;
+    let steps = m.min(n);
+    for k0 in (0..steps).step_by(PANEL) {
+        let k1 = (k0 + PANEL).min(steps);
+        let first = reflectors.len();
 
-    // Householder reflections
-    for k in 0..m.min(n) {
-        // Extract the k-th column from k-th row to bottom
-        let x = r.slice(scirs2_core::ndarray::s![k.., k]).to_owned();
+        // Panel: build each reflector from the current column k and apply it
+        // at once to the columns k..k1 (including column k itself).
+        for k in k0..k1 {
+            let x = &rt_data[k * n + k..(k + 1) * n];
 
-        // Compute the Householder vector
-        let mut v = x.clone();
-        let x_norm = x.iter().map(|&xi| xi * xi).sum::<F>().sqrt();
-
-        if x_norm > F::epsilon() {
+            // Compute the Householder vector
+            let x_norm = x.iter().map(|&xi| xi * xi).sum::<F>().sqrt();
+            if x_norm <= F::epsilon() {
+                continue;
+            }
             let alpha = if x[0] >= F::zero() { -x_norm } else { x_norm };
+            let mut v = x.to_vec();
             v[0] -= alpha;
 
             // Normalize v
             let v_norm = v.iter().map(|&vi| vi * vi).sum::<F>().sqrt();
-            if v_norm > F::epsilon() {
-                for i in 0..v.len() {
-                    v[i] /= v_norm;
-                }
-
-                let two = F::one() + F::one();
-                // Apply Householder reflection to R
-                for j in k..m {
-                    let column = r.slice(scirs2_core::ndarray::s![k.., j]).to_owned();
-                    let dot_product = v
-                        .iter()
-                        .zip(column.iter())
-                        .map(|(&vi, &ci)| vi * ci)
-                        .fold(F::zero(), |acc, val| acc + val);
-
-                    for i in k..n {
-                        r[[i, j]] -= two * v[i - k] * dot_product;
-                    }
-                }
-
-                // Apply Householder reflection to Q
-                for j in 0..n {
-                    let column = q.slice(scirs2_core::ndarray::s![.., j]).to_owned();
-                    let dot_product = (k..n)
-                        .map(|i| v[i - k] * column[i])
-                        .fold(F::zero(), |acc, val| acc + val);
-
-                    for i in k..n {
-                        q[[i, j]] -= two * v[i - k] * dot_product;
-                    }
-                }
+            if v_norm <= F::epsilon() {
+                continue;
             }
+            for vi in v.iter_mut() {
+                *vi /= v_norm;
+            }
+
+            for row in rt_data[k * n..k1 * n].chunks_mut(n) {
+                reflect_row(row, k, &v, two);
+            }
+            reflectors.push((k, v));
+        }
+
+        // Delayed application of the panel's reflectors, in order, to the
+        // remaining columns k1.. (independent of each other).
+        if k1 < m && reflectors.len() > first {
+            let panel = &reflectors[first..];
+            let work = panel.iter().map(|(_, v)| 2 * v.len()).sum::<usize>();
+            for_each_row(&mut rt_data[k1 * n..], n, 0, parallel, work, |_, row| {
+                for (k, v) in panel {
+                    reflect_row(row, *k, v, two);
+                }
+            });
         }
     }
 
-    // Transpose Q to get Q instead of Q^T
-    let q = q.t().to_owned();
+    // Q = H_0 H_1 ... : row j of Q is column j of Q^T = H_last ... H_0 e_j,
+    // so each row of the identity takes every reflector in order.
+    let mut q = Array2::<F>::eye(n);
+    let q_data = q.as_slice_mut().ok_or_else(layout_error)?;
+    let work = reflectors.iter().map(|(_, v)| 2 * v.len()).sum::<usize>();
+    let refl: &[(usize, Vec<F>)] = &reflectors;
+    for_each_row(q_data, n, 0, parallel, work, |_, row| {
+        for (k, v) in refl {
+            reflect_row(row, *k, v, two);
+        }
+    });
 
+    let r = rt.t().to_owned();
     Ok(QRDecomposition { q, r })
+}
+
+/// Apply the reflector `I - two v vᵀ` (acting on entries `k..k + v.len()`) to
+/// one row: `dot = sum v[i] * x[i]` in increasing `i`, then
+/// `x[i] -= two * v[i] * dot`.
+#[inline]
+fn reflect_row<F: Float + NumAssign>(row: &mut [F], k: usize, v: &[F], two: F) {
+    let segment = &mut row[k..k + v.len()];
+    let mut dot = F::zero();
+    for (&vi, &x) in v.iter().zip(segment.iter()) {
+        dot += vi * x;
+    }
+    for (x, &vi) in segment.iter_mut().zip(v) {
+        *x -= two * vi * dot;
+    }
+}
+
+/// Apply `I - two * v v^T` to rows `row0..row0 + v.len()` and columns
+/// `col0..ncols` of the row-major `data`.
+///
+/// Column `j` gets `dot_j = sum_i v[i] * x[i][j]` (summed in row order) and
+/// then `x[i][j] -= two * v[i] * dot_j`: the same operations, in the same
+/// order, as a column-at-a-time loop. The dot products are split across
+/// columns and the update across rows when `parallel` is set.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_householder<F>(
+    data: &mut [F],
+    ncols: usize,
+    row0: usize,
+    col0: usize,
+    v: &[F],
+    two: F,
+    work: &mut [F],
+    parallel: bool,
+) where
+    F: Float + NumAssign + Send + Sync,
+{
+    let width = ncols - col0;
+    if width == 0 || v.is_empty() {
+        return;
+    }
+    let dots = &mut work[..width];
+    dots.iter_mut().for_each(|d| *d = F::zero());
+    accumulate_columns(dots, data, ncols, row0, col0, v, parallel);
+    let dots: &[F] = dots;
+    let rows = &mut data[row0 * ncols..(row0 + v.len()) * ncols];
+    for_each_row(rows, ncols, 0, parallel, width, |i, row| {
+        let scaled = two * v[i];
+        for (x, &d) in row[col0..].iter_mut().zip(dots) {
+            *x -= scaled * d;
+        }
+    });
 }
 
 /// Performs singular value decomposition.
@@ -289,12 +492,38 @@ where
         + Sync
         + 'static,
 {
+    svd_with(a, fullmatrices, false)
+}
+
+/// [`svd`] that runs its O(n^3) stages (reflector application, accumulation
+/// of U and V, the rotations of every QR sweep) on the current `workers` pool when
+/// `parallel` is set. Bit-identical to [`svd`].
+pub(crate) fn svd_with<F>(
+    a: &ArrayView2<F>,
+    fullmatrices: bool,
+    parallel: bool,
+) -> LinalgResult<SVDDecomposition<F>>
+where
+    F: Float
+        + NumAssign
+        + scirs2_core::ndarray::ScalarOperand
+        + std::iter::Sum
+        + Send
+        + Sync
+        + 'static,
+{
     let n = a.nrows();
     let m = a.ncols();
 
     if n == 0 || m == 0 {
         return Err(LinalgError::ComputationError(
             "Empty matrix provided".to_string(),
+        ));
+    }
+
+    if a.iter().any(|x| !x.is_finite()) {
+        return Err(LinalgError::InvalidInputError(
+            "SVD: matrix contains NaN or infinite values".to_string(),
         ));
     }
 
@@ -310,276 +539,14 @@ where
         return Ok(SVDDecomposition { u, s, vt });
     }
 
-    // Use a more stable approach: compute SVD via eigendecomposition
-    // but with better numerical stability
-
-    // For numerical stability, choose the smaller dimension
-    let use_ata = n >= m; // Use A^T*A if tall matrix, A*A^T if wide matrix
-
-    let (eigenvalues, eigenvectors) = if use_ata {
-        // Compute A^T * A for right singular vectors (when n >= m)
-        let a_t = a.t();
-        let ata = a_t.dot(a);
-
-        use crate::eigen::eigh;
-        match eigh(&ata.view(), None) {
-            Ok(result) => result,
-            Err(_) => {
-                return Err(LinalgError::ComputationError(
-                    "Failed to compute eigendecomposition for SVD".to_string(),
-                ));
-            }
-        }
-    } else {
-        // Compute A * A^T for left singular vectors (when m > n)
-        let aat = a.dot(&a.t());
-
-        use crate::eigen::eigh;
-        match eigh(&aat.view(), None) {
-            Ok(result) => result,
-            Err(_) => {
-                return Err(LinalgError::ComputationError(
-                    "Failed to compute eigendecomposition for SVD".to_string(),
-                ));
-            }
-        }
-    };
-
-    // Sort eigenvalues in descending order and filter out negative ones
-    let mut indices: Vec<usize> = (0..eigenvalues.len()).collect();
-    indices.sort_by(|&i, &j| {
-        eigenvalues[j]
-            .partial_cmp(&eigenvalues[i])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    // Create singular values (square roots of eigenvalues, taking absolute value for stability)
-    let rank = n.min(m);
-    let mut s = Array1::<F>::zeros(rank);
-    for (new_idx, &old_idx) in indices.iter().enumerate().take(rank) {
-        s[new_idx] = eigenvalues[old_idx].abs().sqrt();
-    }
-
-    // Numerical threshold for near-zero values
-    let threshold = F::from(1e-14).unwrap_or(F::epsilon());
-
-    // Build U and V _matrices with improved orthogonality
-    let (u, vt) = if use_ata {
-        // We computed V from A^T*A, now compute U = A*V*S^(-1)
-        let mut v_sorted = Array2::<F>::zeros((m, rank));
-        for (new_idx, &old_idx) in indices.iter().enumerate().take(rank) {
-            v_sorted
-                .column_mut(new_idx)
-                .assign(&eigenvectors.column(old_idx));
-        }
-
-        // Compute U with better numerical stability
-        let mut u = Array2::<F>::zeros((n, rank));
-        for i in 0..rank {
-            if s[i] > threshold {
-                // More conservative threshold
-                let av_col = a.dot(&v_sorted.column(i));
-                let norm = av_col.dot(&av_col).sqrt();
-                if norm > threshold && norm.is_finite() {
-                    u.column_mut(i).assign(&(&av_col / norm));
-                    // Recompute singular value more accurately
-                    s[i] = norm;
-                }
-            }
-        }
-
-        // Apply modified Gram-Schmidt for better orthogonality
-        modified_gram_schmidt(&mut u);
-
-        let vt = v_sorted.t().to_owned();
-        (u, vt)
-    } else {
-        // We computed U from A*A^T, now compute V = A^T*U*S^(-1)
-        let mut u_sorted = Array2::<F>::zeros((n, rank));
-        for (new_idx, &old_idx) in indices.iter().enumerate().take(rank) {
-            u_sorted
-                .column_mut(new_idx)
-                .assign(&eigenvectors.column(old_idx));
-        }
-
-        // Compute V with better numerical stability
-        let mut v = Array2::<F>::zeros((m, rank));
-        for i in 0..rank {
-            if s[i] > threshold {
-                let atv_col = a.t().dot(&u_sorted.column(i));
-                let norm = atv_col.dot(&atv_col).sqrt();
-                if norm > threshold && norm.is_finite() {
-                    v.column_mut(i).assign(&(&atv_col / norm));
-                    // Recompute singular value more accurately
-                    s[i] = norm;
-                }
-            }
-        }
-
-        // Apply modified Gram-Schmidt for better orthogonality
-        modified_gram_schmidt(&mut u_sorted);
-        modified_gram_schmidt(&mut v);
-
-        let vt = v.t().to_owned();
-        (u_sorted, vt)
-    };
-
-    // Handle full _matrices case with better orthogonalization
-    let final_u = if fullmatrices && u.ncols() < n {
-        extend_to_orthogonal_basis(u, n)
-    } else {
-        u
-    };
-
-    let final_vt = if fullmatrices && vt.nrows() < m {
-        let v_extended = extend_to_orthogonal_basis(vt.t().to_owned(), m);
-        v_extended.t().to_owned()
-    } else {
-        vt
-    };
-
-    // Sanitize any NaN values in singular values before sorting (NaN can arise from
-    // eigenvalues of ill-conditioned matrices; treat as zero)
-    for val in s.iter_mut() {
-        if !val.is_finite() {
-            *val = F::zero();
-        }
-    }
-
-    // Ensure singular values are sorted in descending order (required by SciPy compatibility)
-    let mut sort_indices: Vec<usize> = (0..s.len()).collect();
-    sort_indices.sort_by(|&i, &j| s[j].partial_cmp(&s[i]).unwrap_or(std::cmp::Ordering::Equal));
-
-    // Check if sorting is needed
-    let needs_sorting = sort_indices.iter().enumerate().any(|(i, &j)| i != j);
-
-    let (final_u_sorted, final_s, final_vt_sorted) = if needs_sorting {
-        // Create sorted singular values
-        let mut s_sorted = Array1::<F>::zeros(s.len());
-        for (new_idx, &old_idx) in sort_indices.iter().enumerate() {
-            s_sorted[new_idx] = s[old_idx];
-        }
-
-        // Reorder U columns
-        let mut u_sorted = Array2::<F>::zeros(final_u.raw_dim());
-        for (new_idx, &old_idx) in sort_indices.iter().enumerate() {
-            if old_idx < final_u.ncols() && new_idx < u_sorted.ncols() {
-                u_sorted
-                    .column_mut(new_idx)
-                    .assign(&final_u.column(old_idx));
-            }
-        }
-
-        // Reorder Vt rows
-        let mut vt_sorted = Array2::<F>::zeros(final_vt.raw_dim());
-        for (new_idx, &old_idx) in sort_indices.iter().enumerate() {
-            if old_idx < final_vt.nrows() && new_idx < vt_sorted.nrows() {
-                vt_sorted.row_mut(new_idx).assign(&final_vt.row(old_idx));
-            }
-        }
-
-        (u_sorted, s_sorted, vt_sorted)
-    } else {
-        (final_u, s, final_vt)
-    };
-
+    // Householder bidiagonalisation + implicit-shift bidiagonal QR (never
+    // forms AᵀA, so small singular values keep their absolute accuracy).
+    let parts = crate::svd_kernel::svd_kernel(a, fullmatrices, parallel)?;
     Ok(SVDDecomposition {
-        u: final_u_sorted,
-        s: final_s,
-        vt: final_vt_sorted,
+        u: parts.u,
+        s: parts.s,
+        vt: parts.vt,
     })
-}
-
-/// Modified Gram-Schmidt orthogonalization for better numerical stability
-#[allow(dead_code)]
-fn modified_gram_schmidt<F>(matrix: &mut Array2<F>)
-where
-    F: Float
-        + NumAssign
-        + scirs2_core::ndarray::ScalarOperand
-        + std::iter::Sum
-        + Send
-        + Sync
-        + 'static,
-{
-    let n_cols = matrix.ncols();
-
-    for i in 0..n_cols {
-        // Normalize column i
-        let mut col_i = matrix.column(i).to_owned();
-        let norm = col_i.dot(&col_i).sqrt();
-
-        let threshold = F::from(1e-14).unwrap_or(F::epsilon());
-        if norm > threshold {
-            col_i /= norm;
-            matrix.column_mut(i).assign(&col_i);
-
-            // Orthogonalize subsequent columns against column i
-            for j in (i + 1)..n_cols {
-                let mut col_j = matrix.column(j).to_owned();
-                let proj = col_i.dot(&col_j);
-                col_j = col_j - &col_i * proj;
-                matrix.column_mut(j).assign(&col_j);
-            }
-        }
-    }
-}
-
-/// Extend a matrix to form a complete orthogonal basis
-#[allow(dead_code)]
-fn extend_to_orthogonal_basis<F>(matrix: Array2<F>, targetsize: usize) -> Array2<F>
-where
-    F: Float
-        + NumAssign
-        + scirs2_core::ndarray::ScalarOperand
-        + std::iter::Sum
-        + Send
-        + Sync
-        + 'static,
-{
-    let current_cols = matrix.ncols();
-    if current_cols >= targetsize {
-        return matrix;
-    }
-
-    let n_rows = matrix.nrows();
-    let mut extended = Array2::<F>::zeros((n_rows, targetsize));
-    extended
-        .slice_mut(scirs2_core::ndarray::s![.., 0..current_cols])
-        .assign(&matrix);
-
-    // Add orthogonal vectors using QR decomposition approach
-    for k in current_cols..targetsize {
-        // Start with a random vector
-        let mut new_vec = Array1::<F>::zeros(n_rows);
-        if k < n_rows {
-            new_vec[k] = F::one();
-        } else {
-            // Use a different approach for overcomplete case
-            new_vec[k % n_rows] = F::one();
-        }
-
-        // Orthogonalize against existing columns using modified Gram-Schmidt
-        for j in 0..k {
-            let existing_col = extended.column(j);
-            let proj = existing_col.dot(&new_vec);
-            new_vec = new_vec - &existing_col * proj;
-        }
-
-        // Normalize
-        let norm = new_vec.dot(&new_vec).sqrt();
-        let threshold = F::from(1e-14).unwrap_or(F::epsilon());
-        if norm > threshold {
-            new_vec /= norm;
-        }
-
-        extended.column_mut(k).assign(&new_vec);
-    }
-
-    // Apply final Gram-Schmidt pass for better orthogonality
-    modified_gram_schmidt(&mut extended);
-
-    extended
 }
 
 /// Computes the eigenvalues and eigenvectors of a square matrix.
@@ -703,6 +670,43 @@ pub fn cholesky<F>(a: &ArrayView2<F>) -> LinalgResult<Array2<F>>
 where
     F: Float + NumAssign,
 {
+    cholesky_impl(a, |rows_below, panel_head, first_row, j0, j1, n| {
+        for (offset, row) in rows_below.chunks_mut(n).enumerate() {
+            cholesky_panel_row(row, panel_head, a, first_row + offset, j0, j1);
+        }
+    })
+}
+
+/// [`cholesky`] that computes the rows below each diagonal block on the
+/// current `workers` pool when `parallel` is set. Bit-identical to
+/// [`cholesky`].
+pub(crate) fn cholesky_with<F>(a: &ArrayView2<F>, parallel: bool) -> LinalgResult<Array2<F>>
+where
+    F: Float + NumAssign + Send + Sync,
+{
+    cholesky_impl(a, |rows_below, panel_head, first_row, j0, j1, n| {
+        let work = (j1 - j0) * j1;
+        for_each_row(rows_below, n, first_row, parallel, work, |i, row| {
+            cholesky_panel_row(row, panel_head, a, i, j0, j1)
+        });
+    })
+}
+
+/// Blocked Cholesky. Every entry `L[i][j]` is computed with exactly the
+/// arithmetic of the Cholesky-Banachiewicz recurrence (`sum += L[i][k] *
+/// L[j][k]` for `k < j` in increasing order, then `(A[i][j] - sum) / L[j][j]`
+/// or the square root on the diagonal), in this order:
+///
+/// 1. the diagonal block `j0..j1`, column by column (including the positive
+///    definiteness checks, in increasing `j`);
+/// 2. the rows below the block: `below(rows_below, panel_head, j1, j0, j1, n)`
+///    must apply [`cholesky_panel_row`] to every row of `rows_below` (rows
+///    `j1..`), which are independent.
+fn cholesky_impl<F, C>(a: &ArrayView2<F>, mut below: C) -> LinalgResult<Array2<F>>
+where
+    F: Float + NumAssign,
+    C: FnMut(&mut [F], &[F], usize, usize, usize, usize),
+{
     let n = a.nrows();
 
     if n == 0 || a.ncols() == 0 {
@@ -717,40 +721,189 @@ where
         ));
     }
 
-    // Initialize the result as a copy of the input
-    let mut l = Array2::zeros((n, n));
+    let mut l = Array2::<F>::zeros((n, n));
+    let data = l.as_slice_mut().ok_or_else(layout_error)?;
 
-    // Cholesky-Banachiewicz algorithm
-    for i in 0..n {
-        for j in 0..=i {
+    for j0 in (0..n).step_by(PANEL) {
+        let j1 = (j0 + PANEL).min(n);
+
+        // 1. Diagonal block.
+        for j in j0..j1 {
+            let (head, rest) = data.split_at_mut((j + 1) * n);
+            let row_j = &mut head[j * n..];
+
             let mut sum = F::zero();
             for k in 0..j {
-                sum += l[[i, k]] * l[[j, k]];
+                sum += row_j[k] * row_j[k];
             }
+            let val = a[[j, j]] - sum;
+            if val <= F::zero() {
+                // Use enhanced error with regularization suggestions
+                return Err(LinalgError::non_positive_definite_with_suggestions(
+                    "Cholesky decomposition",
+                    a.dim(),
+                    None, // Could analyze eigenvalues to count negative ones
+                ));
+            }
+            row_j[j] = val.sqrt();
 
-            if i == j {
-                let val = a[[i, i]] - sum;
-                if val <= F::zero() {
-                    // Use enhanced error with regularization suggestions
-                    return Err(LinalgError::non_positive_definite_with_suggestions(
-                        "Cholesky decomposition",
-                        a.dim(),
-                        None, // Could analyze eigenvalues to count negative ones
-                    ));
-                }
-                l[[i, j]] = val.sqrt();
-            } else {
-                l[[i, j]] = (a[[i, j]] - sum) / l[[j, j]];
+            let row_j: &[F] = row_j;
+            for (offset, row) in rest[..(j1 - j - 1) * n].chunks_mut(n).enumerate() {
+                cholesky_entry(row, row_j, j, a[[j + 1 + offset, j]]);
             }
+        }
+
+        // 2. Rows below the block.
+        if j1 < n {
+            let (head, rows_below) = data.split_at_mut(j1 * n);
+            below(rows_below, head, j1, j0, j1, n);
         }
     }
 
     Ok(l)
 }
 
+/// `L[i][j]` for one entry below the diagonal (`row` is row `i`).
+#[inline]
+fn cholesky_entry<F: Float + NumAssign>(row: &mut [F], row_j: &[F], j: usize, a_ij: F) {
+    let mut sum = F::zero();
+    for (&x, &y) in row[..j].iter().zip(&row_j[..j]) {
+        sum += x * y;
+    }
+    row[j] = (a_ij - sum) / row_j[j];
+}
+
+/// Entries `L[i][j0..j1]` of one row `i` below the diagonal block, in
+/// increasing `j` (each needs the previous ones of the same row).
+#[inline]
+fn cholesky_panel_row<F: Float + NumAssign>(
+    row: &mut [F],
+    head: &[F],
+    a: &ArrayView2<F>,
+    i: usize,
+    j0: usize,
+    j1: usize,
+) {
+    let n = row.len();
+    for j in j0..j1 {
+        cholesky_entry(row, &head[j * n..(j + 1) * n], j, a[[i, j]]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parallel::worker_pool::run_with_workers;
+
+    fn seeded(m: usize, n: usize, seed: u64) -> Array2<f64> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut a = Array2::from_shape_fn((m, n), |_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+        });
+        for i in 0..m.min(n) {
+            a[[i, i]] += 2.0;
+        }
+        a
+    }
+
+    fn bits(a: &Array2<f64>) -> Vec<u64> {
+        a.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// Sizes with several panels and a ragged last panel.
+    const SHAPES: [(usize, usize); 5] = [
+        (71, 71),
+        (2 * PANEL + 3, 2 * PANEL + 3),
+        (150, 40),
+        (40, 150),
+        (97, 97),
+    ];
+
+    #[test]
+    fn blocked_kernels_are_bit_identical_in_parallel() {
+        for &(m, n) in &SHAPES {
+            let a = seeded(m, n, (m * 1000 + n) as u64);
+            let seq = lu_factor(&a.view()).expect("lu");
+            let par = run_with_workers(Some(4), |p| lu_factor_with(&a.view(), p)).expect("lu par");
+            assert_eq!(bits(&seq.lu), bits(&par.lu), "lu {m}x{n}");
+            assert_eq!(seq.piv, par.piv);
+            // P A = L U
+            let k = m.min(n);
+            let mut l = Array2::<f64>::zeros((m, k));
+            let mut u = Array2::<f64>::zeros((k, n));
+            for i in 0..m {
+                for j in 0..n {
+                    if i > j && j < k {
+                        l[[i, j]] = seq.lu[[i, j]];
+                    } else if i <= j && i < k {
+                        u[[i, j]] = seq.lu[[i, j]];
+                    }
+                }
+                if i < k {
+                    l[[i, i]] = 1.0;
+                }
+            }
+            let lu = l.dot(&u);
+            for i in 0..m {
+                for j in 0..n {
+                    assert!(
+                        (lu[[i, j]] - a[[seq.piv[i], j]]).abs() < 1e-12,
+                        "lu {m}x{n}"
+                    );
+                }
+            }
+
+            if m >= n {
+                let q1 = qr_factor(&a.view()).expect("qr");
+                let q2 = run_with_workers(Some(4), |p| qr_factor_with(&a.view(), p)).expect("qr");
+                assert_eq!(bits(&q1.q), bits(&q2.q), "qr q {m}x{n}");
+                assert_eq!(bits(&q1.r), bits(&q2.r), "qr r {m}x{n}");
+                let back = q1.q.dot(&q1.r);
+                for (x, y) in back.iter().zip(a.iter()) {
+                    assert!((x - y).abs() < 1e-12, "qr {m}x{n}");
+                }
+            }
+
+            let s1 = svd(&a.view(), true).expect("svd");
+            let s2 = run_with_workers(Some(4), |p| svd_with(&a.view(), true, p)).expect("svd");
+            assert_eq!(bits(&s1.u), bits(&s2.u), "svd u {m}x{n}");
+            assert_eq!(bits(&s1.vt), bits(&s2.vt), "svd vt {m}x{n}");
+            assert_eq!(s1.s, s2.s);
+
+            if m == n {
+                let spd = a.dot(&a.t());
+                let c1 = cholesky(&spd.view()).expect("chol");
+                let c2 =
+                    run_with_workers(Some(4), |p| cholesky_with(&spd.view(), p)).expect("chol");
+                assert_eq!(bits(&c1), bits(&c2), "cholesky {m}");
+                let back = c1.dot(&c1.t());
+                for (x, y) in back.iter().zip(spd.iter()) {
+                    assert!((x - y).abs() < 1e-11, "cholesky {m}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blocked_cholesky_reports_non_positive_definite() {
+        let mut a = seeded(80, 80, 3);
+        a = a.dot(&a.t());
+        a[[70, 70]] = -1.0;
+        assert!(cholesky(&a.view()).is_err());
+        assert!(run_with_workers(Some(3), |p| cholesky_with(&a.view(), p)).is_err());
+    }
+
+    #[test]
+    fn blocked_lu_reports_singular_matrix() {
+        let mut a = seeded(70, 70, 5);
+        for j in 0..70 {
+            a[[45, j]] = a[[3, j]] * 2.0;
+        }
+        assert!(lu_factor(&a.view()).is_err());
+    }
     use approx::assert_relative_eq;
     use scirs2_core::ndarray::array;
 

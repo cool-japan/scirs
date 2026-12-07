@@ -4,10 +4,26 @@
 //! their derivatives at given points. It includes both single-point and batch
 //! evaluation functions, as well as specialized methods for different use cases.
 
+use super::core::CubicSpline;
 use crate::error::{InterpolateError, InterpolateResult};
 use crate::traits::InterpolationFloat;
 use scirs2_core::ndarray::{Array1, ArrayView1};
-use super::core::CubicSpline;
+
+/// A result that is not finite means the true value is outside the floating-point range
+/// (the construction itself already rejected non-finite data): report it instead of
+/// returning an infinity or NaN as if it were a number.
+pub(crate) fn check_representable<F: InterpolationFloat>(
+    value: F,
+    what: &str,
+) -> InterpolateResult<F> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(InterpolateError::ComputationError(format!(
+            "{what} is not representable in the floating-point type (overflow)"
+        )))
+    }
+}
 
 impl<F: InterpolationFloat + ToString> CubicSpline<F> {
     /// Evaluate the spline at a single point
@@ -49,28 +65,19 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
             ));
         }
 
-        // Find the index of the segment containing xnew
-        let mut idx = 0;
-        for i in 0..self.x().len() - 1 {
-            if xnew >= self.x()[i] && xnew <= self.x()[i + 1] {
-                idx = i;
-                break;
-            }
-        }
-
         // Special case: xnew is exactly the last point
         if xnew == self.x()[self.x().len() - 1] {
             return Ok(self.y()[self.x().len() - 1]);
         }
 
-        // Evaluate the cubic polynomial
-        let dx = xnew - self.x()[idx];
-        let a = self.coeffs()[[idx, 0]];
-        let b = self.coeffs()[[idx, 1]];
-        let c = self.coeffs()[[idx, 2]];
-        let d = self.coeffs()[[idx, 3]];
+        // Segment containing xnew; at an interior knot this is the piece to the right
+        // of the knot (the same convention as SciPy's PPoly).
+        let idx = self.find_segment(xnew);
 
-        let result = a + b * dx + c * dx * dx + d * dx * dx * dx;
+        // Evaluate the piece in scaled Hermite form (valid for any knot spacing)
+        let dx = xnew - self.x()[idx];
+        let result = self.hermite_piece(idx).value(dx);
+        check_representable(result, "spline value")?;
         Ok(result)
     }
 
@@ -190,65 +197,21 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
             ));
         }
 
-        // Find the index of the segment containing xnew
-        let mut idx = 0;
-        for i in 0..self.x().len() - 1 {
-            if xnew >= self.x()[i] && xnew <= self.x()[i + 1] {
-                idx = i;
-                break;
-            }
-        }
+        // Segment containing xnew; at an interior knot this is the piece to the right
+        // of the knot (the same convention as SciPy's PPoly), and the last knot belongs
+        // to the last piece.  For a periodic spline x_n is the same point as x_0, so
+        // the piece to its right is the first one (SciPy's periodic evaluation).
+        let n_knots = self.x().len();
+        let (idx, dx) = if self.is_periodic() && xnew == self.x()[n_knots - 1] {
+            (0, F::zero())
+        } else {
+            let idx = self.find_segment(xnew);
+            (idx, xnew - self.x()[idx])
+        };
 
-        // Special case: xnew is exactly the last point
-        if xnew == self.x()[self.x().len() - 1] {
-            idx = self.x().len() - 2;
-        }
-
-        let dx = xnew - self.x()[idx];
-        let b = self.coeffs()[[idx, 1]];
-        let c = self.coeffs()[[idx, 2]];
-        let d = self.coeffs()[[idx, 3]];
-
-        match order {
-            1 => {
-                // First derivative: b + 2*c*dx + 3*d*dx^2
-                let two = F::from_f64(2.0).ok_or_else(|| {
-                    InterpolateError::ComputationError(
-                        "Failed to convert constant 2.0 to float type".to_string(),
-                    )
-                })?;
-                let three = F::from_f64(3.0).ok_or_else(|| {
-                    InterpolateError::ComputationError(
-                        "Failed to convert constant 3.0 to float type".to_string(),
-                    )
-                })?;
-                Ok(b + two * c * dx + three * d * dx * dx)
-            }
-            2 => {
-                // Second derivative: 2*c + 6*d*dx
-                let two = F::from_f64(2.0).ok_or_else(|| {
-                    InterpolateError::ComputationError(
-                        "Failed to convert constant 2.0 to float type".to_string(),
-                    )
-                })?;
-                let six = F::from_f64(6.0).ok_or_else(|| {
-                    InterpolateError::ComputationError(
-                        "Failed to convert constant 6.0 to float type".to_string(),
-                    )
-                })?;
-                Ok(two * c + six * d * dx)
-            }
-            3 => {
-                // Third derivative: 6*d
-                let six = F::from_f64(6.0).ok_or_else(|| {
-                    InterpolateError::ComputationError(
-                        "Failed to convert constant 6.0 to float type".to_string(),
-                    )
-                })?;
-                Ok(six * d)
-            }
-            _ => Ok(F::zero()),
-        }
+        let result = self.hermite_piece(idx).derivative(dx, order);
+        check_representable(result, "spline derivative")?;
+        Ok(result)
     }
 
     /// Compute derivatives at multiple points
@@ -482,12 +445,7 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
     #[inline]
     pub(crate) fn evaluate_segment_unchecked(&self, x: F, segment_idx: usize) -> F {
         let dx = x - self.x()[segment_idx];
-        let a = self.coeffs()[[segment_idx, 0]];
-        let b = self.coeffs()[[segment_idx, 1]];
-        let c = self.coeffs()[[segment_idx, 2]];
-        let d = self.coeffs()[[segment_idx, 3]];
-
-        a + b * dx + c * dx * dx + d * dx * dx * dx
+        self.hermite_piece(segment_idx).value(dx)
     }
 
     /// Evaluate the derivative of a polynomial in a segment without bounds checking
@@ -509,46 +467,8 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
         order: usize,
     ) -> InterpolateResult<F> {
         let dx = x - self.x()[segment_idx];
-        let b = self.coeffs()[[segment_idx, 1]];
-        let c = self.coeffs()[[segment_idx, 2]];
-        let d = self.coeffs()[[segment_idx, 3]];
-
-        match order {
-            1 => {
-                let two = F::from_f64(2.0).ok_or_else(|| {
-                    InterpolateError::ComputationError(
-                        "Failed to convert constant 2.0 to float type".to_string(),
-                    )
-                })?;
-                let three = F::from_f64(3.0).ok_or_else(|| {
-                    InterpolateError::ComputationError(
-                        "Failed to convert constant 3.0 to float type".to_string(),
-                    )
-                })?;
-                Ok(b + two * c * dx + three * d * dx * dx)
-            }
-            2 => {
-                let two = F::from_f64(2.0).ok_or_else(|| {
-                    InterpolateError::ComputationError(
-                        "Failed to convert constant 2.0 to float type".to_string(),
-                    )
-                })?;
-                let six = F::from_f64(6.0).ok_or_else(|| {
-                    InterpolateError::ComputationError(
-                        "Failed to convert constant 6.0 to float type".to_string(),
-                    )
-                })?;
-                Ok(two * c + six * d * dx)
-            }
-            3 => {
-                let six = F::from_f64(6.0).ok_or_else(|| {
-                    InterpolateError::ComputationError(
-                        "Failed to convert constant 6.0 to float type".to_string(),
-                    )
-                })?;
-                Ok(six * d)
-            }
-            _ => Ok(F::zero()),
-        }
+        let result = self.hermite_piece(segment_idx).derivative(dx, order);
+        check_representable(result, "spline derivative")?;
+        Ok(result)
     }
 }

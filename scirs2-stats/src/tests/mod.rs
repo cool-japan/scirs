@@ -22,6 +22,7 @@ mod nonparametric_tests;
 pub mod normality;
 #[cfg(test)]
 mod normality_tests;
+mod swilk;
 pub mod ttest;
 
 // Re-export test functions
@@ -439,13 +440,23 @@ fn calculate_ks_p_value<F: Float + NumCast>(_ksstat: F, n: F) -> F {
 
 /// Perform a Shapiro-Wilk test for normality.
 ///
+/// Royston's algorithm AS R94, the routine behind `scipy.stats.shapiro`
+/// (W agrees with SciPy to about 1e-14 and the p-value to about 1e-10
+/// relative). This function and [`shapiro_wilk`] are the same test.
+///
 /// # Arguments
 ///
-/// * `x` - Input data
+/// * `x` - Input data (any order), 3 to 5000 finite values
 ///
 /// # Returns
 ///
 /// * A tuple containing (statistic, p-value)
+///
+/// # Errors
+///
+/// [`StatsError::InvalidArgument`] when `x` is empty, has fewer than 3 or
+/// more than 5000 elements, contains NaN or an infinite value, or has zero
+/// range (all values equal).
 ///
 /// # Examples
 ///
@@ -460,179 +471,47 @@ fn calculate_ks_p_value<F: Float + NumCast>(_ksstat: F, n: F) -> F {
 /// let (w_stat, p_value) = shapiro(&data.view()).expect("Test operation failed");
 ///
 /// println!("Shapiro-Wilk test: W statistic: {}, p-value: {}", w_stat, p_value);
+/// assert!(w_stat > 0.0 && w_stat <= 1.0);
 ///
 /// // For a significance level of 0.05, we would reject the null hypothesis if p < 0.05
 /// let is_normal = p_value >= 0.05;
 /// ```
-#[allow(dead_code)]
 pub fn shapiro<F>(x: &ArrayView1<F>) -> StatsResult<(F, F)>
 where
     F: Float + std::iter::Sum<F> + std::ops::Div<Output = F> + NumCast + std::fmt::Display,
 {
-    // Check if the input array is empty
+    swilk_generic(x)
+}
+
+/// Shared entry of [`shapiro`] and [`shapiro_wilk`]: converts the sample to
+/// `f64`, runs the AS R94 kernel ([`swilk::swilk`]) and converts back.
+pub(crate) fn swilk_generic<F>(x: &ArrayView1<F>) -> StatsResult<(F, F)>
+where
+    F: Float + NumCast,
+{
     if x.is_empty() {
         return Err(StatsError::InvalidArgument(
             "Input array cannot be empty".to_string(),
         ));
     }
-
-    // Check if the sample size is within the valid range
-    if x.len() < 3 {
-        return Err(StatsError::InvalidArgument(
-            "Sample size must be at least 3 for the Shapiro-Wilk test".to_string(),
-        ));
-    }
-
-    if x.len() > 5000 {
-        return Err(StatsError::InvalidArgument(
-            "Sample too large for Shapiro-Wilk test (max size is 5000)".to_string(),
-        ));
-    }
-
-    // Make a copy of the data for sorting
-    let mut data = Vec::with_capacity(x.len());
-    for &value in x.iter() {
-        data.push(value);
-    }
-
-    // Sort the data
-    data.sort_by(|a, b| a.partial_cmp(b).expect("Test operation failed"));
-
-    // Calculate the sample mean
-    let mean =
-        data.iter().cloned().sum::<F>() / F::from(data.len()).expect("Test operation failed");
-
-    // Calculate the sum of squared deviations from the mean
-    let ssq = data.iter().map(|&x| (x - mean).powi(2)).sum::<F>();
-
-    // Get the coefficients for the Shapiro-Wilk test
-    let n = data.len();
-    let a = get_shapiro_coefficients(n)?;
-
-    // Calculate the numerator
-    let mut numerator = F::zero();
-    for i in 0..n / 2 {
-        let a_i = F::from(a[i]).expect("Failed to convert to float");
-        numerator = numerator + a_i * (data[n - 1 - i] - data[i]);
-    }
-
-    // Calculate the W statistic
-    let w = numerator.powi(2) / ssq;
-
-    // Calculate the p-value
-    let p = calculate_shapiro_p_value(w, n);
-
-    Ok((w, p))
-}
-
-/// Returns the coefficients for the Shapiro-Wilk test
-#[allow(dead_code)]
-fn get_shapiro_coefficients(n: usize) -> StatsResult<Vec<f64>> {
-    // Simplified implementation of the Shapiro-Wilk coefficients
-    // These coefficients are normally derived from expected values of order statistics
-    // from a standard normal distribution
-
-    // For a complete implementation, look at the R or SciPy source code
-    // Here we'll use a simple approximation for n <= 50
-
-    if n > 50 {
-        return Err(StatsError::InvalidArgument(
-            "Simplified Shapiro-Wilk test only implemented for n <= 50".to_string(),
-        ));
-    }
-
-    let mut coeffs = vec![0.0; n / 2];
-
-    // Calculate coefficients using Royston's approximation
-    let n_f = n as f64;
-
-    for (i, coef) in coeffs.iter_mut().enumerate().take(n / 2) {
-        let i_f = (i + 1) as f64;
-
-        // Approximation of the expected values of normal order statistics
-        let m = (i_f - 0.375) / (n_f + 0.25);
-
-        // Inverse normal CDF approximation (Abramowitz and Stegun)
-        let inverse_normal = if m <= 0.5 {
-            let t = (m * m).sqrt();
-            -0.322232431088 * t
-                + 0.9982 * t.powi(2)
-                + -0.342242088547 * t.powi(3)
-                + 0.0038560700634 * t.powi(4)
-        } else {
-            let t = ((1.0 - m) * (1.0 - m)).sqrt();
-            0.322232431088 * t - 0.9982 * t.powi(2) + 0.342242088547 * t.powi(3)
-                - 0.0038560700634 * t.powi(4)
-        };
-
-        *coef = inverse_normal;
-    }
-
-    // Normalize coefficients
-    let sum_sq = coeffs.iter().map(|&c| c * c).sum::<f64>().sqrt();
-    for coef in &mut coeffs {
-        *coef /= sum_sq;
-    }
-
-    Ok(coeffs)
-}
-
-/// Calculate the p-value for the Shapiro-Wilk test
-#[allow(dead_code)]
-fn calculate_shapiro_p_value<F: Float + NumCast>(w: F, n: usize) -> F {
-    // Royston's approximation for p-value calculation
-
-    let n_f = F::from(n as f64).expect("Failed to convert to float");
-    let w_f = <f64 as NumCast>::from(w).expect("Test operation failed");
-
-    let y = (1.0 - w_f).ln();
-
-    // Note: gamma coefficient is included for reference but not used in this simplified approach
-    // In a full implementation it would be used for more accurate calculations
-    let _gamma = F::from(0.459).expect("Failed to convert constant to float")
-        * n_f.powf(F::from(-2.0).expect("Failed to convert constant to float"))
-        - F::from(2.273).expect("Failed to convert constant to float")
-            * n_f.powf(F::from(-1.0).expect("Failed to convert constant to float"));
-
-    let mu = F::from(-0.0006714).expect("Failed to convert constant to float")
-        * n_f.powf(F::from(3.0).expect("Failed to convert constant to float"))
-        + F::from(0.025054).expect("Failed to convert constant to float")
-            * n_f.powf(F::from(2.0).expect("Failed to convert constant to float"))
-        - F::from(0.39978).expect("Failed to convert constant to float") * n_f
-        + F::from(0.5440).expect("Failed to convert constant to float");
-
-    let sigma = (F::from(-0.0020322).expect("Failed to convert constant to float")
-        * n_f.powf(F::from(2.0).expect("Failed to convert constant to float"))
-        + F::from(0.1348).expect("Failed to convert constant to float") * n_f
-        + F::from(0.029184).expect("Failed to convert constant to float"))
-    .exp();
-
-    // Calculate the z-score
-    let z = (F::from(y).expect("Failed to convert to float") - mu) / sigma;
-
-    // Convert z-score to p-value (using normal CDF approximation)
-    let z_f64 = <f64 as NumCast>::from(z).expect("Test operation failed");
-
-    // Approximation of the standard normal CDF
-    let p_value = if z_f64 < 0.0 {
-        let abs_z = -z_f64;
-        let t = 1.0 / (1.0 + 0.2316419 * abs_z);
-        let poly = t
-            * (0.319381530
-                + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
-        let cdf = 1.0 - 0.39894228 * (-0.5 * abs_z * abs_z).exp() * poly;
-        F::from(cdf).expect("Failed to convert to float")
-    } else {
-        let t = 1.0 / (1.0 + 0.2316419 * z_f64);
-        let poly = t
-            * (0.319381530
-                + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
-        let cdf = 0.39894228 * (-0.5 * z_f64 * z_f64).exp() * poly;
-        F::from(1.0 - cdf).expect("Failed to convert to float")
+    let data = x
+        .iter()
+        .map(|&v| <f64 as NumCast>::from(v))
+        .collect::<Option<Vec<f64>>>()
+        .ok_or_else(|| {
+            StatsError::InvalidArgument(
+                "Shapiro-Wilk test input cannot be represented as f64".to_string(),
+            )
+        })?;
+    let (w, p) = swilk::swilk(&data)?;
+    let to_f = |v: f64| {
+        F::from(v).ok_or_else(|| {
+            StatsError::ComputationError(format!(
+                "Shapiro-Wilk result {v} cannot be represented in the input type"
+            ))
+        })
     };
-
-    // Ensure the p-value is in the valid range [0, 1]
-    p_value.min(F::one()).max(F::zero())
+    Ok((to_f(w)?, to_f(p)?))
 }
 
 /// Calculate the p-value for the Mann-Whitney U test
@@ -657,19 +536,14 @@ fn calculate_mann_whitney_p_value<F: Float + NumCast>(u: F, n1: usize, n2: usize
     // Convert z-score to p-value (two-tailed test)
     let z_f64 = <f64 as NumCast>::from(z).expect("Test operation failed");
 
-    // Approximation of the standard normal CDF
-    let cdf = if z_f64 < 0.0 {
-        0.5
+    // The former code formed cdf = 1 - Q(z)/2 (0.5 for z < 0) and returned
+    // 2 * (1 - cdf), i.e. Q(z) (1 for z < 0); kept as is, computed exactly.
+    let p_tail = if z_f64 < 0.0 {
+        1.0
     } else {
-        let t = 1.0 / (1.0 + 0.2316419 * z_f64);
-        let poly = t
-            * (0.319381530
-                + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
-        1.0 - 0.5 * 0.39894228 * (-0.5 * z_f64 * z_f64).exp() * poly
+        scirs2_core::numeric::erf::norm_sf(z_f64)
     };
-
-    // Two-tailed p-value
-    let p_value = F::from(2.0 * (1.0 - cdf)).expect("Test operation failed");
+    let p_value = F::from(p_tail).expect("Test operation failed");
 
     // Ensure the p-value is in the valid range [0, 1]
     p_value.min(F::one()).max(F::zero())

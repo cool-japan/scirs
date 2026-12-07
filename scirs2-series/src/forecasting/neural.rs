@@ -501,12 +501,10 @@ impl<F: Float + Debug + FromPrimitive> NeuralForecaster<F> for LSTMForecaster<F>
             F::from(0.1).expect("Failed to convert constant to float")
         };
 
-        let z_score = match confidence_level {
-            c if c >= 0.99 => F::from(2.576).expect("Failed to convert constant to float"),
-            c if c >= 0.95 => F::from(1.96).expect("Failed to convert constant to float"),
-            c if c >= 0.90 => F::from(1.645).expect("Failed to convert constant to float"),
-            _ => F::from(1.0).expect("Failed to convert constant to float"),
-        };
+        let z_score = crate::utils::normal_quantile::z_critical_checked_as::<F>(
+            "confidence_level",
+            confidence_level,
+        )?;
 
         let margin = uncertainty * z_score;
         let lower_ci = base_forecast.forecast.mapv(|x| x - margin);
@@ -741,12 +739,10 @@ impl<F: Float + Debug + FromPrimitive> NeuralForecaster<F> for TransformerForeca
             F::from(0.1).expect("Failed to convert constant to float")
         };
 
-        let z_score = match confidence_level {
-            c if c >= 0.99 => F::from(2.576).expect("Failed to convert constant to float"),
-            c if c >= 0.95 => F::from(1.96).expect("Failed to convert constant to float"),
-            c if c >= 0.90 => F::from(1.645).expect("Failed to convert constant to float"),
-            _ => F::from(1.0).expect("Failed to convert constant to float"),
-        };
+        let z_score = crate::utils::normal_quantile::z_critical_checked_as::<F>(
+            "confidence_level",
+            confidence_level,
+        )?;
 
         let margin = uncertainty * z_score;
         let lower_ci = base_forecast.forecast.mapv(|x| x - margin);
@@ -1059,12 +1055,10 @@ impl<F: Float + Debug + FromPrimitive> NeuralForecaster<F> for NBeatsForecaster<
             F::from(0.08).expect("Failed to convert constant to float")
         };
 
-        let z_score = match confidence_level {
-            c if c >= 0.99 => F::from(2.576).expect("Failed to convert constant to float"),
-            c if c >= 0.95 => F::from(1.96).expect("Failed to convert constant to float"),
-            c if c >= 0.90 => F::from(1.645).expect("Failed to convert constant to float"),
-            _ => F::from(1.0).expect("Failed to convert constant to float"),
-        };
+        let z_score = crate::utils::normal_quantile::z_critical_checked_as::<F>(
+            "confidence_level",
+            confidence_level,
+        )?;
 
         let margin = uncertainty * z_score;
         let lower_ci = base_forecast.forecast.mapv(|x| x - margin);

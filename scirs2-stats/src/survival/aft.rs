@@ -42,18 +42,6 @@ fn norm_pdf(x: f64) -> f64 {
     (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt()
 }
 
-/// Standard normal CDF (Abramowitz & Stegun rational approximation).
-fn norm_cdf(x: f64) -> f64 {
-    let sign = if x >= 0.0 { 1.0 } else { -1.0 };
-    let x = x.abs();
-    let t = 1.0 / (1.0 + 0.3275911 * x);
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    0.5 * (1.0 + sign * (1.0 - poly * (-x * x).exp()))
-}
-
 /// Logistic PDF.
 fn logistic_pdf(x: f64) -> f64 {
     let e = (-x).exp();
@@ -74,27 +62,6 @@ fn gumbel_pdf(z: f64) -> f64 {
 /// Gumbel CDF: 1 - exp(-exp(z))
 fn gumbel_cdf(z: f64) -> f64 {
     1.0 - (-z.exp()).exp()
-}
-
-/// Normal quantile (Beasley-Springer-Moro).
-fn norm_ppf(p: f64) -> f64 {
-    let p = p.clamp(1e-15, 1.0 - 1e-15);
-    let q = p - 0.5;
-    if q.abs() <= 0.42 {
-        let r = q * q;
-        q * ((((-25.445_87 * r + 41.391_663) * r - 18.615_43) * r + 2.506_628)
-            / ((((3.130_347 * r - 21.060_244) * r + 23.083_928) * r - 8.476_377) * r + 1.0))
-    } else {
-        let r = if q < 0.0 { p } else { 1.0 - p };
-        let r = (-r.ln()).sqrt();
-        let x = (((2.321_213_5 * r + 4.850_091_7) * r - 2.297_460_0) * r - 2.787_688_0)
-            / ((1.637_547_9 * r + 3.543_889_2) * r + 1.0);
-        if q < 0.0 {
-            -x
-        } else {
-            x
-        }
-    }
 }
 
 /// Logistic quantile: log(p / (1-p))
@@ -289,15 +256,27 @@ impl AftModel {
     /// T_q = exp(xβ + σ × F_ε^{-1}(q))
     ///
     /// # Arguments
-    /// * `q` – quantile level in (0, 1).
+    /// * `q` – quantile level in [0, 1]. `q = 0` gives 0 and `q = 1` gives
+    ///   `+inf` (the support bounds of the survival time) for every error
+    ///   distribution; `q` outside [0, 1] or NaN gives NaN for every
+    ///   observation.
     pub fn predict_quantile(&self, x_new: &Array2<f64>, q: f64) -> Array1<f64> {
         let lp = self.linear_predictor(x_new);
         let n = lp.len();
+        if crate::level_validation::check_closed_unit("q", q).is_err() {
+            return Array1::from_elem(n, f64::NAN);
+        }
+        if q == 0.0 {
+            return Array1::zeros(n);
+        }
+        if q == 1.0 {
+            return Array1::from_elem(n, f64::INFINITY);
+        }
 
         // Quantile of the error distribution
         let eps_q = match self.distribution {
             AftDistribution::Weibull | AftDistribution::Exponential => gumbel_ppf(q),
-            AftDistribution::LogNormal => norm_ppf(q),
+            AftDistribution::LogNormal => scirs2_core::numeric::erf::norm_ppf(q),
             AftDistribution::LogLogistic => logistic_ppf(q),
         };
 
@@ -318,7 +297,7 @@ impl AftModel {
             let z = (log_t - lp[i]) / self.scale;
             let surv = match self.distribution {
                 AftDistribution::Weibull | AftDistribution::Exponential => 1.0 - gumbel_cdf(z),
-                AftDistribution::LogNormal => 1.0 - norm_cdf(z),
+                AftDistribution::LogNormal => scirs2_core::numeric::erf::norm_sf(z),
                 AftDistribution::LogLogistic => 1.0 - logistic_cdf(z),
             };
             result[i] = surv.clamp(0.0, 1.0);
@@ -377,7 +356,9 @@ fn aft_log_likelihood(
                 AftDistribution::Weibull | AftDistribution::Exponential => {
                     -z.exp() // log(exp(-exp(z)))
                 }
-                AftDistribution::LogNormal => (1.0 - norm_cdf(z)).max(1e-300).ln(),
+                AftDistribution::LogNormal => {
+                    scirs2_core::numeric::erf::norm_sf(z).max(1e-300).ln()
+                }
                 AftDistribution::LogLogistic => {
                     // S = 1 - logistic(z) = 1 / (1 + exp(z))
                     -(1.0 + z.exp()).ln()
@@ -423,8 +404,8 @@ fn aft_gradient(
                 // f = norm_pdf(z), ∂log(f)/∂z = -z
                 // S = 1 - Φ(z), ∂log(S)/∂z = -φ(z) / (1 - Φ(z))
                 let phi = norm_pdf(z);
-                let big_phi = norm_cdf(z);
-                let dz_c = -phi / (1.0 - big_phi).max(1e-300);
+                let surv = scirs2_core::numeric::erf::norm_sf(z);
+                let dz_c = -phi / surv.max(1e-300);
                 (-z, dz_c)
             }
             AftDistribution::LogLogistic => {

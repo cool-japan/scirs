@@ -303,82 +303,45 @@ where
         ));
     }
 
-    // Square the _residuals
-    let squared_residuals = residuals.mapv(|x| x * x);
-
-    // Regress squared _residuals on their lags
-    use scirs2_core::ndarray::Array2;
-
-    let y = squared_residuals
-        .slice(scirs2_core::ndarray::s![lags..])
-        .to_owned();
-    let mut x = Array2::zeros((n - lags, lags + 1));
-
-    // Add constant
-    for i in 0..(n - lags) {
-        x[[i, 0]] = F::one();
-    }
-
-    // Add lags
-    for lag in 1..=lags {
-        for i in 0..(n - lags) {
-            x[[i, lag]] = squared_residuals[i + lags - lag];
-        }
-    }
-
-    // Perform regression
-    let xtx = x.t().dot(&x);
-    let xty = x.t().dot(&y);
-
-    // Simple matrix inversion for OLS
-    let n = xtx.shape()[0];
-    if n == 0 {
-        return Err(TimeSeriesError::ComputationError(
-            "Empty matrix".to_string(),
-        ));
-    }
-
-    // Regularized pseudo-inverse
-    let lambda = F::from(1e-6).expect("Failed to convert constant to float");
-    let mut xtx_reg = xtx.clone();
-    for i in 0..n {
-        xtx_reg[[i, i]] = xtx_reg[[i, i]] + lambda;
-    }
-
-    // Simple matrix solve
-    if let Ok(coeffs) = matrix_solve(&xtx_reg, &xty) {
-        let fitted = x.dot(&coeffs);
-        let residuals_arch = y.clone() - &fitted;
-
-        // Calculate R-squared
-        let y_mean = y.mean_or(F::zero());
-        let ss_tot = y.mapv(|yi| (yi - y_mean) * (yi - y_mean)).sum();
-        let ss_res = residuals_arch.dot(&residuals_arch);
-        let r2 = if ss_tot > F::zero() {
-            F::one() - ss_res / ss_tot
-        } else {
-            F::zero()
-        };
-
-        // LM statistic
-        let statistic = F::from(n - lags).expect("Failed to convert to float") * r2;
-
-        // P-value using chi-squared distribution
-        let p_value = chi_squared_pvalue(statistic, lags)?;
-
-        let has_arch_effect = p_value < alpha;
-
-        Ok(ArchTest {
-            statistic,
-            p_value,
-            lags,
-            has_arch_effect,
-        })
+    // LM = (n - lags) R² of the regression of the squared residuals on a
+    // constant and their own lags (Engle's test); one implementation serves
+    // the whole crate.
+    let statistic = if lags == 0 {
+        F::zero()
     } else {
-        Err(TimeSeriesError::ComputationError(
-            "Failed to perform ARCH test regression".to_string(),
-        ))
-    }
+        if n < lags + 2 {
+            return Err(TimeSeriesError::InvalidInput(
+                "ARCH test needs at least lags + 2 residuals".to_string(),
+            ));
+        }
+        let values = residuals
+            .iter()
+            .map(|v| v.to_f64())
+            .collect::<Option<Vec<f64>>>()
+            .ok_or_else(|| {
+                TimeSeriesError::ComputationError(
+                    "residuals are not representable as f64".to_string(),
+                )
+            })?;
+        let lm = crate::volatility::arch_lm_statistic(&values, lags).ok_or_else(|| {
+            TimeSeriesError::ComputationError("Failed to perform ARCH test regression".to_string())
+        })?;
+        F::from(lm).ok_or_else(|| {
+            TimeSeriesError::ComputationError("ARCH statistic is not representable".to_string())
+        })?
+    };
+
+    // P-value using chi-squared distribution
+    let p_value = chi_squared_pvalue(statistic, lags)?;
+
+    let has_arch_effect = p_value < alpha;
+
+    Ok(ArchTest {
+        statistic,
+        p_value,
+        lags,
+        has_arch_effect,
+    })
 }
 
 /// Calculate fit statistics
@@ -564,74 +527,27 @@ where
     })
 }
 
-/// Simplified chi-squared p-value calculation
+/// Chi-squared survival function `P(X > statistic)` for `df` degrees of freedom.
+///
+/// Exact (to near machine precision, including far tails) via the workspace
+/// regularised incomplete gamma kernel. `statistic <= 0` or `df == 0` give
+/// `1.0`.
 #[allow(dead_code)]
 fn chi_squared_pvalue<F>(statistic: F, df: usize) -> Result<F>
 where
     F: Float + FromPrimitive + Display,
 {
-    // This is a simplified implementation
-    // In practice, would use a proper statistical library
-
-    // Use normal approximation for large df
-    if df > 30 {
-        let mean = F::from(df).expect("Failed to convert to float");
-        let std_dev = (F::from(2 * df).expect("Failed to convert to float")).sqrt();
-        let z = (statistic - mean) / std_dev;
-
-        // Approximate p-value using standard normal
-        if z > F::from(3.0).expect("Failed to convert constant to float") {
-            Ok(F::from(0.001).expect("Failed to convert constant to float"))
-        } else if z > F::from(2.0).expect("Failed to convert constant to float") {
-            Ok(F::from(0.05).expect("Failed to convert constant to float"))
-        } else if z > F::from(1.0).expect("Failed to convert constant to float") {
-            Ok(F::from(0.16).expect("Failed to convert constant to float"))
-        } else {
-            Ok(F::from(0.5).expect("Failed to convert constant to float"))
-        }
+    let stat = statistic.to_f64().ok_or_else(|| {
+        TimeSeriesError::ComputationError("chi-squared statistic is not representable".to_string())
+    })?;
+    let p = if stat <= 0.0 || df == 0 {
+        1.0
     } else {
-        // For small df, use simple approximation
-        let critical_values = match df {
-            1 => (
-                F::from(3.841).expect("Failed to convert constant to float"),
-                F::from(6.635).expect("Failed to convert constant to float"),
-            ),
-            2 => (
-                F::from(5.991).expect("Failed to convert constant to float"),
-                F::from(9.210).expect("Failed to convert constant to float"),
-            ),
-            3 => (
-                F::from(7.815).expect("Failed to convert constant to float"),
-                F::from(11.345).expect("Failed to convert constant to float"),
-            ),
-            4 => (
-                F::from(9.488).expect("Failed to convert constant to float"),
-                F::from(13.277).expect("Failed to convert constant to float"),
-            ),
-            5 => (
-                F::from(11.070).expect("Failed to convert constant to float"),
-                F::from(15.086).expect("Failed to convert constant to float"),
-            ),
-            10 => (
-                F::from(18.307).expect("Failed to convert constant to float"),
-                F::from(23.209).expect("Failed to convert constant to float"),
-            ),
-            _ => (
-                F::from(df).expect("Failed to convert to float")
-                    * F::from(1.5).expect("Failed to convert constant to float"),
-                F::from(df).expect("Failed to convert to float")
-                    * F::from(2.0).expect("Failed to convert constant to float"),
-            ),
-        };
-
-        if statistic > critical_values.1 {
-            Ok(F::from(0.01).expect("Failed to convert constant to float"))
-        } else if statistic > critical_values.0 {
-            Ok(F::from(0.05).expect("Failed to convert constant to float"))
-        } else {
-            Ok(F::from(0.1).expect("Failed to convert constant to float"))
-        }
-    }
+        scirs2_core::numeric::gammainc::chi2_sf(stat, df as f64)
+    };
+    F::from(p).ok_or_else(|| {
+        TimeSeriesError::ComputationError("chi-squared p-value is not representable".to_string())
+    })
 }
 
 /// Simple matrix solve using Gaussian elimination
@@ -738,5 +654,170 @@ mod tests {
         assert!(stats.mae > 0.0);
         assert!(stats.rmse > 0.0);
         assert!(stats.r2 > 0.9);
+    }
+
+    fn assert_rel_close(actual: f64, expected: f64, what: &str) {
+        let rel = if expected == 0.0 {
+            actual.abs()
+        } else {
+            ((actual - expected) / expected).abs()
+        };
+        assert!(
+            rel <= 1e-12,
+            "{what}: got {actual:e}, expected {expected:e}, relative error {rel:e}"
+        );
+    }
+
+    /// Deterministic uniform draw in [0, 1).
+    fn pseudo_uniform(state: &mut u64) -> f64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*state >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// Deterministic approximately-normal draw (sum of 12 uniforms minus 6).
+    fn pseudo_normal(state: &mut u64) -> f64 {
+        (0..12).map(|_| pseudo_uniform(state)).sum::<f64>() - 6.0
+    }
+
+    #[test]
+    fn chi_squared_pvalue_matches_mpmath_reference() {
+        // Reference values (stat, df, Q(df/2, stat/2)) generated with mpmath at
+        // 40 digits (cross-checked against scipy.stats.chi2.sf):
+        //   from mpmath import mp, mpf, gammainc; mp.dps = 40
+        //   float(gammainc(mpf(df)/2, mpf(stat)/2, mp.inf, regularized=True))
+        let rows: [(f64, usize, f64); 16] = [
+            (0.001, 4, 0.9999998750416589),
+            (0.5, 1, 0.4795001221869535),
+            (3.84, 1, 0.050043521248705106),
+            (11.07, 5, 0.05000961862240548),
+            (18.307, 10, 0.05000058909139812),
+            (100.0, 10, 5.4497019829205295e-17),
+            (400.0, 10, 9.413291991183476e-80),
+            (1000.0, 3, 1.7994208765314476e-216),
+            (50.0, 2, 1.3887943864964021e-11),
+            (300.0, 300, 0.4891417702506403),
+            (900.0, 1000, 0.9892827619087102),
+            (1000.0, 1000, 0.49405285382923964),
+            (1100.0, 1000, 0.014614408126295194),
+            (1300.0, 1000, 3.8897364994868526e-10),
+            (120.0, 100, 0.08440668109369183),
+            (20.0, 30, 0.9165415270653372),
+        ];
+        for (stat, df, expected) in rows {
+            let p = chi_squared_pvalue(stat, df).expect("p-value");
+            assert_rel_close(p, expected, &format!("Q(stat={stat}, df={df})"));
+        }
+    }
+
+    #[test]
+    fn chi_squared_pvalue_degenerate_arguments() {
+        assert_eq!(chi_squared_pvalue(0.0_f64, 3).expect("p-value"), 1.0);
+        assert_eq!(chi_squared_pvalue(-2.0_f64, 3).expect("p-value"), 1.0);
+        assert_eq!(chi_squared_pvalue(1.5_f64, 0).expect("p-value"), 1.0);
+    }
+
+    #[test]
+    fn ljung_box_test_p_value_matches_scipy_chi2_sf() {
+        // (autocorrelated?, lags, pinned statistic, chi2.sf(statistic, lags)).
+        // The reference is the mpmath/SciPy survival function of the statistic
+        // returned by `ljung_box_test` itself.
+        let rows: [(bool, usize, f64, f64); 4] = [
+            (false, 3, 2.9670949601030503, 0.39672635952380514),
+            (false, 12, 8.569572534950458, 0.7391882399911586),
+            (false, 40, 36.34251799582663, 0.6356622883628265),
+            (true, 10, 231.9716987691239, 3.3151277695293047e-44),
+        ];
+        for (autocorrelated, lags, ref_stat, ref_p) in rows {
+            let mut state = 4242_u64;
+            let mut prev = 0.0_f64;
+            let series: Vec<f64> = (0..300)
+                .map(|_| {
+                    let z = pseudo_normal(&mut state);
+                    prev = if autocorrelated { 0.7 * prev + z } else { z };
+                    prev
+                })
+                .collect();
+            let result = ljung_box_test(&Array1::from(series), lags, 0.05).expect("ljung_box_test");
+            assert_rel_close(result.statistic, ref_stat, "pinned statistic");
+            assert_rel_close(result.p_value, ref_p, "ljung_box_test p-value");
+        }
+    }
+
+    #[test]
+    fn jarque_bera_test_p_value_matches_scipy_chi2_sf() {
+        // (skewed?, n, pinned statistic, chi2.sf(statistic, 2)).
+        let rows: [(bool, usize, f64, f64); 3] = [
+            (false, 200, 0.3370635626074986, 0.8449044108285139),
+            (true, 60, 104.67829357832483, 1.859505049140025e-23),
+            (true, 150, 166.9741384944495, 5.5211114715122945e-37),
+        ];
+        for (skewed, n, ref_stat, ref_p) in rows {
+            let mut state = 31337_u64;
+            let series: Vec<f64> = (0..n)
+                .map(|_| {
+                    if skewed {
+                        -(1.0 - pseudo_uniform(&mut state)).ln()
+                    } else {
+                        pseudo_normal(&mut state)
+                    }
+                })
+                .collect();
+            let result = jarque_bera_test(&Array1::from(series), 0.05).expect("jarque_bera_test");
+            assert_rel_close(result.statistic, ref_stat, "pinned statistic");
+            assert_rel_close(result.p_value, ref_p, "jarque_bera_test p-value");
+        }
+    }
+
+    /// The auxiliary regression is solved through its normal equations, which
+    /// keeps about ten digits of the statistic.
+    fn assert_rel_within(actual: f64, expected: f64, tol: f64, what: &str) {
+        let rel = ((actual - expected) / expected).abs();
+        assert!(
+            rel <= tol,
+            "{what}: got {actual:e}, expected {expected:e}, relative error {rel:e}"
+        );
+    }
+
+    #[test]
+    fn arch_test_matches_textbook_lm_statistic() {
+        // Textbook Engle ARCH-LM statistic (n - lags) R^2 of the regression of the
+        // squared series on a constant and its own lags, and p = chi2.sf(LM, lags);
+        // mpmath at 50 digits, cross-checked with NumPy least squares:
+        // scripts/reference_values/gen_series_arch_lm.py.
+        // (strong ARCH?, lags, LM, p)
+        let rows: [(bool, usize, f64, f64); 3] = [
+            (false, 4, 2.0621145150446048, 0.72433536426602863),
+            (false, 12, 9.6735136265853225, 0.64457866115433896),
+            (true, 6, 137.13117231035597, 4.0382473707274834e-27),
+        ];
+        for (strong, lags, ref_stat, ref_p) in rows {
+            let mut state = 20240607_u64;
+            let series: Vec<f64> = (0..600)
+                .map(|t| {
+                    let z = pseudo_normal(&mut state);
+                    if strong {
+                        z * (1.5 * (2.0 * std::f64::consts::PI * t as f64 / 150.0).sin()).exp()
+                    } else {
+                        z
+                    }
+                })
+                .collect();
+            let result = arch_test(&Array1::from(series.clone()), lags, 0.05).expect("arch_test");
+            assert_rel_within(result.statistic, ref_stat, 1e-10, "arch_test statistic");
+            assert_rel_within(result.p_value, ref_p, 1e-8, "arch_test p-value");
+            assert_eq!(result.has_arch_effect, strong);
+
+            // The statistic does not depend on the unit of the residuals.
+            let scaled: Vec<f64> = series.iter().map(|v| v * 1e-6).collect();
+            let result = arch_test(&Array1::from(scaled), lags, 0.05).expect("arch_test");
+            assert_rel_within(
+                result.statistic,
+                ref_stat,
+                1e-10,
+                "arch_test statistic, scaled",
+            );
+        }
     }
 }

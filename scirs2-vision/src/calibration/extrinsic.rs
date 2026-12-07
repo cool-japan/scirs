@@ -190,7 +190,9 @@ pub fn svd_3x3(m: [[f64; 3]; 3]) -> ([[f64; 3]; 3], [f64; 3], [[f64; 3]; 3]) {
                 let aqq: f64 = (0..3).map(|i| a[i][q] * a[i][q]).sum();
                 let apq: f64 = (0..3).map(|i| a[i][p] * a[i][q]).sum();
 
-                if apq.abs() < eps * (app * aqq).sqrt() {
+                // `<=` so that two zero columns (0 ≤ 0) are skipped instead of
+                // producing tau = 0/0.
+                if apq.abs() <= eps * (app * aqq).sqrt() {
                     continue;
                 }
                 converged = false;
@@ -232,17 +234,48 @@ pub fn svd_3x3(m: [[f64; 3]; 3]) -> ([[f64; 3]; 3], [f64; 3], [[f64; 3]; 3]) {
         sigma[j] = (0..3).map(|i| a[i][j] * a[i][j]).sum::<f64>().sqrt();
     }
 
-    // U columns = A columns / sigma
+    // U columns = A columns / sigma for the non-zero singular values.
+    let sigma_max = sigma[0].max(sigma[1]).max(sigma[2]);
     let mut u = [[0.0_f64; 3]; 3];
+    let mut filled = [false; 3];
     for j in 0..3 {
-        if sigma[j] > eps {
+        if sigma[j] > eps * sigma_max.max(1.0) {
             for i in 0..3 {
                 u[i][j] = a[i][j] / sigma[j];
             }
-        } else {
-            // Arbitrary unit vector orthogonal to existing columns (simplified)
-            u[j][j] = 1.0;
+            filled[j] = true;
         }
+    }
+    // Columns of zero singular values: complete U to an orthonormal basis
+    // (Gram–Schmidt on the standard basis against the columns already set),
+    // so that U is orthogonal also for rank-deficient input.
+    for j in 0..3 {
+        if filled[j] {
+            continue;
+        }
+        let mut best = [0.0_f64; 3];
+        let mut best_norm = -1.0_f64;
+        for e in 0..3 {
+            let mut c = [0.0_f64; 3];
+            c[e] = 1.0;
+            for k in 0..3 {
+                if filled[k] {
+                    let d = c[0] * u[0][k] + c[1] * u[1][k] + c[2] * u[2][k];
+                    for (i, ci) in c.iter_mut().enumerate() {
+                        *ci -= d * u[i][k];
+                    }
+                }
+            }
+            let n = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+            if n > best_norm {
+                best_norm = n;
+                best = c;
+            }
+        }
+        for i in 0..3 {
+            u[i][j] = best[i] / best_norm;
+        }
+        filled[j] = true;
     }
 
     let vt = mat3_transpose(&v);
@@ -258,14 +291,21 @@ pub fn svd_3x3(m: [[f64; 3]; 3]) -> ([[f64; 3]; 3], [f64; 3], [[f64; 3]; 3]) {
 /// Given an approximate rotation `R ≈ U Σ V^T` the nearest rotation is
 /// `R_clean = U V^T` with its determinant forced to +1.
 pub fn orthogonalize_rotation(r: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    let (u, _s, vt) = svd_3x3(r);
+    let (u, s, vt) = svd_3x3(r);
     let mut rot = mat3_mul(&u, &vt);
-    // Enforce det = +1
+    // Enforce det = +1 by flipping the U column of the SMALLEST singular
+    // value (`svd_3x3` does not sort, so this is not necessarily column 2).
     if mat3_det(&rot) < 0.0 {
-        // Flip sign of last column of U and recompute
+        let k_min = if s[0] <= s[1] && s[0] <= s[2] {
+            0
+        } else if s[1] <= s[2] {
+            1
+        } else {
+            2
+        };
         let mut u2 = u;
-        for i in 0..3 {
-            u2[i][2] = -u2[i][2];
+        for row in u2.iter_mut() {
+            row[k_min] = -row[k_min];
         }
         rot = mat3_mul(&u2, &vt);
     }
@@ -400,9 +440,18 @@ pub fn dlt_extrinsics(
     // p_vec[0..4]  = first row of 3×4 matrix P
     // p_vec[4..8]  = second row
     // p_vec[8..12] = third row
-    let m00 = p_vec[0]; let m01 = p_vec[1]; let m02 = p_vec[2]; let m03 = p_vec[3];
-    let m10 = p_vec[4]; let m11 = p_vec[5]; let m12 = p_vec[6]; let m13 = p_vec[7];
-    let m20 = p_vec[8]; let m21 = p_vec[9]; let m22 = p_vec[10]; let m23 = p_vec[11];
+    let m00 = p_vec[0];
+    let m01 = p_vec[1];
+    let m02 = p_vec[2];
+    let m03 = p_vec[3];
+    let m10 = p_vec[4];
+    let m11 = p_vec[5];
+    let m12 = p_vec[6];
+    let m13 = p_vec[7];
+    let m20 = p_vec[8];
+    let m21 = p_vec[9];
+    let m22 = p_vec[10];
+    let m23 = p_vec[11];
 
     // Scale factor: ‖row3(M)‖ should equal 1 for a proper rotation.
     let row3_norm = (m20 * m20 + m21 * m21 + m22 * m22).sqrt();
@@ -421,20 +470,23 @@ pub fn dlt_extrinsics(
     ];
     let mut t_scaled = [m03 * inv_rn, m13 * inv_rn, m23 * inv_rn];
 
-    // Project onto SO(3)
-    let mut rot = orthogonalize_rotation(r_approx);
-
-    // Enforce positive depth: if det(R) < 0, negate everything
-    if mat3_det(&rot) < 0.0 {
-        for i in 0..3 {
-            for j in 0..3 {
-                rot[i][j] = -rot[i][j];
+    // The DLT null vector is defined up to sign: P and −P are both solutions.
+    // Fix the sign BEFORE projecting onto SO(3) (orthogonalize_rotation always
+    // returns det +1, so testing afterwards could never detect a flipped P).
+    let mut r_signed = r_approx;
+    if mat3_det(&r_approx) < 0.0 {
+        for row in r_signed.iter_mut() {
+            for v in row.iter_mut() {
+                *v = -*v;
             }
         }
         for v in &mut t_scaled {
             *v = -*v;
         }
     }
+
+    // Project onto SO(3)
+    let rot = orthogonalize_rotation(r_signed);
 
     // t_scaled is already in original world units because we did not
     // normalise the world coordinates.  The only remaining scale is inv_rn
@@ -521,7 +573,11 @@ fn smallest_eigenvector(a: &[f64], n: usize) -> Result<Vec<f64>> {
 
     // Find index of the smallest diagonal (eigenvalue)
     let min_idx = (0..n)
-        .min_by(|&i, &j| m[i][i].partial_cmp(&m[j][j]).unwrap_or(std::cmp::Ordering::Equal))
+        .min_by(|&i, &j| {
+            m[i][i]
+                .partial_cmp(&m[j][j])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
         .unwrap_or(n - 1);
 
     // Return the corresponding eigenvector column
@@ -542,11 +598,7 @@ fn smallest_eigenvector(a: &[f64], n: usize) -> Result<Vec<f64>> {
 /// Dense symmetric matrix–vector product (n × n stored row-major).
 fn mat_vec(a: &[f64], v: &[f64], n: usize) -> Vec<f64> {
     (0..n)
-        .map(|i| {
-            (0..n)
-                .map(|j| a[i * n + j] * v[j])
-                .sum::<f64>()
-        })
+        .map(|i| (0..n).map(|j| a[i * n + j] * v[j]).sum::<f64>())
         .collect()
 }
 
@@ -601,7 +653,9 @@ struct RansacRng {
 
 impl RansacRng {
     fn new() -> Self {
-        Self { state: 0xDEAD_BEEF_1234_5678 }
+        Self {
+            state: 0xDEAD_BEEF_1234_5678,
+        }
     }
 
     fn next_usize(&mut self, n: usize) -> usize {
@@ -696,11 +750,7 @@ pub fn ransac_extrinsics(
 
 /// Cross-product / skew-symmetric matrix of vector `v`.
 fn skew_symmetric(v: &[f64; 3]) -> [[f64; 3]; 3] {
-    [
-        [0.0, -v[2], v[1]],
-        [v[2], 0.0, -v[0]],
-        [-v[1], v[0], 0.0],
-    ]
+    [[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]]
 }
 
 /// Calibrate a stereo camera pair from two sets of corresponding targets.
@@ -829,11 +879,7 @@ pub fn bundle_adjust_single_step(
     for cam_idx in 0..n_cams {
         let base = cam_idx * 3;
         // Extract 3 × 3 block
-        let h = [
-            jtj[base],
-            jtj[base + 1],
-            jtj[base + 2],
-        ];
+        let h = [jtj[base], jtj[base + 1], jtj[base + 2]];
         let b3 = [jtr[base], jtr[base + 1], jtr[base + 2]];
         // Solve h * dt = b3
         if let Ok(h_inv) = mat3_inv(&h) {
@@ -868,7 +914,12 @@ mod tests {
     }
 
     /// Project a 3-D point through R, t and K.
-    fn project(wp: &[f64; 3], r: &[[f64; 3]; 3], t: &[f64; 3], intr: &CameraIntrinsics) -> [f64; 2] {
+    fn project(
+        wp: &[f64; 3],
+        r: &[[f64; 3]; 3],
+        t: &[f64; 3],
+        intr: &CameraIntrinsics,
+    ) -> [f64; 2] {
         let xc = r[0][0] * wp[0] + r[0][1] * wp[1] + r[0][2] * wp[2] + t[0];
         let yc = r[1][0] * wp[0] + r[1][1] * wp[1] + r[1][2] * wp[2] + t[1];
         let zc = r[2][0] * wp[0] + r[2][1] * wp[1] + r[2][2] * wp[2] + t[2];
@@ -901,6 +952,57 @@ mod tests {
         assert!((s_sorted[2] - 1.0).abs() < 1e-4, "s[2] = {}", s_sorted[2]);
     }
 
+    fn assert_orthogonal(m: &[[f64; 3]; 3], what: &str) {
+        for i in 0..3 {
+            for j in 0..3 {
+                let d: f64 = (0..3).map(|k| m[k][i] * m[k][j]).sum();
+                let want = if i == j { 1.0 } else { 0.0 };
+                assert!(
+                    (d - want).abs() < 1e-9,
+                    "{what}ᵀ{what}[{i}][{j}] = {d}: {m:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_svd_3x3_rank_deficient_is_orthogonal() {
+        for m in [
+            [[1.0, 1.0, 0.0], [1.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            [[0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]],
+        ] {
+            let (u, s, vt) = svd_3x3(m);
+            assert!(s.iter().all(|v| v.is_finite()), "s = {s:?}");
+            assert_orthogonal(&u, "U");
+            assert_orthogonal(&mat3_transpose(&vt), "V");
+            for i in 0..3 {
+                for j in 0..3 {
+                    let rec: f64 = (0..3).map(|k| u[i][k] * s[k] * vt[k][j]).sum();
+                    assert!((rec - m[i][j]).abs() < 1e-9, "reconstruction of {m:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_orthogonalize_rotation_flips_smallest_direction() {
+        // Nearest proper rotation to diag(-0.01, 1, 1) is the identity: the
+        // sign correction belongs on the smallest singular direction.
+        let r = orthogonalize_rotation([[-0.01, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        for i in 0..3 {
+            for j in 0..3 {
+                let want = if i == j { 1.0 } else { 0.0 };
+                assert!((r[i][j] - want).abs() < 1e-9, "r = {r:?}");
+            }
+        }
+        // Rank-deficient input still gives a proper rotation.
+        let r = orthogonalize_rotation([[1.0, 1.0, 0.0], [1.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        assert_orthogonal(&r, "R");
+        assert!((mat3_det(&r) - 1.0).abs() < 1e-9);
+    }
+
     #[test]
     fn test_orthogonalize_rotation() {
         // Slightly perturbed identity
@@ -918,8 +1020,11 @@ mod tests {
         for i in 0..3 {
             for j in 0..3 {
                 let expected = if i == j { 1.0 } else { 0.0 };
-                assert!((rtr[i][j] - expected).abs() < 1e-6,
-                    "rtr[{i}][{j}] = {}", rtr[i][j]);
+                assert!(
+                    (rtr[i][j] - expected).abs() < 1e-6,
+                    "rtr[{i}][{j}] = {}",
+                    rtr[i][j]
+                );
             }
         }
     }
@@ -935,23 +1040,25 @@ mod tests {
 
         // Non-planar 3-D point cloud (varying x, y, z)
         let raw: &[(f64, f64, f64)] = &[
-            (-1.0, -1.0,  0.5),
-            ( 0.5, -0.8, -0.3),
-            ( 1.2,  0.3,  0.8),
-            (-0.7,  1.0, -0.5),
-            ( 0.0,  0.0,  0.0),
-            ( 1.5,  1.5,  0.2),
-            (-1.5,  0.5, -0.8),
-            ( 0.3, -1.3,  1.0),
-            ( 1.0, -0.5, -0.2),
-            (-0.4,  1.4,  0.6),
+            (-1.0, -1.0, 0.5),
+            (0.5, -0.8, -0.3),
+            (1.2, 0.3, 0.8),
+            (-0.7, 1.0, -0.5),
+            (0.0, 0.0, 0.0),
+            (1.5, 1.5, 0.2),
+            (-1.5, 0.5, -0.8),
+            (0.3, -1.3, 1.0),
+            (1.0, -0.5, -0.2),
+            (-0.4, 1.4, 0.6),
         ];
 
         let world_pts: Vec<[f64; 3]> = raw.iter().map(|&(x, y, z)| [x, y, z]).collect();
-        let image_pts: Vec<[f64; 2]> = world_pts.iter().map(|wp| project(wp, &r_gt, &t_gt, &intr)).collect();
+        let image_pts: Vec<[f64; 2]> = world_pts
+            .iter()
+            .map(|wp| project(wp, &r_gt, &t_gt, &intr))
+            .collect();
 
-        let (r_est, t_est) = dlt_extrinsics(&world_pts, &image_pts, &intr)
-            .expect("DLT failed");
+        let (r_est, t_est) = dlt_extrinsics(&world_pts, &image_pts, &intr).expect("DLT failed");
 
         // Reprojection errors should be small (< 5 px — the DLT is approximate)
         for (wp, ip) in world_pts.iter().zip(image_pts.iter()) {
@@ -972,7 +1079,11 @@ mod tests {
         let t = [0.0, 0.0, 5.0];
         let wp = [1.0, 1.0, 0.0];
         let ip = project(&wp, &r, &t, &intr);
-        let cam = Camera { intrinsics: intr, rotation: r, translation: t };
+        let cam = Camera {
+            intrinsics: intr,
+            rotation: r,
+            translation: t,
+        };
         let err = reprojection_error(&cam, &wp, &ip);
         assert!(err < 1e-9, "err = {err}");
     }

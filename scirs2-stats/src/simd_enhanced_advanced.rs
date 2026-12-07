@@ -402,37 +402,12 @@ fn simplified_t_pvalue<F: Float>(t: F, df: F) -> F {
         // Use normal approximation for large df
         let z = t;
         F::from(2.0).expect("Failed to convert constant to float")
-            * (F::one() - normal_cdf(z.abs()))
+            * scirs2_core::numeric::erf::norm_sf_generic(z.abs())
     } else {
         // Simple approximation for small df
         let p = F::from(2.0).expect("Failed to convert constant to float")
             * (F::one() + t * t / df)
                 .powf(-df / F::from(2.0).expect("Failed to convert constant to float"));
         p.min(F::one())
-    }
-}
-
-/// Simplified normal CDF approximation
-#[allow(dead_code)]
-fn normal_cdf<F: Float>(x: F) -> F {
-    // Very rough approximation using erf
-    let sqrt2 = F::from(1.4142135623730951).expect("Failed to convert constant to float");
-    (F::one() + erf_approx(x / sqrt2)) / F::from(2.0).expect("Failed to convert constant to float")
-}
-
-/// Error function approximation
-#[allow(dead_code)]
-fn erf_approx<F: Float>(x: F) -> F {
-    // Simple rational approximation
-    let a = F::from(0.3275911).expect("Failed to convert constant to float");
-    let p = F::from(0.254829592).expect("Failed to convert constant to float");
-
-    let t = F::one() / (F::one() + a * x.abs());
-    let y = F::one() - p * t * (-x * x).exp();
-
-    if x >= F::zero() {
-        y
-    } else {
-        -y
     }
 }

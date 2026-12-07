@@ -559,10 +559,7 @@ where
     let residual_std_error = scirs2_core::numeric::Float::sqrt(mse);
 
     // Calculate standard errors for coefficients
-    let std_errors = match calculate_std_errors(x, &residuals.view(), df_residuals) {
-        Ok(se) => se,
-        Err(_) => Array1::<F>::zeros(p),
-    };
+    let std_errors = calculate_std_errors(x, &residuals.view(), df_residuals)?;
 
     // Calculate t-values
     let t_values = calculate_t_values(&coefficients, &std_errors);

@@ -5,6 +5,7 @@
 use crate::error::{SignalError, SignalResult};
 use crate::lti::{StateSpace, TransferFunction};
 use scirs2_core::ndarray::{Array1, Array2, Axis};
+use scirs2_core::numeric::erf::norm_sf;
 use scirs2_core::numeric::Complex64;
 use scirs2_core::random::prelude::*;
 use scirs2_linalg::eig;
@@ -89,15 +90,16 @@ pub(super) fn enhanced_residual_analysis(
     let r_mean = residuals.mean().expect("Operation failed");
     let r_var =
         residuals.iter().map(|&r| (r - r_mean).powi(2)).sum::<f64>() / residuals.len() as f64;
+    // r_k = c_k / c_0 with c_k = (1 / n) sum (x_t - m)(x_{t-k} - m): the sample
+    // size divides every lag, as the Ljung-Box statistic assumes.
+    let n_residuals = residuals.len();
     for lag in 0..max_lag {
         let mut sum = 0.0;
-        let mut count = 0;
-        for i in lag..residuals.len() {
+        for i in lag..n_residuals {
             sum += (residuals[i] - r_mean) * (residuals[i - lag] - r_mean);
-            count += 1;
         }
-        autocorrelation[lag] = if count > 0 {
-            sum / (count as f64 * r_var)
+        autocorrelation[lag] = if r_var > 0.0 {
+            sum / (n_residuals as f64 * r_var)
         } else {
             0.0
         };
@@ -118,7 +120,7 @@ pub(super) fn enhanced_residual_analysis(
             0.0
         };
     }
-    let whiteness_pvalue = ljung_box_test(&autocorrelation);
+    let whiteness_pvalue = ljung_box_test(&autocorrelation, n_residuals);
     let independence_pvalue = cross_correlation_test(&cross_correlation);
     let normality_pvalue = jarque_bera_test(residuals);
     Ok(ResidualAnalysis {
@@ -130,10 +132,20 @@ pub(super) fn enhanced_residual_analysis(
     })
 }
 /// Ljung-Box test for whiteness
+///
+/// `autocorr[k]` is the lag-`k` sample autocorrelation of a series of
+/// `n_samples` observations. Lags `1 .. min(autocorr.len(), 10) - 1` enter
+/// `Q = n (n + 2) sum r_k^2 / (n - k)`, which is compared with the chi-square
+/// distribution with as many degrees of freedom as there are lags. Without a
+/// usable lag (fewer than two autocorrelations, or a series no longer than the
+/// largest lag) the p-value is 1.
 #[allow(dead_code)]
-fn ljung_box_test(autocorr: &Array1<f64>) -> f64 {
-    let n = autocorr.len() as f64;
+fn ljung_box_test(autocorr: &Array1<f64>, n_samples: usize) -> f64 {
     let h = autocorr.len().min(10);
+    if h < 2 || n_samples < h {
+        return 1.0;
+    }
+    let n = n_samples as f64;
     let mut lb_stat = 0.0;
     for k in 1..h {
         let rho_k = autocorr[k];
@@ -148,7 +160,7 @@ fn cross_correlation_test(crosscorr: &Array1<f64>) -> f64 {
     let max_corr = crosscorr.iter().map(|&x: &f64| x.abs()).fold(0.0, f64::max);
     let n = crosscorr.len() as f64;
     let test_stat = max_corr * n.sqrt();
-    2.0 * (1.0 - standard_normal_cdf(test_stat))
+    2.0 * norm_sf(test_stat)
 }
 /// Jarque-Bera test for normality
 #[allow(dead_code)]
@@ -173,39 +185,13 @@ pub fn jarque_bera_test(data: &Array1<f64>) -> f64 {
     let jb_stat = n / 6.0 * (skewness * skewness + kurtosis * kurtosis / 4.0);
     chi_square_pvalue(jb_stat, 2)
 }
-/// Chi-square p-value approximation
+/// Exact chi-square upper-tail p-value (`x < 0` and `df == 0` give 1)
 #[allow(dead_code)]
 fn chi_square_pvalue(x: f64, df: usize) -> f64 {
-    if df == 1 {
-        2.0 * (1.0 - standard_normal_cdf(x.sqrt()))
-    } else if df == 2 {
-        (-x / 2.0).exp()
-    } else {
-        let mean = df as f64;
-        let variance = 2.0 * df as f64;
-        let z = (x - mean) / variance.sqrt();
-        1.0 - standard_normal_cdf(z)
+    if x < 0.0 || df == 0 {
+        return 1.0;
     }
-}
-/// Standard normal CDF approximation
-#[allow(dead_code)]
-fn standard_normal_cdf(x: f64) -> f64 {
-    0.5 * (1.0 + erf(x / 2.0_f64.sqrt()))
-}
-/// Error function approximation
-#[allow(dead_code)]
-fn erf(x: f64) -> f64 {
-    let a1 = 0.254829592;
-    let a2 = -0.284496736;
-    let a3 = 1.421413741;
-    let a4 = -1.453152027;
-    let a5 = 1.061405429;
-    let p = 0.3275911;
-    let sign = x.signum();
-    let x = x.abs();
-    let t = 1.0 / (1.0 + p * x);
-    let y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * (-x * x).exp();
-    sign * y
+    scirs2_core::numeric::gammainc::chi2_sf(x, df as f64)
 }
 /// Compute stability margin for different model types
 #[allow(dead_code)]
@@ -462,5 +448,95 @@ fn apply_nonlinear_function(input: f64, func: &NonlinearFunction) -> SignalResul
                 name
             ))),
         },
+    }
+}
+
+#[cfg(test)]
+mod chi_square_tests {
+    use super::*;
+
+    // References generated with Python (mpmath 1.3.0), mp.dps = 40:
+    //   sf = lambda x, df: gammainc(mpf(df)/2, mpf(x)/2, mp.inf, regularized=True)  # == chi2.sf
+    //   JB: series(n, mult) = [((i*7919 + i*i*104729*mult) % 10007)/10007.0 - 0.5 for i in range(n)]
+    //       stat = n/6*(sk^2 + ku^2/4) with divisor-n central moments, p = sf(stat, 2)
+    fn assert_rel_close(actual: f64, expected: f64, what: &str) {
+        let rel = ((actual - expected) / expected).abs();
+        assert!(
+            rel <= 1e-12,
+            "{what}: actual {actual:e}, expected {expected:e}, rel err {rel:e}"
+        );
+    }
+
+    #[test]
+    fn legacy_chi_square_pvalue_matches_mpmath() {
+        // (x, df, expected = chi2.sf(x, df))
+        let cases: [(f64, usize, f64); 8] = [
+            (64.0, 1, 1.2441921148543568247e-15),
+            (3.0, 2, 0.22313016014842982893),
+            (5.0, 5, 0.41588018699550792028),
+            (100.0, 5, 5.2851483609432400564e-20),
+            (20.0, 20, 0.45792971447185220831),
+            (150.0, 20, 6.2856816739333810015e-22),
+            (300.0, 300, 0.48914177025064031513),
+            (900.0, 300, 3.0852110460656567693e-61),
+        ];
+        for (x, df, expected) in cases {
+            assert_rel_close(
+                chi_square_pvalue(x, df),
+                expected,
+                &format!("legacy chi_square_pvalue({x}, {df})"),
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_residual_whiteness_matches_textbook_ljung_box() {
+        // Textbook Ljung-Box statistic of series(n, mult) (see the JB formula above
+        // for the series), mpmath at 40 digits, cross-checked with NumPy:
+        //   rho_k = sum_{t=k}^{n-1} (x_t - m)(x_{t-k} - m) / sum_t (x_t - m)^2
+        //   max_lag = min(20, n / 4), lags k = 1 .. min(max_lag, 10) - 1 (df lags)
+        //   Q = n (n + 2) sum_k rho_k^2 / (n - k),  p = chi2.sf(Q, df)
+        // (mult, n, p, rho_1)
+        let cases: [(u64, usize, f64, f64); 4] = [
+            (1, 100, 0.43417405352011273, -0.029739466499584857),
+            (3, 150, 0.65733917465808281, 0.022478721178077663),
+            (1, 36, 0.6194382836127213, 0.08767953645653226),
+            (3, 1200, 0.10204764466086137, 0.016249018961972848),
+        ];
+        for (mult, n, expected_p, expected_rho1) in cases {
+            let residuals =
+                Array1::from_iter((0..n as u64).map(|i| {
+                    ((i * 7919 + i * i * 104_729 * mult) % 10_007) as f64 / 10_007.0 - 0.5
+                }));
+            let input = Array1::from_iter((0..n).map(|i| (i as f64 * 0.37).sin()));
+            let analysis = enhanced_residual_analysis(&residuals, &input)
+                .expect("residual analysis of a finite series");
+            let rel = ((analysis.whiteness_pvalue - expected_p) / expected_p).abs();
+            assert!(
+                rel <= 1e-11,
+                "legacy whiteness mult={mult} n={n}: actual {:e}, expected {expected_p:e}",
+                analysis.whiteness_pvalue
+            );
+            assert_rel_close(analysis.autocorrelation[0], 1.0, "legacy acf[0]");
+            assert_rel_close(analysis.autocorrelation[1], expected_rho1, "legacy acf[1]");
+        }
+    }
+
+    #[test]
+    fn legacy_jarque_bera_test_matches_mpmath() {
+        for (mult, expected) in [
+            (1u64, 0.00077215991413059019826), // stat 14.332637773468742
+            (3u64, 0.0018523545960018674051),  // stat 12.582595389123677
+        ] {
+            let data =
+                Array1::from_iter((0..200u64).map(|i| {
+                    ((i * 7919 + i * i * 104_729 * mult) % 10_007) as f64 / 10_007.0 - 0.5
+                }));
+            assert_rel_close(
+                jarque_bera_test(&data),
+                expected,
+                &format!("legacy JB {mult}"),
+            );
+        }
     }
 }

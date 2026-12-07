@@ -10,6 +10,11 @@ use std::fmt::{Debug, Display};
 use std::ops::{Add, Div, Mul, Sub};
 
 /// Types of constraints that can be applied to a spline
+///
+/// Every constraint is enforced on its whole region through linear inequalities on the
+/// B-spline coefficients (the control-polygon property of B-splines, see the
+/// [module documentation](super)); the inequalities are non-strict (`>=` / `<=`), a
+/// "monotone increasing" spline may have zero slope.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ConstraintType {
     /// Monotonically increasing constraint (f'(x) >= 0)
@@ -51,17 +56,66 @@ pub struct Constraint<T: Float + FromPrimitive + Debug + Display> {
 }
 
 /// Represents the region where a constraint applies
+///
+/// Use it with [`Constraint::in_region`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ConstraintRegion {
     /// Apply constraint globally across the entire domain
     Global,
-    /// Apply constraint in a specific interval
-    Interval { start: f64, end: f64 },
-    /// Apply constraint at specific points only
+    /// Apply constraint everywhere in the interval `[start, end]`
+    Interval {
+        /// Start of the interval
+        start: f64,
+        /// End of the interval
+        end: f64,
+    },
+    /// Kept for compatibility only: a constraint that holds at isolated points cannot be
+    /// stated as a guarantee on a region.  [`Constraint::in_region`] treats it like
+    /// [`ConstraintRegion::Global`] (the constraint is enforced everywhere, which implies it
+    /// at any chosen points).  The payload is ignored.
     Points(usize),
 }
 
 impl<T: Float + FromPrimitive + Debug + Display> Constraint<T> {
+    /// The type of this constraint
+    pub fn constraint_type(&self) -> ConstraintType {
+        self.constraint_type
+    }
+
+    /// Start of the region (`None` = start of the data)
+    pub fn x_min(&self) -> Option<T> {
+        self.x_min
+    }
+
+    /// End of the region (`None` = end of the data)
+    pub fn x_max(&self) -> Option<T> {
+        self.x_max
+    }
+
+    /// Bound of an upper / lower bound constraint
+    pub fn parameter(&self) -> Option<T> {
+        self.parameter
+    }
+
+    /// Set the region of the constraint from a [`ConstraintRegion`]
+    pub fn in_region(mut self, region: ConstraintRegion) -> Self {
+        match region {
+            ConstraintRegion::Global => {
+                self.x_min = None;
+                self.x_max = None;
+            }
+            ConstraintRegion::Interval { start, end } => {
+                self.x_min = T::from_f64(start);
+                self.x_max = T::from_f64(end);
+            }
+            ConstraintRegion::Points(_) => {
+                self.x_min = None;
+                self.x_max = None;
+            }
+        }
+        self
+    }
+
     /// Create a new monotonically increasing constraint
     ///
     /// # Arguments
@@ -200,9 +254,9 @@ impl<T: Float + FromPrimitive + Debug + Display> Constraint<T> {
 
 /// Constrained spline with various possible constraints
 ///
-/// This spline implementation enforces constraints like monotonicity and convexity
-/// through optimization, finding the coefficients that best fit the data while
-/// satisfying all the specified constraints.
+/// The coefficients are the exact solution of a convex quadratic program (see the
+/// [module documentation](super)): the constraints hold everywhere on their regions, not
+/// only at sample points.
 #[derive(Debug, Clone)]
 pub struct ConstrainedSpline<T>
 where
@@ -229,19 +283,96 @@ where
 
     /// Fitting method used
     pub(crate) method: super::builder::FittingMethod,
+
+    /// Report of the quadratic program that produced the coefficients
+    pub(crate) diagnostics: FitDiagnostics,
 }
 
 /// Boundary conditions for constrained splines
+///
+/// They are equality constraints of the quadratic program and are set with
+/// [`ConstrainedSplineBuilder::left_boundary`](super::ConstrainedSplineBuilder::left_boundary),
+/// `right_boundary` and `boundary_conditions` (the plain `interpolate` / `least_squares` /
+/// `penalized` constructors impose none).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BoundaryCondition {
     /// No specific boundary condition
     None,
-    /// First derivative at boundary
+    /// First derivative at the boundary equals this value (degree >= 1)
     FirstDerivative(f64),
-    /// Second derivative at boundary
+    /// Second derivative at the boundary equals this value (degree >= 2)
     SecondDerivative(f64),
-    /// Natural boundary (second derivative = 0)
+    /// Natural boundary (second derivative = 0, degree >= 2)
     Natural,
-    /// Periodic boundary
+    /// Periodic: `s^(j)(a) = s^(j)(b)` for `j = 0 .. degree - 1`; it must be given for both
+    /// ends (for an interpolating fit the first and last data value must then be equal,
+    /// otherwise the problem is reported as infeasible)
     Periodic,
+}
+
+/// Placement of the knots of the spline basis
+///
+/// All knot vectors are clamped (end knots of multiplicity `degree + 1` at the first and
+/// last data abscissa).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum KnotPlacement {
+    /// The documented default of each fitting method:
+    ///
+    /// * least squares / penalized: `num_knots` equally spaced interior knots in the open
+    ///   data range (default count: `(n - degree - 1) / 2` for least squares, `n - degree - 1`
+    ///   for penalized fitting, `n` = number of data points);
+    /// * interpolation: every interior data abscissa and the midpoint of every data
+    ///   interval (`2n - 3` interior knots, `2n + degree - 2` coefficients).  The space is
+    ///   rich enough that, besides interpolating, the coefficients still have freedom for the
+    ///   constraints and for the smoothness objective.
+    #[default]
+    Auto,
+    /// The not-a-knot knot vector of `scipy.interpolate.make_interp_spline` (`n`
+    /// coefficients).  Interpolation only.  The interpolation conditions then determine the
+    /// spline completely, so the constraints cannot change it: they are only checked, and
+    /// the fit is reported as infeasible when the interpolant violates one.
+    NotAKnot,
+    /// Explicit interior knots (strictly inside the data range, non-decreasing, each of
+    /// multiplicity at most `degree`)
+    Interior(Vec<f64>),
+}
+
+/// One active inequality of the optimum, see [`FitDiagnostics`]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveConstraint {
+    /// Index of the constraint in the list given to the builder
+    pub constraint_index: usize,
+    /// Type of that constraint
+    pub constraint_type: ConstraintType,
+    /// Index of the coefficient condition inside the constraint: the index `j` of the
+    /// coefficient of the derivative B-spline (monotonicity: `k (c_{j+1} - c_j) / (t_{j+k+1} - t_{j+1})`;
+    /// convexity: the `j`-th coefficient of the second derivative, for degree 1 the kink
+    /// `j`; positivity and bounds: `c_j`)
+    pub row_index: usize,
+    /// Lagrange multiplier (>= 0) of the condition, scaled to the unit-norm row of the
+    /// internally normalised problem; only its sign / size relative to other multipliers is
+    /// meaningful
+    pub multiplier: f64,
+}
+
+/// Report of the quadratic program solved for a constrained spline
+#[derive(Debug, Clone)]
+pub struct FitDiagnostics {
+    /// Optimal value of the objective in the units of the data: `sum w_i (s(x_i) - y_i)^2`
+    /// for least squares, plus `lambda * int s''^2` for penalized fitting, and
+    /// `int (s^(d))^2` (`d = min(2, degree)`) for interpolation
+    pub objective: f64,
+    /// Number of spline coefficients
+    pub num_coefficients: usize,
+    /// Number of linearly independent equality constraints (interpolation conditions, fixed
+    /// values / derivatives, boundary conditions)
+    pub num_equalities: usize,
+    /// Number of inequality conditions on the coefficients
+    pub num_inequalities: usize,
+    /// Active inequalities (those holding with equality at the optimum, multiplier >= 0)
+    pub active: Vec<ActiveConstraint>,
+    /// Largest scaled KKT residual of the solution certificate
+    pub kkt_residual: f64,
+    /// Number of dual active-set iterations
+    pub iterations: usize,
 }

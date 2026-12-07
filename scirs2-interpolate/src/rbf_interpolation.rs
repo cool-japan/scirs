@@ -3,7 +3,7 @@
 //! This module provides a clean, self-contained RBF interpolation framework
 //! supporting multiple kernel functions:
 //!
-//! - **Thin plate spline** (`r^2 * ln(r)` in 2-D, `r` in other dims)
+//! - **Thin plate spline** (`r^2 * ln(r)` in every dimension)
 //! - **Multiquadric** (`sqrt(r^2 + eps^2)`)
 //! - **Inverse multiquadric** (`1 / sqrt(r^2 + eps^2)`)
 //! - **Gaussian** (`exp(-r^2 / eps^2)`)
@@ -29,6 +29,7 @@
 //! - Provides per-kernel convenience constructors
 
 use crate::error::{InterpolateError, InterpolateResult};
+use crate::numerical_stability_modules::dense::AugmentedSystem;
 use crate::traits::InterpolationFloat;
 use scirs2_core::ndarray::{Array1, Array2};
 
@@ -39,7 +40,7 @@ use scirs2_core::ndarray::{Array1, Array2};
 /// Radial basis function kernel type.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RbfKernel {
-    /// Thin plate spline: `r^2 * ln(r)` (2-D convention).
+    /// Thin plate spline: `r^2 * ln(r)`, used in every dimension.
     /// Conditionally positive definite of order 2.
     ThinPlateSpline,
     /// Multiquadric: `sqrt(r^2 + eps^2)`.
@@ -102,81 +103,7 @@ impl<F: InterpolationFloat> ScatteredRbf<F> {
         kernel: RbfKernel,
         epsilon: Option<F>,
     ) -> InterpolateResult<Self> {
-        let n = points.nrows();
-        let d = points.ncols();
-
-        if values.len() != n {
-            return Err(InterpolateError::invalid_input(format!(
-                "points has {} rows but values has {} elements",
-                n,
-                values.len()
-            )));
-        }
-        if n == 0 {
-            return Err(InterpolateError::empty_data("RBF interpolation"));
-        }
-
-        // Auto-select epsilon if not given
-        let eps = match epsilon {
-            Some(e) => e,
-            None => auto_epsilon(points)?,
-        };
-
-        // Decide polynomial augmentation
-        let poly_terms = match kernel {
-            RbfKernel::ThinPlateSpline | RbfKernel::Multiquadric => {
-                // Augment with constant + linear terms => 1 + d terms
-                1 + d
-            }
-            _ => 0,
-        };
-
-        let total = n + poly_terms;
-
-        // Build the interpolation matrix
-        let mut mat = Array2::<F>::zeros((total, total));
-
-        // Upper-left block: phi(||x_i - x_j||)
-        for i in 0..n {
-            for j in 0..n {
-                let r = euclidean_dist(points, i, points, j)?;
-                mat[[i, j]] = eval_kernel(kernel, r, eps)?;
-            }
-        }
-
-        // Polynomial augmentation blocks (if any)
-        if poly_terms > 0 {
-            for i in 0..n {
-                // Constant term
-                mat[[i, n]] = F::one();
-                mat[[n, i]] = F::one();
-                // Linear terms
-                for k in 0..d {
-                    mat[[i, n + 1 + k]] = points[[i, k]];
-                    mat[[n + 1 + k, i]] = points[[i, k]];
-                }
-            }
-            // Bottom-right block stays zero (saddle-point system)
-        }
-
-        // Build RHS
-        let mut rhs = Array1::<F>::zeros(total);
-        for i in 0..n {
-            rhs[i] = values[i];
-        }
-        // Polynomial constraint rows are zero
-
-        // Solve the linear system via Gaussian elimination with partial pivoting
-        let weights = solve_linear_system(&mat, &rhs)?;
-
-        Ok(Self {
-            centers: points.clone(),
-            weights,
-            kernel,
-            epsilon: eps,
-            poly_terms,
-            dim: d,
-        })
+        Self::fit(points, values, kernel, epsilon, F::zero())
     }
 
     /// Create a new RBF interpolator with diagonal Tikhonov regularisation
@@ -203,6 +130,21 @@ impl<F: InterpolationFloat> ScatteredRbf<F> {
         epsilon: Option<F>,
         nugget: F,
     ) -> InterpolateResult<Self> {
+        Self::fit(points, values, kernel, epsilon, nugget)
+    }
+
+    /// Shared construction: assemble `[[K + nugget I, P], [P^T, 0]]` (with `P = [1, x]` for
+    /// the thin plate spline and multiquadric kernels, none otherwise) and solve it directly
+    /// (LU with partial pivoting, after an exact power-of-two scaling of the polynomial
+    /// columns that makes the singularity test independent of the coordinate units).  A
+    /// numerically singular system is an error; no pivot is ever modified.
+    fn fit(
+        points: &Array2<F>,
+        values: &Array1<F>,
+        kernel: RbfKernel,
+        epsilon: Option<F>,
+        nugget: F,
+    ) -> InterpolateResult<Self> {
         let n = points.nrows();
         let d = points.ncols();
 
@@ -216,6 +158,16 @@ impl<F: InterpolationFloat> ScatteredRbf<F> {
         if n == 0 {
             return Err(InterpolateError::empty_data("RBF interpolation"));
         }
+        if !(nugget >= F::zero() && nugget.is_finite()) {
+            return Err(InterpolateError::invalid_input(
+                "nugget must be finite and non-negative".to_string(),
+            ));
+        }
+        if points.iter().chain(values.iter()).any(|v| !v.is_finite()) {
+            return Err(InterpolateError::invalid_input(
+                "points and values must be finite".to_string(),
+            ));
+        }
 
         // Auto-select epsilon if not given
         let eps = match epsilon {
@@ -225,44 +177,48 @@ impl<F: InterpolationFloat> ScatteredRbf<F> {
 
         // Decide polynomial augmentation
         let poly_terms = match kernel {
-            RbfKernel::ThinPlateSpline | RbfKernel::Multiquadric => 1 + d,
+            RbfKernel::ThinPlateSpline | RbfKernel::Multiquadric => {
+                // Augment with constant + linear terms => 1 + d terms
+                1 + d
+            }
             _ => 0,
         };
 
-        let total = n + poly_terms;
-
-        // Build the interpolation matrix
-        let mut mat = Array2::<F>::zeros((total, total));
-
-        // Upper-left block: phi(||x_i - x_j||) + nugget * delta_{ij}
+        // Kernel block: phi(||x_i - x_j||) + nugget * delta_{ij}
+        let mut kernel_block = Array2::<F>::zeros((n, n));
         for i in 0..n {
             for j in 0..n {
                 let r = euclidean_dist(points, i, points, j)?;
-                mat[[i, j]] = eval_kernel(kernel, r, eps)?;
+                kernel_block[[i, j]] = eval_kernel(kernel, r, eps)?;
             }
-            // Add nugget to the diagonal
-            mat[[i, i]] = mat[[i, i]] + nugget;
+            kernel_block[[i, i]] += nugget;
         }
 
-        // Polynomial augmentation blocks (if any)
+        // Polynomial block [1, x_1, ..., x_d]
+        let mut poly_block = Array2::<F>::zeros((n, poly_terms));
         if poly_terms > 0 {
             for i in 0..n {
-                mat[[i, n]] = F::one();
-                mat[[n, i]] = F::one();
+                poly_block[[i, 0]] = F::one();
                 for k in 0..d {
-                    mat[[i, n + 1 + k]] = points[[i, k]];
-                    mat[[n + 1 + k, i]] = points[[i, k]];
+                    poly_block[[i, 1 + k]] = points[[i, k]];
                 }
             }
         }
 
-        // Build RHS
-        let mut rhs = Array1::<F>::zeros(total);
-        for i in 0..n {
-            rhs[i] = values[i];
-        }
+        let system = AugmentedSystem::assemble(&kernel_block.view(), &poly_block.view())?;
+        let (kernel_weights, poly_weights) = system.solve(&values.view()).map_err(|e| match e {
+            InterpolateError::NumericalInstability { message } => {
+                InterpolateError::NumericalInstability {
+                    message: format!("RBF interpolation system cannot be solved: {message}"),
+                }
+            }
+            other => other,
+        })?;
 
-        let weights = solve_linear_system(&mat, &rhs)?;
+        let mut weights = Array1::<F>::zeros(n + poly_terms);
+        for (i, w) in kernel_weights.iter().chain(poly_weights.iter()).enumerate() {
+            weights[i] = *w;
+        }
 
         Ok(Self {
             centers: points.clone(),
@@ -359,10 +315,12 @@ impl<F: InterpolationFloat> ScatteredRbf<F> {
 fn eval_kernel<F: InterpolationFloat>(kernel: RbfKernel, r: F, eps: F) -> InterpolateResult<F> {
     match kernel {
         RbfKernel::ThinPlateSpline => {
-            if r < F::epsilon() {
+            // phi(0) = 0; also 0 when r^2 underflows (r^2 ln r is zero to working precision)
+            let r2 = r * r;
+            if r == F::zero() || r2 == F::zero() {
                 Ok(F::zero())
             } else {
-                Ok(r * r * r.ln())
+                Ok(r2 * r.ln())
             }
         }
         RbfKernel::Multiquadric => Ok((r * r + eps * eps).sqrt()),
@@ -459,92 +417,6 @@ fn auto_epsilon<F: InterpolationFloat>(points: &Array2<F>) -> InterpolateResult<
     } else {
         Ok(avg_nn)
     }
-}
-
-// ---------------------------------------------------------------------------
-// Linear system solver (Gaussian elimination with partial pivoting)
-// ---------------------------------------------------------------------------
-
-fn solve_linear_system<F: InterpolationFloat>(
-    a: &Array2<F>,
-    b: &Array1<F>,
-) -> InterpolateResult<Array1<F>> {
-    let n = a.nrows();
-    if a.ncols() != n || b.len() != n {
-        return Err(InterpolateError::invalid_input(
-            "System matrix must be square and match RHS length".to_string(),
-        ));
-    }
-
-    // Augmented matrix [A | b]
-    let mut aug = Array2::<F>::zeros((n, n + 1));
-    for i in 0..n {
-        for j in 0..n {
-            aug[[i, j]] = a[[i, j]];
-        }
-        aug[[i, n]] = b[i];
-    }
-
-    // Forward elimination with partial pivoting
-    for col in 0..n {
-        // Find pivot
-        let mut max_val = aug[[col, col]].abs();
-        let mut max_row = col;
-        for row in (col + 1)..n {
-            let val = aug[[row, col]].abs();
-            if val > max_val {
-                max_val = val;
-                max_row = row;
-            }
-        }
-
-        if max_val < F::from_f64(1e-14).unwrap_or(F::epsilon()) {
-            // Add small regularization to diagonal instead of failing
-            aug[[col, col]] = aug[[col, col]] + F::from_f64(1e-10).unwrap_or(F::epsilon());
-        }
-
-        // Swap rows
-        if max_row != col {
-            for k in 0..=n {
-                let tmp = aug[[col, k]];
-                aug[[col, k]] = aug[[max_row, k]];
-                aug[[max_row, k]] = tmp;
-            }
-        }
-
-        let pivot = aug[[col, col]];
-        if pivot.abs() < F::from_f64(1e-30).unwrap_or(F::epsilon()) {
-            return Err(InterpolateError::LinalgError(
-                "Singular or near-singular RBF matrix".to_string(),
-            ));
-        }
-
-        // Eliminate below
-        for row in (col + 1)..n {
-            let factor = aug[[row, col]] / pivot;
-            for k in col..=n {
-                aug[[row, k]] = aug[[row, k]] - factor * aug[[col, k]];
-            }
-        }
-    }
-
-    // Back substitution
-    let mut x = Array1::<F>::zeros(n);
-    for i in (0..n).rev() {
-        let mut sum = aug[[i, n]];
-        for j in (i + 1)..n {
-            sum = sum - aug[[i, j]] * x[j];
-        }
-        let diag = aug[[i, i]];
-        if diag.abs() < F::from_f64(1e-30).unwrap_or(F::epsilon()) {
-            return Err(InterpolateError::LinalgError(
-                "Zero pivot in back substitution".to_string(),
-            ));
-        }
-        x[i] = sum / diag;
-    }
-
-    Ok(x)
 }
 
 // ---------------------------------------------------------------------------
@@ -851,5 +723,37 @@ mod tests {
             let v = rbf.evaluate(&pt).expect("eval");
             assert_abs_diff_eq!(v, values[i], epsilon = 1e-2);
         }
+    }
+
+    #[test]
+    fn test_duplicate_points_are_an_error_not_a_pivot_nudge() {
+        // two identical sites: the old solver added 1e-10 to the pivot and returned weights
+        let points = Array2::from_shape_vec((4, 1), vec![0.0, 1.0, 1.0, 2.0]).expect("shape");
+        let values = array![0.0, 1.0, 1.0, 4.0];
+        for kernel in [
+            RbfKernel::Gaussian,
+            RbfKernel::InverseMultiquadric,
+            RbfKernel::Multiquadric,
+            RbfKernel::ThinPlateSpline,
+        ] {
+            let err = ScatteredRbf::new(&points, &values, kernel, Some(1.0))
+                .err()
+                .map(|e| format!("{e}"))
+                .unwrap_or_default();
+            assert!(err.contains("singular"), "{kernel:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_small_coordinates_work_for_polynomial_augmented_kernels() {
+        // thin plate spline at 1e-9 scale: only the units change
+        let scale = 1e-9;
+        let (points, values) = make_2d_test_points();
+        let tiny = points.mapv(|v| v * scale);
+        let a = ScatteredRbf::new(&points, &values, RbfKernel::ThinPlateSpline, None).expect("a");
+        let b = ScatteredRbf::new(&tiny, &values, RbfKernel::ThinPlateSpline, None).expect("b");
+        let ya = a.evaluate(&[0.3, 0.6]).expect("eval");
+        let yb = b.evaluate(&[0.3 * scale, 0.6 * scale]).expect("eval");
+        assert!((ya - yb).abs() < 1e-9, "{ya} vs {yb}");
     }
 }

@@ -8,6 +8,8 @@ use super::types::*;
 use crate::error::{SignalError, SignalResult};
 use scirs2_core::ndarray::ArrayStatCompat;
 use scirs2_core::ndarray::{Array1, Array2};
+use scirs2_core::numeric::erf::norm_sf;
+use scirs2_core::numeric::gammainc::chi2_sf;
 use scirs2_core::numeric::Complex64;
 use scirs2_linalg::eig as linalg_eig;
 
@@ -99,17 +101,19 @@ pub fn ljung_box_test(residuals: &Array1<f64>, h: usize) -> f64 {
         return 1.0; // No variance means perfect autocorrelation structure
     }
 
+    // Sample autocorrelations r_k = c_k / c_0 with the lag-k autocovariance
+    // c_k = (1 / n) sum (x_t - m)(x_{t+k} - m): the divisor is the sample size
+    // for every lag, as the statistic below assumes.
     let mut autocorrelations = Vec::with_capacity(h);
 
     for lag in 1..=h {
         let mut numerator = 0.0;
-        let count = n - lag;
 
-        for i in 0..count {
+        for i in 0..(n - lag) {
             numerator += (residuals[i] - mean) * (residuals[i + lag] - mean);
         }
 
-        let autocorr = numerator / (count as f64 * variance);
+        let autocorr = numerator / (n as f64 * variance);
         autocorrelations.push(autocorr);
     }
 
@@ -173,7 +177,7 @@ pub fn cross_correlation_test(residuals: &Array1<f64>, input: &Array1<f64>, max_
     let test_statistic = max_cross_corr * (n as f64).sqrt();
 
     // Two-sided test
-    2.0 * (1.0 - standard_normal_cdf(test_statistic))
+    2.0 * norm_sf(test_statistic)
 }
 
 /// Comprehensive residual analysis
@@ -228,15 +232,17 @@ fn compute_autocorrelation(data: &Array1<f64>, max_lag: usize) -> Array1<f64> {
         return autocorr;
     }
 
+    // r_k = c_k / c_0 with c_k = (1 / n) sum (x_t - m)(x_{t+k} - m): the sample
+    // size divides every lag (the estimator the Ljung-Box statistic is built on,
+    // and the one that keeps the sequence positive semi-definite).
     for lag in 0..=max_lag.min(n - 1) {
         let mut sum = 0.0;
-        let count = n - lag;
 
-        for i in 0..count {
+        for i in 0..(n - lag) {
             sum += (data[i] - mean) * (data[i + lag] - mean);
         }
 
-        autocorr[lag] = sum / (count as f64 * variance);
+        autocorr[lag] = sum / (n as f64 * variance);
     }
 
     autocorr
@@ -324,54 +330,15 @@ pub fn compute_stability_margin(model: &SystemModel) -> SignalResult<f64> {
     }
 }
 
-/// Chi-square p-value approximation
+/// Exact chi-square upper-tail p-value `P(X > x)` for `df` degrees of freedom.
+///
+/// Uses the regularized upper incomplete gamma function. `x < 0` gives 1; a
+/// degenerate `df == 0` (nothing to test) also gives 1.
 fn chi_square_pvalue(x: f64, df: usize) -> f64 {
-    if x < 0.0 {
+    if x < 0.0 || df == 0 {
         return 1.0;
     }
-
-    // Simple approximations for common degrees of freedom
-    match df {
-        1 => {
-            // Chi-square with 1 DOF is square of standard normal
-            2.0 * (1.0 - standard_normal_cdf(x.sqrt()))
-        }
-        2 => {
-            // Chi-square with 2 DOF has simple exponential form
-            (-x / 2.0).exp()
-        }
-        _ => {
-            // Normal approximation for larger DOF
-            let mean = df as f64;
-            let variance = 2.0 * df as f64;
-            let z = (x - mean) / variance.sqrt();
-            1.0 - standard_normal_cdf(z)
-        }
-    }
-}
-
-/// Standard normal cumulative distribution function approximation
-fn standard_normal_cdf(x: f64) -> f64 {
-    0.5 * (1.0 + erf(x / std::f64::consts::SQRT_2))
-}
-
-/// Error function approximation using Abramowitz and Stegun formula
-fn erf(x: f64) -> f64 {
-    // Constants for the approximation
-    let a1 = 0.254829592;
-    let a2 = -0.284496736;
-    let a3 = 1.421413741;
-    let a4 = -1.453152027;
-    let a5 = 1.061405429;
-    let p = 0.3275911;
-
-    let sign = x.signum();
-    let x = x.abs();
-
-    let t = 1.0 / (1.0 + p * x);
-    let y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * (-x * x).exp();
-
-    sign * y
+    chi2_sf(x, df as f64)
 }
 
 /// Compute polynomial roots using companion matrix method
@@ -483,6 +450,144 @@ pub fn compute_information_criteria(
 mod tests {
     use super::*;
     use crate::lti::StateSpace;
+
+    /// Chi-square(1) upper tail: `P(X > 64) = 2 * (1 - Phi(8))`.
+    ///
+    /// Reference (mpmath 1.3.0): `2 * mpmath.ncdf(-8)` = 1.2441921148543568e-15.
+    /// The old `1 - (A&S 7.1.26 based Phi)` form returned a value off by orders of
+    /// magnitude (or exactly 0) here.
+    #[test]
+    fn chi_square_pvalue_one_dof_far_tail_matches_mpmath() {
+        let got = chi_square_pvalue(64.0, 1);
+        let want = 1.244_192_114_854_356_8e-15_f64;
+        assert!(
+            ((got - want) / want).abs() < 1e-12,
+            "got {got:e}, want {want:e}"
+        );
+    }
+
+    // ---- Exact chi-square p-value reference tests ------------------------
+    //
+    // References generated with Python (mpmath 1.3.0, NumPy 2.4.2):
+    //   from mpmath import mp, mpf, gammainc; mp.dps = 40
+    //   sf = lambda x, df: gammainc(mpf(df)/2, mpf(x)/2, mp.inf, regularized=True)  # == chi2.sf
+    //   series(n, mult) = [((i*7919 + i*i*104729*mult) % 10007)/10007.0 - 0.5 for i in range(n)]
+    //   JB: m2, m3, m4 central moments (divisor n), sk = m3/m2^1.5, ku = m4/m2^2 - 3,
+    //       stat = n/6*(sk^2 + ku^2/4), p = sf(stat, 2)
+    //   LB (as implemented): rho_k = sum_{i<n-k}(r_i-m)(r_{i+k}-m) / ((n-k)*var0),
+    //       stat = n(n+2) * sum_k rho_k^2/(n-k), p = sf(stat, h)
+
+    fn assert_rel_close(actual: f64, expected: f64, tol: f64, what: &str) {
+        let rel = ((actual - expected) / expected).abs();
+        assert!(
+            rel <= tol,
+            "{what}: actual {actual:e}, expected {expected:e}, rel err {rel:e}"
+        );
+    }
+
+    fn reference_series(n: usize, mult: u64) -> Array1<f64> {
+        Array1::from_iter(
+            (0..n as u64)
+                .map(|i| ((i * 7919 + i * i * 104_729 * mult) % 10_007) as f64 / 10_007.0 - 0.5),
+        )
+    }
+
+    #[test]
+    fn chi_square_pvalue_matches_mpmath_for_many_dof() {
+        // (x, df, expected = chi2.sf(x, df))
+        let cases: [(f64, usize, f64); 18] = [
+            (0.5, 1, 0.47950012218695346232),
+            (64.0, 1, 1.2441921148543568247e-15),
+            (1.0, 1, 0.31731050786291410283),
+            (0.0, 1, 1.0),
+            (3.0, 2, 0.22313016014842982893),
+            (20.0, 2, 0.000045399929762484851536),
+            (200.0, 2, 3.720075976020835963e-44),
+            (5.0, 5, 0.41588018699550792028),
+            (30.0, 5, 0.000014748581038443052281),
+            (100.0, 5, 5.2851483609432400564e-20),
+            (20.0, 20, 0.45792971447185220831),
+            (60.0, 20, 7.1217508628155770916e-6),
+            (150.0, 20, 6.2856816739333810015e-22),
+            (300.0, 300, 0.48914177025064031513),
+            (480.0, 300, 1.7939932064258480416e-10),
+            (250.0, 300, 0.98380295020764499878),
+            (900.0, 300, 3.0852110460656567693e-61),
+            (0.5, 20, 0.99999999999979057515),
+        ];
+        for (x, df, expected) in cases {
+            let got = chi_square_pvalue(x, df);
+            assert_rel_close(
+                got,
+                expected,
+                1e-12,
+                &format!("chi_square_pvalue({x}, {df})"),
+            );
+        }
+        // Conventions: negative statistic and zero dof give 1.
+        assert_eq!(chi_square_pvalue(-1.0, 5), 1.0);
+        assert_eq!(chi_square_pvalue(3.0, 0), 1.0);
+    }
+
+    #[test]
+    fn jarque_bera_test_pvalue_matches_mpmath() {
+        // (mult, n, expected statistic, expected p)
+        let cases: [(u64, usize, f64, f64); 2] = [
+            (1, 200, 14.332637773468742, 0.00077215991413059019826),
+            (3, 200, 12.582595389123677, 0.0018523545960018674051),
+        ];
+        for (mult, n, _stat, expected) in cases {
+            let p = jarque_bera_test(&reference_series(n, mult));
+            assert_rel_close(
+                p,
+                expected,
+                1e-12,
+                &format!("jarque_bera mult={mult} n={n}"),
+            );
+        }
+    }
+
+    #[test]
+    fn ljung_box_test_pvalue_matches_mpmath() {
+        // Textbook Ljung-Box statistic of `reference_series(n, mult)`, evaluated in
+        // mpmath at 40 digits and cross-checked with NumPy (`np.correlate`):
+        //   rho_k = sum_{t=k}^{n-1} (x_t - m)(x_{t-k} - m) / sum_t (x_t - m)^2
+        //   Q = n (n + 2) sum_{k=1}^{h} rho_k^2 / (n - k),  p = chi2.sf(Q, h)
+        // (mult, n, h, Q, p)
+        let cases: [(u64, usize, usize, f64, f64); 4] = [
+            (1, 100, 5, 4.4622481824536845, 0.48495033629626735),
+            (3, 150, 20, 16.509385635318507, 0.68456270815747871),
+            (1, 1200, 300, 383.70947829122492, 0.00076312072297986422),
+            (3, 60, 3, 4.2060920250117065, 0.2400526653544325),
+        ];
+        for (mult, n, h, _stat, expected) in cases {
+            let p = ljung_box_test(&reference_series(n, mult), h);
+            // d ln p / d ln Q is about 60 in the n = 1200 row, so rounding in Q
+            // (1e-14) shows up as 1e-12 in p.
+            assert_rel_close(
+                p,
+                expected,
+                1e-11,
+                &format!("ljung_box mult={mult} n={n} h={h}"),
+            );
+        }
+    }
+
+    #[test]
+    fn autocorrelation_uses_the_sample_size_as_divisor() {
+        // acf[k] = sum_{t=k}^{n-1} (x_t - m)(x_{t-k} - m) / sum_t (x_t - m)^2 of
+        // `reference_series(100, 1)` (mpmath, 40 digits).
+        let acf = compute_autocorrelation(&reference_series(100, 1), 3);
+        let want = [
+            1.0,
+            -0.029739466499584857,
+            -0.12840134092382426,
+            -0.041191039756579488,
+        ];
+        for (k, &w) in want.iter().enumerate() {
+            assert_rel_close(acf[k], w, 1e-12, &format!("acf[{k}]"));
+        }
+    }
 
     #[test]
     fn test_jarque_bera_normal_data() {

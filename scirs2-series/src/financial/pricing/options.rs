@@ -98,15 +98,15 @@ pub fn black_scholes<F: Float + Clone>(
     let norm_cdf_d1 = normal_cdf(d1);
     let norm_cdf_d2 = normal_cdf(d2);
 
+    let discounted_strike = strike_price * (-risk_free_rate * time_to_expiry).exp();
     if is_call {
         // Call option price: C = S₀ × N(d₁) - K × e^(-rT) × N(d₂)
-        Ok(spot_price * norm_cdf_d1
-            - strike_price * (-risk_free_rate * time_to_expiry).exp() * norm_cdf_d2)
+        Ok(spot_price * norm_cdf_d1 - discounted_strike * norm_cdf_d2)
     } else {
-        // Put option price using put-call parity: P = C - S₀ + K × e^(-rT)
-        let call_price = spot_price * norm_cdf_d1
-            - strike_price * (-risk_free_rate * time_to_expiry).exp() * norm_cdf_d2;
-        Ok(call_price - spot_price + strike_price * (-risk_free_rate * time_to_expiry).exp())
+        // Put option price in its own closed form: P = K × e^(-rT) × N(-d₂) - S₀ × N(-d₁).
+        // (Deriving it from put-call parity, `C - S₀ + K e^(-rT)`, cancels catastrophically
+        // for a deep out-of-the-money put.)
+        Ok(discounted_strike * normal_cdf(-d2) - spot_price * normal_cdf(-d1))
     }
 }
 
@@ -449,5 +449,89 @@ mod tests {
         let greeks =
             black_scholes_greeks(50.0, 100.0, 1.0, 0.05, 0.2, true).expect("Operation failed");
         assert!(greeks.delta < 0.2);
+    }
+
+    // Reference values (mpmath 1.3.0, 50 digits; closed-form Black-Scholes):
+    //   python3 -c "
+    //   from mpmath import mp, mpf, ncdf, npdf, exp, log, sqrt
+    //   mp.dps = 50
+    //   def bs(S, K, T, r, s):
+    //       S, K, T, r, s = map(mpf, (S, K, T, r, s))
+    //       d1 = (log(S/K) + (r + s*s/2)*T) / (s*sqrt(T)); d2 = d1 - s*sqrt(T)
+    //       return (S*ncdf(d1) - K*exp(-r*T)*ncdf(d2), K*exp(-r*T)*ncdf(-d2) - S*ncdf(-d1))
+    //   for a in [(100,100,1,.05,.2), (200,100,1,.05,.2), (50,100,1,.05,.2)]:
+    //       print(a, *[mp.nstr(v, 20) for v in bs(*a)])"
+    //   (100,100,1,.05,.2) 10.450583572185567346 5.5735260222569679911   (SciPy-equal)
+    //   (200,100,1,.05,.2) 104.87772423432371257 0.00066668439511321172692  (deep ITM call / OTM put)
+    //   (50,100,1,.05,.2)  0.0023994175533097203763 45.125341867624710365   (deep OTM call / ITM put)
+    fn assert_rel(got: f64, want: f64, what: &str) {
+        assert!(
+            ((got - want) / want).abs() < 1e-12,
+            "{what}: got {got:e}, want {want:e}"
+        );
+    }
+
+    #[test]
+    fn black_scholes_atm_matches_scipy_to_1e_12() {
+        let call = black_scholes(100.0_f64, 100.0, 1.0, 0.05, 0.2, true).expect("call");
+        let put = black_scholes(100.0_f64, 100.0, 1.0, 0.05, 0.2, false).expect("put");
+        assert_rel(call, 10.450583572185567, "ATM call");
+        assert_rel(put, 5.573526022256968, "ATM put");
+        // Values given by the independent review (SciPy-based) agree to the same tolerance.
+        assert_rel(call, 10.450583572185565, "ATM call (SciPy)");
+        assert_rel(put, 5.573526022256971, "ATM put (SciPy)");
+    }
+
+    #[test]
+    fn black_scholes_deep_in_and_out_of_the_money() {
+        let call = black_scholes(200.0_f64, 100.0, 1.0, 0.05, 0.2, true).expect("call");
+        let put = black_scholes(200.0_f64, 100.0, 1.0, 0.05, 0.2, false).expect("put");
+        assert_rel(call, 104.87772423432371, "deep ITM call");
+        assert_rel(put, 0.000666684395113211727, "deep OTM put");
+        let call = black_scholes(50.0_f64, 100.0, 1.0, 0.05, 0.2, true).expect("call");
+        let put = black_scholes(50.0_f64, 100.0, 1.0, 0.05, 0.2, false).expect("put");
+        assert_rel(call, 0.0023994175533097204, "deep OTM call");
+        assert_rel(put, 45.12534186762471, "deep ITM put");
+    }
+
+    #[test]
+    fn black_scholes_put_call_parity_holds_to_1e_12() {
+        // C - P = S - K e^(-rT), identically in the closed form.
+        for (s, k, t, r, v) in [
+            (100.0_f64, 100.0, 1.0, 0.05, 0.2),
+            (200.0, 100.0, 1.0, 0.05, 0.2),
+            (50.0, 100.0, 1.0, 0.05, 0.2),
+            (80.0, 95.0, 0.25, 0.01, 0.45),
+        ] {
+            let c = black_scholes(s, k, t, r, v, true).expect("call");
+            let p = black_scholes(s, k, t, r, v, false).expect("put");
+            let rhs = s - k * (-r * t).exp();
+            assert!(
+                (c - p - rhs).abs() < 1e-12 * s,
+                "parity violated: C - P = {}, S - K e^-rT = {rhs}",
+                c - p
+            );
+        }
+    }
+
+    // Same snippet as above, Greeks in the closed form (mpmath 1.3.0), (100,100,1,.05,.2):
+    //   delta_c 0.63683065117561907331, delta_p -0.36316934882438092669,
+    //   gamma 0.018762017345846892841, vega 37.524034691693787765,
+    //   theta_c -6.4140275464381961317, theta_p -1.6578804239346258355,
+    //   rho_c 53.232481545376339985, rho_p -41.89046090469506066
+    #[test]
+    fn black_scholes_greeks_match_closed_form_to_1e_12() {
+        let c = black_scholes_greeks(100.0_f64, 100.0, 1.0, 0.05, 0.2, true).expect("call");
+        let p = black_scholes_greeks(100.0_f64, 100.0, 1.0, 0.05, 0.2, false).expect("put");
+        assert_rel(c.delta, 0.6368306511756191, "call delta");
+        assert_rel(p.delta, -0.3631693488243809, "put delta");
+        assert_rel(c.gamma, 0.018762017345846893, "call gamma");
+        assert_rel(p.gamma, 0.018762017345846893, "put gamma");
+        assert_rel(c.vega, 37.52403469169379, "call vega");
+        assert_rel(p.vega, 37.52403469169379, "put vega");
+        assert_rel(c.theta, -6.414027546438196, "call theta");
+        assert_rel(p.theta, -1.6578804239346258, "put theta");
+        assert_rel(c.rho, 53.23248154537634, "call rho");
+        assert_rel(p.rho, -41.89046090469506, "put rho");
     }
 }

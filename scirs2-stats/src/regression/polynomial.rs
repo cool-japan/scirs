@@ -127,11 +127,7 @@ where
     let residual_std_error = scirs2_core::numeric::Float::sqrt(mse);
 
     // Calculate standard errors for coefficients
-    let std_errors =
-        match calculate_std_errors(&vandermonde.view(), &residuals.view(), df_residuals) {
-            Ok(se) => se,
-            Err(_) => Array1::<F>::zeros(p),
-        };
+    let std_errors = calculate_std_errors(&vandermonde.view(), &residuals.view(), df_residuals)?;
 
     // Calculate t-values
     let t_values = calculate_t_values(&coefficients, &std_errors);
@@ -145,7 +141,7 @@ where
     // matching the convention used by the sibling regression fits in
     // `robust.rs`/`stepwise.rs` rather than a bare +/- one-std-error band
     // (which corresponds to roughly a 68% interval, not a 95% CI).
-    let z = norm_ppf(F::from(0.975).expect("Operation failed"));
+    let z = two_sided_z("conf_level", F::from(0.95).expect("Operation failed"))?;
     let mut conf_intervals = Array2::<F>::zeros((p, 2));
     for i in 0..p {
         let margin = std_errors[i] * z;
@@ -358,30 +354,29 @@ mod f_p_value_and_p_values_fix_tests {
         let y = array![2.1, 3.9, 5.8, 8.2, 9.7, 12.3, 13.5, 16.4, 17.9, 20.5];
         let result = polyfit(&x.view(), &y.view(), 1).expect("polyfit should succeed");
 
-        // Reference values use the *same* Abramowitz-Stegun normal-quantile
-        // approximation this crate's `norm_ppf` implements
-        // (z = norm_ppf(0.975) ~= 1.9603949169253396, vs. the exact
-        // 1.959963984540054), applied to coefficients/std_errors computed
-        // independently via numpy: ci = coefficient +/- z * std_error.
+        // Reference values (mpmath 1.3.0, 50 digits): OLS coefficients and
+        // std errors sqrt(s^2 (X'X)^-1_ii), ci = coefficient +/- z * std_error
+        // with the exact z = isf((1 - 0.95) / 2) = 1.9599639845400538.  (They
+        // used to pin the Abramowitz-Stegun 26.2.23 value 1.9603949169253396.)
         assert_relative_eq!(
             result.conf_intervals[[0, 0]],
-            1.5126464415195235,
-            max_relative = 1e-6
+            1.5127295909015,
+            max_relative = 1e-12
         );
         assert_relative_eq!(
             result.conf_intervals[[0, 1]],
-            2.2691717402986518,
-            max_relative = 1e-6
+            2.269088590916682,
+            max_relative = 1e-12
         );
         assert_relative_eq!(
             result.conf_intervals[[1, 0]],
-            1.9600540048151793,
-            max_relative = 1e-6
+            1.960_069_580_121_457_2,
+            max_relative = 1e-12
         );
         assert_relative_eq!(
             result.conf_intervals[[1, 1]],
-            2.1017641770030058,
-            max_relative = 1e-6
+            2.101_748_601_696_724_6,
+            max_relative = 1e-12
         );
 
         // The bug under test: previously this was `coefficient +/-
@@ -390,8 +385,8 @@ mod f_p_value_and_p_values_fix_tests {
         let half_width_1 = result.conf_intervals[[1, 1]] - result.coefficients[1];
         assert_relative_eq!(
             half_width_1 / result.std_errors[1],
-            1.9603949169253396,
-            max_relative = 1e-6
+            1.959_963_984_540_053_8,
+            max_relative = 1e-12
         );
     }
 }

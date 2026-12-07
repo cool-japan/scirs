@@ -145,7 +145,7 @@ impl Kernel {
     /// CDF of the kernel: integral of K(t) dt from -inf to u.
     fn cdf_kernel(&self, u: f64) -> f64 {
         match self {
-            Kernel::Gaussian => 0.5 * (1.0 + erf_approx(u / std::f64::consts::SQRT_2)),
+            Kernel::Gaussian => scirs2_core::numeric::erf::norm_cdf(u),
             Kernel::Epanechnikov => {
                 if u < -1.0 {
                     0.0
@@ -879,20 +879,6 @@ impl KDE2D {
 }
 
 // ---------------------------------------------------------------------------
-// Helper: erf approximation (Abramowitz & Stegun 7.1.26)
-// ---------------------------------------------------------------------------
-
-fn erf_approx(x: f64) -> f64 {
-    let sign = if x >= 0.0 { 1.0 } else { -1.0 };
-    let x = x.abs();
-    let t = 1.0 / (1.0 + 0.3275911 * x);
-    let poly = t
-        * (0.254829592
-            + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
-    sign * (1.0 - poly * (-x * x).exp())
-}
-
-// ---------------------------------------------------------------------------
 // Helper: sample standard deviation
 // ---------------------------------------------------------------------------
 
@@ -1578,9 +1564,13 @@ mod tests {
     }
 
     #[test]
-    fn test_erf_approx_values() {
-        assert!((erf_approx(0.0)).abs() < 1e-7);
-        assert!((erf_approx(1.0) - 0.84270079).abs() < 1e-5);
-        assert!((erf_approx(-1.0) + 0.84270079).abs() < 1e-5);
+    fn test_gaussian_cdf_kernel_values() {
+        // mpmath 1.3.0: ncdf(0), ncdf(1), ncdf(-1), ncdf(-10)
+        let k = Kernel::Gaussian;
+        assert_eq!(k.cdf_kernel(0.0), 0.5);
+        assert!((k.cdf_kernel(1.0) - 0.841_344_746_068_542_9).abs() < 1e-15);
+        assert!((k.cdf_kernel(-1.0) - 0.158_655_253_931_457_05).abs() < 1e-15);
+        let tail = 7.619_853_024_160_526e-24;
+        assert!(((k.cdf_kernel(-10.0) - tail) / tail).abs() < 1e-13);
     }
 }

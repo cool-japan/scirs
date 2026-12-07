@@ -26,7 +26,7 @@ use reduction::{
     min_axis_cpu, scale_cpu, sum_all_cpu, sum_axis_cpu,
 };
 use traits::reinterpret_vec;
-use traits::{dispatch_numeric, erf_f64, FloatOps, NumericOps};
+use traits::{dispatch_numeric, FloatOps, NumericOps};
 
 // =============================================================================
 // Public API (GpuContext methods)
@@ -1260,8 +1260,9 @@ mod tests {
         // GELU(1.0) ~= 0.8413
         let data: Vec<f32> = vec![1.0];
         let result = gelu_cpu(&data);
-        let expected = 1.0 * 0.5 * (1.0 + erf_f64(1.0 / std::f64::consts::SQRT_2));
-        assert!((result[0] as f64 - expected).abs() < 1e-4);
+        // mpmath: 1 * Phi(1) = 0.84134474606854294859
+        let expected = 0.841_344_746_068_542_95_f32;
+        assert!((result[0] / expected - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1269,8 +1270,9 @@ mod tests {
         // GELU(-1.0) ~= -0.1587
         let data: Vec<f32> = vec![-1.0];
         let result = gelu_cpu(&data);
-        let expected = -0.5 * (1.0 + erf_f64(-1.0 / std::f64::consts::SQRT_2));
-        assert!((result[0] as f64 - expected).abs() < 1e-4);
+        // mpmath: -1 * Phi(-1) = -0.15865525393145705141
+        let expected = -0.158_655_253_931_457_05_f32;
+        assert!((result[0] / expected - 1.0).abs() < 1e-6);
     }
 
     // ---- Reduction tests ----
@@ -1422,31 +1424,47 @@ mod tests {
         assert_eq!(result, vec![-1.0, 2.0, -3.0]);
     }
 
-    // ---- erf tests ----
+    // ---- GELU accuracy (accurate standard-normal CDF / PDF) ----
 
     #[test]
-    fn test_erf_at_zero() {
-        assert!((erf_f64(0.0)).abs() < 1e-10);
+    fn test_gelu_cpu_f64_reference() {
+        // mpmath (40 digits): x * Phi(x)
+        let cases = [
+            (1.0_f64, 0.841_344_746_068_542_95_f64),
+            (-1.0, -0.158_655_253_931_457_05),
+            (-3.0, -0.004_049_694_094_890_283_6),
+            (-10.0, -7.619_853_024_160_526e-23),
+        ];
+        let xs: Vec<f64> = cases.iter().map(|c| c.0).collect();
+        let result = gelu_cpu(&xs);
+        for (r, (x, want)) in result.iter().zip(cases.iter()) {
+            assert!(
+                (r / want - 1.0).abs() < 1e-15,
+                "gelu({x}) = {r:e}, want {want:e}"
+            );
+        }
+        let zero = gelu_cpu(&[-0.0_f64]);
+        assert!(zero[0] == 0.0 && zero[0].is_sign_negative());
     }
 
     #[test]
-    fn test_erf_at_one() {
-        // erf(1) ~= 0.8427
-        let result = erf_f64(1.0);
-        assert!((result - 0.8427).abs() < 0.001);
-    }
-
-    #[test]
-    fn test_erf_symmetry() {
-        let x = 0.5;
-        assert!((erf_f64(x) + erf_f64(-x)).abs() < 1e-10);
-    }
-
-    #[test]
-    fn test_erf_large_value() {
-        // erf(3) ~= 0.9999779
-        let result = erf_f64(3.0);
-        assert!((result - 1.0).abs() < 0.001);
+    fn test_gelu_backward_cpu_f64_reference() {
+        // mpmath: Phi(x) + x * phi(x)
+        let cases = [
+            (0.0_f64, 0.5_f64),
+            (1.0, 1.083_315_470_587_686_3),
+            (-1.0, -0.083_315_470_587_686_3),
+            (-10.0, -7.618_400_096_464_814e-22),
+        ];
+        let xs: Vec<f64> = cases.iter().map(|c| c.0).collect();
+        let ones = vec![1.0_f64; xs.len()];
+        let result = gelu_backward_cpu(&ones, &xs);
+        for (r, (x, want)) in result.iter().zip(cases.iter()) {
+            assert!(
+                (r / want - 1.0).abs() < 1e-15,
+                "gelu'({x}) = {r:e}, want {want:e}"
+            );
+        }
     }
 
     // ---- Integration tests with GpuContext ----

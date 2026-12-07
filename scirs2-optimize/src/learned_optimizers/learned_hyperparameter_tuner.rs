@@ -909,17 +909,14 @@ impl LearnedHyperparameterTuner {
         Ok(acquisition_value)
     }
 
-    /// Normal CDF approximation
+    /// Standard normal CDF (accurate in both tails).
     fn normal_cdf(&self, x: f64) -> f64 {
-        // Approximation of error function for Gaussian CDF
-        // Using tanh approximation: erf(x) ≈ tanh(√(π/2) * x)
-        let sqrt_pi_over_2 = (std::f64::consts::PI / 2.0).sqrt();
-        0.5 * (1.0 + (sqrt_pi_over_2 * x / 2.0_f64.sqrt()).tanh())
+        scirs2_core::numeric::erf::norm_cdf(x)
     }
 
-    /// Normal PDF
+    /// Standard normal PDF.
     fn normal_pdf(&self, x: f64) -> f64 {
-        (1.0 / (2.0 * std::f64::consts::PI).sqrt()) * (-0.5 * x * x).exp()
+        scirs2_core::numeric::erf::norm_pdf(x)
     }
 
     /// Get best performance from database

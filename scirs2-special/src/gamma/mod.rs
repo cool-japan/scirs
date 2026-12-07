@@ -55,21 +55,31 @@
 //!
 //! ### Computational Methods
 //!
-//! This implementation uses several numerical methods depending on the input:
+//! Every real function of this module (Γ, ln|Γ|, 1/Γ, sign Γ, ψ, B, ln B and
+//! the enhanced/safe variants) evaluates through the double-precision kernels
+//! of the private `real_kernels` module — one algorithm per function — and
+//! rounds the result to the caller's float type:
 //!
-//! 1. **Direct computation** for small positive integers
-//! 2. **Series expansion** for values near zero: Γ(z) ≈ 1/z - γ + O(z)
-//! 3. **Reflection formula** for negative values
-//! 4. **Lanczos approximation** for general complex values
-//! 5. **Stirling's approximation** for large values to prevent overflow
+//! 1. **Γ(x)**: Lanczos approximation (g ≈ 6.0247, 13 terms) with compensated
+//!    shift, overflow-safe power and exactly reduced reflection
+//! 2. **ln|Γ(x)|**: minimax pieces around the zeros at 1 and 2, Stirling's
+//!    series for large x, exactly reduced reflection
+//! 3. **ψ(x)**: Taylor series about the positive root, recurrence, asymptotic
+//!    series, exactly reduced cotangent reflection
+//! 4. **B(a, b)**: Γ quotients for small arguments, otherwise Stirling's form
+//!    with the exponent assembled in double-double arithmetic; negative
+//!    non-integer arguments by reflection onto positive arguments, SciPy's
+//!    conventions at the poles
+//!
+//! The accuracy is verified against mpmath in `tests/gamma_reference.rs`.
 
-pub mod approximations;
 pub mod beta;
 pub mod complex;
 pub mod constants;
 pub mod core;
 pub mod digamma;
 pub mod enhanced;
+pub(crate) mod real_kernels;
 pub mod utils;
 
 // Re-export all public functions for backward compatibility

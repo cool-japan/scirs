@@ -6,18 +6,44 @@
 //! measure.
 //!
 //! TPS are particularly useful for 2D and 3D interpolation and warping problems.
+//!
+//! # The system that is solved
+//!
+//! With the kernel `phi(r) = r² ln r` (the thin-plate spline kernel of SciPy's
+//! `RBFInterpolator`, `kernel="thin_plate_spline"`) and an affine polynomial term the weights
+//! `c` and polynomial coefficients `d` solve
+//!
+//! ```text
+//! [ K + s I   P ] [ c ]   [ y ]        K_ij = phi(|x_i - x_j|),  P = [1, x_1, ..., x_d]
+//! [   Pᵀ      0 ] [ d ] = [ 0 ]
+//! ```
+//!
+//! where `s` is the `smoothing` argument; it has the same meaning as SciPy's `smoothing`
+//! parameter.  For `s = 0` the spline interpolates the data.  In two dimensions `r² ln r / (8π)`
+//! is the Green function of the biharmonic operator, hence the spline minimizes
+//! `Σ (f(x_i) - y_i)² + λ ∫∫ (f_xx² + 2 f_xy² + f_yy²) dx dy` with `λ = s / (8π)`.  In other
+//! dimensions the same linear system is solved (an RBF interpolant with the `r² ln r` kernel
+//! and an affine term), but it does not minimize that functional.
+//!
+//! The system is solved directly (LU with partial pivoting, the saddle-point matrix is
+//! indefinite).  A numerically singular system (duplicate points, fewer points than
+//! polynomial terms, all points on a line in 2-D, ...) is an error; nothing is regularized
+//! silently.
 
 use crate::error::{InterpolateError, InterpolateResult};
-use scirs2_core::ndarray::{s, Array1, Array2, ArrayView1, ArrayView2};
+use crate::numerical_stability_modules::dense::AugmentedSystem;
+use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use scirs2_core::numeric::{Float, FromPrimitive};
-use std::fmt::Debug;
+use std::fmt::{Debug, Display};
+use std::ops::{AddAssign, SubAssign};
 
 /// Thin-plate spline interpolator for scattered data
 ///
-/// The thin-plate spline minimizes the energy function:
-/// E(f) = ∑(f(x_i) - y_i)² + λ * ∫∫ [(∂²f/∂x²)² + 2(∂²f/∂x∂y)² + (∂²f/∂y²)²] dx dy
-///
-/// where the first term ensures the interpolation accuracy and the second term
+/// The thin-plate spline with smoothing `s` solves the system described in the module
+/// documentation (kernel `r² ln r`, affine polynomial term, `s` added to the diagonal of the
+/// kernel matrix).  In two dimensions it minimizes the energy
+/// `E(f) = ∑(f(x_i) - y_i)² + λ * ∫∫ [(∂²f/∂x²)² + 2(∂²f/∂x∂y)² + (∂²f/∂y²)²] dx dy`
+/// with `λ = s / (8π)`: the first term ensures the interpolation accuracy and the second term
 /// controls the smoothness of the interpolation.
 #[derive(Debug, Clone)]
 pub struct ThinPlateSpline<T>
@@ -26,6 +52,8 @@ where
 {
     /// Centers (data points) for the basis functions
     centers: Array2<T>,
+    /// The data values the spline was fitted to (kept to refit with another smoothing)
+    values: Array1<T>,
     /// Coefficients for the RBF terms
     coeffs: Array1<T>,
     /// Coefficients for the polynomial terms (a + b*x + c*y + ...)
@@ -48,7 +76,7 @@ where
 
 impl<T> ThinPlateSpline<T>
 where
-    T: Float + FromPrimitive + Debug,
+    T: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign,
 {
     /// Create a new thin-plate spline
     ///
@@ -56,16 +84,22 @@ where
     ///
     /// * `x` - Input coordinates of shape (n_points, n_dims)
     /// * `y` - Target values of shape (n_points,)
-    /// * `smoothing` - Smoothing parameter (regularization)
+    /// * `smoothing` - Smoothing parameter `s >= 0` added to the diagonal of the kernel matrix
+    ///   (same meaning as SciPy's `smoothing`; 0 interpolates)
     ///
     /// # Returns
     ///
     /// A new `ThinPlateSpline` interpolator
     ///
+    /// # Errors
+    ///
+    /// Invalid input (mismatched lengths, negative smoothing, fewer than `n_dims + 1` points,
+    /// non-finite data) and numerically singular systems (duplicate points, all points on
+    /// one line in 2-D, ...) are reported as errors.
+    ///
     /// # Examples
     ///
     /// ```
-    /// # #[cfg(feature = "linalg")]
     /// # {
     /// use scirs2_core::ndarray::{array, Array2};
     /// use scirs2_interpolate::advanced::thinplate::ThinPlateSpline;
@@ -87,9 +121,14 @@ where
     /// // Interpolate at a new point
     /// let new_point = Array2::from_shape_vec((1, 2), vec![0.5, 0.5]).expect("Operation failed");
     /// let result = tps.evaluate(&new_point.view()).expect("Operation failed");
-    /// // The thin-plate spline interpolation may not match exactly due to numerical issues
-    /// // For this example, we check that the result is reasonable (between 0 and 2)
+    /// // The spline interpolates the data exactly (smoothing = 0) and the affine part
+    /// // reproduces linear data; here f = x^2 + y^2 at the centre is 0.5, and the spline
+    /// // value is reasonable (between 0 and 2)
     /// assert!(result[0] > 0.0 && result[0] < 2.0, "Result should be reasonable");
+    /// let at_data = tps.evaluate(&points.view()).expect("Operation failed");
+    /// for i in 0..4 {
+    ///     assert!((at_data[i] - values[i]).abs() < 1e-12);
+    /// }
     /// # }
     /// ```
     pub fn new(x: &ArrayView2<T>, y: &ArrayView1<T>, smoothing: T) -> InterpolateResult<Self> {
@@ -119,110 +158,59 @@ where
             )));
         }
 
-        // We need to solve a linear system to get the coefficients
-        // The system includes both RBF terms and polynomial terms for the
-        // TPS (affine transformation)
-
-        // For 2D, the polynomial terms are 1, x, y
-        // For 3D, they are 1, x, y, z
-        // In general, 1 + n_dims terms
+        if x.iter().chain(y.iter()).any(|v| !v.is_finite()) {
+            return Err(InterpolateError::invalid_input(
+                "thin-plate spline: points and values must be finite".to_string(),
+            ));
+        }
+        if !smoothing.is_finite() {
+            return Err(InterpolateError::invalid_input(
+                "smoothing parameter must be finite".to_string(),
+            ));
+        }
 
         let poly_terms = 1 + n_dims;
 
-        // Compute the full system matrix
-        // [K P; P^T 0]
-        // where K is the kernel matrix, and P contains the polynomial terms
-
-        // First, compute the kernel matrix K (n_points x n_points)
-        let mut k = Array2::zeros((n_points, n_points));
-
+        // Kernel matrix K + s I (n_points x n_points)
+        let mut k = Array2::<T>::zeros((n_points, n_points));
         for i in 0..n_points {
             for j in 0..n_points {
                 if i == j {
-                    k[(i, j)] = smoothing; // Add regularization on the diagonal
+                    k[(i, j)] = smoothing; // phi(0) = 0, plus the smoothing
                 } else {
-                    // Compute squared distance
                     let mut dist_sq = T::zero();
                     for d in 0..n_dims {
                         let diff = x[(i, d)] - x[(j, d)];
-                        dist_sq = dist_sq + diff * diff;
+                        dist_sq += diff * diff;
                     }
-
-                    // Apply the thin-plate kernel
                     k[(i, j)] = tps_kernel(dist_sq.sqrt());
                 }
             }
         }
 
-        // Second, create the polynomial matrix P (n_points x poly_terms)
-        let mut p = Array2::zeros((n_points, poly_terms));
-
+        // Polynomial matrix P = [1, x_1, ..., x_d]
+        let mut p = Array2::<T>::zeros((n_points, poly_terms));
         for i in 0..n_points {
-            // First term is always 1
             p[(i, 0)] = T::one();
-
-            // Remaining terms are the coordinates
             for d in 0..n_dims {
                 p[(i, d + 1)] = x[(i, d)];
             }
         }
 
-        // Construct the full system matrix
-        // [K P; P^T 0]
-        let mut a = Array2::zeros((n_points + poly_terms, n_points + poly_terms));
-
-        // Fill in K (top-left)
-        for i in 0..n_points {
-            for j in 0..n_points {
-                a[(i, j)] = k[(i, j)];
-            }
-        }
-
-        // Fill in P (top-right) and P^T (bottom-left)
-        for i in 0..n_points {
-            for j in 0..poly_terms {
-                a[(i, n_points + j)] = p[(i, j)];
-                a[(n_points + j, i)] = p[(i, j)];
-            }
-        }
-
-        // The bottom-right is already zeros
-
-        // Construct the right-hand side
-        // [y; 0]
-        let mut b = Array1::zeros(n_points + poly_terms);
-        for i in 0..n_points {
-            b[i] = y[i];
-        }
-
-        // Solve the system using scirs2-linalg
-        let coeffs_full = {
-            use scirs2_linalg::solve;
-            let a_f64 = a.mapv(|x| x.to_f64().expect("Operation failed"));
-            let b_f64 = b.mapv(|x| x.to_f64().expect("Operation failed"));
-            match solve(&a_f64.view(), &b_f64.view(), None) {
-                Ok(solution) => solution.mapv(|x| T::from_f64(x).expect("Operation failed")),
-                Err(_) => {
-                    // If the system is singular or near-singular, try SVD-based solution
-                    use scirs2_linalg::lstsq;
-                    match lstsq(&a_f64.view(), &b_f64.view(), None) {
-                        Ok(result) => result.x.mapv(|x| T::from_f64(x).expect("Operation failed")),
-                        Err(_) => {
-                            return Err(InterpolateError::LinalgError(
-                                "failed to solve linear system".to_string(),
-                            ));
-                        }
-                    }
+        // Direct solve of [[K + sI, P], [P^T, 0]] [c; d] = [y; 0].  A failed solve is an error.
+        let system = AugmentedSystem::assemble(&k.view(), &p.view())?;
+        let (coeffs, poly_coeffs) = system.solve(y).map_err(|e| match e {
+            InterpolateError::NumericalInstability { message } => {
+                InterpolateError::NumericalInstability {
+                    message: format!("thin-plate spline system cannot be solved: {message}"),
                 }
             }
-        };
-
-        // Extract coefficients
-        let coeffs = coeffs_full.slice(s![0..n_points]).to_owned();
-        let poly_coeffs = coeffs_full.slice(s![n_points..]).to_owned();
+            other => other,
+        })?;
 
         Ok(ThinPlateSpline {
             centers: x.to_owned(),
+            values: y.to_owned(),
             coeffs,
             poly_coeffs,
             smoothing,
@@ -284,7 +272,11 @@ where
         Ok(result)
     }
 
-    /// Get a smoothed version of the interpolator
+    /// Get a version of the interpolator with another smoothing parameter
+    ///
+    /// The spline is refitted to the **original data** (kept in the struct), not to the values
+    /// of the current, possibly smoothed, spline: `with_smoothing(0.0)` of a spline created
+    /// with `smoothing > 0` is the exact interpolant of the original data.
     ///
     /// # Arguments
     ///
@@ -297,43 +289,24 @@ where
         if smoothing == self.smoothing {
             return Ok(self.clone());
         }
-
-        // Extract original data
-        let y = self.get_values()?;
-
-        // Create a new TPS with different smoothing
-        ThinPlateSpline::new(&self.centers.view(), &y.view(), smoothing)
-    }
-
-    /// Get the original data values
-    ///
-    /// This is mainly for internal use, to recreate the interpolator
-    /// with different smoothing parameters
-    fn get_values(&self) -> InterpolateResult<Array1<T>> {
-        // Evaluate at the original centers
-        let y = self.evaluate(&self.centers.view())?;
-
-        Ok(y)
+        ThinPlateSpline::new(&self.centers.view(), &self.values.view(), smoothing)
     }
 }
 
-/// Thin-plate spline kernel function
+/// Thin-plate spline kernel function `phi(r) = r^2 * ln(r)` (`phi(0) = 0`), in every dimension.
 ///
-/// For 2D, the kernel is r^2 * ln(r)
-/// For higher dimensions, it depends on the dimension
-#[allow(dead_code)]
+/// This is SciPy's `thin_plate_spline` kernel.  (Note `r^2 ln(r^2) = 2 r^2 ln(r)`: using that
+/// form instead would double the kernel and halve the effect of `smoothing`.)
 fn tps_kernel<T: Float + FromPrimitive>(r: T) -> T {
     if r == T::zero() {
         return T::zero();
     }
-
-    // For 2D, we use r^2 * ln(r)
     let r_sq = r * r;
-
     if r_sq.is_zero() {
+        // r^2 underflows: r^2 ln r is zero to working precision
         T::zero()
     } else {
-        r_sq * r_sq.ln()
+        r_sq * r.ln()
     }
 }
 
@@ -355,7 +328,7 @@ pub fn make_thinplate_interpolator<T>(
     smoothing: T,
 ) -> InterpolateResult<ThinPlateSpline<T>>
 where
-    T: Float + FromPrimitive + Debug,
+    T: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign,
 {
     ThinPlateSpline::new(points, values, smoothing)
 }
@@ -435,5 +408,69 @@ mod tests {
                 values[i]
             );
         }
+    }
+
+    #[test]
+    fn test_kernel_is_r_squared_ln_r() {
+        // documented kernel r^2 ln r (SciPy thin_plate_spline), not r^2 ln r^2 = 2 r^2 ln r
+        let r = 3.0_f64;
+        assert!((tps_kernel(r) - 9.0 * 3.0_f64.ln()).abs() < 1e-15);
+        assert_eq!(tps_kernel(0.0_f64), 0.0);
+    }
+
+    #[test]
+    fn test_with_smoothing_refits_the_original_data() {
+        let points = Array2::from_shape_vec(
+            (6, 2),
+            vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.2, 0.7],
+        )
+        .expect("shape");
+        let values = array![0.0, 1.0, 1.0, 2.0, 0.6, 0.9];
+        let smooth = ThinPlateSpline::new(&points.view(), &values.view(), 0.5).expect("smooth");
+        let exact = smooth.with_smoothing(0.0).expect("refit");
+        let direct = ThinPlateSpline::new(&points.view(), &values.view(), 0.0).expect("exact");
+        let a = exact.evaluate(&points.view()).expect("eval");
+        let b = direct.evaluate(&points.view()).expect("eval");
+        for i in 0..values.len() {
+            assert!((a[i] - b[i]).abs() < 1e-13);
+            assert!((a[i] - values[i]).abs() < 1e-11);
+        }
+    }
+
+    #[test]
+    fn test_degenerate_configurations_are_errors() {
+        // duplicate points
+        let dup = Array2::from_shape_vec((4, 2), vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+            .expect("shape");
+        assert!(
+            ThinPlateSpline::new(&dup.view(), &array![0.0, 1.0, 1.0, 0.0].view(), 0.0).is_err()
+        );
+        // all points on a line in 2-D
+        let line = Array2::from_shape_vec((4, 2), vec![0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0])
+            .expect("shape");
+        assert!(
+            ThinPlateSpline::new(&line.view(), &array![0.0, 1.0, 2.0, 3.0].view(), 0.0).is_err()
+        );
+        // fewer points than polynomial terms
+        let few = Array2::from_shape_vec((2, 2), vec![0.0, 0.0, 1.0, 1.0]).expect("shape");
+        assert!(ThinPlateSpline::new(&few.view(), &array![0.0, 1.0].view(), 0.0).is_err());
+    }
+
+    #[test]
+    fn test_small_coordinates_are_not_judged_singular() {
+        // the same data at 1e-9 scale: only the units change
+        let base = vec![0.0, 0.0, 1.0, 0.1, 0.2, 1.0, 1.1, 0.9, 0.5, 0.45];
+        let scale = 1e-9;
+        let unit = Array2::from_shape_vec((5, 2), base.clone()).expect("shape");
+        let tiny = Array2::from_shape_vec((5, 2), base.iter().map(|v| v * scale).collect())
+            .expect("shape");
+        let values = array![0.0, 1.0, 1.5, 2.0, 0.9];
+        let a = ThinPlateSpline::new(&unit.view(), &values.view(), 0.0).expect("unit");
+        let b = ThinPlateSpline::new(&tiny.view(), &values.view(), 0.0).expect("tiny");
+        let q_unit = Array2::from_shape_vec((1, 2), vec![0.3, 0.6]).expect("shape");
+        let q_tiny = q_unit.mapv(|v| v * scale);
+        let ya = a.evaluate(&q_unit.view()).expect("eval")[0];
+        let yb = b.evaluate(&q_tiny.view()).expect("eval")[0];
+        assert!((ya - yb).abs() < 1e-9 * ya.abs().max(1.0), "{ya} vs {yb}");
     }
 }

@@ -838,7 +838,7 @@ pub mod advanced {
                 F::from(0.1).expect("Failed to convert constant to float")
             };
 
-            let margin = std_dev * F::from(1.96).expect("Failed to convert constant to float");
+            let margin = std_dev * crate::utils::normal_quantile::z_95_as::<F>();
             let lower_ci = prediction.mapv(|x| x - margin);
             let upper_ci = prediction.mapv(|x| x + margin);
 

@@ -717,7 +717,7 @@ pub fn partial_correlation_ci_test(
     let stat = df.sqrt() * z.abs();
 
     // p-value = 2 * (1 - Phi(|stat|)) using erf approximation
-    let p_value = 2.0 * (1.0 - super::normal_cdf(stat));
+    let p_value = 2.0 * super::normal_sf(stat);
     p_value > alpha
 }
 

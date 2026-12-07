@@ -218,7 +218,10 @@ pub(super) trait FloatOps: NumericOps {
     fn exp(self) -> Self;
     fn tanh_val(self) -> Self;
     fn sqrt(self) -> Self;
-    fn erf(self) -> Self;
+    /// Standard normal CDF Phi(self), via [`crate::numeric::erf::norm_cdf`].
+    fn norm_cdf(self) -> Self;
+    /// Standard normal PDF phi(self), via [`crate::numeric::erf::norm_pdf`].
+    fn norm_pdf(self) -> Self;
     fn max(self, other: Self) -> Self;
     fn div(self, other: Self) -> Self;
     fn sub(self, other: Self) -> Self;
@@ -238,8 +241,12 @@ impl FloatOps for f32 {
         f32::sqrt(self)
     }
     #[inline]
-    fn erf(self) -> Self {
-        erf_f64(self as f64) as f32
+    fn norm_cdf(self) -> Self {
+        crate::numeric::erf::norm_cdf_f32(self)
+    }
+    #[inline]
+    fn norm_pdf(self) -> Self {
+        crate::numeric::erf::norm_pdf_f32(self)
     }
     #[inline]
     fn max(self, other: Self) -> Self {
@@ -269,8 +276,12 @@ impl FloatOps for f64 {
         f64::sqrt(self)
     }
     #[inline]
-    fn erf(self) -> Self {
-        erf_f64(self)
+    fn norm_cdf(self) -> Self {
+        crate::numeric::erf::norm_cdf(self)
+    }
+    #[inline]
+    fn norm_pdf(self) -> Self {
+        crate::numeric::erf::norm_pdf(self)
     }
     #[inline]
     fn max(self, other: Self) -> Self {
@@ -284,41 +295,6 @@ impl FloatOps for f64 {
     fn sub(self, other: Self) -> Self {
         self - other
     }
-}
-
-/// Approximation of the error function using Abramowitz and Stegun formula 7.1.26.
-/// Maximum error: 1.5e-7
-pub(super) fn erf_f64(x: f64) -> f64 {
-    // Return exact zero for zero input
-    if x == 0.0 {
-        return 0.0;
-    }
-
-    let sign = if x >= 0.0 { 1.0 } else { -1.0 };
-    let ax = x.abs();
-
-    // For very small |x|, use linear Taylor approximation: erf(x) ≈ (2/sqrt(pi)) * x
-    // This avoids the approximation error at x=0.
-    if ax < 1e-7 {
-        let two_over_sqrt_pi = std::f64::consts::FRAC_2_SQRT_PI;
-        return sign * two_over_sqrt_pi * ax;
-    }
-
-    // Abramowitz & Stegun formula 7.1.26 (max error: 1.5e-7)
-    // Use Horner's method for numerical stability.
-    let p = 0.3275911_f64;
-    let a1 = 0.254829592_f64;
-    let a2 = -0.284496736_f64;
-    let a3 = 1.421413741_f64;
-    let a4 = -1.453152027_f64;
-    let a5 = 1.061405429_f64;
-
-    let t = 1.0 / (1.0 + p * ax);
-    // Evaluate polynomial via Horner's method: a1 + t*(a2 + t*(a3 + t*(a4 + t*a5)))
-    let poly = t * (a1 + t * (a2 + t * (a3 + t * (a4 + t * a5))));
-    let result = 1.0 - poly * (-ax * ax).exp();
-
-    sign * result
 }
 
 // =============================================================================

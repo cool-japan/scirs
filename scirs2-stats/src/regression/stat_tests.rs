@@ -56,7 +56,9 @@ where
 
     match crate::distributions::f::F::new(dfn, dfd, F::zero(), F::one()) {
         Ok(dist) => {
-            let p = F::one() - dist.cdf(f_statistic);
+            // Upper tail evaluated directly: `1 - cdf` would round small
+            // p-values to 0.
+            let p = dist.sf(f_statistic);
             if p < F::zero() {
                 F::zero()
             } else if p > F::one() {
@@ -108,8 +110,9 @@ where
 
     match crate::distributions::student_t::StudentT::new(dff, F::zero(), F::one()) {
         Ok(dist) => {
-            let p = (F::one() - dist.cdf(t_abs))
-                * F::from(2.0).expect("Failed to convert constant to float");
+            // Upper tail evaluated directly: `1 - cdf` would round small
+            // p-values to 0.
+            let p = dist.sf(t_abs) * F::from(2.0).expect("Failed to convert constant to float");
             if p < F::zero() {
                 F::zero()
             } else if p > F::one() {

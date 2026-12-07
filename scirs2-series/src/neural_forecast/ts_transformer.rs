@@ -705,9 +705,9 @@ impl<F: Float + FromPrimitive + Debug> NeuralForecastModel<F> for TSTransformerM
     }
 
     fn predict_interval(&self, steps: usize, confidence: f64) -> Result<ForecastResult<F>> {
-        if !(0.0..1.0).contains(&confidence) {
+        if !crate::utils::normal_quantile::in_open_unit(confidence) {
             return Err(TimeSeriesError::InvalidInput(
-                "confidence must be in (0, 1)".to_string(),
+                crate::utils::normal_quantile::open_unit_message("confidence", confidence),
             ));
         }
         let base = self.predict(steps)?;

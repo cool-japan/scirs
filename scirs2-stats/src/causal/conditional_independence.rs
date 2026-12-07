@@ -146,7 +146,7 @@ impl ConditionalIndependenceTest for PartialCorrelationTest {
         let statistic = (z / se).abs();
 
         // Two-sided p-value from standard normal
-        let p_value = 2.0 * (1.0 - normal_cdf(statistic));
+        let p_value = 2.0 * scirs2_core::numeric::erf::norm_sf(statistic);
 
         Ok(CITestResult {
             statistic,
@@ -677,25 +677,6 @@ fn gauss_jordan_solve(mut a: Array2<f64>, mut b: Array1<f64>) -> StatsResult<Arr
         }
     }
     Ok(b)
-}
-
-/// Standard normal CDF.
-fn normal_cdf(x: f64) -> f64 {
-    0.5 * (1.0 + erf(x / std::f64::consts::SQRT_2))
-}
-
-/// Error function approximation (Abramowitz & Stegun).
-fn erf(x: f64) -> f64 {
-    let t = 1.0 / (1.0 + 0.3275911 * x.abs());
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    if x >= 0.0 {
-        1.0 - poly * (-x * x).exp()
-    } else {
-        -(1.0 - poly * (-x * x).exp())
-    }
 }
 
 /// Unique integer levels in a column of a discrete matrix.

@@ -280,7 +280,7 @@ impl NormalKnownVariance {
         let dist = Normal::new(self.prior_mean, self.prior_variance.sqrt())?;
 
         let alpha_level = (1.0 - confidence) / 2.0;
-        Ok((dist.ppf(alpha_level)?, dist.ppf(1.0 - alpha_level)?))
+        Ok((dist.ppf(alpha_level)?, dist.isf(alpha_level)?))
     }
 
     /// Compute the predictive distribution parameters

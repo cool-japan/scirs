@@ -20,6 +20,33 @@
 //! [P^T              0 ] [c] = [0]
 //! ```
 //!
+//! ## Normalization and scale invariance
+//!
+//! The system is assembled and solved in **normalized coordinates**
+//! `x_hat = (x - center) / scale`, with `center` the midpoint of the bounding box and `scale`
+//! the extent of the data rounded to a power of two (so the normalization is exact in floating
+//! point).  The fitted function is the same as in the original coordinates (the smoothing
+//! parameter is divided by `scale^order` accordingly, and for even orders the `ln(scale)`
+//! term of the kernel is a polynomial that the polynomial part absorbs), but the singularity
+//! test of the solver is then independent of the units of the data: scaling the coordinates
+//! and the values by powers of two scales the results exactly.
+//!
+//! The accessors [`PolyharmonicSpline::weights`] and [`PolyharmonicSpline::poly_coefficients`]
+//! nevertheless return the quantities of the **original coordinates**, obtained from the
+//! normalized solution by an exact change of basis, such that
+//!
+//! ```text
+//! s(x) = sum_i w_i phi(|x - x_i|) + sum_j p_j m_j(x)
+//! ```
+//!
+//! with `x`, `x_i` in the caller's coordinates, `phi` as above and `m_j` the monomials of total
+//! degree `<= order - 1` in the order of [`PolyharmonicSpline::poly_exponents`].  With
+//! `sigma = scale`, `k = order`: `w_i = w_hat_i / sigma^k`; for even `k` the identity
+//! `phi(sigma r) = sigma^k phi(r) + sigma^k ln(sigma) r^k` adds the term
+//! `-ln(sigma) sum_i w_i |x - x_i|^k` which, by the side conditions `sum_i w_i q(x_i) = 0`
+//! (`deg q < k`), is a polynomial of degree `< k` and is moved into the polynomial part, which
+//! is then re-expanded from `(x - center) / sigma` to the original monomials.
+//!
 //! ## Special Cases
 //!
 //! - **Order 1**: `phi(r) = r` (piecewise linear, no smoothness)
@@ -28,6 +55,8 @@
 //! - **Order 4**: `phi(r) = r^4 log(r)` (biharmonic)
 
 use crate::error::{InterpolateError, InterpolateResult};
+use crate::numerical_stability_modules::dense::AugmentedSystem;
+use scirs2_core::ndarray::{Array1, Array2};
 
 /// Evaluate the polyharmonic kernel function `phi(r)` for a given order.
 ///
@@ -35,7 +64,7 @@ use crate::error::{InterpolateError, InterpolateResult};
 /// - For even `k`: `phi(r) = r^k * log(r)` (with `phi(0) = 0` by continuity)
 #[inline]
 fn phi(r: f64, order: usize) -> f64 {
-    if r < f64::EPSILON {
+    if r == 0.0 {
         return 0.0;
     }
     let rk = r.powi(order as i32);
@@ -85,15 +114,25 @@ fn euclidean_distance(a: &[f64], b: &[f64]) -> f64 {
 /// assert!((result - 1.0).abs() < 1e-8);
 /// ```
 pub struct PolyharmonicSpline {
-    /// Data points (n x d), stored row-major.
+    /// Data points (n x d) in normalized coordinates, stored row-major.
     points: Vec<Vec<f64>>,
+    /// Center of the normalization (midpoint of the bounding box, original coordinates).
+    center: Vec<f64>,
+    /// Scale of the normalization (a power of two, original units).
+    scale: f64,
     /// Dimension of the data.
     dim: usize,
     /// Order of the polyharmonic kernel.
     order: usize,
-    /// RBF weights (length n).
+    /// Data points in the caller's coordinates.
+    original_points: Vec<Vec<f64>>,
+    /// RBF weights (length n) of the normalized system.
+    weights_hat: Vec<f64>,
+    /// Polynomial coefficients of the normalized system (monomials of the normalized coordinates).
+    poly_hat: Vec<f64>,
+    /// RBF weights in the caller's coordinates.
     weights: Vec<f64>,
-    /// Polynomial coefficients. Length = number of polynomial basis terms.
+    /// Polynomial coefficients in the caller's coordinates. Length = number of polynomial terms.
     poly_coeffs: Vec<f64>,
 }
 
@@ -166,81 +205,132 @@ fn increment_multi_index(idx: &mut [usize], max_total: usize) -> bool {
     false
 }
 
-/// Solve a dense linear system `A * x = b` using Gaussian elimination with
-/// partial pivoting. Returns the solution vector `x`.
-fn solve_linear_system(a: &[Vec<f64>], b: &[f64]) -> InterpolateResult<Vec<f64>> {
-    let n = b.len();
-    if a.len() != n {
-        return Err(InterpolateError::DimensionMismatch(
-            "matrix row count must match right-hand side length".to_string(),
-        ));
-    }
-    for row in a.iter() {
-        if row.len() != n {
-            return Err(InterpolateError::DimensionMismatch(
-                "matrix must be square".to_string(),
-            ));
+/// Exponent vectors of the monomials of total degree `<= deg`, in the order of [`poly_basis`].
+fn poly_exponents(dim: usize, deg: usize) -> Vec<Vec<usize>> {
+    let mut out = Vec::new();
+    let mut multi_index = vec![0usize; dim];
+    loop {
+        if multi_index.iter().sum::<usize>() <= deg {
+            out.push(multi_index.clone());
+        }
+        if !increment_multi_index(&mut multi_index, deg) {
+            break;
         }
     }
+    out
+}
 
-    // Augmented matrix [A | b]
-    let mut aug: Vec<Vec<f64>> = Vec::with_capacity(n);
-    for i in 0..n {
-        let mut row = Vec::with_capacity(n + 1);
-        row.extend_from_slice(&a[i]);
-        row.push(b[i]);
-        aug.push(row);
+type Poly = std::collections::BTreeMap<Vec<usize>, f64>;
+
+fn poly_mul(a: &Poly, b: &Poly) -> Poly {
+    let mut out = Poly::new();
+    for (ea, ca) in a {
+        for (eb, cb) in b {
+            let e: Vec<usize> = ea.iter().zip(eb.iter()).map(|(x, y)| x + y).collect();
+            *out.entry(e).or_insert(0.0) += ca * cb;
+        }
     }
+    out
+}
 
-    // Forward elimination with partial pivoting
-    for col in 0..n {
-        // Find pivot
-        let mut max_abs = aug[col][col].abs();
-        let mut max_row = col;
-        for row in (col + 1)..n {
-            let abs_val = aug[row][col].abs();
-            if abs_val > max_abs {
-                max_abs = abs_val;
-                max_row = row;
+/// The polynomial `x_d + offset` (times `factor`) in `dim` variables.
+fn linear_poly(dim: usize, d: usize, factor: f64, offset: f64) -> Poly {
+    let mut p = Poly::new();
+    let mut e = vec![0usize; dim];
+    e[d] = 1;
+    p.insert(e, factor);
+    p.insert(vec![0usize; dim], offset);
+    p
+}
+
+/// Change of basis from the normalized solution (`x_hat = (x - center) / sigma`) to the
+/// caller's coordinates; see the module documentation for the formulas.
+fn to_original_basis(
+    points: &[Vec<f64>],
+    center: &[f64],
+    sigma: f64,
+    order: usize,
+    weights_hat: &[f64],
+    poly_hat: &[f64],
+) -> (Vec<f64>, Vec<f64>) {
+    let dim = center.len();
+    let k = order;
+    let weights: Vec<f64> = weights_hat
+        .iter()
+        .map(|w| w / sigma.powi(k as i32))
+        .collect();
+    let exps = poly_exponents(dim, k - 1);
+    let one = {
+        let mut p = Poly::new();
+        p.insert(vec![0usize; dim], 1.0);
+        p
+    };
+    let mut total = Poly::new();
+
+    // sum_j p_hat_j prod_d ((x_d - c_d) / sigma)^e_d
+    let factors: Vec<Poly> = (0..dim)
+        .map(|d| linear_poly(dim, d, 1.0 / sigma, -center[d] / sigma))
+        .collect();
+    for (j, e) in exps.iter().enumerate() {
+        let mut term = one.clone();
+        for d in 0..dim {
+            for _ in 0..e[d] {
+                term = poly_mul(&term, &factors[d]);
             }
         }
-
-        if max_abs < 1e-15 {
-            return Err(InterpolateError::LinalgError(
-                "singular or near-singular matrix in polyharmonic spline system".to_string(),
-            ));
+        for (ex, c) in term {
+            *total.entry(ex).or_insert(0.0) += poly_hat[j] * c;
         }
+    }
 
-        if max_row != col {
-            aug.swap(col, max_row);
-        }
-
-        let pivot = aug[col][col];
-        for row in (col + 1)..n {
-            let factor = aug[row][col] / pivot;
-            for j in col..=n {
-                let val = aug[col][j];
-                aug[row][j] -= factor * val;
+    // even order: -ln(sigma) sum_i w_i |x - x_i|^k (a polynomial of degree < k)
+    if k % 2 == 0 && sigma != 1.0 {
+        let half = k / 2;
+        let ln_sigma = sigma.ln();
+        for (i, xi) in points.iter().enumerate() {
+            let mut r2 = Poly::new();
+            for d in 0..dim {
+                let lin = linear_poly(dim, d, 1.0, -xi[d]);
+                for (ex, c) in poly_mul(&lin, &lin) {
+                    *r2.entry(ex).or_insert(0.0) += c;
+                }
+            }
+            let mut power = one.clone();
+            for _ in 0..half {
+                power = poly_mul(&power, &r2);
+            }
+            for (ex, c) in power {
+                if ex.iter().sum::<usize>() < k {
+                    *total.entry(ex).or_insert(0.0) -= ln_sigma * weights[i] * c;
+                }
             }
         }
     }
 
-    // Back substitution
-    let mut x = vec![0.0; n];
-    for i in (0..n).rev() {
-        let mut sum = aug[i][n];
-        for j in (i + 1)..n {
-            sum -= aug[i][j] * x[j];
-        }
-        if aug[i][i].abs() < 1e-15 {
-            return Err(InterpolateError::LinalgError(
-                "zero pivot in back substitution".to_string(),
-            ));
-        }
-        x[i] = sum / aug[i][i];
-    }
+    let poly: Vec<f64> = exps
+        .iter()
+        .map(|e| total.get(e).copied().unwrap_or(0.0))
+        .collect();
+    (weights, poly)
+}
 
-    Ok(x)
+/// Midpoint of the bounding box and the extent rounded to a power of two (1 for a single
+/// point or coincident points).
+fn normalization(points: &[Vec<f64>], dim: usize) -> (Vec<f64>, f64) {
+    let mut center = vec![0.0; dim];
+    let mut extent = 0.0_f64;
+    for (k, c) in center.iter_mut().enumerate() {
+        let lo = points.iter().fold(f64::INFINITY, |m, p| m.min(p[k]));
+        let hi = points.iter().fold(f64::NEG_INFINITY, |m, p| m.max(p[k]));
+        *c = (lo + hi) / 2.0;
+        extent = extent.max(hi - lo);
+    }
+    let scale = if extent > 0.0 && extent.is_finite() {
+        2.0_f64.powi(extent.log2().round() as i32)
+    } else {
+        1.0
+    };
+    (center, scale)
 }
 
 impl PolyharmonicSpline {
@@ -262,7 +352,8 @@ impl PolyharmonicSpline {
     /// Returns an error if:
     /// - `points` is empty
     /// - `points` and `values` have different lengths
-    /// - The linear system is singular
+    /// - The linear system is numerically singular (duplicate points, too few or too
+    ///   degenerate points for the polynomial part): reported as an error, never regularized
     pub fn fit(
         points: &[Vec<f64>],
         values: &[f64],
@@ -305,55 +396,90 @@ impl PolyharmonicSpline {
             }
         }
 
+        if !smoothing.is_finite() || smoothing < 0.0 {
+            return Err(InterpolateError::InvalidValue(
+                "smoothing must be finite and non-negative".to_string(),
+            ));
+        }
+        if points
+            .iter()
+            .flatten()
+            .chain(values.iter())
+            .any(|v| !v.is_finite())
+        {
+            return Err(InterpolateError::InvalidValue(
+                "points and values must be finite".to_string(),
+            ));
+        }
+
+        // Normalized coordinates (exact: midpoint shift and a power-of-two scale)
+        let (center, scale) = normalization(points, dim);
+        let normalized: Vec<Vec<f64>> = points
+            .iter()
+            .map(|p| {
+                p.iter()
+                    .zip(center.iter())
+                    .map(|(x, c)| (x - c) / scale)
+                    .collect()
+            })
+            .collect();
+        // (K + s I) c + P d = y  <=>  (K_hat + s / scale^order I) c_hat + P_hat d_hat = y
+        let smoothing_hat = smoothing / scale.powi(order as i32);
+
         // Polynomial degree is order - 1
         let poly_deg = order - 1;
         let m = poly_term_count(dim, poly_deg);
-        let total = n + m;
 
-        // Build the augmented system matrix
-        // [Phi + lambda*I   P ]
-        // [P^T              0 ]
-        let mut sys: Vec<Vec<f64>> = vec![vec![0.0; total]; total];
-        let mut rhs = vec![0.0; total];
-
-        // Fill Phi block (n x n)
+        // Kernel block (n x n) with the regularization on the diagonal
+        let mut kernel_block = Array2::<f64>::zeros((n, n));
         for i in 0..n {
             for j in 0..n {
-                let r = euclidean_distance(&points[i], &points[j]);
-                sys[i][j] = phi(r, order);
+                let r = euclidean_distance(&normalized[i], &normalized[j]);
+                kernel_block[[i, j]] = phi(r, order);
             }
-            // Add regularization to diagonal
-            if smoothing > 0.0 {
-                sys[i][i] += smoothing;
+            if smoothing_hat > 0.0 {
+                kernel_block[[i, i]] += smoothing_hat;
             }
         }
 
-        // Fill P block (n x m) and P^T block (m x n)
+        // Polynomial block (n x m)
+        let mut poly_block = Array2::<f64>::zeros((n, m));
         for i in 0..n {
-            let basis = poly_basis(&points[i], poly_deg);
+            let basis = poly_basis(&normalized[i], poly_deg);
             for (j, &b) in basis.iter().enumerate() {
-                sys[i][n + j] = b;
-                sys[n + j][i] = b;
+                poly_block[[i, j]] = b;
             }
         }
 
-        // Right-hand side
-        for i in 0..n {
-            rhs[i] = values[i];
-        }
+        // Direct solve of [[K + sI, P], [P^T, 0]] [w; c] = [y; 0]; a numerically singular system
+        // (duplicate points, too few points for the polynomial, ...) is an error.
+        let system = AugmentedSystem::assemble(&kernel_block.view(), &poly_block.view())?;
+        let rhs = Array1::from_vec(values.to_vec());
+        let (weights, poly_coeffs) = system.solve(&rhs.view()).map_err(|e| match e {
+            InterpolateError::NumericalInstability { message } => {
+                InterpolateError::NumericalInstability {
+                    message: format!("polyharmonic spline system cannot be solved: {message}"),
+                }
+            }
+            other => other,
+        })?;
 
-        // Solve the system
-        let solution = solve_linear_system(&sys, &rhs)?;
-
-        let weights = solution[..n].to_vec();
-        let poly_coeffs = solution[n..].to_vec();
+        let weights_hat = weights.to_vec();
+        let poly_hat = poly_coeffs.to_vec();
+        let (weights_orig, poly_orig) =
+            to_original_basis(points, &center, scale, order, &weights_hat, &poly_hat);
 
         Ok(PolyharmonicSpline {
-            points: points.to_vec(),
+            points: normalized,
+            original_points: points.to_vec(),
+            weights_hat,
+            poly_hat,
+            center,
+            scale,
             dim,
             order,
-            weights,
-            poly_coeffs,
+            weights: weights_orig,
+            poly_coeffs: poly_orig,
         })
     }
 
@@ -384,18 +510,24 @@ impl PolyharmonicSpline {
         }
 
         let mut result = 0.0;
+        let q_hat: Vec<f64> = query
+            .iter()
+            .zip(self.center.iter())
+            .map(|(x, c)| (x - c) / self.scale)
+            .collect();
+        let query = q_hat.as_slice();
 
         // RBF contribution
         for (i, pt) in self.points.iter().enumerate() {
             let r = euclidean_distance(query, pt);
-            result += self.weights[i] * phi(r, self.order);
+            result += self.weights_hat[i] * phi(r, self.order);
         }
 
         // Polynomial contribution
         let poly_deg = self.order - 1;
         let basis = poly_basis(query, poly_deg);
         for (j, &b) in basis.iter().enumerate() {
-            result += self.poly_coeffs[j] * b;
+            result += self.poly_hat[j] * b;
         }
 
         Ok(result)
@@ -417,6 +549,12 @@ impl PolyharmonicSpline {
         self.order
     }
 
+    /// Exponent vectors of the monomials `m_j(x) = prod_d x_d^e_d` that the coefficients of
+    /// [`poly_coefficients`](Self::poly_coefficients) refer to, in that order.
+    pub fn poly_exponents(&self) -> Vec<Vec<usize>> {
+        poly_exponents(self.dim, self.order - 1)
+    }
+
     /// Return the dimension of the data points.
     pub fn dim(&self) -> usize {
         self.dim
@@ -427,12 +565,14 @@ impl PolyharmonicSpline {
         self.points.len()
     }
 
-    /// Return the RBF weights.
+    /// Return the RBF weights `w_i` of `s(x) = sum_i w_i phi(|x - x_i|) + sum_j p_j m_j(x)` in
+    /// the caller's coordinates (see the module documentation).
     pub fn weights(&self) -> &[f64] {
         &self.weights
     }
 
-    /// Return the polynomial coefficients.
+    /// Return the polynomial coefficients `p_j` of the monomials `m_j` (original coordinates,
+    /// order of [`poly_exponents`](Self::poly_exponents)); see the module documentation.
     pub fn poly_coefficients(&self) -> &[f64] {
         &self.poly_coeffs
     }
@@ -672,5 +812,153 @@ mod tests {
         // Query with wrong dimension
         let result = spline.evaluate(&[0.5]);
         assert!(result.is_err());
+    }
+
+    fn scatter_2d() -> (Vec<Vec<f64>>, Vec<f64>) {
+        // 16 well-spread points (enough for the 10 cubic monomials of order 4)
+        let points: Vec<Vec<f64>> = (0..16)
+            .map(|i| {
+                let t = i as f64;
+                vec![
+                    (0.1 + 0.618_033_988_749_894_8 * t).fract(),
+                    (0.3 + 0.414_213_562_373_095_1 * t).fract(),
+                ]
+            })
+            .collect();
+        let values: Vec<f64> = points
+            .iter()
+            .map(|p| 1.0 + p[0] * p[0] - 0.5 * p[0] * p[1] + (2.0_f64 * p[1]).sin())
+            .collect();
+        (points, values)
+    }
+
+    #[test]
+    fn test_power_of_two_scaling_gives_exactly_scaled_results() {
+        // Scaling the coordinates and the values by powers of two (2^-40, 2^40) must scale the
+        // interpolant exactly: the system is solved in normalized coordinates, so the pivot test
+        // and the arithmetic do not depend on the units (the old absolute 1e-15 pivot test
+        // rejected or distorted such data).
+        let (points, values) = scatter_2d();
+        let queries = vec![vec![0.4, 0.4], vec![0.1, 0.9], vec![1.3, -0.2]];
+        for order in 1..=4 {
+            for smoothing in [0.0, 0.1] {
+                let base =
+                    PolyharmonicSpline::fit(&points, &values, order, smoothing).expect("base fit");
+                let base_out = base.evaluate_batch(&queries).expect("base evaluation");
+                for (coord_exp, value_exp) in [(-40, -40), (40, 40), (-40, 40), (40, -40)] {
+                    let cs = 2.0_f64.powi(coord_exp);
+                    let vs = 2.0_f64.powi(value_exp);
+                    let scaled_points: Vec<Vec<f64>> = points
+                        .iter()
+                        .map(|p| p.iter().map(|x| x * cs).collect())
+                        .collect();
+                    let scaled_values: Vec<f64> = values.iter().map(|v| v * vs).collect();
+                    // the smoothing scales like the kernel: s' = s * cs^order
+                    let scaled_smoothing = smoothing * cs.powi(order as i32);
+                    let scaled = PolyharmonicSpline::fit(
+                        &scaled_points,
+                        &scaled_values,
+                        order,
+                        scaled_smoothing,
+                    )
+                    .unwrap_or_else(|e| panic!("order {order} scale 2^{coord_exp}: {e}"));
+                    let scaled_queries: Vec<Vec<f64>> = queries
+                        .iter()
+                        .map(|p| p.iter().map(|x| x * cs).collect())
+                        .collect();
+                    let out = scaled.evaluate_batch(&scaled_queries).expect("evaluation");
+                    for (o, b) in out.iter().zip(base_out.iter()) {
+                        assert_eq!(
+                            *o,
+                            *b * vs,
+                            "order {order} smoothing {smoothing} coordinates 2^{coord_exp} \
+                             values 2^{value_exp}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_singular_systems_are_errors() {
+        // duplicate point
+        let points = vec![
+            vec![0.0, 0.0],
+            vec![1.0, 0.0],
+            vec![0.0, 1.0],
+            vec![0.0, 0.0],
+        ];
+        let values = vec![0.0, 1.0, 1.0, 0.0];
+        assert!(PolyharmonicSpline::fit(&points, &values, 2, 0.0).is_err());
+        // all points on a line: the affine polynomial block is rank deficient in 2-D
+        let line = vec![
+            vec![0.0, 0.0],
+            vec![1.0, 1.0],
+            vec![2.0, 2.0],
+            vec![3.0, 3.0],
+        ];
+        let err = PolyharmonicSpline::fit(&line, &[0.0, 1.0, 2.0, 3.0], 2, 0.0)
+            .err()
+            .map(|e| format!("{e}"))
+            .unwrap_or_default();
+        assert!(err.contains("singular"), "unexpected message: {err}");
+    }
+
+    /// Rebuild `s(x)` from `weights()`, `poly_coefficients()`, `poly_exponents()` alone.
+    fn rebuild(spline: &PolyharmonicSpline, pts: &[Vec<f64>], order: usize, x: &[f64]) -> f64 {
+        let mut value = 0.0;
+        for (w, p) in spline.weights().iter().zip(pts.iter()) {
+            let r = euclidean_distance(x, p);
+            let kernel = if r == 0.0 {
+                0.0
+            } else if order % 2 == 1 {
+                r.powi(order as i32)
+            } else {
+                r.powi(order as i32) * r.ln()
+            };
+            value += w * kernel;
+        }
+        for (c, e) in spline
+            .poly_coefficients()
+            .iter()
+            .zip(spline.poly_exponents())
+        {
+            let mut m = 1.0;
+            for (xd, ed) in x.iter().zip(e.iter()) {
+                m *= xd.powi(*ed as i32);
+            }
+            value += c * m;
+        }
+        value
+    }
+
+    #[test]
+    fn test_accessors_describe_the_spline_in_original_coordinates() {
+        let (base_points, base_values) = scatter_2d();
+        let q = vec![0.37, 0.52];
+        for order in 1..=4 {
+            for (coord_exp, shift) in [(0, 0.0), (-40, 3.0), (40, 3.0), (0, 20.0)] {
+                let cs = 2.0_f64.powi(coord_exp);
+                // data shifted away from the origin (by `shift` extents) and scaled
+                let pts: Vec<Vec<f64>> = base_points
+                    .iter()
+                    .map(|p| p.iter().map(|x| (x + shift) * cs).collect())
+                    .collect();
+                let vals: Vec<f64> = base_values
+                    .iter()
+                    .map(|v| v * 2.0_f64.powi(coord_exp))
+                    .collect();
+                let spline = PolyharmonicSpline::fit(&pts, &vals, order, 0.0).expect("fit");
+                let x: Vec<f64> = q.iter().map(|v| (v + shift) * cs).collect();
+                let direct = spline.evaluate(&x).expect("evaluate");
+                let rebuilt = rebuild(&spline, &pts, order, &x);
+                let scale = vals.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+                assert!(
+                    (direct - rebuilt).abs() <= 1e-10 * scale,
+                    "order {order} scale 2^{coord_exp} shift {shift}: {direct} vs {rebuilt}"
+                );
+            }
+        }
     }
 }

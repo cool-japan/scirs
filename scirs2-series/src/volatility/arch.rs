@@ -34,6 +34,7 @@
 //! ```
 
 use scirs2_core::ndarray::Array1;
+use scirs2_core::numeric::gammainc::chi2_sf;
 
 use crate::error::{Result, TimeSeriesError};
 
@@ -456,60 +457,22 @@ pub fn engle_test(residuals: &Array1<f64>, lags: usize) -> Result<EngleLMResult>
         });
     }
 
-    // Squared residuals
-    let sq: Vec<f64> = residuals.iter().map(|&r| r * r).collect();
+    // LM = (n - lags) R² of the regression of the squared residuals on a
+    // constant and their own lags; without a lag there is nothing to regress on.
+    let lm_stat = if lags == 0 {
+        0.0
+    } else {
+        super::arch_lm_statistic(&residuals.to_vec(), lags).ok_or_else(|| {
+            TimeSeriesError::NumericalInstability(
+                "Engle ARCH-LM: singular auxiliary regression".to_string(),
+            )
+        })?
+    };
 
-    // Demean squared residuals
-    let sq_mean = sq.iter().sum::<f64>() / n as f64;
-    let sq_demeaned: Vec<f64> = sq.iter().map(|&s| s - sq_mean).collect();
+    // LM = (n - lags) R²
+    let r_squared = lm_stat / (n - lags) as f64;
 
-    // Total sum of squares of sq_demeaned (for R² computation)
-    let tss: f64 = sq_demeaned[lags..].iter().map(|&s| s * s).sum();
-
-    // OLS of sq on its lags (intercept included).
-    // We use the efficient closed-form approach: compute R² via the explained
-    // sum of squares from the auxiliary regression.
-    // Design matrix: [1, sq_{t-1}, ..., sq_{t-lags}]  for t = lags..n
-    let t = n - lags; // number of rows in auxiliary regression
-    let k = lags + 1; // number of columns (including intercept)
-
-    // Build X (t × k) and y (t) in flat Vec for simple normal-equations
-    let mut x_mat = vec![0.0_f64; t * k];
-    let mut y_vec = vec![0.0_f64; t];
-
-    for i in 0..t {
-        let row = lags + i;
-        x_mat[i * k] = 1.0; // intercept
-        for lag in 1..=lags {
-            x_mat[i * k + lag] = sq[row - lag];
-        }
-        y_vec[i] = sq[row];
-    }
-
-    // Normal equations X'X β = X'y via Cholesky
-    let xtx = mat_mul_transpose(&x_mat, &x_mat, t, k);
-    let xty = mat_vec_mul_transpose(&x_mat, &y_vec, t, k);
-    let beta = solve_symmetric_pos_def(&xtx, &xty, k)?;
-
-    // Fitted values and RSS
-    let mut rss = 0.0_f64;
-    for i in 0..t {
-        let mut fitted = 0.0_f64;
-        for j in 0..k {
-            fitted += x_mat[i * k + j] * beta[j];
-        }
-        let resid = y_vec[i] - fitted;
-        rss += resid * resid;
-    }
-
-    // ESS = TSS - RSS
-    let ess = tss - rss;
-    let r_squared = if tss > 1e-15 { ess / tss } else { 0.0 };
-
-    // LM statistic ~ T * R²
-    let lm_stat = t as f64 * r_squared;
-
-    // Chi-squared CDF approximation (degrees of freedom = lags)
+    // Chi-squared survival function with `lags` degrees of freedom
     let p_value = chi2_survival(lm_stat, lags as f64);
 
     Ok(EngleLMResult {
@@ -624,75 +587,16 @@ fn solve_symmetric_pos_def(a: &[f64], b: &[f64], n: usize) -> Result<Vec<f64>> {
 
 /// Survival function of the chi-squared distribution (upper tail probability).
 ///
-/// Uses the regularised incomplete gamma function via a continued-fraction
-/// approximation (Numerical Recipes / DLMF 8.9).
+/// Evaluates `Q(df / 2, x / 2)` with the workspace's exact regularised
+/// incomplete gamma kernel ([`scirs2_core::numeric::gammainc::chi2_sf`]), which
+/// computes the upper tail directly (accurate far into the tail, relative
+/// error near machine precision). `x <= 0` gives `1.0`; `df <= 0` (and NaN
+/// arguments) give NaN.
 pub(crate) fn chi2_survival(x: f64, df: f64) -> f64 {
     if x <= 0.0 {
         return 1.0;
     }
-    regularised_upper_gamma(df / 2.0, x / 2.0)
-}
-
-/// Regularised upper incomplete gamma: Q(a, x) = Γ(a,x)/Γ(a)
-pub(crate) fn regularised_upper_gamma(a: f64, x: f64) -> f64 {
-    if x < 0.0 {
-        return 1.0;
-    }
-    if x < a + 1.0 {
-        1.0 - regularised_lower_gamma_series(a, x)
-    } else {
-        regularised_upper_gamma_cf(a, x)
-    }
-}
-
-/// Series expansion for regularised lower incomplete gamma P(a, x)
-fn regularised_lower_gamma_series(a: f64, x: f64) -> f64 {
-    let max_iter = 200;
-    let eps = 3e-7_f64;
-
-    if x <= 0.0 {
-        return 0.0;
-    }
-
-    let mut ap = a;
-    let mut sum = 1.0 / a;
-    let mut del = sum;
-    for _ in 0..max_iter {
-        ap += 1.0;
-        del *= x / ap;
-        sum += del;
-        if del.abs() < sum.abs() * eps {
-            break;
-        }
-    }
-    sum * (-x + a * x.ln() - ln_gamma(a)).exp()
-}
-
-/// Continued-fraction expansion for Q(a, x)
-fn regularised_upper_gamma_cf(a: f64, x: f64) -> f64 {
-    let max_iter = 200;
-    let eps = 3e-7_f64;
-    let fpmin = 1e-300_f64;
-
-    let mut b = x + 1.0 - a;
-    let mut c = 1.0 / fpmin;
-    let mut d = 1.0 / b;
-    let mut h = d;
-
-    for i in 1..=max_iter {
-        let an = -(i as f64) * (i as f64 - a);
-        b += 2.0;
-        d = (an * d + b).abs().max(fpmin).copysign(an * d + b);
-        c = (b + an / c).abs().max(fpmin).copysign(b + an / c);
-        d = 1.0 / d;
-        let del = d * c;
-        h *= del;
-        if (del - 1.0).abs() < eps {
-            break;
-        }
-    }
-
-    (-x + a * x.ln() - ln_gamma(a)).exp() * h
+    chi2_sf(x, df)
 }
 
 /// Lanczos approximation of the natural log of the gamma function
@@ -822,5 +726,128 @@ mod tests {
         // chi2_survival(3.84, 1) should be ~ 0.05
         let p = chi2_survival(3.84, 1.0);
         assert!((p - 0.05).abs() < 0.01);
+    }
+
+    fn assert_rel_close(actual: f64, expected: f64, what: &str) {
+        let rel = if expected == 0.0 {
+            actual.abs()
+        } else {
+            ((actual - expected) / expected).abs()
+        };
+        assert!(
+            rel <= 1e-12,
+            "{what}: got {actual:e}, expected {expected:e}, relative error {rel:e}"
+        );
+    }
+
+    /// Deterministic approximately-normal draw (sum of 12 uniforms minus 6).
+    fn pseudo_normal(state: &mut u64) -> f64 {
+        let mut acc = 0.0_f64;
+        for _ in 0..12 {
+            *state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            acc += (*state >> 11) as f64 / (1u64 << 53) as f64;
+        }
+        acc - 6.0
+    }
+
+    /// `strong == false`: iid noise; `strong == true`: noise multiplied by a
+    /// slowly varying volatility envelope (very strong ARCH effect).
+    fn arch_test_series(n: usize, seed: u64, strong: bool) -> Array1<f64> {
+        let mut state = seed;
+        Array1::from(
+            (0..n)
+                .map(|t| {
+                    let z = pseudo_normal(&mut state);
+                    if strong {
+                        z * (1.5 * (2.0 * std::f64::consts::PI * t as f64 / 150.0).sin()).exp()
+                    } else {
+                        z
+                    }
+                })
+                .collect::<Vec<f64>>(),
+        )
+    }
+
+    #[test]
+    fn chi2_survival_matches_mpmath_reference() {
+        // Reference values (x, df, Q(df/2, x/2)) generated with mpmath at 40
+        // digits (cross-checked against scipy.stats.chi2.sf):
+        //   from mpmath import mp, mpf, gammainc; mp.dps = 40
+        //   float(gammainc(mpf(df)/2, mpf(x)/2, mp.inf, regularized=True))
+        let rows: [(f64, f64, f64); 16] = [
+            (0.001, 4.0, 0.9999998750416589),
+            (0.5, 1.0, 0.4795001221869535),
+            (3.84, 1.0, 0.050043521248705106),
+            (11.07, 5.0, 0.05000961862240548),
+            (18.307, 10.0, 0.05000058909139812),
+            (100.0, 10.0, 5.4497019829205295e-17),
+            (400.0, 10.0, 9.413291991183476e-80),
+            (1000.0, 3.0, 1.7994208765314476e-216),
+            (50.0, 2.0, 1.3887943864964021e-11),
+            (300.0, 300.0, 0.4891417702506403),
+            (900.0, 1000.0, 0.9892827619087102),
+            (1000.0, 1000.0, 0.49405285382923964),
+            (1100.0, 1000.0, 0.014614408126295194),
+            (1300.0, 1000.0, 3.8897364994868526e-10),
+            (120.0, 100.0, 0.08440668109369183),
+            (20.0, 30.0, 0.9165415270653372),
+        ];
+        for (x, df, expected) in rows {
+            assert_rel_close(
+                chi2_survival(x, df),
+                expected,
+                &format!("Q(x={x}, df={df})"),
+            );
+        }
+    }
+
+    #[test]
+    fn chi2_survival_degenerate_arguments() {
+        assert_eq!(chi2_survival(0.0, 3.0), 1.0);
+        assert_eq!(chi2_survival(-2.5, 3.0), 1.0);
+        assert!(chi2_survival(f64::NAN, 3.0).is_nan());
+        assert_eq!(chi2_survival(f64::INFINITY, 3.0), 0.0);
+    }
+
+    /// The auxiliary regression is solved through its normal equations, which
+    /// keeps about ten digits of the statistic.
+    fn assert_rel_within(actual: f64, expected: f64, tol: f64, what: &str) {
+        let rel = ((actual - expected) / expected).abs();
+        assert!(
+            rel <= tol,
+            "{what}: got {actual:e}, expected {expected:e}, relative error {rel:e}"
+        );
+    }
+
+    #[test]
+    fn engle_test_matches_textbook_lm_statistic() {
+        // Textbook Engle ARCH-LM statistic (n - lags) R^2 of the regression of the
+        // squared series on a constant and its own lags, and p = chi2.sf(LM, lags);
+        // mpmath at 50 digits, cross-checked with NumPy least squares:
+        // scripts/reference_values/gen_series_arch_lm.py.
+        // (strong ARCH?, lags, LM, p)
+        let rows: [(bool, usize, f64, f64); 3] = [
+            (false, 4, 2.0621145150446048, 0.72433536426602863),
+            (false, 12, 9.6735136265853225, 0.64457866115433896),
+            (true, 6, 137.13117231035597, 4.0382473707274834e-27),
+        ];
+        for (strong, lags, ref_stat, ref_p) in rows {
+            let series = arch_test_series(600, 20240607, strong);
+            let result = engle_test(&series, lags).expect("engle_test");
+            assert_rel_within(result.statistic, ref_stat, 1e-10, "engle_test statistic");
+            assert_rel_within(result.p_value, ref_p, 1e-8, "engle_test p-value");
+
+            // The statistic does not depend on the unit of the residuals.
+            let scaled = series.mapv(|v| v * 1e-6);
+            let result = engle_test(&scaled, lags).expect("engle_test");
+            assert_rel_within(
+                result.statistic,
+                ref_stat,
+                1e-10,
+                "engle_test statistic, scaled",
+            );
+        }
     }
 }

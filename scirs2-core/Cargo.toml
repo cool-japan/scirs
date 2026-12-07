@@ -133,7 +133,7 @@ scirs2-numpy = { workspace = true, optional = true }  # NumPy integration for Py
 arrow = { workspace = true, optional = true }  # Apache Arrow columnar format
 
 # Embedded systems support (v0.2.0) - no_std compatibility
-libm = { workspace = true, optional = true }  # Math functions for no_std
+libm = { workspace = true }  # Pure-Rust libm: accurate erf/erfc (numeric::erf) and no_std math
 fixed = { workspace = true, optional = true }  # Fixed-point arithmetic
 
 # WASM support - getrandom needs wasm_js feature, uuid needs js feature for wasm32 targets
@@ -174,6 +174,7 @@ statrs = { workspace = true }  # used by the examples only
 criterion = { workspace = true }
 tempfile = { workspace = true }
 proptest = { workspace = true }
+serde_json = { workspace = true }  # tests/erf_reference.rs reads tests/data/erf_reference.json
 # Enable auto-initialize for tests only (not for production builds)
 pyo3 = { workspace = true, features = ["macros", "auto-initialize"] }
 
@@ -182,7 +183,8 @@ default = ["std", "array", "serialization"]  # Enable std and array module by de
 # Core embedded support features (v0.2.0)
 std = []  # Standard library support (default, required for most features)
 alloc = []  # Heap allocation support (requires global allocator in no_std)
-embedded = ["libm"]  # Basic embedded support (no_std + no heap)
+embedded = []  # Basic embedded support (no_std + no heap): gates the `embedded` module; libm is always available
+libm = []  # No-op, kept so that `scirs2-core/libm` still resolves: libm was an optional dependency until 0.6.6
 embedded-alloc = ["alloc", "embedded"]  # Embedded with heap allocator
 fixed-point = ["embedded", "dep:fixed"]  # Fixed-point arithmetic
 ffi = ["std"]  # C ABI FFI for calling SciRS2 from C, Julia, and other languages (requires std)

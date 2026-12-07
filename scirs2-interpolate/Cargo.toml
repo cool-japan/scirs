@@ -38,6 +38,7 @@ oxicuda-solver = { workspace = true, optional = true }
 
 [dev-dependencies]
 approx = { workspace = true }
+serde_json = { workspace = true }
 criterion = { workspace = true }
 plotters = { workspace = true, default-features = false }
 

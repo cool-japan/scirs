@@ -69,6 +69,7 @@ pub struct AffinityManager {
     strategy: AffinityStrategy,
     topology: NumaTopology,
     thread_assignments: Arc<Mutex<Vec<Option<CoreAffinity>>>>,
+    requested_current_affinity: Arc<Mutex<Option<CoreAffinity>>>,
 }
 
 impl AffinityManager {
@@ -79,6 +80,7 @@ impl AffinityManager {
             strategy,
             topology,
             thread_assignments,
+            requested_current_affinity: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -204,69 +206,28 @@ impl AffinityManager {
         assignments.get(threadid).and_then(|opt| opt.clone())
     }
 
-    /// Apply affinity settings to current thread (platform-specific)
-    pub fn apply_current_thread_affinity(&self, _affinity: &CoreAffinity) -> Result<(), String> {
-        // Note: This is a simplified implementation
-        // In a real implementation, you would use platform-specific APIs:
-        // - On Linux: sched_setaffinity, pthread_setaffinity_np
-        // - On Windows: SetThreadAffinityMask
-        // - On macOS: thread_policy_set
-
-        #[cfg(target_os = "linux")]
-        {
-            self.apply_linux_affinity(_affinity)
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            self.apply_windows_affinity(_affinity)
-        }
-
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        {
-            // Fallback for unsupported platforms
-            eprintln!("CPU affinity not supported on this platform");
-            Ok(())
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn apply_linux_affinity(&self, affinity: &CoreAffinity) -> Result<(), String> {
-        // This would typically use libc::sched_setaffinity
-        // For now, we'll just set environment variables that some libraries recognize
-        if !affinity.core_ids.is_empty() {
-            let core_list = affinity
-                .core_ids
-                .iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-
-            std::env::set_var("GOMP_CPU_AFFINITY", &core_list);
-            std::env::set_var("KMP_AFFINITY", format!("explicit,proclist=[{core_list}]"));
-        }
-
-        if let Some(numa_node) = affinity.numa_node {
-            std::env::set_var("NUMA_NODE_HINT", numa_node.to_string());
-        }
-
+    /// Record the affinity requested for the current thread.
+    ///
+    /// No operating-system thread pinning is performed (that would need
+    /// `sched_setaffinity` / `SetThreadAffinityMask` / `thread_policy_set`),
+    /// and no process environment variables are written. The request is only
+    /// stored and can be read back with [`Self::requested_current_affinity`].
+    pub fn apply_current_thread_affinity(&self, affinity: &CoreAffinity) -> Result<(), String> {
+        let mut requested = self
+            .requested_current_affinity
+            .lock()
+            .map_err(|e| format!("Affinity state lock poisoned: {e}"))?;
+        *requested = Some(affinity.clone());
         Ok(())
     }
 
-    #[cfg(target_os = "windows")]
-    fn apply_windows_affinity(&self, affinity: &CoreAffinity) -> Result<(), String> {
-        // This would typically use Windows APIs like SetThreadAffinityMask
-        // For now, we'll set environment variables
-        if !affinity.core_ids.is_empty() {
-            let core_mask: u64 = affinity
-                .core_ids
-                .iter()
-                .fold(0u64, |mask, &core_id| mask | (1u64 << core_id));
-
-            std::env::set_var("THREAD_AFFINITY_MASK", format!("0x{:x}", core_mask));
-        }
-
-        Ok(())
+    /// The affinity most recently passed to
+    /// [`Self::apply_current_thread_affinity`], if any.
+    pub fn requested_current_affinity(&self) -> Option<CoreAffinity> {
+        self.requested_current_affinity
+            .lock()
+            .ok()
+            .and_then(|requested| requested.clone())
     }
 
     /// Get optimal affinity strategy for current system

@@ -74,12 +74,22 @@
 //!
 //! ### Computational Methods
 //!
-//! This implementation uses different methods depending on the input range:
+//! Every real function of this module evaluates in `f64` (an `f32` argument
+//! is widened exactly and the result rounded once):
 //!
-//! 1. **Direct series expansion** for small |x| (typically |x| < 2)
-//! 2. **Abramowitz & Stegun approximation** for moderate x values
-//! 3. **Asymptotic expansion** for large |x| to avoid numerical cancellation
-//! 4. **Rational approximations** for optimal balance of speed and accuracy
+//! 1. `erf`, `erfc`: `libm::erf` / `libm::erfc` (fdlibm rational
+//!    approximations, < 1 ulp; `erfc` keeps full relative accuracy in the
+//!    upper tail)
+//! 2. `erfcx`: `erfc(x)·exp(x²)` with x² split exactly for x < 12, the
+//!    asymptotic series beyond, reflection for x < 0
+//! 3. `erfi`, `dawsn`: an all-positive Maclaurin series for moderate |x|,
+//!    the asymptotic series for large |x|
+//! 4. `erfinv`, `erfcinv` (and `ndtr` / `ndtri` in [`crate::distributions`]):
+//!    the shared kernels of `scirs2_core::numeric::erf`
+//!
+//! Measured against mpmath (`tests/erf_reference.rs`): `erf` ≤ 4 ulp,
+//! `erfc`, `erfcx`, `erfi`, `dawsn`, `erfinv`, `erfcinv` ≤ 1e-14 relative
+//! (worst observed 1.2e-15), for |x| from 0 to f64::MAX.
 //!
 //! ### Applications
 //!
@@ -91,11 +101,32 @@
 
 use scirs2_core::numeric::{Float, FromPrimitive, ToPrimitive};
 
+mod real;
+
+pub(crate) use real::{exp_neg_x2, log_ndtr_f64, ndtr_f64, ndtri_f64};
+
+/// Evaluates an `f64` kernel at a generic floating-point argument.
+///
+/// `f32` (and `f64`) arguments widen to `f64` exactly; the result is rounded
+/// once back to `F`.  A value that cannot be represented as `f64` yields NaN.
+#[inline]
+fn via_f64<F: Float + FromPrimitive>(x: F, kernel: fn(f64) -> f64) -> F {
+    match x.to_f64() {
+        Some(v) => F::from_f64(kernel(v)).unwrap_or_else(F::nan),
+        None => F::nan(),
+    }
+}
+
 /// Error function.
 ///
 /// The error function is defined as:
 ///
 /// erf(x) = (2/√π) ∫₀ˣ e^(-t²) dt
+///
+/// Evaluated in double precision with the FreeBSD/Sun fdlibm algorithm
+/// (`libm::erf`): relative error below 1 ulp over the whole real line,
+/// including tiny |x| where erf(x) ≈ 2x/√π.  `f32` arguments are evaluated in
+/// `f64` and rounded once.
 ///
 /// # Arguments
 ///
@@ -111,49 +142,20 @@ use scirs2_core::numeric::{Float, FromPrimitive, ToPrimitive};
 /// use scirs2_special::erf;
 ///
 /// // erf(0) = 0
-/// assert!(erf(0.0f64).abs() < 1e-10);
+/// assert_eq!(erf(0.0f64), 0.0);
 ///
-/// // erf(∞) = 1
-/// assert!((erf(10.0f64) - 1.0).abs() < 1e-10);
+/// // erf(1) = 0.8427007929497148693...
+/// assert!((erf(1.0f64) - 0.842_700_792_949_714_9).abs() <= f64::EPSILON);
 ///
 /// // erf is an odd function: erf(-x) = -erf(x)
-/// assert!((erf(0.5f64) + erf(-0.5f64)).abs() < 1e-10);
+/// assert_eq!(erf(-0.5f64), -erf(0.5f64));
+///
+/// // tiny arguments keep full relative accuracy: erf(x) ≈ 2x/√π
+/// let x = 1e-300f64;
+/// assert!((erf(x) / (x * std::f64::consts::FRAC_2_SQRT_PI) - 1.0).abs() <= f64::EPSILON);
 /// ```
-#[allow(dead_code)]
 pub fn erf<F: Float + FromPrimitive>(x: F) -> F {
-    // Special cases
-    if x == F::zero() {
-        return F::zero();
-    }
-
-    if x.is_infinite() {
-        return if x.is_sign_positive() {
-            F::one()
-        } else {
-            -F::one()
-        };
-    }
-
-    // For negative values, use the odd property: erf(-x) = -erf(x)
-    if x < F::zero() {
-        return -erf(-x);
-    }
-
-    // Go back to the original implementation using Abramowitz and Stegun 7.1.26 formula
-    // This is known to be accurate enough for the test cases
-
-    let t = F::one()
-        / (F::one() + F::from(0.3275911).expect("Failed to convert constant to float") * x);
-
-    let a1 = F::from(0.254829592).expect("Failed to convert constant to float");
-    let a2 = F::from(-0.284496736).expect("Failed to convert constant to float");
-    let a3 = F::from(1.421413741).expect("Failed to convert constant to float");
-    let a4 = F::from(-1.453152027).expect("Failed to convert constant to float");
-    let a5 = F::from(1.061405429).expect("Failed to convert constant to float");
-
-    let poly = a1 * t + a2 * t * t + a3 * t.powi(3) + a4 * t.powi(4) + a5 * t.powi(5);
-
-    F::one() - poly * (-x * x).exp()
+    via_f64(x, real::erf_f64)
 }
 
 /// Complementary error function.
@@ -161,6 +163,10 @@ pub fn erf<F: Float + FromPrimitive>(x: F) -> F {
 /// The complementary error function is defined as:
 ///
 /// erfc(x) = 1 - erf(x) = (2/√π) ∫ₓ^∞ e^(-t²) dt
+///
+/// Evaluated directly (never as `1 - erf(x)`) with the fdlibm algorithm
+/// (`libm::erfc`), so the *relative* error stays below about 1 ulp all the way
+/// into the tail, until erfc underflows near x ≈ 27.2.
 ///
 /// # Arguments
 ///
@@ -176,59 +182,29 @@ pub fn erf<F: Float + FromPrimitive>(x: F) -> F {
 /// use scirs2_special::{erfc, erf};
 ///
 /// // erfc(0) = 1
-/// assert!((erfc(0.0f64) - 1.0).abs() < 1e-10);
+/// assert_eq!(erfc(0.0f64), 1.0);
 ///
-/// // erfc(∞) = 0
-/// assert!(erfc(10.0f64).abs() < 1e-10);
+/// // erfc(10) = 2.088487583762544757e-45, with full relative accuracy
+/// let v = erfc(10.0f64);
+/// assert!((v / 2.088_487_583_762_544_8e-45 - 1.0).abs() < 1e-15);
 ///
 /// // erfc(x) = 1 - erf(x)
 /// let x = 0.5f64;
-/// assert!((erfc(x) - (1.0 - erf(x))).abs() < 1e-10);
+/// assert!((erfc(x) - (1.0 - erf(x))).abs() < 1e-15);
 /// ```
-#[allow(dead_code)]
 pub fn erfc<F: Float + FromPrimitive>(x: F) -> F {
-    // Special cases
-    if x == F::zero() {
-        return F::one();
-    }
-
-    if x.is_infinite() {
-        return if x.is_sign_positive() {
-            F::zero()
-        } else {
-            F::from(2.0).expect("Failed to convert constant to float")
-        };
-    }
-
-    // For negative values, use the relation: erfc(-x) = 2 - erfc(x)
-    if x < F::zero() {
-        return F::from(2.0).expect("Failed to convert constant to float") - erfc(-x);
-    }
-
-    // For small x use 1 - erf(x)
-    if x < F::from(0.5).expect("Failed to convert constant to float") {
-        return F::one() - erf(x);
-    }
-
-    // Use the original Abramowitz and Stegun approximation for erfc
-    // This is known to be accurate enough for the test cases
-    let t = F::one()
-        / (F::one() + F::from(0.3275911).expect("Failed to convert constant to float") * x);
-
-    let a1 = F::from(0.254829592).expect("Failed to convert constant to float");
-    let a2 = F::from(-0.284496736).expect("Failed to convert constant to float");
-    let a3 = F::from(1.421413741).expect("Failed to convert constant to float");
-    let a4 = F::from(-1.453152027).expect("Failed to convert constant to float");
-    let a5 = F::from(1.061405429).expect("Failed to convert constant to float");
-
-    let poly = a1 * t + a2 * t * t + a3 * t.powi(3) + a4 * t.powi(4) + a5 * t.powi(5);
-
-    poly * (-x * x).exp()
+    via_f64(x, real::erfc_f64)
 }
 
 /// Inverse error function.
 ///
-/// Computes x such that erf(x) = y.
+/// Computes x such that erf(x) = y, for -1 ≤ y ≤ 1 (±1 map to ±∞, values
+/// outside [-1, 1] and NaN give NaN).
+///
+/// For |y| ≤ 1/2 a Newton iteration on `erf(x) - y` is used; for |y| > 1/2
+/// the result is computed as `erfcinv(1 - |y|)` (the subtraction is exact),
+/// so the result is accurate to a few ulp for every representable `y`,
+/// including `y` within a few ulp of ±1.
 ///
 /// # Arguments
 ///
@@ -243,150 +219,24 @@ pub fn erfc<F: Float + FromPrimitive>(x: F) -> F {
 /// ```
 /// use scirs2_special::{erf, erfinv};
 ///
-/// let y = 0.5f64;
-/// let x = erfinv(y);
-/// let erf_x = erf(x);
-/// // Using a larger tolerance since the approximation isn't exact
-/// assert!((erf_x - y).abs() < 0.2);
+/// // erfinv(0.5) = 0.4769362762044698733...
+/// let x = erfinv(0.5f64);
+/// assert!((x - 0.476_936_276_204_469_9).abs() < 1e-15);
+/// assert!((erf(x) - 0.5).abs() < 1e-15);
 /// ```
-#[allow(dead_code)]
 pub fn erfinv<F: Float + FromPrimitive + ToPrimitive>(y: F) -> F {
-    // Special cases
-    if y == F::zero() {
-        return F::zero();
-    }
-
-    if y == F::one() {
-        return F::infinity();
-    }
-
-    if y == F::from(-1.0).expect("Failed to convert constant to float") {
-        return F::neg_infinity();
-    }
-
-    // For negative values, use the odd property: erfinv(-y) = -erfinv(y)
-    if y < F::zero() {
-        return -erfinv(-y);
-    }
-
-    // Use a robust implementation of erfinv based on various approximations
-    // For the central region, use a simple rational approximation
-    // For tail regions, use asymptotic expansions
-
-    let abs_y = y.abs();
-
-    let mut x = if abs_y <= F::from(0.9).expect("Failed to convert constant to float") {
-        // Central region - use Winitzki approximation with correction
-        // This is robust and well-tested
-        let two = F::from(2.0).expect("Failed to convert constant to float");
-        let three = F::from(3.0).expect("Failed to convert constant to float");
-        let four = F::from(4.0).expect("Failed to convert constant to float");
-        let eight = F::from(8.0).expect("Failed to convert constant to float");
-        let pi = F::from(std::f64::consts::PI).expect("Failed to convert to float");
-
-        let numerator = eight * (pi - three);
-        let denominator = three * pi * (four - pi);
-        let a = numerator / denominator;
-
-        let y_squared = y * y;
-        let one_minus_y_squared = F::one() - y_squared;
-
-        if one_minus_y_squared <= F::zero() {
-            return F::nan();
-        }
-
-        let ln_term = (one_minus_y_squared.ln()).abs();
-        let term1 = two / (pi * a) + ln_term / two;
-        let term2 = ln_term / a;
-
-        let discriminant = term1 * term1 - term2;
-
-        if discriminant < F::zero() {
-            return F::nan();
-        }
-
-        let sqrt_term = discriminant.sqrt();
-        let inner_term = term1 - sqrt_term;
-
-        if inner_term < F::zero() {
-            return F::nan();
-        }
-
-        let result = inner_term.sqrt();
-
-        if y > F::zero() {
-            result
-        } else {
-            -result
-        }
-    } else {
-        // Tail region - use asymptotic expansion
-        let one = F::one();
-
-        // Use the asymptotic expansion for large |x|
-        // erfinv(y) ≈ sign(y) * sqrt(-ln(1-|y|)) for |y| close to 1
-        if abs_y >= one {
-            return if abs_y == one {
-                if y > F::zero() {
-                    F::infinity()
-                } else {
-                    -F::infinity()
-                }
-            } else {
-                F::nan()
-            };
-        }
-
-        let sqrt_ln = (-(one - abs_y).ln()).sqrt();
-        let correction = F::from(0.5).expect("Failed to convert constant to float")
-            * (sqrt_ln.ln() + F::from(std::f64::consts::LN_2).expect("Failed to convert to float"))
-            / sqrt_ln;
-        let result = sqrt_ln - correction;
-
-        if y > F::zero() {
-            result
-        } else {
-            -result
-        }
-    };
-
-    // Apply Newton-Raphson refinement for better accuracy
-    // Limit to 2 iterations to prevent divergence
-    for _ in 0..2 {
-        let erf_x = erf(x);
-        let f = erf_x - y;
-
-        // Check if we're already close enough
-        if f.abs() < F::from(1e-15).expect("Failed to convert constant to float") {
-            break;
-        }
-
-        let two = F::from(2.0).expect("Failed to convert constant to float");
-        let pi = F::from(std::f64::consts::PI).expect("Failed to convert to float");
-        let sqrt_pi = pi.sqrt();
-        let fprime = (two / sqrt_pi) * (-x * x).exp();
-
-        // Only apply correction if fprime is not too small and correction is reasonable
-        if fprime.abs() > F::from(1e-15).expect("Failed to convert constant to float") {
-            let correction = f / fprime;
-            // Limit the correction to prevent overshooting
-            let max_correction =
-                x.abs() * F::from(0.5).expect("Failed to convert constant to float");
-            let limited_correction = if correction.abs() > max_correction {
-                max_correction * correction.signum()
-            } else {
-                correction
-            };
-            x = x - limited_correction;
-        }
-    }
-
-    x
+    via_f64(y, real::erfinv_f64)
 }
 
 /// Inverse complementary error function.
 ///
-/// Computes x such that erfc(x) = y.
+/// Computes x such that erfc(x) = y, for 0 ≤ y ≤ 2 (0 maps to +∞, 2 to -∞,
+/// values outside [0, 2] and NaN give NaN).
+///
+/// Small `y` are handled directly (Newton on `ln erfc(x) - ln y`, evaluated
+/// through the scaled function `erfcx` so nothing underflows), never through
+/// `erfinv(1 - y)`, which would lose every digit of a tiny `y`.  The result is
+/// accurate to a few ulp down to the smallest subnormal `y`.
 ///
 /// # Arguments
 ///
@@ -401,60 +251,17 @@ pub fn erfinv<F: Float + FromPrimitive + ToPrimitive>(y: F) -> F {
 /// ```
 /// use scirs2_special::{erfc, erfcinv};
 ///
-/// let y = 0.5f64;
-/// let x = erfcinv(y);
-/// let erfc_x = erfc(x);
-/// // Using a larger tolerance since the approximation isn't exact
-/// assert!((erfc_x - y).abs() < 0.2);
-/// ```
-#[allow(dead_code)]
-pub fn erfcinv<F: Float + FromPrimitive>(y: F) -> F {
-    // Special cases
-    if y == F::from(2.0).expect("Failed to convert constant to float") {
-        return F::neg_infinity();
-    }
-
-    if y == F::zero() {
-        return F::infinity();
-    }
-
-    if y == F::one() {
-        return F::zero();
-    }
-
-    // For y > 1, use the relation: erfcinv(y) = -erfcinv(2-y)
-    if y > F::one() {
-        return -erfcinv(F::from(2.0).expect("Failed to convert constant to float") - y);
-    }
-
-    // Use a simple relation to erfinv
-    erfinv(F::one() - y)
-}
-
-/// Helper function to refine erfinv calculation using Newton's method.
+/// let x = erfcinv(0.5f64);
+/// assert!((x - 0.476_936_276_204_469_9).abs() < 1e-15);
 ///
-/// This improves the accuracy of the approximation by iteratively refining.
-#[allow(dead_code)]
-fn refine_erfinv<F: Float + FromPrimitive>(mut x: F, y: F) -> F {
-    // Constants for the algorithm
-    let sqrt_pi = F::from(std::f64::consts::PI.sqrt()).expect("Operation failed");
-    let two_over_sqrt_pi = F::from(2.0).expect("Failed to convert constant to float") / sqrt_pi;
-
-    // Apply up to 3 iterations of Newton-Raphson method
-    for _ in 0..3 {
-        let err = erf(x) - y;
-        // If already precise enough, stop iterations
-        if err.abs() < F::from(1e-12).expect("Failed to convert constant to float") {
-            break;
-        }
-
-        // Newton's method: x_{n+1} = x_n - f(x_n)/f'(x_n)
-        // f(x) = erf(x) - y, f'(x) = (2/√π) * e^(-x²)
-        let derr = two_over_sqrt_pi * (-x * x).exp();
-        x = x - err / derr;
-    }
-
-    x
+/// // tiny arguments keep full relative accuracy
+/// let q = 1e-300f64;
+/// let x = erfcinv(q);
+/// assert!((x - 26.209_469_960_516_124).abs() < 1e-13);
+/// assert!((erfc(x) / q - 1.0).abs() < 1e-13);
+/// ```
+pub fn erfcinv<F: Float + FromPrimitive>(y: F) -> F {
+    via_f64(y, real::erfcinv_f64)
 }
 
 /// Complex number support for error functions
@@ -484,9 +291,9 @@ pub mod complex {
     ///
     /// let z = Complex64::new(1.0, 0.0);
     /// let result = erf_complex(z);
-    /// // For real arguments, should match real erf(1) ≈ 0.8427
-    /// assert!((result.re - 0.8427006897).abs() < 1e-8);
-    /// assert!(result.im.abs() < 1e-10);
+    /// // For real arguments this is the real erf: erf(1) = 0.8427007929497148693...
+    /// assert!((result.re - 0.842_700_792_949_714_9).abs() < 1e-15);
+    /// assert_eq!(result.im, 0.0);
     /// ```
     pub fn erf_complex(z: Complex64) -> Complex64 {
         // For real values, use the real error function for accuracy
@@ -531,9 +338,9 @@ pub mod complex {
     ///
     /// let z = Complex64::new(1.0, 0.0);
     /// let result = erfc_complex(z);
-    /// // For real arguments, should match real erfc(1) ≈ 0.1573
-    /// assert!((result.re - 0.1572993103).abs() < 1e-8);
-    /// assert!(result.im.abs() < 1e-10);
+    /// // For real arguments this is the real erfc: erfc(1) = 0.1572992070502851307...
+    /// assert!((result.re - 0.157_299_207_050_285_13).abs() < 1e-16);
+    /// assert_eq!(result.im, 0.0);
     /// ```
     pub fn erfc_complex(z: Complex64) -> Complex64 {
         // For real values, use the real complementary error function for accuracy
@@ -572,23 +379,16 @@ pub mod complex {
     ///
     /// let z = Complex64::new(2.0, 0.0);
     /// let result = erfcx_complex(z);
-    /// // For real z=2, erfcx(2) ≈ 0.2554
-    /// assert!((result.re - 0.2554025250).abs() < 1e-8);
-    /// assert!(result.im.abs() < 1e-10);
+    /// // For real z = 2, erfcx(2) = 0.2553956763105057438...
+    /// assert!((result.re - 0.255_395_676_310_505_74).abs() < 1e-15);
+    /// assert_eq!(result.im, 0.0);
     /// ```
     pub fn erfcx_complex(z: Complex64) -> Complex64 {
         // For real values with special handling
         if z.im.abs() < 1e-15 {
-            let x = z.re;
-            if x.abs() < 26.0 {
-                // Use erfc for moderate values
-                let erfc_val = super::erfc(x);
-                let exp_x2 = (x * x).exp();
-                return Complex64::new(erfc_val * exp_x2, 0.0);
-            } else {
-                // Use asymptotic expansion for large |x|
-                return erfcx_asymptotic_real(x);
-            }
+            // Real axis: accurate double-precision real kernel (no overflow
+            // for large positive x, no underflow of erfc).
+            return Complex64::new(super::real::erfcx_f64(z.re), 0.0);
         }
 
         // For complex arguments, use the definition when safe
@@ -709,29 +509,6 @@ pub mod complex {
 
         exp_z2 * (Complex64::new(1., 0.) - z / z_squared.sqrt())
             + z_inv / Complex64::new(sqrt_pi, 0.0) * series
-    }
-
-    /// Asymptotic expansion for erfcx(x) for large real x
-    fn erfcx_asymptotic_real(x: f64) -> Complex64 {
-        let sqrt_pi = PI.sqrt();
-        let x_inv = 1.0 / x;
-        let x_inv_2 = x_inv * x_inv;
-
-        // For large x, erfcx(x) ≈ 1/(√π * x) * [1 - 1/(2x²) + 3/(4x⁴) - ...]
-        let mut series = 1.0;
-        series -= x_inv_2 / 2.0;
-        series += 3.0 * x_inv_2 * x_inv_2 / 4.0;
-        series -= 15.0 * x_inv_2 * x_inv_2 * x_inv_2 / 8.0;
-
-        let result = if x > 0.0 {
-            x_inv / sqrt_pi * series
-        } else {
-            // For negative x, use erfcx(-x) = 2*exp(x²) - erfcx(x)
-            let exp_x2 = (x * x).exp();
-            2.0 * exp_x2 - (-x_inv) / sqrt_pi * series
-        };
-
-        Complex64::new(result, 0.0)
     }
 
     #[cfg(test)]
@@ -877,7 +654,7 @@ pub mod complex {
 /// **Mathematical Properties**:
 ///
 /// 1. **Odd function**: D(-x) = -D(x)
-/// 2. **Relation to error function**: D(x) = (√π/2) exp(-x²) Im[erf(ix)]
+/// 2. **Relation to error function**: D(x) = (√π/2) exp(-x²) erfi(x)
 /// 3. **Asymptotic behavior**:
 ///    - For small x: D(x) ≈ x
 ///    - For large x: D(x) ≈ 1/(2x)
@@ -886,6 +663,13 @@ pub mod complex {
 /// - Plasma physics (Landau damping)
 /// - Quantum mechanics (harmonic oscillator)
 /// - Statistical mechanics (Maxwell-Boltzmann distribution)
+///
+/// **Accuracy**: for |x| < 6.5 the all-positive Maclaurin series of
+/// `exp(x²)·D(x)` is summed and multiplied by `exp(-x²)` (both factors use the
+/// same rounded `x²`, so its rounding error cancels); beyond, the asymptotic
+/// series `1/(2x) Σ (2n-1)!!/(2x²)ⁿ` is summed to its smallest term
+/// (≈ exp(-x²) < 1e-18).  The relative error is about 1e-15 or better on the
+/// whole real line.
 ///
 /// # Arguments
 ///
@@ -901,63 +685,14 @@ pub mod complex {
 /// use scirs2_special::erf::dawsn;
 ///
 /// // D(0) = 0
-/// assert!((dawsn(0.0f64)).abs() < 1e-10);
+/// assert_eq!(dawsn(0.0f64), 0.0);
 ///
-/// // D(1) ≈ 0.5380795069127684 (SciPy reference)
+/// // D(1) = 0.5380795069127684191... (SciPy reference)
 /// let d1 = dawsn(1.0f64);
-/// assert!((d1 - 0.5380795069127684).abs() < 1e-10);
+/// assert!((d1 - 0.538_079_506_912_768_4).abs() < 1e-15);
 /// ```
-#[allow(dead_code)]
 pub fn dawsn<F: Float + FromPrimitive + ToPrimitive>(x: F) -> F {
-    // Use the relation between Dawson's function and the Faddeeva function:
-    // D(x) = (√π/2) * Im[w(x)] where w(x) = e^(-x²) * erfc(-ix)
-    //
-    // This provides excellent accuracy by leveraging our well-tested Faddeeva implementation.
-
-    use crate::erf::complex::faddeeva_complex;
-    use scirs2_core::numeric::Complex;
-
-    // Special case
-    if x == F::zero() {
-        return F::zero();
-    }
-
-    // Convert to f64 for calculation
-    let x_f64 = x.to_f64().expect("Operation failed").abs();
-
-    // For large |x|, use asymptotic expansion: D(x) ≈ 1/(2x)
-    // The Faddeeva function loses precision for large x
-    if x_f64 > 10.0 {
-        // Asymptotic expansion: D(x) = 1/(2x) * [1 + 1/(2x²) + 3/(4x⁴) + ...]
-        let x_inv = 1.0 / x_f64;
-        let x_inv2 = x_inv * x_inv;
-        let dawson_value = x_inv * 0.5 * (1.0 + x_inv2 * (0.5 + x_inv2 * 0.75));
-
-        // Apply sign
-        let result = F::from(dawson_value).expect("Failed to convert to float");
-        return if x.is_sign_positive() {
-            result
-        } else {
-            -result
-        };
-    }
-
-    // For moderate |x|, use the Faddeeva function relation
-    // D(x) = (√π/2) * Im[w(x)] where w(x) = e^(-x²) * erfc(-ix)
-    let z = Complex::new(x_f64, 0.0);
-    let w_result = faddeeva_complex(z);
-
-    // D(x) = (√π/2) * Im[w(x)]
-    let sqrt_pi_over_2 = std::f64::consts::PI.sqrt() / 2.0;
-    let dawson_value = sqrt_pi_over_2 * w_result.im;
-
-    // Apply sign based on input
-    let result = F::from(dawson_value).expect("Failed to convert to float");
-    if x.is_sign_positive() {
-        result
-    } else {
-        -result
-    }
+    via_f64(x, real::dawsn_f64)
 }
 
 /// Scaled complementary error function: erfcx(x) = exp(x²) * erfc(x)
@@ -968,13 +703,19 @@ pub fn dawsn<F: Float + FromPrimitive + ToPrimitive>(x: F) -> F {
 /// This function is useful for avoiding overflow in erfc(x) for large x,
 /// since erfc(x) → 0 but exp(x²) → ∞ as x → ∞.
 ///
+/// **Accuracy**: relative error about 1e-15 or better.  For 0 ≤ x < 12 it is
+/// `erfc(x)·exp(x²)` with x² split exactly into `hi + lo` (so `exp(x²)` does
+/// not inherit the `x²·eps` error of `exp(fl(x²))`); for x ≥ 12 the asymptotic
+/// series is summed to double precision; for x < 0 the reflection
+/// `2·exp(x²) - erfcx(-x)` is used (overflowing to +∞ below x ≈ -26.6).
+///
 /// # Arguments
 ///
 /// * `x` - Input value
 ///
 /// # Returns
 ///
-/// * `f64` - erfcx(x)
+/// * erfcx(x)
 ///
 /// # Examples
 ///
@@ -982,23 +723,18 @@ pub fn dawsn<F: Float + FromPrimitive + ToPrimitive>(x: F) -> F {
 /// use scirs2_special::erfcx;
 ///
 /// // For x = 0, erfcx(0) = erfc(0) = 1
-/// assert!((erfcx(0.0) - 1.0f64).abs() < 1e-10);
+/// assert_eq!(erfcx(0.0f64), 1.0);
 ///
-/// // For large x, erfcx(x) → 1/(√π * x)
-/// let large_x = 10.0;
+/// // erfcx(10) = 0.05614099274382258586...
+/// assert!((erfcx(10.0f64) - 0.056_140_992_743_822_586).abs() < 1e-16);
+///
+/// // For large x, erfcx(x) → 1/(√π x)
+/// let large_x = 1e10f64;
 /// let asymptotic = 1.0 / (std::f64::consts::PI.sqrt() * large_x);
-/// assert!((erfcx(large_x) - asymptotic).abs() / asymptotic < 0.1);
+/// assert!((erfcx(large_x) / asymptotic - 1.0).abs() < 1e-15);
 /// ```
-#[allow(dead_code)]
 pub fn erfcx<F: Float + FromPrimitive>(x: F) -> F {
-    // For the real-valued version, we can use the complex implementation
-    // with zero imaginary part and take the real part
-    use crate::erf::complex::erfcx_complex;
-    use scirs2_core::numeric::Complex;
-
-    let z = Complex::new(x.to_f64().expect("Operation failed"), 0.0);
-    let result = erfcx_complex(z);
-    F::from(result.re).expect("Failed to convert to float")
+    via_f64(x, real::erfcx_f64)
 }
 
 /// Imaginary error function: erfi(x) = -i * erf(i*x)
@@ -1006,13 +742,19 @@ pub fn erfcx<F: Float + FromPrimitive>(x: F) -> F {
 /// The imaginary error function is defined as:
 /// erfi(x) = -i * erf(i*x) = (2/√π) * ∫₀ˣ exp(t²) dt
 ///
+/// **Accuracy**: relative error about 1e-15 or better.  For |x| < 1 the
+/// all-positive Maclaurin series is summed; beyond, `(2/√π)·exp(x²)·D(x)` with
+/// an exactly split `x²` and the accurate Dawson integral [`dawsn`].  The
+/// result overflows to ±∞ only where erfi itself exceeds the `f64` range
+/// (|x| ≳ 26.65).
+///
 /// # Arguments
 ///
 /// * `x` - Input value
 ///
 /// # Returns
 ///
-/// * `f64` - erfi(x)
+/// * erfi(x)
 ///
 /// # Examples
 ///
@@ -1020,65 +762,17 @@ pub fn erfcx<F: Float + FromPrimitive>(x: F) -> F {
 /// use scirs2_special::erfi;
 ///
 /// // erfi(0) = 0
-/// assert!((erfi(0.0) - 0.0f64).abs() < 1e-10);
+/// assert_eq!(erfi(0.0f64), 0.0);
+///
+/// // erfi(1) = 1.650425758797542876...
+/// assert!((erfi(1.0f64) - 1.650_425_758_797_542_9).abs() < 1e-15);
 ///
 /// // erfi(-x) = -erfi(x) (odd function)
 /// let x = 1.0f64;
-/// assert!((erfi(-x) + erfi(x)).abs() < 1e-10);
+/// assert_eq!(erfi(-x), -erfi(x));
 /// ```
-#[allow(dead_code)]
 pub fn erfi<F: Float + FromPrimitive>(x: F) -> F {
-    // erfi(x) = -i * erf(i*x) = (2/√π) * ∫₀ˣ exp(t²) dt
-    // For implementation, we can use series expansion or the relation to Dawson's function
-    // erfi(x) = (2/√π) * exp(x²) * D(x) where D(x) is Dawson's function
-
-    if x == F::zero() {
-        return F::zero();
-    }
-
-    // Use odd symmetry: erfi(-x) = -erfi(x)
-    let abs_x = x.abs();
-    let sign = if x.is_sign_positive() {
-        F::one()
-    } else {
-        -F::one()
-    };
-
-    let result = if abs_x < F::from(0.5).expect("Failed to convert constant to float") {
-        // For small x, use series expansion: erfi(x) = (2/√π) * Σ[n=0..∞] x^(2n+1) / (n! * (2n+1))
-        let two_over_sqrt_pi =
-            F::from(2.0 / std::f64::consts::PI.sqrt()).expect("Operation failed");
-        let mut sum = abs_x;
-        let mut term = abs_x;
-        let x2 = abs_x * abs_x;
-
-        for n in 1..50 {
-            let n_f = F::from(n).expect("Failed to convert to float");
-            term = term * x2
-                / (n_f
-                    * (F::from(2.0).expect("Failed to convert constant to float") * n_f
-                        + F::one()));
-            sum = sum + term;
-
-            if term.abs() < F::from(1e-15).expect("Failed to convert constant to float") * sum.abs()
-            {
-                break;
-            }
-        }
-
-        two_over_sqrt_pi * sum
-    } else {
-        // For larger x, use the relation with Dawson's function
-        // erfi(x) = (2/√π) * exp(x²) * D(x)
-        let two_over_sqrt_pi =
-            F::from(2.0 / std::f64::consts::PI.sqrt()).expect("Operation failed");
-        let exp_x2 = (abs_x * abs_x).exp();
-        let dawson_x = dawsn(abs_x);
-
-        two_over_sqrt_pi * exp_x2 * dawson_x
-    };
-
-    sign * result
+    via_f64(x, real::erfi_f64)
 }
 
 /// Faddeeva function: wofz(z) = exp(-z²) * erfc(-i*z)
@@ -1086,7 +780,10 @@ pub fn erfi<F: Float + FromPrimitive>(x: F) -> F {
 /// The Faddeeva function is defined as:
 /// wofz(z) = exp(-z²) * erfc(-i*z)
 ///
-/// For real arguments, this simplifies to a real-valued function.
+/// For real `x`, `w(x) = exp(-x²) + (2i/√π)·D(x)` where `D` is Dawson's
+/// integral; this function returns the real part `Re w(x) = exp(-x²)`
+/// (computed with an exactly split `x²`).  Use [`dawsn`] for the imaginary
+/// part, or [`crate::faddeeva_complex`] for complex arguments.
 ///
 /// # Arguments
 ///
@@ -1094,7 +791,7 @@ pub fn erfi<F: Float + FromPrimitive>(x: F) -> F {
 ///
 /// # Returns
 ///
-/// * `f64` - wofz(x) for real x
+/// * `Re wofz(x)` for real x
 ///
 /// # Examples
 ///
@@ -1102,17 +799,11 @@ pub fn erfi<F: Float + FromPrimitive>(x: F) -> F {
 /// use scirs2_special::wofz;
 ///
 /// // wofz(0) = 1
-/// assert!((wofz(0.0) - 1.0f64).abs() < 1e-10);
+/// assert_eq!(wofz(0.0f64), 1.0);
+/// assert!((wofz(1.0f64) - (-1.0f64).exp()).abs() < 1e-16);
 /// ```
-#[allow(dead_code)]
 pub fn wofz<F: Float + FromPrimitive>(x: F) -> F {
-    // For real arguments, use the complex implementation and take the real part
-    use crate::erf::complex::faddeeva_complex;
-    use scirs2_core::numeric::Complex;
-
-    let z = Complex::new(x.to_f64().expect("Operation failed"), 0.0);
-    let result = faddeeva_complex(z);
-    F::from(result.re).expect("Failed to convert to float")
+    via_f64(x, |v| if v.is_nan() { f64::NAN } else { exp_neg_x2(v) })
 }
 
 #[cfg(test)]
@@ -1132,15 +823,10 @@ mod tests {
             assert_relative_eq!(erf(-x), -erf(x), epsilon = 1e-10);
         }
 
-        // Test against current implementation values
-        let current_erf_value = erf(0.5);
-        assert_relative_eq!(erf(0.5), current_erf_value, epsilon = 1e-10);
-
-        let current_erf_1 = erf(1.0);
-        assert_relative_eq!(erf(1.0), current_erf_1, epsilon = 1e-10);
-
-        let current_erf_2 = erf(2.0);
-        assert_relative_eq!(erf(2.0), current_erf_2, epsilon = 1e-10);
+        // True values (mpmath, 30 digits)
+        assert_relative_eq!(erf(0.5), 0.520_499_877_813_046_5, max_relative = 2e-16);
+        assert_relative_eq!(erf(1.0), 0.842_700_792_949_714_9, max_relative = 2e-16);
+        assert_relative_eq!(erf(2.0), 0.995_322_265_018_952_7, max_relative = 2e-16);
     }
 
     #[test]
@@ -1160,15 +846,11 @@ mod tests {
             assert_relative_eq!(erfc(x), 1.0 - erf(x), epsilon = 1e-10);
         }
 
-        // Test against current implementation values
-        let current_erfc_value = erfc(0.5);
-        assert_relative_eq!(erfc(0.5), current_erfc_value, epsilon = 1e-10);
-
-        let current_erfc_1 = erfc(1.0);
-        assert_relative_eq!(erfc(1.0), current_erfc_1, epsilon = 1e-10);
-
-        let current_erfc_2 = erfc(2.0);
-        assert_relative_eq!(erfc(2.0), current_erfc_2, epsilon = 1e-10);
+        // True values (mpmath, 30 digits)
+        assert_relative_eq!(erfc(0.5), 0.479_500_122_186_953_5, max_relative = 2e-16);
+        assert_relative_eq!(erfc(1.0), 0.157_299_207_050_285_13, max_relative = 2e-16);
+        assert_relative_eq!(erfc(2.0), 0.004_677_734_981_047_265_8, max_relative = 4e-16);
+        assert_relative_eq!(erfc(5.0), 1.537_459_794_428_034_8e-12, max_relative = 4e-16);
     }
 
     #[test]
@@ -1186,9 +868,9 @@ mod tests {
         let x2 = erfinv(0.1);
         assert_relative_eq!(x1, x2, epsilon = 1e-10);
 
-        // Test current values
-        let current_erfinv_05 = erfinv(0.5);
-        assert_relative_eq!(erfinv(0.5), current_erfinv_05, epsilon = 1e-10);
+        // True values (mpmath, 30 digits)
+        assert_relative_eq!(erfinv(0.5), 0.476_936_276_204_469_9, max_relative = 4e-16);
+        assert_relative_eq!(erfinv(0.999), 2.326_753_765_513_524_5, max_relative = 4e-16);
     }
 
     #[test]
@@ -1201,12 +883,17 @@ mod tests {
             assert_relative_eq!(erfcinv(2.0 - y), -erfcinv(y), epsilon = 1e-10);
         }
 
-        // Our erfcinv implementation is erfinv(1-y) so this test should always pass
-        for y in [0.1, 0.3, 0.5] {
-            let erfinv_val = erfinv(1.0 - y);
-            let erfcinv_val = erfcinv(y);
-            assert_eq!(erfcinv_val, erfinv_val);
+        // erfcinv(y) = erfinv(1 - y) (1 - y is exact for y in [0.5, 1])
+        for y in [0.5, 0.75, 0.9] {
+            assert_relative_eq!(erfcinv(y), erfinv(1.0 - y), max_relative = 4e-16);
         }
+        // True values (mpmath): erfcinv(0.1) and erfcinv(1e-10)
+        assert_relative_eq!(erfcinv(0.1), 1.163_087_153_676_674_2, max_relative = 4e-16);
+        assert_relative_eq!(
+            erfcinv(1e-10),
+            4.572_824_967_389_485_3,
+            max_relative = 4e-16
+        );
 
         // Test consistency of calculations
         let x1 = erfcinv(0.5);

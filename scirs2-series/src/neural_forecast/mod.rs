@@ -318,22 +318,13 @@ pub(crate) mod nn_utils {
         data.mapv(|v| v * range + min_val)
     }
 
-    /// z-score for a confidence level.
+    /// Two-sided normal z-score `Φ⁻¹((1 + confidence) / 2)` for a confidence level (exact).
+    ///
+    /// Returns NaN unless `0 < confidence < 1` (so a caller that skips validation gets NaN
+    /// bounds, never a substituted level); the model `predict_interval` methods reject such
+    /// levels with an error before calling this.
     pub fn z_score_for_confidence<F: Float + FromPrimitive>(confidence: f64) -> F {
-        let z = if confidence >= 0.99 {
-            2.576
-        } else if confidence >= 0.975 {
-            2.241
-        } else if confidence >= 0.95 {
-            1.96
-        } else if confidence >= 0.90 {
-            1.645
-        } else if confidence >= 0.80 {
-            1.282
-        } else {
-            1.0
-        };
-        F::from(z).unwrap_or_else(|| F::one())
+        crate::utils::normal_quantile::z_critical_as::<F>(confidence).unwrap_or_else(F::nan)
     }
 
     /// Compute MSE between two 1-D arrays of equal length.

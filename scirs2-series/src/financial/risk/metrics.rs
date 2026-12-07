@@ -128,10 +128,10 @@ pub fn var_historical<F: Float + Clone>(returns: &Array1<F>, confidence: f64) ->
         ));
     }
 
-    if confidence <= 0.0 || confidence >= 1.0 {
+    if !crate::utils::normal_quantile::in_open_unit(confidence) {
         return Err(TimeSeriesError::InvalidParameter {
             name: "confidence".to_string(),
-            message: "Confidence must be between 0 and 1".to_string(),
+            message: crate::utils::normal_quantile::open_unit_message("confidence", confidence),
         });
     }
 
@@ -217,6 +217,15 @@ pub fn parametric_var<F: Float + Clone + scirs2_core::numeric::FromPrimitive>(
         ));
     }
 
+    // The level must lie strictly inside (0, 1): at 1 the quantile is infinite.
+    let level = confidence_level.to_f64().unwrap_or(f64::NAN);
+    if !crate::utils::normal_quantile::in_open_unit(level) {
+        return Err(TimeSeriesError::InvalidParameter {
+            name: "confidence_level".to_string(),
+            message: crate::utils::normal_quantile::open_unit_message("confidence_level", level),
+        });
+    }
+
     let n = returns.len();
     let mean = returns.sum() / F::from(n).expect("Failed to convert to float");
     let variance = returns
@@ -226,9 +235,9 @@ pub fn parametric_var<F: Float + Clone + scirs2_core::numeric::FromPrimitive>(
         / F::from(n - 1).expect("Failed to convert to float");
     let std_dev = variance.sqrt();
 
-    // Normal distribution inverse CDF approximation
+    // Left-tail normal quantile Φ⁻¹(1 - c)
     let alpha = F::one() - confidence_level;
-    let z_score = normal_inverse_cdf(alpha);
+    let z_score = scirs2_core::numeric::erf::norm_ppf_generic(alpha);
     let var = -(mean + z_score * std_dev);
 
     Ok(var)
@@ -666,32 +675,6 @@ pub fn omega_ratio<F: Float + Clone>(returns: &Array1<F>, threshold: F) -> Resul
     }
 }
 
-/// Approximate normal inverse CDF using Beasley-Springer-Moro algorithm
-fn normal_inverse_cdf<F: Float + scirs2_core::numeric::FromPrimitive>(p: F) -> F {
-    let a0 = const_f64::<F>(2.515517);
-    let a1 = const_f64::<F>(0.802853);
-    let a2 = const_f64::<F>(0.010328);
-    let b1 = const_f64::<F>(1.432788);
-    let b2 = const_f64::<F>(0.189269);
-    let b3 = const_f64::<F>(0.001308);
-
-    let t = if p < const_f64::<F>(0.5) {
-        (-const_f64::<F>(2.0) * (p.ln())).sqrt()
-    } else {
-        (-const_f64::<F>(2.0) * ((F::one() - p).ln())).sqrt()
-    };
-
-    let numerator = a0 + a1 * t + a2 * t.powi(2);
-    let denominator = F::one() + b1 * t + b2 * t.powi(2) + b3 * t.powi(3);
-    let z = t - numerator / denominator;
-
-    if p < const_f64::<F>(0.5) {
-        -z
-    } else {
-        z
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -829,5 +812,33 @@ mod tests {
         // Invalid confidence <= 0
         let result = var_historical(&returns, 0.0);
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod inverse_normal_tests {
+    use super::*;
+    use scirs2_core::ndarray::arr1;
+
+    // returns = [1, -1]: mean 0, sample std sqrt(2); parametric VaR = -z * sqrt(2), z = q(1 - c)
+    // python3 -I -c "from mpmath import mp, mpf, erfinv; mp.dps = 50;
+    //   q = lambda p: mp.sqrt(2) * erfinv(2 * mpf(p) - 1);
+    //   print(mp.nstr(-q(1 - 0.95) * mp.sqrt(2), 20), mp.nstr(-q(1 - 0.975) * mp.sqrt(2), 20))"
+    // (mpmath 1.3.0) -> 2.3261... see constants below
+    #[test]
+    fn parametric_var_uses_exact_quantile() {
+        let returns = arr1(&[1.0_f64, -1.0]);
+        let v95 = parametric_var(&returns, 0.95).expect("var");
+        let v975 = parametric_var(&returns, 0.975).expect("var");
+        let want95 = 1.6448536269514722843_f64 * std::f64::consts::SQRT_2;
+        let want975 = 1.9599639845400538556_f64 * std::f64::consts::SQRT_2;
+        assert!(
+            ((v95 - want95) / want95).abs() < 1e-12,
+            "got {v95}, want {want95}"
+        );
+        assert!(
+            ((v975 - want975) / want975).abs() < 1e-12,
+            "got {v975}, want {want975}"
+        );
     }
 }

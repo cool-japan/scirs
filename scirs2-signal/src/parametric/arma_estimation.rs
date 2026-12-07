@@ -1514,9 +1514,10 @@ fn compute_arma_confidence_intervals(
     standard_errors: &ARMAStandardErrors,
     confidence_level: f64,
 ) -> SignalResult<ARMAConfidenceIntervals> {
-    // Critical value for confidence interval (e.g., 1.96 for 95% CI)
+    // Critical value for confidence interval (e.g., 1.96 for 95% CI), taken from the
+    // upper tail so no `1 - alpha / 2` is formed.
     let alpha = 1.0 - confidence_level;
-    let z_critical = normal_quantile(1.0 - alpha / 2.0);
+    let z_critical = scirs2_core::numeric::erf::norm_isf(alpha / 2.0);
 
     // AR confidence intervals
     let p = params.ar_coeffs.len();
@@ -1550,53 +1551,48 @@ fn compute_arma_confidence_intervals(
     })
 }
 
-/// Approximate quantile function for standard normal distribution
-///
-/// Uses rational approximation for the inverse of the standard normal CDF.
-/// Accurate to about 5 decimal places.
-fn normal_quantile(p: f64) -> f64 {
-    if p <= 0.0 || p >= 1.0 {
-        return if p <= 0.0 {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        };
-    }
-
-    // For p near 0.5, use simple approximation
-    if (p - 0.5).abs() < 0.42 {
-        // Central region: use polynomial approximation
-        let q = p - 0.5;
-        let r = q * q;
-        let num = ((((-25.44106049637) * r + 41.39119773534) * r + (-18.61500062529)) * r
-            + 2.50662823884)
-            * q;
-        let den = ((((3.13082909833) * r + (-21.06224101826)) * r + 23.08336743743) * r
-            + (-8.47351093090))
-            * r
-            + 1.0;
-        return num / den;
-    }
-
-    // Tail regions: use different approximation
-    let q = if p < 0.5 { p } else { 1.0 - p };
-    let r = (-2.0 * q.ln()).sqrt();
-
-    let num = ((2.32121276858) * r + 0.30119479853) * r + 4.85014127135;
-    let den = (1.28776170681) * r + 3.54388924762;
-
-    let x = num / (r + den);
-
-    if p < 0.5 {
-        -x
-    } else {
-        x
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_arma_confidence_critical_values_match_scipy() {
+        // Truth (SciPy 1.17.0):
+        //   python3 -c "import scipy.stats as st; [print(repr(float(st.norm.isf((1.0 - l) / 2.0))))
+        //   for l in (0.95, 0.999999, 0.9999999998)]"
+        let params = ARMAParameters {
+            ar_coeffs: Array1::from_vec(vec![0.0]),
+            ma_coeffs: Array1::from_vec(vec![0.0]),
+            variance: 1.0,
+            noise_variance: 1.0,
+            likelihood: 0.0,
+            convergence_info: ConvergenceInfo {
+                converged: true,
+                iterations: 1,
+                final_gradient_norm: 0.0,
+                final_step_size: 0.0,
+            },
+        };
+        let standard_errors = ARMAStandardErrors {
+            ar_se: Array1::from_vec(vec![1.0]),
+            ma_se: Array1::from_vec(vec![1.0]),
+            variance_se: 1.0,
+        };
+        let cases = [
+            (0.95_f64, 1.959_963_984_540_054_f64),
+            (0.999_999, 4.891_638_475_692_932_5),
+            (0.999_999_999_8, 6.361_340_889_697_422),
+        ];
+        for (level, want) in cases {
+            let ci = compute_arma_confidence_intervals(&params, &standard_errors, level)
+                .expect("valid inputs");
+            let z = ci.ar_ci[[0, 1]];
+            assert!(
+                ((z - want) / want).abs() < 1e-12,
+                "z({level}) = {z:e}, want {want:e}"
+            );
+        }
+    }
 
     fn make_test_result(
         ar_coeffs: Vec<f64>,

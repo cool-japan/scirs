@@ -324,89 +324,68 @@ impl BayesianOptimizer {
             .collect()
     }
 
-    /// Standard normal CDF approximation
+    /// Standard normal CDF (accurate in both tails).
     fn normal_cdf(&self, x: f64) -> f64 {
-        0.5 * (1.0 + self.erf(x / 2.0_f64.sqrt()))
+        scirs2_core::numeric::erf::norm_cdf(x)
     }
 
-    /// Standard normal PDF
+    /// Standard normal PDF.
     fn normal_pdf(&self, x: f64) -> f64 {
-        (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt()
+        scirs2_core::numeric::erf::norm_pdf(x)
     }
 
-    /// Error function approximation
-    fn erf(&self, x: f64) -> f64 {
-        let a1 = 0.254829592;
-        let a2 = -0.284496736;
-        let a3 = 1.421413741;
-        let a4 = -1.453152027;
-        let a5 = 1.061405429;
-        let p = 0.3275911;
-
-        let sign = if x < 0.0 { -1.0 } else { 1.0 };
-        let x = x.abs();
-
-        let t = 1.0 / (1.0 + p * x);
-        let y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * (-x * x).exp();
-
-        sign * y
-    }
-
-    /// Inverse normal CDF approximation
+    /// Inverse standard normal CDF `Phi^-1(p)` (accurate to a few ulps); `-inf` at 0, `+inf` at 1.
     fn inverse_normal_cdf(&self, p: f64) -> f64 {
-        if p <= 0.0 {
-            return f64::NEG_INFINITY;
+        scirs2_core::numeric::erf::norm_ppf(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_inverse_normal_cdf_matches_scipy() {
+        // Truth (SciPy 1.17.0):
+        //   python3 -c "import scipy.stats as st; [print(repr(float(st.norm.ppf(p)))) for p in
+        //   (0.975, 0.5 + 1e-6, 1e-10)]"
+        let opt = BayesianOptimizer::new(
+            vec!["p".to_string()],
+            AcquisitionFunction::ExpectedImprovement,
+            Some(0),
+        );
+        let cases = [
+            (0.975_f64, 1.959_963_984_540_054_f64),
+            (0.5 + 1e-6, 2.506_628_274_705_705_2e-6),
+            (1e-10, -6.361_340_902_404_056),
+        ];
+        for (p, want) in cases {
+            let got = opt.inverse_normal_cdf(p);
+            assert!(
+                ((got - want) / want).abs() < 1e-12,
+                "inverse_normal_cdf({p:e}) = {got:e}, want {want:e}"
+            );
         }
-        if p >= 1.0 {
-            return f64::INFINITY;
-        }
-        if (p - 0.5).abs() < 1e-10 {
-            return 0.0;
-        }
+        assert_eq!(opt.inverse_normal_cdf(0.0), f64::NEG_INFINITY);
+        assert_eq!(opt.inverse_normal_cdf(1.0), f64::INFINITY);
+    }
 
-        let a0 = -3.969683028665376e+01;
-        let a1 = 2.209460984245205e+02;
-        let a2 = -2.759285104469687e+02;
-        let a3 = 1.383_577_518_672_69e2;
-        let a4 = -3.066479806614716e+01;
-        let a5 = 2.506628277459239e+00;
-
-        let b1 = -5.447609879822406e+01;
-        let b2 = 1.615858368580409e+02;
-        let b3 = -1.556989798598866e+02;
-        let b4 = 6.680131188771972e+01;
-        let b5 = -1.328068155288572e+01;
-
-        let c0 = -7.784894002430293e-03;
-        let c1 = -3.223964580411365e-01;
-        let c2 = -2.400758277161838e+00;
-        let c3 = -2.549732539343734e+00;
-        let c4 = 4.374664141464968e+00;
-        let c5 = 2.938163982698783e+00;
-
-        let d1 = 7.784695709041462e-03;
-        let d2 = 3.224671290700398e-01;
-        let d3 = 2.445134137142996e+00;
-        let d4 = 3.754408661907416e+00;
-
-        let p_low = 0.02425;
-        let p_high = 1.0 - p_low;
-
-        if p < p_low {
-            let q = (-2.0 * p.ln()).sqrt();
-            return (((((c0 * q + c1) * q + c2) * q + c3) * q + c4) * q + c5)
-                / ((((d1 * q + d2) * q + d3) * q + d4) * q + 1.0);
-        }
-
-        if p <= p_high {
-            let q = p - 0.5;
-            let r = q * q;
-            return (((((a0 * r + a1) * r + a2) * r + a3) * r + a4) * r + a5) * q
-                / (((((b1 * r + b2) * r + b3) * r + b4) * r + b5) * r + 1.0);
-        }
-
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        -(((((c0 * q + c1) * q + c2) * q + c3) * q + c4) * q + c5)
-            / ((((d1 * q + d2) * q + d3) * q + d4) * q + 1.0)
+    #[test]
+    fn test_expected_improvement_far_lower_tail() {
+        // Truth (mpmath 1.3.0, 40 digits):
+        //   from mpmath import mp, ncdf, npdf; mp.dps = 40
+        //   npdf(-8) + (-8)*ncdf(-8) = 7.550262411946498913738848e-17   (z = -8, sigma = 1)
+        let opt = BayesianOptimizer::new(
+            vec!["p".to_string()],
+            AcquisitionFunction::ExpectedImprovement,
+            Some(0),
+        );
+        let ei = opt.expected_improvement(-8.0, 1.0, 0.0);
+        let want = 7.550_262_411_946_499e-17_f64;
+        assert!(((ei - want) / want).abs() < 1e-12, "ei = {ei:e}");
+        // Lower tail of the normal CDF keeps relative accuracy as well.
+        let cdf = opt.normal_cdf(-8.0);
+        let want_cdf = 6.220_960_574_271_784e-16_f64;
+        assert!(((cdf - want_cdf) / want_cdf).abs() < 1e-12, "cdf = {cdf:e}");
     }
 }

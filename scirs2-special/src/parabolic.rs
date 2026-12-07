@@ -107,19 +107,21 @@ fn pbdv_2(x: f64) -> SpecialResult<(f64, f64)> {
 /// Implementation of D_{-1}(x) for v = -1
 #[allow(dead_code)]
 fn pbdv_m1(x: f64) -> SpecialResult<(f64, f64)> {
-    // D_{-1}(x) = (√(π/2) * e^(x²/4) * [1 - erf(x/√2)]) - x*e^(-x²/4)/2
-    let x2 = x * x;
+    // D_{-1}(x) = √(π/2) · e^(x²/4) · erfc(x/√2)
     let sqrt_pi_over_2 = (PI / 2.0).sqrt();
-    let exp_pos = (x2 / 4.0).exp();
-    let exp_neg = (-x2 / 4.0).exp();
+    let exp_neg = (-x * x / 4.0).exp();
+    let z = x / SQRT_2;
 
-    // Error function approximation
-    let erf_val = erf_approx(x / SQRT_2);
+    let d = if z <= 0.0 {
+        // erfc(z) ∈ [1, 2]: no underflow, no cancellation
+        sqrt_pi_over_2 * (x * x / 4.0).exp() * crate::erf::erfc(z)
+    } else {
+        // e^(x²/4)·erfc(x/√2) = erfcx(x/√2)·e^(-x²/4): no overflow / underflow
+        sqrt_pi_over_2 * crate::erf::erfcx(z) * exp_neg
+    };
 
-    let d = sqrt_pi_over_2 * exp_pos * (1.0 - erf_val) - x * exp_neg / 2.0;
-
-    // Derivative calculation
-    let dp = x * d / 2.0 + exp_neg;
+    // D_v'(x) = (x/2)·D_v(x) - D_{v+1}(x), with D_0(x) = e^(-x²/4)
+    let dp = x * d / 2.0 - exp_neg;
 
     Ok((d, dp))
 }
@@ -127,12 +129,14 @@ fn pbdv_m1(x: f64) -> SpecialResult<(f64, f64)> {
 /// Implementation of D_{-2}(x) for v = -2
 #[allow(dead_code)]
 fn pbdv_m2(x: f64) -> SpecialResult<(f64, f64)> {
-    // D_{-2}(x) can be calculated using recurrence relations with D_{-1} and D_0
+    // Recurrence D_{v+1} - x·D_v + v·D_{v-1} = 0 at v = -1:
+    // D_{-2}(x) = D_0(x) - x·D_{-1}(x)
     let (d_m1, _) = pbdv_m1(x)?;
     let (d_0, _) = pbdv_0(x)?;
 
-    let d = x * d_m1 - d_0;
-    let dp = d_m1 - x * d / 2.0;
+    let d = d_0 - x * d_m1;
+    // D_v'(x) = (x/2)·D_v(x) - D_{v+1}(x)
+    let dp = x * d / 2.0 - d_m1;
 
     Ok((d, dp))
 }
@@ -1144,68 +1148,6 @@ fn factorial(n: usize) -> f64 {
     }
 }
 
-// Helper function to approximate error function with improved accuracy and stability
-#[allow(dead_code)]
-fn erf_approx(x: f64) -> f64 {
-    // Special cases
-    if x == 0.0 {
-        return 0.0;
-    }
-
-    if !x.is_finite() {
-        return if x.is_sign_positive() { 1.0 } else { -1.0 };
-    }
-
-    // Extremely large values of |x|
-    if x.abs() > 6.0 {
-        return if x > 0.0 { 1.0 } else { -1.0 };
-    }
-
-    // A more accurate approximation based on Abramowitz and Stegun (1964)
-    // with optimized parameters for floating-point arithmetic stability
-    if x.abs() <= 0.5 {
-        // Use Taylor series expansion for small |x|
-        // erf(x) ≈ (2/sqrt(π)) * x * (1 - x²/3 + x⁴/10 - x⁶/42 + x⁸/216 - ...)
-        let x2 = x * x;
-        let x4 = x2 * x2;
-        let x6 = x4 * x2;
-        let x8 = x4 * x4;
-
-        let two_over_sqrt_pi = 2.0 / PI.sqrt();
-
-        x * two_over_sqrt_pi * (1.0 - x2 / 3.0 + x4 / 10.0 - x6 / 42.0 + x8 / 216.0)
-    } else {
-        // For larger |x|, use the approximation from Numerical Recipes
-        let z = x.abs();
-        let t = 1.0 / (1.0 + 0.5 * z);
-
-        // More accurate coefficients for better stability
-        let tau = t
-            * (-z * z - 1.26551223
-                + t * (1.00002368
-                    + t * (0.37409196
-                        + t * (0.09678418
-                            + t * (-0.18628806
-                                + t * (0.27886807
-                                    + t * (-1.13520398
-                                        + t * (1.48851587
-                                            + t * (-0.82215223 + t * 0.17087277)))))))));
-
-        let result = if x >= 0.0 { 1.0 - tau } else { tau - 1.0 };
-
-        // Check for underflow or near-zero values
-        if result.abs() < 1e-16 {
-            if x >= 0.0 {
-                1.0
-            } else {
-                -1.0
-            }
-        } else {
-            result
-        }
-    }
-}
-
 // Log factorial function for use with very large factorials
 #[allow(dead_code)]
 fn log_factorial(n: usize) -> f64 {
@@ -1215,4 +1157,85 @@ fn log_factorial(n: usize) -> f64 {
 
     // Use gammaln for log(n!)
     gammaln(n as f64 + 1.0)
+}
+
+#[cfg(test)]
+mod erf_based_order_tests {
+    use super::pbdv;
+
+    /// D_{-1} and D_{-2} (built on erfc / erfcx) against mpmath `pcfd` and its
+    /// numerical derivative (25 digits).
+    #[test]
+    fn pbdv_negative_one_and_two_match_mpmath() {
+        let cases: [(f64, f64, f64, f64, f64); 8] = [
+            (
+                -1.0,
+                -1.5,
+                4.105_366_735_275_280_6,
+                -3.648_807_876_187_383_5,
+                1e-14,
+            ),
+            (
+                -1.0,
+                0.5,
+                0.823_268_218_178_030_05,
+                -0.733_596_008_268_968_27,
+                1e-14,
+            ),
+            (
+                -1.0,
+                2.0,
+                0.155_013_076_597_330_83,
+                -0.212_866_364_574_111_5,
+                1e-14,
+            ),
+            (
+                -1.0,
+                10.0,
+                1.375_303_588_825_587e-12,
+                -7.011_425_920_836_085_6e-12,
+                1e-13,
+            ),
+            (
+                -2.0,
+                -1.5,
+                6.727_832_927_643_844,
+                -9.151_241_431_008_163,
+                1e-14,
+            ),
+            (
+                -2.0,
+                0.5,
+                0.527_778_953_724_460_76,
+                -0.691_323_479_746_914_9,
+                1e-14,
+            ),
+            (
+                -2.0,
+                2.0,
+                0.057_853_287_976_780_669,
+                -0.097_159_788_620_550_158,
+                1e-13,
+            ),
+            // D_{-2}(10) = D_0 - 10·D_{-1} cancels ~2 digits
+            (
+                -2.0,
+                10.0,
+                1.349_079_767_081_506_6e-13,
+                -7.007_637_052_848_337e-13,
+                1e-11,
+            ),
+        ];
+        for &(v, x, d_ref, dp_ref, tol) in &cases {
+            let (d, dp) = pbdv(v, x).expect("pbdv must succeed");
+            assert!(
+                ((d - d_ref) / d_ref).abs() < tol,
+                "D_{v}({x}) = {d:e}, want {d_ref:e}"
+            );
+            assert!(
+                ((dp - dp_ref) / dp_ref).abs() < tol,
+                "D_{v}'({x}) = {dp:e}, want {dp_ref:e}"
+            );
+        }
+    }
 }

@@ -146,9 +146,9 @@ fn test_erfinv_wgpu_batch() {
         |ys: Vec<f64>| {
             assert_eq!(ys.len(), xs.len());
             for (i, (y, e)) in ys.iter().zip(expected.iter()).enumerate() {
-                // f32 shader → tolerate up to 0.01 absolute error
+                // f32 Giles shader: ~1e-7 relative (device log permitting)
                 assert!(
-                    (y - e).abs() < 0.01,
+                    (y - e).abs() < 1e-5,
                     "erfinv(xs[{}]={}) = {} (expected {})",
                     i,
                     xs[i],
@@ -169,4 +169,61 @@ fn test_empty_input() {
         Err(WgslDispatchError::GpuNotAvailable) => {}
         Err(e) => panic!("unexpected error on empty input: {:?}", e),
     }
+}
+
+/// Relative accuracy of the f32 erf / erfc / erfinv shaders (fdlibm port and
+/// Giles' approximation) against the f64 scalar functions evaluated at the
+/// same f32-rounded inputs, including tiny arguments (erf) and the upper tail
+/// (erfc), where the former A&S 7.1.26 / Winitzki shaders had no relative
+/// accuracy.  The 2e-5 bound leaves room for the device `exp` / `log`
+/// (WGSL allows 3 + 2|x| ULP for `exp`).
+#[test]
+fn test_erf_family_wgpu_relative_accuracy() {
+    let xs = vec![
+        1e-6_f64, -1e-4, 0.01, 0.3, 0.84, 0.85, 1.2, 1.3, 2.0, 2.9, 3.5, 4.0, 6.0, 8.0, 9.0, -0.5,
+        -2.0,
+    ];
+    let rounded: Vec<f64> = xs.iter().map(|&x| f64::from(x as f32)).collect();
+    let tol = 2e-5;
+    gpu_test!(
+        "test_erf_family_wgpu_relative_accuracy(erf)",
+        erf_batch_wgpu(&xs),
+        |ys: Vec<f64>| {
+            for (x, y) in rounded.iter().zip(ys.iter()) {
+                let want = scirs2_special::erf(*x);
+                assert!(
+                    ((y - want) / want).abs() < tol,
+                    "erf_wgpu({x:e}) = {y:e}, want {want:e}"
+                );
+            }
+        }
+    );
+    gpu_test!(
+        "test_erf_family_wgpu_relative_accuracy(erfc)",
+        erfc_batch_wgpu(&xs),
+        |ys: Vec<f64>| {
+            for (x, y) in rounded.iter().zip(ys.iter()) {
+                let want = scirs2_special::erfc(*x);
+                assert!(
+                    ((y - want) / want).abs() < tol,
+                    "erfc_wgpu({x:e}) = {y:e}, want {want:e}"
+                );
+            }
+        }
+    );
+    let ps = vec![1e-6_f64, 0.01, 0.3, 0.5, -0.7, 0.9, 0.99, 0.9999, -0.999_99];
+    let ps_rounded: Vec<f64> = ps.iter().map(|&p| f64::from(p as f32)).collect();
+    gpu_test!(
+        "test_erf_family_wgpu_relative_accuracy(erfinv)",
+        erfinv_batch_wgpu(&ps),
+        |ys: Vec<f64>| {
+            for (p, y) in ps_rounded.iter().zip(ys.iter()) {
+                let want = scirs2_special::erfinv(*p);
+                assert!(
+                    ((y - want) / want).abs() < tol,
+                    "erfinv_wgpu({p:e}) = {y:e}, want {want:e}"
+                );
+            }
+        }
+    );
 }

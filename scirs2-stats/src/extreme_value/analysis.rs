@@ -537,29 +537,11 @@ pub fn return_level_confidence(
         ));
     }
 
-    // z_{1-α/2} from normal distribution (pre-computed for common alpha values)
-    let z = normal_quantile(1.0 - alpha / 2.0);
+    // z_{1-α/2} = isf(α/2), without forming 1 - α/2
+    let z = scirs2_core::numeric::erf::norm_isf(alpha / 2.0);
     let half_width = z * var_rl.sqrt();
 
     Ok((estimate - half_width, estimate, estimate + half_width))
-}
-
-/// Approximate normal quantile (Beasley–Springer–Moro algorithm).
-fn normal_quantile(p: f64) -> f64 {
-    // Rational approximation from Abramowitz & Stegun 26.2.17
-    let p = p.clamp(1e-15, 1.0 - 1e-15);
-    let q = if p < 0.5 { p } else { 1.0 - p };
-    let t = (-2.0 * q.ln()).sqrt();
-    const C: [f64; 3] = [2.515517, 0.802853, 0.010328];
-    const D: [f64; 3] = [1.432788, 0.189269, 0.001308];
-    let num = C[0] + C[1] * t + C[2] * t.powi(2);
-    let den = 1.0 + D[0] * t + D[1] * t.powi(2) + D[2] * t.powi(3);
-    let z = t - num / den;
-    if p >= 0.5 {
-        z
-    } else {
-        -z
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -911,11 +893,18 @@ mod tests {
     }
 
     #[test]
-    fn test_normal_quantile_symmetry() {
-        let z_95 = normal_quantile(0.975);
-        let z_05 = normal_quantile(0.025);
-        assert!(approx_eq(z_95, -z_05, 1e-6));
-        // z_{0.975} ≈ 1.96
-        assert!(approx_eq(z_95, 1.96, 0.01));
+    fn test_return_level_confidence_uses_exact_normal_quantile() {
+        // The half-width is z_{alpha/2} * sqrt(var) with the same variance
+        // for every alpha.  mpmath 1.3.0: isf(0.025) / isf(0.005)
+        // = 0.7609060048504279
+        let params = GeneralizedExtremeValue::new(10.0, 2.0, 0.1).expect("valid");
+        let (lo_a, est_a, hi_a) = return_level_confidence(&params, 100.0, 50, 0.05).expect("ok");
+        let (_, est_b, hi_b) = return_level_confidence(&params, 100.0, 50, 0.01).expect("ok");
+        assert!(approx_eq((hi_a - est_a) / (est_a - lo_a), 1.0, 1e-13));
+        assert!(approx_eq(
+            (hi_a - est_a) / (hi_b - est_b),
+            0.760_906_004_850_427_9,
+            1e-13
+        ));
     }
 }

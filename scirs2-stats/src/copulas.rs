@@ -74,83 +74,14 @@ pub trait Copula: std::fmt::Debug {
 // Helper: standard normal CDF and inverse
 // ---------------------------------------------------------------------------
 
-/// Standard normal CDF (Phi)
+/// Standard normal CDF (Phi), tail-accurate via `erfc`.
 fn norm_cdf(x: f64) -> f64 {
-    0.5 * (1.0 + erf_approx(x / std::f64::consts::SQRT_2))
+    scirs2_core::numeric::erf::norm_cdf(x)
 }
 
-/// Abramowitz & Stegun erf approximation
-fn erf_approx(x: f64) -> f64 {
-    let sign = if x >= 0.0 { 1.0 } else { -1.0 };
-    let x = x.abs();
-    let t = 1.0 / (1.0 + 0.3275911 * x);
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    sign * (1.0 - poly * (-x * x).exp())
-}
-
-/// Standard normal quantile function (inverse CDF) via rational approximation
-/// Beasley-Springer-Moro algorithm
+/// Standard normal quantile `Phi^{-1}(p)` (`scirs2_core::numeric::erf::norm_ppf`).
 fn norm_ppf(p: f64) -> f64 {
-    if p <= 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if p >= 1.0 {
-        return f64::INFINITY;
-    }
-    if (p - 0.5).abs() < 1e-15 {
-        return 0.0;
-    }
-    // Peter Acklam's algorithm (accurate to ~1.15e-9)
-    let a = [
-        -3.969_683_028_665_376e1,
-        2.209_460_984_245_205e2,
-        -2.759_285_104_469_687e2,
-        1.383_577_518_672_690e2,
-        -3.066_479_806_614_716e1,
-        2.506_628_277_459_239,
-    ];
-    let b = [
-        -5.447_609_879_822_406e1,
-        1.615_858_368_580_409e2,
-        -1.556_989_798_598_866e2,
-        6.680_131_188_771_972e1,
-        -1.328_068_155_288_572e1,
-    ];
-    let c = [
-        -7.784_894_002_430_293e-3,
-        -3.223_964_580_411_365e-1,
-        -2.400_758_277_161_838,
-        -2.549_732_539_343_734,
-        4.374_664_141_464_968,
-        2.938_163_982_698_783,
-    ];
-    let d = [
-        7.784_695_709_041_462e-3,
-        3.224_671_290_700_398e-1,
-        2.445_134_137_142_996,
-        3.754_408_661_907_416,
-    ];
-
-    let p_low = 0.02425;
-    let p_high = 1.0 - p_low;
-
-    if p < p_low {
-        let q = (-2.0 * p.ln()).sqrt();
-        (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
-            / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
-    } else if p <= p_high {
-        let q = p - 0.5;
-        let r = q * q;
-        (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q
-            / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
-    } else {
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
-            / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
-    }
+    scirs2_core::numeric::erf::norm_ppf(p)
 }
 
 /// Standard normal PDF
@@ -405,7 +336,14 @@ fn bivariate_normal_cdf(x: f64, y: f64, rho: f64) -> f64 {
         if rho > 0.0 {
             return norm_cdf(x.min(y));
         } else {
-            return (norm_cdf(x) + norm_cdf(-y) - 1.0).max(0.0);
+            // Phi(x) + Phi(-y) - 1 = Phi(x) - Phi(y); difference taken in
+            // whichever tail keeps both terms small.
+            let diff = if x + y > 0.0 {
+                scirs2_core::numeric::erf::norm_sf(y) - scirs2_core::numeric::erf::norm_sf(x)
+            } else {
+                norm_cdf(x) - norm_cdf(y)
+            };
+            return diff.max(0.0);
         }
     }
     // Gauss-Legendre quadrature approximation
@@ -458,9 +396,13 @@ impl Copula for StudentTCopula {
         let x = student_t_ppf(u, self.df);
         let y = student_t_ppf(v, self.df);
         // Approximate bivariate t CDF
-        bivariate_normal_cdf(norm_cdf(x) * 2.0 - 1.0, norm_cdf(y) * 2.0 - 1.0, self.rho)
-            .max(0.0)
-            .min(1.0)
+        bivariate_normal_cdf(
+            scirs2_core::numeric::erf::erf(x / std::f64::consts::SQRT_2),
+            scirs2_core::numeric::erf::erf(y / std::f64::consts::SQRT_2),
+            self.rho,
+        )
+        .max(0.0)
+        .min(1.0)
     }
 
     fn pdf(&self, u: f64, v: f64) -> f64 {
@@ -1517,7 +1459,7 @@ mod tests {
             let x = norm_ppf(p);
             let q = norm_cdf(x);
             assert!(
-                (q - p).abs() < 1e-6,
+                (q - p).abs() < 4e-16,
                 "roundtrip failed for p={}: got {}",
                 p,
                 q

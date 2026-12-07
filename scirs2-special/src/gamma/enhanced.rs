@@ -1,532 +1,222 @@
-//! Enhanced gamma function implementations with improved edge case handling
+//! Enhanced gamma function variants with error reporting
 //!
-//! This module provides advanced implementations of gamma-related functions
-//! with special attention to numerical stability in edge cases.
-//!
-//! ## Key Improvements
-//!
-//! 1. **Near-pole handling**: Improved accuracy near negative integers
-//! 2. **Large argument handling**: Extended Stirling series for large x
-//! 3. **Small argument handling**: Enhanced series near zero
-//! 4. **Overflow protection**: Logarithmic computation paths
-//! 5. **Condition number estimation**: Numerical stability assessment
+//! These functions return `SpecialResult` and report the poles of Γ as
+//! domain errors.  All values are computed by the same double-precision
+//! kernels as [`crate::gamma`], [`crate::gammaln`] and friends (see the
+//! private `real_kernels` module for the algorithms and their measured
+//! accuracy); there is no separate, less accurate code path here.
 
 use crate::error::{SpecialError, SpecialResult};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::Debug;
 
-use super::approximations::stirling_approximation_ln;
-use super::constants::{EULER_MASCHERONI, LANCZOS_COEFFICIENTS};
+use super::real_kernels::{
+    from_f64, gamma_f64, gamma_ratio_large, gammasgn_f64, lgamma_f64, rgamma_f64, to_f64,
+};
 
-/// Helper to convert f64 constants to generic Float type
-#[inline(always)]
-fn const_f64<F: Float + FromPrimitive>(value: f64) -> F {
-    F::from(value).unwrap_or_else(|| {
-        if value > 0.0 {
-            F::infinity()
-        } else if value < 0.0 {
-            F::neg_infinity()
-        } else {
-            F::zero()
-        }
-    })
+/// Converts `x` to `f64`, failing for types that cannot be represented.
+fn arg_f64<F: Float>(x: F, name: &str) -> SpecialResult<f64> {
+    x.to_f64()
+        .ok_or_else(|| SpecialError::ValueError(format!("Failed to convert {name} to f64")))
 }
 
-/// Enhanced gamma function with comprehensive edge case handling
-///
-/// This implementation uses different algorithms depending on the input range:
-/// - For x in (0, 0.5): Taylor series around x=0
-/// - For x in [0.5, 1.5]: Direct Lanczos
-/// - For x in (1.5, 12]: Recurrence to bring into optimal range
-/// - For x > 12: Extended Stirling series
-/// - For x < 0: Reflection formula with enhanced stability
+/// Is `x` a pole of Γ (0, −1, −2, ...)?
+#[inline]
+fn is_pole(x: f64) -> bool {
+    x <= 0.0 && x == x.floor()
+}
+
+/// Gamma function Γ(x) with the poles reported as errors.
 ///
 /// # Arguments
 /// * `x` - Input value
 ///
 /// # Returns
-/// * Gamma(x) with enhanced precision in edge cases
-#[allow(dead_code)]
+/// * `Ok(Γ(x))` (same value as [`crate::gamma`]; `+∞` where Γ overflows,
+///   `Γ(+0) = +∞`, `Γ(−0) = −∞`, NaN for NaN)
+/// * `Err(DomainError)` at the negative integers
+///
+/// # Examples
+/// ```
+/// use scirs2_special::gamma::gamma_enhanced;
+/// assert!((gamma_enhanced(5.0f64).expect("finite") - 24.0).abs() < 1e-14);
+/// assert!(gamma_enhanced(-2.0f64).is_err());
+/// ```
 pub fn gamma_enhanced<F>(x: F) -> SpecialResult<F>
 where
     F: Float + FromPrimitive + Debug + std::ops::AddAssign,
 {
-    let x_f64 = x
-        .to_f64()
-        .ok_or_else(|| SpecialError::ValueError("Failed to convert x to f64".to_string()))?;
-
-    // Handle special cases
-    if x.is_nan() {
-        return Ok(F::nan());
-    }
-
-    if x == F::zero() {
-        return Ok(F::infinity());
-    }
-
-    // Handle negative values
-    if x < F::zero() {
-        return gamma_negative_enhanced(x);
-    }
-
-    // Handle very small positive values
-    if x < const_f64::<F>(1e-10) {
-        return gamma_near_zero(x);
-    }
-
-    // Handle the region (0, 0.5) with Taylor series
-    if x < const_f64::<F>(0.5) {
-        return gamma_small_positive(x);
-    }
-
-    // Handle large values
-    if x_f64 > 171.0 {
-        // Use logarithmic computation to avoid overflow
-        let log_gamma = gammaln_enhanced(x)?;
-        if log_gamma > const_f64::<F>(std::f64::MAX.ln() * 0.9) {
-            return Ok(F::infinity());
-        }
-        return Ok(log_gamma.exp());
-    }
-
-    if x_f64 > 12.0 {
-        return gamma_large_positive(x);
-    }
-
-    // For x in [0.5, 12], use Lanczos with recurrence if needed
-    gamma_moderate_positive(x)
-}
-
-/// Gamma function for negative values with enhanced stability
-#[allow(dead_code)]
-fn gamma_negative_enhanced<F>(x: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug + std::ops::AddAssign,
-{
-    let x_f64 = x
-        .to_f64()
-        .ok_or_else(|| SpecialError::ValueError("Failed to convert x to f64".to_string()))?;
-
-    // Check if x is at a pole (negative integer)
-    let nearest_int = x_f64.round() as i32;
-    let distance_to_int = (x_f64 - nearest_int as f64).abs();
-
-    if nearest_int <= 0 && distance_to_int < 1e-14 {
+    let x = arg_f64(x, "x")?;
+    if x < 0.0 && is_pole(x) {
         return Err(SpecialError::DomainError(format!(
-            "Gamma function has a pole at x = {x_f64}"
+            "Gamma function has a pole at x = {x}"
         )));
     }
-
-    // For values very close to negative integers, use Laurent series
-    if nearest_int <= 0 && distance_to_int < 1e-4 {
-        return gamma_near_pole(x, nearest_int);
-    }
-
-    // Use reflection formula: Gamma(x) = pi / (sin(pi*x) * Gamma(1-x))
-    let pi = const_f64::<F>(std::f64::consts::PI);
-    let sin_pi_x = (pi * x).sin();
-
-    if sin_pi_x.abs() < const_f64::<F>(1e-14) {
-        return Err(SpecialError::DomainError(
-            "Gamma function pole detected".to_string(),
-        ));
-    }
-
-    // Compute Gamma(1-x) with enhanced stability
-    let one_minus_x = F::one() - x;
-    let gamma_complement = if one_minus_x > const_f64::<F>(171.0) {
-        // Use logarithmic computation
-        let log_gamma = gammaln_enhanced(one_minus_x)?;
-        if log_gamma > const_f64::<F>(std::f64::MAX.ln() * 0.9) {
-            F::infinity()
-        } else {
-            log_gamma.exp()
-        }
-    } else {
-        gamma_enhanced(one_minus_x)?
-    };
-
-    if gamma_complement.is_infinite() {
-        return Ok(F::zero());
-    }
-
-    Ok(pi / (sin_pi_x * gamma_complement))
+    Ok(from_f64(gamma_f64(x)))
 }
 
-/// Gamma function near a pole (negative integer) using Laurent series
-#[allow(dead_code)]
-fn gamma_near_pole<F>(x: F, n: i32) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug + std::ops::AddAssign,
-{
-    // Near x = -n, Gamma(x) = (-1)^n / (n! * (x + n)) * (1 + O(x + n))
-    let epsilon = x + const_f64::<F>(n as f64);
-    let n_abs = (-n) as u32;
-
-    // Compute n! carefully to avoid overflow
-    let n_factorial = factorial_float::<F>(n_abs);
-    let sign = if n_abs.is_multiple_of(2) {
-        F::one()
-    } else {
-        -F::one()
-    };
-
-    // Leading term
-    let leading = sign / (n_factorial * epsilon);
-
-    // Add first correction term using the harmonic number
-    let harmonic = harmonic_number::<F>(n_abs);
-    let correction = F::one() - epsilon * harmonic;
-
-    // Add second order correction
-    let harmonic_sq_sum = harmonic_sum_squared::<F>(n_abs);
-    let second_order =
-        epsilon * epsilon * (harmonic * harmonic - harmonic_sq_sum) / const_f64::<F>(2.0);
-
-    Ok(leading * (correction + second_order))
-}
-
-/// Gamma function for very small positive x (near zero)
-#[allow(dead_code)]
-fn gamma_near_zero<F>(x: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug,
-{
-    // Near x = 0: Gamma(x) = 1/x - gamma + (gamma^2/2 + pi^2/12)*x + O(x^2)
-    let gamma = const_f64::<F>(EULER_MASCHERONI);
-    let pi_sq = const_f64::<F>(std::f64::consts::PI * std::f64::consts::PI);
-
-    // Leading singular term
-    let leading = F::one() / x;
-
-    // Correction terms
-    let c1 = -gamma;
-    let c2 = gamma * gamma / const_f64::<F>(2.0) + pi_sq / const_f64::<F>(12.0);
-
-    // Third order term coefficient
-    let zeta3 = const_f64::<F>(1.2020569031595942); // Riemann zeta(3)
-    let c3 = -(gamma * gamma * gamma / const_f64::<F>(6.0)
-        + pi_sq * gamma / const_f64::<F>(12.0)
-        + zeta3);
-
-    Ok(leading + c1 + c2 * x + c3 * x * x)
-}
-
-/// Gamma function for small positive x in (0, 0.5)
-#[allow(dead_code)]
-fn gamma_small_positive<F>(x: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug + std::ops::AddAssign,
-{
-    // Use Gamma(x) = Gamma(x+1) / x
-    let x_plus_1 = x + F::one();
-    let gamma_x_plus_1 = gamma_moderate_positive(x_plus_1)?;
-    Ok(gamma_x_plus_1 / x)
-}
-
-/// Gamma function for moderate positive x in [0.5, 12]
-#[allow(dead_code)]
-fn gamma_moderate_positive<F>(x: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug + std::ops::AddAssign,
-{
-    // Use Lanczos approximation with g=7
-    const G: f64 = 7.0;
-
-    let x_minus_1 = x - F::one();
-
-    // Compute the Lanczos sum
-    let mut ag = const_f64::<F>(LANCZOS_COEFFICIENTS[0]);
-    for (i, &coeff) in LANCZOS_COEFFICIENTS.iter().enumerate().skip(1) {
-        ag += const_f64::<F>(coeff) / (x_minus_1 + const_f64::<F>(i as f64));
-    }
-
-    // Compute the rest of the Lanczos approximation
-    let sqrt_2pi = const_f64::<F>((2.0 * std::f64::consts::PI).sqrt());
-    let tmp = x_minus_1 + const_f64::<F>(G + 0.5);
-
-    // Gamma(x) = sqrt(2*pi) * ag * (x + g - 0.5)^(x-0.5) * exp(-(x + g - 0.5))
-    let power_term = tmp.powf(x_minus_1 + const_f64::<F>(0.5));
-    let exp_term = (-tmp).exp();
-
-    Ok(sqrt_2pi * ag * power_term * exp_term)
-}
-
-/// Gamma function for large positive x using extended Stirling series
-#[allow(dead_code)]
-fn gamma_large_positive<F>(x: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug + std::ops::AddAssign,
-{
-    // Use Stirling's approximation with more terms:
-    // Gamma(x) = sqrt(2*pi/x) * (x/e)^x * (1 + 1/(12x) + 1/(288x^2) - 139/(51840x^3) + ...)
-
-    let log_gamma = stirling_approximation_ln(x);
-
-    // Check for overflow
-    if log_gamma > const_f64::<F>(std::f64::MAX.ln() * 0.9) {
-        return Ok(F::infinity());
-    }
-
-    Ok(log_gamma.exp())
-}
-
-/// Enhanced log-gamma function
-#[allow(dead_code)]
+/// Log-gamma function ln Γ(x) for positive x.
+///
+/// # Returns
+/// * `Ok(ln Γ(x))` for x > 0 (same value as [`crate::gammaln`]; NaN for NaN)
+/// * `Err(DomainError)` for x ≤ 0 (use [`crate::gammaln`] or
+///   [`lgamma_with_sign`] for negative arguments)
 pub fn gammaln_enhanced<F>(x: F) -> SpecialResult<F>
 where
     F: Float + FromPrimitive + Debug + std::ops::AddAssign,
 {
-    let x_f64 = x
-        .to_f64()
-        .ok_or_else(|| SpecialError::ValueError("Failed to convert x to f64".to_string()))?;
-
-    if x <= F::zero() {
+    let x = arg_f64(x, "x")?;
+    if x <= 0.0 {
         return Err(SpecialError::DomainError(
             "log-gamma requires positive argument".to_string(),
         ));
     }
-
-    // For very small x: ln(Gamma(x)) ~ -ln(x) - gamma*x
-    if x < const_f64::<F>(1e-8) {
-        let gamma = const_f64::<F>(EULER_MASCHERONI);
-        return Ok(-x.ln() - gamma * x);
-    }
-
-    // For moderate x, use Lanczos
-    if x_f64 < 50.0 {
-        return gammaln_lanczos(x);
-    }
-
-    // For large x, use Stirling
-    Ok(stirling_approximation_ln(x))
+    Ok(from_f64(lgamma_f64(x)))
 }
 
-/// Log-gamma using Lanczos approximation
-#[allow(dead_code)]
-fn gammaln_lanczos<F>(x: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug + std::ops::AddAssign,
-{
-    const G: f64 = 7.0;
-
-    let x_minus_1 = x - F::one();
-
-    // Compute the Lanczos sum
-    let mut ag = const_f64::<F>(LANCZOS_COEFFICIENTS[0]);
-    for (i, &coeff) in LANCZOS_COEFFICIENTS.iter().enumerate().skip(1) {
-        ag += const_f64::<F>(coeff) / (x_minus_1 + const_f64::<F>(i as f64));
-    }
-
-    let log_sqrt_2pi = const_f64::<F>((2.0 * std::f64::consts::PI).ln() / 2.0);
-    let tmp = x_minus_1 + const_f64::<F>(G + 0.5);
-
-    // ln(Gamma(x)) = 0.5*ln(2*pi) + ln(ag) + (x-0.5)*ln(tmp) - tmp
-    Ok(log_sqrt_2pi + ag.ln() + (x_minus_1 + const_f64::<F>(0.5)) * tmp.ln() - tmp)
-}
-
-/// Reciprocal gamma function 1/Gamma(x) with enhanced stability
+/// Reciprocal gamma function 1/Γ(x).
 ///
-/// The reciprocal gamma function is entire (no poles) and is often more
-/// numerically stable than computing 1/Gamma(x) directly.
-#[allow(dead_code)]
+/// The reciprocal gamma function is entire: it is exactly 0 at the poles of
+/// Γ (0, −1, −2, ...; `−0` gives `−0`), tends to 0 for large x without
+/// spurious underflow (subnormal results such as 1/Γ(172) ≈ 8.1e-310 are
+/// returned, rounded once), returns 0 at ±∞ and NaN for NaN (SciPy 1.17
+/// conventions).  Relative error below 4e-15 wherever the result is a normal
+/// double (measured against mpmath).
+///
+/// # Examples
+/// ```
+/// use scirs2_special::gamma::rgamma;
+/// assert_eq!(rgamma(-3.0f64).expect("entire"), 0.0);
+/// assert!((rgamma(5.0f64).expect("entire") - 1.0 / 24.0).abs() < 1e-17);
+/// ```
 pub fn rgamma<F>(x: F) -> SpecialResult<F>
 where
     F: Float + FromPrimitive + Debug + std::ops::AddAssign,
 {
-    let x_f64 = x
-        .to_f64()
-        .ok_or_else(|| SpecialError::ValueError("Failed to convert x to f64".to_string()))?;
-
-    // At poles of Gamma (non-positive integers), 1/Gamma = 0
-    if x_f64 <= 0.0 && x_f64.fract() == 0.0 {
-        return Ok(F::zero());
-    }
-
-    // For large positive x, Gamma is very large, so 1/Gamma is very small
-    if x_f64 > 171.0 {
-        return Ok(F::zero());
-    }
-
-    // For moderate values, compute normally
-    let gamma_x = gamma_enhanced(x)?;
-    if gamma_x.is_infinite() {
-        return Ok(F::zero());
-    }
-
-    Ok(F::one() / gamma_x)
+    let x = arg_f64(x, "x")?;
+    Ok(from_f64(rgamma_f64(x)))
 }
 
-/// Log of the absolute value of gamma function with sign
+/// Logarithm of the absolute value of the gamma function together with its sign.
 ///
-/// Returns (ln|Gamma(x)|, sign(Gamma(x)))
-#[allow(dead_code)]
+/// # Returns
+/// * `Ok((ln|Γ(x)|, sign Γ(x)))` with sign ±1 (`+1` at `+0`, `−1` at `−0`)
+/// * `Err(DomainError)` at the negative integers
 pub fn lgamma_with_sign<F>(x: F) -> SpecialResult<(F, F)>
 where
     F: Float + FromPrimitive + Debug + std::ops::AddAssign,
 {
-    let x_f64 = x
-        .to_f64()
-        .ok_or_else(|| SpecialError::ValueError("Failed to convert x to f64".to_string()))?;
-
-    if x > F::zero() {
-        // Positive x: Gamma is positive
-        let log_gamma = gammaln_enhanced(x)?;
-        return Ok((log_gamma, F::one()));
-    }
-
-    // Negative x: use reflection formula
-    // Gamma(x) = pi / (sin(pi*x) * Gamma(1-x))
-    // ln|Gamma(x)| = ln(pi) - ln|sin(pi*x)| - ln(Gamma(1-x))
-
-    // Check for poles
-    let nearest_int = x_f64.round() as i32;
-    if nearest_int <= 0 && (x_f64 - nearest_int as f64).abs() < 1e-14 {
+    let x = arg_f64(x, "x")?;
+    if x < 0.0 && is_pole(x) {
         return Err(SpecialError::DomainError(format!(
-            "log-gamma undefined at pole x = {x_f64}"
+            "log-gamma undefined at pole x = {x}"
         )));
     }
-
-    let pi = const_f64::<F>(std::f64::consts::PI);
-    let sin_pi_x = (pi * x).sin();
-    let one_minus_x = F::one() - x;
-
-    let log_pi = pi.ln();
-    let log_sin_pi_x = sin_pi_x.abs().ln();
-    let log_gamma_complement = gammaln_enhanced(one_minus_x)?;
-
-    let log_abs_gamma = log_pi - log_sin_pi_x - log_gamma_complement;
-
-    // Determine sign
-    // sign(Gamma(x)) = sign(sin(pi*x)) * (-1)^floor(-x)
-    let floor_neg_x = (-x_f64).floor() as i32;
-    let sin_sign = if sin_pi_x > F::zero() {
-        F::one()
+    let sign = if x.is_nan() {
+        f64::NAN
     } else {
-        -F::one()
+        gammasgn_f64(x)
     };
-    let parity_sign = if floor_neg_x % 2 == 0 {
-        F::one()
-    } else {
-        -F::one()
-    };
-
-    Ok((log_abs_gamma, sin_sign * parity_sign))
+    Ok((from_f64(lgamma_f64(x)), from_f64(sign)))
 }
 
-/// Gamma ratio Gamma(a) / Gamma(b) with enhanced stability
+/// Gamma ratio Γ(a)/Γ(b).
 ///
-/// This is more stable than computing Gamma(a)/Gamma(b) separately,
-/// especially when a and b are close or both large.
-#[allow(dead_code)]
+/// Computed as a quotient of gamma values when both are finite normal
+/// doubles, through Stirling's form with a double-double exponent when
+/// a, b ≥ 10 (so e.g. Γ(1000.5)/Γ(1000) = 31.6267... is obtained without
+/// overflow and without the |ln ratio|·ε error of exp(ln Γ(a) − ln Γ(b))),
+/// splitting at 10 when only one positive argument is ≥ 10, and through
+/// log-gamma values (relative error ~|ln ratio|·ε) only when a negative
+/// argument makes a gamma value overflow.
+///
+/// # Returns
+/// * `Ok(Γ(a)/Γ(b))`; 0 if b is a pole and a is not; `+∞`/`−∞` if a is a
+///   pole and b is not
+/// * `Err(DomainError)` if both are poles
 pub fn gamma_ratio<F>(a: F, b: F) -> SpecialResult<F>
 where
     F: Float + FromPrimitive + Debug + std::ops::AddAssign,
 {
-    let a_f64 = a
-        .to_f64()
-        .ok_or_else(|| SpecialError::ValueError("Failed to convert a to f64".to_string()))?;
-    let b_f64 = b
-        .to_f64()
-        .ok_or_else(|| SpecialError::ValueError("Failed to convert b to f64".to_string()))?;
+    let a = arg_f64(a, "a")?;
+    let b = arg_f64(b, "b")?;
+    if a.is_nan() || b.is_nan() {
+        return Ok(F::nan());
+    }
 
-    // If a and b are close, use the recurrence relation
-    let diff = a_f64 - b_f64;
-    if diff.abs() < 10.0 && diff.abs() == diff.abs().floor() {
-        // a - b is a small integer
-        let n = diff as i32;
-        if n >= 0 {
-            // Gamma(a) / Gamma(b) = (b)(b+1)...(a-1) for a > b
-            let mut result = F::one();
-            for i in 0..n {
-                result = result * (b + const_f64::<F>(i as f64));
-            }
-            return Ok(result);
-        } else {
-            // Gamma(a) / Gamma(b) = 1 / ((a)(a+1)...(b-1)) for b > a
-            let mut result = F::one();
-            for i in 0..(-n) {
-                result = result * (a + const_f64::<F>(i as f64));
-            }
-            return Ok(F::one() / result);
+    // a − b a small non-negative or non-positive integer: finite product
+    let diff = a - b;
+    if diff.abs() < 10.0 && diff == diff.floor() {
+        let n = diff.abs() as i32;
+        let (start, invert) = if diff >= 0.0 { (b, false) } else { (a, true) };
+        let mut prod = 1.0;
+        for i in 0..n {
+            prod *= start + f64::from(i);
         }
+        return Ok(from_f64(if invert { 1.0 / prod } else { prod }));
     }
 
-    // For general case, use logarithms
-    let log_gamma_a = gammaln_enhanced(a)?;
-    let log_gamma_b = gammaln_enhanced(b)?;
-    let log_ratio = log_gamma_a - log_gamma_b;
-
-    if log_ratio > const_f64::<F>(std::f64::MAX.ln() * 0.9) {
-        return Ok(F::infinity());
+    match (is_pole(a), is_pole(b)) {
+        (true, true) => {
+            return Err(SpecialError::DomainError(format!(
+                "Gamma ratio undefined: both a = {a} and b = {b} are poles"
+            )))
+        }
+        (false, true) => return Ok(F::zero()),
+        (true, false) => {
+            return Ok(if gammasgn_f64(b) > 0.0 {
+                F::infinity()
+            } else {
+                F::neg_infinity()
+            })
+        }
+        (false, false) => {}
     }
-    if log_ratio < const_f64::<F>(std::f64::MIN.ln() * 0.9) {
-        return Ok(F::zero());
-    }
 
-    Ok(log_ratio.exp())
+    let ga = gamma_f64(a);
+    let gb = gamma_f64(b);
+    if ga.is_finite()
+        && gb.is_finite()
+        && ga.abs() >= f64::MIN_POSITIVE
+        && gb.abs() >= f64::MIN_POSITIVE
+    {
+        return Ok(from_f64(ga / gb));
+    }
+    if a >= 10.0 && b >= 10.0 {
+        return Ok(from_f64(gamma_ratio_large(a, b)));
+    }
+    // one argument in (0, 10): split at 10, Γ(10) = 9! = 362880
+    if a >= 10.0 && b > 0.0 {
+        return Ok(from_f64(gamma_ratio_large(a, 10.0) * (362_880.0 / gb)));
+    }
+    if b >= 10.0 && a > 0.0 {
+        return Ok(from_f64((ga / 362_880.0) * gamma_ratio_large(10.0, b)));
+    }
+    let sign = gammasgn_f64(a) * gammasgn_f64(b);
+    Ok(from_f64(sign * (lgamma_f64(a) - lgamma_f64(b)).exp()))
 }
 
-/// Pochhammer symbol (rising factorial) with enhanced stability
+/// Pochhammer symbol (rising factorial) (a)_n = a (a+1) ... (a+n−1) = Γ(a+n)/Γ(a).
 ///
-/// (a)_n = a * (a+1) * ... * (a+n-1) = Gamma(a+n) / Gamma(a)
-#[allow(dead_code)]
+/// Direct product for integer 0 ≤ n ≤ 20, otherwise [`gamma_ratio`].
 pub fn pochhammer_enhanced<F>(a: F, n: F) -> SpecialResult<F>
 where
     F: Float + FromPrimitive + Debug + std::ops::AddAssign,
 {
-    let n_f64 = n
-        .to_f64()
-        .ok_or_else(|| SpecialError::ValueError("Failed to convert n to f64".to_string()))?;
+    let n_f64 = to_f64(n);
 
     // For integer n, use direct computation if small
     if n_f64.fract() == 0.0 && (0.0..=20.0).contains(&n_f64) {
         let n_int = n_f64 as usize;
         let mut result = F::one();
         for i in 0..n_int {
-            result = result * (a + const_f64::<F>(i as f64));
+            result = result * (a + from_f64::<F>(i as f64));
         }
         return Ok(result);
     }
 
     // For general case, use gamma ratio
     gamma_ratio(a + n, a)
-}
-
-/// Helper: compute factorial for non-negative integer
-#[allow(dead_code)]
-fn factorial_float<F: Float + FromPrimitive>(n: u32) -> F {
-    match n {
-        0 | 1 => F::one(),
-        _ => {
-            let mut result = F::one();
-            for i in 2..=n {
-                result = result * const_f64::<F>(i as f64);
-            }
-            result
-        }
-    }
-}
-
-/// Helper: compute harmonic number H_n = 1 + 1/2 + ... + 1/n
-#[allow(dead_code)]
-fn harmonic_number<F: Float + FromPrimitive>(n: u32) -> F {
-    let mut result = F::zero();
-    for i in 1..=n {
-        result = result + F::one() / const_f64::<F>(i as f64);
-    }
-    result
-}
-
-/// Helper: compute sum 1/1^2 + 1/2^2 + ... + 1/n^2
-#[allow(dead_code)]
-fn harmonic_sum_squared<F: Float + FromPrimitive>(n: u32) -> F {
-    let mut result = F::zero();
-    for i in 1..=n {
-        let i_sq = (i * i) as f64;
-        result = result + F::one() / const_f64::<F>(i_sq);
-    }
-    result
 }
 
 #[cfg(test)]

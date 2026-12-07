@@ -147,7 +147,8 @@ impl<F: Float + Debug + Clone + FromPrimitive> AdaptiveLinearRegression<F> {
         }
 
         let std_dev = variance.sqrt();
-        let z_score = F::from(1.96).expect("Failed to convert constant to float"); // 95% confidence interval
+        // 95% two-sided confidence interval
+        let z_score = crate::utils::normal_quantile::z_95_as::<F>();
 
         let lower_bound = prediction - z_score * std_dev;
         let upper_bound = prediction + z_score * std_dev;

@@ -119,8 +119,10 @@ pub fn batch_lgamma_f32(input: &ArrayView1<f32>) -> SpecialResult<Array1<f32>> {
 ///
 /// Computes erf(x) = (2/sqrt(pi)) * integral(0, x, exp(-t^2) dt) for each element.
 ///
-/// Uses `SimdUnifiedOps::simd_erf` which provides the Abramowitz & Stegun rational
-/// approximation vectorized across SIMD lanes.
+/// Evaluated element-wise with the accurate scalar kernel [`crate::erf::erf`]
+/// (fdlibm, relative error < 1 ulp), so the batch result is bit-identical to
+/// the scalar function (`scirs2-core`'s `SimdUnifiedOps::simd_erf` uses the
+/// same `libm::erf` for f64).
 ///
 /// # Arguments
 /// * `input` - Array of f64 values
@@ -128,18 +130,20 @@ pub fn batch_lgamma_f32(input: &ArrayView1<f32>) -> SpecialResult<Array1<f32>> {
 /// # Returns
 /// * Array of erf(x_i) values in range [-1, 1]
 pub fn batch_erf_f64(input: &ArrayView1<f64>) -> SpecialResult<Array1<f64>> {
-    Ok(f64::simd_erf(input))
+    Ok(input.mapv(crate::erf::erf))
 }
 
-/// SIMD-accelerated batch error function evaluation for f32 arrays.
+/// Batch error function evaluation for f32 arrays (accurate scalar kernel,
+/// evaluated in f64 and rounded once; see [`batch_erf_f64`]).
 pub fn batch_erf_f32(input: &ArrayView1<f32>) -> SpecialResult<Array1<f32>> {
-    Ok(f32::simd_erf(input))
+    Ok(input.mapv(crate::erf::erf))
 }
 
 /// SIMD-accelerated batch complementary error function evaluation for f64 arrays.
 ///
-/// Computes erfc(x) = 1 - erf(x) for each element. More numerically stable
-/// than computing 1 - erf(x) directly for large x.
+/// Computes erfc(x) = 1 - erf(x) for each element, directly (full relative
+/// accuracy in the upper tail) with the scalar kernel [`crate::erf::erfc`],
+/// bit-identical to the scalar function.
 ///
 /// # Arguments
 /// * `input` - Array of f64 values
@@ -147,12 +151,13 @@ pub fn batch_erf_f32(input: &ArrayView1<f32>) -> SpecialResult<Array1<f32>> {
 /// # Returns
 /// * Array of erfc(x_i) values in range [0, 2]
 pub fn batch_erfc_f64(input: &ArrayView1<f64>) -> SpecialResult<Array1<f64>> {
-    Ok(f64::simd_erfc(input))
+    Ok(input.mapv(crate::erf::erfc))
 }
 
-/// SIMD-accelerated batch complementary error function evaluation for f32 arrays.
+/// Batch complementary error function evaluation for f32 arrays (accurate
+/// scalar kernel, see [`batch_erfc_f64`]).
 pub fn batch_erfc_f32(input: &ArrayView1<f32>) -> SpecialResult<Array1<f32>> {
-    Ok(f32::simd_erfc(input))
+    Ok(input.mapv(crate::erf::erfc))
 }
 
 // ============================================================================

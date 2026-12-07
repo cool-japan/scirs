@@ -76,8 +76,10 @@ where
     }
 
     // Set confidence level, default to 0.95
-    let alpha = F::one()
-        - conf_level.unwrap_or_else(|| F::from(0.95).expect("Failed to convert constant to float"));
+    let conf_level =
+        conf_level.unwrap_or_else(|| F::from(0.95).expect("Failed to convert constant to float"));
+    crate::level_validation::check_open_unit("conf_level", conf_level)?;
+    let alpha = F::one() - conf_level;
 
     // Calculate mean for each subject and rater
     let mut subject_means = vec![F::zero(); n];
@@ -283,7 +285,7 @@ fn f_distribution_quantile<F: Float + NumCast>(p: F, df1: F, df2: F) -> F {
 
     // Simple approximation based on Wilson-Hilferty
     // For more accurate results, a proper statistical library should be used
-    let z = normal_quantile(p_f64);
+    let z = scirs2_core::numeric::erf::norm_ppf(p_f64);
 
     let a = 2.0 / (9.0 * df1_f64);
     let b = 2.0 / (9.0 * df2_f64);
@@ -295,32 +297,3 @@ fn f_distribution_quantile<F: Float + NumCast>(p: F, df1: F, df2: F) -> F {
 }
 
 // Helper function: Normal quantile function (inverse of CDF)
-#[allow(dead_code)]
-fn normal_quantile(p: f64) -> f64 {
-    // Approximation of the normal quantile function (inverse of normal CDF)
-    if p <= 0.0 {
-        return -38.5; // Large negative value for extremely small probabilities
-    }
-    if p >= 1.0 {
-        return 38.5; // Large positive value for probabilities close to 1
-    }
-
-    // Abramowitz and Stegun approximation
-    let q = if p < 0.5 { p } else { 1.0 - p };
-    let t = (-2.0 * q.ln()).sqrt();
-
-    let c0 = 2.515517;
-    let c1 = 0.802853;
-    let c2 = 0.010328;
-    let d1 = 1.432788;
-    let d2 = 0.189269;
-    let d3 = 0.001308;
-
-    let x = t - (c0 + c1 * t + c2 * t * t) / (1.0 + d1 * t + d2 * t * t + d3 * t * t * t);
-
-    if p < 0.5 {
-        -x
-    } else {
-        x
-    }
-}

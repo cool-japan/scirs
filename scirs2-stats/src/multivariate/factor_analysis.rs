@@ -772,29 +772,9 @@ fn chi2_survival(x: f64, df: f64) -> f64 {
     // Normal approximation for large df
     if df > 30.0 {
         let z = (x - mean) / std;
-        return 0.5 * (1.0 - erf(z / std::f64::consts::SQRT_2));
+        return scirs2_core::numeric::erf::norm_sf(z);
     }
 
     // Simple exponential approximation for small df
     (-x / mean).exp()
-}
-
-/// Error function approximation
-#[allow(dead_code)]
-fn erf(x: f64) -> f64 {
-    // Abramowitz and Stegun approximation
-    let a1 = 0.254829592;
-    let a2 = -0.284496736;
-    let a3 = 1.421413741;
-    let a4 = -1.453152027;
-    let a5 = 1.061405429;
-    let p = 0.3275911;
-
-    let sign = if x >= 0.0 { 1.0 } else { -1.0 };
-    let x = x.abs();
-
-    let t = 1.0 / (1.0 + p * x);
-    let y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * (-x * x).exp();
-
-    sign * y
 }

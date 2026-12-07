@@ -441,7 +441,7 @@ fn initial_beta_quantile_guess<F: Float + NumCast>(p: F, alpha: F, beta: F) -> F
         let sigma =
             (alpha * beta / ((alpha + beta) * (alpha + beta) * (alpha + beta + one))).sqrt();
 
-        let z = normal_quantile_approx(p);
+        let z = scirs2_core::numeric::erf::norm_ppf_generic(p);
         return (mu + z * sigma).max(zero).min(one);
     }
 
@@ -610,54 +610,6 @@ fn ln_gamma_fn<F: Float + NumCast>(x: F) -> F {
 
     let t = xx + g + half;
     half * (const_f64::<F>(2.0) * pi).ln() + (xx + half) * t.ln() - t + sum.ln()
-}
-
-// Simple approximation for the standard normal quantile function
-#[allow(dead_code)]
-fn normal_quantile_approx<F: Float + NumCast>(p: F) -> F {
-    let half = const_f64::<F>(0.5);
-
-    // Handle the symmetric case around 0.5
-    let p_adj = if p > half { one_minus_p(p) } else { p };
-
-    // Use a simple approximation
-    let t = (-const_f64::<F>(2.0) * p_adj.ln()).sqrt();
-
-    // Coefficients for the approximation
-    let c0 = const_f64::<F>(2.515517);
-    let c1 = const_f64::<F>(0.802853);
-    let c2 = const_f64::<F>(0.010328);
-    let d1 = const_f64::<F>(1.432788);
-    let d2 = const_f64::<F>(0.189269);
-    let d3 = const_f64::<F>(0.001308);
-
-    let numerator = c0 + c1 * t + c2 * t * t;
-    let denominator = F::one() + d1 * t + d2 * t * t + d3 * t * t * t;
-
-    let result = t - numerator / denominator;
-
-    // Apply sign based on original p
-    if p > half {
-        -result
-    } else {
-        result
-    }
-}
-
-// Helper function to calculate 1-p with higher precision
-#[allow(dead_code)]
-fn one_minus_p<F: Float>(p: F) -> F {
-    if p < const_f64::<F>(0.5) {
-        F::one() - p
-    } else {
-        // For values close to 1, use higher precision
-        let one_minus_p = F::one() - p;
-        if one_minus_p == F::zero() {
-            const_f64::<F>(f64::MIN_POSITIVE) // Smallest positive float
-        } else {
-            one_minus_p
-        }
-    }
 }
 
 /// Implementation of SampleableDistribution for Beta

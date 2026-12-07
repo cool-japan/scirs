@@ -2,22 +2,135 @@
 //!
 //! This module provides incomplete gamma functions and their regularized forms,
 //! matching SciPy's special module functionality.
+//!
+//! The regularized functions P and Q and their inverses are thin generic
+//! wrappers over the one double-precision kernel of the workspace,
+//! `scirs2_core::numeric::gammainc` (the Gamma and chi-square distributions of
+//! `scirs2-stats` use the same one); the unregularized functions scale them by
+//! Γ(a).
 
 use crate::error::{SpecialError, SpecialResult};
-use crate::gamma::{gamma, gammaln};
+use crate::gamma::gamma;
+use crate::gamma::real_kernels::{from_f64, gamma_f64, gammasgn_f64, stirling_delta, to_f64};
 use crate::validation::{check_finite, check_positive};
+use scirs2_core::numeric::gammainc as kernel;
+
+/// `ln(f64::MAX)`.
+const LN_DBL_MAX: f64 = 709.782_712_893_384;
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::{Debug, Display};
 use std::ops::{AddAssign, MulAssign, SubAssign};
 
+/// `Γ(a)` in `f64` (`+inf` from a ≈ 171.62).
+#[inline]
+fn gamma_of(a: f64) -> f64 {
+    gamma_f64(a)
+}
+
+/// The unregularized function `tail · Γ(a)` for a regularized `tail` that is
+/// a normal double: the plain product while `Γ(a)` is representable, and
+/// `exp(ln tail + ln Γ(a))` beyond (which overflows only if the result does).
+fn times_gamma(tail: f64, a: f64) -> f64 {
+    let gamma_a = gamma_of(a);
+    if gamma_a.is_finite() {
+        tail * gamma_a
+    } else {
+        (tail.ln() + libm::lgamma(a)).exp()
+    }
+}
+
+/// `γ(a, x) = x^a e^(-x) Σ_{n≥0} x^n / (a (a+1) … (a+n))`, assembled from
+/// logarithms. Used only where `P(a, x)` underflows although `γ(a, x)` does
+/// not (`x` far below `a`, `Γ(a)` huge), so the series converges in a few
+/// terms.
+fn lower_from_series(a: f64, x: f64) -> SpecialResult<f64> {
+    // γ(a, x) >= x^a e^(-x) / a: beyond the double range the series (slow
+    // when x is close to a) need not be summed.
+    if a * x.ln() - x - a.ln() > LN_DBL_MAX {
+        return Ok(f64::INFINITY);
+    }
+    let mut term = 1.0 / a;
+    let mut sum = term;
+    let mut denominator = a;
+    for _ in 0..10_000 {
+        denominator += 1.0;
+        term *= x / denominator;
+        sum += term;
+        if term <= sum * f64::EPSILON * 0.25 {
+            return Ok((a * x.ln() - x + sum.ln()).exp());
+        }
+    }
+    Err(SpecialError::ConvergenceError(
+        "gammainc_lower: series did not converge".to_string(),
+    ))
+}
+
+/// `Γ(a, x) = x^a e^(-x) / (x + 1 - a - 1(1 - a) / (x + 3 - a - …))`
+/// (Legendre's continued fraction, modified Lentz), assembled from
+/// logarithms. Used only where `Q(a, x)` underflows although `Γ(a, x)` does
+/// not (`x` far above `a`, `Γ(a)` huge), so the fraction converges in a few
+/// terms.
+fn upper_from_continued_fraction(a: f64, x: f64) -> SpecialResult<f64> {
+    const TINY: f64 = 1e-300;
+    // Γ(a, x) >= x^(a-1) e^(-x) for a >= 1: beyond the double range the
+    // fraction (slow when x is close to a) need not be evaluated.
+    if a >= 1.0 && (a - 1.0) * x.ln() - x > LN_DBL_MAX {
+        return Ok(f64::INFINITY);
+    }
+    let mut b = x + 1.0 - a;
+    let mut c = 1.0 / TINY;
+    let mut d = 1.0 / b;
+    let mut h = d;
+    let mut i = 1.0_f64;
+    for _ in 0..10_000 {
+        let an = -i * (i - a);
+        b += 2.0;
+        d = an * d + b;
+        if d.abs() < TINY {
+            d = TINY;
+        }
+        c = b + an / c;
+        if c.abs() < TINY {
+            c = TINY;
+        }
+        d = 1.0 / d;
+        let delta = d * c;
+        h *= delta;
+        if (delta - 1.0).abs() <= f64::EPSILON * 0.5 {
+            return Ok((a * x.ln() - x + h.ln()).exp());
+        }
+        i += 1.0;
+    }
+    Err(SpecialError::ConvergenceError(
+        "gammainc_upper: continued fraction did not converge".to_string(),
+    ))
+}
+
+/// `(P(a, x), Q(a, x))` from the shared kernel, with a kernel NaN (an
+/// iteration that did not converge) turned into an error.
+fn regularized_pair(a: f64, x: f64, name: &str) -> SpecialResult<(f64, f64)> {
+    let (p, q) = kernel::regularized_gamma(a, x);
+    if p.is_nan() || q.is_nan() {
+        return Err(SpecialError::ConvergenceError(format!(
+            "{name}: the incomplete gamma kernel did not converge for a = {a}, x = {x}"
+        )));
+    }
+    Ok((p, q))
+}
+
 /// Lower incomplete gamma function
 ///
 /// Computes the lower incomplete gamma function:
-/// γ(a, x) = ∫₀ˣ t^(a-1) e^(-t) dt
+/// γ(a, x) = ∫₀ˣ t^(a-1) e^(-t) dt = P(a, x) · Γ(a)
+///
+/// Evaluated as `P(a, x) · Γ(a)` on the shared double-precision kernel
+/// (`scirs2_core::numeric::gammainc`); where `Γ(a)` overflows a double, or
+/// `P` underflows, the result is assembled from logarithms, so it is finite
+/// whenever γ(a, x) itself is representable.
 ///
 /// # Arguments
 /// * `a` - Shape parameter (must be positive)
-/// * `x` - Upper limit of integration
+/// * `x` - Upper limit of integration (`x ≤ 0` gives 0)
 ///
 /// # Returns
 /// The value of the lower incomplete gamma function
@@ -27,7 +140,7 @@ use std::ops::{AddAssign, MulAssign, SubAssign};
 /// use scirs2_special::incomplete_gamma::gammainc_lower;
 ///
 /// let result = gammainc_lower(2.0, 1.0).expect("Operation failed");
-/// assert!((result - 0.2642411176571153f64).abs() < 1e-10);
+/// assert!((result - 0.2642411176571153f64).abs() < 1e-15);
 /// ```
 #[allow(dead_code)]
 pub fn gammainc_lower<T>(a: T, x: T) -> SpecialResult<T>
@@ -40,47 +153,42 @@ where
     if x <= T::zero() {
         return Ok(T::zero());
     }
-
-    // Use series expansion for x < a + 1
-    if x < a + T::one() {
-        // Series representation: γ(a,x) = x^a e^(-x) Σ(x^n / Γ(a+n+1))
-        let mut sum = T::one() / a;
-        let mut term = T::one() / a;
-        let mut n = T::one();
-        let tol = T::from_f64(1e-15).expect("Operation failed");
-
-        while term.abs() > tol * sum.abs() {
-            term *= x / (a + n);
-            sum += term;
-            n += T::one();
-
-            if n > T::from_f64(1000.0).expect("Operation failed") {
-                return Err(SpecialError::ConvergenceError(
-                    "gammainc_lower: series did not converge".to_string(),
-                ));
-            }
-        }
-
-        Ok(x.powf(a) * (-x).exp() * sum)
+    let (a64, x64) = (to_f64(a), to_f64(x));
+    let (p, _q) = regularized_pair(a64, x64, "gammainc_lower")?;
+    let value = if p >= f64::MIN_POSITIVE {
+        times_gamma(p, a64)
     } else {
-        // Use complement: γ(a,x) = Γ(a) - Γ(a,x)
-        let gamma_a = gamma(a);
-        let gamma_upper = gammainc_upper(a, x)?;
-        Ok(gamma_a - gamma_upper)
-    }
+        // P underflowed: γ(a, x) may still be an ordinary number.
+        lower_from_series(a64, x64)?
+    };
+    Ok(from_f64(value))
 }
 
 /// Upper incomplete gamma function
 ///
 /// Computes the upper incomplete gamma function:
-/// Γ(a, x) = ∫ₓ^∞ t^(a-1) e^(-t) dt
+/// Γ(a, x) = ∫ₓ^∞ t^(a-1) e^(-t) dt = Q(a, x) · Γ(a)
+///
+/// Evaluated as `Q(a, x) · Γ(a)` on the shared double-precision kernel, with
+/// `Q` computed directly in the upper tail (never as `1 − P`); where `Γ(a)`
+/// overflows a double, or `Q` underflows, the result is assembled from
+/// logarithms, so it is finite whenever Γ(a, x) itself is representable.
 ///
 /// # Arguments
 /// * `a` - Shape parameter (must be positive)
-/// * `x` - Lower limit of integration
+/// * `x` - Lower limit of integration (`x ≤ 0` gives Γ(a))
 ///
 /// # Returns
 /// The value of the upper incomplete gamma function
+///
+/// # Examples
+/// ```
+/// use scirs2_special::incomplete_gamma::gammainc_upper;
+///
+/// // Γ(1, x) = e^(-x)
+/// let result: f64 = gammainc_upper(1.0, 30.0).expect("Operation failed");
+/// assert!((result / (-30.0f64).exp() - 1.0).abs() < 1e-15);
+/// ```
 #[allow(dead_code)]
 pub fn gammainc_upper<T>(a: T, x: T) -> SpecialResult<T>
 where
@@ -92,61 +200,46 @@ where
     if x <= T::zero() {
         return Ok(gamma(a));
     }
-
-    // Use continued fraction for x >= a + 1
-    if x >= a + T::one() {
-        // Continued fraction representation
-        let mut b = x + T::one() - a;
-        let mut c = T::from_f64(1e30).expect("Operation failed");
-        let mut d = T::one() / b;
-        let mut h = d;
-        let tol = T::from_f64(1e-15).expect("Operation failed");
-
-        for i in 1..1000 {
-            let an = -T::from_usize(i).expect("Operation failed")
-                * (T::from_usize(i).expect("Operation failed") - a);
-            b += T::from_f64(2.0).expect("Operation failed");
-            d = an * d + b;
-
-            if d.abs() < T::from_f64(1e-30).expect("Operation failed") {
-                d = T::from_f64(1e-30).expect("Operation failed");
-            }
-
-            c = b + an / c;
-            if c.abs() < T::from_f64(1e-30).expect("Operation failed") {
-                c = T::from_f64(1e-30).expect("Operation failed");
-            }
-
-            d = T::one() / d;
-            let delta = d * c;
-            h *= delta;
-
-            if (delta - T::one()).abs() < tol {
-                return Ok(x.powf(a) * (-x).exp() * h);
-            }
-        }
-
-        Err(SpecialError::ConvergenceError(
-            "gammainc_upper: continued fraction did not converge".to_string(),
-        ))
+    let (a64, x64) = (to_f64(a), to_f64(x));
+    let (_p, q) = regularized_pair(a64, x64, "gammainc_upper")?;
+    let value = if q >= f64::MIN_POSITIVE {
+        times_gamma(q, a64)
     } else {
-        // Use complement
-        let gamma_a = gamma(a);
-        let gamma_lower = gammainc_lower(a, x)?;
-        Ok(gamma_a - gamma_lower)
-    }
+        // Q underflowed: Γ(a, x) may still be an ordinary number.
+        upper_from_continued_fraction(a64, x64)?
+    };
+    Ok(from_f64(value))
 }
 
 /// Regularized lower incomplete gamma function
 ///
-/// Computes P(a, x) = γ(a, x) / Γ(a)
+/// Computes P(a, x) = γ(a, x) / Γ(a), the distribution function of the
+/// Gamma(a, 1) distribution.
+///
+/// One double-precision kernel for every shape
+/// (`scirs2_core::numeric::gammainc`): power series below the mean, Legendre's
+/// continued fraction above it, a direct series for the upper tail of small
+/// shapes and Temme's uniform expansion for large ones. Relative error a few
+/// 1e-14 against mpmath for shapes from 1e-300 to 1e15, also where P is tiny.
 ///
 /// # Arguments
-/// * `a` - Shape parameter
-/// * `x` - Upper limit
+/// * `a` - Shape parameter (must be positive)
+/// * `x` - Upper limit (`x ≤ 0` gives 0)
 ///
 /// # Returns
 /// The regularized lower incomplete gamma function
+///
+/// # Examples
+/// ```
+/// use scirs2_special::incomplete_gamma::gammainc;
+///
+/// // scipy.special.gammainc(139, 278) = 1 − 9.98e-21, i.e. 1.0 in double precision
+/// let p: f64 = gammainc(139.0, 278.0).expect("Operation failed");
+/// assert_eq!(p, 1.0);
+/// // P(1, x) = 1 − e^(-x)
+/// let p: f64 = gammainc(1.0, 2.0).expect("Operation failed");
+/// assert!((p - (1.0 - (-2.0f64).exp())).abs() < 1e-15);
+/// ```
 #[allow(dead_code)]
 pub fn gammainc<T>(a: T, x: T) -> SpecialResult<T>
 where
@@ -158,35 +251,34 @@ where
     if x <= T::zero() {
         return Ok(T::zero());
     }
-
-    // For large a, use asymptotic expansion or specialized algorithms.
-    //
-    // NOTE: the threshold here used to be 100, but `compute_log_gammainc`'s
-    // series (`term *= (a - n) / x`) is only valid when x is comparably
-    // large to a (it diverges for small/moderate x, e.g. it silently
-    // returns values far outside [0, 1], or `inf`, for a=101 at x <= a);
-    // meanwhile the direct `gammainc_lower(a, x) / gamma(a)` path below is
-    // numerically safe (no overflow in `x.powf(a)`) up to a ~= 140-142
-    // (matching the a=140 double-factorial-overflow threshold already
-    // established for `gamma()` itself, see gamma/core.rs). Raising the
-    // cutoff to 140 therefore fixes the (previously silently wrong) a in
-    // (100, 140] range by routing it through the working path. The a > 140
-    // regime itself is handled by `gammainc_pair_large_a` (see its doc for
-    // why: the old `compute_log_gammainc` was simply the wrong asymptotic
-    // direction there, not just imprecise).
-    if a > T::from_f64(140.0).expect("Operation failed") {
-        let (p, _q) = gammainc_pair_large_a(a, x)?;
-        Ok(p)
-    } else {
-        let gamma_lower = gammainc_lower(a, x)?;
-        let gamma_a = gamma(a);
-        Ok(gamma_lower / gamma_a)
-    }
+    let (p, _q) = regularized_pair(to_f64(a), to_f64(x), "gammainc")?;
+    Ok(from_f64(p))
 }
 
 /// Regularized upper incomplete gamma function
 ///
-/// Computes Q(a, x) = Γ(a, x) / Γ(a)
+/// Computes Q(a, x) = Γ(a, x) / Γ(a) = 1 − P(a, x), the survival function of
+/// the Gamma(a, 1) distribution.
+///
+/// Q is computed directly wherever it is the smaller of the two, so the
+/// upper tail keeps full relative accuracy down to the underflow threshold
+/// instead of collapsing to 0 as `1 − P` does (same kernel as [`gammainc`]).
+///
+/// # Arguments
+/// * `a` - Shape parameter (must be positive)
+/// * `x` - Lower limit (`x ≤ 0` gives 1)
+///
+/// # Returns
+/// The regularized upper incomplete gamma function
+///
+/// # Examples
+/// ```
+/// use scirs2_special::incomplete_gamma::gammaincc;
+///
+/// // scipy.special.gammaincc(139, 278) = 9.983895650948882e-21
+/// let q: f64 = gammaincc(139.0, 278.0).expect("Operation failed");
+/// assert!((q / 9.983895650948882e-21 - 1.0).abs() < 1e-12);
+/// ```
 #[allow(dead_code)]
 pub fn gammaincc<T>(a: T, x: T) -> SpecialResult<T>
 where
@@ -198,26 +290,19 @@ where
     if x <= T::zero() {
         return Ok(T::one());
     }
-
-    // For large a, compute Q directly from the large-a routine rather than
-    // as `1 - gammainc(a, x)`: in the deep right tail (x >> a), P rounds to
-    // exactly 1.0 in floating point, so `1 - P` would silently collapse an
-    // arbitrarily small-but-nonzero Q to 0 instead of its true (tiny) value.
-    // `gammainc_pair_large_a` computes whichever of P/Q is the "small" one
-    // directly, so both stay meaningful all the way into the tail.
-    if a > T::from_f64(140.0).expect("Operation failed") {
-        let (_p, q) = gammainc_pair_large_a(a, x)?;
-        return Ok(q);
-    }
-
-    // Use complement of regularized lower incomplete gamma
-    let p = gammainc(a, x)?;
-    Ok(T::one() - p)
+    let (_p, q) = regularized_pair(to_f64(a), to_f64(x), "gammaincc")?;
+    Ok(from_f64(q))
 }
 
 /// Inverse of regularized lower incomplete gamma function
 ///
-/// Find x such that P(a, x) = p
+/// Find x such that P(a, x) = p.
+///
+/// A safeguarded Newton iteration on the logarithm of the tail probability
+/// (`scirs2_core::numeric::gammainc::standard_quantile`): relative error a few
+/// 1e-15 in `x` for `p` from 1e-300 upwards. `p = 0` gives 0 and `p = 1`
+/// gives `inf`. For `p` close to 1 use [`gammainccinv`] with the upper-tail
+/// probability, which `1 − p` cannot represent.
 #[allow(dead_code)]
 pub fn gammaincinv<T>(a: T, p: T) -> SpecialResult<T>
 where
@@ -229,55 +314,26 @@ where
     if p == T::zero() {
         return Ok(T::zero());
     }
-
     if p == T::one() {
         return Ok(T::infinity());
     }
-
-    // Initial guess using Wilson-Hilferty transformation
-    let x0 = initial_guess_gammaincinv(a, p);
-
-    // Newton-Raphson iteration
-    let mut x = x0;
-    let tol = T::from_f64(1e-12).expect("Operation failed");
-
-    for _ in 0..100 {
-        let f = gammainc(a, x)? - p;
-
-        // Derivative: d/dx P(a,x) = x^(a-1) e^(-x) / Γ(a). Computed via
-        // exp(log(...)) rather than forming `x.powf(a - 1)` and `gamma(a)`
-        // separately: both individually overflow f64 once `a` is large
-        // (`gamma(a)` overflows past a ~= 171; `x.powf(a - 1)` overflows
-        // even sooner whenever x is comparable to or larger than a, e.g.
-        // already at a ~= 150, x ~= 150), even though the true derivative
-        // is a modest, well-behaved value (the Gamma(a,1) density never
-        // exceeds ~1/sqrt(2*pi*a) at its peak). This keeps Newton's
-        // iteration well-defined for the a > 140 large-a regime that
-        // `gammainc` itself now handles (see `gammainc_pair_large_a`).
-        let log_df = (a - T::one()) * x.ln() - x - gammaln(a);
-        let df = log_df.exp();
-
-        let dx = f / df;
-        x -= dx;
-
-        // Ensure x stays positive
-        if x <= T::zero() {
-            x = T::from_f64(1e-10).expect("Operation failed");
-        }
-
-        if dx.abs() < tol * x.abs() {
-            return Ok(x);
-        }
+    let x = kernel::gammaincinv(to_f64(a), to_f64(p));
+    if x.is_nan() {
+        return Err(SpecialError::ConvergenceError(
+            "gammaincinv: the quantile iteration did not converge".to_string(),
+        ));
     }
-
-    Err(SpecialError::ConvergenceError(
-        "gammaincinv: Newton iteration did not converge".to_string(),
-    ))
+    Ok(from_f64(x))
 }
 
 /// Inverse of regularized upper incomplete gamma function
 ///
-/// Find x such that Q(a, x) = q
+/// Find x such that Q(a, x) = q.
+///
+/// Solved on `q` itself — `1 − q` is never formed — so upper-tail
+/// probabilities down to 1e-300 are inverted with full relative accuracy
+/// (`gammainccinv(1, 1e-300)` is 690.78, not `inf`). `q = 1` gives 0 and
+/// `q = 0` gives `inf`.
 #[allow(dead_code)]
 pub fn gammainccinv<T>(a: T, q: T) -> SpecialResult<T>
 where
@@ -286,238 +342,69 @@ where
     check_positive(a, "a")?;
     crate::validation::check_probability(q, "q")?;
 
-    // Use Q(a, x) = 1 - P(a, x)
-    let p = T::one() - q;
-    gammaincinv(a, p)
-}
-
-/// Helper function for initial guess in gammaincinv
-#[allow(dead_code)]
-fn initial_guess_gammaincinv<T>(a: T, p: T) -> T
-where
-    T: Float + FromPrimitive + Display,
-{
-    // Wilson-Hilferty approximation
-    let g = T::from_f64(2.0).expect("Operation failed")
-        / (T::from_f64(9.0).expect("Operation failed") * a);
-    let z = crate::distributions::ndtri(p).unwrap_or(T::zero());
-    let w = T::one() + g * z;
-
-    if w > T::zero() {
-        a * w.powf(T::from_f64(3.0).expect("Operation failed"))
-    } else {
-        // Fallback for extreme cases
-        if p < T::from_f64(0.5).expect("Operation failed") {
-            a * T::from_f64(0.1).expect("Operation failed")
-        } else {
-            a * T::from_f64(2.0).expect("Operation failed")
-        }
+    if q == T::one() {
+        return Ok(T::zero());
     }
-}
-
-/// Regularized incomplete gamma pair `(P(a, x), Q(a, x))` for large `a`
-/// (used once `a > 140` by both `gammainc` and `gammaincc`).
-///
-/// Mirrors the `a <= 140` code path exactly -- the power series for `x <
-/// a+1` (identical to `gammainc_lower`'s), or the Legendre continued
-/// fraction for `x >= a+1` (identical to `gammainc_upper`'s) -- but combines
-/// the result in **log-space** (`a*ln(x) - x - lgamma(a) + ln(series_or_cf)`,
-/// exponentiated only once at the very end) instead of forming `x.powf(a)`
-/// and `gamma(a)` as separate values and dividing. That matters because
-/// each of those individually overflows `f64` long before their *ratio*
-/// does (`gamma(a)` overflows past `a ~= 171`; `x.powf(a)` overflows even
-/// sooner whenever `x` is comparable to `a`, e.g. already at `a = x = 150`).
-/// `gammaln`, used here for `lgamma(a)`, already routes through an
-/// overflow-safe Stirling expansion for large arguments.
-///
-/// Whichever of P/Q is *not* the direct target of the branch taken (the
-/// series targets P; the continued fraction targets Q) is recovered via
-/// `1 - other`, which is safe in both cases: the series branch (`x < a+1`)
-/// never has Q as the tiny one (Q stays >= ~0.5 there, for a in the tested
-/// range), and symmetrically for the continued-fraction branch, so the
-/// subtraction never has to cancel two nearly-equal large quantities.
-///
-/// # History
-///
-/// The previous large-a path (`compute_log_gammainc`, now removed) used the
-/// *upper* incomplete gamma's large-`x` **asymptotic tail series**
-/// (`term *= (a - n) / x`) to approximate the *lower* regularized function
-/// `P(a, x)` unconditionally. That series is only valid for `x >> a`; for
-/// `x` comparable to `a` (e.g. right at the distribution's mean, the most
-/// common case in practice) each term stayed close to magnitude 1 for many
-/// iterations, so the fixed 50-term truncation never converged and the
-/// "probability" produced was not even confined to `[0, 1]`  -- e.g. the old
-/// code returned `gammainc(150.0, 150.0) ~= 73.4` against the true value
-/// `~= 0.511`, and `gammainc(150.0, 1000.0) ~= 1.57e-245` against the true
-/// value `1.0`. This function replaces it with routing that mirrors the
-/// already-validated `a <= 140` algorithms, just carried out without ever
-/// forming an overflowing intermediate value.
-///
-/// (A uniform asymptotic expansion in Temme's sense -- a polynomial
-/// correction in `1/a` evaluated at a rescaled variable `eta` -- is the
-/// textbook alternative for this regime. It was not used here because it
-/// requires a table of hardcoded polynomial coefficients in `eta` with real
-/// transcription risk, whereas reusing the *exact* series/continued-fraction
-/// recursions already validated for `a <= 140` needs no new numerical
-/// machinery beyond `gammaln`, and empirically reaches full `f64` precision
-/// -- relative error 1e-12 or tighter -- deep into both tails for the
-/// realistic range of `a`, only degrading to ~1e-8 for `a` around `1e8`,
-/// which is an intrinsic `f64` cancellation limit of `a*ln(x) - x` at that
-/// scale rather than a limitation of the method.)
-fn gammainc_pair_large_a<T>(a: T, x: T) -> SpecialResult<(T, T)>
-where
-    T: Float + FromPrimitive + Debug + Display + AddAssign + MulAssign,
-{
-    let log_gamma_a = gammaln(a);
-    let tol = T::from_f64(1e-15).expect("Operation failed");
-    let max_iter = 2_000_000usize;
-
-    if x < a + T::one() {
-        // log(series) with the same recursion as `gammainc_lower`'s series
-        // (convergent for x < a+1): sum = 1/a + x/(a(a+1)) + ...
-        let mut term = T::one() / a;
-        let mut sum = term;
-        let mut n = 1usize;
-        loop {
-            let nt = T::from_usize(n).expect("Operation failed");
-            term *= x / (a + nt);
-            sum += term;
-            if term.abs() <= tol * sum.abs() {
-                break;
-            }
-            n += 1;
-            if n > max_iter {
-                return Err(SpecialError::ConvergenceError(
-                    "gammainc: large-a series did not converge".to_string(),
-                ));
-            }
-        }
-
-        let log_p = a * x.ln() - x - log_gamma_a + sum.ln();
-        let p = clamp_unit(log_p.exp());
-        Ok((p, T::one() - p))
-    } else {
-        // log(h) with the same modified Lentz continued fraction as
-        // `gammainc_upper`'s (convergent for x >= a+1):
-        // Gamma(a,x) = x^a * e^(-x) * h.
-        let mut b = x + T::one() - a;
-        let mut c = T::from_f64(1e300).expect("Operation failed");
-        let mut d = T::one() / b;
-        let mut h = d;
-        let tiny = T::from_f64(1e-300).expect("Operation failed");
-        let mut i = 1usize;
-        loop {
-            let it = T::from_usize(i).expect("Operation failed");
-            let an = -it * (it - a);
-            b += T::from_f64(2.0).expect("Operation failed");
-            d = an * d + b;
-            if d.abs() < tiny {
-                d = tiny;
-            }
-            c = b + an / c;
-            if c.abs() < tiny {
-                c = tiny;
-            }
-            d = T::one() / d;
-            let delta = d * c;
-            h *= delta;
-            if (delta - T::one()).abs() <= tol {
-                break;
-            }
-            i += 1;
-            if i > max_iter {
-                return Err(SpecialError::ConvergenceError(
-                    "gammaincc: large-a continued fraction did not converge".to_string(),
-                ));
-            }
-        }
-
-        let log_q = a * x.ln() - x - log_gamma_a + h.ln();
-        let q = clamp_unit(log_q.exp());
-        Ok((T::one() - q, q))
+    if q == T::zero() {
+        return Ok(T::infinity());
     }
-}
-
-/// Clamp a probability-like value into `[0, 1]`, guarding against a tiny
-/// negative or `> 1` result from floating-point rounding at the edges of
-/// the series/continued-fraction convergence above.
-#[inline]
-fn clamp_unit<T: Float>(v: T) -> T {
-    if v < T::zero() {
-        T::zero()
-    } else if v > T::one() {
-        T::one()
-    } else {
-        v
+    let x = kernel::gammainccinv(to_f64(a), to_f64(q));
+    if x.is_nan() {
+        return Err(SpecialError::ConvergenceError(
+            "gammainccinv: the quantile iteration did not converge".to_string(),
+        ));
     }
+    Ok(from_f64(x))
 }
 
 /// Gamma star function (used in some asymptotic expansions)
 ///
 /// gammastar(x) = Γ(x) / (sqrt(2π) * x^(x-1/2) * e^(-x))
-#[allow(dead_code)]
+///
+/// For x ≥ 10 it is exp(δ(x)) with δ the Stirling correction
+/// Σ B₂ₖ/(2k(2k−1)x²ᵏ⁻¹) (8 terms, absolute error of δ below 1e-18); below 10
+/// the defining quotient is evaluated directly.
+///
+/// # Examples
+/// ```
+/// use scirs2_special::gammastar;
+/// // Γ*(10) = 1.008365359132400...
+/// let v: f64 = gammastar(10.0).expect("positive");
+/// assert!((v - 1.008_365_359_132_400_4).abs() < 4e-16);
+/// ```
 pub fn gammastar<T>(x: T) -> SpecialResult<T>
 where
     T: Float + FromPrimitive + Debug + Display + AddAssign + MulAssign,
 {
     check_positive(x, "x")?;
-
-    if x >= T::from_f64(10.0).expect("Operation failed") {
-        // Use Stirling series
-        let mut sum = T::one();
-        let x2 = x * x;
-        let mut xn = x;
-
-        // Stirling coefficients
-        let coeffs = [
-            T::from_f64(1.0 / 12.0).expect("Operation failed"),
-            T::from_f64(1.0 / 288.0).expect("Operation failed"),
-            T::from_f64(-139.0 / 51840.0).expect("Operation failed"),
-            T::from_f64(-571.0 / 2488320.0).expect("Operation failed"),
-        ];
-
-        for &c in &coeffs {
-            sum += c / xn;
-            xn *= x2;
-        }
-
-        Ok(sum)
-    } else {
-        // Direct computation
-        let sqrt_2pi = T::from_f64((2.0 * std::f64::consts::PI).sqrt()).expect("Operation failed");
-        let gamma_x = gamma(x);
-        let x_power = x.powf(x - T::from_f64(0.5).expect("Operation failed"));
-        let exp_neg_x = (-x).exp();
-
-        Ok(gamma_x / (sqrt_2pi * x_power * exp_neg_x))
+    let xf = to_f64(x);
+    if xf >= 10.0 {
+        return Ok(from_f64(stirling_delta(xf).exp()));
     }
+    let sqrt_2pi = (2.0 * std::f64::consts::PI).sqrt();
+    let value = gamma_f64(xf) / (sqrt_2pi * xf.powf(xf - 0.5) * (-xf).exp());
+    Ok(from_f64(value))
 }
 
 /// Sign of the gamma function
 ///
-/// Returns 1.0 if gamma(x) > 0, -1.0 if gamma(x) < 0
-#[allow(dead_code)]
+/// Returns 1.0 if gamma(x) > 0, -1.0 if gamma(x) < 0.  Conventions (SciPy
+/// 1.17): `+1` at `+0` and `+∞`, `−1` at `−0`, NaN at the negative integers,
+/// at `−∞` and for NaN.
+///
+/// # Examples
+/// ```
+/// use scirs2_special::gammasgn;
+/// assert_eq!(gammasgn(2.5f64), 1.0);
+/// assert_eq!(gammasgn(-0.5f64), -1.0);
+/// assert_eq!(gammasgn(-1.5f64), 1.0);
+/// assert!(gammasgn(-2.0f64).is_nan());
+/// ```
 pub fn gammasgn<T>(x: T) -> T
 where
     T: Float + FromPrimitive,
 {
-    if x > T::zero() {
-        T::one()
-    } else {
-        // Gamma function alternates sign for negative non-integer values
-        let floor_x = x.floor();
-        if x == floor_x {
-            // Gamma is undefined at negative integers
-            T::nan()
-        } else {
-            // Sign alternates based on floor
-            if floor_x.to_isize().unwrap_or(0) % 2 == 0 {
-                T::one()
-            } else {
-                -T::one()
-            }
-        }
-    }
+    from_f64(gammasgn_f64(to_f64(x)))
 }
 
 #[cfg(test)]

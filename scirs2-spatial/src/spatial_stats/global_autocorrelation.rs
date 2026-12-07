@@ -173,25 +173,9 @@ pub fn inverse_distance_weights(
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Standard normal CDF approximation (Abramowitz & Stegun 26.2.17).
-fn normal_cdf(x: f64) -> f64 {
-    let a1 = 0.254829592;
-    let a2 = -0.284496736;
-    let a3 = 1.421413741;
-    let a4 = -1.453152027;
-    let a5 = 1.061405429;
-    let p = 0.3275911;
-
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let x_abs = x.abs() / std::f64::consts::SQRT_2;
-    let t = 1.0 / (1.0 + p * x_abs);
-    let y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * (-x_abs * x_abs).exp();
-    0.5 * (1.0 + sign * y)
-}
-
 /// Two-sided p-value from a z-score using the normal approximation.
 fn two_sided_p(z: f64) -> f64 {
-    2.0 * (1.0 - normal_cdf(z.abs()))
+    2.0 * scirs2_core::numeric::erf::norm_sf(z.abs())
 }
 
 // ---------------------------------------------------------------------------
@@ -401,6 +385,17 @@ pub fn geary_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_two_sided_p_far_tail() {
+        // Truth (mpmath 1.3.0): from mpmath import mp, erfc, sqrt; mp.dps = 40
+        //   erfc(8/sqrt(2)) = 1.244192114854356824703199e-15   (two-sided p at |z| = 8)
+        let want = 1.244_192_114_854_356_8e-15_f64;
+        for z in [8.0_f64, -8.0] {
+            let p = two_sided_p(z);
+            assert!(((p - want) / want).abs() < 1e-12, "z = {z}, p = {p:e}");
+        }
+    }
     use approx::assert_relative_eq;
     use scirs2_core::ndarray::array;
 

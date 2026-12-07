@@ -17,6 +17,7 @@
 //!  - `ThompsonSampling` — samples from the posterior predictive
 
 use crate::error::{NeuralError, Result};
+use scirs2_core::numeric::erf::{norm_cdf, norm_pdf};
 use scirs2_core::random::{ChaCha20Rng, Rng, RngExt, SeedableRng};
 
 // ── Acquisition function ───────────────────────────────────────────────────
@@ -600,32 +601,9 @@ impl PredictorNasSearch {
             return (mu - best).max(0.0);
         }
         let z = (mu - best) / sigma;
-        let phi_z = standard_normal_pdf(z);
-        let big_phi_z = standard_normal_cdf(z);
+        let phi_z = norm_pdf(z);
+        let big_phi_z = norm_cdf(z);
         (mu - best) * big_phi_z + sigma * phi_z
-    }
-}
-
-// ── Normal distribution helpers ────────────────────────────────────────────
-
-/// Standard normal PDF: phi(z) = exp(-z^2/2) / sqrt(2*pi)
-fn standard_normal_pdf(z: f64) -> f64 {
-    let inv_sqrt_2pi = 1.0 / (2.0 * std::f64::consts::PI).sqrt();
-    inv_sqrt_2pi * (-0.5 * z * z).exp()
-}
-
-/// Standard normal CDF approximation (Abramowitz & Stegun 26.2.17)
-fn standard_normal_cdf(z: f64) -> f64 {
-    let t = 1.0 / (1.0 + 0.2316419 * z.abs());
-    let poly = t
-        * (0.319_381_53
-            + t * (-0.356_563_782
-                + t * (1.781_477_937 + t * (-1.821_255_978 + t * 1.330_274_429))));
-    let phi = 1.0 - standard_normal_pdf(z) * poly;
-    if z >= 0.0 {
-        phi
-    } else {
-        1.0 - phi
     }
 }
 
@@ -991,6 +969,23 @@ mod tests {
         assert!(
             ei_below == 0.0,
             "EI should be 0 when mu < best with tiny sigma"
+        );
+    }
+
+    #[test]
+    fn test_expected_improvement_far_lower_tail() {
+        // z = (mu - best) / sigma = (1 - 5) / 0.5 = -8 exactly.
+        // mpmath 1.3.0:
+        //   from mpmath import mp, ncdf, npdf; mp.dps = 40
+        //   npdf(-8) + (-8)*ncdf(-8) = 7.550262411946498913738848e-17   (EI / sigma)
+        // so EI = 0.5 * 7.550262411946499e-17 = 3.775e-17.  The old Abramowitz-Stegun
+        // cdf (absolute error ~1e-7, a cdf of 6.7e-16 here instead of 6.2e-16) gave
+        // an EI of -1.38e-16: the wrong sign.
+        let ei = PredictorNasSearch::expected_improvement(1.0, 0.5, 5.0);
+        let want = 0.5 * 7.550_262_411_946_499e-17;
+        assert!(
+            ((ei - want) / want).abs() < 1e-12,
+            "ei = {ei:e}, want {want:e}"
         );
     }
 

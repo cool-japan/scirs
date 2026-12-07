@@ -749,9 +749,12 @@ pub fn compress_oxi_lz4(data: &[u8]) -> Result<Vec<u8>, IoError> {
 pub fn decompress_oxi_lz4(data: &[u8]) -> Result<Vec<u8>, IoError> {
     // Use a large upper bound: compressed data is rarely more than 256× smaller,
     // and we cap at 4 GiB to avoid absurd allocations on corrupt input.
-    const MAX_CAP: usize = 4 * 1024 * 1024 * 1024; // 4 GiB absolute cap
+    // The cap is written in `u64` and saturated into `usize`: 4 GiB does not
+    // fit a 32-bit `usize` (wasm32), where the address space is the real cap.
+    const MAX_CAP_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB absolute cap
     const MIN_OUT: usize = 4 * 1024 * 1024; // 4 MiB floor
-    let max_out = data.len().saturating_mul(256).max(MIN_OUT).min(MAX_CAP);
+    let max_cap = usize::try_from(MAX_CAP_BYTES).unwrap_or(usize::MAX);
+    let max_out = data.len().saturating_mul(256).max(MIN_OUT).min(max_cap);
     oxiarc_lz4::decompress(data, max_out)
         .map_err(|e| IoError::DecompressionError(format!("oxiarc-lz4 decompress: {e}")))
 }

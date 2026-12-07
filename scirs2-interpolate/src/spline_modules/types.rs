@@ -93,8 +93,9 @@ pub enum SplineBoundaryCondition<T> {
     ///
     /// **Mathematical properties:**
     /// - Creates a smooth, closed curve when plotted
-    /// - Requires y₀ = yₙ (function values must match)
-    /// - Reduces the system to n-1 unknowns
+    /// - Requires y₀ = yₙ (function values must match within machine precision,
+    ///   the same rule as SciPy: |y₀ - yₙ| ≤ 1e-15 + 1e-15·|yₙ|)
+    /// - Reduces the system to n-1 unknowns (cyclic tridiagonal, solved exactly)
     ///
     /// **When to use:**
     /// - For periodic data (circular, seasonal, angular)
@@ -146,23 +147,22 @@ pub enum SplineBoundaryCondition<T> {
     /// ```
     SecondDerivative(T, T),
 
-    /// Parabolic runout boundary condition (experimental)
+    /// Parabolic runout boundary condition
     ///
-    /// Sets the second derivative to zero at one endpoint while using not-a-knot
-    /// at the other. This is a specialized condition for certain applications.
+    /// The first and the last polynomial piece are quadratics: the third derivative
+    /// vanishes on the end intervals, equivalently S''(x₀) = S''(x₁) and
+    /// S''(xₙ₋₁) = S''(xₙ).
     ///
     /// **Mathematical properties:**
-    /// - Hybrid approach combining natural and not-a-knot
-    /// - Asymmetric boundary treatment
-    /// - Less commonly used in practice
+    /// - Symmetric treatment of both ends
+    /// - Reproduces any quadratic exactly
+    /// - Requires at least 3 points (with 2 points both end equations coincide)
     ///
     /// **When to use:**
-    /// - Specialized applications requiring asymmetric boundary treatment
-    /// - Legacy compatibility with certain spline implementations
+    /// - When the data are expected to behave like a parabola near the ends
+    /// - Legacy compatibility with spline implementations offering "parabolic runout"
     ///
     /// **Numerical stability:** Good
-    ///
-    /// **Note:** This condition is experimental and may change in future versions.
     ParabolicRunout,
 }
 

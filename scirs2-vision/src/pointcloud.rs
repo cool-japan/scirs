@@ -738,65 +738,36 @@ fn apply_rigid(r: [[f64; 3]; 3], t: [f64; 3], p: [f32; 3]) -> [f32; 3] {
 }
 
 /// Compute optimal rigid transform (R, t) minimising sum of squared distances
-/// between corresponding point sets using SVD via Jacobi iterations.
+/// between corresponding point sets (Kabsch).
+///
+/// `R` is a proper rotation for every input: the determinant correction acts
+/// on the direction of the smallest singular value; collinear
+/// correspondences give the minimal-angle rotation, coincident ones the
+/// identity (see `crate::point_cloud::kabsch_rigid`). The previous local
+/// Jacobi SVD left non-orthogonal `U` columns for zero singular values and
+/// returned singular "rotations" for coplanar or collinear correspondences.
 fn optimal_rigid_transform(src: &[[f32; 3]], tgt: &[[f32; 3]]) -> ([[f64; 3]; 3], [f64; 3]) {
-    let n = src.len();
+    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let n = src.len().min(tgt.len());
     if n == 0 {
-        return (
-            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-            [0.0; 3],
-        );
+        return (identity, [0.0; 3]);
     }
-
-    // Centroids
-    let mut cs = [0.0f64; 3];
-    let mut ct = [0.0f64; 3];
-    for i in 0..n {
-        for k in 0..3 {
-            cs[k] += src[i][k] as f64;
-        }
-        for k in 0..3 {
-            ct[k] += tgt[i][k] as f64;
-        }
-    }
-    let nf = n as f64;
-    for k in 0..3 {
-        cs[k] /= nf;
-        ct[k] /= nf;
-    }
-
-    // Cross-covariance H = sum( (src_i - cs)^T * (tgt_i - ct) )
-    let mut h = [[0.0f64; 3]; 3];
-    for i in 0..n {
-        let ds = [
-            src[i][0] as f64 - cs[0],
-            src[i][1] as f64 - cs[1],
-            src[i][2] as f64 - cs[2],
-        ];
-        let dt = [
-            tgt[i][0] as f64 - ct[0],
-            tgt[i][1] as f64 - ct[1],
-            tgt[i][2] as f64 - ct[2],
-        ];
-        for a in 0..3 {
-            for b in 0..3 {
-                h[a][b] += ds[a] * dt[b];
+    let widen = |p: &[f32; 3]| [p[0] as f64, p[1] as f64, p[2] as f64];
+    let src64: Vec<[f64; 3]> = src[..n].iter().map(widen).collect();
+    let tgt64: Vec<[f64; 3]> = tgt[..n].iter().map(widen).collect();
+    match crate::point_cloud::kabsch_rigid(&src64, &tgt64) {
+        Ok(rt) => rt,
+        // SVD failure (non-finite input): fall back to a pure translation.
+        Err(_) => {
+            let mut d = [0.0f64; 3];
+            for (s, t) in src64.iter().zip(tgt64.iter()) {
+                for ((dk, tk), sk) in d.iter_mut().zip(t.iter()).zip(s.iter()) {
+                    *dk += (tk - sk) / n as f64;
+                }
             }
+            (identity, d)
         }
     }
-
-    // SVD of H via Jacobi (H = U * S * V^T → R = V * U^T)
-    let (u, _s, v) = svd3x3_jacobi(h);
-    let r = mat3_mul(v, mat3_transpose(u));
-
-    // Ensure proper rotation (det = +1)
-    let r = ensure_rotation(r);
-
-    // t = ct - R * cs
-    let rcs = mat3_vec(r, cs);
-    let t = [ct[0] - rcs[0], ct[1] - rcs[1], ct[2] - rcs[2]];
-
-    (r, t)
 }
 
 /// Estimate the smallest eigenvector of a symmetric 3×3 matrix using the
@@ -885,94 +856,6 @@ fn jacobi_eigen3(a: &[[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
     }
 
     ([m[0][0], m[1][1], m[2][2]], v)
-}
-
-/// Jacobi SVD for a general (not necessarily symmetric) 3×3 matrix.
-/// Returns (U, S_diag, V) such that A = U * diag(S) * V^T.
-fn svd3x3_jacobi(a: [[f64; 3]; 3]) -> ([[f64; 3]; 3], [f64; 3], [[f64; 3]; 3]) {
-    // Compute A^T * A (symmetric) and decompose
-    let mut ata = [[0.0f64; 3]; 3];
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..3 {
-        for j in 0..3 {
-            for k in 0..3 {
-                ata[i][j] += a[k][i] * a[k][j];
-            }
-        }
-    }
-    let (evals, v) = jacobi_eigen3(&ata);
-
-    // S = sqrt(evals)  (ensure non-negative)
-    let s = [
-        evals[0].max(0.0).sqrt(),
-        evals[1].max(0.0).sqrt(),
-        evals[2].max(0.0).sqrt(),
-    ];
-
-    // U_i = A * V_i / sigma_i
-    let mut u = [[0.0f64; 3]; 3];
-    for j in 0..3 {
-        if s[j] > 1e-10 {
-            for i in 0..3 {
-                u[i][j] = (a[i][0] * v[0][j] + a[i][1] * v[1][j] + a[i][2] * v[2][j]) / s[j];
-            }
-        } else {
-            // Handle zero singular value: pick arbitrary orthogonal vector
-            if j == 0 {
-                u[0][j] = 1.0;
-            } else if j == 1 {
-                u[1][j] = 1.0;
-            } else {
-                u[2][j] = 1.0;
-            }
-        }
-    }
-
-    (u, s, v)
-}
-
-fn mat3_mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    let mut c = [[0.0f64; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            for k in 0..3 {
-                c[i][j] += a[i][k] * b[k][j];
-            }
-        }
-    }
-    c
-}
-
-fn mat3_transpose(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    [
-        [m[0][0], m[1][0], m[2][0]],
-        [m[0][1], m[1][1], m[2][1]],
-        [m[0][2], m[1][2], m[2][2]],
-    ]
-}
-
-fn mat3_vec(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
-    [
-        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
-        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
-        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
-    ]
-}
-
-fn ensure_rotation(r: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    // det(R): if < 0, flip last column
-    let det = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
-        - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
-        + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
-    if det < 0.0 {
-        let mut r2 = r;
-        r2[0][2] = -r2[0][2];
-        r2[1][2] = -r2[1][2];
-        r2[2][2] = -r2[2][2];
-        r2
-    } else {
-        r
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1123,6 +1006,57 @@ mod tests {
             let d = dist3(*a, *b);
             assert!(d < 0.5, "dist={}", d);
         }
+    }
+
+    fn assert_proper_mat4(tf: &[[f64; 4]; 4]) {
+        for i in 0..3 {
+            for j in 0..3 {
+                let d: f64 = (0..3).map(|k| tf[k][i] * tf[k][j]).sum();
+                let want = if i == j { 1.0 } else { 0.0 };
+                assert!((d - want).abs() < 1e-9, "RᵀR[{i}][{j}] = {d}: {tf:?}");
+            }
+        }
+        let det = tf[0][0] * (tf[1][1] * tf[2][2] - tf[1][2] * tf[2][1])
+            - tf[0][1] * (tf[1][0] * tf[2][2] - tf[1][2] * tf[2][0])
+            + tf[0][2] * (tf[1][0] * tf[2][1] - tf[1][1] * tf[2][0]);
+        assert!((det - 1.0).abs() < 1e-9, "det = {det}: {tf:?}");
+    }
+
+    #[test]
+    fn test_icp_align_rank_deficient_clouds_give_proper_rotation() {
+        // Planar cloud tilted out of the coordinate planes (the plane
+        // x + y + z = 0) aligned to itself: the old Jacobi-based fit returned
+        // a singular projector here.
+        let tilted: Vec<[f32; 3]> = (0..6)
+            .flat_map(|i| {
+                (0..6).map(move |j| {
+                    let (a, b) = (i as f32 * 0.3, j as f32 * 0.2);
+                    [a, b, -a - b]
+                })
+            })
+            .collect();
+        let cloud = PointCloud3D::new(tilted);
+        let (_aligned, tf) = PointCloud3D::icp_align(&cloud, &cloud, 5, 1e-9);
+        assert_proper_mat4(&tf);
+        for (i, row) in tf.iter().take(3).enumerate() {
+            for (j, v) in row.iter().take(3).enumerate() {
+                let want = if i == j { 1.0 } else { 0.0 };
+                assert!((v - want).abs() < 1e-5, "tf = {tf:?}");
+            }
+        }
+        // Collinear cloud: rotation about the line is undetermined; the fit
+        // must still be a proper rotation.
+        let line: Vec<[f32; 3]> = (0..10).map(|i| [i as f32 * 0.1, 0.0, 0.0]).collect();
+        let shifted: Vec<[f32; 3]> = (0..10)
+            .map(|i| [i as f32 * 0.087, i as f32 * 0.05, 0.3])
+            .collect();
+        let (_aligned, tf) = PointCloud3D::icp_align(
+            &PointCloud3D::new(line),
+            &PointCloud3D::new(shifted),
+            10,
+            1e-9,
+        );
+        assert_proper_mat4(&tf);
     }
 
     #[test]

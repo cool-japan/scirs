@@ -181,27 +181,7 @@ pub(crate) fn t_dist_p_value(t: f64, df: f64) -> f64 {
 
 /// Two-sided p-value from standard normal.
 pub(crate) fn normal_p_value(z: f64) -> f64 {
-    2.0 * (1.0 - normal_cdf(z.abs()))
-}
-
-/// Standard normal CDF.
-pub(crate) fn normal_cdf(x: f64) -> f64 {
-    0.5 * (1.0 + erf(x / std::f64::consts::SQRT_2))
-}
-
-/// Error function (Abramowitz & Stegun 7.1.26).
-fn erf(x: f64) -> f64 {
-    let t = 1.0 / (1.0 + 0.3275911 * x.abs());
-    let y = 1.0
-        - (0.254829592
-            + (-0.284496736 + (1.421413741 + (-1.453152027 + 1.061405429 * t) * t) * t) * t)
-            * t
-            * (-x * x).exp();
-    if x >= 0.0 {
-        y
-    } else {
-        -y
-    }
+    2.0 * scirs2_core::numeric::erf::norm_sf(z.abs())
 }
 
 /// Regularized incomplete beta function I_x(a,b).
@@ -380,30 +360,6 @@ pub(crate) fn t_critical(alpha: f64, df: usize) -> f64 {
         }
     }
     t.max(0.0)
-}
-
-/// Normal quantile (inverse CDF) via rational approximation (Abramowitz & Stegun 26.2.23).
-pub(crate) fn normal_quantile(p: f64) -> f64 {
-    if p <= 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if p >= 1.0 {
-        return f64::INFINITY;
-    }
-    if (p - 0.5).abs() < 1e-15 {
-        return 0.0;
-    }
-    let sign = if p < 0.5 { -1.0 } else { 1.0 };
-    let pp = if p < 0.5 { p } else { 1.0 - p };
-    let t = (-2.0 * pp.ln()).sqrt();
-    const C0: f64 = 2.515517;
-    const C1: f64 = 0.802853;
-    const C2: f64 = 0.010328;
-    const D1: f64 = 1.432788;
-    const D2: f64 = 0.189269;
-    const D3: f64 = 0.001308;
-    let z = t - (C0 + C1 * t + C2 * t * t) / (1.0 + D1 * t + D2 * t * t + D3 * t * t * t);
-    sign * z
 }
 
 #[cfg(test)]

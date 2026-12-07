@@ -4,11 +4,11 @@
 //! along with their core implementations. These provide the fundamental data structures
 //! for cubic spline interpolation.
 
+use super::algorithms::*;
+use super::types::SplineBoundaryCondition;
 use crate::error::{InterpolateError, InterpolateResult};
 use crate::traits::InterpolationFloat;
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
-use super::types::SplineBoundaryCondition;
-use super::algorithms::*;
 
 /// A cubic spline interpolator
 ///
@@ -54,6 +54,15 @@ pub struct CubicSpline<F: InterpolationFloat> {
     /// Each row represents [a, b, c, d] for a segment
     /// y(x) = a + b*(x-x_i) + c*(x-x_i)^2 + d*(x-x_i)^3
     coeffs: Array2<F>,
+    /// First derivative `S'(x_i)` at every knot.  Together with `x` and `y` this is the
+    /// cubic Hermite form of the spline, which (unlike `coeffs`) can be evaluated for any
+    /// knot spacing: the power-basis entries need `h^-3` and under- or overflow when the
+    /// spacing is around 1e±100.  All evaluation goes through this form.
+    slopes: Array1<F>,
+    /// Whether the spline was built with periodic boundary conditions.  For such a
+    /// spline `x_n` is the same point as `x_0`, so (as in SciPy) one-sided
+    /// derivatives at `x_n` are taken from the first piece.
+    periodic: bool,
 }
 
 /// Builder for cubic splines with custom boundary conditions
@@ -199,7 +208,7 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
     ///
     /// Returns an error if:
     /// - Arrays have different lengths
-    /// - Less than 3 points provided
+    /// - Less than 2 points provided (two points give the straight line, as in SciPy)
     /// - x coordinates are not sorted
     /// - Numerical issues during construction
     ///
@@ -219,38 +228,7 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
     /// println!("Interpolated value at x=1.5: {}", y_interp);
     /// ```
     pub fn new(x: &ArrayView1<F>, y: &ArrayView1<F>) -> InterpolateResult<Self> {
-        // Check inputs
-        if x.len() != y.len() {
-            return Err(InterpolateError::invalid_input(
-                "x and y arrays must have the same length".to_string(),
-            ));
-        }
-
-        if x.len() < 3 {
-            return Err(InterpolateError::insufficient_points(
-                3,
-                x.len(),
-                "cubic spline",
-            ));
-        }
-
-        // Check that x is sorted
-        for i in 1..x.len() {
-            if x[i] <= x[i - 1] {
-                return Err(InterpolateError::invalid_input(
-                    "x values must be sorted in ascending order".to_string(),
-                ));
-            }
-        }
-
-        // Get coefficients for natural cubic spline
-        let coeffs = compute_natural_cubic_spline(x, y)?;
-
-        Ok(CubicSpline {
-            x: x.to_owned(),
-            y: y.to_owned(),
-            coeffs,
-        })
+        Self::with_boundary_condition(x, y, SplineBoundaryCondition::Natural)
     }
 
     /// Get the x coordinates
@@ -278,8 +256,27 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
     /// Reference to the 2D array of polynomial coefficients
     /// Shape: (n-1, 4) where n is the number of data points
     /// Each row contains [a, b, c, d] for the polynomial in that segment
+    ///
+    /// For knot spacings far from 1 (around 1e±100) an entry may over- or underflow
+    /// (`±inf` / `0`); the spline itself is still evaluated correctly.
     pub fn coeffs(&self) -> &Array2<F> {
         &self.coeffs
+    }
+
+    /// The scaled Hermite form of segment `idx`.
+    pub(crate) fn hermite_piece(&self, idx: usize) -> HermitePiece<F> {
+        HermitePiece::new(
+            self.y[idx],
+            self.y[idx + 1],
+            self.x[idx + 1] - self.x[idx],
+            self.slopes[idx],
+            self.slopes[idx + 1],
+        )
+    }
+
+    /// Whether the spline was built with periodic boundary conditions
+    pub fn is_periodic(&self) -> bool {
+        self.periodic
     }
 
     /// Create a new cubic spline with not-a-knot boundary conditions
@@ -300,42 +297,12 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
     ///
     /// Returns an error if:
     /// - Arrays have different lengths
-    /// - Less than 4 points provided (required for not-a-knot)
+    /// - Less than 2 points provided (two points give the straight line and three
+    ///   points the interpolating parabola, as in SciPy)
     /// - x coordinates are not sorted
     /// - Numerical issues during construction
     pub fn new_not_a_knot(x: &ArrayView1<F>, y: &ArrayView1<F>) -> InterpolateResult<Self> {
-        // Check inputs
-        if x.len() != y.len() {
-            return Err(InterpolateError::invalid_input(
-                "x and y arrays must have the same length".to_string(),
-            ));
-        }
-
-        if x.len() < 4 {
-            return Err(InterpolateError::insufficient_points(
-                4,
-                x.len(),
-                "not-a-knot cubic spline",
-            ));
-        }
-
-        // Check that x is sorted
-        for i in 1..x.len() {
-            if x[i] <= x[i - 1] {
-                return Err(InterpolateError::invalid_input(
-                    "x values must be sorted in ascending order".to_string(),
-                ));
-            }
-        }
-
-        // Get coefficients for not-a-knot cubic spline
-        let coeffs = compute_not_a_knot_cubic_spline(x, y)?;
-
-        Ok(CubicSpline {
-            x: x.to_owned(),
-            y: y.to_owned(),
-            coeffs,
-        })
+        Self::with_boundary_condition(x, y, SplineBoundaryCondition::NotAKnot)
     }
 
     /// Create a cubic spline with custom boundary conditions
@@ -373,9 +340,12 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
         }
 
         // Check minimum points based on boundary condition
+        // Two points suffice for every condition except parabolic runout, whose two
+        // end equations coincide when there is a single interval (as in SciPy, where
+        // n = 2 gives a line / Hermite cubic / constant).
         let min_points = match bc {
-            SplineBoundaryCondition::NotAKnot => 4,
-            _ => 3,
+            SplineBoundaryCondition::ParabolicRunout => 3,
+            _ => 2,
         };
 
         if x.len() < min_points {
@@ -397,34 +367,37 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
 
         // Validate periodic boundary condition
         if let SplineBoundaryCondition::Periodic = bc {
-            let tolerance = F::from_f64(1e-10).unwrap_or_else(|| F::epsilon());
-            if (y[0] - y[y.len() - 1]).abs() > tolerance {
+            // Same acceptance rule as SciPy:
+            // np.allclose(y[0], y[-1], rtol=1e-15, atol=1e-15).
+            let tol = F::from_f64(1e-15).ok_or_else(|| {
+                InterpolateError::ComputationError(
+                    "Failed to convert constant 1e-15 to float type".to_string(),
+                )
+            })?;
+            let first = y[0];
+            let last = y[y.len() - 1];
+            let close = (first - last).abs() <= tol + tol * last.abs();
+            if !close {
                 return Err(InterpolateError::invalid_input(
-                    "For periodic boundary conditions, first and last y values must be equal".to_string(),
+                    "For periodic boundary conditions, first and last y values must be equal \
+                     (within machine precision)"
+                        .to_string(),
                 ));
             }
         }
 
-        // Get coefficients based on boundary condition
-        let coeffs = match bc {
-            SplineBoundaryCondition::Natural => compute_natural_cubic_spline(x, y)?,
-            SplineBoundaryCondition::NotAKnot => compute_not_a_knot_cubic_spline(x, y)?,
-            SplineBoundaryCondition::Clamped(dy0, dyn_) => {
-                compute_clamped_cubic_spline(x, y, dy0, dyn_)?
-            }
-            SplineBoundaryCondition::Periodic => compute_periodic_cubic_spline(x, y)?,
-            SplineBoundaryCondition::SecondDerivative(d2y0, d2yn) => {
-                compute_second_derivative_cubic_spline(x, y, d2y0, d2yn)?
-            }
-            SplineBoundaryCondition::ParabolicRunout => {
-                compute_parabolic_runout_cubic_spline(x, y)?
-            }
-        };
+        // Knot slopes for the boundary condition (the only unknowns); the power-basis
+        // coefficients follow from them.  A coefficient outside the floating-point range
+        // is stored as +-inf / 0, the evaluation uses the scaled Hermite form instead.
+        let (h, m, slopes) = knot_slopes(x, y, bc)?;
+        let coeffs = power_basis_coefficients(y, &h, &m, &slopes)?;
 
         Ok(CubicSpline {
             x: x.to_owned(),
             y: y.to_owned(),
             coeffs,
+            slopes,
+            periodic: matches!(bc, SplineBoundaryCondition::Periodic),
         })
     }
 }

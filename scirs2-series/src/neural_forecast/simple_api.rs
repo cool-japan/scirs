@@ -1020,8 +1020,12 @@ impl FittedEts {
     /// Return (lower, upper) prediction intervals for `h`-step forecast.
     ///
     /// Uses a Normal approximation: `forecast ± z * sqrt(h) * sigma`.
+    ///
+    /// `level` must lie in the open interval `(0, 1)` (for example `0.95`, not `95.0`). The
+    /// return type cannot carry an error, so for any other level (including NaN) every bound
+    /// of the returned intervals is NaN; no level is substituted.
     pub fn prediction_intervals(&self, h: usize, level: f64) -> Vec<(f64, f64)> {
-        let z = normal_quantile(0.5 + level / 2.0);
+        let z = crate::utils::normal_quantile::z_critical(level).unwrap_or(f64::NAN);
         let sigma = self.residuals.iter().map(|&r| r * r).sum::<f64>();
         let sigma = (sigma / self.residuals.len().max(1) as f64).sqrt();
         let forecasts = self.forecast(h);
@@ -1034,24 +1038,6 @@ impl FittedEts {
             })
             .collect()
     }
-}
-
-/// Approximation to the standard normal quantile function (Beasley-Springer-Moro).
-fn normal_quantile(p: f64) -> f64 {
-    let p = p.clamp(1e-10, 1.0 - 1e-10);
-    // Rational approximation (Abramowitz & Stegun 26.2.17)
-    let sign = if p >= 0.5 { 1.0_f64 } else { -1.0_f64 };
-    let q = if p >= 0.5 { 1.0 - p } else { p };
-    let t = (-2.0 * q.ln()).sqrt();
-    let c0 = 2.515517_f64;
-    let c1 = 0.802853_f64;
-    let c2 = 0.010328_f64;
-    let d1 = 1.432788_f64;
-    let d2 = 0.189269_f64;
-    let d3 = 0.001308_f64;
-    let num = c0 + c1 * t + c2 * t * t;
-    let den = 1.0 + d1 * t + d2 * t * t + d3 * t * t * t;
-    sign * (t - num / den)
 }
 
 // ---------------------------------------------------------------------------

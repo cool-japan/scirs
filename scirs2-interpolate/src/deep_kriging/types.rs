@@ -4,6 +4,8 @@
 //! acquisition functions, and result containers for neural-basis kriging
 //! and Gaussian process surrogate modelling.
 
+use crate::error::{InterpolateError, InterpolateResult};
+
 // ---------------------------------------------------------------------------
 // Activation function
 // ---------------------------------------------------------------------------
@@ -109,6 +111,13 @@ impl Default for DeepKrigingConfig {
 // ---------------------------------------------------------------------------
 
 /// Kernel (covariance function) type for Gaussian process surrogate.
+///
+/// With `r = ||x - x'||` and `t = r / lengthscale` the kernels are
+/// `SquaredExponential`: `variance exp(-t^2 / 2)`;
+/// `Matern` with `nu = 1/2`: `variance exp(-t)`;
+/// `nu = 3/2`: `variance (1 + sqrt(3) t) exp(-sqrt(3) t)`;
+/// `nu = 5/2`: `variance (1 + sqrt(5) t + 5 t^2 / 3) exp(-sqrt(5) t)`;
+/// `RationalQuadratic`: `variance (1 + t^2 / (2 alpha))^(-alpha)`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum KernelType {
@@ -152,7 +161,45 @@ impl Default for KernelType {
 }
 
 impl KernelType {
+    /// Check the hyperparameters: lengthscale, variance and `alpha` must be
+    /// finite and positive, and the Matern smoothness `nu` must be exactly
+    /// 0.5, 1.5 or 2.5 (no other value is implemented, and none is silently
+    /// replaced by another kernel).
+    ///
+    /// # Errors
+    ///
+    /// [`InterpolateError::InvalidInput`] naming the offending parameter.
+    pub fn validate(&self) -> InterpolateResult<()> {
+        fn positive(name: &str, v: f64) -> InterpolateResult<()> {
+            if v.is_finite() && v > 0.0 {
+                Ok(())
+            } else {
+                Err(InterpolateError::invalid_input(format!(
+                    "kernel {name} must be finite and positive, got {v}"
+                )))
+            }
+        }
+        positive("lengthscale", self.lengthscale())?;
+        positive("variance", self.signal_variance())?;
+        match *self {
+            KernelType::Matern { nu, .. } => {
+                if nu == 0.5 || nu == 1.5 || nu == 2.5 {
+                    Ok(())
+                } else {
+                    Err(InterpolateError::invalid_input(format!(
+                        "Matern nu must be 0.5, 1.5 or 2.5, got {nu}"
+                    )))
+                }
+            }
+            KernelType::RationalQuadratic { alpha, .. } => positive("alpha", alpha),
+            _ => Ok(()),
+        }
+    }
+
     /// Evaluate the kernel between two points.
+    ///
+    /// Returns `NaN` for a Matern kernel whose `nu` is not 0.5, 1.5 or 2.5
+    /// (see [`KernelType::validate`], which the fitting code applies first).
     pub fn evaluate(&self, x: &[f64], xp: &[f64]) -> f64 {
         let sq_dist: f64 = x
             .iter()
@@ -174,23 +221,19 @@ impl KernelType {
                 variance,
             } => {
                 let r = sq_dist.sqrt() / lengthscale;
-                if r < 1e-12 {
-                    return *variance;
-                }
-                if (*nu - 0.5).abs() < 1e-6 {
+                if *nu == 0.5 {
                     // Matern 1/2 = exponential
                     variance * (-r).exp()
-                } else if (*nu - 1.5).abs() < 1e-6 {
+                } else if *nu == 1.5 {
                     // Matern 3/2
                     let s3 = 3.0_f64.sqrt() * r;
                     variance * (1.0 + s3) * (-s3).exp()
-                } else if (*nu - 2.5).abs() < 1e-6 {
+                } else if *nu == 2.5 {
                     // Matern 5/2
                     let s5 = 5.0_f64.sqrt() * r;
                     variance * (1.0 + s5 + s5 * s5 / 3.0) * (-s5).exp()
                 } else {
-                    // Fall back to squared exponential for unsupported nu
-                    variance * (-sq_dist / (2.0 * lengthscale * lengthscale)).exp()
+                    f64::NAN
                 }
             }
             KernelType::RationalQuadratic {
@@ -228,23 +271,23 @@ impl KernelType {
 // ---------------------------------------------------------------------------
 
 /// Acquisition function for Bayesian optimisation.
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// The conventions are mixed, as in most libraries: EI, PI and LCB are for
+/// **minimisation** of the objective (`f_best` is the lowest value seen so
+/// far), UCB is for maximisation.  See [`AcquisitionFunction::value`] for the
+/// formulas.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[non_exhaustive]
 pub enum AcquisitionFunction {
-    /// Expected Improvement: EI(x) = sigma * [z*Phi(z) + phi(z)]
+    /// Expected Improvement: EI(x) = sigma * [z*Phi(z) + phi(z)], `z = (f_best - mu) / sigma`
+    #[default]
     EI,
-    /// Probability of Improvement.
+    /// Probability of Improvement: `Phi(z)`.
     PI,
-    /// Upper Confidence Bound with exploration weight kappa.
+    /// Upper Confidence Bound `mu + kappa sigma` with exploration weight kappa.
     UCB(f64),
-    /// Lower Confidence Bound with exploration weight kappa.
+    /// Lower Confidence Bound `mu - kappa sigma` with exploration weight kappa.
     LCB(f64),
-}
-
-impl Default for AcquisitionFunction {
-    fn default() -> Self {
-        AcquisitionFunction::EI
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -256,13 +299,19 @@ impl Default for AcquisitionFunction {
 pub struct GPSurrogateConfig {
     /// Covariance kernel.
     pub kernel: KernelType,
-    /// Observation noise variance (added to diagonal of K).
+    /// Observation noise variance (added to diagonal of K).  Must be finite
+    /// and non-negative; with `0.0` the matrix must be positive definite
+    /// without help, otherwise `fit` fails (there is no hidden jitter).
     pub noise: f64,
-    /// Whether to optimise kernel hyperparameters via marginal likelihood.
+    /// Whether to optimise lengthscale, signal variance and noise via the
+    /// log marginal likelihood (the configured values are the first start).
     pub optimize_hyperparams: bool,
-    /// Number of random restarts for hyperparameter optimisation.
+    /// Number of additional starting points (deterministic pseudo-random,
+    /// log-uniform in the search box) for the hyperparameter optimisation,
+    /// besides the start at the configured values.
     pub n_restarts: usize,
-    /// Maximum number of optimisation iterations per restart.
+    /// Maximum number of Nelder-Mead iterations per start of the
+    /// hyperparameter optimisation.
     pub max_opt_iterations: usize,
 }
 

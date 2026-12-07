@@ -350,16 +350,19 @@ where
     let n_modes = tensor.ndim();
     let shape = tensor.shape().to_vec();
 
-    // Initialize factors with random values
+    // Initialize factors with deterministic pseudo-random values in (0, 1).
+    //
+    // The columns must be linearly independent: ALS keeps every factor in
+    // the span its initial columns generate, so a rank-deficient start (the
+    // former `((i + 1) * (j + 1)) % 10 / 10`, whose columns are all
+    // multiples of one vector) can only leave that subspace through
+    // rounding noise in the pseudo-inverse.
     let mut factors: Vec<Array2<A>> = Vec::with_capacity(n_modes);
-    for &dim in shape.iter() {
-        // Initialize with random values scaled between 0 and 1
+    for (mode, &dim) in shape.iter().enumerate() {
         let mut factor = Array2::zeros((dim, rank));
         for i in 0..dim {
             for j in 0..rank {
-                // Simple deterministic initialization - replace with random in production
-                factor[[i, j]] = A::from(((i + 1) * (j + 1)) % 10).expect("Operation failed")
-                    / A::from(10).expect("Operation failed");
+                factor[[i, j]] = init_value(mode, i, j)?;
             }
         }
         factors.push(factor);
@@ -375,6 +378,9 @@ where
 
     // Main ALS loop
     let mut prev_error = A::infinity();
+    // Weights split off by the last in-loop normalisation (the factors are
+    // unit-norm afterwards, so normalising again would lose them).
+    let mut last_weights: Option<Array1<A>> = None;
 
     for iteration in 0..max_iterations {
         // For each mode, update the corresponding factor matrix
@@ -409,11 +415,16 @@ where
         }
 
         prev_error = error;
+        last_weights = weights;
     }
 
-    // Create the final CP decomposition
+    // Create the final CP decomposition. If the loop ran, the factors are
+    // already normalised and `last_weights` holds their scale.
     let weights = if normalize {
-        Some(normalize_factors(&mut factors))
+        match last_weights {
+            Some(w) => Some(w),
+            None => Some(normalize_factors(&mut factors)),
+        }
     } else {
         None
     };
@@ -613,6 +624,25 @@ where
     let result = vs_inv.dot(&u_t);
 
     Ok(result)
+}
+
+/// Deterministic value in (0, 1) for entry `(i, j)` of the initial factor of
+/// `mode` (SplitMix64 of the indices; no OS randomness, so results are
+/// reproducible).
+fn init_value<A: Float>(mode: usize, i: usize, j: usize) -> LinalgResult<A> {
+    let mut z = (mode as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add((i as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
+        .wrapping_add((j as u64).wrapping_mul(0x1656_67B1_9E37_79F9))
+        .wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    // 1 + 52 random bits, scaled into (0, 1).
+    let unit = ((z >> 12) as f64 + 0.5) / (1u64 << 52) as f64;
+    A::from(unit).ok_or_else(|| {
+        LinalgError::ComputationError("CP-ALS: cannot represent initial value".to_string())
+    })
 }
 
 // Normalizes the factor matrices and returns the weights

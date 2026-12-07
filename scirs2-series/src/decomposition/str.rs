@@ -143,9 +143,12 @@ where
         ));
     }
 
-    if options.confidence_level <= 0.0 || options.confidence_level >= 1.0 {
+    if !crate::utils::normal_quantile::in_open_unit(options.confidence_level) {
         return Err(TimeSeriesError::DecompositionError(
-            "Confidence level must be between 0 and 1".to_string(),
+            crate::utils::normal_quantile::open_unit_message(
+                "confidence_level",
+                options.confidence_level,
+            ),
         ));
     }
 
@@ -376,15 +379,14 @@ where
     };
 
     // Get t-distribution critical value (approximation for large samples)
-    let alpha = 1.0 - confidence_level;
     let df = n - p;
     let t_critical = if df > 30 {
         // Normal approximation for large df
-        match alpha {
-            a if a <= 0.01 => F::from(2.576).expect("Failed to convert constant to float"), // 99% CI
-            a if a <= 0.05 => F::from(1.96).expect("Failed to convert constant to float"), // 95% CI
-            _ => F::from(1.645).expect("Failed to convert constant to float"),             // 90% CI
-        }
+        // Exact two-sided normal critical value for the requested significance level
+        crate::utils::normal_quantile::z_critical_checked_as::<F>(
+            "confidence_level",
+            confidence_level,
+        )?
     } else {
         // Simple t-distribution approximation
         let base = F::from(2.0).expect("Failed to convert constant to float");

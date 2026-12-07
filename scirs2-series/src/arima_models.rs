@@ -654,21 +654,22 @@ where
             ));
         }
 
-        if confidence_level <= 0.0 || confidence_level >= 1.0 {
-            return Err(TimeSeriesError::InvalidParameter {
+        let z = crate::utils::normal_quantile::z_critical(confidence_level).ok_or_else(|| {
+            TimeSeriesError::InvalidParameter {
                 name: "confidence_level".to_string(),
-                message: "Confidence level must be between 0 and 1 (exclusive)".to_string(),
-            });
-        }
+                message: crate::utils::normal_quantile::open_unit_message(
+                    "confidence_level",
+                    confidence_level,
+                ),
+            }
+        })?;
 
         crate::validation::validate_forecast_horizon(steps, Some(1000))?;
 
         // Get point forecasts
         let point_forecast = self.forecast(steps, data)?;
 
-        // Calculate z-score for the confidence level
-        let alpha = 1.0 - confidence_level;
-        let z = quantile_normal(1.0 - alpha / 2.0);
+        // z-score for the confidence level (validated above)
         let z_f = F::from(z).ok_or_else(|| {
             TimeSeriesError::NumericalInstability("Failed to convert z-score".to_string())
         })?;
@@ -799,38 +800,17 @@ where
     Ok(model)
 }
 
-/// Approximate quantile of the standard normal distribution
+/// Quantile of the standard normal distribution, `Φ⁻¹(p)`.
 ///
-/// Uses the rational approximation from Abramowitz and Stegun.
+/// Computed with the accurate inverse kernel of `scirs2_core::numeric::erf`
+/// (relative error below 3e-16 over the whole open unit interval). For `p`
+/// outside the open interval `(0, 1)` (including NaN) the result is NaN; no
+/// sentinel value is substituted.
 pub fn quantile_normal(p: f64) -> f64 {
-    if p <= 0.0 || p >= 1.0 {
-        return 0.0;
+    if !(crate::utils::normal_quantile::in_open_unit(p)) {
+        return f64::NAN;
     }
-    if (p - 0.5).abs() < 1e-15 {
-        return 0.0;
-    }
-
-    // Rational approximation (Abramowitz & Stegun 26.2.23)
-    let t = if p < 0.5 {
-        (-2.0 * p.ln()).sqrt()
-    } else {
-        (-2.0 * (1.0 - p).ln()).sqrt()
-    };
-
-    let c0 = 2.515517;
-    let c1 = 0.802853;
-    let c2 = 0.010328;
-    let d1 = 1.432788;
-    let d2 = 0.189269;
-    let d3 = 0.001308;
-
-    let z = t - (c0 + c1 * t + c2 * t * t) / (1.0 + d1 * t + d2 * t * t + d3 * t * t * t);
-
-    if p < 0.5 {
-        -z
-    } else {
-        z
-    }
+    scirs2_core::numeric::erf::norm_ppf(p)
 }
 
 /// Automatic ARIMA order selection
@@ -1375,18 +1355,18 @@ mod tests {
         // Test known quantiles
         let z_95 = quantile_normal(0.975);
         assert!(
-            (z_95 - 1.96).abs() < 0.01,
-            "z_0.975 should be ~1.96, got {}",
+            (z_95 - 1.959963984540054).abs() < 1e-12,
+            "z_0.975 should be 1.959963984540054, got {}",
             z_95
         );
 
         let z_50 = quantile_normal(0.5);
-        assert!(z_50.abs() < 0.01, "z_0.5 should be ~0, got {}", z_50);
+        assert!(z_50.abs() < 1e-15, "z_0.5 should be 0, got {}", z_50);
 
         let z_99 = quantile_normal(0.995);
         assert!(
-            (z_99 - 2.576).abs() < 0.02,
-            "z_0.995 should be ~2.576, got {}",
+            (z_99 - 2.5758293035489004).abs() < 1e-12,
+            "z_0.995 should be 2.5758293035489004, got {}",
             z_99
         );
     }
@@ -1409,6 +1389,40 @@ mod tests {
                     "Psi weights should decay for stationary AR(1)"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod inverse_normal_tests {
+    use super::*;
+
+    // Reference values: python3 -I -c "from mpmath import mp, mpf, erfinv; mp.dps = 50; q = lambda p: mp.sqrt(2) * erfinv(2 * mpf(p) - 1); print(mp.nstr(q(P), 20))"
+    // evaluated at the binary64 value of P (mpmath 1.3.0, cross-checked with scipy.stats.norm.ppf 1.17.0).
+    fn rel_err(got: f64, want: f64) -> f64 {
+        ((got - want) / want).abs()
+    }
+
+    #[test]
+    fn quantile_normal_matches_mpmath() {
+        // (p, q(p)); the old A&S 26.2.23 formula was off by 4.5e-4 absolute at 0.975
+        // and by ~100 % relative near p = 1/2.
+        let cases: [(f64, f64); 4] = [
+            (0.975, 1.9599639845400539),
+            (0.5 + 1e-6, 2.5066282747057052e-6),
+            (1e-10, -6.3613409024040562),
+            (0.995, 2.5758293035489005),
+        ];
+        for (p, want) in cases {
+            let got = quantile_normal(p);
+            assert!(rel_err(got, want) < 1e-12, "p={p}: got {got}, want {want}");
+        }
+    }
+
+    #[test]
+    fn quantile_normal_is_nan_for_invalid_probability() {
+        for p in [0.0, 1.0, -0.5, 1.5, 95.0, f64::NAN, f64::INFINITY] {
+            assert!(quantile_normal(p).is_nan(), "p = {p}");
         }
     }
 }

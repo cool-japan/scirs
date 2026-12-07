@@ -435,10 +435,11 @@ where
     }
 }
 
-/// Evaluate the Normal CDF at each point in `x` using a SIMD-friendly
-/// rational approximation (Abramowitz & Stegun 26.2.17, max error 7.5 × 10⁻⁸).
+/// Evaluate the Normal CDF at each point in `x`.
 ///
-/// The standard-normal CDF Φ(z) is approximated element-wise; for non-standard
+/// The standard-normal CDF Φ(z) = erfc(−z/√2)/2 is evaluated element-wise with
+/// `scirs2_core::numeric::erf::norm_cdf_generic` (relative accuracy kept in
+/// the lower tail); for non-standard
 /// parameters the inputs are standardised: z = (x − µ) / σ.
 ///
 /// # Arguments
@@ -490,32 +491,8 @@ where
         x.mapv(|xi| (xi - mean) / std_dev)
     };
 
-    // Scalar A&S polynomial approximation per element (vectorisable but intrinsic-
-    // heavy; let the compiler auto-vectorise the loop).
-    let half = F::from(0.5_f64).unwrap_or_else(|| F::one() / (F::one() + F::one()));
-    let a1 = F::from(0.319_381_530_f64).unwrap_or_else(|| F::zero());
-    let a2 = F::from(-0.356_563_782_f64).unwrap_or_else(|| F::zero());
-    let a3 = F::from(1.781_477_937_f64).unwrap_or_else(|| F::zero());
-    let a4 = F::from(-1.821_255_978_f64).unwrap_or_else(|| F::zero());
-    let a5 = F::from(1.330_274_429_f64).unwrap_or_else(|| F::zero());
-    let p = F::from(0.231_641_9_f64).unwrap_or_else(|| F::zero());
-    let two_pi = F::from(2.0_f64 * std::f64::consts::PI).unwrap_or_else(|| F::one());
-
-    let result: Array1<F> = z_owned.mapv(|z| {
-        let abs_z = z.abs();
-        let t = F::one() / (F::one() + p * abs_z);
-        let poly = t * (a1 + t * (a2 + t * (a3 + t * (a4 + t * a5))));
-        let pdf_z = (-(z * z) / (F::one() + F::one())).exp() / two_pi.sqrt();
-        let cdf_abs = F::one() - pdf_z * poly;
-        if z >= F::zero() {
-            cdf_abs
-        } else {
-            F::one() - cdf_abs
-        }
-        // Clamp to [0, 1]
-        .max(F::zero())
-        .min(F::one())
-    });
+    // Phi(z) = erfc(-z / sqrt 2) / 2, tail-accurate (scirs2_core::numeric::erf).
+    let result: Array1<F> = z_owned.mapv(scirs2_core::numeric::erf::norm_cdf_generic);
 
     Ok(result)
 }

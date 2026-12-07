@@ -416,6 +416,8 @@ pub mod lapack_accelerated;
 // BLAS and LAPACK wrappers
 pub mod blas;
 pub mod lapack;
+pub(crate) mod pow2_scale;
+pub(crate) mod svd_kernel;
 
 // Re-export the accelerated implementations
 pub mod accelerated {

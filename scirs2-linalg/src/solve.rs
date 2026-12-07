@@ -7,11 +7,13 @@ use std::iter::Sum;
 use crate::basic::inv;
 use crate::decomposition::{lu, qr, svd};
 use crate::error::{LinalgError, LinalgResult};
+use crate::parallel::worker_pool::run_with_workers;
 use crate::validation::{
     validate_finite_vector, validate_finitematrix, validate_least_squares, validate_linear_system,
     validate_multiple_linear_systems, validate_not_empty_vector, validate_not_emptymatrix,
     validate_squarematrix, validatematrix_vector_dimensions,
 };
+use scirs2_core::parallel_ops::{IntoParallelIterator, ParallelIterator};
 
 // OxiBLAS solver (replaces ndarray-linalg)
 use scirs2_core::linalg::solve_ndarray;
@@ -62,7 +64,9 @@ pub struct LstsqResult<F: Float> {
 ///
 /// * `a` - Coefficient matrix
 /// * `b` - Ordinate or "dependent variable" values
-/// * `workers` - Number of worker threads (None = use default)
+/// * `workers` - Number of worker threads. `None`, `Some(0)` and `Some(1)` run on the
+///   calling thread; `Some(n)` with `n > 1` runs the underlying factorisation on a
+///   dedicated pool of `n` threads. The result is bit-identical for every value.
 ///
 /// # Returns
 ///
@@ -103,11 +107,6 @@ where
             }
         }
         return Ok(x);
-    }
-
-    // Configure OpenMP thread count if workers specified
-    if let Some(num_workers) = workers {
-        std::env::set_var("OMP_NUM_THREADS", num_workers.to_string());
     }
 
     // For larger systems, use LU decomposition
@@ -241,7 +240,9 @@ where
 ///
 /// * `a` - Coefficient matrix
 /// * `b` - Ordinate or "dependent variable" values
-/// * `workers` - Number of worker threads (None = use default)
+/// * `workers` - Number of worker threads. `None`, `Some(0)` and `Some(1)` run on the
+///   calling thread; `Some(n)` with `n > 1` runs the underlying factorisation on a
+///   dedicated pool of `n` threads. The result is bit-identical for every value.
 ///
 /// # Returns
 ///
@@ -274,11 +275,35 @@ where
     // Parameter validation using helper function
     validate_least_squares(a, b, "Least squares solve")?;
 
-    // Configure OpenMP thread count if workers specified
-    if let Some(num_workers) = workers {
-        std::env::set_var("OMP_NUM_THREADS", num_workers.to_string());
+    // Solve with `a` scaled by an exact power of two into [0.5, 1): the QR
+    // and SVD stages then never see entries near the ends of the
+    // floating-point range. If `(2^k a) y = b` then `x = 2^k y`, the singular
+    // values of `a` are `2^-k` times those of `2^k a`, and the residual is
+    // unchanged. Exact, so results stay bit-identical for every `workers`.
+    let amax = a.iter().fold(F::zero(), |acc, &x| acc.max(x.abs()));
+    match crate::pow2_scale::unit_exponent(amax) {
+        Some(k) if k != 0 => {
+            let a_scaled = crate::pow2_scale::scaled(a, k);
+            let mut result = lstsq_unscaled(&a_scaled.view(), b, workers)?;
+            result.x.mapv_inplace(|x| crate::pow2_scale::mul_pow2(x, k));
+            result
+                .s
+                .mapv_inplace(|x| crate::pow2_scale::mul_pow2(x, -k));
+            Ok(result)
+        }
+        _ => lstsq_unscaled(a, b, workers),
     }
+}
 
+/// [`lstsq`] on an already-validated `a` (no range scaling).
+fn lstsq_unscaled<F>(
+    a: &ArrayView2<F>,
+    b: &ArrayView1<F>,
+    workers: Option<usize>,
+) -> LinalgResult<LstsqResult<F>>
+where
+    F: Float + NumAssign + Sum + One + scirs2_core::ndarray::ScalarOperand + Send + Sync + 'static,
+{
     // For underdetermined systems with full rank, use the normal equation approach
     if a.nrows() >= a.ncols() {
         // Determine the *true* rank via singular values, mirroring the
@@ -422,7 +447,9 @@ where
 ///
 /// * `a` - Coefficient matrix
 /// * `b` - Matrix of right-hand sides where each column is a different right-hand side
-/// * `workers` - Number of worker threads (None = use default)
+/// * `workers` - Number of worker threads. `None`, `Some(0)` and `Some(1)` run on the
+///   calling thread; `Some(n)` with `n > 1` runs the underlying factorisation on a
+///   dedicated pool of `n` threads. The result is bit-identical for every value.
 ///
 /// # Returns
 ///
@@ -452,11 +479,6 @@ where
     // Parameter validation using helper function
     validate_multiple_linear_systems(a, b, "Multiple linear systems solve")?;
 
-    // Configure OpenMP thread count if workers specified
-    if let Some(num_workers) = workers {
-        std::env::set_var("OMP_NUM_THREADS", num_workers.to_string());
-    }
-
     // For efficiency, perform LU decomposition once
     let (p, l, u) = match lu(a, workers) {
         Err(LinalgError::SingularMatrixError(_)) => {
@@ -473,25 +495,70 @@ where
     // Initialize solution matrix
     let mut x = Array2::zeros((a.ncols(), b.ncols()));
 
-    // Solve for each right-hand side
-    for j in 0..b.ncols() {
-        // Extract j-th right-hand side
-        let b_j = b.column(j).to_owned();
+    // L and U are checked once here (as `solve_triangular` would check them
+    // for every column); P is a permutation matrix, so P*b is a gather.
+    let n = a.nrows();
+    validate_finitematrix(&l.view(), "Triangular system solve")?;
+    validate_finitematrix(&u.view(), "Triangular system solve")?;
+    let perm: Vec<usize> = (0..n)
+        .map(|i| (0..n).find(|&k| p[[i, k]] == F::one()).unwrap_or(i))
+        .collect();
+    let l_std = l.as_standard_layout();
+    let u_std = u.as_standard_layout();
+    let l_data = l_std
+        .as_slice()
+        .ok_or_else(|| LinalgError::ComputationError("internal: non-contiguous L".into()))?;
+    let u_data = u_std
+        .as_slice()
+        .ok_or_else(|| LinalgError::ComputationError("internal: non-contiguous U".into()))?;
 
-        // Compute P*b
-        let mut pb = Array1::zeros(b_j.len());
-        for i in 0..p.nrows() {
-            for k in 0..p.ncols() {
-                pb[i] += p[[i, k]] * b_j[k];
+    // Solve for one right-hand side (forward then back substitution, with the
+    // arithmetic of `solve_triangular`).
+    let solve_column = |j: usize| -> LinalgResult<Array1<F>> {
+        // y = L^-1 (P b), L unit lower triangular
+        let mut y = vec![F::zero(); n];
+        for i in 0..n {
+            let mut sum = b[[perm[i], j]];
+            let l_row = &l_data[i * n..i * n + i];
+            for (&lij, &yj) in l_row.iter().zip(&y[..i]) {
+                sum -= lij * yj;
             }
+            y[i] = sum;
         }
+        validate_finite_vector(&ArrayView1::from(&y[..]), "Triangular system solve")?;
 
-        // Solve L*y = P*b by forward substitution
-        let y = solve_triangular(&l.view(), &pb.view(), true, true)?;
+        // x = U^-1 y
+        let mut x_j = Array1::<F>::zeros(n);
+        for i in (0..n).rev() {
+            let mut sum = y[i];
+            let u_row = &u_data[i * n..(i + 1) * n];
+            for jj in (i + 1)..n {
+                sum -= u_row[jj] * x_j[jj];
+            }
+            if u_row[i].abs() < F::epsilon() {
+                return Err(LinalgError::singularmatrix_with_suggestions(
+                    "triangular system solve (back substitution)",
+                    u.dim(),
+                    Some(1e16), // Very high condition number due to zero _diagonal
+                ));
+            }
+            x_j[i] = sum / u_row[i];
+        }
+        Ok(x_j)
+    };
 
-        // Solve U*x = y by back substitution
-        let x_j = solve_triangular(&u.view(), &y.view(), false, false)?;
+    // The right-hand sides are independent; with `workers > 1` they are
+    // solved on a dedicated pool (each column with the same arithmetic).
+    let columns: Vec<LinalgResult<Array1<F>>> = run_with_workers(workers, |parallel| {
+        if parallel && b.ncols() > 1 {
+            (0..b.ncols()).into_par_iter().map(solve_column).collect()
+        } else {
+            (0..b.ncols()).map(solve_column).collect()
+        }
+    });
 
+    for (j, column) in columns.into_iter().enumerate() {
+        let x_j = column?;
         // Store solution in the j-th column of x
         for i in 0..x_j.len() {
             x[[i, j]] = x_j[i];

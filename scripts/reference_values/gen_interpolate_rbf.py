@@ -1,0 +1,824 @@
+#!/usr/bin/env python3
+"""Reference values for the radial-basis-function interpolators of `scirs2-interpolate`.
+
+Every case describes one interpolation problem
+
+    f(x) = sum_i c_i phi(|x - x_i|) + sum_j d_j p_j(x)
+
+with the system  [[K + ridge I, P], [P^T, 0]] [c; d] = [y; 0]  (P empty when no
+polynomial term is used), where ``phi`` is the kernel *as documented by the Rust
+interpolator under test* (shape parameter in the Rust convention), ``p_j`` are the
+monomials of total degree <= ``degree`` and ``ridge`` is the documented smoothing /
+nugget / lambda.  Interpolators covered (``api`` field):
+
+    rbf_adv      advanced::rbf::RBFInterpolator          no polynomial, no smoothing
+    tps_adv      advanced::thinplate::ThinPlateSpline    r^2 ln r (documented), degree 1, smoothing
+    scattered    rbf_interpolation::ScatteredRbf         tps / mq: degree 1, imq / gaussian: none, nugget
+    polyharmonic polyharmonic::PolyharmonicSpline        r^k (odd k) or r^k ln r (even k), degree k-1
+    enhanced     advanced::enhanced_rbf builder          kernel list, optional degree 1, lambda
+    griddata     griddata::griddata Rbf* methods         pure RBF (linear / cubic / tps), no polynomial
+
+Reference kinds:
+
+    "a"  the Rust definition maps exactly onto ``scipy.interpolate.RBFInterpolator``
+         (``scipy_map`` records kernel / epsilon / degree / smoothing used); the SciPy
+         value is the reference and the generator verifies it against mpmath.
+    "b"  no exact SciPy mapping (negative smoothing would be needed, kernel not in
+         SciPy, ...): the reference is the dense mpmath solve of the documented system.
+
+An mpmath solve is done for EVERY case: at 50 digits and again at 80 digits; the
+two must agree to 1e-30 (relative to max(1, |f|)).  The 2-norm condition number of
+the system matrix actually solved (augmented saddle-point matrix, raw monomials) is
+computed from the singular values (mpmath, 50 digits) and written to the table.
+Cases with cond < 1e10 go to the ``check`` section, the others to the ``report``
+section (report-only).  ``mag`` is, per query, the magnitude sum |c_i phi_i| +
+sum |d_j p_j| from the mpmath solution; the tests use it to scale the tolerance at
+queries far outside the data (where e.g. a quintic spline reaches 1e9).
+
+Writes ``scirs2-interpolate/tests/data/rbf_reference.json``, ``rbf_scattered_reference.json`` and
+``rbf_enhanced_reference.json`` (split by Rust module, each below ~300 KB), all read by
+``scirs2-interpolate/tests/rbf_reference.rs``.  Every input is written as the
+``repr`` of a double and every result with 17 significant digits.
+Deterministic: no random numbers, no timestamps.
+
+Also writes ``rbf_stability_reference.json`` (Hilbert condition numbers, leave-one-out / GCV,
+multi-scale and adaptive-Gaussian enhanced interpolants; see the "extras" section below).
+
+Usage (from the repository root):
+
+    python3 scripts/reference_values/gen_interpolate_rbf.py                 # everything (~10 min)
+    python3 scripts/reference_values/gen_interpolate_rbf.py --only-extras   # just the small extras file
+"""
+
+import itertools
+import json
+import math
+import os
+import sys
+import warnings
+
+# single-threaded BLAS: SciPy's results are then bit-identical from run to run
+for _name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ[_name] = "1"
+
+import mpmath
+import numpy as np
+import scipy
+from mpmath import mp, mpf
+from scipy.interpolate import RBFInterpolator
+
+mp.dps = 50
+
+COND_LIMIT = 1.0e10  # below: pass/fail section, above: report-only section
+
+
+# ----------------------------------------------------------------------------- data
+
+
+def halton(index, base):
+    f, r = 1.0, 0.0
+    while index > 0:
+        f /= base
+        r += f * (index % base)
+        index //= base
+    return r
+
+
+def points(n, dim, offset):
+    primes = (2, 3, 5)
+    return [[halton(i + 1 + offset, primes[d]) for d in range(dim)] for i in range(n)]
+
+
+def field(p):
+    x = p[0]
+    y = p[1] if len(p) > 1 else 0.25
+    z = p[2] if len(p) > 2 else 0.5
+    return 1.5 + (x - 0.3) * (x - 0.3) - 0.8 * x * y + 0.5 * y * z + 0.25 * z + 0.3 * math.sin(3.0 * x + 2.0 * y)
+
+
+def wobble(i):
+    return ((i * 7919 + i * i * 104729) % 10007) / 10007.0 - 0.5
+
+
+def make_queries(xs, dim, offset):
+    n = len(xs)
+    queries, kinds = [], []
+    for k in range(6):
+        queries.append(list(xs[(k * n) // 6]))
+        kinds.append("data")
+    shifts = (1.0e-3, -0.5e-3, 0.25e-3)
+    for idx, scale in ((1, 1.0), (n // 3, 1.0), (n // 2 + 1, 1.0), (n - 2, 0.01)):
+        queries.append([xs[idx][d] + scale * shifts[d] for d in range(dim)])
+        kinds.append("near")
+    for q in points(8, dim, 1000 + offset):
+        queries.append(q)
+        kinds.append("interior")
+    outside = [
+        [1.5, -0.5, 2.0],
+        [-1.0, 0.5, 1.2],
+        [2.5, 2.5, 2.5],
+        [0.5, 3.0, -2.0],
+    ]
+    for o in outside:
+        queries.append(o[:dim])
+        kinds.append("outside")
+    queries.append([-40.0] * dim)
+    kinds.append("far")
+    return queries, kinds
+
+
+def make_dataset(dim, n, offset, noise=0.0):
+    xs = points(n, dim, offset)
+    ys = [field(p) + noise * wobble(i + 1) for i, p in enumerate(xs)]
+    queries, kinds = make_queries(xs, dim, offset)
+    return {"dim": dim, "points": xs, "values": ys, "queries": queries, "query_kinds": kinds}
+
+
+DATASETS = {
+    "h2_10": make_dataset(2, 10, 0),
+    "h2_25": make_dataset(2, 25, 10),
+    "h2_60": make_dataset(2, 60, 40),
+    "h2_25n": make_dataset(2, 25, 10, noise=0.2),
+    "h1_12": make_dataset(1, 12, 5),
+    "h3_20": make_dataset(3, 20, 3),
+}
+
+
+# ----------------------------------------------------------------------------- kernels
+
+
+def phi(kernel, r, eps, alpha):
+    """Kernel as documented by the Rust code (r, eps: mpf)."""
+    if kernel == "gaussian":
+        return mpmath.exp(-(r * r) / (eps * eps))
+    if kernel == "multiquadric":
+        return mpmath.sqrt(r * r + eps * eps)
+    if kernel == "inverse_multiquadric":
+        return 1 / mpmath.sqrt(r * r + eps * eps)
+    if kernel == "thin_plate_spline":
+        return mpf(0) if r == 0 else r * r * mpmath.log(r)
+    if kernel == "linear":
+        return r
+    if kernel == "cubic":
+        return r ** 3
+    if kernel == "quintic":
+        return r ** 5
+    if kernel.startswith("polyharmonic"):
+        k = int(kernel[len("polyharmonic"):])
+        if r == 0:
+            return mpf(0)
+        return r ** k * mpmath.log(r) if k % 2 == 0 else r ** k
+    if kernel == "matern12":
+        return mpmath.exp(-r / eps)
+    if kernel == "matern32":
+        a = mpmath.sqrt(3) * r / eps
+        return mpmath.exp(-a) * (1 + a)
+    if kernel == "matern52":
+        a = mpmath.sqrt(5) * r / eps
+        return mpmath.exp(-a) * (1 + a + a * a / 3)
+    if kernel == "wendland":
+        if r >= eps:
+            return mpf(0)
+        q = 1 - r / eps
+        return q ** 4 * (1 + 4 * r / eps)
+    if kernel == "beckert_wendland":
+        if r >= eps:
+            return mpf(0)
+        return (1 - r / eps) ** alpha
+    raise ValueError(kernel)
+
+
+def monomials(dim, degree):
+    if degree < 0:
+        return []
+    exps = [e for e in itertools.product(range(degree + 1), repeat=dim) if sum(e) <= degree]
+    exps.sort(key=lambda e: (sum(e), e))
+    return exps
+
+
+def monomial_value(exps, x):
+    v = mpf(1)
+    for e, c in zip(exps, x):
+        v *= mpf(c) ** e
+    return v
+
+
+def dist(a, b):
+    return mpmath.sqrt(sum((mpf(u) - mpf(v)) ** 2 for u, v in zip(a, b)))
+
+
+# ----------------------------------------------------------------------------- mp solve
+
+
+def solve_mp(case, ds, dps):
+    """Return (predictions, magnitudes, matrix) at the given precision."""
+    with mp.workdps(dps):
+        kernel, eps, alpha = case["kernel"], mpf(case["epsilon_used"]), mpf(case["alpha"])
+        ridge, degree = mpf(case["ridge"]), case["degree"]
+        xs, ys, queries = ds["points"], [mpf(v) for v in ds["values"]], ds["queries"]
+        n, dim = len(xs), ds["dim"]
+        monos = monomials(dim, degree)
+        m = len(monos)
+        a = mpmath.matrix(n + m, n + m)
+        for i in range(n):
+            for j in range(n):
+                a[i, j] = phi(kernel, dist(xs[i], xs[j]), eps, alpha)
+            a[i, i] += ridge
+            for j, e in enumerate(monos):
+                v = monomial_value(e, xs[i])
+                a[i, n + j] = v
+                a[n + j, i] = v
+        rhs = mpmath.matrix(n + m, 1)
+        for i in range(n):
+            rhs[i] = ys[i]
+        sol = mpmath.lu_solve(a, rhs)
+        preds, mags = [], []
+        for q in queries:
+            f, mag = mpf(0), mpf(0)
+            for i in range(n):
+                t = sol[i] * phi(kernel, dist(q, xs[i]), eps, alpha)
+                f += t
+                mag += abs(t)
+            for j, e in enumerate(monos):
+                t = sol[n + j] * monomial_value(e, q)
+                f += t
+                mag += abs(t)
+            preds.append(f)
+            mags.append(mag)
+        return preds, mags, a
+
+
+def condition_number(a):
+    with mp.workdps(50):
+        sv = mpmath.svd_r(a, compute_uv=False)
+        return max(sv) / min(sv)
+
+
+# ----------------------------------------------------------------------------- SciPy mapping
+
+
+def scipy_mapping(case):
+    """Exact SciPy parameters for the Rust definition, or None."""
+    kernel, eps, ridge, degree = case["kernel"], float(case["epsilon_used"]), float(case["ridge"]), case["degree"]
+    if kernel == "gaussian":
+        return {"kernel": "gaussian", "epsilon": 1.0 / eps, "degree": degree, "smoothing": ridge,
+                "note": "exp(-r^2/e^2) = scipy gaussian with epsilon=1/e"}
+    if kernel == "inverse_multiquadric":
+        return {"kernel": "inverse_multiquadric", "epsilon": 1.0 / eps, "degree": degree, "smoothing": ridge * eps,
+                "note": "1/sqrt(r^2+e^2) = (1/e) * scipy imq(epsilon=1/e); smoothing_scipy = lambda*e"}
+    if kernel == "thin_plate_spline":
+        return {"kernel": "thin_plate_spline", "epsilon": 1.0, "degree": degree, "smoothing": ridge,
+                "note": "r^2 ln r identical to scipy thin_plate_spline, epsilon=1"}
+    if kernel == "cubic":
+        return {"kernel": "cubic", "epsilon": 1.0, "degree": degree, "smoothing": ridge,
+                "note": "r^3 identical to scipy cubic, epsilon=1"}
+    if kernel == "polyharmonic2":
+        return {"kernel": "thin_plate_spline", "epsilon": 1.0, "degree": degree, "smoothing": ridge, "note": "r^2 ln r"}
+    if kernel == "polyharmonic3":
+        return {"kernel": "cubic", "epsilon": 1.0, "degree": degree, "smoothing": ridge, "note": "r^3 = scipy cubic"}
+    if ridge != 0.0:
+        return None  # sign of the kernel differs from SciPy: would need negative smoothing
+    if kernel == "multiquadric":
+        return {"kernel": "multiquadric", "epsilon": 1.0 / eps, "degree": degree, "smoothing": 0.0,
+                "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); same interpolant when smoothing=0"}
+    if kernel == "linear":
+        return {"kernel": "linear", "epsilon": 1.0, "degree": degree, "smoothing": 0.0,
+                "note": "r = -scipy linear; same interpolant when smoothing=0"}
+    if kernel == "quintic":
+        return {"kernel": "quintic", "epsilon": 1.0, "degree": degree, "smoothing": 0.0,
+                "note": "r^5 = -scipy quintic; same interpolant when smoothing=0"}
+    if kernel == "polyharmonic1":
+        return {"kernel": "linear", "epsilon": 1.0, "degree": degree, "smoothing": 0.0,
+                "note": "r = -scipy linear; same interpolant when smoothing=0"}
+    if kernel == "polyharmonic5":
+        return {"kernel": "quintic", "epsilon": 1.0, "degree": degree, "smoothing": 0.0,
+                "note": "r^5 = -scipy quintic; same interpolant when smoothing=0"}
+    return None
+
+
+def solve_scipy(mapping, ds):
+    x = np.array(ds["points"], dtype=float)
+    y = np.array(ds["values"], dtype=float)
+    q = np.array(ds["queries"], dtype=float)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        rbf = RBFInterpolator(x, y, kernel=mapping["kernel"], epsilon=mapping["epsilon"],
+                              degree=mapping["degree"], smoothing=mapping["smoothing"])
+        return [float(v) for v in rbf(q)]
+
+
+# ----------------------------------------------------------------------------- formatting
+
+
+def fmt(v):
+    v = mpf(v)
+    return "0" if v == 0 else mpmath.nstr(v, 17, min_fixed=0, max_fixed=0, strip_zeros=False)
+
+
+def fmt_float(v):
+    return "%.16e" % v
+
+
+def auto_epsilon_nn(xs):
+    """ScatteredRbf::auto_epsilon: mean nearest-neighbour distance (same summation order)."""
+    n, d = len(xs), len(xs[0])
+    total = 0.0
+    for i in range(n):
+        best = math.inf
+        for j in range(n):
+            if i == j:
+                continue
+            sq = 0.0
+            for k in range(d):
+                diff = xs[i][k] - xs[j][k]
+                sq = sq + diff * diff
+            best = min(best, math.sqrt(sq))
+        total = total + best
+    return total / n
+
+
+def mean_pair_distance(xs):
+    """KernelWidthStrategy::MeanDistance (unit scale factors)."""
+    total, count = 0.0, 0
+    n, d = len(xs), len(xs[0])
+    for i in range(n):
+        for j in range(i + 1, n):
+            sq = 0.0
+            for k in range(d):
+                diff = (xs[i][k] - xs[j][k]) / 1.0
+                sq = sq + diff * diff
+            total = total + math.sqrt(sq)
+            count += 1
+    return total / count
+
+
+def max_nn_distance(xs):
+    """KernelWidthStrategy::MaxNearestNeighbor (unit scale factors)."""
+    n, d = len(xs), len(xs[0])
+    best_all = 0.0
+    for i in range(n):
+        best = math.inf
+        for j in range(n):
+            if i == j:
+                continue
+            sq = 0.0
+            for k in range(d):
+                diff = (xs[i][k] - xs[j][k]) / 1.0
+                sq = sq + diff * diff
+            best = min(best, math.sqrt(sq))
+        best_all = max(best_all, best)
+    return best_all
+
+
+# ----------------------------------------------------------------------------- case list
+
+
+CASES = []
+
+
+def add(name, api, kernel, dataset, eps=None, ridge=0.0, degree=-1, alpha=1.0, strategy=None,
+        eps_used=None, param=None, default_lambda=False, note=""):
+    xs = DATASETS[dataset]["points"]
+    if eps_used is None:
+        eps_used = 1.0 if eps is None else eps
+    CASES.append({
+        "name": name, "api": api, "kernel": kernel, "dataset": dataset,
+        "epsilon": eps, "epsilon_used": eps_used, "ridge": ridge, "degree": degree,
+        "alpha": alpha, "strategy": strategy, "default_lambda": default_lambda, "note": note,
+    })
+
+
+# --- advanced::rbf::RBFInterpolator (no polynomial, no smoothing); epsilon powers of two
+RBF_SETS = {
+    "h2_10": {"gaussian": [1.0, 2.0], "multiquadric": [0.5, 2.0], "inverse_multiquadric": [0.5, 2.0]},
+    "h2_25": {"gaussian": [0.5, 1.0], "multiquadric": [0.5, 2.0], "inverse_multiquadric": [0.5, 2.0]},
+    "h2_60": {"gaussian": [0.25, 0.5], "multiquadric": [0.5, 2.0], "inverse_multiquadric": [0.5, 1.0]},
+    "h1_12": {"gaussian": [0.5, 1.0], "multiquadric": [0.5, 2.0], "inverse_multiquadric": [0.5, 2.0]},
+    "h3_20": {"gaussian": [0.5, 1.0], "multiquadric": [0.5, 2.0], "inverse_multiquadric": [0.5, 2.0]},
+}
+for ds_name, kernels in RBF_SETS.items():
+    for kernel, epss in kernels.items():
+        for e in epss:
+            add("rbf_adv_%s_%s_e%g" % (ds_name, kernel, e), "rbf_adv", kernel, ds_name, eps=e)
+    for kernel in ("thin_plate_spline", "linear", "cubic", "quintic"):
+        add("rbf_adv_%s_%s" % (ds_name, kernel), "rbf_adv", kernel, ds_name, eps=1.0)
+# wide Gaussian / multiquadric: ill-conditioned, report-only
+for e in (2.0, 4.0):
+    add("rbf_adv_h2_25_gaussian_wide_e%g" % e, "rbf_adv", "gaussian", "h2_25", eps=e)
+add("rbf_adv_h2_60_gaussian_wide_e2", "rbf_adv", "gaussian", "h2_60", eps=2.0)
+add("rbf_adv_h2_60_multiquadric_wide_e8", "rbf_adv", "multiquadric", "h2_60", eps=8.0)
+
+# --- advanced::thinplate::ThinPlateSpline: documented r^2 ln r, degree 1, smoothing on the diagonal
+for ds_name in ("h2_10", "h2_25", "h2_60", "h1_12", "h3_20"):
+    add("tps_adv_%s_s0" % ds_name, "tps_adv", "thin_plate_spline", ds_name, eps=1.0, degree=1)
+for s in (0.0, 1.0e-3, 0.1, 2.0):
+    add("tps_adv_h2_25n_s%g" % s, "tps_adv", "thin_plate_spline", "h2_25n", eps=1.0, ridge=s, degree=1)
+add("tps_adv_h2_60_s0.01", "tps_adv", "thin_plate_spline", "h2_60", eps=1.0, ridge=0.01, degree=1)
+add("tps_adv_h1_12_s0.05", "tps_adv", "thin_plate_spline", "h1_12", eps=1.0, ridge=0.05, degree=1)
+add("tps_adv_h3_20_s0.05", "tps_adv", "thin_plate_spline", "h3_20", eps=1.0, ridge=0.05, degree=1)
+
+# --- rbf_interpolation::ScatteredRbf (new / new_with_nugget)
+SC_POLY = {"thin_plate_spline": 1, "multiquadric": 1, "inverse_multiquadric": -1, "gaussian": -1}
+for ds_name in ("h2_10", "h2_25", "h2_60", "h1_12", "h3_20"):
+    add("scattered_%s_tps" % ds_name, "scattered", "thin_plate_spline", ds_name, eps=1.0, degree=1)
+    for kernel, epss in (("multiquadric", (0.5, 2.0)), ("inverse_multiquadric", (0.5, 2.0)),
+                         ("gaussian", (0.5, 1.0) if ds_name != "h2_60" else (0.25, 0.5))):
+        for e in epss:
+            add("scattered_%s_%s_e%g" % (ds_name, kernel, e), "scattered", kernel, ds_name, eps=e,
+                degree=SC_POLY[kernel])
+for kernel in SC_POLY:
+    for nug in (1.0e-2, 0.3):
+        add("scattered_h2_25n_%s_nugget%g" % (kernel, nug), "scattered", kernel, "h2_25n", eps=1.0,
+            ridge=nug, degree=SC_POLY[kernel])
+# auto epsilon (mean nearest-neighbour distance)
+for kernel in ("multiquadric", "inverse_multiquadric", "gaussian"):
+    add("scattered_h2_25_%s_auto_eps" % kernel, "scattered", kernel, "h2_25", eps=None,
+        degree=SC_POLY[kernel], strategy="auto_nn",
+        eps_used=auto_epsilon_nn(DATASETS["h2_25"]["points"]))
+add("scattered_h1_12_gaussian_wide_e4", "scattered", "gaussian", "h1_12", eps=4.0)
+
+# --- polyharmonic::PolyharmonicSpline (degree = order - 1)
+for order in (1, 2, 3, 4):
+    for ds_name in ("h2_25", "h2_60", "h1_12", "h3_20"):
+        if order == 4 and ds_name == "h3_20":
+            continue  # 20 monomials of degree <= 3 in 3-D: as many as data points
+        add("polyharmonic%d_%s" % (order, ds_name), "polyharmonic", "polyharmonic%d" % order, ds_name,
+            degree=order - 1)
+add("polyharmonic5_h2_60", "polyharmonic", "polyharmonic5", "h2_60", degree=4)
+add("polyharmonic5_h1_12", "polyharmonic", "polyharmonic5", "h1_12", degree=4)
+add("polyharmonic3_h2_10", "polyharmonic", "polyharmonic3", "h2_10", degree=2)
+for order in (1, 2, 3, 4):
+    for s in (1.0e-2, 0.5):
+        add("polyharmonic%d_h2_25n_s%g" % (order, s), "polyharmonic", "polyharmonic%d" % order, "h2_25n",
+            ridge=s, degree=order - 1)
+
+# --- advanced::enhanced_rbf (builder): polynomial = degree 1, lambda on the diagonal
+ENH_STD = ("gaussian", "multiquadric", "inverse_multiquadric", "thin_plate_spline", "linear", "cubic", "quintic")
+for ds_name in ("h2_10", "h2_25", "h2_60", "h1_12", "h3_20"):
+    for kernel in ENH_STD:
+        e = {"gaussian": 1.0 if ds_name != "h2_60" else 0.5, "multiquadric": 1.0,
+             "inverse_multiquadric": 1.0}.get(kernel, 1.0)
+        add("enh_%s_%s_poly_l0" % (ds_name, kernel), "enhanced", kernel, ds_name, eps=e, ridge=0.0, degree=1)
+for kernel in ENH_STD:
+    add("enh_h2_25_%s_nopoly_l0" % kernel, "enhanced", kernel, "h2_25", eps=1.0, ridge=0.0, degree=-1)
+    add("enh_h2_25n_%s_poly_l0.05" % kernel, "enhanced", kernel, "h2_25n", eps=1.0, ridge=0.05, degree=1)
+    add("enh_h2_25n_%s_nopoly_l0.05" % kernel, "enhanced", kernel, "h2_25n", eps=1.0, ridge=0.05, degree=-1)
+for ds_name in ("h2_10", "h2_25", "h2_60", "h1_12", "h3_20"):
+    for kernel, e in (("matern12", 0.5), ("matern32", 0.5), ("matern52", 0.5), ("wendland", 2.0),
+                      ("beckert_wendland", 2.0)):
+        add("enh_%s_%s" % (ds_name, kernel), "enhanced", kernel, ds_name, eps=e, ridge=0.0, degree=-1,
+            alpha=4.0)
+    for k in (1, 2, 3, 4, 5):
+        add("enh_%s_polyharmonic%d_poly" % (ds_name, k), "enhanced", "polyharmonic%d" % k, ds_name, eps=1.0,
+            ridge=0.0, degree=1)
+for kernel, e in (("matern32", 0.5), ("matern52", 1.0), ("wendland", 2.0)):
+    add("enh_h2_25n_%s_l0.05" % kernel, "enhanced", kernel, "h2_25n", eps=e, ridge=0.05, degree=-1)
+    add("enh_h2_25n_%s_poly_l0.05" % kernel, "enhanced", kernel, "h2_25n", eps=e, ridge=0.05, degree=1)
+# the builder's default lambda (1e-10) without calling with_lambda
+add("enh_h2_25_gaussian_default_lambda", "enhanced", "gaussian", "h2_25", eps=1.0, ridge=1.0e-10, degree=-1,
+    default_lambda=True)
+add("enh_h2_25_thin_plate_default_lambda", "enhanced", "thin_plate_spline", "h2_25", eps=1.0, ridge=1.0e-10,
+    degree=-1, default_lambda=True)
+add("enh_h2_25_multiquadric_default_lambda", "enhanced", "multiquadric", "h2_25", eps=1.0, ridge=1.0e-10,
+    degree=-1, default_lambda=True)
+# width strategies: epsilon computed from the data
+add("enh_h2_25_gaussian_mean_distance", "enhanced", "gaussian", "h2_25", eps=None, ridge=0.0, degree=-1,
+    strategy="mean_distance", eps_used=mean_pair_distance(DATASETS["h2_25"]["points"]))
+add("enh_h2_25_multiquadric_max_nn", "enhanced", "multiquadric", "h2_25", eps=None, ridge=0.0, degree=-1,
+    strategy="max_nn", eps_used=max_nn_distance(DATASETS["h2_25"]["points"]))
+# ill-conditioned (report-only by the cond rule)
+add("enh_h2_25_gaussian_wide_e4", "enhanced", "gaussian", "h2_25", eps=4.0, ridge=0.0, degree=-1)
+add("enh_h2_25_multiquadric_wide_e8", "enhanced", "multiquadric", "h2_25", eps=8.0, ridge=0.0, degree=1)
+
+# --- griddata (Rbf: linear, RbfCubic: cubic, RbfThinPlate: tps); pure RBF, epsilon is unused by these kernels
+for ds_name in ("h2_10", "h2_25", "h2_60"):
+    for method, kernel in (("rbf", "linear"), ("rbf_cubic", "cubic"), ("rbf_thin_plate", "thin_plate_spline")):
+        add("griddata_%s_%s" % (ds_name, method), "griddata", kernel, ds_name, eps=1.0, note=method)
+
+
+
+# ----------------------------------------------------------------------------- stability / enhanced extras
+#
+# Written to ``rbf_stability_reference.json`` (small; ``--only-extras`` regenerates just this file):
+#   * hilbert        2-norm condition number (mpmath SVD, 50 digits) of the DOUBLE matrix with
+#                    entries fl(1 / (i + j + 1)), n = 2 .. 9, and exact 1-norm condition number
+#   * loo / gcv      leave-one-out residuals by explicit refit (mpmath, 50 digits) and the GCV score
+#                    through the hat matrix built column by column (fitted values of unit data
+#                    vectors), for the enhanced single-scale interpolant
+#   * multiscale     interpolant with weights shared by all scales, (sum_s K_s + lambda I) c = y
+#   * adaptive       adaptive Gaussian: width eps * rho_j / mean(rho), rho_j = nearest-neighbour
+#                    distance of centre j; matrix A_ij = exp(-r_ij^2 / w_j^2)
+
+
+def mp_matrix_from_doubles(rows):
+    return mpmath.matrix([[mpf(v) for v in row] for row in rows])
+
+
+def hilbert_double(n):
+    return [[1.0 / float(i + j + 1) for j in range(n)] for i in range(n)]
+
+
+def exact_cond_1(a):
+    n = a.rows
+    inv = mpmath.inverse(a)
+    norm1 = lambda m: max(sum(abs(m[i, j]) for i in range(m.rows)) for j in range(m.cols))
+    return norm1(a) * norm1(inv)
+
+
+def hilbert_section():
+    rows = []
+    with mp.workdps(50):
+        for n in range(2, 10):
+            h = hilbert_double(n)
+            a = mp_matrix_from_doubles(h)
+            rows.append({
+                "n": n,
+                "matrix": [[repr(v) for v in r] for r in h],
+                "cond2": fmt(condition_number(a)),
+                "cond1": fmt(exact_cond_1(a)),
+            })
+    return rows
+
+
+def enhanced_matrix(kernel, xs, eps_list, ratios, ridge, degree):
+    """Augmented matrix of sum_s K_s + ridge I (+ polynomial block of total degree <= degree)."""
+    n, dim = len(xs), len(xs[0])
+    monos = monomials(dim, degree)
+    m = len(monos)
+    a = mpmath.matrix(n + m, n + m)
+    for i in range(n):
+        for j in range(n):
+            total = mpf(0)
+            for e in eps_list:
+                total += phi(kernel, dist(xs[i], xs[j]), mpf(e) * ratios[j], mpf(1))
+            a[i, j] = total
+        a[i, i] += ridge
+        for j, ex in enumerate(monos):
+            v = monomial_value(ex, xs[i])
+            a[i, n + j] = v
+            a[n + j, i] = v
+    return a, monos
+
+
+def enhanced_predict(kernel, xs, eps_list, ratios, monos, sol, queries):
+    n = len(xs)
+    out = []
+    for q in queries:
+        f = mpf(0)
+        for i in range(n):
+            for e in eps_list:
+                f += sol[i] * phi(kernel, dist(q, xs[i]), mpf(e) * ratios[i], mpf(1))
+        for j, ex in enumerate(monos):
+            f += sol[n + j] * monomial_value(ex, q)
+        out.append(f)
+    return out
+
+
+def adaptive_ratios(xs):
+    """rho_j / mean(rho): nearest-neighbour distances computed in double precision like the Rust code."""
+    n, d = len(xs), len(xs[0])
+    rho = []
+    for i in range(n):
+        best = math.inf
+        for j in range(n):
+            if i == j:
+                continue
+            sq = 0.0
+            for k in range(d):
+                diff = (xs[i][k] - xs[j][k]) / 1.0
+                sq = sq + diff * diff
+            best = min(best, math.sqrt(sq))
+        rho.append(best)
+    total = 0.0
+    for r in rho:
+        total = total + r
+    mean = total / n
+    return [r / mean for r in rho]
+
+
+def solve_enhanced_case(name, kind, kernel, dataset, eps_list, ridge, degree, adaptive=False):
+    ds = DATASETS[dataset]
+    xs, ys = ds["points"], [mpf(v) for v in ds["values"]]
+    n = len(xs)
+    ratios = [mpf(r) for r in adaptive_ratios(xs)] if adaptive else [mpf(1)] * n
+    with mp.workdps(50):
+        a, monos = enhanced_matrix(kernel, xs, eps_list, ratios, mpf(ridge), degree)
+        rhs = mpmath.matrix(a.rows, 1)
+        for i in range(n):
+            rhs[i] = ys[i]
+        sol = mpmath.lu_solve(a, rhs)
+        row = {"name": name, "kind": kind, "kernel": kernel, "dataset": dataset,
+               "epsilons": [repr(float(e)) for e in eps_list], "ridge": repr(float(ridge)),
+               "degree": degree, "adaptive": adaptive, "condition_number": mpmath.nstr(condition_number(a), 6)}
+        if kind == "loo":
+            # explicit refit without point i (same kernel, widths, ridge, polynomial)
+            res = []
+            for i in range(n):
+                keep = [k for k in range(n) if k != i]
+                sub_xs = [xs[k] for k in keep]
+                sub_ratios = [ratios[k] for k in keep]
+                a2, monos2 = enhanced_matrix(kernel, sub_xs, eps_list, sub_ratios, mpf(ridge), degree)
+                rhs2 = mpmath.matrix(a2.rows, 1)
+                for t, k in enumerate(keep):
+                    rhs2[t] = ys[k]
+                sol2 = mpmath.lu_solve(a2, rhs2)
+                pred = enhanced_predict(kernel, sub_xs, eps_list, sub_ratios, monos2, sol2, [xs[i]])[0]
+                res.append(ys[i] - pred)
+            row["loo_residuals"] = [fmt(v) for v in res]
+            row["loo_mse"] = fmt(sum(v * v for v in res) / n)
+        elif kind == "gcv":
+            # hat matrix column by column: fitted values at the data for the data vector e_j
+            hat_diag_trace = mpf(0)
+            for j in range(n):
+                rhs_j = mpmath.matrix(a.rows, 1)
+                rhs_j[j] = mpf(1)
+                sol_j = mpmath.lu_solve(a, rhs_j)
+                fitted_j = enhanced_predict_no_ridge(kernel, xs, eps_list, ratios, monos, sol_j, xs)
+                hat_diag_trace += fitted_j[j]
+            fitted = enhanced_predict_no_ridge(kernel, xs, eps_list, ratios, monos, sol, xs)
+            rss = sum((ys[i] - fitted[i]) ** 2 for i in range(n))
+            tr = n - hat_diag_trace
+            row["gcv"] = fmt(n * rss / (tr * tr))
+        else:  # "fit"
+            queries = ds["queries"]
+            preds = enhanced_predict(kernel, xs, eps_list, ratios, monos, sol, queries)
+            row["mp"] = [fmt(v) for v in preds]
+        return row
+
+
+def enhanced_predict_no_ridge(kernel, xs, eps_list, ratios, monos, sol, queries):
+    return enhanced_predict(kernel, xs, eps_list, ratios, monos, sol, queries)
+
+
+def build_extras(root):
+    cases = []
+    for kernel, e in (("gaussian", 1.0), ("matern32", 0.5), ("thin_plate_spline", 1.0)):
+        for degree in (-1, 1):
+            tag = "poly" if degree == 1 else "nopoly"
+            cases.append(solve_enhanced_case("loo_%s_%s" % (kernel, tag), "loo", kernel, "h2_25n", [e], 0.05, degree))
+            cases.append(solve_enhanced_case("gcv_%s_%s" % (kernel, tag), "gcv", kernel, "h2_25n", [e], 0.05, degree))
+    cases.append(solve_enhanced_case("loo_gaussian_l0", "loo", "gaussian", "h2_25", [1.0], 0.0, -1))
+    for degree in (-1, 1):
+        tag = "poly" if degree == 1 else "nopoly"
+        cases.append(solve_enhanced_case("multiscale_gaussian_%s" % tag, "fit", "gaussian", "h2_25n", [0.5, 1.0, 2.0], 0.05, degree))
+        cases.append(solve_enhanced_case("multiscale_gaussian_l0_%s" % tag, "fit", "gaussian", "h2_25", [0.5, 1.0, 2.0], 0.0, degree))
+    cases.append(solve_enhanced_case("multiscale_matern52", "fit", "matern52", "h2_25n", [0.5, 1.0], 0.05, -1))
+    cases.append(solve_enhanced_case("adaptive_gaussian", "fit", "gaussian", "h2_25n", [1.0], 0.05, -1, adaptive=True))
+    cases.append(solve_enhanced_case("adaptive_gaussian_l0", "fit", "gaussian", "h2_25", [1.0], 0.0, -1, adaptive=True))
+    used = sorted({c["dataset"] for c in cases})
+    datasets = {}
+    for name in used:
+        ds = DATASETS[name]
+        datasets[name] = {
+            "dim": ds["dim"],
+            "points": [[repr(c) for c in p] for p in ds["points"]],
+            "values": [repr(v) for v in ds["values"]],
+            "queries": [[repr(c) for c in q] for q in ds["queries"]],
+            "query_kinds": ds["query_kinds"],
+        }
+    document = {
+        "meta": {
+            "generator": "scripts/reference_values/gen_interpolate_rbf.py",
+            "mpmath": mpmath.__version__,
+            "note": "mpmath only (50 digits): Hilbert condition numbers of the double matrices, "
+                    "leave-one-out by explicit refit, GCV through the hat matrix, multi-scale and "
+                    "adaptive-Gaussian systems as documented in the generator; 17 significant digits",
+        },
+        "hilbert": hilbert_section(),
+        "datasets": datasets,
+        "cases": cases,
+    }
+    out_path = os.path.join(root, "scirs2-interpolate", "tests", "data", "rbf_stability_reference.json")
+    with open(out_path, "w", encoding="utf-8") as handle:
+        json.dump(document, handle, indent=1)
+        handle.write("\n")
+    print("wrote %s: %d hilbert rows, %d cases" % (os.path.relpath(out_path, root), len(document["hilbert"]), len(cases)))
+
+
+# ----------------------------------------------------------------------------- main
+
+
+def build(case):
+    ds = DATASETS[case["dataset"]]
+    case = dict(case)
+    case["epsilon_used"] = repr(float(case["epsilon_used"]))
+    case["ridge"] = repr(float(case["ridge"]))
+    case["alpha"] = repr(float(case["alpha"]))
+    scale = max(1.0, max(abs(v) for v in ds["values"]))
+
+    # two precisions that must agree to 1e-30; ill-conditioned cases escalate (50/80 -> 100/150 -> 160/240)
+    for low, high in ((50, 80), (100, 150), (160, 240)):
+        preds50, mags, a = solve_mp(case, ds, low)
+        preds80, _, _ = solve_mp(case, ds, high)
+        worst = max(abs(p - q) / max(mpf(1), abs(p)) for p, q in zip(preds50, preds80))
+        if worst <= mpf("1e-30"):
+            break
+    else:
+        raise RuntimeError("two precisions disagree: %s (%s)" % (case["name"], mpmath.nstr(worst, 4)))
+    cond = condition_number(a)
+    cond_f = float(cond)
+
+    # interpolation property for ridge == 0: the mpmath solution reproduces the data
+    if float(case["ridge"]) == 0.0:
+        n = len(ds["points"])
+        for k, kind in enumerate(ds["query_kinds"]):
+            if kind == "data":
+                idx = [i for i, p in enumerate(ds["points"]) if p == ds["queries"][k]][0]
+                if abs(preds50[k] - mpf(ds["values"][idx])) > mpf("1e-20") * max(mpf(1), cond):
+                    raise RuntimeError("mp solution does not interpolate: %s" % case["name"])
+
+    mapping = scipy_mapping(case)
+    ref_kind, ref_scipy, diff = "b", None, None
+    if mapping is not None:
+        ref_scipy = solve_scipy(mapping, ds)
+        diff = max(abs(mpf(s) - p) for s, p in zip(ref_scipy, preds50))
+        bound = 64 * cond * mpf(2.2e-16) * max(mpf(scale), max(mags))
+        if cond_f < COND_LIMIT and diff > bound:
+            raise RuntimeError("SciPy mapping disagrees with mpmath: %s (diff %s, bound %s, cond %s)" % (
+                case["name"], mpmath.nstr(diff, 4), mpmath.nstr(bound, 4), mpmath.nstr(cond, 4)))
+        if cond_f < COND_LIMIT:
+            ref_kind = "a"
+    row = {
+        "name": case["name"], "api": case["api"], "kernel": case["kernel"], "dataset": case["dataset"],
+        "epsilon": None if case["epsilon"] is None else repr(float(case["epsilon"])),
+        "epsilon_used": case["epsilon_used"], "ridge": case["ridge"], "degree": case["degree"],
+        "alpha": case["alpha"], "strategy": case["strategy"], "default_lambda": case["default_lambda"],
+        "note": case["note"],
+        "ref_kind": ref_kind,
+        "scipy_map": None if mapping is None else {
+            "kernel": mapping["kernel"], "epsilon": repr(mapping["epsilon"]), "degree": mapping["degree"],
+            "smoothing": repr(mapping["smoothing"]), "note": mapping["note"]},
+        "condition_number": mpmath.nstr(cond, 6),
+        "section": "check" if cond_f < COND_LIMIT else "report",
+        "scipy_vs_mp": None if diff is None else mpmath.nstr(diff, 4),
+        "mp": [fmt(v) for v in preds50],
+        "scipy": None if ref_scipy is None else [fmt_float(v) for v in ref_scipy],
+        "mag": [fmt(v) for v in mags],
+    }
+    # legacy diagnostic: the former kernel of advanced::thinplate was r^2 ln(r^2) = 2 r^2 ln r,
+    # i.e. SciPy tps with smoothing = s / 2.  The kernel is r^2 ln r now (SciPy's tps with smoothing s,
+    # the primary reference); the legacy values are kept so that the test can print the difference.
+    if case["api"] == "tps_adv" and float(case["ridge"]) > 0.0:
+        alt = dict(mapping)
+        alt["smoothing"] = mapping["smoothing"] / 2.0
+        row["alt_scipy_as_coded"] = [fmt_float(v) for v in solve_scipy(alt, ds)]
+        row["alt_note"] = "kernel coded as r^2 ln(r^2) = 2 r^2 ln r: equals SciPy tps with smoothing = s/2"
+    return row
+
+
+# one table per group of Rust modules (each stays below ~300 KB); all read by tests/rbf_reference.rs
+OUTPUTS = {
+    "rbf_reference.json": ("rbf_adv", "griddata"),
+    "rbf_scattered_reference.json": ("scattered", "polyharmonic", "tps_adv"),
+    "rbf_enhanced_reference.json": ("enhanced",),
+}
+
+
+def main():
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.normpath(os.path.join(here, "..", ".."))
+    if "--only-extras" in sys.argv[1:]:
+        build_extras(root)
+        return
+    rows = [build(c) for c in CASES]
+    lines = []
+    for file_name, apis in OUTPUTS.items():
+        group = [r for r in rows if r["api"] in apis]
+        used = sorted({r["dataset"] for r in group})
+        datasets = {}
+        for name in used:
+            ds = DATASETS[name]
+            datasets[name] = {
+                "dim": ds["dim"],
+                "points": [[repr(c) for c in p] for p in ds["points"]],
+                "values": [repr(v) for v in ds["values"]],
+                "queries": [[repr(c) for c in q] for q in ds["queries"]],
+                "query_kinds": ds["query_kinds"],
+            }
+        document = {
+            "meta": {
+                "generator": "scripts/reference_values/gen_interpolate_rbf.py",
+                "mpmath": mpmath.__version__, "scipy": scipy.__version__, "numpy": np.__version__,
+                "apis": list(apis),
+                "note": "mp: dense solve of the documented system (50 digits, checked at 80 digits to 1e-30); "
+                        "scipy: RBFInterpolator where the mapping is exact; 17 significant digits",
+            },
+            "datasets": datasets,
+            "cases": group,
+        }
+        out_path = os.path.join(root, "scirs2-interpolate", "tests", "data", file_name)
+        with open(out_path, "w", encoding="utf-8") as handle:
+            json.dump(document, handle, indent=1)
+            handle.write("\n")
+        lines.append(os.path.relpath(out_path, root))
+    check = sum(1 for r in rows if r["section"] == "check")
+    kind_a = sum(1 for r in rows if r["ref_kind"] == "a")
+    conds = [float(r["condition_number"]) for r in rows]
+    print("wrote %s: %d cases (%d check / %d report-only; %d scipy-referenced kind a, %d mpmath kind b), "
+          "cond %.1e .. %.1e" % (", ".join(lines), len(rows), check, len(rows) - check,
+                                  kind_a, len(rows) - kind_a, min(conds), max(conds)))
+    build_extras(root)
+
+
+if __name__ == "__main__":
+    main()

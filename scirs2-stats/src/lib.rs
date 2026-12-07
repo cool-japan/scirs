@@ -1121,6 +1121,9 @@ pub use bootstrap::{
     BcaBootstrapResult, BootstrapCI,
 };
 
+// Crate-private validation of confidence / significance levels
+mod level_validation;
+
 // Core functions for regression analysis
 pub mod regression;
 pub use regression::{

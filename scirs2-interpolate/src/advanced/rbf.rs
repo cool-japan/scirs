@@ -1,11 +1,28 @@
 //! Radial basis function (RBF) interpolation
 //!
 //! This module provides RBF interpolation methods for scattered data.
+//!
+//! # The linear system
+//!
+//! For data `(x_i, y_i)`, `i = 1..n`, the interpolant is `f(x) = sum_j c_j phi(||x - x_j||)`
+//! and the weights solve the dense `n x n` system `(K + mu I) c = y` with
+//! `K_ij = phi(||x_i - x_j||)`.  `mu` is zero unless the caller asks for a regularized
+//! (smoothing) interpolant with [`RBFInterpolator::new_with_regularization`]; no
+//! regularization is ever added silently.  The system is solved directly by LU
+//! factorization with partial pivoting (the kernels with `phi(0) = 0` give a zero diagonal
+//! and an indefinite matrix, so Cholesky is not applicable) followed by iterative
+//! refinement.  A numerically singular matrix (a pivot at rounding level relative to the
+//! matrix, `|u_kk| <= n * eps * max|K|`) is an error that says what to do about it.
+//!
+//! No polynomial term is used: kernels that are only conditionally positive definite
+//! (thin plate spline, linear, cubic, quintic) give a nonsingular matrix for distinct
+//! points in general, but the interpolant then does not reproduce polynomials; use
+//! [`ThinPlateSpline`](crate::advanced::thinplate::ThinPlateSpline) or
+//! [`PolyharmonicSpline`](crate::polyharmonic::PolyharmonicSpline) for that.
 
 use crate::error::{InterpolateError, InterpolateResult};
-use crate::numerical_stability::{
-    assess_matrix_condition, solve_with_stability_monitoring, ConditionReport, StabilityLevel,
-};
+use crate::numerical_stability::{assess_matrix_condition, ConditionReport};
+use crate::numerical_stability_modules::dense::LuFactorization;
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::{Debug, Display};
@@ -35,20 +52,25 @@ pub enum RBFKernel {
 /// This interpolator uses radial basis functions to interpolate values at
 /// arbitrary points based on a set of known sample points.
 ///
-/// The interpolator now includes numerical stability monitoring to detect
-/// and warn about ill-conditioned matrices during construction.
+/// The interpolation matrix is assessed during construction (see
+/// [`condition_report`](Self::condition_report)); the system `(K + mu I) c = y` is solved by
+/// pivoted LU (see the module documentation) and a numerically singular matrix is an error.
 #[derive(Debug, Clone)]
 pub struct RBFInterpolator<
     F: Float + Display + FromPrimitive + Debug + AddAssign + std::ops::SubAssign,
 > {
     /// Coordinates of sample points
     points: Array2<F>,
+    /// Values at the sample points
+    values: Array1<F>,
     /// Coefficients for the RBF interpolation
     coefficients: Array1<F>,
     /// RBF kernel function to use
     kernel: RBFKernel,
     /// Shape parameter for the kernel
     epsilon: F,
+    /// Explicit diagonal regularization `mu` (0 for plain interpolation)
+    regularization: F,
     /// Condition assessment of the RBF matrix
     condition_report: Option<ConditionReport<F>>,
 }
@@ -113,7 +135,40 @@ impl<
         kernel: RBFKernel,
         epsilon: F,
     ) -> InterpolateResult<Self> {
-        Self::new_impl(points, values, kernel, epsilon, false, 0)
+        Self::new_impl(points, values, kernel, epsilon, false, F::zero())
+    }
+
+    /// Create a regularized (smoothing) RBF interpolator
+    ///
+    /// Solves `(K + mu I) c = y` with the explicit diagonal regularization
+    /// `regularization = mu >= 0`; `mu = 0` is plain interpolation (same as
+    /// [`new`](Self::new)).  With `mu > 0` the interpolant does not pass through the data
+    /// exactly.  This is the only way to obtain a regularized system: the plain constructors
+    /// never add a ridge, and a numerically singular matrix is reported as an error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use scirs2_core::ndarray::array;
+    /// use scirs2_interpolate::advanced::rbf::{RBFInterpolator, RBFKernel};
+    ///
+    /// let points = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+    /// let values = array![0.0, 1.0, 1.0, 2.0];
+    /// let smooth = RBFInterpolator::new_with_regularization(
+    ///     &points.view(), &values.view(), RBFKernel::Gaussian, 1.0, 0.1,
+    /// ).expect("construction");
+    /// let fitted = smooth.interpolate(&points.view()).expect("evaluation");
+    /// // smoothed: close to, but not exactly at, the data
+    /// assert!((fitted[3] - 2.0_f64).abs() > 1e-6);
+    /// ```
+    pub fn new_with_regularization(
+        points: &ArrayView2<F>,
+        values: &ArrayView1<F>,
+        kernel: RBFKernel,
+        epsilon: F,
+        regularization: F,
+    ) -> InterpolateResult<Self> {
+        Self::new_impl(points, values, kernel, epsilon, false, regularization)
     }
 
     /// Create a new RBF interpolator with parallel matrix construction
@@ -128,7 +183,9 @@ impl<
     /// * `values` - Values at the sample points
     /// * `kernel` - RBF kernel function to use
     /// * `epsilon` - Shape parameter for the kernel
-    /// * `workers` - Number of parallel workers to use (0 for automatic detection)
+    /// * `workers` - Accepted for API compatibility only and **ignored**: the matrix is built
+    ///   on the global worker pool managed by `scirs2-core` (whose size is configured
+    ///   globally, not per call), whatever value is passed here
     ///
     /// # Returns
     ///
@@ -174,18 +231,18 @@ impl<
         epsilon: F,
         workers: usize,
     ) -> InterpolateResult<Self> {
-        Self::new_impl(points, values, kernel, epsilon, true, workers)
+        let _ = workers; // documented as ignored: the pool size is global
+        Self::new_impl(points, values, kernel, epsilon, true, F::zero())
     }
 
     /// Internal implementation for both serial and parallel constructors
-    #[allow(clippy::too_many_arguments)]
     fn new_impl(
         points: &ArrayView2<F>,
         values: &ArrayView1<F>,
         kernel: RBFKernel,
         epsilon: F,
         use_parallel: bool,
-        workers: usize,
+        regularization: F,
     ) -> InterpolateResult<Self> {
         // Check inputs
         if points.shape()[0] != values.len() {
@@ -199,7 +256,19 @@ impl<
             ));
         }
 
-        if epsilon <= F::zero() {
+        if points.shape()[0] == 0 {
+            return Err(InterpolateError::InsufficientData(
+                "RBF interpolation needs at least one data point".to_string(),
+            ));
+        }
+
+        if points.iter().chain(values.iter()).any(|v| !v.is_finite()) {
+            return Err(InterpolateError::invalid_input(
+                "RBF interpolation: points and values must be finite".to_string(),
+            ));
+        }
+
+        if !(epsilon > F::zero() && epsilon.is_finite()) {
             return Err(InterpolateError::invalid_parameter_with_suggestion(
                 "epsilon",
                 epsilon,
@@ -208,15 +277,31 @@ impl<
             ));
         }
 
+        if !(regularization >= F::zero() && regularization.is_finite()) {
+            return Err(InterpolateError::invalid_parameter_with_suggestion(
+                "regularization",
+                regularization,
+                "RBF interpolation",
+                "must be finite and non-negative (0 for plain interpolation)",
+            ));
+        }
+
         let n_points = points.shape()[0];
 
-        // Check for duplicate points
+        // Check for duplicate points (relative to the extent of the data, so that the test
+        // does not depend on the units of the coordinates)
+        let coordinate_scale = points
+            .iter()
+            .fold(F::zero(), |m, v| m.max(v.abs()))
+            .max(F::min_positive_value());
+        let duplicate_tolerance =
+            F::from_f64(1e-14).unwrap_or_else(|| F::epsilon()) * coordinate_scale;
         for i in 0..n_points {
             for j in (i + 1)..n_points {
                 let point_i = points.slice(scirs2_core::ndarray::s![i, ..]);
                 let point_j = points.slice(scirs2_core::ndarray::s![j, ..]);
                 let dist = Self::distance(&point_i, &point_j);
-                if dist < F::from_f64(1e-14).unwrap_or_else(|| F::epsilon()) {
+                if dist <= duplicate_tolerance {
                     return Err(InterpolateError::invalid_input(format!(
                         "Duplicate points detected at indices {} and {} (distance: {:?}). \
                              RBF interpolation requires all points to be distinct.",
@@ -226,30 +311,22 @@ impl<
             }
         }
 
-        // Set up _parallel workers if specified
-        if use_parallel && workers > 0 {
-            // Thread pool configuration is now handled globally by scirs2-core
-            // The number of threads is managed centrally
-            // Workers parameter is preserved for future use but currently ignored
-
-            Self::build_rbf_matrix_parallel(points, values, n_points, kernel, epsilon)
-        } else if use_parallel {
-            // Use default Rayon configuration
-            Self::build_rbf_matrix_parallel(points, values, n_points, kernel, epsilon)
+        let a_matrix = if use_parallel {
+            Self::build_rbf_matrix_parallel(points, n_points, kernel, epsilon)?
         } else {
-            // Sequential matrix construction
-            Self::build_rbf_matrix_sequential(points, values, n_points, kernel, epsilon)
-        }
+            Self::build_rbf_matrix_sequential(points, n_points, kernel, epsilon)
+        };
+
+        Self::finalize_construction(points, values, a_matrix, kernel, epsilon, regularization)
     }
 
     /// Build RBF matrix using sequential computation
     fn build_rbf_matrix_sequential(
         points: &ArrayView2<F>,
-        values: &ArrayView1<F>,
         n_points: usize,
         kernel: RBFKernel,
         epsilon: F,
-    ) -> InterpolateResult<Self> {
+    ) -> Array2<F> {
         // Build the interpolation matrix A where A[i,j] = kernel(||x_i - x_j||)
         let mut a_matrix = Array2::<F>::zeros((n_points, n_points));
 
@@ -263,17 +340,16 @@ impl<
             }
         }
 
-        Self::finalize_construction(points, values, &a_matrix, kernel, epsilon)
+        a_matrix
     }
 
     /// Build RBF matrix using parallel computation
     fn build_rbf_matrix_parallel(
         points: &ArrayView2<F>,
-        values: &ArrayView1<F>,
         n_points: usize,
         kernel: RBFKernel,
         epsilon: F,
-    ) -> InterpolateResult<Self> {
+    ) -> InterpolateResult<Array2<F>> {
         // Build the interpolation matrix A where A[i,j] = kernel(||x_i - x_j||)
         // Use parallel processing for matrix construction
         use scirs2_core::parallel_ops::*;
@@ -291,70 +367,44 @@ impl<
             })
             .collect();
 
-        let a_matrix = Array2::from_shape_vec((n_points, n_points), matrix_data).map_err(|e| {
+        Array2::from_shape_vec((n_points, n_points), matrix_data).map_err(|e| {
             InterpolateError::ComputationError(format!("Failed to construct RBF matrix: {e}"))
-        })?;
-
-        Self::finalize_construction(points, values, &a_matrix, kernel, epsilon)
+        })
     }
 
-    /// Complete the RBF interpolator construction after matrix is built
+    /// Complete the RBF interpolator construction after the matrix is built:
+    /// add the explicit regularization, factorize, solve.
     fn finalize_construction(
         points: &ArrayView2<F>,
         values: &ArrayView1<F>,
-        a_matrix: &Array2<F>,
+        mut a_matrix: Array2<F>,
         kernel: RBFKernel,
         epsilon: F,
+        regularization: F,
     ) -> InterpolateResult<Self> {
         let n_points = points.shape()[0];
 
-        // Assess _matrix condition before solving
-        let condition_report = assess_matrix_condition(&a_matrix.view()).ok();
-
-        // Create working _matrix for potential regularization
-        let mut working_matrix = a_matrix.clone();
-
-        // Warn about potential numerical issues
-        if let Some(ref report) = condition_report {
-            match report.stability_level {
-                StabilityLevel::Poor => {
-                    // Apply automatic regularization for poorly conditioned matrices
-                    let regularization = F::from_f64(1e-8).unwrap_or_else(|| F::epsilon());
-                    for i in 0..working_matrix.nrows() {
-                        working_matrix[[i, i]] += regularization;
-                    }
-                }
-                StabilityLevel::Marginal => {
-                    // Apply light regularization for marginal conditioning
-                    let regularization = F::from_f64(1e-10).unwrap_or_else(|| F::epsilon());
-                    for i in 0..working_matrix.nrows() {
-                        working_matrix[[i, i]] += regularization;
-                    }
-                }
-                _ => {}
+        if regularization > F::zero() {
+            for i in 0..n_points {
+                a_matrix[[i, i]] += regularization;
             }
         }
 
-        // Solve the linear system with stability monitoring
-        let coefficients = solve_with_stability_monitoring(&working_matrix.view(), &values.view())
-            .or_else(|_| {
-                // Silently fall back to regularized solver
+        // Direct solve of the (indefinite, in general) symmetric system: pivoted LU followed by
+        // iterative refinement.  A numerically singular matrix is an error.
+        let lu = LuFactorization::factor(&a_matrix.view())?;
+        let coefficients = lu.solve_refined(&a_matrix.view(), values, 3)?;
 
-                // Apply stronger regularization
-                let mut regularized_matrix = a_matrix.clone();
-                let regularization = F::from_f64(1e-6).expect("Operation failed");
-                for i in 0..n_points {
-                    regularized_matrix[[i, i]] += regularization;
-                }
-
-                self_solve_linear_system(&regularized_matrix, values)
-            })?;
+        // A true statement about the matrix that was solved
+        let condition_report = assess_matrix_condition(&a_matrix.view()).ok();
 
         Ok(RBFInterpolator {
             points: points.to_owned(),
+            values: values.to_owned(),
             coefficients,
             kernel,
             epsilon,
+            regularization,
             condition_report,
         })
     }
@@ -480,6 +530,22 @@ impl<
         &self.coefficients
     }
 
+    /// The sample points the interpolator was fitted to (`n x d`; empty before `fit`)
+    pub fn points(&self) -> &Array2<F> {
+        &self.points
+    }
+
+    /// The sample values the interpolator was fitted to (empty before `fit`)
+    pub fn values(&self) -> &Array1<F> {
+        &self.values
+    }
+
+    /// The explicit diagonal regularization `mu` of the fitted system (0 for plain
+    /// interpolation)
+    pub fn regularization(&self) -> F {
+        self.regularization
+    }
+
     /// Get the numerical condition report for the RBF matrix
     ///
     /// This provides information about the numerical stability of the
@@ -557,9 +623,11 @@ impl<
     pub fn new_unfitted(kernel: RBFKernel, epsilon: F) -> Self {
         Self {
             points: Array2::zeros((0, 0)),
+            values: Array1::zeros(0),
             coefficients: Array1::zeros(0),
             kernel,
             epsilon,
+            regularization: F::zero(),
             condition_report: None,
         }
     }
@@ -593,10 +661,18 @@ impl<
     /// ```
     pub fn fit(&mut self, points: &ArrayView2<F>, values: &ArrayView1<F>) -> InterpolateResult<()> {
         // Create a new interpolator with the provided data
-        let fitted = Self::new_impl(points, values, self.kernel, self.epsilon, false, 0)?;
+        let fitted = Self::new_impl(
+            points,
+            values,
+            self.kernel,
+            self.epsilon,
+            false,
+            self.regularization,
+        )?;
 
         // Update our internal state
         self.points = fitted.points;
+        self.values = fitted.values;
         self.coefficients = fitted.coefficients;
         self.condition_report = fitted.condition_report;
 
@@ -663,113 +739,6 @@ impl<
     }
 }
 
-// Enhanced solver for the linear system Ax = b with numerical stability checks
-// This implements Gaussian elimination with basic pivoting and safe division
-// Now includes numerical stability monitoring to detect potential issues
-#[allow(dead_code)]
-fn self_solve_linear_system<
-    F: Float
-        + FromPrimitive
-        + Debug
-        + Display
-        + std::ops::SubAssign
-        + std::fmt::LowerExp
-        + std::ops::AddAssign
-        + Send
-        + Sync,
->(
-    a: &Array2<F>,
-    b: &ArrayView1<F>,
-) -> InterpolateResult<Array1<F>> {
-    let n = a.shape()[0];
-    if a.shape()[1] != n || b.len() != n {
-        return Err(InterpolateError::invalid_input(
-            "matrix dimensions are incompatible".to_string(),
-        ));
-    }
-
-    // Create a copy of A and b that we can modify
-    let mut a_copy = a.clone();
-    let mut b_copy = b.to_owned();
-    let mut x = Array1::<F>::zeros(n);
-
-    // Forward elimination with safe division
-    for k in 0..n - 1 {
-        // Find pivot to improve numerical stability
-        let mut max_row = k;
-        for i in k + 1..n {
-            if a_copy[[i, k]].abs() > a_copy[[max_row, k]].abs() {
-                max_row = i;
-            }
-        }
-
-        // Swap rows if a better pivot was found
-        if max_row != k {
-            for j in k..n {
-                let temp = a_copy[[k, j]];
-                a_copy[[k, j]] = a_copy[[max_row, j]];
-                a_copy[[max_row, j]] = temp;
-            }
-            let temp = b_copy[k];
-            b_copy[k] = b_copy[max_row];
-            b_copy[max_row] = temp;
-        }
-
-        for i in k + 1..n {
-            // Use safe division to detect numerical issues
-            let factor = match crate::numerical_stability::check_safe_division(
-                a_copy[[i, k]],
-                a_copy[[k, k]],
-            ) {
-                Ok(f) => f,
-                Err(_) => {
-                    return Err(InterpolateError::NumericalError(format!(
-                        "Pivot element at row {} is too small for stable division: {:.2e}",
-                        k,
-                        a_copy[[k, k]]
-                    )));
-                }
-            };
-
-            // Update matrix A
-            for j in k + 1..n {
-                a_copy[[i, j]] = a_copy[[i, j]] - factor * a_copy[[k, j]];
-            }
-
-            // Update vector b
-            b_copy[i] = b_copy[i] - factor * b_copy[k];
-
-            // Zero out the lower part explicitly
-            a_copy[[i, k]] = F::zero();
-        }
-    }
-
-    // Back substitution with safe division
-    for i in (0..n).rev() {
-        let mut sum = F::zero();
-        for j in i + 1..n {
-            sum += a_copy[[i, j]] * x[j];
-        }
-
-        // Use safe division for back substitution
-        x[i] = match crate::numerical_stability::check_safe_division(
-            b_copy[i] - sum,
-            a_copy[[i, i]],
-        ) {
-            Ok(result) => result,
-            Err(_) => {
-                return Err(InterpolateError::NumericalError(format!(
-                    "Diagonal element at row {} is too small for stable division: {:.2e}",
-                    i,
-                    a_copy[[i, i]]
-                )));
-            }
-        };
-    }
-
-    Ok(x)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -807,9 +776,9 @@ mod tests {
             .expect("Operation failed");
 
         for i in 0..values.len() {
-            // Using a larger epsilon for our simplified algorithm
-            assert!((result_gaussian[i] - values[i]).abs() < 1.0);
-            assert!((result_multiquadric[i] - values[i]).abs() < 1.0);
+            // the system is solved directly: the data are reproduced to rounding level
+            assert!((result_gaussian[i] - values[i]).abs() < 1e-11);
+            assert!((result_multiquadric[i] - values[i]).abs() < 1e-11);
         }
 
         // Test interpolation at a new point
@@ -922,8 +891,15 @@ mod tests {
             .expect("Operation failed");
 
         // The result should be close to x + y + z = 0.5 + 0.5 + 0.5 = 1.5
-        // Using a larger epsilon for our simplified algorithm
-        assert!((result[0] - 1.5).abs() < 2.0);
+        // Not a polynomial-reproducing interpolant (no polynomial term), so only the order of
+        // magnitude is meaningful away from the data; the data themselves are reproduced:
+        assert!(result[0].is_finite() && result[0] > 0.0 && result[0] < 3.0);
+        let at_data = interp
+            .interpolate(&points.view())
+            .expect("Operation failed");
+        for i in 0..values.len() {
+            assert!((at_data[i] - values[i]).abs() < 1e-11);
+        }
     }
 
     #[test]
@@ -1031,5 +1007,127 @@ mod tests {
                 result_parallel[0]
             );
         }
+    }
+
+    #[test]
+    fn test_interpolant_reproduces_its_data_to_rounding_level() {
+        let points = array![[0.1, 0.2], [0.9, 0.1], [0.4, 0.8], [0.7, 0.6], [0.5, 0.3]];
+        let values = array![1.0, 2.0, -1.0, 0.5, 3.0];
+        for kernel in [
+            RBFKernel::Gaussian,
+            RBFKernel::Multiquadric,
+            RBFKernel::InverseMultiquadric,
+            RBFKernel::ThinPlateSpline,
+            RBFKernel::Linear,
+            RBFKernel::Cubic,
+            RBFKernel::Quintic,
+        ] {
+            let interp = RBFInterpolator::new(&points.view(), &values.view(), kernel, 1.0)
+                .expect("construction");
+            let at_data = interp.interpolate(&points.view()).expect("evaluation");
+            for i in 0..values.len() {
+                assert!(
+                    (at_data[i] - values[i]).abs() < 1e-11,
+                    "{kernel:?}: {} vs {}",
+                    at_data[i],
+                    values[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_condition_report_is_a_true_statement_about_the_matrix() {
+        // Gaussian, eps = 1, two points at distance 1: K = [[1, e^-1], [e^-1, 1]], whose
+        // singular values are 1 +- e^-1, condition number (1 + e^-1) / (1 - e^-1)
+        let points = array![[0.0], [1.0]];
+        let values = array![0.0, 1.0];
+        let interp = RBFInterpolator::new(&points.view(), &values.view(), RBFKernel::Gaussian, 1.0)
+            .expect("construction");
+        let report = interp.condition_report().expect("report");
+        let e = (-1.0f64).exp();
+        let want = (1.0 + e) / (1.0 - e);
+        assert!((report.condition_number / want - 1.0).abs() < 1e-14);
+        assert_eq!(report.diagnostics.is_positive_definite, Some(true));
+        // thin plate: K has a zero diagonal -> symmetric but indefinite
+        let tps = RBFInterpolator::new(
+            &array![[0.0], [2.0], [5.0]].view(),
+            &array![0.0, 1.0, 2.0].view(),
+            RBFKernel::ThinPlateSpline,
+            1.0,
+        )
+        .expect("construction");
+        let report = tps.condition_report().expect("report");
+        assert_eq!(report.diagnostics.is_positive_definite, Some(false));
+    }
+
+    #[test]
+    fn test_numerically_singular_matrix_is_an_error_not_a_ridge() {
+        // 24 equispaced points with a Gaussian of width 4: condition number far beyond 1/eps
+        let n = 24;
+        let points = Array2::from_shape_fn((n, 1), |(i, _)| i as f64 / (n - 1) as f64);
+        let values = Array1::from_shape_fn(n, |i| (i as f64).sin());
+        let err = RBFInterpolator::new(&points.view(), &values.view(), RBFKernel::Gaussian, 4.0)
+            .expect_err("must not be silently regularized");
+        let message = format!("{err}");
+        assert!(message.contains("numerically singular"), "{message}");
+        assert!(
+            message.contains("regulariz"),
+            "message must say what to do: {message}"
+        );
+        // the explicit regularization the message points to works
+        let smooth = RBFInterpolator::new_with_regularization(
+            &points.view(),
+            &values.view(),
+            RBFKernel::Gaussian,
+            4.0,
+            1e-6,
+        )
+        .expect("explicit regularization");
+        assert_eq!(smooth.regularization(), 1e-6);
+    }
+
+    #[test]
+    fn test_duplicate_points_and_bad_parameters_are_errors() {
+        let points = array![[0.0, 0.0], [1.0, 1.0], [0.0, 0.0]];
+        let values = array![0.0, 1.0, 2.0];
+        assert!(
+            RBFInterpolator::new(&points.view(), &values.view(), RBFKernel::Gaussian, 1.0).is_err()
+        );
+        let ok_points = array![[0.0, 0.0], [1.0, 1.0]];
+        let ok_values = array![0.0, 1.0];
+        assert!(RBFInterpolator::new(
+            &ok_points.view(),
+            &ok_values.view(),
+            RBFKernel::Gaussian,
+            -1.0
+        )
+        .is_err());
+        assert!(RBFInterpolator::new_with_regularization(
+            &ok_points.view(),
+            &ok_values.view(),
+            RBFKernel::Gaussian,
+            1.0,
+            -1e-3
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_workers_argument_is_ignored() {
+        let points = array![[0.1, 0.2], [0.9, 0.1], [0.4, 0.8], [0.7, 0.6]];
+        let values = array![1.0, 2.0, -1.0, 0.5];
+        let a =
+            RBFInterpolator::new_parallel(&points.view(), &values.view(), RBFKernel::Cubic, 1.0, 1)
+                .expect("construction");
+        let b = RBFInterpolator::new_parallel(
+            &points.view(),
+            &values.view(),
+            RBFKernel::Cubic,
+            1.0,
+            64,
+        )
+        .expect("construction");
+        assert_eq!(a.coefficients(), b.coefficients());
     }
 }

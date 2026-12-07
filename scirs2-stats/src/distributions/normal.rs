@@ -145,11 +145,21 @@ impl<F: Float + NumCast + std::fmt::Display> Normal<F> {
 
     /// Inverse survival function: the `x` with `sf(x) = q`.
     ///
-    /// By symmetry `isf(q) = 2*loc - ppf(q)`, which keeps full precision for
-    /// small `q` where `ppf(1 - q)` would round `1 - q` to 1.
+    /// Computed as `loc + scale * norm_isf(q)`, which never forms `1 - q`, so
+    /// it keeps full precision for small `q` where `ppf(1 - q)` would round
+    /// `1 - q` to 1.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StatsError::DomainError`] if `q` is outside `[0, 1]`.
     pub fn isf(&self, q: F) -> StatsResult<F> {
-        let lower = self.ppf(q)?;
-        Ok(self.loc + self.loc - lower)
+        if q < F::zero() || q > F::one() {
+            return Err(StatsError::DomainError(
+                "Probability must be between 0 and 1".to_string(),
+            ));
+        }
+        let z = scirs2_core::numeric::erf::norm_isf_generic(q);
+        Ok(self.loc + self.scale * z)
     }
 
     /// Inverse of the cumulative distribution function (quantile function)
@@ -169,7 +179,7 @@ impl<F: Float + NumCast + std::fmt::Display> Normal<F> {
     ///
     /// let norm = Normal::new(0.0f64, 1.0).expect("Operation failed");
     /// let x = norm.ppf(0.975).expect("Operation failed");
-    /// assert!((x - 1.96).abs() < 1e-2);
+    /// assert!((x - 1.959_963_984_540_054).abs() < 1e-15);
     /// ```
     pub fn ppf(&self, p: F) -> StatsResult<F> {
         if p < F::zero() || p > F::one() {
@@ -186,59 +196,10 @@ impl<F: Float + NumCast + std::fmt::Display> Normal<F> {
             return Ok(F::infinity());
         }
 
-        // Acklam's rational approximation for the inverse standard normal CDF.
-        // Maximum relative error ~1.15e-9 across the full range.
-        let half = F::from(0.5).unwrap_or_else(|| F::zero());
-
-        // Coefficients for the rational approximation
-        let a1 = F::from(-3.969683028665376e+01).unwrap_or_else(|| F::zero());
-        let a2 = F::from(2.209460984245205e+02).unwrap_or_else(|| F::zero());
-        let a3 = F::from(-2.759285104469687e+02).unwrap_or_else(|| F::zero());
-        let a4 = F::from(1.383577518672690e+02).unwrap_or_else(|| F::zero());
-        let a5 = F::from(-3.066479806614716e+01).unwrap_or_else(|| F::zero());
-        let a6 = F::from(2.506628277459239e+00).unwrap_or_else(|| F::zero());
-
-        let b1 = F::from(-5.447609879822406e+01).unwrap_or_else(|| F::zero());
-        let b2 = F::from(1.615858368580409e+02).unwrap_or_else(|| F::zero());
-        let b3 = F::from(-1.556989798598866e+02).unwrap_or_else(|| F::zero());
-        let b4 = F::from(6.680131188771972e+01).unwrap_or_else(|| F::zero());
-        let b5 = F::from(-1.328068155288572e+01).unwrap_or_else(|| F::zero());
-
-        let c1 = F::from(-7.784894002430293e-03).unwrap_or_else(|| F::zero());
-        let c2 = F::from(-3.223964580411365e-01).unwrap_or_else(|| F::zero());
-        let c3 = F::from(-2.400758277161838e+00).unwrap_or_else(|| F::zero());
-        let c4 = F::from(-2.549732539343734e+00).unwrap_or_else(|| F::zero());
-        let c5 = F::from(4.374664141464968e+00).unwrap_or_else(|| F::zero());
-        let c6 = F::from(2.938163982698783e+00).unwrap_or_else(|| F::zero());
-
-        let d1c = F::from(7.784695709041462e-03).unwrap_or_else(|| F::zero());
-        let d2c = F::from(3.224671290700398e-01).unwrap_or_else(|| F::zero());
-        let d3c = F::from(2.445134137142996e+00).unwrap_or_else(|| F::zero());
-        let d4c = F::from(3.754408661907416e+00).unwrap_or_else(|| F::zero());
-
-        let p_low = F::from(0.02425).unwrap_or_else(|| F::zero());
-        let p_high = F::one() - p_low;
-
-        let z = if p < p_low {
-            // Lower tail: rational approximation
-            let q = (-F::from(2.0).unwrap_or_else(|| F::zero()) * p.ln()).sqrt();
-            (((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6)
-                / ((((d1c * q + d2c) * q + d3c) * q + d4c) * q + F::one())
-        } else if p <= p_high {
-            // Central region: rational approximation
-            let q = p - half;
-            let r = q * q;
-            (((((a1 * r + a2) * r + a3) * r + a4) * r + a5) * r + a6) * q
-                / (((((b1 * r + b2) * r + b3) * r + b4) * r + b5) * r + F::one())
-        } else {
-            // Upper tail: rational approximation (by symmetry)
-            let q = (-F::from(2.0).unwrap_or_else(|| F::zero()) * (F::one() - p).ln()).sqrt();
-            -(((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6)
-                / ((((d1c * q + d2c) * q + d3c) * q + d4c) * q + F::one())
-        };
-
-        // Scale and shift to get the quantile for the given parameters
-        Ok(z * self.scale + self.loc)
+        // Standard normal quantile from `scirs2_core::numeric::erf` (AS241 +
+        // one Newton step; relative error below 1e-15 for every p).
+        let z = scirs2_core::numeric::erf::norm_ppf_generic(p);
+        Ok(self.loc + self.scale * z)
     }
 
     /// Generate random samples from the distribution
@@ -272,9 +233,6 @@ impl<F: Float + NumCast + std::fmt::Display> Normal<F> {
         Ok(Array1::from(samples))
     }
 }
-
-// The inverse_erf function has been replaced with a more accurate
-// approximation directly in the ppf method
 
 // Implement the Distribution trait for Normal
 impl<F: Float + NumCast + std::fmt::Display> Distribution<F> for Normal<F> {

@@ -12,8 +12,10 @@
 //! c'_i = k * (c_{i+1} - c_i) / (t_{i+k+1} - t_{i+1}),  for 0 <= i < n-1
 //! ```
 //!
-//! The derivative has degree `k-1`, knot vector `t[1..n+k]` (interior knots), and
-//! `n-1` coefficients.
+//! The derivative has degree `k-1`, knot vector `t[1..n+k]` (the first and last knot
+//! dropped) and `n-1` coefficients; the coefficient is zero where the two knots in the
+//! denominator coincide exactly.  Differentiating more than `k` times gives the zero
+//! spline (degree 0, all coefficients zero) on the base interval of the original spline.
 //!
 //! # Piecewise-cubic derivative
 //!
@@ -72,107 +74,10 @@ where
     type Derivative = BSpline<T>;
 
     fn derivative(&self, order: usize) -> InterpolateResult<BSpline<T>> {
-        if order == 0 {
-            return Ok(self.clone());
-        }
-        let mut current = self.clone();
-        for _ in 0..order {
-            current = bspline_derivative_once(&current)?;
-            // If degree reaches 0, further differentiation yields the zero spline
-            if current.degree() == 0 {
-                // Check whether we still have more orders to apply
-                // The current degree-0 spline is the derivative; stop here.
-                break;
-            }
-        }
-        Ok(current)
+        // One implementation for all B-spline derivatives: degree k - order on the knots
+        // t[order..len - order], the zero spline of degree 0 for order > k.
+        self.derivative_bspline(order)
     }
-}
-
-/// Differentiate a B-spline once using the B-spline recurrence.
-///
-/// For degree-0 splines the derivative is identically zero but is represented
-/// as a degree-0 B-spline with all-zero coefficients.
-fn bspline_derivative_once<T>(spline: &BSpline<T>) -> InterpolateResult<BSpline<T>>
-where
-    T: InterpolationFloat
-        + Zero
-        + AddAssign
-        + SubAssign
-        + MulAssign
-        + DivAssign
-        + RemAssign
-        + Debug
-        + Display
-        + std::ops::Add<Output = T>
-        + std::ops::Sub<Output = T>
-        + std::ops::Mul<Output = T>
-        + std::ops::Div<Output = T>,
-{
-    let k = spline.degree();
-    let t = spline.knot_vector();
-    let c = spline.coefficients();
-    let n = c.len(); // number of coefficients
-
-    if k == 0 {
-        // Degree-0: derivative is zero.  Return a degree-0 spline with zeroed coefficients.
-        // Preserve knot structure: drop first and last knot (reduces by 1 each side).
-        if t.len() < 3 {
-            return Err(InterpolateError::invalid_input(
-                "cannot differentiate a degree-0 B-spline with fewer than 3 knots".to_string(),
-            ));
-        }
-        let new_t = t.slice(scirs2_core::ndarray::s![1..t.len() - 1]).to_owned();
-        let new_c = Array1::<T>::zeros(new_t.len() - 1);
-        return BSpline::new(&new_t.view(), &new_c.view(), 0, spline.extrapolate_mode());
-    }
-
-    if n < 2 {
-        return Err(InterpolateError::invalid_input(
-            "B-spline must have at least 2 coefficients to differentiate".to_string(),
-        ));
-    }
-
-    // New degree = k - 1
-    let new_k = k - 1;
-    // New coefficients: n-1 values
-    let new_n = n - 1;
-
-    let k_f = T::from_usize(k).ok_or_else(|| {
-        InterpolateError::ComputationError("failed to convert B-spline degree to float".to_string())
-    })?;
-
-    let mut new_c = Array1::<T>::zeros(new_n);
-    for i in 0..new_n {
-        // Denominator = t[i + k + 1] - t[i + 1]
-        let denom = t[i + k + 1] - t[i + 1];
-        if denom.abs() < T::epsilon() {
-            // Repeated knot: contribution is zero
-            new_c[i] = T::zero();
-        } else {
-            new_c[i] = k_f * (c[i + 1] - c[i]) / denom;
-        }
-    }
-
-    // New knot vector: t[1..n+k] — drop first and last knot
-    // Original has n + k + 1 knots; new has new_n + new_k + 1 = (n-1) + (k-1) + 1 = n + k - 1
-    // That means we drop first and last from original -> t[1..n+k]
-    let new_t = t.slice(scirs2_core::ndarray::s![1..t.len() - 1]).to_owned();
-
-    if new_t.len() != new_n + new_k + 1 {
-        return Err(InterpolateError::ComputationError(format!(
-            "B-spline derivative knot count mismatch: expected {}, got {}",
-            new_n + new_k + 1,
-            new_t.len()
-        )));
-    }
-
-    BSpline::new(
-        &new_t.view(),
-        &new_c.view(),
-        new_k,
-        spline.extrapolate_mode(),
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -389,5 +294,44 @@ mod tests {
             let v = d1.evaluate(xi).expect("eval");
             assert!((v - 1.0).abs() < 1e-10, "xi={xi}: derivative={v}");
         }
+    }
+
+    #[test]
+    fn bspline_derivative_above_degree_is_the_zero_function() {
+        // quadratic spline: derivative(3) used to return the 2nd derivative
+        let t = array![0.0f64, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let c = array![1.0f64, 2.0, 4.0];
+        let spline = BSpline::new(&t.view(), &c.view(), 2, ExtrapolateMode::Extrapolate)
+            .expect("Construction failed");
+        for order in [3usize, 4, 7] {
+            let d = Differentiable::derivative(&spline, order).expect("Derivative failed");
+            for x in [0.0, 0.25, 1.0, 1.7] {
+                assert_eq!(d.evaluate(x).expect("eval"), 0.0, "order {order} x {x}");
+            }
+        }
+        // SciPy 1.17.0: BSpline(t, c, 2).derivative(1)(0.25) = 2.5
+        let d1 = Differentiable::derivative(&spline, 1).expect("Derivative failed");
+        assert!((d1.evaluate(0.25).expect("eval") - 2.5).abs() < 1e-14);
+    }
+
+    /// Knots 1e-17 apart (below the machine epsilon) are not repeated knots.
+    /// SciPy 1.17.0: `b = BSpline(1e-17 * [0,0,0,.5,1,1,1], [1,3,2,5], 2)`;
+    /// `b.derivative(1)(2.5e-18) = 3e17`, `b.derivative(2)(2.5e-18) = -2e35`,
+    /// `b(2.5e-18) = 2.375`, `b.derivative(1)(1e-17) = 1.2e18`.
+    #[test]
+    fn bspline_derivative_with_tiny_knot_spacing_matches_scipy() {
+        let sc = 1e-17f64;
+        let t = array![0.0f64, 0.0, 0.0, 0.5 * sc, sc, sc, sc];
+        let c = array![1.0f64, 3.0, 2.0, 5.0];
+        let spline = BSpline::new(&t.view(), &c.view(), 2, ExtrapolateMode::Extrapolate)
+            .expect("Construction failed");
+        let x = 0.25 * sc;
+        let d1 = Differentiable::derivative(&spline, 1).expect("Derivative failed");
+        let d2 = Differentiable::derivative(&spline, 2).expect("Derivative failed");
+        let rel = |got: f64, want: f64| ((got - want) / want).abs();
+        assert!(rel(d1.evaluate(x).expect("eval"), 3e17) < 1e-12);
+        assert!(rel(d2.evaluate(x).expect("eval"), -2e35) < 1e-12);
+        assert!(rel(spline.evaluate(x).expect("eval"), 2.375) < 1e-12);
+        assert!(rel(d1.evaluate(sc).expect("eval"), 1.2e18) < 1e-12);
     }
 }

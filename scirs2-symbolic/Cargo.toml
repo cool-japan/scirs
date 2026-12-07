@@ -78,6 +78,14 @@ oxicuda-ptx = { workspace = true, optional = true }
 oxicuda-launch = { workspace = true, optional = true }
 scirs2-symbolic-macros = { workspace = true, optional = true }
 
+# wasm32: `ahash` reaches `getrandom 0.3`, which compiles for
+# wasm32-unknown-unknown only with its `wasm_js` feature on. Features are
+# additive and only a direct dependent can turn one on, so it is named here —
+# the same wiring `scirs2-core` carries. Without it this crate does not build
+# for wasm32 unless `scirs2-core` happens to be in the graph (it is optional).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom_03 = { workspace = true }
+
 [dev-dependencies]
 approx = { workspace = true }
 proptest = { workspace = true }

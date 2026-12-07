@@ -35,7 +35,10 @@ type CURResult<F> = LinalgResult<(Array2<F>, Array2<F>, Array2<F>, Vec<usize>, V
 /// * `k` - Target rank (number of singular values/vectors to compute)
 /// * `oversampling` - Additional random vectors for improved accuracy (default: 10)
 /// * `power_iterations` - Number of power iterations for improved accuracy (default: 0)
-/// * `workers` - Number of worker threads (None = use default)
+/// * `workers` - Number of worker threads. `None`, `Some(0)` and `Some(1)` run on the
+///   calling thread; `Some(n)` with `n > 1` runs the underlying QR/SVD factorisations
+///   on a dedicated pool of `n` threads. The random sketch is drawn from the process
+///   RNG, so repeated calls differ regardless of `workers`.
 ///
 /// # Returns
 ///
@@ -105,11 +108,6 @@ where
         )));
     }
 
-    // Configure OpenMP thread count if workers specified
-    if let Some(num_workers) = workers {
-        std::env::set_var("OMP_NUM_THREADS", num_workers.to_string());
-    }
-
     // Step 1: Generate random matrix Ω (n × l)
     let mut rng = scirs2_core::random::rng();
     let normal = Normal::new(0.0, 1.0)
@@ -161,7 +159,9 @@ where
 ///
 /// * `a` - Input matrix (m × n)
 /// * `k` - Number of singular values/vectors to keep
-/// * `workers` - Number of worker threads (None = use default)
+/// * `workers` - Number of worker threads. `None`, `Some(0)` and `Some(1)` run on the
+///   calling thread; `Some(n)` with `n > 1` runs the underlying factorisation on a
+///   dedicated pool of `n` threads. The result is bit-identical for every value.
 ///
 /// # Returns
 ///
@@ -212,7 +212,10 @@ where
 ///
 /// * `data` - Data matrix (n_samples × n_features)
 /// * `n_components` - Number of principal components to compute
-/// * `workers` - Number of worker threads (None = use default)
+/// * `workers` - Number of worker threads. `None`, `Some(0)` and `Some(1)` run on the
+///   calling thread; `Some(n)` with `n > 1` runs the underlying factorisation on a
+///   dedicated pool of `n` threads. The result is bit-identical for every value (inputs
+///   larger than 1000 x 1000 use the randomized SVD, whose sketch differs per call).
 ///
 /// # Returns
 ///
@@ -295,7 +298,8 @@ where
 /// * `k` - Number of components (rank of factorization)
 /// * `max_iter` - Maximum number of iterations (default: 100)
 /// * `tolerance` - Convergence tolerance (default: 1e-6)
-/// * `workers` - Number of worker threads (None = use default)
+/// * `workers` - Accepted for SciPy API compatibility; this pure-Rust NMF has no
+///   per-call thread-count control, so the value has no effect
 ///
 /// # Returns
 ///
@@ -338,10 +342,9 @@ where
         }
     }
 
-    // Configure OpenMP thread count if workers specified
-    if let Some(num_workers) = workers {
-        std::env::set_var("OMP_NUM_THREADS", num_workers.to_string());
-    }
+    // `workers` is accepted for SciPy API compatibility; NMF here is a
+    // sequential multiplicative-update loop with no per-call thread control.
+    let _ = workers;
 
     // Initialize W and H with random positive values
     let mut rng = scirs2_core::random::rng();
@@ -425,7 +428,10 @@ where
 /// * `a` - Input matrix (m × n)
 /// * `k` - Target rank (number of columns and rows to select)
 /// * `oversampling` - Additional samples for improved accuracy (default: 5)
-/// * `workers` - Number of worker threads (None = use default)
+/// * `workers` - Number of worker threads. `None`, `Some(0)` and `Some(1)` run on the
+///   calling thread; `Some(n)` with `n > 1` runs the underlying QR/SVD factorisations
+///   on a dedicated pool of `n` threads. The random sketch is drawn from the process
+///   RNG, so repeated calls differ regardless of `workers`.
 ///
 /// # Returns
 ///
@@ -489,11 +495,6 @@ where
             k,
             m.min(n)
         )));
-    }
-
-    // Configure OpenMP thread count if workers specified
-    if let Some(num_workers) = workers {
-        std::env::set_var("OMP_NUM_THREADS", num_workers.to_string());
     }
 
     // Step 1: Compute leverage scores for column selection

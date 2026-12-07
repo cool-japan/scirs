@@ -2,25 +2,135 @@
 //!
 //! This module provides barycentric Lagrange interpolation, which is a
 //! stable and efficient method for polynomial interpolation.
+//!
+//! The polynomial is evaluated with the *second* (true) barycentric formula
+//!
+//! ```text
+//! p(x) = sum_j w_j y_j / (x - x_j)  /  sum_j w_j / (x - x_j),     w_j = 1 / prod_{k != j} (x_j - x_k)
+//! ```
+//!
+//! which is stable arbitrarily close to a node; only an *exact* hit `x == x_j` returns
+//! `y_j` directly.  The weights are determined up to a common factor, and are computed
+//! in a scaled form (mantissa and binary exponent kept apart) so that no node spacing
+//! can overflow or underflow them: the result is invariant under scaling the nodes by
+//! powers of two and (up to rounding) under shifting them.
 
 use crate::error::{InterpolateError, InterpolateResult};
 use scirs2_core::ndarray::{Array1, ArrayView1};
 use scirs2_core::numeric::{Float, FromPrimitive};
+use std::cmp::Ordering;
 use std::fmt::Debug;
+
+/// `2^k`, correct also where `k` is half-way into the subnormal / overflow range of `F`
+/// (split in two factors so that neither factor overflows needlessly).
+fn ldexp<F: Float>(v: F, k: i32) -> F {
+    let (_, e, _) = F::max_value().integer_decode();
+    let lim = i32::from(e) + 64;
+    let k = k.clamp(-2 * lim, 2 * lim);
+    let two = F::one() + F::one();
+    let h = k / 2;
+    v * two.powi(h) * two.powi(k - h)
+}
+
+/// `v = mantissa * 2^exponent` with `|mantissa|` in `[0.5, 1)` (`(v, 0)` for 0 / non-finite).
+fn frexp<F: Float>(v: F) -> (F, i32) {
+    if v == F::zero() || !v.is_finite() {
+        return (v, 0);
+    }
+    let (m, e, sign) = v.integer_decode();
+    let bits = 64 - m.leading_zeros() as i32;
+    let mant = match F::from(m) {
+        Some(mf) => ldexp(mf, -bits),
+        None => return (v, 0),
+    };
+    let signed = if sign < 0 { -mant } else { mant };
+    (signed, i32::from(e) + bits)
+}
+
+/// Barycentric weights of a node set (sorted ascending, distinct) in a scaled form.
+#[derive(Debug, Clone)]
+struct WeightSet<F> {
+    /// Weights `w_j / W` in the order of the nodes, where `W > 0` is a power of two chosen
+    /// such that the largest `|w_j / W|` lies in `[1/2, 1)`.
+    w: Vec<F>,
+    /// Binary exponent `e`: node differences are multiplied by `2^e` (so that the node
+    /// range lies in `[2, 4)`) before they enter the barycentric formula.
+    scale_exp: i32,
+}
+
+impl<F: Float> WeightSet<F> {
+    /// Weights `1 / prod_{k != j} (x_j - x_k)` of the sorted, distinct nodes `xs`,
+    /// without overflow or underflow for any spacing.
+    fn new(xs: &[F]) -> Self {
+        let n = xs.len();
+        if n <= 1 {
+            return Self {
+                w: vec![F::one(); n],
+                scale_exp: 0,
+            };
+        }
+        let range = xs[n - 1] - xs[0];
+        let (_, range_exp) = frexp(range);
+        let scale_exp = 2 - range_exp;
+        let half = F::one() / (F::one() + F::one());
+
+        // w_j = 1 / (mant_j * 2^exp_j) with the product accumulated in (mantissa, exponent) form
+        let mut parts: Vec<(F, i64)> = Vec::with_capacity(n);
+        for j in 0..n {
+            let mut mant = F::one();
+            let mut exp: i64 = 0;
+            for k in 0..n {
+                if k == j {
+                    continue;
+                }
+                let (fm, fe) = frexp(ldexp(xs[j] - xs[k], scale_exp));
+                mant = mant * fm;
+                exp += i64::from(fe);
+                if mant.abs() < half {
+                    mant = mant + mant;
+                    exp -= 1;
+                }
+            }
+            let (wm, we) = frexp(F::one() / mant);
+            parts.push((wm, -exp + i64::from(we)));
+        }
+        let emax = parts.iter().map(|&(_, e)| e).max().unwrap_or(0);
+        let w = parts
+            .iter()
+            .map(|&(m, e)| {
+                let k = (e - emax).clamp(-100_000, 0) as i32;
+                ldexp(m, k)
+            })
+            .collect();
+        Self { w, scale_exp }
+    }
+}
 
 /// Barycentric interpolation object
 ///
 /// Implements barycentric Lagrange interpolation, which is a stable and
 /// efficient method for polynomial interpolation.
+///
+/// With `order = n - 1` (`n` nodes) the interpolant is the global polynomial through all
+/// nodes -- the one `scipy.interpolate.BarycentricInterpolator` builds -- and its weights
+/// are computed once, at construction.  With a smaller `order` the interpolant is, at each
+/// query point, the polynomial of degree `order` through the `order + 1` nodes nearest to
+/// that point (a local polynomial; the interpolant is then not continuous across the
+/// points where the set of nearest nodes changes); its weights depend on the point's
+/// neighbourhood and are computed per evaluation in `O(order^2)`.
 #[derive(Debug, Clone)]
 pub struct BarycentricInterpolator<F: Float + FromPrimitive> {
-    /// X coordinates
-    x: Array1<F>,
-    /// Y coordinates
-    y: Array1<F>,
-    /// Barycentric weights
-    weights: Array1<F>,
-    /// Interpolation order (0 = nearest, 1 = linear, etc.)
+    /// Nodes in ascending order
+    xs: Array1<F>,
+    /// Values at the nodes, in the order of `xs`
+    ys: Array1<F>,
+    /// `perm[k]` is the position in the caller's input arrays of the `k`-th smallest node
+    perm: Vec<usize>,
+    /// Weights of the global polynomial through all nodes; present when `order + 1 >= n`
+    global: Option<WeightSet<F>>,
+    /// The normalised global weights in the order of the caller's input (see `weights`)
+    reported_weights: Array1<F>,
+    /// Interpolation order: degree of the polynomial through the `order + 1` nearest nodes
     order: usize,
 }
 
@@ -29,13 +139,20 @@ impl<F: Float + FromPrimitive + Debug> BarycentricInterpolator<F> {
     ///
     /// # Arguments
     ///
-    /// * `x` - The x coordinates
+    /// * `x` - The x coordinates (distinct, finite; need not be sorted)
     /// * `y` - The y coordinates (must have the same length as x)
-    /// * `order` - Interpolation order (1 for linear, higher for polynomial)
+    /// * `order` - Degree of the interpolating polynomial: the polynomial through the
+    ///   `order + 1` nodes nearest to the query point (`order = x.len() - 1` selects all
+    ///   nodes, i.e. global polynomial interpolation)
     ///
     /// # Returns
     ///
     /// A new `BarycentricInterpolator` object
+    ///
+    /// # Errors
+    ///
+    /// Fails if the lengths differ, if there are fewer than `order + 1` nodes, if a node
+    /// is NaN or infinite, or if two nodes coincide (the barycentric weights do not exist).
     ///
     /// # Examples
     ///
@@ -69,44 +186,99 @@ impl<F: Float + FromPrimitive + Debug> BarycentricInterpolator<F> {
             )));
         }
 
-        // Calculate barycentric weights
-        let weights = Self::compute_barycentric_weights(x, order);
+        if x.iter().any(|v| !v.is_finite()) {
+            return Err(InterpolateError::invalid_input(
+                "barycentric nodes must be finite".to_string(),
+            ));
+        }
+
+        let n = x.len();
+        let mut perm: Vec<usize> = (0..n).collect();
+        perm.sort_by(|&a, &b| x[a].partial_cmp(&x[b]).unwrap_or(Ordering::Equal));
+        if perm.windows(2).any(|w| x[w[0]] == x[w[1]]) {
+            return Err(InterpolateError::invalid_input(
+                "barycentric nodes must be distinct: two nodes coincide".to_string(),
+            ));
+        }
+
+        let xs: Array1<F> = perm.iter().map(|&k| x[k]).collect();
+        let ys: Array1<F> = perm.iter().map(|&k| y[k]).collect();
+        let xs_slice = xs.as_slice().unwrap_or(&[]);
+        let all_nodes = WeightSet::new(xs_slice);
+        let mut reported_weights = Array1::zeros(n);
+        for (k, &orig) in perm.iter().enumerate() {
+            reported_weights[orig] = all_nodes.w[k];
+        }
+        let global = if order + 1 >= n {
+            Some(all_nodes)
+        } else {
+            None
+        };
 
         Ok(Self {
-            x: x.to_owned(),
-            y: y.to_owned(),
-            weights,
+            xs,
+            ys,
+            perm,
+            global,
+            reported_weights,
             order,
         })
     }
 
-    /// Compute barycentric weights for the given data points
-    fn compute_barycentric_weights(x: &ArrayView1<F>, order: usize) -> Array1<F> {
-        let n = x.len();
-        let mut weights = Array1::ones(n);
-
-        // For proper barycentric interpolation, we need to use all data points
-        // to compute weights: w_i = 1 / ∏(x_i - x_j) for all j ≠ i
-        for i in 0..n {
-            let mut w = F::one();
-            for j in 0..n {
-                if j != i {
-                    let diff = x[i] - x[j];
-                    if diff.abs() < F::from_f64(1e-14).expect("Operation failed") {
-                        // Handle nearly identical points to avoid division by zero
-                        w = F::from_f64(1e14).expect("Operation failed");
-                        break;
-                    }
-                    w = w / diff;
-                }
-            }
-            weights[i] = w;
+    /// Start of the window of `order + 1` consecutive (sorted) nodes nearest to `xnew`
+    fn window_start(&self, xnew: F) -> usize {
+        let n = self.xs.len();
+        let k = (self.order + 1).min(n);
+        if k >= n {
+            return 0;
         }
+        // first sorted node strictly greater than xnew
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.xs[mid] <= xnew {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        // grow the window [l, r) one nearest node at a time (ties: the smaller node)
+        let (mut l, mut r) = (lo, lo);
+        while r - l < k {
+            if l == 0 {
+                r += 1;
+            } else if r == n {
+                l -= 1;
+            } else if (xnew - self.xs[l - 1]).abs() <= (self.xs[r] - xnew).abs() {
+                l -= 1;
+            } else {
+                r += 1;
+            }
+        }
+        l
+    }
 
-        weights
+    /// Run `f(nodes, values, weights)` on the nodes used for the point `xnew`
+    fn with_window<R>(
+        &self,
+        xnew: F,
+        f: impl FnOnce(&[F], &[F], &WeightSet<F>) -> InterpolateResult<R>,
+    ) -> InterpolateResult<R> {
+        let xs = self.xs.as_slice().unwrap_or(&[]);
+        let ys = self.ys.as_slice().unwrap_or(&[]);
+        if let Some(global) = &self.global {
+            return f(xs, ys, global);
+        }
+        let s = self.window_start(xnew);
+        let e = s + self.order + 1;
+        let local = WeightSet::new(&xs[s..e]);
+        f(&xs[s..e], &ys[s..e], &local)
     }
 
     /// Evaluate the interpolant at a given point
+    ///
+    /// Returns `y_i` exactly when `xnew == x_i`; otherwise the second barycentric formula
+    /// is used, which is accurate arbitrarily close to a node.
     ///
     /// # Arguments
     ///
@@ -116,94 +288,103 @@ impl<F: Float + FromPrimitive + Debug> BarycentricInterpolator<F> {
     ///
     /// The interpolated value at `xnew`
     pub fn evaluate(&self, xnew: F) -> InterpolateResult<F> {
-        // Check if xnew is exactly one of the data points
-        let eps = F::from_f64(1e-14).expect("Operation failed");
-        for i in 0..self.x.len() {
-            if (xnew - self.x[i]).abs() < eps {
-                return Ok(self.y[i]);
+        self.with_window(xnew, |xs, ys, ws| {
+            let mut numerator = F::zero();
+            let mut denominator = F::zero();
+            for j in 0..xs.len() {
+                if xnew == xs[j] {
+                    return Ok(ys[j]);
+                }
+                let term = ws.w[j] / ldexp(xnew - xs[j], ws.scale_exp);
+                if !term.is_finite() {
+                    // x is so close to node j (distance below the representable
+                    // reciprocal) that its term dominates both sums: the quotient is y_j
+                    return Ok(ys[j]);
+                }
+                numerator = numerator + term * ys[j];
+                denominator = denominator + term;
             }
-        }
-
-        // Find the nearest neighbors to use
-        let indices = self.find_nearest_indices(xnew);
-
-        // Compute local barycentric weights for numerical stability
-        let local_weights = self.compute_local_weights(&indices);
-
-        // Use barycentric formula for interpolation
-        let mut numerator = F::zero();
-        let mut denominator = F::zero();
-
-        for (i, &idx) in indices.iter().enumerate() {
-            let diff = xnew - self.x[idx];
-            if diff.abs() < eps {
-                // If we're very close to a data point, return that value
-                return Ok(self.y[idx]);
+            let value = numerator / denominator;
+            if value.is_nan() && !xnew.is_nan() {
+                return Err(InterpolateError::ComputationError(
+                    "barycentric formula produced NaN (non-finite data or overflow)".to_string(),
+                ));
             }
-
-            let weight = local_weights[i] / diff;
-            numerator = numerator + weight * self.y[idx];
-            denominator = denominator + weight;
-        }
-
-        if denominator.abs() < eps {
-            return Err(InterpolateError::ComputationError(
-                "division by zero in barycentric interpolation".to_string(),
-            ));
-        }
-
-        Ok(numerator / denominator)
+            Ok(value)
+        })
     }
 
-    /// Compute local barycentric weights for a subset of points
-    fn compute_local_weights(&self, indices: &[usize]) -> Array1<F> {
-        let n = indices.len();
-        let mut weights = Array1::ones(n);
-
-        for i in 0..n {
-            let mut w = F::one();
-            for j in 0..n {
-                if j != i {
-                    let diff = self.x[indices[i]] - self.x[indices[j]];
-                    if diff.abs() < F::from_f64(1e-14).expect("Operation failed") {
-                        // Handle nearly identical points
-                        w = F::from_f64(1e14).expect("Operation failed");
-                        break;
-                    }
-                    w = w / diff;
+    /// First derivative of the interpolating polynomial at a given point
+    ///
+    /// This is the derivative of the polynomial that [`evaluate`](Self::evaluate) uses at
+    /// the same point (the global polynomial for `order = n - 1`, the local polynomial
+    /// through the nearest `order + 1` nodes otherwise); for `order = n - 1` it equals
+    /// `scipy.interpolate.BarycentricInterpolator.derivative(x, der=1)`.
+    ///
+    /// Away from the nodes `p'(x) = sum_j w_j (p(x) - y_j) / (x - x_j)^2 / sum_j w_j / (x - x_j)`,
+    /// evaluated relative to the nearest node `r` (`p - y_r = sum_{j != r} a_j (y_j - y_r) / sum_j a_j`)
+    /// so that no cancellation between `p(x)` and `y_r` occurs when `x` approaches `x_r`;
+    /// at a node `p'(x_i) = sum_{j != i} (w_j / w_i) (y_j - y_i) / (x_i - x_j)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `xnew` - The point at which to evaluate the derivative
+    pub fn derivative(&self, xnew: F) -> InterpolateResult<F> {
+        self.with_window(xnew, |xs, ys, ws| {
+            let m = xs.len();
+            // scaled offsets s_j = 2^e (xnew - x_j) and the nearest node r
+            let s: Vec<F> = xs
+                .iter()
+                .map(|&xj| ldexp(xnew - xj, ws.scale_exp))
+                .collect();
+            let mut r = 0usize;
+            for j in 1..m {
+                if s[j].abs() < s[r].abs() {
+                    r = j;
                 }
             }
-            weights[i] = w;
-        }
-
-        weights
-    }
-
-    /// Find the nearest `order + 1` indices to the given point
-    fn find_nearest_indices(&self, xnew: F) -> Vec<usize> {
-        let n = self.x.len();
-        let order_plus_one = self.order + 1;
-
-        // If we have fewer points than order + 1, use all points
-        if n <= order_plus_one {
-            return (0..n).collect();
-        }
-
-        // Create a vector of (distance, index) pairs
-        let mut distances: Vec<(F, usize)> = Vec::with_capacity(n);
-        for i in 0..n {
-            let dist = (xnew - self.x[i]).abs();
-            distances.push((dist, i));
-        }
-
-        // Sort by distance and take the nearest order + 1 points
-        distances.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-
-        distances
-            .into_iter()
-            .take(order_plus_one)
-            .map(|(_, idx)| idx)
-            .collect()
+            let mut acc = F::zero();
+            // exactly at the node, or so close that w_r / s_r is not representable: the
+            // derivative is continuous, so the row of the differentiation matrix is the limit
+            let at_node = s[r] == F::zero() || !(ws.w[r] / s[r]).is_finite();
+            let result = if at_node {
+                // exactly at node r: row r of the differentiation matrix
+                for j in 0..m {
+                    if j != r {
+                        // s_r is 0 (or negligible): s_j = 2^e (x_r - x_j)
+                        acc = acc + (ws.w[j] / ws.w[r]) * (ys[j] - ys[r]) / s[j];
+                    }
+                }
+                acc
+            } else {
+                let mut d = F::zero();
+                let mut sum = F::zero();
+                for j in 0..m {
+                    let a = ws.w[j] / s[j];
+                    d = d + a;
+                    if j != r {
+                        sum = sum + a * (ys[j] - ys[r]);
+                    }
+                }
+                // q = p(x) - y_r without cancellation
+                let q = sum / d;
+                let mut num = ws.w[r] / s[r] * q / s[r];
+                for j in 0..m {
+                    if j != r {
+                        let a = ws.w[j] / s[j];
+                        num = num + a * (q - (ys[j] - ys[r])) / s[j];
+                    }
+                }
+                num / d
+            };
+            if !result.is_finite() {
+                return Err(InterpolateError::ComputationError(
+                    "barycentric derivative is not finite".to_string(),
+                ));
+            }
+            // d/dx = 2^e d/ds
+            Ok(ldexp(result, ws.scale_exp))
+        })
     }
 
     /// Evaluate the interpolant at multiple points
@@ -223,14 +404,35 @@ impl<F: Float + FromPrimitive + Debug> BarycentricInterpolator<F> {
         Ok(result)
     }
 
-    /// Get the interpolation order
+    /// First derivative of the interpolant at multiple points (see [`derivative`](Self::derivative))
+    pub fn derivative_array(&self, xnew: &ArrayView1<F>) -> InterpolateResult<Array1<F>> {
+        let mut result = Array1::zeros(xnew.len());
+        for (i, &x) in xnew.iter().enumerate() {
+            result[i] = self.derivative(x)?;
+        }
+        Ok(result)
+    }
+
+    /// Get the interpolation order (degree of the polynomial through the `order + 1`
+    /// nearest nodes)
     pub fn order(&self) -> usize {
         self.order
     }
 
-    /// Get the barycentric weights
+    /// Barycentric weights of the global interpolating polynomial through *all* nodes,
+    /// in the order of the `x` array given to [`new`](Self::new).
+    ///
+    /// The weights `w_i = 1 / prod_{j != i} (x_i - x_j)` are only determined up to a common
+    /// positive factor (the barycentric formula divides it out); they are returned divided
+    /// by the power of two that puts the largest `|w_i|` into `[1/2, 1)`, which keeps them
+    /// representable for any node spacing and unchanged when the nodes are scaled by a
+    /// power of two.  For `order = n - 1` these are exactly the weights `evaluate` uses
+    /// (computed once, at construction).  For a smaller `order` `evaluate` does not use
+    /// them: it uses the weights of the local polynomial through the nearest `order + 1`
+    /// nodes, which depend on the query point; the global weights are then computed at
+    /// construction (`O(n^2)`) only to be reported here.
     pub fn weights(&self) -> &Array1<F> {
-        &self.weights
+        &self.reported_weights
     }
 }
 

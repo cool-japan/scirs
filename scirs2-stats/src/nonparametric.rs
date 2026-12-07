@@ -37,25 +37,9 @@ pub struct NonparametricTestResult<F: Float> {
 // Helper functions (internal)
 // ========================================================================
 
-/// Standard normal CDF (Abramowitz & Stegun approximation)
+/// Standard normal CDF (`scirs2_core::numeric::erf::norm_cdf`, tail-accurate).
 fn normal_cdf_f64(x: f64) -> f64 {
-    if x < -8.0 {
-        return 0.0;
-    }
-    if x > 8.0 {
-        return 1.0;
-    }
-    let abs_x = x.abs();
-    let t = 1.0 / (1.0 + 0.2316419 * abs_x);
-    let d = 0.39894228040143268 * (-0.5 * x * x).exp();
-    let p = t
-        * (0.319381530
-            + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
-    if x >= 0.0 {
-        1.0 - d * p
-    } else {
-        d * p
-    }
+    scirs2_core::numeric::erf::norm_cdf(x)
 }
 
 /// Chi-square survival function using regularized incomplete gamma
@@ -381,7 +365,7 @@ where
         "greater" => {
             // H1: location of x > location of y => W+ is large
             let z = (w_plus - mean_w + cc) / sd_w;
-            1.0 - normal_cdf_f64(z)
+            scirs2_core::numeric::erf::norm_sf(z)
         }
         _ => 1.0,
     };
@@ -514,7 +498,7 @@ where
         "greater" => {
             // H1: F_x(t) < F_y(t), i.e. x tends larger
             let z = (u1 - mean_u - cc) / sd_u;
-            (u1, 1.0 - normal_cdf_f64(z))
+            (u1, scirs2_core::numeric::erf::norm_sf(z))
         }
         _ => (u1.min(u2), 1.0),
     };
@@ -775,13 +759,8 @@ where
 /// // Test if data comes from a standard normal distribution
 /// let data = array![0.0f64, 0.5, 1.0, -0.5, -1.0, 1.5, -1.5, 2.0];
 ///
-/// // Standard normal CDF approximation (rational approximation)
-/// let normal_cdf = |x: f64| -> f64 {
-///     let t = 1.0 / (1.0 + 0.3275911 * x.abs());
-///     let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
-///     let p = 1.0 - poly * (-x * x / 2.0).exp();
-///     if x >= 0.0 { p } else { 1.0 - p }
-/// };
+/// // Standard normal CDF
+/// let normal_cdf = |x: f64| -> f64 { scirs2_core::numeric::erf::norm_cdf(x) };
 ///
 /// let result = ks_1samp(&data.view(), normal_cdf, "two-sided")
 ///     .expect("KS 1-sample test failed");
@@ -1102,13 +1081,14 @@ where
     let mut a2 = 0.0_f64;
     for i in 0..n {
         let phi_i = normal_cdf_f64(z[i]);
-        let phi_ni = normal_cdf_f64(z[n - 1 - i]);
+        // Upper tail 1 - Phi(z_{n-1-i}) taken directly (no cancellation)
+        let sf_ni = scirs2_core::numeric::erf::norm_sf(z[n - 1 - i]);
         // Clamp to avoid log(0)
         let phi_i = phi_i.max(1e-15).min(1.0 - 1e-15);
-        let phi_ni = phi_ni.max(1e-15).min(1.0 - 1e-15);
+        let sf_ni = sf_ni.max(1e-15).min(1.0 - 1e-15);
 
         let coeff = 2.0 * (i as f64 + 1.0) - 1.0;
-        a2 += coeff * (phi_i.ln() + (1.0 - phi_ni).ln());
+        a2 += coeff * (phi_i.ln() + sf_ni.ln());
     }
     a2 = -nf - a2 / nf;
 

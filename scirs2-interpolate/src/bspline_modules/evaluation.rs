@@ -44,33 +44,10 @@ where
     ///
     /// The value of the B-spline at `x`
     pub fn evaluate_fast_recursive(&self, x: T) -> InterpolateResult<T> {
-        // Handle points outside the domain
-        let mut x_eval = x;
-        let t_min = self.t[self.k];
-        let t_max = self.t[self.t.len() - self.k - 1];
-
-        if x < t_min || x > t_max {
-            match self.extrapolate {
-                ExtrapolateMode::Extrapolate => {
-                    // Extrapolate using the first or last polynomial piece
-                }
-                ExtrapolateMode::Periodic => {
-                    let period = t_max - t_min;
-                    let mut x_norm = (x - t_min) / period;
-                    x_norm = x_norm - x_norm.floor();
-                    x_eval = t_min + x_norm * period;
-                }
-                ExtrapolateMode::Nan => return Ok(T::nan()),
-                ExtrapolateMode::Error => {
-                    return Err(InterpolateError::out_of_domain(
-                        x,
-                        t_min,
-                        t_max,
-                        "B-spline evaluation",
-                    ));
-                }
-            }
-        }
+        let x_eval = match self.resolve_argument(x)? {
+            Some(v) => v,
+            None => return Ok(T::nan()),
+        };
 
         // Find the index of the knot interval containing x_eval
         let interval = self.find_span_fast(x_eval);
@@ -79,20 +56,11 @@ where
         self.fast_recursive_eval(interval, x_eval)
     }
 
-    /// Fast span finding using optimized binary search algorithm
-    ///
-    /// Finds the knot span containing x using binary search for O(log n) complexity.
-    /// Maintains exact compatibility with the standard method.
+    /// Knot span containing `x`: a binary search, O(log n), shared with
+    /// [`BSpline::evaluate`] (see `find_interval` in the core module for the exact
+    /// convention at knots, at the right end and outside the base interval).
     fn find_span_fast(&self, x: T) -> usize {
-        // Use the same logic as the standard algorithm in evaluate()
-        let mut span = self.k;
-        for i in self.k..self.t.len() - self.k - 1 {
-            if x < self.t[i + 1] {
-                span = i;
-                break;
-            }
-        }
-        span
+        self.interval_of(x)
     }
 
     /// Core fast recursive evaluation algorithm
@@ -205,25 +173,14 @@ where
     /// A tuple of (starting_index, basis_values) where basis_values contains
     /// the values of basis functions starting from starting_index
     pub fn evaluate_basis_functions(&self, x: T) -> InterpolateResult<(usize, Array1<T>)> {
-        let t_min = self.t[self.k];
-        let t_max = self.t[self.t.len() - self.k - 1];
-
         // Handle extrapolation
-        let x_eval = match self.extrapolate {
-            ExtrapolateMode::Error if x < t_min || x > t_max => {
-                return Err(InterpolateError::out_of_domain(
-                    x,
-                    t_min,
-                    t_max,
-                    "B-spline basis evaluation",
-                ));
-            }
-            ExtrapolateMode::Nan if x < t_min || x > t_max => {
+        let x_eval = match self.resolve_argument(x)? {
+            Some(v) => v,
+            None => {
                 let mut result = Array1::zeros(self.k + 1);
                 result.fill(T::nan());
                 return Ok((0, result));
             }
-            _ => x,
         };
 
         // Find the knot span
@@ -272,7 +229,9 @@ where
 
     /// Evaluate basis function derivatives at a given point
     ///
-    /// Computes the derivatives of all non-zero basis functions up to order n.
+    /// Computes the derivatives of all `k + 1` non-zero basis functions up to order `n`
+    /// (Piegl & Tiller, *The NURBS Book*, algorithm A2.3).  Orders above the degree are
+    /// identically zero.
     ///
     /// # Arguments
     ///
@@ -281,45 +240,111 @@ where
     ///
     /// # Returns
     ///
-    /// A tuple of (starting_index, derivatives) where `derivatives[i][j]` is the
-    /// j-th derivative of the (starting_index + i)-th basis function
+    /// A tuple of `(starting_index, derivatives)` where `derivatives[order][i]` is the
+    /// `order`-th derivative of basis function `starting_index + i` (`i = 0..=k`, one entry
+    /// for `order = 0..=min(n, k)`)
     pub fn evaluate_basis_derivatives(
         &self,
         x: T,
         n: usize,
     ) -> InterpolateResult<(usize, Vec<Array1<T>>)> {
-        let max_order = std::cmp::min(n, self.k);
-        let span = self.find_span_fast(x);
-        let starting_index = span.saturating_sub(self.k);
-
-        // Initialize arrays for basis function values and derivatives
-        let mut derivatives = vec![Array1::zeros(self.k + 1); max_order + 1];
-
-        // Compute basis function values (0th derivative)
-        let (_, basis_values) = self.evaluate_basis_functions(x)?;
-        derivatives[0] = basis_values;
-
-        // Compute derivatives using recurrence relations
-        for order in 1..=max_order {
-            for i in 0..=self.k - order {
-                let left_knot = self.t[starting_index + i];
-                let right_knot = self.t[starting_index + i + self.k + 1 - order];
-
-                if right_knot != left_knot {
-                    let factor =
-                        T::from_f64((self.k + 1 - order) as f64).expect("Operation failed");
-                    let divisor = right_knot - left_knot;
-
-                    let mut new_value = derivatives[order][i];
-                    if i > 0 {
-                        new_value += factor * derivatives[order - 1][i - 1] / divisor;
-                    }
-                    if i < self.k - order {
-                        new_value -= factor * derivatives[order - 1][i] / divisor;
-                    }
-                    derivatives[order][i] = new_value;
-                }
+        let k = self.k;
+        let max_order = std::cmp::min(n, k);
+        let x_eval = match self.resolve_argument(x)? {
+            Some(v) => v,
+            None => {
+                let nan = Array1::from_elem(k + 1, T::nan());
+                return Ok((0, vec![nan; max_order + 1]));
             }
+        };
+        let span = self.find_span_fast(x_eval);
+        let starting_index = span - k;
+
+        // ndu: upper triangle holds the basis function values of all degrees, lower triangle
+        // the knot differences.
+        let mut ndu = vec![vec![T::zero(); k + 1]; k + 1];
+        let mut left = vec![T::zero(); k + 1];
+        let mut right = vec![T::zero(); k + 1];
+        ndu[0][0] = T::one();
+        for j in 1..=k {
+            left[j] = x_eval - self.t[span + 1 - j];
+            right[j] = self.t[span + j] - x_eval;
+            let mut saved = T::zero();
+            for r in 0..j {
+                ndu[j][r] = right[r + 1] + left[j - r];
+                let temp = if ndu[j][r] == T::zero() {
+                    T::zero()
+                } else {
+                    ndu[r][j - 1] / ndu[j][r]
+                };
+                ndu[r][j] = saved + right[r + 1] * temp;
+                saved = left[j - r] * temp;
+            }
+            ndu[j][j] = saved;
+        }
+
+        let mut derivatives = vec![Array1::<T>::zeros(k + 1); max_order + 1];
+        for j in 0..=k {
+            derivatives[0][j] = ndu[j][k];
+        }
+
+        // Derivatives of order 1..=max_order (two alternating work rows)
+        let mut a = vec![vec![T::zero(); k + 1]; 2];
+        for r in 0..=k {
+            let mut s1 = 0usize;
+            let mut s2 = 1usize;
+            a[0][0] = T::one();
+            for order in 1..=max_order {
+                let mut d = T::zero();
+                let rk = r as isize - order as isize;
+                let pk = k as isize - order as isize;
+                if r >= order {
+                    let denom = ndu[(pk + 1) as usize][rk as usize];
+                    a[s2][0] = if denom == T::zero() {
+                        T::zero()
+                    } else {
+                        a[s1][0] / denom
+                    };
+                    d = a[s2][0] * ndu[rk as usize][pk as usize];
+                }
+                let j1 = if rk >= -1 { 1 } else { (-rk) as usize };
+                let j2 = if (r as isize - 1) <= pk {
+                    order - 1
+                } else {
+                    k - r
+                };
+                for j in j1..=j2 {
+                    let denom = ndu[(pk + 1) as usize][(rk + j as isize) as usize];
+                    a[s2][j] = if denom == T::zero() {
+                        T::zero()
+                    } else {
+                        (a[s1][j] - a[s1][j - 1]) / denom
+                    };
+                    d += a[s2][j] * ndu[(rk + j as isize) as usize][pk as usize];
+                }
+                if (r as isize) <= pk {
+                    let denom = ndu[(pk + 1) as usize][r];
+                    a[s2][order] = if denom == T::zero() {
+                        T::zero()
+                    } else {
+                        -a[s1][order - 1] / denom
+                    };
+                    d += a[s2][order] * ndu[r][pk as usize];
+                }
+                derivatives[order][r] = d;
+                std::mem::swap(&mut s1, &mut s2);
+            }
+        }
+        // multiply by the factorial factors k! / (k - order)!
+        let mut factor = T::from_usize(k)
+            .ok_or_else(|| InterpolateError::ComputationError("degree conversion".to_string()))?;
+        for order in 1..=max_order {
+            for r in 0..=k {
+                derivatives[order][r] *= factor;
+            }
+            factor *= T::from_usize(k - order).ok_or_else(|| {
+                InterpolateError::ComputationError("degree conversion".to_string())
+            })?;
         }
 
         Ok((starting_index, derivatives))
@@ -347,21 +372,27 @@ where
 
         if sorted {
             // Optimized path for sorted input - can reuse span information
-            let mut last_span = self.k;
+            let mut last_span: Option<usize> = None;
 
             for (i, &x) in xs.iter().enumerate() {
-                // Try to reuse the last span first (likely case for sorted input)
-                let span = if last_span < self.t.len() - self.k - 1
-                    && x >= self.t[last_span]
-                    && x < self.t[last_span + 1]
-                {
-                    last_span
-                } else {
-                    self.find_span_fast(x)
+                let x_eval = match self.resolve_argument(x)? {
+                    Some(v) => v,
+                    None => {
+                        result[i] = T::nan();
+                        continue;
+                    }
+                };
+                // Try to reuse the last span first (likely case for sorted input); the
+                // cached span is valid only if x lies strictly inside it, the right end and
+                // everything outside the base interval go through the shared search.
+                let n = self.t.len() - self.k - 1;
+                let span = match last_span {
+                    Some(s) if s < n && x_eval >= self.t[s] && x_eval < self.t[s + 1] => s,
+                    _ => self.find_span_fast(x_eval),
                 };
 
-                result[i] = self.fast_recursive_eval(span, x)?;
-                last_span = span;
+                result[i] = self.fast_recursive_eval(span, x_eval)?;
+                last_span = Some(span);
             }
         } else {
             // Standard path for unsorted input

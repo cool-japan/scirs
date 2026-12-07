@@ -52,11 +52,8 @@ pub fn value_at_risk(data: &[f64], confidence: f64) -> StatsResult<f64> {
             "value_at_risk requires at least 2 observations".into(),
         ));
     }
-    if confidence <= 0.0 || confidence >= 1.0 {
-        return Err(StatsError::InvalidArgument(format!(
-            "confidence must be in (0, 1), got {confidence}"
-        )));
-    }
+    // Rejects NaN as well (`x <= 0 || x >= 1` let it through).
+    crate::level_validation::check_open_unit("confidence", confidence)?;
 
     let mut sorted = data.to_vec();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -104,11 +101,8 @@ pub fn conditional_var(data: &[f64], confidence: f64) -> StatsResult<f64> {
             "conditional_var requires at least 2 observations".into(),
         ));
     }
-    if confidence <= 0.0 || confidence >= 1.0 {
-        return Err(StatsError::InvalidArgument(format!(
-            "confidence must be in (0, 1), got {confidence}"
-        )));
-    }
+    // Rejects NaN as well (`x <= 0 || x >= 1` let it through).
+    crate::level_validation::check_open_unit("confidence", confidence)?;
 
     let var_p = value_at_risk(data, confidence)?;
 
@@ -347,11 +341,8 @@ pub fn return_level_ci(data: &[f64], return_period: f64, alpha: f64) -> StatsRes
             "return_period must be > 1, got {return_period}"
         )));
     }
-    if alpha <= 0.0 || alpha >= 1.0 {
-        return Err(StatsError::InvalidArgument(format!(
-            "alpha must be in (0, 1), got {alpha}"
-        )));
-    }
+    // Rejects NaN as well (`x <= 0 || x >= 1` let it through).
+    crate::level_validation::check_open_unit("alpha", alpha)?;
     if data.len() < 3 {
         return Err(StatsError::InsufficientData(
             "return_level_ci requires at least 3 observations".into(),
@@ -368,7 +359,7 @@ pub fn return_level_ci(data: &[f64], return_period: f64, alpha: f64) -> StatsRes
     let se = delta_method_se_gev(&gev, return_period, n)?;
 
     // z_{α/2}
-    let z = normal_quantile(1.0 - alpha / 2.0);
+    let z = scirs2_core::numeric::erf::norm_isf(alpha / 2.0);
 
     Ok((rl - z * se, rl + z * se))
 }
@@ -408,36 +399,6 @@ fn delta_method_se_gev(
         + grad_xi * grad_xi * var_xi;
 
     Ok(var_rl.sqrt().max(0.0))
-}
-
-/// Inverse normal CDF (quantile function) via rational approximation.
-fn normal_quantile(p: f64) -> f64 {
-    if p <= 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if p >= 1.0 {
-        return f64::INFINITY;
-    }
-    // Beasley-Springer-Moro rational approximation
-    if (p - 0.5).abs() < 0.42 {
-        let q = p - 0.5;
-        let r = q * q;
-        q * ((2.515_517 + 0.802_853 * r + 0.010_328 * r * r)
-            / (1.0 + 1.432_788 * r + 0.189_269 * r * r + 0.001_308 * r * r * r))
-    } else {
-        let pp = if p < 0.5 { p } else { 1.0 - p };
-        let t = (-2.0 * pp.ln()).sqrt();
-        let r = t;
-        let r2 = r * r;
-        let c = 2.515_517 + 0.802_853 * r + 0.010_328 * r2;
-        let d = 1.0 + 1.432_788 * r + 0.189_269 * r2 + 0.001_308 * r2 * r;
-        let val = t - c / d;
-        if p < 0.5 {
-            -val
-        } else {
-            val
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

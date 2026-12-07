@@ -58,9 +58,9 @@ where
             window_size
         )));
     }
-    if conf_level <= 0.0 || conf_level >= 1.0 {
+    if !crate::utils::normal_quantile::in_open_unit(conf_level) {
         return Err(TimeSeriesError::InvalidInput(
-            "Confidence _level must be between 0 and 1 (exclusive)".to_string(),
+            crate::utils::normal_quantile::open_unit_message("conf_level", conf_level),
         ));
     }
     let mut sum = F::zero();
@@ -84,15 +84,8 @@ where
     let mse = sq_errors.iter().fold(F::zero(), |acc, &x| acc + x)
         / F::from_usize(sq_errors.len()).expect("Example/test failed");
     let std_err = mse.sqrt();
-    let z_score = match conf_level {
-        c if c >= 0.99 => const_f64::<F>(2.576),
-        c if c >= 0.98 => const_f64::<F>(2.326),
-        c if c >= 0.95 => const_f64::<F>(1.96),
-        c if c >= 0.90 => const_f64::<F>(1.645),
-        c if c >= 0.85 => const_f64::<F>(1.44),
-        c if c >= 0.80 => const_f64::<F>(1.282),
-        _ => const_f64::<F>(1.0),
-    };
+    let z_score =
+        crate::utils::normal_quantile::z_critical_checked_as::<F>("conf_level", conf_level)?;
     for i in 0..horizon {
         forecast[i] = avg;
         let adjustment = F::one()
@@ -152,9 +145,9 @@ where
             "Smoothing parameter (alpha) must be between 0 and 1 (exclusive)".to_string(),
         ));
     }
-    if conf_level <= 0.0 || conf_level >= 1.0 {
+    if !crate::utils::normal_quantile::in_open_unit(conf_level) {
         return Err(TimeSeriesError::InvalidInput(
-            "Confidence _level must be between 0 and 1 (exclusive)".to_string(),
+            crate::utils::normal_quantile::open_unit_message("conf_level", conf_level),
         ));
     }
     let mut _level = Array1::zeros(ts.len() + 1);
@@ -171,15 +164,8 @@ where
     let mse = sq_errors.iter().fold(F::zero(), |acc, &x| acc + x)
         / F::from_usize(sq_errors.len()).expect("Example/test failed");
     let std_err = mse.sqrt();
-    let z_score = match conf_level {
-        c if c >= 0.99 => const_f64::<F>(2.576),
-        c if c >= 0.98 => const_f64::<F>(2.326),
-        c if c >= 0.95 => const_f64::<F>(1.96),
-        c if c >= 0.90 => const_f64::<F>(1.645),
-        c if c >= 0.85 => const_f64::<F>(1.44),
-        c if c >= 0.80 => const_f64::<F>(1.282),
-        _ => const_f64::<F>(1.0),
-    };
+    let z_score =
+        crate::utils::normal_quantile::z_critical_checked_as::<F>("conf_level", conf_level)?;
     let mut forecast = Array1::zeros(horizon);
     let mut lower_ci = Array1::zeros(horizon);
     let mut upper_ci = Array1::zeros(horizon);
@@ -260,9 +246,9 @@ where
             ));
         }
     }
-    if conf_level <= 0.0 || conf_level >= 1.0 {
+    if !crate::utils::normal_quantile::in_open_unit(conf_level) {
         return Err(TimeSeriesError::InvalidInput(
-            "Confidence _level must be between 0 and 1 (exclusive)".to_string(),
+            crate::utils::normal_quantile::open_unit_message("conf_level", conf_level),
         ));
     }
     if let Some(period) = params.seasonal_period {
@@ -378,15 +364,8 @@ where
         })
         .expect("Example/test failed");
     let std_err = mse.sqrt();
-    let z_score = match conf_level {
-        c if c >= 0.99 => const_f64::<F>(2.576),
-        c if c >= 0.98 => const_f64::<F>(2.326),
-        c if c >= 0.95 => const_f64::<F>(1.96),
-        c if c >= 0.90 => const_f64::<F>(1.645),
-        c if c >= 0.85 => const_f64::<F>(1.44),
-        c if c >= 0.80 => const_f64::<F>(1.282),
-        _ => const_f64::<F>(1.0),
-    };
+    let z_score =
+        crate::utils::normal_quantile::z_critical_checked_as::<F>("conf_level", conf_level)?;
     let mut forecast = Array1::zeros(horizon);
     let mut lower_ci = Array1::zeros(horizon);
     let mut upper_ci = Array1::zeros(horizon);

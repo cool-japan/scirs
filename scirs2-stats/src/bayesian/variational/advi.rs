@@ -823,7 +823,7 @@ impl AdviResult {
         check_probability(confidence, "confidence")?;
 
         let alpha = (1.0 - confidence) / 2.0;
-        let z_critical = super::normal_ppf(1.0 - alpha)?;
+        let z_critical = super::normal_isf(alpha)?;
 
         let stds = self.variational.stds();
         let mut intervals = Array2::zeros((self.dim, 2));
@@ -891,7 +891,7 @@ impl AdviFullRankResult {
         check_probability(confidence, "confidence")?;
 
         let alpha = (1.0 - confidence) / 2.0;
-        let z_critical = super::normal_ppf(1.0 - alpha)?;
+        let z_critical = super::normal_isf(alpha)?;
 
         let cov = self.variational.covariance();
         let mut intervals = Array2::zeros((self.dim, 2));

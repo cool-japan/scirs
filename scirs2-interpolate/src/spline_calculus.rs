@@ -8,14 +8,46 @@
 //! - **`spline_antiderivative`**: Return a new piecewise polynomial representing the
 //!   antiderivative (indefinite integral) of the spline.
 //! - **`spline_roots`**: Find all real roots (zero-crossings) of a cubic spline by
-//!   solving the cubic on each segment analytically.
+//!   solving the polynomial on each piece.
 //!
 //! All functions use `Result` types and avoid `unwrap()`.
+//!
+//! # Scale independence
+//!
+//! A [`PiecewisePolynomial`] is evaluated, differentiated, integrated and searched for roots in
+//! the *scaled* variable `u = (x - x_i) / h_i` of each piece (`h_i` the piece width): the
+//! scaled coefficients `a_ij = c_ij h_i^j` carry the units of `y` only, no power of `h_i` is
+//! ever formed, and the `k`-th derivative divides by `h_i` one factor at a time.  Spans from
+//! 1e-150 to 1e150 therefore work whenever the result itself is representable (a result that
+//! over- or underflows is reported as an error or as an honest zero).  The absolute power-basis
+//! coefficients [`PiecewisePolynomial::coeffs`] are kept for inspection only and may under- or
+//! overflow for such spans.
+
+pub(crate) mod roots;
 
 use crate::error::{InterpolateError, InterpolateResult};
 use crate::spline::CubicSpline;
-use crate::traits::InterpolationFloat;
-use scirs2_core::ndarray::{Array1, Array2};
+use crate::traits::{ExtremaType, InterpolationFloat, Interpolator, SplineInterpolator};
+use roots::real_roots_in;
+use scirs2_core::ndarray::{Array1, Array2, ArrayView2};
+
+fn convert<F: InterpolationFloat>(value: usize) -> InterpolateResult<F> {
+    F::from_usize(value).ok_or_else(|| {
+        InterpolateError::ComputationError("Failed to convert an integer to float".to_string())
+    })
+}
+
+/// A finite input must not produce a non-finite result: that would mean the true value is
+/// outside the floating-point range.
+fn representable<F: InterpolationFloat>(value: F, what: &str) -> InterpolateResult<F> {
+    if value.is_finite() || value.is_nan() {
+        Ok(value)
+    } else {
+        Err(InterpolateError::ComputationError(format!(
+            "{what} is not representable in the floating-point type (overflow)"
+        )))
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Piecewise polynomial representation returned by derivative / antiderivative
@@ -31,14 +63,21 @@ use scirs2_core::ndarray::{Array1, Array2};
 ///        + ... + coeffs[[i, k-1]] * (x - breakpoints[i])^(k-1)
 /// ```
 ///
-/// where `k` is the number of coefficient columns (degree + 1).
+/// where `k` is the number of coefficient columns (degree + 1).  (This is the ascending order
+/// per row, the transpose of the `c[k, m]` layout of `scipy.interpolate.PPoly`, which lists the
+/// highest power first.)  Outside `[breakpoints[0], breakpoints[n]]` the evaluation methods
+/// return an error (SciPy's `PPoly` extrapolates).
 #[derive(Debug, Clone)]
 pub struct PiecewisePolynomial<F: InterpolationFloat> {
     /// Breakpoints (sorted, length = n_segments + 1)
     breakpoints: Array1<F>,
     /// Coefficients matrix: shape (n_segments, degree+1).
     /// Row `i`, column `j` holds the coefficient for `(x - breakpoints[i])^j`.
+    /// May under- or overflow when the pieces are extremely long or short; every computation
+    /// uses `scaled` instead.
     coeffs: Array2<F>,
+    /// Scaled coefficients `a_ij = c_ij h_i^j` of `p_i = sum_j a_ij u^j`, `u = (x - x_i) / h_i`.
+    scaled: Array2<F>,
 }
 
 impl<F: InterpolationFloat> PiecewisePolynomial<F> {
@@ -51,7 +90,7 @@ impl<F: InterpolationFloat> PiecewisePolynomial<F> {
     ///
     /// # Errors
     ///
-    /// Returns an error if dimensions are inconsistent.
+    /// Returns an error if dimensions are inconsistent or the breakpoints are not sorted.
     pub fn new(breakpoints: Array1<F>, coeffs: Array2<F>) -> InterpolateResult<Self> {
         if breakpoints.len() < 2 {
             return Err(InterpolateError::invalid_input(
@@ -66,23 +105,98 @@ impl<F: InterpolationFloat> PiecewisePolynomial<F> {
                 object: "PiecewisePolynomial coefficients".to_string(),
             });
         }
+        if coeffs.ncols() == 0 {
+            return Err(InterpolateError::invalid_input(
+                "PiecewisePolynomial requires at least one coefficient per piece".to_string(),
+            ));
+        }
+        if breakpoints.windows(2).into_iter().any(|w| !(w[0] <= w[1])) {
+            return Err(InterpolateError::invalid_input(
+                "PiecewisePolynomial breakpoints must be sorted in ascending order".to_string(),
+            ));
+        }
+        let mut scaled = Array2::<F>::zeros(coeffs.raw_dim());
+        for seg in 0..n_seg {
+            let h = breakpoints[seg + 1] - breakpoints[seg];
+            for j in 0..coeffs.ncols() {
+                // one factor at a time: c * h^j could overflow while c * h * h ... does not
+                let mut value = coeffs[[seg, j]];
+                for _ in 0..j {
+                    value *= h;
+                }
+                scaled[[seg, j]] = value;
+            }
+        }
         Ok(Self {
             breakpoints,
             coeffs,
+            scaled,
         })
     }
 
-    /// Evaluate the piecewise polynomial at a single point.
+    /// Build from the scaled coefficients `a_ij` of `p_i = sum_j a_ij u^j`,
+    /// `u = (x - x_i) / h_i`; the power-basis coefficients are derived from them.
+    fn from_scaled(breakpoints: Array1<F>, scaled: Array2<F>) -> Self {
+        let mut coeffs = Array2::<F>::zeros(scaled.raw_dim());
+        for seg in 0..scaled.nrows() {
+            let h = breakpoints[seg + 1] - breakpoints[seg];
+            for j in 0..scaled.ncols() {
+                let mut value = scaled[[seg, j]];
+                if h > F::zero() {
+                    for _ in 0..j {
+                        value /= h;
+                    }
+                }
+                coeffs[[seg, j]] = value;
+            }
+        }
+        Self {
+            breakpoints,
+            coeffs,
+            scaled,
+        }
+    }
+
+    /// Width of piece `seg`.
+    fn width(&self, seg: usize) -> F {
+        self.breakpoints[seg + 1] - self.breakpoints[seg]
+    }
+
+    /// Scaled coordinate of `x` in piece `seg`.
+    fn local(&self, seg: usize, x: F) -> F {
+        let h = self.width(seg);
+        if h > F::zero() {
+            (x - self.breakpoints[seg]) / h
+        } else {
+            F::zero()
+        }
+    }
+
+    /// The scaled coefficients of piece `seg`.
+    fn scaled_row(&self, seg: usize) -> Vec<F> {
+        (0..self.scaled.ncols())
+            .map(|j| self.scaled[[seg, j]])
+            .collect()
+    }
+
+    /// Evaluate the piece `seg` (scaled coefficients, Horner) at the scaled coordinate `u`.
+    fn horner_at(&self, seg: usize, u: F) -> F {
+        let mut value = F::zero();
+        for j in (0..self.scaled.ncols()).rev() {
+            value = value * u + self.scaled[[seg, j]];
+        }
+        value
+    }
+
+    /// Evaluate the polynomial at a single point.
     pub fn evaluate(&self, x: F) -> InterpolateResult<F> {
         let seg = self.find_segment(x)?;
-        let dx = x - self.breakpoints[seg];
-        let ncols = self.coeffs.ncols();
-        // Horner-like evaluation from highest power down
-        let mut val = self.coeffs[[seg, ncols - 1]];
-        for j in (0..ncols - 1).rev() {
-            val = val * dx + self.coeffs[[seg, j]];
+        let value = self.horner_at(seg, self.local(seg, x));
+        if x.is_finite() {
+            representable(value, "piecewise polynomial value")
+        } else {
+            Ok(value)
         }
-        Ok(val)
     }
 
     /// Evaluate at multiple points.
@@ -95,7 +209,10 @@ impl<F: InterpolationFloat> PiecewisePolynomial<F> {
         &self.breakpoints
     }
 
-    /// Return the coefficient matrix.
+    /// Return the (absolute) power-basis coefficient matrix, one row per piece.
+    ///
+    /// For breakpoint spacings far from 1 (around 1e±100) an entry may over- or underflow;
+    /// the polynomial itself is still evaluated correctly.
     pub fn coeffs(&self) -> &Array2<F> {
         &self.coeffs
     }
@@ -146,6 +263,343 @@ impl<F: InterpolationFloat> PiecewisePolynomial<F> {
         }
         Ok(lo)
     }
+
+    /// Evaluate the `order`-th derivative at a single point (`order = 0` is the value).
+    ///
+    /// At an interior breakpoint the piece to the right of the breakpoint is used.
+    pub fn derivative_n(&self, x: F, order: usize) -> InterpolateResult<F> {
+        let seg = self.find_segment(x)?;
+        let ncols = self.scaled.ncols();
+        if order >= ncols {
+            return Ok(F::zero());
+        }
+        let u = self.local(seg, x);
+        // Horner on the differentiated scaled coefficients: d^k/du^k u^j = j!/(j-k)! u^(j-k)
+        let mut val = F::zero();
+        for j in (order..ncols).rev() {
+            let mut factor = F::one();
+            for f in (j - order + 1)..=j {
+                factor *= convert::<F>(f)?;
+            }
+            val = val * u + factor * self.scaled[[seg, j]];
+        }
+        // d^k/dx^k = h^-k d^k/du^k, one division at a time
+        let h = self.width(seg);
+        for _ in 0..order {
+            val /= h;
+        }
+        if x.is_finite() {
+            representable(val, "piecewise polynomial derivative")
+        } else {
+            Ok(val)
+        }
+    }
+
+    /// Definite integral over `[a, b]` (reversed limits give the negated integral).
+    ///
+    /// # Errors
+    ///
+    /// Returns `OutOfBounds` if either limit lies outside the breakpoint range.
+    pub fn integrate(&self, a: F, b: F) -> InterpolateResult<F> {
+        if a == b {
+            return Ok(F::zero());
+        }
+        if a > b {
+            return Ok(-self.integrate(b, a)?);
+        }
+        let seg_a = self.find_segment(a)?;
+        let seg_b = self.find_segment(b)?;
+        let mut total = F::zero();
+        for seg in seg_a..=seg_b {
+            let lo = if seg == seg_a {
+                self.local(seg, a)
+            } else {
+                F::zero()
+            };
+            let hi = if seg == seg_b {
+                self.local(seg, b)
+            } else {
+                F::one()
+            };
+            total += self.segment_primitive(seg, hi)? - self.segment_primitive(seg, lo)?;
+        }
+        representable(total, "piecewise polynomial integral")
+    }
+
+    /// `d^order/du^order` of the piece polynomials as new scaled coefficients (no division by
+    /// the width): column `j` is `a_{j+order} (j+order)!/j!`.  `None` if `order` exceeds the
+    /// degree (the zero polynomial).
+    fn u_derivative(&self, order: usize) -> InterpolateResult<Option<Array2<F>>> {
+        let ncols = self.scaled.ncols();
+        if order >= ncols {
+            return Ok(None);
+        }
+        let new_cols = ncols - order;
+        let mut out = Array2::<F>::zeros((self.n_segments(), new_cols));
+        for seg in 0..self.n_segments() {
+            for j in 0..new_cols {
+                let mut factor = F::one();
+                for f in (j + 1)..=(j + order) {
+                    factor *= convert::<F>(f)?;
+                }
+                out[[seg, j]] = self.scaled[[seg, j + order]] * factor;
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// The `order`-th derivative as a new piecewise polynomial of degree `degree - order`
+    /// (the zero polynomial, one column, once `order` exceeds the degree).
+    ///
+    /// The derivative of a piece of width `h` divides the scaled coefficients by `h` once per
+    /// order; a coefficient that overflows is an error.
+    pub fn differentiate(&self, order: usize) -> InterpolateResult<PiecewisePolynomial<F>> {
+        if order == 0 {
+            return Ok(self.clone());
+        }
+        let Some(mut scaled) = self.u_derivative(order)? else {
+            return Ok(Self::from_scaled(
+                self.breakpoints.clone(),
+                Array2::zeros((self.n_segments(), 1)),
+            ));
+        };
+        for seg in 0..self.n_segments() {
+            let h = self.width(seg);
+            for j in 0..scaled.ncols() {
+                let mut value = scaled[[seg, j]];
+                if h > F::zero() {
+                    for _ in 0..order {
+                        value /= h;
+                    }
+                } else {
+                    value = F::zero();
+                }
+                scaled[[seg, j]] = representable(value, "derivative coefficient")?;
+            }
+        }
+        Ok(Self::from_scaled(self.breakpoints.clone(), scaled))
+    }
+
+    /// All real zeros of the `order`-th derivative in `[lo, hi]`, sorted, with zeros closer
+    /// than `max(tolerance, 8 eps |x|)` merged.  Pieces on which the derivative vanishes
+    /// identically contribute no (isolated) zero.
+    fn zeros_of_order(
+        &self,
+        lo: F,
+        hi: F,
+        tolerance: F,
+        order: usize,
+    ) -> InterpolateResult<Vec<F>> {
+        let Some(poly) = self.u_derivative(order)? else {
+            return Ok(Vec::new());
+        };
+        let mut zeros: Vec<(F, F)> = Vec::new();
+        for seg in 0..self.n_segments() {
+            let left = self.breakpoints[seg];
+            let right = self.breakpoints[seg + 1];
+            let h = right - left;
+            let s_lo = left.max(lo);
+            let s_hi = right.min(hi);
+            if !(h > F::zero()) || s_lo > s_hi {
+                continue;
+            }
+            let row: Vec<F> = (0..poly.ncols()).map(|j| poly[[seg, j]]).collect();
+            let u_lo = ((s_lo - left) / h).max(F::zero());
+            let u_hi = ((s_hi - left) / h).min(F::one());
+            for u in real_roots_in(&row, u_lo, u_hi) {
+                let x = (left + u * h).max(s_lo).min(s_hi);
+                zeros.push((x, h));
+            }
+        }
+        zeros.sort_by(|p, q| p.0.partial_cmp(&q.0).unwrap_or(std::cmp::Ordering::Equal));
+        // Two roots closer than 4096 eps (about 1e-12) of the width of their pieces are one
+        // root seen from both sides of a breakpoint (or indistinguishable in floating point).
+        let merge = convert::<F>(4096)? * F::epsilon();
+        let mut merged: Vec<(F, F)> = Vec::with_capacity(zeros.len());
+        for (z, h) in zeros {
+            if let Some(&(last, last_h)) = merged.last() {
+                let tol = tolerance.max(merge * h.max(last_h));
+                if (z - last).abs() <= tol {
+                    continue;
+                }
+            }
+            merged.push((z, h));
+        }
+        Ok(merged.into_iter().map(|(z, _)| z).collect())
+    }
+
+    /// Primitive of the piece `seg`, zero at its left breakpoint, at the scaled coordinate
+    /// `u`: `h * u * sum_j a_j u^j / (j + 1)`.
+    fn segment_primitive(&self, seg: usize, u: F) -> InterpolateResult<F> {
+        let ncols = self.scaled.ncols();
+        let mut val = F::zero();
+        for j in (0..ncols).rev() {
+            val = val * u + self.scaled[[seg, j]] / convert::<F>(j + 1)?;
+        }
+        Ok(val * u * self.width(seg))
+    }
+
+    /// Antiderivative as a new piecewise polynomial of one degree higher, equal to
+    /// zero at the first breakpoint and continuous across all breakpoints.
+    pub fn antiderivative(&self) -> InterpolateResult<PiecewisePolynomial<F>> {
+        let n_seg = self.n_segments();
+        let ncols = self.scaled.ncols();
+        let mut scaled = Array2::<F>::zeros((n_seg, ncols + 1));
+        let mut accumulated = F::zero();
+        for seg in 0..n_seg {
+            let h = self.width(seg);
+            scaled[[seg, 0]] = accumulated;
+            for j in 0..ncols {
+                scaled[[seg, j + 1]] = self.scaled[[seg, j]] / convert::<F>(j + 1)? * h;
+            }
+            accumulated += self.segment_primitive(seg, F::one())?;
+            representable(accumulated, "antiderivative")?;
+        }
+        Ok(Self::from_scaled(self.breakpoints.clone(), scaled))
+    }
+
+    /// The polynomial with `y` subtracted (`p - y`).
+    fn shifted(&self, y: F) -> PiecewisePolynomial<F> {
+        let mut scaled = self.scaled.clone();
+        let mut coeffs = self.coeffs.clone();
+        for seg in 0..self.n_segments() {
+            scaled[[seg, 0]] -= y;
+            coeffs[[seg, 0]] -= y;
+        }
+        PiecewisePolynomial {
+            breakpoints: self.breakpoints.clone(),
+            coeffs,
+            scaled,
+        }
+    }
+
+    /// Real roots of `p - y` inside the breakpoint range, sorted (the exact roots of every
+    /// piece, merged where a root sits on a breakpoint).  A piece on which `p - y` vanishes
+    /// identically contributes no isolated root.
+    fn solve_inside(&self, y: F, tolerance: F) -> InterpolateResult<Vec<F>> {
+        let n = self.breakpoints.len();
+        self.shifted(y)
+            .zeros_of_order(self.breakpoints[0], self.breakpoints[n - 1], tolerance, 0)
+    }
+}
+
+impl<F: InterpolationFloat> Interpolator<F> for PiecewisePolynomial<F> {
+    fn evaluate(&self, querypoints: &ArrayView2<F>) -> InterpolateResult<Vec<F>> {
+        if querypoints.ncols() != 1 {
+            return Err(InterpolateError::invalid_input(
+                "PiecewisePolynomial only supports 1D interpolation",
+            ));
+        }
+        querypoints
+            .outer_iter()
+            .map(|row| PiecewisePolynomial::evaluate(self, row[0]))
+            .collect()
+    }
+
+    fn dimension(&self) -> usize {
+        1
+    }
+
+    fn len(&self) -> usize {
+        self.breakpoints.len()
+    }
+}
+
+impl<F: InterpolationFloat> SplineInterpolator<F> for PiecewisePolynomial<F> {
+    fn derivative(&self, querypoints: &ArrayView2<F>, order: usize) -> InterpolateResult<Vec<F>> {
+        if querypoints.ncols() != 1 {
+            return Err(InterpolateError::invalid_input(
+                "PiecewisePolynomial only supports 1D interpolation",
+            ));
+        }
+        querypoints
+            .outer_iter()
+            .map(|row| self.derivative_n(row[0], order))
+            .collect()
+    }
+
+    fn integrate(&self, bounds: &[(F, F)]) -> InterpolateResult<Vec<F>> {
+        bounds
+            .iter()
+            .map(|&(a, b)| PiecewisePolynomial::integrate(self, a, b))
+            .collect()
+    }
+
+    fn antiderivative(&self) -> InterpolateResult<Box<dyn SplineInterpolator<F>>> {
+        Ok(Box::new(PiecewisePolynomial::antiderivative(self)?))
+    }
+
+    fn find_roots(&self, bounds: &[(F, F)], tolerance: F) -> InterpolateResult<Vec<F>> {
+        let lo_dom = self.breakpoints[0];
+        let hi_dom = self.breakpoints[self.breakpoints.len() - 1];
+        let mut roots = Vec::new();
+        for &(a, b) in bounds {
+            let lo = a.max(lo_dom);
+            let hi = b.min(hi_dom);
+            if lo >= hi {
+                continue;
+            }
+            roots.extend(self.zeros_of_order(lo, hi, tolerance, 0)?);
+        }
+        roots.sort_by(|p, q| p.partial_cmp(q).unwrap_or(std::cmp::Ordering::Equal));
+        roots.dedup_by(|p, q| (*p - *q).abs() < tolerance);
+        Ok(roots)
+    }
+
+    fn find_extrema(
+        &self,
+        bounds: &[(F, F)],
+        tolerance: F,
+    ) -> InterpolateResult<Vec<(F, F, ExtremaType)>> {
+        let lo_dom = self.breakpoints[0];
+        let hi_dom = self.breakpoints[self.breakpoints.len() - 1];
+        let mut extrema = Vec::new();
+        for &(a, b) in bounds {
+            let lo = a.max(lo_dom);
+            let hi = b.min(hi_dom);
+            if lo >= hi {
+                continue;
+            }
+            let critical = self.zeros_of_order(lo, hi, tolerance, 1)?;
+            for xc in critical {
+                let value = PiecewisePolynomial::evaluate(self, xc)?;
+                let d2 = self.derivative_n(xc, 2)?;
+                let kind = if d2 > F::zero() {
+                    ExtremaType::Minimum
+                } else if d2 < F::zero() {
+                    ExtremaType::Maximum
+                } else {
+                    ExtremaType::InflectionPoint
+                };
+                extrema.push((xc, value, kind));
+            }
+        }
+        extrema.sort_by(|p, q| p.0.partial_cmp(&q.0).unwrap_or(std::cmp::Ordering::Equal));
+        extrema.dedup_by(|p, q| (p.0 - q.0).abs() < tolerance);
+        Ok(extrema)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CubicSpline -> PiecewisePolynomial (scaled Hermite form)
+// ---------------------------------------------------------------------------
+
+/// The spline as a [`PiecewisePolynomial`] with the scaled coefficients of its Hermite form
+/// `[y_i, h s_i, q2, q3]` (see `spline_modules::algorithms::HermitePiece`), exact for any knot
+/// spacing.
+fn cubic_spline_to_pp<F: InterpolationFloat + ToString>(
+    spline: &CubicSpline<F>,
+) -> PiecewisePolynomial<F> {
+    let n_seg = spline.x().len() - 1;
+    let mut scaled = Array2::<F>::zeros((n_seg, 4));
+    for seg in 0..n_seg {
+        let piece = spline.hermite_piece(seg);
+        scaled[[seg, 0]] = piece.y0;
+        scaled[[seg, 1]] = piece.hs0;
+        scaled[[seg, 2]] = piece.q2;
+        scaled[[seg, 3]] = piece.q3;
+    }
+    PiecewisePolynomial::from_scaled(spline.x().clone(), scaled)
 }
 
 // ---------------------------------------------------------------------------
@@ -154,13 +608,10 @@ impl<F: InterpolationFloat> PiecewisePolynomial<F> {
 
 /// Compute the n-th derivative of a cubic spline, returning a `PiecewisePolynomial`.
 ///
-/// The input spline stores coefficients `[a, b, c, d]` per segment such that
-///
-/// ```text
-/// s(x) = a + b*(x-x_i) + c*(x-x_i)^2 + d*(x-x_i)^3
-/// ```
-///
-/// The first derivative is `b + 2c*(x-x_i) + 3d*(x-x_i)^2`, etc.
+/// On each segment the spline is `a + b*(x-x_i) + c*(x-x_i)^2 + d*(x-x_i)^3`
+/// (see [`CubicSpline::coeffs`]); the first derivative is `b + 2c*(x-x_i) + 3d*(x-x_i)^2`,
+/// etc.  The computation runs on the scaled Hermite form of the pieces, so it is correct for
+/// any knot spacing for which the result is representable.
 ///
 /// For `order >= 4`, the result is the zero polynomial on each segment.
 ///
@@ -176,65 +627,7 @@ pub fn spline_derivative<F: InterpolationFloat + ToString>(
     spline: &CubicSpline<F>,
     order: usize,
 ) -> InterpolateResult<PiecewisePolynomial<F>> {
-    if order == 0 {
-        // Return the spline itself as a PiecewisePolynomial
-        return Ok(cubic_spline_to_pp(spline));
-    }
-
-    let n_seg = spline.coeffs().nrows();
-    let breakpoints = spline.x().clone();
-
-    if order >= 4 {
-        // Derivative of order >= 4 of a cubic is identically zero
-        let coeffs = Array2::zeros((n_seg, 1));
-        return Ok(PiecewisePolynomial {
-            breakpoints,
-            coeffs,
-        });
-    }
-
-    // Start from the original coefficients [a, b, c, d] and differentiate `order` times.
-    // After k differentiations the column count is 4 - k.
-    // Derivative rule: if p(t) = sum_{j=0}^{deg} c_j t^j
-    //   then p'(t) = sum_{j=0}^{deg-1} (j+1) c_{j+1} t^j
-    let mut current_ncols: usize = 4;
-    // Build a working copy of coefficients; column j holds coeff of (x - x_i)^j
-    let mut work = Array2::<F>::zeros((n_seg, current_ncols));
-    for i in 0..n_seg {
-        for j in 0..4 {
-            work[[i, j]] = spline.coeffs()[[i, j]];
-        }
-    }
-
-    for _d in 0..order {
-        if current_ncols <= 1 {
-            // Already constant; derivative is zero
-            let coeffs = Array2::zeros((n_seg, 1));
-            return Ok(PiecewisePolynomial {
-                breakpoints,
-                coeffs,
-            });
-        }
-        let new_ncols = current_ncols - 1;
-        let mut new_work = Array2::<F>::zeros((n_seg, new_ncols));
-        for i in 0..n_seg {
-            for j in 0..new_ncols {
-                let factor = F::from_usize(j + 1).ok_or_else(|| {
-                    InterpolateError::ComputationError(
-                        "Failed to convert derivative factor to float".to_string(),
-                    )
-                })?;
-                new_work[[i, j]] = work[[i, j + 1]] * factor;
-            }
-        }
-        work = new_work;
-        current_ncols = new_ncols;
-    }
-
-    Ok(PiecewisePolynomial {
-        breakpoints,
-        coeffs: work,
-    })
+    cubic_spline_to_pp(spline).differentiate(order)
 }
 
 // ---------------------------------------------------------------------------
@@ -272,7 +665,8 @@ pub fn spline_integral<F: InterpolationFloat + ToString>(
 /// returned as a `PiecewisePolynomial` of degree 4 (quartic).
 ///
 /// The integration constant is chosen so that the antiderivative evaluates
-/// to zero at the left-most breakpoint.
+/// to zero at the left-most breakpoint (and it is continuous, like SciPy's
+/// `CubicSpline.antiderivative()`).
 ///
 /// For each segment with coefficients `[a, b, c, d]` the antiderivative is:
 ///
@@ -292,49 +686,7 @@ pub fn spline_integral<F: InterpolationFloat + ToString>(
 pub fn spline_antiderivative<F: InterpolationFloat + ToString>(
     spline: &CubicSpline<F>,
 ) -> InterpolateResult<PiecewisePolynomial<F>> {
-    let n_seg = spline.coeffs().nrows();
-    let breakpoints = spline.x().clone();
-
-    // New polynomial degree = 4, so 5 coefficients per segment
-    let mut coeffs = Array2::<F>::zeros((n_seg, 5));
-
-    let two = F::from_f64(2.0)
-        .ok_or_else(|| InterpolateError::ComputationError("Failed to convert 2.0".to_string()))?;
-    let three = F::from_f64(3.0)
-        .ok_or_else(|| InterpolateError::ComputationError("Failed to convert 3.0".to_string()))?;
-    let four = F::from_f64(4.0)
-        .ok_or_else(|| InterpolateError::ComputationError("Failed to convert 4.0".to_string()))?;
-
-    let mut accumulated = F::zero(); // C_0 = 0
-
-    for i in 0..n_seg {
-        let a = spline.coeffs()[[i, 0]];
-        let b = spline.coeffs()[[i, 1]];
-        let c = spline.coeffs()[[i, 2]];
-        let d = spline.coeffs()[[i, 3]];
-
-        // Constant term = accumulated integral up to this breakpoint
-        coeffs[[i, 0]] = accumulated;
-        // x^1 coefficient
-        coeffs[[i, 1]] = a;
-        // x^2 coefficient
-        coeffs[[i, 2]] = b / two;
-        // x^3 coefficient
-        coeffs[[i, 3]] = c / three;
-        // x^4 coefficient
-        coeffs[[i, 4]] = d / four;
-
-        // Accumulate the integral over this segment for the next segment's constant
-        let h = breakpoints[i + 1] - breakpoints[i];
-        let seg_integral =
-            a * h + b * h * h / two + c * h * h * h / three + d * h * h * h * h / four;
-        accumulated = accumulated + seg_integral;
-    }
-
-    Ok(PiecewisePolynomial {
-        breakpoints,
-        coeffs,
-    })
+    cubic_spline_to_pp(spline).antiderivative()
 }
 
 // ---------------------------------------------------------------------------
@@ -343,10 +695,11 @@ pub fn spline_antiderivative<F: InterpolationFloat + ToString>(
 
 /// Find all real roots (zero-crossings) of a cubic spline within its domain.
 ///
-/// On each segment the spline is a cubic polynomial
-/// `a + b*t + c*t^2 + d*t^3 = 0` where `t = x - x_i`.
-/// The routine analytically solves the cubic (or simpler cases) and
-/// collects roots that lie within `[0, h_i]` (mapped back to `[x_i, x_{i+1}]`).
+/// On each segment the spline is a cubic polynomial in the scaled variable
+/// `u = (x - x_i) / h_i`; its real roots in `[0, 1]` are found exactly (critical points of the
+/// cubic, then bisection of each monotone stretch), independently of the units of `x` and `y`.
+/// A root that sits on a data point is reported once.  A segment on which the spline is
+/// identically zero has no isolated root and contributes none.
 ///
 /// # Arguments
 ///
@@ -358,331 +711,18 @@ pub fn spline_antiderivative<F: InterpolationFloat + ToString>(
 pub fn spline_roots<F: InterpolationFloat + ToString>(
     spline: &CubicSpline<F>,
 ) -> InterpolateResult<Vec<F>> {
-    let n_seg = spline.coeffs().nrows();
-    let mut roots = Vec::new();
-    let tol = F::from_f64(1e-12).ok_or_else(|| {
-        InterpolateError::ComputationError("Failed to convert tolerance".to_string())
-    })?;
-
-    for i in 0..n_seg {
-        let a = spline.coeffs()[[i, 0]];
-        let b = spline.coeffs()[[i, 1]];
-        let c = spline.coeffs()[[i, 2]];
-        let d = spline.coeffs()[[i, 3]];
-        let h = spline.x()[i + 1] - spline.x()[i];
-
-        let seg_roots = solve_cubic_on_interval(a, b, c, d, F::zero(), h, tol)?;
-        for t in seg_roots {
-            let x_root = spline.x()[i] + t;
-            // Avoid duplicate roots at segment boundaries
-            if roots.is_empty() || (x_root - *roots.last().unwrap_or(&F::zero())).abs() > tol {
-                roots.push(x_root);
-            }
-        }
-    }
-
-    roots.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    Ok(roots)
+    spline_solve(spline, F::zero())
 }
 
 /// Find roots of `y_target` instead of zero.
 ///
-/// Returns x values where `spline(x) = y_target`.
+/// Returns x values where `spline(x) = y_target`, see [`spline_roots`].
 pub fn spline_solve<F: InterpolationFloat + ToString>(
     spline: &CubicSpline<F>,
     y_target: F,
 ) -> InterpolateResult<Vec<F>> {
-    let n_seg = spline.coeffs().nrows();
-    let mut roots = Vec::new();
-    let tol = F::from_f64(1e-12).ok_or_else(|| {
-        InterpolateError::ComputationError("Failed to convert tolerance".to_string())
-    })?;
-
-    for i in 0..n_seg {
-        // Shift by y_target: solve a - y_target + b*t + c*t^2 + d*t^3 = 0
-        let a = spline.coeffs()[[i, 0]] - y_target;
-        let b = spline.coeffs()[[i, 1]];
-        let c = spline.coeffs()[[i, 2]];
-        let d = spline.coeffs()[[i, 3]];
-        let h = spline.x()[i + 1] - spline.x()[i];
-
-        let seg_roots = solve_cubic_on_interval(a, b, c, d, F::zero(), h, tol)?;
-        for t in seg_roots {
-            let x_root = spline.x()[i] + t;
-            if roots.is_empty() || (x_root - *roots.last().unwrap_or(&F::zero())).abs() > tol {
-                roots.push(x_root);
-            }
-        }
-    }
-
-    roots.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    Ok(roots)
-}
-
-// ---------------------------------------------------------------------------
-// Helper: convert CubicSpline to PiecewisePolynomial
-// ---------------------------------------------------------------------------
-
-fn cubic_spline_to_pp<F: InterpolationFloat>(spline: &CubicSpline<F>) -> PiecewisePolynomial<F> {
-    let n_seg = spline.coeffs().nrows();
-    let mut coeffs = Array2::<F>::zeros((n_seg, 4));
-    for i in 0..n_seg {
-        for j in 0..4 {
-            coeffs[[i, j]] = spline.coeffs()[[i, j]];
-        }
-    }
-    PiecewisePolynomial {
-        breakpoints: spline.x().clone(),
-        coeffs,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Cubic solver helpers
-// ---------------------------------------------------------------------------
-
-/// Solve `a + b*t + c*t^2 + d*t^3 = 0` for real roots in `[lo, hi]`.
-fn solve_cubic_on_interval<F: InterpolationFloat>(
-    a: F,
-    b: F,
-    c: F,
-    d: F,
-    lo: F,
-    hi: F,
-    tol: F,
-) -> InterpolateResult<Vec<F>> {
-    let zero = F::zero();
-    // Classify the polynomial degree
-    if d.abs() < tol && c.abs() < tol && b.abs() < tol {
-        // Constant or zero: root only if |a| < tol (everywhere zero)
-        // We do not return infinitely many roots; return empty.
-        return Ok(Vec::new());
-    }
-
-    if d.abs() < tol && c.abs() < tol {
-        // Linear: b*t + a = 0 => t = -a / b
-        if b.abs() < tol {
-            return Ok(Vec::new());
-        }
-        let t = -a / b;
-        return Ok(filter_roots_in_interval(&[t], lo, hi, tol));
-    }
-
-    if d.abs() < tol {
-        // Quadratic: c*t^2 + b*t + a = 0
-        let disc = b * b
-            - F::from_f64(4.0).ok_or_else(|| {
-                InterpolateError::ComputationError("float conversion".to_string())
-            })? * c
-                * a;
-        if disc < zero {
-            return Ok(Vec::new());
-        }
-        let sqrt_disc = disc.sqrt();
-        let two_c = c + c;
-        if two_c.abs() < tol {
-            return Ok(Vec::new());
-        }
-        let t1 = (-b + sqrt_disc) / two_c;
-        let t2 = (-b - sqrt_disc) / two_c;
-        return Ok(filter_roots_in_interval(&[t1, t2], lo, hi, tol));
-    }
-
-    // Full cubic: d*t^3 + c*t^2 + b*t + a = 0
-    // Normalize: t^3 + p*t^2 + q*t + r = 0 where p=c/d, q=b/d, r=a/d
-    let p = c / d;
-    let q = b / d;
-    let r = a / d;
-
-    let roots = solve_depressed_cubic(p, q, r, tol)?;
-    Ok(filter_roots_in_interval(&roots, lo, hi, tol))
-}
-
-/// Solve the monic cubic `t^3 + p*t^2 + q*t + r = 0` using Cardano's method.
-/// Returns all real roots.
-fn solve_depressed_cubic<F: InterpolationFloat>(
-    p: F,
-    q: F,
-    r: F,
-    tol: F,
-) -> InterpolateResult<Vec<F>> {
-    let three = F::from_f64(3.0)
-        .ok_or_else(|| InterpolateError::ComputationError("float conversion".to_string()))?;
-    let two = F::from_f64(2.0)
-        .ok_or_else(|| InterpolateError::ComputationError("float conversion".to_string()))?;
-    let nine = F::from_f64(9.0)
-        .ok_or_else(|| InterpolateError::ComputationError("float conversion".to_string()))?;
-    let twenty_seven = F::from_f64(27.0)
-        .ok_or_else(|| InterpolateError::ComputationError("float conversion".to_string()))?;
-    let fifty_four = F::from_f64(54.0)
-        .ok_or_else(|| InterpolateError::ComputationError("float conversion".to_string()))?;
-
-    // Substitute t = u - p/3 to get depressed cubic u^3 + au + b = 0
-    let a_dep = q - p * p / three;
-    let b_dep = (two * p * p * p - nine * p * q + twenty_seven * r) / twenty_seven;
-
-    let discriminant = -(F::from_f64(4.0)
-        .ok_or_else(|| InterpolateError::ComputationError("float conversion".to_string()))?
-        * a_dep
-        * a_dep
-        * a_dep
-        + twenty_seven * b_dep * b_dep);
-
-    let shift = p / three;
-
-    if discriminant.abs() < tol {
-        // Multiple roots
-        if a_dep.abs() < tol {
-            // Triple root at u = 0
-            return Ok(vec![-shift]);
-        }
-        let u1 = F::from_f64(3.0)
-            .ok_or_else(|| InterpolateError::ComputationError("float conversion".to_string()))?
-            * b_dep
-            / (two * a_dep);
-        let u2 = -u1 / two;
-        let mut roots = vec![u1 - shift, u2 - shift];
-        roots.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        roots.dedup_by(|a, b| (*a - *b).abs() < tol);
-        return Ok(roots);
-    }
-
-    if discriminant > F::zero() {
-        // Three distinct real roots -- use trigonometric method
-        if a_dep >= F::zero() {
-            // Shouldn't happen for three real roots (a_dep must be < 0),
-            // but handle gracefully
-            return solve_cubic_numerically(p, q, r, tol);
-        }
-        let m = (-a_dep / three).sqrt();
-        let theta_arg = -b_dep / (two * m * m * m);
-        // Clamp to [-1, 1] to avoid NaN from acos
-        let theta_arg_clamped = if theta_arg > F::one() {
-            F::one()
-        } else if theta_arg < -F::one() {
-            -F::one()
-        } else {
-            theta_arg
-        };
-        let theta = theta_arg_clamped.acos() / three;
-        let pi = F::from_f64(std::f64::consts::PI)
-            .ok_or_else(|| InterpolateError::ComputationError("pi conversion".to_string()))?;
-
-        let u0 = two * m * theta.cos();
-        let u1 = two * m * (theta - two * pi / three).cos();
-        let u2 = two * m * (theta + two * pi / three).cos();
-
-        let mut roots = vec![u0 - shift, u1 - shift, u2 - shift];
-        roots.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        Ok(roots)
-    } else {
-        // One real root -- use Cardano
-        let half_b = b_dep / two;
-        let q_card = -a_dep / three;
-        let det = half_b * half_b - q_card * q_card * q_card;
-        if det < F::zero() {
-            // Fallback to numeric
-            return solve_cubic_numerically(p, q, r, tol);
-        }
-        let sqrt_det = det.sqrt();
-        let s_val = -half_b + sqrt_det;
-        let t_val = -half_b - sqrt_det;
-        let s_cbrt = cbrt(s_val);
-        let t_cbrt = cbrt(t_val);
-        let u0 = s_cbrt + t_cbrt;
-        Ok(vec![u0 - shift])
-    }
-}
-
-/// Cube root that handles negative numbers.
-fn cbrt<F: InterpolationFloat>(x: F) -> F {
-    if x >= F::zero() {
-        x.powf(F::from_f64(1.0 / 3.0).unwrap_or(F::zero()))
-    } else {
-        -(-x).powf(F::from_f64(1.0 / 3.0).unwrap_or(F::zero()))
-    }
-}
-
-/// Numerical fallback for difficult cubic cases using Newton's method.
-fn solve_cubic_numerically<F: InterpolationFloat>(
-    p: F,
-    q: F,
-    r: F,
-    tol: F,
-) -> InterpolateResult<Vec<F>> {
-    // Evaluate f(t) = t^3 + p*t^2 + q*t + r and f'(t) = 3t^2 + 2pt + q
-    let f = |t: F| -> F { t * t * t + p * t * t + q * t + r };
-    let f_prime = |t: F| -> F {
-        let three = F::from_f64(3.0).unwrap_or(F::zero());
-        let two = F::from_f64(2.0).unwrap_or(F::zero());
-        three * t * t + two * p * t + q
-    };
-
-    let mut roots = Vec::new();
-    // Try several starting points
-    let starts = [
-        F::zero(),
-        F::one(),
-        -F::one(),
-        F::from_f64(10.0).unwrap_or(F::zero()),
-        F::from_f64(-10.0).unwrap_or(F::zero()),
-        -p / F::from_f64(3.0).unwrap_or(F::one()),
-    ];
-
-    for &start in &starts {
-        let mut t = start;
-        for _ in 0..100 {
-            let ft = f(t);
-            let fpt = f_prime(t);
-            if fpt.abs() < tol {
-                break;
-            }
-            let dt = ft / fpt;
-            t = t - dt;
-            if dt.abs() < tol {
-                break;
-            }
-        }
-        if f(t).abs() < F::from_f64(1e-8).unwrap_or(tol) {
-            // Check if this root is already found
-            let already = roots.iter().any(|&existing: &F| (existing - t).abs() < tol);
-            if !already {
-                roots.push(t);
-            }
-        }
-    }
-
-    roots.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    Ok(roots)
-}
-
-/// Filter roots to those within `[lo - tol, hi + tol]` and clamp to `[lo, hi]`.
-fn filter_roots_in_interval<F: InterpolationFloat>(
-    candidates: &[F],
-    lo: F,
-    hi: F,
-    tol: F,
-) -> Vec<F> {
-    let mut result = Vec::new();
-    for &t in candidates {
-        if t >= lo - tol && t <= hi + tol {
-            let clamped = if t < lo {
-                lo
-            } else if t > hi {
-                hi
-            } else {
-                t
-            };
-            // Avoid duplicates
-            let dup = result
-                .iter()
-                .any(|&existing: &F| (existing - clamped).abs() < tol);
-            if !dup {
-                result.push(clamped);
-            }
-        }
-    }
-    result
+    // no absolute merge tolerance: the roots are merged relative to the piece widths
+    cubic_spline_to_pp(spline).solve_inside(y_target, F::zero())
 }
 
 // ---------------------------------------------------------------------------

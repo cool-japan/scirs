@@ -201,4 +201,60 @@ mod integration_tests {
         let lsq_solution = solve_least_squares(&a_rect.view(), &b_rect.view());
         assert!(lsq_solution.is_ok());
     }
+
+    /// Constants below come from SciPy 1.17.0:
+    /// `b = BSpline([0,0,0,1,1,1], [1,2,4], 2)`; `b.derivative(1)(0.25)`, `b.integrate(0, 1)`,
+    /// `b.integrate(0.2, 0.7)`, `b(1.0)`, `b(1.5)`, `b(-0.5)` (extrapolate=True).
+    #[test]
+    fn test_derivative_integral_and_right_end_match_scipy() {
+        let t = array![0.0f64, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let c = array![1.0f64, 2.0, 4.0];
+        let b = BSpline::new(&t.view(), &c.view(), 2, ExtrapolateMode::Extrapolate)
+            .expect("construction failed");
+        assert!((b.derivative(0.25, 1).expect("derivative") - 2.5).abs() < 1e-14);
+        assert!((b.integrate(0.0, 1.0).expect("integrate") - 2.3333333333333335).abs() < 1e-14);
+        assert!((b.integrate(0.2, 0.7).expect("integrate") - 1.0616666666666663).abs() < 1e-14);
+        assert!((b.evaluate(1.0).expect("evaluate") - 4.0).abs() < 1e-14);
+        assert!((b.evaluate(1.5).expect("evaluate") - 6.25).abs() < 1e-14);
+        assert!((b.evaluate(-0.5).expect("evaluate") - 0.25).abs() < 1e-14);
+        // antiderivative: degree 3 on the extended knot vector, n + 1 coefficients, A(t[0]) = 0
+        let anti = b.antiderivative(1).expect("antiderivative");
+        assert_eq!(anti.degree(), 3);
+        assert_eq!(anti.coefficients().len(), 4);
+        assert_eq!(anti.knot_vector().len(), 8);
+        assert_eq!(anti.evaluate(0.0).expect("evaluate"), 0.0);
+    }
+
+    /// `make_interp_spline([0, .1, .5, 1], [0, 1, 2, 3], 1)(0.3)` is 1.5 in SciPy 1.17.0
+    /// (the knots of a linear interpolant are the data points).
+    #[test]
+    fn test_linear_interpolation_uses_data_points_as_knots() {
+        let x = array![0.0f64, 0.1, 0.5, 1.0];
+        let y = array![0.0f64, 1.0, 2.0, 3.0];
+        let s = make_interp_bspline(&x.view(), &y.view(), 1, ExtrapolateMode::Extrapolate)
+            .expect("interpolation failed");
+        assert!((s.evaluate(0.3).expect("evaluate") - 1.5).abs() < 1e-14);
+        assert_eq!(s.evaluate(1.0).expect("evaluate"), 3.0);
+    }
+
+    #[test]
+    fn test_interpolation_errors_instead_of_fallbacks() {
+        let x = array![0.0f64, 1.0, 2.0];
+        let y = array![0.0f64, 1.0, f64::NAN];
+        assert!(
+            make_interp_bspline(&x.view(), &y.view(), 2, ExtrapolateMode::Extrapolate).is_err()
+        );
+        // too few points for the degree: an error, not a silently lower degree
+        let y_ok = array![0.0f64, 1.0, 2.0];
+        assert!(
+            make_interp_bspline(&x.view(), &y_ok.view(), 3, ExtrapolateMode::Extrapolate).is_err()
+        );
+    }
+
+    #[test]
+    fn test_generate_knots_rejects_too_few_points() {
+        let x = array![0.0f64, 1.0];
+        assert!(generate_knots(&x.view(), 3, "clamped").is_err());
+        assert!(generate_knots(&x.view(), 0, "average").is_err());
+    }
 }

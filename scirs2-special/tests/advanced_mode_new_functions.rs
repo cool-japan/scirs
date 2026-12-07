@@ -64,13 +64,30 @@ fn test_spence_function() {
     let spence_1 = spence(1.0).expect("Operation failed");
     assert!(spence_1.abs() < 1e-10, "spence(1) should be 0");
 
-    // spence(-1) = -π²/12
-    let spence_neg1 = spence(-1.0).expect("Operation failed");
+    // spence(2) = Li₂(-1) = -π²/12
+    let spence_2 = spence(2.0).expect("Operation failed");
     let neg_pi_sq_12 = -std::f64::consts::PI.powi(2) / 12.0;
     assert!(
-        (spence_neg1 - neg_pi_sq_12).abs() < 1e-10,
-        "spence(-1) should be -π²/12"
+        (spence_2 - neg_pi_sq_12).abs() < 4e-16,
+        "spence(2) should be -π²/12"
     );
+
+    // spence(x) = Li₂(1 - x) against mpmath, including x > 2 (1 - x < -1)
+    for &(x, want) in &[
+        (0.5, 0.582_240_526_465_012_5),
+        (1.5, -0.448_414_206_923_646_2),
+        (3.0, -1.436_746_366_883_680_8),
+        (10.0, -3.950_663_778_244_157_6),
+    ] {
+        let got = spence(x).expect("spence");
+        assert!(
+            (got - want).abs() <= 1e-15 * want.abs(),
+            "spence({x}) = {got}, want {want}"
+        );
+    }
+
+    // spence(-1) = Li₂(2) is complex: an explicit error (SciPy: NaN)
+    assert!(spence(-1.0).is_err());
 }
 
 #[test]

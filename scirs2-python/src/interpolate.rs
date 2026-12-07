@@ -11,7 +11,7 @@ use scirs2_numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 
 use scirs2_interpolate::interp1d::{ExtrapolateMode, Interp1d, InterpolationMethod};
 use scirs2_interpolate::interp2d::{Interp2d, Interp2dKind};
-use scirs2_interpolate::spline::CubicSpline;
+use scirs2_interpolate::spline::{cubic_spline_scipy, CubicSpline};
 use scirs2_interpolate::{RBFInterpolator, RBFKernel};
 
 /// 1D interpolation class
@@ -94,7 +94,11 @@ impl PyCubicSpline {
     /// Parameters:
     /// - x: x coordinates (must be sorted, strictly increasing)
     /// - y: y coordinates
-    /// - bc_type: boundary condition type ('natural', 'not-a-knot', 'clamped', 'periodic')
+    /// - bc_type: boundary condition type, with the meaning each name has in
+    ///   `scipy.interpolate.CubicSpline`: 'natural' (zero second derivative at
+    ///   both ends), 'not-a-knot', 'clamped' (zero first derivative at both
+    ///   ends) or 'periodic' (needs `y[0] == y[-1]`). The default is 'natural';
+    ///   SciPy's default is 'not-a-knot'.
     #[new]
     #[pyo3(signature = (x, y, bc_type="natural"))]
     fn new(x: PyReadonlyArray1<f64>, y: PyReadonlyArray1<f64>, bc_type: &str) -> PyResult<Self> {
@@ -103,16 +107,16 @@ impl PyCubicSpline {
         let x_arr = Array1_17::from_vec(x_vec);
         let y_arr = Array1_17::from_vec(y_vec);
 
-        let spline = match bc_type.to_lowercase().as_str() {
-            "natural" | "not-a-knot" | "periodic" => CubicSpline::new(&x_arr.view(), &y_arr.view())
-                .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e}")))?,
-            _ => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "Unsupported boundary condition: {}",
-                    bc_type
-                )));
-            }
-        };
+        // One constructor per boundary condition: an unknown name is an error
+        // there, and no name is silently built as a natural spline.
+        let spline = cubic_spline_scipy(
+            &x_arr.view(),
+            &y_arr.view(),
+            bc_type.to_lowercase().as_str(),
+            None,
+            false,
+        )
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e}")))?;
 
         Ok(PyCubicSpline { spline })
     }

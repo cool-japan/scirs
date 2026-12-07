@@ -117,6 +117,101 @@ where
     }
 }
 
+/// Solve the banded system `A x = b` by LU factorisation with partial (row) pivoting.
+///
+/// `A` is square of order `n = bands.nrows()` with `kl` sub-diagonals and `ku`
+/// super-diagonals.  `bands` has `2 kl + ku + 1` columns; entry `(i, j - i + kl)` holds
+/// `A[i][j]` for `max(0, i - kl) <= j <= min(n - 1, i + ku)`, the remaining `kl` columns
+/// are workspace for the fill-in that the row interchanges create (the layout of LAPACK's
+/// `gbsv`, stored by rows).  The cost is `O(n (kl + ku) kl)`.
+///
+/// An exactly zero pivot (a singular matrix) or a non-finite solution is an error.
+pub(crate) fn solve_banded_partial_pivoting<T>(
+    kl: usize,
+    ku: usize,
+    mut bands: Array2<T>,
+    mut rhs: Array1<T>,
+) -> InterpolateResult<Array1<T>>
+where
+    T: Float + Debug,
+{
+    let n = bands.nrows();
+    let width = 2 * kl + ku + 1;
+    if bands.ncols() != width || rhs.len() != n {
+        return Err(InterpolateError::invalid_input(
+            "banded system: storage and right-hand side do not match the matrix order".to_string(),
+        ));
+    }
+    // column j of row i lives at index j + kl - i
+    for k in 0..n {
+        let last_row = (k + kl).min(n - 1);
+        let last_col = (k + kl + ku).min(n - 1);
+
+        // pivot search in column k
+        let mut pivot_row = k;
+        let mut pivot_abs = bands[[k, kl]].abs();
+        for i in (k + 1)..=last_row {
+            let candidate = bands[[i, k + kl - i]].abs();
+            if candidate > pivot_abs {
+                pivot_abs = candidate;
+                pivot_row = i;
+            }
+        }
+        if pivot_abs == T::zero() || !pivot_abs.is_finite() {
+            return Err(InterpolateError::invalid_input(format!(
+                "banded system is singular: zero pivot in column {k}"
+            )));
+        }
+        if pivot_row != k {
+            for j in k..=last_col {
+                let a = bands[[k, j + kl - k]];
+                bands[[k, j + kl - k]] = bands[[pivot_row, j + kl - pivot_row]];
+                bands[[pivot_row, j + kl - pivot_row]] = a;
+            }
+            rhs.swap(k, pivot_row);
+        }
+
+        let pivot = bands[[k, kl]];
+        for i in (k + 1)..=last_row {
+            let entry = bands[[i, k + kl - i]];
+            if entry == T::zero() {
+                continue;
+            }
+            let factor = entry / pivot;
+            bands[[i, k + kl - i]] = T::zero();
+            for j in (k + 1)..=last_col {
+                let upper = bands[[k, j + kl - k]];
+                bands[[i, j + kl - i]] = bands[[i, j + kl - i]] - factor * upper;
+            }
+            rhs[i] = rhs[i] - factor * rhs[k];
+        }
+    }
+
+    // back substitution
+    let mut x = Array1::<T>::zeros(n);
+    for i in (0..n).rev() {
+        let last_col = (i + kl + ku).min(n - 1);
+        let mut sum = rhs[i];
+        for j in (i + 1)..=last_col {
+            sum = sum - bands[[i, j + kl - i]] * x[j];
+        }
+        let diagonal = bands[[i, kl]];
+        if diagonal == T::zero() {
+            return Err(InterpolateError::invalid_input(format!(
+                "banded system is singular: zero pivot in column {i}"
+            )));
+        }
+        x[i] = sum / diagonal;
+    }
+    if x.iter().any(|v| !v.is_finite()) {
+        return Err(InterpolateError::invalid_input(
+            "banded system: the solution is not finite (matrix singular to working precision)"
+                .to_string(),
+        ));
+    }
+    Ok(x)
+}
+
 /// Solve banded linear system using optimized band solver
 fn solve_band_system<T>(
     a: &ArrayView2<T>,
@@ -624,5 +719,34 @@ mod tests {
 
         let bandwidth = estimate_bandwidth(&a.view());
         assert_eq!(bandwidth, 1); // Tridiagonal has bandwidth 1
+    }
+
+    #[test]
+    fn test_banded_solver_pivots_and_detects_singularity() {
+        // A = [[0, 1, 0], [2, 0, 1], [0, 3, 1]] (kl = ku = 1) needs row interchanges;
+        // for x = [1, 2, 3] the right-hand side is [2, 5, 9].
+        let mut bands = Array2::<f64>::zeros((3, 4));
+        let entries = [
+            (0usize, 0usize, 0.0),
+            (0, 1, 1.0),
+            (1, 0, 2.0),
+            (1, 2, 1.0),
+            (2, 1, 3.0),
+            (2, 2, 1.0),
+        ];
+        for &(i, j, v) in &entries {
+            bands[[i, j + 1 - i]] = v;
+        }
+        let rhs = Array1::from_vec(vec![2.0, 5.0, 9.0]);
+        let x = solve_banded_partial_pivoting(1, 1, bands.clone(), rhs).expect("solve failed");
+        for (got, want) in x.iter().zip([1.0, 2.0, 3.0]) {
+            assert!((got - want).abs() < 1e-14, "got {got}, want {want}");
+        }
+        // a zero row is singular: an error, not a fallback
+        let mut singular = Array2::<f64>::zeros((3, 4));
+        singular[[0, 1]] = 1.0;
+        singular[[2, 1]] = 1.0;
+        let rhs = Array1::from_vec(vec![1.0, 1.0, 1.0]);
+        assert!(solve_banded_partial_pivoting(1, 1, singular, rhs).is_err());
     }
 }

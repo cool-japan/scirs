@@ -34,6 +34,7 @@
 //! assert!(cdf_val > 0.0 && cdf_val < 1.0);
 //! ```
 
+use super::normal_tail::{div_dd, two_sum, Point, TruncStdNormal};
 use crate::error::{StatsError, StatsResult};
 use crate::traits::{ContinuousDistribution, Distribution};
 use scirs2_core::ndarray::Array1;
@@ -42,119 +43,21 @@ use scirs2_core::random::{rngs::StdRng, Rng, RngExt, SeedableRng};
 use std::fmt::Debug;
 
 // ============================================================
-// Helper functions for the standard normal distribution
-// ============================================================
-
-/// Standard normal PDF φ(x) = (1/√(2π)) exp(-x²/2)
-fn standard_normal_pdf<F: Float>(x: F) -> F {
-    let two = F::from(2.0).expect("F::from should not fail for 2.0");
-    let sqrt_2pi = F::from(2.506_628_274_631_001).expect("F::from should not fail for sqrt(2π)");
-    (-x * x / two).exp() / sqrt_2pi
-}
-
-/// Standard normal CDF Φ(x) using the error function
-fn standard_normal_cdf<F: Float>(x: F) -> F {
-    let half = F::from(0.5).expect("F::from should not fail for 0.5");
-    let sqrt2 = F::from(std::f64::consts::SQRT_2).expect("F::from should not fail for SQRT_2");
-    half * (F::one() + erf(x / sqrt2))
-}
-
-/// Error function erf(x) via Horner's method (Abramowitz & Stegun 7.1.26)
-fn erf<F: Float>(x: F) -> F {
-    let neg = x < F::zero();
-    let x = x.abs();
-
-    let t = F::one()
-        / (F::one() + F::from(0.3275911).expect("F::from should not fail for 0.3275911") * x);
-    let poly = t
-        * (F::from(0.254829592).expect("F::from should not fail for 0.254829592")
-            + t * (F::from(-0.284496736).expect("F::from should not fail for -0.284496736")
-                + t * (F::from(1.421413741).expect("F::from should not fail for 1.421413741")
-                    + t * (F::from(-1.453152027)
-                        .expect("F::from should not fail for -1.453152027")
-                        + t * F::from(1.061405429)
-                            .expect("F::from should not fail for 1.061405429")))));
-    let result = F::one() - poly * (-(x * x)).exp();
-
-    if neg {
-        -result
-    } else {
-        result
-    }
-}
-
-/// Quantile (inverse CDF) of the standard normal using Acklam's rational
-/// approximation (full-precision, max |error| < 1.15e-9).
-fn standard_normal_ppf<F: Float>(p: F) -> F {
-    let half = F::from(0.5).unwrap_or(F::zero());
-    if p <= F::zero() {
-        return F::from(-8.0).unwrap_or(F::neg_infinity());
-    }
-    if p >= F::one() {
-        return F::from(8.0).unwrap_or(F::infinity());
-    }
-    if p == half {
-        return F::zero();
-    }
-
-    let p_low = F::from(0.02425).unwrap_or(F::zero());
-    let p_high = F::one() - p_low;
-
-    if p < p_low {
-        // Lower tail: rational approximation for small p
-        let q = (-F::from(2.0).unwrap_or(F::zero()) * p.ln()).sqrt();
-        let c = [
-            F::from(-7.784894002430293e-03).unwrap_or(F::zero()),
-            F::from(-3.223964580411365e-01).unwrap_or(F::zero()),
-            F::from(-2.400758277161838e+00).unwrap_or(F::zero()),
-            F::from(-2.549732539343734e+00).unwrap_or(F::zero()),
-            F::from(4.374664141464968e+00).unwrap_or(F::zero()),
-            F::from(2.938163982698783e+00).unwrap_or(F::zero()),
-        ];
-        let d = [
-            F::from(7.784695709041462e-03).unwrap_or(F::zero()),
-            F::from(3.224671290700398e-01).unwrap_or(F::zero()),
-            F::from(2.445134137142996e+00).unwrap_or(F::zero()),
-            F::from(3.754408661907416e+00).unwrap_or(F::zero()),
-        ];
-        let num = ((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5];
-        let den = (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + F::one();
-        num / den
-    } else if p <= p_high {
-        // Central region
-        let q = p - half;
-        let r = q * q;
-        let a = [
-            F::from(-3.969683028665376e+01).unwrap_or(F::zero()),
-            F::from(2.209460984245205e+02).unwrap_or(F::zero()),
-            F::from(-2.759285104469687e+02).unwrap_or(F::zero()),
-            F::from(1.383577518672690e+02).unwrap_or(F::zero()),
-            F::from(-3.066479806614716e+01).unwrap_or(F::zero()),
-            F::from(2.506628277459239e+00).unwrap_or(F::zero()),
-        ];
-        let b = [
-            F::from(-5.447609879822406e+01).unwrap_or(F::zero()),
-            F::from(1.615858368580409e+02).unwrap_or(F::zero()),
-            F::from(-1.556989798598866e+02).unwrap_or(F::zero()),
-            F::from(6.680131188771972e+01).unwrap_or(F::zero()),
-            F::from(-1.328068155288572e+01).unwrap_or(F::zero()),
-        ];
-        let num = (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q;
-        let den = ((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + F::one();
-        num / den
-    } else {
-        // Upper tail: use symmetry
-        -standard_normal_ppf(F::one() - p)
-    }
-}
-
-// ============================================================
 // TruncatedNormal
 // ============================================================
 
 /// Truncated Normal distribution
 ///
 /// A normal distribution with support restricted to [lower, upper].
+///
+/// All functions are evaluated in `f64` by a kernel that keeps every mass
+/// relative to the density at a reference point chosen by where the
+/// interval sits (both bounds in one tail, or straddling the mean), with
+/// exponents in double-double and narrow sub-intervals integrated directly.
+/// `pdf`, `cdf`, `sf`, `ppf` and `isf` therefore keep ~1e-15 relative
+/// accuracy for intervals anywhere from (-40, -38) to (38, 39) standard
+/// deviations, for half-infinite intervals and for intervals of width 1e-10,
+/// with probabilities down to 1e-300 in either tail.
 ///
 /// # Fields
 ///
@@ -183,12 +86,10 @@ pub struct TruncatedNormal<F: Float> {
     pub lower: F,
     /// Upper truncation bound
     pub upper: F,
-    /// Standardized lower bound: (lower - mu) / sigma
-    alpha: F,
-    /// Standardized upper bound: (upper - mu) / sigma
-    beta: F,
-    /// Normalization constant: Φ(β) - Φ(α)
-    z: F,
+    /// `f64` copies of the parameters used by the kernel.
+    params: [f64; 4],
+    /// Standardized, scaled kernel on `[(lower - mu) / sigma, (upper - mu) / sigma]`.
+    kernel: TruncStdNormal,
 }
 
 impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedNormal<F> {
@@ -203,94 +104,272 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedNormal<F> {
     ///
     /// # Errors
     ///
-    /// Returns error if sigma <= 0 or lower >= upper.
+    /// Returns error if a parameter is NaN, `mu` or `sigma` is not finite,
+    /// sigma <= 0, lower >= upper, or the interval carries no representable
+    /// probability mass.
     pub fn new(mu: F, sigma: F, lower: F, upper: F) -> StatsResult<Self> {
-        if sigma <= F::zero() {
+        let convert = |value: F, name: &str| -> StatsResult<f64> {
+            value.to_f64().ok_or_else(|| {
+                StatsError::InvalidArgument(format!("{name} is not representable as f64"))
+            })
+        };
+        let mu_f = convert(mu, "mu")?;
+        let sigma_f = convert(sigma, "sigma")?;
+        let lower_f = convert(lower, "lower")?;
+        let upper_f = convert(upper, "upper")?;
+        if mu_f.is_nan() || sigma_f.is_nan() || lower_f.is_nan() || upper_f.is_nan() {
+            return Err(StatsError::InvalidArgument(
+                "parameters must not be NaN".to_string(),
+            ));
+        }
+        if !mu_f.is_finite() || !sigma_f.is_finite() {
+            return Err(StatsError::InvalidArgument(
+                "mu and sigma must be finite".to_string(),
+            ));
+        }
+        if sigma_f <= 0.0 {
             return Err(StatsError::InvalidArgument(
                 "sigma must be positive".to_string(),
             ));
         }
-        if lower >= upper {
+        if lower_f >= upper_f {
             return Err(StatsError::InvalidArgument(
                 "lower bound must be strictly less than upper bound".to_string(),
             ));
         }
-
-        let alpha = (lower - mu) / sigma;
-        let beta = (upper - mu) / sigma;
-        let phi_alpha = standard_normal_cdf(alpha);
-        let phi_beta = standard_normal_cdf(beta);
-        let z = phi_beta - phi_alpha;
-
-        if z <= F::zero() {
-            return Err(StatsError::InvalidArgument(
-                "Normalization constant (Φ(β) - Φ(α)) is zero; \
+        // Standardized bounds with the low-order parts of their rounding.
+        let standardize = |bound: f64| {
+            if bound.is_finite() {
+                let (s, e) = two_sum(bound, -mu_f);
+                div_dd(s, e, sigma_f)
+            } else {
+                (bound, 0.0)
+            }
+        };
+        let (alpha, alpha_err) = standardize(lower_f);
+        let (beta, beta_err) = standardize(upper_f);
+        // The width straight from the bounds: (b - a) after standardizing
+        // would carry the rounding of both bounds into a narrow interval.
+        let width = (upper_f - lower_f) / sigma_f;
+        let kernel =
+            TruncStdNormal::new(alpha, alpha_err, beta, beta_err, width).ok_or_else(|| {
+                StatsError::InvalidArgument(
+                    "Normalization constant (Φ(β) - Φ(α)) is zero; \
                  truncation interval likely too narrow relative to sigma"
-                    .to_string(),
-            ));
-        }
-
+                        .to_string(),
+                )
+            })?;
         Ok(Self {
             mu,
             sigma,
             lower,
             upper,
-            alpha,
-            beta,
-            z,
+            params: [mu_f, sigma_f, lower_f, upper_f],
+            kernel,
         })
+    }
+
+    /// Kernel point for `x` in `(lower, upper)` (working frame).
+    ///
+    /// The standardized value and the distances to the bounds are formed in
+    /// double-double (exact difference, then a corrected division), so the
+    /// exponent `t^2 / 2` of a far-tail point keeps full accuracy.
+    fn point(&self, x: f64) -> Point {
+        let [mu, sigma, lower, upper] = self.params;
+        let scaled_diff = |from: f64, to: f64| {
+            let (s, e) = two_sum(to, -from);
+            div_dd(s, e, sigma)
+        };
+        let (t, t_err) = scaled_diff(mu, x);
+        let (d_lo, d_lo_err) = if lower.is_finite() {
+            scaled_diff(lower, x)
+        } else {
+            (f64::INFINITY, 0.0)
+        };
+        let (d_hi, d_hi_err) = if upper.is_finite() {
+            scaled_diff(x, upper)
+        } else {
+            (f64::INFINITY, 0.0)
+        };
+        if self.kernel.mirrored() {
+            Point {
+                t: -t,
+                d_lo: d_hi,
+                d_hi: d_lo,
+                t_err: -t_err,
+                d_lo_err: d_hi_err,
+            }
+        } else {
+            Point {
+                t,
+                d_lo,
+                d_hi,
+                t_err,
+                d_lo_err,
+            }
+        }
+    }
+
+    fn to_f(value: f64) -> F {
+        F::from(value).unwrap_or_else(F::nan)
     }
 
     /// PDF of the truncated normal at x.
     pub fn pdf(&self, x: F) -> F {
-        if x < self.lower || x > self.upper {
+        let Some(x) = x.to_f64() else {
+            return F::nan();
+        };
+        let [_, sigma, lower, upper] = self.params;
+        if x.is_nan() {
+            return F::nan();
+        }
+        if x < lower || x > upper {
             return F::zero();
         }
-        let xi = (x - self.mu) / self.sigma;
-        standard_normal_pdf(xi) / (self.sigma * self.z)
+        Self::to_f(self.kernel.density(self.point(x)) / (sigma * self.kernel.total()))
     }
 
-    /// Log-PDF of the truncated normal at x.
+    /// Log-PDF of the truncated normal at x (finite wherever the density is
+    /// positive, also where the density itself underflows).
     pub fn logpdf(&self, x: F) -> F {
-        if x < self.lower || x > self.upper {
+        let Some(x) = x.to_f64() else {
+            return F::nan();
+        };
+        let [_, sigma, lower, upper] = self.params;
+        if x.is_nan() {
+            return F::nan();
+        }
+        if x < lower || x > upper {
             return F::neg_infinity();
         }
-        self.pdf(x).ln()
+        Self::to_f(self.kernel.ln_density(self.point(x)) - (sigma * self.kernel.total()).ln())
     }
 
     /// CDF of the truncated normal at x.
     pub fn cdf(&self, x: F) -> F {
-        if x <= self.lower {
+        let Some(x) = x.to_f64() else {
+            return F::nan();
+        };
+        let [_, _, lower, upper] = self.params;
+        if x.is_nan() {
+            return F::nan();
+        }
+        if x <= lower {
             return F::zero();
         }
-        if x >= self.upper {
+        if x >= upper {
             return F::one();
         }
-        let xi = (x - self.mu) / self.sigma;
-        (standard_normal_cdf(xi) - standard_normal_cdf(self.alpha)) / self.z
+        let point = self.point(x);
+        let mass = if self.kernel.mirrored() {
+            self.kernel.mass_hi(point)
+        } else {
+            self.kernel.mass_lo(point)
+        };
+        Self::to_f((mass / self.kernel.total()).clamp(0.0, 1.0))
     }
 
-    /// Inverse CDF (quantile function) of the truncated normal.
-    ///
-    /// # Errors
-    ///
-    /// Returns error if p is outside [0, 1].
-    pub fn ppf(&self, p: F) -> StatsResult<F> {
-        if p < F::zero() || p > F::one() {
+    /// Survival function `P(X > x) = 1 - CDF(x)`, computed directly (never as
+    /// `1 - cdf`), so the upper tail keeps full relative accuracy.
+    pub fn sf(&self, x: F) -> F {
+        let Some(x) = x.to_f64() else {
+            return F::nan();
+        };
+        let [_, _, lower, upper] = self.params;
+        if x.is_nan() {
+            return F::nan();
+        }
+        if x <= lower {
+            return F::one();
+        }
+        if x >= upper {
+            return F::zero();
+        }
+        let point = self.point(x);
+        let mass = if self.kernel.mirrored() {
+            self.kernel.mass_lo(point)
+        } else {
+            self.kernel.mass_hi(point)
+        };
+        Self::to_f((mass / self.kernel.total()).clamp(0.0, 1.0))
+    }
+
+    /// Quantile whose lower-tail (`is_upper_tail = false`) or upper-tail
+    /// probability is `tail`, the exactly known (smaller) tail.
+    fn quantile(&self, tail: f64, is_upper_tail: bool) -> StatsResult<F> {
+        let [mu, sigma, lower, upper] = self.params;
+        let target = tail * self.kernel.total();
+        // In the working frame a lower tail of the caller is a lower tail
+        // unless the frame is reflected.
+        let solve_upper = is_upper_tail != self.kernel.mirrored();
+        let t = self.kernel.solve(target, solve_upper);
+        if t.is_nan() {
+            return Err(StatsError::ComputationError(
+                "truncated normal quantile iteration did not converge".to_string(),
+            ));
+        }
+        let standardized = if self.kernel.mirrored() { -t } else { t };
+        let x = (mu + sigma * standardized).max(lower).min(upper);
+        Ok(Self::to_f(x))
+    }
+
+    /// Validates a probability argument.
+    fn probability(p: F) -> StatsResult<f64> {
+        let value = p.to_f64().unwrap_or(f64::NAN);
+        if value.is_nan() || !(0.0..=1.0).contains(&value) {
             return Err(StatsError::InvalidArgument(
                 "probability p must be in [0, 1]".to_string(),
             ));
         }
-        if p == F::zero() {
+        Ok(value)
+    }
+
+    /// Inverse CDF (quantile function) of the truncated normal.
+    ///
+    /// For `p <= 1/2` the lower-tail mass `p Z` is matched; above, the
+    /// upper-tail mass `(1 - p) Z` (`1 - p` is exact there), so both tails are
+    /// solved where they carry relative accuracy.
+    ///
+    /// # Errors
+    ///
+    /// Returns error if p is NaN or outside [0, 1].
+    pub fn ppf(&self, p: F) -> StatsResult<F> {
+        let p = Self::probability(p)?;
+        if p == 0.0 {
             return Ok(self.lower);
         }
-        if p == F::one() {
+        if p == 1.0 {
             return Ok(self.upper);
         }
-        // Inverse: x = μ + σ * Φ⁻¹(Φ(α) + p * Z)
-        let phi_alpha = standard_normal_cdf(self.alpha);
-        let target = phi_alpha + p * self.z;
-        Ok(self.mu + self.sigma * standard_normal_ppf(target))
+        if p <= 0.5 {
+            self.quantile(p, false)
+        } else {
+            self.quantile(1.0 - p, true)
+        }
+    }
+
+    /// Inverse survival function: the `x` with `sf(x) = q`.
+    ///
+    /// Solved from `q` itself (not as `ppf(1 - q)`, which cannot represent
+    /// upper-tail probabilities below ~1e-16), so upper quantiles keep full
+    /// relative accuracy for `q` down to 1e-300.
+    ///
+    /// # Errors
+    ///
+    /// Returns error if q is NaN or outside [0, 1].
+    pub fn isf(&self, q: F) -> StatsResult<F> {
+        let q = Self::probability(q)?;
+        if q == 0.0 {
+            return Ok(self.upper);
+        }
+        if q == 1.0 {
+            return Ok(self.lower);
+        }
+        if q <= 0.5 {
+            self.quantile(q, true)
+        } else {
+            self.quantile(1.0 - q, false)
+        }
     }
 
     /// Generate random samples using the inverse-CDF method.
@@ -321,25 +400,56 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedNormal<F> {
         Ok(Array1::from_vec(samples))
     }
 
+    /// Scaled densities at the two bounds of the working frame and the
+    /// standardized bounds (`0 * inf` terms are dropped).
+    fn bound_moments(&self) -> (f64, f64, f64, f64) {
+        let [mu, sigma, lower, upper] = self.params;
+        let alpha = (lower - mu) / sigma;
+        let beta = (upper - mu) / sigma;
+        let (a, b) = if self.kernel.mirrored() {
+            (-beta, -alpha)
+        } else {
+            (alpha, beta)
+        };
+        let width = (upper - lower) / sigma;
+        let at = |t: f64, d_lo: f64| {
+            if t.is_infinite() {
+                0.0
+            } else {
+                self.kernel.density(Point::new(t, d_lo, width - d_lo))
+            }
+        };
+        (a, b, at(a, 0.0), at(b, width))
+    }
+
     /// Mean of the truncated normal distribution.
     ///
     /// Formula: μ + σ * (φ(α) - φ(β)) / Z
-    /// where φ is the standard normal PDF, Z = Φ(β) - Φ(α).
+    /// where φ is the standard normal PDF, Z = Φ(β) - Φ(α); evaluated with the
+    /// kernel's scaled densities and mass, so it stays finite in the far tails.
     pub fn mean(&self) -> F {
-        let phi_alpha = standard_normal_pdf(self.alpha);
-        let phi_beta = standard_normal_pdf(self.beta);
-        self.mu + self.sigma * (phi_alpha - phi_beta) / self.z
+        let [mu, sigma, _, _] = self.params;
+        let (_, _, phi_a, phi_b) = self.bound_moments();
+        let shift = (phi_a - phi_b) / self.kernel.total();
+        let shift = if self.kernel.mirrored() {
+            -shift
+        } else {
+            shift
+        };
+        Self::to_f(mu + sigma * shift)
     }
 
     /// Variance of the truncated normal distribution.
     ///
     /// Formula: σ² * (1 + (α·φ(α) - β·φ(β))/Z - ((φ(α) - φ(β))/Z)²)
     pub fn var(&self) -> F {
-        let phi_alpha = standard_normal_pdf(self.alpha);
-        let phi_beta = standard_normal_pdf(self.beta);
-        let ratio = (phi_alpha - phi_beta) / self.z;
-        let correction = (self.alpha * phi_alpha - self.beta * phi_beta) / self.z;
-        self.sigma * self.sigma * (F::one() + correction - ratio * ratio)
+        let [_, sigma, _, _] = self.params;
+        let (a, b, phi_a, phi_b) = self.bound_moments();
+        let total = self.kernel.total();
+        let ratio = (phi_a - phi_b) / total;
+        let term = |t: f64, phi: f64| if phi == 0.0 { 0.0 } else { t * phi };
+        let correction = (term(a, phi_a) - term(b, phi_b)) / total;
+        Self::to_f(sigma * sigma * (1.0 + correction - ratio * ratio))
     }
 }
 

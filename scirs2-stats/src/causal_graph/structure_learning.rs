@@ -122,7 +122,7 @@ fn t_dist_two_sided_p(t: f64, df: f64) -> f64 {
     }
     // Use normal approximation for df > 30, otherwise use a series approximation
     if df > 30.0 {
-        return 2.0 * (1.0 - normal_cdf(t.abs()));
+        return 2.0 * scirs2_core::numeric::erf::norm_sf(t.abs());
     }
     // Abramowitz & Stegun series for t-distribution CDF
     // P(|T| > t) using the regularised incomplete beta function I_x(a, b)
@@ -170,23 +170,6 @@ fn inc_beta_series(a: f64, b: f64, x: f64) -> f64 {
 
 fn log_beta(a: f64, b: f64) -> f64 {
     lgamma(a) + lgamma(b) - lgamma(a + b)
-}
-
-fn normal_cdf(x: f64) -> f64 {
-    0.5 * (1.0 + erf(x / std::f64::consts::SQRT_2))
-}
-
-fn erf(x: f64) -> f64 {
-    let t = 1.0 / (1.0 + 0.3275911 * x.abs());
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    if x >= 0.0 {
-        1.0 - poly * (-x * x).exp()
-    } else {
-        -(1.0 - poly * (-x * x).exp())
-    }
 }
 
 // regularised_beta is replaced by inc_beta_series above

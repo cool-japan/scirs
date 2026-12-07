@@ -196,7 +196,9 @@ where
 /// # Arguments
 ///
 /// * `a` - Input square matrix
-/// * `workers` - Number of worker threads (None = use default)
+/// * `workers` - Number of worker threads. `None`, `Some(0)` and `Some(1)` run on the
+///   calling thread; `Some(n)` with `n > 1` runs the underlying factorisation on a
+///   dedicated pool of `n` threads. The result is bit-identical for every value.
 ///
 /// # Returns
 ///
@@ -292,7 +294,9 @@ where
 ///
 /// * `a` - Input square matrix
 /// * `n` - Power (can be positive, negative, or zero)
-/// * `workers` - Number of worker threads (None = use default)
+/// * `workers` - Number of worker threads. `None`, `Some(0)` and `Some(1)` run on the
+///   calling thread; `Some(n)` with `n > 1` runs the underlying factorisation on a
+///   dedicated pool of `n` threads. The result is bit-identical for every value.
 ///
 /// # Returns
 ///

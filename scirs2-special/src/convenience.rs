@@ -521,8 +521,10 @@ pub mod finance {
             / (volatility * sqrt_t);
         let d2 = d1 - volatility * sqrt_t;
 
-        let n_d1 = 0.5 * (1.0 + erf::erf(d1 / 2.0_f64.sqrt()));
-        let n_d2 = 0.5 * (1.0 + erf::erf(d2 / 2.0_f64.sqrt()));
+        // Φ(d) = erfc(-d/√2)/2: keeps relative accuracy for deep out-of-the-money
+        // options, where 0.5·(1 + erf(d/√2)) cancels to 0.
+        let n_d1 = crate::distributions::ndtr(d1);
+        let n_d2 = crate::distributions::ndtr(d2);
 
         Ok(spot * n_d1 - strike * (-rate * time).exp() * n_d2)
     }

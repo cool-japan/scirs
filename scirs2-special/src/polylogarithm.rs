@@ -127,11 +127,11 @@ const TOL: f64 = 1e-15;
 ///
 /// // Li_2(1) = π²/6
 /// let val = polylogarithm(2.0, Complex64::new(1.0, 0.0)).unwrap();
-/// assert!((val.re - std::f64::consts::PI.powi(2) / 6.0).abs() < 1e-8);
+/// assert!((val.re - std::f64::consts::PI.powi(2) / 6.0).abs() < 4e-16);
 ///
 /// // Li_1(0.5) = ln(2)
 /// let val2 = polylogarithm(1.0, Complex64::new(0.5, 0.0)).unwrap();
-/// assert!((val2.re - 2_f64.ln()).abs() < 1e-10);
+/// assert!((val2.re - 2_f64.ln()).abs() < 2e-16);
 /// ```
 pub fn polylogarithm(s: f64, z: Complex64) -> SpecialResult<Complex64> {
     // Check for NaN / infinity inputs
@@ -144,6 +144,13 @@ pub fn polylogarithm(s: f64, z: Complex64) -> SpecialResult<Complex64> {
         return Err(SpecialError::DomainError(
             "polylogarithm: z must be finite".to_string(),
         ));
+    }
+
+    // Real axis, −1 ≤ z ≤ 1: the shared double-precision real kernel
+    if z.im == 0.0 && z.re.abs() <= 1.0 {
+        return crate::zeta::li_real(s, z.re)
+            .map(|v| Complex64::new(v, 0.0))
+            .map_err(|msg| SpecialError::DomainError(msg.to_string()));
     }
 
     // z = 0: Li_s(0) = 0 for all s
@@ -301,7 +308,7 @@ pub fn dilogarithm(z: Complex64) -> SpecialResult<Complex64> {
 /// let val = lerch_phi(0.5, 2.0, 1.0).unwrap();
 /// use std::f64::consts::PI;
 /// let li2_half = PI*PI/12.0 - (2_f64.ln()).powi(2)/2.0;
-/// assert!((val - li2_half / 0.5).abs() < 1e-8);
+/// assert!((val - li2_half / 0.5).abs() < 1e-15);
 /// ```
 pub fn lerch_phi(z: f64, s: f64, a: f64) -> SpecialResult<f64> {
     if a <= 0.0 {
@@ -314,55 +321,10 @@ pub fn lerch_phi(z: f64, s: f64, a: f64) -> SpecialResult<f64> {
             "lerch_phi: s must be finite, got s = {s}"
         )));
     }
-    // |z| > 1: series diverges unconditionally
-    if z.abs() > 1.0 + 1e-12 {
-        return Err(SpecialError::DomainError(format!(
-            "lerch_phi: |z| = {} > 1 gives a divergent series",
-            z.abs()
-        )));
-    }
-    // |z| = 1, s ≤ 1: pole / non-convergent
-    if (z.abs() - 1.0).abs() < 1e-10 && s <= 1.0 {
-        return Err(SpecialError::DomainError(format!(
-            "lerch_phi: |z| ≈ 1 and s = {s} ≤ 1 gives a divergent series"
-        )));
-    }
-
-    // Direct series: Φ(z, s, a) = Σ_{k=0}^∞ z^k / (a+k)^s
-    // Enhanced with Euler–Maclaurin tail acceleration for slow convergence.
-    let mut sum = 0.0f64;
-    let mut z_pow = 1.0f64; // z^k
-
-    for k in 0..MAX_TERMS {
-        let term = z_pow / (a + k as f64).powf(s);
-        sum += term;
-
-        if term.abs() < TOL * sum.abs().max(1e-300) && k > 5 {
-            return Ok(sum);
-        }
-        if !sum.is_finite() {
-            return Err(SpecialError::OverflowError(
-                "lerch_phi: series overflowed".to_string(),
-            ));
-        }
-        z_pow *= z;
-    }
-
-    // Apply Euler–Maclaurin correction for the tail starting at k = MAX_TERMS
-    // The tail ≈ z^N / ((a + N)^s * (1 - z))  for |z| < 1
-    if z.abs() < 1.0 - 1e-10 {
-        let n_f = MAX_TERMS as f64;
-        let tail_approx = z_pow / ((a + n_f).powf(s) * (1.0 - z));
-        sum += tail_approx;
-    }
-
-    if sum.is_finite() {
-        Ok(sum)
-    } else {
-        Err(SpecialError::ConvergenceError(
-            "lerch_phi: series failed to converge".to_string(),
-        ))
-    }
+    // one implementation for the whole crate: Hurwitz zeta at z = 1,
+    // Borwein-accelerated alternating series at z = -1, convergence-checked
+    // direct series for |z| < 1
+    crate::zeta_ext::lerch_phi(z, s, a)
 }
 
 // ── Generalized Clausen function ──────────────────────────────────────────────
@@ -871,38 +833,13 @@ fn gamma_approx(x: f64) -> f64 {
     sqrt_2pi * t.powf(x_adj + 0.5) * (-t).exp() * series
 }
 
-/// Riemann zeta function ζ(s) for real s > 1 via Euler-Maclaurin.
-///
-/// This is an internal helper for computing Li_s(1) = ζ(s).
-/// Uses direct summation with Euler–Maclaurin tail correction.
+/// Riemann zeta function ζ(s) for real s > 1 (Li_s(1) = ζ(s)); shares the
+/// crate's double-precision zeta kernel.
 fn riemann_zeta_approx(s: f64) -> f64 {
     if s <= 1.0 {
         return f64::INFINITY;
     }
-
-    // Known exact values (match on s rounded to nearest integer)
-    match s.round() as i64 {
-        2 => return PI * PI / 6.0,       // ζ(2) = π²/6
-        4 => return PI.powi(4) / 90.0,   // ζ(4) = π⁴/90
-        6 => return PI.powi(6) / 945.0,  // ζ(6) = π⁶/945
-        8 => return PI.powi(8) / 9450.0, // ζ(8) = π⁸/9450
-        _ => {}
-    }
-
-    // Direct summation with Euler-Maclaurin tail
-    const N: usize = 1000;
-    let mut sum = 0.0f64;
-    for k in 1..=N {
-        sum += (k as f64).powf(-s);
-    }
-    // Tail correction: ∫_N^∞ t^{-s} dt = N^{1-s} / (s-1)
-    let tail = (N as f64).powf(1.0 - s) / (s - 1.0);
-    // First-order Euler-Maclaurin correction: + N^{-s}/2
-    let em1 = 0.5 * (N as f64).powf(-s);
-    // Second-order: + s * N^{-s-1} / 12
-    let em2 = s * (N as f64).powf(-s - 1.0) / 12.0;
-
-    sum + tail + em1 + em2
+    crate::zeta::zeta_f64(s)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -1031,7 +968,7 @@ mod tests {
         let phi = lerch_phi(z, s, 1.0).expect("lerch_phi");
         let li = polylogarithm(s, Complex64::new(z, 0.0)).expect("polylog");
         assert!(
-            (z * phi - li.re).abs() < 1e-7,
+            (z * phi - li.re).abs() < 1e-16,
             "Lerch vs polylog: {phi} vs {}",
             li.re
         );
@@ -1040,12 +977,20 @@ mod tests {
     #[test]
     fn test_lerch_phi_hurwitz_zeta() {
         // Φ(1, 2, 1) = ζ(2) = π²/6
-        let val = lerch_phi(1.0 - 1e-10, 2.0, 1.0).expect("lerch_phi ≈ zeta");
+        let val = lerch_phi(1.0, 2.0, 1.0).expect("lerch_phi = zeta");
         let expected = PI * PI / 6.0;
         assert!(
-            (val - expected).abs() < 0.001,
-            "Φ(1,2,1) ≈ {val}, expected {expected}"
+            (val - expected).abs() <= 4e-16,
+            "Φ(1,2,1) = {val}, expected {expected}"
         );
+        // Φ(1 − 1e-10, 2, 1) = Li_2(1 − 1e-10)/(1 − 1e-10) = 1.6449340646101345... (mpmath)
+        let near = lerch_phi(1.0 - 1e-10, 2.0, 1.0).expect("lerch_phi near z = 1");
+        assert!(
+            (near - 1.644_934_064_610_134_5).abs() <= 1e-14,
+            "Φ(1-1e-10,2,1) = {near}"
+        );
+        // Φ(2.5 close to |z| = 1, general a): explicit error, not a truncated sum
+        assert!(lerch_phi(1.0 - 1e-10, 2.0, 2.5).is_err());
     }
 
     #[test]

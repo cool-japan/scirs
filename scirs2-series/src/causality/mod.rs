@@ -239,6 +239,10 @@ impl CausalityTester {
         confidence_level: f64,
     ) -> CausalityResult<CausalImpactResult> {
         checkarray_finite(y, "y")?;
+        let z_two_sided = crate::utils::normal_quantile::z_critical_checked(
+            "confidence_level",
+            confidence_level,
+        )?;
 
         if intervention_point >= y.len() {
             return Err(TimeSeriesError::InvalidInput(
@@ -269,14 +273,14 @@ impl CausalityTester {
         let average_effect = cumulative_effect / point_effect.len() as f64;
 
         // Calculate p-value using standardized effect
-        let prediction_std = (&predicted_upper - &predicted_lower) / (2.0 * 1.96);
+        let prediction_std = (&predicted_upper - &predicted_lower) / (2.0 * z_two_sided);
         let pred_std_mean = prediction_std.mean().unwrap_or(1.0);
         let standardized_effect: f64 = if pred_std_mean.abs() > 1e-15 {
             average_effect / pred_std_mean
         } else {
             0.0
         };
-        let p_value = 2.0 * (1.0 - normal_cdf(standardized_effect.abs()));
+        let p_value = 2.0 * normal_sf(standardized_effect.abs());
 
         Ok(CausalImpactResult {
             pre_period_length: intervention_point,
@@ -471,7 +475,10 @@ impl CausalityTester {
         let mut predicted_lower = Array1::zeros(n_post);
         let mut predicted_upper = Array1::zeros(n_post);
 
-        let z_score = normal_quantile((1.0 + confidence_level) / 2.0);
+        let z_score = crate::utils::normal_quantile::z_critical_checked(
+            "confidence_level",
+            confidence_level,
+        )?;
 
         for i in 0..n_post {
             let mut x_new = Array1::zeros(p + 1);
@@ -674,91 +681,10 @@ pub(crate) fn fisher_yates_shuffle(arr: &mut Array1<f64>, seed: Option<u64>) {
     }
 }
 
-/// Standard normal CDF approximation
-pub(crate) fn normal_cdf(x: f64) -> f64 {
-    0.5 * (1.0 + erf(x / std::f64::consts::SQRT_2))
-}
-
-/// Error function approximation (Abramowitz and Stegun)
-pub(crate) fn erf(x: f64) -> f64 {
-    let a1 = 0.254_829_592;
-    let a2 = -0.284_496_736;
-    let a3 = 1.421_413_741;
-    let a4 = -1.453_152_027;
-    let a5 = 1.061_405_429;
-    let p = 0.327_591_1;
-
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let x = x.abs();
-
-    let t = 1.0 / (1.0 + p * x);
-    let y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * (-x * x).exp();
-
-    sign * y
-}
-
-/// Normal quantile function (inverse CDF) using Beasley-Springer-Moro algorithm
-pub(crate) fn normal_quantile(p: f64) -> f64 {
-    if p <= 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if p >= 1.0 {
-        return f64::INFINITY;
-    }
-    if (p - 0.5).abs() < f64::EPSILON {
-        return 0.0;
-    }
-
-    let a = [
-        -3.969_683_028_665_376e1,
-        2.209_460_984_245_205e2,
-        -2.759_285_104_469_687e2,
-        1.383_577_518_672_69e2,
-        -3.066_479_806_614_716e1,
-        2.506_628_277_459_239,
-    ];
-
-    let b = [
-        -5.447_609_879_822_406e1,
-        1.615_858_368_580_409e2,
-        -1.556_989_798_598_866e2,
-        6.680_131_188_771_972e1,
-        -1.328_068_155_288_572e1,
-    ];
-
-    let c = [
-        -7.784_894_002_430_293e-3,
-        -3.223_964_580_411_365e-1,
-        -2.400_758_277_161_838,
-        -2.549_732_539_343_734,
-        4.374_664_141_464_968,
-        2.938_163_982_698_783,
-    ];
-
-    let d = [
-        7.784_695_709_041_462e-3,
-        3.224_671_290_700_398e-1,
-        2.445_134_137_142_996,
-        3.754_408_661_907_416,
-    ];
-
-    let p_low = 0.02425;
-    let p_high = 1.0 - p_low;
-
-    if p < p_low {
-        let q = (-2.0 * p.ln()).sqrt();
-        (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
-            / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
-    } else if p <= p_high {
-        let q = p - 0.5;
-        let r = q * q;
-        (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q
-            / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
-    } else {
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
-            / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
-    }
+/// Standard normal survival function `1 - Phi(x)` (accurate in both tails;
+/// see `scirs2_core::numeric::erf`)
+pub(crate) fn normal_sf(x: f64) -> f64 {
+    scirs2_core::numeric::erf::norm_sf(x)
 }
 
 /// F-distribution p-value approximation
@@ -913,55 +839,30 @@ pub(crate) fn gamma_function(x: f64) -> f64 {
     log_gamma_function(x).exp()
 }
 
-/// Chi-squared p-value approximation using Wilson-Hilferty normal approximation
+/// Chi-squared survival function `P(X > chi2)` for `df` degrees of freedom.
+///
+/// Exact (to near machine precision, including far tails) via the workspace
+/// regularised incomplete gamma kernel. `chi2 <= 0` or `df == 0` give `1.0`.
 pub(crate) fn chi_squared_p_value(chi2: f64, df: usize) -> f64 {
     if chi2 <= 0.0 || df == 0 {
         return 1.0;
     }
-
-    let k = df as f64;
-    // Wilson-Hilferty approximation: transform chi2 to approximately normal
-    let z = ((chi2 / k).powf(1.0 / 3.0) - (1.0 - 2.0 / (9.0 * k))) / (2.0 / (9.0 * k)).sqrt();
-
-    1.0 - normal_cdf(z)
+    scirs2_core::numeric::gammainc::chi2_sf(chi2, df as f64)
 }
 
-/// Chi-squared quantile (inverse of [`chi_squared_p_value`]): returns `x`
-/// such that the upper-tail probability `P(X > x) = p` for `X ~ chi2(df)`.
+/// Chi-squared upper-tail quantile (inverse of [`chi_squared_p_value`]):
+/// returns `x` such that the upper-tail probability `P(X > x) = p` for
+/// `X ~ chi2(df)`.
 ///
-/// `chi_squared_p_value` is monotonically decreasing in `chi2` (it maps a
-/// strictly-increasing Wilson-Hilferty cube-root transform of `chi2` through
-/// the decreasing function `1 - normal_cdf`), so this inverts it by
-/// bisection rather than algebraically inverting the cube-root transform in
-/// closed form: closed-form inversion requires cubing a value that the
-/// approximation can push slightly negative in the extreme lower tail for
-/// small `df` (e.g. df=1, p near 1), which would silently produce a wrong
-/// answer instead of an honest one. Bisection guarantees the two functions
-/// are consistent round-trip inverses for any `df`/`p` (see the
-/// `chi_squared_quantile_roundtrip` test below), at the cost of iterating
-/// the (cheap) forward function instead of a single closed-form evaluation.
+/// Uses the exact inverse of the regularised incomplete gamma function
+/// (`scirs2_core::numeric::gammainc::chi2_isf`). `p` is clamped to
+/// `[1e-12, 1 - 1e-12]` and `df == 0` returns `0.0`, as before.
 pub(crate) fn chi_squared_quantile(p: f64, df: usize) -> f64 {
     if df == 0 {
         return 0.0;
     }
     let p = p.clamp(1e-12, 1.0 - 1e-12);
-
-    let mut lo = 0.0_f64;
-    let mut hi = (df as f64).max(1.0) * 4.0 + 10.0;
-    while chi_squared_p_value(hi, df) > p {
-        hi *= 2.0;
-    }
-
-    for _ in 0..100 {
-        let mid = 0.5 * (lo + hi);
-        if chi_squared_p_value(mid, df) > p {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-
-    0.5 * (lo + hi)
+    scirs2_core::numeric::gammainc::chi2_isf(p, df as f64)
 }
 
 #[cfg(test)]
@@ -971,17 +872,13 @@ mod tests {
 
     #[test]
     fn chi_squared_quantile_roundtrip() {
-        // chi_squared_quantile is the inverse of chi_squared_p_value (both
-        // built on the same Wilson-Hilferty approximation), so feeding a
-        // quantile's output back into the p-value function should recover
-        // (approximately) the probability we asked for -- for a range of
+        // chi_squared_quantile is the inverse of chi_squared_p_value, so
+        // feeding a quantile's output back into the p-value function should
+        // recover the probability we asked for -- for a range of
         // probabilities and degrees of freedom, not just one hand-picked case.
-        //
-        // df=1 is deliberately excluded: the Wilson-Hilferty approximation's
-        // `chi_squared_p_value(chi2, 1)` supremum over chi2>0 is only
-        // ~0.9505 (a known weakness of the approximation for very small df),
-        // so p >= 0.95 has no achievable root for df=1. This crate's only
-        // caller (periodogram confidence intervals) never uses df < 2.
+        // (Originally pinned with a loose 1e-3 tolerance for the former
+        // Wilson-Hilferty pair; the exact 1e-12 check, including df=1, is in
+        // `chi_squared_quantile_is_exact_inverse_of_p_value`.)
         for &df in &[2usize, 3, 5, 10, 30] {
             for &p in &[0.01, 0.025, 0.05, 0.5, 0.95, 0.975, 0.99] {
                 let x = chi_squared_quantile(p, df);
@@ -1070,13 +967,125 @@ mod tests {
         assert!((p - 1.0).abs() < 1e-10);
     }
 
+    fn assert_rel_close(actual: f64, expected: f64, what: &str) {
+        let rel = if expected == 0.0 {
+            actual.abs()
+        } else {
+            ((actual - expected) / expected).abs()
+        };
+        assert!(
+            rel <= 1e-12,
+            "{what}: got {actual:e}, expected {expected:e}, relative error {rel:e}"
+        );
+    }
+
+    #[test]
+    fn chi_squared_p_value_matches_mpmath_reference() {
+        // Reference values (chi2, df, Q(df/2, chi2/2)) generated with mpmath at
+        // 40 digits (cross-checked against scipy.stats.chi2.sf):
+        //   from mpmath import mp, mpf, gammainc; mp.dps = 40
+        //   float(gammainc(mpf(df)/2, mpf(chi2)/2, mp.inf, regularized=True))
+        let rows: [(f64, usize, f64); 16] = [
+            (0.001, 4, 0.9999998750416589),
+            (0.5, 1, 0.4795001221869535),
+            (3.84, 1, 0.050043521248705106),
+            (11.07, 5, 0.05000961862240548),
+            (18.307, 10, 0.05000058909139812),
+            (100.0, 10, 5.4497019829205295e-17),
+            (400.0, 10, 9.413291991183476e-80),
+            (1000.0, 3, 1.7994208765314476e-216),
+            (50.0, 2, 1.3887943864964021e-11),
+            (300.0, 300, 0.4891417702506403),
+            (900.0, 1000, 0.9892827619087102),
+            (1000.0, 1000, 0.49405285382923964),
+            (1100.0, 1000, 0.014614408126295194),
+            (1300.0, 1000, 3.8897364994868526e-10),
+            (120.0, 100, 0.08440668109369183),
+            (20.0, 30, 0.9165415270653372),
+        ];
+        for (chi2, df, expected) in rows {
+            assert_rel_close(
+                chi_squared_p_value(chi2, df),
+                expected,
+                &format!("Q(chi2={chi2}, df={df})"),
+            );
+        }
+    }
+
+    #[test]
+    fn chi_squared_p_value_degenerate_arguments() {
+        assert_eq!(chi_squared_p_value(0.0, 3), 1.0);
+        assert_eq!(chi_squared_p_value(-4.0, 3), 1.0);
+        assert_eq!(chi_squared_p_value(5.0, 0), 1.0);
+    }
+
+    #[test]
+    fn chi_squared_quantile_matches_mpmath_reference() {
+        // Reference upper-tail critical values (q, df, x with Q(df/2, x/2) = q)
+        // from mpmath at 40 digits (cross-checked against scipy.stats.chi2.isf):
+        //   from mpmath import mp, mpf, gammainc, findroot; mp.dps = 40
+        //   f = lambda x: gammainc(mpf(df)/2, x/2, mp.inf, regularized=True)/mpf(q) - 1
+        //   float(findroot(f, (x0*0.999, x0*1.001), solver='anderson', tol=1e-35))
+        //   with x0 = scipy.stats.chi2.isf(q, df)
+        let rows: [(f64, usize, f64); 13] = [
+            (0.05, 1, 3.841458820694126),
+            (0.05, 2, 5.991464547107982),
+            (0.5, 10, 9.341817765591967),
+            (0.975, 10, 3.2469727802368418),
+            (0.025, 10, 20.483177350807395),
+            (1e-6, 2, 27.631021115928547),
+            (1e-12, 4, 62.1997463915383),
+            (0.99, 30, 14.95345652845544),
+            (0.01, 300, 359.9064259503349),
+            (0.5, 1000, 999.333412403381),
+            (1e-10, 1000, 1311.303008280607),
+            (0.999999, 3, 0.00024181048720587866),
+            (1e-3, 5, 20.51500565243288),
+        ];
+        for (q, df, expected) in rows {
+            assert_rel_close(
+                chi_squared_quantile(q, df),
+                expected,
+                &format!("isf(q={q}, df={df})"),
+            );
+        }
+    }
+
+    #[test]
+    fn chi_squared_quantile_is_exact_inverse_of_p_value() {
+        // Includes df = 1 and p >= 0.95, which the old Wilson-Hilferty pair
+        // could not invert (its df = 1 supremum was ~0.9505).
+        for &df in &[1usize, 2, 3, 5, 10, 30, 300] {
+            for &p in &[1e-9, 0.01, 0.05, 0.5, 0.95, 0.99, 0.999] {
+                let x = chi_squared_quantile(p, df);
+                assert_rel_close(
+                    chi_squared_p_value(x, df),
+                    p,
+                    &format!("roundtrip df={df}, p={p}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chi_squared_quantile_degenerate_arguments() {
+        assert_eq!(chi_squared_quantile(0.05, 0), 0.0);
+        // Out-of-range probabilities are clamped to [1e-12, 1 - 1e-12].
+        assert_eq!(chi_squared_quantile(0.0, 4), chi_squared_quantile(1e-12, 4));
+        assert_eq!(
+            chi_squared_quantile(1.0, 4),
+            chi_squared_quantile(1.0 - 1e-12, 4)
+        );
+    }
+
     #[test]
     fn test_normal_cdf_and_quantile() {
-        let p = normal_cdf(0.0);
+        let p = 1.0 - normal_sf(0.0);
         assert!((p - 0.5).abs() < 0.01);
 
-        let q = normal_quantile(0.975);
-        assert!((q - 1.96).abs() < 0.05);
+        // python3 -I -c "from scipy.stats import norm; print(repr(norm.isf(0.025)))"  (SciPy 1.17.0)
+        let q = scirs2_core::numeric::erf::norm_isf(0.025);
+        assert!((q - 1.9599639845400545).abs() < 1e-12);
     }
 
     #[test]
@@ -1088,5 +1097,25 @@ mod tests {
         // 2x + y = 5, x + 3y = 7 => x = 1.6, y = 1.8
         assert!((x[0] - 1.6).abs() < 0.1);
         assert!((x[1] - 1.8).abs() < 0.1);
+    }
+}
+
+#[cfg(test)]
+mod erf_tail_tests {
+    use super::*;
+
+    fn assert_rel(actual: f64, expected: f64, what: &str) {
+        let rel = ((actual - expected) / expected).abs();
+        assert!(
+            rel < 1e-12,
+            "{what}: got {actual:e}, expected {expected:e}, rel err {rel:e}"
+        );
+    }
+
+    // scipy.stats: float(norm.sf(8.0)) -> 6.22096057427174e-16
+    #[test]
+    fn normal_sf_far_tail_matches_scipy() {
+        assert_rel(normal_sf(8.0), 6.22096057427174e-16, "sf(8)");
+        assert_rel(normal_sf(-8.0), 0.9999999999999993, "sf(-8)");
     }
 }

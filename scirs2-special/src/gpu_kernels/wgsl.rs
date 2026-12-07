@@ -77,31 +77,159 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-/// WGSL compute shader for batch `erf` evaluation.
-///
-/// Uses the Abramowitz & Stegun 7.1.26 approximation (max error ≈ 1.5 × 10⁻⁷).
-pub const ERF_WGSL: &str = r#"
-@group(0) @binding(0) var<storage, read> input: array<f32>;
-@group(0) @binding(1) var<storage, read_write> output: array<f32>;
+/// WGSL source of single-precision `erf` / `erfc`: a direct port of the
+/// FreeBSD / Sun fdlibm `s_erff.c` algorithm (as in `libm::erff` /
+/// `libm::erfcf`).  Shared by [`ERF_WGSL`] and [`ERFC_WGSL`].
+macro_rules! erff_wgsl_common {
+    () => {
+        r#"
+const ERX: f32 = 8.4506291151e-01;
+const EFX8: f32 = 1.0270333290e+00;
+const PP0: f32 = 1.2837916613e-01;
+const PP1: f32 = -3.2504209876e-01;
+const PP2: f32 = -2.8481749818e-02;
+const PP3: f32 = -5.7702702470e-03;
+const PP4: f32 = -2.3763017452e-05;
+const QQ1: f32 = 3.9791721106e-01;
+const QQ2: f32 = 6.5022252500e-02;
+const QQ3: f32 = 5.0813062117e-03;
+const QQ4: f32 = 1.3249473704e-04;
+const QQ5: f32 = -3.9602282413e-06;
+const PA0: f32 = -2.3621185683e-03;
+const PA1: f32 = 4.1485610604e-01;
+const PA2: f32 = -3.7220788002e-01;
+const PA3: f32 = 3.1834661961e-01;
+const PA4: f32 = -1.1089469492e-01;
+const PA5: f32 = 3.5478305072e-02;
+const PA6: f32 = -2.1663755178e-03;
+const QA1: f32 = 1.0642088205e-01;
+const QA2: f32 = 5.4039794207e-01;
+const QA3: f32 = 7.1828655899e-02;
+const QA4: f32 = 1.2617121637e-01;
+const QA5: f32 = 1.3637083583e-02;
+const QA6: f32 = 1.1984500103e-02;
+const RA0: f32 = -9.8649440333e-03;
+const RA1: f32 = -6.9385856390e-01;
+const RA2: f32 = -1.0558626175e+01;
+const RA3: f32 = -6.2375331879e+01;
+const RA4: f32 = -1.6239666748e+02;
+const RA5: f32 = -1.8460508728e+02;
+const RA6: f32 = -8.1287437439e+01;
+const RA7: f32 = -9.8143291473e+00;
+const SA1: f32 = 1.9651271820e+01;
+const SA2: f32 = 1.3765776062e+02;
+const SA3: f32 = 4.3456588745e+02;
+const SA4: f32 = 6.4538726807e+02;
+const SA5: f32 = 4.2900814819e+02;
+const SA6: f32 = 1.0863500214e+02;
+const SA7: f32 = 6.5702495575e+00;
+const SA8: f32 = -6.0424413532e-02;
+const RB0: f32 = -9.8649431020e-03;
+const RB1: f32 = -7.9928326607e-01;
+const RB2: f32 = -1.7757955551e+01;
+const RB3: f32 = -1.6063638306e+02;
+const RB4: f32 = -6.3756646729e+02;
+const RB5: f32 = -1.0250950928e+03;
+const RB6: f32 = -4.8351919556e+02;
+const SB1: f32 = 3.0338060379e+01;
+const SB2: f32 = 3.2579251099e+02;
+const SB3: f32 = 1.5367296143e+03;
+const SB4: f32 = 3.1998581543e+03;
+const SB5: f32 = 2.5530502930e+03;
+const SB6: f32 = 4.7452853394e+02;
+const SB7: f32 = -2.2440952301e+01;
 
-fn approx_erf(x: f32) -> f32 {
-    let t = 1.0 / (1.0 + 0.3275911 * abs(x));
-    let y = 1.0 - (((((
-          1.061405429 * t
-        - 1.453152027) * t
-        + 1.421413741) * t
-        - 0.284496736) * t
-        + 0.254829592) * t * exp(-x * x));
-    return select(-y, y, x >= 0.0);
+// erf(|x|) - erx on [0.84375, 1.25) expressed as 1 - erx - P/Q
+fn erfc1(ax: f32) -> f32 {
+    let s = ax - 1.0;
+    let p = PA0 + s * (PA1 + s * (PA2 + s * (PA3 + s * (PA4 + s * (PA5 + s * PA6)))));
+    let q = 1.0 + s * (QA1 + s * (QA2 + s * (QA3 + s * (QA4 + s * (QA5 + s * QA6)))));
+    return 1.0 - ERX - p / q;
 }
 
+// erfc(|x|) for 0.84375 <= |x| < 28
+fn erfc2(ax: f32) -> f32 {
+    if ax < 1.25 {
+        return erfc1(ax);
+    }
+    let s = 1.0 / (ax * ax);
+    var r: f32;
+    var big_s: f32;
+    if ax < 2.857142857 {
+        r = RA0 + s * (RA1 + s * (RA2 + s * (RA3 + s * (RA4 + s * (RA5 + s * (RA6 + s * RA7))))));
+        big_s = 1.0 + s * (SA1 + s * (SA2 + s * (SA3 + s * (SA4 + s * (SA5 + s * (SA6 + s * (SA7 + s * SA8)))))));
+    } else {
+        r = RB0 + s * (RB1 + s * (RB2 + s * (RB3 + s * (RB4 + s * (RB5 + s * RB6)))));
+        big_s = 1.0 + s * (SB1 + s * (SB2 + s * (SB3 + s * (SB4 + s * (SB5 + s * (SB6 + s * SB7))))));
+    }
+    // z = ax with the low 13 mantissa bits cleared, so z*z is exact and
+    // exp(-x^2) = exp(-z^2) * exp((z - x)(z + x)) loses nothing to rounding.
+    let z = bitcast<f32>(bitcast<u32>(ax) & 0xffffe000u);
+    return exp(-z * z - 0.5625) * exp((z - ax) * (z + ax) + r / big_s) / ax;
+}
+
+fn fdlibm_erf(x: f32) -> f32 {
+    let ax = abs(x);
+    if ax < 0.84375 {
+        if ax < 3.7252903e-09 {
+            return 0.125 * (8.0 * x + EFX8 * x);
+        }
+        let z = x * x;
+        let r = PP0 + z * (PP1 + z * (PP2 + z * (PP3 + z * PP4)));
+        let s = 1.0 + z * (QQ1 + z * (QQ2 + z * (QQ3 + z * (QQ4 + z * QQ5))));
+        return x + x * (r / s);
+    }
+    var y: f32 = 1.0;
+    if ax < 6.0 {
+        y = 1.0 - erfc2(ax);
+    }
+    return select(y, -y, x < 0.0);
+}
+
+fn fdlibm_erfc(x: f32) -> f32 {
+    let ax = abs(x);
+    if ax < 0.84375 {
+        let z = x * x;
+        let r = PP0 + z * (PP1 + z * (PP2 + z * (PP3 + z * PP4)));
+        let s = 1.0 + z * (QQ1 + z * (QQ2 + z * (QQ3 + z * (QQ4 + z * QQ5))));
+        let y = r / s;
+        if x < 0.25 {
+            return 1.0 - (x + x * y);
+        }
+        return 0.5 - (x - 0.5 + x * y);
+    }
+    if ax < 28.0 {
+        let t = erfc2(ax);
+        return select(t, 2.0 - t, x < 0.0);
+    }
+    return select(0.0, 2.0, x < 0.0);
+}
+"#
+    };
+}
+
+/// WGSL compute shader for batch `erf` evaluation.
+///
+/// Port of the fdlibm single-precision algorithm (`s_erff.c`): about 1 f32
+/// ulp with a correctly rounded `exp`.  On a GPU the final accuracy is bounded
+/// by the device's `exp`, which WGSL only requires to be within
+/// `3 + 2·|x|` ULP.  (Previously the Abramowitz & Stegun 7.1.26 formula,
+/// absolute error ≈ 1.5e-7 and relative error ~1e-4 for small |x|.)
+pub const ERF_WGSL: &str = concat!(
+    r#"
+@group(0) @binding(0) var<storage, read> input: array<f32>;
+@group(0) @binding(1) var<storage, read_write> output: array<f32>;
+"#,
+    erff_wgsl_common!(),
+    r#"
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if idx >= arrayLength(&input) { return; }
-    output[idx] = approx_erf(input[idx]);
+    output[idx] = fdlibm_erf(input[idx]);
 }
-"#;
+"#
+);
 
 /// WGSL compute shader for batch Bessel J₀ evaluation.
 ///
@@ -154,54 +282,40 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 /// WGSL compute shader for batch `erfc` evaluation.
 ///
-/// Computes `erfc(x) = 1 - erf(x)` using the same Abramowitz & Stegun 7.1.26
-/// rational approximation as [`ERF_WGSL`].  The subtraction `1 - approx_erf(x)`
-/// is used throughout; edge cases at |x| > 6 short-circuit to exact 0 or 2.
-pub const ERFC_WGSL: &str = r#"
+/// Computes `erfc(x)` directly (never as `1 - erf(x)`) with the fdlibm
+/// single-precision algorithm shared with [`ERF_WGSL`], so the *relative*
+/// accuracy is kept in the upper tail until erfc underflows f32 (x ≈ 10);
+/// on a GPU the device `exp` accuracy (`3 + 2·|x|` ULP allowed by WGSL) is
+/// the limiting factor.  (Previously `1 - erf(x)` with the A&S 7.1.26
+/// formula, which has no relative accuracy for x ≳ 2.)
+pub const ERFC_WGSL: &str = concat!(
+    r#"
 @group(0) @binding(0) var<storage, read> input: array<f32>;
 @group(0) @binding(1) var<storage, read_write> output: array<f32>;
-
-fn approx_erf_inner(x: f32) -> f32 {
-    let t = 1.0 / (1.0 + 0.3275911 * abs(x));
-    let y = 1.0 - (((((
-          1.061405429 * t
-        - 1.453152027) * t
-        + 1.421413741) * t
-        - 0.284496736) * t
-        + 0.254829592) * t * exp(-x * x));
-    return select(-y, y, x >= 0.0);
-}
-
-fn approx_erfc(x: f32) -> f32 {
-    // erfc saturates quickly: |erfc(x)| < f32_epsilon for |x| > ~6
-    if abs(x) > 6.0 {
-        return select(0.0, 2.0, x < 0.0);
-    }
-    return 1.0 - approx_erf_inner(x);
-}
-
+"#,
+    erff_wgsl_common!(),
+    r#"
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if idx >= arrayLength(&input) { return; }
-    output[idx] = approx_erfc(input[idx]);
+    output[idx] = fdlibm_erfc(input[idx]);
 }
-"#;
+"#
+);
 
 /// WGSL compute shader for batch inverse-erf evaluation.
 ///
-/// Uses the Winitzki (2008) rational approximation to `erfinv`, which achieves
-/// a maximum absolute error of approximately 5 × 10⁻⁴ for |p| < 1 in f32.
-/// Inputs with |p| ≥ 1 return ±1 × 10¹⁰ (representable large f32 values).
+/// Uses M. Giles' single-precision approximation ("Approximating the erfinv
+/// function", GPU Computing Gems, 2011): relative error ≈ 1.3e-7 in exact
+/// arithmetic, i.e. about 1–2 f32 ulp (limited by the device `log`).  Inputs
+/// with |p| ≥ 1 return ±1 × 10¹⁰ (representable large f32 values).
+/// (Previously Winitzki's approximation, absolute error ≈ 5e-4.)
 pub const ERFINV_WGSL: &str = r#"
 @group(0) @binding(0) var<storage, read> input: array<f32>;
 @group(0) @binding(1) var<storage, read_write> output: array<f32>;
 
-const PI_F: f32 = 3.14159265358979323846;
-const WINITZKI_A: f32 = 0.147;
-const INV_WINITZKI_A: f32 = 6.802721088;  // 1.0 / 0.147
-
-fn approx_erfinv(p: f32) -> f32 {
+fn giles_erfinv(p: f32) -> f32 {
     let ap = abs(p);
     if ap >= 1.0 {
         // Return signed large value for |p| = 1 boundary
@@ -210,24 +324,40 @@ fn approx_erfinv(p: f32) -> f32 {
     if p == 0.0 {
         return 0.0;
     }
-
-    let sign_p = select(-1.0f, 1.0f, p >= 0.0);
-    // Winitzki (2008): erfinv(p) ≈ sign(p) * sqrt(sqrt(c^2 - ln(1-p^2)/a) - c)
-    // where c = 2/(π·a) + ln(1-p^2)/2
-    let ln_term = log(1.0 - p * p);
-    let two_over_pia = 2.0 / (PI_F * WINITZKI_A);
-    let c = two_over_pia + ln_term * 0.5;
-    let discriminant = c * c - ln_term * INV_WINITZKI_A;
-    // discriminant is always non-negative for |p| < 1
-    let inner = sqrt(max(discriminant, 0.0)) - c;
-    return sign_p * sqrt(max(inner, 0.0));
+    // (1 - p)(1 + p): 1 - |p| is exact for |p| >= 0.5 (Sterbenz)
+    var w = -log((1.0 - ap) * (1.0 + ap));
+    var r: f32;
+    if w < 5.0 {
+        w = w - 2.5;
+        r = 2.81022636e-08;
+        r = 3.43273939e-07 + r * w;
+        r = -3.5233877e-06 + r * w;
+        r = -4.39150654e-06 + r * w;
+        r = 0.00021858087 + r * w;
+        r = -0.00125372503 + r * w;
+        r = -0.00417768164 + r * w;
+        r = 0.246640727 + r * w;
+        r = 1.50140941 + r * w;
+    } else {
+        w = sqrt(w) - 3.0;
+        r = -0.000200214257;
+        r = 0.000100950558 + r * w;
+        r = 0.00134934322 + r * w;
+        r = -0.00367342844 + r * w;
+        r = 0.00573950773 + r * w;
+        r = -0.0076224613 + r * w;
+        r = 0.00943887047 + r * w;
+        r = 1.00167406 + r * w;
+        r = 2.83297682 + r * w;
+    }
+    return r * p;
 }
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if idx >= arrayLength(&input) { return; }
-    output[idx] = approx_erfinv(input[idx]);
+    output[idx] = giles_erfinv(input[idx]);
 }
 "#;
 
@@ -509,7 +639,7 @@ pub fn gamma_batch_wgpu(xs: &[f64]) -> Result<Vec<f64>, WgslDispatchError> {
 /// Attempt batch `erf` evaluation on a WebGPU device.
 ///
 /// When `wgpu` is enabled and a wgpu adapter is found, uploads `xs` as
-/// `f32`, dispatches the A&S WGSL erf shader, and returns `f64` results.
+/// `f32`, dispatches the fdlibm-port WGSL erf shader, and returns `f64` results.
 #[cfg(feature = "wgpu")]
 pub fn erf_batch_wgpu(xs: &[f64]) -> Result<Vec<f64>, WgslDispatchError> {
     let xs_f32: Vec<f32> = xs.iter().map(|&x| x as f32).collect();
@@ -542,7 +672,7 @@ pub fn lgamma_batch_wgpu(xs: &[f64]) -> Result<Vec<f64>, WgslDispatchError> {
 /// Attempt batch `erfc` evaluation on a WebGPU device.
 ///
 /// When `wgpu` is enabled and a wgpu adapter is found, uploads `xs` as
-/// `f32`, dispatches the A&S erfc WGSL shader, and returns `f64` results.
+/// `f32`, dispatches the fdlibm-port WGSL erfc shader, and returns `f64` results.
 /// Falls back to [`WgslDispatchError::GpuNotAvailable`] otherwise.
 #[cfg(feature = "wgpu")]
 pub fn erfc_batch_wgpu(xs: &[f64]) -> Result<Vec<f64>, WgslDispatchError> {
@@ -554,7 +684,7 @@ pub fn erfc_batch_wgpu(xs: &[f64]) -> Result<Vec<f64>, WgslDispatchError> {
 /// Attempt batch `erfinv` evaluation on a WebGPU device.
 ///
 /// When `wgpu` is enabled and a wgpu adapter is found, uploads `xs` as
-/// `f32`, dispatches the Winitzki erfinv WGSL shader, and returns `f64` results.
+/// `f32`, dispatches the Giles erfinv WGSL shader, and returns `f64` results.
 /// Falls back to [`WgslDispatchError::GpuNotAvailable`] otherwise.
 #[cfg(feature = "wgpu")]
 pub fn erfinv_batch_wgpu(xs: &[f64]) -> Result<Vec<f64>, WgslDispatchError> {
@@ -623,7 +753,7 @@ mod tests {
     fn test_erf_wgsl_source_is_non_empty() {
         assert!(!ERF_WGSL.is_empty());
         assert!(ERF_WGSL.contains("@compute"));
-        assert!(ERF_WGSL.contains("approx_erf"));
+        assert!(ERF_WGSL.contains("fdlibm_erf"));
     }
 
     #[test]
@@ -644,7 +774,7 @@ mod tests {
     fn test_erfc_wgsl_source_is_non_empty() {
         assert!(!ERFC_WGSL.is_empty());
         assert!(ERFC_WGSL.contains("@compute"));
-        assert!(ERFC_WGSL.contains("approx_erfc"));
+        assert!(ERFC_WGSL.contains("fdlibm_erfc"));
         assert!(ERFC_WGSL.contains("workgroup_size"));
     }
 
@@ -652,7 +782,7 @@ mod tests {
     fn test_erfinv_wgsl_source_is_non_empty() {
         assert!(!ERFINV_WGSL.is_empty());
         assert!(ERFINV_WGSL.contains("@compute"));
-        assert!(ERFINV_WGSL.contains("approx_erfinv"));
+        assert!(ERFINV_WGSL.contains("giles_erfinv"));
         assert!(ERFINV_WGSL.contains("workgroup_size"));
     }
 

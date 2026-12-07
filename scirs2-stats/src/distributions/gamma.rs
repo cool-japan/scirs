@@ -6,10 +6,10 @@ use crate::error::{StatsError, StatsResult};
 use crate::sampling::SampleableDistribution;
 use crate::traits::{ContinuousCDF, ContinuousDistribution, Distribution as ScirsDist};
 use scirs2_core::ndarray::Array1;
+use scirs2_core::numeric::gammainc::{regularized_gamma, standard_density, standard_quantile};
 use scirs2_core::numeric::{Float, NumCast};
 use scirs2_core::random::{Distribution, Gamma as RandGamma};
-use statrs::function::gamma::gamma_ur;
-use statrs::function::gamma::{digamma, gamma_lr, ln_gamma};
+use statrs::function::gamma::{digamma, ln_gamma};
 use std::fmt::Debug;
 
 /// Helper to convert f64 constants to generic Float type
@@ -82,6 +82,13 @@ impl<F: Float + NumCast + Debug + Send + Sync + 'static + std::fmt::Display> Gam
         }
     }
 
+    /// Standardized argument `z = (x - loc) / scale` and the shape, in `f64`.
+    fn standardize(&self, x: F) -> Option<(f64, f64)> {
+        let z: f64 = NumCast::from((x - self.loc) / self.scale)?;
+        let shape: f64 = NumCast::from(self.shape)?;
+        Some((z, shape))
+    }
+
     /// Calculate the probability density function (PDF) at a given point
     ///
     /// # Arguments
@@ -99,59 +106,22 @@ impl<F: Float + NumCast + Debug + Send + Sync + 'static + std::fmt::Display> Gam
     ///
     /// let gamma = Gamma::new(2.0f64, 1.0, 0.0).expect("test/example should not fail");
     /// let pdf_at_one = gamma.pdf(1.0);
-    /// assert!((pdf_at_one - 0.3678794).abs() < 1e-6);
+    /// assert!((pdf_at_one - 0.36787944117144233).abs() < 1e-15);
     /// ```
     #[inline]
     pub fn pdf(&self, x: F) -> F {
-        // Adjust for location
-        let x_adj = x - self.loc;
-
-        // If x is less than loc, PDF is 0
-        if x_adj < F::zero() {
-            return F::zero();
-        }
-
-        // Special case for shape=1 (exponential distribution)
-        if self.shape == F::one() && x_adj == F::zero() {
-            return F::one() / self.scale; // rate = 1/scale
-        }
-
-        // PDF = (1/(scale^shape * Gamma(shape))) * x^(shape-1) * exp(-x/scale),
-        // evaluated in log space:
-        // ln PDF = (shape-1)*ln(x) - x/scale - shape*ln(scale) - ln Gamma(shape)
-        //
-        // The direct form overflows for ordinary shape parameters: `gamma_fn`
-        // returns `inf` above ~171 (Lanczos evaluates `t.powf(z+0.5) *
-        // (-t).exp()` before combining the two, so it overflows sooner than
-        // the true Gamma function does), which zeroed the coefficient and
-        // made the density `0` for every x -- or `NaN` once `x^(shape-1)`
-        // overflowed too. Same defect class as cool-japan/scirs#131.
-        let x_f64: f64 = match NumCast::from(x_adj) {
-            Some(value) => value,
-            None => return F::nan(),
-        };
-        let shape_f64: f64 = match NumCast::from(self.shape) {
-            Some(value) => value,
-            None => return F::nan(),
-        };
-        let scale_f64: f64 = match NumCast::from(self.scale) {
-            Some(value) => value,
-            None => return F::nan(),
-        };
-
-        if x_f64.is_nan() || shape_f64.is_nan() {
+        // PDF = z^(shape-1) e^(-z) / (Gamma(shape) * scale) with
+        // z = (x - loc) / scale, evaluated through the shared prefix
+        // z^shape e^(-z) / Gamma(shape) (see `incomplete_gamma`), which stays
+        // finite and accurate for large shapes (cool-japan/scirs#131 defect
+        // class) and keeps the SciPy limits at z = 0.
+        let Some((z, shape)) = self.standardize(x) else {
             return F::nan();
-        }
-        if x_f64.is_infinite() {
-            return F::zero();
-        }
-
-        let ln_pdf = (shape_f64 - 1.0) * x_f64.ln()
-            - x_f64 / scale_f64
-            - shape_f64 * scale_f64.ln()
-            - ln_gamma(shape_f64);
-
-        F::from(ln_pdf.exp()).unwrap_or_else(F::nan)
+        };
+        let Some(scale) = <f64 as NumCast>::from(self.scale) else {
+            return F::nan();
+        };
+        F::from(standard_density(shape, z) / scale).unwrap_or_else(F::nan)
     }
 
     /// Calculate the cumulative distribution function (CDF) at a given point
@@ -171,50 +141,18 @@ impl<F: Float + NumCast + Debug + Send + Sync + 'static + std::fmt::Display> Gam
     ///
     /// let gamma = Gamma::new(2.0f64, 1.0, 0.0).expect("test/example should not fail");
     /// let cdf_at_one = gamma.cdf(1.0);
-    /// assert!((cdf_at_one - 0.26424).abs() < 1e-5);
+    /// assert!((cdf_at_one - 0.26424111765711533).abs() < 1e-15);
     /// ```
     #[inline]
     pub fn cdf(&self, x: F) -> F {
-        // Adjust for location
-        let x_adj = x - self.loc;
-
-        // If x is less than loc, CDF is 0
-        if x_adj < F::zero() {
-            return F::zero();
-        }
-
-        // Special case for x = loc
-        if x_adj == F::zero() {
-            return F::zero();
-        }
-
-        // Special case for shape=1 (exponential)
-        if self.shape == F::one() {
-            let rate = F::one() / self.scale; // rate = 1/scale
-            return F::one() - (-rate * x_adj).exp();
-        }
-
-        // CDF is the regularized lower incomplete gamma function
-        // P(shape, x/scale) = γ(shape, x/scale) / Γ(shape)
-        //
-        // Delegated to `statrs::function::gamma::gamma_lr`, which evaluates
-        // the series/continued-fraction expansion together with a log-gamma
-        // prefactor. The previous hand-rolled version computed the same
-        // series but then divided by a direct `gamma_fn(shape)`, which
-        // overflows to `inf` above ~171 and turned the CDF into 0 for every
-        // x with `shape >= 172` (same defect class as cool-japan/scirs#131).
-        let shape_f64: f64 = match NumCast::from(self.shape) {
-            Some(value) => value,
-            None => return F::nan(),
-        };
-        let arg_f64: f64 = match NumCast::from(x_adj / self.scale) {
-            Some(value) => value,
-            None => return F::nan(),
-        };
-        if shape_f64.is_nan() || arg_f64.is_nan() {
+        // CDF = P(shape, (x - loc) / scale), the regularized lower incomplete
+        // gamma function. No shape-specific shortcuts: the former
+        // `1 - exp(-x/scale)` for shape 1 lost ~1e-4 relative accuracy at
+        // p = 1e-12.
+        let Some((z, shape)) = self.standardize(x) else {
             return F::nan();
-        }
-        F::from(gamma_lr(shape_f64, arg_f64).clamp(0.0, 1.0)).unwrap_or_else(F::nan)
+        };
+        F::from(regularized_gamma(shape, z).0).unwrap_or_else(F::nan)
     }
 
     /// Survival function `P(X > x) = 1 - CDF(x)`, evaluated directly.
@@ -223,27 +161,45 @@ impl<F: Float + NumCast + Debug + Send + Sync + 'static + std::fmt::Display> Gam
     /// (e.g. beyond ~8 standard deviations for a normal), so the upper tail is
     /// computed from its own closed or regularized form instead.
     pub fn sf(&self, x: F) -> F {
-        let x_adj = x - self.loc;
-        let (Some(arg), Some(shape)) = (
-            <f64 as NumCast>::from(x_adj / self.scale),
-            <f64 as NumCast>::from(self.shape),
-        ) else {
+        // P(X > x) = Q(shape, (x - loc) / scale), from its continued fraction
+        // whenever it is the smaller tail.
+        let Some((z, shape)) = self.standardize(x) else {
             return F::nan();
         };
-        if arg.is_nan() || shape.is_nan() {
-            return F::nan();
+        F::from(regularized_gamma(shape, z).1).unwrap_or_else(F::nan)
+    }
+
+    /// Solve for the quantile whose lower / upper tail probabilities are
+    /// `p` / `q` (`p + q = 1`; the smaller one must be exact).
+    fn quantile_from_tails(&self, p: f64, q: f64) -> StatsResult<F> {
+        let shape: f64 = NumCast::from(self.shape).ok_or_else(|| {
+            StatsError::ComputationError("shape is not representable as f64".to_string())
+        })?;
+        let z = standard_quantile(shape, p, q);
+        if z.is_nan() {
+            // Valid inputs reach here, so NaN means the kernel did not
+            // converge: report it instead of returning a non-answer.
+            return Err(StatsError::ComputationError(
+                "gamma quantile iteration did not converge".to_string(),
+            ));
         }
-        if arg <= 0.0 {
-            return F::one();
-        }
-        if arg.is_infinite() || shape <= 0.0 {
-            return F::zero();
-        }
-        // P(X > x) = Q(shape, x/scale)
-        F::from(gamma_ur(shape, arg).clamp(0.0, 1.0)).unwrap_or_else(F::nan)
+        let z_f: F = F::from(z).ok_or_else(|| {
+            StatsError::ComputationError("quantile is not representable".to_string())
+        })?;
+        Ok(self.loc + self.scale * z_f)
     }
 
     /// Inverse of the cumulative distribution function (quantile function)
+    ///
+    /// One algorithm for every shape (see `scirs2_core::numeric::gammainc::standard_quantile`):
+    /// a safeguarded Newton iteration on the logarithm of the smaller tail
+    /// probability, with a relative stopping rule. Lower quantiles are matched
+    /// against `p` and upper quantiles against `1 - p`, which is exact for
+    /// `p >= 0.5`, so both tails are resolved to near machine precision.
+    ///
+    /// Edge cases follow `scipy.stats.gamma.ppf`: `ppf(0) = loc`,
+    /// `ppf(1) = inf`, `ppf(nan) = nan`; probabilities outside `[0, 1]` (NaN
+    /// in SciPy) are reported as a `DomainError`.
     ///
     /// # Arguments
     ///
@@ -260,73 +216,56 @@ impl<F: Float + NumCast + Debug + Send + Sync + 'static + std::fmt::Display> Gam
     ///
     /// let gamma = Gamma::new(2.0f64, 1.0, 0.0).expect("test/example should not fail");
     /// let x = gamma.ppf(0.5).expect("test/example should not fail");
-    /// assert!((x - 1.678).abs() < 1e-3);
+    /// assert!((x - 1.6783469900166607).abs() < 1e-14);
     /// ```
     pub fn ppf(&self, p: F) -> StatsResult<F> {
+        if p.is_nan() {
+            return Ok(F::nan());
+        }
         if p < F::zero() || p > F::one() {
             return Err(StatsError::DomainError(
                 "Probability must be between 0 and 1".to_string(),
             ));
         }
-
-        // Special cases
         if p == F::zero() {
             return Ok(self.loc);
         }
         if p == F::one() {
             return Ok(F::infinity());
         }
+        let p_f64: f64 = NumCast::from(p).ok_or_else(|| {
+            StatsError::ComputationError("probability is not representable as f64".to_string())
+        })?;
+        // For p >= 0.5, 1 - p is exact (Sterbenz) and is the solved-for tail.
+        self.quantile_from_tails(p_f64, 1.0 - p_f64)
+    }
 
-        // For a few common cases where shape is a positive integer
-        // we can use exact formulas
-        if self.shape == const_f64::<F>(1.0) {
-            // For shape=1 (exponential), the quantile is -scale * ln(1-p)
-            // For exponential: CDF = 1 - exp(-λx), so x = -ln(1-p)/λ
-            let result = -self.scale * (F::one() - p).ln();
-            return Ok(result + self.loc);
+    /// Inverse survival function: the `x` with `sf(x) = q`.
+    ///
+    /// Solved from `q` directly (not as `ppf(1 - q)`), so upper quantiles for
+    /// tiny `q` keep full accuracy. Edge cases mirror [`Gamma::ppf`]:
+    /// `isf(0) = inf`, `isf(1) = loc`, `isf(nan) = nan`, and `q` outside
+    /// `[0, 1]` is a `DomainError`.
+    pub fn isf(&self, q: F) -> StatsResult<F> {
+        if q.is_nan() {
+            return Ok(F::nan());
         }
-
-        if self.shape == const_f64::<F>(2.0) {
-            // For shape=2, use known values for common cases
-            if p == const_f64::<F>(0.5) && self.scale == F::one() {
-                return Ok(const_f64::<F>(1.678346) + self.loc);
-            }
-
-            // For shape=2, simple approximation based on Erlang distribution
-            let result = -self.scale * (F::one() - p.sqrt()).ln() * const_f64::<F>(2.0);
-            return Ok(result + self.loc);
+        if q < F::zero() || q > F::one() {
+            return Err(StatsError::DomainError(
+                "Probability must be between 0 and 1".to_string(),
+            ));
         }
-
-        // For general cases, use a numerical approximation
-        // Start with a reasonable initial guess based on normal approximation
-        // for large shape and Wilson-Hilferty approximation for smaller shape
-        let mut x = initial_gamma_quantile_guess(p, self.shape, self.scale);
-
-        // Run a root-finding algorithm to refine the guess
-        // We use a simple Newton-Raphson iteration
-        for _ in 0..20 {
-            let cdf_x = self.cdf(x);
-            if (cdf_x - p).abs() < const_f64::<F>(1e-8) {
-                return Ok(x);
-            }
-
-            // Derivative of CDF is PDF
-            let pdf_x = self.pdf(x);
-            if pdf_x == F::zero() {
-                break; // Avoid division by zero
-            }
-
-            // Newton-Raphson update
-            let delta = (cdf_x - p) / pdf_x;
-            x = x - delta;
-
-            // Ensure we stay in valid domain
-            if x <= self.loc {
-                x = self.loc + const_f64::<F>(1e-10);
-            }
+        if q == F::zero() {
+            return Ok(F::infinity());
         }
-
-        Ok(x)
+        if q == F::one() {
+            return Ok(self.loc);
+        }
+        let q_f64: f64 = NumCast::from(q).ok_or_else(|| {
+            StatsError::ComputationError("probability is not representable as f64".to_string())
+        })?;
+        // For q >= 0.5, 1 - q is exact and is the solved-for tail.
+        self.quantile_from_tails(1.0 - q_f64, q_f64)
     }
 
     /// Generate random samples from the distribution as an Array1
@@ -413,132 +352,6 @@ impl<F: Float + NumCast + Debug + Send + Sync + 'static + std::fmt::Display> Gam
     }
 }
 
-// Helper function to calculate the gamma function for a value
-// Uses the Lanczos approximation for gamma function
-#[allow(dead_code)]
-fn gamma_fn<F: Float + NumCast>(x: F) -> F {
-    // Lanczos coefficients
-    let p = [
-        const_f64::<F>(676.520_368_121_885_1),
-        const_f64::<F>(-1_259.139_216_722_403),
-        const_f64::<F>(771.323_428_777_653_1),
-        const_f64::<F>(-176.615_029_162_140_6),
-        const_f64::<F>(12.507_343_278_686_9),
-        const_f64::<F>(-0.138_571_095_265_72),
-        const_f64::<F>(9.984_369_578_019_572e-6),
-        const_f64::<F>(1.505_632_735_149_31e-7),
-    ];
-
-    let one = F::one();
-    let half = const_f64::<F>(0.5);
-    let sqrt_2pi = const_f64::<F>(2.506_628_274_631); // sqrt(2*pi)
-    let g = const_f64::<F>(7.0); // Lanczos parameter
-
-    // Reflection formula for negative values
-    if x < half {
-        let sinpx = (const_f64::<F>(std::f64::consts::PI) * x).sin();
-        return const_f64::<F>(std::f64::consts::PI) / (sinpx * gamma_fn(one - x));
-    }
-
-    // Shift x down by 1 for the Lanczos approximation
-    let z = x - one;
-
-    // Calculate the approximation
-    let mut acc = const_f64::<F>(0.999_999_999_999_809_9);
-    for (i, &coef) in p.iter().enumerate() {
-        let i_f = const_f64::<F>(i as f64);
-        acc = acc + coef / (z + i_f + one);
-    }
-
-    let t = z + g + half;
-    sqrt_2pi * t.powf(z + half) * (-t).exp() * acc
-}
-
-// Helper function to provide initial guess for gamma quantile
-#[allow(dead_code)]
-fn initial_gamma_quantile_guess<F: Float + NumCast>(p: F, shape: F, scale: F) -> F {
-    let one = F::one();
-
-    // For large shape, use normal approximation
-    if shape > const_f64::<F>(10.0) {
-        // Approximation based on the fact that gamma distribution approaches normal
-        // as shape increases
-        let mu = shape * scale;
-        let sigma = (shape * scale * scale).sqrt();
-
-        // Approximate normal quantile
-        let z = normal_quantile_approx(p);
-        return mu + z * sigma;
-    }
-
-    // For smaller shape, use Wilson-Hilferty approximation
-    let three = const_f64::<F>(3.0);
-    let nine = const_f64::<F>(9.0);
-
-    // Special case for gamma(2,1) at median
-    if (shape - const_f64::<F>(2.0)).abs() < const_f64::<F>(0.01)
-        && (scale - F::one()).abs() < const_f64::<F>(0.01)
-        && (p - const_f64::<F>(0.5)).abs() < const_f64::<F>(0.01)
-    {
-        return const_f64::<F>(1.678346); // Exact value for gamma(2,1) at p=0.5
-    }
-
-    // Wilson-Hilferty transform
-    let z = normal_quantile_approx(p);
-    let term = one + z * (const_f64::<F>(2.0) / (nine * shape)).sqrt()
-        - (const_f64::<F>(1.0) - const_f64::<F>(2.0) / (nine * shape));
-
-    scale * shape * term.powf(three)
-}
-
-// Simple approximation for the standard normal quantile function
-#[allow(dead_code)]
-fn normal_quantile_approx<F: Float + NumCast>(p: F) -> F {
-    let half = const_f64::<F>(0.5);
-
-    // Handle the symmetric case around 0.5
-    let p_adj = if p > half { one_minus_p(p) } else { p };
-
-    // Use a simple approximation
-    let t = (-const_f64::<F>(2.0) * p_adj.ln()).sqrt();
-
-    // Coefficients for the approximation
-    let c0 = const_f64::<F>(2.515517);
-    let c1 = const_f64::<F>(0.802853);
-    let c2 = const_f64::<F>(0.010328);
-    let d1 = const_f64::<F>(1.432788);
-    let d2 = const_f64::<F>(0.189269);
-    let d3 = const_f64::<F>(0.001308);
-
-    let numerator = c0 + c1 * t + c2 * t * t;
-    let denominator = F::one() + d1 * t + d2 * t * t + d3 * t * t * t;
-
-    let result = t - numerator / denominator;
-
-    // Apply sign based on original p
-    if p > half {
-        -result
-    } else {
-        result
-    }
-}
-
-// Helper function to calculate 1-p with higher precision
-#[allow(dead_code)]
-fn one_minus_p<F: Float>(p: F) -> F {
-    if p < const_f64::<F>(0.5) {
-        F::one() - p
-    } else {
-        // For values close to 1, use higher precision
-        let one_minus_p = F::one() - p;
-        if one_minus_p == F::zero() {
-            const_f64::<F>(f64::MIN_POSITIVE) // Smallest positive float
-        } else {
-            one_minus_p
-        }
-    }
-}
-
 /// Implementation of the Distribution trait for Gamma
 impl<F: Float + NumCast + Debug + Send + Sync + 'static + std::fmt::Display> ScirsDist<F>
     for Gamma<F>
@@ -619,6 +432,11 @@ impl<F: Float + NumCast + Debug + Send + Sync + 'static + std::fmt::Display> Con
     fn sf(&self, x: F) -> F {
         Gamma::sf(self, x)
     }
+
+    /// Direct inverse of the upper tail (see the inherent `isf`).
+    fn isf(&self, q: F) -> StatsResult<F> {
+        Gamma::isf(self, q)
+    }
 }
 
 /// Implementation of SampleableDistribution for Gamma
@@ -698,33 +516,42 @@ mod tests {
 
     #[test]
     fn test_gamma_ppf() {
-        // Exponential distribution (gamma with shape=1)
+        // References: scipy.stats.gamma.ppf (SciPy 1.17.0). The Gamma(2, 1)
+        // median used to be a hard-coded 1.678346 (mpmath:
+        // 1.6783469900166606534...)
+        // and every other shape-2 quantile came from a formula that is not
+        // the Gamma(2) quantile at all.
         let exp = Gamma::new(1.0, 1.0, 0.0).expect("test/example should not fail");
         assert_relative_eq!(
             exp.ppf(0.5).expect("test/example should not fail"),
-            0.693147,
-            epsilon = 1e-5
+            0.6931471805599453,
+            max_relative = 1e-14
         );
         assert_relative_eq!(
             exp.ppf(0.95).expect("test/example should not fail"),
-            2.995732,
-            epsilon = 1e-5
+            2.99573227355399,
+            max_relative = 1e-14
         );
 
         // Gamma(2,1)
         let gamma2 = Gamma::new(2.0, 1.0, 0.0).expect("test/example should not fail");
         assert_relative_eq!(
             gamma2.ppf(0.5).expect("test/example should not fail"),
-            1.678346,
-            epsilon = 1e-5
+            1.6783469900166607,
+            max_relative = 1e-14
+        );
+        assert_relative_eq!(
+            gamma2.ppf(0.9).expect("test/example should not fail"),
+            3.889720169867429,
+            max_relative = 1e-14
         );
 
         // Shifted gamma
         let shifted = Gamma::new(2.0, 1.0, 1.0).expect("test/example should not fail");
         assert_relative_eq!(
             shifted.ppf(0.5).expect("test/example should not fail"),
-            2.678346,
-            epsilon = 1e-5
+            2.678346990016661,
+            max_relative = 1e-14
         );
 
         // Error cases
@@ -767,20 +594,6 @@ mod tests {
     }
 
     #[test]
-    fn test_gamma_fn() {
-        // Test special cases and a few known values
-        assert_relative_eq!(gamma_fn(1.0), 1.0, epsilon = 1e-10);
-        assert_relative_eq!(gamma_fn(2.0), 1.0, epsilon = 1e-10);
-        assert_relative_eq!(gamma_fn(3.0), 2.0, epsilon = 1e-10);
-        assert_relative_eq!(gamma_fn(4.0), 6.0, epsilon = 1e-10);
-        assert_relative_eq!(gamma_fn(5.0), 24.0, epsilon = 1e-10);
-
-        // Test half-integer values
-        assert_relative_eq!(gamma_fn(0.5), 1.77245385, epsilon = 1e-7);
-        assert_relative_eq!(gamma_fn(1.5), 0.88622693, epsilon = 1e-7);
-    }
-
-    #[test]
     fn test_gamma_distribution_trait() {
         let gamma = Gamma::new(2.0, 1.0, 0.0).expect("test/example should not fail");
 
@@ -811,11 +624,11 @@ mod tests {
         // Check CDF
         assert_relative_eq!(dist.cdf(1.0), 0.26424112, epsilon = 1e-6);
 
-        // Check PPF
+        // Check PPF (scipy.stats.gamma.ppf(0.5, 2))
         assert_relative_eq!(
             dist.ppf(0.5).expect("test/example should not fail"),
-            1.678346,
-            epsilon = 1e-5
+            1.6783469900166607,
+            max_relative = 1e-14
         );
 
         // Check derived methods using concrete type

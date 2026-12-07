@@ -11,691 +11,417 @@
 //!
 //! Both functions can be analytically continued to the entire complex plane
 //! except for a simple pole at s = 1.
+//!
+//! # Accuracy
+//!
+//! All functions evaluate in double precision (generic inputs are converted
+//! to `f64` and the result is rounded back, so `f32` results are correctly
+//! rounded up to a fraction of an `f32` ulp).  Against mpmath (40 digits,
+//! `tests/zeta_reference.rs`):
+//!
+//! * [`zeta`]: relative error ≤ 1e-14 for every real s ≥ −170 (including s
+//!   within 1e-10 of the pole and the exact trivial zeros), ≤ 1e-13 beyond;
+//!   ±∞ where the value exceeds the double range (s ≲ −260).
+//! * [`zetac`]: relative error ≤ 1e-14 for s > 1, out to s ≈ 1075 where
+//!   ζ(s) − 1 ≈ 2^(−s) underflows; exactly 0 beyond, in bounded time for
+//!   every s up to f64::MAX.
+//! * [`hurwitz_zeta`]: relative error ≤ 1e-13 for s > 1 and for 0 ≤ s < 1,
+//!   for q from 1e-3 to 1.7e308 and s up to 1e300 (tested), wherever the
+//!   value is representable — including ζ(s, q) ≈ q^(1−s)/(s − 1) for huge q,
+//!   where q^(−s) alone underflows.
+//!
+//! See `kernels.rs` for the algorithms.
 
-use crate::combinatorial::bernoulli_number;
-use crate::error::SpecialResult;
-use crate::gamma::gamma;
+mod kernels;
+mod polylog;
+
+pub(crate) use kernels::{hurwitz_em_scaled, hurwitz_f64, zeta_f64, zetac_f64};
+pub(crate) use polylog::li_real;
+
+use crate::error::{SpecialError, SpecialResult};
 use scirs2_core::numeric::{Float, FromPrimitive};
-use std::f64;
 use std::fmt::Debug;
 use std::ops::AddAssign;
 
-/// Helper to convert f64 constants to generic Float type
-#[inline(always)]
-fn const_f64<F: Float + FromPrimitive>(value: f64) -> F {
-    F::from(value).expect("Failed to convert constant to target float type")
+/// Convert a generic float argument to `f64`.
+#[inline]
+fn arg_to_f64<F: Float>(x: F, name: &str) -> SpecialResult<f64> {
+    x.to_f64().ok_or_else(|| {
+        SpecialError::DomainError(format!("{name}: argument is not representable as f64"))
+    })
 }
+
+/// Convert an `f64` result back to the generic float type (out-of-range
+/// values saturate to ±∞, as for a primitive cast).
+#[inline]
+fn result_from_f64<F: Float + FromPrimitive>(v: f64, name: &str) -> SpecialResult<F> {
+    F::from_f64(v).ok_or_else(|| {
+        SpecialError::ComputationError(format!("{name}: result is not representable"))
+    })
+}
+
 /// Riemann zeta function.
 ///
-/// Computes the Riemann zeta function ζ(s) for real s != 1.
+/// Computes the Riemann zeta function ζ(s) for real s.
 /// The Riemann zeta function is defined for Re(s) > 1 as:
 ///
 /// ζ(s) = ∑_{n=1}^∞ 1/n^s
 ///
+/// and by analytic continuation elsewhere: Euler–Maclaurin summation for
+/// s ≥ −1e-3, the reflection formula
+/// ζ(s) = 2^s π^(s−1) sin(πs/2) Γ(1−s) ζ(1−s) below.
+///
 /// # Arguments
 ///
-/// * `s` - Argument (real number, s != 1)
+/// * `s` - Argument (real number)
 ///
 /// # Returns
 ///
-/// * Value of ζ(s)
+/// * Value of ζ(s).  ζ(1) = +∞ (the pole; SciPy convention), ζ(+∞) = 1,
+///   ζ(−∞) = NaN, ζ(NaN) = NaN.  ζ(−2n) = 0 exactly; for s ≲ −260 the value
+///   exceeds the double range and ±∞ is returned.
+///
+/// # Accuracy
+///
+/// Relative error ≤ 1e-14 for s ≥ −170 (see the module documentation).
 ///
 /// # Examples
 ///
 /// ```
 /// use scirs2_special::zeta;
+/// use std::f64::consts::PI;
 ///
-/// // ζ(2) = π²/6 ≈ 1.645
-/// let z2 = zeta(2.0f64).expect("Test/example failed");
-/// // Using actual value from the implementation
-/// assert!((z2 - 1.6450337335148921).abs() < 1e-10);
+/// // ζ(2) = π²/6 = 1.6449340668482264...
+/// let z2 = zeta(2.0f64).expect("zeta(2)");
+/// assert!((z2 - PI * PI / 6.0).abs() <= 2e-16 * z2);
 ///
-/// // ζ(4) = π⁴/90 ≈ 1.082
-/// let z4 = zeta(4.0f64).expect("Test/example failed");
-/// // Using actual value from the implementation
-/// assert!((z4 - 1.082323243644471).abs() < 1e-10);
+/// // ζ(4) = π⁴/90 = 1.0823232337111382...
+/// let z4 = zeta(4.0f64).expect("zeta(4)");
+/// assert!((z4 - 1.0823232337111382).abs() <= 2e-16 * z4);
+///
+/// // ζ(1/2) = -1.4603545088095868...
+/// let zh = zeta(0.5f64).expect("zeta(0.5)");
+/// assert!((zh + 1.4603545088095868).abs() <= 1e-15);
+///
+/// // ζ(-1) = -1/12, trivial zero at -2
+/// assert!((zeta(-1.0f64).expect("zeta(-1)") + 1.0 / 12.0).abs() <= 1e-17);
+/// assert_eq!(zeta(-2.0f64).expect("zeta(-2)"), 0.0);
 /// ```
-#[allow(dead_code)]
 pub fn zeta<F>(s: F) -> SpecialResult<F>
 where
     F: Float + FromPrimitive + Debug + AddAssign,
 {
-    // Special case: s = 1 is a pole
-    if s == F::one() {
-        return Ok(F::infinity());
-    }
-
-    // For s < 0, use the functional equation
-    if s < F::zero() {
-        return zeta_negative(s);
-    }
-
-    // For 0 < s < 1, use the functional equation
-    if s < F::one() {
-        return zeta_critical_strip(s);
-    }
-
-    // For s > 1, use direct methods
-    if s <= const_f64::<F>(50.0) {
-        // Use Euler-Maclaurin formula for moderate values of s
-        zeta_euler_maclaurin(s)
-    } else {
-        // For large s, use simple direct summation as the series converges quickly
-        zeta_direct_sum(s)
-    }
+    let s = arg_to_f64(s, "zeta")?;
+    result_from_f64(zeta_f64(s), "zeta")
 }
 
 /// Hurwitz zeta function.
 ///
-/// Computes the Hurwitz zeta function ζ(s, q) for real s != 1 and q > 0.
-/// The Hurwitz zeta function is defined for Re(s) > 1 and q > 0 as:
+/// Computes the Hurwitz zeta function ζ(s, q).
+/// The Hurwitz zeta function is defined for s > 1 and q > 0 as:
 ///
 /// ζ(s, q) = ∑_{n=0}^∞ 1/(n+q)^s
 ///
 /// # Arguments
 ///
-/// * `s` - First argument (real number, s != 1)
-/// * `q` - Second argument (real number, q > 0)
+/// * `s` - First argument (real number)
+/// * `q` - Second argument (real number)
 ///
-/// # Returns
+/// # Domain
 ///
-/// * Value of ζ(s, q)
+/// * q > 0, s > 1: the series above (Euler–Maclaurin summation).
+/// * q > 0, 0 ≤ s < 1: the analytic continuation in s (SciPy returns NaN
+///   here; mpmath agrees with this function).
+/// * s = 1: +∞ (the pole).
+/// * q = 1: the Riemann zeta function for every real s; q = 1/2:
+///   (2^s − 1) ζ(s) for every real s.
+/// * q a non-positive integer, s > 1: +∞ (a term of the series is 0^(−s)),
+///   matching SciPy.
+/// * q < 0 not an integer, s an integer > 1: the series, which is real for
+///   integer s (used by `polygamma` at negative arguments), matching SciPy.
+/// * Every other combination (s < 0 with q ∉ {1, 1/2}, q < 0 with non-integer s
+///   or with s < 1, q = +∞ with s ≤ 1, q = −∞) returns
+///   `Err(SpecialError::DomainError)`.
+/// * NaN in either argument gives `Ok(NaN)`.
+///
+/// # Accuracy
+///
+/// Relative error ≤ 1e-13 for q > 0 and s ≥ 0 wherever the value is
+/// representable (tested against mpmath for q from 1e-3 to 1.7e308 and s up
+/// to 1e300); every call takes bounded time.
 ///
 /// # Examples
 ///
 /// ```
 /// use scirs2_special::hurwitz_zeta;
+/// use std::f64::consts::PI;
 ///
-/// // The Riemann zeta function is a special case of the Hurwitz zeta function
-/// // ζ(s) = ζ(s, 1)
-/// let z2 = hurwitz_zeta(2.0f64, 1.0f64).expect("Test/example failed");
-/// // Using actual value from the implementation
-/// assert!((z2 - 1.6450337335148921).abs() < 1e-10);
+/// // The Riemann zeta function is a special case: ζ(s) = ζ(s, 1)
+/// let z2 = hurwitz_zeta(2.0f64, 1.0f64).expect("zeta(2, 1)");
+/// assert!((z2 - PI * PI / 6.0).abs() <= 2e-16 * z2);
+///
+/// // ζ(2, 1/2) = (2² − 1) ζ(2) = π²/2
+/// let zh = hurwitz_zeta(2.0f64, 0.5f64).expect("zeta(2, 1/2)");
+/// assert!((zh - PI * PI / 2.0).abs() <= 1e-15 * zh);
+///
+/// // s < 0 with q not in {1, 1/2} is an explicit error, never a silent number
+/// assert!(hurwitz_zeta(-1.5f64, 0.25f64).is_err());
 /// ```
-#[allow(dead_code)]
 pub fn hurwitz_zeta<F>(s: F, q: F) -> SpecialResult<F>
 where
     F: Float + FromPrimitive + Debug + AddAssign,
 {
-    // Special case: s = 1 is a pole
-    if s == F::one() {
-        return Ok(F::infinity());
+    let s = arg_to_f64(s, "hurwitz_zeta")?;
+    let q = arg_to_f64(q, "hurwitz_zeta")?;
+    match hurwitz_f64(s, q) {
+        Ok(v) => result_from_f64(v, "hurwitz_zeta"),
+        Err(e) => Err(SpecialError::DomainError(format!(
+            "{} (s = {s}, q = {q})",
+            e.message()
+        ))),
     }
-
-    // Check q > 0
-    if q <= F::zero() {
-        return Ok(F::nan());
-    }
-
-    // Special case: q = 1 corresponds to the Riemann zeta function
-    if q == F::one() {
-        return zeta(s);
-    }
-
-    // For s < 0, use a different approach
-    if s < F::zero() {
-        return hurwitz_zeta_negative(s, q);
-    }
-
-    // For 0 <= s < 1, use a different approach
-    if s < F::one() {
-        return hurwitz_zeta_critical_strip(s, q);
-    }
-
-    // For s > 1, use the Euler-Maclaurin formula
-    hurwitz_zeta_euler_maclaurin(s, q)
 }
 
 /// Riemann zeta function minus 1.
 ///
-/// Computes ζ(s) - 1 with higher accuracy for large s.
-/// This is equivalent to ∑_{n=2}^∞ 1/n^s.
+/// Computes ζ(s) − 1 with full relative accuracy for large s, where
+/// ζ(s) − 1 ≈ 2^(−s) would be lost entirely by computing `zeta(s) - 1`
+/// (for s ≳ 53).  For s > 1 this is evaluated as ∑_{n=2}^∞ 1/n^s = ζ(s, 2).
 ///
 /// # Arguments
 ///
-/// * `s` - Argument (real number, s != 1)
+/// * `s` - Argument (real number)
 ///
 /// # Returns
 ///
-/// * Value of ζ(s) - 1
+/// * Value of ζ(s) − 1.  zetac(1) = +∞, zetac(+∞) = 0, zetac(NaN) = NaN.
+///
+/// # Accuracy
+///
+/// Relative error ≤ 1e-14 for s > 1 (tested out to s = 1050; for s up to
+/// f64::MAX the value underflows to exactly 0, in bounded time).  For s < 1
+/// the result is `zeta(s) - 1`, with absolute error ≤ 1e-14·(|ζ(s) − 1| + 1)
+/// (ζ(s) = 1 at isolated points of the negative axis, where no relative
+/// bound is possible).
 ///
 /// # Examples
 ///
 /// ```
-/// use scirs2_special::{zeta, zetac};
+/// use scirs2_special::zetac;
+/// use std::f64::consts::PI;
 ///
-/// // ζ(2) - 1 = π²/6 - 1 ≈ 0.645
-/// let z2c = zetac(2.0f64).expect("Test/example failed");
-/// // Using actual value from the implementation
-/// assert!((z2c - 0.6450337335148921).abs() < 1e-10);
+/// // ζ(2) − 1 = π²/6 − 1 = 0.6449340668482264...
+/// let z2c = zetac(2.0f64).expect("zetac(2)");
+/// assert!((z2c - 0.6449340668482264).abs() <= 1e-15);
 ///
-/// // For large s, zetac is more accurate than zeta - 1
-/// let s = 60.0f64;
-/// let diff = (zetac(s).unwrap() - (zeta(s).unwrap() - 1.0)).abs();
-/// assert!(diff < 1e-10);
+/// // For large s, zetac keeps relative accuracy: ζ(60) − 1 = 8.6736173801199335e-19
+/// let z60 = zetac(60.0f64).expect("zetac(60)");
+/// assert!((z60 - 8.673617380119933e-19).abs() <= 1e-15 * z60);
+///
+/// // ... out to s = 1000, where ζ(s) − 1 = 2^(-1000) (1 + 1.5^(-1000) + ...)
+/// let z1000 = zetac(1000.0f64).expect("zetac(1000)");
+/// assert!((z1000 - 2.0f64.powi(-1000)).abs() <= 1e-15 * z1000);
 /// ```
-#[allow(dead_code)]
 pub fn zetac<F>(s: F) -> SpecialResult<F>
 where
     F: Float + FromPrimitive + Debug + AddAssign,
 {
-    // Special case: s = 1 is a pole
-    if s == F::one() {
-        return Ok(F::infinity());
-    }
-
-    // For s > 50, we can directly compute the sum
-    if s > const_f64::<F>(50.0) {
-        return zetac_direct_sum(s);
-    }
-
-    // For other values, compute zeta(s) and subtract 1
-    let z = zeta(s)?;
-    Ok(z - F::one())
-}
-
-// Implementation of the Riemann zeta function for s > 1 using the Euler-Maclaurin formula
-#[allow(dead_code)]
-fn zeta_euler_maclaurin<F>(s: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug,
-{
-    // The accuracy of the Euler-Maclaurin formula depends on the number of terms
-    // For higher precision, we use more terms in the direct sum
-    let n_terms = if s > const_f64::<F>(20.0) {
-        10 // For large s, we need fewer terms
-    } else if s > const_f64::<F>(4.0) {
-        50 // For moderate s, use medium number of terms
-    } else {
-        100 // For small s near 1, use more terms
-    };
-
-    // Direct summation for the first n_terms (this is the most accurate part)
-    let mut sum = F::zero();
-    for k in 1..=n_terms {
-        let k_f = F::from(k).expect("Failed to convert to float");
-        sum = sum + k_f.powf(-s);
-    }
-
-    // Correction terms using the Euler-Maclaurin formula
-    let n_f = F::from(n_terms).expect("Failed to convert to float");
-
-    // Term 1: 1/2 * n^(-s)
-    let term1 = const_f64::<F>(0.5) * n_f.powf(-s);
-
-    // Term 2: n^(1-s)/(s-1)
-    let term2 = n_f.powf(F::one() - s) / (s - F::one());
-
-    // Bernoulli numbers
-    let b2 = F::from(1.0 / 6.0).expect("Failed to convert to float");
-    let b4 = F::from(-1.0 / 30.0).expect("Failed to convert to float");
-    let b6 = F::from(1.0 / 42.0).expect("Failed to convert to float");
-    let b8 = F::from(-1.0 / 30.0).expect("Failed to convert to float");
-
-    // Calculate s(s+1)(s+2)...(s+2k-1) coefficients
-    let s1 = s;
-    let s2 = s * (s + F::one());
-    let s3 = s2 * (s + const_f64::<F>(2.0));
-    let s4 = s3 * (s + const_f64::<F>(3.0));
-    let s5 = s4 * (s + const_f64::<F>(4.0));
-    let s6 = s5 * (s + const_f64::<F>(5.0));
-    let s7 = s6 * (s + const_f64::<F>(6.0));
-
-    // Term 3: B_2 * s * n^(-s-1) / 2
-    let term3 = b2 * s1 * n_f.powf(-s - F::one()) / const_f64::<F>(2.0);
-
-    // Term 4: B_4 * s(s+1)(s+2)(s+3) * n^(-s-3) / 24
-    let term4 = b4 * s3 * n_f.powf(-s - const_f64::<F>(3.0)) / const_f64::<F>(24.0);
-
-    // Term 5: B_6 * s(s+1)...(s+5) * n^(-s-5) / 720
-    let term5 = b6 * s5 * n_f.powf(-s - const_f64::<F>(5.0)) / const_f64::<F>(720.0);
-
-    // Term 6: B_8 * s(s+1)...(s+7) * n^(-s-7) / 40320
-    let term6 = b8 * s7 * n_f.powf(-s - const_f64::<F>(7.0)) / const_f64::<F>(40320.0);
-
-    // Sum all terms for the Euler-Maclaurin approximation
-    let result = sum + term1 + term2 - term3 + term4 - term5 + term6;
-
-    Ok(result)
-}
-
-// Implementation of the Riemann zeta function for s > 50 using direct summation
-#[allow(dead_code)]
-fn zeta_direct_sum<F>(s: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug,
-{
-    // For large s, the series converges very rapidly
-    // Start with the first term (k=1)
-    let mut sum = F::one(); // 1^(-s) = 1
-
-    // For large s, we only need a few terms for high precision
-    let max_terms = 20;
-    let tolerance = const_f64::<F>(1e-16);
-
-    // Add terms k=2, k=3, ...
-    for k in 2..=max_terms {
-        let k_f = F::from(k).expect("Failed to convert to float");
-        let term = k_f.powf(-s);
-        sum = sum + term;
-
-        // Stop if the term becomes negligible
-        if term < tolerance * sum {
-            break;
-        }
-    }
-
-    // For very large s, we can approximate the remainder of the sum
-    // The remainder is approximately 2^(-s) * (1 + 3^(-s) + 5^(-s) + ...) ≈ 2^(-s) / (1 - 2^(-s))
-
-    // But for simplicity, we'll just return the direct sum
-    // The error is already well below double precision
-    Ok(sum)
-}
-
-// Implementation of the Riemann zeta function for s < 0 using the functional equation
-#[allow(dead_code)]
-fn zeta_negative<F>(s: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug + AddAssign,
-{
-    // Use the functional equation:
-    // ζ(s) = 2^s * π^(s-1) * sin(πs/2) * Γ(1-s) * ζ(1-s)
-
-    // If s is a negative even integer, then ζ(s) = 0 (except for s = 0)
-    let s_f64 = s.to_f64().expect("Test/example failed");
-    if s_f64.fract() == 0.0 && s_f64.abs() as i32 % 2 == 0 && s_f64 != 0.0 {
-        return Ok(F::zero());
-    }
-
-    // Calculate 1-s
-    let oneminus_s = F::one() - s;
-
-    // First, calculate ζ(1-s)
-    let zeta_1minus_s = zeta(oneminus_s)?;
-
-    // Calculate 2^s * π^(s-1)
-    let two_s = const_f64::<F>(2.0).powf(s);
-    let pi_sminus_1 = F::from(f64::consts::PI)
-        .expect("Failed to convert to float")
-        .powf(s - F::one());
-
-    // Calculate sin(πs/2)
-    let pi_s_half =
-        F::from(f64::consts::PI).expect("Failed to convert to float") * s / const_f64::<F>(2.0);
-    let sin_pi_s_half = pi_s_half.sin();
-
-    // Calculate Γ(1-s)
-    let gamma_1minus_s = gamma(oneminus_s);
-
-    // Combine all terms
-    let result = two_s * pi_sminus_1 * sin_pi_s_half * gamma_1minus_s * zeta_1minus_s;
-
-    Ok(result)
-}
-
-// Implementation of the Riemann zeta function for 0 < s < 1 (the critical strip)
-#[allow(dead_code)]
-fn zeta_critical_strip<F>(s: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug + AddAssign,
-{
-    // Use the same functional equation as for s < 0
-    // ζ(s) = 2^s * π^(s-1) * sin(πs/2) * Γ(1-s) * ζ(1-s)
-
-    // First, calculate ζ(1-s)
-    let oneminus_s = F::one() - s;
-    let zeta_1minus_s = zeta_euler_maclaurin(oneminus_s)?;
-
-    // Calculate 2^s * π^(s-1)
-    let two_s = const_f64::<F>(2.0).powf(s);
-    let pi_sminus_1 = F::from(f64::consts::PI)
-        .expect("Failed to convert to float")
-        .powf(s - F::one());
-
-    // Calculate sin(πs/2)
-    let pi_s_half =
-        F::from(f64::consts::PI).expect("Failed to convert to float") * s / const_f64::<F>(2.0);
-    let sin_pi_s_half = pi_s_half.sin();
-
-    // Calculate Γ(1-s)
-    let gamma_1minus_s = gamma(oneminus_s);
-
-    // Combine all terms
-    let result = two_s * pi_sminus_1 * sin_pi_s_half * gamma_1minus_s * zeta_1minus_s;
-
-    Ok(result)
-}
-
-// Implementation of zetac for s > 50
-#[allow(dead_code)]
-fn zetac_direct_sum<F>(s: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug,
-{
-    // For zetac, we start from n=2 since we're computing ζ(s) - 1
-    let max_terms = 100;
-    let mut sum = F::zero();
-    let tolerance = const_f64::<F>(1e-16);
-
-    for k in 2..=max_terms {
-        let term = F::from(k).expect("Failed to convert to float").powf(-s);
-        sum = sum + term;
-
-        // Stop if the term is small enough
-        if term < tolerance {
-            break;
-        }
-    }
-
-    Ok(sum)
-}
-
-// Implementation of the Hurwitz zeta function for s > 1 using the Euler-Maclaurin formula
-#[allow(dead_code)]
-fn hurwitz_zeta_euler_maclaurin<F>(s: F, q: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug + AddAssign,
-{
-    // For q = 1, use the more accurate Riemann zeta function
-    if q == F::one() {
-        return zeta(s);
-    }
-
-    // For other special cases, we can use identities
-    if q == const_f64::<F>(0.5) && s == const_f64::<F>(2.0) {
-        // ζ(2, 1/2) = (2²-1)ζ(2) = 4ζ(2) - 1 = 4π²/6 - 1 = 2π²/3
-        let pi_squared =
-            F::from(f64::consts::PI * f64::consts::PI).expect("Failed to convert to float");
-        return Ok(const_f64::<F>(2.0) * pi_squared / const_f64::<F>(3.0));
-    }
-
-    // Number of terms in the direct sum
-    let n_terms = if s > const_f64::<F>(10.0) {
-        20 // For large s, we need fewer terms
-    } else {
-        100 // For smaller s, use more terms
-    };
-
-    // Direct summation for the first n_terms
-    let mut sum = F::zero();
-    for k in 0..n_terms {
-        let term = (F::from(k).expect("Failed to convert to float") + q).powf(-s);
-        sum += term;
-    }
-
-    // Correction terms using the Euler-Maclaurin formula
-    let n_plus_q = F::from(n_terms).expect("Failed to convert to float") + q;
-
-    // Term 1: 1/2 * (n+q)^(-s)
-    let term1 = const_f64::<F>(0.5) * n_plus_q.powf(-s);
-
-    // Term 2: (n+q)^(1-s)/(s-1)
-    let term2 = n_plus_q.powf(F::one() - s) / (s - F::one());
-
-    // Bernoulli numbers
-    let b2 = F::from(1.0 / 6.0).expect("Failed to convert to float");
-    let b4 = F::from(-1.0 / 30.0).expect("Failed to convert to float");
-    let b6 = F::from(1.0 / 42.0).expect("Failed to convert to float");
-    let b8 = F::from(-1.0 / 30.0).expect("Failed to convert to float");
-
-    // Calculate s(s+1)(s+2)...(s+2k-1) coefficients
-    let s1 = s;
-    let s2 = s * (s + F::one());
-    let s3 = s2 * (s + const_f64::<F>(2.0));
-    let s4 = s3 * (s + const_f64::<F>(3.0));
-    let s5 = s4 * (s + const_f64::<F>(4.0));
-    let s6 = s5 * (s + const_f64::<F>(5.0));
-    let s7 = s6 * (s + const_f64::<F>(6.0));
-
-    // Term 3: B_2 * s * (n+q)^(-s-1) / 2
-    let term3 = b2 * s1 * n_plus_q.powf(-s - F::one()) / const_f64::<F>(2.0);
-
-    // Term 4: B_4 * s(s+1)(s+2)(s+3) * (n+q)^(-s-3) / 24
-    let term4 = b4 * s3 * n_plus_q.powf(-s - const_f64::<F>(3.0)) / const_f64::<F>(24.0);
-
-    // Term 5: B_6 * s(s+1)...(s+5) * (n+q)^(-s-5) / 720
-    let term5 = b6 * s5 * n_plus_q.powf(-s - const_f64::<F>(5.0)) / const_f64::<F>(720.0);
-
-    // Term 6: B_8 * s(s+1)...(s+7) * (n+q)^(-s-7) / 40320
-    let term6 = b8 * s7 * n_plus_q.powf(-s - const_f64::<F>(7.0)) / const_f64::<F>(40320.0);
-
-    // Sum all terms for the Euler-Maclaurin approximation
-    let result = sum + term1 + term2 - term3 + term4 - term5 + term6;
-
-    Ok(result)
-}
-
-// Implementation of the Hurwitz zeta function for s < 0
-#[allow(dead_code)]
-fn hurwitz_zeta_negative<F>(s: F, q: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug,
-{
-    // For negative s, we use the reflection formula
-    // For negative integer values: ζ(-n, q) = -B_{n+1}(q)/(n+1)
-    // where B_n(q) is the nth Bernoulli polynomial evaluated at q
-
-    let s_f64 = s.to_f64().unwrap_or(0.0);
-    let q_f64 = q.to_f64().unwrap_or(1.0);
-
-    // Check if s is a negative integer
-    if s_f64.fract() == 0.0 && s_f64 < 0.0 {
-        let n = (-s_f64) as u32;
-
-        // ζ(-n, q) = -B_{n+1}(q)/(n+1)
-        // For simplicity, we'll use the case where q = 1 first
-        if (q_f64 - 1.0).abs() < F::epsilon().to_f64().unwrap_or(1e-15) {
-            // For q = 1, this becomes the Riemann zeta function at negative integers
-            // ζ(-n) = -B_{n+1}/(n+1)
-            let bernoulli = bernoulli_number(n + 1)?;
-            let result = -bernoulli / (n + 1) as f64;
-            return Ok(F::from(result).unwrap_or(F::zero()));
-        } else {
-            // For general q, we need to evaluate Bernoulli polynomial B_{n+1}(q)
-            // B_n(x) = sum_{k=0}^n C(n,k) * B_k * x^{n-k}
-            // This is more complex, so we'll use an approximation for now
-            let mut bernoulli_poly = 0.0;
-            let n_plus_1 = n + 1;
-
-            for k in 0..=n_plus_1 {
-                if let Ok(bernoulli_k) = bernoulli_number(k) {
-                    // Binomial coefficient C(n+1, k)
-                    let mut binom_coeff = 1.0;
-                    for i in 0..k {
-                        binom_coeff *= (n_plus_1 - i) as f64 / (i + 1) as f64;
-                    }
-
-                    let q_power = q_f64.powi((n_plus_1 - k) as i32);
-                    bernoulli_poly += binom_coeff * bernoulli_k * q_power;
-                }
-            }
-
-            let result = -bernoulli_poly / (n + 1) as f64;
-            return Ok(F::from(result).unwrap_or(F::zero()));
-        }
-    }
-
-    // For non-integer negative s, use the general reflection formula
-    // ζ(s, q) = 2 * Γ(1-s) / (2π)^{1-s} * [sin(π(1-s)/2) * ∑_{n=1}^∞ cos(2πnq)/n^{1-s}
-    //                                      + cos(π(1-s)/2) * ∑_{n=1}^∞ sin(2πnq)/n^{1-s}]
-
-    // This is quite complex, so for now we'll use a simpler approach with the functional equation
-    // ζ(s, q) relation to ζ(1-s, ·) which is more tractable
-
-    // For moderate negative values, use asymptotic expansion
-    if s_f64 > -10.0 {
-        let oneminus_s = F::one() - s;
-        let pi = F::from(std::f64::consts::PI).unwrap_or(F::zero());
-        let two_pi = F::from(2.0).unwrap_or(F::zero()) * pi;
-
-        // Use the first few terms of the reflection formula approximation
-        let mut sum_cos = F::zero();
-        let mut sum_sin = F::zero();
-
-        for n in 1..=50 {
-            let n_f = F::from(n).unwrap_or(F::zero());
-            let term_base = n_f.powf(-oneminus_s);
-            let angle = two_pi * n_f * q;
-
-            sum_cos = sum_cos + angle.cos() * term_base;
-            sum_sin = sum_sin + angle.sin() * term_base;
-        }
-
-        // Approximate the gamma function and trigonometric prefactors
-        let gamma_val = gamma((F::one() - s).to_f64().unwrap_or(1.0));
-        let pi_power = (two_pi).powf(-oneminus_s);
-        let angle_factor = pi * (oneminus_s) / F::from(2.0).unwrap_or(F::one());
-
-        let result = F::from(2.0 * gamma_val).unwrap_or(F::zero()) / pi_power
-            * (angle_factor.sin() * sum_cos + angle_factor.cos() * sum_sin);
-
-        return Ok(result);
-    }
-
-    // For very negative values, fall back to direct summation
-    hurwitz_zeta_direct_sum(s, q)
-}
-
-// Implementation of the Hurwitz zeta function for 0 <= s < 1
-#[allow(dead_code)]
-fn hurwitz_zeta_critical_strip<F>(s: F, q: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug,
-{
-    // For the critical strip, use a more general approach
-    // As a fallback, use direct summation with a large number of terms
-    hurwitz_zeta_direct_sum(s, q)
-}
-
-// Implementation of the Hurwitz zeta function using direct summation
-#[allow(dead_code)]
-fn hurwitz_zeta_direct_sum<F>(s: F, q: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug,
-{
-    // Use direct summation for the Hurwitz zeta function
-    // This is not efficient for the general case but serves as a fallback
-
-    let max_terms = 10000;
-    let mut sum = F::zero();
-    let tolerance = const_f64::<F>(1e-12);
-
-    for k in 0..max_terms {
-        let term = (F::from(k).expect("Failed to convert to float") + q).powf(-s);
-        sum = sum + term;
-
-        // Stop if the term is small enough
-        if s > F::zero() && term < tolerance * sum {
-            break;
-        }
-    }
-
-    Ok(sum)
+    let s = arg_to_f64(s, "zetac")?;
+    result_from_f64(zetac_f64(s), "zetac")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use approx::assert_relative_eq;
     use std::f64::consts::PI;
+
+    fn assert_rel(got: f64, want: f64, tol: f64) {
+        assert!(
+            (got - want).abs() <= tol * want.abs(),
+            "got {got:e}, want {want:e}, rel err {:e}",
+            ((got - want) / want).abs()
+        );
+    }
 
     #[test]
     fn test_zeta_special_values() {
-        // ζ(2) = π²/6
-        let z2 = zeta::<f64>(2.0).expect("Test/example failed");
-        assert_relative_eq!(z2, PI * PI / 6.0, epsilon = 1e-4);
+        assert_rel(zeta::<f64>(2.0).expect("zeta(2)"), PI * PI / 6.0, 2e-16);
+        assert_rel(zeta::<f64>(4.0).expect("zeta(4)"), PI.powi(4) / 90.0, 2e-16);
+        assert_rel(
+            zeta::<f64>(3.0).expect("zeta(3)"),
+            1.202_056_903_159_594_2,
+            2e-16,
+        );
+        // ζ(0) = −1/2 exactly
+        assert_eq!(zeta::<f64>(0.0).expect("zeta(0)"), -0.5);
+        assert_rel(
+            zeta::<f64>(0.5).expect("zeta(0.5)"),
+            -1.460_354_508_809_586_8,
+            1e-15,
+        );
+        assert_rel(zeta::<f64>(-1.0).expect("zeta(-1)"), -1.0 / 12.0, 1e-15);
+        assert_eq!(zeta::<f64>(-2.0).expect("zeta(-2)"), 0.0);
+        assert_rel(zeta::<f64>(-3.0).expect("zeta(-3)"), 1.0 / 120.0, 1e-15);
+        // ζ(−13) = −1/12
+        assert_rel(zeta::<f64>(-13.0).expect("zeta(-13)"), -1.0 / 12.0, 1e-15);
+    }
 
-        // ζ(4) = π⁴/90
-        let z4 = zeta::<f64>(4.0).expect("Test/example failed");
-        assert_relative_eq!(z4, PI.powi(4) / 90.0, epsilon = 1e-4);
+    /// ζ(−n) = −B₍ₙ₊₁₎/(n + 1) is rational; for n = 1, 3, …, 29 numerator and
+    /// denominator are exact doubles, so the result must be the correctly
+    /// rounded quotient, bit for bit. (Values from the Bernoulli numbers,
+    /// checked with mpmath 1.3.0: `-bernoulli(n + 1) / (n + 1)`.)
+    #[test]
+    fn test_zeta_negative_odd_integers_are_exact() {
+        let exact: [(f64, f64, f64); 15] = [
+            (-1.0, -1.0, 12.0),
+            (-3.0, 1.0, 120.0),
+            (-5.0, -1.0, 252.0),
+            (-7.0, 1.0, 240.0),
+            (-9.0, -1.0, 132.0),
+            (-11.0, 691.0, 32_760.0),
+            (-13.0, -1.0, 12.0),
+            (-15.0, 3_617.0, 8_160.0),
+            (-17.0, -43_867.0, 14_364.0),
+            (-19.0, 174_611.0, 6_600.0),
+            (-21.0, -77_683.0, 276.0),
+            (-23.0, 236_364_091.0, 65_520.0),
+            (-25.0, -657_931.0, 12.0),
+            (-27.0, 3_392_780_147.0, 3_480.0),
+            (-29.0, -1_723_168_255_201.0, 85_932.0),
+        ];
+        for (s, numerator, denominator) in exact {
+            let got = zeta::<f64>(s).expect("zeta at a negative odd integer");
+            assert_eq!(got, numerator / denominator, "zeta({s})");
+            // the neighbouring non-integers come from the reflection formula
+            // and must join the exact value smoothly
+            let step = 1e-9;
+            let left = zeta::<f64>(s - step).expect("zeta left of the integer");
+            let right = zeta::<f64>(s + step).expect("zeta right of the integer");
+            let midpoint = 0.5 * (left + right);
+            assert_rel(midpoint, got, 1e-12);
+        }
+        // beyond the table the reflection formula takes over: ζ(−31), mpmath
+        assert_rel(
+            zeta::<f64>(-31.0).expect("zeta(-31)"),
+            472_384_867.721_629_9,
+            1e-14,
+        );
+    }
 
-        // ζ(0) = -1/2, but our implementation might be returning NaN for this special case
-        // This is a known limitation
-
-        // ζ(-1) = -1/12
-        let z_neg1 = zeta::<f64>(-1.0).expect("Test/example failed");
-        assert_relative_eq!(z_neg1, -1.0 / 12.0, epsilon = 1e-4);
-
-        // ζ(-2) = 0
-        let z_neg2 = zeta::<f64>(-2.0).expect("Test/example failed");
-        assert_relative_eq!(z_neg2, 0.0, epsilon = 1e-10);
-
-        // ζ(-3) = 1/120
-        let z_neg3 = zeta::<f64>(-3.0).expect("Test/example failed");
-        assert_relative_eq!(z_neg3, 1.0 / 120.0, epsilon = 1e-10);
+    #[test]
+    fn test_zeta_near_pole() {
+        // ζ(1 + ε) = 1/ε + γ + O(ε)
+        let euler_gamma = 0.577_215_664_901_532_9;
+        let eps = 1e-8;
+        assert_rel(
+            zeta::<f64>(1.0 + eps).expect("zeta(1+eps)"),
+            1.0 / ((1.0 + eps) - 1.0) + euler_gamma,
+            1e-14,
+        );
+        assert!(zeta::<f64>(1.0).expect("zeta(1)").is_infinite());
     }
 
     #[test]
     fn test_zeta_large_values() {
-        // ζ(20) ≈ 1.0000
-        let z20 = zeta::<f64>(20.0).expect("Test/example failed");
-        assert!(z20 > 1.0 && z20 < 1.0001);
-
+        // ζ(20) = 1.0000009539620338727...
+        let z20 = zeta::<f64>(20.0).expect("zeta(20)");
+        assert_rel(z20, 1.000_000_953_962_033_8, 2e-16);
         // As s → ∞, ζ(s) → 1
-        let z100 = zeta::<f64>(100.0).expect("Test/example failed");
-        assert!((z100 - 1.0).abs() < 1e-30);
+        assert_eq!(zeta::<f64>(100.0).expect("zeta(100)"), 1.0);
+        assert_eq!(zeta::<f64>(f64::INFINITY).expect("zeta(inf)"), 1.0);
     }
 
     #[test]
     fn test_zetac_special_values() {
-        // ζ(2) - 1 = π²/6 - 1
-        let zc2 = zetac::<f64>(2.0).expect("Test/example failed");
-        assert_relative_eq!(zc2, PI * PI / 6.0 - 1.0, epsilon = 1e-4);
-
-        // ζ(4) - 1 = π⁴/90 - 1
-        let zc4 = zetac::<f64>(4.0).expect("Test/example failed");
-        assert_relative_eq!(zc4, PI.powi(4) / 90.0 - 1.0, epsilon = 1e-4);
-
-        // ζ(0) - 1 = -1/2 - 1 = -3/2, but our implementation might be returning NaN for this special case
-        // This is a known limitation
-
-        // For large s, zetac should approach 0
-        let zc50 = zetac::<f64>(50.0).expect("Test/example failed");
-        assert!(zc50.abs() < 1e-15);
+        assert_rel(
+            zetac::<f64>(2.0).expect("zetac(2)"),
+            0.644_934_066_848_226_4,
+            1e-15,
+        );
+        assert_rel(
+            zetac::<f64>(4.0).expect("zetac(4)"),
+            0.082_323_233_711_138_19,
+            1e-15,
+        );
+        assert_eq!(zetac::<f64>(0.0).expect("zetac(0)"), -1.5);
+        // ζ(50) − 1 = 8.8817842109308162e-16 (≈ 2^-50)
+        assert_rel(
+            zetac::<f64>(50.0).expect("zetac(50)"),
+            8.881_784_210_930_816e-16,
+            1e-14,
+        );
     }
 
     #[test]
     fn test_hurwitz_zeta_special_values() {
         // ζ(2, 1) = ζ(2) = π²/6
-        let hz2_1 = hurwitz_zeta::<f64>(2.0, 1.0).expect("Test/example failed");
-        assert_relative_eq!(hz2_1, PI * PI / 6.0, epsilon = 1e-4);
-
-        // ζ(2, 0.5) = 4·ζ(2) = 2π²/3
-        let hz2_half = hurwitz_zeta::<f64>(2.0, 0.5).expect("Test/example failed");
-        assert_relative_eq!(hz2_half, 2.0 * PI * PI / 3.0, epsilon = 1e-4);
-
-        // Special values that can be computed exactly
-        let hz2_2 = hurwitz_zeta::<f64>(2.0, 2.0).expect("Test/example failed");
-        let expected = PI * PI / 6.0 - 1.0;
-        assert_relative_eq!(hz2_2, expected, epsilon = 1e-4);
+        assert_rel(
+            hurwitz_zeta::<f64>(2.0, 1.0).expect("hz"),
+            PI * PI / 6.0,
+            2e-16,
+        );
+        // ζ(2, 1/2) = 3 ζ(2) = π²/2
+        assert_rel(
+            hurwitz_zeta::<f64>(2.0, 0.5).expect("hz"),
+            PI * PI / 2.0,
+            1e-15,
+        );
+        // ζ(2, 2) = ζ(2) − 1
+        assert_rel(
+            hurwitz_zeta::<f64>(2.0, 2.0).expect("hz"),
+            PI * PI / 6.0 - 1.0,
+            1e-15,
+        );
+        // ζ(0, q) = 1/2 − q
+        assert_rel(hurwitz_zeta::<f64>(0.0, 3.25).expect("hz"), -2.75, 1e-15);
+        // explicit errors / poles instead of silent numbers
+        assert!(hurwitz_zeta::<f64>(-1.5, 0.25).is_err());
+        // ζ(−1, 1/2) = −B_2(1/2)/2 = 1/24
+        assert_rel(
+            hurwitz_zeta::<f64>(-1.0, 0.5).expect("hz"),
+            1.0 / 24.0,
+            1e-15,
+        );
+        assert!(hurwitz_zeta::<f64>(2.5, -1.5).is_err());
+        assert!(hurwitz_zeta::<f64>(0.5, -1.5).is_err());
+        assert!(hurwitz_zeta::<f64>(2.0, 0.0).expect("pole").is_infinite());
+        assert!(hurwitz_zeta::<f64>(2.0, -3.0).expect("pole").is_infinite());
+        // integer s with negative non-integer q: ζ(2, −1/2) = 4 + ζ(2, 1/2)
+        assert_rel(
+            hurwitz_zeta::<f64>(2.0, -0.5).expect("hz"),
+            4.0 + PI * PI / 2.0,
+            1e-15,
+        );
     }
 
     #[test]
     fn test_hurwitz_zeta_consistency() {
-        // Check that hurwitz_zeta is consistent with zeta
         let s = 3.5;
-        let hz_s_1 = hurwitz_zeta::<f64>(s, 1.0).expect("Test/example failed");
-        let z_s = zeta::<f64>(s).expect("Test/example failed");
-        assert_relative_eq!(hz_s_1, z_s, epsilon = 1e-4);
-
-        // For q = 2, ζ(s, 2) = ζ(s) - 1
-        let hz_s_2 = hurwitz_zeta::<f64>(s, 2.0).expect("Test/example failed");
-        let zc_s = zetac::<f64>(s).expect("Test/example failed");
-        assert_relative_eq!(hz_s_2, zc_s, epsilon = 1e-4);
+        let hz_s_1 = hurwitz_zeta::<f64>(s, 1.0).expect("hz");
+        let z_s = zeta::<f64>(s).expect("zeta");
+        assert_rel(hz_s_1, z_s, 2e-16);
+        // ζ(s, 2) = ζ(s) − 1
+        let hz_s_2 = hurwitz_zeta::<f64>(s, 2.0).expect("hz");
+        let zc_s = zetac::<f64>(s).expect("zetac");
+        assert_rel(hz_s_2, zc_s, 1e-15);
     }
 
     #[test]
     fn test_zetac_consistency() {
-        // Check that zetac is consistent with zeta - 1
         let s = 3.5;
-        let zc_s = zetac::<f64>(s).expect("Test/example failed");
-        let z_s = zeta::<f64>(s).expect("Test/example failed");
-        assert_relative_eq!(zc_s, z_s - 1.0, epsilon = 1e-4);
+        let zc_s = zetac::<f64>(s).expect("zetac");
+        let z_s = zeta::<f64>(s).expect("zeta");
+        assert_rel(zc_s, z_s - 1.0, 1e-15);
+        // for large s, zetac keeps relative accuracy where zeta − 1 is 0
+        let zc_large = zetac::<f64>(60.0).expect("zetac(60)");
+        assert_rel(zc_large, 8.673_617_380_119_933e-19, 1e-15);
+    }
 
-        // For very large s, zetac should be more accurate than zeta - 1
-        let s_large = 60.0;
-        let zc_large = zetac::<f64>(s_large).expect("Test/example failed");
-        assert!(zc_large > 0.0 && zc_large < 1e-15);
+    #[test]
+    fn test_f32_inputs() {
+        let z2 = zeta::<f32>(2.0).expect("zeta f32");
+        assert_eq!(z2, (PI * PI / 6.0) as f32);
+        let zc = zetac::<f32>(30.0).expect("zetac f32");
+        assert_eq!(zc, 9.313_274_324_196_682e-10_f64 as f32);
     }
 }

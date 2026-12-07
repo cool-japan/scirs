@@ -490,20 +490,12 @@ fn compute_paa(_timeseries: &Array1<f64>, nsegments: usize) -> Result<Array1<f64
 
 #[allow(dead_code)]
 fn compute_gaussian_breakpoints(_alphabetsize: usize) -> Array1<f64> {
-    // Compute breakpoints based on Gaussian distribution
-    // This is a simplified version - would use proper quantile function
-
+    // Equiprobable Gaussian breakpoints Φ⁻¹(i / alphabet_size), exact to double precision
     let mut breakpoints = Array1::zeros(_alphabetsize - 1);
 
     for i in 0.._alphabetsize - 1 {
         let quantile = (i + 1) as f64 / _alphabetsize as f64;
-        // Simplified inverse normal - in practice would use proper implementation
-        let breakpoint = if quantile < 0.5 {
-            -(1.0 - 2.0 * quantile).sqrt()
-        } else {
-            (2.0 * quantile - 1.0).sqrt()
-        };
-        breakpoints[i] = breakpoint;
+        breakpoints[i] = scirs2_core::numeric::erf::norm_ppf(quantile);
     }
 
     breakpoints
@@ -636,4 +628,23 @@ pub fn compute_reconstruction_error(original: &Array1<f64>, reconstructed: &Arra
         sse += e * e;
     }
     (sse / n as f64).sqrt()
+}
+
+#[cfg(test)]
+mod inverse_normal_tests {
+    use super::*;
+
+    // python3 -I -c "from mpmath import mp, mpf, erfinv; mp.dps = 50;
+    //   q = lambda p: mp.sqrt(2) * erfinv(2 * mpf(p) - 1);
+    //   print([mp.nstr(q(mpf(i) / 4), 20) for i in range(1, 4)])"   (mpmath 1.3.0)
+    // The old stand-in (+-sqrt(|2p - 1|)) gave +-0.7071 instead of +-0.6745.
+    #[test]
+    fn gaussian_breakpoints_are_exact_quantiles() {
+        let bp = compute_gaussian_breakpoints(4);
+        assert_eq!(bp.len(), 3);
+        let want = 0.6744897501960817_f64;
+        assert!(((bp[0] + want) / want).abs() < 1e-12, "got {}", bp[0]);
+        assert!(bp[1].abs() < 1e-15);
+        assert!(((bp[2] - want) / want).abs() < 1e-12, "got {}", bp[2]);
+    }
 }

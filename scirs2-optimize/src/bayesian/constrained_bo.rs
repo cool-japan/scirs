@@ -48,6 +48,7 @@
 //! ```
 
 use scirs2_core::ndarray::{Array1, Array2};
+use scirs2_core::numeric::erf::{norm_cdf, norm_pdf};
 use scirs2_core::random::rngs::StdRng;
 use scirs2_core::random::{Rng, RngExt, SeedableRng};
 
@@ -56,32 +57,6 @@ use crate::error::{OptimizeError, OptimizeResult};
 use super::acquisition::{AcquisitionFn, ExpectedImprovement};
 use super::gp::{GpSurrogate, GpSurrogateConfig, RbfKernel};
 use super::sampling::{generate_samples, SamplingStrategy};
-
-// ---------------------------------------------------------------------------
-// Normal CDF helper (duplicate from acquisition.rs to keep this module self-contained)
-// ---------------------------------------------------------------------------
-
-fn erf_approx(x: f64) -> f64 {
-    let a1 = 0.254829592_f64;
-    let a2 = -0.284496736_f64;
-    let a3 = 1.421413741_f64;
-    let a4 = -1.453152027_f64;
-    let a5 = 1.061405429_f64;
-    let p = 0.3275911_f64;
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let x_abs = x.abs();
-    let t = 1.0 / (1.0 + p * x_abs);
-    let poly = (((a5 * t + a4) * t + a3) * t + a2) * t + a1;
-    sign * (1.0 - poly * t * (-x_abs * x_abs).exp())
-}
-
-fn norm_cdf(z: f64) -> f64 {
-    0.5 * (1.0 + erf_approx(z / std::f64::consts::SQRT_2))
-}
-
-fn norm_pdf(z: f64) -> f64 {
-    (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt()
-}
 
 // ---------------------------------------------------------------------------
 // Black-box constraint
@@ -780,7 +755,9 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::super::acquisition::tail_reference;
     use super::*;
+    use scirs2_core::ndarray::array;
 
     fn make_constraint(threshold: f64) -> BlackBoxConstraint {
         BlackBoxConstraint {
@@ -968,5 +945,84 @@ mod tests {
         let val = efi.evaluate(&xq.view(), &gp, &[]).expect("eval");
         assert!(val.is_finite(), "EFI should be finite, got {}", val);
         assert!(val >= 0.0, "EFI should be non-negative, got {}", val);
+    }
+    // ── far-tail checks of the exact normal kernels, driven through the GPs ──
+
+    /// A constraint GP whose prediction at `x = 10` has `mu / sigma` close to `8 * sign`.
+    fn tail_gp(sign: f64) -> GpSurrogate {
+        let pattern = [-0.5_f64, 0.5, 0.0, 0.25, -0.25];
+        // population std of the pattern; the GP standardises its targets by it
+        let std = (pattern.iter().map(|v| v * v).sum::<f64>() / 5.0).sqrt();
+        let g = Array1::from_vec(pattern.iter().map(|v| sign * 8.0 * std + v).collect());
+        let x = Array2::from_shape_vec((5, 1), vec![0.0, 1.0, 2.0, 3.0, 4.0]).expect("shape");
+        let mut gp = GpSurrogate::new(
+            Box::new(RbfKernel::default()),
+            GpSurrogateConfig {
+                optimize_hyperparams: false,
+                noise_variance: 1e-4,
+                ..Default::default()
+            },
+        );
+        gp.fit(&x, &g).expect("fit");
+        gp
+    }
+
+    #[test]
+    fn test_probability_of_feasibility_far_lower_tail() {
+        // g ~ +8 sigma above zero, so P(g <= 0) = Phi(-mu/sigma) is a far-tail value.
+        // Reference: independent continued fraction (validated against mpmath
+        // `ncdf(-8) = 6.2209605742717841e-16` in acquisition::tests).
+        let gp = tail_gp(1.0);
+        let x = array![10.0];
+        let (mu, sigma) = gp.predict_single(&x.view()).expect("predict");
+        let t = mu / sigma;
+        assert!((6.0..11.0).contains(&t), "t = {t}");
+        let pof = ProbabilityOfFeasibility::evaluate(&x.view(), &gp).expect("pof");
+        let want = tail_reference::lower_tail_cdf(t);
+        assert!(
+            ((pof - want) / want).abs() < 1e-12,
+            "pof {pof:e} vs {want:e} (t = {t})"
+        );
+    }
+
+    #[test]
+    fn test_expected_violation_far_lower_tail() {
+        // g ~ -8 sigma: E[max(g, 0)] = sigma (phi(8) - 8 Phi(-8)) = sigma * 7.55e-17.
+        let cs = ConstraintSurrogate {
+            gp: tail_gp(-1.0),
+            idx: 0,
+        };
+        let x = array![10.0];
+        let (mu, sigma) = cs.gp.predict_single(&x.view()).expect("predict");
+        let t = -mu / sigma;
+        assert!((6.0..11.0).contains(&t), "t = {t}");
+        let ev = cs.predict_expected_violation(&x.view()).expect("ev");
+        let want = sigma * tail_reference::ei_per_sigma(t);
+        assert!(
+            ((ev - want) / want).abs() < 1e-12,
+            "ev {ev:e} vs {want:e} (t = {t})"
+        );
+    }
+
+    #[test]
+    fn test_expected_feasible_improvement_far_lower_tail() {
+        // Objective GP with z = -8 exactly (best = mu + xi - 8 sigma) times a far-tail PoF.
+        let obj = tail_gp(1.0);
+        let con = tail_gp(1.0);
+        let x = array![10.0];
+        let (mu, sigma) = obj.predict_single(&x.view()).expect("predict");
+        let xi = 0.01;
+        let f_best = mu + xi - 8.0 * sigma;
+        let z = (f_best - mu - xi) / sigma;
+        let (mu_g, sigma_g) = con.predict_single(&x.view()).expect("predict");
+        let t_g = mu_g / sigma_g;
+        let efi = ExpectedFeasibleImprovement::new(f_best, xi)
+            .evaluate(&x.view(), &obj, &[&con])
+            .expect("efi");
+        let want = sigma * tail_reference::ei_per_sigma(-z) * tail_reference::lower_tail_cdf(t_g);
+        assert!(
+            ((efi - want) / want).abs() < 1e-11,
+            "efi {efi:e} vs {want:e}"
+        );
     }
 }

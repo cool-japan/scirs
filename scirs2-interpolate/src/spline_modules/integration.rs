@@ -4,10 +4,10 @@
 //! basic integration within the spline domain and extrapolation-aware integration
 //! for compatibility with SciPy's CubicSpline.
 
-use crate::error::{InterpolateError, InterpolateResult};
-use crate::traits::InterpolationFloat;
 use super::core::CubicSpline;
 use super::types::IntegrationRegion;
+use crate::error::{InterpolateError, InterpolateResult};
+use crate::traits::InterpolationFloat;
 
 impl<F: InterpolationFloat + ToString> CubicSpline<F> {
     /// Integrate the spline from a to b
@@ -116,7 +116,10 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
     /// Integrate the spline from a to b with extrapolation support
     ///
     /// This enhanced integration method supports extrapolation when integration bounds
-    /// extend beyond the spline domain, providing full SciPy compatibility.
+    /// extend beyond the spline domain.  Note that the extrapolation models differ from
+    /// SciPy: SciPy's `CubicSpline.integrate` continues the end cubic pieces (or wraps
+    /// around for periodic splines), whereas `Extrapolate` here continues the spline
+    /// linearly with the end slope and `Nearest` holds the end value constant.
     ///
     /// # Arguments
     ///
@@ -177,11 +180,9 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
         let extrapolate_mode = extrapolate.unwrap_or(crate::interp1d::ExtrapolateMode::Error);
 
         match extrapolate_mode {
-            crate::interp1d::ExtrapolateMode::Error => {
-                Err(InterpolateError::OutOfBounds(
-                    "Integration bounds outside interpolation range and extrapolate=false".to_string(),
-                ))
-            }
+            crate::interp1d::ExtrapolateMode::Error => Err(InterpolateError::OutOfBounds(
+                "Integration bounds outside interpolation range and extrapolate=false".to_string(),
+            )),
             crate::interp1d::ExtrapolateMode::Extrapolate => {
                 self.integrate_with_linear_extrapolation(a, b)
             }
@@ -218,41 +219,10 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
         let dx1 = x1 - x_base;
         let dx2 = x2 - x_base;
 
-        let a = self.coeffs()[[segment, 0]];
-        let b = self.coeffs()[[segment, 1]];
-        let c = self.coeffs()[[segment, 2]];
-        let d = self.coeffs()[[segment, 3]];
-
-        // Convert constants
-        let two = F::from_f64(2.0).ok_or_else(|| {
-            InterpolateError::ComputationError(
-                "Failed to convert constant 2.0 to float type".to_string(),
-            )
-        })?;
-        let three = F::from_f64(3.0).ok_or_else(|| {
-            InterpolateError::ComputationError(
-                "Failed to convert constant 3.0 to float type".to_string(),
-            )
-        })?;
-        let four = F::from_f64(4.0).ok_or_else(|| {
-            InterpolateError::ComputationError(
-                "Failed to convert constant 4.0 to float type".to_string(),
-            )
-        })?;
-
-        // Antiderivative of a + b*dx + c*dx^2 + d*dx^3 is:
-        // a*dx + b*dx^2/2 + c*dx^3/3 + d*dx^4/4
-        let antiderivative = |dx: F| -> InterpolateResult<F> {
-            Ok(a * dx
-                + b * dx * dx / two
-                + c * dx * dx * dx / three
-                + d * dx * dx * dx * dx / four)
-        };
-
-        let upper = antiderivative(dx2)?;
-        let lower = antiderivative(dx1)?;
-
-        Ok(upper - lower)
+        // Primitive of the piece in scaled Hermite form (valid for any knot spacing)
+        let piece = self.hermite_piece(segment);
+        let result = piece.primitive(dx2) - piece.primitive(dx1);
+        super::evaluation::check_representable(result, "spline integral")
     }
 
     /// Integrate with linear extrapolation beyond domain boundaries

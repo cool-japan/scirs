@@ -560,7 +560,7 @@ pub use extrapolation_trait::{
     neville_eval, reflect_into_domain, ClosureInterpolator, Extrapolate, ExtrapolationBehavior,
 };
 
-pub use advanced::akima::{make_akima_spline, AkimaSpline};
+pub use advanced::akima::{make_akima_spline, make_makima_spline, AkimaMethod, AkimaSpline};
 pub use advanced::barycentric::{
     make_barycentric_interpolator, BarycentricInterpolator, BarycentricTriangulation,
 };
@@ -794,8 +794,8 @@ pub use spatial::balltree::BallTree;
 pub use spatial::kdtree::KdTree;
 pub use spatial::{AdvancedSimdOps, SimdBenchmark};
 pub use spline::{
-    cubic_spline_scipy, interp1d_scipy, make_interp_spline, CubicSpline, CubicSplineBuilder,
-    SplineBoundaryCondition,
+    cubic_spline_scipy, interp1d_scipy, interp1d_scipy_with, make_interp_spline, CubicSpline,
+    CubicSplineBuilder, Interp1dFill, SplineBoundaryCondition,
 };
 pub use statistical::{
     make_auto_kde_interpolator,

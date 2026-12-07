@@ -6,6 +6,7 @@
 use super::types::*;
 use crate::error::{SignalError, SignalResult};
 use scirs2_core::ndarray::{Array1, Array2, Axis};
+use scirs2_core::numeric::erf::norm_isf;
 
 /// Recursive system identification for online applications
 ///
@@ -272,7 +273,7 @@ impl RecursiveSysId {
     /// * Vector of (lower, upper) confidence interval pairs
     pub fn get_confidence_intervals(&self, confidence_level: f64) -> Vec<(f64, f64)> {
         let alpha = 1.0 - confidence_level;
-        let z_score = normal_inverse_cdf(1.0 - alpha / 2.0); // Approximate normal quantile
+        let z_score = norm_isf(alpha / 2.0); // two-sided critical value, exact upper tail
 
         let std_errors = self.get_uncertainties();
 
@@ -337,68 +338,33 @@ impl RecursiveSysId {
     }
 }
 
-/// Approximate normal inverse CDF for confidence intervals
-fn normal_inverse_cdf(p: f64) -> f64 {
-    // Beasley-Springer-Moro approximation for normal quantile
-    let a0 = -3.969683028665376e+01;
-    let a1 = 2.209460984245205e+02;
-    let a2 = -2.759285104469687e+02;
-    let a3 = 1.383577518672690e+02;
-    let a4 = -3.066479806614716e+01;
-    let a5 = 2.506628277459239e+00;
-
-    let b1 = -5.447609879822406e+01;
-    let b2 = 1.615858368580409e+02;
-    let b3 = -1.556989798598866e+02;
-    let b4 = 6.680131188771972e+01;
-    let b5 = -1.328068155288572e+01;
-
-    let c0 = -7.784894002430293e-03;
-    let c1 = -3.223964580411365e-01;
-    let c2 = -2.400758277161838e+00;
-    let c3 = -2.549732539343734e+00;
-    let c4 = 4.374664141464968e+00;
-    let c5 = 2.938163982698783e+00;
-
-    let d1 = 7.784695709041462e-03;
-    let d2 = 3.224671290700398e-01;
-    let d3 = 2.445134137142996e+00;
-    let d4 = 3.754408661907416e+00;
-
-    let p_low = 0.02425;
-    let p_high = 1.0 - p_low;
-
-    let q = if p < p_low {
-        p
-    } else if p > p_high {
-        1.0 - p
-    } else {
-        0.5 - (p - 0.5).abs()
-    };
-
-    let (x, sign) = if p < p_low {
-        let r = (-2.0 * q.ln()).sqrt();
-        let x = (((((c5 * r + c4) * r + c3) * r + c2) * r + c1) * r + c0)
-            / ((((d4 * r + d3) * r + d2) * r + d1) * r + 1.0);
-        (x, -1.0)
-    } else if p > p_high {
-        let r = (-2.0 * q.ln()).sqrt();
-        let x = (((((c5 * r + c4) * r + c3) * r + c2) * r + c1) * r + c0)
-            / ((((d4 * r + d3) * r + d2) * r + d1) * r + 1.0);
-        (x, 1.0)
-    } else {
-        let r = (p - 0.5) * (p - 0.5);
-        let x = (p - 0.5) * (((((a5 * r + a4) * r + a3) * r + a2) * r + a1) * r + a0)
-            / (((((b5 * r + b4) * r + b3) * r + b2) * r + b1) * r + 1.0);
-        (x, 1.0)
-    };
-
-    sign * x
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_confidence_interval_critical_values_match_scipy() {
+        // Truth (SciPy 1.17.0):
+        //   python3 -c "import scipy.stats as st; [print(repr(float(st.norm.isf((1.0 - l) / 2.0))))
+        //   for l in (0.95, 0.999999, 0.9999999998)]"
+        let config = EnhancedSysIdConfig::recursive();
+        let recursive_id = RecursiveSysId::new(Array1::from_vec(vec![0.0, 0.0]), &config);
+        let std_errors = recursive_id.get_uncertainties();
+        assert!(std_errors[0] > 0.0);
+        let cases = [
+            (0.95_f64, 1.959_963_984_540_054_f64),
+            (0.999_999, 4.891_638_475_692_932_5),
+            (0.999_999_999_8, 6.361_340_889_697_422),
+        ];
+        for (level, want) in cases {
+            let ci = recursive_id.get_confidence_intervals(level);
+            let z = (ci[0].1 - ci[0].0) / (2.0 * std_errors[0]);
+            assert!(
+                ((z - want) / want).abs() < 1e-12,
+                "z({level}) = {z:e}, want {want:e}"
+            );
+        }
+    }
 
     #[test]
     fn test_recursive_creation() {

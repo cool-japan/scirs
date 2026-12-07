@@ -15,30 +15,6 @@ use crate::survival::{CoxPH, KaplanMeier, NelsonAalen};
 use scirs2_core::ndarray::Array2;
 
 // ---------------------------------------------------------------------------
-// Normal quantile (Beasley-Springer-Moro rational approximation)
-// ---------------------------------------------------------------------------
-
-fn norm_ppf(p: f64) -> f64 {
-    let p = p.clamp(1e-15, 1.0 - 1e-15);
-    let q = p - 0.5;
-    if q.abs() <= 0.42 {
-        let r = q * q;
-        q * ((((-25.445_87 * r + 41.391_663) * r - 18.615_43) * r + 2.506_628)
-            / ((((3.130_347 * r - 21.060_244) * r + 23.083_928) * r - 8.476_377) * r + 1.0))
-    } else {
-        let r = if q < 0.0 { p } else { 1.0 - p };
-        let r = (-r.ln()).sqrt();
-        let x = (((2.321_213_5 * r + 4.850_091_7) * r - 2.297_460_0) * r - 2.787_688_0)
-            / ((1.637_547_9 * r + 3.543_889_2) * r + 1.0);
-        if q < 0.0 {
-            -x
-        } else {
-            x
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // KMCurve
 // ---------------------------------------------------------------------------
 
@@ -76,11 +52,8 @@ impl KMCurve {
     /// # Returns
     /// `(lower, upper)` – both in \[0, 1\].
     pub fn confidence_interval(&self, t: f64, alpha: f64) -> StatsResult<(f64, f64)> {
-        if alpha <= 0.0 || alpha >= 1.0 {
-            return Err(StatsError::InvalidArgument(format!(
-                "alpha must be in (0, 1), got {alpha}"
-            )));
-        }
+        // NaN is rejected too (it slipped through `alpha <= 0 || alpha >= 1`).
+        crate::level_validation::check_open_unit("alpha", alpha)?;
         let s = self.survival_function(t);
         if s <= 0.0 || s >= 1.0 {
             return Ok((s.clamp(0.0, 1.0), s.clamp(0.0, 1.0)));
@@ -108,7 +81,7 @@ impl KMCurve {
             return Ok((s, s));
         }
 
-        let z = norm_ppf(1.0 - alpha / 2.0);
+        let z = scirs2_core::numeric::erf::norm_isf(alpha / 2.0);
         let ln_s = s.ln();
         let se_ll = (greenwood / (ln_s * ln_s)).sqrt();
         let log_log_s = (-ln_s).ln();
@@ -244,11 +217,8 @@ impl NACurve {
     /// # Returns
     /// `(lower, upper)`.
     pub fn confidence_interval(&self, t: f64, alpha: f64) -> StatsResult<(f64, f64)> {
-        if alpha <= 0.0 || alpha >= 1.0 {
-            return Err(StatsError::InvalidArgument(format!(
-                "alpha must be in (0, 1), got {alpha}"
-            )));
-        }
+        // NaN is rejected too (it slipped through `alpha <= 0 || alpha >= 1`).
+        crate::level_validation::check_open_unit("alpha", alpha)?;
         let s = self.survival_function(t);
         if s <= 0.0 || s >= 1.0 {
             return Ok((s.clamp(0.0, 1.0), s.clamp(0.0, 1.0)));
@@ -276,7 +246,7 @@ impl NACurve {
         }
 
         let h = -s.ln();
-        let z = norm_ppf(1.0 - alpha / 2.0);
+        let z = scirs2_core::numeric::erf::norm_isf(alpha / 2.0);
         let se = var_h.sqrt();
 
         // Log-transform CI for H: (H / c, H * c) where c = exp(z se / H)

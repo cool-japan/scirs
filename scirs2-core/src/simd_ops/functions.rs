@@ -143,12 +143,15 @@ pub trait SimdUnifiedOps: Sized + Copy + PartialOrd + Zero {
     /// More numerically stable than 1 - erf(x) for large x
     fn simd_erfc(a: &ArrayView1<Self>) -> Array1<Self>;
     /// Element-wise inverse error function erfinv(y) such that erf(erfinv(y)) = y
-    /// Critical for inverse normal CDF (probit function): Φ⁻¹(p) = √2 * erfinv(2p - 1)
+    /// (scalar kernel: [`crate::numeric::erf::erfinv`], relative error < 1e-15).
+    /// For the normal quantile use [`crate::numeric::erf::norm_ppf`] rather than
+    /// √2 * erfinv(2p - 1), which cancels for p below ~1e-16.
     /// Domain: (-1, 1), Range: (-∞, ∞)
     /// Properties: erfinv(0)=0, erfinv(-y)=-erfinv(y) (odd function)
     fn simd_erfinv(a: &ArrayView1<Self>) -> Array1<Self>;
     /// Element-wise inverse complementary error function erfcinv(y) such that erfc(erfcinv(y)) = y
-    /// More numerically stable than erfinv(1-y) for y close to 0
+    /// Accurate for y close to 0, where erfinv(1-y) is useless
+    /// (scalar kernel: [`crate::numeric::erf::erfcinv`], relative error < 1e-15).
     /// Domain: (0, 2), Range: (-∞, ∞)
     fn simd_erfcinv(a: &ArrayView1<Self>) -> Array1<Self>;
     /// Element-wise sigmoid (logistic) function: σ(x) = 1 / (1 + exp(-x))

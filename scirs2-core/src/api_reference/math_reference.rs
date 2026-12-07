@@ -343,14 +343,16 @@ static MATH_REFERENCES: [MathReference; 20] = [
             Central Limit Theorem. Characterized by mean (mu) and standard deviation (sigma). \
             The standard normal (mu=0, sigma=1) CDF is denoted Phi(x).",
         formula: "PDF: f(x) = (1 / (sigma sqrt(2 pi))) exp(-(x - mu)^2 / (2 sigma^2)). \
-            CDF: Phi(x) = 0.5 (1 + erf((x - mu) / (sigma sqrt(2)))). \
-            PPF (quantile): uses Acklam's rational approximation (9-15 digit precision). \
+            CDF: Phi(x) = 0.5 erfc(-(x - mu) / (sigma sqrt(2))) (no cancellation in the lower tail). \
+            PPF (quantile): mu + sigma Phi^{-1}(p), with Phi^{-1} = numeric::erf::norm_ppf \
+            (Wichura AS241 start + one Newton step, relative error < 1e-15; use norm_isf for \
+            upper-tail probabilities). \
             MGF: M(t) = exp(mu t + sigma^2 t^2 / 2). \
             Entropy: H = 0.5 ln(2 pi e sigma^2).",
-        complexity: "PDF: O(1). CDF: O(1) via rational approximation of erf. Random sampling: O(1) Box-Muller.",
+        complexity: "PDF: O(1). CDF: O(1) via libm erfc. PPF: O(1). Random sampling: O(1) Box-Muller.",
         references: &[
             "Abramowitz & Stegun, 'Handbook of Mathematical Functions', Ch. 26",
-            "Acklam, 'An algorithm for computing the inverse normal CDF', 2010",
+            "Wichura, 'Algorithm AS 241: The percentage points of the normal distribution', Applied Statistics 37, 1988",
         ],
     },
 ];

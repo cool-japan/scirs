@@ -77,37 +77,10 @@ pub struct PcrResult<F: Float> {
 // Normal CDF utility (reused from factor_adjusted_testing)
 // ============================================================================
 
-fn erfc_approx_hd<F: Float + FromPrimitive>(x: F) -> F {
-    let one = F::one();
-    let zero = F::zero();
-    let two = F::from_f64(2.0).unwrap_or(one);
-    if x < zero {
-        return two - erfc_approx_hd(-x);
-    }
-    let x_f64 = x.to_f64().unwrap_or(0.0);
-    if x_f64 > 8.0 {
-        return zero;
-    }
-    let t = one / (one + F::from_f64(0.3275911).unwrap_or(one) * x);
-    let a1 = F::from_f64(0.254829592).unwrap_or(one);
-    let a2 = F::from_f64(-0.284496736).unwrap_or(one);
-    let a3 = F::from_f64(1.421413741).unwrap_or(one);
-    let a4 = F::from_f64(-1.453152027).unwrap_or(one);
-    let a5 = F::from_f64(1.061405429).unwrap_or(one);
-    let poly = t * (a1 + t * (a2 + t * (a3 + t * (a4 + t * a5))));
-    poly * (-(x * x)).exp()
-}
-
-fn normal_cdf_hd<F: Float + FromPrimitive>(x: F) -> F {
-    let sqrt2 = F::from_f64(std::f64::consts::SQRT_2).unwrap_or(F::one());
-    let half = F::from_f64(0.5).unwrap_or(F::one());
-    half * erfc_approx_hd(-x / sqrt2)
-}
-
 fn normal_two_sided_pvalue_hd<F: Float + FromPrimitive>(z: F) -> F {
     let two = F::from_f64(2.0).unwrap_or(F::one());
     let abs_z = if z < F::zero() { -z } else { z };
-    let p = two * (F::one() - normal_cdf_hd(abs_z));
+    let p = two * scirs2_core::numeric::erf::norm_sf_generic(abs_z);
     if p < F::zero() {
         F::zero()
     } else if p > F::one() {

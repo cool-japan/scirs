@@ -652,7 +652,8 @@ impl CorrelationAnalyzer {
         // Compute confidence threshold if requested
         let confidence_threshold = config
             .confidence_level
-            .map(|conf_level| self.coherence_confidence_threshold(conf_level, n_windows));
+            .map(|conf_level| self.coherence_confidence_threshold(conf_level, n_windows))
+            .transpose()?;
 
         Ok(CoherenceResult {
             coherence,
@@ -862,57 +863,16 @@ impl CorrelationAnalyzer {
         n: usize,
         confidence_level: f64,
     ) -> CorrelationResult<(Array1<f64>, Array1<f64>)> {
-        let alpha = 1.0 - confidence_level;
-        let z_score = self.normal_quantile(1.0 - alpha / 2.0);
+        let z_score = crate::utils::normal_quantile::z_critical_checked(
+            "confidence_level",
+            confidence_level,
+        )?;
         let std_error = 1.0 / (n as f64).sqrt();
 
         let lower = correlations.mapv(|r| r - z_score * std_error);
         let upper = correlations.mapv(|r| r + z_score * std_error);
 
         Ok((lower, upper))
-    }
-
-    fn normal_quantile(&self, p: f64) -> f64 {
-        // Beasley-Springer-Moro algorithm approximation
-        if p <= 0.0 {
-            return f64::NEG_INFINITY;
-        }
-        if p >= 1.0 {
-            return f64::INFINITY;
-        }
-        if (p - 0.5).abs() < f64::EPSILON {
-            return 0.0;
-        }
-
-        let a = [
-            -3.969_683_028_665_376e1,
-            2.209_460_984_245_205e2,
-            -2.759_285_104_469_687e2,
-            1.383_577_518_672_69e2,
-            -3.066_479_806_614_716e1,
-            2.506_628_277_459_239,
-        ];
-
-        let b = [
-            -5.447_609_879_822_406e1,
-            1.615_858_368_580_409e2,
-            -1.556_989_798_598_866e2,
-            6.680_131_188_771_972e1,
-            -1.328_068_155_288_572e1,
-        ];
-
-        if !(0.02425..=0.97575).contains(&p) {
-            let q = if p < 0.5 { p } else { 1.0 - p };
-            let u = (-2.0 * q.ln()).sqrt();
-            let sign = if p < 0.5 { -1.0 } else { 1.0 };
-            sign * (a[0] + u * (a[1] + u * (a[2] + u * (a[3] + u * (a[4] + u * a[5])))))
-                / (1.0 + u * (b[0] + u * (b[1] + u * (b[2] + u * (b[3] + u * b[4])))))
-        } else {
-            let q = p - 0.5;
-            let r = q * q;
-            q * (a[0] + r * (a[1] + r * (a[2] + r * (a[3] + r * (a[4] + r * a[5])))))
-                / (1.0 + r * (b[0] + r * (b[1] + r * (b[2] + r * (b[3] + r * b[4])))))
-        }
     }
 
     fn compute_local_cost(&self, x: f64, y: f64, costfunction: DTWCostFunction) -> f64 {
@@ -1242,18 +1202,30 @@ impl CorrelationAnalyzer {
         Ok(result)
     }
 
-    fn coherence_confidence_threshold(&self, confidence_level: f64, nsegments: usize) -> f64 {
-        // Approximation for coherence confidence threshold
-        let alpha = 1.0 - confidence_level;
+    fn coherence_confidence_threshold(
+        &self,
+        confidence_level: f64,
+        nsegments: usize,
+    ) -> CorrelationResult<f64> {
+        // Approximation for coherence confidence threshold; the level is validated for every
+        // branch (the small-sample branch ignores it, but a bad level is still a caller error).
+        if !crate::utils::normal_quantile::in_open_unit(confidence_level) {
+            return Err(TimeSeriesError::InvalidInput(
+                crate::utils::normal_quantile::open_unit_message(
+                    "confidence_level",
+                    confidence_level,
+                ),
+            ));
+        }
         let dof = 2 * nsegments;
 
         // For large DOF, use chi-squared approximation
         if dof > 30 {
-            let z = self.normal_quantile(1.0 - alpha);
-            1.0 - (z * z / dof as f64).exp()
+            let z = scirs2_core::numeric::erf::norm_ppf(confidence_level);
+            Ok(1.0 - (z * z / dof as f64).exp())
         } else {
             // Conservative threshold for small samples
-            0.5
+            Ok(0.5)
         }
     }
 }

@@ -606,7 +606,11 @@ impl TransformationMonitor {
         }
         Ok(distance / max_len as f64)
     }
-    /// Chi-square test for categorical data drift detection
+    /// Chi-square test for drift detection: the pooled sample is binned at its
+    /// deciles, bins with an expected count of at most 5 in either sample are
+    /// left out, and the chi-square test of homogeneity is applied to the
+    /// 2 x K table of the remaining bins (K - 1 degrees of freedom). Returns
+    /// `(statistic, p-value)`; `(0, 1)` when fewer than two bins remain.
     fn chi_square_test(
         &self,
         reference: &ArrayView1<f64>,
@@ -640,25 +644,35 @@ impl TransformationMonitor {
         if ref_total == 0.0 || new_total == 0.0 {
             return Ok((0.0, 1.0));
         }
-        let mut chi_square = 0.0;
-        let mut degrees_of_freedom = 0;
+        // Counts of the bins whose expected count exceeds 5 in both samples.
+        let total = ref_total + new_total;
+        let mut used: Vec<(f64, f64)> = Vec::new();
         for i in 0..ref_freq.len() {
-            let observed_ref = ref_freq[i] * ref_total;
-            let observed_new = new_freq[i] * new_total;
+            let observed_ref = (ref_freq[i] * ref_total).round();
+            let observed_new = (new_freq[i] * new_total).round();
             let total_in_bin = observed_ref + observed_new;
-            let expected_ref_null = total_in_bin * ref_total / (ref_total + new_total);
-            let expected_new_null = total_in_bin * new_total / (ref_total + new_total);
-            if expected_ref_null > 5.0 && expected_new_null > 5.0 {
-                chi_square += (observed_ref - expected_ref_null).powi(2) / expected_ref_null;
-                chi_square += (observed_new - expected_new_null).powi(2) / expected_new_null;
-                degrees_of_freedom += 1;
+            if total_in_bin * ref_total / total > 5.0 && total_in_bin * new_total / total > 5.0 {
+                used.push((observed_ref, observed_new));
             }
         }
-        let p_value = if degrees_of_freedom > 0 {
-            self.chi_square_cdf_complement(chi_square, degrees_of_freedom as f64)
-        } else {
-            1.0
-        };
+        // Chi-square test of homogeneity on the 2 x K table of the retained
+        // bins: K - 1 degrees of freedom, and nothing to test with one bin.
+        if used.len() < 2 {
+            return Ok((0.0, 1.0));
+        }
+        let used_ref: f64 = used.iter().map(|&(r, _)| r).sum();
+        let used_new: f64 = used.iter().map(|&(_, n)| n).sum();
+        let used_total = used_ref + used_new;
+        let mut chi_square = 0.0;
+        for &(observed_ref, observed_new) in &used {
+            let total_in_bin = observed_ref + observed_new;
+            let expected_ref = total_in_bin * used_ref / used_total;
+            let expected_new = total_in_bin * used_new / used_total;
+            chi_square += (observed_ref - expected_ref).powi(2) / expected_ref;
+            chi_square += (observed_new - expected_new).powi(2) / expected_new;
+        }
+        let degrees_of_freedom = used.len() - 1;
+        let p_value = self.chi_square_cdf_complement(chi_square, degrees_of_freedom as f64);
         Ok((chi_square, p_value))
     }
     /// Maximum Mean Discrepancy (MMD) test for distribution comparison
@@ -710,7 +724,10 @@ impl TransformationMonitor {
         let diff = x - y;
         (-diff * diff / (2.0 * bandwidth * bandwidth)).exp()
     }
-    /// Complement of chi-square CDF using improved approximations
+    /// Chi-square survival function `P(X > x)` for `df` degrees of freedom: the regularized
+    /// upper incomplete gamma function `Q(df / 2, x / 2)` from the workspace's one kernel
+    /// (`scirs2_core::numeric::gammainc`), exact to double precision for every `df` and in the
+    /// far tail. `x <= 0` gives 1; `df <= 0` gives 0.
     fn chi_square_cdf_complement(&self, x: f64, df: f64) -> f64 {
         if x <= 0.0 {
             return 1.0;
@@ -718,92 +735,7 @@ impl TransformationMonitor {
         if df <= 0.0 {
             return 0.0;
         }
-        if df >= 30.0 {
-            let h = 2.0 / (9.0 * df);
-            let z = ((x / df).powf(1.0 / 3.0) - (1.0 - h)) / h.sqrt();
-            return 0.5 * (1.0 - self.erf(z / 2.0_f64.sqrt()));
-        }
-        let alpha = df / 2.0;
-        let x_half = x / 2.0;
-        if x_half < alpha + 1.0 {
-            let mut term = x_half.powf(alpha) * (-x_half).exp();
-            let mut sum = term;
-            for k in 1..=50 {
-                term *= x_half / (alpha + k as f64);
-                sum += term;
-                if term / sum < 1e-10 {
-                    break;
-                }
-            }
-            let gamma_cdf = sum / self.gamma(alpha);
-            1.0 - gamma_cdf.min(1.0)
-        } else {
-            let a = alpha;
-            let b = x_half + 1.0 - a;
-            let c = 1e30;
-            let mut d = 1.0 / b;
-            let mut h = d;
-            for i in 1..=100 {
-                let an = -i as f64 * (i as f64 - a);
-                let b = b + 2.0;
-                d = an * d + b;
-                if d.abs() < 1e-30 {
-                    d = 1e-30;
-                }
-                let mut c = b + an / c;
-                if c.abs() < 1e-30 {
-                    c = 1e-30;
-                }
-                d = 1.0 / d;
-                let del = d * c;
-                h *= del;
-                if (del - 1.0).abs() < 1e-10 {
-                    break;
-                }
-            }
-            let gamma_cf = (-x_half).exp() * x_half.powf(a) * h / self.gamma(a);
-            gamma_cf.clamp(0.0, 1.0)
-        }
-    }
-    /// Error function approximation
-    fn erf(&self, x: f64) -> f64 {
-        let a1 = 0.254829592;
-        let a2 = -0.284496736;
-        let a3 = 1.421413741;
-        let a4 = -1.453152027;
-        let a5 = 1.061405429;
-        let p = 0.3275911;
-        let sign = if x >= 0.0 { 1.0 } else { -1.0 };
-        let x = x.abs();
-        let t = 1.0 / (1.0 + p * x);
-        let y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * (-x * x).exp();
-        sign * y
-    }
-    /// Gamma function using Lanczos approximation
-    fn gamma(&self, z: f64) -> f64 {
-        if z < 0.5 {
-            std::f64::consts::PI / ((std::f64::consts::PI * z).sin() * self.gamma(1.0 - z))
-        } else {
-            let g = 7.0;
-            let c = [
-                0.99999999999980993,
-                676.5203681218851,
-                -1259.1392167224028,
-                771.32342877765313,
-                -176.61502916214059,
-                12.507343278686905,
-                -0.13857109526572012,
-                9.9843695780195716e-6,
-                1.5056327351493116e-7,
-            ];
-            let z = z - 1.0;
-            let mut x = c[0];
-            for i in 1..c.len() {
-                x += c[i] / (z + i as f64);
-            }
-            let t = z + g + 0.5;
-            (2.0 * std::f64::consts::PI).sqrt() * t.powf(z + 0.5) * (-t).exp() * x
-        }
+        scirs2_core::numeric::gammainc::chi2_sf(x, df)
     }
     fn check_performance_alerts(&mut self, metrics: &PerformanceMetrics) -> Result<Vec<AlertType>> {
         let mut alerts = Vec::new();

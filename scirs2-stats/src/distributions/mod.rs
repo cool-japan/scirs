@@ -26,6 +26,7 @@ pub mod lognormal;
 pub mod multivariate;
 pub mod negative_binomial;
 pub mod normal;
+mod normal_tail;
 pub mod pareto;
 pub mod poisson;
 pub mod student_t;

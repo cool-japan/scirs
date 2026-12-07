@@ -103,7 +103,7 @@ pub struct OptionPosition {
 
 /// Standard-normal PDF φ(x) = exp(-x²/2) / √(2π).
 fn normal_pdf(x: f64) -> f64 {
-    (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt()
+    scirs2_core::numeric::erf::norm_pdf(x)
 }
 
 /// Black-Scholes call Greeks computed inline from first principles.

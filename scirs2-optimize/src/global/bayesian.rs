@@ -34,6 +34,7 @@
 use std::fmt;
 
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
+use scirs2_core::numeric::erf::{norm_cdf, norm_pdf};
 use scirs2_core::random::rngs::StdRng;
 use scirs2_core::random::SeedableRng;
 use scirs2_core::random::{Rng, RngExt};
@@ -325,11 +326,7 @@ impl AcquisitionFunction for ExpectedImprovement {
         }
 
         let z = (self.y_best - mean - self.xi) / std;
-        // Use approximation for normal CDF and PDF since erf is unstable
-        let norm_cdf = 0.5 * (1.0 + approx_erf(z * std::f64::consts::SQRT_2 / 2.0));
-        let norm_pdf = (-0.5 * z.powi(2)).exp() / (2.0 * std::f64::consts::PI).sqrt();
-
-        let ei = (self.y_best - mean - self.xi) * norm_cdf + std * norm_pdf;
+        let ei = (self.y_best - mean - self.xi) * norm_cdf(z) + std * norm_pdf(z);
 
         if ei < 0.0 {
             0.0
@@ -395,37 +392,13 @@ impl AcquisitionFunction for ProbabilityOfImprovement {
         }
 
         let z = (self.y_best - mean - self.xi) / std;
-        // Use approximation for normal CDF since erf is unstable
-        0.5 * (1.0 + approx_erf(z * std::f64::consts::SQRT_2 / 2.0))
+        norm_cdf(z)
     }
 
     fn gradient(&self, x: &ArrayView1<f64>) -> Option<Array1<f64>> {
         // For now, use numerical approximation
         None
     }
-}
-
-// Approximation of the error function (erf)
-// Abramowitz and Stegun formula 7.1.26
-#[allow(dead_code)]
-fn approx_erf(x: f64) -> f64 {
-    // Constants
-    let a1 = 0.254829592;
-    let a2 = -0.284496736;
-    let a3 = 1.421413741;
-    let a4 = -1.453152027;
-    let a5 = 1.061405429;
-    let p = 0.3275911;
-
-    // Save the sign of x
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let x = x.abs();
-
-    // A&S formula 7.1.26
-    let t = 1.0 / (1.0 + p * x);
-    let y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * (-x * x).exp();
-
-    sign * y
 }
 
 /// Acquisition function type enum for option selection
@@ -966,6 +939,37 @@ mod tests {
             (result.x[0] - 2.0).abs() < 1e-12,
             "Best x should be 2, got {}",
             result.x[0]
+        );
+    }
+    #[test]
+    fn test_expected_improvement_far_lower_tail() {
+        // z = -8 exactly (y_best = mean + xi - 8 std): EI = std * 7.5502624119465e-17 and
+        // PI = 6.2209605742717841e-16 (mpmath: npdf(-8) + (-8) ncdf(-8), ncdf(-8)).
+        let xs: Vec<Vec<f64>> = (0..6).map(|i| vec![i as f64 * 0.5]).collect();
+        let ys: Vec<f64> = xs.iter().map(|x| (x[0] - 1.0).powi(2)).collect();
+        let query = vec![4.0];
+        let make = || GaussianProcess::default(xs.clone(), ys.clone());
+        let probe = make();
+        let mean = probe.predict(&query);
+        let std = probe.predict_variance(&query).sqrt();
+        assert!(std > 1e-3, "std = {std}");
+        let xi = 0.01;
+        let y_best = mean + xi - 8.0 * std;
+        let x = array![4.0];
+
+        let ei = ExpectedImprovement::new(make(), y_best, xi).evaluate(&x.view());
+        let want_ei = crate::bayesian::acquisition::tail_reference::EI_PER_SIGMA_AT_MINUS_8;
+        assert!(
+            ((ei / std - want_ei) / want_ei).abs() < 1e-12,
+            "EI/std = {:e}, want {want_ei:e}",
+            ei / std
+        );
+
+        let pi = ProbabilityOfImprovement::new(make(), y_best, xi).evaluate(&x.view());
+        let want_pi = crate::bayesian::acquisition::tail_reference::CDF_AT_MINUS_8;
+        assert!(
+            ((pi - want_pi) / want_pi).abs() < 1e-12,
+            "PI = {pi:e}, want {want_pi:e}"
         );
     }
 }

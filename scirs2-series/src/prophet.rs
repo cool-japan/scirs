@@ -615,7 +615,7 @@ impl ProphetModel {
 
         // Prediction interval via bootstrapped residuals
         let sigma = p.sigma * scale;
-        let z95 = 1.96_f64;
+        let z95 = crate::utils::normal_quantile::Z_95;
         let yhat_lower: Array1<f64> = yhat.mapv(|v| v - z95 * sigma);
         let yhat_upper: Array1<f64> = yhat.mapv(|v| v + z95 * sigma);
 

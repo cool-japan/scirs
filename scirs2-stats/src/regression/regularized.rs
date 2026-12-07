@@ -101,6 +101,7 @@ where
     let max_iter = max_iter.unwrap_or(1000);
     let conf_level =
         conf_level.unwrap_or_else(|| F::from(0.95).expect("Failed to convert constant to float"));
+    crate::level_validation::check_open_unit("conf_level", conf_level)?;
 
     if alpha < F::zero() {
         return Err(StatsError::InvalidArgument(
@@ -196,15 +197,8 @@ where
     let residual_std_error = scirs2_core::numeric::Float::sqrt(mse);
 
     // Calculate standard errors for coefficients (approximate)
-    let std_errors = match calculate_ridge_std_errors(
-        &x_design.view(),
-        &residuals.view(),
-        alpha,
-        df_residuals,
-    ) {
-        Ok(se) => se,
-        Err(_) => Array1::<F>::zeros(p),
-    };
+    let std_errors =
+        calculate_ridge_std_errors(&x_design.view(), &residuals.view(), alpha, df_residuals)?;
 
     // Calculate t-values
     let t_values = calculate_t_values(&transformed_coefficients, &std_errors);
@@ -215,9 +209,7 @@ where
 
     // Calculate confidence intervals
     let mut conf_intervals = Array2::<F>::zeros((p, 2));
-    let z = norm_ppf(
-        F::from(0.5).expect("Failed to convert constant to float") * (F::one() + conf_level),
-    );
+    let z = two_sided_z("conf_level", conf_level)?;
 
     for i in 0..p {
         let margin = std_errors[i] * z;
@@ -458,9 +450,10 @@ where
     // Invert (X'X + alpha*I) to get (X'X + alpha*I)^-1
     let xtx_reg_inv = match inv(&xtx_reg.view(), None) {
         Ok(inv_result) => inv_result,
-        Err(_) => {
-            // If inversion fails, return zeros for standard errors
-            return Ok(Array1::<F>::zeros(p));
+        Err(e) => {
+            return Err(StatsError::ComputationError(format!(
+                "Cannot compute coefficient standard errors: the (weighted/regularised) Gram matrix is singular ({e})"
+            )));
         }
     };
 
@@ -569,6 +562,7 @@ where
     let max_iter = max_iter.unwrap_or(1000);
     let conf_level =
         conf_level.unwrap_or_else(|| F::from(0.95).expect("Failed to convert constant to float"));
+    crate::level_validation::check_open_unit("conf_level", conf_level)?;
 
     if alpha < F::zero() {
         return Err(StatsError::InvalidArgument(
@@ -707,15 +701,12 @@ where
     let residual_std_error = scirs2_core::numeric::Float::sqrt(mse);
 
     // Calculate standard errors for coefficients (approximate)
-    let std_errors = match calculate_lasso_std_errors(
+    let std_errors = calculate_lasso_std_errors(
         &x_design.view(),
         &residuals.view(),
         &transformed_coefficients,
         df_residuals,
-    ) {
-        Ok(se) => se,
-        Err(_) => Array1::<F>::zeros(p),
-    };
+    )?;
 
     // Calculate t-values
     let t_values = calculate_t_values(&transformed_coefficients, &std_errors);
@@ -726,9 +717,7 @@ where
 
     // Calculate confidence intervals
     let mut conf_intervals = Array2::<F>::zeros((p, 2));
-    let z = norm_ppf(
-        F::from(0.5).expect("Failed to convert constant to float") * (F::one() + conf_level),
-    );
+    let z = two_sided_z("conf_level", conf_level)?;
 
     for i in 0..p {
         let margin = std_errors[i] * z;
@@ -825,9 +814,10 @@ where
     // Invert X_active'X_active
     let xtx_active_inv = match inv(&xtx_active.view(), None) {
         Ok(inv_result) => inv_result,
-        Err(_) => {
-            // If inversion fails, return zeros for standard errors
-            return Ok(Array1::<F>::zeros(p));
+        Err(e) => {
+            return Err(StatsError::ComputationError(format!(
+                "Cannot compute coefficient standard errors: the (weighted/regularised) Gram matrix is singular ({e})"
+            )));
         }
     };
 
@@ -939,6 +929,7 @@ where
     let max_iter = max_iter.unwrap_or(1000);
     let conf_level =
         conf_level.unwrap_or_else(|| F::from(0.95).expect("Failed to convert constant to float"));
+    crate::level_validation::check_open_unit("conf_level", conf_level)?;
 
     if alpha < F::zero() {
         return Err(StatsError::InvalidArgument(
@@ -1116,16 +1107,13 @@ where
     let residual_std_error = scirs2_core::numeric::Float::sqrt(mse);
 
     // Calculate standard errors for coefficients (approximate)
-    let std_errors = match calculate_elastic_net_std_errors(
+    let std_errors = calculate_elastic_net_std_errors(
         &x_design.view(),
         &residuals.view(),
         &transformed_coefficients,
         alpha_l2,
         df_residuals,
-    ) {
-        Ok(se) => se,
-        Err(_) => Array1::<F>::zeros(p),
-    };
+    )?;
 
     // Calculate t-values
     let t_values = calculate_t_values(&transformed_coefficients, &std_errors);
@@ -1136,9 +1124,7 @@ where
 
     // Calculate confidence intervals
     let mut conf_intervals = Array2::<F>::zeros((p, 2));
-    let z = norm_ppf(
-        F::from(0.5).expect("Failed to convert constant to float") * (F::one() + conf_level),
-    );
+    let z = two_sided_z("conf_level", conf_level)?;
 
     for i in 0..p {
         let margin = std_errors[i] * z;
@@ -1241,9 +1227,10 @@ where
     // Invert (X_active'X_active + alpha_l2*I)
     let xtx_active_inv = match inv(&xtx_active.view(), None) {
         Ok(inv_result) => inv_result,
-        Err(_) => {
-            // If inversion fails, return zeros for standard errors
-            return Ok(Array1::<F>::zeros(p));
+        Err(e) => {
+            return Err(StatsError::ComputationError(format!(
+                "Cannot compute coefficient standard errors: the (weighted/regularised) Gram matrix is singular ({e})"
+            )));
         }
     };
 
@@ -1366,6 +1353,7 @@ where
     let max_iter = max_iter.unwrap_or(1000);
     let conf_level =
         conf_level.unwrap_or_else(|| F::from(0.95).expect("Failed to convert constant to float"));
+    crate::level_validation::check_open_unit("conf_level", conf_level)?;
 
     if alpha < F::zero() {
         return Err(StatsError::InvalidArgument(
@@ -1583,17 +1571,14 @@ where
     let residual_std_error = scirs2_core::numeric::Float::sqrt(mse);
 
     // Calculate standard errors for coefficients (approximate)
-    let std_errors = match calculate_group_lasso_std_errors(
+    let std_errors = calculate_group_lasso_std_errors(
         &x_design.view(),
         &residuals.view(),
         &transformed_coefficients,
         groups,
         fit_intercept,
         df_residuals,
-    ) {
-        Ok(se) => se,
-        Err(_) => Array1::<F>::zeros(p),
-    };
+    )?;
 
     // Calculate t-values
     let t_values = calculate_t_values(&transformed_coefficients, &std_errors);
@@ -1604,9 +1589,7 @@ where
 
     // Calculate confidence intervals
     let mut conf_intervals = Array2::<F>::zeros((p, 2));
-    let z = norm_ppf(
-        F::from(0.5).expect("Failed to convert constant to float") * (F::one() + conf_level),
-    );
+    let z = two_sided_z("conf_level", conf_level)?;
 
     for i in 0..p {
         let margin = std_errors[i] * z;
@@ -1794,9 +1777,10 @@ where
     // Invert X_active'X_active
     let xtx_active_inv = match inv(&xtx_active.view(), None) {
         Ok(inv_result) => inv_result,
-        Err(_) => {
-            // If inversion fails, return zeros for standard errors
-            return Ok(Array1::<F>::zeros(p));
+        Err(e) => {
+            return Err(StatsError::ComputationError(format!(
+                "Cannot compute coefficient standard errors: the (weighted/regularised) Gram matrix is singular ({e})"
+            )));
         }
     };
 
