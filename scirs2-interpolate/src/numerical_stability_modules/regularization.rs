@@ -157,7 +157,8 @@ where
 ///
 /// The matrix is nearly singular when its reciprocal condition number is at rounding level:
 /// either the LU factorization (partial pivoting) meets a pivot `|u_kk| <= n eps max|A|`, or
-/// the Hager/Higham estimate of the 1-norm condition number `||A||_1 ||A^-1||_1` is at least
+/// the 1-norm condition number `||A||_1 ||A^-1||_1` from the LU factors (exact up to 128
+/// unknowns, a lower bound above) is at least
 /// `1 / (n eps)`.  Both criteria are relative to the matrix (invariant under scaling).  A
 /// non-square matrix is reported as singular.
 fn is_nearly_singular<F>(matrix: &ArrayView2<F>) -> bool
@@ -174,11 +175,8 @@ where
     };
     let eps = machine_epsilon::<F>();
     let n_f = F::from_usize(n).unwrap_or_else(F::one);
-    match lu.inverse_norm1_estimate() {
-        Ok(inverse_norm) => {
-            let condition = matrix_norm1(matrix) * inverse_norm;
-            !condition.is_finite() || condition * n_f * eps >= F::one()
-        }
+    match lu.condition_estimate() {
+        Ok(condition) => !condition.is_finite() || condition * n_f * eps >= F::one(),
         Err(_) => true,
     }
 }

@@ -203,21 +203,31 @@ fn bench_bspline_construction(c: &mut Criterion) {
     // Test least-squares spline construction
     for data_size in [100, 500, 1000, 2000].iter() {
         let (x, y) = generate_test_data(*data_size);
-        let knots = generate_knots(&x.view(), 3, "uniform").expect("Test: operation failed");
+        // a valid least-squares problem: clamped knots (the data fill the base interval) with
+        // one interior knot per 10 data points
+        let (lo, hi) = (x[0], x[x.len() - 1]);
+        let interior = *data_size / 10;
+        let mut knot_vec = vec![lo; 4];
+        knot_vec.extend((1..=interior).map(|i| lo + (hi - lo) * i as f64 / (interior + 1) as f64));
+        knot_vec.extend(std::iter::repeat_n(hi, 4));
+        let knots = scirs2_core::ndarray::Array1::from_vec(knot_vec);
 
         group.bench_with_input(
             BenchmarkId::new("least_squares", data_size),
             data_size,
             |b, _| {
                 b.iter(|| {
-                    let _ = black_box(make_lsq_bspline(
-                        black_box(&x.view()),
-                        black_box(&y.view()),
-                        black_box(&knots.view()),
-                        black_box(3),    // cubic
-                        black_box(None), // no weights
-                        black_box(ExtrapolateMode::Extrapolate),
-                    ));
+                    black_box(
+                        make_lsq_bspline(
+                            black_box(&x.view()),
+                            black_box(&y.view()),
+                            black_box(&knots.view()),
+                            black_box(3),    // cubic
+                            black_box(None), // no weights
+                            black_box(ExtrapolateMode::Extrapolate),
+                        )
+                        .expect("least-squares fit failed"),
+                    );
                 });
             },
         );

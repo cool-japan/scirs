@@ -10,7 +10,7 @@ use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, RemAssign, Sub, S
 
 use crate::error::{InterpolateError, InterpolateResult};
 
-use super::core::BSpline;
+use super::core::{finite_value, BSpline};
 use super::types::ExtrapolateMode;
 
 impl<T> BSpline<T>
@@ -116,12 +116,20 @@ where
                     continue;
                 }
 
-                let alpha = (x - left) / (right - left);
-                temp[j] = (T::one() - alpha) * temp[j - 1] + alpha * temp[j];
+                let width = right - left;
+                let alpha = (x - left) / width;
+                let beta = (right - x) / width;
+                temp[j] = beta * temp[j - 1] + alpha * temp[j];
             }
         }
 
-        Ok(temp[self.k])
+        let value = temp[self.k];
+        if value.is_finite() {
+            return Ok(value);
+        }
+        // an intermediate quantity overflowed: the same recursion with an extended exponent;
+        // a value that is not representable is an error, never a non-finite `Ok`
+        finite_value(self.de_boor_extended(span, x).to_float())
     }
 
     /// Evaluate the B-spline and its derivatives up to order n at a given point
@@ -338,9 +346,9 @@ where
         // multiply by the factorial factors k! / (k - order)!
         let mut factor = T::from_usize(k)
             .ok_or_else(|| InterpolateError::ComputationError("degree conversion".to_string()))?;
-        for order in 1..=max_order {
-            for r in 0..=k {
-                derivatives[order][r] *= factor;
+        for (order, row) in derivatives.iter_mut().enumerate().skip(1) {
+            for d in row.iter_mut() {
+                *d *= factor;
             }
             factor *= T::from_usize(k - order).ok_or_else(|| {
                 InterpolateError::ComputationError("degree conversion".to_string())

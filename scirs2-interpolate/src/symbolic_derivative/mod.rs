@@ -22,10 +22,18 @@
 //! For each segment with local-coordinate polynomial
 //! `a + b*(x - x_i) + c*(x - x_i)^2 + d*(x - x_i)^3`,
 //! the `n`-th derivative reduces the degree by `n`.
+//!
+//! For `PchipInterpolator`, `AkimaSpline` and `CubicSpline` the pieces are taken in their
+//! scaled Hermite form `y_i + u (h d_i + u (q2 + u q3))`, `u = (x - x_i) / h`, with
+//! coefficients in extended-exponent form (see `spline_calculus`): no power of a knot
+//! spacing and no slope `dy / dx` is formed as a plain number, so the derivative of any order
+//! is obtained for every knot spacing and every magnitude of the data, and its values are
+//! right whenever they are representable (`InterpolateError::Overflow` otherwise).
 
 use crate::bspline::BSpline;
 use crate::error::{InterpolateError, InterpolateResult};
-use crate::spline_calculus::PiecewisePolynomial;
+use crate::numerical_stability_modules::extended_exponent::Xf;
+use crate::spline_calculus::{piecewise_cubic_from_scaled, PiecewisePolynomial};
 use crate::traits::InterpolationFloat;
 use scirs2_core::ndarray::{Array1, Array2};
 use scirs2_core::numeric::Zero;
@@ -88,6 +96,13 @@ where
 ///
 /// Each segment is  `a + b*(x - x_i) + c*(x - x_i)^2 + d*(x - x_i)^3`.
 /// `order` must be in `[1, 4]`; order >= 4 yields the zero polynomial.
+///
+/// The differentiated coefficients are formed in extended-exponent arithmetic, so the
+/// result is right also when one of them is not representable (its entry in
+/// [`PiecewisePolynomial::coeffs`] is then infinite; the values are unaffected).  The
+/// *input* is a matrix of plain numbers: for an interpolant whose power-basis coefficients
+/// themselves over- or underflow, use the [`Differentiable`] implementation of the
+/// interpolant, which does not go through them.
 pub fn differentiate_piecewise_cubic<F: InterpolationFloat>(
     breakpoints: &Array1<F>,
     coeffs: &Array2<F>,
@@ -95,10 +110,7 @@ pub fn differentiate_piecewise_cubic<F: InterpolationFloat>(
 ) -> InterpolateResult<PiecewisePolynomial<F>> {
     if order == 0 {
         // Return unchanged representation
-        return Ok(PiecewisePolynomial::new(
-            breakpoints.clone(),
-            coeffs.clone(),
-        )?);
+        return PiecewisePolynomial::new(breakpoints.clone(), coeffs.clone());
     }
 
     let n_seg = coeffs.nrows();
@@ -113,55 +125,33 @@ pub fn differentiate_piecewise_cubic<F: InterpolationFloat>(
         ));
     }
 
-    let remaining_cols = if order >= 4 { 0usize } else { 4 - order };
-
-    if remaining_cols == 0 {
+    if order >= 4 {
         // derivative of order >= 4 of a cubic = zero
         let zero_coeffs = Array2::<F>::zeros((n_seg, 1));
-        return Ok(PiecewisePolynomial::new(breakpoints.clone(), zero_coeffs)?);
+        return PiecewisePolynomial::new(breakpoints.clone(), zero_coeffs);
     }
 
-    // Apply derivative `order` times.
-    // After `d` differentiations: the coefficient of x^j becomes (j+d)! / j! * original[j+d]
-    // Working iteratively:
-    let mut work: Array2<F> = Array2::zeros((n_seg, 4));
+    // After `order` differentiations the coefficient of x^j is (j+order)! / j! * c[j+order],
+    // built one differentiation at a time.
+    let cols = 4 - order;
+    let mut power: Vec<Xf<F>> = Vec::with_capacity(n_seg * cols);
     for i in 0..n_seg {
-        for j in 0..4 {
-            work[[i, j]] = coeffs[[i, j]];
-        }
-    }
-
-    let mut current_cols = 4usize;
-    for _ in 0..order {
-        if current_cols <= 1 {
-            let zero_coeffs = Array2::<F>::zeros((n_seg, 1));
-            return Ok(PiecewisePolynomial::new(breakpoints.clone(), zero_coeffs)?);
-        }
-        let new_cols = current_cols - 1;
-        let mut new_work: Array2<F> = Array2::zeros((n_seg, new_cols));
-        for i in 0..n_seg {
-            for j in 0..new_cols {
-                let factor = F::from_usize(j + 1).ok_or_else(|| {
+        let mut work: Vec<Xf<F>> = (0..4).map(|j| Xf::new(coeffs[[i, j]])).collect();
+        for _ in 0..order {
+            let mut next = Vec::with_capacity(work.len() - 1);
+            for (j, &c) in work.iter().enumerate().skip(1) {
+                let factor = F::from_usize(j).ok_or_else(|| {
                     InterpolateError::ComputationError(
                         "Failed to convert derivative factor to float".to_string(),
                     )
                 })?;
-                new_work[[i, j]] = work[[i, j + 1]] * factor;
+                next.push(c * Xf::new(factor));
             }
+            work = next;
         }
-        work = new_work;
-        current_cols = new_cols;
+        power.extend(work);
     }
-
-    // Trim to remaining_cols
-    let mut out: Array2<F> = Array2::zeros((n_seg, current_cols));
-    for i in 0..n_seg {
-        for j in 0..current_cols {
-            out[[i, j]] = work[[i, j]];
-        }
-    }
-
-    Ok(PiecewisePolynomial::new(breakpoints.clone(), out)?)
+    PiecewisePolynomial::from_power_basis(breakpoints.clone(), power, n_seg, cols)
 }
 
 // ---------------------------------------------------------------------------
@@ -173,14 +163,9 @@ use crate::spline::CubicSpline;
 impl<F: InterpolationFloat> Differentiable for CubicSpline<F> {
     type Derivative = PiecewisePolynomial<F>;
 
+    /// The same piecewise polynomial as `spline_calculus::spline_derivative(self, order)`.
     fn derivative(&self, order: usize) -> InterpolateResult<PiecewisePolynomial<F>> {
-        if order == 0 {
-            return Ok(PiecewisePolynomial::new(
-                self.x().clone(),
-                self.coeffs().clone(),
-            )?);
-        }
-        differentiate_piecewise_cubic(self.x(), self.coeffs(), order)
+        crate::spline_calculus::spline_derivative(self, order)
     }
 }
 
@@ -194,17 +179,8 @@ impl<F: InterpolationFloat> Differentiable for AkimaSpline<F> {
     type Derivative = PiecewisePolynomial<F>;
 
     fn derivative(&self, order: usize) -> InterpolateResult<PiecewisePolynomial<F>> {
-        if order == 0 {
-            return Ok(PiecewisePolynomial::new(
-                self.breakpoints_owned(),
-                self.segment_coeffs_owned(),
-            )?);
-        }
-        differentiate_piecewise_cubic(
-            &self.breakpoints_owned(),
-            &self.segment_coeffs_owned(),
-            order,
-        )
+        let (breakpoints, rows) = self.scaled_power_coefficients();
+        piecewise_cubic_from_scaled(breakpoints, &rows).differentiate(order)
     }
 }
 
@@ -219,12 +195,9 @@ impl<F: InterpolationFloat + FromPrimitive> Differentiable for PchipInterpolator
     type Derivative = PiecewisePolynomial<F>;
 
     fn derivative(&self, order: usize) -> InterpolateResult<PiecewisePolynomial<F>> {
-        // Convert PCHIP Hermite representation into piecewise-cubic power-basis coefficients
-        let (breakpoints, cubic_coeffs) = self.to_power_basis_coeffs()?;
-        if order == 0 {
-            return Ok(PiecewisePolynomial::new(breakpoints, cubic_coeffs)?);
-        }
-        differentiate_piecewise_cubic(&breakpoints, &cubic_coeffs, order)
+        // The Hermite pieces in their scaled power form (no division by a power of h)
+        let (breakpoints, rows) = self.scaled_power_coefficients();
+        piecewise_cubic_from_scaled(breakpoints, &rows).differentiate(order)
     }
 }
 

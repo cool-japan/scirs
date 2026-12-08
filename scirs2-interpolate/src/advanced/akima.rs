@@ -7,7 +7,11 @@
 
 use crate::error::{InterpolateError, InterpolateResult};
 use crate::interp1d::pchip::find_segment;
-use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
+use crate::numerical_stability_modules::extended_exponent::{
+    in_range, knot_slopes, reject_nan, with_slices, Form, HermitePieces, Point, Scalar, Segment,
+    SlopeRule, Xf,
+};
+use scirs2_core::ndarray::{Array1, ArrayView1};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::Debug;
 
@@ -40,18 +44,103 @@ pub enum AkimaMethod {
 /// with continuous first derivatives, but adapts better to local changes.
 /// Like `scipy.interpolate.Akima1DInterpolator` it accepts two points (a straight
 /// line) and three or more points.  Evaluation is restricted to the data range.
+///
+/// The knot derivatives are computed and kept in the scaled form of
+/// `numerical_stability_modules::extended_exponent` (a slope `dy / dx` can lie outside the
+/// floating-point range although the spline does not): construction succeeds for all finite
+/// data with strictly increasing `x`; a value, derivative or integral is returned whenever it
+/// is representable and is [`InterpolateError::Overflow`] when it is not (an Akima spline may
+/// overshoot its data); multiplying all abscissae and all ordinates by powers of two scales
+/// the results by the corresponding power of two exactly, as long as inputs and results are
+/// normal numbers.
 #[derive(Debug, Clone)]
 pub struct AkimaSpline<F: Float + FromPrimitive> {
     /// X coordinates (must be sorted)
     x: Array1<F>,
     /// Y coordinates
     y: Array1<F>,
-    /// Coefficients for cubic polynomials (n-1 segments, 4 coefficients each)
-    /// Each row represents [a, b, c, d] for a segment
-    /// y(x) = a + b*(x-x_i) + c*(x-x_i)^2 + d*(x-x_i)^3
-    coeffs: Array2<F>,
+    /// Scaled end slopes `h_i d_i`, `h_i d_{i+1}` of every interval; the pieces are
+    /// evaluated from these in the scaled Hermite form
+    pieces: HermitePieces<F>,
     /// Weighting that produced the derivatives
     method: AkimaMethod,
+}
+
+/// The derivative rule of `scipy.interpolate.Akima1DInterpolator.__init__` (see
+/// [`AkimaMethod`]), run in arithmetic that cannot over- or underflow (see [`knot_slopes`]).
+struct AkimaRule<F> {
+    method: AkimaMethod,
+    /// SciPy's `1e-9`: below this fraction of the largest weight sum the weights are noise
+    break_mult: F,
+}
+
+impl<F: Float> SlopeRule<F> for AkimaRule<F> {
+    fn slopes<S: Scalar<Real = F>>(
+        &self,
+        h: &[S],
+        dy: &[S],
+        _extras: &[S],
+    ) -> InterpolateResult<Vec<S>> {
+        let n = h.len() + 1;
+        let zero = S::int(0);
+        let two = S::int(2);
+        let half = S::int(1) / two;
+
+        if n == 2 {
+            // Two points: the straight line through them
+            let slope = dy[0] / h[0];
+            return Ok(vec![slope, slope]);
+        }
+
+        // Secant slopes m[2..n+1], padded by two linearly extrapolated slopes on each side
+        let mut m = vec![zero; n + 3];
+        for i in 0..n - 1 {
+            m[i + 2] = dy[i] / h[i];
+        }
+        m[1] = two * m[2] - m[3];
+        m[0] = two * m[1] - m[2];
+        m[n + 1] = two * m[n] - m[n - 1];
+        m[n + 2] = two * m[n + 1] - m[n];
+
+        // dm[j] = |m[j + 1] - m[j]|, pm[j] = |m[j + 1] + m[j]|
+        let dm = |j: usize| (m[j + 1] - m[j]).magnitude();
+        let pm = |j: usize| (m[j + 1] + m[j]).magnitude();
+
+        // f1 weights the left slope, f2 the right one (SciPy's naming)
+        let mut f1 = vec![zero; n];
+        let mut f2 = vec![zero; n];
+        for i in 0..n {
+            match self.method {
+                AkimaMethod::Akima => {
+                    f1[i] = dm(i + 2);
+                    f2[i] = dm(i);
+                }
+                AkimaMethod::Makima => {
+                    f1[i] = dm(i + 2) + half * pm(i + 2);
+                    f2[i] = dm(i) + half * pm(i);
+                }
+            }
+        }
+
+        // Slope at a knot is undefined where f1 + f2 is (relatively) negligible; SciPy
+        // then takes the mean of the two outer slopes m[i] and m[i + 3]
+        // (for m[i] = m[i+1], m[i+2] = m[i+3] this is the mean of the adjacent slopes).
+        let break_mult = S::real(self.break_mult);
+        let mut mmax = f1[0] + f2[0];
+        for i in 1..n {
+            mmax = mmax.max_of(f1[i] + f2[i]);
+        }
+        let mut derivatives = vec![zero; n];
+        for i in 0..n {
+            let f12 = f1[i] + f2[i];
+            derivatives[i] = if f12 > break_mult * mmax {
+                m[i + 1] + (f2[i] / f12) * (m[i + 2] - m[i + 1])
+            } else {
+                half * (m[i + 3] + m[i])
+            };
+        }
+        Ok(derivatives)
+    }
 }
 
 impl<F: Float + FromPrimitive + Debug> AkimaSpline<F> {
@@ -134,99 +223,24 @@ impl<F: Float + FromPrimitive + Debug> AkimaSpline<F> {
             }
         }
 
-        let n = x.len();
-        let derivatives = Self::knot_derivatives(x, y, method)?;
-
-        // Cubic Hermite pieces in the power basis, arranged as SciPy's CubicHermiteSpline:
-        // exact for straight-line data and free of cancellation between 3*slope and 2*b + b'
-        let two = F::one() + F::one();
-        let mut coeffs = Array2::zeros((n - 1, 4));
-        for i in 0..n - 1 {
-            let h = x[i + 1] - x[i];
-            let slope = (y[i + 1] - y[i]) / h;
-            let t = (derivatives[i] + derivatives[i + 1] - two * slope) / h;
-            coeffs[[i, 0]] = y[i];
-            coeffs[[i, 1]] = derivatives[i];
-            coeffs[[i, 2]] = (slope - derivatives[i]) / h - t;
-            coeffs[[i, 3]] = t / h;
-        }
-
-        Ok(Self {
-            x: x.to_owned(),
-            y: y.to_owned(),
-            coeffs,
-            method,
-        })
-    }
-
-    /// Derivatives at the knots (`scipy.interpolate.Akima1DInterpolator.__init__`).
-    fn knot_derivatives(
-        x: &ArrayView1<F>,
-        y: &ArrayView1<F>,
-        method: AkimaMethod,
-    ) -> InterpolateResult<Array1<F>> {
-        let n = x.len();
-        let two = F::one() + F::one();
-        let half = F::one() / two;
-
-        if n == 2 {
-            // Two points: the straight line through them
-            let slope = (y[1] - y[0]) / (x[1] - x[0]);
-            return Ok(Array1::from_elem(2, slope));
-        }
-
-        // Secant slopes m[2..n+1], padded by two linearly extrapolated slopes on each side
-        let mut m = Array1::<F>::zeros(n + 3);
-        for i in 0..n - 1 {
-            m[i + 2] = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
-        }
-        m[1] = two * m[2] - m[3];
-        m[0] = two * m[1] - m[2];
-        m[n + 1] = two * m[n] - m[n - 1];
-        m[n + 2] = two * m[n + 1] - m[n];
-
-        // dm[j] = |m[j + 1] - m[j]|, pm[j] = |m[j + 1] + m[j]|
-        let dm = |j: usize| (m[j + 1] - m[j]).abs();
-        let pm = |j: usize| (m[j + 1] + m[j]).abs();
-
-        // f1 weights the left slope, f2 the right one (SciPy's naming)
-        let mut f1 = Array1::<F>::zeros(n);
-        let mut f2 = Array1::<F>::zeros(n);
-        for i in 0..n {
-            match method {
-                AkimaMethod::Akima => {
-                    f1[i] = dm(i + 2);
-                    f2[i] = dm(i);
-                }
-                AkimaMethod::Makima => {
-                    f1[i] = dm(i + 2) + half * pm(i + 2);
-                    f2[i] = dm(i) + half * pm(i);
-                }
-            }
-        }
-
-        // Slope at a knot is undefined where f1 + f2 is (relatively) negligible; SciPy
-        // then takes the mean of the two outer slopes m[i] and m[i + 3]
-        // (for m[i] = m[i+1], m[i+2] = m[i+3] this is the mean of the adjacent slopes).
+        // Knot derivatives (`scipy.interpolate.Akima1DInterpolator.__init__`) in
+        // extended-exponent form, and the scaled pieces built from them
         let break_mult = F::from_f64(1.0e-9).ok_or_else(|| {
             InterpolateError::ComputationError(
                 "cannot represent 1e-9 in the float type".to_string(),
             )
         })?;
-        let mut mmax = F::neg_infinity();
-        for i in 0..n {
-            mmax = mmax.max(f1[i] + f2[i]);
-        }
-        let mut derivatives = Array1::<F>::zeros(n);
-        for i in 0..n {
-            let f12 = f1[i] + f2[i];
-            derivatives[i] = if f12 > break_mult * mmax {
-                m[i + 1] + (f2[i] / f12) * (m[i + 2] - m[i + 1])
-            } else {
-                half * (m[i + 3] + m[i])
-            };
-        }
-        Ok(derivatives)
+        let pieces = with_slices(x, y, |xs, ys| {
+            knot_slopes(xs, ys, &AkimaRule { method, break_mult })
+                .map(|slopes| HermitePieces::new(xs, ys, &slopes))
+        })?;
+
+        Ok(Self {
+            x: x.to_owned(),
+            y: y.to_owned(),
+            pieces,
+            method,
+        })
     }
 
     /// The weighting this spline was built with
@@ -234,25 +248,38 @@ impl<F: Float + FromPrimitive + Debug> AkimaSpline<F> {
         self.method
     }
 
-    /// Return the breakpoints (x-coordinates) as an owned array.
+    /// The pieces in the scaled power form: the breakpoints and, per interval, the exact
+    /// coefficients `[y_i, a, q2, q3]` of `p_i = y_i + u (a + u (q2 + u q3))`,
+    /// `u = (x - x_i) / h_i`.
     ///
     /// Used by the `symbolic_derivative` module to build `PiecewisePolynomial`.
-    pub(crate) fn breakpoints_owned(&self) -> scirs2_core::ndarray::Array1<F> {
-        self.x.clone()
+    pub(crate) fn scaled_power_coefficients(&self) -> (Array1<F>, Vec<[Xf<F>; 4]>) {
+        let rows = (0..self.pieces.len())
+            .map(|i| self.pieces.power_coefficients(&self.segment(i)))
+            .collect();
+        (self.x.clone(), rows)
     }
 
-    /// Return the per-segment power-basis coefficients `(n_seg, 4)` as an owned array.
-    ///
-    /// Row `i`, column `j` holds the coefficient of `(x - x_i)^j`.
-    pub(crate) fn segment_coeffs_owned(&self) -> scirs2_core::ndarray::Array2<F> {
-        self.coeffs.clone()
+    /// Knots and ordinates of interval `idx`.
+    #[inline]
+    fn segment(&self, idx: usize) -> Segment<F> {
+        Segment {
+            index: idx,
+            xl: self.x[idx],
+            xr: self.x[idx + 1],
+            yl: self.y[idx],
+            yr: self.y[idx + 1],
+        }
     }
 
     /// Segment index for `xnew` (right-continuous at knots; the last knot belongs to the
-    /// last segment) after checking that `xnew` lies in the data range.
-    fn locate(&self, xnew: F) -> InterpolateResult<usize> {
+    /// last segment) after checking that `xnew` lies in the data range; a NaN (`what` names
+    /// the argument) is an invalid input.
+    fn locate(&self, xnew: F, what: &str) -> InterpolateResult<usize> {
         let n = self.x.len();
-        if xnew.is_nan() || xnew < self.x[0] || xnew > self.x[n - 1] {
+        let inside = xnew >= self.x[0] && xnew <= self.x[n - 1];
+        if !inside {
+            reject_nan(xnew, what)?;
             return Err(InterpolateError::OutOfBounds(
                 "xnew is outside the interpolation range".to_string(),
             ));
@@ -270,26 +297,27 @@ impl<F: Float + FromPrimitive + Debug> AkimaSpline<F> {
     ///
     /// The interpolated value at `xnew`
     pub fn evaluate(&self, xnew: F) -> InterpolateResult<F> {
-        let idx = self.locate(xnew)?;
+        let idx = self.locate(xnew, "query point")?;
 
         // The last knot reproduces the data exactly
         if xnew == self.x[self.x.len() - 1] {
             return Ok(self.y[self.y.len() - 1]);
         }
 
-        let dx = xnew - self.x[idx];
-        let [a, b, c, d] = self.segment(idx);
-        Ok(a + dx * (b + dx * (c + dx * d)))
+        in_range(
+            self.pieces
+                .value(Form::Basis, &self.segment(idx), Point::At(xnew)),
+            "Akima spline value",
+        )
     }
 
-    /// Power-basis coefficients `[a, b, c, d]` of segment `idx`
-    fn segment(&self, idx: usize) -> [F; 4] {
-        [
-            self.coeffs[[idx, 0]],
-            self.coeffs[[idx, 1]],
-            self.coeffs[[idx, 2]],
-            self.coeffs[[idx, 3]],
-        ]
+    /// `order`-th derivative (1 or 2) of segment `idx` at `xnew`
+    fn piece_derivative(&self, idx: usize, xnew: F, order: usize) -> InterpolateResult<F> {
+        in_range(
+            self.pieces
+                .derivative(&self.segment(idx), Point::At(xnew), order),
+            "Akima spline derivative",
+        )
     }
 
     /// Evaluate the spline at multiple points
@@ -323,12 +351,8 @@ impl<F: Float + FromPrimitive + Debug> AkimaSpline<F> {
     ///
     /// The derivative of the spline at `xnew`
     pub fn derivative(&self, xnew: F) -> InterpolateResult<F> {
-        let idx = self.locate(xnew)?;
-        let dx = xnew - self.x[idx];
-        let [_, b, c, d] = self.segment(idx);
-        let two = F::one() + F::one();
-        let three = two + F::one();
-        Ok(b + dx * (two * c + three * d * dx))
+        let idx = self.locate(xnew, "query point")?;
+        self.piece_derivative(idx, xnew, 1)
     }
 
     /// Compute the second derivative of the spline at a given point
@@ -339,49 +363,38 @@ impl<F: Float + FromPrimitive + Debug> AkimaSpline<F> {
     ///
     /// # Errors
     ///
-    /// Returns [`InterpolateError::OutOfBounds`] outside the data range.
+    /// Returns [`InterpolateError::OutOfBounds`] outside the data range and
+    /// [`InterpolateError::InvalidInput`] for a NaN argument.
     pub fn second_derivative(&self, xnew: F) -> InterpolateResult<F> {
-        let idx = self.locate(xnew)?;
-        let dx = xnew - self.x[idx];
-        let [_, _, c, d] = self.segment(idx);
-        let two = F::one() + F::one();
-        let six = two * (two + F::one());
-        Ok(two * c + six * d * dx)
+        let idx = self.locate(xnew, "query point")?;
+        self.piece_derivative(idx, xnew, 2)
     }
 
     /// Definite integral of the spline from `a` to `b`
     /// (`Akima1DInterpolator.integrate(a, b)` in SciPy).
     ///
-    /// `a > b` gives the negative of the integral from `b` to `a`.
+    /// `a > b` gives the negative of the integral from `b` to `a`.  The integrals of the
+    /// pieces are summed in extended-exponent arithmetic, so the result is returned whenever
+    /// the integral itself is representable, even if a partial sum is not.
     ///
     /// # Errors
     ///
     /// Returns [`InterpolateError::OutOfBounds`] if `a` or `b` lies outside the data
-    /// range (SciPy returns NaN there unless extrapolation is requested).
+    /// range (SciPy returns NaN there unless extrapolation is requested),
+    /// [`InterpolateError::InvalidInput`] if a bound is NaN, and
+    /// [`InterpolateError::Overflow`] if the integral exceeds the floating-point range.
     pub fn integrate(&self, a: F, b: F) -> InterpolateResult<F> {
+        reject_nan(a, "integration bound")?;
+        reject_nan(b, "integration bound")?;
         if a > b {
             return Ok(-self.integrate(b, a)?);
         }
-        let ia = self.locate(a)?;
-        let ib = self.locate(b)?;
-        let two = F::one() + F::one();
-        let three = two + F::one();
-        let four = two + two;
-        // integral of the piece `idx` from knot offset s0 to s1 (offsets from x[idx])
-        let piece = |idx: usize, s0: F, s1: F| -> F {
-            let [pa, pb, pc, pd] = self.segment(idx);
-            let anti = |s: F| s * (pa + s * (pb / two + s * (pc / three + s * pd / four)));
-            anti(s1) - anti(s0)
-        };
-        if ia == ib {
-            return Ok(piece(ia, a - self.x[ia], b - self.x[ia]));
-        }
-        let mut total = piece(ia, a - self.x[ia], self.x[ia + 1] - self.x[ia]);
-        for idx in ia + 1..ib {
-            total = total + piece(idx, F::zero(), self.x[idx + 1] - self.x[idx]);
-        }
-        total = total + piece(ib, F::zero(), b - self.x[ib]);
-        Ok(total)
+        let ia = self.locate(a, "integration bound")?;
+        let ib = self.locate(b, "integration bound")?;
+        // the pieces are added in extended-exponent arithmetic: a partial sum cannot
+        // overflow, only the integral itself can
+        let total = self.pieces.integral(|i| self.segment(i), ia, ib, a, b);
+        in_range(total.to_f(), "Akima spline integral")
     }
 }
 
@@ -521,6 +534,42 @@ mod tests {
         assert!((d_1 - 2.0).abs() < 0.3);
         assert!((d_2 - 4.0).abs() < 0.3);
         assert!((d_3 - 6.0).abs() < 0.3);
+    }
+
+    /// The derivative rule gives the same knot derivatives, bit for bit, on plain numbers
+    /// and in extended-exponent arithmetic, for both weightings.
+    #[test]
+    fn akima_rule_is_the_same_in_plain_and_extended_arithmetic() {
+        for method in [AkimaMethod::Akima, AkimaMethod::Makima] {
+            crate::numerical_stability_modules::extended_exponent::assert_paths_agree(
+                &AkimaRule {
+                    method,
+                    break_mult: 1.0e-9,
+                },
+                2,
+                false,
+            );
+        }
+    }
+
+    /// `integrate(a, a)` is zero also where the pieces themselves are near the largest
+    /// number, and an integral whose partial sums exceed the range is returned.
+    #[test]
+    fn akima_integral_with_partial_sums_beyond_the_range() {
+        let x = array![0.0f64, 1.0, 2.0, 3.0, 4.0, 5.0];
+        let y = array![1.5e308f64, 1.6e308, 1.6e308, -1.6e308, -1.6e308, -1.5e308];
+        let spline = AkimaSpline::new(&x.view(), &y.view()).expect("construction");
+        assert_eq!(spline.integrate(1.0, 1.0).expect("empty integral"), 0.0);
+        // the first two pieces integrate to about 3.1e308, more than the largest number ...
+        assert!(matches!(
+            spline.integrate(0.0, 2.0),
+            Err(InterpolateError::Overflow { .. })
+        ));
+        // ... but the data are antisymmetric about x = 2.5, so the whole integral is about zero
+        let total = spline.integrate(0.0, 5.0).expect("representable integral");
+        assert!(total.is_finite() && total.abs() < 1e300, "{total:e}");
+        let back = spline.integrate(5.0, 0.0).expect("reversed limits");
+        assert_eq!(back, -total);
     }
 
     #[test]

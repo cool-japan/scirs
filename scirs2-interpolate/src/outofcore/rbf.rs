@@ -6,7 +6,9 @@
 //!
 //! # Fit strategy
 //! For `n ≤ chunk_size × 10` ("small"), the full `n × n` kernel matrix is built
-//! in memory and solved directly with `scirs2_linalg::solve`.
+//! in memory and solved directly (pivoted LU with iterative refinement; a system whose
+//! estimated 1-norm condition number exceeds `1/eps` is refused with
+//! `InterpolateError::NumericalInstability`, the rule of every dense RBF solve).
 //!
 //! For `n > chunk_size × 10` ("large"), a Nyström-style landmark approximation
 //! is used: `m = chunk_size` landmark points are chosen uniformly, and the
@@ -45,8 +47,8 @@
 //! std::fs::remove_dir_all(&scratch).ok();
 //! ```
 
+use crate::numerical_stability_modules::dense::LuFactorization;
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, Axis};
-use scirs2_linalg::solve;
 use std::path::PathBuf;
 
 use super::storage::DiskStorage;
@@ -182,10 +184,12 @@ impl OutOfCoreRbf {
     // Internal solve helper
     // -----------------------------------------------------------------------
 
-    /// Solve the linear system `A x = b` using `scirs2_linalg::solve`.
+    /// Solve the linear system `A x = b` with the condition rule of the RBF family
+    /// ([`LuFactorization::factor_checked`]): a pivot at rounding level or an estimated 1-norm
+    /// condition number above `1/eps` is an [`InterpolateError::NumericalInstability`].
     fn solve_system(a: &Array2<f64>, b: &Array1<f64>) -> Result<Array1<f64>, InterpolateError> {
-        solve(&a.view(), &b.view(), None)
-            .map_err(|e| InterpolateError::LinalgError(format!("OOC RBF solve: {e}")))
+        let (lu, _condition) = LuFactorization::factor_checked(&a.view())?;
+        lu.solve_refined(&a.view(), &b.view(), 3)
     }
 
     // -----------------------------------------------------------------------
@@ -207,10 +211,25 @@ impl OutOfCoreRbf {
             for j in 0..n {
                 k[[i, j]] = row[j];
             }
-            k[[i, i]] += reg;
+            k[[i, i]] += self.signed_regularization(reg);
         }
 
         Self::solve_system(&k, values)
+    }
+
+    /// The diagonal term with the sign that regularizes this kernel.
+    ///
+    /// A ridge moves the eigenvalues of a positive definite kernel matrix
+    /// away from zero.  The multiquadric `sqrt(r² + ε²)` is conditionally
+    /// *negative* definite — all eigenvalues but one are negative — so the
+    /// same ridge would push its small eigenvalues across zero; for it the
+    /// term is subtracted (the convention of
+    /// [`crate::advanced::rbf::RBFKernel::smoothing_sign`]).
+    fn signed_regularization(&self, regularization: f64) -> f64 {
+        match self.config.kernel {
+            OocRbfKernel::Multiquadric => -regularization,
+            _ => regularization,
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -229,7 +248,7 @@ impl OutOfCoreRbf {
     ) -> Result<Array1<f64>, InterpolateError> {
         let n = centers.nrows();
         let m = self.config.chunk_size.min(n);
-        let step = if m > 0 { n / m } else { 1 };
+        let step = n.checked_div(m).unwrap_or(1);
 
         let landmark_idx: Vec<usize> = (0..m).map(|k| (k * step).min(n - 1)).collect();
         let landmarks = centers.select(Axis(0), &landmark_idx);
@@ -242,7 +261,7 @@ impl OutOfCoreRbf {
             for j in 0..m {
                 k_mm[[i, j]] = row[j];
             }
-            k_mm[[i, i]] += reg;
+            k_mm[[i, i]] += self.signed_regularization(reg);
         }
 
         // Compute K_mn y  (m-vector: each entry is the dot of row i of K_mn with y)

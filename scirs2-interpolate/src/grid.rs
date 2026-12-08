@@ -2,14 +2,36 @@
 //!
 //! This module provides functions for transforming irregular data onto regular grids
 //! and vice versa, as well as various grid manipulation utilities.
+//!
+//! Correspondence with SciPy / NumPy:
+//!
+//! | item | counterpart |
+//! |---|---|
+//! | [`create_regular_grid`] | `numpy.linspace` per axis (end points exact) |
+//! | [`create_meshgrid`] | `numpy.meshgrid(*coords, indexing="ij")` with the axes stacked as columns, row-major point order |
+//! | [`calculate_grid_spacing`] | `(c[-1] - c[0]) / (len(c) - 1)` per axis (the mean of `numpy.diff`) |
+//! | [`resample_to_grid`] | `scipy.interpolate.griddata(points, values, mesh, method, fill_value)` (it delegates to [`crate::griddata::griddata`]) |
+//! | [`resample_grid_to_grid`], [`map_grid_to_points`] | `scipy.interpolate.RegularGridInterpolator(coords, values, method, bounds_error=False, fill_value=fill_value)` (they delegate to [`crate::interpnd::RegularGridInterpolator`]) |
+//!
+//! For the grid-to-grid functions `GridTransformMethod::{Nearest, Linear, Cubic}` are the SciPy
+//! methods `"nearest"`, `"linear"` and `"cubic"` (tensor-product not-a-knot cubic spline, at
+//! least 4 points per axis).  Before 0.6.6 `Cubic` silently computed the linear interpolant, and
+//! `resample_to_grid` computed the nearest-neighbour value for `Linear` and a Gaussian RBF for
+//! `Cubic`.
 
-use crate::advanced::rbf::{RBFInterpolator, RBFKernel};
 use crate::error::{InterpolateError, InterpolateResult};
-use scirs2_core::ndarray::{Array1, Array2, ArrayD, ArrayView1, ArrayView2, Axis};
+use crate::griddata::{griddata, GriddataMethod};
+use crate::interpnd::{ExtrapolateMode, InterpolationMethod, RegularGridInterpolator};
+use scirs2_core::ndarray::{Array1, Array2, ArrayD, ArrayView1, ArrayView2, Dimension, IxDyn};
 use scirs2_core::numeric::{Float, FromPrimitive, Zero};
 use std::fmt::Debug;
 
 /// Grid transformation methods
+///
+/// For data on a grid these are the methods `"nearest"`, `"linear"`, `"cubic"` of
+/// `scipy.interpolate.RegularGridInterpolator`; for scattered data the methods of
+/// `scipy.interpolate.griddata` with the same names (`Cubic`: Clough-Tocher in 2-D, see
+/// [`crate::griddata::GriddataMethod::Cubic`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GridTransformMethod {
     /// Nearest neighbor assignment
@@ -20,7 +42,29 @@ pub enum GridTransformMethod {
     Cubic,
 }
 
+impl GridTransformMethod {
+    fn to_grid_method(self) -> InterpolationMethod {
+        match self {
+            GridTransformMethod::Nearest => InterpolationMethod::Nearest,
+            GridTransformMethod::Linear => InterpolationMethod::Linear,
+            GridTransformMethod::Cubic => InterpolationMethod::Cubic,
+        }
+    }
+
+    fn to_scattered_method(self) -> GriddataMethod {
+        match self {
+            GridTransformMethod::Nearest => GriddataMethod::Nearest,
+            GridTransformMethod::Linear => GriddataMethod::Linear,
+            GridTransformMethod::Cubic => GriddataMethod::Cubic,
+        }
+    }
+}
+
 /// Create a grid of evenly spaced coordinates
+///
+/// Per axis this is `numpy.linspace(min, max, n)`: `min + j * step` with
+/// `step = (max - min) / (n - 1)`, the last point exactly `max`.  (Unlike NumPy, `min < max`
+/// and at least two points per axis are required.)
 ///
 /// # Arguments
 ///
@@ -88,6 +132,8 @@ where
             for j in 0..n_points {
                 coords[j] = min + F::from_usize(j).expect("Operation failed") * step;
             }
+            // like numpy.linspace: the end point is exact, not min + (n - 1) * step
+            coords[n_points - 1] = max;
         }
 
         grid_coords.push(coords);
@@ -97,6 +143,13 @@ where
 }
 
 /// Resample irregular (scattered) data onto a regular grid
+///
+/// Equivalent to `scipy.interpolate.griddata(points, values, mesh, method, fill_value)` where
+/// `mesh` holds the points of the grid built by [`create_regular_grid`]; the interpolation is
+/// [`crate::griddata::griddata`] with the method of the same name (`Nearest`, `Linear`: Delaunay
+/// based, `Cubic`: Clough-Tocher for 2-D data) and `Some(fill_value)`.  Grid points outside the
+/// convex hull of the data get `fill_value` for `Linear` / `Cubic`; `Nearest` is defined
+/// everywhere and ignores it.
 ///
 /// # Arguments
 ///
@@ -111,7 +164,7 @@ where
 ///
 /// A tuple containing:
 /// * The grid coordinates for each dimension (vector of arrays)
-/// * The resampled values on the regular grid
+/// * The resampled values on the regular grid (row-major, axis `i` has `gridshape[i]` entries)
 #[allow(dead_code)]
 pub fn resample_to_grid<F>(
     points: &ArrayView2<F>,
@@ -156,161 +209,22 @@ where
         ));
     }
 
-    // Create the regular grid
+    // Create the regular grid and the list of its points (row-major)
     let grid_coords = create_regular_grid(grid_bounds, gridshape)?;
+    let mesh = create_meshgrid(&grid_coords)?;
 
-    // Create a multidimensional array with the specified shape
-    let shape: Vec<usize> = gridshape.to_vec();
-    let mut grid_values = ArrayD::from_elem(shape.clone(), fill_value);
-
-    match method {
-        GridTransformMethod::Nearest => {
-            resample_nearest_neighbor(points, values, &grid_coords, &mut grid_values, fill_value)?;
-        }
-        GridTransformMethod::Linear => {
-            resample_linear(points, values, &grid_coords, &mut grid_values, fill_value)?;
-        }
-        GridTransformMethod::Cubic => {
-            resample_rbf(points, values, &grid_coords, &mut grid_values, fill_value)?;
-        }
-    }
-
-    Ok((grid_coords, grid_values))
-}
-
-/// Resample using nearest neighbor interpolation
-#[allow(dead_code)]
-fn resample_nearest_neighbor<F>(
-    points: &ArrayView2<F>,
-    values: &ArrayView1<F>,
-    grid_coords: &[Array1<F>],
-    grid_values: &mut ArrayD<F>,
-    fill_value: F,
-) -> InterpolateResult<()>
-where
-    F: Float + FromPrimitive + Debug + Clone + PartialOrd + Zero,
-{
-    let n_dims = grid_coords.len();
-
-    // For each grid point, find the nearest data point
-    let gridshape: Vec<usize> = grid_coords.iter().map(|coord| coord.len()).collect();
-
-    // Generate all grid point coordinates
-    let mut indices = vec![0; n_dims];
-
-    loop {
-        // Convert indices to actual coordinates
-        let mut grid_point = vec![F::zero(); n_dims];
-        for (dim, &idx) in indices.iter().enumerate() {
-            grid_point[dim] = grid_coords[dim][idx];
-        }
-
-        // Find nearest data point
-        let mut min_dist_sq = F::infinity();
-        let mut nearest_value = fill_value;
-
-        for i in 0..points.nrows() {
-            let mut dist_sq = F::zero();
-            for j in 0..n_dims {
-                let diff = points[[i, j]] - grid_point[j];
-                dist_sq = dist_sq + diff * diff;
-            }
-
-            if dist_sq < min_dist_sq {
-                min_dist_sq = dist_sq;
-                nearest_value = values[i];
-            }
-        }
-
-        // Set the grid _value
-        grid_values[&indices[..]] = nearest_value;
-
-        // Increment indices
-        if !increment_indices(&mut indices, &gridshape) {
-            break;
-        }
-    }
-
-    Ok(())
-}
-
-/// Resample using RBF interpolation for smooth results
-#[allow(dead_code)]
-fn resample_rbf<F>(
-    points: &ArrayView2<F>,
-    values: &ArrayView1<F>,
-    grid_coords: &[Array1<F>],
-    grid_values: &mut ArrayD<F>,
-    fill_value: F,
-) -> InterpolateResult<()>
-where
-    F: Float
-        + FromPrimitive
-        + Debug
-        + Clone
-        + PartialOrd
-        + Zero
-        + 'static
-        + std::fmt::Display
-        + std::ops::AddAssign
-        + std::ops::SubAssign
-        + std::ops::MulAssign
-        + std::ops::DivAssign
-        + std::fmt::LowerExp
-        + Send
-        + Sync,
-{
-    // Create RBF interpolator
-    let rbf = RBFInterpolator::new(
+    let flat = griddata(
         points,
         values,
-        RBFKernel::Gaussian,
-        F::from_f64(1.0).unwrap_or_else(|| F::one()),
+        &mesh.view(),
+        method.to_scattered_method(),
+        Some(fill_value),
+        None,
     )?;
+    let grid_values = ArrayD::from_shape_vec(IxDyn(gridshape), flat.to_vec())
+        .map_err(|e| InterpolateError::ComputationError(format!("grid reshape failed: {e}")))?;
 
-    let n_dims = grid_coords.len();
-    let gridshape: Vec<usize> = grid_coords.iter().map(|coord| coord.len()).collect();
-    let mut indices = vec![0; n_dims];
-
-    loop {
-        // Convert indices to actual coordinates
-        let mut grid_point = Array1::zeros(n_dims);
-        for (dim, &idx) in indices.iter().enumerate() {
-            grid_point[dim] = grid_coords[dim][idx];
-        }
-
-        // Evaluate RBF at this grid point
-        let interp_value = match rbf.interpolate(&grid_point.view().insert_axis(Axis(0))) {
-            Ok(val) => val[0],
-            Err(_) => fill_value,
-        };
-
-        grid_values[&indices[..]] = interp_value;
-
-        // Increment indices
-        if !increment_indices(&mut indices, &gridshape) {
-            break;
-        }
-    }
-
-    Ok(())
-}
-
-/// Linear interpolation for grid resampling (simplified implementation)
-#[allow(dead_code)]
-fn resample_linear<F>(
-    points: &ArrayView2<F>,
-    values: &ArrayView1<F>,
-    grid_coords: &[Array1<F>],
-    grid_values: &mut ArrayD<F>,
-    fill_value: F,
-) -> InterpolateResult<()>
-where
-    F: Float + FromPrimitive + Debug + Clone + PartialOrd + Zero,
-{
-    // For simplicity, fall back to nearest neighbor for multidimensional case
-    // A full implementation would use multilinear interpolation
-    resample_nearest_neighbor(points, values, grid_coords, grid_values, fill_value)
+    Ok((grid_coords, grid_values))
 }
 
 /// Helper function to increment multi-dimensional indices
@@ -326,7 +240,48 @@ fn increment_indices(indices: &mut [usize], shape: &[usize]) -> bool {
     false
 }
 
+/// Build the [`RegularGridInterpolator`] behind the grid-to-grid functions: SciPy's
+/// `RegularGridInterpolator(coords, values, method, bounds_error=False, fill_value=fill_value)`.
+fn grid_interpolator<F, D>(
+    coords: &[Array1<F>],
+    values: &scirs2_core::ndarray::ArrayView<F, D>,
+    method: GridTransformMethod,
+    fill_value: F,
+) -> InterpolateResult<RegularGridInterpolator<F>>
+where
+    F: crate::traits::InterpolationFloat,
+    D: Dimension,
+{
+    if coords.len() != values.ndim() {
+        return Err(InterpolateError::invalid_input(format!(
+            "{} coordinate arrays for {}-dimensional values",
+            coords.len(),
+            values.ndim()
+        )));
+    }
+    for (i, coord) in coords.iter().enumerate() {
+        if coord.len() != values.shape()[i] {
+            return Err(InterpolateError::invalid_input(format!(
+                "Source coordinate dimension {} length doesn't match _values shape",
+                i
+            )));
+        }
+    }
+    RegularGridInterpolator::new(
+        coords.to_vec(),
+        values.to_owned().into_dyn(),
+        method.to_grid_method(),
+        ExtrapolateMode::Nan,
+    )?
+    .with_fill_value(fill_value)
+}
+
 /// Resample a regular grid to another regular grid with different resolution or bounds
+///
+/// Evaluates `scipy.interpolate.RegularGridInterpolator(src_coords, src_values, method,
+/// bounds_error=False, fill_value=fill_value)` on the tensor-product grid `dst_coords`
+/// (see [`crate::interpnd::RegularGridInterpolator`]).  The source axes may be ascending or
+/// descending; `Cubic` needs at least 4 points per source axis (an error otherwise).
 ///
 /// # Arguments
 ///
@@ -348,8 +303,8 @@ pub fn resample_grid_to_grid<F, D>(
     fill_value: F,
 ) -> InterpolateResult<ArrayD<F>>
 where
-    F: Float + FromPrimitive + Debug + Clone + PartialOrd + Zero + 'static,
-    D: scirs2_core::ndarray::Dimension,
+    F: crate::traits::InterpolationFloat,
+    D: Dimension,
 {
     if src_coords.len() != dst_coords.len() {
         return Err(InterpolateError::invalid_input(
@@ -357,254 +312,20 @@ where
         ));
     }
 
-    let _n_dims = src_coords.len(); // Reserved for future use
+    let interp = grid_interpolator(src_coords, src_values, method, fill_value)?;
 
-    // Verify source coordinates match source _values shape
-    for (i, coord) in src_coords.iter().enumerate() {
-        if coord.len() != src_values.shape()[i] {
-            return Err(InterpolateError::invalid_input(format!(
-                "Source coordinate dimension {} length doesn't match _values shape",
-                i
-            )));
-        }
-    }
-
-    // Create destination grid shape
     let dstshape: Vec<usize> = dst_coords.iter().map(|coord| coord.len()).collect();
-    let mut dst_values = ArrayD::from_elem(dstshape.clone(), fill_value);
-
-    match method {
-        GridTransformMethod::Nearest => {
-            grid_to_grid_nearest(
-                src_coords,
-                src_values,
-                dst_coords,
-                &mut dst_values,
-                fill_value,
-            )?;
-        }
-        GridTransformMethod::Linear => {
-            grid_to_grid_linear(
-                src_coords,
-                src_values,
-                dst_coords,
-                &mut dst_values,
-                fill_value,
-            )?;
-        }
-        GridTransformMethod::Cubic => {
-            // For cubic, we'll use linear interpolation as it's more stable for grids
-            grid_to_grid_linear(
-                src_coords,
-                src_values,
-                dst_coords,
-                &mut dst_values,
-                fill_value,
-            )?;
-        }
-    }
-
-    Ok(dst_values)
-}
-
-/// Convert multi-dimensional indices to linear index
-#[allow(dead_code)]
-fn ravel_multi_index(indices: &[usize], shape: &[usize]) -> usize {
-    let mut linear_idx = 0;
-    let mut stride = 1;
-
-    for i in (0..indices.len()).rev() {
-        linear_idx += indices[i] * stride;
-        stride *= shape[i];
-    }
-
-    linear_idx
-}
-
-/// Grid-to-grid resampling using nearest neighbor
-#[allow(dead_code)]
-fn grid_to_grid_nearest<F, D>(
-    src_coords: &[Array1<F>],
-    src_values: &scirs2_core::ndarray::ArrayView<F, D>,
-    dst_coords: &[Array1<F>],
-    dst_values: &mut ArrayD<F>,
-    fill_value: F,
-) -> InterpolateResult<()>
-where
-    F: Float + FromPrimitive + Debug + Clone + PartialOrd + Zero,
-    D: scirs2_core::ndarray::Dimension,
-{
-    let n_dims = src_coords.len();
-    let dstshape: Vec<usize> = dst_coords.iter().map(|coord| coord.len()).collect();
-    let mut indices = vec![0; n_dims];
-
-    loop {
-        // Get destination grid point coordinates
-        let mut dst_point = vec![F::zero(); n_dims];
-        for (dim, &idx) in indices.iter().enumerate() {
-            dst_point[dim] = dst_coords[dim][idx];
-        }
-
-        // Find nearest source grid indices
-        let mut src_indices = vec![0; n_dims];
-        let valid = true;
-
-        for dim in 0..n_dims {
-            let coord = dst_point[dim];
-            let src_coord = &src_coords[dim];
-
-            // Find nearest index in source coordinates
-            let mut best_idx = 0;
-            let mut min_dist = (src_coord[0] - coord).abs();
-
-            for (i, &src_val) in src_coord.iter().enumerate() {
-                let dist = (src_val - coord).abs();
-                if dist < min_dist {
-                    min_dist = dist;
-                    best_idx = i;
-                }
-            }
-
-            src_indices[dim] = best_idx;
-        }
-
-        // Get the source _value and assign to destination
-        if valid {
-            // Use linear indexing for all cases to avoid generic dimension issues
-            let linear_idx = ravel_multi_index(&src_indices, src_values.shape());
-            let src_value = src_values.as_slice().expect("Operation failed")[linear_idx];
-            let dst_linear_idx = ravel_multi_index(&indices, &dstshape);
-            dst_values.as_slice_mut().expect("Operation failed")[dst_linear_idx] = src_value;
-        } else {
-            let dst_linear_idx = ravel_multi_index(&indices, &dstshape);
-            dst_values.as_slice_mut().expect("Operation failed")[dst_linear_idx] = fill_value;
-        }
-
-        // Increment indices
-        if !increment_indices(&mut indices, &dstshape) {
-            break;
-        }
-    }
-
-    Ok(())
-}
-
-/// Grid-to-grid resampling using linear interpolation
-#[allow(dead_code)]
-fn grid_to_grid_linear<F, D>(
-    src_coords: &[Array1<F>],
-    src_values: &scirs2_core::ndarray::ArrayView<F, D>,
-    dst_coords: &[Array1<F>],
-    dst_values: &mut ArrayD<F>,
-    fill_value: F,
-) -> InterpolateResult<()>
-where
-    F: Float + FromPrimitive + Debug + Clone + PartialOrd + Zero,
-    D: scirs2_core::ndarray::Dimension,
-{
-    let n_dims = src_coords.len();
-    let dstshape: Vec<usize> = dst_coords.iter().map(|coord| coord.len()).collect();
-    let mut indices = vec![0; n_dims];
-
-    loop {
-        // Get destination grid point coordinates
-        let mut dst_point = vec![F::zero(); n_dims];
-        for (dim, &idx) in indices.iter().enumerate() {
-            dst_point[dim] = dst_coords[dim][idx];
-        }
-
-        // Perform multilinear interpolation
-        let interpolated_value =
-            multilinear_interpolate(src_coords, src_values, &dst_point, fill_value)?;
-
-        dst_values[&indices[..]] = interpolated_value;
-
-        // Increment indices
-        if !increment_indices(&mut indices, &dstshape) {
-            break;
-        }
-    }
-
-    Ok(())
-}
-
-/// Perform multilinear interpolation at a single point
-#[allow(dead_code)]
-fn multilinear_interpolate<F, D>(
-    coords: &[Array1<F>],
-    values: &scirs2_core::ndarray::ArrayView<F, D>,
-    point: &[F],
-    fill_value: F,
-) -> InterpolateResult<F>
-where
-    F: Float + FromPrimitive + Debug + Clone + PartialOrd + Zero,
-    D: scirs2_core::ndarray::Dimension,
-{
-    let n_dims = coords.len();
-
-    // Find bounding grid cells for each dimension
-    let mut lower_indices = vec![0; n_dims];
-    let mut upper_indices = vec![0; n_dims];
-    let mut weights = vec![F::zero(); n_dims];
-
-    for dim in 0..n_dims {
-        let coord_array = &coords[dim];
-        let target = point[dim];
-
-        // Find the interval containing the target
-        let mut found = false;
-        for i in 0..coord_array.len() - 1 {
-            if target >= coord_array[i] && target <= coord_array[i + 1] {
-                lower_indices[dim] = i;
-                upper_indices[dim] = i + 1;
-
-                // Calculate interpolation weight
-                let dx = coord_array[i + 1] - coord_array[i];
-                if dx.abs() > F::zero() {
-                    weights[dim] = (target - coord_array[i]) / dx;
-                } else {
-                    weights[dim] = F::zero();
-                }
-                found = true;
-                break;
-            }
-        }
-
-        if !found {
-            // Point is outside grid bounds
-            return Ok(fill_value);
-        }
-    }
-
-    // Perform multilinear interpolation
-    // For N dimensions, we need 2^N corner values
-    let n_corners = 1 << n_dims; // 2^n_dims
-    let mut result = F::zero();
-
-    for corner in 0..n_corners {
-        let mut corner_indices = vec![0; n_dims];
-        let mut corner_weight = F::one();
-
-        for dim in 0..n_dims {
-            if (corner >> dim) & 1 == 0 {
-                corner_indices[dim] = lower_indices[dim];
-                corner_weight = corner_weight * (F::one() - weights[dim]);
-            } else {
-                corner_indices[dim] = upper_indices[dim];
-                corner_weight = corner_weight * weights[dim];
-            }
-        }
-
-        // Get _value at this corner using linear indexing
-        let linear_idx = ravel_multi_index(&corner_indices, values.shape());
-        let corner_value = values.as_slice().expect("Operation failed")[linear_idx];
-        result = result + corner_weight * corner_value;
-    }
-
-    Ok(result)
+    let mesh = create_meshgrid(dst_coords)?;
+    let flat = interp.__call__(&mesh.view())?;
+    ArrayD::from_shape_vec(IxDyn(&dstshape), flat.to_vec())
+        .map_err(|e| InterpolateError::ComputationError(format!("grid reshape failed: {e}")))
 }
 
 /// Maps values from a regular grid to arbitrary points using interpolation
+///
+/// Evaluates `scipy.interpolate.RegularGridInterpolator(grid_coords, grid_values, method,
+/// bounds_error=False, fill_value=fill_value)` at `query_points` (see
+/// [`crate::interpnd::RegularGridInterpolator`]); a NaN coordinate gives NaN.
 ///
 /// # Arguments
 ///
@@ -626,112 +347,25 @@ pub fn map_grid_to_points<F, D>(
     fill_value: F,
 ) -> InterpolateResult<Array1<F>>
 where
-    F: Float + FromPrimitive + Debug + Clone + PartialOrd + Zero + 'static,
-    D: scirs2_core::ndarray::Dimension,
+    F: crate::traits::InterpolationFloat,
+    D: Dimension,
 {
-    let n_points = query_points.nrows();
-    let n_dims = query_points.ncols();
-
-    if grid_coords.len() != n_dims {
+    if grid_coords.len() != query_points.ncols() {
         return Err(InterpolateError::invalid_input(
             "Grid coordinates and query point dimensions must match".to_string(),
         ));
     }
-
-    // Verify grid coordinates match grid _values shape
-    for (i, coord) in grid_coords.iter().enumerate() {
-        if coord.len() != grid_values.shape()[i] {
-            return Err(InterpolateError::invalid_input(format!(
-                "Grid coordinate dimension {} length doesn't match _values shape",
-                i
-            )));
-        }
-    }
-
-    let mut result = Array1::zeros(n_points);
-
-    for i in 0..n_points {
-        let query_point: Vec<F> = query_points.row(i).to_vec();
-
-        let interpolated_value = match method {
-            GridTransformMethod::Nearest => {
-                grid_nearest_neighbor(grid_coords, grid_values, &query_point, fill_value)?
-            }
-            GridTransformMethod::Linear => {
-                multilinear_interpolate(grid_coords, grid_values, &query_point, fill_value)?
-            }
-            GridTransformMethod::Cubic => {
-                // For cubic, we fall back to linear for stability
-                multilinear_interpolate(grid_coords, grid_values, &query_point, fill_value)?
-            }
-        };
-
-        result[i] = interpolated_value;
-    }
-
-    Ok(result)
-}
-
-/// Find the nearest grid point value
-#[allow(dead_code)]
-fn grid_nearest_neighbor<F, D>(
-    grid_coords: &[Array1<F>],
-    grid_values: &scirs2_core::ndarray::ArrayView<F, D>,
-    query_point: &[F],
-    _fill_value: F,
-) -> InterpolateResult<F>
-where
-    F: Float + FromPrimitive + Debug + Clone + PartialOrd + Zero,
-    D: scirs2_core::ndarray::Dimension,
-{
-    let n_dims = grid_coords.len();
-    let mut nearest_indices = vec![0; n_dims];
-
-    for dim in 0..n_dims {
-        let coord_array = &grid_coords[dim];
-        let target = query_point[dim];
-
-        // Find nearest index
-        let mut best_idx = 0;
-        let mut min_dist = (coord_array[0] - target).abs();
-
-        for (i, &coord_val) in coord_array.iter().enumerate() {
-            let dist = (coord_val - target).abs();
-            if dist < min_dist {
-                min_dist = dist;
-                best_idx = i;
-            }
-        }
-
-        nearest_indices[dim] = best_idx;
-    }
-
-    let linear_idx = ravel_multi_index(&nearest_indices, grid_values.shape());
-    Ok(grid_values.as_slice().expect("Operation failed")[linear_idx])
-}
-
-/// Efficient grid coordinate range checking
-#[allow(dead_code)]
-fn point_in_grid_bounds<F>(_gridcoords: &[Array1<F>], point: &[F]) -> bool
-where
-    F: Float + PartialOrd,
-{
-    for (dim, coord_array) in _gridcoords.iter().enumerate() {
-        let target = point[dim];
-        let min_coord = coord_array[0];
-        let max_coord = coord_array[coord_array.len() - 1];
-
-        if target < min_coord || target > max_coord {
-            return false;
-        }
-    }
-    true
+    let interp = grid_interpolator(grid_coords, grid_values, method, fill_value)?;
+    interp.__call__(query_points)
 }
 
 /// Create a tensor product grid from coordinate arrays
 ///
 /// This function creates all combinations of coordinates from the input arrays,
-/// useful for creating meshgrids for evaluation.
+/// useful for creating meshgrids for evaluation.  Row `r` of the result is the point
+/// `(coords[0][i_0], ..., coords[d-1][i_{d-1}])` with `(i_0, ..., i_{d-1})` the row-major
+/// multi-index of `r` (the last axis varies fastest): the columns of
+/// `numpy.meshgrid(*coords, indexing="ij")`, each flattened in C order.
 #[allow(dead_code)]
 pub fn create_meshgrid<F>(coords: &[Array1<F>]) -> InterpolateResult<Array2<F>>
 where
@@ -768,6 +402,9 @@ where
 }
 
 /// Calculate grid spacing for each dimension
+///
+/// The average spacing `(c[last] - c[0]) / (len(c) - 1)` of every axis (the mean of
+/// `numpy.diff(c)`; it is the spacing only for a uniform axis).
 #[allow(dead_code)]
 pub fn calculate_grid_spacing<F>(coords: &[Array1<F>]) -> InterpolateResult<Vec<F>>
 where

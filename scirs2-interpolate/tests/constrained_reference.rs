@@ -23,7 +23,8 @@
 //! reduced Hessian recorded in the table and `scale` the data scale
 //! (`max(max|y|, max|reference quantity|)`).  Interpolation conditions: `1e-12 * scale`.
 //!
-//! Property tests without tables (below): every constraint holds on a 10,000 point grid;
+//! Property tests without tables (below): every constraint holds on a fine grid (2,500 points by default, 10,000 under
+//! `SCIRS2_FULL_SWEEP`);
 //! invariance under scaling x and y by powers of two; the unconstrained fits reproduce
 //! `make_interp_bspline` (not-a-knot knots) and `make_lsq_bspline`; error behaviour.
 
@@ -112,7 +113,10 @@ fn fit_case(case: &Value) -> Result<ConstrainedSpline<f64>, String> {
         .as_array()
         .map(|a| a.iter().map(constraint_from).collect())
         .unwrap_or_default();
-    let num_knots = case.get("num_knots").and_then(Value::as_u64).map(|v| v as usize);
+    let num_knots = case
+        .get("num_knots")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
     let lambda = case.get("lambda").map(num);
     let knots = case["knots"].as_str().unwrap_or("auto");
     let fixed = case["fixed"].as_array().cloned().unwrap_or_default();
@@ -128,7 +132,9 @@ fn fit_case(case: &Value) -> Result<ConstrainedSpline<f64>, String> {
         && right == BoundaryCondition::None;
     if plain {
         let r = match method {
-            "interpolation" => ConstrainedSpline::interpolate(&x.view(), &y.view(), constraints, k, ext),
+            "interpolation" => {
+                ConstrainedSpline::interpolate(&x.view(), &y.view(), constraints, k, ext)
+            }
             "least_squares" => ConstrainedSpline::least_squares(
                 &x.view(),
                 &y.view(),
@@ -283,7 +289,9 @@ fn pairs(v: &Value, key: &str) -> Vec<(usize, usize)> {
 fn constrained_splines_match_certified_reference_qp() {
     let data: Value = serde_json::from_str(REFERENCE).unwrap_or_else(|e| panic!("bad JSON: {e}"));
     assert_eq!(data["meta"]["scipy"].as_str(), Some("1.17.0"));
-    let cases = data["cases"].as_array().unwrap_or_else(|| panic!("no cases"));
+    let cases = data["cases"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no cases"));
     assert!(cases.len() >= MIN_CASES, "only {} cases", cases.len());
     let mut rep = Report::default();
     let mut infeasible = 0usize;
@@ -344,7 +352,13 @@ fn constrained_splines_match_certified_reference_qp() {
         );
         if t_got.len() == t_ref.len() {
             for (i, (a, b)) in t_got.iter().zip(&t_ref).enumerate() {
-                rep.check("knots", *a, *b, 1e-12 * ymax.max(b.abs()).max(1.0), &format!("{name} t[{i}]"));
+                rep.check(
+                    "knots",
+                    *a,
+                    *b,
+                    1e-12 * ymax.max(b.abs()).max(1.0),
+                    &format!("{name} t[{i}]"),
+                );
             }
         }
 
@@ -359,7 +373,13 @@ fn constrained_splines_match_certified_reference_qp() {
         let cscale = ymax.max(max_abs(&c_ref));
         if c_got.len() == c_ref.len() {
             for (i, (a, b)) in c_got.iter().zip(&c_ref).enumerate() {
-                rep.check("coefficients", *a, *b, rel * cscale, &format!("{name} c[{i}]"));
+                rep.check(
+                    "coefficients",
+                    *a,
+                    *b,
+                    rel * cscale,
+                    &format!("{name} c[{i}]"),
+                );
             }
         }
 
@@ -381,12 +401,18 @@ fn constrained_splines_match_certified_reference_qp() {
         rep.check_true(
             "num_equalities",
             diag.num_equalities == case["num_equalities"].as_u64().unwrap_or(0) as usize,
-            format!("{name}: {} vs {}", diag.num_equalities, case["num_equalities"]),
+            format!(
+                "{name}: {} vs {}",
+                diag.num_equalities, case["num_equalities"]
+            ),
         );
         rep.check_true(
             "num_inequalities",
             diag.num_inequalities == case["num_inequalities"].as_u64().unwrap_or(0) as usize,
-            format!("{name}: {} vs {}", diag.num_inequalities, case["num_inequalities"]),
+            format!(
+                "{name}: {} vs {}",
+                diag.num_inequalities, case["num_inequalities"]
+            ),
         );
         let strict = pairs(case, "active_strict");
         let weak = pairs(case, "active_weak");
@@ -441,7 +467,13 @@ fn constrained_splines_match_certified_reference_qp() {
             let x = floats(case, "x");
             for (i, &xi) in x.iter().enumerate() {
                 match spline.evaluate(xi) {
-                    Ok(v) => rep.check("interpolation condition", v, y[i], 1e-12 * ymax, &format!("{name} x={xi:e}")),
+                    Ok(v) => rep.check(
+                        "interpolation condition",
+                        v,
+                        y[i],
+                        1e-12 * ymax,
+                        &format!("{name} x={xi:e}"),
+                    ),
                     Err(e) => rep.check_true("evaluate", false, format!("{name}: {e}")),
                 }
             }
@@ -464,7 +496,10 @@ fn constrained_splines_match_certified_reference_qp() {
             format!("{name}: {:e}", diag.kkt_residual),
         );
     }
-    assert!(infeasible >= MIN_INFEASIBLE, "only {infeasible} infeasible cases");
+    assert!(
+        infeasible >= MIN_INFEASIBLE,
+        "only {infeasible} infeasible cases"
+    );
     rep.print_and_assert("constrained splines vs certified reference QP");
 }
 
@@ -480,18 +515,41 @@ fn noisy_increasing(n: usize) -> (Array1<f64>, Array1<f64>) {
 }
 
 fn fine_grid(lo: f64, hi: f64) -> Vec<f64> {
-    (0..10_000)
-        .map(|i| lo + (hi - lo) * (i as f64) / 9_999.0)
+    grid_of(lo, hi, FULL_GRID_POINTS)
+}
+
+/// `m` equidistant points from `lo` to `hi` (both included).
+fn grid_of(lo: f64, hi: f64, m: usize) -> Vec<f64> {
+    (0..m)
+        .map(|i| lo + (hi - lo) * (i as f64) / ((m - 1) as f64))
         .collect()
 }
 
-/// Check every constraint of `spline` on a 10,000 point grid (to rounding).
-fn assert_constraints_on_grid(spline: &ConstrainedSpline<f64>, label: &str) {
+/// Grid size of the full sweep.
+const FULL_GRID_POINTS: usize = 10_000;
+/// Grid size of the default (reduced) sweep: the B-spline pieces have degree <= 5 and the
+/// fits have at most a dozen knot intervals, so a violation narrower than 1/2,500 of the
+/// domain is not a realistic failure; `SCIRS2_FULL_SWEEP` runs the 10,000 point grid.
+const REDUCED_GRID_POINTS: usize = 2_500;
+
+/// `SCIRS2_FULL_SWEEP` set (any value): the full sizes of the sweep tests.
+fn full_sweep() -> bool {
+    std::env::var_os("SCIRS2_FULL_SWEEP").is_some()
+}
+
+/// Check every constraint of `spline` on a grid of `points` points (to rounding); returns the
+/// number of point checks made.
+fn assert_constraints_on_grid(
+    spline: &ConstrainedSpline<f64>,
+    label: &str,
+    points: usize,
+) -> usize {
+    let mut checked = 0usize;
     let (lo, hi) = spline.bspline().domain();
     for c in spline.constraints() {
         let a = c.x_min().unwrap_or(lo).max(lo);
         let b = c.x_max().unwrap_or(hi).min(hi);
-        let grid = fine_grid(a, b);
+        let grid = grid_of(a, b, points);
         let scale = spline
             .bspline()
             .coefficients()
@@ -502,29 +560,20 @@ fn assert_constraints_on_grid(spline: &ConstrainedSpline<f64>, label: &str) {
             ConstraintType::Convex | ConstraintType::Concave => 2,
             _ => 0,
         };
-        let dscale = grid
+        // the derivative of the order the scale uses; the monotone / convex checks below need
+        // exactly this value again, so it is computed once per point
+        let dvals: Vec<f64> = grid
             .iter()
-            .map(|&x| spline.derivative(x, order).unwrap_or(f64::NAN).abs())
-            .fold(scale, f64::max);
+            .map(|&x| spline.derivative(x, order).unwrap_or(f64::NAN))
+            .collect();
+        let dscale = dvals.iter().map(|d| d.abs()).fold(scale, f64::max);
         let tol = 1e-9 * dscale;
-        for &x in &grid {
+        for (&x, &dval) in grid.iter().zip(&dvals) {
             let (v, ok) = match c.constraint_type() {
-                ConstraintType::MonotoneIncreasing => {
-                    let d = spline.derivative(x, 1).unwrap_or(f64::NAN);
-                    (d, d >= -tol)
-                }
-                ConstraintType::MonotoneDecreasing => {
-                    let d = spline.derivative(x, 1).unwrap_or(f64::NAN);
-                    (d, d <= tol)
-                }
-                ConstraintType::Convex => {
-                    let d = spline.derivative(x, 2).unwrap_or(f64::NAN);
-                    (d, d >= -tol)
-                }
-                ConstraintType::Concave => {
-                    let d = spline.derivative(x, 2).unwrap_or(f64::NAN);
-                    (d, d <= tol)
-                }
+                ConstraintType::MonotoneIncreasing => (dval, dval >= -tol),
+                ConstraintType::MonotoneDecreasing => (dval, dval <= tol),
+                ConstraintType::Convex => (dval, dval >= -tol),
+                ConstraintType::Concave => (dval, dval <= tol),
                 ConstraintType::Positive => {
                     let d = spline.evaluate(x).unwrap_or(f64::NAN);
                     (d, d >= -tol)
@@ -545,8 +594,10 @@ fn assert_constraints_on_grid(spline: &ConstrainedSpline<f64>, label: &str) {
                 "{label}: {:?} violated at x={x}: {v:e} (tol {tol:e})",
                 c.constraint_type()
             );
+            checked += 1;
         }
     }
+    checked
 }
 
 #[test]
@@ -556,41 +607,52 @@ fn constraints_hold_everywhere_on_a_fine_grid() {
     let yd = xd.mapv(|v: f64| 0.5 * v * v + 0.3 * v)
         + Array1::from_iter((0..14).map(|i| 0.12 * (12.9898 * i as f64 + 1.0).sin()));
     let ext = ExtrapolateMode::Extrapolate;
+    let points = if full_sweep() {
+        FULL_GRID_POINTS
+    } else {
+        REDUCED_GRID_POINTS
+    };
+    let mut point_checks = 0usize;
     let mut count = 0;
     for k in [1usize, 2, 3, 5] {
         // least squares, penalized, interpolation x several constraint types
         let mono = vec![Constraint::monotone_increasing(None, None)];
         let s = ConstrainedSpline::least_squares(&x.view(), &y.view(), mono.clone(), 4, k, ext)
             .expect("ls monotone");
-        assert_constraints_on_grid(&s, &format!("ls monotone k={k}"));
+        point_checks += assert_constraints_on_grid(&s, &format!("ls monotone k={k}"), points);
         let s = ConstrainedSpline::penalized(&x.view(), &y.view(), mono, 6, k, 1e-6, ext)
             .expect("pen monotone");
-        assert_constraints_on_grid(&s, &format!("pen monotone k={k}"));
+        point_checks += assert_constraints_on_grid(&s, &format!("pen monotone k={k}"), points);
         let dec = vec![Constraint::monotone_decreasing(None, None)];
         let s = ConstrainedSpline::least_squares(&x.view(), &y.view(), dec, 3, k, ext)
             .expect("ls decreasing");
-        assert_constraints_on_grid(&s, &format!("ls decreasing k={k}"));
-        let pos = vec![Constraint::positive(None, None), Constraint::upper_bound(Some(1.0), Some(4.0), 0.8)];
+        point_checks += assert_constraints_on_grid(&s, &format!("ls decreasing k={k}"), points);
+        let pos = vec![
+            Constraint::positive(None, None),
+            Constraint::upper_bound(Some(1.0), Some(4.0), 0.8),
+        ];
         let s = ConstrainedSpline::least_squares(&x.view(), &y.view(), pos, 4, k, ext)
             .expect("ls positive/upper");
-        assert_constraints_on_grid(&s, &format!("ls positive+upper k={k}"));
+        point_checks += assert_constraints_on_grid(&s, &format!("ls positive+upper k={k}"), points);
         let low = vec![Constraint::lower_bound(Some(0.0), Some(2.0), 0.3)];
         let s = ConstrainedSpline::penalized(&x.view(), &y.view(), low, 5, k, 1e-3, ext)
             .expect("pen lower");
-        assert_constraints_on_grid(&s, &format!("pen lower k={k}"));
+        point_checks += assert_constraints_on_grid(&s, &format!("pen lower k={k}"), points);
         count += 5;
         if k >= 2 {
             let cvx = vec![Constraint::convex(None, None)];
-            let s = ConstrainedSpline::least_squares(&xd.view(), &yd.view(), cvx.clone(), 3, k, ext)
-                .expect("ls convex");
-            assert_constraints_on_grid(&s, &format!("ls convex k={k}"));
+            let s =
+                ConstrainedSpline::least_squares(&xd.view(), &yd.view(), cvx.clone(), 3, k, ext)
+                    .expect("ls convex");
+            point_checks += assert_constraints_on_grid(&s, &format!("ls convex k={k}"), points);
             let s = ConstrainedSpline::penalized(&xd.view(), &yd.view(), cvx, 5, k, 1e-3, ext)
                 .expect("pen convex");
-            assert_constraints_on_grid(&s, &format!("pen convex k={k}"));
+            point_checks += assert_constraints_on_grid(&s, &format!("pen convex k={k}"), points);
             let ccv = vec![Constraint::concave(Some(0.0), Some(1.5))];
             let s = ConstrainedSpline::least_squares(&xd.view(), &yd.view(), ccv, 3, k, ext)
                 .expect("ls concave sub");
-            assert_constraints_on_grid(&s, &format!("ls concave sub k={k}"));
+            point_checks +=
+                assert_constraints_on_grid(&s, &format!("ls concave sub k={k}"), points);
             let both = vec![
                 Constraint::monotone_increasing(None, None),
                 Constraint::convex(None, None),
@@ -599,7 +661,8 @@ fn constraints_hold_everywhere_on_a_fine_grid() {
             let ye = xe.mapv(|v: f64| (0.8 * v).exp() - 1.0);
             let s = ConstrainedSpline::interpolate(&xe.view(), &ye.view(), both, k, ext)
                 .expect("interp monotone+convex");
-            assert_constraints_on_grid(&s, &format!("interp monotone+convex k={k}"));
+            point_checks +=
+                assert_constraints_on_grid(&s, &format!("interp monotone+convex k={k}"), points);
             count += 4;
         }
     }
@@ -609,33 +672,45 @@ fn constraints_hold_everywhere_on_a_fine_grid() {
     let yo = Array1::from_vec(vec![0.0, 0.8, 1.5, 1.9, 2.3, 2.5]);
     for k in [1usize, 2, 3, 5] {
         let s = monotone_increasing_spline(&xo.view(), &yo.view(), k, ext).expect("monotone inc");
-        assert_constraints_on_grid(&s, &format!("monotone_increasing_spline k={k}"));
+        point_checks +=
+            assert_constraints_on_grid(&s, &format!("monotone_increasing_spline k={k}"), points);
         for (i, &xi) in xo.iter().enumerate() {
             assert!((s.evaluate(xi).expect("eval") - yo[i]).abs() < 1e-12);
         }
         let yr = Array1::from_iter(yo.iter().rev().copied());
         let s = monotone_decreasing_spline(&xo.view(), &yr.view(), k, ext).expect("monotone dec");
-        assert_constraints_on_grid(&s, &format!("monotone_decreasing_spline k={k}"));
+        point_checks +=
+            assert_constraints_on_grid(&s, &format!("monotone_decreasing_spline k={k}"), points);
         count += 2;
     }
     let xq = Array1::linspace(-1.0, 2.0, 8);
     let yq = xq.mapv(|v: f64| 0.5 * v * v + 0.3 * v);
     for k in [2usize, 3, 5] {
         let s = convex_spline(&xq.view(), &yq.view(), k, ext).expect("convex");
-        assert_constraints_on_grid(&s, &format!("convex_spline k={k}"));
+        point_checks += assert_constraints_on_grid(&s, &format!("convex_spline k={k}"), points);
         let yc = yq.mapv(|v| -v);
         let s = concave_spline(&xq.view(), &yc.view(), k, ext).expect("concave");
-        assert_constraints_on_grid(&s, &format!("concave_spline k={k}"));
+        point_checks += assert_constraints_on_grid(&s, &format!("concave_spline k={k}"), points);
         let xp = Array1::from_vec((0..7).map(|i| i as f64).collect());
         let yp = Array1::from_vec(vec![1.0, 0.04, 0.01, 0.01, 0.05, 0.6, 1.3]);
         let s = positive_spline(&xp.view(), &yp.view(), k, ext).expect("positive");
-        assert_constraints_on_grid(&s, &format!("positive_spline k={k}"));
+        point_checks += assert_constraints_on_grid(&s, &format!("positive_spline k={k}"), points);
         let xe = Array1::linspace(0.0, 3.0, 8);
         let ye = xe.mapv(|v: f64| (0.8 * v).exp() - 1.0);
         let s = monotone_convex_spline(&xe.view(), &ye.view(), true, true, k, ext).expect("mc");
-        assert_constraints_on_grid(&s, &format!("monotone_convex_spline k={k}"));
+        point_checks +=
+            assert_constraints_on_grid(&s, &format!("monotone_convex_spline k={k}"), points);
         count += 4;
     }
+    println!(
+        "constraints_hold_everywhere_on_a_fine_grid: mode={}, {count} fits, {points} grid points per \
+         constraint, {point_checks} point checks",
+        if full_sweep() {
+            "FULL sweep (SCIRS2_FULL_SWEEP set)"
+        } else {
+            "reduced default sweep (SCIRS2_FULL_SWEEP=1 runs the full one)"
+        }
+    );
     assert!(count >= 50, "only {count} property fits ran");
 }
 
@@ -657,14 +732,17 @@ fn results_are_invariant_under_power_of_two_scaling() {
                 ]
             };
             // least squares
-            let a = ConstrainedSpline::least_squares(&x.view(), &y.view(), cons(1.0, 1.0), 4, k, ext)
-                .expect("base ls");
-            let b = ConstrainedSpline::least_squares(&x2.view(), &y2.view(), cons(sx, sy), 4, k, ext)
-                .expect("scaled ls");
+            let a =
+                ConstrainedSpline::least_squares(&x.view(), &y.view(), cons(1.0, 1.0), 4, k, ext)
+                    .expect("base ls");
+            let b =
+                ConstrainedSpline::least_squares(&x2.view(), &y2.view(), cons(sx, sy), 4, k, ext)
+                    .expect("scaled ls");
             // penalized: lambda scales as sx^3 (k >= 2: lambda * L^(1 - 2d) is invariant)
             let lam = 1e-3;
-            let pa = ConstrainedSpline::penalized(&x.view(), &y.view(), cons(1.0, 1.0), 6, k, lam, ext)
-                .expect("base pen");
+            let pa =
+                ConstrainedSpline::penalized(&x.view(), &y.view(), cons(1.0, 1.0), 6, k, lam, ext)
+                    .expect("base pen");
             let pb = ConstrainedSpline::penalized(
                 &x2.view(),
                 &y2.view(),
@@ -676,8 +754,20 @@ fn results_are_invariant_under_power_of_two_scaling() {
             )
             .expect("scaled pen");
             // interpolation
-            let ia = ConstrainedSpline::interpolate(&x.view(), &y.view(), vec![Constraint::monotone_increasing(None, None)], k, ext);
-            let ib = ConstrainedSpline::interpolate(&x2.view(), &y2.view(), vec![Constraint::monotone_increasing(None, None)], k, ext);
+            let ia = ConstrainedSpline::interpolate(
+                &x.view(),
+                &y.view(),
+                vec![Constraint::monotone_increasing(None, None)],
+                k,
+                ext,
+            );
+            let ib = ConstrainedSpline::interpolate(
+                &x2.view(),
+                &y2.view(),
+                vec![Constraint::monotone_increasing(None, None)],
+                k,
+                ext,
+            );
             let pairs: Vec<(&str, ConstrainedSpline<f64>, ConstrainedSpline<f64>)> = {
                 let mut v = vec![("ls", a, b), ("pen", pa, pb)];
                 match (ia, ib) {
@@ -701,7 +791,8 @@ fn results_are_invariant_under_power_of_two_scaling() {
                     let da = p.derivative(xv, 1).expect("d");
                     let db = q.derivative(xv * sx, 1).expect("d scaled");
                     assert!(
-                        (db - da * sy / sx).abs() <= 1e-8 * (ymax * sy / sx).max(da.abs() * sy / sx),
+                        (db - da * sy / sx).abs()
+                            <= 1e-8 * (ymax * sy / sx).max(da.abs() * sy / sx),
                         "{label} k={k} derivative scaling ({ax},{ay}) x={xv}"
                     );
                 }
@@ -732,7 +823,12 @@ fn unconstrained_fits_reproduce_the_plain_interpolant_and_least_squares_fit() {
         let cp = plain.coefficients();
         let cb = built.bspline().coefficients();
         for i in 0..cp.len() {
-            assert!((cp[i] - cb[i]).abs() < 1e-10, "k={k} coefficient {i}: {} vs {}", cp[i], cb[i]);
+            assert!(
+                (cp[i] - cb[i]).abs() < 1e-10,
+                "k={k} coefficient {i}: {} vs {}",
+                cp[i],
+                cb[i]
+            );
         }
         // a constraint that the plain interpolant satisfies changes nothing
         let mono = ConstrainedSplineBuilder::new(&x.view(), &y.view())
@@ -750,25 +846,35 @@ fn unconstrained_fits_reproduce_the_plain_interpolant_and_least_squares_fit() {
     let (xn, yn) = noisy_increasing(16);
     for k in [1usize, 2, 3, 5] {
         let nk = 4usize;
-        let interior: Vec<f64> = (1..=nk).map(|i| 5.0 * i as f64 / (nk as f64 + 1.0)).collect();
+        let interior: Vec<f64> = (1..=nk)
+            .map(|i| 5.0 * i as f64 / (nk as f64 + 1.0))
+            .collect();
         let mut t = vec![0.0; k + 1];
         t.extend(&interior);
         t.extend(std::iter::repeat_n(5.0, k + 1));
         let ta = Array1::from_vec(t);
-        let plain = make_lsq_bspline(&xn.view(), &yn.view(), &ta.view(), k, None, ext).expect("lsq");
+        let plain =
+            make_lsq_bspline(&xn.view(), &yn.view(), &ta.view(), k, None, ext).expect("lsq");
         let built = ConstrainedSpline::least_squares(&xn.view(), &yn.view(), vec![], nk, k, ext)
             .expect("constrained ls without constraints");
         let cp = plain.coefficients();
         let cb = built.bspline().coefficients();
         assert_eq!(cp.len(), cb.len());
         for i in 0..cp.len() {
-            assert!((cp[i] - cb[i]).abs() < 1e-9, "lsq k={k} c[{i}]: {} vs {}", cp[i], cb[i]);
+            assert!(
+                (cp[i] - cb[i]).abs() < 1e-9,
+                "lsq k={k} c[{i}]: {} vs {}",
+                cp[i],
+                cb[i]
+            );
         }
     }
 
     // penalized with lambda = 0 is least squares
-    let a = ConstrainedSpline::least_squares(&xn.view(), &yn.view(), vec![], 4, 3, ext).expect("ls");
-    let b = ConstrainedSpline::penalized(&xn.view(), &yn.view(), vec![], 4, 3, 0.0, ext).expect("pen0");
+    let a =
+        ConstrainedSpline::least_squares(&xn.view(), &yn.view(), vec![], 4, 3, ext).expect("ls");
+    let b =
+        ConstrainedSpline::penalized(&xn.view(), &yn.view(), vec![], 4, 3, 0.0, ext).expect("pen0");
     for i in 0..a.bspline().coefficients().len() {
         assert!((a.bspline().coefficients()[i] - b.bspline().coefficients()[i]).abs() < 1e-11);
     }
@@ -780,7 +886,8 @@ fn large_lambda_approaches_the_least_squares_line_and_small_lambda_the_ls_fit() 
     let (x, y) = noisy_increasing(16);
     // lambda -> infinity: the second-derivative penalty forces a straight line, the
     // ordinary least-squares line
-    let big = ConstrainedSpline::penalized(&x.view(), &y.view(), vec![], 6, 3, 1e6, ext).expect("big");
+    let big =
+        ConstrainedSpline::penalized(&x.view(), &y.view(), vec![], 6, 3, 1e6, ext).expect("big");
     let n = x.len() as f64;
     let sx: f64 = x.sum();
     let sy: f64 = y.sum();
@@ -790,7 +897,11 @@ fn large_lambda_approaches_the_least_squares_line_and_small_lambda_the_ls_fit() 
     let icpt = (sy - slope * sx) / n;
     for xv in [0.0, 1.3, 2.5, 4.9] {
         let v = big.evaluate(xv).expect("eval");
-        assert!((v - (icpt + slope * xv)).abs() < 1e-4, "x={xv}: {v} vs {}", icpt + slope * xv);
+        assert!(
+            (v - (icpt + slope * xv)).abs() < 1e-4,
+            "x={xv}: {v} vs {}",
+            icpt + slope * xv
+        );
     }
 }
 
@@ -801,7 +912,10 @@ fn infeasible_and_invalid_problems_are_errors() {
     let bad = Array1::from_vec(vec![0.0, 1.0, 0.5, 2.0, 3.0, 4.0]);
     let r = monotone_increasing_spline(&x.view(), &bad.view(), 3, ext);
     let msg = r.err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(msg.contains("infeasible") && msg.contains("the data decrease"), "{msg}");
+    assert!(
+        msg.contains("infeasible") && msg.contains("the data decrease"),
+        "{msg}"
+    );
     // contradictory bounds
     let y = Array1::from_vec(vec![0.0, 0.8, 1.5, 1.9, 2.3, 2.5]);
     let r = ConstrainedSpline::interpolate(
@@ -841,7 +955,11 @@ fn infeasible_and_invalid_problems_are_errors() {
     let r = ConstrainedSplineBuilder::new(&x.view(), &y.view())
         .boundary_conditions(BoundaryCondition::Periodic)
         .build();
-    assert!(r.err().map(|e| e.to_string()).unwrap_or_default().contains("infeasible"));
+    assert!(r
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default()
+        .contains("infeasible"));
     // a region that does not overlap the data
     let r = ConstrainedSpline::interpolate(
         &x.view(),

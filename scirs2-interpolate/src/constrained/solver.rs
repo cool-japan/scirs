@@ -118,7 +118,11 @@ pub(crate) fn coefficient_rows(
             }
         }
         ConstraintType::Convex | ConstraintType::Concave => {
-            let sign = if kind == ConstraintType::Convex { 1.0 } else { -1.0 };
+            let sign = if kind == ConstraintType::Convex {
+                1.0
+            } else {
+                -1.0
+            };
             if k >= 2 {
                 let d2 = derivative_map(t, k, m, 2);
                 for j in 0..m.saturating_sub(2) {
@@ -169,7 +173,7 @@ fn not_a_knot_interior(u: &[f64], k: usize) -> Vec<f64> {
         return Vec::new();
     }
     if k % 2 == 1 {
-        let s = (k + 1) / 2;
+        let s = k.div_ceil(2);
         u[s..n - s].to_vec()
     } else {
         let mids: Vec<f64> = (0..n - 1).map(|i| 0.5 * (u[i] + u[i + 1])).collect();
@@ -183,9 +187,7 @@ fn not_a_knot_interior(u: &[f64], k: usize) -> Vec<f64> {
 fn refined_interior(u: &[f64]) -> Vec<f64> {
     let n = u.len();
     let mut v: Vec<f64> = Vec::with_capacity(2 * n);
-    for i in 1..n - 1 {
-        v.push(u[i]);
-    }
+    v.extend(u.iter().take(n - 1).skip(1));
     for i in 0..n - 1 {
         v.push(0.5 * (u[i] + u[i + 1]));
     }
@@ -205,8 +207,8 @@ fn boundary_rows(
     sigma: f64,
     eq: &mut Vec<(String, Array1<f64>, f64)>,
 ) -> InterpolateResult<()> {
-    let periodic = matches!(left, BoundaryCondition::Periodic)
-        || matches!(right, BoundaryCondition::Periodic);
+    let periodic =
+        matches!(left, BoundaryCondition::Periodic) || matches!(right, BoundaryCondition::Periodic);
     if periodic {
         if !(matches!(left, BoundaryCondition::Periodic)
             && matches!(right, BoundaryCondition::Periodic))
@@ -297,7 +299,11 @@ fn explain_data_conflict(spec: &FitSpec<'_>) -> Option<String> {
                 }
             }
             ConstraintType::Convex | ConstraintType::Concave => {
-                let sign = if c.kind == ConstraintType::Convex { 1.0 } else { -1.0 };
+                let sign = if c.kind == ConstraintType::Convex {
+                    1.0
+                } else {
+                    -1.0
+                };
                 for w in inside.windows(3) {
                     if w[1] == w[0] + 1 && w[2] == w[1] + 1 {
                         let s0 = (y[w[1]] - y[w[0]]) / (x[w[1]] - x[w[0]]);
@@ -368,9 +374,7 @@ pub(crate) fn fit(spec: &FitSpec<'_>) -> InterpolateResult<FitOutput> {
     }
     for i in 0..n {
         if !spec.x[i].is_finite() || !spec.y[i].is_finite() {
-            return Err(err_input(
-                "x and y must be finite numbers".to_string(),
-            ));
+            return Err(err_input("x and y must be finite numbers".to_string()));
         }
         if i > 0 && spec.x[i] <= spec.x[i - 1] {
             return Err(InterpolateError::IndexError(
@@ -425,7 +429,9 @@ pub(crate) fn fit(spec: &FitSpec<'_>) -> InterpolateResult<FitOutput> {
                     )));
                 }
                 if i > 0 && kn < v[i - 1] {
-                    return Err(err_input("interior knots must be non-decreasing".to_string()));
+                    return Err(err_input(
+                        "interior knots must be non-decreasing".to_string(),
+                    ));
                 }
                 out.push((kn - x0) / len);
             }
@@ -464,6 +470,8 @@ pub(crate) fn fit(spec: &FitSpec<'_>) -> InterpolateResult<FitOutput> {
     let mut eq: Vec<(String, Array1<f64>, f64)> = Vec::new();
     let amat = design_matrix(&t, k, m, &u, 0);
     if spec.method == FittingMethod::Interpolation {
+        // indexes several arrays in step; an iterator would not be clearer
+        #[allow(clippy::needless_range_loop)]
         for i in 0..n {
             eq.push((
                 format!("interpolation condition at x = {}", spec.x[i]),
@@ -519,7 +527,9 @@ pub(crate) fn fit(spec: &FitSpec<'_>) -> InterpolateResult<FitOutput> {
                     err_input(format!("constraint {ci} ({:?}) needs a bound", c.kind))
                 })?;
                 if !p.is_finite() {
-                    return Err(err_input(format!("constraint {ci}: the bound is not finite")));
+                    return Err(err_input(format!(
+                        "constraint {ci}: the bound is not finite"
+                    )));
                 }
                 p / sigma
             }
@@ -560,7 +570,10 @@ pub(crate) fn fit(spec: &FitSpec<'_>) -> InterpolateResult<FitOutput> {
     };
     let (h, g): (Array2<f64>, Array1<f64>) = match spec.method {
         FittingMethod::Interpolation => {
-            let r = rough.as_ref().map(|r| r * 2.0).unwrap_or_else(|| Array2::zeros((m, m)));
+            let r = rough
+                .as_ref()
+                .map(|r| r * 2.0)
+                .unwrap_or_else(|| Array2::zeros((m, m)));
             (r, Array1::zeros(m))
         }
         FittingMethod::LeastSquares | FittingMethod::Penalized => {
@@ -683,9 +696,7 @@ pub(crate) fn fit(spec: &FitSpec<'_>) -> InterpolateResult<FitOutput> {
     let objective = match spec.method {
         FittingMethod::LeastSquares => sigma * sigma * fit_term,
         FittingMethod::Penalized => sigma * sigma * (fit_term + lam_n * rough_term),
-        FittingMethod::Interpolation => {
-            sigma * sigma * len.powi(1 - 2 * d as i32) * rough_term
-        }
+        FittingMethod::Interpolation => sigma * sigma * len.powi(1 - 2 * d as i32) * rough_term,
     };
 
     let active = sol

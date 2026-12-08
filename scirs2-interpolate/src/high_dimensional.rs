@@ -497,14 +497,9 @@ where
         match index_type {
             SpatialIndexType::KdTree => {
                 if n_dims <= 10 && n_points >= 20 {
-                    // Try to build KdTree for moderate dimensions and sufficient points
-                    match KdTree::new(points.view()) {
-                        Ok(kdtree) => Ok(SpatialIndex::KdTree(kdtree)),
-                        Err(_) => {
-                            // Fall back to brute force if KdTree construction fails
-                            Ok(SpatialIndex::BruteForce(points.clone()))
-                        }
-                    }
+                    // Build a KdTree for moderate dimensions and sufficient points (a construction error,
+                    // e.g. non-finite data, is reported, not hidden behind a brute-force fallback)
+                    KdTree::new(points.view()).map(SpatialIndex::KdTree)
                 } else {
                     // Use brute force for very small datasets or high dimensions
                     Ok(SpatialIndex::BruteForce(points.clone()))
@@ -512,14 +507,9 @@ where
             }
             SpatialIndexType::BallTree => {
                 if n_points >= 50 {
-                    // Try to build BallTree for larger datasets
-                    match BallTree::new(points.clone()) {
-                        Ok(balltree) => Ok(SpatialIndex::BallTree(balltree)),
-                        Err(_) => {
-                            // Fall back to brute force if BallTree construction fails
-                            Ok(SpatialIndex::BruteForce(points.clone()))
-                        }
-                    }
+                    // Build a BallTree for larger datasets (a construction error is reported,
+                    // not hidden behind a brute-force fallback)
+                    BallTree::new(points.clone()).map(SpatialIndex::BallTree)
                 } else {
                     // Use brute force for small datasets
                     Ok(SpatialIndex::BruteForce(points.clone()))
@@ -533,16 +523,10 @@ where
                     Ok(SpatialIndex::BruteForce(points.clone()))
                 } else if n_dims <= 5 && n_points >= 100 {
                     // Low-dimensional, large datasets: prefer KdTree
-                    match KdTree::new(points.view()) {
-                        Ok(kdtree) => Ok(SpatialIndex::KdTree(kdtree)),
-                        Err(_) => Ok(SpatialIndex::BruteForce(points.clone())),
-                    }
+                    KdTree::new(points.view()).map(SpatialIndex::KdTree)
                 } else if n_dims <= 15 && n_points >= 50 {
                     // Medium-dimensional datasets: prefer BallTree
-                    match BallTree::new(points.clone()) {
-                        Ok(balltree) => Ok(SpatialIndex::BallTree(balltree)),
-                        Err(_) => Ok(SpatialIndex::BruteForce(points.clone())),
-                    }
+                    BallTree::new(points.clone()).map(SpatialIndex::BallTree)
                 } else {
                     // High-dimensional or edge cases: use brute force
                     Ok(SpatialIndex::BruteForce(points.clone()))

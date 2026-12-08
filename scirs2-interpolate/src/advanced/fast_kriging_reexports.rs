@@ -590,10 +590,12 @@ impl<F: EnhancedKrigingFloat> FastKriging<F> {
         let values: Vec<F> = values_array.iter().copied().collect();
         if cov.nugget == F::zero() {
             if let Some((first, second)) = coincident_pair(&points) {
-                return Err(InterpolateError::ComputationError(format!(
-                    "sample points {first} and {second} coincide and the nugget is zero: the \
+                return Err(InterpolateError::NumericalInstability {
+                    message: format!(
+                        "sample points {first} and {second} coincide and the nugget is zero: the \
                      kriging system is singular; use a positive nugget or remove the duplicate"
-                )));
+                    ),
+                });
             }
         }
         let trend = Trend::new(builder.trend_fn, &points_array)?;
@@ -817,9 +819,7 @@ impl<F: EnhancedKrigingFloat> FastKriging<F> {
                 Engine::Exact(model) => model.predict(&self.cov, &query),
                 Engine::Local(model) => model
                     .predict(&self.cov, self.trend_fn, &self.points, &self.values, &query)
-                    .map_err(|e| {
-                        InterpolateError::ComputationError(format!("query point {index}: {e}"))
-                    })?,
+                    .map_err(|e| common::with_context(e, format!("query point {index}")))?,
                 Engine::FixedRank(model) => model.predict(&self.cov, &query),
                 Engine::Tapering(model) => match taper_work.as_mut() {
                     Some(work) => model.predict(&self.cov, &self.points, &query, work),

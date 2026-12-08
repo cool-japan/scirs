@@ -1,38 +1,80 @@
-//! Auto-generated module
+//! Types of the enhanced nearest-neighbour searcher.
 //!
-//! 🤖 Generated with [SplitRS](https://github.com/cool-japan/splitrs)
+//! The exact indexes ([`KdTreeIndex`], [`BallTreeIndex`], brute force) follow the contract of
+//! [`search_common`](crate::spatial::search_common): distances are `sqrt(sum (p_i - q_i)^2)` bit
+//! for bit, results are ordered by `(distance, index)` (smallest index first among equal
+//! distances), a radius query includes the boundary, `k = 0` gives an empty list, `k > n` returns
+//! every point, and NaN or infinite coordinates in the data or in a query are errors.  The
+//! [`LSHIndex`] is approximate by design: it may miss neighbours, but the distances it reports are
+//! exact, it never returns a point twice, and its answer does not depend on the run.
 
 use crate::error::{InterpolateError, InterpolateResult};
+use crate::spatial::balltree::BallTree;
+use crate::spatial::kdtree::KdTree;
+use crate::spatial::search_common::{
+    check_finite_data, check_query, check_radius, sort_neighbours, KnnCollector, QueryStats,
+};
 use scirs2_core::ndarray::{Array2, ArrayView1, ArrayView2, Axis};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use scirs2_core::parallel_ops::*;
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Debug;
 
-/// Locality Sensitive Hashing index for approximate search
+/// One query's answer together with its search statistics.
+type KnnAnswer<F> = (InterpolateResult<Vec<(usize, F)>>, SearchStats);
+
+/// Adds the counters of one tree query to the cumulative statistics.
+fn add_stats(stats: &mut SearchStats, q: &QueryStats) {
+    stats.nodes_visited += q.nodes_visited;
+    stats.distance_computations += q.distance_evaluations;
+}
+
+/// `sqrt(sum (row_i - query_i)^2)`, summed sequentially in coordinate order.
+fn euclid_to_row<F: Float>(row: ArrayView1<F>, query: &[F]) -> F {
+    let mut s = F::zero();
+    for (&a, &b) in row.iter().zip(query.iter()) {
+        let d = a - b;
+        s = s + d * d;
+    }
+    s.sqrt()
+}
+
+/// Locality Sensitive Hashing index for approximate search.
+///
+/// Queries hash into the buckets of `num_tables` random-projection tables; the points of the
+/// neighbouring buckets are the candidates, which are then ranked by their exact distance.  The
+/// answer is approximate (true neighbours can be missing), but every reported distance is exact,
+/// the candidates are processed in index order (so the result is reproducible), and results are
+/// ordered by `(distance, index)`.
 #[derive(Debug)]
 pub struct LSHIndex<F: Float> {
     /// Hash tables
-    #[allow(dead_code)]
     hash_tables: Vec<HashMap<u64, Vec<usize>>>,
     /// Random projection matrices
-    #[allow(dead_code)]
     projections: Vec<Array2<F>>,
     /// Number of hash functions per table
-    #[allow(dead_code)]
     hash_functions_per_table: usize,
     /// Number of hash tables
-    #[allow(dead_code)]
     num_tables: usize,
     /// Hash bucket width
-    #[allow(dead_code)]
     bucket_width: F,
 }
+
 impl<F: Float + FromPrimitive> LSHIndex<F> {
+    /// Builds the index.
+    ///
+    /// # Errors
+    ///
+    /// Empty or non-finite points, or an `approximation_factor` that is not positive and finite.
     pub fn new(points: &Array2<F>, config: &SearchConfig) -> InterpolateResult<Self> {
         if points.is_empty() {
             return Err(InterpolateError::invalid_input("Points array is empty"));
+        }
+        check_finite_data(points.iter().copied(), "Points array")?;
+        if !(config.approximation_factor.is_finite() && config.approximation_factor > 0.0) {
+            return Err(InterpolateError::invalid_input(
+                "approximation_factor must be positive and finite",
+            ));
         }
         let dimensions = points.ncols();
         let num_points = points.nrows();
@@ -69,7 +111,7 @@ impl<F: Float + FromPrimitive> LSHIndex<F> {
             num_tables,
             bucket_width,
         };
-        for (point_idx, point) in points.axis_iter(scirs2_core::ndarray::Axis(0)).enumerate() {
+        for (point_idx, point) in points.axis_iter(Axis(0)).enumerate() {
             for table_idx in 0..num_tables {
                 let hash_key = index.compute_hash(&point, table_idx)?;
                 index.hash_tables[table_idx]
@@ -80,25 +122,59 @@ impl<F: Float + FromPrimitive> LSHIndex<F> {
         }
         Ok(index)
     }
+
+    /// Dimension of the indexed points.
+    fn dimension(&self) -> usize {
+        self.projections.first().map_or(0, |p| p.ncols())
+    }
+
     /// Compute hash key for a point using a specific table's projection
     fn compute_hash(&self, point: &ArrayView1<F>, tableidx: usize) -> InterpolateResult<u64> {
         let projection = &self.projections[tableidx];
         let mut hash_key = 0u64;
         for hash_func_idx in 0..self.hash_functions_per_table {
-            let projection_row = projection.slice(scirs2_core::ndarray::s![hash_func_idx, ..]);
+            let projection_row = projection.row(hash_func_idx);
             let dot_product = point
                 .iter()
                 .zip(projection_row.iter())
                 .map(|(&p, &proj)| p * proj)
                 .fold(F::zero(), |acc, x| acc + x);
+            // negative projections must land in buckets of their own, not all in bucket 0
             let bucket = (dot_product / self.bucket_width)
                 .floor()
-                .to_u64()
-                .unwrap_or(0);
+                .to_i64()
+                .unwrap_or(0) as u64;
             hash_key ^= bucket.wrapping_shl(hash_func_idx as u32);
         }
         Ok(hash_key)
     }
+
+    /// Candidate indices of a query: the neighbouring buckets of every table, in index order.
+    fn candidates(
+        &self,
+        query: &ArrayView1<F>,
+        offsets: std::ops::RangeInclusive<i64>,
+        out: &mut BTreeSet<usize>,
+    ) -> InterpolateResult<()> {
+        for table_idx in 0..self.num_tables {
+            let hash_key = self.compute_hash(query, table_idx)?;
+            for offset in offsets.clone() {
+                let neighbor_key = (hash_key as i64).wrapping_add(offset) as u64;
+                if let Some(bucket_points) = self.hash_tables[table_idx].get(&neighbor_key) {
+                    out.extend(bucket_points.iter().copied());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Approximate k nearest neighbours: `(index, distance)` ordered by `(distance, index)`, at
+    /// most `k` of them (fewer when the buckets of the query hold fewer candidates).  `points`
+    /// must be the array the index was built from.
+    ///
+    /// # Errors
+    ///
+    /// Wrong query dimension or a non-finite query coordinate.
     pub fn approximate_k_nearest_neighbors(
         &self,
         query: &ArrayView1<F>,
@@ -106,60 +182,31 @@ impl<F: Float + FromPrimitive> LSHIndex<F> {
         points: &Array2<F>,
         stats: &mut SearchStats,
     ) -> InterpolateResult<Vec<(usize, F)>> {
-        let mut candidates = std::collections::HashSet::new();
-        for table_idx in 0..self.num_tables {
-            let hash_key = self.compute_hash(query, table_idx)?;
-            for offset in -1i64..=1i64 {
-                let neighbor_key = (hash_key as i64).wrapping_add(offset) as u64;
-                if let Some(bucket_points) = self.hash_tables[table_idx].get(&neighbor_key) {
-                    for &point_idx in bucket_points {
-                        candidates.insert(point_idx);
-                    }
-                }
-            }
+        let q = query.to_vec();
+        check_query(&q, self.dimension(), "LSH index")?;
+        if k == 0 {
+            return Ok(Vec::new());
         }
-        if candidates.len() < k * 2 {
-            for table_idx in 0..self.num_tables {
-                let hash_key = self.compute_hash(query, table_idx)?;
-                for offset in -2i64..=2i64 {
-                    let neighbor_key = (hash_key as i64).wrapping_add(offset) as u64;
-                    if let Some(bucket_points) = self.hash_tables[table_idx].get(&neighbor_key) {
-                        for &point_idx in bucket_points {
-                            candidates.insert(point_idx);
-                        }
-                    }
-                }
-            }
+        let mut candidates = BTreeSet::new();
+        self.candidates(query, -1i64..=1i64, &mut candidates)?;
+        if candidates.len() < k.saturating_mul(2) {
+            self.candidates(query, -2i64..=2i64, &mut candidates)?;
         }
-        let mut neighbors = BinaryHeap::new();
+        let mut collector = KnnCollector::new(k);
         for &candidate_idx in &candidates {
-            let point = points.slice(scirs2_core::ndarray::s![candidate_idx, ..]);
-            let distance_squared = query
-                .iter()
-                .zip(point.iter())
-                .map(|(&q, &p)| {
-                    let diff = q - p;
-                    diff * diff
-                })
-                .fold(F::zero(), |acc, x| acc + x);
+            let d = euclid_to_row(points.row(candidate_idx), &q);
             stats.distance_computations += 1;
-            let distance = distance_squared.sqrt();
-            if neighbors.len() < k {
-                neighbors.push(std::cmp::Reverse((OrderedFloat(distance), candidate_idx)));
-            } else if let Some(&std::cmp::Reverse((OrderedFloat(max_dist), _))) = neighbors.peek() {
-                if distance < max_dist {
-                    neighbors.pop();
-                    neighbors.push(std::cmp::Reverse((OrderedFloat(distance), candidate_idx)));
-                }
-            }
+            collector.offer(d, candidate_idx);
         }
-        let mut result: Vec<_> = neighbors
-            .into_iter()
-            .map(|std::cmp::Reverse((OrderedFloat(dist), idx))| (idx, dist))
-            .collect();
-        result.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-        Ok(result)
+        Ok(collector.into_sorted())
     }
+
+    /// Approximate radius search: the candidate points whose distance is `<= radius`, ordered by
+    /// `(distance, index)`; points outside the buckets of the query are missed.
+    ///
+    /// # Errors
+    ///
+    /// Wrong query dimension, a non-finite query coordinate, a negative or NaN radius.
     pub fn approximate_radius_neighbors(
         &self,
         query: &ArrayView1<F>,
@@ -167,276 +214,105 @@ impl<F: Float + FromPrimitive> LSHIndex<F> {
         points: &Array2<F>,
         stats: &mut SearchStats,
     ) -> InterpolateResult<Vec<(usize, F)>> {
-        let mut candidates = std::collections::HashSet::new();
-        let radius_squared = radius * radius;
-        for table_idx in 0..self.num_tables {
-            let hash_key = self.compute_hash(query, table_idx)?;
-            let search_width = ((radius / self.bucket_width).ceil().to_i64().unwrap_or(3)).max(3);
-            for offset in -search_width..=search_width {
-                let neighbor_key = (hash_key as i64).wrapping_add(offset) as u64;
-                if let Some(bucket_points) = self.hash_tables[table_idx].get(&neighbor_key) {
-                    for &point_idx in bucket_points {
-                        candidates.insert(point_idx);
-                    }
-                }
-            }
-        }
+        let q = query.to_vec();
+        check_query(&q, self.dimension(), "LSH index")?;
+        check_radius(radius)?;
+        let search_width = if radius.is_finite() {
+            ((radius / self.bucket_width).ceil().to_i64().unwrap_or(3)).clamp(3, 1 << 20)
+        } else {
+            3
+        };
+        let mut candidates = BTreeSet::new();
+        self.candidates(query, -search_width..=search_width, &mut candidates)?;
         let mut neighbors = Vec::new();
         for &candidate_idx in &candidates {
-            let point = points.slice(scirs2_core::ndarray::s![candidate_idx, ..]);
-            let distance_squared = query
-                .iter()
-                .zip(point.iter())
-                .map(|(&q, &p)| {
-                    let diff = q - p;
-                    diff * diff
-                })
-                .fold(F::zero(), |acc, x| acc + x);
+            let d = euclid_to_row(points.row(candidate_idx), &q);
             stats.distance_computations += 1;
-            if distance_squared <= radius_squared {
-                neighbors.push((candidate_idx, distance_squared.sqrt()));
+            if d <= radius {
+                neighbors.push((candidate_idx, d));
             }
         }
-        neighbors.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
+        sort_neighbours(&mut neighbors);
         Ok(neighbors)
     }
 }
-/// Helper struct for priority queue in k-nearest neighbors search
+
+/// Helper struct for priority queues of neighbours: ordered by `(distance, index)`.
 #[derive(Debug, Clone)]
 pub struct Neighbor<F: Float> {
     pub(super) index: usize,
     pub(super) distance: OrderedFloat<F>,
 }
-/// Ball tree implementation for high-dimensional data
+
+/// Ball tree index (a thin adapter of [`BallTree`] that reports into [`SearchStats`]).
 #[derive(Debug)]
 pub struct BallTreeIndex<F: Float> {
-    /// Tree nodes
-    nodes: Vec<BallTreeNode<F>>,
-    /// Root node index
-    root: usize,
-    /// Number of dimensions
-    dimensions: usize,
-    /// Original points data
-    points: Array2<F>,
+    tree: BallTree<F>,
 }
+
 impl<F: Float + FromPrimitive> BallTreeIndex<F> {
-    /// Build a new Ball tree from points
+    /// Build a new Ball tree from points.
+    ///
+    /// # Errors
+    ///
+    /// Empty or non-finite points.
     pub fn new(points: &Array2<F>) -> InterpolateResult<Self> {
         if points.is_empty() {
             return Err(InterpolateError::invalid_input("Points array is empty"));
         }
-        let dimensions = points.ncols();
-        let num_points = points.nrows();
-        let mut indices: Vec<usize> = (0..num_points).collect();
-        let mut nodes = Vec::new();
-        let root = Self::build_tree_recursive(points, &mut indices, dimensions, &mut nodes)?;
         Ok(Self {
-            nodes,
-            root,
-            dimensions,
-            points: points.to_owned(),
+            tree: BallTree::new(points.to_owned())?,
         })
     }
-    /// Recursively build the Ball tree
-    fn build_tree_recursive(
-        points: &Array2<F>,
-        indices: &mut [usize],
-        dimensions: usize,
-        nodes: &mut Vec<BallTreeNode<F>>,
-    ) -> InterpolateResult<usize> {
-        if indices.is_empty() {
-            return Err(InterpolateError::invalid_input(
-                "Empty indices in tree building",
-            ));
-        }
-        let mut centroid = vec![F::zero(); dimensions];
-        for &idx in indices.iter() {
-            for d in 0..dimensions {
-                centroid[d] = centroid[d] + points[[idx, d]];
-            }
-        }
-        let n = F::from_usize(indices.len()).unwrap_or(F::one());
-        for item in centroid.iter_mut().take(dimensions) {
-            *item = *item / n;
-        }
-        let mut radius = F::zero();
-        for &idx in indices.iter() {
-            let mut dist_sq = F::zero();
-            for d in 0..dimensions {
-                let diff = points[[idx, d]] - centroid[d];
-                dist_sq = dist_sq + diff * diff;
-            }
-            radius = radius.max(dist_sq.sqrt());
-        }
-        let node_idx = nodes.len();
-        let is_leaf = indices.len() <= 1;
-        nodes.push(BallTreeNode {
-            point_indices: indices.to_vec(),
-            center: centroid,
-            radius,
-            left: None,
-            right: None,
-            is_leaf,
-        });
-        if !is_leaf {
-            let mut best_dim = 0;
-            let mut max_spread = F::zero();
-            for d in 0..dimensions {
-                let mut min_val = F::infinity();
-                let mut max_val = F::neg_infinity();
-                for &idx in indices.iter() {
-                    let val = points[[idx, d]];
-                    min_val = min_val.min(val);
-                    max_val = max_val.max(val);
-                }
-                let spread = max_val - min_val;
-                if spread > max_spread {
-                    max_spread = spread;
-                    best_dim = d;
-                }
-            }
-            indices.sort_by(|&a, &b| {
-                let val_a = points[[a, best_dim]];
-                let val_b = points[[b, best_dim]];
-                val_a.partial_cmp(&val_b).unwrap_or(Ordering::Equal)
-            });
-            let split_idx = indices.len() / 2;
-            let left_idx =
-                Self::build_tree_recursive(points, &mut indices[..split_idx], dimensions, nodes)?;
-            nodes[node_idx].left = Some(left_idx);
-            let right_idx =
-                Self::build_tree_recursive(points, &mut indices[split_idx..], dimensions, nodes)?;
-            nodes[node_idx].right = Some(right_idx);
-        }
-        Ok(node_idx)
-    }
-    /// Find k nearest neighbors
+
+    /// Find the `k` nearest neighbours (exact; ordered by `(distance, index)`).
     pub fn k_nearest_neighbors(
         &self,
         query: &ArrayView1<F>,
         k: usize,
         stats: &mut SearchStats,
     ) -> InterpolateResult<Vec<(usize, F)>> {
-        if k == 0 {
-            return Ok(Vec::new());
-        }
-        let mut best = BinaryHeap::new();
-        self.search_knn_recursive(self.root, query, k, &mut best, stats)?;
-        let mut result = Vec::new();
-        while let Some(neighbor) = best.pop() {
-            result.push((neighbor.index, neighbor.distance.0));
-        }
-        result.reverse();
-        Ok(result)
+        self.knn_slice(&query.to_vec(), k, stats)
     }
-    /// Recursive k-nearest neighbors search
-    fn search_knn_recursive(
+
+    fn knn_slice(
         &self,
-        node_idx: usize,
-        query: &ArrayView1<F>,
+        query: &[F],
         k: usize,
-        best: &mut BinaryHeap<Neighbor<F>>,
         stats: &mut SearchStats,
-    ) -> InterpolateResult<()> {
-        stats.nodes_visited += 1;
-        let node = &self.nodes[node_idx];
-        let mut center_dist_sq = F::zero();
-        for d in 0..self.dimensions {
-            let diff = query[d] - node.center[d];
-            center_dist_sq = center_dist_sq + diff * diff;
-        }
-        let center_dist = center_dist_sq.sqrt();
-        let worst_dist = best.peek().map(|n| n.distance.0).unwrap_or(F::infinity());
-        let min_possible_dist = (center_dist - node.radius).max(F::zero());
-        if best.len() >= k && min_possible_dist >= worst_dist {
-            return Ok(());
-        }
-        if node.is_leaf {
-            for &point_idx in &node.point_indices {
-                let mut distance_sq = F::zero();
-                for d in 0..self.dimensions {
-                    let diff = query[d] - self.points[[point_idx, d]];
-                    distance_sq = distance_sq + diff * diff;
-                }
-                let distance = distance_sq.sqrt();
-                let neighbor = Neighbor {
-                    index: point_idx,
-                    distance: OrderedFloat(distance),
-                };
-                if best.len() < k {
-                    best.push(neighbor);
-                } else if neighbor.distance < best.peek().expect("Operation failed").distance {
-                    best.pop();
-                    best.push(neighbor);
-                }
-            }
-        } else {
-            if let Some(left_idx) = node.left {
-                self.search_knn_recursive(left_idx, query, k, best, stats)?;
-            }
-            if let Some(right_idx) = node.right {
-                self.search_knn_recursive(right_idx, query, k, best, stats)?;
-            }
-        }
-        Ok(())
+    ) -> InterpolateResult<Vec<(usize, F)>> {
+        let (found, q) = self.tree.k_nearest_neighbors_with_stats(query, k)?;
+        add_stats(stats, &q);
+        Ok(found)
     }
-    /// Find all neighbors within a given radius
+
+    /// Find all neighbours within `radius` (boundary included; ordered by `(distance, index)`).
     pub fn radius_neighbors(
         &self,
         query: &ArrayView1<F>,
         radius: F,
         stats: &mut SearchStats,
     ) -> InterpolateResult<Vec<(usize, F)>> {
-        let mut result = Vec::new();
-        self.search_radius_recursive(self.root, query, radius, &mut result, stats)?;
-        result.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-        Ok(result)
+        self.radius_slice(&query.to_vec(), radius, stats)
     }
-    /// Recursive radius search
-    fn search_radius_recursive(
+
+    fn radius_slice(
         &self,
-        node_idx: usize,
-        query: &ArrayView1<F>,
+        query: &[F],
         radius: F,
-        result: &mut Vec<(usize, F)>,
         stats: &mut SearchStats,
-    ) -> InterpolateResult<()> {
-        stats.nodes_visited += 1;
-        let node = &self.nodes[node_idx];
-        let mut center_dist_sq = F::zero();
-        for d in 0..self.dimensions {
-            let diff = query[d] - node.center[d];
-            center_dist_sq = center_dist_sq + diff * diff;
-        }
-        let center_dist = center_dist_sq.sqrt();
-        let min_possible_dist = (center_dist - node.radius).max(F::zero());
-        if min_possible_dist > radius {
-            return Ok(());
-        }
-        if node.is_leaf {
-            for &point_idx in &node.point_indices {
-                let mut distance_sq = F::zero();
-                for d in 0..self.dimensions {
-                    let diff = query[d] - self.points[[point_idx, d]];
-                    distance_sq = distance_sq + diff * diff;
-                }
-                let distance = distance_sq.sqrt();
-                if distance <= radius {
-                    result.push((point_idx, distance));
-                }
-            }
-        } else {
-            if let Some(left_idx) = node.left {
-                self.search_radius_recursive(left_idx, query, radius, result, stats)?;
-            }
-            if let Some(right_idx) = node.right {
-                self.search_radius_recursive(right_idx, query, radius, result, stats)?;
-            }
-        }
-        Ok(())
+    ) -> InterpolateResult<Vec<(usize, F)>> {
+        let (found, q) = self.tree.points_within_radius_with_stats(query, radius)?;
+        add_stats(stats, &q);
+        Ok(found)
     }
 }
-/// Enhanced nearest neighbor searcher with multiple algorithms
+
+/// Enhanced nearest neighbor searcher with multiple algorithms.
+///
+/// `BruteForce`, `KdTree`, `BallTree` (and `Adaptive`, which resolves to one of them) are exact;
+/// `LSH` is approximate.  With `cache_results` the answer of a repeated query (the same
+/// coordinates bit for bit, the same `k` or radius) is served from a cache.
 #[derive(Debug)]
 pub struct EnhancedNearestNeighborSearcher<F: Float + FromPrimitive + Debug + Send + Sync> {
     /// Training data points
@@ -456,6 +332,7 @@ pub struct EnhancedNearestNeighborSearcher<F: Float + FromPrimitive + Debug + Se
     /// Performance statistics
     stats: SearchStats,
 }
+
 impl<F> EnhancedNearestNeighborSearcher<F>
 where
     F: Float + FromPrimitive + Debug + Send + Sync + 'static,
@@ -467,6 +344,10 @@ where
     /// * `points` - Training data points with shape (n_points, n_dims)
     /// * `index_type` - Type of spatial index to use
     /// * `config` - Search configuration
+    ///
+    /// # Errors
+    ///
+    /// No points, or a non-finite coordinate.
     ///
     /// # Examples
     ///
@@ -501,6 +382,12 @@ where
                 "Cannot create searcher with zero points".to_string(),
             ));
         }
+        if n_dims == 0 {
+            return Err(InterpolateError::invalid_input(
+                "Points must have at least one coordinate".to_string(),
+            ));
+        }
+        check_finite_data(points.iter().copied(), "Points array")?;
         let actual_index_type = match index_type {
             IndexType::Adaptive => Self::choose_index_type(n_points, n_dims, &config),
             other => other,
@@ -518,6 +405,7 @@ where
         searcher.build_index(actual_index_type)?;
         Ok(searcher)
     }
+
     /// Choose the best index type based on data characteristics
     fn choose_index_type(n_points: usize, n_dims: usize, config: &SearchConfig) -> IndexType {
         if config.approximation_factor > 1.0 && n_points > 10000 {
@@ -530,6 +418,7 @@ where
             IndexType::BruteForce
         }
     }
+
     /// Build the spatial index
     fn build_index(&mut self, indextype: IndexType) -> InterpolateResult<()> {
         match indextype {
@@ -546,6 +435,66 @@ where
         }
         Ok(())
     }
+
+    /// k nearest neighbours of a query without touching the cache or the searcher's statistics
+    /// (shared by the single and the parallel batch path).
+    fn knn_readonly(
+        &self,
+        query: &[F],
+        k: usize,
+        stats: &mut SearchStats,
+    ) -> InterpolateResult<Vec<(usize, F)>> {
+        check_query(query, self.points.ncols(), "searcher")?;
+        match (
+            &self.index_type,
+            &self.kdtree,
+            &self.balltree,
+            &self.lsh_index,
+        ) {
+            (IndexType::KdTree, Some(kd), _, _) => kd.knn_slice(query, k, stats),
+            (IndexType::BallTree, _, Some(ball), _) => ball.knn_slice(query, k, stats),
+            (IndexType::LSH, _, _, Some(lsh)) => lsh.approximate_k_nearest_neighbors(
+                &ArrayView1::from(query),
+                k,
+                &self.points,
+                stats,
+            ),
+            _ => Ok(self.brute_force_knn(query, k, stats)),
+        }
+    }
+
+    /// Radius search of a query without touching the cache or the searcher's statistics.
+    fn radius_readonly(
+        &self,
+        query: &[F],
+        radius: F,
+        stats: &mut SearchStats,
+    ) -> InterpolateResult<Vec<(usize, F)>> {
+        check_query(query, self.points.ncols(), "searcher")?;
+        check_radius(radius)?;
+        match (
+            &self.index_type,
+            &self.kdtree,
+            &self.balltree,
+            &self.lsh_index,
+        ) {
+            (IndexType::KdTree, Some(kd), _, _) => kd.radius_slice(query, radius, stats),
+            (IndexType::BallTree, _, Some(ball), _) => ball.radius_slice(query, radius, stats),
+            (IndexType::LSH, _, _, Some(lsh)) => lsh.approximate_radius_neighbors(
+                &ArrayView1::from(query),
+                radius,
+                &self.points,
+                stats,
+            ),
+            _ => Ok(self.brute_force_radius(query, radius, stats)),
+        }
+    }
+
+    fn merge_stats(&mut self, local: &SearchStats) {
+        self.stats.distance_computations += local.distance_computations;
+        self.stats.nodes_visited += local.nodes_visited;
+    }
+
     /// Find k nearest neighbors for a query point
     ///
     /// # Arguments
@@ -555,7 +504,12 @@ where
     ///
     /// # Returns
     ///
-    /// Vector of (point_index, distance) pairs sorted by distance
+    /// Vector of (point_index, distance) pairs sorted by `(distance, index)`; at most
+    /// `min(k, n)` of them (fewer only for the approximate `LSH` index).
+    ///
+    /// # Errors
+    ///
+    /// Wrong query dimension or a non-finite query coordinate.
     ///
     /// # Examples
     ///
@@ -580,123 +534,80 @@ where
     /// let neighbors = searcher.k_nearest_neighbors(&query.view(), 2).expect("Operation failed");
     ///
     /// assert_eq!(neighbors.len(), 2);
+    /// // all four corners are equally far away: the smallest indices win
+    /// assert_eq!(neighbors[0].0, 0);
+    /// assert_eq!(neighbors[1].0, 1);
     /// ```
     pub fn k_nearest_neighbors(
         &mut self,
         query: &ArrayView1<F>,
         k: usize,
     ) -> InterpolateResult<Vec<(usize, F)>> {
-        let start_time = std::time::Instant::now();
+        let q = query.to_vec();
+        check_query(&q, self.points.ncols(), "searcher")?;
         self.stats.total_queries += 1;
+        let cache_key = QueryKey::from_coords(&q, k, None);
         if self.config.cache_results {
-            let cache_key =
-                QueryKey::from_coords(query.as_slice().expect("Operation failed"), k, None);
             if let Some(cached_result) = self.query_cache.get(&cache_key) {
                 self.stats.cache_hits += 1;
                 return Ok(cached_result.clone());
             }
         }
-        let result = match &self.index_type {
-            IndexType::BruteForce => self.brute_force_knn(query, k),
-            IndexType::KdTree => {
-                if let Some(ref kdtree) = self.kdtree {
-                    kdtree.k_nearest_neighbors(query, k, &mut self.stats)
-                } else {
-                    self.brute_force_knn(query, k)
-                }
-            }
-            IndexType::BallTree => {
-                if let Some(ref balltree) = self.balltree {
-                    balltree.k_nearest_neighbors(query, k, &mut self.stats)
-                } else {
-                    self.brute_force_knn(query, k)
-                }
-            }
-            IndexType::LSH => {
-                if let Some(ref lsh) = self.lsh_index {
-                    lsh.approximate_k_nearest_neighbors(query, k, &self.points, &mut self.stats)
-                } else {
-                    self.brute_force_knn(query, k)
-                }
-            }
-            IndexType::Adaptive => self.brute_force_knn(query, k),
-        };
+        let mut local = SearchStats::default();
+        let result = self.knn_readonly(&q, k, &mut local)?;
+        self.merge_stats(&local);
         if self.config.cache_results {
-            if let Ok(ref neighbors) = result {
-                let cache_key =
-                    QueryKey::from_coords(query.as_slice().expect("Operation failed"), k, None);
-                self.query_cache.insert(cache_key, neighbors.clone());
-            }
+            self.query_cache.insert(cache_key, result.clone());
         }
-        let elapsed = start_time.elapsed();
-        self.stats.total_query_time_us += elapsed.as_micros() as u64;
-        result
+        Ok(result)
     }
+
     /// Find all neighbors within a given radius
     ///
     /// # Arguments
     ///
     /// * `query` - Query point coordinates
-    /// * `radius` - Search radius
+    /// * `radius` - Search radius (`>= 0`; the boundary is included)
     ///
     /// # Returns
     ///
-    /// Vector of (point_index, distance) pairs within the radius
+    /// Vector of (point_index, distance) pairs within the radius, ordered by
+    /// `(distance, index)`
+    ///
+    /// # Errors
+    ///
+    /// Wrong query dimension, a non-finite query coordinate, a negative or NaN radius.
     pub fn radius_neighbors(
         &mut self,
         query: &ArrayView1<F>,
         radius: F,
     ) -> InterpolateResult<Vec<(usize, F)>> {
-        let start_time = std::time::Instant::now();
+        let q = query.to_vec();
+        check_query(&q, self.points.ncols(), "searcher")?;
+        check_radius(radius)?;
         self.stats.total_queries += 1;
+        let cache_key = QueryKey::from_coords(&q, 0, Some(radius));
         if self.config.cache_results {
-            let cache_key =
-                QueryKey::from_coords(query.as_slice().expect("Operation failed"), 0, Some(radius));
             if let Some(cached_result) = self.query_cache.get(&cache_key) {
                 self.stats.cache_hits += 1;
                 return Ok(cached_result.clone());
             }
         }
-        let result = match &self.index_type {
-            IndexType::BruteForce => self.brute_force_radius(query, radius),
-            IndexType::KdTree => {
-                if let Some(ref kdtree) = self.kdtree {
-                    kdtree.radius_neighbors(query, radius, &mut self.stats)
-                } else {
-                    self.brute_force_radius(query, radius)
-                }
-            }
-            IndexType::BallTree => {
-                if let Some(ref balltree) = self.balltree {
-                    balltree.radius_neighbors(query, radius, &mut self.stats)
-                } else {
-                    self.brute_force_radius(query, radius)
-                }
-            }
-            IndexType::LSH => {
-                if let Some(ref lsh) = self.lsh_index {
-                    lsh.approximate_radius_neighbors(query, radius, &self.points, &mut self.stats)
-                } else {
-                    self.brute_force_radius(query, radius)
-                }
-            }
-            IndexType::Adaptive => self.brute_force_radius(query, radius),
-        };
+        let mut local = SearchStats::default();
+        let result = self.radius_readonly(&q, radius, &mut local)?;
+        self.merge_stats(&local);
         if self.config.cache_results {
-            if let Ok(ref neighbors) = result {
-                let cache_key = QueryKey::from_coords(
-                    query.as_slice().expect("Operation failed"),
-                    0,
-                    Some(radius),
-                );
-                self.query_cache.insert(cache_key, neighbors.clone());
-            }
+            self.query_cache.insert(cache_key, result.clone());
         }
-        let elapsed = start_time.elapsed();
-        self.stats.total_query_time_us += elapsed.as_micros() as u64;
-        result
+        Ok(result)
     }
-    /// Perform k-nearest neighbor search on multiple query points in parallel
+
+    /// Perform k-nearest neighbor search on multiple query points
+    ///
+    /// With `parallel_search` and at least 10 queries the queries run in parallel on the global
+    /// thread pool (`num_threads` is not honoured); the parallel path uses the index but not the
+    /// query cache.  Otherwise the queries run one after the other through
+    /// [`k_nearest_neighbors`](Self::k_nearest_neighbors).
     ///
     /// # Arguments
     ///
@@ -712,132 +623,95 @@ where
         k: usize,
     ) -> InterpolateResult<Vec<Vec<(usize, F)>>> {
         let n_queries = queries.nrows();
+        if queries.ncols() != self.points.ncols() {
+            return Err(InterpolateError::DimensionMismatch(format!(
+                "Query dimension {} doesn't match searcher dimension {}",
+                queries.ncols(),
+                self.points.ncols()
+            )));
+        }
         if !self.config.parallel_search || n_queries < 10 {
             let mut results = Vec::with_capacity(n_queries);
             for i in 0..n_queries {
-                let query = queries.slice(scirs2_core::ndarray::s![i, ..]);
+                let query = queries.row(i);
                 results.push(self.k_nearest_neighbors(&query, k)?);
             }
             Ok(results)
         } else {
-            self.parallel_batch_knn(queries, k)
+            let (results, local) = self.parallel_batch_knn(queries, k)?;
+            self.stats.total_queries += n_queries;
+            self.merge_stats(&local);
+            Ok(results)
         }
     }
+
     /// Parallel implementation of batch k-nearest neighbor search
+    // the return type mirrors the public batch API verbatim
+    #[allow(clippy::type_complexity)]
     fn parallel_batch_knn(
         &self,
         queries: &ArrayView2<F>,
         k: usize,
-    ) -> InterpolateResult<Vec<Vec<(usize, F)>>> {
-        let queries_owned = queries.to_owned();
-        let points = &self.points;
-        let results: Result<Vec<_>, InterpolateError> =
-            if let Some(_num_threads) = self.config.num_threads {
-                (0..queries_owned.nrows())
-                    .into_par_iter()
-                    .map(|i| {
-                        let query = queries_owned.slice(scirs2_core::ndarray::s![i, ..]);
-                        Self::parallel_brute_force_knn(&query, k, points)
-                    })
-                    .collect()
-            } else {
-                (0..queries_owned.nrows())
-                    .into_par_iter()
-                    .map(|i| {
-                        let query = queries_owned.slice(scirs2_core::ndarray::s![i, ..]);
-                        Self::parallel_brute_force_knn(&query, k, points)
-                    })
-                    .collect()
-            };
-        results
-    }
-    /// Thread-safe brute force k-NN for parallel execution
-    fn parallel_brute_force_knn(
-        query: &ArrayView1<F>,
-        k: usize,
-        points: &Array2<F>,
-    ) -> InterpolateResult<Vec<(usize, F)>> {
-        let mut neighbors = BinaryHeap::new();
-        for (idx, point) in points.axis_iter(Axis(0)).enumerate() {
-            let distance = Self::euclidean_distance_squared(query, &point);
-            if neighbors.len() < k {
-                neighbors.push(std::cmp::Reverse((OrderedFloat(distance), idx)));
-            } else if let Some(&std::cmp::Reverse((OrderedFloat(max_dist), _))) = neighbors.peek() {
-                if distance < max_dist {
-                    neighbors.pop();
-                    neighbors.push(std::cmp::Reverse((OrderedFloat(distance), idx)));
-                }
-            }
-        }
-        let mut result: Vec<_> = neighbors
-            .into_iter()
-            .map(|std::cmp::Reverse((OrderedFloat(dist), idx))| (idx, dist.sqrt()))
+    ) -> InterpolateResult<(Vec<Vec<(usize, F)>>, SearchStats)> {
+        let rows: Vec<Vec<F>> = queries.axis_iter(Axis(0)).map(|r| r.to_vec()).collect();
+        let answers: Vec<KnnAnswer<F>> = (0..rows.len())
+            .into_par_iter()
+            .map(|i| {
+                let mut local = SearchStats::default();
+                let r = self.knn_readonly(&rows[i], k, &mut local);
+                (r, local)
+            })
             .collect();
-        result.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-        Ok(result)
+        let mut results = Vec::with_capacity(answers.len());
+        let mut total = SearchStats::default();
+        for (r, local) in answers {
+            results.push(r?);
+            total.distance_computations += local.distance_computations;
+            total.nodes_visited += local.nodes_visited;
+        }
+        Ok((results, total))
     }
+
     /// Brute force k-nearest neighbor search
-    fn brute_force_knn(
-        &mut self,
-        query: &ArrayView1<F>,
-        k: usize,
-    ) -> InterpolateResult<Vec<(usize, F)>> {
-        let mut neighbors = BinaryHeap::new();
+    fn brute_force_knn(&self, query: &[F], k: usize, stats: &mut SearchStats) -> Vec<(usize, F)> {
+        let mut collector = KnnCollector::new(k);
         for (idx, point) in self.points.axis_iter(Axis(0)).enumerate() {
-            let distance = Self::euclidean_distance_squared(query, &point);
-            self.stats.distance_computations += 1;
-            if neighbors.len() < k {
-                neighbors.push(std::cmp::Reverse((OrderedFloat(distance), idx)));
-            } else if let Some(&std::cmp::Reverse((OrderedFloat(max_dist), _))) = neighbors.peek() {
-                if distance < max_dist {
-                    neighbors.pop();
-                    neighbors.push(std::cmp::Reverse((OrderedFloat(distance), idx)));
-                }
-            }
+            let d = euclid_to_row(point, query);
+            stats.distance_computations += 1;
+            collector.offer(d, idx);
         }
-        let mut result: Vec<_> = neighbors
-            .into_iter()
-            .map(|std::cmp::Reverse((OrderedFloat(dist), idx))| (idx, dist.sqrt()))
-            .collect();
-        result.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-        Ok(result)
+        collector.into_sorted()
     }
+
     /// Brute force radius neighbor search
     fn brute_force_radius(
-        &mut self,
-        query: &ArrayView1<F>,
+        &self,
+        query: &[F],
         radius: F,
-    ) -> InterpolateResult<Vec<(usize, F)>> {
+        stats: &mut SearchStats,
+    ) -> Vec<(usize, F)> {
         let mut neighbors = Vec::new();
-        let radius_squared = radius * radius;
         for (idx, point) in self.points.axis_iter(Axis(0)).enumerate() {
-            let distance_squared = Self::euclidean_distance_squared(query, &point);
-            self.stats.distance_computations += 1;
-            if distance_squared <= radius_squared {
-                neighbors.push((idx, distance_squared.sqrt()));
+            let d = euclid_to_row(point, query);
+            stats.distance_computations += 1;
+            if d <= radius {
+                neighbors.push((idx, d));
             }
         }
-        neighbors.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-        Ok(neighbors)
+        sort_neighbours(&mut neighbors);
+        neighbors
     }
-    /// Compute squared Euclidean distance between two points
-    fn euclidean_distance_squared(p1: &ArrayView1<F>, p2: &ArrayView1<F>) -> F {
-        p1.iter()
-            .zip(p2.iter())
-            .map(|(&a, &b)| {
-                let diff = a - b;
-                diff * diff
-            })
-            .fold(F::zero(), |acc, x| acc + x)
-    }
+
     /// Get performance statistics
     pub fn stats(&self) -> &SearchStats {
         &self.stats
     }
+
     /// Clear the query cache
     pub fn clear_cache(&mut self) {
         self.query_cache.clear();
     }
+
     /// Get cache hit ratio
     pub fn cache_hit_ratio(&self) -> f64 {
         if self.stats.total_queries == 0 {
@@ -846,40 +720,44 @@ where
             self.stats.cache_hits as f64 / self.stats.total_queries as f64
         }
     }
-    /// Get average query time in microseconds
-    pub fn average_query_time_us(&self) -> f64 {
-        if self.stats.total_queries == 0 {
-            0.0
-        } else {
-            self.stats.total_query_time_us as f64 / self.stats.total_queries as f64
+
+    /// Record the wall-clock time the *caller* measured for `n_queries` queries.
+    ///
+    /// The searcher itself never reads a clock (`std::time::Instant::now()` aborts the program
+    /// on `wasm32-unknown-unknown`), so the timing statistics of [`SearchStats`] stay `None`
+    /// until a caller that has a clock hands over a duration it measured around its own query
+    /// calls.  Search results never depend on this value.  Durations add up over calls; the
+    /// microseconds are truncated per call.
+    pub fn record_query_time(&mut self, elapsed: std::time::Duration, n_queries: usize) {
+        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        let total = self.stats.total_query_time_us.unwrap_or(0);
+        self.stats.total_query_time_us = Some(total.saturating_add(micros));
+        self.stats.timed_queries += n_queries;
+    }
+
+    /// Average query time in microseconds over the queries whose time was handed to
+    /// [`record_query_time`](Self::record_query_time); `None` if no time was recorded.
+    pub fn average_query_time_us(&self) -> Option<f64> {
+        match self.stats.total_query_time_us {
+            Some(total) if self.stats.timed_queries > 0 => {
+                Some(total as f64 / self.stats.timed_queries as f64)
+            }
+            _ => None,
         }
     }
 }
-/// KD-tree node
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-struct KdTreeNode<F: Float> {
-    /// Point index in original data
-    point_idx: Option<usize>,
-    /// Splitting dimension
-    split_dim: usize,
-    /// Splitting value
-    split_value: F,
-    /// Left child index
-    left: Option<usize>,
-    /// Right child index
-    right: Option<usize>,
-    /// Bounding box for pruning
-    bbox_min: Vec<F>,
-    bbox_max: Vec<F>,
-}
+
 /// Performance statistics for search operations
 #[derive(Debug, Clone, Default)]
 pub struct SearchStats {
     /// Total number of queries processed
     pub total_queries: usize,
-    /// Total query time in microseconds
-    pub total_query_time_us: u64,
+    /// Total query time in microseconds as measured by the caller and handed over with
+    /// [`EnhancedNearestNeighborSearcher::record_query_time`]; `None` until then (the searcher
+    /// reads no clock itself)
+    pub total_query_time_us: Option<u64>,
+    /// Number of queries covered by `total_query_time_us`
+    pub timed_queries: usize,
     /// Number of cache hits
     pub cache_hits: usize,
     /// Number of distance computations
@@ -887,236 +765,75 @@ pub struct SearchStats {
     /// Number of nodes visited (for tree-based methods)
     pub nodes_visited: usize,
 }
-/// Ball tree node
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-struct BallTreeNode<F: Float> {
-    /// Point indices in this ball
-    point_indices: Vec<usize>,
-    /// Center of the ball
-    center: Vec<F>,
-    /// Radius of the ball
-    radius: F,
-    /// Left child index
-    left: Option<usize>,
-    /// Right child index
-    right: Option<usize>,
-    /// Whether this is a leaf node
-    is_leaf: bool,
-}
-/// Simple KD-tree implementation for low-dimensional data
+
+/// KD-tree index (a thin adapter of [`KdTree`] that reports into [`SearchStats`]).
 #[derive(Debug)]
 pub struct KdTreeIndex<F: Float> {
-    /// Tree nodes
-    nodes: Vec<KdTreeNode<F>>,
-    /// Root node index
-    root: usize,
-    /// Number of dimensions
-    dimensions: usize,
-    /// Original points data
-    points: Array2<F>,
+    tree: KdTree<F>,
 }
-/// Implementation of KD-tree for efficient nearest neighbor search
+
 impl<F: Float + FromPrimitive> KdTreeIndex<F> {
-    /// Build a new KD-tree from points
+    /// Build a new KD-tree from points.
+    ///
+    /// # Errors
+    ///
+    /// Empty or non-finite points.
     pub fn new(points: &Array2<F>) -> InterpolateResult<Self> {
         if points.is_empty() {
             return Err(InterpolateError::invalid_input("Points array is empty"));
         }
-        let dimensions = points.ncols();
-        let num_points = points.nrows();
-        let mut indices: Vec<usize> = (0..num_points).collect();
-        let mut nodes = Vec::new();
-        let root = Self::build_tree_recursive(points, &mut indices, 0, dimensions, &mut nodes)?;
         Ok(Self {
-            nodes,
-            root,
-            dimensions,
-            points: points.to_owned(),
+            tree: KdTree::new(points.view())?,
         })
     }
-    /// Recursively build the KD-tree
-    fn build_tree_recursive(
-        points: &Array2<F>,
-        indices: &mut [usize],
-        depth: usize,
-        dimensions: usize,
-        nodes: &mut Vec<KdTreeNode<F>>,
-    ) -> InterpolateResult<usize> {
-        if indices.is_empty() {
-            return Err(InterpolateError::invalid_input(
-                "Empty indices in tree building",
-            ));
-        }
-        let split_dim = depth % dimensions;
-        indices.sort_by(|&a, &b| {
-            let val_a = points[[a, split_dim]];
-            let val_b = points[[b, split_dim]];
-            val_a.partial_cmp(&val_b).unwrap_or(Ordering::Equal)
-        });
-        let median_idx = indices.len() / 2;
-        let point_idx = indices[median_idx];
-        let split_value = points[[point_idx, split_dim]];
-        let mut bbox_min = vec![F::infinity(); dimensions];
-        let mut bbox_max = vec![F::neg_infinity(); dimensions];
-        for &idx in indices.iter() {
-            for d in 0..dimensions {
-                let val = points[[idx, d]];
-                bbox_min[d] = bbox_min[d].min(val);
-                bbox_max[d] = bbox_max[d].max(val);
-            }
-        }
-        let node_idx = nodes.len();
-        nodes.push(KdTreeNode {
-            point_idx: Some(point_idx),
-            split_dim,
-            split_value,
-            left: None,
-            right: None,
-            bbox_min,
-            bbox_max,
-        });
-        if median_idx > 0 {
-            let left_idx = Self::build_tree_recursive(
-                points,
-                &mut indices[..median_idx],
-                depth + 1,
-                dimensions,
-                nodes,
-            )?;
-            nodes[node_idx].left = Some(left_idx);
-        }
-        if median_idx + 1 < indices.len() {
-            let right_idx = Self::build_tree_recursive(
-                points,
-                &mut indices[median_idx + 1..],
-                depth + 1,
-                dimensions,
-                nodes,
-            )?;
-            nodes[node_idx].right = Some(right_idx);
-        }
-        Ok(node_idx)
-    }
-    /// Find k nearest neighbors
+
+    /// Find the `k` nearest neighbours (exact; ordered by `(distance, index)`).
     pub fn k_nearest_neighbors(
         &self,
         query: &ArrayView1<F>,
         k: usize,
         stats: &mut SearchStats,
     ) -> InterpolateResult<Vec<(usize, F)>> {
-        if k == 0 {
-            return Ok(Vec::new());
-        }
-        let mut best = BinaryHeap::new();
-        self.search_knn_recursive(self.root, query, k, &mut best, stats)?;
-        let mut result = Vec::new();
-        while let Some(neighbor) = best.pop() {
-            result.push((neighbor.index, neighbor.distance.0));
-        }
-        result.reverse();
-        Ok(result)
+        self.knn_slice(&query.to_vec(), k, stats)
     }
-    /// Recursive k-nearest neighbors search
-    fn search_knn_recursive(
+
+    fn knn_slice(
         &self,
-        node_idx: usize,
-        query: &ArrayView1<F>,
+        query: &[F],
         k: usize,
-        best: &mut BinaryHeap<Neighbor<F>>,
         stats: &mut SearchStats,
-    ) -> InterpolateResult<()> {
-        stats.nodes_visited += 1;
-        let node = &self.nodes[node_idx];
-        if let Some(point_idx) = node.point_idx {
-            let mut distance_sq = F::zero();
-            for d in 0..self.dimensions {
-                let diff = query[d] - self.points[[point_idx, d]];
-                distance_sq = distance_sq + diff * diff;
-            }
-            let distance = distance_sq.sqrt();
-            let neighbor = Neighbor {
-                index: point_idx,
-                distance: OrderedFloat(distance),
-            };
-            if best.len() < k {
-                best.push(neighbor);
-            } else if neighbor.distance < best.peek().expect("Operation failed").distance {
-                best.pop();
-                best.push(neighbor);
-            }
-        }
-        let split_dim = node.split_dim;
-        let query_val = query[split_dim];
-        let (first, second) = if query_val < node.split_value {
-            (node.left, node.right)
-        } else {
-            (node.right, node.left)
-        };
-        if let Some(child_idx) = first {
-            self.search_knn_recursive(child_idx, query, k, best, stats)?;
-        }
-        if let Some(child_idx) = second {
-            let worst_dist = best.peek().map(|n| n.distance.0).unwrap_or(F::infinity());
-            let axis_dist = (query_val - node.split_value).abs();
-            if best.len() < k || axis_dist < worst_dist {
-                self.search_knn_recursive(child_idx, query, k, best, stats)?;
-            }
-        }
-        Ok(())
+    ) -> InterpolateResult<Vec<(usize, F)>> {
+        let (found, q) = self.tree.k_nearest_neighbors_with_stats(query, k)?;
+        add_stats(stats, &q);
+        Ok(found)
     }
-    /// Find all neighbors within a given radius
+
+    /// Find all neighbours within `radius` (boundary included; ordered by `(distance, index)`).
     pub fn radius_neighbors(
         &self,
         query: &ArrayView1<F>,
         radius: F,
         stats: &mut SearchStats,
     ) -> InterpolateResult<Vec<(usize, F)>> {
-        let mut result = Vec::new();
-        self.search_radius_recursive(self.root, query, radius, &mut result, stats)?;
-        result.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-        Ok(result)
+        self.radius_slice(&query.to_vec(), radius, stats)
     }
-    /// Recursive radius search
-    fn search_radius_recursive(
+
+    fn radius_slice(
         &self,
-        node_idx: usize,
-        query: &ArrayView1<F>,
+        query: &[F],
         radius: F,
-        result: &mut Vec<(usize, F)>,
         stats: &mut SearchStats,
-    ) -> InterpolateResult<()> {
-        stats.nodes_visited += 1;
-        let node = &self.nodes[node_idx];
-        if let Some(point_idx) = node.point_idx {
-            let mut distance_sq = F::zero();
-            for d in 0..self.dimensions {
-                let diff = query[d] - self.points[[point_idx, d]];
-                distance_sq = distance_sq + diff * diff;
-            }
-            let distance = distance_sq.sqrt();
-            if distance <= radius {
-                result.push((point_idx, distance));
-            }
-        }
-        let split_dim = node.split_dim;
-        let query_val = query[split_dim];
-        if let Some(left_idx) = node.left {
-            if query_val - radius <= node.split_value {
-                self.search_radius_recursive(left_idx, query, radius, result, stats)?;
-            }
-        }
-        if let Some(right_idx) = node.right {
-            if query_val + radius >= node.split_value {
-                self.search_radius_recursive(right_idx, query, radius, result, stats)?;
-            }
-        }
-        Ok(())
+    ) -> InterpolateResult<Vec<(usize, F)>> {
+        let (found, q) = self.tree.points_within_radius_with_stats(query, radius)?;
+        add_stats(stats, &q);
+        Ok(found)
     }
 }
+
 /// Wrapper for floating point values to make them orderable
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OrderedFloat<F: Float>(pub(super) F);
+
 /// Configuration for enhanced nearest neighbor search
 #[derive(Debug, Clone)]
 pub struct SearchConfig {
@@ -1128,13 +845,14 @@ pub struct SearchConfig {
     pub approximation_factor: f64,
     /// Enable parallel search for large query sets
     pub parallel_search: bool,
-    /// Number of threads for parallel search (None = auto)
+    /// IGNORED: the number of threads is not honoured, the global thread pool is always used
     pub num_threads: Option<usize>,
     /// Use adaptive indexing for dynamic data
     pub adaptive_indexing: bool,
-    /// Cache search results for repeated queries
+    /// Cache search results for repeated queries (keyed by the exact query coordinates)
     pub cache_results: bool,
 }
+
 /// Types of spatial indices available
 #[derive(Debug, Clone, PartialEq)]
 pub enum IndexType {
@@ -1149,30 +867,28 @@ pub enum IndexType {
     /// Adaptive hybrid approach
     Adaptive,
 }
-/// Query key for caching (using approximate floating point comparison)
+
+/// Query key for caching: the exact bit patterns of the query coordinates (so two different
+/// queries never share an entry), the number of neighbours and the exact radius.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct QueryKey {
-    /// Quantized coordinates for hashing
-    coords: Vec<i64>,
+    /// Bit patterns of the coordinates
+    coords: Vec<u64>,
     /// Number of neighbors requested
     k: usize,
-    /// Quantized radius (if applicable)
-    radius: Option<i64>,
+    /// Bit pattern of the radius (if applicable)
+    radius: Option<u64>,
 }
+
 impl QueryKey {
     /// Create a new query key from coordinates
-    fn from_coords<F: Float + FromPrimitive>(coords: &[F], k: usize, radius: Option<F>) -> Self {
-        const QUANTIZATION_FACTOR: f64 = 1000.0;
-        let quantized_coords: Vec<i64> = coords
-            .iter()
-            .map(|&x| (x.to_f64().unwrap_or(0.0) * QUANTIZATION_FACTOR).round() as i64)
-            .collect();
-        let quantized_radius =
-            radius.map(|r| (r.to_f64().unwrap_or(0.0) * QUANTIZATION_FACTOR).round() as i64);
+    fn from_coords<F: Float>(coords: &[F], k: usize, radius: Option<F>) -> Self {
+        // `+ 0.0` turns -0.0 into 0.0: both give identical distances
+        let bits = |x: &F| (x.to_f64().unwrap_or(f64::NAN) + 0.0).to_bits();
         Self {
-            coords: quantized_coords,
+            coords: coords.iter().map(bits).collect(),
             k,
-            radius: quantized_radius,
+            radius: radius.as_ref().map(bits),
         }
     }
 }

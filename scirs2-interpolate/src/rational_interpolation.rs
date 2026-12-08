@@ -1,13 +1,14 @@
 //! Barycentric rational interpolation (Floater-Hormann)
 //!
 //! This module implements the Floater-Hormann family of barycentric rational
-//! interpolants, which provide a smooth, well-conditioned alternative to
-//! polynomial interpolation that avoids Runge's phenomenon.
+//! interpolants (`scipy.interpolate.FloaterHormannInterpolator`), which provide a smooth,
+//! well-conditioned alternative to polynomial interpolation that avoids Runge's phenomenon.
+//! It contains no other rational method (no AAA, Pade or Bulirsch-Stoer / Thiele interpolation).
 //!
 //! # Floater-Hormann method
 //!
-//! Given data points `(x_0, y_0), ..., (x_n, y_n)` and a blending order `d`
-//! (with `0 <= d <= n`), the Floater-Hormann rational interpolant is:
+//! Given data points `(x_0, y_0), ..., (x_{n-1}, y_{n-1})` (`x` strictly increasing) and a
+//! blending degree `d` (with `0 <= d <= n - 1`), the Floater-Hormann rational interpolant is:
 //!
 //! ```text
 //! r(x) = sum_i  w_i * y_i / (x - x_i)
@@ -15,16 +16,28 @@
 //!        sum_i  w_i / (x - x_i)
 //! ```
 //!
-//! where the weights `w_i` are chosen to guarantee:
+//! with the weights of Eq. (18) of the paper, `w_k = (-1)^{k-d} sum_{i in J_k} prod_{j=i, j!=k}^{i+d}
+//! 1 / |x_k - x_j|`, `J_k = {i : max(k - d, 0) <= i <= min(k, n - 1 - d)}`.  Equivalently `r` blends the
+//! `n - d` interpolating polynomials of degree `d` through `d + 1` consecutive points with the
+//! weights `(-1)^i / ((x - x_i) ... (x - x_{i+d}))`.  It
 //!
-//! - No real poles in the convex hull of the data
-//! - Approximation order `O(h^{d+1})` as `h -> 0`
-//! - Smoothness `C^d` at the data points
+//! - interpolates the data and has no real poles (the denominator has one sign on the real line),
+//! - converges with order `O(h^{d+1})` as `h -> 0` for smooth data,
+//! - is infinitely differentiable on the real line.
 //!
-//! The blending order `d` controls the trade-off:
-//! - `d = 0`: Piecewise constant (nearest-neighbor-like)
-//! - `d = 1`: Piecewise linear-like
-//! - `d = n`: Classical polynomial interpolant (may oscillate)
+//! The blending degree `d` controls the trade-off:
+//! - `d = 0`: Berrut's interpolant (weights `(-1)^i`), a robust low-order rational interpolant
+//!   (not piecewise constant),
+//! - larger `d`: higher order of approximation, with growing sensitivity to the data,
+//! - `d = n - 1`: the polynomial interpolant (which may oscillate).
+//!
+//! # Numerics
+//!
+//! The node differences are scaled by a power of two (the node range lands in `[2, 4)`) and the
+//! weights are accumulated in mantissa / exponent form, so that neither the weights nor the
+//! evaluation depend on the units of `x`: nodes with spans of `2^500` or `2^-500` or spaced
+//! `2^-70` apart work, and scaling `x` and `y` by powers of two scales the results exactly.  A point
+//! is a node only when it is exactly equal to it.
 //!
 //! # Automatic order selection
 //!
@@ -42,16 +55,43 @@ use crate::error::{InterpolateError, InterpolateResult};
 use crate::traits::InterpolationFloat;
 use scirs2_core::ndarray::{Array1, ArrayView1};
 
+/// `v * 2^k`, correct also where `k` reaches into the subnormal / overflow range of `F`
+/// (the exponent is applied in two halves).
+fn ldexp<F: InterpolationFloat>(v: F, k: i32) -> F {
+    let (_, e, _) = F::max_value().integer_decode();
+    let lim = i32::from(e) + 64;
+    let k = k.clamp(-2 * lim, 2 * lim);
+    let two = F::one() + F::one();
+    let h = k / 2;
+    v * two.powi(h) * two.powi(k - h)
+}
+
+/// `v = mantissa * 2^exponent` with `|mantissa|` in `[0.5, 1)` (`(v, 0)` for 0 and non-finite values).
+fn frexp<F: InterpolationFloat>(v: F) -> (F, i32) {
+    if v == F::zero() || !v.is_finite() {
+        return (v, 0);
+    }
+    let (m, e, sign) = v.integer_decode();
+    let bits = 64 - m.leading_zeros() as i32;
+    let mant = match F::from(m) {
+        Some(mf) => ldexp(mf, -bits),
+        None => return (v, 0),
+    };
+    let signed = if sign < 0 { -mant } else { mant };
+    (signed, i32::from(e) + bits)
+}
+
 // ---------------------------------------------------------------------------
 // FloaterHormann struct
 // ---------------------------------------------------------------------------
 
-/// Floater-Hormann barycentric rational interpolator.
+/// Floater-Hormann barycentric rational interpolator
+/// (`scipy.interpolate.FloaterHormannInterpolator(x, y, d=d)`).
 ///
 /// This interpolator is constructed from sorted data `(x, y)` with a chosen
-/// blending order `d`. It provides:
+/// blending degree `d`. It provides:
 ///
-/// - Pole-free evaluation within the data domain
+/// - Pole-free evaluation on the whole real line
 /// - Approximation order `O(h^{d+1})`
 /// - Efficient O(n) evaluation per query point
 #[derive(Debug, Clone)]
@@ -60,8 +100,13 @@ pub struct FloaterHormann<F: InterpolationFloat> {
     x: Array1<F>,
     /// Data y-values.
     y: Array1<F>,
-    /// Barycentric weights.
+    /// Barycentric weights of the definition (may overflow / underflow for extreme node spacing:
+    /// the evaluation uses the scaled weights).
     w: Array1<F>,
+    /// Scaled weights: `w * 2^{-weight_exp - scale_exp * d}`, the largest in `[0.5, 1)`.
+    ws: Array1<F>,
+    /// Node differences are multiplied by `2^scale_exp` (node range in `[2, 4)`).
+    scale_exp: i32,
     /// Blending order.
     d: usize,
 }
@@ -71,17 +116,18 @@ impl<F: InterpolationFloat> FloaterHormann<F> {
     ///
     /// # Arguments
     ///
-    /// * `x` - Sorted x-coordinates (strictly increasing), length `n >= 1`.
-    /// * `y` - Function values at the x-coordinates, same length as `x`.
-    /// * `d` - Blending order, `0 <= d <= n - 1`. Higher `d` gives higher-order
-    ///         accuracy but may increase oscillation for `d` close to `n - 1`.
+    /// * `x` - Sorted x-coordinates (strictly increasing, finite), length `n >= 1`.
+    /// * `y` - Function values at the x-coordinates (finite), same length as `x`.
+    /// * `d` - Blending degree, `0 <= d <= n - 1` (SciPy: `0 <= d < n`). Higher `d` gives
+    ///   higher-order accuracy but may increase oscillation for `d` close to `n - 1`
+    ///   (`d = n - 1` is polynomial interpolation).
     ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - `x` and `y` have different lengths
     /// - `x` has fewer than 1 element
-    /// - `x` is not strictly increasing
+    /// - `x` is not strictly increasing, or `x` or `y` contain NaN or infinite values
     /// - `d > n - 1`
     pub fn new(x: &ArrayView1<F>, y: &ArrayView1<F>, d: usize) -> InterpolateResult<Self> {
         let n = x.len();
@@ -92,6 +138,11 @@ impl<F: InterpolationFloat> FloaterHormann<F> {
         }
         if n == 0 {
             return Err(InterpolateError::empty_data("Floater-Hormann"));
+        }
+        if x.iter().any(|v| !v.is_finite()) || y.iter().any(|v| !v.is_finite()) {
+            return Err(InterpolateError::invalid_input(
+                "x and y must be finite".to_string(),
+            ));
         }
         for i in 1..n {
             if x[i] <= x[i - 1] {
@@ -107,42 +158,56 @@ impl<F: InterpolationFloat> FloaterHormann<F> {
             )));
         }
 
-        let w = compute_floater_hormann_weights(x, d)?;
+        let (ws, scale_exp, weight_exp) = compute_floater_hormann_weights(x, d)?;
+        let w = ws.mapv(|v| ldexp(v, weight_exp + scale_exp * d as i32));
 
         Ok(Self {
             x: x.to_owned(),
             y: y.to_owned(),
             w,
+            ws,
+            scale_exp,
             d,
         })
     }
 
     /// Evaluate the rational interpolant at a single point.
     ///
-    /// If `xnew` is (nearly) equal to a data point, returns the data value
-    /// directly, avoiding the 0/0 singularity.
+    /// A point equal to a data point returns the data value (exact comparison); points arbitrarily
+    /// close to a node are evaluated stably with the second barycentric formula.  NaN gives NaN.
+    ///
+    /// # Errors
+    ///
+    /// An infinite argument or a vanishing denominator (impossible in exact arithmetic: the
+    /// interpolant has no real poles) is an error.
     pub fn evaluate(&self, xnew: F) -> InterpolateResult<F> {
-        let n = self.x.len();
-
-        // Check for coincidence with a data point
-        for i in 0..n {
-            if (xnew - self.x[i]).abs() < F::epsilon() * (F::one() + self.x[i].abs()) {
-                return Ok(self.y[i]);
-            }
+        if xnew.is_nan() {
+            return Ok(xnew);
         }
-
-        // Barycentric formula
+        if !xnew.is_finite() {
+            return Err(InterpolateError::invalid_input(
+                "cannot evaluate at an infinite argument".to_string(),
+            ));
+        }
+        let n = self.x.len();
         let mut numer = F::zero();
         let mut denom = F::zero();
         for i in 0..n {
-            let t = self.w[i] / (xnew - self.x[i]);
-            numer = numer + t * self.y[i];
-            denom = denom + t;
+            if xnew == self.x[i] {
+                return Ok(self.y[i]);
+            }
+            let t = self.ws[i] / ldexp(xnew - self.x[i], self.scale_exp);
+            if !t.is_finite() {
+                // x is so close to node i that its term dominates both sums: the quotient is y_i
+                return Ok(self.y[i]);
+            }
+            numer += t * self.y[i];
+            denom += t;
         }
 
-        if denom.abs() < F::epsilon() {
+        if denom == F::zero() || !denom.is_finite() {
             return Err(InterpolateError::NumericalError(
-                "Barycentric denominator near zero".to_string(),
+                "Barycentric denominator vanishes or overflows".to_string(),
             ));
         }
 
@@ -165,93 +230,94 @@ impl<F: InterpolationFloat> FloaterHormann<F> {
     /// ```text
     /// r'(x) = [ sum_i w_i * (r(x) - y_i) / (x - x_i)^2 ] / [ sum_i w_i / (x - x_i) ]
     /// ```
+    /// where `r(x) - y_i` is formed relative to the nearest node `k`
+    /// (`r - y_k = sum_{j != k} a_j (y_j - y_k) / sum_j a_j`, `a_j = w_j / (x - x_j)`), so that no
+    /// cancellation occurs when `x` approaches a node.  At a node the limit
+    /// `r'(x_k) = - sum_{j != k} (w_j / w_k) (y_j - y_k) / (x_j - x_k)` is used.
     pub fn evaluate_derivative(&self, xnew: F) -> InterpolateResult<F> {
-        let n = self.x.len();
-
-        // Check for coincidence with a data point - use limit formula
-        for i in 0..n {
-            if (xnew - self.x[i]).abs() < F::epsilon() * (F::one() + self.x[i].abs()) {
-                return self.derivative_at_node(i);
-            }
+        if xnew.is_nan() {
+            return Ok(xnew);
         }
-
-        let rx = self.evaluate(xnew)?;
-
-        let mut numer = F::zero();
-        let mut denom = F::zero();
-        for i in 0..n {
-            let diff = xnew - self.x[i];
-            let t = self.w[i] / diff;
-            denom = denom + t;
-            // Note: (r(x) - y_i), NOT (y_i - r(x))
-            numer = numer + t * (rx - self.y[i]) / diff;
-        }
-
-        if denom.abs() < F::epsilon() {
-            return Err(InterpolateError::NumericalError(
-                "Barycentric denominator near zero in derivative".to_string(),
+        if !xnew.is_finite() {
+            return Err(InterpolateError::invalid_input(
+                "cannot evaluate at an infinite argument".to_string(),
             ));
         }
-
-        Ok(numer / denom)
+        let n = self.x.len();
+        let s: Vec<F> = self
+            .x
+            .iter()
+            .map(|&xi| ldexp(xnew - xi, self.scale_exp))
+            .collect();
+        let mut k = 0usize;
+        for j in 1..n {
+            if s[j].abs() < s[k].abs() {
+                k = j;
+            }
+        }
+        if xnew == self.x[k] {
+            return self.derivative_at_node(k);
+        }
+        let a: Vec<F> = (0..n).map(|i| self.ws[i] / s[i]).collect();
+        if a.iter().any(|v| !v.is_finite()) {
+            // closer to node k than the representable reciprocal: the derivative of the limit
+            return self.derivative_at_node(k);
+        }
+        let sum_a = a.iter().fold(F::zero(), |acc, &v| acc + v);
+        if sum_a == F::zero() || !sum_a.is_finite() {
+            return Err(InterpolateError::NumericalError(
+                "Barycentric denominator vanishes in the derivative".to_string(),
+            ));
+        }
+        let mut delta = F::zero(); // r(x) - y_k
+        for (j, (&aj, &yj)) in a.iter().zip(self.y.iter()).enumerate() {
+            if j != k {
+                delta += aj * (yj - self.y[k]);
+            }
+        }
+        delta /= sum_a;
+        let mut numer = F::zero();
+        for i in 0..n {
+            let r_minus_yi = delta + (self.y[k] - self.y[i]);
+            numer += a[i] * r_minus_yi / s[i];
+        }
+        let result = ldexp(numer / sum_a, self.scale_exp);
+        if result.is_finite() {
+            Ok(result)
+        } else {
+            Err(InterpolateError::NumericalError(
+                "the derivative is outside the floating point range".to_string(),
+            ))
+        }
     }
 
     /// Compute the derivative at a data node `x_k` using the limit formula.
     ///
     /// For barycentric rational interpolation, the derivative at a node is:
-    /// r'(x_k) = - sum_{j != k} [w_j / w_k] * [y_k - y_j] / (x_k - x_j)
+    /// r'(x_k) = - sum_{j != k} [w_j / w_k] * [y_j - y_k] / (x_j - x_k)
     fn derivative_at_node(&self, k: usize) -> InterpolateResult<F> {
         let n = self.x.len();
-
-        if self.w[k].abs() < F::from_f64(1e-30).unwrap_or(F::epsilon()) {
-            // Fallback: use finite-difference approximation
-            let h = F::from_f64(1e-8).unwrap_or(F::epsilon());
-            let x_plus = self.x[k] + h;
-            let x_minus = self.x[k] - h;
-            let two = F::from_f64(2.0).unwrap_or(F::one() + F::one());
-
-            // Evaluate at neighboring points (avoid exact node)
-            let f_plus = self.evaluate_away_from_node(x_plus)?;
-            let f_minus = self.evaluate_away_from_node(x_minus)?;
-            return Ok((f_plus - f_minus) / (two * h));
+        if self.ws[k] == F::zero() {
+            return Err(InterpolateError::NumericalError(
+                "the weight of the node underflows relative to the largest weight".to_string(),
+            ));
         }
-
         let mut result = F::zero();
         for j in 0..n {
             if j == k {
                 continue;
             }
-            let diff = self.x[k] - self.x[j];
-            if diff.abs() < F::from_f64(1e-30).unwrap_or(F::epsilon()) {
-                continue;
-            }
-            result = result + (self.w[j] / self.w[k]) * (self.y[k] - self.y[j]) / diff;
+            let s = ldexp(self.x[j] - self.x[k], self.scale_exp);
+            result += (self.ws[j] / self.ws[k]) * (self.y[j] - self.y[k]) / s;
         }
-
-        Ok(-result)
-    }
-
-    /// Evaluate interpolant at a point that is guaranteed not to coincide with a node.
-    /// Used internally for finite-difference derivative approximation.
-    fn evaluate_away_from_node(&self, xnew: F) -> InterpolateResult<F> {
-        let n = self.x.len();
-        let mut numer = F::zero();
-        let mut denom = F::zero();
-        for i in 0..n {
-            let diff = xnew - self.x[i];
-            if diff.abs() < F::from_f64(1e-30).unwrap_or(F::epsilon()) {
-                return Ok(self.y[i]);
-            }
-            let t = self.w[i] / diff;
-            numer = numer + t * self.y[i];
-            denom = denom + t;
+        let result = -ldexp(result, self.scale_exp);
+        if result.is_finite() {
+            Ok(result)
+        } else {
+            Err(InterpolateError::NumericalError(
+                "the derivative is outside the floating point range".to_string(),
+            ))
         }
-        if denom.abs() < F::from_f64(1e-30).unwrap_or(F::epsilon()) {
-            return Err(InterpolateError::NumericalError(
-                "Barycentric denominator near zero".to_string(),
-            ));
-        }
-        Ok(numer / denom)
     }
 
     /// Return the blending order.
@@ -259,7 +325,9 @@ impl<F: InterpolationFloat> FloaterHormann<F> {
         self.d
     }
 
-    /// Return the barycentric weights.
+    /// Return the barycentric weights of the definition (Eq. (18) of Floater and Hormann,
+    /// `scipy.interpolate.FloaterHormannInterpolator.weights`).  For extreme node spacing they
+    /// may overflow to infinity or underflow; the evaluation does not use them.
     pub fn weights(&self) -> &Array1<F> {
         &self.w
     }
@@ -279,7 +347,7 @@ impl<F: InterpolationFloat> FloaterHormann<F> {
 // Floater-Hormann weight computation
 // ---------------------------------------------------------------------------
 
-/// Compute Floater-Hormann barycentric weights.
+/// Compute the Floater-Hormann barycentric weights in scaled form.
 ///
 /// For blending order `d`, the weight for node `i` is:
 ///
@@ -287,47 +355,70 @@ impl<F: InterpolationFloat> FloaterHormann<F> {
 /// w_i = sum_{k=max(0,i-d)..min(i,n-1-d)} (-1)^k * prod_{j=k,j!=i}^{k+d} 1/(x_i - x_j)
 /// ```
 ///
-/// Reference: Floater & Hormann (2007), Eq. (10).
+/// (the signed form of `(-1)^{i-d} sum_k prod 1/|x_i - x_j|`, Floater & Hormann (2007), Eq. (18)).
+///
+/// Returns `(ws, scale_exp, weight_exp)` with node differences scaled by `2^scale_exp` (so that the node
+/// range lies in `[2, 4)`) and `w_i = ws_i * 2^(weight_exp + scale_exp * d)`; the largest `|ws_i|` lies in
+/// `[0.5, 1)`.  Every term is accumulated as mantissa and binary exponent, so nothing overflows
+/// or underflows prematurely.
 fn compute_floater_hormann_weights<F: InterpolationFloat>(
     x: &ArrayView1<F>,
     d: usize,
-) -> InterpolateResult<Array1<F>> {
+) -> InterpolateResult<(Array1<F>, i32, i32)> {
     let n = x.len();
-    let mut w = Array1::<F>::zeros(n);
+    if n == 1 {
+        return Ok((Array1::from_elem(1, F::one()), 0, 0));
+    }
+    let range = x[n - 1] - x[0];
+    if !range.is_finite() || range <= F::zero() {
+        return Err(InterpolateError::NumericalError(
+            "the node range overflows the floating point range".to_string(),
+        ));
+    }
+    let (_, range_exp) = frexp(range);
+    let scale_exp = 2 - range_exp;
 
+    // (mantissa, exponent) of every node weight
+    let mut parts: Vec<(F, i32)> = Vec::with_capacity(n);
     for i in 0..n {
-        let k_min = if i > d { i - d } else { 0 };
-        let k_max_bound = if n > d { n - 1 - d } else { 0 };
-        let k_max = i.min(k_max_bound);
-
-        let mut sum = F::zero();
+        let k_min = i.saturating_sub(d);
+        let k_max = i.min(n - 1 - d);
+        let mut terms: Vec<(F, i32)> = Vec::with_capacity(k_max + 1 - k_min);
         for k in k_min..=k_max {
-            // Compute 1 / prod_{j=k, j!=i}^{k+d} (x_i - x_j)
-            let mut prod = F::one();
-            let end = (k + d).min(n - 1);
-            for j in k..=end {
+            // 1 / prod_{j=k, j != i}^{k+d} (x_i - x_j), kept as (mantissa, exponent)
+            let mut mant = F::one();
+            let mut exp = 0i32;
+            for j in k..=k + d {
                 if j != i {
-                    let diff = x[i] - x[j];
-                    if diff.abs() < F::from_f64(1e-30).unwrap_or(F::epsilon()) {
-                        return Err(InterpolateError::NumericalError(
-                            "Duplicate or nearly-duplicate x values".to_string(),
-                        ));
-                    }
-                    prod = prod * diff;
+                    let diff = ldexp(x[i] - x[j], scale_exp);
+                    mant *= diff;
+                    let (m2, e2) = frexp(mant);
+                    mant = m2;
+                    exp += e2;
                 }
             }
-            if prod.abs() < F::from_f64(1e-30).unwrap_or(F::epsilon()) {
-                continue;
-            }
-            // Sign factor: (-1)^k
             let sign = if k % 2 == 0 { F::one() } else { -F::one() };
-            sum = sum + sign / prod;
+            terms.push((sign / mant, -exp));
         }
-
-        w[i] = sum;
+        let e_max = terms.iter().map(|t| t.1).max().unwrap_or(0);
+        let sum = terms
+            .iter()
+            .fold(F::zero(), |acc, &(m, e)| acc + ldexp(m, e - e_max));
+        let (wm, we) = frexp(sum);
+        parts.push((wm, e_max + we));
     }
-
-    Ok(w)
+    let big = parts
+        .iter()
+        .filter(|p| p.0 != F::zero())
+        .map(|p| p.1)
+        .max()
+        .unwrap_or(0);
+    let ws: Array1<F> = parts
+        .iter()
+        .map(|&(m, e)| ldexp(m, e - big))
+        .collect::<Vec<F>>()
+        .into();
+    Ok((ws, scale_exp, big))
 }
 
 // ---------------------------------------------------------------------------
@@ -338,7 +429,9 @@ fn compute_floater_hormann_weights<F: InterpolationFloat>(
 /// cross-validation (LOOCV).
 ///
 /// Tries all orders from 0 to `max_d` (default `min(n-1, 20)`) and returns
-/// the order that minimizes the LOOCV error.
+/// the first order that minimizes the LOOCV error, the root mean square over all `i` of
+/// `r_{-i}(x_i) - y_i`, where `r_{-i}` is the Floater-Hormann interpolant (degree `min(d, n - 2)`) of the data
+/// without point `i`.  An order whose interpolants cannot be evaluated has an infinite error.
 ///
 /// # Arguments
 ///
@@ -377,7 +470,8 @@ pub fn auto_select_order<F: InterpolationFloat>(
     Ok(best_d)
 }
 
-/// Compute leave-one-out cross-validation error for a given order `d`.
+/// Compute leave-one-out cross-validation error for a given order `d`
+/// (infinite when an interpolant cannot be built or evaluated).
 fn loocv_error<F: InterpolationFloat>(
     x: &ArrayView1<F>,
     y: &ArrayView1<F>,
@@ -405,22 +499,14 @@ fn loocv_error<F: InterpolationFloat>(
 
         let d_eff = d.min(n - 2);
 
-        match FloaterHormann::new(&x_arr.view(), &y_arr.view(), d_eff) {
-            Ok(interp) => {
-                match interp.evaluate(x[leave_out]) {
-                    Ok(predicted) => {
-                        let err = (predicted - y[leave_out]).abs();
-                        total_err = total_err + err * err;
-                    }
-                    Err(_) => {
-                        // If evaluation fails, penalize this order
-                        total_err = total_err + F::from_f64(1e10).unwrap_or(F::infinity());
-                    }
-                }
+        let predicted = FloaterHormann::new(&x_arr.view(), &y_arr.view(), d_eff)
+            .and_then(|interp| interp.evaluate(x[leave_out]));
+        match predicted {
+            Ok(p) => {
+                let err = p - y[leave_out];
+                total_err += err * err;
             }
-            Err(_) => {
-                total_err = total_err + F::from_f64(1e10).unwrap_or(F::infinity());
-            }
+            Err(_) => return Ok(F::infinity()),
         }
     }
 
@@ -579,7 +665,7 @@ mod tests {
         let x = array![0.0_f64, 1.0, 2.0, 3.0, 4.0];
         let y = array![0.0_f64, 1.0, 4.0, 9.0, 16.0]; // x^2
         let fh = FloaterHormann::new(&x.view(), &y.view(), 2).expect("construction");
-        // f'(2) = 4 for x^2 - using finite difference fallback at nodes
+        // f'(2) = 4 for x^2 - the limit formula at a node (loose: d = 2 on 5 nodes is not exact)
         let deriv: f64 = fh.evaluate_derivative(2.0).expect("derivative");
         assert!(
             (deriv - 4.0).abs() < 2.0,

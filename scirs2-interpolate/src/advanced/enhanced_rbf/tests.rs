@@ -402,3 +402,92 @@ fn test_multiscale_reproduces_data_and_polynomials() {
         assert_eq!(c[i], c[2 * n + i]);
     }
 }
+
+/// 25 Halton points in 2-D and the values of a smooth field plus a deterministic wobble (the
+/// data of `tests/rbf_smoothing_properties.rs`).
+fn halton_data() -> (Array2<f64>, Array1<f64>) {
+    fn halton(mut index: usize, base: usize) -> f64 {
+        let (mut f, mut r) = (1.0, 0.0);
+        while index > 0 {
+            f /= base as f64;
+            r += f * ((index % base) as f64);
+            index /= base;
+        }
+        r
+    }
+    let n = 25;
+    let points = Array2::from_shape_fn((n, 2), |(i, d)| halton(i + 11, [2, 3][d]));
+    let values = Array1::from_shape_fn(n, |i| {
+        let (x, y) = (points[[i, 0]], points[[i, 1]]);
+        let wobble =
+            ((((i + 1) * 7919 + (i + 1) * (i + 1) * 104_729) % 10_007) as f64) / 10_007.0 - 0.5;
+        1.5 + (x - 0.3) * (x - 0.3) - 0.8 * x * y
+            + 0.25 * y
+            + 0.125
+            + 0.3 * (3.0 * x + 2.0 * y).sin()
+            + 0.2 * wobble
+    });
+    (points, values)
+}
+
+/// The signed diagonal term makes `lambda` a smoothing for every kernel: the condition number
+/// of the solved system (the crate-internal estimate) does not increase with `lambda`, with and
+/// without the affine term.  The ladder stays below `1e-2`, below the sign crossing of every
+/// kernel whose polynomial term is missing or too small (see `tests/rbf_smoothing_properties.rs`).
+#[test]
+fn test_lambda_never_raises_the_condition_number() {
+    let (points, values) = halton_data();
+    let mut kernels: Vec<(String, KernelType<f64>, f64)> = Vec::new();
+    for (kernel, eps) in [
+        (RBFKernel::Gaussian, 0.5),
+        (RBFKernel::Multiquadric, 1.0),
+        (RBFKernel::InverseMultiquadric, 0.5),
+        (RBFKernel::ThinPlateSpline, 1.0),
+        (RBFKernel::Linear, 1.0),
+        (RBFKernel::Cubic, 1.0),
+        (RBFKernel::Quintic, 1.0),
+    ] {
+        kernels.push((format!("{kernel:?}"), KernelType::Standard(kernel), eps));
+    }
+    for (name, kernel, eps) in [
+        ("Matern32", EnhancedRBFKernel::Matern32, 0.5),
+        ("Wendland", EnhancedRBFKernel::Wendland, 2.0),
+    ] {
+        kernels.push((name.to_string(), KernelType::Enhanced(kernel), eps));
+    }
+    for k in 1..=5_usize {
+        kernels.push((
+            format!("Polyharmonic({k})"),
+            KernelType::Enhanced(EnhancedRBFKernel::Polyharmonic(k)),
+            1.0,
+        ));
+    }
+    let mut failures = Vec::new();
+    for (name, kernel, eps) in kernels {
+        for with_poly in [true, false] {
+            let mut previous: Option<f64> = None;
+            for lambda in [0.0, 1.0e-8, 1.0e-6, 1.0e-4, 1.0e-2] {
+                let model = EnhancedRBFInterpolator::<f64>::builder()
+                    .with_kernel(kernel)
+                    .with_epsilon(eps)
+                    .with_lambda(lambda)
+                    .with_polynomial(with_poly)
+                    .build(&points.view(), &values.view())
+                    .expect("construction");
+                let cond = model.condition_number().expect("condition estimate");
+                if let Some(p) = previous {
+                    if cond > p * (1.0 + 1e-9) {
+                        failures.push(format!(
+                            "{name} poly={with_poly}: condition {p:.4e} -> {cond:.4e} at lambda {lambda:e}"
+                        ));
+                    }
+                }
+                previous = Some(cond);
+            }
+        }
+    }
+    for line in &failures {
+        println!("FAIL {line}");
+    }
+    assert!(failures.is_empty(), "{} failures", failures.len());
+}

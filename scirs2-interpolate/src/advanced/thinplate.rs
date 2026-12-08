@@ -25,6 +25,12 @@
 //! dimensions the same linear system is solved (an RBF interpolant with the `r² ln r` kernel
 //! and an affine term), but it does not minimize that functional.
 //!
+//! The sign of the smoothing term is already the right one: `+r² ln r` is conditionally positive
+//! definite of order 2 as written (SciPy's `thin_plate_spline` has the same sign), so `K + s I`
+//! with `s > 0` is a genuine smoothing on the complement of the affine functions.  (Of the
+//! other RBF types of this crate, the multiquadric, linear, quintic and polyharmonic orders 1,
+//! 4, 5, ... are written with the opposite orientation and take the diagonal term as `-s`.)
+//!
 //! The system is solved directly (LU with partial pivoting, the saddle-point matrix is
 //! indefinite).  A numerically singular system (duplicate points, fewer points than
 //! polynomial terms, all points on a line in 2-D, ...) is an error; nothing is regularized
@@ -62,6 +68,8 @@ where
     smoothing: T,
     /// Pre-computed values of the basis function
     basis_values: Option<Array2<T>>,
+    /// Estimate of the 1-norm condition number of the factored (scaled) system
+    condition: T,
 }
 
 impl<T> ThinPlateSpline<T>
@@ -71,6 +79,14 @@ where
     /// Get the pre-computed basis values
     pub fn basis_values(&self) -> Option<&Array2<T>> {
         self.basis_values.as_ref()
+    }
+
+    /// Estimate of the 1-norm condition number `‖A‖₁ ‖A⁻¹‖₁` of the system `A` that was
+    /// factored at construction (the saddle-point system with its power-of-two scaled
+    /// polynomial columns, smoothing included): the exact value up to 128 unknowns, a lower
+    /// bound above ([`norm_estimate`](crate::numerical_stability_modules::norm_estimate)).
+    pub fn condition_number(&self) -> T {
+        self.condition
     }
 }
 
@@ -131,6 +147,21 @@ where
     /// }
     /// # }
     /// ```
+    ///
+    /// # Conditioning
+    ///
+    /// A system whose estimated 1-norm condition number exceeds `1/ε` (`ε` the machine epsilon of
+    /// the scalar type, `rcond < ε`) is refused with
+    /// [`InterpolateError::NumericalInstability`](crate::error::InterpolateError): no digit of the
+    /// solution is determined in that precision.  Use a smaller shape parameter, an explicit
+    /// smoothing / nugget / regularization term, or remove nearly coincident points.  The
+    /// condition number ([`LuFactorization::factor_checked`](crate::numerical_stability_modules::dense::LuFactorization::factor_checked),
+    /// from the LU factors) is the 1-norm condition number itself for systems of at most 128
+    /// unknowns and a lower bound of it above (see
+    /// [`norm_estimate`](crate::numerical_stability_modules::norm_estimate), which states how
+    /// far below the lower bound has been seen to fall); no safety factor is applied, so a
+    /// system of more than 128 unknowns beyond `1/ε` can still be accepted; for an accepted fit the error of the surface at `x` is of the order
+    /// `Λ(x) κ ε max|y|` (`Λ(x) = ‖A⁻¹ k(x)‖₁`).
     pub fn new(x: &ArrayView2<T>, y: &ArrayView1<T>, smoothing: T) -> InterpolateResult<Self> {
         // Validate inputs
         if x.nrows() != y.len() {
@@ -199,14 +230,15 @@ where
 
         // Direct solve of [[K + sI, P], [P^T, 0]] [c; d] = [y; 0].  A failed solve is an error.
         let system = AugmentedSystem::assemble(&k.view(), &p.view())?;
-        let (coeffs, poly_coeffs) = system.solve(y).map_err(|e| match e {
-            InterpolateError::NumericalInstability { message } => {
-                InterpolateError::NumericalInstability {
-                    message: format!("thin-plate spline system cannot be solved: {message}"),
+        let (coeffs, poly_coeffs, condition) =
+            system.solve_with_condition(y).map_err(|e| match e {
+                InterpolateError::NumericalInstability { message } => {
+                    InterpolateError::NumericalInstability {
+                        message: format!("thin-plate spline system cannot be solved: {message}"),
+                    }
                 }
-            }
-            other => other,
-        })?;
+                other => other,
+            })?;
 
         Ok(ThinPlateSpline {
             centers: x.to_owned(),
@@ -215,6 +247,7 @@ where
             poly_coeffs,
             smoothing,
             basis_values: None,
+            condition,
         })
     }
 
@@ -252,20 +285,20 @@ where
                 let mut dist_sq = T::zero();
                 for d in 0..n_dims {
                     let diff = x[(i, d)] - self.centers[(j, d)];
-                    dist_sq = dist_sq + diff * diff;
+                    dist_sq += diff * diff;
                 }
 
                 // Apply the kernel and add the contribution
                 let kernel_value = tps_kernel(dist_sq.sqrt());
-                result[i] = result[i] + self.coeffs[j] * kernel_value;
+                result[i] += self.coeffs[j] * kernel_value;
             }
 
             // Add the polynomial terms (affine transformation)
-            result[i] = result[i] + self.poly_coeffs[0]; // Constant term
+            result[i] += self.poly_coeffs[0]; // Constant term
 
             // Linear terms
             for d in 0..n_dims {
-                result[i] = result[i] + self.poly_coeffs[d + 1] * x[(i, d)];
+                result[i] += self.poly_coeffs[d + 1] * x[(i, d)];
             }
         }
 

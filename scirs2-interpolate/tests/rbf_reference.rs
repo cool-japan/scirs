@@ -5,8 +5,10 @@
 //! Every input in the JSON is the `repr` of an IEEE double, so the points, values and
 //! parameters parsed here are bit-identical to those used by the generator.
 //!
-//! Every case is the dense system `[[K + ridge I, P], [P^T, 0]] [c; d] = [y; 0]` of the
-//! definition DOCUMENTED by the Rust interpolator under test, solved in mpmath at 50 digits
+//! Every case is the dense system `[[K + s ridge I, P], [P^T, 0]] [c; d] = [y; 0]` of the
+//! definition DOCUMENTED by the Rust interpolator under test (`s = -1` for the kernels whose
+//! negative is conditionally positive definite: linear, multiquadric, quintic, polyharmonic of
+//! order 1, 4, 5, 8, ...; `s = +1` otherwise, see the generator), solved in mpmath at 50 digits
 //! (checked at 80 digits to 1e-30).  `ref_kind == "a"`: the Rust definition maps exactly
 //! onto `scipy.interpolate.RBFInterpolator` and the SciPy value is the reference (the
 //! generator verified it against mpmath); `ref_kind == "b"`: the mpmath value is the
@@ -17,8 +19,9 @@
 //! (the magnitude of the terms of the sum, from mpmath), because the evaluation of a
 //! cubic / quintic spline far away adds terms of that size.
 //!
-//! Cases with `cond < 1e10` are pass/fail; the others are printed by
-//! `ill_conditioned_cases_report_only` and never fail.
+//! Cases with `cond < 1e10` are pass/fail; the others are classified by
+//! `ill_conditioned_cases_are_refused_or_classified`: beyond `1/eps` the interpolators refuse the
+//! system (the condition rule), the accepted ones are reported.
 
 use scirs2_core::ndarray::{Array1, Array2};
 use scirs2_interpolate::advanced::enhanced_rbf::enhance_rbf;
@@ -32,11 +35,14 @@ use scirs2_interpolate::{
 use serde_json::Value;
 
 /// One table per group of Rust modules (see the generator): advanced::rbf + griddata,
-/// scattered + polyharmonic + advanced::thinplate, advanced::enhanced_rbf.
-const REFERENCE_JSON: [&str; 3] = [
+/// scattered + polyharmonic + advanced::thinplate, advanced::enhanced_rbf, and the smoothing /
+/// nugget / lambda cases (all interpolators) added with the correction of the sign of the
+/// diagonal term.
+const REFERENCE_JSON: [&str; 4] = [
     include_str!("data/rbf_reference.json"),
     include_str!("data/rbf_scattered_reference.json"),
     include_str!("data/rbf_enhanced_reference.json"),
+    include_str!("data/rbf_smoothing_reference.json"),
 ];
 
 /// Multiple of `cond * eps * scale` allowed.
@@ -180,6 +186,22 @@ fn enhanced_kernel_of(name: &str, alpha: f64) -> KernelType<f64> {
     }
 }
 
+/// The `ScatteredRbf` described by `case`.
+fn scattered_model(case: &Value, ds: &Dataset) -> Result<ScatteredRbf<f64>, String> {
+    let k = scattered_kernel_of(text(case, "kernel"));
+    let ridge = num(case, "ridge");
+    let epsilon = field(case, "epsilon").as_str().map(|s| {
+        s.parse::<f64>()
+            .unwrap_or_else(|e| panic!("cannot parse epsilon {s}: {e}"))
+    });
+    if ridge > 0.0 {
+        ScatteredRbf::new_with_nugget(&ds.points, &ds.values, k, epsilon, ridge)
+    } else {
+        ScatteredRbf::new(&ds.points, &ds.values, k, epsilon)
+    }
+    .map_err(|e| format!("construction failed: {e}"))
+}
+
 /// Run the interpolator described by `case`; returns the values at the queries (and a note).
 fn evaluate_case(case: &Value, ds: &Dataset) -> Result<(Vec<f64>, String), String> {
     let api = text(case, "api");
@@ -195,12 +217,22 @@ fn evaluate_case(case: &Value, ds: &Dataset) -> Result<(Vec<f64>, String), Strin
     match api {
         "rbf_adv" => {
             let eps = epsilon.unwrap_or(1.0);
-            let interp = RBFInterpolator::new(
-                &ds.points.view(),
-                &ds.values.view(),
-                rbf_kernel_of(kernel),
-                eps,
-            )
+            let interp = if ridge > 0.0 {
+                RBFInterpolator::new_with_regularization(
+                    &ds.points.view(),
+                    &ds.values.view(),
+                    rbf_kernel_of(kernel),
+                    eps,
+                    ridge,
+                )
+            } else {
+                RBFInterpolator::new(
+                    &ds.points.view(),
+                    &ds.values.view(),
+                    rbf_kernel_of(kernel),
+                    eps,
+                )
+            }
             .map_err(|e| format!("construction failed: {e}"))?;
             let note = interp
                 .condition_report()
@@ -225,13 +257,7 @@ fn evaluate_case(case: &Value, ds: &Dataset) -> Result<(Vec<f64>, String), Strin
             Ok((out.to_vec(), String::new()))
         }
         "scattered" => {
-            let k = scattered_kernel_of(kernel);
-            let model = if ridge > 0.0 {
-                ScatteredRbf::new_with_nugget(&ds.points, &ds.values, k, epsilon, ridge)
-            } else {
-                ScatteredRbf::new(&ds.points, &ds.values, k, epsilon)
-            }
-            .map_err(|e| format!("construction failed: {e}"))?;
+            let model = scattered_model(case, ds)?;
             let out = model
                 .evaluate_points(&ds.queries)
                 .map_err(|e| format!("evaluation failed: {e}"))?;
@@ -464,10 +490,22 @@ fn griddata_rbf_methods_match_reference() {
     finish("griddata Rbf* methods", checks, &failures);
 }
 
-/// Report-only: the ill-conditioned cases (`cond >= 1e10`); double precision cannot be
-/// expected to reproduce the mpmath value there, so nothing is asserted.
+/// The ill-conditioned cases (`cond >= 1e10`, the 2-norm condition number of the table).
+/// Beyond `1/eps` the interpolators refuse the system (the condition rule, see
+/// `tests/rbf_conditioning_reference.rs`, which holds the must-be-refused cases and the
+/// accuracy bound of the accepted fits with exact 1-norm condition numbers); here every case is
+/// classified:
+///
+/// * refused (`NumericalInstability`): the table condition number must be at least
+///   `1 / (size * eps)` (`kappa_1 <= size * kappa_2` and the refusal means an estimate above
+///   `1/eps`, a lower bound of `kappa_1`);
+/// * accepted: the estimate is at most `1/eps` and within a factor 3 of `kappa_1`, so the
+///   table condition number is at most `3 * size / eps`; the accuracy against the reference is
+///   printed (double precision cannot be expected to reproduce the mpmath value there; the
+///   Lebesgue-function bound for accepted fits is asserted in the conditioning tests);
+/// * any other error is a failure.
 #[test]
-fn ill_conditioned_cases_report_only() {
+fn ill_conditioned_cases_are_refused_or_classified() {
     let apis = [
         "rbf_adv",
         "tps_adv",
@@ -476,9 +514,63 @@ fn ill_conditioned_cases_report_only() {
         "enhanced",
         "griddata",
     ];
-    let (checks, failures) = run_group(&apis, "report");
-    println!(
-        "ill-conditioned (report only): {} of {checks} comparisons outside the 16*cond*eps band",
+    let docs = load();
+    let mut failures = Vec::new();
+    let (mut refused, mut accepted) = (0_usize, 0_usize);
+    for (case, doc) in all_cases(&docs) {
+        if !apis.contains(&text(case, "api")) || text(case, "section") != "report" {
+            continue;
+        }
+        let name = text(case, "name");
+        let ds = dataset(doc, text(case, "dataset"));
+        let cond = num(case, "condition_number");
+        let size = (ds.points.nrows() + 4) as f64;
+        match evaluate_case(case, &ds) {
+            Err(e) if e.contains("numerically singular") => {
+                refused += 1;
+                println!("[{name}] cond {cond:.3e}: refused ({e})");
+                if cond < 1.0 / (size * f64::EPSILON) {
+                    failures.push(format!(
+                        "{name}: refused although the table condition number {cond:.3e} is below \
+                         1/(size*eps) = {:.3e}",
+                        1.0 / (size * f64::EPSILON)
+                    ));
+                }
+            }
+            Err(e) => failures.push(format!("{name}: {e}")),
+            Ok((values, note)) => {
+                accepted += 1;
+                let reference = if text(case, "ref_kind") == "a" {
+                    list(case, "scipy")
+                } else {
+                    list(case, "mp")
+                };
+                let data_scale = ds.values.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+                let worst = reference
+                    .iter()
+                    .zip(values.iter())
+                    .map(|(w, v)| (w - v).abs() / data_scale)
+                    .fold(0.0_f64, f64::max);
+                println!(
+                    "[{name}] cond {cond:.3e}: accepted, worst scaled error {worst:.2e} [{note}]"
+                );
+                if cond > 3.0 * size / f64::EPSILON {
+                    failures.push(format!(
+                        "{name}: accepted although the table condition number {cond:.3e} exceeds \
+                         3*size/eps = {:.3e}",
+                        3.0 * size / f64::EPSILON
+                    ));
+                }
+            }
+        }
+    }
+    println!("ill-conditioned cases: {refused} refused, {accepted} accepted");
+    for line in failures.iter().take(20) {
+        println!("    {line}");
+    }
+    assert!(
+        failures.is_empty(),
+        "{} ill-conditioned cases are inconsistent with the condition rule",
         failures.len()
     );
 }
@@ -579,6 +671,141 @@ fn enhance_rbf_keeps_the_data() {
     assert!(
         !worst.is_nan() && worst < 1e-6,
         "enhance_rbf lost the original data: worst misfit {worst:e}"
+    );
+}
+
+/// `ScatteredRbf::condition_number` against the exact 1-norm condition number (mpmath) of the
+/// double-precision matrix that is factored (scaled saddle-point system, see the generator).
+///
+/// The estimate is a Hager / Higham lower bound: `exact / 3 <= estimate <= exact (1 + slack)`.
+/// In exact arithmetic the upper bound is 1; in floating point the triangular solves and the
+/// rounding of the matrix entries perturb `||A^-1||_1` by about `cond * eps`, so `slack` is
+/// `1e-9` up to `cond = 1e6` and `64 * eps * cond` above it (cases with cond > 1e13 are only
+/// printed).
+#[test]
+fn scattered_condition_number_matches_exact_one_norm_condition() {
+    let docs = load();
+    let mut checked = 0_usize;
+    let mut well = 0_usize;
+    let mut ill = 0_usize;
+    let mut failures = Vec::new();
+    let mut worst_low = f64::INFINITY;
+    let mut worst_high = 0.0_f64;
+    for (case, doc) in all_cases(&docs) {
+        if text(case, "api") != "scattered" {
+            continue;
+        }
+        let name = text(case, "name");
+        let exact = num(case, "cond1_scaled");
+        let ds = dataset(doc, text(case, "dataset"));
+        if exact > 1.0e13 {
+            // beyond 1 / (n eps): the pivot test rejects such a system and the construction
+            // is an error by design, and no estimate exists
+            println!("[{name}] cond1 exact {exact:.6e}: skipped (beyond the singularity test)");
+            continue;
+        }
+        let model = match scattered_model(case, &ds) {
+            Ok(m) => m,
+            Err(e) => {
+                failures.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        let estimate = model.condition_number();
+        let ratio = estimate / exact;
+        println!("[{name}] cond1 exact {exact:.6e} estimate {estimate:.6e} ratio {ratio:.9}");
+        let slack = if exact <= 1.0e6 {
+            1.0e-9
+        } else {
+            64.0 * f64::EPSILON * exact
+        };
+        checked += 1;
+        if exact < 1.0e3 {
+            well += 1;
+        }
+        if exact > 1.0e5 {
+            ill += 1;
+        }
+        worst_low = worst_low.min(ratio);
+        worst_high = worst_high.max(ratio);
+        if !(estimate.is_finite() && estimate >= exact / 3.0 && estimate <= exact * (1.0 + slack)) {
+            failures.push(format!(
+                "{name}: estimate {estimate:.6e} outside [{:.6e}, {:.6e}] (exact {exact:.6e})",
+                exact / 3.0,
+                exact * (1.0 + slack)
+            ));
+        }
+    }
+    println!(
+        "{checked} cases ({well} with cond1 < 1e3, {ill} with cond1 > 1e5): estimate / exact in \
+         [{worst_low:.6}, {worst_high:.12}]"
+    );
+    for line in failures.iter().take(20) {
+        println!("    {line}");
+    }
+    assert!(
+        well >= 5 && ill >= 5,
+        "need well and ill-conditioned cases ({well} / {ill})"
+    );
+    assert!(
+        failures.is_empty(),
+        "{} condition checks failed",
+        failures.len()
+    );
+}
+
+/// The report of the wrong-sign smoothing: multiquadric, epsilon 0.5, on 14 scattered points,
+/// nugget 0.02.  The fit must be a smoother (data misfit much smaller than the data scale,
+/// the same as SciPy's `smoothing = +0.04`, epsilon 2) and the condition number must fall with
+/// the nugget instead of rising.
+#[test]
+fn multiquadric_nugget_smooths_like_scipy() {
+    let docs = load();
+    let mut residuals = Vec::new();
+    let mut conds = Vec::new();
+    for nugget in ["0", "0.001", "0.02", "0.3"] {
+        let (case, doc) = find_case(
+            &docs,
+            &format!("scattered_bumps14_multiquadric_e0.5_nugget{nugget}"),
+        );
+        let ds = dataset(doc, "bumps14");
+        assert_eq!(text(case, "ref_kind"), "a", "SciPy must be the reference");
+        let model = scattered_model(case, &ds).expect("construction");
+        let at_data = model.evaluate_points(&ds.points).expect("evaluation");
+        let scipy = list(case, "scipy");
+        let mut misfit = 0.0_f64;
+        let mut scipy_misfit = 0.0_f64;
+        for (i, y) in ds.values.iter().enumerate() {
+            assert_eq!(ds.kinds[i], "data");
+            misfit = misfit.max((at_data[i] - y).abs());
+            scipy_misfit = scipy_misfit.max((scipy[i] - y).abs());
+        }
+        let scale = ds.values.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        let cond = model.condition_number();
+        println!(
+            "nugget {nugget}: max |f(x_i) - y_i| = {misfit:.4e} (SciPy {scipy_misfit:.4e}), data scale {scale:.3}, \
+             condition estimate {cond:.4e}"
+        );
+        assert!(
+            (misfit - scipy_misfit).abs() <= 1.0e-9 * scale + 1.0e-6 * scipy_misfit,
+            "misfit {misfit:e} differs from SciPy's {scipy_misfit:e}"
+        );
+        residuals.push(misfit);
+        conds.push(cond);
+    }
+    assert!(residuals[0] < 1.0e-9, "nugget 0 must interpolate");
+    assert!(
+        residuals.windows(2).all(|w| w[1] >= w[0]),
+        "residual not increasing"
+    );
+    assert!(
+        residuals[2] < 0.5,
+        "nugget 0.02 misses the data by {:e}",
+        residuals[2]
+    );
+    assert!(
+        conds.windows(2).all(|w| w[1] <= w[0]),
+        "condition rose: {conds:?}"
     );
 }
 

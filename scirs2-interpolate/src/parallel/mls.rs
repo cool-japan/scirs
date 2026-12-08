@@ -10,18 +10,38 @@ use scirs2_core::numeric::{Float, FromPrimitive};
 use scirs2_core::parallel_ops::*;
 use std::fmt::Debug;
 use std::marker::PhantomData;
-use std::sync::Arc;
 
+use super::loess::local_neighbours;
 use super::{estimate_chunk_size, ParallelConfig, ParallelEvaluate};
 use crate::error::{InterpolateError, InterpolateResult};
+use crate::local::core::local_polynomial_value;
 use crate::local::mls::{MovingLeastSquares, PolynomialBasis, WeightFunction};
 use crate::spatial::kdtree::KdTree;
+
+/// Default of the dimensionless `InverseDistance` regulariser (as in `MovingLeastSquares`).
+const DEFAULT_EPSILON: f64 = 1e-10;
 
 /// Parallel Moving Least Squares interpolator
 ///
 /// This struct extends the standard MovingLeastSquares interpolator with
 /// parallel evaluation capabilities. It uses a spatial index for efficient
 /// neighbor searching and distributes work across multiple CPU cores.
+///
+/// # Definition
+///
+/// The value at `x` is `p(x)^T c(x)` with `c(x) = argmin_c sum_i w(|x - x_i| / h)
+/// (p(x_i)^T c - f_i)^2` over the neighbourhood of `x`: the `max_points` nearest points, or
+/// without `max_points` every point of the support of the weight function (all points within
+/// `h` for `WendlandC2` / `CubicSpline`, all points otherwise).  The weight `w` is the
+/// documented function of `r = d / h` of [`WeightFunction`]: `Gaussian` `exp(-r^2)`,
+/// `WendlandC2` `(1-r)^4 (4r+1)`, `CubicSpline` the cubic B-spline kernel with support `h` (`crate::local::core::local_weight`
+/// is the one definition shared with the sequential models), `InverseDistance`
+/// `1 / (epsilon + r^2)` with the dimensionless `epsilon` of
+/// [`with_epsilon`](Self::with_epsilon) (default `1e-10`).  Every weight depends on `r` only,
+/// so scaling the coordinates and the bandwidth by one factor gives the same values.  The
+/// batch evaluation honours the polynomial `basis` (earlier versions computed the weighted
+/// mean, i.e. the constant basis, for every basis).  A rank deficient local system is an
+/// error, not a substituted value.
 ///
 /// # Examples
 ///
@@ -78,6 +98,9 @@ where
     /// KD-tree for efficient neighbor searching
     kdtree: KdTree<F>,
 
+    /// Dimensionless regulariser of the `InverseDistance` weight `1 / (epsilon + (d/h)^2)`
+    epsilon: F,
+
     /// Marker for generic type parameter
     _phantom: PhantomData<F>,
 }
@@ -122,6 +145,7 @@ where
         Ok(Self {
             mls,
             kdtree,
+            epsilon: F::from_f64(DEFAULT_EPSILON).unwrap_or_else(<F as Float>::epsilon),
             _phantom: PhantomData,
         })
     }
@@ -144,13 +168,15 @@ where
     ///
     /// # Arguments
     ///
-    /// * `epsilon` - Small value to add to denominators
+    /// * `epsilon` - Dimensionless regulariser of the `InverseDistance` weight
+    ///   `1 / (epsilon + (d/h)^2)`; no effect on the other weight functions
     ///
     /// # Returns
     ///
     /// Self for method chaining
     pub fn with_epsilon(mut self, epsilon: F) -> Self {
         self.mls = self.mls.with_epsilon(epsilon);
+        self.epsilon = epsilon;
         self
     }
 
@@ -164,7 +190,35 @@ where
     ///
     /// Interpolated value at the query point
     pub fn evaluate(&self, x: &ArrayView1<F>) -> InterpolateResult<F> {
-        self.mls.evaluate(x)
+        if x.len() != self.mls.points().ncols() {
+            return Err(InterpolateError::DimensionMismatch(
+                "Query point dimension must match training points".to_string(),
+            ));
+        }
+        self.value_at(&x.to_vec())
+    }
+
+    /// The MLS value at one query point (same definition as the batch evaluation).
+    fn value_at(&self, query: &[F]) -> InterpolateResult<F> {
+        let bandwidth = self.mls.bandwidth();
+        let weight_fn = self.mls.weight_fn();
+        let neighbours = local_neighbours(
+            &self.kdtree,
+            query,
+            self.mls.max_points(),
+            weight_fn,
+            bandwidth,
+        )?;
+        local_polynomial_value(
+            &neighbours,
+            &self.mls.points().view(),
+            &self.mls.values().view(),
+            query,
+            bandwidth,
+            weight_fn,
+            self.epsilon,
+            self.mls.basis(),
+        )
     }
 
     /// Evaluate the MLS interpolator at multiple points in parallel
@@ -216,8 +270,6 @@ where
         }
 
         let n_points = points.shape()[0];
-        let _n_dims = points.shape()[1];
-        let values = self.mls.values();
 
         // Estimate the cost of each evaluation
         let cost_factor = match self.mls.basis() {
@@ -226,74 +278,21 @@ where
             PolynomialBasis::Quadratic => 4.0,
         };
 
-        // Determine chunk size
-        let chunk_size = estimate_chunk_size(n_points, cost_factor, config);
-
-        // Maximum number of neighbors to consider
-        let max_neighbors = self.mls.max_points().unwrap_or(50);
-
-        // Clone values for thread safety (wrapped in Arc for efficient sharing)
-        let values_arc = Arc::new(values.clone());
-
-        // Get weight function and bandwidth from MLS
-        let weight_fn = self.mls.weight_fn();
-        let bandwidth = self.mls.bandwidth();
+        // Determine chunk size (at least one row: a zero chunk size would panic in ndarray)
+        let chunk_size = estimate_chunk_size(n_points, cost_factor, config).max(1);
 
         // Process points in parallel
-        let results: Vec<F> = points
+        let chunks: Vec<Vec<F>> = points
             .axis_chunks_iter(Axis(0), chunk_size)
             .into_par_iter()
-            .flat_map(|chunk| {
-                let values_ref = Arc::clone(&values_arc);
-                let mut chunk_results = Vec::with_capacity(chunk.shape()[0]);
-
-                for i in 0..chunk.shape()[0] {
-                    let query = chunk.slice(scirs2_core::ndarray::s![i, ..]);
-
-                    // Find nearest neighbors using KD-tree
-                    let neighbors = match self
-                        .kdtree
-                        .k_nearest_neighbors(&query.to_vec(), max_neighbors)
-                    {
-                        Ok(n) => n,
-                        Err(_) => {
-                            // Fallback to zero if neighbor search fails
-                            chunk_results.push(F::zero());
-                            continue;
-                        }
-                    };
-
-                    if neighbors.is_empty() {
-                        // No neighbors found, use zero
-                        chunk_results.push(F::zero());
-                        continue;
-                    }
-
-                    // Extract indices and compute weights
-                    let mut weight_sum = F::zero();
-                    let mut weighted_sum = F::zero();
-
-                    for (idx, dist) in neighbors.iter() {
-                        // Apply weight function
-                        let weight = apply_weight(*dist / bandwidth, weight_fn);
-
-                        weight_sum = weight_sum + weight;
-                        weighted_sum = weighted_sum + weight * values_ref[*idx];
-                    }
-
-                    // Compute weighted average
-                    let result = if weight_sum > F::zero() {
-                        weighted_sum / weight_sum
-                    } else {
-                        F::zero()
-                    };
-
-                    chunk_results.push(result);
-                }
-
-                chunk_results
+            .map(|chunk| -> InterpolateResult<Vec<F>> {
+                chunk
+                    .axis_iter(Axis(0))
+                    .map(|query| self.value_at(&query.to_vec()))
+                    .collect()
             })
-            .collect();
+            .collect::<InterpolateResult<Vec<Vec<F>>>>()?;
+        let results: Vec<F> = chunks.into_iter().flatten().collect();
 
         // Convert results to Array1
         Ok(Array1::from_vec(results))
@@ -321,41 +320,6 @@ where
     }
 }
 
-/// Apply weight function to a normalized distance
-#[allow(dead_code)]
-fn apply_weight<F: Float + FromPrimitive>(r: F, weightfn: WeightFunction) -> F {
-    match weightfn {
-        WeightFunction::Gaussian => (-r * r).exp(),
-        WeightFunction::WendlandC2 => {
-            if r < F::one() {
-                let t = F::one() - r;
-                let factor = F::from_f64(4.0).expect("Operation failed") * r + F::one();
-                t.powi(4) * factor
-            } else {
-                F::zero()
-            }
-        }
-        WeightFunction::InverseDistance => {
-            F::one() / (F::from_f64(1e-10).expect("Operation failed") + r * r)
-        }
-        WeightFunction::CubicSpline => {
-            if r < F::from_f64(1.0 / 3.0).expect("Operation failed") {
-                let r2 = r * r;
-                let r3 = r2 * r;
-                F::from_f64(2.0 / 3.0).expect("Operation failed")
-                    - F::from_f64(9.0).expect("Operation failed") * r2
-                    + F::from_f64(19.0).expect("Operation failed") * r3
-            } else if r < F::one() {
-                let t = F::from_f64(2.0).expect("Operation failed")
-                    - F::from_f64(3.0).expect("Operation failed") * r;
-                F::from_f64(1.0 / 3.0).expect("Operation failed") * t.powi(3)
-            } else {
-                F::zero()
-            }
-        }
-    }
-}
-
 /// Create a parallel MLS interpolator with default settings
 ///
 /// # Arguments
@@ -374,14 +338,7 @@ pub fn make_parallel_mls<F>(
     bandwidth: F,
 ) -> InterpolateResult<ParallelMovingLeastSquares<F>>
 where
-    F: Float
-        + FromPrimitive
-        + Debug
-        + Send
-        + Sync
-        + 'static
-        + std::cmp::Ord
-        + ordered_float::FloatCore,
+    F: Float + FromPrimitive + Debug + Send + Sync + 'static + ordered_float::FloatCore,
 {
     ParallelMovingLeastSquares::new(
         points,
@@ -395,22 +352,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use approx::assert_abs_diff_eq;
     use scirs2_core::ndarray::array;
 
     #[test]
-    fn test_parallel_mls_matches_sequential() {
-        // Create a simple 2D dataset
+    fn test_parallel_mls_matches_sequential_bit_for_bit() {
         let points = Array2::from_shape_vec(
             (5, 2),
             vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.5, 0.5],
         )
-        .expect("Operation failed");
-
-        // Simple plane: z = x + y
-        let values = array![0.0, 1.0, 1.0, 2.0, 1.0];
-
-        // Create sequential MLS
+        .expect("points");
+        // the plane z = x + y: the linear fit reproduces it
+        let values = array![0.0_f64, 1.0, 1.0, 2.0, 1.0];
         let sequential_mls = MovingLeastSquares::new(
             points.clone(),
             values.clone(),
@@ -418,77 +370,58 @@ mod tests {
             PolynomialBasis::Linear,
             0.5,
         )
-        .expect("Operation failed");
-
-        // Create parallel MLS
+        .expect("sequential");
         let parallel_mls = ParallelMovingLeastSquares::new(
-            points.clone(),
-            values.clone(),
+            points,
+            values,
             WeightFunction::Gaussian,
             PolynomialBasis::Linear,
             0.5,
         )
-        .expect("Operation failed");
-
-        // Test points
+        .expect("parallel");
         let test_points = Array2::from_shape_vec((3, 2), vec![0.25, 0.25, 0.75, 0.75, 0.5, 0.0])
-            .expect("Operation failed");
-
-        // Sequential evaluation
-        let sequential_results = sequential_mls
+            .expect("queries");
+        let sequential = sequential_mls
             .evaluate_multi(&test_points.view())
-            .expect("Operation failed");
-
-        // Parallel evaluation
-        let config = ParallelConfig::new();
-        let parallel_results = parallel_mls
-            .evaluate_parallel(&test_points.view(), &config)
-            .expect("Operation failed");
-
-        // Results should match closely (may not be identical due to implementation differences)
+            .expect("sequential evaluation");
+        let parallel = parallel_mls
+            .evaluate_parallel(&test_points.view(), &ParallelConfig::new())
+            .expect("parallel evaluation");
+        let plane = [0.5, 1.5, 0.5];
         for i in 0..3 {
-            eprintln!(
-                "Sequential result[{}]: {}, Parallel result[{}]: {}",
-                i, sequential_results[i], i, parallel_results[i]
+            assert_eq!(sequential[i].to_bits(), parallel[i].to_bits(), "query {i}");
+            assert!(
+                (parallel[i] - plane[i]).abs() < 1e-13,
+                "query {i}: {}",
+                parallel[i]
             );
-            assert_abs_diff_eq!(sequential_results[i], parallel_results[i], epsilon = 2.1);
         }
     }
 
     #[test]
     fn test_parallel_mls_with_different_thread_counts() {
-        // Create a larger dataset
         let n_points = 100;
         let mut points_vec = Vec::with_capacity(n_points * 2);
         let mut values_vec = Vec::with_capacity(n_points);
-
         for i in 0..n_points {
             let x = i as f64 / n_points as f64;
             let y = (i % 10) as f64 / 10.0;
-
             points_vec.push(x);
             points_vec.push(y);
-
-            // Function: f(x,y) = sin(2πx) * cos(2πy)
-            let value =
-                (2.0 * std::f64::consts::PI * x).sin() * (2.0 * std::f64::consts::PI * y).cos();
-            values_vec.push(value);
+            values_vec.push(
+                (2.0 * std::f64::consts::PI * x).sin() * (2.0 * std::f64::consts::PI * y).cos(),
+            );
         }
-
-        let points = Array2::from_shape_vec((n_points, 2), points_vec).expect("Operation failed");
+        let points = Array2::from_shape_vec((n_points, 2), points_vec).expect("points");
         let values = Array1::from_vec(values_vec);
-
-        // Create parallel MLS
         let parallel_mls = ParallelMovingLeastSquares::new(
-            points.clone(),
-            values.clone(),
+            points,
+            values,
             WeightFunction::Gaussian,
             PolynomialBasis::Linear,
-            0.1,
+            0.3,
         )
-        .expect("Operation failed");
-
-        // Create test points
+        .expect("model");
         let test_points = Array2::from_shape_vec(
             (10, 2),
             vec![
@@ -496,28 +429,18 @@ mod tests {
                 0.9, 0.9, 0.5, 0.1,
             ],
         )
-        .expect("Operation failed");
-
-        // Test with different thread counts
-        let configs = vec![
-            ParallelConfig::new().with_workers(1),
-            ParallelConfig::new().with_workers(2),
-            ParallelConfig::new().with_workers(4),
-        ];
-
-        let mut results = Vec::new();
-
-        for config in &configs {
-            let result = parallel_mls
-                .evaluate_parallel(&test_points.view(), config)
-                .expect("Operation failed");
-            results.push(result);
-        }
-
-        // Results should be consistent regardless of thread count
-        for i in 1..results.len() {
+        .expect("queries");
+        let results: Vec<Array1<f64>> = [1, 2, 4]
+            .iter()
+            .map(|&w| {
+                parallel_mls
+                    .evaluate_parallel(&test_points.view(), &ParallelConfig::new().with_workers(w))
+                    .expect("evaluation")
+            })
+            .collect();
+        for result in &results[1..] {
             for j in 0..10 {
-                assert_abs_diff_eq!(results[0][j], results[i][j], epsilon = 0.01);
+                assert_eq!(results[0][j].to_bits(), result[j].to_bits(), "query {j}");
             }
         }
     }

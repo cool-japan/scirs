@@ -150,7 +150,11 @@ pub(crate) fn solve_qp(prob: &QpProblem<'_>) -> Result<QpSolution, QpFailure> {
     if q > 0 {
         let et = eq.t().to_owned();
         let f = pivoted_qr(&et);
-        let r00 = if m > 0 && q > 0 { f.r[[0, 0]].abs() } else { 0.0 };
+        let r00 = if m > 0 && q > 0 {
+            f.r[[0, 0]].abs()
+        } else {
+            0.0
+        };
         let steps = m.min(q);
         while rank < steps && f.r[[rank, rank]].abs() > RANK_TOL * r00 {
             rank += 1;

@@ -780,11 +780,13 @@ impl<F: EnhancedKrigingFloat> HodlrModel<F> {
                     }
                 }
                 Factor::Leaf(LowerFactor::cholesky(&matrix).ok_or_else(|| {
-                    InterpolateError::ComputationError(format!(
-                        "HODLR kriging: the covariance matrix of a leaf of {m} points is not \
+                    InterpolateError::NumericalInstability {
+                        message: format!(
+                            "HODLR kriging: the covariance matrix of a leaf of {m} points is not \
                          positive definite to working precision (coincident or nearly \
                          coincident points): {NOT_POSITIVE_DEFINITE_ADVICE}"
-                    ))
+                        ),
+                    }
                 })?)
             } else {
                 let LowRank { mut u, mut v } = block;
@@ -819,11 +821,13 @@ impl<F: EnhancedKrigingFloat> HodlrModel<F> {
                     LowerFactor::empty()
                 } else {
                     LowerFactor::cholesky(&middle).ok_or_else(|| {
-                        InterpolateError::ComputationError(format!(
-                            "HODLR kriging: the compressed covariance matrix is not positive \
+                        InterpolateError::NumericalInstability {
+                            message: format!(
+                                "HODLR kriging: the compressed covariance matrix is not positive \
                              definite (block of {left_len} x {right_len} points, rank {rank}): \
                              decrease the HODLR tolerance or increase the nugget"
-                        ))
+                            ),
+                        }
                     })?
                 };
                 Factor::Split {

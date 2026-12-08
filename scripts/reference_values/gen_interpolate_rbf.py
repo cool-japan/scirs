@@ -5,11 +5,18 @@ Every case describes one interpolation problem
 
     f(x) = sum_i c_i phi(|x - x_i|) + sum_j d_j p_j(x)
 
-with the system  [[K + ridge I, P], [P^T, 0]] [c; d] = [y; 0]  (P empty when no
+with the system  [[K + s ridge I, P], [P^T, 0]] [c; d] = [y; 0]  (P empty when no
 polynomial term is used), where ``phi`` is the kernel *as documented by the Rust
 interpolator under test* (shape parameter in the Rust convention), ``p_j`` are the
-monomials of total degree <= ``degree`` and ``ridge`` is the documented smoothing /
-nugget / lambda.  Interpolators covered (``api`` field):
+monomials of total degree <= ``degree``, ``ridge`` is the documented smoothing / nugget /
+lambda and ``s = kernel_sign(kernel)`` is -1 for the kernels whose NEGATIVE is conditionally
+positive definite (linear ``r``, multiquadric ``sqrt(r^2+e^2)``, quintic ``r^5``, polyharmonic
+``r^k`` / ``r^k ln r`` of order k with k mod 4 in {0, 1}: 1, 4, 5, 8, ...) and +1 for the
+others (``(-1)^ceil(k/2) r^k`` for odd k and ``(-1)^(k/2+1) r^k ln r`` for even k are the
+conditionally positive definite kernels; SciPy defines its kernels with exactly these signs).
+Only with this sign does ``ridge > 0`` smooth: on the subspace orthogonal to the polynomials
+``s K`` is positive definite, so ``K + s ridge I = s (sK + ridge I)`` has its eigenvalues
+moved away from zero in the right direction.  Interpolators covered (``api`` field):
 
     rbf_adv      advanced::rbf::RBFInterpolator          no polynomial, no smoothing
     tps_adv      advanced::thinplate::ThinPlateSpline    r^2 ln r (documented), degree 1, smoothing
@@ -23,8 +30,23 @@ Reference kinds:
     "a"  the Rust definition maps exactly onto ``scipy.interpolate.RBFInterpolator``
          (``scipy_map`` records kernel / epsilon / degree / smoothing used); the SciPy
          value is the reference and the generator verifies it against mpmath.
-    "b"  no exact SciPy mapping (negative smoothing would be needed, kernel not in
-         SciPy, ...): the reference is the dense mpmath solve of the documented system.
+    "b"  no exact SciPy mapping (kernel not in SciPy: polyharmonic order 4 and > 5, Matern,
+         Wendland, ...): the reference is the dense mpmath solve of the documented system.
+
+SciPy mapping of a smoothed case (``scipy_mapping``; SciPy's kernels are phi_sp = s phi for
+the unit shape parameter, ``smoothing`` is SciPy's ``smoothing``):
+
+    gaussian               exp(-r^2/e^2) = phi_sp(r/e)               epsilon = 1/e, smoothing = lambda
+    inverse_multiquadric   1/sqrt(r^2+e^2) = phi_sp(r/e)/e           epsilon = 1/e, smoothing = lambda e
+    multiquadric           sqrt(r^2+e^2) = -e phi_sp(r/e)            epsilon = 1/e, smoothing = lambda / e
+    thin_plate_spline,     r^2 ln r, r^3  (= phi_sp)                 epsilon = 1,   smoothing = lambda
+      cubic, polyharmonic2/3
+    linear, quintic,       r, r^5  (= -phi_sp)                       epsilon = 1,   smoothing = lambda
+      polyharmonic1/5
+
+(derivation for the multiquadric: ``(K - lambda I) c + P d = y`` with ``K = -e K_sp``; with
+``c' = -e c`` this is ``(K_sp + lambda/e I) c' + P d = y``, ``P^T c' = 0``, and
+``sum c phi + P d = sum c' phi_sp + P d``: the same function.)
 
 An mpmath solve is done for EVERY case: at 50 digits and again at 80 digits; the
 two must agree to 1e-30 (relative to max(1, |f|)).  The 2-norm condition number of
@@ -35,11 +57,19 @@ section (report-only).  ``mag`` is, per query, the magnitude sum |c_i phi_i| +
 sum |d_j p_j| from the mpmath solution; the tests use it to scale the tolerance at
 queries far outside the data (where e.g. a quintic spline reaches 1e9).
 
-Writes ``scirs2-interpolate/tests/data/rbf_reference.json``, ``rbf_scattered_reference.json`` and
-``rbf_enhanced_reference.json`` (split by Rust module, each below ~300 KB), all read by
+Writes ``scirs2-interpolate/tests/data/rbf_reference.json``, ``rbf_scattered_reference.json``,
+``rbf_enhanced_reference.json`` (split by Rust module, each below ~300 KB) and
+``rbf_smoothing_reference.json`` (the smoothing / nugget / lambda cases added when the sign of
+the diagonal term was corrected), all read by
 ``scirs2-interpolate/tests/rbf_reference.rs``.  Every input is written as the
 ``repr`` of a double and every result with 17 significant digits.
 Deterministic: no random numbers, no timestamps.
+
+Cases of ``api == "scattered"`` carry ``cond1_scaled``: the EXACT 1-norm condition number
+(mpmath, 50 digits) of the very double-precision matrix that ``ScatteredRbf`` factors (kernel
+block built in the operation order of the Rust code, signed diagonal term, polynomial columns
+multiplied by the power of two ``2^round(log2(max|K| / max|column|))``), for the test of
+``ScatteredRbf::condition_number``.
 
 Also writes ``rbf_stability_reference.json`` (Hilbert condition numbers, leave-one-out / GCV,
 multi-scale and adaptive-Gaussian enhanced interpolants; see the "extras" section below).
@@ -134,6 +164,29 @@ def make_dataset(dim, n, offset, noise=0.0):
     return {"dim": dim, "points": xs, "values": ys, "queries": queries, "query_kinds": kinds}
 
 
+# 14 Halton points of [-1, 1]^2 sampled from a two-bump function: the data of the report of the
+# wrong-sign smoothing (the multiquadric case with epsilon 0.5 and nugget 0.02 missed the data
+# by 12.7 at data scale 0.79).  Literal copies of the reprs, no external file is read.
+BUMPS14_POINTS = [[0.0, -0.33333333333333337], [-0.5, 0.33333333333333326], [0.5, -0.7777777777777778],
+                  [-0.75, -0.11111111111111116], [0.25, 0.5555555555555554], [-0.25, -0.5555555555555556],
+                  [0.75, 0.11111111111111116], [-0.875, 0.7777777777777777], [0.125, -0.9259259259259259],
+                  [-0.375, -0.2592592592592593], [0.625, 0.40740740740740744], [-0.625, -0.7037037037037037],
+                  [0.375, -0.03703703703703709], [-0.125, 0.6296296296296293]]
+BUMPS14_VALUES = [-0.14495062127247632, 0.006511830016324235, 0.0014642944660332598, -0.17858314643717932,
+                  0.7897079750653804, -0.4635978465362285, 0.40462702352674357, 7.782676173458895e-05,
+                  -0.0048573011714090775, -0.7316828260095821, 0.7394049017704092, -0.18494559995995294,
+                  0.633838234513709, 0.1872035903877692]
+BUMPS14_QUERIES = ([(p, "data") for p in BUMPS14_POINTS]
+                   + [([-0.499, 0.33283333333333326], "near"),
+                      ([0.0, 0.0], "interior"), ([0.31, -0.62], "interior"), ([-0.77, 0.45], "interior"),
+                      ([0.9, 0.9], "interior"), ([1.4, -1.3], "outside"), ([-2.0, 0.5], "outside")])
+
+
+def bumps14_dataset():
+    return {"dim": 2, "points": BUMPS14_POINTS, "values": BUMPS14_VALUES,
+            "queries": [q for q, _ in BUMPS14_QUERIES], "query_kinds": [k for _, k in BUMPS14_QUERIES]}
+
+
 DATASETS = {
     "h2_10": make_dataset(2, 10, 0),
     "h2_25": make_dataset(2, 25, 10),
@@ -141,6 +194,9 @@ DATASETS = {
     "h2_25n": make_dataset(2, 25, 10, noise=0.2),
     "h1_12": make_dataset(1, 12, 5),
     "h3_20": make_dataset(3, 20, 3),
+    "h1_12n": make_dataset(1, 12, 5, noise=0.2),
+    "h3_20n": make_dataset(3, 20, 3, noise=0.2),
+    "bumps14": bumps14_dataset(),
 }
 
 
@@ -188,6 +244,17 @@ def phi(kernel, r, eps, alpha):
     raise ValueError(kernel)
 
 
+def kernel_sign(kernel):
+    """Sign ``s`` of the diagonal term: ``K + s ridge I``.  -1 for the kernels whose negative is
+    the conditionally positive definite one (linear, multiquadric, quintic, polyharmonic order k
+    with k mod 4 in {0, 1}), +1 for all others (positive definite or CPD with the stated sign)."""
+    if kernel in ("linear", "multiquadric", "quintic"):
+        return -1
+    if kernel.startswith("polyharmonic"):
+        return -1 if int(kernel[len("polyharmonic"):]) % 4 in (0, 1) else 1
+    return 1
+
+
 def monomials(dim, degree):
     if degree < 0:
         return []
@@ -223,7 +290,7 @@ def solve_mp(case, ds, dps):
         for i in range(n):
             for j in range(n):
                 a[i, j] = phi(kernel, dist(xs[i], xs[j]), eps, alpha)
-            a[i, i] += ridge
+            a[i, i] += kernel_sign(kernel) * ridge
             for j, e in enumerate(monos):
                 v = monomial_value(e, xs[i])
                 a[i, n + j] = v
@@ -258,7 +325,7 @@ def condition_number(a):
 
 
 def scipy_mapping(case):
-    """Exact SciPy parameters for the Rust definition, or None."""
+    """Exact SciPy parameters for the Rust definition (module docstring), or None."""
     kernel, eps, ridge, degree = case["kernel"], float(case["epsilon_used"]), float(case["ridge"]), case["degree"]
     if kernel == "gaussian":
         return {"kernel": "gaussian", "epsilon": 1.0 / eps, "degree": degree, "smoothing": ridge,
@@ -266,34 +333,22 @@ def scipy_mapping(case):
     if kernel == "inverse_multiquadric":
         return {"kernel": "inverse_multiquadric", "epsilon": 1.0 / eps, "degree": degree, "smoothing": ridge * eps,
                 "note": "1/sqrt(r^2+e^2) = (1/e) * scipy imq(epsilon=1/e); smoothing_scipy = lambda*e"}
-    if kernel == "thin_plate_spline":
+    if kernel == "multiquadric":
+        return {"kernel": "multiquadric", "epsilon": 1.0 / eps, "degree": degree, "smoothing": ridge / eps,
+                "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); smoothing_scipy = lambda/e"}
+    if kernel in ("thin_plate_spline", "polyharmonic2"):
         return {"kernel": "thin_plate_spline", "epsilon": 1.0, "degree": degree, "smoothing": ridge,
                 "note": "r^2 ln r identical to scipy thin_plate_spline, epsilon=1"}
-    if kernel == "cubic":
+    if kernel in ("cubic", "polyharmonic3"):
         return {"kernel": "cubic", "epsilon": 1.0, "degree": degree, "smoothing": ridge,
                 "note": "r^3 identical to scipy cubic, epsilon=1"}
-    if kernel == "polyharmonic2":
-        return {"kernel": "thin_plate_spline", "epsilon": 1.0, "degree": degree, "smoothing": ridge, "note": "r^2 ln r"}
-    if kernel == "polyharmonic3":
-        return {"kernel": "cubic", "epsilon": 1.0, "degree": degree, "smoothing": ridge, "note": "r^3 = scipy cubic"}
-    if ridge != 0.0:
-        return None  # sign of the kernel differs from SciPy: would need negative smoothing
-    if kernel == "multiquadric":
-        return {"kernel": "multiquadric", "epsilon": 1.0 / eps, "degree": degree, "smoothing": 0.0,
-                "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); same interpolant when smoothing=0"}
-    if kernel == "linear":
-        return {"kernel": "linear", "epsilon": 1.0, "degree": degree, "smoothing": 0.0,
-                "note": "r = -scipy linear; same interpolant when smoothing=0"}
-    if kernel == "quintic":
-        return {"kernel": "quintic", "epsilon": 1.0, "degree": degree, "smoothing": 0.0,
-                "note": "r^5 = -scipy quintic; same interpolant when smoothing=0"}
-    if kernel == "polyharmonic1":
-        return {"kernel": "linear", "epsilon": 1.0, "degree": degree, "smoothing": 0.0,
-                "note": "r = -scipy linear; same interpolant when smoothing=0"}
-    if kernel == "polyharmonic5":
-        return {"kernel": "quintic", "epsilon": 1.0, "degree": degree, "smoothing": 0.0,
-                "note": "r^5 = -scipy quintic; same interpolant when smoothing=0"}
-    return None
+    if kernel in ("linear", "polyharmonic1"):
+        return {"kernel": "linear", "epsilon": 1.0, "degree": degree, "smoothing": ridge,
+                "note": "r = -scipy linear; the system (K - lambda I) c + P d = y is scipy's with c' = -c"}
+    if kernel in ("quintic", "polyharmonic5"):
+        return {"kernel": "quintic", "epsilon": 1.0, "degree": degree, "smoothing": ridge,
+                "note": "r^5 = -scipy quintic; the system (K - lambda I) c + P d = y is scipy's with c' = -c"}
+    return None  # polyharmonic4 / > 5, Matern, Wendland, Beckert-Wendland, ...: not in SciPy
 
 
 def solve_scipy(mapping, ds):
@@ -377,7 +432,7 @@ CASES = []
 
 
 def add(name, api, kernel, dataset, eps=None, ridge=0.0, degree=-1, alpha=1.0, strategy=None,
-        eps_used=None, param=None, default_lambda=False, note=""):
+        eps_used=None, param=None, default_lambda=False, note="", table=None):
     xs = DATASETS[dataset]["points"]
     if eps_used is None:
         eps_used = 1.0 if eps is None else eps
@@ -385,6 +440,7 @@ def add(name, api, kernel, dataset, eps=None, ridge=0.0, degree=-1, alpha=1.0, s
         "name": name, "api": api, "kernel": kernel, "dataset": dataset,
         "epsilon": eps, "epsilon_used": eps_used, "ridge": ridge, "degree": degree,
         "alpha": alpha, "strategy": strategy, "default_lambda": default_lambda, "note": note,
+        "table": table,
     })
 
 
@@ -496,6 +552,56 @@ for ds_name in ("h2_10", "h2_25", "h2_60"):
         add("griddata_%s_%s" % (ds_name, method), "griddata", kernel, ds_name, eps=1.0, note=method)
 
 
+# --- smoothing / nugget / lambda cases added with the correction of the sign of the diagonal term
+# (written to rbf_smoothing_reference.json).  Every kernel SciPy has is referenced to SciPy.
+SM = "smoothing"
+# rbf_interpolation::ScatteredRbf: the data of the report (multiquadric, epsilon 0.5, nugget 0.02) ...
+for nug in (0.0, 1.0e-3, 0.02, 0.3):
+    add("scattered_bumps14_multiquadric_e0.5_nugget%g" % nug, "scattered", "multiquadric", "bumps14", eps=0.5,
+        ridge=nug, degree=1, table=SM)
+for kernel in ("thin_plate_spline", "inverse_multiquadric", "gaussian"):
+    add("scattered_bumps14_%s_e0.5_nugget0.02" % kernel, "scattered", kernel, "bumps14", eps=0.5, ridge=0.02,
+        degree=SC_POLY[kernel], table=SM)
+# ... a wide multiquadric (ill-conditioned interpolant, regularized by the nugget)
+for nug in (0.0, 1.0e-4):
+    add("scattered_bumps14_multiquadric_e2_nugget%g" % nug, "scattered", "multiquadric", "bumps14", eps=2.0,
+        ridge=nug, degree=1, table=SM)
+for ds_name in ("h1_12n", "h3_20n"):
+    for kernel in SC_POLY:
+        add("scattered_%s_%s_nugget0.05" % (ds_name, kernel), "scattered", kernel, ds_name, eps=1.0,
+            ridge=0.05, degree=SC_POLY[kernel], table=SM)
+for e in (0.5, 2.0):
+    add("scattered_h2_25n_multiquadric_e%g_nugget0.05" % e, "scattered", "multiquadric", "h2_25n", eps=e,
+        ridge=0.05, degree=1, table=SM)
+
+# advanced::rbf::RBFInterpolator::new_with_regularization (no polynomial: SciPy degree=-1)
+for kernel in ("gaussian", "multiquadric", "inverse_multiquadric", "thin_plate_spline", "linear", "cubic", "quintic"):
+    for reg in (1.0e-3, 0.1):
+        add("rbf_adv_h2_25n_%s_reg%g" % (kernel, reg), "rbf_adv", kernel, "h2_25n", eps=1.0, ridge=reg, table=SM)
+    add("rbf_adv_h1_12n_%s_reg0.05" % kernel, "rbf_adv", kernel, "h1_12n", eps=1.0, ridge=0.05, table=SM)
+
+# polyharmonic::PolyharmonicSpline (degree = order - 1); orders 4, 6, 8 have no SciPy kernel
+for s_val in (1.0e-2, 0.5):
+    add("polyharmonic5_h2_25n_s%g" % s_val, "polyharmonic", "polyharmonic5", "h2_25n", ridge=s_val, degree=4,
+        table=SM)
+for order in (1, 2, 3, 4, 5, 6, 8):
+    add("polyharmonic%d_h1_12n_s0.05" % order, "polyharmonic", "polyharmonic%d" % order, "h1_12n", ridge=0.05,
+        degree=order - 1, table=SM)
+for order in (1, 2, 3):
+    add("polyharmonic%d_h3_20n_s0.05" % order, "polyharmonic", "polyharmonic%d" % order, "h3_20n", ridge=0.05,
+        degree=order - 1, table=SM)
+
+# advanced::enhanced_rbf (affine polynomial term, lambda on the diagonal)
+for ds_name in ("h1_12n", "h3_20n"):
+    for kernel in ENH_STD:
+        add("enh_%s_%s_poly_l0.05" % (ds_name, kernel), "enhanced", kernel, ds_name, eps=1.0, ridge=0.05,
+            degree=1, table=SM)
+for ds_name in ("h2_25n", "h1_12n"):
+    for k in (1, 2, 3, 4, 5):
+        add("enh_%s_polyharmonic%d_poly_l0.05" % (ds_name, k), "enhanced", "polyharmonic%d" % k, ds_name,
+            eps=1.0, ridge=0.05, degree=1, table=SM)
+
+
 
 # ----------------------------------------------------------------------------- stability / enhanced extras
 #
@@ -525,6 +631,63 @@ def exact_cond_1(a):
     return norm1(a) * norm1(inv)
 
 
+def round_half_away(x):
+    return math.copysign(math.floor(abs(x) + 0.5), x)
+
+
+def scattered_cond1_scaled(case, ds):
+    """Exact 1-norm condition number of the double matrix ``ScatteredRbf`` factors (module docstring)."""
+    xs = ds["points"]
+    n, dim = len(xs), len(xs[0])
+    kernel, eps, ridge = case["kernel"], float(case["epsilon_used"]), float(case["ridge"])
+
+    def kern(r):
+        if kernel == "thin_plate_spline":
+            r2 = r * r
+            return 0.0 if (r == 0.0 or r2 == 0.0) else r2 * math.log(r)
+        if kernel == "multiquadric":
+            return math.sqrt(r * r + eps * eps)
+        if kernel == "inverse_multiquadric":
+            return 1.0 / math.sqrt(r * r + eps * eps)
+        if kernel == "gaussian":
+            return math.exp((-r * r) / (eps * eps))
+        raise ValueError(kernel)
+
+    signed = float(kernel_sign(kernel)) * ridge
+    k = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        for j in range(n):
+            sq = 0.0
+            for c in range(dim):
+                diff = xs[i][c] - xs[j][c]
+                sq = sq + diff * diff
+            k[i][j] = kern(math.sqrt(sq))
+        k[i][i] = k[i][i] + signed
+    poly = 1 + dim if kernel in ("thin_plate_spline", "multiquadric") else 0
+    columns = []
+    for jcol in range(poly):
+        columns.append([1.0 if jcol == 0 else xs[i][jcol - 1] for i in range(n)])
+    kernel_max = max(abs(v) for row in k for v in row)
+    scales = []
+    for col in columns:
+        col_max = max(abs(v) for v in col)
+        if col_max > 0.0 and kernel_max > 0.0:
+            scales.append(2.0 ** round_half_away(math.log2(kernel_max / col_max)))
+        else:
+            scales.append(1.0)
+    size = n + poly
+    full = [[0.0] * size for _ in range(size)]
+    for i in range(n):
+        for j in range(n):
+            full[i][j] = k[i][j]
+    for jcol, col in enumerate(columns):
+        for i in range(n):
+            full[i][n + jcol] = col[i] * scales[jcol]
+            full[n + jcol][i] = col[i] * scales[jcol]
+    with mp.workdps(50):
+        return exact_cond_1(mp_matrix_from_doubles(full))
+
+
 def hilbert_section():
     rows = []
     with mp.workdps(50):
@@ -552,7 +715,7 @@ def enhanced_matrix(kernel, xs, eps_list, ratios, ridge, degree):
             for e in eps_list:
                 total += phi(kernel, dist(xs[i], xs[j]), mpf(e) * ratios[j], mpf(1))
             a[i, j] = total
-        a[i, i] += ridge
+        a[i, i] += kernel_sign(kernel) * ridge
         for j, ex in enumerate(monos):
             v = monomial_value(ex, xs[i])
             a[i, n + j] = v
@@ -755,6 +918,8 @@ def build(case):
         "scipy": None if ref_scipy is None else [fmt_float(v) for v in ref_scipy],
         "mag": [fmt(v) for v in mags],
     }
+    if case["api"] == "scattered":
+        row["cond1_scaled"] = fmt(scattered_cond1_scaled(case, ds))
     # legacy diagnostic: the former kernel of advanced::thinplate was r^2 ln(r^2) = 2 r^2 ln r,
     # i.e. SciPy tps with smoothing = s / 2.  The kernel is r^2 ln r now (SciPy's tps with smoothing s,
     # the primary reference); the legacy values are kept so that the test can print the difference.
@@ -771,6 +936,7 @@ OUTPUTS = {
     "rbf_reference.json": ("rbf_adv", "griddata"),
     "rbf_scattered_reference.json": ("scattered", "polyharmonic", "tps_adv"),
     "rbf_enhanced_reference.json": ("enhanced",),
+    "rbf_smoothing_reference.json": ("rbf_adv", "scattered", "polyharmonic", "enhanced"),
 }
 
 
@@ -781,9 +947,11 @@ def main():
         build_extras(root)
         return
     rows = [build(c) for c in CASES]
+    tables = [c["table"] for c in CASES]
     lines = []
     for file_name, apis in OUTPUTS.items():
-        group = [r for r in rows if r["api"] in apis]
+        in_smoothing = file_name == "rbf_smoothing_reference.json"
+        group = [r for r, t in zip(rows, tables) if r["api"] in apis and (t == "smoothing") == in_smoothing]
         used = sorted({r["dataset"] for r in group})
         datasets = {}
         for name in used:

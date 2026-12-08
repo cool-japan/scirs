@@ -1,8 +1,17 @@
 //! Grid data interpolation - SciPy-compatible griddata implementation
 //!
 //! This module provides the `griddata` function, which interpolates unstructured
-//! data to a regular grid or arbitrary points. This is one of the most commonly
-//! used interpolation functions in SciPy's interpolate module.
+//! data to a regular grid or arbitrary points
+//! (`scipy.interpolate.griddata`).
+//!
+//! | [`GriddataMethod`] | SciPy `method` | what it computes |
+//! |---|---|---|
+//! | `Nearest` | `"nearest"` | the value of the closest data point (`NearestNDInterpolator`, `cKDTree`); in 1-D `interp1d(kind="nearest")` with extrapolation |
+//! | `Linear` | `"linear"` | piecewise-linear interpolation on the Delaunay triangulation (`LinearNDInterpolator`) in 2-D and higher; in 1-D `interp1d(kind="linear")` |
+//! | `Cubic` | `"cubic"` | 2-D: the C1 Clough-Tocher interpolant (`CloughTocher2DInterpolator`); 1-D: the not-a-knot cubic spline of `interp1d(kind="cubic")`; **any other dimension is an error** |
+//! | `Rbf`, `RbfCubic`, `RbfThinPlate` | none | radial basis function interpolation (a scirs2 extension) |
+//!
+//! Unlike SciPy, `rescale` is not offered (the points are never rescaled to the unit cube).
 //!
 //! # Examples
 //!
@@ -25,19 +34,26 @@
 
 use crate::advanced::rbf::{RBFInterpolator, RBFKernel};
 use crate::error::{InterpolateError, InterpolateResult};
-use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+use crate::scattered_nd::exact_kdtree::{ExactKdTree, Norm};
+use crate::spline::{interp1d_scipy_with, Interp1dFill};
+use crate::triangulation_interp::{
+    ExteriorHandling, LinearNdInterpolator, TriangulationInterpolator, TriangulationMethod,
+};
+use scirs2_core::ndarray::{s, Array1, Array2, ArrayView1, ArrayView2};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::{Debug, Display};
-use std::ops::AddAssign;
+use std::ops::{AddAssign, Range};
 
 /// Interpolation methods available for griddata
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GriddataMethod {
-    /// Linear interpolation using Delaunay triangulation
+    /// Linear interpolation using Delaunay triangulation (`method="linear"`)
     Linear,
-    /// Nearest neighbor interpolation  
+    /// Nearest neighbor interpolation (`method="nearest"`); ties between equidistant data
+    /// points go to the one with the smaller index
     Nearest,
-    /// Cubic interpolation using Clough-Tocher scheme
+    /// Cubic interpolation (`method="cubic"`): the Clough-Tocher C1 interpolant for 2-D data,
+    /// the not-a-knot cubic spline for 1-D data; an error for other dimensions
     Cubic,
     /// Radial basis function interpolation with linear kernel
     Rbf,
@@ -50,21 +66,41 @@ pub enum GriddataMethod {
 /// Interpolate unstructured D-dimensional data to arbitrary points.
 ///
 /// This function provides a SciPy-compatible interface for interpolating
-/// scattered data points to a regular grid or arbitrary query points.
+/// scattered data points to a regular grid or arbitrary query points
+/// (`scipy.interpolate.griddata(points, values, xi, method, fill_value)`).
 ///
 /// # Arguments
 ///
 /// * `points` - Data point coordinates with shape (n_points, n_dims)
 /// * `values` - Data values at each point with shape (n_points,)  
-/// * `xi` - Points at which to interpolate data with shape (n_queries, n_dims)
+/// * `xi` - Points at which to interpolate data with shape (n_queries, n_dims); an empty
+///   `xi` gives an empty result
 /// * `method` - Interpolation method to use
 /// * `fill_value` - Value to use for query points outside the convex hull of the data (None
-///   uses NaN).  Only the triangulation-based methods (`Linear`, `Cubic`) have an "outside"
-///   and honour it.  `Nearest` and the RBF methods (`Rbf`, `RbfCubic`, `RbfThinPlate`) are
-///   defined everywhere (the RBF methods extrapolate the fitted radial basis function), so
-///   they ignore `fill_value` (`Nearest` uses it only for a non-finite query point).  `Cubic`
-///   also ignores it where it falls back to the cubic RBF (data that are not 2-D, or fewer than
-///   3 points).
+///   uses NaN).  Only the triangulation-based methods (`Linear`, and `Cubic` in 2-D) and the 1-D
+///   `Linear` / `Cubic` have an "outside" and honour it (a non-finite query point of the
+///   triangulation-based methods also gets `fill_value`).  `Nearest` is defined everywhere
+///   (and, in 1-D, extrapolates by the nearest end value) and the RBF methods extrapolate the
+///   fitted radial basis function, so they ignore `fill_value`.
+///
+/// # Dimensions
+///
+/// * `Linear`: any dimension >= 1; 1-D is linear interpolation of the sorted data, and
+///   dimension >= 2 uses the Delaunay triangulation (at least `d + 1` points spanning the
+///   space are needed, otherwise an error, e.g. for collinear points in 2-D).
+/// * `Cubic`: 1-D (>= 4 distinct points) and 2-D (>= 3 points spanning the plane); an
+///   [`InterpolateError::UnsupportedOperation`] for 3-D and higher.  There is **no** fall-back
+///   to a radial basis function (use the `Rbf*` methods explicitly).
+/// * `Nearest`: any dimension, at least one point.
+///
+/// # Duplicates and non-finite data
+///
+/// Exactly coincident data points are used once (the first occurrence's value) by `Linear` and
+/// `Cubic` in 2-D and higher, as in SciPy; in 1-D `Linear` / `Nearest` keep the first
+/// occurrence and `Cubic` reports an error (strictly increasing abscissae are required).
+/// Non-finite point coordinates are an error.  Non-finite query points give `fill_value`
+/// (`Linear`, `Cubic` in 2-D) and are an error for `Nearest` (N-D).  NaN data values propagate
+/// into the simplices that have the NaN vertex.
 ///
 /// # Returns
 ///
@@ -121,13 +157,12 @@ pub enum GriddataMethod {
 ///
 /// # Performance Notes
 ///
-/// - **Linear**: Fast setup O(n log n), fast evaluation O(log n) per point
-/// - **Nearest**: Very fast setup O(n log n), very fast evaluation O(log n)  
-/// - **Cubic**: Slow setup O(n³), medium evaluation O(n)
+/// - **Linear / Cubic (2-D)**: the triangulation is built once, O(n log n) typical for
+///   well-distributed points, then a walk through the triangulation per query
+/// - **Nearest**: k-d tree, O(n log n) setup, O(log n) per query
 /// - **RBF methods**: Slow setup O(n³), medium evaluation O(n)
 ///
 /// For large datasets (n > 1000), consider using FastRBF or other approximation methods.
-#[allow(dead_code)]
 pub fn griddata<F>(
     points: &ArrayView2<F>,
     values: &ArrayView1<F>,
@@ -151,9 +186,6 @@ where
         + Sync
         + 'static,
 {
-    // Validate inputs
-    validate_griddata_inputs(points, values, xi)?;
-
     // Decide whether to use parallel or serial execution
     let use_parallel = match workers {
         Some(1) => false, // Explicitly requested serial execution
@@ -166,32 +198,26 @@ where
             n_queries >= 100 && n_points >= 50
         }
     };
-
-    if use_parallel {
-        // Use the existing parallel implementation
-        griddata_parallel(points, values, xi, method, fill_value, workers)
-    } else {
-        // Use serial implementation
-        match method {
-            GriddataMethod::Linear => griddata_linear(points, values, xi, fill_value),
-            GriddataMethod::Nearest => griddata_nearest(points, values, xi, fill_value),
-            GriddataMethod::Cubic => griddata_cubic(points, values, xi, fill_value),
-            GriddataMethod::Rbf => griddata_rbf(points, values, xi, RBFKernel::Linear, fill_value),
-            GriddataMethod::RbfCubic => {
-                griddata_rbf(points, values, xi, RBFKernel::Cubic, fill_value)
-            }
-            GriddataMethod::RbfThinPlate => {
-                griddata_rbf(points, values, xi, RBFKernel::ThinPlateSpline, fill_value)
-            }
-        }
-    }
+    let config = match workers {
+        Some(n_workers) => crate::parallel::ParallelConfig::new().with_workers(n_workers),
+        None => crate::parallel::ParallelConfig::new(),
+    };
+    griddata_dispatch(
+        points,
+        values,
+        xi,
+        method,
+        fill_value,
+        use_parallel,
+        &config,
+    )
 }
 
 /// Parallel version of griddata for large datasets
 ///
-/// This function provides the same functionality as `griddata` but uses parallel
-/// processing to speed up interpolation for large query sets. The interpolation
-/// setup (triangulation, RBF fitting) is done once, then queries are processed
+/// This function provides the same functionality as `griddata` (the results are identical) but
+/// uses parallel processing to speed up interpolation for large query sets. The interpolation
+/// setup (triangulation, k-d tree, RBF fitting) is done once, then queries are processed
 /// in parallel chunks.
 ///
 /// # Arguments
@@ -201,12 +227,7 @@ where
 /// * `xi` - Points at which to interpolate data with shape (n_queries, n_dims)
 /// * `method` - Interpolation method to use
 /// * `fill_value` - Value to use for query points outside the convex hull of the data (None
-///   uses NaN).  Only the triangulation-based methods (`Linear`, `Cubic`) have an "outside"
-///   and honour it.  `Nearest` and the RBF methods (`Rbf`, `RbfCubic`, `RbfThinPlate`) are
-///   defined everywhere (the RBF methods extrapolate the fitted radial basis function), so
-///   they ignore `fill_value` (`Nearest` uses it only for a non-finite query point).  `Cubic`
-///   also ignores it where it falls back to the cubic RBF (data that are not 2-D, or fewer than
-///   3 points).
+///   uses NaN); see [`griddata`] for which methods honour it
 /// * `workers` - Number of worker threads to use (None = automatic)
 ///
 /// # Returns
@@ -221,7 +242,7 @@ where
 /// - High-dimensional data (n_dims > 3)
 ///
 /// For small query sets (< 100 points), the overhead may make it slower than
-/// the standard `griddata` function.
+/// the standard `griddata` function, so those are evaluated serially.
 ///
 /// # Examples
 ///
@@ -246,7 +267,6 @@ where
 ///                                GriddataMethod::Linear, None, Some(4))?;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-#[allow(dead_code)]
 pub fn griddata_parallel<F>(
     points: &ArrayView2<F>,
     values: &ArrayView1<F>,
@@ -270,153 +290,305 @@ where
         + std::ops::DivAssign
         + 'static,
 {
-    // Import parallel processing utilities
-    use crate::parallel::ParallelConfig;
-
-    // Validate inputs
-    validate_griddata_inputs(points, values, xi)?;
-
     // Set up parallel configuration
     let parallel_config = if let Some(n_workers) = workers {
-        ParallelConfig::new().with_workers(n_workers)
+        crate::parallel::ParallelConfig::new().with_workers(n_workers)
     } else {
-        ParallelConfig::new()
+        crate::parallel::ParallelConfig::new()
     };
+    // For small query sets the overhead is not worth it
+    let use_parallel = xi.nrows() >= 100;
+    griddata_dispatch(
+        points,
+        values,
+        xi,
+        method,
+        fill_value,
+        use_parallel,
+        &parallel_config,
+    )
+}
 
-    // For small query sets, just use the standard griddata function
+fn griddata_dispatch<F>(
+    points: &ArrayView2<F>,
+    values: &ArrayView1<F>,
+    xi: &ArrayView2<F>,
+    method: GriddataMethod,
+    fill_value: Option<F>,
+    use_parallel: bool,
+    config: &crate::parallel::ParallelConfig,
+) -> InterpolateResult<Array1<F>>
+where
+    F: Float
+        + FromPrimitive
+        + Debug
+        + Clone
+        + Display
+        + AddAssign
+        + std::ops::SubAssign
+        + std::fmt::LowerExp
+        + std::ops::MulAssign
+        + std::ops::DivAssign
+        + Send
+        + Sync
+        + 'static,
+{
+    validate_griddata_inputs(points, values, xi)?;
+    match method {
+        GriddataMethod::Linear | GriddataMethod::Nearest | GriddataMethod::Cubic => {
+            griddata_scipy_methods(points, values, xi, method, fill_value, use_parallel, config)
+        }
+        GriddataMethod::Rbf | GriddataMethod::RbfCubic | GriddataMethod::RbfThinPlate => {
+            // the RBF fit needs at least d + 1 points
+            if points.nrows() < points.ncols() + 1 {
+                return Err(InterpolateError::invalid_input(format!(
+                    "Need at least {} points for {}-dimensional interpolation, got {}",
+                    points.ncols() + 1,
+                    points.ncols(),
+                    points.nrows()
+                )));
+            }
+            let kernel = match method {
+                GriddataMethod::Rbf => RBFKernel::Linear,
+                GriddataMethod::RbfCubic => RBFKernel::Cubic,
+                _ => RBFKernel::ThinPlateSpline,
+            };
+            if use_parallel && xi.nrows() >= 100 {
+                griddata_rbf_parallel(points, values, xi, kernel, fill_value, config)
+            } else {
+                griddata_rbf(points, values, xi, kernel, fill_value)
+            }
+        }
+    }
+}
+
+/// Evaluates `eval_range` over chunks of the query rows (in parallel when asked to) and
+/// concatenates the results in order.
+fn evaluate_in_chunks<F, G>(
+    n_queries: usize,
+    use_parallel: bool,
+    cost: f64,
+    config: &crate::parallel::ParallelConfig,
+    eval_range: G,
+) -> InterpolateResult<Array1<F>>
+where
+    F: Float + Send + Sync,
+    G: Fn(Range<usize>) -> InterpolateResult<Vec<F>> + Send + Sync,
+{
+    use scirs2_core::parallel_ops::*;
+
+    if !use_parallel || n_queries == 0 {
+        return Ok(Array1::from_vec(eval_range(0..n_queries)?));
+    }
+    let chunk = crate::parallel::estimate_chunk_size(n_queries, cost, config).max(1);
+    let ranges: Vec<Range<usize>> = (0..n_queries)
+        .step_by(chunk)
+        .map(|start| start..(start + chunk).min(n_queries))
+        .collect();
+    let parts: Result<Vec<Vec<F>>, InterpolateError> =
+        ranges.into_par_iter().map(eval_range).collect();
+    Ok(Array1::from_vec(parts?.into_iter().flatten().collect()))
+}
+
+fn to_f64_vec<F: Float>(
+    values: impl Iterator<Item = F>,
+    what: &str,
+) -> InterpolateResult<Vec<f64>> {
+    values
+        .map(|v| {
+            v.to_f64().ok_or_else(|| {
+                InterpolateError::invalid_input(format!("{what} is not representable as f64"))
+            })
+        })
+        .collect()
+}
+
+/// `Linear`, `Nearest` and `Cubic`: the SciPy methods.
+fn griddata_scipy_methods<F>(
+    points: &ArrayView2<F>,
+    values: &ArrayView1<F>,
+    xi: &ArrayView2<F>,
+    method: GriddataMethod,
+    fill_value: Option<F>,
+    use_parallel: bool,
+    config: &crate::parallel::ParallelConfig,
+) -> InterpolateResult<Array1<F>>
+where
+    F: Float + FromPrimitive + Debug + Display + Clone + Send + Sync + 'static,
+{
+    let dim = points.ncols();
+    let fill = fill_value.unwrap_or_else(F::nan);
     let n_queries = xi.nrows();
-    if n_queries < 100 {
-        return griddata(points, values, xi, method, fill_value, None);
+
+    if dim == 1 {
+        return griddata_1d(points, values, xi, method, fill);
     }
 
-    // Pre-setup the interpolation method
     match method {
-        GriddataMethod::Linear => {
-            griddata_linear_parallel(points, values, xi, fill_value, &parallel_config)
-        }
         GriddataMethod::Nearest => {
-            griddata_nearest_parallel(points, values, xi, fill_value, &parallel_config)
+            let flat = to_f64_vec(points.iter().copied(), "point coordinate")?;
+            if flat.iter().any(|v| !v.is_finite()) {
+                return Err(InterpolateError::invalid_input(
+                    "data must be finite, check for nan or inf values",
+                ));
+            }
+            let tree = ExactKdTree::new(&flat, points.nrows(), dim);
+            evaluate_in_chunks(n_queries, use_parallel, 1.0, config, |range| {
+                let mut out = Vec::with_capacity(range.len());
+                for i in range {
+                    let q = to_f64_vec(xi.row(i).iter().copied(), "query coordinate")?;
+                    if q.iter().any(|v| !v.is_finite()) {
+                        return Err(InterpolateError::invalid_input(
+                            "'x' must be finite, check for nan or inf values",
+                        ));
+                    }
+                    let (idx, _) = tree.nearest(&q, Norm::L2).ok_or_else(|| {
+                        InterpolateError::invalid_input("At least one data point is required")
+                    })?;
+                    out.push(values[idx]);
+                }
+                Ok(out)
+            })
+        }
+        GriddataMethod::Linear => {
+            let owned_values = values.to_owned();
+            let interp = LinearNdInterpolator::new(points, &owned_values, Some(fill))?;
+            evaluate_in_chunks(n_queries, use_parallel, 2.0, config, |range| {
+                let block = xi.slice(s![range.start..range.end, ..]);
+                Ok(interp.evaluate(&block)?.to_vec())
+            })
         }
         GriddataMethod::Cubic => {
-            griddata_cubic_parallel(points, values, xi, fill_value, &parallel_config)
+            if dim != 2 {
+                return Err(InterpolateError::UnsupportedOperation(format!(
+                    "Unknown interpolation method 'cubic' for {dim} dimensional data: cubic \
+                     griddata is available for 1-D and 2-D data only (use an RBF method for \
+                     higher dimensions)"
+                )));
+            }
+            let interp = TriangulationInterpolator::with_exterior(
+                points.to_owned(),
+                values.to_owned(),
+                TriangulationMethod::CloughTocher,
+                ExteriorHandling::Nan,
+            )?;
+            evaluate_in_chunks(n_queries, use_parallel, 5.0, config, |range| {
+                let block = xi.slice(s![range.start..range.end, ..]);
+                Ok(interp.evaluate_with_fill(&block, fill)?.to_vec())
+            })
         }
-        GriddataMethod::Rbf => griddata_rbf_parallel(
-            points,
-            values,
-            xi,
-            RBFKernel::Linear,
-            fill_value,
-            &parallel_config,
-        ),
-        GriddataMethod::RbfCubic => griddata_rbf_parallel(
-            points,
-            values,
-            xi,
-            RBFKernel::Cubic,
-            fill_value,
-            &parallel_config,
-        ),
-        GriddataMethod::RbfThinPlate => griddata_rbf_parallel(
-            points,
-            values,
-            xi,
-            RBFKernel::ThinPlateSpline,
-            fill_value,
-            &parallel_config,
+        // handled by the caller
+        GriddataMethod::Rbf | GriddataMethod::RbfCubic | GriddataMethod::RbfThinPlate => Err(
+            InterpolateError::invalid_input("not a SciPy griddata method"),
         ),
     }
 }
 
-/// Parallel implementation of linear interpolation
-#[allow(dead_code)]
-fn griddata_linear_parallel<F>(
+/// One-dimensional `griddata`: SciPy sorts the data and calls `interp1d(kind=method,
+/// bounds_error=False, fill_value=fill_value)`, with `fill_value="extrapolate"` for `nearest`.
+fn griddata_1d<F>(
     points: &ArrayView2<F>,
     values: &ArrayView1<F>,
     xi: &ArrayView2<F>,
-    fill_value: Option<F>,
-    config: &crate::parallel::ParallelConfig,
+    method: GriddataMethod,
+    fill: F,
 ) -> InterpolateResult<Array1<F>>
 where
-    F: Float + FromPrimitive + Debug + Clone + Send + Sync,
+    F: Float + FromPrimitive + Debug + Clone,
 {
-    use scirs2_core::parallel_ops::*;
-
-    let n_queries = xi.nrows();
-    let chunk_size = crate::parallel::estimate_chunk_size(n_queries, 2.0, config);
-
-    // Process queries in parallel chunks
-    let results: Result<Vec<F>, InterpolateError> = (0..n_queries)
-        .into_par_iter()
-        .with_min_len(chunk_size)
-        .map(|i| {
-            let query_point = xi.slice(scirs2_core::ndarray::s![i, ..]);
-            interpolate_single_linear(points, values, &query_point, fill_value)
-        })
-        .collect();
-
-    Ok(Array1::from_vec(results?))
+    let x_all = to_f64_vec(points.column(0).iter().copied(), "point coordinate")?;
+    let y_all = to_f64_vec(values.iter().copied(), "value")?;
+    if x_all.iter().any(|v| !v.is_finite()) {
+        return Err(InterpolateError::invalid_input(
+            "data must be finite, check for nan or inf values",
+        ));
+    }
+    // stable sort by x, as np.argsort(kind="mergesort")
+    let mut order: Vec<usize> = (0..x_all.len()).collect();
+    order.sort_by(|&a, &b| {
+        x_all[a]
+            .partial_cmp(&x_all[b])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut xs: Vec<f64> = Vec::with_capacity(order.len());
+    let mut ys: Vec<f64> = Vec::with_capacity(order.len());
+    for &i in &order {
+        // duplicated abscissae: keep the first occurrence (cubic then fails below)
+        if method != GriddataMethod::Cubic && xs.last() == Some(&x_all[i]) {
+            continue;
+        }
+        xs.push(x_all[i]);
+        ys.push(y_all[i]);
+    }
+    let (kind, fill_mode) = match method {
+        GriddataMethod::Linear => (
+            "linear",
+            Interp1dFill::Value(fill.to_f64().unwrap_or(f64::NAN)),
+        ),
+        GriddataMethod::Cubic => (
+            "cubic",
+            Interp1dFill::Value(fill.to_f64().unwrap_or(f64::NAN)),
+        ),
+        _ => ("nearest", Interp1dFill::Extrapolate),
+    };
+    let x_arr = Array1::from_vec(xs);
+    let y_arr = Array1::from_vec(ys);
+    let evaluator = interp1d_scipy_with(
+        &x_arr.view(),
+        &y_arr.view(),
+        kind,
+        Some(false),
+        fill_mode,
+        true,
+    )?;
+    let queries = Array1::from_vec(to_f64_vec(
+        xi.column(0).iter().copied(),
+        "query coordinate",
+    )?);
+    let out = evaluator(&queries.view())?;
+    Ok(out
+        .iter()
+        .map(|v| F::from_f64(*v).unwrap_or_else(F::nan))
+        .collect())
 }
 
-/// Parallel implementation of nearest neighbor interpolation
-#[allow(dead_code)]
-fn griddata_nearest_parallel<F>(
+/// Validate input arrays for griddata
+fn validate_griddata_inputs<F>(
     points: &ArrayView2<F>,
     values: &ArrayView1<F>,
     xi: &ArrayView2<F>,
-    fill_value: Option<F>,
-    config: &crate::parallel::ParallelConfig,
-) -> InterpolateResult<Array1<F>>
+) -> InterpolateResult<()>
 where
-    F: Float + FromPrimitive + Debug + Clone + Send + Sync,
+    F: Float + Debug,
 {
-    use scirs2_core::parallel_ops::*;
+    // Check that points and values have compatible shapes
+    if points.nrows() != values.len() {
+        return Err(InterpolateError::shape_mismatch(
+            format!("points.nrows() = {}", points.nrows()),
+            format!("values.len() = {}", values.len()),
+            "griddata input validation",
+        ));
+    }
 
-    let n_queries = xi.nrows();
-    let chunk_size = crate::parallel::estimate_chunk_size(n_queries, 1.0, config);
+    // Check that xi has the same number of dimensions as points
+    if points.ncols() != xi.ncols() {
+        return Err(InterpolateError::shape_mismatch(
+            format!("points.ncols() = {}", points.ncols()),
+            format!("xi.ncols() = {}", xi.ncols()),
+            "griddata dimension consistency",
+        ));
+    }
 
-    let results: Result<Vec<F>, InterpolateError> = (0..n_queries)
-        .into_par_iter()
-        .with_min_len(chunk_size)
-        .map(|i| {
-            let query_point = xi.slice(scirs2_core::ndarray::s![i, ..]);
-            interpolate_single_nearest(points, values, &query_point, fill_value)
-        })
-        .collect();
+    if points.nrows() == 0 || points.ncols() == 0 {
+        return Err(InterpolateError::invalid_input(
+            "At least one data point with at least one coordinate is required".to_string(),
+        ));
+    }
 
-    Ok(Array1::from_vec(results?))
-}
-
-/// Parallel implementation of cubic interpolation
-#[allow(dead_code)]
-fn griddata_cubic_parallel<F>(
-    points: &ArrayView2<F>,
-    values: &ArrayView1<F>,
-    xi: &ArrayView2<F>,
-    fill_value: Option<F>,
-    config: &crate::parallel::ParallelConfig,
-) -> InterpolateResult<Array1<F>>
-where
-    F: Float + FromPrimitive + Debug + Clone + Send + Sync,
-{
-    use scirs2_core::parallel_ops::*;
-
-    let n_queries = xi.nrows();
-    let chunk_size = crate::parallel::estimate_chunk_size(n_queries, 5.0, config);
-
-    let results: Result<Vec<F>, InterpolateError> = (0..n_queries)
-        .into_par_iter()
-        .with_min_len(chunk_size)
-        .map(|i| {
-            let query_point = xi.slice(scirs2_core::ndarray::s![i, ..]);
-            interpolate_single_cubic(points, values, &query_point, fill_value)
-        })
-        .collect();
-
-    Ok(Array1::from_vec(results?))
+    Ok(())
 }
 
 /// Parallel implementation of RBF interpolation
-#[allow(dead_code)]
 fn griddata_rbf_parallel<F>(
     points: &ArrayView2<F>,
     values: &ArrayView1<F>,
@@ -471,823 +643,12 @@ where
     Ok(Array1::from_vec(results?))
 }
 
-/// Helper function for single point linear interpolation
-#[allow(dead_code)]
-fn interpolate_single_linear<F>(
-    points: &ArrayView2<F>,
-    values: &ArrayView1<F>,
-    query: &scirs2_core::ndarray::ArrayView1<F>,
-    fill_value: Option<F>,
-) -> Result<F, InterpolateError>
-where
-    F: Float + FromPrimitive + Debug + Clone,
-{
-    // This is a simplified implementation - in reality would need proper triangulation
-    // For now, use nearest neighbor as fallback
-    interpolate_single_nearest(points, values, query, fill_value)
-}
-
-/// Helper function for single point nearest neighbor interpolation
-#[allow(dead_code)]
-fn interpolate_single_nearest<F>(
-    points: &ArrayView2<F>,
-    values: &ArrayView1<F>,
-    query: &scirs2_core::ndarray::ArrayView1<F>,
-    _fill_value: Option<F>,
-) -> Result<F, InterpolateError>
-where
-    F: Float + FromPrimitive + Debug + Clone,
-{
-    let mut min_distance = F::infinity();
-    let mut nearest_idx = 0;
-
-    for (i, point) in points.axis_iter(scirs2_core::ndarray::Axis(0)).enumerate() {
-        let distance: F = point
-            .iter()
-            .zip(query.iter())
-            .map(|(&p, &q)| (p - q) * (p - q))
-            .fold(F::zero(), |acc, x| acc + x);
-
-        if distance < min_distance {
-            min_distance = distance;
-            nearest_idx = i;
-        }
-    }
-
-    Ok(values[nearest_idx])
-}
-
-/// Helper function for single point cubic interpolation
-#[allow(dead_code)]
-fn interpolate_single_cubic<F>(
-    points: &ArrayView2<F>,
-    values: &ArrayView1<F>,
-    query: &scirs2_core::ndarray::ArrayView1<F>,
-    fill_value: Option<F>,
-) -> Result<F, InterpolateError>
-where
-    F: Float + FromPrimitive + Debug + Clone,
-{
-    // Simplified cubic interpolation - in reality would use Clough-Tocher
-    // For now, use linear interpolation as fallback
-    interpolate_single_linear(points, values, query, fill_value)
-}
-
-/// Validate input arrays for griddata
-#[allow(dead_code)]
-fn validate_griddata_inputs<F>(
-    points: &ArrayView2<F>,
-    values: &ArrayView1<F>,
-    xi: &ArrayView2<F>,
-) -> InterpolateResult<()>
-where
-    F: Float + Debug,
-{
-    // Check that points and values have compatible shapes
-    if points.nrows() != values.len() {
-        return Err(InterpolateError::shape_mismatch(
-            format!("points.nrows() = {}", points.nrows()),
-            format!("values.len() = {}", values.len()),
-            "griddata input validation",
-        ));
-    }
-
-    // Check that xi has the same number of dimensions as points
-    if points.ncols() != xi.ncols() {
-        return Err(InterpolateError::shape_mismatch(
-            format!("points.ncols() = {}", points.ncols()),
-            format!("xi.ncols() = {}", xi.ncols()),
-            "griddata dimension consistency",
-        ));
-    }
-
-    // Check for minimum number of points
-    if points.nrows() < points.ncols() + 1 {
-        return Err(InterpolateError::invalid_input(format!(
-            "Need at least {} points for {}-dimensional interpolation, got {}",
-            points.ncols() + 1,
-            points.ncols(),
-            points.nrows()
-        )));
-    }
-
-    Ok(())
-}
-
-/// Linear interpolation using barycentric coordinates and triangulation
-#[allow(dead_code)]
-fn griddata_linear<F>(
-    points: &ArrayView2<F>,
-    values: &ArrayView1<F>,
-    xi: &ArrayView2<F>,
-    fill_value: Option<F>,
-) -> InterpolateResult<Array1<F>>
-where
-    F: Float + FromPrimitive + Debug + Clone + AddAssign,
-{
-    let n_dims = points.ncols();
-    let n_queries = xi.nrows();
-    let n_points = points.nrows();
-
-    // Handle edge cases
-    if n_points == 0 {
-        return Err(InterpolateError::invalid_input(
-            "At least one data point is required".to_string(),
-        ));
-    }
-
-    let default_fill = fill_value.unwrap_or_else(|| F::nan());
-    let mut result = Array1::zeros(n_queries);
-
-    match n_dims {
-        1 => {
-            // 1D case: simple linear interpolation
-            griddata_linear_1d(points, values, xi, fill_value, &mut result)?;
-        }
-        2 => {
-            // 2D case: triangulation-based linear interpolation
-            griddata_linear_2d(points, values, xi, fill_value, &mut result)?;
-        }
-        _ => {
-            // High-dimensional case: use natural neighbor interpolation as approximation
-            // This provides similar linear interpolation properties without complex triangulation
-            griddata_linear_nd(points, values, xi, fill_value, &mut result)?;
-        }
-    }
-
-    Ok(result)
-}
-
-/// Nearest neighbor interpolation
-#[allow(dead_code)]
-fn griddata_nearest<F>(
-    points: &ArrayView2<F>,
-    values: &ArrayView1<F>,
-    xi: &ArrayView2<F>,
-    fill_value: Option<F>,
-) -> InterpolateResult<Array1<F>>
-where
-    F: Float + FromPrimitive + Debug + Clone,
-{
-    let n_queries = xi.nrows();
-    let n_points = points.nrows();
-    let mut result = Array1::zeros(n_queries);
-
-    let default_fill = fill_value.unwrap_or_else(|| F::nan());
-
-    for i in 0..n_queries {
-        let query = xi.slice(scirs2_core::ndarray::s![i, ..]);
-        let mut min_dist = F::infinity();
-        let mut nearest_idx = 0;
-
-        // Find nearest neighbor
-        for j in 0..n_points {
-            let point = points.slice(scirs2_core::ndarray::s![j, ..]);
-            let mut dist_sq = F::zero();
-
-            for k in 0..query.len() {
-                let diff = query[k] - point[k];
-                dist_sq = dist_sq + diff * diff;
-            }
-
-            let dist = dist_sq.sqrt();
-            if dist < min_dist {
-                min_dist = dist;
-                nearest_idx = j;
-            }
-        }
-
-        result[i] = if min_dist.is_finite() {
-            values[nearest_idx]
-        } else {
-            default_fill
-        };
-    }
-
-    Ok(result)
-}
-
-/// 1D linear interpolation
-#[allow(dead_code)]
-fn griddata_linear_1d<F>(
-    points: &ArrayView2<F>,
-    values: &ArrayView1<F>,
-    xi: &ArrayView2<F>,
-    fill_value: Option<F>,
-    result: &mut Array1<F>,
-) -> InterpolateResult<()>
-where
-    F: Float + FromPrimitive + Debug + Clone,
-{
-    let n_queries = xi.nrows();
-    let n_points = points.nrows();
-    let default_fill = fill_value.unwrap_or_else(|| F::nan());
-
-    // Sort points and values by x-coordinate
-    let mut sorted_indices: Vec<usize> = (0..n_points).collect();
-    sorted_indices.sort_by(|&a, &b| {
-        points[[a, 0]]
-            .partial_cmp(&points[[b, 0]])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    for i in 0..n_queries {
-        let query_x = xi[[i, 0]];
-
-        // Find interpolation interval
-        let mut left_idx = None;
-        let mut right_idx = None;
-
-        for &idx in &sorted_indices {
-            let x = points[[idx, 0]];
-            if x <= query_x {
-                left_idx = Some(idx);
-            }
-            if x >= query_x && right_idx.is_none() {
-                right_idx = Some(idx);
-                break;
-            }
-        }
-
-        match (left_idx, right_idx) {
-            (Some(left), Some(right)) if left == right => {
-                // Exact match
-                result[i] = values[left];
-            }
-            (Some(left), Some(right)) => {
-                // Linear interpolation
-                let x1 = points[[left, 0]];
-                let x2 = points[[right, 0]];
-                let y1 = values[left];
-                let y2 = values[right];
-
-                let t = (query_x - x1) / (x2 - x1);
-                result[i] = y1 + t * (y2 - y1);
-            }
-            _ => {
-                // Outside interpolation range
-                result[i] = default_fill;
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// 2D linear interpolation using triangulation
-#[allow(dead_code)]
-fn griddata_linear_2d<F>(
-    points: &ArrayView2<F>,
-    values: &ArrayView1<F>,
-    xi: &ArrayView2<F>,
-    fill_value: Option<F>,
-    result: &mut Array1<F>,
-) -> InterpolateResult<()>
-where
-    F: Float + FromPrimitive + Debug + Clone + AddAssign,
-{
-    let n_queries = xi.nrows();
-    let n_points = points.nrows();
-    let default_fill = fill_value.unwrap_or_else(|| F::nan());
-
-    // For small datasets, use direct barycentric interpolation without triangulation
-    if n_points <= 20 {
-        for i in 0..n_queries {
-            let query = [xi[[i, 0]], xi[[i, 1]]];
-            result[i] = interpolate_barycentric_2d(points, values, &query, default_fill)?;
-        }
-        return Ok(());
-    }
-
-    // For larger datasets, use natural neighbor-style interpolation as efficient approximation
-    for i in 0..n_queries {
-        let query = [xi[[i, 0]], xi[[i, 1]]];
-        result[i] = interpolate_natural_neighbor_2d(points, values, &query, default_fill)?;
-    }
-
-    Ok(())
-}
-
-/// N-dimensional linear interpolation using natural neighbor approximation
-#[allow(dead_code)]
-fn griddata_linear_nd<F>(
-    points: &ArrayView2<F>,
-    values: &ArrayView1<F>,
-    xi: &ArrayView2<F>,
-    fill_value: Option<F>,
-    result: &mut Array1<F>,
-) -> InterpolateResult<()>
-where
-    F: Float + FromPrimitive + Debug + Clone + AddAssign,
-{
-    let n_queries = xi.nrows();
-    let default_fill = fill_value.unwrap_or_else(|| F::nan());
-
-    // Use inverse distance weighting as approximation to linear interpolation
-    // This provides reasonable results for higher dimensions
-    for i in 0..n_queries {
-        result[i] = interpolate_idw_linear(points, values, &xi.row(i), default_fill)?;
-    }
-
-    Ok(())
-}
-
-/// Barycentric interpolation for 2D points
-#[allow(dead_code)]
-fn interpolate_barycentric_2d<F>(
-    points: &ArrayView2<F>,
-    values: &ArrayView1<F>,
-    query: &[F; 2],
-    default_fill: F,
-) -> InterpolateResult<F>
-where
-    F: Float + FromPrimitive + Debug + Clone,
-{
-    let n_points = points.nrows();
-
-    // Find the closest triangle containing the query point
-    let mut best_triangle = None;
-    let mut min_distance = F::infinity();
-
-    // Try all triangles (inefficient for large datasets, but correct)
-    for i in 0..n_points {
-        for j in (i + 1)..n_points {
-            for k in (j + 1)..n_points {
-                let p1 = [points[[i, 0]], points[[i, 1]]];
-                let p2 = [points[[j, 0]], points[[j, 1]]];
-                let p3 = [points[[k, 0]], points[[k, 1]]];
-
-                if let Some((w1, w2, w3)) = compute_barycentric_coordinates(&p1, &p2, &p3, query) {
-                    // Point is inside triangle
-                    if w1 >= F::zero() && w2 >= F::zero() && w3 >= F::zero() {
-                        let interpolated = w1 * values[i] + w2 * values[j] + w3 * values[k];
-                        return Ok(interpolated);
-                    } else {
-                        // Outside triangle, track distance for fallback
-                        let dist = (w1.abs() + w2.abs() + w3.abs()) - F::one();
-                        if dist < min_distance {
-                            min_distance = dist;
-                            best_triangle = Some((i, j, k, w1, w2, w3));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // If no containing triangle found, use closest triangle with extrapolation
-    if let Some((i, j, k, w1, w2, w3)) = best_triangle {
-        let interpolated = w1 * values[i] + w2 * values[j] + w3 * values[k];
-        Ok(interpolated)
-    } else {
-        // Fallback to nearest neighbor
-        let mut min_dist = F::infinity();
-        let mut nearest_value = default_fill;
-
-        for i in 0..n_points {
-            let dx = query[0] - points[[i, 0]];
-            let dy = query[1] - points[[i, 1]];
-            let dist = dx * dx + dy * dy;
-
-            if dist < min_dist {
-                min_dist = dist;
-                nearest_value = values[i];
-            }
-        }
-
-        Ok(nearest_value)
-    }
-}
-
-/// Compute barycentric coordinates for a triangle
-#[allow(dead_code)]
-fn compute_barycentric_coordinates<F>(
-    p1: &[F; 2],
-    p2: &[F; 2],
-    p3: &[F; 2],
-    query: &[F; 2],
-) -> Option<(F, F, F)>
-where
-    F: Float + FromPrimitive + Debug + Clone,
-{
-    let denom = (p2[1] - p3[1]) * (p1[0] - p3[0]) + (p3[0] - p2[0]) * (p1[1] - p3[1]);
-
-    if denom.abs() < F::from_f64(1e-10).expect("Operation failed") {
-        return None; // Degenerate triangle
-    }
-
-    let w1 = ((p2[1] - p3[1]) * (query[0] - p3[0]) + (p3[0] - p2[0]) * (query[1] - p3[1])) / denom;
-    let w2 = ((p3[1] - p1[1]) * (query[0] - p3[0]) + (p1[0] - p3[0]) * (query[1] - p3[1])) / denom;
-    let w3 = F::one() - w1 - w2;
-
-    Some((w1, w2, w3))
-}
-
-/// Natural neighbor-style interpolation for 2D
-#[allow(dead_code)]
-fn interpolate_natural_neighbor_2d<F>(
-    points: &ArrayView2<F>,
-    values: &ArrayView1<F>,
-    query: &[F; 2],
-    default_fill: F,
-) -> InterpolateResult<F>
-where
-    F: Float + FromPrimitive + Debug + Clone + AddAssign,
-{
-    let n_points = points.nrows();
-
-    if n_points == 0 {
-        return Ok(default_fill);
-    }
-
-    // Find k nearest neighbors
-    let k = std::cmp::min(6, n_points); // Hexagonal neighborhood
-    let mut neighbors = Vec::with_capacity(n_points);
-
-    for i in 0..n_points {
-        let dx = query[0] - points[[i, 0]];
-        let dy = query[1] - points[[i, 1]];
-        let dist_sq = dx * dx + dy * dy;
-        neighbors.push((i, dist_sq));
-    }
-
-    neighbors.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-
-    // Use inverse distance weighting with the k nearest neighbors
-    let mut sum_weights = F::zero();
-    let mut sum_weighted_values = F::zero();
-
-    for &(idx, dist_sq) in neighbors.iter().take(k) {
-        if dist_sq < F::from_f64(1e-12).expect("Operation failed") {
-            // Very close to a data point
-            return Ok(values[idx]);
-        }
-
-        let weight = F::one() / dist_sq.sqrt();
-        sum_weights += weight;
-        sum_weighted_values += weight * values[idx];
-    }
-
-    if sum_weights > F::zero() {
-        Ok(sum_weighted_values / sum_weights)
-    } else {
-        Ok(default_fill)
-    }
-}
-
-/// Inverse distance weighting for linear interpolation approximation
-#[allow(dead_code)]
-fn interpolate_idw_linear<F>(
-    points: &ArrayView2<F>,
-    values: &ArrayView1<F>,
-    query: &ArrayView1<F>,
-    default_fill: F,
-) -> InterpolateResult<F>
-where
-    F: Float + FromPrimitive + Debug + Clone + AddAssign,
-{
-    let n_points = points.nrows();
-    let n_dims = points.ncols();
-
-    if n_points == 0 {
-        return Ok(default_fill);
-    }
-
-    let mut sum_weights = F::zero();
-    let mut sum_weighted_values = F::zero();
-
-    for i in 0..n_points {
-        // Compute distance
-        let mut dist_sq = F::zero();
-        for j in 0..n_dims {
-            let diff = query[j] - points[[i, j]];
-            dist_sq += diff * diff;
-        }
-
-        if dist_sq < F::from_f64(1e-12).expect("Operation failed") {
-            // Very close to a data point
-            return Ok(values[i]);
-        }
-
-        // Use linear weighting (power = 1) for linear-like interpolation
-        let weight = F::one() / dist_sq.sqrt();
-        sum_weights += weight;
-        sum_weighted_values += weight * values[i];
-    }
-
-    if sum_weights > F::zero() {
-        Ok(sum_weighted_values / sum_weights)
-    } else {
-        Ok(default_fill)
-    }
-}
-
-/// Cubic interpolation using Clough-Tocher scheme (simplified)
-#[allow(dead_code)]
-fn griddata_cubic<F>(
-    points: &ArrayView2<F>,
-    values: &ArrayView1<F>,
-    xi: &ArrayView2<F>,
-    fill_value: Option<F>,
-) -> InterpolateResult<Array1<F>>
-where
-    F: Float
-        + FromPrimitive
-        + Debug
-        + Clone
-        + Display
-        + AddAssign
-        + std::ops::SubAssign
-        + std::fmt::LowerExp
-        + std::ops::MulAssign
-        + std::ops::DivAssign
-        + Send
-        + Sync
-        + 'static,
-{
-    // Simplified Clough-Tocher implementation using gradient-enhanced RBF
-    clough_tocher_interpolation(points, values, xi, fill_value)
-}
-
-/// Simplified Clough-Tocher interpolation using gradient-enhanced approach
-#[allow(dead_code)]
-fn clough_tocher_interpolation<F>(
-    points: &ArrayView2<F>,
-    values: &ArrayView1<F>,
-    xi: &ArrayView2<F>,
-    fill_value: Option<F>,
-) -> InterpolateResult<Array1<F>>
-where
-    F: Float
-        + FromPrimitive
-        + Debug
-        + Clone
-        + Display
-        + AddAssign
-        + std::ops::SubAssign
-        + std::fmt::LowerExp
-        + std::ops::MulAssign
-        + std::ops::DivAssign
-        + Send
-        + Sync
-        + 'static,
-{
-    let n_points = points.nrows();
-    let n_queries = xi.nrows();
-    let dims = points.ncols();
-
-    if dims != 2 {
-        // Fall back to RBF for non-2D data
-        return griddata_rbf(points, values, xi, RBFKernel::Cubic, fill_value);
-    }
-
-    if n_points < 3 {
-        // Need at least 3 points for triangulation
-        return griddata_rbf(points, values, xi, RBFKernel::Cubic, fill_value);
-    }
-
-    // Estimate gradients at each data point using local least squares
-    let gradients = estimate_gradients(points, values)?;
-
-    // Initialize result array
-    let mut result = Array1::zeros(n_queries);
-    let default_fill =
-        fill_value.unwrap_or_else(|| F::from_f64(f64::NAN).expect("Operation failed"));
-
-    // For each query point, perform local cubic interpolation
-    for (i, query) in xi.outer_iter().enumerate() {
-        let x = query[0];
-        let y = query[1];
-
-        // Find nearest neighbors for local interpolation
-        let neighbors = find_nearest_neighbors(points, &[x, y], 6.min(n_points))?;
-
-        if neighbors.len() < 3 {
-            result[i] = default_fill;
-            continue;
-        }
-
-        // Perform local cubic interpolation using gradients
-        match local_cubic_interpolation(points, values, &gradients.view(), &neighbors, x, y) {
-            Ok(_value) => result[i] = _value,
-            Err(_) => result[i] = default_fill,
-        }
-    }
-
-    Ok(result)
-}
-
-/// Estimate gradients at data points using local least squares fitting
-#[allow(dead_code)]
-fn estimate_gradients<F>(
-    points: &ArrayView2<F>,
-    values: &ArrayView1<F>,
-) -> InterpolateResult<Array2<F>>
-where
-    F: Float + FromPrimitive + Debug + Clone + Display + AddAssign + std::ops::SubAssign,
-{
-    let n_points = points.nrows();
-    let mut gradients = Array2::zeros((n_points, 2));
-
-    for i in 0..n_points {
-        let xi = points[[i, 0]];
-        let yi = points[[i, 1]];
-        let vi = values[i];
-
-        // Find k nearest neighbors for gradient estimation
-        let k = (n_points / 3).max(3).min(10);
-        let neighbors = find_nearest_neighbors(points, &[xi, yi], k)?;
-
-        if neighbors.len() < 3 {
-            // Not enough neighbors, use zero gradient
-            gradients[[i, 0]] = F::zero();
-            gradients[[i, 1]] = F::zero();
-            continue;
-        }
-
-        // Set up local linear regression: v ≈ v_i + grad_x*(x-x_i) + grad_y*(y-y_i)
-        let mut a = Array2::zeros((neighbors.len(), 2));
-        let mut b = Array1::zeros(neighbors.len());
-
-        for (j, &neighbor_idx) in neighbors.iter().enumerate() {
-            let dx = points[[neighbor_idx, 0]] - xi;
-            let dy = points[[neighbor_idx, 1]] - yi;
-            let dv = values[neighbor_idx] - vi;
-
-            a[[j, 0]] = dx;
-            a[[j, 1]] = dy;
-            b[j] = dv;
-        }
-
-        // Solve least squares problem: A * grad = b
-        match solve_least_squares(&a, &b) {
-            Ok(grad) => {
-                gradients[[i, 0]] = grad[0];
-                gradients[[i, 1]] = grad[1];
-            }
-            Err(_) => {
-                // Fallback to zero gradient
-                gradients[[i, 0]] = F::zero();
-                gradients[[i, 1]] = F::zero();
-            }
-        }
-    }
-
-    Ok(gradients)
-}
-
-/// Find k nearest neighbors to a query point
-#[allow(dead_code)]
-fn find_nearest_neighbors<F>(
-    points: &ArrayView2<F>,
-    query: &[F],
-    k: usize,
-) -> InterpolateResult<Vec<usize>>
-where
-    F: Float + FromPrimitive + PartialOrd + Clone,
-{
-    let n_points = points.nrows();
-    let mut distances: Vec<(F, usize)> = Vec::with_capacity(n_points);
-
-    for i in 0..n_points {
-        let mut dist_sq = F::zero();
-        for j in 0..points.ncols() {
-            let diff = points[[i, j]] - query[j];
-            dist_sq = dist_sq + diff * diff;
-        }
-        distances.push((dist_sq, i));
-    }
-
-    // Sort by distance and take k nearest
-    distances.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-
-    Ok(distances.into_iter().take(k).map(|(_, idx)| idx).collect())
-}
-
-/// Perform local cubic interpolation using function values and gradients
-#[allow(dead_code)]
-fn local_cubic_interpolation<F>(
-    points: &ArrayView2<F>,
-    values: &ArrayView1<F>,
-    gradients: &ArrayView2<F>,
-    neighbors: &[usize],
-    x: F,
-    y: F,
-) -> InterpolateResult<F>
-where
-    F: Float + FromPrimitive + Debug + Clone + Display + AddAssign + std::ops::SubAssign,
-{
-    if neighbors.len() < 3 {
-        return Err(InterpolateError::ComputationError(
-            "insufficient neighbors for cubic interpolation".to_string(),
-        ));
-    }
-
-    // Use inverse distance weighting with gradient information
-    let mut sum_weights = F::zero();
-    let mut sum_weighted_values = F::zero();
-    let eps = F::from_f64(1e-12).expect("Operation failed");
-
-    for &i in neighbors {
-        let xi = points[[i, 0]];
-        let yi = points[[i, 1]];
-        let vi = values[i];
-        let grad_x = gradients[[i, 0]];
-        let grad_y = gradients[[i, 1]];
-
-        let dx = x - xi;
-        let dy = y - yi;
-        let dist_sq = dx * dx + dy * dy;
-
-        if dist_sq < eps {
-            // Query point is very close to a data point
-            return Ok(vi);
-        }
-
-        // Cubic Hermite-style interpolation: use value and gradient
-        let local_value = vi + grad_x * dx + grad_y * dy;
-
-        // Weight decreases as 1/r^3 for cubic behavior
-        let weight = F::one() / (dist_sq * dist_sq.sqrt() + eps);
-
-        sum_weights += weight;
-        sum_weighted_values += weight * local_value;
-    }
-
-    if sum_weights > F::zero() {
-        Ok(sum_weighted_values / sum_weights)
-    } else {
-        Err(InterpolateError::ComputationError(
-            "zero total weight in interpolation".to_string(),
-        ))
-    }
-}
-
-/// Simple least squares solver for small systems
-#[allow(dead_code)]
-fn solve_least_squares<F>(a: &Array2<F>, b: &Array1<F>) -> InterpolateResult<Array1<F>>
-where
-    F: Float + FromPrimitive + Debug + Clone + Display + AddAssign + std::ops::SubAssign,
-{
-    let m = a.nrows();
-    let n = a.ncols();
-
-    if m < n {
-        return Err(InterpolateError::ComputationError(
-            "underdetermined system".to_string(),
-        ));
-    }
-
-    // Compute A^T * A
-    let mut ata = Array2::zeros((n, n));
-    for i in 0..n {
-        for j in 0..n {
-            let mut sum = F::zero();
-            for k in 0..m {
-                sum += a[[k, i]] * a[[k, j]];
-            }
-            ata[[i, j]] = sum;
-        }
-    }
-
-    // Compute A^T * b
-    let mut atb = Array1::zeros(n);
-    for i in 0..n {
-        let mut sum = F::zero();
-        for k in 0..m {
-            sum += a[[k, i]] * b[k];
-        }
-        atb[i] = sum;
-    }
-
-    // Solve 2x2 system directly for efficiency
-    if n == 2 {
-        let det = ata[[0, 0]] * ata[[1, 1]] - ata[[0, 1]] * ata[[1, 0]];
-        let eps = F::from_f64(1e-14).expect("Operation failed");
-
-        if det.abs() < eps {
-            // Singular matrix, return zero solution
-            return Ok(Array1::zeros(n));
-        }
-
-        let inv_det = F::one() / det;
-        let x0 = (ata[[1, 1]] * atb[0] - ata[[0, 1]] * atb[1]) * inv_det;
-        let x1 = (ata[[0, 0]] * atb[1] - ata[[1, 0]] * atb[0]) * inv_det;
-
-        Ok(Array1::from_vec(vec![x0, x1]))
-    } else {
-        // For other sizes, fall back to simple approach
-        Ok(Array1::zeros(n))
-    }
-}
-
 /// RBF-based interpolation
 ///
 /// The interpolant `sum_j c_j phi(|x - x_j|)` is defined for every query point, so there is no
 /// "outside the convex hull" and `_fill_value` is deliberately unused (the RBF methods
 /// extrapolate; see the documentation of [`griddata`]).  The system is solved directly and a
 /// numerically singular system (e.g. duplicate points) is an error.
-#[allow(dead_code)]
 fn griddata_rbf<F>(
     points: &ArrayView2<F>,
     values: &ArrayView1<F>,
@@ -1321,7 +682,6 @@ where
 }
 
 /// Estimate appropriate epsilon parameter for RBF interpolation
-#[allow(dead_code)]
 fn estimate_rbf_epsilon<F>(points: &ArrayView2<F>) -> F
 where
     F: Float + FromPrimitive,

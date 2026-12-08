@@ -15,6 +15,7 @@ pub use monotonic::{
 pub use pchip::{pchip_interpolate, PchipExtrapolateMode, PchipInterpolator};
 
 use crate::error::{InterpolateError, InterpolateResult};
+use crate::numerical_stability_modules::extended_exponent::reject_nan;
 use scirs2_core::ndarray::{Array1, ArrayView1};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::Debug;
@@ -22,12 +23,16 @@ use std::fmt::Debug;
 /// Available interpolation methods
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum InterpolationMethod {
-    /// Nearest neighbor interpolation
+    /// Nearest neighbor interpolation (the left neighbour on a tie)
     Nearest,
     /// Linear interpolation
     #[default]
     Linear,
-    /// Cubic interpolation
+    /// Cubic interpolation: on `[x_i, x_{i+1}]` the uniform Catmull-Rom segment through the
+    /// ordinates `y_{i-1}, y_i, y_{i+1}, y_{i+2}` in the parameter `t = (x - x_i) / h_i`
+    /// (the first / last ordinate is repeated at the ends).  It interpolates the data; its
+    /// derivative is continuous only on uniformly spaced knots, because the spacing of the
+    /// outer knots does not enter.  For a C2 spline use `spline::CubicSpline`.
     Cubic,
     /// PCHIP interpolation (monotonic)
     Pchip,
@@ -49,6 +54,15 @@ pub enum ExtrapolateMode {
 ///
 /// Provides a way to interpolate values at arbitrary points within a range
 /// based on a set of known x and y values.
+///
+/// Every method evaluates in a form that cannot over- or underflow in an intermediate
+/// step (ordinates divided by a common power of two, extended-exponent arithmetic where
+/// that is not enough, see `numerical_stability_modules::extended_exponent`): for finite
+/// data the value is returned whenever it is representable and is
+/// [`InterpolateError::Overflow`] when it is not (possible for extrapolation and for the
+/// `Cubic` method, which can overshoot data next to the largest number); multiplying all
+/// abscissae and all ordinates by powers of two scales the values exactly, as long as
+/// inputs and results are normal numbers.
 #[derive(Debug, Clone)]
 pub struct Interp1d<F: Float> {
     /// X coordinates (must be sorted)
@@ -61,6 +75,9 @@ pub struct Interp1d<F: Float> {
     extrapolate: ExtrapolateMode,
     /// Cached PCHIP interpolator for polynomial extrapolation
     pchip_cache: Option<PchipInterpolator<F>>,
+    /// Every ordinate is zero or of ordinary size (between `2^-145` and `2^145` in magnitude
+    /// for `f64`): the linear and the cubic formula then need no scaling, see `basic_interp`.
+    ordinary: bool,
 }
 
 impl<F: Float + FromPrimitive + Debug + std::fmt::Display> Interp1d<F> {
@@ -171,6 +188,7 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display> Interp1d<F> {
             method,
             extrapolate,
             pchip_cache,
+            ordinary: basic_interp::ordinates_are_ordinary(y),
         })
     }
 
@@ -184,10 +202,12 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display> Interp1d<F> {
     ///
     /// The interpolated y value at `xnew`
     pub fn evaluate(&self, xnew: F) -> InterpolateResult<F> {
-        // Check if we're extrapolating
-        let is_extrapolating = xnew < self.x[0] || xnew > self.x[self.x.len() - 1];
+        // Check if we're extrapolating (a NaN fails both comparisons and is rejected)
+        let inside = xnew >= self.x[0] && xnew <= self.x[self.x.len() - 1];
+        let is_extrapolating = !inside;
 
         if is_extrapolating {
+            reject_nan(xnew, "query point")?;
             match self.extrapolate {
                 ExtrapolateMode::Error => {
                     return Err(InterpolateError::out_of_domain_with_suggestion(
@@ -219,9 +239,8 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display> Interp1d<F> {
                         let y0 = self.y[0];
                         let y1 = self.y[1];
 
-                        // Linear extrapolation formula: y = y0 + (x - x0) * (y1 - y0) / (x1 - x0)
-                        let slope = (y1 - y0) / (x1 - x0);
-                        return Ok(y0 + (xnew - x0) * slope);
+                        // Linear extrapolation of the first segment
+                        return basic_interp::lerp_segment(x0, x1, y0, y1, xnew, self.ordinary);
                     } else {
                         // Use the last segment for extrapolation above the range
                         let n = self.x.len();
@@ -230,9 +249,8 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display> Interp1d<F> {
                         let y0 = self.y[n - 2];
                         let y1 = self.y[n - 1];
 
-                        // Linear extrapolation formula: y = y1 + (x - x1) * (y1 - y0) / (x1 - x0)
-                        let slope = (y1 - y0) / (x1 - x0);
-                        return Ok(y1 + (xnew - x1) * slope);
+                        // Linear extrapolation of the last segment
+                        return basic_interp::lerp_segment(x0, x1, y0, y1, xnew, self.ordinary);
                     }
                 }
             }
@@ -249,10 +267,18 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display> Interp1d<F> {
         // Apply the selected interpolation method
         match self.method {
             InterpolationMethod::Nearest => {
-                nearest_interp(&self.x.view(), &self.y.view(), idx, xnew)
+                basic_interp::nearest_interp(&self.x.view(), &self.y.view(), idx, xnew)
             }
-            InterpolationMethod::Linear => linear_interp(&self.x.view(), &self.y.view(), idx, xnew),
-            InterpolationMethod::Cubic => cubic_interp(&self.x.view(), &self.y.view(), idx, xnew),
+            InterpolationMethod::Linear => basic_interp::linear_interp(
+                &self.x.view(),
+                &self.y.view(),
+                idx,
+                xnew,
+                self.ordinary,
+            ),
+            InterpolationMethod::Cubic => {
+                basic_interp::cubic_interp(&self.x.view(), &self.y.view(), idx, xnew, self.ordinary)
+            }
             InterpolationMethod::Pchip => {
                 // Use the pre-built cached interpolator
                 match self.pchip_cache {
@@ -315,141 +341,6 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display> Interp1d<F> {
         }
         Ok(result)
     }
-}
-
-/// Perform nearest neighbor interpolation
-///
-/// # Arguments
-///
-/// * `x` - The x coordinates
-/// * `y` - The y coordinates
-/// * `idx` - The index of the segment containing the target point
-/// * `xnew` - The x coordinate at which to interpolate
-///
-/// # Returns
-///
-/// The interpolated value
-#[allow(dead_code)]
-fn nearest_interp<F: Float>(
-    x: &ArrayView1<F>,
-    y: &ArrayView1<F>,
-    idx: usize,
-    xnew: F,
-) -> InterpolateResult<F> {
-    // Find which of the two points is closer
-    let dist_left = (xnew - x[idx]).abs();
-    let dist_right = (xnew - x[idx + 1]).abs();
-
-    if dist_left <= dist_right {
-        Ok(y[idx])
-    } else {
-        Ok(y[idx + 1])
-    }
-}
-
-/// Perform linear interpolation
-///
-/// # Arguments
-///
-/// * `x` - The x coordinates
-/// * `y` - The y coordinates
-/// * `idx` - The index of the segment containing the target point
-/// * `xnew` - The x coordinate at which to interpolate
-///
-/// # Returns
-///
-/// The interpolated value
-#[allow(dead_code)]
-fn linear_interp<F: Float>(
-    x: &ArrayView1<F>,
-    y: &ArrayView1<F>,
-    idx: usize,
-    xnew: F,
-) -> InterpolateResult<F> {
-    let x0 = x[idx];
-    let x1 = x[idx + 1];
-    let y0 = y[idx];
-    let y1 = y[idx + 1];
-
-    // Avoid division by zero
-    if x0 == x1 {
-        return Ok(y0); // or y1, they should be the same
-    }
-
-    // Linear interpolation formula: y = y0 + (x - x0) * (y1 - y0) / (x1 - x0)
-    Ok(y0 + (xnew - x0) * (y1 - y0) / (x1 - x0))
-}
-
-/// Perform cubic interpolation
-///
-/// # Arguments
-///
-/// * `x` - The x coordinates
-/// * `y` - The y coordinates
-/// * `idx` - The index of the segment containing the target point
-/// * `xnew` - The x coordinate at which to interpolate
-///
-/// # Returns
-///
-/// The interpolated value
-#[allow(dead_code)]
-fn cubic_interp<F: Float + FromPrimitive>(
-    x: &ArrayView1<F>,
-    y: &ArrayView1<F>,
-    idx: usize,
-    xnew: F,
-) -> InterpolateResult<F> {
-    // We need 4 points for cubic interpolation
-    // If we're near the edges, we need to adjust the indices
-    let (i0, i1, i2, i3) = if idx == 0 {
-        (0, 0, 1, 2)
-    } else if idx == x.len() - 2 {
-        (idx - 1, idx, idx + 1, idx + 1)
-    } else {
-        // Handles both idx == x.len() - 3 and idx > x.len() - 3 cases since they're identical
-        (idx - 1, idx, idx + 1, idx + 2)
-    };
-
-    let _x0 = x[i0];
-    let x1 = x[i1];
-    let x2 = x[i2];
-    let _x3 = x[i3];
-
-    let y0 = y[i0];
-    let y1 = y[i1];
-    let y2 = y[i2];
-    let y3 = y[i3];
-
-    // Normalized position within the interval [x1, x2]
-    let t = if x2 != x1 {
-        (xnew - x1) / (x2 - x1)
-    } else {
-        F::zero()
-    };
-
-    // Calculate cubic interpolation using Catmull-Rom spline
-    // p(t) = 0.5 * ((2*p1) +
-    //               (-p0 + p2) * t +
-    //               (2*p0 - 5*p1 + 4*p2 - p3) * t^2 +
-    //               (-p0 + 3*p1 - 3*p2 + p3) * t^3)
-
-    let two = F::from_f64(2.0).expect("Operation failed");
-    let three = F::from_f64(3.0).expect("Operation failed");
-    let four = F::from_f64(4.0).expect("Operation failed");
-    let five = F::from_f64(5.0).expect("Operation failed");
-    let half = F::from_f64(0.5).expect("Operation failed");
-
-    let t2 = t * t;
-    let t3 = t2 * t;
-
-    let c0 = two * y1;
-    let c1 = -y0 + y2;
-    let c2 = two * y0 - five * y1 + four * y2 - y3;
-    let c3 = -y0 + three * y1 - three * y2 + y3;
-
-    let result = half * (c0 + c1 * t + c2 * t2 + c3 * t3);
-
-    Ok(result)
 }
 
 #[cfg(test)]

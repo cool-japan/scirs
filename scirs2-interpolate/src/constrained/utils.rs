@@ -728,8 +728,7 @@ impl<T: Float + FromPrimitive + Debug + Display> ConstraintSatisfactionSummary<T
             .map(|info| info.satisfaction_rate)
             .fold(T::zero(), |acc, rate| acc + rate);
 
-        total_rate
-            / T::from_usize(self.constraint_violations.len()).unwrap_or_else(T::one)
+        total_rate / T::from_usize(self.constraint_violations.len()).unwrap_or_else(T::one)
     }
 }
 

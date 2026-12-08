@@ -16,6 +16,9 @@
 //! once (Cholesky, `O(n³)`); each prediction costs `O(n²)`.
 
 use crate::error::{InterpolateError, InterpolateResult};
+use crate::numerical_stability_modules::norm_estimate::{
+    one_norm_condition_scaled, smallest_pivot_index, ScaledNorm,
+};
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::{Debug, Display};
@@ -74,6 +77,9 @@ pub struct KrigingInterpolator<F: Float + FromPrimitive + Display> {
     ones_kinv_ones: F,
     /// Generalized-least-squares estimate of the constant mean
     mean: F,
+
+    /// Estimate of the 1-norm condition number of `K`
+    condition_number: F,
 }
 
 /// Lower-triangular Cholesky factor of a symmetric matrix, or `None` when a
@@ -181,6 +187,65 @@ pub(crate) fn correlation<F: Float + FromPrimitive>(
     }
 }
 
+/// Largest estimated 1-norm condition number at which a solve is accepted.
+///
+/// Beyond `1/ε` the rounding errors of the factorization are as large as the
+/// solution itself — no digit of it is determined — so such a system is
+/// reported as numerically singular (the LAPACK convention `rcond < ε`).
+/// Cholesky and LU pivots do not reveal this on their own: a matrix can keep
+/// pivots of ordinary size at a condition number of 1e18.
+pub(crate) fn condition_limit<F: Float>() -> F {
+    F::one() / F::epsilon()
+}
+
+/// The 1-norm condition number `|A|₁ |A⁻¹|₁` of the symmetric positive
+/// definite `a` with lower Cholesky factor `l`, by the crate's shared routine
+/// ([`one_norm_condition_scaled`]): `|A|₁` exactly; `|A⁻¹|₁` from every column of
+/// the inverse up to 128 points (the exact value), above that a lower bound —
+/// Hager's iteration from the uniform vector, from Higham's graded
+/// alternating vector, from the column the smallest diagonal entry of `L`
+/// points at and from an approximate dominant singular vector.  The product
+/// is formed for the matrix scaled by a power of two, so the variance scale
+/// of the model has no influence.
+///
+/// The extra starts matter for covariance matrices: two nearly coincident
+/// points make `K⁻¹ ≈ c (e_i − e_j)(e_i − e_j)ᵀ`, a direction the uniform
+/// vector is orthogonal to.
+pub(crate) fn spd_condition_estimate<F: Float + FromPrimitive>(a: &Array2<F>, l: &Array2<F>) -> F {
+    let n = l.nrows();
+    // in units of a power of two: the column sums of a covariance matrix whose variance is
+    // near the largest number of the type overflow
+    let one_norm = ScaledNorm::of_matrix(a.nrows(), a.ncols(), |i, j| a[[i, j]]);
+    let seed = smallest_pivot_index((0..n).map(|k| l[[k, k]]));
+    // K is symmetric: K⁻ᵀ = K⁻¹, one kind of solve serves both steps
+    let solve = |x: &[F]| Ok(cholesky_solve(l, &Array1::from(x.to_vec())).to_vec());
+    one_norm_condition_scaled(n, one_norm, solve, solve, seed.as_slice())
+        // the solves cannot fail; NaN is refused by `check_conditioning` like a singular system
+        .unwrap_or_else(|_| F::nan())
+}
+
+/// `Err` when `condition` exceeds [`condition_limit`] (or is NaN): the
+/// system called `what` is numerically singular; `advice` says what to change.
+pub(crate) fn check_conditioning<F: Float>(
+    condition: F,
+    what: &str,
+    advice: &str,
+) -> InterpolateResult<()> {
+    let limit = condition_limit::<F>();
+    if condition.is_nan() || condition > limit {
+        return Err(InterpolateError::NumericalInstability {
+            message: format!(
+                "{what} is numerically singular: its estimated condition number {:.3e} exceeds \
+                 1/ε = {:.3e}, so no digit of the solution is determined in this precision; \
+                 {advice}",
+                condition.to_f64().unwrap_or(f64::NAN),
+                limit.to_f64().unwrap_or(f64::NAN),
+            ),
+        });
+    }
+    Ok(())
+}
+
 impl<F: Float + FromPrimitive + Debug + std::fmt::Display> KrigingInterpolator<F> {
     /// Create a new Kriging interpolator
     ///
@@ -200,12 +265,21 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display> KrigingInterpolator<F
     ///
     /// # Errors
     ///
-    /// Besides invalid arguments, an error is returned when the covariance
-    /// matrix is not positive definite to working precision — coincident
-    /// points with `nugget = 0`, or points so close together relative to
-    /// `length_scale` that the matrix is numerically singular (the squared
-    /// exponential covariance reaches that soonest).  A larger `nugget` or a
-    /// smaller `length_scale` removes the problem.
+    /// Besides invalid arguments, [`InterpolateError::NumericalInstability`] is
+    /// returned when the covariance matrix is numerically singular: it is not
+    /// positive definite to working precision (coincident points with
+    /// `nugget = 0`), or its condition number
+    /// ([`condition_number`](Self::condition_number)) exceeds `1/ε` — points
+    /// close together relative to `length_scale`, which the squared exponential
+    /// covariance reaches soonest.  Beyond that limit no digit of the weights
+    /// is determined, and the predictor would be a wrong surface rather than
+    /// an inaccurate one.  A larger `nugget` or a smaller `length_scale`
+    /// removes the problem.  Up to 128 data points the condition number is
+    /// the exact one; above that it is a lower bound of the true one (on
+    /// symmetric positive definite matrices constructed against the search it
+    /// fell to between 0.21 and 0.07 of it), so a model of more than 128
+    /// points beyond the limit can still be accepted.  An accepted model
+    /// loses about `log10(condition_number)` of its 16 digits.
     ///
     /// # Examples
     ///
@@ -328,23 +402,35 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display> KrigingInterpolator<F
             }
         }
 
-        let cholesky = cholesky_lower(&cov_matrix).ok_or_else(|| {
-            InterpolateError::ComputationError(
-                "Kriging covariance matrix is not positive definite to working precision \
-                 (coincident or nearly coincident points): increase nugget or decrease length_scale"
+        let cholesky =
+            cholesky_lower(&cov_matrix).ok_or_else(|| InterpolateError::NumericalInstability {
+                message: "Kriging covariance matrix is not positive definite to working precision \
+                          (coincident or nearly coincident points): increase nugget or decrease \
+                          length_scale"
                     .to_string(),
-            )
-        })?;
+            })?;
+
+        // cond₁(K) = |K|₁ |K⁻¹|₁, the second factor estimated from the factorization.
+        // A positive definite factorization can still hide a matrix that is singular
+        // to working precision; the estimate decides.
+        let condition_number = spd_condition_estimate(&cov_matrix, &cholesky);
+        check_conditioning(
+            condition_number,
+            "Kriging covariance matrix",
+            "increase nugget or decrease length_scale (the squared exponential covariance \
+             reaches this soonest), or remove nearly coincident points",
+        )?;
 
         // w = K⁻¹ 1 and s = 1ᵀ w (positive, K being positive definite)
         let ones = Array1::from_elem(n_points, F::one());
         let kinv_ones = cholesky_solve(&cholesky, &ones);
         let ones_kinv_ones = sum_of(&kinv_ones);
         if !ones_kinv_ones.is_finite() || ones_kinv_ones <= F::zero() {
-            return Err(InterpolateError::ComputationError(
-                "Kriging system is numerically singular: increase nugget or decrease length_scale"
+            return Err(InterpolateError::NumericalInstability {
+                message: "Kriging system is numerically singular: increase nugget or decrease \
+                          length_scale"
                     .to_string(),
-            ));
+            });
         }
 
         // μ = 1ᵀ K⁻¹ y / s, evaluated around the arithmetic mean of the data
@@ -372,6 +458,7 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display> KrigingInterpolator<F
             kinv_ones,
             ones_kinv_ones,
             mean,
+            condition_number,
         })
     }
 
@@ -460,6 +547,26 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display> KrigingInterpolator<F
     /// (`1ᵀ K⁻¹ y / 1ᵀ K⁻¹ 1`), the value the prediction tends to far from the data
     pub fn mean(&self) -> F {
         self.mean
+    }
+
+    /// Estimate of the 1-norm condition number `|K|₁ |K⁻¹|₁` of the covariance
+    /// matrix `K = C(X, X) + nugget I` that the model solves with.
+    ///
+    /// `|K|₁` is exact; `|K⁻¹|₁` comes from the Cholesky factor at construction:
+    /// every column of `K⁻¹` for at most 128 points (the exact value, to the
+    /// rounding of the solves), and above that a lower bound found by Hager's
+    /// iteration from four starting vectors (see
+    /// [`norm_estimate`](crate::numerical_stability_modules::norm_estimate)).
+    /// `tests/kriging_reference.rs` compares it with a 50-digit computation on
+    /// 17 reference models and on 33 models with two nearly coincident points.
+    ///
+    /// The rounding error of a prediction is proportional to it: with
+    /// `nugget = 0` the predictor reproduces the data to about
+    /// `n · condition_number · ε` relative to their size, so a model that
+    /// was accepted with a condition number of 1e10 interpolates to six
+    /// digits, not to sixteen.
+    pub fn condition_number(&self) -> F {
+        self.condition_number
     }
 
     /// Get the sample points

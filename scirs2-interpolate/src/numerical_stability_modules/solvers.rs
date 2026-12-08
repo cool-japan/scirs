@@ -8,8 +8,9 @@
 //!   positive definiteness, edge cases) and then use a **direct factorization**: Cholesky when
 //!   the matrix is symmetric positive definite, otherwise LU with partial pivoting; both are
 //!   followed by iterative refinement when the condition number makes it worthwhile.
-//! * A matrix that is numerically singular (condition number at least `1 / eps`, or an LU
-//!   pivot at rounding level) is an **error** that says what to do; nothing is regularized
+//! * A matrix that is numerically singular (estimated 1-norm condition number above `1 / eps`,
+//!   the rule of [`super::dense::LuFactorization::factor_checked`] shared with the RBF
+//!   interpolators, or an LU pivot at rounding level) is an **error** that says what to do; nothing is regularized
 //!   silently.
 //! * [`solve_with_explicit_strategy`] runs one chosen strategy (LU, Cholesky, Householder QR,
 //!   conjugate gradients, restarted GMRES, Tikhonov-regularized LU).  The iterative solvers
@@ -57,8 +58,8 @@ fn check_system<F: Float>(matrix: &ArrayView2<F>, rhs: &ArrayView1<F>) -> Interp
 /// Solve linear system with comprehensive stability monitoring
 ///
 /// Returns the solution and the stability report.  An error is returned when the matrix is
-/// numerically singular (estimated condition number `>= 1 / eps`, or an LU pivot at rounding
-/// level); see the module documentation.
+/// numerically singular (estimated 1-norm condition number above `1 / eps`, or an LU pivot at
+/// rounding level; the same rule and estimator as the RBF interpolators); see the module documentation.
 pub fn solve_with_enhanced_monitoring<F>(
     matrix: &ArrayView2<F>,
     rhs: &ArrayView1<F>,
@@ -82,15 +83,10 @@ where
     let edge_case_report = detect_edge_cases(matrix)?;
     let eps = super::types::machine_epsilon::<F>();
 
-    if !(condition_report.condition_number * eps < F::one()) {
-        return Err(InterpolateError::NumericalInstability {
-            message: format!(
-                "the matrix is numerically singular: estimated condition number {:.3e} is not                  below 1/eps = {:.3e}, so no digit of the solution can be trusted. Remove                  duplicate or nearly coincident data points, rescale the problem, or solve a                  regularized problem explicitly (see apply_tikhonov_regularization)",
-                super::dense::f64_of(condition_report.condition_number),
-                super::dense::f64_of(F::one() / eps)
-            ),
-        });
-    }
+    // The condition rule of the crate (see `dense`): one LU factorization, the 1-norm condition
+    // number estimate `||A||_1 est(||A^-1||_1)` of it, refusal above 1/eps.  The singular-value
+    // number of the report below only steers the choice of the strategy.
+    let (lu, _condition) = LuFactorization::factor_checked(matrix)?;
 
     // Determine optimal solving strategy
     let recommended_strategy = determine_solve_strategy(&condition_report, &edge_case_report);
@@ -111,7 +107,7 @@ where
     };
 
     // Solve using the recommended strategy
-    let solution = solve_with_strategy(matrix, rhs, &enhanced_report)?;
+    let solution = solve_with_strategy(matrix, rhs, &enhanced_report, Some(&lu))?;
 
     Ok((solution, enhanced_report))
 }
@@ -180,7 +176,7 @@ where
         convergence_info,
         needs_iterative_refinement,
     };
-    let solution = solve_with_strategy(matrix, rhs, &report)?;
+    let solution = solve_with_strategy(matrix, rhs, &report, None)?;
     Ok((solution, report))
 }
 
@@ -189,6 +185,7 @@ fn solve_with_strategy<F>(
     matrix: &ArrayView2<F>,
     rhs: &ArrayView1<F>,
     report: &EnhancedStabilityReport<F>,
+    factorization: Option<&LuFactorization<F>>,
 ) -> InterpolateResult<Array1<F>>
 where
     F: Float
@@ -201,7 +198,7 @@ where
         + std::ops::DivAssign,
 {
     match report.recommended_strategy {
-        SolveStrategy::DirectLU => solve_direct_lu(matrix, rhs, report),
+        SolveStrategy::DirectLU => solve_direct_lu(matrix, rhs, report, factorization),
         SolveStrategy::DirectCholesky => solve_direct_cholesky(matrix, rhs, report),
         SolveStrategy::DirectQR => solve_direct_qr(matrix, rhs, report),
         SolveStrategy::IterativeCG => solve_iterative_cg(matrix, rhs, report),
@@ -215,11 +212,19 @@ fn solve_direct_lu<F>(
     matrix: &ArrayView2<F>,
     rhs: &ArrayView1<F>,
     report: &EnhancedStabilityReport<F>,
+    factorization: Option<&LuFactorization<F>>,
 ) -> InterpolateResult<Array1<F>>
 where
     F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign + Clone,
 {
-    let lu = LuFactorization::factor(matrix)?;
+    let owned;
+    let lu = match factorization {
+        Some(lu) => lu,
+        None => {
+            owned = LuFactorization::factor(matrix)?;
+            &owned
+        }
+    };
     if report.needs_iterative_refinement {
         lu.solve_refined(matrix, rhs, 5)
     } else {
@@ -313,6 +318,8 @@ where
 
         // Compute step size
         let pap = dot_product(&p.view(), &ap.view());
+        // the negation is deliberate: NaN must take the rejecting branch (a >= rewrite would accept it)
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
         if !(pap > F::zero()) {
             return Err(InterpolateError::NumericalInstability {
                 message: format!(
@@ -618,7 +625,7 @@ where
         super::regularization::apply_tikhonov_regularization(matrix, regularization_param)?;
 
     // Solve regularized system
-    solve_direct_lu(&regularized_matrix.view(), rhs, report)
+    solve_direct_lu(&regularized_matrix.view(), rhs, report, None)
 }
 
 /// Determine the solving strategy from the matrix properties
@@ -1074,7 +1081,7 @@ mod tests {
         let rhs = matrix_vector_multiply(&matrix.view(), &x_true.view()).expect("Operation failed");
 
         let report = gmres_test_report(50);
-        let solution = solve_with_strategy(&matrix.view(), &rhs.view(), &report)
+        let solution = solve_with_strategy(&matrix.view(), &rhs.view(), &report, None)
             .expect("dispatch to IterativeGMRES must succeed and converge");
 
         let verification =

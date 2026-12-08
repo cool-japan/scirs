@@ -537,6 +537,8 @@ where
     }
 
     /// Predict with confidence and prediction bands
+    // the public return type is kept verbatim (an alias would change the documented signature)
+    #[allow(clippy::type_complexity)]
     pub fn predict_with_bands(
         &self,
         x_new: &ArrayView1<F>,
@@ -1145,7 +1147,7 @@ where
                     j.min(n - 1)
                 } else if i >= n - half_window {
                     // Handle right boundary
-                    (n - self.window_length + j).max(0).min(n - 1)
+                    (n - self.window_length + j).min(n - 1)
                 } else {
                     // Normal case
                     i - half_window + j

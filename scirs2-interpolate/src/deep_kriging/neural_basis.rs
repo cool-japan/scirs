@@ -53,6 +53,9 @@ use super::types::{Activation, DeepKrigingConfig};
 /// Largest number of step halvings tried by the backtracking line search.
 const MAX_HALVINGS: usize = 30;
 
+/// Per-layer forward cache: (input, pre-activation, post-activation).
+type LayerCache = (Vec<f64>, Vec<f64>, Vec<f64>);
+
 // ---------------------------------------------------------------------------
 // Simple MLP (multi-layer perceptron) for basis function learning
 // ---------------------------------------------------------------------------
@@ -97,6 +100,8 @@ impl DenseLayer {
     /// Forward pass: returns (pre_activation, post_activation).
     fn forward(&self, input: &[f64]) -> (Vec<f64>, Vec<f64>) {
         let mut pre = vec![0.0; self.output_dim];
+        // indexes several arrays in step; an iterator would not be clearer
+        #[allow(clippy::needless_range_loop)]
         for i in 0..self.output_dim {
             let mut s = self.biases[i];
             for j in 0..self.input_dim {
@@ -177,7 +182,7 @@ impl Mlp {
 
     /// Forward pass through all layers.
     /// Returns (list of (input, pre_activation, post_activation) per layer, final output).
-    fn forward(&self, input: &[f64]) -> (Vec<(Vec<f64>, Vec<f64>, Vec<f64>)>, Vec<f64>) {
+    fn forward(&self, input: &[f64]) -> (Vec<LayerCache>, Vec<f64>) {
         let mut current = input.to_vec();
         let mut cache = Vec::new();
 

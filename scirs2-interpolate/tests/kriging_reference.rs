@@ -155,9 +155,22 @@ fn predictions_and_variances_match_the_dense_solve() {
                 "{name} query {i}: negative variance"
             );
         }
+        // The condition estimate is a lower bound of the exact 1-norm condition
+        // number, within the factor of three that the Hager-Higham estimator
+        // is known to keep (the slack above 1 is its own rounding error).
+        checks += 1;
+        let exact = num_plain(case, "condition_number_1");
+        let estimate = interpolator.condition_number();
+        let slack = 1.0 + 64.0 * exact * f64::EPSILON;
+        if estimate.is_nan() || estimate > exact * slack || estimate < exact / 3.0 {
+            failures.push(format!(
+                "{name}: condition estimate {estimate:e}, exact 1-norm condition number {exact:e}"
+            ));
+        }
         println!(
             "[{name}] cond {cond:.3e}: worst value error {worst_value:.2e}, worst variance error \
-             {worst_variance:.2e} (tolerance {tolerance:.2e})"
+             {worst_variance:.2e} (tolerance {tolerance:.2e}); condition estimate / exact = {:.6}",
+            estimate / exact
         );
     }
     for line in failures.iter().take(20) {
@@ -167,6 +180,68 @@ fn predictions_and_variances_match_the_dense_solve() {
         failures.is_empty(),
         "{} of {checks} kriging checks failed",
         failures.len()
+    );
+}
+
+/// The condition number a model reports must stay close to the exact one when two data
+/// points nearly coincide — the commonest way a kriging system becomes ill-conditioned, and
+/// the case in which an estimator that follows Hager's iteration from the uniform vector
+/// alone fails: the inverse is dominated by `c (e_i - e_j)(e_i - e_j)^T`, to which that
+/// vector is orthogonal (measured with the estimator this crate used before: 0.14 of the
+/// exact value for 15 points, 0.007 for 91).  The reference is the exact 1-norm condition
+/// number of the matrix of the exact covariances (mpmath, 50 digits); the matrix the library
+/// factorizes has rounded entries, which moves its condition number by a relative amount of
+/// the order `cond * eps` — the slack on both sides.
+#[test]
+fn condition_number_is_right_when_two_points_nearly_coincide() {
+    let doc = load();
+    let twins = doc
+        .get("twins")
+        .and_then(Value::as_array)
+        .expect("twins section");
+    assert!(twins.len() >= 33, "only {} twin cases", twins.len());
+
+    let mut failures = Vec::new();
+    let mut smallest_ratio = f64::INFINITY;
+    for case in twins {
+        let name = text(case, "name");
+        let points = matrix(case, "points");
+        let values = Array1::from(list(case, "values"));
+        let model = KrigingInterpolator::new(
+            &points.view(),
+            &values.view(),
+            covariance_of(text(case, "covariance")),
+            num(case, "sigma_sq"),
+            num(case, "length_scale"),
+            num(case, "nugget"),
+            num(case, "alpha"),
+        )
+        .unwrap_or_else(|e| panic!("{name}: construction failed: {e}"));
+        let exact = num_plain(case, "condition_number_1");
+        let estimate = model.condition_number();
+        let slack = 1.0 + 64.0 * exact * f64::EPSILON;
+        let ratio = estimate / exact;
+        smallest_ratio = smallest_ratio.min(ratio);
+        if estimate.is_nan() || estimate > exact * slack || estimate < exact / (3.0 * slack) {
+            failures.push(format!(
+                "{name}: condition estimate {estimate:e} is {ratio:.4} of the exact 1-norm \
+                 condition number {exact:e}"
+            ));
+        }
+    }
+    println!(
+        "{} covariance matrices with a nearly coincident pair: smallest condition estimate / \
+         exact = {smallest_ratio:.6}",
+        twins.len()
+    );
+    for line in failures.iter().take(20) {
+        println!("    {line}");
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {} condition estimates are off",
+        failures.len(),
+        twins.len()
     );
 }
 
@@ -240,7 +315,13 @@ fn coincident_points_need_a_nugget() {
         0.0,
         1.0,
     );
-    assert!(singular.is_err());
+    assert!(
+        matches!(
+            singular,
+            Err(scirs2_interpolate::InterpolateError::NumericalInstability { .. })
+        ),
+        "a singular system is reported as numerical instability"
+    );
     let noisy = KrigingInterpolator::new(
         &points.view(),
         &values.view(),
@@ -256,4 +337,116 @@ fn coincident_points_need_a_nugget() {
     // The predictor smooths: between the two conflicting data, not at either.
     assert!(at_double_point.value[0] > 1.0 && at_double_point.value[0] < 1.4);
     assert!(at_double_point.variance[0] > 0.0);
+}
+
+/// Values of a smooth two-bump function on the 7 x 7 lattice
+/// `(0.05 + 0.15 i, 0.05 + 0.15 j)`, rounded to three decimals (input data of
+/// the review's reproducer; `x` runs fastest).
+const LATTICE_VALUES: [f64; 49] = [
+    0.03, 0.098, 0.115, 0.05, 0.008, 0.0, 0.0, 0.136, 0.437, 0.516, 0.224, 0.036, 0.002, 0.0,
+    0.224, 0.721, 0.852, 0.374, 0.075, 0.018, 0.003, 0.136, 0.437, 0.519, 0.272, 0.238, 0.194,
+    0.041, 0.03, 0.098, 0.122, 0.185, 0.585, 0.549, 0.116, 0.002, 0.008, 0.014, 0.09, 0.369, 0.35,
+    0.074, 0.0, 0.0, 0.001, 0.012, 0.052, 0.05, 0.011,
+];
+
+fn lattice_points() -> Array2<f64> {
+    Array2::from_shape_fn((49, 2), |(k, d)| {
+        let index = if d == 0 { k % 7 } else { k / 7 };
+        0.05 + 0.15 * index as f64
+    })
+}
+
+/// A Cholesky factorization can succeed on a matrix that is singular to
+/// working precision: with the squared exponential covariance at
+/// `length_scale = 1.1` this lattice has a condition number of about 3e17,
+/// and the model used to be accepted with a surface that was off by several
+/// times the size of the data.  Such a system is refused; every accepted model
+/// reports a condition number below `1/ε`; a nugget makes the same data a
+/// valid, well-conditioned model.
+#[test]
+fn numerically_singular_systems_are_refused() {
+    let points = lattice_points();
+    let values = Array1::from(LATTICE_VALUES.to_vec());
+    let build = |length_scale: f64, nugget: f64| {
+        KrigingInterpolator::new(
+            &points.view(),
+            &values.view(),
+            CovarianceFunction::SquaredExponential,
+            0.3,
+            length_scale,
+            nugget,
+            1.0,
+        )
+    };
+
+    match build(1.1, 0.0) {
+        Err(scirs2_interpolate::InterpolateError::NumericalInstability { message }) => {
+            println!("refused: {message}");
+        }
+        Err(other) => panic!("wrong error kind: {other}"),
+        Ok(model) => panic!(
+            "accepted with condition number {:e}",
+            model.condition_number()
+        ),
+    }
+
+    // Along a ladder of length scales every accepted model is below the limit,
+    // the condition number grows with the length scale, and the ladder crosses
+    // from accepted to refused.
+    let limit = 1.0 / f64::EPSILON;
+    let mut accepted = 0;
+    let mut refused = 0;
+    let mut previous = 0.0_f64;
+    for step in 0..40 {
+        let length_scale = 0.05 * 1.12_f64.powi(step);
+        match build(length_scale, 0.0) {
+            Ok(model) => {
+                let condition = model.condition_number();
+                assert!(
+                    condition <= limit,
+                    "length scale {length_scale}: accepted with condition number {condition:e}"
+                );
+                assert!(
+                    refused == 0,
+                    "accepted again at {length_scale} after a refusal"
+                );
+                assert!(
+                    condition >= 0.3 * previous,
+                    "condition estimate fell from {previous:e} to {condition:e}"
+                );
+                previous = condition;
+                accepted += 1;
+            }
+            Err(scirs2_interpolate::InterpolateError::NumericalInstability { .. }) => refused += 1,
+            Err(other) => panic!("length scale {length_scale}: wrong error kind: {other}"),
+        }
+    }
+    assert!(
+        accepted >= 10 && refused >= 5,
+        "{accepted} accepted, {refused} refused"
+    );
+    assert!(
+        previous > 1e10,
+        "the ladder never became ill-conditioned: {previous:e}"
+    );
+
+    let regularized = build(1.1, 1e-6).expect("a nugget regularizes the system");
+    assert!(regularized.condition_number() < 1e9);
+    let prediction = regularized
+        .predict(&points.view())
+        .expect("prediction at the samples");
+    // With a nugget the predictor smooths.  Its residual at the samples is
+    // nugget · K⁻¹ (y − μ 1), and every eigenvalue of K is at least the nugget,
+    // so the residual is never longer than the deviation of the data from the
+    // estimated mean.
+    let mean = regularized.mean();
+    let residual: f64 = (0..49)
+        .map(|i| (prediction.value[i] - values[i]).powi(2))
+        .sum();
+    let deviation: f64 = values.iter().map(|v| (v - mean).powi(2)).sum();
+    assert!(prediction.value.iter().all(|v| v.is_finite()));
+    assert!(
+        residual <= deviation * (1.0 + 1e-9),
+        "residual {residual:e} exceeds the deviation from the mean {deviation:e}"
+    );
 }

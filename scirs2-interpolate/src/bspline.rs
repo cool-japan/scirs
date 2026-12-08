@@ -25,11 +25,12 @@ use crate::bspline_modules;
 
 // Re-export the public API
 pub use crate::bspline_modules::{
-    condition_number, generate_knots, lu_decomposition, make_auto_bspline, make_interp_bspline,
-    make_lsq_bspline, make_periodic_bspline, make_smoothing_bspline, matrix_multiply,
-    matrix_vector_multiply, solve_least_squares, solve_linear_system, solve_multiple_rhs,
-    solve_with_lu, transpose_matrix, BSpline, BSplineWorkspace, BSplineWorkspaceBuilder,
-    EvaluationStats, ExtrapolateMode, WorkspaceConfig, WorkspaceMemoryStats, WorkspaceProvider,
+    condition_number, gcv_smoothing_lambda, generate_knots, lu_decomposition, make_auto_bspline,
+    make_interp_bspline, make_lsq_bspline, make_periodic_bspline, make_smoothing_bspline,
+    make_smoothing_spline, matrix_multiply, matrix_vector_multiply, solve_least_squares,
+    solve_linear_system, solve_multiple_rhs, solve_with_lu, transpose_matrix, BSpline,
+    BSplineWorkspace, BSplineWorkspaceBuilder, EvaluationStats, ExtrapolateMode, WorkspaceConfig,
+    WorkspaceMemoryStats, WorkspaceProvider,
 };
 
 // Convenience re-exports for common patterns
@@ -153,11 +154,17 @@ where
     }
 
     fn find_roots(&self, bounds: &[(T, T)], tolerance: T) -> crate::InterpolateResult<Vec<T>> {
+        use crate::numerical_stability_modules::extended_exponent::{
+            reject_nan, require_tolerance,
+        };
         use crate::utils::find_multiple_roots;
 
         let mut all_roots = Vec::new();
+        require_tolerance(tolerance)?;
 
         for &(a, b) in bounds {
+            reject_nan(a, "bound of a search interval")?;
+            reject_nan(b, "bound of a search interval")?;
             if a >= b {
                 continue;
             }
@@ -181,11 +188,17 @@ where
         bounds: &[(T, T)],
         tolerance: T,
     ) -> crate::InterpolateResult<Vec<(T, T, crate::traits::ExtremaType)>> {
+        use crate::numerical_stability_modules::extended_exponent::{
+            reject_nan, require_tolerance,
+        };
         use crate::utils::find_multiple_roots;
 
         let mut extrema = Vec::new();
+        require_tolerance(tolerance)?;
 
         for &(a, b) in bounds {
+            reject_nan(a, "bound of a search interval")?;
+            reject_nan(b, "bound of a search interval")?;
             if a >= b {
                 continue;
             }

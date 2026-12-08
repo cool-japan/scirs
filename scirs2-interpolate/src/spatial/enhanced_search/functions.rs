@@ -55,7 +55,8 @@ where
 ///
 /// * `points` - Training data points with shape (n_points, n_dims)
 /// * `approximation_factor` - Approximation factor (1.0 = exact, >1.0 = approximate)
-/// * `num_threads` - Number of threads for parallel processing (None = auto)
+/// * `num_threads` - IGNORED (stored in `SearchConfig::num_threads`, which is not honoured: the
+///   global thread pool is always used)
 ///
 /// # Returns
 ///

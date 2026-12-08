@@ -5,10 +5,15 @@
 //! # The linear system
 //!
 //! For data `(x_i, y_i)`, `i = 1..n`, the interpolant is `f(x) = sum_j c_j phi(||x - x_j||)`
-//! and the weights solve the dense `n x n` system `(K + mu I) c = y` with
+//! and the weights solve the dense `n x n` system `(K + s mu I) c = y` with
 //! `K_ij = phi(||x_i - x_j||)`.  `mu` is zero unless the caller asks for a regularized
-//! (smoothing) interpolant with [`RBFInterpolator::new_with_regularization`]; no
-//! regularization is ever added silently.  The system is solved directly by LU
+//! interpolant with [`RBFInterpolator::new_with_regularization`]; no regularization is ever
+//! added silently.  `s = -1` for the kernels whose NEGATIVE is conditionally positive definite
+//! (linear, multiquadric, quintic: SciPy defines them as `-r`, `-sqrt(r^2 + 1)`, `-r^5`) and
+//! `s = +1` for the others (Gaussian, inverse multiquadric, thin plate spline `r^2 ln r`, cubic
+//! `r^3`; see [`RBFKernel::smoothing_sign`]), so that `mu > 0` always moves the eigenvalues of
+//! the signed matrix `s K` that are positive away from zero and never makes a well-posed
+//! system worse.  The system is solved directly by LU
 //! factorization with partial pivoting (the kernels with `phi(0) = 0` give a zero diagonal
 //! and an indefinite matrix, so Cholesky is not applicable) followed by iterative
 //! refinement.  A numerically singular matrix (a pivot at rounding level relative to the
@@ -21,7 +26,8 @@
 //! [`PolyharmonicSpline`](crate::polyharmonic::PolyharmonicSpline) for that.
 
 use crate::error::{InterpolateError, InterpolateResult};
-use crate::numerical_stability::{assess_matrix_condition, ConditionReport};
+use crate::numerical_stability::ConditionReport;
+use crate::numerical_stability_modules::condition::assess_matrix_condition_from_lu;
 use crate::numerical_stability_modules::dense::LuFactorization;
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use scirs2_core::numeric::{Float, FromPrimitive};
@@ -47,13 +53,33 @@ pub enum RBFKernel {
     Quintic,
 }
 
+impl RBFKernel {
+    /// The sign `s` (`-1.0` or `+1.0`) with which a regularization / smoothing term enters the
+    /// diagonal, `K + s mu I`.
+    ///
+    /// It is `-1` for the kernels whose negative is conditionally positive definite: the
+    /// linear kernel `r`, the multiquadric `sqrt(r² + ε²)` and the quintic `r⁵` (in general
+    /// `(-1)^ceil(k/2) r^k` is the conditionally positive definite power for odd `k`), and `+1`
+    /// for the Gaussian, the inverse multiquadric (positive definite), the thin plate spline
+    /// `r² ln r` and the cubic `r³` (conditionally positive definite as written).
+    pub fn smoothing_sign(self) -> f64 {
+        match self {
+            RBFKernel::Multiquadric | RBFKernel::Linear | RBFKernel::Quintic => -1.0,
+            RBFKernel::Gaussian
+            | RBFKernel::InverseMultiquadric
+            | RBFKernel::ThinPlateSpline
+            | RBFKernel::Cubic => 1.0,
+        }
+    }
+}
+
 /// RBF interpolator for scattered data
 ///
 /// This interpolator uses radial basis functions to interpolate values at
 /// arbitrary points based on a set of known sample points.
 ///
 /// The interpolation matrix is assessed during construction (see
-/// [`condition_report`](Self::condition_report)); the system `(K + mu I) c = y` is solved by
+/// [`condition_report`](Self::condition_report)); the system `(K + s mu I) c = y` is solved by
 /// pivoted LU (see the module documentation) and a numerically singular matrix is an error.
 #[derive(Debug, Clone)]
 pub struct RBFInterpolator<
@@ -129,6 +155,21 @@ impl<
     /// let result = interp.interpolate(&test_point.view()).expect("Operation failed");
     /// println!("Interpolated value at (0.25, 0.25): {}", result[0]);
     /// ```
+    ///
+    /// # Conditioning
+    ///
+    /// A system whose estimated 1-norm condition number exceeds `1/ε` (`ε` the machine epsilon of
+    /// the scalar type, `rcond < ε`) is refused with
+    /// [`InterpolateError::NumericalInstability`](crate::error::InterpolateError): no digit of the
+    /// solution is determined in that precision.  Use a smaller shape parameter, an explicit
+    /// smoothing / nugget / regularization term, or remove nearly coincident points.  The
+    /// condition number ([`LuFactorization::factor_checked`](crate::numerical_stability_modules::dense::LuFactorization::factor_checked),
+    /// from the LU factors) is the 1-norm condition number itself for systems of at most 128
+    /// unknowns and a lower bound of it above (see
+    /// [`norm_estimate`](crate::numerical_stability_modules::norm_estimate), which states how
+    /// far below the lower bound has been seen to fall); no safety factor is applied, so a
+    /// system of more than 128 unknowns beyond `1/ε` can still be accepted; for an accepted fit the error of the surface at `x` is of the order
+    /// `Λ(x) κ ε max|y|` (`Λ(x) = ‖A⁻¹ k(x)‖₁`).
     pub fn new(
         points: &ArrayView2<F>,
         values: &ArrayView1<F>,
@@ -138,13 +179,35 @@ impl<
         Self::new_impl(points, values, kernel, epsilon, false, F::zero())
     }
 
-    /// Create a regularized (smoothing) RBF interpolator
+    /// Create a regularized RBF interpolator (a ridge, not a smoothing spline)
     ///
-    /// Solves `(K + mu I) c = y` with the explicit diagonal regularization
-    /// `regularization = mu >= 0`; `mu = 0` is plain interpolation (same as
-    /// [`new`](Self::new)).  With `mu > 0` the interpolant does not pass through the data
-    /// exactly.  This is the only way to obtain a regularized system: the plain constructors
-    /// never add a ridge, and a numerically singular matrix is reported as an error.
+    /// Solves `(K + s mu I) c = y` with the explicit diagonal regularization
+    /// `regularization = mu >= 0` and the sign `s = `[`kernel.smoothing_sign()`](RBFKernel::smoothing_sign);
+    /// `mu = 0` is plain interpolation (same as [`new`](Self::new)).  With `mu > 0` the
+    /// interpolant does not pass through the data exactly.  This is the only way to obtain a
+    /// regularized system: the plain constructors never add a ridge, and a numerically
+    /// singular matrix is reported as an error.
+    ///
+    /// # What the parameter does, per kernel
+    ///
+    /// There is no polynomial term, so this is a (Tikhonov) ridge on the kernel matrix, **not**
+    /// a smoothing spline (which needs the polynomial term: use
+    /// [`ThinPlateSpline`](crate::advanced::thinplate::ThinPlateSpline),
+    /// [`PolyharmonicSpline`](crate::polyharmonic::PolyharmonicSpline) or the enhanced
+    /// interpolator with its polynomial trend for that).
+    ///
+    /// | kernel | `s` | matrix `s K` | effect of `mu > 0` |
+    /// |---|---|---|---|
+    /// | Gaussian, inverse multiquadric | `+1` | positive definite | the usual ridge: eigenvalues `lambda_k -> lambda_k + mu`, weights shrink, the condition number falls |
+    /// | thin plate spline `r² ln r`, cubic `r³` | `+1` | conditionally positive definite of order 2: indefinite without polynomial, at most 3 (2-D) non-positive eigenvalues | the positive eigenvalues move away from zero; the non-positive ones move toward zero |
+    /// | linear `r`, multiquadric, quintic `r⁵` | `-1` | the negative is conditionally positive definite (order 1, 1, 3): indefinite without polynomial, at most 1, 1, 6 (2-D) non-positive eigenvalues of `s K` | same as above |
+    ///
+    /// The system is `s (sK + mu I) c = y`, so it is singular exactly where `mu` equals the
+    /// magnitude of a non-positive eigenvalue of `s K` (of the order of `n` times the mean kernel
+    /// value for the first one); there the pivot test reports an error and just below it the
+    /// system is ill-conditioned.  Below that, `mu` increases the data misfit and lowers the
+    /// condition number; for `mu -> infinity` the weights tend to `y / (s mu)` and the
+    /// interpolant to zero.  `condition_report` describes the matrix `K + s mu I`.
     ///
     /// # Examples
     ///
@@ -161,6 +224,21 @@ impl<
     /// // smoothed: close to, but not exactly at, the data
     /// assert!((fitted[3] - 2.0_f64).abs() > 1e-6);
     /// ```
+    ///
+    /// # Conditioning
+    ///
+    /// A system whose estimated 1-norm condition number exceeds `1/ε` (`ε` the machine epsilon of
+    /// the scalar type, `rcond < ε`) is refused with
+    /// [`InterpolateError::NumericalInstability`](crate::error::InterpolateError): no digit of the
+    /// solution is determined in that precision.  Use a smaller shape parameter, an explicit
+    /// smoothing / nugget / regularization term, or remove nearly coincident points.  The
+    /// condition number ([`LuFactorization::factor_checked`](crate::numerical_stability_modules::dense::LuFactorization::factor_checked),
+    /// from the LU factors) is the 1-norm condition number itself for systems of at most 128
+    /// unknowns and a lower bound of it above (see
+    /// [`norm_estimate`](crate::numerical_stability_modules::norm_estimate), which states how
+    /// far below the lower bound has been seen to fall); no safety factor is applied, so a
+    /// system of more than 128 unknowns beyond `1/ε` can still be accepted; for an accepted fit the error of the surface at `x` is of the order
+    /// `Λ(x) κ ε max|y|` (`Λ(x) = ‖A⁻¹ k(x)‖₁`).
     pub fn new_with_regularization(
         points: &ArrayView2<F>,
         values: &ArrayView1<F>,
@@ -296,11 +374,10 @@ impl<
             .max(F::min_positive_value());
         let duplicate_tolerance =
             F::from_f64(1e-14).unwrap_or_else(|| F::epsilon()) * coordinate_scale;
+        let rows: Vec<ArrayView1<F>> = points.outer_iter().collect();
         for i in 0..n_points {
             for j in (i + 1)..n_points {
-                let point_i = points.slice(scirs2_core::ndarray::s![i, ..]);
-                let point_j = points.slice(scirs2_core::ndarray::s![j, ..]);
-                let dist = Self::distance(&point_i, &point_j);
+                let dist = Self::distance(&rows[i], &rows[j]);
                 if dist <= duplicate_tolerance {
                     return Err(InterpolateError::invalid_input(format!(
                         "Duplicate points detected at indices {} and {} (distance: {:?}). \
@@ -329,14 +406,16 @@ impl<
     ) -> Array2<F> {
         // Build the interpolation matrix A where A[i,j] = kernel(||x_i - x_j||)
         let mut a_matrix = Array2::<F>::zeros((n_points, n_points));
+        let rows: Vec<ArrayView1<F>> = points.outer_iter().collect();
 
+        // The matrix is symmetric (the distance is the same in both orders, bit for bit):
+        // evaluate the upper triangle and mirror it.
         for i in 0..n_points {
-            for j in 0..n_points {
-                let point_i = points.slice(scirs2_core::ndarray::s![i, ..]);
-                let point_j = points.slice(scirs2_core::ndarray::s![j, ..]);
-
-                let r = Self::distance(&point_i, &point_j);
-                a_matrix[[i, j]] = Self::rbf_kernel(r, epsilon, kernel);
+            for j in i..n_points {
+                let r = Self::distance(&rows[i], &rows[j]);
+                let value = Self::rbf_kernel(r, epsilon, kernel);
+                a_matrix[[i, j]] = value;
+                a_matrix[[j, i]] = value;
             }
         }
 
@@ -385,18 +464,26 @@ impl<
         let n_points = points.shape()[0];
 
         if regularization > F::zero() {
+            let signed = if kernel.smoothing_sign() < 0.0 {
+                F::zero() - regularization
+            } else {
+                regularization
+            };
             for i in 0..n_points {
-                a_matrix[[i, i]] += regularization;
+                a_matrix[[i, i]] += signed;
             }
         }
 
         // Direct solve of the (indefinite, in general) symmetric system: pivoted LU followed by
-        // iterative refinement.  A numerically singular matrix is an error.
-        let lu = LuFactorization::factor(&a_matrix.view())?;
+        // iterative refinement.  A numerically singular matrix (a pivot at rounding level, or an
+        // estimated 1-norm condition number above 1/eps) is an error.
+        let (lu, _condition) = LuFactorization::factor_checked(&a_matrix.view())?;
         let coefficients = lu.solve_refined(&a_matrix.view(), values, 3)?;
 
-        // A true statement about the matrix that was solved
-        let condition_report = assess_matrix_condition(&a_matrix.view()).ok();
+        // A true statement about the matrix that was solved, from the factorization at hand
+        // (the 1-norm condition number of the rule, `lu.condition_estimate()`, O(n^2) extra); a
+        // failure of the assessment is an error, never a missing report
+        let condition_report = Some(assess_matrix_condition_from_lu(&a_matrix.view(), &lu)?);
 
         Ok(RBFInterpolator {
             points: points.to_owned(),
@@ -495,20 +582,27 @@ impl<
         }
 
         let n_query = querypoints.shape()[0];
-        let n_points = self.points.shape()[0];
         let mut result = Array1::zeros(n_query);
 
-        for i in 0..n_query {
+        // Flat copies of the sample points and of each query: the inner loop (n_queries x n
+        // samples kernel evaluations) runs on plain slices.
+        let dim = self.points.ncols();
+        let flat: Vec<F> = self.points.iter().copied().collect();
+        let mut query: Vec<F> = Vec::with_capacity(dim);
+        for (i, query_row) in querypoints.outer_iter().enumerate() {
+            query.clear();
+            query.extend(query_row.iter().copied());
             let mut sum = F::zero();
-            let query_point = querypoints.slice(scirs2_core::ndarray::s![i, ..]);
-
-            for j in 0..n_points {
-                let sample_point = self.points.slice(scirs2_core::ndarray::s![j, ..]);
-                let r = Self::distance(&query_point, &sample_point);
-                let rbf_value = Self::rbf_kernel(r, self.epsilon, self.kernel);
-                sum += self.coefficients[j] * rbf_value;
+            for (j, coefficient) in self.coefficients.iter().enumerate() {
+                let sample = &flat[j * dim..(j + 1) * dim];
+                let mut sum_sq = F::zero();
+                for (a, b) in query.iter().zip(sample.iter()) {
+                    let diff = *a - *b;
+                    sum_sq += diff * diff;
+                }
+                let rbf_value = Self::rbf_kernel(sum_sq.sqrt(), self.epsilon, self.kernel);
+                sum += *coefficient * rbf_value;
             }
-
             result[i] = sum;
         }
 
@@ -550,6 +644,18 @@ impl<
     ///
     /// This provides information about the numerical stability of the
     /// interpolation matrix, including condition number and stability level.
+    ///
+    /// The matrix described is the `n x n` matrix `K + s mu I` that was factored (no
+    /// polynomial block).  `condition_number` is its **1-norm** condition number
+    /// `||A||_1 * ||A^-1||_1` from the LU factors of the construction (the exact value up to
+    /// 128 unknowns, a lower bound above — see
+    /// [`norm_estimate`](crate::numerical_stability_modules::norm_estimate)) — the same kind
+    /// of quantity as
+    /// [`ScatteredRbf::condition_number`](crate::rbf_interpolation::ScatteredRbf::condition_number),
+    /// which differs only in describing the larger saddle-point system with the polynomial
+    /// block.  (An SVD-based 2-norm condition number is available on demand from
+    /// [`assess_matrix_condition`](crate::numerical_stability::assess_matrix_condition).)
+    /// `diagnostics.is_positive_definite` is determined for `n <= 100` only.
     ///
     /// # Returns
     ///

@@ -7,6 +7,7 @@
 use super::core::CubicSpline;
 use super::types::IntegrationRegion;
 use crate::error::{InterpolateError, InterpolateResult};
+use crate::numerical_stability_modules::extended_exponent::{difference, reject_nan, Scalar, Xf};
 use crate::traits::InterpolationFloat;
 
 impl<F: InterpolationFloat + ToString> CubicSpline<F> {
@@ -27,7 +28,9 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
     /// # Errors
     ///
     /// Returns `InterpolateError::OutOfBounds` if either `a` or `b` is outside
-    /// the interpolation domain.
+    /// the interpolation domain, and `InterpolateError::Overflow` if the integral exceeds
+    /// the floating-point range (a partial sum that does so while the integral itself is
+    /// representable is not an error).
     ///
     /// # Examples
     ///
@@ -43,6 +46,8 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
     /// println!("Integral from 0.5 to 2.5: {}", integral);
     /// ```
     pub fn integrate(&self, a: F, b: F) -> InterpolateResult<F> {
+        reject_nan(a, "integration bound")?;
+        reject_nan(b, "integration bound")?;
         // Handle reversed bounds
         if a > b {
             return Ok(-self.integrate(b, a)?);
@@ -62,38 +67,19 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
             ));
         }
 
-        // Find the segments containing a and b
-        let mut idx_a = 0;
-        let mut idx_b = 0;
+        super::evaluation::check_representable(self.integral_inside(a, b).to_f(), "spline integral")
+    }
 
-        for i in 0..self.x().len() - 1 {
-            if a >= self.x()[i] && a <= self.x()[i + 1] {
-                idx_a = i;
-            }
-            if b >= self.x()[i] && b <= self.x()[i + 1] {
-                idx_b = i;
-            }
-        }
-
-        let mut integral = F::zero();
-
-        // If both points are in the same segment
-        if idx_a == idx_b {
-            integral = self.integrate_segment(idx_a, a, b)?;
-        } else {
-            // Integrate from a to the end of its segment
-            integral += self.integrate_segment(idx_a, a, self.x()[idx_a + 1])?;
-
-            // Integrate all complete segments in between
-            for i in (idx_a + 1)..idx_b {
-                integral += self.integrate_segment(i, self.x()[i], self.x()[i + 1])?;
-            }
-
-            // Integrate from the start of b's segment to b
-            integral += self.integrate_segment(idx_b, self.x()[idx_b], b)?;
-        }
-
-        Ok(integral)
+    /// `int_a^b S` for `x[0] <= a <= b <= x[n-1]` as an extended number.  The integrals of
+    /// the pieces (primitive of the scaled Hermite form, valid for any knot spacing) are
+    /// added from left to right in extended-exponent arithmetic, so a partial sum cannot
+    /// overflow: the result is out of range only if the integral itself is.
+    fn integral_inside(&self, a: F, b: F) -> Xf<F> {
+        // a knot belongs to the segment on its right, the last knot to the last segment
+        let idx_a = self.find_segment(a);
+        let idx_b = self.find_segment(b);
+        self.pieces()
+            .integral(|i| self.segment(i), idx_a, idx_b, a, b)
     }
 
     /// SciPy-compatible integration method
@@ -120,6 +106,10 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
     /// SciPy: SciPy's `CubicSpline.integrate` continues the end cubic pieces (or wraps
     /// around for periodic splines), whereas `Extrapolate` here continues the spline
     /// linearly with the end slope and `Nearest` holds the end value constant.
+    ///
+    /// The parts (left continuation, interior, right continuation) are added in
+    /// extended-exponent arithmetic: the result is returned whenever the integral itself is
+    /// representable and is `InterpolateError::Overflow` otherwise.
     ///
     /// # Arguments
     ///
@@ -159,6 +149,8 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
         b: F,
         extrapolate: Option<crate::interp1d::ExtrapolateMode>,
     ) -> InterpolateResult<F> {
+        reject_nan(a, "integration bound")?;
+        reject_nan(b, "integration bound")?;
         if a == b {
             return Ok(F::zero());
         }
@@ -179,203 +171,60 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
         // Handle extrapolation cases
         let extrapolate_mode = extrapolate.unwrap_or(crate::interp1d::ExtrapolateMode::Error);
 
-        match extrapolate_mode {
-            crate::interp1d::ExtrapolateMode::Error => Err(InterpolateError::OutOfBounds(
-                "Integration bounds outside interpolation range and extrapolate=false".to_string(),
-            )),
-            crate::interp1d::ExtrapolateMode::Extrapolate => {
-                self.integrate_with_linear_extrapolation(a, b)
+        let linear = match extrapolate_mode {
+            crate::interp1d::ExtrapolateMode::Error => {
+                return Err(InterpolateError::OutOfBounds(
+                    "Integration bounds outside interpolation range and extrapolate=false"
+                        .to_string(),
+                ));
             }
-            crate::interp1d::ExtrapolateMode::Nearest => {
-                self.integrate_with_constant_extrapolation(a, b)
-            }
-        }
-    }
-
-    /// Integrate a single polynomial segment from x1 to x2
-    ///
-    /// This method computes the definite integral of a cubic polynomial
-    /// over the specified interval.
-    ///
-    /// # Arguments
-    ///
-    /// * `segment` - Index of the polynomial segment
-    /// * `x1` - Lower bound of integration
-    /// * `x2` - Upper bound of integration
-    ///
-    /// # Returns
-    ///
-    /// The integral of the polynomial segment from x1 to x2
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if float conversion fails.
-    pub(crate) fn integrate_segment(&self, segment: usize, x1: F, x2: F) -> InterpolateResult<F> {
-        if x1 == x2 {
-            return Ok(F::zero());
+            crate::interp1d::ExtrapolateMode::Extrapolate => true,
+            crate::interp1d::ExtrapolateMode::Nearest => false,
+        };
+        if !a.is_finite() || !b.is_finite() {
+            return Err(InterpolateError::invalid_input(
+                "integration bounds must be finite".to_string(),
+            ));
         }
 
-        let x_base = self.x()[segment];
-        let dx1 = x1 - x_base;
-        let dx2 = x2 - x_base;
+        let mut integral = Xf::zero();
 
-        // Primitive of the piece in scaled Hermite form (valid for any knot spacing)
-        let piece = self.hermite_piece(segment);
-        let result = piece.primitive(dx2) - piece.primitive(dx1);
-        super::evaluation::check_representable(result, "spline integral")
-    }
-
-    /// Integrate with linear extrapolation beyond domain boundaries
-    ///
-    /// This method extends the spline linearly beyond its domain using the
-    /// endpoint derivatives, then integrates over the extended range.
-    ///
-    /// # Arguments
-    ///
-    /// * `a` - Lower bound of integration
-    /// * `b` - Upper bound of integration
-    ///
-    /// # Returns
-    ///
-    /// The integral including extrapolated regions
-    fn integrate_with_linear_extrapolation(&self, a: F, b: F) -> InterpolateResult<F> {
-        let x_min = self.x()[0];
-        let x_max = self.x()[self.x().len() - 1];
-        let mut integral = F::zero();
-
-        // Determine integration regions
-        let a_clamped = a.max(x_min);
-        let b_clamped = b.min(x_max);
-
-        // Left extrapolation region
+        // Left continuation
         if a < x_min {
-            let region_end = b.min(x_min);
-            integral += self.integrate_left_extrapolation(a, region_end)?;
+            integral = integral + self.continuation_integral(false, a, b.min(x_min), linear);
         }
 
         // Interior region
-        if a_clamped < b_clamped {
-            integral += self.integrate(a_clamped, b_clamped)?;
-        }
-
-        // Right extrapolation region
-        if b > x_max {
-            let region_start = a.max(x_max);
-            integral += self.integrate_right_extrapolation(region_start, b)?;
-        }
-
-        Ok(integral)
-    }
-
-    /// Integrate with constant extrapolation beyond domain boundaries
-    ///
-    /// This method extends the spline with constant values beyond its domain,
-    /// then integrates over the extended range.
-    ///
-    /// # Arguments
-    ///
-    /// * `a` - Lower bound of integration
-    /// * `b` - Upper bound of integration
-    ///
-    /// # Returns
-    ///
-    /// The integral including extrapolated regions
-    fn integrate_with_constant_extrapolation(&self, a: F, b: F) -> InterpolateResult<F> {
-        let x_min = self.x()[0];
-        let x_max = self.x()[self.x().len() - 1];
-        let mut integral = F::zero();
-
-        // Determine integration regions
         let a_clamped = a.max(x_min);
         let b_clamped = b.min(x_max);
-
-        // Left extrapolation region (constant y[0])
-        if a < x_min {
-            let region_end = b.min(x_min);
-            let width = region_end - a;
-            integral += self.y()[0] * width;
-        }
-
-        // Interior region
         if a_clamped < b_clamped {
-            integral += self.integrate(a_clamped, b_clamped)?;
+            integral = integral + self.integral_inside(a_clamped, b_clamped);
         }
 
-        // Right extrapolation region (constant y[n-1])
+        // Right continuation
         if b > x_max {
-            let region_start = a.max(x_max);
-            let width = b - region_start;
-            let n = self.y().len() - 1;
-            integral += self.y()[n] * width;
+            integral = integral + self.continuation_integral(true, a.max(x_max), b, linear);
         }
 
-        Ok(integral)
+        super::evaluation::check_representable(integral.to_f(), "spline integral")
     }
 
-    /// Integrate the left linear extrapolation from a to b
+    /// `int_a^b` of the continuation of the spline beyond its first (`right = false`) or last
+    /// knot `(x_e, y_e)`: the tangent `y_e + s_e (x - x_e)` (`linear`) or the constant `y_e`.
     ///
-    /// Uses linear extrapolation based on the left endpoint derivative.
-    ///
-    /// # Arguments
-    ///
-    /// * `a` - Lower bound (must be < x_min)
-    /// * `b` - Upper bound (must be <= x_min)
-    ///
-    /// # Returns
-    ///
-    /// The integral of the left extrapolation
-    fn integrate_left_extrapolation(&self, a: F, b: F) -> InterpolateResult<F> {
-        let x0 = self.x()[0];
-        let y0 = self.y()[0];
-        let dy0 = self.derivative_n(x0, 1)?;
-
-        // Linear function: y(x) = y0 + dy0 * (x - x0)
-        // Integral from a to b: (b-a) * y0 + dy0 * (b^2 - a^2)/2 - dy0 * x0 * (b-a)
-        let width = b - a;
-        let two = F::from_f64(2.0).ok_or_else(|| {
-            InterpolateError::ComputationError(
-                "Failed to convert constant 2.0 to float type".to_string(),
-            )
-        })?;
-
-        let linear_term = width * y0;
-        let quadratic_term = dy0 * (b * b - a * a) / two;
-        let offset_term = dy0 * x0 * width;
-
-        Ok(linear_term + quadratic_term - offset_term)
-    }
-
-    /// Integrate the right linear extrapolation from a to b
-    ///
-    /// Uses linear extrapolation based on the right endpoint derivative.
-    ///
-    /// # Arguments
-    ///
-    /// * `a` - Lower bound (must be >= x_max)
-    /// * `b` - Upper bound (must be > x_max)
-    ///
-    /// # Returns
-    ///
-    /// The integral of the right extrapolation
-    fn integrate_right_extrapolation(&self, a: F, b: F) -> InterpolateResult<F> {
-        let n = self.x().len() - 1;
-        let xn = self.x()[n];
-        let yn = self.y()[n];
-        let dyn_val = self.derivative_n(xn, 1)?;
-
-        // Linear function: y(x) = yn + dyn * (x - xn)
-        let width = b - a;
-        let two = F::from_f64(2.0).ok_or_else(|| {
-            InterpolateError::ComputationError(
-                "Failed to convert constant 2.0 to float type".to_string(),
-            )
-        })?;
-
-        let linear_term = width * yn;
-        let quadratic_term = dyn_val * (b * b - a * a) / two;
-        let offset_term = dyn_val * xn * width;
-
-        Ok(linear_term + quadratic_term - offset_term)
+    /// `int_a^b (y_e + s_e (x - x_e)) dx = (b - a) (y_e + s_e ((a - x_e) + (b - x_e)) / 2)`,
+    /// evaluated in extended-exponent arithmetic (no squares of the bounds are formed, and
+    /// the end slope may lie outside the floating-point range).
+    fn continuation_integral(&self, right: bool, a: F, b: F, linear: bool) -> Xf<F> {
+        let end = if right { self.x().len() - 1 } else { 0 };
+        let (xe, ye) = (self.x()[end], Xf::new(self.y()[end]));
+        let width = difference(a, b);
+        if !linear {
+            return width * ye;
+        }
+        let slope = self.pieces().end_slope(right);
+        let mean_offset = (difference(xe, a) + difference(xe, b)) / Xf::int(2);
+        width * (ye + slope * mean_offset)
     }
 
     /// Classify the integration region relative to the spline domain

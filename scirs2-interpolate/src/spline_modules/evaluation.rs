@@ -5,7 +5,9 @@
 //! evaluation functions, as well as specialized methods for different use cases.
 
 use super::core::CubicSpline;
+use super::moments;
 use crate::error::{InterpolateError, InterpolateResult};
+use crate::numerical_stability_modules::extended_exponent::{reject_nan, Form, Point};
 use crate::traits::InterpolationFloat;
 use scirs2_core::ndarray::{Array1, ArrayView1};
 
@@ -19,8 +21,8 @@ pub(crate) fn check_representable<F: InterpolationFloat>(
     if value.is_finite() {
         Ok(value)
     } else {
-        Err(InterpolateError::ComputationError(format!(
-            "{what} is not representable in the floating-point type (overflow)"
+        Err(InterpolateError::overflow(format!(
+            "{what} is not representable in the floating-point type"
         )))
     }
 }
@@ -42,7 +44,10 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
     /// # Errors
     ///
     /// Returns `InterpolateError::OutOfBounds` if `xnew` is outside the
-    /// interpolation range [x₀, xₙ].
+    /// interpolation range [x₀, xₙ], `InterpolateError::InvalidInput` if `xnew` is NaN, and
+    /// `InterpolateError::Overflow` if the value of the spline at `xnew` exceeds the
+    /// floating-point range (a spline can overshoot data that lie next to the largest
+    /// number).
     ///
     /// # Examples
     ///
@@ -58,8 +63,10 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
     /// println!("f(1.5) = {}", result);
     /// ```
     pub fn evaluate(&self, xnew: F) -> InterpolateResult<F> {
-        // Check if xnew is within the range
-        if xnew < self.x()[0] || xnew > self.x()[self.x().len() - 1] {
+        // Check if xnew is within the range (a NaN is not: it fails both comparisons)
+        let inside = xnew >= self.x()[0] && xnew <= self.x()[self.x().len() - 1];
+        if !inside {
+            reject_nan(xnew, "query point")?;
             return Err(InterpolateError::OutOfBounds(
                 "xnew is outside the interpolation range".to_string(),
             ));
@@ -74,11 +81,12 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
         // of the knot (the same convention as SciPy's PPoly).
         let idx = self.find_segment(xnew);
 
-        // Evaluate the piece in scaled Hermite form (valid for any knot spacing)
-        let dx = xnew - self.x()[idx];
-        let result = self.hermite_piece(idx).value(dx);
-        check_representable(result, "spline value")?;
-        Ok(result)
+        // Evaluate the piece in scaled Hermite form (valid for any knot spacing and any
+        // magnitude of the data)
+        let result = self
+            .pieces()
+            .value(Form::Power, &self.segment(idx), Point::At(xnew));
+        check_representable(result, "spline value")
     }
 
     /// Evaluate the spline at multiple points
@@ -163,7 +171,19 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
     /// # Errors
     ///
     /// Returns `InterpolateError::OutOfBounds` if `xnew` is outside the
-    /// interpolation range.
+    /// interpolation range, `InterpolateError::InvalidInput` if `xnew` is NaN, and
+    /// `InterpolateError::Overflow` if the derivative exceeds the floating-point range (it
+    /// is returned whenever it is representable, also when the knot spacing is tiny or the
+    /// data are huge).
+    ///
+    /// # Accuracy
+    ///
+    /// The first derivative is that of the cubic Hermite form of the piece.  The second
+    /// and the third derivative are taken from the second derivatives of the spline at the
+    /// knots, `S''(x) = M_i + u (M_{i+1} - M_i)`, which are computed from their own linear
+    /// system on the first call: they keep their accuracy on an interval that is short
+    /// compared with its neighbours, where the second derivative of the Hermite form
+    /// cancels.
     ///
     /// # Examples
     ///
@@ -187,11 +207,14 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
 
         if order > 3 {
             // Cubic spline has zero derivatives of order > 3
+            reject_nan(xnew, "query point")?;
             return Ok(F::zero());
         }
 
-        // Check if xnew is within the range
-        if xnew < self.x()[0] || xnew > self.x()[self.x().len() - 1] {
+        // Check if xnew is within the range (a NaN is not: it fails both comparisons)
+        let inside = xnew >= self.x()[0] && xnew <= self.x()[self.x().len() - 1];
+        if !inside {
+            reject_nan(xnew, "query point")?;
             return Err(InterpolateError::OutOfBounds(
                 "xnew is outside the interpolation range".to_string(),
             ));
@@ -202,16 +225,22 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
         // to the last piece.  For a periodic spline x_n is the same point as x_0, so
         // the piece to its right is the first one (SciPy's periodic evaluation).
         let n_knots = self.x().len();
-        let (idx, dx) = if self.is_periodic() && xnew == self.x()[n_knots - 1] {
-            (0, F::zero())
+        let (idx, at) = if self.is_periodic() && xnew == self.x()[n_knots - 1] {
+            (0, Point::Offset(F::zero()))
         } else {
-            let idx = self.find_segment(xnew);
-            (idx, xnew - self.x()[idx])
+            (self.find_segment(xnew), Point::At(xnew))
         };
 
-        let result = self.hermite_piece(idx).derivative(dx, order);
-        check_representable(result, "spline derivative")?;
-        Ok(result)
+        let segment = self.segment(idx);
+        let result = match (order, self.moments()) {
+            (2, Some(knot_values)) => moments::second_derivative(knot_values, &segment, at),
+            (3, Some(knot_values)) => moments::third_derivative(
+                knot_values,
+                &self.segment(self.third_derivative_piece(idx)),
+            ),
+            _ => self.pieces().derivative(&segment, at, order),
+        };
+        check_representable(result, "spline derivative")
     }
 
     /// Compute derivatives at multiple points
@@ -427,48 +456,5 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
         }
 
         left
-    }
-
-    /// Evaluate the polynomial in a segment without bounds checking
-    ///
-    /// This is an internal helper function for fast evaluation when the
-    /// segment index is already known and bounds have been checked.
-    ///
-    /// # Arguments
-    ///
-    /// * `x` - The x coordinate to evaluate
-    /// * `segment_idx` - The index of the polynomial segment
-    ///
-    /// # Returns
-    ///
-    /// The evaluated polynomial value
-    #[inline]
-    pub(crate) fn evaluate_segment_unchecked(&self, x: F, segment_idx: usize) -> F {
-        let dx = x - self.x()[segment_idx];
-        self.hermite_piece(segment_idx).value(dx)
-    }
-
-    /// Evaluate the derivative of a polynomial in a segment without bounds checking
-    ///
-    /// # Arguments
-    ///
-    /// * `x` - The x coordinate to evaluate
-    /// * `segment_idx` - The index of the polynomial segment
-    /// * `order` - The derivative order (1, 2, or 3)
-    ///
-    /// # Returns
-    ///
-    /// The evaluated derivative value, or an error if the conversion fails
-    #[inline]
-    pub(crate) fn evaluate_derivative_segment_unchecked(
-        &self,
-        x: F,
-        segment_idx: usize,
-        order: usize,
-    ) -> InterpolateResult<F> {
-        let dx = x - self.x()[segment_idx];
-        let result = self.hermite_piece(segment_idx).derivative(dx, order);
-        check_representable(result, "spline derivative")?;
-        Ok(result)
     }
 }

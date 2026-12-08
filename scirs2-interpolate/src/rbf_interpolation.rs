@@ -19,6 +19,20 @@
 //! where the optional polynomial augmentation improves conditioning for
 //! thin-plate and multiquadric kernels.
 //!
+//! # Smoothing (nugget) and the sign of the diagonal term
+//!
+//! [`ScatteredRbf::new_with_nugget`] solves `[[K + s nugget I, P], [P^T, 0]] [c; d] = [y; 0]`
+//! with `s = -1` for the multiquadric and `s = +1` for the thin plate spline, the inverse
+//! multiquadric and the Gaussian ([`RbfKernel::smoothing_sign`]).  A positive nugget smooths
+//! only if `K + s nugget I` is, on the subspace orthogonal to the polynomials, a *positive*
+//! definite matrix shifted upward; `sqrt(r^2 + eps^2)` is conditionally *negative* definite
+//! (SciPy defines `multiquadric = -sqrt(r^2 + 1)`), so its nugget enters negated.  For the
+//! multiquadric the fit equals SciPy's `RBFInterpolator(kernel="multiquadric", epsilon=1/eps,
+//! degree=1, smoothing=nugget/eps)`; the thin plate spline (`+r^2 ln r`) equals SciPy's
+//! `thin_plate_spline` with `smoothing=nugget`, the Gaussian `exp(-r^2/eps^2)` equals
+//! `gaussian` with `epsilon=1/eps`, `smoothing=nugget`, the inverse multiquadric
+//! `1/sqrt(r^2+eps^2)` equals `inverse_multiquadric` with `epsilon=1/eps`, `smoothing=nugget*eps`.
+//!
 //! # Key differences from `advanced::rbf`
 //!
 //! This module:
@@ -41,10 +55,11 @@ use scirs2_core::ndarray::{Array1, Array2};
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RbfKernel {
     /// Thin plate spline: `r^2 * ln(r)`, used in every dimension.
-    /// Conditionally positive definite of order 2.
+    /// Conditionally positive definite of order 2 (as written; nugget sign `+1`).
     ThinPlateSpline,
     /// Multiquadric: `sqrt(r^2 + eps^2)`.
-    /// Conditionally positive definite of order 1.
+    /// Its NEGATIVE is conditionally positive definite of order 1 (SciPy's `-sqrt(r^2 + 1)`);
+    /// the nugget therefore enters the system with the sign `-1`.
     Multiquadric,
     /// Inverse multiquadric: `1 / sqrt(r^2 + eps^2)`.
     /// Strictly positive definite.
@@ -52,6 +67,21 @@ pub enum RbfKernel {
     /// Gaussian: `exp(-r^2 / eps^2)`.
     /// Strictly positive definite.
     Gaussian,
+}
+
+impl RbfKernel {
+    /// The sign `s` (`-1.0` or `+1.0`) with which the nugget enters the diagonal,
+    /// `K + s nugget I`: `-1` for the multiquadric (whose negative is the conditionally
+    /// positive definite kernel), `+1` for the thin plate spline (`+r^2 ln r`), the inverse
+    /// multiquadric and the Gaussian.
+    pub fn smoothing_sign(self) -> f64 {
+        match self {
+            RbfKernel::Multiquadric => -1.0,
+            RbfKernel::ThinPlateSpline | RbfKernel::InverseMultiquadric | RbfKernel::Gaussian => {
+                1.0
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -81,6 +111,8 @@ pub struct ScatteredRbf<F: InterpolationFloat> {
     poly_terms: usize,
     /// Spatial dimension.
     dim: usize,
+    /// Estimate of the 1-norm condition number of the factored (scaled) system.
+    condition: F,
 }
 
 impl<F: InterpolationFloat> ScatteredRbf<F> {
@@ -97,6 +129,21 @@ impl<F: InterpolationFloat> ScatteredRbf<F> {
     ///
     /// Returns an error if dimensions are inconsistent or the linear system
     /// cannot be solved.
+    ///
+    /// # Conditioning
+    ///
+    /// A system whose estimated 1-norm condition number exceeds `1/ε` (`ε` the machine epsilon of
+    /// the scalar type, `rcond < ε`) is refused with
+    /// [`InterpolateError::NumericalInstability`](crate::error::InterpolateError): no digit of the
+    /// solution is determined in that precision.  Use a smaller shape parameter, an explicit
+    /// smoothing / nugget / regularization term, or remove nearly coincident points.  The
+    /// condition number ([`LuFactorization::factor_checked`](crate::numerical_stability_modules::dense::LuFactorization::factor_checked),
+    /// from the LU factors) is the 1-norm condition number itself for systems of at most 128
+    /// unknowns and a lower bound of it above (see
+    /// [`norm_estimate`](crate::numerical_stability_modules::norm_estimate), which states how
+    /// far below the lower bound has been seen to fall); no safety factor is applied, so a
+    /// system of more than 128 unknowns beyond `1/ε` can still be accepted; for an accepted fit the error of the surface at `x` is of the order
+    /// `Λ(x) κ ε max|y|` (`Λ(x) = ‖A⁻¹ k(x)‖₁`).
     pub fn new(
         points: &Array2<F>,
         values: &Array1<F>,
@@ -106,13 +153,36 @@ impl<F: InterpolationFloat> ScatteredRbf<F> {
         Self::fit(points, values, kernel, epsilon, F::zero())
     }
 
-    /// Create a new RBF interpolator with diagonal Tikhonov regularisation
-    /// (nugget).
+    /// Create a new smoothing RBF interpolator with a diagonal term (nugget).
     ///
-    /// Adds `nugget * I` to the `n × n` upper-left RBF block of the
-    /// interpolation matrix.  A positive nugget makes the RBF a *smoothing*
-    /// interpolant rather than an exact interpolant — i.e. the model need not
-    /// pass exactly through each training point.
+    /// Solves the system
+    ///
+    /// ```text
+    /// [ K + s * nugget * I    P ] [c]   [y]
+    /// [        P^T            0 ] [d] = [0]
+    /// ```
+    ///
+    /// with `K_ij = phi(|x_i - x_j|)`, `P = [1, x]` for the thin plate spline and the
+    /// multiquadric (none for the inverse multiquadric and the Gaussian) and the sign
+    /// `s = `[`kernel.smoothing_sign()`](RbfKernel::smoothing_sign): `s = -1` for the
+    /// **multiquadric**, `s = +1` for the others.  The multiquadric `sqrt(r^2 + eps^2)` is
+    /// conditionally *negative* definite, so adding `+nugget I` to its matrix would be
+    /// anti-smoothing (the misfit grows, the condition number rises towards a singular
+    /// system); with the sign the nugget is a genuine smoothing parameter for every kernel:
+    /// the data misfit is `0` at `nugget = 0`, increases with `nugget`, the condition number
+    /// of the system falls, and for `nugget -> infinity` the fit tends to the least-squares
+    /// affine function (no polynomial term: to zero).  A positive nugget makes the model a
+    /// *smoothing* interpolant: it need not pass through each training point.
+    ///
+    /// Equivalent SciPy call (`eps` = the `epsilon` used): multiquadric
+    /// `RBFInterpolator(kernel="multiquadric", epsilon=1/eps, degree=1, smoothing=nugget/eps)`,
+    /// thin plate spline `smoothing=nugget`, Gaussian `epsilon=1/eps, smoothing=nugget`, inverse
+    /// multiquadric `epsilon=1/eps, smoothing=nugget*eps`.
+    ///
+    /// **Behaviour change.** Releases before this fix added `+nugget I` for the multiquadric as
+    /// well, which equals SciPy with the *negative* smoothing `-nugget/eps`; results obtained
+    /// with a positive nugget and the multiquadric kernel were wrong (the other kernels are
+    /// unchanged).
     ///
     /// Passing `nugget = 0.0` is equivalent to calling [`Self::new`].
     ///
@@ -123,6 +193,21 @@ impl<F: InterpolationFloat> ScatteredRbf<F> {
     /// * `kernel`  - Kernel type.
     /// * `epsilon` - Shape parameter.  Pass `None` for automatic selection.
     /// * `nugget`  - Diagonal regularisation strength ≥ 0.
+    ///
+    /// # Conditioning
+    ///
+    /// A system whose estimated 1-norm condition number exceeds `1/ε` (`ε` the machine epsilon of
+    /// the scalar type, `rcond < ε`) is refused with
+    /// [`InterpolateError::NumericalInstability`](crate::error::InterpolateError): no digit of the
+    /// solution is determined in that precision.  Use a smaller shape parameter, an explicit
+    /// smoothing / nugget / regularization term, or remove nearly coincident points.  The
+    /// condition number ([`LuFactorization::factor_checked`](crate::numerical_stability_modules::dense::LuFactorization::factor_checked),
+    /// from the LU factors) is the 1-norm condition number itself for systems of at most 128
+    /// unknowns and a lower bound of it above (see
+    /// [`norm_estimate`](crate::numerical_stability_modules::norm_estimate), which states how
+    /// far below the lower bound has been seen to fall); no safety factor is applied, so a
+    /// system of more than 128 unknowns beyond `1/ε` can still be accepted; for an accepted fit the error of the surface at `x` is of the order
+    /// `Λ(x) κ ε max|y|` (`Λ(x) = ‖A⁻¹ k(x)‖₁`).
     pub fn new_with_nugget(
         points: &Array2<F>,
         values: &Array1<F>,
@@ -133,7 +218,7 @@ impl<F: InterpolationFloat> ScatteredRbf<F> {
         Self::fit(points, values, kernel, epsilon, nugget)
     }
 
-    /// Shared construction: assemble `[[K + nugget I, P], [P^T, 0]]` (with `P = [1, x]` for
+    /// Shared construction: assemble `[[K + s nugget I, P], [P^T, 0]]` (with `P = [1, x]` for
     /// the thin plate spline and multiquadric kernels, none otherwise) and solve it directly
     /// (LU with partial pivoting, after an exact power-of-two scaling of the polynomial
     /// columns that makes the singularity test independent of the coordinate units).  A
@@ -184,14 +269,19 @@ impl<F: InterpolationFloat> ScatteredRbf<F> {
             _ => 0,
         };
 
-        // Kernel block: phi(||x_i - x_j||) + nugget * delta_{ij}
+        // Kernel block: phi(||x_i - x_j||) + s * nugget * delta_{ij}
+        let signed_nugget = if kernel.smoothing_sign() < 0.0 {
+            F::zero() - nugget
+        } else {
+            nugget
+        };
         let mut kernel_block = Array2::<F>::zeros((n, n));
         for i in 0..n {
             for j in 0..n {
                 let r = euclidean_dist(points, i, points, j)?;
                 kernel_block[[i, j]] = eval_kernel(kernel, r, eps)?;
             }
-            kernel_block[[i, i]] += nugget;
+            kernel_block[[i, i]] += signed_nugget;
         }
 
         // Polynomial block [1, x_1, ..., x_d]
@@ -206,14 +296,16 @@ impl<F: InterpolationFloat> ScatteredRbf<F> {
         }
 
         let system = AugmentedSystem::assemble(&kernel_block.view(), &poly_block.view())?;
-        let (kernel_weights, poly_weights) = system.solve(&values.view()).map_err(|e| match e {
-            InterpolateError::NumericalInstability { message } => {
-                InterpolateError::NumericalInstability {
-                    message: format!("RBF interpolation system cannot be solved: {message}"),
+        let (kernel_weights, poly_weights, condition) = system
+            .solve_with_condition(&values.view())
+            .map_err(|e| match e {
+                InterpolateError::NumericalInstability { message } => {
+                    InterpolateError::NumericalInstability {
+                        message: format!("RBF interpolation system cannot be solved: {message}"),
+                    }
                 }
-            }
-            other => other,
-        })?;
+                other => other,
+            })?;
 
         let mut weights = Array1::<F>::zeros(n + poly_terms);
         for (i, w) in kernel_weights.iter().chain(poly_weights.iter()).enumerate() {
@@ -227,6 +319,7 @@ impl<F: InterpolationFloat> ScatteredRbf<F> {
             epsilon: eps,
             poly_terms,
             dim: d,
+            condition,
         })
     }
 
@@ -251,14 +344,16 @@ impl<F: InterpolationFloat> ScatteredRbf<F> {
         for i in 0..n {
             let r = euclidean_dist_to_point(&self.centers, i, point);
             let phi = eval_kernel(self.kernel, r, self.epsilon)?;
-            val = val + self.weights[i] * phi;
+            val += self.weights[i] * phi;
         }
 
         // Polynomial terms
         if self.poly_terms > 0 {
-            val = val + self.weights[n]; // constant
+            val += self.weights[n]; // constant
+                                    // indexes several arrays in step; an iterator would not be clearer
+            #[allow(clippy::needless_range_loop)]
             for k in 0..self.dim {
-                val = val + self.weights[n + 1 + k] * point[k];
+                val += self.weights[n + 1 + k] * point[k];
             }
         }
 
@@ -305,6 +400,37 @@ impl<F: InterpolationFloat> ScatteredRbf<F> {
     /// Return the data centers.
     pub fn centers(&self) -> &Array2<F> {
         &self.centers
+    }
+
+    /// Estimate of the 1-norm condition number `‖A‖₁ ‖A⁻¹‖₁` of the system `A` that was
+    /// factored at construction.
+    ///
+    /// `A` is the complete saddle-point matrix as it is solved: the kernel block with the
+    /// signed nugget on its diagonal and the polynomial block included (none for the inverse
+    /// multiquadric and the Gaussian).  It is the **scaled** system
+    /// `[[K + s nugget I, P D], [D P^T, 0]]`, with the polynomial columns multiplied by the
+    /// powers of two `D_jj` that bring their largest entry to the size of `max|K|`.  The
+    /// scaling is exact (powers of two) and changes only the unknowns, never the fit; the
+    /// scaled matrix is the relevant one for the data residual because it is the matrix the
+    /// LU factorization, its pivot test and the iterative refinement operate on: the rounding
+    /// error of the computed weights, and with it the misfit `max_i |f(x_i) - y_i|` of an
+    /// interpolant (`nugget = 0`), is bounded by a modest multiple of
+    /// `condition_number() * f64::EPSILON` times the size of the data.  The condition number
+    /// of the unscaled system would depend on the units of the coordinates and bound
+    /// nothing.  (For a smoothing fit, `nugget > 0`, the misfit is `nugget * |c_i|` by
+    /// design.)
+    ///
+    /// The value is computed once, at construction, from the LU factors that solve the system
+    /// (`‖A‖₁` exactly; `‖A⁻¹‖₁` exactly up to 128 unknowns and as a lower bound above, see
+    /// [`norm_estimate`](crate::numerical_stability_modules::norm_estimate)).  It is therefore
+    /// not above the exact 1-norm condition number of the factored system by more than the
+    /// rounding of the solves, a relative `O(κ ε)` (the reference tests check it against a
+    /// 60-digit computation).  It is the same kind of quantity as
+    /// the `condition_number` of the report of
+    /// [`RBFInterpolator`](crate::advanced::rbf::RBFInterpolator), which describes the smaller
+    /// system without polynomial block.
+    pub fn condition_number(&self) -> F {
+        self.condition
     }
 }
 
@@ -363,7 +489,7 @@ fn euclidean_dist<F: InterpolationFloat>(
     let mut sq = F::zero();
     for k in 0..d {
         let diff = a[[i, k]] - b[[j, k]];
-        sq = sq + diff * diff;
+        sq += diff * diff;
     }
     Ok(sq.sqrt())
 }
@@ -373,7 +499,7 @@ fn euclidean_dist_to_point<F: InterpolationFloat>(a: &Array2<F>, i: usize, pt: &
     let mut sq = F::zero();
     for k in 0..d {
         let diff = a[[i, k]] - pt[k];
-        sq = sq + diff * diff;
+        sq += diff * diff;
     }
     sq.sqrt()
 }
@@ -399,14 +525,14 @@ fn auto_epsilon<F: InterpolationFloat>(points: &Array2<F>) -> InterpolateResult<
             let mut sq = F::zero();
             for k in 0..d {
                 let diff = points[[i, k]] - points[[j, k]];
-                sq = sq + diff * diff;
+                sq += diff * diff;
             }
             let dist = sq.sqrt();
             if dist < min_d {
                 min_d = dist;
             }
         }
-        sum_nn = sum_nn + min_d;
+        sum_nn += min_d;
     }
     let avg_nn = sum_nn
         / F::from_usize(n)

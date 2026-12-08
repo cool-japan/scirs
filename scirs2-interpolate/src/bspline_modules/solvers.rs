@@ -9,6 +9,7 @@ use std::fmt::{Debug, Display};
 use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, RemAssign, Sub, SubAssign};
 
 use crate::error::{InterpolateError, InterpolateResult};
+use crate::numerical_stability_modules::dense::solve_any_scale;
 
 /// Solve a linear system Ax = b using optimized structured matrix methods
 ///
@@ -125,12 +126,22 @@ where
 /// are workspace for the fill-in that the row interchanges create (the layout of LAPACK's
 /// `gbsv`, stored by rows).  The cost is `O(n (kl + ku) kl)`.
 ///
-/// An exactly zero pivot (a singular matrix) or a non-finite solution is an error.
+/// The elimination runs on the right-hand side as it is, so that every entry keeps its own
+/// digits whatever the size of the others (ordinates of `1e-120` next to one of `1e200`).
+/// Only when a sum of the elimination leaves the range — data next to the largest number of
+/// the type — is the solve repeated in two parts, the large entries divided by a power of
+/// two and the small ones as they are
+/// ([`solve_any_scale`](crate::numerical_stability_modules::dense::solve_any_scale)).
+///
+/// An exactly zero (or non-finite) pivot, i.e. a singular matrix, and a system that has no
+/// finite solution for a right-hand side of order one (singular to working precision) are
+/// `NumericalInstability`; a solution component that lies outside the range of `T` is
+/// `Overflow`.
 pub(crate) fn solve_banded_partial_pivoting<T>(
     kl: usize,
     ku: usize,
-    mut bands: Array2<T>,
-    mut rhs: Array1<T>,
+    bands: Array2<T>,
+    rhs: Array1<T>,
 ) -> InterpolateResult<Array1<T>>
 where
     T: Float + Debug,
@@ -142,6 +153,23 @@ where
             "banded system: storage and right-hand side do not match the matrix order".to_string(),
         ));
     }
+    solve_any_scale(&rhs.view(), T::one(), "banded system", |b| {
+        eliminate_banded(kl, ku, bands.clone(), b.to_owned())
+    })
+}
+
+/// The elimination and back substitution of [`solve_banded_partial_pivoting`] for one
+/// right-hand side, as it is: the result may contain values that are not finite.
+pub(crate) fn eliminate_banded<T>(
+    kl: usize,
+    ku: usize,
+    mut bands: Array2<T>,
+    mut rhs: Array1<T>,
+) -> InterpolateResult<Array1<T>>
+where
+    T: Float + Debug,
+{
+    let n = bands.nrows();
     // column j of row i lives at index j + kl - i
     for k in 0..n {
         let last_row = (k + kl).min(n - 1);
@@ -157,10 +185,18 @@ where
                 pivot_row = i;
             }
         }
-        if pivot_abs == T::zero() || !pivot_abs.is_finite() {
-            return Err(InterpolateError::invalid_input(format!(
-                "banded system is singular: zero pivot in column {k}"
-            )));
+        if pivot_abs == T::zero() {
+            return Err(InterpolateError::NumericalInstability {
+                message: format!("banded system is singular: zero pivot in column {k}"),
+            });
+        }
+        if !pivot_abs.is_finite() {
+            return Err(InterpolateError::NumericalInstability {
+                message: format!(
+                    "banded system: the pivot in column {k} is not finite (the matrix has \
+                     non-finite entries or the elimination overflowed)"
+                ),
+            });
         }
         if pivot_row != k {
             for j in k..=last_col {
@@ -197,17 +233,11 @@ where
         }
         let diagonal = bands[[i, kl]];
         if diagonal == T::zero() {
-            return Err(InterpolateError::invalid_input(format!(
-                "banded system is singular: zero pivot in column {i}"
-            )));
+            return Err(InterpolateError::NumericalInstability {
+                message: format!("banded system is singular: zero pivot in column {i}"),
+            });
         }
         x[i] = sum / diagonal;
-    }
-    if x.iter().any(|v| !v.is_finite()) {
-        return Err(InterpolateError::invalid_input(
-            "banded system: the solution is not finite (matrix singular to working precision)"
-                .to_string(),
-        ));
     }
     Ok(x)
 }
@@ -316,9 +346,9 @@ where
             * T::from_usize(n).expect("Operation failed")
             * T::from_f64(1e8).expect("Operation failed");
         if max_val < threshold {
-            return Err(InterpolateError::invalid_input(
-                "matrix is singular or nearly singular".to_string(),
-            ));
+            return Err(InterpolateError::NumericalInstability {
+                message: "matrix is singular or nearly singular".to_string(),
+            });
         }
 
         // Swap rows if needed
@@ -477,9 +507,9 @@ where
             * T::from_usize(n).expect("Operation failed")
             * T::from_f64(1000.0).expect("Operation failed");
         if max_val < threshold {
-            return Err(InterpolateError::invalid_input(
-                "matrix is singular or nearly singular".to_string(),
-            ));
+            return Err(InterpolateError::NumericalInstability {
+                message: "matrix is singular or nearly singular".to_string(),
+            });
         }
 
         // Swap rows in U and permutation
@@ -644,6 +674,142 @@ fn frobenius_norm<T: Float + Zero + Copy + AddAssign>(matrix: &ArrayView2<T>) ->
     sum.sqrt()
 }
 
+/// Solve the banded linear least-squares problem `min_c |A c - b|_2` by Givens rotations.
+///
+/// `A` has `n` columns and one row per observation; row `i` is non-zero only in the columns
+/// `offsets[i] .. offsets[i] + width` and `values[(i, p)]` is the entry in column
+/// `offsets[i] + p` (this is the shape of a weighted B-spline collocation matrix, `width = k + 1`).
+/// The offsets must be non-decreasing (data sorted by abscissa).  The rows are rotated one at a
+/// time into an upper triangular factor `R` of bandwidth `width` (the algorithm of Dierckx's
+/// `fpback` / `fpgivs`; `O(m width^2)` operations, `O(n width)` memory), the same rotations
+/// are applied to `b`, and `R c = Q^T b` is solved by back substitution.  The condition number of
+/// the problem enters once (not squared as in the normal equations).
+///
+/// An error is returned when `R` is numerically singular: some diagonal entry satisfies
+/// `|R_jj| <= max(m, n) u max_i |R_ii|` (`u` the unit roundoff), i.e. the columns of `A` are
+/// linearly dependent to working precision (for B-splines: the Schoenberg-Whitney conditions are
+/// violated or nearly so), or when the solution is not finite; a solution component outside
+/// the range of `T` (after undoing the normalisation of `b` by a power of two) is `Overflow`.
+pub(crate) fn solve_banded_least_squares_givens<T>(
+    n: usize,
+    offsets: &[usize],
+    values: &Array2<T>,
+    rhs: &[T],
+) -> InterpolateResult<Array1<T>>
+where
+    T: Float + Debug,
+{
+    let m = offsets.len();
+    let width = values.ncols();
+    if values.nrows() != m || rhs.len() != m || width == 0 {
+        return Err(InterpolateError::invalid_input(
+            "banded least squares: inconsistent row storage".to_string(),
+        ));
+    }
+    // the rotations run on the right-hand side as it is; the solve is repeated in two parts
+    // only when a sum leaves the range (see `solve_banded_partial_pivoting`)
+    solve_any_scale(
+        &ArrayView1::from(rhs),
+        T::one(),
+        "banded least squares",
+        |b| rotate_banded(n, offsets, values, b.as_slice().unwrap_or(&[])),
+    )
+}
+
+/// The rotations and back substitution of [`solve_banded_least_squares_givens`] for one
+/// right-hand side, as it is: the result may contain values that are not finite.
+fn rotate_banded<T>(
+    n: usize,
+    offsets: &[usize],
+    values: &Array2<T>,
+    rhs: &[T],
+) -> InterpolateResult<Array1<T>>
+where
+    T: Float + Debug,
+{
+    let m = offsets.len();
+    let width = values.ncols();
+    if rhs.len() != m {
+        return Err(InterpolateError::invalid_input(
+            "banded least squares: the right-hand side does not match the rows".to_string(),
+        ));
+    }
+    let mut r = Array2::<T>::zeros((n, width));
+    let mut z = Array1::<T>::zeros(n);
+    let mut row = vec![T::zero(); width];
+
+    for i in 0..m {
+        let off = offsets[i];
+        if off + width > n || (i > 0 && off < offsets[i - 1]) {
+            return Err(InterpolateError::invalid_input(
+                "banded least squares: row offsets out of range or not sorted".to_string(),
+            ));
+        }
+        for p in 0..width {
+            row[p] = values[[i, p]];
+        }
+        let mut b = rhs[i];
+        for p in 0..width {
+            let a = row[p];
+            if a == T::zero() {
+                continue;
+            }
+            let col = off + p;
+            let d = r[[col, 0]].hypot(a);
+            let c = r[[col, 0]] / d;
+            let s = a / d;
+            r[[col, 0]] = d;
+            for q in 1..(width - p) {
+                let rv = r[[col, q]];
+                let xv = row[p + q];
+                r[[col, q]] = c * rv + s * xv;
+                row[p + q] = c * xv - s * rv;
+            }
+            let zv = z[col];
+            z[col] = c * zv + s * b;
+            b = c * b - s * zv;
+        }
+    }
+
+    let mut max_diag = T::zero();
+    for j in 0..n {
+        let d = r[[j, 0]].abs();
+        if d > max_diag {
+            max_diag = d;
+        }
+    }
+    let size = T::from(m.max(n)).ok_or_else(|| {
+        InterpolateError::invalid_input(
+            "banded least squares: problem size not representable".to_string(),
+        )
+    })?;
+    let threshold = size * T::epsilon() * max_diag;
+    for j in 0..n {
+        let d = r[[j, 0]].abs();
+        // written so that a NaN diagonal is rejected as well
+        if d.is_nan() || d <= threshold {
+            return Err(InterpolateError::NumericalInstability {
+                message: format!(
+                    "least-squares system is rank deficient: column {j} of the design matrix is \
+                     (numerically) dependent on the others (|R_jj| = {:?}, largest |R_ii| = {:?}); \
+                     the Schoenberg-Whitney conditions are violated or nearly so",
+                    d, max_diag
+                ),
+            });
+        }
+    }
+
+    let mut c = Array1::<T>::zeros(n);
+    for j in (0..n).rev() {
+        let mut sum = z[j];
+        for q in 1..width.min(n - j) {
+            sum = sum - r[[j, q]] * c[j + q];
+        }
+        c[j] = sum / r[[j, 0]];
+    }
+    Ok(c)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,6 +913,27 @@ mod tests {
         singular[[0, 1]] = 1.0;
         singular[[2, 1]] = 1.0;
         let rhs = Array1::from_vec(vec![1.0, 1.0, 1.0]);
-        assert!(solve_banded_partial_pivoting(1, 1, singular, rhs).is_err());
+        // ... reported as a numerically singular system, not as invalid input
+        assert!(matches!(
+            solve_banded_partial_pivoting(1, 1, singular, rhs),
+            Err(InterpolateError::NumericalInstability { .. })
+        ));
+    }
+
+    #[test]
+    fn test_rank_deficient_least_squares_is_numerical_instability() {
+        // two identical rows [1, 1]: the columns are dependent (R_11 = 0)
+        let offsets = [0usize, 0];
+        let values = Array2::<f64>::from_elem((2, 2), 1.0);
+        let rhs = [1.0, 2.0];
+        assert!(matches!(
+            solve_banded_least_squares_givens(2, &offsets, &values, &rhs),
+            Err(InterpolateError::NumericalInstability { .. })
+        ));
+        // inconsistent row storage stays an argument error
+        assert!(matches!(
+            solve_banded_least_squares_givens(2, &offsets, &values, &[1.0]),
+            Err(InterpolateError::InvalidInput { .. })
+        ));
     }
 }

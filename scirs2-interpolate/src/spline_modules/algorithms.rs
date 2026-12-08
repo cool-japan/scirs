@@ -19,53 +19,72 @@
 //! - **Parabolic runout**: the first and last pieces are quadratics (`S''' = 0` there,
 //!   equivalently `S''(x_0) = S''(x_1)` and `S''(x_{n-1}) = S''(x_n)`)
 //! - **Periodic**: `S`, `S'`, `S''` agree at `x_0` and `x_n` (requires `y_0 = y_n`);
-//!   the resulting cyclic tridiagonal system is solved exactly by condensation
-//!   (two tridiagonal solves plus a scalar correction), as in SciPy.
+//!   the system is cyclic tridiagonal.
 //!
 //! Small sizes follow SciPy as well: with two points, not-a-knot and periodic use the
 //! chord slope at both ends (a straight line, or a constant for periodic data); with
 //! three points, not-a-knot yields the parabola through the three points and periodic
 //! uses SciPy's closed-form slope.
 //!
-//! The non-periodic system is solved by Gaussian elimination with partial pivoting on
-//! the tridiagonal band (the not-a-knot end rows are not diagonally dominant).
+//! The systems are set up and solved in `spline_modules::systems`: every row is diagonally
+//! dominant (the not-a-knot end unknown is eliminated by hand; four points with not-a-knot
+//! ends are the cubic through the points, in closed form), and the elimination runs without
+//! row interchanges.  The second derivatives at the knots, from which the second and the
+//! third derivative of the spline are evaluated, are the solution of a second system of the
+//! same kind (`spline_knot_moments`).
+//!
+//! # Accuracy
+//!
+//! A knot slope (a knot second derivative) `v_i` is accurate to a few `eps kappa_i` with
+//! `kappa = |A^-1| (|A| |v| + |b|)`: `eps` times the sum of the absolute values of what
+//! contributes to it, its own right-hand side and, through couplings that decay from knot
+//! to knot, those of its neighbours.  This holds for every grading of the knots (gaps that
+//! differ by any number of orders of magnitude) and every scale of the data, and no pivot
+//! can vanish, so construction cannot fail for finite data with strictly increasing
+//! abscissae.  What it does not give is relative accuracy of a knot value that is far
+//! smaller than its `kappa` because the contributions cancel: such a value is returned with
+//! an absolute error of a few `eps kappa_i`.
+//!
+//! # Range
+//!
+//! The slopes have the units `y / x` and can lie outside the floating-point range although the
+//! spline does not (`x = [0, 1e200]`, `y = [0, 1e-200]`).  The systems are therefore solved in
+//! arithmetic that cannot over- or underflow, see
+//! `numerical_stability_modules::extended_exponent::knot_slopes`: on plain numbers in units in
+//! which the largest gap and the largest ordinate difference lie in `[1, 2)` when all gaps and
+//! all non-zero differences are within `2^-169` of the largest (`f64`) and no slope comes out
+//! more than `2^-791` below these units (a component of the spline decays geometrically away
+//! from the data that excite it, by `2 - sqrt(3)` per knot on a uniform grid, and would leave
+//! the range of plain numbers after some hundred knots of constant data), and in
+//! extended-exponent arithmetic, in the same units, otherwise (both paths execute the same
+//! operations on the same mantissas and agree bit for bit).  One global scaling of plain
+//! numbers would not do in the second case: a gap or a difference more than the
+//! floating-point range below the largest one would vanish, and with it the shape of the
+//! spline next to it.  The slopes are returned in a form that holds them whatever their
+//! size.
 //!
 //! The resulting coefficients define cubic polynomials of the form:
 //! ```text
 //! y(x) = a + b(x-xᵢ) + c(x-xᵢ)² + d(x-xᵢ)³
 //! ```
 
+use super::moments;
+use super::systems::{EndCondition, PeriodicSystem, SplineSystem, Unknown};
 use super::types::SplineBoundaryCondition;
 use crate::error::{InterpolateError, InterpolateResult};
+use crate::numerical_stability_modules::extended_exponent::{
+    difference, knot_values, with_slices, HermitePieces, KnotSlopes, Point, Scalar, Segment, Xf,
+};
 use crate::traits::InterpolationFloat;
-use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
+use scirs2_core::ndarray::{Array2, ArrayView1};
 
-/// End condition of the slope system (one per end of the spline).
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum EndCondition<F> {
-    /// `S'` prescribed at the end.
-    FirstDerivative(F),
-    /// `S''` prescribed at the end.
-    SecondDerivative(F),
-    /// `S'''` continuous across the first / last interior knot.
-    NotAKnot,
-    /// End piece is a quadratic (`S''' = 0` on the end interval).
-    ParabolicRunout,
-}
-
-fn constant<F: InterpolationFloat>(v: f64) -> InterpolateResult<F> {
-    F::from_f64(v).ok_or_else(|| {
-        InterpolateError::ComputationError(format!("Failed to convert constant {v} to float type"))
-    })
-}
-
-/// Validate the knot vector and return the interval widths and secant slopes.
-fn widths_and_slopes<F: InterpolationFloat>(
+/// Validate the data of a spline: equal lengths, enough points, distinct abscissae.
+fn validate<F: InterpolationFloat>(
     x: &ArrayView1<F>,
     y: &ArrayView1<F>,
     min_points: usize,
     what: &str,
-) -> InterpolateResult<(Array1<F>, Array1<F>)> {
+) -> InterpolateResult<()> {
     let n = x.len();
     if y.len() != n {
         return Err(InterpolateError::invalid_input(
@@ -75,328 +94,48 @@ fn widths_and_slopes<F: InterpolationFloat>(
     if n < min_points {
         return Err(InterpolateError::insufficient_points(min_points, n, what));
     }
-    let mut h = Array1::<F>::zeros(n - 1);
-    let mut m = Array1::<F>::zeros(n - 1);
-    for i in 0..n - 1 {
-        let hi = x[i + 1] - x[i];
-        if hi.is_zero() || hi.is_nan() {
+    for i in 0..n.saturating_sub(1) {
+        if x[i + 1] == x[i] {
             return Err(InterpolateError::ComputationError(format!(
                 "Zero interval length in {what} computation"
             )));
         }
-        h[i] = hi;
-        m[i] = (y[i + 1] - y[i]) / hi;
     }
-    Ok((h, m))
+    Ok(())
 }
 
-/// Solve a tridiagonal system by Gaussian elimination with partial pivoting
-/// (the algorithm of LAPACK `?gtsv`).
-///
-/// `sub[i]` is the entry `(i+1, i)`, `diag[i]` the entry `(i, i)` and `sup[i]` the
-/// entry `(i, i+1)`.  All inputs are consumed.
-fn solve_tridiagonal_pivoted<F: InterpolationFloat>(
-    mut sub: Vec<F>,
-    mut diag: Vec<F>,
-    mut sup: Vec<F>,
-    mut rhs: Vec<F>,
-) -> InterpolateResult<Vec<F>> {
-    let m = diag.len();
-    if m == 0 {
-        return Ok(rhs);
-    }
-    if sub.len() + 1 != m || sup.len() + 1 != m || rhs.len() != m {
-        return Err(InterpolateError::ComputationError(
-            "Inconsistent tridiagonal system dimensions".to_string(),
-        ));
-    }
-    let singular = || {
-        InterpolateError::ComputationError(
-            "Singular tridiagonal system in cubic spline construction".to_string(),
-        )
-    };
-    // Second super-diagonal created by row interchanges.
-    let mut sup2 = vec![F::zero(); m.saturating_sub(2)];
-
-    for i in 0..m.saturating_sub(1) {
-        if diag[i].abs() >= sub[i].abs() {
-            // No row interchange.
-            if diag[i].is_zero() {
-                return Err(singular());
-            }
-            let fact = sub[i] / diag[i];
-            diag[i + 1] -= fact * sup[i];
-            rhs[i + 1] = rhs[i + 1] - fact * rhs[i];
-            sub[i] = F::zero();
-        } else {
-            // Interchange rows i and i+1.
-            let fact = diag[i] / sub[i];
-            diag[i] = sub[i];
-            let temp = diag[i + 1];
-            diag[i + 1] = sup[i] - fact * temp;
-            if i + 2 < m {
-                sup2[i] = sup[i + 1];
-                sup[i + 1] = -fact * sup2[i];
-            }
-            sup[i] = temp;
-            let rhs_i = rhs[i];
-            rhs[i] = rhs[i + 1];
-            rhs[i + 1] = rhs_i - fact * rhs[i + 1];
-        }
-    }
-    if diag[m - 1].is_zero() {
-        return Err(singular());
-    }
-
-    // Back substitution with the (up to) two super-diagonals.
-    rhs[m - 1] = rhs[m - 1] / diag[m - 1];
-    if m > 1 {
-        rhs[m - 2] = (rhs[m - 2] - sup[m - 2] * rhs[m - 1]) / diag[m - 2];
-    }
-    for i in (0..m.saturating_sub(2)).rev() {
-        rhs[i] = (rhs[i] - sup[i] * rhs[i + 1] - sup2[i] * rhs[i + 2]) / diag[i];
-    }
-    if rhs.iter().any(|v| !v.is_finite()) {
-        return Err(singular());
-    }
-    Ok(rhs)
-}
-
-/// Knot slopes for a non-periodic spline with the given end conditions.
-fn solve_slopes<F: InterpolationFloat>(
-    x: &ArrayView1<F>,
-    y: &ArrayView1<F>,
-    h: &Array1<F>,
-    m: &Array1<F>,
-    start: EndCondition<F>,
-    end: EndCondition<F>,
-) -> InterpolateResult<Array1<F>> {
-    let n = x.len();
-    let two = constant::<F>(2.0)?;
-    let three = constant::<F>(3.0)?;
-    let half = constant::<F>(0.5)?;
-
-    let (mut start, mut end) = (start, end);
-    if n == 2 {
-        // A single interval: not-a-knot is a convention, use the chord slope.
-        if start == EndCondition::NotAKnot {
-            start = EndCondition::FirstDerivative(m[0]);
-        }
-        if end == EndCondition::NotAKnot {
-            end = EndCondition::FirstDerivative(m[0]);
-        }
-    }
-    if n == 3 && start == EndCondition::NotAKnot && end == EndCondition::NotAKnot {
-        // Both not-a-knot conditions coincide; SciPy builds the parabola through the
-        // three points, which is exactly the parabolic-runout system for n = 3.
-        start = EndCondition::ParabolicRunout;
-        end = EndCondition::ParabolicRunout;
-    }
-
-    let mut sub = vec![F::zero(); n - 1];
-    let mut diag = vec![F::zero(); n];
-    let mut sup = vec![F::zero(); n - 1];
-    let mut rhs = vec![F::zero(); n];
-
-    for i in 1..n - 1 {
-        sub[i - 1] = h[i];
-        diag[i] = two * (h[i - 1] + h[i]);
-        sup[i] = h[i - 1];
-        rhs[i] = three * (h[i] * m[i - 1] + h[i - 1] * m[i]);
-    }
-
-    match start {
-        EndCondition::NotAKnot => {
-            let d = x[2] - x[0];
-            diag[0] = h[1];
-            sup[0] = d;
-            rhs[0] = ((h[0] + two * d) * h[1] * m[0] + h[0] * h[0] * m[1]) / d;
-        }
-        EndCondition::FirstDerivative(v) => {
-            diag[0] = F::one();
-            sup[0] = F::zero();
-            rhs[0] = v;
-        }
-        EndCondition::SecondDerivative(v) => {
-            diag[0] = two * h[0];
-            sup[0] = h[0];
-            rhs[0] = -half * v * h[0] * h[0] + three * (y[1] - y[0]);
-        }
-        EndCondition::ParabolicRunout => {
-            diag[0] = F::one();
-            sup[0] = F::one();
-            rhs[0] = two * m[0];
-        }
-    }
-
-    let last = n - 1;
-    match end {
-        EndCondition::NotAKnot => {
-            let d = x[last] - x[last - 2];
-            diag[last] = h[last - 2];
-            sub[last - 1] = d;
-            rhs[last] = (h[last - 1] * h[last - 1] * m[last - 2]
-                + (two * d + h[last - 1]) * h[last - 2] * m[last - 1])
-                / d;
-        }
-        EndCondition::FirstDerivative(v) => {
-            diag[last] = F::one();
-            sub[last - 1] = F::zero();
-            rhs[last] = v;
-        }
-        EndCondition::SecondDerivative(v) => {
-            diag[last] = two * h[last - 1];
-            sub[last - 1] = h[last - 1];
-            rhs[last] = half * v * h[last - 1] * h[last - 1] + three * (y[last] - y[last - 1]);
-        }
-        EndCondition::ParabolicRunout => {
-            diag[last] = F::one();
-            sub[last - 1] = F::one();
-            rhs[last] = two * m[last - 1];
-        }
-    }
-
-    Ok(Array1::from_vec(solve_tridiagonal_pivoted(
-        sub, diag, sup, rhs,
-    )?))
-}
-
-/// Knot slopes for a periodic spline (`y[0] == y[n-1]` is checked by the caller).
-fn solve_periodic_slopes<F: InterpolationFloat>(
-    h: &Array1<F>,
-    m: &Array1<F>,
-) -> InterpolateResult<Array1<F>> {
-    let n = h.len() + 1;
-    let two = constant::<F>(2.0)?;
-    let three = constant::<F>(3.0)?;
-
-    if n == 2 {
-        // y[0] == y[1]: the spline is the constant; slope is the (zero) chord slope.
-        return Ok(Array1::from_elem(2, m[0]));
-    }
-    if n == 3 {
-        // Two intervals: S' is the same at all three knots (SciPy's closed form).
-        let mut num = F::zero();
-        let mut den = F::zero();
-        for i in 0..2 {
-            num += m[i] / h[i];
-            den += F::one() / h[i];
-        }
-        return Ok(Array1::from_elem(3, num / den));
-    }
-
-    // Unknowns s_0 .. s_{n-2} (s_{n-1} = s_0).  The (n-1)x(n-1) cyclic system is
-    //   row i: h_i s_{i-1} + 2 (h_{i-1} + h_i) s_i + h_{i-1} s_{i+1} = 3 (h_i m_{i-1} + h_{i-1} m_i)
-    // with indices taken cyclically (h_{-1} = h_{n-2}, s_{-1} = s_{n-2}, s_{n-1} = s_0).
-    // Condensation: solve the leading (n-2)x(n-2) tridiagonal block for two right-hand
-    // sides, then recover s_{n-2} from the last row.
-    let k = n - 1; // size of the cyclic system
-    let hl = h[n - 2]; // h_{-1}
-    let ml = m[n - 2]; // m_{-1}
-    let mut full_rhs = vec![F::zero(); k];
-    full_rhs[0] = three * (h[0] * ml + hl * m[0]);
-    for (i, r) in full_rhs.iter_mut().enumerate().take(k).skip(1) {
-        *r = three * (h[i] * m[i - 1] + h[i - 1] * m[i]);
-    }
-
-    let c = k - 1; // size of the condensed block
-    let mut diag = vec![F::zero(); c];
-    let mut sub = vec![F::zero(); c - 1];
-    let mut sup = vec![F::zero(); c - 1];
-    diag[0] = two * (hl + h[0]);
-    if c > 1 {
-        sup[0] = hl;
-    }
-    for i in 1..c {
-        sub[i - 1] = h[i];
-        diag[i] = two * (h[i - 1] + h[i]);
-        if i + 1 < c {
-            sup[i] = h[i - 1];
-        }
-    }
-
-    let a_0_last = h[0]; // coefficient of s_{n-2} in row 0
-    let a_cm1_last = h[n - 4]; // coefficient of s_{n-2} in row n-3: h_{n-4}
-    let a_last_0 = h[n - 3]; // coefficient of s_0 (= s_{n-1}) in row n-2: h_{n-3}
-    let a_last_prev = h[n - 2]; // coefficient of s_{n-3} in row n-2: h_{n-2}
-    let a_last_last = two * (h[n - 3] + h[n - 2]);
-
-    let b1: Vec<F> = full_rhs[..c].to_vec();
-    let mut b2 = vec![F::zero(); c];
-    b2[0] = -a_0_last;
-    b2[c - 1] -= a_cm1_last;
-
-    let s1 = solve_tridiagonal_pivoted(sub.clone(), diag.clone(), sup.clone(), b1)?;
-    let s2 = solve_tridiagonal_pivoted(sub, diag, sup, b2)?;
-
-    let denom = a_last_last + a_last_0 * s2[0] + a_last_prev * s2[c - 1];
-    if denom.is_zero() {
-        return Err(InterpolateError::ComputationError(
-            "Singular periodic spline system".to_string(),
-        ));
-    }
-    let s_last = (full_rhs[k - 1] - a_last_0 * s1[0] - a_last_prev * s1[c - 1]) / denom;
-
-    let mut s = Array1::<F>::zeros(n);
-    for i in 0..c {
-        s[i] = s1[i] + s_last * s2[i];
-    }
-    s[n - 2] = s_last;
-    s[n - 1] = s[0];
-    Ok(s)
-}
-
-/// Power-basis coefficients `[a, b, c, d]` of each piece from the knot slopes
-/// (cubic Hermite form, identical to SciPy's `CubicHermiteSpline`).
-///
-/// Entries that overflow (or underflow) the floating-point range are stored as they
-/// come out (`±inf` / `0`); see [`coefficients_from_slopes`] for the strict variant.
-/// Evaluation never goes through these coefficients when the knots span an extreme
-/// range, it uses the scaled Hermite form of [`HermitePiece`] instead.
-pub(crate) fn power_basis_coefficients<F: InterpolationFloat>(
-    y: &ArrayView1<F>,
-    h: &Array1<F>,
-    m: &Array1<F>,
-    s: &Array1<F>,
-) -> InterpolateResult<Array2<F>> {
-    let two = constant::<F>(2.0)?;
-    let n_segments = h.len();
-    let mut coeffs = Array2::<F>::zeros((n_segments, 4));
-    for i in 0..n_segments {
-        let t = (s[i] + s[i + 1] - two * m[i]) / h[i];
-        coeffs[[i, 0]] = y[i];
-        coeffs[[i, 1]] = s[i];
-        coeffs[[i, 2]] = (m[i] - s[i]) / h[i] - t;
-        coeffs[[i, 3]] = t / h[i];
-    }
-    Ok(coeffs)
-}
-
-/// Strict variant of [`power_basis_coefficients`]: an error if any coefficient is not
-/// finite.
-fn coefficients_from_slopes<F: InterpolationFloat>(
-    y: &ArrayView1<F>,
-    h: &Array1<F>,
-    m: &Array1<F>,
-    s: &Array1<F>,
-) -> InterpolateResult<Array2<F>> {
-    let coeffs = power_basis_coefficients(y, h, m, s)?;
-    if coeffs.iter().any(|v| !v.is_finite()) {
-        return Err(InterpolateError::ComputationError(
-            "Non-finite cubic spline coefficients".to_string(),
-        ));
-    }
-    Ok(coeffs)
-}
-
-/// Interval widths, secant slopes and knot slopes of the spline with boundary
-/// condition `bc`.  Errors if the knot slopes (the only unknowns of the construction)
-/// are not finite.
-pub(crate) fn knot_slopes<F: InterpolationFloat>(
+/// Knot slopes `S'(x_i)` of the spline with boundary condition `bc`, in a form that holds
+/// them whatever their size.  Errors for invalid data (lengths, too few points, repeated or
+/// non-finite abscissae, non-finite ordinates or end-condition values).
+pub(crate) fn spline_knot_slopes<F: InterpolationFloat>(
     x: &ArrayView1<F>,
     y: &ArrayView1<F>,
     bc: SplineBoundaryCondition<F>,
-) -> InterpolateResult<(Array1<F>, Array1<F>, Array1<F>)> {
+) -> InterpolateResult<KnotSlopes<F>> {
+    spline_knot_values(x, y, bc, Unknown::Slopes)
+}
+
+/// Knot second derivatives `S''(x_i)` of the spline with boundary condition `bc`, from their
+/// own system (see `spline_modules::systems`), in a form that holds them whatever their
+/// size.
+pub(crate) fn spline_knot_moments<F: InterpolationFloat>(
+    x: &ArrayView1<F>,
+    y: &ArrayView1<F>,
+    bc: SplineBoundaryCondition<F>,
+) -> InterpolateResult<KnotSlopes<F>> {
+    spline_knot_values(x, y, bc, Unknown::Moments)
+}
+
+fn spline_knot_values<F: InterpolationFloat>(
+    x: &ArrayView1<F>,
+    y: &ArrayView1<F>,
+    bc: SplineBoundaryCondition<F>,
+    unknown: Unknown,
+) -> InterpolateResult<KnotSlopes<F>> {
+    let x_power = match unknown {
+        Unknown::Slopes => 1,
+        Unknown::Moments => 2,
+    };
     let (min_points, what, start, end) = match bc {
         SplineBoundaryCondition::Natural => (
             2,
@@ -429,28 +168,115 @@ pub(crate) fn knot_slopes<F: InterpolationFloat>(
             EndCondition::ParabolicRunout,
         ),
         SplineBoundaryCondition::Periodic => {
-            let (h, m) = widths_and_slopes(x, y, 2, "periodic cubic spline")?;
-            let s = solve_periodic_slopes(&h, &m)?;
-            return finite_slopes(h, m, s);
+            validate(x, y, 2, "periodic cubic spline")?;
+            return with_slices(x, y, |xs, ys| {
+                knot_values(xs, ys, &PeriodicSystem { unknown }, x_power)
+                    .map_err(|e| name_the_spacing(e, xs))
+            });
         }
     };
-    let (h, m) = widths_and_slopes(x, y, min_points, what)?;
-    let s = solve_slopes(x, y, &h, &m, start, end)?;
-    finite_slopes(h, m, s)
+    validate(x, y, min_points, what)?;
+    with_slices(x, y, |xs, ys| {
+        knot_values(
+            xs,
+            ys,
+            &SplineSystem {
+                start,
+                end,
+                unknown,
+            },
+            x_power,
+        )
+        .map_err(|e| name_the_spacing(e, xs))
+    })
 }
 
-fn finite_slopes<F: InterpolationFloat>(
-    h: Array1<F>,
-    m: Array1<F>,
-    s: Array1<F>,
-) -> InterpolateResult<(Array1<F>, Array1<F>, Array1<F>)> {
-    if s.iter().any(|v| !v.is_finite()) || m.iter().any(|v| !v.is_finite()) {
-        return Err(InterpolateError::ComputationError(
-            "Non-finite cubic spline slopes (the data range overflows the floating-point type)"
-                .to_string(),
+/// A vanished pivot of a spline system as an error that says what the knots look like.  The
+/// elimination cannot produce one for strictly increasing knots (every pivot is at least as
+/// large as an off-diagonal entry of its row, see `spline_modules::systems`); this is the
+/// truthful report should it happen all the same.
+fn name_the_spacing<F: InterpolationFloat>(error: InterpolateError, x: &[F]) -> InterpolateError {
+    match error {
+        InterpolateError::NumericalInstability { .. } => {
+            let mut smallest = F::infinity();
+            let mut largest = F::zero();
+            for w in x.windows(2) {
+                let gap = w[1] - w[0];
+                if gap < smallest {
+                    smallest = gap;
+                }
+                if gap > largest {
+                    largest = gap;
+                }
+            }
+            InterpolateError::NumericalInstability {
+                message: format!(
+                    "cubic spline: a pivot of the knot system vanished in the working \
+                     precision; the knot spacing ranges from {smallest:?} to {largest:?} over \
+                     {} knots",
+                    x.len()
+                ),
+            }
+        }
+        other => other,
+    }
+}
+
+/// Knot slopes of the natural cubic spline through `(x, y)` (the starting point of the Hyman
+/// filter).
+pub(crate) fn natural_spline_slopes<F: InterpolationFloat>(
+    x: &[F],
+    y: &[F],
+) -> InterpolateResult<KnotSlopes<F>> {
+    spline_knot_slopes(
+        &ArrayView1::from(x),
+        &ArrayView1::from(y),
+        SplineBoundaryCondition::Natural,
+    )
+}
+
+/// Power-basis coefficients `[a, b, c, d]` of each piece from the knot slopes
+/// (cubic Hermite form, the arrangement of SciPy's `CubicHermiteSpline`: exact for
+/// straight-line data), computed in extended-exponent arithmetic and converted at the end.
+///
+/// An entry outside the floating-point range comes out as `±inf` (or `0` / a subnormal
+/// number below it); see [`coefficients_from_slopes`] for the strict variant.  Nothing in the
+/// crate computes from these coefficients: every evaluation uses the scaled Hermite form of
+/// [`HermitePieces`].
+pub(crate) fn power_basis_coefficients<F: InterpolationFloat>(
+    x: &ArrayView1<F>,
+    y: &ArrayView1<F>,
+    s: &[Xf<F>],
+) -> Array2<F> {
+    let two = Xf::<F>::int(2);
+    let n_segments = x.len().saturating_sub(1);
+    let mut coeffs = Array2::<F>::zeros((n_segments, 4));
+    for i in 0..n_segments {
+        let h = difference(x[i], x[i + 1]);
+        let m = difference(y[i], y[i + 1]) / h;
+        let t = (s[i] + s[i + 1] - two * m) / h;
+        coeffs[[i, 0]] = y[i];
+        coeffs[[i, 1]] = s[i].to_f();
+        coeffs[[i, 2]] = ((m - s[i]) / h - t).to_f();
+        coeffs[[i, 3]] = (t / h).to_f();
+    }
+    coeffs
+}
+
+/// Strict variant of [`power_basis_coefficients`]: `Overflow` if a coefficient is not a
+/// finite number (it exceeds the floating-point range).
+fn coefficients_from_slopes<F: InterpolationFloat>(
+    x: &ArrayView1<F>,
+    y: &ArrayView1<F>,
+    s: &[Xf<F>],
+) -> InterpolateResult<Array2<F>> {
+    let coeffs = power_basis_coefficients(x, y, s);
+    if coeffs.iter().any(|v| !v.is_finite()) {
+        return Err(InterpolateError::overflow(
+            "cubic spline power-basis coefficients are not representable in the floating-point type",
         ));
     }
-    Ok((h, m, s))
+    Ok(coeffs)
 }
 
 /// One piece of a cubic spline in scaled cubic Hermite form.
@@ -465,74 +291,79 @@ fn finite_slopes<F: InterpolationFloat>(
 ///
 /// Every quantity has the units of `y` and no power of `h` is formed, so the piece is
 /// evaluated correctly for knot spacings anywhere in the floating-point range (the
-/// power basis needs `h^-3`, which under- or overflows for `h ~ 1e±100`).  The
-/// `k`-th derivative divides by `h` `k` times, one division at a time.
+/// power basis needs `h^-3`, which under- or overflows for `h ~ 1e±100`).  The numbers
+/// themselves are held divided by a power of two (see [`HermitePieces`]), so neither a
+/// slope outside the floating-point range nor ordinates next to its end disturb the
+/// evaluation.  The methods return an infinite number when the result is out of range.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct HermitePiece<F> {
-    pub(crate) y0: F,
-    pub(crate) h: F,
-    pub(crate) hs0: F,
-    pub(crate) q2: F,
-    pub(crate) q3: F,
+pub(crate) struct HermitePiece<'a, F> {
+    pieces: &'a HermitePieces<F>,
+    /// The knot second derivatives of the spline (the second and the third derivative are
+    /// taken from them, see `spline_modules::moments`); `None`: from the Hermite form.
+    moments: Option<&'a KnotSlopes<F>>,
+    segment: Segment<F>,
+    /// The piece whose knot second derivatives give the third derivative (see
+    /// `CubicSpline::third_derivative_piece`).
+    third: Segment<F>,
 }
 
-impl<F: InterpolationFloat> HermitePiece<F> {
-    pub(crate) fn new(y0: F, y1: F, h: F, s0: F, s1: F) -> Self {
-        let two = F::one() + F::one();
-        let three = two + F::one();
-        let d = y1 - y0;
-        let hs0 = h * s0;
-        let hs1 = h * s1;
+impl<'a, F: InterpolationFloat> HermitePiece<'a, F> {
+    pub(crate) fn new(
+        pieces: &'a HermitePieces<F>,
+        moments: Option<&'a KnotSlopes<F>>,
+        segment: Segment<F>,
+        third: Segment<F>,
+    ) -> Self {
         Self {
-            y0,
-            h,
-            hs0,
-            q2: three * d - two * hs0 - hs1,
-            q3: hs0 + hs1 - two * d,
+            pieces,
+            moments,
+            segment,
+            third,
         }
     }
 
     /// Value at the offset `dx = x - x_i` from the left knot.
     pub(crate) fn value(&self, dx: F) -> F {
-        let u = dx / self.h;
-        self.y0 + u * (self.hs0 + u * (self.q2 + u * self.q3))
+        self.pieces.value(
+            crate::numerical_stability_modules::extended_exponent::Form::Power,
+            &self.segment,
+            Point::Offset(dx),
+        )
     }
 
     /// `order`-th derivative (`order` in 1..=3) at the offset `dx` from the left knot.
     pub(crate) fn derivative(&self, dx: F, order: usize) -> F {
-        let two = F::one() + F::one();
-        let three = two + F::one();
-        let six = three + three;
-        let u = dx / self.h;
-        match order {
-            1 => (self.hs0 + u * (two * self.q2 + three * self.q3 * u)) / self.h,
-            2 => (two * self.q2 + six * self.q3 * u) / self.h / self.h,
-            3 => six * self.q3 / self.h / self.h / self.h,
-            _ => F::zero(),
+        match (self.moments, order) {
+            (Some(m), 2) => moments::second_derivative(m, &self.segment, Point::Offset(dx)),
+            (Some(m), 3) => moments::third_derivative(m, &self.third),
+            _ => self
+                .pieces
+                .derivative(&self.segment, Point::Offset(dx), order),
         }
     }
 
     /// `int_0^dx S` for the offset `dx` from the left knot.
     pub(crate) fn primitive(&self, dx: F) -> F {
-        let two = F::one() + F::one();
-        let three = two + F::one();
-        let four = two + two;
-        let u = dx / self.h;
-        self.y0 * dx + dx * u * (self.hs0 / two + u * (self.q2 / three + u * self.q3 / four))
+        self.pieces
+            .primitive(&self.segment, Point::Offset(dx))
+            .to_f()
+    }
+
+    /// The coefficients `[y_i, h s_i, q2, q3]` of the power form in `u` as plain numbers
+    /// (infinite / zero where one is out of range).
+    pub(crate) fn scaled_coefficients(&self) -> [F; 4] {
+        let c = self.pieces.power_coefficients(&self.segment);
+        [c[0].to_f(), c[1].to_f(), c[2].to_f(), c[3].to_f()]
     }
 }
 
 fn compute_with_ends<F: InterpolationFloat>(
     x: &ArrayView1<F>,
     y: &ArrayView1<F>,
-    start: EndCondition<F>,
-    end: EndCondition<F>,
-    min_points: usize,
-    what: &str,
+    bc: SplineBoundaryCondition<F>,
 ) -> InterpolateResult<Array2<F>> {
-    let (h, m) = widths_and_slopes(x, y, min_points, what)?;
-    let s = solve_slopes(x, y, &h, &m, start, end)?;
-    coefficients_from_slopes(y, &h, &m, &s)
+    let s = spline_knot_slopes(x, y, bc)?.to_vec();
+    coefficients_from_slopes(x, y, &s)
 }
 
 /// Compute the coefficients for a natural cubic spline
@@ -556,19 +387,16 @@ fn compute_with_ends<F: InterpolationFloat>(
 /// Returns an error if:
 /// - Fewer than 2 points or mismatched lengths
 /// - Any interval has zero length (duplicate x values)
-/// - Float conversion failures
+/// - The data are not finite
+/// - A coefficient exceeds the floating-point range ([`InterpolateError::Overflow`]; the
+///   same holds for the other `compute_*` functions of this module.  The spline itself may
+///   still be representable: [`CubicSpline`](super::core::CubicSpline) evaluates it in a
+///   scaled form)
 pub fn compute_natural_cubic_spline<F: InterpolationFloat>(
     x: &ArrayView1<F>,
     y: &ArrayView1<F>,
 ) -> InterpolateResult<Array2<F>> {
-    compute_with_ends(
-        x,
-        y,
-        EndCondition::SecondDerivative(F::zero()),
-        EndCondition::SecondDerivative(F::zero()),
-        2,
-        "natural cubic spline",
-    )
+    compute_with_ends(x, y, SplineBoundaryCondition::Natural)
 }
 
 /// Compute the coefficients for a not-a-knot cubic spline
@@ -597,14 +425,7 @@ pub fn compute_not_a_knot_cubic_spline<F: InterpolationFloat>(
     x: &ArrayView1<F>,
     y: &ArrayView1<F>,
 ) -> InterpolateResult<Array2<F>> {
-    compute_with_ends(
-        x,
-        y,
-        EndCondition::NotAKnot,
-        EndCondition::NotAKnot,
-        2,
-        "not-a-knot cubic spline",
-    )
+    compute_with_ends(x, y, SplineBoundaryCondition::NotAKnot)
 }
 
 /// Compute the coefficients for a clamped cubic spline
@@ -639,10 +460,7 @@ pub fn compute_clamped_cubic_spline<F: InterpolationFloat>(
     compute_with_ends(
         x,
         y,
-        EndCondition::FirstDerivative(left_deriv),
-        EndCondition::FirstDerivative(right_deriv),
-        2,
-        "clamped cubic spline",
+        SplineBoundaryCondition::Clamped(left_deriv, right_deriv),
     )
 }
 
@@ -650,8 +468,8 @@ pub fn compute_clamped_cubic_spline<F: InterpolationFloat>(
 ///
 /// Periodic boundary conditions: the value, first and second derivative agree at
 /// both ends, `S(x₀) = S(xₙ)`, `S'(x₀) = S'(xₙ)`, `S''(x₀) = S''(xₙ)`.  The cyclic
-/// tridiagonal system is solved exactly (condensation to a tridiagonal block plus a
-/// scalar correction).  The caller is responsible for checking `y[0] == y[n-1]`;
+/// tridiagonal system is solved by elimination without row interchanges, the last
+/// unknown being a border.  The caller is responsible for checking `y[0] == y[n-1]`;
 /// this function uses `y[n-1]` as given for the last piece.
 ///
 /// # Arguments
@@ -673,9 +491,7 @@ pub fn compute_periodic_cubic_spline<F: InterpolationFloat>(
     x: &ArrayView1<F>,
     y: &ArrayView1<F>,
 ) -> InterpolateResult<Array2<F>> {
-    let (h, m) = widths_and_slopes(x, y, 2, "periodic cubic spline")?;
-    let s = solve_periodic_slopes(&h, &m)?;
-    coefficients_from_slopes(y, &h, &m, &s)
+    compute_with_ends(x, y, SplineBoundaryCondition::Periodic)
 }
 
 /// Compute the coefficients for a cubic spline with specified second derivatives
@@ -709,10 +525,7 @@ pub fn compute_second_derivative_cubic_spline<F: InterpolationFloat>(
     compute_with_ends(
         x,
         y,
-        EndCondition::SecondDerivative(left_d2),
-        EndCondition::SecondDerivative(right_d2),
-        2,
-        "second derivative cubic spline",
+        SplineBoundaryCondition::SecondDerivative(left_d2, right_d2),
     )
 }
 
@@ -742,14 +555,7 @@ pub fn compute_parabolic_runout_cubic_spline<F: InterpolationFloat>(
     x: &ArrayView1<F>,
     y: &ArrayView1<F>,
 ) -> InterpolateResult<Array2<F>> {
-    compute_with_ends(
-        x,
-        y,
-        EndCondition::ParabolicRunout,
-        EndCondition::ParabolicRunout,
-        3,
-        "parabolic runout cubic spline",
-    )
+    compute_with_ends(x, y, SplineBoundaryCondition::ParabolicRunout)
 }
 
 #[cfg(test)]
@@ -757,18 +563,34 @@ mod tests {
     use super::*;
     use scirs2_core::ndarray::array;
 
+    /// A slope far above the range (gaps of 1e-303, data of 1e60) is not a singular system:
+    /// the slopes come out in extended-exponent form.
     #[test]
-    fn pivoted_tridiagonal_solves_non_dominant_system() {
-        // [[1, 4, 0], [3, 1, 2], [0, 5, 1]] x = [9, 11, 13] -> x = [1, 2, 3]
-        let s: Vec<f64> = solve_tridiagonal_pivoted(
-            vec![3.0, 5.0],
-            vec![1.0, 1.0, 1.0],
-            vec![4.0, 2.0],
-            vec![9.0, 11.0, 13.0],
-        )
-        .expect("solve");
-        for (got, want) in s.iter().zip([1.0, 2.0, 3.0]) {
-            assert!((got - want).abs() < 1e-14, "{got} vs {want}");
+    fn slopes_beyond_the_range_are_not_reported_as_singular() {
+        let x = array![3.5e-303_f64, 3.6e-303, 5.8e-302, 5.84e-302];
+        let y = array![2.6e60_f64, -1.7e59, -3.7e60, 2.6e60];
+        for bc in [
+            SplineBoundaryCondition::Natural,
+            SplineBoundaryCondition::NotAKnot,
+            SplineBoundaryCondition::Periodic,
+            SplineBoundaryCondition::ParabolicRunout,
+            SplineBoundaryCondition::Clamped(0.0, 0.0),
+        ] {
+            let s = spline_knot_slopes(&x.view(), &y.view(), bc)
+                .expect("slopes")
+                .to_vec();
+            assert_eq!(s.len(), 4);
+            // about 1e362: not a double
+            assert!(
+                s.iter().any(|v| v.to_f().is_infinite()),
+                "{bc:?}: {:?}",
+                s.iter().map(|v| v.to_f()).collect::<Vec<_>>()
+            );
+            // the power-basis coefficients are then not representable, and say so
+            assert!(matches!(
+                compute_with_ends(&x.view(), &y.view(), bc),
+                Err(InterpolateError::Overflow { .. })
+            ));
         }
     }
 
@@ -791,5 +613,81 @@ mod tests {
             "{d2_end} vs {}",
             2.0 * c[[0, 2]]
         );
+    }
+
+    /// A component of a spline decays geometrically away from the data that excite it.  On a
+    /// uniform grid the knot slopes of the natural spline through `y = [c, 0, 0, ...]`
+    /// satisfy `s_{i-1} + 4 s_i + s_{i+1} = 0` for `i >= 2`; the decaying solution of this
+    /// recurrence has the ratio `s_{i+1} / s_i = sqrt(3) - 2` (the growing one, excited at
+    /// the far end, is below `(2 - sqrt(3))^60` of it 30 knots before that end).  After some
+    /// hundred knots the slopes are smaller than the smallest number relative to the largest
+    /// secant.  They must keep their ratio, hence their digits, there, and so must the values
+    /// of the spline, which are normal numbers when `c` is large:
+    /// `S(x_i + 1/2) = (s_i - s_{i+1}) / 8` between two zero ordinates.
+    #[test]
+    fn decaying_slopes_keep_their_digits_below_the_range_of_the_frame() {
+        use super::super::core::CubicSpline;
+
+        // f64: (2 - sqrt(3))^i passes 2^-1074 at knot 566
+        let ratio = 3.0_f64.sqrt() - 2.0;
+        let n = 900;
+        let x: Vec<f64> = (0..n).map(|i| i as f64).collect();
+        let mut y = vec![0.0_f64; n];
+        y[0] = 2.0_f64.powi(1000);
+        let tol = 64.0 * n as f64 * f64::EPSILON;
+        let s = natural_spline_slopes(&x, &y).expect("slopes");
+        for i in (20..n - 40).step_by(7) {
+            let q = (s.get(i + 1) / s.get(i)).to_f();
+            assert!(
+                (q - ratio).abs() <= tol,
+                "f64 slopes at knot {i}: ratio {q}"
+            );
+        }
+        let spline =
+            CubicSpline::new(&ArrayView1::from(&x[..]), &ArrayView1::from(&y[..])).expect("spline");
+        for i in [100_usize, 560, 600, 800] {
+            let a = spline.evaluate(i as f64 + 0.5).expect("value");
+            let b = spline.evaluate(i as f64 + 1.5).expect("value");
+            assert!(
+                a.is_normal() && b.is_normal(),
+                "f64 values at knot {i}: {a}, {b}"
+            );
+            assert!(
+                (b / a - ratio).abs() <= tol,
+                "f64 values at knot {i}: {}",
+                b / a
+            );
+        }
+
+        // f32: the ratio passes 2^-149 at knot 79
+        let ratio = 3.0_f32.sqrt() - 2.0;
+        let n = 200;
+        let x: Vec<f32> = (0..n).map(|i| i as f32).collect();
+        let mut y = vec![0.0_f32; n];
+        y[0] = 2.0_f32.powi(100);
+        let tol = 64.0 * n as f32 * f32::EPSILON;
+        let s = natural_spline_slopes(&x, &y).expect("slopes");
+        for i in (20..n - 40).step_by(7) {
+            let q = (s.get(i + 1) / s.get(i)).to_f();
+            assert!(
+                (q - ratio).abs() <= tol,
+                "f32 slopes at knot {i}: ratio {q}"
+            );
+        }
+        let spline =
+            CubicSpline::new(&ArrayView1::from(&x[..]), &ArrayView1::from(&y[..])).expect("spline");
+        for i in [30_usize, 70, 80, 100] {
+            let a = spline.evaluate(i as f32 + 0.5).expect("value");
+            let b = spline.evaluate(i as f32 + 1.5).expect("value");
+            assert!(
+                a.is_normal() && b.is_normal(),
+                "f32 values at knot {i}: {a}, {b}"
+            );
+            assert!(
+                (b / a - ratio).abs() <= tol,
+                "f32 values at knot {i}: {}",
+                b / a
+            );
+        }
     }
 }

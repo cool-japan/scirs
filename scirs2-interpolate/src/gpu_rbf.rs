@@ -18,6 +18,8 @@
 //! mirroring the thread-block pattern of GPU dispatch.
 
 use crate::error::InterpolateError;
+use crate::numerical_stability_modules::dense::LuFactorization;
+use scirs2_core::ndarray::{Array1, Array2};
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -142,7 +144,7 @@ impl GpuRbfSolver {
             &self.config.dispatch,
         );
 
-        let w = solve_linear_system(&mat, values, n)?;
+        let w = solve_rbf_system(&mat, values, n)?;
 
         self.points = points.to_vec();
         self.weights = w;
@@ -270,6 +272,8 @@ pub fn build_rbf_matrix(
                 .map(|start| start..n.min(start + block))
                 .collect()
         }
+        // a one-element Vec of row ranges is intended: one chunk covering all rows
+        #[allow(clippy::single_range_in_vec_init)]
         GpuDispatch::Cpu => vec![0..n],
     };
 
@@ -286,7 +290,36 @@ pub fn build_rbf_matrix(
     mat
 }
 
+/// Solve the RBF collocation system `A x = b` with the condition rule of the RBF family
+/// ([`LuFactorization::factor_checked`]): refused with
+/// [`InterpolateError::NumericalInstability`] when a pivot is at rounding level or the
+/// estimated 1-norm condition number exceeds `1/eps`; the solution is iteratively refined.
+fn solve_rbf_system(a: &[f64], b: &[f64], n: usize) -> Result<Vec<f64>, InterpolateError> {
+    if a.len() != n * n || b.len() != n {
+        return Err(InterpolateError::ShapeMismatch {
+            expected: format!("{n}x{n} matrix and {n} right-hand side entries"),
+            actual: format!(
+                "{} matrix entries and {} right-hand side entries",
+                a.len(),
+                b.len()
+            ),
+            object: "gpu_rbf linear system".into(),
+        });
+    }
+    let matrix = Array2::from_shape_vec((n, n), a.to_vec())
+        .map_err(|e| InterpolateError::ComputationError(format!("gpu_rbf: {e}")))?;
+    let rhs = Array1::from_vec(b.to_vec());
+    let (lu, _condition) = LuFactorization::factor_checked(&matrix.view())?;
+    let solution = lu.solve_refined(&matrix.view(), &rhs.view(), 3)?;
+    Ok(solution.to_vec())
+}
+
 /// Solve the linear system A x = b using partial-pivot Gaussian elimination.
+///
+/// This is the plain pivot-tested solver (no condition rule); [`GpuRbfSolver::fit`] uses the
+/// rule of the RBF family instead (`solve_rbf_system`).  Its other callers (the Gaussian-process
+/// acquisition functions of `active_learning`, the normal equations of `physics_interp`) keep
+/// their behaviour.
 ///
 /// `a` is stored row-major with shape n×n. Returns the solution vector x.
 ///

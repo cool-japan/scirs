@@ -15,7 +15,8 @@ mean).  Every case is solved twice at 60 digits: by the formulas above and by
 the augmented system ``[[K, 1], [1', 0]] [lambda; m] = [k*; 1]`` with
 ``f = lambda' y`` and ``v = sigma_sq - lambda' k* - m``; the two must agree to
 1e-40.  The 2-norm condition number of ``K`` is recorded so that a test can
-scale its tolerance.
+scale its tolerance, and the exact 1-norm condition number
+``|K|_1 |K^-1|_1`` as the reference for ``KrigingInterpolator::condition_number``.
 
 Covariance functions (r = Euclidean distance, t = r / length_scale):
     squared_exponential  sigma_sq exp(-t^2)
@@ -138,7 +139,8 @@ def solve_case(case):
     with mp.workdps(60):
         sv = mpmath.svd_r(k, compute_uv=False)
         cond = max(sv) / min(sv)
-    return mu, preds, variances, cond
+        cond_one = mpmath.mnorm(k, 1) * mpmath.mnorm(mpmath.inverse(k), 1)
+    return mu, preds, variances, cond, cond_one
 
 
 def fmt(v):
@@ -208,6 +210,55 @@ CASES = [
 ]
 
 
+def twin_case(name, kind, n, offset, twin_of, insert_at, gap, length_scale, alpha=1.0):
+    # n scattered points and a copy of point `twin_of` moved by (gap, gap), inserted at
+    # position `insert_at`: the covariance matrix has two nearly equal rows, the commonest
+    # way a kriging system becomes ill-conditioned
+    xs = points(n, 2, offset)
+    twin = [xs[twin_of][0] + gap, xs[twin_of][1] + gap]
+    xs.insert(insert_at, twin)
+    ys = [field(p) for p in xs]
+    return {
+        "name": name, "covariance": kind, "sigma_sq": 1.0, "length_scale": length_scale,
+        "nugget": 0.0, "alpha": alpha, "points": xs, "values": ys, "gap": gap,
+    }
+
+
+# gaps chosen per covariance so that the 1-norm condition numbers run from about 1e5 to 1e13:
+# the exponential covariance loses 1 - C(r) ~ r / l at a twin, the smoother ones ~ (r / l)^2
+TWIN_CASES = (
+    [twin_case("twin_exp_n%d_g%g_t%d_i%d" % (n, gap, twin_of, insert_at), "exponential",
+               n, 50 + n, twin_of, insert_at, gap, 0.3)
+     for n in (14, 41)
+     for gap in (1e-6, 1e-9, 1e-12)
+     for twin_of, insert_at in ((2, n), (n - 1, 0), (3, 4))]
+    + [twin_case("twin_matern32_n%d_g%g" % (n, gap), "matern32", n, 60 + n, 0, n, gap, 0.4)
+       for n in (14, 41) for gap in (1e-3, 3e-5, 1e-6)]
+    + [twin_case("twin_matern52_n%d_g%g" % (n, gap), "matern52", n, 70 + n, n // 2, n, gap, 0.25)
+       for n in (14, 41) for gap in (1e-3, 3e-5)]
+    + [twin_case("twin_sqexp_n14_g%g" % gap, "squared_exponential", 14, 84, 5, 14, gap, 0.15)
+       for gap in (1e-3, 1e-4)]
+    + [twin_case("twin_rq_n14_g%g" % gap, "rational_quadratic", 14, 94, 7, 3, gap, 0.2, alpha=0.7)
+       for gap in (1e-3, 1e-5)]
+    + [twin_case("twin_exp_n90_g1e-09", "exponential", 90, 140, 0, 90, 1e-9, 0.3)]
+)
+
+
+def condition_one(case):
+    # exact 1-norm condition number of the covariance matrix of a twin case
+    kind = case["covariance"]
+    sigma_sq, ell = mpf(case["sigma_sq"]), mpf(case["length_scale"])
+    alpha = mpf(case["alpha"])
+    xs = case["points"]
+    n = len(xs)
+    with mp.workdps(50):
+        k = mpmath.matrix(n, n)
+        for i in range(n):
+            for j in range(n):
+                k[i, j] = covariance(kind, distance(xs[i], xs[j]), sigma_sq, ell, alpha)
+        return mpmath.mnorm(k, 1) * mpmath.mnorm(mpmath.inverse(k), 1)
+
+
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     out_path = os.path.normpath(
@@ -215,7 +266,7 @@ def main():
     )
     rows = []
     for case in CASES:
-        mu, preds, variances, cond = solve_case(case)
+        mu, preds, variances, cond, cond_one = solve_case(case)
         row = dict(case)
         for key in ("sigma_sq", "length_scale", "nugget", "alpha"):
             row[key] = repr(float(case[key]))
@@ -226,22 +277,45 @@ def main():
         row["predictions"] = [fmt(v) for v in preds]
         row["variances"] = [fmt(v) for v in variances]
         row["condition_number"] = mpmath.nstr(cond, 6)
+        row["condition_number_1"] = fmt(cond_one)
         rows.append(row)
         print("%-22s n=%2d dim=%d cond(K)=%-10s mean=%s  var range [%s, %s]" % (
             case["name"], len(case["points"]), len(case["points"][0]), mpmath.nstr(cond, 4),
             mpmath.nstr(mu, 8), mpmath.nstr(min(variances), 4), mpmath.nstr(max(variances), 4)))
+    twins = []
+    for case in TWIN_CASES:
+        cond_one = condition_one(case)
+        # every twin case must be far inside what the library accepts (1/eps = 4.5e15)
+        if not (mpf(10) ** 4 < cond_one < mpf(10) ** 14):
+            raise RuntimeError("%s: condition number %s outside the intended range" % (
+                case["name"], mpmath.nstr(cond_one, 4)))
+        row = {
+            "name": case["name"], "covariance": case["covariance"],
+            "sigma_sq": repr(float(case["sigma_sq"])),
+            "length_scale": repr(float(case["length_scale"])),
+            "nugget": repr(float(case["nugget"])), "alpha": repr(float(case["alpha"])),
+            "gap": repr(float(case["gap"])),
+            "points": [[repr(c) for c in p] for p in case["points"]],
+            "values": [repr(v) for v in case["values"]],
+            "condition_number_1": fmt(cond_one),
+        }
+        twins.append(row)
+        print("%-30s n=%2d cond_1(K)=%s" % (case["name"], len(case["points"]), mpmath.nstr(cond_one, 6)))
     document = {
         "meta": {
             "generator": "scripts/reference_values/gen_interpolate_kriging.py",
             "mpmath": mpmath.__version__,
             "note": "ordinary kriging (unknown constant mean); prediction and variance of the noise-free field; 17 significant digits",
+            "twins": "covariance matrices with two nearly coincident points: exact 1-norm condition number (50 digits) of the matrix of the exact covariances",
         },
         "cases": rows,
+        "twins": twins,
     }
     with open(out_path, "w", encoding="utf-8") as handle:
         json.dump(document, handle, indent=1)
         handle.write("\n")
-    print("wrote %s: %d cases" % (os.path.relpath(out_path, os.path.join(here, "..", "..")), len(rows)))
+    print("wrote %s: %d cases, %d twin cases" % (
+        os.path.relpath(out_path, os.path.join(here, "..", "..")), len(rows), len(twins)))
 
 
 if __name__ == "__main__":

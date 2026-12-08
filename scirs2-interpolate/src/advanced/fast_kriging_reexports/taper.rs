@@ -444,12 +444,14 @@ impl<F: EnhancedKrigingFloat> TaperModel<F> {
         }
         let factor =
             SparseCholesky::factor(n, &upper_ptr, &upper_rows, &upper_values).map_err(|pivot| {
-                InterpolateError::ComputationError(format!(
+                InterpolateError::NumericalInstability {
+                    message: format!(
                     "tapered kriging: the tapered covariance matrix is not positive definite to \
                      working precision (pivot of sample point {}; coincident or nearly \
                      coincident points): {NOT_POSITIVE_DEFINITE_ADVICE}",
                     order[pivot]
-                ))
+                ),
+                }
             })?;
 
         let p = trend.len();

@@ -7,12 +7,17 @@
 //!
 //! ## 🎯 Key Features
 //!
-//! - **SciPy Compatibility**: Drop-in replacement for `scipy.interpolate` functions
+//! - **SciPy Compatibility**: counterparts of the `scipy.interpolate` functions; the table in
+//!   [`scipy_compatibility`] says, name by name, which are compared with SciPy 1.17.0 by a
+//!   reference test, which exist without such a comparison and which are absent
 //! - **Comprehensive Methods**: Splines, B-splines, NURBS, Bézier, RBF, Kriging, and more
 //! - **High Dimensions**: Efficient N-D interpolation with sparse grids and tensor products
 //! - **Advanced Features**: Physics-informed, uncertainty quantification, adaptive sampling
 //! - **GPU Acceleration**: CUDA/ROCm for large-scale scattered data interpolation
-//! - **Production Ready**: Streaming interpolation, memory optimization, stress-tested
+//! - **Verification status**: the 1-D methods, B-splines, RBF, kriging, local regression,
+//!   scattered-data and streaming modules are pinned to SciPy / mpmath reference tables
+//!   (`tests/*_reference.rs`); modules without such a test have not been audited to that
+//!   standard
 //! - **Type Safety**: Compile-time guarantees preventing interpolation errors
 //!
 //! ## 📦 Module Overview
@@ -309,13 +314,14 @@
 //!   * Outlier detection and robust temporal smoothing
 //!   * Uncertainty estimation for time-dependent predictions
 //!   * Holiday and event-aware interpolation strategies
-//! * Streaming interpolation for online systems (`streaming` module):
-//!   * Online learning with incremental model updates
-//!   * Bounded memory usage for continuous operation
-//!   * Real-time predictions with microsecond latency
-//!   * Adaptive models that handle concept drift
-//!   * Built-in outlier detection and quality control
-//!   * Multiple streaming methods (splines, RBF, ensemble)
+//! * Streaming interpolation for online systems (`streaming`, `streaming_online` modules,
+//!   `physics_informed::StreamingRbf`):
+//!   * The exact model of a sliding window of the most recent samples after every update:
+//!     natural cubic spline, Gaussian / inverse-multiquadric kernel interpolant or smoother
+//!     (explicit nugget), fixed convex ensemble
+//!   * Kernel models updated by Cholesky extension and rank-one updates, refused (atomically)
+//!     when the 1-norm condition number exceeds 1/eps; power function as uncertainty
+//!   * Bounded memory (window size); duplicates replace the stored sample; no clock in the library
 //! * Geospatial interpolation methods (`geospatial` module):
 //!   * Geographic coordinate handling (latitude/longitude, projections)
 //!   * Spherical interpolation with great circle distances
@@ -450,6 +456,7 @@ pub mod scattered_nd;
 
 // Advanced spline calculus, monotone interpolation, RBF, and rational interpolation
 pub mod monotone;
+pub mod polynomial_interpolation;
 pub mod rational_interpolation;
 pub mod rbf_interpolation;
 pub mod spline_calculus;
@@ -593,8 +600,8 @@ pub use benchmarking::{
 };
 pub use bezier::{bernstein, compute_bernstein_all, BezierCurve, BezierSurface};
 pub use bivariate::{
-    BivariateInterpolator, BivariateSpline, RectBivariateSpline, SmoothBivariateSpline,
-    SmoothBivariateSplineBuilder,
+    BivariateInterpolator, BivariateSpline, LSQBivariateSpline, RectBivariateSpline,
+    SmoothBivariateSpline, SmoothBivariateSplineBuilder, SurfaceFitStatus,
 };
 pub use boundarymode::{
     make_antisymmetric_boundary, make_linear_gradient_boundary, make_periodic_boundary,
@@ -853,10 +860,10 @@ pub use scipy_compatibility::{
 pub use streaming::{
     make_ensemble_streaming_interpolator, make_online_spline_interpolator,
     make_streaming_rbf_interpolator, EnsembleStreamingInterpolator, OnlineSplineInterpolator,
-    StreamingConfig, StreamingInterpolator, StreamingMethod, StreamingPoint,
-    StreamingRBFInterpolator, StreamingStats,
+    StreamingConfig, StreamingInterpolator, StreamingPoint, StreamingRBFInterpolator,
+    StreamingStats,
 };
-pub use streaming_online::{OnlineConfig, OnlineRbfInterpolator, UpdateStrategy};
+pub use streaming_online::{OnlineConfig, OnlineRbfInterpolator, PointOutcome, UpdateStrategy};
 pub use structured_matrix::{
     create_bspline_band_matrix, solve_band_system, solve_sparse_system,
     solve_structured_least_squares, BandMatrix, CSRMatrix,

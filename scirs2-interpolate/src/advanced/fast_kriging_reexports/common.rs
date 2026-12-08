@@ -13,7 +13,9 @@ use crate::advanced::enhanced_kriging::model::{
 };
 use crate::advanced::enhanced_kriging::trend::TrendBasis;
 use crate::advanced::enhanced_kriging::{EnhancedKrigingFloat, TrendFunction};
-use crate::advanced::kriging::{cholesky_lower, correlation, CovarianceFunction};
+use crate::advanced::kriging::{
+    cholesky_lower, condition_limit, correlation, spd_condition_estimate, CovarianceFunction,
+};
 use crate::error::{InterpolateError, InterpolateResult};
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
 
@@ -94,6 +96,19 @@ impl<F: EnhancedKrigingFloat> PointSet<F> {
     }
 }
 
+/// Prefix an error with where it happened, keeping a singular system
+/// recognizable as [`InterpolateError::NumericalInstability`].
+pub(super) fn with_context(error: InterpolateError, context: String) -> InterpolateError {
+    match error {
+        InterpolateError::NumericalInstability { message } => {
+            InterpolateError::NumericalInstability {
+                message: format!("{context}: {message}"),
+            }
+        }
+        other => InterpolateError::ComputationError(format!("{context}: {other}")),
+    }
+}
+
 /// `Σ a_i b_i`
 pub(super) fn dot<F: EnhancedKrigingFloat>(a: &[F], b: &[F]) -> F {
     let mut total = F::zero();
@@ -119,10 +134,16 @@ pub(super) struct LowerFactor<F> {
 }
 
 impl<F: EnhancedKrigingFloat> LowerFactor<F> {
-    /// Cholesky factor of a symmetric matrix; `None` when the matrix is not
-    /// positive definite to working precision
+    /// Cholesky factor of a symmetric matrix; `None` when the matrix is
+    /// numerically singular: not positive definite to working precision, or
+    /// with an estimated 1-norm condition number above `1/ε` (pivots alone do
+    /// not reveal that; see [`crate::advanced::kriging::condition_limit`])
     pub(super) fn cholesky(a: &Array2<F>) -> Option<Self> {
         let factor = cholesky_lower(a)?;
+        let condition = spd_condition_estimate(a, &factor);
+        if condition.is_nan() || condition > condition_limit::<F>() {
+            return None;
+        }
         Some(Self {
             n: factor.nrows(),
             data: factor.iter().copied().collect(),
@@ -256,17 +277,16 @@ impl<F: EnhancedKrigingFloat> TrendFit<F> {
         }
         let matrix = Array2::from_shape_vec((n, p), whitened_trend.clone())
             .map_err(|e| InterpolateError::ComputationError(format!("trend matrix: {e}")))?;
-        let (r_factor, rotated) =
-            householder_least_squares(matrix, Array1::from(whitened_values.clone())).ok_or_else(
-                || {
-                    InterpolateError::ComputationError(
-                        "the trend functions are linearly dependent at the sample points of the \
+        let (r_factor, rotated) = householder_least_squares(
+            matrix,
+            Array1::from(whitened_values.clone()),
+        )
+        .ok_or_else(|| InterpolateError::NumericalInstability {
+            message: "the trend functions are linearly dependent at the sample points of the \
                          model (too few points for the trend, or points on a line / plane): use \
                          a simpler trend or more points (neighbours)"
-                            .to_string(),
-                    )
-                },
-            )?;
+                .to_string(),
+        })?;
         let beta: Vec<F> = solve_upper(
             &r_factor,
             &rotated.slice(scirs2_core::ndarray::s![..p]).to_owned(),
@@ -433,11 +453,13 @@ impl<F: EnhancedKrigingFloat> DenseModel<F> {
             }
         }
         let factor = LowerFactor::cholesky(&matrix).ok_or_else(|| {
-            InterpolateError::ComputationError(format!(
-                "the kriging covariance matrix of {m} points is not positive definite to \
+            InterpolateError::NumericalInstability {
+                message: format!(
+                    "the kriging covariance matrix of {m} points is not positive definite to \
                  working precision (coincident or nearly coincident points): \
                  {NOT_POSITIVE_DEFINITE_ADVICE}"
-            ))
+                ),
+            }
         })?;
         let trend = Trend::new(trend_fn, points)?;
         let p = trend.len();

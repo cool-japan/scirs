@@ -17,13 +17,32 @@
 //! P^{(j)}(x_i) = y_{i,j}   for all (i,j) with E[i][j] = 1
 //! ```
 //!
+//! The polynomial is unique when the `N x N` collocation matrix is nonsingular; a singular
+//! condition set (Polya condition violated, repeated or dependent conditions) is an error.  For the
+//! standard Hermite case (consecutive derivatives `0..m_i` at every node) the result is
+//! `scipy.interpolate.KroghInterpolator` data.
+//!
 //! ## Polya Conditions
 //!
 //! For the Hermite-Birkhoff problem to be solvable, the Polya conditions
 //! must be satisfied: for each `k = 0, 1, ..., N-1`, the number of
-//! specified conditions of derivative order `<= k` must be `>= k + 1`.
+//! specified conditions of derivative order `<= k` must be `>= k + 1`.  They are necessary, not
+//! sufficient: `f(0), f'(1), f(2)` satisfies them and is singular (degree 2 cannot match three
+//! independent values of that kind).
+//!
+//! ## Numerics
+//!
+//! The collocation system is solved in the Chebyshev basis of the shifted, scaled variable
+//! `u = (x - s) / r` (`s` the midpoint and `r` the half width of the node range, so that the nodes
+//! lie in `[-1, 1]`) with row equilibration and LU with partial pivoting.  Compared with the
+//! monomial basis about 0 this removes the dependence on the position and units of the nodes: the
+//! result is invariant under scaling the points by `2^a` and the values by `2^b` (with
+//! `y_{i,j} -> 2^{b - a j} y_{i,j}`) bit for bit.  A pivot below `64 N eps` of the (equilibrated)
+//! column magnitude means that the collocation matrix is singular to working precision and is
+//! reported as an error.
 
 use crate::error::{InterpolateError, InterpolateResult};
+use std::cmp::Ordering;
 
 /// Represents a single interpolation condition: at a given point,
 /// match a specific derivative order to a given value.
@@ -65,6 +84,10 @@ pub struct InterpolationCondition {
 pub struct HermiteBirkhoff {
     /// Polynomial coefficients in monomial basis: c[0] + c[1]*x + c[2]*x^2 + ...
     coefficients: Vec<f64>,
+    /// Chebyshev coefficients `b_m` of `P(x) = sum_m b_m T_m(u)`, `u = (x - shift) / scale`.
+    cheb: Vec<f64>,
+    shift: f64,
+    scale: f64,
 }
 
 /// Check Polya conditions for the Hermite-Birkhoff problem.
@@ -109,33 +132,40 @@ pub fn check_polya_conditions(conditions: &[InterpolationCondition]) -> Interpol
     Ok(())
 }
 
-/// Compute `k!` (factorial) as f64, for moderate `k`.
-fn factorial(k: usize) -> f64 {
-    let mut result = 1.0;
-    for i in 2..=k {
-        result *= i as f64;
+/// Table `t[k][m] = T_m^{(k)}(u)` of the derivatives of the Chebyshev polynomials of the first
+/// kind, `k = 0..=max_order`, `m = 0..n`, from
+/// `T_{m+1}^{(k)} = 2 u T_m^{(k)} + 2 k T_m^{(k-1)} - T_{m-1}^{(k)}`.
+fn chebyshev_derivative_table(u: f64, n: usize, max_order: usize) -> Vec<Vec<f64>> {
+    let mut table = vec![vec![0.0_f64; n]; max_order + 1];
+    for (k, row) in table.iter_mut().enumerate() {
+        if n > 0 {
+            row[0] = if k == 0 { 1.0 } else { 0.0 };
+        }
+        if n > 1 {
+            row[1] = match k {
+                0 => u,
+                1 => 1.0,
+                _ => 0.0,
+            };
+        }
     }
-    result
+    for m in 1..n.saturating_sub(1) {
+        for k in 0..=max_order {
+            let lower = if k > 0 { table[k - 1][m] } else { 0.0 };
+            table[k][m + 1] = 2.0 * u * table[k][m] + 2.0 * (k as f64) * lower - table[k][m - 1];
+        }
+    }
+    table
 }
 
-/// Compute the `j`-th derivative of the monomial `x^m` evaluated at `x`,
-/// i.e., `d^j/dx^j [x^m] = m!/(m-j)! * x^{m-j}` for `j <= m`, or `0` otherwise.
-fn monomial_derivative(m: usize, j: usize, x: f64) -> f64 {
-    if j > m {
-        return 0.0;
-    }
-    let coeff = factorial(m) / factorial(m - j);
-    coeff * x.powi((m - j) as i32)
-}
-
-/// Solve a dense linear system using Gaussian elimination with partial pivoting.
+/// Solve the dense system `a x = b` (row-major `n x n`) by LU with partial pivoting.  A pivot below
+/// `64 n eps` times the largest entry of its (original) column is a singular matrix.  The rows
+/// must have been equilibrated by the caller.
 fn solve_system(a: &[Vec<f64>], b: &[f64]) -> InterpolateResult<Vec<f64>> {
     let n = b.len();
     if n == 0 {
         return Ok(vec![]);
     }
-
-    // Build augmented matrix
     let mut aug: Vec<Vec<f64>> = Vec::with_capacity(n);
     for i in 0..n {
         let mut row = Vec::with_capacity(n + 1);
@@ -143,56 +173,99 @@ fn solve_system(a: &[Vec<f64>], b: &[f64]) -> InterpolateResult<Vec<f64>> {
         row.push(b[i]);
         aug.push(row);
     }
+    let col_scale: Vec<f64> = (0..n)
+        .map(|j| (0..n).fold(0.0_f64, |m, i| m.max(a[i][j].abs())))
+        .collect();
+    let tol_factor = 64.0 * n as f64 * f64::EPSILON;
 
-    // Forward elimination
     for col in 0..n {
         let mut max_abs = aug[col][col].abs();
         let mut max_row = col;
-        for row in (col + 1)..n {
-            let abs_val = aug[row][col].abs();
+        for (row, r) in aug.iter().enumerate().skip(col + 1) {
+            let abs_val = r[col].abs();
             if abs_val > max_abs {
                 max_abs = abs_val;
                 max_row = row;
             }
         }
-
-        if max_abs < 1e-14 {
+        // a NaN pivot is rejected as well
+        if max_abs.is_nan() || max_abs <= tol_factor * col_scale[col] {
             return Err(InterpolateError::LinalgError(
-                "singular system in Hermite-Birkhoff interpolation (conditions may be incompatible)"
+                "singular system in Hermite-Birkhoff interpolation (the conditions are dependent \
+                 or incompatible: the collocation matrix is singular to working precision)"
                     .to_string(),
             ));
         }
-
         if max_row != col {
             aug.swap(col, max_row);
         }
-
-        let pivot = aug[col][col];
-        for row in (col + 1)..n {
-            let factor = aug[row][col] / pivot;
-            for j in col..=n {
-                let val = aug[col][j];
-                aug[row][j] -= factor * val;
+        let pivot_row: Vec<f64> = aug[col][col..].to_vec();
+        let pivot = pivot_row[0];
+        for row in aug.iter_mut().skip(col + 1) {
+            let factor = row[col] / pivot;
+            if factor != 0.0 {
+                for (dst, &src) in row[col..].iter_mut().zip(&pivot_row) {
+                    *dst -= factor * src;
+                }
             }
         }
     }
 
-    // Back substitution
     let mut x = vec![0.0; n];
     for i in (0..n).rev() {
         let mut sum = aug[i][n];
         for j in (i + 1)..n {
             sum -= aug[i][j] * x[j];
         }
-        if aug[i][i].abs() < 1e-14 {
-            return Err(InterpolateError::LinalgError(
-                "zero pivot in Hermite-Birkhoff back substitution".to_string(),
-            ));
-        }
         x[i] = sum / aug[i][i];
     }
-
     Ok(x)
+}
+
+/// Monomial coefficients (in `x`) of `sum_m b_m T_m((x - shift) / scale)`.
+fn monomial_coefficients(cheb: &[f64], shift: f64, scale: f64) -> Vec<f64> {
+    let n = cheb.len();
+    // Chebyshev -> monomial in u: T_{m+1} = 2 u T_m - T_{m-1}
+    let mut in_u = vec![0.0_f64; n];
+    let mut t_prev = vec![0.0_f64; n];
+    let mut t_curr = vec![0.0_f64; n];
+    t_prev[0] = 1.0;
+    in_u[0] += cheb[0] * 1.0;
+    if n > 1 {
+        t_curr[1] = 1.0;
+        in_u[1] += cheb[1];
+    }
+    for (m, &cm) in cheb.iter().enumerate().skip(2) {
+        let mut t_next = vec![0.0_f64; n];
+        for k in 0..n - 1 {
+            t_next[k + 1] += 2.0 * t_curr[k];
+        }
+        for k in 0..n {
+            t_next[k] -= t_prev[k];
+        }
+        for k in 0..n {
+            in_u[k] += cm * t_next[k];
+        }
+        t_prev = t_curr;
+        t_curr = t_next;
+    }
+    // u = (x - shift) / scale: sum_k a_k u^k = sum_k a_k scale^{-k} (x - shift)^k, binomial expansion
+    let mut out = vec![0.0_f64; n];
+    let mut binom_row = vec![1.0_f64];
+    for (k, &a_k) in in_u.iter().enumerate() {
+        let factor = a_k / scale.powi(k as i32);
+        // (x - shift)^k = sum_j binom(k, j) x^j (-shift)^{k-j}
+        for (j, &bj) in binom_row.iter().enumerate() {
+            out[j] += factor * bj * (-shift).powi((k - j) as i32);
+        }
+        // next row of Pascal's triangle
+        let mut next = vec![1.0_f64; binom_row.len() + 1];
+        for j in 1..binom_row.len() {
+            next[j] = binom_row[j - 1] + binom_row[j];
+        }
+        binom_row = next;
+    }
+    out
 }
 
 impl HermiteBirkhoff {
@@ -211,8 +284,9 @@ impl HermiteBirkhoff {
     ///
     /// Returns an error if:
     /// - No conditions are provided
+    /// - A point or value is not finite, or the same derivative is given twice at a point
     /// - The Polya conditions are violated
-    /// - The linear system is singular
+    /// - The collocation matrix is singular (dependent conditions)
     pub fn fit(conditions: &[InterpolationCondition]) -> InterpolateResult<Self> {
         let n = conditions.len();
         if n == 0 {
@@ -220,31 +294,93 @@ impl HermiteBirkhoff {
                 "at least one interpolation condition is required".to_string(),
             ));
         }
+        if conditions
+            .iter()
+            .any(|c| !c.point.is_finite() || !c.value.is_finite())
+        {
+            return Err(InterpolateError::InvalidInput {
+                message: "Hermite-Birkhoff conditions must have finite points and values"
+                    .to_string(),
+            });
+        }
+        // the same (point, order) twice: the collocation matrix has two equal rows
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| {
+            conditions[a]
+                .point
+                .partial_cmp(&conditions[b].point)
+                .unwrap_or(Ordering::Equal)
+                .then(
+                    conditions[a]
+                        .derivative_order
+                        .cmp(&conditions[b].derivative_order),
+                )
+        });
+        for pair in order.windows(2) {
+            let (p, q) = (&conditions[pair[0]], &conditions[pair[1]]);
+            if p.point == q.point && p.derivative_order == q.derivative_order {
+                return Err(InterpolateError::InvalidInput {
+                    message: format!(
+                        "the condition on derivative {} at x = {} is given twice",
+                        p.derivative_order, p.point
+                    ),
+                });
+            }
+        }
+        check_polya_conditions(conditions)?;
 
-        // Check Polya conditions (best-effort; not all violations are caught)
-        // We do a simple check: derivative orders should not skip too many levels
-        // relative to the number of conditions available.
-        // Full Polya check is in check_polya_conditions().
+        let lo = conditions.iter().fold(f64::INFINITY, |m, c| m.min(c.point));
+        let hi = conditions
+            .iter()
+            .fold(f64::NEG_INFINITY, |m, c| m.max(c.point));
+        let shift = 0.5 * lo + 0.5 * hi;
+        let half = 0.5 * hi - 0.5 * lo;
+        let scale = if half > 0.0 { half } else { 1.0 };
+        let max_order = conditions
+            .iter()
+            .map(|c| c.derivative_order)
+            .max()
+            .unwrap_or(0);
 
-        // Build the Vandermonde-like system.
-        // Row i corresponds to condition i.
-        // Column m corresponds to monomial x^m.
-        // Entry [i][m] = d^{j_i}/dx^{j_i} [x^m] evaluated at x_i.
+        // Row i: sum_m b_m T_m^{(j_i)}(u_i) = y_i r^{j_i}   (P^{(j)}(x) = r^{-j} sum_m b_m T_m^{(j)}(u)),
+        // equilibrated by the largest entry of the row.
         let mut matrix: Vec<Vec<f64>> = Vec::with_capacity(n);
         let mut rhs: Vec<f64> = Vec::with_capacity(n);
-
         for cond in conditions {
-            let mut row = Vec::with_capacity(n);
-            for m in 0..n {
-                row.push(monomial_derivative(m, cond.derivative_order, cond.point));
+            let u = (cond.point - shift) / scale;
+            let table = chebyshev_derivative_table(u, n, max_order.min(n));
+            let j = cond.derivative_order;
+            let mut row: Vec<f64> = if j < table.len() {
+                table[j].clone()
+            } else {
+                vec![0.0; n]
+            };
+            let mut value = cond.value * scale.powi(j as i32);
+            let big = row.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+            if !big.is_finite() || big <= 0.0 || !value.is_finite() {
+                return Err(InterpolateError::LinalgError(
+                    "singular system in Hermite-Birkhoff interpolation (a condition involves a \
+                     derivative of order at least the number of conditions, or overflows)"
+                        .to_string(),
+                ));
             }
+            for v in row.iter_mut() {
+                *v /= big;
+            }
+            value /= big;
             matrix.push(row);
-            rhs.push(cond.value);
+            rhs.push(value);
         }
 
-        let coefficients = solve_system(&matrix, &rhs)?;
+        let cheb = solve_system(&matrix, &rhs)?;
+        let coefficients = monomial_coefficients(&cheb, shift, scale);
 
-        Ok(HermiteBirkhoff { coefficients })
+        Ok(HermiteBirkhoff {
+            coefficients,
+            cheb,
+            shift,
+            scale,
+        })
     }
 
     /// Fit using the explicit specification of points, derivative orders, and values.
@@ -286,40 +422,51 @@ impl HermiteBirkhoff {
         Self::fit(&conditions)
     }
 
-    /// Evaluate the interpolating polynomial at `x`.
-    ///
-    /// Uses Horner's method for numerical stability.
+    /// Evaluate the interpolating polynomial at `x` (Clenshaw recurrence in the Chebyshev
+    /// basis of the scaled variable).
     pub fn evaluate(&self, x: f64) -> InterpolateResult<f64> {
-        if self.coefficients.is_empty() {
+        if self.cheb.is_empty() {
             return Err(InterpolateError::InvalidState(
                 "interpolator has no coefficients".to_string(),
             ));
         }
-
-        // Horner's method: c[0] + x*(c[1] + x*(c[2] + ...))
-        let n = self.coefficients.len();
-        let mut result = self.coefficients[n - 1];
-        for i in (0..n - 1).rev() {
-            result = result * x + self.coefficients[i];
+        let u = (x - self.shift) / self.scale;
+        let n = self.cheb.len();
+        // Clenshaw: b_k = c_k + 2 u b_{k+1} - b_{k+2}; P = c_0 + u b_1 - b_2
+        let mut b1 = 0.0_f64;
+        let mut b2 = 0.0_f64;
+        for k in (1..n).rev() {
+            let b0 = self.cheb[k] + 2.0 * u * b1 - b2;
+            b2 = b1;
+            b1 = b0;
         }
-
-        Ok(result)
+        Ok(self.cheb[0] + u * b1 - b2)
     }
 
     /// Evaluate the `k`-th derivative of the interpolating polynomial at `x`.
     pub fn evaluate_derivative(&self, x: f64, k: usize) -> InterpolateResult<f64> {
-        if self.coefficients.is_empty() {
+        if self.cheb.is_empty() {
             return Err(InterpolateError::InvalidState(
                 "interpolator has no coefficients".to_string(),
             ));
         }
-
-        let n = self.coefficients.len();
-        let mut result = 0.0;
-        for m in 0..n {
-            result += self.coefficients[m] * monomial_derivative(m, k, x);
+        if k == 0 {
+            return self.evaluate(x);
         }
-        Ok(result)
+        let n = self.cheb.len();
+        if k >= n {
+            return Ok(0.0);
+        }
+        let u = (x - self.shift) / self.scale;
+        let table = chebyshev_derivative_table(u, n, k);
+        let result: f64 = self
+            .cheb
+            .iter()
+            .zip(&table[k])
+            .skip(k)
+            .map(|(c, t)| c * t)
+            .sum();
+        Ok(result / self.scale.powi(k as i32))
     }
 
     /// Return the polynomial degree.
@@ -331,7 +478,11 @@ impl HermiteBirkhoff {
         }
     }
 
-    /// Return the polynomial coefficients (monomial basis).
+    /// Return the polynomial coefficients (monomial basis in `x`, lowest degree first).
+    ///
+    /// These are obtained by expanding the internal Chebyshev representation; they are exactly as
+    /// well determined as the problem allows (for nodes far from the origin or many conditions the
+    /// monomial coefficients are ill-conditioned, [`evaluate`](Self::evaluate) is not affected).
     pub fn coefficients(&self) -> &[f64] {
         &self.coefficients
     }

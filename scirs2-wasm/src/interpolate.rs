@@ -267,7 +267,7 @@ pub fn pchip(x: &[f64], y: &[f64], x_new: &[f64]) -> Result<Vec<f64>, JsValue> {
 ///
 /// # Arguments
 ///
-/// * `x` - Known x-coordinates (must be sorted in strictly ascending order, at least 5 points)
+/// * `x` - Known x-coordinates (must be sorted in strictly ascending order, at least 2 points)
 /// * `y` - Known y-coordinates (same length as x)
 /// * `x_new` - x-coordinates at which to evaluate the interpolation
 ///
@@ -279,7 +279,8 @@ pub fn pchip(x: &[f64], y: &[f64], x_new: &[f64]) -> Result<Vec<f64>, JsValue> {
 ///
 /// Returns an error if:
 /// - Input arrays are empty or have mismatched lengths
-/// - Fewer than 5 data points are provided (Akima requires at least 5)
+/// - Fewer than 2 data points are provided (with 2 points the result is the
+///   straight line, as `scipy.interpolate.Akima1DInterpolator` gives)
 /// - x values are not sorted in strictly ascending order
 /// - Evaluation points are outside the data range
 #[wasm_bindgen]
@@ -287,9 +288,9 @@ pub fn akima(x: &[f64], y: &[f64], x_new: &[f64]) -> Result<Vec<f64>, JsValue> {
     validate_xy(x, y)?;
     validate_x_new(x_new)?;
 
-    if x.len() < 5 {
+    if x.len() < 2 {
         return Err(WasmError::InvalidParameter(
-            "Akima interpolation requires at least 5 data points".to_string(),
+            "Akima interpolation requires at least 2 data points".to_string(),
         )
         .into());
     }
@@ -545,8 +546,20 @@ mod tests {
 
     #[test]
     fn test_akima_too_few_points() {
-        let result = akima(&[1.0, 2.0, 3.0, 4.0], &[1.0, 4.0, 9.0, 16.0], &[2.5]);
+        let result = akima(&[1.0], &[1.0], &[1.0]);
         assert!(result.is_err());
+    }
+
+    /// Two to four points are accepted, as by `scipy.interpolate.Akima1DInterpolator`
+    /// (SciPy 1.17.0: 6.25 at 2.5 for y = x² on 1..4, and the straight line 5.0 at
+    /// 2.5 through (1, 2) and (3, 6)).
+    #[test]
+    fn test_akima_small_point_counts() {
+        let four = akima(&[1.0, 2.0, 3.0, 4.0], &[1.0, 4.0, 9.0, 16.0], &[2.5])
+            .expect("four points are enough");
+        assert!((four[0] - 6.25).abs() < 1e-12, "{}", four[0]);
+        let two = akima(&[1.0, 3.0], &[2.0, 6.0], &[2.5]).expect("two points are enough");
+        assert!((two[0] - 5.0).abs() < 1e-12, "{}", two[0]);
     }
 
     #[test]

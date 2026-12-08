@@ -1505,7 +1505,7 @@
     "epsilon": "2.0",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); same interpolant when smoothing=0"
+    "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); smoothing_scipy = lambda/e"
    },
    "condition_number": "6450.43",
    "section": "check",
@@ -1605,7 +1605,7 @@
     "epsilon": "0.5",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); same interpolant when smoothing=0"
+    "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); smoothing_scipy = lambda/e"
    },
    "condition_number": "2.51208e+7",
    "section": "check",
@@ -2005,7 +2005,7 @@
     "epsilon": "1.0",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "r = -scipy linear; same interpolant when smoothing=0"
+    "note": "r = -scipy linear; the system (K - lambda I) c + P d = y is scipy's with c' = -c"
    },
    "condition_number": "42.1335",
    "section": "check",
@@ -2205,7 +2205,7 @@
     "epsilon": "1.0",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "r^5 = -scipy quintic; same interpolant when smoothing=0"
+    "note": "r^5 = -scipy quintic; the system (K - lambda I) c + P d = y is scipy's with c' = -c"
    },
    "condition_number": "2815.72",
    "section": "check",
@@ -2505,7 +2505,7 @@
     "epsilon": "2.0",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); same interpolant when smoothing=0"
+    "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); smoothing_scipy = lambda/e"
    },
    "condition_number": "508404.0",
    "section": "check",
@@ -2605,7 +2605,7 @@
     "epsilon": "0.5",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); same interpolant when smoothing=0"
+    "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); smoothing_scipy = lambda/e"
    },
    "condition_number": "2.23959e+11",
    "section": "report",
@@ -3005,7 +3005,7 @@
     "epsilon": "1.0",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "r = -scipy linear; same interpolant when smoothing=0"
+    "note": "r = -scipy linear; the system (K - lambda I) c + P d = y is scipy's with c' = -c"
    },
    "condition_number": "194.816",
    "section": "check",
@@ -3205,7 +3205,7 @@
     "epsilon": "1.0",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "r^5 = -scipy quintic; same interpolant when smoothing=0"
+    "note": "r^5 = -scipy quintic; the system (K - lambda I) c + P d = y is scipy's with c' = -c"
    },
    "condition_number": "74780.0",
    "section": "check",
@@ -3505,7 +3505,7 @@
     "epsilon": "2.0",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); same interpolant when smoothing=0"
+    "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); smoothing_scipy = lambda/e"
    },
    "condition_number": "2.06216e+8",
    "section": "check",
@@ -3605,7 +3605,7 @@
     "epsilon": "0.5",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); same interpolant when smoothing=0"
+    "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); smoothing_scipy = lambda/e"
    },
    "condition_number": "1.02913e+18",
    "section": "report",
@@ -4005,7 +4005,7 @@
     "epsilon": "1.0",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "r = -scipy linear; same interpolant when smoothing=0"
+    "note": "r = -scipy linear; the system (K - lambda I) c + P d = y is scipy's with c' = -c"
    },
    "condition_number": "728.733",
    "section": "check",
@@ -4205,7 +4205,7 @@
     "epsilon": "1.0",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "r^5 = -scipy quintic; same interpolant when smoothing=0"
+    "note": "r^5 = -scipy quintic; the system (K - lambda I) c + P d = y is scipy's with c' = -c"
    },
    "condition_number": "2.96435e+6",
    "section": "check",
@@ -4505,7 +4505,7 @@
     "epsilon": "2.0",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); same interpolant when smoothing=0"
+    "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); smoothing_scipy = lambda/e"
    },
    "condition_number": "2.61213e+9",
    "section": "check",
@@ -4605,7 +4605,7 @@
     "epsilon": "0.5",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); same interpolant when smoothing=0"
+    "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); smoothing_scipy = lambda/e"
    },
    "condition_number": "4.12628e+20",
    "section": "report",
@@ -5005,7 +5005,7 @@
     "epsilon": "1.0",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "r = -scipy linear; same interpolant when smoothing=0"
+    "note": "r = -scipy linear; the system (K - lambda I) c + P d = y is scipy's with c' = -c"
    },
    "condition_number": "158.432",
    "section": "check",
@@ -5205,7 +5205,7 @@
     "epsilon": "1.0",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "r^5 = -scipy quintic; same interpolant when smoothing=0"
+    "note": "r^5 = -scipy quintic; the system (K - lambda I) c + P d = y is scipy's with c' = -c"
    },
    "condition_number": "1.28271e+6",
    "section": "check",
@@ -5505,7 +5505,7 @@
     "epsilon": "2.0",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); same interpolant when smoothing=0"
+    "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); smoothing_scipy = lambda/e"
    },
    "condition_number": "4464.92",
    "section": "check",
@@ -5605,7 +5605,7 @@
     "epsilon": "0.5",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); same interpolant when smoothing=0"
+    "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); smoothing_scipy = lambda/e"
    },
    "condition_number": "1.26084e+7",
    "section": "check",
@@ -6005,7 +6005,7 @@
     "epsilon": "1.0",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "r = -scipy linear; same interpolant when smoothing=0"
+    "note": "r = -scipy linear; the system (K - lambda I) c + P d = y is scipy's with c' = -c"
    },
    "condition_number": "85.7895",
    "section": "check",
@@ -6205,7 +6205,7 @@
     "epsilon": "1.0",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "r^5 = -scipy quintic; same interpolant when smoothing=0"
+    "note": "r^5 = -scipy quintic; the system (K - lambda I) c + P d = y is scipy's with c' = -c"
    },
    "condition_number": "1644.27",
    "section": "check",
@@ -6605,7 +6605,7 @@
     "epsilon": "0.125",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); same interpolant when smoothing=0"
+    "note": "sqrt(r^2+e^2) = -e * scipy multiquadric(epsilon=1/e); smoothing_scipy = lambda/e"
    },
    "condition_number": "6.26513e+29",
    "section": "report",
@@ -6705,7 +6705,7 @@
     "epsilon": "1.0",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "r = -scipy linear; same interpolant when smoothing=0"
+    "note": "r = -scipy linear; the system (K - lambda I) c + P d = y is scipy's with c' = -c"
    },
    "condition_number": "42.1335",
    "section": "check",
@@ -7005,7 +7005,7 @@
     "epsilon": "1.0",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "r = -scipy linear; same interpolant when smoothing=0"
+    "note": "r = -scipy linear; the system (K - lambda I) c + P d = y is scipy's with c' = -c"
    },
    "condition_number": "194.816",
    "section": "check",
@@ -7305,7 +7305,7 @@
     "epsilon": "1.0",
     "degree": -1,
     "smoothing": "0.0",
-    "note": "r = -scipy linear; same interpolant when smoothing=0"
+    "note": "r = -scipy linear; the system (K - lambda I) c + P d = y is scipy's with c' = -c"
    },
    "condition_number": "728.733",
    "section": "check",

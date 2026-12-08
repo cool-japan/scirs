@@ -1,3 +1,33 @@
+//! Cubic and quintic Hermite splines.
+//!
+//! [`HermiteSpline`] is a piecewise polynomial that matches the function values and the first
+//! derivatives (cubic, `scipy.interpolate.CubicHermiteSpline`) or the first and second
+//! derivatives (quintic, `scipy.interpolate.BPoly.from_derivatives(x, [[y, y', y''], ..])`) at the
+//! knots.
+//!
+//! # Representation
+//!
+//! Every piece is stored in the scaled local variable `t = (x - x_i) / h_i` (`h_i = x_{i+1} - x_i`),
+//! with coefficients that carry the units of `y` (`a_0 = y_i`, `a_1 = h_i y'_i`, `a_2 = h_i^2 y''_i / 2`,
+//! ...).  A derivative of order `k` is the scaled derivative divided by `h_i^k`, an integral is the
+//! scaled integral times `h_i`.  The result is therefore accurate for knot spans anywhere in the
+//! floating point range (1e-150 as well as 1e150), and it is invariant under scaling `x` and `y` by
+//! powers of two.  A result that overflows the floating point range is reported as an error, a result
+//! that underflows is the (honest) zero.
+//!
+//! # Evaluation conventions (those of SciPy's `PPoly`)
+//!
+//! * The pieces are half-open `[x_i, x_{i+1})` except the last one, which is closed: at a knot the
+//!   piece to the right is used (so `derivative(2, x_i)` is the second derivative of the right
+//!   piece), at the right end point the last piece.
+//! * Outside the knot range the behaviour is selected by the [`ExtrapolateMode`]:
+//!   `Extrapolate` continues the end pieces (SciPy `extrapolate=True`), `Nan` returns NaN (SciPy
+//!   `extrapolate=False`), `Error` returns an error, `Nearest` evaluates the constant extension of the
+//!   end values (value `y_0` / `y_{n-1}`, derivatives of order >= 1 are 0, the integral of the constant
+//!   extension).  [`HermiteSpline::with_periodic_extension`] switches to SciPy's
+//!   `extrapolate='periodic'` (out-of-range arguments are wrapped into `[x_0, x_{n-1}]`).
+//! * A NaN argument gives NaN.
+
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
 use scirs2_core::numeric::Float;
 
@@ -12,58 +42,81 @@ use crate::ExtrapolateMode;
 /// acceleration in physics simulations or creating smooth animations.
 ///
 /// The Hermite spline implementation supports:
-/// - Cubic Hermite interpolation (piecewise cubic polynomials)
+/// - Cubic Hermite interpolation (piecewise cubic polynomials, values and first derivatives)
+/// - Quintic Hermite interpolation (values, first and second derivatives; `C^2` for consistent data)
 /// - Customizable derivative constraints at each data point
-/// - Higher-order Hermite interpolation (5th order)
-/// - Various extrapolation modes
+/// - Various extrapolation modes (see the [module documentation](self))
+///
+/// # SciPy correspondence
+///
+/// `HermiteSpline::new(x, y, Some(dydx), DerivativeSpec::Direct, mode)` is
+/// `scipy.interpolate.CubicHermiteSpline(x, y, dydx, extrapolate=...)`, `new_quintic` is
+/// `scipy.interpolate.BPoly.from_derivatives(x, [[y, y', y''], ..])`; `derivative(nu, x)` is
+/// `s(x, nu)`, `integrate(a, b)` is `s.integrate(a, b)`, `antiderivative(x)` is
+/// `s.antiderivative()(x) - s.antiderivative()(x[0])`.
 #[derive(Debug, Clone)]
 pub struct HermiteSpline<T: Float> {
     x: Array1<T>,
-    #[allow(dead_code)]
     y: Array1<T>,
     derivatives: Array1<T>,
+    second_derivatives: Option<Array1<T>>,
+    /// Per interval the coefficients `a_0 .. a_order` of the piece in `t = (x - x_i) / h_i`.
     coeffs: Array2<T>,
+    /// Interval widths `h_i`.
+    widths: Array1<T>,
     order: usize,
     extrapolate: ExtrapolateMode,
+    periodic: bool,
 }
 
 /// Derivative specification options for Hermite splines
+///
+/// The estimation rules are the ones of `numpy.gradient(y, x, edge_order=1)`: at an interior knot
+/// the derivative of the parabola through the knot and its two neighbours,
+/// `(h_left * m_right + h_right * m_left) / (h_left + h_right)` with the slopes `m` of the adjacent
+/// intervals, at the end points the slope of the adjacent interval.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DerivativeSpec<T: Float> {
     /// Use the provided derivative values directly
     Direct,
-    /// Automatically calculate derivatives using finite differences
+    /// Automatically calculate the derivatives as `numpy.gradient(y, x, edge_order=1)` does
     Estimated,
-    /// Use a predetermined derivative value at a specific point
+    /// The estimated derivatives, with the derivative at one knot replaced
     /// (index of point, derivative value)
     Fixed(usize, T),
-    /// Ensure zero derivatives at endpoints (natural spline-like)
+    /// The estimated derivatives, with zero derivatives at both end points
     ZeroAtEndpoints,
-    /// Ensure the derivative at the end matches the derivative at the start (for periodic functions)
+    /// The estimated derivatives, with the derivative at the last knot set to the derivative at
+    /// the first knot (the one-sided estimate there) so that a periodic continuation is `C^1`.
+    /// The end values must agree: `|y_0 - y_{n-1}| <= 1e-5 max|y|`.
     Periodic,
 }
 
+fn cst<T: Float>(v: f64) -> T {
+    T::from(v).unwrap_or_else(T::nan)
+}
+
+/// `j (j-1) ... (j-k+1)` (the factor of the k-th derivative of `t^j`), `k <= j`.
+fn falling<T: Float>(j: usize, k: usize) -> T {
+    let mut f = T::one();
+    for m in 0..k {
+        f = f * cst::<T>((j - m) as f64);
+    }
+    f
+}
+
+/// Where an argument is evaluated.
+enum Loc<T> {
+    /// The polynomial piece `piece` at the argument.
+    Piece(usize, T),
+    /// The constant extension of the left (`false`) or right (`true`) end value.
+    Edge(bool),
+    /// NaN.
+    Nan,
+}
+
 impl<T: Float + std::fmt::Display> HermiteSpline<T> {
-    /// Creates a new cubic Hermite spline interpolator.
-    ///
-    /// # Arguments
-    ///
-    /// * `x` - The x-coordinates of the data points, must be strictly increasing
-    /// * `y` - The y-coordinates of the data points
-    /// * `derivatives` - Optional array of derivative values at each data point
-    /// * `deriv_spec` - Specification for how to handle derivatives
-    /// * `extrapolate` - How to handle points outside the domain of the data
-    ///
-    /// # Returns
-    ///
-    /// A `HermiteSpline` object which can be used to interpolate values at arbitrary points.
-    pub fn new(
-        x: &ArrayView1<T>,
-        y: &ArrayView1<T>,
-        derivatives: Option<&ArrayView1<T>>,
-        deriv_spec: DerivativeSpec<T>,
-        extrapolate: ExtrapolateMode,
-    ) -> InterpolateResult<Self> {
+    fn validate_nodes(x: &ArrayView1<T>, y: &ArrayView1<T>) -> InterpolateResult<()> {
         if x.len() != y.len() {
             return Err(InterpolateError::DimensionMismatch(format!(
                 "Input arrays must have the same length, got {} and {}",
@@ -71,23 +124,66 @@ impl<T: Float + std::fmt::Display> HermiteSpline<T> {
                 y.len()
             )));
         }
-
         if x.len() < 2 {
             return Err(InterpolateError::InvalidValue(
                 "At least two data points are required".to_string(),
             ));
         }
-
-        // Check if x is strictly increasing
+        if x.iter().any(|v| !v.is_finite()) || y.iter().any(|v| !v.is_finite()) {
+            return Err(InterpolateError::InvalidValue(
+                "x and y values must be finite".to_string(),
+            ));
+        }
         for i in 1..x.len() {
-            if x[i] <= x[i - 1] {
+            // spelled out so that no comparison involves a NaN (excluded above)
+            if x[i] <= x[i - 1] || !(x[i] - x[i - 1]).is_finite() {
                 return Err(InterpolateError::InvalidValue(
-                    "x values must be strictly increasing".to_string(),
+                    "x values must be strictly increasing (with finite spacing)".to_string(),
                 ));
             }
         }
+        Ok(())
+    }
 
-        // Handle derivatives based on the specification
+    /// Creates a new cubic Hermite spline interpolator.
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - The x-coordinates of the data points, must be finite and strictly increasing
+    /// * `y` - The y-coordinates of the data points
+    /// * `derivatives` - Derivative values at each data point; required for
+    ///   [`DerivativeSpec::Direct`] and rejected for every other specification (which compute
+    ///   the derivatives themselves)
+    /// * `deriv_spec` - Specification for how to handle derivatives
+    /// * `extrapolate` - How to handle points outside the domain of the data
+    ///
+    /// # Returns
+    ///
+    /// A `HermiteSpline` object which can be used to interpolate values at arbitrary points.
+    ///
+    /// # Errors
+    ///
+    /// Fails for fewer than two points, mismatching lengths, non-finite or non-increasing `x`,
+    /// non-finite data, a missing / superfluous derivative array, a `Fixed` index out of range,
+    /// periodic data whose end values differ by more than `1e-5 max|y|`, and when a scaled
+    /// coefficient (`derivative * knot spacing`) overflows.
+    pub fn new(
+        x: &ArrayView1<T>,
+        y: &ArrayView1<T>,
+        derivatives: Option<&ArrayView1<T>>,
+        deriv_spec: DerivativeSpec<T>,
+        extrapolate: ExtrapolateMode,
+    ) -> InterpolateResult<Self> {
+        Self::validate_nodes(x, y)?;
+
+        if derivatives.is_some() && deriv_spec != DerivativeSpec::Direct {
+            return Err(InterpolateError::InvalidValue(
+                "derivative values were supplied but the derivative specification computes the \
+                 derivatives itself; use DerivativeSpec::Direct to use them"
+                    .to_string(),
+            ));
+        }
+
         let derived_values = match (derivatives, deriv_spec) {
             (Some(derivs), DerivativeSpec::Direct) => {
                 if derivs.len() != x.len() {
@@ -97,12 +193,20 @@ impl<T: Float + std::fmt::Display> HermiteSpline<T> {
                         x.len()
                     )));
                 }
+                if derivs.iter().any(|v| !v.is_finite()) {
+                    return Err(InterpolateError::InvalidValue(
+                        "derivative values must be finite".to_string(),
+                    ));
+                }
                 derivs.to_owned()
             }
-            (_, DerivativeSpec::Estimated) => {
-                // Estimate derivatives using finite differences
-                Self::estimate_derivatives(x, y)?
+            (None, DerivativeSpec::Direct) => {
+                return Err(InterpolateError::InvalidValue(
+                    "Derivative array must be provided when DerivativeSpec::Direct is used"
+                        .to_string(),
+                ));
             }
+            (_, DerivativeSpec::Estimated) => Self::estimate_derivatives(x, y)?,
             (_, DerivativeSpec::Fixed(idx, val)) => {
                 if idx >= x.len() {
                     return Err(InterpolateError::InvalidValue(format!(
@@ -111,14 +215,16 @@ impl<T: Float + std::fmt::Display> HermiteSpline<T> {
                         x.len()
                     )));
                 }
-
-                // Calculate derivatives with fixed value at specified point
+                if !val.is_finite() {
+                    return Err(InterpolateError::InvalidValue(
+                        "the fixed derivative value must be finite".to_string(),
+                    ));
+                }
                 let mut derivs = Self::estimate_derivatives(x, y)?;
                 derivs[idx] = val;
                 derivs
             }
             (_, DerivativeSpec::ZeroAtEndpoints) => {
-                // Calculate derivatives but set endpoints to zero
                 let mut derivs = Self::estimate_derivatives(x, y)?;
                 let last_idx = derivs.len() - 1;
                 derivs[0] = T::zero();
@@ -126,54 +232,50 @@ impl<T: Float + std::fmt::Display> HermiteSpline<T> {
                 derivs
             }
             (_, DerivativeSpec::Periodic) => {
-                // Calculate derivatives ensuring periodicity
-                let mut derivs = Self::estimate_derivatives(x, y)?;
-
-                // Check if the y values are close to periodic
-                let last_y_idx = y.len() - 1;
-                if (y[0] - y[last_y_idx]).abs() > T::from(1e-6).expect("Operation failed") {
+                let last = y.len() - 1;
+                let ymax = y.iter().fold(T::zero(), |m, v| m.max(v.abs()));
+                // scale-free acceptance: the end values agree to 1e-5 of the data magnitude
+                if (y[0] - y[last]).abs() > cst::<T>(1e-5) * ymax {
                     return Err(InterpolateError::InvalidValue(
-                        "For periodic derivatives, y values at endpoints should be approximately equal".to_string(),
+                        "For periodic derivatives, the y values at the end points must agree \
+                         (|y_first - y_last| <= 1e-5 max|y|)"
+                            .to_string(),
                     ));
                 }
-
-                // Set the derivative at the end to match the start for periodicity
+                let mut derivs = Self::estimate_derivatives(x, y)?;
                 let first_deriv = derivs[0];
-                let last_idx = derivs.len() - 1;
-                derivs[last_idx] = first_deriv;
+                derivs[last] = first_deriv;
                 derivs
-            }
-            (None, DerivativeSpec::Direct) => {
-                return Err(InterpolateError::InvalidValue(
-                    "Derivative array must be provided when DerivativeSpec::Direct is used"
-                        .to_string(),
-                ));
             }
         };
 
-        // Compute coefficients for cubic Hermite splines
         let x_owned = x.to_owned();
         let y_owned = y.to_owned();
-        let coeffs = Self::compute_coefficients(&x_owned, &y_owned, &derived_values)?;
+        let (coeffs, widths) = Self::compute_cubic(&x_owned, &y_owned, &derived_values)?;
 
         Ok(Self {
             x: x_owned,
             y: y_owned,
             derivatives: derived_values,
+            second_derivatives: None,
             coeffs,
-            order: 3, // Cubic Hermite spline (order 3)
+            widths,
+            order: 3,
             extrapolate,
+            periodic: false,
         })
     }
 
     /// Creates a new Hermite spline of higher order (quintic).
     ///
-    /// Quintic Hermite splines can match both first and second derivatives,
-    /// providing C2 continuity (continuous second derivatives).
+    /// On every interval the unique polynomial of degree 5 that matches the value, the first and
+    /// the second derivative at both end points
+    /// (`scipy.interpolate.BPoly.from_derivatives(x, [[y, y', y''], ..])`).  The spline is `C^2`
+    /// when the supplied second derivatives are the second derivatives of the same smooth function.
     ///
     /// # Arguments
     ///
-    /// * `x` - The x-coordinates of the data points, must be strictly increasing
+    /// * `x` - The x-coordinates of the data points, must be finite and strictly increasing
     /// * `y` - The y-coordinates of the data points
     /// * `first_derivs` - First derivatives at each data point
     /// * `second_derivs` - Second derivatives at each data point
@@ -194,125 +296,262 @@ impl<T: Float + std::fmt::Display> HermiteSpline<T> {
                 "All input arrays must have the same length".to_string(),
             ));
         }
-
-        if x.len() < 2 {
+        Self::validate_nodes(x, y)?;
+        if first_derivs.iter().any(|v| !v.is_finite())
+            || second_derivs.iter().any(|v| !v.is_finite())
+        {
             return Err(InterpolateError::InvalidValue(
-                "At least two data points are required".to_string(),
+                "derivative values must be finite".to_string(),
             ));
         }
 
-        // Check if x is strictly increasing
-        for i in 1..x.len() {
-            if x[i] <= x[i - 1] {
-                return Err(InterpolateError::InvalidValue(
-                    "x values must be strictly increasing".to_string(),
-                ));
-            }
-        }
-
-        // Compute coefficients for quintic Hermite splines
         let x_owned = x.to_owned();
         let y_owned = y.to_owned();
-        let first_derivs_owned = first_derivs.to_owned();
-
-        // Use a simplified approach for now - in a real implementation we'd
-        // compute all 6 coefficients per segment for the quintic polynomial
-        // For now we'll just store the coefficients for cubic and the second derivatives
-        let coeffs = Self::compute_coefficients(&x_owned, &y_owned, &first_derivs_owned)?;
+        let first_owned = first_derivs.to_owned();
+        let second_owned = second_derivs.to_owned();
+        let (coeffs, widths) =
+            Self::compute_quintic(&x_owned, &y_owned, &first_owned, &second_owned)?;
 
         Ok(Self {
             x: x_owned,
             y: y_owned,
-            derivatives: first_derivs_owned,
+            derivatives: first_owned,
+            second_derivatives: Some(second_owned),
             coeffs,
-            order: 5, // Quintic Hermite spline
+            widths,
+            order: 5,
             extrapolate,
+            periodic: false,
         })
     }
 
-    /// Estimate derivatives at data points using finite differences.
+    /// Switch to periodic extension (SciPy `extrapolate='periodic'`): an argument outside
+    /// `[x_0, x_{n-1}]` is mapped to `x_0 + (x - x_0) mod (x_{n-1} - x_0)`, derivatives are
+    /// those of the wrapped argument, and integrals run over whole periods plus a remainder.
+    /// Arguments inside the knot range are evaluated directly.  This overrides the
+    /// [`ExtrapolateMode`] for out-of-range arguments.
+    pub fn with_periodic_extension(mut self) -> Self {
+        self.periodic = true;
+        self
+    }
+
+    /// Estimate derivatives at the knots: `numpy.gradient(y, x, edge_order=1)`.
     ///
-    /// This uses a centered difference scheme for interior points and
-    /// one-sided differences at endpoints.
+    /// Interior knots use the three-point formula (derivative of the parabola through the knot and
+    /// its neighbours) written as a convex combination of the two adjacent slopes, the end
+    /// points the slope of the adjacent interval.
     fn estimate_derivatives(x: &ArrayView1<T>, y: &ArrayView1<T>) -> InterpolateResult<Array1<T>> {
         let n = x.len();
-        let mut derivs = Array1::zeros(n);
-
         if n < 2 {
             return Err(InterpolateError::InvalidValue(
                 "At least two data points are required to estimate derivatives".to_string(),
             ));
         }
-
-        // For interior points, use centered difference
+        let slope = |i: usize| (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
+        let mut derivs = Array1::zeros(n);
         for i in 1..n - 1 {
             let h1 = x[i] - x[i - 1];
             let h2 = x[i + 1] - x[i];
-
-            // Weighted average of forward and backward differences
-            derivs[i] = (h1 * (y[i + 1] - y[i]) / h2 + h2 * (y[i] - y[i - 1]) / h1) / (h1 + h2);
+            let total = h1 + h2;
+            derivs[i] = slope(i - 1) * (h2 / total) + slope(i) * (h1 / total);
         }
-
-        // For endpoints, use one-sided differences (first order approximation)
-        // This is a simple approximation, more sophisticated schemes could be used
-        derivs[0] = (y[1] - y[0]) / (x[1] - x[0]);
-        derivs[n - 1] = (y[n - 1] - y[n - 2]) / (x[n - 1] - x[n - 2]);
-
+        derivs[0] = slope(0);
+        derivs[n - 1] = slope(n - 2);
+        if derivs.iter().any(|v| !v.is_finite()) {
+            return Err(InterpolateError::ComputationError(
+                "estimated derivative overflows the floating point range".to_string(),
+            ));
+        }
         Ok(derivs)
     }
 
-    /// Compute the Hermite spline coefficients for each interval.
-    ///
-    /// For cubic Hermite splines, each segment is represented as:
-    /// p(x) = h00(t)*y_i + h10(t)*h_i*m_i + h01(t)*y_{i+1} + h11(t)*h_i*m_{i+1}
-    ///
-    /// where:
-    /// - t = (x - x_i) / (x_{i+1} - x_i) ∈ [0,1]
-    /// - y_i is the value at x_i
-    /// - m_i is the derivative at x_i
-    /// - h_i is the interval width (x_{i+1} - x_i)
-    /// - h00, h10, h01, h11 are the Hermite basis functions
-    fn compute_coefficients(
+    fn overflow_error(piece: usize) -> InterpolateError {
+        InterpolateError::ComputationError(format!(
+            "the scaled Hermite coefficients of interval {piece} overflow the floating point range"
+        ))
+    }
+
+    /// Cubic pieces in the scaled variable `t`:
+    /// `p(t) = y_0 + t (s_0 + t (c_2 + t c_3))` with `s_k = h m_k`,
+    /// `c_2 = 3 (y_1 - y_0) - 2 s_0 - s_1`, `c_3 = -2 (y_1 - y_0) + s_0 + s_1`.
+    fn compute_cubic(
         x: &Array1<T>,
         y: &Array1<T>,
         derivatives: &Array1<T>,
-    ) -> InterpolateResult<Array2<T>> {
-        let n = x.len();
-        let nm1 = n - 1;
-
-        // For each interval we compute the cubic polynomial coefficients
-        // p(x) = a + b*(x-x_i) + c*(x-x_i)^2 + d*(x-x_i)^3
+    ) -> InterpolateResult<(Array2<T>, Array1<T>)> {
+        let nm1 = x.len() - 1;
         let mut coeffs = Array2::zeros((nm1, 4));
-
+        let mut widths = Array1::zeros(nm1);
+        let two = cst::<T>(2.0);
+        let three = cst::<T>(3.0);
         for i in 0..nm1 {
             let h = x[i + 1] - x[i];
-            let y_i = y[i];
-            let y_ip1 = y[i + 1];
-            let m_i = derivatives[i];
-            let m_ip1 = derivatives[i + 1];
-
-            // Convert Hermite form to polynomial coefficients
-            // These are derived from the Hermite basis functions
-
-            // a = y_i
-            coeffs[[i, 0]] = y_i;
-
-            // b = m_i
-            coeffs[[i, 1]] = m_i;
-
-            // c = (3*(y_ip1 - y_i)/h - 2*m_i - m_ip1)/h
-            coeffs[[i, 2]] = (T::from(3.0).expect("Operation failed") * (y_ip1 - y_i) / h
-                - T::from(2.0).expect("Operation failed") * m_i
-                - m_ip1)
-                / h;
-
-            // d = (2*(y_i - y_ip1)/h + m_i + m_ip1)/(h*h)
-            coeffs[[i, 3]] =
-                (T::from(2.0).expect("Operation failed") * (y_i - y_ip1) / h + m_i + m_ip1)
-                    / (h * h);
+            widths[i] = h;
+            let delta = y[i + 1] - y[i];
+            let s0 = derivatives[i] * h;
+            let s1 = derivatives[i + 1] * h;
+            let row = [
+                y[i],
+                s0,
+                three * delta - two * s0 - s1,
+                s0 + s1 - two * delta,
+            ];
+            if row.iter().any(|v| !v.is_finite()) {
+                return Err(Self::overflow_error(i));
+            }
+            for (j, &v) in row.iter().enumerate() {
+                coeffs[[i, j]] = v;
+            }
         }
+        Ok((coeffs, widths))
+    }
 
-        Ok(coeffs)
+    /// Quintic pieces in the scaled variable `t`: `a_0 = y_0`, `a_1 = h m_0`, `a_2 = h^2 q_0 / 2`
+    /// (`m`, `q` the first and second derivatives) and, with
+    /// `D = y_1 - y_0 - a_1 - a_2`, `D_1 = h m_1 - a_1 - 2 a_2`, `D_2 = h^2 q_1 - 2 a_2`:
+    /// `a_3 = 10 D - 4 D_1 + D_2 / 2`, `a_4 = -15 D + 7 D_1 - D_2`, `a_5 = 6 D - 3 D_1 + D_2 / 2`.
+    fn compute_quintic(
+        x: &Array1<T>,
+        y: &Array1<T>,
+        first: &Array1<T>,
+        second: &Array1<T>,
+    ) -> InterpolateResult<(Array2<T>, Array1<T>)> {
+        let nm1 = x.len() - 1;
+        let mut coeffs = Array2::zeros((nm1, 6));
+        let mut widths = Array1::zeros(nm1);
+        let half = cst::<T>(0.5);
+        for i in 0..nm1 {
+            let h = x[i + 1] - x[i];
+            widths[i] = h;
+            let a1 = first[i] * h;
+            let a2 = (second[i] * h) * h * half;
+            let b1 = first[i + 1] * h;
+            let q1 = (second[i + 1] * h) * h;
+            let big_d = ((y[i + 1] - y[i]) - a1) - a2;
+            let d1 = (b1 - a1) - (a2 + a2);
+            let d2 = q1 - (a2 + a2);
+            let ten = cst::<T>(10.0);
+            let row = [
+                y[i],
+                a1,
+                a2,
+                ten * big_d - cst::<T>(4.0) * d1 + half * d2,
+                cst::<T>(7.0) * d1 - cst::<T>(15.0) * big_d - d2,
+                cst::<T>(6.0) * big_d - cst::<T>(3.0) * d1 + half * d2,
+            ];
+            if row.iter().any(|v| !v.is_finite()) {
+                return Err(Self::overflow_error(i));
+            }
+            for (j, &v) in row.iter().enumerate() {
+                coeffs[[i, j]] = v;
+            }
+        }
+        Ok((coeffs, widths))
+    }
+
+    /// Largest piece index `i` in `0..n-1` with `x_i <= xval` (0 if `xval < x_0`).
+    fn find_piece(&self, xval: T) -> usize {
+        let n = self.x.len();
+        let mut lo = 0usize;
+        let mut hi = n - 1; // invariant: x[lo] <= xval (or lo = 0), x[hi] > xval or hi = n - 1
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if self.x[mid] <= xval {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    fn wrap(&self, xval: T) -> T {
+        let x0 = self.x[0];
+        let xn = self.x[self.x.len() - 1];
+        let period = xn - x0;
+        let mut r = (xval - x0) % period;
+        if r < T::zero() {
+            r = r + period;
+        }
+        let wrapped = x0 + r;
+        if wrapped > xn {
+            xn
+        } else {
+            wrapped
+        }
+    }
+
+    fn locate(&self, xval: T) -> InterpolateResult<Loc<T>> {
+        let n = self.x.len();
+        if xval.is_nan() {
+            return Ok(Loc::Nan);
+        }
+        let x0 = self.x[0];
+        let xn = self.x[n - 1];
+        if xval >= x0 && xval <= xn {
+            return Ok(Loc::Piece(self.find_piece(xval), xval));
+        }
+        if self.periodic {
+            if !xval.is_finite() {
+                return Ok(Loc::Nan);
+            }
+            let w = self.wrap(xval);
+            return Ok(Loc::Piece(self.find_piece(w), w));
+        }
+        match self.extrapolate {
+            ExtrapolateMode::Extrapolate => {
+                let idx = if xval < x0 { 0 } else { n - 2 };
+                Ok(Loc::Piece(idx, xval))
+            }
+            ExtrapolateMode::Nearest => Ok(Loc::Edge(xval > xn)),
+            ExtrapolateMode::Error => Err(InterpolateError::OutOfBounds(format!(
+                "x value {xval} is outside the interpolation range [{x0}, {xn}]"
+            ))),
+            ExtrapolateMode::Nan => Ok(Loc::Nan),
+        }
+    }
+
+    /// `k`-th derivative of piece `idx` at `xval`.
+    fn piece_derivative(&self, idx: usize, xval: T, k: usize) -> InterpolateResult<T> {
+        let degree = self.order;
+        if k > degree {
+            return Ok(T::zero());
+        }
+        let h = self.widths[idx];
+        let t = (xval - self.x[idx]) / h;
+        // Horner on the k-th derivative of the scaled polynomial
+        let mut acc = T::zero();
+        for j in (k..=degree).rev() {
+            acc = acc * t + self.coeffs[[idx, j]] * falling::<T>(j, k);
+        }
+        for _ in 0..k {
+            acc = acc / h;
+        }
+        if acc.is_finite() || !xval.is_finite() {
+            Ok(acc)
+        } else {
+            Err(InterpolateError::ComputationError(format!(
+                "the derivative of order {k} at x = {xval} is outside the floating point range"
+            )))
+        }
+    }
+
+    fn derivative_single(&self, k: usize, xval: T) -> InterpolateResult<T> {
+        match self.locate(xval)? {
+            Loc::Nan => Ok(T::nan()),
+            Loc::Edge(right) => {
+                if k == 0 {
+                    Ok(if right {
+                        self.y[self.y.len() - 1]
+                    } else {
+                        self.y[0]
+                    })
+                } else {
+                    Ok(T::zero())
+                }
+            }
+            Loc::Piece(idx, xv) => self.piece_derivative(idx, xv, k),
+        }
     }
 
     /// Evaluate the Hermite spline at the given points.
@@ -325,76 +564,22 @@ impl<T: Float + std::fmt::Display> HermiteSpline<T> {
     ///
     /// A `Result` containing the interpolated values at the given points.
     pub fn evaluate(&self, xnew: &ArrayView1<T>) -> InterpolateResult<Array1<T>> {
-        let n = xnew.len();
-        let mut result = Array1::zeros(n);
-
+        let mut result = Array1::zeros(xnew.len());
         for (i, &xi) in xnew.iter().enumerate() {
             result[i] = self.evaluate_single(xi)?;
         }
-
         Ok(result)
     }
 
     /// Evaluate the Hermite spline at a single point.
     fn evaluate_single(&self, xval: T) -> InterpolateResult<T> {
-        let n = self.x.len();
-
-        // Handle extrapolation
-        if xval < self.x[0] || xval > self.x[n - 1] {
-            match self.extrapolate {
-                ExtrapolateMode::Extrapolate => {
-                    // Allow extrapolation - use nearest segment
-                    let idx = if xval < self.x[0] { 0 } else { n - 2 };
-                    return self.evaluate_segment(idx, xval);
-                }
-                ExtrapolateMode::Nearest => {
-                    // Clamp to domain boundary and evaluate there
-                    let clamped = xval.max(self.x[0]).min(self.x[n - 1]);
-                    return self.evaluate_single(clamped);
-                }
-                ExtrapolateMode::Error => {
-                    return Err(InterpolateError::OutOfBounds(format!(
-                        "x value {} is outside the interpolation range [{}, {}]",
-                        xval,
-                        self.x[0],
-                        self.x[n - 1]
-                    )));
-                }
-                ExtrapolateMode::Nan => {
-                    // Return NaN for points outside the interpolation domain
-                    return Ok(T::nan());
-                }
-            }
-        }
-
-        // Find the segment containing xval
-        let mut idx = 0;
-        for i in 0..n - 1 {
-            if xval >= self.x[i] && xval <= self.x[i + 1] {
-                idx = i;
-                break;
-            }
-        }
-
-        self.evaluate_segment(idx, xval)
+        self.derivative_single(0, xval)
     }
 
-    /// Evaluate the spline on a specific segment.
-    fn evaluate_segment(&self, idx: usize, xval: T) -> InterpolateResult<T> {
-        let dx = xval - self.x[idx];
-
-        // Use the coefficient representation
-        let a = self.coeffs[[idx, 0]];
-        let b = self.coeffs[[idx, 1]];
-        let c = self.coeffs[[idx, 2]];
-        let d = self.coeffs[[idx, 3]];
-
-        // Polynomial evaluation using Horner's method
-        // p(x) = a + dx * (b + dx * (c + dx * d))
-        Ok(a + dx * (b + dx * (c + dx * d)))
-    }
-
-    /// Calculate derivative of the Hermite spline at the given points.
+    /// Calculate the derivative of the given order of the Hermite spline at the given points.
+    ///
+    /// Derivatives are piecewise (the piece to the right of a knot, the last piece at the right
+    /// end point); an order above the degree gives 0.
     ///
     /// # Arguments
     ///
@@ -403,105 +588,28 @@ impl<T: Float + std::fmt::Display> HermiteSpline<T> {
     ///
     /// # Returns
     ///
-    /// A `Result` containing the derivative values at the given points.
+    /// A `Result` containing the derivative values at the given points; an error where the
+    /// derivative overflows the floating point range.
     pub fn derivative(
         &self,
         deriv_order: usize,
         xnew: &ArrayView1<T>,
     ) -> InterpolateResult<Array1<T>> {
-        if deriv_order == 0 {
-            return self.evaluate(xnew);
-        }
-
-        // For cubic Hermite splines, derivatives above 3 are zero
-        // For quintic Hermite splines, derivatives above 5 are zero
-        let max_deriv = if self.order == 3 { 3 } else { 5 };
-
-        if deriv_order > max_deriv {
-            // Return zeros for higher derivatives that are known to be zero
-            return Ok(Array1::zeros(xnew.len()));
-        }
-
-        let n = xnew.len();
-        let mut result = Array1::zeros(n);
-
+        let mut result = Array1::zeros(xnew.len());
         for (i, &xi) in xnew.iter().enumerate() {
             result[i] = self.derivative_single(deriv_order, xi)?;
         }
-
         Ok(result)
     }
 
-    /// Calculate derivative of the Hermite spline at a single point.
-    fn derivative_single(&self, deriv_order: usize, xval: T) -> InterpolateResult<T> {
-        let n = self.x.len();
-
-        // Handle derivatives for extrapolation
-        if xval < self.x[0] || xval > self.x[n - 1] {
-            match self.extrapolate {
-                ExtrapolateMode::Extrapolate => {
-                    // Allow extrapolation - use nearest segment
-                    let idx = if xval < self.x[0] { 0 } else { n - 2 };
-                    return self.derivative_segment(deriv_order, idx, xval);
-                }
-                ExtrapolateMode::Nearest => {
-                    // Clamp to domain boundary and evaluate derivative there
-                    let clamped = xval.max(self.x[0]).min(self.x[n - 1]);
-                    return self.derivative_single(deriv_order, clamped);
-                }
-                ExtrapolateMode::Error => {
-                    return Err(InterpolateError::OutOfBounds(format!(
-                        "x value {} is outside the interpolation range [{}, {}]",
-                        xval,
-                        self.x[0],
-                        self.x[n - 1]
-                    )));
-                }
-                ExtrapolateMode::Nan => {
-                    // Return NaN for points outside the interpolation domain
-                    return Ok(T::nan());
-                }
-            }
-        }
-
-        // Find the segment containing xval
-        let mut idx = 0;
-        for i in 0..n - 1 {
-            if xval >= self.x[i] && xval <= self.x[i + 1] {
-                idx = i;
-                break;
-            }
-        }
-
-        self.derivative_segment(deriv_order, idx, xval)
-    }
-
-    /// Calculate derivative of the spline on a specific segment.
-    fn derivative_segment(&self, deriv_order: usize, idx: usize, xval: T) -> InterpolateResult<T> {
-        let dx = xval - self.x[idx];
-
-        // Get the polynomial coefficients
-        let a = self.coeffs[[idx, 0]];
-        let b = self.coeffs[[idx, 1]];
-        let c = self.coeffs[[idx, 2]];
-        let d = self.coeffs[[idx, 3]];
-
-        // Calculate the requested derivative
-        match deriv_order {
-            0 => Ok(a + dx * (b + dx * (c + dx * d))),
-            1 => Ok(b + dx
-                * (T::from(2.0).expect("Operation failed") * c
-                    + T::from(3.0).expect("Operation failed") * dx * d)),
-            2 => Ok(T::from(2.0).expect("Operation failed") * c
-                + T::from(6.0).expect("Operation failed") * dx * d),
-            3 => Ok(T::from(6.0).expect("Operation failed") * d),
-            _ => Ok(T::zero()), // Higher derivatives are zero for cubic splines
-        }
-    }
-
-    /// Get the derivative values at the data points.
+    /// Get the first derivative values at the data points.
     pub fn get_derivatives(&self) -> &Array1<T> {
         &self.derivatives
+    }
+
+    /// Get the second derivative values at the data points (quintic splines only).
+    pub fn get_second_derivatives(&self) -> Option<&Array1<T>> {
+        self.second_derivatives.as_ref()
     }
 
     /// Get the order of the Hermite spline (3 for cubic, 5 for quintic).
@@ -509,7 +617,74 @@ impl<T: Float + std::fmt::Display> HermiteSpline<T> {
         self.order
     }
 
+    /// `int_{ca}^{cb}` of piece `idx` (the piece polynomial is extended beyond its interval).
+    ///
+    /// In the scaled variable `int = (cb - ca) sum_j a_j g_j / (j + 1)` with
+    /// `g_j = sum_{m=0}^{j} t_b^m t_a^{j-m}` (no cancellation between `t_b^{j+1}` and `t_a^{j+1}`).
+    fn piece_integral(&self, idx: usize, ca: T, cb: T) -> T {
+        let h = self.widths[idx];
+        let ta = (ca - self.x[idx]) / h;
+        let tb = (cb - self.x[idx]) / h;
+        let mut g = T::one();
+        let mut tb_pow = T::one();
+        let mut total = self.coeffs[[idx, 0]];
+        for j in 1..=self.order {
+            tb_pow = tb_pow * tb;
+            g = g * ta + tb_pow;
+            total = total + self.coeffs[[idx, j]] * g / cst::<T>((j + 1) as f64);
+        }
+        (cb - ca) * total
+    }
+
+    /// Integral over `[lo, hi]` (`lo <= hi`) of the extension that continues the end pieces.
+    fn integrate_extended(&self, lo: T, hi: T) -> T {
+        let n = self.x.len();
+        let x0 = self.x[0];
+        let xn = self.x[n - 1];
+        let first = if lo <= x0 { 0 } else { self.find_piece(lo) };
+        let last = if hi >= xn { n - 2 } else { self.find_piece(hi) };
+        let mut total = T::zero();
+        for i in first..=last {
+            let ca = if i == first { lo } else { self.x[i] };
+            let cb = if i == last { hi } else { self.x[i + 1] };
+            total = total + self.piece_integral(i, ca, cb);
+        }
+        total
+    }
+
+    fn integrate_periodic(&self, lo: T, hi: T) -> T {
+        let n = self.x.len();
+        let x0 = self.x[0];
+        let xn = self.x[n - 1];
+        let period = xn - x0;
+        let interval = hi - lo;
+        let n_periods = (interval / period).floor();
+        let left = interval - n_periods * period;
+        let mut total = T::zero();
+        if n_periods > T::zero() {
+            total = n_periods * self.integrate_extended(x0, xn);
+        }
+        let mut a = (lo - x0) % period;
+        if a < T::zero() {
+            a = a + period;
+        }
+        let a = x0 + a;
+        let b = a + left;
+        if b <= xn {
+            total = total + self.integrate_extended(a, b);
+        } else {
+            total = total + self.integrate_extended(a, xn);
+            total = total + self.integrate_extended(x0, x0 + (left + a - xn));
+        }
+        total
+    }
+
     /// Compute the definite integral of the Hermite spline over an interval.
+    ///
+    /// Outside the knot range the mode applies: `Extrapolate` integrates the continued end
+    /// pieces, `Nan` returns NaN (SciPy `extrapolate=False`), `Error` fails, `Nearest` integrates
+    /// the constant extension of the end values, a periodic extension integrates whole periods plus
+    /// a remainder (SciPy `extrapolate='periodic'`).  `integrate(b, a) = -integrate(a, b)`.
     ///
     /// # Arguments
     ///
@@ -520,105 +695,76 @@ impl<T: Float + std::fmt::Display> HermiteSpline<T> {
     ///
     /// The definite integral of the Hermite spline over [a, b]
     pub fn integrate(&self, a: T, b: T) -> InterpolateResult<T> {
+        if a.is_nan() || b.is_nan() {
+            return Ok(T::nan());
+        }
+        let (lo, hi, negate) = if b < a { (b, a, true) } else { (a, b, false) };
         let n = self.x.len();
+        let x0 = self.x[0];
+        let xn = self.x[n - 1];
+        let sign = |v: T| if negate { -v } else { v };
 
-        // Check bounds
-        if a < self.x[0] || b > self.x[n - 1] {
+        if self.periodic {
+            if !lo.is_finite() || !hi.is_finite() {
+                return Ok(T::nan());
+            }
+            return Ok(sign(self.integrate_periodic(lo, hi)));
+        }
+        if lo < x0 || hi > xn {
             match self.extrapolate {
-                ExtrapolateMode::Extrapolate => {
-                    // Allow extrapolation
-                }
-                ExtrapolateMode::Nearest => {
-                    // Clamp both integration bounds to domain and integrate there
-                    let a_clamped = a.max(self.x[0]).min(self.x[n - 1]);
-                    let b_clamped = b.max(self.x[0]).min(self.x[n - 1]);
-                    return self.integrate(a_clamped, b_clamped);
-                }
+                ExtrapolateMode::Extrapolate => {}
+                ExtrapolateMode::Nan => return Ok(T::nan()),
                 ExtrapolateMode::Error => {
                     return Err(InterpolateError::OutOfBounds(format!(
-                        "Integration bounds [{}, {}] are outside the interpolation range [{}, {}]",
-                        a,
-                        b,
-                        self.x[0],
-                        self.x[n - 1]
+                        "Integration bounds [{lo}, {hi}] are outside the interpolation range [{x0}, {xn}]"
                     )));
                 }
-                ExtrapolateMode::Nan => {
-                    return Ok(T::nan());
+                ExtrapolateMode::Nearest => {
+                    let mut total = T::zero();
+                    if lo < x0 {
+                        total = total + (hi.min(x0) - lo) * self.y[0];
+                    }
+                    if hi > xn {
+                        total = total + (hi - lo.max(xn)) * self.y[n - 1];
+                    }
+                    let ia = lo.max(x0);
+                    let ib = hi.min(xn);
+                    if ia < ib {
+                        total = total + self.integrate_extended(ia, ib);
+                    }
+                    return Ok(sign(total));
                 }
             }
         }
-
-        if a > b {
-            // If a > b, swap and negate the result
-            return Ok(-self.integrate(b, a)?);
+        let total = self.integrate_extended(lo, hi);
+        if total.is_finite() || !lo.is_finite() || !hi.is_finite() {
+            Ok(sign(total))
+        } else {
+            Err(InterpolateError::ComputationError(
+                "the integral is outside the floating point range".to_string(),
+            ))
         }
-
-        // Find the indices of segments containing a and b
-        let mut idx_a = 0;
-        let mut idx_b = n - 2;
-
-        for i in 0..n - 1 {
-            if a >= self.x[i] && a <= self.x[i + 1] {
-                idx_a = i;
-            }
-            if b >= self.x[i] && b <= self.x[i + 1] {
-                idx_b = i;
-                break;
-            }
-        }
-
-        let mut result = T::zero();
-
-        // Special case: a and b are in the same segment
-        if idx_a == idx_b {
-            result = self.integrate_segment(idx_a, a, b)?;
-            return Ok(result);
-        }
-
-        // First segment (partial)
-        result = result + self.integrate_segment(idx_a, a, self.x[idx_a + 1])?;
-
-        // Middle segments (complete)
-        for i in idx_a + 1..idx_b {
-            result = result + self.integrate_segment(i, self.x[i], self.x[i + 1])?;
-        }
-
-        // Last segment (partial)
-        result = result + self.integrate_segment(idx_b, self.x[idx_b], b)?;
-
-        Ok(result)
     }
 
-    /// Integrate a single segment of the Hermite spline.
-    fn integrate_segment(&self, idx: usize, a: T, b: T) -> InterpolateResult<T> {
-        // Get the polynomial coefficients for this segment
-        let c0 = self.coeffs[[idx, 0]];
-        let c1 = self.coeffs[[idx, 1]];
-        let c2 = self.coeffs[[idx, 2]];
-        let c3 = self.coeffs[[idx, 3]];
-
-        let x_i = self.x[idx];
-
-        // Shift to local coordinates
-        let a_local = a - x_i;
-        let b_local = b - x_i;
-
-        // Integrate the polynomial: ∫(c0 + c1*x + c2*x^2 + c3*x^3) dx
-        // = c0*x + c1*x^2/2 + c2*x^3/3 + c3*x^4/4
-        let antiderivative = |x: T| -> T {
-            c0 * x
-                + c1 * x * x / T::from(2.0).expect("Operation failed")
-                + c2 * x * x * x / T::from(3.0).expect("Operation failed")
-                + c3 * x * x * x * x / T::from(4.0).expect("Operation failed")
-        };
-
-        // Evaluate the definite integral
-        Ok(antiderivative(b_local) - antiderivative(a_local))
+    /// The antiderivative `A(x) = int_{x_0}^{x} s(u) du` (the one with `A(x_0) = 0`, continuous and
+    /// continuously differentiable) at the given points, with the extrapolation behaviour of
+    /// [`integrate`](Self::integrate).
+    ///
+    /// # Arguments
+    ///
+    /// * `xnew` - The points at which to evaluate the antiderivative
+    pub fn antiderivative(&self, xnew: &ArrayView1<T>) -> InterpolateResult<Array1<T>> {
+        let x0 = self.x[0];
+        let mut out = Array1::zeros(xnew.len());
+        for (i, &v) in xnew.iter().enumerate() {
+            out[i] = self.integrate(x0, v)?;
+        }
+        Ok(out)
     }
 }
 
-/// Creates a cubic Hermite spline with automatically calculated derivatives.
+/// Creates a cubic Hermite spline with automatically calculated derivatives
+/// (`numpy.gradient(y, x, edge_order=1)`, see [`DerivativeSpec::Estimated`]).
 ///
 /// # Arguments
 ///
@@ -638,7 +784,8 @@ pub fn make_hermite_spline<T: Float + std::fmt::Display>(
     HermiteSpline::new(x, y, None, DerivativeSpec::Estimated, extrapolate)
 }
 
-/// Creates a cubic Hermite spline with explicitly provided derivatives.
+/// Creates a cubic Hermite spline with explicitly provided derivatives
+/// (`scipy.interpolate.CubicHermiteSpline`).
 ///
 /// # Arguments
 ///
@@ -660,7 +807,8 @@ pub fn make_hermite_spline_with_derivatives<T: Float + std::fmt::Display>(
     HermiteSpline::new(x, y, Some(derivatives), DerivativeSpec::Direct, extrapolate)
 }
 
-/// Creates a cubic Hermite spline with zero derivatives at endpoints.
+/// Creates a cubic Hermite spline with zero derivatives at endpoints
+/// (estimated derivatives in the interior, see [`DerivativeSpec::ZeroAtEndpoints`]).
 ///
 /// # Arguments
 ///
@@ -680,15 +828,13 @@ pub fn make_natural_hermite_spline<T: Float + std::fmt::Display>(
     HermiteSpline::new(x, y, None, DerivativeSpec::ZeroAtEndpoints, extrapolate)
 }
 
-/// Creates a periodic cubic Hermite spline.
-///
-/// Ensures the derivatives at the endpoints match, creating a smooth
-/// periodic function.
+/// Creates a cubic Hermite spline whose end derivatives agree
+/// (see [`DerivativeSpec::Periodic`]).
 ///
 /// # Arguments
 ///
 /// * `x` - The x-coordinates of the data points
-/// * `y` - The y-coordinates of the data points (first and last should be approximately equal)
+/// * `y` - The y-coordinates of the data points (first and last must agree to `1e-5 max|y|`)
 /// * `extrapolate` - How to handle points outside the domain of the data
 ///
 /// # Returns
@@ -703,7 +849,8 @@ pub fn make_periodic_hermite_spline<T: Float + std::fmt::Display>(
     HermiteSpline::new(x, y, None, DerivativeSpec::Periodic, extrapolate)
 }
 
-/// Creates a quintic Hermite spline with explicitly provided first and second derivatives.
+/// Creates a quintic Hermite spline with explicitly provided first and second derivatives
+/// (`scipy.interpolate.BPoly.from_derivatives(x, [[y, y', y''], ..])`).
 ///
 /// # Arguments
 ///

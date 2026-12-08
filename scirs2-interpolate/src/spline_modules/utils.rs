@@ -42,12 +42,7 @@ use scirs2_core::numeric::Float;
 /// The function shifts coordinates to (x-x0) and evaluates the antiderivative
 /// at the bounds, returning the difference.
 #[allow(dead_code)]
-pub fn integrate_segment<F: InterpolationFloat>(
-    coeffs: &Array1<F>,
-    x0: F,
-    a: F,
-    b: F,
-) -> F {
+pub fn integrate_segment<F: InterpolationFloat>(coeffs: &Array1<F>, x0: F, a: F, b: F) -> F {
     // Shift to x-x0 coordinates
     let a_shifted = a - x0;
     let b_shifted = b - x0;

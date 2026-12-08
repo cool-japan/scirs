@@ -8,8 +8,9 @@
 //!   numerical rank;
 //! * for larger matrices ([`estimate_condition_norm_based`]) the **1-norm condition number**
 //!   `||A||_1 * ||A^-1||_1` is estimated from an LU factorization with partial pivoting; the
-//!   norm of the inverse is estimated with the Hager / Higham algorithm (LAPACK `xLACON`), a
-//!   lower bound that is within a small factor of the exact value in practice.
+//!   norm of the inverse comes from the LU factors: every column up to 128 unknowns (the
+//!   exact value), a lower bound by Hager's iteration (LAPACK `xLACON`) from four starting
+//!   vectors above ([`norm_estimate`](super::norm_estimate)).
 //!
 //! A matrix that is numerically singular (exactly rank deficient or an LU pivot at rounding
 //! level) has condition number `infinity`.
@@ -103,6 +104,63 @@ where
     is_symmetric(matrix)
 }
 
+/// Assess the condition of `matrix` from its already computed LU factorization `lu`: the
+/// condition number is the 1-norm condition number `||A||_1 * ||A^-1||_1` from the LU factors
+/// (every column of the inverse up to 128 unknowns, `O(n^3)`; a lower bound by Hager's
+/// iteration from four starting vectors above, `O(n^2)`), for every matrix order; no singular
+/// values are computed and no second factorization is made.  `diagnostics.is_positive_definite` is determined (by a
+/// Cholesky attempt) only for `n <= SVD_CONDITION_MAX_ORDER`, where it costs nothing; it is
+/// `None` above.  For the 2-norm condition number use [`assess_matrix_condition`].
+pub fn assess_matrix_condition_from_lu<F>(
+    matrix: &ArrayView2<F>,
+    lu: &LuFactorization<F>,
+) -> InterpolateResult<ConditionReport<F>>
+where
+    F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign + 'static,
+{
+    let n = matrix.nrows();
+    if matrix.ncols() != n || lu.dim() != n {
+        return Err(InterpolateError::ShapeMismatch {
+            expected: format!(
+                "square matrix of order {} (the order of the factorization)",
+                lu.dim()
+            ),
+            actual: format!("{}x{}", matrix.nrows(), matrix.ncols()),
+            object: "condition assessment".to_string(),
+        });
+    }
+    let norm1 = matrix_norm1(matrix);
+    let condition_number = lu.condition_estimate()?;
+    let mut diagnostics = StabilityDiagnostics {
+        is_symmetric: check_symmetry(matrix),
+        ..Default::default()
+    };
+    if diagnostics.is_symmetric && n <= SVD_CONDITION_MAX_ORDER {
+        diagnostics.is_positive_definite = Some(cholesky_factor(matrix).is_some());
+    }
+    let row_norm = (0..n).fold(F::zero(), |m, i| {
+        m.max(matrix.row(i).iter().fold(F::zero(), |s, v| s + v.abs()))
+    });
+    diagnostics.max_singular_value = Some((norm1 * row_norm).sqrt());
+    let stability_level = classify_stability(condition_number);
+    let is_well_conditioned = matches!(
+        stability_level,
+        StabilityLevel::Excellent | StabilityLevel::Good
+    );
+    let recommended_regularization = if is_well_conditioned {
+        None
+    } else {
+        Some(suggest_regularization(condition_number, &diagnostics))
+    };
+    Ok(ConditionReport {
+        condition_number,
+        is_well_conditioned,
+        recommended_regularization,
+        stability_level,
+        diagnostics,
+    })
+}
+
 /// Estimate the condition number with the estimator that fits the matrix order:
 /// the 2-norm condition number from the singular values for `n <= 100`
 /// ([`estimate_condition_svd`]), the 1-norm condition number from an LU factorization above
@@ -173,8 +231,9 @@ where
     }
 }
 
-/// 1-norm condition number `||A||_1 * ||A^-1||_1`, with `||A^-1||_1` estimated from an LU
-/// factorization by the Hager / Higham algorithm.  A matrix whose LU factorization hits a
+/// 1-norm condition number `||A||_1 * ||A^-1||_1`, with `||A^-1||_1` from an LU factorization
+/// (exact up to 128 unknowns, a lower bound by Hager's iteration above; see
+/// [`norm_estimate`](super::norm_estimate)).  A matrix whose LU factorization hits a
 /// pivot at rounding level (`|u_kk| <= n eps max|A|`) has condition number `infinity`.
 pub fn estimate_condition_norm_based<F>(matrix: &ArrayView2<F>) -> InterpolateResult<F>
 where
@@ -194,7 +253,7 @@ where
         });
     }
     match LuFactorization::factor(matrix) {
-        Ok(lu) => Ok(matrix_norm1(matrix) * lu.inverse_norm1_estimate()?),
+        Ok(lu) => lu.condition_estimate(),
         Err(InterpolateError::NumericalInstability { .. }) => Ok(F::infinity()),
         Err(other) => Err(other),
     }

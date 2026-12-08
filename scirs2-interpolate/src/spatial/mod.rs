@@ -20,6 +20,30 @@
 //! - Finding the k nearest neighbors to a query point
 //! - Finding all points within a specified radius of a query point
 //!
+//! # Exactness contract
+//!
+//! Every exact structure of this module ([`KdTree`], [`BallTree`], the indexes and the brute-force
+//! mode of [`enhanced_search`], the scans of [`simd_enhancements`], and
+//! [`gpu_kdtree`](crate::gpu_kdtree)) returns **exactly** what a brute-force scan returns:
+//!
+//! * the reported distance is the value of the documented sequential formula (Euclidean:
+//!   `sqrt(sum_i (p_i - q_i)^2)`, summed in coordinate order) bit for bit;
+//! * results are ordered by `(distance, index)`: among equal distances the smallest index comes
+//!   first, and a shared k-th place is filled with the smallest indices, so the answer does not
+//!   depend on the leaf size or the tree shape;
+//! * a radius query includes the boundary (`distance <= r`), like
+//!   `scipy.spatial.cKDTree.query_ball_point`; `r = 0` is allowed;
+//! * `k = 0` gives an empty list, `k > n` returns every point, an empty tree answers with empty
+//!   lists (and `nearest_neighbor` with an error);
+//! * NaN or infinite coordinates (data or query), a NaN or negative radius and a wrong query
+//!   dimension are errors.
+//!
+//! The details, with the SciPy mapping, are in [`search_common`] and in the documentation of
+//! [`KdTree`].  [`KdTree`] additionally supports other metrics ([`Metric`]) and per-coordinate
+//! scales; it is the one k-d tree of the crate.  The only approximate structures are
+//! [`enhanced_search::LSHIndex`] and [`BallTree::approximate_k_nearest_neighbors`]; what they
+//! return is still exact (distances, ordering, no duplicates).
+//!
 //! # When to use which data structure
 //!
 //! - **KD-Tree**: Best for low to medium dimensional data (2-20 dimensions) with
@@ -62,7 +86,9 @@
 pub mod balltree;
 pub mod enhanced_search;
 pub mod kdtree;
+pub mod metric;
 pub mod optimized_search;
+pub mod search_common;
 pub mod simd_enhancements;
 
 pub use balltree::BallTree;
@@ -71,7 +97,9 @@ pub use enhanced_search::{
     IndexType, SearchConfig,
 };
 pub use kdtree::KdTree;
+pub use metric::Metric;
 #[cfg(feature = "parallel")]
 pub use optimized_search::ParallelQueryProcessor;
 pub use optimized_search::{CacheFriendlyKNN, OptimizedSpatialSearch, SimdDistanceOps};
+pub use search_common::QueryStats;
 pub use simd_enhancements::{AdvancedSimdOps, SimdBenchmark};

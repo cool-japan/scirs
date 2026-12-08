@@ -11,7 +11,11 @@
 //! `spline_antiderivative`, `spline_integral`, `spline_solve`.
 //!
 //! Results below 1e-280 are not compared (not representable); a derivative that exceeds the
-//! floating-point range (the reference has an infinite value) must be reported as an error.
+//! floating-point range (the reference has an infinite value) must be reported as an error
+//! by the evaluation.  `spline_derivative` itself succeeds: the piecewise polynomial keeps its
+//! coefficients in a scaled form and only a value can be out of range.  (Until 2026-12-08
+//! this test required `spline_derivative` to fail in that case; that made the derivative
+//! unavailable also at the points where it is representable.)
 //!
 //! Tolerances (stated, not fitted): values `1e-12 * max(max|y|, |reference|)`, derivatives
 //! `1e-10 * max|reference of that order|`, antiderivative and integrals `1e-11 * max|y| * span`,
@@ -24,6 +28,7 @@ use scirs2_interpolate::spline_calculus::{
     spline_antiderivative, spline_derivative, spline_integral, spline_solve,
 };
 use scirs2_interpolate::traits::SplineInterpolator;
+use scirs2_interpolate::InterpolateError;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -88,16 +93,6 @@ fn spline_calculus_at_extreme_knot_spans_matches_mpmath() {
             let scale_nu = max_abs(&want).max(if nu == 0 { ymax } else { 0.0 });
             let rel = if nu == 0 { TOL_VALUE } else { TOL_DERIV };
             let derived = spline_derivative(&spline, nu);
-            if want.iter().any(|v| v.is_infinite()) {
-                // the true derivative exceeds the floating-point range: an error, not a number
-                rep.expect(
-                    "spline_derivative(nu)",
-                    "unrepresentable derivative is reported",
-                    derived.is_err(),
-                    format!("{name} nu={nu}"),
-                );
-                continue;
-            }
             let pp = match derived {
                 Ok(p) => p,
                 Err(e) => {
@@ -106,6 +101,17 @@ fn spline_calculus_at_extreme_knot_spans_matches_mpmath() {
                 }
             };
             for (i, &xi) in q.iter().enumerate() {
+                if want[i].is_infinite() {
+                    // the true derivative exceeds the floating-point range: the evaluation
+                    // reports it, never a number
+                    rep.expect(
+                        "spline_derivative(nu)",
+                        "unrepresentable derivative is reported",
+                        matches!(pp.evaluate(xi), Err(InterpolateError::Overflow { .. })),
+                        format!("{name} nu={nu} x={xi:e}"),
+                    );
+                    continue;
+                }
                 if want[i].abs() < UNREPRESENTABLE && scale_nu < UNREPRESENTABLE {
                     continue;
                 }

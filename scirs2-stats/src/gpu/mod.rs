@@ -60,6 +60,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+// THIRD-PARTY NOTICE
+//
+// The WGSL error-function code below is a translation of the single-precision
+// fdlibm routines (`s_erff.c`, as in FreeBSD's msun), whose notice is
+// preserved here as it requires:
+//
+//   Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+//
+//   Developed at SunPro, a Sun Microsystems, Inc. business.
+//   Permission to use, copy, modify, and distribute this
+//   software is freely granted, provided that this notice
+//   is preserved.
 /// WGSL source of single-precision `erfc`: the fdlibm `s_erff.c` algorithm
 /// (as in `libm::erfcf`), the same port used by `scirs2-special`'s
 /// `gpu_kernels::wgsl::ERFC_WGSL`.

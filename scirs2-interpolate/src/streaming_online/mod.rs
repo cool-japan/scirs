@@ -1,30 +1,55 @@
-//! Online/Streaming Interpolation with Incremental Updates (WS227)
+//! Online RBF interpolation on a sliding window with incremental Cholesky updates
 //!
-//! This module provides streaming interpolation that supports:
-//! - Incremental data ingestion via `add_point` / `add_batch`
-//! - Rank-1 (Sherman-Morrison) updates for RBF kernel matrices
-//! - Moving-window mode that retains only the last N points
-//! - Configurable update strategies
+//! [`OnlineRbfInterpolator`] keeps the last `max_points` samples `(x_i, y_i)` of a 1-D stream
+//! and, after every update, the exact kernel interpolant (or smoother) of that window:
+//!
+//! ```text
+//! s(x) = Σ_i α_i exp(−(x − x_i)² / (2σ²)),     (K + λ I) α = y
+//! ```
+//!
+//! with the Gaussian kernel `K_ij = exp(−(x_i − x_j)² / (2σ²))` and the nugget `λ ≥ 0`
+//! ([`OnlineConfig::nugget`]; `λ = 0`, the default, interpolates the window, `λ > 0` smooths it –
+//! kernel ridge regression with penalty `λ`).
+//!
+//! * **Updates.**  A new point extends the Cholesky factor of `K + λ I` by one row (`O(n²)`,
+//!   bit-identical to the batch factorization); a point leaving the window is removed by a
+//!   rank-one update of the trailing block (plane rotations, `O(n²)`), and the factor is
+//!   recomputed from scratch after every `n` removals so that rounding cannot accumulate.
+//!   [`UpdateStrategy::FullRecompute`] factorizes the window from scratch after every change
+//!   instead.  Both strategies give the same model up to rounding (the tests compare them after
+//!   every step).
+//! * **Condition rule.**  After every change the 1-norm condition number of `K + λ I` is
+//!   computed (exactly up to 128 points, `O(n³)`; a lower bound above) and an update is refused
+//!   with [`InterpolateError::NumericalInstability`] when it exceeds `1/ε` or the factorization
+//!   meets a pivot at rounding level.  A refused update changes nothing.  Densely sampled data
+//!   with a wide kernel reach the limit quickly; a positive nugget or a smaller `σ` is the
+//!   remedy, never a hidden ridge.
+//! * **Duplicates.**  A sample whose `x` equals (`==`) a stored one replaces it and becomes the
+//!   newest point ([`PointOutcome::ReplacedDuplicate`]).
+//! * **Uncertainty.**  [`OnlineRbfInterpolator::power_function`] returns
+//!   `P(x) = sqrt(1 − k(x)ᵀ (K + λ I)⁻¹ k(x))`, the posterior standard deviation of a zero-mean
+//!   Gaussian process with covariance `k` (unit prior variance – dimensionless; multiply by the
+//!   process standard deviation for units of `y`).
 //!
 //! # Example
 //!
 //! ```rust
-//! use scirs2_interpolate::streaming_online::{
-//!     OnlineRbfInterpolator, OnlineConfig, UpdateStrategy,
-//! };
+//! use scirs2_interpolate::streaming_online::{OnlineConfig, OnlineRbfInterpolator};
 //!
-//! let config = OnlineConfig {
-//!     max_points: 100,
-//!     window_mode: true,
-//!     update_strategy: UpdateStrategy::ShermanMorrison,
-//! };
-//! let mut interp = OnlineRbfInterpolator::new(config, 1.0);
+//! let mut interp = OnlineRbfInterpolator::new(OnlineConfig::default(), 1.0).expect("sigma > 0");
 //! interp.add_point(0.0, 0.0).expect("add");
 //! interp.add_point(1.0, 1.0).expect("add");
 //! interp.add_point(2.0, 4.0).expect("add");
-//! let val = interp.predict(1.5).expect("predict");
-//! assert!(val > 1.0 && val < 4.0);
+//! // the interpolant reproduces the data ...
+//! assert!((interp.predict(1.0).expect("predict") - 1.0).abs() < 1e-12);
+//! // ... and its power function vanishes there
+//! assert!(interp.power_function(1.0).expect("power") < 1e-6);
 //! ```
+
+mod kernel_window;
+
+pub use kernel_window::PointOutcome;
+pub(crate) use kernel_window::{KernelWindow, RadialKernel};
 
 use crate::error::{InterpolateError, InterpolateResult};
 
@@ -32,40 +57,35 @@ use crate::error::{InterpolateError, InterpolateResult};
 // UpdateStrategy
 // ---------------------------------------------------------------------------
 
-/// Strategy for updating the interpolation model when new data arrives.
+/// How the Cholesky factor of `K + λ I` follows the window.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UpdateStrategy {
-    /// Rank-1 Sherman-Morrison update of the kernel-matrix inverse.
-    /// O(n^2) per point instead of O(n^3) full recompute.
-    ShermanMorrison,
-    /// Full recomputation of the kernel-matrix inverse.
+    /// Bordered extension of the factor for a new point (`O(n²)`), rank-one update by plane
+    /// rotations for a removed point (`O(n²)`), a factorization from scratch after every `n`
+    /// removals.
+    #[default]
+    Incremental,
+    /// Factorize the whole window from scratch after every change (`O(n³)`).
     FullRecompute,
-    /// Partial update: accumulate new points and recompute only when a
-    /// threshold number of points has been added since the last recompute.
-    PartialUpdate,
-}
-
-impl Default for UpdateStrategy {
-    fn default() -> Self {
-        Self::ShermanMorrison
-    }
 }
 
 // ---------------------------------------------------------------------------
 // OnlineConfig
 // ---------------------------------------------------------------------------
 
-/// Configuration for the online streaming interpolator.
-#[derive(Debug, Clone)]
+/// Configuration for [`OnlineRbfInterpolator`].
+#[derive(Debug, Clone, PartialEq)]
 pub struct OnlineConfig {
-    /// Maximum number of data points retained.  When exceeded the oldest
-    /// points are evicted (FIFO).
+    /// Window size: the model is fitted to the last `max_points` samples; when a new sample
+    /// arrives at a full window the oldest one is removed.  At least 1.
     pub max_points: usize,
-    /// If `true` the interpolator operates in moving-window mode and only
-    /// keeps the last `max_points` data points.
-    pub window_mode: bool,
-    /// How the internal model is updated on ingestion.
+    /// Nugget `λ ≥ 0` added to the diagonal of the kernel matrix (`K + λ I`), in units of the
+    /// kernel (whose diagonal is 1).  0 interpolates; a positive value smooths (kernel ridge
+    /// regression; in Gaussian-process terms the noise variance relative to the prior
+    /// variance).
+    pub nugget: f64,
+    /// How the factorization follows the window.
     pub update_strategy: UpdateStrategy,
 }
 
@@ -73,8 +93,8 @@ impl Default for OnlineConfig {
     fn default() -> Self {
         Self {
             max_points: 1000,
-            window_mode: false,
-            update_strategy: UpdateStrategy::ShermanMorrison,
+            nugget: 0.0,
+            update_strategy: UpdateStrategy::Incremental,
         }
     }
 }
@@ -83,305 +103,73 @@ impl Default for OnlineConfig {
 // OnlineRbfInterpolator
 // ---------------------------------------------------------------------------
 
-/// Streaming/online RBF interpolator with incremental (rank-1) updates.
-///
-/// Internally maintains:
-/// - Vectors of x- and y-values (in insertion order).
-/// - The inverse of the kernel matrix (for Sherman-Morrison updates).
-/// - RBF weights (alpha) such that `K * alpha = y`.
-///
-/// Gaussian kernel: `phi(r) = exp(-r^2 / (2 * sigma^2))`
+/// Gaussian kernel interpolant / smoother of the last `max_points` samples of a 1-D stream
+/// (see the [module documentation](self) for the model, the update algorithms, the condition
+/// rule and the duplicate policy).
+#[derive(Debug, Clone)]
 pub struct OnlineRbfInterpolator {
     config: OnlineConfig,
-    /// x-coordinates of stored data points.
-    xs: Vec<f64>,
-    /// y-coordinates of stored data points.
-    ys: Vec<f64>,
-    /// Inverse of the (regularised) kernel matrix  K_inv  (n x n, row-major).
-    k_inv: Vec<f64>,
-    /// RBF weights  alpha = K_inv * y .
-    alpha: Vec<f64>,
-    /// Kernel bandwidth (sigma).
     sigma: f64,
-    /// Regularisation parameter added to the diagonal.
-    regularisation: f64,
-    /// Number of points added since the last full recompute (for PartialUpdate).
-    points_since_recompute: usize,
-    /// Threshold for PartialUpdate strategy.
-    partial_update_threshold: usize,
+    core: KernelWindow<f64>,
 }
 
 impl OnlineRbfInterpolator {
-    /// Create a new streaming RBF interpolator.
+    /// Create an empty interpolator with the Gaussian kernel `exp(−r² / (2σ²))`.
     ///
-    /// * `config` – streaming configuration.
-    /// * `sigma` – Gaussian kernel bandwidth.
-    pub fn new(config: OnlineConfig, sigma: f64) -> Self {
-        Self {
+    /// # Errors
+    ///
+    /// [`InterpolateError::InvalidInput`] when `sigma` is not finite and positive,
+    /// `config.max_points` is 0 or `config.nugget` is negative or not finite.
+    pub fn new(config: OnlineConfig, sigma: f64) -> InterpolateResult<Self> {
+        let core = KernelWindow::new(
+            RadialKernel::GaussianSigma(sigma),
+            1,
+            config.max_points,
+            config.nugget,
+            1.0,
+            config.update_strategy == UpdateStrategy::FullRecompute,
+        )?;
+        Ok(Self {
             config,
-            xs: Vec::new(),
-            ys: Vec::new(),
-            k_inv: Vec::new(),
-            alpha: Vec::new(),
-            sigma: if sigma.abs() < 1e-30 { 1.0 } else { sigma },
-            regularisation: 1e-10,
-            points_since_recompute: 0,
-            partial_update_threshold: 20,
-        }
+            sigma,
+            core,
+        })
     }
 
-    /// Number of data points currently stored.
+    /// Number of data points currently in the window.
     pub fn len(&self) -> usize {
-        self.xs.len()
+        self.core.len()
     }
 
-    /// Whether the interpolator is empty.
+    /// Whether the window is empty.
     pub fn is_empty(&self) -> bool {
-        self.xs.is_empty()
+        self.core.len() == 0
     }
 
-    /// Return the current configuration.
+    /// The configuration.
     pub fn config(&self) -> &OnlineConfig {
         &self.config
     }
 
-    // -- Kernel helpers -----------------------------------------------------
-
-    /// Gaussian RBF kernel evaluation.
-    #[inline]
-    fn kernel(&self, xi: f64, xj: f64) -> f64 {
-        let r = xi - xj;
-        (-r * r / (2.0 * self.sigma * self.sigma)).exp()
+    /// The kernel parameter `σ`.
+    pub fn sigma(&self) -> f64 {
+        self.sigma
     }
 
-    // -- Full recompute -----------------------------------------------------
-
-    /// Full O(n^3) recomputation of K_inv and alpha.
-    fn full_recompute(&mut self) -> InterpolateResult<()> {
-        let n = self.xs.len();
-        if n == 0 {
-            self.k_inv.clear();
-            self.alpha.clear();
-            return Ok(());
-        }
-
-        // Build kernel matrix K  (n x n, row-major).
-        let mut k = vec![0.0f64; n * n];
-        for i in 0..n {
-            for j in 0..n {
-                k[i * n + j] = self.kernel(self.xs[i], self.xs[j]);
-            }
-            k[i * n + i] += self.regularisation;
-        }
-
-        // Invert K via Gauss-Jordan.
-        self.k_inv = self.invert_matrix(&k, n)?;
-
-        // alpha = K_inv * y
-        self.alpha = self.mat_vec_mul(&self.k_inv, &self.ys, n);
-        self.points_since_recompute = 0;
-        Ok(())
-    }
-
-    /// Gauss-Jordan matrix inversion (row-major, n x n).
-    fn invert_matrix(&self, a: &[f64], n: usize) -> InterpolateResult<Vec<f64>> {
-        // Augmented matrix [A | I]
-        let mut aug = vec![0.0f64; n * 2 * n];
-        for i in 0..n {
-            for j in 0..n {
-                aug[i * 2 * n + j] = a[i * n + j];
-            }
-            aug[i * 2 * n + n + i] = 1.0;
-        }
-
-        for col in 0..n {
-            // Partial pivoting
-            let mut max_row = col;
-            let mut max_val = aug[col * 2 * n + col].abs();
-            for row in (col + 1)..n {
-                let v = aug[row * 2 * n + col].abs();
-                if v > max_val {
-                    max_val = v;
-                    max_row = row;
-                }
-            }
-            if max_val < 1e-14 {
-                return Err(InterpolateError::ComputationError(
-                    "Singular kernel matrix during inversion".to_string(),
-                ));
-            }
-            if max_row != col {
-                for j in 0..(2 * n) {
-                    let tmp = aug[col * 2 * n + j];
-                    aug[col * 2 * n + j] = aug[max_row * 2 * n + j];
-                    aug[max_row * 2 * n + j] = tmp;
-                }
-            }
-
-            let pivot = aug[col * 2 * n + col];
-            for j in 0..(2 * n) {
-                aug[col * 2 * n + j] /= pivot;
-            }
-
-            for row in 0..n {
-                if row == col {
-                    continue;
-                }
-                let factor = aug[row * 2 * n + col];
-                for j in 0..(2 * n) {
-                    aug[row * 2 * n + j] -= factor * aug[col * 2 * n + j];
-                }
-            }
-        }
-
-        // Extract inverse from augmented matrix.
-        let mut inv = vec![0.0f64; n * n];
-        for i in 0..n {
-            for j in 0..n {
-                inv[i * n + j] = aug[i * 2 * n + n + j];
-            }
-        }
-        Ok(inv)
-    }
-
-    /// Matrix-vector multiplication (row-major).
-    fn mat_vec_mul(&self, m: &[f64], v: &[f64], n: usize) -> Vec<f64> {
-        let mut out = vec![0.0f64; n];
-        for i in 0..n {
-            let mut s = 0.0;
-            for j in 0..n {
-                s += m[i * n + j] * v[j];
-            }
-            out[i] = s;
-        }
-        out
-    }
-
-    // -- Sherman-Morrison rank-1 update -------------------------------------
-
-    /// Add one point using Sherman-Morrison formula.
+    /// Add one sample.  Atomic: on error the window and the model are unchanged.
     ///
-    /// Given existing K_inv (n x n) and a new point, build the (n+1) x (n+1)
-    /// inverse incrementally.
-    fn sherman_morrison_add(&mut self, x_new: f64, y_new: f64) -> InterpolateResult<()> {
-        let n = self.xs.len(); // old size (before push)
-
-        if n == 0 {
-            // Bootstrap: single-point case.
-            let k_val = self.kernel(x_new, x_new) + self.regularisation;
-            if k_val.abs() < 1e-30 {
-                return Err(InterpolateError::ComputationError(
-                    "Degenerate single-point kernel".to_string(),
-                ));
-            }
-            self.xs.push(x_new);
-            self.ys.push(y_new);
-            self.k_inv = vec![1.0 / k_val];
-            self.alpha = vec![y_new / k_val];
-            return Ok(());
-        }
-
-        // k_new = [K(x_new, x_1), …, K(x_new, x_n)]
-        let mut k_new = Vec::with_capacity(n);
-        for i in 0..n {
-            k_new.push(self.kernel(x_new, self.xs[i]));
-        }
-        let k_nn = self.kernel(x_new, x_new) + self.regularisation;
-
-        // u = K_inv * k_new  (n-vector)
-        let u = self.mat_vec_mul(&self.k_inv, &k_new, n);
-
-        // schur = k_nn - k_new^T * u
-        let mut dot = 0.0;
-        for i in 0..n {
-            dot += k_new[i] * u[i];
-        }
-        let schur = k_nn - dot;
-        if schur.abs() < 1e-30 {
-            // Degenerate – fall back to full recompute.
-            self.xs.push(x_new);
-            self.ys.push(y_new);
-            return self.full_recompute();
-        }
-        let inv_schur = 1.0 / schur;
-
-        // Build new K_inv of size (n+1) x (n+1).
-        let n1 = n + 1;
-        let mut new_k_inv = vec![0.0f64; n1 * n1];
-
-        // Top-left block: K_inv + inv_schur * u * u^T
-        for i in 0..n {
-            for j in 0..n {
-                new_k_inv[i * n1 + j] = self.k_inv[i * n + j] + inv_schur * u[i] * u[j];
-            }
-        }
-        // Right column and bottom row
-        for i in 0..n {
-            new_k_inv[i * n1 + n] = -inv_schur * u[i];
-            new_k_inv[n * n1 + i] = -inv_schur * u[i];
-        }
-        // Bottom-right corner
-        new_k_inv[n * n1 + n] = inv_schur;
-
-        // Push the new data
-        self.xs.push(x_new);
-        self.ys.push(y_new);
-        self.k_inv = new_k_inv;
-
-        // Recompute alpha = K_inv * y
-        self.alpha = self.mat_vec_mul(&self.k_inv, &self.ys, n1);
-        Ok(())
+    /// # Errors
+    ///
+    /// [`InterpolateError::InvalidInput`] for a NaN / infinite `x` or `y`;
+    /// [`InterpolateError::NumericalInstability`] when the resulting system violates the
+    /// condition rule (see the module documentation).
+    pub fn add_point(&mut self, x: f64, y: f64) -> InterpolateResult<PointOutcome> {
+        self.core.push(&[x], y)
     }
 
-    // -- Public API ---------------------------------------------------------
-
-    /// Add a single data point.
-    pub fn add_point(&mut self, x: f64, y: f64) -> InterpolateResult<()> {
-        if !x.is_finite() || !y.is_finite() {
-            return Err(InterpolateError::InvalidInput {
-                message: "Non-finite value in add_point".to_string(),
-            });
-        }
-
-        #[allow(unreachable_patterns)]
-        match self.config.update_strategy {
-            UpdateStrategy::ShermanMorrison => {
-                self.sherman_morrison_add(x, y)?;
-            }
-            UpdateStrategy::FullRecompute => {
-                self.xs.push(x);
-                self.ys.push(y);
-                self.full_recompute()?;
-            }
-            UpdateStrategy::PartialUpdate => {
-                self.xs.push(x);
-                self.ys.push(y);
-                self.points_since_recompute += 1;
-                if self.points_since_recompute >= self.partial_update_threshold
-                    || self.xs.len() <= 3
-                {
-                    self.full_recompute()?;
-                }
-            }
-            _ => {
-                // Fallback for future variants
-                self.xs.push(x);
-                self.ys.push(y);
-                self.full_recompute()?;
-            }
-        }
-
-        // Enforce window/max_points
-        if self.config.window_mode || self.xs.len() > self.config.max_points {
-            while self.xs.len() > self.config.max_points {
-                self.remove_oldest(1)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Add a batch of data points.
-    pub fn add_batch(&mut self, xs: &[f64], ys: &[f64]) -> InterpolateResult<()> {
+    /// Add samples one after the other with [`add_point`](Self::add_point).  Stops at the first
+    /// error, which is returned; the samples before it remain added.
+    pub fn add_batch(&mut self, xs: &[f64], ys: &[f64]) -> InterpolateResult<Vec<PointOutcome>> {
         if xs.len() != ys.len() {
             return Err(InterpolateError::DimensionMismatch(format!(
                 "xs len {} != ys len {}",
@@ -389,84 +177,68 @@ impl OnlineRbfInterpolator {
                 ys.len()
             )));
         }
-        for (&x, &y) in xs.iter().zip(ys.iter()) {
-            self.add_point(x, y)?;
-        }
-        Ok(())
+        xs.iter()
+            .zip(ys)
+            .map(|(&x, &y)| self.add_point(x, y))
+            .collect()
     }
 
-    /// Remove the oldest `n` data points and recompute the model.
+    /// Remove the `n` oldest points (all of them if `n >= len()`).  Atomic.
     pub fn remove_oldest(&mut self, n: usize) -> InterpolateResult<()> {
-        let to_remove = n.min(self.xs.len());
-        if to_remove == 0 {
-            return Ok(());
-        }
-        // Drain from the front
-        self.xs.drain(..to_remove);
-        self.ys.drain(..to_remove);
-        // Must recompute after removal
-        self.full_recompute()
+        self.core.remove_oldest(n)
     }
 
-    /// Predict the interpolated value at `x`.
+    /// `s(x)`, the value of the model at `x`.
+    ///
+    /// # Errors
+    ///
+    /// [`InterpolateError::InsufficientData`] while the window is empty.
     pub fn predict(&self, x: f64) -> InterpolateResult<f64> {
-        if self.xs.is_empty() {
-            return Err(InterpolateError::InsufficientData(
-                "No data points in online interpolator".to_string(),
-            ));
-        }
-        // alpha may be shorter than xs when using PartialUpdate and model
-        // has not yet been recomputed.  Use the valid prefix of alpha if
-        // available, otherwise fall back to IDW.
-        let n_alpha = self.alpha.len();
-        if n_alpha == self.xs.len() && n_alpha > 0 {
-            let mut result = 0.0;
-            for i in 0..n_alpha {
-                result += self.alpha[i] * self.kernel(x, self.xs[i]);
-            }
-            Ok(result)
-        } else if n_alpha > 0 {
-            // Use stale model (first n_alpha points) as approximation.
-            let mut result = 0.0;
-            for i in 0..n_alpha {
-                result += self.alpha[i] * self.kernel(x, self.xs[i]);
-            }
-            Ok(result)
-        } else {
-            // No model at all – simple IDW fallback.
-            let mut numer = 0.0_f64;
-            let mut denom = 0.0_f64;
-            for i in 0..self.xs.len() {
-                let d2 = (x - self.xs[i]).powi(2) + 1e-20;
-                let w = 1.0 / d2;
-                numer += w * self.ys[i];
-                denom += w;
-            }
-            if denom > 1e-300 {
-                Ok(numer / denom)
-            } else {
-                Ok(0.0)
-            }
-        }
+        self.core.predict(&[x])
     }
 
-    /// Predict values at multiple query points.
+    /// [`predict`](Self::predict) at several points.
     pub fn predict_batch(&self, xs: &[f64]) -> InterpolateResult<Vec<f64>> {
-        let mut out = Vec::with_capacity(xs.len());
-        for &x in xs {
-            out.push(self.predict(x)?);
-        }
-        Ok(out)
+        xs.iter().map(|&x| self.predict(x)).collect()
     }
 
-    /// Return a snapshot of the stored x-coordinates.
+    /// The power function `P(x) = sqrt(1 − k(x)ᵀ (K + λ I)⁻¹ k(x))`: the posterior standard
+    /// deviation at `x` of a zero-mean Gaussian process with covariance
+    /// `exp(−r² / (2σ²))` (unit prior variance) observed at the window with noise variance
+    /// `λ`.  Dimensionless, in `[0, 1]`; 0 at a data point when `λ = 0`, tending to 1 far
+    /// from the data.  For `λ = 0` it bounds the interpolation error of every function `f` of
+    /// the kernel's native space, `|f(x) − s(x)| ≤ P(x) ‖f‖`.  A rounding-level negative
+    /// radicand is reported as 0.
+    pub fn power_function(&self, x: f64) -> InterpolateResult<f64> {
+        self.core.power_function(&[x])
+    }
+
+    /// The 1-norm condition number `‖K + λI‖₁ ‖(K + λI)⁻¹‖₁` of the current system (exact up to
+    /// 128 points, a lower bound above; 0 for an empty window).  The rounding error of a
+    /// prediction is of the order of this number times `ε` relative to the data.
+    pub fn condition_number(&self) -> f64 {
+        self.core.condition()
+    }
+
+    /// The coefficients `α` of the current model (window order, oldest first).
+    pub fn coefficients(&self) -> &[f64] {
+        self.core.coefficients()
+    }
+
+    /// Number of factorizations from scratch performed so far (a diagnostic of the update
+    /// strategy: with [`UpdateStrategy::Incremental`] one per `n` removals).
+    pub fn factorization_count(&self) -> usize {
+        self.core.factorizations()
+    }
+
+    /// The x-coordinates of the window, oldest first.
     pub fn x_data(&self) -> &[f64] {
-        &self.xs
+        self.core.points()
     }
 
-    /// Return a snapshot of the stored y-coordinates.
+    /// The y-coordinates of the window, oldest first.
     pub fn y_data(&self) -> &[f64] {
-        &self.ys
+        self.core.values()
     }
 }
 
@@ -478,196 +250,156 @@ impl OnlineRbfInterpolator {
 mod tests {
     use super::*;
 
-    fn default_config() -> OnlineConfig {
+    fn config(max_points: usize, strategy: UpdateStrategy) -> OnlineConfig {
         OnlineConfig {
-            max_points: 100,
-            window_mode: false,
-            update_strategy: UpdateStrategy::ShermanMorrison,
+            max_points,
+            nugget: 0.0,
+            update_strategy: strategy,
         }
     }
 
     #[test]
-    fn test_add_points_incrementally_predict_matches_batch() {
-        // Build an interpolator incrementally, compare with a full-recompute one.
-        let xs = [0.0, 1.0, 2.0, 3.0, 4.0];
-        let ys = [0.0, 1.0, 4.0, 9.0, 16.0]; // y = x^2
-
-        let mut incr = OnlineRbfInterpolator::new(default_config(), 1.5);
-        for (&x, &y) in xs.iter().zip(ys.iter()) {
-            incr.add_point(x, y).expect("add_point");
-        }
-
-        let mut batch = OnlineRbfInterpolator::new(
-            OnlineConfig {
-                update_strategy: UpdateStrategy::FullRecompute,
-                ..default_config()
-            },
-            1.5,
-        );
-        batch.add_batch(&xs, &ys).expect("add_batch");
-
-        // Predictions should be close.
-        for &xq in &[0.5, 1.5, 2.5, 3.5] {
-            let v_incr = incr.predict(xq).expect("predict incr");
-            let v_batch = batch.predict(xq).expect("predict batch");
-            assert!(
-                (v_incr - v_batch).abs() < 0.5,
-                "Mismatch at x={xq}: incr={v_incr}, batch={v_batch}"
+    fn incremental_matches_full_recompute_after_every_step() {
+        let mut inc =
+            OnlineRbfInterpolator::new(config(6, UpdateStrategy::Incremental), 0.8).expect("new");
+        let mut full =
+            OnlineRbfInterpolator::new(config(6, UpdateStrategy::FullRecompute), 0.8).expect("new");
+        for i in 0..40 {
+            let x = 0.55 * i as f64;
+            let y = x.sin() + 0.2 * x;
+            assert_eq!(
+                inc.add_point(x, y).expect("inc"),
+                full.add_point(x, y).expect("full")
             );
+            let n = full.len() as f64;
+            let alpha_l1: f64 = full.coefficients().iter().map(|a| a.abs()).sum();
+            let bound =
+                8.0 * (n + 1.0) * (n + 2.0) * f64::EPSILON * full.condition_number() * alpha_l1;
+            for q in [x - 0.3, x - 1.4, x + 0.2] {
+                let d = (inc.predict(q).expect("inc") - full.predict(q).expect("full")).abs();
+                assert!(d <= bound, "step {i} q={q}: {d:e} > {bound:e}");
+            }
         }
+        assert!(inc.factorization_count() < full.factorization_count());
     }
 
     #[test]
-    fn test_window_mode_drops_old_points() {
-        let mut interp = OnlineRbfInterpolator::new(
-            OnlineConfig {
-                max_points: 5,
-                window_mode: true,
-                update_strategy: UpdateStrategy::FullRecompute,
-            },
-            1.0,
-        );
+    fn window_keeps_the_most_recent_points() {
+        let mut interp =
+            OnlineRbfInterpolator::new(config(5, UpdateStrategy::FullRecompute), 1.0).expect("new");
         for i in 0..10 {
-            interp.add_point(i as f64, (i * i) as f64).expect("add");
+            let outcome = interp.add_point(i as f64, (i * i) as f64).expect("add");
+            let expected = if i < 5 {
+                PointOutcome::Added
+            } else {
+                PointOutcome::AddedEvictingOldest
+            };
+            assert_eq!(outcome, expected);
         }
-        assert!(interp.len() <= 5);
-        // The oldest points should have been dropped.
-        assert!(
-            interp.x_data()[0] >= 5.0,
-            "Oldest x should be >= 5, got {}",
-            interp.x_data()[0]
-        );
+        assert_eq!(interp.x_data(), &[5.0, 6.0, 7.0, 8.0, 9.0]);
     }
 
     #[test]
-    fn test_sherman_morrison_matches_full_recompute() {
-        let xs = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
-        let ys = [1.0, 1.25, 2.0, 3.25, 5.0, 7.25, 10.0];
-
-        let mut sm = OnlineRbfInterpolator::new(
-            OnlineConfig {
-                update_strategy: UpdateStrategy::ShermanMorrison,
-                ..default_config()
-            },
-            1.0,
-        );
-        let mut fc = OnlineRbfInterpolator::new(
-            OnlineConfig {
-                update_strategy: UpdateStrategy::FullRecompute,
-                ..default_config()
-            },
-            1.0,
-        );
-
-        for (&x, &y) in xs.iter().zip(ys.iter()) {
-            sm.add_point(x, y).expect("sm add");
-            fc.add_point(x, y).expect("fc add");
-        }
-
-        for &xq in &[0.25, 0.75, 1.25, 1.75, 2.25, 2.75] {
-            let v_sm = sm.predict(xq).expect("sm predict");
-            let v_fc = fc.predict(xq).expect("fc predict");
-            assert!(
-                (v_sm - v_fc).abs() < 1e-6,
-                "SM vs FC mismatch at x={xq}: sm={v_sm}, fc={v_fc}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_remove_oldest() {
-        let mut interp = OnlineRbfInterpolator::new(default_config(), 1.0);
+    fn remove_oldest_refits_the_rest() {
+        let mut interp =
+            OnlineRbfInterpolator::new(config(100, UpdateStrategy::Incremental), 1.0).expect("new");
         for i in 0..8 {
             interp.add_point(i as f64, (i * i) as f64).expect("add");
         }
-        assert_eq!(interp.len(), 8);
         interp.remove_oldest(3).expect("remove");
-        assert_eq!(interp.len(), 5);
-        assert!(
-            (interp.x_data()[0] - 3.0).abs() < 1e-12,
-            "After removing 3, first x should be 3.0, got {}",
-            interp.x_data()[0]
-        );
+        assert_eq!(interp.x_data(), &[3.0, 4.0, 5.0, 6.0, 7.0]);
+        // still interpolates the remaining data (to rounding: n ε κ relative to max|y| = 49)
+        let tol = 64.0 * f64::EPSILON * interp.condition_number() * 49.0;
+        for (&x, &y) in interp.x_data().iter().zip(interp.y_data()) {
+            let v = interp.predict(x).expect("predict");
+            assert!((v - y).abs() <= tol, "{v} vs {y} (tol {tol:e})");
+        }
     }
 
     #[test]
-    fn test_add_batch_dimension_mismatch() {
-        let mut interp = OnlineRbfInterpolator::new(default_config(), 1.0);
-        let result = interp.add_batch(&[1.0, 2.0], &[1.0]);
-        assert!(result.is_err());
+    fn duplicate_x_replaces_the_stored_sample() {
+        let mut interp =
+            OnlineRbfInterpolator::new(config(10, UpdateStrategy::Incremental), 0.7).expect("new");
+        interp
+            .add_batch(&[0.0, 1.0, 2.0], &[1.0, 2.0, 3.0])
+            .expect("add");
+        let outcome = interp.add_point(1.0, -4.0).expect("replace");
+        assert_eq!(outcome, PointOutcome::ReplacedDuplicate);
+        assert_eq!(interp.x_data(), &[0.0, 2.0, 1.0]);
+        assert!((interp.predict(1.0).expect("predict") + 4.0).abs() < 1e-12);
     }
 
     #[test]
-    fn test_predict_empty() {
-        let interp = OnlineRbfInterpolator::new(default_config(), 1.0);
-        let result = interp.predict(0.5);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_non_finite_input_rejected() {
-        let mut interp = OnlineRbfInterpolator::new(default_config(), 1.0);
-        assert!(interp.add_point(f64::NAN, 1.0).is_err());
-        assert!(interp.add_point(1.0, f64::INFINITY).is_err());
-    }
-
-    #[test]
-    fn test_single_point_predict() {
-        let mut interp = OnlineRbfInterpolator::new(default_config(), 1.0);
-        interp.add_point(2.0, 5.0).expect("add");
-        let val = interp.predict(2.0).expect("predict");
-        assert!(
-            (val - 5.0).abs() < 1e-6,
-            "Single-point predict at x=2 should be ~5, got {val}"
-        );
-    }
-
-    #[test]
-    fn test_partial_update_strategy() {
-        let mut interp = OnlineRbfInterpolator::new(
+    fn dense_wide_kernel_is_refused_and_a_nugget_smooths_instead() {
+        // spacing 0.2 with sigma = 1: the Gaussian system passes 1/eps after a few points
+        let mut interp =
+            OnlineRbfInterpolator::new(config(100, UpdateStrategy::Incremental), 1.0).expect("new");
+        let mut refused = None;
+        for i in 0..25 {
+            let x = i as f64 * 0.2;
+            if let Err(e) = interp.add_point(x, x.sin()) {
+                assert!(matches!(e, InterpolateError::NumericalInstability { .. }));
+                refused = Some(i);
+                break;
+            }
+        }
+        let refused = refused.expect("the dense window must be refused");
+        assert_eq!(interp.len(), refused, "the refused point was not added");
+        let mut smooth = OnlineRbfInterpolator::new(
             OnlineConfig {
-                max_points: 100,
-                window_mode: false,
-                update_strategy: UpdateStrategy::PartialUpdate,
+                nugget: 1e-6,
+                ..config(100, UpdateStrategy::Incremental)
             },
             1.0,
-        );
+        )
+        .expect("new");
         for i in 0..25 {
-            interp
-                .add_point(i as f64 * 0.2, (i as f64 * 0.2).sin())
-                .expect("add");
+            let x = i as f64 * 0.2;
+            smooth
+                .add_point(x, x.sin())
+                .expect("a nugget keeps the system solvable");
         }
-        let val = interp.predict(1.0).expect("predict");
-        let expected = 1.0_f64.sin();
-        assert!(
-            (val - expected).abs() < 0.5,
-            "Partial update predict at x=1.0: got {val}, expected ~{expected}"
-        );
+        assert!((smooth.predict(1.0).expect("predict") - 1.0f64.sin()).abs() < 1e-3);
     }
 
     #[test]
-    fn test_predict_batch() {
-        let mut interp = OnlineRbfInterpolator::new(default_config(), 1.0);
-        interp
-            .add_batch(&[0.0, 1.0, 2.0], &[0.0, 1.0, 4.0])
-            .expect("add_batch");
-        let vals = interp.predict_batch(&[0.5, 1.5]).expect("predict_batch");
-        assert_eq!(vals.len(), 2);
-        assert!(vals[0] > 0.0 && vals[0] < 1.5);
-        assert!(vals[1] > 1.0 && vals[1] < 4.0);
+    fn invalid_input_is_rejected() {
+        assert!(OnlineRbfInterpolator::new(OnlineConfig::default(), 0.0).is_err());
+        assert!(OnlineRbfInterpolator::new(OnlineConfig::default(), -1.0).is_err());
+        assert!(OnlineRbfInterpolator::new(OnlineConfig::default(), f64::NAN).is_err());
+        let mut interp = OnlineRbfInterpolator::new(OnlineConfig::default(), 1.0).expect("new");
+        assert!(interp.add_point(f64::NAN, 1.0).is_err());
+        assert!(interp.add_point(1.0, f64::INFINITY).is_err());
+        assert!(interp.add_batch(&[1.0, 2.0], &[1.0]).is_err());
+        assert!(interp.is_empty());
+        assert!(interp.predict(0.5).is_err());
+        assert!(interp.power_function(0.5).is_err());
     }
 
     #[test]
-    fn test_default_config() {
+    fn single_point_model() {
+        // s(x) = y0 exp(-(x - x0)^2 / 2) / (1 + lambda), P(x)^2 = 1 - exp(-(x - x0)^2) / (1 + lambda)
+        let mut interp = OnlineRbfInterpolator::new(
+            OnlineConfig {
+                nugget: 0.25,
+                ..OnlineConfig::default()
+            },
+            1.0,
+        )
+        .expect("new");
+        interp.add_point(2.0, 5.0).expect("add");
+        let v = interp.predict(3.0).expect("predict");
+        assert!((v - 5.0 * (-0.5f64).exp() / 1.25).abs() < 1e-15);
+        let p = interp.power_function(3.0).expect("power");
+        assert!((p * p - (1.0 - (-1.0f64).exp() / 1.25)).abs() < 1e-15);
+    }
+
+    #[test]
+    fn defaults() {
         let config = OnlineConfig::default();
         assert_eq!(config.max_points, 1000);
-        assert!(!config.window_mode);
-        assert_eq!(config.update_strategy, UpdateStrategy::ShermanMorrison);
-    }
-
-    #[test]
-    fn test_update_strategy_default() {
-        let strategy = UpdateStrategy::default();
-        assert_eq!(strategy, UpdateStrategy::ShermanMorrison);
+        assert_eq!(config.nugget, 0.0);
+        assert_eq!(config.update_strategy, UpdateStrategy::Incremental);
+        assert_eq!(UpdateStrategy::default(), UpdateStrategy::Incremental);
     }
 }

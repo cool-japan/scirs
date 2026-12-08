@@ -550,7 +550,7 @@ where
         let mut results = Array1::zeros(xvals.len());
 
         // Pre-warm cache with a sampling of evaluation points
-        let sample_size = (xvals.len() / 10).max(1).min(10);
+        let sample_size = (xvals.len() / 10).clamp(1, 10);
         for i in (0..xvals.len()).step_by(xvals.len() / sample_size) {
             let _ = self.evaluate_fast(xvals[i]);
         }
@@ -582,17 +582,17 @@ where
 
             if hit_ratio > 0.8 {
                 // High hit ratio - can use larger chunks
-                self.chunk_size = (problemsize / 16).max(128).min(1024);
+                self.chunk_size = (problemsize / 16).clamp(128, 1024);
             } else if hit_ratio > 0.5 {
                 // Medium hit ratio - use moderate chunks
-                self.chunk_size = (problemsize / 32).max(64).min(512);
+                self.chunk_size = (problemsize / 32).clamp(64, 512);
             } else {
                 // Low hit ratio - use smaller chunks for better locality
-                self.chunk_size = (problemsize / 64).max(32).min(256);
+                self.chunk_size = (problemsize / 64).clamp(32, 256);
             }
         } else {
             // No cache - optimize for memory bandwidth
-            self.chunk_size = (problemsize / 20).max(64).min(512);
+            self.chunk_size = (problemsize / 20).clamp(64, 512);
         }
     }
 

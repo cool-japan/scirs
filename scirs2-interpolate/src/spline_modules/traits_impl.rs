@@ -4,11 +4,12 @@
 //! for the CubicSpline struct, providing compatibility with the broader
 //! interpolation framework.
 
-use crate::error::InterpolateResult;
-use crate::traits::{InterpolationFloat, SplineInterpolator, Interpolator};
-use scirs2_core::ndarray::ArrayView2;
 use super::core::CubicSpline;
+use crate::error::InterpolateResult;
+use crate::numerical_stability_modules::extended_exponent::{reject_nan, require_tolerance};
 use crate::spline_calculus::{spline_antiderivative, PiecewisePolynomial};
+use crate::traits::{InterpolationFloat, Interpolator, SplineInterpolator};
+use scirs2_core::ndarray::ArrayView2;
 
 impl<F> SplineInterpolator<F> for CubicSpline<F>
 where
@@ -34,11 +35,7 @@ where
     /// - Query points have more than 1 column (cubic splines are 1D only)
     /// - Any query point is outside the interpolation domain
     /// - Derivative computation fails
-    fn derivative(
-        &self,
-        querypoints: &ArrayView2<F>,
-        order: usize,
-    ) -> InterpolateResult<Vec<F>> {
+    fn derivative(&self, querypoints: &ArrayView2<F>, order: usize) -> InterpolateResult<Vec<F>> {
         if querypoints.ncols() != 1 {
             return Err(crate::InterpolateError::invalid_input(
                 "CubicSpline only supports 1D interpolation",
@@ -93,9 +90,7 @@ where
     /// # Errors
     ///
     /// Returns an error if the antiderivative computation fails.
-    fn antiderivative(
-        &self,
-    ) -> InterpolateResult<Box<dyn SplineInterpolator<F>>> {
+    fn antiderivative(&self) -> InterpolateResult<Box<dyn SplineInterpolator<F>>> {
         let antideriv = self.antiderivative()?;
         Ok(Box::new(antideriv))
     }
@@ -122,7 +117,10 @@ where
 
         let mut all_roots = Vec::new();
 
+        require_tolerance(tolerance)?;
         for &(a, b) in bounds {
+            reject_nan(a, "bound of a search interval")?;
+            reject_nan(b, "bound of a search interval")?;
             if a >= b {
                 continue;
             }
@@ -139,12 +137,9 @@ where
             }
 
             // Find roots in this interval using bisection method
-            let interval_roots = find_roots_bisection(
-                search_a,
-                search_b,
-                tolerance,
-                |x| CubicSpline::evaluate(self, x),
-            )?;
+            let interval_roots = find_roots_bisection(search_a, search_b, tolerance, |x| {
+                CubicSpline::evaluate(self, x)
+            })?;
 
             all_roots.extend(interval_roots);
         }
@@ -166,7 +161,10 @@ where
 
         let mut all_extrema = Vec::new();
 
+        require_tolerance(tolerance)?;
         for &(a, b) in bounds {
+            reject_nan(a, "bound of a search interval")?;
+            reject_nan(b, "bound of a search interval")?;
             if a >= b {
                 continue;
             }
@@ -197,10 +195,14 @@ where
                 // Get first and second derivatives to classify extrema
                 if let (Ok(d1_left), Ok(d1_right)) = (
                     CubicSpline::derivative(self, x),
-                    CubicSpline::derivative(self, x + dx)
+                    CubicSpline::derivative(self, x + dx),
                 ) {
-                    // Check for sign change in first derivative
-                    if d1_left * d1_right < F::zero() {
+                    // Check for sign change in first derivative (by the signs: a product of
+                    // two derivatives can under- or overflow)
+                    let opposite = |p: F, q: F| {
+                        (p > F::zero() && q < F::zero()) || (p < F::zero() && q > F::zero())
+                    };
+                    if opposite(d1_left, d1_right) {
                         // Found potential extremum, refine location
                         let mut left = x;
                         let mut right = x + dx;
@@ -209,7 +211,7 @@ where
                         for _ in 0..20 {
                             let mid = (left + right) / (F::one() + F::one());
                             if let Ok(d1_mid) = CubicSpline::derivative(self, mid) {
-                                if d1_left * d1_mid < F::zero() {
+                                if opposite(d1_left, d1_mid) {
                                     right = mid;
                                 } else {
                                     left = mid;
@@ -226,17 +228,18 @@ where
                         let extremum_x = (left + right) / (F::one() + F::one());
                         if let Ok(extremum_y) = CubicSpline::evaluate(self, extremum_x) {
                             // Classify extremum type using second derivative
-                            let extremum_type = if let Ok(d2) = CubicSpline::derivative_n(self, extremum_x, 2) {
-                                if d2 > F::zero() {
-                                    ExtremaType::Minimum
-                                } else if d2 < F::zero() {
-                                    ExtremaType::Maximum
+                            let extremum_type =
+                                if let Ok(d2) = CubicSpline::derivative_n(self, extremum_x, 2) {
+                                    if d2 > F::zero() {
+                                        ExtremaType::Minimum
+                                    } else if d2 < F::zero() {
+                                        ExtremaType::Maximum
+                                    } else {
+                                        ExtremaType::InflectionPoint
+                                    }
                                 } else {
                                     ExtremaType::InflectionPoint
-                                }
-                            } else {
-                                ExtremaType::InflectionPoint
-                            };
+                                };
 
                             all_extrema.push((extremum_x, extremum_y, extremum_type));
                         }

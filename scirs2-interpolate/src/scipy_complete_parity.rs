@@ -171,6 +171,12 @@ pub enum SciPyBoundaryCondition {
 /// Enhanced interpolation interface with complete SciPy compatibility
 pub struct SciPyInterpolate;
 
+impl<T: InterpolationFloat> Default for SciPyCompatInterface<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T: InterpolationFloat> SciPyCompatInterface<T> {
     /// Create a new SciPy compatibility interface
     pub fn new() -> Self {
@@ -466,6 +472,13 @@ impl<T: InterpolationFloat> SciPyBSpline<T> {
 
     /// SciPy's `b(x, nu, extrapolate)`: the `nu`-th derivative at the points `x` with the
     /// extrapolation mode `extrapolate` (`None`: that of this spline).
+    ///
+    /// Each value is [`BSpline::derivative`] at the point: only the coefficients of the
+    /// derivative spline that are non-zero there are formed (with an extended exponent), so a
+    /// coefficient that overflows on another knot interval does not turn a representable
+    /// derivative into an error; `InterpolateError::Overflow` only where the derivative at the
+    /// point is not representable.  ([`SciPyBSpline::derivative`], which returns the whole
+    /// derivative spline, does fail when one of its coefficients is not representable.)
     pub fn call_nu(
         &self,
         x: &ArrayView1<T>,
@@ -476,7 +489,11 @@ impl<T: InterpolationFloat> SciPyBSpline<T> {
             Some(mode) => self.with_mode(mode)?,
             None => self.inner.clone(),
         };
-        base.derivative_bspline(nu)?.evaluate_array(x)
+        let mut out = Array1::<T>::zeros(x.len());
+        for (slot, &xi) in out.iter_mut().zip(x.iter()) {
+            *slot = base.derivative(xi, nu)?;
+        }
+        Ok(out)
     }
 
     /// Compute the nu-th derivative of this B-spline (SciPy `BSpline.derivative(nu)`).
@@ -679,9 +696,8 @@ impl<T: InterpolationFloat> SciPyCubicSpline<T> {
         if value.is_finite() || !x_eval.is_finite() {
             Ok(value)
         } else {
-            Err(InterpolateError::ComputationError(
-                "spline value is not representable in the floating-point type (overflow)"
-                    .to_string(),
+            Err(InterpolateError::overflow(
+                "spline value is not representable in the floating-point type",
             ))
         }
     }
@@ -816,16 +832,16 @@ impl<T: InterpolationFloat> SciPyCubicSpline<T> {
     ) -> InterpolateResult<Vec<T>> {
         let extrapolate = extrapolate.unwrap_or(self.extrapolate == ExtrapolateMode::Extrapolate);
         let piece = |i: usize| -> InterpolateResult<PieceRoots<T>> {
-            let p = self.inner.hermite_piece(i);
-            let mut scaled = vec![p.y0 - y, p.hs0, p.q2, p.q3];
+            let [y0, hs0, q2, q3] = self.inner.hermite_piece(i).scaled_coefficients();
+            let mut scaled = vec![y0 - y, hs0, q2, q3];
             // Hermite coefficients that do not exceed the rounding noise of the piece (a
             // straight line, e.g. two data points, comes out with `q2`, `q3` of the order of
             // eps * |slope|) are zero: otherwise a continued end piece has a spurious
             // far-away root.
-            let noise = convert_noise::<T>() * (p.hs0.abs() + p.q2.abs() + p.q3.abs());
-            if p.q3.abs() <= noise {
+            let noise = convert_noise::<T>() * (hs0.abs() + q2.abs() + q3.abs());
+            if q3.abs() <= noise {
                 scaled[3] = T::zero();
-                if p.q2.abs() <= noise {
+                if q2.abs() <= noise {
                     scaled[2] = T::zero();
                 }
             }

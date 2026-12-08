@@ -161,9 +161,11 @@ pub(super) struct FixedRankModel<F> {
 }
 
 fn not_positive_definite(what: &str, advice: &str) -> InterpolateError {
-    InterpolateError::ComputationError(format!(
-        "fixed-rank kriging: {what} is not positive definite to working precision: {advice}"
-    ))
+    InterpolateError::NumericalInstability {
+        message: format!(
+            "fixed-rank kriging: {what} is not positive definite to working precision: {advice}"
+        ),
+    }
 }
 
 impl<F: EnhancedKrigingFloat> FixedRankModel<F> {
@@ -277,13 +279,15 @@ impl<F: EnhancedKrigingFloat> FixedRankModel<F> {
                 let mut residual_variance = cov.sigma_sq - dot(&u, &u);
                 if residual_variance.is_nan() || residual_variance <= noise {
                     if !with_correction {
-                        return Err(InterpolateError::ComputationError(format!(
-                            "fixed-rank kriging: sample point {j} coincides with an inducing \
+                        return Err(InterpolateError::NumericalInstability {
+                            message: format!(
+                                "fixed-rank kriging: sample point {j} coincides with an inducing \
                              point (or is determined by the inducing points to working \
                              precision) and the nugget is zero, so the fixed-rank covariance \
                              matrix is singular: use a positive nugget, or inducing points \
                              that are farther apart relative to the length scales"
-                        )));
+                            ),
+                        });
                     }
                     residual_variance = residual_variance.max(F::zero());
                 }

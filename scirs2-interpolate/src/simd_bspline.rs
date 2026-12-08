@@ -74,7 +74,7 @@ where
         // maintains compatibility while using the core SIMD abstraction
         points
             .iter()
-            .map(|&x| self.spline.evaluate_with_workspace(x, &mut self.workspace))
+            .map(|&x| self.spline.evaluate_with_workspace(x, &self.workspace))
             .collect()
     }
 
@@ -150,6 +150,8 @@ where
         // Compute basis functions using Cox-de Boor recursion
         for p in 1..=degree {
             let mut saved = T::zero();
+            // indexes several arrays in step; an iterator would not be clearer
+            #[allow(clippy::needless_range_loop)]
             for r in 0..p {
                 let left = self.knots[k + 1 - r] - self.knots[k + 1 - p];
                 let right = self.knots[k + 1 + p - r] - self.knots[k + 1 - r];
@@ -167,6 +169,8 @@ where
 
         // Compute the result
         let mut result = T::zero();
+        // indexes several arrays in step; an iterator would not be clearer
+        #[allow(clippy::needless_range_loop)]
         for i in 0..=degree {
             let idx = k - degree + i;
             if idx < n {

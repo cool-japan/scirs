@@ -27,6 +27,8 @@ pub(crate) fn cholesky(a: &Array2<f64>, rel_tol: f64) -> Option<Array2<f64>> {
         for k in 0..j {
             d -= l[[j, k]] * l[[j, k]];
         }
+        // the negation is deliberate: NaN must take the rejecting branch (a >= rewrite would accept it)
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
         if !(d > rel_tol * max_diag) || !d.is_finite() {
             return None;
         }
@@ -269,7 +271,12 @@ mod tests {
 
     #[test]
     fn pivoted_qr_reconstructs() {
-        let a = scirs2_core::ndarray::array![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 10.0], [1.0, 0.0, 1.0]];
+        let a = scirs2_core::ndarray::array![
+            [1.0, 2.0, 3.0],
+            [4.0, 5.0, 6.0],
+            [7.0, 8.0, 10.0],
+            [1.0, 0.0, 1.0]
+        ];
         let f = pivoted_qr(&a);
         let qr = matmul(&f.q, &f.r);
         for i in 0..4 {

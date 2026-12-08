@@ -79,16 +79,18 @@ fn main() {
     }
 
     println!("\nAttempting to interpolate at x=0.5, y=0.5");
-    println!(
-        "Exact value at (0.5, 0.5): {:5.1}",
-        f64::powi(xi[0], 2) + f64::powi(yi[0], 2)
-    );
+    // the scattered values are z = x + y
+    println!("Exact value at (0.5, 0.5): {:5.1}", xi[0] + yi[0]);
 
     match smooth_spline.evaluate(&xi.view(), &yi.view(), false) {
         Ok(result) => println!("Interpolated value: {:5.1}", result[[0, 0]]),
         Err(e) => println!("Error: {}", e),
     }
 
-    println!("\nNote: The current implementation of SmoothBivariateSpline is a placeholder.");
-    println!("In a complete implementation, the interpolation would better fit the data.");
+    println!(
+        "\nFit status: {:?}, residual {:?} (with SciPy's default s = len(x) = 4 the fit is the",
+        smooth_spline.status(),
+        smooth_spline.get_residual()
+    );
+    println!("least-squares bilinear polynomial, which here reproduces z = x + y exactly).");
 }

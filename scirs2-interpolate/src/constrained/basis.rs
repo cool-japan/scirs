@@ -140,7 +140,14 @@ pub(crate) fn derivative_map(t: &[f64], k: usize, m: usize, nu: usize) -> Array2
 
 /// Row of `d^ν B_j / dx^ν (x)` for all `j` (right-continuous convention at knots, the last
 /// piece at the right end).  Zero for `ν > k`.
-pub(crate) fn basis_row(t: &[f64], k: usize, m: usize, x: f64, nu: usize, dmap: Option<&Array2<f64>>) -> Array1<f64> {
+pub(crate) fn basis_row(
+    t: &[f64],
+    k: usize,
+    m: usize,
+    x: f64,
+    nu: usize,
+    dmap: Option<&Array2<f64>>,
+) -> Array1<f64> {
     let mut row = Array1::<f64>::zeros(m);
     if nu > k {
         return row;

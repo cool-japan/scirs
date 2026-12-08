@@ -296,6 +296,17 @@ where
             ));
         }
 
+        // numknots breakpoints (boundary knots included) give numknots - 2 + 4 cubic B-spline
+        // coefficients; a least-squares fit needs at least as many data points
+        let n_coeffs = numknots - 2 + 4;
+        if n_coeffs > x.len() {
+            return Err(InterpolateError::invalid_input(format!(
+                "{numknots} knots (boundary knots included) need {n_coeffs} cubic B-spline coefficients \
+                 but only {} data points are given",
+                x.len()
+            )));
+        }
+
         // For optimized strategy, numknots represents the number of interior knots we want
         // Including the boundary knots. We need at least 2 (start and end).
         // Start with equally spaced knots
@@ -807,8 +818,9 @@ mod tests {
 
     #[test]
     fn test_optimized_strategy() {
-        let x = array![0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
-        let y = array![0.0, 0.04, 0.16, 0.36, 0.64, 1.0]; // x^2
+        // 6 knots (boundary included) are 8 cubic coefficients: at least 8 data points are needed
+        let x = Array1::linspace(0.0, 1.0, 11);
+        let y = x.mapv(|v: f64| v * v); // x^2
 
         let spline = VariableKnotSpline::new(
             &x.view(),
@@ -862,8 +874,10 @@ mod tests {
 
     #[test]
     fn test_convenience_functions() {
-        let x = array![0.0, 0.5, 1.0];
-        let y = array![0.0, 0.25, 1.0]; // x^2
+        // a cubic least-squares spline needs at least 4 points (and 6 for the optimized call
+        // with 4 knots below)
+        let x = Array1::linspace(0.0, 1.0, 9);
+        let y = x.mapv(|v: f64| v * v); // x^2
 
         // Test adaptive
         let adaptive_spline = make_adaptive_smoothing_spline(&x.view(), &y.view(), 10, 1e-6);

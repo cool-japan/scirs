@@ -18,6 +18,16 @@ pub mod factory;
 /// Linear algebra solvers optimized for B-spline computations
 pub mod solvers;
 
+/// Floating-point numbers with an extended exponent (range-safe intermediate quantities)
+pub(crate) mod extended;
+
+/// Local evaluation, derivatives and integrals without intermediate overflow
+mod range_safe;
+
+/// Bit-identity tests of the plain fast paths against the extended-exponent paths
+#[cfg(test)]
+mod plain_path_tests;
+
 // Re-export public API
 pub use types::{
     BSplineWorkspace, BSplineWorkspaceBuilder, ExtrapolateMode, WorkspaceConfig,
@@ -29,8 +39,8 @@ pub use core::BSpline;
 pub use evaluation::EvaluationStats;
 
 pub use factory::{
-    generate_knots, make_auto_bspline, make_interp_bspline, make_lsq_bspline,
-    make_periodic_bspline, make_smoothing_bspline,
+    gcv_smoothing_lambda, generate_knots, make_auto_bspline, make_interp_bspline, make_lsq_bspline,
+    make_periodic_bspline, make_smoothing_bspline, make_smoothing_spline,
 };
 
 pub use solvers::{

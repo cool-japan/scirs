@@ -15,7 +15,9 @@ use std::error::Error;
 #[allow(dead_code)]
 fn main() -> Result<(), Box<dyn Error>> {
     // Generate scattered data points in a unit square
-    let n_points = 50;
+    // (the Voronoi construction and every natural-neighbour query are very slow in a debug build
+    // -- 50 random points: 1.6 s to build, up to 2 s per query -- so the example is kept small)
+    let n_points = 20;
     let mut rng = scirs2_core::random::rng();
 
     // Create points in a specific region (unit square)
@@ -49,8 +51,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Generate a set of query points including points outside the domain
     let mut query_points = Vec::new();
-    for x in (-5..15).map(|v| v as f64 * 0.2) {
-        for y in (-5..15).map(|v| v as f64 * 0.2) {
+    for x in (-2..=4).map(|v| v as f64 * 0.5) {
+        for y in (-2..=4).map(|v| v as f64 * 0.5) {
             query_points.push(x);
             query_points.push(y);
         }
@@ -153,6 +155,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("Inverse Distance Weighting MSE: {:.6}", idw_mse);
     println!("Linear Gradient MSE: {:.6}", linear_mse);
     println!("Constant Value MSE: {:.6}", constant_mse);
+
+    if nn_mse == idw_mse && idw_mse == linear_mse && linear_mse == constant_mse {
+        println!(
+            "\nWARNING: the four methods give identical errors: `interpolate_or_extrapolate_multi` \
+             returned the same values for all of them, i.e. the Sibson interpolation did not fail \
+             outside the convex hull and the extrapolation method was never used (library defect in \
+             voronoi/extrapolation.rs / natural.rs; `Extrapolation::extrapolate` itself does depend on the method)."
+        );
+    }
 
     // Determine the best method based on MSE
     let mut methods = [

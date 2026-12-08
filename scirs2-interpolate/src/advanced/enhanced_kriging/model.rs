@@ -5,7 +5,8 @@
 use super::trend::TrendBasis;
 use super::EnhancedKrigingFloat;
 use crate::advanced::kriging::{
-    cholesky_lower, correlation, solve_lower, solve_lower_transposed, CovarianceFunction,
+    check_conditioning, cholesky_lower, correlation, solve_lower, solve_lower_transposed,
+    spd_condition_estimate, CovarianceFunction,
 };
 use crate::error::{InterpolateError, InterpolateResult};
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
@@ -277,14 +278,19 @@ impl<F: EnhancedKrigingFloat> ModelSpec<'_, F> {
                 cov_matrix[[j, i]] = c;
             }
         }
-        let cholesky = cholesky_lower(&cov_matrix).ok_or_else(|| {
-            InterpolateError::ComputationError(
-                "kriging covariance matrix is not positive definite to working precision \
-                 (coincident or nearly coincident points): increase the nugget or decrease the \
-                 length scales"
+        let cholesky =
+            cholesky_lower(&cov_matrix).ok_or_else(|| InterpolateError::NumericalInstability {
+                message: "kriging covariance matrix is not positive definite to working \
+                          precision (coincident or nearly coincident points): increase the \
+                          nugget or decrease the length scales"
                     .to_string(),
-            )
-        })?;
+            })?;
+        check_conditioning(
+            spd_condition_estimate(&cov_matrix, &cholesky),
+            "kriging covariance matrix",
+            "increase the nugget or decrease the length scales, or remove nearly coincident \
+             points",
+        )?;
         let log_det_half = cholesky
             .diag()
             .iter()
@@ -326,12 +332,10 @@ impl<F: EnhancedKrigingFloat> ModelSpec<'_, F> {
         }
         let whitened_values = solve_lower(&cholesky, self.values);
 
-        let rank_deficient = || {
-            InterpolateError::ComputationError(
-                "the trend functions are linearly dependent at the sample points (too few points \
-                 for the trend, or points on a line / plane): use a simpler trend"
-                    .to_string(),
-            )
+        let rank_deficient = || InterpolateError::NumericalInstability {
+            message: "the trend functions are linearly dependent at the sample points (too few \
+                      points for the trend, or points on a line / plane): use a simpler trend"
+                .to_string(),
         };
         let to_raw = self.basis.to_raw_matrix()?;
         let (r_factor, rotated, prior_rows, log_prior_scale) = match self.trend_prior {

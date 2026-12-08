@@ -5,7 +5,8 @@
 //! radial-basis-function interpolators build upon:
 //!
 //! * [`LuFactorization`] – LU with partial (row) pivoting, triangular solves with `A` and
-//!   `Aᵀ`, iterative refinement and the Hager/Higham estimator of `‖A⁻¹‖₁`;
+//!   `Aᵀ`, iterative refinement and `‖A⁻¹‖₁` (exact for small systems, a lower bound for
+//!   large ones);
 //! * [`cholesky_factor`] / [`cholesky_solve`] – Cholesky factorization of symmetric positive
 //!   definite matrices (the decision "is this matrix positive definite" is "symmetric and the
 //!   factorization succeeds");
@@ -21,12 +22,38 @@
 //! on the overall scale of the data: multiplying the matrix by `2^k` multiplies the pivots by
 //! `2^k` and does not change the verdict.  A matrix that fails the test is reported as an
 //! error; nothing is regularized silently.
+//!
+//! # Condition test (the rule of every dense solve of the RBF family)
+//!
+//! LU pivots do not reveal the rank (systems with a condition number of `1e16 .. 1e18` have
+//! pivots far above the pivot test), so the pivot test is only the cheap first line.  The
+//! decision is made by [`LuFactorization::factor_checked`]: the **1-norm condition number**
+//! `κ = ‖A‖₁ · ‖A⁻¹‖₁` (the second factor from the computed LU factors) must not
+//! exceed `1/ε`, `ε` the machine epsilon of the scalar type (`rcond = 1/κ < ε` is refused, the
+//! LAPACK convention).  Otherwise the system is refused with
+//! [`InterpolateError::NumericalInstability`]: in that precision no digit of the solution is
+//! determined.  `‖A⁻¹‖₁` is computed exactly (all `n` columns) for systems of at most 128
+//! unknowns; above that it is a lower bound found by Hager's iteration from four starting
+//! vectors ([`norm_estimate`](super::norm_estimate)) — the classical single start misses
+//! exactly the direction that nearly coincident data points create.  The lower bound is not a
+//! guaranteed fraction of the norm, and no safety factor is applied, so a system of more than
+//! 128 unknowns beyond `1/ε` can be accepted: on matrices constructed against the search the
+//! bound fell to 0.01 – 0.2 of the norm and a nonsymmetric system at `19/ε` was accepted
+//! (`norm_estimate` states what was measured; no symmetric system beyond `1/ε` was found
+//! accepted).  The condition number is formed without regard to the unit of the data.  For
+//! an accepted system the relative error of the solution is of the order `κ ε`
+//! and the error of an interpolant at `x` is bounded by about `Λ(x) κ ε max|y|`, with the
+//! Lebesgue function `Λ(x) = ‖A⁻¹ k(x)‖₁`.
 
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::{Debug, Display};
 use std::ops::{AddAssign, SubAssign};
 
+use super::norm_estimate::{
+    inverse_one_norm_estimate, inverse_one_norm_lower_bound, one_norm_condition_scaled,
+    power_of_two_at_most, smallest_pivot_index, ScaledNorm,
+};
 use super::types::machine_epsilon;
 use crate::error::{InterpolateError, InterpolateResult};
 
@@ -61,20 +88,222 @@ fn check_finite<F: Float>(matrix: &ArrayView2<F>, what: &str) -> InterpolateResu
 /// LU factorization `P A = L U` with partial (row) pivoting of a square matrix.
 #[derive(Debug, Clone)]
 pub struct LuFactorization<F> {
-    /// Compact factors: `L` (unit diagonal, strictly lower part) and `U` (upper part).
+    /// Compact factors of `A / scale`: `L` (unit diagonal, strictly lower part) and `U` (upper
+    /// part).
     lu: Array2<F>,
     /// Row `i` of `P A` is row `permutation[i]` of `A`.
     permutation: Vec<usize>,
-    /// Largest absolute entry of the factorized matrix.
+    /// The power of two the matrix was divided by before the elimination: 1 unless its
+    /// largest entry is within a factor `1/ε` of an end of the floating-point range.
+    scale: F,
+    /// Largest absolute entry of `A / scale`.
     max_abs: F,
-    /// Smallest `|u_kk|`.
+    /// Smallest `|u_kk|` (of the factors of `A / scale`).
     min_abs_pivot: F,
+    /// `‖A / scale‖₁`, in units of a power of two.
+    norm1: ScaledNorm<F>,
+}
+
+/// The power of two a matrix whose largest absolute entry is `max_abs` is divided by before it
+/// is factorized: 1 while `low <= max_abs <= high`, otherwise the largest power of two that does
+/// not exceed `max_abs`.  Dividing by a power of two is exact, so the factors of the scaled
+/// matrix are those of the matrix up to that power — but its elimination cannot leave the
+/// range (products of entries near the largest number) or lose digits to subnormal numbers.
+fn factor_scale<F: Float>(max_abs: F, low: F, high: F) -> F {
+    if max_abs.is_finite() && max_abs > F::zero() && (max_abs < low || max_abs > high) {
+        power_of_two_at_most(max_abs)
+    } else {
+        F::one()
+    }
+}
+
+/// The solution `y` of `(A / scale) y = rhs / unit` in the units of `A x = rhs`:
+/// `x = y · unit / scale`, in one exact step when that power of two is a number of the type and
+/// in two otherwise (the result then leaves the range, or does not, as the solution does).
+fn in_units_of_the_data<F: Float>(mut y: Array1<F>, unit: F, scale: F) -> Array1<F> {
+    if unit == scale {
+        return y;
+    }
+    let ratio = unit / scale;
+    if ratio.is_finite() && ratio > F::zero() {
+        y.mapv_inplace(|v| v * ratio);
+    } else {
+        y.mapv_inplace(|v| v * unit / scale);
+    }
+    y
+}
+
+/// `x = S(rhs) / scale` for the linear map `S` that `substitute` computes with the factors of
+/// `A / scale` (a triangular substitution, a product with `Qᵀ`), for a right-hand side of any
+/// size.
+///
+/// The substitution runs on the right-hand side as it is, so every component keeps its own
+/// digits (the two components of `[1.7e308, 1e-10]` are 1,000 binades apart, and a common
+/// power of two that suits one destroys the other) — except that a right-hand side all of
+/// whose entries are within `1/ε` of the smallest positive number is brought to order one
+/// first, which is exact.  When a sum of the substitution leaves the range although the
+/// solution may not, the result is not finite; the solve is then repeated for the large
+/// entries of the right-hand side, divided by a power of two, and for the remaining small
+/// ones as they are, and the two solutions are added (`S` is linear).
+///
+/// # Errors
+///
+/// `InvalidInput` for a right-hand side that is not finite, `Overflow` when the solution is
+/// not representable, `NumericalInstability` when not even a right-hand side of order one has
+/// a finite solution (a system that is singular to working precision), and the errors of
+/// `substitute`.
+pub(crate) fn solve_any_scale<F, S>(
+    rhs: &ArrayView1<F>,
+    scale: F,
+    what: &str,
+    substitute: S,
+) -> InterpolateResult<Array1<F>>
+where
+    F: Float,
+    S: Fn(&ArrayView1<F>) -> InterpolateResult<Array1<F>>,
+{
+    let mut largest = F::zero();
+    for &v in rhs.iter() {
+        if !v.is_finite() {
+            return Err(InterpolateError::invalid_input(format!(
+                "{what}: the right-hand side contains a value that is not finite"
+            )));
+        }
+        largest = largest.max(v.abs());
+    }
+    let all_finite = |x: &Array1<F>| x.iter().all(|v| v.is_finite());
+    let unit = if largest > F::zero() && largest < F::min_positive_value() / F::epsilon() {
+        power_of_two_at_most(largest)
+    } else {
+        F::one()
+    };
+    let first = if unit == F::one() {
+        substitute(rhs)?
+    } else {
+        substitute(&rhs.mapv(|v| v / unit).view())?
+    };
+    let x = in_units_of_the_data(first, unit, scale);
+    if all_finite(&x) {
+        return Ok(x);
+    }
+    if largest > F::zero() {
+        // the entries within 2^511 (single precision: 2^63) of the largest, in units of it
+        let big = power_of_two_at_most(largest);
+        let cut = big * F::min_positive_value().sqrt();
+        let large = rhs.mapv(|v| if v.abs() >= cut { v / big } else { F::zero() });
+        let normalised = substitute(&large.view())?;
+        if !all_finite(&normalised) {
+            return Err(InterpolateError::NumericalInstability {
+                message: format!(
+                    "{what}: a right-hand side of order one has no finite solution (the system \
+                     is singular to working precision)"
+                ),
+            });
+        }
+        let mut x = in_units_of_the_data(normalised, big, scale);
+        if rhs.iter().any(|v| v.abs() < cut && *v != F::zero()) {
+            let small = rhs.mapv(|v| if v.abs() >= cut { F::zero() } else { v });
+            let rest = in_units_of_the_data(substitute(&small.view())?, F::one(), scale);
+            x.zip_mut_with(&rest, |a, b| *a = *a + *b);
+        }
+        if all_finite(&x) {
+            return Ok(x);
+        }
+    }
+    Err(InterpolateError::overflow(format!(
+        "{what}: the solution is not representable in the floating-point type"
+    )))
+}
+
+thread_local! {
+    /// `(cubic passes, quadratic passes)` performed on this thread, see [`pass_counts`].
+    static PASS_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+fn count_pass(cubic: bool) {
+    PASS_COUNTS.with(|c| {
+        let (a, b) = c.get();
+        c.set(if cubic { (a + 1, b) } else { (a, b + 1) });
+    });
+}
+
+/// Operation counters of the calling thread, for tests that pin the cost class of a
+/// construction deterministically instead of by wall-clock time: the number of `O(n³)` passes
+/// (LU factorizations, explicit inverses) and of `O(n²)` passes (triangular solves with the
+/// LU factors) performed on this thread since it started.  Take the difference of two readings.
+#[doc(hidden)]
+pub fn pass_counts() -> (usize, usize) {
+    PASS_COUNTS.with(std::cell::Cell::get)
+}
+
+/// The largest 1-norm condition number a system may have: `1/ε`, `ε` the machine epsilon of `F`.
+pub fn condition_limit<F: Float + FromPrimitive>() -> F {
+    F::one() / machine_epsilon::<F>()
+}
+
+/// The condition rule: `Ok` when the 1-norm condition number estimate `condition` is finite and
+/// at most [`condition_limit`] (`1/ε`), otherwise the
+/// [`InterpolateError::NumericalInstability`] that names the estimate and what to change.
+pub fn check_condition<F: Float + FromPrimitive>(condition: F) -> InterpolateResult<()> {
+    let limit = condition_limit::<F>();
+    // written so that NaN is refused as well
+    if condition <= limit {
+        return Ok(());
+    }
+    Err(InterpolateError::NumericalInstability {
+        message: format!(
+            "the system is numerically singular: no digit of the solution is determined in this \
+             precision (the estimated 1-norm condition number {:.3e} exceeds 1/eps = {:.3e}). \
+             Use a smaller shape parameter, add an explicit smoothing / nugget / regularization \
+             term, or remove nearly coincident points",
+            f64_of(condition),
+            f64_of(limit)
+        ),
+    })
 }
 
 impl<F> LuFactorization<F>
 where
     F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign,
 {
+    /// [`factor`](Self::factor) followed by the condition rule (see the module documentation):
+    /// returns the factorization and the estimate `‖A‖₁ · est(‖A⁻¹‖₁)` of the 1-norm condition
+    /// number, or an error when the pivot test fails (the cheap first line) or the estimate
+    /// exceeds `1/ε`.  This is the single decision of every dense RBF solve.
+    pub fn factor_checked(matrix: &ArrayView2<F>) -> InterpolateResult<(Self, F)> {
+        let lu = Self::factor(matrix)?;
+        let condition = lu.condition_estimate()?;
+        check_condition(condition)?;
+        Ok((lu, condition))
+    }
+
+    /// The 1-norm condition number `‖A‖₁ · ‖A⁻¹‖₁` of the factorized matrix, with
+    /// [`inverse_norm1_estimate`](Self::inverse_norm1_estimate) for the second factor: the
+    /// exact value up to 128 unknowns, a lower bound (`O(n²)`) above.  No refusal is made
+    /// here; see [`factor_checked`](Self::factor_checked).
+    ///
+    /// The product is formed by
+    /// [`one_norm_condition_scaled`](super::norm_estimate::one_norm_condition_scaled) for the
+    /// matrix scaled by a power of two, so the unit of the data has no influence: a matrix of
+    /// entries around `1e-200` (or, in single precision, `1e-30`), of subnormal entries, or of
+    /// entries next to the largest number of the type — where `‖A‖₁` itself overflows — has
+    /// the condition number of the same matrix in ordinary units.
+    pub fn condition_estimate(&self) -> InterpolateResult<F> {
+        let n = self.dim();
+        let seed = smallest_pivot_index((0..n).map(|k| self.lu[(k, k)]));
+        // of A / scale, which has the condition number of A
+        one_norm_condition_scaled(
+            n,
+            self.norm1,
+            |x: &[F]| self.solve_scaled(&ArrayView1::from(x)).map(|y| y.to_vec()),
+            |x: &[F]| {
+                self.solve_transposed_scaled(&ArrayView1::from(x))
+                    .map(|y| y.to_vec())
+            },
+            seed.as_slice(),
+        )
+    }
+
     /// Factorize `matrix`; an error is returned when it is not square, contains non-finite
     /// entries, or is numerically singular (a pivot with `|u_kk| <= n * eps * max|A|`).
     pub fn factor(matrix: &ArrayView2<F>) -> InterpolateResult<Self> {
@@ -92,63 +321,116 @@ where
             });
         }
         check_finite(matrix, "LU factorization")?;
+        count_pass(true);
 
-        let max_abs = max_abs_entry(matrix);
+        // entries within 1/eps of an end of the range are brought to order one first: the
+        // elimination forms products and differences of entries (growth), which would leave
+        // the range at the top and lose digits to subnormal numbers at the bottom
+        let largest = max_abs_entry(matrix);
+        let preferred = factor_scale(
+            largest,
+            F::min_positive_value() / F::epsilon(),
+            F::max_value() * F::epsilon(),
+        );
+        if let Some(lu) = Self::eliminate(matrix, largest, preferred)? {
+            return Ok(lu);
+        }
+        // element growth beyond the margin of 1/eps (it can reach 2^(n-1)): once more at
+        // order one, where only a growth of the whole range could leave it
+        if preferred == F::one() && largest > F::zero() {
+            let unit = power_of_two_at_most(largest);
+            if unit != F::one() {
+                if let Some(lu) = Self::eliminate(matrix, largest, unit)? {
+                    return Ok(lu);
+                }
+            }
+        }
+        Err(InterpolateError::NumericalInstability {
+            message: format!(
+                "LU factorization: the elimination of the {n} x {n} matrix left the \
+                 floating-point range (element growth); its factors are not representable"
+            ),
+        })
+    }
+
+    /// The elimination of `matrix / scale` (`largest` is the largest absolute entry of
+    /// `matrix`): the factorization, `None` when an entry of the factors is not finite, or
+    /// the error of a pivot at rounding level.
+    fn eliminate(matrix: &ArrayView2<F>, largest: F, scale: F) -> InterpolateResult<Option<Self>> {
+        let n = matrix.nrows();
+        let max_abs = largest / scale;
+        let norm1 = ScaledNorm::of_matrix(n, n, |i, j| matrix[[i, j]] / scale);
         let threshold = pivot_threshold(n, max_abs);
-        let mut lu = matrix.to_owned();
+        // Row-major copy (whatever the layout of `matrix`), eliminated on contiguous rows: the
+        // arithmetic (and its order) is that of the textbook `lu[(i, j)] -= l_ik * u_kj`.
+        let mut lu = Array2::from_shape_vec((n, n), matrix.iter().map(|&v| v / scale).collect())
+            .map_err(|e| InterpolateError::ComputationError(format!("LU factorization: {e}")))?;
         let mut permutation: Vec<usize> = (0..n).collect();
         let mut min_abs_pivot = F::infinity();
+        let data = lu.as_slice_mut().ok_or_else(|| {
+            InterpolateError::ComputationError("LU factorization: non-contiguous storage".into())
+        })?;
 
         for k in 0..n {
             let mut pivot_row = k;
-            let mut pivot_abs = lu[(k, k)].abs();
+            let mut pivot_abs = data[k * n + k].abs();
             for i in (k + 1)..n {
-                let value = lu[(i, k)].abs();
+                let value = data[i * n + k].abs();
                 if value > pivot_abs {
                     pivot_abs = value;
                     pivot_row = i;
                 }
             }
+            if pivot_abs.is_nan() || pivot_abs.is_infinite() {
+                // the elimination left the range: a solve with these factors would be wrong
+                return Ok(None);
+            }
             if pivot_abs <= threshold {
                 return Err(InterpolateError::NumericalInstability {
                     message: format!(
                         "the matrix is numerically singular: pivot {k} of {n} is {:.3e}, \
-                         not larger than n*eps*max|A| = {:.3e}. Remove duplicate or \
-                         nearly coincident data points, use a larger shape parameter, or add an \
-                         explicit regularization (smoothing) term",
+                         not larger than n*eps*max|A| = {:.3e} (in units of {:.3e}). Use a \
+                         smaller shape parameter, add an explicit smoothing / nugget / \
+                         regularization term, or remove duplicate or nearly coincident points",
                         f64_of(pivot_abs),
-                        f64_of(threshold)
+                        f64_of(threshold),
+                        f64_of(scale)
                     ),
                 });
             }
             if pivot_row != k {
-                for j in 0..n {
-                    let tmp = lu[(k, j)];
-                    lu[(k, j)] = lu[(pivot_row, j)];
-                    lu[(pivot_row, j)] = tmp;
-                }
+                let (upper, lower) = data.split_at_mut(pivot_row * n);
+                upper[k * n..(k + 1) * n].swap_with_slice(&mut lower[..n]);
                 permutation.swap(k, pivot_row);
             }
             min_abs_pivot = min_abs_pivot.min(pivot_abs);
-            let pivot = lu[(k, k)];
-            for i in (k + 1)..n {
-                let factor = lu[(i, k)] / pivot;
-                lu[(i, k)] = factor;
+            let (head, tail) = data.split_at_mut((k + 1) * n);
+            let pivot = head[k * n + k];
+            let u_row = &head[k * n + k + 1..(k + 1) * n];
+            for row in tail.chunks_exact_mut(n) {
+                let factor = row[k] / pivot;
+                row[k] = factor;
                 if factor != F::zero() {
-                    for j in (k + 1)..n {
-                        let ukj = lu[(k, j)];
-                        lu[(i, j)] -= factor * ukj;
+                    for (a, u) in row[k + 1..].iter_mut().zip(u_row.iter()) {
+                        *a -= factor * *u;
                     }
                 }
             }
         }
 
-        Ok(Self {
+        // an entry above the diagonal can leave the range without ever being a pivot
+        if data.iter().any(|v| !v.is_finite()) {
+            return Ok(None);
+        }
+
+        Ok(Some(Self {
             lu,
             permutation,
+            scale,
             max_abs,
             min_abs_pivot,
-        })
+            norm1,
+        }))
     }
 
     /// Order of the factorized matrix.
@@ -156,9 +438,18 @@ where
         self.lu.nrows()
     }
 
-    /// Compact `L`/`U` factors.
+    /// Compact `L`/`U` factors of `A / scale()`: `P A = scale() · L U`.  [`scale`](Self::scale)
+    /// is 1 — and these are the factors of `A` itself — unless the largest entry of `A` is
+    /// within a factor `1/ε` of an end of the floating-point range.
     pub fn factors(&self) -> &Array2<F> {
         &self.lu
+    }
+
+    /// The power of two the matrix was divided by before the elimination (see
+    /// [`factors`](Self::factors)): 1 for a matrix whose largest absolute entry lies between
+    /// `MIN_POSITIVE / ε` and `MAX · ε`.
+    pub fn scale(&self) -> F {
+        self.scale
     }
 
     /// Row permutation: row `i` of `P A` is row `permutation()[i]` of `A`.
@@ -172,7 +463,18 @@ where
     }
 
     /// Solve `A x = rhs` (plain forward / backward substitution, no refinement).
+    ///
+    /// # Errors
+    ///
+    /// A right-hand side of the wrong length or with a value that is not finite; `Overflow`
+    /// when the solution is not representable (never a non-finite `Ok`).
     pub fn solve(&self, rhs: &ArrayView1<F>) -> InterpolateResult<Array1<F>> {
+        solve_any_scale(rhs, self.scale, "LU solve", |b| self.solve_scaled(b))
+    }
+
+    /// Solve `(A / scale) x = rhs`: the substitution with the stored factors.
+    fn solve_scaled(&self, rhs: &ArrayView1<F>) -> InterpolateResult<Array1<F>> {
+        count_pass(false);
         let n = self.dim();
         if rhs.len() != n {
             return Err(InterpolateError::ShapeMismatch {
@@ -184,15 +486,15 @@ where
         let mut x = Array1::<F>::zeros(n);
         for i in 0..n {
             let mut sum = rhs[self.permutation[i]];
-            for j in 0..i {
-                sum -= self.lu[(i, j)] * x[j];
+            for (l, xj) in self.lu.row(i).iter().take(i).zip(x.iter()) {
+                sum -= *l * *xj;
             }
             x[i] = sum;
         }
         for i in (0..n).rev() {
             let mut sum = x[i];
-            for j in (i + 1)..n {
-                sum -= self.lu[(i, j)] * x[j];
+            for (u, xj) in self.lu.row(i).iter().skip(i + 1).zip(x.iter().skip(i + 1)) {
+                sum -= *u * *xj;
             }
             x[i] = sum / self.lu[(i, i)];
         }
@@ -200,7 +502,19 @@ where
     }
 
     /// Solve `Aᵀ x = rhs`.
+    ///
+    /// # Errors
+    ///
+    /// As [`solve`](Self::solve).
     pub fn solve_transposed(&self, rhs: &ArrayView1<F>) -> InterpolateResult<Array1<F>> {
+        solve_any_scale(rhs, self.scale, "transposed LU solve", |b| {
+            self.solve_transposed_scaled(b)
+        })
+    }
+
+    /// Solve `(A / scale)ᵀ x = rhs`: the substitution with the stored factors.
+    fn solve_transposed_scaled(&self, rhs: &ArrayView1<F>) -> InterpolateResult<Array1<F>> {
+        count_pass(false);
         let n = self.dim();
         if rhs.len() != n {
             return Err(InterpolateError::ShapeMismatch {
@@ -213,15 +527,21 @@ where
         let mut w = Array1::<F>::zeros(n);
         for i in 0..n {
             let mut sum = rhs[i];
-            for j in 0..i {
-                sum -= self.lu[(j, i)] * w[j];
+            for (u, wj) in self.lu.column(i).iter().take(i).zip(w.iter()) {
+                sum -= *u * *wj;
             }
             w[i] = sum / self.lu[(i, i)];
         }
         for i in (0..n).rev() {
             let mut sum = w[i];
-            for j in (i + 1)..n {
-                sum -= self.lu[(j, i)] * w[j];
+            for (l, wj) in self
+                .lu
+                .column(i)
+                .iter()
+                .skip(i + 1)
+                .zip(w.iter().skip(i + 1))
+            {
+                sum -= *l * *wj;
             }
             w[i] = sum;
         }
@@ -235,7 +555,14 @@ where
     /// Solve `A x = rhs` and improve the result by iterative refinement in working precision
     /// (at most `max_steps` steps; a step is kept only when it reduces the residual).
     ///
-    /// `matrix` must be the matrix that was factorized.
+    /// `matrix` must be the matrix that was factorized.  The residual is formed for the
+    /// scaled system, `rhs / scale − (A / scale) x`, so that its products neither overflow
+    /// (entries next to the largest number) nor are rounded to multiples of the smallest
+    /// subnormal number (a matrix of subnormal entries); for an ordinary matrix `scale` is 1
+    /// and this is `rhs − A x`.  Where that residual cannot be formed — it is not finite, or
+    /// all terms of a row are so small that their rounding is absolute (a subnormal
+    /// right-hand side) — there is nothing to refine with, and the solution of
+    /// [`solve`](Self::solve) is returned.
     pub fn solve_refined(
         &self,
         matrix: &ArrayView2<F>,
@@ -243,19 +570,62 @@ where
         max_steps: usize,
     ) -> InterpolateResult<Array1<F>> {
         let n = self.dim();
+        let finite = |v: &Array1<F>| v.iter().all(|e| e.is_finite());
+        let scale = self.scale;
+        // The residual of a row is of the size eps times its largest term.  Terms are rounded
+        // to multiples of the smallest subnormal number at worst, which is harmless while the
+        // largest term of the row is 1/eps^2 above the smallest normal number and decides
+        // nothing below that.
+        let resolved = F::min_positive_value() / F::epsilon() / F::epsilon();
+        // rhs / scale − (A / scale) x, row by row; `None` when the residual cannot be formed:
+        // it is not finite, or every term of a row is so small that its rounding is absolute
+        let residual_of = |x: &Array1<F>| -> Option<Array1<F>> {
+            let mut residual = Array1::<F>::zeros(n);
+            for i in 0..n {
+                let mut sum = rhs[i] / scale;
+                let mut largest = sum.abs();
+                for (a, xj) in matrix.row(i).iter().zip(x.iter()) {
+                    let term = *a / scale * *xj;
+                    largest = largest.max(term.abs());
+                    sum -= term;
+                }
+                if !sum.is_finite() || (largest > F::zero() && largest < resolved) {
+                    return None;
+                }
+                residual[i] = sum;
+            }
+            Some(residual)
+        };
         let mut x = self.solve(rhs)?;
-        let mut residual = residual_vector(matrix, &x.view(), rhs);
+        if matrix.nrows() != n || matrix.ncols() != n {
+            return Err(InterpolateError::ShapeMismatch {
+                expected: format!("{n}x{n}"),
+                actual: format!("{}x{}", matrix.nrows(), matrix.ncols()),
+                object: "matrix of the refinement".to_string(),
+            });
+        }
+        let Some(mut residual) = residual_of(&x) else {
+            return Ok(x);
+        };
         let mut residual_norm = inf_norm(&residual.view());
         for _ in 0..max_steps {
             if residual_norm == F::zero() {
                 break;
             }
-            let correction = self.solve(&residual.view())?;
+            // (A / scale) d = residual: the substitution with the stored factors
+            let Ok(correction) = self.solve_scaled(&residual.view()) else {
+                break;
+            };
             let mut candidate = x.clone();
             for i in 0..n {
                 candidate[i] += correction[i];
             }
-            let candidate_residual = residual_vector(matrix, &candidate.view(), rhs);
+            if !finite(&candidate) {
+                break;
+            }
+            let Some(candidate_residual) = residual_of(&candidate) else {
+                break;
+            };
             let candidate_norm = inf_norm(&candidate_residual.view());
             if candidate_norm < residual_norm {
                 x = candidate;
@@ -270,6 +640,7 @@ where
 
     /// The explicit inverse (`n` triangular solves); `O(n³)`.
     pub fn inverse(&self) -> InterpolateResult<Array2<F>> {
+        count_pass(true);
         let n = self.dim();
         let mut inverse = Array2::<F>::zeros((n, n));
         let mut unit = Array1::<F>::zeros(n);
@@ -284,63 +655,47 @@ where
         Ok(inverse)
     }
 
-    /// Estimate of `‖A⁻¹‖₁` by the Hager / Higham algorithm (LAPACK `xLACON`): a lower bound
-    /// that is almost always within a factor of 3 of the true value.
+    /// `‖A⁻¹‖₁` of the inverse these factors represent: the exact value (every column, `n`
+    /// solves) up to [`EXACT_DIMENSION_LIMIT`](super::norm_estimate::EXACT_DIMENSION_LIMIT)
+    /// unknowns, the lower bound of [`inverse_norm1_lower_bound`](Self::inverse_norm1_lower_bound)
+    /// above — see [`norm_estimate`](super::norm_estimate).  The value is at the scale of the
+    /// data and can leave the floating-point range for a matrix of tiny entries; use
+    /// [`condition_estimate`](Self::condition_estimate) for a condition number.
     pub fn inverse_norm1_estimate(&self) -> InterpolateResult<F> {
         let n = self.dim();
-        let nf = to_float::<F>(n);
-        let mut x = Array1::<F>::from_elem(n, F::one() / nf);
-        let mut estimate = F::zero();
-        let mut last_index: Option<usize> = None;
-        for iteration in 0..5 {
-            let y = self.solve(&x.view())?;
-            let y_norm = y.iter().fold(F::zero(), |s, v| s + v.abs());
-            if iteration > 0 && y_norm <= estimate {
-                break;
-            }
-            estimate = y_norm;
-            let xi: Array1<F> = y.mapv(|v| if v < F::zero() { -F::one() } else { F::one() });
-            let z = self.solve_transposed(&xi.view())?;
-            let (j_max, z_max) = z
-                .iter()
-                .enumerate()
-                .fold((0, F::zero()), |(bj, bv), (j, v)| {
-                    if v.abs() > bv {
-                        (j, v.abs())
-                    } else {
-                        (bj, bv)
-                    }
-                });
-            let z_dot_x = z
-                .iter()
-                .zip(x.iter())
-                .fold(F::zero(), |s, (a, b)| s + *a * *b);
-            if iteration > 0 && z_max <= z_dot_x {
-                break;
-            }
-            if last_index == Some(j_max) {
-                break;
-            }
-            last_index = Some(j_max);
-            x = Array1::zeros(n);
-            x[j_max] = F::one();
-        }
-        // Higham's alternative starting vector protects against pathological cases.
-        if n > 1 {
-            let mut alt = Array1::<F>::zeros(n);
-            for i in 0..n {
-                let sign = if i % 2 == 0 { F::one() } else { -F::one() };
-                alt[i] = sign * (F::one() + to_float::<F>(i) / to_float::<F>(n - 1));
-            }
-            let y = self.solve(&alt.view())?;
-            let y_norm = y.iter().fold(F::zero(), |s, v| s + v.abs());
-            let candidate =
-                (F::one() + F::one()) * y_norm / (F::from_f64(3.0).unwrap_or_else(F::one) * nf);
-            if candidate > estimate {
-                estimate = candidate;
-            }
-        }
-        Ok(estimate)
+        let seed = smallest_pivot_index((0..n).map(|k| self.lu[(k, k)]));
+        // ‖(A / scale)⁻¹‖₁ = scale ‖A⁻¹‖₁, formed where neither factor is extreme
+        inverse_one_norm_estimate(
+            n,
+            |x: &[F]| self.solve_scaled(&ArrayView1::from(x)).map(|y| y.to_vec()),
+            |x: &[F]| {
+                self.solve_transposed_scaled(&ArrayView1::from(x))
+                    .map(|y| y.to_vec())
+            },
+            seed.as_slice(),
+        )
+        .map(|norm| norm / self.scale)
+    }
+
+    /// Lower bound of `‖A⁻¹‖₁` for any size, `O(n²)`: Hager's iteration (the algorithm of
+    /// LAPACK's `xLACON`) started from the uniform vector, from Higham's graded alternating
+    /// vector, from the column that the smallest pivot points at and from an approximate
+    /// dominant singular vector — at most 47 solves (typically 21 to 25); see
+    /// [`norm_estimate`](super::norm_estimate) for why one start is not enough for kernel
+    /// matrices and for what was measured.
+    pub fn inverse_norm1_lower_bound(&self) -> InterpolateResult<F> {
+        let n = self.dim();
+        let seed = smallest_pivot_index((0..n).map(|k| self.lu[(k, k)]));
+        inverse_one_norm_lower_bound(
+            n,
+            |x: &[F]| self.solve_scaled(&ArrayView1::from(x)).map(|y| y.to_vec()),
+            |x: &[F]| {
+                self.solve_transposed_scaled(&ArrayView1::from(x))
+                    .map(|y| y.to_vec())
+            },
+            seed.as_slice(),
+        )
+        .map(|norm| norm / self.scale)
     }
 }
 
@@ -361,8 +716,8 @@ where
     let mut r = Array1::<F>::zeros(n);
     for i in 0..n {
         let mut sum = rhs[i];
-        for j in 0..matrix.ncols() {
-            sum -= matrix[(i, j)] * x[j];
+        for (a, xj) in matrix.row(i).iter().zip(x.iter()) {
+            sum -= *a * *xj;
         }
         r[i] = sum;
     }
@@ -372,10 +727,10 @@ where
 /// Largest absolute column sum, `‖A‖₁`.
 pub fn matrix_norm1<F: Float + AddAssign>(matrix: &ArrayView2<F>) -> F {
     let mut best = F::zero();
-    for j in 0..matrix.ncols() {
+    for column in matrix.columns() {
         let mut sum = F::zero();
-        for i in 0..matrix.nrows() {
-            sum += matrix[(i, j)].abs();
+        for v in column.iter() {
+            sum += v.abs();
         }
         best = best.max(sum);
     }
@@ -418,6 +773,8 @@ where
         for k in 0..j {
             d -= l[(j, k)] * l[(j, k)];
         }
+        // the negation is deliberate: NaN must take the rejecting branch (a >= rewrite would accept it)
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
         if d <= eps * matrix[(j, j)].abs() || !(d > F::zero()) {
             return None;
         }
@@ -469,6 +826,10 @@ pub struct HouseholderQr<F> {
     betas: Vec<F>,
     /// Diagonal of `R`.
     r_diag: Vec<F>,
+    /// The power of two the matrix was divided by before the reflections: the largest one
+    /// that does not exceed its largest absolute entry.
+    scale: F,
+    /// Largest absolute entry of `A / scale`.
     max_abs: F,
 }
 
@@ -487,8 +848,19 @@ where
             });
         }
         check_finite(matrix, "QR factorization")?;
-        let max_abs = max_abs_entry(matrix);
-        let mut qr = matrix.to_owned();
+        // The matrix is always brought to order one (an exact division by a power of two).
+        // The reflectors need sums of squares of its entries, which do not exist beyond the
+        // square root of the range; and they are multiplied with right-hand sides, so that a
+        // matrix of entries around 1e-138 — whose squares exist — and a right-hand side around
+        // 1e-200 gave products below the smallest number and a wrong finite solution.
+        let largest = max_abs_entry(matrix);
+        let scale = if largest.is_finite() && largest > F::zero() {
+            power_of_two_at_most(largest)
+        } else {
+            F::one()
+        };
+        let max_abs = largest / scale;
+        let mut qr = matrix.mapv(|v| v / scale);
         let mut betas = vec![F::zero(); n];
         let mut r_diag = vec![F::zero(); n];
         for k in 0..n {
@@ -538,12 +910,25 @@ where
             qr,
             betas,
             r_diag,
+            scale,
             max_abs,
         })
     }
 
     /// Apply `Qᵀ` to a vector of length `m`.
+    ///
+    /// # Errors
+    ///
+    /// A vector of the wrong length or with a value that is not finite; `Overflow` when the
+    /// product is not representable.
     pub fn apply_qt(&self, rhs: &ArrayView1<F>) -> InterpolateResult<Array1<F>> {
+        solve_any_scale(rhs, F::one(), "Q^T vector multiplication", |b| {
+            self.reflect(b)
+        })
+    }
+
+    /// The reflections applied to `rhs` as it is (see [`apply_qt`](Self::apply_qt)).
+    fn reflect(&self, rhs: &ArrayView1<F>) -> InterpolateResult<Array1<F>> {
         let (m, n) = self.qr.dim();
         if rhs.len() != m {
             return Err(InterpolateError::ShapeMismatch {
@@ -584,26 +969,29 @@ where
                 });
             }
         }
-        let qt_b = self.apply_qt(rhs)?;
-        let mut x = Array1::<F>::zeros(n);
-        for i in (0..n).rev() {
-            let mut sum = qt_b[i];
-            for j in (i + 1)..n {
-                sum -= self.qr[(i, j)] * x[j];
+        // the factors are those of A / scale
+        solve_any_scale(rhs, self.scale, "least-squares solve", |b| {
+            let qt_b = self.reflect(b)?;
+            let mut x = Array1::<F>::zeros(n);
+            for i in (0..n).rev() {
+                let mut sum = qt_b[i];
+                for j in (i + 1)..n {
+                    sum -= self.qr[(i, j)] * x[j];
+                }
+                x[i] = sum / self.r_diag[i];
             }
-            x[i] = sum / self.r_diag[i];
-        }
-        Ok(x)
+            Ok(x)
+        })
     }
 
-    /// The upper triangular factor `R` (`n x n`).
+    /// The upper triangular factor `R` (`n x n`) of `A = Q R`.
     pub fn r_factor(&self) -> Array2<F> {
         let n = self.qr.ncols();
         let mut r = Array2::<F>::zeros((n, n));
         for i in 0..n {
-            r[(i, i)] = self.r_diag[i];
+            r[(i, i)] = self.r_diag[i] * self.scale;
             for j in (i + 1)..n {
-                r[(i, j)] = self.qr[(i, j)];
+                r[(i, j)] = self.qr[(i, j)] * self.scale;
             }
         }
         r
@@ -613,6 +1001,8 @@ where
 /// Power of two nearest (in the exponent) to `value > 0`, as a float of type `F`; used for
 /// scalings that must not introduce any rounding error.
 fn nearest_power_of_two<F: Float + FromPrimitive>(value: F) -> F {
+    // the negation is deliberate: NaN must take the rejecting branch (a >= rewrite would accept it)
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     if !(value > F::zero()) || !value.is_finite() {
         return F::one();
     }
@@ -702,9 +1092,36 @@ where
     }
 
     /// Solve for the kernel weights `c` and the polynomial coefficients `d` (in the original,
-    /// unscaled polynomial basis); `rhs` has length `n`.  The matrix is numerically singular
-    /// (an error) when a pivot is at rounding level.
+    /// unscaled polynomial basis); `rhs` has length `n`.  The system is refused with
+    /// [`InterpolateError::NumericalInstability`] when a pivot is at rounding level or the
+    /// estimated 1-norm condition number exceeds `1/ε` ([`LuFactorization::factor_checked`]).
     pub fn solve(&self, rhs: &ArrayView1<F>) -> InterpolateResult<(Array1<F>, Array1<F>)> {
+        let (c, d, _) = self.solve_impl(rhs, false)?;
+        Ok((c, d))
+    }
+
+    /// [`solve`](Self::solve) together with the estimate of the 1-norm condition number of
+    /// the assembled (scaled) matrix that is factored for the solve: `‖A‖₁ · est(‖A⁻¹‖₁)`, the
+    /// second factor from the LU factors already computed (exact up to 128 unknowns, a lower
+    /// bound above, see [`norm_estimate`](super::norm_estimate)).  One
+    /// factorization serves both results.  [`solve`](Self::solve) applies the same rule
+    /// (an estimate above `1/ε` is an error, see the module documentation).
+    pub fn solve_with_condition(
+        &self,
+        rhs: &ArrayView1<F>,
+    ) -> InterpolateResult<(Array1<F>, Array1<F>, F)> {
+        let (c, d, condition) = self.solve_impl(rhs, true)?;
+        let condition = condition.ok_or_else(|| {
+            InterpolateError::ComputationError("condition number estimate missing".to_string())
+        })?;
+        Ok((c, d, condition))
+    }
+
+    fn solve_impl(
+        &self,
+        rhs: &ArrayView1<F>,
+        with_condition: bool,
+    ) -> InterpolateResult<(Array1<F>, Array1<F>, Option<F>)> {
         let n = self.n;
         if rhs.len() != n {
             return Err(InterpolateError::ShapeMismatch {
@@ -717,7 +1134,9 @@ where
         for i in 0..n {
             full_rhs[i] = rhs[i];
         }
-        let lu = LuFactorization::factor(&self.matrix.view())?;
+        // pivot test, then the condition rule (see the module documentation): every solve of an
+        // RBF system, with or without the estimate being asked for, is subject to it
+        let (lu, kappa) = LuFactorization::factor_checked(&self.matrix.view())?;
         let z = lu.solve_refined(&self.matrix.view(), &full_rhs.view(), 3)?;
         let c = z.slice(scirs2_core::ndarray::s![0..n]).to_owned();
         let d = Array1::from_iter(
@@ -726,7 +1145,16 @@ where
                 .enumerate()
                 .map(|(j, w)| z[n + j] * *w),
         );
-        Ok((c, d))
+        let condition = if with_condition { Some(kappa) } else { None };
+        Ok((c, d, condition))
+    }
+
+    /// Estimate of the 1-norm condition number of the assembled (scaled) matrix, see
+    /// [`solve_with_condition`](Self::solve_with_condition).  An error when the matrix is
+    /// numerically singular.
+    pub fn condition_number_estimate(&self) -> InterpolateResult<F> {
+        let lu = LuFactorization::factor(&self.matrix.view())?;
+        lu.condition_estimate()
     }
 }
 
@@ -752,7 +1180,7 @@ where
         for i in 0..n {
             full_rhs[i] = rhs[i];
         }
-        let lu = LuFactorization::factor(&self.matrix.view())?;
+        let (lu, _) = LuFactorization::factor_checked(&self.matrix.view())?;
         let z = lu.solve_refined(&self.matrix.view(), &full_rhs.view(), 3)?;
         let inverse = lu.inverse()?;
         let mut residuals = Array1::<F>::zeros(n);
@@ -763,13 +1191,17 @@ where
     }
 
     /// Generalized cross-validation score `n ||(I - H) y||² / tr(I - H)²` of the smoother
-    /// `y -> f(x_1..x_n)` defined by this system with diagonal ridge `ridge > 0`
-    /// (`H = I - ridge * (A^-1)_{nn}`, so that `(I - H) y = ridge * c`).
+    /// `y -> f(x_1..x_n)` defined by this system with diagonal term `s * ridge`, `ridge > 0`
+    /// and `s = ±1` the sign the system was assembled with (`H = I - s ridge (A^-1)_{nn}`, so
+    /// that `(I - H) y = s ridge c`; the sign and the factor `ridge` cancel in the score, which
+    /// is therefore the same function of `c` and `A^-1` for either sign).
     ///
     /// For `ridge = 0` the interpolant has `H = I` and the score is `0 / 0`; an error is
     /// returned in that case.
     pub fn gcv_score(&self, rhs: &ArrayView1<F>, ridge: F) -> InterpolateResult<F> {
         let n = self.n;
+        // the negation is deliberate: NaN must take the rejecting branch (a >= rewrite would accept it)
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
         if !(ridge > F::zero()) {
             return Err(InterpolateError::invalid_input(
                 "generalized cross-validation needs a positive regularization lambda: an \
@@ -788,7 +1220,7 @@ where
         for i in 0..n {
             full_rhs[i] = rhs[i];
         }
-        let lu = LuFactorization::factor(&self.matrix.view())?;
+        let (lu, _) = LuFactorization::factor_checked(&self.matrix.view())?;
         let z = lu.solve_refined(&self.matrix.view(), &full_rhs.view(), 3)?;
         let inverse = lu.inverse()?;
         let mut sum_c2 = F::zero();
@@ -916,6 +1348,79 @@ mod tests {
         for i in 0..3 {
             assert!((back[i] - b[i]).abs() < 1e-13);
         }
+    }
+
+    /// Upper triangular `T` with unit diagonal and `-1` above it: every LU pivot is 1 (the pivot
+    /// test sees nothing) but `kappa_1(T) = n 2^(n-1)` exactly (`‖T‖₁ = n`, `‖T⁻¹‖₁ = 2^(n-1)`).
+    fn kahan<F: Float>(n: usize) -> Array2<F> {
+        Array2::from_shape_fn((n, n), |(i, j)| {
+            if i == j {
+                F::one()
+            } else if j > i {
+                -F::one()
+            } else {
+                F::zero()
+            }
+        })
+    }
+
+    #[test]
+    fn condition_rule_refuses_what_the_pivot_test_cannot_see() {
+        // n = 60: kappa_1 = 60 * 2^59 = 3.5e19 >> 1/eps = 4.5e15, all pivots equal to 1
+        let t = kahan::<f64>(60);
+        let lu = LuFactorization::factor(&t.view()).expect("the pivot test passes");
+        assert!((lu.min_relative_pivot() - 1.0).abs() < 1e-15);
+        let err = LuFactorization::factor_checked(&t.view()).expect_err("refused by the rule");
+        let message = format!("{err}");
+        assert!(message.contains("numerically singular"), "{message}");
+        assert!(
+            message.contains("no digit of the solution is determined"),
+            "{message}"
+        );
+        assert!(
+            message.contains("e19") || message.contains("e18"),
+            "{message}"
+        );
+        // n = 40: kappa_1 = 40 * 2^39 = 2.2e13, accepted; the estimate is a lower bound within 3
+        let t = kahan::<f64>(40);
+        let (_, kappa) = LuFactorization::factor_checked(&t.view()).expect("accepted");
+        let exact = 40.0 * 2.0f64.powi(39);
+        assert!(
+            kappa <= exact * (1.0 + 1e-12) && kappa >= exact / 3.0,
+            "{kappa:e}"
+        );
+        // the same decision in single precision (1/eps = 8.4e6): n = 18 (2.4e6) passes,
+        // n = 22 (4.6e7) is refused
+        assert!(LuFactorization::factor_checked(&kahan::<f32>(18).view()).is_ok());
+        assert!(LuFactorization::factor_checked(&kahan::<f32>(22).view()).is_err());
+    }
+
+    #[test]
+    fn condition_rule_boundary_and_nan() {
+        let limit = condition_limit::<f64>();
+        assert_eq!(limit, 1.0 / f64::EPSILON);
+        assert!(
+            check_condition(limit).is_ok(),
+            "exactly 1/eps is not beyond 1/eps"
+        );
+        assert!(check_condition(limit * (1.0 + 1e-15)).is_err());
+        assert!(check_condition(f64::INFINITY).is_err());
+        assert!(check_condition(f64::NAN).is_err());
+        assert!(check_condition(1.0).is_ok());
+    }
+
+    #[test]
+    fn augmented_system_solve_applies_the_rule_without_asking_for_the_estimate() {
+        // plain system K c = y with K = kahan(60) (`solve`, not `solve_with_condition`)
+        let k = kahan::<f64>(60);
+        let none = Array2::<f64>::zeros((60, 0));
+        let system = AugmentedSystem::assemble(&k.view(), &none.view()).expect("assemble");
+        let y = Array1::from_elem(60, 1.0);
+        assert!(system.solve(&y.view()).is_err());
+        assert!(system.solve_with_condition(&y.view()).is_err());
+        assert!(system.leave_one_out_residuals(&y.view()).is_err());
+        // the diagnostic returns the number
+        assert!(system.condition_number_estimate().expect("diagnostic") > 1.0e18);
     }
 
     #[test]

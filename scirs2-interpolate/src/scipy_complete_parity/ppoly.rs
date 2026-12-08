@@ -209,6 +209,8 @@ pub(crate) fn solve_pieces<T: InterpolationFloat>(
             last = None;
             continue;
         }
+        // the negation is deliberate: NaN must take the rejecting branch (a >= rewrite would accept it)
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
         if !(h > T::zero()) {
             continue;
         }
@@ -285,11 +287,15 @@ impl<T: InterpolationFloat> PPoly<T> {
                 "Number of coefficient columns must equal number of intervals",
             ));
         }
+        // the negation is deliberate: NaN must take the rejecting branch (a >= rewrite would accept it)
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
         if breakpoints.windows(2).into_iter().any(|w| !(w[0] <= w[1])) {
             return Err(InterpolateError::invalid_input(
                 "breakpoints must be sorted in ascending order".to_string(),
             ));
         }
+        // the negation is deliberate: NaN must take the rejecting branch (a >= rewrite would accept it)
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
         if extrapolate == ExtrapolateMode::Periodic
             && !(breakpoints[breakpoints.len() - 1] > breakpoints[0])
         {

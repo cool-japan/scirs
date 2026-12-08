@@ -174,7 +174,7 @@ println!("NN(1.0, 1.0) = {}", interp.evaluate(&[1.0, 1.0])?);
 
 ```rust
 use scirs2_core::ndarray::array;
-use scirs2_interpolate::barycentric::{FloaterHormann, fh_interpolate};
+use scirs2_interpolate::rational_interpolation::FloaterHormann;
 
 let x = array![0.0f64, 1.0, 2.0, 3.0, 4.0];
 let y = array![0.0f64, 0.841, 0.909, 0.141, -0.757];

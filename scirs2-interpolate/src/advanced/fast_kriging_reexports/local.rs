@@ -1,7 +1,7 @@
 //! Local kriging: for every query the exact model of its nearest sample
 //! points.
 
-use super::common::{CovarianceModel, DenseModel, PointSet};
+use super::common::{with_context, CovarianceModel, DenseModel, PointSet};
 use super::kdtree::KdTree;
 use crate::advanced::enhanced_kriging::{EnhancedKrigingFloat, TrendFunction};
 use crate::error::{InterpolateError, InterpolateResult};
@@ -51,10 +51,13 @@ impl<F: EnhancedKrigingFloat> LocalKriging<F> {
         let local_points = points.select(&indices);
         let local_values: Vec<F> = indices.iter().map(|&i| values[i]).collect();
         let model = DenseModel::new(cov, trend_fn, &local_points, &local_values).map_err(|e| {
-            InterpolateError::ComputationError(format!(
-                "local kriging on the {} nearest sample points: {e}",
-                indices.len()
-            ))
+            with_context(
+                e,
+                format!(
+                    "local kriging on the {} nearest sample points",
+                    indices.len()
+                ),
+            )
         })?;
         Ok(model.predict(cov, query))
     }

@@ -36,6 +36,20 @@ SciPy 1.17.0 / NumPy 2.4.2.
     (``np.allclose(y[0], y[-1], atol=1e-15)``, i.e. rtol = 1e-5): SciPy's answer (accepted or
     ValueError) for several mismatches.
 
+(e) "degree0": the degree-0 spline of make_interp_spline(x, y, 0) on 12 knots in [0, 5]
+    (t = [x, x[-1]], c = y).  Values: SciPy evaluation (SciPy: the last value, y[-1], from
+    x[-1] on; the first value to the left).  Integrals: the exact integral of the piecewise
+    constant function that SciPy *evaluates* (breakpoints at the knots; the value of every cell
+    taken from SciPy's evaluation at the cell midpoint), computed here by summation, for the
+    three extrapolation modes (extrapolate=True: the end values continue; extrapolate=False:
+    the bounds are clipped to [x[0], x[-1]]; periodic: the function is continued with period
+    x[-1] - x[0]).  SciPy's own ``BSpline(k=0).integrate`` is stored as ``scipy_integrate``
+    for information only: for a degree-0 spline SciPy's integrate is not the integral of the
+    function SciPy evaluates (it returns 0 for the whole base interval and a negative number
+    for [4.6, 5.0] although the function is positive there).  This is the one deliberate
+    difference of the crate from SciPy: for degree 0 the crate returns the mathematical
+    integral, in every extrapolation mode.
+
 Abscissae: uniform, Halton (base 2), geometric (ratio 1.15); ordinates: smooth
 and jump.  Deterministic, no random numbers.
 
@@ -291,6 +305,57 @@ def outside_case(kind, k):
     return rec
 
 
+def pc_integral(breaks, value_of, a, b):
+    """Exact integral over [a, b] of a piecewise constant function: value_of(midpoint of each
+    cell between consecutive breakpoints) times the cell width."""
+    sign = 1.0
+    if b < a:
+        a, b, sign = b, a, -1.0
+    pts = sorted(set([a, b] + [p for p in breaks if a < p < b]))
+    total = 0.0
+    for lo, hi in zip(pts[:-1], pts[1:]):
+        v = value_of(0.5 * (lo + hi))
+        if not np.isnan(v):
+            total += v * (hi - lo)
+    return sign * total
+
+
+def degree0_case():
+    n = 12
+    x = np.array([5.0 * (i / (n - 1.0)) ** 1.25 for i in range(n)])
+    y = np.array([np.sin(1.7 * v) + 0.3 * v * v - 0.2 * np.cos(5.0 * v) + 0.5 for v in x])
+    s = make_interp_spline(x, y, k=0)
+    t, c = s.t, s.c
+    be = BSpline(t, c, 0)
+    bn = BSpline(t, c, 0, extrapolate=False)
+    bp = BSpline(t, c, 0, extrapolate="periodic")
+    lo, hi = float(x[0]), float(x[-1])
+    w = hi - lo
+    period = w
+    knots = [float(v) for v in x]
+    ranges = [(lo, hi), (hi, lo), (lo + 0.1 * w, lo + 0.62 * w), (hi - 0.4, hi), (hi, hi + 0.6),
+              (hi - 0.25 * w, hi + 0.3 * w), (hi + 0.2, hi + 1.7), (lo - 0.7, lo + 0.3),
+              (lo - 1.4, hi + 0.9), (lo - 2.2 * w, hi + 1.3 * w), (hi + 0.5, lo - 0.6),
+              (lo - 0.5, lo - 0.1), (lo + 0.37 * w, lo + 0.37 * w)]
+    q = [lo - 0.5, lo, 0.5 * (x[0] + x[1]), 2.0, hi - 1e-9, hi, hi + 0.6, hi + 3.2]
+    kp = [kn + m * period for m in range(-4, 6) for kn in knots]
+    rows = []
+    for a, bb in ranges:
+        rows.append([
+            rp(a), rp(bb),
+            fm(pc_integral(knots, lambda m: float(be(m)), a, bb)),
+            fm(pc_integral(knots, lambda m: float(bn(m)), a, bb)),
+            fm(pc_integral(kp, lambda m: float(bp(m)), a, bb)),
+            fm(be.integrate(a, bb)), fm(bn.integrate(a, bb)), fm(bp.integrate(a, bb)),
+        ])
+    return {
+        "x": [rp(v) for v in x], "y": [rp(v) for v in y],
+        "t": [rp(v) for v in t], "c": [rp(v) for v in c],
+        "query": [rp(v) for v in q], "value": [fm(v) for v in be(np.array(q))],
+        "integrals": rows,
+    }
+
+
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     root = os.path.normpath(os.path.join(here, "..", ".."))
@@ -339,6 +404,7 @@ def main():
         "outside": outside,
         "periodic": periodic,
         "periodic_check": periodic_check,
+        "degree0": degree0_case(),
     }
     with open(out_path, "w", encoding="utf-8") as handle:
         json.dump(doc, handle, separators=(",", ":"), sort_keys=True)

@@ -2,6 +2,11 @@
 //!
 //! This example shows how to use the Voronoi-based Natural Neighbor
 //! interpolation methods for scattered 2D data.
+//!
+//! The two plots (a colour map of both methods and a slice comparison) are written as PNG files
+//! into the system temporary directory (the paths are printed).  They are drawn without any text
+//! (no titles, axis labels or legends) so that the example does not depend on a system font being
+//! installed; the meaning of the colours is printed instead.
 
 use plotters::prelude::*;
 use plotters::style::colors::{BLACK, BLUE, RED};
@@ -9,6 +14,7 @@ use scirs2_core::ndarray::{Array1, Array2};
 use scirs2_core::random::{Rng, RngExt};
 use scirs2_interpolate::voronoi::{make_laplace_interpolator, make_sibson_interpolator};
 use std::error::Error;
+use std::path::PathBuf;
 
 #[allow(dead_code)]
 fn main() -> Result<(), Box<dyn Error>> {
@@ -48,29 +54,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     let laplace_interpolator = make_laplace_interpolator(points.clone(), values.clone())?;
 
     // Create the plot
-    let root =
-        BitMapBackend::new("natural_neighbor_comparison.png", (800, 600)).into_drawing_area();
+    let comparison_path: PathBuf = std::env::temp_dir().join("natural_neighbor_comparison.png");
+    let root = BitMapBackend::new(&comparison_path, (800, 600)).into_drawing_area();
     root.fill(&WHITE)?;
-
-    let _plot_title = "Natural Neighbor Interpolation Comparison";
 
     // Split the drawing area into two parts
     let areas = root.split_evenly((2, 1));
 
     // Define plot area
     let mut cc = ChartBuilder::on(&areas[0])
-        .caption("Sibson Method", ("sans-serif", 20))
         .margin(5)
-        .x_label_area_size(30)
-        .y_label_area_size(30)
         .build_cartesian_2d(0.0..10.0, 0.0..10.0)?;
 
-    cc.configure_mesh()
-        .x_labels(10)
-        .y_labels(10)
-        .x_desc("X")
-        .y_desc("Y")
-        .draw()?;
+    // top panel: Sibson method; no text is drawn (no font is needed)
+    cc.configure_mesh().disable_axes().draw()?;
 
     // Create a grid for interpolation visualization
     let grid_size = 100;
@@ -149,18 +146,11 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Now create a similar plot for Laplace interpolation
     let mut cc = ChartBuilder::on(&areas[1])
-        .caption("Laplace Method", ("sans-serif", 20))
         .margin(5)
-        .x_label_area_size(30)
-        .y_label_area_size(30)
         .build_cartesian_2d(0.0..10.0, 0.0..10.0)?;
 
-    cc.configure_mesh()
-        .x_labels(10)
-        .y_labels(10)
-        .x_desc("X")
-        .y_desc("Y")
-        .draw()?;
+    // bottom panel: Laplace method
+    cc.configure_mesh().disable_axes().draw()?;
 
     // Create the Laplace interpolation grid
     let mut laplace_grid = Array2::zeros((grid_size, grid_size));
@@ -214,32 +204,24 @@ fn main() -> Result<(), Box<dyn Error>> {
         ))?;
     }
 
-    // Add a title to the plot
-    root.present().expect("Failed to present plot");
-    println!("Plot has been saved as 'natural_neighbor_comparison.png'");
+    root.present()?;
+    println!(
+        "Plot has been saved as '{}' (top: Sibson, bottom: Laplace; colour from blue = lowest to red = highest value, black dots = data points)",
+        comparison_path.display()
+    );
 
     // Now create a 1D slice comparison to better visualize differences
     // between Sibson and Laplace methods
-    let slice_root =
-        BitMapBackend::new("natural_neighbor_slice.png", (800, 400)).into_drawing_area();
+    let slice_path: PathBuf = std::env::temp_dir().join("natural_neighbor_slice.png");
+    let slice_root = BitMapBackend::new(&slice_path, (800, 400)).into_drawing_area();
     slice_root.fill(&WHITE)?;
 
+    // slice at y = 5.0: red = Sibson, blue = Laplace, black circles = data points near the slice
     let mut cc = ChartBuilder::on(&slice_root)
-        .caption(
-            "Natural Neighbor Methods Comparison - Slice at y=5.0",
-            ("sans-serif", 20),
-        )
         .margin(5)
-        .x_label_area_size(30)
-        .y_label_area_size(50)
         .build_cartesian_2d(0.0f64..10.0f64, 0.0f64..2.0f64)?;
 
-    cc.configure_mesh()
-        .x_labels(20)
-        .y_labels(10)
-        .x_desc("X")
-        .y_desc("Value")
-        .draw()?;
+    cc.configure_mesh().disable_axes().draw()?;
 
     // Get slices across y=5.0
     let slice_y_idx = grid_size / 2; // Middle of the grid
@@ -255,9 +237,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .zip(sibson_slice.iter())
             .map(|(&x, &y)| (x, y)),
         RED.mix(0.8).stroke_width(3),
-    ))?
-    .label("Sibson")
-    .legend(|(x, y)| PathElement::new(vec![(x, y), (x + 20, y)], RED.mix(0.8).stroke_width(3)));
+    ))?;
 
     cc.draw_series(LineSeries::new(
         x_vals
@@ -265,9 +245,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .zip(laplace_slice.iter())
             .map(|(&x, &y)| (x, y)),
         BLUE.mix(0.8).stroke_width(3),
-    ))?
-    .label("Laplace")
-    .legend(|(x, y)| PathElement::new(vec![(x, y), (x + 20, y)], BLUE.mix(0.8).stroke_width(3)));
+    ))?;
 
     // Plot the original data points that are close to y=5.0
     let threshold = 0.5; // Points within this distance of y=5.0 will be shown
@@ -280,17 +258,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         close_points
             .iter()
             .map(|&(x, y)| Circle::new((x, y), 5, BLACK.filled())),
-    )?
-    .label("Data points")
-    .legend(|(x, y)| Circle::new((x + 10, y), 5, BLACK.filled()));
-
-    cc.configure_series_labels()
-        .background_style(WHITE.mix(0.8))
-        .border_style(BLACK)
-        .draw()?;
+    )?;
 
     slice_root.present()?;
-    println!("Slice comparison plot has been saved as 'natural_neighbor_slice.png'");
+    println!(
+        "Slice comparison plot has been saved as '{}' (red: Sibson, blue: Laplace, black circles: data points near y = 5)",
+        slice_path.display()
+    );
 
     Ok(())
 }

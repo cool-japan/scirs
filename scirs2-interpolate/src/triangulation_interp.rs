@@ -1,26 +1,41 @@
-//! Triangulation-based interpolation for 2D scattered data
+//! Triangulation-based interpolation of scattered data
 //!
-//! This module provides interpolation methods built on top of Delaunay triangulations
-//! of 2D scattered data. The triangulation serves as the underlying spatial structure
-//! upon which interpolation is performed.
+//! This module provides interpolation methods built on top of Delaunay triangulations of
+//! scattered data.  The triangulation serves as the underlying spatial structure upon which
+//! interpolation is performed.
 //!
 //! ## Methods
 //!
-//! - **Linear triangulation interpolation**: Barycentric interpolation within each
-//!   triangle of the Delaunay triangulation. C0 continuous everywhere, exact at data
-//!   points.
+//! - **Linear** ([`TriangulationInterpolator`] with [`TriangulationMethod::Linear`] in 2-D,
+//!   [`LinearNdInterpolator`] in any dimension >= 2): barycentric interpolation within each
+//!   simplex of the Delaunay triangulation (`scipy.interpolate.LinearNDInterpolator`).  C0
+//!   continuous, exact at data points, exact for affine data.
 //!
-//! - **Clough-Tocher C1 interpolation**: Smooth (C1) interpolation that subdivides
-//!   each triangle into three sub-triangles and uses cubic polynomials. Requires
-//!   gradient estimation at data points.
+//! - **Clough-Tocher** ([`TriangulationMethod::CloughTocher`], 2-D only,
+//!   `scipy.interpolate.CloughTocher2DInterpolator`): the C1 piecewise cubic Clough-Tocher
+//!   element (each triangle split at its centroid into three cubics) with gradients at the
+//!   data estimated by SciPy's global curvature-minimising iteration.  Exact for quadratics when
+//!   the gradients are exact.  The gradients can also be supplied
+//!   ([`TriangulationInterpolator::with_gradients`]).
 //!
-//! - **Nearest vertex interpolation**: Returns the value of the nearest vertex of
-//!   the enclosing triangle. Piecewise constant.
+//! - **Nearest vertex** ([`TriangulationMethod::NearestVertex`]): the value of the vertex of
+//!   the enclosing triangle that is closest (Euclidean) to the query.  Piecewise constant.
 //!
-//! ## Delaunay Triangulation
+//! ## Delaunay triangulation
 //!
-//! The module includes a robust incremental Delaunay triangulation algorithm that
-//! handles degenerate cases (collinear points, coincident points, etc.).
+//! The triangulation is the lower convex hull of the points lifted onto a paraboloid, built
+//! incrementally (see `delaunay_nd`).  It is valid for any input that spans the space: for points
+//! in general position it is *the* Delaunay triangulation (the same one as Qhull's), for
+//! co-spherical points (regular lattices, concyclic points) the Delaunay triangulation is not
+//! unique and one valid triangulation of the hull is returned.  Collinear points (2-D) have no
+//! triangulation and give an error.  Exactly coincident points are triangulated once.
+//!
+//! ## Outside the hull
+//!
+//! Outside the convex hull of the data the interpolants have no value:
+//! [`ExteriorHandling`] selects NaN (default, like SciPy), an error, or the nearest data point.
+//! Points on the boundary of the hull are inside (barycentric tolerance `100 * f64::EPSILON`, as
+//! in SciPy).
 //!
 //! ## Examples
 //!
@@ -49,8 +64,15 @@
 //! assert!((result - 1.0_f64).abs() < 1e-10);
 //! ```
 
+mod clough_tocher;
+pub(crate) mod delaunay_nd;
+mod linear_nd;
+
+pub use linear_nd::LinearNdInterpolator;
+
 use crate::error::{InterpolateError, InterpolateResult};
-use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
+use delaunay_nd::DelaunayNd;
+use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::Debug;
 
@@ -67,19 +89,21 @@ pub struct Triangle {
 
 /// Delaunay triangulation of 2D point data
 ///
-/// Uses the Bowyer-Watson incremental insertion algorithm.
+/// Built from the lifted convex hull (see the module documentation).  The triangles tile the
+/// convex hull of the points; for points in general position the triangulation is the unique
+/// Delaunay triangulation.
 #[derive(Debug, Clone)]
 pub struct DelaunayTriangulation<F: Float + FromPrimitive + Debug> {
     /// The input points (x, y coordinates)
     points: Vec<[F; 2]>,
     /// The triangles forming the triangulation
     triangles: Vec<Triangle>,
-    /// Number of original (non-super-triangle) points
-    n_original: usize,
+    /// The `f64` engine (simplices, neighbours, point location)
+    engine: DelaunayNd,
 }
 
 impl<F: Float + FromPrimitive + Debug> DelaunayTriangulation<F> {
-    /// Build a Delaunay triangulation from a set of 2D points
+    /// Build the Delaunay triangulation of a set of 2D points
     ///
     /// # Arguments
     ///
@@ -87,205 +111,33 @@ impl<F: Float + FromPrimitive + Debug> DelaunayTriangulation<F> {
     ///
     /// # Errors
     ///
-    /// Returns an error if fewer than 3 points are provided or if all points
-    /// are collinear.
+    /// Returns an error if fewer than 3 points are provided, if a coordinate is not finite, or
+    /// if the points are collinear (no triangulation exists).  Coincident points are
+    /// triangulated once (the first occurrence).
     pub fn new(input_points: &[[F; 2]]) -> InterpolateResult<Self> {
         let n = input_points.len();
-        if n < 3 {
-            return Err(InterpolateError::insufficient_points(
-                3,
-                n,
-                "Delaunay triangulation",
-            ));
-        }
-
-        // Compute bounding box
-        let mut min_x = input_points[0][0];
-        let mut max_x = input_points[0][0];
-        let mut min_y = input_points[0][1];
-        let mut max_y = input_points[0][1];
-
-        for p in input_points.iter().skip(1) {
-            if p[0] < min_x {
-                min_x = p[0];
-            }
-            if p[0] > max_x {
-                max_x = p[0];
-            }
-            if p[1] < min_y {
-                min_y = p[1];
-            }
-            if p[1] > max_y {
-                max_y = p[1];
-            }
-        }
-
-        let dx = max_x - min_x;
-        let dy = max_y - min_y;
-        let delta_max = if dx > dy { dx } else { dy };
-
-        // Guard against degenerate case where all points are the same
-        let eps = F::from_f64(1e-10).unwrap_or_else(|| F::epsilon());
-        if delta_max < eps {
-            return Err(InterpolateError::invalid_input(
-                "All points are coincident; cannot form triangulation",
-            ));
-        }
-
-        let mid_x = (min_x + max_x) / (F::one() + F::one());
-        let mid_y = (min_y + max_y) / (F::one() + F::one());
-
-        // Create super-triangle that contains all points
-        let margin = F::from_f64(20.0).unwrap_or_else(|| {
-            let mut v = F::one();
-            for _ in 0..4 {
-                v = v + v;
-            }
-            v + v + v + v
-        });
-        let super_delta = delta_max * margin;
-
-        let three = F::one() + F::one() + F::one();
-        let p0 = [mid_x - super_delta, mid_y - super_delta];
-        let p1 = [mid_x + super_delta, mid_y - super_delta];
-        let p2 = [mid_x, mid_y + super_delta * three];
-
-        // Start with the super-triangle vertices plus the input points
-        let mut points = Vec::with_capacity(n + 3);
-        points.push(p0);
-        points.push(p1);
-        points.push(p2);
+        let mut flat = Vec::with_capacity(2 * n);
         for p in input_points {
-            points.push(*p);
+            for c in p {
+                flat.push(c.to_f64().ok_or_else(|| {
+                    InterpolateError::invalid_input("point coordinate is not representable as f64")
+                })?);
+            }
         }
-
-        let mut triangles = vec![Triangle {
-            vertices: [0, 1, 2],
-        }];
-
-        // Insert each point
-        for i in 0..n {
-            let pt_idx = i + 3; // Offset by super-triangle vertices
-            let pt = points[pt_idx];
-
-            // Find all triangles whose circumcircle contains the point
-            let mut bad_triangles = Vec::new();
-            for (t_idx, tri) in triangles.iter().enumerate() {
-                if Self::in_circumcircle(&points, tri, pt) {
-                    bad_triangles.push(t_idx);
+        let engine = DelaunayNd::new(&flat, n, 2)?;
+        let triangles = (0..engine.n_simplices())
+            .map(|s| {
+                let v = engine.simplex(s);
+                Triangle {
+                    vertices: [v[0], v[1], v[2]],
                 }
-            }
-
-            // Find the boundary polygon of the hole
-            let mut boundary_edges: Vec<[usize; 2]> = Vec::new();
-            for &t_idx in &bad_triangles {
-                let tri = &triangles[t_idx];
-                for edge_i in 0..3 {
-                    let edge = [tri.vertices[edge_i], tri.vertices[(edge_i + 1) % 3]];
-
-                    // Check if this edge is shared with another bad triangle
-                    let mut shared = false;
-                    for &other_idx in &bad_triangles {
-                        if other_idx == t_idx {
-                            continue;
-                        }
-                        if Self::triangle_has_edge(&triangles[other_idx], edge) {
-                            shared = true;
-                            break;
-                        }
-                    }
-
-                    if !shared {
-                        boundary_edges.push(edge);
-                    }
-                }
-            }
-
-            // Remove bad triangles (in reverse order to preserve indices)
-            let mut bad_sorted = bad_triangles;
-            bad_sorted.sort_unstable();
-            for &idx in bad_sorted.iter().rev() {
-                triangles.swap_remove(idx);
-            }
-
-            // Re-triangulate the hole with the new point
-            for edge in &boundary_edges {
-                triangles.push(Triangle {
-                    vertices: [edge[0], edge[1], pt_idx],
-                });
-            }
-        }
-
-        // Remove triangles that reference super-triangle vertices (indices 0, 1, 2)
-        triangles
-            .retain(|tri| tri.vertices[0] >= 3 && tri.vertices[1] >= 3 && tri.vertices[2] >= 3);
-
-        // Remap vertex indices (subtract 3 to remove super-triangle offset)
-        for tri in &mut triangles {
-            tri.vertices[0] -= 3;
-            tri.vertices[1] -= 3;
-            tri.vertices[2] -= 3;
-        }
-
-        // Remove super-triangle vertices from points
-        let final_points: Vec<[F; 2]> = points[3..].to_vec();
-
-        if triangles.is_empty() {
-            return Err(InterpolateError::invalid_input(
-                "No triangles formed; points may be collinear",
-            ));
-        }
-
+            })
+            .collect();
         Ok(Self {
-            points: final_points,
+            points: input_points.to_vec(),
             triangles,
-            n_original: n,
+            engine,
         })
-    }
-
-    /// Check if a point lies inside the circumcircle of a triangle
-    fn in_circumcircle(points: &[[F; 2]], tri: &Triangle, p: [F; 2]) -> bool {
-        let a = points[tri.vertices[0]];
-        let b = points[tri.vertices[1]];
-        let c = points[tri.vertices[2]];
-
-        let ax = a[0] - p[0];
-        let ay = a[1] - p[1];
-        let bx = b[0] - p[0];
-        let by = b[1] - p[1];
-        let cx = c[0] - p[0];
-        let cy = c[1] - p[1];
-
-        let det = ax * (by * (cx * cx + cy * cy) - cy * (bx * bx + by * by))
-            - ay * (bx * (cx * cx + cy * cy) - cx * (bx * bx + by * by))
-            + (ax * ax + ay * ay) * (bx * cy - by * cx);
-
-        // For counter-clockwise triangles, det > 0 means inside circumcircle
-        // We need to handle both orientations
-        let orient = Self::orientation(a, b, c);
-        if orient > F::zero() {
-            det > F::zero()
-        } else {
-            det < F::zero()
-        }
-    }
-
-    /// Compute the orientation of triangle (a, b, c)
-    /// Positive = counter-clockwise, Negative = clockwise, Zero = collinear
-    fn orientation(a: [F; 2], b: [F; 2], c: [F; 2]) -> F {
-        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-    }
-
-    /// Check if a triangle has a specific edge
-    fn triangle_has_edge(tri: &Triangle, edge: [usize; 2]) -> bool {
-        for i in 0..3 {
-            let e0 = tri.vertices[i];
-            let e1 = tri.vertices[(i + 1) % 3];
-            if (e0 == edge[0] && e1 == edge[1]) || (e0 == edge[1] && e1 == edge[0]) {
-                return true;
-            }
-        }
-        false
     }
 
     /// Get the triangles
@@ -303,51 +155,29 @@ impl<F: Float + FromPrimitive + Debug> DelaunayTriangulation<F> {
         self.triangles.len()
     }
 
-    /// Find the triangle containing a query point
-    ///
-    /// Returns the triangle index and barycentric coordinates, or None if
-    /// the point is outside the convex hull.
-    pub fn find_containing_triangle(&self, x: F, y: F) -> Option<(usize, [F; 3])> {
-        let eps = F::from_f64(-1e-12).unwrap_or_else(|| -F::epsilon());
-
-        for (i, tri) in self.triangles.iter().enumerate() {
-            let bary = self.barycentric_coords(tri, x, y);
-            if let Some(bc) = bary {
-                // Check all barycentric coordinates are >= 0 (with tolerance)
-                if bc[0] >= eps && bc[1] >= eps && bc[2] >= eps {
-                    return Some((i, bc));
-                }
-            }
+    /// The neighbour of triangle `triangle` opposite to its vertex number `k` (0, 1 or 2), or
+    /// `None` if that edge is on the boundary of the convex hull.
+    pub fn neighbor(&self, triangle: usize, k: usize) -> Option<usize> {
+        if triangle >= self.triangles.len() || k > 2 {
+            return None;
         }
-        None
+        self.engine.neighbor(triangle, k)
     }
 
-    /// Compute barycentric coordinates of point (x, y) with respect to a triangle
-    fn barycentric_coords(&self, tri: &Triangle, x: F, y: F) -> Option<[F; 3]> {
-        let p0 = self.points[tri.vertices[0]];
-        let p1 = self.points[tri.vertices[1]];
-        let p2 = self.points[tri.vertices[2]];
-
-        let v0x = p1[0] - p0[0];
-        let v0y = p1[1] - p0[1];
-        let v1x = p2[0] - p0[0];
-        let v1y = p2[1] - p0[1];
-        let v2x = x - p0[0];
-        let v2y = y - p0[1];
-
-        let det = v0x * v1y - v1x * v0y;
-        let eps = F::from_f64(1e-15).unwrap_or_else(|| F::epsilon());
-
-        if det.abs() < eps {
-            return None; // Degenerate triangle
-        }
-
-        let inv_det = F::one() / det;
-        let u = (v2x * v1y - v1x * v2y) * inv_det;
-        let v = (v0x * v2y - v2x * v0y) * inv_det;
-        let w = F::one() - u - v;
-
-        Some([w, u, v])
+    /// Find the triangle containing a query point
+    ///
+    /// Returns the triangle index and the barycentric coordinates (one per vertex of the
+    /// triangle, in the order of `Triangle::vertices`), or `None` if the point is outside the
+    /// convex hull.  A point is inside when its barycentric coordinates are all in
+    /// `[-100 eps, 1 + 100 eps]` (`eps = f64::EPSILON`).  Non-finite coordinates are outside.
+    pub fn find_containing_triangle(&self, x: F, y: F) -> Option<(usize, [F; 3])> {
+        let mut start = 0;
+        let xs = [x.to_f64()?, y.to_f64()?];
+        let (t, c) = self.engine.find_simplex(&xs, &mut start)?;
+        Some((
+            t,
+            [F::from_f64(c[0])?, F::from_f64(c[1])?, F::from_f64(c[2])?],
+        ))
     }
 }
 
@@ -364,17 +194,20 @@ pub enum TriangulationMethod {
     /// over the triangulation.
     Linear,
 
-    /// Clough-Tocher C1 smooth interpolation
+    /// Clough-Tocher C1 smooth interpolation (`CloughTocher2DInterpolator`)
     ///
-    /// Subdivides each triangle into 3 sub-triangles and uses cubic Bernstein
-    /// polynomials for C1 continuity. Gradient estimation at vertices uses
-    /// least-squares fitting.
+    /// Subdivides each triangle at its centroid into 3 sub-triangles with a cubic on each, C1
+    /// across all edges.  The gradients at the data points are estimated by SciPy's global
+    /// curvature-minimising iteration (`tol = 1e-6`, `maxiter = 400`); failure to converge is
+    /// an error.  NaN or infinite values make the whole interpolant NaN inside the hull (as in
+    /// SciPy).  2-D data only.
     CloughTocher,
 
     /// Nearest vertex interpolation
     ///
-    /// Returns the value of the nearest vertex of the enclosing triangle.
-    /// Piecewise constant within each Voronoi cell.
+    /// Returns the value of the vertex of the enclosing triangle that is closest (Euclidean)
+    /// to the query point (ties: the vertex with the smaller data index).  Piecewise constant;
+    /// outside the convex hull see [`ExteriorHandling`].
     NearestVertex,
 }
 
@@ -396,7 +229,13 @@ pub enum ExteriorHandling {
 /// Triangulation-based 2D scattered data interpolator
 ///
 /// Builds a Delaunay triangulation of the input points and performs
-/// interpolation within each triangle using the chosen method.
+/// interpolation within each triangle using the chosen method.  Equivalent to SciPy's
+/// `LinearNDInterpolator` (2-D, [`TriangulationMethod::Linear`]) and
+/// `CloughTocher2DInterpolator` ([`TriangulationMethod::CloughTocher`]); for linear
+/// interpolation in other dimensions use [`LinearNdInterpolator`].
+///
+/// Data of any other dimension than 2 is an error (never a silent switch of method).  The
+/// interpolation is carried out in `f64`.
 #[derive(Debug, Clone)]
 pub struct TriangulationInterpolator<F: Float + FromPrimitive + Debug> {
     /// The Delaunay triangulation
@@ -407,8 +246,12 @@ pub struct TriangulationInterpolator<F: Float + FromPrimitive + Debug> {
     method: TriangulationMethod,
     /// How to handle exterior points
     exterior: ExteriorHandling,
-    /// Estimated gradients at vertices (for Clough-Tocher)
+    /// Gradients at the vertices (Clough-Tocher)
     gradients: Option<Vec<[F; 2]>>,
+    /// Number of Gauss-Seidel sweeps of the gradient estimation (0 for given gradients)
+    sweeps: usize,
+    values_f64: Vec<f64>,
+    gradients_f64: Vec<[f64; 2]>,
 }
 
 impl<F: Float + FromPrimitive + Debug + std::fmt::Display + 'static> TriangulationInterpolator<F> {
@@ -423,7 +266,8 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display + 'static> Triangulati
     /// # Errors
     ///
     /// Returns an error if the data has fewer than 3 points, if the points are
-    /// not 2D, or if the triangulation fails.
+    /// not 2D, if the points are collinear (no triangulation), if a coordinate is not finite, or
+    /// (Clough-Tocher) if the gradient estimation does not converge.
     pub fn new(
         points: Array2<F>,
         values: Array1<F>,
@@ -439,9 +283,86 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display + 'static> Triangulati
         method: TriangulationMethod,
         exterior: ExteriorHandling,
     ) -> InterpolateResult<Self> {
+        Self::build(
+            points,
+            values,
+            method,
+            exterior,
+            None,
+            clough_tocher::DEFAULT_TOL,
+            clough_tocher::DEFAULT_MAXITER,
+        )
+    }
+
+    /// Clough-Tocher interpolator with explicit control of the gradient estimation
+    /// (SciPy's `tol` and `maxiter`).
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new); the estimation not reaching `tol` within `maxiter` sweeps is an
+    /// error (SciPy only warns and returns the last iterate).
+    pub fn clough_tocher_with_options(
+        points: Array2<F>,
+        values: Array1<F>,
+        exterior: ExteriorHandling,
+        tol: f64,
+        maxiter: usize,
+    ) -> InterpolateResult<Self> {
+        Self::build(
+            points,
+            values,
+            TriangulationMethod::CloughTocher,
+            exterior,
+            None,
+            tol,
+            maxiter,
+        )
+    }
+
+    /// Clough-Tocher interpolator with **given gradients** at the data points (`gradients` has
+    /// shape `(n_points, 2)`), e.g. exact derivatives of the sampled function.  With exact
+    /// gradients of a quadratic the interpolant reproduces the quadratic exactly.
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new); also if the gradients have the wrong shape or are not finite.
+    pub fn with_gradients(
+        points: Array2<F>,
+        values: Array1<F>,
+        gradients: Array2<F>,
+        exterior: ExteriorHandling,
+    ) -> InterpolateResult<Self> {
+        if gradients.nrows() != points.nrows() || gradients.ncols() != 2 {
+            return Err(InterpolateError::shape_mismatch(
+                format!("({}, 2)", points.nrows()),
+                format!("({}, {})", gradients.nrows(), gradients.ncols()),
+                "Clough-Tocher gradients",
+            ));
+        }
+        Self::build(
+            points,
+            values,
+            TriangulationMethod::CloughTocher,
+            exterior,
+            Some(gradients),
+            clough_tocher::DEFAULT_TOL,
+            clough_tocher::DEFAULT_MAXITER,
+        )
+    }
+
+    fn build(
+        points: Array2<F>,
+        values: Array1<F>,
+        method: TriangulationMethod,
+        exterior: ExteriorHandling,
+        given_gradients: Option<Array2<F>>,
+        tol: f64,
+        maxiter: usize,
+    ) -> InterpolateResult<Self> {
         if points.ncols() != 2 {
             return Err(InterpolateError::invalid_input(format!(
-                "Triangulation interpolation requires 2D points, got {}D",
+                "Triangulation interpolation requires 2D points, got {}D (use \
+                 LinearNdInterpolator for piecewise-linear interpolation in other dimensions)",
                 points.ncols()
             )));
         }
@@ -460,13 +381,54 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display + 'static> Triangulati
             .collect();
 
         let triangulation = DelaunayTriangulation::new(&pts)?;
+        let values_f64: Vec<f64> = values
+            .iter()
+            .map(|v| {
+                v.to_f64().ok_or_else(|| {
+                    InterpolateError::invalid_input("value is not representable as f64")
+                })
+            })
+            .collect::<InterpolateResult<_>>()?;
 
-        // Estimate gradients for Clough-Tocher
-        let gradients = if method == TriangulationMethod::CloughTocher {
-            Some(Self::estimate_gradients(&triangulation, &values)?)
-        } else {
-            None
-        };
+        let mut gradients = None;
+        let mut gradients_f64 = Vec::new();
+        let mut sweeps = 0;
+        if method == TriangulationMethod::CloughTocher {
+            if let Some(g) = given_gradients {
+                for r in 0..g.nrows() {
+                    let pair = [
+                        g[[r, 0]].to_f64().unwrap_or(f64::NAN),
+                        g[[r, 1]].to_f64().unwrap_or(f64::NAN),
+                    ];
+                    if !pair[0].is_finite() || !pair[1].is_finite() {
+                        return Err(InterpolateError::invalid_input(
+                            "Clough-Tocher gradients must be finite",
+                        ));
+                    }
+                    gradients_f64.push(pair);
+                }
+            } else {
+                let estimate = clough_tocher::estimate_gradients(
+                    &triangulation.engine,
+                    &values_f64,
+                    tol,
+                    maxiter,
+                )?;
+                sweeps = estimate.sweeps;
+                gradients_f64 = estimate.gradients;
+            }
+            gradients = Some(
+                gradients_f64
+                    .iter()
+                    .map(|g| {
+                        [
+                            F::from_f64(g[0]).unwrap_or_else(F::nan),
+                            F::from_f64(g[1]).unwrap_or_else(F::nan),
+                        ]
+                    })
+                    .collect(),
+            );
+        }
 
         Ok(Self {
             triangulation,
@@ -474,7 +436,48 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display + 'static> Triangulati
             method,
             exterior,
             gradients,
+            sweeps,
+            values_f64,
+            gradients_f64,
         })
+    }
+
+    /// Value inside triangle `t` (barycentric coordinates `c`) at the query `(x, y)`.
+    fn value_in_triangle(&self, t: usize, c: &[f64], xy: &[f64; 2]) -> f64 {
+        let vs = self.triangulation.engine.simplex(t);
+        match self.method {
+            TriangulationMethod::Linear => c
+                .iter()
+                .zip(vs.iter())
+                .fold(0.0, |acc, (ci, &v)| acc + ci * self.values_f64[v]),
+            TriangulationMethod::CloughTocher => clough_tocher::evaluate_in_triangle(
+                &self.triangulation.engine,
+                t,
+                c,
+                &self.values_f64,
+                &self.gradients_f64,
+            ),
+            TriangulationMethod::NearestVertex => {
+                let mut best = vs[0];
+                let mut best_d = f64::INFINITY;
+                for &v in vs {
+                    let p = self.triangulation.engine.point(v);
+                    let d = (p[0] - xy[0]) * (p[0] - xy[0]) + (p[1] - xy[1]) * (p[1] - xy[1]);
+                    if d < best_d || (d == best_d && v < best) {
+                        best_d = d;
+                        best = v;
+                    }
+                }
+                self.values_f64[best]
+            }
+        }
+    }
+
+    /// `Some(value)` inside the hull, `None` outside (or for a non-finite query).
+    fn inside_value(&self, x: F, y: F, start: &mut usize) -> Option<F> {
+        let xy = [x.to_f64()?, y.to_f64()?];
+        let (t, c) = self.triangulation.engine.find_simplex(&xy, start)?;
+        F::from_f64(self.value_in_triangle(t, &c, &xy))
     }
 
     /// Evaluate the interpolator at a single point (x, y)
@@ -489,21 +492,14 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display + 'static> Triangulati
     /// Returns an error if exterior handling is set to Error and the point
     /// is outside the convex hull.
     pub fn evaluate_point(&self, x: F, y: F) -> InterpolateResult<F> {
-        // Find the containing triangle
-        match self.triangulation.find_containing_triangle(x, y) {
-            Some((tri_idx, bary)) => match self.method {
-                TriangulationMethod::Linear => self.linear_interpolate(tri_idx, &bary),
-                TriangulationMethod::CloughTocher => {
-                    self.clough_tocher_interpolate(tri_idx, x, y, &bary)
-                }
-                TriangulationMethod::NearestVertex => {
-                    self.nearest_vertex_interpolate(tri_idx, &bary)
-                }
-            },
-            None => {
-                // Point is outside the convex hull
-                self.handle_exterior(x, y)
-            }
+        let mut start = 0;
+        self.evaluate_from(x, y, &mut start)
+    }
+
+    fn evaluate_from(&self, x: F, y: F, start: &mut usize) -> InterpolateResult<F> {
+        match self.inside_value(x, y, start) {
+            Some(v) => Ok(v),
+            None => self.handle_exterior(x, y),
         }
     }
 
@@ -535,10 +531,36 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display + 'static> Triangulati
 
         let n = queries.nrows();
         let mut result = Array1::zeros(n);
+        let mut start = 0;
         for i in 0..n {
-            result[i] = self.evaluate_point(queries[[i, 0]], queries[[i, 1]])?;
+            result[i] = self.evaluate_from(queries[[i, 0]], queries[[i, 1]], &mut start)?;
         }
         Ok(result)
+    }
+
+    /// Evaluate at the rows of `queries`, returning `fill` outside the convex hull and for
+    /// non-finite queries (this is SciPy's `fill_value` semantics; the exterior handling chosen
+    /// at construction is not used).
+    pub fn evaluate_with_fill(
+        &self,
+        queries: &ArrayView2<F>,
+        fill: F,
+    ) -> InterpolateResult<Array1<F>> {
+        if queries.ncols() != 2 {
+            return Err(InterpolateError::dimension_mismatch(
+                2,
+                queries.ncols(),
+                "TriangulationInterpolator::evaluate_with_fill",
+            ));
+        }
+        let mut out = Array1::from_elem(queries.nrows(), fill);
+        let mut start = 0;
+        for (i, q) in queries.rows().into_iter().enumerate() {
+            if let Some(v) = self.inside_value(q[0], q[1], &mut start) {
+                out[i] = v;
+            }
+        }
+        Ok(out)
     }
 
     /// Get a reference to the Delaunay triangulation
@@ -551,6 +573,19 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display + 'static> Triangulati
         &self.values
     }
 
+    /// The gradients at the data points used by the Clough-Tocher element (estimated or given);
+    /// `None` for the other methods.  Entries of data points that are not vertices of the
+    /// triangulation (exact duplicates) are meaningless.
+    pub fn gradients(&self) -> Option<&[[F; 2]]> {
+        self.gradients.as_deref()
+    }
+
+    /// Number of Gauss-Seidel sweeps the gradient estimation needed (0 if the gradients were
+    /// given or the method does not use them).
+    pub fn gradient_sweeps(&self) -> usize {
+        self.sweeps
+    }
+
     /// Get the number of data points
     pub fn num_points(&self) -> usize {
         self.values.len()
@@ -559,236 +594,6 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display + 'static> Triangulati
     /// Get the number of triangles
     pub fn num_triangles(&self) -> usize {
         self.triangulation.num_triangles()
-    }
-
-    // -----------------------------------------------------------------------
-    // Private: linear interpolation
-    // -----------------------------------------------------------------------
-
-    fn linear_interpolate(&self, tri_idx: usize, bary: &[F; 3]) -> InterpolateResult<F> {
-        let tri = &self.triangulation.triangles()[tri_idx];
-        let v0 = self.values[tri.vertices[0]];
-        let v1 = self.values[tri.vertices[1]];
-        let v2 = self.values[tri.vertices[2]];
-
-        Ok(bary[0] * v0 + bary[1] * v1 + bary[2] * v2)
-    }
-
-    // -----------------------------------------------------------------------
-    // Private: nearest vertex interpolation
-    // -----------------------------------------------------------------------
-
-    fn nearest_vertex_interpolate(&self, tri_idx: usize, bary: &[F; 3]) -> InterpolateResult<F> {
-        let tri = &self.triangulation.triangles()[tri_idx];
-
-        // Find the vertex with the largest barycentric coordinate
-        let mut max_bary = bary[0];
-        let mut max_idx = 0;
-        for i in 1..3 {
-            if bary[i] > max_bary {
-                max_bary = bary[i];
-                max_idx = i;
-            }
-        }
-
-        Ok(self.values[tri.vertices[max_idx]])
-    }
-
-    // -----------------------------------------------------------------------
-    // Private: Clough-Tocher C1 interpolation
-    // -----------------------------------------------------------------------
-
-    /// Estimate gradients at each vertex using least-squares over adjacent triangles
-    fn estimate_gradients(
-        triangulation: &DelaunayTriangulation<F>,
-        values: &Array1<F>,
-    ) -> InterpolateResult<Vec<[F; 2]>> {
-        let n = triangulation.n_original;
-        let points = triangulation.points();
-        let triangles = triangulation.triangles();
-
-        // For each vertex, find adjacent vertices through shared triangles
-        let mut gradients = vec![[F::zero(), F::zero()]; n];
-
-        for i in 0..n {
-            let mut neighbor_offsets: Vec<(F, F, F)> = Vec::new();
-            let xi = points[i][0];
-            let yi = points[i][1];
-            let fi = values[i];
-
-            // Collect all neighbors from triangles containing vertex i
-            for tri in triangles {
-                let mut contains = false;
-                for &v in &tri.vertices {
-                    if v == i {
-                        contains = true;
-                        break;
-                    }
-                }
-                if !contains {
-                    continue;
-                }
-
-                for &v in &tri.vertices {
-                    if v == i || v >= n {
-                        continue;
-                    }
-                    let dx = points[v][0] - xi;
-                    let dy = points[v][1] - yi;
-                    let df = values[v] - fi;
-                    neighbor_offsets.push((dx, dy, df));
-                }
-            }
-
-            // Deduplicate (same neighbor can appear from multiple triangles)
-            neighbor_offsets.sort_by(|a, b| {
-                a.0.partial_cmp(&b.0)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-            });
-            neighbor_offsets.dedup_by(|a, b| {
-                let eps = F::from_f64(1e-12).unwrap_or_else(|| F::epsilon());
-                (a.0 - b.0).abs() < eps && (a.1 - b.1).abs() < eps
-            });
-
-            if neighbor_offsets.is_empty() {
-                // No neighbors, gradient is zero
-                continue;
-            }
-
-            // Solve the least-squares problem:
-            // minimize sum_j (dx_j * gx + dy_j * gy - df_j)^2
-            // Normal equations: [A^T A] [gx; gy] = A^T b
-            let mut ata00 = F::zero();
-            let mut ata01 = F::zero();
-            let mut ata11 = F::zero();
-            let mut atb0 = F::zero();
-            let mut atb1 = F::zero();
-
-            for &(dx, dy, df) in &neighbor_offsets {
-                ata00 = ata00 + dx * dx;
-                ata01 = ata01 + dx * dy;
-                ata11 = ata11 + dy * dy;
-                atb0 = atb0 + dx * df;
-                atb1 = atb1 + dy * df;
-            }
-
-            let det = ata00 * ata11 - ata01 * ata01;
-            let eps = F::from_f64(1e-14).unwrap_or_else(|| F::epsilon());
-
-            if det.abs() > eps {
-                gradients[i][0] = (ata11 * atb0 - ata01 * atb1) / det;
-                gradients[i][1] = (ata00 * atb1 - ata01 * atb0) / det;
-            }
-            // If det is too small, keep gradient as zero
-        }
-
-        Ok(gradients)
-    }
-
-    /// Clough-Tocher C1 interpolation within a triangle
-    ///
-    /// This is a simplified Clough-Tocher scheme that blends the linear
-    /// interpolant with gradient-corrected cubic terms.
-    fn clough_tocher_interpolate(
-        &self,
-        tri_idx: usize,
-        x: F,
-        y: F,
-        bary: &[F; 3],
-    ) -> InterpolateResult<F> {
-        let gradients = self.gradients.as_ref().ok_or_else(|| {
-            InterpolateError::InvalidState("Gradients not computed for Clough-Tocher".to_string())
-        })?;
-
-        let tri = &self.triangulation.triangles()[tri_idx];
-        let points = self.triangulation.points();
-
-        let v0 = tri.vertices[0];
-        let v1 = tri.vertices[1];
-        let v2 = tri.vertices[2];
-
-        let f0 = self.values[v0];
-        let f1 = self.values[v1];
-        let f2 = self.values[v2];
-
-        let g0 = gradients[v0];
-        let g1 = gradients[v1];
-        let g2 = gradients[v2];
-
-        let p0 = points[v0];
-        let p1 = points[v1];
-        let p2 = points[v2];
-
-        // Clough-Tocher interpolation using the cubic Hermite approach:
-        //
-        // At each vertex i, we have: value f_i and gradient (gx_i, gy_i).
-        // The Clough-Tocher element uses these to construct a C1 surface.
-        //
-        // Simplified approach: blend the linear interpolant with gradient corrections.
-        // f(x,y) = f_linear(x,y) + sum_i phi_i(bary) * correction_i
-        //
-        // where correction_i accounts for the difference between the gradient
-        // at vertex i and the gradient of the linear interpolant.
-
-        let lambda0 = bary[0];
-        let lambda1 = bary[1];
-        let lambda2 = bary[2];
-
-        // Linear interpolant value
-        let f_linear = lambda0 * f0 + lambda1 * f1 + lambda2 * f2;
-
-        // Gradient of the linear interpolant (constant over the triangle)
-        // Using the relation: grad f_linear = sum_i f_i * grad(lambda_i)
-        let e10 = [p1[0] - p0[0], p1[1] - p0[1]];
-        let e20 = [p2[0] - p0[0], p2[1] - p0[1]];
-
-        let area2 = e10[0] * e20[1] - e10[1] * e20[0];
-        let eps = F::from_f64(1e-15).unwrap_or_else(|| F::epsilon());
-
-        if area2.abs() < eps {
-            // Degenerate triangle, fall back to linear
-            return Ok(f_linear);
-        }
-
-        // Gradient corrections at each vertex
-        // diff_i = gradient at vertex i - linear gradient
-        let inv_area2 = F::one() / area2;
-        let grad_lin = [
-            ((f1 - f0) * e20[1] - (f2 - f0) * e10[1]) * inv_area2,
-            ((f2 - f0) * e10[0] - (f1 - f0) * e20[0]) * inv_area2,
-        ];
-
-        // For each vertex, compute the correction term
-        // The correction at point (x,y) near vertex i is:
-        // (g_i - grad_lin) . (p - p_i) * lambda_i^2
-        // This ensures C1 continuity at the vertices
-
-        let dx = x - p0[0];
-        let dy = x - p0[1];
-        let _ = (dx, dy);
-
-        let mut correction = F::zero();
-
-        // Vertex 0 correction
-        let dg0 = [g0[0] - grad_lin[0], g0[1] - grad_lin[1]];
-        let dp0 = [x - p0[0], y - p0[1]];
-        let c0 = dg0[0] * dp0[0] + dg0[1] * dp0[1];
-        correction = correction + lambda0 * lambda0 * c0;
-
-        // Vertex 1 correction
-        let dg1 = [g1[0] - grad_lin[0], g1[1] - grad_lin[1]];
-        let dp1 = [x - p1[0], y - p1[1]];
-        let c1 = dg1[0] * dp1[0] + dg1[1] * dp1[1];
-        correction = correction + lambda1 * lambda1 * c1;
-
-        // Vertex 2 correction
-        let dg2 = [g2[0] - grad_lin[0], g2[1] - grad_lin[1]];
-        let dp2 = [x - p2[0], y - p2[1]];
-        let c2 = dg2[0] * dp2[0] + dg2[1] * dp2[1];
-        correction = correction + lambda2 * lambda2 * c2;
-
-        Ok(f_linear + correction)
     }
 
     // -----------------------------------------------------------------------
@@ -803,7 +608,12 @@ impl<F: Float + FromPrimitive + Debug + std::fmt::Display + 'static> Triangulati
                 x, y
             ))),
             ExteriorHandling::NearestNeighbor => {
-                // Find the nearest data point
+                if !x.is_finite() || !y.is_finite() {
+                    return Err(InterpolateError::invalid_input(
+                        "nearest-neighbour exterior handling needs a finite query point",
+                    ));
+                }
+                // Find the nearest data point (ties: the smaller index)
                 let points = self.triangulation.points();
                 let mut min_dist_sq = F::infinity();
                 let mut nearest_idx = 0;

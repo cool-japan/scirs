@@ -18,6 +18,7 @@
 //! - They can trade accuracy for smoothness by adjusting parameters
 //! - They often handle noise well compared to exact interpolators
 
+pub(crate) mod core;
 pub mod mls;
 pub mod polynomial;
 

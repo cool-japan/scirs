@@ -12,6 +12,12 @@ pub mod condition;
 /// Dense factorizations (LU, Cholesky, Householder QR, Jacobi SVD)
 pub mod dense;
 
+/// The estimator of `‖A⁻¹‖₁` behind every condition number of the crate
+pub mod norm_estimate;
+
+/// Extended-exponent arithmetic and scaled cubic Hermite pieces (1-D interpolants)
+pub(crate) mod extended_exponent;
+
 /// Regularization and stabilization methods
 pub mod regularization;
 

@@ -57,6 +57,7 @@
 //!   Academic Press.
 
 use crate::error::{InterpolateError, InterpolateResult};
+use crate::numerical_stability_modules::norm_estimate::{one_norm_condition, smallest_pivot_index};
 
 // ---------------------------------------------------------------------------
 // Variogram trait and concrete models
@@ -229,17 +230,15 @@ fn lu_factor(mut a: Vec<f64>, n: usize) -> InterpolateResult<(Vec<f64>, Vec<usiz
             }
         }
         if max_val.is_nan() || max_val <= threshold {
-            return Err(InterpolateError::ComputationError(
-                "Singular kriging matrix; add nugget > 0 or check data".into(),
-            ));
+            return Err(InterpolateError::NumericalInstability {
+                message: "Singular kriging matrix; add nugget > 0 or check data".into(),
+            });
         }
         // Swap rows k and max_row
         if max_row != k {
             piv.swap(k, max_row);
             for j in 0..n {
-                let tmp = a[k * n + j];
-                a[k * n + j] = a[max_row * n + j];
-                a[max_row * n + j] = tmp;
+                a.swap(k * n + j, max_row * n + j);
             }
         }
         // Elimination
@@ -272,6 +271,21 @@ fn lu_solve(lu: &[f64], piv: &[usize], b: &[f64], n: usize) -> Vec<f64> {
         x[i] /= lu[i * n + i];
     }
     x
+}
+
+/// The 1-norm condition number `|A|₁ |A⁻¹|₁` of the SYMMETRIC matrix whose
+/// 1-norm and LU factorization are given (`A⁻ᵀ = A⁻¹`, so one kind of solve
+/// serves both steps of Hager's iteration), by the crate's shared routine:
+/// every column of the inverse up to 128 unknowns (the exact value), above
+/// that a lower bound from Hager's iteration started at four vectors
+/// (`numerical_stability_modules::norm_estimate`); formed for the matrix
+/// scaled by a power of two, so the scale of the data has no influence.
+fn one_norm_condition_of(one_norm: f64, lu: &[f64], piv: &[usize], n: usize) -> f64 {
+    let seed = smallest_pivot_index((0..n).map(|k| lu[k * n + k]));
+    let solve = |x: &[f64]| Ok(lu_solve(lu, piv, x, n));
+    one_norm_condition(n, one_norm, solve, solve, seed.as_slice())
+        // the solves cannot fail; NaN is refused by the caller like a singular system
+        .unwrap_or(f64::NAN)
 }
 
 // ---------------------------------------------------------------------------
@@ -348,7 +362,12 @@ impl OrdinaryKriging {
     ///
     /// # Errors
     ///
-    /// Returns an error if the kriging matrix is singular (add nugget > 0).
+    /// Returns [`InterpolateError::NumericalInstability`] if the kriging matrix
+    /// is numerically singular: a pivot at rounding level (coincident points),
+    /// or an estimated 1-norm condition number above `1/ε` (a range that is
+    /// long compared with the spacing of the points — the Gaussian variogram
+    /// reaches that soonest).  A shorter range or a positive nugget (which
+    /// enters the diagonal of the covariance matrix) improves the conditioning.
     pub fn fit(
         points: Vec<Vec<f64>>,
         values: Vec<f64>,
@@ -426,7 +445,27 @@ impl OrdinaryKriging {
             }
         }
 
+        // |A|₁ of the equilibrated matrix (symmetric: columns = rows)
+        let one_norm = (0..m)
+            .map(|j| (0..m).map(|i| mat[i * m + j].abs()).sum::<f64>())
+            .fold(0.0_f64, f64::max);
+
         let (lu_mat, lu_piv) = lu_factor(mat, m)?;
+
+        // Pivots of ordinary size do not rule out a matrix that is singular to
+        // working precision; the condition estimate decides (`rcond < ε`).
+        let condition = one_norm_condition_of(one_norm, &lu_mat, &lu_piv, m);
+        if condition.is_nan() || condition > 1.0 / f64::EPSILON {
+            return Err(InterpolateError::NumericalInstability {
+                message: format!(
+                    "kriging matrix is numerically singular: its estimated condition number \
+                     {condition:.3e} exceeds 1/ε = {:.3e}, so no digit of the weights is \
+                     determined; use a shorter range or a positive nugget, or remove nearly \
+                     coincident points",
+                    1.0 / f64::EPSILON
+                ),
+            });
+        }
 
         Ok(OrdinaryKriging {
             points,
@@ -459,6 +498,8 @@ impl OrdinaryKriging {
 
         let m = self.n + 1;
         let mut rhs = vec![0.0_f64; m];
+        // indexes several arrays in step; an iterator would not be clearer
+        #[allow(clippy::needless_range_loop)]
         for i in 0..self.n {
             let h = euclidean_dist(x, &self.points[i]);
             let gamma = self.variogram.gamma(h);

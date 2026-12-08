@@ -37,6 +37,19 @@ pub enum EnhancedRBFKernel {
     BeckertWendland(f64),
 }
 
+impl EnhancedRBFKernel {
+    /// The sign `s` (`-1.0` or `+1.0`) with which `lambda` enters the diagonal of the system,
+    /// `K + s lambda I`.  The Matern, Wendland, Beckert-Wendland and adaptive Gaussian kernels
+    /// are positive definite (`+1`); `Polyharmonic(k)` follows
+    /// [`crate::polyharmonic::smoothing_sign`]: `-1` for `k mod 4` in `{0, 1}`, `+1` otherwise.
+    pub fn smoothing_sign(self) -> f64 {
+        match self {
+            EnhancedRBFKernel::Polyharmonic(k) => crate::polyharmonic::smoothing_sign(k),
+            _ => 1.0,
+        }
+    }
+}
+
 /// Strategy for selecting kernel width parameters
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum KernelWidthStrategy {
@@ -135,6 +148,37 @@ pub enum KernelType<
     CustomFn(fn(F, F) -> F),
 }
 
+impl<
+        F: Float
+            + Debug
+            + Display
+            + Sub<Output = F>
+            + Div<Output = F>
+            + Mul<Output = F>
+            + Add<Output = F>
+            + std::ops::AddAssign
+            + std::ops::SubAssign
+            + std::ops::MulAssign
+            + std::ops::DivAssign
+            + std::ops::RemAssign,
+    > KernelType<F>
+{
+    /// The sign `s` (`-1.0` or `+1.0`) with which `lambda` enters the diagonal of the system,
+    /// `K + s lambda I`: [`RBFKernel::smoothing_sign`] for the standard kernels,
+    /// [`EnhancedRBFKernel::smoothing_sign`] for the enhanced ones.  A user-supplied
+    /// [`KernelType::CustomFn`] has no knowable sign: it gets `+1`, so the function must be
+    /// the *conditionally positive definite* orientation of the kernel (`c^T K c > 0` on the
+    /// complement of the polynomials), i.e. SciPy's sign convention; a kernel that is
+    /// conditionally negative definite as written must be negated by the caller.
+    pub fn smoothing_sign(&self) -> f64 {
+        match self {
+            KernelType::Standard(k) => k.smoothing_sign(),
+            KernelType::Enhanced(k) => k.smoothing_sign(),
+            KernelType::Custom(_, _) | KernelType::CustomFn(_) => 1.0,
+        }
+    }
+}
+
 /// Builder for EnhancedRBFInterpolator
 ///
 /// # Defaults
@@ -143,9 +187,35 @@ pub enum KernelType<
 /// |---|---|
 /// | kernel | Gaussian |
 /// | `epsilon` | `1` (fixed width strategy) |
-/// | `lambda` (regularization added to the diagonal of the kernel matrix) | **`1e-10`** |
+/// | `lambda` (regularization added, with the sign `s` of the kernel, to the diagonal of the kernel matrix) | **`1e-10`** |
 /// | polynomial trend | off |
 /// | multi-scale | off |
+///
+/// # The diagonal term and its sign
+///
+/// The system solved is `[[sum_s K_s + s_k lambda I, P], [P^T, 0]] [c; d] = [y; 0]` with
+/// `s_k = `[`KernelType::smoothing_sign`]: `-1` for the linear, multiquadric and quintic
+/// kernels and `Polyharmonic(k)` with `k mod 4` in `{0, 1}` (kernels whose negative is
+/// conditionally positive definite, SciPy's `-r`, `-sqrt(r^2 + 1)`, `-r^5`), `+1` for all
+/// others (Gaussian, inverse multiquadric, thin plate spline, cubic, Matern, Wendland,
+/// Beckert-Wendland, adaptive Gaussian, `Polyharmonic(k)` with `k mod 4` in `{2, 3}`, and any
+/// [`KernelType::CustomFn`], which must therefore be the conditionally positive definite
+/// orientation).  With the sign, `lambda > 0` is a genuine smoothing for every kernel when the
+/// polynomial trend is at least as large as the order of conditional positive definiteness
+/// minus one (the affine trend: enough for linear, multiquadric, thin plate, cubic,
+/// `Polyharmonic(1..=3)`; **not** enough for quintic and `Polyharmonic(4)`, `Polyharmonic(5)`,
+/// which need degree 2).  Without a trend, or with a too small one, `lambda` is a ridge, not a
+/// smoothing spline: the conditionally positive definite kernel matrix has a few non-positive
+/// eigenvalues on the complement of the trend and the system is singular where `lambda`
+/// equals the magnitude of one of them (a numerically singular system is an error).  Equal
+/// to SciPy's `RBFInterpolator` with the mapped kernel, `degree = 1` (or `-1`),
+/// `smoothing = lambda` (`epsilon = 1/eps`, `smoothing = lambda/eps` for the multiquadric,
+/// `lambda * eps` for the inverse multiquadric).
+///
+/// **Behaviour change:** earlier releases added `+lambda I` for all kernels, which is
+/// anti-smoothing for linear, multiquadric, quintic and `Polyharmonic(1, 4, 5, ...)`.  The
+/// default `lambda = 1e-10` changes sign for these kernels accordingly (a relative effect of
+/// the order `1e-10`).
 ///
 /// The default `lambda = 1e-10` is a tiny ridge that is present unless you call
 /// [`with_lambda`](Self::with_lambda); `with_lambda(0.0)` removes it and the system is then
@@ -290,8 +360,10 @@ where
     }
 
     /// Set the regularization parameter `lambda >= 0`, added to the diagonal of the kernel
-    /// matrix.  The default is `1e-10` (see the builder documentation); `0.0` is honoured
-    /// exactly (no regularization at all).
+    /// matrix as `s lambda` with the sign `s = `[`KernelType::smoothing_sign`] of the kernel
+    /// (see the builder documentation: `-1` for linear, multiquadric, quintic and
+    /// `Polyharmonic(1, 4, 5, ...)`, `+1` otherwise).  The default is `1e-10`; `0.0` is
+    /// honoured exactly (no regularization at all).
     pub fn with_lambda(mut self, lambda: F) -> Self {
         if lambda < F::zero() {
             panic!("lambda must be non-negative");
@@ -337,6 +409,21 @@ where
     ///
     /// Mismatched dimensions, a [`KernelType::Custom`] kernel (an ID without a function),
     /// `GeneralizedCV` with `lambda = 0`, and numerically singular systems.
+    ///
+    /// # Conditioning
+    ///
+    /// A system whose estimated 1-norm condition number exceeds `1/ε` (`ε` the machine epsilon of
+    /// the scalar type, `rcond < ε`) is refused with
+    /// [`InterpolateError::NumericalInstability`](crate::error::InterpolateError): no digit of the
+    /// solution is determined in that precision.  Use a smaller shape parameter, an explicit
+    /// smoothing / nugget / regularization term, or remove nearly coincident points.  The
+    /// condition number ([`LuFactorization::factor_checked`](crate::numerical_stability_modules::dense::LuFactorization::factor_checked),
+    /// from the LU factors) is the 1-norm condition number itself for systems of at most 128
+    /// unknowns and a lower bound of it above (see
+    /// [`norm_estimate`](crate::numerical_stability_modules::norm_estimate), which states how
+    /// far below the lower bound has been seen to fall); no safety factor is applied, so a
+    /// system of more than 128 unknowns beyond `1/ε` can still be accepted; for an accepted fit the error of the surface at `x` is of the order
+    /// `Λ(x) κ ε max|y|` (`Λ(x) = ‖A⁻¹ k(x)‖₁`).
     pub fn build(
         self,
         points: &ArrayView2<F>,
@@ -558,6 +645,8 @@ where
                     }
                 }
             }
+            // the negation is deliberate: NaN must take the rejecting branch (a >= rewrite would accept it)
+            #[allow(clippy::neg_cmp_op_on_partial_ord)]
             if !(nearest > F::zero()) {
                 return Err(InterpolateError::invalid_input(format!(
                     "the adaptive Gaussian kernel needs distinct points: point {i} has a \
@@ -616,7 +705,7 @@ where
     /// with the weights `c_i` shared by all scales:
     ///
     /// ```text
-    /// [ sum_s K_s + lambda I   P ] [ c ]   [ y ]
+    /// [ sum_s K_s + s lambda I   P ] [ c ]   [ y ]
     /// [          P^T           0 ] [ d ] = [ 0 ]
     /// ```
     ///
@@ -639,8 +728,15 @@ where
             k = k + k_scale;
         }
         if lambda > F::zero() {
+            // signed: K + s lambda I, s = -1 for the kernels whose negative is conditionally
+            // positive definite (see `KernelType::smoothing_sign`)
+            let signed = if kernel.smoothing_sign() < 0.0 {
+                F::zero() - lambda
+            } else {
+                lambda
+            };
             for i in 0..n_points {
-                k[[i, i]] += lambda;
+                k[[i, i]] += signed;
             }
         }
         let p = Self::polynomial_matrix(points, use_polynomial);
@@ -786,7 +882,7 @@ where
         for &epsilon in candidates {
             match score(epsilon) {
                 Ok(value) if value.is_finite() => {
-                    if best.map_or(true, |(_, b)| value < b) {
+                    if best.is_none_or(|(_, b)| value < b) {
                         best = Some((epsilon, value));
                     }
                 }
@@ -911,6 +1007,8 @@ where
         lambda: F,
         use_polynomial: bool,
     ) -> InterpolateResult<F> {
+        // the negation is deliberate: NaN must take the rejecting branch (a >= rewrite would accept it)
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
         if !(lambda > F::zero()) {
             return Err(InterpolateError::invalid_input(
                 "KernelWidthStrategy::GeneralizedCV needs a positive regularization (call \
@@ -1324,6 +1422,17 @@ where
     /// hat matrix is `I` and the score is `0/0`, which is reported as an error.
     pub fn gcv_score(&self) -> InterpolateResult<F> {
         self.system()?.gcv_score(&self.values.view(), self.lambda)
+    }
+
+    /// Estimate of the 1-norm condition number `‖A‖₁ ‖A⁻¹‖₁` of the system `A` this
+    /// interpolator solved (kernel matrix with the signed diagonal term, polynomial block with
+    /// power-of-two scaled columns; for the multi-scale interpolator the sum over scales),
+    /// from the LU factors: the exact value up to 128 unknowns, a lower bound above
+    /// ([`norm_estimate`](crate::numerical_stability_modules::norm_estimate)).
+    /// The system is reassembled and factored for the call.  Crate-internal: the public
+    /// API of this type has no condition report.
+    pub(crate) fn condition_number(&self) -> InterpolateResult<F> {
+        self.system()?.condition_number_estimate()
     }
 
     /// Get the epsilon parameter

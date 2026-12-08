@@ -555,6 +555,120 @@ fn bspline_outside_base_interval_matches_scipy_extrapolation() {
     rep.print_and_assert("BSpline outside the base interval");
 }
 
+// ---------------------------------------------------------------------------
+// (e) degree 0: the integral is that of the piecewise constant function the spline evaluates
+// ---------------------------------------------------------------------------
+
+/// Degree-0 spline of `make_interp_spline(x, y, 0)` on 12 knots in [0, 5].  Values: SciPy's
+/// evaluation (the last value from `x[-1]` on, the first one to the left).  Integrals: the
+/// exact integral of that piecewise constant function (summed in the generator from SciPy's
+/// evaluation at the cell midpoints) in the modes `Extrapolate`, `Nan` (bounds clipped) and
+/// `Periodic`.  SciPy's own `BSpline(k=0).integrate` is *not* that integral (it is stored in
+/// the table as `scipy_integrate` for information only), so the crate deliberately differs
+/// from SciPy here; the reference is the generator's piecewise-constant integral.
+/// Tolerance: `1e-12 * (sum of |value| * width)`, the rounding of the sum.
+#[test]
+fn bspline_degree0_integral_is_the_integral_of_the_evaluated_function() {
+    let data: Value = serde_json::from_str(REFERENCE).unwrap_or_else(|e| panic!("bad JSON: {e}"));
+    let case = &data["degree0"];
+    let x = Array1::from_vec(floats(case, "x"));
+    let y = Array1::from_vec(floats(case, "y"));
+    let q = floats(case, "query");
+    let want_values = floats(case, "value");
+    let mut rep = Report::default();
+
+    // make_interp_bspline(k = 0) must be SciPy's spline: knots [x, x[-1]], coefficients y
+    let base = make_interp_bspline(&x.view(), &y.view(), 0, ExtrapolateMode::Extrapolate)
+        .unwrap_or_else(|e| panic!("make_interp_bspline(k=0): {e}"));
+    let t_want = floats(case, "t");
+    let c_want = floats(case, "c");
+    for (i, (g, w)) in base.knot_vector().iter().zip(&t_want).enumerate() {
+        rep.check("degree0 knots", "t", *g, *w, 0.0, format!("t[{i}]"));
+    }
+    for (i, (g, w)) in base.coefficients().iter().zip(&c_want).enumerate() {
+        rep.check("degree0 coefficients", "c", *g, *w, 0.0, format!("c[{i}]"));
+    }
+    let y_scale = max_abs(y.as_slice().unwrap_or(&[]));
+    for (i, &qi) in q.iter().enumerate() {
+        match base.evaluate(qi) {
+            Ok(v) => rep.check(
+                "degree0 evaluate",
+                "value",
+                v,
+                want_values[i],
+                TOL_VALUE * y_scale,
+                format!("x={qi:e}"),
+            ),
+            Err(e) => rep.fail(format!("degree0 evaluate x={qi:e}: {e}")),
+        }
+    }
+
+    let rows = section(case, "integrals", 10);
+    let (lo, hi) = (x[0], x[x.len() - 1]);
+    for row in rows {
+        let cells = row.as_array().unwrap_or_else(|| panic!("integral row"));
+        let a = num(&cells[0]);
+        let b = num(&cells[1]);
+        let want = [num(&cells[2]), num(&cells[3]), num(&cells[4])];
+        let width = (b - a).abs();
+        let tol = TOL_INTEGRAL * 1e-2 * (y_scale * width).max(1e-300);
+        for (mode_name, mode, w) in [
+            ("Extrapolate", ExtrapolateMode::Extrapolate, want[0]),
+            ("Nan", ExtrapolateMode::Nan, want[1]),
+            ("Periodic", ExtrapolateMode::Periodic, want[2]),
+        ] {
+            let spline = make_interp_bspline(&x.view(), &y.view(), 0, mode)
+                .unwrap_or_else(|e| panic!("make_interp_bspline(k=0, {mode_name}): {e}"));
+            match spline.integrate(a, b) {
+                Ok(v) => rep.check(
+                    &format!("degree0 integrate ({mode_name})"),
+                    "integral",
+                    v,
+                    w,
+                    tol,
+                    format!("[{a:e}, {b:e}]"),
+                ),
+                Err(e) => rep.fail(format!(
+                    "degree0 integrate ({mode_name}) [{a:e}, {b:e}]: {e}"
+                )),
+            }
+        }
+        // Error mode: an error exactly when the interval leaves the base interval
+        let err_mode = make_interp_bspline(&x.view(), &y.view(), 0, ExtrapolateMode::Error)
+            .unwrap_or_else(|e| panic!("make_interp_bspline(k=0, Error): {e}"));
+        let outside = a.min(b) < lo || a.max(b) > hi;
+        if err_mode.integrate(a, b).is_err() != outside {
+            rep.fail(format!(
+                "Error mode integrate [{a:e}, {b:e}]: outside={outside}"
+            ));
+        }
+    }
+
+    // integral and value agree: the integral over a short interval is value * length for
+    // every point, including the right of the base interval
+    let spline = make_interp_bspline(&x.view(), &y.view(), 0, ExtrapolateMode::Extrapolate)
+        .unwrap_or_else(|e| panic!("{e}"));
+    for &(a, b) in &[
+        (hi, hi + 0.6),
+        (hi + 1.0, hi + 1.5),
+        (lo - 0.9, lo - 0.2),
+        (hi - 0.001, hi),
+    ] {
+        let mid = 0.5 * (a + b);
+        let value = spline.evaluate(mid).unwrap_or_else(|e| panic!("{e}"));
+        let integral = spline.integrate(a, b).unwrap_or_else(|e| panic!("{e}"));
+        rep.check(
+            "degree0 integral vs value",
+            "integral / length",
+            integral / (b - a),
+            value,
+            1e-12 * y_scale,
+            format!("[{a:e}, {b:e}]"),
+        );
+    }
+    rep.print_and_assert("degree-0 B-spline integral");
+}
+
 #[test]
 #[should_panic(expected = "lacks the section")]
 fn missing_section_is_a_failure() {

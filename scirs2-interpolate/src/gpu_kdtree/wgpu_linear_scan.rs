@@ -2,8 +2,8 @@
 //!
 //! This module provides the entry point for a real wgpu / WGSL parallel
 //! linear-scan implementation.  In the current release the stub unconditionally
-//! returns an error so the auto-dispatch layer falls back to the CPU k-d tree
-//! path.  This matches the established pattern used in other GPU stubs across
+//! returns an error so the auto-dispatch layer answers on the CPU k-d tree
+//! path and reports the fallback.  This matches the established pattern used in other GPU stubs across
 //! the SciRS2 codebase.
 //!
 //! ## Future implementation
@@ -27,7 +27,8 @@ use crate::error::InterpolateError;
 /// # Current behavior
 ///
 /// Returns `Err` unconditionally — the GPU backend is not yet implemented.
-/// The caller (`knn_auto_dispatch`) silently falls back to the CPU path.
+/// The caller (`knn_auto_dispatch`) answers on the CPU path and reports the fallback
+/// (with this error's message) in its `KnnDispatchOutcome`.
 pub fn knn_wgpu(
     _tree: &GpuKdTree,
     _queries: &[Vec<f64>],

@@ -1,359 +1,265 @@
+//! Bivariate splines: `RectBivariateSpline` (grid data, interpolation and smoothing),
+//! `SmoothBivariateSpline` (scattered data, automatic knots), `LSQBivariateSpline` (scattered
+//! data, given knots), derivatives, partial-derivative splines, integrals and evaluation
+//! outside the bounding box.
+//!
+//! Every fallible call propagates its error; the fit status of the scattered-data
+//! splines is printed (SciPy reports the non-normal cases with a warning).
+
 use scirs2_core::ndarray::{array, Array1, Array2};
+use scirs2_interpolate::error::InterpolateResult;
 use scirs2_interpolate::{
-    BivariateInterpolator, RectBivariateSpline, SmoothBivariateSplineBuilder,
+    BivariateInterpolator, LSQBivariateSpline, RectBivariateSpline, SmoothBivariateSplineBuilder,
 };
 
-/// Create a 2D test function: f(x,y) = sin(πx) * cos(πy)
-#[allow(dead_code)]
+/// f(x, y) = sin(pi x) cos(pi y)
 fn test_function(x: f64, y: f64) -> f64 {
     let pi = std::f64::consts::PI;
-    f64::sin(pi * x) * f64::cos(pi * y)
+    (pi * x).sin() * (pi * y).cos()
 }
 
-/// Generate a 2D grid of data points
-#[allow(dead_code)]
 fn generate_grid_data(nx: usize, ny: usize) -> (Array1<f64>, Array1<f64>, Array2<f64>) {
     let x = Array1::linspace(0.0, 1.0, nx);
     let y = Array1::linspace(0.0, 1.0, ny);
-
-    let mut z = Array2::zeros((nx, ny));
-
-    for i in 0..nx {
-        for j in 0..ny {
-            z[[i, j]] = test_function(x[i], y[j]);
-        }
-    }
-
+    let z = Array2::from_shape_fn((nx, ny), |(i, j)| test_function(x[i], y[j]));
     (x, y, z)
 }
 
-/// Generate scattered data points
-#[allow(dead_code)]
-fn generate_scattered_data(_npoints: usize) -> (Array1<f64>, Array1<f64>, Array1<f64>) {
-    use scirs2_core::random::prelude::*;
-
-    // Create a seeded RNG for reproducibility
-    let mut rng = StdRng::seed_from_u64(42);
-
-    let mut x = Array1::zeros(_npoints);
-    let mut y = Array1::zeros(_npoints);
-    let mut z = Array1::zeros(_npoints);
-
-    for i in 0.._npoints {
-        x[i] = rng.random::<f64>();
-        y[i] = rng.random::<f64>();
-        z[i] = test_function(x[i], y[i]);
+/// The `index`-th element of the van der Corput sequence in base `base` (Halton points).
+fn halton(mut index: usize, base: usize) -> f64 {
+    let (mut f, mut r) = (1.0, 0.0);
+    while index > 0 {
+        f /= base as f64;
+        r += f * (index % base) as f64;
+        index /= base;
     }
+    r
+}
 
+/// Deterministic scattered points on the unit square with values of `test_function` plus a
+/// deterministic perturbation of amplitude `noise`.
+fn generate_scattered_data(m: usize, noise: f64) -> (Array1<f64>, Array1<f64>, Array1<f64>) {
+    let x = Array1::from_shape_fn(m, |i| halton(i + 1, 2));
+    let y = Array1::from_shape_fn(m, |i| halton(i + 1, 3));
+    let z = Array1::from_shape_fn(m, |i| {
+        test_function(x[i], y[i]) + noise * (12.9898 * (i + 1) as f64).sin()
+    });
     (x, y, z)
 }
 
-/// Compute mean squared error between predicted and actual values
-#[allow(dead_code)]
 fn compute_mse(predicted: &Array2<f64>, actual: &Array2<f64>) -> f64 {
-    let mut sum_sq_error = 0.0;
-    let n = predicted.len();
-
-    for i in 0..predicted.shape()[0] {
-        for j in 0..predicted.shape()[1] {
-            let error = predicted[[i, j]] - actual[[i, j]];
-            sum_sq_error += error * error;
-        }
-    }
-
-    sum_sq_error / (n as f64)
+    let n = predicted.len() as f64;
+    predicted
+        .iter()
+        .zip(actual.iter())
+        .map(|(p, a)| (p - a) * (p - a))
+        .sum::<f64>()
+        / n
 }
 
-#[allow(dead_code)]
-fn main() {
+fn truth_on_grid(xs: &Array1<f64>, ys: &Array1<f64>) -> Array2<f64> {
+    Array2::from_shape_fn((xs.len(), ys.len()), |(i, j)| test_function(xs[i], ys[j]))
+}
+
+fn main() -> InterpolateResult<()> {
     println!("Enhanced Bivariate Spline Interpolation Example");
     println!("=============================================\n");
-
-    // Example 1: Comparison of different spline degrees on a rectangular grid
-    rect_bivariate_example();
-
-    // Example 2: Smooth bivariate spline with different smoothing parameters
-    smooth_bivariate_example();
-
-    // Example 3: Bivariate spline derivatives and integration
-    bivariate_calculus_example();
+    rect_bivariate_example()?;
+    smooth_bivariate_example()?;
+    lsq_bivariate_example()?;
+    bivariate_calculus_example()?;
+    Ok(())
 }
 
-#[allow(dead_code)]
-fn rect_bivariate_example() {
-    println!("1. RectBivariateSpline with Different Degrees");
-    println!("-------------------------------------------");
-
-    // Generate a grid of data points
+fn rect_bivariate_example() -> InterpolateResult<()> {
+    println!("1. RectBivariateSpline with Different Degrees (s = 0: interpolation)");
+    println!("-------------------------------------------------------------------");
     let (x, y, z) = generate_grid_data(10, 10);
-
     println!("Grid data: {} x {} points", x.len(), y.len());
 
-    // Create bivariate splines with different degrees
-    let spline_linear = RectBivariateSpline::new(&x.view(), &y.view(), &z.view(), None, 1, 1, None)
-        .expect("Operation failed");
-
-    let spline_quadratic =
-        RectBivariateSpline::new(&x.view(), &y.view(), &z.view(), None, 2, 2, None)
-            .expect("Operation failed");
-
-    let spline_cubic = RectBivariateSpline::new(&x.view(), &y.view(), &z.view(), None, 3, 3, None)
-        .expect("Operation failed");
-
-    // Create a finer grid for testing
     let x_test = Array1::linspace(0.0, 1.0, 20);
     let y_test = Array1::linspace(0.0, 1.0, 20);
-
-    // Evaluate all splines on the test grid
-    let result_linear = spline_linear
-        .evaluate(&x_test.view(), &y_test.view(), true)
-        .expect("Operation failed");
-    let result_quadratic = spline_quadratic
-        .evaluate(&x_test.view(), &y_test.view(), true)
-        .expect("Operation failed");
-    let result_cubic = spline_cubic
-        .evaluate(&x_test.view(), &y_test.view(), true)
-        .expect("Operation failed");
-
-    // Create the ground truth for comparison
-    let mut z_true = Array2::zeros((x_test.len(), y_test.len()));
-    for i in 0..x_test.len() {
-        for j in 0..y_test.len() {
-            z_true[[i, j]] = test_function(x_test[i], y_test[j]);
-        }
+    let z_true = truth_on_grid(&x_test, &y_test);
+    println!(
+        "\nMean squared error on a 20 x 20 grid, and the value at (0.3, 0.2) (true {:.6}):",
+        test_function(0.3, 0.2)
+    );
+    for k in [1usize, 2, 3, 5] {
+        let spline = RectBivariateSpline::new(&x.view(), &y.view(), &z.view(), None, k, k, None)?;
+        let values = spline.evaluate(&x_test.view(), &y_test.view(), true)?;
+        let centre = spline.ev(&array![0.3].view(), &array![0.2].view(), 0, 0)?[0];
+        let (tx, ty) = spline.get_knots();
+        println!(
+            "  kx = ky = {k}: MSE {:.3e}, s(0.3, 0.2) = {centre:.6}, {} x {} knots, residual {:?}",
+            compute_mse(&values, &z_true),
+            tx.len(),
+            ty.len(),
+            spline.get_residual()
+        );
     }
 
-    // Calculate mean squared errors
-    let mse_linear = compute_mse(&result_linear, &z_true);
-    let mse_quadratic = compute_mse(&result_quadratic, &z_true);
-    let mse_cubic = compute_mse(&result_cubic, &z_true);
-
-    println!("\nMean Squared Errors:");
-    println!("  Linear (kx=ky=1):     {:.6e}", mse_linear);
-    println!("  Quadratic (kx=ky=2):  {:.6e}", mse_quadratic);
-    println!("  Cubic (kx=ky=3):      {:.6e}", mse_cubic);
-
-    // Compare at a specific point
-    let test_x = array![0.5];
-    let test_y = array![0.5];
-
-    let val_linear = spline_linear
-        .evaluate(&test_x.view(), &test_y.view(), false)
-        .expect("Operation failed")[[0, 0]];
-    let val_quadratic = spline_quadratic
-        .evaluate(&test_x.view(), &test_y.view(), false)
-        .expect("Operation failed")[[0, 0]];
-    let val_cubic = spline_cubic
-        .evaluate(&test_x.view(), &test_y.view(), false)
-        .expect("Operation failed")[[0, 0]];
-    let val_true = test_function(0.5, 0.5);
-
-    println!("\nValues at (0.5, 0.5):");
-    println!("  True value:           {:.6}", val_true);
-    println!(
-        "  Linear spline:        {:.6} (error: {:.6})",
-        val_linear,
-        (val_linear - val_true).abs()
-    );
-    println!(
-        "  Quadratic spline:     {:.6} (error: {:.6})",
-        val_quadratic,
-        (val_quadratic - val_true).abs()
-    );
-    println!(
-        "  Cubic spline:         {:.6} (error: {:.6})",
-        val_cubic,
-        (val_cubic - val_true).abs()
-    );
-
+    // Smoothing on the grid: knots are added until the residual reaches s
+    println!("\nSmoothing on the grid (kx = ky = 3):");
+    for s in [1e-2, 1e-4, 1e-6] {
+        let spline =
+            RectBivariateSpline::new(&x.view(), &y.view(), &z.view(), None, 3, 3, Some(s))?;
+        let (tx, ty) = spline.get_knots();
+        println!(
+            "  s = {s:.0e}: residual {:.4e}, {} x {} knots",
+            spline.get_residual().unwrap_or(f64::NAN),
+            tx.len(),
+            ty.len()
+        );
+    }
     println!();
+    Ok(())
 }
 
-#[allow(dead_code)]
-fn smooth_bivariate_example() {
+fn smooth_bivariate_example() -> InterpolateResult<()> {
     println!("2. SmoothBivariateSpline with Different Smoothing Parameters");
     println!("-------------------------------------------------------");
+    let m = 200;
+    let noise = 0.02;
+    let (x, y, z) = generate_scattered_data(m, noise);
+    println!("{m} scattered points (Halton) with a perturbation of amplitude {noise}");
+    // the expected sum of squared perturbations is about m * noise^2 / 2
+    println!("m * noise^2 / 2 = {:.3}", m as f64 * noise * noise / 2.0);
 
-    // Generate scattered data points with some noise
-    let (x, y, mut z) = generate_scattered_data(200);
-
-    // Add some noise to the z values
-    use scirs2_core::random::prelude::*;
-    let mut rng = StdRng::seed_from_u64(99);
-
-    for i in 0..z.len() {
-        z[i] += 0.1 * (2.0 * rng.random::<f64>() - 1.0);
-    }
-
-    println!("Generated {} scattered data points with noise", x.len());
-
-    // Create splines with different smoothing parameters
-    let spline_exact = SmoothBivariateSplineBuilder::new(&x.view(), &y.view(), &z.view())
-        .with_degrees(3, 3)
-        .with_smoothing(0.0)
-        .build()
-        .expect("Operation failed");
-
-    let spline_light = SmoothBivariateSplineBuilder::new(&x.view(), &y.view(), &z.view())
-        .with_degrees(3, 3)
-        .with_smoothing(0.1)
-        .build()
-        .expect("Operation failed");
-
-    let spline_medium = SmoothBivariateSplineBuilder::new(&x.view(), &y.view(), &z.view())
-        .with_degrees(3, 3)
-        .with_smoothing(1.0)
-        .build()
-        .expect("Operation failed");
-
-    let spline_heavy = SmoothBivariateSplineBuilder::new(&x.view(), &y.view(), &z.view())
-        .with_degrees(3, 3)
-        .with_smoothing(10.0)
-        .build()
-        .expect("Operation failed");
-
-    // Create a grid for evaluation
+    let (xv, yv, zv) = (x.view(), y.view(), z.view());
     let x_test = Array1::linspace(0.0, 1.0, 20);
     let y_test = Array1::linspace(0.0, 1.0, 20);
-
-    // Evaluate all splines on the test grid
-    let result_exact = spline_exact
-        .evaluate(&x_test.view(), &y_test.view(), true)
-        .expect("Operation failed");
-    let result_light = spline_light
-        .evaluate(&x_test.view(), &y_test.view(), true)
-        .expect("Operation failed");
-    let result_medium = spline_medium
-        .evaluate(&x_test.view(), &y_test.view(), true)
-        .expect("Operation failed");
-    let result_heavy = spline_heavy
-        .evaluate(&x_test.view(), &y_test.view(), true)
-        .expect("Operation failed");
-
-    // Create the ground truth for comparison
-    let mut z_true = Array2::zeros((x_test.len(), y_test.len()));
-    for i in 0..x_test.len() {
-        for j in 0..y_test.len() {
-            z_true[[i, j]] = test_function(x_test[i], y_test[j]);
+    let z_true = truth_on_grid(&x_test, &y_test);
+    let mut best: Option<(f64, f64)> = None;
+    for s in [0.0, 0.01, 0.04, 0.2, 1.0] {
+        let spline = SmoothBivariateSplineBuilder::new(&xv, &yv, &zv)
+            .with_degrees(3, 3)
+            .with_smoothing(s)
+            .build()?;
+        let values = spline.evaluate(&x_test.view(), &y_test.view(), true)?;
+        let mse = compute_mse(&values, &z_true);
+        let (tx, ty) = spline.get_knots();
+        println!(
+            "  s = {s:5}: residual {:.4e}, {} x {} knots, status {:?}{}, MSE against the true function {mse:.3e}",
+            spline.get_residual().unwrap_or(f64::NAN),
+            tx.len(),
+            ty.len(),
+            spline.status(),
+            if spline.status().is_warning() { " (SciPy warns)" } else { "" },
+        );
+        if best.is_none_or(|(_, b)| mse < b) {
+            best = Some((s, mse));
         }
     }
-
-    // Calculate mean squared errors
-    let mse_exact = compute_mse(&result_exact, &z_true);
-    let mse_light = compute_mse(&result_light, &z_true);
-    let mse_medium = compute_mse(&result_medium, &z_true);
-    let mse_heavy = compute_mse(&result_heavy, &z_true);
-
-    println!("\nMean Squared Errors Against True Function:");
-    println!("  Exact (s=0.0):      {:.6e}", mse_exact);
-    println!("  Light (s=0.1):      {:.6e}", mse_light);
-    println!("  Medium (s=1.0):     {:.6e}", mse_medium);
-    println!("  Heavy (s=10.0):     {:.6e}", mse_heavy);
-
-    // Find the best smoothing parameter
-    let best_mse = mse_exact.min(mse_light.min(mse_medium.min(mse_heavy)));
-
-    println!("\nBest smoothing parameter:");
-    if best_mse == mse_exact {
-        println!("  Exact interpolation (s=0.0) gives the best result");
-    } else if best_mse == mse_light {
-        println!("  Light smoothing (s=0.1) gives the best result");
-    } else if best_mse == mse_medium {
-        println!("  Medium smoothing (s=1.0) gives the best result");
-    } else {
-        println!("  Heavy smoothing (s=10.0) gives the best result");
+    if let Some((s, mse)) = best {
+        println!("Smallest error against the true function: s = {s} (MSE {mse:.3e})");
     }
-
     println!();
+    Ok(())
 }
 
-#[allow(dead_code)]
-fn bivariate_calculus_example() {
-    println!("3. Bivariate Spline Derivatives and Integration");
-    println!("--------------------------------------------");
-
-    // Generate a grid of data points
-    let (x, y, z) = generate_grid_data(15, 15);
-
-    // Create a cubic spline
-    let spline = RectBivariateSpline::new(&x.view(), &y.view(), &z.view(), None, 3, 3, None)
-        .expect("Operation failed");
-
-    // Test derivatives at a specific point
-    let test_x = array![0.5];
-    let test_y = array![0.5];
-
-    // Compute partial derivatives at (0.5, 0.5)
-    let val = spline
-        .evaluate(&test_x.view(), &test_y.view(), false)
-        .expect("Operation failed")[[0, 0]];
-    let dx = spline
-        .evaluate_derivative(&test_x.view(), &test_y.view(), 1, 0, false)
-        .expect("Operation failed")[[0, 0]];
-    let dy = spline
-        .evaluate_derivative(&test_x.view(), &test_y.view(), 0, 1, false)
-        .expect("Operation failed")[[0, 0]];
-    let dxy = spline
-        .evaluate_derivative(&test_x.view(), &test_y.view(), 1, 1, false)
-        .expect("Operation failed")[[0, 0]];
-
-    // Compute the exact derivatives for the test function
-    let pi = std::f64::consts::PI;
-    let true_val = test_function(0.5, 0.5);
-    let true_dx = pi * f64::cos(pi * 0.5) * f64::cos(pi * 0.5);
-    let true_dy = -pi * f64::sin(pi * 0.5) * f64::sin(pi * 0.5);
-    let true_dxy = -pi * pi * f64::cos(pi * 0.5) * f64::sin(pi * 0.5);
-
-    println!("\nValues and derivatives at (0.5, 0.5):");
-    println!("  f(0.5, 0.5):        {:.6} (true: {:.6})", val, true_val);
-    println!("  df/dx:              {:.6} (true: {:.6})", dx, true_dx);
-    println!("  df/dy:              {:.6} (true: {:.6})", dy, true_dy);
-    println!("  d²f/dxdy:           {:.6} (true: {:.6})", dxy, true_dxy);
-
-    // Calculate integral over different regions
-    // Test the integral over [0,1] x [0,1]
-    let integral_full = spline
-        .integral(0.0, 1.0, 0.0, 1.0)
-        .expect("Operation failed");
-
-    // True integral of sin(πx) * cos(πy) over [0,1] x [0,1] is 0
-    let true_integral_full = 0.0;
-
-    // Test integrals over smaller regions
-    let integral_q1 = spline
-        .integral(0.0, 0.5, 0.0, 0.5)
-        .expect("Operation failed");
-    let integral_q2 = spline
-        .integral(0.5, 1.0, 0.0, 0.5)
-        .expect("Operation failed");
-    let integral_q3 = spline
-        .integral(0.0, 0.5, 0.5, 1.0)
-        .expect("Operation failed");
-    let integral_q4 = spline
-        .integral(0.5, 1.0, 0.5, 1.0)
-        .expect("Operation failed");
-
-    println!("\nDefinite integrals:");
+fn lsq_bivariate_example() -> InterpolateResult<()> {
+    println!("3. LSQBivariateSpline with Given Interior Knots");
+    println!("-----------------------------------------------");
+    let (x, y, z) = generate_scattered_data(200, 0.02);
+    let tx = array![0.25, 0.5, 0.75];
+    let ty = array![0.33, 0.66];
+    let spline = LSQBivariateSpline::new(
+        &x.view(),
+        &y.view(),
+        &z.view(),
+        &tx.view(),
+        &ty.view(),
+        None,
+        Some([0.0, 1.0, 0.0, 1.0]),
+        3,
+        3,
+        None,
+    )?;
+    let x_test = Array1::linspace(0.0, 1.0, 20);
+    let y_test = Array1::linspace(0.0, 1.0, 20);
+    let values = spline.evaluate(&x_test.view(), &y_test.view(), true)?;
     println!(
-        "  ∫∫f(x,y) dxdy over [0,1]×[0,1]: {:.6} (true: {:.6})",
-        integral_full, true_integral_full
+        "  residual {:.4e}, status {:?}, MSE against the true function {:.3e}",
+        spline.get_residual().unwrap_or(f64::NAN),
+        spline.status(),
+        compute_mse(&values, &truth_on_grid(&x_test, &y_test))
     );
-    println!("  Quarter regions:");
-    println!("    [0.0, 0.5]×[0.0, 0.5]: {:.6}", integral_q1);
-    println!("    [0.5, 1.0]×[0.0, 0.5]: {:.6}", integral_q2);
-    println!("    [0.0, 0.5]×[0.5, 1.0]: {:.6}", integral_q3);
-    println!("    [0.5, 1.0]×[0.5, 1.0]: {:.6}", integral_q4);
-
-    // Verify that the sum of quadrants equals the full integral
-    let sum_quadrants = integral_q1 + integral_q2 + integral_q3 + integral_q4;
-    println!(
-        "  Sum of quadrants: {:.6} (should equal full integral)",
-        sum_quadrants
-    );
-    println!(
-        "  Difference: {:.6e}",
-        (sum_quadrants - integral_full).abs()
-    );
-
     println!();
+    Ok(())
+}
+
+fn bivariate_calculus_example() -> InterpolateResult<()> {
+    println!("4. Bivariate Spline Derivatives and Integration");
+    println!("--------------------------------------------");
+    let (x, y, z) = generate_grid_data(15, 15);
+    let spline = RectBivariateSpline::new(&x.view(), &y.view(), &z.view(), None, 3, 3, None)?;
+
+    let (px, py) = (0.3, 0.2);
+    let test_x = array![px];
+    let test_y = array![py];
+    let val = spline.ev(&test_x.view(), &test_y.view(), 0, 0)?[0];
+    let dx = spline.ev(&test_x.view(), &test_y.view(), 1, 0)?[0];
+    let dy = spline.ev(&test_x.view(), &test_y.view(), 0, 1)?[0];
+    let dxy = spline.ev(&test_x.view(), &test_y.view(), 1, 1)?[0];
+
+    let pi = std::f64::consts::PI;
+    println!("\nValues and derivatives at ({px}, {py}):");
+    println!(
+        "  f:                  {val:.6} (true: {:.6})",
+        test_function(px, py)
+    );
+    println!(
+        "  df/dx:              {dx:.6} (true: {:.6})",
+        pi * (pi * px).cos() * (pi * py).cos()
+    );
+    println!(
+        "  df/dy:              {dy:.6} (true: {:.6})",
+        -pi * (pi * px).sin() * (pi * py).sin()
+    );
+    println!(
+        "  d2f/dxdy:           {dxy:.6} (true: {:.6})",
+        -pi * pi * (pi * px).cos() * (pi * py).sin()
+    );
+
+    // the partial-derivative spline gives the same value
+    let d11 = spline.partial_derivative(1, 1)?;
+    println!(
+        "  partial_derivative(1, 1) at the same point: {:.6} (degrees {:?})",
+        d11.ev(&test_x.view(), &test_y.view(), 0, 0)?[0],
+        d11.degrees()
+    );
+
+    let integral_full = spline.integral(0.0, 1.0, 0.0, 1.0)?;
+    let quadrants = [
+        spline.integral(0.0, 0.5, 0.0, 0.5)?,
+        spline.integral(0.5, 1.0, 0.0, 0.5)?,
+        spline.integral(0.0, 0.5, 0.5, 1.0)?,
+        spline.integral(0.5, 1.0, 0.5, 1.0)?,
+    ];
+    // the true integral over [0, 1/2] x [0, 1/2] is (1/pi) * (1/pi) = 1/pi^2
+    println!("\nDefinite integrals:");
+    println!("  over [0,1] x [0,1]:     {integral_full:.6e} (true: 0)");
+    println!(
+        "  over [0,0.5] x [0,0.5]: {:.6} (true: {:.6})",
+        quadrants[0],
+        1.0 / (pi * pi)
+    );
+    let sum: f64 = quadrants.iter().sum();
+    println!(
+        "  sum of the quadrants - full integral: {:.3e}",
+        sum - integral_full
+    );
+    println!(
+        "  over [-1, 2] x [0, 1] (clipped to the box): {:.6e}",
+        spline.integral(-1.0, 2.0, 0.0, 1.0)?
+    );
+
+    // outside the bounding box the spline takes the value at the nearest boundary point
+    let outside = spline.ev(&array![0.3, 0.3].view(), &array![1.7, 1.0].view(), 0, 0)?;
+    println!(
+        "\nOutside the box: s(0.3, 1.7) = {:.6} = s(0.3, 1.0) = {:.6}",
+        outside[0], outside[1]
+    );
+    println!();
+    Ok(())
 }

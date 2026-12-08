@@ -116,6 +116,16 @@ pub enum InterpolateError {
     /// Numerical instability detected
     #[error("Numerical instability: {message}")]
     NumericalInstability { message: String },
+
+    /// The mathematically defined result exceeds the range of the floating-point type.
+    ///
+    /// Returned instead of an infinity or a NaN when the quantity asked for is well defined but
+    /// too large to represent — an interpolating polynomial of high degree through clustered
+    /// nodes evaluated far from them, an antiderivative over a huge span.  The input is valid
+    /// and nothing failed; the answer does not fit.  A caller can therefore tell this outcome
+    /// from a failure of the computation.
+    #[error("Overflow: {message}")]
+    Overflow { message: String },
 }
 
 impl From<scirs2_core::ndarray::ShapeError> for InterpolateError {
@@ -137,6 +147,14 @@ impl InterpolateError {
     /// Create an InvalidInput error with a descriptive message
     pub fn invalid_input(message: impl Into<String>) -> Self {
         Self::InvalidInput {
+            message: message.into(),
+        }
+    }
+
+    /// Create an [`Overflow`](Self::Overflow) error: the result is defined but exceeds the
+    /// range of the floating-point type.
+    pub fn overflow(message: impl Into<String>) -> Self {
+        Self::Overflow {
             message: message.into(),
         }
     }

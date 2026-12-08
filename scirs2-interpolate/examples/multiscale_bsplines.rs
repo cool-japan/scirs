@@ -44,9 +44,16 @@ fn main() {
     let noise = Array1::from_vec((0..101).map(|i| f64::sin(i as f64 * 0.3) * 0.05).collect());
     let y = x.mapv(f64::sin) + &noise;
 
-    // Create a regular B-spline with fixed number of knots
-    // Create knots for the B-spline
-    let t = Array1::linspace(0.0, 2.0 * std::f64::consts::PI, 8);
+    // Create a regular B-spline with a fixed number of knots: a cubic least-squares spline needs
+    // a clamped knot vector (four copies of each end point, so that the base interval of the
+    // spline is the whole data interval) with 4 equally spaced interior knots, i.e. 8 coefficients
+    // (the end points are taken from the data: `linspace` may end one ulp away from 2 pi, and
+    // data outside the base interval of a least-squares spline are rejected)
+    let (start, end) = (x[0], x[x.len() - 1]);
+    let mut t_vec = vec![start; 4];
+    t_vec.extend((1..=4).map(|i| start + (end - start) * i as f64 / 5.0));
+    t_vec.extend(std::iter::repeat_n(end, 4));
+    let t = Array1::from_vec(t_vec);
 
     let regular_spline = make_lsq_bspline(
         &x.view(),
@@ -126,7 +133,7 @@ fn main() {
         / y_adaptive.len() as f64;
 
     println!("\nMean Square Error (versus exact sine):");
-    println!("  Regular B-spline (8 knots):     {:.8}", mse_regular);
+    println!("  Regular B-spline (8 coefficients): {:.8}", mse_regular);
     println!("  Adaptive B-spline (final level): {:.8}", mse_adaptive);
 
     // Example 2: Function with sharp features
@@ -302,8 +309,27 @@ fn main() {
     println!("  Curvature criterion:     {:.8}", mse_curv);
     println!("  Combined criterion:      {:.8}", mse_comb);
 
-    println!("\nObservation: The curvature-based criterion performs better at capturing the");
-    println!("shape of the transition, while error-based adds knots where errors are largest.");
+    let (best_name, _) = [
+        ("AbsoluteError", mse_abs),
+        ("Curvature", mse_curv),
+        ("Combined", mse_comb),
+    ]
+    .into_iter()
+    .fold(("none", f64::INFINITY), |best, cand| {
+        if cand.1 < best.1 {
+            cand
+        } else {
+            best
+        }
+    });
+    println!(
+        "\nObservation: with these thresholds the {} criterion gives the smallest error in the",
+        best_name
+    );
+    println!(
+        "transition region; the error-based criteria add knots where the residual is largest,"
+    );
+    println!("the curvature criterion where |s''| exceeds its threshold.");
 
     // Example 3: Switching between levels
     println!("\nExample 3: Switching Between Refinement Levels");

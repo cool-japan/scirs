@@ -553,9 +553,8 @@ where
             .map(|&v| v.to_f64().unwrap_or(0.0))
             .collect();
 
-        // Gaussian elimination with partial pivoting
+        // pivoted LU under the condition rule of the RBF family
         gaussian_solve(&phi, &y, n)
-            .map_err(|e| InterpolateError::ComputationError(format!("coefficient solve: {e}")))
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -677,50 +676,29 @@ fn cpu_kernel(r: f64, kernel: GpuRBFKernel, epsilon: f64) -> f64 {
     }
 }
 
-/// Gaussian elimination with partial pivoting for a dense `n×n` system `A w = b`.
-///
-/// Returns `Err` if the matrix is (near-)singular.
-fn gaussian_solve(a: &[f64], b: &[f64], n: usize) -> Result<Vec<f64>, String> {
-    // Augmented matrix
-    let mut mat: Vec<Vec<f64>> = (0..n)
-        .map(|i| {
-            let mut row: Vec<f64> = a[i * n..(i + 1) * n].to_vec();
-            row.push(b[i]);
-            row
-        })
-        .collect();
-
-    for col in 0..n {
-        // Partial pivot
-        let pivot_row = (col..n)
-            .max_by(|&r1, &r2| mat[r1][col].abs().total_cmp(&mat[r2][col].abs()))
-            .ok_or("empty range")?;
-        mat.swap(col, pivot_row);
-
-        let pivot = mat[col][col];
-        if pivot.abs() < 1e-14 {
-            return Err(format!("near-singular matrix at column {col}"));
-        }
-
-        for row in (col + 1)..n {
-            let factor = mat[row][col] / pivot;
-            for j in col..=n {
-                let val = mat[col][j] * factor;
-                mat[row][j] -= val;
-            }
-        }
+/// Dense solve of the `n×n` RBF system `A w = b` with the condition rule of the RBF family
+/// ([`crate::numerical_stability_modules::dense::LuFactorization::factor_checked`]): pivoted LU
+/// with iterative refinement; a pivot at rounding level or an estimated 1-norm condition number
+/// above `1/eps` is an [`InterpolateError::NumericalInstability`].
+fn gaussian_solve(a: &[f64], b: &[f64], n: usize) -> InterpolateResult<Vec<f64>> {
+    use crate::numerical_stability_modules::dense::LuFactorization;
+    use scirs2_core::ndarray::{Array1, Array2};
+    if a.len() != n * n || b.len() != n {
+        return Err(InterpolateError::ShapeMismatch {
+            expected: format!("{n}x{n} matrix and {n} right-hand side entries"),
+            actual: format!(
+                "{} matrix entries and {} right-hand side entries",
+                a.len(),
+                b.len()
+            ),
+            object: "GPU RBF coefficient system".to_string(),
+        });
     }
-
-    // Back substitution
-    let mut x = vec![0.0f64; n];
-    for i in (0..n).rev() {
-        let mut sum = mat[i][n];
-        for j in (i + 1)..n {
-            sum -= mat[i][j] * x[j];
-        }
-        x[i] = sum / mat[i][i];
-    }
-    Ok(x)
+    let matrix = Array2::from_shape_vec((n, n), a.to_vec())
+        .map_err(|e| InterpolateError::ComputationError(format!("coefficient solve: {e}")))?;
+    let rhs = Array1::from_vec(b.to_vec());
+    let (lu, _condition) = LuFactorization::factor_checked(&matrix.view())?;
+    Ok(lu.solve_refined(&matrix.view(), &rhs.view(), 3)?.to_vec())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -894,11 +872,9 @@ impl GpuMemoryManager {
         let safety_factor = 0.8;
         let usable = (available as f64 * safety_factor) as u64;
 
-        if item_size_bytes > 0 {
-            (usable / item_size_bytes) as usize
-        } else {
-            1024
-        }
+        usable
+            .checked_div(item_size_bytes)
+            .map_or(1024, |batch| batch as usize)
     }
 
     /// Get memory usage statistics
