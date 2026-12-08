@@ -73,7 +73,7 @@
 //! let (headers, data) = read_csv("data.csv", Some(config)).unwrap();
 //! ```
 //!
-//! ## 🔒 Version: 0.6.6 (Unreleased)
+//! ## 🔒 Version: 0.6.6
 //!
 //! ## Modules
 //!

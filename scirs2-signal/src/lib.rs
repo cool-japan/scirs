@@ -49,7 +49,7 @@
 //! let filtered = convolve(&signal, &kernel, "same").expect("operation should succeed");
 //! ```
 //!
-//! ## 🔒 Version: 0.6.6 (Unreleased)
+//! ## 🔒 Version: 0.6.6
 
 // Core error handling - ESSENTIAL
 pub mod error;

@@ -9,6 +9,7 @@ license.workspace = true
 repository.workspace = true
 keywords = ["vision", "image-processing", "scientific", "ai", "machine-learning"]
 categories = ["science", "mathematics", "algorithms"]
+exclude = ["orb_matches.png"]
 
 [lints]
 workspace = true

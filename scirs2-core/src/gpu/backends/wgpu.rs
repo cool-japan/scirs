@@ -194,6 +194,7 @@ impl WebGPUContext {
                 power_preference: PowerPreference::HighPerformance,
                 compatible_surface: None,
                 force_fallback_adapter: false,
+                apply_limit_buckets: false,
             }))
             .map_err(|e| GpuError::Other(format!("Failed to find WebGPU adapter: {e}")))?;
 
@@ -251,6 +252,7 @@ impl WebGPUContext {
                         power_preference: PowerPreference::default(),
                         compatible_surface: None,
                         force_fallback_adapter: false,
+                        apply_limit_buckets: false,
                     })
                     .await
                     .is_ok()
@@ -688,7 +690,9 @@ impl WebGPUContext {
             .map_err(|_| GpuError::Other("Channel closed during map_async".into()))?
             .map_err(|e| GpuError::Other(format!("map_async failed: {e:?}")))?;
 
-        let mapped = slice.get_mapped_range();
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| GpuError::Other(format!("get_mapped_range failed: {e:?}")))?;
         let result: Vec<f32> = mapped
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -1205,11 +1209,17 @@ impl GpuBufferImpl for WebGPUBuffer {
                 // Drive map callback to completion
                 let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
                 if let Ok(Ok(())) = rx.recv() {
-                    let mapped = slice.get_mapped_range();
-                    let dst = std::slice::from_raw_parts_mut(data, size);
-                    dst.copy_from_slice(&mapped);
-                    drop(mapped);
-                    staging.unmap();
+                    match slice.get_mapped_range() {
+                        Ok(mapped) => {
+                            let dst = std::slice::from_raw_parts_mut(data, size);
+                            dst.copy_from_slice(&mapped);
+                            drop(mapped);
+                            staging.unmap();
+                        }
+                        Err(e) => {
+                            eprintln!("Warning: get_mapped_range failed for readback: {e:?}");
+                        }
+                    }
                 } else {
                     eprintln!("Warning: map_async failed for readback");
                 }

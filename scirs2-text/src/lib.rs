@@ -50,7 +50,7 @@
 //! let matrix = vectorizer.fit_transform(&docs).unwrap();
 //! ```
 //!
-//! ## 🔒 Version: 0.6.6 (Unreleased)
+//! ## 🔒 Version: 0.6.6
 //!
 //! ## Quick Start
 //!

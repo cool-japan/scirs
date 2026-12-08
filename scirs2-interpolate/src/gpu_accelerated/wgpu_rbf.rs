@@ -222,6 +222,7 @@ fn probe_gpu() -> bool {
                 power_preference: PowerPreference::default(),
                 compatible_surface: None,
                 force_fallback_adapter: false,
+                apply_limit_buckets: false,
             })
             .await
             .is_ok()
@@ -266,6 +267,7 @@ fn acquire_device() -> Result<(wgpu::Device, wgpu::Queue), RbfGpuError> {
         power_preference: PowerPreference::HighPerformance,
         compatible_surface: None,
         force_fallback_adapter: false,
+        apply_limit_buckets: false,
     }))
     .map_err(|_| RbfGpuError::NoAdapter)?;
 
@@ -513,7 +515,9 @@ fn readback_buffer(
         .map_err(|_| RbfGpuError::Buffer("channel closed during map_async".into()))?
         .map_err(|e| RbfGpuError::Buffer(format!("map_async failed: {e:?}")))?;
 
-    let mapped = slice.get_mapped_range();
+    let mapped = slice
+        .get_mapped_range()
+        .map_err(|e| RbfGpuError::Buffer(format!("get_mapped_range failed: {e:?}")))?;
     let bytes = mapped.to_vec();
     drop(mapped);
     staging.unmap();

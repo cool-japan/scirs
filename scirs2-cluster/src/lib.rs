@@ -53,7 +53,7 @@
 //! let (centroids, labels) = kmeans(data.view(), 2, None, None, None, None).expect("operation should succeed");
 //! ```
 //!
-//! ## 🔒 Version: 0.6.6 (Unreleased)
+//! ## 🔒 Version: 0.6.6
 //!
 //! ## Features
 //!

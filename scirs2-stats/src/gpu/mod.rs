@@ -358,6 +358,7 @@ fn dispatch_with_params_f32(
         power_preference: PowerPreference::HighPerformance,
         compatible_surface: None,
         force_fallback_adapter: false,
+        apply_limit_buckets: false,
     }))
     .map_err(|_| GpuStatsError::GpuNotAvailable)?;
 
@@ -513,7 +514,9 @@ fn dispatch_with_params_f32(
         .map_err(|_| GpuStatsError::RuntimeError("channel closed in map_async".into()))?
         .map_err(|e| GpuStatsError::RuntimeError(format!("map_async failed: {e:?}")))?;
 
-    let mapped = slice.get_mapped_range();
+    let mapped = slice
+        .get_mapped_range()
+        .map_err(|e| GpuStatsError::RuntimeError(format!("get_mapped_range failed: {e:?}")))?;
     let result: Vec<f32> = mapped
         .chunks_exact(4)
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))

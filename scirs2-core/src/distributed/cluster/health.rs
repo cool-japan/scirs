@@ -420,7 +420,7 @@ impl HealthMonitor {
 
     #[cfg(all(not(target_os = "linux"), feature = "sysinfo"))]
     fn read_local_load_average() -> Option<f64> {
-        Some(sysinfo::System::load_average().one)
+        sysinfo::System::load_average().ok().map(|load| load.one)
     }
 
     #[cfg(all(not(target_os = "linux"), not(feature = "sysinfo")))]
@@ -446,7 +446,7 @@ impl HealthMonitor {
 
     #[cfg(all(not(target_os = "linux"), feature = "sysinfo"))]
     fn read_local_memory_kb() -> Option<(u64, u64)> {
-        let mut system = sysinfo::System::new();
+        let mut system = sysinfo::System::new().ok()?;
         system.refresh_memory();
         let total = system.total_memory() / 1024;
         let available = system.available_memory() / 1024;
@@ -463,10 +463,10 @@ impl HealthMonitor {
     /// longest path prefix, i.e. the most specific mount for `path`).
     #[cfg(feature = "sysinfo")]
     fn read_local_disk_free_percent(path: &std::path::Path) -> Option<f64> {
-        let disks = sysinfo::Disks::new_with_refreshed_list();
+        let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
         let mut best: Option<(&std::path::Path, u64, u64)> = None;
 
-        for disk in disks.list() {
+        for disk in disks.iter() {
             let mount = disk.mount_point();
             if path.starts_with(mount) {
                 let is_better_match = best.is_none_or(|(current, _, _)| {

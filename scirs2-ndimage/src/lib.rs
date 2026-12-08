@@ -101,7 +101,7 @@
 //! let filtered = filters::gaussian_filter(&image, 2.0, None, None).unwrap();
 //! ```
 //!
-//! ## 🔒 Version: 0.6.6 (Unreleased)
+//! ## 🔒 Version: 0.6.6
 
 // Public modules
 pub mod adaptive_image_optimizer;

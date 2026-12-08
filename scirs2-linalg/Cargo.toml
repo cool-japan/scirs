@@ -9,6 +9,7 @@ license.workspace = true
 repository.workspace = true
 keywords = ["linear-algebra", "matrix", "scientific", "scipy", "numerical"]
 categories = ["science", "mathematics", "algorithms"]
+exclude = ["src/quantization/mod_original.rs"]
 
 [lints]
 workspace = true

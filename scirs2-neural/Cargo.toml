@@ -10,6 +10,7 @@ repository.workspace = true
 documentation = "https://docs.rs/scirs2-neural"
 keywords = ["neural-network", "deep-learning", "scientific", "ai", "machine-learning"]
 categories = ["science", "mathematics", "algorithms"]
+exclude = ["src/layers/test_neural_network_demo"]
 
 [lints]
 workspace = true

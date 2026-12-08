@@ -486,6 +486,7 @@ fn dispatch_unary_f32(shader_src: &str, xs_f32: &[f32]) -> Result<Vec<f32>, Wgsl
         power_preference: PowerPreference::HighPerformance,
         compatible_surface: None,
         force_fallback_adapter: false,
+        apply_limit_buckets: false,
     }))
     .map_err(|_| WgslDispatchError::GpuNotAvailable)?;
 
@@ -621,7 +622,9 @@ fn dispatch_unary_f32(shader_src: &str, xs_f32: &[f32]) -> Result<Vec<f32>, Wgsl
         .map_err(|_| WgslDispatchError::RuntimeError("channel closed in map_async".into()))?
         .map_err(|e| WgslDispatchError::RuntimeError(format!("map_async failed: {e:?}")))?;
 
-    let mapped = slice.get_mapped_range();
+    let mapped = slice
+        .get_mapped_range()
+        .map_err(|e| WgslDispatchError::RuntimeError(format!("get_mapped_range failed: {e:?}")))?;
     let result: Vec<f32> = mapped
         .chunks_exact(4)
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))

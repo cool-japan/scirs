@@ -1043,21 +1043,25 @@ impl SystemMonitor {
     /// Real average CPU utilization (0.0-1.0) across all logical cores, via
     /// `sysinfo` (portable across Linux/macOS/Windows).
     fn read_cpu_load(&self) -> Result<f64> {
-        let mut system = sysinfo::System::new_all();
+        let mut system = sysinfo::System::new_all().map_err(|e| {
+            TransformError::ComputationError(format!("failed to initialize sysinfo: {e}"))
+        })?;
         system.refresh_cpu_all();
         let cpus = system.cpus();
         if cpus.is_empty() {
             return Ok(0.0);
         }
-        let total: f64 = cpus.iter().map(|cpu| cpu.cpu_usage() as f64 / 100.0).sum();
+        let total: f64 = cpus.iter().map(|cpu| cpu.usage() as f64 / 100.0).sum();
         Ok((total / cpus.len() as f64).clamp(0.0, 1.0))
     }
 
     /// Real available system memory in bytes, via `sysinfo`.
     fn read_available_memory(&self) -> Result<usize> {
-        let mut system = sysinfo::System::new_all();
+        let mut system = sysinfo::System::new_all().map_err(|e| {
+            TransformError::ComputationError(format!("failed to initialize sysinfo: {e}"))
+        })?;
         system.refresh_memory();
-        // sysinfo 0.39 reports memory quantities in bytes already; guard
+        // sysinfo 0.40 reports memory quantities in bytes already; guard
         // against the (documented) possibility of `0` on an unsupported
         // platform by falling back to a conservative, clearly-labeled
         // estimate rather than claiming a specific fabricated capacity.

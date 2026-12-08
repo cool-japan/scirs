@@ -657,14 +657,17 @@ impl LeakDetector {
         {
             use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
             let pid = Pid::from_u32(std::process::id());
-            let mut system = System::new();
-            system.refresh_processes_specifics(
-                ProcessesToUpdate::Some(&[pid]),
-                true,
-                ProcessRefreshKind::nothing().with_memory(),
-            );
-            if let Some(process) = system.process(pid) {
-                return Ok(process.memory());
+            // If `sysinfo` cannot initialize on this platform, fall through to
+            // the honest "unavailable" error below.
+            if let Ok(mut system) = System::new() {
+                system.refresh_processes_specifics(
+                    ProcessesToUpdate::Some(&[pid]),
+                    true,
+                    ProcessRefreshKind::nothing().with_memory(),
+                );
+                if let Some(process) = system.process(pid) {
+                    return Ok(process.memory());
+                }
             }
         }
 
@@ -698,14 +701,17 @@ impl LeakDetector {
         {
             use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
             let pid = Pid::from_u32(std::process::id());
-            let mut system = System::new();
-            system.refresh_processes_specifics(
-                ProcessesToUpdate::Some(&[pid]),
-                true,
-                ProcessRefreshKind::nothing().with_memory(),
-            );
-            if let Some(process) = system.process(pid) {
-                return Ok(process.virtual_memory());
+            // If `sysinfo` cannot initialize on this platform, fall through to
+            // the honest "unavailable" error below.
+            if let Ok(mut system) = System::new() {
+                system.refresh_processes_specifics(
+                    ProcessesToUpdate::Some(&[pid]),
+                    true,
+                    ProcessRefreshKind::nothing().with_memory(),
+                );
+                if let Some(process) = system.process(pid) {
+                    return Ok(process.virtual_memory());
+                }
             }
         }
 
