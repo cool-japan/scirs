@@ -6,7 +6,6 @@
 
 use crate::error::SpecialResult;
 use scirs2_core::numeric::{Float, FromPrimitive};
-use std::f64;
 use std::f64::consts::PI;
 use std::fmt::Debug;
 

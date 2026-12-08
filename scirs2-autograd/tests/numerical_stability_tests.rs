@@ -12,7 +12,6 @@ use scirs2_autograd::tracing::{
     configure_tracing, end_trace_session, start_trace_session, TracingConfig,
 };
 use scirs2_core::ndarray::{Array, IxDyn};
-use std::f32;
 
 /// Tolerance levels for numerical comparisons
 const EPSILON_STRICT: f32 = 1e-6;

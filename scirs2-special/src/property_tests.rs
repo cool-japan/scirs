@@ -5,8 +5,6 @@
 
 #![allow(dead_code)]
 
-use std::f64;
-
 /// Property testing utilities for mathematical functions
 pub mod properties {
     use super::*;

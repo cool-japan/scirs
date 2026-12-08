@@ -7,7 +7,6 @@ rust-version = "1.70"
 description = "Python bindings for SciRS2 - A comprehensive scientific computing library in Rust (SciPy alternative)"
 license.workspace = true
 repository.workspace = true
-homepage = "https://github.com/cool-japan/scirs"
 documentation = "https://docs.rs/scirs2-python"
 readme = "README.md"
 keywords = ["scientific", "python", "numpy", "scipy", "machine-learning"]

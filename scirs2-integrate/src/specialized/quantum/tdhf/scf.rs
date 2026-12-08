@@ -20,7 +20,6 @@ use crate::specialized::quantum::gaussian_integrals::{
 };
 use crate::specialized::quantum::tdhf::eri::{build_eri_tensor, get_eri};
 use scirs2_core::ndarray::{Array1, Array2};
-use std::f64;
 
 // ---------------------------------------------------------------------------
 // Configuration

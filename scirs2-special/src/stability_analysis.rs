@@ -6,7 +6,6 @@
 
 use crate::error::SpecialResult;
 use std::collections::HashMap;
-use std::f64;
 
 /// Result of stability analysis for a function
 #[derive(Debug, Clone)]
@@ -182,7 +181,7 @@ pub mod gamma_stability {
 
         // Test against known values
         let test_cases = [
-            (0.5, f64::consts::PI.sqrt()),
+            (0.5, std::f64::consts::PI.sqrt()),
             (1.0, 1.0),
             (2.0, 1.0),
             (3.0, 2.0),
@@ -244,7 +243,7 @@ pub mod bessel_stability {
             let j0_val = j0(x);
 
             // Asymptotic form should be ~ sqrt(2/(π*x)) * cos(x - π/4)
-            let expected_amplitude = (2.0 / (f64::consts::PI * x)).sqrt();
+            let expected_amplitude = (2.0 / (std::f64::consts::PI * x)).sqrt();
 
             if j0_val.abs() > 10.0 * expected_amplitude {
                 issues.push(StabilityIssue::NumericalInstability {
@@ -458,7 +457,7 @@ pub mod erf_stability {
             let erfc_val: f64 = erfc(x);
 
             // erfc(x) ~ exp(-x²)/(x*sqrt(π)) for large x
-            let expected = (-x * x).exp() / (x * f64::consts::PI.sqrt());
+            let expected = (-x * x).exp() / (x * std::f64::consts::PI.sqrt());
             let rel_error = (erfc_val - expected).abs() / expected;
 
             if erfc_val == 0.0 {

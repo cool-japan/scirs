@@ -12,7 +12,6 @@
 
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use scirs2_core::numeric::Complex64;
-use std::f64;
 
 /// Configuration for test intensity
 #[derive(Debug, Clone)]
@@ -323,7 +322,7 @@ mod bessel_properties {
         let y0_prime = crate::bessel::y0_prime(x);
 
         let wronskian = j0 * y0_prime - j0_prime * y0;
-        let expected = 2.0 / (f64::consts::PI * x);
+        let expected = 2.0 / (std::f64::consts::PI * x);
 
         if !wronskian.is_finite() || !expected.is_finite() {
             return true;

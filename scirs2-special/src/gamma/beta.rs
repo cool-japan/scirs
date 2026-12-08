@@ -239,7 +239,7 @@ pub fn betainc<
         let log_reg_inc_beta = (reg_inc_beta + const_f64::<F>(1e-100)).ln();
 
         if (log_bt + log_reg_inc_beta)
-            < F::from(std::f64::MAX.ln() * 0.9).expect("Failed to convert to target float type")
+            < F::from(f64::MAX.ln() * 0.9).expect("Failed to convert to target float type")
         {
             return Ok((log_bt + log_reg_inc_beta).exp());
         } else {
@@ -535,7 +535,7 @@ fn improved_continued_fraction_betainc<
 
     // Only exponentiate if it won't overflow
     let factor = if factor_exp
-        < F::from(std::f64::MAX.ln() * 0.9).expect("Failed to convert to target float type")
+        < F::from(f64::MAX.ln() * 0.9).expect("Failed to convert to target float type")
     {
         factor_exp.exp()
     } else {

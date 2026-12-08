@@ -7,7 +7,6 @@
 use quickcheck::{Arbitrary, Gen, TestResult};
 use quickcheck_macros::quickcheck;
 use scirs2_core::numeric::{Complex64, ComplexFloat};
-use std::f64;
 
 // Custom arbitrary types for constrained inputs
 
@@ -112,7 +111,7 @@ mod gamma_properties {
         let gamma_x = gamma(x);
         let gamma_1minus_x = gamma(1.0 - x);
         let product = gamma_x * gamma_1minus_x;
-        let expected = f64::consts::PI / (f64::consts::PI * x).sin();
+        let expected = std::f64::consts::PI / (std::f64::consts::PI * x).sin();
 
         TestResult::from_bool(approx_eq(product, expected, 1e-10))
     }
@@ -130,7 +129,7 @@ mod gamma_properties {
         let gamma_2x = gamma(2.0 * x);
 
         let left = gamma_x * gamma_x_half;
-        let right = f64::consts::PI.sqrt() * 2.0_f64.powf(1.0 - 2.0 * x) * gamma_2x;
+        let right = std::f64::consts::PI.sqrt() * 2.0_f64.powf(1.0 - 2.0 * x) * gamma_2x;
 
         // Relaxed tolerance due to numerical approximation limitations in gamma function
         TestResult::from_bool(approx_eq(left, right, 0.1))
@@ -181,7 +180,7 @@ mod gamma_properties {
         }
 
         let log_gamma_x = gammaln(x);
-        let stirling = (x - 0.5) * x.ln() - x + 0.5 * (2.0 * f64::consts::PI).ln();
+        let stirling = (x - 0.5) * x.ln() - x + 0.5 * (2.0 * std::f64::consts::PI).ln();
         let relative_error = (log_gamma_x - stirling).abs() / log_gamma_x.abs();
 
         TestResult::from_bool(relative_error < 0.01) // 1% error for large x
@@ -274,7 +273,7 @@ mod bessel_properties {
         let y_n_1 = y1(x);
 
         let wronskian = j_n * y_n_1 - j_n_1 * y_n;
-        let expected = -2.0 / (f64::consts::PI * x);
+        let expected = -2.0 / (std::f64::consts::PI * x);
 
         approx_eq(wronskian, expected, 1e-10)
     }
@@ -474,8 +473,8 @@ mod spherical_harmonics_properties {
             return TestResult::discard();
         }
 
-        let theta_val = (theta.0 + 1.0) * f64::consts::PI / 2.0; // Map to [0, π]
-        let phi_val = phi % (2.0 * f64::consts::PI);
+        let theta_val = (theta.0 + 1.0) * std::f64::consts::PI / 2.0; // Map to [0, π]
+        let phi_val = phi % (2.0 * std::f64::consts::PI);
 
         let y_lm = crate::spherical_harmonics::sph_harm_complex(l as usize, m, theta_val, phi_val);
 
@@ -545,14 +544,14 @@ mod elliptic_properties {
     fn elliptic_k_special_values() -> bool {
         // K(0) = π/2
         let k_0 = ellipk(0.0);
-        approx_eq(k_0, f64::consts::PI / 2.0, 1e-14)
+        approx_eq(k_0, std::f64::consts::PI / 2.0, 1e-14)
     }
 
     #[quickcheck]
     fn elliptic_e_special_values() -> bool {
         // E(0) = π/2
         let e_0 = ellipe(0.0);
-        approx_eq(e_0, f64::consts::PI / 2.0, 1e-14)
+        approx_eq(e_0, std::f64::consts::PI / 2.0, 1e-14)
     }
 
     #[quickcheck]
@@ -564,7 +563,7 @@ mod elliptic_properties {
         }
 
         let e_m = ellipe(m_val);
-        TestResult::from_bool((1.0..=f64::consts::PI / 2.0).contains(&e_m))
+        TestResult::from_bool((1.0..=std::f64::consts::PI / 2.0).contains(&e_m))
     }
 }
 

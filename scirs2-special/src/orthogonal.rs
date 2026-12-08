@@ -4,7 +4,6 @@
 //! including Legendre, Laguerre, Hermite, and Chebyshev polynomials.
 
 use scirs2_core::numeric::{Float, FromPrimitive};
-use std::f64;
 use std::fmt::Debug;
 
 /// Helper to convert f64 constants to generic Float type

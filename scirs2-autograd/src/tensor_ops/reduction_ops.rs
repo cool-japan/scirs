@@ -6,7 +6,6 @@ use crate::tensor::Tensor;
 use crate::tensor_ops;
 use crate::tensor_ops::*;
 use crate::Float;
-use std::f32;
 use std::mem;
 
 // Import ultra-optimized SIMD operations for gradient computation

@@ -9,7 +9,6 @@
 use crate::{bessel, erf, gamma, SpecialResult};
 use scirs2_core::ndarray::Array1;
 use scirs2_core::numeric::Float;
-use std::f64;
 
 /// Test configuration for edge cases
 #[derive(Debug, Clone)]
@@ -85,8 +84,12 @@ fn test_gamma_special_values(config: &EdgeCaseConfig) -> Vec<EdgeCaseResult> {
         (3.0, 2.0, "Gamma(3) = 2"),
         (4.0, 6.0, "Gamma(4) = 6"),
         (5.0, 24.0, "Gamma(5) = 24"),
-        (0.5, f64::consts::PI.sqrt(), "Gamma(1/2) = sqrt(π)"),
-        (1.5, f64::consts::PI.sqrt() / 2.0, "Gamma(3/2) = sqrt(π)/2"),
+        (0.5, std::f64::consts::PI.sqrt(), "Gamma(1/2) = sqrt(π)"),
+        (
+            1.5,
+            std::f64::consts::PI.sqrt() / 2.0,
+            "Gamma(3/2) = sqrt(π)/2",
+        ),
     ];
 
     for (input, expected, description) in test_cases {
@@ -538,7 +541,7 @@ pub fn test_numerical_precision() -> SpecialResult<()> {
         (3.0, 2.0),
         (4.0, 6.0),
         (5.0, 24.0),
-        (0.5, f64::consts::PI.sqrt()),
+        (0.5, std::f64::consts::PI.sqrt()),
     ];
 
     let mut max_relative_error: f64 = 0.0;

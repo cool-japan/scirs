@@ -3,7 +3,6 @@ use scirs2_core::ndarray::{Array1, Array2, ArrayView2};
 use scirs2_core::random::prelude::*;
 use scirs2_linalg::{det, inv, lu, matrix_norm, qr, solve, svd, vector_norm, LinalgError};
 use serde::{Deserialize, Serialize};
-use std::f64;
 use std::fs;
 use std::hint::black_box;
 

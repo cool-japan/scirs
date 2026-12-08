@@ -7,7 +7,6 @@ description = "Statistical functions module for SciRS2 (scirs2-stats)"
 readme = "README.md"
 license.workspace = true
 repository.workspace = true
-homepage = "https://github.com/cool-japan/scirs"
 documentation = "https://docs.rs/scirs2-stats"
 keywords = ["statistics", "probability", "scientific", "scipy", "numerical"]
 categories = ["science", "mathematics", "algorithms"]
