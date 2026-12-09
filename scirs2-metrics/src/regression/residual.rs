@@ -253,69 +253,11 @@ where
     })
 }
 
-/// Approximation of the normal quantile function (inverse CDF)
-#[allow(dead_code)]
+/// Standard normal quantile function `Phi^-1(p)` (accurate to a few ulps).
+///
+/// Callers pass plotting positions `i / (n + 1)` strictly inside (0, 1).
 fn normal_quantile(p: f64) -> f64 {
-    if p <= 0.0 || p >= 1.0 {
-        // Return a reasonable default value instead of panicking
-        if p <= 0.0 {
-            return -5.0; // Approximation for negative infinity
-        } else {
-            return 5.0; // Approximation for positive infinity
-        }
-    }
-
-    // Constants for Beasley-Springer-Moro algorithm
-    let a = [
-        2.50662823884,
-        -18.61500062529,
-        41.39119773534,
-        -25.44106049637,
-    ];
-    let b = [
-        -8.47351093090,
-        23.08336743743,
-        -21.06224101826,
-        3.13082909833,
-    ];
-    let c = [
-        0.3374754822726147,
-        0.9761690190917186,
-        0.1607979714918209,
-        0.0276438810333863,
-        0.0038405729373609,
-        0.0003951896511919,
-        0.0000321767881768,
-        0.0000002888167364,
-        0.0000003960315187,
-    ];
-
-    // Approximation near the center
-    if (0.08..=0.92).contains(&p) {
-        let q = p - 0.5;
-        let r = q * q;
-        let mut result = q * (a[0] + r * (a[1] + r * (a[2] + r * a[3])));
-        result /= 1.0 + r * (b[0] + r * (b[1] + r * (b[2] + r * b[3])));
-        return result;
-    }
-
-    // Approximation in the tails
-    let q = if p < 0.08 {
-        (-2.0 * (p).ln()).sqrt()
-    } else {
-        (-2.0 * (1.0 - p).ln()).sqrt()
-    };
-
-    let result = c[0]
-        + q * (c[1]
-            + q * (c[2]
-                + q * (c[3] + q * (c[4] + q * (c[5] + q * (c[6] + q * (c[7] + q * c[8])))))));
-
-    if p < 0.08 {
-        -result
-    } else {
-        result
-    }
+    scirs2_core::numeric::erf::norm_ppf(p)
 }
 
 /// Structure representing comprehensive residual analysis
@@ -869,4 +811,28 @@ where
     let sw_stat = correlation * correlation;
 
     Ok(sw_stat.min(F::one()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normal_quantile_matches_scipy() {
+        // Truth (SciPy 1.17.0):
+        //   python3 -c "import scipy.stats as st; [print(repr(float(st.norm.ppf(p)))) for p in
+        //   (0.975, 0.5 + 1e-6, 1e-10)]"
+        let cases = [
+            (0.975_f64, 1.959_963_984_540_054_f64),
+            (0.5 + 1e-6, 2.506_628_274_705_705_2e-6),
+            (1e-10, -6.361_340_902_404_056),
+        ];
+        for (p, want) in cases {
+            let got = normal_quantile(p);
+            assert!(
+                ((got - want) / want).abs() < 1e-12,
+                "normal_quantile({p:e}) = {got:e}, want {want:e}"
+            );
+        }
+    }
 }

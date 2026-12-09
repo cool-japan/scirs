@@ -9,6 +9,7 @@ license.workspace = true
 repository.workspace = true
 keywords = ["io", "serialization", "data", "scientific", "scipy"]
 categories = ["science", "encoding"]
+exclude = ["compressed_data.h5"]
 
 [lints]
 workspace = true

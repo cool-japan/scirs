@@ -1,117 +1,103 @@
-//! B-spline evaluation routines for bivariate splines
+// THIRD-PARTY NOTICE
+//
+// Parts of this file are translations into Rust of the FITPACK routines
+// `bispev` / `fpbisp`, `parder` / `pardtc`, `dblint` and `fpintb`.
+// FITPACK was written by P. Dierckx and is available from netlib (`dierckx`);
+// the version translated here is the one distributed in the SciPy 1.17.0
+// source tree (`scipy/interpolate/fitpack/`), which includes changes made by
+// the SciPy developers.  That tree carries no separate terms for FITPACK (its
+// README credits P. Dierckx and netlib), so the translated material is used
+// under the licence of the distribution it was taken from, reproduced here as
+// its conditions require:
+//
+// Copyright (c) 2001-2002 Enthought, Inc. 2003, SciPy Developers.
+// All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//
+// 1. Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//
+// 2. Redistributions in binary form must reproduce the above
+//    copyright notice, this list of conditions and the following
+//    disclaimer in the documentation and/or other materials provided
+//    with the distribution.
+//
+// 3. Neither the name of the copyright holder nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+//! Evaluation, differentiation and integration of tensor-product B-splines
+//! `s(x, y) = sum_ij c[i * ny1 + j] B_i(x; tx, kx) B_j(y; ty, ky)` (`ny1 = ty.len() - ky - 1`).
 //!
-//! This module implements the core mathematics for evaluating tensor-product
-//! B-splines in two dimensions.
+//! The kernels follow FITPACK as SciPy 1.17.0 calls it:
+//!
+//! * [`evaluate_bispline`] / `bispev_grid`: `bispev` / `fpbisp` — the arguments are
+//!   **clamped** to the base rectangle `[tx[kx], tx[nx-kx-1]] x [ty[ky], ty[ny-ky-1]]` (a point
+//!   outside is evaluated at the nearest boundary point), a point on a knot uses the piece to
+//!   the right of it and the right / top end uses the last piece; NaN stays NaN.
+//! * `derivative_tck`: `parder` / `pardtc` — the knots, degrees and coefficients of
+//!   `d^(nux+nuy) s / dx^nux dy^nuy`, a tensor-product spline of degrees `(kx-nux, ky-nuy)`
+//!   on the knots `tx[nux..nx-nux]`, `ty[nuy..ny-nuy]`.  Orders up to the degree are allowed
+//!   (SciPy stops at `nux < kx`); order `nux = kx` gives the piecewise-constant derivative.
+//! * [`integrate_bispline`] / `dblint`: `dblint` / `fpintb` — the integral over
+//!   `[xa, xb] x [ya, yb]` intersected with the base rectangle (outside it the spline counts as
+//!   zero); reversed bounds change the sign.
+//!
+//! The one-dimensional helpers [`find_span`] and [`basis_funs`] are the crate's verified
+//! B-spline routines (`bspline_modules::core::find_interval` / `basis_values`).
 
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
-use scirs2_core::numeric::{Float, FromPrimitive};
-use std::fmt::Debug;
+use scirs2_core::numeric::Float;
 
-/// Finds the interval where point x falls in the knot vector
+use super::fitpack::{fpbspl, v1};
+use crate::bspline_modules::core::{basis_values, find_interval};
+
+/// The knot interval used to evaluate a degree-`k` spline with knots `knots` at `x`: the
+/// index `i` with `knots[i] <= x < knots[i+1]`, `n - 1` at and beyond the right end
+/// `x >= knots[n]` (`n = knots.len() - k - 1`), `k` at and before the left end.
 ///
-/// # Arguments
-///
-/// * `x` - The point to locate
-/// * `knots` - The knot vector (must be sorted)
-/// * `k` - The degree of the spline
-///
-/// # Returns
-///
-/// The index i such that `knots[i]` <= x < `knots[i+1]`
-/// or the largest i such that `knots[i]` <= x if x == `knots[knots.len()-1]`
-#[allow(dead_code)]
+/// This is the crate's single interval search (`bspline_modules::core::find_interval`, the
+/// equivalent of `scipy.interpolate._bspl.find_interval`).
 pub fn find_span<F: crate::traits::InterpolationFloat>(
     x: F,
     knots: &ArrayView1<F>,
     k: usize,
 ) -> usize {
-    let n = knots.len() - k - 1;
-
-    // Handle boundary cases
-    if x >= knots[n] {
-        return n - 1;
-    }
-    if x <= knots[k] {
-        return k;
-    }
-
-    // Binary search
-    let mut low = k;
-    let mut high = n;
-    let mut mid = (low + high) / 2;
-
-    while x < knots[mid] || x >= knots[mid + 1] {
-        if x < knots[mid] {
-            high = mid;
-        } else {
-            low = mid;
-        }
-        mid = (low + high) / 2;
-    }
-
-    mid
+    find_interval(knots, k, x)
 }
 
-/// Compute B-spline basis functions at point x
-///
-/// # Arguments
-///
-/// * `x` - The point at which to evaluate the basis functions
-/// * `span` - The span in which x falls (from find_span function)
-/// * `knots` - The knot vector
-/// * `k` - The degree of the spline
-///
-/// # Returns
-///
-/// An array of k+1 basis function values
-#[allow(dead_code)]
+/// The `k + 1` B-spline basis functions of degree `k` that are non-zero on the knot interval
+/// `span` (from [`find_span`]), evaluated at `x`: entry `j` is `B_{span-k+j,k}(x)`.
 pub fn basis_funs<F: crate::traits::InterpolationFloat>(
     x: F,
     span: usize,
     knots: &ArrayView1<F>,
     k: usize,
 ) -> Array1<F> {
-    let mut basis = Array1::zeros(k + 1);
-    let mut left = Array1::zeros(k + 1);
-    let mut right = Array1::zeros(k + 1);
-
-    // Initialize the zeroth degree basis function
-    basis[0] = F::one();
-
-    // Build up from zero degree to k-th degree basis functions
-    for j in 1..=k {
-        left[j] = x - knots[span + 1 - j];
-        right[j] = knots[span + j] - x;
-
-        let mut saved = F::zero();
-
-        for r in 0..j {
-            // Lower degree recursive formula
-            let temp = basis[r] / (right[r + 1] + left[j - r]);
-            basis[r] = saved + right[r + 1] * temp;
-            saved = left[j - r] * temp;
-        }
-
-        basis[j] = saved;
-    }
-
-    basis
+    Array1::from_vec(basis_values(knots, k, span, x))
 }
 
-/// Compute non-zero basis functions and their derivatives
+/// Derivatives of orders `0..=min(n, k)` of the `k + 1` basis functions that are non-zero on
+/// the interval `span`: row `m`, column `j` is `d^m/dx^m B_{span-k+j,k}(x)`.
 ///
-/// # Arguments
-///
-/// * `x` - The point at which to evaluate
-/// * `span` - The span in which x falls (from find_span function)
-/// * `knots` - The knot vector
-/// * `k` - The degree of the spline
-/// * `n` - Number of derivatives to compute (0 <= n <= k)
-///
-/// # Returns
-///
-/// A 2D array where the row `i` contains the `i`-th derivatives of the basis functions
-#[allow(dead_code)]
+/// Computed by raising the degree from `k - m` with the derivative recursion
+/// `B'_{i,q} = q (B_{i,q-1} / (t_{i+q} - t_i) - B_{i+1,q-1} / (t_{i+q+1} - t_{i+1}))`
+/// (terms with a zero denominator vanish).
 pub fn basis_funs_derivatives<F: crate::traits::InterpolationFloat>(
     x: F,
     span: usize,
@@ -121,110 +107,46 @@ pub fn basis_funs_derivatives<F: crate::traits::InterpolationFloat>(
 ) -> Array2<F> {
     let n = n.min(k);
     let mut derivs = Array2::zeros((n + 1, k + 1));
-
-    // Local arrays
-    let mut ndu = Array2::zeros((k + 1, k + 1)); // Basis functions and knot differences
-    let mut a = Array2::zeros((2, k + 1)); // Temporary storage array
-    let mut left = Array1::zeros(k + 1);
-    let mut right = Array1::zeros(k + 1);
-
-    // Initialize the zeroth degree basis function
-    ndu[[0, 0]] = F::one();
-
-    // Compute basis functions and knot differences
-    for j in 1..=k {
-        left[j] = x - knots[span + 1 - j];
-        right[j] = knots[span + j] - x;
-
-        let mut saved = F::zero();
-
-        // Compute basis functions
-        for r in 0..j {
-            // Lower triangle (basis functions)
-            ndu[[j, r]] = right[r + 1] + left[j - r];
-            let temp = ndu[[r, j - 1]] / ndu[[j, r]];
-
-            // Upper triangle (derivatives)
-            ndu[[r, j]] = saved + right[r + 1] * temp;
-            saved = left[j - r] * temp;
+    for m in 0..=n {
+        // values of the degree p = k - m basis functions B_{span-p..=span, p}
+        let p = k - m;
+        let mut vals = basis_values(knots, p, span, x);
+        // raise the degree m times, differentiating each time
+        for q in (p + 1)..=k {
+            // vals holds D^(q-1-p) B_{span-(q-1)..=span, q-1}; build D^(q-p) B_{span-q..=span, q}
+            let mut next = vec![F::zero(); q + 1];
+            let qf = F::from(q).unwrap_or_else(F::zero);
+            for (jj, slot) in next.iter_mut().enumerate() {
+                // global index i = span - q + jj
+                let i = span + jj - q;
+                let left = if jj >= 1 { vals[jj - 1] } else { F::zero() };
+                let right = if jj < q { vals[jj] } else { F::zero() };
+                let d1 = knots[i + q] - knots[i];
+                let d2 = knots[i + q + 1] - knots[i + 1];
+                let a = if d1 == F::zero() {
+                    F::zero()
+                } else {
+                    left / d1
+                };
+                let b = if d2 == F::zero() {
+                    F::zero()
+                } else {
+                    right / d2
+                };
+                *slot = qf * (a - b);
+            }
+            vals = next;
         }
-
-        ndu[[j, j]] = saved;
-    }
-
-    // Copy the basis functions to the result
-    for j in 0..=k {
-        derivs[[0, j]] = ndu[[j, k]];
-    }
-
-    // Compute derivatives
-    for r in 0..=k {
-        let mut s1 = 0;
-        let mut s2 = 1;
-
-        // Initialize array a
-        a[[0, 0]] = F::one();
-
-        // Loop over all derivatives
-        for m in 1..=n {
-            let mut d = F::zero();
-            let rk = r as isize - m as isize;
-            let pk = k as isize - m as isize;
-
-            if r >= m {
-                a[[s2, 0]] = a[[s1, 0]] / ndu[[(pk + 1) as usize, rk as usize]];
-                d = a[[s2, 0]] * ndu[[rk as usize, pk as usize]];
-            }
-
-            let j1 = if rk >= -1 { 1 } else { (-rk) as usize };
-            let j2 = if r as isize - 1 <= pk { m - 1 } else { k - r };
-
-            for j in j1..=j2 {
-                a[[s2, j]] = (a[[s1, j]] - a[[s1, j - 1]])
-                    / ndu[[(pk + 1) as usize, (rk + j as isize) as usize]];
-                d += a[[s2, j]] * ndu[[(rk + j as isize) as usize, pk as usize]];
-            }
-
-            if r as isize <= pk {
-                a[[s2, m]] = -a[[s1, m - 1]] / ndu[[(pk + 1) as usize, r]];
-                d += a[[s2, m]] * ndu[[r, pk as usize]];
-            }
-
-            derivs[[m, r]] = d;
-
-            // Swap rows in a
-            std::mem::swap(&mut s1, &mut s2);
+        for (j, v) in vals.into_iter().enumerate() {
+            derivs[[m, j]] = v;
         }
     }
-
-    // Multiply by the correct factors
-    let mut fac = F::from_usize(k).expect("Operation failed");
-    for j in 1..=n {
-        for i in 0..=k {
-            derivs[[j, i]] *= fac;
-        }
-        fac *= F::from_usize(k - j).expect("Operation failed");
-    }
-
     derivs
 }
 
-/// Evaluate a tensor-product B-spline at a single point
-///
-/// # Arguments
-///
-/// * `x` - The x-coordinate of the point
-/// * `y` - The y-coordinate of the point
-/// * `knots_x` - The knot vector in x direction
-/// * `knots_y` - The knot vector in y direction
-/// * `coeffs` - The spline coefficients (n_x x n_y)
-/// * `kx` - The degree of the spline in x direction
-/// * `ky` - The degree of the spline in y direction
-///
-/// # Returns
-///
-/// The value of the tensor-product B-spline at (x, y)
-#[allow(dead_code)]
+/// Value of the tensor-product spline at `(x, y)` (FITPACK `bispev` semantics: the point is
+/// clamped to the base rectangle).  `coeffs` has `(nx - kx - 1) * (ny - ky - 1)` entries, y
+/// index fastest.  Returns NaN when the arrays are inconsistent.
 pub fn evaluate_bispline<F: crate::traits::InterpolationFloat>(
     x: F,
     y: F,
@@ -234,53 +156,12 @@ pub fn evaluate_bispline<F: crate::traits::InterpolationFloat>(
     kx: usize,
     ky: usize,
 ) -> F {
-    // Find spans
-    let span_x = find_span(x, knots_x, kx);
-    let span_y = find_span(y, knots_y, ky);
-
-    // Compute basis functions in each direction
-    let basis_x = basis_funs(x, span_x, knots_x, kx);
-    let basis_y = basis_funs(y, span_y, knots_y, ky);
-
-    // Number of control points in each direction
-    #[allow(unused_variables)]
-    let n_x = knots_x.len() - kx - 1;
-    let n_y = knots_y.len() - ky - 1;
-
-    // Evaluate the surface at (_x_y)
-    let mut sum = F::zero();
-
-    for i in 0..=kx {
-        for j in 0..=ky {
-            let idx = (span_x - kx + i) * n_y + (span_y - ky + j);
-            if idx < coeffs.len() {
-                sum += basis_x[i] * basis_y[j] * coeffs[idx];
-            }
-        }
-    }
-
-    sum
+    evaluate_bispline_derivative(x, y, knots_x, knots_y, coeffs, kx, ky, 0, 0)
 }
 
-/// Evaluate a tensor-product B-spline's derivatives at a single point
-///
-/// # Arguments
-///
-/// * `x` - The x-coordinate of the point
-/// * `y` - The y-coordinate of the point
-/// * `knots_x` - The knot vector in x direction
-/// * `knots_y` - The knot vector in y direction
-/// * `coeffs` - The spline coefficients (n_x x n_y)
-/// * `kx` - The degree of the spline in x direction
-/// * `ky` - The degree of the spline in y direction
-/// * `dx` - The order of derivative in x direction
-/// * `dy` - The order of derivative in y direction
-///
-/// # Returns
-///
-/// The value of the specified derivative of the tensor-product B-spline at (x, y)
+/// Value of `d^(dx+dy) s / dx^dx dy^dy` at `(x, y)` (clamped to the base rectangle; zero for
+/// `dx > kx` or `dy > ky`).  Returns NaN when the arrays are inconsistent.
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
 pub fn evaluate_bispline_derivative<F: crate::traits::InterpolationFloat>(
     x: F,
     y: F,
@@ -292,72 +173,35 @@ pub fn evaluate_bispline_derivative<F: crate::traits::InterpolationFloat>(
     dx: usize,
     dy: usize,
 ) -> F {
-    // Special case for zero derivatives
-    if dx == 0 && dy == 0 {
-        return evaluate_bispline(x, y, knots_x, knots_y, coeffs, kx, ky);
+    let tx = to_f64_vec(knots_x.iter().copied());
+    let ty = to_f64_vec(knots_y.iter().copied());
+    let c = to_f64_vec(coeffs.iter().copied());
+    if check_tck(&tx, &ty, &c, kx, ky).is_err() {
+        return F::nan();
     }
-
-    // Check if the requested derivative order is valid
     if dx > kx || dy > ky {
-        return F::zero(); // Higher derivatives are zero
+        return F::zero();
     }
-
-    // Find spans
-    let span_x = find_span(x, knots_x, kx);
-    let span_y = find_span(y, knots_y, ky);
-
-    // Compute derivatives of basis functions
-    let derivs_x = basis_funs_derivatives(x, span_x, knots_x, kx, dx);
-    let derivs_y = basis_funs_derivatives(y, span_y, knots_y, ky, dy);
-
-    // Number of control points in each direction
-    #[allow(unused_variables)]
-    let n_x = knots_x.len() - kx - 1;
-    let n_y = knots_y.len() - ky - 1;
-
-    // Evaluate the derivative at (_x_y)
-    let mut sum = F::zero();
-
-    for i in 0..=kx {
-        if span_x - kx + i >= n_x {
-            continue;
-        }
-
-        for j in 0..=ky {
-            if span_y - ky + j >= n_y {
-                continue;
-            }
-
-            let idx = (span_x - kx + i) * n_y + (span_y - ky + j);
-            if idx < coeffs.len() {
-                sum += derivs_x[[dx, i]] * derivs_y[[dy, j]] * coeffs[idx];
-            }
-        }
-    }
-
-    sum
+    let (dtx, dty, dc) = derivative_tck(&tx, &ty, &c, kx, ky, dx, dy);
+    let v = bispev_grid(
+        &dtx,
+        &dty,
+        &dc,
+        kx - dx,
+        ky - dy,
+        &[f64_of(x)],
+        &[f64_of(y)],
+    );
+    F::from(v[0]).unwrap_or_else(F::nan)
 }
 
-/// Numeric integration of a tensor-product B-spline over a rectangular region
+/// Integral of the tensor-product spline over `[xa, xb] x [ya, yb]` (FITPACK `dblint`: the
+/// rectangle is intersected with the base rectangle, reversed bounds change the sign).
 ///
-/// # Arguments
-///
-/// * `xa` - Lower x bound
-/// * `xb` - Upper x bound
-/// * `ya` - Lower y bound
-/// * `yb` - Upper y bound
-/// * `knots_x` - The knot vector in x direction
-/// * `knots_y` - The knot vector in y direction
-/// * `coeffs` - The spline coefficients
-/// * `kx` - The degree of the spline in x direction
-/// * `ky` - The degree of the spline in y direction
-/// * `n_quad` - Number of quadrature points per dimension (optional, defaults to 10)
-///
-/// # Returns
-///
-/// The integral of the tensor-product B-spline over the rectangular region
+/// The integral is exact (B-spline antiderivatives); `n_quad` is ignored and kept only for
+/// compatibility with earlier versions, which used a quadrature rule.  Returns NaN when the
+/// arrays are inconsistent.
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
 pub fn integrate_bispline<F: crate::traits::InterpolationFloat>(
     xa: F,
     xb: F,
@@ -370,257 +214,460 @@ pub fn integrate_bispline<F: crate::traits::InterpolationFloat>(
     ky: usize,
     n_quad: Option<usize>,
 ) -> F {
-    // Gauss-Legendre quadrature for 2D integration
-    let n = n_quad.unwrap_or(10);
-
-    // Generate Gauss-Legendre quadrature points and weights
-    let (points, weights) = gauss_legendre_quadrature(n);
-
-    // Scale the quadrature points to the integration domain
-    let mut sum = F::zero();
-    let half_width_x = (xb - xa) / F::from_f64(2.0).expect("Operation failed");
-    let half_width_y = (yb - ya) / F::from_f64(2.0).expect("Operation failed");
-    let mid_x = (xa + xb) / F::from_f64(2.0).expect("Operation failed");
-    let mid_y = (ya + yb) / F::from_f64(2.0).expect("Operation failed");
-
-    // Perform integration using Gauss-Legendre quadrature
-    for i in 0..n {
-        let _x = mid_x + half_width_x * points[i];
-
-        for j in 0..n {
-            let _y = mid_y + half_width_y * points[j];
-
-            // Evaluate the spline at this point
-            let value = evaluate_bispline(_x, _y, knots_x, knots_y, coeffs, kx, ky);
-
-            // Add to the sum with appropriate weight
-            sum += value * weights[i] * weights[j];
-        }
+    let _ = n_quad;
+    let tx = to_f64_vec(knots_x.iter().copied());
+    let ty = to_f64_vec(knots_y.iter().copied());
+    let c = to_f64_vec(coeffs.iter().copied());
+    if check_tck(&tx, &ty, &c, kx, ky).is_err() {
+        return F::nan();
     }
-
-    // Scale by the area of the integration domain
-    sum * half_width_x * half_width_y * F::from_f64(4.0).expect("Operation failed")
+    let v = dblint(
+        &tx,
+        &ty,
+        &c,
+        kx,
+        ky,
+        [f64_of(xa), f64_of(xb), f64_of(ya), f64_of(yb)],
+    );
+    F::from(v).unwrap_or_else(F::nan)
 }
 
-/// Generate Gauss-Legendre quadrature points and weights
-///
-/// # Arguments
-///
-/// * `n` - Number of quadrature points
-///
-/// # Returns
-///
-/// A tuple of arrays containing the quadrature points and weights
-#[allow(dead_code)]
-fn gauss_legendre_quadrature<F: Float + FromPrimitive + Debug>(n: usize) -> (Vec<F>, Vec<F>) {
-    let mut points = Vec::with_capacity(n);
-    let mut weights = Vec::with_capacity(n);
+// ---------------------------------------------------------------------------
+// f64 kernels (0-based slices in, 0-based results out)
+// ---------------------------------------------------------------------------
 
-    match n {
-        1 => {
-            points.push(F::zero());
-            weights.push(F::from_f64(2.0).expect("Operation failed"));
-        }
-        2 => {
-            let p = F::from_f64(1.0 / 3.0_f64.sqrt()).expect("Operation failed");
-            points.push(-p);
-            points.push(p);
-            weights.push(F::one());
-            weights.push(F::one());
-        }
-        3 => {
-            let p = F::from_f64((3.0 / 5.0_f64).sqrt()).expect("Operation failed");
-            points.push(-p);
-            points.push(F::zero());
-            points.push(p);
-            weights.push(F::from_f64(5.0 / 9.0).expect("Operation failed"));
-            weights.push(F::from_f64(8.0 / 9.0).expect("Operation failed"));
-            weights.push(F::from_f64(5.0 / 9.0).expect("Operation failed"));
-        }
-        4 => {
-            let p1 = F::from_f64((3.0 - 2.0 * 6.0_f64.sqrt()) / 7.0)
-                .expect("Operation failed")
-                .sqrt();
-            let p2 = F::from_f64((3.0 + 2.0 * 6.0_f64.sqrt()) / 7.0)
-                .expect("Operation failed")
-                .sqrt();
-            points.push(-p2);
-            points.push(-p1);
-            points.push(p1);
-            points.push(p2);
-            weights.push(F::from_f64((18.0 - 6.0_f64.sqrt()) / 36.0).expect("Operation failed"));
-            weights.push(F::from_f64((18.0 + 6.0_f64.sqrt()) / 36.0).expect("Operation failed"));
-            weights.push(F::from_f64((18.0 + 6.0_f64.sqrt()) / 36.0).expect("Operation failed"));
-            weights.push(F::from_f64((18.0 - 6.0_f64.sqrt()) / 36.0).expect("Operation failed"));
-        }
-        _ => {
-            // For simplicity, use high-order cases from precomputed values
-            // In a real implementation, we would compute these values dynamically
+/// `F -> f64` (NaN if the value is not representable).
+pub(crate) fn f64_of<F: Float>(v: F) -> f64 {
+    v.to_f64().unwrap_or(f64::NAN)
+}
 
-            // Use a simpler approximation for higher orders
-            let dx = F::from_f64(2.0 / (n as f64)).expect("Operation failed");
-            let mut x = F::from_f64(-1.0).expect("Operation failed")
-                + dx / F::from_f64(2.0).expect("Operation failed");
+pub(crate) fn to_f64_vec<F: Float>(it: impl Iterator<Item = F>) -> Vec<f64> {
+    it.map(f64_of).collect()
+}
 
-            for _ in 0..n {
-                points.push(x);
-                weights.push(dx);
-                x = x + dx;
-            }
+/// Consistency of a `(tx, ty, c, kx, ky)` representation: degrees at most 5, at least
+/// `2 (k + 1)` non-decreasing finite knots per direction, a non-degenerate base rectangle and
+/// `(nx - kx - 1) (ny - ky - 1)` finite coefficients.
+pub(crate) fn check_tck(
+    tx: &[f64],
+    ty: &[f64],
+    c: &[f64],
+    kx: usize,
+    ky: usize,
+) -> Result<(), String> {
+    for (name, t, k) in [("x", tx, kx), ("y", ty, ky)] {
+        if k > 5 {
+            return Err(format!("degree in {name} must be at most 5, got {k}"));
+        }
+        if t.len() < 2 * (k + 1) {
+            return Err(format!(
+                "{} knots in {name} are too few for degree {k} (at least {})",
+                t.len(),
+                2 * (k + 1)
+            ));
+        }
+        if t.iter().any(|v| !v.is_finite()) {
+            return Err(format!("the knots in {name} must be finite"));
+        }
+        if t.windows(2).any(|w| w[1] < w[0]) {
+            return Err(format!("the knots in {name} must be non-decreasing"));
+        }
+        let n = t.len() - k - 1;
+        if t[k] >= t[n] {
+            return Err(format!(
+                "the base interval [t[k], t[n]] in {name} is empty ({} >= {})",
+                t[k], t[n]
+            ));
         }
     }
+    let need = (tx.len() - kx - 1) * (ty.len() - ky - 1);
+    if c.len() != need {
+        return Err(format!(
+            "{} coefficients, the knots and degrees require (nx-kx-1)*(ny-ky-1) = {need}",
+            c.len()
+        ));
+    }
+    Ok(())
+}
 
-    (points, weights)
+/// The B-spline values `wx[i][0..=k]` and the interval offsets `lx[i]` (FITPACK `fpbisp`'s
+/// first part) for the abscissae `xs`, clamped to `[t[k], t[n]]`.
+fn basis_rows(t1: &[f64], n: usize, k: usize, xs: &[f64]) -> (Vec<[f64; 8]>, Vec<usize>) {
+    let k1 = k + 1;
+    let nk1 = n - k1;
+    let tb = t1[k1];
+    let te = t1[nk1 + 1];
+    let mut rows = Vec::with_capacity(xs.len());
+    let mut offs = Vec::with_capacity(xs.len());
+    for &x in xs {
+        // clamp (NaN stays NaN: both comparisons are false)
+        let arg = if x < tb {
+            tb
+        } else if x > te {
+            te
+        } else {
+            x
+        };
+        // independent search for every point (FITPACK continues from the previous point,
+        // which gives the same interval for sorted input)
+        let mut l = k1;
+        let mut l1 = l + 1;
+        while !(arg < t1[l1] || l == nk1) {
+            l = l1;
+            l1 = l + 1;
+        }
+        rows.push(fpbspl(t1, k, arg, l));
+        offs.push(l - k1);
+    }
+    (rows, offs)
+}
+
+/// FITPACK `fpbisp`: values on the grid `xs x ys` (row-major, `ys` fastest).  The input need
+/// not be sorted.
+pub(crate) fn bispev_grid(
+    tx: &[f64],
+    ty: &[f64],
+    c: &[f64],
+    kx: usize,
+    ky: usize,
+    xs: &[f64],
+    ys: &[f64],
+) -> Vec<f64> {
+    let (tx1, ty1) = (one_based(tx), one_based(ty));
+    let (wx, lx) = basis_rows(&tx1, tx.len(), kx, xs);
+    let (wy, ly) = basis_rows(&ty1, ty.len(), ky, ys);
+    let nky1 = ty.len() - ky - 1;
+    let mut out = Vec::with_capacity(xs.len() * ys.len());
+    for i in 0..xs.len() {
+        let l = lx[i] * nky1;
+        for j in 0..ys.len() {
+            out.push(tensor_sum(c, &wx[i], &wy[j], l + ly[j], kx, ky, nky1));
+        }
+    }
+    out
+}
+
+/// FITPACK `bispeu` / `fpbisp` per point: values at the points `(xs[i], ys[i])`.
+pub(crate) fn bispev_points(
+    tx: &[f64],
+    ty: &[f64],
+    c: &[f64],
+    kx: usize,
+    ky: usize,
+    xs: &[f64],
+    ys: &[f64],
+) -> Vec<f64> {
+    let (tx1, ty1) = (one_based(tx), one_based(ty));
+    let (wx, lx) = basis_rows(&tx1, tx.len(), kx, xs);
+    let (wy, ly) = basis_rows(&ty1, ty.len(), ky, ys);
+    let nky1 = ty.len() - ky - 1;
+    (0..xs.len())
+        .map(|i| tensor_sum(c, &wx[i], &wy[i], lx[i] * nky1 + ly[i], kx, ky, nky1))
+        .collect()
+}
+
+/// `sum_{i1, j1} c(l1 + ...) wx(i1) wy(j1)` in FITPACK's order (`c` 0-based here).
+#[allow(clippy::explicit_counter_loop)]
+fn tensor_sum(
+    c: &[f64],
+    wx: &[f64; 8],
+    wy: &[f64; 8],
+    l: usize,
+    kx: usize,
+    ky: usize,
+    nky1: usize,
+) -> f64 {
+    let mut sp = 0.0;
+    let mut l1 = l;
+    for &hx in wx.iter().skip(1).take(kx + 1) {
+        let mut l2 = l1;
+        for &hy in wy.iter().skip(1).take(ky + 1) {
+            sp += c[l2] * hx * hy;
+            l2 += 1;
+        }
+        l1 += nky1;
+    }
+    sp
+}
+
+fn one_based(t: &[f64]) -> Vec<f64> {
+    let mut v = v1(t.len());
+    v[1..].copy_from_slice(t);
+    v
+}
+
+/// FITPACK `parder` / `pardtc` (coefficient part): knots `tx[nux..nx-nux]`,
+/// `ty[nuy..ny-nuy]` and the coefficients of `d^(nux+nuy) s / dx^nux dy^nuy`, a spline of
+/// degrees `(kx - nux, ky - nuy)`.  Requires `nux <= kx`, `nuy <= ky`.  A B-spline with an
+/// empty support (`t[i+q] == t[i]`, only possible for repeated knots) contributes zero.
+pub(crate) fn derivative_tck(
+    tx: &[f64],
+    ty: &[f64],
+    c: &[f64],
+    kx: usize,
+    ky: usize,
+    nux: usize,
+    nuy: usize,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let nkx1 = tx.len() - kx - 1;
+    let nky1 = ty.len() - ky - 1;
+    // working copy as a (nkx1 x nky1) row-major matrix; the live block shrinks
+    let mut w = c.to_vec();
+    let mut nxx = nkx1;
+    let mut nyy = nky1;
+    let mut kkx = kx;
+    for j in 1..=nux {
+        let ak = kkx as f64;
+        nxx -= 1;
+        for i in 0..nxx {
+            // FITPACK: l1 = lx + i (1-based, lx = j), l2 = l1 + kkx
+            let l1 = j + i; // 0-based index of tx(l1 + 1) is l1
+            let fac = tx[l1 + kkx] - tx[l1];
+            for m in 0..nyy {
+                let a = w[(i + 1) * nky1 + m];
+                let b = w[i * nky1 + m];
+                w[i * nky1 + m] = if fac > 0.0 { (a - b) * ak / fac } else { 0.0 };
+            }
+        }
+        kkx -= 1;
+    }
+    let mut kky = ky;
+    for j in 1..=nuy {
+        let ak = kky as f64;
+        nyy -= 1;
+        for i in 0..nyy {
+            let l1 = j + i;
+            let fac = ty[l1 + kky] - ty[l1];
+            for m in 0..nxx {
+                let a = w[m * nky1 + i + 1];
+                let b = w[m * nky1 + i];
+                w[m * nky1 + i] = if fac > 0.0 { (a - b) * ak / fac } else { 0.0 };
+            }
+        }
+        kky -= 1;
+    }
+    let mut out = Vec::with_capacity(nxx * nyy);
+    for i in 0..nxx {
+        out.extend_from_slice(&w[i * nky1..i * nky1 + nyy]);
+    }
+    (
+        tx[nux..tx.len() - nux].to_vec(),
+        ty[nuy..ty.len() - nuy].to_vec(),
+        out,
+    )
+}
+
+/// FITPACK `fpintb` (ported with its index structure): the integrals of the `n - k - 1` B-splines of degree `k` (knots `t`) over
+/// `[x, y]` intersected with the base interval; reversed bounds change the sign.
+#[allow(
+    clippy::needless_range_loop,
+    clippy::explicit_counter_loop,
+    clippy::manual_memcpy
+)]
+pub(crate) fn fpintb(t0: &[f64], k: usize, x: f64, y: f64) -> Vec<f64> {
+    let n = t0.len();
+    let nk1 = n - k - 1;
+    let k1 = k + 1;
+    let ak = k1 as f64;
+    let t = one_based(t0);
+    let mut bint = v1(nk1);
+    let (mut a, mut b, negate) = if x < y {
+        (x, y, false)
+    } else if x == y {
+        return bint[1..].to_vec();
+    } else if x > y {
+        (y, x, true)
+    } else {
+        // a NaN bound
+        return vec![f64::NAN; nk1];
+    };
+    if a < t[k1] {
+        a = t[k1];
+    }
+    if b > t[nk1 + 1] {
+        b = t[nk1 + 1];
+    }
+    if a > b {
+        return bint[1..].to_vec();
+    }
+    let mut l = k1;
+    let mut l0 = l + 1;
+    let mut arg = a;
+    let mut aint = [0.0_f64; 8];
+    let mut h = [0.0_f64; 8];
+    let mut h1 = [0.0_f64; 8];
+    let mut ia = 0usize;
+    for it in 1..=2 {
+        while !(arg < t[l0] || l == nk1) {
+            l = l0;
+            l0 = l + 1;
+        }
+        aint = [0.0; 8];
+        aint[1] = (arg - t[l]) / (t[l + 1] - t[l]);
+        h1[1] = 1.0;
+        for j in 1..=k {
+            h[1] = 0.0;
+            for i in 1..=j {
+                let li = l + i;
+                let lj = li - j;
+                let f = h1[i] / (t[li] - t[lj]);
+                h[i] += f * (t[li] - arg);
+                h[i + 1] = f * (arg - t[lj]);
+            }
+            let j1 = j + 1;
+            for i in 1..=j1 {
+                let li = l + i;
+                let lj = li - j1;
+                aint[i] += h[i] * (arg - t[lj]) / (t[li] - t[lj]);
+                h1[i] = h[i];
+            }
+        }
+        if it == 2 {
+            break;
+        }
+        let mut lk = l - k;
+        ia = lk;
+        for &v in aint.iter().skip(1).take(k1) {
+            bint[lk] = -v;
+            lk += 1;
+        }
+        arg = b;
+    }
+    let mut lk = l - k;
+    let ib = lk - 1;
+    for &v in aint.iter().skip(1).take(k1) {
+        bint[lk] += v;
+        lk += 1;
+    }
+    if ib >= ia {
+        for v in bint.iter_mut().take(ib + 1).skip(ia) {
+            *v += 1.0;
+        }
+    }
+    let f = 1.0 / ak;
+    for i in 1..=nk1 {
+        let j = i + k1;
+        bint[i] = bint[i] * (t[j] - t[i]) * f;
+    }
+    if negate {
+        for v in bint.iter_mut().skip(1) {
+            *v = -*v;
+        }
+    }
+    bint[1..].to_vec()
+}
+
+/// FITPACK `dblint`: the integral over `[xa, xb] x [ya, yb]` (see [`fpintb`]).
+pub(crate) fn dblint(tx: &[f64], ty: &[f64], c: &[f64], kx: usize, ky: usize, r: [f64; 4]) -> f64 {
+    let wx = fpintb(tx, kx, r[0], r[1]);
+    let wy = fpintb(ty, ky, r[2], r[3]);
+    let nky1 = wy.len();
+    let mut res = 0.0;
+    for (i, &rx) in wx.iter().enumerate() {
+        if rx == 0.0 {
+            continue;
+        }
+        for (j, &ry) in wy.iter().enumerate() {
+            res += rx * ry * c[i * nky1 + j];
+        }
+    }
+    res
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use approx::assert_relative_eq;
+    use crate::bspline::{BSpline, ExtrapolateMode};
     use scirs2_core::ndarray::array;
 
     #[test]
-    fn test_find_span() {
+    fn find_span_right_end_and_interior_knots() {
         let knots = array![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
         let k = 3;
-
         assert_eq!(find_span(0.0, &knots.view(), k), 3);
         assert_eq!(find_span(0.5, &knots.view(), k), 3);
         assert_eq!(find_span(1.0, &knots.view(), k), 4);
         assert_eq!(find_span(2.0, &knots.view(), k), 5);
         assert_eq!(find_span(3.0, &knots.view(), k), 6);
+        // the right end of the base interval belongs to the last interval
         assert_eq!(find_span(4.0, &knots.view(), k), 6);
     }
 
+    /// Every basis function and derivative row against the crate's verified 1-D
+    /// `BSpline::basis_element(..).derivative(x, m)`, including a double interior knot and
+    /// the right end of the base interval.
     #[test]
-    fn test_basis_funs() {
-        let knots = array![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
+    fn basis_derivatives_match_the_verified_one_dimensional_code() {
+        let knots = array![0.0, 0.0, 0.0, 0.0, 0.7, 1.5, 1.5, 2.6, 3.0, 3.0, 3.0, 3.0];
         let k = 3;
-
-        // Test basis functions at u = 0.5
-        let span = find_span(0.5, &knots.view(), k);
-        let basis = basis_funs(0.5, span, &knots.view(), k);
-
-        // Sum of basis functions should be 1.0
-        let sum: f64 = basis.iter().sum();
-        assert_relative_eq!(sum, 1.0, epsilon = 1e-10);
+        let n = knots.len() - k - 1;
+        for &x in &[0.0, 0.3, 0.7, 1.2, 1.5, 2.0, 2.6, 2.99, 3.0] {
+            let span = find_span(x, &knots.view(), k);
+            let d = basis_funs_derivatives(x, span, &knots.view(), k, 3);
+            let b = basis_funs(x, span, &knots.view(), k);
+            for j in 0..=k {
+                let idx = span - k + j;
+                assert!(idx < n);
+                let elem =
+                    BSpline::basis_element(k, idx, &knots.view(), ExtrapolateMode::Extrapolate)
+                        .expect("basis element");
+                let v = elem.evaluate(x).expect("value");
+                assert!((b[j] - v).abs() < 1e-13, "x={x} j={j}: {} vs {v}", b[j]);
+                assert!((d[[0, j]] - v).abs() < 1e-13);
+                for m in 1..=3 {
+                    let want = elem.derivative(x, m).expect("derivative");
+                    let got = d[[m, j]];
+                    assert!(
+                        (got - want).abs() <= 1e-10 * (1.0 + want.abs()),
+                        "x={x} j={j} m={m}: {got} vs {want}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
-    fn test_evaluate_bispline() {
-        // Create a bilinear B-spline surface (kx=1, ky=1)
+    fn bilinear_corners_and_clamping() {
         let knots_x = array![0.0, 0.0, 1.0, 1.0];
         let knots_y = array![0.0, 0.0, 1.0, 1.0];
-        let coeffs = array![0.0, 0.0, 0.0, 1.0]; // Only the top-right control point is 1.0
-
-        // Test at corners
-        let val_00 = evaluate_bispline(
-            0.0,
-            0.0,
-            &knots_x.view(),
-            &knots_y.view(),
-            &coeffs.view(),
-            1,
-            1,
-        );
-        let val_01 = evaluate_bispline(
-            0.0,
-            1.0,
-            &knots_x.view(),
-            &knots_y.view(),
-            &coeffs.view(),
-            1,
-            1,
-        );
-        let val_10 = evaluate_bispline(
-            1.0,
-            0.0,
-            &knots_x.view(),
-            &knots_y.view(),
-            &coeffs.view(),
-            1,
-            1,
-        );
-        let val_11 = evaluate_bispline(
-            1.0,
-            1.0,
-            &knots_x.view(),
-            &knots_y.view(),
-            &coeffs.view(),
-            1,
-            1,
-        );
-
-        assert_relative_eq!(val_00, 0.0, epsilon = 1e-10);
-        assert_relative_eq!(val_01, 0.0, epsilon = 1e-10);
-        assert_relative_eq!(val_10, 0.0, epsilon = 1e-10);
-        assert_relative_eq!(val_11, 1.0, epsilon = 1e-10);
-
-        // Test at middle
-        let val_mid = evaluate_bispline(
-            0.5,
-            0.5,
-            &knots_x.view(),
-            &knots_y.view(),
-            &coeffs.view(),
-            1,
-            1,
-        );
-        assert_relative_eq!(val_mid, 0.25, epsilon = 1e-10);
+        let coeffs = array![0.0, 0.0, 0.0, 1.0];
+        let ev = |x: f64, y: f64| {
+            evaluate_bispline(x, y, &knots_x.view(), &knots_y.view(), &coeffs.view(), 1, 1)
+        };
+        assert_eq!(ev(0.0, 0.0), 0.0);
+        assert_eq!(ev(1.0, 1.0), 1.0);
+        assert!((ev(0.5, 0.5) - 0.25).abs() < 1e-15);
+        // outside: the nearest boundary point
+        assert_eq!(ev(2.0, 3.0), 1.0);
+        assert!((ev(-1.0, 0.5) - 0.0).abs() < 1e-15);
+        assert!(ev(f64::NAN, 0.5).is_nan());
     }
 
     #[test]
-    fn test_integrate_bispline() {
-        // Create a constant B-spline surface (value = 1.0)
+    fn integral_of_bilinear_patch_is_exact() {
         let knots_x = array![0.0, 0.0, 1.0, 1.0];
         let knots_y = array![0.0, 0.0, 1.0, 1.0];
-        let coeffs = array![1.0, 1.0, 1.0, 1.0]; // All control points are 1.0
-
-        // Integrate over [0,1] x [0,1]
-        let integral = integrate_bispline(
-            0.0,
-            1.0,
-            0.0,
-            1.0,
-            &knots_x.view(),
-            &knots_y.view(),
-            &coeffs.view(),
-            1,
-            1,
-            Some(5),
-        );
-
-        // For a linear B-spline (degree 1), with 4 control points all set to 1.0,
-        // the integral might be different than expected due to the basis functions
-        // The actual value depends on the B-spline basis normalization
-        assert!(
-            integral > 0.0 && integral < 10.0,
-            "Integral should be positive and reasonable: {}",
-            integral
-        );
-        assert!(integral.is_finite()); // Basic check that we get a valid number
-
-        // Test integration over a smaller area
-        let integral_half = integrate_bispline(
-            0.0,
-            0.5,
-            0.0,
-            0.5,
-            &knots_x.view(),
-            &knots_y.view(),
-            &coeffs.view(),
-            1,
-            1,
-            Some(5),
-        );
-
-        // The integral over a quarter of the domain should be roughly 1/4 of the full integral
-        assert!(
-            integral_half > 0.0 && integral_half < integral,
-            "Quarter domain integral should be positive and less than full: {} vs {}",
-            integral_half,
-            integral
-        );
-        assert!(integral_half.is_finite()); // Basic check that we get a valid number
+        // s(x, y) = x y
+        let coeffs = array![0.0, 0.0, 0.0, 1.0];
+        let int = |a: f64, b: f64, c: f64, d: f64| {
+            integrate_bispline(
+                a,
+                b,
+                c,
+                d,
+                &knots_x.view(),
+                &knots_y.view(),
+                &coeffs.view(),
+                1,
+                1,
+                None,
+            )
+        };
+        assert!((int(0.0, 1.0, 0.0, 1.0) - 0.25).abs() < 1e-15);
+        assert!((int(0.0, 0.5, 0.0, 0.5) - 1.0 / 64.0).abs() < 1e-15);
+        // clipped to the box and sign of reversed bounds
+        assert!((int(-3.0, 5.0, 0.0, 1.0) - 0.25).abs() < 1e-15);
+        assert!((int(1.0, 0.0, 0.0, 1.0) + 0.25).abs() < 1e-15);
+        assert_eq!(int(2.0, 3.0, 0.0, 1.0), 0.0);
     }
 }

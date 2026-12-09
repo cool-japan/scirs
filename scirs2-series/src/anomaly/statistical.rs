@@ -213,46 +213,39 @@ impl GESD {
     /// lambda_i = (n - i) * t / sqrt((n - i - 1 + t^2)(n - i + 1))
     fn critical_value(&self, n: usize, i: usize) -> f64 {
         let ni = (n - i) as f64; // remaining sample size
-        let p = 1.0 - self.alpha / (2.0 * ni);
+                                 // Upper-tail probability of the critical t value (kept as a tail so that no `1 - p`
+                                 // cancellation is incurred for small alpha)
+        let tail = self.alpha / (2.0 * ni);
         // Approximate t quantile using normal approximation for large n
         let df = ni - 2.0; // degrees of freedom
-        if df <= 0.0 {
+        if df <= 0.0 || tail <= 0.0 {
             return f64::INFINITY;
         }
-        let t = Self::approx_t_quantile(p, df);
+        let t = Self::approx_t_quantile(tail, df);
         // Standard GESD critical value: lambda = (n_i - 1) * t / sqrt((n_i - 2 + t^2) * n_i)
         let denom = ((ni - 2.0 + t * t) * ni).sqrt().max(1e-15);
         (ni - 1.0) * t / denom
     }
 
-    /// Approximate t quantile using Wilson-Hilferty transformation
-    fn approx_t_quantile(p: f64, df: f64) -> f64 {
-        // Normal quantile approximation (Abramowitz & Stegun)
-        let z = Self::normal_quantile(p);
+    /// Approximate upper-tail t quantile `t_{1 - tail, df}` via the Cornish-Fisher expansion
+    /// around the exact normal quantile `z = Φ⁻¹(1 - tail)`.
+    fn approx_t_quantile(tail: f64, df: f64) -> f64 {
+        let z = scirs2_core::numeric::erf::norm_isf(tail);
         let g1 = (z.powi(3) + z) / (4.0 * df);
         let g2 = (5.0 * z.powi(5) + 16.0 * z.powi(3) + 3.0 * z) / (96.0 * df * df);
         (z + g1 + g2).max(0.0)
     }
 
-    /// Standard normal quantile (Beasley-Springer-Moro algorithm)
-    fn normal_quantile(p: f64) -> f64 {
-        let p = p.clamp(1e-10, 1.0 - 1e-10);
-        // Rational approximation (Abramowitz & Stegun 26.2.17)
-        let t = (-2.0 * (p.min(1.0 - p)).ln()).sqrt();
-        let c = [2.515517, 0.802853, 0.010328];
-        let d = [1.432788, 0.189269, 0.001308];
-        let num = c[0] + c[1] * t + c[2] * t * t;
-        let den = 1.0 + d[0] * t + d[1] * t * t + d[2] * t * t * t;
-        let z = t - num / den;
-        if p >= 0.5 {
-            z
-        } else {
-            -z
-        }
-    }
-
     /// Run the GESD test
+    ///
+    /// Returns `Err(InvalidInput)` naming `alpha` unless the significance level lies in the
+    /// open interval `(0, 1)` (NaN included).
     pub fn test(&self, data: &[f64]) -> Result<GESDResult> {
+        if !crate::utils::normal_quantile::in_open_unit(self.alpha) {
+            return Err(TimeSeriesError::InvalidInput(
+                crate::utils::normal_quantile::open_unit_message("alpha", self.alpha),
+            ));
+        }
         let n = data.len();
         if n < self.max_outliers + 3 {
             return Err(TimeSeriesError::InsufficientData {
@@ -999,5 +992,29 @@ mod tests {
         });
         let result = forest.fit_detect(&data).expect("IsolationForestTS failed");
         assert_eq!(result.scores.len(), 200);
+    }
+}
+
+#[cfg(test)]
+mod inverse_normal_tests {
+    use super::*;
+
+    // approx_t_quantile(tail, df) = z + (z^3 + z) / (4 df) + (5 z^5 + 16 z^3 + 3 z) / (96 df^2), z = q(p)
+    // python3 -I -c "from mpmath import mp, mpf, erfinv; mp.dps = 50;
+    //   z = mp.sqrt(2) * erfinv(2 * mpf(0.975) - 1); df = mpf(10);
+    //   print(mp.nstr(z + (z**3 + z) / (4 * df) + (5 * z**5 + 16 * z**3 + 3 * z) / (96 * df**2), 20))"
+    // (mpmath 1.3.0) -> 2.2254160937273061102 ; df = 40 -> 2.0210348269323551512
+    #[test]
+    fn cornish_fisher_t_quantile_uses_exact_normal_quantile() {
+        let got10 = GESD::approx_t_quantile(0.025, 10.0);
+        let got40 = GESD::approx_t_quantile(0.025, 40.0);
+        assert!(
+            ((got10 - 2.2254160937273061) / 2.2254160937273061).abs() < 1e-12,
+            "got {got10}"
+        );
+        assert!(
+            ((got40 - 2.0210348269323552) / 2.0210348269323552).abs() < 1e-12,
+            "got {got40}"
+        );
     }
 }

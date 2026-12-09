@@ -17,6 +17,7 @@
 //! | Batch q-UCB | Batch UCB via fantasized observations |
 
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
+use scirs2_core::numeric::erf::{norm_cdf, norm_pdf};
 use scirs2_core::random::rngs::StdRng;
 use scirs2_core::random::{Rng, RngExt, SeedableRng};
 
@@ -57,31 +58,7 @@ pub trait AcquisitionFn: Send + Sync {
 // Standard normal CDF and PDF helpers
 // ---------------------------------------------------------------------------
 
-/// Approximation of the error function using Abramowitz & Stegun 7.1.26.
-fn erf_approx(x: f64) -> f64 {
-    let a1 = 0.254829592_f64;
-    let a2 = -0.284496736_f64;
-    let a3 = 1.421413741_f64;
-    let a4 = -1.453152027_f64;
-    let a5 = 1.061405429_f64;
-    let p = 0.3275911_f64;
-
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let x_abs = x.abs();
-    let t = 1.0 / (1.0 + p * x_abs);
-    let poly = (((a5 * t + a4) * t + a3) * t + a2) * t + a1;
-    sign * (1.0 - poly * t * (-x_abs * x_abs).exp())
-}
-
-/// Standard normal CDF: Phi(z).
-fn norm_cdf(z: f64) -> f64 {
-    0.5 * (1.0 + erf_approx(z / std::f64::consts::SQRT_2))
-}
-
-/// Standard normal PDF: phi(z).
-fn norm_pdf(z: f64) -> f64 {
-    (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt()
-}
+// `norm_cdf` / `norm_pdf` come from `scirs2_core::numeric::erf` (relative accuracy in both tails).
 
 // ---------------------------------------------------------------------------
 // Expected Improvement (EI)
@@ -564,6 +541,42 @@ fn hash_array_view(x: &ArrayView1<f64>) -> u64 {
     h
 }
 
+/// Independent far-tail reference for the tests of every Expected-Improvement /
+/// probability-of-improvement copy in the crate (continued fraction for the Mills
+/// ratio, no `erf` involved).
+#[cfg(test)]
+pub(crate) mod tail_reference {
+    /// `Phi(-8)` (mpmath: `ncdf(-8)`).
+    pub const CDF_AT_MINUS_8: f64 = 6.220_960_574_271_784e-16;
+    /// `phi(-8) + (-8) Phi(-8)` (mpmath), the expected improvement per unit sigma at `z = -8`.
+    pub const EI_PER_SIGMA_AT_MINUS_8: f64 = 7.550_262_411_946_499e-17;
+
+    /// `R(t) = t + 1/(t + 2/(t + 3/(t + ...)))`, so that `Phi(-t) = phi(t) / R(t)` for `t > 0`.
+    fn mills_denominator(t: f64) -> f64 {
+        let mut d = t;
+        for k in (1..300).rev() {
+            d = t + (k as f64 + 1.0) / d;
+        }
+        t + 1.0 / d
+    }
+
+    fn pdf(t: f64) -> f64 {
+        (-0.5 * t * t).exp() / (2.0 * std::f64::consts::PI).sqrt()
+    }
+
+    /// `Phi(-t)` for `t >= 5`.
+    pub fn lower_tail_cdf(t: f64) -> f64 {
+        pdf(t) / mills_denominator(t)
+    }
+
+    /// `E[max(-t + Z, 0)]`-style improvement per unit sigma at `z = -t`:
+    /// `phi(t) - t Phi(-t) = phi(t) (R - t) / R` (no cancellation), for `t >= 5`.
+    pub fn ei_per_sigma(t: f64) -> f64 {
+        let r = mills_denominator(t);
+        pdf(t) * (r - t) / r
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -780,6 +793,87 @@ mod tests {
         assert!((norm_cdf(10.0) - 1.0).abs() < 1e-10);
         // phi(0) = 1/sqrt(2*pi)
         assert!((norm_pdf(0.0) - 1.0 / (2.0 * std::f64::consts::PI).sqrt()).abs() < 1e-10);
+    }
+
+    /// Drive an acquisition function with a surrogate prediction whose standardised
+    /// improvement is exactly `-8` and return `(best, sigma, z_realised)`:
+    /// `best = mu + xi - 8 sigma` for the (mu, sigma) the GP predicts at `x`.
+    fn tail_setup(gp: &GpSurrogate, x: &ArrayView1<f64>, xi: f64) -> (f64, f64, f64) {
+        let (mu, sigma) = gp.predict_single(x).expect("predict ok");
+        assert!(
+            sigma > 1e-3,
+            "test needs a non-degenerate prediction, sigma = {sigma}"
+        );
+        let best = mu + xi - 8.0 * sigma;
+        let z = (best - mu - xi) / sigma;
+        assert!((z + 8.0).abs() < 1e-12, "z = {z}");
+        (best, sigma, z)
+    }
+
+    #[test]
+    fn test_far_lower_tail_expected_improvement() {
+        // Truth (mpmath 1.3.0, 40 digits):
+        //   from mpmath import mp, ncdf, npdf; mp.dps = 40
+        //   ncdf(-8)                  = 6.220960574271784123515995e-16
+        //   npdf(-8)                  = 5.052271083536892287950185e-15
+        //   npdf(-8) + (-8)*ncdf(-8)  = 7.550262411946498913738848e-17   (EI / sigma at z = -8)
+        // The acquisition function is driven through the GP: best = mu + xi - 8 sigma.
+        let gp = fitted_gp();
+        let x = array![10.0];
+        for xi in [0.0, 0.01] {
+            let (best, sigma, z) = tail_setup(&gp, &x.view(), xi);
+            let ei = ExpectedImprovement::new(best, xi)
+                .evaluate(&x.view(), &gp)
+                .expect("eval ok");
+            // z = -8 up to one rounding of `best`; d ln(EI)/dz ~ 8, so 1e-12 is safe.
+            let rel = ((ei / sigma - tail_reference::EI_PER_SIGMA_AT_MINUS_8)
+                / tail_reference::EI_PER_SIGMA_AT_MINUS_8)
+                .abs();
+            assert!(
+                rel < 1e-12,
+                "xi = {xi}: EI/sigma = {:e}, rel err {rel:e}",
+                ei / sigma
+            );
+            // And against the independent continued-fraction value at the realised z.
+            let want = sigma * tail_reference::ei_per_sigma(-z);
+            assert!(((ei - want) / want).abs() < 1e-12, "EI {ei:e} vs {want:e}");
+        }
+    }
+
+    #[test]
+    fn test_far_lower_tail_probability_of_improvement() {
+        let gp = fitted_gp();
+        let x = array![10.0];
+        let (best, _sigma, z) = tail_setup(&gp, &x.view(), 0.01);
+        let pi = ProbabilityOfImprovement::new(best, 0.01)
+            .evaluate(&x.view(), &gp)
+            .expect("eval ok");
+        let rel = ((pi - tail_reference::CDF_AT_MINUS_8) / tail_reference::CDF_AT_MINUS_8).abs();
+        assert!(rel < 1e-12, "PI = {pi:e}, rel err {rel:e}");
+        let want = tail_reference::lower_tail_cdf(-z);
+        assert!(((pi - want) / want).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_tail_reference_matches_mpmath() {
+        // Self-check of the continued-fraction reference used by the tail tests:
+        //   ncdf(-5) = 2.86651571879193911673752e-7, ncdf(-6.5) = 4.01600058385911780835e-11,
+        //   ncdf(-12) = 1.77648211207767899770e-33
+        for (t, want) in [
+            (5.0, 2.866_515_718_791_939e-7),
+            (6.5, 4.016_000_583_859_118e-11),
+            (8.0, tail_reference::CDF_AT_MINUS_8),
+            (12.0, 1.776_482_112_077_679e-33),
+        ] {
+            let got = tail_reference::lower_tail_cdf(t);
+            assert!(
+                ((got - want) / want).abs() < 1e-13,
+                "t = {t}: {got:e} vs {want:e}"
+            );
+        }
+        let got = tail_reference::ei_per_sigma(8.0);
+        let want = tail_reference::EI_PER_SIGMA_AT_MINUS_8;
+        assert!(((got - want) / want).abs() < 1e-13, "{got:e} vs {want:e}");
     }
 
     #[test]

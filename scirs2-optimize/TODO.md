@@ -1,8 +1,12 @@
 # scirs2-optimize TODO
 
-## Status: v0.6.5 (last updated 2026-07-31)
+## Status: v0.6.6 (released 2026-12-09)
 
-Untouched by this release's fix work (no optimize-specific changes shipped in 0.6.3, 0.6.4, or 0.6.5); the
+**0.6.6:** the Bayesian-optimisation acquisition functions (EI, PI, constrained, multi-fidelity, transfer, SMAC, global, NAS predictor, ...) use the tail-accurate `scirs2_core::numeric::erf` Phi / phi instead of private approximations. See CHANGELOG.md `[0.6.6]`.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 2034 passed / 2 skipped with default features; 2070 passed / 1 skipped with `--all-features`.
+
+Untouched by the 0.6.5 release's fix work (no optimize-specific changes shipped in 0.6.3, 0.6.4, or 0.6.5); the
 test-suite results and verification notes below (from the 0.6.2 release) remain accurate for
 0.6.3, 0.6.4, and 0.6.5 since the crate source is unchanged.
 

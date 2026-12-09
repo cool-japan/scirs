@@ -238,6 +238,11 @@ where
     where
         T: IntegrableFunction<F>,
     {
+        // Reject an invalid confidence level before doing any work.
+        crate::level_validation::check_open_unit(
+            "config.confidence_level",
+            self.config.confidence_level,
+        )?;
         let start_time = std::time::Instant::now();
         let (lower_bounds, upper_bounds) = function.bounds();
         let _dimension = function.dimension();
@@ -308,7 +313,7 @@ where
         }
 
         // Compute confidence interval
-        let z_score = self.get_z_score(self.config.confidence_level);
+        let z_score = self.get_z_score(self.config.confidence_level)?;
         let margin = F::from(z_score).expect("Failed to convert to float") * current_error;
         let confidence_interval = (current_estimate - margin, current_estimate + margin);
 
@@ -738,15 +743,13 @@ where
         Ok(())
     }
 
-    /// Get z-score for confidence level
-    fn get_z_score(&self, confidence_level: f64) -> f64 {
-        // Simplified z-score lookup
-        match confidence_level {
-            x if x >= 0.99 => 2.576,
-            x if x >= 0.95 => 1.96,
-            x if x >= 0.90 => 1.645,
-            _ => 1.96,
-        }
+    /// Two-sided z-score `Phi^{-1}((1 + c) / 2)` for confidence level `c`.
+    ///
+    /// Errors when `c` is not in the open interval `(0, 1)` (or is NaN); it
+    /// used to fall back silently to the 95% value.
+    fn get_z_score(&self, confidence_level: f64) -> StatsResult<f64> {
+        let level = crate::level_validation::check_open_unit("confidence_level", confidence_level)?;
+        Ok(scirs2_core::numeric::erf::norm_isf((1.0 - level) / 2.0))
     }
 
     /// Estimate convergence rate

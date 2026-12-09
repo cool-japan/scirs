@@ -116,7 +116,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! scirs2-core = { version = "0.6.5", features = ["simd", "parallel"] }
+//! scirs2-core = { version = "0.6.6", features = ["simd", "parallel"] }
 //! ```
 //!
 //! ### SIMD Operations
@@ -136,18 +136,15 @@
 //! ### Parallel Processing
 //!
 //! ```rust
-//! # #[cfg(feature = "parallel")]
-//! # {
 //! use scirs2_core::parallel_ops::*;
 //!
-//! // Parallel iteration over chunks
+//! // Iteration over chunks: on Rayon with the `parallel` feature, on the
+//! // calling thread without it.
 //! let data = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 //! par_chunks(&data, 3).for_each(|chunk| {
-//!     // Process each chunk in parallel
 //!     let sum: i32 = chunk.iter().sum();
 //!     println!("Chunk sum: {}", sum);
 //! });
-//! # }
 //! ```
 //!
 //! ### Input Validation
@@ -360,7 +357,7 @@
 //!
 //! ## 🔒 Version
 //!
-//! Current version: **0.6.5**
+//! Current version: **0.6.6**
 //!
 //! ## 📚 Examples
 //!
@@ -433,7 +430,8 @@ pub mod ndarray_ext;
 pub mod numeric;
 #[cfg(feature = "parallel")]
 pub mod parallel;
-#[cfg(feature = "parallel")]
+// Always compiled: with `parallel` it re-exports Rayon, without it the same
+// names are sequential stand-ins (see the module documentation).
 pub mod parallel_ops;
 pub mod performance;
 pub mod performance_optimization;

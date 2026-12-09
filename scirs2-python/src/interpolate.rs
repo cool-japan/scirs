@@ -11,8 +11,16 @@ use scirs2_numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 
 use scirs2_interpolate::interp1d::{ExtrapolateMode, Interp1d, InterpolationMethod};
 use scirs2_interpolate::interp2d::{Interp2d, Interp2dKind};
-use scirs2_interpolate::spline::CubicSpline;
+use scirs2_interpolate::spline::{cubic_spline_scipy, CubicSpline};
 use scirs2_interpolate::{RBFInterpolator, RBFKernel};
+
+/// `ValueError` for an option string that names nothing: an unknown name must not select a
+/// default silently (a misspelt kernel used to give a Gaussian fit without a word).
+fn unknown_option(option: &str, given: &str, accepted: &str) -> PyErr {
+    pyo3::exceptions::PyValueError::new_err(format!(
+        "unknown {option} '{given}'; expected one of {accepted}"
+    ))
+}
 
 /// 1D interpolation class
 #[pyclass(name = "Interp1d")]
@@ -28,7 +36,10 @@ impl PyInterp1d {
     /// - x: x coordinates (must be sorted)
     /// - y: y coordinates
     /// - method: 'linear', 'nearest', 'cubic', or 'pchip'
-    /// - extrapolate: 'error', 'const', or 'extrapolate'
+    /// - extrapolate: 'error' (a query outside the data is an error), 'nearest' (the value at
+    ///   the nearest end point) or 'extrapolate'
+    ///
+    /// An unknown `method` or `extrapolate` string raises `ValueError`.
     #[new]
     #[pyo3(signature = (x, y, method="linear", extrapolate="error"))]
     fn new(
@@ -46,13 +57,26 @@ impl PyInterp1d {
             "linear" => InterpolationMethod::Linear,
             "cubic" => InterpolationMethod::Cubic,
             "pchip" => InterpolationMethod::Pchip,
-            _ => InterpolationMethod::Linear,
+            other => {
+                return Err(unknown_option(
+                    "method",
+                    other,
+                    "'linear', 'nearest', 'cubic', 'pchip'",
+                ))
+            }
         };
 
         let extrapolate_mode = match extrapolate.to_lowercase().as_str() {
+            "error" => ExtrapolateMode::Error,
             "nearest" => ExtrapolateMode::Nearest,
             "extrapolate" => ExtrapolateMode::Extrapolate,
-            _ => ExtrapolateMode::Error,
+            other => {
+                return Err(unknown_option(
+                    "extrapolate",
+                    other,
+                    "'error', 'nearest', 'extrapolate'",
+                ))
+            }
         };
 
         let interp = Interp1d::new(&x_arr.view(), &y_arr.view(), method, extrapolate_mode)
@@ -94,7 +118,11 @@ impl PyCubicSpline {
     /// Parameters:
     /// - x: x coordinates (must be sorted, strictly increasing)
     /// - y: y coordinates
-    /// - bc_type: boundary condition type ('natural', 'not-a-knot', 'clamped', 'periodic')
+    /// - bc_type: boundary condition type, with the meaning each name has in
+    ///   `scipy.interpolate.CubicSpline`: 'natural' (zero second derivative at
+    ///   both ends), 'not-a-knot', 'clamped' (zero first derivative at both
+    ///   ends) or 'periodic' (needs `y[0] == y[-1]`). The default is 'natural';
+    ///   SciPy's default is 'not-a-knot'.
     #[new]
     #[pyo3(signature = (x, y, bc_type="natural"))]
     fn new(x: PyReadonlyArray1<f64>, y: PyReadonlyArray1<f64>, bc_type: &str) -> PyResult<Self> {
@@ -103,16 +131,16 @@ impl PyCubicSpline {
         let x_arr = Array1_17::from_vec(x_vec);
         let y_arr = Array1_17::from_vec(y_vec);
 
-        let spline = match bc_type.to_lowercase().as_str() {
-            "natural" | "not-a-knot" | "periodic" => CubicSpline::new(&x_arr.view(), &y_arr.view())
-                .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e}")))?,
-            _ => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "Unsupported boundary condition: {}",
-                    bc_type
-                )));
-            }
-        };
+        // One constructor per boundary condition: an unknown name is an error
+        // there, and no name is silently built as a natural spline.
+        let spline = cubic_spline_scipy(
+            &x_arr.view(),
+            &y_arr.view(),
+            bc_type.to_lowercase().as_str(),
+            None,
+            false,
+        )
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e}")))?;
 
         Ok(PyCubicSpline { spline })
     }
@@ -192,7 +220,8 @@ impl PyInterp2d {
     /// - x: x coordinates (must be sorted)
     /// - y: y coordinates (must be sorted)
     /// - z: z values with shape (len(y), len(x))
-    /// - kind: interpolation method ('linear', 'cubic', 'quintic')
+    /// - kind: interpolation method ('linear', 'cubic', 'quintic'); any other string raises
+    ///   `ValueError`
     #[new]
     #[pyo3(signature = (x, y, z, kind="linear"))]
     fn new(
@@ -219,7 +248,13 @@ impl PyInterp2d {
             "linear" => Interp2dKind::Linear,
             "cubic" => Interp2dKind::Cubic,
             "quintic" => Interp2dKind::Quintic,
-            _ => Interp2dKind::Linear,
+            other => {
+                return Err(unknown_option(
+                    "kind",
+                    other,
+                    "'linear', 'cubic', 'quintic'",
+                ))
+            }
         };
 
         let interp = Interp2d::new(&x_arr.view(), &y_arr.view(), &z_arr_17.view(), interp_kind)
@@ -311,8 +346,13 @@ impl PyRBFInterpolator {
     /// - points: Training data points, shape (n_samples, n_features)
     /// - values: Training data values, shape (n_samples,)
     /// - kernel: Kernel type - 'gaussian', 'multiquadric', 'inverse_multiquadric',
-    ///           'thin_plate_spline', 'linear', 'cubic' (default: 'gaussian')
+    ///           'thin_plate_spline', 'linear', 'cubic', 'quintic' (default: 'gaussian');
+    ///           any other string raises `ValueError`
     /// - epsilon: Shape parameter for the kernel (default: 1.0)
+    ///
+    /// The kernel system is solved directly and without hidden regularization: a numerically
+    /// singular system (duplicate points, a Gaussian that is far too wide for the spacing of
+    /// the points) raises `ValueError` with a message that says what to change.
     #[new]
     #[pyo3(signature = (points, values, kernel="gaussian", epsilon=1.0))]
     fn new(
@@ -340,7 +380,15 @@ impl PyRBFInterpolator {
             "thin_plate_spline" | "thin-plate-spline" => RBFKernel::ThinPlateSpline,
             "linear" => RBFKernel::Linear,
             "cubic" => RBFKernel::Cubic,
-            _ => RBFKernel::Gaussian,
+            "quintic" => RBFKernel::Quintic,
+            other => {
+                return Err(unknown_option(
+                    "kernel",
+                    other,
+                    "'gaussian', 'multiquadric', 'inverse_multiquadric', 'thin_plate_spline', \
+                     'linear', 'cubic', 'quintic'",
+                ))
+            }
         };
 
         let interp = RBFInterpolator::new(&pts_17.view(), &vals_17.view(), rbf_kernel, epsilon)

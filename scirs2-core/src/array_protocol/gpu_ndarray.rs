@@ -311,7 +311,9 @@ impl GpuNdarray<f32> {
             .map_err(|_| GpuError::Other("channel closed".into()))?
             .map_err(|e| GpuError::Other(format!("map_async failed: {e:?}")))?;
 
-        let mapped = slice.get_mapped_range();
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| GpuError::Other(format!("get_mapped_range failed: {e:?}")))?;
         let result: Vec<f32> = mapped
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -781,7 +783,9 @@ impl GpuNdarray<f32> {
             .map_err(|_| GpuError::Other("channel closed".into()))?
             .map_err(|e| GpuError::Other(format!("map_async: {e:?}")))?;
 
-        let mapped = slice.get_mapped_range();
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| GpuError::Other(format!("get_mapped_range failed: {e:?}")))?;
         let total: f32 = mapped
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))

@@ -302,12 +302,20 @@ impl MemoryTracker {
         self.inner
             .deallocation_count
             .fetch_add(1, Ordering::Relaxed);
-        // Saturating subtract to avoid underflow
-        let _ = self.inner.current_bytes.fetch_update(
+        // Saturating subtract to avoid underflow: a compare-and-swap loop (what
+        // `fetch_update` with a closure that always returns `Some` does; that method is
+        // deprecated from Rust 1.100 on, and its replacement does not exist on older
+        // compilers)
+        let counter = &self.inner.current_bytes;
+        let mut current = counter.load(Ordering::Relaxed);
+        while let Err(actual) = counter.compare_exchange_weak(
+            current,
+            current.saturating_sub(bytes),
             Ordering::Relaxed,
             Ordering::Relaxed,
-            |current| Some(current.saturating_sub(bytes)),
-        );
+        ) {
+            current = actual;
+        }
     }
 
     /// Get the current live bytes.

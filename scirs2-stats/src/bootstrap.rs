@@ -60,47 +60,14 @@ fn quantile_f64(sorted: &[f64], q: f64) -> f64 {
     sorted[lo.min(sorted.len() - 1)] * (1.0 - frac) + sorted[hi.min(sorted.len() - 1)] * frac
 }
 
-/// Standard normal CDF (Abramowitz & Stegun approximation).
+/// Standard normal CDF (`scirs2_core::numeric::erf::norm_cdf`).
 fn norm_cdf(x: f64) -> f64 {
-    if x < -8.0 {
-        return 0.0;
-    }
-    if x > 8.0 {
-        return 1.0;
-    }
-    let t = 1.0 / (1.0 + 0.231_641_9 * x.abs());
-    let d = 0.398_942_28 * (-0.5 * x * x).exp();
-    let p = t
-        * (0.319_381_530
-            + t * (-0.356_563_782
-                + t * (1.781_477_937 + t * (-1.821_255_978 + t * 1.330_274_429))));
-    if x >= 0.0 {
-        1.0 - d * p
-    } else {
-        d * p
-    }
+    scirs2_core::numeric::erf::norm_cdf(x)
 }
 
-/// Standard normal quantile (probit).
+/// Standard normal quantile `Phi^{-1}(p)` (`scirs2_core::numeric::erf::norm_ppf`).
 fn norm_ppf(p: f64) -> f64 {
-    if p <= 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if p >= 1.0 {
-        return f64::INFINITY;
-    }
-    if (p - 0.5).abs() < f64::EPSILON {
-        return 0.0;
-    }
-    let (sign, pp) = if p < 0.5 { (-1.0, p) } else { (1.0, 1.0 - p) };
-    let t = (-2.0 * pp.ln()).sqrt();
-    let c0 = 2.515_517;
-    let c1 = 0.802_853;
-    let c2 = 0.010_328;
-    let d1 = 1.432_788;
-    let d2 = 0.189_269;
-    let d3 = 0.001_308;
-    sign * (t - (c0 + t * (c1 + t * c2)) / (1.0 + t * (d1 + t * (d2 + t * d3))))
+    scirs2_core::numeric::erf::norm_ppf(p)
 }
 
 // ===========================================================================
@@ -193,11 +160,8 @@ where
 
     let n_boot = n_bootstrap.unwrap_or(1000);
     let conf = confidence_level.unwrap_or(0.95);
-    if conf <= 0.0 || conf >= 1.0 {
-        return Err(StatsError::InvalidArgument(
-            "confidence_level must be in (0, 1)".to_string(),
-        ));
-    }
+    // Rejects NaN as well (`x <= 0 || x >= 1` let it through).
+    crate::level_validation::check_open_unit("confidence_level", conf)?;
 
     let data_f64: Vec<f64> = x
         .iter()
@@ -315,11 +279,8 @@ where
 
     let n_boot = n_bootstrap.unwrap_or(2000);
     let conf = confidence_level.unwrap_or(0.95);
-    if conf <= 0.0 || conf >= 1.0 {
-        return Err(StatsError::InvalidArgument(
-            "confidence_level must be in (0, 1)".to_string(),
-        ));
-    }
+    // Rejects NaN as well (`x <= 0 || x >= 1` let it through).
+    crate::level_validation::check_open_unit("confidence_level", conf)?;
 
     let data_f64: Vec<f64> = x
         .iter()
@@ -368,7 +329,7 @@ where
     // Adjusted quantiles
     let alpha = 1.0 - conf;
     let z_alpha_lower = norm_ppf(alpha / 2.0);
-    let z_alpha_upper = norm_ppf(1.0 - alpha / 2.0);
+    let z_alpha_upper = scirs2_core::numeric::erf::norm_isf(alpha / 2.0);
 
     let adjusted_lower = {
         let num = z0 + z_alpha_lower;
@@ -1010,7 +971,7 @@ mod tests {
             let z = norm_ppf(p);
             let p_back = norm_cdf(z);
             assert!(
-                (p - p_back).abs() < 0.02,
+                (p - p_back).abs() < 4e-16,
                 "roundtrip failed for p={}: z={}, p_back={}",
                 p,
                 z,

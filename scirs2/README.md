@@ -3,7 +3,7 @@
 [![crates.io](https://img.shields.io/crates/v/scirs2.svg)](https://crates.io/crates/scirs2)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](../LICENSE)
 [![Documentation](https://img.shields.io/docsrs/scirs2)](https://docs.rs/scirs2)
-[![Version](https://img.shields.io/badge/version-0.6.5-green.svg)]()
+[![Version](https://img.shields.io/badge/version-0.6.6-green.svg)]()
 
 `scirs2` is the **all-in-one convenience meta-crate** for the SciRS2 scientific computing ecosystem. It re-exports the complete set of SciRS2 sub-crates through a unified interface, so you can depend on a single crate and enable only the domains you need via Cargo feature flags.
 
@@ -11,36 +11,38 @@ If you prefer minimal compile times and finer dependency control, use the indivi
 
 **v0.6.4:** resumes publishing after being skipped at 0.6.3 — this crate's optional `scirs2-wasm` dependency needed a resolvable `0.6.3` release that didn't exist (an `oxifft` wasm32 `compile_error!` blocked it), which blocked this meta-crate's own publish in turn. Both catch up together at 0.6.4.
 
+**0.6.6:** `special_fns::erf` and `erfc` of the umbrella crate use the exact `scirs2-core` kernels (they were the three-term Abramowitz-Stegun 7.1.26 approximation). See CHANGELOG.md `[0.6.6]`.
+
 ## Installation
 
 Add the meta-crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-scirs2 = "0.6.5"
+scirs2 = "0.6.6"
 ```
 
 With only the sub-crates you need (recommended for production):
 
 ```toml
 [dependencies]
-scirs2 = { version = "0.6.5", default-features = false, features = ["linalg", "stats", "optimize"] }
+scirs2 = { version = "0.6.6", default-features = false, features = ["linalg", "stats", "optimize"] }
 ```
 
 For the complete ecosystem:
 
 ```toml
 [dependencies]
-scirs2 = { version = "0.6.5", features = ["full"] }
+scirs2 = { version = "0.6.6", features = ["full"] }
 ```
 
 Or depend on individual sub-crates directly for fastest compile times:
 
 ```toml
 [dependencies]
-scirs2-core     = "0.6.5"
-scirs2-linalg   = "0.6.5"
-scirs2-stats    = "0.6.5"
+scirs2-core     = "0.6.6"
+scirs2-linalg   = "0.6.6"
+scirs2-stats    = "0.6.6"
 ```
 
 ## Feature Flags
@@ -284,4 +286,4 @@ See [CONTRIBUTING.md](../CONTRIBUTING.md) for contribution guidelines.
 
 Apache License 2.0. See [LICENSE](../LICENSE) for details.
 
-Copyright COOLJAPAN OU (Team Kitasan)
+Copyright COOLJAPAN OU (Team KitaSan)

@@ -8,6 +8,9 @@ use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::{Debug, Display};
 use std::ops::{AddAssign, SubAssign};
 
+use super::dense::{
+    matrix_norm1, max_abs_entry, pivot_threshold, residual_vector, singular_values, LuFactorization,
+};
 use super::types::{machine_epsilon, StabilityDiagnostics};
 use crate::error::{InterpolateError, InterpolateResult};
 
@@ -151,60 +154,94 @@ where
 }
 
 /// Check if matrix is nearly singular
+///
+/// The matrix is nearly singular when its reciprocal condition number is at rounding level:
+/// either the LU factorization (partial pivoting) meets a pivot `|u_kk| <= n eps max|A|`, or
+/// the 1-norm condition number `||A||_1 ||A^-1||_1` from the LU factors (exact up to 128
+/// unknowns, a lower bound above) is at least
+/// `1 / (n eps)`.  Both criteria are relative to the matrix (invariant under scaling).  A
+/// non-square matrix is reported as singular.
 fn is_nearly_singular<F>(matrix: &ArrayView2<F>) -> bool
 where
-    F: Float + FromPrimitive + std::ops::MulAssign,
+    F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign,
 {
     let n = matrix.nrows();
+    if n == 0 || matrix.ncols() != n {
+        return true;
+    }
+    let lu = match LuFactorization::factor(matrix) {
+        Ok(lu) => lu,
+        Err(_) => return true,
+    };
     let eps = machine_epsilon::<F>();
-    let threshold = eps
-        * F::from(n).expect("Failed to convert to float")
-        * F::from(1000.0)
-            .unwrap_or_else(|| F::from(1000.0).expect("Failed to convert constant to float"));
-
-    // For 2x2 matrices, compute actual determinant
-    if n == 2 {
-        let det = matrix[(0, 0)] * matrix[(1, 1)] - matrix[(0, 1)] * matrix[(1, 0)];
-        return det.abs()
-            < F::from(1e-10)
-                .unwrap_or_else(|| F::from(1e-10).expect("Failed to convert constant to float"));
+    let n_f = F::from_usize(n).unwrap_or_else(F::one);
+    match lu.condition_estimate() {
+        Ok(condition) => !condition.is_finite() || condition * n_f * eps >= F::one(),
+        Err(_) => true,
     }
-
-    // For larger matrices, check diagonal product as approximation
-    let mut diag_product = F::one();
-    for i in 0..n {
-        diag_product *= matrix[(i, i)].abs();
-        if diag_product < threshold {
-            return true;
-        }
-    }
-
-    false
 }
 
-/// Estimate numerical rank of matrix
+/// Estimate the numerical rank of a square matrix
+///
+/// For `n <= 100` this is the number of singular values larger than `n eps sigma_max`; for
+/// larger matrices (where the singular values are not computed) it is the number of LU
+/// pivots (partial pivoting) larger than `n eps max|A|`, which is an upper bound of the rank.
 fn estimate_numerical_rank<F>(matrix: &ArrayView2<F>) -> usize
 where
-    F: Float + FromPrimitive,
+    F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign,
 {
     let n = matrix.nrows();
-    let eps = machine_epsilon::<F>();
-
-    // Simple rank estimation based on diagonal elements
-    // In practice, this would use SVD or QR decomposition
-    let threshold = eps
-        * F::from(n).expect("Failed to convert to float")
-        * F::from(100.0)
-            .unwrap_or_else(|| F::from(100.0).expect("Failed to convert constant to float"));
-
-    let mut rank = 0;
-    for i in 0..n {
-        if matrix[(i, i)].abs() > threshold {
-            rank += 1;
+    if n <= super::condition::SVD_CONDITION_MAX_ORDER {
+        if let Ok(sigma) = singular_values(matrix) {
+            let max = sigma.first().copied().unwrap_or_else(F::zero);
+            let threshold = machine_epsilon::<F>()
+                * F::from_usize(n.max(matrix.ncols())).unwrap_or_else(F::one)
+                * max;
+            return sigma.iter().filter(|s| **s > threshold).count();
         }
     }
+    rank_from_lu_pivots(matrix)
+}
 
-    rank.max(1) // Ensure at least rank 1
+/// Number of pivots larger than `n eps max|A|` in an unpivoted-failure-tolerant LU sweep.
+fn rank_from_lu_pivots<F>(matrix: &ArrayView2<F>) -> usize
+where
+    F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign,
+{
+    let n = matrix.nrows();
+    let threshold = pivot_threshold(n, max_abs_entry(matrix));
+    let mut a = matrix.to_owned();
+    let mut rank = 0;
+    for k in 0..n.min(matrix.ncols()) {
+        let mut row = k;
+        let mut best = a[(k, k)].abs();
+        for i in (k + 1)..n {
+            if a[(i, k)].abs() > best {
+                best = a[(i, k)].abs();
+                row = i;
+            }
+        }
+        if best <= threshold {
+            continue; // skip a negligible column: its pivot does not count
+        }
+        rank += 1;
+        if row != k {
+            for j in 0..a.ncols() {
+                let t = a[(k, j)];
+                a[(k, j)] = a[(row, j)];
+                a[(row, j)] = t;
+            }
+        }
+        let pivot = a[(k, k)];
+        for i in (k + 1)..n {
+            let f = a[(i, k)] / pivot;
+            for j in (k + 1)..a.ncols() {
+                let akj = a[(k, j)];
+                a[(i, j)] -= f * akj;
+            }
+        }
+    }
+    rank
 }
 
 /// Determine appropriate treatment based on edge case analysis
@@ -270,9 +307,17 @@ where
 }
 
 /// Apply iterative refinement to improve solution accuracy
+///
+/// `lu_factors` and `permutation` are the compact LU factors and the row permutation of
+/// `original_matrix` as returned by [`LuFactorization::factors`] /
+/// [`LuFactorization::permutation`] (row `i` of `P A` is row `permutation[i]` of `A`).  The
+/// residual `b - A x` is evaluated in working precision, the correction is obtained from the
+/// factors, and a correction is accepted only if it reduces the residual (infinity norm);
+/// iteration stops when the residual is at rounding level relative to `||A|| ||x|| + ||b||`.
 pub fn iterative_refinement<F>(
     original_matrix: &ArrayView2<F>,
     lu_factors: &ArrayView2<F>,
+    permutation: &[usize],
     original_rhs: &ArrayView1<F>,
     initial_solution: &ArrayView1<F>,
     max_iterations: usize,
@@ -281,59 +326,61 @@ where
     F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign + Clone,
 {
     let n = original_matrix.nrows();
-    let tolerance = machine_epsilon::<F>()
-        * F::from(n).expect("Failed to convert to float")
-        * F::from(100.0)
-            .unwrap_or_else(|| F::from(100.0).expect("Failed to convert constant to float"));
+    if lu_factors.dim() != (n, n) || permutation.len() != n || original_rhs.len() != n {
+        return Err(InterpolateError::ShapeMismatch {
+            expected: format!("{n}x{n} LU factors, permutation and right-hand side of length {n}"),
+            actual: format!(
+                "{}x{} factors, {} permutation entries, {} right-hand side entries",
+                lu_factors.nrows(),
+                lu_factors.ncols(),
+                permutation.len(),
+                original_rhs.len()
+            ),
+            object: "iterative refinement".to_string(),
+        });
+    }
+    let eps = machine_epsilon::<F>();
+    let inf_norm = |v: &Array1<F>| v.iter().fold(F::zero(), |m, x| m.max(x.abs()));
+    let matrix_inf_norm = (0..n).fold(F::zero(), |m, i| {
+        let row_sum = (0..n).fold(F::zero(), |s, j| s + original_matrix[(i, j)].abs());
+        m.max(row_sum)
+    });
 
     let mut solution = initial_solution.to_owned();
-    let mut residual = Array1::zeros(n);
+    let mut residual = residual_vector(original_matrix, &solution.view(), original_rhs);
+    let mut residual_norm = inf_norm(&residual);
 
-    for iteration in 0..max_iterations {
-        // Compute residual: r = b - Ax
-        for i in 0..n {
-            let mut ax_i = F::zero();
-            for j in 0..n {
-                ax_i += original_matrix[(i, j)] * solution[j];
-            }
-            residual[i] = original_rhs[i] - ax_i;
-        }
-
-        // Check convergence
-        let residual_norm = residual
-            .iter()
-            .map(|x| x.abs())
-            .fold(F::zero(), |acc, x| acc.max(x));
-        if residual_norm < tolerance {
+    for _ in 0..max_iterations {
+        let tolerance =
+            eps * (matrix_inf_norm * inf_norm(&solution) + inf_norm(&original_rhs.to_owned()));
+        if residual_norm <= tolerance {
             break;
         }
 
-        // Solve for correction: LU * delta = residual
-        let correction = solve_with_lu_factors(lu_factors, &residual.view())?;
-
-        // Update solution
+        // Solve for correction: L U delta = P residual
+        let correction = solve_with_lu_factors(lu_factors, permutation, &residual.view())?;
+        let mut candidate = solution.clone();
         for i in 0..n {
-            solution[i] += correction[i];
+            candidate[i] += correction[i];
         }
-
-        // Prevent infinite refinement
-        if iteration > max_iterations / 2 {
-            let improvement_ratio = residual_norm / (residual_norm + tolerance);
-            if improvement_ratio
-                > F::from(0.9)
-                    .unwrap_or_else(|| F::from(0.9).expect("Failed to convert constant to float"))
-            {
-                break; // Not converging well enough
-            }
+        let candidate_residual = residual_vector(original_matrix, &candidate.view(), original_rhs);
+        let candidate_norm = inf_norm(&candidate_residual);
+        if candidate_norm < residual_norm {
+            solution = candidate;
+            residual = candidate_residual;
+            residual_norm = candidate_norm;
+        } else {
+            break; // no further improvement possible in working precision
         }
     }
 
     Ok(solution)
 }
 
-/// Solve linear system using precomputed LU factors
+/// Solve linear system using precomputed pivoted LU factors
 fn solve_with_lu_factors<F>(
     lu_factors: &ArrayView2<F>,
+    permutation: &[usize],
     rhs: &ArrayView1<F>,
 ) -> InterpolateResult<Array1<F>>
 where
@@ -341,10 +388,10 @@ where
 {
     let n = lu_factors.nrows();
 
-    // Forward substitution (L * y = b)
+    // Forward substitution (L * y = P b)
     let mut y = Array1::zeros(n);
     for i in 0..n {
-        let mut sum = rhs[i];
+        let mut sum = rhs[permutation[i]];
         for j in 0..i {
             sum -= lu_factors[(i, j)] * y[j];
         }
@@ -360,7 +407,7 @@ where
         }
 
         let diagonal = lu_factors[(i, i)];
-        if diagonal.abs() < machine_epsilon::<F>() {
+        if diagonal == F::zero() {
             return Err(InterpolateError::NumericalInstability {
                 message: format!("Zero diagonal element at position {}", i),
             });
@@ -546,6 +593,59 @@ mod tests {
         assert!((precond[(1, 1)] - 3.0).abs() < 1e-10);
         assert!((inv_precond[(0, 0)] - 0.5).abs() < 1e-10);
         assert!((inv_precond[(1, 1)] - 1.0 / 3.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn nearly_singular_is_scale_free_and_not_a_diagonal_product() {
+        // A diagonal product of tiny entries is not singularity: diag(1e-9 * ones) is perfectly
+        // conditioned however many entries there are, at any scale.
+        for scale in [1.0, 2.0f64.powi(-60), 2.0f64.powi(60)] {
+            let well = Array2::<f64>::eye(40) * (1e-9 * scale);
+            let report = detect_edge_cases(&well.view()).expect("edge cases");
+            assert!(!report.is_nearly_singular, "scale {scale}");
+        }
+        // a genuinely nearly singular matrix (two almost equal rows), at any scale
+        for scale in [1.0, 2.0f64.powi(-60), 2.0f64.powi(60)] {
+            let mut m = Array2::<f64>::eye(5);
+            for j in 0..5 {
+                m[(4, j)] = m[(3, j)];
+            }
+            m[(4, 4)] += 1e-17;
+            let m = m * scale;
+            let report = detect_edge_cases(&m.view()).expect("edge cases");
+            assert!(report.is_nearly_singular, "scale {scale}");
+        }
+        // a 2x2 matrix with a tiny determinant that is well conditioned (diag(1e-6, 1e-6))
+        let tiny = Array2::from_diag(&scirs2_core::ndarray::array![1e-6, 1e-6]);
+        assert!(
+            !detect_edge_cases(&tiny.view())
+                .expect("edge cases")
+                .is_nearly_singular
+        );
+    }
+
+    #[test]
+    fn iterative_refinement_uses_the_row_permutation() {
+        // needs pivoting: a zero leading entry
+        let a = Array2::from_shape_vec((3, 3), vec![0.0, 2.0, 1.0, 1.0, 1.0, 1.0, 3.0, 0.0, 1.0])
+            .expect("shape");
+        let x_true = Array1::from_vec(vec![1.0, 2.0, 3.0]);
+        let b = a.dot(&x_true);
+        let lu = LuFactorization::factor(&a.view()).expect("factor");
+        // a deliberately perturbed start
+        let start = Array1::from_vec(vec![1.01, 1.98, 3.02]);
+        let refined = iterative_refinement(
+            &a.view(),
+            &lu.factors().view(),
+            lu.permutation(),
+            &b.view(),
+            &start.view(),
+            5,
+        )
+        .expect("refine");
+        for i in 0..3 {
+            assert!((refined[i] - x_true[i]).abs() < 1e-14, "component {i}");
+        }
     }
 
     #[test]

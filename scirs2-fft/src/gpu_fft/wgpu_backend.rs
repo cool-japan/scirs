@@ -89,6 +89,7 @@ mod inner {
                     power_preference: PowerPreference::default(),
                     compatible_surface: None,
                     force_fallback_adapter: false,
+                    apply_limit_buckets: false,
                 })
                 .await
                 .is_ok()
@@ -198,6 +199,7 @@ mod inner {
             power_preference: PowerPreference::HighPerformance,
             compatible_surface: None,
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         }))
         .map_err(|_| FFTError::from(FftBackendError::NoAdapter))?;
 
@@ -377,7 +379,11 @@ mod inner {
                 FFTError::from(FftBackendError::Buffer(format!("map_async failed: {e:?}")))
             })?;
 
-        let mapped = slice.get_mapped_range();
+        let mapped = slice.get_mapped_range().map_err(|e| {
+            FFTError::from(FftBackendError::Buffer(format!(
+                "get_mapped_range failed: {e:?}"
+            )))
+        })?;
         let mut result = bytes_to_complex64(&mapped);
         drop(mapped);
         buf_staging.unmap();

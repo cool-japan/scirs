@@ -141,29 +141,8 @@ pub fn fisherz_test(data: &[Vec<f64>], x: usize, y: usize, z: &[usize]) -> f64 {
     let fisher_z = 0.5 * ((1.0 + r_clamped) / (1.0 - r_clamped)).ln();
     let dof = (n - z.len() as f64 - 3.0).max(1.0);
     let stat = fisher_z.abs() * dof.sqrt();
-    // Two-sided p-value approximation: 2 * Φ(-|z|) ≈ 2 * erfc(|z| / sqrt(2)) / 2
-    // Using normal approximation
-    2.0 * normal_sf(stat)
-}
-
-/// Approximate survival function of the standard normal: P(Z > x).
-fn normal_sf(x: f64) -> f64 {
-    0.5 * erfc_approx(x / std::f64::consts::SQRT_2)
-}
-
-/// Approximation to erfc(x) using Horner's method.
-fn erfc_approx(x: f64) -> f64 {
-    // Abramowitz & Stegun 7.1.26 approximation
-    let t = 1.0 / (1.0 + 0.3275911 * x.abs());
-    let poly = t
-        * (0.254829592
-            + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
-    let result = poly * (-x * x).exp();
-    if x >= 0.0 {
-        result
-    } else {
-        2.0 - result
-    }
+    // Two-sided normal p-value 2 * P(Z > |z|), tail-accurate via erfc.
+    2.0 * scirs2_core::numeric::erf::norm_sf(stat)
 }
 
 // ---------------------------------------------------------------------------

@@ -702,8 +702,10 @@ where
 }
 /// Element-wise inverse error function erfinv(y) = x such that erf(x) = y
 ///
-/// Uses SIMD acceleration when available for optimal performance.
-/// Critical for inverse normal CDF (probit function): Φ⁻¹(p) = √2 * erfinv(2p - 1)
+/// Element-wise [`crate::numeric::erf::erfinv`] (relative error < 1e-15 on the
+/// whole domain).  For the inverse normal CDF use
+/// [`crate::numeric::erf::norm_ppf`] instead of √2 * erfinv(2p - 1), which
+/// cancels for p below ~1e-16.
 ///
 /// # Domain and Range
 /// - Domain: (-1, 1)
@@ -740,8 +742,9 @@ where
 }
 /// Element-wise inverse complementary error function erfcinv(y) = x such that erfc(x) = y
 ///
-/// More numerically stable than erfinv(1 - y) for y close to 0.
-/// Uses SIMD acceleration when available for optimal performance.
+/// Element-wise [`crate::numeric::erf::erfcinv`] (relative error < 1e-15 from
+/// the subnormal range up to 2 - 2^-52).  Accurate for y close to 0, where
+/// erfinv(1 - y) is useless (1 - 1e-20 rounds to 1).
 ///
 /// # Domain and Range
 /// - Domain: (0, 2)
@@ -750,7 +753,7 @@ where
 ///
 /// # Properties
 /// - erfcinv(1) = 0
-/// - erfcinv(y) = erfinv(1 - y)
+/// - erfcinv(y) = erfinv(1 - y) mathematically (but not computed that way)
 /// - erfc(erfcinv(y)) = y
 ///
 /// # Examples

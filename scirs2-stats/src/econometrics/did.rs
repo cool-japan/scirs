@@ -26,10 +26,7 @@
 use crate::error::{StatsError, StatsResult};
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 
-use super::{
-    cholesky_invert, clustered_vcov, normal_p_value, normal_quantile, ols_fit, t_critical,
-    t_dist_p_value,
-};
+use super::{cholesky_invert, clustered_vcov, normal_p_value, ols_fit, t_critical, t_dist_p_value};
 
 // ---------------------------------------------------------------------------
 // Result types
@@ -207,7 +204,7 @@ impl DidEstimator {
             normal_p_value(t_stat)
         };
 
-        let z_crit = normal_quantile(0.975);
+        let z_crit = scirs2_core::numeric::erf::norm_isf(0.025);
         let ci = [att - z_crit * se, att + z_crit * se];
 
         Ok(DidResult {

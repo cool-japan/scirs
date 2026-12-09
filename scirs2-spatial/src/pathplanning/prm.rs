@@ -60,7 +60,6 @@
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::f64;
 use std::fmt::Debug;
 
 use scirs2_core::ndarray::{Array1, Array2};

@@ -1,6 +1,10 @@
 # scirs2-wasm TODO
 
-## Status: v0.6.5 (current, 2026-07-31)
+## Status: v0.6.6 (released 2026-12-09)
+
+**0.6.6:** `js/react-hooks/package.json` license corrected to `Apache-2.0` (it was `MIT`); the library crates it re-exports are checked for `wasm32-unknown-unknown` by `scripts/check-wasm32.sh`. See CHANGELOG.md `[0.6.6]`.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 206 passed / 0 skipped with default features; 206 passed / 0 skipped with `--all-features`.
 
 Re-surveyed for the 2026-07-15 release: no wasm-specific changes shipped in this release; this
 remains accurate through 0.6.2, 0.6.3, 0.6.4, and 0.6.5 — no wasm-specific changes have shipped in

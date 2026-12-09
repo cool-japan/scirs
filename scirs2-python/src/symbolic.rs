@@ -47,7 +47,7 @@ use scirs2_symbolic::regression::{discover as rust_discover, SrConfig as RustSrC
 // ============================================================================
 
 /// Python wrapper for [`scirs2_symbolic::eml::EmlTree`].
-#[pyclass(name = "EmlTree", module = "scirs2.symbolic", skip_from_py_object)]
+#[pyclass(name = "EmlTree", module = "scirs2.symbolic")]
 #[derive(Clone)]
 pub struct PyEmlTree {
     inner: RustEmlTree,
@@ -361,7 +361,7 @@ impl PyCanonical {
 
 /// Python wrapper for [`scirs2_symbolic::eml::LoweredOp`] — the flat
 /// operator IR produced by `lower`.
-#[pyclass(name = "LoweredOp", module = "scirs2.symbolic", skip_from_py_object)]
+#[pyclass(name = "LoweredOp", module = "scirs2.symbolic")]
 #[derive(Clone)]
 pub struct PyLoweredOp {
     inner: RustLoweredOp,
@@ -481,11 +481,7 @@ fn discover(
 }
 
 /// Python view of a discovered formula returned by `discover`.
-#[pyclass(
-    name = "DiscoveredFormula",
-    module = "scirs2.symbolic",
-    skip_from_py_object
-)]
+#[pyclass(name = "DiscoveredFormula", module = "scirs2.symbolic")]
 #[derive(Clone)]
 pub struct PyDiscoveredFormula {
     /// The lowered operator IR.

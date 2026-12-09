@@ -230,66 +230,33 @@ impl MonteCarloVaR {
     }
 }
 
-/// Approximate inverse normal CDF (for parametric VaR)
+/// Inverse standard normal CDF `Phi^-1(p)` (accurate to a few ulps), used for parametric VaR.
 pub(crate) fn inverse_normal_cdf(p: f64) -> f64 {
-    // Beasley-Springer-Moro algorithm approximation
-    let a = [
-        -3.969683028665376e+01,
-        2.209460984245205e+02,
-        -2.759285104469687e+02,
-        1.383_577_518_672_69e2,
-        -3.066479806614716e+01,
-        2.506628277459239e+00,
-    ];
-
-    let b = [
-        -5.447609879822406e+01,
-        1.615858368580409e+02,
-        -1.556989798598866e+02,
-        6.680131188771972e+01,
-        -1.328068155288572e+01,
-    ];
-
-    let c = [
-        -7.784894002430293e-03,
-        -3.223964580411365e-01,
-        -2.400758277161838e+00,
-        -2.549732539343734e+00,
-        4.374664141464968e+00,
-        2.938163982698783e+00,
-    ];
-
-    let d = [
-        7.784695709041462e-03,
-        3.224671290700398e-01,
-        2.445134137142996e+00,
-        3.754408661907416e+00,
-    ];
-
-    let p_low = 0.02425;
-    let p_high = 1.0 - p_low;
-
-    if p < p_low {
-        let q = (-2.0 * p.ln()).sqrt();
-        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
-            / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0);
-    }
-
-    if p <= p_high {
-        let q = p - 0.5;
-        let r = q * q;
-        return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q
-            / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0);
-    }
-
-    let q = (-2.0 * (1.0 - p).ln()).sqrt();
-    -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
-        / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
+    scirs2_core::numeric::erf::norm_ppf(p)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_inverse_normal_cdf_matches_scipy() {
+        // Truth (SciPy 1.17.0):
+        //   python3 -c "import scipy.stats as st; [print(repr(float(st.norm.ppf(p)))) for p in
+        //   (0.975, 0.5 + 1e-6, 1e-10)]"
+        let cases = [
+            (0.975_f64, 1.959_963_984_540_054_f64),
+            (0.5 + 1e-6, 2.506_628_274_705_705_2e-6),
+            (1e-10, -6.361_340_902_404_056),
+        ];
+        for (p, want) in cases {
+            let got = inverse_normal_cdf(p);
+            assert!(
+                ((got - want) / want).abs() < 1e-12,
+                "inverse_normal_cdf({p:e}) = {got:e}, want {want:e}"
+            );
+        }
+    }
 
     #[test]
     fn test_historical_var() {

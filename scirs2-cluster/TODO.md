@@ -1,8 +1,12 @@
 # scirs2-cluster TODO
 
-## Status: v0.6.5 (reviewed 2026-07-31)
+## Status: v0.6.6 (released 2026-12-09)
 
-Untouched by this release's fix work (no cluster-specific changes shipped in 0.6.5); the review
+**0.6.6:** Bayesian tuning acquisition functions use the tail-accurate `scirs2_core::numeric::erf` Phi / phi, and the Thompson-sampling inverse normal cdf is the exact `norm_ppf`; adapted to sysinfo 0.40 (`ResourceSampler` returns the penalty-neutral `(0.0, 0.0)` when the system cannot be read). See CHANGELOG.md `[0.6.6]`.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 978 passed / 0 skipped with default features; 1078 passed / 0 skipped with `--all-features`.
+
+Untouched by the 0.6.5 release's fix work (no cluster-specific changes shipped in 0.6.5); the review
 below — last performed against source on 2026-07-15 — remains accurate since the crate source is
 unchanged.
 

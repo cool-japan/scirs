@@ -4,10 +4,28 @@
 //! their derivatives at given points. It includes both single-point and batch
 //! evaluation functions, as well as specialized methods for different use cases.
 
+use super::core::CubicSpline;
+use super::moments;
 use crate::error::{InterpolateError, InterpolateResult};
+use crate::numerical_stability_modules::extended_exponent::{reject_nan, Form, Point};
 use crate::traits::InterpolationFloat;
 use scirs2_core::ndarray::{Array1, ArrayView1};
-use super::core::CubicSpline;
+
+/// A result that is not finite means the true value is outside the floating-point range
+/// (the construction itself already rejected non-finite data): report it instead of
+/// returning an infinity or NaN as if it were a number.
+pub(crate) fn check_representable<F: InterpolationFloat>(
+    value: F,
+    what: &str,
+) -> InterpolateResult<F> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(InterpolateError::overflow(format!(
+            "{what} is not representable in the floating-point type"
+        )))
+    }
+}
 
 impl<F: InterpolationFloat + ToString> CubicSpline<F> {
     /// Evaluate the spline at a single point
@@ -26,7 +44,10 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
     /// # Errors
     ///
     /// Returns `InterpolateError::OutOfBounds` if `xnew` is outside the
-    /// interpolation range [x₀, xₙ].
+    /// interpolation range [x₀, xₙ], `InterpolateError::InvalidInput` if `xnew` is NaN, and
+    /// `InterpolateError::Overflow` if the value of the spline at `xnew` exceeds the
+    /// floating-point range (a spline can overshoot data that lie next to the largest
+    /// number).
     ///
     /// # Examples
     ///
@@ -42,20 +63,13 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
     /// println!("f(1.5) = {}", result);
     /// ```
     pub fn evaluate(&self, xnew: F) -> InterpolateResult<F> {
-        // Check if xnew is within the range
-        if xnew < self.x()[0] || xnew > self.x()[self.x().len() - 1] {
+        // Check if xnew is within the range (a NaN is not: it fails both comparisons)
+        let inside = xnew >= self.x()[0] && xnew <= self.x()[self.x().len() - 1];
+        if !inside {
+            reject_nan(xnew, "query point")?;
             return Err(InterpolateError::OutOfBounds(
                 "xnew is outside the interpolation range".to_string(),
             ));
-        }
-
-        // Find the index of the segment containing xnew
-        let mut idx = 0;
-        for i in 0..self.x().len() - 1 {
-            if xnew >= self.x()[i] && xnew <= self.x()[i + 1] {
-                idx = i;
-                break;
-            }
         }
 
         // Special case: xnew is exactly the last point
@@ -63,15 +77,16 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
             return Ok(self.y()[self.x().len() - 1]);
         }
 
-        // Evaluate the cubic polynomial
-        let dx = xnew - self.x()[idx];
-        let a = self.coeffs()[[idx, 0]];
-        let b = self.coeffs()[[idx, 1]];
-        let c = self.coeffs()[[idx, 2]];
-        let d = self.coeffs()[[idx, 3]];
+        // Segment containing xnew; at an interior knot this is the piece to the right
+        // of the knot (the same convention as SciPy's PPoly).
+        let idx = self.find_segment(xnew);
 
-        let result = a + b * dx + c * dx * dx + d * dx * dx * dx;
-        Ok(result)
+        // Evaluate the piece in scaled Hermite form (valid for any knot spacing and any
+        // magnitude of the data)
+        let result = self
+            .pieces()
+            .value(Form::Power, &self.segment(idx), Point::At(xnew));
+        check_representable(result, "spline value")
     }
 
     /// Evaluate the spline at multiple points
@@ -156,7 +171,19 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
     /// # Errors
     ///
     /// Returns `InterpolateError::OutOfBounds` if `xnew` is outside the
-    /// interpolation range.
+    /// interpolation range, `InterpolateError::InvalidInput` if `xnew` is NaN, and
+    /// `InterpolateError::Overflow` if the derivative exceeds the floating-point range (it
+    /// is returned whenever it is representable, also when the knot spacing is tiny or the
+    /// data are huge).
+    ///
+    /// # Accuracy
+    ///
+    /// The first derivative is that of the cubic Hermite form of the piece.  The second
+    /// and the third derivative are taken from the second derivatives of the spline at the
+    /// knots, `S''(x) = M_i + u (M_{i+1} - M_i)`, which are computed from their own linear
+    /// system on the first call: they keep their accuracy on an interval that is short
+    /// compared with its neighbours, where the second derivative of the Hermite form
+    /// cancels.
     ///
     /// # Examples
     ///
@@ -180,75 +207,40 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
 
         if order > 3 {
             // Cubic spline has zero derivatives of order > 3
+            reject_nan(xnew, "query point")?;
             return Ok(F::zero());
         }
 
-        // Check if xnew is within the range
-        if xnew < self.x()[0] || xnew > self.x()[self.x().len() - 1] {
+        // Check if xnew is within the range (a NaN is not: it fails both comparisons)
+        let inside = xnew >= self.x()[0] && xnew <= self.x()[self.x().len() - 1];
+        if !inside {
+            reject_nan(xnew, "query point")?;
             return Err(InterpolateError::OutOfBounds(
                 "xnew is outside the interpolation range".to_string(),
             ));
         }
 
-        // Find the index of the segment containing xnew
-        let mut idx = 0;
-        for i in 0..self.x().len() - 1 {
-            if xnew >= self.x()[i] && xnew <= self.x()[i + 1] {
-                idx = i;
-                break;
-            }
-        }
+        // Segment containing xnew; at an interior knot this is the piece to the right
+        // of the knot (the same convention as SciPy's PPoly), and the last knot belongs
+        // to the last piece.  For a periodic spline x_n is the same point as x_0, so
+        // the piece to its right is the first one (SciPy's periodic evaluation).
+        let n_knots = self.x().len();
+        let (idx, at) = if self.is_periodic() && xnew == self.x()[n_knots - 1] {
+            (0, Point::Offset(F::zero()))
+        } else {
+            (self.find_segment(xnew), Point::At(xnew))
+        };
 
-        // Special case: xnew is exactly the last point
-        if xnew == self.x()[self.x().len() - 1] {
-            idx = self.x().len() - 2;
-        }
-
-        let dx = xnew - self.x()[idx];
-        let b = self.coeffs()[[idx, 1]];
-        let c = self.coeffs()[[idx, 2]];
-        let d = self.coeffs()[[idx, 3]];
-
-        match order {
-            1 => {
-                // First derivative: b + 2*c*dx + 3*d*dx^2
-                let two = F::from_f64(2.0).ok_or_else(|| {
-                    InterpolateError::ComputationError(
-                        "Failed to convert constant 2.0 to float type".to_string(),
-                    )
-                })?;
-                let three = F::from_f64(3.0).ok_or_else(|| {
-                    InterpolateError::ComputationError(
-                        "Failed to convert constant 3.0 to float type".to_string(),
-                    )
-                })?;
-                Ok(b + two * c * dx + three * d * dx * dx)
-            }
-            2 => {
-                // Second derivative: 2*c + 6*d*dx
-                let two = F::from_f64(2.0).ok_or_else(|| {
-                    InterpolateError::ComputationError(
-                        "Failed to convert constant 2.0 to float type".to_string(),
-                    )
-                })?;
-                let six = F::from_f64(6.0).ok_or_else(|| {
-                    InterpolateError::ComputationError(
-                        "Failed to convert constant 6.0 to float type".to_string(),
-                    )
-                })?;
-                Ok(two * c + six * d * dx)
-            }
-            3 => {
-                // Third derivative: 6*d
-                let six = F::from_f64(6.0).ok_or_else(|| {
-                    InterpolateError::ComputationError(
-                        "Failed to convert constant 6.0 to float type".to_string(),
-                    )
-                })?;
-                Ok(six * d)
-            }
-            _ => Ok(F::zero()),
-        }
+        let segment = self.segment(idx);
+        let result = match (order, self.moments()) {
+            (2, Some(knot_values)) => moments::second_derivative(knot_values, &segment, at),
+            (3, Some(knot_values)) => moments::third_derivative(
+                knot_values,
+                &self.segment(self.third_derivative_piece(idx)),
+            ),
+            _ => self.pieces().derivative(&segment, at, order),
+        };
+        check_representable(result, "spline derivative")
     }
 
     /// Compute derivatives at multiple points
@@ -464,91 +456,5 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
         }
 
         left
-    }
-
-    /// Evaluate the polynomial in a segment without bounds checking
-    ///
-    /// This is an internal helper function for fast evaluation when the
-    /// segment index is already known and bounds have been checked.
-    ///
-    /// # Arguments
-    ///
-    /// * `x` - The x coordinate to evaluate
-    /// * `segment_idx` - The index of the polynomial segment
-    ///
-    /// # Returns
-    ///
-    /// The evaluated polynomial value
-    #[inline]
-    pub(crate) fn evaluate_segment_unchecked(&self, x: F, segment_idx: usize) -> F {
-        let dx = x - self.x()[segment_idx];
-        let a = self.coeffs()[[segment_idx, 0]];
-        let b = self.coeffs()[[segment_idx, 1]];
-        let c = self.coeffs()[[segment_idx, 2]];
-        let d = self.coeffs()[[segment_idx, 3]];
-
-        a + b * dx + c * dx * dx + d * dx * dx * dx
-    }
-
-    /// Evaluate the derivative of a polynomial in a segment without bounds checking
-    ///
-    /// # Arguments
-    ///
-    /// * `x` - The x coordinate to evaluate
-    /// * `segment_idx` - The index of the polynomial segment
-    /// * `order` - The derivative order (1, 2, or 3)
-    ///
-    /// # Returns
-    ///
-    /// The evaluated derivative value, or an error if the conversion fails
-    #[inline]
-    pub(crate) fn evaluate_derivative_segment_unchecked(
-        &self,
-        x: F,
-        segment_idx: usize,
-        order: usize,
-    ) -> InterpolateResult<F> {
-        let dx = x - self.x()[segment_idx];
-        let b = self.coeffs()[[segment_idx, 1]];
-        let c = self.coeffs()[[segment_idx, 2]];
-        let d = self.coeffs()[[segment_idx, 3]];
-
-        match order {
-            1 => {
-                let two = F::from_f64(2.0).ok_or_else(|| {
-                    InterpolateError::ComputationError(
-                        "Failed to convert constant 2.0 to float type".to_string(),
-                    )
-                })?;
-                let three = F::from_f64(3.0).ok_or_else(|| {
-                    InterpolateError::ComputationError(
-                        "Failed to convert constant 3.0 to float type".to_string(),
-                    )
-                })?;
-                Ok(b + two * c * dx + three * d * dx * dx)
-            }
-            2 => {
-                let two = F::from_f64(2.0).ok_or_else(|| {
-                    InterpolateError::ComputationError(
-                        "Failed to convert constant 2.0 to float type".to_string(),
-                    )
-                })?;
-                let six = F::from_f64(6.0).ok_or_else(|| {
-                    InterpolateError::ComputationError(
-                        "Failed to convert constant 6.0 to float type".to_string(),
-                    )
-                })?;
-                Ok(two * c + six * d * dx)
-            }
-            3 => {
-                let six = F::from_f64(6.0).ok_or_else(|| {
-                    InterpolateError::ComputationError(
-                        "Failed to convert constant 6.0 to float type".to_string(),
-                    )
-                })?;
-                Ok(six * d)
-            }
-            _ => Ok(F::zero()),
-        }
     }
 }

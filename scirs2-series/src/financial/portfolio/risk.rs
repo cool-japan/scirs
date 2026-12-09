@@ -47,10 +47,13 @@ pub fn portfolio_var_parametric<F: Float + Clone>(
     confidence_level: f64,
     time_horizon: usize,
 ) -> Result<F> {
-    if confidence_level <= 0.0 || confidence_level >= 1.0 {
+    if !crate::utils::normal_quantile::in_open_unit(confidence_level) {
         return Err(TimeSeriesError::InvalidParameter {
             name: "confidence_level".to_string(),
-            message: "Confidence level must be between 0 and 1".to_string(),
+            message: crate::utils::normal_quantile::open_unit_message(
+                "confidence_level",
+                confidence_level,
+            ),
         });
     }
 
@@ -61,18 +64,9 @@ pub fn portfolio_var_parametric<F: Float + Clone>(
         });
     }
 
-    // Standard normal quantiles for common confidence levels
-    let z_score = match confidence_level {
-        c if c >= 0.99 => F::from(-2.326).expect("Failed to convert constant to float"), // 99% VaR
-        c if c >= 0.975 => F::from(-1.96).expect("Failed to convert constant to float"), // 97.5% VaR
-        c if c >= 0.95 => F::from(-1.645).expect("Failed to convert constant to float"), // 95% VaR
-        c if c >= 0.90 => F::from(-1.282).expect("Failed to convert constant to float"), // 90% VaR
-        _ => {
-            // For other confidence levels, use approximation
-            let p = 1.0 - confidence_level;
-            F::from(normal_inverse_cdf(p)).expect("Operation failed")
-        }
-    };
+    // Left-tail standard normal quantile Φ⁻¹(1 - c) = -Φ⁻¹(c), exact for every level
+    let z_score =
+        F::from(-scirs2_core::numeric::erf::norm_ppf(confidence_level)).expect("Operation failed");
 
     // Scale for time horizon (square root rule)
     let horizon_scaling = F::from(time_horizon)
@@ -419,33 +413,6 @@ pub fn monte_carlo_portfolio_var<F: Float + Clone>(
     Ok(-simulated_returns[var_index]) // Return as positive loss
 }
 
-/// Approximate normal inverse CDF for z-score calculation
-fn normal_inverse_cdf(p: f64) -> f64 {
-    // Beasley-Springer-Moro approximation
-    let a0 = 2.515517;
-    let a1 = 0.802853;
-    let a2 = 0.010328;
-    let b1 = 1.432788;
-    let b2 = 0.189269;
-    let b3 = 0.001308;
-
-    let t = if p < 0.5 {
-        (-2.0 * p.ln()).sqrt()
-    } else {
-        (-2.0 * (1.0 - p).ln()).sqrt()
-    };
-
-    let numerator = a0 + a1 * t + a2 * t.powi(2);
-    let denominator = 1.0 + b1 * t + b2 * t.powi(2) + b3 * t.powi(3);
-    let z = t - numerator / denominator;
-
-    if p < 0.5 {
-        -z
-    } else {
-        z
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -578,5 +545,32 @@ mod tests {
 
         let result = calculate_component_var(&weights, &returns, 0.95);
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod inverse_normal_tests {
+    use super::*;
+
+    // portfolio value 1, zero mean, unit std, one day: VaR = |q(1 - c)|.
+    // python3 -I -c "from mpmath import mp, mpf, erfinv; mp.dps = 50;
+    //   q = lambda p: mp.sqrt(2) * erfinv(2 * mpf(p) - 1);
+    //   print([mp.nstr(-q(1 - c), 20) for c in (0.975, 0.995, 0.95, 0.9)])"   (mpmath 1.3.0)
+    // The old lookup table gave 1.96 / 2.326 / 1.645 / 1.282.
+    #[test]
+    fn portfolio_var_parametric_uses_exact_quantile() {
+        let cases: [(f64, f64); 4] = [
+            (0.975, 1.9599639845400538556),
+            (0.995, 2.5758293035489004539),
+            (0.95, 1.6448536269514722843),
+            (0.9, 1.2815515655446005935),
+        ];
+        for (c, want) in cases {
+            let got = portfolio_var_parametric(1.0_f64, 0.0, 1.0, c, 1).expect("var");
+            assert!(
+                ((got - want) / want).abs() < 1e-12,
+                "c={c}: got {got}, want {want}"
+            );
+        }
     }
 }

@@ -1,17 +1,37 @@
 //! Condition number estimation algorithms
 //!
-//! This module provides various methods for estimating matrix condition numbers,
-//! including SVD-based and norm-based approaches.
+//! Two estimators are provided, both based on real factorizations of the matrix:
+//!
+//! * for matrices of order `n <= 100` ([`estimate_condition_svd`]) the **2-norm condition
+//!   number** `sigma_max / sigma_min` is computed from the singular values (one-sided Jacobi
+//!   iteration, see [`super::dense::singular_values`]); the singular values also give the
+//!   numerical rank;
+//! * for larger matrices ([`estimate_condition_norm_based`]) the **1-norm condition number**
+//!   `||A||_1 * ||A^-1||_1` is estimated from an LU factorization with partial pivoting; the
+//!   norm of the inverse comes from the LU factors: every column up to 128 unknowns (the
+//!   exact value), a lower bound by Hager's iteration (LAPACK `xLACON`) from four starting
+//!   vectors above ([`norm_estimate`](super::norm_estimate)).
+//!
+//! A matrix that is numerically singular (exactly rank deficient or an LU pivot at rounding
+//! level) has condition number `infinity`.
 
-use scirs2_core::ndarray::{Array1, Array2, ArrayView2};
+use scirs2_core::ndarray::ArrayView2;
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::{Debug, Display};
 use std::ops::{AddAssign, SubAssign};
 
+use super::dense::{cholesky_factor, is_symmetric, matrix_norm1, singular_values, LuFactorization};
 use super::types::{classify_stability, ConditionReport, StabilityDiagnostics, StabilityLevel};
 use crate::error::{InterpolateError, InterpolateResult};
 
+/// Largest order for which the 2-norm condition number is computed from the singular values.
+pub const SVD_CONDITION_MAX_ORDER: usize = 100;
+
 /// Assess the numerical condition of a matrix
+///
+/// The report contains the condition number (2-norm for `n <= 100`, estimated 1-norm above;
+/// see the module documentation), the stability classification and, for symmetric matrices,
+/// whether the matrix is positive definite (a Cholesky factorization succeeds).
 pub fn assess_matrix_condition<F>(matrix: &ArrayView2<F>) -> InterpolateResult<ConditionReport<F>>
 where
     F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign + 'static,
@@ -35,9 +55,20 @@ where
         is_symmetric: check_symmetry(matrix),
         ..Default::default()
     };
+    if diagnostics.is_symmetric {
+        diagnostics.is_positive_definite = Some(cholesky_factor(matrix).is_some());
+    }
 
     // Estimate condition number
     let condition_number = estimate_condition_number(matrix, &mut diagnostics)?;
+    if diagnostics.max_singular_value.is_none() {
+        // n > 100: no singular values; record the upper bound sqrt(||A||_1 ||A||_inf) of the
+        // largest one (it sets the scale of the suggested regularization)
+        let row_norm = (0..n).fold(F::zero(), |m, i| {
+            m.max((0..n).fold(F::zero(), |s, j| s + matrix[(i, j)].abs()))
+        });
+        diagnostics.max_singular_value = Some((matrix_norm1(matrix) * row_norm).sqrt());
+    }
 
     // Classify stability level
     let stability_level = classify_stability(condition_number);
@@ -65,29 +96,75 @@ where
 }
 
 /// Check if a matrix is symmetric within numerical tolerance
+/// (`|a_ij - a_ji| <= 100 eps max|A|`, relative to the matrix)
 pub fn check_symmetry<F>(matrix: &ArrayView2<F>) -> bool
 where
     F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign,
 {
-    if matrix.nrows() != matrix.ncols() {
-        return false;
-    }
-
-    let n = matrix.nrows();
-    let tolerance =
-        super::types::machine_epsilon::<F>() * F::from(100.0).unwrap_or_else(|| F::one());
-
-    for i in 0..n {
-        for j in 0..n {
-            if (matrix[(i, j)] - matrix[(j, i)]).abs() > tolerance {
-                return false;
-            }
-        }
-    }
-    true
+    is_symmetric(matrix)
 }
 
-/// Estimate condition number using the most appropriate method
+/// Assess the condition of `matrix` from its already computed LU factorization `lu`: the
+/// condition number is the 1-norm condition number `||A||_1 * ||A^-1||_1` from the LU factors
+/// (every column of the inverse up to 128 unknowns, `O(n^3)`; a lower bound by Hager's
+/// iteration from four starting vectors above, `O(n^2)`), for every matrix order; no singular
+/// values are computed and no second factorization is made.  `diagnostics.is_positive_definite` is determined (by a
+/// Cholesky attempt) only for `n <= SVD_CONDITION_MAX_ORDER`, where it costs nothing; it is
+/// `None` above.  For the 2-norm condition number use [`assess_matrix_condition`].
+pub fn assess_matrix_condition_from_lu<F>(
+    matrix: &ArrayView2<F>,
+    lu: &LuFactorization<F>,
+) -> InterpolateResult<ConditionReport<F>>
+where
+    F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign + 'static,
+{
+    let n = matrix.nrows();
+    if matrix.ncols() != n || lu.dim() != n {
+        return Err(InterpolateError::ShapeMismatch {
+            expected: format!(
+                "square matrix of order {} (the order of the factorization)",
+                lu.dim()
+            ),
+            actual: format!("{}x{}", matrix.nrows(), matrix.ncols()),
+            object: "condition assessment".to_string(),
+        });
+    }
+    let norm1 = matrix_norm1(matrix);
+    let condition_number = lu.condition_estimate()?;
+    let mut diagnostics = StabilityDiagnostics {
+        is_symmetric: check_symmetry(matrix),
+        ..Default::default()
+    };
+    if diagnostics.is_symmetric && n <= SVD_CONDITION_MAX_ORDER {
+        diagnostics.is_positive_definite = Some(cholesky_factor(matrix).is_some());
+    }
+    let row_norm = (0..n).fold(F::zero(), |m, i| {
+        m.max(matrix.row(i).iter().fold(F::zero(), |s, v| s + v.abs()))
+    });
+    diagnostics.max_singular_value = Some((norm1 * row_norm).sqrt());
+    let stability_level = classify_stability(condition_number);
+    let is_well_conditioned = matches!(
+        stability_level,
+        StabilityLevel::Excellent | StabilityLevel::Good
+    );
+    let recommended_regularization = if is_well_conditioned {
+        None
+    } else {
+        Some(suggest_regularization(condition_number, &diagnostics))
+    };
+    Ok(ConditionReport {
+        condition_number,
+        is_well_conditioned,
+        recommended_regularization,
+        stability_level,
+        diagnostics,
+    })
+}
+
+/// Estimate the condition number with the estimator that fits the matrix order:
+/// the 2-norm condition number from the singular values for `n <= 100`
+/// ([`estimate_condition_svd`]), the 1-norm condition number from an LU factorization above
+/// ([`estimate_condition_norm_based`]).
 pub fn estimate_condition_number<F>(
     matrix: &ArrayView2<F>,
     diagnostics: &mut StabilityDiagnostics<F>,
@@ -95,21 +172,17 @@ pub fn estimate_condition_number<F>(
 where
     F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign,
 {
-    let n = matrix.nrows();
-
-    // For very small matrices, use direct calculation
-    if n == 2 {
+    if matrix.nrows() == 2 {
         estimate_condition_2x2(matrix, diagnostics)
-    } else if n <= 100 {
-        // For small matrices, use SVD-based estimation
+    } else if matrix.nrows() <= SVD_CONDITION_MAX_ORDER {
         estimate_condition_svd(matrix, diagnostics)
     } else {
-        // For larger matrices, use norm-based estimation
         estimate_condition_norm_based(matrix)
     }
 }
 
-/// Estimate condition number for 2x2 matrices using analytical approach
+/// 2-norm condition number of a 2x2 matrix (singular values; same as
+/// [`estimate_condition_svd`]).
 pub fn estimate_condition_2x2<F>(
     matrix: &ArrayView2<F>,
     diagnostics: &mut StabilityDiagnostics<F>,
@@ -117,57 +190,14 @@ pub fn estimate_condition_2x2<F>(
 where
     F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign,
 {
-    let a = matrix[(0, 0)];
-    let b = matrix[(0, 1)];
-    let c = matrix[(1, 0)];
-    let d = matrix[(1, 1)];
-
-    // Calculate determinant
-    let det = a * d - b * c;
-
-    // If determinant is effectively zero, matrix is singular
-    let eps = super::types::machine_epsilon::<F>()
-        * F::from(1000.0).expect("Failed to convert constant to float");
-    if det.abs() < eps {
-        return Ok(F::infinity());
-    }
-
-    // Calculate trace and determinant for eigenvalue computation
-    let trace = a + d;
-    let discriminant =
-        trace * trace - F::from(4.0).expect("Failed to convert constant to float") * det;
-
-    if discriminant < F::zero() {
-        // Complex eigenvalues, use Frobenius norm approach
-        let frobenius_norm = (a * a + b * b + c * c + d * d).sqrt();
-        let frobenius_norm_inv = F::one() / det.abs() * (d * d + b * b + c * c + a * a).sqrt();
-        return Ok(frobenius_norm * frobenius_norm_inv);
-    }
-
-    // Real eigenvalues
-    let sqrt_discriminant = discriminant.sqrt();
-    let lambda1 =
-        (trace + sqrt_discriminant) / F::from(2.0).expect("Failed to convert constant to float");
-    let lambda2 =
-        (trace - sqrt_discriminant) / F::from(2.0).expect("Failed to convert constant to float");
-
-    // For condition number, we need singular values, not eigenvalues
-    // For symmetric matrices, they're the same; for general matrices, we need different approach
-    let max_singular = lambda1.abs().max(lambda2.abs());
-    let min_singular = lambda1.abs().min(lambda2.abs());
-
-    if min_singular < eps {
-        return Ok(F::infinity());
-    }
-
-    diagnostics.max_singular_value = Some(max_singular);
-    diagnostics.min_singular_value = Some(min_singular);
-    diagnostics.estimated_rank = Some(if min_singular > eps { 2 } else { 1 });
-
-    Ok(max_singular / min_singular)
+    estimate_condition_svd(matrix, diagnostics)
 }
 
-/// Estimate condition number using SVD decomposition
+/// 2-norm condition number `sigma_max / sigma_min` from the singular values of `matrix`
+/// (one-sided Jacobi iteration).  Fills `max_singular_value`, `min_singular_value` and
+/// `estimated_rank` (the number of singular values larger than `n * eps * sigma_max`) of
+/// `diagnostics`.  The ratio is returned as computed (a numerically rank-deficient matrix has
+/// a ratio of order `1 / eps` or more; an exactly singular one `infinity`).
 pub fn estimate_condition_svd<F>(
     matrix: &ArrayView2<F>,
     diagnostics: &mut StabilityDiagnostics<F>,
@@ -176,35 +206,24 @@ where
     F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign,
 {
     let n = matrix.nrows();
-
-    // For demonstration, we'll use a simplified SVD approximation
-    // In a full implementation, this would use actual SVD computation
-
-    // Estimate largest singular value using power iteration
-    let max_singular = power_iteration_max_eigenvalue(matrix)?;
-
-    // Estimate smallest singular value using inverse power iteration
-    let min_singular = inverse_power_iteration_min_eigenvalue(matrix)?;
+    let sigma = singular_values(matrix)?;
+    let (max_singular, min_singular) = match (sigma.first(), sigma.last()) {
+        (Some(&max), Some(&min)) => (max, min),
+        _ => {
+            return Err(InterpolateError::InvalidInput {
+                message: "Cannot assess condition of empty matrix".to_string(),
+            })
+        }
+    };
 
     diagnostics.max_singular_value = Some(max_singular);
     diagnostics.min_singular_value = Some(min_singular);
 
-    // Estimate rank by counting significant singular values
     let rank_threshold = super::types::machine_epsilon::<F>()
-        * max_singular
-        * F::from(n).expect("Failed to convert to float");
-    diagnostics.estimated_rank = Some(if min_singular > rank_threshold {
-        n
-    } else {
-        n - 1
-    });
+        * F::from_usize(n.max(matrix.ncols())).unwrap_or_else(F::one)
+        * max_singular;
+    diagnostics.estimated_rank = Some(sigma.iter().filter(|s| **s > rank_threshold).count());
 
-    // Check positive definiteness for symmetric matrices
-    if diagnostics.is_symmetric {
-        diagnostics.is_positive_definite = Some(min_singular > F::zero());
-    }
-
-    // Condition number is ratio of largest to smallest singular value
     if min_singular > F::zero() {
         Ok(max_singular / min_singular)
     } else {
@@ -212,177 +231,53 @@ where
     }
 }
 
-/// Estimate condition number using matrix norms
+/// 1-norm condition number `||A||_1 * ||A^-1||_1`, with `||A^-1||_1` from an LU factorization
+/// (exact up to 128 unknowns, a lower bound by Hager's iteration above; see
+/// [`norm_estimate`](super::norm_estimate)).  A matrix whose LU factorization hits a
+/// pivot at rounding level (`|u_kk| <= n eps max|A|`) has condition number `infinity`.
 pub fn estimate_condition_norm_based<F>(matrix: &ArrayView2<F>) -> InterpolateResult<F>
 where
     F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign,
 {
-    // Compute 1-norm of the matrix
-    let norm = matrix_1_norm(matrix);
-
-    // Estimate the 1-norm of the inverse using LAPACK-style estimation
-    let inv_norm = estimate_inverse_norm(matrix)?;
-
-    Ok(norm * inv_norm)
+    if matrix.nrows() != matrix.ncols() {
+        return Err(InterpolateError::ShapeMismatch {
+            expected: "square matrix".to_string(),
+            actual: format!("{}x{}", matrix.nrows(), matrix.ncols()),
+            object: "condition estimation".to_string(),
+        });
+    }
+    if matrix.iter().any(|v| !v.is_finite()) {
+        return Err(InterpolateError::NumericalInstability {
+            message: "condition estimation: the matrix contains NaN or infinite entries"
+                .to_string(),
+        });
+    }
+    match LuFactorization::factor(matrix) {
+        Ok(lu) => lu.condition_estimate(),
+        Err(InterpolateError::NumericalInstability { .. }) => Ok(F::infinity()),
+        Err(other) => Err(other),
+    }
 }
 
-/// Power iteration to estimate maximum eigenvalue (singular value)
-fn power_iteration_max_eigenvalue<F>(matrix: &ArrayView2<F>) -> InterpolateResult<F>
+/// Suggest a Tikhonov regularization parameter `mu` for `(A + mu I)`
+///
+/// The suggestion is `mu = sqrt(eps) * sigma_max` (`sigma_max` from the diagnostics: the
+/// largest singular value, or for `n > 100` an upper bound of it), which bounds the condition
+/// number of the regularized matrix by about `1 / sqrt(eps)` while perturbing it by only
+/// `sqrt(eps)` relative to its norm.  Without a norm in the diagnostics the matrix is assumed
+/// to be of unit scale.  This is a suggestion for the caller; nothing in this crate applies it
+/// silently.
+pub fn suggest_regularization<F>(_condition_number: F, diagnostics: &StabilityDiagnostics<F>) -> F
 where
     F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign,
 {
-    let n = matrix.nrows();
-    let max_iterations = 50;
-    let tolerance = F::from(1e-6).unwrap_or_else(|| super::types::machine_epsilon::<F>());
-
-    // Initialize random vector
-    let mut v = Array1::from_elem(
-        n,
-        F::one() / F::from(n).expect("Failed to convert to float"),
-    );
-    let mut eigenvalue = F::zero();
-
-    for _ in 0..max_iterations {
-        // Multiply by A^T A to get the largest singular value squared
-        let mut av = Array1::zeros(n);
-        for i in 0..n {
-            for j in 0..n {
-                av[i] += matrix[(i, j)] * v[j];
-            }
-        }
-
-        let mut atav = Array1::zeros(n);
-        for i in 0..n {
-            for j in 0..n {
-                atav[i] += matrix[(j, i)] * av[j];
-            }
-        }
-
-        // Compute Rayleigh quotient
-        let numerator = v
-            .iter()
-            .zip(atav.iter())
-            .map(|(x, y)| *x * *y)
-            .fold(F::zero(), |acc, x| acc + x);
-        let denominator = v.iter().map(|x| *x * *x).fold(F::zero(), |acc, x| acc + x);
-
-        if denominator < super::types::machine_epsilon::<F>() {
-            return Err(InterpolateError::NumericalInstability {
-                message: "Power iteration failed: zero denominator".to_string(),
-            });
-        }
-
-        let new_eigenvalue = numerator / denominator;
-
-        // Check convergence
-        if (new_eigenvalue - eigenvalue).abs() < tolerance * eigenvalue.abs() {
-            return Ok(new_eigenvalue.sqrt());
-        }
-
-        eigenvalue = new_eigenvalue;
-
-        // Normalize vector
-        let norm = denominator.sqrt();
-        for x in v.iter_mut() {
-            *x = *x / norm;
-        }
-    }
-
-    Ok(eigenvalue.sqrt())
-}
-
-/// Inverse power iteration to estimate minimum eigenvalue
-fn inverse_power_iteration_min_eigenvalue<F>(matrix: &ArrayView2<F>) -> InterpolateResult<F>
-where
-    F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign,
-{
-    let n = matrix.nrows();
-
-    // For simplicity, estimate using the minimum diagonal element as a lower bound
-    let mut min_diag = F::infinity();
-    for i in 0..n {
-        if matrix[(i, i)].abs() < min_diag {
-            min_diag = matrix[(i, i)].abs();
-        }
-    }
-
-    // This is a rough approximation - a full implementation would solve linear systems
-    Ok(min_diag.max(super::types::machine_epsilon::<F>()))
-}
-
-/// Compute 1-norm of a matrix
-fn matrix_1_norm<F>(matrix: &ArrayView2<F>) -> F
-where
-    F: Float + FromPrimitive + AddAssign,
-{
-    let mut max_col_sum = F::zero();
-
-    for j in 0..matrix.ncols() {
-        let mut col_sum = F::zero();
-        for i in 0..matrix.nrows() {
-            col_sum += matrix[(i, j)].abs();
-        }
-        if col_sum > max_col_sum {
-            max_col_sum = col_sum;
-        }
-    }
-
-    max_col_sum
-}
-
-/// Estimate 1-norm of matrix inverse using condition estimation
-fn estimate_inverse_norm<F>(matrix: &ArrayView2<F>) -> InterpolateResult<F>
-where
-    F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign,
-{
-    // Simplified inverse norm estimation
-    // In practice, this would use more sophisticated algorithms like LAPACK's xCONEST
-
-    let n = matrix.nrows();
-    let mut min_diag = F::infinity();
-
-    // Use minimum diagonal element as a proxy
-    for i in 0..n {
-        let diag_val = matrix[(i, i)].abs();
-        if diag_val > F::zero() && diag_val < min_diag {
-            min_diag = diag_val;
-        }
-    }
-
-    if min_diag == F::infinity() || min_diag <= super::types::machine_epsilon::<F>() {
-        Ok(F::infinity())
+    let scale = diagnostics.max_singular_value.unwrap_or_else(F::one);
+    let scale = if scale > F::zero() && scale.is_finite() {
+        scale
     } else {
-        Ok(F::one() / min_diag)
-    }
-}
-
-/// Suggest regularization parameter based on condition number and diagnostics
-pub fn suggest_regularization<F>(condition_number: F, diagnostics: &StabilityDiagnostics<F>) -> F
-where
-    F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign,
-{
-    let machine_eps = diagnostics.machine_epsilon;
-
-    // Base regularization on condition number
-    let base_regularization = if condition_number.is_infinite() {
-        machine_eps
-            * F::from(1e6)
-                .unwrap_or_else(|| F::from(1e6).expect("Failed to convert constant to float"))
-    } else {
-        machine_eps * condition_number.sqrt()
+        F::one()
     };
-
-    // Adjust based on singular value information
-    if let Some(min_sv) = diagnostics.min_singular_value {
-        if let Some(max_sv) = diagnostics.max_singular_value {
-            // Use geometric mean of singular values as guidance
-            let geometric_mean = (min_sv * max_sv).sqrt();
-            return base_regularization.min(geometric_mean * machine_eps);
-        }
-    }
-
-    // Default regularization
-    base_regularization
+    diagnostics.machine_epsilon.sqrt() * scale
 }
 
 /// Check if matrix has diagonal dominance
@@ -416,8 +311,10 @@ where
     F: Float + FromPrimitive,
 {
     let n = matrix.nrows();
-    let tolerance =
-        super::types::machine_epsilon::<F>() * F::from(100.0).unwrap_or_else(|| F::one());
+    // relative to the matrix, so that the count does not depend on the overall scale
+    let tolerance = super::types::machine_epsilon::<F>()
+        * F::from(100.0).unwrap_or_else(|| F::one())
+        * super::dense::max_abs_entry(matrix);
 
     let mut count = 0;
     for i in 0..n {
@@ -431,7 +328,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scirs2_core::ndarray::Array2;
+    use scirs2_core::ndarray::{array, Array2};
+
+    fn hilbert(n: usize) -> Array2<f64> {
+        Array2::from_shape_fn((n, n), |(i, j)| 1.0 / ((i + j + 1) as f64))
+    }
 
     #[test]
     fn test_assess_identity_matrix() {
@@ -440,8 +341,9 @@ mod tests {
 
         assert!(report.is_well_conditioned);
         assert_eq!(report.stability_level, StabilityLevel::Excellent);
-        assert!(report.condition_number > 0.0);
-        assert!(report.condition_number < 10.0); // Identity should be very well-conditioned
+        assert!((report.condition_number - 1.0).abs() < 1e-14);
+        assert_eq!(report.diagnostics.is_positive_definite, Some(true));
+        assert_eq!(report.diagnostics.estimated_rank, Some(3));
     }
 
     #[test]
@@ -479,7 +381,7 @@ mod tests {
     fn test_matrix_1_norm() {
         let matrix =
             Array2::from_shape_vec((2, 2), vec![1.0, -2.0, 3.0, -4.0]).expect("Operation failed");
-        let norm = matrix_1_norm(&matrix.view());
+        let norm = matrix_norm1(&matrix.view());
 
         // Column sums: |1| + |3| = 4, |-2| + |-4| = 6
         // Max column sum = 6
@@ -487,10 +389,81 @@ mod tests {
     }
 
     #[test]
-    fn test_power_iteration() {
-        let matrix = Array2::<f64>::eye(3) * 2.0; // Eigenvalue should be 2.0
-        let eigenvalue = power_iteration_max_eigenvalue(&matrix.view()).expect("Operation failed");
+    fn diagonal_matrices_have_the_exact_condition_number() {
+        let d = Array2::from_diag(&array![1.0e-3, 2.0, 7.0, 4.0e2]);
+        let report = assess_matrix_condition(&d.view()).expect("assess");
+        assert!((report.condition_number / 4.0e5 - 1.0).abs() < 1e-14);
+        // not symmetric positive definite? It is: all positive
+        assert_eq!(report.diagnostics.is_positive_definite, Some(true));
+        // negative entries: symmetric but indefinite, same condition number
+        let d = Array2::from_diag(&array![1.0e-3, -2.0, 7.0, 4.0e2]);
+        let report = assess_matrix_condition(&d.view()).expect("assess");
+        assert!((report.condition_number / 4.0e5 - 1.0).abs() < 1e-14);
+        assert_eq!(report.diagnostics.is_positive_definite, Some(false));
+    }
 
-        assert!((eigenvalue - 2.0).abs() < 1e-6);
+    #[test]
+    fn two_by_two_uses_singular_values_not_eigenvalues() {
+        // Nonsymmetric: eigenvalues are both 1 (cond by eigenvalues would be 1), but the
+        // singular values are (1 +- sqrt(5)) / 2 -> cond = (3 + sqrt 5) / 2 ... for [[1,1],[0,1]]
+        let m = array![[1.0, 1.0], [0.0, 1.0]];
+        let report = assess_matrix_condition(&m.view()).expect("assess");
+        let want = (3.0 + 5.0f64.sqrt()) / 2.0;
+        assert!((report.condition_number / want - 1.0).abs() < 1e-14);
+        assert!(!report.diagnostics.is_symmetric);
+        assert_eq!(report.diagnostics.is_positive_definite, None);
+    }
+
+    #[test]
+    fn rank_deficient_matrix_has_infinite_condition_number() {
+        let m = array![[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [1.0, 0.0, 1.0]];
+        let report = assess_matrix_condition(&m.view()).expect("assess");
+        assert!(report.condition_number > 1.0e15);
+        assert_eq!(report.diagnostics.estimated_rank, Some(2));
+        assert!(report.stability_level >= StabilityLevel::Marginal);
+    }
+
+    #[test]
+    fn positive_definiteness_is_not_just_nonsingularity() {
+        // symmetric, nonsingular, indefinite (eigenvalues 3 and -1)
+        let m = array![[1.0, 2.0], [2.0, 1.0]];
+        let report = assess_matrix_condition(&m.view()).expect("assess");
+        assert!(report.condition_number.is_finite());
+        assert_eq!(report.diagnostics.is_positive_definite, Some(false));
+        assert!((report.condition_number - 3.0).abs() < 1e-14);
+    }
+
+    #[test]
+    fn hilbert_condition_numbers_agree_with_published_values() {
+        // Coarse sanity check against the widely published 2-norm condition numbers
+        // (524.06 for H_3, 15513.74 for H_4); the high-precision comparison against mpmath
+        // values for H_2 .. H_10 is `hilbert_condition_matches_mpmath` in
+        // tests/rbf_reference.rs.
+        let report = assess_matrix_condition(&hilbert(3).view()).expect("assess");
+        assert!((report.condition_number / 524.0568 - 1.0).abs() < 1e-6);
+        let report = assess_matrix_condition(&hilbert(4).view()).expect("assess");
+        assert!((report.condition_number / 15513.74 - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn norm_based_estimate_matches_exact_1_norm_condition() {
+        // kappa_1(H_5) = ||H_5||_1 ||H_5^-1||_1 = (137/60) * 413280 = 943656
+        let est = estimate_condition_norm_based(&hilbert(5).view()).expect("estimate");
+        assert!(est <= 943_656.0 * (1.0 + 1e-8));
+        assert!(est >= 943_656.0 / 3.0);
+        // singular matrix -> infinity
+        let m = array![[1.0, 2.0], [2.0, 4.0]];
+        assert!(estimate_condition_norm_based(&m.view())
+            .expect("estimate")
+            .is_infinite());
+    }
+
+    #[test]
+    fn large_matrices_use_the_lu_estimate() {
+        let n = 120;
+        let mut m = Array2::<f64>::eye(n);
+        m[(0, 0)] = 1.0e-4;
+        let report = assess_matrix_condition(&m.view()).expect("assess");
+        assert!((report.condition_number / 1.0e4 - 1.0).abs() < 1e-10);
     }
 }

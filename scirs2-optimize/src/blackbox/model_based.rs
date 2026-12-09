@@ -31,6 +31,7 @@
 //! ```
 
 use scirs2_core::ndarray::{Array1, Array2};
+use scirs2_core::numeric::erf::{norm_cdf, norm_pdf};
 use scirs2_core::random::rngs::StdRng;
 use scirs2_core::random::{Rng, SeedableRng};
 use scirs2_core::RngExt;
@@ -721,34 +722,6 @@ impl SmacOptimizer {
 }
 
 // ---------------------------------------------------------------------------
-// Normal distribution helpers
-// ---------------------------------------------------------------------------
-
-fn erf_approx(x: f64) -> f64 {
-    let p = 0.3275911_f64;
-    let (a1, a2, a3, a4, a5) = (
-        0.254829592_f64,
-        -0.284496736_f64,
-        1.421413741_f64,
-        -1.453152027_f64,
-        1.061405429_f64,
-    );
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let xa = x.abs();
-    let t = 1.0 / (1.0 + p * xa);
-    let poly = (((a5 * t + a4) * t + a3) * t + a2) * t + a1;
-    sign * (1.0 - poly * t * (-xa * xa).exp())
-}
-
-fn norm_cdf(z: f64) -> f64 {
-    0.5 * (1.0 + erf_approx(z / std::f64::consts::SQRT_2))
-}
-
-fn norm_pdf(z: f64) -> f64 {
-    (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt()
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -879,5 +852,31 @@ mod tests {
         let rf = RandomForestSurrogate::new(10, 5, 2, 0, 0);
         let x = Array2::zeros((2, 1));
         assert!(rf.predict(&x).is_err());
+    }
+    #[test]
+    fn test_ei_rf_far_lower_tail() {
+        // z = -8 exactly (best = mu + xi - 8 sigma), sigma = inter-tree spread, so
+        // EI = sigma * 7.5502624119465e-17 (mpmath: npdf(-8) + (-8) ncdf(-8)).
+        let (x, y) = make_simple_data();
+        let mut rf = RandomForestSurrogate::new(20, 8, 2, 0, 7);
+        rf.fit(&x, &y).expect("fit");
+        let xi = 0.01;
+        let mut checked = 0;
+        for c in [0.3, 1.7, 2.8, 3.3] {
+            let (mu, sigma) = rf.predict_single(&[c]).expect("predict");
+            if sigma < 1e-6 {
+                continue;
+            }
+            let best = mu + xi - 8.0 * sigma;
+            let ei = ei_random_forest(&[c], &rf, best, xi).expect("ei");
+            let want = crate::bayesian::acquisition::tail_reference::EI_PER_SIGMA_AT_MINUS_8;
+            assert!(
+                ((ei / sigma - want) / want).abs() < 1e-12,
+                "x = {c}: EI/sigma = {:e}, want {want:e}",
+                ei / sigma
+            );
+            checked += 1;
+        }
+        assert!(checked >= 2, "the forest was degenerate at too many points");
     }
 }

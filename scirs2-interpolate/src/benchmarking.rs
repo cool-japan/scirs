@@ -399,7 +399,7 @@ impl<T: crate::traits::InterpolationFloat + std::fmt::LowerExp> InterpolationBen
 
             // Streaming spline interpolation
             self.benchmark_method("streaming_spline", size, || {
-                let mut interpolator = crate::streaming::make_online_spline_interpolator(None);
+                let mut interpolator = crate::streaming::make_online_spline_interpolator(None)?;
 
                 // Add points incrementally
                 for i in 0..size {
@@ -407,14 +407,7 @@ impl<T: crate::traits::InterpolationFloat + std::fmt::LowerExp> InterpolationBen
                         / T::from_usize(size).expect("Test/example failed");
                     let y = x * x; // Simple quadratic function
 
-                    let point = crate::streaming::StreamingPoint {
-                        x,
-                        y,
-                        timestamp: std::time::Instant::now(),
-                        quality: 1.0,
-                        metadata: std::collections::HashMap::new(),
-                    };
-                    interpolator.add_point(point)?;
+                    interpolator.add_point(crate::streaming::StreamingPoint::new(x, y))?;
                 }
 
                 // Make predictions

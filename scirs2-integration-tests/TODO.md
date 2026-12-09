@@ -1,8 +1,12 @@
 # scirs2-integration-tests TODO
 
-## Status: v0.6.3 (2026-07-27)
+## Status: v0.6.6 (released 2026-12-09)
 
-Untouched by this release (no integration-tests-specific changes shipped in 0.6.3); the v0.6.2
+**0.6.6:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades and packaging changes); the content below remains accurate.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 249 passed / 0 skipped with default features; 251 passed / 0 skipped with `--all-features`.
+
+Untouched by the 0.6.5 release (no integration-tests-specific changes shipped in 0.6.3); the v0.6.2
 status recorded below remains accurate since the crate is unchanged.
 
 ## Purpose
@@ -41,4 +45,4 @@ cargo nextest run --all-features -p scirs2-integration-tests
 - Freshly re-run via `cargo nextest run --all-features -p scirs2-integration-tests` as part of the 0.6.2 workspace-wide all-features run: 246 passed, 5 skipped (0 failures). The 5 skips are all `#[ignore]`-by-design opt-in benchmarks (`neural_optimize::test_distributed_training_integration`, `performance::comprehensive_performance_benchmark`, `performance::test_cache_efficiency`, `performance::test_image_processing_pipeline_performance`, `performance::test_performance_scaling`) — not failures
 - Pipelines covered: ML (`ml_pipeline.rs`), signal (`signal_pipeline.rs`), computer vision (`vision_pipeline.rs`), graph ML (`graph_pipeline.rs`), scientific computing (`scientific_pipeline.rs`), NLP (`nlp_pipeline.rs`)
 - Cross-crate numerical: `numerical_crosscrate.rs` (16 tests), `numerical_validation.rs` (40 tests)
-- Workspace version 0.6.2 confirmed; all dependencies path-based via `workspace = true`
+- Workspace version 0.6.6 confirmed; all dependencies path-based via `workspace = true`

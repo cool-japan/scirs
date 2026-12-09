@@ -10,8 +10,7 @@
 //!
 //! # Algorithm
 //! The key operation for sampling and density evaluation is the normal quantile
-//! function (probit), implemented via Newton-Raphson iteration on the standard
-//! normal CDF.
+//! function (probit), taken from `scirs2_core::numeric::erf::norm_ppf`.
 //!
 //! # References
 //! - Embrechts, P., McNeil, A. & Straumann, D. (2002). Correlation and dependence
@@ -26,86 +25,18 @@ use std::f64::consts::{PI, SQRT_2};
 // Normal CDF and quantile
 // ---------------------------------------------------------------------------
 
-/// Standard normal CDF via erf approximation.
+/// Standard normal CDF (`scirs2_core::numeric::erf::norm_cdf`, tail-accurate).
 pub fn norm_cdf(x: f64) -> f64 {
-    0.5 * (1.0 + erf_approx(x / SQRT_2))
+    scirs2_core::numeric::erf::norm_cdf(x)
 }
 
-/// Error function approximation (Abramowitz & Stegun 7.1.26).
-fn erf_approx(x: f64) -> f64 {
-    let sign = if x >= 0.0 { 1.0 } else { -1.0 };
-    let x = x.abs();
-    let t = 1.0 / (1.0 + 0.327_591_1 * x);
-    let poly = t * (0.254_829_592
-        + t * (-0.284_496_736
-            + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    sign * (1.0 - poly * (-x * x).exp())
-}
-
-/// Standard normal quantile (probit) via Acklam's rational approximation.
+/// Standard normal quantile (probit) `Phi^{-1}(p)`.
 ///
-/// Uses Peter J. Acklam's algorithm (2000) which gives full double-precision
-/// accuracy across the entire (0, 1) range without Newton-Raphson polishing.
+/// Delegates to `scirs2_core::numeric::erf::norm_ppf` (relative error below
+/// 1e-15 over the whole range).  `norm_ppf(0) = -inf`, `norm_ppf(1) = +inf`,
+/// `p` outside `[0, 1]` gives NaN.
 pub fn norm_ppf(p: f64) -> f64 {
-    if p <= 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if p >= 1.0 {
-        return f64::INFINITY;
-    }
-
-    // Coefficients for rational approximation (central region)
-    const A: [f64; 6] = [
-        -3.969_683_028_665_376e1,
-         2.209_460_984_245_205e2,
-        -2.759_285_104_469_687e2,
-         1.383_577_518_672_690e2,
-        -3.066_479_806_614_716e1,
-         2.506_628_277_459_239e0,
-    ];
-    const B: [f64; 5] = [
-        -5.447_609_879_822_406e1,
-         1.615_858_368_580_409e2,
-        -1.556_989_798_598_866e2,
-         6.680_131_188_771_972e1,
-        -1.328_068_155_288_572e1,
-    ];
-    // Coefficients for rational approximation (tail region)
-    const C: [f64; 6] = [
-        -7.784_894_002_430_293e-3,
-        -3.223_964_580_411_365e-1,
-        -2.400_758_277_161_838e0,
-        -2.549_732_539_343_734e0,
-         4.374_664_141_464_968e0,
-         2.938_163_982_698_783e0,
-    ];
-    const D: [f64; 4] = [
-         7.784_695_709_041_462e-3,
-         3.224_671_290_700_398e-1,
-         2.445_134_137_142_996e0,
-         3.754_408_661_907_416e0,
-    ];
-
-    const P_LOW: f64 = 0.02425;
-    const P_HIGH: f64 = 1.0 - P_LOW;
-
-    if p < P_LOW {
-        // Lower tail
-        let q = (-2.0 * p.ln()).sqrt();
-        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    } else if p <= P_HIGH {
-        // Central region
-        let q = p - 0.5;
-        let r = q * q;
-        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
-            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
-    } else {
-        // Upper tail
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    }
+    scirs2_core::numeric::erf::norm_ppf(p)
 }
 
 // ---------------------------------------------------------------------------
@@ -171,7 +102,11 @@ impl GaussianCopula {
         // c(u,v) = 1/√(1-ρ²) * exp(-(x²+y²-2ρxy)/(2(1-ρ²)) + (x²+y²)/2)
         let exponent = (2.0 * rho * x * y - rho2 * (x * x + y * y)) / (2.0 * disc);
         let val = disc.sqrt().recip() * exponent.exp();
-        if val.is_finite() && val >= 0.0 { val } else { 0.0 }
+        if val.is_finite() && val >= 0.0 {
+            val
+        } else {
+            0.0
+        }
     }
 
     /// Kendall's τ = (2/π) * arcsin(ρ)
@@ -226,8 +161,14 @@ impl GaussianCopula {
             ));
         }
         // Transform to normal scores
-        let x: Vec<f64> = u.iter().map(|&ui| norm_ppf(ui.clamp(1e-15, 1.0 - 1e-15))).collect();
-        let y: Vec<f64> = v.iter().map(|&vi| norm_ppf(vi.clamp(1e-15, 1.0 - 1e-15))).collect();
+        let x: Vec<f64> = u
+            .iter()
+            .map(|&ui| norm_ppf(ui.clamp(1e-15, 1.0 - 1e-15)))
+            .collect();
+        let y: Vec<f64> = v
+            .iter()
+            .map(|&vi| norm_ppf(vi.clamp(1e-15, 1.0 - 1e-15)))
+            .collect();
         // Pearson correlation of normal scores
         let rho = pearson_correlation(&x, &y);
         GaussianCopula::new(rho.clamp(-0.9999, 0.9999))
@@ -263,12 +204,22 @@ fn bvn_cdf(h: f64, k: f64, rho: f64) -> f64 {
     // Simpler: use the Gauss-Legendre approximation directly
 
     // 6-point Gauss-Legendre on [-1, 1] → scale to [0, ρ]
-    let gl_nodes = [-0.932_469_514_203_152, -0.661_209_386_466_265,
-                    -0.238_619_186_083_197, 0.238_619_186_083_197,
-                    0.661_209_386_466_265, 0.932_469_514_203_152];
-    let gl_weights = [0.171_324_492_379_170, 0.360_761_573_048_139,
-                      0.467_913_934_572_691, 0.467_913_934_572_691,
-                      0.360_761_573_048_139, 0.171_324_492_379_170];
+    let gl_nodes = [
+        -0.932_469_514_203_152,
+        -0.661_209_386_466_265,
+        -0.238_619_186_083_197,
+        0.238_619_186_083_197,
+        0.661_209_386_466_265,
+        0.932_469_514_203_152,
+    ];
+    let gl_weights = [
+        0.171_324_492_379_170,
+        0.360_761_573_048_139,
+        0.467_913_934_572_691,
+        0.467_913_934_572_691,
+        0.360_761_573_048_139,
+        0.171_324_492_379_170,
+    ];
 
     let mut integral = 0.0;
     let half_rho = rho / 2.0;
@@ -310,7 +261,11 @@ fn pearson_correlation(x: &[f64], y: &[f64]) -> f64 {
     }
     let mx = x.iter().sum::<f64>() / n;
     let my = y.iter().sum::<f64>() / n;
-    let cov = x.iter().zip(y.iter()).map(|(&xi, &yi)| (xi - mx) * (yi - my)).sum::<f64>();
+    let cov = x
+        .iter()
+        .zip(y.iter())
+        .map(|(&xi, &yi)| (xi - mx) * (yi - my))
+        .sum::<f64>();
     let sx = x.iter().map(|&xi| (xi - mx).powi(2)).sum::<f64>();
     let sy = y.iter().map(|&yi| (yi - my).powi(2)).sum::<f64>();
     if sx < 1e-15 || sy < 1e-15 {
@@ -411,7 +366,11 @@ impl StudentCopula {
         }
 
         let val = bvt_pdf / (t_pdf_x * t_pdf_y);
-        if val.is_finite() && val >= 0.0 { val } else { 0.0 }
+        if val.is_finite() && val >= 0.0 {
+            val
+        } else {
+            0.0
+        }
     }
 
     /// Kendall's τ = (2/π) * arcsin(ρ) (same as Gaussian copula)
@@ -495,7 +454,11 @@ impl StudentCopula {
                     .zip(v.iter())
                     .map(|(&ui, &vi)| {
                         let p = c.pdf(ui, vi);
-                        if p > 0.0 { p.ln() } else { -1e10 }
+                        if p > 0.0 {
+                            p.ln()
+                        } else {
+                            -1e10
+                        }
                     })
                     .sum(),
                 Err(_) => f64::NEG_INFINITY,
@@ -524,7 +487,10 @@ impl StudentCopula {
         for _ in 0..100 {
             let mut improved = false;
             for &(dr, dn) in &[
-                (step_r, 0.0_f64), (-step_r, 0.0), (0.0, step_n), (0.0, -step_n),
+                (step_r, 0.0_f64),
+                (-step_r, 0.0),
+                (0.0, step_n),
+                (0.0, -step_n),
             ] {
                 let rho_new = (best_rho + dr).clamp(-0.999, 0.999);
                 let nu_new = (best_nu + dn).max(0.5);
@@ -665,7 +631,11 @@ fn reg_inc_beta(a: f64, b: f64, x: f64) -> f64 {
     let cf = betai_cf(a2, b2, x2);
     let result = prefix2.exp() * cf / a2;
 
-    if switch { 1.0 - result } else { result }
+    if switch {
+        1.0 - result
+    } else {
+        result
+    }
 }
 
 /// Continued fraction for incomplete beta (Lentz's algorithm).
@@ -720,12 +690,22 @@ fn bvt_cdf(h: f64, k: f64, rho: f64, nu: f64) -> f64 {
     }
 
     // Dunnett-Sobel approximation: similar GL quadrature as bivariate normal but with t kernel
-    let gl_nodes = [-0.932_469_514_203_152, -0.661_209_386_466_265,
-                    -0.238_619_186_083_197, 0.238_619_186_083_197,
-                    0.661_209_386_466_265, 0.932_469_514_203_152];
-    let gl_weights = [0.171_324_492_379_170, 0.360_761_573_048_139,
-                      0.467_913_934_572_691, 0.467_913_934_572_691,
-                      0.360_761_573_048_139, 0.171_324_492_379_170];
+    let gl_nodes = [
+        -0.932_469_514_203_152,
+        -0.661_209_386_466_265,
+        -0.238_619_186_083_197,
+        0.238_619_186_083_197,
+        0.661_209_386_466_265,
+        0.932_469_514_203_152,
+    ];
+    let gl_weights = [
+        0.171_324_492_379_170,
+        0.360_761_573_048_139,
+        0.467_913_934_572_691,
+        0.467_913_934_572_691,
+        0.360_761_573_048_139,
+        0.171_324_492_379_170,
+    ];
 
     let mut integral = 0.0;
     let half_rho = rho / 2.0;
@@ -857,8 +837,12 @@ mod tests {
         // Higher ν → lower tail dependence → approaches Gaussian (0)
         let s1 = StudentCopula::new(0.5, 2.0).unwrap();
         let s2 = StudentCopula::new(0.5, 30.0).unwrap();
-        assert!(s1.tail_dependence() > s2.tail_dependence(),
-            "td(nu=2)={} should > td(nu=30)={}", s1.tail_dependence(), s2.tail_dependence());
+        assert!(
+            s1.tail_dependence() > s2.tail_dependence(),
+            "td(nu=2)={} should > td(nu=30)={}",
+            s1.tail_dependence(),
+            s2.tail_dependence()
+        );
     }
 
     #[test]
@@ -886,9 +870,10 @@ mod tests {
 
     #[test]
     fn test_norm_ppf_standard_values() {
-        assert!(approx_eq(norm_ppf(0.5), 0.0, 1e-10));
-        assert!(approx_eq(norm_ppf(0.975), 1.96, 0.01));
-        assert!(approx_eq(norm_ppf(0.025), -1.96, 0.01));
+        // mpmath 1.3.0: Phi^{-1} at the doubles nearest 0.975 and 0.025
+        assert_eq!(norm_ppf(0.5), 0.0);
+        assert!(approx_eq(norm_ppf(0.975), 1.959_963_984_540_053_8, 4e-16));
+        assert!(approx_eq(norm_ppf(0.025), -1.959_963_984_540_054_3, 4e-16));
     }
 
     #[test]

@@ -155,12 +155,18 @@ impl NelsonAalenEstimator {
     ///
     /// # Returns
     /// `(lower, upper)` for H(t).
+    ///
+    /// Returns `(NaN, NaN)` when `alpha` is not in the open interval `(0, 1)`
+    /// (or is NaN): no interval exists for such a significance level.
     pub fn confidence_interval(&self, t: f64, alpha: f64) -> (f64, f64) {
+        if !crate::level_validation::is_open_unit(alpha) {
+            return (f64::NAN, f64::NAN);
+        }
         let h = self.hazard_at(t);
         if h <= 0.0 {
             return (0.0, 0.0);
         }
-        let z = norm_ppf(1.0 - alpha / 2.0);
+        let z = scirs2_core::numeric::erf::norm_isf(alpha / 2.0);
 
         // Accumulated variance up to t
         let var_h: f64 = self
@@ -242,26 +248,6 @@ impl NelsonAalenEstimator {
             pos = end;
         }
         Ok((times_out, hazard_out))
-    }
-}
-
-fn norm_ppf(p: f64) -> f64 {
-    let p = p.clamp(1e-15, 1.0 - 1e-15);
-    let q = p - 0.5;
-    if q.abs() <= 0.42 {
-        let r = q * q;
-        q * ((((-25.445_87 * r + 41.391_663) * r - 18.615_43) * r + 2.506_628)
-            / ((((3.130_347 * r - 21.060_244) * r + 23.083_928) * r - 8.476_377) * r + 1.0))
-    } else {
-        let r = if q < 0.0 { p } else { 1.0 - p };
-        let r = (-r.ln()).sqrt();
-        let x = (((2.321_213_5 * r + 4.850_091_7) * r - 2.297_460_0) * r - 2.787_688_0)
-            / ((1.637_547_9 * r + 3.543_889_2) * r + 1.0);
-        if q < 0.0 {
-            -x
-        } else {
-            x
-        }
     }
 }
 

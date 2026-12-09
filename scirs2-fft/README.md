@@ -9,23 +9,25 @@
 
 `scirs2-fft` provides a comprehensive suite of frequency-domain algorithms — FFT, RFFT, DCT/DST, STFT, NUFFT, sparse FFT, fractional FFT, wavelet packets, polyphase filter banks, and more — all in pure Rust using OxiFFT as the core FFT engine.
 
-Tested: 674/674 tests passing with default features, 718/718 with `--all-features` (verified 2026-07-22).
+Tested: 699/699 tests passing with default features, 743/743 with `--all-features` (verified 2026-12-08); 140 doc tests pass.
+
+**0.6.6:** adapted to wgpu 31 (`get_mapped_range()` failures are returned as `FFTError`); `oxifft` 0.4.2; no longer pulls rand 0.8 / getrandom 0.2 (via `statrs` 0.19.1), so `wasm32-unknown-unknown` consumers no longer need getrandom 0.2's `js` feature. See CHANGELOG.md `[0.6.6]`.
 
 ## Installation
 
 ```toml
 [dependencies]
-scirs2-fft = "0.6.5"
+scirs2-fft = "0.6.6"
 ```
 
 With parallel processing:
 
 ```toml
 [dependencies]
-scirs2-fft = { version = "0.6.5", features = ["parallel"] }
+scirs2-fft = { version = "0.6.6", features = ["parallel"] }
 ```
 
-## Features (v0.6.5)
+## Features (v0.6.6)
 
 ### Core Transforms
 

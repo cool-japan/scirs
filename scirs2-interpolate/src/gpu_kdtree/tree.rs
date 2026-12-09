@@ -1,59 +1,17 @@
 //! CPU k-d tree for arbitrary dimension, with Rayon parallel batch queries.
 //!
-//! The tree uses variance-based axis selection at each split and stores
-//! multiple point indices in leaf nodes (standard k-d tree leaf-bucket design).
+//! [`GpuKdTree`] is an adapter of the crate's one exact k-d tree
+//! ([`spatial::kdtree::KdTree`](crate::spatial::kdtree::KdTree)) with the squared Euclidean
+//! distance: results are exact, ordered by `(squared distance, index)` (among equal distances the
+//! smallest index first), and the reported squared distances are the sequential sums
+//! `sum_i (p_i - q_i)^2` bit for bit.  NaN or infinite coordinates in the points or in a query
+//! are errors; `k = 0` gives an empty result and `k > n` returns every point.
 
 use crate::error::{InterpolateError, InterpolateResult};
+use crate::spatial::kdtree::KdTree;
+use crate::spatial::metric::Metric;
+use scirs2_core::ndarray::Array2;
 use scirs2_core::parallel_ops::*;
-use std::collections::BinaryHeap;
-
-// ---------------------------------------------------------------------------
-// Internal node type
-// ---------------------------------------------------------------------------
-
-/// A node in the k-d tree.
-#[derive(Debug)]
-enum KdNode {
-    /// Leaf node holding one or more point indices.
-    Leaf { point_indices: Vec<usize> },
-    /// Interior split node.
-    Split {
-        axis: usize,
-        split_val: f64,
-        left: Box<KdNode>,
-        right: Box<KdNode>,
-    },
-}
-
-// ---------------------------------------------------------------------------
-// Priority queue entry (max-heap by distance, so we can evict the farthest)
-// ---------------------------------------------------------------------------
-
-/// Priority-queue entry: `(dist_sq, point_idx)`.
-///
-/// The `BinaryHeap` in Rust is a max-heap; we want the *farthest* element at
-/// the top so we can evict it when a closer point is found.
-#[derive(PartialEq)]
-struct HeapEntry(f64, usize);
-
-impl Eq for HeapEntry {}
-
-impl PartialOrd for HeapEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for HeapEntry {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // We want a max-heap by distance (largest dist at the top),
-        // so that we can pop the farthest element when we find something closer.
-        self.0
-            .partial_cmp(&other.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(other.1.cmp(&self.1))
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Public API types (re-exported via mod.rs)
@@ -62,7 +20,7 @@ impl Ord for HeapEntry {
 /// Result of a single k-NN query.
 #[derive(Debug, Clone)]
 pub struct KdQueryResult {
-    /// Indices into the original point array (sorted nearest-first).
+    /// Indices into the original point array (sorted nearest-first, ties by smallest index).
     pub indices: Vec<usize>,
     /// Squared Euclidean distances (same order as `indices`).
     pub distances_sq: Vec<f64>,
@@ -80,10 +38,11 @@ pub struct KdQueryResult {
 ///
 /// # Notes
 ///
-/// This type is intentionally named `GpuKdTree` to distinguish it from the
-/// pre-existing `spatial::kdtree::KdTree<F>` generic tree.  Both types are
-/// available in `scirs2-interpolate`; `GpuKdTree` adds the GPU-dispatch
-/// overlay for large scattered-data queries.
+/// The type keeps its historical name; it is a thin adapter of
+/// [`KdTree`] (squared Euclidean metric), which is the only k-d
+/// tree implementation of the crate.  The wgpu back end that
+/// [`knn_auto_dispatch`](super::knn_auto_dispatch) can try is a stub that always fails, so every
+/// query runs on the CPU.
 ///
 /// # Example
 ///
@@ -102,14 +61,10 @@ pub struct KdQueryResult {
 /// assert_eq!(res.indices[0], 4); // (0.5, 0.5)
 /// ```
 pub struct GpuKdTree {
-    /// Flat storage of all point coordinates.
-    points: Vec<Vec<f64>>,
-    /// Dimensionality (number of coordinates per point).
+    /// `None` for a tree built from zero points.
+    tree: Option<KdTree<f64>>,
+    /// Dimensionality (number of coordinates per point); 0 for an empty tree.
     dim: usize,
-    /// Root node, `None` only for an empty tree.
-    root: Option<KdNode>,
-    /// Maximum number of points stored per leaf node.
-    leaf_size: usize,
 }
 
 impl GpuKdTree {
@@ -120,7 +75,9 @@ impl GpuKdTree {
     /// Build a k-d tree from `points`.
     ///
     /// Each point must have the same number of coordinates.  Returns an error
-    /// if any point has a different dimension from the first.
+    /// if any point has a different dimension from the first, if a coordinate
+    /// is not finite, or if the points have no coordinates.  No points give
+    /// an empty tree.
     pub fn new(points: Vec<Vec<f64>>) -> InterpolateResult<Self> {
         Self::with_leaf_size(points, 16)
     }
@@ -128,17 +85,13 @@ impl GpuKdTree {
     /// Build a k-d tree with a custom leaf-bucket size.
     ///
     /// Larger `leaf_size` reduces tree depth at the cost of more linear scans
-    /// inside leaves.  The default of 16 is a good general-purpose value.
+    /// inside leaves.  The default of 16 is a good general-purpose value; `0`
+    /// is treated as `1`.
     pub fn with_leaf_size(points: Vec<Vec<f64>>, leaf_size: usize) -> InterpolateResult<Self> {
         let leaf_size = leaf_size.max(1);
 
         if points.is_empty() {
-            return Ok(Self {
-                points: Vec::new(),
-                dim: 0,
-                root: None,
-                leaf_size,
-            });
+            return Ok(Self { tree: None, dim: 0 });
         }
 
         let dim = points[0].len();
@@ -149,15 +102,22 @@ impl GpuKdTree {
                 });
             }
         }
+        if dim == 0 {
+            return Err(InterpolateError::InvalidInput {
+                message: "Points must have at least one coordinate".to_string(),
+            });
+        }
 
-        let indices: Vec<usize> = (0..points.len()).collect();
-        let root = Some(build_node(&points, indices, dim, leaf_size));
-
+        let flat: Vec<f64> = points.into_iter().flatten().collect();
+        let n = flat.len() / dim;
+        let array =
+            Array2::from_shape_vec((n, dim), flat).map_err(|e| InterpolateError::InvalidInput {
+                message: format!("Invalid point array: {e}"),
+            })?;
+        let tree = KdTree::with_metric(array, leaf_size, Metric::SquaredEuclidean)?;
         Ok(Self {
-            points,
+            tree: Some(tree),
             dim,
-            root,
-            leaf_size,
         })
     }
 
@@ -168,7 +128,12 @@ impl GpuKdTree {
     /// Find the `k` nearest neighbors to `query`.
     ///
     /// Returns a [`KdQueryResult`] with indices and squared distances sorted
-    /// nearest-first.  If `k > n_points()`, all points are returned.
+    /// nearest-first (ties by smallest index).  If `k > n_points()`, all
+    /// points are returned; `k = 0` and an empty tree give an empty result.
+    ///
+    /// # Errors
+    ///
+    /// A query of the wrong dimension or with a non-finite coordinate.
     pub fn knn(&self, query: &[f64], k: usize) -> InterpolateResult<KdQueryResult> {
         if query.len() != self.dim {
             return Err(InterpolateError::InvalidInput {
@@ -180,27 +145,17 @@ impl GpuKdTree {
             });
         }
 
-        if self.points.is_empty() || self.root.is_none() {
+        let Some(tree) = &self.tree else {
             return Ok(KdQueryResult {
                 indices: Vec::new(),
                 distances_sq: Vec::new(),
             });
-        }
+        };
 
-        let k_effective = k.min(self.points.len());
-        let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(k_effective + 1);
-
-        if let Some(root) = &self.root {
-            search_knn(root, &self.points, query, k_effective, &mut heap);
-        }
-
-        // Convert heap (max-heap by distance) to sorted nearest-first vec.
-        let mut results: Vec<(f64, usize)> = heap.into_iter().map(|e| (e.0, e.1)).collect();
-        results.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-
+        let found = tree.k_nearest_neighbors(query, k)?;
         Ok(KdQueryResult {
-            indices: results.iter().map(|(_, i)| *i).collect(),
-            distances_sq: results.iter().map(|(d, _)| *d).collect(),
+            indices: found.iter().map(|&(i, _)| i).collect(),
+            distances_sq: found.iter().map(|&(_, d)| d).collect(),
         })
     }
 
@@ -223,125 +178,12 @@ impl GpuKdTree {
 
     /// Number of points in the tree.
     pub fn n_points(&self) -> usize {
-        self.points.len()
+        self.tree.as_ref().map_or(0, |t| t.len())
     }
 
     /// Dimensionality of the points in the tree.
     pub fn dim(&self) -> usize {
         self.dim
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Tree construction helpers
-// ---------------------------------------------------------------------------
-
-fn build_node(points: &[Vec<f64>], indices: Vec<usize>, dim: usize, leaf_size: usize) -> KdNode {
-    if indices.len() <= leaf_size {
-        return KdNode::Leaf {
-            point_indices: indices,
-        };
-    }
-
-    // Choose the split axis as the dimension with the largest variance.
-    let axis = (0..dim)
-        .max_by(|&a, &b| {
-            let va = variance_along(points, &indices, a);
-            let vb = variance_along(points, &indices, b);
-            va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .unwrap_or(0);
-
-    // Sort by the chosen axis and split at the median.
-    let mut sorted = indices;
-    sorted.sort_unstable_by(|&i, &j| {
-        points[i][axis]
-            .partial_cmp(&points[j][axis])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let mid = sorted.len() / 2;
-    let split_val = points[sorted[mid]][axis];
-
-    let right_indices = sorted.split_off(mid);
-    let left_indices = sorted;
-
-    KdNode::Split {
-        axis,
-        split_val,
-        left: Box::new(build_node(points, left_indices, dim, leaf_size)),
-        right: Box::new(build_node(points, right_indices, dim, leaf_size)),
-    }
-}
-
-fn variance_along(points: &[Vec<f64>], indices: &[usize], axis: usize) -> f64 {
-    let n = indices.len() as f64;
-    if n < 2.0 {
-        return 0.0;
-    }
-    let mean = indices.iter().map(|&i| points[i][axis]).sum::<f64>() / n;
-    indices
-        .iter()
-        .map(|&i| (points[i][axis] - mean).powi(2))
-        .sum::<f64>()
-        / n
-}
-
-// ---------------------------------------------------------------------------
-// k-NN search
-// ---------------------------------------------------------------------------
-
-fn dist_sq(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(x, y)| (x - y).powi(2)).sum()
-}
-
-fn search_knn(
-    node: &KdNode,
-    points: &[Vec<f64>],
-    query: &[f64],
-    k: usize,
-    heap: &mut BinaryHeap<HeapEntry>,
-) {
-    match node {
-        KdNode::Leaf { point_indices } => {
-            for &idx in point_indices {
-                let d = dist_sq(query, &points[idx]);
-                maybe_push(heap, d, idx, k);
-            }
-        }
-        KdNode::Split {
-            axis,
-            split_val,
-            left,
-            right,
-        } => {
-            let diff = query[*axis] - split_val;
-            let (near, far) = if diff <= 0.0 {
-                (left.as_ref(), right.as_ref())
-            } else {
-                (right.as_ref(), left.as_ref())
-            };
-
-            search_knn(near, points, query, k, heap);
-
-            // Check if the far half-space could contain a closer point.
-            let worst_sq = heap.peek().map(|e| e.0).unwrap_or(f64::INFINITY);
-            if diff * diff < worst_sq || heap.len() < k {
-                search_knn(far, points, query, k, heap);
-            }
-        }
-    }
-}
-
-/// Insert `(dist_sq, idx)` into the max-heap if it improves the current k-set.
-fn maybe_push(heap: &mut BinaryHeap<HeapEntry>, d: f64, idx: usize, k: usize) {
-    if heap.len() < k {
-        heap.push(HeapEntry(d, idx));
-    } else if let Some(top) = heap.peek() {
-        if d < top.0 {
-            heap.pop();
-            heap.push(HeapEntry(d, idx));
-        }
     }
 }
 
@@ -395,13 +237,9 @@ mod tests {
         let pts: Vec<Vec<f64>> = vec![vec![0.0], vec![1.0], vec![2.0], vec![3.0], vec![4.0]];
         let tree = GpuKdTree::new(pts.clone()).expect("build 1d");
         let res = tree.knn(&[2.5], 1).expect("query 1d");
-        // Nearest to 2.5 should be 2 (dist 0.25) or 3 (dist 0.25) — accept either
-        assert!(
-            res.indices[0] == 2 || res.indices[0] == 3,
-            "expected index 2 or 3, got {}",
-            res.indices[0]
-        );
-        assert!((res.distances_sq[0] - 0.25).abs() < 1e-12);
+        // 2.5 is equally far (0.25) from the points with indices 2 and 3: the smallest index wins
+        assert_eq!(res.indices[0], 2);
+        assert_eq!(res.distances_sq[0], 0.25);
     }
 
     #[test]

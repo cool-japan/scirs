@@ -15,6 +15,18 @@ use scirs2_interpolate::{
 #[cfg(feature = "simd")]
 use std::time::Instant;
 
+#[cfg(feature = "simd")]
+/// Clamped (open uniform) knot vector for a degree `k` B-spline with `n_coeffs` coefficients on
+/// `[a, b]`: `k + 1` copies of each end point and `n_coeffs - k - 1` equally spaced interior knots
+/// (`n_coeffs + k + 1` knots in all, the length `BSpline::new` requires).
+fn clamped_uniform_knots(a: f64, b: f64, n_coeffs: usize, k: usize) -> Array1<f64> {
+    let interior = n_coeffs - k - 1;
+    let mut knots = vec![a; k + 1];
+    knots.extend((1..=interior).map(|i| a + (b - a) * i as f64 / (interior + 1) as f64));
+    knots.extend(std::iter::repeat_n(b, k + 1));
+    Array1::from_vec(knots)
+}
+
 #[allow(dead_code)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== SIMD B-spline Evaluation Demo ===\n");
@@ -34,7 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("2. Creating Test B-splines:");
 
         // Smooth polynomial-like function
-        let knots = Array1::linspace(0.0, 10.0, 25);
+        let knots = clamped_uniform_knots(0.0, 10.0, 22, 3);
         let coeffs = Array1::from_iter((0..22).map(|i| {
             let x = i as f64 / 21.0;
             (2.0 * std::f64::consts::PI * x * 3.0).sin()
@@ -49,7 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
 
         // Oscillatory function
-        let knots_osc = Array1::linspace(0.0, 4.0 * std::f64::consts::PI, 30);
+        let knots_osc = clamped_uniform_knots(0.0, 4.0 * std::f64::consts::PI, 27, 3);
         let coeffs_osc = Array1::from_iter((0..27).map(|i| {
             let x = i as f64 / 26.0 * 4.0 * std::f64::consts::PI;
             x.sin() * (-x / 8.0).exp()

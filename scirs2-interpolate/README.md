@@ -5,13 +5,15 @@
 [![Documentation](https://img.shields.io/docsrs/scirs2-interpolate)](https://docs.rs/scirs2-interpolate)
 [![Status](https://img.shields.io/badge/status-stable-brightgreen)]()
 
-**Advanced interpolation and approximation for the SciRS2 scientific computing library (v0.6.5).**
+**Advanced interpolation and approximation for the SciRS2 scientific computing library (v0.6.6).**
 
 `scirs2-interpolate` provides comprehensive interpolation methods for 1D, 2D, and N-dimensional data. It covers standard spline families (cubic, Akima, PCHIP, B-splines, NURBS), scattered-data methods (RBF, Kriging, Moving Least Squares, Natural Neighbor, Barycentric Rational, Thin-Plate Splines, Shepard's method), and advanced features including adaptive error-controlled refinement, meshless methods, spherical harmonic interpolation, and B-spline surface fitting — all as pure Rust.
 
-Tested: 1143/1143 tests passing with default features (13 skipped), 1173/1173 with `--all-features` (13 skipped) (verified 2026-07-15).
+Tested: 1733/1733 tests passing with default features (7 skipped), 1768/1768 with `--all-features` (7 skipped) (verified 2026-12-08); 219 doc tests pass.
 
-## Features (v0.6.5)
+**0.6.6:** the largest hardening pass of the release, measured against SciPy 1.17.0 for the first time: `KrigingInterpolator`, `EnhancedKriging` and `FastKriging` now solve real kriging systems; `CubicSpline`, B-splines, PCHIP, Akima (incl. `makima`) and `BarycentricInterpolator` match SciPy and are safe over the whole floating-point range (`InterpolateError::Overflow`); `RBFInterpolator` interpolates its own data and smoothing works for every kernel; `constrained` splines enforce their constraints; bivariate splines, `RegularGridInterpolator` extrapolation, Delaunay scattered-data interpolation, `KdTree` neighbour searches, moving least squares, `numerical_stability` condition estimates and the streaming / online interpolators are fixed or rewritten; all 29 examples run to completion. Several changes are marked **BREAKING** in CHANGELOG.md `[0.6.6]`.
+
+## Features (v0.6.6)
 
 ### 1D Interpolation
 - **Linear / nearest-neighbor**: Basic 1D interpolation with boundary handling
@@ -65,14 +67,14 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-scirs2-interpolate = "0.6.5"
+scirs2-interpolate = "0.6.6"
 ```
 
 With optional performance features:
 
 ```toml
 [dependencies]
-scirs2-interpolate = { version = "0.6.5", features = ["simd", "linalg"] }
+scirs2-interpolate = { version = "0.6.6", features = ["simd", "linalg"] }
 ```
 
 ### Cubic spline interpolation
@@ -174,7 +176,7 @@ println!("NN(1.0, 1.0) = {}", interp.evaluate(&[1.0, 1.0])?);
 
 ```rust
 use scirs2_core::ndarray::array;
-use scirs2_interpolate::barycentric::{FloaterHormann, fh_interpolate};
+use scirs2_interpolate::rational_interpolation::FloaterHormann;
 
 let x = array![0.0f64, 1.0, 2.0, 3.0, 4.0];
 let y = array![0.0f64, 0.841, 0.909, 0.141, -0.757];

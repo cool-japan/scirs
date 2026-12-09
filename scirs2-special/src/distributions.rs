@@ -4,10 +4,12 @@
 //! and their inverses for various statistical distributions, matching SciPy's special module.
 
 use crate::error::{SpecialError, SpecialResult};
+use crate::gamma::real_kernels::{from_f64, to_f64};
 use crate::gamma::{betainc_regularized, gamma};
 use crate::incomplete_gamma::{gammainc, gammaincc};
 use crate::validation::{check_finite, check_probability};
 use scirs2_core::ndarray::{Array1, ArrayView1};
+use scirs2_core::numeric::gammainc as gamma_kernel;
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::f64::consts::PI;
 use std::fmt::{Debug, Display};
@@ -38,19 +40,35 @@ fn const_f64<T: Float + FromPrimitive>(value: f64) -> T {
 /// let p = ndtr(0.0);
 /// assert!((p - 0.5f64).abs() < 1e-10);
 /// ```
+///
+/// Accuracy: `scirs2_core::numeric::erf::norm_cdf` (erfc(−x/√2)/2 with the
+/// rounding of x/√2 corrected): relative error ≤ 3.2e-16 against mpmath on
+/// the dense tail grid of `tests/erf_reference.rs` (|x| from 5 to 38.5,
+/// plus |x| up to f64::MAX).
 #[allow(dead_code)]
 pub fn ndtr<T: Float + FromPrimitive>(x: T) -> T {
-    // Use the error function: ndtr(x) = 0.5 * (1 + erf(x/sqrt(2)))
-    let sqrt2 = const_f64::<T>(std::f64::consts::SQRT_2);
-    let half = const_f64::<T>(0.5);
-    let one = T::one();
+    // ndtr(x) = erfc(-x/sqrt(2)) / 2 (core kernel).  Unlike
+    // 0.5 * (1 + erf(x/sqrt(2))) this keeps full relative accuracy in the
+    // lower tail (no cancellation).
+    f64_kernel(x, crate::erf::ndtr_f64)
+}
 
-    half * (one + crate::erf::erf(x / sqrt2))
+/// Evaluates an `f64` kernel at a generic float argument (NaN if the
+/// argument or result is not representable).
+#[inline]
+fn f64_kernel<T: Float + FromPrimitive>(x: T, kernel: fn(f64) -> f64) -> T {
+    match x.to_f64() {
+        Some(v) => T::from_f64(kernel(v)).unwrap_or_else(T::nan),
+        None => T::nan(),
+    }
 }
 
 /// Log of normal cumulative distribution function
 ///
-/// Computes log(ndtr(x)) accurately for negative x values.
+/// Computes log(ndtr(x)) with full relative accuracy on the whole real
+/// line: relative error ≤ 4.3e-16 against mpmath (absolute near the zero
+/// of log Φ at +∞: log_ndtr(38) = −1.5e-316 keeps its digits), −∞ once
+/// x²/2 overflows (x < −1.9e154).
 ///
 /// # Arguments
 /// * `x` - The point at which to evaluate log(CDF)
@@ -59,15 +77,10 @@ pub fn ndtr<T: Float + FromPrimitive>(x: T) -> T {
 /// log(P(X <= x)) where X ~ N(0, 1)
 #[allow(dead_code)]
 pub fn log_ndtr<T: Float + FromPrimitive>(x: T) -> T {
-    if x >= T::zero() {
-        ndtr(x).ln()
-    } else {
-        // For negative x, use log(ndtr(x)) = log(erfc(-x/sqrt(2))) - log(2)
-        let sqrt2 = const_f64::<T>(std::f64::consts::SQRT_2);
-        let log2 = const_f64::<T>(std::f64::consts::LN_2);
-
-        crate::erf::erfc(-x / sqrt2).ln() - log2
-    }
+    // x > 0: log1p(-norm_sf(x)) keeps the tiny complement; -20 <= x <= 0:
+    // ln norm_cdf(x); x < -20: ln erfcx(w) - x^2/2 - ln 2 (w = -x/sqrt(2),
+    // x^2/2 split exactly) never underflows.
+    f64_kernel(x, crate::erf::log_ndtr_f64)
 }
 
 /// Inverse of normal cumulative distribution function
@@ -86,12 +99,9 @@ pub fn log_ndtr<T: Float + FromPrimitive>(x: T) -> T {
 pub fn ndtri<T: Float + FromPrimitive + Display>(p: T) -> SpecialResult<T> {
     check_probability(p, "p")?;
 
-    // Use the inverse error function: ndtri(p) = sqrt(2) * erfinv(2*p - 1)
-    let sqrt2 = const_f64::<T>(std::f64::consts::SQRT_2);
-    let two = const_f64::<T>(2.0);
-    let one = T::one();
-
-    Ok(sqrt2 * crate::erf::erfinv(two * p - one))
+    // scirs2_core::numeric::erf::norm_ppf: never forms 2p - 1 from a tiny p
+    // (which would lose every digit); relative error <= 2.6e-16 vs mpmath.
+    Ok(f64_kernel(p, crate::erf::ndtri_f64))
 }
 
 /// Exponentially scaled inverse normal CDF
@@ -217,10 +227,14 @@ pub fn pdtr<T: Float + FromPrimitive + Display + Debug + AddAssign + MulAssign>(
     lambda: T,
 ) -> SpecialResult<T> {
     check_finite(lambda, "lambda value")?;
-    if lambda <= T::zero() {
+    if lambda < T::zero() {
         return Err(SpecialError::DomainError(
-            "pdtr: lambda must be positive".to_string(),
+            "pdtr: lambda must be non-negative".to_string(),
         ));
+    }
+    // A Poisson variable with mean 0 is 0 with certainty.
+    if lambda == T::zero() {
+        return Ok(T::one());
     }
 
     // Via the Poisson-process/Gamma duality, N(t) <= k  <=>  T_{k+1} > t
@@ -229,7 +243,9 @@ pub fn pdtr<T: Float + FromPrimitive + Display + Debug + AddAssign + MulAssign>(
     // the *upper* regularized incomplete gamma function (not the lower
     // one: as a sanity check, as k -> infinity this correctly tends to 1,
     // whereas the lower incomplete gamma ratio P(k+1, lambda) tends to 0).
-    let k_plus_1 = T::from_usize(k + 1).expect("Failed to convert usize to Float type");
+    let k_plus_1 = T::from_usize(k)
+        .ok_or_else(|| SpecialError::DomainError("pdtr: k is not representable".to_string()))?
+        + T::one();
 
     gammaincc(k_plus_1, lambda)
 }
@@ -244,16 +260,22 @@ pub fn pdtrc<T: Float + FromPrimitive + Display + Debug + AddAssign + MulAssign>
     lambda: T,
 ) -> SpecialResult<T> {
     check_finite(lambda, "lambda value")?;
-    if lambda <= T::zero() {
+    if lambda < T::zero() {
         return Err(SpecialError::DomainError(
-            "pdtrc: lambda must be positive".to_string(),
+            "pdtrc: lambda must be non-negative".to_string(),
         ));
+    }
+    // A Poisson variable with mean 0 is 0 with certainty.
+    if lambda == T::zero() {
+        return Ok(T::zero());
     }
 
     // P(X > k) = 1 - P(X <= k) = P(k+1, lambda) = gammainc(k+1, lambda), the
     // *lower* regularized incomplete gamma function (complement of `pdtr`
     // above; see its comment for the derivation).
-    let k_plus_1 = T::from_usize(k + 1).expect("Failed to convert usize to Float type");
+    let k_plus_1 = T::from_usize(k)
+        .ok_or_else(|| SpecialError::DomainError("pdtrc: k is not representable".to_string()))?
+        + T::one();
 
     gammainc(k_plus_1, lambda)
 }
@@ -261,6 +283,11 @@ pub fn pdtrc<T: Float + FromPrimitive + Display + Debug + AddAssign + MulAssign>
 // Chi-square distribution functions
 
 /// Chi-square cumulative distribution function
+///
+/// `P(df / 2, x / 2)`, the regularized lower incomplete gamma function, on
+/// the workspace's shared double-precision kernel
+/// (`scirs2_core::numeric::gammainc`): accurate for every number of degrees
+/// of freedom and also where the result is tiny.
 ///
 /// # Arguments
 /// * `df` - Degrees of freedom
@@ -286,24 +313,42 @@ pub fn chdtr<T: Float + FromPrimitive + Display + Debug + AddAssign>(
         return Ok(T::zero());
     }
 
-    // Chi-square CDF = gammainc(df/2, x/2)
-    let half_df = df / const_f64::<T>(2.0);
-    let half_x = x / const_f64::<T>(2.0);
-
-    let gamma_full = gamma(half_df);
-    let gamma_inc = gamma_incomplete_lower(half_df, half_x)?;
-
-    Ok(gamma_inc / gamma_full)
+    let (cdf, _sf) = gamma_tails(0.5 * to_f64(df), 0.5 * to_f64(x), "chdtr")?;
+    Ok(from_f64(cdf))
 }
 
 /// Chi-square survival function
+///
+/// `Q(df / 2, x / 2)`, the regularized upper incomplete gamma function,
+/// computed directly in the upper tail (never as `1 - chdtr`), so a p-value
+/// such as `chdtrc(300, 1500) = 1.5e-158` keeps full relative accuracy.
+///
+/// # Arguments
+/// * `df` - Degrees of freedom
+/// * `x` - Point at which to evaluate
+///
+/// # Returns
+/// P(X > x) where X ~ Chi-square(df)
 #[allow(dead_code)]
 pub fn chdtrc<T: Float + FromPrimitive + Display + Debug + AddAssign>(
     df: T,
     x: T,
 ) -> SpecialResult<T> {
-    let cdf = chdtr(df, x)?;
-    Ok(T::one() - cdf)
+    check_finite(df, "df value")?;
+    check_finite(x, "x value")?;
+
+    if df <= T::zero() {
+        return Err(SpecialError::DomainError(
+            "chdtrc: df must be positive".to_string(),
+        ));
+    }
+
+    if x <= T::zero() {
+        return Ok(T::one());
+    }
+
+    let (_cdf, sf) = gamma_tails(0.5 * to_f64(df), 0.5 * to_f64(x), "chdtrc")?;
+    Ok(from_f64(sf))
 }
 
 // Student's t distribution functions
@@ -395,6 +440,10 @@ pub fn fdtrc<T: Float + FromPrimitive + Display + Debug + AddAssign + SubAssign 
 
 /// Gamma cumulative distribution function
 ///
+/// `P(a, x)`, the regularized lower incomplete gamma function, on the
+/// workspace's shared double-precision kernel
+/// (`scirs2_core::numeric::gammainc`).
+///
 /// # Arguments
 /// * `a` - Shape parameter
 /// * `x` - Point at which to evaluate
@@ -419,21 +468,37 @@ pub fn gdtr<T: Float + FromPrimitive + Display + Debug + AddAssign>(
         return Ok(T::zero());
     }
 
-    // Gamma CDF = gammainc(a, x)
-    let gamma_full = gamma(a);
-    let gamma_inc = gamma_incomplete_lower(a, x)?;
-
-    Ok(gamma_inc / gamma_full)
+    let (cdf, _sf) = gamma_tails(to_f64(a), to_f64(x), "gdtr")?;
+    Ok(from_f64(cdf))
 }
 
-/// Gamma survival function  
+/// Gamma survival function
+///
+/// `Q(a, x)`, the regularized upper incomplete gamma function, computed
+/// directly in the upper tail (never as `1 - gdtr`).
+///
+/// # Returns
+/// P(X > x) where X ~ Gamma(a, 1) (scale = 1)
 #[allow(dead_code)]
 pub fn gdtrc<T: Float + FromPrimitive + Display + Debug + AddAssign>(
     a: T,
     x: T,
 ) -> SpecialResult<T> {
-    let cdf = gdtr(a, x)?;
-    Ok(T::one() - cdf)
+    check_finite(a, "a value")?;
+    check_finite(x, "x value")?;
+
+    if a <= T::zero() {
+        return Err(SpecialError::DomainError(
+            "gdtrc: shape parameter must be positive".to_string(),
+        ));
+    }
+
+    if x <= T::zero() {
+        return Ok(T::one());
+    }
+
+    let (_cdf, sf) = gamma_tails(to_f64(a), to_f64(x), "gdtrc")?;
+    Ok(from_f64(sf))
 }
 
 // Kolmogorov-Smirnov distribution functions
@@ -804,84 +869,93 @@ fn kolmogorov_inverse_enhanced_bisection<T: Float + FromPrimitive + Display>(
     Ok((low + high) / const_f64::<T>(2.0))
 }
 
-// Note: Obsolete helper functions removed - now using proper incomplete_gamma module
-
-#[allow(dead_code)]
-fn gamma_incomplete_lower<T: Float + FromPrimitive + Debug + AddAssign>(
-    a: T,
-    x: T,
-) -> SpecialResult<T> {
-    // Simplified implementation using series expansion for small x
-    if x <= T::zero() {
-        return Ok(T::zero());
+/// `(P(a, x), Q(a, x))` for `a > 0`, `x > 0` from the shared kernel, with a
+/// kernel NaN (an iteration that did not converge) turned into an error.
+fn gamma_tails(a: f64, x: f64, name: &str) -> SpecialResult<(f64, f64)> {
+    let (lower, upper) = gamma_kernel::regularized_gamma(a, x);
+    if lower.is_nan() || upper.is_nan() {
+        return Err(SpecialError::ConvergenceError(format!(
+            "{name}: the incomplete gamma kernel did not converge for a = {a}, x = {x}"
+        )));
     }
-
-    if x < a + T::one() {
-        // Series expansion
-        let mut sum = T::one() / a;
-        let mut term = T::one() / a;
-        let mut n = T::one();
-
-        while term.abs() > const_f64::<T>(1e-12) * sum.abs() {
-            term = term * x / (a + n);
-            sum += term;
-            n += T::one();
-        }
-
-        Ok(x.powf(a) * (-x).exp() * sum)
-    } else {
-        // Use complement
-        let gamma_full = gamma(a);
-        let gamma_upper = gamma_incomplete_upper(a, x)?;
-        Ok(gamma_full - gamma_upper)
-    }
+    Ok((lower, upper))
 }
 
-#[allow(dead_code)]
-fn gamma_incomplete_upper<T: Float + FromPrimitive + Debug + AddAssign>(
-    a: T,
-    x: T,
-) -> SpecialResult<T> {
-    // Simplified implementation using continued fraction for large x
-    if x <= T::zero() {
-        return Ok(gamma(a));
+/// The `x >= 0` with `P(a, x) = p` for `a > 0` and `0 <= p <= 1` (0 at
+/// `p = 0`, `inf` at `p = 1`).
+fn gamma_quantile(a: f64, p: f64, name: &str) -> SpecialResult<f64> {
+    let x = gamma_kernel::gammaincinv(a, p);
+    if x.is_nan() {
+        return Err(SpecialError::ConvergenceError(format!(
+            "{name}: the quantile iteration did not converge for a = {a}, p = {p}"
+        )));
     }
+    Ok(x)
+}
 
-    if x >= a + T::one() {
-        // Continued fraction expansion
-        let mut b = x + T::one() - a;
-        let mut c = const_f64::<T>(1e30);
-        let mut d = T::one() / b;
-        let mut h = d;
+/// The shape `a > 0` with `P(a, x) = y` for a fixed `x > 0` and `0 < y < 1`.
+///
+/// `P(a, x)` falls monotonically from 1 to 0 as the shape grows, so the root
+/// is bracketed by doubling or halving and then bisected — geometrically
+/// while the bracket spans more than a factor 2, arithmetically after — on
+/// the smaller of the two tails: `P` against `y` up to one half, `Q` against
+/// `1 - y` above (exact there).
+fn gamma_shape_for(x: f64, y: f64) -> SpecialResult<f64> {
+    let upper = y > 0.5;
+    let target = if upper { 1.0 - y } else { y };
+    // `true` when the shape is too large: P below y, i.e. Q above 1 - y.
+    let too_large = |shape: f64| -> SpecialResult<bool> {
+        let (lower_tail, upper_tail) = gamma_tails(shape, x, "gdtria")?;
+        Ok(if upper {
+            upper_tail > target
+        } else {
+            lower_tail < target
+        })
+    };
 
-        for i in 1..100 {
-            let an = -T::from_usize(i).expect("Failed to convert usize to Float type")
-                * (T::from_usize(i).expect("Failed to convert usize to Float type") - a);
-            b += const_f64::<T>(2.0);
-            d = an * d + b;
-            if d.abs() < const_f64::<T>(1e-30) {
-                d = const_f64::<T>(1e-30);
+    let mut hi = x.max(1.0);
+    let mut lo = hi;
+    if too_large(hi)? {
+        loop {
+            lo *= 0.5;
+            if lo < f64::MIN_POSITIVE {
+                // The root is below every positive double.
+                return Ok(0.0);
             }
-            c = b + an / c;
-            if c.abs() < const_f64::<T>(1e-30) {
-                c = const_f64::<T>(1e-30);
-            }
-            d = T::one() / d;
-            let delta = d * c;
-            h = h * delta;
-
-            if (delta - T::one()).abs() < const_f64::<T>(1e-10) {
+            if !too_large(lo)? {
                 break;
             }
+            hi = lo;
         }
-
-        Ok(x.powf(a) * (-x).exp() * h)
     } else {
-        // Use complement
-        let gamma_full = gamma(a);
-        let gamma_lower = gamma_incomplete_lower(a, x)?;
-        Ok(gamma_full - gamma_lower)
+        loop {
+            hi *= 2.0;
+            if !hi.is_finite() {
+                return Ok(f64::INFINITY);
+            }
+            if too_large(hi)? {
+                break;
+            }
+            lo = hi;
+        }
     }
+
+    for _ in 0..200 {
+        let mid = if hi > 2.0 * lo {
+            (lo * hi).sqrt()
+        } else {
+            0.5 * (lo + hi)
+        };
+        if mid <= lo || mid >= hi {
+            break;
+        }
+        if too_large(mid)? {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    Ok(0.5 * (lo + hi))
 }
 
 // Array operations for distribution functions
@@ -1155,13 +1229,18 @@ where
 
 /// Inverse of gamma distribution CDF with respect to a
 ///
-/// Given x, finds a such that gdtr(a, x) = y
+/// Given x, finds the shape a such that gdtr(a, x) = y.
+///
+/// `gdtr(a, x)` falls from 1 to 0 as the shape grows, so `y = 1` gives 0
+/// and `y = 0` gives `inf`. The root is bracketed and bisected on the
+/// smaller of the two tails (agrees with mpmath to a few ulp in `a`).
 #[allow(dead_code)]
 pub fn gdtria<T>(y: T, x: T) -> SpecialResult<T>
 where
     T: Float + FromPrimitive + Display + Debug + AddAssign + SubAssign,
 {
     check_probability(y, "y")?;
+    check_finite(x, "x value")?;
 
     if x <= T::zero() {
         return Err(SpecialError::DomainError(
@@ -1169,40 +1248,22 @@ where
         ));
     }
 
-    // Use Newton's method
-    let mut a = T::one(); // Initial guess
-    let tolerance = const_f64::<T>(1e-10);
-
-    for _ in 0..50 {
-        let f_val = gdtr(a, x)? - y;
-
-        if f_val.abs() < tolerance {
-            return Ok(a);
-        }
-
-        // Approximate derivative
-        let delta = const_f64::<T>(1e-6);
-        let f_plus = gdtr(a + delta, x)?;
-        let fminus = gdtr(a - delta, x)?;
-        let f_prime = (f_plus - fminus) / (const_f64::<T>(2.0) * delta);
-
-        if f_prime.abs() < T::epsilon() {
-            break;
-        }
-
-        a -= f_val / f_prime;
-
-        if a <= T::zero() {
-            a = const_f64::<T>(0.01);
-        }
+    if y == T::one() {
+        return Ok(T::zero());
+    }
+    if y == T::zero() {
+        return Ok(T::infinity());
     }
 
-    Ok(a)
+    gamma_shape_for(to_f64(x), to_f64(y)).map(from_f64)
 }
 
 /// Inverse of gamma distribution CDF with respect to x
 ///
-/// Given a, finds x such that gdtr(a, x) = y  
+/// Given a, finds x such that gdtr(a, x) = y (0 at `y = 0`, `inf` at
+/// `y = 1`): the quantile of the Gamma(a, 1) distribution, solved on the
+/// logarithm of the tail probability, so `y` down to 1e-300 is inverted
+/// with full relative accuracy.
 /// Note: This replaces the previous gdtrib function since we now use 2-parameter gamma
 #[allow(dead_code)]
 pub fn gdtrib<T>(y: T, a: T) -> SpecialResult<T>
@@ -1210,6 +1271,7 @@ where
     T: Float + FromPrimitive + Display + Debug + AddAssign + SubAssign,
 {
     check_probability(y, "y")?;
+    check_finite(a, "a value")?;
 
     if a <= T::zero() {
         return Err(SpecialError::DomainError(
@@ -1217,35 +1279,7 @@ where
         ));
     }
 
-    // Use Newton's method
-    let mut x = a; // Initial guess (mean of gamma distribution with scale=1)
-    let tolerance = const_f64::<T>(1e-10);
-
-    for _ in 0..50 {
-        let f_val = gdtr(a, x)? - y;
-
-        if f_val.abs() < tolerance {
-            return Ok(x);
-        }
-
-        // Approximate derivative
-        let delta = const_f64::<T>(1e-6) * (T::one() + x.abs());
-        let f_plus = gdtr(a, x + delta)?;
-        let fminus = gdtr(a, x - delta)?;
-        let f_prime = (f_plus - fminus) / (const_f64::<T>(2.0) * delta);
-
-        if f_prime.abs() < T::epsilon() {
-            break;
-        }
-
-        x -= f_val / f_prime;
-
-        if x <= T::zero() {
-            x = const_f64::<T>(0.01);
-        }
-    }
-
-    Ok(x)
+    gamma_quantile(to_f64(a), to_f64(y), "gdtrib").map(from_f64)
 }
 
 /// Inverse of gamma distribution CDF with respect to x
@@ -1258,6 +1292,7 @@ where
     T: Float + FromPrimitive + Display + Debug + AddAssign + SubAssign,
 {
     check_probability(y, "y")?;
+    check_finite(a, "a value")?;
 
     if a <= T::zero() {
         return Err(SpecialError::DomainError(
@@ -1265,35 +1300,7 @@ where
         ));
     }
 
-    // Use Newton's method
-    let mut x = a; // Initial guess (mean of gamma distribution with scale=1)
-    let tolerance = const_f64::<T>(1e-10);
-
-    for _ in 0..50 {
-        let f_val = gdtr(a, x)? - y;
-
-        if f_val.abs() < tolerance {
-            return Ok(x);
-        }
-
-        // Approximate derivative (PDF of gamma distribution)
-        let delta = const_f64::<T>(1e-6) * (T::one() + x.abs());
-        let f_plus = gdtr(a, x + delta)?;
-        let fminus = gdtr(a, x - delta)?;
-        let f_prime = (f_plus - fminus) / (const_f64::<T>(2.0) * delta);
-
-        if f_prime.abs() < T::epsilon() {
-            break;
-        }
-
-        x -= f_val / f_prime;
-
-        if x <= T::zero() {
-            x = const_f64::<T>(0.01);
-        }
-    }
-
-    Ok(x)
+    gamma_quantile(to_f64(a), to_f64(y), "gdtrix").map(from_f64)
 }
 
 // Additional SciPy-compatible distribution functions
@@ -1301,22 +1308,28 @@ where
 /// Inverse of chi-square cumulative distribution function
 ///
 /// Computes the inverse of the chi-square CDF. Given a probability p and degrees of freedom v,
-/// returns the value x such that P(X <= x) = p where X ~ χ²(v).
+/// returns the value x such that P(X <= x) = p where X ~ χ²(v): `2 · gammaincinv(v / 2, p)`,
+/// exact to double precision for every `v` and for `p` down to 1e-300 (0 at `p = 0`, `inf` at
+/// `p = 1`).
+///
+/// Note that SciPy's `chdtri(v, p)` takes the arguments in the other order and inverts the
+/// *survival* function (`chdtrc`); this function inverts the distribution function (`chdtr`).
 ///
 /// # Arguments
 /// * `p` - Probability value in [0, 1]
 /// * `v` - Degrees of freedom (positive)
 ///
 /// # Returns
-/// The quantile x such that chdtr(x, v) = p
+/// The quantile x such that chdtr(v, x) = p
 ///
 /// # Examples
 /// ```
 /// use scirs2_special::chdtri;
-/// use approx::assert_relative_eq;
 ///
-/// let x = chdtri(0.95, 2.0).expect("example should not fail");
-/// assert!(x > 0.0);
+/// // With two degrees of freedom the distribution function is 1 - exp(-x / 2).
+/// let x: f64 = chdtri(0.95, 2.0).expect("example should not fail");
+/// let expected = -2.0 * (1.0f64 - 0.95).ln();
+/// assert!((x - expected).abs() < 1e-13);
 /// ```
 #[allow(dead_code)]
 pub fn chdtri<T>(p: T, v: T) -> SpecialResult<T>
@@ -1332,26 +1345,8 @@ where
         ));
     }
 
-    // For chi-square with v degrees of freedom, use the relationship with gamma distribution
-    // χ²(v) = 2 * Gamma(v/2, 2), so the inverse is 2 * gammaincinv(v/2, p)
-    let _half = const_f64::<T>(0.5);
-    let two = const_f64::<T>(2.0);
-
-    // Simplified implementation - use gamma inverse when available
-    // For now, use an approximation for moderate values
-    if p == T::zero() {
-        return Ok(T::zero());
-    }
-    if p == T::one() {
-        return Ok(T::infinity());
-    }
-
-    // Wilson-Hilferty approximation for moderate degrees of freedom
-    let z = crate::erf::erfinv(two * p - T::one());
-    let h = two / (const_f64::<T>(9.0) * v);
-    let term = z * h.sqrt() - h / const_f64::<T>(3.0) + T::one();
-
-    Ok(v * term.powi(3))
+    let half_x = gamma_quantile(0.5 * to_f64(v), to_f64(p), "chdtri")?;
+    Ok(from_f64(2.0 * half_x))
 }
 
 /// Inverse of Poisson cumulative distribution function vs m

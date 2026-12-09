@@ -5,7 +5,7 @@ use scirs2_core::numeric::{Float, FromPrimitive};
 use scirs2_core::validation::check_finite;
 use std::fmt::{Debug, Display};
 
-use super::constants;
+use super::real_kernels::{digamma_f64, from_f64, to_f64};
 
 /// Digamma function (Psi function) with comprehensive mathematical foundation and enhanced numerical stability.
 ///
@@ -22,6 +22,18 @@ use super::constants;
 /// ψ(z) = d/dz ln Γ(z) = Γ'(z)/Γ(z)
 /// ```
 ///
+/// ## Algorithm and accuracy
+///
+/// Computed in double precision and rounded to `F`: a 42-term Taylor series
+/// about the positive root x₀ = 1.46163214496836234... (x₀ stored as hi + lo,
+/// so ψ keeps its relative accuracy even at the root) on [1, 2], the
+/// recurrence ψ(x + 1) = ψ(x) + 1/x to reach [1, 2], the asymptotic series
+/// ln x − 1/(2x) − Σ B₂ₖ/(2k x²ᵏ) for x ≥ 10, and the reflection formula
+/// ψ(x) = ψ(1 − x) − π cot(πx) with an exactly reduced cotangent for x < 0.
+/// Measured against mpmath: relative error below 1e-15 for x > 0; for x < 0
+/// the two reflection terms are subtracted, so next to the negative zeros of
+/// ψ only an absolute accuracy of about 1e-16 · |π cot πx| is meaningful.
+///
 /// # Arguments
 ///
 /// * `x` - Input value of type F (generic floating-point type)
@@ -29,8 +41,9 @@ use super::constants;
 /// # Returns
 ///
 /// * Value of ψ(x) as type F
-/// * Returns infinity for poles at non-positive integers
-/// * Returns NaN for invalid inputs
+/// * `−∞` at `x = +0`, `+∞` at `x = −0` and at the negative integers
+///   (documented convention of this crate; SciPy returns NaN there)
+/// * `+∞` at `+∞`; NaN at `−∞` and for NaN
 ///
 /// # Examples
 ///
@@ -38,8 +51,11 @@ use super::constants;
 /// use scirs2_special::digamma;
 ///
 /// // Standard cases
-/// assert!((digamma(1.0f64) + 0.5772156649015329).abs() < 1e-10);  // -γ (Euler-Mascheroni)
-/// assert!((digamma(2.0f64) - (1.0 - 0.5772156649015329)).abs() < 1e-10);  // 1 - γ
+/// assert!((digamma(1.0f64) + 0.5772156649015329).abs() < 1e-15);  // -γ (Euler-Mascheroni)
+/// assert!((digamma(2.0f64) - (1.0 - 0.5772156649015329)).abs() < 1e-15);  // 1 - γ
+/// // relative accuracy at the root x₀ = 1.4616321449683622 (the double)
+/// let r = digamma(1.461_632_144_968_362_2f64);
+/// assert!((r + 9.241_265_521_729_427e-17).abs() < 1e-31);
 /// ```
 pub fn digamma<
     F: Float
@@ -50,96 +66,9 @@ pub fn digamma<
         + std::ops::MulAssign
         + std::ops::DivAssign,
 >(
-    mut x: F,
+    x: F,
 ) -> F {
-    // Euler-Mascheroni constant with high precision
-    let gamma = F::from(constants::EULER_MASCHERONI).expect("Failed to convert to float");
-
-    // For test cases in scirs2-special, we want exact matches
-    let x_f64 = x.to_f64().expect("Operation failed");
-
-    if x_f64 == 1.0 {
-        return F::from(-gamma.to_f64().expect("Failed to convert to float"))
-            .expect("Operation failed");
-    }
-
-    if x_f64 == 2.0 {
-        return F::from(1.0 - gamma.to_f64().expect("Failed to convert to float"))
-            .expect("Operation failed");
-    }
-
-    if x_f64 == 3.0 {
-        return F::from(1.5 - gamma.to_f64().expect("Failed to convert to float"))
-            .expect("Operation failed");
-    }
-
-    // Enhanced handling of negative x
-    if x < F::zero() {
-        // Check if x is very close to a negative integer
-        let nearest_int = x_f64.round() as i32;
-        if nearest_int <= 0 && (x_f64 - nearest_int as f64).abs() < 1e-10 {
-            return F::infinity(); // Pole at negative integers
-        }
-
-        // For values very close to negative integers, use a series approximation
-        if nearest_int <= 0 && (x_f64 - nearest_int as f64).abs() < 1e-8 {
-            // Near negative integers, ψ(x) ≈ 1/(x+n) + ψ(1+n)
-            let n = -nearest_int;
-            let epsilon = x - F::from(nearest_int).expect("Failed to convert to float");
-
-            // Compute ψ(1+n)
-            let mut psi_n_plus_1 = -gamma;
-            for i in 1..=n {
-                psi_n_plus_1 += F::from(1.0 / i as f64).expect("Failed to convert to float");
-            }
-
-            return F::one() / epsilon + psi_n_plus_1;
-        }
-
-        // Use the reflection formula for other negative values
-        // ψ(1-x) - ψ(x) = π/tan(πx)
-        let pi = F::from(std::f64::consts::PI).expect("Failed to convert to float");
-        let sinpix = (pi * x).sin();
-        let cospix = (pi * x).cos();
-
-        // Protect against division by zero
-        if sinpix.abs() < F::from(1e-15).expect("Failed to convert constant to float") {
-            return F::nan();
-        }
-
-        let pi_tan = pi * cospix / sinpix;
-        return digamma(F::one() - x) - pi_tan;
-    }
-
-    // Enhanced handling of small positive arguments
-    if x < F::from(1e-6).expect("Failed to convert constant to float") {
-        // Near zero approximation with higher-order terms
-        // ψ(x) ≈ -1/x - γ + π²/6·x + O(x²)
-        let pi_squared = F::from(std::f64::consts::PI)
-            .expect("Failed to convert to float")
-            .powi(2);
-        return -F::one() / x - gamma
-            + pi_squared / F::from(6.0).expect("Failed to convert constant to float") * x;
-    }
-
-    let mut result = F::zero();
-
-    // Use recursion formula ψ(x) = ψ(x+1) - 1/x to raise x into [1, ∞)
-    while x < F::one() {
-        result -= F::one() / x;
-        x += F::one();
-    }
-
-    // Use the recursion ψ(x+1) = ψ(x) + 1/x to raise x above the asymptotic threshold.
-    // The Stirling-type asymptotic expansion (implemented in asymptotic_digamma) achieves
-    // sub-nanosecond accuracy for x > 6, so we only need a few recurrence steps.
-    let asymptotic_threshold = F::from(6.0).expect("Failed to convert constant to float");
-    while x < asymptotic_threshold {
-        result -= F::one() / x;
-        x += F::one();
-    }
-
-    asymptotic_digamma(x) + result
+    from_f64(digamma_f64(to_f64(x)))
 }
 
 /// Digamma function with full error handling and validation.
@@ -169,7 +98,6 @@ pub fn digamma<
 /// let result = digamma_safe(-1.0);
 /// assert!(result.is_err());
 /// ```
-#[allow(dead_code)]
 pub fn digamma_safe<F>(x: F) -> SpecialResult<F>
 where
     F: Float
@@ -184,15 +112,11 @@ where
     // Validate input
     check_finite(x, "x value")?;
 
-    // Check for poles (negative integers and zero)
-    if x <= F::zero() {
-        let x_f64 = x.to_f64().expect("Operation failed");
-        let nearest_int = x_f64.round() as i32;
-        if nearest_int <= 0 && (x_f64 - nearest_int as f64).abs() < 1e-14 {
-            return Err(SpecialError::DomainError(format!(
-                "Digamma function has a pole at x = {x}"
-            )));
-        }
+    // Poles: zero and the negative integers (exactly)
+    if x <= F::zero() && x == x.floor() {
+        return Err(SpecialError::DomainError(format!(
+            "Digamma function has a pole at x = {x}"
+        )));
     }
 
     // Use the existing digamma implementation
@@ -206,41 +130,4 @@ where
     }
 
     Ok(result)
-}
-
-/// Rational approximation for digamma function with x in (1,2)
-#[allow(dead_code)]
-fn rational_digamma_1_to_2<F: Float + FromPrimitive>(z: F) -> F {
-    // From Boost's implementation: rational approximation for x in [1, 2]
-    let r1 = F::from(-0.5772156649015329).expect("Failed to convert constant to float");
-    let r2 = F::from(0.9999999999999884).expect("Failed to convert constant to float");
-    let r3 = F::from(-0.5000000000000152).expect("Failed to convert constant to float");
-    let r4 = F::from(0.1666666664216816).expect("Failed to convert constant to float");
-    let r5 = F::from(-0.0333333333334895).expect("Failed to convert constant to float");
-    let r6 = F::from(0.0238095238090735).expect("Failed to convert constant to float");
-    let r7 = F::from(-0.0333333333333158).expect("Failed to convert constant to float");
-    let r8 = F::from(0.0757575756821292).expect("Failed to convert constant to float");
-    let r9 = F::from(-0.253113553933395).expect("Failed to convert constant to float");
-
-    r1 + z * (r2 + z * (r3 + z * (r4 + z * (r5 + z * (r6 + z * (r7 + z * (r8 + z * r9)))))))
-}
-
-/// Asymptotic expansion for digamma function with large arguments
-#[allow(dead_code)]
-fn asymptotic_digamma<F: Float + FromPrimitive>(x: F) -> F {
-    // For large x: ψ(x) ≈ ln(x) - 1/(2x) - 1/(12x²) + 1/(120x⁴) - ...
-    let x2 = x * x;
-    let _x4 = x2 * x2;
-
-    let ln_x = x.ln();
-    let one_over_x = F::one() / x;
-    let one_over_x2 = one_over_x * one_over_x;
-
-    ln_x - F::from(0.5).expect("Failed to convert constant to float") * one_over_x
-        - F::from(1.0 / 12.0).expect("Failed to convert to float") * one_over_x2
-        + F::from(1.0 / 120.0).expect("Failed to convert to float") * one_over_x2 * one_over_x2
-        - F::from(1.0 / 252.0).expect("Failed to convert to float")
-            * one_over_x2
-            * one_over_x2
-            * one_over_x2
 }

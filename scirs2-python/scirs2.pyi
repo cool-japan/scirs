@@ -4904,6 +4904,9 @@ class Interp1d:
             y: y coordinates
             method: 'linear', 'nearest', 'cubic', or 'pchip'
             extrapolate: 'error', 'nearest', or 'extrapolate'
+
+        Raises:
+            ValueError: unknown method or extrapolate string
         """
         ...
 
@@ -5177,6 +5180,41 @@ class Interp2d:
             >>> z_grid = interp.eval_grid(x_grid, y_grid)
             >>> # z_grid.shape = (3, 5)
         """
+        ...
+
+class RBFInterpolator:
+    """
+    Radial basis function interpolation of scattered data.
+
+    The kernel system is solved directly, without hidden regularization.
+    """
+
+    def __init__(
+        self,
+        points: NDArray[np.float64],
+        values: NDArray[np.float64],
+        kernel: str = "gaussian",
+        epsilon: float = 1.0
+    ) -> None:
+        """
+        Create an RBF interpolator.
+
+        Parameters:
+            points: data points, shape (n_samples, n_features)
+            values: data values, shape (n_samples,)
+            kernel: 'gaussian', 'multiquadric', 'inverse_multiquadric',
+                'thin_plate_spline', 'linear', 'cubic' or 'quintic'
+            epsilon: shape parameter of the kernel
+
+        Raises:
+            ValueError: unknown kernel name, invalid input, or a numerically
+                singular kernel system (duplicate points, a kernel far too
+                wide for the spacing of the points)
+        """
+        ...
+
+    def __call__(self, query_points: NDArray[np.float64]) -> NDArray[np.float64]:
+        """Evaluate at query points of shape (n_query, n_features)."""
         ...
 
 # =============================================================================

@@ -69,7 +69,6 @@
 use crate::error::OptimizeResult;
 use crate::result::OptimizeResults;
 use scirs2_core::ndarray::{Array1, Array2, ArrayBase, Data, Ix1};
-use std::f64;
 
 /// Options for separable least squares
 #[derive(Debug, Clone)]

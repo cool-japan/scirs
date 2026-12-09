@@ -245,13 +245,14 @@ impl AdvancedMonteCarloEngine {
         let is_call = option_type == OptionType::Call;
 
         // 1-D Sobol sequence: one quasi-random uniform per path, inverted to
-        // a standard normal via the Beasley-Springer-Moro approximation.
+        // a standard normal via the exact inverse normal CDF.
         let sobol = sobol_sequence(self.engine.n_paths, 1, 0);
         let payoffs: Vec<f64> = sobol
             .column(0)
             .iter()
             .map(|&u| {
-                // Keep away from the 0/1 boundary where the inverse CDF diverges.
+                // Keep away from the 0/1 boundary (the first Sobol point is exactly 0, where the
+                // inverse CDF is -inf).
                 let u_clamped = u.clamp(1e-10, 1.0 - 1e-10);
                 let z = inverse_normal_cdf(u_clamped);
                 let s_t = s0 * (drift + vol_sqrt_t * z).exp();

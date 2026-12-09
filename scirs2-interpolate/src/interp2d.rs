@@ -1,10 +1,27 @@
-//! 2D interpolation - SciPy-compatible interp2d implementation
+//! 2D interpolation on regular grids
 //!
-//! This module provides 2D interpolation functionality compatible with
-//! SciPy's interp2d function for interpolating data on regular grids.
+//! [`Interp2d`] interpolates `z[i, j] = f(y[i], x[j])` on a rectilinear grid (`z` has shape
+//! `(len(y), len(x))`, the layout of the removed `scipy.interpolate.interp2d`).
+//!
+//! # Which definition each kind implements
+//!
+//! `scipy.interpolate.interp2d` was removed in SciPy 1.14; its documented replacements are
+//! `RegularGridInterpolator` for gridded data and `RectBivariateSpline`.  `interp2d(kind=...)`
+//! itself was a FITPACK bivariate spline (not-a-knot knots), **not** what the cubic and quintic
+//! kinds here compute:
+//!
+//! | [`Interp2dKind`] | definition | SciPy counterpart |
+//! |---|---|---|
+//! | `Linear` | bilinear interpolation in the grid cell | `RegularGridInterpolator((y, x), z, method="linear")` (equal inside the grid) |
+//! | `Cubic` | tensor-product **natural** cubic spline: a natural cubic spline along `x` through every row of `z`, then a natural cubic spline along `y` through the values obtained | `CubicSpline(x, z[i], bc_type="natural")` applied along `x` and then `y` (no single SciPy object); *not* `RectBivariateSpline(kx=ky=3, s=0)` / `interp2d(kind="cubic")`, which use not-a-knot end conditions (equal to `RegularGridInterpolator(method="cubic")`, see [`crate::interpnd`]) |
+//! | `Quintic` | tensor-product **natural** quintic spline (degree 5, C4, third and fourth derivative zero at both ends), built along `x` then `y` | none (`interp2d(kind="quintic")` was a not-a-knot FITPACK spline); pinned by an independent dense mpmath solution of the documented conditions |
+//!
+//! Queries outside the grid are evaluated at the nearest point of the grid box (clamped
+//! coordinates), the default of the removed `interp2d` (`bounds_error=False`,
+//! `fill_value=None`: "nearest-neighbor extrapolation").  A NaN coordinate gives NaN.
 
 use crate::error::{InterpolateError, InterpolateResult};
-use crate::interp1d::linear_interpolate;
+use crate::interpnd::{ExtrapolateMode, InterpolationMethod, RegularGridInterpolator};
 use crate::numerical_stability::solve_with_stability_monitoring;
 use crate::spline::CubicSpline;
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
@@ -15,9 +32,10 @@ use std::ops::{AddAssign, DivAssign, MulAssign, SubAssign};
 /// 2D interpolation methods
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Interp2dKind {
-    /// Linear interpolation
+    /// Bilinear interpolation (`RegularGridInterpolator(method="linear")`)
     Linear,
-    /// Cubic interpolation using splines
+    /// Tensor-product natural cubic spline (a natural cubic spline along each axis in turn);
+    /// not SciPy's FITPACK / not-a-knot cubic, see the [module documentation](self)
     Cubic,
     /// Quintic interpolation: a natural, C4-continuous, degree-5 piecewise
     /// polynomial spline (the direct higher-order analogue of `Cubic`'s
@@ -27,18 +45,26 @@ pub enum Interp2dKind {
 
 /// 2D interpolator for data on regular grids
 ///
-/// This struct provides functionality similar to SciPy's interp2d for
-/// interpolating 2D data defined on regular grids.
+/// Interpolates data `z[i, j] = f(y[i], x[j])` on a rectilinear grid with the definitions
+/// documented in the [module documentation](self) (SciPy's removed `interp2d` was a FITPACK
+/// spline; use [`crate::interpnd::RegularGridInterpolator`] for SciPy's replacement).
+/// Out-of-grid queries are evaluated at the nearest point of the grid.
 #[derive(Debug, Clone)]
-pub struct Interp2d<F> {
-    /// X coordinates (must be sorted)
+pub struct Interp2d<F: crate::traits::InterpolationFloat> {
+    /// X coordinates (strictly increasing)
     x: Array1<F>,
-    /// Y coordinates (must be sorted)
+    /// Y coordinates (strictly increasing)
     y: Array1<F>,
     /// Z values with shape (len(y), len(x))
     z: Array2<F>,
     /// Interpolation method
     kind: Interp2dKind,
+    /// Bilinear interpolator over `(y, x)` (kind `Linear`)
+    linear: Option<RegularGridInterpolator<F>>,
+    /// Natural cubic spline along `x` through every row of `z` (kind `Cubic`)
+    row_cubic: Vec<CubicSpline<F>>,
+    /// Natural quintic spline along `x` through every row of `z` (kind `Quintic`)
+    row_quintic: Vec<QuinticSpline1D<F>>,
 }
 
 impl<F> Interp2d<F>
@@ -49,8 +75,8 @@ where
     ///
     /// # Arguments
     ///
-    /// * `x` - X coordinates (must be sorted), length n_x
-    /// * `y` - Y coordinates (must be sorted), length n_y  
+    /// * `x` - X coordinates (strictly increasing, finite), length n_x
+    /// * `y` - Y coordinates (strictly increasing, finite), length n_y
     /// * `z` - Z values with shape (n_y, n_x)
     /// * `kind` - Interpolation method
     ///
@@ -61,7 +87,8 @@ where
     /// # Errors
     ///
     /// * `ShapeMismatch` - If z.shape() != (y.len(), x.len())
-    /// * `InvalidInput` - If x or y are not sorted
+    /// * `InvalidInput` - If x or y are not strictly increasing and finite, have fewer than 2
+    ///   points (3 for `Quintic`), or the spline construction fails
     ///
     /// # Examples
     ///
@@ -100,16 +127,16 @@ where
             ));
         }
 
-        // Check that x and y are sorted
-        if !is_sorted(x) {
+        // Check that x and y are strictly increasing and finite
+        if !is_strictly_increasing(x) {
             return Err(InterpolateError::invalid_input(
-                "x coordinates must be sorted in ascending order",
+                "x coordinates must be finite and strictly increasing",
             ));
         }
 
-        if !is_sorted(y) {
+        if !is_strictly_increasing(y) {
             return Err(InterpolateError::invalid_input(
-                "y coordinates must be sorted in ascending order",
+                "y coordinates must be finite and strictly increasing",
             ));
         }
 
@@ -120,15 +147,50 @@ where
             ));
         }
 
+        let mut linear = None;
+        let mut row_cubic = Vec::new();
+        let mut row_quintic = Vec::new();
+        match kind {
+            Interp2dKind::Linear => {
+                linear = Some(RegularGridInterpolator::new(
+                    vec![y.to_owned(), x.to_owned()],
+                    z.to_owned().into_dyn(),
+                    InterpolationMethod::Linear,
+                    ExtrapolateMode::Nearest,
+                )?);
+            }
+            Interp2dKind::Cubic => {
+                for row in z.rows() {
+                    row_cubic.push(CubicSpline::new(x, &row)?);
+                }
+            }
+            Interp2dKind::Quintic => {
+                if x.len() < 3 || y.len() < 3 {
+                    return Err(InterpolateError::invalid_input(
+                        "quintic interpolation requires at least 3 points in each dimension",
+                    ));
+                }
+                for row in z.rows() {
+                    row_quintic.push(QuinticSpline1D::new(x, &row)?);
+                }
+            }
+        }
+
         Ok(Self {
             x: x.to_owned(),
             y: y.to_owned(),
             z: z.to_owned(),
             kind,
+            linear,
+            row_cubic,
+            row_quintic,
         })
     }
 
     /// Evaluate the interpolator at a single point
+    ///
+    /// Points outside the grid are evaluated at the nearest point of the grid box; a NaN
+    /// coordinate gives NaN.
     ///
     /// # Arguments
     ///
@@ -159,10 +221,20 @@ where
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn evaluate(&self, x_new: F, ynew: F) -> InterpolateResult<F> {
+        if x_new.is_nan() || ynew.is_nan() {
+            return Ok(F::nan());
+        }
         match self.kind {
-            Interp2dKind::Linear => self.evaluate_linear(x_new, ynew),
-            Interp2dKind::Cubic => self.evaluate_cubic(x_new, ynew),
-            Interp2dKind::Quintic => self.evaluate_quintic(x_new, ynew),
+            Interp2dKind::Linear => {
+                let xi = Array2::from_shape_vec((1, 2), vec![ynew, x_new])
+                    .map_err(|e| InterpolateError::ComputationError(format!("query array: {e}")))?;
+                Ok(self.linear_interpolator()?.__call__(&xi.view())?[0])
+            }
+            Interp2dKind::Cubic | Interp2dKind::Quintic => {
+                let column = self.values_along_y(self.clamp_x(x_new))?;
+                self.evaluate_along_y(&column, &[self.clamp_y(ynew)])
+                    .map(|v| v[0])
+            }
         }
     }
 
@@ -189,6 +261,14 @@ where
             ));
         }
 
+        if self.kind == Interp2dKind::Linear {
+            let mut xi = Array2::zeros((x_new.len(), 2));
+            for i in 0..x_new.len() {
+                xi[[i, 0]] = ynew[i];
+                xi[[i, 1]] = x_new[i];
+            }
+            return self.linear_interpolator()?.__call__(&xi.view());
+        }
         let mut result = Array1::zeros(x_new.len());
         for i in 0..x_new.len() {
             result[i] = self.evaluate(x_new[i], ynew[i])?;
@@ -213,104 +293,100 @@ where
     ) -> InterpolateResult<Array2<F>> {
         let mut result = Array2::zeros((ynew.len(), x_new.len()));
 
-        for (i, &y_val) in ynew.iter().enumerate() {
-            for (j, &x_val) in x_new.iter().enumerate() {
-                result[[i, j]] = self.evaluate(x_val, y_val)?;
+        if self.kind == Interp2dKind::Linear {
+            let mut xi = Array2::zeros((ynew.len() * x_new.len(), 2));
+            for (i, &y_val) in ynew.iter().enumerate() {
+                for (j, &x_val) in x_new.iter().enumerate() {
+                    xi[[i * x_new.len() + j, 0]] = y_val;
+                    xi[[i * x_new.len() + j, 1]] = x_val;
+                }
+            }
+            let flat = self.linear_interpolator()?.__call__(&xi.view())?;
+            for (i, row) in result.rows_mut().into_iter().enumerate() {
+                for (j, cell) in row.into_iter().enumerate() {
+                    *cell = flat[i * x_new.len() + j];
+                }
+            }
+            return Ok(result);
+        }
+
+        // splines: the spline along y through the values at one x serves every y
+        let y_clamped: Vec<F> = ynew.iter().map(|&v| self.clamp_y(v)).collect();
+        for (j, &x_val) in x_new.iter().enumerate() {
+            if x_val.is_nan() {
+                for i in 0..ynew.len() {
+                    result[[i, j]] = F::nan();
+                }
+                continue;
+            }
+            let column = self.values_along_y(self.clamp_x(x_val))?;
+            let along_y = self.evaluate_along_y(&column, &y_clamped)?;
+            for i in 0..ynew.len() {
+                result[[i, j]] = if ynew[i].is_nan() {
+                    F::nan()
+                } else {
+                    along_y[i]
+                };
             }
         }
 
         Ok(result)
     }
 
-    /// Linear interpolation implementation
-    fn evaluate_linear(&self, x_new: F, ynew: F) -> InterpolateResult<F> {
-        // Find y index and interpolate along x for neighboring y values
-        let y_idx = find_interval(&self.y.view(), ynew);
-
-        let result = if y_idx == 0 && ynew < self.y[0] {
-            // Extrapolate below
-            let row = self.z.slice(scirs2_core::ndarray::s![0, ..]);
-            linear_interpolate(&self.x.view(), &row, &Array1::from_vec(vec![x_new]).view())?[0]
-        } else if y_idx >= self.y.len() - 1 && ynew > self.y[self.y.len() - 1] {
-            // Extrapolate above
-            let row = self.z.slice(scirs2_core::ndarray::s![self.y.len() - 1, ..]);
-            linear_interpolate(&self.x.view(), &row, &Array1::from_vec(vec![x_new]).view())?[0]
-        } else {
-            // Interpolate between two y values
-            let y_idx = y_idx.min(self.y.len() - 2);
-
-            // Interpolate along x for both y levels
-            let row0 = self.z.slice(scirs2_core::ndarray::s![y_idx, ..]);
-            let row1 = self.z.slice(scirs2_core::ndarray::s![y_idx + 1, ..]);
-
-            let val0 =
-                linear_interpolate(&self.x.view(), &row0, &Array1::from_vec(vec![x_new]).view())?
-                    [0];
-            let val1 =
-                linear_interpolate(&self.x.view(), &row1, &Array1::from_vec(vec![x_new]).view())?
-                    [0];
-
-            // Interpolate along y
-            let y0 = self.y[y_idx];
-            let y1 = self.y[y_idx + 1];
-
-            if (y1 - y0).abs() < F::epsilon() {
-                val0
-            } else {
-                let t = (ynew - y0) / (y1 - y0);
-                val0 + t * (val1 - val0)
-            }
-        };
-
-        Ok(result)
+    fn linear_interpolator(&self) -> InterpolateResult<&RegularGridInterpolator<F>> {
+        self.linear.as_ref().ok_or_else(|| {
+            InterpolateError::ComputationError("bilinear interpolator was not built".to_string())
+        })
     }
 
-    /// Cubic interpolation implementation
-    fn evaluate_cubic(&self, x_new: F, ynew: F) -> InterpolateResult<F> {
-        // Create cubic splines for each x value across y
-        let mut values_at_x = Array1::zeros(self.y.len());
-
-        for (i, &_y_val) in self.y.iter().enumerate() {
-            let row = self.z.slice(scirs2_core::ndarray::s![i, ..]);
-            let spline = CubicSpline::new(&self.x.view(), &row)?;
-            values_at_x[i] = spline.evaluate(x_new)?;
-        }
-
-        // Create cubic spline along y direction
-        let y_spline = CubicSpline::new(&self.y.view(), &values_at_x.view())?;
-        y_spline.evaluate(ynew)
+    fn clamp_x(&self, v: F) -> F {
+        v.max(self.x[0]).min(self.x[self.x.len() - 1])
     }
 
-    /// Quintic interpolation implementation
-    ///
-    /// Mirrors [`Self::evaluate_cubic`]'s separable (tensor-product)
-    /// construction: a 1D quintic spline is built along `x` for every `y`
-    /// row to get the value at `x_new` on each row, and a second 1D quintic
-    /// spline is then built along `y` through those values and evaluated at
-    /// `ynew`. Each 1D quintic spline is a true C4-continuous, degree-5
-    /// piecewise polynomial (see [`QuinticSpline1D`]), not a cubic spline in
-    /// disguise.
-    fn evaluate_quintic(&self, x_new: F, ynew: F) -> InterpolateResult<F> {
-        let n_x = self.x.len();
+    fn clamp_y(&self, v: F) -> F {
+        v.max(self.y[0]).min(self.y[self.y.len() - 1])
+    }
+
+    /// Values at `x_new` of the 1-D splines along `x` of every row: a function of `y` sampled
+    /// at the grid `y`.
+    fn values_along_y(&self, x_new: F) -> InterpolateResult<Array1<F>> {
         let n_y = self.y.len();
-
-        if n_x < 3 || n_y < 3 {
-            return Err(InterpolateError::invalid_input(
-                "quintic interpolation requires at least 3 points in each dimension",
-            ));
-        }
-
-        // Build a quintic spline along x for each y row and evaluate at x_new.
         let mut values_at_x = Array1::zeros(n_y);
-        for i in 0..n_y {
-            let row = self.z.slice(scirs2_core::ndarray::s![i, ..]);
-            let spline = QuinticSpline1D::new(&self.x.view(), &row)?;
-            values_at_x[i] = spline.evaluate(x_new);
+        match self.kind {
+            Interp2dKind::Cubic => {
+                for (i, spline) in self.row_cubic.iter().enumerate() {
+                    values_at_x[i] = spline.evaluate(x_new)?;
+                }
+            }
+            Interp2dKind::Quintic => {
+                for (i, spline) in self.row_quintic.iter().enumerate() {
+                    values_at_x[i] = spline.evaluate(x_new);
+                }
+            }
+            Interp2dKind::Linear => {
+                return Err(InterpolateError::ComputationError(
+                    "values_along_y is only used by the spline kinds".to_string(),
+                ));
+            }
         }
+        Ok(values_at_x)
+    }
 
-        // Build a quintic spline along y through those values and evaluate at ynew.
-        let y_spline = QuinticSpline1D::new(&self.y.view(), &values_at_x.view())?;
-        Ok(y_spline.evaluate(ynew))
+    /// Spline along `y` through `column` evaluated at the (clamped) `y_new`.
+    fn evaluate_along_y(&self, column: &Array1<F>, y_new: &[F]) -> InterpolateResult<Vec<F>> {
+        match self.kind {
+            Interp2dKind::Cubic => {
+                let spline = CubicSpline::new(&self.y.view(), &column.view())?;
+                y_new.iter().map(|&v| spline.evaluate(v)).collect()
+            }
+            Interp2dKind::Quintic => {
+                let spline = QuinticSpline1D::new(&self.y.view(), &column.view())?;
+                Ok(y_new.iter().map(|&v| spline.evaluate(v)).collect())
+            }
+            Interp2dKind::Linear => Err(InterpolateError::ComputationError(
+                "evaluate_along_y is only used by the spline kinds".to_string(),
+            )),
+        }
     }
 }
 
@@ -408,8 +484,18 @@ impl<F: Float> QuinticSegment<F> {
 /// guarantees continuity of the function value and its first two
 /// derivatives, while the linear system enforces continuity of the third
 /// and fourth derivatives as well.
+#[derive(Debug, Clone)]
 struct QuinticSpline1D<F> {
-    x: Array1<F>,
+    /// First knot and length of the knot interval: the spline is built and evaluated in the
+    /// normalised coordinate `u = (x - origin) / span` (so the knots lie in `[0, 1]`).  The
+    /// derivative system mixes the unknowns `m` (units y / x) and `M` (units y / x^2), so with
+    /// raw coordinates its condition number grows like a power of the scale of `x`; in `u` it
+    /// does not depend on the units of `x` (a power-of-two rescaling of `x` gives bit-identical
+    /// results).
+    origin: F,
+    span: F,
+    /// Normalised knots `u_i`
+    u: Array1<F>,
     segments: Vec<QuinticSegment<F>>,
 }
 
@@ -441,7 +527,22 @@ where
             ));
         }
 
-        let h: Vec<F> = (0..n - 1).map(|i| x[i + 1] - x[i]).collect();
+        for i in 0..n - 1 {
+            // also rejects NaN (every comparison with NaN is false)
+            // the negation is deliberate: NaN must take the rejecting branch (a >= rewrite would accept it)
+            #[allow(clippy::neg_cmp_op_on_partial_ord)]
+            if !(x[i + 1] > x[i]) {
+                return Err(InterpolateError::invalid_input(format!(
+                    "quintic spline requires strictly increasing x values \
+                     (non-increasing step between indices {i} and {})",
+                    i + 1
+                )));
+            }
+        }
+        let origin = x[0];
+        let span = x[n - 1] - x[0];
+        let u: Array1<F> = x.iter().map(|&v| (v - origin) / span).collect();
+        let h: Vec<F> = (0..n - 1).map(|i| u[i + 1] - u[i]).collect();
         for (i, &hi) in h.iter().enumerate() {
             if hi <= F::zero() {
                 return Err(InterpolateError::invalid_input(format!(
@@ -570,50 +671,37 @@ where
         }
 
         Ok(Self {
-            x: x.to_owned(),
+            origin,
+            span,
+            u,
             segments,
         })
     }
 
-    /// Evaluate the spline at `x_new`, clamping to the nearest valid segment
-    /// (and thus extrapolating via that segment's polynomial) if `x_new`
-    /// falls outside `[x[0], x[n-1]]`.
+    /// Evaluate the spline at `x_new` (a NaN gives NaN); outside `[x[0], x[n-1]]` the polynomial
+    /// of the first / last segment is continued.
     fn evaluate(&self, x_new: F) -> F {
-        let n = self.x.len();
-        let idx = find_interval(&self.x.view(), x_new).min(n - 2);
-        let t = x_new - self.x[idx];
+        if x_new.is_nan() {
+            return F::nan();
+        }
+        let n = self.u.len();
+        let u_new = (x_new - self.origin) / self.span;
+        let idx = find_interval(&self.u.view(), u_new).min(n - 2);
+        let t = u_new - self.u[idx];
         self.segments[idx].evaluate(t)
     }
 }
 
-/// Check if array is sorted in ascending order
-#[allow(dead_code)]
-fn is_sorted<F: PartialOrd>(arr: &ArrayView1<F>) -> bool {
-    for window in arr.windows(2) {
-        if window[0] > window[1] {
-            return false;
-        }
-    }
-    true
+/// Whether every entry is finite and each is larger than its predecessor
+fn is_strictly_increasing<F: Float>(arr: &ArrayView1<F>) -> bool {
+    arr.iter().all(|v| v.is_finite()) && arr.windows(2).into_iter().all(|w| w[1] > w[0])
 }
 
-/// Find interval containing the value using binary search
-#[allow(dead_code)]
-fn find_interval<F: PartialOrd>(arr: &ArrayView1<F>, value: F) -> usize {
-    // Convert to slice to use binary_search_by
-    let slice: &[F] = arr.as_slice().expect("Operation failed");
-    match slice.binary_search_by(|x| x.partial_cmp(&value).expect("Operation failed")) {
-        Ok(idx) => idx,
-        Err(idx) => {
-            if idx == 0 {
-                0
-            } else if idx >= arr.len() {
-                arr.len() - 1
-            } else {
-                idx - 1
-            }
-        }
-    }
+/// Index `i` of the interval `[arr[i], arr[i + 1])` containing `value`, clipped to the first /
+/// last interval (`value` must not be NaN)
+fn find_interval<F: PartialOrd + Copy>(arr: &ArrayView1<F>, value: F) -> usize {
+    let count = arr.iter().take_while(|&&x| x <= value).count();
+    count.saturating_sub(1).min(arr.len().saturating_sub(2))
 }
 
 /// Create a 2D interpolator (convenience function)

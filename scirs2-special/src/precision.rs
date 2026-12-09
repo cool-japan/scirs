@@ -8,7 +8,6 @@
 #![allow(clippy::approx_constant)]
 
 use crate::error::{SpecialError, SpecialResult};
-use std::f64;
 
 /// High-precision mathematical constants
 pub mod constants {

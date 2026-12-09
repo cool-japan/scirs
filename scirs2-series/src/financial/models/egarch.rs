@@ -465,30 +465,13 @@ impl<F: Float + Debug + std::iter::Sum> EgarchModel<F> {
     }
 }
 
-/// Normal cumulative distribution function approximation
+/// Normal cumulative distribution function
 ///
-/// Uses the Abramowitz and Stegun approximation for the standard normal CDF.
+/// Standard normal CDF via `scirs2_core::numeric::erf` (accurate in both tails).
 /// This is used internally for various calculations but exposed for utility.
 #[allow(dead_code)]
 pub fn normal_cdf<F: Float>(x: F) -> F {
-    // Abramowitz and Stegun approximation
-    let a1 = F::from(0.254829592).expect("Failed to convert constant to float");
-    let a2 = F::from(-0.284496736).expect("Failed to convert constant to float");
-    let a3 = F::from(1.421413741).expect("Failed to convert constant to float");
-    let a4 = F::from(-1.453152027).expect("Failed to convert constant to float");
-    let a5 = F::from(1.061405429).expect("Failed to convert constant to float");
-    let p = F::from(0.3275911).expect("Failed to convert constant to float");
-
-    let sign = if x < F::zero() { -F::one() } else { F::one() };
-    let x_abs = x.abs();
-
-    let t = F::one() / (F::one() + p * x_abs);
-    let y = F::one()
-        - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1)
-            * t
-            * (-x_abs * x_abs / F::from(2.0).expect("Failed to convert constant to float")).exp();
-
-    (F::one() + sign * y) / F::from(2.0).expect("Failed to convert constant to float")
+    scirs2_core::numeric::erf::norm_cdf_generic(x)
 }
 
 #[cfg(test)]

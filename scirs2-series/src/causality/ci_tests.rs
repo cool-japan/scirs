@@ -17,7 +17,7 @@
 use crate::error::TimeSeriesError;
 use scirs2_core::ndarray::{Array1, Array2, Axis};
 
-use super::{normal_cdf, CausalityResult};
+use super::{normal_sf, CausalityResult};
 
 /// Result of a conditional independence test
 #[derive(Debug, Clone)]
@@ -146,7 +146,7 @@ impl TimeSeriesCITest for ParCorr {
         let z_stat = 0.5 * ((1.0 + clamped) / (1.0 - clamped)).ln() * df.sqrt();
 
         // Two-sided p-value from standard normal
-        let p_value = 2.0 * (1.0 - normal_cdf(z_stat.abs()));
+        let p_value = 2.0 * normal_sf(z_stat.abs());
 
         Ok(CITestResult {
             statistic: parcorr,
@@ -231,7 +231,7 @@ impl TimeSeriesCITest for RobustParCorr {
 
         let clamped = parcorr.clamp(-0.9999, 0.9999);
         let z_stat = 0.5 * ((1.0 + clamped) / (1.0 - clamped)).ln() * df.sqrt();
-        let p_value = 2.0 * (1.0 - normal_cdf(z_stat.abs()));
+        let p_value = 2.0 * normal_sf(z_stat.abs());
 
         Ok(CITestResult {
             statistic: parcorr,
@@ -807,5 +807,57 @@ mod tests {
                                      // At row 0: time_idx for x = 1-1=0, for y = 1-0=1
         assert!((cols[[0, 0]] - 1.0).abs() < 1e-10); // x at t=0
         assert!((cols[[0, 1]] - 20.0).abs() < 1e-10); // y at t=1
+    }
+
+    fn assert_rel_close(actual: f64, expected: f64, what: &str) {
+        let rel = if expected == 0.0 {
+            actual.abs()
+        } else {
+            ((actual - expected) / expected).abs()
+        };
+        assert!(
+            rel <= 1e-12,
+            "{what}: got {actual:e}, expected {expected:e}, relative error {rel:e}"
+        );
+    }
+
+    #[test]
+    fn gaussian_cmi_p_value_matches_scipy_chi2_sf() {
+        // (seed, scale of the y-driven coupling, pinned test statistic
+        // 2 * n_eff * CMI, chi2.sf(statistic, 1)); the reference is the
+        // mpmath/SciPy survival function of the statistic the test itself
+        // produced (`chi2.sf(x, 1)`, equal to `erfc(sqrt(x / 2))`).
+        let rows: [(u64, bool, f64, f64); 3] = [
+            (55, true, 43.03817722707506, 5.3682038494682786e-11),
+            (7, true, 52.042813808353166, 5.430360071723711e-13),
+            (789, false, 0.9135575810748938, 0.3391722465521896),
+        ];
+        for (seed, coupled, ref_stat, ref_p) in rows {
+            let data = if coupled {
+                generate_var1_data(500, seed)
+            } else {
+                let n = 500;
+                let mut data = Array2::zeros((n, 2));
+                let mut s1: u64 = seed;
+                let mut s2: u64 = 101;
+                let next = |s: &mut u64| -> f64 {
+                    *s = s
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    ((*s >> 32) as f64) / (u32::MAX as f64) - 0.5
+                };
+                for t in 1..n {
+                    data[[t, 0]] = 0.5 * data[[t - 1, 0]] + next(&mut s1) * 0.3;
+                    data[[t, 1]] = 0.4 * data[[t - 1, 1]] + next(&mut s2) * 0.3;
+                }
+                data
+            };
+            let result = GaussianCMI::new()
+                .test(&data, (0, 1), (1, 0), &[], 0.05)
+                .expect("GaussianCMI test failed");
+            let test_stat = 2.0 * result.effective_n * result.statistic;
+            assert_rel_close(test_stat, ref_stat, "pinned statistic");
+            assert_rel_close(result.p_value, ref_p, "GaussianCMI p-value");
+        }
     }
 }

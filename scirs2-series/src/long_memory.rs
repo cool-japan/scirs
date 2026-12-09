@@ -1131,26 +1131,10 @@ pub fn wavelet_variance(series: &Array1<f64>, max_level: usize) -> Result<Vec<f6
 // Statistical helpers
 // ---------------------------------------------------------------------------
 
-/// Survival function of the standard normal (complementary CDF).
-/// Uses a rational approximation that achieves ~7 significant digits.
+/// Survival function of the standard normal (complementary CDF), accurate in
+/// both tails (see `scirs2_core::numeric::erf`).
 fn normal_sf(x: f64) -> f64 {
-    let t = x.abs();
-    let e = (-(t * t) / 2.0).exp();
-    // Abramowitz & Stegun 26.2.17
-    let p = 0.2316419_f64;
-    let b1 = 0.319381530_f64;
-    let b2 = -0.356563782_f64;
-    let b3 = 1.781477937_f64;
-    let b4 = -1.821255978_f64;
-    let b5 = 1.330274429_f64;
-    let k = 1.0 / (1.0 + p * t);
-    let poly = ((((b5 * k + b4) * k + b3) * k + b2) * k + b1) * k;
-    let sf = e * poly / (2.0 * PI).sqrt();
-    if x >= 0.0 {
-        sf.max(0.0)
-    } else {
-        1.0 - sf
-    }
+    scirs2_core::numeric::erf::norm_sf(x)
 }
 
 // ===========================================================================
@@ -1513,5 +1497,26 @@ mod tests {
         let (d_hat, se) = fit_arfima_d(&sim, FitMethod::R2).expect("fit_arfima_d R2 failed");
         assert!(d_hat.is_finite());
         assert!(se >= 0.0);
+    }
+}
+
+#[cfg(test)]
+mod erf_tail_tests {
+    use super::*;
+
+    fn assert_rel(actual: f64, expected: f64, what: &str) {
+        let rel = ((actual - expected) / expected).abs();
+        assert!(
+            rel < 1e-12,
+            "{what}: got {actual:e}, expected {expected:e}, rel err {rel:e}"
+        );
+    }
+
+    // Truth: python3 -c "from scipy.stats import norm; print(repr(float(norm.sf(8.0))))" -> 6.22096057427174e-16
+    #[test]
+    fn normal_sf_far_tail_matches_scipy() {
+        assert_rel(normal_sf(8.0), 6.22096057427174e-16, "sf(8)");
+        // Lower tail: Phi(-8) via 1 - sf(8) is ~1, sf(-8) = 0.9999999999999993
+        assert_rel(normal_sf(-8.0), 0.9999999999999993, "sf(-8)");
     }
 }

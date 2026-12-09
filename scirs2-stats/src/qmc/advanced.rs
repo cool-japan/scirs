@@ -579,28 +579,16 @@ impl AdvancedQMCGenerator {
             }
 
             // Apply inverse normal transformation and correlation
-            let normal = uniform.mapv(|u| {
-                // Inverse normal using Box-Muller approximation
-                if u <= 0.5 {
-                    -(-2.0 * u.ln()).sqrt()
-                        * (2.0
-                            * std::f64::consts::PI
-                            * scirs2_core::random::thread_rng().random::<f64>())
-                        .cos()
-                } else {
-                    (-2.0 * (1.0 - u).ln()).sqrt()
-                        * (2.0
-                            * std::f64::consts::PI
-                            * scirs2_core::random::thread_rng().random::<f64>())
-                        .cos()
-                }
-            });
+            // Inverse-transform to standard normal (u = 0, probability 2^-53,
+            // is moved to the smallest normal double instead of giving -inf).
+            let normal = uniform
+                .mapv(|u: f64| scirs2_core::numeric::erf::norm_ppf(u.max(f64::MIN_POSITIVE)));
 
             let corr_normal = chol.dot(&normal);
 
-            // Transform back to uniform using normal CDF approximation
+            // Transform back to uniform using the standard normal CDF
             for i in 0..dimension {
-                point[i] = Self::normal_cdf(corr_normal[i]);
+                point[i] = scirs2_core::numeric::erf::norm_cdf(corr_normal[i]);
             }
         } else {
             // Standard LHS
@@ -783,30 +771,6 @@ impl AdvancedQMCGenerator {
         }
 
         Ok(permutations)
-    }
-
-    /// Normal CDF approximation
-    fn normal_cdf(x: f64) -> f64 {
-        0.5 * (1.0 + Self::erf(x / std::f64::consts::SQRT_2))
-    }
-
-    /// Error function approximation
-    fn erf(x: f64) -> f64 {
-        // Abramowitz and Stegun approximation
-        let a1 = 0.254829592;
-        let a2 = -0.284496736;
-        let a3 = 1.421413741;
-        let a4 = -1.453152027;
-        let a5 = 1.061405429;
-        let p = 0.3275911;
-
-        let sign = if x >= 0.0 { 1.0 } else { -1.0 };
-        let x = x.abs();
-
-        let t = 1.0 / (1.0 + p * x);
-        let y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * (-x * x).exp();
-
-        sign * y
     }
 
     /// Helper methods from base implementation

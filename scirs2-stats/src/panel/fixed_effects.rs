@@ -751,34 +751,9 @@ fn approximate_f_pvalue<F: Float + FromPrimitive>(f_stat: F, df1: usize, df2: us
     p_value_normal_upper(z)
 }
 
-/// Upper-tail probability for N(0,1): P(Z > z), using the rational approximation.
+/// Upper-tail probability for N(0,1): P(Z > z), tail-accurate via `erfc`.
 fn p_value_normal_upper<F: Float + FromPrimitive>(z: F) -> F {
-    // Abramowitz & Stegun 26.2.17 approximation
-    let p1 = F::from_f64(0.2316419).unwrap_or(F::zero());
-    let b1 = F::from_f64(0.319381530).unwrap_or(F::zero());
-    let b2 = F::from_f64(-0.356563782).unwrap_or(F::zero());
-    let b3 = F::from_f64(1.781477937).unwrap_or(F::zero());
-    let b4 = F::from_f64(-1.821255978).unwrap_or(F::zero());
-    let b5 = F::from_f64(1.330274429).unwrap_or(F::zero());
-    let sqrt2pi_inv = F::from_f64(0.39894228).unwrap_or(F::zero());
-
-    let abs_z = if z < F::zero() { -z } else { z };
-    let t = F::one() / (F::one() + p1 * abs_z);
-    let poly = t * (b1 + t * (b2 + t * (b3 + t * (b4 + t * b5))));
-    let phi = sqrt2pi_inv * (-(abs_z * abs_z) / (F::from_f64(2.0).unwrap_or(F::one()))).exp();
-    let p_upper = phi * poly;
-    let p_upper = if p_upper < F::zero() {
-        F::zero()
-    } else if p_upper > F::one() {
-        F::one()
-    } else {
-        p_upper
-    };
-    if z >= F::zero() {
-        p_upper
-    } else {
-        F::one() - p_upper
-    }
+    scirs2_core::numeric::erf::norm_sf_generic(z)
 }
 
 // ──────────────────────────────────────────────────────────────────────────────

@@ -1,8 +1,12 @@
 # scirs2-metrics TODO
 
-## Status: v0.6.5 (last updated 2026-07-31)
+## Status: v0.6.6 (released 2026-12-09)
 
-Untouched by this release's fix work (no metrics-specific changes shipped in 0.6.5); the
+**0.6.6:** the normal cdf / p-value helpers in `evaluation` and `temporal` and the power-analysis / residual Q-Q normal quantiles use the exact `scirs2_core::numeric` kernels (the power-analysis inverse cdf returned 1.9206 at p = 0.975); `mcnemars_test` and `cochrans_q_test` p-values (and the `cochrans_q_test` statistic) corrected. See CHANGELOG.md `[0.6.6]`.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 1131 passed / 1 skipped with default features; 1142 passed / 1 skipped with `--all-features`.
+
+Untouched by the 0.6.5 release's fix work (no metrics-specific changes shipped in 0.6.5); the
 implementation-status survey below (last performed for the 0.6.2 release, 2026-07-22) remains
 accurate for 0.6.5 since the crate source is unchanged.
 

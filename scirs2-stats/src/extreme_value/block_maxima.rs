@@ -178,9 +178,8 @@ fn profile_likelihood_ci(
     let ll_full = gev.log_likelihood(maxima);
     let estimate = gev.return_level(return_period)?;
 
-    // Chi-squared critical value for 1 df at level alpha
-    // chi2_1_quantile(1-alpha) ≈ using Beasley-Springer-Moro approximation
-    let chi2_crit = chi2_1_quantile(1.0 - alpha);
+    // Chi-squared critical value for 1 df at level alpha: chi2_1^{-1}(1 - alpha)
+    let chi2_crit = chi2_1_isf(alpha);
     let threshold = ll_full - 0.5 * chi2_crit;
 
     // Search for CI bounds via scanning return levels
@@ -239,42 +238,16 @@ fn profile_ll_at_return_level(
     adjusted_gev.log_likelihood(maxima)
 }
 
-/// Chi-squared quantile for 1 degree of freedom (Wilson-Hilferty approximation).
-fn chi2_1_quantile(p: f64) -> f64 {
-    // Use Wilson-Hilferty: χ²_1(p) ≈ [norm_ppf(p)]^2
-    let z = norm_ppf(p);
+/// Upper-tail chi-squared quantile for 1 degree of freedom, the `c` with
+/// `P(chi2_1 > c) = alpha`.
+///
+/// Exact: chi2_1 is the square of a standard normal, so
+/// `P(Z^2 > c) = 2 * Phi(-sqrt(c))` and `c = isf(alpha / 2)^2`.  (The previous
+/// code squared `Phi^{-1}(1 - alpha)`, the one-sided quantile, which gave
+/// 2.71 instead of 3.84 at alpha = 0.05.)
+fn chi2_1_isf(alpha: f64) -> f64 {
+    let z = scirs2_core::numeric::erf::norm_isf(alpha / 2.0);
     z * z
-}
-
-/// Standard normal quantile via rational approximation (Beasley-Springer-Moro).
-fn norm_ppf(p: f64) -> f64 {
-    if p <= 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if p >= 1.0 {
-        return f64::INFINITY;
-    }
-    let q = p - 0.5;
-    if q.abs() < 0.42 {
-        let r = q * q;
-        q * (((-25.44106049637753645_f64 * r + 41.39119773534798231) * r + -18.61500062529560994)
-            * r
-            + 2.506628277459239)
-            / ((((3.130909715292534_f64 * r + -21.06224101826421) * r + 23.08336743743394) * r
-                + -8.475135554701961)
-                * r
-                + 1.0)
-    } else {
-        let r = if q > 0.0 { (1.0 - p).ln() } else { p.ln() };
-        let r = (-r).sqrt();
-        let x = ((2.938163982698783 * r + 4.374664141464968) * r - 2.549732539343734)
-            / ((1.637447121099485 * r + 3.429567803503463) * r + 1.0);
-        if q < 0.0 {
-            -x
-        } else {
-            x
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

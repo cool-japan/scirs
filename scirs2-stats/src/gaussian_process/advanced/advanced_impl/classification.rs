@@ -11,18 +11,11 @@ use std::f64::consts::PI;
 // ========================
 
 fn normal_cdf(x: f64) -> f64 {
-    0.5 * (1.0 + libm_erf(x / std::f64::consts::SQRT_2))
+    scirs2_core::numeric::erf::norm_cdf(x)
 }
 
 fn normal_pdf(x: f64) -> f64 {
     (-0.5 * x * x).exp() / (2.0 * PI).sqrt()
-}
-
-fn libm_erf(x: f64) -> f64 {
-    let sign = if x >= 0.0 { 1.0 } else { -1.0 };
-    let t = 1.0 / (1.0 + 0.3275911 * x.abs());
-    let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
-    sign * (1.0 - poly * (-x * x).exp())
 }
 
 fn sigmoid(x: f64) -> f64 {

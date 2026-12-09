@@ -29,23 +29,6 @@ use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 // Chi-square / normal CDF helpers (no external dependency)
 // ---------------------------------------------------------------------------
 
-/// Abramowitz & Stegun rational approximation of erf(x), max error ~1.5e-7.
-fn erf_approx(x: f64) -> f64 {
-    let sign = if x >= 0.0 { 1.0 } else { -1.0 };
-    let x = x.abs();
-    let t = 1.0 / (1.0 + 0.3275911 * x);
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    sign * (1.0 - poly * (-x * x).exp())
-}
-
-/// Standard normal CDF using erf approximation.
-fn norm_cdf(z: f64) -> f64 {
-    0.5 * (1.0 + erf_approx(z / std::f64::consts::SQRT_2))
-}
-
 /// Chi-square survival function P(X > x) for integer or half-integer df.
 ///
 /// Uses the regularised incomplete gamma function via series expansion for
@@ -59,7 +42,7 @@ fn chi2_sf(x: f64, df: f64) -> f64 {
         let k = df / 2.0;
         let z =
             ((x / (2.0 * k)).powf(1.0 / 3.0) - (1.0 - 1.0 / (9.0 * k))) / (1.0 / (9.0 * k)).sqrt();
-        return 1.0 - norm_cdf(z);
+        return scirs2_core::numeric::erf::norm_sf(z);
     }
     // Regularised upper incomplete gamma via series / continued fraction
     // gamma_sf(a, x) = 1 - gamma_cdf(a, x)
@@ -695,7 +678,7 @@ impl CoxPH {
         let p_values: Array1<f64> = z_scores
             .iter()
             .map(|&z| {
-                let p = 2.0 * (1.0 - norm_cdf(z.abs()));
+                let p = 2.0 * scirs2_core::numeric::erf::norm_sf(z.abs());
                 p.clamp(0.0, 1.0)
             })
             .collect::<Vec<_>>()

@@ -545,16 +545,13 @@ impl<T: InterpolationFloat + scirs2_core::simd_ops::SimdUnifiedOps + ordered_flo
         let query = self.generate_test_points(1, 3)?;
         let query_row = query.row(0);
 
+        // One checked call first: an error of the search (non-finite test data) is reported
+        // here, the timing loop below discards the results.
+        let simd_result = AdvancedSimdOps::simd_single_knn(&points.view(), &query_row, k)?;
+
         // SIMD timing
         let simd_timing = self.benchmark_operation(|| {
-            #[cfg(feature = "simd")]
-            {
-                AdvancedSimdOps::simd_single_knn(&points.view(), &query_row, k)
-            }
-            #[cfg(not(feature = "simd"))]
-            {
-                Vec::new() // Fallback for when SIMD is not available
-            }
+            AdvancedSimdOps::simd_single_knn(&points.view(), &query_row, k)
         })?;
 
         // Scalar timing - using a simple scalar implementation
@@ -562,11 +559,6 @@ impl<T: InterpolationFloat + scirs2_core::simd_ops::SimdUnifiedOps + ordered_flo
             self.benchmark_operation(|| self.scalar_knn_search(&points.view(), &query_row, k))?;
 
         // Correctness validation (simplified for k-NN)
-        #[cfg(feature = "simd")]
-        let simd_result = AdvancedSimdOps::simd_single_knn(&points.view(), &query_row, k);
-        #[cfg(not(feature = "simd"))]
-        let simd_result = Vec::new();
-
         let scalar_result = self.scalar_knn_search(&points.view(), &query_row, k);
 
         // For k-NN, we primarily validate that the results are reasonable

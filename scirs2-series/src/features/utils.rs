@@ -542,32 +542,23 @@ where
 // Statistical Utility Functions
 // ============================================================================
 
-/// Get Gaussian breakpoints for SAX conversion
+/// Get Gaussian breakpoints for SAX conversion.
+///
+/// The `alphabet_size - 1` breakpoints are the equiprobable cut points
+/// `Φ⁻¹(i / alphabet_size)`, `i = 1..alphabet_size`, of the standard normal
+/// distribution (exact to double precision for every alphabet size).
 #[allow(dead_code)]
 pub fn gaussian_breakpoints(_alphabetsize: usize) -> Vec<f64> {
-    match _alphabetsize {
-        2 => vec![0.0],
-        3 => vec![-0.43, 0.43],
-        4 => vec![-0.67, 0.0, 0.67],
-        5 => vec![-0.84, -0.25, 0.25, 0.84],
-        6 => vec![-0.97, -0.43, 0.0, 0.43, 0.97],
-        7 => vec![-1.07, -0.57, -0.18, 0.18, 0.57, 1.07],
-        8 => vec![-1.15, -0.67, -0.32, 0.0, 0.32, 0.67, 1.15],
-        _ => {
-            // For larger alphabets, use normal distribution inverse CDF
-            let mut breakpoints = Vec::new();
-            for i in 1.._alphabetsize {
-                let p = i as f64 / _alphabetsize as f64;
-                // Calculate the z-score for cumulative probability p
-                let z = standard_normal_quantile(p);
-                breakpoints.push(z);
-            }
-            breakpoints
-        }
-    }
+    (1.._alphabetsize)
+        .map(|i| standard_normal_quantile(i as f64 / _alphabetsize as f64))
+        .collect()
 }
 
-/// Standard normal quantile function (inverse CDF)
+/// Standard normal quantile function (inverse CDF), `Φ⁻¹(p)`.
+///
+/// Delegates to `scirs2_core::numeric::erf::norm_ppf` (relative error below
+/// 3e-16 on the whole unit interval). Returns `-inf` at `p <= 0` and `+inf`
+/// at `p >= 1`.
 #[allow(dead_code)]
 pub fn standard_normal_quantile(p: f64) -> f64 {
     if p <= 0.0 {
@@ -576,56 +567,7 @@ pub fn standard_normal_quantile(p: f64) -> f64 {
     if p >= 1.0 {
         return f64::INFINITY;
     }
-    if (p - 0.5).abs() < 1e-10 {
-        return 0.0;
-    }
-
-    // Use the inverse of the error function (erf^-1)
-    // Normal quantile: sqrt(2) * erf^-1(2*p - 1)
-    // We'll use a rational approximation
-
-    let x = 2.0 * p - 1.0; // Convert to erf domain [-1, 1]
-
-    if x.abs() > 0.7 {
-        // Use tail approximation for extreme values
-        let sign = if x > 0.0 { 1.0 } else { -1.0 };
-        let w = -((1.0 - x.abs()).ln());
-
-        if w < 5.0 {
-            let w = w - 2.5;
-            let z = 2.81022636e-08;
-            let z = z * w + 3.43273939e-07;
-            let z = z * w - 3.5233877e-06;
-            let z = z * w - 4.39150654e-06;
-            let z = z * w + 0.00021858087;
-            let z = z * w - 0.00125372503;
-            let z = z * w - 0.00417768164;
-            let z = z * w + 0.006531194649;
-            let z = z * w + 0.005504751339;
-            let z = z * w + 0.00713309612;
-            let z = z * w + 0.0021063958;
-            let z = z * w + (-0.008198294287);
-
-            sign * (w.sqrt() * z + w.sqrt())
-        } else {
-            let w = w.sqrt();
-            let z = 6.657_904_643_501_103;
-            let z = z * w + 5.463_784_911_164_114;
-            let z = z * w + 1.784_826_539_917_291_3;
-            let z = z * w + 0.296_560_571_828_504_87;
-            let z = z * w + 0.026_532_189_526_576_124;
-            let z = z * w + 0.001_242_660_947_388_078_4;
-            let z = z * w + 0.000_027_115_555_687_434_876;
-            let z = z * w + 0.000_002_010_334_399_292_288;
-
-            sign * z
-        }
-    } else {
-        // Use central approximation for |x| <= 0.7
-        let x2 = x * x;
-        let z = x * (1.0 - x2 / 3.0 + x2 * x2 * 2.0 / 15.0);
-        z * std::f64::consts::FRAC_2_SQRT_PI.sqrt()
-    }
+    scirs2_core::numeric::erf::norm_ppf(p)
 }
 
 /// Calculate entropy from class counts
@@ -757,4 +699,71 @@ where
     // In practice, this would use FFT of the autocorrelation function
     // For now, we'll approximate by taking the squared magnitude of ACF
     acf.mapv(|x| x * x)
+}
+
+#[cfg(test)]
+mod inverse_normal_tests {
+    use super::*;
+
+    // Reference values: python3 -I -c "from mpmath import mp, mpf, erfinv; mp.dps = 50; q = lambda p: mp.sqrt(2) * erfinv(2 * mpf(p) - 1); print(mp.nstr(q(P), 20))"
+    // evaluated at the binary64 value of P (mpmath 1.3.0, cross-checked with scipy.stats.norm.ppf 1.17.0).
+    fn rel_err(got: f64, want: f64) -> f64 {
+        ((got - want) / want).abs()
+    }
+
+    #[test]
+    fn standard_normal_quantile_matches_mpmath() {
+        let cases: [(f64, f64); 4] = [
+            (0.975, 1.9599639845400539),
+            (0.5 + 1e-6, 2.5066282747057052e-6),
+            (1e-10, -6.3613409024040562),
+            (0.995, 2.5758293035489005),
+        ];
+        for (p, want) in cases {
+            let got = standard_normal_quantile(p);
+            assert!(rel_err(got, want) < 1e-12, "p={p}: got {got}, want {want}");
+        }
+        assert_eq!(standard_normal_quantile(0.0), f64::NEG_INFINITY);
+        assert_eq!(standard_normal_quantile(1.0), f64::INFINITY);
+    }
+
+    #[test]
+    fn gaussian_breakpoints_are_exact_quantiles() {
+        // q(i / a) for a = 4, 5, 8, 11 (the old table used 2-digit values such as 0.67)
+        let four = gaussian_breakpoints(4);
+        assert_eq!(four.len(), 3);
+        assert!(rel_err(four[0], -0.6744897501960817) < 1e-12);
+        assert_eq!(four[1], 0.0);
+        assert!(rel_err(four[2], 0.6744897501960817) < 1e-12);
+
+        let five = gaussian_breakpoints(5);
+        let want5 = [
+            -0.8416212335729142,
+            -0.2533471031357998,
+            0.2533471031357998,
+            0.8416212335729142,
+        ];
+        assert_eq!(five.len(), 4);
+        for (g, w) in five.iter().zip(want5) {
+            assert!(rel_err(*g, w) < 1e-12, "got {g}, want {w}");
+        }
+
+        let eleven = gaussian_breakpoints(11);
+        let want11 = [
+            -1.3351777361189367,
+            -0.9084578685373851,
+            -0.6045853465832371,
+            -0.3487556955170447,
+            -0.11418529432142833,
+            0.11418529432142833,
+            0.3487556955170447,
+            0.6045853465832371,
+            0.9084578685373851,
+            1.3351777361189367,
+        ];
+        assert_eq!(eleven.len(), 10);
+        for (g, w) in eleven.iter().zip(want11) {
+            assert!(rel_err(*g, w) < 1e-12, "got {g}, want {w}");
+        }
+    }
 }

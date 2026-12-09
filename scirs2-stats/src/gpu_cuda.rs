@@ -328,20 +328,8 @@ mod tests {
         (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt()
     }
 
-    fn erf_cpu(x: f64) -> f64 {
-        if x < 0.0 {
-            return -erf_cpu(-x);
-        }
-        let t = 1.0 / (1.0 + 0.3275911 * x);
-        let poly = t
-            * (0.254_829_592
-                + t * (-0.284_496_736
-                    + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-        1.0 - poly * (-x * x).exp()
-    }
-
     fn cdf_cpu(x: f64) -> f64 {
-        0.5 * (1.0 + erf_cpu(x / std::f64::consts::SQRT_2))
+        scirs2_core::numeric::erf::norm_cdf(x)
     }
 
     #[test]
@@ -474,9 +462,10 @@ mod tests {
     /// §3b PTX→JIT→launch coverage: normal CDF over a wide range including
     /// deep tails (|x| up to 6) with explicit boundary assertions.
     ///
-    /// Tolerance rationale: CDF = 0.5*(1 + erf(x/√2)) with erf via A&S 7.1.26
-    /// (~1.5e-7 absolute). Tolerance 1e-6 gives a factor-of-7 margin for any
-    /// fma-chain rounding on top of the polynomial approximation error.
+    /// Tolerance rationale: the kernel computes 0.5*(1 + erf(x/√2)) with
+    /// `oxicuda-ptx`'s `erf_f64`; the CPU reference is the accurate
+    /// `scirs2_core::numeric::erf::norm_cdf`. 1e-6 absolute is kept as the
+    /// bound on the device erf (not re-measured: no CUDA device here).
     #[test]
     fn cuda_normal_cdf_tail_or_skip() {
         if !cuda_is_available() {

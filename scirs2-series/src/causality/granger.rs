@@ -1116,4 +1116,70 @@ mod tests {
         assert!(result.chi2_statistic >= 0.0);
         assert!(result.chi2_p_value >= 0.0 && result.chi2_p_value <= 1.0);
     }
+
+    /// Deterministic approximately-normal draw (sum of 12 uniforms minus 6).
+    fn pseudo_normal(state: &mut u64) -> f64 {
+        let mut acc = 0.0_f64;
+        for _ in 0..12 {
+            *state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            acc += (*state >> 11) as f64 / (1u64 << 53) as f64;
+        }
+        acc - 6.0
+    }
+
+    /// `x_t = 0.5 x_{t-1} + e_t`, `y_t = 0.3 y_{t-1} + 0.4 x_{t-1} + u_t` with
+    /// two independent noise streams, so that every lagged design has full rank.
+    fn noisy_causal_data(n: usize) -> (Array1<f64>, Array1<f64>) {
+        let mut x = Array1::zeros(n);
+        let mut y = Array1::zeros(n);
+        let (mut state_x, mut state_y) = (20240607_u64, 977_u64);
+        for i in 1..n {
+            let e = pseudo_normal(&mut state_x);
+            let u = pseudo_normal(&mut state_y);
+            x[i] = 0.5 * x[i - 1] + e;
+            y[i] = 0.3 * y[i - 1] + 0.4 * x[i - 1] + u;
+        }
+        (x, y)
+    }
+
+    #[test]
+    fn granger_lr_statistic_matches_reference() {
+        // LR = n ln(RSS_restricted / RSS_unrestricted) with n = N - lag rows and
+        // p = chi2.sf(LR, lag), from the regressions solved in mpmath at 50 digits
+        // and cross-checked with NumPy least squares:
+        // scripts/reference_values/gen_series_granger.py.
+        // (N, lag, LR, p)
+        let rows: [(usize, usize, f64, f64); 4] = [
+            (100, 1, 26.436617332639496, 2.7232867955591128e-7),
+            (100, 2, 27.046265806809291, 1.3396088315051623e-6),
+            (200, 4, 41.293955370466095, 2.3363009887474073e-8),
+            (300, 8, 55.597812797754564, 3.3780758987994314e-9),
+        ];
+        for (n, lag, ref_stat, ref_p) in rows {
+            let (x, y) = noisy_causal_data(n);
+            let config = GrangerConfig {
+                max_lag: lag,
+                auto_lag: false,
+                include_constant: true,
+                include_trend: false,
+                ..GrangerConfig::default()
+            };
+            let result = granger_test(&x, &y, &config).expect("Granger test failed");
+            // The regressions go through normal equations: about ten digits.
+            let rel_stat = ((result.chi2_statistic - ref_stat) / ref_stat).abs();
+            assert!(
+                rel_stat <= 1e-10,
+                "LR N={n} lag={lag}: got {:e}, expected {ref_stat:e}",
+                result.chi2_statistic
+            );
+            let rel_p = ((result.chi2_p_value - ref_p) / ref_p).abs();
+            assert!(
+                rel_p <= 1e-8,
+                "p N={n} lag={lag}: got {:e}, expected {ref_p:e}",
+                result.chi2_p_value
+            );
+        }
+    }
 }

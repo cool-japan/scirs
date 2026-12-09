@@ -1,6 +1,10 @@
 # scirs2-core Development TODO
 
-## Status: v0.6.5 (released 2026-07-31)
+## Status: v0.6.6 (released 2026-12-09)
+
+**0.6.6:** new always-compiled `numeric::erf` module (`erf`, `erfc`, `norm_cdf`, `norm_sf`, `norm_pdf` plus the inverses `erfinv`, `erfcinv`, `norm_ppf`, `norm_isf`, each with `_f32` and `_generic` variants) and `numeric::gammainc` (double-precision regularized incomplete gamma functions and the exact chi-square `chi2_sf` / `chi2_isf`), the single kernels now shared by `scirs2-special`, `scirs2-stats`, `scirs2-series`, `scirs2-signal` and others. `parallel_ops` now compiles with or without the `parallel` feature (which also fixes `scirs2-sparse` with default features off), and `parallel_tree_reduce` no longer returns wrong results with `parallel` enabled. `libm` is a regular dependency, the `validation` feature no longer depends on `statrs`, and the crate is adapted to wgpu 31, sysinfo 0.40 and `cached` 4.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 4245 passed / 1 skipped with default features; 4703 passed / 1 skipped with `--all-features`.
 
 **0.6.5:** no scirs2-core-specific fixes shipped this release — the 0.6.5 cycle's workspace-wide
 `#[ignore]`-legitimacy audit (132 → 59 ignored tests workspace-wide, every one now reason-tagged)

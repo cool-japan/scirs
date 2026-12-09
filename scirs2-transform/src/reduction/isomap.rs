@@ -24,7 +24,6 @@ use scirs2_core::numeric::{Float, NumCast};
 use scirs2_core::validation::{check_positive, checkshape};
 use scirs2_linalg::eigh;
 use std::collections::BinaryHeap;
-use std::f64;
 
 use crate::error::{Result, TransformError};
 

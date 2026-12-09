@@ -57,12 +57,13 @@ pub use crate::numerical_stability_modules::{
     assess_matrix_condition, check_diagonal_dominance, check_safe_division, check_symmetry,
     classify_stability, count_zero_diagonal_elements, detect_edge_cases, estimate_condition_number,
     iterative_refinement, machine_epsilon, safe_reciprocal, solve_with_enhanced_monitoring,
-    solve_with_stability_monitoring, suggest_data_based_regularization, BoundaryAnalysis,
-    BoundaryTreatment, ConditionReport, ConvergenceInfo, DataPointsAnalysis, DataScalingAnalysis,
-    DenoisingStrategy, EdgeCaseAnalysis, EdgeCaseReport, EdgeCaseTreatment,
-    EnhancedStabilityReport, ExtrapolationRisk, FunctionValuesAnalysis, InterpolationDataReport,
-    InterpolationMethod, InterpolationMethodRecommendation, NoiseAnalysis, PreconditionerType,
-    SamplingDensityAnalysis, SamplingStrategy, SolveStrategy, StabilityDiagnostics, StabilityLevel,
+    solve_with_explicit_strategy, solve_with_stability_monitoring,
+    suggest_data_based_regularization, BoundaryAnalysis, BoundaryTreatment, ConditionReport,
+    ConvergenceInfo, DataPointsAnalysis, DataScalingAnalysis, DenoisingStrategy, EdgeCaseAnalysis,
+    EdgeCaseReport, EdgeCaseTreatment, EnhancedStabilityReport, ExtrapolationRisk,
+    FunctionValuesAnalysis, InterpolationDataReport, InterpolationMethod,
+    InterpolationMethodRecommendation, NoiseAnalysis, PreconditionerType, SamplingDensityAnalysis,
+    SamplingStrategy, SolveStrategy, StabilityDiagnostics, StabilityLevel,
 };
 
 // Convenience re-exports for common patterns

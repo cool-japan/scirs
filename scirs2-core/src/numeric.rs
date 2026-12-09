@@ -1116,6 +1116,10 @@ pub mod scientific_types;
 #[cfg(feature = "arbitrary-precision")]
 pub mod arbitrary_precision;
 
+pub mod erf;
+
+pub mod gammainc;
+
 /// Numerical stability improvements
 pub mod stability;
 

@@ -316,29 +316,16 @@ where
     }
 }
 
-/// Advanced error function optimization using rational approximations
+/// Fast error function.
+///
+/// Delegates to the fdlibm kernel (`libm::erf`), which is both fast (a single
+/// short rational approximation per interval) and accurate to < 1 ulp.  This
+/// replaced a 4-term Maclaurin series for |x| < 0.5 (error ~1e-5), the
+/// Abramowitz & Stegun 7.1.26 formula for 0.5 ≤ |x| < 4 (error ~1.5e-7) and a
+/// hard ±1 for |x| ≥ 4 (error ~1.5e-8).
 #[allow(dead_code)]
 pub fn erf_advancedfast(x: f64) -> SpecialResult<f64> {
-    let abs_x = x.abs();
-
-    if abs_x < 0.5 {
-        // Use power series for small x
-        let x2 = x * x;
-        let result = x * (1.0 - x2 * (1.0 / 3.0 - x2 * (1.0 / 10.0 - x2 * (1.0 / 42.0))));
-        Ok(result * 2.0 / std::f64::consts::PI.sqrt())
-    } else if abs_x < 4.0 {
-        // Use rational approximation for medium x
-        let t = 1.0 / (1.0 + 0.3275911 * abs_x);
-        let poly = t
-            * (0.254829592
-                + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
-        let result = 1.0 - poly * (-abs_x * abs_x).exp();
-        Ok(if x >= 0.0 { result } else { -result })
-    } else {
-        // Asymptotic approximation for large x
-        let result = if x >= 0.0 { 1.0 } else { -1.0 };
-        Ok(result)
-    }
+    Ok(crate::erf::erf(x))
 }
 
 #[cfg(test)]

@@ -569,7 +569,7 @@ impl SviResult {
     pub fn credible_intervals(&self, confidence: f64) -> Result<Array2<f64>> {
         check_probability(confidence, "confidence")?;
         let alpha = (1.0 - confidence) / 2.0;
-        let z_critical = super::normal_ppf(1.0 - alpha)?;
+        let z_critical = super::normal_isf(alpha)?;
 
         let dim = self.variational.dim;
         let mut intervals = Array2::zeros((dim, 2));
@@ -902,7 +902,7 @@ impl SviRegressionResult {
     pub fn credible_intervals(&self, confidence: f64) -> Result<Array2<f64>> {
         check_probability(confidence, "confidence")?;
         let alpha = (1.0 - confidence) / 2.0;
-        let z_critical = super::normal_ppf(1.0 - alpha)?;
+        let z_critical = super::normal_isf(alpha)?;
 
         let d = self.mean_beta.len();
         let mut intervals = Array2::zeros((d, 2));

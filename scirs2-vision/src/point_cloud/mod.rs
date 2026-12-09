@@ -3,7 +3,7 @@
 //! Provides data structures and algorithms for working with 3D point clouds,
 //! including nearest-neighbor queries via a K-D tree, voxel downsampling,
 //! outlier removal, normal estimation, and registration algorithms (ICP and
-//! RANSAC).
+//! correspondence-free RANSAC global registration).
 
 use crate::error::{Result, VisionError};
 use scirs2_core::ndarray::Array2;
@@ -502,6 +502,9 @@ struct KdNode {
     axis: usize,
     left: Option<usize>,  // child node index
     right: Option<usize>, // child node index
+    /// Axis-aligned bounds of all points in this subtree.
+    lo: [f64; 3],
+    hi: [f64; 3],
 }
 
 impl PointKdTree {
@@ -540,17 +543,128 @@ impl PointKdTree {
         });
         let mid = indices.len() / 2;
         let node_idx = nodes.len();
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for &i in indices.iter() {
+            for ((l, h), v) in lo.iter_mut().zip(hi.iter_mut()).zip(pts[i].iter()) {
+                *l = l.min(*v);
+                *h = h.max(*v);
+            }
+        }
         nodes.push(KdNode {
             point_idx: indices[mid],
             axis,
             left: None,
             right: None,
+            lo,
+            hi,
         });
         let left_child = Self::build_recursive(pts, &mut indices[..mid], depth + 1, nodes);
         nodes[node_idx].left = left_child;
         let right_child = Self::build_recursive(pts, &mut indices[mid + 1..], depth + 1, nodes);
         nodes[node_idx].right = right_child;
         Some(node_idx)
+    }
+
+    /// Nearest neighbour of `query` as `(index, dist²)`; `None` for an empty
+    /// tree. Does not allocate.
+    pub fn nearest(&self, query: &[f64; 3]) -> Option<(usize, f64)> {
+        self.nearest_within(query, f64::INFINITY)
+    }
+
+    /// Nearest neighbour of `query` among the points with squared distance
+    /// `≤ max_dist2`, as `(index, dist²)`; `None` when there is none.
+    ///
+    /// The bound prunes the search, so small radii are much cheaper than
+    /// [`PointKdTree::knn`]. Does not allocate.
+    pub fn nearest_within(&self, query: &[f64; 3], max_dist2: f64) -> Option<(usize, f64)> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let mut best: Option<(usize, f64)> = None;
+        let mut bound = max_dist2;
+        self.nearest_recursive(0, query, &mut best, &mut bound);
+        best
+    }
+
+    fn nearest_recursive(
+        &self,
+        node_idx: usize,
+        query: &[f64; 3],
+        best: &mut Option<(usize, f64)>,
+        bound: &mut f64,
+    ) {
+        let node = &self.nodes[node_idx];
+        let pt = self.points[node.point_idx];
+        let d2 = dist2(query, &pt);
+        if d2 <= *bound && best.is_none_or(|(_, bd)| d2 < bd) {
+            *best = Some((node.point_idx, d2));
+            *bound = d2;
+        }
+        let diff = query[node.axis] - pt[node.axis];
+        let (near, far) = if diff <= 0.0 {
+            (node.left, node.right)
+        } else {
+            (node.right, node.left)
+        };
+        if let Some(nc) = near {
+            self.nearest_recursive(nc, query, best, bound);
+        }
+        if diff * diff <= *bound {
+            if let Some(fc) = far {
+                self.nearest_recursive(fc, query, best, bound);
+            }
+        }
+    }
+
+    /// Return all points whose distance `d` from `query` satisfies
+    /// `r_min ≤ d ≤ r_max` (a spherical shell; `r_min ≤ 0` gives a plain
+    /// radius search).
+    ///
+    /// Returns `(index, dist²)` pairs in a deterministic (traversal) order.
+    /// Subtrees whose bounding box lies entirely outside the outer sphere or
+    /// entirely inside the inner sphere are skipped.
+    pub fn annulus_search(&self, query: &[f64; 3], r_min: f64, r_max: f64) -> Vec<(usize, f64)> {
+        let mut result = Vec::new();
+        if self.nodes.is_empty() || r_max < 0.0 || r_max < r_min {
+            return result;
+        }
+        let r_min2 = if r_min > 0.0 { r_min * r_min } else { 0.0 };
+        let r_max2 = r_max * r_max;
+        self.annulus_recursive(0, query, r_min2, r_max2, &mut result);
+        result
+    }
+
+    fn annulus_recursive(
+        &self,
+        node_idx: usize,
+        query: &[f64; 3],
+        r_min2: f64,
+        r_max2: f64,
+        result: &mut Vec<(usize, f64)>,
+    ) {
+        let node = &self.nodes[node_idx];
+        let mut box_min2 = 0.0f64;
+        let mut box_max2 = 0.0f64;
+        for ((&q, &lo), &hi) in query.iter().zip(node.lo.iter()).zip(node.hi.iter()) {
+            let gap = (lo - q).max(q - hi).max(0.0);
+            box_min2 += gap * gap;
+            let far = (q - lo).abs().max((hi - q).abs());
+            box_max2 += far * far;
+        }
+        if box_min2 > r_max2 || box_max2 < r_min2 {
+            return;
+        }
+        let d2 = dist2(query, &self.points[node.point_idx]);
+        if d2 >= r_min2 && d2 <= r_max2 {
+            result.push((node.point_idx, d2));
+        }
+        if let Some(l) = node.left {
+            self.annulus_recursive(l, query, r_min2, r_max2, result);
+        }
+        if let Some(r) = node.right {
+            self.annulus_recursive(r, query, r_min2, r_max2, result);
+        }
     }
 
     /// Return the `k` nearest neighbours of `query` as `(index, dist²)` pairs,
@@ -698,665 +812,9 @@ pub struct IcpResult {
     pub n_iterations: usize,
 }
 
-impl IcpResult {
-    fn identity() -> Self {
-        let mut t = Array2::zeros((4, 4));
-        t[[0, 0]] = 1.0;
-        t[[1, 1]] = 1.0;
-        t[[2, 2]] = 1.0;
-        t[[3, 3]] = 1.0;
-        IcpResult {
-            transformation: t,
-            fitness: 0.0,
-            inlier_rmse: 0.0,
-            converged: false,
-            n_iterations: 0,
-        }
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// ICP
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Point-to-point Iterative Closest Point (ICP) registration.
-///
-/// Aligns `source` into the coordinate frame of `target` by iteratively
-/// finding nearest-neighbour correspondences and solving the SVD-based
-/// optimal rigid-body transform.
-///
-/// # Arguments
-/// * `source` – the cloud to be aligned.
-/// * `target` – the reference cloud.
-/// * `max_correspondence_dist` – only correspondences with distance ≤ this
-///   value contribute to the estimate.
-/// * `max_iter` – maximum number of ICP iterations.
-/// * `tolerance` – convergence threshold: stop when the change in RMSE
-///   between two consecutive iterations is smaller than this value.
-pub fn icp(
-    source: &PointCloud,
-    target: &PointCloud,
-    max_correspondence_dist: f64,
-    max_iter: usize,
-    tolerance: f64,
-) -> Result<IcpResult> {
-    if source.n_points() == 0 || target.n_points() == 0 {
-        return Err(VisionError::InvalidParameter(
-            "Source and target clouds must be non-empty".to_string(),
-        ));
-    }
-
-    let target_tree = PointKdTree::build(target);
-    // Running transformation (accumulated across iterations).
-    let mut accum = identity4();
-    // Working copy of source that we transform at each step.
-    let mut src = source.clone();
-    let mut prev_rmse = f64::INFINITY;
-    let mcd2 = max_correspondence_dist * max_correspondence_dist;
-
-    for iter in 0..max_iter {
-        let ns = src.n_points();
-        let nt = target.n_points();
-
-        // Find correspondences.
-        let mut src_pts: Vec<[f64; 3]> = Vec::with_capacity(ns);
-        let mut tgt_pts: Vec<[f64; 3]> = Vec::with_capacity(ns);
-
-        for i in 0..ns {
-            let q = [src.points[[i, 0]], src.points[[i, 1]], src.points[[i, 2]]];
-            let nn = target_tree.knn(&q, 1);
-            if let Some(&(j, d2)) = nn.first() {
-                if d2 <= mcd2 && j < nt {
-                    src_pts.push(q);
-                    tgt_pts.push([
-                        target.points[[j, 0]],
-                        target.points[[j, 1]],
-                        target.points[[j, 2]],
-                    ]);
-                }
-            }
-        }
-
-        let n_corr = src_pts.len();
-        if n_corr == 0 {
-            break;
-        }
-
-        // Compute centroids.
-        let mu_s = centroid_of(&src_pts);
-        let mu_t = centroid_of(&tgt_pts);
-
-        // Cross-covariance.
-        let mut h = [[0.0f64; 3]; 3];
-        for k in 0..n_corr {
-            for r in 0..3 {
-                for c in 0..3 {
-                    h[r][c] += (src_pts[k][r] - mu_s[r]) * (tgt_pts[k][c] - mu_t[c]);
-                }
-            }
-        }
-
-        let h_arr = arr2_3x3(&h);
-        let (u, _s, vt) =
-            svd(&h_arr.view(), false, None).map_err(|e| VisionError::LinAlgError(e.to_string()))?;
-
-        // R = V × Uᵀ
-        let vt_t = vt.t().to_owned();
-        let u_t = u.t().to_owned();
-        let r = vt_t.dot(&u_t);
-
-        // Fix reflection if det(R) < 0.
-        let det_r = mat3_det(&r);
-        let r_fixed = if det_r < 0.0 {
-            // Flip the last column of V.
-            let mut vt2 = vt.t().to_owned();
-            vt2[[0, 2]] = -vt2[[0, 2]];
-            vt2[[1, 2]] = -vt2[[1, 2]];
-            vt2[[2, 2]] = -vt2[[2, 2]];
-            vt2.dot(&u_t)
-        } else {
-            r
-        };
-
-        // t = mu_t - R × mu_s
-        let t_vec = [
-            mu_t[0]
-                - (r_fixed[[0, 0]] * mu_s[0]
-                    + r_fixed[[0, 1]] * mu_s[1]
-                    + r_fixed[[0, 2]] * mu_s[2]),
-            mu_t[1]
-                - (r_fixed[[1, 0]] * mu_s[0]
-                    + r_fixed[[1, 1]] * mu_s[1]
-                    + r_fixed[[1, 2]] * mu_s[2]),
-            mu_t[2]
-                - (r_fixed[[2, 0]] * mu_s[0]
-                    + r_fixed[[2, 1]] * mu_s[1]
-                    + r_fixed[[2, 2]] * mu_s[2]),
-        ];
-
-        // Build 4×4 transform.
-        let step_t = build_transform(&r_fixed, &t_vec);
-
-        // Apply step to the working source.
-        src = src.transform(&step_t)?;
-
-        // Accumulate.
-        accum = compose_transforms(&step_t, &accum);
-
-        // RMSE.
-        let rmse: f64 = src_pts
-            .iter()
-            .zip(tgt_pts.iter())
-            .map(|(s, t2)| {
-                let dx = s[0] - t2[0];
-                let dy = s[1] - t2[1];
-                let dz = s[2] - t2[2];
-                dx * dx + dy * dy + dz * dz
-            })
-            .sum::<f64>()
-            / n_corr as f64;
-        let rmse = rmse.sqrt();
-
-        if (prev_rmse - rmse).abs() < tolerance {
-            return Ok(IcpResult {
-                transformation: accum,
-                fitness: n_corr as f64 / ns as f64,
-                inlier_rmse: rmse,
-                converged: true,
-                n_iterations: iter + 1,
-            });
-        }
-        prev_rmse = rmse;
-    }
-
-    let ns = src.n_points();
-    let nt = target.n_points();
-    let mut final_corr = 0usize;
-    let mut final_rmse_sum = 0.0f64;
-
-    for i in 0..ns {
-        let q = [src.points[[i, 0]], src.points[[i, 1]], src.points[[i, 2]]];
-        let nn = target_tree.knn(&q, 1);
-        if let Some(&(j, d2)) = nn.first() {
-            if d2 <= mcd2 && j < nt {
-                final_corr += 1;
-                final_rmse_sum += d2;
-            }
-        }
-    }
-
-    let fitness = final_corr as f64 / ns.max(1) as f64;
-    let inlier_rmse = if final_corr > 0 {
-        (final_rmse_sum / final_corr as f64).sqrt()
-    } else {
-        0.0
-    };
-
-    Ok(IcpResult {
-        transformation: accum,
-        fitness,
-        inlier_rmse,
-        converged: false,
-        n_iterations: max_iter,
-    })
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// RANSAC Registration
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// RANSAC-based rigid registration.
-///
-/// Randomly samples 3-point minimal subsets, estimates a rigid transform, and
-/// counts inliers.  Returns the best-scoring transform, refined with a final
-/// ICP pass.
-pub fn ransac_registration(
-    source: &PointCloud,
-    target: &PointCloud,
-    max_correspondence_dist: f64,
-    n_iterations: usize,
-    seed: u64,
-) -> Result<IcpResult> {
-    if source.n_points() < 3 || target.n_points() < 3 {
-        return Err(VisionError::InvalidParameter(
-            "Both clouds must have at least 3 points for RANSAC".to_string(),
-        ));
-    }
-
-    let mcd2 = max_correspondence_dist * max_correspondence_dist;
-    let ns = source.n_points();
-    let nt = target.n_points();
-    let target_tree = PointKdTree::build(target);
-
-    let mut best_inliers = 0usize;
-    let mut best_t = identity4();
-
-    // Minimal lcg-based RNG (no external deps).
-    let mut rng = LcgRng::new(seed ^ 0xDEAD_BEEF_1234_5678);
-
-    for _ in 0..n_iterations {
-        // Sample 3 source indices.
-        let i0 = rng.next_usize(ns);
-        let i1 = rng.next_usize(ns);
-        let i2 = rng.next_usize(ns);
-        if i0 == i1 || i1 == i2 || i0 == i2 {
-            continue;
-        }
-
-        // Their nearest neighbours in target.
-        let s_pts = [
-            [
-                source.points[[i0, 0]],
-                source.points[[i0, 1]],
-                source.points[[i0, 2]],
-            ],
-            [
-                source.points[[i1, 0]],
-                source.points[[i1, 1]],
-                source.points[[i1, 2]],
-            ],
-            [
-                source.points[[i2, 0]],
-                source.points[[i2, 1]],
-                source.points[[i2, 2]],
-            ],
-        ];
-        let mut t_pts = [[0.0f64; 3]; 3];
-        let mut valid = true;
-        for (k, sp) in s_pts.iter().enumerate() {
-            let nn = target_tree.knn(sp, 1);
-            match nn.first() {
-                Some(&(j, d2)) if d2 <= mcd2 && j < nt => {
-                    t_pts[k] = [
-                        target.points[[j, 0]],
-                        target.points[[j, 1]],
-                        target.points[[j, 2]],
-                    ];
-                }
-                _ => {
-                    valid = false;
-                    break;
-                }
-            }
-        }
-        if !valid {
-            continue;
-        }
-
-        // Estimate transform from 3 correspondences.
-        let s_slice = s_pts.to_vec();
-        let t_slice = t_pts.to_vec();
-        let candidate = match estimate_rigid_transform_3pts(&s_slice, &t_slice) {
-            Some(t) => t,
-            None => continue,
-        };
-
-        // Count inliers.
-        let mut inliers = 0usize;
-        for i in 0..ns {
-            let x = source.points[[i, 0]];
-            let y = source.points[[i, 1]];
-            let z = source.points[[i, 2]];
-            let tx = candidate[[0, 0]] * x
-                + candidate[[0, 1]] * y
-                + candidate[[0, 2]] * z
-                + candidate[[0, 3]];
-            let ty = candidate[[1, 0]] * x
-                + candidate[[1, 1]] * y
-                + candidate[[1, 2]] * z
-                + candidate[[1, 3]];
-            let tz = candidate[[2, 0]] * x
-                + candidate[[2, 1]] * y
-                + candidate[[2, 2]] * z
-                + candidate[[2, 3]];
-            let nn = target_tree.knn(&[tx, ty, tz], 1);
-            if let Some(&(_, d2)) = nn.first() {
-                if d2 <= mcd2 {
-                    inliers += 1;
-                }
-            }
-        }
-
-        if inliers > best_inliers {
-            best_inliers = inliers;
-            best_t = candidate;
-        }
-    }
-
-    // Refine with ICP.
-    let transformed = source.transform(&best_t)?;
-    let refined = icp(&transformed, target, max_correspondence_dist, 50, 1e-6)?;
-    let final_t = compose_transforms(&refined.transformation, &best_t);
-
-    Ok(IcpResult {
-        transformation: final_t,
-        fitness: refined.fitness,
-        inlier_rmse: refined.inlier_rmse,
-        converged: refined.converged,
-        n_iterations: n_iterations + refined.n_iterations,
-    })
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Internal helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-fn identity4() -> Array2<f64> {
-    let mut t = Array2::zeros((4, 4));
-    t[[0, 0]] = 1.0;
-    t[[1, 1]] = 1.0;
-    t[[2, 2]] = 1.0;
-    t[[3, 3]] = 1.0;
-    t
-}
-
-fn arr2_3x3(m: &[[f64; 3]; 3]) -> Array2<f64> {
-    let mut a = Array2::zeros((3, 3));
-    for r in 0..3 {
-        for c in 0..3 {
-            a[[r, c]] = m[r][c];
-        }
-    }
-    a
-}
-
-fn mat3_det(m: &Array2<f64>) -> f64 {
-    m[[0, 0]] * (m[[1, 1]] * m[[2, 2]] - m[[1, 2]] * m[[2, 1]])
-        - m[[0, 1]] * (m[[1, 0]] * m[[2, 2]] - m[[1, 2]] * m[[2, 0]])
-        + m[[0, 2]] * (m[[1, 0]] * m[[2, 1]] - m[[1, 1]] * m[[2, 0]])
-}
-
-fn centroid_of(pts: &[[f64; 3]]) -> [f64; 3] {
-    let n = pts.len() as f64;
-    let mut s = [0.0f64; 3];
-    for p in pts {
-        s[0] += p[0];
-        s[1] += p[1];
-        s[2] += p[2];
-    }
-    [s[0] / n, s[1] / n, s[2] / n]
-}
-
-fn build_transform(r: &Array2<f64>, t: &[f64; 3]) -> Array2<f64> {
-    let mut m = Array2::zeros((4, 4));
-    for row in 0..3 {
-        for col in 0..3 {
-            m[[row, col]] = r[[row, col]];
-        }
-        m[[row, 3]] = t[row];
-    }
-    m[[3, 3]] = 1.0;
-    m
-}
-
-/// Compose T_new = T_step × T_old (4×4 matrix multiply).
-fn compose_transforms(step: &Array2<f64>, old: &Array2<f64>) -> Array2<f64> {
-    step.dot(old)
-}
-
-/// Estimate rigid transform from exactly 3 point correspondences using SVD.
-fn estimate_rigid_transform_3pts(src: &[[f64; 3]], tgt: &[[f64; 3]]) -> Option<Array2<f64>> {
-    let mu_s = centroid_of(src);
-    let mu_t = centroid_of(tgt);
-    let mut h = [[0.0f64; 3]; 3];
-    for k in 0..3 {
-        for r in 0..3 {
-            for c in 0..3 {
-                h[r][c] += (src[k][r] - mu_s[r]) * (tgt[k][c] - mu_t[c]);
-            }
-        }
-    }
-    let h_arr = arr2_3x3(&h);
-    let (u, _s, vt) = svd(&h_arr.view(), false, None).ok()?;
-    let vt_t = vt.t().to_owned();
-    let u_t = u.t().to_owned();
-    let mut r = vt_t.dot(&u_t);
-    if mat3_det(&r) < 0.0 {
-        let mut vt2 = vt.t().to_owned();
-        vt2[[0, 2]] = -vt2[[0, 2]];
-        vt2[[1, 2]] = -vt2[[1, 2]];
-        vt2[[2, 2]] = -vt2[[2, 2]];
-        r = vt2.dot(&u_t);
-    }
-    let t_vec = [
-        mu_t[0] - (r[[0, 0]] * mu_s[0] + r[[0, 1]] * mu_s[1] + r[[0, 2]] * mu_s[2]),
-        mu_t[1] - (r[[1, 0]] * mu_s[0] + r[[1, 1]] * mu_s[1] + r[[1, 2]] * mu_s[2]),
-        mu_t[2] - (r[[2, 0]] * mu_s[0] + r[[2, 1]] * mu_s[1] + r[[2, 2]] * mu_s[2]),
-    ];
-    Some(build_transform(&r, &t_vec))
-}
-
-// Simple Linear Congruential Generator (period 2^64) for reproducible RANSAC.
-struct LcgRng {
-    state: u64,
-}
-
-impl LcgRng {
-    fn new(seed: u64) -> Self {
-        LcgRng { state: seed | 1 }
-    }
-    fn next_u64(&mut self) -> u64 {
-        self.state = self
-            .state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        self.state
-    }
-    fn next_usize(&mut self, bound: usize) -> usize {
-        (self.next_u64() as usize) % bound
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
+mod registration;
+pub(crate) use registration::kabsch_rigid;
+pub use registration::{icp, ransac_registration};
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use approx::assert_abs_diff_eq;
-
-    /// Build a simple cube-like point cloud for testing.
-    fn make_cube(n: usize) -> PointCloud {
-        let step = 1.0 / (n as f64 - 1.0).max(1.0);
-        let mut pts = Vec::with_capacity(n * n * n);
-        for i in 0..n {
-            for j in 0..n {
-                for k in 0..n {
-                    pts.push([i as f64 * step, j as f64 * step, k as f64 * step]);
-                }
-            }
-        }
-        PointCloud::from_vec(pts)
-    }
-
-    #[test]
-    fn test_pointcloud_new_valid() {
-        let arr = Array2::zeros((10, 3));
-        let pc = PointCloud::new(arr);
-        assert!(pc.is_ok());
-        assert_eq!(pc.map(|p| p.n_points()).unwrap_or(0), 10);
-    }
-
-    #[test]
-    fn test_pointcloud_new_invalid_shape() {
-        let arr = Array2::zeros((10, 2));
-        let pc = PointCloud::new(arr);
-        assert!(pc.is_err());
-    }
-
-    #[test]
-    fn test_from_vec_and_n_points() {
-        let pts = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
-        let pc = PointCloud::from_vec(pts);
-        assert_eq!(pc.n_points(), 3);
-    }
-
-    #[test]
-    fn test_centroid() {
-        let pts = vec![
-            [1.0, 0.0, 0.0],
-            [-1.0, 0.0, 0.0],
-            [0.0, 2.0, 0.0],
-            [0.0, -2.0, 0.0],
-        ];
-        let pc = PointCloud::from_vec(pts);
-        let c = pc.centroid();
-        assert_abs_diff_eq!(c[0], 0.0, epsilon = 1e-12);
-        assert_abs_diff_eq!(c[1], 0.0, epsilon = 1e-12);
-        assert_abs_diff_eq!(c[2], 0.0, epsilon = 1e-12);
-    }
-
-    #[test]
-    fn test_bounding_box() {
-        let pts = vec![[0.0, 1.0, -1.0], [3.0, -2.0, 5.0]];
-        let pc = PointCloud::from_vec(pts);
-        let (mn, mx) = pc.bounding_box();
-        assert_abs_diff_eq!(mn[0], 0.0, epsilon = 1e-12);
-        assert_abs_diff_eq!(mn[1], -2.0, epsilon = 1e-12);
-        assert_abs_diff_eq!(mn[2], -1.0, epsilon = 1e-12);
-        assert_abs_diff_eq!(mx[0], 3.0, epsilon = 1e-12);
-        assert_abs_diff_eq!(mx[1], 1.0, epsilon = 1e-12);
-        assert_abs_diff_eq!(mx[2], 5.0, epsilon = 1e-12);
-    }
-
-    #[test]
-    fn test_voxel_downsample_reduces_count() {
-        let cloud = make_cube(5); // 125 points on a 1×1×1 grid
-        let downsampled = cloud.voxel_downsample(0.5).expect("downsample failed");
-        assert!(
-            downsampled.n_points() < cloud.n_points(),
-            "Downsampled count {} should be < original {}",
-            downsampled.n_points(),
-            cloud.n_points()
-        );
-    }
-
-    #[test]
-    fn test_voxel_downsample_empty() {
-        let cloud = PointCloud::from_vec(vec![]);
-        let down = cloud
-            .voxel_downsample(0.1)
-            .expect("downsample of empty failed");
-        assert_eq!(down.n_points(), 0);
-    }
-
-    #[test]
-    fn test_statistical_outlier_removal() {
-        // Cloud with one outlier far away.
-        let mut pts: Vec<[f64; 3]> = (0..20)
-            .flat_map(|i| (0..20).map(move |j| [i as f64 * 0.1, j as f64 * 0.1, 0.0]))
-            .collect();
-        pts.push([100.0, 100.0, 100.0]); // clear outlier
-        let cloud = PointCloud::from_vec(pts.clone());
-        let n_before = cloud.n_points();
-        let filtered = cloud
-            .remove_statistical_outliers(5, 1.0)
-            .expect("filter failed");
-        assert!(
-            filtered.n_points() < n_before,
-            "outlier removal should reduce count"
-        );
-    }
-
-    #[test]
-    fn test_normal_estimation_unit_length() {
-        let mut cloud = make_cube(4); // 64 points
-        cloud.estimate_normals(6).expect("normal estimation failed");
-        let nrm = cloud.normals.as_ref().expect("normals should be set");
-        let n = cloud.n_points();
-        for i in 0..n {
-            let nx = nrm[[i, 0]];
-            let ny = nrm[[i, 1]];
-            let nz = nrm[[i, 2]];
-            let len = (nx * nx + ny * ny + nz * nz).sqrt();
-            assert_abs_diff_eq!(len, 1.0, epsilon = 1e-6);
-        }
-    }
-
-    #[test]
-    fn test_kdtree_knn() {
-        let pts = vec![
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [2.0, 0.0, 0.0],
-            [3.0, 0.0, 0.0],
-        ];
-        let cloud = PointCloud::from_vec(pts);
-        let tree = PointKdTree::build(&cloud);
-        let result = tree.knn(&[0.5, 0.0, 0.0], 2);
-        assert_eq!(result.len(), 2);
-        // Nearest should be index 0 or 1 (both at dist² 0.25).
-        let indices: Vec<usize> = result.iter().map(|(i, _)| *i).collect();
-        assert!(indices.contains(&0) || indices.contains(&1));
-    }
-
-    #[test]
-    fn test_kdtree_radius_search() {
-        let pts = vec![[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [2.0, 0.0, 0.0]];
-        let cloud = PointCloud::from_vec(pts);
-        let tree = PointKdTree::build(&cloud);
-        let result = tree.radius_search(&[0.0, 0.0, 0.0], 1.0);
-        // Points at 0.0 and 0.5 should be within radius 1.0.
-        assert_eq!(result.len(), 2);
-    }
-
-    #[test]
-    fn test_icp_identical_clouds_converges() {
-        let cloud = make_cube(3); // 27 points
-        let result = icp(&cloud, &cloud, 1.0, 50, 1e-6).expect("ICP failed");
-        // On identical clouds the very first iteration should find near-zero error
-        // and converge. Fitness should be 1.0 (all inliers).
-        assert!(result.converged || result.inlier_rmse < 1e-6);
-        // The transformation should be close to identity.
-        let t = &result.transformation;
-        assert_abs_diff_eq!(t[[0, 0]], 1.0, epsilon = 1e-3);
-        assert_abs_diff_eq!(t[[1, 1]], 1.0, epsilon = 1e-3);
-        assert_abs_diff_eq!(t[[2, 2]], 1.0, epsilon = 1e-3);
-        assert_abs_diff_eq!(t[[0, 3]], 0.0, epsilon = 1e-3);
-    }
-
-    #[test]
-    fn test_ransac_registration_recovers_translation() {
-        // Source shifted by (1, 0, 0).
-        let source = make_cube(3);
-        let target_pts: Vec<[f64; 3]> = (0..source.n_points())
-            .map(|i| {
-                [
-                    source.points[[i, 0]] + 1.0,
-                    source.points[[i, 1]],
-                    source.points[[i, 2]],
-                ]
-            })
-            .collect();
-        let target = PointCloud::from_vec(target_pts);
-        let result = ransac_registration(&source, &target, 0.2, 100, 42).expect("RANSAC failed");
-        // Translation x component should be close to +1.0.
-        let tx = result.transformation[[0, 3]];
-        assert!((tx - 1.0).abs() < 0.5, "Expected tx ≈ 1.0, got {tx}");
-    }
-
-    #[test]
-    fn test_crop_box() {
-        let pts = vec![[0.5, 0.5, 0.5], [2.0, 0.5, 0.5], [-1.0, 0.5, 0.5]];
-        let cloud = PointCloud::from_vec(pts);
-        let cropped = cloud.crop_box(&[0.0, 0.0, 0.0], &[1.0, 1.0, 1.0]);
-        assert_eq!(cropped.n_points(), 1);
-    }
-
-    #[test]
-    fn test_transform_identity() {
-        let cloud = make_cube(2); // 8 points
-        let t = identity4();
-        let transformed = cloud.transform(&t).expect("transform failed");
-        for i in 0..cloud.n_points() {
-            for k in 0..3 {
-                assert_abs_diff_eq!(
-                    cloud.points[[i, k]],
-                    transformed.points[[i, k]],
-                    epsilon = 1e-10
-                );
-            }
-        }
-    }
-}
+mod tests;

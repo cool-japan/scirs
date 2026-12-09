@@ -450,9 +450,12 @@ pub fn mean_excess_plot(data: &[f64], thresholds: &[f64]) -> Vec<(f64, f64)> {
 /// `gev`           – fitted GEV distribution  
 /// `return_period` – T in "T-year return level"  
 /// `n_data`        – number of block maxima used for fitting  
-/// `ci_level`      – e.g. 0.95 for a 95 % confidence interval  
+/// `ci_level`      – e.g. 0.95 for a 95 % confidence interval; must lie in the open
+///                   interval `(0, 1)`  
 ///
-/// Returns `(lower, point_estimate, upper)`.
+/// Returns `(lower, point_estimate, upper)`. The return type cannot carry an error, so for a
+/// `ci_level` outside `(0, 1)` (including NaN, or a percentage such as `95.0`) both bounds are
+/// NaN while the point estimate is still returned; no level is substituted.
 pub fn return_level_ci(
     gev: &GevDistribution,
     return_period: f64,
@@ -482,8 +485,10 @@ pub fn return_level_ci(
     let var_approx = (dz_dmu.powi(2) + dz_ds.powi(2) + dz_dxi.powi(2)) / n;
     let se = var_approx.sqrt();
 
-    // z-quantile for ci_level
-    let z = normal_quantile((1.0 + ci_level) / 2.0);
+    // z-quantile for ci_level; an invalid level gives NaN bounds (documented above)
+    let Some(z) = crate::utils::normal_quantile::z_critical(ci_level) else {
+        return (f64::NAN, estimate, f64::NAN);
+    };
 
     (estimate - z * se, estimate, estimate + z * se)
 }
@@ -670,19 +675,6 @@ fn gamma_function(x: f64) -> f64 {
         let t = xm1 + g + 0.5;
         (2.0 * PI).sqrt() * t.powf(xm1 + 0.5) * (-t).exp() * sum
     }
-}
-
-/// Inverse CDF of the standard normal distribution (rational approximation).
-fn normal_quantile(p: f64) -> f64 {
-    // Beasley-Springer-Moro algorithm
-    let a = [2.515_517, 0.802_853, 0.010_328_f64];
-    let b = [1.432_788, 0.189_269, 0.001_308_f64];
-    let sign = if p < 0.5 { -1.0 } else { 1.0 };
-    let pp = if p < 0.5 { p } else { 1.0 - p };
-    let t = (-2.0 * pp.ln()).sqrt();
-    let num = a[0] + a[1] * t + a[2] * t * t;
-    let den = 1.0 + b[0] * t + b[1] * t * t + b[2] * t * t * t;
-    sign * (t - num / den)
 }
 
 /// Simple Nelder-Mead simplex maximiser.
@@ -978,5 +970,33 @@ mod tests {
         assert!((gamma_function(2.0) - 1.0).abs() < 1e-10);
         assert!((gamma_function(3.0) - 2.0).abs() < 1e-8);
         assert!((gamma_function(0.5) - PI.sqrt()).abs() < 1e-8);
+    }
+}
+
+#[cfg(test)]
+mod inverse_normal_tests {
+    use super::*;
+
+    // The half-width of the delta-method interval is z * se with the same se for every level,
+    // so the ratio of two half-widths is the ratio of two exact normal quantiles.
+    // python3 -I -c "from mpmath import mp, mpf, erfinv; mp.dps = 50;
+    //   q = lambda p: mp.sqrt(2) * erfinv(2 * mpf(p) - 1); print(mp.nstr(q(0.975) / q(0.95), 20))"
+    // (mpmath 1.3.0) -> 1.1915734947021387426
+    #[test]
+    fn return_level_ci_half_width_ratio_is_exact_quantile_ratio() {
+        let gev = GevDistribution {
+            mu: 0.0,
+            sigma: 1.0,
+            xi: 0.1,
+        };
+        let (lo95, est95, hi95) = return_level_ci(&gev, 50.0, 100, 0.95);
+        let (lo90, est90, hi90) = return_level_ci(&gev, 50.0, 100, 0.90);
+        assert_eq!(est95, est90);
+        let ratio = (hi95 - lo95) / (hi90 - lo90);
+        let want = 1.1915734947021387;
+        assert!(
+            ((ratio - want) / want).abs() < 1e-12,
+            "ratio {ratio}, want {want}"
+        );
     }
 }

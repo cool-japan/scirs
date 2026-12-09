@@ -411,3 +411,65 @@ class TestInterp2d:
         # Should always return 5.0
         assert abs(interp(0.5, 0.5) - 5.0) < 1e-10
         assert abs(interp(1.5, 1.5) - 5.0) < 1e-10
+
+
+class TestOptionStrings:
+    """An option string that names nothing is an error, never a silent default."""
+
+    def test_interp1d_unknown_method(self):
+        x = np.array([0.0, 1.0, 2.0, 3.0])
+        y = np.array([0.0, 1.0, 4.0, 9.0])
+        with pytest.raises(ValueError, match="unknown method"):
+            scirs2.Interp1d(x, y, method="qubic")
+
+    def test_interp1d_unknown_extrapolate(self):
+        x = np.array([0.0, 1.0, 2.0])
+        y = np.array([0.0, 1.0, 4.0])
+        # 'const' was documented but never implemented; it used to select 'error' silently.
+        with pytest.raises(ValueError, match="unknown extrapolate"):
+            scirs2.Interp1d(x, y, extrapolate="const")
+
+    def test_interp1d_nearest_extrapolation_values(self):
+        x = np.array([0.0, 1.0, 2.0])
+        y = np.array([0.0, 1.0, 4.0])
+        interp = scirs2.Interp1d(x, y, extrapolate="nearest")
+        np.testing.assert_allclose(interp(np.array([-1.0, 3.0])), [0.0, 4.0], rtol=0, atol=0)
+
+    def test_interp2d_unknown_kind(self):
+        x = np.array([0.0, 1.0, 2.0])
+        y = np.array([0.0, 1.0, 2.0])
+        z = np.ones((3, 3))
+        with pytest.raises(ValueError, match="unknown kind"):
+            scirs2.Interp2d(x, y, z, kind="bilinear")
+
+    def test_rbf_unknown_kernel(self):
+        points = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+        values = np.array([0.0, 1.0, 1.0, 2.0])
+        # A misspelt kernel used to give a Gaussian fit without a word.
+        with pytest.raises(ValueError, match="unknown kernel"):
+            scirs2.RBFInterpolator(points, values, kernel="gausian")
+
+
+class TestRBFInterpolator:
+    """The RBF binding solves its system directly and reports a singular one."""
+
+    POINTS = np.array(
+        [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.5, 0.5], [0.25, 0.75], [0.8, 0.3]]
+    )
+    VALUES = np.array([0.0, 1.0, 1.0, 2.0, 0.5, 0.2, 1.3])
+
+    @pytest.mark.parametrize(
+        "kernel",
+        ["gaussian", "multiquadric", "inverse_multiquadric", "thin_plate_spline", "linear", "cubic", "quintic"],
+    )
+    def test_reproduces_its_data(self, kernel):
+        interp = scirs2.RBFInterpolator(self.POINTS, self.VALUES, kernel=kernel, epsilon=1.0)
+        # Seven well-separated points: every kernel system here has a condition number far
+        # below 1e8, so the data are reproduced to much better than 1e-8.
+        np.testing.assert_allclose(interp(self.POINTS), self.VALUES, rtol=0, atol=1e-8)
+
+    def test_duplicate_points_are_an_error(self):
+        points = np.vstack([self.POINTS, self.POINTS[:1]])
+        values = np.append(self.VALUES, 0.0)
+        with pytest.raises(ValueError):
+            scirs2.RBFInterpolator(points, values, kernel="gaussian", epsilon=1.0)

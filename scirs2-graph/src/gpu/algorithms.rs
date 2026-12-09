@@ -440,6 +440,7 @@ fn wgpu_bfs(
         power_preference: PowerPreference::HighPerformance,
         compatible_surface: None,
         force_fallback_adapter: false,
+        apply_limit_buckets: false,
     }))
     .map_err(|_| "no wgpu adapter available".to_string())?;
 
@@ -745,6 +746,7 @@ fn wgpu_bellman_ford(
         power_preference: PowerPreference::HighPerformance,
         compatible_surface: None,
         force_fallback_adapter: false,
+        apply_limit_buckets: false,
     }))
     .map_err(|_| "no wgpu adapter available".to_string())?;
 
@@ -950,6 +952,7 @@ fn wgpu_delta_stepping(
         power_preference: PowerPreference::HighPerformance,
         compatible_surface: None,
         force_fallback_adapter: false,
+        apply_limit_buckets: false,
     }))
     .map_err(|_| "no wgpu adapter available".to_string())?;
 
@@ -1453,7 +1456,9 @@ fn read_u32_from_staging(
     rx.recv()
         .map_err(|_| "channel closed".to_string())?
         .map_err(|e| format!("map_async failed: {e:?}"))?;
-    let mapped = slice.get_mapped_range();
+    let mapped = slice
+        .get_mapped_range()
+        .map_err(|e| format!("get_mapped_range failed: {e:?}"))?;
     let val = u32::from_le_bytes([mapped[0], mapped[1], mapped[2], mapped[3]]);
     drop(mapped);
     staging.unmap();
@@ -1478,7 +1483,9 @@ fn read_u32_vec_from_staging(
     rx.recv()
         .map_err(|_| "channel closed".to_string())?
         .map_err(|e| format!("map_async failed: {e:?}"))?;
-    let mapped = slice.get_mapped_range();
+    let mapped = slice
+        .get_mapped_range()
+        .map_err(|e| format!("get_mapped_range failed: {e:?}"))?;
     let result = mapped
         .chunks_exact(4)
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -1506,7 +1513,9 @@ fn read_i32_vec_from_staging(
     rx.recv()
         .map_err(|_| "channel closed".to_string())?
         .map_err(|e| format!("map_async failed: {e:?}"))?;
-    let mapped = slice.get_mapped_range();
+    let mapped = slice
+        .get_mapped_range()
+        .map_err(|e| format!("get_mapped_range failed: {e:?}"))?;
     let result = mapped
         .chunks_exact(4)
         .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))

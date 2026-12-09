@@ -4,10 +4,12 @@
 //! for the CubicSpline struct, providing compatibility with the broader
 //! interpolation framework.
 
-use crate::error::InterpolateResult;
-use crate::traits::{InterpolationFloat, SplineInterpolator, Interpolator};
-use scirs2_core::ndarray::{ArrayView1, ArrayView2, Array1, Array2};
 use super::core::CubicSpline;
+use crate::error::InterpolateResult;
+use crate::numerical_stability_modules::extended_exponent::{reject_nan, require_tolerance};
+use crate::spline_calculus::{spline_antiderivative, PiecewisePolynomial};
+use crate::traits::{InterpolationFloat, Interpolator, SplineInterpolator};
+use scirs2_core::ndarray::ArrayView2;
 
 impl<F> SplineInterpolator<F> for CubicSpline<F>
 where
@@ -33,11 +35,7 @@ where
     /// - Query points have more than 1 column (cubic splines are 1D only)
     /// - Any query point is outside the interpolation domain
     /// - Derivative computation fails
-    fn derivative(
-        &self,
-        querypoints: &ArrayView2<F>,
-        order: usize,
-    ) -> InterpolateResult<Vec<F>> {
+    fn derivative(&self, querypoints: &ArrayView2<F>, order: usize) -> InterpolateResult<Vec<F>> {
         if querypoints.ncols() != 1 {
             return Err(crate::InterpolateError::invalid_input(
                 "CubicSpline only supports 1D interpolation",
@@ -92,9 +90,7 @@ where
     /// # Errors
     ///
     /// Returns an error if the antiderivative computation fails.
-    fn antiderivative(
-        &self,
-    ) -> InterpolateResult<Box<dyn SplineInterpolator<F>>> {
+    fn antiderivative(&self) -> InterpolateResult<Box<dyn SplineInterpolator<F>>> {
         let antideriv = self.antiderivative()?;
         Ok(Box::new(antideriv))
     }
@@ -121,7 +117,10 @@ where
 
         let mut all_roots = Vec::new();
 
+        require_tolerance(tolerance)?;
         for &(a, b) in bounds {
+            reject_nan(a, "bound of a search interval")?;
+            reject_nan(b, "bound of a search interval")?;
             if a >= b {
                 continue;
             }
@@ -138,12 +137,9 @@ where
             }
 
             // Find roots in this interval using bisection method
-            let interval_roots = find_roots_bisection(
-                search_a,
-                search_b,
-                tolerance,
-                |x| CubicSpline::evaluate(self, x),
-            )?;
+            let interval_roots = find_roots_bisection(search_a, search_b, tolerance, |x| {
+                CubicSpline::evaluate(self, x)
+            })?;
 
             all_roots.extend(interval_roots);
         }
@@ -165,7 +161,10 @@ where
 
         let mut all_extrema = Vec::new();
 
+        require_tolerance(tolerance)?;
         for &(a, b) in bounds {
+            reject_nan(a, "bound of a search interval")?;
+            reject_nan(b, "bound of a search interval")?;
             if a >= b {
                 continue;
             }
@@ -182,7 +181,12 @@ where
             }
 
             // Find extrema by locating roots of the first derivative
-            let step = (search_b - search_a) / F::from(100).expect("Failed to convert constant to float");
+            let hundred = F::from_f64(100.0).ok_or_else(|| {
+                crate::InterpolateError::ComputationError(
+                    "Failed to convert constant 100.0 to float type".to_string(),
+                )
+            })?;
+            let step = (search_b - search_a) / hundred;
             let mut x = search_a;
 
             while x < search_b {
@@ -191,10 +195,14 @@ where
                 // Get first and second derivatives to classify extrema
                 if let (Ok(d1_left), Ok(d1_right)) = (
                     CubicSpline::derivative(self, x),
-                    CubicSpline::derivative(self, x + dx)
+                    CubicSpline::derivative(self, x + dx),
                 ) {
-                    // Check for sign change in first derivative
-                    if d1_left * d1_right < F::zero() {
+                    // Check for sign change in first derivative (by the signs: a product of
+                    // two derivatives can under- or overflow)
+                    let opposite = |p: F, q: F| {
+                        (p > F::zero() && q < F::zero()) || (p < F::zero() && q > F::zero())
+                    };
+                    if opposite(d1_left, d1_right) {
                         // Found potential extremum, refine location
                         let mut left = x;
                         let mut right = x + dx;
@@ -203,7 +211,7 @@ where
                         for _ in 0..20 {
                             let mid = (left + right) / (F::one() + F::one());
                             if let Ok(d1_mid) = CubicSpline::derivative(self, mid) {
-                                if d1_left * d1_mid < F::zero() {
+                                if opposite(d1_left, d1_mid) {
                                     right = mid;
                                 } else {
                                     left = mid;
@@ -220,17 +228,18 @@ where
                         let extremum_x = (left + right) / (F::one() + F::one());
                         if let Ok(extremum_y) = CubicSpline::evaluate(self, extremum_x) {
                             // Classify extremum type using second derivative
-                            let extremum_type = if let Ok(d2) = CubicSpline::derivative_n(self, extremum_x, 2) {
-                                if d2 > F::zero() {
-                                    ExtremaType::Minimum
-                                } else if d2 < F::zero() {
-                                    ExtremaType::Maximum
+                            let extremum_type =
+                                if let Ok(d2) = CubicSpline::derivative_n(self, extremum_x, 2) {
+                                    if d2 > F::zero() {
+                                        ExtremaType::Minimum
+                                    } else if d2 < F::zero() {
+                                        ExtremaType::Maximum
+                                    } else {
+                                        ExtremaType::InflectionPoint
+                                    }
                                 } else {
                                     ExtremaType::InflectionPoint
-                                }
-                            } else {
-                                ExtremaType::InflectionPoint
-                            };
+                                };
 
                             all_extrema.push((extremum_x, extremum_y, extremum_type));
                         }
@@ -312,13 +321,15 @@ where
 impl<F: InterpolationFloat + ToString> CubicSpline<F> {
     /// Compute the antiderivative of the spline
     ///
-    /// Returns a new cubic spline that represents the indefinite integral
-    /// of the current spline. The antiderivative is computed analytically
-    /// by integrating the polynomial coefficients.
+    /// The antiderivative of a piecewise cubic is a piecewise *quartic*, so it is
+    /// returned as a [`PiecewisePolynomial`] of degree 4 (SciPy likewise returns a
+    /// `PPoly` from `CubicSpline.antiderivative()`).  The integration constant is
+    /// chosen so that the antiderivative is zero at `x[0]`, and it is continuous
+    /// across all knots; its derivative reproduces the spline exactly.
     ///
     /// # Returns
     ///
-    /// A new CubicSpline representing the antiderivative
+    /// A [`PiecewisePolynomial`] `F(x)` with `F(x[0]) = 0` and `F'(x) = S(x)`
     ///
     /// # Errors
     ///
@@ -331,100 +342,15 @@ impl<F: InterpolationFloat + ToString> CubicSpline<F> {
     /// use scirs2_interpolate::spline::CubicSpline;
     ///
     /// let x = array![0.0, 1.0, 2.0, 3.0];
-    /// let y = array![0.0, 1.0, 4.0, 9.0]; // y = x^2
+    /// let y = array![0.0, 1.0, 4.0, 9.0];
     /// let spline = CubicSpline::new(&x.view(), &y.view()).expect("Operation failed");
     ///
     /// let antideriv = spline.antiderivative().expect("Operation failed");
-    /// // antideriv should approximate x^3/3 + C
+    /// let total: f64 = antideriv.evaluate(3.0).expect("Operation failed");
+    /// let integral = spline.integrate(0.0, 3.0).expect("Operation failed");
+    /// assert!((total - integral).abs() < 1e-12);
     /// ```
-    pub fn antiderivative(&self) -> InterpolateResult<CubicSpline<F>> {
-        // For a cubic spline with coefficients [a, b, c, d] representing:
-        // y(x) = a + b*(x-xi) + c*(x-xi)^2 + d*(x-xi)^3
-        //
-        // The antiderivative has coefficients:
-        // Y(x) = C + a*(x-xi) + b*(x-xi)^2/2 + c*(x-xi)^3/3 + d*(x-xi)^4/4
-        //
-        // We need to determine the constants C for each segment to ensure continuity.
-
-        let n_segments = self.coeffs().nrows();
-        let mut antideriv_coeffs = Array2::zeros((n_segments, 4));
-
-        // Constants for coefficient transformation
-        let two = F::from_f64(2.0).ok_or_else(|| {
-            crate::InterpolateError::ComputationError(
-                "Failed to convert constant 2.0 to float type".to_string(),
-            )
-        })?;
-        let three = F::from_f64(3.0).ok_or_else(|| {
-            crate::InterpolateError::ComputationError(
-                "Failed to convert constant 3.0 to float type".to_string(),
-            )
-        })?;
-        let four = F::from_f64(4.0).ok_or_else(|| {
-            crate::InterpolateError::ComputationError(
-                "Failed to convert constant 4.0 to float type".to_string(),
-            )
-        })?;
-
-        // Transform coefficients for each segment
-        for i in 0..n_segments {
-            let a = self.coeffs()[[i, 0]];
-            let b = self.coeffs()[[i, 1]];
-            let c = self.coeffs()[[i, 2]];
-            let d = self.coeffs()[[i, 3]];
-
-            // New coefficients for antiderivative
-            antideriv_coeffs[[i, 0]] = F::zero(); // Will be set based on continuity
-            antideriv_coeffs[[i, 1]] = a;
-            antideriv_coeffs[[i, 2]] = b / two;
-            antideriv_coeffs[[i, 3]] = c / three;
-            // Note: d/4 term becomes the coefficient of (x-xi)^4, but we're working
-            // with cubic splines, so we need to handle this carefully.
-            // For now, we'll ignore the quartic term and note this limitation.
-        }
-
-        // Determine integration constants to ensure continuity
-        // Set the first segment's constant to zero (arbitrary choice)
-        antideriv_coeffs[[0, 0]] = F::zero();
-
-        // For subsequent segments, ensure continuity at segment boundaries
-        for i in 1..n_segments {
-            let x_boundary = self.x()[i];
-            let x_prev = self.x()[i - 1];
-
-            // Evaluate the previous segment at the boundary
-            let dx_prev = x_boundary - x_prev;
-            let prev_val = antideriv_coeffs[[i - 1, 0]]
-                + antideriv_coeffs[[i - 1, 1]] * dx_prev
-                + antideriv_coeffs[[i - 1, 2]] * dx_prev * dx_prev
-                + antideriv_coeffs[[i - 1, 3]] * dx_prev * dx_prev * dx_prev;
-
-            // Current segment at boundary (dx = 0)
-            antideriv_coeffs[[i, 0]] = prev_val;
-        }
-
-        // Create y values for the antiderivative spline by evaluating at data points
-        let mut antideriv_y = Array1::zeros(self.x().len());
-        for i in 0..self.x().len() {
-            let x_val = self.x()[i];
-
-            // Find which segment this point belongs to
-            let segment_idx = if i == self.x().len() - 1 {
-                n_segments - 1
-            } else {
-                i.min(n_segments - 1)
-            };
-
-            let x_base = self.x()[segment_idx];
-            let dx = x_val - x_base;
-
-            antideriv_y[i] = antideriv_coeffs[[segment_idx, 0]]
-                + antideriv_coeffs[[segment_idx, 1]] * dx
-                + antideriv_coeffs[[segment_idx, 2]] * dx * dx
-                + antideriv_coeffs[[segment_idx, 3]] * dx * dx * dx;
-        }
-
-        // Create the antiderivative spline using the constructor
-        CubicSpline::new(&self.x().view(), &antideriv_y.view())
+    pub fn antiderivative(&self) -> InterpolateResult<PiecewisePolynomial<F>> {
+        spline_antiderivative(self)
     }
 }

@@ -7,7 +7,8 @@ use scirs2_core::numeric::{Complex, Float, NumAssign, One};
 use std::iter::Sum;
 
 use crate::error::{LinalgError, LinalgResult};
-use crate::lapack::{cholesky as lapack_cholesky, lu_factor, qr_factor, svd as lapack_svd};
+use crate::lapack::{cholesky_with, lu_factor_with, qr_factor_with, svd_with};
+use crate::parallel::worker_pool::run_with_workers;
 use crate::validation::validate_decomposition;
 
 // OxiBLAS optimized decompositions (replaces ndarray-linalg)
@@ -35,7 +36,9 @@ type EigResult = LinalgResult<(Array1<Complex<f64>>, Array2<Complex<f64>>)>;
 /// # Arguments
 ///
 /// * `a` - Symmetric, positive-definite matrix
-/// * `workers` - Number of worker threads (None = use default)
+/// * `workers` - Number of worker threads. `None`, `Some(0)` and `Some(1)` run on the
+///   calling thread; `Some(n)` with `n > 1` runs the O(n^3) stages on a dedicated pool
+///   of `n` threads. The result is bit-identical for every value.
 ///
 /// # Returns
 ///
@@ -59,47 +62,28 @@ where
     // Parameter validation using helper function
     validate_decomposition(a, "Cholesky decomposition", true)?;
 
-    // Choose parallel implementation based on matrix size and worker count
-    let use_work_stealing = if let Some(num_workers) = workers {
-        // For larger matrices and multiple workers, consider work-stealing
-        num_workers > 1 && a.nrows() > 100
-    } else {
-        false
-    };
-
-    if use_work_stealing {
-        // Use work-stealing scheduler for large matrices
-        use crate::parallel::parallel_cholesky_work_stealing;
-        parallel_cholesky_work_stealing(a, workers.expect("Operation failed"))
-    } else {
-        // Configure OpenMP thread count if workers specified
-        // Note: This affects BLAS/LAPACK operations that use OpenMP
-        if let Some(num_workers) = workers {
-            std::env::set_var("OMP_NUM_THREADS", num_workers.to_string());
-        }
-
-        // Use the LAPACK implementation with enhanced error handling
-        match lapack_cholesky(a) {
-            Ok(result) => Ok(result),
-            Err(e) => {
-                // Enhanced error handling for common Cholesky failures
-                match e {
-                    LinalgError::NonPositiveDefiniteError(_) => {
-                        Err(LinalgError::non_positive_definite_with_suggestions(
-                            "Cholesky decomposition",
-                            a.dim(),
-                            None,
-                        ))
-                    }
-                    LinalgError::SingularMatrixError(_) => {
-                        Err(LinalgError::singularmatrix_with_suggestions(
-                            "Cholesky decomposition",
-                            a.dim(),
-                            None,
-                        ))
-                    }
-                    _ => Err(e),
+    // With `workers > 1` the entries of every column are computed on a
+    // dedicated pool; the factor is bit-identical to the sequential one.
+    match run_with_workers(workers, |parallel| cholesky_with(a, parallel)) {
+        Ok(result) => Ok(result),
+        Err(e) => {
+            // Enhanced error handling for common Cholesky failures
+            match e {
+                LinalgError::NonPositiveDefiniteError(_) => {
+                    Err(LinalgError::non_positive_definite_with_suggestions(
+                        "Cholesky decomposition",
+                        a.dim(),
+                        None,
+                    ))
                 }
+                LinalgError::SingularMatrixError(_) => {
+                    Err(LinalgError::singularmatrix_with_suggestions(
+                        "Cholesky decomposition",
+                        a.dim(),
+                        None,
+                    ))
+                }
+                _ => Err(e),
             }
         }
     }
@@ -113,7 +97,9 @@ where
 /// # Arguments
 ///
 /// * `a` - Input matrix
-/// * `workers` - Number of worker threads (None = use default)
+/// * `workers` - Number of worker threads. `None`, `Some(0)` and `Some(1)` run on the
+///   calling thread; `Some(n)` with `n > 1` runs the O(n^3) stages on a dedicated pool
+///   of `n` threads. The result is bit-identical for every value.
 ///
 /// # Returns
 ///
@@ -154,38 +140,9 @@ where
         }
     }
 
-    // Choose parallel implementation based on matrix size and worker count
-    let use_work_stealing = if let Some(num_workers) = workers {
-        // For larger matrices and multiple workers, consider work-stealing
-        num_workers > 1 && a.nrows() > 100
-    } else {
-        false
-    };
-
-    if use_work_stealing {
-        if let Some(num_workers) = workers {
-            // Use work-stealing scheduler for large matrices
-            use crate::parallel::parallel_lu_work_stealing;
-            let (l, u, piv) = parallel_lu_work_stealing(a, num_workers)?;
-
-            // Convert Array1<usize> permutation to Array2<F> permutation matrix
-            let n = a.nrows();
-            let mut p = Array2::<F>::zeros((n, n));
-            for (i, &piv_index) in piv.iter().enumerate() {
-                p[[i, piv_index]] = F::one();
-            }
-
-            return Ok((p, l, u));
-        }
-    }
-
-    // Configure OpenMP thread count if workers specified
-    if let Some(num_workers) = workers {
-        std::env::set_var("OMP_NUM_THREADS", num_workers.to_string());
-    }
-
-    // Use the LAPACK implementation with enhanced error handling
-    let lu_result = match lu_factor(a) {
+    // With `workers > 1` the rows of every elimination step are updated on a
+    // dedicated pool; the factors are bit-identical to the sequential ones.
+    let lu_result = match run_with_workers(workers, |parallel| lu_factor_with(a, parallel)) {
         Ok(result) => result,
         Err(e) => {
             // Enhanced error handling for common LU failures
@@ -240,7 +197,9 @@ where
 /// # Arguments
 ///
 /// * `a` - Input matrix
-/// * `workers` - Number of worker threads (None = use default)
+/// * `workers` - Number of worker threads. `None`, `Some(0)` and `Some(1)` run on the
+///   calling thread; `Some(n)` with `n > 1` runs the O(n^3) stages on a dedicated pool
+///   of `n` threads. The result is bit-identical for every value.
 ///
 /// # Returns
 ///
@@ -277,27 +236,9 @@ where
         }
     }
 
-    // Choose parallel implementation based on matrix size and worker count
-    let use_work_stealing = if let Some(num_workers) = workers {
-        // For larger matrices and multiple workers, consider work-stealing
-        num_workers > 1 && a.nrows() > 100
-    } else {
-        false
-    };
-
-    if use_work_stealing {
-        // Use work-stealing scheduler for large matrices
-        use crate::parallel::parallel_qr_work_stealing;
-        return parallel_qr_work_stealing(a, workers.expect("Operation failed"));
-    }
-
-    // Configure OpenMP thread count if workers specified
-    if let Some(num_workers) = workers {
-        std::env::set_var("OMP_NUM_THREADS", num_workers.to_string());
-    }
-
-    // Use the LAPACK implementation with enhanced error handling
-    match qr_factor(a) {
+    // With `workers > 1` every Householder reflector is applied on a dedicated
+    // pool; the factors are bit-identical to the sequential ones.
+    match run_with_workers(workers, |parallel| qr_factor_with(a, parallel)) {
         Ok(qr_result) => Ok((qr_result.q, qr_result.r)),
         Err(e) => {
             // Enhanced error handling for common QR failures
@@ -314,13 +255,20 @@ where
 /// Compute the singular value decomposition of a matrix.
 ///
 /// Factors the matrix a as U * S * V.T, where U and V are orthogonal and S is a diagonal
-/// matrix of singular values.
+/// matrix of singular values (non-negative, in descending order).
+///
+/// Uses Householder bidiagonalisation and the implicit-shift Golub-Kahan QR iteration
+/// (backward stable; `AᵀA` is never formed). The matrix is scaled by an exact power of
+/// two first, so entries anywhere from subnormal to near overflow are handled. NaN or
+/// infinite input is an error.
 ///
 /// # Arguments
 ///
 /// * `a` - Input matrix
 /// * `full_matrices` - Whether to return full U and V matrices
-/// * `workers` - Number of worker threads (None = use default)
+/// * `workers` - Number of worker threads. `None`, `Some(0)` and `Some(1)` run on the
+///   calling thread; `Some(n)` with `n > 1` runs the O(n^3) stages on a dedicated pool
+///   of `n` threads. The result is bit-identical for every value.
 ///
 /// # Returns
 ///
@@ -362,27 +310,12 @@ where
         }
     }
 
-    // Choose parallel implementation based on matrix size and worker count
-    let use_work_stealing = if let Some(num_workers) = workers {
-        // For larger _matrices and multiple workers, consider work-stealing
-        num_workers > 1 && a.nrows() > 100
-    } else {
-        false
-    };
-
-    if use_work_stealing {
-        // Use work-stealing scheduler for large _matrices
-        use crate::parallel::parallel_svd_work_stealing;
-        return parallel_svd_work_stealing(a, workers.expect("Operation failed"));
-    }
-
-    // Configure OpenMP thread count if workers specified
-    if let Some(num_workers) = workers {
-        std::env::set_var("OMP_NUM_THREADS", num_workers.to_string());
-    }
-
-    // Use the LAPACK implementation with enhanced error handling
-    match lapack_svd(a, full_matrices) {
+    // Householder bidiagonalisation followed by implicit-shift Golub-Kahan
+    // QR on the bidiagonal (`crate::svd_kernel`). With `workers > 1` the
+    // O(n^3) stages (applying the reflectors, accumulating U and V, applying
+    // each QR sweep's rotations) run on a dedicated pool; the result is
+    // bit-identical to the sequential one.
+    match run_with_workers(workers, |parallel| svd_with(a, full_matrices, parallel)) {
         Ok(svd_result) => Ok((svd_result.u, svd_result.s, svd_result.vt)),
         Err(e) => {
             // Enhanced error handling for common SVD failures

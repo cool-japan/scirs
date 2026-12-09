@@ -2,9 +2,27 @@
 //!
 //! This module provides enhanced SIMD operations that complement the existing
 //! optimized_search.rs functionality with more specialized optimizations.
+//!
+//! # Exactness
+//!
+//! All selection functions (`simd_single_knn`, `streaming_knn`, `simd_range_search`,
+//! `parallel_batch_knn`, `adaptive_simd_strategy`) return the *squared* Euclidean distance
+//! `sum_i (p_i - q_i)^2`, summed sequentially in coordinate order, bit for bit, and rank by
+//! `(squared distance, index)`: among equal distances the smallest index wins.  The SIMD kernels
+//! accumulate in vector lanes and are therefore only accurate up to rounding (relative error at
+//! most `2 (dim + 2) eps`); the selection functions use them as a *filter* with a safety margin
+//! of twice that bound and decide every candidate that survives the filter with the sequential
+//! formula, so the answer never depends on the lane order.  A non-finite (NaN or infinite)
+//! coordinate in the data or in the query, a dimension mismatch and a NaN radius are reported as
+//! an [`InterpolateError`]; the functions never panic on data.
+//! The radius is a *squared* radius and the boundary is included
+//! (`distance_sq <= radius_squared`).
 
 use scirs2_core::ndarray::{Array2, ArrayView1, ArrayView2, Axis};
 use scirs2_core::numeric::{Float, Zero};
+
+#[cfg(feature = "simd")]
+use crate::spatial::search_common::{check_query, sort_neighbours, KnnCollector};
 
 #[cfg(all(feature = "simd", test))]
 use scirs2_core::ndarray::Array1;
@@ -15,8 +33,7 @@ use scirs2_core::numeric::FromPrimitive;
 #[cfg(feature = "simd")]
 use std::fmt::Debug;
 
-#[cfg(feature = "simd")]
-use crate::error::InterpolateResult;
+use crate::error::{InterpolateError, InterpolateResult};
 
 #[cfg(feature = "simd")]
 use scirs2_core::simd_ops::SimdUnifiedOps;
@@ -28,12 +45,18 @@ use scirs2_core::parallel_ops::*;
 pub struct AdvancedSimdOps;
 
 impl AdvancedSimdOps {
-    /// Vectorized distance computation with multiple query points to multiple data points
+    /// Vectorized (squared) distance computation with multiple query points to multiple data
+    /// points.
+    ///
+    /// # Errors
+    ///
+    /// `DimensionMismatch` when `queries` and `points` have different column counts.  The
+    /// distances are not validated: non-finite coordinates give NaN / infinite entries.
     #[cfg(feature = "simd")]
     pub fn vectorized_distance_matrix<F>(
         queries: &ArrayView2<F>,
         points: &ArrayView2<F>,
-    ) -> Array2<F>
+    ) -> InterpolateResult<Array2<F>>
     where
         F: Float + FromPrimitive + SimdUnifiedOps + Zero + Send + Sync + Debug,
     {
@@ -41,7 +64,13 @@ impl AdvancedSimdOps {
         let n_points = points.nrows();
         let dim = queries.ncols();
 
-        assert_eq!(points.ncols(), dim, "Query and point dimensions must match");
+        if points.ncols() != dim {
+            return Err(InterpolateError::DimensionMismatch(format!(
+                "Query dimension {} doesn't match point dimension {}",
+                dim,
+                points.ncols()
+            )));
+        }
 
         let mut distance_matrix = Array2::zeros((n_queries, n_points));
 
@@ -73,7 +102,7 @@ impl AdvancedSimdOps {
             }
         }
 
-        distance_matrix
+        Ok(distance_matrix)
     }
 
     /// Non-SIMD fallback for vectorized distance computation
@@ -81,7 +110,7 @@ impl AdvancedSimdOps {
     pub fn vectorized_distance_matrix<F>(
         queries: &ArrayView2<F>,
         points: &ArrayView2<F>,
-    ) -> Array2<F>
+    ) -> InterpolateResult<Array2<F>>
     where
         F: Float + Zero + Send + Sync + std::fmt::Debug,
     {
@@ -89,7 +118,13 @@ impl AdvancedSimdOps {
         let n_points = points.nrows();
         let dim = queries.ncols();
 
-        assert_eq!(points.ncols(), dim, "Query and point dimensions must match");
+        if points.ncols() != dim {
+            return Err(InterpolateError::DimensionMismatch(format!(
+                "Query dimension {} doesn't match point dimension {}",
+                dim,
+                points.ncols()
+            )));
+        }
 
         let mut distance_matrix = Array2::zeros((n_queries, n_points));
 
@@ -108,16 +143,25 @@ impl AdvancedSimdOps {
             }
         }
 
-        distance_matrix
+        Ok(distance_matrix)
     }
 
-    /// Parallel SIMD-optimized k-nearest neighbor search for batch queries
+    /// Parallel SIMD-optimized k-nearest neighbor search for batch queries.
+    ///
+    /// Row `i` of the result is [`simd_single_knn`](Self::simd_single_knn) of `queries.row(i)`.
+    /// With at least four queries they run on the global thread pool (the answer does not
+    /// depend on that).
+    ///
+    /// # Errors
+    ///
+    /// `DimensionMismatch` when `queries` and `points` have different column counts;
+    /// `InvalidValue` for a non-finite (NaN or infinite) coordinate in `points` or `queries`.
     #[cfg(all(feature = "simd", feature = "parallel"))]
     pub fn parallel_batch_knn<F>(
         points: &ArrayView2<F>,
         queries: &ArrayView2<F>,
         k: usize,
-    ) -> Vec<Vec<(usize, F)>>
+    ) -> InterpolateResult<Vec<Vec<(usize, F)>>>
     where
         F: Float
             + FromPrimitive
@@ -130,32 +174,146 @@ impl AdvancedSimdOps {
             + ordered_float::FloatCore,
     {
         let n_queries = queries.nrows();
+        Self::check_batch(points, queries)?;
 
         // Use parallel processing for large query sets
         if n_queries >= 4 {
-            (0..n_queries)
+            Ok((0..n_queries)
                 .into_par_iter()
                 .map(|query_idx| {
                     let query = queries.row(query_idx);
-                    Self::simd_single_knn(points, &query, k)
+                    Self::scan_knn_validated(points, &query, k, 64)
                 })
-                .collect()
+                .collect())
         } else {
             // Sequential processing for small query sets
-            queries
+            Ok(queries
                 .axis_iter(Axis(0))
-                .map(|query| Self::simd_single_knn(points, &query, k))
-                .collect()
+                .map(|query| Self::scan_knn_validated(points, &query, k, 64))
+                .collect())
         }
     }
 
-    /// SIMD-optimized single query k-nearest neighbor search
+    /// Validates a batch: matching dimensions, finite data, finite queries.
+    #[cfg(feature = "simd")]
+    fn check_batch<F: Float>(
+        points: &ArrayView2<F>,
+        queries: &ArrayView2<F>,
+    ) -> InterpolateResult<()> {
+        if queries.nrows() > 0 && queries.ncols() != points.ncols() {
+            return Err(InterpolateError::DimensionMismatch(format!(
+                "Query dimension {} doesn't match point dimension {}",
+                queries.ncols(),
+                points.ncols()
+            )));
+        }
+        Self::check_points(points)?;
+        for (i, row) in queries.axis_iter(Axis(0)).enumerate() {
+            if let Some(pos) = row.iter().position(|v| !v.is_finite()) {
+                return Err(InterpolateError::InvalidValue(format!(
+                    "Query {i}: coordinate {pos} is not finite (NaN or infinity)"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every coordinate of `points` must be finite.
+    #[cfg(feature = "simd")]
+    fn check_points<F: Float>(points: &ArrayView2<F>) -> InterpolateResult<()> {
+        for (i, row) in points.axis_iter(Axis(0)).enumerate() {
+            if let Some(pos) = row.iter().position(|v| !v.is_finite()) {
+                return Err(InterpolateError::InvalidValue(format!(
+                    "Data point {i}: coordinate {pos} is not finite (NaN or infinity)"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validating front end of [`scan_knn_validated`](Self::scan_knn_validated).
+    #[cfg(feature = "simd")]
+    fn scan_knn<F>(
+        points: &ArrayView2<F>,
+        query: &ArrayView1<F>,
+        k: usize,
+        chunk_size: usize,
+    ) -> InterpolateResult<Vec<(usize, F)>>
+    where
+        F: Float + FromPrimitive + SimdUnifiedOps + Zero + Debug,
+    {
+        check_query(&query.to_vec(), points.ncols(), "points")?;
+        Self::check_points(points)?;
+        Ok(Self::scan_knn_validated(points, query, k, chunk_size))
+    }
+
+    /// Squared distances of the `k` nearest points of a scan over `points`.
+    ///
+    /// The SIMD kernel filters (with a safety margin), the sequential sum decides.  The caller
+    /// has validated the dimensions and the finiteness of `points` and `query`; finite inputs
+    /// cannot produce a NaN distance (overflow gives `+inf`, which is ranked like any other
+    /// value).
+    #[cfg(feature = "simd")]
+    fn scan_knn_validated<F>(
+        points: &ArrayView2<F>,
+        query: &ArrayView1<F>,
+        k: usize,
+        chunk_size: usize,
+    ) -> Vec<(usize, F)>
+    where
+        F: Float + FromPrimitive + SimdUnifiedOps + Zero + Debug,
+    {
+        let n_points = points.nrows();
+        let dim = points.ncols();
+        let k = k.min(n_points);
+        if k == 0 {
+            return Vec::new();
+        }
+        let margin = Self::filter_margin::<F>(dim);
+        let mut collector = KnnCollector::new(k);
+        let chunk = chunk_size.max(1);
+        for chunk_start in (0..n_points).step_by(chunk) {
+            let chunk_end = (chunk_start + chunk).min(n_points);
+            for point_idx in chunk_start..chunk_end {
+                let point = points.row(point_idx);
+                if dim >= 4 {
+                    if let Some(worst) = collector.worst() {
+                        let approx = F::simd_distance_squared_euclidean(query, &point);
+                        if approx > worst * margin {
+                            continue;
+                        }
+                    }
+                }
+                let distance = Self::scalar_distance(query, &point);
+                collector.offer(distance, point_idx);
+            }
+        }
+        collector.into_sorted()
+    }
+
+    /// `1 + 4 (dim + 2) eps`: a candidate whose SIMD distance exceeds `worst * margin` cannot have
+    /// a sequential distance `<= worst`.
+    #[cfg(feature = "simd")]
+    fn filter_margin<F: Float + FromPrimitive>(dim: usize) -> F {
+        let factor = F::from_f64(4.0 * (dim as f64 + 2.0)).unwrap_or_else(F::one);
+        F::one() + factor * F::epsilon()
+    }
+
+    /// SIMD-optimized single query k-nearest neighbor search.
+    ///
+    /// Returns `(index, squared distance)` of the `min(k, n)` nearest points, ordered by
+    /// `(squared distance, index)`; `k = 0` or no points give an empty vector.
+    ///
+    /// # Errors
+    ///
+    /// `DimensionMismatch` when `query` and the points differ in dimension; `InvalidValue` for a
+    /// non-finite (NaN or infinite) coordinate in `points` or `query`.
     #[cfg(feature = "simd")]
     pub fn simd_single_knn<F>(
         points: &ArrayView2<F>,
         query: &ArrayView1<F>,
         k: usize,
-    ) -> Vec<(usize, F)>
+    ) -> InterpolateResult<Vec<(usize, F)>>
     where
         F: Float
             + FromPrimitive
@@ -165,85 +323,11 @@ impl AdvancedSimdOps {
             + PartialOrd
             + ordered_float::FloatCore,
     {
-        let n_points = points.nrows();
-        let dim = points.ncols();
-
-        assert_eq!(
-            query.len(),
-            dim,
-            "Query dimension must match point dimension"
-        );
-
-        if k >= n_points {
-            // Return all points if k is larger than available points
-            let mut all_distances: Vec<(usize, F)> = (0..n_points)
-                .map(|idx| {
-                    let point = points.row(idx);
-                    let distance = if dim >= 4 {
-                        let diff = F::simd_sub(query, &point);
-                        let squared = F::simd_mul(&diff.view(), &diff.view());
-                        F::simd_sum(&squared.view())
-                    } else {
-                        Self::scalar_distance(query, &point)
-                    };
-                    (idx, distance)
-                })
-                .collect();
-
-            all_distances
-                .sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-            return all_distances;
-        }
-
-        // Use a max-heap to maintain k nearest neighbors
-        use std::cmp::Reverse;
-        use std::collections::BinaryHeap;
-
-        let mut heap: BinaryHeap<Reverse<(ordered_float::OrderedFloat<F>, usize)>> =
-            BinaryHeap::with_capacity(k + 1);
-
-        // Process points in chunks for better cache locality
-        const CHUNK_SIZE: usize = 64;
-
-        for chunk_start in (0..n_points).step_by(CHUNK_SIZE) {
-            let chunk_end = (chunk_start + CHUNK_SIZE).min(n_points);
-
-            for point_idx in chunk_start..chunk_end {
-                let point = points.row(point_idx);
-
-                let distance = if dim >= 4 {
-                    // Use SIMD for higher dimensions
-                    let diff = F::simd_sub(query, &point);
-                    let squared = F::simd_mul(&diff.view(), &diff.view());
-                    F::simd_sum(&squared.view())
-                } else {
-                    // Scalar computation for low dimensions
-                    Self::scalar_distance(query, &point)
-                };
-
-                if heap.len() < k {
-                    heap.push(Reverse((ordered_float::OrderedFloat(distance), point_idx)));
-                } else if let Some(Reverse((max_dist_, _))) = heap.peek() {
-                    if ordered_float::OrderedFloat(distance) < *max_dist_ {
-                        heap.pop();
-                        heap.push(Reverse((ordered_float::OrderedFloat(distance), point_idx)));
-                    }
-                }
-            }
-        }
-
-        // Convert heap to sorted vector
-        let mut result: Vec<(usize, F)> = heap
-            .into_iter()
-            .map(|Reverse((dist, idx))| (idx, dist.into_inner()))
-            .collect();
-
-        result.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-        result
+        Self::scan_knn(points, query, k, 64)
     }
 
-    /// Scalar distance computation fallback
-    #[allow(dead_code)]
+    /// Scalar distance computation (sequential sum in coordinate order)
+    #[cfg(feature = "simd")]
     fn scalar_distance<F>(a: &ArrayView1<F>, b: &ArrayView1<F>) -> F
     where
         F: Float + Zero,
@@ -257,13 +341,22 @@ impl AdvancedSimdOps {
             .fold(F::zero(), |acc, x| acc + x)
     }
 
-    /// SIMD-optimized range search (all points within radius)
+    /// SIMD-optimized range search (all points within a radius).
+    ///
+    /// Returns `(index, squared distance)` of every point with
+    /// `squared distance <= radius_squared` (boundary included), ordered by
+    /// `(squared distance, index)`.  A negative `radius_squared` selects nothing.
+    ///
+    /// # Errors
+    ///
+    /// `DimensionMismatch` on a dimension mismatch; `InvalidValue` for a non-finite coordinate
+    /// in `points` or `query` and for a NaN `radius_squared`.
     #[cfg(feature = "simd")]
     pub fn simd_range_search<F>(
         points: &ArrayView2<F>,
         query: &ArrayView1<F>,
         radius_squared: F,
-    ) -> Vec<(usize, F)>
+    ) -> InterpolateResult<Vec<(usize, F)>>
     where
         F: Float
             + FromPrimitive
@@ -276,44 +369,42 @@ impl AdvancedSimdOps {
         let n_points = points.nrows();
         let dim = points.ncols();
 
-        assert_eq!(
-            query.len(),
-            dim,
-            "Query dimension must match point dimension"
-        );
+        check_query(&query.to_vec(), dim, "points")?;
+        if Float::is_nan(radius_squared) {
+            return Err(InterpolateError::InvalidValue(
+                "radius_squared must not be NaN".to_string(),
+            ));
+        }
+        Self::check_points(points)?;
 
+        let margin = Self::filter_margin::<F>(dim);
         let mut results = Vec::new();
-
-        if dim >= 4 {
-            // SIMD processing
-            for point_idx in 0..n_points {
-                let point = points.row(point_idx);
-                let diff = F::simd_sub(query, &point);
-                let _squared = F::simd_mul(&diff.view(), &diff.view());
-                let distance_sq = F::simd_sum(&_squared.view());
-
-                if distance_sq <= radius_squared {
-                    results.push((point_idx, distance_sq));
+        for point_idx in 0..n_points {
+            let point = points.row(point_idx);
+            if dim >= 4 {
+                let approx = F::simd_distance_squared_euclidean(query, &point);
+                if approx > radius_squared * margin {
+                    continue;
                 }
             }
-        } else {
-            // Scalar processing
-            for point_idx in 0..n_points {
-                let point = points.row(point_idx);
-                let distance_sq = Self::scalar_distance(query, &point);
-
-                if distance_sq <= radius_squared {
-                    results.push((point_idx, distance_sq));
-                }
+            let distance_sq = Self::scalar_distance(query, &point);
+            if distance_sq <= radius_squared {
+                results.push((point_idx, distance_sq));
             }
         }
 
-        // Sort by distance
-        results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-        results
+        sort_neighbours(&mut results);
+        Ok(results)
     }
 
-    /// Adaptive SIMD strategy selection based on problem characteristics
+    /// Adaptive SIMD strategy selection based on problem characteristics.
+    ///
+    /// The strategy only changes how the work is scheduled; every row is the exact answer of
+    /// [`simd_single_knn`](Self::simd_single_knn).
+    ///
+    /// # Errors
+    ///
+    /// As [`parallel_batch_knn`](Self::parallel_batch_knn).
     #[cfg(feature = "simd")]
     pub fn adaptive_simd_strategy<F>(
         points: &ArrayView2<F>,
@@ -335,26 +426,28 @@ impl AdvancedSimdOps {
         let n_queries = queries.nrows();
         let dim = points.ncols();
 
+        Self::check_batch(points, queries)?;
+
         // Choose strategy based on problem characteristics
         if n_queries >= 8 && n_points >= 100 && dim >= 4 {
             // Large problem: use parallel SIMD
             #[cfg(feature = "parallel")]
             {
-                Ok(Self::parallel_batch_knn(points, queries, k))
+                Self::parallel_batch_knn(points, queries, k)
             }
             #[cfg(not(feature = "parallel"))]
             {
                 // Fallback to sequential SIMD
                 Ok(queries
                     .axis_iter(Axis(0))
-                    .map(|query| Self::simd_single_knn(points, &query, k))
+                    .map(|query| Self::scan_knn_validated(points, &query, k, 64))
                     .collect())
             }
         } else if dim >= 4 {
             // Medium problem: use sequential SIMD
             Ok(queries
                 .axis_iter(Axis(0))
-                .map(|query| Self::simd_single_knn(points, &query, k))
+                .map(|query| Self::scan_knn_validated(points, &query, k, 64))
                 .collect())
         } else {
             // Small problem or low dimension: use scalar computation
@@ -365,46 +458,43 @@ impl AdvancedSimdOps {
         }
     }
 
-    /// Scalar k-nearest neighbor search for comparison and fallback
-    #[allow(dead_code)]
+    /// Scalar k-nearest neighbor search (squared distances, ordered by `(distance, index)`);
+    /// the caller has validated the inputs.
+    #[cfg(feature = "simd")]
     fn scalar_knn<F>(points: &ArrayView2<F>, query: &ArrayView1<F>, k: usize) -> Vec<(usize, F)>
     where
         F: Float + Zero + PartialOrd,
     {
         let n_points = points.nrows();
         let k = k.min(n_points);
-
-        let mut distances: Vec<(usize, F)> = (0..n_points)
-            .map(|idx| {
-                let point = points.row(idx);
-                let distance = Self::scalar_distance(query, &point);
-                (idx, distance)
-            })
-            .collect();
-
-        // Use partial sort for efficiency when k << n
-        if k < n_points / 4 {
-            distances.select_nth_unstable_by(k, |a, b| {
-                a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
-            });
-            distances.truncate(k);
-            distances.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-        } else {
-            distances.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-            distances.truncate(k);
+        if k == 0 {
+            return Vec::new();
         }
-
-        distances
+        let mut collector = KnnCollector::new(k);
+        for idx in 0..n_points {
+            let point = points.row(idx);
+            collector.offer(Self::scalar_distance(query, &point), idx);
+        }
+        collector.into_sorted()
     }
 
-    /// Memory-efficient streaming k-NN search for very large datasets
+    /// Memory-efficient streaming k-NN search for very large datasets.
+    ///
+    /// Processes `points` in chunks of `chunk_size` rows (`0` is treated as `1`); the chunking
+    /// only changes the access pattern, the result is that of
+    /// [`simd_single_knn`](Self::simd_single_knn): `(index, squared distance)` ordered by
+    /// `(squared distance, index)`.
+    ///
+    /// # Errors
+    ///
+    /// As [`simd_single_knn`](Self::simd_single_knn).
     #[cfg(feature = "simd")]
     pub fn streaming_knn<F>(
         points: &ArrayView2<F>,
         query: &ArrayView1<F>,
         k: usize,
         chunk_size: usize,
-    ) -> Vec<(usize, F)>
+    ) -> InterpolateResult<Vec<(usize, F)>>
     where
         F: Float
             + FromPrimitive
@@ -414,85 +504,17 @@ impl AdvancedSimdOps {
             + PartialOrd
             + ordered_float::FloatCore,
     {
-        let n_points = points.nrows();
-        let dim = points.ncols();
-
-        // Use a min-heap to track k best candidates
-        use std::collections::BinaryHeap;
-        let mut heap: BinaryHeap<(ordered_float::OrderedFloat<F>, usize)> =
-            BinaryHeap::with_capacity(k + 1);
-
-        // Process points in chunks to maintain memory efficiency
-        for chunk_start in (0..n_points).step_by(chunk_size) {
-            let chunk_end = (chunk_start + chunk_size).min(n_points);
-
-            for point_idx in chunk_start..chunk_end {
-                let point = points.row(point_idx);
-
-                let distance = if dim >= 4 {
-                    let diff = F::simd_sub(query, &point);
-                    let squared = F::simd_mul(&diff.view(), &diff.view());
-                    F::simd_sum(&squared.view())
-                } else {
-                    Self::scalar_distance(query, &point)
-                };
-
-                if heap.len() < k {
-                    heap.push((ordered_float::OrderedFloat(distance), point_idx));
-                } else if let Some((max_dist_, _)) = heap.peek() {
-                    if ordered_float::OrderedFloat(distance) < *max_dist_ {
-                        heap.pop();
-                        heap.push((ordered_float::OrderedFloat(distance), point_idx));
-                    }
-                }
-            }
-        }
-
-        // Convert to sorted result
-        let mut result: Vec<(usize, F)> = heap
-            .into_iter()
-            .map(|(dist, idx)| (idx, dist.into_inner()))
-            .collect();
-
-        result.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-        result
+        Self::scan_knn(points, query, k, chunk_size)
     }
 }
 
-/// Performance benchmark utilities for SIMD optimization evaluation
+/// Former home of a wall-clock SIMD-versus-scalar benchmark helper.
+///
+/// The helper read a clock (`std::time::Instant::now()`, which aborts the program on
+/// `wasm32-unknown-unknown`) and was compiled in test builds only; it was removed so that no
+/// clock is left in the spatial search code.  Time the calls of [`AdvancedSimdOps`] in the
+/// caller (for example with `criterion`, see `benches/`).
 pub struct SimdBenchmark;
-
-impl SimdBenchmark {
-    /// Compare SIMD vs scalar performance for different problem sizes
-    #[cfg(all(feature = "simd", test))]
-    pub fn benchmark_distance_computation<F>(
-        points: &ArrayView2<F>,
-        queries: &ArrayView2<F>,
-    ) -> (std::time::Duration, std::time::Duration)
-    where
-        F: Float + FromPrimitive + SimdUnifiedOps + Zero + Send + Sync + Debug + PartialOrd,
-    {
-        use std::time::Instant;
-
-        // SIMD timing
-        let start = Instant::now();
-        let _simd_results = AdvancedSimdOps::vectorized_distance_matrix(queries, points);
-        let simd_time = start.elapsed();
-
-        // Scalar timing
-        let start = Instant::now();
-        let mut scalar_results = Array2::zeros((queries.nrows(), points.nrows()));
-        for (q_idx, query) in queries.axis_iter(Axis(0)).enumerate() {
-            for (p_idx, point) in points.axis_iter(Axis(0)).enumerate() {
-                let distance = AdvancedSimdOps::scalar_distance(&query, &point);
-                scalar_results[[q_idx, p_idx]] = distance;
-            }
-        }
-        let scalar_time = start.elapsed();
-
-        (simd_time, scalar_time)
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -512,7 +534,8 @@ mod tests {
             .expect("Operation failed");
 
         let distance_matrix =
-            AdvancedSimdOps::vectorized_distance_matrix(&queries.view(), &points.view());
+            AdvancedSimdOps::vectorized_distance_matrix(&queries.view(), &points.view())
+                .expect("matching dimensions");
 
         assert_eq!(distance_matrix.shape(), &[2, 4]);
 
@@ -531,7 +554,8 @@ mod tests {
         .expect("Operation failed");
 
         let query = Array1::from(vec![0.6, 0.6]);
-        let knn = AdvancedSimdOps::simd_single_knn(&points.view(), &query.view(), 3);
+        let knn = AdvancedSimdOps::simd_single_knn(&points.view(), &query.view(), 3)
+            .expect("finite input");
 
         assert_eq!(knn.len(), 3);
         // The nearest point should be [0.5, 0.5] at index 4
@@ -551,7 +575,8 @@ mod tests {
         let radius_sq = 0.5; // Radius of sqrt(0.5) ≈ 0.707
 
         let range_results =
-            AdvancedSimdOps::simd_range_search(&points.view(), &query.view(), radius_sq);
+            AdvancedSimdOps::simd_range_search(&points.view(), &query.view(), radius_sq)
+                .expect("finite input");
 
         // Should find point [0.5, 0.5] itself and potentially others within range
         assert!(!range_results.is_empty());

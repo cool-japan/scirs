@@ -28,25 +28,38 @@ cargo build --release
 ⚡ **Ultra-Fast**: 10-100x performance improvements through SIMD optimization
 🔒 **Memory Safe**: Rust's ownership system prevents memory leaks and data races
 🌍 **Cross-Platform**: Linux, macOS, Windows, WebAssembly - identical behavior
-🧪 **Battle-Tested**: 38,768 tests (all-features) / 36,989 (default-features) + 5,136 doc-tests — workspace-wide via `cargo nextest` — plus 3.1M+ lines of Rust code, 29 workspace crates
+🧪 **Battle-Tested**: 39,778 tests (all-features) / 37,989 (default-features) + 5,172 doc-tests — workspace-wide via `cargo nextest` — plus 3.1M+ lines of Rust code, 29 workspace crates
 📊 **Comprehensive**: Linear algebra, statistics, ML, FFT, signal processing, computer vision, and more
 
 ## Project Overview
 
 SciRS2 provides a complete ecosystem for scientific computing, data analysis, and machine learning in Rust, with production-grade quality and performance that rivals or exceeds traditional C/Fortran-based libraries.
 
-## 🎉 Release Status: v0.6.5 (2026-07-31)
+## 🎉 Release Status: v0.6.6 (2026-12-09)
 
-**Latest Stable Release** - v0.6.5 (July 31, 2026) 🚀
+**Latest Stable Release** - v0.6.6 (December 9, 2026) 🚀
 
-- ✅ **38,768 Tests (all-features) / 36,989 (default-features) + 5,136 Doc-Tests**: Full workspace-wide test suite via `cargo nextest`, across 29 workspace crates
+- ✅ **39,778 Tests (all-features) / 37,989 (default-features) + 5,172 Doc-Tests**: Full workspace-wide test suite via `cargo nextest`, across 29 workspace crates
 - ✅ **3.1M+ Lines of Rust Code**: Comprehensive coverage of scientific computing and AI/ML
 - ✅ **29 Workspace Crates**: Specialized modules for every scientific computing domain
 - ✅ **81,100+ Public API Items**: Extensive, well-documented API surface
 - ✅ **Near-complete implementation**: Minimal stubs remaining across all modules
 - ✅ **Pure Rust by Default**: OxiBLAS, OxiFFT, oxiarc-* - zero C/Fortran dependencies
 - ✅ **Zero Warnings Policy**: Clean build with 0 compilation errors, 0 clippy warnings, 0 rustdoc warnings
-- 📅 **Release Date**: July 31, 2026
+- 📅 **Release Date**: December 9, 2026
+
+**What's New in 0.6.6** — Numerical Accuracy and wasm32 Buildability:
+
+- **scirs2-special / scirs2-core**: the real-argument Bessel family (`j0`/`j1`/`jn`/`jv`/`y0`/`y1`/`yn`), the error-function family (`erf`/`erfc` were an Abramowitz-Stegun 7.1.26 approximation), the zeta family, the gamma family and the incomplete-gamma functions (`gammainc`/`gammaincc`/`chdtr`/`gdtr`, which returned `inf`/NaN for shapes above ~139) are rebuilt as double-precision kernels. `scirs2-core` gains the always-compiled `numeric::erf` (`erf`, `erfc`, `norm_cdf`/`norm_sf`/`norm_pdf`, inverses `erfinv`/`erfcinv`/`norm_ppf`/`norm_isf`) and `numeric::gammainc` modules, which the downstream crates now share instead of keeping private approximations.
+- **scirs2-stats / series / metrics / signal / transform / cluster / spatial / optimize / integrate / interpolate**: hundreds of private Abramowitz-Stegun / Acklam normal-cdf, inverse-normal and chi-square approximations replaced by those exact core kernels (wrong p-values in McNemar/Cochran's Q, ARCH-LM, chi-square drift, Moran's I tails and others fixed along the way). Gamma and `TruncatedNormal` distributions rewritten for tail accuracy, Shapiro-Wilk is Royston's AS R94, and out-of-range confidence levels are now rejected instead of silently clamped.
+- **scirs2-linalg**: `svd` is backward stable (Householder bidiagonalisation + implicit-shift Golub-Kahan QR); `workers = Some(n)` no longer hangs or exhausts memory on matrices above 100 rows; library code no longer writes the process environment; `cp_als` and the multivariate-test p-values corrected.
+- **scirs2-interpolate**: the largest single hardening pass of the release, measured against SciPy 1.17.0 — real kriging systems (`KrigingInterpolator`, `EnhancedKriging`, `FastKriging`), SciPy-matching `CubicSpline`/B-spline/PCHIP/Akima, an `RBFInterpolator` that interpolates its own data, enforced shape constraints, real bivariate splines, corrected spatial search and Delaunay scattered-data interpolation, floating-point-range safety (`InterpolateError::Overflow`) and rewritten streaming interpolators. Several changes are marked **BREAKING** in the changelog.
+- **scirs2-integrate / scirs2-vision / scirs2-neural / scirs2-python**: `CompositionMethod::eighth_order` is now an actual 8th-order composition, `ransac_registration` and the rotation outputs of ICP / essential-matrix decomposition are corrected, `GELU::new()` is the exact GELU, and the Python bindings honour `CubicSpline(bc_type=...)` and reject unknown option strings instead of silently using a default.
+- **wasm32**: `scirs2-ndimage`, `scirs2-graph`, `scirs2-io` and `scirs2-symbolic` now compile for `wasm32-unknown-unknown`, `scirs2-core`'s `parallel_ops` works without the `parallel` feature (which also fixes `scirs2-sparse` with default features off), and `scripts/check-wasm32.sh` checks the 24 library crates.
+- **Dependencies**: `pyo3` 0.30, `sysinfo` 0.40, `wgpu` 31, `cached` 4, `egui`/`eframe` 0.38, `arrow`/`parquet` 60 and the COOLJAPAN crates (`oxifft` 0.4.2, `oxicode` 0.2.6, `oxiblas-*` 0.2.4, `oxiz` 0.3.4, `oxicuda-*` 0.5.5, ...); `statrs` 0.19.1 no longer drags rand 0.8 into `scirs2-core`/`scirs2-fft`/`scirs2-special`. Held back with a recorded reason: `cranelift-*` 0.134, `eventsource-client` 0.17, `approx` 0.5.1.
+- **Validation**: 39,778 tests pass with `--all-features` (37,989 with default features) plus 5,172 doc-tests, 0 failures; clippy / rustdoc `-D warnings`, rustfmt, the policy check and `cargo deny` bans are clean, and `cargo publish --workspace --dry-run` verified all 30 publishable crates.
+
+See [CHANGELOG.md](CHANGELOG.md) `[0.6.6]` for the complete list.
 
 **What's New in 0.6.5** — Ignore-Audit Bug Hunt: the Live Backward Pass Was Mostly Dead Code:
 
@@ -318,10 +331,10 @@ By default, SciRS2 provides a **fully functional, Pure Rust scientific computing
 
 SciRS2 is a large-scale scientific computing ecosystem with comprehensive coverage:
 
-- **📊 Total Lines**: ~4.2M lines across all files (Rust, Python, Julia, TOML, Markdown, etc.)
-- **🦀 Rust Code**: ~3.87M SLoC across 8,134 files (tokei measured)
+- **📊 Total Lines**: ~4.5M lines across all files (Rust, Python, Julia, TOML, Markdown, etc.)
+- **🦀 Rust Code**: ~3.13M SLoC across 8,152 files (tokei measured)
 - **📝 Documentation**: Comprehensive comment lines + embedded Markdown in Rust docs
-- **🧪 Testing**: 37,442 tests (all-features) / 35,668 (default-features) + 5,000 doc-tests passing — workspace-wide via `cargo nextest`
+- **🧪 Testing**: 39,778 tests (all-features) / 37,989 (default-features) + 5,172 doc-tests passing — workspace-wide via `cargo nextest`
 - **📦 Modules**: 29 workspace crates covering scientific computing, machine learning, and AI
 - **🔌 Public API**: 80,800+ public API items across all crates
 - **🏗️ Development Effort**: Estimated 89+ months with 136 developers (COCOMO model)
@@ -460,7 +473,7 @@ Profiler::global().lock().unwrap().print_report();
 
 Each module has its own README with detailed documentation and is available on crates.io.
 
-### Complete Crate Reference (v0.6.5)
+### Complete Crate Reference (v0.6.6)
 
 | Crate | Description | docs.rs |
 |-------|-------------|---------|
@@ -620,7 +633,7 @@ SciRS2 follows the COOLJAPAN Pure Rust Policy. All default dependencies are 100%
 
 ### System Dependencies
 
-**v0.6.5 uses Pure Rust dependencies only - No system libraries required!** 🎉
+**v0.6.6 uses Pure Rust dependencies only - No system libraries required!** 🎉
 
 SciRS2 is **100% Pure Rust** with OxiBLAS (Pure Rust BLAS/LAPACK implementation). You don't need to install:
 - ❌ OpenBLAS
@@ -642,7 +655,7 @@ SciRS2 and all its modules are available on [crates.io](https://crates.io/crates
 ```toml
 # Add the main integration crate for all functionality
 [dependencies]
-scirs2 = "0.6.5"
+scirs2 = "0.6.6"
 ```
 
 Or include only the specific modules you need:
@@ -650,16 +663,16 @@ Or include only the specific modules you need:
 ```toml
 [dependencies]
 # Core utilities
-scirs2-core = "0.6.5"
+scirs2-core = "0.6.6"
 
 # Scientific computing modules
-scirs2-linalg = "0.6.5"
-scirs2-stats = "0.6.5"
-scirs2-optimize = "0.6.5"
+scirs2-linalg = "0.6.6"
+scirs2-stats = "0.6.6"
+scirs2-optimize = "0.6.6"
 
 # AI/ML modules
-scirs2-neural = "0.6.5"
-scirs2-autograd = "0.6.5"
+scirs2-neural = "0.6.6"
+scirs2-autograd = "0.6.6"
 # Note: For ML optimization algorithms, use the independent OptiRS project
 ```
 
@@ -777,15 +790,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Platform Compatibility
 
-SciRS2 v0.6.5 (July 31, 2026) has been tested on the following platforms:
+SciRS2 v0.6.6 (December 9, 2026) has been tested on the following platforms:
 
 ### ✅ Fully Supported Platforms
 
 | Platform | Architecture | Test Status | Notes |
 |----------|-------------|-------------|-------|
-| **macOS** | Apple M3 (ARM64) | ✅ All tests passing (38,768 tests, all-features) | macOS 15.6.1, 24GB RAM |
-| **Linux** | x86_64 | ✅ All tests passing (38,768 tests, all-features) | With required dependencies |
-| **Linux + CUDA** | x86_64 + NVIDIA GPU | ✅ All tests passing (38,768 tests, all-features) | CUDA support enabled |
+| **macOS** | Apple M3 (ARM64) | ✅ All tests passing (39,778 tests, all-features) | macOS 15.6.1, 24GB RAM |
+| **Linux** | x86_64 | ✅ All tests passing (39,778 tests, all-features) | With required dependencies |
+| **Linux + CUDA** | x86_64 + NVIDIA GPU | ✅ All tests passing (39,778 tests, all-features) | CUDA support enabled |
 
 ### ⚠️ Partially Supported Platforms
 
@@ -799,7 +812,7 @@ SciRS2 v0.6.5 (July 31, 2026) has been tested on the following platforms:
 To run the full test suite with all features:
 ```bash
 # No system dependencies required - Pure Rust!
-cargo nextest run --nff --all-features  # 38,768 tests
+cargo nextest run --nff --all-features  # 39,778 tests
 ```
 
 #### Windows
@@ -826,7 +839,7 @@ cargo install cargo-nextest
 cargo nextest run --nff --all-features
 ```
 
-## Current Status (v0.6.5 - Released July 31, 2026)
+## Current Status (v0.6.6 - Released December 9, 2026)
 
 ### 🎉 Production-Ready Features
 
@@ -855,7 +868,7 @@ cargo nextest run --nff --all-features
   - Clustering (K-means, hierarchical, DBSCAN)
 - **AI/ML Infrastructure**: Automatic differentiation (with fixed optimizers), neural networks, graph processing, computer vision, time series
 - **Data I/O**: MATLAB, HDF5, NetCDF, Parquet, Arrow, CSV, image formats
-- **Production Quality**: 37,442 tests (all-features) / 35,668 (default-features) + 5,000 doc-tests, zero warnings policy, comprehensive error handling
+- **Production Quality**: 39,778 tests (all-features) / 37,989 (default-features) + 5,172 doc-tests, zero warnings policy, comprehensive error handling
 
 #### New in v0.4.0
 - ✨ **Massive Feature Expansion**: 39 waves of development adding 200+ major features
@@ -867,9 +880,9 @@ cargo nextest run --nff --all-features
 - ✨ **Statistics**: Conformal prediction (CQR/RAPS/Mondrian), Bayesian NNs, INLA, ADVI/Laplace/SWAG
 - ✨ **Zero Warnings**: 60+ clippy warnings fixed, 0 errors, 0 warnings, 0 rustdoc warnings
 
-### Stable Modules (Production Ready — v0.6.5)
+### Stable Modules (Production Ready — v0.6.6)
 
-All 29 workspace crates are production-ready with comprehensive test coverage (38,768 tests all-features, 36,989 default-features, + 5,136 doc-tests).
+All 29 workspace crates are production-ready with comprehensive test coverage (39,778 tests all-features, 37,989 default-features, + 5,172 doc-tests).
 
 #### Core Scientific Computing Modules
 - **Linear Algebra** (`scirs2-linalg`): Full decompositions, iterative solvers (GMRES/PCG/BiCGStab/MINRES), tensor decompositions, matrix functions, control theory
@@ -926,10 +939,10 @@ All SciRS2 modules are available on crates.io. Add the modules you need to your 
 
 ```toml
 [dependencies]
-scirs2 = "0.6.5"  # Core library with all modules
+scirs2 = "0.6.6"  # Core library with all modules
 # Or individual modules:
-scirs2-linalg = "0.6.5"  # Linear algebra
-scirs2-stats = "0.6.5"   # Statistics
+scirs2-linalg = "0.6.6"  # Linear algebra
+scirs2-stats = "0.6.6"   # Statistics
 # ... and more
 ```
 
@@ -1004,9 +1017,9 @@ For detailed development plans, upcoming features, and contribution opportunitie
 
 ## Development Branch Status
 
-**Current Branch**: `0.6.5` (July 31, 2026)
+**Current Branch**: `0.6.6` (released December 9, 2026)
 
-**Release Status**: All major features through v0.6.5 have been implemented and tested (Waves 53–78, plus the 0.6.0 CUDA-decentralization, 0.6.1 hardening, 0.6.2 Pure-Rust dependency-elimination, 0.6.3 Windows-compatibility hardening, 0.6.4 wasm32 follow-up fix, and 0.6.5 ignore-audit bug-hunt cycles):
+**Release Status**: All major features through v0.6.6 have been implemented and tested (Waves 53–78, plus the 0.6.0 CUDA-decentralization, 0.6.1 hardening, 0.6.2 Pure-Rust dependency-elimination, 0.6.3 Windows-compatibility hardening, 0.6.4 wasm32 follow-up fix, 0.6.5 ignore-audit bug-hunt, and 0.6.6 numerical-accuracy / wasm32-buildability cycles):
 - ✅ 29 workspace crates fully implemented
 - ✅ 78 waves of development completed
 - ✅ Flash Attention 2, QAT, ONNX export, LoRA/DoRA/GPTQ in neural
@@ -1015,8 +1028,8 @@ For detailed development plans, upcoming features, and contribution opportunitie
 - ✅ NUMA-aware `par_map_chunks`, lock-free data structures, GpuNdarray<f32>
 - ✅ WebGPU/WASM backend, conformal prediction, Bayesian NNs
 - ✅ Complete EML-IR CAS: canonicalize, e-graphs, SMT (OxiZ), JIT, GPU eval, diffgeom, ALiBi
-- ✅ Pure-Rust `oxicuda-*` CUDA backend across 10 crates (0.6.0), real model-serving codegen + DLPack safety fixes (0.6.1), hdf5/tracy/libnuma/opencl3 C-dependency removal (0.6.2), Windows heap-corruption/stack-overflow/path-validation fixes (0.6.3), oxifft wasm32-threading compile-error fix enabling scirs2-wasm/scirs2 meta-crate to resume publishing (0.6.4), full `#[ignore]`-legitimacy audit fixing autograd's mostly-dead-code live backward pass (0.6.5)
-- ✅ 38,768 tests (all-features) / 36,989 (default-features) + 5,136 doc-tests passing
+- ✅ Pure-Rust `oxicuda-*` CUDA backend across 10 crates (0.6.0), real model-serving codegen + DLPack safety fixes (0.6.1), hdf5/tracy/libnuma/opencl3 C-dependency removal (0.6.2), Windows heap-corruption/stack-overflow/path-validation fixes (0.6.3), oxifft wasm32-threading compile-error fix enabling scirs2-wasm/scirs2 meta-crate to resume publishing (0.6.4), full `#[ignore]`-legitimacy audit fixing autograd's mostly-dead-code live backward pass (0.6.5), double-precision special-function / distribution kernels, a SciPy-parity interpolation hardening pass, and wasm32 buildability of every library crate (0.6.6)
+- ✅ 39,778 tests (all-features) / 37,989 (default-features) + 5,172 doc-tests passing
 - ✅ Zero warnings policy maintained (clippy, rustdoc, compilation)
 - ✅ 81,100+ public API items documented
 
@@ -1047,7 +1060,7 @@ All platforms benefit from:
 - Pure Rust BLAS/LAPACK (OxiBLAS) - no system library installation required
 - Pure Rust FFT (OxiFFT) - FFTW-comparable performance without C dependencies
 - Zero-allocation SIMD operations for high performance
-- Comprehensive test coverage (37,442 tests all-features, 35,668 default-features, + 5,000 doc-tests passing)
+- Comprehensive test coverage (39,778 tests all-features, 37,989 default-features, + 5,172 doc-tests passing)
 
 ### Module-Specific Notes
 
@@ -1091,7 +1104,7 @@ Planned for upcoming releases:
 See [TODO.md](TODO.md) for the complete development roadmap.
 
 ### Performance Tests
-- Benchmark, GPU-only, and other environment-dependent tests are excluded from regular CI runs (59 tests marked `#[ignore]` as of the 0.6.5 ignore-legitimacy audit, each carrying a `requires-gpu:` / `requires-env:` / `slow:` / `bench:` / `not-implemented:` reason so the taxonomy is machine-checked by `cargo-scirs2-policy`'s `ignore_audit` lint) to optimize build times. Run with `cargo test -- --ignored` to execute the full test suite including benchmarks.
+- Benchmark, GPU-only, and other environment-dependent tests are excluded from regular CI runs (41 `#[ignore]` attributes in source as of 0.6.6 — down from 132 before the 0.6.5 ignore-legitimacy audit — each carrying a `requires-gpu:` / `requires-env:` / `slow:` / `bench:` / `not-implemented:` reason so the taxonomy is machine-checked by `cargo-scirs2-policy`'s `ignore_audit` lint) to optimize build times. Run with `cargo test -- --ignored` to execute the full test suite including benchmarks.
 
 ### Hardware-Dependent Features
 - GPU acceleration features require compatible hardware and drivers
@@ -1099,7 +1112,7 @@ See [TODO.md](TODO.md) for the complete development roadmap.
 - Specialized hardware support (FPGA, ASIC) uses mock implementations when hardware is not present
 
 ### Test Coverage
-- Total tests: 37,442 passing across all modules with `--all-features` (35,668 with default features; plus 5,000 doc-tests)
+- Total tests: 39,778 passing across all modules with `--all-features` (37,989 with default features; plus 5,172 doc-tests)
 - Regular CI tests: All passing ✅
 - Performance tests: Included in full test suite (run with `--all-features`)
 
@@ -1122,7 +1135,7 @@ See our [TODO.md](TODO.md) for specific tasks and project roadmap.
 
 ## Sponsorship
 
-SciRS2 is developed and maintained by **COOLJAPAN OU (Team Kitasan)**.
+SciRS2 is developed and maintained by **COOLJAPAN OU (Team KitaSan)**.
 
 The COOLJAPAN Ecosystem represents one of the largest Pure Rust scientific computing efforts in existence — spanning 40+ projects, 500+ crates, and millions of lines of Rust code across scientific computing, machine learning, quantum computing, geospatial analysis, legal technology, multimedia processing, and more. Every line is written and maintained by a small dedicated team committed to a C/Fortran-free future for scientific software.
 
@@ -1358,7 +1371,7 @@ If you use SciRS2 in your research, please cite:
   author = {{COOLJAPAN OU (Team KitaSan)}},
   year = {2026},
   url = {https://github.com/cool-japan/scirs},
-  version = {0.6.5}
+  version = {0.6.6}
 }
 ```
 

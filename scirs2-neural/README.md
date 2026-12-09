@@ -7,11 +7,13 @@
 
 A comprehensive, production-ready neural network library for Rust, part of the [SciRS2](https://github.com/cool-japan/scirs) scientific computing ecosystem.
 
+**0.6.6:** `GELU::new()`, documented as the exact GELU, used a tanh form with a wrong sqrt(pi/2) factor (GELU(1) = 0.932, true 0.8413) and is now exact; the 4.1 MB `src/layers/test_neural_network_demo` executable is excluded from the crates.io package. See CHANGELOG.md `[0.6.6]`.
+
 ## Overview
 
 `scirs2-neural` provides PyTorch-style neural network building blocks with state-of-the-art architectures, training utilities, and advanced capabilities including Mixture of Experts, Spiking Neural Networks, Graph Neural Networks, Reinforcement Learning, and generative models. The library is designed for both research and production use, with a focus on correctness, performance, and idiomatic Rust.
 
-**Status (2026-07-31, v0.6.5):** Stable. `Lstm` (`layers/recurrent/lstm.rs`), the `Transformer` encoder/decoder stack (`transformer/`), and the `BatchNorm`/`LayerNorm` (`layers/normalization.rs`) plus `RMSNorm`/`GroupNorm`/`InstanceNorm`/`WeightNorm` (`layers/norm_variants.rs`) layers gained real `backward()` implementations computing genuine parameter/input gradients in 0.6.5 — these paths previously returned a zero or input-shaped placeholder gradient, so gradient descent silently failed to learn through them even though forward inference was already correct. Last full suite verification: `cargo nextest run -p scirs2-neural` passed 1814/1814 tests with default features and 1863/1863 with `--all-features` (2026-07-15, predating this fix; not re-run as part of this docs-only update — see [TODO.md](TODO.md)); 0 `todo!()`/`unimplemented!()` stubs remain in `src/`. A small number of peripheral export/packaging formats intentionally return "not yet implemented" errors rather than panicking — see [TODO.md](TODO.md) for details.
+**Status (2026-12-08, v0.6.6):** Stable. `Lstm` (`layers/recurrent/lstm.rs`), the `Transformer` encoder/decoder stack (`transformer/`), and the `BatchNorm`/`LayerNorm` (`layers/normalization.rs`) plus `RMSNorm`/`GroupNorm`/`InstanceNorm`/`WeightNorm` (`layers/norm_variants.rs`) layers gained real `backward()` implementations computing genuine parameter/input gradients in 0.6.5 — these paths previously returned a zero or input-shaped placeholder gradient, so gradient descent silently failed to learn through them even though forward inference was already correct. Last full suite verification: `cargo nextest run -p scirs2-neural` passed 1917/1917 tests with default features and 1966/1966 with `--all-features` (2026-12-08, 0 failed; 186 doc tests pass — see [TODO.md](TODO.md)); 0 `todo!()`/`unimplemented!()` stubs remain in `src/`. A small number of peripheral export/packaging formats intentionally return "not yet implemented" errors rather than panicking — see [TODO.md](TODO.md) for details.
 
 ## Features
 
@@ -129,14 +131,14 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-scirs2-neural = "0.6.5"
+scirs2-neural = "0.6.6"
 ```
 
 With optional features:
 
 ```toml
 [dependencies]
-scirs2-neural = { version = "0.6.5", features = ["gpu"] }
+scirs2-neural = { version = "0.6.6", features = ["gpu"] }
 ```
 
 ### Building a Sequential MLP

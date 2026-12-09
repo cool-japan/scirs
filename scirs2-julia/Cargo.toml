@@ -6,7 +6,6 @@ authors.workspace = true
 description = "Julia JLL-compatible shared library for SciRS2 - prebuilt binaries for Julia package installation"
 license.workspace = true
 repository.workspace = true
-homepage = "https://github.com/cool-japan/scirs"
 documentation = "https://docs.rs/scirs2-julia"
 keywords = ["julia", "jll", "scientific", "ffi", "bindings"]
 categories = ["science", "mathematics", "external-ffi-bindings"]

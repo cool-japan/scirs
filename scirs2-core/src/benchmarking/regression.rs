@@ -387,12 +387,8 @@ impl RegressionDetector {
         let z_score =
             (current_time - historical_mean) / (historical_std / (historical.len() as f64).sqrt());
 
-        // Convert to p-value (simplified normal distribution approximation)
-        let p_value = if z_score > 0.0 {
-            0.5 * (1.0 - erf(z_score / std::f64::consts::SQRT_2))
-        } else {
-            0.5 * (1.0 + erf(-z_score / std::f64::consts::SQRT_2))
-        };
+        // One-sided upper-tail p-value P(Z > z) of the standard normal
+        let p_value = crate::numeric::erf::norm_sf(z_score);
 
         Ok(1.0 - p_value) // Return significance level
     }
@@ -558,26 +554,6 @@ impl RegressionTestUtils {
     }
 }
 
-// Simplified error function approximation
-#[allow(dead_code)]
-fn erf(x: f64) -> f64 {
-    // Abramowitz and Stegun approximation
-    let a1 = 0.254829592;
-    let a2 = -0.284496736;
-    let a3 = 1.421413741;
-    let a4 = -1.453152027;
-    let a5 = 1.061405429;
-    let p = 0.3275911;
-
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let x = x.abs();
-
-    let t = 1.0 / (1.0 + p * x);
-    let y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * (-x * x).exp();
-
-    sign * y
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,10 +673,13 @@ mod tests {
     }
 
     #[test]
-    fn test_erf_function() {
-        // Test a few known values
-        assert!((erf(0.0) - 0.0).abs() < 1e-6);
-        assert!((erf(1.0) - 0.8427007929).abs() < 1e-6);
-        assert!((erf(-1.0) + 0.8427007929).abs() < 1e-6);
+    fn test_upper_tail_p_value() {
+        // The significance computation uses the accurate normal survival function.
+        use crate::numeric::erf::norm_sf;
+        assert_eq!(norm_sf(0.0), 0.5);
+        // mpmath: P(Z > 3) = 0.0013498980316300945267
+        assert!((norm_sf(3.0) / 0.001_349_898_031_630_094_5 - 1.0).abs() < 1e-15);
+        // mpmath: P(Z > -3) = 1 - 0.0013498980316300945267
+        assert!((norm_sf(-3.0) - (1.0 - 0.001_349_898_031_630_094_5)).abs() < 1e-16);
     }
 }

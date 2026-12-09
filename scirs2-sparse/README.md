@@ -9,23 +9,25 @@
 
 `scirs2-sparse` provides comprehensive sparse matrix formats, iterative solvers, eigenvalue algorithms, preconditioners, graph algorithms, and advanced sparse linear algebra — all in pure Rust with no C or Fortran dependencies.
 
-Tested: 1093/1093 tests passing with default features, 1093/1093 with `--all-features` (verified 2026-07-22).
+Tested: 1109/1109 tests passing with default features, 1109/1109 with `--all-features` (verified 2026-12-08); 107 doc tests pass.
+
+**0.6.6:** compiles with default features off (it uses `scirs2_core::parallel_ops` unconditionally; fixed by the `scirs2-core` change that makes `parallel_ops` available without `parallel`). See CHANGELOG.md `[0.6.6]`.
 
 ## Installation
 
 ```toml
 [dependencies]
-scirs2-sparse = "0.6.5"
+scirs2-sparse = "0.6.6"
 ```
 
 With optional acceleration:
 
 ```toml
 [dependencies]
-scirs2-sparse = { version = "0.6.5", features = ["parallel", "simd"] }
+scirs2-sparse = { version = "0.6.6", features = ["parallel", "simd"] }
 ```
 
-## Features (v0.6.5)
+## Features (v0.6.6)
 
 ### Sparse Matrix Formats
 

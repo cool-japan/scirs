@@ -3,7 +3,6 @@ use scirs2_core::random::rngs::SmallRng;
 use scirs2_core::random::{Rng, RngExt, SeedableRng};
 // use serde::{Deserialize, Serialize}; // Serde not available in minimal version
 use std::collections::HashMap;
-use std::f32;
 
 // Embedding layer
 #[derive(Debug)]

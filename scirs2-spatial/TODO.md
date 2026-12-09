@@ -1,6 +1,10 @@
 # scirs2-spatial TODO
 
-## Status: v0.6.5 (released, 2026-07-31)
+## Status: v0.6.6 (released 2026-12-09)
+
+**0.6.6:** Moran's I, Geary's C and LISA p-values use `norm_sf`, so far-tail p-values (|z| >= 6) keep full relative accuracy. See CHANGELOG.md `[0.6.6]`.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 862 passed / 0 skipped with default features; 898 passed / 0 skipped with `--all-features`.
 
 ## v0.3.3 Completed
 

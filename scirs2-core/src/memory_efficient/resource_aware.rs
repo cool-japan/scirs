@@ -518,14 +518,18 @@ impl SystemInfo for DefaultSystemInfo {
         #[cfg(feature = "sysinfo")]
         {
             use sysinfo::System;
-            let mut system = System::new_all();
+            // If `sysinfo` cannot initialize on this platform, report the same
+            // neutral estimate as the no-`sysinfo` build below.
+            let Ok(mut system) = System::new_all() else {
+                return 0.5;
+            };
             system.refresh_cpu_all();
 
             // Calculate average CPU usage across all cores
             let cpu_usage: f64 = system
                 .cpus()
                 .iter()
-                .map(|cpu| cpu.cpu_usage() as f64 / 100.0)
+                .map(|cpu| cpu.usage() as f64 / 100.0)
                 .sum();
             cpu_usage / system.cpus().len() as f64
         }
@@ -559,7 +563,11 @@ impl SystemInfo for DefaultSystemInfo {
         #[cfg(feature = "sysinfo")]
         {
             use sysinfo::System;
-            let mut system = System::new_all();
+            // If `sysinfo` cannot initialize on this platform, report the same
+            // documented defaults as the no-`sysinfo` build below.
+            let Ok(mut system) = System::new_all() else {
+                return (4 * 1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024);
+            };
             system.refresh_memory();
 
             (
@@ -591,15 +599,18 @@ impl SystemInfo for DefaultSystemInfo {
         // Try to get IO stats if sysinfo is available
         #[cfg(feature = "sysinfo")]
         {
-            use sysinfo::{Disks, System};
-            let system = System::new_all();
-            let disks = Disks::new_with_refreshed_list();
+            use sysinfo::Disks;
+            // If `sysinfo` cannot list the disks, report the same documented
+            // defaults as the no-`sysinfo` build below.
+            let Ok(disks) = Disks::new_with_refreshed_list() else {
+                return (10, 1024 * 1024);
+            };
 
             // Sum IO activity across all disks
             let mut total_ops = 0;
             let mut total_bytes = 0;
 
-            for disk in disks.list() {
+            for disk in disks.iter() {
                 // Simple approximation of IO ops
                 total_ops += 1; // Just a placeholder since sysinfo doesn't have this info
                                 // Note: sysinfo disk API doesn't provide read/write bytes directly in recent versions

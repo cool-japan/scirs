@@ -3,7 +3,7 @@
 [![crates.io](https://img.shields.io/crates/v/scirs2-datasets.svg)](https://crates.io/crates/scirs2-datasets)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](../LICENSE)
 [![Documentation](https://img.shields.io/docsrs/scirs2-datasets)](https://docs.rs/scirs2-datasets)
-[![Version](https://img.shields.io/badge/version-0.6.5-green)]()
+[![Version](https://img.shields.io/badge/version-0.6.6-green)]()
 [![Status](https://img.shields.io/badge/status-partial-yellow)]()
 
 A dataset loading and generation library for the SciRS2 scientific computing ecosystem. Provides classic toy datasets, synthetic data generators, real-world benchmark datasets, domain-specific (astronomy/climate/genomics) loaders, HuggingFace-format-compatible readers, and more — all with a consistent, ergonomic API inspired by `scikit-learn.datasets`.
@@ -57,14 +57,14 @@ A dataset loading and generation library for the SciRS2 scientific computing eco
 
 ```toml
 [dependencies]
-scirs2-datasets = "0.6.5"
+scirs2-datasets = "0.6.6"
 ```
 
 With remote dataset download support:
 
 ```toml
 [dependencies]
-scirs2-datasets = { version = "0.6.5", features = ["download"] }
+scirs2-datasets = { version = "0.6.6", features = ["download"] }
 ```
 
 ## Quick Start
@@ -261,7 +261,7 @@ Not listed here: several additional source files (`graph_datasets.rs`, `graph_be
 - **Integrity verified**: SHA256 checksums on all cached downloads
 - **Cross-platform caching**: platform-specific cache directories (XDG on Linux, Application Support on macOS, AppData on Windows)
 - **GPU dispatch**: real `wgpu`/`GpuNdarray` acceleration for large-workload generators and for `AdvancedGpuOptimizer` benchmarking (see GPU Acceleration above); honest CPU fallback, never a fabricated speedup
-- **Test coverage**: 583/583 tests passing (default features), 621/621 passing (`--all-features`) — 0 failed, 0 skipped either way; freshly measured 2026-07-15 via `cargo nextest run -p scirs2-datasets [--all-features]`, no `--lib` fallback needed
+- **Test coverage**: 588/588 tests passing (default features), 627/627 passing (`--all-features`) — 0 failed, 0 skipped either way; measured 2026-12-08 via `cargo nextest run -p scirs2-datasets --lib [--all-features]`; 66 doc tests pass
 
 ## Integration
 

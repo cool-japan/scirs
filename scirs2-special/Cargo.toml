@@ -31,7 +31,8 @@ plotters = { workspace = true, default-features = false, optional = true }
 printpdf = { workspace = true, default-features = false, optional = true }
 serde = { workspace = true, features = ["derive"] }
 log = { workspace = true }
-statrs = { workspace = true }
+# Pure-Rust (musl-derived) J0/J1/Jn/Y0/Y1/Yn kernels and tgamma/lgamma for the real-order series
+libm = { workspace = true }
 
 # CUDA backend (oxicuda-*, optional, off by default)
 oxicuda-driver = { workspace = true, optional = true }
@@ -99,6 +100,7 @@ optional = true
 
 [dev-dependencies]
 criterion = { workspace = true }
+statrs = { workspace = true }  # used by the examples only
 tokio = { workspace = true, features = ["full"] }
 quickcheck = { workspace = true }
 quickcheck_macros = { workspace = true }

@@ -4,21 +4,7 @@
 //! and Monte Carlo simulation for European and American options.
 
 use crate::error::{CoreError, CoreResult};
-use std::f64::consts::{PI, SQRT_2};
-
-/// Pure-Rust erfc approximation (Abramowitz & Stegun 7.1.26, maximum error < 1.5e-7).
-#[inline]
-fn erfc_approx(x: f64) -> f64 {
-    if x < 0.0 {
-        return 2.0 - erfc_approx(-x);
-    }
-    let t = 1.0 / (1.0 + 0.3275911 * x);
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    poly * (-x * x).exp()
-}
+use std::f64::consts::PI;
 
 // ============================================================
 // Types
@@ -65,16 +51,19 @@ pub struct Greeks {
 
 /// Cumulative standard normal distribution Φ(x)
 ///
-/// Uses the complementary error function for precision.
+/// Delegates to [`crate::numeric::erf::norm_cdf`] (`0.5 * erfc(-x/√2)` via
+/// `libm`), which keeps full relative accuracy in both tails.
 #[inline]
 pub fn normal_cdf(x: f64) -> f64 {
-    0.5 * erfc_approx(-x / SQRT_2)
+    crate::numeric::erf::norm_cdf(x)
 }
 
 /// Standard normal probability density function φ(x)
+///
+/// Delegates to [`crate::numeric::erf::norm_pdf`].
 #[inline]
 pub fn normal_pdf(x: f64) -> f64 {
-    (-0.5 * x * x).exp() / (2.0 * PI).sqrt()
+    crate::numeric::erf::norm_pdf(x)
 }
 
 // ============================================================
@@ -449,9 +438,9 @@ mod tests {
     // --- normal CDF ---
     #[test]
     fn test_normal_cdf_standard_values() {
-        // A&S 7.1.26 approximation has max error < 1.5e-7; use 1e-6 tolerance
+        // `normal_cdf` is `numeric::erf::norm_cdf`: exact at 0, a few ulp elsewhere
         assert!(
-            (normal_cdf(0.0) - 0.5).abs() < 1e-6,
+            (normal_cdf(0.0) - 0.5).abs() < 1e-15,
             "cdf(0) = 0.5: got {}",
             normal_cdf(0.0)
         );

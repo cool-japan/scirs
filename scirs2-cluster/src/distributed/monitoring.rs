@@ -1031,8 +1031,11 @@ impl PerformanceMonitor {
 /// utilization. See [`PerformanceMonitor::sample_resources`] for the
 /// rationale (no fabricated constants, ever).
 pub struct ResourceSampler {
+    /// `None` when `sysinfo` could not initialize on this platform; the
+    /// sampler then reports the same penalty-neutral "unknown" as a build
+    /// without the `sysinfo` feature.
     #[cfg(feature = "sysinfo")]
-    system: sysinfo::System,
+    system: Option<sysinfo::System>,
 }
 
 impl std::fmt::Debug for ResourceSampler {
@@ -1055,7 +1058,7 @@ impl ResourceSampler {
         #[cfg(feature = "sysinfo")]
         {
             Self {
-                system: sysinfo::System::new_all(),
+                system: sysinfo::System::new_all().ok(),
             }
         }
         #[cfg(not(feature = "sysinfo"))]
@@ -1066,26 +1069,30 @@ impl ResourceSampler {
 
     /// Sample current `(cpu_fraction, memory_fraction)`, both clamped to
     /// `[0.0, 1.0]`. Returns `(0.0, 0.0)` -- an honest, penalty-neutral
-    /// "unknown" -- when compiled without the `sysinfo` feature.
+    /// "unknown" -- when compiled without the `sysinfo` feature or when
+    /// `sysinfo` cannot initialize on this platform.
     pub fn sample(&mut self) -> (f64, f64) {
         #[cfg(feature = "sysinfo")]
         {
-            self.system.refresh_cpu_all();
-            self.system.refresh_memory();
+            let Some(system) = self.system.as_mut() else {
+                return (0.0, 0.0);
+            };
+            system.refresh_cpu_all();
+            system.refresh_memory();
 
-            let cpus = self.system.cpus();
+            let cpus = system.cpus();
             let cpu_fraction = if cpus.is_empty() {
                 0.0
             } else {
-                let sum: f64 = cpus.iter().map(|cpu| cpu.cpu_usage() as f64 / 100.0).sum();
+                let sum: f64 = cpus.iter().map(|cpu| cpu.usage() as f64 / 100.0).sum();
                 (sum / cpus.len() as f64).clamp(0.0, 1.0)
             };
 
-            let total_memory = self.system.total_memory();
+            let total_memory = system.total_memory();
             let memory_fraction = if total_memory == 0 {
                 0.0
             } else {
-                (self.system.used_memory() as f64 / total_memory as f64).clamp(0.0, 1.0)
+                (system.used_memory() as f64 / total_memory as f64).clamp(0.0, 1.0)
             };
 
             (cpu_fraction, memory_fraction)

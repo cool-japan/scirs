@@ -12,18 +12,28 @@
 //! c'_i = k * (c_{i+1} - c_i) / (t_{i+k+1} - t_{i+1}),  for 0 <= i < n-1
 //! ```
 //!
-//! The derivative has degree `k-1`, knot vector `t[1..n+k]` (interior knots), and
-//! `n-1` coefficients.
+//! The derivative has degree `k-1`, knot vector `t[1..n+k]` (the first and last knot
+//! dropped) and `n-1` coefficients; the coefficient is zero where the two knots in the
+//! denominator coincide exactly.  Differentiating more than `k` times gives the zero
+//! spline (degree 0, all coefficients zero) on the base interval of the original spline.
 //!
 //! # Piecewise-cubic derivative
 //!
 //! For each segment with local-coordinate polynomial
 //! `a + b*(x - x_i) + c*(x - x_i)^2 + d*(x - x_i)^3`,
 //! the `n`-th derivative reduces the degree by `n`.
+//!
+//! For `PchipInterpolator`, `AkimaSpline` and `CubicSpline` the pieces are taken in their
+//! scaled Hermite form `y_i + u (h d_i + u (q2 + u q3))`, `u = (x - x_i) / h`, with
+//! coefficients in extended-exponent form (see `spline_calculus`): no power of a knot
+//! spacing and no slope `dy / dx` is formed as a plain number, so the derivative of any order
+//! is obtained for every knot spacing and every magnitude of the data, and its values are
+//! right whenever they are representable (`InterpolateError::Overflow` otherwise).
 
 use crate::bspline::BSpline;
 use crate::error::{InterpolateError, InterpolateResult};
-use crate::spline_calculus::PiecewisePolynomial;
+use crate::numerical_stability_modules::extended_exponent::Xf;
+use crate::spline_calculus::{piecewise_cubic_from_scaled, PiecewisePolynomial};
 use crate::traits::InterpolationFloat;
 use scirs2_core::ndarray::{Array1, Array2};
 use scirs2_core::numeric::Zero;
@@ -72,107 +82,10 @@ where
     type Derivative = BSpline<T>;
 
     fn derivative(&self, order: usize) -> InterpolateResult<BSpline<T>> {
-        if order == 0 {
-            return Ok(self.clone());
-        }
-        let mut current = self.clone();
-        for _ in 0..order {
-            current = bspline_derivative_once(&current)?;
-            // If degree reaches 0, further differentiation yields the zero spline
-            if current.degree() == 0 {
-                // Check whether we still have more orders to apply
-                // The current degree-0 spline is the derivative; stop here.
-                break;
-            }
-        }
-        Ok(current)
+        // One implementation for all B-spline derivatives: degree k - order on the knots
+        // t[order..len - order], the zero spline of degree 0 for order > k.
+        self.derivative_bspline(order)
     }
-}
-
-/// Differentiate a B-spline once using the B-spline recurrence.
-///
-/// For degree-0 splines the derivative is identically zero but is represented
-/// as a degree-0 B-spline with all-zero coefficients.
-fn bspline_derivative_once<T>(spline: &BSpline<T>) -> InterpolateResult<BSpline<T>>
-where
-    T: InterpolationFloat
-        + Zero
-        + AddAssign
-        + SubAssign
-        + MulAssign
-        + DivAssign
-        + RemAssign
-        + Debug
-        + Display
-        + std::ops::Add<Output = T>
-        + std::ops::Sub<Output = T>
-        + std::ops::Mul<Output = T>
-        + std::ops::Div<Output = T>,
-{
-    let k = spline.degree();
-    let t = spline.knot_vector();
-    let c = spline.coefficients();
-    let n = c.len(); // number of coefficients
-
-    if k == 0 {
-        // Degree-0: derivative is zero.  Return a degree-0 spline with zeroed coefficients.
-        // Preserve knot structure: drop first and last knot (reduces by 1 each side).
-        if t.len() < 3 {
-            return Err(InterpolateError::invalid_input(
-                "cannot differentiate a degree-0 B-spline with fewer than 3 knots".to_string(),
-            ));
-        }
-        let new_t = t.slice(scirs2_core::ndarray::s![1..t.len() - 1]).to_owned();
-        let new_c = Array1::<T>::zeros(new_t.len() - 1);
-        return BSpline::new(&new_t.view(), &new_c.view(), 0, spline.extrapolate_mode());
-    }
-
-    if n < 2 {
-        return Err(InterpolateError::invalid_input(
-            "B-spline must have at least 2 coefficients to differentiate".to_string(),
-        ));
-    }
-
-    // New degree = k - 1
-    let new_k = k - 1;
-    // New coefficients: n-1 values
-    let new_n = n - 1;
-
-    let k_f = T::from_usize(k).ok_or_else(|| {
-        InterpolateError::ComputationError("failed to convert B-spline degree to float".to_string())
-    })?;
-
-    let mut new_c = Array1::<T>::zeros(new_n);
-    for i in 0..new_n {
-        // Denominator = t[i + k + 1] - t[i + 1]
-        let denom = t[i + k + 1] - t[i + 1];
-        if denom.abs() < T::epsilon() {
-            // Repeated knot: contribution is zero
-            new_c[i] = T::zero();
-        } else {
-            new_c[i] = k_f * (c[i + 1] - c[i]) / denom;
-        }
-    }
-
-    // New knot vector: t[1..n+k] — drop first and last knot
-    // Original has n + k + 1 knots; new has new_n + new_k + 1 = (n-1) + (k-1) + 1 = n + k - 1
-    // That means we drop first and last from original -> t[1..n+k]
-    let new_t = t.slice(scirs2_core::ndarray::s![1..t.len() - 1]).to_owned();
-
-    if new_t.len() != new_n + new_k + 1 {
-        return Err(InterpolateError::ComputationError(format!(
-            "B-spline derivative knot count mismatch: expected {}, got {}",
-            new_n + new_k + 1,
-            new_t.len()
-        )));
-    }
-
-    BSpline::new(
-        &new_t.view(),
-        &new_c.view(),
-        new_k,
-        spline.extrapolate_mode(),
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -183,6 +96,13 @@ where
 ///
 /// Each segment is  `a + b*(x - x_i) + c*(x - x_i)^2 + d*(x - x_i)^3`.
 /// `order` must be in `[1, 4]`; order >= 4 yields the zero polynomial.
+///
+/// The differentiated coefficients are formed in extended-exponent arithmetic, so the
+/// result is right also when one of them is not representable (its entry in
+/// [`PiecewisePolynomial::coeffs`] is then infinite; the values are unaffected).  The
+/// *input* is a matrix of plain numbers: for an interpolant whose power-basis coefficients
+/// themselves over- or underflow, use the [`Differentiable`] implementation of the
+/// interpolant, which does not go through them.
 pub fn differentiate_piecewise_cubic<F: InterpolationFloat>(
     breakpoints: &Array1<F>,
     coeffs: &Array2<F>,
@@ -190,10 +110,7 @@ pub fn differentiate_piecewise_cubic<F: InterpolationFloat>(
 ) -> InterpolateResult<PiecewisePolynomial<F>> {
     if order == 0 {
         // Return unchanged representation
-        return Ok(PiecewisePolynomial::new(
-            breakpoints.clone(),
-            coeffs.clone(),
-        )?);
+        return PiecewisePolynomial::new(breakpoints.clone(), coeffs.clone());
     }
 
     let n_seg = coeffs.nrows();
@@ -208,55 +125,33 @@ pub fn differentiate_piecewise_cubic<F: InterpolationFloat>(
         ));
     }
 
-    let remaining_cols = if order >= 4 { 0usize } else { 4 - order };
-
-    if remaining_cols == 0 {
+    if order >= 4 {
         // derivative of order >= 4 of a cubic = zero
         let zero_coeffs = Array2::<F>::zeros((n_seg, 1));
-        return Ok(PiecewisePolynomial::new(breakpoints.clone(), zero_coeffs)?);
+        return PiecewisePolynomial::new(breakpoints.clone(), zero_coeffs);
     }
 
-    // Apply derivative `order` times.
-    // After `d` differentiations: the coefficient of x^j becomes (j+d)! / j! * original[j+d]
-    // Working iteratively:
-    let mut work: Array2<F> = Array2::zeros((n_seg, 4));
+    // After `order` differentiations the coefficient of x^j is (j+order)! / j! * c[j+order],
+    // built one differentiation at a time.
+    let cols = 4 - order;
+    let mut power: Vec<Xf<F>> = Vec::with_capacity(n_seg * cols);
     for i in 0..n_seg {
-        for j in 0..4 {
-            work[[i, j]] = coeffs[[i, j]];
-        }
-    }
-
-    let mut current_cols = 4usize;
-    for _ in 0..order {
-        if current_cols <= 1 {
-            let zero_coeffs = Array2::<F>::zeros((n_seg, 1));
-            return Ok(PiecewisePolynomial::new(breakpoints.clone(), zero_coeffs)?);
-        }
-        let new_cols = current_cols - 1;
-        let mut new_work: Array2<F> = Array2::zeros((n_seg, new_cols));
-        for i in 0..n_seg {
-            for j in 0..new_cols {
-                let factor = F::from_usize(j + 1).ok_or_else(|| {
+        let mut work: Vec<Xf<F>> = (0..4).map(|j| Xf::new(coeffs[[i, j]])).collect();
+        for _ in 0..order {
+            let mut next = Vec::with_capacity(work.len() - 1);
+            for (j, &c) in work.iter().enumerate().skip(1) {
+                let factor = F::from_usize(j).ok_or_else(|| {
                     InterpolateError::ComputationError(
                         "Failed to convert derivative factor to float".to_string(),
                     )
                 })?;
-                new_work[[i, j]] = work[[i, j + 1]] * factor;
+                next.push(c * Xf::new(factor));
             }
+            work = next;
         }
-        work = new_work;
-        current_cols = new_cols;
+        power.extend(work);
     }
-
-    // Trim to remaining_cols
-    let mut out: Array2<F> = Array2::zeros((n_seg, current_cols));
-    for i in 0..n_seg {
-        for j in 0..current_cols {
-            out[[i, j]] = work[[i, j]];
-        }
-    }
-
-    Ok(PiecewisePolynomial::new(breakpoints.clone(), out)?)
+    PiecewisePolynomial::from_power_basis(breakpoints.clone(), power, n_seg, cols)
 }
 
 // ---------------------------------------------------------------------------
@@ -268,14 +163,9 @@ use crate::spline::CubicSpline;
 impl<F: InterpolationFloat> Differentiable for CubicSpline<F> {
     type Derivative = PiecewisePolynomial<F>;
 
+    /// The same piecewise polynomial as `spline_calculus::spline_derivative(self, order)`.
     fn derivative(&self, order: usize) -> InterpolateResult<PiecewisePolynomial<F>> {
-        if order == 0 {
-            return Ok(PiecewisePolynomial::new(
-                self.x().clone(),
-                self.coeffs().clone(),
-            )?);
-        }
-        differentiate_piecewise_cubic(self.x(), self.coeffs(), order)
+        crate::spline_calculus::spline_derivative(self, order)
     }
 }
 
@@ -289,17 +179,8 @@ impl<F: InterpolationFloat> Differentiable for AkimaSpline<F> {
     type Derivative = PiecewisePolynomial<F>;
 
     fn derivative(&self, order: usize) -> InterpolateResult<PiecewisePolynomial<F>> {
-        if order == 0 {
-            return Ok(PiecewisePolynomial::new(
-                self.breakpoints_owned(),
-                self.segment_coeffs_owned(),
-            )?);
-        }
-        differentiate_piecewise_cubic(
-            &self.breakpoints_owned(),
-            &self.segment_coeffs_owned(),
-            order,
-        )
+        let (breakpoints, rows) = self.scaled_power_coefficients();
+        piecewise_cubic_from_scaled(breakpoints, &rows).differentiate(order)
     }
 }
 
@@ -314,12 +195,9 @@ impl<F: InterpolationFloat + FromPrimitive> Differentiable for PchipInterpolator
     type Derivative = PiecewisePolynomial<F>;
 
     fn derivative(&self, order: usize) -> InterpolateResult<PiecewisePolynomial<F>> {
-        // Convert PCHIP Hermite representation into piecewise-cubic power-basis coefficients
-        let (breakpoints, cubic_coeffs) = self.to_power_basis_coeffs()?;
-        if order == 0 {
-            return Ok(PiecewisePolynomial::new(breakpoints, cubic_coeffs)?);
-        }
-        differentiate_piecewise_cubic(&breakpoints, &cubic_coeffs, order)
+        // The Hermite pieces in their scaled power form (no division by a power of h)
+        let (breakpoints, rows) = self.scaled_power_coefficients();
+        piecewise_cubic_from_scaled(breakpoints, &rows).differentiate(order)
     }
 }
 
@@ -389,5 +267,44 @@ mod tests {
             let v = d1.evaluate(xi).expect("eval");
             assert!((v - 1.0).abs() < 1e-10, "xi={xi}: derivative={v}");
         }
+    }
+
+    #[test]
+    fn bspline_derivative_above_degree_is_the_zero_function() {
+        // quadratic spline: derivative(3) used to return the 2nd derivative
+        let t = array![0.0f64, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let c = array![1.0f64, 2.0, 4.0];
+        let spline = BSpline::new(&t.view(), &c.view(), 2, ExtrapolateMode::Extrapolate)
+            .expect("Construction failed");
+        for order in [3usize, 4, 7] {
+            let d = Differentiable::derivative(&spline, order).expect("Derivative failed");
+            for x in [0.0, 0.25, 1.0, 1.7] {
+                assert_eq!(d.evaluate(x).expect("eval"), 0.0, "order {order} x {x}");
+            }
+        }
+        // SciPy 1.17.0: BSpline(t, c, 2).derivative(1)(0.25) = 2.5
+        let d1 = Differentiable::derivative(&spline, 1).expect("Derivative failed");
+        assert!((d1.evaluate(0.25).expect("eval") - 2.5).abs() < 1e-14);
+    }
+
+    /// Knots 1e-17 apart (below the machine epsilon) are not repeated knots.
+    /// SciPy 1.17.0: `b = BSpline(1e-17 * [0,0,0,.5,1,1,1], [1,3,2,5], 2)`;
+    /// `b.derivative(1)(2.5e-18) = 3e17`, `b.derivative(2)(2.5e-18) = -2e35`,
+    /// `b(2.5e-18) = 2.375`, `b.derivative(1)(1e-17) = 1.2e18`.
+    #[test]
+    fn bspline_derivative_with_tiny_knot_spacing_matches_scipy() {
+        let sc = 1e-17f64;
+        let t = array![0.0f64, 0.0, 0.0, 0.5 * sc, sc, sc, sc];
+        let c = array![1.0f64, 3.0, 2.0, 5.0];
+        let spline = BSpline::new(&t.view(), &c.view(), 2, ExtrapolateMode::Extrapolate)
+            .expect("Construction failed");
+        let x = 0.25 * sc;
+        let d1 = Differentiable::derivative(&spline, 1).expect("Derivative failed");
+        let d2 = Differentiable::derivative(&spline, 2).expect("Derivative failed");
+        let rel = |got: f64, want: f64| ((got - want) / want).abs();
+        assert!(rel(d1.evaluate(x).expect("eval"), 3e17) < 1e-12);
+        assert!(rel(d2.evaluate(x).expect("eval"), -2e35) < 1e-12);
+        assert!(rel(spline.evaluate(x).expect("eval"), 2.375) < 1e-12);
+        assert!(rel(d1.evaluate(sc).expect("eval"), 1.2e18) < 1e-12);
     }
 }

@@ -10,7 +10,8 @@
 //! - Euler numbers
 
 use crate::error::{SpecialError, SpecialResult};
-use crate::gamma::gamma;
+use crate::gamma::real_kernels::recip_beta_scaled;
+use crate::gamma::{gamma, gamma_ratio};
 use std::f64::consts::PI;
 
 /// Computes the factorial of a non-negative integer.
@@ -195,19 +196,22 @@ pub fn binomial(n: u32, k: u32) -> SpecialResult<f64> {
     // Use symmetry: C(n,k) = C(n,n-k)
     let k = if k > n - k { n - k } else { k };
 
-    // For small values, use direct calculation to avoid precision issues
-    if n <= 30 {
+    // Direct product for small k (k roundings), otherwise through the beta
+    // function, C(n, k) = [1/B(n − k + 1, k + 1)] / (n + 1), which neither
+    // overflows in intermediate steps (n! itself overflows for n > 170) nor
+    // loses accuracy (relative error ≤ ~1e-15)
+    if n <= 30 || k <= 25 {
         let mut result = 1.0;
         for i in 0..k {
             result = result * (n - i) as f64 / (i + 1) as f64;
         }
         Ok(result)
     } else {
-        // Use gamma function for larger values
-        let n_fact = gamma((n + 1) as f64);
-        let k_fact = gamma((k + 1) as f64);
-        let nk_fact = gamma((n - k + 1) as f64);
-        Ok(n_fact / (k_fact * nk_fact))
+        Ok(recip_beta_scaled(
+            f64::from(n - k + 1),
+            f64::from(k + 1),
+            f64::from(n) + 1.0,
+        ))
     }
 }
 
@@ -244,18 +248,19 @@ pub fn permutations(n: u32, k: u32) -> SpecialResult<f64> {
         return Ok(1.0);
     }
 
-    // For small values, use direct calculation
-    if n <= 30 {
+    // Direct product for small k, otherwise Γ(n + 1)/Γ(n − k + 1) without
+    // forming the (possibly overflowing) factorials separately
+    if n <= 30 || k <= 30 {
         let mut result = 1.0;
         for i in 0..k {
             result *= (n - i) as f64;
         }
         Ok(result)
     } else {
-        // Use gamma function for larger values
-        let n_fact = gamma((n + 1) as f64);
-        let nk_fact = gamma((n - k + 1) as f64);
-        Ok(n_fact / nk_fact)
+        let top = f64::from(n) + 1.0;
+        let bottom = f64::from(n - k) + 1.0;
+        let ratio: f64 = gamma_ratio(top, bottom)?;
+        Ok(ratio)
     }
 }
 
@@ -683,31 +688,13 @@ fn efficient_binomial(n: u32, k: u32) -> SpecialResult<f64> {
     // Use symmetry to reduce computation
     let k_use = if k > n - k { n - k } else { k };
 
-    // For larger values, use logarithmic computation to avoid overflow
-    if n > 30 {
-        use crate::gamma::gamma;
-
-        // C(n,k) = Γ(n+1) / (Γ(k+1) * Γ(n-k+1))
-        let ln_result = (gamma((n + 1) as f64).ln())
-            - (gamma((k_use + 1) as f64).ln())
-            - (gamma((n - k_use + 1) as f64).ln());
-
-        if ln_result > 700.0 {
-            return Err(SpecialError::OverflowError(
-                "Binomial coefficient too large".to_string(),
-            ));
-        }
-
-        Ok(ln_result.exp())
-    } else {
-        // Use the standard multiplication approach for smaller values
-        let mut result = 1.0;
-        for i in 0..k_use {
-            result *= (n - i) as f64;
-            result /= (i + 1) as f64;
-        }
-        Ok(result)
+    let result = binomial(n, k_use)?;
+    if result.is_infinite() {
+        return Err(SpecialError::OverflowError(
+            "Binomial coefficient too large".to_string(),
+        ));
     }
+    Ok(result)
 }
 
 /// Combination function - alias for binomial coefficient
@@ -829,6 +816,37 @@ mod tests {
             binomial(10, 3).expect("test/example should not fail"),
             binomial(10, 7).expect("test/example should not fail")
         );
+    }
+
+    /// Large arguments: n! overflows for n > 170, but C(n, k) and P(n, k)
+    /// stay finite much longer (reference values: mpmath, 40 digits).
+    #[test]
+    fn test_binomial_permutations_large_arguments() {
+        let cases_c = [
+            (200_u32, 2_u32, 19900.0),
+            (200, 100, 9.054_851_465_610_328e58),
+            (1000, 500, 2.702_882_409_454_365_5e299),
+            (1029, 514, 1.429_820_686_498_904e308),
+        ];
+        for (n, k, want) in cases_c {
+            let got = binomial(n, k).expect("finite binomial");
+            assert!(
+                ((got - want) / want).abs() <= 4e-15,
+                "binomial({n}, {k}) = {got:e}, want {want:e}"
+            );
+        }
+        assert_eq!(binomial(1030, 515).expect("overflow"), f64::INFINITY);
+        let cases_p = [
+            (200_u32, 40_u32, 1.672_755_241_355_399e90),
+            (500, 100, 1.905_435_961_338_532_3e265),
+        ];
+        for (n, k, want) in cases_p {
+            let got = permutations(n, k).expect("finite permutations");
+            assert!(
+                ((got - want) / want).abs() <= 4e-15,
+                "permutations({n}, {k}) = {got:e}, want {want:e}"
+            );
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@
 
 use crate::error::{InterpolateError, InterpolateResult};
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
+use scirs2_core::numeric::erf::{norm_cdf_generic, norm_isf_generic, norm_ppf_generic};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use scirs2_core::random::{rngs::StdRng, Rng, RngExt, SeedableRng};
 use std::fmt::{Debug, Display};
@@ -536,6 +537,8 @@ where
     }
 
     /// Predict with confidence and prediction bands
+    // the public return type is kept verbatim (an alias would change the documented signature)
+    #[allow(clippy::type_complexity)]
     pub fn predict_with_bands(
         &self,
         x_new: &ArrayView1<F>,
@@ -926,6 +929,29 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_bca_inverse_normal_cdf_matches_scipy() {
+        // Truth (SciPy 1.17.0):
+        //   python3 -c "import scipy.stats as st; [print(repr(float(st.norm.ppf(p)))) for p in
+        //   (0.975, 0.5 + 1e-6, 1e-10)]"
+        let bca = BcaBootstrap::<f64>::new(10, 0.95, None);
+        let cases = [
+            (0.975_f64, 1.959_963_984_540_054_f64),
+            (0.5 + 1e-6, 2.506_628_274_705_705_2e-6),
+            (1e-10, -6.361_340_902_404_056),
+        ];
+        for (p, want) in cases {
+            let got = bca.inverse_normal_cdf(p).expect("infallible");
+            assert!(
+                ((got - want) / want).abs() < 1e-12,
+                "inverse_normal_cdf({p:e}) = {got:e}, want {want:e}"
+            );
+        }
+        // Degenerate bootstrap proportions keep contributing a zero bias correction.
+        assert_eq!(bca.inverse_normal_cdf(0.0).expect("infallible"), 0.0);
+        assert_eq!(bca.inverse_normal_cdf(1.0).expect("infallible"), 0.0);
+    }
     // use approx::assert_abs_diff_eq;
 
     #[test]
@@ -1121,7 +1147,7 @@ where
                     j.min(n - 1)
                 } else if i >= n - half_window {
                     // Handle right boundary
-                    (n - self.window_length + j).max(0).min(n - 1)
+                    (n - self.window_length + j).min(n - 1)
                 } else {
                     // Normal case
                     i - half_window + j
@@ -1274,7 +1300,7 @@ where
         let alpha = (F::one() - self.confidence_level)
             / F::from_f64(2.0).expect("Failed to convert f64 to target float type");
         let z_alpha = self.inverse_normal_cdf(alpha)?;
-        let z_1_alpha = self.inverse_normal_cdf(F::one() - alpha)?;
+        let z_1_alpha = self.inverse_normal_sf(alpha)?;
 
         let mut lower = Array1::<F>::zeros(n_pred);
         let mut upper = Array1::<F>::zeros(n_pred);
@@ -1398,25 +1424,27 @@ where
         Ok(acceleration)
     }
 
-    /// Simplified normal CDF approximation
+    /// Standard normal CDF `Phi(x)` (accurate in both tails, via `scirs2-core`).
     fn normal_cdf(&self, x: F) -> InterpolateResult<F> {
-        // Simplified approximation - would use proper implementation in practice
-        let result = (F::one()
-            + (x / F::from_f64(1.414).expect("Failed to convert f64 to target float type")).tanh())
-            / F::from_f64(2.0).expect("Failed to convert f64 to target float type");
-        Ok(result)
+        Ok(norm_cdf_generic(x))
     }
 
-    /// Simplified inverse normal CDF approximation
+    /// Inverse standard normal CDF `Phi^-1(p)` (accurate to a few ulps).
+    ///
+    /// Degenerate bootstrap proportions (`p <= 0` or `p >= 1`, where `Phi^-1` is infinite)
+    /// contribute a zero correction, as before.
     fn inverse_normal_cdf(&self, p: F) -> InterpolateResult<F> {
-        // Very simplified approximation - would use proper implementation
         if p <= F::zero() || p >= F::one() {
             return Ok(F::zero());
         }
+        Ok(norm_ppf_generic(p))
+    }
 
-        // Rough approximation using atanh
-        let x =
-            F::from_f64(2.0).expect("Failed to convert f64 to target float type") * p - F::one();
-        Ok(F::from_f64(1.414).expect("Failed to convert f64 to target float type") * x.atanh())
+    /// Upper-tail quantile `Phi^-1(1 - q)` computed without forming `1 - q`; zero outside (0, 1).
+    fn inverse_normal_sf(&self, q: F) -> InterpolateResult<F> {
+        if q <= F::zero() || q >= F::one() {
+            return Ok(F::zero());
+        }
+        Ok(norm_isf_generic(q))
     }
 }

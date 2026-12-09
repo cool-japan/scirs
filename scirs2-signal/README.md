@@ -4,13 +4,13 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](../LICENSE)
 [![Documentation](https://img.shields.io/docsrs/scirs2-signal)](https://docs.rs/scirs2-signal)
 [![Status](https://img.shields.io/badge/status-stable-brightgreen)]()
-[![Version](https://img.shields.io/badge/version-0.6.5-green)]()
+[![Version](https://img.shields.io/badge/version-0.6.6-green)]()
 
 **Production-ready signal processing for Rust** — part of the [SciRS2](https://github.com/cool-japan/scirs) scientific computing ecosystem.
 
 `scirs2-signal` provides a comprehensive signal processing toolkit modelled after SciPy's `signal` module, going considerably further: matched filtering, CFAR detection, a full Kalman filter family (standard/EKF/UKF/ensemble/information/particle), MFCC and cepstral analysis, EMD/HHT, compressed sensing (OMP/basis pursuit/LASSO/CoSaMP), blind source separation (ICA/BSS, NMF audio), and system identification (ARX, N4SID). The Savitzky-Golay polynomial smoother (`savgol`) was re-enabled and validated in the v0.5.0 stub-check sweep. Note: the Kalman, compressed-sensing, and BSS modules, plus a class-based `ShortTimeFFT`-style STFT port, existed as source since earlier releases but had no `mod` declaration anywhere in `lib.rs` — they were only wired into the compiled crate as of v0.6.5 (see below); matched filtering/CFAR (`radar`) was in the same position.
 
-Tested: 1489/1489 tests passing with default features, 1489/1489 with `--all-features` (verified 2026-07-15, predates the v0.6.5 file wiring/deletion below — the exact count has shifted and has not been re-measured for this docs pass).
+Tested: 1901/1901 tests passing with default features, 1901/1901 with `--all-features` (verified 2026-12-08, after the v0.6.5 file wiring/deletion); 412 doc tests pass.
 
 **v0.6.3:** fixed two correctness bugs — `eigenvalues_francis_qr` (`src/phase_estimation/esprit.rs`, used by ESPRIT phase estimation) had a wrong bulge-term index and a right-multiply loop one row short in its double-shift QR, letting eigenvalues silently drift from the input matrix's; and `n4sid_estimate` (`src/system_identification/n4sid.rs`) now solves its least-squares steps through an SVD-based minimum-norm solve (new `pseudoinverse_product`) instead of normal equations, which previously returned silently-bogus huge-norm solutions for rank-deficient (non-persistently-exciting) inputs instead of erroring.
 
@@ -20,13 +20,15 @@ Tested: 1489/1489 tests passing with default features, 1489/1489 with `--all-fea
 
 ---
 
+**0.6.6:** the system-identification residual tests (whiteness, independence, normality, cross-correlation), the multitaper F-test tail and the `sysid_enhanced::statistics` chi-square p-values (`ljung_box_test`, `jarque_bera_test`) are exact, and the confidence-interval critical values of recursive identification and ARMA estimation use `norm_isf(alpha/2)` from `scirs2_core::numeric`. See CHANGELOG.md `[0.6.6]`.
+
 ## Overview
 
 Signal processing tasks range from basic filtering and spectral analysis through advanced topics such as sparse recovery, time-frequency representations, source separation, and system identification. `scirs2-signal` covers the full spectrum in a unified, type-safe Rust API with no C or Fortran dependencies.
 
 ---
 
-## Feature List (v0.6.5)
+## Feature List (v0.6.6)
 
 ### Filter Design & Application
 - **IIR filters**: Butterworth, Chebyshev I/II, Elliptic, Bessel — analog prototype design and digital transformation
@@ -194,7 +196,7 @@ Signal processing tasks range from basic filtering and spectral analysis through
 
 ```toml
 [dependencies]
-scirs2-signal = "0.6.5"
+scirs2-signal = "0.6.6"
 ```
 
 ### Butterworth Low-Pass Filter

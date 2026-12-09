@@ -5,13 +5,19 @@
 //! accessing properties of constrained splines.
 
 use crate::bspline::BSpline;
-use crate::error::InterpolateResult;
-use scirs2_core::numeric::{Float, FromPrimitive};
+use crate::error::{InterpolateError, InterpolateResult};
+use scirs2_core::numeric::{Float, FromPrimitive, ToPrimitive};
 use std::fmt::{Debug, Display};
 
 use super::builder::FittingMethod;
-use super::types::{ConstrainedSpline, Constraint, ConstraintType};
+use super::types::{ConstrainedSpline, Constraint, ConstraintType, FitDiagnostics};
 use scirs2_core::ndarray::ArrayView1;
+
+fn conversion_error() -> InterpolateError {
+    InterpolateError::ComputationError(
+        "numeric conversion failed while checking constraints".to_string(),
+    )
+}
 
 impl<T> ConstrainedSpline<T>
 where
@@ -43,8 +49,6 @@ where
     /// # Examples
     ///
     /// ```
-    /// # #[cfg(feature = "linalg")]
-    /// # {
     /// use scirs2_core::ndarray::array;
     /// use scirs2_interpolate::constrained::{ConstrainedSpline, Constraint};
     /// use scirs2_interpolate::bspline::ExtrapolateMode;
@@ -62,7 +66,6 @@ where
     /// ).expect("Operation failed");
     ///
     /// let value = spline.evaluate(2.5).expect("Operation failed");
-    /// # }
     /// ```
     pub fn evaluate(&self, x: T) -> InterpolateResult<T> {
         self.bspline.evaluate(x)
@@ -115,38 +118,59 @@ where
         x: T,
         parameter: Option<T>,
     ) -> InterpolateResult<bool> {
-        match constraint_type {
-            ConstraintType::MonotoneIncreasing => {
-                let derivative = self.derivative(x, 1)?;
-                Ok(derivative >= -T::epsilon())
-            }
-            ConstraintType::MonotoneDecreasing => {
-                let derivative = self.derivative(x, 1)?;
-                Ok(derivative <= T::epsilon())
-            }
-            ConstraintType::Convex => {
-                let second_derivative = self.derivative(x, 2)?;
-                Ok(second_derivative >= -T::epsilon())
-            }
-            ConstraintType::Concave => {
-                let second_derivative = self.derivative(x, 2)?;
-                Ok(second_derivative <= T::epsilon())
-            }
-            ConstraintType::Positive => {
-                let value = self.evaluate(x)?;
-                Ok(value >= -T::epsilon())
-            }
-            ConstraintType::UpperBound => {
-                let value = self.evaluate(x)?;
-                let bound = parameter.unwrap_or(T::one());
-                Ok(value <= bound + T::epsilon())
-            }
-            ConstraintType::LowerBound => {
-                let value = self.evaluate(x)?;
-                let bound = parameter.unwrap_or(T::zero());
-                Ok(value >= bound - T::epsilon())
+        let violation = self.calculate_constraint_violation(constraint_type, x, parameter)?;
+        Ok(violation <= self.violation_tolerance(constraint_type, parameter)?)
+    }
+
+    /// Rounding-level tolerance for sampled constraint checks: `1e-9` times the size of the
+    /// quantity that is constrained (the coefficients of the value / derivative spline, and
+    /// the bound for bound constraints).
+    fn violation_tolerance(
+        &self,
+        constraint_type: ConstraintType,
+        parameter: Option<T>,
+    ) -> InterpolateResult<T> {
+        let order = match constraint_type {
+            ConstraintType::MonotoneIncreasing | ConstraintType::MonotoneDecreasing => 1,
+            ConstraintType::Convex | ConstraintType::Concave => 2,
+            _ => 0,
+        };
+        let spline = if order == 0 {
+            self.bspline.clone()
+        } else {
+            self.bspline.derivative_bspline(order)?
+        };
+        let mut scale = spline
+            .coefficients()
+            .iter()
+            .fold(T::zero(), |m, v| m.max(v.abs()));
+        // rounding noise of the derivative of order `order` is of size |c| / h^order, where h
+        // is the smallest knot span
+        let knots = self.bspline.knot_vector();
+        let mut h_min = T::infinity();
+        for i in 1..knots.len() {
+            let d = knots[i] - knots[i - 1];
+            if d > T::zero() && d < h_min {
+                h_min = d;
             }
         }
+        let c_max = self
+            .bspline
+            .coefficients()
+            .iter()
+            .fold(T::zero(), |m, v| m.max(v.abs()));
+        if h_min.is_finite() {
+            let mut noise = c_max;
+            for _ in 0..order {
+                noise /= h_min;
+            }
+            scale = scale.max(noise);
+        }
+        if let Some(p) = parameter {
+            scale = scale.max(p.abs());
+        }
+        let factor = T::from_f64(1e-9).ok_or_else(conversion_error)?;
+        Ok(scale * factor + T::min_positive_value())
     }
 
     /// Get the list of constraints applied to the spline
@@ -181,8 +205,6 @@ where
     /// # Examples
     ///
     /// ```
-    /// # #[cfg(feature = "linalg")]
-    /// # {
     /// use scirs2_core::ndarray::array;
     /// use scirs2_interpolate::constrained::{ConstrainedSpline, Constraint};
     /// use scirs2_interpolate::bspline::ExtrapolateMode;
@@ -201,7 +223,6 @@ where
     ///
     /// let x_eval = array![1.5, 2.5, 3.5];
     /// let derivatives = spline.derivative_array(&x_eval.view(), 1).expect("Operation failed");
-    /// # }
     /// ```
     pub fn derivative_array(
         &self,
@@ -233,8 +254,6 @@ where
     /// # Examples
     ///
     /// ```
-    /// # #[cfg(feature = "linalg")]
-    /// # {
     /// use scirs2_core::ndarray::array;
     /// use scirs2_interpolate::constrained::{ConstrainedSpline, Constraint};
     /// use scirs2_interpolate::bspline::ExtrapolateMode;
@@ -256,7 +275,6 @@ where
     /// let function_value = derivatives[0];
     /// let first_deriv = derivatives[1];
     /// let second_deriv = derivatives[2];
-    /// # }
     /// ```
     pub fn derivatives_all(&self, x: T, maxorder: usize) -> InterpolateResult<Vec<T>> {
         let mut derivatives = Vec::with_capacity(maxorder + 1);
@@ -288,9 +306,7 @@ where
     ///
     /// # Examples
     ///
-    /// ```no_run
-    /// # #[cfg(feature = "linalg")]
-    /// # {
+    /// ```
     /// use scirs2_core::ndarray::array;
     /// use scirs2_interpolate::constrained::{ConstrainedSpline, Constraint};
     /// use scirs2_interpolate::bspline::ExtrapolateMode;
@@ -310,12 +326,9 @@ where
     /// // Create a spline representing the first derivative
     /// let derivative_spline = spline.derivative_spline(1).expect("Operation failed");
     /// let slope_at_2_5 = derivative_spline.evaluate(2.5).expect("Operation failed");
-    /// # }
     /// ```
     pub fn derivative_spline(&self, order: usize) -> InterpolateResult<BSpline<T>> {
-        Err(crate::error::InterpolateError::NotImplemented(
-            "derivative_spline method is not available for constrained splines".to_string(),
-        ))
+        self.bspline.derivative_bspline(order)
     }
 
     /// Create a new spline representing the antiderivative (indefinite integral) of this constrained spline
@@ -335,8 +348,6 @@ where
     /// # Examples
     ///
     /// ```
-    /// # #[cfg(feature = "linalg")]
-    /// # {
     /// use scirs2_core::ndarray::array;
     /// use scirs2_interpolate::constrained::{ConstrainedSpline, Constraint};
     /// use scirs2_interpolate::bspline::ExtrapolateMode;
@@ -356,7 +367,6 @@ where
     /// // Create the antiderivative (should be approximately linear)
     /// let antiderivative = spline.antiderivative_spline(1).expect("Operation failed");
     /// let integral_at_3 = antiderivative.evaluate(3.0).expect("Operation failed"); // Should be ~3.0
-    /// # }
     /// ```
     pub fn antiderivative_spline(&self, order: usize) -> InterpolateResult<BSpline<T>> {
         self.bspline.antiderivative(order)
@@ -380,8 +390,6 @@ where
     /// # Examples
     ///
     /// ```
-    /// # #[cfg(feature = "linalg")]
-    /// # {
     /// use scirs2_core::ndarray::array;
     /// use scirs2_interpolate::constrained::{ConstrainedSpline, Constraint};
     /// use scirs2_interpolate::bspline::ExtrapolateMode;
@@ -400,7 +408,6 @@ where
     ///
     /// // Integrate from 0 to 3 (should be approximately x^3/3 = 9.0)
     /// let integral = spline.integrate(0.0, 3.0).expect("Operation failed");
-    /// # }
     /// ```
     pub fn integrate(&self, a: T, b: T) -> InterpolateResult<T> {
         self.bspline.integrate(a, b)
@@ -408,13 +415,16 @@ where
 
     /// Validate that all constraints are satisfied across the spline domain
     ///
-    /// This method checks that the constrained spline actually satisfies all of its
-    /// specified constraints across the entire domain or specified subregions.
-    /// This is useful for verification after fitting or for debugging constraint violations.
+    /// The guarantee of a constrained spline comes from its coefficients (the linear
+    /// inequalities of the [module documentation](super) hold, see
+    /// [`ConstrainedSpline::check_coefficient_conditions`]).  This method checks both: the
+    /// coefficient conditions and, as an independent report, the constraints at
+    /// `num_checkpoints` equally spaced points of every constraint region.
     ///
     /// # Arguments
     ///
-    /// * `num_check_points` - Number of points to check across each constraint region
+    /// * `num_check_points` - Number of points to check across each constraint region (at
+    ///   least 2)
     ///
     /// # Returns
     ///
@@ -424,8 +434,6 @@ where
     /// # Examples
     ///
     /// ```
-    /// # #[cfg(feature = "linalg")]
-    /// # {
     /// use scirs2_core::ndarray::array;
     /// use scirs2_interpolate::constrained::{ConstrainedSpline, Constraint};
     /// use scirs2_interpolate::bspline::ExtrapolateMode;
@@ -445,25 +453,28 @@ where
     /// // Verify that the monotonicity constraint is satisfied
     /// let is_valid = spline.validate_constraints(50).expect("Operation failed");
     /// assert!(is_valid, "Monotonicity constraint should be satisfied");
-    /// # }
     /// ```
     pub fn validate_constraints(&self, num_checkpoints: usize) -> InterpolateResult<bool> {
-        // Get the domain bounds from the underlying B-spline
-        let knots = self.bspline.knot_vector();
-        let domain_start = knots[self.bspline.degree()];
-        let domain_end = knots[knots.len() - self.bspline.degree() - 1];
+        if num_checkpoints < 2 {
+            return Err(InterpolateError::invalid_input(
+                "at least 2 check points are required".to_string(),
+            ));
+        }
+        if !self.check_coefficient_conditions()? {
+            return Ok(false);
+        }
+        let (domain_start, domain_end) = self.bspline.domain();
 
         for constraint in &self.constraints {
             // Determine the region to check for this constraint
-            let check_start = constraint.x_min.unwrap_or(domain_start);
-            let check_end = constraint.x_max.unwrap_or(domain_end);
+            let check_start = constraint.x_min.unwrap_or(domain_start).max(domain_start);
+            let check_end = constraint.x_max.unwrap_or(domain_end).min(domain_end);
 
-            // Generate check _points across the constraint region
             let step = (check_end - check_start)
-                / T::from_usize(num_checkpoints - 1).expect("Operation failed");
+                / T::from_usize(num_checkpoints - 1).ok_or_else(conversion_error)?;
 
             for i in 0..num_checkpoints {
-                let x = check_start + T::from_usize(i).expect("Operation failed") * step;
+                let x = check_start + T::from_usize(i).ok_or_else(conversion_error)? * step;
 
                 if !self.check_constraint(constraint.constraint_type, x, constraint.parameter)? {
                     return Ok(false);
@@ -472,6 +483,94 @@ where
         }
 
         Ok(true)
+    }
+
+    /// Check the coefficient conditions that guarantee every constraint on its whole region
+    ///
+    /// For every constraint the linear inequalities on the B-spline coefficients of the
+    /// [module documentation](super) (derivative coefficients `>= 0` for monotonicity, second
+    /// derivative coefficients `>= 0` for convexity, the coefficients themselves for
+    /// positivity and bounds) are evaluated for this spline's knots and coefficients.  They
+    /// are sufficient for the constraint to hold at every point of the region, not only at
+    /// samples.  The tolerance is `1e-9` relative to the size of the terms of each condition
+    /// (rounding level).
+    pub fn check_coefficient_conditions(&self) -> InterpolateResult<bool> {
+        Ok(self
+            .coefficient_violations()?
+            .iter()
+            .all(|&(_, v)| v <= 0.0))
+    }
+
+    /// Per constraint: the largest violation of its coefficient conditions in units of the
+    /// tolerance of [`ConstrainedSpline::check_coefficient_conditions`] (a value `<= 0`
+    /// means satisfied, `> 0` violated).
+    pub(crate) fn coefficient_violations(&self) -> InterpolateResult<Vec<(usize, f64)>> {
+        let t: Vec<f64> = self
+            .bspline
+            .knot_vector()
+            .iter()
+            .map(|v| v.to_f64().ok_or_else(conversion_error))
+            .collect::<InterpolateResult<_>>()?;
+        let c: Vec<f64> = self
+            .bspline
+            .coefficients()
+            .iter()
+            .map(|v| v.to_f64().ok_or_else(conversion_error))
+            .collect::<InterpolateResult<_>>()?;
+        let k = self.bspline.degree();
+        let m = c.len();
+        let cmax = c.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
+        let lo = t[k];
+        let hi = t[m];
+        let mut out = Vec::with_capacity(self.constraints.len());
+        for (ci, con) in self.constraints.iter().enumerate() {
+            let a = match con.x_min {
+                Some(v) => v.to_f64().ok_or_else(conversion_error)?.max(lo),
+                None => lo,
+            };
+            let b = match con.x_max {
+                Some(v) => v.to_f64().ok_or_else(conversion_error)?.min(hi),
+                None => hi,
+            };
+            let bound = match con.constraint_type {
+                ConstraintType::Positive => 0.0,
+                ConstraintType::UpperBound | ConstraintType::LowerBound => match con.parameter {
+                    Some(p) => p.to_f64().ok_or_else(conversion_error)?,
+                    None => 0.0,
+                },
+                _ => 0.0,
+            };
+            let rows = if a < b {
+                super::solver::coefficient_rows(&t, k, m, con.constraint_type, a, b, bound)
+            } else {
+                Vec::new()
+            };
+            let mut worst = f64::NEG_INFINITY;
+            for (_, row, rhs) in &rows {
+                let mut val = 0.0;
+                let mut mag = 0.0;
+                for j in 0..m {
+                    val += row[j] * c[j];
+                    mag += (row[j] * c[j]).abs();
+                }
+                let rnorm = row.iter().map(|v| v * v).sum::<f64>().sqrt();
+                let tol = 1e-9 * (mag.max(cmax * rnorm) + rhs.abs()) + f64::MIN_POSITIVE;
+                worst = worst.max((rhs - val) / tol);
+            }
+            if worst == f64::NEG_INFINITY {
+                worst = -1.0;
+            }
+            // report in units of the tolerance, shifted so that "exactly at the tolerance" is 0
+            out.push((ci, worst - 1.0));
+        }
+        Ok(out)
+    }
+
+    /// Diagnostics of the quadratic program that produced the coefficients: optimal
+    /// objective, active constraints (conditions that hold with equality) and the
+    /// KKT certificate residual
+    pub fn diagnostics(&self) -> &FitDiagnostics {
+        &self.diagnostics
     }
 
     /// Get summary statistics about constraint satisfaction across the domain
@@ -490,27 +589,30 @@ where
         &self,
         num_check_points: usize,
     ) -> InterpolateResult<ConstraintSatisfactionSummary<T>> {
+        if num_check_points < 2 {
+            return Err(InterpolateError::invalid_input(
+                "at least 2 check points are required".to_string(),
+            ));
+        }
         let mut summary = ConstraintSatisfactionSummary::new();
-
-        // Get the domain bounds from the underlying B-spline
-        let knots = self.bspline.knot_vector();
-        let domain_start = knots[self.bspline.degree()];
-        let domain_end = knots[knots.len() - self.bspline.degree() - 1];
+        let (domain_start, domain_end) = self.bspline.domain();
+        let coefficient_status = self.coefficient_violations()?;
 
         for (constraint_idx, constraint) in self.constraints.iter().enumerate() {
             // Determine the region to check for this constraint
-            let check_start = constraint.x_min.unwrap_or(domain_start);
-            let check_end = constraint.x_max.unwrap_or(domain_end);
+            let check_start = constraint.x_min.unwrap_or(domain_start).max(domain_start);
+            let check_end = constraint.x_max.unwrap_or(domain_end).min(domain_end);
 
             let step = (check_end - check_start)
-                / T::from_usize(num_check_points - 1).expect("Operation failed");
+                / T::from_usize(num_check_points - 1).ok_or_else(conversion_error)?;
 
+            let tol = self.violation_tolerance(constraint.constraint_type, constraint.parameter)?;
             let mut violations = 0;
             let mut max_violation = T::zero();
             let mut max_violation_location = check_start;
 
             for i in 0..num_check_points {
-                let x = check_start + T::from_usize(i).expect("Operation failed") * step;
+                let x = check_start + T::from_usize(i).ok_or_else(conversion_error)? * step;
 
                 // Calculate violation magnitude
                 let violation = self.calculate_constraint_violation(
@@ -519,7 +621,7 @@ where
                     constraint.parameter,
                 )?;
 
-                if violation > T::epsilon() {
+                if violation > tol {
                     violations += 1;
                     if violation > max_violation {
                         max_violation = violation;
@@ -535,8 +637,13 @@ where
                 max_violation,
                 max_violation_location,
                 satisfaction_rate: T::one()
-                    - T::from_usize(violations).expect("Operation failed")
-                        / T::from_usize(num_check_points).expect("Operation failed"),
+                    - T::from_usize(violations).ok_or_else(conversion_error)?
+                        / T::from_usize(num_check_points).ok_or_else(conversion_error)?,
+                coefficient_conditions_hold: coefficient_status
+                    .iter()
+                    .find(|(i, _)| *i == constraint_idx)
+                    .map(|(_, v)| *v <= 0.0)
+                    .unwrap_or(true),
             });
         }
 
@@ -606,7 +713,7 @@ impl<T: Float + FromPrimitive + Debug + Display> ConstraintSatisfactionSummary<T
     pub fn all_satisfied(&self) -> bool {
         self.constraint_violations
             .iter()
-            .all(|info| info.total_violations == 0)
+            .all(|info| info.total_violations == 0 && info.coefficient_conditions_hold)
     }
 
     /// Get the overall satisfaction rate (0.0 = all violated, 1.0 = all satisfied)
@@ -621,7 +728,7 @@ impl<T: Float + FromPrimitive + Debug + Display> ConstraintSatisfactionSummary<T
             .map(|info| info.satisfaction_rate)
             .fold(T::zero(), |acc, rate| acc + rate);
 
-        total_rate / T::from_usize(self.constraint_violations.len()).expect("Operation failed")
+        total_rate / T::from_usize(self.constraint_violations.len()).unwrap_or_else(T::one)
     }
 }
 
@@ -645,4 +752,8 @@ pub struct ConstraintViolationInfo<T: Float + FromPrimitive + Debug + Display> {
 
     /// Fraction of points where constraint is satisfied (0.0 to 1.0)
     pub satisfaction_rate: T,
+
+    /// Whether the coefficient conditions that guarantee the constraint everywhere on its
+    /// region hold (see [`ConstrainedSpline::check_coefficient_conditions`])
+    pub coefficient_conditions_hold: bool,
 }

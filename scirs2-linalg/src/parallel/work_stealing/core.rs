@@ -1,15 +1,31 @@
 //! Core types and enums for the work-stealing scheduler
 //!
-//! This module contains the fundamental data structures and types used
-//! by the work-stealing scheduler implementation.
+//! This module contains the data structures used by
+//! [`WorkStealingScheduler`](super::WorkStealingScheduler), which runs
+//! submitted work items on a dedicated Rayon pool (Rayon provides the work
+//! stealing; see `crate::parallel::worker_pool`).
 
+use scirs2_core::ndarray::{Array1, Array2};
 use std::time::Duration;
 
-/// Type alias for complex work item types used in QR decomposition
-use scirs2_core::ndarray::{Array1, Array2};
+/// Type alias for complex work item types used in QR decomposition.
+///
+/// Kept only for source compatibility: the QR kernels now run on Rayon
+/// pools and no longer build work items.
+#[deprecated(
+    since = "0.6.6",
+    note = "unused: nothing in scirs2-linalg builds QR work items any more (the kernels run on Rayon pools)"
+)]
 pub type QRWorkItem<F> = super::WorkItem<(usize, Array1<F>, Array2<F>)>;
 
-/// Type alias for complex work item types used in band matrix solving
+/// Type alias for complex work item types used in band matrix solving.
+///
+/// Kept only for source compatibility: the band solver now runs on Rayon
+/// pools and no longer builds work items.
+#[deprecated(
+    since = "0.6.6",
+    note = "unused: nothing in scirs2-linalg builds band-solve work items any more (the kernels run on Rayon pools)"
+)]
 pub type BandSolveWorkItem<F> = super::WorkItem<(usize, usize, usize, Array2<F>, Array1<F>)>;
 
 /// Work item for the work-stealing scheduler

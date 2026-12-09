@@ -18,12 +18,48 @@ This abstraction layer serves several purposes:
 The module takes a pragmatic approach:
 
 - When `parallel` feature is enabled: Directly re-exports `rayon::prelude::*`
-- When `parallel` feature is disabled: Provides trait-compatible sequential fallbacks
+- When `parallel` feature is disabled: The same names are sequential stand-ins
+  built on `std` iterators. The module is compiled in both cases (it was gated
+  on `parallel` until 0.6.6, which left the fallbacks unbuilt and broken).
 
 This design ensures:
 - Zero overhead when using parallel features
-- Full compatibility with existing Rayon code
-- Smooth transition between parallel and sequential execution
+- Full compatibility with existing Rayon code when `parallel` is on
+- The same source compiling and giving the same results with `parallel` off,
+  for the subset below
+
+### What the sequential stand-ins cover
+
+- Entry points: `into_par_iter()`, `par_iter()`, `par_iter_mut()`,
+  `par_chunks()`, `par_chunks_mut()`, `par_windows()`, `par_bridge()` return the
+  corresponding `std` iterator; `par_sort*` sorts in place.
+- Every adapter `std::iter::Iterator` has under the same name and shape (`map`,
+  `filter`, `enumerate`, `zip`, `for_each`, `sum`, `collect`, …).
+- Rayon-only adapters with a sequential meaning: `reduce_with`, `find_any`,
+  `find_first`, `position_any`, `flat_map_iter`, `flatten_iter`, `map_with`,
+  `map_init`, `for_each_with`, `for_each_init`, `with_min_len`, `with_max_len`,
+  `collect_into_vec`.
+- All free functions of the module; `num_threads()` is 1.
+
+### What they do not cover
+
+Code using these compiles only with `parallel`, and the crate that writes it
+gates it on the feature:
+
+- `fold`, `reduce`, `try_fold`, `try_reduce` — Rayon's take an identity closure,
+  `std`'s do not, so they fail to compile rather than change meaning. Use
+  `reduce_with`, `sum` or `parallel_tree_reduce` in code meant for both.
+- Rayon adapters with no stand-in (`chunks`, `update`, `while_some`, …).
+- `ThreadPool` / `ThreadPoolBuilder`.
+- `ndarray`'s own parallel methods (`par_mapv_inplace`, `Zip::par_for_each`,
+  `par_azip!`).
+
+The stand-in traits deliberately declare no method that `Iterator` declares:
+a trait that re-declared `map` would make every `.map(…)` ambiguous in a file
+that glob-imports the module. The module's unit tests run with the same
+expected values in both configurations
+(`cargo nextest run -p scirs2-core --lib parallel_ops` with and without
+`--features parallel`).
 
 ## Usage
 

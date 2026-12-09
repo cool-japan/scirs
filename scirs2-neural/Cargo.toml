@@ -7,10 +7,10 @@ description = "Neural network building blocks module for SciRS2 (scirs2-neural) 
 readme = "README.md"
 license.workspace = true
 repository.workspace = true
-homepage = "https://github.com/cool-japan/scirs"
 documentation = "https://docs.rs/scirs2-neural"
 keywords = ["neural-network", "deep-learning", "scientific", "ai", "machine-learning"]
 categories = ["science", "mathematics", "algorithms"]
+exclude = ["src/layers/test_neural_network_demo"]
 
 [lints]
 workspace = true

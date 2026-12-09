@@ -635,23 +635,10 @@ fn standard_normal_pdf(z: f64) -> f64 {
     (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt()
 }
 
-/// Standard normal CDF Φ(z) using Abramowitz & Stegun 26.2.17 approximation.
+/// Standard normal CDF Φ(z), accurate in both tails
+/// (see `scirs2_core::numeric::erf`).
 fn standard_normal_cdf(z: f64) -> f64 {
-    // Using rational approximation (max error 7.5e-8)
-    if z >= 0.0 {
-        1.0 - standard_normal_cdf_positive(z)
-    } else {
-        standard_normal_cdf_positive(-z)
-    }
-}
-
-fn standard_normal_cdf_positive(z: f64) -> f64 {
-    // Complementary CDF for z >= 0
-    let t = 1.0 / (1.0 + 0.2316419 * z);
-    let poly = t
-        * (0.319381530
-            + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
-    standard_normal_pdf(z) * poly
+    scirs2_core::numeric::erf::norm_cdf(z)
 }
 
 /// Approximate two-sided p-value for t-distribution.
@@ -1038,5 +1025,25 @@ mod tests {
         assert!(metrics.brier_score >= 0.0);
         assert!(metrics.crps >= 0.0);
         assert!(metrics.directional_accuracy >= 0.0 && metrics.directional_accuracy <= 1.0);
+    }
+}
+
+#[cfg(test)]
+mod erf_tail_tests {
+    use super::*;
+
+    fn assert_rel(actual: f64, expected: f64, what: &str) {
+        let rel = ((actual - expected) / expected).abs();
+        assert!(
+            rel < 1e-12,
+            "{what}: got {actual:e}, expected {expected:e}, rel err {rel:e}"
+        );
+    }
+
+    // scipy.stats: float(norm.cdf(-8.0)) -> 6.22096057427174e-16
+    #[test]
+    fn standard_normal_cdf_far_tail_matches_scipy() {
+        assert_rel(standard_normal_cdf(-8.0), 6.22096057427174e-16, "Phi(-8)");
+        assert_rel(standard_normal_cdf(-6.0), 9.865876450376944e-10, "Phi(-6)");
     }
 }

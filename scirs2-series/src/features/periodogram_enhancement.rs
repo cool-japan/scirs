@@ -13,7 +13,7 @@ use std::fmt::Debug;
 
 use super::config::EnhancedPeriodogramConfig;
 use super::frequency::{calculate_simple_periodogram, create_window, WindowTypeInfo};
-use crate::error::Result;
+use crate::error::{Result, TimeSeriesError};
 
 // Periodogram enhancement functions
 //
@@ -177,7 +177,13 @@ where
         2
     };
 
-    let alpha = (1.0 - config.confidence_level).clamp(1e-6, 1.0 - 1e-6);
+    if !(config.confidence_level > 0.0 && config.confidence_level < 1.0) {
+        return Err(TimeSeriesError::InvalidInput(format!(
+            "confidence_level must lie strictly between 0 and 1, got {}",
+            config.confidence_level
+        )));
+    }
+    let alpha = 1.0 - config.confidence_level;
     // chi2_hi: small upper-tail probability -> large quantile -> denominator
     // for the (smaller) lower bound. chi2_lo: the complementary large
     // upper-tail probability -> small quantile -> denominator for the
@@ -856,5 +862,96 @@ mod tests {
         // Not the old hardcoded constants for either scenario.
         assert!((zero_effectiveness - 0.9).abs() > 1e-6);
         assert!((positive_effectiveness - 0.85).abs() > 1e-6);
+    }
+
+    #[test]
+    fn test_periodogram_confidence_level_must_be_a_probability() {
+        for level in [0.0, 1.0, 95.0, -0.5, f64::NAN, f64::INFINITY] {
+            let config = EnhancedPeriodogramConfig {
+                confidence_level: level,
+                ..EnhancedPeriodogramConfig::default()
+            };
+            let result = calculate_periodogram_confidence_intervals(&[1.0_f64, 4.0, 0.25], &config);
+            assert!(result.is_err(), "confidence level {level} was accepted");
+        }
+    }
+
+    #[test]
+    fn test_periodogram_confidence_intervals_match_exact_chi2_quantiles() {
+        // Reference bounds dof * I / chi2_isf(alpha / 2, dof) and
+        // dof * I / chi2_isf(1 - alpha / 2, dof) for I in [1.0, 4.0, 0.25],
+        // alpha = 1 - confidence_level (evaluated in f64), generated with
+        // mpmath at 40 digits (isf by findroot on
+        // gammainc(mpf(dof)/2, x/2, mp.inf, regularized=True)):
+        //   (confidence, dof, [(lower, upper) for each ordinate])
+        #[allow(clippy::type_complexity)]
+        let cases: [(f64, bool, usize, [(f64, f64); 3]); 4] = [
+            (
+                0.95,
+                false,
+                1,
+                [
+                    (0.27108503068181683, 39.49789020520718),
+                    (1.0843401227272673, 157.9915608208287),
+                    (0.06777125767045421, 9.874472551301794),
+                ],
+            ),
+            (
+                0.95,
+                true,
+                8,
+                [
+                    (0.5546821098977938, 2.3162677254143076),
+                    (2.218728439591175, 9.26507090165723),
+                    (0.13867052747444844, 0.5790669313535769),
+                ],
+            ),
+            (
+                0.99,
+                true,
+                150,
+                [
+                    (0.817785312441867, 1.2465543735199027),
+                    (3.271141249767468, 4.986217494079611),
+                    (0.20444632811046676, 0.3116385933799757),
+                ],
+            ),
+            (
+                0.9999,
+                true,
+                8,
+                [
+                    (0.33432182041840885, 6.382519249801163),
+                    (1.3372872816736354, 25.530076999204653),
+                    (0.08358045510460221, 1.5956298124502908),
+                ],
+            ),
+        ];
+        let periodogram = vec![1.0_f64, 4.0, 0.25];
+        for (confidence_level, bartlett, segments, expected) in cases {
+            let config = EnhancedPeriodogramConfig {
+                confidence_level,
+                enable_bartlett_method: bartlett,
+                bartlett_num_segments: segments,
+                ..Default::default()
+            };
+            let intervals = calculate_periodogram_confidence_intervals(&periodogram, &config)
+                .expect("confidence intervals should succeed");
+            assert_eq!(intervals.len(), expected.len());
+            for (i, (&(lower, upper), &(exp_lower, exp_upper))) in
+                intervals.iter().zip(expected.iter()).enumerate()
+            {
+                for (name, actual, want) in
+                    [("lower", lower, exp_lower), ("upper", upper, exp_upper)]
+                {
+                    let rel = ((actual - want) / want).abs();
+                    assert!(
+                        rel <= 1e-12,
+                        "conf={confidence_level} segments={segments} bin {i} {name}: \
+                         got {actual:e}, expected {want:e}, relative error {rel:e}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -417,7 +417,7 @@ impl<F: Float + scirs2_core::numeric::FromPrimitive + std::iter::Sum>
         let std_u = (n_a_f * n_b_f * (n_a_f + n_b_f + F::one()) / const_f64::<F>(12.0)).sqrt();
 
         let z_stat = (u_stat - mean_u) / std_u;
-        let p_value = const_f64::<F>(2.0) * (F::one() - self.standard_normal_cdf(z_stat.abs())?);
+        let p_value = const_f64::<F>(2.0) * self.standard_normal_sf(z_stat.abs())?;
 
         Ok(StatisticalTest {
             statistic: u_stat,
@@ -454,7 +454,7 @@ impl<F: Float + scirs2_core::numeric::FromPrimitive + std::iter::Sum>
         let bayes_factor = (-effect_size * effect_size / const_f64::<F>(2.0)).exp();
 
         // Posterior probability that A is better than B
-        let posterior_prob_a_better = F::one() - self.standard_normal_cdf(-effect_size)?;
+        let posterior_prob_a_better = self.standard_normal_cdf(effect_size)?;
 
         // 95% credible interval
         let z_critical = const_f64::<F>(1.96); // 95% CI
@@ -478,8 +478,12 @@ impl<F: Float + scirs2_core::numeric::FromPrimitive + std::iter::Sum>
         let effect_size = self.cohensd(group_a, group_b)?;
         let n = F::from(group_a.len()).expect("Test/example failed");
 
-        // Calculate actual power
-        let delta = effect_size * n.sqrt();
+        // Achieved power of the two-sided two-sample comparison with `n` observations per group.
+        // The non-centrality is `|d| * sqrt(n / 2)` (the same two-sample design as the required
+        // sample size and the minimum detectable effect below), evaluated with the usual
+        // shifted-central-t approximation `1 - T_df(t_crit - delta)`, which is only an
+        // approximation of the non-central t power (see `power_analysis_matches_textbook_formulas`).
+        let delta = effect_size.abs() * (n / const_f64::<F>(2.0)).sqrt();
         let power = F::one()
             - self.t_cdf(
                 self.inverse_t_cdf(
@@ -493,11 +497,9 @@ impl<F: Float + scirs2_core::numeric::FromPrimitive + std::iter::Sum>
                     .unwrap_or(100),
             )?;
 
-        // Required sample size for 80% power
-        let desired_power = F::one() - self.beta;
-        let z_alpha =
-            self.inverse_standard_normal_cdf(F::one() - self.alpha / const_f64::<F>(2.0))?;
-        let z_beta = self.inverse_standard_normal_cdf(desired_power)?;
+        // Required sample size for power 1 - beta (z_{1-beta} = isf(beta))
+        let z_alpha = self.inverse_standard_normal_sf(self.alpha / const_f64::<F>(2.0))?;
+        let z_beta = self.inverse_standard_normal_sf(self.beta)?;
 
         let required_n_per_group = ((z_alpha + z_beta) / effect_size).powi(2) * const_f64::<F>(2.0);
         let required_sample_size = (required_n_per_group * const_f64::<F>(2.0))
@@ -586,72 +588,22 @@ impl<F: Float + scirs2_core::numeric::FromPrimitive + std::iter::Sum>
     }
 
     fn standard_normal_cdf(&self, z: F) -> Result<F> {
-        // Approximation using the error function
-        let x = z / const_f64::<F>(2.0).sqrt();
-        Ok((F::one() + self.erf(x)) / const_f64::<F>(2.0))
+        // Accurate in both tails (see `scirs2_core::numeric::erf`).
+        Ok(scirs2_core::numeric::erf::norm_cdf_generic(z))
     }
 
-    fn inverse_standard_normal_cdf(&self, p: F) -> Result<F> {
-        // Beasley-Springer-Moro algorithm approximation
-        let a = [
-            F::from(-3.969_683_028_665_376e1).expect("Failed to convert to float"),
-            F::from(2.209_460_984_245_205e2).expect("Failed to convert to float"),
-            F::from(-2.759_285_104_469_687e2).expect("Failed to convert to float"),
-            F::from(1.383_577_518_672_69e2).expect("Failed to convert to float"),
-            F::from(-3.066_479_806_614_716e1).expect("Failed to convert to float"),
-            F::from(2.506_628_277_459_239).expect("Failed to convert to float"),
-        ];
+    /// Standard normal survival function `1 - Phi(z)` without upper-tail cancellation.
+    fn standard_normal_sf(&self, z: F) -> Result<F> {
+        Ok(scirs2_core::numeric::erf::norm_sf_generic(z))
+    }
 
-        let b = [
-            F::from(-5.447_609_879_822_406e1).expect("Failed to convert to float"),
-            F::from(1.615_858_368_580_409e2).expect("Failed to convert to float"),
-            F::from(-1.556_989_798_598_866e2).expect("Failed to convert to float"),
-            F::from(6.680_131_188_771_972e1).expect("Failed to convert to float"),
-            F::from(-1.328_068_155_288_572e1).expect("Failed to convert to float"),
-        ];
-
-        if p <= F::zero() || p >= F::one() {
+    /// Upper-tail standard normal quantile `Phi^-1(1 - q)` computed without forming `1 - q`;
+    /// `q` must lie strictly inside (0, 1).
+    fn inverse_standard_normal_sf(&self, q: F) -> Result<F> {
+        if !(q > F::zero() && q < F::one()) {
             return Err(MetricsError::InvalidInput("p must be in (0,1)".to_string()));
         }
-
-        let y = p - const_f64::<F>(0.5);
-
-        if y.abs() < const_f64::<F>(0.42) {
-            let r = y * y;
-            let mut num = a[5];
-            let mut den = F::one();
-
-            for i in (0..5).rev() {
-                num = num * r + a[i];
-                den = den * r + b[i];
-            }
-
-            Ok(y * num / den)
-        } else {
-            let r = if y > F::zero() { F::one() - p } else { p };
-            let r = (-r.ln()).sqrt();
-
-            // Simplified approximation for tail
-            Ok(if y > F::zero() { r } else { -r })
-        }
-    }
-
-    fn erf(&self, x: F) -> F {
-        // Approximation for error function
-        let a1 = const_f64::<F>(0.254829592);
-        let a2 = const_f64::<F>(-0.284496736);
-        let a3 = const_f64::<F>(1.421413741);
-        let a4 = const_f64::<F>(-1.453152027);
-        let a5 = const_f64::<F>(1.061405429);
-        let p = const_f64::<F>(0.3275911);
-
-        let sign = if x >= F::zero() { F::one() } else { -F::one() };
-        let x = x.abs();
-
-        let t = F::one() / (F::one() + p * x);
-        let y = F::one() - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * (-x * x).exp();
-
-        sign * y
+        Ok(scirs2_core::numeric::erf::norm_isf_generic(q))
     }
 }
 
@@ -781,5 +733,112 @@ mod tests {
         let effect_size =
             multi_dimensional_effect_size(&metrics_a, &metrics_b).expect("Test/example failed");
         assert!(effect_size > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod erf_tail_tests {
+    use super::*;
+    use scirs2_core::ndarray::array;
+
+    fn assert_rel(actual: f64, expected: f64, what: &str) {
+        let rel = ((actual - expected) / expected).abs();
+        assert!(
+            rel < 1e-12,
+            "{what}: got {actual:e}, expected {expected:e}, rel err {rel:e}"
+        );
+    }
+
+    // scipy.stats: float(norm.cdf(-8.0)) -> 6.22096057427174e-16
+    #[test]
+    fn standard_normal_cdf_far_tail_matches_scipy() {
+        let analyzer = AdvancedStatisticalAnalyzer::<f64>::new();
+        let p = analyzer.standard_normal_cdf(-8.0).expect("cdf");
+        assert_rel(p, 6.22096057427174e-16, "Phi(-8)");
+    }
+
+    // Power analysis of `compare_models` (equal groups of n = 5, a = [1..5], b = a + shift, so the
+    // pooled-sd Cohen's d is |d| = shift / sqrt(2.5)). The function implements the two-sided
+    // two-sample design with n observations per group:
+    //   n_per_group = 2 ((z_{1-alpha/2} + z_{1-beta}) / d)^2,  required_sample_size = 2 n_per_group
+    //   (both groups, rounded up), min_detectable_effect = (z_{1-alpha/2} + z_{1-beta}) sqrt(2 / n),
+    //   power = 1 - T_df(t_{1-alpha/2, df} - |d| sqrt(n / 2)) with df = 2n - 2.
+    // python3 -c "
+    //   from scipy.stats import norm, t, nct; import math
+    //   for al, be, sh in [(0.05, 0.20, 1.0), (0.01, 0.10, 2.0), (0.10, 0.05, 0.5)]:
+    //       d = sh / math.sqrt(2.5); za = norm.isf(al / 2); zb = norm.isf(be)
+    //       tot = 4 * ((za + zb) / d) ** 2; mde = (za + zb) * math.sqrt(2 / 5)
+    //       dl = d * math.sqrt(5 / 2); tc = t.ppf(1 - al / 2, 8)
+    //       print(al, be, sh, repr(tot), math.ceil(tot), repr(mde),
+    //             repr(1 - t.cdf(tc - dl, 8)), repr(nct.sf(tc, 8, dl) + nct.cdf(-tc, 8, dl)))"   (SciPy 1.17.0)
+    #[test]
+    fn power_analysis_matches_textbook_formulas() {
+        // (alpha, beta, shift, required total, min detectable effect, shifted-t power, exact power)
+        let cases = [
+            (
+                0.05,
+                0.20,
+                1.0,
+                79_usize,
+                1.7718780696593195,
+                0.11392525762702566,
+                0.14325596430400786,
+            ),
+            (
+                0.01,
+                0.10,
+                2.0,
+                38,
+                2.439621869819053,
+                0.10615882100255258,
+                0.16723487734893258,
+            ),
+            (
+                0.10,
+                0.05,
+                0.5,
+                433,
+                2.08059355150223,
+                0.10552578621902797,
+                0.13546857599941714,
+            ),
+        ];
+        for (alpha, beta, shift, want_n, want_mde, want_power, exact_power) in cases {
+            let a = array![1.0, 2.0, 3.0, 4.0, 5.0];
+            let b = a.mapv(|v| v + shift);
+            let mut ma = HashMap::new();
+            ma.insert("m".to_string(), a);
+            let mut mb = HashMap::new();
+            mb.insert("m".to_string(), b);
+            let analyzer = AdvancedStatisticalAnalyzer::<f64>::new()
+                .with_alpha(alpha)
+                .with_beta(beta);
+            let res = analyzer
+                .compare_models(&ma, &mb)
+                .expect("comparison")
+                .power_analysis
+                .expect("power analysis");
+            assert_eq!(
+                res.required_sample_size, want_n,
+                "alpha={alpha} beta={beta}"
+            );
+            assert!(
+                ((res.min_detectable_effect - want_mde) / want_mde).abs() < 1e-12,
+                "mde {} vs {want_mde}",
+                res.min_detectable_effect
+            );
+            assert!(
+                ((res.power - want_power) / want_power).abs() < 1e-9,
+                "power {} vs {want_power}",
+                res.power
+            );
+            // The shifted-central-t power is only an approximation of the non-central-t power
+            // (here n = 5 per group, df = 8): it is documented to stay within 0.07 absolute.
+            assert!(
+                (res.power - exact_power).abs() < 0.07,
+                "shifted-t power {} too far from exact {exact_power}",
+                res.power
+            );
+        }
     }
 }

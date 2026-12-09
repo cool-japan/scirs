@@ -46,93 +46,6 @@ pub struct EffectSizeResult<F: Float> {
 // Helper: standard normal quantile (inverse CDF)
 // ========================================================================
 
-/// Inverse of the standard normal CDF (quantile function) using
-/// the rational approximation of Beasley & Springer (1977) / Moro (1995).
-fn normal_quantile(p: f64) -> f64 {
-    if p <= 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if p >= 1.0 {
-        return f64::INFINITY;
-    }
-    if (p - 0.5).abs() < 1e-15 {
-        return 0.0;
-    }
-
-    // Rational approximation
-    let a = [
-        -3.969683028665376e+01,
-        2.209460984245205e+02,
-        -2.759285104469687e+02,
-        1.383577518672690e+02,
-        -3.066479806614716e+01,
-        2.506628277459239e+00,
-    ];
-    let b = [
-        -5.447609879822406e+01,
-        1.615858368580409e+02,
-        -1.556989798598866e+02,
-        6.680131188771972e+01,
-        -1.328068155288572e+01,
-    ];
-    let c = [
-        -7.784894002430293e-03,
-        -3.223964580411365e-01,
-        -2.400758277161838e+00,
-        -2.549732539343734e+00,
-        4.374664141464968e+00,
-        2.938163982698783e+00,
-    ];
-    let d = [
-        7.784695709041462e-03,
-        3.224671290700398e-01,
-        2.445134137142996e+00,
-        3.754408661907416e+00,
-    ];
-
-    let p_low = 0.02425;
-    let p_high = 1.0 - p_low;
-
-    if p < p_low {
-        // Lower tail
-        let q = (-2.0 * p.ln()).sqrt();
-        (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
-            / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
-    } else if p <= p_high {
-        // Central region
-        let q = p - 0.5;
-        let r = q * q;
-        (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q
-            / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
-    } else {
-        // Upper tail
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
-            / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
-    }
-}
-
-/// Standard normal CDF (Abramowitz & Stegun approximation)
-fn normal_cdf_f64(x: f64) -> f64 {
-    if x < -8.0 {
-        return 0.0;
-    }
-    if x > 8.0 {
-        return 1.0;
-    }
-    let abs_x = x.abs();
-    let t = 1.0 / (1.0 + 0.2316419 * abs_x);
-    let d = 0.39894228040143268 * (-0.5 * x * x).exp();
-    let p = t
-        * (0.319381530
-            + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
-    if x >= 0.0 {
-        1.0 - d * p
-    } else {
-        d * p
-    }
-}
-
 // ========================================================================
 // Cohen's d
 // ========================================================================
@@ -602,13 +515,9 @@ pub fn cohens_d_ci<F>(
 where
     F: Float + std::iter::Sum<F> + NumCast + std::fmt::Display,
 {
-    let cl = <f64 as NumCast>::from(confidence_level).unwrap_or(0.95);
-    if cl <= 0.0 || cl >= 1.0 {
-        return Err(StatsError::InvalidArgument(format!(
-            "confidence_level must be in (0, 1), got {}",
-            cl
-        )));
-    }
+    let cl = <f64 as NumCast>::from(confidence_level).unwrap_or(f64::NAN);
+    // Rejects NaN as well (`x <= 0 || x >= 1` let it through).
+    crate::level_validation::check_open_unit("confidence_level", cl)?;
 
     let d_result = cohens_d(x, y)?;
     let d = <f64 as NumCast>::from(d_result.estimate).unwrap_or(0.0);
@@ -619,7 +528,7 @@ where
     let se = (1.0 / n1 + 1.0 / n2 + d * d / (2.0 * (n1 + n2))).sqrt();
 
     let alpha = 1.0 - cl;
-    let z = normal_quantile(1.0 - alpha / 2.0);
+    let z = scirs2_core::numeric::erf::norm_isf(alpha / 2.0);
 
     let lower = d - z * se;
     let upper = d + z * se;
@@ -656,7 +565,7 @@ where
     F: Float + NumCast + std::fmt::Display,
 {
     let rf = <f64 as NumCast>::from(r).unwrap_or(0.0);
-    let cl = <f64 as NumCast>::from(confidence_level).unwrap_or(0.95);
+    let cl = <f64 as NumCast>::from(confidence_level).unwrap_or(f64::NAN);
 
     if rf < -1.0 || rf > 1.0 {
         return Err(StatsError::InvalidArgument(format!(
@@ -669,19 +578,15 @@ where
             "Sample size must be at least 4 for correlation CI".to_string(),
         ));
     }
-    if cl <= 0.0 || cl >= 1.0 {
-        return Err(StatsError::InvalidArgument(format!(
-            "confidence_level must be in (0, 1), got {}",
-            cl
-        )));
-    }
+    // Rejects NaN as well (`x <= 0 || x >= 1` let it through).
+    crate::level_validation::check_open_unit("confidence_level", cl)?;
 
     // Fisher z-transformation
     let z = 0.5 * ((1.0 + rf) / (1.0 - rf)).ln();
     let se_z = 1.0 / ((n as f64 - 3.0).sqrt());
 
     let alpha = 1.0 - cl;
-    let z_crit = normal_quantile(1.0 - alpha / 2.0);
+    let z_crit = scirs2_core::numeric::erf::norm_isf(alpha / 2.0);
 
     let z_lower = z - z_crit * se_z;
     let z_upper = z + z_crit * se_z;
@@ -1034,10 +939,14 @@ mod tests {
     }
 
     #[test]
-    fn test_normal_quantile() {
-        assert!((normal_quantile(0.5) - 0.0).abs() < 1e-10);
-        assert!((normal_quantile(0.975) - 1.96).abs() < 0.01);
-        assert!((normal_quantile(0.025) + 1.96).abs() < 0.01);
+    fn test_correlation_ci_uses_exact_normal_quantile() {
+        // r = 0, n = 4 => se = 1 and ci = tanh(+-z), z = isf((1 - 0.95) / 2).
+        // mpmath 1.3.0: tanh(isf(0.025000000000000022)) = 0.9610870825606609
+        let res = correlation_ci(0.0_f64, 4, 0.95).expect("valid input");
+        let upper = res.ci_upper.expect("CI computed");
+        let lower = res.ci_lower.expect("CI computed");
+        assert!((upper - 0.961_087_082_560_660_9).abs() < 1e-15);
+        assert!((lower + 0.961_087_082_560_660_9).abs() < 1e-15);
     }
 
     #[test]

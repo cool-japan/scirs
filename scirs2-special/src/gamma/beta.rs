@@ -5,7 +5,8 @@ use crate::validation;
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::{Debug, Display};
 
-use super::core::{betaln, gamma, gammaln};
+use super::core::{betaln, gammaln};
+use super::real_kernels::{beta_general, from_f64, to_f64};
 
 /// Helper to convert f64 constants to generic Float type
 #[inline(always)]
@@ -53,16 +54,41 @@ fn const_f64<F: Float + FromPrimitive>(value: f64) -> F {
 /// (a+b)B(a,b) = a·B(a+1,b) + b·B(a,b+1)
 /// ```
 ///
+/// ## Algorithm and accuracy
+///
+/// Computed in double precision and rounded to `F`.  For a, b < 10:
+/// Γ(a) · Γ(b) / Γ(a + b), ordered so that nothing overflows early and with
+/// the rounding of a + b corrected to first order.  Otherwise the Stirling
+/// form B = exp[(a − ½) ln(a/c) − (b − ½) ln(1 + a/b) − ½ ln c + ½ ln 2π +
+/// δ(a) + δ(b) − δ(c)] (c = a + b, δ the Stirling correction; for a < 10 the
+/// factor Γ(a) is used directly), whose exponent is assembled in double-double
+/// arithmetic: large arguments neither overflow nor lose the ~|ln B|·ε a plain
+/// exp(ln B) would.  Both arguments subnormal: B = 1/a + 1/b (+∞).
+///
+/// Negative non-integer arguments (SciPy returns Γ(a)Γ(b)/Γ(a + b) there
+/// too): reflection to a beta function of positive arguments,
+/// B(a, b) = π / (sin(πa) b B(1 − a, a + b)) (a < 0 < a + b),
+/// sin(π(a + b))/sin(πa) · B(b, 1 − a − b) (a + b < 0 < b), or
+/// π sin(π(a + b)) / (sin πa sin πb (1 − a − b) B(1 − a, 1 − b)) (a, b < 0),
+/// with the rounding of 1 − a, a + b, … corrected to first order.
+///
+/// Measured against mpmath (`tests/gamma_reference.rs`): relative error
+/// ≤ 4e-15 for positive arguments from 1e-300 to 1e300 and for the negative
+/// non-integer arguments of the test table, e.g.
+/// B(200, 200) = 9.713217247611182e-122 and B(1e5, 0.5) = 5.6049982e-3.
+///
 /// # Arguments
 ///
-/// * `a` - First parameter (must be positive)
-/// * `b` - Second parameter (must be positive)
+/// * `a` - First parameter (any real number)
+/// * `b` - Second parameter (any real number)
 ///
 /// # Returns
 ///
-/// * Value of B(a,b) as type F
-/// * Returns infinity for non-positive integer parameters
-/// * Returns NaN for non-positive non-integer parameters
+/// * Γ(a)Γ(b)/Γ(a + b) as type F; ±0 where a + b is a pole of Γ
+/// * At a pole n = 0, −1, −2, … of Γ(a) (checked first) or Γ(b), SciPy's
+///   (Cephes) convention: (−1)^m B(1 − n − m, m) if the other argument m is
+///   an integer with 1 − n − m > 0, otherwise +∞ (−∞ for odd m ≤ 0)
+/// * NaN for NaN, and for an infinite argument paired with a non-positive one
 ///
 /// # Examples
 ///
@@ -70,73 +96,18 @@ fn const_f64<F: Float + FromPrimitive>(value: f64) -> F {
 /// use scirs2_special::beta;
 ///
 /// // Standard cases
-/// assert!((beta(2.0f64, 3.0f64) - 1.0/12.0).abs() < 1e-10);
-/// assert!((beta(1.0f64, 1.0f64) - 1.0).abs() < 1e-10);
+/// assert!((beta(2.0f64, 3.0f64) - 1.0/12.0).abs() < 1e-16);
+/// assert!((beta(1.0f64, 1.0f64) - 1.0).abs() < 1e-16);
+/// // large arguments
+/// let v: f64 = beta(200.0, 200.0);
+/// assert!((v / 9.713_217_247_611_182e-122 - 1.0).abs() < 4e-15);
+/// let w: f64 = beta(1e5, 0.5);
+/// assert!((w / 5.604_998_222_641_328e-3 - 1.0).abs() < 4e-15);
+/// // negative non-integer argument: B(-1/2, 2) = Γ(-1/2) Γ(2) / Γ(3/2) = -4
+/// assert!((beta(-0.5f64, 2.0) / -4.0 - 1.0).abs() < 4e-15);
 /// ```
 pub fn beta<F: Float + FromPrimitive + Debug + std::ops::AddAssign>(a: F, b: F) -> F {
-    // Special cases
-    if a <= F::zero() || b <= F::zero() {
-        // For non-positive values, result is either infinity or NaN
-        let a_f64 = a.to_f64().expect("Test/example failed");
-        let b_f64 = b.to_f64().expect("Test/example failed");
-        if a_f64.fract() == 0.0 || b_f64.fract() == 0.0 {
-            return F::infinity();
-        } else {
-            return F::nan();
-        }
-    }
-
-    // Special cases for small integer values (common in statistics)
-    let a_int = a.to_f64().expect("Failed to convert to f64").round() as i32;
-    let b_int = b.to_f64().expect("Failed to convert to f64").round() as i32;
-    let a_is_int = (a.to_f64().expect("Failed to convert to f64") - a_int as f64).abs() < 1e-10;
-    let b_is_int = (b.to_f64().expect("Failed to convert to f64") - b_int as f64).abs() < 1e-10;
-
-    // For small integer values, calculate directly
-    if a_is_int && b_is_int && a_int > 0 && b_int > 0 && a_int + b_int < 20 {
-        let mut result = F::one();
-
-        // Use the identity B(a,b) = (a-1)!(b-1)!/(a+b-1)!
-        // Calculate (a-1)!(b-1)!
-        for i in 1..a_int {
-            result = result * F::from(i).expect("Failed to convert to float");
-        }
-        for i in 1..b_int {
-            result = result * F::from(i).expect("Failed to convert to float");
-        }
-
-        // Divide by (a+b-1)!
-        let mut denom = F::one();
-        for i in 1..(a_int + b_int) {
-            denom = denom * F::from(i).expect("Failed to convert to float");
-        }
-
-        return result / denom;
-    }
-
-    // For symmetry, ensure a <= b (improves numerical stability)
-    let (min_param, max_param) = if a > b { (b, a) } else { (a, b) };
-
-    // Using the gamma function relationship: B(a,b) = Γ(a)·Γ(b)/Γ(a+b)
-    if min_param > const_f64::<F>(25.0) || max_param > const_f64::<F>(25.0) {
-        // For large values, compute using log to avoid overflow
-        betaln(a, b).exp()
-    } else if max_param > const_f64::<F>(5.0) && max_param / min_param > const_f64::<F>(5.0) {
-        // For large disparity between parameters, use betaln for stability
-        betaln(a, b).exp()
-    } else {
-        // For moderate values, use the direct formula
-        let g_a = gamma(a);
-        let g_b = gamma(b);
-        let g_ab = gamma(a + b);
-
-        // Protect against intermediate overflows
-        if g_a.is_infinite() || g_b.is_infinite() {
-            return betaln(a, b).exp();
-        }
-
-        g_a * g_b / g_ab
-    }
+    from_f64(beta_general(to_f64(a), to_f64(b)))
 }
 
 /// Beta function with full error handling and validation.
@@ -268,7 +239,7 @@ pub fn betainc<
         let log_reg_inc_beta = (reg_inc_beta + const_f64::<F>(1e-100)).ln();
 
         if (log_bt + log_reg_inc_beta)
-            < F::from(std::f64::MAX.ln() * 0.9).expect("Failed to convert to target float type")
+            < F::from(f64::MAX.ln() * 0.9).expect("Failed to convert to target float type")
         {
             return Ok((log_bt + log_reg_inc_beta).exp());
         } else {
@@ -564,7 +535,7 @@ fn improved_continued_fraction_betainc<
 
     // Only exponentiate if it won't overflow
     let factor = if factor_exp
-        < F::from(std::f64::MAX.ln() * 0.9).expect("Failed to convert to target float type")
+        < F::from(f64::MAX.ln() * 0.9).expect("Failed to convert to target float type")
     {
         factor_exp.exp()
     } else {

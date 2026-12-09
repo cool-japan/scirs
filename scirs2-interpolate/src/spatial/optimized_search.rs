@@ -12,17 +12,30 @@
 
 use crate::error::{InterpolateError, InterpolateResult};
 use crate::spatial::{BallTree, KdTree};
-use scirs2_core::ndarray::{ArrayView2, Axis};
-
-#[cfg(feature = "simd")]
-use scirs2_core::ndarray::{Array1, ArrayView1};
+use scirs2_core::ndarray::{ArrayView1, ArrayView2, Axis};
 use scirs2_core::numeric::{Float, FromPrimitive};
+use std::borrow::Cow;
 use std::fmt::Debug;
 
 #[cfg(feature = "simd")]
 use scirs2_core::simd_ops::SimdUnifiedOps;
 
+/// The elements of a one-dimensional view as a slice: borrowed when the view is contiguous, copied
+/// otherwise (rows of column-major or strided arrays).
+fn contiguous<'a, F: Clone>(view: &'a ArrayView1<'a, F>) -> Cow<'a, [F]> {
+    match view.as_slice() {
+        Some(slice) => Cow::Borrowed(slice),
+        None => Cow::Owned(view.to_vec()),
+    }
+}
+
 /// Enhanced spatial search interface with multiple optimization strategies
+///
+/// Every method of an exact implementor ([`KdTree`], [`BallTree`]) returns exactly what the
+/// corresponding single query (`k_nearest_neighbors`, `radius_neighbors`) returns: distances are
+/// the documented formula bit for bit, results are ordered by `(distance, index)`, radius bounds
+/// are inclusive.  The batch, parallel and adaptive methods only change how the work is
+/// scheduled.
 pub trait OptimizedSpatialSearch<F: Float> {
     /// Perform batch k-nearest neighbor search for multiple queries
     fn batch_k_nearest_neighbors(
@@ -31,7 +44,8 @@ pub trait OptimizedSpatialSearch<F: Float> {
         k: usize,
     ) -> InterpolateResult<Vec<Vec<(usize, F)>>>;
 
-    /// Perform parallel k-nearest neighbor search
+    /// Parallel k-nearest neighbor search; the `workers` argument is IGNORED (the global thread
+    /// pool is always used, and without the `parallel` feature the queries run sequentially).
     fn parallel_k_nearest_neighbors(
         &self,
         queries: &ArrayView2<F>,
@@ -39,14 +53,16 @@ pub trait OptimizedSpatialSearch<F: Float> {
         workers: Option<usize>,
     ) -> InterpolateResult<Vec<Vec<(usize, F)>>>;
 
-    /// Adaptive k-nearest neighbor search that adjusts strategy based on query characteristics
+    /// Adaptive k-nearest neighbor search; currently the plain k-nearest query (there is no
+    /// strategy selection, see the implementors)
     fn adaptive_k_nearest_neighbors(
         &self,
         query: &[F],
         k: usize,
     ) -> InterpolateResult<Vec<(usize, F)>>;
 
-    /// Range search with multiple radii for the same query point
+    /// Range search with multiple radii for the same query point: row `i` is the radius query of
+    /// `radii[i]` (boundary included, ordered by `(distance, index)`)
     fn multi_radius_search(
         &self,
         query: &[F],
@@ -55,6 +71,12 @@ pub trait OptimizedSpatialSearch<F: Float> {
 }
 
 /// SIMD-accelerated distance computation utilities
+///
+/// These kernels return the **squared** Euclidean distance.  With the `simd` feature the sum is
+/// accumulated in vector lanes, so it is the sequential sum `sum (a_i - b_i)^2` only up to
+/// rounding (a relative error of at most `2 (dim + 2) eps`), not bit for bit; the exact search
+/// structures never rank by these values alone (see
+/// [`AdvancedSimdOps`](crate::spatial::simd_enhancements::AdvancedSimdOps)).
 pub struct SimdDistanceOps;
 
 impl SimdDistanceOps {
@@ -117,8 +139,8 @@ impl SimdDistanceOps {
                         } else {
                             // Fallback for lower dimensions
                             Self::squared_euclidean_distance(
-                                point.as_slice().expect("Operation failed"),
-                                query.as_slice().expect("Operation failed"),
+                                &contiguous(&point),
+                                &contiguous(&query),
                             )
                         };
 
@@ -129,10 +151,8 @@ impl SimdDistanceOps {
                 // Non-SIMD fallback
                 for point_idx in 0..n_points {
                     let point = points.row(point_idx);
-                    let distance = Self::squared_euclidean_distance(
-                        point.as_slice().expect("Operation failed"),
-                        query.as_slice().expect("Operation failed"),
-                    );
+                    let distance =
+                        Self::squared_euclidean_distance(&contiguous(&point), &contiguous(&query));
                     distances.push(distance);
                 }
             }
@@ -143,7 +163,8 @@ impl SimdDistanceOps {
         results
     }
 
-    /// SIMD-optimized parallel batch processing for very large datasets
+    /// SIMD batch distance matrix; the `_num_threads` argument is IGNORED (the queries are
+    /// processed sequentially, there is no parallelism here despite the name).
     #[cfg(all(feature = "simd", feature = "parallel"))]
     pub fn parallel_enhanced_batch_distances<F>(
         points: &ArrayView2<F>,
@@ -159,7 +180,7 @@ impl SimdDistanceOps {
         (0..n_queries)
             .map(|query_idx| {
                 let query = queries.row(query_idx);
-                Self::batch_distances_to_query(points, query.as_slice().expect("Operation failed"))
+                Self::batch_distances_to_query(points, &contiguous(&query))
             })
             .collect()
     }
@@ -190,7 +211,7 @@ impl SimdDistanceOps {
         points
             .axis_iter(Axis(0))
             .map(|point| {
-                let point_slice = point.as_slice().expect("Operation failed");
+                let point_slice = &contiguous(&point);
                 Self::squared_euclidean_distance(point_slice, query)
             })
             .collect()
@@ -205,7 +226,7 @@ impl SimdDistanceOps {
         points
             .axis_iter(Axis(0))
             .map(|point| {
-                let point_slice = point.as_slice().expect("Operation failed");
+                let point_slice = &contiguous(&point);
                 Self::squared_euclidean_distance(point_slice, query)
             })
             .collect()
@@ -230,7 +251,10 @@ impl<F: Float + FromPrimitive> CacheFriendlyKNN<F> {
         }
     }
 
-    /// Find k nearest neighbors with caching strategy
+    /// Find the k nearest neighbours through `searcher.adaptive_k_nearest_neighbors`.
+    ///
+    /// This is a thin wrapper: the type keeps no cache (`cache_size` is stored but unused) and
+    /// adds no strategy of its own, so it is equivalent to calling the searcher directly.
     pub fn find_k_nearest<S>(
         &self,
         searcher: &S,
@@ -240,21 +264,15 @@ impl<F: Float + FromPrimitive> CacheFriendlyKNN<F> {
     where
         S: OptimizedSpatialSearch<F>,
     {
-        // Use adaptive strategy for small k
-        if k <= 10 {
-            searcher.adaptive_k_nearest_neighbors(query, k)
-        } else {
-            // For larger k, use standard search
-            // This is a placeholder - actual implementation would depend on the searcher
-            searcher.adaptive_k_nearest_neighbors(query, k)
-        }
+        searcher.adaptive_k_nearest_neighbors(query, k)
     }
 }
 
 /// Parallel batch query processor
 #[cfg(feature = "parallel")]
 pub struct ParallelQueryProcessor<F: Float> {
-    /// Number of worker threads
+    /// Number of worker threads (recorded only: it is forwarded as the IGNORED `workers`
+    /// argument of `parallel_k_nearest_neighbors`)
     num_workers: usize,
     /// Phantom data for type parameter
     _phantom: std::marker::PhantomData<F>,
@@ -262,7 +280,8 @@ pub struct ParallelQueryProcessor<F: Float> {
 
 #[cfg(feature = "parallel")]
 impl<F: Float + FromPrimitive + Send + Sync> ParallelQueryProcessor<F> {
-    /// Create a new parallel query processor
+    /// Create a new parallel query processor; `num_workers` is IGNORED by the searches (the
+    /// global thread pool is used) and only kept as a value.
     pub fn new(num_workers: Option<usize>) -> Self {
         use scirs2_core::parallel_ops::num_threads;
 
@@ -298,10 +317,7 @@ where
     ) -> InterpolateResult<Vec<Vec<(usize, F)>>> {
         queries
             .axis_iter(Axis(0))
-            .map(|query| {
-                let query_slice = query.as_slice().expect("Operation failed");
-                self.k_nearest_neighbors(query_slice, k)
-            })
+            .map(|query| self.k_nearest_neighbors(&contiguous(&query), k))
             .collect()
     }
 
@@ -310,7 +326,7 @@ where
         &self,
         queries: &ArrayView2<F>,
         k: usize,
-        workers: Option<usize>,
+        _workers: Option<usize>,
     ) -> InterpolateResult<Vec<Vec<(usize, F)>>> {
         use scirs2_core::parallel_ops::*;
 
@@ -319,10 +335,7 @@ where
         par_scope(|_| {
             queries_vec
                 .into_par_iter()
-                .map(|query| {
-                    let query_slice = query.as_slice().expect("Operation failed");
-                    self.k_nearest_neighbors(query_slice, k)
-                })
+                .map(|query| self.k_nearest_neighbors(&contiguous(&query), k))
                 .collect::<Result<Vec<_>, InterpolateError>>()
         })
     }
@@ -332,7 +345,7 @@ where
         &self,
         queries: &ArrayView2<F>,
         k: usize,
-        workers: Option<usize>,
+        _workers: Option<usize>,
     ) -> InterpolateResult<Vec<Vec<(usize, F)>>> {
         // Fallback to sequential processing
         self.batch_k_nearest_neighbors(queries, k)
@@ -373,10 +386,7 @@ where
     ) -> InterpolateResult<Vec<Vec<(usize, F)>>> {
         queries
             .axis_iter(Axis(0))
-            .map(|query| {
-                let query_slice = query.as_slice().expect("Operation failed");
-                self.k_nearest_neighbors(query_slice, k)
-            })
+            .map(|query| self.k_nearest_neighbors(&contiguous(&query), k))
             .collect()
     }
 
@@ -385,7 +395,7 @@ where
         &self,
         queries: &ArrayView2<F>,
         k: usize,
-        workers: Option<usize>,
+        _workers: Option<usize>,
     ) -> InterpolateResult<Vec<Vec<(usize, F)>>> {
         use scirs2_core::parallel_ops::*;
 
@@ -394,10 +404,7 @@ where
         par_scope(|_| {
             queries_vec
                 .into_par_iter()
-                .map(|query| {
-                    let query_slice = query.as_slice().expect("Operation failed");
-                    self.k_nearest_neighbors(query_slice, k)
-                })
+                .map(|query| self.k_nearest_neighbors(&contiguous(&query), k))
                 .collect::<Result<Vec<_>, InterpolateError>>()
         })
     }
@@ -407,7 +414,7 @@ where
         &self,
         queries: &ArrayView2<F>,
         k: usize,
-        workers: Option<usize>,
+        _workers: Option<usize>,
     ) -> InterpolateResult<Vec<Vec<(usize, F)>>> {
         // Fallback to sequential processing
         self.batch_k_nearest_neighbors(queries, k)
@@ -543,23 +550,10 @@ mod tests {
     /// build+query combined with direct `SimdDistanceOps` batch calls, complementing the
     /// deep-recursion test above with a large, real-world-shaped workload.
     ///
-    /// NOTE (KdTree correctness, out of scope here): while developing this test,
-    /// `KdTree::k_nearest_neighbors` was found to return a non-minimal nearest-neighbor
-    /// distance at this scale. Root cause (confirmed by inspection of
-    /// `spatial/kdtree.rs::build_subtree`, the `n_points <= self.leaf_size` branch): a
-    /// leaf node stores only `indices[0]` — the other up to `leaf_size - 1` points in
-    /// that partition are never inserted into the tree and can never be returned by any
-    /// query. Every pre-existing KdTree test uses <= 5 points (below the default
-    /// `leaf_size` of 10), so all of them take the `linear_k_nearest_neighbors` fallback
-    /// and never exercise `build_subtree`'s recursive path, which is presumably why this
-    /// has gone uncaught. This is a real, separate correctness bug outside this SIMD-
-    /// surfacing item's file list (`kdtree.rs` is not touched here) and is flagged for a
-    /// dedicated follow-up rather than fixed inline. `BallTree` does not share this bug —
-    /// its leaf nodes retain all member indices (`BallNode.indices: Vec<usize>`) and its
-    /// `search_k_nearest` iterates all of them — so only `BallTree`'s answer is
-    /// cross-checked against the brute-force SIMD minimum below. `KdTree` is still built
-    /// and queried here to confirm it does not crash/overflow the stack at this scale,
-    /// which is what this test is actually chartered to prove.
+    ///
+    /// Both trees are exact: their best neighbour distance, squared, is cross-checked against the
+    /// brute-force SIMD minimum (a leaf of the old `KdTree` kept only its first point, so this
+    /// check used to fail for it; see `tests/spatial_search_bruteforce.rs` for the full sweep).
     #[cfg(feature = "simd")]
     #[test]
     fn test_squared_euclidean_distance_large_kdtree_balltree_stress() {
@@ -613,6 +607,15 @@ mod tests {
             assert!(
                 (ball_best_dist_sq - min_direct).abs() < 1e-6,
                 "BallTree best squared dist {ball_best_dist_sq} should match direct SIMD min {min_direct}"
+            );
+            let kd_best_dist_sq = kd_neighbors[0].1.powi(2);
+            assert!(
+                (kd_best_dist_sq - min_direct).abs() < 1e-6,
+                "KdTree best squared dist {kd_best_dist_sq} should match direct SIMD min {min_direct}"
+            );
+            assert_eq!(
+                kd_neighbors, ball_neighbors,
+                "KdTree and BallTree must agree exactly"
             );
         }
     }

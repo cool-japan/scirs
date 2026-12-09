@@ -687,7 +687,6 @@ pub mod matrix_simd {
 /// SIMD-accelerated statistical operations for I/O data
 pub mod stats_simd {
     use super::*;
-    use std::f64;
 
     /// Calculate mean using SIMD operations
     pub fn mean_simd(data: &ArrayView1<f64>) -> f64 {

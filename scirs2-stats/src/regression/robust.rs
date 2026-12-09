@@ -237,6 +237,9 @@ where
     // Default confidence level is 0.95
     let alpha =
         alpha.unwrap_or_else(|| F::from(0.95).expect("Failed to convert constant to float"));
+    // `alpha` is a confidence LEVEL here (SciPy's `theilslopes` convention),
+    // not a significance level: it must lie in (0, 1).
+    crate::level_validation::check_open_unit("alpha", alpha)?;
 
     // Default method is "approximate"
     let method = method.unwrap_or("approximate");
@@ -297,8 +300,7 @@ where
     let intercept = y_median - slope * x_median;
 
     // Compute confidence intervals for the slope
-    let z =
-        norm_ppf(F::from(0.5).expect("Failed to convert constant to float") * (F::one() + alpha));
+    let z = two_sided_z("alpha", alpha)?;
     let n_f = F::from(n).expect("Failed to convert to float");
 
     // Compute standard error of the slope
@@ -776,10 +778,7 @@ where
     let residual_std_error = scirs2_core::numeric::Float::sqrt(mse);
 
     // Calculate standard errors for coefficients
-    let std_errors = match calculate_std_errors(x, &residuals.view(), df_residuals) {
-        Ok(se) => se,
-        Err(_) => Array1::<F>::zeros(p),
-    };
+    let std_errors = calculate_std_errors(x, &residuals.view(), df_residuals)?;
 
     // Calculate t-values
     let t_values = calculate_t_values(&coefficients, &std_errors);
@@ -980,6 +979,7 @@ where
     let tol = tol.unwrap_or_else(|| F::from(1e-5).expect("Failed to convert constant to float"));
     let conf_level =
         conf_level.unwrap_or_else(|| F::from(0.95).expect("Failed to convert constant to float"));
+    crate::level_validation::check_open_unit("conf_level", conf_level)?;
 
     // Create design matrix (add _intercept if requested)
     let x_design = if fit_intercept {
@@ -1108,16 +1108,13 @@ where
     let residual_std_error = scirs2_core::numeric::Float::sqrt(mse);
 
     // Use a robust estimate for standard errors
-    let std_errors = match calculate_huber_std_errors(
+    let std_errors = calculate_huber_std_errors(
         &x_design.view(),
         &residuals.view(),
         &weights.view(),
         sigma,
         df_residuals,
-    ) {
-        Ok(se) => se,
-        Err(_) => Array1::<F>::zeros(p),
-    };
+    )?;
 
     // Calculate t-values
     let t_values = calculate_t_values(&coefficients, &std_errors);
@@ -1128,9 +1125,7 @@ where
 
     // Calculate confidence intervals
     let mut conf_intervals = Array2::<F>::zeros((p, 2));
-    let z = norm_ppf(
-        F::from(0.5).expect("Failed to convert constant to float") * (F::one() + conf_level),
-    );
+    let z = two_sided_z("conf_level", conf_level)?;
 
     for i in 0..p {
         let margin = std_errors[i] * z;
@@ -1231,9 +1226,10 @@ where
     // Invert X'WX to get (X'WX)^-1
     let xtx_inv = match inv(&xtx.view(), None) {
         Ok(inv_result) => inv_result,
-        Err(_) => {
-            // If inversion fails, return zeros for standard errors
-            return Ok(Array1::<F>::zeros(x.ncols()));
+        Err(e) => {
+            return Err(StatsError::ComputationError(format!(
+                "Cannot compute coefficient standard errors: the (weighted/regularised) Gram matrix is singular ({e})"
+            )));
         }
     };
 
@@ -1716,10 +1712,7 @@ where
     let mse = ss_res / F::from(df_residuals).expect("const");
     let residual_std_error = scirs2_core::numeric::Float::sqrt(mse);
 
-    let std_errors = match calculate_std_errors(&x_design.view(), &residuals.view(), df_residuals) {
-        Ok(se) => se,
-        Err(_) => Array1::<F>::zeros(p),
-    };
+    let std_errors = calculate_std_errors(&x_design.view(), &residuals.view(), df_residuals)?;
     let t_values = calculate_t_values(&coefficients, &std_errors);
     // Real two-sided per-coefficient p-values from the Student's
     // t-distribution (see `stat_tests::t_test_p_value`).

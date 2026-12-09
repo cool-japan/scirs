@@ -3,10 +3,12 @@
 [![crates.io](https://img.shields.io/crates/v/scirs2-metrics.svg)](https://crates.io/crates/scirs2-metrics)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](../LICENSE)
 [![Documentation](https://img.shields.io/docsrs/scirs2-metrics)](https://docs.rs/scirs2-metrics)
-[![Version](https://img.shields.io/badge/version-0.6.5-green)]()
+[![Version](https://img.shields.io/badge/version-0.6.6-green)]()
 [![Status](https://img.shields.io/badge/status-stable-brightgreen)]()
 
 Comprehensive machine learning evaluation metrics for the SciRS2 scientific computing ecosystem. Covers classification, regression, clustering, ranking, object detection, information retrieval, generative model evaluation, fairness, segmentation, and streaming/online metrics — with SIMD acceleration and parallel processing throughout.
+
+**0.6.6:** the normal cdf / p-value helpers in `evaluation` and `temporal` and the power-analysis / residual Q-Q normal quantiles use the exact `scirs2_core::numeric` kernels (the power-analysis inverse cdf returned 1.9206 at p = 0.975); `mcnemars_test` and `cochrans_q_test` p-values (and the `cochrans_q_test` statistic) corrected. See CHANGELOG.md `[0.6.6]`.
 
 ## Features
 
@@ -106,14 +108,14 @@ Comprehensive machine learning evaluation metrics for the SciRS2 scientific comp
 
 ```toml
 [dependencies]
-scirs2-metrics = "0.6.5"
+scirs2-metrics = "0.6.6"
 ```
 
 Selective features:
 
 ```toml
 [dependencies]
-scirs2-metrics = { version = "0.6.5", features = ["neural_common", "plotters_backend"] }
+scirs2-metrics = { version = "0.6.6", features = ["neural_common", "plotters_backend"] }
 ```
 
 Available features:
@@ -341,7 +343,7 @@ let result = tuner.random_search(|p| train_and_evaluate(p))?;
 - **SIMD acceleration** with automatic hardware detection (SSE2, AVX2, AVX-512)
 - **Parallel processing** via Rayon for batch metric computation
 - **Memory-efficient streaming** algorithms for large-scale evaluation
-- **1,032 tests passing** (default features), **1,043 passing** with `--all-features` (4 skipped in each run) — numerical precision validated via `cargo nextest`, 2026-07-22
+- **1,131 tests passing** (default features), **1,142 passing** with `--all-features` (1 skipped in each run) — numerical precision validated via `cargo nextest`, 2026-12-08; 204 doc tests pass
 - **Zero-warning** builds
 
 ## License

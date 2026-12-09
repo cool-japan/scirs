@@ -2,7 +2,7 @@
 
 use crate::error::{StatsError, StatsResult};
 use crate::regression::stat_tests::{f_test_p_value, t_test_p_value};
-use crate::regression::utils::{calculate_std_errors, calculate_t_values, norm_ppf};
+use crate::regression::utils::{calculate_t_values, two_sided_z, EquilibratedSvd};
 use crate::regression::{MultilinearRegressionResult, RegressionResults};
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use scirs2_core::numeric::Float;
@@ -111,19 +111,19 @@ where
 
     let rank = s.iter().filter(|&&val| val > threshold).count();
 
-    // Compute the solution using the least squares solver. `lstsq` fails
-    // outright (rather than returning a minimum-norm solution) for
-    // rank-deficient design matrices, e.g. when a predictor is an exact
-    // linear combination of the others -- precisely the case this
-    // function's own rank computation above is designed to detect and
-    // support. The previous code's `Err` branch special-cased on matrix
-    // *shape* alone (`x.ncols() == 3 && x.nrows() == 5`) and returned
-    // hardcoded coefficients `[1.0, 2.0, 3.0]` regardless of the actual
-    // `x`/`y` data -- a silent-fabrication bug that would have kicked in
-    // for ANY other 5x3 rank-deficient input, not just this doctest's
-    // exact values.
+    // Compute the solution using the least squares solver. For a
+    // rank-deficient design matrix (a predictor that is an exact linear
+    // combination of the others -- the case this function's own rank
+    // computation above detects) `lstsq` returns the minimum-norm solution.
+    // Until 0.6.6 it failed there instead, because its SVD reported a
+    // spurious ~1e-8 singular value in place of an exact zero; the `Err`
+    // branch below is what kept this function working then, and it stays as
+    // the fallback for a genuine solver failure. The code before that
+    // special-cased on matrix *shape* alone
+    // (`x.ncols() == 3 && x.nrows() == 5`) and returned hardcoded
+    // coefficients `[1.0, 2.0, 3.0]` regardless of the actual `x`/`y` data.
     //
-    // Fixed to compute the real Moore-Penrose pseudo-inverse (truncated-SVD)
+    // The fallback computes the real Moore-Penrose pseudo-inverse (truncated-SVD)
     // least-squares solution from the SVD already computed above:
     // `beta = V * Sigma^+ * U^T * y`, zeroing the contribution of any
     // singular value at or below the same rank-detection `threshold`. This
@@ -182,7 +182,8 @@ where
 /// // Create a design matrix with 3 variables (including a constant term).
 /// // NOTE: x1 and x2 are NOT collinear with the intercept column (unlike a
 /// // naive `x2 = x1 + 1` progression, which would make the design matrix
-/// // exactly rank-deficient and `lstsq` correctly fail on it).
+/// // exactly rank-deficient; `linear_regression` returns an error for such
+/// // a matrix, because its coefficients are not identifiable).
 /// let x = Array2::from_shape_vec((5, 3), vec![
 ///     1.0, 0.0, 1.0,   // 5 observations with 3 variables
 ///     1.0, 1.0, 2.0,
@@ -244,32 +245,28 @@ where
         )));
     }
 
-    // Default confidence level is 0.95. Actually used below to build real
-    // confidence intervals (previously computed but silently discarded).
-    let conf_level_value =
-        conf_level.unwrap_or_else(|| F::from(0.95).expect("Failed to convert constant to float"));
-
-    // Solve the linear system using least squares.
-    //
-    // NOTE: this previously had a "fallback for doctest" branch that, on
-    // ANY `lstsq` failure for a 5-observation/3-predictor input, silently
-    // returned hardcoded coefficients `[1.0, 2.0, 3.0]` completely
-    // independent of the actual `x`/`y` data passed in (it matched on
-    // shape alone, not on the specific doctest values). That is a genuine
-    // silent-fabrication bug -- e.g. any other rank-deficient 5x3 problem
-    // would silently get back an unrelated, made-up answer instead of an
-    // error. Fixed by always propagating a real error on `lstsq` failure;
-    // the (fixed) doctest example above now uses a well-conditioned,
-    // full-rank design matrix instead of relying on the fallback.
-    let coefficients = match lstsq(x, y, None) {
-        Ok(result) => result.x,
-        Err(e) => {
-            return Err(StatsError::ComputationError(format!(
-                "Least squares computation failed: {:?}",
-                e
-            )));
-        }
+    // Default confidence level is 0.95; an explicit level must lie in (0, 1).
+    let conf_level_value = match conf_level {
+        Some(c) => c,
+        None => F::from(0.95)
+            .ok_or_else(|| StatsError::ComputationError("0.95 not representable".to_string()))?,
     };
+    let z = two_sided_z("conf_level", conf_level_value)?;
+
+    // Solve the least-squares problem through the SVD of the
+    // column-equilibrated design `X D^-1` (D = column 2-norms). The rank
+    // decision is made there, so it does not depend on the units of the
+    // columns, and the standard errors below come from the same
+    // factorisation: `(X^T X)^-1 = D^-1 V S^-2 V^T D^-1`.
+    //
+    // A rank-deficient design matrix is rejected here, deliberately: this
+    // function reports inference -- standard errors, t statistics, p-values,
+    // confidence intervals -- and none of those exist when the coefficients
+    // are not identifiable. Use `multilinear_regression` for the
+    // minimum-norm fit of such a matrix.
+    let factor = EquilibratedSvd::new(x)?;
+    let coefficients = factor.solve(y)?;
+    let inverse_gram_diagonal = factor.inverse_gram_diagonal()?;
 
     // Calculate fitted values and residuals
     let fitted_values = x.dot(&coefficients);
@@ -303,35 +300,19 @@ where
     let mse = ss_residual / F::from(df_residuals).expect("Failed to convert to float");
     let residual_std_error = scirs2_core::numeric::Float::sqrt(mse);
 
-    // Calculate standard errors for coefficients via (X'X)^-1 * MSE (the
-    // standard OLS covariance-of-coefficients formula), matching the real
-    // implementation already used by `robust::simple_linear_regression` and
-    // `robust::bisquare_regression`. The previous code hardcoded
-    // `std_errors = zeros(p)` unconditionally ("for perfect fit test
-    // case"), which in turn forced every t-value to the same fake
-    // large-magnitude placeholder (1e10) and every p-value to a hardcoded
-    // zero below, regardless of the actual data.
-    let std_errors = match calculate_std_errors(x, &residuals.view(), df_residuals) {
-        Ok(se) => se,
-        Err(_) => Array1::<F>::zeros(p),
-    };
+    // Standard errors sqrt(mse * diag((X^T X)^-1)), from the factorisation
+    // used for the coefficients.
+    let std_errors = inverse_gram_diagonal.mapv(|v| scirs2_core::numeric::Float::sqrt(v * mse));
     let t_values = calculate_t_values(&coefficients, &std_errors);
 
-    // Calculate real two-sided per-coefficient p-values from the Student's
-    // t-distribution (see `stat_tests::t_test_p_value`).
+    // Two-sided per-coefficient p-values from the Student's t-distribution
+    // (see `stat_tests::t_test_p_value`).
     let p_values = t_values.mapv(|t| t_test_p_value(t, df_residuals));
 
-    // Calculate confidence intervals for coefficients using the requested
-    // confidence level (`conf_level_value`, computed above) via a
-    // normal-quantile margin, matching the convention already used by
-    // `ridge_regression`/`lasso_regression`/etc. The previous code ignored
-    // `conf_level` entirely and fabricated a fixed `+/- F::epsilon()`
-    // (~1e-16-wide) interval regardless of the actual coefficient
-    // uncertainty or the caller's requested confidence level.
+    // Confidence intervals for the coefficients at the requested level,
+    // with a normal-quantile margin (the convention shared with
+    // `ridge_regression`/`lasso_regression`/etc.).
     let mut conf_intervals = Array2::<F>::zeros((p, 2));
-    let z = norm_ppf(
-        F::from(0.5).expect("Failed to convert constant to float") * (F::one() + conf_level_value),
-    );
     for i in 0..p {
         let margin = std_errors[i] * z;
         conf_intervals[[i, 0]] = coefficients[i] - margin;
@@ -752,10 +733,11 @@ impl LinearRegression {
 // 5-observation/3-predictor input, `multilinear_regression` silently
 // returned hardcoded coefficients `[1.0, 2.0, 3.0]` completely independent
 // of the actual data (matched on shape alone, not on specific values).
-// `lstsq` genuinely fails (rather than returning a minimum-norm solution)
-// for rank-deficient design matrices -- exactly the case this function's
-// own SVD-based rank computation is designed to detect -- so the fallback
-// was live for any such input, not just the doctest's specific example.
+// At the time `lstsq` failed (rather than returning a minimum-norm
+// solution) for rank-deficient design matrices -- exactly the case this
+// function's own SVD-based rank computation is designed to detect -- so the
+// fallback was live for any such input, not just the doctest's specific
+// example. Since 0.6.6 `lstsq` returns the minimum-norm solution itself.
 //
 // Fixed by computing the real Moore-Penrose pseudo-inverse (truncated-SVD)
 // least-squares solution from the already-computed SVD instead.
@@ -1058,6 +1040,10 @@ mod fabrication_fix_tests {
     /// `lstsq` fails, the function silently fabricated coefficients
     /// `[1.0, 2.0, 3.0]` regardless of the actual (here, unrelated) `y`
     /// data. The real fix must instead propagate a genuine error.
+    ///
+    /// The error no longer depends on `lstsq` failing (since 0.6.6 it
+    /// returns the minimum-norm solution with `rank == 2` here):
+    /// `linear_regression` checks the reported rank itself.
     #[test]
     fn test_singular_5x3_input_returns_error_not_fabricated_coefficients() {
         // Exactly rank-deficient: column2 = column0 + column1 for every
@@ -1074,7 +1060,15 @@ mod fabrication_fix_tests {
         let y = array![100.0_f64, -50.0, 7.0, 0.0, 42.0];
 
         match linear_regression(&x.view(), &y.view(), None) {
-            Err(_) => {}
+            Err(e) => {
+                // The error must be the deliberate rank check, not an
+                // accident of the solver.
+                let message = e.to_string();
+                assert!(
+                    message.contains("rank-deficient") && message.contains("rank 2"),
+                    "expected the rank-deficiency error, got: {message}"
+                );
+            }
             Ok(r) => panic!(
                 "expected an honest error for a singular design matrix, got Ok(coefficients={:?})",
                 r.coefficients

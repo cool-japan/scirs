@@ -158,6 +158,7 @@ impl GpuKernel {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         }))
         .map_err(|e| GpuError::NoAdapter(e.to_string()))?;
 
@@ -298,7 +299,9 @@ impl GpuKernel {
             .map_err(|_| GpuError::BufferError("channel closed during map_async".into()))?
             .map_err(|e| GpuError::BufferError(format!("map_async failed: {e:?}")))?;
 
-        let mapped = slice.get_mapped_range();
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| GpuError::BufferError(format!("get_mapped_range failed: {e:?}")))?;
         let result_f64: Vec<f64> = mapped
             .chunks_exact(4)
             .take(n_rows)

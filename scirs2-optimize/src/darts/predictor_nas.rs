@@ -22,6 +22,7 @@
 
 use super::Lcg;
 use crate::error::{OptimizeError, OptimizeResult};
+use scirs2_core::numeric::erf::{norm_cdf, norm_pdf};
 
 // ────────────────────────────────────────────────── Architecture encoding ──
 
@@ -350,8 +351,8 @@ impl PredictorNasSearcher {
         }
         let z = (mean - f_best) / std;
         // EI = (mean - f_best) · Φ(z) + std · φ(z)
-        let phi_z = normal_cdf(z);
-        let pdf_z = normal_pdf(z);
+        let phi_z = norm_cdf(z);
+        let pdf_z = norm_pdf(z);
         (mean - f_best) * phi_z + std * pdf_z
     }
 
@@ -487,27 +488,6 @@ fn reconstruct_arch_indices(
         result.push(cell);
     }
     result
-}
-
-/// Standard normal CDF approximation (Abramowitz & Stegun 26.2.17).
-fn normal_cdf(x: f64) -> f64 {
-    let t = 1.0 / (1.0 + 0.2316419 * x.abs());
-    let poly = t
-        * (0.319_381_53
-            + t * (-0.356_563_782
-                + t * (1.781_477_937 + t * (-1.821_255_978 + t * 1.330_274_429))));
-    let pdf = normal_pdf(x);
-    let cdf_pos = 1.0 - pdf * poly;
-    if x >= 0.0 {
-        cdf_pos
-    } else {
-        1.0 - cdf_pos
-    }
-}
-
-/// Standard normal PDF.
-fn normal_pdf(x: f64) -> f64 {
-    (-x * x / 2.0).exp() / (2.0 * std::f64::consts::PI).sqrt()
 }
 
 // ═══════════════════════════════════════════════════════════════════ tests ═══
@@ -721,11 +701,11 @@ mod tests {
     #[test]
     fn test_normal_cdf_basic() {
         // Φ(0) ≈ 0.5
-        assert!((normal_cdf(0.0) - 0.5).abs() < 0.01);
+        assert!((norm_cdf(0.0) - 0.5).abs() < 0.01);
         // Φ(∞) ≈ 1
-        assert!(normal_cdf(10.0) > 0.999);
+        assert!(norm_cdf(10.0) > 0.999);
         // Φ(-∞) ≈ 0
-        assert!(normal_cdf(-10.0) < 0.001);
+        assert!(norm_cdf(-10.0) < 0.001);
     }
 
     #[test]

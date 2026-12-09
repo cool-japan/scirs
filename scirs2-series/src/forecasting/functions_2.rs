@@ -58,9 +58,9 @@ where
             params.p + params.d + params.q
         )));
     }
-    if conf_level <= 0.0 || conf_level >= 1.0 {
+    if !crate::utils::normal_quantile::in_open_unit(conf_level) {
         return Err(TimeSeriesError::InvalidInput(
-            "Confidence _level must be between 0 and 1 (exclusive)".to_string(),
+            crate::utils::normal_quantile::open_unit_message("conf_level", conf_level),
         ));
     }
     if let Some(period) = params.seasonal_period {
@@ -135,12 +135,8 @@ where
         }
     }
     let std_err = const_f64::<F>(0.5);
-    let z_score = match conf_level {
-        c if c >= 0.99 => const_f64::<F>(2.576),
-        c if c >= 0.95 => const_f64::<F>(1.96),
-        c if c >= 0.90 => const_f64::<F>(1.645),
-        _ => const_f64::<F>(1.0),
-    };
+    let z_score =
+        crate::utils::normal_quantile::z_critical_checked_as::<F>("conf_level", conf_level)?;
     for h in 0..horizon {
         let ci_width = z_score
             * std_err

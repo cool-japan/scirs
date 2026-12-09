@@ -11,7 +11,146 @@ use std::sync::Arc;
 
 use crate::error::{InterpolateError, InterpolateResult};
 
+use super::extended::{Ext, PlainGuard};
 use super::types::{BSplineWorkspace, ExtrapolateMode};
+
+/// Index `i` of the knot interval `[t[i], t[i+1])` that is used to evaluate a degree-`k`
+/// spline with knots `t` at `x`.
+///
+/// This is the single interval search of the B-spline code (it mirrors
+/// `scipy.interpolate._bspl.find_interval`).  With `n = t.len() - k - 1` the result lies in
+/// `k..=n-1`:
+///
+/// * `t[k] <= x < t[n]`: the largest `i` with `t[i] <= x` (the piece to the right of a knot);
+/// * `x >= t[n]`: the last interval `n - 1`, so that the right end point `x = t[n]` and every
+///   extrapolation to the right use the last polynomial piece;
+/// * `x < t[k]` (and NaN): the first interval `k`.
+///
+/// For `k >= 1` an empty end interval (`t[i] == t[i+1]`, a knot repeated at the end of the
+/// base interval) is replaced by the nearest non-empty one, since the polynomial piece of an
+/// empty interval is undefined.  Degree-0 splines keep SciPy's convention (the last
+/// coefficient is the value on `[t[n-1], inf)`).
+pub(crate) fn find_interval<T: Float>(t: &ArrayView1<T>, k: usize, x: T) -> usize {
+    find_interval_with(t.len(), k, x, |i| t[i])
+}
+
+/// [`find_interval`] on the knot vector of length `len` whose knot `i` is `knot(i)`.
+pub(crate) fn find_interval_with<T: Float>(
+    len: usize,
+    k: usize,
+    x: T,
+    knot: impl Fn(usize) -> T,
+) -> usize {
+    let n = len - k - 1;
+    if x.is_nan() || n <= k + 1 {
+        return k;
+    }
+    // first index in k+1..=n whose knot is greater than x (n if there is none)
+    let mut lo = k + 1;
+    let mut hi = n;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if x < knot(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let mut span = lo - 1;
+    if k > 0 && knot(span) == knot(span + 1) {
+        if span + 1 == n {
+            while span > k && knot(span) == knot(span + 1) {
+                span -= 1;
+            }
+        } else {
+            while span + 1 < n && knot(span) == knot(span + 1) {
+                span += 1;
+            }
+        }
+    }
+    span
+}
+
+/// Values of the `k + 1` B-spline basis functions that are non-zero on the knot interval
+/// `[t[span], t[span+1])`, evaluated at `x` (Piegl & Tiller, algorithm A2.2): entry `j` is
+/// `B_{span-k+j,k}(x)`.  `span` must be a non-empty interval, as returned by
+/// [`find_interval`].
+///
+/// The knot differences `x - t[i]`, `t[i] - x` and the ratios `B / (t[i+j] - t[i])` are formed
+/// with an extended exponent: the basis values depend only on ratios of knot differences, and
+/// these must neither overflow for subnormal knot gaps (`1 / 5e-324` is not representable) nor
+/// for knots near `+-f64::MAX` (whose differences are not representable).  In the normal range
+/// every operation rounds exactly as the plain floating-point recurrence does.
+///
+/// Fast path: the recurrence runs in plain arithmetic through a [`PlainGuard`]; its result is
+/// used when no product or quotient left the normal range (then every operation rounded as
+/// in [`Ext`], so the values are bit-identical to [`basis_values_ext`]), otherwise the
+/// extended recurrence is run.
+pub(crate) fn basis_values<T: Float>(t: &ArrayView1<T>, k: usize, span: usize, x: T) -> Vec<T> {
+    let mut g = PlainGuard::new();
+    let mut values = vec![T::zero(); k + 1];
+    // the knot differences on the stack for the usual degrees (no allocation per call)
+    let mut stack = [T::zero(); 16];
+    let mut heap;
+    let (left, right): (&mut [T], &mut [T]) = if k < 8 {
+        let (l, r) = stack.split_at_mut(8);
+        (&mut l[..k + 1], &mut r[..k + 1])
+    } else {
+        heap = vec![T::zero(); 2 * (k + 1)];
+        heap.split_at_mut(k + 1)
+    };
+    values[0] = T::one();
+    for j in 1..=k {
+        left[j] = g.sub(x, t[span + 1 - j]);
+        right[j] = g.sub(t[span + j], x);
+        let mut saved = T::zero();
+        for r in 0..j {
+            let denominator = g.add(right[r + 1], left[j - r]);
+            let ratio = if denominator == T::zero() {
+                T::zero()
+            } else {
+                g.div(values[r], denominator)
+            };
+            values[r] = saved + g.mul(right[r + 1], ratio);
+            saved = g.mul(left[j - r], ratio);
+        }
+        values[j] = saved;
+    }
+    if g.ok {
+        for v in values.iter_mut() {
+            *v = PlainGuard::out(*v);
+        }
+        values
+    } else {
+        basis_values_ext(t, k, span, x)
+    }
+}
+
+/// [`basis_values`] with every knot difference, ratio and product in [`Ext`] arithmetic.
+#[cold]
+pub(crate) fn basis_values_ext<T: Float>(t: &ArrayView1<T>, k: usize, span: usize, x: T) -> Vec<T> {
+    let mut values = vec![T::zero(); k + 1];
+    let mut left = vec![Ext::zero(); k + 1];
+    let mut right = vec![Ext::zero(); k + 1];
+    values[0] = T::one();
+    for j in 1..=k {
+        left[j] = Ext::difference(x, t[span + 1 - j]);
+        right[j] = Ext::difference(t[span + j], x);
+        let mut saved = T::zero();
+        for r in 0..j {
+            let denominator = right[r + 1].add(left[j - r]);
+            let ratio = if denominator.is_zero() {
+                Ext::zero()
+            } else {
+                Ext::from_float(values[r]).div(denominator)
+            };
+            values[r] = saved + right[r + 1].mul(ratio).to_float();
+            saved = left[j - r].mul(ratio).to_float();
+        }
+        values[j] = saved;
+    }
+    values
+}
 
 /// B-spline representation for univariate functions
 ///
@@ -46,6 +185,17 @@ where
     pub(crate) k: usize,
     /// Extrapolation mode
     pub(crate) extrapolate: ExtrapolateMode,
+}
+
+/// `v` if finite, else an error: a value that overflows must not be returned as a number.
+pub(crate) fn finite_value<T: Float>(v: T) -> InterpolateResult<T> {
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err(InterpolateError::overflow(
+            "B-spline value is not representable in the floating-point type",
+        ))
+    }
 }
 
 impl<T> BSpline<T>
@@ -200,7 +350,111 @@ where
         self.t.len() - 2 * self.k - 1
     }
 
+    /// Map `x` into the argument that is actually evaluated, according to the
+    /// extrapolation mode.
+    ///
+    /// Returns `Ok(None)` when the mode is [`ExtrapolateMode::Nan`] and `x` lies outside the
+    /// base interval `[t[k], t[n]]` (the caller must then return NaN), an error for
+    /// [`ExtrapolateMode::Error`], the wrapped argument for [`ExtrapolateMode::Periodic`] and
+    /// `x` itself otherwise (for `Extrapolate` the first / last polynomial piece is continued).
+    /// As in SciPy's `extrapolate="periodic"`, the periodic base interval is half open: the
+    /// right end `t[n]` is wrapped to `t[k]`.
+    pub(crate) fn resolve_argument(&self, x: T) -> InterpolateResult<Option<T>> {
+        // a NaN argument is an invalid input in every mode (also in `Nan`, whose NaN answers
+        // are for real arguments outside the base interval)
+        if x.is_nan() {
+            return Err(InterpolateError::invalid_input(
+                "B-spline evaluation: the argument is NaN".to_string(),
+            ));
+        }
+        let t_min = self.t[self.k];
+        let t_max = self.t[self.t.len() - self.k - 1];
+
+        let inside = x >= t_min && x <= t_max;
+        if inside && !(self.extrapolate == ExtrapolateMode::Periodic && x == t_max) {
+            return Ok(Some(x));
+        }
+        match self.extrapolate {
+            ExtrapolateMode::Extrapolate => Ok(Some(x)),
+            ExtrapolateMode::Periodic => {
+                if x.is_infinite() {
+                    return Err(InterpolateError::invalid_input(
+                        "B-spline evaluation: an infinite argument has no image in the \
+                         periodic base interval"
+                            .to_string(),
+                    ));
+                }
+                Ok(Some(self.periodic_reduce(x)))
+            }
+            ExtrapolateMode::Nan => Ok(None),
+            ExtrapolateMode::Error => Err(InterpolateError::out_of_domain(
+                x,
+                t_min,
+                t_max,
+                "B-spline evaluation",
+            )),
+        }
+    }
+
+    /// `x` reduced into the periodic base interval `[t_min, t_max)` (period `p = t_max -
+    /// t_min`): `t_min + ((x - t_min) mod p)`.  The remainders `x mod p` and `t_min mod p` are
+    /// exact (the floating-point remainder `%` is), so the only roundings are those of their
+    /// difference, of its shift into `[0, p)` and of the final sum (all of the size of `p` and
+    /// `t_min`, not of `x`): an argument any number of periods away lands on the same point,
+    /// and a reduced value that rounds onto `t_max` is mapped to `t_min` (half-open interval).
+    pub(crate) fn periodic_reduce(&self, x: T) -> T {
+        let (t_min, t_max) = self.domain();
+        let period = t_max - t_min;
+        if period.is_infinite() && x.is_finite() {
+            // a base interval longer than the largest number: every finite argument is within
+            // one period of it, and x ± p is formed without the period itself
+            return if x < t_min {
+                t_max + (x - t_min)
+            } else if x >= t_max {
+                t_min + (x - t_max)
+            } else {
+                x
+            };
+        }
+        if period.is_nan() || period <= T::zero() || !period.is_finite() || !x.is_finite() {
+            return x;
+        }
+        let mut d = x % period - t_min % period;
+        while d < T::zero() {
+            d = d + period;
+        }
+        while d >= period {
+            d = d - period;
+        }
+        let v = t_min + d;
+        if v >= t_max {
+            t_min
+        } else {
+            v
+        }
+    }
+
+    /// Index `i` of the knot interval `[t[i], t[i+1])` used to evaluate at `x`
+    /// (see [`find_interval`]).
+    pub(crate) fn interval_of(&self, x: T) -> usize {
+        find_interval(&self.t.view(), self.k, x)
+    }
+
     /// Evaluate the B-spline at a given point
+    ///
+    /// de Boor's algorithm with both weights of every step formed from direct differences,
+    /// `alpha = (x - t_lo) / (t_hi - t_lo)` and `beta = (t_hi - x) / (t_hi - t_lo)` (not
+    /// `1 - alpha`, whose absolute error `u` would let a large coefficient with a small basis
+    /// function pollute the value): the error is at most about `5k u sum_i |c_i| B_i(x)` inside
+    /// the base interval (tested: `(5k + 1) u` times that sum).
+    ///
+    /// Inside the base interval `[t[k], t[n]]` the polynomial piece on the knot interval
+    /// `[t[i], t[i+1])` containing `x` is used (the piece to the right at a knot); at the
+    /// right end `x = t[n]` the last non-empty piece is used.  Outside the base interval the
+    /// behaviour is selected by the [`ExtrapolateMode`] of the spline: `Extrapolate`
+    /// continues the first / last polynomial piece (like `scipy.interpolate.BSpline` with
+    /// `extrapolate=True`), `Periodic` wraps `x` into the base interval, `Nan` returns NaN
+    /// and `Error` returns an out-of-domain error.
     ///
     /// # Arguments
     ///
@@ -210,44 +464,11 @@ where
     ///
     /// The value of the B-spline at `x`
     pub fn evaluate(&self, x: T) -> InterpolateResult<T> {
-        // Handle points outside the domain
-        let mut x_eval = x;
-        let t_min = self.t[self.k];
-        let t_max = self.t[self.t.len() - self.k - 1];
-
-        if x < t_min || x > t_max {
-            match self.extrapolate {
-                ExtrapolateMode::Extrapolate => {
-                    // Extrapolate using the first or last polynomial piece
-                    // x_eval remains unchanged
-                }
-                ExtrapolateMode::Periodic => {
-                    // Map x to the base interval
-                    let period = t_max - t_min;
-                    let mut x_norm = (x - t_min) / period;
-                    x_norm = x_norm - x_norm.floor();
-                    x_eval = t_min + x_norm * period;
-                }
-                ExtrapolateMode::Nan => return Ok(T::nan()),
-                ExtrapolateMode::Error => {
-                    return Err(InterpolateError::out_of_domain(
-                        x,
-                        t_min,
-                        t_max,
-                        "B-spline evaluation",
-                    ));
-                }
-            }
-        }
-
-        // Find the index of the knot interval containing x_eval
-        let mut interval = self.k;
-        for i in self.k..self.t.len() - self.k - 1 {
-            if x_eval < self.t[i + 1] {
-                interval = i;
-                break;
-            }
-        }
+        let x_eval = match self.resolve_argument(x)? {
+            Some(v) => v,
+            None => return Ok(T::nan()),
+        };
+        let interval = self.interval_of(x_eval);
 
         // Evaluate the B-spline using the de Boor algorithm
         self.de_boor_eval(interval, x_eval)
@@ -271,44 +492,11 @@ where
         x: T,
         workspace: &BSplineWorkspace<T>,
     ) -> InterpolateResult<T> {
-        // Handle points outside the domain
-        let mut x_eval = x;
-        let t_min = self.t[self.k];
-        let t_max = self.t[self.t.len() - self.k - 1];
-
-        if x < t_min || x > t_max {
-            match self.extrapolate {
-                ExtrapolateMode::Extrapolate => {
-                    // Extrapolate using the first or last polynomial piece
-                    // x_eval remains unchanged
-                }
-                ExtrapolateMode::Periodic => {
-                    // Map x to the base interval
-                    let period = t_max - t_min;
-                    let mut x_norm = (x - t_min) / period;
-                    x_norm = x_norm - x_norm.floor();
-                    x_eval = t_min + x_norm * period;
-                }
-                ExtrapolateMode::Nan => return Ok(T::nan()),
-                ExtrapolateMode::Error => {
-                    return Err(InterpolateError::out_of_domain(
-                        x,
-                        t_min,
-                        t_max,
-                        "B-spline evaluation",
-                    ));
-                }
-            }
-        }
-
-        // Find the index of the knot interval containing x_eval
-        let mut interval = self.k;
-        for i in self.k..self.t.len() - self.k - 1 {
-            if x_eval < self.t[i + 1] {
-                interval = i;
-                break;
-            }
-        }
+        let x_eval = match self.resolve_argument(x)? {
+            Some(v) => v,
+            None => return Ok(T::nan()),
+        };
+        let interval = self.interval_of(x_eval);
 
         // Evaluate the B-spline using the optimized de Boor algorithm
         self.de_boor_eval_with_workspace(interval, x_eval, workspace)
@@ -358,6 +546,15 @@ where
 
     /// Evaluate the derivative of the B-spline
     ///
+    /// The derivative of order `nu` is the B-spline of degree `k - nu` on the knots
+    /// `t[nu..len - nu]` (see [`BSpline::derivative_bspline`]); it is evaluated with the
+    /// extrapolation mode of this spline.  At a knot the derivative of the piece to the
+    /// right is returned (the last piece at the right end of the base interval).  For
+    /// `nu > k` the result is zero.  The value is the one of [`BSpline::derivative_bspline`]
+    /// at `x`, but only the `k + 1` coefficients of the derivative spline that are non-zero at
+    /// `x` are formed, without intermediate overflow: an error is returned only when the
+    /// derivative at `x` itself is not representable (`InterpolateError::Overflow`).
+    ///
     /// # Arguments
     ///
     /// * `x` - The point at which to evaluate the derivative
@@ -370,74 +567,100 @@ where
         if nu == 0 {
             return self.evaluate(x);
         }
-
-        if nu > self.k {
-            // All derivatives higher than k are zero
-            return Ok(T::zero());
-        }
-
-        // Compute the derivatives using B-spline derivative formula
-        let deriv_spline = self.derivative_spline(nu)?;
-        deriv_spline.evaluate(x)
+        // the derivative spline has the same base interval and extrapolation mode
+        let x_eval = match self.resolve_argument(x)? {
+            Some(v) => v,
+            None => return Ok(T::nan()),
+        };
+        // only the coefficients of the derivative spline that are non-zero at x are formed
+        // (with an extended exponent), so a coefficient that overflows on another knot
+        // interval does not turn a representable derivative into an error
+        self.derivative_local(x_eval, nu)
     }
 
-    /// Create a new B-spline representing the derivative of this spline
+    /// The `nu`-th derivative of this spline as a B-spline.
     ///
-    /// # Arguments
-    ///
-    /// * `nu` - The order of the derivative
-    ///
-    /// # Returns
-    ///
-    /// A new B-spline representing the derivative
-    fn derivative_spline(&self, nu: usize) -> InterpolateResult<BSpline<T>> {
-        if nu == 0 {
-            return Ok(self.clone());
+    /// The derivative of a degree-`k` spline with knots `t` and coefficients `c` is the
+    /// degree-`(k-1)` spline on the knots `t[1..len-1]` with coefficients
+    /// `k (c[i+1] - c[i]) / (t[i+k+1] - t[i+1])` (zero where the knot difference is zero, i.e.
+    /// where the knots coincide exactly).  Its base interval is the base interval
+    /// `[t[k], t[n]]` of this spline.  Differentiating a degree-0 spline (or more than `k`
+    /// times) yields the zero spline of degree 0 on the knots `t[k..=n]`, which has the same
+    /// base interval.  The extrapolation mode is inherited.
+    pub fn derivative_bspline(&self, nu: usize) -> InterpolateResult<BSpline<T>> {
+        let mut current = self.clone();
+        for _ in 0..nu {
+            current = current.derivative_once()?;
         }
+        Ok(current)
+    }
 
-        if nu > self.k {
-            // Return a zero spline
-            let c = Array1::zeros(self.c.len());
-            return Ok(BSpline {
-                t: self.t.clone(),
-                c,
-                k: self.k,
-                extrapolate: self.extrapolate,
-            });
-        }
-
-        // Compute new coefficients for the derivative
-        let n = self.c.len();
+    /// One differentiation step, see [`BSpline::derivative_bspline`].
+    fn derivative_once(&self) -> InterpolateResult<BSpline<T>> {
         let k = self.k;
-        let mut new_c = Array1::zeros(n - nu);
+        let n = self.c.len();
 
-        // For the first derivative (nu=1)
-        if nu == 1 {
-            for i in 0..n - 1 {
-                let dt = self.t[i + k + 1] - self.t[i + 1];
-                if dt > T::zero() {
-                    new_c[i] = T::from_f64(k as f64).expect("Operation failed")
-                        * (self.c[i + 1] - self.c[i])
-                        / dt;
-                }
-            }
-        } else {
-            // For higher order derivatives, compute recursively
-            let first_deriv = self.derivative_spline(1)?;
-            let higher_deriv = first_deriv.derivative_spline(nu - 1)?;
-            return Ok(higher_deriv);
+        if k == 0 {
+            // The derivative of a piecewise constant is zero; keep the base interval.
+            let new_t = self.t.slice(scirs2_core::ndarray::s![0..=n]).to_owned();
+            return BSpline::new(
+                &new_t.view(),
+                &Array1::<T>::zeros(n).view(),
+                0,
+                self.extrapolate,
+            );
         }
 
-        // Create a new B-spline with the derivative coefficients
-        Ok(BSpline {
-            t: self.t.clone(),
-            c: new_c,
-            k: self.k - nu,
-            extrapolate: self.extrapolate,
-        })
+        let k_f = T::from_usize(k).ok_or_else(|| {
+            InterpolateError::ComputationError(
+                "failed to convert B-spline degree to a floating point number".to_string(),
+            )
+        })?;
+        // each coefficient in extended arithmetic: c[i+1] - c[i] and k (c[i+1] - c[i]) may
+        // overflow although the quotient is representable
+        let k_ext = Ext::from_float(k_f);
+        let mut new_c = Array1::<T>::zeros(n - 1);
+        for i in 0..n - 1 {
+            let (hi, lo) = (self.t[i + k + 1], self.t[i + 1]);
+            if hi > lo {
+                let mut g = PlainGuard::new();
+                let d = g.sub(self.c[i + 1], self.c[i]);
+                let d = g.mul(d, k_f);
+                let dt = g.sub(hi, lo);
+                let v = g.div(d, dt);
+                new_c[i] = if g.ok {
+                    PlainGuard::out(v)
+                } else {
+                    Ext::difference(self.c[i + 1], self.c[i])
+                        .mul(k_ext)
+                        .div(Ext::difference(hi, lo))
+                        .to_float()
+                };
+            }
+        }
+        if new_c.iter().any(|v| !v.is_finite()) {
+            return Err(InterpolateError::overflow(
+                "B-spline derivative: a coefficient k (c[i+1] - c[i]) / (t[i+k+1] - t[i+1]) is not \
+                 representable (tiny knot spacing or huge coefficients)",
+            ));
+        }
+        let new_t = self
+            .t
+            .slice(scirs2_core::ndarray::s![1..self.t.len() - 1])
+            .to_owned();
+        BSpline::new(&new_t.view(), &new_c.view(), k - 1, self.extrapolate)
     }
 
     /// Compute the antiderivative (indefinite integral) of the B-spline
+    ///
+    /// The antiderivative of a degree-`k` spline with knots `t` and coefficients `c` is the
+    /// degree-`(k+1)` spline on the knots `[t[0], t[0], .., t[len-1], t[len-1]]` (one extra
+    /// knot at each end) with the `n + 1` coefficients `0, S_0, .., S_{n-1}` where `S_i` is the
+    /// cumulative sum of `c[j] (t[j+k+1] - t[j]) / (k+1)` (this is
+    /// `scipy.interpolate.BSpline.antiderivative`).  It vanishes at `t[0]` and its base
+    /// interval is the base interval of this spline.  The extrapolation mode is inherited,
+    /// except that a `Periodic` spline yields a `Nan` one (an antiderivative of a periodic
+    /// function is not periodic; SciPy uses `extrapolate=False` here).
     ///
     /// # Arguments
     ///
@@ -447,42 +670,108 @@ where
     ///
     /// A new B-spline representing the antiderivative
     pub fn antiderivative(&self, nu: usize) -> InterpolateResult<BSpline<T>> {
-        if nu == 0 {
-            return Ok(self.clone());
+        let mode = match self.extrapolate {
+            ExtrapolateMode::Periodic => ExtrapolateMode::Nan,
+            other => other,
+        };
+        let mut current = self.clone();
+        for _ in 0..nu {
+            current = current.antiderivative_once()?;
         }
-
-        // Compute new coefficients for the antiderivative
-        let n = self.c.len();
-        let mut new_c = Array1::zeros(n + nu);
-
-        // For the first antiderivative (nu=1)
-        if nu == 1 {
-            let mut integral = T::zero();
-            for i in 0..n {
-                let dt = self.t[i + self.k + 1] - self.t[i];
-                if dt > T::zero() {
-                    integral += self.c[i] * dt
-                        / T::from_f64((self.k + 1) as f64).expect("Operation failed");
-                }
-                new_c[i] = integral;
-            }
-        } else {
-            // For higher order antiderivatives, compute recursively
-            let first_antideriv = self.antiderivative(1)?;
-            let higher_antideriv = first_antideriv.antiderivative(nu - 1)?;
-            return Ok(higher_antideriv);
-        }
-
-        // Create a new B-spline with the antiderivative coefficients
-        Ok(BSpline {
-            t: self.t.clone(),
-            c: new_c,
-            k: self.k + nu,
-            extrapolate: self.extrapolate,
-        })
+        current.extrapolate = mode;
+        Ok(current)
     }
 
-    /// Compute the definite integral of the B-spline over [a, b]
+    /// One integration step, see [`BSpline::antiderivative`].
+    fn antiderivative_once(&self) -> InterpolateResult<BSpline<T>> {
+        let k = self.k;
+        let n = self.c.len();
+        let k1 = T::from_usize(k + 1).ok_or_else(|| {
+            InterpolateError::ComputationError(
+                "failed to convert B-spline degree to a floating point number".to_string(),
+            )
+        })?;
+
+        let mut new_c = Array1::<T>::zeros(n + 1);
+        let mut integral = T::zero();
+        let k1_ext = Ext::from_float(k1);
+        for i in 0..n {
+            // c[i] (t[i+k+1] - t[i]) may overflow although the term is representable
+            let mut g = PlainGuard::new();
+            let dt = g.sub(self.t[i + k + 1], self.t[i]);
+            let term = g.mul(self.c[i], dt);
+            let term = g.div(term, k1);
+            integral += if g.ok {
+                PlainGuard::out(term)
+            } else {
+                Ext::from_float(self.c[i])
+                    .mul(Ext::difference(self.t[i + k + 1], self.t[i]))
+                    .div(k1_ext)
+                    .to_float()
+            };
+            new_c[i + 1] = integral;
+        }
+        if !integral.is_finite() {
+            return Err(InterpolateError::overflow(
+                "B-spline antiderivative: a coefficient is not representable",
+            ));
+        }
+
+        let len = self.t.len();
+        let mut new_t = Array1::<T>::zeros(len + 2);
+        new_t[0] = self.t[0];
+        for i in 0..len {
+            new_t[i + 1] = self.t[i];
+        }
+        new_t[len + 1] = self.t[len - 1];
+
+        BSpline::new(&new_t.view(), &new_c.view(), k + 1, self.extrapolate)
+    }
+
+    /// Compute the definite integral of the B-spline over `[a, b]`
+    ///
+    /// The integral is the difference of the antiderivative at `b` and `a` (negated if
+    /// `b < a`).  Outside the base interval `[t[k], t[n]]` the extrapolation mode decides, as
+    /// in `scipy.interpolate.BSpline.integrate`:
+    ///
+    /// * `Extrapolate`: the first / last polynomial piece is integrated over the part of
+    ///   `[a, b]` outside the base interval;
+    /// * `Periodic`: the spline is continued periodically (whole periods contribute the
+    ///   integral over the base interval);
+    /// * `Nan`: the bounds are clipped to the base interval (SciPy's `extrapolate=False`);
+    ///   the integral is 0 if nothing of `[a, b]` is left;
+    /// * `Error`: an out-of-domain error is returned if `[a, b]` leaves the base interval.
+    ///
+    /// # Degree 0 (deliberate difference from SciPy)
+    ///
+    /// For a degree-0 spline `scipy.interpolate.BSpline.integrate` is *not* the integral of
+    /// the function SciPy evaluates (e.g. it returns 0 over the whole base interval of
+    /// `make_interp_spline(x, y, 0)`).  This method returns the mathematical integral of the
+    /// piecewise constant function that [`BSpline::evaluate`] returns, in every mode: inside
+    /// the base interval `sum_i c_i (t[i+1] - t[i])`, and with `Extrapolate` the part of
+    /// `[a, b]` left of the base interval counts with the value `evaluate` returns there
+    /// (`c[0]`), the part right of it with the value `evaluate` returns there (the last
+    /// coefficient `c[n-1]`; for the knot vector of `make_interp_bspline(.., 0, ..)` the last
+    /// knot interval is empty and `c[n-1]` is the last data value).  The B-spline returned by
+    /// [`BSpline::antiderivative`] can only continue its last non-empty piece beyond the base
+    /// interval, so for degree 0 its extrapolation to the right differs from this integral
+    /// (inside the base interval both agree).
+    ///
+    /// # Accuracy and range of the floating-point type
+    ///
+    /// No difference of antiderivative values is formed (it cancels on short intervals: SciPy
+    /// loses `u * (knot interval) / (b - a)` there).  Over at most `k + 1` knot intervals each
+    /// partial or whole interval is integrated from the Taylor expansion of its polynomial
+    /// piece at its left end, `sum_j S^(j)(p) delta^(j+1) / (j+1)!`, with the derivatives formed
+    /// locally; the error is a few `u` of the sum of the absolute terms (tested: `(8k + 6) u`
+    /// times that sum).  Over longer intervals the integral is `sum_m c_m e_m (G_m(b) -
+    /// G_m(a))` with `e_m = (t[m+k+1] - t[m]) / (k + 1)` and `e_m G_m(x)` the integral of `B_m`
+    /// up to `x`; every difference `G_m(b) - G_m(a)` is formed as a sum of non-negative basis
+    /// values of degree `k + 1`, so the error is a few `u` of the integral of `sum_m |c_m| B_m`.
+    /// Both are computed in plain arithmetic where that provably rounds like an extended
+    /// exponent, and with an extended exponent otherwise: the integral does not fail because
+    /// an intermediate quantity overflows.  `integrate(a, a)` is 0.  An integral whose value is
+    /// not representable is `InterpolateError::Overflow`; a NaN bound is an invalid input.
     ///
     /// # Arguments
     ///
@@ -493,15 +782,165 @@ where
     ///
     /// The value of the definite integral
     pub fn integrate(&self, a: T, b: T) -> InterpolateResult<T> {
-        // Compute the antiderivative
-        let antideriv = self.antiderivative(1)?;
+        self.integrate_with(a, b, true)
+    }
 
-        // Evaluate the antiderivative at the bounds
-        let upper = antideriv.evaluate(b)?;
-        let lower = antideriv.evaluate(a)?;
+    /// [`BSpline::integrate`]; `allow_plain = false` forces the extended computation (for the
+    /// bit-identity tests of the plain fast path).
+    pub(crate) fn integrate_with(&self, a: T, b: T, allow_plain: bool) -> InterpolateResult<T> {
+        if a.is_nan() || b.is_nan() {
+            return Err(InterpolateError::invalid_input(
+                "B-spline integration: a bound is NaN".to_string(),
+            ));
+        }
+        let (sign, lo, hi) = if b < a {
+            (-T::one(), b, a)
+        } else {
+            (T::one(), a, b)
+        };
+        let (t_min, t_max) = self.domain();
 
-        // Return the difference
-        Ok(upper - lower)
+        // the integral over [from, to] from local quantities only (see `integral_between`):
+        // Taylor expansions of the pieces on partial knot intervals and a cancellation-free
+        // sum over whole ones, never a difference of antiderivative values
+        let difference = |from: T, to: T| -> InterpolateResult<Ext<T>> {
+            self.integral_between(from, to, allow_plain)
+        };
+
+        // fast path for the modes whose integral is one integral over [from, to]: the plain
+        // computation, when its guard holds, has the bits of the extended one (see
+        // `integral_between_plain`), so the result is the same as below
+        let single = match self.extrapolate {
+            ExtrapolateMode::Extrapolate if self.k > 0 => Some((lo, hi)),
+            ExtrapolateMode::Error if lo >= t_min && hi <= t_max => Some((lo, hi)),
+            ExtrapolateMode::Nan => {
+                let lo_c = if lo < t_min { t_min } else { lo };
+                let hi_c = if hi > t_max { t_max } else { hi };
+                (hi_c > lo_c).then_some((lo_c, hi_c))
+            }
+            _ => None,
+        };
+        if let (true, Some((from, to))) = (allow_plain, single) {
+            if let Some(v) = self.integral_between_plain(from, to)? {
+                return Ok(sign * v);
+            }
+        }
+
+        let value = match self.extrapolate {
+            ExtrapolateMode::Extrapolate if self.k == 0 => {
+                // A degree-0 spline continues beyond the base interval with the constant
+                // that `evaluate` returns there (the coefficient of the last knot interval,
+                // which is the *empty* interval of a clamped degree-0 knot vector), so the
+                // part of [lo, hi] outside the base interval is that constant times its
+                // length; the antiderivative B-spline could only continue its last
+                // non-empty piece (the previous coefficient).
+                let inner_lo = if lo < t_min { t_min } else { lo };
+                let inner_hi = if hi > t_max { t_max } else { hi };
+                let mut total = if inner_hi > inner_lo {
+                    difference(inner_lo, inner_hi)?
+                } else {
+                    Ext::zero()
+                };
+                if lo < t_min {
+                    let right_end = if hi < t_min { hi } else { t_min };
+                    total = total.add(Ext::difference(right_end, lo).scale(self.evaluate(lo)?));
+                }
+                if hi > t_max {
+                    let left_end = if lo > t_max { lo } else { t_max };
+                    total = total.add(Ext::difference(hi, left_end).scale(self.evaluate(hi)?));
+                }
+                total
+            }
+            ExtrapolateMode::Extrapolate => difference(lo, hi)?,
+            ExtrapolateMode::Error => {
+                if lo < t_min || hi > t_max {
+                    let offender = if lo < t_min { lo } else { hi };
+                    return Err(InterpolateError::out_of_domain(
+                        offender,
+                        t_min,
+                        t_max,
+                        "B-spline integration",
+                    ));
+                }
+                difference(lo, hi)?
+            }
+            ExtrapolateMode::Nan => {
+                let lo_c = if lo < t_min { t_min } else { lo };
+                let hi_c = if hi > t_max { t_max } else { hi };
+                if hi_c > lo_c {
+                    difference(lo_c, hi_c)?
+                } else {
+                    Ext::zero()
+                }
+            }
+            ExtrapolateMode::Periodic => {
+                if lo.is_infinite() || hi.is_infinite() {
+                    return Err(InterpolateError::invalid_input(
+                        "B-spline integration: an infinite bound has no image in the periodic \
+                         base interval"
+                            .to_string(),
+                    ));
+                }
+                // both bounds reduced exactly into [t_min, t_max) (see `periodic_reduce`); the
+                // number of whole periods in between is an integer, recovered by rounding
+                let period = t_max - t_min;
+                let lo_m = self.periodic_reduce(lo);
+                let hi_m = self.periodic_reduce(hi);
+                let wraps = hi_m < lo_m;
+                let n_periods = if period.is_finite() {
+                    let rest = if wraps {
+                        hi_m - lo_m + period
+                    } else {
+                        hi_m - lo_m
+                    };
+                    ((hi - lo - rest) / period).round().max(T::zero())
+                } else {
+                    // a base interval longer than the largest number: each bound is the
+                    // reduced one plus -1, 0 or +1 periods, and the count follows from that
+                    let index = |x: T| -> i32 {
+                        if x < t_min {
+                            -1
+                        } else if x >= t_max {
+                            1
+                        } else {
+                            0
+                        }
+                    };
+                    let whole = index(hi) - index(lo) - i32::from(wraps);
+                    if whole >= 2 {
+                        T::one() + T::one()
+                    } else if whole == 1 {
+                        T::one()
+                    } else {
+                        T::zero()
+                    }
+                };
+                let mut total = if n_periods > T::zero() {
+                    difference(t_min, t_max)?.scale(n_periods)
+                } else {
+                    Ext::zero()
+                };
+                if !wraps {
+                    if hi_m > lo_m {
+                        total = total.add(difference(lo_m, hi_m)?);
+                    }
+                } else {
+                    total = total.add(difference(lo_m, t_max)?);
+                    if hi_m > t_min {
+                        total = total.add(difference(t_min, hi_m)?);
+                    }
+                }
+                total
+            }
+        };
+        let v = value.to_float();
+        if v.is_finite() {
+            Ok(sign * v)
+        } else {
+            Err(InterpolateError::overflow(
+                "B-spline integral is not representable in the floating-point type",
+            ))
+        }
     }
 
     /// Evaluate the B-spline using the de Boor algorithm
@@ -552,12 +991,22 @@ where
                     continue;
                 }
 
-                let alpha = (x - left) / (right - left);
-                coeffs[j] = (T::one() - alpha) * coeffs[j - 1] + alpha * coeffs[j];
+                // both weights from direct differences: `1 - alpha` would carry an absolute
+                // error of `u` into a weight close to zero
+                let width = right - left;
+                let alpha = (x - left) / width;
+                let beta = (right - x) / width;
+                coeffs[j] = beta * coeffs[j - 1] + alpha * coeffs[j];
             }
         }
 
-        Ok(coeffs[self.k])
+        let value = coeffs[self.k];
+        if value.is_finite() {
+            return Ok(value);
+        }
+        // an intermediate quantity overflowed (coefficients near the top of the range,
+        // extrapolation far outside): the same recursion with an extended exponent
+        finite_value(self.de_boor_extended(interval, x).to_float())
     }
 
     /// Optimized de Boor evaluation using workspace to avoid allocations
@@ -623,12 +1072,18 @@ where
                         continue;
                     }
 
-                    let alpha = (x - left) / (right - left);
-                    coeffs[j] = (T::one() - alpha) * coeffs[j - 1] + alpha * coeffs[j];
+                    let width = right - left;
+                    let alpha = (x - left) / width;
+                    let beta = (right - x) / width;
+                    coeffs[j] = beta * coeffs[j - 1] + alpha * coeffs[j];
                 }
             }
 
-            Ok(coeffs[self.k])
+            let value = coeffs[self.k];
+            if value.is_finite() {
+                return Ok(value);
+            }
+            finite_value(self.de_boor_extended(interval, x).to_float())
         }
     }
 

@@ -497,25 +497,14 @@ where
         std_dev: f64,
         num_partitions: usize,
     ) -> CoreResult<Vec<f64>> {
-        let mut boundaries = Vec::with_capacity(num_partitions - 1);
+        let mut boundaries = Vec::with_capacity(num_partitions.saturating_sub(1));
 
-        // Use simplified quantile approximation for normal distribution
-        // For a standard normal distribution, we can use the inverse error function
+        // Boundary i sits at the i/n quantile of N(mean, std_dev), so that each
+        // partition receives the same probability mass.
         for i in 1..num_partitions {
             let quantile = i as f64 / num_partitions as f64;
-            // Simple approximation of the inverse normal CDF
-            // For more accuracy, would use a proper inverse normal CDF implementation
-            let z_score = if quantile == 0.5 {
-                0.0
-            } else if quantile < 0.5 {
-                // Approximation for left tail
-                -((1.0 - 2.0 * quantile).ln() * 2.0).sqrt()
-            } else {
-                // Approximation for right tail
-                ((2.0 * quantile - 1.0).ln() * 2.0).sqrt()
-            };
-            let boundary = mean + z_score * std_dev;
-            boundaries.push(boundary);
+            let z_score = crate::numeric::erf::norm_ppf(quantile);
+            boundaries.push(mean + z_score * std_dev);
         }
 
         Ok(boundaries)
@@ -731,6 +720,63 @@ mod tests {
         assert_eq!(partitions[0].len(), 15); // 1/6 of 90
         assert_eq!(partitions[1].len(), 30); // 2/6 of 90
         assert_eq!(partitions[2].len(), 45); // 3/6 of 90
+    }
+
+    #[test]
+    fn test_gaussian_boundaries_are_normal_quantiles() {
+        // Range boundaries for N(mean, std_dev) must sit at the i/n quantiles,
+        // so that each partition receives the same probability mass.
+        let (mean, std_dev) = (10.0, 2.0);
+        let config = PartitionerConfig {
+            num_partitions: 4,
+            ..Default::default()
+        };
+        let partitioner = DataPartitioner::<f64>::new(config);
+        let strategy = partitioner
+            .create_strategy(&DataDistribution::Gaussian { mean, std_dev }, 10_000)
+            .expect("strategy");
+        let boundaries = match strategy {
+            PartitionStrategy::RangeBased { boundaries } => boundaries,
+            other => panic!("expected RangeBased, got {other:?}"),
+        };
+        // Phi^{-1}(1/4) = -0.674489750196081743202... (mpmath)
+        let z25 = 0.674_489_750_196_081_7;
+        let expected = [mean - std_dev * z25, mean, mean + std_dev * z25];
+        assert_eq!(boundaries.len(), expected.len());
+        for (b, e) in boundaries.iter().zip(expected) {
+            assert!(b.is_finite(), "boundary {b} is not finite");
+            assert!(
+                (b - e).abs() <= 1e-14 * e.abs(),
+                "boundary {b}, expected {e}"
+            );
+        }
+
+        for n in [2_usize, 3, 7, 8, 16, 100] {
+            let config = PartitionerConfig {
+                num_partitions: n,
+                ..Default::default()
+            };
+            let partitioner = DataPartitioner::<f64>::new(config);
+            let strategy = partitioner
+                .create_strategy(&DataDistribution::Gaussian { mean, std_dev }, 10_000)
+                .expect("strategy");
+            let PartitionStrategy::RangeBased { boundaries } = strategy else {
+                panic!("expected RangeBased");
+            };
+            assert_eq!(boundaries.len(), n - 1);
+            for w in boundaries.windows(2) {
+                assert!(w[0] < w[1], "boundaries not increasing: {boundaries:?}");
+            }
+            for (i, b) in boundaries.iter().enumerate() {
+                assert!(b.is_finite(), "n = {n}: boundary {i} = {b}");
+                let mass = crate::numeric::erf::norm_cdf((b - mean) / std_dev);
+                let want = (i + 1) as f64 / n as f64;
+                assert!(
+                    (mass - want).abs() <= 1e-14,
+                    "n = {n}: boundary {i} = {b} holds mass {mass}, expected {want}"
+                );
+            }
+        }
     }
 
     #[test]

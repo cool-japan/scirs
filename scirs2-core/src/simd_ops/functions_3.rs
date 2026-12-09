@@ -2,91 +2,31 @@
 //!
 //! 🤖 Generated with [SplitRS](https://github.com/cool-japan/splitrs)
 
-use super::functions_2::{erf_f32, erf_f64, erfinv_f32};
-
 /// Inverse error function erfinv(y) for f64
 ///
-/// Uses Winitzki's approximation followed by Halley's method refinement
-/// Domain: (-1, 1), returns x such that erf(x) = y
+/// Delegates to [`crate::numeric::erf::erfinv`] (relative error < 1e-15 on
+/// the whole domain, including `|y|` within an ulp of 1).
+/// Domain: [-1, 1], returns x such that erf(x) = y.
+#[inline]
 pub(super) fn erfinv_f64(y: f64) -> f64 {
-    if y.is_nan() {
-        return f64::NAN;
-    }
-    if y <= -1.0 {
-        return if y == -1.0 {
-            f64::NEG_INFINITY
-        } else {
-            f64::NAN
-        };
-    }
-    if y >= 1.0 {
-        return if y == 1.0 { f64::INFINITY } else { f64::NAN };
-    }
-    if y == 0.0 {
-        return 0.0;
-    }
-    let sign = if y >= 0.0 { 1.0 } else { -1.0 };
-    let y = y.abs();
-    let a = 0.147_f64;
-    let two_over_pi_a = 2.0 / (std::f64::consts::PI * a);
-    let ln_one_minus_y2 = (1.0 - y * y).ln();
-    let t1 = two_over_pi_a + 0.5 * ln_one_minus_y2;
-    let t2 = (1.0 / a) * ln_one_minus_y2;
-    let inner = (t1 * t1 - t2).sqrt() - t1;
-    let mut x = inner.sqrt();
-    let two_over_sqrt_pi = std::f64::consts::FRAC_2_SQRT_PI;
-    for _ in 0..5 {
-        let erf_x = erf_f64(x);
-        let f = erf_x - y;
-        let exp_neg_x2 = (-x * x).exp();
-        let f_prime = two_over_sqrt_pi * exp_neg_x2;
-        let newton_step = f / f_prime;
-        let f_double_prime = -2.0 * x * f_prime;
-        let halley_correction = 1.0 / (1.0 - 0.5 * f * f_double_prime / (f_prime * f_prime));
-        x -= newton_step * halley_correction;
-    }
-    sign * x
+    crate::numeric::erf::erfinv(y)
 }
 /// Inverse complementary error function erfcinv(y) for f32
 ///
-/// erfcinv(y) = erfinv(1 - y)
-/// Domain: (0, 2), returns x such that erfc(x) = y
+/// Delegates to [`crate::numeric::erf::erfcinv_f32`] (evaluated in `f64`,
+/// rounded once).  Domain: [0, 2], returns x such that erfc(x) = y.
+#[inline]
 pub(super) fn erfcinv_f32(y: f32) -> f32 {
-    if y.is_nan() {
-        return f32::NAN;
-    }
-    if y <= 0.0 {
-        return if y == 0.0 { f32::INFINITY } else { f32::NAN };
-    }
-    if y >= 2.0 {
-        return if y == 2.0 {
-            f32::NEG_INFINITY
-        } else {
-            f32::NAN
-        };
-    }
-    erfinv_f32(1.0 - y)
+    crate::numeric::erf::erfcinv_f32(y)
 }
 /// Inverse complementary error function erfcinv(y) for f64
 ///
-/// erfcinv(y) = erfinv(1 - y)
-/// More numerically stable for y close to 0
-/// Domain: (0, 2), returns x such that erfc(x) = y
+/// Delegates to [`crate::numeric::erf::erfcinv`], which never forms `1 - y`
+/// (relative error < 1e-15 from the subnormal range up to `2 - 2^-52`).
+/// Domain: [0, 2], returns x such that erfc(x) = y.
+#[inline]
 pub(super) fn erfcinv_f64(y: f64) -> f64 {
-    if y.is_nan() {
-        return f64::NAN;
-    }
-    if y <= 0.0 {
-        return if y == 0.0 { f64::INFINITY } else { f64::NAN };
-    }
-    if y >= 2.0 {
-        return if y == 2.0 {
-            f64::NEG_INFINITY
-        } else {
-            f64::NAN
-        };
-    }
-    erfinv_f64(1.0 - y)
+    crate::numeric::erf::erfcinv(y)
 }
 /// Sigmoid (logistic) function for f32
 ///
@@ -122,27 +62,30 @@ pub(super) fn sigmoid_f64(x: f64) -> f64 {
 }
 /// GELU (Gaussian Error Linear Unit) for f32
 ///
-/// GELU(x) = x * Φ(x) = x * 0.5 * (1 + erf(x / √2))
+/// GELU(x) = x * Φ(x) = x * 0.5 * erfc(-x / √2)
 /// Critical for Transformer models (BERT, GPT, etc.)
 pub(super) fn gelu_f32(x: f32) -> f32 {
     if x.is_nan() {
         return f32::NAN;
     }
-    let sqrt_2_inv = std::f32::consts::FRAC_1_SQRT_2;
-    let erf_arg = x * sqrt_2_inv;
-    x * 0.5 * (1.0 + erf_f32(erf_arg))
+    // x * Phi(x), with Phi = 0.5 * erfc(-x / sqrt 2): keeps relative accuracy
+    // for negative x (the 1 + erf form returns exactly 0 below x ~ -8).
+    // Evaluated in f64 and rounded once, so the result stays accurate where
+    // Phi(x) alone would already be subnormal in f32.
+    let xd = f64::from(x);
+    (xd * crate::numeric::erf::norm_cdf(xd)) as f32
 }
 /// GELU (Gaussian Error Linear Unit) for f64
 ///
-/// GELU(x) = x * Φ(x) = x * 0.5 * (1 + erf(x / √2))
+/// GELU(x) = x * Φ(x) = x * 0.5 * erfc(-x / √2)
 /// Critical for Transformer models (BERT, GPT, etc.)
 pub(super) fn gelu_f64(x: f64) -> f64 {
     if x.is_nan() {
         return f64::NAN;
     }
-    let sqrt_2_inv = std::f64::consts::FRAC_1_SQRT_2;
-    let erf_arg = x * sqrt_2_inv;
-    x * 0.5 * (1.0 + erf_f64(erf_arg))
+    // x * Phi(x), with Phi = 0.5 * erfc(-x / sqrt 2): keeps relative accuracy
+    // for negative x (the 1 + erf form returns exactly 0 below x ~ -8).
+    x * crate::numeric::erf::norm_cdf(x)
 }
 /// Swish (SiLU - Sigmoid Linear Unit) for f32
 ///

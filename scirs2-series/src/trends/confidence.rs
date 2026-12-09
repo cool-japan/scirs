@@ -79,11 +79,10 @@ where
         )));
     }
 
-    if options.level <= 0.0 || options.level >= 1.0 {
-        return Err(TimeSeriesError::InvalidInput(format!(
-            "Confidence level must be between 0 and 1, got {}",
-            options.level
-        )));
+    if !crate::utils::normal_quantile::in_open_unit(options.level) {
+        return Err(TimeSeriesError::InvalidInput(
+            crate::utils::normal_quantile::open_unit_message("level", options.level),
+        ));
     }
 
     match options.method {
@@ -219,18 +218,8 @@ where
     };
 
     // Get critical value for the desired confidence level
-    // Approximate using normal distribution
-    let critical_value = match options.level {
-        0.90 => 1.645,
-        0.95 => 1.96,
-        0.99 => 2.576,
-        _ => {
-            // Approximate normal quantile for arbitrary confidence level
-            let p = (F::one() + F::from_f64(options.level).expect("Operation failed"))
-                / F::from_f64(2.0).expect("Operation failed");
-            normal_quantile(p.to_f64().expect("Operation failed"))?
-        }
-    };
+    // Exact two-sided critical value of the standard normal distribution
+    let critical_value = normal_critical_value(options.level)?;
 
     let critical_value_f = F::from_f64(critical_value).expect("Operation failed");
     let std_error = noise_variance.sqrt();
@@ -276,18 +265,8 @@ where
     };
 
     // Get critical value for the desired confidence level
-    // Approximate using normal distribution
-    let critical_value = match options.level {
-        0.90 => 1.645,
-        0.95 => 1.96,
-        0.99 => 2.576,
-        _ => {
-            // Approximate normal quantile for arbitrary confidence level
-            let p = (F::one() + F::from_f64(options.level).expect("Operation failed"))
-                / F::from_f64(2.0).expect("Operation failed");
-            normal_quantile(p.to_f64().expect("Operation failed"))?
-        }
-    };
+    // Exact two-sided critical value of the standard normal distribution
+    let critical_value = normal_critical_value(options.level)?;
 
     let critical_value_f = F::from_f64(critical_value).expect("Operation failed");
 
@@ -312,62 +291,14 @@ where
     Ok((lower, upper))
 }
 
-/// Approximation of the normal quantile function
+/// Two-sided critical value `Φ⁻¹((1 + level) / 2)` of the standard normal distribution.
+///
+/// Computed through `crate::utils::normal_quantile::z_critical` (exact inverse kernels of
+/// `scirs2_core::numeric::erf`, no `1 - p` cancellation).
+/// Returns an error when `(1 + level) / 2` is not strictly inside `(0, 1)`.
 #[allow(dead_code)]
-fn normal_quantile(p: f64) -> Result<f64> {
-    if p <= 0.0 || p >= 1.0 {
-        return Err(TimeSeriesError::InvalidInput(format!(
-            "Probability must be between 0 and 1, got {p}"
-        )));
-    }
-
-    // Constants for Beasley-Springer-Moro algorithm
-    let a = [
-        2.50662823884,
-        -18.61500062529,
-        41.39119773534,
-        -25.44106049637,
-    ];
-    let b = [
-        -8.47351093090,
-        23.08336743743,
-        -21.06224101826,
-        3.13082909833,
-    ];
-    let c = [
-        0.3374754822726147,
-        0.9761690190917186,
-        0.1607979714918209,
-        0.0276438810333863,
-        0.0038405729373609,
-        0.0003951896511919,
-        0.0000321767881768,
-        0.0000002888167364,
-        0.0000003960315187,
-    ];
-
-    // Approximation near the center
-    if (0.08..=0.92).contains(&p) {
-        let q = p - 0.5;
-        let r = q * q;
-        let mut result = q * (a[0] + r * (a[1] + r * (a[2] + r * a[3])));
-        result /= 1.0 + r * (b[0] + r * (b[1] + r * (b[2] + r * b[3])));
-        return Ok(result);
-    }
-
-    // Approximation in the tails
-    let q = if p < 0.08 {
-        (-2.0 * (p).ln()).sqrt()
-    } else {
-        (-2.0 * (1.0 - p).ln()).sqrt()
-    };
-
-    let result = c[0]
-        + q * (c[1]
-            + q * (c[2]
-                + q * (c[3] + q * (c[4] + q * (c[5] + q * (c[6] + q * (c[7] + q * c[8])))))));
-
-    Ok(if p < 0.08 { -result } else { result })
+fn normal_critical_value(level: f64) -> Result<f64> {
+    crate::utils::normal_quantile::z_critical_checked("level", level)
 }
 
 /// Creates a trend estimate along with confidence intervals
@@ -447,4 +378,39 @@ where
         lower,
         upper,
     })
+}
+
+#[cfg(test)]
+mod inverse_normal_tests {
+    use super::*;
+
+    // Reference values: python3 -I -c "from mpmath import mp, mpf, erfinv; mp.dps = 50;
+    //   print(mp.nstr(mp.sqrt(2) * erfinv(mpf(L)), 20))"  (mpmath 1.3.0), since
+    //   Phi^-1((1 + L) / 2) = sqrt(2) erfinv(L), evaluated at the binary64 value of L.
+    // The old code used the table 0.90 -> 1.645, 0.95 -> 1.96, 0.99 -> 2.576 and, for any other
+    // level, a Beasley-Springer-Moro variant that returned 5.011 for p = 0.975 (level 0.95).
+    #[test]
+    fn critical_value_matches_mpmath() {
+        let cases: [(f64, f64); 5] = [
+            (0.95, 1.9599639845400539),
+            (0.90, 1.6448536269514728),
+            (0.99, 2.5758293035489005),
+            (1e-6, 1.2533141373158283e-6),
+            (0.999999, 4.891638475692932),
+        ];
+        for (level, want) in cases {
+            let got = normal_critical_value(level).expect("valid level");
+            assert!(
+                ((got - want) / want).abs() < 1e-12,
+                "level={level}: got {got}, want {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn critical_value_rejects_invalid_level() {
+        for level in [1.0_f64, 1.5, -1.0, -2.0, f64::NAN] {
+            assert!(normal_critical_value(level).is_err(), "level={level}");
+        }
+    }
 }

@@ -22,7 +22,6 @@ use scirs2_autograd::parallel::{
 use scirs2_autograd::tensor_ops as T;
 use scirs2_autograd::visualization::{OutputFormat, VisualizationConfig};
 use scirs2_core::ndarray::{Array, IxDyn};
-use std::f32;
 
 /// Test graph visualization with extremely large graphs
 #[test]

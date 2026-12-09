@@ -1,6 +1,10 @@
 # scirs2 Meta-Crate TODO
 
-## Status: v0.6.5 Released (2026-07-31)
+## Status: v0.6.6 (released 2026-12-09)
+
+**0.6.6:** `special_fns::erf` and `erfc` of the umbrella crate use the exact `scirs2-core` kernels (they were the three-term Abramowitz-Stegun 7.1.26 approximation). See CHANGELOG.md `[0.6.6]`.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 31 passed / 0 skipped with default features; 36 passed / 0 skipped with `--all-features`.
 
 ## Purpose
 

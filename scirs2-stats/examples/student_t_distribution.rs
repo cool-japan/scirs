@@ -1,7 +1,6 @@
 use scirs2_stats::distributions::student_t::StudentT;
 use scirs2_stats::traits::{ContinuousCDF, ContinuousDistribution, Distribution};
 use statrs::statistics::Statistics;
-use std::f64;
 
 #[allow(dead_code)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {

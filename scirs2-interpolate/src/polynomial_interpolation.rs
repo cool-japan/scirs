@@ -3,27 +3,42 @@
 //! This module provides a rich set of univariate and bivariate polynomial
 //! interpolation algorithms:
 //!
-//! - **Newton divided differences**: the standard O(n²) divided-difference
-//!   table from which Newton's interpolating polynomial can be evaluated in
-//!   O(n) via nested multiplication (Horner's rule).
-//! - **Lagrange form**: direct O(n²) evaluation of the Lagrange interpolating
-//!   polynomial, useful when the divided-difference table is not pre-computed.
-//! - **Chebyshev nodes**: optimal placement of interpolation nodes on `[a,b]`
+//! - **Newton divided differences**: the divided-difference table
+//!   `c[k] = [x_0, ..., x_k] f` of the nodes in the order given
+//!   ([`newton_divided_differences`]) and Horner evaluation of a given Newton form
+//!   ([`newton_polynomial`]).
+//! - **Lagrange form**: direct O(n^2) evaluation of the interpolating polynomial
+//!   ([`lagrange_interpolate`], SciPy's `scipy.interpolate.lagrange` returns the
+//!   `numpy.poly1d` of the same polynomial; this crate returns its value at one point).
+//! - **Chebyshev nodes**: placement of interpolation nodes on `[a,b]`
 //!   to minimise Runge's phenomenon and nearly minimise the maximum error of
-//!   the interpolating polynomial.
+//!   the interpolating polynomial (`numpy.polynomial.chebyshev.chebpts1` mapped to `[a, b]`).
 //! - **Bivariate polynomial fit**: least-squares fitting of a 2-D polynomial
-//!   `p(x,y) = Σ_{i≤deg_x, j≤deg_y} c_{ij} x^i y^j` to scattered data via
-//!   a Vandermonde-style system.
+//!   `p(x,y) = sum_{i<=deg_x, j<=deg_y} c_ij x^i y^j` to scattered data
+//!   (`numpy.polynomial.polynomial.polyvander2d` + `numpy.linalg.lstsq`).
 //! - **Vandermonde matrix**: explicit construction of the 1-D or 2-D
-//!   Vandermonde system matrix.
+//!   Vandermonde system matrix (`numpy.vander(x, degree + 1, increasing=True)`).
+//! - **Krogh / Hermite interpolation** ([`KroghInterpolator`], [`krogh_interpolate`]):
+//!   `scipy.interpolate.KroghInterpolator`, with repeated nodes meaning derivative data.
 //!
 //! ## Numerical remarks
 //!
 //! - All algorithms are implemented to avoid panics and `unwrap()`; errors are
-//!   propagated via `InterpolateResult`.
-//! - For large `n`, Newton divided differences are numerically preferable to
-//!   the raw Lagrange form because their Horner-form evaluation is more stable.
-//! - For near-Runge problems prefer Chebyshev nodes (`chebyshev_nodes`).
+//!   propagated via `InterpolateResult`.  Nodes must be finite and pairwise distinct (exact
+//!   equality is the only coincidence test: no absolute epsilon is involved, so the results do not
+//!   depend on the units of the nodes and are invariant under scaling by powers of two).
+//! - Polynomial interpolation is ill-conditioned for many equispaced nodes: the value at `t`
+//!   is determined from the data only up to the factor `sum_i |l_i(t)| |y_i| / |p(t)|`.  Measured
+//!   against exact (mpmath) values, [`lagrange_interpolate`] stays within
+//!   `16 (n + 1) eps * sum_i |l_i(t)| |y_i|` of the exact polynomial.
+//! - The Newton form is *not* stable in the order of the nodes: Horner evaluation of divided
+//!   differences taken in the given order loses digits beyond the bound above, for equispaced
+//!   nodes (a Runge example with 16 nodes is off by `1e-11` where the conditioning allows
+//!   `1e-15`) and also for Chebyshev nodes listed monotonically (16 nodes: `1e-12` against
+//!   `1e-15`).  [`newton_divided_differences`] and [`newton_polynomial`] are accurate for what
+//!   they compute (the table, resp. the evaluation of a given table) but the pair is not a stable
+//!   way to interpolate; [`make_newton_polynomial`] therefore returns the interpolating
+//!   polynomial evaluated in the stable Lagrange form, and so should callers that only want values.
 //!
 //! ## References
 //!
@@ -31,10 +46,43 @@
 //!   Wiley. Chapters 3-4.
 //! - Burden, R.L. & Faires, J.D. (2010). *Numerical Analysis*, 9th ed.
 //!   Brooks/Cole.
+//! - Higham, N.J. (2004). "The numerical stability of barycentric Lagrange interpolation",
+//!   IMA J. Numer. Anal. 24(4).
 
 use crate::error::{InterpolateError, InterpolateResult};
-use scirs2_core::ndarray::{Array1, Array2};
+use crate::hermite_birkhoff::{HermiteBirkhoff, InterpolationCondition};
+use scirs2_core::ndarray::Array2;
+use std::cmp::Ordering;
 use std::f64::consts::PI;
+
+/// Nodes must be finite and pairwise distinct (exact comparison, no tolerance).
+fn check_nodes(x: &[f64], who: &str) -> InterpolateResult<()> {
+    if x.iter().any(|v| !v.is_finite()) {
+        return Err(InterpolateError::InvalidInput {
+            message: format!("{who}: nodes must be finite"),
+        });
+    }
+    let mut order: Vec<usize> = (0..x.len()).collect();
+    order.sort_by(|&a, &b| x[a].partial_cmp(&x[b]).unwrap_or(Ordering::Equal));
+    for pair in order.windows(2) {
+        if x[pair[0]] == x[pair[1]] {
+            let (i, j) = (pair[0].min(pair[1]), pair[0].max(pair[1]));
+            return Err(InterpolateError::InvalidInput {
+                message: format!("Duplicate nodes x[{i}] = x[{j}] = {} in {who}", x[i]),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn check_values(y: &[f64], who: &str) -> InterpolateResult<()> {
+    if y.iter().any(|v| !v.is_finite()) {
+        return Err(InterpolateError::InvalidInput {
+            message: format!("{who}: data values must be finite"),
+        });
+    }
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // Newton divided differences
@@ -57,7 +105,10 @@ use std::f64::consts::PI;
 /// # Errors
 ///
 /// Returns an error if `x` and `y` have different lengths, if there are
-/// fewer than 1 point, or if any two nodes coincide (preventing division).
+/// fewer than 1 point, if a node or value is not finite, or if any two nodes are equal
+/// (exact comparison).
+///
+/// The error of the `k`-th difference is at most `~3 k eps * sum_j |y_j| / prod_{i != j} |x_j - x_i|`.
 ///
 /// # Example
 ///
@@ -86,19 +137,8 @@ pub fn newton_divided_differences(x: &[f64], y: &[f64]) -> InterpolateResult<Vec
         )));
     }
 
-    // Check for duplicate nodes
-    for i in 0..n {
-        for j in (i + 1)..n {
-            if (x[i] - x[j]).abs() < 1e-14 {
-                return Err(InterpolateError::InvalidInput {
-                    message: format!(
-                        "Duplicate nodes x[{i}] = x[{j}] = {} detected in Newton divided differences",
-                        x[i]
-                    ),
-                });
-            }
-        }
-    }
+    check_nodes(x, "Newton divided differences")?;
+    check_values(y, "Newton divided differences")?;
 
     // Work table: dd[k] will hold [x_k, …, x_n-1] f after the k-th pass.
     let mut dd: Vec<f64> = y.to_vec();
@@ -126,12 +166,16 @@ pub fn newton_divided_differences(x: &[f64], y: &[f64]) -> InterpolateResult<Vec
 ///
 /// * `x_data`   – Interpolation nodes used to build `dd_table`.
 /// * `dd_table` – The divided-difference coefficients returned by
-///                `newton_divided_differences`.
+///   `newton_divided_differences`.
 /// * `t`        – Query point.
 ///
 /// # Errors
 ///
 /// Returns an error if `x_data` is empty or if `x_data.len() != dd_table.len()`.
+///
+/// The rounding error of the Horner evaluation is at most `~2 n eps * sum_k |c_k| prod_{j<k} |t - x_j|`
+/// for the given table; whether that is small compared with `|p(t)|` depends on the node order (see
+/// the module documentation).
 ///
 /// # Example
 ///
@@ -172,21 +216,47 @@ pub fn newton_polynomial(x_data: &[f64], dd_table: &[f64], t: f64) -> Interpolat
 // Lagrange form
 // ---------------------------------------------------------------------------
 
+/// Product form `sum_i y_i prod_{j != i} (t - x_j) / (x_i - x_j)` for validated nodes.
+///
+/// Every factor is a ratio of differences, so the evaluation is invariant under scaling the nodes
+/// by powers of two, and each `l_i(t)` is accurate to `~3 n eps` relative, which gives the bound
+/// `16 (n + 1) eps sum_i |l_i(t)| |y_i|` of the sum.
+fn lagrange_product_form(x_data: &[f64], y_data: &[f64], t: f64) -> f64 {
+    let n = x_data.len();
+    let mut result = 0.0_f64;
+    for i in 0..n {
+        let mut li = 1.0_f64;
+        for j in 0..n {
+            if j != i {
+                li *= (t - x_data[j]) / (x_data[i] - x_data[j]);
+            }
+        }
+        result += y_data[i] * li;
+    }
+    result
+}
+
 /// Evaluate the Lagrange interpolating polynomial at `t`.
 ///
-/// Complexity: O(n²).  For repeated evaluations prefer pre-computing the
-/// barycentric weights (see `barycentric` module); this function is provided
-/// for clarity and as a reference implementation.
+/// This is the value of `scipy.interpolate.lagrange(x_data, y_data)(t)` (SciPy returns the
+/// `numpy.poly1d`, built from monomial coefficients, which is inaccurate beyond about 20 nodes;
+/// this function evaluates the Lagrange form directly).
+///
+/// Complexity: O(n²).  The result is within `16 (n + 1) eps sum_i |l_i(t)| |y_i|` of the exact
+/// polynomial value (condition number `sum_i |l_i(t)| |y_i| / |p(t)|`), at a node it is exactly
+/// the data value, and it is invariant (bit for bit) under scaling the nodes and `t` by a power
+/// of two and the values by another.
 ///
 /// # Arguments
 ///
-/// * `x_data`  – Interpolation nodes, must be distinct.
+/// * `x_data`  – Interpolation nodes, finite and pairwise distinct.
 /// * `y_data`  – Function values at those nodes.
 /// * `t`       – Query point.
 ///
 /// # Errors
 ///
-/// Returns an error if lengths differ, the input is empty, or nodes coincide.
+/// Returns an error if lengths differ, the input is empty, a node or value is not finite, or two
+/// nodes are equal (exact comparison).
 ///
 /// # Example
 ///
@@ -211,33 +281,9 @@ pub fn lagrange_interpolate(x_data: &[f64], y_data: &[f64], t: f64) -> Interpola
             y_data.len()
         )));
     }
-
-    // Check for duplicate nodes
-    for i in 0..n {
-        for j in (i + 1)..n {
-            if (x_data[i] - x_data[j]).abs() < 1e-14 {
-                return Err(InterpolateError::InvalidInput {
-                    message: format!(
-                        "Duplicate nodes x[{i}] = x[{j}] = {} in Lagrange interpolation",
-                        x_data[i]
-                    ),
-                });
-            }
-        }
-    }
-
-    let mut result = 0.0_f64;
-    for i in 0..n {
-        // Compute the i-th Lagrange basis polynomial L_i(t)
-        let mut li = 1.0_f64;
-        for j in 0..n {
-            if j != i {
-                li *= (t - x_data[j]) / (x_data[i] - x_data[j]);
-            }
-        }
-        result += y_data[i] * li;
-    }
-    Ok(result)
+    check_nodes(x_data, "Lagrange interpolation")?;
+    check_values(y_data, "Lagrange interpolation")?;
+    Ok(lagrange_product_form(x_data, y_data, t))
 }
 
 // ---------------------------------------------------------------------------
@@ -262,7 +308,7 @@ pub fn lagrange_interpolate(x_data: &[f64], y_data: &[f64], t: f64) -> Interpola
 ///
 /// # Errors
 ///
-/// Returns an error if `n == 0` or if `a >= b`.
+/// Returns an error if `n == 0` or if `a`, `b` are not finite with `a < b`.
 ///
 /// # Example
 ///
@@ -282,9 +328,10 @@ pub fn chebyshev_nodes(a: f64, b: f64, n: usize) -> InterpolateResult<Vec<f64>> 
             message: "chebyshev_nodes requires n >= 1".to_string(),
         });
     }
-    if a >= b {
+    // spelled out: NaN fails `a < b` as well
+    if !a.is_finite() || !b.is_finite() || a >= b || !(b - a).is_finite() {
         return Err(InterpolateError::InvalidInput {
-            message: format!("chebyshev_nodes requires a < b, got a={a}, b={b}"),
+            message: format!("chebyshev_nodes requires finite a < b, got a={a}, b={b}"),
         });
     }
 
@@ -430,6 +477,17 @@ pub fn bivariate_polynomial(
         )));
     }
 
+    if x_data
+        .iter()
+        .chain(y_data)
+        .chain(z_data)
+        .any(|v| !v.is_finite())
+    {
+        return Err(InterpolateError::InvalidInput {
+            message: "bivariate_polynomial: data must be finite".to_string(),
+        });
+    }
+
     // Build the Vandermonde matrix A of shape (m, n_terms).
     // Column ordering: (i,j) with i in 0..=degree_x, j in 0..=degree_y,
     // stored in row-major order: col = i * (degree_y + 1) + j
@@ -451,21 +509,46 @@ pub fn bivariate_polynomial(
         }
     }
 
-    // Solve the least-squares problem A c = z via the normal equations
-    // using QR factorisation (implemented below without external BLAS).
-    let c = least_squares_qr(&a, m, n_cols, z_data)?;
+    // Equilibrate the columns (the monomials x^i y^j have wildly different magnitudes, and the
+    // rank decision below must not depend on the units of x and y): A^ = A diag(1/|A_j|).
+    // Scaling x, y by powers of two scales |A_j| by the same power of two, so A^ is unchanged bit
+    // for bit and so are the coefficients (up to that power of two).
+    let col_norms = column_norms(&a, m, n_cols);
+    for (j, &cn) in col_norms.iter().enumerate() {
+        if !cn.is_finite() || cn <= 0.0 {
+            return Err(InterpolateError::LinalgError(format!(
+                "bivariate_polynomial: the design matrix column of x^{} y^{} is zero or not representable; \
+                 reduce the polynomial degree or rescale the data",
+                j / (degree_y + 1),
+                j % (degree_y + 1)
+            )));
+        }
+    }
+    for row in 0..m {
+        for (j, &cn) in col_norms.iter().enumerate() {
+            a[row * n_cols + j] /= cn;
+        }
+    }
 
-    // Compute residual RMS
+    // Solve the least-squares problem A^ c^ = z by Householder QR; rank deficiency is an error.
+    let c_hat = least_squares_qr(&a, m, n_cols, z_data)?;
+
+    // Residual RMS (in the equilibrated variables: the same residual)
     let mut ss = 0.0_f64;
     for row in 0..m {
         let mut pred = 0.0_f64;
         for col in 0..n_cols {
-            pred += a[row * n_cols + col] * c[col];
+            pred += a[row * n_cols + col] * c_hat[col];
         }
         let r = z_data[row] - pred;
         ss += r * r;
     }
     let rms = (ss / m as f64).sqrt();
+    let c: Vec<f64> = c_hat
+        .iter()
+        .zip(&col_norms)
+        .map(|(ch, cn)| ch / cn)
+        .collect();
 
     // Reshape c into (degree_x+1) × (degree_y+1) matrix
     let mut coeffs = Array2::zeros((degree_x + 1, degree_y + 1));
@@ -518,45 +601,84 @@ pub fn eval_bivariate_polynomial(coeffs: &Array2<f64>, x: f64, y: f64) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// Internal: column-pivoting QR least-squares solver
+// Internal: Householder QR least-squares solver
 // ---------------------------------------------------------------------------
+
+/// Euclidean norms of the columns of the row-major `nrows x ncols` matrix, computed with a
+/// per-column scale so that neither the squares overflow nor underflow.
+fn column_norms(a: &[f64], nrows: usize, ncols: usize) -> Vec<f64> {
+    (0..ncols)
+        .map(|j| {
+            let big = (0..nrows).fold(0.0_f64, |m, i| m.max(a[i * ncols + j].abs()));
+            if big == 0.0 || !big.is_finite() {
+                return big;
+            }
+            let ss: f64 = (0..nrows)
+                .map(|i| {
+                    let v = a[i * ncols + j] / big;
+                    v * v
+                })
+                .sum();
+            big * ss.sqrt()
+        })
+        .collect()
+}
 
 /// Solve the overdetermined / square system `A x = b` in the least-squares
 /// sense using Householder QR factorisation.
 ///
-/// `a` is stored row-major with shape `(nrows, ncols)`.
-/// Returns the coefficient vector of length `ncols`.
-fn least_squares_qr(a_flat: &[f64], nrows: usize, ncols: usize, b: &[f64]) -> InterpolateResult<Vec<f64>> {
-    assert_eq!(a_flat.len(), nrows * ncols);
-    assert_eq!(b.len(), nrows);
+/// `a` is stored row-major with shape `(nrows, ncols)` (`nrows >= ncols`, columns of comparable
+/// norm - the caller equilibrates them).  The numerical rank is decided relative to the largest
+/// diagonal entry of `R` (`|r_kk| <= max(nrows, ncols) eps max_j |r_jj|` means rank deficient,
+/// the criterion NumPy's `lstsq` applies to the singular values); a rank-deficient system is an
+/// error.  Returns the coefficient vector of length `ncols`.
+#[allow(clippy::needless_range_loop)] // dense matrix kernel: the column index addresses every row
+fn least_squares_qr(
+    a_flat: &[f64],
+    nrows: usize,
+    ncols: usize,
+    b: &[f64],
+) -> InterpolateResult<Vec<f64>> {
+    if a_flat.len() != nrows * ncols || b.len() != nrows || nrows < ncols {
+        return Err(InterpolateError::DimensionMismatch(format!(
+            "least squares: a system of {nrows} equations in {ncols} unknowns is not valid"
+        )));
+    }
 
-    // We work with copies so we can in-place factorize.
     let mut a: Vec<Vec<f64>> = (0..nrows)
         .map(|i| a_flat[i * ncols..(i + 1) * ncols].to_vec())
         .collect();
     let mut rhs: Vec<f64> = b.to_vec();
 
-    // Householder QR
-    let min_dim = nrows.min(ncols);
-    for k in 0..min_dim {
-        // Extract column k starting from row k
-        let col_norm_sq: f64 = (k..nrows).map(|i| a[i][k].powi(2)).sum();
-        if col_norm_sq < 1e-28 {
-            continue; // numerically zero column
+    for k in 0..ncols {
+        let big = (k..nrows).fold(0.0_f64, |m, i| m.max(a[i][k].abs()));
+        if big == 0.0 {
+            return Err(InterpolateError::LinalgError(format!(
+                "least squares: the design matrix is rank deficient (column {k} is a combination \
+                 of the previous ones)"
+            )));
         }
-        let col_norm = col_norm_sq.sqrt();
+        let col_norm = {
+            let ss: f64 = (k..nrows)
+                .map(|i| {
+                    let v = a[i][k] / big;
+                    v * v
+                })
+                .sum();
+            big * ss.sqrt()
+        };
         let sigma = if a[k][k] >= 0.0 { col_norm } else { -col_norm };
 
-        // Householder vector
+        // Householder vector v = x + sigma e_1, H = I - beta v v^T
         let mut v: Vec<f64> = (k..nrows).map(|i| a[i][k]).collect();
         v[0] += sigma;
-        let v_norm_sq: f64 = v.iter().map(|x| x * x).sum();
-        if v_norm_sq < 1e-28 {
-            continue;
+        let vmax = v.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+        for x in v.iter_mut() {
+            *x /= vmax;
         }
+        let v_norm_sq: f64 = v.iter().map(|x| x * x).sum();
         let beta = 2.0 / v_norm_sq;
 
-        // Apply H = I - beta * v * v^T to columns k..ncols of A
         for j in k..ncols {
             let dot: f64 = (k..nrows).map(|i| v[i - k] * a[i][j]).sum();
             let c = beta * dot;
@@ -564,8 +686,6 @@ fn least_squares_qr(a_flat: &[f64], nrows: usize, ncols: usize, b: &[f64]) -> In
                 a[i][j] -= c * v[i - k];
             }
         }
-
-        // Apply H to rhs
         let dot_rhs: f64 = (k..nrows).map(|i| v[i - k] * rhs[i]).sum();
         let c = beta * dot_rhs;
         for i in k..nrows {
@@ -573,23 +693,26 @@ fn least_squares_qr(a_flat: &[f64], nrows: usize, ncols: usize, b: &[f64]) -> In
         }
     }
 
-    // Now solve the upper triangular system R x = Q^T b
-    // (only the first ncols equations, since R is ncols × ncols)
+    // Rank decision from the diagonal of R (relative to its largest entry)
+    let r_max = (0..ncols).fold(0.0_f64, |m, k| m.max(a[k][k].abs()));
+    let tol = nrows.max(ncols) as f64 * f64::EPSILON * r_max;
+    if let Some(k) = (0..ncols).find(|&k| a[k][k].abs() <= tol) {
+        return Err(InterpolateError::LinalgError(format!(
+            "least squares: the design matrix is numerically rank deficient (|r_{k}{k}| = {:.2e} <= {:.2e}); \
+             reduce the polynomial degree or add more distinct data points",
+            a[k][k].abs(),
+            tol
+        )));
+    }
+
+    // Back substitution R x = Q^T b
     let mut x = vec![0.0_f64; ncols];
     for k in (0..ncols).rev() {
         let mut s = rhs[k];
         for j in (k + 1)..ncols {
             s -= a[k][j] * x[j];
         }
-        let pivot = a[k][k];
-        if pivot.abs() < 1e-14 {
-            return Err(InterpolateError::LinalgError(format!(
-                "bivariate_polynomial: Vandermonde system is singular at pivot {k} (|pivot|={:.2e}). \
-                 Reduce polynomial degree or add more data points.",
-                pivot.abs()
-            )));
-        }
-        x[k] = s / pivot;
+        x[k] = s / a[k][k];
     }
 
     Ok(x)
@@ -599,25 +722,43 @@ fn least_squares_qr(a_flat: &[f64], nrows: usize, ncols: usize, b: &[f64]) -> In
 // Convenience constructors / wrappers
 // ---------------------------------------------------------------------------
 
-/// Compute Newton divided differences and return both the coefficient table
-/// and a closure that evaluates the polynomial at any query point.
+/// The interpolating polynomial through `(x, y)` as a closure.
 ///
-/// This is a convenience wrapper that combines `newton_divided_differences`
-/// and `newton_polynomial`.
+/// The polynomial is the one whose Newton form has the divided differences of
+/// [`newton_divided_differences`]; it is evaluated in the Lagrange form (see
+/// [`lagrange_interpolate`]), which meets the bound `16 (n + 1) eps sum_i |l_i(t)| |y_i|` for
+/// every node set, whereas Horner evaluation of the divided differences in the order of the nodes does
+/// not (see the module documentation).  Use [`newton_divided_differences`] +
+/// [`newton_polynomial`] when the Newton coefficients themselves are wanted.
 ///
 /// # Errors
 ///
-/// Propagates errors from `newton_divided_differences`.
-pub fn make_newton_polynomial(
-    x: Vec<f64>,
-    y: &[f64],
-) -> InterpolateResult<impl Fn(f64) -> f64> {
-    let dd = newton_divided_differences(&x, y)?;
-    Ok(move |t: f64| newton_polynomial(&x, &dd, t).unwrap_or(f64::NAN))
+/// Returns an error if the lengths differ, the input is empty, a node or value is not finite or two
+/// nodes are equal.  The closure returns NaN for a NaN argument.
+pub fn make_newton_polynomial(x: Vec<f64>, y: &[f64]) -> InterpolateResult<impl Fn(f64) -> f64> {
+    if x.is_empty() {
+        return Err(InterpolateError::InsufficientData(
+            "make_newton_polynomial requires at least one node".to_string(),
+        ));
+    }
+    if x.len() != y.len() {
+        return Err(InterpolateError::DimensionMismatch(format!(
+            "x has {} elements but y has {} elements",
+            x.len(),
+            y.len()
+        )));
+    }
+    check_nodes(&x, "make_newton_polynomial")?;
+    check_values(y, "make_newton_polynomial")?;
+    let y_owned = y.to_vec();
+    Ok(move |t: f64| lagrange_product_form(&x, &y_owned, t))
 }
 
 /// Compute Chebyshev nodes on `[a, b]` and use them together with supplied
-/// function values to build a Newton interpolating polynomial.
+/// function values to build a Newton interpolating polynomial (divided differences of `f` at
+/// the nodes of [`chebyshev_nodes`], in that order).  The Newton form of these nodes is *not* a
+/// numerically stable way to evaluate the interpolant for many nodes (see the module
+/// documentation); [`lagrange_interpolate`] on the returned nodes is.
 ///
 /// # Arguments
 ///
@@ -638,6 +779,131 @@ pub fn chebyshev_newton_polynomial(
     let values: Vec<f64> = nodes.iter().map(|&xi| f(xi)).collect();
     let dd = newton_divided_differences(&nodes, &values)?;
     Ok((nodes, dd))
+}
+
+// ---------------------------------------------------------------------------
+// Krogh (Hermite) interpolation
+// ---------------------------------------------------------------------------
+
+/// Polynomial interpolation with derivative data at repeated nodes
+/// (`scipy.interpolate.KroghInterpolator`).
+///
+/// `xi` lists the nodes; a node that occurs `m` times (the occurrences must be adjacent) means that the
+/// corresponding `m` entries of `yi` are the value and the first `m - 1` derivatives there:
+/// `xi = [0, 0, 1, 1, 1]`, `yi = [f(0), f'(0), f(1), f'(1), f''(1)]`.  The interpolant is the
+/// unique polynomial of degree at most `N - 1` (`N = xi.len()`) with these Hermite data.
+///
+/// SciPy builds the Newton form of the nodes in the order given, which loses accuracy for many
+/// nodes (SciPy warns beyond about 30); this implementation solves the collocation problem in a
+/// well-conditioned basis of the scaled variable (see [`HermiteBirkhoff`]), so it is invariant under
+/// scaling the nodes by powers of two and is accurate to the conditioning of the Hermite problem.
+///
+/// # Example
+///
+/// ```rust
+/// use scirs2_interpolate::polynomial_interpolation::KroghInterpolator;
+///
+/// // f(x) = x^3: values and derivatives at 0 and 1
+/// let xi = [0.0, 0.0, 1.0, 1.0];
+/// let yi = [0.0, 0.0, 1.0, 3.0];
+/// let k = KroghInterpolator::new(&xi, &yi).expect("doc example: should succeed");
+/// assert!((k.evaluate(0.5).expect("doc example") - 0.125).abs() < 1e-14);
+/// assert!((k.derivative(0.5, 1).expect("doc example") - 0.75).abs() < 1e-13);
+/// ```
+pub struct KroghInterpolator {
+    fit: HermiteBirkhoff,
+    n: usize,
+}
+
+impl KroghInterpolator {
+    /// Build the interpolant of the nodes `xi` and data `yi` (see the type documentation for
+    /// the layout of repeated nodes).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for empty input, mismatching lengths, non-finite nodes or data, and for equal
+    /// nodes that are not adjacent (SciPy: "Elements of `xi` can't be equal").
+    pub fn new(xi: &[f64], yi: &[f64]) -> InterpolateResult<Self> {
+        let n = xi.len();
+        if n == 0 {
+            return Err(InterpolateError::InsufficientData(
+                "KroghInterpolator requires at least one node".to_string(),
+            ));
+        }
+        if yi.len() != n {
+            return Err(InterpolateError::DimensionMismatch(format!(
+                "xi has {n} elements but yi has {} elements",
+                yi.len()
+            )));
+        }
+        check_values(xi, "KroghInterpolator")?;
+        check_values(yi, "KroghInterpolator")?;
+        let mut conditions = Vec::with_capacity(n);
+        let mut seen: Vec<f64> = Vec::new();
+        let mut pos = 0usize;
+        while pos < n {
+            let mut end = pos;
+            while end + 1 < n && xi[end + 1] == xi[pos] {
+                end += 1;
+            }
+            if seen.contains(&xi[pos]) {
+                return Err(InterpolateError::InvalidInput {
+                    message: format!(
+                        "KroghInterpolator: the node {} is repeated but not adjacent",
+                        xi[pos]
+                    ),
+                });
+            }
+            seen.push(xi[pos]);
+            for (order, k) in (pos..=end).enumerate() {
+                conditions.push(InterpolationCondition {
+                    point: xi[pos],
+                    derivative_order: order,
+                    value: yi[k],
+                });
+            }
+            pos = end + 1;
+        }
+        let fit = HermiteBirkhoff::fit(&conditions)?;
+        Ok(Self { fit, n })
+    }
+
+    /// Value of the interpolating polynomial at `x`.
+    pub fn evaluate(&self, x: f64) -> InterpolateResult<f64> {
+        self.fit.evaluate(x)
+    }
+
+    /// Derivative of the given order (`.derivative(x, der)` of SciPy; order 0 is the value).
+    pub fn derivative(&self, x: f64, der: usize) -> InterpolateResult<f64> {
+        self.fit.evaluate_derivative(x, der)
+    }
+
+    /// The derivatives of order `0..n_der` at `x` (`.derivatives(x, n_der)` of SciPy).
+    pub fn derivatives(&self, x: f64, n_der: usize) -> InterpolateResult<Vec<f64>> {
+        (0..n_der).map(|k| self.derivative(x, k)).collect()
+    }
+
+    /// Values at several points.
+    pub fn evaluate_array(&self, x: &[f64]) -> InterpolateResult<Vec<f64>> {
+        x.iter().map(|&v| self.evaluate(v)).collect()
+    }
+
+    /// Degree of the interpolating polynomial (`N - 1`).
+    pub fn degree(&self) -> usize {
+        self.n - 1
+    }
+}
+
+/// Convenience function: the `der`-th derivative (0 = value) at the points `x` of the Krogh
+/// interpolant of `(xi, yi)` (`scipy.interpolate.krogh_interpolate(xi, yi, x, der)`).
+pub fn krogh_interpolate(
+    xi: &[f64],
+    yi: &[f64],
+    x: &[f64],
+    der: usize,
+) -> InterpolateResult<Vec<f64>> {
+    let k = KroghInterpolator::new(xi, yi)?;
+    x.iter().map(|&v| k.derivative(v, der)).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -730,7 +996,11 @@ mod tests {
         let y = vec![1.0, 0.0, 1.0, 4.0];
         for i in 0..x.len() {
             let val = lagrange_interpolate(&x, &y, x[i]).expect("test: should succeed");
-            assert!((val - y[i]).abs() < 1e-10, "Node {i}: val={val}, expected={}", y[i]);
+            assert!(
+                (val - y[i]).abs() < 1e-10,
+                "Node {i}: val={val}, expected={}",
+                y[i]
+            );
         }
     }
 
@@ -803,8 +1073,16 @@ mod tests {
         let z: Vec<f64> = x.iter().zip(y.iter()).map(|(xi, yi)| xi + yi).collect();
         let (coeffs, rms) = bivariate_polynomial(&x, &y, &z, 1, 1).expect("test: should succeed");
         assert!(rms < 1e-8, "RMS={rms}");
-        assert!((coeffs[[1, 0]] - 1.0).abs() < 1e-6, "c[1,0]={}", coeffs[[1, 0]]);
-        assert!((coeffs[[0, 1]] - 1.0).abs() < 1e-6, "c[0,1]={}", coeffs[[0, 1]]);
+        assert!(
+            (coeffs[[1, 0]] - 1.0).abs() < 1e-6,
+            "c[1,0]={}",
+            coeffs[[1, 0]]
+        );
+        assert!(
+            (coeffs[[0, 1]] - 1.0).abs() < 1e-6,
+            "c[0,1]={}",
+            coeffs[[0, 1]]
+        );
     }
 
     #[test]

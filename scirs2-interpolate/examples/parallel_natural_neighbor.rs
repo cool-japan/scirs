@@ -12,8 +12,11 @@ use std::time::Instant;
 
 #[allow(dead_code)]
 fn main() -> Result<(), Box<dyn Error>> {
-    // Generate scattered data points
-    let n_points = 500;
+    // Generate scattered data points.  The Voronoi diagram is built by an O(n^4) algorithm
+    // (every site intersects all pairs of bisectors against all bisectors), measured in a debug
+    // build: 100 points ~1.4 s, 200 points ~13 s, 500 points several minutes.  The size is kept
+    // small so that the example finishes in well under a minute.
+    let n_points = 80;
     let mut rng = scirs2_core::random::rng();
 
     // Create points in a 2D domain
@@ -53,7 +56,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         make_parallel_sibson_interpolator(points.clone(), values.clone(), Some(parallel_config))?;
 
     // Generate a grid of query points for interpolation
-    let grid_size = 100;
+    let grid_size = 30;
     let x_vals = Array1::linspace(0.0, 10.0, grid_size);
     let y_vals = Array1::linspace(0.0, 10.0, grid_size);
 

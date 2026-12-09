@@ -338,7 +338,7 @@ impl<F: Float + NumCast + std::fmt::Display> StableDistribution<F> {
         let x_f64: f64 = NumCast::from(x).unwrap_or(0.0);
         let sigma = 2.0_f64.sqrt() * gamma_f64;
         let z = (x_f64 - delta_f64) / sigma;
-        let cdf = 0.5 * (1.0 + erf_approx(z / 2.0_f64.sqrt()));
+        let cdf = scirs2_core::numeric::erf::norm_cdf(z);
         F::from(cdf).unwrap_or(F::zero())
     }
 
@@ -397,16 +397,6 @@ impl<F: Float + NumCast + std::fmt::Display> StableDistribution<F> {
             None
         }
     }
-}
-
-/// Horner-scheme approximation of erf(x) (Abramowitz & Stegun 7.1.26)
-fn erf_approx(x: f64) -> f64 {
-    let t = 1.0 / (1.0 + 0.3275911 * x.abs());
-    let poly = t
-        * (0.254829592
-            + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
-    let sign = if x >= 0.0 { 1.0 } else { -1.0 };
-    sign * (1.0 - poly * (-x * x).exp())
 }
 
 impl<F: Float + NumCast + std::fmt::Display> SampleableDistribution<F> for StableDistribution<F> {

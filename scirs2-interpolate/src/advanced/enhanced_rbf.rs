@@ -3,6 +3,7 @@
 
 use crate::advanced::rbf::{RBFInterpolator, RBFKernel};
 use crate::error::{InterpolateError, InterpolateResult};
+use crate::numerical_stability_modules::dense::AugmentedSystem;
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::{Debug, Display};
@@ -26,12 +27,27 @@ pub enum EnhancedRBFKernel {
     Matern52,
     /// Wendland kernel with compact support: (1-r/ε)⁴·(1+4r/ε) for r < ε, 0 otherwise
     Wendland,
-    /// Gaussian with automatic width parameter
+    /// Gaussian with locally adapted width: the width at centre `j` is `epsilon * rho_j / mean(rho)`,
+    /// `rho_j` being the distance from `x_j` to its nearest neighbour (narrow in dense regions,
+    /// wide in sparse ones; the system matrix is then not symmetric)
     AdaptiveGaussian,
     /// Polyharmonic spline kernel r^k (k=1,3,5,...)
     Polyharmonic(usize),
     /// Beckert-Wendland kernel with compact support and flexible smoothness
     BeckertWendland(f64),
+}
+
+impl EnhancedRBFKernel {
+    /// The sign `s` (`-1.0` or `+1.0`) with which `lambda` enters the diagonal of the system,
+    /// `K + s lambda I`.  The Matern, Wendland, Beckert-Wendland and adaptive Gaussian kernels
+    /// are positive definite (`+1`); `Polyharmonic(k)` follows
+    /// [`crate::polyharmonic::smoothing_sign`]: `-1` for `k mod 4` in `{0, 1}`, `+1` otherwise.
+    pub fn smoothing_sign(self) -> f64 {
+        match self {
+            EnhancedRBFKernel::Polyharmonic(k) => crate::polyharmonic::smoothing_sign(k),
+            _ => 1.0,
+        }
+    }
 }
 
 /// Strategy for selecting kernel width parameters
@@ -96,6 +112,8 @@ where
     use_multiscale: bool,
     /// Scale parameters for multi-scale approach
     scale_parameters: Option<Array1<F>>,
+    /// Relative kernel width of every centre (all ones except for the adaptive Gaussian)
+    width_ratios: Array1<F>,
     /// Marker for generic type
     _phantom: PhantomData<F>,
 }
@@ -120,11 +138,100 @@ pub enum KernelType<
     Standard(RBFKernel),
     /// Enhanced RBF kernel
     Enhanced(EnhancedRBFKernel),
-    /// Custom kernel function (represented by a numeric ID)
+    /// A numeric kernel ID without a function behind it.  There is no kernel registry, so
+    /// building an interpolator with this variant is an **error**; use
+    /// [`KernelType::CustomFn`] to supply your own kernel.
     Custom(usize, PhantomData<F>),
+    /// A user-supplied radial kernel `phi(r, epsilon)`, with `r` the (scaled) distance and
+    /// `epsilon` the width parameter.  It must be symmetric positive definite (or conditionally
+    /// positive definite together with a polynomial trend) for the system to be solvable.
+    CustomFn(fn(F, F) -> F),
+}
+
+impl<
+        F: Float
+            + Debug
+            + Display
+            + Sub<Output = F>
+            + Div<Output = F>
+            + Mul<Output = F>
+            + Add<Output = F>
+            + std::ops::AddAssign
+            + std::ops::SubAssign
+            + std::ops::MulAssign
+            + std::ops::DivAssign
+            + std::ops::RemAssign,
+    > KernelType<F>
+{
+    /// The sign `s` (`-1.0` or `+1.0`) with which `lambda` enters the diagonal of the system,
+    /// `K + s lambda I`: [`RBFKernel::smoothing_sign`] for the standard kernels,
+    /// [`EnhancedRBFKernel::smoothing_sign`] for the enhanced ones.  A user-supplied
+    /// [`KernelType::CustomFn`] has no knowable sign: it gets `+1`, so the function must be
+    /// the *conditionally positive definite* orientation of the kernel (`c^T K c > 0` on the
+    /// complement of the polynomials), i.e. SciPy's sign convention; a kernel that is
+    /// conditionally negative definite as written must be negated by the caller.
+    pub fn smoothing_sign(&self) -> f64 {
+        match self {
+            KernelType::Standard(k) => k.smoothing_sign(),
+            KernelType::Enhanced(k) => k.smoothing_sign(),
+            KernelType::Custom(_, _) | KernelType::CustomFn(_) => 1.0,
+        }
+    }
 }
 
 /// Builder for EnhancedRBFInterpolator
+///
+/// # Defaults
+///
+/// | setting | default |
+/// |---|---|
+/// | kernel | Gaussian |
+/// | `epsilon` | `1` (fixed width strategy) |
+/// | `lambda` (regularization added, with the sign `s` of the kernel, to the diagonal of the kernel matrix) | **`1e-10`** |
+/// | polynomial trend | off |
+/// | multi-scale | off |
+///
+/// # The diagonal term and its sign
+///
+/// The system solved is `[[sum_s K_s + s_k lambda I, P], [P^T, 0]] [c; d] = [y; 0]` with
+/// `s_k = `[`KernelType::smoothing_sign`]: `-1` for the linear, multiquadric and quintic
+/// kernels and `Polyharmonic(k)` with `k mod 4` in `{0, 1}` (kernels whose negative is
+/// conditionally positive definite, SciPy's `-r`, `-sqrt(r^2 + 1)`, `-r^5`), `+1` for all
+/// others (Gaussian, inverse multiquadric, thin plate spline, cubic, Matern, Wendland,
+/// Beckert-Wendland, adaptive Gaussian, `Polyharmonic(k)` with `k mod 4` in `{2, 3}`, and any
+/// [`KernelType::CustomFn`], which must therefore be the conditionally positive definite
+/// orientation).  With the sign, `lambda > 0` is a genuine smoothing for every kernel when the
+/// polynomial trend is at least as large as the order of conditional positive definiteness
+/// minus one (the affine trend: enough for linear, multiquadric, thin plate, cubic,
+/// `Polyharmonic(1..=3)`; **not** enough for quintic and `Polyharmonic(4)`, `Polyharmonic(5)`,
+/// which need degree 2).  Without a trend, or with a too small one, `lambda` is a ridge, not a
+/// smoothing spline: the conditionally positive definite kernel matrix has a few non-positive
+/// eigenvalues on the complement of the trend and the system is singular where `lambda`
+/// equals the magnitude of one of them (a numerically singular system is an error).  Equal
+/// to SciPy's `RBFInterpolator` with the mapped kernel, `degree = 1` (or `-1`),
+/// `smoothing = lambda` (`epsilon = 1/eps`, `smoothing = lambda/eps` for the multiquadric,
+/// `lambda * eps` for the inverse multiquadric).
+///
+/// **Behaviour change:** earlier releases added `+lambda I` for all kernels, which is
+/// anti-smoothing for linear, multiquadric, quintic and `Polyharmonic(1, 4, 5, ...)`.  The
+/// default `lambda = 1e-10` changes sign for these kernels accordingly (a relative effect of
+/// the order `1e-10`).
+///
+/// The default `lambda = 1e-10` is a tiny ridge that is present unless you call
+/// [`with_lambda`](Self::with_lambda); `with_lambda(0.0)` removes it and the system is then
+/// solved exactly as given (the interpolant reproduces the data to the accuracy the
+/// conditioning allows, and a numerically singular system is an error).
+///
+/// # Multi-scale interpolants
+///
+/// With [`with_multiscale(true)`](Self::with_multiscale) the interpolant is
+/// `f(x) = sum_s sum_i c_{s,i} phi(|x - x_i|; epsilon_s) + p(x)` with one weight per centre
+/// and per scale.  Only `n` data conditions are available for these `n * n_scales` unknowns,
+/// so the solution that is returned is the minimum-norm one in the sense of the sum of the
+/// kernel spaces: it minimizes `sum_s c_s^T K_s c_s` subject to interpolating the data, which
+/// gives the same weights in every scale, `c_{s,i} = c_i`, with `c` the solution of
+/// `(sum_s K_s + lambda I) c = y` (plus the polynomial rows).  With `lambda = 0` the data are
+/// reproduced.
 #[derive(Debug, Clone)]
 pub struct EnhancedRBFBuilder<F>
 where
@@ -191,6 +298,9 @@ where
         + std::ops::RemAssign,
 {
     /// Create a new builder for EnhancedRBFInterpolator
+    ///
+    /// The defaults are listed in the [`EnhancedRBFBuilder`] documentation; note that
+    /// `lambda` defaults to `1e-10`, not to zero.
     pub fn new() -> Self {
         Self {
             kernel: KernelType::Standard(RBFKernel::Gaussian),
@@ -249,7 +359,11 @@ where
         self
     }
 
-    /// Set the regularization parameter
+    /// Set the regularization parameter `lambda >= 0`, added to the diagonal of the kernel
+    /// matrix as `s lambda` with the sign `s = `[`KernelType::smoothing_sign`] of the kernel
+    /// (see the builder documentation: `-1` for linear, multiquadric, quintic and
+    /// `Polyharmonic(1, 4, 5, ...)`, `+1` otherwise).  The default is `1e-10`; `0.0` is
+    /// honoured exactly (no regularization at all).
     pub fn with_lambda(mut self, lambda: F) -> Self {
         if lambda < F::zero() {
             panic!("lambda must be non-negative");
@@ -284,17 +398,44 @@ where
         self.width_strategy
     }
 
-    /// Get the lambda regularization parameter
+    /// Get the lambda regularization parameter (`1e-10` unless set with `with_lambda`)
     pub fn lambda(&self) -> F {
         self.lambda
     }
 
     /// Build the EnhancedRBFInterpolator
+    ///
+    /// # Errors
+    ///
+    /// Mismatched dimensions, a [`KernelType::Custom`] kernel (an ID without a function),
+    /// `GeneralizedCV` with `lambda = 0`, and numerically singular systems.
+    ///
+    /// # Conditioning
+    ///
+    /// A system whose estimated 1-norm condition number exceeds `1/ε` (`ε` the machine epsilon of
+    /// the scalar type, `rcond < ε`) is refused with
+    /// [`InterpolateError::NumericalInstability`](crate::error::InterpolateError): no digit of the
+    /// solution is determined in that precision.  Use a smaller shape parameter, an explicit
+    /// smoothing / nugget / regularization term, or remove nearly coincident points.  The
+    /// condition number ([`LuFactorization::factor_checked`](crate::numerical_stability_modules::dense::LuFactorization::factor_checked),
+    /// from the LU factors) is the 1-norm condition number itself for systems of at most 128
+    /// unknowns and a lower bound of it above (see
+    /// [`norm_estimate`](crate::numerical_stability_modules::norm_estimate), which states how
+    /// far below the lower bound has been seen to fall); no safety factor is applied, so a
+    /// system of more than 128 unknowns beyond `1/ε` can still be accepted; for an accepted fit the error of the surface at `x` is of the order
+    /// `Λ(x) κ ε max|y|` (`Λ(x) = ‖A⁻¹ k(x)‖₁`).
     pub fn build(
         self,
         points: &ArrayView2<F>,
         values: &ArrayView1<F>,
     ) -> InterpolateResult<EnhancedRBFInterpolator<F>> {
+        if let KernelType::Custom(id, _) = self.kernel {
+            return Err(InterpolateError::NotImplemented(format!(
+                "KernelType::Custom({id}) is only a numeric ID: there is no kernel registry to \
+                 look the function up in. Supply the function itself with KernelType::CustomFn, \
+                 or use a Standard/Enhanced kernel"
+            )));
+        }
         // Validate inputs
         if points.shape()[0] != values.len() {
             return Err(InterpolateError::DimensionMismatch(
@@ -374,6 +515,7 @@ where
                     &scale_factors,
                     self.kernel,
                     self.lambda,
+                    self.use_polynomial,
                 )?
             }
             KernelWidthStrategy::GeneralizedCV => {
@@ -384,6 +526,7 @@ where
                     &scale_factors,
                     self.kernel,
                     self.lambda,
+                    self.use_polynomial,
                 )?
             }
             KernelWidthStrategy::LeaveOneOut => {
@@ -394,6 +537,7 @@ where
                     &scale_factors,
                     self.kernel,
                     self.lambda,
+                    self.use_polynomial,
                 )?
             }
         };
@@ -427,8 +571,8 @@ where
         };
 
         // Build the interpolation system and solve for coefficients
-        let coefficients = if self.use_multiscale {
-            // Multi-scale approach: build and solve a larger system
+        let (coefficients, width_ratios) = if self.use_multiscale {
+            // Multi-scale approach: sum of the kernels of all scales (see the builder docs)
             Self::compute_multiscale_coefficients(
                 points,
                 values,
@@ -440,7 +584,7 @@ where
             )?
         } else {
             // Single-scale approach
-            Self::compute_coefficients(
+            Self::fit_single_scale(
                 points,
                 values,
                 epsilon,
@@ -463,8 +607,170 @@ where
             use_polynomial: self.use_polynomial,
             use_multiscale: self.use_multiscale,
             scale_parameters: Some(scale_parameters),
+            width_ratios,
             _phantom: PhantomData,
         })
+    }
+
+    /// Relative kernel width of every centre.
+    ///
+    /// All ones for every kernel except [`EnhancedRBFKernel::AdaptiveGaussian`], whose width at
+    /// centre `j` is `epsilon * rho_j / mean(rho)` with `rho_j` the (scaled) distance from
+    /// `x_j` to its nearest neighbour: narrow where the data are dense, wide where they are
+    /// sparse, with `epsilon` the overall scale.
+    fn width_ratios(
+        points: &ArrayView2<F>,
+        scale_factors: &Array1<F>,
+        kernel: KernelType<F>,
+    ) -> InterpolateResult<Array1<F>> {
+        let n_points = points.shape()[0];
+        let mut ratios = Array1::from_elem(n_points, F::one());
+        let adaptive = matches!(
+            kernel,
+            KernelType::Enhanced(EnhancedRBFKernel::AdaptiveGaussian)
+        );
+        if !adaptive || n_points < 2 {
+            return Ok(ratios);
+        }
+        let mut rho = Array1::<F>::zeros(n_points);
+        for i in 0..n_points {
+            let mut nearest = F::infinity();
+            for j in 0..n_points {
+                if i != j {
+                    let point_i = points.slice(scirs2_core::ndarray::s![i, ..]);
+                    let point_j = points.slice(scirs2_core::ndarray::s![j, ..]);
+                    let dist = Self::scaled_distance(&point_i, &point_j, scale_factors);
+                    if dist < nearest {
+                        nearest = dist;
+                    }
+                }
+            }
+            // the negation is deliberate: NaN must take the rejecting branch (a >= rewrite would accept it)
+            #[allow(clippy::neg_cmp_op_on_partial_ord)]
+            if !(nearest > F::zero()) {
+                return Err(InterpolateError::invalid_input(format!(
+                    "the adaptive Gaussian kernel needs distinct points: point {i} has a \
+                     coincident neighbour"
+                )));
+            }
+            rho[i] = nearest;
+        }
+        let mean = rho.iter().fold(F::zero(), |s, v| s + *v)
+            / F::from_usize(n_points).unwrap_or_else(F::one);
+        for i in 0..n_points {
+            ratios[i] = rho[i] / mean;
+        }
+        Ok(ratios)
+    }
+
+    /// Kernel matrix `K_ij = phi(r_ij; epsilon * ratio_j)`.
+    fn kernel_matrix(
+        points: &ArrayView2<F>,
+        epsilon: F,
+        ratios: &Array1<F>,
+        scale_factors: &Array1<F>,
+        kernel: KernelType<F>,
+    ) -> Array2<F> {
+        let n_points = points.shape()[0];
+        let mut a_matrix = Array2::<F>::zeros((n_points, n_points));
+        for i in 0..n_points {
+            for j in 0..n_points {
+                let point_i = points.slice(scirs2_core::ndarray::s![i, ..]);
+                let point_j = points.slice(scirs2_core::ndarray::s![j, ..]);
+                let r = Self::scaled_distance(&point_i, &point_j, scale_factors);
+                a_matrix[[i, j]] = Self::evaluate_kernel(r, epsilon * ratios[j], kernel);
+            }
+        }
+        a_matrix
+    }
+
+    /// Polynomial (affine) block `[1, x_1, ..., x_d]` (`n x (d + 1)`, or `n x 0`).
+    fn polynomial_matrix(points: &ArrayView2<F>, use_polynomial: bool) -> Array2<F> {
+        let n_points = points.shape()[0];
+        let n_dims = points.shape()[1];
+        let n_poly = if use_polynomial { n_dims + 1 } else { 0 };
+        let mut p = Array2::<F>::zeros((n_points, n_poly));
+        if use_polynomial {
+            for i in 0..n_points {
+                p[[i, 0]] = F::one();
+                for j in 0..n_dims {
+                    p[[i, 1 + j]] = points[[i, j]];
+                }
+            }
+        }
+        p
+    }
+
+    /// The linear system of the interpolant `sum_s sum_i c_i phi(r; epsilon_s * ratio_i) + p(x)`
+    /// with the weights `c_i` shared by all scales:
+    ///
+    /// ```text
+    /// [ sum_s K_s + s lambda I   P ] [ c ]   [ y ]
+    /// [          P^T           0 ] [ d ] = [ 0 ]
+    /// ```
+    ///
+    /// (`P` only with a polynomial trend; `scale_parameters` has one entry for the single-scale
+    /// interpolator.)  See [`EnhancedRBFBuilder::with_multiscale`] for the multi-scale
+    /// definition.
+    fn assemble_system(
+        points: &ArrayView2<F>,
+        scale_parameters: &Array1<F>,
+        ratios: &Array1<F>,
+        scale_factors: &Array1<F>,
+        kernel: KernelType<F>,
+        lambda: F,
+        use_polynomial: bool,
+    ) -> InterpolateResult<AugmentedSystem<F>> {
+        let n_points = points.shape()[0];
+        let mut k = Array2::<F>::zeros((n_points, n_points));
+        for &epsilon in scale_parameters.iter() {
+            let k_scale = Self::kernel_matrix(points, epsilon, ratios, scale_factors, kernel);
+            k = k + k_scale;
+        }
+        if lambda > F::zero() {
+            // signed: K + s lambda I, s = -1 for the kernels whose negative is conditionally
+            // positive definite (see `KernelType::smoothing_sign`)
+            let signed = if kernel.smoothing_sign() < 0.0 {
+                F::zero() - lambda
+            } else {
+                lambda
+            };
+            for i in 0..n_points {
+                k[[i, i]] += signed;
+            }
+        }
+        let p = Self::polynomial_matrix(points, use_polynomial);
+        AugmentedSystem::assemble(&k.view(), &p.view())
+    }
+
+    /// Coefficient vector of the single-scale interpolant: `[c (n), d (d + 1 with polynomial)]`,
+    /// and the width ratios used.
+    fn fit_single_scale(
+        points: &ArrayView2<F>,
+        values: &ArrayView1<F>,
+        epsilon: F,
+        scale_factors: &Array1<F>,
+        kernel: KernelType<F>,
+        lambda: F,
+        use_polynomial: bool,
+    ) -> InterpolateResult<(Array1<F>, Array1<F>)> {
+        let ratios = Self::width_ratios(points, scale_factors, kernel)?;
+        let scales = Array1::from_elem(1, epsilon);
+        let system = Self::assemble_system(
+            points,
+            &scales,
+            &ratios,
+            scale_factors,
+            kernel,
+            lambda,
+            use_polynomial,
+        )?;
+        let (c, d) = system.solve(values).map_err(Self::describe_solve_error)?;
+        let mut coefficients = Array1::<F>::zeros(c.len() + d.len());
+        for (i, v) in c.iter().chain(d.iter()).enumerate() {
+            coefficients[i] = *v;
+        }
+        Ok((coefficients, ratios))
     }
 
     /// Compute RBF coefficients for single-scale interpolation
@@ -477,96 +783,29 @@ where
         lambda: F,
         use_polynomial: bool,
     ) -> InterpolateResult<Array1<F>> {
-        let n_points = points.shape()[0];
-        let n_dims = points.shape()[1];
-
-        // Determine system size based on whether we're using a _polynomial trend
-        let n_poly_terms = if use_polynomial {
-            n_dims + 1 // Linear _polynomial: [1, x1, x2, ..., xn]
-        } else {
-            0
-        };
-
-        let n_system = n_points + n_poly_terms;
-
-        // Build the full system matrix
-        let mut a_matrix = Array2::<F>::zeros((n_system, n_system));
-
-        // Fill the RBF part of the matrix
-        for i in 0..n_points {
-            for j in 0..n_points {
-                let point_i = points.slice(scirs2_core::ndarray::s![i, ..]);
-                let point_j = points.slice(scirs2_core::ndarray::s![j, ..]);
-                let r = Self::scaled_distance(&point_i, &point_j, scale_factors);
-                a_matrix[[i, j]] = Self::evaluate_kernel(r, epsilon, kernel);
-            }
-        }
-
-        // Add regularization to the diagonal for stability
-        for i in 0..n_points {
-            a_matrix[[i, i]] += lambda;
-        }
-
-        // If using _polynomial trend, add the _polynomial terms
-        if use_polynomial {
-            // Fill the _polynomial blocks
-            for i in 0..n_points {
-                // Constant term
-                a_matrix[[i, n_points]] = F::one();
-                a_matrix[[n_points, i]] = F::one();
-
-                // Linear terms
-                let point_i = points.slice(scirs2_core::ndarray::s![i, ..]);
-                for j in 0..n_dims {
-                    a_matrix[[i, n_points + 1 + j]] = point_i[j];
-                    a_matrix[[n_points + 1 + j, i]] = point_i[j];
-                }
-            }
-
-            // Zero block in the lower right
-            for i in n_points..n_system {
-                for j in n_points..n_system {
-                    a_matrix[[i, j]] = F::zero();
-                }
-            }
-        }
-
-        // Create the right-hand side
-        let mut rhs = Array1::<F>::zeros(n_system);
-        for i in 0..n_points {
-            rhs[i] = values[i];
-        }
-        // The remaining elements stay zero
-
-        // Solve the linear system using scirs2-linalg
-        let coefficients = {
-            // Convert to f64 for linear algebra operations
-            let a_matrix_f64 = a_matrix.mapv(|x| x.to_f64().expect("Operation failed"));
-            let rhs_f64 = rhs.mapv(|x| x.to_f64().expect("Operation failed"));
-
-            // Use scirs2-linalg's solve function
-            use scirs2_linalg::solve;
-            match solve(&a_matrix_f64.view(), &rhs_f64.view(), None) {
-                Ok(c) => c.mapv(|x| F::from_f64(x).expect("Operation failed")),
-                Err(_) => {
-                    // If the system is singular or near-singular, try SVD-based solution
-                    use scirs2_linalg::lstsq;
-                    match lstsq(&a_matrix_f64.view(), &rhs_f64.view(), None) {
-                        Ok(result) => result.x.mapv(|x| F::from_f64(x).expect("Operation failed")),
-                        Err(_) => {
-                            return Err(InterpolateError::ComputationError(
-                                "Failed to solve the linear system".to_string(),
-                            ));
-                        }
-                    }
-                }
-            }
-        };
-
-        Ok(coefficients)
+        Self::fit_single_scale(
+            points,
+            values,
+            epsilon,
+            scale_factors,
+            kernel,
+            lambda,
+            use_polynomial,
+        )
+        .map(|(coefficients, _)| coefficients)
     }
 
     /// Compute RBF coefficients for multi-scale interpolation
+    ///
+    /// The returned vector has the layout the evaluator reads: `n_scales` blocks of `n`
+    /// weights (block `s` belongs to the width `scale_parameters[s]`), then the polynomial
+    /// coefficients.  The system has `n_scales * n` unknowns but only `n` data conditions; the
+    /// solution returned is the **minimum-norm interpolant in the native norm of the sum of
+    /// the kernel spaces**: it minimizes `sum_s c_s^T K_s c_s` (the squared RKHS norms of the
+    /// per-scale parts) subject to the data conditions, which gives identical weights
+    /// `c_{s,i} = c_i` in every scale, with `c` the solution of the `n x n` system
+    /// `(sum_s K_s + lambda I) c = y` (plus the polynomial rows).  With `lambda = 0` the data
+    /// are reproduced exactly.
     fn compute_multiscale_coefficients(
         points: &ArrayView2<F>,
         values: &ArrayView1<F>,
@@ -575,134 +814,41 @@ where
         kernel: KernelType<F>,
         lambda: F,
         use_polynomial: bool,
-    ) -> InterpolateResult<Array1<F>> {
+    ) -> InterpolateResult<(Array1<F>, Array1<F>)> {
         let n_points = points.shape()[0];
-        let n_dims = points.shape()[1];
         let n_scales = scale_parameters.len();
-
-        // Determine system size based on whether we're using a _polynomial trend
-        let n_poly_terms = if use_polynomial {
-            n_dims + 1 // Linear _polynomial: [1, x1, x2, ..., xn]
-        } else {
-            0
-        };
-
-        let n_system = n_points * n_scales + n_poly_terms;
-
-        // Build the full system matrix
-        let mut a_matrix = Array2::<F>::zeros((n_system, n_system));
-
-        // Fill the RBF part of the matrix
-        for scale_idx1 in 0..n_scales {
-            let epsilon1 = scale_parameters[scale_idx1];
-
-            for scale_idx2 in 0..n_scales {
-                let epsilon2 = scale_parameters[scale_idx2];
-
-                // Fill the block for this pair of scales
-                for i in 0..n_points {
-                    for j in 0..n_points {
-                        let point_i = points.slice(scirs2_core::ndarray::s![i, ..]);
-                        let point_j = points.slice(scirs2_core::ndarray::s![j, ..]);
-                        let r = Self::scaled_distance(&point_i, &point_j, scale_factors);
-
-                        // Adjust kernel evaluation for multi-scale approach
-                        // In the multi-scale case, we use a product of kernels with different widths
-                        let k_val = match kernel {
-                            KernelType::Standard(RBFKernel::Gaussian) => {
-                                let _eps_product = epsilon1 * epsilon2;
-                                let eps_sum = epsilon1 * epsilon1 + epsilon2 * epsilon2;
-                                (-(r * r) / eps_sum).exp()
-                                    * (F::from_f64(2.0).expect("Operation failed")
-                                        * (epsilon1 * epsilon2).sqrt()
-                                        / eps_sum.sqrt())
-                            }
-                            _ => {
-                                // For other kernels, use the average epsilon
-                                let avg_eps = (epsilon1 + epsilon2)
-                                    * F::from_f64(0.5).expect("Test/example failed");
-                                Self::evaluate_kernel(r, avg_eps, kernel)
-                            }
-                        };
-
-                        let row_idx = scale_idx1 * n_points + i;
-                        let col_idx = scale_idx2 * n_points + j;
-                        a_matrix[[row_idx, col_idx]] = k_val;
-                    }
-                }
+        let ratios = Self::width_ratios(points, scale_factors, kernel)?;
+        let system = Self::assemble_system(
+            points,
+            scale_parameters,
+            &ratios,
+            scale_factors,
+            kernel,
+            lambda,
+            use_polynomial,
+        )?;
+        let (c, d) = system.solve(values).map_err(Self::describe_solve_error)?;
+        let mut coefficients = Array1::<F>::zeros(n_points * n_scales + d.len());
+        for s in 0..n_scales {
+            for i in 0..n_points {
+                coefficients[s * n_points + i] = c[i];
             }
         }
-
-        // Add regularization to the diagonal for stability
-        for i in 0..n_points * n_scales {
-            a_matrix[[i, i]] += lambda;
+        for (j, v) in d.iter().enumerate() {
+            coefficients[n_points * n_scales + j] = *v;
         }
+        Ok((coefficients, ratios))
+    }
 
-        // If using _polynomial trend, add the _polynomial terms
-        if use_polynomial {
-            let poly_start = n_points * n_scales;
-
-            // Fill the _polynomial blocks for each scale
-            for scale_idx in 0..n_scales {
-                for i in 0..n_points {
-                    let row_idx = scale_idx * n_points + i;
-
-                    // Constant term
-                    a_matrix[[row_idx, poly_start]] = F::one();
-                    a_matrix[[poly_start, row_idx]] = F::one();
-
-                    // Linear terms
-                    let point_i = points.slice(scirs2_core::ndarray::s![i, ..]);
-                    for j in 0..n_dims {
-                        a_matrix[[row_idx, poly_start + 1 + j]] = point_i[j];
-                        a_matrix[[poly_start + 1 + j, row_idx]] = point_i[j];
-                    }
+    fn describe_solve_error(error: InterpolateError) -> InterpolateError {
+        match error {
+            InterpolateError::NumericalInstability { message } => {
+                InterpolateError::NumericalInstability {
+                    message: format!("enhanced RBF system cannot be solved: {message}"),
                 }
             }
-
-            // Zero block in the lower right
-            for i in poly_start..n_system {
-                for j in poly_start..n_system {
-                    a_matrix[[i, j]] = F::zero();
-                }
-            }
+            other => other,
         }
-
-        // Create the right-hand side
-        let mut rhs = Array1::<F>::zeros(n_system);
-
-        // First scale gets the values, other scales get zeros
-        for i in 0..n_points {
-            rhs[i] = values[i];
-        }
-        // The remaining elements stay zero
-
-        // Solve the linear system using scirs2-linalg
-        let coefficients = {
-            // Convert to f64 for linear algebra operations
-            let a_matrix_f64 = a_matrix.mapv(|x| x.to_f64().expect("Operation failed"));
-            let rhs_f64 = rhs.mapv(|x| x.to_f64().expect("Operation failed"));
-
-            // Use scirs2-linalg's solve function
-            use scirs2_linalg::solve;
-            match solve(&a_matrix_f64.view(), &rhs_f64.view(), None) {
-                Ok(c) => c.mapv(|x| F::from_f64(x).expect("Operation failed")),
-                Err(_) => {
-                    // If the system is singular or near-singular, try SVD-based solution
-                    use scirs2_linalg::lstsq;
-                    match lstsq(&a_matrix_f64.view(), &rhs_f64.view(), None) {
-                        Ok(result) => result.x.mapv(|x| F::from_f64(x).expect("Operation failed")),
-                        Err(_) => {
-                            return Err(InterpolateError::ComputationError(
-                                "Failed to solve the multi-scale linear system".to_string(),
-                            ));
-                        }
-                    }
-                }
-            }
-        };
-
-        Ok(coefficients)
     }
 
     /// Calculate the Euclidean distance between two points with anisotropic scaling
@@ -715,7 +861,75 @@ where
         sum_sq.sqrt()
     }
 
-    /// Optimize epsilon using k-fold cross-validation
+    /// Candidate widths: multiples of the mean pairwise distance.
+    fn candidate_epsilons(points: &ArrayView2<F>, scale_factors: &Array1<F>) -> Vec<F> {
+        let mean_dist = Self::calculate_mean_distance(points, scale_factors);
+        [0.1, 0.5, 1.0, 2.0, 5.0]
+            .iter()
+            .map(|f| mean_dist * const_f64::<F>(*f))
+            .collect()
+    }
+
+    /// The candidate with the smallest finite score; an error if no candidate gives a
+    /// solvable system.
+    fn best_candidate(
+        candidates: &[F],
+        mut score: impl FnMut(F) -> InterpolateResult<F>,
+        what: &str,
+    ) -> InterpolateResult<F> {
+        let mut best: Option<(F, F)> = None;
+        let mut last_error: Option<InterpolateError> = None;
+        for &epsilon in candidates {
+            match score(epsilon) {
+                Ok(value) if value.is_finite() => {
+                    if best.is_none_or(|(_, b)| value < b) {
+                        best = Some((epsilon, value));
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => last_error = Some(e),
+            }
+        }
+        match best {
+            Some((epsilon, _)) => Ok(epsilon),
+            None => Err(InterpolateError::ComputationError(format!(
+                "{what}: none of the candidate widths gives a solvable system{}",
+                last_error.map_or(String::new(), |e| format!(" (last error: {e})"))
+            ))),
+        }
+    }
+
+    /// Prediction at `query` of a single-scale fit (`coefficients` as returned by
+    /// [`fit_single_scale`](Self::fit_single_scale)).
+    fn predict_single_scale(
+        train_points: &ArrayView2<F>,
+        coefficients: &Array1<F>,
+        ratios: &Array1<F>,
+        query: &ArrayView1<F>,
+        epsilon: F,
+        scale_factors: &Array1<F>,
+        kernel: KernelType<F>,
+        use_polynomial: bool,
+    ) -> F {
+        let n_train = train_points.shape()[0];
+        let n_dims = train_points.shape()[1];
+        let mut value = F::zero();
+        for j in 0..n_train {
+            let center = train_points.slice(scirs2_core::ndarray::s![j, ..]);
+            let r = Self::scaled_distance(query, &center, scale_factors);
+            value += coefficients[j] * Self::evaluate_kernel(r, epsilon * ratios[j], kernel);
+        }
+        if use_polynomial {
+            value += coefficients[n_train];
+            for d in 0..n_dims {
+                value += coefficients[n_train + 1 + d] * query[d];
+            }
+        }
+        value
+    }
+
+    /// Optimize epsilon using k-fold cross-validation (the system is refitted on every
+    /// training set; the score is the summed squared validation error)
     fn optimize_epsilon_cv(
         points: &ArrayView2<F>,
         values: &ArrayView1<F>,
@@ -723,218 +937,138 @@ where
         scale_factors: &Array1<F>,
         kernel: KernelType<F>,
         lambda: F,
+        use_polynomial: bool,
     ) -> InterpolateResult<F> {
         let n_points = points.shape()[0];
-        if k_folds > n_points {
-            return Err(InterpolateError::invalid_input(
-                "Number of _folds cannot exceed number of points".to_string(),
-            ));
+        if k_folds < 2 || k_folds > n_points {
+            return Err(InterpolateError::invalid_input(format!(
+                "k-fold cross-validation needs 2 <= k <= number of points ({n_points}), got {k_folds}"
+            )));
         }
-
-        // Generate candidate epsilon values based on data characteristics
-        let mean_dist = Self::calculate_mean_distance(points, scale_factors);
-        let candidates = vec![
-            mean_dist * F::from_f64(0.1).expect("Operation failed"),
-            mean_dist * F::from_f64(0.5).expect("Operation failed"),
-            mean_dist,
-            mean_dist * F::from_f64(2.0).expect("Operation failed"),
-            mean_dist * F::from_f64(5.0).expect("Operation failed"),
-        ];
-
-        let mut best_epsilon = candidates[0];
-        let mut best_error = F::infinity();
-
-        for &epsilon in &candidates {
-            let mut total_error = F::zero();
-
-            // K-fold cross-validation
-            let fold_size = n_points / k_folds;
-
-            for fold in 0..k_folds {
-                let start_idx = fold * fold_size;
-                let end_idx = if fold == k_folds - 1 {
-                    n_points
-                } else {
-                    (fold + 1) * fold_size
-                };
-
-                // Create training and validation sets
-                let mut train_indices = Vec::new();
-                let mut val_indices = Vec::new();
-
-                for i in 0..n_points {
-                    if i >= start_idx && i < end_idx {
-                        val_indices.push(i);
+        let candidates = Self::candidate_epsilons(points, scale_factors);
+        let fold_size = n_points / k_folds;
+        Self::best_candidate(
+            &candidates,
+            |epsilon| {
+                let mut total_error = F::zero();
+                for fold in 0..k_folds {
+                    let start_idx = fold * fold_size;
+                    let end_idx = if fold == k_folds - 1 {
+                        n_points
                     } else {
-                        train_indices.push(i);
+                        (fold + 1) * fold_size
+                    };
+                    let val_indices: Vec<usize> = (start_idx..end_idx).collect();
+                    let train_indices: Vec<usize> = (0..n_points)
+                        .filter(|i| *i < start_idx || *i >= end_idx)
+                        .collect();
+                    let train_points = Self::extract_points_subset(points, &train_indices);
+                    let train_values = Self::extract_values_subset(values, &train_indices);
+                    let (coefficients, ratios) = Self::fit_single_scale(
+                        &train_points.view(),
+                        &train_values.view(),
+                        epsilon,
+                        scale_factors,
+                        kernel,
+                        lambda,
+                        use_polynomial,
+                    )?;
+                    for &val_idx in &val_indices {
+                        let query = points.slice(scirs2_core::ndarray::s![val_idx, ..]);
+                        let predicted = Self::predict_single_scale(
+                            &train_points.view(),
+                            &coefficients,
+                            &ratios,
+                            &query,
+                            epsilon,
+                            scale_factors,
+                            kernel,
+                            use_polynomial,
+                        );
+                        let error = predicted - values[val_idx];
+                        total_error += error * error;
                     }
                 }
-
-                if train_indices.is_empty() || val_indices.is_empty() {
-                    continue;
-                }
-
-                // Build training data
-                let train_points = Self::extract_points_subset(points, &train_indices);
-                let train_values = Self::extract_values_subset(values, &train_indices);
-
-                // Train interpolator
-                let coeffs = match Self::compute_coefficients(
-                    &train_points.view(),
-                    &train_values.view(),
-                    epsilon,
-                    scale_factors,
-                    kernel,
-                    lambda,
-                    false,
-                ) {
-                    Ok(c) => c,
-                    Err(_) => continue, // Skip this epsilon if computation fails
-                };
-
-                // Evaluate on validation set
-                for &val_idx in &val_indices {
-                    let val_point = points.slice(scirs2_core::ndarray::s![val_idx, ..]);
-                    let true_value = values[val_idx];
-
-                    // Predict using trained interpolator
-                    let mut predicted = F::zero();
-                    for (j, &train_idx) in train_indices.iter().enumerate() {
-                        let train_point = points.slice(scirs2_core::ndarray::s![train_idx, ..]);
-                        let r = Self::scaled_distance(&val_point, &train_point, scale_factors);
-                        let rbf_val = Self::evaluate_kernel(r, epsilon, kernel);
-                        predicted += coeffs[j] * rbf_val;
-                    }
-
-                    let error = (predicted - true_value) * (predicted - true_value);
-                    total_error += error;
-                }
-            }
-
-            if total_error < best_error {
-                best_error = total_error;
-                best_epsilon = epsilon;
-            }
-        }
-
-        Ok(best_epsilon)
+                Ok(total_error)
+            },
+            "k-fold cross-validation",
+        )
     }
 
-    /// Optimize epsilon using generalized cross-validation
+    /// Optimize epsilon by generalized cross-validation: minimizes
+    /// `n ||(I - H) y||² / tr(I - H)²` over the candidate widths, where `H` is the hat matrix of
+    /// the regularized interpolant (see [`AugmentedSystem::gcv_score`]).  Requires
+    /// `lambda > 0` (with `lambda = 0` the interpolant has `H = I` and the score is `0/0`).
     fn optimize_epsilon_gcv(
         points: &ArrayView2<F>,
         values: &ArrayView1<F>,
         scale_factors: &Array1<F>,
         kernel: KernelType<F>,
         lambda: F,
+        use_polynomial: bool,
     ) -> InterpolateResult<F> {
-        let mean_dist = Self::calculate_mean_distance(points, scale_factors);
-        let candidates = vec![
-            mean_dist * F::from_f64(0.1).expect("Operation failed"),
-            mean_dist * F::from_f64(0.5).expect("Operation failed"),
-            mean_dist,
-            mean_dist * F::from_f64(2.0).expect("Operation failed"),
-            mean_dist * F::from_f64(5.0).expect("Operation failed"),
-        ];
-
-        let mut best_epsilon = candidates[0];
-        let mut best_gcv_score = F::infinity();
-
-        for &epsilon in &candidates {
-            // Compute GCV score
-            let gcv_score = match Self::compute_gcv_score(
-                points,
-                values,
-                epsilon,
-                scale_factors,
-                kernel,
-                lambda,
-            ) {
-                Ok(score) => score,
-                Err(_) => continue,
-            };
-
-            if gcv_score < best_gcv_score {
-                best_gcv_score = gcv_score;
-                best_epsilon = epsilon;
-            }
+        // the negation is deliberate: NaN must take the rejecting branch (a >= rewrite would accept it)
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
+        if !(lambda > F::zero()) {
+            return Err(InterpolateError::invalid_input(
+                "KernelWidthStrategy::GeneralizedCV needs a positive regularization (call \
+                 with_lambda(l) with l > 0): an interpolant (lambda = 0) has hat matrix I and \
+                 the GCV score is 0/0"
+                    .to_string(),
+            ));
         }
-
-        Ok(best_epsilon)
+        let ratios = Self::width_ratios(points, scale_factors, kernel)?;
+        let candidates = Self::candidate_epsilons(points, scale_factors);
+        Self::best_candidate(
+            &candidates,
+            |epsilon| {
+                let scales = Array1::from_elem(1, epsilon);
+                let system = Self::assemble_system(
+                    points,
+                    &scales,
+                    &ratios,
+                    scale_factors,
+                    kernel,
+                    lambda,
+                    use_polynomial,
+                )?;
+                system.gcv_score(values, lambda)
+            },
+            "generalized cross-validation",
+        )
     }
 
-    /// Optimize epsilon using leave-one-out cross-validation
+    /// Optimize epsilon using leave-one-out cross-validation: minimizes the sum of the squared
+    /// leave-one-out residuals, which are computed in closed form from the solved system,
+    /// `e_i = c_i / (A^-1)_ii` (see [`AugmentedSystem::leave_one_out_residuals`]).
     fn optimize_epsilon_loo(
         points: &ArrayView2<F>,
         values: &ArrayView1<F>,
         scale_factors: &Array1<F>,
         kernel: KernelType<F>,
         lambda: F,
+        use_polynomial: bool,
     ) -> InterpolateResult<F> {
-        let n_points = points.shape()[0];
-        let mean_dist = Self::calculate_mean_distance(points, scale_factors);
-        let candidates = vec![
-            mean_dist * F::from_f64(0.1).expect("Operation failed"),
-            mean_dist * F::from_f64(0.5).expect("Operation failed"),
-            mean_dist,
-            mean_dist * F::from_f64(2.0).expect("Operation failed"),
-            mean_dist * F::from_f64(5.0).expect("Operation failed"),
-        ];
-
-        let mut best_epsilon = candidates[0];
-        let mut best_error = F::infinity();
-
-        for &epsilon in &candidates {
-            let mut total_error = F::zero();
-
-            // Leave-one-out cross-validation
-            for i in 0..n_points {
-                // Create training set excluding point i
-                let train_indices: Vec<usize> = (0..n_points).filter(|&j| j != i).collect();
-
-                let train_points = Self::extract_points_subset(points, &train_indices);
-                let train_values = Self::extract_values_subset(values, &train_indices);
-
-                // Train interpolator
-                let coeffs = match Self::compute_coefficients(
-                    &train_points.view(),
-                    &train_values.view(),
-                    epsilon,
+        let ratios = Self::width_ratios(points, scale_factors, kernel)?;
+        let candidates = Self::candidate_epsilons(points, scale_factors);
+        Self::best_candidate(
+            &candidates,
+            |epsilon| {
+                let scales = Array1::from_elem(1, epsilon);
+                let system = Self::assemble_system(
+                    points,
+                    &scales,
+                    &ratios,
                     scale_factors,
                     kernel,
                     lambda,
-                    false,
-                ) {
-                    Ok(c) => c,
-                    Err(_) => {
-                        total_error = F::infinity();
-                        break;
-                    }
-                };
-
-                // Predict the left-out point
-                let val_point = points.slice(scirs2_core::ndarray::s![i, ..]);
-                let true_value = values[i];
-
-                let mut predicted = F::zero();
-                for (j, &train_idx) in train_indices.iter().enumerate() {
-                    let train_point = points.slice(scirs2_core::ndarray::s![train_idx, ..]);
-                    let r = Self::scaled_distance(&val_point, &train_point, scale_factors);
-                    let rbf_val = Self::evaluate_kernel(r, epsilon, kernel);
-                    predicted += coeffs[j] * rbf_val;
-                }
-
-                let error = (predicted - true_value) * (predicted - true_value);
-                total_error += error;
-            }
-
-            if total_error < best_error {
-                best_error = total_error;
-                best_epsilon = epsilon;
-            }
-        }
-
-        Ok(best_epsilon)
+                    use_polynomial,
+                )?;
+                let residuals = system.leave_one_out_residuals(values)?;
+                Ok(residuals.iter().fold(F::zero(), |s, e| s + *e * *e))
+            },
+            "leave-one-out cross-validation",
+        )
     }
 
     /// Helper function to calculate mean distance between all pairs of points
@@ -984,88 +1118,15 @@ where
         subset
     }
 
-    /// Compute generalized cross-validation score for a given epsilon
-    fn compute_gcv_score(
-        points: &ArrayView2<F>,
-        values: &ArrayView1<F>,
-        epsilon: F,
-        scale_factors: &Array1<F>,
-        kernel: KernelType<F>,
-        lambda: F,
-    ) -> InterpolateResult<F> {
-        let n_points = points.shape()[0];
-
-        // Build the RBF matrix
-        let mut a_matrix = Array2::<F>::zeros((n_points, n_points));
-        for i in 0..n_points {
-            for j in 0..n_points {
-                let point_i = points.slice(scirs2_core::ndarray::s![i, ..]);
-                let point_j = points.slice(scirs2_core::ndarray::s![j, ..]);
-                let r = Self::scaled_distance(&point_i, &point_j, scale_factors);
-                a_matrix[[i, j]] = Self::evaluate_kernel(r, epsilon, kernel);
-            }
-        }
-
-        // Add regularization
-        for i in 0..n_points {
-            a_matrix[[i, i]] += lambda;
-        }
-
-        // Compute the smoothing matrix S (S = A(A+λI)^(-1))
-        // For GCV, we need tr(I - S) which equals tr(I) - tr(S) = n - tr(S)
-
-        // Convert to f64 for linear algebra
-        let _a_f64 = a_matrix.mapv(|x| x.to_f64().expect("Operation failed")); // Reserved for future use
-
-        // For simplicity, estimate the trace without computing the full inverse
-        // This is an approximation of the GCV score
-        let coeffs = Self::compute_coefficients(
-            points,
-            values,
-            epsilon,
-            scale_factors,
-            kernel,
-            lambda,
-            false,
-        )?;
-
-        // Compute residual sum of squares
-        let mut rss = F::zero();
-        for i in 0..n_points {
-            let point_i = points.slice(scirs2_core::ndarray::s![i, ..]);
-            let mut predicted = F::zero();
-
-            for j in 0..n_points {
-                let point_j = points.slice(scirs2_core::ndarray::s![j, ..]);
-                let r = Self::scaled_distance(&point_i, &point_j, scale_factors);
-                let rbf_val = Self::evaluate_kernel(r, epsilon, kernel);
-                predicted += coeffs[j] * rbf_val;
-            }
-
-            let residual = values[i] - predicted;
-            rss += residual * residual;
-        }
-
-        // Approximate GCV score (simplified)
-        let effective_dof = F::from_usize(n_points).expect("Operation failed")
-            * F::from_f64(0.7).expect("Test/example failed"); // Rough approximation
-        let gcv_score = rss
-            / (F::one() - effective_dof / F::from_usize(n_points).expect("Operation failed"))
-                .powi(2);
-
-        Ok(gcv_score)
-    }
-
     /// Evaluate the RBF kernel function (standard or enhanced)
     fn evaluate_kernel(r: F, epsilon: F, kernel: KernelType<F>) -> F {
         match kernel {
             KernelType::Standard(k) => Self::evaluate_standard_kernel(r, epsilon, k),
             KernelType::Enhanced(k) => Self::evaluate_enhanced_kernel(r, epsilon, k),
-            KernelType::Custom(_custom_func, _) => {
-                // In a real implementation, we would call a registered custom kernel function
-                // For now, default to a basic Gaussian
-                (-r * r / (epsilon * epsilon)).exp()
-            }
+            KernelType::CustomFn(function) => function(r, epsilon),
+            // `build` rejects `Custom` kernels, so no interpolator holds one; NaN (never a
+            // plausible kernel value) makes any misuse loud instead of substituting a kernel.
+            KernelType::Custom(_, _) => F::nan(),
         }
     }
 
@@ -1122,8 +1183,8 @@ where
                 q4 * term
             }
             EnhancedRBFKernel::AdaptiveGaussian => {
-                // This is just a placeholder for the adaptive Gaussian
-                // In a real implementation, epsilon would be adjusted locally
+                // Gaussian exp(-r^2/w^2); `epsilon` here is the local width w of the centre
+                // (the overall epsilon times that centre's width ratio, see `width_ratios`).
                 (-r * r / (epsilon * epsilon)).exp()
             }
             EnhancedRBFKernel::Polyharmonic(k) => {
@@ -1224,8 +1285,11 @@ where
                             &sample_point,
                             &self.scale_factors,
                         );
-                        let rbf_value =
-                            EnhancedRBFBuilder::<F>::evaluate_kernel(r, epsilon, self.kernel);
+                        let rbf_value = EnhancedRBFBuilder::<F>::evaluate_kernel(
+                            r,
+                            epsilon * self.width_ratios[i],
+                            self.kernel,
+                        );
                         let coef_idx = scale_idx * n_points + i;
                         value += self.coefficients[coef_idx] * rbf_value;
                     }
@@ -1258,8 +1322,11 @@ where
                         &sample_point,
                         &self.scale_factors,
                     );
-                    let rbf_value =
-                        EnhancedRBFBuilder::<F>::evaluate_kernel(r, self.epsilon, self.kernel);
+                    let rbf_value = EnhancedRBFBuilder::<F>::evaluate_kernel(
+                        r,
+                        self.epsilon * self.width_ratios[i],
+                        self.kernel,
+                    );
                     value += self.coefficients[i] * rbf_value;
                 }
 
@@ -1307,25 +1374,65 @@ where
         Ok((mean_sq_error, mean_abs_error, max_error))
     }
 
-    /// Perform leave-one-out cross-validation
+    /// The linear system that this interpolator solved (kernel matrix with the regularization
+    /// on the diagonal, polynomial block; for the multi-scale interpolator the sum over scales).
+    fn system(&self) -> InterpolateResult<AugmentedSystem<F>> {
+        let single;
+        let scales = match (&self.scale_parameters, self.use_multiscale) {
+            (Some(scales), true) => scales,
+            _ => {
+                single = Array1::from_elem(1, self.epsilon);
+                &single
+            }
+        };
+        EnhancedRBFBuilder::<F>::assemble_system(
+            &self.points.view(),
+            scales,
+            &self.width_ratios,
+            &self.scale_factors,
+            self.kernel,
+            self.lambda,
+            self.use_polynomial,
+        )
+    }
+
+    /// Leave-one-out residuals `e_i = y_i - f_(-i)(x_i)`, where `f_(-i)` is the interpolant of
+    /// the same kind (kernel, widths, lambda, polynomial trend) fitted to the data without
+    /// point `i`.
+    ///
+    /// Computed in closed form from the solved system, `e_i = c_i / (A^-1)_ii` (Rippa 1999,
+    /// valid with the polynomial rows as well), at the cost of one matrix inverse instead of
+    /// `n` refits.
+    pub fn leave_one_out_residuals(&self) -> InterpolateResult<Array1<F>> {
+        self.system()?.leave_one_out_residuals(&self.values.view())
+    }
+
+    /// Leave-one-out cross-validation error: the mean of the squared leave-one-out residuals,
+    /// `(1/n) sum_i e_i²` (see [`leave_one_out_residuals`](Self::leave_one_out_residuals)).
     pub fn leave_one_out_cv(&self) -> InterpolateResult<F> {
-        // Full LOO CV would rebuild the interpolator for each point
-        // This is computationally expensive, so this is a simplified version
+        let residuals = self.leave_one_out_residuals()?;
+        let n = F::from_usize(residuals.len()).ok_or_else(|| {
+            InterpolateError::ComputationError("cannot convert the data count".to_string())
+        })?;
+        Ok(residuals.iter().fold(F::zero(), |s, e| s + *e * *e) / n)
+    }
 
-        let n_points = self.points.shape()[0];
-        let _total_error = F::zero();
+    /// Generalized cross-validation score `n ||(I - H) y||² / tr(I - H)²`, with `H` the hat
+    /// matrix of this (regularized) interpolant.  Needs `lambda > 0`: for an interpolant the
+    /// hat matrix is `I` and the score is `0/0`, which is reported as an error.
+    pub fn gcv_score(&self) -> InterpolateResult<F> {
+        self.system()?.gcv_score(&self.values.view(), self.lambda)
+    }
 
-        // For a basic implementation, just compute error at sample points
-        // and apply a correction factor
-        let (mse, _, _) = self.calculate_error()?;
-
-        // Apply a correction factor to estimate LOO error
-        // This is a very rough approximation
-        let correction =
-            F::from_f64(n_points as f64 / (n_points as f64 - 1.0)).expect("Test/example failed");
-        let loo_error = mse * correction;
-
-        Ok(loo_error)
+    /// Estimate of the 1-norm condition number `‖A‖₁ ‖A⁻¹‖₁` of the system `A` this
+    /// interpolator solved (kernel matrix with the signed diagonal term, polynomial block with
+    /// power-of-two scaled columns; for the multi-scale interpolator the sum over scales),
+    /// from the LU factors: the exact value up to 128 unknowns, a lower bound above
+    /// ([`norm_estimate`](crate::numerical_stability_modules::norm_estimate)).
+    /// The system is reassembled and factored for the call.  Crate-internal: the public
+    /// API of this type has no condition report.
+    pub(crate) fn condition_number(&self) -> InterpolateResult<F> {
+        self.system()?.condition_number_estimate()
     }
 
     /// Get the epsilon parameter
@@ -1368,7 +1475,8 @@ where
             KernelType::Enhanced(EnhancedRBFKernel::BeckertWendland(a)) => {
                 format!("Beckert-Wendland (α={a})")
             }
-            KernelType::Custom(_custom_func, _) => "Custom".to_string(),
+            KernelType::Custom(_custom_func, _) => "Custom (unsupported ID)".to_string(),
+            KernelType::CustomFn(_) => "Custom function".to_string(),
         };
 
         let scale_str = if self.use_multiscale {
@@ -1548,7 +1656,10 @@ where
 /// Convert a standard RBF interpolator to an enhanced one.
 ///
 /// This function allows upgrading an existing RBF interpolator
-/// to an enhanced one with additional capabilities.
+/// to an enhanced one with additional capabilities.  The enhanced interpolator is built from
+/// the data of `rbf` (its points and values) with the same kernel, the same `epsilon` and the
+/// same diagonal regularization, so it solves the same system and reproduces the same
+/// interpolant.  An unfitted interpolator is an error.
 ///
 /// # Arguments
 ///
@@ -1578,261 +1689,19 @@ where
         + Sync
         + 'static,
 {
-    // Extract data from the standard RBF interpolator
-    let _points = rbf.interpolate(&Array2::ones((1, 2)).view()).map_err(|_| {
-        InterpolateError::InvalidState(
-            "Failed to extract data from standard RBF interpolator".to_string(),
-        )
-    })?;
-
-    // Create an enhanced RBF interpolator with equivalent parameters
+    // The standard interpolator keeps its data; rebuild the same system in the enhanced one
+    // (same kernel, same epsilon, same diagonal regularization, no polynomial trend).
+    if rbf.points().nrows() == 0 {
+        return Err(InterpolateError::InvalidState(
+            "enhance_rbf needs a fitted interpolator (call fit() first)".to_string(),
+        ));
+    }
     EnhancedRBFInterpolator::builder()
         .with_standard_kernel(rbf.kernel())
         .with_epsilon(rbf.epsilon())
-        .build(&Array2::ones((1, 2)).view(), &Array1::zeros(1).view())
+        .with_lambda(rbf.regularization())
+        .build(&rbf.points().view(), &rbf.values().view())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    use scirs2_core::ndarray::array;
-
-    #[test]
-    fn test_enhanced_rbf_builder() {
-        // Create 2D points
-        let points = Array2::from_shape_vec(
-            (5, 2),
-            vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.5, 0.5],
-        )
-        .expect("Test/example failed");
-
-        // Create values at those points (z = x² + y²)
-        let values = array![0.0, 1.0, 1.0, 2.0, 0.5];
-
-        let interp = EnhancedRBFInterpolator::builder()
-            .with_standard_kernel(RBFKernel::Gaussian)
-            .with_epsilon(1.0)
-            .build(&points.view(), &values.view())
-            .expect("Test/example failed");
-
-        // Test that we can call interpolate without errors
-        let result = interp.interpolate(&points.view());
-        assert!(result.is_ok());
-
-        let interpolated = result.expect("Test/example failed");
-
-        // The interpolated values at the data points should approximately match the original values
-        for i in 0..values.len() {
-            assert!(
-                (interpolated[i] - values[i]).abs() < 1e-5,
-                "Interpolated value at point {} differs from original: {} vs {}",
-                i,
-                interpolated[i],
-                values[i]
-            );
-        }
-    }
-
-    #[test]
-    fn test_enhanced_kernels() {
-        // Test different enhanced kernel functions
-        let r = 0.5;
-        let epsilon = 1.0;
-
-        // Test Matern kernels
-        let matern12 = EnhancedRBFBuilder::<f64>::evaluate_enhanced_kernel(
-            r,
-            epsilon,
-            EnhancedRBFKernel::Matern12,
-        );
-        let matern32 = EnhancedRBFBuilder::<f64>::evaluate_enhanced_kernel(
-            r,
-            epsilon,
-            EnhancedRBFKernel::Matern32,
-        );
-        let matern52 = EnhancedRBFBuilder::<f64>::evaluate_enhanced_kernel(
-            r,
-            epsilon,
-            EnhancedRBFKernel::Matern52,
-        );
-
-        // Test Wendland kernel
-        let wendland = EnhancedRBFBuilder::<f64>::evaluate_enhanced_kernel(
-            r,
-            epsilon,
-            EnhancedRBFKernel::Wendland,
-        );
-
-        // Test compact support: Wendland should be 0 outside its support
-        let wendland_outside = EnhancedRBFBuilder::<f64>::evaluate_enhanced_kernel(
-            1.5,
-            epsilon,
-            EnhancedRBFKernel::Wendland,
-        );
-
-        // Basic checks (values not checked for exact equality, just sanity checks)
-        assert!(matern12 > 0.0 && matern12 < 1.0);
-        assert!(matern32 > 0.0 && matern32 < 1.0);
-        assert!(matern52 > 0.0 && matern52 < 1.0);
-        assert!(wendland > 0.0 && wendland < 1.0);
-        assert_eq!(wendland_outside, 0.0);
-    }
-
-    #[test]
-    fn test_multiscale_rbf() {
-        // Create 2D points
-        let points = Array2::from_shape_vec(
-            (5, 2),
-            vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.5, 0.5],
-        )
-        .expect("Test/example failed");
-
-        // Create values at those points (z = x² + y²)
-        let values = array![0.0, 1.0, 1.0, 2.0, 0.5];
-
-        let interp = EnhancedRBFInterpolator::builder()
-            .with_standard_kernel(RBFKernel::Gaussian)
-            .with_epsilon(1.0)
-            .with_multiscale(true)
-            .with_scale_parameters(array![0.5, 1.0, 2.0])
-            .build(&points.view(), &values.view())
-            .expect("Test/example failed");
-
-        // Test that we can call interpolate without errors
-        let result = interp.interpolate(&points.view());
-        assert!(result.is_ok());
-
-        let interpolated = result.expect("Test/example failed");
-
-        // Multiscale RBF uses multiple scales which can lead to less exact interpolation
-        // at the data points but better overall approximation. We verify the general
-        // behavior is reasonable rather than exact interpolation.
-        let mean_error: f64 = (0..values.len())
-            .map(|i| (interpolated[i] - values[i]).abs())
-            .sum::<f64>()
-            / values.len() as f64;
-
-        assert!(
-            mean_error < 1.0,
-            "Multiscale RBF mean error too large: {}",
-            mean_error
-        );
-
-        // Also verify the interpolated values are in a reasonable range
-        for i in 0..interpolated.len() {
-            assert!(
-                interpolated[i].is_finite() && interpolated[i] >= -0.5 && interpolated[i] <= 3.0,
-                "Multiscale interpolated value at point {} is out of reasonable range: {}",
-                i,
-                interpolated[i]
-            );
-        }
-    }
-
-    #[test]
-    fn test_polynomial_trend() {
-        // Create 2D points
-        let points = Array2::from_shape_vec(
-            (5, 2),
-            vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.5, 0.5],
-        )
-        .expect("Test/example failed");
-
-        // Create values with a linear trend: z = x + 2*y
-        let values = array![0.0, 1.0, 2.0, 3.0, 1.5];
-
-        let interp = EnhancedRBFInterpolator::builder()
-            .with_standard_kernel(RBFKernel::Gaussian)
-            .with_epsilon(1.0)
-            .with_polynomial(true)
-            .build(&points.view(), &values.view())
-            .expect("Test/example failed");
-
-        // Test that we can call interpolate without errors
-        let test_points = Array2::from_shape_vec((3, 2), vec![2.0, 1.0, 1.0, 2.0, 3.0, 0.0])
-            .expect("Test/example failed");
-        let result = interp.interpolate(&test_points.view());
-        assert!(result.is_ok());
-
-        // Verify interpolation at original points
-        let result_orig = interp.interpolate(&points.view());
-        assert!(result_orig.is_ok());
-        let interpolated = result_orig.expect("Test/example failed");
-
-        for i in 0..values.len() {
-            assert!(
-                (interpolated[i] - values[i]).abs() < 1e-5,
-                "Polynomial RBF interpolated value at point {} differs from original: {} vs {}",
-                i,
-                interpolated[i],
-                values[i]
-            );
-        }
-    }
-
-    #[test]
-    fn test_convenience_functions() {
-        // Create 2D points
-        let points = Array2::from_shape_vec(
-            (5, 2),
-            vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.5, 0.5],
-        )
-        .expect("Test/example failed");
-
-        // Create values at those points (z = x² + y²)
-        let values = array![0.0, 1.0, 1.0, 2.0, 0.5];
-
-        // Test the automatic parameter selection function
-        let auto_rbf = make_auto_rbf(&points.view(), &values.view()).expect("Test/example failed");
-
-        // Test the accuracy-optimized function
-        let accurate_rbf =
-            make_accurate_rbf(&points.view(), &values.view()).expect("Test/example failed");
-
-        // Test the efficiency-optimized function
-        let fast_rbf = make_fast_rbf(&points.view(), &values.view()).expect("Test/example failed");
-
-        // Verify that all interpolators can evaluate at a test point
-        let test_point =
-            Array2::from_shape_vec((1, 2), vec![0.25, 0.25]).expect("Test/example failed");
-
-        let result_auto = auto_rbf
-            .interpolate(&test_point.view())
-            .expect("Test/example failed");
-        let result_accurate = accurate_rbf
-            .interpolate(&test_point.view())
-            .expect("Test/example failed");
-        let result_fast = fast_rbf
-            .interpolate(&test_point.view())
-            .expect("Test/example failed");
-
-        // Check that all methods produce reasonable results,
-        // but don't enforce exact equality since they use different approaches
-
-        // Debug print to see actual values
-        eprintln!("Test point: {:?}", test_point);
-        eprintln!("Result auto: {:?}", result_auto[0]);
-        eprintln!("Result accurate: {:?}", result_accurate[0]);
-        eprintln!("Result fast: {:?}", result_fast[0]);
-
-        // Allow for some numerical error in the test
-        // Due to numerical issues, we allow a much larger range
-        let tolerance = 5.0;
-        assert!(
-            result_auto[0] >= -tolerance && result_auto[0] <= 2.0 + tolerance,
-            "result_auto[0] = {} is out of range",
-            result_auto[0]
-        );
-        assert!(
-            result_accurate[0] >= -tolerance && result_accurate[0] <= 2.0 + tolerance,
-            "result_accurate[0] = {} is out of range",
-            result_accurate[0]
-        );
-        assert!(
-            result_fast[0] >= -tolerance && result_fast[0] <= 2.0 + tolerance,
-            "result_fast[0] = {} is out of range",
-            result_fast[0]
-        );
-    }
-}
+mod tests;

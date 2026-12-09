@@ -1,7 +1,7 @@
 # scirs2-stability-tests
 
 [![Stable](https://img.shields.io/badge/status-stable-brightgreen)]()
-[![Version](https://img.shields.io/badge/version-0.6.3-green)]()
+[![Version](https://img.shields.io/badge/version-0.6.6-green)]()
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)]()
 
 **API stability tests, compile-fail tests, and ML property-based validation for the SciRS2 scientific computing library.**
@@ -77,4 +77,4 @@ Full SciRS2 documentation: <https://github.com/cool-japan/scirs>
 
 Licensed under [Apache-2.0](LICENSE).
 
-Copyright © COOLJAPAN OU (Team Kitasan)
+Copyright © COOLJAPAN OU (Team KitaSan)

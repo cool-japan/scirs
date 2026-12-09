@@ -225,8 +225,9 @@ pub fn compute_essential_matrix(
 
 /// Decompose an essential matrix into up to 4 (R, t) candidates.
 ///
-/// A valid essential matrix has two distinct non-zero singular values (both
-/// equal to 1 after normalisation) and produces 4 solutions:
+/// A valid essential matrix has two equal non-zero singular values (both
+/// equal to 1 after normalisation) and one zero singular value, and it
+/// produces 4 solutions:
 /// `(R1, t)`, `(R1, -t)`, `(R2, t)`, `(R2, -t)`.  The caller should select
 /// the correct solution by cheirality check (reconstructed points must lie
 /// in front of both cameras).
@@ -241,23 +242,21 @@ pub fn compute_essential_matrix(
 /// assert!(!solutions.is_empty());
 /// ```
 pub fn decompose_essential_matrix(e_mat: &[[f64; 3]; 3]) -> Vec<([[f64; 3]; 3], [f64; 3])> {
-    // SVD of E
-    let (u, _s, v) = svd3x3_jacobi(*e_mat);
+    // SVD of E with U, V proper rotations whose third columns span the null
+    // spaces (E is rank 2, so the third singular pair is completed by cross
+    // products rather than taken from the kernel's arbitrary null column).
+    let (u, _s, v) = proper_svd3(e_mat);
 
     // W = [[0,-1,0],[1,0,0],[0,0,1]]
     let w = [[0.0f64, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
     let wt = mat3_transpose(w);
 
-    // R = U * W * V^T   or   R = U * W^T * V^T
+    // R = U * W * V^T   or   R = U * W^T * V^T  (proper: det U = det V = 1)
     let vt = mat3_transpose(v);
     let r1 = mat3_mul(mat3_mul(u, w), vt);
     let r2 = mat3_mul(mat3_mul(u, wt), vt);
 
-    // Ensure proper rotations
-    let r1 = ensure_rotation(r1);
-    let r2 = ensure_rotation(r2);
-
-    // t = third column of U (up to sign)
+    // t = third column of U (up to sign): the left null vector of E
     let t = [u[0][2], u[1][2], u[2][2]];
     let nt = [-u[0][2], -u[1][2], -u[2][2]];
 
@@ -320,27 +319,13 @@ fn solve_pnp_dlt_all(
         .map(|&p| [(p[0] - k[0][2]) / k[0][0], (p[1] - k[1][2]) / k[1][1]])
         .collect();
 
-    // Build constraint matrix for P = [R | t] (calibrated DLT)
-    let mut a = vec![[0.0f64; 12]; 2 * n];
-    for i in 0..n {
-        let (x, y, z) = (obj[i][0], obj[i][1], obj[i][2]);
-        let (u, v) = (img_n[i][0], img_n[i][1]);
-        a[2 * i] = [x, y, z, 1.0, 0.0, 0.0, 0.0, 0.0, -u * x, -u * y, -u * z, -u];
-        a[2 * i + 1] = [0.0, 0.0, 0.0, 0.0, x, y, z, 1.0, -v * x, -v * y, -v * z, -v];
-    }
-
-    let p_vec = svd_nullspace_12(&a)
-        .ok_or_else(|| VisionError::OperationError("PnP DLT: degenerate system".to_string()))?;
-
-    // Reshape into 3×4
-    let p34 = [
-        [p_vec[0], p_vec[1], p_vec[2], p_vec[3]],
-        [p_vec[4], p_vec[5], p_vec[6], p_vec[7]],
-        [p_vec[8], p_vec[9], p_vec[10], p_vec[11]],
-    ];
-
-    // Extract R and t via QR decomposition of P[:, :3]
-    let (rotation, translation) = extract_rt_from_p34(&p34)?;
+    // Coplanar object points make the 12-unknown DLT rank-deficient: its
+    // "null vector" is then an arbitrary projective matrix that reprojects
+    // the plane but is no [R | t]. Solve the planar case via a homography.
+    let (rotation, translation) = match object_plane(obj) {
+        Some((centre, basis)) => planar_pose(obj, &img_n, &centre, &basis)?,
+        None => dlt_pose(obj, &img_n)?,
+    };
 
     // Compute reprojection error
     let mut total_err = 0.0f64;
@@ -367,6 +352,124 @@ fn solve_pnp_dlt_all(
         reprojection_error: total_err / n as f64,
         inliers: (0..n).collect(),
     })
+}
+
+/// Centroid and a right-handed orthonormal basis `[e1 e2 n]` (as columns) of
+/// the object points' plane, or `None` when the points are not (nearly)
+/// coplanar (smallest covariance eigenvalue > 1e-6 × the largest).
+fn object_plane(obj: &[[f64; 3]]) -> Option<([f64; 3], [[f64; 3]; 3])> {
+    let n = obj.len() as f64;
+    let mut c = [0.0f64; 3];
+    for p in obj {
+        for (ck, pk) in c.iter_mut().zip(p.iter()) {
+            *ck += pk / n;
+        }
+    }
+    let mut cov = [[0.0f64; 3]; 3];
+    for p in obj {
+        let d = [p[0] - c[0], p[1] - c[1], p[2] - c[2]];
+        for (i, row) in cov.iter_mut().enumerate() {
+            for (j, v) in row.iter_mut().enumerate() {
+                *v += d[i] * d[j];
+            }
+        }
+    }
+    let (evals, evecs) = jacobi_eigen3(&cov);
+    let mut idx = [0usize, 1, 2];
+    idx.sort_by(|&x, &y| evals[y].total_cmp(&evals[x]));
+    if evals[idx[2]] > 1e-6 * evals[idx[0]] {
+        return None;
+    }
+    let col = |j: usize| [evecs[0][j], evecs[1][j], evecs[2][j]];
+    let e1 = unit_orthogonal(col(idx[0]), None)?;
+    let e2 = unit_orthogonal(col(idx[1]), Some(e1))?;
+    let nrm = vec3_cross(e1, e2);
+    let basis = [
+        [e1[0], e2[0], nrm[0]],
+        [e1[1], e2[1], nrm[1]],
+        [e1[2], e2[2], nrm[2]],
+    ];
+    Some((c, basis))
+}
+
+/// Pose from coplanar object points: homography from plane coordinates to
+/// normalised image coordinates, `H ∝ [r1 r2 t]`, then the nearest proper
+/// rotation to `[r1 r2 r1×r2]`.
+fn planar_pose(
+    obj: &[[f64; 3]],
+    img_n: &[[f64; 2]],
+    centre: &[f64; 3],
+    basis: &[[f64; 3]; 3],
+) -> Result<([[f64; 3]; 3], [f64; 3])> {
+    let plane: Vec<[f64; 2]> = obj
+        .iter()
+        .map(|p| {
+            let d = [p[0] - centre[0], p[1] - centre[1], p[2] - centre[2]];
+            [
+                d[0] * basis[0][0] + d[1] * basis[1][0] + d[2] * basis[2][0],
+                d[0] * basis[0][1] + d[1] * basis[1][1] + d[2] * basis[2][1],
+            ]
+        })
+        .collect();
+    let h = compute_homography(&plane, img_n).ok_or_else(|| {
+        VisionError::OperationError("PnP: degenerate planar configuration".to_string())
+    })?;
+    let col = |j: usize| [h[0][j], h[1][j], h[2][j]];
+    let (h1, h2, h3) = (col(0), col(1), col(2));
+    let mut lambda = 0.5 * (vec3_norm(h1) + vec3_norm(h2));
+    if lambda <= 1e-12 || !lambda.is_finite() {
+        return Err(VisionError::OperationError(
+            "PnP: degenerate planar homography".to_string(),
+        ));
+    }
+    // The plane centre (plane coordinates 0) must lie in front of the camera.
+    if h3[2] < 0.0 {
+        lambda = -lambda;
+    }
+    let r1 = [h1[0] / lambda, h1[1] / lambda, h1[2] / lambda];
+    let r2 = [h2[0] / lambda, h2[1] / lambda, h2[2] / lambda];
+    let r3 = vec3_cross(r1, r2);
+    let m = [
+        [r1[0], r2[0], r3[0]],
+        [r1[1], r2[1], r3[1]],
+        [r1[2], r2[2], r3[2]],
+    ];
+    let (u, _s, v) = proper_svd3(&m);
+    let r_plane = mat3_mul(u, mat3_transpose(v));
+    let t_plane = [h3[0] / lambda, h3[1] / lambda, h3[2] / lambda];
+    // x_cam = R_p·Bᵀ·(X − c) + t_p  ⇒  R = R_p·Bᵀ, t = t_p − R·c.
+    let r = mat3_mul(r_plane, mat3_transpose(*basis));
+    let rc = mat3_vec(r, *centre);
+    Ok((
+        r,
+        [t_plane[0] - rc[0], t_plane[1] - rc[1], t_plane[2] - rc[2]],
+    ))
+}
+
+/// Pose from non-coplanar object points: calibrated 12-unknown DLT.
+fn dlt_pose(obj: &[[f64; 3]], img_n: &[[f64; 2]]) -> Result<([[f64; 3]; 3], [f64; 3])> {
+    let n = obj.len();
+    // Build constraint matrix for P = [R | t] (calibrated DLT)
+    let mut a = vec![[0.0f64; 12]; 2 * n];
+    for i in 0..n {
+        let (x, y, z) = (obj[i][0], obj[i][1], obj[i][2]);
+        let (u, v) = (img_n[i][0], img_n[i][1]);
+        a[2 * i] = [x, y, z, 1.0, 0.0, 0.0, 0.0, 0.0, -u * x, -u * y, -u * z, -u];
+        a[2 * i + 1] = [0.0, 0.0, 0.0, 0.0, x, y, z, 1.0, -v * x, -v * y, -v * z, -v];
+    }
+
+    let p_vec = svd_nullspace_12(&a)
+        .ok_or_else(|| VisionError::OperationError("PnP DLT: degenerate system".to_string()))?;
+
+    // Reshape into 3×4
+    let p34 = [
+        [p_vec[0], p_vec[1], p_vec[2], p_vec[3]],
+        [p_vec[4], p_vec[5], p_vec[6], p_vec[7]],
+        [p_vec[8], p_vec[9], p_vec[10], p_vec[11]],
+    ];
+
+    // Extract R and t (nearest proper rotation of P[:, :3])
+    extract_rt_from_p34(&p34)
 }
 
 fn solve_pnp_ransac(
@@ -465,8 +568,10 @@ fn solve_pnp_ransac(
     Ok(result)
 }
 
-/// Extract rotation and translation from a 3×4 projection matrix [R|t] using
-/// RQ decomposition (via QR on the reverse matrix).
+/// Extract rotation and translation from a 3×4 projection matrix `P ∝ [R|t]`:
+/// the sign of `P` is chosen so that `det P[:, :3] > 0`, `R` is the nearest
+/// proper rotation to `P[:, :3]` (polar factor) and the scale is the mean
+/// singular value.
 fn extract_rt_from_p34(p: &[[f64; 4]; 3]) -> Result<([[f64; 3]; 3], [f64; 3])> {
     // Extract the 3×3 submatrix M = P[:, :3]
     let m = [
@@ -475,36 +580,34 @@ fn extract_rt_from_p34(p: &[[f64; 4]; 3]) -> Result<([[f64; 3]; 3], [f64; 3])> {
         [p[2][0], p[2][1], p[2][2]],
     ];
 
-    // Normalise to get rotation: R = M / ||m[2]||
-    let scale = (m[2][0] * m[2][0] + m[2][1] * m[2][1] + m[2][2] * m[2][2]).sqrt();
-    if scale < 1e-12 {
+    // P is defined up to a (possibly negative) scale: M = λR. Choose the sign
+    // with det(M) > 0, then take the nearest proper rotation (polar factor
+    // U·Vᵀ with U, V proper) and λ = mean singular value. Simply dividing M by
+    // a row norm would return a non-orthogonal "rotation" for noisy input.
+    let sign = if mat3_det(&m) < 0.0 { -1.0 } else { 1.0 };
+    let mut ms = m;
+    for row in ms.iter_mut() {
+        for v in row.iter_mut() {
+            *v *= sign;
+        }
+    }
+    let (u, s, v) = proper_svd3(&ms);
+    let scale = (s[0] + s[1] + s[2].abs()) / 3.0;
+    if scale < 1e-12 || !scale.is_finite() {
         return Err(VisionError::OperationError(
             "Degenerate P matrix in PnP extraction".to_string(),
         ));
     }
+    let r = mat3_mul(u, mat3_transpose(v));
 
-    let mut r = [[0.0f64; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            r[i][j] = m[i][j] / scale;
-        }
-    }
-
-    // Ensure proper rotation
-    let r = ensure_rotation(r);
-
-    // t = R^{-1} * (P[:, 3] / scale) = R^T * (P[:, 3] / scale)
-    let t_raw = [p[0][3] / scale, p[1][3] / scale, p[2][3] / scale];
+    // R * X + t maps world points to the camera frame: t = P[:, 3] / λ.
     let t = [
-        r[0][0] * t_raw[0] + r[1][0] * t_raw[1] + r[2][0] * t_raw[2],
-        r[0][1] * t_raw[0] + r[1][1] * t_raw[1] + r[2][1] * t_raw[2],
-        r[0][2] * t_raw[0] + r[1][2] * t_raw[1] + r[2][2] * t_raw[2],
+        sign * p[0][3] / scale,
+        sign * p[1][3] / scale,
+        sign * p[2][3] / scale,
     ];
-    // Actually t is directly: R * X + t maps 3D to camera frame.
-    // So t = P[:,3]/scale directly after we have R.
-    let t_direct = [p[0][3] / scale, p[1][3] / scale, p[2][3] / scale];
 
-    Ok((r, t_direct))
+    Ok((r, t))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -539,19 +642,90 @@ fn mat3_vec(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-fn ensure_rotation(r: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    let det = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
+fn mat3_det(r: &[[f64; 3]; 3]) -> f64 {
+    r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
         - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
-        + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
-    if det < 0.0 {
-        let mut r2 = r;
-        r2[0][2] = -r2[0][2];
-        r2[1][2] = -r2[1][2];
-        r2[2][2] = -r2[2][2];
-        r2
-    } else {
-        r
+        + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0])
+}
+
+fn vec3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn vec3_norm(a: [f64; 3]) -> f64 {
+    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+}
+
+/// Normalise `a` after removing its component along the unit vector `u`
+/// (pass `None` for no projection); `None` if nothing is left.
+fn unit_orthogonal(a: [f64; 3], u: Option<[f64; 3]>) -> Option<[f64; 3]> {
+    let mut x = a;
+    if let Some(u) = u {
+        let d = x[0] * u[0] + x[1] * u[1] + x[2] * u[2];
+        x = [x[0] - d * u[0], x[1] - d * u[1], x[2] - d * u[2]];
     }
+    let n = vec3_norm(x);
+    if n > 1e-12 && n.is_finite() {
+        Some([x[0] / n, x[1] / n, x[2] / n])
+    } else {
+        None
+    }
+}
+
+/// A deterministic unit vector perpendicular to the unit vector `a`.
+fn any_perpendicular(a: [f64; 3]) -> [f64; 3] {
+    let k = if a[0].abs() <= a[1].abs() && a[0].abs() <= a[2].abs() {
+        0
+    } else if a[1].abs() <= a[2].abs() {
+        1
+    } else {
+        2
+    };
+    let mut e = [0.0f64; 3];
+    e[k] = 1.0;
+    unit_orthogonal(e, Some(a)).unwrap_or([0.0, 0.0, 1.0])
+}
+
+/// SVD `A = U·diag(s)·Vᵀ` of a 3×3 matrix with `U` and `V` **proper
+/// rotations** (det +1) and `s` sorted by decreasing magnitude.
+///
+/// The first two singular pairs are taken from the Jacobi kernel (sorted by
+/// value, re-orthonormalised); the third columns are completed by cross
+/// products, `u₃ = u₁×u₂`, `v₃ = v₁×v₂`, so they always span the (left/right)
+/// null spaces of a rank-2 matrix — the kernel's own null-space columns are
+/// arbitrary and need not be orthogonal to the others. `s[2] = u₃ᵀ·A·v₃` is
+/// therefore signed: negative when `det A < 0`.
+fn proper_svd3(a: &[[f64; 3]; 3]) -> ([[f64; 3]; 3], [f64; 3], [[f64; 3]; 3]) {
+    let (_u_raw, s_raw, v_raw) = svd3x3_jacobi(*a);
+    let mut idx = [0usize, 1, 2];
+    idx.sort_by(|&x, &y| s_raw[y].total_cmp(&s_raw[x]));
+    let col = |m: &[[f64; 3]; 3], j: usize| [m[0][j], m[1][j], m[2][j]];
+    let e_x = [1.0, 0.0, 0.0];
+    let v1 = unit_orthogonal(col(&v_raw, idx[0]), None).unwrap_or(e_x);
+    let v2 =
+        unit_orthogonal(col(&v_raw, idx[1]), Some(v1)).unwrap_or_else(|| any_perpendicular(v1));
+    let v3 = vec3_cross(v1, v2);
+    let u1 = unit_orthogonal(mat3_vec(*a, v1), None).unwrap_or(v1);
+    let u2 = unit_orthogonal(mat3_vec(*a, v2), Some(u1)).unwrap_or_else(|| any_perpendicular(u1));
+    let u3 = vec3_cross(u1, u2);
+    let dot = |x: [f64; 3], y: [f64; 3]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+    let s = [
+        dot(u1, mat3_vec(*a, v1)),
+        dot(u2, mat3_vec(*a, v2)),
+        dot(u3, mat3_vec(*a, v3)),
+    ];
+    let cols = |c1: [f64; 3], c2: [f64; 3], c3: [f64; 3]| {
+        [
+            [c1[0], c2[0], c3[0]],
+            [c1[1], c2[1], c3[1]],
+            [c1[2], c2[2], c3[2]],
+        ]
+    };
+    (cols(u1, u2, u3), s, cols(v1, v2, v3))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1015,6 +1189,31 @@ mod tests {
     }
 
     #[test]
+    fn test_solve_pnp_coplanar_returns_true_proper_pose() {
+        // gen_pnp_data's points are coplanar (z = y + x/4 + const): the
+        // 12-unknown DLT is rank-deficient there, so the planar path must
+        // recover the true pose R = I, t = (0, 0, 2) as a proper rotation.
+        let (obj, img) = gen_pnp_data(12, 2.0);
+        let res = solve_pnp(&obj, &img, &test_cam(), false).expect("solve_pnp failed");
+        assert_rotation(&res.rotation);
+        for i in 0..3 {
+            for j in 0..3 {
+                let want = if i == j { 1.0 } else { 0.0 };
+                assert!(
+                    (res.rotation[i][j] - want).abs() < 1e-6,
+                    "R = {:?}",
+                    res.rotation
+                );
+            }
+        }
+        let t_true = [0.0, 0.0, 2.0];
+        for (t, want) in res.translation.iter().zip(t_true.iter()) {
+            assert!((t - want).abs() < 1e-6, "t = {:?}", res.translation);
+        }
+        assert!(res.reprojection_error < 1e-6);
+    }
+
+    #[test]
     fn test_solve_pnp_too_few_points() {
         let cam = test_cam();
         assert!(solve_pnp(&[[0.0; 3]; 5], &[[0.0; 2]; 5], &cam, false).is_err());
@@ -1089,6 +1288,94 @@ mod tests {
                 - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
                 + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
             assert!((det - 1.0).abs() < 0.1, "det={}", det);
+        }
+    }
+
+    fn assert_rotation(r: &[[f64; 3]; 3]) {
+        for i in 0..3 {
+            for j in 0..3 {
+                let d: f64 = (0..3).map(|k| r[k][i] * r[k][j]).sum();
+                let want = if i == j { 1.0 } else { 0.0 };
+                assert!((d - want).abs() < 1e-9, "RᵀR[{i}][{j}] = {d}: {r:?}");
+            }
+        }
+        assert!(
+            (mat3_det(r) - 1.0).abs() < 1e-9,
+            "det = {}: {r:?}",
+            mat3_det(r)
+        );
+    }
+
+    fn skew(t: [f64; 3]) -> [[f64; 3]; 3] {
+        [[0.0, -t[2], t[1]], [t[2], 0.0, -t[0]], [-t[1], t[0], 0.0]]
+    }
+
+    fn rot_about(axis: [f64; 3], th: f64) -> [[f64; 3]; 3] {
+        let n = vec3_norm(axis);
+        let (x, y, z) = (axis[0] / n, axis[1] / n, axis[2] / n);
+        let (s, c) = th.sin_cos();
+        let v = 1.0 - c;
+        [
+            [c + x * x * v, x * y * v - z * s, x * z * v + y * s],
+            [y * x * v + z * s, c + y * y * v, y * z * v - x * s],
+            [z * x * v - y * s, z * y * v + x * s, c + z * z * v],
+        ]
+    }
+
+    #[test]
+    fn test_decompose_essential_matrix_recovers_true_pose() {
+        // E = [t]× R for several (R, t), including the rank-2 cases whose zero
+        // singular value is not the last one returned by the Jacobi kernel.
+        let cases: [([[f64; 3]; 3], [f64; 3]); 4] = [
+            (rot_about([0.0, 0.0, 1.0], 0.0), [1.0, 0.0, 0.0]),
+            (rot_about([0.0, 0.0, 1.0], 0.0), [1.0, 1.0, 0.0]),
+            (rot_about([0.3, -0.5, 0.8], 0.4), [0.2, -0.7, 0.4]),
+            (rot_about([1.0, 0.2, 0.0], -0.9), [0.0, 0.0, 1.0]),
+        ];
+        for (r_true, t_raw) in cases {
+            let tn = vec3_norm(t_raw);
+            let t_true = [t_raw[0] / tn, t_raw[1] / tn, t_raw[2] / tn];
+            let e = mat3_mul(skew(t_true), r_true);
+            let sols = decompose_essential_matrix(&e);
+            assert_eq!(sols.len(), 4);
+            let mut found = false;
+            for (r, t) in &sols {
+                assert_rotation(r);
+                assert!(
+                    (vec3_norm(*t) - 1.0).abs() < 1e-9,
+                    "|t| = {}",
+                    vec3_norm(*t)
+                );
+                let r_ok = (0..3).all(|i| (0..3).all(|j| (r[i][j] - r_true[i][j]).abs() < 1e-9));
+                let t_ok = (0..3).all(|i| (t[i] - t_true[i]).abs() < 1e-9);
+                found |= r_ok && t_ok;
+            }
+            assert!(found, "true pose not among candidates for t = {t_true:?}");
+        }
+    }
+
+    #[test]
+    fn test_extract_rt_gives_proper_rotation_for_noisy_p() {
+        // P = λ·[R | t] with λ < 0 and a perturbation of M: the extracted R
+        // must still be a proper rotation, close to the true one.
+        let r_true = rot_about([0.3, -0.5, 0.8], 0.7);
+        let t_true = [0.1, -0.2, 2.0];
+        let lambda = -3.0;
+        let noise = [[1e-3, -2e-3, 0.0], [0.0, 1.5e-3, 1e-3], [-1e-3, 0.0, 2e-3]];
+        let mut p = [[0.0f64; 4]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                p[i][j] = lambda * (r_true[i][j] + noise[i][j]);
+            }
+            p[i][3] = lambda * t_true[i];
+        }
+        let (r, t) = extract_rt_from_p34(&p).expect("extraction failed");
+        assert_rotation(&r);
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!((r[i][j] - r_true[i][j]).abs() < 1e-2);
+            }
+            assert!((t[i] - t_true[i]).abs() < 1e-2, "t = {t:?}");
         }
     }
 

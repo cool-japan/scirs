@@ -301,195 +301,37 @@ pub(super) fn ln_gamma_f64(z: f64) -> f64 {
 }
 /// Error function erf(x) for f32
 ///
-/// Uses Abramowitz & Stegun approximation (equation 7.1.26)
-/// Maximum error: ~1.5×10⁻⁷
+/// Delegates to [`crate::numeric::erf::erf_f32`] (`libm::erff`, < 1 ulp).
+#[inline]
 pub(super) fn erf_f32(x: f32) -> f32 {
-    if x.is_nan() {
-        return f32::NAN;
-    }
-    if x.is_infinite() {
-        return if x > 0.0 { 1.0 } else { -1.0 };
-    }
-    let sign = if x >= 0.0 { 1.0 } else { -1.0 };
-    let x = x.abs();
-    if x < 1e-10 {
-        return sign * x * std::f32::consts::FRAC_2_SQRT_PI;
-    }
-    const P: f32 = 0.3275911;
-    const A1: f32 = 0.254829592;
-    const A2: f32 = -0.284496736;
-    const A3: f32 = 1.421413741;
-    const A4: f32 = -1.453152027;
-    const A5: f32 = 1.061405429;
-    let t = 1.0 / (1.0 + P * x);
-    let t2 = t * t;
-    let t3 = t2 * t;
-    let t4 = t3 * t;
-    let t5 = t4 * t;
-    let poly = A1 * t + A2 * t2 + A3 * t3 + A4 * t4 + A5 * t5;
-    let result = 1.0 - poly * (-x * x).exp();
-    sign * result
+    crate::numeric::erf::erf_f32(x)
 }
 /// Error function erf(x) for f64
 ///
-/// Uses a higher-precision rational approximation
-/// Maximum error: ~1.5×10⁻¹⁵
+/// Delegates to [`crate::numeric::erf::erf`] (`libm::erf`, < 1 ulp).
+#[inline]
 pub(super) fn erf_f64(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    if x.is_infinite() {
-        return if x > 0.0 { 1.0 } else { -1.0 };
-    }
-    let sign = if x >= 0.0 { 1.0 } else { -1.0 };
-    let x = x.abs();
-    if x < 1e-20 {
-        return sign * x * std::f64::consts::FRAC_2_SQRT_PI;
-    }
-    if x > 6.0 {
-        return sign;
-    }
-    let result = if x < 0.25 {
-        let x2 = x * x;
-        let two_over_sqrt_pi = std::f64::consts::FRAC_2_SQRT_PI;
-        let term = x
-            * (1.0
-                - x2 / 3.0
-                    * (1.0
-                        - x2 / 5.0
-                            * 0.5
-                            * (1.0
-                                - x2 / 7.0
-                                    * (1.0 / 3.0)
-                                    * (1.0
-                                        - x2 / 9.0
-                                            * 0.25
-                                            * (1.0
-                                                - x2 / 11.0
-                                                    * 0.2
-                                                    * (1.0
-                                                        - x2 / 13.0
-                                                            * (1.0 / 6.0)
-                                                            * (1.0 - x2 / 15.0 * (1.0 / 7.0))))))));
-        two_over_sqrt_pi * term
-    } else {
-        const P: f64 = 0.3275911;
-        const A1: f64 = 0.254829592;
-        const A2: f64 = -0.284496736;
-        const A3: f64 = 1.421413741;
-        const A4: f64 = -1.453152027;
-        const A5: f64 = 1.061405429;
-        let t = 1.0 / (1.0 + P * x);
-        let poly = t * (A1 + t * (A2 + t * (A3 + t * (A4 + t * A5))));
-        1.0 - poly * (-x * x).exp()
-    };
-    sign * result
+    crate::numeric::erf::erf(x)
 }
 /// Complementary error function erfc(x) = 1 - erf(x) for f32
 ///
-/// More numerically stable than 1 - erf(x) for large x
+/// Delegates to [`crate::numeric::erf::erfc_f32`] (`libm::erfcf`, < 1 ulp relative).
+#[inline]
 pub(super) fn erfc_f32(x: f32) -> f32 {
-    if x.is_nan() {
-        return f32::NAN;
-    }
-    if x.is_infinite() {
-        return if x > 0.0 { 0.0 } else { 2.0 };
-    }
-    if x < 0.0 {
-        return 2.0 - erfc_f32(-x);
-    }
-    if x > 10.0 {
-        return 0.0;
-    }
-    if x < 0.5 {
-        return 1.0 - erf_f32(x);
-    }
-    const P: f32 = 0.3275911;
-    const A1: f32 = 0.254829592;
-    const A2: f32 = -0.284496736;
-    const A3: f32 = 1.421413741;
-    const A4: f32 = -1.453152027;
-    const A5: f32 = 1.061405429;
-    let t = 1.0 / (1.0 + P * x);
-    let t2 = t * t;
-    let t3 = t2 * t;
-    let t4 = t3 * t;
-    let t5 = t4 * t;
-    let poly = A1 * t + A2 * t2 + A3 * t3 + A4 * t4 + A5 * t5;
-    poly * (-x * x).exp()
+    crate::numeric::erf::erfc_f32(x)
 }
 /// Complementary error function erfc(x) = 1 - erf(x) for f64
 ///
-/// More numerically stable than 1 - erf(x) for large x
+/// Delegates to [`crate::numeric::erf::erfc`] (`libm::erfc`, < 1 ulp relative).
+#[inline]
 pub(super) fn erfc_f64(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    if x.is_infinite() {
-        return if x > 0.0 { 0.0 } else { 2.0 };
-    }
-    if x < 0.0 {
-        return 2.0 - erfc_f64(-x);
-    }
-    if x > 27.0 {
-        return 0.0;
-    }
-    if x < 0.5 {
-        return 1.0 - erf_f64(x);
-    }
-    if x > 4.0 {
-        let x2 = x * x;
-        let inv_x2 = 1.0 / x2;
-        let sqrt_pi = std::f64::consts::PI.sqrt();
-        let asymp = 1.0 - 0.5 * inv_x2 + 0.75 * inv_x2 * inv_x2 - 1.875 * inv_x2 * inv_x2 * inv_x2
-            + 6.5625 * inv_x2 * inv_x2 * inv_x2 * inv_x2;
-        return (-x2).exp() / (x * sqrt_pi) * asymp;
-    }
-    const P: f64 = 0.3275911;
-    const A1: f64 = 0.254829592;
-    const A2: f64 = -0.284496736;
-    const A3: f64 = 1.421413741;
-    const A4: f64 = -1.453152027;
-    const A5: f64 = 1.061405429;
-    let t = 1.0 / (1.0 + P * x);
-    let poly = t * (A1 + t * (A2 + t * (A3 + t * (A4 + t * A5))));
-    poly * (-x * x).exp()
+    crate::numeric::erf::erfc(x)
 }
 /// Inverse error function erfinv(y) for f32
 ///
-/// Uses Winitzki's approximation followed by Newton-Raphson refinement
-/// Domain: (-1, 1), returns x such that erf(x) = y
+/// Delegates to [`crate::numeric::erf::erfinv_f32`] (evaluated in `f64`,
+/// rounded once).  Domain: [-1, 1], returns x such that erf(x) = y.
+#[inline]
 pub(super) fn erfinv_f32(y: f32) -> f32 {
-    if y.is_nan() {
-        return f32::NAN;
-    }
-    if y <= -1.0 {
-        return if y == -1.0 {
-            f32::NEG_INFINITY
-        } else {
-            f32::NAN
-        };
-    }
-    if y >= 1.0 {
-        return if y == 1.0 { f32::INFINITY } else { f32::NAN };
-    }
-    if y == 0.0 {
-        return 0.0;
-    }
-    let sign = if y >= 0.0 { 1.0 } else { -1.0 };
-    let y = y.abs();
-    let a = 0.147_f32;
-    let two_over_pi_a = 2.0 / (std::f32::consts::PI * a);
-    let ln_one_minus_y2 = (1.0 - y * y).ln();
-    let t1 = two_over_pi_a + 0.5 * ln_one_minus_y2;
-    let t2 = (1.0 / a) * ln_one_minus_y2;
-    let inner = (t1 * t1 - t2).sqrt() - t1;
-    let mut x = inner.sqrt();
-    let two_over_sqrt_pi = std::f32::consts::FRAC_2_SQRT_PI;
-    for _ in 0..2 {
-        let erf_x = erf_f32(x);
-        let erf_deriv = two_over_sqrt_pi * (-x * x).exp();
-        x -= (erf_x - y) / erf_deriv;
-    }
-    sign * x
+    crate::numeric::erf::erfinv_f32(y)
 }

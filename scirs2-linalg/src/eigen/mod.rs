@@ -51,6 +51,7 @@ pub mod generalized;
 pub mod iterative;
 pub mod sparse;
 pub mod standard;
+pub(crate) mod symmetric_kernel;
 pub mod tridiagonal;
 pub mod zolotarev;
 
@@ -84,7 +85,9 @@ pub use iterative::{
 /// # Arguments
 ///
 /// * `a` - Input symmetric matrix
-/// * `workers` - Number of worker threads (None = use default)
+/// * `workers` - Number of worker threads. `None`, `Some(0)` and `Some(1)` run on the
+///   calling thread; `Some(n)` with `n > 1` runs the underlying factorisation on a
+///   dedicated pool of `n` threads. The result is bit-identical for every value.
 ///
 /// # Returns
 ///

@@ -13,34 +13,55 @@
 //! types of data, but all preserve monotonicity where the data is monotonic.
 
 use crate::error::{InterpolateError, InterpolateResult};
-use crate::spline::CubicSpline;
+use crate::interp1d::pchip::{find_segment, pchip_slopes};
+use crate::numerical_stability_modules::extended_exponent::{
+    difference, in_range, knot_slopes, opposite_sign, reject_nan, signum, strictly_same_sign,
+    with_slices, Form, HermitePieces, KnotSlopes, Point, Scalar, Segment, SlopeRule, Xf,
+};
+use crate::spline::algorithms::natural_spline_slopes;
 use scirs2_core::ndarray::{Array1, ArrayView1};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::Debug;
 
-/// Helper to convert f64 constants to generic Float type
-#[inline(always)]
-fn const_f64<F: Float + FromPrimitive>(value: f64) -> F {
-    F::from(value).expect("Failed to convert constant to target float type")
-}
-
 /// Enum for the different monotonic interpolation methods
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MonotonicMethod {
-    /// PCHIP (Piecewise Cubic Hermite Interpolating Polynomial)
-    /// The default method, already implemented in the pchip module
+    /// PCHIP (Piecewise Cubic Hermite Interpolating Polynomial); the derivatives are
+    /// computed by the same routine as [`crate::interp1d::pchip::PchipInterpolator`]
+    /// (`scipy.interpolate.PchipInterpolator`).  Unlike that type, points outside the
+    /// data range are always continued with the end cubic (SciPy's behaviour) when
+    /// `extrapolate` is true.
     Pchip,
 
-    /// Hyman filtering applied to a cubic spline
-    /// Reduces the derivatives at each point if necessary to ensure monotonicity
+    /// Hyman filtering applied to a cubic spline: the knot derivatives of the natural cubic
+    /// spline, limited where necessary.  With the secant slopes `m_{i-1}`, `m_i` left and
+    /// right of an interior knot the derivative becomes `0` where they do not share a
+    /// strict sign and is limited to `3 * min(|m_{i-1}|, |m_i|)` in magnitude otherwise; an
+    /// end derivative becomes `0` if it opposes the end secant `m` and `3 m` if it exceeds
+    /// `3 |m|` (Hyman 1983).
     Hyman,
 
-    /// Steffen's method for monotonic interpolation
-    /// Guarantees monotonicity and no overshooting by construction
+    /// Steffen's method for monotonic interpolation (Steffen 1990): at an interior knot
+    /// `(sign(m_{i-1}) + sign(m_i)) * min(|m_{i-1}|, |m_i|, |p_i| / 2)` with
+    /// `p_i = (h_i m_{i-1} + h_{i-1} m_i) / (h_{i-1} + h_i)`; at the two ends the end
+    /// secant slope.  Guarantees monotonicity and no overshooting by construction.
     Steffen,
 
-    /// Modified Akima interpolation with monotonicity preservation
-    /// Combines Akima's robustness to outliers with monotonicity preservation
+    /// Akima-like weighted slope average followed by a monotonicity clamp.
+    ///
+    /// This is **not** `scipy.interpolate.Akima1DInterpolator(method='makima')` (use
+    /// [`crate::advanced::akima::AkimaMethod::Makima`] for that) and not Akima's original
+    /// method either.  With the secant slopes `s1, s2, s3, s4` around knot `i`
+    /// (`s2` left, `s3` right of it, `s1`/`s4` the next ones outwards, linearly extended
+    /// at the ends), the derivative is
+    /// `(w1 * s3 + w2 * s2) / (w1 + w2)` with `w1 = |s3 - s2|` and `w2 = |s1 - s4|`
+    /// (the arithmetic mean `(s2 + s3) / 2` when both weights are exactly zero).  It is then
+    /// set to `0` where `s2` and `s3` do not share a strict sign, and limited to
+    /// `3 * min(|s2|, |s3|)` in magnitude otherwise.  The end derivatives are the harmonic
+    /// mean of the first (last) two slopes (zero if their signs differ), limited to
+    /// `3 * |s|` of the end slope.  For two points it is linear; for three points the
+    /// end derivatives are the end slopes and the middle one is the mean of both slopes
+    /// (zero if their signs differ).
     ModifiedAkima,
 }
 
@@ -49,14 +70,21 @@ pub enum MonotonicMethod {
 /// All these methods guarantee that the resulting interpolation function will
 /// preserve monotonicity in the data, meaning that if the data is increasing/decreasing
 /// over an interval, the interpolant will be as well.
+///
+/// The knot derivatives are computed and kept in the scaled form of
+/// `numerical_stability_modules::extended_exponent`: construction succeeds for all finite
+/// data with strictly increasing `x` (also when a slope `dy / dx` is not representable),
+/// values are returned whenever they are representable and are
+/// [`InterpolateError::Overflow`] otherwise (possible only outside the data range), and
+/// scaling the abscissae and ordinates by powers of two scales the values exactly.
 #[derive(Debug, Clone)]
 pub struct MonotonicInterpolator<F: Float> {
     /// X coordinates (must be sorted)
     x: Array1<F>,
     /// Y coordinates
     y: Array1<F>,
-    /// Derivatives at points
-    derivatives: Array1<F>,
+    /// Scaled end slopes `h_i d_i`, `h_i d_{i+1}` of every interval
+    pieces: HermitePieces<F>,
     /// Interpolation method used
     method: MonotonicMethod,
     /// Extrapolation mode
@@ -114,33 +142,32 @@ impl<F: Float + FromPrimitive + Debug + crate::traits::InterpolationFloat>
             ));
         }
 
-        // Check that x is sorted
+        // Check that x is strictly increasing (also rejects NaN)
         for i in 1..x.len() {
-            if x[i] <= x[i - 1] {
+            if x[i].partial_cmp(&x[i - 1]) != Some(std::cmp::Ordering::Greater) {
                 return Err(InterpolateError::invalid_input(
                     "x values must be sorted in ascending order".to_string(),
                 ));
             }
         }
 
-        // Clone input arrays
-        let x_arr = x.to_owned();
-        let y_arr = y.to_owned();
-
-        // Compute derivatives based on the selected method
-        let derivatives = match method {
-            MonotonicMethod::Pchip => Self::find_pchip_derivatives(&x_arr, &y_arr)?,
-            MonotonicMethod::Hyman => Self::find_hyman_derivatives(&x_arr, &y_arr)?,
-            MonotonicMethod::Steffen => Self::find_steffen_derivatives(&x_arr, &y_arr)?,
-            MonotonicMethod::ModifiedAkima => {
-                Self::find_modified_akima_derivatives(&x_arr, &y_arr)?
-            }
-        };
+        // Knot derivatives of the selected method in extended-exponent form (a single
+        // implementation of every rule, see the rule types below), then the scaled pieces
+        let pieces = with_slices(x, y, |xs, ys| {
+            let slopes: KnotSlopes<F> = match method {
+                // the routine that backs `PchipInterpolator`
+                MonotonicMethod::Pchip => pchip_slopes(xs, ys)?,
+                MonotonicMethod::Hyman => hyman_slopes(xs, ys)?,
+                MonotonicMethod::Steffen => knot_slopes(xs, ys, &SteffenRule)?,
+                MonotonicMethod::ModifiedAkima => knot_slopes(xs, ys, &ModifiedAkimaRule)?,
+            };
+            Ok::<_, InterpolateError>(HermitePieces::new(xs, ys, &slopes))
+        })?;
 
         Ok(MonotonicInterpolator {
-            x: x_arr,
-            y: y_arr,
-            derivatives,
+            x: x.to_owned(),
+            y: y.to_owned(),
+            pieces,
             method,
             extrapolate,
         })
@@ -159,65 +186,42 @@ impl<F: Float + FromPrimitive + Debug + crate::traits::InterpolationFloat>
     /// # Errors
     ///
     /// Returns an error if `xnew` is outside the interpolation range and
-    /// extrapolation is disabled.
+    /// extrapolation is disabled, and [`InterpolateError::InvalidInput`] if `xnew` is NaN.
     pub fn evaluate(&self, xnew: F) -> InterpolateResult<F> {
-        // Check if we're extrapolating
-        let is_extrapolating = xnew < self.x[0] || xnew > self.x[self.x.len() - 1];
+        // Check if we're extrapolating (a NaN fails both comparisons and is rejected)
+        let inside = xnew >= self.x[0] && xnew <= self.x[self.x.len() - 1];
+        let is_extrapolating = !inside;
+        if is_extrapolating {
+            reject_nan(xnew, "query point")?;
+        }
         if is_extrapolating && !self.extrapolate {
             return Err(InterpolateError::OutOfBounds(
                 "xnew is outside the interpolation range".to_string(),
             ));
         }
 
-        // Find index of segment containing xnew
-        let mut idx = 0;
-        for i in 0..self.x.len() - 1 {
-            if xnew >= self.x[i] && xnew <= self.x[i + 1] {
-                idx = i;
-                break;
-            }
+        // Segment containing xnew (binary search); the end segments serve extrapolation
+        let idx = find_segment(&self.x, xnew);
+
+        // Knots reproduce the data exactly
+        if xnew == self.x[idx] {
+            return Ok(self.y[idx]);
+        }
+        if xnew == self.x[idx + 1] {
+            return Ok(self.y[idx + 1]);
         }
 
-        // Handle extrapolation case
-        if is_extrapolating {
-            if xnew < self.x[0] {
-                // Extrapolate below the data range using the first segment
-                idx = 0;
-            } else {
-                // Extrapolate above the data range using the last segment
-                idx = self.x.len() - 2;
-            }
-        }
-
-        // Special case: xnew is exactly at a knot point
-        for i in 0..self.x.len() {
-            if xnew == self.x[i] {
-                return Ok(self.y[i]);
-            }
-        }
-
-        // Get coordinates and derivatives for the segment
-        let x1 = self.x[idx];
-        let x2 = self.x[idx + 1];
-        let y1 = self.y[idx];
-        let y2 = self.y[idx + 1];
-        let d1 = self.derivatives[idx];
-        let d2 = self.derivatives[idx + 1];
-
-        // Normalized position within the interval [x1, x2]
-        let h = x2 - x1;
-        let t = (xnew - x1) / h;
-
-        // Compute Hermite basis functions
-        let h00 = Self::h00(t);
-        let h10 = Self::h10(t);
-        let h01 = Self::h01(t);
-        let h11 = Self::h11(t);
-
-        // Evaluate cubic Hermite polynomial
-        let result = h00 * y1 + h10 * h * d1 + h01 * y2 + h11 * h * d2;
-
-        Ok(result)
+        let segment = Segment {
+            index: idx,
+            xl: self.x[idx],
+            xr: self.x[idx + 1],
+            yl: self.y[idx],
+            yr: self.y[idx + 1],
+        };
+        in_range(
+            self.pieces.value(Form::Basis, &segment, Point::At(xnew)),
+            "monotonic interpolation value",
+        )
     }
 
     /// Evaluate the interpolation at multiple points
@@ -241,442 +245,171 @@ impl<F: Float + FromPrimitive + Debug + crate::traits::InterpolationFloat>
         }
         Ok(result)
     }
+}
 
-    /// Hermite basis function h₀₀(t)
-    fn h00(t: F) -> F {
-        let two = F::from_f64(2.0).unwrap_or_else(|| F::from(2).unwrap_or(F::zero()));
-        let three = F::from_f64(3.0).unwrap_or_else(|| F::from(3).unwrap_or(F::zero()));
-        (two * t * t * t) - (three * t * t) + F::one()
-    }
-
-    /// Hermite basis function h₁₀(t)
-    fn h10(t: F) -> F {
-        let two = F::from_f64(2.0).unwrap_or_else(|| F::from(2).unwrap_or(F::zero()));
-        (t * t * t) - (two * t * t) + t
-    }
-
-    /// Hermite basis function h₀₁(t)
-    fn h01(t: F) -> F {
-        let two = F::from_f64(2.0).unwrap_or_else(|| F::from(2).unwrap_or(F::zero()));
-        let three = F::from_f64(3.0).unwrap_or_else(|| F::from(3).unwrap_or(F::zero()));
-        -(two * t * t * t) + (three * t * t)
-    }
-
-    /// Hermite basis function h₁₁(t)
-    fn h11(t: F) -> F {
-        (t * t * t) - (t * t)
-    }
-
-    /// Compute PCHIP derivatives - same as the regular PCHIP implementation
-    fn find_pchip_derivatives(x: &Array1<F>, y: &Array1<F>) -> InterpolateResult<Array1<F>> {
-        let n = x.len();
-        let mut derivatives = Array1::zeros(n);
-
-        // Handle special case: only two points, use linear interpolation
-        if n == 2 {
-            let slope = (y[1] - y[0]) / (x[1] - x[0]);
-            derivatives[0] = slope;
-            derivatives[1] = slope;
-            return Ok(derivatives);
+/// Knot derivatives of the Hyman-filtered natural cubic spline, see
+/// [`MonotonicMethod::Hyman`] (Hyman, J. M. (1983), "Accurate monotonicity preserving cubic
+/// interpolation").  A failure of the spline construction is reported, not replaced by
+/// another method's derivatives.
+fn hyman_slopes<F: Float + FromPrimitive + Debug + crate::traits::InterpolationFloat>(
+    x: &[F],
+    y: &[F],
+) -> InterpolateResult<KnotSlopes<F>> {
+    let n = x.len();
+    // the knot derivatives of the natural spline and the secant slopes, whatever their size
+    let mut derivatives = natural_spline_slopes(x, y)?.to_vec();
+    let secants: Vec<Xf<F>> = (0..n - 1)
+        .map(|i| difference(y[i], y[i + 1]) / difference(x[i], x[i + 1]))
+        .collect();
+    let three = Xf::<F>::int(3);
+    for i in 0..n {
+        if i > 0 && i < n - 1 {
+            let (left, right) = (secants[i - 1], secants[i]);
+            if !strictly_same_sign(left, right) {
+                // not monotonic across the knot
+                derivatives[i] = Xf::zero();
+            } else {
+                let cap = three * left.magnitude().min_of(right.magnitude());
+                if derivatives[i].magnitude() > cap {
+                    derivatives[i] = cap * signum(derivatives[i]);
+                }
+            }
+        } else {
+            let slope = if i == 0 { secants[0] } else { secants[n - 2] };
+            if opposite_sign(slope, derivatives[i]) {
+                derivatives[i] = Xf::zero();
+            } else if derivatives[i].magnitude() > three * slope.magnitude() {
+                derivatives[i] = three * slope;
+            }
         }
+    }
+    Ok(KnotSlopes::from_vec(derivatives))
+}
 
-        // Calculate slopes between segments: m_k = (y_{k+1} - y_k) / (x_{k+1} - x_k)
-        let mut slopes = Array1::zeros(n - 1);
-        for i in 0..n - 1 {
-            slopes[i] = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
-        }
+/// Steffen's derivative rule, see [`MonotonicMethod::Steffen`] (Steffen, M. (1990), "A simple
+/// method for monotonic interpolation in one dimension").
+struct SteffenRule;
 
-        // Calculate spacings: h_k = x_{k+1} - x_k
-        let mut h = Array1::zeros(n - 1);
-        for i in 0..n - 1 {
-            h[i] = x[i + 1] - x[i];
-        }
-
-        // For interior points, use PCHIP formula
-        let two = F::from_f64(2.0).ok_or_else(|| {
-            InterpolateError::ComputationError(
-                "Failed to convert constant 2.0 to float type".to_string(),
-            )
-        })?;
-        let three = F::from_f64(3.0).ok_or_else(|| {
-            InterpolateError::ComputationError(
-                "Failed to convert constant 3.0 to float type".to_string(),
-            )
-        })?;
-
+impl<F: Float> SlopeRule<F> for SteffenRule {
+    fn slopes<S: Scalar<Real = F>>(
+        &self,
+        h: &[S],
+        dy: &[S],
+        _extras: &[S],
+    ) -> InterpolateResult<Vec<S>> {
+        let n = h.len() + 1;
+        let zero = S::int(0);
+        let two = S::int(2);
+        let slopes: Vec<S> = h.iter().zip(dy).map(|(&gap, &diff)| diff / gap).collect();
+        let mut derivatives = vec![zero; n];
+        // the end secants at the two ends (also the two-point case: the chord)
+        derivatives[0] = slopes[0];
+        derivatives[n - 1] = slopes[n - 2];
         for i in 1..n - 1 {
-            // Determine if slopes have different signs or if either is zero
-            let prev_slope = slopes[i - 1];
-            let curr_slope = slopes[i];
-
-            let sign_prev = if prev_slope > F::zero() {
-                F::one()
-            } else if prev_slope < F::zero() {
-                -F::one()
-            } else {
-                F::zero()
-            };
-
-            let sign_curr = if curr_slope > F::zero() {
-                F::one()
-            } else if curr_slope < F::zero() {
-                -F::one()
-            } else {
-                F::zero()
-            };
-
-            // If signs are different or either slope is zero, set derivative to zero
-            if sign_prev * sign_curr <= F::zero() {
-                derivatives[i] = F::zero();
-            } else {
-                // Use weighted harmonic mean
-                let w1 = two * h[i] + h[i - 1];
-                let w2 = h[i] + two * h[i - 1];
-
-                // Compute harmonic mean
-                if prev_slope.abs() < F::epsilon() || curr_slope.abs() < F::epsilon() {
-                    derivatives[i] = F::zero();
-                } else {
-                    let whmean_inv = (w1 / prev_slope + w2 / curr_slope) / (w1 + w2);
-                    derivatives[i] = F::one() / whmean_inv;
-                }
+            let (p1, p2) = (slopes[i - 1], slopes[i]);
+            let (h1, h2) = (h[i - 1], h[i]);
+            if strictly_same_sign(p1, p2) {
+                // weighted average of the secant slopes, bounded to prevent overshooting
+                let a = (h2 * p1 + h1 * p2) / (h1 + h2);
+                let min_slope = p1.magnitude().min_of(p2.magnitude());
+                derivatives[i] = a.magnitude().min_of(min_slope * two) * signum(a);
             }
         }
-
-        // Special case: endpoints
-        // For the first point
-        let h0 = h[0];
-        let h1 = if n > 2 { h[1] } else { h[0] };
-        let m0 = slopes[0];
-        let m1 = if n > 2 { slopes[1] } else { slopes[0] };
-
-        // One-sided three-point estimate for the derivative
-        let mut d = ((two * h0 + h1) * m0 - h0 * m1) / (h0 + h1);
-
-        // Try to preserve shape
-        let sign_d = if d >= F::zero() { F::one() } else { -F::one() };
-        let sign_m0 = if m0 >= F::zero() { F::one() } else { -F::one() };
-        let sign_m1 = if m1 >= F::zero() { F::one() } else { -F::one() };
-
-        // If the signs are different or abs(d) > 3*abs(m0), adjust d
-        if sign_d != sign_m0 {
-            d = F::zero();
-        } else if (sign_m0 != sign_m1) && (d.abs() > three * m0.abs()) {
-            d = three * m0;
-        }
-        derivatives[0] = d;
-
-        // For the last point
-        let h0 = h[n - 2];
-        let h1 = if n > 2 { h[n - 3] } else { h[n - 2] };
-        let m0 = slopes[n - 2];
-        let m1 = if n > 2 { slopes[n - 3] } else { slopes[n - 2] };
-
-        // One-sided three-point estimate for the derivative
-        let mut d = ((two * h0 + h1) * m0 - h0 * m1) / (h0 + h1);
-
-        // Try to preserve shape
-        let sign_d = if d >= F::zero() { F::one() } else { -F::one() };
-        let sign_m0 = if m0 >= F::zero() { F::one() } else { -F::one() };
-        let sign_m1 = if m1 >= F::zero() { F::one() } else { -F::one() };
-
-        // If the signs are different or abs(d) > 3*abs(m0), adjust d
-        if sign_d != sign_m0 {
-            d = F::zero();
-        } else if (sign_m0 != sign_m1) && (d.abs() > three * m0.abs()) {
-            d = three * m0;
-        }
-        derivatives[n - 1] = d;
-
         Ok(derivatives)
     }
+}
 
-    /// Compute Hyman-filtered cubic spline derivatives
-    ///
-    /// This method starts with a standard cubic spline and then applies Hyman filtering
-    /// to ensure monotonicity is preserved.
-    ///
-    /// Reference: Hyman, J. M. (1983). "Accurate monotonicity preserving cubic interpolation".
-    fn find_hyman_derivatives(x: &Array1<F>, y: &Array1<F>) -> InterpolateResult<Array1<F>> {
-        let n = x.len();
-        let mut derivatives = Array1::zeros(n);
+/// The derivative rule of [`MonotonicMethod::ModifiedAkima`].
+struct ModifiedAkimaRule;
 
-        // Start with a natural cubic spline (zero second derivatives at endpoints)
-        if let Ok(spline) = CubicSpline::new(&x.view(), &y.view()) {
-            // Get the derivatives from the cubic spline
-            for i in 0..n {
-                derivatives[i] = spline.derivative(x[i]).unwrap_or(F::zero());
-            }
+impl ModifiedAkimaRule {
+    /// End derivative: the harmonic mean `2 s1 s2 / (s1 + s2)` of the end slope `s1` and its
+    /// neighbour `s2` (arranged so that no product of two slopes is formed), limited to
+    /// `3 |s1|`; zero when the two slopes do not share a strict sign.
+    fn end<S: Scalar>(s1: S, s2: S) -> S {
+        if !strictly_same_sign(s1, s2) {
+            return S::int(0);
+        }
+        let d = S::int(2) * (s1 / (s1 + s2)) * s2;
+        let max_slope = S::int(3) * s1.magnitude();
+        if d.magnitude() > max_slope {
+            max_slope * signum(d)
         } else {
-            // If the cubic spline fails, fall back to PCHIP
-            return Self::find_pchip_derivatives(x, y);
+            d
         }
-
-        // Calculate segment slopes
-        let mut slopes = Array1::zeros(n - 1);
-        for i in 0..n - 1 {
-            slopes[i] = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
-        }
-
-        // Apply Hyman filtering to ensure monotonicity
-        let three = F::from_f64(3.0).ok_or_else(|| {
-            InterpolateError::ComputationError(
-                "Failed to convert constant 3.0 to float type".to_string(),
-            )
-        })?;
-
-        for i in 0..n {
-            // For interior points, check adjacent slopes
-            if i > 0 && i < n - 1 {
-                let left_slope = slopes[i - 1];
-                let right_slope = slopes[i];
-
-                // Determine monotonicity
-                if left_slope * right_slope <= F::zero() {
-                    // Not monotonic, set derivative to zero
-                    derivatives[i] = F::zero();
-                } else {
-                    // Monotonic, check for overshoot
-                    let max_slope = three * F::min(left_slope.abs(), right_slope.abs());
-                    if derivatives[i].abs() > max_slope {
-                        // Reduce derivative to ensure monotonicity
-                        derivatives[i] = max_slope * derivatives[i].signum();
-                    }
-                }
-            } else if i == 0 {
-                // First point: ensure derivative matches sign of first slope
-                let slope = slopes[0];
-                if slope * derivatives[0] < F::zero() {
-                    // Different signs, set to zero
-                    derivatives[0] = F::zero();
-                } else if derivatives[0].abs() > three * slope.abs() {
-                    // Reduce derivative to at most 3 times the slope
-                    derivatives[0] = three * slope;
-                }
-            } else {
-                // Last point: ensure derivative matches sign of last slope
-                let slope = slopes[n - 2];
-                if slope * derivatives[n - 1] < F::zero() {
-                    // Different signs, set to zero
-                    derivatives[n - 1] = F::zero();
-                } else if derivatives[n - 1].abs() > three * slope.abs() {
-                    // Reduce derivative to at most 3 times the slope
-                    derivatives[n - 1] = three * slope;
-                }
-            }
-        }
-
-        Ok(derivatives)
     }
+}
 
-    /// Compute Steffen's monotonic derivatives
-    ///
-    /// Steffen's method guarantees monotonicity and no overshooting by construction.
-    /// It's more restrictive than other methods but ensures a well-behaved interpolant.
-    ///
-    /// Reference: Steffen, M. (1990). "A simple method for monotonic interpolation in one dimension".
-    fn find_steffen_derivatives(x: &Array1<F>, y: &Array1<F>) -> InterpolateResult<Array1<F>> {
-        let n = x.len();
-        let mut derivatives = Array1::zeros(n);
-
-        // Handle special case: only two points, use linear interpolation
-        if n == 2 {
-            let slope = (y[1] - y[0]) / (x[1] - x[0]);
-            derivatives[0] = slope;
-            derivatives[1] = slope;
-            return Ok(derivatives);
-        }
-
-        // Calculate segment slopes
-        let mut slopes = Array1::zeros(n - 1);
-        for i in 0..n - 1 {
-            slopes[i] = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
-        }
-
-        // Calculate derivatives for interior points using Steffen's method
-        for i in 1..n - 1 {
-            let p1 = slopes[i - 1]; // Left slope
-            let p2 = slopes[i]; // Right slope
-
-            // Calculate auxiliary values for monotonicity conditions
-            let h1 = x[i] - x[i - 1];
-            let h2 = x[i + 1] - x[i];
-
-            // Weighted average of secant slopes
-            let a = (h2 * p1 + h1 * p2) / (h1 + h2);
-
-            // Bound derivatives to prevent overshooting
-            let min_slope = F::min(p1.abs(), p2.abs());
-            let min_slope_signed = if p1 * p2 > F::zero() {
-                min_slope * p1.signum()
-            } else {
-                F::zero()
-            };
-
-            // Set derivative to maintain monotonicity
-            derivatives[i] = min_slope_signed;
-
-            // Only if the slopes have the same sign, use a weighted average approach
-            if p1 * p2 > F::zero() {
-                // Bound the derivative to ensure monotonicity
-                let two = F::from_f64(2.0).ok_or_else(|| {
-                    InterpolateError::ComputationError(
-                        "Failed to convert constant 2.0 to float type".to_string(),
-                    )
-                })?;
-                derivatives[i] = F::min(a.abs(), min_slope * two) * a.signum();
-            }
-        }
-
-        // Steffen's method for endpoints - use one-sided formulas
-        // For the first point
-        let p1 = slopes[0];
-        derivatives[0] = if p1.abs() <= F::epsilon() {
-            F::zero()
-        } else {
-            p1
-        };
-
-        // For the last point
-        let p2 = slopes[n - 2];
-        derivatives[n - 1] = if p2.abs() <= F::epsilon() {
-            F::zero()
-        } else {
-            p2
-        };
-
-        Ok(derivatives)
-    }
-
-    /// Compute modified Akima derivatives with monotonicity preservation
-    ///
-    /// This method combines Akima's approach for robustness to outliers with
-    /// modifications to ensure monotonicity is preserved.
-    ///
-    /// Reference: Akima, H. (1970). "A new method of interpolation and smooth curve fitting based on local procedures".
-    fn find_modified_akima_derivatives(
-        x: &Array1<F>,
-        y: &Array1<F>,
-    ) -> InterpolateResult<Array1<F>> {
-        let n = x.len();
-        let mut derivatives = Array1::zeros(n);
+impl<F: Float> SlopeRule<F> for ModifiedAkimaRule {
+    fn slopes<S: Scalar<Real = F>>(
+        &self,
+        h: &[S],
+        dy: &[S],
+        _extras: &[S],
+    ) -> InterpolateResult<Vec<S>> {
+        let n = h.len() + 1;
+        let zero = S::int(0);
+        let two = S::int(2);
+        let three = S::int(3);
+        let slopes: Vec<S> = h.iter().zip(dy).map(|(&gap, &diff)| diff / gap).collect();
+        let mut derivatives = vec![zero; n];
 
         // Handle special cases with few points
         if n == 2 {
-            // Linear case
-            let slope = (y[1] - y[0]) / (x[1] - x[0]);
-            derivatives[0] = slope;
-            derivatives[1] = slope;
+            derivatives[0] = slopes[0];
+            derivatives[1] = slopes[0];
             return Ok(derivatives);
-        } else if n == 3 {
-            // Simple case with three points
-            let slope1 = (y[1] - y[0]) / (x[1] - x[0]);
-            let slope2 = (y[2] - y[1]) / (x[2] - x[1]);
-
-            // Set derivatives using weighted arithmetic mean at the middle point
-            derivatives[0] = slope1;
-            derivatives[1] = (slope1 + slope2) / F::from_f64(2.0).expect("Test/example failed");
-            derivatives[2] = slope2;
-
-            // Apply monotonicity filter
-            if slope1 * slope2 <= F::zero() {
-                derivatives[1] = F::zero();
+        }
+        if n == 3 {
+            derivatives[0] = slopes[0];
+            derivatives[2] = slopes[1];
+            if strictly_same_sign(slopes[0], slopes[1]) {
+                derivatives[1] = (slopes[0] + slopes[1]) / two;
             }
-
             return Ok(derivatives);
         }
 
-        // Calculate segment slopes
-        let mut slopes = Array1::zeros(n - 1);
-        for i in 0..n - 1 {
-            slopes[i] = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
-        }
-
-        // Calculate Akima weights
-        // We'll use a small epsilon to avoid division by zero
-        let epsilon = F::from_f64(1e-10).expect("Test/example failed");
-
-        // For interior points
         for i in 1..n - 1 {
             let s1 = if i > 1 {
                 slopes[i - 2]
             } else {
-                F::from_f64(2.0).expect("Failed to convert 2.0 to target float type") * slopes[0]
-                    - slopes[1]
+                two * slopes[0] - slopes[1]
             };
             let s2 = slopes[i - 1];
             let s3 = slopes[i];
             let s4 = if i < n - 2 {
                 slopes[i + 1]
             } else {
-                F::from_f64(2.0).expect("Failed to convert 2.0 to target float type")
-                    * slopes[n - 2]
-                    - slopes[n - 3]
+                two * slopes[n - 2] - slopes[n - 3]
             };
 
-            // Calculate weights using Akima's formula
-            let w1 = (s3 - s2).abs();
-            let w2 = (s1 - s4).abs();
-
-            // Apply modified Akima formula with monotonicity preservation
-            if w1.abs() < epsilon && w2.abs() < epsilon {
-                // Special case: equal slopes or very close to it
-                // Use arithmetic mean
-                derivatives[i] = (s2 + s3) / F::from_f64(2.0).expect("Test/example failed");
+            // Akima-like weights
+            let w1 = (s3 - s2).magnitude();
+            let w2 = (s1 - s4).magnitude();
+            let weighted = if (w1 + w2).vanishes() {
+                // Both weights are exactly zero (equal slopes): the arithmetic mean.  No
+                // absolute threshold: any non-zero pair gives a well-defined convex
+                // combination at every scale.
+                (s2 + s3) / two
             } else {
-                // Regular case: use weighted mean
-                derivatives[i] = (w1 * s3 + w2 * s2) / (w1 + w2);
-            }
+                // (w1 s3 + w2 s2) / (w1 + w2), written so that no product of two slopes is
+                // formed
+                s2 + (w1 / (w1 + w2)) * (s3 - s2)
+            };
 
-            // Check for monotonicity and apply filter if needed
-            if s2 * s3 <= F::zero() {
-                // Non-monotonic segment - set derivative to zero
-                derivatives[i] = F::zero();
-            } else {
-                // Monotonic segment - bound derivative to prevent overshooting
-                let three = F::from_f64(3.0).expect("Test/example failed");
-                let max_slope = three * F::min(s2.abs(), s3.abs());
-                if derivatives[i].abs() > max_slope {
-                    derivatives[i] = max_slope * derivatives[i].signum();
-                }
+            // Monotonicity filter
+            if strictly_same_sign(s2, s3) {
+                let max_slope = three * s2.magnitude().min_of(s3.magnitude());
+                derivatives[i] = if weighted.magnitude() > max_slope {
+                    max_slope * signum(weighted)
+                } else {
+                    weighted
+                };
             }
         }
 
-        // Endpoints - use modified Akima formulation
-        // For the first point
-        let s1 = slopes[0];
-        let s2 = if n > 2 { slopes[1] } else { s1 };
-        if s1 * s2 <= F::zero() {
-            derivatives[0] = F::zero(); // Non-monotonic
-        } else {
-            derivatives[0] =
-                (F::from_f64(2.0).expect("Failed to convert 2.0 to target float type") * s1 * s2)
-                    / (s1 + s2);
-            // Apply bounds
-            let three = F::from_f64(3.0).expect("Test/example failed");
-            let max_slope = three * s1.abs();
-            if derivatives[0].abs() > max_slope {
-                derivatives[0] = max_slope * derivatives[0].signum();
-            }
-        }
-
-        // For the last point
-        let s1 = slopes[n - 2];
-        let s2 = if n > 2 { slopes[n - 3] } else { s1 };
-        if s1 * s2 <= F::zero() {
-            derivatives[n - 1] = F::zero(); // Non-monotonic
-        } else {
-            derivatives[n - 1] =
-                (F::from_f64(2.0).expect("Failed to convert 2.0 to target float type") * s1 * s2)
-                    / (s1 + s2);
-            // Apply bounds
-            let three = F::from_f64(3.0).expect("Test/example failed");
-            let max_slope = three * s1.abs();
-            if derivatives[n - 1].abs() > max_slope {
-                derivatives[n - 1] = max_slope * derivatives[n - 1].signum();
-            }
-        }
-
+        derivatives[0] = Self::end(slopes[0], slopes[1]);
+        derivatives[n - 1] = Self::end(slopes[n - 2], slopes[n - 3]);
         Ok(derivatives)
     }
 }
@@ -1152,5 +885,90 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    /// No method may depend on the absolute size of the data: scaling y by a power of two
+    /// (here 2^-600, where products of two slopes underflow to zero, and 2^600) and x by
+    /// 2^-40 / 2^40 scales the result exactly.  The previous absolute thresholds
+    /// (`F::epsilon()` in Steffen's end derivatives, `1e-10` in the ModifiedAkima weights)
+    /// and the `slope * slope` sign tests broke this.
+    #[test]
+    fn test_power_of_two_scale_invariance() {
+        let x = array![0.0, 0.5, 1.5, 2.0, 3.25, 4.0, 5.5];
+        let y = array![0.0, 1.0, 1.0001, 3.0, 3.5, 3.5, 9.0];
+        let grid = [0.1, 0.5, 0.9, 1.7, 2.6, 3.6, 4.4, 5.1, 5.5];
+        for method in [
+            MonotonicMethod::Pchip,
+            MonotonicMethod::Steffen,
+            MonotonicMethod::ModifiedAkima,
+        ] {
+            let base = MonotonicInterpolator::new(&x.view(), &y.view(), method, false)
+                .expect("base interpolator");
+            for (sx, sy) in [
+                (1.0, 2.0_f64.powi(-600)),
+                (1.0, 2.0_f64.powi(600)),
+                (2.0_f64.powi(-40), 1.0),
+                (2.0_f64.powi(40), 2.0_f64.powi(-600)),
+            ] {
+                let xs: Array1<f64> = x.iter().map(|v| v * sx).collect();
+                let ys: Array1<f64> = y.iter().map(|v| v * sy).collect();
+                let scaled = MonotonicInterpolator::new(&xs.view(), &ys.view(), method, false)
+                    .expect("scaled interpolator");
+                for g in grid {
+                    let want = base.evaluate(g).expect("base value") * sy;
+                    let got = scaled.evaluate(g * sx).expect("scaled value");
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "{method:?} x={g} sx={sx:e} sy={sy:e}: {got:e} vs {want:e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The derivative rules give the same knot derivatives, bit for bit, on plain numbers
+    /// and in extended-exponent arithmetic.
+    #[test]
+    fn rules_are_the_same_in_plain_and_extended_arithmetic() {
+        use crate::numerical_stability_modules::extended_exponent::assert_paths_agree;
+        assert_paths_agree(&SteffenRule, 2, false);
+        assert_paths_agree(&ModifiedAkimaRule, 2, false);
+    }
+
+    /// Two points whose slope (1e-400) is below the range: every method gives the chord.
+    #[test]
+    fn two_points_with_a_slope_below_the_range_give_the_chord() {
+        let x = array![0.0, 1e200];
+        let y = array![0.0, 1e-200];
+        for method in [
+            MonotonicMethod::Pchip,
+            MonotonicMethod::Hyman,
+            MonotonicMethod::Steffen,
+            MonotonicMethod::ModifiedAkima,
+        ] {
+            let interp = MonotonicInterpolator::new(&x.view(), &y.view(), method, true)
+                .expect("construction");
+            let v = interp.evaluate(2.5e199).expect("value");
+            assert!(
+                (v - 2.5e-201).abs() <= 1e-15 * 2.5e-201,
+                "{method:?}: {v:e}"
+            );
+        }
+    }
+
+    /// Steffen's end derivatives are the end slopes, however small the data are
+    #[test]
+    fn test_steffen_end_derivative_is_not_thresholded() {
+        let x = array![0.0, 1.0, 2.0, 3.0];
+        let y = array![0.0, 1e-18, 3e-18, 4e-18];
+        let interp =
+            MonotonicInterpolator::new(&x.view(), &y.view(), MonotonicMethod::Steffen, false)
+                .expect("steffen");
+        // slope of the first segment is 1e-18 (not forced to zero by an absolute epsilon),
+        // so the interpolant is not flat at the left end
+        let v = interp.evaluate(0.01).expect("value");
+        assert!(v > 0.0 && v < 1e-18, "value {v:e}");
+        assert!(v > 5e-21, "end derivative was thresholded away: {v:e}");
     }
 }

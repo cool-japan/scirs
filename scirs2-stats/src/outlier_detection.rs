@@ -110,57 +110,14 @@ fn t_ppf(p: f64, df: f64) -> f64 {
     z + g1 + g2 - g3
 }
 
-/// Approximate the standard normal quantile function (probit).
+/// Standard normal quantile `Phi^{-1}(p)` (`scirs2_core::numeric::erf::norm_ppf`).
 fn normal_ppf(p: f64) -> f64 {
-    // Rational approximation (Abramowitz and Stegun 26.2.23)
-    if p <= 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if p >= 1.0 {
-        return f64::INFINITY;
-    }
-    if (p - 0.5).abs() < f64::EPSILON {
-        return 0.0;
-    }
-
-    let (sign, pp) = if p < 0.5 { (-1.0, p) } else { (1.0, 1.0 - p) };
-
-    let t = (-2.0 * pp.ln()).sqrt();
-
-    // Coefficients
-    let c0 = 2.515_517;
-    let c1 = 0.802_853;
-    let c2 = 0.010_328;
-    let d1 = 1.432_788;
-    let d2 = 0.189_269;
-    let d3 = 0.001_308;
-
-    let numerator = c0 + t * (c1 + t * c2);
-    let denominator = 1.0 + t * (d1 + t * (d2 + t * d3));
-
-    sign * (t - numerator / denominator)
+    scirs2_core::numeric::erf::norm_ppf(p)
 }
 
-/// Approximate CDF of standard normal distribution.
+/// CDF of the standard normal distribution (`scirs2_core::numeric::erf`).
 fn normal_cdf(x: f64) -> f64 {
-    if x < -8.0 {
-        return 0.0;
-    }
-    if x > 8.0 {
-        return 1.0;
-    }
-    let t = 1.0 / (1.0 + 0.231_641_9 * x.abs());
-    let d = 0.398_942_28 * (-0.5 * x * x).exp();
-    let poly = t
-        * (0.319_381_530
-            + t * (-0.356_563_782
-                + t * (1.781_477_937 + t * (-1.821_255_978 + t * 1.330_274_429))));
-
-    if x >= 0.0 {
-        1.0 - d * poly
-    } else {
-        d * poly
-    }
+    scirs2_core::numeric::erf::norm_cdf(x)
 }
 
 /// Survival function (1 - CDF) of the t-distribution.
@@ -170,7 +127,7 @@ fn t_sf(t_val: f64, df: f64) -> f64 {
     // For better accuracy with small df, use the incomplete beta function
     // approach, but this approximation suffices for outlier tests.
     if df > 100.0 {
-        return 1.0 - normal_cdf(t_val);
+        return scirs2_core::numeric::erf::norm_sf(t_val);
     }
 
     // Incomplete beta function approximation for small df
@@ -675,6 +632,7 @@ where
     }
 
     let alpha = alpha.unwrap_or(0.05);
+    crate::level_validation::check_open_unit("alpha", alpha)?;
 
     // Work with indices into the original data
     let mut remaining_indices: Vec<usize> = (0..n).collect();
@@ -1311,10 +1269,11 @@ mod tests {
 
     #[test]
     fn test_normal_ppf_symmetry() {
+        // mpmath 1.3.0: Phi^{-1} at the doubles nearest 0.025 and 0.975
         let z_low = normal_ppf(0.025);
         let z_high = normal_ppf(0.975);
-        assert!((z_low + z_high).abs() < 0.01);
-        assert!((z_high - 1.96).abs() < 0.05);
+        assert!((z_low + 1.959_963_984_540_054_3).abs() < 4e-16);
+        assert!((z_high - 1.959_963_984_540_053_8).abs() < 4e-16);
     }
 
     #[test]

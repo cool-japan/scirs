@@ -6,7 +6,6 @@
 //! **not** require any external ML library.
 
 use crate::error::{Result, TextError};
-use std::f64;
 
 // ─── FineTuneTask ─────────────────────────────────────────────────────────────
 

@@ -13,7 +13,6 @@
 //! - Mesh refinement indicators (mark elements for refinement)
 
 use scirs2_core::ndarray::{Array1, Array2};
-use std::f64;
 
 use crate::pde::{PDEError, PDEResult};
 

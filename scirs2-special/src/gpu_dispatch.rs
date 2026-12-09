@@ -307,9 +307,9 @@ mod tests {
         // erf(0) = 0
         assert!(results[0].abs() < 1e-15);
         // erf(1) ≈ 0.8427007929497148
-        // The crate implementation uses A&S 7.1.26 with max error 1.5e-7.
+        // (the crate erf is accurate to < 1 ulp)
         assert!(
-            (results[1] - 0.842_700_792_949_715).abs() < 2e-7,
+            (results[1] - 0.842_700_792_949_714_9).abs() < 1e-15,
             "erf(1.0) got {:.10}, expected ~0.842700793",
             results[1]
         );
@@ -321,7 +321,7 @@ mod tests {
         );
         // erf(2) ≈ 0.9953222650189527
         assert!(
-            (results[3] - 0.995_322_265_019).abs() < 2e-7,
+            (results[3] - 0.995_322_265_018_952_7).abs() < 1e-15,
             "erf(2.0) got {:.10}, expected ~0.995322265",
             results[3]
         );
@@ -366,15 +366,15 @@ mod tests {
         // erfc(0) = 1
         assert!((results[0] - 1.0).abs() < 1e-14);
         // erfc(1) ≈ 0.15729920705028516
-        // The crate erfc uses A&S 7.1.26 with max error ~1.5e-7
+        // (the crate erfc is accurate to ~1 ulp relative)
         assert!(
-            (results[1] - 0.157_299_207_05).abs() < 2e-7,
+            (results[1] - 0.157_299_207_050_285_13).abs() < 1e-16,
             "erfc(1.0) got {:.12}, expected ~0.15729920705",
             results[1]
         );
         // erfc(-1) = 2 - erfc(1) ≈ 1.84270079295
         assert!(
-            (results[2] - 1.842_700_792_95).abs() < 2e-7,
+            (results[2] - 1.842_700_792_949_714_9).abs() < 1e-15,
             "erfc(-1.0) got {:.12}, expected ~1.842700793",
             results[2]
         );
@@ -389,9 +389,8 @@ mod tests {
         // erfinv(0) = 0
         assert!(results[0].abs() < 1e-14);
         // erfinv(0.5) ≈ 0.47693627620448
-        // Tolerance is relaxed because erfinv uses a rough approximation.
         assert!(
-            (results[1] - 0.476_936_276_2).abs() < 0.01,
+            (results[1] - 0.476_936_276_204_469_9).abs() < 1e-15,
             "erfinv(0.5) got {:.12}, expected ~0.4769362762",
             results[1]
         );

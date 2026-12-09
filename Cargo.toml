@@ -73,7 +73,7 @@ android_min_api = 21
 supported_architectures = ["aarch64", "armv7"]
 
 [workspace.package]
-version = "0.6.5"  # scirs2 0.6.5
+version = "0.6.6"  # scirs2 0.6.6
 edition = "2021"
 authors = ["COOLJAPAN OU (Team KitaSan)"]
 description = "A Rust port of SciPy with AI/ML extensions - Scientific Computing and AI Library"
@@ -92,60 +92,60 @@ ndarray-rand = "0.16.0"
 # Numerical libraries (no_std compatible)
 num-traits = { version = "0.2.19", default-features = false, features = ["libm"] }  # libm for no_std math
 num-complex = { version = "0.4.6", default-features = false, features = ["libm"] }  # no_std support
-num-integer = { version = "0.1.46", default-features = false }  # no_std support
+num-integer = { version = "0.1.47", default-features = false }  # no_std support
 
 # Parallelization and performance
 rayon = "1.12.0"
-wide = "1.5.0"  # SIMD acceleration library
+wide = "1.7.1"  # SIMD acceleration library
 num_cpus = "1.17.0"
 
 # Platform-specific system APIs
-windows-sys = { version = "0.61", default-features = false }  # Windows system APIs
+windows-sys = { version = "0.101", default-features = false }  # Windows system APIs
 
 # Random number generation
-rand = "0.10.1"
+rand = "0.10.4"
 rand_distr = "0.6.0"
 rand_chacha = "0.10.0"
 
 # Development and testing
-thiserror = "2.0.18"
+thiserror = "2.0.21"
 approx = "0.5.1"
 criterion = "0.8.2"
 once_cell = "1.21.4"
 tempfile = "3.27.0"
-tokio-test = "0.4.5"
-trybuild = "1.0.117"
-cc = "1.2.65"  # Build-time C/C++/Objective-C compiler (used only when mpsgraph feature is active, via optional build-dep in scirs2-core)
+tokio-test = "0.4.6"
+trybuild = "1.0.126"
+cc = "1.13.0"  # Build-time C/C++/Objective-C compiler (used only when mpsgraph feature is active, via optional build-dep in scirs2-core)
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 # OxiCode - Modern successor to bin-code with SIMD optimization
-oxicode = { version = "0.2.5", features = ["serde", "simd"] }
+oxicode = { version = "0.2.6", features = ["serde", "simd"] }
 chrono = "0.4.45"
 
 # Python bindings (optional)
 # NOTE: default-features = false to avoid auto-initialize which breaks manylinux builds
 # extension-module should be enabled only in actual Python extension module crates
-pyo3 = { version = "0.29.0", default-features = false, features = ["macros"] }
-pyo3-build-config = { version = "0.29", features = ["resolve-config"] }
-numpy = { version = "0.29.0" }  # Keep for non-SciRS2 compatibility
-scirs2-numpy = { version = "0.6.5", path = "./scirs2-numpy" }  # SciRS2 fork with ndarray 0.17
+pyo3 = { version = "0.30.1", default-features = false, features = ["macros"] }
+pyo3-build-config = { version = "0.30", features = ["resolve-config"] }
+numpy = { version = "0.30.0" }  # Keep for non-SciRS2 compatibility
+scirs2-numpy = { version = "0.6.6", path = "./scirs2-numpy" }  # SciRS2 fork with ndarray 0.17
 
 # Linear algebra and math (heavy dependencies - minimize features)
 nalgebra = { version = "0.35.0", default-features = false }
 
 # OxiFFT - Pure Rust high-performance FFT (FFTW-compatible algorithms)
-oxifft = { version = "0.4.1" }
+oxifft = { version = "0.4.2" }
 
 # OxiBLAS - Pure Rust BLAS/LAPACK implementation (replaces OpenBLAS)
 # Using crates.io 0.2 series for stable releases
-oxiblas-ndarray = { version = "0.2.1" }
-oxiblas-blas = { version = "0.2.1" }
-oxiblas-lapack = { version = "0.2.1" }
+oxiblas-ndarray = { version = "0.2.4" }
+oxiblas-blas = { version = "0.2.4" }
+oxiblas-lapack = { version = "0.2.4" }
 
 # OxiZ - Pure Rust SMT solver (powers scirs2-symbolic SMT-pruned regression in v0.4.5+)
-oxiz = { version = "0.3.1" }
+oxiz = { version = "0.3.4" }
 
 # OxiEML - Pure Rust EML expression/machine-learning library (used by scirs2-symbolic dev)
 oxieml = { version = "0.1.3" }
@@ -168,46 +168,46 @@ csv = "1.4.0"
 image = "0.25.10"
 
 # IO and file handling
-blake3 = { version = "1.8.5", features = ["pure"] }  # pure: no C/ASM kernels (COOLJAPAN Pure Rust Policy)
-regex = "1.12.4"
-libc = "0.2.186"
-cached = "2.0.2"
+blake3 = { version = "1.8.9", features = ["pure"] }  # pure: no C/ASM kernels (COOLJAPAN Pure Rust Policy)
+regex = "1.13.2"
+libc = "0.2.191"
+cached = "4.2.0"
 byteorder = "1.5"
 rmp-serde = "1.3"
 sha2 = "0.11"
 crc32fast = "1.5"
-oxiarc-archive = "0.4.0"  # Pure Rust archive support (COOLJAPAN Policy)
-oxiarc-lz4 = "0.4.0"  # Pure Rust LZ4 compression (COOLJAPAN Policy)
-oxiarc-bzip2 = "0.4.0"  # Pure Rust BZIP2 compression (COOLJAPAN Policy)
-oxiarc-zstd = "0.4.0"  # Pure Rust Zstandard compression (COOLJAPAN Policy)
-oxiarc-deflate = "0.4.0"  # Pure Rust DEFLATE/GZIP compression (COOLJAPAN Policy)
-url = "2.5.8"
+oxiarc-archive = "0.4.2"  # Pure Rust archive support (COOLJAPAN Policy)
+oxiarc-lz4 = "0.4.2"  # Pure Rust LZ4 compression (COOLJAPAN Policy)
+oxiarc-bzip2 = "0.4.2"  # Pure Rust BZIP2 compression (COOLJAPAN Policy)
+oxiarc-zstd = "0.4.2"  # Pure Rust Zstandard compression (COOLJAPAN Policy)
+oxiarc-deflate = "0.4.2"  # Pure Rust DEFLATE/GZIP compression (COOLJAPAN Policy)
+url = "2.5.9"
 cron = "0.17"
 
 # ML specific
-uuid = { version = "1.23.4", features = ["v4"] }
-rustc-hash = "2.1.2"
-matrixmultiply = "0.3.10"
-special = "0.13.1"
+uuid = { version = "1.29.3", features = ["v4"] }
+rustc-hash = "2.1.4"
+matrixmultiply = "0.3.11"
+special = "0.14.2"
 unicode-normalization = "0.1"
 unicode-segmentation = "1.13"
 lazy_static = "1.5"
-statrs = "0.18.0"
+statrs = "0.19.1"
 petgraph = "0.8.3"
 
 # Additional dependencies for modules
 half = { version = "2.7.1", features = ["num-traits", "serde", "alloc"] }
-crossbeam = { version = "0.8.4" }
-crossbeam-utils = { version = "0.8.21" }
-crossbeam-deque = { version = "0.8.6" }
-crossbeam-channel = { version = "0.5.15" }
-memmap2 = { version = "0.9.11" }
+crossbeam = { version = "0.8.5" }
+crossbeam-utils = { version = "0.8.23" }
+crossbeam-deque = { version = "0.8.8" }
+crossbeam-channel = { version = "0.5.17" }
+memmap2 = { version = "0.9.12" }
 bytemuck = { version = "1.25", features = ["derive"] }
-oxiarc-snappy = "0.4.0"  # Pure Rust Snappy compression (COOLJAPAN Policy)
-oxiarc-brotli = "0.4.0"  # Pure Rust Brotli compression (COOLJAPAN Policy)
+oxiarc-snappy = "0.4.2"  # Pure Rust Snappy compression (COOLJAPAN Policy)
+oxiarc-brotli = "0.4.2"  # Pure Rust Brotli compression (COOLJAPAN Policy)
 plotly = { version = "0.14.1" }
 plotters = { version = "0.3.7", default-features = false, features = ["bitmap_backend", "bitmap_encoder", "svg_backend", "all_series", "all_elements", "full_palette", "colormaps", "ab_glyph"] }
-printpdf = { version = "0.11.1", default-features = false }
+printpdf = { version = "0.13.1", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls-no-provider", "charset", "http2", "system-proxy"] }
 # PURE RUST BLOCKER (reqwest): reqwest's default "default-tls" feature (= "rustls") activates
 # "__rustls-aws-lc-rs" (rustls/aws-lc-rs, C + assembly + cmake crypto via aws-lc-sys).
@@ -227,12 +227,12 @@ libm = "0.2"
 # Fixed-point arithmetic for no_std environments
 fixed = { version = "1.31.0", default-features = false }
 netcdf3 = "0.6.1"
-ordered-float = "5.3.0"
+ordered-float = "5.5.1"
 kamadak-exif = "0.6"
 # Pure-Rust HDF5 (COOLJAPAN Pure Rust Policy — replaces the C-linked `hdf5` crate).
-oxih5 = "0.2.2"
-oxih5-core = "0.2.2"
-ureq = { version = "3.3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+oxih5 = "0.2.3"
+oxih5-core = "0.2.3"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 # PURE RUST BLOCKER (ureq): ureq's default "rustls" feature activates "_ring" (= rustls/ring, C/ASM crypto).
 # Changed to "rustls-no-provider" + "gzip" to remove ring from the default closure, plus
 # "rustls-webpki-roots" (compiled-in Mozilla root certificates via the pure-Rust `webpki-roots`
@@ -250,68 +250,68 @@ ureq = { version = "3.3", default-features = false, features = ["rustls-no-provi
 # dependencies of scirs2-datasets ("download"), scirs2-io ("reqwest") and scirs2-core ("reqwest"):
 # each crate installs OxiTLS as the process-default provider on first eager HTTP-client
 # construction unless the application already installed a provider of its own.
-rustls = { version = "0.23.42", default-features = false, features = ["std", "tls12"] }
-rustls-rustcrypto = { package = "oxitls-rustcrypto-provider", version = "0.2.1", default-features = false, features = ["std", "tls12"] }
-parking_lot = "0.12.5"
+rustls = { version = "0.23.48", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = { package = "oxitls-rustcrypto-provider", version = "0.3.0", default-features = false, features = ["std", "tls12"] }
+parking_lot = "0.13.0"
 serde_yaml = "0.9"
-toml = "1.1"
+toml = "1.2"
 ciborium = "0.2.2"
 
 # Arbitrary precision libraries
-num-bigint = "0.4.6"
+num-bigint = "0.5.1"
 num-rational = "0.4.2"
 # oxinum-* Pure Rust arbitrary precision (GMP/MPFR-free); replaces rug entirely.
-oxinum-core     = "0.1.3"
-oxinum-int      = "0.1.3"
-oxinum-float    = "0.1.3"
-oxinum-rational = "0.1.3"
-oxinum-complex  = "0.1.3"
+oxinum-core     = "0.1.4"
+oxinum-int      = "0.1.4"
+oxinum-float    = "0.1.4"
+oxinum-rational = "0.1.4"
+oxinum-complex  = "0.1.4"
 
 # There were compatibility issues with chrono
-arrow = "59.0.0"
-arrow-array = "59.0.0"
-arrow-buffer = "59.0.0"
-arrow-cast = "59.0.0"
-arrow-data = "59.0.0"
-arrow-schema = "59.0.0"
-arrow-select = "59.0.0"
-arrow-arith = "59.0.0"
-parquet = { version = "59.0.0", default-features = false, features = ["arrow", "simdutf8"] }
+arrow = "60.2.0"
+arrow-array = "60.2.0"
+arrow-buffer = "60.2.0"
+arrow-cast = "60.2.0"
+arrow-data = "60.2.0"
+arrow-schema = "60.2.0"
+arrow-select = "60.2.0"
+arrow-arith = "60.2.0"
+parquet = { version = "60.2.0", default-features = false, features = ["arrow", "simdutf8"] }
 
 # Async dependencies
-tokio = { version = "1.52.3", features = ["full"] }
-futures = "0.3.32"
-futures-util = "0.3.32"
-async-trait = "0.1.89"
+tokio = { version = "1.54.1", features = ["full"] }
+futures = "0.3.34"
+futures-util = "0.3.34"
+async-trait = "0.1.92"
 
 # Logging
 log = "0.4"
 
 # System information
-sysinfo = "0.39.5"
+sysinfo = "0.40.5"
 
 # GPU backends
 libloading = "0.9"  # Runtime dlopen wrapper for scirs2-core's OpenCL ICD loader and CUDA driver probe (detection only; compute lives in oxicuda-*)
 metal = "0.33.0"
-objc2 = { version = "0.6.4"}
+objc2 = { version = "0.6.5"}
 objc2-foundation = "0.3.2"
 objc2-metal = "0.3.2"  # Metal bindings for objc2
 objc2-metal-performance-shaders = "0.3.2"
 objc2-metal-performance-shaders-graph = "0.3.2"  # MPSGraph for high-performance graph operations
-wgpu = { version = "29.0" }
-pollster = { version = "0.4" }
+wgpu = { version = "31.0" }
+pollster = { version = "1.0" }
 cudarc = { version = "0.19", features = ["cuda-12000"] }
 
 
 # Proc-macro development helpers
 proc-macro2 = { version = "1" }
 quote = { version = "1" }
-syn = { version = "2", features = ["full"] }
+syn = { version = "3", features = ["full"] }
 
 # Development and testing additions
 quickcheck = { version = "1.1" }
 quickcheck_macros = { version = "1.2" }
-proptest = { version = "1.11.0" }
+proptest = { version = "1.12.0" }
 
 # Data structures
 indexmap = { version = "2.14" }
@@ -319,14 +319,14 @@ ahash = { version = "0.8" }
 
 # Database drivers
 # Pure-Rust SQLite-compatible backend (Limbo engine, alpha; ROLLBACK/savepoints incomplete)
-oxisql-core = "0.4.0"
-oxisql-sqlite-compat = "0.4.0"
+oxisql-core = "0.4.1"
+oxisql-sqlite-compat = "0.4.1"
 # sqlx removed - not used (postgres/mysql implementations are stubs)
 # mongodb removed - stub only, not actually used
 # redis removed - stub only, not actually used
 
 # Real-time streaming
-tokio-tungstenite = { version = "0.29" }
+tokio-tungstenite = { version = "0.30" }
 rumqttc = { package = "rumqttc-v4-next", version = "0.29", default-features = false, features = ["use-rustls-no-provider"] }
 eventsource-client = { version = "0.17" }
 tonic = { version = "0.14" }
@@ -334,7 +334,7 @@ tonic = { version = "0.14" }
 
 # CLI and utilities
 clap = { version = "4.6" }
-walkdir = "2"
+walkdir = "3"
 
 # WASM support
 wasm-bindgen = { version = "0.2" }
@@ -358,9 +358,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json",
 tracing-appender = { version = "0.2" }
 
 # OpenTelemetry
-opentelemetry = { version = "0.32.0" }
-opentelemetry_sdk = { version = "0.32.1", features = ["rt-tokio", "metrics", "trace"] }
-opentelemetry-otlp = { version = "0.32.0", default-features = false, features = ["grpc-tonic", "metrics", "trace"] }
+opentelemetry = { version = "0.33.1" }
+opentelemetry_sdk = { version = "0.33.1", features = ["rt-tokio", "metrics", "trace"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["grpc-tonic", "metrics", "trace"] }
 # default-features = false drops opentelemetry-otlp's own default set (http-proto,
 # reqwest-blocking-client, logs, internal-logs) -- scirs2-core's only OTLP exporter path
 # (scirs2-core/src/profiling/opentelemetry_integration.rs) uses `.with_tonic()` (grpc-tonic),
@@ -373,61 +373,61 @@ opentelemetry-otlp = { version = "0.32.0", default-features = false, features = 
 perf-event = { version = "0.4.9" }
 
 # GUI libraries
-egui = { version = "0.35" }
-eframe = { version = "0.35" }
+egui = { version = "0.38" }
+eframe = { version = "0.38" }
 
 # Async Python support (successor to pyo3-asyncio)
-pyo3-async-runtimes = { version = "0.29.0", default-features = false, features = ["tokio-runtime"] }
+pyo3-async-runtimes = { version = "0.30.0", default-features = false, features = ["tokio-runtime"] }
 
 # Python integration (optional)
 
 # Base scirs2 crates
-scirs2-core = { version = "0.6.5", path = "./scirs2-core", default-features = false }
-scirs2 = { version = "0.6.5", path = "./scirs2", default-features = false }
-scirs2-linalg = { version = "0.6.5", path = "./scirs2-linalg", default-features = false }
-scirs2-integrate = { version = "0.6.5", path = "./scirs2-integrate", default-features = false }
-scirs2-interpolate = { version = "0.6.5", path = "./scirs2-interpolate", default-features = false }
-scirs2-optimize = { version = "0.6.5", path = "./scirs2-optimize", default-features = false }
-scirs2-fft = { version = "0.6.5", path = "./scirs2-fft", default-features = false }
-scirs2-stats = { version = "0.6.5", path = "./scirs2-stats", default-features = false }
-scirs2-special = { version = "0.6.5", path = "./scirs2-special", default-features = false }
-scirs2-signal = { version = "0.6.5", path = "./scirs2-signal", default-features = false }
-scirs2-sparse = { version = "0.6.5", path = "./scirs2-sparse" }
-scirs2-spatial = { version = "0.6.5", path = "./scirs2-spatial" }
+scirs2-core = { version = "0.6.6", path = "./scirs2-core", default-features = false }
+scirs2 = { version = "0.6.6", path = "./scirs2", default-features = false }
+scirs2-linalg = { version = "0.6.6", path = "./scirs2-linalg", default-features = false }
+scirs2-integrate = { version = "0.6.6", path = "./scirs2-integrate", default-features = false }
+scirs2-interpolate = { version = "0.6.6", path = "./scirs2-interpolate", default-features = false }
+scirs2-optimize = { version = "0.6.6", path = "./scirs2-optimize", default-features = false }
+scirs2-fft = { version = "0.6.6", path = "./scirs2-fft", default-features = false }
+scirs2-stats = { version = "0.6.6", path = "./scirs2-stats", default-features = false }
+scirs2-special = { version = "0.6.6", path = "./scirs2-special", default-features = false }
+scirs2-signal = { version = "0.6.6", path = "./scirs2-signal", default-features = false }
+scirs2-sparse = { version = "0.6.6", path = "./scirs2-sparse" }
+scirs2-spatial = { version = "0.6.6", path = "./scirs2-spatial" }
 
 # Advanced modules
-scirs2-cluster = { version = "0.6.5", path = "./scirs2-cluster" }
-scirs2-ndimage = { version = "0.6.5", path = "./scirs2-ndimage" }
-scirs2-io = { version = "0.6.5", path = "./scirs2-io" }
-scirs2-datasets = { version = "0.6.5", path = "./scirs2-datasets", default-features = false }
+scirs2-cluster = { version = "0.6.6", path = "./scirs2-cluster" }
+scirs2-ndimage = { version = "0.6.6", path = "./scirs2-ndimage" }
+scirs2-io = { version = "0.6.6", path = "./scirs2-io" }
+scirs2-datasets = { version = "0.6.6", path = "./scirs2-datasets", default-features = false }
 
 # AI/ML modules
-scirs2-neural = { version = "0.6.5", path = "./scirs2-neural" }
+scirs2-neural = { version = "0.6.6", path = "./scirs2-neural" }
 # scirs2-optim moved to independent OptiRS project
-scirs2-graph = { version = "0.6.5", path = "./scirs2-graph" }
-scirs2-transform = { version = "0.6.5", path = "./scirs2-transform" }
-scirs2-metrics = { version = "0.6.5", path = "./scirs2-metrics", default-features = false }
-scirs2-text = { version = "0.6.5", path = "./scirs2-text" }
-scirs2-vision = { version = "0.6.5", path = "./scirs2-vision" }
-scirs2-series = { version = "0.6.5", path = "./scirs2-series" }
-scirs2-autograd = { version = "0.6.5", path = "./scirs2-autograd" }
-scirs2-wasm = { version = "0.6.5", path = "./scirs2-wasm" }  # WebAssembly bindings
-scirs2-python = { version = "0.6.5", path = "./scirs2-python" }  # Python bindings
-scirs2-symbolic = { version = "0.6.5", path = "./scirs2-symbolic" }  # Symbolic math
-scirs2-symbolic-macros = { version = "0.6.5", path = "./scirs2-symbolic-macros" }  # Proc-macro DSL
+scirs2-graph = { version = "0.6.6", path = "./scirs2-graph" }
+scirs2-transform = { version = "0.6.6", path = "./scirs2-transform" }
+scirs2-metrics = { version = "0.6.6", path = "./scirs2-metrics", default-features = false }
+scirs2-text = { version = "0.6.6", path = "./scirs2-text" }
+scirs2-vision = { version = "0.6.6", path = "./scirs2-vision" }
+scirs2-series = { version = "0.6.6", path = "./scirs2-series" }
+scirs2-autograd = { version = "0.6.6", path = "./scirs2-autograd" }
+scirs2-wasm = { version = "0.6.6", path = "./scirs2-wasm" }  # WebAssembly bindings
+scirs2-python = { version = "0.6.6", path = "./scirs2-python" }  # Python bindings
+scirs2-symbolic = { version = "0.6.6", path = "./scirs2-symbolic" }  # Symbolic math
+scirs2-symbolic-macros = { version = "0.6.6", path = "./scirs2-symbolic-macros" }  # Proc-macro DSL
 # OxiCUDA pure-Rust CUDA crates — used by scirs2-fft's optional, off-by-default `cuda` feature.
 # oxicuda 0.4.0 is now published on crates.io; pinned via version (no local path pin needed).
 # Only the three crates scirs2-fft names directly are declared here; oxicuda-launch/-ptx/-blas are pulled transitively.
-oxicuda-driver = "0.5.3"
-oxicuda-memory = "0.5.3"
-oxicuda-fft = "0.5.3"
-oxicuda-ptx = "0.5.3"
-oxicuda-launch = "0.5.3"
-oxicuda-blas = "0.5.3"
-oxicuda-solver = "0.5.3"
-oxicuda-sparse = "0.5.3"
-oxicuda-dnn = "0.5.3"
-oxicuda-nvrtc = "0.5.3"
+oxicuda-driver = "0.5.5"
+oxicuda-memory = "0.5.5"
+oxicuda-fft = "0.5.5"
+oxicuda-ptx = "0.5.5"
+oxicuda-launch = "0.5.5"
+oxicuda-blas = "0.5.5"
+oxicuda-solver = "0.5.5"
+oxicuda-sparse = "0.5.5"
+oxicuda-dnn = "0.5.5"
+oxicuda-nvrtc = "0.5.5"
 
 
 [profile.release]

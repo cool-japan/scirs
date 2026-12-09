@@ -3,8 +3,10 @@
 High-performance scientific computing for JavaScript and TypeScript environments, powered by Rust compiled to WebAssembly. Part of the [SciRS2](https://github.com/cool-japan/scirs) ecosystem.
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](../LICENSE)
-[![Version](https://img.shields.io/badge/version-0.6.5-green)]()
+[![Version](https://img.shields.io/badge/version-0.6.6-green)]()
 [![Status](https://img.shields.io/badge/status-stable-brightgreen)]()
+
+**0.6.6:** `js/react-hooks/package.json` license corrected to `Apache-2.0` (it was `MIT`); the library crates it re-exports are checked for `wasm32-unknown-unknown` by `scripts/check-wasm32.sh`. See CHANGELOG.md `[0.6.6]`.
 
 ## Overview
 
@@ -285,7 +287,7 @@ npm run test:node
 cargo test --lib
 ```
 
-Native (non-WASM) test suite: 205 tests passing, both default features and all-features (`cargo nextest run -p scirs2-wasm[--all-features]`) — the count is unchanged between modes since the optional `simd`/`linalg`/`stats`/`fft`/`signal`/`integrate`/`optimize`/`interpolate`/`all-modules` features gate dispatch paths rather than adding new native `#[test]` functions. 0 `todo!()`/`unimplemented!()` markers in `src/`.
+Native (non-WASM) test suite: 206 tests passing, both default features and all-features (`cargo nextest run -p scirs2-wasm[--all-features]`) — the count is unchanged between modes since the optional `simd`/`linalg`/`stats`/`fft`/`signal`/`integrate`/`optimize`/`interpolate`/`all-modules` features gate dispatch paths rather than adding new native `#[test]` functions. 0 `todo!()`/`unimplemented!()` markers in `src/`.
 
 ## Performance
 

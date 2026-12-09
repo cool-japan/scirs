@@ -422,26 +422,11 @@ where
 }
 
 /// Approximate two-sided p-value from a t-statistic using the standard
-/// normal CDF (good approximation when df > 30).
+/// normal distribution (good approximation when df > 30).
+///
+/// `2 * P(Z > |t|)` via [`crate::numeric::erf::norm_sf`]; a NaN `t` maps to 1.
 fn approx_two_sided_p(t: f64) -> f64 {
-    // Abramowitz & Stegun approximation for the standard normal CDF
-    let x = t.abs();
-    let b1 = 0.319_381_530;
-    let b2 = -0.356_563_782;
-    let b3 = 1.781_477_937;
-    let b4 = -1.821_255_978;
-    let b5 = 1.330_274_429;
-    let p_coeff = 0.231_641_9;
-
-    let t_val = 1.0 / (1.0 + p_coeff * x);
-    let t2 = t_val * t_val;
-    let t3 = t2 * t_val;
-    let t4 = t3 * t_val;
-    let t5 = t4 * t_val;
-
-    let pdf = (-x * x / 2.0).exp() / (2.0 * std::f64::consts::PI).sqrt();
-    let cdf = 1.0 - pdf * (b1 * t_val + b2 * t2 + b3 * t3 + b4 * t4 + b5 * t5);
-    let one_tail = 1.0 - cdf;
+    let one_tail = crate::numeric::erf::norm_sf(t.abs());
     (2.0 * one_tail).min(1.0).max(0.0)
 }
 
@@ -855,11 +840,15 @@ mod tests {
     fn test_approx_two_sided_p() {
         // For t=0, p should be ~1.0
         let p0 = approx_two_sided_p(0.0);
-        assert!((p0 - 1.0).abs() < 0.1);
+        assert_eq!(p0, 1.0);
 
-        // For large |t|, p should be very small
+        // mpmath: 2 * P(Z > 5) = erfc(5 / sqrt 2) = 5.7330314375838782335e-7
         let p_large = approx_two_sided_p(5.0);
-        assert!(p_large < 0.001);
+        assert!((p_large / 5.733_031_437_583_878e-7 - 1.0).abs() < 1e-15);
+        assert_eq!(approx_two_sided_p(-5.0), p_large);
+
+        // NaN statistic maps to p = 1 (never "significant")
+        assert_eq!(approx_two_sided_p(f64::NAN), 1.0);
     }
 
     #[test]

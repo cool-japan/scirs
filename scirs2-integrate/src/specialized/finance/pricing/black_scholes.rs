@@ -4,8 +4,11 @@ use crate::error::IntegrateResult;
 use crate::specialized::finance::types::{FinancialOption, OptionType};
 
 /// Calculate the cumulative normal distribution
+///
+/// Delegates to [`scirs2_core::numeric::erf::norm_cdf`], which does not cancel
+/// in the lower tail (unlike `0.5 * (1 + erf(x / sqrt 2))`).
 pub fn normal_cdf(x: f64) -> f64 {
-    0.5 * (1.0 + libm::erf(x / std::f64::consts::SQRT_2))
+    scirs2_core::numeric::erf::norm_cdf(x)
 }
 
 /// Black-Scholes formula for European options

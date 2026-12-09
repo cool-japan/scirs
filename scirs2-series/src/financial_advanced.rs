@@ -661,30 +661,9 @@ impl BlackScholes {
         })
     }
 
-    /// Standard normal cumulative distribution function (approximation)
+    /// Standard normal cumulative distribution function
     fn standard_normal_cdf(x: f64) -> f64 {
-        if x < -7.0 {
-            return 0.0;
-        }
-        if x > 7.0 {
-            return 1.0;
-        }
-
-        // Abramowitz and Stegun approximation
-        let a1 = 0.31938153;
-        let a2 = -0.356563782;
-        let a3 = 1.781477937;
-        let a4 = -1.821255978;
-        let a5 = 1.330274429;
-
-        let k = 1.0 / (1.0 + 0.2316419 * x.abs());
-        let phi = (2.0 * std::f64::consts::PI).sqrt().recip() * (-0.5 * x * x).exp();
-
-        if x >= 0.0 {
-            1.0 - phi * k * (a1 + k * (a2 + k * (a3 + k * (a4 + k * a5))))
-        } else {
-            phi * k * (a1 + k * (a2 + k * (a3 + k * (a4 + k * a5))))
-        }
+        scirs2_core::numeric::erf::norm_cdf(x)
     }
 
     /// Standard normal probability density function

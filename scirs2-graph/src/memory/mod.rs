@@ -377,8 +377,10 @@ pub fn suggest_optimizations(
 pub struct RealTimeMemoryProfiler {
     /// Process ID for monitoring
     pid: u32,
-    /// System information handle
-    system: Arc<Mutex<System>>,
+    /// System information handle; `None` when `sysinfo` could not initialize
+    /// on this platform (no samples are then collected, see
+    /// [`RealTimeMemoryProfiler::is_available`])
+    system: Arc<Mutex<Option<System>>>,
     /// Is monitoring active
     is_monitoring: Arc<Mutex<bool>>,
     /// Memory usage samples
@@ -425,9 +427,16 @@ impl Default for RealTimeMemoryProfiler {
 
 impl RealTimeMemoryProfiler {
     /// Create a new real-time memory profiler
+    ///
+    /// If `sysinfo` cannot initialize on this platform, the profiler is
+    /// still created but [`is_available`](Self::is_available) returns
+    /// `false` and monitoring collects no samples (the resulting metrics
+    /// report a `sample_count` of 0 rather than invented figures).
     pub fn new() -> Self {
-        let mut system = System::new_all();
-        system.refresh_all();
+        let system = System::new_all().ok().map(|mut system| {
+            system.refresh_all();
+            system
+        });
 
         let pid = std::process::id();
 
@@ -438,6 +447,14 @@ impl RealTimeMemoryProfiler {
             samples: Arc::new(Mutex::new(Vec::new())),
             monitor_thread: None,
         }
+    }
+
+    /// Whether real process-memory data can be sampled on this platform
+    pub fn is_available(&self) -> bool {
+        self.system
+            .lock()
+            .map(|system| system.is_some())
+            .unwrap_or(false)
     }
 
     /// Start monitoring memory usage
@@ -463,7 +480,11 @@ impl RealTimeMemoryProfiler {
 
             while *is_monitoring.lock().expect("Operation failed") {
                 {
-                    let mut sys = system.lock().expect("Operation failed");
+                    let mut guard = system.lock().expect("Operation failed");
+                    let Some(sys) = guard.as_mut() else {
+                        // No real data source on this platform: collect no samples.
+                        break;
+                    };
                     sys.refresh_processes(
                         sysinfo::ProcessesToUpdate::Some(&[(pid as usize).into()]),
                         false,

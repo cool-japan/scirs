@@ -232,16 +232,33 @@ where
         // Convert physical constraints to constrained spline constraints
         let spline_constraints = Self::convert_physical_constraints(&constraints, x, y)?;
 
-        // Create underlying constrained spline using builder pattern
+        // Underlying constrained spline.  If the data themselves satisfy every constraint the
+        // spline interpolates them (smoothest feasible interpolant).  If they violate a
+        // constraint (e.g. non-monotone data with a monotonicity constraint, negative values
+        // with a positivity constraint) exact interpolation is infeasible, and the data are
+        // fitted instead by a constrained penalized least-squares spline (small smoothing
+        // parameter, one interior knot per extra data point) that satisfies the constraints
+        // everywhere on the data range.
         // Choose degree based on available data points: min(3, n-1) where n is number of points
         let degree = std::cmp::min(3, x.len() - 1);
-        let constrained_spline = ConstrainedSpline::interpolate(
-            x,
-            y,
-            spline_constraints,
-            degree,
-            crate::bspline::ExtrapolateMode::Extrapolate,
-        )?;
+        let extrapolate = crate::bspline::ExtrapolateMode::Extrapolate;
+        let constrained_spline = if Self::data_satisfy_constraints(&spline_constraints, x, y) {
+            ConstrainedSpline::interpolate(x, y, spline_constraints, degree, extrapolate)?
+        } else {
+            let num_knots = x.len() - degree - 1;
+            let lambda = T::from_f64(1e-6).ok_or_else(|| {
+                InterpolateError::ComputationError("smoothing parameter conversion".to_string())
+            })?;
+            ConstrainedSpline::penalized(
+                x,
+                y,
+                spline_constraints,
+                num_knots,
+                degree,
+                lambda,
+                extrapolate,
+            )?
+        };
 
         let config = PhysicsInformedConfig {
             constraints,
@@ -256,6 +273,35 @@ where
             domain_min,
             domain_max,
             constraint_cache: HashMap::new(),
+        })
+    }
+
+    /// Whether the data points themselves satisfy all (monotonicity / positivity) constraints,
+    /// i.e. whether exact constrained interpolation is possible.
+    fn data_satisfy_constraints(
+        constraints: &[Constraint<T>],
+        x: &ArrayView1<T>,
+        y: &ArrayView1<T>,
+    ) -> bool {
+        constraints.iter().all(|c| {
+            let inside =
+                |i: usize| c.x_min.is_none_or(|a| x[i] >= a) && c.x_max.is_none_or(|b| x[i] <= b);
+            match c.constraint_type {
+                ConstraintType::MonotoneIncreasing => {
+                    (1..x.len()).all(|i| !(inside(i) && inside(i - 1)) || y[i] >= y[i - 1])
+                }
+                ConstraintType::MonotoneDecreasing => {
+                    (1..x.len()).all(|i| !(inside(i) && inside(i - 1)) || y[i] <= y[i - 1])
+                }
+                ConstraintType::Positive => (0..x.len()).all(|i| !inside(i) || y[i] >= T::zero()),
+                ConstraintType::LowerBound => {
+                    (0..x.len()).all(|i| !inside(i) || y[i] >= c.parameter.unwrap_or_else(T::zero))
+                }
+                ConstraintType::UpperBound => {
+                    (0..x.len()).all(|i| !inside(i) || y[i] <= c.parameter.unwrap_or_else(T::one))
+                }
+                ConstraintType::Convex | ConstraintType::Concave => true,
+            }
         })
     }
 
@@ -499,14 +545,23 @@ where
 
         // Calculate current integral (_mass) using trapezoidal rule
         let mut current_mass = T::zero();
+        let mut absolute_mass = T::zero();
         for i in 0..xnew.len() - 1 {
             let dx = xnew[i + 1] - xnew[i];
             let avg_value = (values[i] + values[i + 1]) / T::from(2.0).expect("Operation failed");
             current_mass += avg_value * dx;
+            absolute_mass += avg_value.abs() * dx.abs();
         }
 
+        // "Essentially zero" is relative to the size of the quantity: the integral is
+        // negligible when it is below the rounding level of the sum that produced it
+        // (`n eps` times the integral of |v|) or below `n eps` times the target mass; an
+        // absolute threshold would depend on the unit of the data.
+        let mass_scale = absolute_mass.max(target_mass.abs());
+        let mass_tolerance = T::from(xnew.len()).unwrap_or_else(T::one) * T::epsilon() * mass_scale;
+
         // Apply uniform scaling to conserve _mass with improved robustness
-        if current_mass.abs() < T::from(1e-12).expect("Operation failed") {
+        if current_mass.abs() <= mass_tolerance {
             // If current _mass is essentially zero, create a uniform distribution
             let domain_width = xnew[xnew.len() - 1] - xnew[0];
             let uniform_value = target_mass / domain_width;
@@ -549,8 +604,13 @@ where
             current_energy += avg_energy * dx;
         }
 
-        // Apply scaling to achieve target _energy
-        if current_energy.abs() < T::from(1e-12).expect("Operation failed") {
+        // Apply scaling to achieve target _energy; "essentially zero" is relative to the size of
+        // the target energy (the integral of v^2 cannot be negative, so there is no
+        // cancellation scale): `n eps` times the target, the point at which the scaling
+        // factor would exceed the bound below anyway
+        let energy_tolerance =
+            T::from(xnew.len()).unwrap_or_else(T::one) * T::epsilon() * target_energy.abs();
+        if current_energy.abs() <= energy_tolerance {
             // If current _energy is essentially zero, create a uniform distribution
             let domain_width = xnew[xnew.len() - 1] - xnew[0];
             let uniform_magnitude = (target_energy / domain_width).sqrt();
@@ -1143,5 +1203,48 @@ mod tests {
             total_errors < 1.0,
             "Total conservation errors too large: {total_errors}"
         );
+    }
+
+    /// The "essentially zero" decision of the mass / energy corrections is relative to the size
+    /// of the quantity: data that is uniformly tiny (or huge) is corrected exactly like the same
+    /// data in other units, and only a really vanishing integral selects the uniform fallback.
+    #[test]
+    fn test_conservation_corrections_do_not_depend_on_the_unit() {
+        let x = Array1::linspace(0.0, 1.0, 5);
+        let y = Array1::from_vec(vec![2.0, 3.0, 1.0, 4.0, 2.0]);
+        let interpolator =
+            PhysicsInformedInterpolator::new(&x.view(), &y.view(), vec![]).expect("construction");
+        let xnew = Array1::linspace(0.0, 1.0, 9);
+        let base: Array1<f64> = xnew.mapv(|v| 1.0 + v * (1.0 - v));
+        let mass: f64 = interpolator
+            .calculate_integral(&base, &xnew.view())
+            .expect("integral");
+        let energy: f64 = interpolator
+            .calculate_integral(&base.mapv(|v| v * v), &xnew.view())
+            .expect("integral");
+        for unit in [1.0e-15_f64, 1.0, 1.0e15] {
+            let values = base.mapv(|v| v * unit);
+            let mass_result = interpolator
+                .apply_mass_conservation(&values, &xnew.view(), 1.25 * mass * unit)
+                .expect("mass");
+            for (r, v) in mass_result.iter().zip(values.iter()) {
+                assert!((r - 1.25 * v).abs() <= 1e-14 * v.abs(), "mass, unit {unit}");
+            }
+            let energy_result = interpolator
+                .apply_energy_conservation(&values, &xnew.view(), 1.5625 * energy * unit * unit)
+                .expect("energy");
+            for (r, v) in energy_result.iter().zip(values.iter()) {
+                assert!(
+                    (r - 1.25 * v).abs() <= 1e-14 * v.abs(),
+                    "energy, unit {unit}"
+                );
+            }
+        }
+        // a vanishing integral (all zero) still takes the uniform branch
+        let zero = Array1::<f64>::zeros(xnew.len());
+        let uniform = interpolator
+            .apply_mass_conservation(&zero, &xnew.view(), 2.0)
+            .expect("zero mass");
+        assert!(uniform.iter().all(|&u| (u - 2.0).abs() < 1e-14));
     }
 }

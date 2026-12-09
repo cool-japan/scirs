@@ -320,7 +320,7 @@ impl BayesianLinearRegression {
         // For simplicity, use normal approximation when df is large
         let t_critical = if df > 30.0 {
             // Use normal approximation
-            normal_ppf(1.0 - alpha)?
+            normal_isf(alpha)?
         } else {
             // Use t-distribution (simplified)
             t_ppf(1.0 - alpha, df)?
@@ -618,49 +618,30 @@ fn gamma_log(x: f64) -> f64 {
     0.5 * (2.0 * std::f64::consts::PI).ln() + (x - 0.5) * x.ln() - x + 1.0 / (12.0 * x)
 }
 
-/// Normal distribution percent point function (inverse CDF)
-#[allow(dead_code)]
-fn normal_ppf(p: f64) -> StatsResult<f64> {
-    if p <= 0.0 || p >= 1.0 {
+/// Upper-tail standard normal quantile `Phi^{-1}(1 - q)` for a tail
+/// probability `q` (`scirs2_core::numeric::erf::norm_isf`, which never forms
+/// `1 - q`).  Errors unless `0 < q < 1`.
+fn normal_isf(q: f64) -> StatsResult<f64> {
+    if q.is_nan() || q <= 0.0 || q >= 1.0 {
         return Err(StatsError::InvalidArgument(
             "p must be between 0 and 1".to_string(),
         ));
     }
-
-    // Using Box-Muller inspired approximation
-    // In practice, you'd use a more accurate inverse error function
-    let q = p - 0.5;
-    let result = if q.abs() < 0.5 {
-        let r = q * q;
-        let num =
-            (((-25.44106049637) * r + 41.39119773534) * r + (-18.61500062529)) * r + 2.50662823884;
-        let den = (((-7.784894002430) * r + 14.38718147627) * r + (-3.47396220392)) * r + 1.0;
-        q * num / den
-    } else {
-        let r = if q < 0.0 { p } else { 1.0 - p };
-        let num = (2.01033439929 * r.ln() + 4.8232411251) * r.ln() + 6.6;
-        let result = (num.exp() - 1.0).sqrt();
-        if q < 0.0 {
-            -result
-        } else {
-            result
-        }
-    };
-
-    Ok(result)
+    Ok(scirs2_core::numeric::erf::norm_isf(q))
 }
 
 /// Student's t distribution percent point function (simplified)
 #[allow(dead_code)]
 fn t_ppf(p: f64, df: f64) -> StatsResult<f64> {
-    if p <= 0.0 || p >= 1.0 {
+    if !(p > 0.0 && p < 1.0) {
         return Err(StatsError::InvalidArgument(
             "p must be between 0 and 1".to_string(),
         ));
     }
 
     // Simplified approximation - in practice use proper t-distribution
-    let z = normal_ppf(p)?;
+    // (Cornish-Fisher expansion around the exact normal quantile).
+    let z = scirs2_core::numeric::erf::norm_ppf(p);
 
     if df > 4.0 {
         let correction = z * z * z / (4.0 * df) + z * z * z * z * z / (96.0 * df * df);

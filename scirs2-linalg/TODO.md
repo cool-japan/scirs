@@ -1,6 +1,10 @@
 # scirs2-linalg Development TODO
 
-## Status: v0.6.5 (released 2026-07-31; last reviewed 2026-07-31)
+## Status: v0.6.6 (released 2026-12-09)
+
+**0.6.6:** `svd` is backward stable (Householder bidiagonalisation followed by implicit-shift Golub-Kahan QR, `svd_kernel.rs`); routines given `workers = Some(n)` with n > 1 on matrices above 100 rows no longer hang or run out of memory; library code no longer writes the process environment (20 `std::env::set_var` / `remove_var` calls removed); `cp_als` no longer starts from rank-1 factors; the p-values of `box_m_test`, `mauchly_sphericity_test` and `mardia_normality_test` are the exact chi-square / normal tails. See CHANGELOG.md `[0.6.6]`.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 2149 passed / 0 skipped with default features; 2380 passed / 0 skipped with `--all-features`.
 
 Added a real, convergence-checked general (non-symmetric) eigenvalue/Schur decomposition engine:
 `eigen/general.rs` implements Householder→upper-Hessenberg reduction followed by implicit

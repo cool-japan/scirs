@@ -233,20 +233,10 @@ fn f32_gamma_pos(v: f32) -> f32 {
 
 /// Batch-evaluate erf(x) with mixed-precision dispatch.
 ///
-/// Uses a rational approximation as the fast f32 path.
+/// Uses the single-precision fdlibm kernel `libm::erff` (error < 1 f32 ulp)
+/// as the fast f32 path.
 pub fn auto_dispatch_erf(x: &[f64], config: &MixedPrecisionConfig) -> Vec<f64> {
-    let f32_erf = |v: f32| -> f32 {
-        // Abramowitz & Stegun 7.1.26: max error < 1.5e-7
-        let t = 1.0_f32 / (1.0_f32 + 0.3275911_f32 * v.abs());
-        let poly = t
-            * (0.254829592_f32
-                + t * (-0.284496736_f32
-                    + t * (1.421413741_f32 + t * (-1.453152027_f32 + t * 1.061405429_f32))));
-        let sign = if v >= 0.0_f32 { 1.0_f32 } else { -1.0_f32 };
-        sign * (1.0_f32 - poly * (-v * v).exp())
-    };
-
-    batch_eval_mixed(x, f32_erf, |v| crate::erf::erf(v), config)
+    batch_eval_mixed(x, libm::erff, |v| crate::erf::erf(v), config)
 }
 
 /// Batch-evaluate Bessel J₀(x) with mixed-precision dispatch.
@@ -312,21 +302,9 @@ pub fn batch_eval_gamma_f16(xs: &[f32]) -> Vec<f32> {
 /// Batch-evaluate erf on `f32` inputs using f16-simulated intermediate precision.
 ///
 /// Each input is quantised to f16-equivalent precision before applying the
-/// Abramowitz & Stegun rational approximation.
+/// single-precision fdlibm kernel `libm::erff`.
 pub fn batch_eval_erf_f16(xs: &[f32]) -> Vec<f32> {
-    xs.iter()
-        .map(|&x| {
-            let x16 = simulate_f16(x);
-            let t = 1.0_f32 / (1.0_f32 + 0.327_591_1_f32 * x16.abs());
-            let poly = t
-                * (0.254_829_592_f32
-                    + t * (-0.284_496_736_f32
-                        + t * (1.421_413_741_f32
-                            + t * (-1.453_152_027_f32 + t * 1.061_405_429_f32))));
-            let sign = if x16 >= 0.0_f32 { 1.0_f32 } else { -1.0_f32 };
-            sign * (1.0_f32 - poly * (-x16 * x16).exp())
-        })
-        .collect()
+    xs.iter().map(|&x| libm::erff(simulate_f16(x))).collect()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

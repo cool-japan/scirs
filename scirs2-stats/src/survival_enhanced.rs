@@ -67,6 +67,7 @@ where
 
         let confidence_level = confidence_level
             .unwrap_or_else(|| F::from(0.95).expect("Failed to convert constant to float"));
+        crate::level_validation::check_open_unit("confidence_level", confidence_level)?;
 
         // Sort data by duration
         let mut data: Vec<(F, bool, usize)> = durations
@@ -134,6 +135,7 @@ where
             &survival_function,
             &at_risk,
             &events,
+            confidence_level,
         )?;
 
         // Compute median and mean survival times
@@ -158,13 +160,16 @@ where
         survival: &Array1<F>,
         at_risk: &Array1<usize>,
         events: &Array1<usize>,
+        confidence_level: F,
     ) -> StatsResult<(Array1<F>, Array1<F>)> {
         let n = times.len();
         let mut lower = Array1::zeros(n);
         let mut upper = Array1::zeros(n);
 
-        // Z-score for 95% confidence (approximately 1.96)
-        let z = F::from(1.96).expect("Failed to convert constant to float");
+        // Two-sided z-score for the requested confidence level (this used to
+        // be a fixed 1.96, whatever level the caller asked for).
+        let half = F::from(0.5).expect("Failed to convert constant to float");
+        let z = scirs2_core::numeric::erf::norm_isf_generic((F::one() - confidence_level) * half);
 
         let mut cumulative_variance = F::zero();
 

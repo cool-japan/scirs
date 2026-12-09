@@ -1,26 +1,35 @@
-//! Complete SciPy parity implementation for 0.1.0 stable release
+//! SciPy-compatible objects: `PPoly`, `BSpline`, `CubicSpline`
 //!
-//! This module provides the final missing pieces to achieve complete SciPy compatibility,
-//! specifically focusing on exact API matching and missing method implementations.
+//! This module provides the objects of `scipy.interpolate` whose names this crate re-uses,
+//! with SciPy's semantics, verified against SciPy 1.17.0 by `tests/scipy_parity_*_reference.rs`:
 //!
-//! ## Completed Features
+//! - [`PPoly`]: piecewise polynomials with SciPy's `c[k, m]` coefficient layout (highest power
+//!   first), evaluation with derivatives, `derivative`, `antiderivative` (continuous, zero at
+//!   the first breakpoint), `integrate`, `solve` / `roots`, `from_spline`, and the three
+//!   extrapolation modes `True` / `False` / `'periodic'`.
+//! - [`SciPyBSpline`]: a thin wrapper over [`crate::bspline::BSpline`] (derivative,
+//!   antiderivative, integral and extrapolation are those of the wrapped spline).
+//! - [`SciPyCubicSpline`]: `CubicSpline` with `bc_type` and `extrapolate` (the end cubics are
+//!   continued outside the data range, NaN for `False`, wrapping for `'periodic'`), `integrate`
+//!   over any range, `solve` with exact polynomial roots.
+//! - [`SciPyCompatInterface`]: the registry of the signatures of these classes.
 //!
-//! - **Complete spline derivatives interface**: Exact SciPy CubicSpline.derivative() compatibility
-//! - **Enhanced integral methods**: SciPy-compatible integrate() and antiderivative() methods
-//! - **Missing extrapolation modes**: All SciPy extrapolation options (clip, reflect, mirror, etc.)
-//! - **PPoly interface**: Piecewise polynomial representation matching SciPy.interpolate.PPoly
-//! - **Enhanced BSpline interface**: Complete SciPy.interpolate.BSpline compatibility
-//! - **Exact parameter mapping**: All SciPy parameters mapped to SciRS2 equivalents
+//! Where the Rust signature differs from Python's on purpose (an `Option<bool>` instead of
+//! `{bool, 'periodic', None}` with an `ExtrapolateMode` variant of every constructor, a `Result`
+//! where SciPy raises, one-dimensional data only) the doc comment of the item says so.
 
 use crate::bspline::{BSpline, ExtrapolateMode};
 use crate::error::{InterpolateError, InterpolateResult};
-use crate::extrapolation::ExtrapolationMethod;
 use crate::spline::{CubicSpline, SplineBoundaryCondition};
 use crate::traits::InterpolationFloat;
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::marker::PhantomData;
+
+mod ppoly;
+pub use ppoly::PPoly;
+use ppoly::{find_interval, integrate_pieces, solve_pieces, wrap_periodic, PieceRoots};
 
 /// Complete SciPy compatibility wrapper for interpolation methods
 pub struct SciPyCompatInterface<T: InterpolationFloat> {
@@ -105,73 +114,68 @@ pub enum ConversionType {
     EnumMapping(HashMap<String, String>),
 }
 
-/// Enhanced PPoly implementation for SciPy compatibility
+/// `scipy.interpolate.BSpline` for a one-dimensional coefficient array
 ///
-/// This provides a complete implementation of SciPy's PPoly (Piecewise Polynomial)
-/// class for exact compatibility.
-#[derive(Debug, Clone)]
-pub struct PPoly<T: InterpolationFloat> {
-    /// Polynomial coefficients for each piece
-    /// Shape: (k, m) where k is degree+1, m is number of pieces
-    coefficients: Array2<T>,
-    /// Breakpoints defining the pieces  
-    /// Length: m+1
-    breakpoints: Array1<T>,
-    /// Extrapolation mode
-    extrapolate: ExtrapolationMethod,
-    /// Polynomial degree
-    degree: usize,
-}
-
-/// Enhanced BSpline interface for complete SciPy compatibility
-///
-/// This wraps the existing BSpline implementation to provide exact SciPy.interpolate.BSpline
-/// compatibility including all method signatures and behaviors.
+/// A thin wrapper over [`crate::bspline::BSpline`]: SciPy's `extrapolate` argument is the
+/// [`ExtrapolateMode`] of the wrapped spline (`True` = `Extrapolate`, `False` = `Nan`,
+/// `'periodic'` = `Periodic`), the derivative, antiderivative and integral are the ones of
+/// the wrapped spline (SciPy's `BSpline.derivative`, `antiderivative`, `integrate`).
 #[derive(Clone)]
 pub struct SciPyBSpline<
     T: InterpolationFloat + std::ops::MulAssign + std::ops::DivAssign + std::ops::RemAssign,
 > {
-    /// Internal BSpline implementation
+    /// Internal BSpline implementation (carries the extrapolation mode)
     inner: BSpline<T>,
-    /// SciPy-compatible extrapolation mode
-    extrapolate: bool,
-    /// Axis parameter (for multidimensional data)
+    /// Axis parameter (for multidimensional data; only 0 / -1 exist for 1-D coefficients)
     axis: i32,
 }
 
-/// Complete CubicSpline compatibility wrapper
+/// `scipy.interpolate.CubicSpline` for a one-dimensional `y`
 ///
-/// Ensures exact compatibility with SciPy.interpolate.CubicSpline including
-/// all method signatures, parameters, and behaviors.
+/// Ensures SciPy's semantics for `bc_type` and `extrapolate`: the spline continues the first /
+/// last cubic piece outside the data range (`extrapolate=True`), gives NaN (`False`) or wraps
+/// the argument (`'periodic'`, the default for `bc_type='periodic'`).
 #[derive(Clone)]
 pub struct SciPyCubicSpline<T: InterpolationFloat> {
     /// Internal cubic spline implementation
     inner: CubicSpline<T>,
     /// Boundary condition type
     bc_type: SciPyBoundaryCondition,
-    /// Extrapolation mode
-    extrapolate: Option<bool>,
+    /// Extrapolation mode (SciPy's `extrapolate`, resolved: `None` is `Periodic` for periodic
+    /// boundary conditions and `Extrapolate` otherwise)
+    extrapolate: ExtrapolateMode,
     /// Axis parameter
     axis: i32,
 }
 
-/// SciPy boundary condition types
+/// SciPy boundary condition types (the `bc_type` argument of `CubicSpline`)
 #[derive(Debug, Clone)]
 pub enum SciPyBoundaryCondition {
     /// Natural spline (second derivative = 0)
     Natural,
     /// Not-a-knot condition
     NotAKnot,
-    /// Clamped spline with specified derivatives
+    /// Clamped spline with specified first derivatives `((1, left), (1, right))`
+    /// (SciPy's string `'clamped'` is `Clamped(0.0, 0.0)`)
     Clamped(f64, f64),
+    /// Specified second derivatives `((2, left), (2, right))`
+    SecondDerivative(f64, f64),
     /// Periodic boundary conditions
     Periodic,
-    /// Custom boundary conditions
+    /// A SciPy string alias: `"natural"`, `"not-a-knot"`, `"periodic"` or `"clamped"` (case
+    /// and surrounding blanks ignored).  Anything else is rejected, as SciPy raises
+    /// `ValueError` for an unknown `bc_type`.
     Custom(String),
 }
 
 /// Enhanced interpolation interface with complete SciPy compatibility
 pub struct SciPyInterpolate;
+
+impl<T: InterpolationFloat> Default for SciPyCompatInterface<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl<T: InterpolationFloat> SciPyCompatInterface<T> {
     /// Create a new SciPy compatibility interface
@@ -179,7 +183,7 @@ impl<T: InterpolationFloat> SciPyCompatInterface<T> {
         let mut interface = Self {
             method_registry: HashMap::new(),
             parameter_mappings: HashMap::new(),
-            scipy_version: "1.13.0".to_string(),
+            scipy_version: "1.17.0".to_string(),
             _phantom: PhantomData,
         };
 
@@ -226,10 +230,13 @@ impl<T: InterpolationFloat> SciPyCompatInterface<T> {
                 },
                 ParameterDescriptor {
                     name: "extrapolate".to_string(),
-                    param_type: "bool or 'periodic'".to_string(),
+                    param_type: "{bool, 'periodic', None}".to_string(),
                     required: false,
-                    default: Some("True".to_string()),
-                    description: "Whether to extrapolate beyond the data range".to_string(),
+                    default: Some("None".to_string()),
+                    description:
+                        "Whether to extrapolate beyond the data range; None means 'periodic' \
+                         for bc_type='periodic' and True otherwise"
+                            .to_string(),
                 },
             ],
             return_type: "CubicSpline".to_string(),
@@ -257,10 +264,10 @@ impl<T: InterpolationFloat> SciPyCompatInterface<T> {
                 },
                 ParameterDescriptor {
                     name: "extrapolate".to_string(),
-                    param_type: "bool".to_string(),
+                    param_type: "{bool, 'periodic'}".to_string(),
                     required: false,
-                    default: Some("True".to_string()),
-                    description: "Whether to extrapolate".to_string(),
+                    default: Some("None".to_string()),
+                    description: "Whether to extrapolate (None means True)".to_string(),
                 },
                 ParameterDescriptor {
                     name: "axis".to_string(),
@@ -342,7 +349,7 @@ impl<T: InterpolationFloat> SciPyCompatInterface<T> {
         // Extrapolation mode mappings
         let mut extrap_mapping = HashMap::new();
         extrap_mapping.insert("True".to_string(), "Extrapolate".to_string());
-        extrap_mapping.insert("False".to_string(), "Error".to_string());
+        extrap_mapping.insert("False".to_string(), "Nan".to_string());
         extrap_mapping.insert("periodic".to_string(), "Periodic".to_string());
 
         self.parameter_mappings.insert(
@@ -399,175 +406,10 @@ impl<T: InterpolationFloat> SciPyCompatInterface<T> {
     }
 }
 
-impl<T: InterpolationFloat> PPoly<T> {
-    /// Create a new PPoly from coefficients and breakpoints
-    pub fn new(
-        coefficients: Array2<T>,
-        breakpoints: Array1<T>,
-        extrapolate: Option<ExtrapolationMethod>,
-    ) -> InterpolateResult<Self> {
-        if coefficients.ncols() != breakpoints.len() - 1 {
-            return Err(InterpolateError::invalid_input(
-                "Number of coefficient columns must equal number of intervals",
-            ));
-        }
-
-        let degree = coefficients.nrows() - 1;
-
-        Ok(Self {
-            coefficients,
-            breakpoints,
-            extrapolate: extrapolate.unwrap_or(ExtrapolationMethod::Linear),
-            degree,
-        })
-    }
-
-    /// Evaluate the piecewise polynomial at given points
-    pub fn __call__(&self, x: &ArrayView1<T>) -> InterpolateResult<Array1<T>> {
-        let mut result = Array1::zeros(x.len());
-
-        for (i, &xi) in x.iter().enumerate() {
-            result[i] = self.evaluate_single(xi)?;
-        }
-
-        Ok(result)
-    }
-
-    /// Evaluate at a single point
-    fn evaluate_single(&self, x: T) -> InterpolateResult<T> {
-        // Find the interval containing x
-        let interval = self.find_interval(x)?;
-
-        // Extract coefficients for this interval
-        let coeffs = self.coefficients.column(interval);
-
-        // Evaluate polynomial using Horner's method
-        let dx = x - self.breakpoints[interval];
-        let mut result = coeffs[0];
-        let mut dx_power = T::one();
-
-        for i in 1..coeffs.len() {
-            dx_power = dx_power * dx;
-            result = result + coeffs[i] * dx_power;
-        }
-
-        Ok(result)
-    }
-
-    /// Find the interval containing x
-    fn find_interval(&self, x: T) -> InterpolateResult<usize> {
-        // Handle extrapolation
-        if x < self.breakpoints[0] {
-            match self.extrapolate {
-                ExtrapolationMethod::Error => {
-                    return Err(InterpolateError::OutOfBounds(format!(
-                        "x = {:?} is below the interpolation range",
-                        x
-                    )));
-                }
-                _ => return Ok(0),
-            }
-        }
-
-        let last_idx = self.breakpoints.len() - 1;
-        if x > self.breakpoints[last_idx] {
-            match self.extrapolate {
-                ExtrapolationMethod::Error => {
-                    return Err(InterpolateError::OutOfBounds(format!(
-                        "x = {:?} is above the interpolation range",
-                        x
-                    )));
-                }
-                _ => return Ok(last_idx - 1),
-            }
-        }
-
-        // Binary search for the interval
-        let mut left = 0;
-        let mut right = self.breakpoints.len() - 1;
-
-        while left < right - 1 {
-            let mid = (left + right) / 2;
-            if x >= self.breakpoints[mid] {
-                left = mid;
-            } else {
-                right = mid;
-            }
-        }
-
-        Ok(left)
-    }
-
-    /// Compute derivative of the piecewise polynomial
-    pub fn derivative(&self, nu: usize) -> InterpolateResult<PPoly<T>> {
-        if nu == 0 {
-            return Ok(self.clone());
-        }
-
-        if nu > self.degree {
-            // All derivatives of order > degree are zero
-            let zero_coeffs = Array2::zeros((1, self.coefficients.ncols()));
-            return PPoly::new(
-                zero_coeffs,
-                self.breakpoints.clone(),
-                Some(self.extrapolate),
-            );
-        }
-
-        // Compute derivative coefficients
-        let new_degree = self.degree - nu;
-        let mut new_coeffs = Array2::zeros((new_degree + 1, self.coefficients.ncols()));
-
-        for col in 0..self.coefficients.ncols() {
-            for row in 0..=new_degree {
-                // Derivative of x^(row+nu) is (row+nu)!/(row)! * x^row
-                let mut factor = T::one();
-                for k in (row + 1)..=(row + nu) {
-                    factor = factor * T::from_usize(k).expect("Operation failed");
-                }
-                new_coeffs[[row, col]] = self.coefficients[[row + nu, col]] * factor;
-            }
-        }
-
-        PPoly::new(new_coeffs, self.breakpoints.clone(), Some(self.extrapolate))
-    }
-
-    /// Compute antiderivative of the piecewise polynomial
-    pub fn antiderivative(&self, nu: usize) -> InterpolateResult<PPoly<T>> {
-        if nu == 0 {
-            return Ok(self.clone());
-        }
-
-        // Compute antiderivative coefficients
-        let new_degree = self.degree + nu;
-        let mut new_coeffs = Array2::zeros((new_degree + 1, self.coefficients.ncols()));
-
-        for col in 0..self.coefficients.ncols() {
-            // First nu coefficients are zero (integration constants)
-            for row in nu..=new_degree {
-                // Antiderivative of x^(row-nu) is x^row / (row-nu+1)!*(row)!
-                let mut factor = T::one();
-                for k in (row - nu + 1)..=row {
-                    factor = factor / T::from_usize(k).expect("Operation failed");
-                }
-                new_coeffs[[row, col]] = self.coefficients[[row - nu, col]] * factor;
-            }
-        }
-
-        PPoly::new(new_coeffs, self.breakpoints.clone(), Some(self.extrapolate))
-    }
-
-    /// Integrate the piecewise polynomial over given bounds
-    pub fn integrate(&self, a: T, b: T) -> InterpolateResult<T> {
-        let antideriv = self.antiderivative(1)?;
-        let fa = antideriv.evaluate_single(a)?;
-        let fb = antideriv.evaluate_single(b)?;
-        Ok(fb - fa)
-    }
-}
-
 impl<T: InterpolationFloat> SciPyBSpline<T> {
-    /// Create a new SciPy-compatible BSpline
+    /// Create a new SciPy-compatible BSpline (`BSpline(t, c, k, extrapolate, axis)`):
+    /// `extrapolate = None / Some(true)` continues the end pieces, `Some(false)` gives NaN
+    /// outside the base interval `[t[k], t[n]]`.
     pub fn new(
         knots: &ArrayView1<T>,
         coefficients: &ArrayView1<T>,
@@ -575,151 +417,150 @@ impl<T: InterpolationFloat> SciPyBSpline<T> {
         extrapolate: Option<bool>,
         axis: Option<i32>,
     ) -> InterpolateResult<Self> {
-        let inner = BSpline::new(
-            knots,
-            coefficients,
-            degree,
-            ExtrapolateMode::Extrapolate, // Will be overridden
-        )?;
-
-        Ok(Self {
-            inner,
-            extrapolate: extrapolate.unwrap_or(true),
-            axis: axis.unwrap_or(0),
-        })
-    }
-
-    /// Evaluate the B-spline (SciPy __call__ interface)
-    pub fn __call__(&self, x: &ArrayView1<T>) -> InterpolateResult<Array1<T>> {
-        if self.extrapolate {
-            self.inner.evaluate_array(x)
+        let mode = if extrapolate.unwrap_or(true) {
+            ExtrapolateMode::Extrapolate
         } else {
-            // Check bounds and return error for out-of-bounds points
-            let mut result = Array1::zeros(x.len());
-            for (i, &xi) in x.iter().enumerate() {
-                if xi < self.inner.knot_vector()[0]
-                    || xi > self.inner.knot_vector()[self.inner.knot_vector().len() - 1]
-                {
-                    return Err(InterpolateError::OutOfBounds(format!(
-                        "Point {} is outside the B-spline domain",
-                        xi
-                    )));
-                }
-                result[i] = self.inner.evaluate(xi)?;
-            }
-            Ok(result)
-        }
+            ExtrapolateMode::Nan
+        };
+        Self::with_extrapolate_mode(knots, coefficients, degree, mode, axis)
     }
 
-    /// Compute the nu-th derivative of this B-spline (SciPy interface).
+    /// Like [`new`](Self::new) with every mode of SciPy's `extrapolate` (`True`, `False`,
+    /// `'periodic'` = [`ExtrapolateMode::Extrapolate`], `Nan`, `Periodic`).
+    pub fn with_extrapolate_mode(
+        knots: &ArrayView1<T>,
+        coefficients: &ArrayView1<T>,
+        degree: usize,
+        mode: ExtrapolateMode,
+        axis: Option<i32>,
+    ) -> InterpolateResult<Self> {
+        let axis = axis.unwrap_or(0);
+        if axis != 0 && axis != -1 {
+            return Err(InterpolateError::invalid_input(format!(
+                "axis {axis} is out of bounds for a one-dimensional coefficient array"
+            )));
+        }
+        let inner = BSpline::new(knots, coefficients, degree, mode)?;
+        Ok(Self { inner, axis })
+    }
+
+    /// The wrapped B-spline.
+    pub fn inner(&self) -> &BSpline<T> {
+        &self.inner
+    }
+
+    /// The extrapolation mode (SciPy's `extrapolate`).
+    pub fn extrapolate_mode(&self) -> ExtrapolateMode {
+        self.inner.extrapolate_mode()
+    }
+
+    /// The B-spline with another extrapolation mode.
+    fn with_mode(&self, mode: ExtrapolateMode) -> InterpolateResult<BSpline<T>> {
+        BSpline::new(
+            &self.inner.knot_vector().view(),
+            &self.inner.coefficients().view(),
+            self.inner.degree(),
+            mode,
+        )
+    }
+
+    /// Evaluate the B-spline (SciPy `__call__` interface): NaN outside the base interval for
+    /// `extrapolate=False`.
+    pub fn __call__(&self, x: &ArrayView1<T>) -> InterpolateResult<Array1<T>> {
+        self.inner.evaluate_array(x)
+    }
+
+    /// SciPy's `b(x, nu, extrapolate)`: the `nu`-th derivative at the points `x` with the
+    /// extrapolation mode `extrapolate` (`None`: that of this spline).
     ///
-    /// Returns a new `SciPyBSpline` of degree `k - nu` representing the nu-th
-    /// derivative of `self`.  The recursion applied nu times is:
+    /// Each value is [`BSpline::derivative`] at the point: only the coefficients of the
+    /// derivative spline that are non-zero there are formed (with an extended exponent), so a
+    /// coefficient that overflows on another knot interval does not turn a representable
+    /// derivative into an error; `InterpolateError::Overflow` only where the derivative at the
+    /// point is not representable.  ([`SciPyBSpline::derivative`], which returns the whole
+    /// derivative spline, does fail when one of its coefficients is not representable.)
+    pub fn call_nu(
+        &self,
+        x: &ArrayView1<T>,
+        nu: usize,
+        extrapolate: Option<ExtrapolateMode>,
+    ) -> InterpolateResult<Array1<T>> {
+        let base = match extrapolate {
+            Some(mode) => self.with_mode(mode)?,
+            None => self.inner.clone(),
+        };
+        let mut out = Array1::<T>::zeros(x.len());
+        for (slot, &xi) in out.iter_mut().zip(x.iter()) {
+            *slot = base.derivative(xi, nu)?;
+        }
+        Ok(out)
+    }
+
+    /// Compute the nu-th derivative of this B-spline (SciPy `BSpline.derivative(nu)`).
     ///
-    /// ```text
-    /// c'[i] = k * (c[i+1] - c[i]) / (t[i+k+1] - t[i+1])
-    /// t'    = t[1 .. t.len()-1]   (drop one knot from each end)
-    /// k'    = k - 1
-    /// ```
-    ///
-    /// Coincident knots (zero denominator) are handled by setting `c'[i] = 0`.
+    /// Returns a new `SciPyBSpline` of degree `k - nu` on the knots `t[nu .. len - nu]`,
+    /// see [`BSpline::derivative_bspline`] (coefficients `k (c[i+1] - c[i]) / (t[i+k+1] -
+    /// t[i+1])`, zero where the knots coincide exactly).  SciPy raises `ValueError` for
+    /// `nu > k`; here the result is the mathematical zero spline of degree 0.
     pub fn derivative(&self, nu: usize) -> InterpolateResult<SciPyBSpline<T>> {
-        if nu == 0 {
-            return Ok(self.clone());
-        }
-
-        // For nu > k, all derivatives vanish.  nu == k is the k-th derivative,
-        // which is a non-trivial piecewise-constant — only nu > k is identically zero.
-        if nu > self.inner.k {
-            // Build a degree-0 zero spline.
-            // A degree-0 spline with n coefficients needs n+1 knots.
-            // We use the minimal case: 1 coefficient (= 0) and 2 knots.
-            let domain_start = self.inner.t[self.inner.k];
-            let domain_end = self.inner.t[self.inner.t.len() - self.inner.k - 1];
-            let zero_t = scirs2_core::ndarray::Array1::from(vec![domain_start, domain_end]);
-            let zero_c = scirs2_core::ndarray::Array1::from(vec![T::zero()]);
-            let zero_inner = BSpline::new(
-                &zero_t.view(),
-                &zero_c.view(),
-                0,
-                ExtrapolateMode::Extrapolate,
-            )?;
-            return Ok(Self {
-                inner: zero_inner,
-                extrapolate: self.extrapolate,
-                axis: self.axis,
-            });
-        }
-
-        // Iteratively apply the first-derivative recurrence nu times.
-        let mut current_t: Vec<T> = self.inner.t.to_vec();
-        let mut current_c: Vec<T> = self.inner.c.to_vec();
-        let mut current_k = self.inner.k;
-
-        let eps = T::from_f64(1e-14).unwrap_or(T::zero());
-
-        for _ in 0..nu {
-            let n = current_c.len();
-            // After each step n decreases by 1, so the new length is n-1.
-            let mut new_c: Vec<T> = vec![T::zero(); n - 1];
-
-            let k_f = T::from_usize(current_k).ok_or_else(|| {
-                InterpolateError::ComputationError("Failed to convert degree to float".to_string())
-            })?;
-
-            for i in 0..(n - 1) {
-                // Denominator: t[i + k + 1] - t[i + 1]
-                let t_hi = current_t[i + current_k + 1];
-                let t_lo = current_t[i + 1];
-                let denom = t_hi - t_lo;
-                new_c[i] = if denom.abs() > eps {
-                    k_f * (current_c[i + 1] - current_c[i]) / denom
-                } else {
-                    T::zero()
-                };
-            }
-
-            // New knot vector: drop the first and last knot.
-            current_t = current_t[1..current_t.len() - 1].to_vec();
-            current_c = new_c;
-            current_k -= 1;
-        }
-
-        // Construct the derivative BSpline.
-        let t_arr = scirs2_core::ndarray::Array1::from(current_t);
-        let c_arr = scirs2_core::ndarray::Array1::from(current_c);
-        let deriv_inner = BSpline::new(
-            &t_arr.view(),
-            &c_arr.view(),
-            current_k,
-            ExtrapolateMode::Extrapolate,
-        )?;
-
         Ok(Self {
-            inner: deriv_inner,
-            extrapolate: self.extrapolate,
+            inner: self.inner.derivative_bspline(nu)?,
             axis: self.axis,
         })
     }
 
-    /// Compute antiderivative (SciPy interface)
+    /// Compute antiderivative (SciPy `BSpline.antiderivative(nu)`): the spline of degree
+    /// `k + nu` that vanishes at `t[0]`; a periodic spline gives an `extrapolate=False` one.
     pub fn antiderivative(&self, nu: usize) -> InterpolateResult<SciPyBSpline<T>> {
-        let antideriv_inner = self.inner.antiderivative(nu)?;
         Ok(Self {
-            inner: antideriv_inner,
-            extrapolate: self.extrapolate,
+            inner: self.inner.antiderivative(nu)?,
             axis: self.axis,
         })
     }
 
-    /// Integrate over given bounds (SciPy interface)
+    /// Integrate over given bounds (SciPy `BSpline.integrate(a, b)`) with the extrapolation
+    /// mode of this spline.
     pub fn integrate(&self, a: T, b: T) -> InterpolateResult<T> {
         self.inner.integrate(a, b)
     }
+
+    /// SciPy's `BSpline.integrate(a, b, extrapolate)`.
+    pub fn integrate_with(
+        &self,
+        a: T,
+        b: T,
+        extrapolate: Option<ExtrapolateMode>,
+    ) -> InterpolateResult<T> {
+        match extrapolate {
+            Some(mode) => self.with_mode(mode)?.integrate(a, b),
+            None => self.inner.integrate(a, b),
+        }
+    }
+
+    /// The piecewise polynomial of this spline (`PPoly.from_spline`).
+    pub fn to_ppoly(&self) -> InterpolateResult<PPoly<T>> {
+        PPoly::from_spline(&self.inner)
+    }
+}
+
+/// Eight machine epsilons: the relative size below which a Hermite coefficient is rounding
+/// noise.
+fn convert_noise<T: InterpolationFloat>() -> T {
+    T::epsilon() * (T::one() + T::one()).powi(3)
+}
+
+/// The piece of `spline` containing `x` and the offset of `x` from its left knot.
+fn cubic_piece_at<T: InterpolationFloat>(spline: &CubicSpline<T>, x: T) -> (usize, T) {
+    let idx = find_interval(spline.x(), x);
+    (idx, x - spline.x()[idx])
 }
 
 impl<T: InterpolationFloat> SciPyCubicSpline<T> {
-    /// Create a new SciPy-compatible CubicSpline
+    /// Create a new SciPy-compatible CubicSpline (`CubicSpline(x, y, axis, bc_type,
+    /// extrapolate)`): `extrapolate = None` is `'periodic'` for periodic boundary conditions
+    /// and `True` otherwise, `Some(true)` continues the end cubics, `Some(false)` gives NaN
+    /// outside `[x[0], x[n-1]]`.  [`with_extrapolate_mode`](Self::with_extrapolate_mode)
+    /// offers the three SciPy modes explicitly.
     pub fn new(
         x: &ArrayView1<T>,
         y: &ArrayView1<T>,
@@ -727,299 +568,290 @@ impl<T: InterpolationFloat> SciPyCubicSpline<T> {
         bc_type: Option<SciPyBoundaryCondition>,
         extrapolate: Option<bool>,
     ) -> InterpolateResult<Self> {
-        let bc = bc_type.unwrap_or(SciPyBoundaryCondition::NotAKnot);
+        let mode = extrapolate.map(|e| {
+            if e {
+                ExtrapolateMode::Extrapolate
+            } else {
+                ExtrapolateMode::Nan
+            }
+        });
+        Self::with_extrapolate_mode(x, y, axis, bc_type, mode)
+    }
 
-        let inner = match &bc {
-            SciPyBoundaryCondition::Natural => {
-                CubicSpline::with_boundary_condition(x, y, SplineBoundaryCondition::Natural)?
-            }
-            SciPyBoundaryCondition::NotAKnot => CubicSpline::new_not_a_knot(x, y)?,
-            SciPyBoundaryCondition::Clamped(left, right) => {
-                let left_t = T::from_f64(*left).ok_or_else(|| {
-                    InterpolateError::ComputationError("Invalid left clamp value".to_string())
-                })?;
-                let right_t = T::from_f64(*right).ok_or_else(|| {
-                    InterpolateError::ComputationError("Invalid right clamp value".to_string())
-                })?;
-                CubicSpline::with_boundary_condition(
-                    x,
-                    y,
-                    SplineBoundaryCondition::Clamped(left_t, right_t),
-                )?
-            }
-            SciPyBoundaryCondition::Periodic => {
-                CubicSpline::with_boundary_condition(x, y, SplineBoundaryCondition::Periodic)?
-            }
-            SciPyBoundaryCondition::Custom(desc) => {
-                // Parse the custom boundary condition description and map to the
-                // closest available SplineBoundaryCondition.
-                // Recognised keywords (case-insensitive): "natural", "not-a-knot",
-                // "periodic", "clamped" (defaults to zero derivatives).
-                let desc_lower = desc.to_lowercase();
-                if desc_lower.contains("not-a-knot") || desc_lower.contains("notaknot") {
-                    CubicSpline::new_not_a_knot(x, y)?
-                } else if desc_lower.contains("periodic") {
-                    CubicSpline::with_boundary_condition(x, y, SplineBoundaryCondition::Periodic)?
-                } else if desc_lower.contains("clamped") {
-                    CubicSpline::with_boundary_condition(
-                        x,
-                        y,
-                        SplineBoundaryCondition::Clamped(T::zero(), T::zero()),
-                    )?
-                } else {
-                    // Default to natural for unrecognised custom descriptions
-                    CubicSpline::with_boundary_condition(x, y, SplineBoundaryCondition::Natural)?
-                }
-            }
+    /// Like [`new`](Self::new) with SciPy's `extrapolate` as an [`ExtrapolateMode`]
+    /// (`Extrapolate` = `True`, `Nan` = `False`, `Periodic` = `'periodic'`; `None` = SciPy's
+    /// default).
+    pub fn with_extrapolate_mode(
+        x: &ArrayView1<T>,
+        y: &ArrayView1<T>,
+        axis: Option<i32>,
+        bc_type: Option<SciPyBoundaryCondition>,
+        extrapolate: Option<ExtrapolateMode>,
+    ) -> InterpolateResult<Self> {
+        let axis = axis.unwrap_or(0);
+        if axis != 0 && axis != -1 {
+            return Err(InterpolateError::invalid_input(format!(
+                "axis {axis} is out of bounds for a one-dimensional y"
+            )));
+        }
+        let bc = bc_type.unwrap_or(SciPyBoundaryCondition::NotAKnot);
+        let convert = |v: f64, what: &str| {
+            T::from_f64(v).ok_or_else(|| {
+                InterpolateError::ComputationError(format!("Invalid {what} boundary value"))
+            })
         };
 
+        let boundary = match &bc {
+            SciPyBoundaryCondition::Natural => SplineBoundaryCondition::Natural,
+            SciPyBoundaryCondition::NotAKnot => SplineBoundaryCondition::NotAKnot,
+            SciPyBoundaryCondition::Clamped(left, right) => {
+                SplineBoundaryCondition::Clamped(convert(*left, "left")?, convert(*right, "right")?)
+            }
+            SciPyBoundaryCondition::SecondDerivative(left, right) => {
+                SplineBoundaryCondition::SecondDerivative(
+                    convert(*left, "left")?,
+                    convert(*right, "right")?,
+                )
+            }
+            SciPyBoundaryCondition::Periodic => SplineBoundaryCondition::Periodic,
+            SciPyBoundaryCondition::Custom(desc) => match desc.trim().to_lowercase().as_str() {
+                "natural" => SplineBoundaryCondition::Natural,
+                "not-a-knot" => SplineBoundaryCondition::NotAKnot,
+                "periodic" => SplineBoundaryCondition::Periodic,
+                "clamped" => SplineBoundaryCondition::Clamped(T::zero(), T::zero()),
+                other => {
+                    return Err(InterpolateError::invalid_input(format!(
+                        "Unknown boundary condition '{other}': use 'natural', 'not-a-knot', \
+                         'periodic' or 'clamped'"
+                    )));
+                }
+            },
+        };
+        let periodic = matches!(boundary, SplineBoundaryCondition::Periodic);
+        let inner = CubicSpline::with_boundary_condition(x, y, boundary)?;
+        let extrapolate = extrapolate.unwrap_or(if periodic {
+            ExtrapolateMode::Periodic
+        } else {
+            ExtrapolateMode::Extrapolate
+        });
         Ok(Self {
             inner,
             bc_type: bc,
             extrapolate,
-            axis: axis.unwrap_or(0),
+            axis,
         })
     }
 
-    /// Evaluate the cubic spline (SciPy __call__ interface)
+    /// The extrapolation mode in force.
+    pub fn extrapolate_mode(&self) -> ExtrapolateMode {
+        self.extrapolate
+    }
+
+    /// The boundary condition the spline was built with.
+    pub fn boundary_condition(&self) -> &SciPyBoundaryCondition {
+        &self.bc_type
+    }
+
+    /// The axis (always 0 / -1 for a one-dimensional `y`).
+    pub fn axis(&self) -> i32 {
+        self.axis
+    }
+
+    /// Value or `nu`-th derivative at one point with extrapolation mode `mode`.
+    fn eval_with(&self, x: T, nu: usize, mode: ExtrapolateMode) -> InterpolateResult<T> {
+        if x.is_nan() {
+            return Ok(T::nan());
+        }
+        let knots = self.inner.x();
+        let (x0, xn) = (knots[0], knots[knots.len() - 1]);
+        let outside = x < x0 || x > xn;
+        let x_eval = match mode {
+            ExtrapolateMode::Periodic => wrap_periodic(knots, x),
+            ExtrapolateMode::Extrapolate => x,
+            ExtrapolateMode::Nan => {
+                if outside {
+                    return Ok(T::nan());
+                }
+                x
+            }
+            ExtrapolateMode::Error => {
+                if outside {
+                    return Err(InterpolateError::OutOfBounds(format!(
+                        "x = {x:?} is outside the interpolation range [{x0:?}, {xn:?}]"
+                    )));
+                }
+                x
+            }
+        };
+        if nu > 3 {
+            return Ok(T::zero());
+        }
+        let (idx, dx) = cubic_piece_at(&self.inner, x_eval);
+        let piece = self.inner.hermite_piece(idx);
+        let value = if nu == 0 {
+            piece.value(dx)
+        } else {
+            piece.derivative(dx, nu)
+        };
+        if value.is_finite() || !x_eval.is_finite() {
+            Ok(value)
+        } else {
+            Err(InterpolateError::overflow(
+                "spline value is not representable in the floating-point type",
+            ))
+        }
+    }
+
+    /// Evaluate the cubic spline (SciPy `__call__(x, nu, extrapolate)` interface): the
+    /// `nu`-th derivative (any order, zero above 3), with `extrapolate = Some(true)` /
+    /// `Some(false)` overriding the mode of the spline (`None`: keep it).
     pub fn __call__(
         &self,
         x: &ArrayView1<T>,
         nu: Option<usize>,
         extrapolate: Option<bool>,
     ) -> InterpolateResult<Array1<T>> {
-        let derivative_order = nu.unwrap_or(0);
-        let should_extrapolate = extrapolate.or(self.extrapolate).unwrap_or(true);
-
-        if should_extrapolate {
-            if derivative_order == 0 {
-                // Use extrapolation-aware evaluation
-                let mut result = Array1::zeros(x.len());
-                for (i, &xi) in x.iter().enumerate() {
-                    result[i] = if xi >= self.inner.x()[0]
-                        && xi <= self.inner.x()[self.inner.x().len() - 1]
-                    {
-                        self.inner.evaluate(xi)?
-                    } else {
-                        // Linear extrapolation using endpoint derivatives
-                        self.linear_extrapolate(xi)?
-                    };
-                }
-                Ok(result)
+        let mode = extrapolate.map(|e| {
+            if e {
+                ExtrapolateMode::Extrapolate
             } else {
-                self.inner.derivative_array(x, derivative_order)
+                ExtrapolateMode::Nan
             }
-        } else if derivative_order == 0 {
-            self.inner.evaluate_array(x)
-        } else {
-            self.inner.derivative_array(x, derivative_order)
-        }
+        });
+        self.call_with_mode(x, nu.unwrap_or(0), mode)
     }
 
-    /// Linear extrapolation helper
-    fn linear_extrapolate(&self, x: T) -> InterpolateResult<T> {
-        let x_data = self.inner.x();
-        let y_data = self.inner.y();
-
-        if x < x_data[0] {
-            let y0 = y_data[0];
-            let dy0 = self.inner.derivative_n(x_data[0], 1)?;
-            let dx = x - x_data[0];
-            Ok(y0 + dy0 * dx)
-        } else {
-            let n = x_data.len() - 1;
-            let yn = y_data[n];
-            let derivative = self.inner.derivative_n(x_data[n], 1)?;
-            let dx = x - x_data[n];
-            Ok(yn + derivative * dx)
+    /// SciPy's `cs(x, nu, extrapolate)` with the extrapolation mode as an [`ExtrapolateMode`]
+    /// (`None`: the mode of the spline).
+    pub fn call_with_mode(
+        &self,
+        x: &ArrayView1<T>,
+        nu: usize,
+        extrapolate: Option<ExtrapolateMode>,
+    ) -> InterpolateResult<Array1<T>> {
+        let mode = extrapolate.unwrap_or(self.extrapolate);
+        let mut result = Array1::zeros(x.len());
+        for (i, &xi) in x.iter().enumerate() {
+            result[i] = self.eval_with(xi, nu, mode)?;
         }
+        Ok(result)
     }
 
-    /// Compute derivative (SciPy interface)
+    /// Compute the `nu`-th derivative (SciPy `CubicSpline.derivative(nu)`, default 1)
+    /// as a piecewise polynomial of degree `3 - nu`.
+    ///
+    /// The derivative of a cubic spline is a quadratic (`nu = 1`), linear (`nu = 2`) or
+    /// constant (`nu = 3`) piecewise polynomial, which a [`SciPyCubicSpline`] cannot
+    /// represent, hence the [`PiecewisePolynomial`](crate::spline_calculus::PiecewisePolynomial)
+    /// return type.  For `nu >= 4` the result is the zero polynomial and `nu = 0` is the
+    /// spline itself, exactly as in SciPy.
+    pub fn derivative_piecewise(
+        &self,
+        nu: Option<usize>,
+    ) -> InterpolateResult<crate::spline_calculus::PiecewisePolynomial<T>> {
+        crate::spline_calculus::spline_derivative(&self.inner, nu.unwrap_or(1))
+    }
+
+    /// Compute derivative (SciPy interface), as a cubic spline.
+    ///
+    /// Only `nu = 0` (the spline itself) is representable as a [`SciPyCubicSpline`]; the
+    /// derivatives of a cubic are quadratic, linear or constant piecewise polynomials.
+    /// Every other `nu` (including the default `None`, which means 1) therefore returns
+    /// an error instead of a wrong object (this method used to return a clone of the
+    /// spline for any `nu`).  Use [`derivative_piecewise`](Self::derivative_piecewise)
+    /// for the exact derivative.
     pub fn derivative(&self, nu: Option<usize>) -> InterpolateResult<SciPyCubicSpline<T>> {
-        let _order = nu.unwrap_or(1);
-
-        // For cubic splines, we need to create a new spline representing the derivative
-        // This is a simplified implementation - a full version would reconstruct the spline
-        Ok(self.clone())
+        let order = nu.unwrap_or(1);
+        if order == 0 {
+            return Ok(self.clone());
+        }
+        Err(InterpolateError::InvalidOperation(format!(
+            "the order-{order} derivative of a cubic spline is a piecewise polynomial of \
+             degree {}, not a cubic spline; use derivative_piecewise()",
+            3usize.saturating_sub(order)
+        )))
     }
 
     /// Compute antiderivative (SciPy interface)
-    pub fn antiderivative(&self, nu: Option<usize>) -> InterpolateResult<SciPyCubicSpline<T>> {
-        let _order = nu.unwrap_or(1);
-        let antideriv_inner = self.inner.antiderivative()?;
+    ///
+    /// Returns the `nu`-th antiderivative (default 1) as a piecewise polynomial of
+    /// degree `3 + nu`, zero at `x[0]` (like SciPy's `PPoly` result); `nu = 0` returns
+    /// the spline itself as a piecewise cubic.  A cubic spline
+    /// cannot represent it, hence the [`PiecewisePolynomial`](crate::spline_calculus::PiecewisePolynomial) return type.
+    pub fn antiderivative(
+        &self,
+        nu: Option<usize>,
+    ) -> InterpolateResult<crate::spline_calculus::PiecewisePolynomial<T>> {
+        let order = nu.unwrap_or(1);
+        if order == 0 {
+            // SciPy: `antiderivative(0)` is the spline itself.
+            return crate::spline_calculus::spline_derivative(&self.inner, 0);
+        }
+        let mut result = crate::spline_calculus::spline_antiderivative(&self.inner)?;
+        for _ in 1..order {
+            result = result.antiderivative()?;
+        }
+        Ok(result)
+    }
 
-        Ok(Self {
-            inner: antideriv_inner,
-            bc_type: self.bc_type.clone(),
-            extrapolate: self.extrapolate,
-            axis: self.axis,
+    /// Integrate over given bounds (SciPy `CubicSpline.integrate(a, b)`) with the
+    /// extrapolation mode of the spline: outside `[x[0], x[n-1]]` the end cubics are continued
+    /// (`extrapolate=True`), the periodic continuation is integrated (`'periodic'`) or the
+    /// result is NaN (`False`).
+    pub fn integrate(&self, a: T, b: T) -> InterpolateResult<T> {
+        self.integrate_with(a, b, None)
+    }
+
+    /// SciPy's `CubicSpline.integrate(a, b, extrapolate)` (`None`: the mode of the spline).
+    pub fn integrate_with(
+        &self,
+        a: T,
+        b: T,
+        extrapolate: Option<ExtrapolateMode>,
+    ) -> InterpolateResult<T> {
+        let mode = extrapolate.unwrap_or(self.extrapolate);
+        integrate_pieces(self.inner.x(), mode, a, b, &|i, dx| {
+            Ok(self.inner.hermite_piece(i).primitive(dx))
         })
     }
 
-    /// Integrate over given bounds (SciPy interface)
-    pub fn integrate(&self, a: T, b: T) -> InterpolateResult<T> {
-        self.inner.integrate(a, b)
-    }
-
-    /// Solve for x values where spline equals y (SciPy interface)
+    /// Solve for x values where the spline equals `y` (SciPy `CubicSpline.solve(y,
+    /// discontinuity, extrapolate)`, inherited from `PPoly`).
     ///
-    /// Finds all x in the interpolation range (or beyond if `extrapolate` is true)
-    /// such that `spline(x) == y`.
-    ///
-    /// The implementation evaluates the spline at the knots to bracket sign-changes
-    /// (after subtracting `y`), then uses bisection within each bracket to locate
-    /// the root to ~1e-10 relative precision.
+    /// The real roots of every cubic piece are found exactly (see
+    /// [`PPoly::solve`], which this reproduces, including the report of an identically
+    /// constant piece as its start point followed by NaN).  A spline is continuous, so
+    /// `discontinuity` has no effect.  `extrapolate = None` takes the mode of the spline
+    /// (`Extrapolate` extends the first and last cubic to all real roots; `Nan` and
+    /// `Periodic` restrict the roots to `[x[0], x[n-1]]`).
     pub fn solve(
         &self,
         y: T,
         _discontinuity: Option<bool>,
         extrapolate: Option<bool>,
     ) -> InterpolateResult<Vec<T>> {
-        let should_extrapolate = extrapolate.or(self.extrapolate).unwrap_or(false);
-
-        let x_data = self.inner.x();
-        let n = x_data.len();
-        if n < 2 {
-            return Ok(vec![]);
-        }
-
-        // Build candidate x values to scan: the knot grid, plus a denser sub-grid
-        // within each segment to catch roots that lie away from knot values.
-        let sub_steps = 4usize;
-        let mut xs: Vec<T> = Vec::with_capacity(n * (sub_steps + 1));
-
-        for i in 0..(n - 1) {
-            xs.push(x_data[i]);
-            let h = (x_data[i + 1] - x_data[i])
-                / T::from_f64(sub_steps as f64).ok_or_else(|| {
-                    InterpolateError::ComputationError("Type conversion failed".to_string())
-                })?;
-            for s in 1..sub_steps {
-                xs.push(
-                    x_data[i]
-                        + h * T::from_f64(s as f64).ok_or_else(|| {
-                            InterpolateError::ComputationError("Type conversion failed".to_string())
-                        })?,
-                );
+        let extrapolate = extrapolate.unwrap_or(self.extrapolate == ExtrapolateMode::Extrapolate);
+        let piece = |i: usize| -> InterpolateResult<PieceRoots<T>> {
+            let [y0, hs0, q2, q3] = self.inner.hermite_piece(i).scaled_coefficients();
+            let mut scaled = vec![y0 - y, hs0, q2, q3];
+            // Hermite coefficients that do not exceed the rounding noise of the piece (a
+            // straight line, e.g. two data points, comes out with `q2`, `q3` of the order of
+            // eps * |slope|) are zero: otherwise a continued end piece has a spurious
+            // far-away root.
+            let noise = convert_noise::<T>() * (hs0.abs() + q2.abs() + q3.abs());
+            if q3.abs() <= noise {
+                scaled[3] = T::zero();
+                if q2.abs() <= noise {
+                    scaled[2] = T::zero();
+                }
             }
-        }
-        xs.push(x_data[n - 1]);
-
-        // Optionally extend with a coarse extrapolation range
-        if should_extrapolate {
-            let span = x_data[n - 1] - x_data[0];
-            let ext = span
-                * T::from_f64(0.25).ok_or_else(|| {
-                    InterpolateError::ComputationError("Type conversion failed".to_string())
-                })?;
-            xs.insert(0, x_data[0] - ext);
-            xs.push(x_data[n - 1] + ext);
-        }
-
-        // f(x) = spline(x) - y
-        let eval_f = |xi: T| -> InterpolateResult<T> {
-            let v = if xi >= x_data[0] && xi <= x_data[n - 1] {
-                self.inner.evaluate(xi)?
-            } else if should_extrapolate {
-                self.linear_extrapolate(xi)?
-            } else {
-                return Err(InterpolateError::OutOfBounds(
-                    "x out of interpolation range".to_string(),
-                ));
-            };
-            Ok(v - y)
+            let identically_zero = scaled.iter().all(|&v| v == T::zero());
+            Ok(PieceRoots {
+                scaled,
+                identically_zero,
+            })
         };
-
-        let mut roots: Vec<T> = Vec::new();
-
-        let zero = T::from_f64(0.0).ok_or_else(|| {
-            InterpolateError::ComputationError("Type conversion failed".to_string())
-        })?;
-
-        // Scan consecutive pairs for sign changes; bisect in each bracket.
-        for window in xs.windows(2) {
-            let (xa, xb) = (window[0], window[1]);
-            let fa = match eval_f(xa) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            let fb = match eval_f(xb) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-
-            // Exact root at left endpoint
-            if fa == zero {
-                // Avoid duplicates
-                if roots.last().map_or(true, |&last| {
-                    (xa - last).abs() > T::from_f64(1e-12).unwrap_or(zero)
-                }) {
-                    roots.push(xa);
-                }
-                continue;
-            }
-
-            // Check for sign change → bracket contains a root
-            let fa_f64 = fa.to_f64().ok_or_else(|| {
-                InterpolateError::ComputationError("Type conversion failed".to_string())
-            })?;
-            let fb_f64 = fb.to_f64().ok_or_else(|| {
-                InterpolateError::ComputationError("Type conversion failed".to_string())
-            })?;
-
-            if fa_f64 * fb_f64 >= 0.0 {
-                continue;
-            }
-
-            // Bisection in [xa, xb]
-            let tol = T::from_f64(1e-10).ok_or_else(|| {
-                InterpolateError::ComputationError("Type conversion failed".to_string())
-            })?;
-            let two = T::from_f64(2.0).ok_or_else(|| {
-                InterpolateError::ComputationError("Type conversion failed".to_string())
-            })?;
-
-            let mut lo = xa;
-            let mut hi = xb;
-            let mut f_lo = fa;
-
-            for _ in 0..60 {
-                let mid = (lo + hi) / two;
-                let span = hi - lo;
-                if span < tol {
-                    break;
-                }
-                let f_mid = match eval_f(mid) {
-                    Ok(v) => v,
-                    Err(_) => break,
-                };
-
-                let f_lo_f64 = f_lo.to_f64().ok_or_else(|| {
-                    InterpolateError::ComputationError("Conversion failed".to_string())
-                })?;
-                let f_mid_f64 = f_mid.to_f64().ok_or_else(|| {
-                    InterpolateError::ComputationError("Conversion failed".to_string())
-                })?;
-
-                if f_lo_f64 * f_mid_f64 <= 0.0 {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                    f_lo = f_mid;
-                }
-            }
-
-            let root = (lo + hi) / two;
-            // Deduplicate
-            if roots.last().map_or(true, |&last| {
-                (root - last).abs() > T::from_f64(1e-9).unwrap_or(zero)
-            }) {
-                roots.push(root);
-            }
-        }
-
-        Ok(roots)
+        solve_pieces(self.inner.x(), extrapolate, &piece, None)
     }
 }
 
@@ -1095,6 +927,8 @@ impl SciPyInterpolate {
         let bc = match bc_type {
             Some("natural") => SciPyBoundaryCondition::Natural,
             Some("not-a-knot") => SciPyBoundaryCondition::NotAKnot,
+            // SciPy: bc_type='clamped' is zero first derivatives at both ends
+            Some("clamped") => SciPyBoundaryCondition::Clamped(0.0, 0.0),
             Some("periodic") => SciPyBoundaryCondition::Periodic,
             Some(other) => {
                 return Err(InterpolateError::invalid_input(format!(
@@ -1126,13 +960,14 @@ impl SciPyInterpolate {
         extrapolate: Option<bool>,
         _axis: Option<i32>,
     ) -> InterpolateResult<PPoly<T>> {
-        let extrap_mode = if extrapolate.unwrap_or(true) {
-            ExtrapolationMethod::Linear
+        // SciPy: extrapolate=True continues the end polynomials, False gives NaN
+        let mode = if extrapolate.unwrap_or(true) {
+            ExtrapolateMode::Extrapolate
         } else {
-            ExtrapolationMethod::Error
+            ExtrapolateMode::Nan
         };
 
-        PPoly::new(c, x, Some(extrap_mode))
+        PPoly::with_extrapolate(c, x, mode)
     }
 
     /// Generate a comprehensive compatibility report
@@ -1188,10 +1023,12 @@ mod tests {
     #[test]
     fn test_ppoly_implementation() {
         // Create a simple piecewise polynomial: x^2 on [0,1], (x-1)^2 + 1 on [1,2]
-        // Coefficients are in ascending order: [constant, linear, quadratic] per column (interval).
-        // For x^2 on [0,1] around x0=0: a=0, b=0, c=1  -> column 0 = [0.0, 0.0, 1.0]
-        // For (x-1)^2+1 on [1,2] around x0=1: a=1, b=0, c=1  -> column 1 = [1.0, 0.0, 1.0]
-        let coeffs = array![[0.0, 1.0], [0.0, 0.0], [1.0, 1.0]]; // [constant, linear, quadratic]
+        // Coefficients in SciPy's layout c[k, m], highest power first, one column per interval:
+        // x^2 on [0,1] around x0=0 is column 0 = [1.0, 0.0, 0.0] (x^2, x, 1)
+        // (x-1)^2+1 on [1,2] around x0=1 is column 1 = [1.0, 0.0, 1.0]
+        // (the former version of this test listed the coefficients in ascending order, which
+        // is not the layout of scipy.interpolate.PPoly)
+        let coeffs = array![[1.0, 1.0], [0.0, 0.0], [0.0, 1.0]]; // [x^2, x, 1] coefficients
         let breakpoints = array![0.0, 1.0, 2.0];
 
         let ppoly = PPoly::new(coeffs, breakpoints, None).expect("Operation failed");
@@ -1212,7 +1049,7 @@ mod tests {
         assert!(report.total_methods > 0);
         assert!(report.completion_percentage >= 0.0);
         assert!(report.completion_percentage <= 100.0);
-        assert_eq!(report.scipy_version, "1.13.0");
+        assert_eq!(report.scipy_version, "1.17.0");
 
         report.print_report();
     }
@@ -1385,6 +1222,71 @@ mod tests {
         assert_relative_eq!(val, 0.0, epsilon = 1e-15);
     }
 
+    // ── PPoly against SciPy 1.17.0 ───────────────────────────────────────────
+
+    /// SciPy: `pp = PPoly(np.array([[1, -4, 3], [1, 0, 0]]).T, [-2, 1, 2])`
+    /// (`pp.solve()` is `[-1., 1.]`, the example of its docstring).
+    #[test]
+    fn test_ppoly_solve_documentation_example() {
+        let c = array![[1.0, 1.0], [-4.0, 0.0], [3.0, 0.0]];
+        let pp = PPoly::<f64>::new(c, array![-2.0, 1.0, 2.0], None).expect("PPoly::new");
+        let roots = pp.solve(0.0, true, None).expect("solve");
+        assert_eq!(roots.len(), 2, "{roots:?}");
+        assert!(
+            (roots[0] + 1.0).abs() < 1e-12 && (roots[1] - 1.0).abs() < 1e-12,
+            "{roots:?}"
+        );
+    }
+
+    /// SciPy: `PPoly([[1, 1], [0, 0], [0, 1]], [0, 1, 2]).antiderivative()` is continuous:
+    /// `A(1) = 1/3` from the left piece, so `A(1.5) = 1/3 + 1.5 * ... = 0.875`.
+    #[test]
+    fn test_ppoly_antiderivative_is_continuous() {
+        let c = array![[1.0, 1.0], [0.0, 0.0], [0.0, 1.0]];
+        let pp = PPoly::<f64>::new(c, array![0.0, 1.0, 2.0], None).expect("PPoly::new");
+        let anti = pp.antiderivative(1).expect("antiderivative");
+        let at = |x: f64| anti.evaluate_nu(x, 0, None).expect("evaluate");
+        assert_eq!(at(0.0), 0.0);
+        assert!((at(1.0 - 1e-12) - at(1.0)).abs() < 1e-11);
+        // SciPy 1.17.0: PPoly(...).antiderivative()(1.5) = 0.8749999999999999
+        assert!((at(1.5) - 0.875).abs() < 1e-14, "{}", at(1.5));
+        assert!((pp.integrate(0.25, 1.5).expect("integrate") - (at(1.5) - at(0.25))).abs() < 1e-14);
+    }
+
+    #[test]
+    fn test_ppoly_extrapolation_modes() {
+        let c = array![[1.0, 1.0], [0.0, 0.0], [0.0, 1.0]]; // x^2 on [0, 1], (x-1)^2 + 1 on [1, 2]
+        let x = array![0.0, 1.0, 2.0];
+        let q = array![-0.5, 2.5];
+        let open =
+            PPoly::<f64>::with_extrapolate(c.clone(), x.clone(), ExtrapolateMode::Extrapolate)
+                .expect("new");
+        // the end polynomials are continued: (-0.5)^2 and (2.5 - 1)^2 + 1
+        let v = open.__call__(&q.view()).expect("call");
+        assert!(
+            (v[0] - 0.25).abs() < 1e-15 && (v[1] - 3.25).abs() < 1e-15,
+            "{v:?}"
+        );
+        let closed =
+            PPoly::with_extrapolate(c.clone(), x.clone(), ExtrapolateMode::Nan).expect("new");
+        assert!(closed
+            .__call__(&q.view())
+            .expect("call")
+            .iter()
+            .all(|v| v.is_nan()));
+        let periodic =
+            PPoly::with_extrapolate(c.clone(), x.clone(), ExtrapolateMode::Periodic).expect("new");
+        // -0.5 -> 1.5 (second piece), 2.5 -> 0.5 (first piece)
+        let v = periodic.__call__(&q.view()).expect("call");
+        assert!(
+            (v[0] - 1.25).abs() < 1e-15 && (v[1] - 0.25).abs() < 1e-15,
+            "{v:?}"
+        );
+        let error =
+            PPoly::new(c, x, Some(crate::extrapolation::ExtrapolationMethod::Error)).expect("new");
+        assert!(error.__call__(&q.view()).is_err());
+    }
+
     // ── CubicSpline.solve() tests ───────────────────────────────────────────
 
     /// Build a SciPyCubicSpline from simple x/y data.
@@ -1414,10 +1316,21 @@ mod tests {
 
     #[test]
     fn test_cubic_spline_solve_no_root() {
-        // y = x + 10  →  no root in [0, 3]
+        // y = x + 10  ->  no root in [0, 3]; like SciPy's `cs.solve(0)` (extrapolate=True by
+        // default for a non-periodic spline) the continued end cubic has its root at x = -10,
+        // `extrapolate=False` restricts the roots to the data range.
+        // SciPy 1.17.0: CubicSpline([0, 1, 2, 3], [10, 11, 12, 13]).solve(0) -> [-10.],
+        //               .solve(0, extrapolate=False) -> []
         let spl = make_spline(&[0.0, 1.0, 2.0, 3.0], &[10.0, 11.0, 12.0, 13.0]);
-        let roots = spl.solve(0.0, None, None).expect("solve() failed");
-        assert!(roots.is_empty(), "Expected no roots but found {:?}", roots);
+        let inside = spl.solve(0.0, None, Some(false)).expect("solve() failed");
+        assert!(
+            inside.is_empty(),
+            "Expected no roots but found {:?}",
+            inside
+        );
+        let all = spl.solve(0.0, None, None).expect("solve() failed");
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert!((all[0] + 10.0).abs() < 1e-9, "{all:?}");
     }
 
     #[test]
@@ -1461,9 +1374,7 @@ mod tests {
             &scirs2_core::ndarray::array![0.0, 1.0, 2.0, 3.0].view(),
             &scirs2_core::ndarray::array![1.0, 1.0, 1.0, 1.0].view(),
             None,
-            Some(SciPyBoundaryCondition::Custom(
-                "periodic boundary".to_string(),
-            )),
+            Some(SciPyBoundaryCondition::Custom("periodic".to_string())),
             None,
         );
         assert!(
@@ -1474,20 +1385,204 @@ mod tests {
     }
 
     #[test]
-    fn test_custom_bc_unknown_falls_back_to_natural() {
-        let spl = SciPyCubicSpline::new(
-            &scirs2_core::ndarray::array![0.0, 1.0, 2.0, 3.0].view(),
-            &scirs2_core::ndarray::array![0.0, 1.0, 4.0, 9.0].view(),
-            None,
-            Some(SciPyBoundaryCondition::Custom(
-                "unknown_bc_type".to_string(),
-            )),
-            None,
-        );
-        assert!(
-            spl.is_ok(),
-            "Unknown custom BC should fall back to natural, not error: {:?}",
-            spl.err()
-        );
+    fn test_custom_bc_unknown_is_rejected() {
+        // SciPy raises ValueError for an unknown bc_type string; the former behaviour of this
+        // test ("falls back to natural") hid the mistake.  Substrings are not recognised either.
+        for desc in ["unknown_bc_type", "periodic boundary", "clamped-ish"] {
+            let spl = SciPyCubicSpline::new(
+                &scirs2_core::ndarray::array![0.0, 1.0, 2.0, 3.0].view(),
+                &scirs2_core::ndarray::array![0.0, 1.0, 4.0, 9.0].view(),
+                None,
+                Some(SciPyBoundaryCondition::Custom(desc.to_string())),
+                None,
+            );
+            assert!(spl.is_err(), "'{desc}' must be rejected");
+        }
+    }
+
+    // ── CubicSpline.antiderivative() / derivative() against SciPy ──────────
+
+    // Reference: scipy 1.17.0
+    //   cs = CubicSpline([0,.7,1.5,2.1,3.4], [.3,-1.2,.8,2.5,.1], bc_type='not-a-knot')
+    //   pts = [0.0,0.35,0.7,1.1,1.5,1.8,2.1,2.75,3.4]
+    //   cs.antiderivative(nu)(pts), cs.derivative(nu)(pts)   # nu = 0..3 / 0..4
+    const REF_X: [f64; 5] = [0.0, 0.7, 1.5, 2.1, 3.4];
+    const REF_Y: [f64; 5] = [0.3, -1.2, 0.8, 2.5, 0.1];
+    const REF_PTS: [f64; 9] = [0.0, 0.35, 0.7, 1.1, 1.5, 1.8, 2.1, 2.75, 3.4];
+    const REF_ANTI: [[f64; 9]; 4] = [
+        [
+            0.3,
+            -1.0296059472834456,
+            -1.2,
+            -0.44482238351810843,
+            0.8,
+            1.7400065922955326,
+            2.5,
+            2.823413322527236,
+            0.10000000000000053,
+        ],
+        [
+            0.0,
+            -0.16682917288980878,
+            -0.5854827753989413,
+            -0.9398747702178305,
+            -0.8760547132752659,
+            -0.4924047697233395,
+            0.14994792364294734,
+            2.0042934508090924,
+            3.160239469833218,
+        ],
+        [
+            0.0,
+            -0.015684318704418634,
+            -0.14566174452735567,
+            -0.4609237022155451,
+            -0.8408286443728155,
+            -1.0531661300138944,
+            -1.1102531212328088,
+            -0.42239552392833724,
+            1.3510805140159314,
+        ],
+        [
+            0.0,
+            -0.0009617805302879185,
+            -0.02486545459002636,
+            -0.14138951062604727,
+            -0.4025716727926767,
+            -0.689552236959384,
+            -1.0188922974034196,
+            -1.583166352406069,
+            -1.323492096733878,
+        ],
+    ];
+    const REF_DER: [[f64; 9]; 5] = [
+        [
+            0.3,
+            -1.0296059472834456,
+            -1.2,
+            -0.44482238351810843,
+            0.8,
+            1.7400065922955326,
+            2.5,
+            2.823413322527236,
+            0.10000000000000053,
+        ],
+        [
+            -5.8034811805805475,
+            -1.968562116233856,
+            0.8205867883731167,
+            2.7276506470181694,
+            3.2688106235542063,
+            2.915616662541338,
+            2.068722726280441,
+            -1.4598793284829352,
+            -7.30612848927178,
+        ],
+        [
+            12.450868983475859,
+            9.462954241362379,
+            6.475039499248901,
+            3.060279793976362,
+            -0.35447991129618095,
+            -2.0001464954562755,
+            -3.645813079616372,
+            -7.211424011963247,
+            -10.777034944310124,
+        ],
+        [
+            -8.536899263181372,
+            -8.536899263181372,
+            -8.536899263181343,
+            -8.536899263181343,
+            -5.485555280533648,
+            -5.485555280533648,
+            -5.485555280533656,
+            -5.485555280533656,
+            -5.485555280533656,
+        ],
+        [0.0; 9],
+    ];
+
+    fn reference_spline() -> SciPyCubicSpline<f64> {
+        make_spline(&REF_X, &REF_Y)
+    }
+
+    #[test]
+    fn test_antiderivative_matches_scipy_for_nu_0_to_3() {
+        let spl = reference_spline();
+        for nu in 0..4usize {
+            let anti = spl
+                .antiderivative(Some(nu))
+                .unwrap_or_else(|e| panic!("antiderivative({nu}) failed: {e}"));
+            for (i, &x) in REF_PTS.iter().enumerate() {
+                let got = anti
+                    .evaluate(x)
+                    .unwrap_or_else(|e| panic!("evaluate failed: {e}"));
+                let want = REF_ANTI[nu][i];
+                assert!(
+                    (got - want).abs() <= 1e-12 * want.abs().max(1.0),
+                    "antiderivative({nu}) at {x}: got {got}, SciPy {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_antiderivative_default_is_first() {
+        let spl = reference_spline();
+        let anti = spl.antiderivative(None).expect("antiderivative(None)");
+        let got = anti.evaluate(2.75).expect("evaluate");
+        assert!((got - REF_ANTI[1][7]).abs() < 1e-12, "got {got}");
+    }
+
+    #[test]
+    fn test_derivative_piecewise_matches_scipy_for_nu_0_to_4_and_beyond() {
+        let spl = reference_spline();
+        for nu in 0..7usize {
+            let der = spl
+                .derivative_piecewise(Some(nu))
+                .unwrap_or_else(|e| panic!("derivative_piecewise({nu}) failed: {e}"));
+            let row = nu.min(4);
+            for (i, &x) in REF_PTS.iter().enumerate() {
+                let got = der
+                    .evaluate(x)
+                    .unwrap_or_else(|e| panic!("evaluate failed: {e}"));
+                let want = REF_DER[row][i];
+                assert!(
+                    (got - want).abs() <= 1e-11 * want.abs().max(1.0),
+                    "derivative({nu}) at {x}: got {got}, SciPy {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_derivative_piecewise_degree_matches_order() {
+        let spl = reference_spline();
+        assert_eq!(spl.derivative_piecewise(Some(1)).expect("d1").degree(), 2);
+        assert_eq!(spl.derivative_piecewise(Some(2)).expect("d2").degree(), 1);
+        assert_eq!(spl.derivative_piecewise(Some(3)).expect("d3").degree(), 0);
+        assert_eq!(spl.derivative_piecewise(Some(4)).expect("d4").degree(), 0);
+    }
+
+    #[test]
+    fn test_derivative_never_returns_a_wrong_object() {
+        // `derivative` returns a `SciPyCubicSpline`, which cannot represent the
+        // quadratic / linear / constant derivatives; it used to hand back a clone of
+        // the spline itself.  nu = 0 is exactly representable, everything else errors.
+        let spl = reference_spline();
+        let same = spl.derivative(Some(0)).expect("derivative(0)");
+        for (i, &x) in REF_PTS.iter().enumerate() {
+            let got = same
+                .__call__(&scirs2_core::ndarray::array![x].view(), None, None)
+                .expect("call")[0];
+            assert!((got - REF_DER[0][i]).abs() < 1e-12, "x={x}: {got}");
+        }
+        for nu in [None, Some(1), Some(2), Some(3), Some(4)] {
+            assert!(
+                spl.derivative(nu).is_err(),
+                "derivative({nu:?}) must not return a cubic spline"
+            );
+        }
     }
 }

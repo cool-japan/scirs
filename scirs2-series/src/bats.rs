@@ -518,15 +518,15 @@ impl BatsModel {
     /// # Returns
     /// A tuple `(forecast, lower, upper)` where each is an `Array1<f64>` of length `h`.
     pub fn predict(&self, h: usize, alpha: f64) -> Result<(Array1<f64>, Array1<f64>, Array1<f64>)> {
-        if !(0.0 < alpha && alpha < 1.0) {
+        if !crate::utils::normal_quantile::in_open_unit(alpha) {
             return Err(TimeSeriesError::InvalidParameter {
                 name: "alpha".to_string(),
-                message: "alpha must be in the open interval (0, 1)".to_string(),
+                message: crate::utils::normal_quantile::open_unit_message("alpha", alpha),
             });
         }
 
         let point = self.forecast(h)?;
-        let z = normal_quantile(1.0 - alpha / 2.0);
+        let z = scirs2_core::numeric::erf::norm_isf(alpha / 2.0);
 
         let mut lower = Vec::with_capacity(h);
         let mut upper = Vec::with_capacity(h);
@@ -1000,67 +1000,6 @@ fn ols_slope(data: &[f64]) -> f64 {
     }
 }
 
-/// Rational approximation to the standard normal quantile (Peter Acklam's method).
-fn normal_quantile(p: f64) -> f64 {
-    if p <= 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if p >= 1.0 {
-        return f64::INFINITY;
-    }
-    if (p - 0.5).abs() < 1e-15 {
-        return 0.0;
-    }
-
-    let a = [
-        -3.969683028665376e+01_f64,
-        2.209460984245205e+02,
-        -2.759285104469687e+02,
-        1.383577518672690e+02,
-        -3.066479806614716e+01,
-        2.506628277459239e+00,
-    ];
-    let b = [
-        -5.447609879822406e+01_f64,
-        1.615858368580409e+02,
-        -1.556989798598866e+02,
-        6.680131188771972e+01,
-        -1.328068155288572e+01,
-    ];
-    let c = [
-        -7.784894002430293e-03_f64,
-        -3.223964580411365e-01,
-        -2.400758277161838e+00,
-        -2.549732539343734e+00,
-        4.374664141464968e+00,
-        2.938163982698783e+00,
-    ];
-    let d = [
-        7.784695709041462e-03_f64,
-        3.224671290700398e-01,
-        2.445134137142996e+00,
-        3.754408661907416e+00,
-    ];
-
-    let p_low = 0.02425_f64;
-    let p_high = 1.0 - p_low;
-
-    if p < p_low {
-        let q = (-2.0 * p.ln()).sqrt();
-        (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
-            / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
-    } else if p <= p_high {
-        let q = p - 0.5;
-        let r = q * q;
-        (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q
-            / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
-    } else {
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
-            / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
-    }
-}
-
 // ──────────────────────────────────────────────────────────────────────────────
 // Tests
 // ──────────────────────────────────────────────────────────────────────────────
@@ -1295,5 +1234,40 @@ mod tests {
         assert_eq!(model.n_obs(), data.len());
         assert_eq!(model.lambda(), None);
         assert!(model.sigma() > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod inverse_normal_tests {
+    use super::*;
+
+    // For a model without Box-Cox, the interval at step k is point +- z * std_k with the same std_k
+    // for every alpha, so the width ratio of two alphas is the ratio of two normal quantiles.
+    // python3 -I -c "from mpmath import mp, mpf, erfinv; mp.dps = 50;
+    //   q = lambda p: mp.sqrt(2) * erfinv(2 * mpf(p) - 1); print(mp.nstr(q(0.975) / q(0.95), 20))"
+    // (mpmath 1.3.0) -> 1.1915734947021387426 (z_0.975 / z_0.95; the old Acklam formula
+    // is accurate to only ~2e-9 relative)
+    #[test]
+    fn predict_interval_width_ratio_is_exact_quantile_ratio() {
+        let data: Vec<f64> = (0..42)
+            .map(|i| 5.0 + (i % 7) as f64 * 0.7 + (i as f64 * 0.37).sin() * 0.3)
+            .collect();
+        let config = BatsConfig {
+            use_box_cox: Some(false),
+            use_trend: Some(false),
+            seasonal_periods: vec![7],
+            ..Default::default()
+        };
+        let model = BatsModel::fit(&data, config).expect("fit");
+        let (_, lo05, hi05) = model.predict(5, 0.05).expect("predict");
+        let (_, lo10, hi10) = model.predict(5, 0.10).expect("predict");
+        let want = 1.1915734947021387_f64;
+        for k in 0..5 {
+            let ratio = (hi05[k] - lo05[k]) / (hi10[k] - lo10[k]);
+            assert!(
+                ((ratio - want) / want).abs() < 1e-12,
+                "k={k}: ratio {ratio}, want {want}"
+            );
+        }
     }
 }

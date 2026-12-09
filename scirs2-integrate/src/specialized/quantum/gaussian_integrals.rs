@@ -23,6 +23,7 @@
 
 use crate::error::{IntegrateError, IntegrateResult};
 use scirs2_core::ndarray::Array2;
+use scirs2_core::numeric::erf::erf;
 use std::f64::consts::PI;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -178,20 +179,6 @@ pub fn boys_fn(n: u32, x: f64) -> f64 {
             }
         }
     }
-}
-
-/// Compute erf(x) using a rational approximation (Abramowitz & Stegun 7.1.26).
-fn erf(x: f64) -> f64 {
-    if x < 0.0 {
-        return -erf(-x);
-    }
-    // Coefficients from A&S 7.1.26
-    let t = 1.0 / (1.0 + 0.3275911 * x);
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    1.0 - poly * (-x * x).exp()
 }
 
 /// Build F_n from F_0 using upward recurrence:
@@ -528,6 +515,30 @@ pub fn normalized_s_gto(center: [f64; 3], exponent: f64) -> GaussianBasis {
 mod tests {
     use super::*;
 
+    /// Boys function F_0 at small x, where `F_0(x) = sqrt(pi/(4x)) erf(sqrt x)`
+    /// needs `erf` accurate to *relative* precision for tiny arguments.
+    ///
+    /// References (mpmath 1.3.0):
+    /// ```text
+    /// mpmath.quad(lambda t: mpmath.exp(-x*t*t), [0, 1])
+    /// x=1e-6 -> 0.99999966666676667 ;  x=1e-5 -> 0.99999666667666664
+    /// ```
+    /// The old A&S 7.1.26 `erf` has ~1e-9 absolute error at `erf(1e-3)`, which the
+    /// `1/sqrt(x)` prefactor amplifies to ~1e-5 relative error in F_0.
+    #[test]
+    fn boys_f0_small_argument_matches_mpmath() {
+        for (x, want) in [
+            (1e-6_f64, 0.999_999_666_666_766_7_f64),
+            (1e-5_f64, 0.999_996_666_676_666_6_f64),
+        ] {
+            let got = boys_fn(0, x);
+            assert!(
+                ((got - want) / want).abs() < 1e-12,
+                "x = {x:e}: got {got:.17}, want {want:.17}"
+            );
+        }
+    }
+
     const ORIGIN: [f64; 3] = [0.0, 0.0, 0.0];
 
     fn s_gto(center: [f64; 3], zeta: f64) -> GaussianBasis {
@@ -669,11 +680,12 @@ mod tests {
 
     #[test]
     fn test_boys_f0_known_value() {
-        // F_0(1.0) = sqrt(pi/4) * erf(1) ≈ 0.74682413...
+        // F_0(1.0) = sqrt(pi/4) * erf(1) = 0.74682413281242703 (true value)
+        // mpmath 1.3.0: mpmath.quad(lambda t: mpmath.exp(-t*t), [0, 1])
         let f = boys_fn(0, 1.0);
-        let expected = (PI / 4.0).sqrt() * erf(1.0);
+        let expected = 0.746_824_132_812_427_f64;
         assert!(
-            (f - expected).abs() < 1e-8,
+            (f - expected).abs() < 1e-15,
             "F_0(1.0) = {f}, expected {expected}"
         );
     }

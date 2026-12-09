@@ -483,31 +483,15 @@ pub mod lookup_tables {
 pub mod poly_approx {
     use super::*;
 
-    /// Coefficients for erf(x) approximation on [0, 1]
-    const ERF_COEFFS: &[f64] = &[
-        std::f64::consts::FRAC_2_SQRT_PI, // 2/sqrt(π)
-        -0.3761263890318376,              // -(2/sqrt(π)) * (1/3)
-        0.1128379167095513,               // (2/sqrt(π)) * (1/10)
-        -0.0268661098637320,              // -(2/sqrt(π)) * (1/42)
-        0.0052308506508171,               // (2/sqrt(π)) * (1/216)
-    ];
-
-    /// Fast polynomial approximation for erf(x) on [0, 1]
+    /// Error function.
+    ///
+    /// Formerly a 5-term Maclaurin polynomial valid only on [0, 1] (with one
+    /// mis-rounded coefficient, error ~4e-4 at x = 1) that returned ±1 for
+    /// |x| > 1 (error 0.16 at x = 1); it now delegates to the accurate kernel
+    /// [`crate::erf::erf`] (fdlibm, < 1 ulp), which is itself a short rational
+    /// approximation per interval.
     pub fn erf_approx(x: f64) -> f64 {
-        if x.abs() > 1.0 {
-            return if x > 0.0 { 1.0 } else { -1.0 };
-        }
-
-        let x2 = x * x;
-        let mut result = 0.0;
-        let mut power = x;
-
-        for &coeff in ERF_COEFFS {
-            result += coeff * power;
-            power *= x2;
-        }
-
-        result
+        crate::erf::erf(x)
     }
 
     /// Coefficients for exp(-x²) approximation
@@ -933,8 +917,18 @@ mod tests {
     #[test]
     fn test_polynomial_approximations() {
         // Test erf approximation
-        assert_relative_eq!(poly_approx::erf_approx(0.0), 0.0, epsilon = 1e-3);
-        assert_relative_eq!(poly_approx::erf_approx(0.5), 0.5205, epsilon = 1e-2);
+        assert_eq!(poly_approx::erf_approx(0.0), 0.0);
+        // erf(0.5) = 0.5204998778130465377..., erf(2) = 0.9953222650189527342...
+        assert_relative_eq!(
+            poly_approx::erf_approx(0.5),
+            0.520_499_877_813_046_5,
+            epsilon = 1e-15
+        );
+        assert_relative_eq!(
+            poly_approx::erf_approx(2.0),
+            0.995_322_265_018_952_7,
+            epsilon = 1e-15
+        );
 
         // Test exp(-x²) approximation
         assert_relative_eq!(poly_approx::exp_neg_x2_approx(0.0), 1.0, epsilon = 1e-10);

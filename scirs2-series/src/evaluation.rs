@@ -801,42 +801,11 @@ fn newey_west_variance<F: Float + FromPrimitive>(
     }
 }
 
-/// Two-sided p-value from standard normal using rational approximation
-/// (Abramowitz & Stegun approximation for the normal CDF)
+/// Two-sided p-value from the standard normal distribution, `2 * (1 - Phi(|z|))`,
+/// computed through the survival function so the far tail keeps relative accuracy.
 fn two_sided_normal_p<F: Float + FromPrimitive>(z: F) -> F {
-    let abs_z = z.abs();
-    let one = F::one();
-    let two = F::from_f64(2.0).unwrap_or(one + one);
-
-    // For very large |z|, return 0
-    let threshold = F::from_f64(8.0).unwrap_or(F::from_f64(8.0).unwrap_or(one));
-    if abs_z > threshold {
-        return F::zero();
-    }
-
-    // Abramowitz & Stegun 26.2.17 approximation
-    let p = F::from_f64(0.2316419).unwrap_or(F::zero());
-    let b1 = F::from_f64(0.319381530).unwrap_or(F::zero());
-    let b2 = F::from_f64(-0.356563782).unwrap_or(F::zero());
-    let b3 = F::from_f64(1.781477937).unwrap_or(F::zero());
-    let b4 = F::from_f64(-1.821255978).unwrap_or(F::zero());
-    let b5 = F::from_f64(1.330274429).unwrap_or(F::zero());
-
-    let inv_sqrt_2pi = F::from_f64(0.39894228040143268).unwrap_or(F::zero());
-
-    let t = one / (one + p * abs_z);
-    let t2 = t * t;
-    let t3 = t2 * t;
-    let t4 = t3 * t;
-    let t5 = t4 * t;
-
-    let poly = b1 * t + b2 * t2 + b3 * t3 + b4 * t4 + b5 * t5;
-    let pdf = inv_sqrt_2pi * (-abs_z * abs_z / two).exp();
-
-    let tail_prob = pdf * poly;
-
-    // Two-sided
-    two * tail_prob
+    let two = F::from_f64(2.0).unwrap_or_else(|| F::one() + F::one());
+    two * scirs2_core::numeric::erf::norm_sf_generic(z.abs())
 }
 
 /// Check that two arrays have the same length
@@ -1200,5 +1169,33 @@ mod tests {
         let forecast: Array1<f32> = array![1.1f32, 2.2, 2.8];
         let result = mae(&actual, &forecast);
         assert!(result.is_ok());
+    }
+}
+
+#[cfg(test)]
+mod erf_tail_tests {
+    use super::*;
+
+    fn assert_rel(actual: f64, expected: f64, what: &str) {
+        let rel = ((actual - expected) / expected).abs();
+        assert!(
+            rel < 1e-12,
+            "{what}: got {actual:e}, expected {expected:e}, rel err {rel:e}"
+        );
+    }
+
+    // scipy.stats: float(2*norm.sf(8.5)) -> 1.8959069644406503e-17
+    #[test]
+    fn two_sided_normal_p_far_tail_matches_scipy() {
+        assert_rel(
+            two_sided_normal_p(8.5_f64),
+            1.8959069644406503e-17,
+            "p(8.5)",
+        );
+        assert_rel(
+            two_sided_normal_p(-8.5_f64),
+            1.8959069644406503e-17,
+            "p(-8.5)",
+        );
     }
 }

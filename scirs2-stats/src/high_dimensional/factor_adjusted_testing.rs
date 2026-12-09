@@ -73,49 +73,11 @@ pub struct FactorAdjustedResult<F: Float> {
 // Normal / t-distribution utilities
 // ============================================================================
 
-/// Standard normal CDF via rational approximation (Abramowitz & Stegun 26.2.17)
-fn normal_cdf<F: Float + FromPrimitive>(x: F) -> F {
-    // Use erfc approximation: Φ(x) = 0.5 * erfc(-x / sqrt(2))
-    let sqrt2 = F::from_f64(std::f64::consts::SQRT_2).unwrap_or(F::one());
-    let half = F::from_f64(0.5).unwrap_or(F::one());
-    half * erfc_approx(-x / sqrt2)
-}
-
-/// Complementary error function via continued fraction / Horner approximation
-fn erfc_approx<F: Float + FromPrimitive>(x: F) -> F {
-    // Approximation good to ~6 significant digits for all x
-    // erfc(x) ≈ 1 - erf(x), erf(x) via Horner polynomial (Abramowitz & Stegun 7.1.26)
-    let one = F::one();
-    let zero = F::zero();
-    let two = F::from_f64(2.0).unwrap_or(one);
-
-    if x < zero {
-        return two - erfc_approx(-x);
-    }
-
-    // For large x, use asymptotic: erfc(x) ≈ exp(-x²) / (x * sqrt(π)) * ...
-    let x_f64 = x.to_f64().unwrap_or(0.0);
-    if x_f64 > 5.0 {
-        // Extremely small, treat as 0
-        return zero;
-    }
-
-    // Horner polynomial approximation (AS 7.1.26)
-    let t = one / (one + F::from_f64(0.3275911).unwrap_or(one) * x);
-    let a1 = F::from_f64(0.254829592).unwrap_or(one);
-    let a2 = F::from_f64(-0.284496736).unwrap_or(one);
-    let a3 = F::from_f64(1.421413741).unwrap_or(one);
-    let a4 = F::from_f64(-1.453152027).unwrap_or(one);
-    let a5 = F::from_f64(1.061405429).unwrap_or(one);
-    let poly = t * (a1 + t * (a2 + t * (a3 + t * (a4 + t * a5))));
-    poly * (-(x * x)).exp()
-}
-
 /// Two-tailed p-value from standard normal: 2 * Φ(-|z|)
 fn normal_two_sided_pvalue<F: Float + FromPrimitive>(z: F) -> F {
     let two = F::from_f64(2.0).unwrap_or(F::one());
     let abs_z = if z < F::zero() { -z } else { z };
-    let p = two * (F::one() - normal_cdf(abs_z));
+    let p = two * scirs2_core::numeric::erf::norm_sf_generic(abs_z);
     // Clamp to [0, 1]
     if p < F::zero() {
         F::zero()

@@ -607,7 +607,7 @@ fn partial_correlation_test(
     let z_stat = 0.5 * ((1.0 + clamped) / (1.0 - clamped)).ln() * df.sqrt();
 
     // Two-sided p-value
-    let p_value = 2.0 * (1.0 - normal_cdf(z_stat.abs()));
+    let p_value = 2.0 * normal_sf(z_stat.abs());
     Ok(p_value)
 }
 
@@ -879,24 +879,7 @@ fn gen_combinations_rec(
 // Standard normal CDF
 // ---------------------------------------------------------------------------
 
-fn normal_cdf(x: f64) -> f64 {
-    0.5 * (1.0 + erf(x / std::f64::consts::SQRT_2))
-}
-
-fn erf(x: f64) -> f64 {
-    let a1 = 0.254_829_592;
-    let a2 = -0.284_496_736;
-    let a3 = 1.421_413_741;
-    let a4 = -1.453_152_027;
-    let a5 = 1.061_405_429;
-    let p = 0.327_591_1;
-
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let x = x.abs();
-    let t = 1.0 / (1.0 + p * x);
-    let y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * (-x * x).exp();
-    sign * y
-}
+use scirs2_core::numeric::erf::norm_sf as normal_sf;
 
 /// Chi-squared(1) p-value
 fn chi_squared_p_value_1df(chi2: f64) -> f64 {
@@ -904,8 +887,8 @@ fn chi_squared_p_value_1df(chi2: f64) -> f64 {
         return 1.0;
     }
     // chi2(1) CDF = 2 * Phi(sqrt(chi2)) - 1
-    // p-value = 1 - CDF = 2 * (1 - Phi(sqrt(chi2)))
-    2.0 * (1.0 - normal_cdf(chi2.sqrt()))
+    // p-value = 1 - CDF = 2 * (1 - Phi(sqrt(chi2))) = 2 * sf(sqrt(chi2))
+    2.0 * normal_sf(chi2.sqrt())
 }
 
 // ---------------------------------------------------------------------------
@@ -923,7 +906,7 @@ pub fn fisher_z_transform(r: f64, n: usize, cond_size: usize) -> (f64, f64) {
     let df = n as f64 - cond_size as f64 - 3.0;
     let z_stat = if df > 0.0 { z * df.sqrt() } else { 0.0 };
     let p_value = if df > 0.0 {
-        2.0 * (1.0 - normal_cdf(z_stat.abs()))
+        2.0 * normal_sf(z_stat.abs())
     } else {
         1.0
     };
@@ -1196,5 +1179,22 @@ mod tests {
         assert!(graph.has_edge(0, 2), "Should have X0-X2 edge");
         assert!(graph.has_edge(1, 3), "Should have X1-X3 edge");
         assert!(graph.has_edge(2, 3), "Should have X2-X3 edge");
+    }
+}
+
+#[cfg(test)]
+mod erf_tail_tests {
+    use super::*;
+
+    // scipy.stats: float(chi2.sf(64, 1)) -> 1.2441921148543578e-15 (= 2 * norm.sf(8))
+    #[test]
+    fn chi_squared_1df_p_value_far_tail_matches_scipy() {
+        let expected = 1.2441921148543578e-15_f64;
+        let actual = chi_squared_p_value_1df(64.0);
+        let rel = ((actual - expected) / expected).abs();
+        assert!(
+            rel < 1e-12,
+            "got {actual:e}, expected {expected:e}, rel {rel:e}"
+        );
     }
 }

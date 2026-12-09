@@ -585,24 +585,10 @@ pub fn diebold_mariano_test(e1: &[f64], e2: &[f64], squared: bool, h: usize) -> 
 // Utility: standard normal survival function
 // ============================================================
 
-/// Approximate standard normal survival function P(Z > z).
+/// Standard normal survival function P(Z > z), accurate in the far upper tail
+/// (see `scirs2_core::numeric::erf`).
 pub(crate) fn standard_normal_sf(z: f64) -> f64 {
-    // Hart's rational approximation to erfc
-    0.5 * erfc_approx(z / std::f64::consts::SQRT_2)
-}
-
-/// Approximate complementary error function via Horner form.
-fn erfc_approx(x: f64) -> f64 {
-    if x < 0.0 {
-        return 2.0 - erfc_approx(-x);
-    }
-    // Abramowitz & Stegun 7.1.26 polynomial approximation, max error |ε| < 1.5e-7
-    let t = 1.0 / (1.0 + 0.3275911 * x);
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    (-x * x).exp() * poly
+    scirs2_core::numeric::erf::norm_sf(z)
 }
 
 // ============================================================
@@ -821,5 +807,26 @@ mod tests {
         // P(Z > 1.96) ≈ 0.025
         let p2 = standard_normal_sf(1.96);
         assert!((p2 - 0.025).abs() < 0.001, "P(Z>1.96) ≈ 0.025, got {p2}");
+    }
+}
+
+#[cfg(test)]
+mod erf_tail_tests {
+    use super::*;
+
+    fn assert_rel(actual: f64, expected: f64, what: &str) {
+        let rel = ((actual - expected) / expected).abs();
+        assert!(
+            rel < 1e-12,
+            "{what}: got {actual:e}, expected {expected:e}, rel err {rel:e}"
+        );
+    }
+
+    // Truth: python3 -c "from scipy.stats import norm; print(repr(float(norm.sf(8.0))))" -> 6.22096057427174e-16
+    #[test]
+    fn standard_normal_sf_far_tail_matches_scipy() {
+        assert_rel(standard_normal_sf(8.0), 6.22096057427174e-16, "sf(8)");
+        // scipy.stats.norm.sf(10.0)
+        assert_rel(standard_normal_sf(10.0), 7.619853024160474e-24, "sf(10)");
     }
 }

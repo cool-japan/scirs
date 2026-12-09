@@ -9,23 +9,25 @@
 
 `scirs2-core` provides the essential utilities, abstractions, and optimizations shared by every SciRS2 module. It enforces the SciRS2 POLICY: only `scirs2-core` uses external dependencies directly; all other crates consume re-exports and abstractions from this crate.
 
-**Tests:** 3024/3025 passing (default features), 4540/4540 passing (`--all-features`) — as of 2026-07-15.
+**Tests:** 4245 passed, 1 skipped (default features); 4703 passed, 1 skipped (`--all-features`) — `cargo nextest`, 2026-12-08, 0 failed; 557 doc tests pass.
+
+**0.6.6:** new always-compiled `numeric::erf` module (`erf`, `erfc`, `norm_cdf`, `norm_sf`, `norm_pdf` plus the inverses `erfinv`, `erfcinv`, `norm_ppf`, `norm_isf`, each with `_f32` and `_generic` variants) and `numeric::gammainc` (double-precision regularized incomplete gamma functions and the exact chi-square `chi2_sf` / `chi2_isf`), the single kernels now shared by `scirs2-special`, `scirs2-stats`, `scirs2-series`, `scirs2-signal` and others. `parallel_ops` now compiles with or without the `parallel` feature (which also fixes `scirs2-sparse` with default features off), and `parallel_tree_reduce` no longer returns wrong results with `parallel` enabled. `libm` is a regular dependency, the `validation` feature no longer depends on `statrs`, and the crate is adapted to wgpu 31, sysinfo 0.40 and `cached` 4.
 
 ## Installation
 
 ```toml
 [dependencies]
-scirs2-core = "0.6.5"
+scirs2-core = "0.6.6"
 ```
 
 With optional feature flags:
 
 ```toml
 [dependencies]
-scirs2-core = { version = "0.6.5", features = ["validation", "simd", "parallel", "gpu"] }
+scirs2-core = { version = "0.6.6", features = ["validation", "simd", "parallel", "gpu"] }
 ```
 
-## Features (v0.6.5)
+## Features (v0.6.6)
 
 ### Performance
 

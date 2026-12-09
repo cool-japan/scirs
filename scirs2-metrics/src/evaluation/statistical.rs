@@ -5,6 +5,7 @@
 
 use scirs2_core::ndarray::ArrayStatCompat;
 use scirs2_core::ndarray::{Array, Array1, Array2, ArrayBase, Data, Ix1, Ix2};
+use scirs2_core::numeric::gammainc::chi2_sf;
 use scirs2_core::numeric::Float;
 use scirs2_core::random::{random, rngs::StdRng, Rng, RngExt, SeedableRng};
 use std::cmp::Ordering;
@@ -104,7 +105,7 @@ where
     let statistic = statistic.powi(2) / (b + c);
 
     // Calculate p-value from chi-squared distribution with 1 degree of freedom
-    let p_value = 1.0 - chi2_cdf(statistic, 1);
+    let p_value = chi2_sf(statistic, 1.0);
 
     Ok(p_value)
 }
@@ -124,6 +125,13 @@ where
 ///
 /// * A tuple containing the Q statistic and the corresponding p-value
 ///
+/// With `G_j` the number of samples model `j` gets right, `L_i` the number of
+/// models that get sample `i` right and `N` the grand total,
+/// `Q = (k - 1) (k Σ G_j² - N²) / (k N - Σ L_i²)`, compared with the
+/// chi-square distribution with `k - 1` degrees of freedom.  For two models
+/// this is McNemar's statistic without the continuity correction.  When all
+/// models agree on every sample the statistic is `0 / 0`; `(0, 1)` is returned.
+///
 /// # Examples
 ///
 /// ```
@@ -140,6 +148,9 @@ where
 ///
 /// // Run Cochran's Q test
 /// let (q_statistic, p_value) = cochrans_q_test(&binary_predictions).expect("Operation failed");
+/// // Model totals 6, 5, 6: Q = 2/7, p = 0.8669
+/// assert!((q_statistic - 2.0 / 7.0).abs() < 1e-14);
+/// assert!((p_value - 0.86687789975018163).abs() < 1e-12);
 /// ```
 #[allow(dead_code)]
 pub fn cochrans_q_test<T>(
@@ -183,40 +194,32 @@ where
         }
     }
 
-    // Compute row sums (column totals)
-    let mut column_totals = vec![0.0; n];
-    for j in 0..n {
-        for i in 0..k {
-            column_totals[j] += binary_predictions[[i, j]].to_f64().ok_or_else(|| {
+    // G_j: number of samples model j gets right; L_i: number of models that
+    // get sample i right.  Every entry is 0 or 1, so the totals are exact.
+    let mut model_totals = vec![0.0_f64; k];
+    let mut sample_totals = vec![0.0_f64; n];
+    for (i, model_total) in model_totals.iter_mut().enumerate() {
+        for (j, sample_total) in sample_totals.iter_mut().enumerate() {
+            let value = binary_predictions[[i, j]].to_f64().ok_or_else(|| {
                 MetricsError::InvalidInput(
                     "Could not convert binary prediction value to f64".to_string(),
                 )
             })?;
+            *model_total += value;
+            *sample_total += value;
         }
     }
+    let total: f64 = model_totals.iter().sum();
 
-    // Compute model sums (row totals)
-    let mut row_totals = vec![0.0; k];
-    for i in 0..k {
-        for j in 0..n {
-            row_totals[i] += binary_predictions[[i, j]].to_f64().ok_or_else(|| {
-                MetricsError::InvalidInput(
-                    "Could not convert binary prediction value to f64".to_string(),
-                )
-            })?;
-        }
-    }
-
-    // Compute overall total
-    let total: f64 = row_totals.iter().sum();
-
-    // Compute Q statistic
+    // Q = (k - 1) (k sum_j G_j^2 - N^2) / (k N - sum_i L_i^2)
     let k_f64 = k as f64;
-    let row_totals_squared_sum: f64 = row_totals.iter().map(|&x| x.powi(2)).sum();
-    let column_totals_squared_sum: f64 = column_totals.iter().map(|&x| x.powi(2)).sum();
+    let model_totals_squared_sum: f64 = model_totals.iter().map(|&g| g * g).sum();
+    let sample_totals_squared_sum: f64 = sample_totals.iter().map(|&l| l * l).sum();
 
-    let numerator = (k_f64 - 1.0) * (k_f64 * column_totals_squared_sum - total.powi(2));
-    let denominator = k_f64 * total - row_totals_squared_sum;
+    let numerator = (k_f64 - 1.0) * (k_f64 * model_totals_squared_sum - total * total);
+    // k N - sum_i L_i^2 = sum_i L_i (k - L_i): zero exactly when every sample is
+    // answered the same way by all models, and then the numerator is zero too.
+    let denominator = k_f64 * total - sample_totals_squared_sum;
 
     let q_statistic = if denominator > 0.0 {
         numerator / denominator
@@ -225,7 +228,7 @@ where
     };
 
     // Calculate p-value from chi-squared distribution with k-1 degrees of freedom
-    let p_value = 1.0 - chi2_cdf(q_statistic, k - 1);
+    let p_value = chi2_sf(q_statistic, (k - 1) as f64);
 
     Ok((q_statistic, p_value))
 }
@@ -557,7 +560,7 @@ where
     };
 
     // Calculate two-sided p-value from standard normal distribution
-    let p_value = 2.0 * (1.0 - normal_cdf(z, 0.0, 1.0));
+    let p_value = 2.0 * scirs2_core::numeric::erf::norm_sf(z);
 
     Ok((w, p_value))
 }
@@ -714,35 +717,6 @@ where
     Ok((lower, point_estimate, upper))
 }
 
-/// Approximate CDF of the chi-squared distribution
-///
-/// # Arguments
-///
-/// * `x` - Value at which to evaluate the CDF
-/// * `df` - Degrees of freedom
-///
-/// # Returns
-///
-/// * CDF value at x
-#[allow(dead_code)]
-fn chi2_cdf(x: f64, df: usize) -> f64 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-
-    if df == 0 {
-        return 1.0;
-    }
-
-    let df_f64 = df as f64;
-
-    // Use gamma function approximation
-    let k = df_f64 / 2.0;
-
-    // Lower incomplete gamma function divided by gamma function
-    incomplete_gamma(k, x / 2.0) / gamma(k)
-}
-
 /// Approximate CDF of the F distribution
 ///
 /// # Arguments
@@ -768,65 +742,6 @@ fn f_cdf(x: f64, d1: usize, d2: usize) -> f64 {
     let w = v + d2_f64;
 
     incomplete_beta(d1_f64 / 2.0, d2_f64 / 2.0, v / w)
-}
-
-/// Approximate CDF of the normal distribution
-///
-/// # Arguments
-///
-/// * `x` - Value at which to evaluate the CDF
-/// * `mu` - Mean
-/// * `sigma` - Standard deviation
-///
-/// # Returns
-///
-/// * CDF value at x
-#[allow(dead_code)]
-fn normal_cdf(x: f64, mu: f64, sigma: f64) -> f64 {
-    if sigma <= 0.0 {
-        if x < mu {
-            return 0.0;
-        } else {
-            return 1.0;
-        }
-    }
-
-    // Standardize x
-    let z = (x - mu) / sigma;
-
-    // Use error function
-    0.5 * (1.0 + erf(z / std::f64::consts::SQRT_2))
-}
-
-/// Approximation of the error function
-///
-/// # Arguments
-///
-/// * `x` - Value at which to evaluate the error function
-///
-/// # Returns
-///
-/// * Error function value at x
-#[allow(dead_code)]
-fn erf(x: f64) -> f64 {
-    // Early return for zero
-    if x == 0.0 {
-        return 0.0;
-    }
-
-    // Handle sign
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let x = x.abs();
-
-    // Abramowitz and Stegun approximation
-    let t = 1.0 / (1.0 + 0.3275911 * x);
-    let y = 1.0
-        - ((((1.061405429 * t + -1.453152027) * t + 1.421413741) * t + -0.284496736) * t
-            + 0.254829592)
-            * t
-            * (-sign * x * x).exp();
-
-    sign * y
 }
 
 /// Gamma function approximation (Lanczos approximation)
@@ -867,67 +782,6 @@ fn gamma(x: f64) -> f64 {
 
     // Use sqrt(2*PI) constant
     std::f64::consts::TAU.sqrt() * t.powf(y - 0.5) * (-t).exp() * result
-}
-
-/// Incomplete gamma function approximation
-///
-/// # Arguments
-///
-/// * `a` - Shape parameter
-/// * `x` - Upper limit of integration
-///
-/// # Returns
-///
-/// * Incomplete gamma function value
-#[allow(dead_code)]
-fn incomplete_gamma(a: f64, x: f64) -> f64 {
-    if x <= 0.0 || a <= 0.0 {
-        return 0.0;
-    }
-
-    // Two algorithms: series expansion for small x and continued fraction for large x
-    if x < a + 1.0 {
-        // Series expansion
-        let mut result = 1.0;
-        let mut term = 1.0;
-        let mut n = 1.0;
-
-        while n < 100.0 {
-            term *= x / (a + n);
-            result += term;
-
-            if term.abs() < 1e-10 {
-                break;
-            }
-
-            n += 1.0;
-        }
-
-        result * x.powf(a) * (-x).exp() / gamma(a)
-    } else {
-        // Continued fraction
-        let mut b = x + 1.0 - a;
-        let mut c = 1.0 / 1e-10;
-        let mut d = 1.0 / b;
-        let mut h = d;
-
-        for i in 1..100 {
-            let i_f64 = i as f64;
-            let a_plus_i = a + i_f64 - 1.0;
-
-            b += 2.0;
-            d = 1.0 / (b - a_plus_i * d);
-            c = b - a_plus_i / c;
-            let del = c * d;
-            h *= del;
-
-            if (del - 1.0).abs() < 1e-10 {
-                break;
-            }
-        }
-
-        h * x.powf(a) * (-x).exp() / gamma(a)
-    }
 }
 
 /// Incomplete beta function approximation
@@ -1184,5 +1038,114 @@ mod tests {
 
         // Check that point estimate is between bounds
         assert!(lower <= point_estimate && point_estimate <= upper);
+    }
+
+    // ---- Exact chi-square p-value reference tests -------------------------
+    //
+    // References generated with Python (SciPy 1.17.0 / NumPy 2.4.2 / mpmath 1.3.0):
+    //   from mpmath import mp, mpf, gammainc; mp.dps = 40
+    //   sf = lambda x, df: gammainc(mpf(df)/2, mpf(x)/2, mp.inf, regularized=True)  # == chi2.sf
+    //   McNemar: d = max(|b-c| - (1 if corr else 0), 0); stat = d*d/(b+c); p = sf(stat, 1)
+    //   Cochran Q: Q = (k-1)(k*sum(C^2) - T^2) / (k*T - sum(R^2)); p = sf(Q, k-1)
+    //   (C = column totals, R = row totals, T = grand total)
+
+    fn assert_rel_close(actual: f64, expected: f64, tol: f64, what: &str) {
+        let rel = ((actual - expected) / expected).abs();
+        assert!(
+            rel <= tol,
+            "{what}: actual {actual:e}, expected {expected:e}, rel err {rel:e}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::excessive_precision)]
+    fn test_mcnemars_test_matches_scipy_chi2_sf() {
+        // (b, c, correction, expected p = chi2.sf(stat, 1))
+        let cases: [(f64, f64, bool, f64); 8] = [
+            (5.0, 15.0, false, 0.025347318677468263932), // stat 5.0
+            (5.0, 15.0, true, 0.044171344908442619564),  // stat 4.05
+            (10.0, 5.0, true, 0.30169958247834792783),   // stat 1.0666666666666667
+            (10.0, 5.0, false, 0.19670560245894687901),  // stat 1.6666666666666667
+            (30.0, 5.0, false, 0.000023812376847743386268), // stat 17.857142857142858
+            (3.0, 150.0, false, 1.4291955238406385267e-32), // stat 141.23529411764707
+            (3.0, 150.0, true, 3.7485158716138059779e-32), // stat 139.3202614379085
+            (2.0, 400.0, true, 2.9440094813584129278e-87), // stat 392.0621890547264
+        ];
+        for (b, c, corr, expected) in cases {
+            let table = array![[20.0, b], [c, 20.0]];
+            let p = mcnemars_test(&table, corr).expect("mcnemars_test failed");
+            assert_rel_close(
+                p,
+                expected,
+                1e-12,
+                &format!("mcnemar b={b} c={c} corr={corr}"),
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::excessive_precision)]
+    fn test_cochrans_q_test_matches_textbook_statistic() {
+        // Rows are models, columns are samples.  With G_j the total of model j,
+        // L_i the total of sample i and N the grand total,
+        //   Q = (k-1) (k sum_j G_j^2 - N^2) / (k N - sum_i L_i^2),
+        //   p = chi2.sf(Q, k-1).
+        // Matrices, Q (an exact fraction) and p (mpmath, 40 digits) are the output of
+        // scripts/reference_values/gen_metrics_cochran_q.py, which also checks the
+        // second form k (k-1) sum_j (G_j - N/k)^2 / sum_i L_i (k - L_i) and, for
+        // k = 2, McNemar's (b - c)^2 / (b + c).
+        let doc = array![
+            [1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0]
+        ];
+        let skewed = array![
+            [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0],
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0]
+        ];
+        let pair = array![
+            [
+                1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+                0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0
+            ],
+            [
+                0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0,
+                0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0
+            ]
+        ];
+        // (matrix, Q, p)
+        let cases: Vec<(Array2<f64>, f64, f64)> = vec![
+            (doc, 2.0 / 7.0, 0.86687789975018163),
+            (skewed, 15.0, 0.0018166489665723232),
+            (pair.clone(), 27.0 / 5.0, 0.020136751550346345),
+        ];
+        for (idx, (m, q_expected, p_expected)) in cases.iter().enumerate() {
+            let (q, p) = cochrans_q_test(m).expect("cochrans_q_test failed");
+            assert_rel_close(q, *q_expected, 1e-14, &format!("cochran Q case {idx}"));
+            assert_rel_close(p, *p_expected, 1e-12, &format!("cochran p case {idx}"));
+        }
+
+        // With two models Cochran's Q is McNemar's statistic without the
+        // continuity correction: b = 12 and c = 3 discordant samples in `pair`.
+        let (_, p_pair) = cochrans_q_test(&pair).expect("cochrans_q_test failed");
+        let table = array![[0.0, 12.0], [3.0, 0.0]];
+        let p_mcnemar = mcnemars_test(&table, false).expect("mcnemars_test failed");
+        assert_rel_close(p_pair, p_mcnemar, 1e-14, "cochran vs mcnemar p-value");
+    }
+
+    #[test]
+    fn test_cochrans_q_test_without_discordant_samples() {
+        // Every sample is answered the same way by all models: the statistic is
+        // 0 / 0 and there is no evidence of a difference.
+        let identical = array![
+            [1.0, 0.0, 1.0, 1.0, 0.0],
+            [1.0, 0.0, 1.0, 1.0, 0.0],
+            [1.0, 0.0, 1.0, 1.0, 0.0]
+        ];
+        let (q, p) = cochrans_q_test(&identical).expect("cochrans_q_test failed");
+        assert_eq!(q, 0.0);
+        assert_eq!(p, 1.0);
     }
 }

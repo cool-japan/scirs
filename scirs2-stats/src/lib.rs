@@ -46,7 +46,7 @@
 //! Add to your `Cargo.toml`:
 //! ```toml
 //! [dependencies]
-//! scirs2-stats = "0.6.5"
+//! scirs2-stats = "0.6.6"
 //! ```
 //!
 //! ```rust
@@ -204,8 +204,8 @@
 //!
 //! ## 🔒 Version Information
 //!
-//! - **Version**: 0.6.5
-//! - **Release Date**: July 16, 2026
+//! - **Version**: 0.6.6
+//! - **Release Date**: 2026-12-09
 //! - **MSRV** (Minimum Supported Rust Version): 1.70.0
 //! - **Documentation**: [docs.rs/scirs2-stats](https://docs.rs/scirs2-stats)
 //! - **Repository**: [github.com/cool-japan/scirs](https://github.com/cool-japan/scirs)
@@ -1120,6 +1120,9 @@ pub use bootstrap::{
     bca_bootstrap, block_bootstrap_ci, parametric_bootstrap, percentile_bootstrap,
     BcaBootstrapResult, BootstrapCI,
 };
+
+// Crate-private validation of confidence / significance levels
+mod level_validation;
 
 // Core functions for regression analysis
 pub mod regression;

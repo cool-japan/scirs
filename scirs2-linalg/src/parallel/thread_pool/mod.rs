@@ -5,11 +5,10 @@
 
 use super::configure_workers;
 use scirs2_core::parallel_ops::*;
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Global thread pool manager
-static INIT: Once = Once::new();
-static mut GLOBAL_POOL: Option<Arc<Mutex<ThreadPoolManager>>> = None;
+static GLOBAL_POOL: OnceLock<Arc<Mutex<ThreadPoolManager>>> = OnceLock::new();
 
 /// Thread pool configuration profiles
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,7 +98,10 @@ impl ThreadPoolManager {
         self
     }
 
-    /// Initialize the thread pool with current settings
+    /// Initialize the global rayon thread pool with current settings.
+    ///
+    /// Only the rayon pool is configured; the pure-Rust backend reads no
+    /// OpenMP/MKL environment variables, so none are written.
     pub fn initialize(&self) -> Result<(), String> {
         let num_threads = self.profile.num_threads();
 
@@ -116,12 +118,6 @@ impl ThreadPoolManager {
         pool_builder
             .build_global()
             .map_err(|e| format!("Failed to initialize thread pool: {e}"))?;
-
-        // Set OpenMP threads for BLAS/LAPACK operations
-        std::env::set_var("OMP_NUM_THREADS", num_threads.to_string());
-
-        // Set MKL threads if using Intel MKL
-        std::env::set_var("MKL_NUM_THREADS", num_threads.to_string());
 
         Ok(())
     }
@@ -154,19 +150,13 @@ pub struct ThreadPoolStats {
 
 /// Get the global thread pool manager
 pub fn global_pool() -> Arc<Mutex<ThreadPoolManager>> {
-    unsafe {
-        INIT.call_once(|| {
-            GLOBAL_POOL = Some(Arc::new(Mutex::new(ThreadPoolManager::new())));
-        });
-        #[allow(static_mut_refs)]
-        GLOBAL_POOL.as_ref().expect("Operation failed").clone()
-    }
+    Arc::clone(GLOBAL_POOL.get_or_init(|| Arc::new(Mutex::new(ThreadPoolManager::new()))))
 }
 
 /// Initialize global thread pool with a specific profile
 pub fn initialize_global_pool(profile: ThreadPoolProfile) -> Result<(), String> {
     let pool = global_pool();
-    let mut manager = pool.lock().expect("Operation failed");
+    let mut manager = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     manager.profile = profile;
     manager.initialize()
 }
@@ -212,9 +202,12 @@ impl AdaptiveThreadPool {
         }
     }
 
-    /// Apply the new thread count
+    /// Apply the new thread count.
+    ///
+    /// The adaptive count is tracked in `current_threads`; this pure-Rust
+    /// backend has no external (OpenMP/MKL) thread setting to update.
     fn apply_thread_count(&self, count: usize) {
-        configure_workers(Some(count));
+        let _ = configure_workers(Some(count));
     }
 
     /// Get current thread count

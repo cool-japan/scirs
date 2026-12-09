@@ -162,7 +162,7 @@ pub mod ensemble {
                 variance =
                     variance / F::from_usize(count).expect("Failed to convert usize to float");
                 let std_dev = variance.sqrt();
-                let margin = std_dev * const_f64::<F>(1.96);
+                let margin = std_dev * crate::utils::normal_quantile::z_95_as::<F>();
                 lower_ci[j] = mean - margin;
                 upper_ci[j] = mean + margin;
             } else {
@@ -341,7 +341,7 @@ pub mod ensemble {
                 variance =
                     variance / F::from_usize(count).expect("Failed to convert usize to float");
                 let std_dev = variance.sqrt();
-                let margin = std_dev * const_f64::<F>(1.96);
+                let margin = std_dev * crate::utils::normal_quantile::z_95_as::<F>();
                 lower_ci[j] = mean - margin;
                 upper_ci[j] = mean + margin;
             } else {
@@ -585,7 +585,7 @@ pub mod ensemble {
                 variance =
                     variance / F::from_usize(count).expect("Failed to convert usize to float");
                 let std_dev = variance.sqrt();
-                let margin = std_dev * const_f64::<F>(1.96);
+                let margin = std_dev * crate::utils::normal_quantile::z_95_as::<F>();
                 lower_ci[j] = mean - margin;
                 upper_ci[j] = mean + margin;
             } else {

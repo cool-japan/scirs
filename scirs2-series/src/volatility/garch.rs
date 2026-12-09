@@ -683,4 +683,63 @@ mod tests {
         let expected = 0.5 * std::f64::consts::PI.ln();
         assert!((ln_gamma(0.5) - expected).abs() < 1e-6);
     }
+
+    fn assert_rel_close(actual: f64, expected: f64, what: &str) {
+        let rel = if expected == 0.0 {
+            actual.abs()
+        } else {
+            ((actual - expected) / expected).abs()
+        };
+        assert!(
+            rel <= 1e-12,
+            "{what}: got {actual:e}, expected {expected:e}, relative error {rel:e}"
+        );
+    }
+
+    /// Deterministic uniform draw in [0, 1).
+    fn pseudo_uniform(state: &mut u64) -> f64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*state >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// Deterministic approximately-normal draw (sum of 12 uniforms minus 6).
+    fn pseudo_normal(state: &mut u64) -> f64 {
+        (0..12).map(|_| pseudo_uniform(state)).sum::<f64>() - 6.0
+    }
+
+    /// `strong == false`: iid noise; `strong == true`: noise multiplied by a
+    /// slowly varying volatility envelope (very strong ARCH effect).
+    fn clustered_series(n: usize, seed: u64, strong: bool) -> Vec<f64> {
+        let mut state = seed;
+        (0..n)
+            .map(|t| {
+                let z = pseudo_normal(&mut state);
+                if strong {
+                    z * (1.5 * (2.0 * std::f64::consts::PI * t as f64 / 150.0).sin()).exp()
+                } else {
+                    z
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ljung_box_squared_p_value_matches_scipy_chi2_sf() {
+        // (strong ARCH?, lags, pinned Q statistic, chi2.sf(Q, lags)); the
+        // reference is the mpmath/SciPy survival function of the Q returned by
+        // `ljung_box_squared` itself.
+        let rows: [(bool, usize, f64, f64); 3] = [
+            (false, 5, 5.686456182440724, 0.3379330289272401),
+            (false, 20, 23.954063494262385, 0.24440452983015362),
+            (true, 10, 393.4044174062053, 2.383516372520369e-78),
+        ];
+        for (strong, lags, ref_q, ref_p) in rows {
+            let series = clustered_series(600, 977, strong);
+            let (q, p) = ljung_box_squared(&series, lags).expect("ljung_box_squared");
+            assert_rel_close(q, ref_q, "pinned Q statistic");
+            assert_rel_close(p, ref_p, "ljung_box_squared p-value");
+        }
+    }
 }

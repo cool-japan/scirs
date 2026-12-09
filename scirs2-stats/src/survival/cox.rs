@@ -15,21 +15,6 @@ use scirs2_core::ndarray::{Array1, Array2};
 // Statistical helper functions
 // ---------------------------------------------------------------------------
 
-fn erf_approx(x: f64) -> f64 {
-    let sign = if x >= 0.0 { 1.0 } else { -1.0 };
-    let x = x.abs();
-    let t = 1.0 / (1.0 + 0.3275911 * x);
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    sign * (1.0 - poly * (-x * x).exp())
-}
-
-fn norm_cdf(z: f64) -> f64 {
-    0.5 * (1.0 + erf_approx(z / std::f64::consts::SQRT_2))
-}
-
 fn lgamma(x: f64) -> f64 {
     let c = [
         0.999_999_999_999_809_93,
@@ -307,7 +292,7 @@ impl CoxPHModel {
             .collect();
         let p_values: Vec<f64> = z_scores
             .iter()
-            .map(|&z| 2.0 * (1.0 - norm_cdf(z.abs())))
+            .map(|&z| 2.0 * scirs2_core::numeric::erf::norm_sf(z.abs()))
             .collect();
 
         // Score test at beta=0: grad^T H^{-1} grad (under H₀)

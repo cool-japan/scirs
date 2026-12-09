@@ -283,11 +283,11 @@ pub fn find_stefan_lambda(st: f64) -> IntegrateResult<f64> {
     Ok(0.5 * (lo + hi))
 }
 
-/// Approximation to the error function erf(x) using Horner's method.
-/// Accurate to about 7 significant figures.
+/// Error function erf(x) (full double precision, via `scirs2-core`).
+///
+/// The `_approx` name is kept for API compatibility.
 pub fn erf_approx(x: f64) -> f64 {
-    // Use libm for accuracy
-    libm::erf(x)
+    scirs2_core::numeric::erf::erf(x)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

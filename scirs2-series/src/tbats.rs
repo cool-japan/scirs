@@ -613,10 +613,10 @@ impl Tbats {
     /// * `h` - Forecast horizon
     /// * `alpha` - Significance level for the interval (e.g., 0.05 for 95% interval)
     pub fn forecast_with_ci(&self, h: usize, alpha: f64) -> Result<ForecastResult> {
-        if !(0.0 < alpha && alpha < 1.0) {
+        if !crate::utils::normal_quantile::in_open_unit(alpha) {
             return Err(TimeSeriesError::InvalidParameter {
                 name: "alpha".to_string(),
-                message: "alpha must be in (0, 1)".to_string(),
+                message: crate::utils::normal_quantile::open_unit_message("alpha", alpha),
             });
         }
 
@@ -624,7 +624,7 @@ impl Tbats {
 
         // Approximate forecast variance grows linearly with horizon
         // (a simplified version of the full state-space variance formula)
-        let z = normal_quantile(1.0 - alpha / 2.0);
+        let z = scirs2_core::numeric::erf::norm_isf(alpha / 2.0);
 
         let mut lower = Vec::with_capacity(h);
         let mut upper = Vec::with_capacity(h);
@@ -759,73 +759,6 @@ fn linear_regression_slope(data: &[f64]) -> (f64, f64) {
     let b = if sxx.abs() > 1e-14 { sxy / sxx } else { 0.0 };
     let a = y_mean - b * t_mean;
     (a, b)
-}
-
-/// Rational approximation to the standard normal quantile function (inverse CDF).
-/// Uses the Beasley-Springer-Moro algorithm.
-fn normal_quantile(p: f64) -> f64 {
-    if p <= 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if p >= 1.0 {
-        return f64::INFINITY;
-    }
-    if (p - 0.5).abs() < 1e-15 {
-        return 0.0;
-    }
-
-    // Peter Acklam's rational approximation to the inverse normal CDF.
-    // Reference: https://web.archive.org/web/20151030215612/http://home.online.no/~pjacklam/notes/invnorm/
-    let a = [
-        -3.969683028665376e+01_f64,
-        2.209460984245205e+02,
-        -2.759285104469687e+02,
-        1.383577518672690e+02,
-        -3.066479806614716e+01,
-        2.506628277459239e+00,
-    ];
-    let b = [
-        -5.447609879822406e+01_f64,
-        1.615858368580409e+02,
-        -1.556989798598866e+02,
-        6.680131188771972e+01,
-        -1.328068155288572e+01,
-    ];
-    let c = [
-        -7.784894002430293e-03_f64,
-        -3.223964580411365e-01,
-        -2.400758277161838e+00,
-        -2.549732539343734e+00,
-        4.374664141464968e+00,
-        2.938163982698783e+00,
-    ];
-    let d = [
-        7.784695709041462e-03_f64,
-        3.224671290700398e-01,
-        2.445134137142996e+00,
-        3.754408661907416e+00,
-    ];
-
-    let p_low = 0.02425_f64;
-    let p_high = 1.0_f64 - p_low;
-
-    if p < p_low {
-        // Lower tail
-        let q = (-2.0 * p.ln()).sqrt();
-        (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
-            / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
-    } else if p <= p_high {
-        // Central region
-        let q = p - 0.5;
-        let r = q * q;
-        (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q
-            / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
-    } else {
-        // Upper tail
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
-            / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
-    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -1071,17 +1004,6 @@ mod tests {
     }
 
     #[test]
-    fn test_normal_quantile() {
-        let z95 = normal_quantile(0.975);
-        assert!(
-            (z95 - 1.96).abs() < 0.01,
-            "z-score for 95% CI should be ~1.96, got {}",
-            z95
-        );
-        assert_eq!(normal_quantile(0.5), 0.0);
-    }
-
-    #[test]
     fn test_box_cox_roundtrip() {
         let vals = [1.0_f64, 2.0, 5.0, 10.0, 100.0];
         for &v in &vals {
@@ -1096,6 +1018,40 @@ mod tests {
                     recovered
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod inverse_normal_tests {
+    use super::*;
+
+    // For a model without Box-Cox, the interval at step k is point +- z * std_k with the same std_k
+    // for every alpha, so the width ratio of two alphas is the ratio of two normal quantiles.
+    // python3 -I -c "from mpmath import mp, mpf, erfinv; mp.dps = 50;
+    //   q = lambda p: mp.sqrt(2) * erfinv(2 * mpf(p) - 1); print(mp.nstr(q(0.975) / q(0.95), 20))"
+    // (mpmath 1.3.0) -> 1.1915734947021387426
+    #[test]
+    fn predict_interval_width_ratio_is_exact_quantile_ratio() {
+        let data: Vec<f64> = (0..40)
+            .map(|i| 5.0 + (i % 4) as f64 * 0.9 + (i as f64 * 0.37).sin() * 0.3)
+            .collect();
+        let config = TbatsConfig {
+            use_box_cox: Some(false),
+            use_trend: Some(false),
+            seasonal_periods: vec![4.0],
+            ..Default::default()
+        };
+        let model = Tbats::fit(&data, config).expect("fit");
+        let (_, lo05, hi05) = model.predict(5, 0.05).expect("predict");
+        let (_, lo10, hi10) = model.predict(5, 0.10).expect("predict");
+        let want = 1.1915734947021387_f64;
+        for k in 0..5 {
+            let ratio = (hi05[k] - lo05[k]) / (hi10[k] - lo10[k]);
+            assert!(
+                ((ratio - want) / want).abs() < 1e-12,
+                "k={k}: ratio {ratio}, want {want}"
+            );
         }
     }
 }

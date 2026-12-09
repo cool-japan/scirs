@@ -5,7 +5,6 @@
 
 use approx::assert_relative_eq;
 use scirs2_special::bessel::spherical::spherical_jn;
-use std::f64;
 
 #[test]
 #[allow(dead_code)]

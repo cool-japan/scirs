@@ -107,7 +107,7 @@ cargo doc --workspace --no-deps --open
 SciRS2 ships a custom Cargo subcommand for verifying project policies:
 
 ```bash
-cargo run -p cargo-scirs2-policy -- check --workspace .
+cargo run -p cargo-scirs2-policy -- scirs2-policy check --workspace .
 ```
 
 This checks for:

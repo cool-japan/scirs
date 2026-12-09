@@ -1,5 +1,11 @@
 # scirs2-special TODO
 
+## Status: v0.6.6 (released 2026-12-09)
+
+**0.6.6:** the real-argument Bessel family (`j0`, `j1`, `jn`, `jv`, `y0`, `y1`, `yn` and the `*e` variants), the error-function family (`erf`/`erfc` were the Abramowitz-Stegun 7.1.26 approximation), the zeta family (including exact `zeta` at the negative odd integers -1 ... -29), the real gamma family (`src/gamma/real_kernels.rs`) and the incomplete-gamma family (`gammainc`/`gammaincc`, `chdtr`/`chdtrc`/`gdtr`/`gdtrc`, which returned `inf`/NaN from shape ~139 / 300 degrees of freedom) are rebuilt as double-precision kernels on the shared `scirs2_core::numeric::{erf, gammainc}`. `gammaln`/`loggamma` return log|Gamma(x)| for negative non-integer x. `statrs` moved to dev-dependencies and `libm` was added. See CHANGELOG.md `[0.6.6]`.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 1288 passed / 0 skipped with default features; 1438 passed / 0 skipped with `--all-features`.
+
 ## v0.3.3 Completed
 
 ### Classical Special Functions

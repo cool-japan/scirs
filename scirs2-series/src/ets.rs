@@ -962,17 +962,17 @@ where
         steps: usize,
         confidence_level: f64,
     ) -> Result<(Array1<F>, Array1<F>, Array1<F>)> {
-        if confidence_level <= 0.0 || confidence_level >= 1.0 {
-            return Err(TimeSeriesError::InvalidParameter {
+        let z = crate::utils::normal_quantile::z_critical(confidence_level).ok_or_else(|| {
+            TimeSeriesError::InvalidParameter {
                 name: "confidence_level".to_string(),
-                message: "Must be between 0 and 1".to_string(),
-            });
-        }
+                message: crate::utils::normal_quantile::open_unit_message(
+                    "confidence_level",
+                    confidence_level,
+                ),
+            }
+        })?;
 
         let point_forecast = self.forecast(steps)?;
-
-        let alpha_half = (1.0 - confidence_level) / 2.0;
-        let z = crate::arima_models::quantile_normal(1.0 - alpha_half);
         let z_f = F::from(z).ok_or_else(|| {
             TimeSeriesError::NumericalInstability("Failed to convert z-score".to_string())
         })?;

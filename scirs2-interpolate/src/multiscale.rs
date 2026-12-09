@@ -1,6 +1,5 @@
 use scirs2_core::ndarray::{Array1, ArrayView1};
 use scirs2_core::numeric::{Float, FromPrimitive};
-use std::collections::HashSet;
 use std::fmt::Debug;
 
 use crate::bspline::{make_lsq_bspline, BSpline};
@@ -9,17 +8,21 @@ use crate::ExtrapolateMode;
 
 /// Multiscale B-spline interpolation with adaptive refinement.
 ///
-/// This implementation uses a hierarchical approach to B-spline interpolation,
-/// starting with a coarse representation and progressively refining it by adding
-/// knots where needed based on error metrics. This allows for more efficient
-/// representation of functions with varying complexity in different regions.
+/// A hierarchy of **least-squares B-spline fits** ([`make_lsq_bspline`]) of the same data on
+/// nested knot vectors: level 0 is a coarse fit on breakpoints at equally spaced data indices, every further
+/// level adds knots at the midpoints of data intervals where the refinement criterion is largest.
+///
+/// Every level is the least-squares spline of the data on its own *clamped* knot vector: the end
+/// points `x[0]` and `x[m-1]` are knots of multiplicity `degree + 1`, so the base interval of
+/// each level is exactly the data interval, and each level's knots contain the previous
+/// level's knots.  Because the spline spaces are nested the sum of squared residuals at the
+/// data never increases from one level to the next.
 ///
 /// Features:
 /// - Starts with a coarse approximation and refines adaptively
 /// - Supports different refinement criteria (error-based, curvature-based)
-/// - Allows for local refinement without affecting the entire domain
-/// - Maintains specified continuity across refinement levels
-/// - Supports different error metrics and thresholds
+/// - Keeps every level (switch with [`MultiscaleBSpline::switch_level`])
+/// - Refinement is limited to `max_levels` levels in total (including level 0)
 #[derive(Debug, Clone)]
 pub struct MultiscaleBSpline<
     T: Float
@@ -75,17 +78,31 @@ impl<
             + std::ops::RemAssign,
     > MultiscaleBSpline<T>
 {
-    /// Creates a new Multiscale B-spline interpolator with adaptive refinement.
+    /// Creates a new multiscale B-spline with a coarse level 0.
+    ///
+    /// Level 0 is the least-squares spline of degree `degree` on the clamped knot vector made of
+    /// `degree + 1` copies of `x[0]`, `initial_knots - 2` interior knots at the data points
+    /// `x[round(i (m - 1) / (initial_knots - 1))]`, `i = 1 ..`, and `degree + 1` copies of
+    /// `x[m-1]`, i.e. `initial_knots` distinct breakpoints with the end points included (equally
+    /// spaced for equally spaced data).  The number of breakpoints is reduced, if
+    /// necessary, so that the fit has no more coefficients than data points.
     ///
     /// # Arguments
     ///
-    /// * `x` - The x-coordinates of the data points, must be strictly increasing
-    /// * `y` - The y-coordinates of the data points
-    /// * `initial_knots` - Number of knots for the initial coarse approximation
+    /// * `x` - The x-coordinates of the data points, must be strictly increasing and finite
+    /// * `y` - The y-coordinates of the data points (finite)
+    /// * `initial_knots` - Number of distinct breakpoints of the coarse level, end points
+    ///   included (at least 2)
     /// * `degree` - Degree of the B-spline (cubic = 3)
-    /// * `max_levels` - Maximum number of refinement levels allowed
-    /// * `error_threshold` - Error threshold for refinement decisions
+    /// * `max_levels` - Maximum number of levels (level 0 included), at least 1
+    /// * `error_threshold` - Error threshold for refinement decisions (finite, non-negative)
     /// * `extrapolate` - How to handle points outside the domain of the data
+    ///
+    /// # Errors
+    ///
+    /// Mismatched lengths, fewer than `degree + 1` points, `x` not strictly increasing, non-finite
+    /// data, `initial_knots < 2`, `max_levels = 0`, an invalid threshold, or a coarse fit that
+    /// violates the Schoenberg-Whitney conditions (large gaps in the data).
     ///
     /// # Returns
     ///
@@ -115,6 +132,28 @@ impl<
                 degree
             )));
         }
+        if max_levels == 0 {
+            return Err(InterpolateError::InvalidValue(
+                "max_levels must be at least 1".to_string(),
+            ));
+        }
+        if initial_knots < 2 {
+            return Err(InterpolateError::InvalidValue(
+                "initial_knots (the number of breakpoints, end points included) must be at least 2"
+                    .to_string(),
+            ));
+        }
+        // written so that NaN is rejected as well
+        if error_threshold.is_nan() || error_threshold < T::zero() {
+            return Err(InterpolateError::InvalidValue(
+                "error_threshold must be a non-negative number".to_string(),
+            ));
+        }
+        if x.iter().any(|v| !v.is_finite()) || y.iter().any(|v| !v.is_finite()) {
+            return Err(InterpolateError::InvalidValue(
+                "x and y must be finite".to_string(),
+            ));
+        }
 
         // Check if x is strictly increasing
         for i in 1..x.len() {
@@ -125,40 +164,35 @@ impl<
             }
         }
 
-        // Create the initial coarse B-spline approximation
         let order = degree + 1;
         let x_owned = x.to_owned();
         let y_owned = y.to_owned();
+        let m = x.len();
 
-        // Generate initial _knots
-        let initial_knots_count = std::cmp::min(initial_knots, x.len());
+        // number of distinct breakpoints: the fit has (breakpoints - 2) + degree + 1
+        // coefficients, which must not exceed the number of data points
+        let breakpoints = initial_knots.min(m - degree + 1).max(2);
+        let n_interior = breakpoints - 2;
+        let mut knot_vals = Vec::with_capacity(n_interior + 2 * order);
+        knot_vals.extend(std::iter::repeat_n(x[0], order));
+        // interior breakpoints at data points with equally spaced indices (rounded), so that
+        // every knot interval holds data even when the abscissae are unevenly spread (for
+        // equally spaced data these are the equally spaced breakpoints); the indices are distinct
+        // because `breakpoints <= m - degree + 1 <= m`
+        for i in 1..=n_interior {
+            let index = (i * (m - 1) + (breakpoints - 1) / 2) / (breakpoints - 1);
+            knot_vals.push(x[index]);
+        }
+        knot_vals.extend(std::iter::repeat_n(x[m - 1], order));
+        let knot_vals = Array1::from_vec(knot_vals);
 
-        // Create initial knot vector
-        let knot_vals = Array1::linspace(x[0], x[x.len() - 1], initial_knots_count);
-
-        // Use None for weights (equal weighting)
-        let weights: Option<&ArrayView1<T>> = None;
-
-        // Import the correct ExtrapolateMode from bspline module
-        use crate::bspline::ExtrapolateMode as BSplineExtrapolateMode;
-
-        // Convert our ExtrapolateMode to BSpline's ExtrapolateMode.
-        // For Nearest mode, we map to Extrapolate so the BSpline won't error;
-        // actual clamping is handled in evaluate() and derivative() before
-        // values reach the BSpline.
-        let bspline_extrapolate = match extrapolate {
-            ExtrapolateMode::Error => BSplineExtrapolateMode::Error,
-            ExtrapolateMode::Extrapolate => BSplineExtrapolateMode::Extrapolate,
-            ExtrapolateMode::Nearest => BSplineExtrapolateMode::Extrapolate,
-            ExtrapolateMode::Nan => BSplineExtrapolateMode::Nan,
-        };
-
+        let bspline_extrapolate = Self::bspline_mode(extrapolate);
         let initial_spline = make_lsq_bspline(
             &x.view(),
             &y.view(),
             &knot_vals.view(),
             degree,
-            weights,
+            None,
             bspline_extrapolate,
         )?;
 
@@ -176,7 +210,36 @@ impl<
         })
     }
 
+    /// Convert our `ExtrapolateMode` to the B-spline's one.  For `Nearest` the B-spline is
+    /// asked to extrapolate so that it will not fail; the clamping to the data interval is done
+    /// in `evaluate` and `derivative` before the values reach the B-spline.
+    fn bspline_mode(extrapolate: ExtrapolateMode) -> crate::bspline::ExtrapolateMode {
+        use crate::bspline::ExtrapolateMode as BSplineExtrapolateMode;
+        match extrapolate {
+            ExtrapolateMode::Error => BSplineExtrapolateMode::Error,
+            ExtrapolateMode::Extrapolate => BSplineExtrapolateMode::Extrapolate,
+            ExtrapolateMode::Nearest => BSplineExtrapolateMode::Extrapolate,
+            ExtrapolateMode::Nan => BSplineExtrapolateMode::Nan,
+        }
+    }
+
     /// Refines the B-spline approximation by adding knots where needed.
+    ///
+    /// The candidates are the data points where the criterion exceeds the error threshold,
+    /// ordered by decreasing value of the criterion (error, relative error, `|s''|`, or
+    /// `|error| (1 + |s''|)` for `Combined`).  For each of the first candidates a knot is
+    /// inserted at the midpoint of the data interval to the right of the point (to the left for
+    /// the last point), at most `maxnew_knots` knots in total and at most one knot in each knot
+    /// interval of the level being refined (so that a refinement step cannot pile all its knots up
+    /// around the single worst point); a midpoint that is already a knot is
+    /// skipped, and so is a knot after which one of its two new knot intervals would hold fewer
+    /// than `degree + 1` data points (the fit would become locally interpolatory and oscillate
+    /// between the data), or whose insertion would make the least-squares problem violate the
+    /// Schoenberg-Whitney conditions (it would leave a basis function without data).  The
+    /// refinement is always applied to the *active* level; the new level (the least-squares
+    /// spline of the data on the enlarged clamped knot vector) is appended as the last level and
+    /// becomes the active one.  Its residual at the data is never larger than that of the level it
+    /// was refined from.
     ///
     /// # Arguments
     ///
@@ -185,15 +248,15 @@ impl<
     ///
     /// # Returns
     ///
-    /// `true` if refinement was performed, `false` if no refinement was needed
-    /// or the maximum level has been reached.
+    /// `true` if refinement was performed, `false` if no refinement was needed (no candidate,
+    /// no admissible new knot, `maxnew_knots = 0`) or `max_levels` levels exist already.
     pub fn refine(
         &mut self,
         criterion: RefinementCriterion,
         maxnew_knots: usize,
     ) -> InterpolateResult<bool> {
-        // Check if we've reached the maximum refinement level
-        if self.active_level >= self.max_levels - 1 {
+        // Check if we've reached the maximum number of levels
+        if self.levels.len() >= self.max_levels || maxnew_knots == 0 {
             return Ok(false);
         }
 
@@ -204,77 +267,97 @@ impl<
         let y_approx = current_spline.evaluate_array(&self.x.view())?;
         let errors = &self.y - &y_approx;
 
-        // Find candidate regions for refinement based on the criterion
+        // Find candidate regions for refinement based on the criterion (largest first)
         let candidates = self.find_refinement_candidates(&errors, criterion)?;
 
         if candidates.is_empty() {
             return Ok(false); // No refinement needed
         }
 
-        // Limit the number of new _knots to add
-        let n_add = std::cmp::min(candidates.len(), maxnew_knots);
-        let candidates = candidates.into_iter().take(n_add).collect::<Vec<_>>();
-
-        // Get current _knots and add new ones
-        let current_knots = current_spline.knot_vector();
-        let _degree = self.order - 1;
-
-        // Generate new _knots by adding to the current knot vector
-        let mut new_knots = current_knots.clone();
+        let degree = self.order - 1;
+        let bspline_extrapolate = Self::bspline_mode(self.extrapolate);
+        let base_knots: Vec<T> = current_spline.knot_vector().to_vec();
+        let mut knots = base_knots.clone();
+        let mut used_intervals = std::collections::BTreeSet::new();
+        let two = T::one() + T::one();
+        let m = self.x.len();
+        let mut added = 0usize;
+        let mut best: Option<BSpline<T>> = None;
 
         for &idx in &candidates {
-            // Add a knot between data points where error is high
-            if idx < self.x.len() - 1 {
-                let new_knot =
-                    (self.x[idx] + self.x[idx + 1]) / T::from(2.0).expect("Operation failed");
-
-                // Only add if it's not already in the knot vector
-                if !new_knots
-                    .iter()
-                    .any(|&k| (k - new_knot).abs() < T::epsilon())
-                {
-                    // Add the new knot value to the array by building a new vector
-                    let mut temp_vec = new_knots.to_vec();
-                    temp_vec.push(new_knot);
-                    new_knots = Array1::from_vec(temp_vec);
-                }
+            if added >= maxnew_knots {
+                break;
+            }
+            // data interval to the right of the point (to the left for the last point)
+            let i = if idx + 1 < m { idx } else { idx - 1 };
+            let new_knot = self.x[i] + (self.x[i + 1] - self.x[i]) / two;
+            if new_knot <= self.x[i] || new_knot >= self.x[i + 1] {
+                continue; // interval too small to be split in floating point
+            }
+            if knots.contains(&new_knot) {
+                continue;
+            }
+            // both new knot intervals must keep at least degree + 1 data points
+            let lower = knots
+                .iter()
+                .copied()
+                .filter(|&k| k < new_knot)
+                .fold(self.x[0], |acc, k| if k > acc { k } else { acc });
+            let upper = knots
+                .iter()
+                .copied()
+                .filter(|&k| k > new_knot)
+                .fold(self.x[m - 1], |acc, k| if k < acc { k } else { acc });
+            let left_count = self
+                .x
+                .iter()
+                .filter(|&&v| v >= lower && v < new_knot)
+                .count();
+            let right_count = self
+                .x
+                .iter()
+                .filter(|&&v| {
+                    v >= new_knot && (v < upper || (upper == self.x[m - 1] && v <= upper))
+                })
+                .count();
+            if left_count < degree + 1 || right_count < degree + 1 {
+                continue;
+            }
+            // one new knot per knot interval of the level that is being refined
+            let interval = base_knots.partition_point(|&k| k <= new_knot);
+            if used_intervals.contains(&interval) {
+                continue;
+            }
+            let mut trial = knots.clone();
+            let pos = trial.partition_point(|&k| k < new_knot);
+            trial.insert(pos, new_knot);
+            let trial_array = Array1::from_vec(trial.clone());
+            // a knot that leaves a basis function without data (Schoenberg-Whitney) is not
+            // admissible: the least-squares problem would be rank deficient
+            if let Ok(spline) = make_lsq_bspline(
+                &self.x.view(),
+                &self.y.view(),
+                &trial_array.view(),
+                degree,
+                None,
+                bspline_extrapolate,
+            ) {
+                knots = trial;
+                best = Some(spline);
+                used_intervals.insert(interval);
+                added += 1;
             }
         }
 
-        // Sort the new _knots (required for B-splines)
-        let mut new_knots_vec = new_knots.to_vec();
-        new_knots_vec.sort_by(|a, b| a.partial_cmp(b).expect("Operation failed"));
-        new_knots = Array1::from_vec(new_knots_vec);
-
-        // Create a new refined B-spline with the expanded knot vector
-
-        // Convert our ExtrapolateMode to BSpline's ExtrapolateMode.
-        // For Nearest mode, we map to Extrapolate so the BSpline won't error;
-        // actual clamping is handled in evaluate() and derivative().
-        use crate::bspline::ExtrapolateMode as BSplineExtrapolateMode;
-        let bspline_extrapolate = match self.extrapolate {
-            ExtrapolateMode::Error => BSplineExtrapolateMode::Error,
-            ExtrapolateMode::Extrapolate => BSplineExtrapolateMode::Extrapolate,
-            ExtrapolateMode::Nearest => BSplineExtrapolateMode::Extrapolate,
-            ExtrapolateMode::Nan => BSplineExtrapolateMode::Nan,
-        };
-
-        // Instead of using the same coefficients with more knots (which breaks the constraint),
-        // create a new spline by fitting the original data with the refined knot vector
-        let refined_spline = crate::bspline::make_lsq_bspline(
-            &self.x.view(),
-            &self.y.view(),
-            &new_knots.view(),
-            self.order,
-            None, // No weights
-            bspline_extrapolate,
-        )?;
-
-        // Add the refined spline to the levels and make it active
-        self.levels.push(refined_spline);
-        self.active_level += 1;
-
-        Ok(true)
+        match best {
+            Some(refined_spline) => {
+                // Add the refined spline to the levels and make it active
+                self.levels.push(refined_spline);
+                self.active_level = self.levels.len() - 1;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     /// Finds candidate regions for refinement based on the specified criterion.
@@ -286,78 +369,46 @@ impl<
     ///
     /// # Returns
     ///
-    /// Indices of data points where refinement should occur
+    /// Indices of the data points where the criterion exceeds the threshold, ordered by
+    /// decreasing value of the criterion (ties by index)
     fn find_refinement_candidates(
         &self,
         errors: &Array1<T>,
         criterion: RefinementCriterion,
     ) -> InterpolateResult<Vec<usize>> {
-        let mut candidates = HashSet::new();
+        let spline = &self.levels[self.active_level];
+        let mut scored: Vec<(usize, T)> = Vec::new();
 
-        match criterion {
-            RefinementCriterion::AbsoluteError => {
-                // Find regions where absolute error exceeds threshold
-                for (i, &err) in errors.iter().enumerate() {
-                    if err.abs() > self.error_threshold {
-                        candidates.insert(i);
-                    }
-                }
-            }
-            RefinementCriterion::RelativeError => {
-                // Find regions where relative error exceeds threshold
-                for (i, (err, y)) in errors.iter().zip(self.y.iter()).enumerate() {
-                    let rel_err = if y.abs() > T::epsilon() {
+        for i in 0..self.x.len() {
+            let err = errors[i];
+            let score = match criterion {
+                RefinementCriterion::AbsoluteError => err.abs(),
+                RefinementCriterion::RelativeError => {
+                    let y = self.y[i];
+                    if y.abs() > T::epsilon() {
                         err.abs() / y.abs()
                     } else {
                         err.abs()
-                    };
-
-                    if rel_err > self.error_threshold {
-                        candidates.insert(i);
                     }
                 }
-            }
-            RefinementCriterion::Curvature => {
-                // Use the current active spline
-                let spline = &self.levels[self.active_level];
-
-                // Compute second derivatives at each point individually
-                for i in 0..self.x.len() {
-                    // Compute second derivative at this point
+                RefinementCriterion::Curvature => spline.derivative(self.x[i], 2)?.abs(),
+                RefinementCriterion::Combined => {
                     let d2 = spline.derivative(self.x[i], 2)?;
-
-                    // Check if curvature exceeds threshold
-                    if d2.abs() > self.error_threshold {
-                        candidates.insert(i);
-                    }
+                    err.abs() * (T::one() + d2.abs())
                 }
-            }
-            RefinementCriterion::Combined => {
-                // Combine both error and curvature criteria
-                let spline = &self.levels[self.active_level];
-
-                for i in 0..self.x.len() {
-                    // Get the error at this point
-                    let err = errors[i];
-
-                    // Get the second derivative at this point
-                    let d2 = spline.derivative(self.x[i], 2)?;
-
-                    // Compute combined metric
-                    let combined_metric = err.abs() * (T::one() + d2.abs());
-
-                    if combined_metric > self.error_threshold {
-                        candidates.insert(i);
-                    }
-                }
+            };
+            if score > self.error_threshold {
+                scored.push((i, score));
             }
         }
 
-        // Convert the set to a sorted vector
-        let mut result: Vec<_> = candidates.into_iter().collect();
-        result.sort();
-
-        Ok(result)
+        // decreasing score, ties by index (the scores are not NaN: they exceed the threshold)
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
+        Ok(scored.into_iter().map(|(i, _)| i).collect())
     }
 
     /// Automatically refines the B-spline until the error threshold is met
@@ -370,18 +421,19 @@ impl<
     ///
     /// # Returns
     ///
-    /// The number of refinement levels that were added
+    /// The number of refinement levels that were added (each refinement is applied to the active
+    /// level, which the new level then replaces as the active one)
     pub fn auto_refine(
         &mut self,
         criterion: RefinementCriterion,
         max_knots_per_level: usize,
     ) -> InterpolateResult<usize> {
-        let initial_level = self.active_level;
+        let levels_before = self.levels.len();
 
         loop {
             let refined = self.refine(criterion, max_knots_per_level)?;
 
-            if !refined || self.active_level >= self.max_levels - 1 {
+            if !refined || self.levels.len() >= self.max_levels {
                 break;
             }
 
@@ -408,7 +460,7 @@ impl<
             }
         }
 
-        Ok(self.active_level - initial_level)
+        Ok(self.levels.len() - levels_before)
     }
 
     /// Evaluate the multiscale B-spline at the given points.
@@ -490,7 +542,7 @@ impl<
         Ok(result)
     }
 
-    /// Get the number of knots at each level of refinement.
+    /// Get the length of the full knot vector (multiplicities counted) at each level.
     pub fn get_knots_per_level(&self) -> Vec<usize> {
         self.levels
             .iter()
@@ -557,13 +609,15 @@ impl<
     }
 }
 
-/// Creates a new multiscale B-spline with automatic adaptive refinement.
+/// Creates a new multiscale B-spline with automatic adaptive refinement
+/// ([`MultiscaleBSpline::new`] followed by [`MultiscaleBSpline::auto_refine`], at most
+/// `initial_knots` new knots per level).
 ///
 /// # Arguments
 ///
 /// * `x` - The x-coordinates of the data points
 /// * `y` - The y-coordinates of the data points
-/// * `initial_knots` - Number of knots for the initial coarse approximation
+/// * `initial_knots` - Number of distinct breakpoints (end points included) of the coarse level
 /// * `degree` - Degree of the B-spline (cubic = 3)
 /// * `error_threshold` - Error threshold for refinement decisions
 /// * `criterion` - The criterion to use for refinement decisions
@@ -781,15 +835,15 @@ mod tests {
             &y.view(),
             10,
             3,
-            0.01,
+            1e-4, // tight enough that the coarse level (error ~1e-3) is refined
             RefinementCriterion::AbsoluteError,
             3,
             ExtrapolateMode::Extrapolate,
         )
         .expect("Operation failed");
 
-        // May have single or multiple levels
-        assert!(spline.get_num_levels() >= 1);
+        // the coarse level does not meet the threshold, so there are several levels
+        assert!(spline.get_num_levels() >= 2);
 
         // Get the initial active level
         let initial_level = spline.get_active_level();

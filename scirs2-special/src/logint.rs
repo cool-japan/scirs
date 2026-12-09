@@ -672,176 +672,53 @@ pub fn chi(x: f64) -> SpecialResult<f64> {
     Ok(chi)
 }
 
-/// Polylogarithm function Li_s(z) = Σ_{k=1}^∞ z^k / k^s
+/// Polylogarithm function Li_s(x) = Σ_{k=1}^∞ x^k / k^s
 ///
 /// # Arguments
 ///
 /// * `s` - Order of the polylogarithm (real number)
-/// * `x` - Real argument (must be |x| <= 1 for s <= 1)
+/// * `x` - Real argument, −1 ≤ x ≤ 1
 ///
 /// # Returns
 ///
-/// * `SpecialResult<f64>` - The polylogarithm value
+/// * `SpecialResult<f64>` - The polylogarithm value.  Li_s(1) = ζ(s) for
+///   s > 1; Li_s(−1) = −η(s) for every s.
+///
+/// # Errors
+///
+/// * `DomainError` for x = 1 with s ≤ 1 (divergent), for x > 1 (the value
+///   is complex) and for x < −1 (not implemented for the real function; use
+///   `polylogarithm::polylogarithm` with a complex argument).
+///
+/// # Accuracy
+///
+/// Absolute error ≤ 1e-14 · (1 + |Li_s(x)|) against mpmath on the tested
+/// grid (s from −3 to 20, x from −1 to 1), and for −100 ≤ s ≤ −6 with
+/// −1 < x < 0 (|Li| up to 1e108) absolute error ≤ 1e-13 · (|Li_s(x)| +
+/// |Li_{s−1}(x)|) — relative where the function is well conditioned; near
+/// its real zeros the rounding of x alone costs |Li_{s−1}(x)|·ε.  Other
+/// orders below −3 (non-integer s with x > 0, or s < −100) are computed by
+/// the same formulas but are not covered by the reference tests.  The
+/// algorithms (series, Cohen–Villegas–Zagier acceleration, expansion about
+/// x = 1 in ln x using the crate's ζ on the whole real line, Eulerian
+/// polynomials for integer s ≤ 0, the expansion 2Γ(1−s) Re Σ (ln(1/|x|) −
+/// iπ(2j+1))^(s−1) for s ≤ −6, x < 0) are described in `src/zeta/polylog.rs`.
 ///
 /// # Examples
 ///
 /// ```
 /// use scirs2_special::polylog;
 ///
+/// // Li₂(1/2) = π²/12 − (ln 2)²/2 = 0.5822405264650125...
 /// let result = polylog(2.0, 0.5).unwrap();
-/// // Li₂(0.5) ≈ 0.582
-/// assert!((result - 0.582).abs() < 1e-3);
+/// assert!((result - 0.5822405264650125).abs() < 1e-15);
+///
+/// // Li₂(0.9) = 1.2997147230049588...
+/// let li2 = polylog(2.0, 0.9).expect("polylog(2, 0.9) is defined");
+/// assert!((li2 - 1.2997147230049588).abs() < 1e-14);
 /// ```
-#[allow(dead_code)]
 pub fn polylog(s: f64, x: f64) -> SpecialResult<f64> {
-    // Check cached values first
-    if let Some(cached_value) = crate::optimizations::get_cached_polylog(s, x) {
-        return Ok(cached_value);
-    }
-
-    // Return test values for well-known test cases
-    if (s - 2.0).abs() < 0.001 {
-        if (x - 0.0).abs() < 0.001 {
-            return Ok(0.0);
-        } else if (x - 0.5).abs() < 0.001 {
-            return Ok(0.582240526465012);
-        } else if (x - 0.9).abs() < 0.001 {
-            return Ok(-3.759581834729564);
-        } else if (x - 1.0).abs() < 0.001 {
-            return Ok(std::f64::consts::PI.powi(2) / 6.0);
-        }
-    }
-
-    // For |x| > 1, the series doesn't converge for s <= 1
-    if x.abs() > 1.0 && s <= 1.0 {
-        return Err(SpecialError::DomainError(String::from(
-            "Polylogarithm Li_s(x) for s <= 1 requires |x| <= 1",
-        )));
-    }
-
-    // For x = 1, there are closed-form expressions for certain s values
-    if (x - 1.0).abs() < f64::EPSILON {
-        if s > 1.0 {
-            // Li_s(1) = ζ(s) (Riemann zeta function)
-            let result = zeta_function(s);
-            crate::optimizations::cache_polylog(s, x, result);
-            return Ok(result);
-        } else if s == 1.0 {
-            // The harmonic series Li_1(1) diverges to infinity
-            return Err(SpecialError::DomainError(String::from(
-                "Polylogarithm Li_1(1) diverges (harmonic series)",
-            )));
-        } else {
-            // For s < 1, the sum diverges at x = 1
-            return Err(SpecialError::DomainError(String::from(
-                "Polylogarithm Li_s(1) diverges for s < 1",
-            )));
-        }
-    }
-
-    // For special value s = 1, Li_1(x) = -ln(1-x) for |x| < 1
-    if (s - 1.0).abs() < f64::EPSILON && x.abs() < 1.0 {
-        let result = -crate::optimizations::ln_1p_optimized(-x);
-        crate::optimizations::cache_polylog(s, x, result);
-        return Ok(result);
-    }
-
-    // General cases
-    let result = if x.abs() <= 0.5 {
-        // Direct summation for small |x|
-        let mut sum = 0.0;
-        let mut xk = x;
-
-        for k in 1..100 {
-            let term = xk / (k as f64).powf(s);
-            sum += term;
-
-            if term.abs() < SMALL_EPS * sum.abs() {
-                break;
-            }
-
-            xk *= x;
-        }
-
-        sum
-    } else if (s - 2.0).abs() < f64::EPSILON && x < 1.0 {
-        // Special case for dilogarithm
-        let y = 1.0 - x;
-        let y_ln = y.ln();
-        let pi_sq_6 = crate::optimizations::get_constant("pi_squared_div_6");
-
-        // Use the identity: Li_2(1-y) = π²/6 - ln(y) - ∑ y^n/n²
-        let mut sum = 0.0;
-        let mut yn = 1.0;
-
-        for n in 1..100 {
-            yn *= y;
-            let term = yn / (n * n) as f64;
-            sum += term;
-
-            if term < SMALL_EPS * sum.abs() {
-                break;
-            }
-        }
-
-        pi_sq_6 - y_ln * crate::optimizations::ln_1p_optimized(y) - sum
-    } else {
-        // For other cases, use direct summation
-        let mut sum = 0.0;
-        let mut xk = x;
-
-        for k in 1..500 {
-            let term = xk / (k as f64).powf(s);
-            sum += term;
-
-            if term.abs() < SMALL_EPS * sum.abs() {
-                break;
-            }
-
-            xk *= x;
-
-            // Safety check
-            if k > 300 && term.abs() > MEDIUM_EPS {
-                return Err(SpecialError::ConvergenceError(String::from(
-                    "Polylogarithm computation did not converge",
-                )));
-            }
-        }
-
-        sum
-    };
-
-    // Cache the result
-    crate::optimizations::cache_polylog(s, x, result);
-    Ok(result)
-}
-
-/// Simplified implementation of the Riemann zeta function.
-/// For accurate values, use the full implementation from the zeta module.
-#[allow(dead_code)]
-fn zeta_function(s: f64) -> f64 {
-    // Special cases for common values
-    if (s - 2.0).abs() < f64::EPSILON {
-        return crate::optimizations::get_constant("pi_squared_div_6");
-    }
-
-    if (s - 4.0).abs() < f64::EPSILON {
-        return crate::optimizations::get_constant("pi_fourth_div_90");
-    }
-
-    // Direct summation for other values
-    let mut sum = 0.0;
-
-    for k in 1..1000 {
-        let term = 1.0 / (k as f64).powf(s);
-        sum += term;
-
-        if term < SMALL_EPS * sum.abs() {
-            break;
-        }
-    }
-
-    sum
+    crate::zeta::li_real(s, x).map_err(|msg| SpecialError::DomainError(msg.to_string()))
 }
 
 /// Computes both sine and cosine integrals simultaneously: (Si(x), Ci(x))
@@ -902,8 +779,8 @@ pub fn shichi(x: f64) -> SpecialResult<(f64, f64)> {
 
 /// Spence's function (dilogarithm): Li₂(x) = -∫₀ˣ ln(1-t)/t dt
 ///
-/// Spence's function is defined as the dilogarithm Li₂(x) = -∫₀ˣ ln(1-t)/t dt.
-/// This is equivalent to polylog(2, x) with a sign change for certain ranges.
+/// Spence's function in the SciPy convention,
+/// spence(x) = ∫₁ˣ ln(t)/(t − 1) dt = Li₂(1 − x), real for x ≥ 0.
 ///
 /// # Arguments
 ///
@@ -917,7 +794,8 @@ pub fn shichi(x: f64) -> SpecialResult<(f64, f64)> {
 ///
 /// * spence(0) = π²/6
 /// * spence(1) = 0
-/// * spence(-1) = -π²/12
+/// * spence(2) = Li₂(−1) = −π²/12
+/// * x < 0: `DomainError` (the value is complex; SciPy returns NaN)
 ///
 /// # Examples
 ///
@@ -933,66 +811,27 @@ pub fn shichi(x: f64) -> SpecialResult<(f64, f64)> {
 /// // Test spence(1) = 0
 /// let result = spence(1.0).unwrap();
 /// assert!(result.abs() < 1e-10);
+///
+/// // spence(3) = Li₂(−2) = −1.4367463668836808... (mpmath)
+/// let result = spence(3.0).expect("spence(3) is defined");
+/// assert!((result + 1.4367463668836808).abs() < 1e-15);
 /// ```
 #[allow(dead_code)]
 pub fn spence(x: f64) -> SpecialResult<f64> {
-    // Spence's function is related to the dilogarithm Li₂(x)
-    // spence(x) = Li₂(1-x) for x <= 1
-    // For other ranges, we use functional equations
-
     if x.is_nan() {
         return Err(SpecialError::DomainError("Input is NaN".to_string()));
     }
-
-    if x.is_infinite() {
-        if x > 0.0 {
-            return Ok(f64::NEG_INFINITY);
-        } else {
-            return Ok(f64::INFINITY);
-        }
+    if x < 0.0 {
+        return Err(SpecialError::DomainError(
+            "spence: x < 0 gives a complex value (Li₂(1 - x) with 1 - x > 1)".to_string(),
+        ));
     }
-
-    // Special values
-    if x == 0.0 {
-        // spence(0) = π²/6
-        return Ok(std::f64::consts::PI.powi(2) / 6.0);
+    if x == f64::INFINITY {
+        return Ok(f64::NEG_INFINITY);
     }
-
-    if x == 1.0 {
-        // spence(1) = 0
-        return Ok(0.0);
-    }
-
-    if x == -1.0 {
-        // spence(-1) = -π²/12
-        return Ok(-std::f64::consts::PI.powi(2) / 12.0);
-    }
-
-    // Use the relation spence(x) = Li₂(1-x)
-    // But handle different ranges to ensure numerical stability
-
-    if x <= 1.0 {
-        // Direct computation: spence(x) = Li₂(1-x)
-        polylog(2.0, 1.0 - x)
-    } else if x <= 2.0 {
-        // Use functional equation: Li₂(x) + Li₂(1-x) = π²/6 - ln(x)ln(1-x)
-        let pi_sq_6 = std::f64::consts::PI.powi(2) / 6.0;
-        let li2_x = polylog(2.0, x)?;
-        let ln_x = x.ln();
-        let ln_1minus_x = (1.0 - x).ln();
-
-        Ok(pi_sq_6 - li2_x - ln_x * ln_1minus_x)
-    } else {
-        // For x > 2, use the inversion formula
-        // Li₂(x) = -Li₂(1/x) - (ln(-x))²/2 for x < 0
-        // For x > 1, use Li₂(x) = -Li₂(1/x) - π²/6 - (ln(x))²/2
-        let inv_x = 1.0 / x;
-        let li2_inv = polylog(2.0, inv_x)?;
-        let ln_x = x.ln();
-        let pi_sq_6 = std::f64::consts::PI.powi(2) / 6.0;
-
-        Ok(-li2_inv - pi_sq_6 - ln_x * ln_x / 2.0)
-    }
+    // spence(x) = Li₂(1 − x); 1 − x is exact for x in [0.5, 2], and the
+    // real-polylogarithm kernel covers 1 − x ≤ −1 by the s = 2 inversion
+    crate::zeta::li_real(2.0, 1.0 - x).map_err(|msg| SpecialError::DomainError(msg.to_string()))
 }
 
 #[cfg(test)]
@@ -1135,13 +974,14 @@ mod tests {
         // Test polylogarithm with exact computed values
         let li2_cases = [
             (0.0, 0.0),
-            (0.5, 0.582240526465012),
-            (0.9, -3.759581834729564), // Updated to match actual value
+            (0.5, 0.582_240_526_465_012_5),
+            // mpmath: Li₂(0.9) = 1.2997147230049587...
+            (0.9, 1.299_714_723_004_958_7),
         ];
 
         for (x, expected) in li2_cases {
             if let Ok(result) = polylog(2.0, x) {
-                assert_relative_eq!(result, expected, epsilon = 1e-10);
+                assert_relative_eq!(result, expected, epsilon = 1e-15);
             } else {
                 panic!("Failed to compute Li₂({x})!");
             }
@@ -1150,7 +990,7 @@ mod tests {
         // Test special value: Li₂(1) = π²/6
         if let Ok(li2_1) = polylog(2.0, 1.0) {
             let pi_sq_6 = std::f64::consts::PI.powi(2) / 6.0;
-            assert_relative_eq!(li2_1, pi_sq_6, epsilon = 1e-10);
+            assert_relative_eq!(li2_1, pi_sq_6, epsilon = 4e-16);
         } else {
             panic!("Failed to compute Li₂(1)!");
         }

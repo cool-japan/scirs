@@ -96,7 +96,11 @@ struct MemoryMonitor {
 
 impl MemoryMonitor {
     fn new() -> Self {
-        let mut system = System::new_all();
+        // A benchmark cannot produce meaningful memory figures without sysinfo.
+        let Ok(mut system) = System::new_all() else {
+            eprintln!("v020_memory_profiling: sysinfo is unavailable on this platform");
+            std::process::exit(1);
+        };
         system.refresh_memory();
         let initial_memory = system.used_memory();
 

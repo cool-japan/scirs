@@ -1056,6 +1056,30 @@ pub fn identify_narx(
     identify_arx(input, output, config)
 }
 
+/// Sample autocorrelation `r_k = c_k / c_0` of the residuals for lags
+/// `0 .. max_lag`, with `c_k = sum_t (e_t - m)(e_{t-k} - m)` centred on the
+/// residual mean `m` in the numerator and in `c_0` alike, so that `r_0 = 1`
+/// whatever the mean. All zeros for constant residuals.
+fn residual_autocorrelation(residuals: &Array1<f64>, max_lag: usize) -> Array1<f64> {
+    let n = residuals.len();
+    let mut autocorrelation = Array1::zeros(max_lag);
+    if n == 0 {
+        return autocorrelation;
+    }
+    let mean = residuals.iter().sum::<f64>() / n as f64;
+    let c0 = residuals.mapv(|r| (r - mean) * (r - mean)).sum();
+    if c0 > 1e-15 {
+        for lag in 0..max_lag.min(n) {
+            let mut sum = 0.0;
+            for t in lag..n {
+                sum += (residuals[t] - mean) * (residuals[t - lag] - mean);
+            }
+            autocorrelation[lag] = sum / c0;
+        }
+    }
+    autocorrelation
+}
+
 /// Comprehensive model validation
 pub fn validate_model(
     model: &SystemModel,
@@ -1105,19 +1129,9 @@ pub fn validate_model(
 
     // Residual autocorrelation
     let max_lag = 20.min(n_pred / 4);
-    let mut autocorrelation = Array1::zeros(max_lag);
     let res_var = residuals.mapv(|r| r * r).sum();
     let res_mean = residuals.iter().sum::<f64>() / n_pred as f64;
-
-    if res_var > 1e-15 {
-        for lag in 0..max_lag {
-            let mut sum = 0.0;
-            for t in lag..n_pred {
-                sum += (residuals[t] - res_mean) * (residuals[t - lag] - res_mean);
-            }
-            autocorrelation[lag] = sum / res_var;
-        }
-    }
+    let autocorrelation = residual_autocorrelation(&residuals, max_lag);
 
     // Cross-correlation between residuals and input
     let mut cross_correlation = Array1::zeros(max_lag);
@@ -1148,7 +1162,7 @@ pub fn validate_model(
     q_stat *= n_pred as f64 * (n_pred as f64 + 2.0);
     // Approximate p-value using chi-squared distribution
     let dof = (max_lag.saturating_sub(1).saturating_sub(n_params)).max(1);
-    let whiteness_pvalue = 1.0 - chi2_cdf_approx(q_stat, dof as f64);
+    let whiteness_pvalue = chi2_sf(q_stat, dof as f64);
 
     // Independence test (cross-correlation)
     let mut q_cross = 0.0;
@@ -1156,7 +1170,7 @@ pub fn validate_model(
         q_cross += cross_correlation[lag] * cross_correlation[lag] / (n_pred - lag) as f64;
     }
     q_cross *= n_pred as f64 * (n_pred as f64 + 2.0);
-    let independence_pvalue = 1.0 - chi2_cdf_approx(q_cross, max_lag as f64);
+    let independence_pvalue = chi2_sf(q_cross, max_lag as f64);
 
     // Normality test (Jarque-Bera)
     let skew = {
@@ -1194,7 +1208,7 @@ pub fn validate_model(
         }
     };
     let jb = n_pred as f64 / 6.0 * (skew * skew + kurtosis * kurtosis / 4.0);
-    let normality_pvalue = 1.0 - chi2_cdf_approx(jb, 2.0);
+    let normality_pvalue = chi2_sf(jb, 2.0);
 
     // Stability margin
     let stability_margin = compute_model_stability_margin(model);
@@ -1332,30 +1346,17 @@ fn compute_model_stability_margin(model: &SystemModel) -> f64 {
     }
 }
 
-/// Approximate chi-squared CDF using Wilson-Hilferty approximation
-fn chi2_cdf_approx(x: f64, dof: f64) -> f64 {
+/// Chi-squared survival function `P(X > x)` for `dof` degrees of freedom: the regularized upper
+/// incomplete gamma function `Q(dof / 2, x / 2)` from the workspace's one kernel
+/// (`scirs2_core::numeric::gammainc`), accurate in the far tail and for any number of degrees of
+/// freedom.
+///
+/// Returns `1.0` for `dof <= 0` or `x <= 0` (no evidence against the null).
+fn chi2_sf(x: f64, dof: f64) -> f64 {
     if dof <= 0.0 || x <= 0.0 {
-        return 0.0;
+        return 1.0;
     }
-    // Wilson-Hilferty normal approximation
-    let z = ((x / dof).powf(1.0 / 3.0) - (1.0 - 2.0 / (9.0 * dof))) / (2.0 / (9.0 * dof)).sqrt();
-    // Standard normal CDF approximation
-    0.5 * (1.0 + erf_approx(z / std::f64::consts::SQRT_2))
-}
-
-/// Approximate error function
-fn erf_approx(x: f64) -> f64 {
-    // Horner form of rational approximation
-    let t = 1.0 / (1.0 + 0.3275911 * x.abs());
-    let poly = t
-        * (0.254829592
-            + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
-    let result = 1.0 - poly * (-x * x).exp();
-    if x >= 0.0 {
-        result
-    } else {
-        -result
-    }
+    scirs2_core::numeric::gammainc::chi2_sf(x, dof)
 }
 
 /// Solve regularized linear system (A + lambda*I) * x = b
@@ -1435,6 +1436,84 @@ fn invert_symmetric_positive(a: &Array2<f64>, n: usize, lambda: f64) -> SignalRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Reference values (mpmath 1.3.0), `(x, dof, exact chi-square tail)`:
+    //   python3 -c "
+    //   from mpmath import mp, mpf, gammainc; mp.dps = 40
+    //   exact = lambda x, k: gammainc(mpf(k)/2, mpf(x)/2, mp.inf, regularized=True)
+    //   for x, k in ((100, 1), (300, 40), (556, 278), (900, 600), (1200, 1000)):
+    //       print(mp.nstr(exact(x, k), 17))"
+    //   -> 1.5239706048321052e-23 1.4955969722726266e-41 9.9838956509488823e-21
+    //      2.1783391685862434e-14 1.2255942330622904e-5
+    // The next three are `x = scipy.stats.chi2.isf(p, dof)` for p = 0.05 (dof 1 and 2) and
+    // p = 0.5 (dof 10), whose exact tail is p (mpmath `exact(x, dof)` agrees to 1e-15).
+    // (The Wilson-Hilferty normal approximation this function used to be gives 1.24e-16 and
+    // 1.74e-38 for the first two rows.)
+    /// The residual autocorrelation is the textbook one whatever the mean of
+    /// the residuals. Reference (mpmath, 40 digits): the autocorrelation of
+    /// `x_i = ((i * 7919 + i * i * 104729) % 10007) / 10007 - 0.5`, `i < 100`,
+    /// `r_k = sum_{t>=k} (x_t - m)(x_{t-k} - m) / sum_t (x_t - m)^2`.
+    #[test]
+    fn residual_autocorrelation_is_centred_consistently() {
+        let want = [
+            1.0,
+            -0.029739466499584857,
+            -0.12840134092382426,
+            -0.041191039756579488,
+        ];
+        for offset in [0.0, 3.0, -250.0] {
+            let residuals =
+                Array1::from_iter((0..100_u64).map(|i| {
+                    ((i * 7919 + i * i * 104_729) % 10_007) as f64 / 10_007.0 - 0.5 + offset
+                }));
+            let acf = residual_autocorrelation(&residuals, 4);
+            for (k, &w) in want.iter().enumerate() {
+                assert!(
+                    ((acf[k] - w) / w).abs() < 1e-10,
+                    "offset {offset}: acf[{k}] = {}, want {w}",
+                    acf[k]
+                );
+            }
+        }
+    }
+
+    const EXACT_ROWS: [(f64, f64, f64); 8] = [
+        (100.0, 1.0, 1.5239706048321052e-23),
+        (300.0, 40.0, 1.4955969722726266e-41),
+        (556.0, 278.0, 9.983_895_650_948_882e-21),
+        (900.0, 600.0, 2.178_339_168_586_243_4e-14),
+        (1200.0, 1000.0, 1.225_594_233_062_290_4e-5),
+        (3.841458820694124, 1.0, 0.05),
+        (9.341817765591967, 10.0, 0.5),
+        (5.991464547107979, 2.0, 0.05),
+    ];
+
+    fn rel(got: f64, want: f64) -> f64 {
+        ((got - want) / want).abs()
+    }
+
+    /// `chi2_sf` is the exact chi-squared tail (the shared incomplete-gamma kernel), pinned at
+    /// 1e-12 relative, including the far tails and the degrees of freedom above 280 where the
+    /// previous implementations were off by orders of magnitude or not finite.
+    #[test]
+    fn chi2_sf_matches_scipy_chi2_sf_to_1e_12() {
+        for (x, dof, want) in EXACT_ROWS {
+            let got = chi2_sf(x, dof);
+            assert!(
+                rel(got, want) < 1e-12,
+                "x={x} dof={dof}: got {got:e}, want {want:e}"
+            );
+        }
+        // dof = 2: Q = exp(-x / 2) exactly.
+        for x in [0.5_f64, 5.0, 40.0] {
+            let got = chi2_sf(x, 2.0);
+            assert!(rel(got, (-x / 2.0).exp()) < 1e-12, "x={x}: {got:e}");
+        }
+        assert_eq!(chi2_sf(1.0, 0.0), 1.0);
+        assert_eq!(chi2_sf(-1.0, 3.0), 1.0);
+        // Far below the mean the tail is 1 to rounding, for any number of degrees of freedom.
+        assert_eq!(chi2_sf(50.0, 300.0), 1.0);
+    }
 
     #[test]
     fn test_basic_identification() {

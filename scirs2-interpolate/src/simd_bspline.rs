@@ -74,7 +74,7 @@ where
         // maintains compatibility while using the core SIMD abstraction
         points
             .iter()
-            .map(|&x| self.spline.evaluate_with_workspace(x, &mut self.workspace))
+            .map(|&x| self.spline.evaluate_with_workspace(x, &self.workspace))
             .collect()
     }
 
@@ -139,33 +139,9 @@ where
         let n = self.coefficients.len();
         let degree = 3;
 
-        // Find the knot span using proper algorithm
-        let m = self.knots.len() - 1;
-        let mut k;
-
-        // Handle edge cases
-        if x <= self.knots[degree] {
-            k = degree;
-        } else if x >= self.knots[m - degree] {
-            k = m - degree - 1;
-        } else {
-            // Binary search for the knot span
-            let mut low = degree;
-            let mut high = m - degree;
-            k = (low + high) / 2;
-
-            while x < self.knots[k] || x >= self.knots[k + 1] {
-                if x < self.knots[k] {
-                    high = k;
-                } else {
-                    low = k;
-                }
-                k = (low + high) / 2;
-            }
-        }
-
-        // Ensure k is within valid bounds
-        k = k.max(degree).min(n - 1);
+        // Knot span: the shared interval search (right end and extrapolation use the
+        // last / first polynomial piece, like `BSpline::evaluate`)
+        let k = crate::bspline_modules::core::find_interval(&self.knots.view(), degree, x);
 
         // Initialize basis functions
         let mut basis = vec![T::zero(); degree + 1];
@@ -174,6 +150,8 @@ where
         // Compute basis functions using Cox-de Boor recursion
         for p in 1..=degree {
             let mut saved = T::zero();
+            // indexes several arrays in step; an iterator would not be clearer
+            #[allow(clippy::needless_range_loop)]
             for r in 0..p {
                 let left = self.knots[k + 1 - r] - self.knots[k + 1 - p];
                 let right = self.knots[k + 1 + p - r] - self.knots[k + 1 - r];
@@ -191,6 +169,8 @@ where
 
         // Compute the result
         let mut result = T::zero();
+        // indexes several arrays in step; an iterator would not be clearer
+        #[allow(clippy::needless_range_loop)]
         for i in 0..=degree {
             let idx = k - degree + i;
             if idx < n {

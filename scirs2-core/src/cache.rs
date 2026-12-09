@@ -81,9 +81,10 @@ where
         self.cache.cache_get(key).cloned()
     }
 
-    /// Remove a key-value pair from the cache
-    pub fn remove(&mut self, key: &K) {
-        self.cache.cache_remove(key);
+    /// Remove a key-value pair from the cache, returning the removed value
+    /// if the key was present
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        self.cache.cache_remove(key)
     }
 
     /// Clear the cache

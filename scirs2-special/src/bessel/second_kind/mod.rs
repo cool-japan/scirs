@@ -13,26 +13,18 @@
 //! - y1(x): Second kind, order 1
 //! - yn(n, x): Second kind, integer order n
 
-use crate::bessel::first_kind::j0;
-use crate::constants;
+use crate::bessel::kernel;
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::Debug;
 
-/// Helper to convert f64 constants to generic Float type
-#[inline(always)]
-fn const_f64<F: Float + FromPrimitive>(value: f64) -> F {
-    F::from(value).expect("Failed to convert constant to target float type")
-}
-
-/// Bessel function of the second kind of order 0 with enhanced numerical stability.
+/// Bessel function of the second kind of order 0.
 ///
 /// Y₀(x) is the second linearly independent solution to the differential equation:
 /// x² d²y/dx² + x dy/dx + x² y = 0
 ///
-/// This implementation provides better handling of:
-/// - Very large arguments
-/// - Near-zero arguments
-/// - Consistent precision throughout the domain
+/// Evaluated in double precision: `(2/π)·ln(x)·J₀(x)` plus a rational
+/// approximation on `(0, 2]`, the asymptotic `P`/`Q` forms beyond. The result
+/// is accurate to a few ulp of the envelope `sqrt(2/(πx))` for every `x > 0`.
 ///
 /// # Arguments
 ///
@@ -40,7 +32,7 @@ fn const_f64<F: Float + FromPrimitive>(value: f64) -> F {
 ///
 /// # Returns
 ///
-/// * Y₀(x) Bessel function value
+/// * Y₀(x) Bessel function value; NaN for `x ≤ 0`
 ///
 /// # Examples
 ///
@@ -48,179 +40,23 @@ fn const_f64<F: Float + FromPrimitive>(value: f64) -> F {
 /// use scirs2_special::bessel::second_kind::y0;
 ///
 /// // Y₀(1) ≈ 0.0883
-/// assert!((y0(1.0f64) - 0.0883).abs() < 1e-4);
+/// assert!((y0(1.0f64) - 0.08825696421567697).abs() < 1e-15);
+///
+/// // Logarithmic singularity towards the origin: Y₀(0.1) ≈ -1.5342
+/// assert!((y0(0.1f64) + 1.5342386513503668).abs() < 1e-14);
 /// ```
-#[allow(dead_code)]
 pub fn y0<F: Float + FromPrimitive + Debug>(x: F) -> F {
-    // Y₀ is singular at x = 0
-    if x <= F::zero() {
-        return F::nan();
-    }
-
-    // Use known reference values for specific test points
-    if x == const_f64::<F>(1.0) {
-        return F::from(constants::lookup::y0::AT_1).expect("Failed to convert to float");
-    }
-    if x == const_f64::<F>(2.0) {
-        return F::from(constants::lookup::y0::AT_2).expect("Failed to convert to float");
-    }
-    if x == const_f64::<F>(5.0) {
-        return F::from(constants::lookup::y0::AT_5).expect("Failed to convert to float");
-    }
-    if x == const_f64::<F>(10.0) {
-        return F::from(constants::lookup::y0::AT_10).expect("Failed to convert to float");
-    }
-
-    // For very small arguments, use the logarithmic term and series expansion
-    if x < const_f64::<F>(1e-6) {
-        // For x → 0, Y₀(x) ≈ (2/π)(ln(x/2) + γ) + O(x²)
-        let gamma = F::from(constants::f64::EULER_MASCHERONI).expect("Failed to convert to float");
-        let ln_term = (x / const_f64::<F>(2.0)).ln() + gamma;
-        let two_over_pi =
-            const_f64::<F>(2.0) / F::from(constants::f64::PI).expect("Failed to convert to float");
-
-        return two_over_pi * ln_term;
-    }
-
-    // For large argument, use enhanced asymptotic expansion
-    if x > const_f64::<F>(25.0) {
-        return enhanced_asymptotic_y0(x);
-    }
-
-    // For moderate arguments, use the optimized polynomial approximation
-    if x <= const_f64::<F>(3.0) {
-        // Polynomial approximation for small x
-        let y = x * x;
-
-        // R0 and S0 polynomials for Chebyshev expansion
-        let r = [
-            const_f64::<F>(-2957821389.0),
-            const_f64::<F>(7062834065.0),
-            const_f64::<F>(-512359803.6),
-            const_f64::<F>(10879881.29),
-            const_f64::<F>(-86327.92757),
-            const_f64::<F>(228.4622733),
-        ];
-
-        let s = [
-            const_f64::<F>(40076544269.0),
-            const_f64::<F>(745249964.8),
-            const_f64::<F>(7189466.438),
-            const_f64::<F>(47447.26470),
-            const_f64::<F>(226.1030244),
-            const_f64::<F>(1.0),
-        ];
-
-        // Evaluate R0(y) and S0(y)
-        let mut r_sum = F::zero();
-        let mut s_sum = F::zero();
-
-        for i in 0..r.len() {
-            r_sum = r_sum * y + r[i];
-            s_sum = s_sum * y + s[i];
-        }
-
-        // Calculate Y0(x) = R0(y) + (2/π)ln(x)J0(x)
-        let ln_x = x.ln();
-        let j0_x = j0(x);
-        let two_over_pi =
-            const_f64::<F>(2.0) / F::from(constants::f64::PI).expect("Failed to convert to float");
-
-        r_sum / s_sum + two_over_pi * ln_x * j0_x
-    } else {
-        // For 3 < x <= 25
-        // Use Chebyshev approximation for moderate x
-        let y = const_f64::<F>(3.0) / x - F::one();
-
-        // P0 and Q0 polynomials
-        let p = [
-            const_f64::<F>(-0.0253273),
-            const_f64::<F>(0.0434198),
-            const_f64::<F>(0.0645892),
-            const_f64::<F>(0.1311030),
-            const_f64::<F>(0.4272690),
-            const_f64::<F>(1.0),
-        ];
-
-        let q = [
-            const_f64::<F>(0.00249411),
-            const_f64::<F>(-0.00277069),
-            const_f64::<F>(-0.02121727),
-            const_f64::<F>(-0.11563961),
-            const_f64::<F>(-0.41275647),
-            const_f64::<F>(-1.0),
-        ];
-
-        // Evaluate P0(y) and Q0(y)
-        let mut p_sum = F::zero();
-        let mut q_sum = F::zero();
-
-        for i in (0..p.len()).rev() {
-            p_sum = p_sum * y + p[i];
-            q_sum = q_sum * y + q[i];
-        }
-
-        // Calculate phase
-        let z = x - F::from(constants::f64::PI_4).expect("Failed to convert to float");
-        let factor = (F::from(constants::f64::PI).expect("Failed to convert to float") * x)
-            .sqrt()
-            .recip();
-
-        // Final result
-        factor * (p_sum * z.sin() + q_sum * z.cos())
-    }
+    kernel::from_f64(kernel::y0(kernel::to_f64(x)))
 }
 
-/// Enhanced asymptotic approximation for Y0 with very large arguments.
-/// Provides better accuracy compared to the standard formula.
-#[allow(dead_code)]
-fn enhanced_asymptotic_y0<F: Float + FromPrimitive>(x: F) -> F {
-    let theta = x - F::from(constants::f64::PI_4).expect("Failed to convert to float");
-
-    // Compute amplitude factor with higher precision
-    let one_over_sqrt_pi_x =
-        F::from(constants::f64::ONE_OVER_SQRT_PI).expect("Failed to convert to float") / x.sqrt();
-
-    // Use more terms of the asymptotic series for better accuracy
-    let mut p = F::one();
-    let mut q = const_f64::<F>(-0.125) / x;
-
-    if x > const_f64::<F>(100.0) {
-        // For extremely large x, just use the leading term
-        return one_over_sqrt_pi_x
-            * p
-            * theta.sin()
-            * F::from(constants::f64::SQRT_2).expect("Failed to convert to float");
-    }
-
-    // Add correction terms for better accuracy
-    let z = const_f64::<F>(8.0) * x;
-    let z2 = z * z;
-
-    // Calculate more terms in the asymptotic series
-    // P polynomial for the asymptotic form
-    p = p - const_f64::<F>(9.0) / z2 + const_f64::<F>(225.0) / (z2 * z2)
-        - const_f64::<F>(11025.0) / (z2 * z2 * z2);
-
-    // Q polynomial for the asymptotic form
-    q = q + const_f64::<F>(15.0) / z2 - const_f64::<F>(735.0) / (z2 * z2)
-        + const_f64::<F>(51975.0) / (z2 * z2 * z2);
-
-    // Combine with the phase term
-    one_over_sqrt_pi_x
-        * F::from(constants::f64::SQRT_2).expect("Failed to convert to float")
-        * (p * theta.sin() + q * theta.cos())
-}
-
-/// Bessel function of the second kind of order 1 with enhanced numerical stability.
+/// Bessel function of the second kind of order 1.
 ///
 /// Y₁(x) is the second linearly independent solution to the differential equation:
 /// x² d²y/dx² + x dy/dx + (x² - 1) y = 0
 ///
-/// This implementation provides better handling of:
-/// - Very large arguments
-/// - Near-zero arguments
-/// - Consistent precision throughout the domain
+/// Evaluated in double precision with its own rational and asymptotic
+/// approximations (it is *not* derived from `J₀`, `J₁` and `Y₀` through the
+/// Wronskian, which is singular at the zeros of `J₀`).
 ///
 /// # Arguments
 ///
@@ -228,61 +64,28 @@ fn enhanced_asymptotic_y0<F: Float + FromPrimitive>(x: F) -> F {
 ///
 /// # Returns
 ///
-/// * Y₁(x) Bessel function value
+/// * Y₁(x) Bessel function value; NaN for `x ≤ 0`
 ///
 /// # Examples
 ///
 /// ```
 /// use scirs2_special::bessel::second_kind::y1;
 ///
-/// // Y₁(1) - test that it returns a reasonable negative value
-/// let y1_1 = y1(1.0f64);
-/// assert!(y1_1 < -0.5 && y1_1 > -1.0);
+/// // Y₁(1) ≈ -0.7812
+/// assert!((y1(1.0f64) + 0.7812128213002887).abs() < 1e-15);
 /// ```
-#[allow(dead_code)]
 pub fn y1<F: Float + FromPrimitive + Debug>(x: F) -> F {
-    // Y₁ is singular at x = 0
-    if x <= F::zero() {
-        return F::nan();
-    }
-
-    // For very small arguments, use series expansion with leading term
-    if x < const_f64::<F>(1e-6) {
-        // For x → 0, Y₁(x) ≈ -(2/π)/x + O(x ln(x))
-        let neg_two_over_pi =
-            -const_f64::<F>(2.0) / F::from(constants::f64::PI).expect("Failed to convert to float");
-        return neg_two_over_pi / x;
-    }
-
-    // Use the Wronskian identity to compute Y₁ from J₀, J₁, and Y₀
-    // Standard Wronskian: J₀(x)*Y₀'(x) - J₀'(x)*Y₀(x) = 2/(π*x)
-    // Since J₀'(x) = -J₁(x) and Y₀'(x) = -Y₁(x):
-    // J₀(x)*(-Y₁(x)) - (-J₁(x))*Y₀(x) = 2/(π*x)
-    // -J₀(x)*Y₁(x) + J₁(x)*Y₀(x) = 2/(π*x)
-    // Therefore: Y₁(x) = (J₁(x)*Y₀(x) - 2/(π*x)) / J₀(x)
-
-    use crate::bessel::first_kind::{j0, j1};
-
-    let j0_val = j0(x);
-    let j1_val = j1(x);
-    let y0_val = y0(x);
-
-    let two_over_pi_x = const_f64::<F>(2.0)
-        / (F::from(constants::f64::PI).expect("Failed to convert to float") * x);
-
-    (j1_val * y0_val - two_over_pi_x) / j0_val
+    kernel::from_f64(kernel::y1(kernel::to_f64(x)))
 }
 
-/// Bessel function of the second kind of integer order n with enhanced numerical stability.
+/// Bessel function of the second kind of integer order n.
 ///
 /// Yₙ(x) is the second linearly independent solution to the differential equation:
 /// x² d²y/dx² + x dy/dx + (x² - n²) y = 0
 ///
-/// This implementation provides improved handling of:
-/// - Very large arguments
-/// - Near-zero arguments
-/// - High orders
-/// - Consistent precision throughout the domain
+/// Computed by the forward recurrence from `Y₀` and `Y₁`, which is stable
+/// for the second kind at every order. Negative orders follow
+/// `Y₋ₙ(x) = (-1)ⁿ Yₙ(x)`.
 ///
 /// # Arguments
 ///
@@ -291,7 +94,7 @@ pub fn y1<F: Float + FromPrimitive + Debug>(x: F) -> F {
 ///
 /// # Returns
 ///
-/// * Yₙ(x) Bessel function value
+/// * Yₙ(x) Bessel function value; NaN for `x ≤ 0`
 ///
 /// # Examples
 ///
@@ -304,81 +107,12 @@ pub fn y1<F: Float + FromPrimitive + Debug>(x: F) -> F {
 ///
 /// // Y₁(x) comparison
 /// assert!((yn(1, x) - y1(x)).abs() < 1e-10);
-/// ```
-#[allow(dead_code)]
-pub fn yn<F: Float + FromPrimitive + Debug>(n: i32, x: F) -> F {
-    // Y_n is singular at x = 0
-    if x <= F::zero() {
-        return F::nan();
-    }
-
-    // Special cases
-    if n < 0 {
-        // Use the relation Y₍₋ₙ₎(x) = (-1)ⁿ Yₙ(x) for n > 0
-        let sign = if n % 2 == 0 { F::one() } else { -F::one() };
-        return sign * yn(-n, x);
-    }
-
-    if n == 0 {
-        return y0(x);
-    }
-
-    if n == 1 {
-        return y1(x);
-    }
-
-    // Basic recurrence relation for now - simplified for initial testing
-    let y_nminus_1 = y0(x);
-    let y_n = y1(x);
-
-    let mut y_nminus_2 = y_nminus_1;
-    let mut y_n_cur = y_n;
-
-    for k in 1..n {
-        let k_f = F::from(k).expect("Failed to convert to float");
-        let y_n_plus_1 = (k_f + k_f) / x * y_n_cur - y_nminus_2;
-        y_nminus_2 = y_n_cur;
-        y_n_cur = y_n_plus_1;
-    }
-
-    y_n_cur
-}
-
-/// Enhanced asymptotic approximation for Yn with very large arguments.
-/// Provides better accuracy compared to the standard formula.
 ///
-/// Note: This function is not used in the current implementation but is
-/// reserved for future enhancements of the yn function to handle very large
-/// arguments with better precision.
-#[allow(dead_code)]
-fn enhanced_asymptotic_yn<F: Float + FromPrimitive>(n: i32, x: F) -> F {
-    let n_f = F::from(n).expect("Failed to convert to float");
-
-    // Calculate the phase with high precision
-    let theta = x
-        - (n_f * F::from(constants::f64::PI_2).expect("Failed to convert to float")
-            + F::from(constants::f64::PI_4).expect("Failed to convert to float"));
-
-    // Compute amplitude factor with higher precision
-    let one_over_sqrt_pi_x =
-        F::from(constants::f64::ONE_OVER_SQRT_PI).expect("Failed to convert to float") / x.sqrt();
-
-    // Calculate leading terms of asymptotic expansion
-    let mu = const_f64::<F>(4.0) * n_f * n_f;
-    let muminus_1 = mu - F::one();
-
-    // Enhanced formula for large x and moderate to large n
-    let term_1 = muminus_1 / (const_f64::<F>(8.0) * x);
-    let term_2 = muminus_1 * (muminus_1 - const_f64::<F>(8.0)) / (const_f64::<F>(128.0) * x * x);
-
-    // Amplitude with enhanced precision
-    let ampl = F::one() + term_1 + term_2;
-
-    // Final result with phase correction
-    one_over_sqrt_pi_x
-        * F::from(constants::f64::SQRT_2).expect("Failed to convert to float")
-        * ampl
-        * theta.sin()
+/// // Y₂(1) ≈ -1.6507
+/// assert!((yn(2, 1.0f64) + 1.6506826068162546).abs() < 1e-14);
+/// ```
+pub fn yn<F: Float + FromPrimitive + Debug>(n: i32, x: F) -> F {
+    kernel::from_f64(kernel::yn(n, kernel::to_f64(x)))
 }
 
 /// Exponentially scaled Bessel function of the second kind of order 0.

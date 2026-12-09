@@ -1149,49 +1149,66 @@ assert!((result - (std::f64::consts::E - 1.0)).abs() < 1e-12);"#,
         crate_name: "scirs2-interpolate",
         module_path: "spline_modules::api",
         function_name: "interp1d_scipy",
-        signature: "pub fn interp1d_scipy<F: InterpolationFloat>(x: &[F], y: &[F], kind: InterpKind) -> InterpolateResult<Box<dyn Fn(F) -> InterpolateResult<F>>>",
-        description: "Create a 1-D interpolation function from data points (SciPy-compatible API).",
+        signature: "pub fn interp1d_scipy<F: InterpolationFloat>(x: &ArrayView1<F>, y: &ArrayView1<F>, kind: &str, bounds_error: bool, fill_value: Option<F>) -> InterpolateResult<impl Fn(&ArrayView1<F>) -> InterpolateResult<Array1<F>>>",
+        description: "Create a 1-D interpolation function from data points, with the kinds and tie rules of scipy.interpolate.interp1d: linear, nearest, nearest-up, zero, slinear, quadratic, cubic, previous, next.",
         math_reference: "Linear: y = y_i + (y_{i+1} - y_i) * (x - x_i) / (x_{i+1} - x_i). \
-            Cubic spline: piecewise cubic polynomials S_i(x) with C2 continuity at knots. \
-            Solves tridiagonal system for second derivatives.",
-        example: r#"use scirs2_interpolate::spline_modules::api::interp1d_scipy;
+            slinear / quadratic / cubic: the interpolating B-spline of degree 1 / 2 / 3 on the not-a-knot knot vector \
+            (the spline of scipy.interpolate.make_interp_spline). \
+            nearest rounds down at a midpoint, nearest-up rounds up; previous / next / zero are step functions.",
+        example: r#"use scirs2_core::ndarray::array;
+use scirs2_interpolate::interp1d_scipy;
 
-let x = vec![0.0, 1.0, 2.0, 3.0, 4.0];
-let y = vec![0.0, 1.0, 4.0, 9.0, 16.0]; // y = x^2
-// Create a cubic interpolant"#,
-        see_also: &["griddata", "rbf_1d"],
+let x = array![0.0_f64, 1.0, 2.0, 3.0, 4.0];
+let y = array![0.0_f64, 1.0, 4.0, 9.0, 16.0]; // y = x^2
+let f = interp1d_scipy(&x.view(), &y.view(), "cubic", true, None).expect("valid data");
+// a cubic spline reproduces a parabola
+let values = f(&array![2.5_f64].view()).expect("inside the data range");
+assert!((values[0] - 6.25).abs() < 1e-12);"#,
+        see_also: &["griddata", "RBFInterpolator"],
         category: ApiCategory::Interpolation,
     },
     ApiEntry {
         crate_name: "scirs2-interpolate",
         module_path: "griddata",
         function_name: "griddata",
-        signature: "pub fn griddata<F>(points: &[(F, F)], values: &[F], xi: &[(F, F)], method: GridMethod) -> InterpolateResult<Vec<F>>",
-        description: "Interpolate unstructured 2-D data onto a grid using nearest, linear, or cubic methods.",
-        math_reference: "Nearest: value at closest data point (Voronoi cell assignment). \
+        signature: "pub fn griddata<F>(points: &ArrayView2<F>, values: &ArrayView1<F>, xi: &ArrayView2<F>, method: GriddataMethod, fill_value: Option<F>, workers: Option<usize>) -> InterpolateResult<Array1<F>>",
+        description: "Interpolate scattered n-D data at query points: nearest, linear and cubic (triangulation-based, `fill_value` outside the convex hull) or radial basis functions (Rbf, RbfCubic, RbfThinPlate, which extrapolate and do not use `fill_value`).",
+        math_reference: "Nearest: value at the closest data point (Voronoi cell assignment). \
             Linear: Delaunay triangulation + barycentric interpolation within triangles. \
-            Cubic: Clough-Tocher C1 interpolation on Delaunay triangles.",
-        example: r#"use scirs2_interpolate::griddata::griddata;
+            Cubic: Clough-Tocher C1 interpolation on Delaunay triangles. \
+            Rbf*: f(x) = sum_i w_i phi(||x - x_i||) with phi(r) = r, r^3 or r^2 log(r); the weights solve the dense interpolation system.",
+        example: r#"use scirs2_core::ndarray::array;
+use scirs2_interpolate::griddata::{griddata, GriddataMethod};
 
-let points = vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
-let values = vec![0.0, 1.0, 1.0, 2.0];
-let xi = vec![(0.5, 0.5)]; // query point"#,
-        see_also: &["interp1d_scipy", "rbf_1d"],
+let points = array![[0.0_f64, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+let values = array![0.0_f64, 1.0, 1.0, 2.0]; // z = x + y
+let xi = array![[0.5_f64, 0.5]];
+let z = griddata(&points.view(), &values.view(), &xi.view(), GriddataMethod::Linear, None, None)
+    .expect("valid data");
+assert!((z[0] - 1.0).abs() < 1e-12);"#,
+        see_also: &["interp1d_scipy", "RBFInterpolator"],
         category: ApiCategory::Interpolation,
     },
     ApiEntry {
         crate_name: "scirs2-interpolate",
-        module_path: "rbf",
-        function_name: "rbf_1d",
-        signature: "pub fn rbf_1d(x: &[f64], y: &[f64], kernel: RbfKernel, epsilon: Option<f64>) -> InterpolateResult<RbfInterpolator>",
-        description: "Create a radial basis function interpolator for scattered 1-D data.",
-        math_reference: "f(x) = sum_{i=1}^{n} w_i phi(||x - x_i||) where phi is the RBF kernel. \
-            Kernels: Gaussian phi(r) = exp(-r^2/eps^2), Multiquadric phi(r) = sqrt(1 + (r/eps)^2), \
-            Thin-plate spline phi(r) = r^2 log(r). Weights w solved via interpolation matrix.",
-        example: r#"use scirs2_interpolate::rbf::rbf_1d;
+        module_path: "advanced::rbf",
+        function_name: "RBFInterpolator",
+        signature: "pub fn new(points: &ArrayView2<F>, values: &ArrayView1<F>, kernel: RBFKernel, epsilon: F) -> InterpolateResult<RBFInterpolator<F>>; pub fn interpolate(&self, querypoints: &ArrayView2<F>) -> InterpolateResult<Array1<F>>",
+        description: "Radial basis function interpolator for scattered n-D data. The dense system is solved directly; a numerically singular system is an error (use `new_with_regularization` for an explicit ridge).",
+        math_reference: "f(x) = sum_{i=1}^{n} w_i phi(||x - x_i||) with K w = y, K_ij = phi(||x_i - x_j||). \
+            Kernels: Gaussian phi(r) = exp(-r^2/eps^2), Multiquadric phi(r) = sqrt(r^2 + eps^2), \
+            InverseMultiquadric phi(r) = 1/sqrt(r^2 + eps^2), ThinPlateSpline phi(r) = r^2 log(r), \
+            Linear r, Cubic r^3, Quintic r^5. No polynomial term is added.",
+        example: r#"use scirs2_core::ndarray::array;
+use scirs2_interpolate::{RBFInterpolator, RBFKernel};
 
-let x = vec![0.0, 1.0, 2.0, 3.0, 4.0];
-let y = vec![0.0, 0.8, 1.0, 0.8, 0.0]; // bell-shaped data"#,
+let points = array![[0.0_f64, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.5, 0.5]];
+let values = array![0.0_f64, 1.0, 1.0, 2.0, 0.5];
+let rbf = RBFInterpolator::new(&points.view(), &values.view(), RBFKernel::Gaussian, 1.0)
+    .expect("distinct points");
+// the interpolant passes through the data
+let at_data = rbf.interpolate(&points.view()).expect("same dimension");
+assert!((at_data[4] - 0.5).abs() < 1e-10);"#,
         see_also: &["interp1d_scipy", "griddata"],
         category: ApiCategory::Interpolation,
     },

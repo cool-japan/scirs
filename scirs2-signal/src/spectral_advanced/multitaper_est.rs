@@ -15,6 +15,7 @@ use super::types::{FTestResult, MultitaperConfig, MultitaperResult};
 use crate::error::{SignalError, SignalResult};
 use crate::multitaper::dpss_enhanced::dpss_enhanced;
 use scirs2_core::ndarray::{Array1, Array2};
+use scirs2_core::numeric::erf::norm_sf;
 use scirs2_core::numeric::Complex64;
 use std::f64::consts::PI;
 
@@ -478,30 +479,12 @@ fn student_t_survival(t_val: f64, nu: f64) -> f64 {
     // P(T > t) = 0.5 * I_{v/(v+t^2)}(v/2, 1/2)
     // For large nu, approximation: P(T > t) ≈ 0.5 * erfc(t / sqrt(2))
     if nu > 100.0 {
-        return 0.5 * erfc_approx(t_val / std::f64::consts::SQRT_2);
+        return norm_sf(t_val);
     }
 
     // For general nu, use the continued fraction representation
     let x = nu / (nu + t_val * t_val);
     0.5 * beta_cf_approximation(x, nu / 2.0, 0.5)
-}
-
-/// Complementary error function approximation (Abramowitz & Stegun)
-fn erfc_approx(x: f64) -> f64 {
-    if x < 0.0 {
-        return 2.0 - erfc_approx(-x);
-    }
-    // Horner form of rational approximation (Abramowitz & Stegun 7.1.26)
-    let p = 0.3275911;
-    let a1 = 0.254829592;
-    let a2 = -0.284496736;
-    let a3 = 1.421413741;
-    let a4 = -1.453152027;
-    let a5 = 1.061405429;
-
-    let t = 1.0 / (1.0 + p * x);
-    let poly = ((((a5 * t + a4) * t + a3) * t + a2) * t + a1) * t;
-    poly * (-x * x).exp()
 }
 
 /// Regularized incomplete beta function via continued fraction (Lentz's method)
@@ -608,6 +591,20 @@ fn log_gamma(x: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Large-`nu` branch of the Student-t survival function is `Q(t) = 0.5 erfc(t/sqrt 2)`.
+    ///
+    /// Reference (mpmath 1.3.0): `mpmath.ncdf(-8)` = 6.2209605742717841e-16.
+    /// The old A&S 7.1.26 `erfc` had ~1.5e-7 absolute error, i.e. no correct digit here.
+    #[test]
+    fn student_t_survival_large_nu_far_tail_matches_mpmath() {
+        let got = student_t_survival(8.0, 200.0);
+        let want = 6.220_960_574_271_784e-16_f64;
+        assert!(
+            ((got - want) / want).abs() < 1e-12,
+            "got {got:e}, want {want:e}"
+        );
+    }
 
     fn generate_sinusoidal(n: usize, fs: f64, freqs: &[f64], amps: &[f64]) -> Vec<f64> {
         let mut signal = vec![0.0; n];

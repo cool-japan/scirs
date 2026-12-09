@@ -579,32 +579,16 @@ impl EssentialMatrix {
     /// Returns a list of `(R, t)` pairs where R is a 3×3 rotation matrix
     /// and t is a unit 3-vector.
     pub fn decompose(&self) -> Vec<(Array2<f64>, Array1<f64>)> {
-        let (u, _s, vt) = svd_small(&self.matrix);
+        // U and Vᵀ as proper rotations whose third singular vectors span the
+        // null spaces of the rank-2 E (completed by cross products: the SVD
+        // kernel leaves a zero U column for a zero singular value).
+        let (u_fix, vt_fix) = proper_svd_frames3(&self.matrix);
         // W = [[0,-1,0],[1,0,0],[0,0,1]]
         let mut w = Array2::<f64>::zeros((3, 3));
         w[[0, 1]] = -1.0;
         w[[1, 0]] = 1.0;
         w[[2, 2]] = 1.0;
         let wt = mat3_t(&w);
-
-        let u_det = det3(&u);
-        let vt_det = det3(&vt);
-        // Ensure proper rotation (det = 1)
-        let sign_u = if u_det < 0.0 { -1.0 } else { 1.0 };
-        let sign_v = if vt_det < 0.0 { -1.0 } else { 1.0 };
-
-        let mut u_fix = u.clone();
-        let mut vt_fix = vt.clone();
-        if u_det < 0.0 {
-            for val in u_fix.iter_mut() {
-                *val *= sign_u;
-            }
-        }
-        if vt_det < 0.0 {
-            for val in vt_fix.iter_mut() {
-                *val *= sign_v;
-            }
-        }
 
         // R1 = U * W * Vt,  R2 = U * W^T * Vt
         let r1 = mat3_mul(&mat3_mul(&u_fix, &w), &vt_fix);
@@ -647,7 +631,76 @@ impl EssentialMatrix {
     }
 }
 
+/// `(U, Vᵀ)` of the SVD of a 3×3 matrix with both factors **proper
+/// rotations** and singular values in decreasing order.
+///
+/// The two leading right singular vectors come from [`svd_small`]
+/// (re-orthonormalised), `u_i = A·v_i / |A·v_i|`, and the third columns are
+/// completed as `u₃ = u₁×u₂`, `v₃ = v₁×v₂`, so they span the null spaces of a
+/// rank-2 matrix whatever the kernel returns for a zero singular value.
+fn proper_svd_frames3(m: &Array2<f64>) -> (Array2<f64>, Array2<f64>) {
+    let (_u, _s, vt) = svd_small(m);
+    let unit = |x: [f64; 3], along: Option<[f64; 3]>| -> Option<[f64; 3]> {
+        let mut y = x;
+        if let Some(a) = along {
+            let d = y[0] * a[0] + y[1] * a[1] + y[2] * a[2];
+            y = [y[0] - d * a[0], y[1] - d * a[1], y[2] - d * a[2]];
+        }
+        let n = (y[0] * y[0] + y[1] * y[1] + y[2] * y[2]).sqrt();
+        if n > 1e-12 && n.is_finite() {
+            Some([y[0] / n, y[1] / n, y[2] / n])
+        } else {
+            None
+        }
+    };
+    let perpendicular = |a: [f64; 3]| -> [f64; 3] {
+        let k = if a[0].abs() <= a[1].abs() && a[0].abs() <= a[2].abs() {
+            0
+        } else if a[1].abs() <= a[2].abs() {
+            1
+        } else {
+            2
+        };
+        let mut e = [0.0f64; 3];
+        e[k] = 1.0;
+        unit(e, Some(a)).unwrap_or([0.0, 0.0, 1.0])
+    };
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let times = |x: [f64; 3]| {
+        [
+            m[[0, 0]] * x[0] + m[[0, 1]] * x[1] + m[[0, 2]] * x[2],
+            m[[1, 0]] * x[0] + m[[1, 1]] * x[1] + m[[1, 2]] * x[2],
+            m[[2, 0]] * x[0] + m[[2, 1]] * x[1] + m[[2, 2]] * x[2],
+        ]
+    };
+    let v1 = unit([vt[[0, 0]], vt[[0, 1]], vt[[0, 2]]], None).unwrap_or([1.0, 0.0, 0.0]);
+    let v2 =
+        unit([vt[[1, 0]], vt[[1, 1]], vt[[1, 2]]], Some(v1)).unwrap_or_else(|| perpendicular(v1));
+    let v3 = cross(v1, v2);
+    let u1 = unit(times(v1), None).unwrap_or(v1);
+    let u2 = unit(times(v2), Some(u1)).unwrap_or_else(|| perpendicular(u1));
+    let u3 = cross(u1, u2);
+    let mut u = Array2::<f64>::zeros((3, 3));
+    let mut vt_out = Array2::<f64>::zeros((3, 3));
+    for i in 0..3 {
+        u[[i, 0]] = u1[i];
+        u[[i, 1]] = u2[i];
+        u[[i, 2]] = u3[i];
+        vt_out[[0, i]] = v1[i];
+        vt_out[[1, i]] = v2[i];
+        vt_out[[2, i]] = v3[i];
+    }
+    (u, vt_out)
+}
+
 /// 3×3 determinant.
+#[cfg(test)]
 fn det3(m: &Array2<f64>) -> f64 {
     m[[0, 0]] * (m[[1, 1]] * m[[2, 2]] - m[[1, 2]] * m[[2, 1]])
         - m[[0, 1]] * (m[[1, 0]] * m[[2, 2]] - m[[1, 2]] * m[[2, 0]])
@@ -1410,6 +1463,71 @@ mod tests {
             pts2.push([x + 20.0 + (i as f64 * 0.1), y + (i as f64 * 0.05)]);
         }
         (pts1, pts2)
+    }
+
+    #[test]
+    fn test_essential_decompose_gives_proper_rotations_and_true_pose() {
+        // E = [t]× R is rank 2; the decomposition must return proper
+        // rotations and unit t, with the true pose among the candidates.
+        let rot = |axis: [f64; 3], th: f64| {
+            let n = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+            let (x, y, z) = (axis[0] / n, axis[1] / n, axis[2] / n);
+            let (s, c) = f64::sin_cos(th);
+            let v = 1.0 - c;
+            Array2::from_shape_vec(
+                (3, 3),
+                vec![
+                    c + x * x * v,
+                    x * y * v - z * s,
+                    x * z * v + y * s,
+                    y * x * v + z * s,
+                    c + y * y * v,
+                    y * z * v - x * s,
+                    z * x * v - y * s,
+                    z * y * v + x * s,
+                    c + z * z * v,
+                ],
+            )
+            .expect("3x3")
+        };
+        let cases: [(Array2<f64>, [f64; 3]); 3] = [
+            (rot([0.0, 0.0, 1.0], 0.0), [1.0, 0.0, 0.0]),
+            (rot([0.3, -0.5, 0.8], 0.4), [0.2, -0.7, 0.4]),
+            (rot([1.0, 0.2, 0.0], -0.9), [0.0, 0.6, 0.8]),
+        ];
+        for (r_true, t_raw) in cases {
+            let tn = (t_raw[0] * t_raw[0] + t_raw[1] * t_raw[1] + t_raw[2] * t_raw[2]).sqrt();
+            let t_true = [t_raw[0] / tn, t_raw[1] / tn, t_raw[2] / tn];
+            let tx = Array2::from_shape_vec(
+                (3, 3),
+                vec![
+                    0.0, -t_true[2], t_true[1], t_true[2], 0.0, -t_true[0], -t_true[1], t_true[0],
+                    0.0,
+                ],
+            )
+            .expect("3x3");
+            let e = EssentialMatrix {
+                matrix: mat3_mul(&tx, &r_true),
+            };
+            let mut found = false;
+            for (r, t) in e.decompose() {
+                let rtr = mat3_mul(&mat3_t(&r), &r);
+                for i in 0..3 {
+                    for j in 0..3 {
+                        let want = if i == j { 1.0 } else { 0.0 };
+                        assert!((rtr[[i, j]] - want).abs() < 1e-9, "RᵀR = {rtr:?}");
+                    }
+                }
+                assert!((det3(&r) - 1.0).abs() < 1e-9, "det = {}", det3(&r));
+                let tnorm = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
+                assert!((tnorm - 1.0).abs() < 1e-9, "|t| = {tnorm}");
+                let r_ok =
+                    (0..3).all(|i| (0..3).all(|j| (r[[i, j]] - r_true[[i, j]]).abs() < 1e-9));
+                let t_ok = (0..3).all(|i| (t[i] - t_true[i]).abs() < 1e-9);
+                found |= r_ok && t_ok;
+            }
+            assert!(found, "true pose missing for t = {t_true:?}");
+        }
     }
 
     #[test]

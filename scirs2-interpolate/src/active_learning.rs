@@ -20,6 +20,7 @@
 //!   Setting: No Regret and Experimental Design*.
 
 use crate::error::InterpolateError;
+use scirs2_core::numeric::erf::{norm_cdf, norm_pdf};
 
 // ---------------------------------------------------------------------------
 // Acquisition function enum
@@ -341,9 +342,9 @@ fn expected_improvement(
     let sigma = sigma2.sqrt();
 
     let z = (y_best - mu) / sigma;
-    // Φ(z) and φ(z) via erf approximation
-    let phi_z = 0.5 * (1.0 + erf_approx(z / std::f64::consts::SQRT_2));
-    let pdf_z = (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt();
+    // Φ(z) and φ(z) from the accurate scirs2-core scalar kernels
+    let phi_z = norm_cdf(z);
+    let pdf_z = norm_pdf(z);
     let ei = (y_best - mu) * phi_z + sigma * pdf_z;
     ei.max(0.0)
 }
@@ -465,16 +466,6 @@ fn auto_length_scale(points: &[Vec<f64>]) -> f64 {
         dists[dists.len() / 2]
     };
     (med / std::f64::consts::SQRT_2).max(1e-6)
-}
-
-/// Approximation of erf(x) using Abramowitz & Stegun formula 7.1.26.
-fn erf_approx(x: f64) -> f64 {
-    let t = 1.0 / (1.0 + 0.3275911 * x.abs());
-    let poly = t
-        * (0.254829592
-            + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
-    let sign = if x >= 0.0 { 1.0 } else { -1.0 };
-    sign * (1.0 - poly * (-x * x).exp())
 }
 
 // ---------------------------------------------------------------------------

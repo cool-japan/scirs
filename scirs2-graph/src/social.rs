@@ -455,11 +455,18 @@ where
         // Randomized order via deterministic pseudo-random permutation
         let mut order: Vec<usize> = (0..n).collect();
         // Simple Fisher-Yates with deterministic seed
+        // The LCG runs in `u64` so the permutation is the same on every
+        // target: the multiplier and increment do not fit a 32-bit `usize`
+        // (wasm32), and on 64-bit targets this is bit-identical to `usize`
+        // arithmetic.
         for i in (1..n).rev() {
-            let j = i
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407)
-                % (i + 1);
+            let i_wide = i as u64;
+            let j_wide = i_wide
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407)
+                % (i_wide + 1);
+            // `j_wide <= i`, so it always fits back into `usize`.
+            let j = usize::try_from(j_wide).unwrap_or(i);
             order.swap(i, j);
         }
 

@@ -8,7 +8,11 @@
 //! An MLP learns nonlinear basis functions φ(x) that map raw coordinates
 //! into a latent feature space where ordinary kriging is performed.  This
 //! allows the model to capture non-stationary and nonlinear spatial patterns
-//! that conventional kriging with a fixed variogram cannot represent.
+//! that conventional kriging with a fixed variogram cannot represent.  The MLP
+//! is trained on the mean squared leave-one-out cross-validation residual of
+//! the kriging model (the resubstitution error of an exact interpolator is
+//! identically zero and cannot be a loss), see [`NeuralBasisKriging`].
+//! [`MlpDeepKriging`] is the untrained variant: a fixed random feature map.
 //!
 //! ## Gaussian Process Surrogate
 //!
@@ -21,7 +25,7 @@
 //!
 //! ## Example
 //!
-//! ```rust,ignore
+//! ```rust
 //! use scirs2_interpolate::deep_kriging::{
 //!     GaussianProcessSurrogate, GPSurrogateConfig, KernelType,
 //!     AcquisitionFunction,
@@ -38,8 +42,17 @@
 //! let gp = GaussianProcessSurrogate::fit(train_x, train_y, config)
 //!     .expect("doc example: fit should succeed");
 //! let (mean, var) = gp.predict(&[1.5]).expect("doc example: predict should succeed");
+//! assert!(mean.is_finite() && var >= 0.0);
+//!
+//! // Expected improvement over the best value seen so far (minimisation)
+//! let f_best = 0.0;
+//! let ei = gp
+//!     .acquisition(&[1.5], AcquisitionFunction::EI, f_best)
+//!     .expect("doc example: acquisition should succeed");
+//! assert!(ei >= 0.0);
 //! ```
 
+mod acquisition;
 pub mod gp_surrogate;
 pub mod mlp_kriging;
 pub mod neural_basis;

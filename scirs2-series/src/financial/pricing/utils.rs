@@ -6,11 +6,11 @@
 
 use scirs2_core::numeric::Float;
 
-/// Normal cumulative distribution function approximation
+/// Normal cumulative distribution function
 ///
 /// Calculates the cumulative distribution function of the standard normal
-/// distribution using the Abramowitz and Stegun approximation. This provides
-/// a good balance between accuracy and computational efficiency.
+/// distribution via `scirs2_core::numeric::erf` (`0.5 * erfc(-x / sqrt 2)`),
+/// which keeps full relative accuracy in both tails.
 ///
 /// # Arguments
 ///
@@ -34,33 +34,10 @@ use scirs2_core::numeric::Float;
 ///
 /// # Algorithm
 ///
-/// Uses the Abramowitz and Stegun rational approximation:
-/// - For x ≥ 0: Φ(x) = 1 - φ(x) × (a₁t + a₂t² + a₃t³ + a₄t⁴ + a₅t⁵)
-/// - For x < 0: Φ(x) = 1 - Φ(-x)
-///
-/// Where t = 1/(1 + px), φ(x) is the standard normal PDF, and
-/// p, a₁, a₂, a₃, a₄, a₅ are predefined constants.
-///
-/// Maximum absolute error: ≈ 7.5 × 10⁻⁸
+/// `Phi(x) = 0.5 * erfc(-x / sqrt 2)`, evaluated in `f64` (relative error
+/// below 1e-15 in both tails).
 pub fn normal_cdf<F: Float>(x: F) -> F {
-    // Abramowitz and Stegun approximation constants
-    let a1 = F::from(0.254829592).expect("Failed to convert constant to float");
-    let a2 = F::from(-0.284496736).expect("Failed to convert constant to float");
-    let a3 = F::from(1.421413741).expect("Failed to convert constant to float");
-    let a4 = F::from(-1.453152027).expect("Failed to convert constant to float");
-    let a5 = F::from(1.061405429).expect("Failed to convert constant to float");
-    let p = F::from(0.3275911).expect("Failed to convert constant to float");
-
-    let sign = if x < F::zero() { -F::one() } else { F::one() };
-    let x_abs = x.abs();
-
-    let t = F::one() / (F::one() + p * x_abs);
-    let y = F::one()
-        - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1)
-            * t
-            * (-x_abs * x_abs / F::from(2.0).expect("Failed to convert constant to float")).exp();
-
-    (F::one() + sign * y) / F::from(2.0).expect("Failed to convert constant to float")
+    scirs2_core::numeric::erf::norm_cdf_generic(x)
 }
 
 /// Normal probability density function
@@ -91,8 +68,10 @@ pub fn normal_pdf<F: Float>(x: F) -> F {
 
 /// Inverse normal cumulative distribution function (quantile function)
 ///
-/// Calculates the inverse of the normal CDF using the Beasley-Springer-Moro
-/// approximation. Given a probability p, returns x such that Φ(x) = p.
+/// Calculates the inverse of the normal CDF with the accurate inverse kernel of
+/// `scirs2_core::numeric::erf` (Wichura AS241 plus a Newton step; relative error
+/// below 3e-16 over the open unit interval). Given a probability p, returns x
+/// such that Φ(x) = p.
 ///
 /// # Arguments
 ///
@@ -100,47 +79,25 @@ pub fn normal_pdf<F: Float>(x: F) -> F {
 ///
 /// # Returns
 ///
-/// * `F` - Quantile value x such that P(X ≤ x) = p
+/// * `F` - Quantile value x such that P(X ≤ x) = p; NaN when `p` is not strictly
+///   inside `(0, 1)`
 ///
 /// # Examples
 ///
 /// ```rust
 /// use scirs2_series::financial::pricing::utils::normal_quantile;
 ///
-/// let quantile: f64 = normal_quantile(0.975); // Should be approximately 1.96
-/// assert!((quantile - 1.96).abs() < 0.01);
+/// let quantile: f64 = normal_quantile(0.975);
+/// assert!((quantile - 1.959963984540054).abs() < 1e-12);
 ///
-/// let quantile: f64 = normal_quantile(0.5); // Should be approximately 0.0
-/// assert!(quantile.abs() < 0.001);
+/// let quantile: f64 = normal_quantile(0.5);
+/// assert!(quantile.abs() < 1e-15);
 /// ```
 pub fn normal_quantile<F: Float>(p: F) -> F {
-    if p <= F::zero() || p >= F::one() {
+    if !(p > F::zero() && p < F::one()) {
         return F::nan();
     }
-
-    // Beasley-Springer-Moro approximation constants
-    let a0 = F::from(2.515517).expect("Failed to convert constant to float");
-    let a1 = F::from(0.802853).expect("Failed to convert constant to float");
-    let a2 = F::from(0.010328).expect("Failed to convert constant to float");
-    let b1 = F::from(1.432788).expect("Failed to convert constant to float");
-    let b2 = F::from(0.189269).expect("Failed to convert constant to float");
-    let b3 = F::from(0.001308).expect("Failed to convert constant to float");
-
-    let t = if p < F::from(0.5).expect("Failed to convert constant to float") {
-        (-F::from(2.0).expect("Failed to convert constant to float") * p.ln()).sqrt()
-    } else {
-        (-F::from(2.0).expect("Failed to convert constant to float") * (F::one() - p).ln()).sqrt()
-    };
-
-    let numerator = a0 + a1 * t + a2 * t.powi(2);
-    let denominator = F::one() + b1 * t + b2 * t.powi(2) + b3 * t.powi(3);
-    let z = t - numerator / denominator;
-
-    if p < F::from(0.5).expect("Failed to convert constant to float") {
-        -z
-    } else {
-        z
-    }
+    scirs2_core::numeric::erf::norm_ppf_generic(p)
 }
 
 /// Present value calculation
@@ -334,11 +291,11 @@ mod tests {
         let p = 0.975;
         let quantile = normal_quantile(p);
         let cdf_back = normal_cdf(quantile);
-        assert!((cdf_back - p).abs() < 0.01);
+        assert!((cdf_back - p).abs() < 1e-14);
 
         // Test known values
         let q_median = normal_quantile(0.5);
-        assert!(q_median.abs() < 0.001);
+        assert!(q_median.abs() < 1e-15);
     }
 
     #[test]
@@ -397,5 +354,71 @@ mod tests {
         assert!(normal_quantile(1.1).is_nan());
         assert!(normal_quantile(0.0).is_nan());
         assert!(normal_quantile(1.0).is_nan());
+    }
+}
+
+#[cfg(test)]
+mod erf_tail_tests {
+    use super::*;
+
+    fn assert_rel(actual: f64, expected: f64, what: &str) {
+        let rel = ((actual - expected) / expected).abs();
+        assert!(
+            rel < 1e-12,
+            "{what}: got {actual:e}, expected {expected:e}, rel err {rel:e}"
+        );
+    }
+
+    // scipy.stats: float(norm.cdf(-8.0)) -> 6.22096057427174e-16
+    #[test]
+    fn normal_cdf_far_tail_matches_scipy() {
+        assert_rel(normal_cdf(-8.0_f64), 6.22096057427174e-16, "Phi(-8)");
+        assert_rel(normal_cdf(8.0_f64), 0.9999999999999993, "Phi(8)");
+    }
+}
+
+#[cfg(test)]
+mod inverse_normal_tests {
+    use super::*;
+
+    // Reference values: python3 -I -c "from mpmath import mp, mpf, erfinv; mp.dps = 50; q = lambda p: mp.sqrt(2) * erfinv(2 * mpf(p) - 1); print(mp.nstr(q(P), 20))"
+    // evaluated at the binary64 value of P (mpmath 1.3.0, cross-checked with scipy.stats.norm.ppf 1.17.0).
+    fn rel_err(got: f64, want: f64) -> f64 {
+        ((got - want) / want).abs()
+    }
+
+    #[test]
+    fn normal_quantile_matches_mpmath() {
+        let cases: [(f64, f64); 4] = [
+            (0.975, 1.9599639845400539),
+            (0.5 + 1e-6, 2.5066282747057052e-6),
+            (1e-10, -6.3613409024040562),
+            (0.995, 2.5758293035489005),
+        ];
+        for (p, want) in cases {
+            let got: f64 = normal_quantile(p);
+            assert!(rel_err(got, want) < 1e-12, "p={p}: got {got}, want {want}");
+        }
+    }
+
+    #[test]
+    fn normal_quantile_is_nan_outside_open_unit_interval() {
+        for p in [0.0_f64, 1.0, -0.1, 1.1, f64::NAN] {
+            assert!(normal_quantile(p).is_nan(), "p={p}");
+        }
+    }
+
+    // python3 -c "from mpmath import mp, ncdf; mp.dps = 50; print(mp.nstr(ncdf(1), 20))"
+    //   (mpmath 1.3.0) -> 0.84134474606854294859 (SciPy: norm.cdf(1) = 0.8413447460685429)
+    // The previous implementation applied the erf constants to an unscaled argument and
+    // returned 0.87033 here.
+    #[test]
+    fn normal_cdf_at_one_matches_scipy() {
+        let got: f64 = normal_cdf(1.0);
+        let want = 0.8413447460685429_f64;
+        assert!(((got - want) / want).abs() < 1e-12, "got {got}");
+        // Φ(-1) = 1 - Φ(1) by symmetry, to full relative accuracy.
+        let left: f64 = normal_cdf(-1.0);
+        assert!(((left - 0.15865525393145705) / 0.15865525393145705).abs() < 1e-12);
     }
 }

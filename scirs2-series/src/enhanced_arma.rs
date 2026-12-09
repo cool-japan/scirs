@@ -746,7 +746,9 @@ where
         self.coefficient_se[self.p] = hessian_inv[[self.p, self.p]].sqrt(); // Intercept SE
 
         // Calculate confidence intervals (95% by default)
-        let t_value = F::from(1.96).expect("Failed to convert constant to float"); // Approximate for large samples
+        // Two-sided 95 % normal critical value (large-sample approximation of t)
+        let t_value = F::from(scirs2_core::numeric::erf::norm_isf(0.025))
+            .expect("Failed to convert constant to float");
         for i in 0..self.p {
             self.confidence_intervals[[i, 0]] =
                 self.ar_coeffs[i] - t_value * self.coefficient_se[i];
@@ -945,10 +947,10 @@ where
 
         // Calculate prediction intervals if requested
         let (lower_bounds, upper_bounds) = if options.include_prediction_intervals {
-            let z_value = F::from(Self::normal_quantile(
-                1.0 - (1.0 - options.confidence_level) / 2.0,
-            ))
-            .expect("Operation failed");
+            let z_value = crate::utils::normal_quantile::z_critical_checked_as::<F>(
+                "confidence_level",
+                options.confidence_level,
+            )?;
 
             let lower = forecast_se.mapv(|se| se * (-z_value));
             let upper = forecast_se.mapv(|se| se * z_value);
@@ -968,44 +970,6 @@ where
             forecast_se,
             confidence_level: options.confidence_level,
         })
-    }
-
-    /// Normal distribution quantile (approximation)
-    fn normal_quantile(p: f64) -> f64 {
-        // Beasley-Springer-Moro algorithm approximation
-        if p <= 0.0 || p >= 1.0 {
-            return if p <= 0.0 {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            };
-        }
-
-        if p == 0.5 {
-            return 0.0;
-        }
-
-        let a0 = 2.515517;
-        let a1 = 0.802853;
-        let a2 = 0.010328;
-        let b0 = 1.0;
-        let b1 = 1.432788;
-        let b2 = 0.189269;
-        let b3 = 0.001308;
-
-        let r = if p > 0.5 { 1.0 - p } else { p };
-        let t = (-2.0 * r.ln()).sqrt();
-
-        let numerator = a0 + a1 * t + a2 * t * t;
-        let denominator = b0 + b1 * t + b2 * t * t + b3 * t * t * t;
-
-        let result = t - numerator / denominator;
-
-        if p > 0.5 {
-            result
-        } else {
-            -result
-        }
     }
 }
 

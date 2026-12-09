@@ -17,28 +17,12 @@ use crate::error::{StatsError, StatsResult};
 use scirs2_core::ndarray::{Array1, Array2};
 
 // ---------------------------------------------------------------------------
-// Helper: z-score and normal CDF
+// Helper: two-tailed normal p-value
 // ---------------------------------------------------------------------------
-
-/// Abramowitz & Stegun rational approximation of erf(x), max error ~1.5e-7.
-fn erf_approx(x: f64) -> f64 {
-    let sign = if x >= 0.0 { 1.0 } else { -1.0 };
-    let x = x.abs();
-    let t = 1.0 / (1.0 + 0.327_591_1 * x);
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    sign * (1.0 - poly * (-x * x).exp())
-}
-
-fn norm_cdf(z: f64) -> f64 {
-    0.5 * (1.0 + erf_approx(z / std::f64::consts::SQRT_2))
-}
 
 /// Two-tailed p-value from standard normal z-score.
 fn two_tailed_p(z: f64) -> f64 {
-    (2.0 * norm_cdf(-z.abs())).clamp(0.0, 1.0)
+    (2.0 * scirs2_core::numeric::erf::norm_sf(z.abs())).clamp(0.0, 1.0)
 }
 
 // ---------------------------------------------------------------------------

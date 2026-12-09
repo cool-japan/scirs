@@ -709,11 +709,8 @@ where
     T: Copy + scirs2_core::numeric::Zero,
     F: Fn(&ArrayView1<T>) -> StatsResult<f64> + Copy,
 {
-    if confidence_level <= 0.0 || confidence_level >= 1.0 {
-        return Err(StatsError::InvalidArgument(
-            "Confidence _level must be between 0 and 1".to_string(),
-        ));
-    }
+    // Rejects NaN as well (`x <= 0 || x >= 1` let it through).
+    crate::level_validation::check_open_unit("confidence_level", confidence_level)?;
 
     // Compute original statistic
     let original_stat = statistic(x)?;
@@ -745,15 +742,8 @@ where
     // Bias-correction
     let below_original = sorted_stats.iter().filter(|&&x| x < original_stat).count() as f64;
     let z0 = if below_original > 0.0 && below_original < n {
-        // Inverse normal CDF approximation
-        let p = below_original / n;
-        // Simple inverse normal approximation
-
-        if p > 0.5 {
-            (2.0 * std::f64::consts::PI * p).sqrt()
-        } else {
-            -(2.0 * std::f64::consts::PI * (1.0 - p)).sqrt()
-        }
+        // z0 = Phi^{-1}(proportion of replicates below the original statistic)
+        scirs2_core::numeric::erf::norm_ppf(below_original / n)
     } else {
         0.0
     };
@@ -787,8 +777,9 @@ where
     };
 
     // BCa confidence intervals
-    let z_alpha_2 = 1.96 * alpha / 2.0; // Approximate critical value
-    let z_1_alpha_2 = -z_alpha_2;
+    // z_{alpha/2} (negative) and z_{1-alpha/2} = -z_{alpha/2}
+    let z_alpha_2 = scirs2_core::numeric::erf::norm_ppf(alpha / 2.0);
+    let z_1_alpha_2 = scirs2_core::numeric::erf::norm_isf(alpha / 2.0);
 
     let alpha1 = normal_cdf(z0 + (z0 + z_alpha_2) / (1.0 - acceleration * (z0 + z_alpha_2)));
     let alpha2 = normal_cdf(z0 + (z0 + z_1_alpha_2) / (1.0 - acceleration * (z0 + z_1_alpha_2)));
@@ -809,28 +800,7 @@ where
     Ok((percentile_ci, bc_ci, bca_ci))
 }
 
-/// Approximate normal CDF (for BCa intervals)
-#[allow(dead_code)]
+/// Standard normal CDF (for BCa intervals).
 fn normal_cdf(x: f64) -> f64 {
-    0.5 * (1.0 + erf(x / std::f64::consts::SQRT_2))
-}
-
-/// Error function approximation
-#[allow(dead_code)]
-fn erf(x: f64) -> f64 {
-    // Abramowitz and Stegun approximation
-    let a1 = 0.254829592;
-    let a2 = -0.284496736;
-    let a3 = 1.421413741;
-    let a4 = -1.453152027;
-    let a5 = 1.061405429;
-    let p = 0.3275911;
-
-    let sign = if x >= 0.0 { 1.0 } else { -1.0 };
-    let x = x.abs();
-
-    let t = 1.0 / (1.0 + p * x);
-    let y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * (-x * x).exp();
-
-    sign * y
+    scirs2_core::numeric::erf::norm_cdf(x)
 }

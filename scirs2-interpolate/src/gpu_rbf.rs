@@ -18,6 +18,8 @@
 //! mirroring the thread-block pattern of GPU dispatch.
 
 use crate::error::InterpolateError;
+use crate::numerical_stability_modules::dense::LuFactorization;
+use scirs2_core::ndarray::{Array1, Array2};
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -142,7 +144,7 @@ impl GpuRbfSolver {
             &self.config.dispatch,
         );
 
-        let w = solve_linear_system(&mat, values, n)?;
+        let w = solve_rbf_system(&mat, values, n)?;
 
         self.points = points.to_vec();
         self.weights = w;
@@ -270,6 +272,8 @@ pub fn build_rbf_matrix(
                 .map(|start| start..n.min(start + block))
                 .collect()
         }
+        // a one-element Vec of row ranges is intended: one chunk covering all rows
+        #[allow(clippy::single_range_in_vec_init)]
         GpuDispatch::Cpu => vec![0..n],
     };
 
@@ -286,10 +290,63 @@ pub fn build_rbf_matrix(
     mat
 }
 
+/// Solve the RBF collocation system `A x = b` with the condition rule of the RBF family
+/// ([`LuFactorization::factor_checked`]): refused with
+/// [`InterpolateError::NumericalInstability`] when a pivot is at rounding level or the
+/// estimated 1-norm condition number exceeds `1/eps`; the solution is iteratively refined.
+fn solve_rbf_system(a: &[f64], b: &[f64], n: usize) -> Result<Vec<f64>, InterpolateError> {
+    if a.len() != n * n || b.len() != n {
+        return Err(InterpolateError::ShapeMismatch {
+            expected: format!("{n}x{n} matrix and {n} right-hand side entries"),
+            actual: format!(
+                "{} matrix entries and {} right-hand side entries",
+                a.len(),
+                b.len()
+            ),
+            object: "gpu_rbf linear system".into(),
+        });
+    }
+    let matrix = Array2::from_shape_vec((n, n), a.to_vec())
+        .map_err(|e| InterpolateError::ComputationError(format!("gpu_rbf: {e}")))?;
+    let rhs = Array1::from_vec(b.to_vec());
+    let (lu, _condition) = LuFactorization::factor_checked(&matrix.view())?;
+    let solution = lu.solve_refined(&matrix.view(), &rhs.view(), 3)?;
+    Ok(solution.to_vec())
+}
+
 /// Solve the linear system A x = b using partial-pivot Gaussian elimination.
 ///
+/// This is the plain pivot-tested solver (no condition rule); [`GpuRbfSolver::fit`] uses the
+/// rule of the RBF family instead (`solve_rbf_system`).  Its other callers (the Gaussian-process
+/// acquisition functions of `active_learning`, the normal equations of `physics_interp`) keep
+/// their behaviour.
+///
 /// `a` is stored row-major with shape n×n. Returns the solution vector x.
+///
+/// A pivot is "at rounding level" when `|pivot| <= n * eps * max|A_ij|`.  The test is relative to
+/// the matrix, so it does not depend on the units of the data (a well-conditioned system with
+/// entries of size 1e-20 or 1e20 is solved); a singular or numerically singular system is an
+/// explicit error.
 pub fn solve_linear_system(a: &[f64], b: &[f64], n: usize) -> Result<Vec<f64>, InterpolateError> {
+    if a.len() != n * n || b.len() != n {
+        return Err(InterpolateError::ShapeMismatch {
+            expected: format!("{n}x{n} matrix and {n} right-hand side entries"),
+            actual: format!(
+                "{} matrix entries and {} right-hand side entries",
+                a.len(),
+                b.len()
+            ),
+            object: "gpu_rbf linear system".into(),
+        });
+    }
+    if a.iter().chain(b.iter()).any(|v| !v.is_finite()) {
+        return Err(InterpolateError::NumericalInstability {
+            message: "gpu_rbf: the system contains NaN or infinite entries".into(),
+        });
+    }
+    let max_abs = a.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    let pivot_threshold = n as f64 * f64::EPSILON * max_abs;
+
     // Build augmented matrix [A | b]
     let mut aug: Vec<f64> = vec![0.0; n * (n + 1)];
     for i in 0..n {
@@ -313,10 +370,11 @@ pub fn solve_linear_system(a: &[f64], b: &[f64], n: usize) -> Result<Vec<f64>, I
             },
         );
 
-        if pivot_val < 1e-14 {
-            return Err(InterpolateError::LinalgError(
-                "gpu_rbf: singular RBF matrix — consider regularisation or distinct points".into(),
-            ));
+        if pivot_val <= pivot_threshold {
+            return Err(InterpolateError::LinalgError(format!(
+                "gpu_rbf: singular RBF matrix (pivot {pivot_val:.3e} <= n*eps*max|A| = \
+                 {pivot_threshold:.3e}) — consider regularisation or distinct points"
+            )));
         }
 
         // Swap rows
@@ -505,5 +563,34 @@ mod tests {
                 "CPU reference vs chunked dispatch differ: {c} vs {s}"
             );
         }
+    }
+
+    #[test]
+    fn test_solve_is_scale_free() {
+        // well-conditioned 3x3 system, entries scaled to 1e-20 and 1e20
+        let base = [4.0, 1.0, 0.5, 1.0, 3.0, 0.25, 0.5, 0.25, 2.0];
+        let x_true = [1.0, -2.0, 3.0];
+        for scale in [1e-20, 1.0, 1e20] {
+            let a: Vec<f64> = base.iter().map(|v| v * scale).collect();
+            let b: Vec<f64> = (0..3)
+                .map(|i| (0..3).map(|j| a[i * 3 + j] * x_true[j]).sum())
+                .collect();
+            let x = solve_linear_system(&a, &b, 3).expect("well-conditioned system");
+            for i in 0..3 {
+                assert!((x[i] - x_true[i]).abs() < 1e-12, "scale {scale}: {x:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_singular_system_is_an_error_at_any_scale() {
+        for scale in [1e-20, 1.0, 1e20] {
+            let a: Vec<f64> = [1.0, 2.0, 2.0, 4.0].iter().map(|v| v * scale).collect();
+            let b = [1.0 * scale, 2.0 * scale];
+            let err = solve_linear_system(&a, &b, 2).expect_err("singular");
+            assert!(format!("{err}").contains("singular"), "scale {scale}");
+        }
+        assert!(solve_linear_system(&[0.0; 4], &[1.0, 1.0], 2).is_err());
+        assert!(solve_linear_system(&[1.0; 3], &[1.0, 1.0], 2).is_err());
     }
 }

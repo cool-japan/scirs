@@ -7,12 +7,18 @@
 //!
 //! The technique is popular in computer graphics, mesh processing, and scientific computing
 //! for its ability to handle irregularly spaced data and provide smooth results.
+//!
+//! The local fit is shared with local polynomial regression and the parallel models
+//! (see `crate::local::core` for the exact definition): the value at `x` is the intercept of the
+//! weighted least-squares polynomial in the scaled coordinates `(x_i - x) / h`, solved by Householder
+//! QR; a rank deficient local system is an error.
 
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::Debug;
 use std::marker::PhantomData;
 
+use super::core::{local_polynomial_value, neighbours, validate_problem};
 use crate::error::{InterpolateError, InterpolateResult};
 
 /// Weight function types for MLS
@@ -25,13 +31,16 @@ pub enum WeightFunction {
     /// w(r) = (1-r/h)⁴(4r/h+1) for r < h, 0 otherwise
     WendlandC2,
 
-    /// Inverse distance: w(r) = 1/(ε + r²)
+    /// Inverse distance: w = 1/(ε + (r/h)²) with the dimensionless ε (default 1e-10, part of the
+    /// weight definition: it bounds the weight of a point at the query)
     InverseDistance,
 
-    /// Cubic spline with compact support
-    /// w(r) = 2/3 - 9r²/h² + 19r³/h³ for r < h/3
-    /// w(r) = 1/3 * (2 - 3r/h)³ for h/3 < r < h
-    /// w(r) = 0 for r > h
+    /// Cubic B-spline kernel with compact support `h` (with `s = r/h`):
+    /// w = 2/3 - 4s² + 4s³ for s <= 1/2,
+    /// w = 4(1 - s)³/3 for 1/2 < s < 1,
+    /// w = 0 for s >= 1
+    /// (continuous, positive inside the support; the earlier documented formula
+    /// `2/3 - 9s² + 19s³` / `(2 - 3s)³/3` was discontinuous and negative, and is not used)
     CubicSpline,
 }
 
@@ -140,24 +149,12 @@ where
         basis: PolynomialBasis,
         bandwidth: F,
     ) -> InterpolateResult<Self> {
-        // Validate inputs
-        if points.shape()[0] != values.len() {
-            return Err(InterpolateError::DimensionMismatch(
-                "Number of points must match number of values".to_string(),
-            ));
-        }
-
-        if points.shape()[0] < 2 {
-            return Err(InterpolateError::InvalidValue(
-                "At least 2 points are required for MLS interpolation".to_string(),
-            ));
-        }
-
-        if bandwidth <= F::zero() {
-            return Err(InterpolateError::InvalidValue(
-                "Bandwidth parameter must be positive".to_string(),
-            ));
-        }
+        validate_problem(
+            &points.view(),
+            &values.view(),
+            bandwidth,
+            "MLS interpolation",
+        )?;
 
         Ok(Self {
             points,
@@ -165,7 +162,7 @@ where
             weight_fn,
             basis,
             bandwidth,
-            epsilon: F::from_f64(1e-10).expect("Operation failed"),
+            epsilon: F::from_f64(1e-10).unwrap_or_else(<F as Float>::epsilon),
             max_points: None,
             _phantom: PhantomData,
         })
@@ -188,11 +185,13 @@ where
         self
     }
 
-    /// Set epsilon value for numerical stability
+    /// Set the dimensionless `epsilon` of the `InverseDistance` weight `1 / (epsilon + (d/h)²)`
+    /// (no effect on the other weight functions; it is part of that weight's definition, not a
+    /// regularisation of the local system)
     ///
     /// # Arguments
     ///
-    /// * `epsilon` - Small value to add to denominators
+    /// * `epsilon` - Dimensionless offset of the squared scaled distance
     ///
     /// # Returns
     ///
@@ -219,25 +218,25 @@ where
             ));
         }
 
-        // Get points to use for local fit
-        let (indices, distances) = self.find_relevant_points(x)?;
-
-        if indices.is_empty() {
-            return Err(InterpolateError::invalid_input(
-                "No points found within effective range".to_string(),
-            ));
-        }
-
-        // Compute weights
-        let weights = self.compute_weights(&distances)?;
-
-        // Create basis functions for these points
-        let basis_functions = self.create_basis_functions(&indices, x)?;
-
-        // Weighted least squares solution
-        let result = self.solve_weighted_least_squares(&indices, &weights, &basis_functions, x)?;
-
-        Ok(result)
+        let query = x.to_vec();
+        let found = neighbours(
+            &self.points.view(),
+            &query,
+            self.max_points,
+            self.weight_fn,
+            self.bandwidth,
+            None,
+        )?;
+        local_polynomial_value(
+            &found,
+            &self.points.view(),
+            &self.values.view(),
+            &query,
+            self.bandwidth,
+            self.weight_fn,
+            self.epsilon,
+            self.basis,
+        )
     }
 
     /// Evaluate the MLS approximation at multiple points
@@ -267,307 +266,6 @@ where
         }
 
         Ok(results)
-    }
-
-    /// Find points to use for local fit
-    ///
-    /// Returns indices of points to use and their distances to the query point
-    fn find_relevant_points(&self, x: &ArrayView1<F>) -> InterpolateResult<(Vec<usize>, Vec<F>)> {
-        let n_points = self.points.shape()[0];
-        let n_dims = self.points.shape()[1];
-
-        // Compute squared distances
-        let mut distances = Vec::with_capacity(n_points);
-        for i in 0..n_points {
-            let mut d_squared = F::zero();
-            for j in 0..n_dims {
-                let diff = x[j] - self.points[[i, j]];
-                d_squared = d_squared + diff * diff;
-            }
-            let dist = d_squared.sqrt();
-            distances.push((i, dist));
-        }
-
-        // Sort by distance
-        distances.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-
-        // Apply max_points limit if specified
-        let limit = match self.max_points {
-            Some(limit) => std::cmp::min(limit, n_points),
-            None => n_points,
-        };
-
-        // Filter out points with zero weight (if using compactly supported weight function)
-        let effective_radius = match self.weight_fn {
-            WeightFunction::WendlandC2 | WeightFunction::CubicSpline => self.bandwidth,
-            _ => F::infinity(),
-        };
-
-        let mut indices = Vec::new();
-        let mut dist_values = Vec::new();
-
-        for &(idx, dist) in distances.iter().take(limit) {
-            if dist <= effective_radius {
-                indices.push(idx);
-                dist_values.push(dist);
-            }
-        }
-
-        // Ensure we have enough points for the basis
-        let min_points = match self.basis {
-            PolynomialBasis::Constant => 1,
-            PolynomialBasis::Linear => n_dims + 1,
-            PolynomialBasis::Quadratic => ((n_dims + 1) * (n_dims + 2)) / 2,
-        };
-
-        if indices.len() < min_points {
-            // If not enough points with compact support, take the closest ones
-            indices = distances
-                .iter()
-                .take(min_points)
-                .map(|&(idx, _)| idx)
-                .collect();
-            dist_values = distances
-                .iter()
-                .take(min_points)
-                .map(|&(_, dist)| dist)
-                .collect();
-        }
-
-        Ok((indices, dist_values))
-    }
-
-    /// Compute weights for the given distances
-    fn compute_weights(&self, distances: &[F]) -> InterpolateResult<Array1<F>> {
-        let n = distances.len();
-        let mut weights = Array1::zeros(n);
-
-        for (i, &d) in distances.iter().enumerate() {
-            // Normalize distance by bandwidth
-            let r = d / self.bandwidth;
-
-            // Compute weight based on the chosen weight function
-            let weight = match self.weight_fn {
-                WeightFunction::Gaussian => (-r * r).exp(),
-                WeightFunction::WendlandC2 => {
-                    if r < F::one() {
-                        let t = F::one() - r;
-                        let factor = F::from_f64(4.0).expect("Operation failed") * r + F::one();
-                        t.powi(4) * factor
-                    } else {
-                        F::zero()
-                    }
-                }
-                WeightFunction::InverseDistance => F::one() / (self.epsilon + r * r),
-                WeightFunction::CubicSpline => {
-                    if r < F::from_f64(1.0 / 3.0).expect("Operation failed") {
-                        let r2 = r * r;
-                        let r3 = r2 * r;
-                        F::from_f64(2.0 / 3.0).expect("Operation failed")
-                            - F::from_f64(9.0).expect("Operation failed") * r2
-                            + F::from_f64(19.0).expect("Operation failed") * r3
-                    } else if r < F::one() {
-                        let t = F::from_f64(2.0).expect("Operation failed")
-                            - F::from_f64(3.0).expect("Operation failed") * r;
-                        F::from_f64(1.0 / 3.0).expect("Operation failed") * t.powi(3)
-                    } else {
-                        F::zero()
-                    }
-                }
-            };
-
-            weights[i] = weight;
-        }
-
-        // Normalize weights to sum to 1 for numerical stability
-        let sum = weights.sum();
-        if sum > F::zero() {
-            weights.mapv_inplace(|w| w / sum);
-        } else {
-            // If all weights are zero (shouldn't happen), use equal weights
-            weights.fill(F::from_f64(1.0 / n as f64).expect("Operation failed"));
-        }
-
-        Ok(weights)
-    }
-
-    /// Create basis functions for the given points
-    fn create_basis_functions(
-        &self,
-        indices: &[usize],
-        x: &ArrayView1<F>,
-    ) -> InterpolateResult<Array2<F>> {
-        let n_points = indices.len();
-        let n_dims = x.len();
-
-        // Determine number of basis functions
-        let n_basis = match self.basis {
-            PolynomialBasis::Constant => 1,
-            PolynomialBasis::Linear => n_dims + 1,
-            PolynomialBasis::Quadratic => ((n_dims + 1) * (n_dims + 2)) / 2,
-        };
-
-        let mut basis = Array2::zeros((n_points, n_basis));
-
-        // Fill basis functions for each point
-        for (i, &idx) in indices.iter().enumerate() {
-            let point = self.points.row(idx);
-            let mut col = 0;
-
-            // Constant term
-            basis[[i, col]] = F::one();
-            col += 1;
-
-            if self.basis == PolynomialBasis::Linear || self.basis == PolynomialBasis::Quadratic {
-                // Linear terms
-                for j in 0..n_dims {
-                    basis[[i, col]] = point[j];
-                    col += 1;
-                }
-            }
-
-            if self.basis == PolynomialBasis::Quadratic {
-                // Quadratic terms
-                for j in 0..n_dims {
-                    for k in j..n_dims {
-                        basis[[i, col]] = point[j] * point[k];
-                        col += 1;
-                    }
-                }
-            }
-        }
-
-        Ok(basis)
-    }
-
-    /// Create basis functions for evaluation at the query point
-    fn create_query_basis(&self, x: &ArrayView1<F>) -> InterpolateResult<Array1<F>> {
-        let n_dims = x.len();
-
-        // Determine number of basis functions
-        let n_basis = match self.basis {
-            PolynomialBasis::Constant => 1,
-            PolynomialBasis::Linear => n_dims + 1,
-            PolynomialBasis::Quadratic => ((n_dims + 1) * (n_dims + 2)) / 2,
-        };
-
-        let mut basis = Array1::zeros(n_basis);
-        let mut col = 0;
-
-        // Constant term
-        basis[col] = F::one();
-        col += 1;
-
-        if self.basis == PolynomialBasis::Linear || self.basis == PolynomialBasis::Quadratic {
-            // Linear terms
-            for j in 0..n_dims {
-                basis[col] = x[j];
-                col += 1;
-            }
-        }
-
-        if self.basis == PolynomialBasis::Quadratic {
-            // Quadratic terms
-            for j in 0..n_dims {
-                for k in j..n_dims {
-                    basis[col] = x[j] * x[k];
-                    col += 1;
-                }
-            }
-        }
-
-        Ok(basis)
-    }
-
-    /// Solve the weighted least squares problem
-    fn solve_weighted_least_squares(
-        &self,
-        indices: &[usize],
-        weights: &Array1<F>,
-        basis: &Array2<F>,
-        x: &ArrayView1<F>,
-    ) -> InterpolateResult<F> {
-        let n_points = indices.len();
-        let n_basis = basis.shape()[1];
-
-        // Create the weighted basis matrix and target vector
-        let mut w_basis = Array2::zeros((n_points, n_basis));
-        let mut w_values = Array1::zeros(n_points);
-
-        for i in 0..n_points {
-            let sqrt_w = weights[i].sqrt();
-            for j in 0..n_basis {
-                w_basis[[i, j]] = basis[[i, j]] * sqrt_w;
-            }
-            w_values[i] = self.values[indices[i]] * sqrt_w;
-        }
-
-        // Solve the least squares problem: (B'B)c = B'y
-        #[cfg(feature = "linalg")]
-        let btb = w_basis.t().dot(&w_basis);
-        #[cfg(not(feature = "linalg"))]
-        let _btb = w_basis.t().dot(&w_basis);
-        #[allow(unused_variables)]
-        let bty = w_basis.t().dot(&w_values);
-
-        // Solve the system for coefficients
-        #[cfg(feature = "linalg")]
-        let coeffs = {
-            use scirs2_linalg::solve;
-            let btb_f64 = btb.mapv(|x| x.to_f64().expect("Operation failed"));
-            let bty_f64 = bty.mapv(|x| x.to_f64().expect("Operation failed"));
-            match solve(&btb_f64.view(), &bty_f64.view(), None) {
-                Ok(c) => c.mapv(|x| F::from_f64(x).expect("Operation failed")),
-                Err(_) => {
-                    // Fallback: use local mean for numerical stability
-                    let mut mean = F::zero();
-                    let mut sum_weights = F::zero();
-                    for (i, &idx) in indices.iter().enumerate() {
-                        mean = mean + weights[i] * self.values[idx];
-                        sum_weights = sum_weights + weights[i];
-                    }
-
-                    if sum_weights > F::zero() {
-                        // For the fallback, we'll create a coefficient vector with just the mean
-                        // as the constant term and zeros elsewhere
-                        let mut fallback_coeffs = Array1::zeros(bty.len());
-                        fallback_coeffs[0] = mean / sum_weights;
-                        fallback_coeffs
-                    } else {
-                        return Err(InterpolateError::ComputationError(
-                            "Failed to solve weighted least squares system".to_string(),
-                        ));
-                    }
-                }
-            }
-        };
-
-        #[cfg(not(feature = "linalg"))]
-        let coeffs = {
-            // Fallback implementation when linalg is not available
-            // Simple diagonal approximation
-            let mut result = Array1::zeros(bty.len());
-
-            // Use local mean for constant term
-            let mut mean = F::zero();
-            let mut sum_weights = F::zero();
-            for (i, &idx) in indices.iter().enumerate() {
-                mean = mean + weights[i] * self.values[idx];
-                sum_weights = sum_weights + weights[i];
-            }
-
-            if sum_weights > F::zero() {
-                result[0] = mean / sum_weights;
-            }
-
-            result
-        };
-
-        // Evaluate at the query point by creating the basis for it
-        let query_basis = self.create_query_basis(x)?;
-        let result = query_basis.dot(&coeffs);
-
-        Ok(result)
     }
 
     /// Get the weight function used by this MLS interpolator
@@ -604,18 +302,23 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use approx::assert_abs_diff_eq;
     use scirs2_core::ndarray::array;
 
+    fn square_with_centre() -> (Array2<f64>, Array1<f64>) {
+        let points = Array2::from_shape_vec(
+            (5, 2),
+            vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.5, 0.5],
+        )
+        .expect("shape");
+        (points, array![0.0, 1.0, 1.0, 2.0, 1.5])
+    }
+
     #[test]
-    fn test_mls_constant_basis() {
-        // Simple test with 2D data and constant basis
+    fn constant_basis_with_equal_distances_is_the_mean() {
+        // all four points are at the same distance from the centre: equal weights, mean 1
         let points = Array2::from_shape_vec((4, 2), vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0])
-            .expect("Operation failed");
-
-        // Simple plane: z = x + y
-        let values = Array1::from_vec(vec![0.0, 1.0, 1.0, 2.0]);
-
+            .expect("shape");
+        let values = array![0.0, 1.0, 1.0, 2.0];
         let mls = MovingLeastSquares::new(
             points,
             values,
@@ -623,105 +326,82 @@ mod tests {
             PolynomialBasis::Constant,
             0.5,
         )
-        .expect("Operation failed");
-
-        // Test at center point - should be close to average of all values (1.0)
-        let center = array![0.5, 0.5];
-        let val = mls.evaluate(&center.view()).expect("Operation failed");
-
-        assert_abs_diff_eq!(val, 1.0, epsilon = 0.1);
+        .expect("mls");
+        let val = mls.evaluate(&array![0.5, 0.5].view()).expect("value");
+        assert!((val - 1.0).abs() < 1e-14, "{val}");
     }
 
     #[test]
-    fn test_mls_linear_basis() {
-        // Simple test with 2D data and linear basis
+    fn linear_basis_reproduces_a_plane() {
         let points = Array2::from_shape_vec((4, 2), vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0])
-            .expect("Operation failed");
-
-        // Simple plane: z = x + y
-        let values = Array1::from_vec(vec![0.0, 1.0, 1.0, 2.0]);
-
-        let mls = MovingLeastSquares::new(
-            points,
-            values,
-            WeightFunction::Gaussian,
-            PolynomialBasis::Linear,
-            1.0,
-        )
-        .expect("Operation failed");
-
-        // With linear basis, should be able to reproduce the plane equation
+            .expect("shape");
+        let values = array![0.0, 1.0, 1.0, 2.0];
         let test_points = Array2::from_shape_vec(
             (5, 2),
-            vec![
-                0.5, 0.5, // Should be exactly 1.0
-                0.25, 0.25, // Should be exactly 0.5
-                0.75, 0.25, // Should be exactly 1.0
-                0.25, 0.75, // Should be exactly 1.0
-                0.75, 0.75, // Should be exactly 1.5
-            ],
+            vec![0.5, 0.5, 0.25, 0.25, 0.75, 0.25, 0.25, 0.75, 0.75, 0.75],
         )
-        .expect("Operation failed");
-
-        let expected = Array1::from_vec(vec![1.0, 0.5, 1.0, 1.0, 1.5]);
-        let results = mls
-            .evaluate_multi(&test_points.view())
-            .expect("Operation failed");
-
-        // Allow some numerical error, but should be close to exact values
-        for (result, expect) in results.iter().zip(expected.iter()) {
-            assert_abs_diff_eq!(result, expect, epsilon = 0.5);
-        }
-    }
-
-    #[test]
-    fn test_different_weight_functions() {
-        // Simple test with 2D data - well-spaced points to avoid singularities
-        let points = Array2::from_shape_vec(
-            (6, 2),
-            vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.3, 0.3, 0.7, 0.7],
-        )
-        .expect("Operation failed");
-
-        // Simple function: z = x + y (linear function for better numerical stability)
-        let values = Array1::from_vec(vec![0.0, 1.0, 1.0, 2.0, 0.6, 1.4]);
-
-        // Test with different weight functions
-        let weight_fns = [WeightFunction::Gaussian, WeightFunction::InverseDistance];
-
-        let query = array![0.5, 0.5];
-        let expected = 0.5 + 0.5; // 1.0 (linear function: z = x + y)
-
-        for &weight_fn in &weight_fns {
+        .expect("shape");
+        let expected = [1.0, 0.5, 1.0, 1.0, 1.5];
+        for weight in [
+            WeightFunction::Gaussian,
+            WeightFunction::InverseDistance,
+            WeightFunction::WendlandC2,
+            WeightFunction::CubicSpline,
+        ] {
             let mls = MovingLeastSquares::new(
                 points.clone(),
                 values.clone(),
-                weight_fn,
-                PolynomialBasis::Linear, // Use linear basis for better stability
-                2.0,                     // Large bandwidth to include all points
+                weight,
+                PolynomialBasis::Linear,
+                2.0,
             )
-            .expect("Operation failed");
-
-            let result = mls.evaluate(&query.view());
-
-            match result {
-                Ok(val) => {
-                    if val.is_finite() {
-                        // Allow reasonable error for MLS approximation
-                        assert!((val - expected).abs() < 0.5,
-                               "Weight function {:?}: result {:.6} differs too much from expected {:.6}", 
-                               weight_fn, val, expected);
-                    } else {
-                        panic!(
-                            "Weight function {:?} produced non-finite result: {}",
-                            weight_fn, val
-                        );
-                    }
-                }
-                Err(e) => {
-                    panic!("Weight function {:?} failed with error: {}", weight_fn, e);
-                }
+            .expect("mls");
+            let results = mls.evaluate_multi(&test_points.view()).expect("values");
+            for (got, want) in results.iter().zip(expected.iter()) {
+                assert!((got - want).abs() < 1e-13, "{weight:?}: {got} vs {want}");
             }
         }
+    }
+
+    #[test]
+    fn linear_fit_matches_the_mpmath_reference_for_every_weight() {
+        // data of the square with a centre value off the plane; query (0.25, 0.25), h = 2.
+        // Reference: weighted least-squares line in 60-digit mpmath
+        // (scripts/reference_values/gen_interpolate_local_regression.py, `local_system`).
+        let (points, values) = square_with_centre();
+        let reference = [
+            (WeightFunction::Gaussian, 6.0382680868749745e-1),
+            (WeightFunction::WendlandC2, 6.3090662937936088e-1),
+            (WeightFunction::InverseDistance, 6.6666666654814815e-1),
+            (WeightFunction::CubicSpline, 6.2392150215004969e-1),
+        ];
+        for (weight, want) in reference {
+            let mls = MovingLeastSquares::new(
+                points.clone(),
+                values.clone(),
+                weight,
+                PolynomialBasis::Linear,
+                2.0,
+            )
+            .expect("mls");
+            let got = mls.evaluate(&array![0.25, 0.25].view()).expect("value");
+            assert!((got - want).abs() < 1e-13, "{weight:?}: {got} vs {want}");
+        }
+    }
+
+    #[test]
+    fn invalid_input_is_an_error() {
+        let (points, values) = square_with_centre();
+        let build = |p: Array2<f64>, v: Array1<f64>, h: f64| {
+            MovingLeastSquares::new(p, v, WeightFunction::Gaussian, PolynomialBasis::Linear, h)
+        };
+        assert!(build(points.clone(), values.clone(), f64::NAN).is_err());
+        assert!(build(points.clone(), values.clone(), 0.0).is_err());
+        let mut nan_values = values.clone();
+        nan_values[1] = f64::NAN;
+        assert!(build(points.clone(), nan_values, 1.0).is_err());
+        let mls = build(points, values, 1.0).expect("mls");
+        assert!(mls.evaluate(&array![f64::NAN, 0.0].view()).is_err());
+        assert!(mls.evaluate(&array![0.0].view()).is_err());
     }
 }

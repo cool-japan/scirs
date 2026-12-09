@@ -1,7 +1,20 @@
 //! Enhanced linear solvers with stability monitoring
 //!
-//! This module provides robust linear system solvers with comprehensive
-//! stability monitoring, iterative refinement, and adaptive solver selection.
+//! This module provides linear system solvers that either return a solution that is as
+//! accurate as the conditioning of the matrix allows or an error:
+//!
+//! * [`solve_with_stability_monitoring`] / [`solve_with_enhanced_monitoring`] assess the
+//!   matrix (condition number from singular values or an LU-based estimate, symmetry,
+//!   positive definiteness, edge cases) and then use a **direct factorization**: Cholesky when
+//!   the matrix is symmetric positive definite, otherwise LU with partial pivoting; both are
+//!   followed by iterative refinement when the condition number makes it worthwhile.
+//! * A matrix that is numerically singular (estimated 1-norm condition number above `1 / eps`,
+//!   the rule of [`super::dense::LuFactorization::factor_checked`] shared with the RBF
+//!   interpolators, or an LU pivot at rounding level) is an **error** that says what to do; nothing is regularized
+//!   silently.
+//! * [`solve_with_explicit_strategy`] runs one chosen strategy (LU, Cholesky, Householder QR,
+//!   conjugate gradients, restarted GMRES, Tikhonov-regularized LU).  The iterative solvers
+//!   return an error when they do not reach the tolerance within their iteration budget.
 
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use scirs2_core::numeric::{Float, FromPrimitive};
@@ -9,14 +22,44 @@ use std::fmt::{Debug, Display};
 use std::ops::{AddAssign, SubAssign};
 
 use super::condition::assess_matrix_condition;
-use super::regularization::{detect_edge_cases, iterative_refinement};
+use super::dense::{
+    cholesky_factor, cholesky_solve, residual_vector, HouseholderQr, LuFactorization,
+};
+use super::regularization::detect_edge_cases;
 use super::types::{
     ConditionReport, ConvergenceInfo, EdgeCaseReport, EnhancedStabilityReport, SolveStrategy,
-    StabilityLevel,
 };
 use crate::error::{InterpolateError, InterpolateResult};
 
+fn check_system<F: Float>(matrix: &ArrayView2<F>, rhs: &ArrayView1<F>) -> InterpolateResult<()> {
+    if matrix.nrows() != matrix.ncols() {
+        return Err(InterpolateError::ShapeMismatch {
+            expected: "square matrix".to_string(),
+            actual: format!("{}x{}", matrix.nrows(), matrix.ncols()),
+            object: "linear system solve".to_string(),
+        });
+    }
+
+    if matrix.nrows() != rhs.len() {
+        return Err(InterpolateError::ShapeMismatch {
+            expected: format!("{} elements", matrix.nrows()),
+            actual: format!("{} elements", rhs.len()),
+            object: "right-hand side vector".to_string(),
+        });
+    }
+    if rhs.iter().any(|v| !v.is_finite()) {
+        return Err(InterpolateError::NumericalInstability {
+            message: "the right-hand side contains NaN or infinite entries".to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Solve linear system with comprehensive stability monitoring
+///
+/// Returns the solution and the stability report.  An error is returned when the matrix is
+/// numerically singular (estimated 1-norm condition number above `1 / eps`, or an LU pivot at
+/// rounding level; the same rule and estimator as the RBF interpolators); see the module documentation.
 pub fn solve_with_enhanced_monitoring<F>(
     matrix: &ArrayView2<F>,
     rhs: &ArrayView1<F>,
@@ -33,25 +76,17 @@ where
         + std::ops::MulAssign
         + std::ops::DivAssign,
 {
-    if matrix.nrows() != matrix.ncols() {
-        return Err(InterpolateError::ShapeMismatch {
-            expected: "square matrix".to_string(),
-            actual: format!("{}x{}", matrix.nrows(), matrix.ncols()),
-            object: "linear system solve".to_string(),
-        });
-    }
-
-    if matrix.nrows() != rhs.len() {
-        return Err(InterpolateError::ShapeMismatch {
-            expected: format!("{} elements", matrix.nrows()),
-            actual: format!("{} elements", rhs.len()),
-            object: "right-hand side vector".to_string(),
-        });
-    }
+    check_system(matrix, rhs)?;
 
     // Comprehensive stability analysis
     let condition_report = assess_matrix_condition(matrix)?;
     let edge_case_report = detect_edge_cases(matrix)?;
+    let eps = super::types::machine_epsilon::<F>();
+
+    // The condition rule of the crate (see `dense`): one LU factorization, the 1-norm condition
+    // number estimate `||A||_1 est(||A^-1||_1)` of it, refusal above 1/eps.  The singular-value
+    // number of the report below only steers the choice of the strategy.
+    let (lu, _condition) = LuFactorization::factor_checked(matrix)?;
 
     // Determine optimal solving strategy
     let recommended_strategy = determine_solve_strategy(&condition_report, &edge_case_report);
@@ -59,9 +94,9 @@ where
     // Create convergence info
     let convergence_info = create_convergence_info(&condition_report, recommended_strategy);
 
-    // Determine if iterative refinement is needed
-    let needs_iterative_refinement = condition_report.stability_level == StabilityLevel::Marginal
-        || condition_report.stability_level == StabilityLevel::Poor;
+    // Iterative refinement pays off once the conditioning costs more than a few digits.
+    let refinement_limit = F::from_f64(1e-8).unwrap_or_else(F::epsilon);
+    let needs_iterative_refinement = condition_report.condition_number * eps > refinement_limit;
 
     let enhanced_report = EnhancedStabilityReport {
         condition_report,
@@ -72,12 +107,16 @@ where
     };
 
     // Solve using the recommended strategy
-    let solution = solve_with_strategy(matrix, rhs, &enhanced_report)?;
+    let solution = solve_with_strategy(matrix, rhs, &enhanced_report, Some(&lu))?;
 
     Ok((solution, enhanced_report))
 }
 
 /// Solve linear system with basic stability monitoring
+///
+/// A direct solve (Cholesky for symmetric positive definite matrices, otherwise pivoted LU,
+/// with iterative refinement for ill-conditioned matrices); an error for numerically singular
+/// matrices.  See [`solve_with_enhanced_monitoring`].
 pub fn solve_with_stability_monitoring<F>(
     matrix: &ArrayView2<F>,
     rhs: &ArrayView1<F>,
@@ -98,11 +137,55 @@ where
     Ok(solution)
 }
 
+/// Solve with one explicitly chosen strategy.
+///
+/// The matrix is analysed for the report, but the strategy is the caller's choice and a
+/// numerically singular matrix is not rejected up front (the chosen solver reports its own
+/// failure: a pivot at rounding level, a non-positive-definite matrix for
+/// [`SolveStrategy::DirectCholesky`], no convergence within the iteration budget for the
+/// iterative methods).  [`SolveStrategy::Regularized`] solves the Tikhonov-regularized system
+/// `(A + mu I) x = b` with `mu` the recommended regularization of the condition report.
+pub fn solve_with_explicit_strategy<F>(
+    matrix: &ArrayView2<F>,
+    rhs: &ArrayView1<F>,
+    strategy: SolveStrategy,
+) -> InterpolateResult<(Array1<F>, EnhancedStabilityReport<F>)>
+where
+    F: Float
+        + FromPrimitive
+        + Debug
+        + Display
+        + AddAssign
+        + SubAssign
+        + Clone
+        + 'static
+        + std::ops::MulAssign
+        + std::ops::DivAssign,
+{
+    check_system(matrix, rhs)?;
+    let condition_report = assess_matrix_condition(matrix)?;
+    let edge_case_report = detect_edge_cases(matrix)?;
+    let convergence_info = create_convergence_info(&condition_report, strategy);
+    let eps = super::types::machine_epsilon::<F>();
+    let needs_iterative_refinement =
+        condition_report.condition_number * eps > F::from_f64(1e-8).unwrap_or_else(F::epsilon);
+    let report = EnhancedStabilityReport {
+        condition_report,
+        edge_case_report,
+        recommended_strategy: strategy,
+        convergence_info,
+        needs_iterative_refinement,
+    };
+    let solution = solve_with_strategy(matrix, rhs, &report, None)?;
+    Ok((solution, report))
+}
+
 /// Solve using the recommended strategy from stability analysis
 fn solve_with_strategy<F>(
     matrix: &ArrayView2<F>,
     rhs: &ArrayView1<F>,
     report: &EnhancedStabilityReport<F>,
+    factorization: Option<&LuFactorization<F>>,
 ) -> InterpolateResult<Array1<F>>
 where
     F: Float
@@ -115,7 +198,8 @@ where
         + std::ops::DivAssign,
 {
     match report.recommended_strategy {
-        SolveStrategy::DirectLU => solve_direct_lu(matrix, rhs, report),
+        SolveStrategy::DirectLU => solve_direct_lu(matrix, rhs, report, factorization),
+        SolveStrategy::DirectCholesky => solve_direct_cholesky(matrix, rhs, report),
         SolveStrategy::DirectQR => solve_direct_qr(matrix, rhs, report),
         SolveStrategy::IterativeCG => solve_iterative_cg(matrix, rhs, report),
         SolveStrategy::IterativeGMRES => solve_iterative_gmres(matrix, rhs, report),
@@ -123,8 +207,34 @@ where
     }
 }
 
-/// Solve using direct LU decomposition with optional iterative refinement
+/// Solve using LU decomposition with partial pivoting and optional iterative refinement
 fn solve_direct_lu<F>(
+    matrix: &ArrayView2<F>,
+    rhs: &ArrayView1<F>,
+    report: &EnhancedStabilityReport<F>,
+    factorization: Option<&LuFactorization<F>>,
+) -> InterpolateResult<Array1<F>>
+where
+    F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign + Clone,
+{
+    let owned;
+    let lu = match factorization {
+        Some(lu) => lu,
+        None => {
+            owned = LuFactorization::factor(matrix)?;
+            &owned
+        }
+    };
+    if report.needs_iterative_refinement {
+        lu.solve_refined(matrix, rhs, 5)
+    } else {
+        lu.solve(rhs)
+    }
+}
+
+/// Solve a symmetric positive definite system with the Cholesky factorization (followed by
+/// iterative refinement when recommended); an error if the matrix is not positive definite.
+fn solve_direct_cholesky<F>(
     matrix: &ArrayView2<F>,
     rhs: &ArrayView1<F>,
     report: &EnhancedStabilityReport<F>,
@@ -132,48 +242,50 @@ fn solve_direct_lu<F>(
 where
     F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign + Clone,
 {
-    // Perform LU decomposition
-    let lu_result = lu_decomposition_with_pivoting(matrix)?;
-    let (lu_factors, permutation) = lu_result;
-
-    // Solve using LU factors
-    let mut solution = solve_with_lu_factors(&lu_factors.view(), &permutation, rhs)?;
-
-    // Apply iterative refinement if recommended
+    let l = cholesky_factor(matrix).ok_or_else(|| InterpolateError::NumericalInstability {
+        message: "the Cholesky factorization failed: the matrix is not symmetric positive                   definite (use the LU strategy for general matrices)"
+            .to_string(),
+    })?;
+    let mut x = cholesky_solve(&l.view(), rhs);
     if report.needs_iterative_refinement {
-        solution = iterative_refinement(matrix, &lu_factors.view(), rhs, &solution.view(), 5)?;
+        for _ in 0..5 {
+            let residual = residual_vector(matrix, &x.view(), rhs);
+            let correction = cholesky_solve(&l.view(), &residual.view());
+            let mut candidate = x.clone();
+            for i in 0..candidate.len() {
+                candidate[i] += correction[i];
+            }
+            let old_norm = residual.iter().fold(F::zero(), |m, v| m.max(v.abs()));
+            let new_residual = residual_vector(matrix, &candidate.view(), rhs);
+            let new_norm = new_residual.iter().fold(F::zero(), |m, v| m.max(v.abs()));
+            if new_norm < old_norm {
+                x = candidate;
+            } else {
+                break;
+            }
+        }
     }
-
-    Ok(solution)
+    Ok(x)
 }
 
-/// Solve using direct QR decomposition
+/// Solve using QR decomposition by Householder reflections
 fn solve_direct_qr<F>(
     matrix: &ArrayView2<F>,
     rhs: &ArrayView1<F>,
     _report: &EnhancedStabilityReport<F>,
 ) -> InterpolateResult<Array1<F>>
 where
-    F: Float
-        + FromPrimitive
-        + Debug
-        + Display
-        + AddAssign
-        + SubAssign
-        + Clone
-        + std::ops::DivAssign,
+    F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign + Clone,
 {
-    // Simplified QR solve - in practice would use Householder reflections
-    let (q, r) = qr_decomposition(matrix)?;
-
-    // Solve Q^T * Q * R * x = Q^T * b
-    let qt_b = multiply_qt_vector(&q.view(), rhs)?;
-    let solution = solve_upper_triangular(&r.view(), &qt_b.view())?;
-
-    Ok(solution)
+    HouseholderQr::factor(matrix)?.solve(rhs)
 }
 
-/// Solve using iterative Conjugate Gradient method
+/// Solve using the (unpreconditioned) Conjugate Gradient method
+///
+/// For symmetric positive definite matrices only.  The relative residual
+/// `||b - A x|| / ||b||` must reach `convergence_info.recommended_tolerance` within
+/// `max(expected_iterations, 2 n)` iterations, otherwise an error is returned (the last
+/// iterate is never returned silently).
 fn solve_iterative_cg<F>(
     matrix: &ArrayView2<F>,
     rhs: &ArrayView1<F>,
@@ -183,8 +295,12 @@ where
     F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign + Clone,
 {
     let n = matrix.nrows();
-    let max_iterations = report.convergence_info.expected_iterations;
-    let tolerance = report.convergence_info.recommended_tolerance;
+    let max_iterations = report.convergence_info.expected_iterations.max(2 * n);
+    let rhs_norm = vector_norm(rhs);
+    if rhs_norm == F::zero() {
+        return Ok(Array1::zeros(n));
+    }
+    let tolerance = report.convergence_info.recommended_tolerance * rhs_norm;
 
     // Initialize solution
     let mut x = Array1::zeros(n);
@@ -193,9 +309,8 @@ where
     let mut rsold = dot_product(&r.view(), &r.view());
 
     for _iteration in 0..max_iterations {
-        // Check convergence
-        if rsold.sqrt() < tolerance {
-            break;
+        if rsold.sqrt() <= tolerance {
+            return Ok(x);
         }
 
         // Compute A*p
@@ -203,8 +318,14 @@ where
 
         // Compute step size
         let pap = dot_product(&p.view(), &ap.view());
-        if pap.abs() < super::types::machine_epsilon::<F>() {
-            break; // Avoid division by zero
+        // the negation is deliberate: NaN must take the rejecting branch (a >= rewrite would accept it)
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
+        if !(pap > F::zero()) {
+            return Err(InterpolateError::NumericalInstability {
+                message: format!(
+                    "conjugate gradients broke down (p'Ap = {pap:?} <= 0): the matrix is not                      symmetric positive definite"
+                ),
+            });
         }
         let alpha = rsold / pap;
 
@@ -225,7 +346,20 @@ where
         rsold = rsnew;
     }
 
-    Ok(x)
+    // Verify with the true residual (the recursively updated one drifts).
+    let true_residual = residual_vector(matrix, &x.view(), rhs);
+    let true_norm = vector_norm(&true_residual.view());
+    if true_norm <= tolerance {
+        Ok(x)
+    } else {
+        Err(InterpolateError::NumericalInstability {
+            message: format!(
+                "conjugate gradients did not converge in {max_iterations} iterations: relative                  residual {:?} exceeds the tolerance {:?}. Use a direct solver for this matrix",
+                true_norm / rhs_norm,
+                report.convergence_info.recommended_tolerance
+            ),
+        })
+    }
 }
 
 /// Minimum Krylov subspace (restart) dimension used by GMRES, regardless of
@@ -272,7 +406,9 @@ where
         return Ok(Array1::zeros(0));
     }
 
-    let tolerance = report.convergence_info.recommended_tolerance;
+    // The recommended tolerance is relative to the norm of the right-hand side.
+    let rhs_norm = vector_norm(rhs);
+    let tolerance = report.convergence_info.recommended_tolerance * rhs_norm;
     let eps = super::types::machine_epsilon::<F>();
 
     // Krylov subspace dimension for each restart cycle.
@@ -464,6 +600,9 @@ where
 }
 
 /// Solve using regularization
+///
+/// Solves the Tikhonov-regularized system `(A + mu I) x = b` (not `A x = b`) with `mu` the
+/// regularization recommended by the condition report (or `1000 eps` when none is given).
 fn solve_regularized<F>(
     matrix: &ArrayView2<F>,
     rhs: &ArrayView1<F>,
@@ -472,7 +611,6 @@ fn solve_regularized<F>(
 where
     F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign + Clone,
 {
-    // Apply Tikhonov regularization
     let regularization_param = report
         .condition_report
         .recommended_regularization
@@ -487,53 +625,35 @@ where
         super::regularization::apply_tikhonov_regularization(matrix, regularization_param)?;
 
     // Solve regularized system
-    solve_direct_lu(&regularized_matrix.view(), rhs, report)
+    solve_direct_lu(&regularized_matrix.view(), rhs, report, None)
 }
 
-/// Determine optimal solving strategy based on matrix properties
+/// Determine the solving strategy from the matrix properties
+///
+/// A direct factorization is always chosen: Cholesky for symmetric positive definite matrices,
+/// pivoted LU otherwise.  (Iterative methods and regularization are never selected
+/// automatically; use [`solve_with_explicit_strategy`].)
 fn determine_solve_strategy<F>(
     condition_report: &ConditionReport<F>,
-    edge_case_report: &EdgeCaseReport<F>,
+    _edge_case_report: &EdgeCaseReport<F>,
 ) -> SolveStrategy
 where
     F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign,
 {
-    // If regularization is recommended, use regularized solve
-    if condition_report.recommended_regularization.is_some() {
-        return SolveStrategy::Regularized;
-    }
-
-    // If nearly singular, use regularized approach
-    if edge_case_report.is_nearly_singular {
-        return SolveStrategy::Regularized;
-    }
-
-    // For well-conditioned symmetric positive definite matrices, use CG
-    if condition_report.stability_level == StabilityLevel::Excellent
-        && condition_report.diagnostics.is_symmetric
+    if condition_report.diagnostics.is_symmetric
         && condition_report.diagnostics.is_positive_definite == Some(true)
     {
-        return SolveStrategy::IterativeCG;
+        SolveStrategy::DirectCholesky
+    } else {
+        SolveStrategy::DirectLU
     }
-
-    // For good stability, use direct LU
-    if matches!(
-        condition_report.stability_level,
-        StabilityLevel::Excellent | StabilityLevel::Good
-    ) {
-        return SolveStrategy::DirectLU;
-    }
-
-    // For marginal stability, use QR (more stable than LU)
-    if condition_report.stability_level == StabilityLevel::Marginal {
-        return SolveStrategy::DirectQR;
-    }
-
-    // For poor stability, use iterative methods
-    SolveStrategy::IterativeGMRES
 }
 
 /// Create convergence information based on matrix properties
+///
+/// `recommended_tolerance` is the relative residual `||b - A x|| / ||b||` that the iterative
+/// solvers must reach (`100 eps`); `expected_iterations` is the textbook estimate from the
+/// condition number (direct methods: 1).
 fn create_convergence_info<F>(
     condition_report: &ConditionReport<F>,
     strategy: SolveStrategy,
@@ -567,11 +687,9 @@ where
         _ => 1, // Direct methods
     };
 
-    let expected_iterations = base_iterations.min(1000).max(1);
+    let expected_iterations = base_iterations.clamp(1, 1000);
 
-    // Set tolerance based on condition number
     let recommended_tolerance = condition_report.diagnostics.machine_epsilon
-        * condition_number.sqrt()
         * F::from(100.0)
             .unwrap_or_else(|| F::from(100.0).expect("Failed to convert constant to float"));
 
@@ -588,224 +706,6 @@ where
         recommended_tolerance,
         needs_preconditioning,
     }
-}
-
-/// LU decomposition with partial pivoting
-fn lu_decomposition_with_pivoting<F>(
-    matrix: &ArrayView2<F>,
-) -> InterpolateResult<(Array2<F>, Vec<usize>)>
-where
-    F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign + Clone,
-{
-    let n = matrix.nrows();
-    let mut lu = matrix.to_owned();
-    let mut permutation = (0..n).collect::<Vec<_>>();
-
-    for k in 0..n {
-        // Find pivot
-        let mut max_row = k;
-        let mut max_val = lu[(k, k)].abs();
-        for i in (k + 1)..n {
-            let val = lu[(i, k)].abs();
-            if val > max_val {
-                max_val = val;
-                max_row = i;
-            }
-        }
-
-        // Check for singular matrix
-        if max_val < super::types::machine_epsilon::<F>() {
-            return Err(InterpolateError::NumericalInstability {
-                message: "Matrix is singular or nearly singular".to_string(),
-            });
-        }
-
-        // Swap rows if needed
-        if max_row != k {
-            for j in 0..n {
-                let temp = lu[(k, j)];
-                lu[(k, j)] = lu[(max_row, j)];
-                lu[(max_row, j)] = temp;
-            }
-            permutation.swap(k, max_row);
-        }
-
-        // Elimination
-        for i in (k + 1)..n {
-            let factor = lu[(i, k)] / lu[(k, k)];
-            lu[(i, k)] = factor; // Store L factor
-
-            for j in (k + 1)..n {
-                let kj_value = lu[(k, j)];
-                lu[(i, j)] -= factor * kj_value;
-            }
-        }
-    }
-
-    Ok((lu, permutation))
-}
-
-/// Solve using LU factors and permutation
-fn solve_with_lu_factors<F>(
-    lu_factors: &ArrayView2<F>,
-    permutation: &[usize],
-    rhs: &ArrayView1<F>,
-) -> InterpolateResult<Array1<F>>
-where
-    F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign + Clone,
-{
-    let n = lu_factors.nrows();
-
-    // Apply permutation to RHS
-    let mut pb = Array1::zeros(n);
-    for i in 0..n {
-        pb[i] = rhs[permutation[i]];
-    }
-
-    // Forward substitution (solve Ly = Pb)
-    let mut y = Array1::zeros(n);
-    for i in 0..n {
-        let mut sum = pb[i];
-        for j in 0..i {
-            sum -= lu_factors[(i, j)] * y[j];
-        }
-        y[i] = sum; // L has unit diagonal
-    }
-
-    // Back substitution (solve Ux = y)
-    let mut x = Array1::zeros(n);
-    for i in (0..n).rev() {
-        let mut sum = y[i];
-        for j in (i + 1)..n {
-            sum -= lu_factors[(i, j)] * x[j];
-        }
-
-        let diagonal = lu_factors[(i, i)];
-        if diagonal.abs() < super::types::machine_epsilon::<F>() {
-            return Err(InterpolateError::NumericalInstability {
-                message: format!("Zero diagonal element at position {}", i),
-            });
-        }
-
-        x[i] = sum / diagonal;
-    }
-
-    Ok(x)
-}
-
-/// Simplified QR decomposition
-fn qr_decomposition<F>(matrix: &ArrayView2<F>) -> InterpolateResult<(Array2<F>, Array2<F>)>
-where
-    F: Float
-        + FromPrimitive
-        + Debug
-        + Display
-        + AddAssign
-        + SubAssign
-        + Clone
-        + std::ops::DivAssign,
-{
-    let (m, n) = matrix.dim();
-    let mut q = Array2::zeros((m, n));
-    let mut r = Array2::zeros((n, n));
-
-    // Modified Gram-Schmidt
-    for j in 0..n {
-        // Copy column j of A to column j of Q
-        for i in 0..m {
-            q[(i, j)] = matrix[(i, j)];
-        }
-
-        // Orthogonalize against previous columns
-        for i in 0..j {
-            // Compute R[i,j] = Q[:,i]^T * Q[:,j]
-            let mut dot = F::zero();
-            for k in 0..m {
-                dot += q[(k, i)] * q[(k, j)];
-            }
-            r[(i, j)] = dot;
-
-            // Q[:,j] = Q[:,j] - R[i,j] * Q[:,i]
-            for k in 0..m {
-                let q_ki = q[(k, i)];
-                q[(k, j)] -= r[(i, j)] * q_ki;
-            }
-        }
-
-        // Normalize column j
-        let mut norm = F::zero();
-        for k in 0..m {
-            norm += q[(k, j)] * q[(k, j)];
-        }
-        norm = norm.sqrt();
-
-        if norm < super::types::machine_epsilon::<F>() {
-            return Err(InterpolateError::NumericalInstability {
-                message: format!("Zero norm in QR decomposition at column {}", j),
-            });
-        }
-
-        r[(j, j)] = norm;
-        for k in 0..m {
-            q[(k, j)] /= norm;
-        }
-    }
-
-    Ok((q, r))
-}
-
-/// Multiply Q^T with a vector
-fn multiply_qt_vector<F>(q: &ArrayView2<F>, vector: &ArrayView1<F>) -> InterpolateResult<Array1<F>>
-where
-    F: Float + FromPrimitive + AddAssign,
-{
-    let (m, n) = q.dim();
-    if m != vector.len() {
-        return Err(InterpolateError::ShapeMismatch {
-            expected: format!("{} elements", m),
-            actual: format!("{} elements", vector.len()),
-            object: "Q^T vector multiplication".to_string(),
-        });
-    }
-
-    let mut result = Array1::zeros(n);
-    for j in 0..n {
-        for i in 0..m {
-            result[j] += q[(i, j)] * vector[i];
-        }
-    }
-
-    Ok(result)
-}
-
-/// Solve upper triangular system
-fn solve_upper_triangular<F>(
-    upper: &ArrayView2<F>,
-    rhs: &ArrayView1<F>,
-) -> InterpolateResult<Array1<F>>
-where
-    F: Float + FromPrimitive + Debug + Display + AddAssign + SubAssign,
-{
-    let n = upper.nrows();
-    let mut x = Array1::zeros(n);
-
-    for i in (0..n).rev() {
-        let mut sum = rhs[i];
-        for j in (i + 1)..n {
-            sum -= upper[(i, j)] * x[j];
-        }
-
-        let diagonal = upper[(i, i)];
-        if diagonal.abs() < super::types::machine_epsilon::<F>() {
-            return Err(InterpolateError::NumericalInstability {
-                message: format!("Zero diagonal element at position {}", i),
-            });
-        }
-
-        x[i] = sum / diagonal;
-    }
-
-    Ok(x)
 }
 
 /// Matrix-vector multiplication
@@ -858,7 +758,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::numerical_stability_modules::{EdgeCaseReport, StabilityDiagnostics};
+    use crate::numerical_stability_modules::{
+        EdgeCaseReport, StabilityDiagnostics, StabilityLevel,
+    };
     use scirs2_core::ndarray::Array2;
 
     #[test]
@@ -878,7 +780,7 @@ mod tests {
         }
 
         assert!(report.condition_report.is_well_conditioned);
-        assert_eq!(report.recommended_strategy, SolveStrategy::DirectLU);
+        assert_eq!(report.recommended_strategy, SolveStrategy::DirectCholesky);
     }
 
     #[test]
@@ -887,12 +789,12 @@ mod tests {
             Array2::from_shape_vec((3, 3), vec![2.0, 1.0, 1.0, 1.0, 3.0, 2.0, 1.0, 0.0, 0.0])
                 .expect("Operation failed");
 
-        let (lu, perm) = lu_decomposition_with_pivoting(&matrix.view()).expect("Operation failed");
+        let lu = LuFactorization::factor(&matrix.view()).expect("Operation failed");
 
         // Verify dimensions
-        assert_eq!(lu.nrows(), 3);
-        assert_eq!(lu.ncols(), 3);
-        assert_eq!(perm.len(), 3);
+        assert_eq!(lu.factors().nrows(), 3);
+        assert_eq!(lu.factors().ncols(), 3);
+        assert_eq!(lu.permutation().len(), 3);
     }
 
     #[test]
@@ -901,20 +803,122 @@ mod tests {
             Array2::from_shape_vec((3, 3), vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
                 .expect("Operation failed");
 
-        let (q, r) = qr_decomposition(&matrix.view()).expect("Operation failed");
+        let qr = HouseholderQr::factor(&matrix.view()).expect("Operation failed");
+        let r = qr.r_factor();
 
-        // For identity matrix, Q should be identity and R should be identity
+        // |R| of the identity is the identity (signs of Householder R are arbitrary)
         for i in 0..3 {
             for j in 0..3 {
                 if i == j {
-                    assert!((q[(i, j)] - 1.0).abs() < 1e-10);
-                    assert!((r[(i, j)] - 1.0).abs() < 1e-10);
+                    assert!((r[(i, j)].abs() - 1.0).abs() < 1e-14);
                 } else {
-                    assert!(q[(i, j)].abs() < 1e-10);
-                    assert!(r[(i, j)].abs() < 1e-10);
+                    assert!(r[(i, j)].abs() < 1e-14);
                 }
             }
         }
+    }
+
+    fn hilbert(n: usize) -> Array2<f64> {
+        Array2::from_shape_fn((n, n), |(i, j)| 1.0 / ((i + j + 1) as f64))
+    }
+
+    #[test]
+    fn monitored_solve_is_accurate_for_ill_conditioned_spd() {
+        // H_8 (cond 1.5e10): the monitored solve must be accurate to cond * eps, not return a
+        // loose iterate.
+        let a = hilbert(8);
+        let x_true = Array1::from_vec((1..=8).map(|k| k as f64).collect());
+        let b = a.dot(&x_true);
+        let (x, report) = solve_with_enhanced_monitoring(&a.view(), &b.view()).expect("solve");
+        assert_eq!(report.recommended_strategy, SolveStrategy::DirectCholesky);
+        let cond = report.condition_report.condition_number;
+        let bound = 8.0 * cond * f64::EPSILON * 8.0;
+        for i in 0..8 {
+            assert!(
+                (x[i] - x_true[i]).abs() <= bound,
+                "component {i}: {} vs {}, bound {bound:e}",
+                x[i],
+                x_true[i]
+            );
+        }
+        // residual of the refined solution is at rounding level
+        let r = &b - &a.dot(&x);
+        assert!(r.iter().all(|v| v.abs() < 1e-14));
+    }
+
+    #[test]
+    fn monitored_solve_rejects_numerically_singular_matrices() {
+        // H_14 has condition number ~ 1e18 > 1/eps
+        let a = hilbert(14);
+        let b = Array1::from_elem(14, 1.0);
+        let err = solve_with_stability_monitoring(&a.view(), &b.view()).expect_err("singular");
+        assert!(format!("{err}").contains("numerically singular"));
+        // exactly singular
+        let s = Array2::from_shape_vec((2, 2), vec![1.0, 2.0, 2.0, 4.0]).expect("shape");
+        assert!(
+            solve_with_stability_monitoring(&s.view(), &Array1::from_elem(2, 1.0).view()).is_err()
+        );
+    }
+
+    #[test]
+    fn monitored_solve_handles_indefinite_symmetric_systems_by_lu() {
+        // zero diagonal, symmetric indefinite: the RBF systems of conditionally positive kernels
+        let a = Array2::from_shape_vec((3, 3), vec![0.0, 2.0, 1.0, 2.0, 0.0, 3.0, 1.0, 3.0, 0.0])
+            .expect("shape");
+        let x_true = Array1::from_vec(vec![1.0, -2.0, 3.0]);
+        let b = a.dot(&x_true);
+        let (x, report) = solve_with_enhanced_monitoring(&a.view(), &b.view()).expect("solve");
+        assert_eq!(report.recommended_strategy, SolveStrategy::DirectLU);
+        assert_eq!(
+            report.condition_report.diagnostics.is_positive_definite,
+            Some(false)
+        );
+        for i in 0..3 {
+            assert!((x[i] - x_true[i]).abs() < 1e-13);
+        }
+    }
+
+    #[test]
+    fn explicit_strategies_agree_on_a_well_conditioned_system() {
+        let a = Array2::from_shape_vec((3, 3), vec![4.0, 1.0, 0.0, 1.0, 4.0, 1.0, 0.0, 1.0, 4.0])
+            .expect("shape");
+        let x_true = Array1::from_vec(vec![1.0, -2.0, 0.5]);
+        let b = a.dot(&x_true);
+        for strategy in [
+            SolveStrategy::DirectLU,
+            SolveStrategy::DirectCholesky,
+            SolveStrategy::DirectQR,
+            SolveStrategy::IterativeCG,
+            SolveStrategy::IterativeGMRES,
+        ] {
+            let (x, _) = solve_with_explicit_strategy(&a.view(), &b.view(), strategy)
+                .unwrap_or_else(|e| panic!("{strategy:?} failed: {e}"));
+            for i in 0..3 {
+                assert!(
+                    (x[i] - x_true[i]).abs() < 1e-12,
+                    "{strategy:?} component {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn conjugate_gradients_report_non_convergence() {
+        // [[1,2],[2,1]] is symmetric indefinite: p'Ap = -2 < 0 at the first step with
+        // b = [1,-1] (p = b), so CG must fail loudly instead of returning an iterate
+        let a = Array2::from_shape_vec((2, 2), vec![1.0, 2.0, 2.0, 1.0]).expect("shape");
+        let b = Array1::from_vec(vec![1.0, -1.0]);
+        let err = solve_with_explicit_strategy(&a.view(), &b.view(), SolveStrategy::IterativeCG)
+            .expect_err("CG on an indefinite matrix must fail");
+        assert!(format!("{err}").contains("conjugate gradients"), "{err}");
+
+        // iteration budget exhausted: CG cannot reach rounding level on H_12 (cond ~ 1e17)
+        // within its budget
+        let h = hilbert(12);
+        let rhs = Array1::from_elem(12, 1.0);
+        let err = solve_with_explicit_strategy(&h.view(), &rhs.view(), SolveStrategy::IterativeCG)
+            .expect_err("CG must report non-convergence on H_12");
+        assert!(format!("{err}").contains("did not converge"), "{err}");
     }
 
     #[test]
@@ -1077,7 +1081,7 @@ mod tests {
         let rhs = matrix_vector_multiply(&matrix.view(), &x_true.view()).expect("Operation failed");
 
         let report = gmres_test_report(50);
-        let solution = solve_with_strategy(&matrix.view(), &rhs.view(), &report)
+        let solution = solve_with_strategy(&matrix.view(), &rhs.view(), &report, None)
             .expect("dispatch to IterativeGMRES must succeed and converge");
 
         let verification =

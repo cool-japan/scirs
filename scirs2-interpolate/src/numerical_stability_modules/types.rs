@@ -52,7 +52,8 @@ where
     /// Smallest singular value (if computed)
     pub min_singular_value: Option<F>,
 
-    /// Largest singular value (if computed)
+    /// Largest singular value (for matrices of order > 100, where no singular values are
+    /// computed: the upper bound `sqrt(||A||_1 ||A||_inf)`)
     pub max_singular_value: Option<F>,
 
     /// Matrix rank estimate
@@ -171,15 +172,17 @@ where
 /// Solver strategy recommendations
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SolveStrategy {
-    /// Direct solve with LU decomposition
+    /// Direct solve with LU decomposition (partial pivoting)
     DirectLU,
-    /// Direct solve with QR decomposition
+    /// Direct solve with the Cholesky factorization (symmetric positive definite matrices)
+    DirectCholesky,
+    /// Direct solve with QR decomposition (Householder reflections)
     DirectQR,
     /// Iterative solve with CG
     IterativeCG,
     /// Iterative solve with GMRES
     IterativeGMRES,
-    /// Regularized solve
+    /// Tikhonov-regularized solve (solves the regularized system, only on explicit request)
     Regularized,
 }
 

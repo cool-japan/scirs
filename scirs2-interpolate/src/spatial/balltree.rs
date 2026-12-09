@@ -1,1230 +1,514 @@
-//! Ball Tree implementation for efficient nearest neighbor search
+//! Exact ball tree for nearest-neighbour, k-nearest-neighbour and radius queries.
 //!
-//! A Ball Tree is a space-partitioning data structure for organizing points in a
-//! k-dimensional space. It divides points into nested hyperspheres, which makes it
-//! particularly effective for high-dimensional data.
+//! A ball tree organises points into nested balls (centre and radius).  It is a second exact
+//! index next to the [`KdTree`](super::KdTree) for the Euclidean distance; the two return the
+//! same answers (see [`search_common`](super::search_common) for the contract: distances are the
+//! values of `sqrt(sum (p_i - q_i)^2)` bit for bit, ties go to the smallest index, the radius
+//! boundary is included, NaN is an error).  The ball tree is useful when the data lie near a
+//! lower-dimensional manifold or are strongly clustered, where balls fit the data better than
+//! axis-aligned boxes; for uniformly distributed low-dimensional data the k-d tree is faster.
 //!
-//! Advantages of Ball Trees over KD-Trees:
-//! - Better performance in high dimensions
-//! - More efficient for datasets with varying density
-//! - Handles elongated clusters well
+//! # Construction
 //!
-//! This implementation provides:
-//! - Building balanced Ball Trees from point data
-//! - Efficient exact nearest neighbor queries
-//! - k-nearest neighbor searches
-//! - Range queries for all points within a specified radius
+//! A node splits its points at the median position along the coordinate of largest spread (so the
+//! tree is balanced, depth `log2(n / leafsize)`); the ball of a node is centred at the centroid of
+//! its points with a radius that is the largest computed distance of a point to the centre.  A
+//! node with at most `leafsize` points, or whose points all coincide, is a leaf.
+//!
+//! # Search
+//!
+//! A subtree is skipped when the lower bound `d(q, centre) - radius` of the distance to its points
+//! *strictly exceeds* the current k-th distance (or the radius).  Because `d(q, centre)` and the
+//! radius are floating point numbers, the bound is lowered by a rounding margin of
+//! `4 (dim + 2) eps` (relative) so that it can never exceed the computed distance of a point of
+//! the ball: the pruning is rigorous, not heuristic.
+//!
+//! # Example
+//!
+//! ```rust
+//! use scirs2_core::ndarray::Array2;
+//! use scirs2_interpolate::spatial::balltree::BallTree;
+//!
+//! let points = Array2::from_shape_vec((5, 3), vec![
+//!     0.0, 0.0, 0.0,
+//!     1.0, 0.0, 0.0,
+//!     0.0, 1.0, 0.0,
+//!     0.0, 0.0, 1.0,
+//!     0.5, 0.5, 0.5,
+//! ]).expect("shape");
+//! let ball_tree = BallTree::new(points).expect("build");
+//! let (idx, _distance) = ball_tree.nearest_neighbor(&[0.6, 0.6, 0.6]).expect("query");
+//! assert_eq!(idx, 4);
+//! ```
 
-use ordered_float::OrderedFloat;
-use scirs2_core::ndarray::Array2;
-use scirs2_core::numeric::{Float, FromPrimitive};
-use std::cmp::Ordering;
-use std::fmt::Debug;
-use std::marker::PhantomData;
+use scirs2_core::ndarray::{Array2, ArrayView1};
+use scirs2_core::numeric::{Float, NumCast};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
+use super::search_common::{
+    check_finite_data, check_max_distance, check_query, check_radius, sort_neighbours, Candidate,
+    KnnCollector, QueryStats,
+};
 use crate::error::{InterpolateError, InterpolateResult};
-use scirs2_core::ndarray::ArrayView1;
 
-/// A node in the Ball Tree
+/// A node: the points `order[start..end]` inside the ball `(centre, radius)`; children are `0`
+/// for a leaf.
 #[derive(Debug, Clone)]
-struct BallNode<F: Float + ordered_float::FloatCore> {
-    /// Indices of the points in this node
-    indices: Vec<usize>,
-
-    /// Center of the ball
-    center: Vec<F>,
-
-    /// Radius of the ball
+struct BallNode<F> {
+    start: usize,
+    end: usize,
+    left: usize,
+    right: usize,
     radius: F,
-
-    /// Left child node index
-    left: Option<usize>,
-
-    /// Right child node index
-    right: Option<usize>,
 }
 
-/// Ball Tree for efficient nearest neighbor searches in high dimensions
-///
-/// # Examples
-///
-/// ```rust
-/// use scirs2_core::ndarray::Array2;
-/// use scirs2_interpolate::spatial::balltree::BallTree;
-///
-/// // Create sample 3D points
-/// let points = Array2::from_shape_vec((5, 3), vec![
-///     0.0, 0.0, 0.0,
-///     1.0, 0.0, 0.0,
-///     0.0, 1.0, 0.0,
-///     0.0, 0.0, 1.0,
-///     0.5, 0.5, 0.5,
-/// ]).expect("Operation failed");
-///
-/// // Build Ball Tree
-/// let ball_tree = BallTree::new(points).expect("Operation failed");
-///
-/// // Find the nearest neighbor to point (0.6, 0.6, 0.6)
-/// let query = vec![0.6, 0.6, 0.6];
-/// let (idx, distance) = ball_tree.nearest_neighbor(&query).expect("Operation failed");
-///
-/// // idx should be 4 (the point at (0.5, 0.5, 0.5))
-/// assert_eq!(idx, 4);
-/// ```
+/// Exact ball tree; see the [module documentation](self).
 #[derive(Debug, Clone)]
 pub struct BallTree<F>
 where
-    F: Float + FromPrimitive + Debug + std::cmp::PartialOrd + ordered_float::FloatCore,
+    F: Float,
 {
-    /// The original points used to build the tree
     points: Array2<F>,
-
-    /// Nodes of the Ball Tree
+    order: Vec<usize>,
     nodes: Vec<BallNode<F>>,
-
-    /// Root node index
-    root: Option<usize>,
-
-    /// The dimension of the space
+    /// Centre of node `i` at `i * dim`
+    centres: Vec<F>,
     dim: usize,
-
-    /// Leaf size (max points in a leaf node)
     leafsize: usize,
+    /// Relative rounding margin of the pruning bound
+    margin: F,
+}
 
-    /// Marker for generic type parameter
-    _phantom: PhantomData<F>,
+/// Sequential Euclidean distance, `sqrt(sum (a_i - b_i)^2)`.
+#[inline]
+fn euclid<F: Float>(a: &[F], b: &[F]) -> F {
+    let mut s = F::zero();
+    for k in 0..a.len().min(b.len()) {
+        let d = a[k] - b[k];
+        s = s + d * d;
+    }
+    s.sqrt()
 }
 
 impl<F> BallTree<F>
 where
-    F: Float + FromPrimitive + Debug + std::cmp::PartialOrd + ordered_float::FloatCore,
+    F: Float,
 {
-    /// Create a new Ball Tree from points
+    /// Builds a tree with the default leaf size (10).
     ///
-    /// # Arguments
+    /// # Errors
     ///
-    /// * `points` - Point coordinates with shape (n_points, n_dims)
-    ///
-    /// # Returns
-    ///
-    /// A new Ball Tree for efficient nearest neighbor searches
+    /// Zero-dimensional points or a non-finite coordinate.  A point set with zero rows is
+    /// accepted and gives an empty tree.
     pub fn new(points: Array2<F>) -> InterpolateResult<Self> {
         Self::with_leafsize(points, 10)
     }
 
-    /// Create a new Ball Tree with a specified leaf size
+    /// Builds a tree with at most `leafsize` points per leaf (`leafsize >= 1`).
     ///
-    /// # Arguments
+    /// # Errors
     ///
-    /// * `points` - Point coordinates with shape (n_points, n_dims)
-    /// * `leafsize` - Maximum number of points in a leaf node
-    ///
-    /// # Returns
-    ///
-    /// A new Ball Tree for efficient nearest neighbor searches
+    /// `leafsize == 0`, zero-dimensional points or a non-finite coordinate.
     pub fn with_leafsize(points: Array2<F>, leafsize: usize) -> InterpolateResult<Self> {
-        if points.is_empty() {
+        if leafsize == 0 {
             return Err(InterpolateError::InvalidValue(
-                "Points array cannot be empty".to_string(),
+                "leafsize must be at least 1".to_string(),
             ));
         }
-
-        let n_points = points.shape()[0];
-        let dim = points.shape()[1];
-
-        // For very small datasets, just use a simple linear search
-        if n_points <= leafsize {
-            let indices: Vec<usize> = (0..n_points).collect();
-            let center = compute_centroid(&points, &indices);
-            let radius = compute_radius(&points, &indices, &center);
-
-            let mut tree = Self {
-                points,
-                nodes: Vec::new(),
-                root: None,
-                dim,
-                leafsize,
-                _phantom: PhantomData,
-            };
-
-            if n_points > 0 {
-                // Create a single root node
-                tree.nodes.push(BallNode {
-                    indices,
-                    center,
-                    radius,
-                    left: None,
-                    right: None,
-                });
-                tree.root = Some(0);
-            }
-
-            return Ok(tree);
+        let dim = points.ncols();
+        if dim == 0 {
+            return Err(InterpolateError::InvalidValue(
+                "Points must have at least one coordinate".to_string(),
+            ));
         }
-
-        // Pre-allocate nodes (approximately 2*n_points/leafsize)
-        let est_nodes = (2 * n_points / leafsize).max(16);
-
+        let points: Array2<F> = points.as_standard_layout().into_owned();
+        check_finite_data(points.iter().copied(), "Points array")?;
+        let n = points.nrows();
+        let factor = <F as NumCast>::from(4.0 * (dim as f64 + 2.0)).unwrap_or_else(F::one);
         let mut tree = Self {
             points,
-            nodes: Vec::with_capacity(est_nodes),
-            root: None,
+            order: (0..n).collect(),
+            nodes: Vec::new(),
+            centres: Vec::new(),
             dim,
             leafsize,
-            _phantom: PhantomData,
+            margin: factor * F::epsilon(),
         };
-
-        // Build the tree
-        let indices: Vec<usize> = (0..n_points).collect();
-        tree.root = Some(tree.build_subtree(&indices));
-
+        if n > 0 {
+            tree.nodes.reserve(2 * n / leafsize + 1);
+            tree.build_node(0, n);
+        }
         Ok(tree)
     }
 
-    /// Build a subtree recursively
-    fn build_subtree(&mut self, indices: &[usize]) -> usize {
-        let n_points = indices.len();
-
-        // Compute center and radius of this ball
-        let center = compute_centroid(&self.points, indices);
-        let radius = compute_radius(&self.points, indices, &center);
-
-        // If few enough points, create a leaf node
-        if n_points <= self.leafsize {
-            let node_idx = self.nodes.len();
-            self.nodes.push(BallNode {
-                indices: indices.to_vec(),
-                center,
-                radius,
-                left: None,
-                right: None,
-            });
-            return node_idx;
+    #[inline]
+    fn row(&self, i: usize) -> &[F] {
+        match self.points.as_slice() {
+            Some(flat) => &flat[i * self.dim..(i + 1) * self.dim],
+            // unreachable: the constructor stores the points in standard layout
+            None => &[],
         }
+    }
 
-        // Find the dimension with the largest spread
-        let (split_dim, _) = find_max_spread_dimension(&self.points, indices);
+    fn centre(&self, id: usize) -> &[F] {
+        &self.centres[id * self.dim..(id + 1) * self.dim]
+    }
 
-        // Find the two points farthest apart along this dimension to use as seeds
-        let (seed1, seed2) = find_distant_points(&self.points, indices, split_dim);
-
-        // Partition points based on which seed they're closer to
-        let (left_indices, right_indices) = partition_by_seeds(&self.points, indices, seed1, seed2);
-
-        // Create node for this ball
-        let node_idx = self.nodes.len();
+    fn build_node(&mut self, start: usize, end: usize) -> usize {
+        let id = self.nodes.len();
+        let dim = self.dim;
+        let count = <F as NumCast>::from(end - start).unwrap_or_else(F::one);
+        let mut centre = vec![F::zero(); dim];
+        let mut low = vec![F::infinity(); dim];
+        let mut high = vec![F::neg_infinity(); dim];
+        for &index in &self.order[start..end] {
+            let point = self.row(index);
+            for k in 0..dim {
+                // divide first: the sum of finite numbers must not overflow
+                centre[k] = centre[k] + point[k] / count;
+                if point[k] < low[k] {
+                    low[k] = point[k];
+                }
+                if point[k] > high[k] {
+                    high[k] = point[k];
+                }
+            }
+        }
+        let mut radius = F::zero();
+        for &index in &self.order[start..end] {
+            let d = euclid(self.row(index), &centre);
+            if d > radius {
+                radius = d;
+            }
+        }
+        let mut split = 0;
+        let mut widest = F::zero();
+        for k in 0..dim {
+            let extent = high[k] - low[k];
+            if extent > widest {
+                widest = extent;
+                split = k;
+            }
+        }
+        self.centres.extend_from_slice(&centre);
         self.nodes.push(BallNode {
-            indices: indices.to_vec(),
-            center,
+            start,
+            end,
+            left: 0,
+            right: 0,
             radius,
-            left: None,
-            right: None,
         });
-
-        // Recursively build left and right subtrees
-        let left_idx = self.build_subtree(&left_indices);
-        let right_idx = self.build_subtree(&right_indices);
-
-        // Update node with child information
-        self.nodes[node_idx].left = Some(left_idx);
-        self.nodes[node_idx].right = Some(right_idx);
-
-        node_idx
-    }
-
-    /// Find the nearest neighbor to a query point
-    ///
-    /// # Arguments
-    ///
-    /// * `query` - Query point coordinates
-    ///
-    /// # Returns
-    ///
-    /// Tuple containing (point_index, distance) of the nearest neighbor
-    pub fn nearest_neighbor(&self, query: &[F]) -> InterpolateResult<(usize, F)> {
-        // Check query dimension
-        if query.len() != self.dim {
-            return Err(InterpolateError::DimensionMismatch(format!(
-                "Query dimension {} doesn't match Ball Tree dimension {}",
-                query.len(),
-                self.dim
-            )));
-        }
-
-        // Handle empty tree
-        if self.root.is_none() {
-            return Err(InterpolateError::InvalidState(
-                "Ball Tree is empty".to_string(),
-            ));
-        }
-
-        // Very small trees (just use linear search)
-        if self.points.shape()[0] <= self.leafsize {
-            return self.linear_nearest_neighbor(query);
-        }
-
-        // Initialize nearest neighbor search
-        let mut best_dist = <F as scirs2_core::numeric::Float>::infinity();
-        let mut best_idx = 0;
-
-        // Start recursive search
-        self.search_nearest(
-            self.root.expect("Operation failed"),
-            query,
-            &mut best_dist,
-            &mut best_idx,
-        );
-
-        Ok((best_idx, best_dist))
-    }
-
-    /// Find k nearest neighbors to a query point
-    ///
-    /// # Arguments
-    ///
-    /// * `query` - Query point coordinates
-    /// * `k` - Number of nearest neighbors to find
-    ///
-    /// # Returns
-    ///
-    /// Vector of (point_index, distance) tuples, sorted by distance
-    pub fn k_nearest_neighbors(&self, query: &[F], k: usize) -> InterpolateResult<Vec<(usize, F)>> {
-        // Check query dimension
-        if query.len() != self.dim {
-            return Err(InterpolateError::DimensionMismatch(format!(
-                "Query dimension {} doesn't match Ball Tree dimension {}",
-                query.len(),
-                self.dim
-            )));
-        }
-
-        // Handle empty tree
-        if self.root.is_none() {
-            return Err(InterpolateError::InvalidState(
-                "Ball Tree is empty".to_string(),
-            ));
-        }
-
-        // Limit k to the number of points
-        let k = k.min(self.points.shape()[0]);
-
-        if k == 0 {
-            return Ok(Vec::new());
-        }
-
-        // Very small trees (just use linear search)
-        if self.points.shape()[0] <= self.leafsize {
-            return self.linear_k_nearest_neighbors(query, k);
-        }
-
-        // Use a BinaryHeap as a priority queue to keep track of k nearest points
-        use std::collections::BinaryHeap;
-
-        let mut heap = BinaryHeap::with_capacity(k + 1);
-
-        // Start recursive search
-        self.search_k_nearest(self.root.expect("Operation failed"), query, k, &mut heap);
-
-        // Convert heap to sorted vector
-        let mut results: Vec<(usize, F)> = heap
-            .into_iter()
-            .map(|(dist, idx)| (idx, dist.into_inner()))
-            .collect();
-
-        // Sort by distance (since heap gives reverse order)
-        results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-
-        Ok(results)
-    }
-
-    /// Find all points within a specified radius of a query point
-    ///
-    /// # Arguments
-    ///
-    /// * `query` - Query point coordinates
-    /// * `radius` - Search radius
-    ///
-    /// # Returns
-    ///
-    /// Vector of (point_index, distance) tuples for all points within radius
-    pub fn points_within_radius(
-        &self,
-        query: &[F],
-        radius: F,
-    ) -> InterpolateResult<Vec<(usize, F)>> {
-        // Check query dimension
-        if query.len() != self.dim {
-            return Err(InterpolateError::DimensionMismatch(format!(
-                "Query dimension {} doesn't match Ball Tree dimension {}",
-                query.len(),
-                self.dim
-            )));
-        }
-
-        // Handle empty tree
-        if self.root.is_none() {
-            return Err(InterpolateError::InvalidState(
-                "Ball Tree is empty".to_string(),
-            ));
-        }
-
-        if radius <= F::zero() {
-            return Err(InterpolateError::InvalidValue(
-                "Radius must be positive".to_string(),
-            ));
-        }
-
-        // Very small trees (just use linear search)
-        if self.points.shape()[0] <= self.leafsize {
-            return self.linear_points_within_radius(query, radius);
-        }
-
-        // Store results
-        let mut results = Vec::new();
-
-        // Start recursive search
-        self.search_radius(
-            self.root.expect("Operation failed"),
-            query,
-            radius,
-            &mut results,
-        );
-
-        // Sort by distance
-        results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-
-        Ok(results)
-    }
-
-    /// Recursively search for the nearest neighbor
-    fn search_nearest(
-        &self,
-        node_idx: usize,
-        query: &[F],
-        best_dist: &mut F,
-        best_idx: &mut usize,
-    ) {
-        let node = &self.nodes[node_idx];
-
-        // Calculate distance from query to ball center
-        let center_dist = euclidean_distance(query, &node.center);
-
-        // If this ball is too far away to contain a better point, skip it
-        if center_dist > node.radius + *best_dist {
-            return;
-        }
-
-        // If this is a leaf node, check all points
-        if node.left.is_none() && node.right.is_none() {
-            for &idx in &node.indices {
-                let point = self.points.row(idx);
-                let dist = euclidean_distance(query, &point.to_vec());
-
-                if dist < *best_dist {
-                    *best_dist = dist;
-                    *best_idx = idx;
-                }
+        if end - start > self.leafsize && widest > F::zero() {
+            let mid = start + (end - start) / 2;
+            {
+                let flat = self.points.as_slice().unwrap_or(&[]);
+                self.order[start..end].select_nth_unstable_by(mid - start, |&a, &b| {
+                    flat[a * dim + split]
+                        .partial_cmp(&flat[b * dim + split])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(a.cmp(&b))
+                });
             }
-            return;
+            let left = self.build_node(start, mid);
+            let right = self.build_node(mid, end);
+            self.nodes[id].left = left;
+            self.nodes[id].right = right;
         }
+        id
+    }
 
-        // Process children
-        // Choose the closer ball first to potentially reduce the best_dist sooner
-        let left_idx = node.left.expect("Operation failed");
-        let right_idx = node.right.expect("Operation failed");
-
-        let left_node = &self.nodes[left_idx];
-        let right_node = &self.nodes[right_idx];
-
-        let left_dist = euclidean_distance(query, &left_node.center);
-        let right_dist = euclidean_distance(query, &right_node.center);
-
-        if left_dist < right_dist {
-            // Search left child first
-            self.search_nearest(left_idx, query, best_dist, best_idx);
-            self.search_nearest(right_idx, query, best_dist, best_idx);
+    /// Lower bound of the computed distance from `query` to any point of node `id`.
+    #[inline]
+    fn node_bound(&self, id: usize, query: &[F]) -> F {
+        let dqc = euclid(query, self.centre(id));
+        let one = F::one();
+        let bound = dqc * (one - self.margin) - self.nodes[id].radius * (one + self.margin);
+        if bound > F::zero() {
+            bound
         } else {
-            // Search right child first
-            self.search_nearest(right_idx, query, best_dist, best_idx);
-            self.search_nearest(left_idx, query, best_dist, best_idx);
+            F::zero()
         }
     }
 
-    /// Recursively search for the k nearest neighbors
-    #[allow(clippy::type_complexity)]
-    fn search_k_nearest(
-        &self,
-        node_idx: usize,
-        query: &[F],
-        k: usize,
-        heap: &mut std::collections::BinaryHeap<(OrderedFloat<F>, usize)>,
-    ) {
-        let node = &self.nodes[node_idx];
+    // ------------------------------------------------------------------ accessors
 
-        // Calculate distance from query to ball center
-        let center_dist = euclidean_distance(query, &node.center);
-
-        // Get current kth distance (the farthest point in our current result set)
-        let kth_dist = if heap.len() < k {
-            <F as scirs2_core::numeric::Float>::infinity()
-        } else {
-            // Peek at the top of the max-heap to get the farthest point
-            match heap.peek() {
-                Some(&(dist_, _)) => dist_.into_inner(),
-                None => <F as scirs2_core::numeric::Float>::infinity(),
-            }
-        };
-
-        // If this ball is too far away to contain a better point, skip it
-        if center_dist > node.radius + kth_dist {
-            return;
-        }
-
-        // If this is a leaf node, check all points
-        if node.left.is_none() && node.right.is_none() {
-            for &idx in &node.indices {
-                let point = self.points.row(idx);
-                let dist = euclidean_distance(query, &point.to_vec());
-
-                // Add to heap
-                heap.push((OrderedFloat(dist), idx));
-
-                // If heap is too large, remove the farthest point
-                if heap.len() > k {
-                    heap.pop();
-                }
-            }
-            return;
-        }
-
-        // Process children
-        // Choose the closer ball first to potentially reduce the kth_dist sooner
-        let left_idx = node.left.expect("Operation failed");
-        let right_idx = node.right.expect("Operation failed");
-
-        let left_node = &self.nodes[left_idx];
-        let right_node = &self.nodes[right_idx];
-
-        let left_dist = euclidean_distance(query, &left_node.center);
-        let right_dist = euclidean_distance(query, &right_node.center);
-
-        if left_dist < right_dist {
-            // Search left child first
-            self.search_k_nearest(left_idx, query, k, heap);
-            self.search_k_nearest(right_idx, query, k, heap);
-        } else {
-            // Search right child first
-            self.search_k_nearest(right_idx, query, k, heap);
-            self.search_k_nearest(left_idx, query, k, heap);
-        }
-    }
-
-    /// Recursively search for all points within a radius
-    fn search_radius(
-        &self,
-        node_idx: usize,
-        query: &[F],
-        radius: F,
-        results: &mut Vec<(usize, F)>,
-    ) {
-        let node = &self.nodes[node_idx];
-
-        // Calculate distance from query to ball center
-        let center_dist = euclidean_distance(query, &node.center);
-
-        // If this ball is too far away to contain any points within radius, skip it
-        if center_dist > node.radius + radius {
-            return;
-        }
-
-        // If this is a leaf node, check all points
-        if node.left.is_none() && node.right.is_none() {
-            for &_idx in &node.indices {
-                let point = self.points.row(_idx);
-                let dist = euclidean_distance(query, &point.to_vec());
-
-                if dist <= radius {
-                    results.push((_idx, dist));
-                }
-            }
-            return;
-        }
-
-        // Process children
-        if let Some(left_idx) = node.left {
-            self.search_radius(left_idx, query, radius, results);
-        }
-
-        if let Some(right_idx) = node.right {
-            self.search_radius(right_idx, query, radius, results);
-        }
-    }
-
-    /// Linear search for the nearest neighbor (for small datasets or leaf nodes)
-    fn linear_nearest_neighbor(&self, query: &[F]) -> InterpolateResult<(usize, F)> {
-        let n_points = self.points.shape()[0];
-
-        let mut min_dist = <F as scirs2_core::numeric::Float>::infinity();
-        let mut min_idx = 0;
-
-        for i in 0..n_points {
-            let point = self.points.row(i);
-            let dist = euclidean_distance(query, &point.to_vec());
-
-            if dist < min_dist {
-                min_dist = dist;
-                min_idx = i;
-            }
-        }
-
-        Ok((min_idx, min_dist))
-    }
-
-    /// Linear search for k nearest neighbors (for small datasets or leaf nodes)
-    fn linear_k_nearest_neighbors(
-        &self,
-        query: &[F],
-        k: usize,
-    ) -> InterpolateResult<Vec<(usize, F)>> {
-        let n_points = self.points.shape()[0];
-        let k = k.min(n_points); // Limit k to the number of points
-
-        // Calculate all distances
-        let mut distances: Vec<(usize, F)> = (0..n_points)
-            .map(|i| {
-                let point = self.points.row(i);
-                let dist = euclidean_distance(query, &point.to_vec());
-                (i, dist)
-            })
-            .collect();
-
-        // Sort by distance
-        distances.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-
-        // Return k nearest
-        distances.truncate(k);
-        Ok(distances)
-    }
-
-    /// Linear search for points within radius (for small datasets or leaf nodes)
-    fn linear_points_within_radius(
-        &self,
-        query: &[F],
-        radius: F,
-    ) -> InterpolateResult<Vec<(usize, F)>> {
-        let n_points = self.points.shape()[0];
-
-        // Calculate all distances and filter by radius
-        let mut results: Vec<(usize, F)> = (0..n_points)
-            .filter_map(|i| {
-                let point = self.points.row(i);
-                let dist = euclidean_distance(query, &point.to_vec());
-                if dist <= radius {
-                    Some((i, dist))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        // Sort by distance
-        results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-
-        Ok(results)
-    }
-
-    /// Get the number of points in the Ball Tree
+    /// Number of points.
     pub fn len(&self) -> usize {
-        self.points.shape()[0]
+        self.points.nrows()
     }
 
-    /// Check if the Ball Tree is empty
+    /// `true` for a tree built from zero points.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Get the dimension of points in the Ball Tree
+    /// Dimension of the points.
     pub fn dim(&self) -> usize {
         self.dim
     }
 
-    /// Get a reference to the points in the Ball Tree
+    /// The points the tree was built from.
     pub fn points(&self) -> &Array2<F> {
         &self.points
     }
 
-    /// Find all points within a specified radius (alias for points_within_radius)
+    // ------------------------------------------------------------------ queries
+
+    /// The nearest point as `(index, distance)`; among equidistant points the smallest index.
     ///
-    /// # Arguments
+    /// # Errors
     ///
-    /// * `query` - Query point coordinates
-    /// * `radius` - Search radius
-    ///
-    /// # Returns
-    ///
-    /// Vector of (point_index, distance) tuples for all points within radius
-    pub fn radius_neighbors(&self, query: &[F], radius: F) -> InterpolateResult<Vec<(usize, F)>> {
-        self.points_within_radius(query, radius)
+    /// Wrong query dimension, a non-finite query coordinate, or an empty tree.
+    pub fn nearest_neighbor(&self, query: &[F]) -> InterpolateResult<(usize, F)> {
+        self.nearest_neighbor_with_stats(query).map(|(r, _)| r)
     }
 
-    /// Find all points within a specified radius using an array view
-    ///
-    /// # Arguments
-    ///
-    /// * `query` - Query point coordinates as an array view
-    /// * `radius` - Search radius
-    ///
-    /// # Returns
-    ///
-    /// Vector of (point_index, distance) tuples for all points within radius
-    pub fn radius_neighbors_view(
+    /// [`nearest_neighbor`](Self::nearest_neighbor) together with the work counters.
+    pub fn nearest_neighbor_with_stats(
         &self,
-        query: &scirs2_core::ndarray::ArrayView1<F>,
-        radius: F,
-    ) -> InterpolateResult<Vec<(usize, F)>> {
-        let query_slice = query.as_slice().ok_or_else(|| {
-            InterpolateError::InvalidValue("Query must be contiguous".to_string())
-        })?;
-        self.points_within_radius(query_slice, radius)
+        query: &[F],
+    ) -> InterpolateResult<((usize, F), QueryStats)> {
+        check_query(query, self.dim, "Ball Tree")?;
+        if self.is_empty() {
+            return Err(InterpolateError::InvalidState(
+                "Ball Tree is empty".to_string(),
+            ));
+        }
+        let mut stats = QueryStats::default();
+        let found = self.search_knn(query, 1, None, &mut stats);
+        match found.first() {
+            Some(&(idx, d)) => Ok(((idx, d), stats)),
+            None => Err(InterpolateError::InvalidState(
+                "Ball Tree is empty".to_string(),
+            )),
+        }
     }
 
-    /// Enhanced k-nearest neighbor search with distance bounds optimization
+    /// The `k` nearest points, nearest first, ordered by `(distance, index)`; `k = 0` gives an
+    /// empty list, `k > len()` every point.
     ///
-    /// This method provides improved performance for k-NN queries by using
-    /// tighter distance bounds and more efficient ball pruning strategies.
+    /// # Errors
     ///
-    /// # Arguments
+    /// Wrong query dimension or a non-finite query coordinate.  An empty tree answers with an
+    /// empty list.
+    pub fn k_nearest_neighbors(&self, query: &[F], k: usize) -> InterpolateResult<Vec<(usize, F)>> {
+        self.k_nearest_neighbors_with_stats(query, k)
+            .map(|(r, _)| r)
+    }
+
+    /// [`k_nearest_neighbors`](Self::k_nearest_neighbors) together with the work counters.
+    pub fn k_nearest_neighbors_with_stats(
+        &self,
+        query: &[F],
+        k: usize,
+    ) -> InterpolateResult<(Vec<(usize, F)>, QueryStats)> {
+        check_query(query, self.dim, "Ball Tree")?;
+        let mut stats = QueryStats::default();
+        let found = self.search_knn(query, k, None, &mut stats);
+        Ok((found, stats))
+    }
+
+    /// The `k` nearest points within `max_distance` (inclusive); `None` means no bound.
     ///
-    /// * `query` - Query point coordinates
-    /// * `k` - Number of nearest neighbors to find
-    /// * `max_distance` - Optional maximum search distance for early termination
+    /// # Errors
     ///
-    /// # Returns
-    ///
-    /// Vector of (point_index, distance) tuples, sorted by distance
+    /// As `k_nearest_neighbors`, and a negative or NaN `max_distance`.
     pub fn k_nearest_neighbors_optimized(
         &self,
         query: &[F],
         k: usize,
         max_distance: Option<F>,
     ) -> InterpolateResult<Vec<(usize, F)>> {
-        // Check query dimension
-        if query.len() != self.dim {
-            return Err(InterpolateError::DimensionMismatch(format!(
-                "Query dimension {} doesn't match Ball Tree dimension {}",
-                query.len(),
-                self.dim
-            )));
-        }
-
-        // Handle empty tree
-        if self.root.is_none() {
-            return Err(InterpolateError::InvalidState(
-                "Ball Tree is empty".to_string(),
-            ));
-        }
-
-        // Limit k to the number of points
-        let k = k.min(self.points.shape()[0]);
-
-        if k == 0 {
-            return Ok(Vec::new());
-        }
-
-        // Very small trees (just use linear search)
-        if self.points.shape()[0] <= self.leafsize {
-            return self.linear_k_nearest_neighbors_optimized(query, k, max_distance);
-        }
-
-        use std::collections::BinaryHeap;
-
-        let mut heap = BinaryHeap::with_capacity(k + 1);
-        let mut search_radius =
-            max_distance.unwrap_or(<F as scirs2_core::numeric::Float>::infinity());
-
-        // Start recursive search with adaptive bounds
-        self.search_k_nearest_optimized(
-            self.root.expect("Operation failed"),
-            query,
-            k,
-            &mut heap,
-            &mut search_radius,
-        );
-
-        // Convert heap to sorted vector
-        let mut results: Vec<(usize, F)> = heap
-            .into_iter()
-            .map(|(dist, idx)| (idx, dist.into_inner()))
-            .collect();
-
-        // Sort by _distance (since heap gives reverse order)
-        results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-
-        Ok(results)
+        check_query(query, self.dim, "Ball Tree")?;
+        check_max_distance(max_distance)?;
+        let mut stats = QueryStats::default();
+        Ok(self.search_knn(query, k, max_distance, &mut stats))
     }
 
-    /// Optimized linear k-nearest neighbors search with early termination
-    fn linear_k_nearest_neighbors_optimized(
+    /// All points within `radius` (boundary included) ordered by `(distance, index)`;
+    /// `radius = 0` returns the points that coincide with the query.
+    ///
+    /// # Errors
+    ///
+    /// Wrong query dimension, a non-finite query coordinate, a negative or NaN radius.  An empty
+    /// tree answers with an empty list.
+    pub fn points_within_radius(
         &self,
         query: &[F],
-        k: usize,
-        max_distance: Option<F>,
+        radius: F,
     ) -> InterpolateResult<Vec<(usize, F)>> {
-        let n_points = self.points.shape()[0];
-        let k = k.min(n_points);
-        let max_dist = max_distance.unwrap_or(<F as scirs2_core::numeric::Float>::infinity());
-
-        let mut distances: Vec<(usize, F)> = Vec::with_capacity(n_points);
-
-        for i in 0..n_points {
-            let point = self.points.row(i);
-            let dist = euclidean_distance(query, &point.to_vec());
-
-            // Early termination if _distance exceeds maximum
-            if dist <= max_dist {
-                distances.push((i, dist));
-            }
-        }
-
-        // Sort by _distance
-        distances.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-
-        // Return k nearest within max _distance
-        distances.truncate(k);
-        Ok(distances)
+        self.points_within_radius_with_stats(query, radius)
+            .map(|(r, _)| r)
     }
 
-    /// Optimized recursive k-nearest search with enhanced ball pruning
-    #[allow(clippy::type_complexity)]
-    fn search_k_nearest_optimized(
+    /// [`points_within_radius`](Self::points_within_radius) together with the work counters.
+    pub fn points_within_radius_with_stats(
         &self,
-        node_idx: usize,
         query: &[F],
-        k: usize,
-        heap: &mut std::collections::BinaryHeap<(OrderedFloat<F>, usize)>,
-        search_radius: &mut F,
-    ) {
-        let node = &self.nodes[node_idx];
-
-        // Calculate distance from query to ball center
-        let center_dist = euclidean_distance(query, &node.center);
-
-        // Enhanced distance bounds checking
-        let min_possible_dist = if center_dist > node.radius {
-            center_dist - node.radius
-        } else {
-            F::zero()
-        };
-
-        // Get current kth distance for pruning
-        let kth_dist = if heap.len() < k {
-            *search_radius
-        } else {
-            match heap.peek() {
-                Some(&(dist_, _)) => dist_.into_inner(),
-                None => *search_radius,
-            }
-        };
-
-        // Early pruning: if the closest possible point in this ball is farther than kth distance
-        if min_possible_dist > kth_dist {
-            return;
-        }
-
-        // If this is a leaf node, check all points
-        if node.left.is_none() && node.right.is_none() {
-            for &idx in &node.indices {
-                let point = self.points.row(idx);
-                let dist = euclidean_distance(query, &point.to_vec());
-
-                // Only consider points within search _radius
-                if dist <= *search_radius {
-                    heap.push((OrderedFloat(dist), idx));
-
-                    // If heap is too large, remove the farthest point and update search _radius
-                    if heap.len() > k {
-                        heap.pop();
-                    }
-
-                    // Update search _radius to the farthest point in current k-nearest set
-                    if heap.len() == k {
-                        if let Some(&(max_dist_, _)) = heap.peek() {
-                            *search_radius = max_dist_.into_inner();
+        radius: F,
+    ) -> InterpolateResult<(Vec<(usize, F)>, QueryStats)> {
+        check_query(query, self.dim, "Ball Tree")?;
+        check_radius(radius)?;
+        let mut stats = QueryStats::default();
+        let mut results = Vec::new();
+        if !self.is_empty() {
+            let mut stack = vec![0_usize];
+            while let Some(id) = stack.pop() {
+                if self.node_bound(id, query) > radius {
+                    continue;
+                }
+                stats.nodes_visited += 1;
+                let node = &self.nodes[id];
+                if node.left == 0 {
+                    stats.leaves_visited += 1;
+                    for &index in &self.order[node.start..node.end] {
+                        let d = euclid(self.row(index), query);
+                        stats.distance_evaluations += 1;
+                        if d <= radius {
+                            results.push((index, d));
                         }
                     }
+                } else {
+                    stack.push(node.right);
+                    stack.push(node.left);
                 }
             }
-            return;
         }
-
-        // Process children with improved ordering strategy
-        let left_idx = node.left.expect("Operation failed");
-        let right_idx = node.right.expect("Operation failed");
-
-        let left_node = &self.nodes[left_idx];
-        let right_node = &self.nodes[right_idx];
-
-        // Calculate minimum possible distances to each child ball
-        let left_center_dist = euclidean_distance(query, &left_node.center);
-        let right_center_dist = euclidean_distance(query, &right_node.center);
-
-        let left_min_dist = if left_center_dist > left_node.radius {
-            left_center_dist - left_node.radius
-        } else {
-            F::zero()
-        };
-
-        let right_min_dist = if right_center_dist > right_node.radius {
-            right_center_dist - right_node.radius
-        } else {
-            F::zero()
-        };
-
-        // Order children by minimum possible distance
-        let (first_idx, second_idx, second_min_dist) = if left_min_dist < right_min_dist {
-            (left_idx, right_idx, right_min_dist)
-        } else {
-            (right_idx, left_idx, left_min_dist)
-        };
-
-        // Search the closer child first
-        self.search_k_nearest_optimized(first_idx, query, k, heap, search_radius);
-
-        // Re-check pruning condition for second child after first search
-        let updated_kth_dist = if heap.len() < k {
-            *search_radius
-        } else {
-            match heap.peek() {
-                Some(&(dist_, _)) => dist_.into_inner(),
-                None => *search_radius,
-            }
-        };
-
-        // Only search second child if it could contain better points
-        if second_min_dist <= updated_kth_dist {
-            self.search_k_nearest_optimized(second_idx, query, k, heap, search_radius);
-        }
+        sort_neighbours(&mut results);
+        Ok((results, stats))
     }
 
-    /// Approximate nearest neighbor search with controlled accuracy
+    /// Alias of [`points_within_radius`](Self::points_within_radius).
+    pub fn radius_neighbors(&self, query: &[F], radius: F) -> InterpolateResult<Vec<(usize, F)>> {
+        self.points_within_radius(query, radius)
+    }
+
+    /// [`radius_neighbors`](Self::radius_neighbors) for a query given as an array view (the view
+    /// need not be contiguous).
+    pub fn radius_neighbors_view(
+        &self,
+        query: &ArrayView1<F>,
+        radius: F,
+    ) -> InterpolateResult<Vec<(usize, F)>> {
+        let query = query.to_vec();
+        self.points_within_radius(&query, radius)
+    }
+
+    /// Approximate k-nearest search that computes at most `max_checks` point distances.
     ///
-    /// This method provides faster approximate nearest neighbor search by
-    /// exploring only a limited number of branches in the tree.
+    /// Nodes are expanded best first (smallest lower bound); the best `k` of the examined points
+    /// are returned, ordered by `(distance, index)`, with their exact distances.  The result is
+    /// exact when `max_checks >= len()` (and often when it is much smaller); with a smaller
+    /// budget it can miss true neighbours, and it holds fewer than `k` entries when fewer points
+    /// were examined.  `max_checks = 0` returns an empty list.
     ///
-    /// # Arguments
+    /// # Errors
     ///
-    /// * `query` - Query point coordinates
-    /// * `k` - Number of nearest neighbors to find
-    /// * `max_checks` - Maximum number of distance computations
-    ///
-    /// # Returns
-    ///
-    /// Vector of (point_index, distance) tuples, sorted by distance
+    /// Wrong query dimension or a non-finite query coordinate.
     pub fn approximate_k_nearest_neighbors(
         &self,
         query: &[F],
         k: usize,
         max_checks: usize,
     ) -> InterpolateResult<Vec<(usize, F)>> {
-        // Check query dimension
-        if query.len() != self.dim {
-            return Err(InterpolateError::DimensionMismatch(format!(
-                "Query dimension {} doesn't match Ball Tree dimension {}",
-                query.len(),
-                self.dim
-            )));
-        }
-
-        // Handle empty tree
-        if self.root.is_none() {
-            return Err(InterpolateError::InvalidState(
-                "Ball Tree is empty".to_string(),
-            ));
-        }
-
-        // Limit k to the number of points
-        let k = k.min(self.points.shape()[0]);
-
-        if k == 0 {
+        check_query(query, self.dim, "Ball Tree")?;
+        if k == 0 || self.is_empty() || max_checks == 0 {
             return Ok(Vec::new());
         }
-
-        // For very small trees or large max_checks, use exact search
-        if self.points.shape()[0] <= self.leafsize || max_checks >= self.points.shape()[0] {
+        if max_checks >= self.len() {
             return self.k_nearest_neighbors(query, k);
         }
-
-        use std::collections::{BinaryHeap, VecDeque};
-
-        let mut heap = BinaryHeap::with_capacity(k + 1);
-        let mut checks_performed = 0;
-        let mut nodes_to_visit = VecDeque::new();
-
-        // Start with root
-        nodes_to_visit.push_back((self.root.expect("Operation failed"), F::zero()));
-
-        while let Some((node_idx, _min_dist)) = nodes_to_visit.pop_front() {
-            if checks_performed >= max_checks {
+        let mut collector = KnnCollector::new(k);
+        let mut checks = 0usize;
+        let mut queue: BinaryHeap<Reverse<Candidate<F>>> = BinaryHeap::new();
+        queue.push(Reverse(Candidate {
+            dist: self.node_bound(0, query),
+            index: 0,
+        }));
+        while let Some(Reverse(Candidate {
+            dist: bound,
+            index: id,
+        })) = queue.pop()
+        {
+            if checks >= max_checks {
                 break;
             }
-
-            let node = &self.nodes[node_idx];
-
-            // Calculate distance from query to ball center
-            let _center_dist = euclidean_distance(query, &node.center);
-
-            // If this is a leaf node, check all points
-            if node.left.is_none() && node.right.is_none() {
-                for &idx in &node.indices {
-                    if checks_performed >= max_checks {
+            if let Some(w) = collector.worst() {
+                if bound > w {
+                    break;
+                }
+            }
+            let node = &self.nodes[id];
+            if node.left == 0 {
+                for &index in &self.order[node.start..node.end] {
+                    if checks >= max_checks {
                         break;
                     }
+                    collector.offer(euclid(self.row(index), query), index);
+                    checks += 1;
+                }
+            } else {
+                for child in [node.left, node.right] {
+                    queue.push(Reverse(Candidate {
+                        dist: self.node_bound(child, query),
+                        index: child,
+                    }));
+                }
+            }
+        }
+        Ok(collector.into_sorted())
+    }
 
-                    let point = self.points.row(idx);
-                    let dist = euclidean_distance(query, &point.to_vec());
-                    checks_performed += 1;
-
-                    heap.push((OrderedFloat(dist), idx));
-
-                    // If heap is too large, remove the farthest point
-                    if heap.len() > k {
-                        heap.pop();
+    /// The traversal shared by every exact k-nearest query.
+    fn search_knn(
+        &self,
+        query: &[F],
+        k: usize,
+        max_distance: Option<F>,
+        stats: &mut QueryStats,
+    ) -> Vec<(usize, F)> {
+        if k == 0 || self.is_empty() {
+            return Vec::new();
+        }
+        let mut collector = KnnCollector::new(k);
+        let mut stack: Vec<(F, usize)> = Vec::with_capacity(64);
+        stack.push((self.node_bound(0, query), 0));
+        while let Some((bound, id)) = stack.pop() {
+            let limit = match collector.worst() {
+                Some(w) => Some(w),
+                None => max_distance,
+            };
+            if let Some(limit) = limit {
+                if bound > limit {
+                    continue;
+                }
+            }
+            stats.nodes_visited += 1;
+            let node = &self.nodes[id];
+            if node.left == 0 {
+                stats.leaves_visited += 1;
+                for &index in &self.order[node.start..node.end] {
+                    let d = euclid(self.row(index), query);
+                    stats.distance_evaluations += 1;
+                    if max_distance.is_none_or(|m| d <= m) {
+                        collector.offer(d, index);
                     }
                 }
             } else {
-                // Add children to queue, prioritizing by distance
-                if let Some(left_idx) = node.left {
-                    let left_node = &self.nodes[left_idx];
-                    let left_center_dist = euclidean_distance(query, &left_node.center);
-                    let left_min_dist = if left_center_dist > left_node.radius {
-                        left_center_dist - left_node.radius
-                    } else {
-                        F::zero()
-                    };
-
-                    nodes_to_visit.push_back((left_idx, left_min_dist));
+                let to_left = self.node_bound(node.left, query);
+                let to_right = self.node_bound(node.right, query);
+                if to_left <= to_right {
+                    stack.push((to_right, node.right));
+                    stack.push((to_left, node.left));
+                } else {
+                    stack.push((to_left, node.left));
+                    stack.push((to_right, node.right));
                 }
-
-                if let Some(right_idx) = node.right {
-                    let right_node = &self.nodes[right_idx];
-                    let right_center_dist = euclidean_distance(query, &right_node.center);
-                    let right_min_dist = if right_center_dist > right_node.radius {
-                        right_center_dist - right_node.radius
-                    } else {
-                        F::zero()
-                    };
-
-                    nodes_to_visit.push_back((right_idx, right_min_dist));
-                }
-
-                // Sort queue by minimum distance to prioritize closer nodes
-                nodes_to_visit
-                    .make_contiguous()
-                    .sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
             }
         }
-
-        // Convert heap to sorted vector
-        let mut results: Vec<(usize, F)> = heap
-            .into_iter()
-            .map(|(dist, idx)| (idx, dist.into_inner()))
-            .collect();
-
-        // Sort by distance
-        results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-
-        Ok(results)
+        collector.into_sorted()
     }
-}
-
-/// Compute the centroid (center) of a set of points
-#[allow(dead_code)]
-fn compute_centroid<F: Float + FromPrimitive>(points: &Array2<F>, indices: &[usize]) -> Vec<F> {
-    let n_points = indices.len();
-    let n_dims = points.shape()[1];
-
-    if n_points == 0 {
-        return vec![F::zero(); n_dims];
-    }
-
-    let mut center = vec![F::zero(); n_dims];
-
-    // Sum all point coordinates
-    for &idx in indices {
-        let point = points.row(idx);
-        for d in 0..n_dims {
-            center[d] = center[d] + point[d];
-        }
-    }
-
-    // Divide by number of _points
-    let n = F::from_usize(n_points).expect("Operation failed");
-    for val in center.iter_mut() {
-        *val = *val / n;
-    }
-
-    center
-}
-
-/// Compute the radius of a ball containing all points
-#[allow(dead_code)]
-fn compute_radius<F: Float>(points: &Array2<F>, indices: &[usize], center: &[F]) -> F {
-    let n_points = indices.len();
-
-    if n_points == 0 {
-        return F::zero();
-    }
-
-    let mut max_dist = F::zero();
-
-    // Find the maximum distance from center to any point
-    for &idx in indices {
-        let point = points.row(idx);
-        let dist = euclidean_distance(&point.to_vec(), center);
-
-        if dist > max_dist {
-            max_dist = dist;
-        }
-    }
-
-    max_dist
-}
-
-/// Find the dimension with the largest spread of values
-#[allow(dead_code)]
-fn find_max_spread_dimension<F: Float>(points: &Array2<F>, indices: &[usize]) -> (usize, F) {
-    let n_points = indices.len();
-    let n_dims = points.shape()[1];
-
-    if n_points <= 1 {
-        return (0, F::zero());
-    }
-
-    let mut max_dim = 0;
-    let mut max_spread = F::neg_infinity();
-
-    // For each dimension, find the range of values
-    for d in 0..n_dims {
-        let mut min_val = F::infinity();
-        let mut max_val = F::neg_infinity();
-
-        for &idx in indices {
-            let val = points[[idx, d]];
-
-            if val < min_val {
-                min_val = val;
-            }
-
-            if val > max_val {
-                max_val = val;
-            }
-        }
-
-        let spread = max_val - min_val;
-
-        if spread > max_spread {
-            max_spread = spread;
-            max_dim = d;
-        }
-    }
-
-    (max_dim, max_spread)
-}
-
-/// Find two points that are far apart along a given dimension
-#[allow(dead_code)]
-fn find_distant_points<F: Float>(
-    points: &Array2<F>,
-    indices: &[usize],
-    dim: usize,
-) -> (usize, usize) {
-    let n_points = indices.len();
-
-    if n_points <= 1 {
-        return (indices[0], indices[0]);
-    }
-
-    // Find min and max points along the dimension
-    let mut min_idx = indices[0];
-    let mut max_idx = indices[0];
-    let mut min_val = points[[min_idx, dim]];
-    let mut max_val = min_val;
-
-    for &idx in indices.iter().skip(1) {
-        let val = points[[idx, dim]];
-
-        if val < min_val {
-            min_val = val;
-            min_idx = idx;
-        }
-
-        if val > max_val {
-            max_val = val;
-            max_idx = idx;
-        }
-    }
-
-    (min_idx, max_idx)
-}
-
-/// Partition points based on which of two seed points they're closer to
-#[allow(dead_code)]
-fn partition_by_seeds<F: Float>(
-    points: &Array2<F>,
-    indices: &[usize],
-    seed1: usize,
-    seed2: usize,
-) -> (Vec<usize>, Vec<usize>) {
-    let seed1_point = points.row(seed1).to_vec();
-    let seed2_point = points.row(seed2).to_vec();
-
-    let mut left_indices = Vec::new();
-    let mut right_indices = Vec::new();
-
-    // Always include the seeds in their respective partitions
-    left_indices.push(seed1);
-    right_indices.push(seed2);
-
-    // Partition the remaining points
-    for &idx in indices {
-        if idx == seed1 || idx == seed2 {
-            continue; // Skip the seeds
-        }
-
-        let point = points.row(idx).to_vec();
-        let dist1 = euclidean_distance(&point, &seed1_point);
-        let dist2 = euclidean_distance(&point, &seed2_point);
-
-        if dist1 <= dist2 {
-            left_indices.push(idx);
-        } else {
-            right_indices.push(idx);
-        }
-    }
-
-    // If one partition is empty, move some points from the other
-    if left_indices.is_empty() && right_indices.len() >= 2 {
-        left_indices.push(right_indices.pop().expect("Operation failed"));
-    } else if right_indices.is_empty() && left_indices.len() >= 2 {
-        right_indices.push(left_indices.pop().expect("Operation failed"));
-    }
-
-    (left_indices, right_indices)
-}
-
-/// Calculate Euclidean distance between two points
-#[allow(dead_code)]
-fn euclidean_distance<F: Float>(a: &[F], b: &[F]) -> F {
-    debug_assert_eq!(a.len(), b.len());
-
-    let mut sum_sq = F::zero();
-
-    for i in 0..a.len() {
-        let diff = a[i] - b[i];
-        sum_sq = sum_sq + diff * diff;
-    }
-
-    sum_sq.sqrt()
 }
 
 #[cfg(test)]
@@ -1232,20 +516,19 @@ mod tests {
     use super::*;
     use scirs2_core::ndarray::arr2;
 
-    #[test]
-    fn test_balltree_creation() {
-        // Create a simple 3D dataset
-        let points = arr2(&[
+    fn five_points() -> Array2<f64> {
+        arr2(&[
             [0.0, 0.0, 0.0],
             [1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
             [0.0, 0.0, 1.0],
             [0.5, 0.5, 0.5],
-        ]);
+        ])
+    }
 
-        let balltree = BallTree::new(points).expect("Operation failed");
-
-        // Check tree properties
+    #[test]
+    fn test_balltree_creation() {
+        let balltree = BallTree::new(five_points()).expect("build");
         assert_eq!(balltree.len(), 5);
         assert_eq!(balltree.dim(), 3);
         assert!(!balltree.is_empty());
@@ -1253,84 +536,65 @@ mod tests {
 
     #[test]
     fn test_nearest_neighbor() {
-        // Create a simple 3D dataset
-        let points = arr2(&[
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [0.5, 0.5, 0.5],
-        ]);
-
-        let balltree = BallTree::new(points).expect("Operation failed");
-
-        // Test exact matches
+        let balltree = BallTree::new(five_points()).expect("build");
         for i in 0..5 {
             let point = balltree.points().row(i).to_vec();
-            let (idx, dist) = balltree.nearest_neighbor(&point).expect("Operation failed");
+            let (idx, dist) = balltree.nearest_neighbor(&point).expect("query");
             assert_eq!(idx, i);
-            assert!(dist < 1e-10);
+            assert_eq!(dist, 0.0);
         }
-
-        // Test near matches
-        let query = vec![0.6, 0.6, 0.6];
-        let (idx, _) = balltree.nearest_neighbor(&query).expect("Operation failed");
-        assert_eq!(idx, 4); // Should be closest to (0.5, 0.5, 0.5)
-
-        let query = vec![0.9, 0.1, 0.1];
-        let (idx, _) = balltree.nearest_neighbor(&query).expect("Operation failed");
-        assert_eq!(idx, 1); // Should be closest to (1.0, 0.0, 0.0)
+        let (idx, _) = balltree.nearest_neighbor(&[0.6, 0.6, 0.6]).expect("query");
+        assert_eq!(idx, 4);
+        let (idx, _) = balltree.nearest_neighbor(&[0.9, 0.1, 0.1]).expect("query");
+        assert_eq!(idx, 1);
     }
 
     #[test]
-    fn test_k_nearest_neighbors() {
-        // Create a simple 3D dataset
-        let points = arr2(&[
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [0.5, 0.5, 0.5],
-        ]);
-
-        let balltree = BallTree::new(points).expect("Operation failed");
-
-        // Test at point (0.6, 0.6, 0.6)
-        let query = vec![0.6, 0.6, 0.6];
-
-        // Get 3 nearest neighbors
+    fn test_k_nearest_neighbors_and_radius() {
+        let balltree = BallTree::new(five_points()).expect("build");
         let neighbors = balltree
-            .k_nearest_neighbors(&query, 3)
-            .expect("Operation failed");
-
-        // Should include (0.5, 0.5, 0.5) as the closest
+            .k_nearest_neighbors(&[0.6, 0.6, 0.6], 3)
+            .expect("query");
         assert_eq!(neighbors.len(), 3);
-        assert_eq!(neighbors[0].0, 4); // (0.5, 0.5, 0.5) should be first
+        assert_eq!(neighbors[0].0, 4);
+        let results = balltree
+            .points_within_radius(&[0.0, 0.0, 0.0], 0.9)
+            .expect("query");
+        assert_eq!(results.iter().map(|r| r.0).collect::<Vec<_>>(), vec![0, 4]);
     }
 
     #[test]
-    fn test_points_within_radius() {
-        // Create a simple 3D dataset
-        let points = arr2(&[
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [0.5, 0.5, 0.5],
-        ]);
+    fn identical_points_build_and_answer() {
+        let pts = Array2::from_elem((200, 2), 0.5);
+        let tree = BallTree::with_leafsize(pts, 4).expect("build");
+        let near = tree.k_nearest_neighbors(&[0.0, 0.0], 3).expect("query");
+        assert_eq!(near.iter().map(|r| r.0).collect::<Vec<_>>(), vec![0, 1, 2]);
+        let all = tree.points_within_radius(&[0.5, 0.5], 0.0).expect("query");
+        assert_eq!(all.len(), 200);
+    }
 
-        let balltree = BallTree::new(points).expect("Operation failed");
-
-        // Test at origin with radius 0.7
-        let query = vec![0.0, 0.0, 0.0];
-        let radius = 0.7;
-
-        let results = balltree
-            .points_within_radius(&query, radius)
-            .expect("Operation failed");
-
-        // Should include the origin and possibly (0.5, 0.5, 0.5) depending on threshold
-        assert!(!results.is_empty());
-        assert_eq!(results[0].0, 0); // Origin should be first
+    #[test]
+    fn empty_and_degenerate_inputs() {
+        let empty = BallTree::new(Array2::<f64>::zeros((0, 2))).expect("empty");
+        assert!(empty.nearest_neighbor(&[0.0, 0.0]).is_err());
+        assert!(empty
+            .k_nearest_neighbors(&[0.0, 0.0], 3)
+            .expect("k")
+            .is_empty());
+        assert!(BallTree::with_leafsize(five_points(), 0).is_err());
+        let tree = BallTree::new(five_points()).expect("build");
+        assert!(tree
+            .k_nearest_neighbors(&[0.0; 3], 0)
+            .expect("k0")
+            .is_empty());
+        assert_eq!(
+            tree.k_nearest_neighbors(&[0.0; 3], 50).expect("k50").len(),
+            5
+        );
+        assert!(tree.nearest_neighbor(&[f64::NAN, 0.0, 0.0]).is_err());
+        assert!(tree.points_within_radius(&[0.0; 3], -0.5).is_err());
+        assert!(tree
+            .k_nearest_neighbors_optimized(&[0.0; 3], 2, Some(f64::NAN))
+            .is_err());
     }
 }

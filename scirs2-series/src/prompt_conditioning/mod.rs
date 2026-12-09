@@ -236,8 +236,9 @@ impl PromptConditioner {
         let horizon = base_forecast.len();
         if prompts.is_empty() || horizon == 0 {
             let std_dev = Self::estimate_std(base_forecast) * self.config.uncertainty_inflate;
-            let lower: Vec<f64> = base_forecast.iter().map(|v| v - 1.96 * std_dev).collect();
-            let upper: Vec<f64> = base_forecast.iter().map(|v| v + 1.96 * std_dev).collect();
+            let z95 = crate::utils::normal_quantile::Z_95;
+            let lower: Vec<f64> = base_forecast.iter().map(|v| v - z95 * std_dev).collect();
+            let upper: Vec<f64> = base_forecast.iter().map(|v| v + z95 * std_dev).collect();
             return ConditionedForecast {
                 values: base_forecast.to_vec(),
                 lower_bound: lower,
@@ -268,8 +269,9 @@ impl PromptConditioner {
 
         // Build prediction interval
         let std_dev = Self::estimate_std(&values) * self.config.uncertainty_inflate;
-        let lower: Vec<f64> = values.iter().map(|v| v - 1.96 * std_dev).collect();
-        let upper: Vec<f64> = values.iter().map(|v| v + 1.96 * std_dev).collect();
+        let z95 = crate::utils::normal_quantile::Z_95;
+        let lower: Vec<f64> = values.iter().map(|v| v - z95 * std_dev).collect();
+        let upper: Vec<f64> = values.iter().map(|v| v + z95 * std_dev).collect();
 
         ConditionedForecast {
             values,

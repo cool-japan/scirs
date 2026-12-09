@@ -10,12 +10,17 @@
 //!   inverse distance powers. Works in any dimension. Simple but effective for
 //!   smooth data. Convergence rate depends on power parameter.
 //!
-//! - **Natural neighbor interpolation** (Sibson's method): Uses Voronoi diagram
-//!   properties to determine weights. Provides C1 continuity everywhere except
-//!   at data points. Limited to 2D/3D.
+//! - **Natural neighbor interpolation** (Sibson's method, **2-D only**): exact Sibson
+//!   coordinates (the fraction of the Voronoi cell of the query taken from each natural
+//!   neighbour).  C1 except at the data points, reproduces linear functions exactly.  NaN
+//!   outside the convex hull.  3-D data is an error (not implemented).
 //!
-//! - **Nearest-neighbor interpolation**: Returns the value of the closest data
-//!   point. Fast via KD-tree. Produces piecewise constant output.
+//! - **Nearest-neighbor interpolation** (`scipy.interpolate.NearestNDInterpolator`): the value
+//!   of the closest data point, found with an exact k-d tree; among equidistant data points the
+//!   one with the **smallest index** is returned.  Piecewise constant.
+//!
+//! - **K-nearest-neighbor averaging**: unweighted mean of the values of the `k` closest points
+//!   (in the chosen metric; ties by smallest index).
 //!
 //! ## Distance Metrics
 //!
@@ -54,8 +59,12 @@
 //! assert!((result - 1.0_f64).abs() < 0.5); // Should be close to 1.0
 //! ```
 
+pub(crate) mod exact_kdtree;
+mod sibson;
+
 use crate::error::{InterpolateError, InterpolateResult};
-use crate::spatial::kdtree::KdTree;
+use crate::triangulation_interp::delaunay_nd::DelaunayNd;
+use exact_kdtree::{ExactKdTree, Norm};
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::Debug;
@@ -77,50 +86,20 @@ pub enum DistanceMetric {
     Minkowski(f64),
 }
 
-/// Compute distance between two points using the specified metric
-fn compute_distance<F: Float + FromPrimitive + Debug>(
-    a: &ArrayView1<F>,
-    b: &ArrayView1<F>,
-    metric: DistanceMetric,
-) -> F {
-    let zero = F::from_f64(0.0).unwrap_or_else(|| F::zero());
-    match metric {
-        DistanceMetric::Euclidean => {
-            let mut sum_sq = zero;
-            for i in 0..a.len() {
-                let diff = a[i] - b[i];
-                sum_sq = sum_sq + diff * diff;
-            }
-            sum_sq.sqrt()
-        }
-        DistanceMetric::Manhattan => {
-            let mut sum = zero;
-            for i in 0..a.len() {
-                sum = sum + (a[i] - b[i]).abs();
-            }
-            sum
-        }
-        DistanceMetric::Chebyshev => {
-            let mut max_val = zero;
-            for i in 0..a.len() {
-                let abs_diff = (a[i] - b[i]).abs();
-                if abs_diff > max_val {
-                    max_val = abs_diff;
-                }
-            }
-            max_val
-        }
-        DistanceMetric::Minkowski(p) => {
-            let p_f = F::from_f64(p)
-                .unwrap_or_else(|| F::from_f64(2.0).unwrap_or_else(|| F::one() + F::one()));
-            let inv_p = F::one() / p_f;
-            let mut sum = zero;
-            for i in 0..a.len() {
-                sum = sum + (a[i] - b[i]).abs().powf(p_f);
-            }
-            sum.powf(inv_p)
+impl DistanceMetric {
+    fn norm(self) -> Norm {
+        match self {
+            DistanceMetric::Euclidean => Norm::L2,
+            DistanceMetric::Manhattan => Norm::L1,
+            DistanceMetric::Chebyshev => Norm::LInf,
+            DistanceMetric::Minkowski(p) => Norm::Lp(p),
         }
     }
+}
+
+/// Distance between two points (as `f64`) in the given metric
+fn distance_f64(a: &[f64], b: &[f64], metric: DistanceMetric) -> f64 {
+    metric.norm().distance(a, b)
 }
 
 // ---------------------------------------------------------------------------
@@ -132,7 +111,9 @@ fn compute_distance<F: Float + FromPrimitive + Debug>(
 pub enum ScatteredNdMethod {
     /// Shepard's method (Inverse Distance Weighting)
     ///
-    /// The `power` parameter controls the rate of distance falloff:
+    /// `f(x) = sum_i f_i / d_i^p / sum_i 1 / d_i^p` with `d_i` the distance (in the chosen
+    /// metric) to data point `i`, and `f(x_i) = f_i` exactly at a data point.  The `power`
+    /// parameter controls the rate of distance falloff:
     /// - power = 1: linear falloff (more influence from distant points)
     /// - power = 2: quadratic falloff (default, balanced)
     /// - power > 2: sharper falloff (more local behavior)
@@ -143,8 +124,9 @@ pub enum ScatteredNdMethod {
 
     /// Modified Shepard's method with local support
     ///
-    /// Uses only neighbors within a radius, providing better local behavior
-    /// and faster evaluation for large datasets.
+    /// Shepard's formula over only the `num_neighbors` data points closest to the query (in the
+    /// chosen metric; ties by smallest index), providing better local behavior and faster
+    /// evaluation for large datasets.  Not continuous where the neighbour set changes.
     ModifiedShepard {
         /// Power parameter for inverse distance weighting (must be > 0)
         power: f64,
@@ -152,15 +134,16 @@ pub enum ScatteredNdMethod {
         num_neighbors: usize,
     },
 
-    /// Nearest-neighbor interpolation
+    /// Nearest-neighbor interpolation (`NearestNDInterpolator`)
     ///
-    /// Returns the value of the nearest data point. Produces piecewise
-    /// constant results. Fast for large datasets via KD-tree.
+    /// Returns the value of the nearest data point (in the chosen metric; among equidistant
+    /// points the smallest index).  Produces piecewise constant results.
     NearestNeighbor,
 
     /// K-nearest-neighbor averaging
     ///
-    /// Returns the unweighted average of the k nearest data points.
+    /// Returns the unweighted average of the k nearest data points (in the chosen metric; ties
+    /// by smallest index).
     KNearestNeighbor {
         /// Number of nearest neighbors to average
         k: usize,
@@ -168,8 +151,9 @@ pub enum ScatteredNdMethod {
 
     /// Natural neighbor interpolation (Sibson's method)
     ///
-    /// Uses the Voronoi diagram to compute natural neighbor coordinates
-    /// as interpolation weights. Limited to 2D and 3D data.
+    /// Exact Sibson coordinates from the Voronoi diagram.  **2-D data only** (3-D and higher
+    /// is an error); the result is NaN outside the convex hull of the data.  The metric is
+    /// always Euclidean.
     NaturalNeighbor,
 }
 
@@ -180,7 +164,9 @@ pub enum ScatteredNdMethod {
 /// N-dimensional scattered data interpolator
 ///
 /// Supports multiple interpolation methods with configurable distance metrics
-/// for interpolating scattered data in arbitrary dimensions.
+/// for interpolating scattered data in arbitrary dimensions.  Distances are computed in `f64`.
+/// Non-finite data coordinates are rejected; a non-finite query is an error for the
+/// neighbour-search methods.
 #[derive(Debug, Clone)]
 pub struct ScatteredNdInterpolator<
     F: Float
@@ -199,8 +185,12 @@ pub struct ScatteredNdInterpolator<
     method: ScatteredNdMethod,
     /// Distance metric
     metric: DistanceMetric,
-    /// KD-tree for efficient neighbor searches
-    kdtree: Option<KdTree<F>>,
+    /// Exact k-d tree for neighbor searches
+    tree: Option<ExactKdTree>,
+    /// Data points as f64 (row-major)
+    flat: Vec<f64>,
+    /// Delaunay triangulation (natural neighbour method)
+    triangulation: Option<DelaunayNd>,
     /// Dimensionality of the data
     ndim: usize,
 }
@@ -228,8 +218,9 @@ impl<
     ///
     /// Returns an error if:
     /// - `points` and `values` have incompatible sizes
-    /// - `points` is empty
-    /// - Natural neighbor method is used with dimensions other than 2 or 3
+    /// - `points` is empty or has a non-finite coordinate
+    /// - Natural neighbor method is used with dimension other than 2, or the points are
+    ///   collinear
     /// - Shepard power parameter is not positive
     pub fn new(
         points: Array2<F>,
@@ -253,11 +244,24 @@ impl<
             )));
         }
 
+        let mut flat = Vec::with_capacity(n_points * ndim);
+        for v in points.iter() {
+            let x = v.to_f64().unwrap_or(f64::NAN);
+            if !x.is_finite() {
+                return Err(InterpolateError::invalid_input(
+                    "data points must be finite (no NaN or infinity)",
+                ));
+            }
+            flat.push(x);
+        }
+
         // Validate method-specific constraints
         match method {
             ScatteredNdMethod::Shepard { power }
             | ScatteredNdMethod::ModifiedShepard { power, .. } => {
-                if power <= 0.0 {
+                // the negation is deliberate: NaN must take the rejecting branch (a >= rewrite would accept it)
+                #[allow(clippy::neg_cmp_op_on_partial_ord)]
+                if !(power > 0.0) || !power.is_finite() {
                     return Err(InterpolateError::invalid_parameter(
                         "power",
                         "> 0",
@@ -267,9 +271,10 @@ impl<
                 }
             }
             ScatteredNdMethod::NaturalNeighbor => {
-                if ndim != 2 && ndim != 3 {
+                if ndim != 2 {
                     return Err(InterpolateError::UnsupportedOperation(format!(
-                        "Natural neighbor interpolation requires 2D or 3D data, got {}D",
+                        "Natural neighbor interpolation is implemented for 2-D data only, got \
+                         {}D",
                         ndim
                     )));
                 }
@@ -303,7 +308,9 @@ impl<
         }
 
         if let DistanceMetric::Minkowski(p) = metric {
-            if p <= 0.0 {
+            // the negation is deliberate: NaN must take the rejecting branch (a >= rewrite would accept it)
+            #[allow(clippy::neg_cmp_op_on_partial_ord)]
+            if !(p > 0.0) || !p.is_finite() {
                 return Err(InterpolateError::invalid_parameter(
                     "p",
                     "> 0",
@@ -313,17 +320,20 @@ impl<
             }
         }
 
-        // Build KD-tree for methods that need it
-        let needs_kdtree = matches!(
+        // Build the k-d tree for methods that need it
+        let needs_tree = matches!(
             method,
             ScatteredNdMethod::NearestNeighbor
                 | ScatteredNdMethod::KNearestNeighbor { .. }
                 | ScatteredNdMethod::ModifiedShepard { .. }
-                | ScatteredNdMethod::NaturalNeighbor
         );
-
-        let kdtree = if needs_kdtree {
-            Some(KdTree::new(points.view())?)
+        let tree = if needs_tree {
+            Some(ExactKdTree::new(&flat, n_points, ndim))
+        } else {
+            None
+        };
+        let triangulation = if method == ScatteredNdMethod::NaturalNeighbor {
+            Some(DelaunayNd::new(&flat, n_points, ndim)?)
         } else {
             None
         };
@@ -333,7 +343,9 @@ impl<
             values,
             method,
             metric,
-            kdtree,
+            tree,
+            flat,
+            triangulation,
             ndim,
         })
     }
@@ -346,7 +358,8 @@ impl<
     ///
     /// # Errors
     ///
-    /// Returns an error if the query point dimension does not match the data dimension.
+    /// Returns an error if the query point dimension does not match the data dimension, or
+    /// (nearest / k-nearest / modified Shepard) if the query is not finite.
     pub fn evaluate_point(&self, query: &ArrayView1<F>) -> InterpolateResult<F> {
         if query.len() != self.ndim {
             return Err(InterpolateError::dimension_mismatch(
@@ -355,9 +368,13 @@ impl<
                 "ScatteredNdInterpolator::evaluate_point",
             ));
         }
+        let q: Vec<f64> = query
+            .iter()
+            .map(|v| v.to_f64().unwrap_or(f64::NAN))
+            .collect();
 
         match self.method {
-            ScatteredNdMethod::Shepard { power } => self.shepard_interpolate(query, power, None),
+            ScatteredNdMethod::Shepard { power } => self.shepard_interpolate(&q, power, None),
             ScatteredNdMethod::ModifiedShepard {
                 power,
                 num_neighbors,
@@ -367,11 +384,11 @@ impl<
                 } else {
                     num_neighbors.min(self.points.nrows())
                 };
-                self.shepard_interpolate(query, power, Some(k))
+                self.shepard_interpolate(&q, power, Some(k))
             }
-            ScatteredNdMethod::NearestNeighbor => self.nearest_neighbor_interpolate(query),
-            ScatteredNdMethod::KNearestNeighbor { k } => self.knn_interpolate(query, k),
-            ScatteredNdMethod::NaturalNeighbor => self.natural_neighbor_interpolate(query),
+            ScatteredNdMethod::NearestNeighbor => self.nearest_neighbor_interpolate(&q),
+            ScatteredNdMethod::KNearestNeighbor { k } => self.knn_interpolate(&q, k),
+            ScatteredNdMethod::NaturalNeighbor => self.natural_neighbor_interpolate(&q),
         }
     }
 
@@ -428,213 +445,128 @@ impl<
     // Private implementation methods
     // -----------------------------------------------------------------------
 
-    /// Shepard's inverse distance weighting interpolation
-    fn shepard_interpolate(
-        &self,
-        query: &ArrayView1<F>,
-        power: f64,
-        max_neighbors: Option<usize>,
-    ) -> InterpolateResult<F> {
-        let power_f = F::from_f64(power).ok_or_else(|| {
-            InterpolateError::numerical_error("Failed to convert power parameter to float type")
-        })?;
-        let zero = F::zero();
-        let eps = <F as Float>::epsilon() * F::from_f64(100.0).unwrap_or_else(|| F::one());
-
-        // Determine which points to use
-        let indices: Vec<usize> = if let Some(k) = max_neighbors {
-            // Use KD-tree to find k nearest neighbors
-            if let Some(ref kdtree) = self.kdtree {
-                let query_vec: Vec<F> = query.iter().copied().collect();
-                let neighbors = kdtree.k_nearest_neighbors(&query_vec, k)?;
-                neighbors.iter().map(|&(idx, _)| idx).collect()
-            } else {
-                // Fallback: use all points
-                (0..self.points.nrows()).collect()
-            }
-        } else {
-            (0..self.points.nrows()).collect()
-        };
-
-        let mut sum_weights = zero;
-        let mut sum_weighted_values = zero;
-
-        for &idx in &indices {
-            let point = self.points.row(idx);
-            let dist = compute_distance(&point, query, self.metric);
-
-            // Check for exact match (distance essentially zero)
-            if dist < eps {
-                return Ok(self.values[idx]);
-            }
-
-            let weight = F::one() / dist.powf(power_f);
-            sum_weights = sum_weights + weight;
-            sum_weighted_values = sum_weighted_values + weight * self.values[idx];
-        }
-
-        if sum_weights <= zero {
-            return Err(InterpolateError::numerical_error(
-                "Sum of weights is zero in Shepard interpolation; all distances may be infinite",
-            ));
-        }
-
-        Ok(sum_weighted_values / sum_weights)
-    }
-
-    /// Nearest neighbor interpolation using KD-tree
-    fn nearest_neighbor_interpolate(&self, query: &ArrayView1<F>) -> InterpolateResult<F> {
-        let kdtree = self.kdtree.as_ref().ok_or_else(|| {
-            InterpolateError::InvalidState("KD-tree not built for nearest neighbor".to_string())
-        })?;
-
-        let query_vec: Vec<F> = query.iter().copied().collect();
-        let (idx, _dist) = kdtree.nearest_neighbor(&query_vec)?;
+    fn value(&self, idx: usize) -> InterpolateResult<F> {
         Ok(self.values[idx])
     }
 
-    /// K-nearest-neighbor averaging
-    fn knn_interpolate(&self, query: &ArrayView1<F>, k: usize) -> InterpolateResult<F> {
-        let kdtree = self.kdtree.as_ref().ok_or_else(|| {
-            InterpolateError::InvalidState("KD-tree not built for KNN".to_string())
+    fn from_f64(v: f64) -> InterpolateResult<F> {
+        F::from_f64(v)
+            .ok_or_else(|| InterpolateError::numerical_error("result not representable in F"))
+    }
+
+    fn require_finite(q: &[f64]) -> InterpolateResult<()> {
+        if q.iter().any(|v| !v.is_finite()) {
+            return Err(InterpolateError::invalid_input(
+                "query point must be finite (no NaN or infinity)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Shepard's inverse distance weighting interpolation
+    ///
+    /// `sum_i f_i d_i^-p / sum_i d_i^-p`, evaluated as `w_i = (d_min / d_i)^p` so that neither
+    /// tiny distances nor large powers overflow; exactly at a data point (`d = 0`) the value of
+    /// that point (the smallest index among coincident ones) is returned.
+    fn shepard_interpolate(
+        &self,
+        q: &[f64],
+        power: f64,
+        max_neighbors: Option<usize>,
+    ) -> InterpolateResult<F> {
+        let n = self.points.nrows();
+        let dist_of = |idx: usize| -> f64 {
+            distance_f64(
+                &self.flat[idx * self.ndim..(idx + 1) * self.ndim],
+                q,
+                self.metric,
+            )
+        };
+        let candidates: Vec<(usize, f64)> = match (max_neighbors, &self.tree) {
+            (Some(k), Some(tree)) if k < n => {
+                Self::require_finite(q)?;
+                tree.k_nearest(q, k, self.metric.norm())
+            }
+            _ => (0..n).map(|i| (i, dist_of(i))).collect(),
+        };
+        let mut dmin = f64::INFINITY;
+        let mut imin = 0;
+        for &(i, d) in &candidates {
+            if d.is_nan() {
+                return Self::from_f64(f64::NAN);
+            }
+            if d < dmin {
+                dmin = d;
+                imin = i;
+            }
+        }
+        if dmin == 0.0 {
+            return self.value(imin);
+        }
+        if !dmin.is_finite() {
+            return Err(InterpolateError::numerical_error(
+                "all distances are infinite in Shepard interpolation",
+            ));
+        }
+        let mut sum_w = 0.0;
+        let mut sum_wv = 0.0;
+        for &(i, d) in &candidates {
+            let w = (dmin / d).powf(power);
+            sum_w += w;
+            sum_wv += w * self.values[i].to_f64().unwrap_or(f64::NAN);
+        }
+        Self::from_f64(sum_wv / sum_w)
+    }
+
+    /// Nearest neighbor interpolation using the exact k-d tree
+    fn nearest_neighbor_interpolate(&self, q: &[f64]) -> InterpolateResult<F> {
+        Self::require_finite(q)?;
+        let tree = self.tree.as_ref().ok_or_else(|| {
+            InterpolateError::InvalidState("k-d tree not built for nearest neighbor".to_string())
         })?;
+        let (idx, _) = tree
+            .nearest(q, self.metric.norm())
+            .ok_or_else(|| InterpolateError::InvalidState("empty k-d tree".to_string()))?;
+        self.value(idx)
+    }
 
-        let query_vec: Vec<F> = query.iter().copied().collect();
-        let neighbors = kdtree.k_nearest_neighbors(&query_vec, k)?;
-
+    /// K-nearest-neighbor averaging
+    fn knn_interpolate(&self, q: &[f64], k: usize) -> InterpolateResult<F> {
+        Self::require_finite(q)?;
+        let tree = self.tree.as_ref().ok_or_else(|| {
+            InterpolateError::InvalidState("k-d tree not built for KNN".to_string())
+        })?;
+        let neighbors = tree.k_nearest(q, k, self.metric.norm());
         if neighbors.is_empty() {
             return Err(InterpolateError::numerical_error(
                 "No neighbors found for KNN interpolation",
             ));
         }
-
-        let k_f = F::from_usize(neighbors.len()).ok_or_else(|| {
-            InterpolateError::numerical_error("Failed to convert neighbor count to float")
-        })?;
-
-        let mut sum = F::zero();
-        for &(idx, _) in &neighbors {
-            sum = sum + self.values[idx];
-        }
-
-        Ok(sum / k_f)
+        let sum: f64 = neighbors
+            .iter()
+            .map(|&(i, _)| self.values[i].to_f64().unwrap_or(f64::NAN))
+            .sum();
+        Self::from_f64(sum / neighbors.len() as f64)
     }
 
-    /// Natural neighbor interpolation (Sibson's method)
+    /// Natural neighbor interpolation (Sibson's method, 2-D)
     ///
-    /// This is an approximation of Sibson's method using local Voronoi-like weights
-    /// computed from the data points' KD-tree structure.
-    fn natural_neighbor_interpolate(&self, query: &ArrayView1<F>) -> InterpolateResult<F> {
-        let kdtree = self.kdtree.as_ref().ok_or_else(|| {
-            InterpolateError::InvalidState("KD-tree not built for natural neighbor".to_string())
+    /// NaN outside the convex hull of the data.
+    fn natural_neighbor_interpolate(&self, q: &[f64]) -> InterpolateResult<F> {
+        let tri = self.triangulation.as_ref().ok_or_else(|| {
+            InterpolateError::InvalidState("triangulation not built for natural neighbor".into())
         })?;
-
-        let query_vec: Vec<F> = query.iter().copied().collect();
-
-        // Find local neighborhood (use enough neighbors for a good Voronoi approximation)
-        let n_points = self.points.nrows();
-        let k = (self.ndim + 1).max(6).min(n_points);
-        let neighbors = kdtree.k_nearest_neighbors(&query_vec, k)?;
-
-        if neighbors.is_empty() {
-            return Err(InterpolateError::numerical_error(
-                "No neighbors found for natural neighbor interpolation",
-            ));
-        }
-
-        let eps = <F as Float>::epsilon() * F::from_f64(100.0).unwrap_or_else(|| F::one());
-
-        // Check for exact match
-        if let Some(&(idx, dist)) = neighbors.first() {
-            if dist < eps {
-                return Ok(self.values[idx]);
+        let qq = [q[0], q[1]];
+        match sibson::coordinates(tri, &qq)? {
+            sibson::Sibson::Outside => Self::from_f64(f64::NAN),
+            sibson::Sibson::Weights(w) => {
+                let mut acc = 0.0;
+                for (i, wi) in w {
+                    acc += wi * self.values[i].to_f64().unwrap_or(f64::NAN);
+                }
+                Self::from_f64(acc)
             }
         }
-
-        // Compute Sibson-like natural neighbor weights
-        // For each neighbor i, the weight is approximately proportional to
-        // how much the insertion of query would "steal" from neighbor i's Voronoi cell.
-        // We approximate this using the ratio of inverse distances normalized by
-        // the Voronoi cell geometry.
-        //
-        // A more accurate approach: for each neighbor, compute the weight as:
-        //   w_i = A_i / d_i
-        // where A_i is a "stolen area" estimate and d_i is the distance.
-        // We estimate A_i using the circumradius of simplices formed by the query
-        // and pairs of neighbors.
-
-        let mut weights = Vec::with_capacity(neighbors.len());
-        let mut total_weight = F::zero();
-
-        // Compute the natural neighbor weights using the Sibson approach:
-        // For each neighbor, estimate the weight based on the geometry
-        for i in 0..neighbors.len() {
-            let (idx_i, dist_i) = neighbors[i];
-            let point_i = self.points.row(idx_i);
-
-            // Compute a geometric weight factor
-            // This accounts for the local density and arrangement of points
-            let mut geometric_factor = F::zero();
-            let mut count = 0;
-
-            for j in 0..neighbors.len() {
-                if i == j {
-                    continue;
-                }
-                let (idx_j, _) = neighbors[j];
-                let point_j = self.points.row(idx_j);
-
-                // Compute the circumcenter-based weight contribution
-                // The weight is related to the solid angle subtended by the
-                // Voronoi facet between points i and j as seen from the query
-                let d_ij = compute_distance(&point_i, &point_j.view(), DistanceMetric::Euclidean);
-
-                if d_ij > eps {
-                    // Weight contribution based on the relative distances
-                    // This approximates the Sibson weight using the property that
-                    // natural neighbor weights are related to the power of the
-                    // distance to the Voronoi face midpoint
-                    let d_i_f =
-                        F::from_f64(dist_i.to_f64().unwrap_or(1.0)).unwrap_or_else(|| F::one());
-                    let mid_dist = d_ij / (F::one() + F::one());
-
-                    // The Voronoi facet area contribution
-                    let facet_factor = if d_i_f < mid_dist {
-                        mid_dist - d_i_f
-                    } else {
-                        F::zero()
-                    };
-                    geometric_factor = geometric_factor + facet_factor / d_ij;
-                    count += 1;
-                }
-            }
-
-            // Combine the inverse distance with the geometric factor
-            let inv_dist =
-                F::one() / F::from_f64(dist_i.to_f64().unwrap_or(1.0)).unwrap_or_else(|| F::one());
-
-            let w = if count > 0 && geometric_factor > F::zero() {
-                inv_dist * (F::one() + geometric_factor)
-            } else {
-                inv_dist * inv_dist
-            };
-
-            weights.push((idx_i, w));
-            total_weight = total_weight + w;
-        }
-
-        if total_weight <= F::zero() {
-            // Fallback to inverse distance weighting
-            return self.shepard_interpolate(query, 2.0, Some(k));
-        }
-
-        // Compute weighted sum
-        let mut result = F::zero();
-        for &(idx, w) in &weights {
-            result = result + (w / total_weight) * self.values[idx];
-        }
-
-        Ok(result)
     }
 }
 
@@ -724,11 +656,11 @@ pub fn make_nearest_neighbor_interpolator<
     )
 }
 
-/// Create a natural neighbor interpolator (2D/3D only)
+/// Create a natural neighbor (Sibson) interpolator (2D only)
 ///
 /// # Arguments
 ///
-/// * `points` - Data point coordinates, shape (n_points, 2) or (n_points, 3)
+/// * `points` - Data point coordinates, shape (n_points, 2)
 /// * `values` - Values at data points, shape (n_points,)
 ///
 /// # Examples
@@ -799,6 +731,16 @@ pub fn make_knn_nd_interpolator<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compute_distance<F: Float>(
+        a: &ArrayView1<F>,
+        b: &ArrayView1<F>,
+        metric: DistanceMetric,
+    ) -> f64 {
+        let x: Vec<f64> = a.iter().map(|v| v.to_f64().unwrap_or(f64::NAN)).collect();
+        let y: Vec<f64> = b.iter().map(|v| v.to_f64().unwrap_or(f64::NAN)).collect();
+        distance_f64(&x, &y, metric)
+    }
     use scirs2_core::ndarray::{array, Array2};
 
     fn make_test_data_2d() -> (Array2<f64>, Array1<f64>) {
@@ -1145,25 +1087,20 @@ mod tests {
     }
 
     #[test]
-    fn test_natural_neighbor_3d() {
+    fn test_natural_neighbor_3d_is_not_implemented() {
+        // Sibson coordinates are implemented in 2-D only; 3-D is an explicit error (it used to
+        // be accepted and silently computed an ad-hoc inverse-distance weighting)
         let (points, values) = make_test_data_3d();
-        let interp = ScatteredNdInterpolator::new(
+        let result = ScatteredNdInterpolator::new(
             points,
             values,
             ScatteredNdMethod::NaturalNeighbor,
             DistanceMetric::Euclidean,
-        )
-        .expect("valid interpolator");
-
-        let query = array![0.5, 0.5, 0.5];
-        let result = interp
-            .evaluate_point(&query.view())
-            .expect("valid evaluation");
-        assert!(
-            result > 0.0 && result < 3.0,
-            "Natural neighbor 3D result out of range: {}",
-            result
         );
+        assert!(matches!(
+            result,
+            Err(InterpolateError::UnsupportedOperation(_))
+        ));
     }
 
     #[test]

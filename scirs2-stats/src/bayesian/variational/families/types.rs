@@ -399,13 +399,10 @@ impl BetaVI {
         let _ = var;
         let logit_mean = mean.ln() - (1.0 - mean).ln();
         let approx_std = var.sqrt();
-        let z = if u < 1e-10 {
-            -6.0
-        } else if u > 1.0 - 1e-10 {
-            6.0
-        } else {
-            (u - 0.5) * 2.506628
-        };
+        // Standard normal quantile of u (this used to be the linearisation
+        // sqrt(2 pi) (u - 1/2), capped at +-6).  u = 0 or 1 gives -+inf, which
+        // the logistic map and the clamp below turn into the support edges.
+        let z = scirs2_core::numeric::erf::norm_ppf(u);
         let logit_x = logit_mean + z * approx_std / (mean * (1.0 - mean)).max(1e-10);
         x = 1.0 / (1.0 + (-logit_x).exp());
         x.clamp(1e-8, 1.0 - 1e-8)

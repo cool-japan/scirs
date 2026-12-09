@@ -128,15 +128,14 @@ impl<T: Float + std::fmt::Display + Default + AddAssign> AdvancedExtrapolator<T>
 
             // Calculate confidence bounds based on confidence level
             // Using normal approximation: bounds = estimate ± z * standard_error
-            let z_score = if config.confidence_level >= T::from(0.99).unwrap_or_default() {
-                T::from(2.576).unwrap_or_default() // 99%
-            } else if config.confidence_level >= T::from(0.95).unwrap_or_default() {
-                T::from(1.96).unwrap_or_default() // 95%
-            } else if config.confidence_level >= T::from(0.90).unwrap_or_default() {
-                T::from(1.645).unwrap_or_default() // 90%
-            } else {
-                T::from(1.0).unwrap_or_default() // Default 1-sigma
-            };
+            // Two-sided critical value z = Phi^-1(1 - (1 - level) / 2), from the upper tail.
+            if !(config.confidence_level > T::zero() && config.confidence_level < T::one()) {
+                return Err(InterpolateError::InvalidValue(
+                    "confidence level must lie strictly between 0 and 1".to_string(),
+                ));
+            }
+            let half_alpha = (T::one() - config.confidence_level) / (T::one() + T::one());
+            let z_score = scirs2_core::numeric::erf::norm_isf_generic(half_alpha);
 
             let margin_of_error = z_score * _standard_error;
             let lower_bound_confidence = base_result - margin_of_error;

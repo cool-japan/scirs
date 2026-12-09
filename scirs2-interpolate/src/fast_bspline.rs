@@ -321,35 +321,15 @@ where
         Ok(results)
     }
 
-    /// Fast knot span finding using optimized binary search
+    /// Knot span containing `x`: the interval search shared with `BSpline::evaluate`
+    /// (binary search; the right end `x = t[n]` and everything to its right use the last
+    /// interval, everything to the left of `t[k]` the first one).
     fn find_knot_span_fast(&self, x: T) -> usize {
-        let knots = self.spline.knot_vector();
-        let degree = self.spline.degree();
-        let n = knots.len() - degree - 1;
-
-        // Handle boundary cases first
-        if x >= knots[n] {
-            return n - 1;
-        }
-        if x <= knots[degree] {
-            return degree;
-        }
-
-        // Binary search with branch prediction optimization
-        let mut low = degree;
-        let mut high = n;
-
-        while high - low > 1 {
-            let mid = low + ((high - low) >> 1); // Use bit shift for division by 2
-
-            if x < knots[mid] {
-                high = mid;
-            } else {
-                low = mid;
-            }
-        }
-
-        low
+        crate::bspline_modules::core::find_interval(
+            &self.spline.knot_vector().view(),
+            self.spline.degree(),
+            x,
+        )
     }
 
     /// Fast evaluation at a specific knot span using de Boor's algorithm
@@ -570,7 +550,7 @@ where
         let mut results = Array1::zeros(xvals.len());
 
         // Pre-warm cache with a sampling of evaluation points
-        let sample_size = (xvals.len() / 10).max(1).min(10);
+        let sample_size = (xvals.len() / 10).clamp(1, 10);
         for i in (0..xvals.len()).step_by(xvals.len() / sample_size) {
             let _ = self.evaluate_fast(xvals[i]);
         }
@@ -602,17 +582,17 @@ where
 
             if hit_ratio > 0.8 {
                 // High hit ratio - can use larger chunks
-                self.chunk_size = (problemsize / 16).max(128).min(1024);
+                self.chunk_size = (problemsize / 16).clamp(128, 1024);
             } else if hit_ratio > 0.5 {
                 // Medium hit ratio - use moderate chunks
-                self.chunk_size = (problemsize / 32).max(64).min(512);
+                self.chunk_size = (problemsize / 32).clamp(64, 512);
             } else {
                 // Low hit ratio - use smaller chunks for better locality
-                self.chunk_size = (problemsize / 64).max(32).min(256);
+                self.chunk_size = (problemsize / 64).clamp(32, 256);
             }
         } else {
             // No cache - optimize for memory bandwidth
-            self.chunk_size = (problemsize / 20).max(64).min(512);
+            self.chunk_size = (problemsize / 20).clamp(64, 512);
         }
     }
 

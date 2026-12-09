@@ -66,32 +66,19 @@ pub(super) fn tanh_backward_cpu<T: FloatOps>(grad: &[T], input: &[T]) -> Vec<T> 
         .collect()
 }
 
-/// CPU fallback for GELU: x * 0.5 * (1 + erf(x / sqrt(2)))
+/// CPU fallback for GELU: x * Phi(x) = x * 0.5 * erfc(-x / sqrt(2))
 pub(super) fn gelu_cpu<T: FloatOps>(data: &[T]) -> Vec<T> {
-    let sqrt2 = T::from_f64(std::f64::consts::SQRT_2);
-    let half = T::from_f64(0.5);
-    data.iter()
-        .map(|&x| x.mul(half.mul(T::one().add(x.div(sqrt2).erf()))))
-        .collect()
+    data.iter().map(|&x| x.mul(x.norm_cdf())).collect()
 }
 
 /// CPU fallback for GELU backward:
-/// d/dx[GELU(x)] = 0.5*(1+erf(x/sqrt(2))) + x * (1/sqrt(2*pi)) * exp(-x^2/2)
+/// d/dx[GELU(x)] = Phi(x) + x * phi(x), with Phi / phi the standard normal CDF / PDF
 pub(super) fn gelu_backward_cpu<T: FloatOps>(grad: &[T], input: &[T]) -> Vec<T> {
-    let sqrt2 = T::from_f64(std::f64::consts::SQRT_2);
-    let half = T::from_f64(0.5);
-    // 1/sqrt(2*pi)
-    let inv_sqrt2pi = T::from_f64(1.0 / (2.0 * std::f64::consts::PI).sqrt());
     grad.iter()
         .zip(input.iter())
         .map(|(&g, &x)| {
-            // cdf term: 0.5 * (1 + erf(x / sqrt(2)))
-            let cdf = half.mul(T::one().add(x.div(sqrt2).erf()));
-            // pdf term: (1/sqrt(2*pi)) * exp(-x^2 / 2)
-            let neg_x_sq_half = x.mul(x).mul(half).neg();
-            let pdf = inv_sqrt2pi.mul(neg_x_sq_half.exp());
             // d/dx GELU = cdf + x * pdf; gradient = grad * d/dx GELU
-            g.mul(cdf.add(x.mul(pdf)))
+            g.mul(x.norm_cdf().add(x.mul(x.norm_pdf())))
         })
         .collect()
 }

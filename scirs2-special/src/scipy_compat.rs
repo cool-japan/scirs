@@ -255,72 +255,13 @@ pub fn loggamma_sign(x: f64) -> SpecialResult<(f64, f64)> {
         ));
     }
 
-    if x > 0.0 {
-        // For positive x, Gamma(x) > 0 always
-        // Use the Lanczos approximation directly for correctness
-        let lg = lanczos_lgamma(x);
-        return Ok((lg, 1.0));
-    }
-
-    // For negative non-integer x, use the reflection formula:
-    // Gamma(x) = pi / (sin(pi*x) * Gamma(1-x))
-    // log|Gamma(x)| = log(pi) - log|sin(pi*x)| - log(Gamma(1-x))
-    // sign(Gamma(x)) = sign(1/sin(pi*x)) since Gamma(1-x) > 0 for x < 0
-
-    let one_minus_x = 1.0 - x;
-    let lg_one_minus_x = lanczos_lgamma(one_minus_x);
-    let sin_pi_x = (PI * x).sin();
-
-    if sin_pi_x.abs() < 1e-300 {
-        return Err(SpecialError::DomainError(
-            "loggamma_sign: near a pole".to_string(),
-        ));
-    }
-
-    let lg = PI.ln() - sin_pi_x.abs().ln() - lg_one_minus_x;
-
-    // sign(Gamma(x)) = sign(1/sin(pi*x))
-    let sign = if sin_pi_x > 0.0 { 1.0 } else { -1.0 };
-
-    Ok((lg, sign))
-}
-
-/// Lanczos approximation for log(Gamma(x)) for x > 0.
-///
-/// Uses the Lanczos approximation with g=7, n=9 coefficients.
-/// This is accurate to about 15 digits.
-fn lanczos_lgamma(x: f64) -> f64 {
-    // Lanczos coefficients for g=7, n=9
-    const LANCZOS_G: f64 = 7.0;
-    const LANCZOS_COEFFS: [f64; 9] = [
-        0.99999999999980993,
-        676.5203681218851,
-        -1259.1392167224028,
-        771.32342877765313,
-        -176.61502916214059,
-        12.507343278686905,
-        -0.13857109526572012,
-        9.9843695780195716e-6,
-        1.5056327351493116e-7,
-    ];
-
-    if x < 0.5 {
-        // Use reflection formula
-        let sin_pi_x = (PI * x).sin();
-        if sin_pi_x.abs() < 1e-300 {
-            return f64::INFINITY;
-        }
-        return PI.ln() - sin_pi_x.abs().ln() - lanczos_lgamma(1.0 - x);
-    }
-
-    let z = x - 1.0;
-    let mut ag = LANCZOS_COEFFS[0];
-    for i in 1..9 {
-        ag += LANCZOS_COEFFS[i] / (z + i as f64);
-    }
-
-    let tmp = z + LANCZOS_G + 0.5;
-    0.5 * (2.0 * PI).ln() + (z + 0.5) * tmp.ln() - tmp + ag.ln()
+    // Same kernels as `gammaln` / `gammasgn` (fdlibm lgamma with exactly
+    // reduced reflection): relative error below 1e-15, absolute below 2e-16
+    // next to the zeros of log|Γ|
+    Ok((
+        crate::gamma::real_kernels::lgamma_f64(x),
+        crate::gamma::real_kernels::gammasgn_f64(x),
+    ))
 }
 
 // ============================================================================

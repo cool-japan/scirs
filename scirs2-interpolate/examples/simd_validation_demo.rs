@@ -3,9 +3,7 @@
 //! This example demonstrates the comprehensive SIMD performance validation system
 //! across different architectures and instruction sets.
 
-use scirs2_interpolate::{
-    run_simd_validation, run_simd_validation_with_config, SimdValidationConfig,
-};
+use scirs2_interpolate::{run_simd_validation_with_config, SimdValidationConfig};
 
 #[allow(dead_code)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -14,8 +12,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Run quick validation with smaller test sizes for demo
     let config = SimdValidationConfig {
-        test_sizes: vec![100, 1_000, 5_000], // Smaller sizes for quick demo
-        timing_iterations: 10,               // Fewer iterations for speed
+        test_sizes: vec![100, 500, 1_000], // Smaller sizes for quick demo (5000-point RBF validation takes minutes in a debug build)
+        timing_iterations: 10,             // Fewer iterations for speed
         warmup_iterations: 3,
         correctness_tolerance: 1e-10,
         test_all_instruction_sets: true,
@@ -64,9 +62,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Also run default validation for f32
     println!("\n{}", "=".repeat(50));
-    println!("Running default f32 validation...");
+    // (the default configuration goes up to 10^6 points and 50 timing iterations: far too long
+    // for a demonstration; the same reduced sizes are used as for f64)
+    println!("Running f32 validation with the reduced configuration...");
 
-    match run_simd_validation::<f32>() {
+    let config_f32 = SimdValidationConfig {
+        test_sizes: vec![100, 500, 1_000],
+        timing_iterations: 10,
+        warmup_iterations: 3,
+        correctness_tolerance: 1e-4, // single precision
+        test_all_instruction_sets: true,
+        validate_memory_alignment: true,
+        run_regression_detection: false,
+        max_benchmark_time: 10.0,
+    };
+    match run_simd_validation_with_config::<f32>(config_f32) {
         Ok(summary) => {
             println!("f32 validation completed:");
             println!(

@@ -376,8 +376,14 @@ where
                 Ok(Box::new(RBFWrapper::new(rbf)) as Box<dyn InterpolatorTrait<T>>)
             };
 
-            let cv_result = self.cross_validate(x, y, interpolator_fn)?;
-            let score = cv_result.mean_score;
+            // A width for which the RBF system is numerically singular (e.g. a Gaussian that is
+            // too wide for the spacing of the data) cannot be used: it is infeasible and scores
+            // +infinity.  Every other error is a real failure and propagates.
+            let score = match self.cross_validate(x, y, interpolator_fn) {
+                Ok(cv_result) => cv_result.mean_score,
+                Err(InterpolateError::NumericalInstability { .. }) => T::infinity(),
+                Err(other) => return Err(other),
+            };
 
             let mut params = HashMap::new();
             params.insert("kernel_width".to_string(), width);
@@ -395,6 +401,14 @@ where
                     score.to_f64().unwrap_or(0.0)
                 );
             }
+        }
+
+        if best_params.is_empty() {
+            return Err(InterpolateError::NumericalInstability {
+                message: "none of the candidate kernel widths gives a numerically solvable RBF \
+                          system; use smaller widths or fewer, better separated points"
+                    .to_string(),
+            });
         }
 
         let optimization_time_ms = start_time.elapsed().as_millis() as u64;

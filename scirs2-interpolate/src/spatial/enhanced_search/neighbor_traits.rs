@@ -19,7 +19,7 @@ use super::types::Neighbor;
 
 impl<F: Float> PartialEq for Neighbor<F> {
     fn eq(&self, other: &Self) -> bool {
-        self.distance == other.distance
+        self.distance == other.distance && self.index == other.index
     }
 }
 
@@ -33,6 +33,9 @@ impl<F: Float> PartialOrd for Neighbor<F> {
 
 impl<F: Float> Ord for Neighbor<F> {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.distance.cmp(&other.distance)
+        // `(distance, index)`: among equal distances the larger index is the "greater" neighbour
+        self.distance
+            .cmp(&other.distance)
+            .then(self.index.cmp(&other.index))
     }
 }
