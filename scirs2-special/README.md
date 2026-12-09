@@ -9,6 +9,8 @@
 
 `scirs2-special` provides a comprehensive collection of special mathematical functions modeled after SciPy's `special` module. Past releases extended the classical function set with advanced additions: Mathieu functions, Coulomb wave functions, spherical harmonics with Wigner/Gaunt symbols, Jacobi theta functions, Weierstrass elliptic functions, parabolic cylinder functions, Fox H-functions, Appell hypergeometric functions, Meixner-Pollaczek polynomials, Heun functions, polylogarithm, q-analogs, number-theoretic functions, and information-theoretic functions — all as pure Rust.
 
+**0.6.6:** the real-argument Bessel family (`j0`, `j1`, `jn`, `jv`, `y0`, `y1`, `yn` and the `*e` variants), the error-function family (`erf`/`erfc` were the Abramowitz-Stegun 7.1.26 approximation), the zeta family (including exact `zeta` at the negative odd integers -1 ... -29), the real gamma family (`src/gamma/real_kernels.rs`) and the incomplete-gamma family (`gammainc`/`gammaincc`, `chdtr`/`chdtrc`/`gdtr`/`gdtrc`, which returned `inf`/NaN from shape ~139 / 300 degrees of freedom) are rebuilt as double-precision kernels on the shared `scirs2_core::numeric::{erf, gammainc}`. `gammaln`/`loggamma` return log|Gamma(x)| for negative non-integer x. `statrs` moved to dev-dependencies and `libm` was added. See CHANGELOG.md `[0.6.6]`.
+
 ## Features (v0.6.6)
 
 ### Classical Special Functions
@@ -369,7 +371,7 @@ println!("KL(P||Q) = {}, H(P) = {}", kl, h);
 
 ## Testing
 
-1,202 tests passing (default features) / 1,351 tests passing (all-features, `cargo nextest run -p scirs2-special --all-features`), plus doctests. 0 `todo!()`/`unimplemented!()` markers in `src/`.
+1,288 tests passing (default features) / 1,438 tests passing (all-features, `cargo nextest run -p scirs2-special --all-features`), plus 362 doc tests (2026-12-08). 0 `todo!()`/`unimplemented!()` markers in `src/`.
 
 ## Documentation
 

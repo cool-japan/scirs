@@ -1,8 +1,12 @@
 # scirs2-interpolate TODO
 
-## Status: v0.6.5 (released, 2026-07-31)
+## Status: v0.6.6 (released 2026-12-09)
 
-Untouched by this release (no interpolate-specific changes shipped in 0.6.5); the v0.6.2 status
+**0.6.6:** the largest hardening pass of the release, measured against SciPy 1.17.0 for the first time: `KrigingInterpolator`, `EnhancedKriging` and `FastKriging` now solve real kriging systems; `CubicSpline`, B-splines, PCHIP, Akima (incl. `makima`) and `BarycentricInterpolator` match SciPy and are safe over the whole floating-point range (`InterpolateError::Overflow`); `RBFInterpolator` interpolates its own data and smoothing works for every kernel; `constrained` splines enforce their constraints; bivariate splines, `RegularGridInterpolator` extrapolation, Delaunay scattered-data interpolation, `KdTree` neighbour searches, moving least squares, `numerical_stability` condition estimates and the streaming / online interpolators are fixed or rewritten; all 29 examples run to completion. Several changes are marked **BREAKING** in CHANGELOG.md `[0.6.6]`.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 1733 passed / 7 skipped with default features; 1768 passed / 7 skipped with `--all-features`.
+
+Untouched by the 0.6.5 release (no interpolate-specific changes shipped in 0.6.5); the v0.6.2 status
 below remains accurate since the crate source is unchanged.
 
 scirs2-interpolate's own test suite (freshly re-run 2026-07-15): 1143 tests pass, 13 skipped, 0 failed with default features; 1173 tests pass, 13 skipped, 0 failed with `--all-features`. See "Online / streaming interpolation" entry further down for one verified discrepancy (Kriging streaming was never implemented despite being marked done).

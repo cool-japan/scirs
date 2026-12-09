@@ -1,8 +1,12 @@
 # scirs2-numpy TODO
 
-## Status: v0.6.5 (2026-07-31)
+## Status: v0.6.6 (released 2026-12-09)
 
-Untouched by this release's fix work (no numpy-specific changes shipped in 0.6.5); the quality
+**0.6.6:** adapted to pyo3 0.30 (`PyTypeInfo::NAME` / `MODULE` were removed; the `PyTypeInfo` impls of `PyArray`, `PyArrayDescr` and the other types were updated). See CHANGELOG.md `[0.6.6]`.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 98 passed / 0 skipped with default features; 98 passed / 0 skipped with `--all-features`.
+
+Untouched by the 0.6.5 release's fix work (no numpy-specific changes shipped in 0.6.5); the quality
 gate below (performed for 0.6.1, carried forward unchanged through 0.6.2) remains accurate for
 0.6.5 since the crate source is unchanged.
 

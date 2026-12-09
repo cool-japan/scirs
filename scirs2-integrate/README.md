@@ -9,6 +9,8 @@
 
 `scirs2-integrate` provides a comprehensive suite of numerical integration methods modeled after SciPy's `integrate` module, extended with advanced capabilities including Stochastic Differential Equation (SDE) solvers, Lattice Boltzmann Method (LBM) fluid simulation, Discontinuous Galerkin (DG) finite elements, phase field models, Boundary Element Methods, Isogeometric Analysis, Port-Hamiltonian discretization, and Monte Carlo / Quasi-Monte Carlo integration — all as pure Rust.
 
+**0.6.6:** `CompositionMethod::eighth_order` is now McLachlan's 15-stage symmetric composition (it pushed the centre coefficient twice and advanced the solution by about 0.2 dt per step); the Boys function F0, Black-Scholes / Monte-Carlo / Greeks helpers use the accurate core `erf` / `norm_cdf`, and parametric VaR and the Sobol Monte-Carlo engine use the exact `norm_ppf`. See CHANGELOG.md `[0.6.6]`.
+
 ## Features (v0.6.6)
 
 ### Quadrature (Definite Integrals)
@@ -261,16 +263,16 @@ let order_param = &solver.phi; // phase field array (Vec<Vec<f64>>)
 
 ## Test Coverage
 
-Freshly measured via `cargo nextest run -p scirs2-integrate` (2026-07-15):
+Freshly measured via `cargo nextest run -p scirs2-integrate` (2026-12-08):
 
 | Mode | Result |
 |------|--------|
-| Default features | 1815 tests run: 1815 passed, 4 skipped, 0 failed |
-| `--all-features` | 1873 tests run: 1873 passed, 4 skipped, 0 failed |
+| Default features | 1833 tests run: 1833 passed, 4 skipped, 0 failed |
+| `--all-features` | 1891 tests run: 1891 passed, 4 skipped, 0 failed |
 
 The 4 skipped tests are `#[ignore]`d in both modes (PINN training tests in `src/pinn/high_level.rs`; reason: "slow: PINN training exceeds test timeout"). The slowest passing tests in both modes are the finance Monte Carlo Greeks/parity tests (`specialized::finance::monte_carlo`), each taking 30-90 seconds — expected given their sample sizes, not a hang.
 
-**0.6.5 update:** the DOP853/RK23 adaptive-step-control fix (see [TODO.md](./TODO.md) "Adaptive ODE step-control fix") added a new `tests/integration_ode.rs` integration suite (16 tests covering RK23/DOP853 convergence order, step-size control under stiffness, and cross-method agreement), so actual current totals are higher than the 2026-07-15 snapshot above; not independently re-measured this pass. The 4-skipped/PINN figure is unaffected by the workspace-wide `#[ignore]`-legitimacy audit — this crate's 4 ignores were already reason-tagged in the `slow:`/etc. taxonomy that the audit went on to enforce workspace-wide.
+**0.6.5 update:** the DOP853/RK23 adaptive-step-control fix (see [TODO.md](./TODO.md) "Adaptive ODE step-control fix") added a new `tests/integration_ode.rs` integration suite (16 tests covering RK23/DOP853 convergence order, step-size control under stiffness, and cross-method agreement); it is included in the totals above. 165 doc tests pass. The 4-skipped/PINN figure is unaffected by the workspace-wide `#[ignore]`-legitimacy audit — this crate's 4 ignores were already reason-tagged in the `slow:`/etc. taxonomy that the audit went on to enforce workspace-wide.
 
 ## Documentation
 

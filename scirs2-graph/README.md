@@ -7,9 +7,11 @@
 
 **scirs2-graph** is the graph theory and network analysis crate for the [SciRS2](https://github.com/cool-japan/scirs) scientific computing library. It provides a comprehensive suite of graph algorithms, data structures, graph neural networks, embeddings, and visualization tools for scientific computing, machine learning, and network science applications.
 
-**Status (2026-07-31, v0.6.5)**: Stable. No `todo!()`/`unimplemented!()` stubs found anywhere in `src/`. Test suite: 1418/1418 passing with default features (8 skipped), 1479/1479 passing with `--all-features` (8 skipped, including GPU-dispatch smoke tests under the `wgpu` feature) — 0 failures in either configuration, as of 2026-07-27 baseline; not independently re-run for this docs update.
+**Status (2026-12-08, v0.6.6)**: Stable. No `todo!()`/`unimplemented!()` stubs found anywhere in `src/`. Test suite: 1444/1444 passing with default features (6 skipped), 1506/1506 passing with `--all-features` (6 skipped, including GPU-dispatch smoke tests under the `wgpu` feature) — 0 failures in either configuration (`cargo nextest`, 2026-12-08); 74 doc tests pass.
 
 **Fixed in 0.6.5**: spectral clustering (`spectral::spectral_clustering`, `spectral_graph::spectral_clustering`) and Hungarian (assignment-problem) matching (`algorithms::matching::hungarian_algorithm`) now compute their real linear-algebra/optimal-assignment answers instead of a random/stand-in result; `advanced::AdvancedProcessor` (`advanced/mod.rs`) now accumulates genuine wall-clock timing and structural/RSS-sampled memory statistics instead of fabricated constants; `generators::watts_strogatz_graph`'s rewiring step used `has_node` (always `true`) instead of `has_edge`, so it hung on ~99.8% of seeds at `p > 0` — now fixed. See [CHANGELOG.md](../CHANGELOG.md) `[0.6.5]` for full detail.
+
+**0.6.6:** compiles for 32-bit targets such as `wasm32-unknown-unknown` (the label-propagation LCG in `social.rs` now runs in `u64`: bit-identical on 64-bit targets and the same permutation on every target); `RealTimeMemoryProfiler::is_available()` reports whether real process-memory data can be sampled, adapted to sysinfo 0.40 and wgpu 31. See CHANGELOG.md `[0.6.6]`.
 
 ## What scirs2-graph Provides
 

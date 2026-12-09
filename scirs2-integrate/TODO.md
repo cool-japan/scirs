@@ -1,5 +1,11 @@
 # scirs2-integrate TODO
 
+## Status: v0.6.6 (released 2026-12-09)
+
+**0.6.6:** `CompositionMethod::eighth_order` is now McLachlan's 15-stage symmetric composition (it pushed the centre coefficient twice and advanced the solution by about 0.2 dt per step); the Boys function F0, Black-Scholes / Monte-Carlo / Greeks helpers use the accurate core `erf` / `norm_cdf`, and parametric VaR and the Sobol Monte-Carlo engine use the exact `norm_ppf`. See CHANGELOG.md `[0.6.6]`.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 1833 passed / 4 skipped with default features; 1891 passed / 4 skipped with `--all-features`.
+
 ## v0.3.3 Completed
 
 ### Quadrature

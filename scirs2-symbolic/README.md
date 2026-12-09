@@ -11,7 +11,9 @@
 algebraic simplification, and numeric evaluation of symbolic expressions — a computer algebra
 system (CAS) component designed to complement the numeric capabilities of SciRS2.
 
-**Tests:** 947/947 passing (default features), 1058/1058 passing (`--all-features`) — as of 2026-07-15.
+**Tests:** 947/947 passing (default features), 1058/1058 passing (`--all-features`) — `cargo nextest`, 2026-12-08, 0 failed; 55 doc tests pass.
+
+**0.6.6:** now compiles for `wasm32-unknown-unknown` (`ahash` reaches `getrandom 0.3`, whose `wasm_js` feature a target-gated dependency now enables); adapted to wgpu 31; the `wasm/` crate manifest version is 0.6.6. See CHANGELOG.md `[0.6.6]`.
 
 ## Installation
 

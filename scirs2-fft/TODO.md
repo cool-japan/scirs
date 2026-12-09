@@ -1,8 +1,12 @@
 # scirs2-fft Development TODO
 
-## Status: v0.6.5 (released, 2026-07-31)
+## Status: v0.6.6 (released 2026-12-09)
 
-Untouched by this release's fix work (no fft-specific changes shipped in 0.6.5); the status and
+**0.6.6:** adapted to wgpu 31 (`get_mapped_range()` failures are returned as `FFTError`); `oxifft` 0.4.2; no longer pulls rand 0.8 / getrandom 0.2 (via `statrs` 0.19.1), so `wasm32-unknown-unknown` consumers no longer need getrandom 0.2's `js` feature. See CHANGELOG.md `[0.6.6]`.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 699 passed / 0 skipped with default features; 743 passed / 0 skipped with `--all-features`.
+
+Untouched by the 0.6.5 release's fix work (no fft-specific changes shipped in 0.6.5); the status and
 test results below — last reviewed against source on 2026-07-22 — remain accurate since the crate
 source is unchanged.
 

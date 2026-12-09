@@ -205,7 +205,7 @@
 //! ## 🔒 Version Information
 //!
 //! - **Version**: 0.6.6
-//! - **Release Date**: 2026-12-08
+//! - **Release Date**: 2026-12-09
 //! - **MSRV** (Minimum Supported Rust Version): 1.70.0
 //! - **Documentation**: [docs.rs/scirs2-stats](https://docs.rs/scirs2-stats)
 //! - **Repository**: [github.com/cool-japan/scirs](https://github.com/cool-japan/scirs)

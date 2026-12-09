@@ -8,6 +8,12 @@ This file tracks every work item from v0.4.4 onward. The item template (Why / De
 
 ---
 
+## Test status as of 2026-12-08 (v0.6.6)
+
+**0.6.6:** now compiles for `wasm32-unknown-unknown` (`ahash` reaches `getrandom 0.3`, whose `wasm_js` feature a target-gated dependency now enables); adapted to wgpu 31; the `wasm/` crate manifest version is 0.6.6. See CHANGELOG.md `[0.6.6]`.
+
+scirs2-symbolic's own test suite (2026-12-08, `cargo nextest`): 947 tests pass with default features, 1058 with `--all-features`, 0 failed; 55 doc tests pass.
+
 ## Test status as of 2026-07-27 (v0.6.3)
 
 **Windows compatibility fix, not a new feature:** `EmlNode` (`src/eml/tree.rs`) gained an explicit iterative `Drop` impl. The compiler-derived recursive `Drop` could overflow the stack when a deep expression tree (e.g. a 10,000-node chain) went out of scope — it fit within Linux's 8 MB default thread stack but not Windows' 1 MB default (`STATUS_STACK_OVERFLOW`). No other functional changes to `scirs2-symbolic` landed in the 0.6.3 release; see the workspace `CHANGELOG.md` `[0.6.3]` entry for the release-wide picture. Verified by code review and the existing macOS/Linux test suite (unchanged pass counts below); not exercised under Windows CI.

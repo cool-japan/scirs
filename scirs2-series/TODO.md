@@ -1,6 +1,10 @@
 # scirs2-series TODO
 
-## Status: v0.6.5 — out_of_core Streaming Fixes (2026-07-31)
+## Status: v0.6.6 (2026-12-09)
+
+**0.6.6:** every private erf / Phi and inverse-normal approximation replaced by the exact `scirs2_core::numeric` kernels; every chi-square p-value / critical value is exact (`chi2_sf` / `chi2_isf`); Engle's ARCH-LM test existed three times and two copies computed the wrong statistic (`diagnostics::arch_test` returned R^2 instead of (n - lags)*R^2); all now share one implementation; a confidence level or alpha outside (0, 1) is rejected instead of producing a nonsensical interval. See CHANGELOG.md `[0.6.6]`.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 1835 passed / 0 skipped with default features; 1888 passed / 0 skipped with `--all-features`.
 
 `out_of_core::ChunkedProcessor` had two real bugs, both fixed this cycle:
 

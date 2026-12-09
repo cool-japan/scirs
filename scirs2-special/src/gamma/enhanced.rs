@@ -2,7 +2,7 @@
 //!
 //! These functions return `SpecialResult` and report the poles of Γ as
 //! domain errors.  All values are computed by the same double-precision
-//! kernels as [`crate::gamma`], [`crate::gammaln`] and friends (see the
+//! kernels as [`crate::gamma()`], [`crate::gammaln`] and friends (see the
 //! private `real_kernels` module for the algorithms and their measured
 //! accuracy); there is no separate, less accurate code path here.
 
@@ -32,7 +32,7 @@ fn is_pole(x: f64) -> bool {
 /// * `x` - Input value
 ///
 /// # Returns
-/// * `Ok(Γ(x))` (same value as [`crate::gamma`]; `+∞` where Γ overflows,
+/// * `Ok(Γ(x))` (same value as [`crate::gamma()`]; `+∞` where Γ overflows,
 ///   `Γ(+0) = +∞`, `Γ(−0) = −∞`, NaN for NaN)
 /// * `Err(DomainError)` at the negative integers
 ///

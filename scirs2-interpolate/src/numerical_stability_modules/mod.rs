@@ -6,13 +6,10 @@
 /// Core type definitions and basic utilities
 pub mod types;
 
-/// Condition number estimation algorithms
 pub mod condition;
 
-/// Dense factorizations (LU, Cholesky, Householder QR, Jacobi SVD)
 pub mod dense;
 
-/// The estimator of `‖A⁻¹‖₁` behind every condition number of the crate
 pub mod norm_estimate;
 
 /// Extended-exponent arithmetic and scaled cubic Hermite pieces (1-D interpolants)
@@ -24,7 +21,6 @@ pub mod regularization;
 /// Edge case detection and analysis
 pub mod edge_cases;
 
-/// Enhanced linear solvers with stability monitoring
 pub mod solvers;
 
 /// Data analysis utilities for interpolation problems

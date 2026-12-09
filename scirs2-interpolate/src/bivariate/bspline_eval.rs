@@ -46,15 +46,15 @@
 //!
 //! The kernels follow FITPACK as SciPy 1.17.0 calls it:
 //!
-//! * [`evaluate_bispline`] / [`bispev_grid`]: `bispev` / `fpbisp` — the arguments are
+//! * [`evaluate_bispline`] / `bispev_grid`: `bispev` / `fpbisp` — the arguments are
 //!   **clamped** to the base rectangle `[tx[kx], tx[nx-kx-1]] x [ty[ky], ty[ny-ky-1]]` (a point
 //!   outside is evaluated at the nearest boundary point), a point on a knot uses the piece to
 //!   the right of it and the right / top end uses the last piece; NaN stays NaN.
-//! * [`derivative_tck`]: `parder` / `pardtc` — the knots, degrees and coefficients of
+//! * `derivative_tck`: `parder` / `pardtc` — the knots, degrees and coefficients of
 //!   `d^(nux+nuy) s / dx^nux dy^nuy`, a tensor-product spline of degrees `(kx-nux, ky-nuy)`
 //!   on the knots `tx[nux..nx-nux]`, `ty[nuy..ny-nuy]`.  Orders up to the degree are allowed
 //!   (SciPy stops at `nux < kx`); order `nux = kx` gives the piecewise-constant derivative.
-//! * [`integrate_bispline`] / [`dblint`]: `dblint` / `fpintb` — the integral over
+//! * [`integrate_bispline`] / `dblint`: `dblint` / `fpintb` — the integral over
 //!   `[xa, xb] x [ya, yb]` intersected with the base rectangle (outside it the spline counts as
 //!   zero); reversed bounds change the sign.
 //!

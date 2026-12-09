@@ -1,6 +1,10 @@
 # scirs2-stats TODO
 
-## Status: v0.6.5 (released 2026-07-31; last reviewed 2026-07-31)
+## Status: v0.6.6 (released 2026-12-09)
+
+**0.6.6:** Gamma `ppf`/`cdf`/`sf`/`pdf` rewritten on the shared regularized-incomplete-gamma kernel; `TruncatedNormal` `pdf`/`cdf`/`ppf` hold tail masses relative to a reference density (no `Phi(b) - Phi(a)` cancellation); about 46 private Abramowitz-Stegun / Zelen-Severo erf/Phi approximations and about 30 private inverse-normal approximations replaced by the exact `scirs2_core::numeric::erf` kernels; `linear_regression` takes coefficients, rank and standard errors from one SVD of the column-equilibrated design; `shapiro` / `shapiro_wilk` are Royston's AS R94 (3 <= n <= 5000); a confidence level or alpha outside (0, 1) is rejected instead of clamped. See CHANGELOG.md `[0.6.6]`.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 2759 passed / 2 skipped with default features; 2791 passed / 2 skipped with `--all-features`.
 
 Several correctness bugs fixed this cycle, surfaced by a workspace-wide `#[ignore]`-legitimacy audit
 followed to ground rather than just re-read:

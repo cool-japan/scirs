@@ -9,13 +9,15 @@
 
 `scirs2-stats` is the statistical backbone of SciRS2, providing a production-ready, pure-Rust implementation of probability distributions, hypothesis testing, Bayesian inference, survival analysis, MCMC sampling, Gaussian processes, copulas, and much more. The API mirrors SciPy's `stats` module where sensible, while going considerably further in v0.5.0 with nonparametric Bayes, causal inference, sequential Monte Carlo, and advanced time-series-oriented statistics.
 
-**Tests:** 2529/2529 passing (default features), 2561/2561 passing (`--all-features`) as of 2026-07-22 baseline; not independently re-run for the 0.6.5 docs update.
+**Tests:** 2759/2759 passing (default features), 2791/2791 passing (`--all-features`) — `cargo nextest`, 2026-12-08, 0 failed; 557 doc tests pass.
 
 **v0.6.5:** fixed several correctness bugs surfaced by a workspace-wide `#[ignore]`-legitimacy audit: the one-sided Kolmogorov-Smirnov test (`tests/normality.rs`) had an asymmetric/backwards p-value formula, printing logically-inverted "Rejected"/"Not rejected" conclusions; `polyfit`'s (`regression/polynomial.rs`) regression F-test hardcoded `f_p_value = F::zero()` instead of computing it from the F-statistic; `fisher_exact` (`contingency/mod.rs`) and the QMC low-discrepancy sequence generators (`qmc/advanced.rs`, `qmc/enhanced_sequences.rs` — Niederreiter/Sobol) produced garbage output on the affected code paths, now fixed; `ErrorMonitor::get_statistics()` (`error_diagnostics.rs`) self-deadlocked by re-locking its own non-reentrant `Mutex` from `detect_active_patterns()`. See [CHANGELOG.md](../CHANGELOG.md) `[0.6.5]` for full detail.
 
 **v0.6.3:** fixed `AdaptiveMemoryManager::infer_deallocation_strategy` (`src/adaptive_memory_advanced/`), which re-derived the strategy from config instead of the strategy `allocate` actually resolved for that pointer — wrong for `Adaptive`-configured pools, which could be freed through the wrong allocator/layout and corrupt the heap. `allocate` now records the resolved strategy per pointer for `deallocate` to look up.
 
 ---
+
+**0.6.6:** Gamma `ppf`/`cdf`/`sf`/`pdf` rewritten on the shared regularized-incomplete-gamma kernel; `TruncatedNormal` `pdf`/`cdf`/`ppf` hold tail masses relative to a reference density (no `Phi(b) - Phi(a)` cancellation); about 46 private Abramowitz-Stegun / Zelen-Severo erf/Phi approximations and about 30 private inverse-normal approximations replaced by the exact `scirs2_core::numeric::erf` kernels; `linear_regression` takes coefficients, rank and standard errors from one SVD of the column-equilibrated design; `shapiro` / `shapiro_wilk` are Royston's AS R94 (3 <= n <= 5000); a confidence level or alpha outside (0, 1) is rejected instead of clamped. See CHANGELOG.md `[0.6.6]`.
 
 ## Overview
 

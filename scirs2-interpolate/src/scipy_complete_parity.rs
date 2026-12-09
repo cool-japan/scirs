@@ -777,7 +777,7 @@ impl<T: InterpolationFloat> SciPyCubicSpline<T> {
     /// Returns the `nu`-th antiderivative (default 1) as a piecewise polynomial of
     /// degree `3 + nu`, zero at `x[0]` (like SciPy's `PPoly` result); `nu = 0` returns
     /// the spline itself as a piecewise cubic.  A cubic spline
-    /// cannot represent it, hence the [`PiecewisePolynomial`] return type.
+    /// cannot represent it, hence the [`PiecewisePolynomial`](crate::spline_calculus::PiecewisePolynomial) return type.
     pub fn antiderivative(
         &self,
         nu: Option<usize>,

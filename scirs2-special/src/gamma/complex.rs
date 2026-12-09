@@ -45,7 +45,7 @@ fn is_pole(z: Complex64) -> bool {
 /// Complex gamma function
 ///
 /// Implements the complex gamma function Γ(z) for z ∈ ℂ.  On the real axis
-/// the real kernel of [`crate::gamma`] is used; elsewhere Γ(z) =
+/// the real kernel of [`crate::gamma()`] is used; elsewhere Γ(z) =
 /// exp(loggamma(z)) with [`loggamma_complex`], so large arguments such as
 /// Γ(150.3 + i) ≈ 1.7e261 do not overflow in intermediate steps.
 ///

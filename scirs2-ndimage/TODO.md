@@ -1,6 +1,10 @@
 # scirs2-ndimage TODO
 
-## Status: v0.6.5 (2026-07-31)
+## Status: v0.6.6 (released 2026-12-09)
+
+**0.6.6:** compiles for 32-bit targets such as `wasm32-unknown-unknown` (the 16 GB memory default in `profiling.rs` overflowed a 32-bit `usize`). See CHANGELOG.md `[0.6.6]`.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 1195 passed / 0 skipped with default features; 1230 passed / 2 skipped with `--all-features`.
 
 **0.6.5:** fixed a real header-parsing bug in `mmap_io.rs`'s `load_regular_array` (the plain,
 non-memory-mapped array loader, sibling to `loadimage_mmap`): it hand-parsed the file at raw byte

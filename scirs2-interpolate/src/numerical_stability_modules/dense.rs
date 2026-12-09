@@ -283,7 +283,7 @@ where
     /// here; see [`factor_checked`](Self::factor_checked).
     ///
     /// The product is formed by
-    /// [`one_norm_condition_scaled`](super::norm_estimate::one_norm_condition_scaled) for the
+    /// [`one_norm_condition_scaled`] for the
     /// matrix scaled by a power of two, so the unit of the data has no influence: a matrix of
     /// entries around `1e-200` (or, in single precision, `1e-30`), of subnormal entries, or of
     /// entries next to the largest number of the type — where `‖A‖₁` itself overflows — has

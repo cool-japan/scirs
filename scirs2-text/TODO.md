@@ -1,8 +1,12 @@
 # scirs2-text TODO
 
-## Status: v0.6.5 (current, 2026-07-31) — reassessed Stable → Partial
+## Status: v0.6.6 (current, 2026-12-09) — reassessed Stable → Partial
 
-Untouched by this release's fix work (no text-specific changes shipped in 0.6.1, nor in 0.6.2, nor in 0.6.3,
+**0.6.6:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades and packaging changes); the content below remains accurate.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 1722 passed / 0 skipped with default features; 1722 passed / 0 skipped with `--all-features`.
+
+Untouched by the 0.6.5 release's fix work (no text-specific changes shipped in 0.6.1, nor in 0.6.2, nor in 0.6.3,
 nor in 0.6.4, nor in 0.6.5); this is a fresh implementation-status survey performed for 0.6.1 that remains
 accurate for 0.6.2, 0.6.3, 0.6.4, and 0.6.5 since the crate source is unchanged. 0 `todo!()`/`unimplemented!()` markers in `src/` — but a targeted sweep
 for the *silent*-stub pattern (code that compiles, looks real, and returns a plausible-looking value

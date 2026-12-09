@@ -1,6 +1,10 @@
 # scirs2-autograd TODO
 
-## Status: v0.6.5 (released 2026-07-31; last reviewed 2026-07-31)
+## Status: v0.6.6 (released 2026-12-09)
+
+**0.6.6:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades and packaging changes); the content below remains accurate.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 1393 passed / 0 skipped with default features; 1478 passed / 0 skipped with `--all-features`.
 
 **The headline fix of the 0.6.5 release cycle**, surfaced by a workspace-wide `#[ignore]`-legitimacy
 audit followed to ground. The live backward-pass dispatcher (`gradient.rs`'s `compute_override_grads`

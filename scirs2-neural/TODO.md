@@ -1,6 +1,10 @@
 # scirs2-neural TODO
 
-## Status: v0.6.5 (2026-07-31)
+## Status: v0.6.6 (released 2026-12-09)
+
+**0.6.6:** `GELU::new()`, documented as the exact GELU, used a tanh form with a wrong sqrt(pi/2) factor (GELU(1) = 0.932, true 0.8413) and is now exact; the 4.1 MB `src/layers/test_neural_network_demo` executable is excluded from the crates.io package. See CHANGELOG.md `[0.6.6]`.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 1917 passed / 0 skipped with default features; 1966 passed / 0 skipped with `--all-features`.
 
 First neural-specific change since the 0.6.1 verification below (0.6.2/0.6.3/0.6.4 were all
 untouched — no neural-specific changes shipped in any of them, so the crate source was unchanged

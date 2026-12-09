@@ -5,9 +5,11 @@
 [![Documentation](https://img.shields.io/docsrs/scirs2-ndimage)](https://docs.rs/scirs2-ndimage)
 [![Version](https://img.shields.io/badge/version-0.6.6-green)]()
 [![Status](https://img.shields.io/badge/status-partial-yellow)]()
-[![Tests](https://img.shields.io/badge/tests-1199%20passing-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1230%20passing-brightgreen)]()
 
 **scirs2-ndimage** is the N-dimensional image processing crate for the [SciRS2](https://github.com/cool-japan/scirs) scientific computing library. It provides a comprehensive toolkit for filtering, morphology, interpolation, measurements, segmentation, and feature detection on arrays of arbitrary dimensionality, modeled after SciPy's `ndimage` module.
+
+**0.6.6:** compiles for 32-bit targets such as `wasm32-unknown-unknown` (the 16 GB memory default in `profiling.rs` overflowed a 32-bit `usize`). See CHANGELOG.md `[0.6.6]`.
 
 ## What scirs2-ndimage Provides
 
@@ -380,12 +382,12 @@ fn atlas_example() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Test Coverage
 
-Freshly measured via `cargo nextest run -p scirs2-ndimage` (2026-07-15):
+Freshly measured via `cargo nextest run -p scirs2-ndimage` (2026-12-08):
 
 | Mode | Result |
 |------|--------|
-| Default features | 1170 tests run: 1170 passed, 1 skipped, 0 failed |
-| `--all-features` | 1199 tests run: 1199 passed, 3 skipped, 0 failed |
+| Default features | 1195 tests run: 1195 passed, 0 skipped, 0 failed |
+| `--all-features` | 1230 tests run: 1230 passed, 2 skipped, 0 failed |
 
 ## Compatibility with SciPy ndimage
 

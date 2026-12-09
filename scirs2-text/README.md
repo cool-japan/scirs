@@ -389,7 +389,7 @@ println!("Avg sentence length: {:.2}",          metrics.text_statistics.avg_sent
 
 ## Testing
 
-1,718 tests passing (default features) / 1,718 tests passing (all-features, `cargo nextest run -p scirs2-text --all-features`), plus doctests. 0 `todo!()`/`unimplemented!()` markers in `src/` — see Known Issues in `TODO.md` for the one silent-stub finding (`FormatConverter`) that keeps this crate at "Partial" status despite the clean test run.
+1,722 tests passing (default features) / 1,722 tests passing (all-features, `cargo nextest run -p scirs2-text --all-features`), plus 104 doc tests (2026-12-08). 0 `todo!()`/`unimplemented!()` markers in `src/` — see Known Issues in `TODO.md` for the one silent-stub finding (`FormatConverter`) that keeps this crate at "Partial" status despite the clean test run.
 
 ## Dependencies
 

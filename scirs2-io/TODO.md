@@ -1,6 +1,10 @@
 # scirs2-io TODO
 
-## Status: v0.6.5 (2026-07-31)
+## Status: v0.6.6 (released 2026-12-09)
+
+**0.6.6:** compiles for 32-bit targets such as `wasm32-unknown-unknown` (the 4 GiB LZ4 output cap in `adaptive_compression` overflowed a 32-bit `usize`); `compressed_data.h5` (example output) is excluded from the crates.io package. See CHANGELOG.md `[0.6.6]`.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 1363 passed / 0 skipped with default features; 1466 passed / 0 skipped with `--all-features`.
 
 **NetCDF3 Classic backend is now real.** `netcdf/classic_backend.rs` (490 lines, new) adapts
 `NetCDFFile` onto the pure-Rust `netcdf3` crate (`netcdf3 = { workspace = true }` in `Cargo.toml`

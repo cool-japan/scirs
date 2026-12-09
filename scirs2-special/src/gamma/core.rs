@@ -1,7 +1,7 @@
 //! Core gamma function implementations
 //!
 //! All functions here evaluate through the double-precision kernels of
-//! [`super::real_kernels`] (one algorithm per function, see that module for
+//! `super::real_kernels` (one algorithm per function, see that module for
 //! the measured accuracy) and round the result to the caller's float type.
 
 use crate::error::{SpecialError, SpecialResult};
@@ -204,7 +204,7 @@ pub fn loggamma<F: Float + FromPrimitive + Debug + std::ops::AddAssign>(x: F) ->
 /// # Returns
 ///
 /// * ln |B(a, b)| (the SciPy `betaln` convention, also for negative
-///   non-integer arguments, see [`crate::beta`]); `−∞` if an argument is
+///   non-integer arguments, see [`crate::beta()`]); `−∞` if an argument is
 ///   `+∞` and the other positive, or where B = 0 (a + b a pole of Γ); `+∞`
 ///   at the poles of Γ(a), Γ(b) (e.g. `betaln(0, y)`, as SciPy) except
 ///   where SciPy's integer limit applies; NaN if an argument is NaN

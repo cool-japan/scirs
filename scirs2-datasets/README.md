@@ -261,7 +261,7 @@ Not listed here: several additional source files (`graph_datasets.rs`, `graph_be
 - **Integrity verified**: SHA256 checksums on all cached downloads
 - **Cross-platform caching**: platform-specific cache directories (XDG on Linux, Application Support on macOS, AppData on Windows)
 - **GPU dispatch**: real `wgpu`/`GpuNdarray` acceleration for large-workload generators and for `AdvancedGpuOptimizer` benchmarking (see GPU Acceleration above); honest CPU fallback, never a fabricated speedup
-- **Test coverage**: 583/583 tests passing (default features), 621/621 passing (`--all-features`) — 0 failed, 0 skipped either way; freshly measured 2026-07-15 via `cargo nextest run -p scirs2-datasets [--all-features]`, no `--lib` fallback needed
+- **Test coverage**: 588/588 tests passing (default features), 627/627 passing (`--all-features`) — 0 failed, 0 skipped either way; measured 2026-12-08 via `cargo nextest run -p scirs2-datasets --lib [--all-features]`; 66 doc tests pass
 
 ## Integration
 

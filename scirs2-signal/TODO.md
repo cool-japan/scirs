@@ -1,6 +1,10 @@
 # scirs2-signal TODO
 
-## Status: v0.6.5 (released, 2026-07-31)
+## Status: v0.6.6 (released 2026-12-09)
+
+**0.6.6:** the system-identification residual tests (whiteness, independence, normality, cross-correlation), the multitaper F-test tail and the `sysid_enhanced::statistics` chi-square p-values (`ljung_box_test`, `jarque_bera_test`) are exact, and the confidence-interval critical values of recursive identification and ARMA estimation use `norm_isf(alpha/2)` from `scirs2_core::numeric`. See CHANGELOG.md `[0.6.6]`.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 1901 passed / 0 skipped with default features; 1901 passed / 0 skipped with `--all-features`.
 
 **0.6.5:** the biggest single-crate change in this release. Wired 83 previously-orphaned-but-real
 files back into the crate (`wire_files.txt` at the crate root lists them, and `src/lib.rs` gained

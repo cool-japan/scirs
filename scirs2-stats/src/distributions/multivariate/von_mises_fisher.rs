@@ -270,7 +270,7 @@ impl VonMisesFisher {
         self.log_pdf(x).exp()
     }
 
-    /// Mean direction E[X] = A_p(κ) · μ.
+    /// Mean direction E\[X\] = A_p(κ) · μ.
     ///
     /// The expected value is not on the unit sphere (unless κ → ∞), but
     /// lies along μ with magnitude A_p(κ) ∈ [0, 1].

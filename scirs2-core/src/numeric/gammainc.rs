@@ -1004,7 +1004,7 @@ fn ln_gamma_prefix_dd(a: f64, z: f64) -> (f64, f64) {
     two_sum(sum4, lo)
 }
 
-/// `ln(z^a e^{-z} / Γ(a))` (see [`ln_gamma_prefix_dd`]).
+/// `ln(z^a e^{-z} / Γ(a))` (see `ln_gamma_prefix_dd`).
 pub fn ln_gamma_prefix(a: f64, z: f64) -> f64 {
     let (hi, lo) = ln_gamma_prefix_dd(a, z);
     hi + lo
@@ -1015,7 +1015,7 @@ pub fn ln_gamma_prefix(a: f64, z: f64) -> f64 {
 /// Rebuilding a tiny value from its logarithm costs `|ln value| * eps`
 /// relative accuracy (~1.5e-13 at 1e-300), so for small shapes the factors
 /// are multiplied directly whenever none of them under- or overflows; the
-/// double-double log of [`ln_gamma_prefix_dd`] is the fallback and the
+/// double-double log of `ln_gamma_prefix_dd` is the fallback and the
 /// large-shape route.
 pub fn gamma_prefix(a: f64, z: f64) -> f64 {
     if a < STIRLING_SHAPE_MIN {

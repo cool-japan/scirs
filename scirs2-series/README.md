@@ -12,6 +12,8 @@
 
 ---
 
+**0.6.6:** every private erf / Phi and inverse-normal approximation replaced by the exact `scirs2_core::numeric` kernels; every chi-square p-value / critical value is exact (`chi2_sf` / `chi2_isf`); Engle's ARCH-LM test existed three times and two copies computed the wrong statistic (`diagnostics::arch_test` returned R^2 instead of (n - lags)*R^2); all now share one implementation; a confidence level or alpha outside (0, 1) is rejected instead of producing a nonsensical interval. See CHANGELOG.md `[0.6.6]`.
+
 ## Overview
 
 Time series problems span a wide spectrum: univariate forecasting with uncertainty quantification, multivariate causal modelling, streaming anomaly detection, hierarchical forecasting across organizational hierarchies, regime detection, and functional data analysis. `scirs2-series` covers all of these in a unified, type-safe API.
@@ -347,19 +349,14 @@ does not depend on `rayon`.
 "Known Issues" for several public API methods that silently return placeholder/fabricated
 results instead of panicking or erroring, which a `todo!()` grep cannot catch.
 
-Freshly measured 2026-07-15 (predates the 0.6.5 `out_of_core` fixes — see below):
+Freshly measured 2026-12-08:
 
 ```bash
-cargo nextest run -p scirs2-series               # default features: 1752 tests run, 1752 passed, 1 skipped
-cargo nextest run -p scirs2-series --all-features # all-features:     1805 tests run, 1805 passed, 1 skipped
+cargo nextest run -p scirs2-series               # default features: 1835 tests run, 1835 passed, 0 skipped
+cargo nextest run -p scirs2-series --all-features # all-features:     1888 tests run, 1888 passed, 0 skipped
 ```
 
-Both runs: 0 failed. **0.6.5 update:** the 1 skipped test above was
-`out_of_core::tests::test_csv_processing`, `#[ignore]`d for "Test has infinite loop bug - progress
-counter exceeds 397702600%"; the underlying bug is now fixed (see [TODO.md](./TODO.md) "Status:
-v0.6.5") and the `#[ignore]` has been removed, so the crate currently has zero `#[ignore]`d tests
-(verified via `grep -rn "#\[ignore" src/ tests/`) — the two dated totals above no longer reflect
-that test's outcome and are not being re-quoted as exact current figures.
+Both runs: 0 failed (228 doc tests also pass). **0.6.5 update:** the formerly skipped test `out_of_core::tests::test_csv_processing` (`#[ignore]`d for an infinite-loop bug) was fixed (see [TODO.md](./TODO.md) "Status: v0.6.5") and its `#[ignore]` removed, so the crate has zero `#[ignore]`d tests.
 
 ---
 

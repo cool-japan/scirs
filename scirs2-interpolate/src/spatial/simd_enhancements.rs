@@ -14,7 +14,7 @@
 //! of twice that bound and decide every candidate that survives the filter with the sequential
 //! formula, so the answer never depends on the lane order.  A non-finite (NaN or infinite)
 //! coordinate in the data or in the query, a dimension mismatch and a NaN radius are reported as
-//! an [`InterpolateError`](crate::error::InterpolateError); the functions never panic on data.
+//! an [`InterpolateError`]; the functions never panic on data.
 //! The radius is a *squared* radius and the boundary is included
 //! (`distance_sq <= radius_squared`).
 

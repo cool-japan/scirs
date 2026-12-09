@@ -1,6 +1,10 @@
 # scirs2-graph TODO
 
-## Status: v0.6.5 Released (July 31, 2026)
+## Status: v0.6.6 (released 2026-12-09)
+
+**0.6.6:** compiles for 32-bit targets such as `wasm32-unknown-unknown` (the label-propagation LCG in `social.rs` now runs in `u64`: bit-identical on 64-bit targets and the same permutation on every target); `RealTimeMemoryProfiler::is_available()` reports whether real process-memory data can be sampled, adapted to sysinfo 0.40 and wgpu 31. See CHANGELOG.md `[0.6.6]`.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 1444 passed / 6 skipped with default features; 1506 passed / 6 skipped with `--all-features`.
 
 Several correctness bugs fixed this cycle, surfaced by a workspace-wide `#[ignore]`-legitimacy audit
 followed to ground rather than just re-read:

@@ -11,6 +11,8 @@ If you prefer minimal compile times and finer dependency control, use the indivi
 
 **v0.6.4:** resumes publishing after being skipped at 0.6.3 — this crate's optional `scirs2-wasm` dependency needed a resolvable `0.6.3` release that didn't exist (an `oxifft` wasm32 `compile_error!` blocked it), which blocked this meta-crate's own publish in turn. Both catch up together at 0.6.4.
 
+**0.6.6:** `special_fns::erf` and `erfc` of the umbrella crate use the exact `scirs2-core` kernels (they were the three-term Abramowitz-Stegun 7.1.26 approximation). See CHANGELOG.md `[0.6.6]`.
+
 ## Installation
 
 Add the meta-crate to your `Cargo.toml`:

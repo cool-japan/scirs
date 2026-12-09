@@ -5,7 +5,7 @@ All notable changes to the SciRS2 project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.6.6] - 2026-12-08
+## [0.6.6] - 2026-12-09
 
 ### Fixed
 - **scirs2-special**: the real-argument Bessel functions of the first and second kind (`j0`, `j1`, `jn`, `jv`, `y0`, `y1`, `yn` and their `*e` variants) returned wrong values over most of their domain. `y0` was only correct at its four hard-coded lookup points 1, 2, 5 and 10 (`y0(0.1)` = −1.044 instead of −1.534, `y0(8)` = −0.0076 instead of 0.2235); `y1` was derived from `j0`/`j1`/`y0` through the Wronskian and was therefore singular at every zero of `J₀`; `j0`/`j1` lost digits from `x ≈ 15` (Taylor-series cancellation) and were off by `1e-4`–`1e-3` beyond 25 (asymptotic coefficients missing their factorials, leading term only beyond 100); `jn` was wrong by order one for `x > 25` and unstable for `n > x` (`jn(20, 0.5)` = −1.2e11 instead of 3.7e-31); `jv` was wrong by order one for `x > 30`. Integer orders now use the Pure-Rust `libm` kernels (musl-derived). Non-integer orders use the power series, Hankel's asymptotic expansion and Miller's backward recurrence with Neumann normalisation, each only on the region where it is numerically stable, and negative non-integer orders continue the same recurrence (new `bessel/kernel.rs`). Measured against mpmath at 40 digits: ≤ 4e-16 for orders 0 and 1, ≤ 1e-15 for `jn`/`yn`, ≤ 2e-14 for `jv`. Domain behaviour is unchanged (`y0`/`y1`/`yn` return NaN for `x ≤ 0`). Added `tests/bessel_reference_accuracy.rs`, an mpmath-referenced regression suite covering the previously broken regions
@@ -145,7 +145,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Packaging**: `exclude` entries keep files that do not belong in the crates.io packages out of them: `scirs2-neural` (`src/layers/test_neural_network_demo`, a 4.1 MB Linux executable), `scirs2-io` (`compressed_data.h5`, example output), `scirs2-vision` (`orb_matches.png`, example output) and `scirs2-linalg` (`src/quantization/mod_original.rs`, not compiled).
 - **scirs2-wasm**: the `license` of `js/react-hooks/package.json` is `Apache-2.0` (it was `MIT`).
 - **scirs2-symbolic**: the `version` of the `wasm/` crate manifest is `0.6.6` (it was `0.6.5`).
-- **workspace**: the crate-level documentation in the `lib.rs` of the crates that carried it no longer calls 0.6.6 "Unreleased": the version line reads `0.6.6` and the release date reads `2026-12-08`.
+- **workspace**: the crate-level documentation in the `lib.rs` of the crates that carried it no longer calls 0.6.6 "Unreleased": the version line reads `0.6.6` and the release date reads `2026-12-09`.
 
 ## [0.6.5] - 2026-07-31
 

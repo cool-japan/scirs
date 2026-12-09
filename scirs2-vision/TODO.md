@@ -1,8 +1,12 @@
 # scirs2-vision TODO
 
-## Status: v0.6.5 (current, 2026-07-31) — reassessed Stable → Partial
+## Status: v0.6.6 (released 2026-12-09)
 
-Untouched by this release's fix work (no vision-specific changes shipped in 0.6.1, nor in 0.6.2, nor in 0.6.3,
+**0.6.6:** `ransac_registration` is a real global rigid registration, and the rotations returned by `icp`, `optimal_rigid_transform`, `decompose_essential_matrix`, `EssentialMatrix::decompose` and the pose routines are corrected; `orb_matches.png` (example output) is excluded from the crates.io package. See CHANGELOG.md `[0.6.6]`.
+
+Test suite (`cargo nextest`, 2026-12-08, 0 failed): 1397 passed / 1 skipped with default features; 1401 passed / 1 skipped with `--all-features`.
+
+Untouched by the 0.6.5 release's fix work (no vision-specific changes shipped in 0.6.1, nor in 0.6.2, nor in 0.6.3,
 nor in 0.6.4); this is a fresh implementation-status survey performed for 0.6.2 that remains accurate for
 0.6.3, 0.6.4, and 0.6.5 since the crate source is unchanged. 0 `todo!()`/`unimplemented!()` markers in `src/` — but a targeted sweep
 for the *silent*-stub pattern (code that compiles, looks real, and returns a plausible-looking value

@@ -7,11 +7,13 @@
 
 Comprehensive clustering algorithms for unsupervised learning in Rust, part of the [SciRS2](https://github.com/cool-japan/scirs) scientific computing ecosystem.
 
+**0.6.6:** Bayesian tuning acquisition functions use the tail-accurate `scirs2_core::numeric::erf` Phi / phi, and the Thompson-sampling inverse normal cdf is the exact `norm_ppf`; adapted to sysinfo 0.40 (`ResourceSampler` returns the penalty-neutral `(0.0, 0.0)` when the system cannot be read). See CHANGELOG.md `[0.6.6]`.
+
 ## Overview
 
 `scirs2-cluster` provides production-ready implementations of classical and modern clustering algorithms with SciPy/scikit-learn compatible APIs. Since v0.5.0, it has significantly expanded beyond the core algorithms with Gaussian Mixture Models, Self-Organizing Maps, topological clustering, streaming/online methods, fuzzy clustering, deep clustering, Bayesian nonparametric methods, and advanced validation tools. Current release: v0.6.5.
 
-Validated by `cargo nextest`: 962/962 tests passing with default features, 1061/1061 passing with all features enabled (0 failures either way).
+Validated by `cargo nextest` (2026-12-08): 978/978 tests passing with default features, 1078/1078 passing with all features enabled (0 failures either way); 103 doc tests pass.
 
 ## Features
 

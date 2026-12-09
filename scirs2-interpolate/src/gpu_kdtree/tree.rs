@@ -39,7 +39,7 @@ pub struct KdQueryResult {
 /// # Notes
 ///
 /// The type keeps its historical name; it is a thin adapter of
-/// [`KdTree`](crate::spatial::kdtree::KdTree) (squared Euclidean metric), which is the only k-d
+/// [`KdTree`] (squared Euclidean metric), which is the only k-d
 /// tree implementation of the crate.  The wgpu back end that
 /// [`knn_auto_dispatch`](super::knn_auto_dispatch) can try is a stub that always fails, so every
 /// query runs on the CPU.

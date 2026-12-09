@@ -9,6 +9,8 @@
 
 `scirs2-io` provides comprehensive, high-performance file I/O for scientific and numerical workloads. It covers everything from classic scientific formats (MATLAB, NetCDF, HDF5, WAV, NumPy, Fortran unformatted, IDL) through domain-specific formats (FITS/VOTable, FASTA/FASTQ/SAM/BAM/VCF, GeoTIFF/Shapefile/GeoJSON/KML), modern columnar and lakehouse formats (Parquet, Arrow IPC, Zarr, Delta Lake, Iceberg), to cloud storage, ETL pipelines, data catalogs, and lineage tracking — all as pure Rust with no required C/Fortran dependencies.
 
+**0.6.6:** compiles for 32-bit targets such as `wasm32-unknown-unknown` (the 4 GiB LZ4 output cap in `adaptive_compression` overflowed a 32-bit `usize`); `compressed_data.h5` (example output) is excluded from the crates.io package. See CHANGELOG.md `[0.6.6]`.
+
 ## Features (v0.6.6)
 
 ### Classic Scientific Formats
@@ -316,16 +318,14 @@ println!(
 
 ## Testing
 
-`grep -rn "todo!()\|unimplemented!()" src/` returns 0 matches. Freshly measured 2026-07-15:
+`grep -rn "todo!()\|unimplemented!()" src/` returns 0 matches. Freshly measured 2026-12-08:
 
 ```bash
-cargo nextest run -p scirs2-io               # default features: 1294 tests run, 1294 passed, 0 skipped
-cargo nextest run -p scirs2-io --all-features # all-features:     1405 tests run, 1405 passed, 0 skipped
+cargo nextest run -p scirs2-io               # default features: 1363 tests run, 1363 passed, 0 skipped
+cargo nextest run -p scirs2-io --all-features # all-features:     1466 tests run, 1466 passed, 0 skipped
 ```
 
-Both runs: 0 failed. (NetCDF3 Classic's real `netcdf3`-crate backend, `netcdf/classic_backend.rs`,
-landed in 0.6.5 with its own test coverage; the counts above predate that change and are not
-being re-quoted as exact current totals — see [TODO.md](./TODO.md) "Status: v0.6.5".) See
+Both runs: 0 failed (139 doc tests also pass). NetCDF3 Classic's real `netcdf3`-crate backend, `netcdf/classic_backend.rs`, landed in 0.6.5 and is included in these totals. See
 [TODO.md](./TODO.md) for the feature-by-feature maturity caveats (several feature-gated areas —
 `postgres`/`mysql`/`mongodb`/`redis`, live cloud HTTP, Azure SAS signing — are explicit,
 off-by-default stubs, not silent gaps in the tested surface above).

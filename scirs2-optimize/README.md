@@ -8,9 +8,11 @@
 
 `scirs2-optimize` is a production-ready, pure-Rust optimization library providing classical numerical methods through state-of-the-art algorithms: mixed-integer programming, semidefinite and conic programming, NSGA-III multi-objective optimization, stochastic gradient methods with variance reduction, Bayesian optimization (constrained, multi-fidelity, transfer, warm-start), game-theoretic formulations, bilevel optimization, and combinatorial solvers.
 
-**Status: Stable.** 2003/2003 tests passing with default features; 2037/2037 passing with `--all-features` (both measured 2026-07-22). Zero `todo!()`/`unimplemented!()` stubs in the source tree.
+**Status: Stable.** 2034/2034 tests passing with default features; 2070/2070 passing with `--all-features` (both measured 2026-12-08). Zero `todo!()`/`unimplemented!()` stubs in the source tree.
 
 ---
+
+**0.6.6:** the Bayesian-optimisation acquisition functions (EI, PI, constrained, multi-fidelity, transfer, SMAC, global, NAS predictor, ...) use the tail-accurate `scirs2_core::numeric::erf` Phi / phi instead of private approximations. See CHANGELOG.md `[0.6.6]`.
 
 ## Overview
 

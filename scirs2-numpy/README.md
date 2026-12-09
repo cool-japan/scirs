@@ -6,6 +6,8 @@ A SciRS2-maintained fork of [rust-numpy](https://github.com/PyO3/rust-numpy) pro
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](../LICENSE)
 [![Version](https://img.shields.io/badge/version-0.6.6-green)]()
 
+**0.6.6:** adapted to pyo3 0.30 (`PyTypeInfo::NAME` / `MODULE` were removed; the `PyTypeInfo` impls of `PyArray`, `PyArrayDescr` and the other types were updated). See CHANGELOG.md `[0.6.6]`.
+
 ## What Is This Crate?
 
 `scirs2-numpy` is the bridge between Rust's [ndarray](https://github.com/rust-ndarray/ndarray) crate and Python's [NumPy](https://numpy.org/) library. It enables:

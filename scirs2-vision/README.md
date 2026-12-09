@@ -8,6 +8,8 @@
 
 **scirs2-vision** is the computer vision crate for the [SciRS2](https://github.com/cool-japan/scirs) scientific computing library. It provides comprehensive tools for feature detection, image segmentation, geometric transformations, stereo vision, 3D reconstruction, object detection, video processing, and camera calibration with APIs familiar to users of OpenCV and scikit-image. Recent waves added Neural Radiance Fields (NeRF) with Instant-NGP hash-grid acceleration, monocular and sparse-LiDAR depth completion, and temporal action segmentation primitives.
 
+**0.6.6:** `ransac_registration` is a real global rigid registration, and the rotations returned by `icp`, `optimal_rigid_transform`, `decompose_essential_matrix`, `EssentialMatrix::decompose` and the pose routines are corrected; `orb_matches.png` (example output) is excluded from the crates.io package. See CHANGELOG.md `[0.6.6]`.
+
 ## What scirs2-vision Provides
 
 Use scirs2-vision when you need to:
@@ -307,7 +309,7 @@ Rayon-based parallel processing is always compiled in via `scirs2-core` and is n
 
 ## Testing
 
-1,341 tests passing (default features) / 1,345 tests passing (all-features, `cargo nextest run -p scirs2-vision --all-features`), plus doctests. 0 `todo!()`/`unimplemented!()` markers in `src/` — see Known Issues in `TODO.md` for the silent-stub findings that keep this crate at "Partial" status despite the clean test run.
+1,397 tests passing (default features) / 1,401 tests passing (all-features, `cargo nextest run -p scirs2-vision --all-features`), plus 131 doc tests (2026-12-08). 0 `todo!()`/`unimplemented!()` markers in `src/` — see Known Issues in `TODO.md` for the silent-stub findings that keep this crate at "Partial" status despite the clean test run.
 
 ## Documentation
 
