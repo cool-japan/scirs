@@ -30,7 +30,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! scirs2-graph = "0.6.6"
+//! scirs2-graph = "0.6.7"
 //! ```
 //!
 //! ```rust,no_run
@@ -43,7 +43,7 @@
 //! g.add_edge(0, 1, 1.0);
 //! ```
 //!
-//! ## 🔒 Version: 0.6.6
+//! ## 🔒 Version: 0.6.7
 //!
 //! ## API Stability and Versioning
 //!

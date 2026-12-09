@@ -19,17 +19,17 @@
 
 ```toml
 [dependencies]
-scirs2-linalg = "0.6.6"
+scirs2-linalg = "0.6.7"
 ```
 
 With optional acceleration:
 
 ```toml
 [dependencies]
-scirs2-linalg = { version = "0.6.6", features = ["simd", "parallel"] }
+scirs2-linalg = { version = "0.6.7", features = ["simd", "parallel"] }
 ```
 
-## Features (v0.6.6)
+## Features (v0.6.7)
 
 ### Core Decompositions
 - LU (with partial/rook/complete pivoting), QR, SVD, Cholesky, LDL^T

@@ -131,14 +131,14 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-scirs2-neural = "0.6.6"
+scirs2-neural = "0.6.7"
 ```
 
 With optional features:
 
 ```toml
 [dependencies]
-scirs2-neural = { version = "0.6.6", features = ["gpu"] }
+scirs2-neural = { version = "0.6.7", features = ["gpu"] }
 ```
 
 ### Building a Sequential MLP

@@ -5,13 +5,13 @@
 [![Documentation](https://img.shields.io/docsrs/scirs2-io)](https://docs.rs/scirs2-io)
 [![Status](https://img.shields.io/badge/status-partial-yellow)]()
 
-**Scientific data input/output for the SciRS2 scientific computing library (v0.6.6).**
+**Scientific data input/output for the SciRS2 scientific computing library (v0.6.7).**
 
 `scirs2-io` provides comprehensive, high-performance file I/O for scientific and numerical workloads. It covers everything from classic scientific formats (MATLAB, NetCDF, HDF5, WAV, NumPy, Fortran unformatted, IDL) through domain-specific formats (FITS/VOTable, FASTA/FASTQ/SAM/BAM/VCF, GeoTIFF/Shapefile/GeoJSON/KML), modern columnar and lakehouse formats (Parquet, Arrow IPC, Zarr, Delta Lake, Iceberg), to cloud storage, ETL pipelines, data catalogs, and lineage tracking — all as pure Rust with no required C/Fortran dependencies.
 
 **0.6.6:** compiles for 32-bit targets such as `wasm32-unknown-unknown` (the 4 GiB LZ4 output cap in `adaptive_compression` overflowed a 32-bit `usize`); `compressed_data.h5` (example output) is excluded from the crates.io package. See CHANGELOG.md `[0.6.6]`.
 
-## Features (v0.6.6)
+## Features (v0.6.7)
 
 ### Classic Scientific Formats
 - **MATLAB (.mat)**: `.mat` v4/v5 read/write with structures and cell arrays, plus v7.3 (HDF5-based) read/write — `EnhancedMatFile`, `V73MatFile`, `PartialIoSupport` — now available in default builds via the pure-Rust `oxih5` backend; no `hdf5` Cargo feature or system `libhdf5` required
@@ -127,14 +127,14 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-scirs2-io = "0.6.6"
+scirs2-io = "0.6.7"
 ```
 
 To enable optional feature groups:
 
 ```toml
 [dependencies]
-scirs2-io = { version = "0.6.6", features = ["async", "parquet"] }
+scirs2-io = { version = "0.6.7", features = ["async", "parquet"] }
 ```
 
 ### Reading a CSV file

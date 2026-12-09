@@ -5,13 +5,13 @@
 [![Documentation](https://img.shields.io/docsrs/scirs2-integrate)](https://docs.rs/scirs2-integrate)
 [![Status](https://img.shields.io/badge/status-partial-yellow)]()
 
-**Numerical integration, ODE/PDE/SDE solvers, and physics simulation for the SciRS2 scientific computing library (v0.6.6).**
+**Numerical integration, ODE/PDE/SDE solvers, and physics simulation for the SciRS2 scientific computing library (v0.6.7).**
 
 `scirs2-integrate` provides a comprehensive suite of numerical integration methods modeled after SciPy's `integrate` module, extended with advanced capabilities including Stochastic Differential Equation (SDE) solvers, Lattice Boltzmann Method (LBM) fluid simulation, Discontinuous Galerkin (DG) finite elements, phase field models, Boundary Element Methods, Isogeometric Analysis, Port-Hamiltonian discretization, and Monte Carlo / Quasi-Monte Carlo integration — all as pure Rust.
 
 **0.6.6:** `CompositionMethod::eighth_order` is now McLachlan's 15-stage symmetric composition (it pushed the centre coefficient twice and advanced the solution by about 0.2 dt per step); the Boys function F0, Black-Scholes / Monte-Carlo / Greeks helpers use the accurate core `erf` / `norm_cdf`, and parametric VaR and the Sobol Monte-Carlo engine use the exact `norm_ppf`. See CHANGELOG.md `[0.6.6]`.
 
-## Features (v0.6.6)
+## Features (v0.6.7)
 
 ### Quadrature (Definite Integrals)
 - **Adaptive quadrature**: Automatic error control; `quad`, `dblquad`, `tplquad`, `nquad`
@@ -113,14 +113,14 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-scirs2-integrate = "0.6.6"
+scirs2-integrate = "0.6.7"
 ```
 
 With optional performance features:
 
 ```toml
 [dependencies]
-scirs2-integrate = { version = "0.6.6", features = ["parallel", "simd"] }
+scirs2-integrate = { version = "0.6.7", features = ["parallel", "simd"] }
 ```
 
 ### Adaptive 1D quadrature

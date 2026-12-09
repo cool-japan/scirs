@@ -50,7 +50,7 @@
 //! Add to your `Cargo.toml`:
 //! ```toml
 //! [dependencies]
-//! scirs2-integrate = "0.6.6"
+//! scirs2-integrate = "0.6.7"
 //! ```
 
 //!
@@ -232,8 +232,8 @@
 //!
 //! ## 🔒 Version Information
 //!
-//! - **Version**: 0.6.6
-//! - **Release Date**: 2026-12-09
+//! - **Version**: 0.6.7
+//! - **Release Date**: Unreleased
 //! - **MSRV** (Minimum Supported Rust Version): 1.70.0
 //! - **Documentation**: [docs.rs/scirs2-integrate](https://docs.rs/scirs2-integrate)
 //! - **Repository**: [github.com/cool-japan/scirs](https://github.com/cool-japan/scirs)

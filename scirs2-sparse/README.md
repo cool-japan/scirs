@@ -17,17 +17,17 @@ Tested: 1109/1109 tests passing with default features, 1109/1109 with `--all-fea
 
 ```toml
 [dependencies]
-scirs2-sparse = "0.6.6"
+scirs2-sparse = "0.6.7"
 ```
 
 With optional acceleration:
 
 ```toml
 [dependencies]
-scirs2-sparse = { version = "0.6.6", features = ["parallel", "simd"] }
+scirs2-sparse = { version = "0.6.7", features = ["parallel", "simd"] }
 ```
 
-## Features (v0.6.6)
+## Features (v0.6.7)
 
 ### Sparse Matrix Formats
 
