@@ -47,15 +47,19 @@ where
 {
     // Choose pivot using median-of-three
     let mid = left + (right - left) / 2;
-    let pivot = median_of_three(arr[left], arr[mid], arr[right]);
+    // Both quickselect and introsort exclude the returned index from
+    // further work. Reserve the pivot so that index holds its final value.
+    let pivot_idx = median_of_three_index(arr, left, mid, right);
+    arr.swap(pivot_idx, right);
+    let pivot = arr[right];
 
     let mut i = left;
-    let mut j = right;
+    let mut j = right - 1;
 
     // If the partition is large enough, we can use SIMD for comparison
     let use_simd = optimizer.should_use_simd(right - left + 1);
 
-    loop {
+    while i < j {
         if use_simd && j - i > 8 {
             // SIMD path: process multiple elements at once
             // Find elements smaller than pivot from left
@@ -116,23 +120,26 @@ where
         j -= 1;
     }
 
+    // When the scans meet, the middle element may still be unclassified.
+    if i == j && arr[i] < pivot {
+        i += 1;
+    }
+    arr.swap(i, right);
     i
 }
 
-/// Helper function to find median of three values
-#[allow(dead_code)]
-fn median_of_three<F: Float>(a: F, b: F, c: F) -> F {
-    if a <= b {
-        if b <= c {
+fn median_of_three_index<F: Float>(arr: &[F], a: usize, b: usize, c: usize) -> usize {
+    if arr[a] <= arr[b] {
+        if arr[b] <= arr[c] {
             b
-        } else if a <= c {
+        } else if arr[a] <= arr[c] {
             c
         } else {
             a
         }
-    } else if a <= c {
+    } else if arr[a] <= arr[c] {
         a
-    } else if b <= c {
+    } else if arr[b] <= arr[c] {
         c
     } else {
         b
@@ -500,6 +507,32 @@ mod tests {
         let mut data = vec![5.0, 3.0, 7.0, 1.0, 9.0, 2.0, 8.0, 4.0, 6.0];
         let result = quickselect_simd(&mut data, 4); // Median position
         assert_relative_eq!(result, 5.0, epsilon = 1e-10);
+    }
+
+    #[test]
+    fn test_quickselect_places_pivot_at_returned_rank() {
+        // The scans can meet at 0 even though the median of these deviations is 1.
+        let mut deviations = [2.0_f64, 1.0, 0.0, 1.0, 97.0];
+        assert_eq!(quickselect_simd(&mut deviations, 2), 1.0);
+
+        let mut data = array![1.0_f64, 2.0, 3.0, 4.0, 100.0];
+        let mad = crate::mad_simd(&mut data, 1.0, "propagate").expect("valid data");
+        assert_eq!(mad, 1.0);
+    }
+
+    #[test]
+    fn test_selection_and_sort_with_repeated_values() {
+        for n in [2, 3, 4, 5, 17, 33, 65] {
+            let data: Vec<_> = (0..n).map(|i| ((i * 7 + 3) % 11) as f64).collect();
+            let mut sorted = data.clone();
+            sorted.sort_by(f64::total_cmp);
+            for (k, expected) in sorted.iter().enumerate() {
+                assert_eq!(quickselect_simd(&mut data.clone(), k), *expected);
+            }
+            let mut actual = data;
+            simd_sort(&mut actual);
+            assert_eq!(actual, sorted);
+        }
     }
 
     #[test]
