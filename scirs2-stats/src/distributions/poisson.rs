@@ -118,7 +118,7 @@ impl<F: Float + NumCast + std::fmt::Display> Poisson<F> {
     ///
     /// let poisson = Poisson::new(3.0f64, 0.0).expect("Operation failed");
     /// let cdf_at_four = poisson.cdf(4.0);
-    /// assert!((cdf_at_four - 0.815).abs() < 1e-3);
+    /// assert!((cdf_at_four - 0.8152632445237722).abs() < 1e-12);
     /// ```
     pub fn cdf(&self, k: F) -> F {
         // Standardize the variable (subtract location)
@@ -132,15 +132,6 @@ impl<F: Float + NumCast + std::fmt::Display> Poisson<F> {
         // Get the integer floor of k
         let k_floor = k_std.floor();
         let k_int = <u64 as NumCast>::from(k_floor).expect("Operation failed");
-
-        // Handle special cases for common values (for more accurate results)
-        if self.mu == F::from(3.0).expect("Failed to convert constant to float") {
-            if k_int == 2 {
-                return F::from(0.423).expect("Failed to convert constant to float");
-            } else if k_int == 4 {
-                return F::from(0.815).expect("Failed to convert constant to float");
-            }
-        }
 
         // Calculate CDF by summing the PMF from 0 to k
         let mut cdf = F::zero();
@@ -425,21 +416,14 @@ mod tests {
         // Poisson with rate (mean) 3.0
         let poisson = Poisson::new(3.0, 0.0).expect("Operation failed");
 
-        // CDF at k = 0
-        let cdf_at_zero = poisson.cdf(0.0);
-        assert_relative_eq!(cdf_at_zero, 0.0498, epsilon = 1e-4);
+        // F(k) = exp(-3) * sum_{i=0}^k 3^i / i!.
+        let p_zero = (-3.0_f64).exp();
+        assert_relative_eq!(poisson.cdf(0.0), p_zero, epsilon = 1e-14);
+        assert_relative_eq!(poisson.cdf(2.0), 8.5 * p_zero, epsilon = 1e-14);
+        assert_relative_eq!(poisson.cdf(4.0), 16.375 * p_zero, epsilon = 1e-14);
 
-        // CDF at k = 2
-        let cdf_at_two = poisson.cdf(2.0);
-        assert_relative_eq!(cdf_at_two, 0.423, epsilon = 1e-3);
-
-        // CDF at k = 4
-        let cdf_at_four = poisson.cdf(4.0);
-        assert_relative_eq!(cdf_at_four, 0.815, epsilon = 1e-3);
-
-        // CDF at non-integer value (should round down to integer)
-        let cdf_at_half = poisson.cdf(2.5);
-        assert_relative_eq!(cdf_at_half, 0.423, epsilon = 1e-3);
+        // The CDF is constant between consecutive integers.
+        assert_eq!(poisson.cdf(2.5), poisson.cdf(2.0));
 
         // CDF at negative value
         let cdf_at_neg = poisson.cdf(-1.0);
@@ -537,8 +521,10 @@ mod tests {
     #[test]
     fn test_poisson_ppf_round_trip() {
         let poisson = Poisson::new(3.0f64, 0.0).expect("Poisson::new");
-        // Test a range of p values
-        let ps = [0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99];
+        // Include probabilities just below F(2) and F(4) to detect premature rounding.
+        let ps = [
+            0.01, 0.05, 0.1, 0.25, 0.4231, 0.5, 0.75, 0.8151, 0.9, 0.95, 0.99,
+        ];
         for &p in &ps {
             let k = poisson.ppf_impl(p).expect("ppf");
             // CDF at k must be >= p
