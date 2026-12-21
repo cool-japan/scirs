@@ -12,7 +12,8 @@ use scirs2_core::numeric::Float;
 /// # Arguments
 ///
 /// * `observed` - Contingency table in the form of a 2D array
-/// * `correction` - If true, apply Yates' correction for continuity
+/// * `correction` - For a 2x2 table, move each observed count toward its expected
+///   count by at most 0.5 before computing either statistic.
 /// * `lambda_` - Optional parameter for log-likelihood ratio (use "log-likelihood" for G-test)
 ///
 /// # Returns
@@ -95,6 +96,20 @@ where
         }
     }
 
+    // Yates' correction applies to the counts before either divergence is computed.
+    let corrected_count = |obs: F, exp: F| {
+        if correction && nrows == 2 && ncols == 2 {
+            let half = F::from(0.5).expect("Failed to convert constant to float");
+            let diff = obs - exp;
+            if diff.abs() <= half {
+                return exp;
+            }
+            obs - half * diff.signum()
+        } else {
+            obs
+        }
+    };
+
     // Calculate the chi-square statistic
     let mut chi2 = F::zero();
 
@@ -103,8 +118,8 @@ where
         if lambda_str == "log-likelihood" {
             for i in 0..nrows {
                 for j in 0..ncols {
-                    let obs = observed[[i, j]];
                     let exp = expected[[i, j]];
+                    let obs = corrected_count(observed[[i, j]], exp);
 
                     if obs > F::zero() {
                         chi2 = chi2 + obs * (obs / exp).ln();
@@ -126,16 +141,7 @@ where
                 let exp = expected[[i, j]];
 
                 if exp > F::zero() {
-                    let mut diff = obs - exp;
-
-                    // Apply Yates' correction if requested and it's a 2x2 table
-                    if correction && nrows == 2 && ncols == 2 {
-                        diff = (diff.abs()
-                            - F::from(0.5).expect("Failed to convert constant to float"))
-                        .max(F::zero())
-                            * diff.signum();
-                    }
-
+                    let diff = corrected_count(obs, exp) - exp;
                     chi2 = chi2 + diff * diff / exp;
                 } else if obs > F::zero() {
                     // If expected is zero but observed is not, return infinity
@@ -631,6 +637,46 @@ where
 mod tests {
     use super::*;
     use scirs2_core::ndarray::array;
+
+    #[test]
+    fn test_g_test_correction_stops_at_expected_counts() {
+        for observed in [
+            array![[1.0_f64, 2.0], [2.0, 1.0]],
+            array![[1.0, 2.0], [2.0, 3.0]],
+        ] {
+            // Each cell differs from its expected count by 0.5 or less.
+            for method in [None, Some("log-likelihood")] {
+                let (stat, p, df, _) =
+                    chi2_contingency(&observed.view(), true, method).expect("valid 2x2 table");
+                assert_eq!(stat, 0.0);
+                assert_eq!(p, 1.0);
+                assert_eq!(df, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn test_g_test_correction_with_zero_count() {
+        let observed = array![[0.0_f64, 4.0], [3.0, 6.0]];
+        let method = Some("log-likelihood");
+        let (stat, _, _, expected) =
+            chi2_contingency(&observed.view(), true, method).expect("corrected G-test");
+        let (raw, _, _, raw_expected) =
+            chi2_contingency(&observed.view(), false, method).expect("uncorrected G-test");
+        // SciPy chi2_contingency: correction replaces the zero count by 0.5.
+        assert!((stat - 0.3959859790984027).abs() < 1e-12);
+        assert!((raw - 2.5880526728037503).abs() < 1e-12);
+        assert_eq!(expected, raw_expected);
+    }
+
+    #[test]
+    fn test_g_test_correction_only_for_two_by_two() {
+        let observed = array![[1.0_f64, 2.0, 3.0], [4.0, 5.0, 6.0]];
+        let method = Some("log-likelihood");
+        let (stat, _, _, _) = chi2_contingency(&observed.view(), true, method).expect("2x3 table");
+        let (raw, _, _, _) = chi2_contingency(&observed.view(), false, method).expect("2x3 table");
+        assert_eq!(stat, raw);
+    }
 
     // ========================================================================
     // `fisher_exact` fix tests.
