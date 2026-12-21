@@ -9,20 +9,20 @@ use scirs2_core::ndarray::{ArrayBase, Data, DataMut, Ix1};
 use scirs2_core::numeric::{Float, NumCast};
 use scirs2_core::simd_ops::{AutoOptimizer, SimdUnifiedOps};
 
-/// SIMD-optimized Mean Absolute Deviation (MAD)
+/// SIMD-optimized Median Absolute Deviation (MAD)
 ///
-/// Computes the mean absolute deviation from the median using SIMD operations
+/// Computes the median of the absolute deviations from the median using SIMD operations
 /// for improved performance on large datasets.
 ///
 /// # Arguments
 ///
 /// * `x` - Input array (will be modified for median computation)
 /// * `scale` - Scale factor for normalization (typically 1.4826 for consistency with normal distribution)
-/// * `nan_policy` - How to handle NaN values ("propagate", "raise", "omit")
+/// * `nanpolicy` - How to handle NaN values ("propagate", "raise", "omit")
 ///
 /// # Returns
 ///
-/// The mean absolute deviation
+/// `scale * median(abs(x - median(x)))`
 #[allow(dead_code)]
 pub fn mad_simd<F, D>(x: &mut ArrayBase<D, Ix1>, scale: F, nanpolicy: &str) -> StatsResult<F>
 where
@@ -93,15 +93,15 @@ where
 
 /// SIMD-optimized Interquartile Range (IQR)
 ///
-/// Computes the interquartile range with optional outlier detection
+/// Computes the difference between the 75th and 25th percentiles
 /// using SIMD-accelerated quantile computation.
 ///
 /// # Arguments
 ///
 /// * `x` - Input array (will be modified)
-/// * `rng` - Range multiplier for outlier bounds (typically 1.5)
+/// * `_rng` - Unused. The percentile range is fixed.
 /// * `interpolation` - Interpolation method for quantile computation
-/// * `keep_dims` - Whether to keep dimensions in output
+/// * `_keep_dims` - Unused. The result is a scalar.
 ///
 /// # Returns
 ///

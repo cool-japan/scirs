@@ -857,11 +857,11 @@ where
 /// * `y` - Dependent variable
 /// * `epsilon` - Parameter that controls the transition between L1 and L2 loss (default: 1.345).
 ///   Smaller values make the method more robust but less efficient for normal errors.
-/// * `alpha` - L2 regularization parameter (default: 0). If positive, performs ridge-like regularization.
+/// * `fit_intercept` - Include an intercept in the design matrix (default true).
 /// * `scale` - Scale parameter, if None it is estimated from data (default: None)
 /// * `max_iter` - Maximum number of iterations for IRLS (default: 50)
 /// * `tol` - Convergence tolerance for weights (default: 1e-5)
-/// * `use_scale` - Whether to use scale in weight calculation (default: true)
+/// * `conf_level` - Confidence level strictly between 0 and 1 (default 0.95).
 ///
 /// # Returns
 ///
@@ -872,7 +872,6 @@ where
 /// - The default epsilon (1.345) provides 95% efficiency compared to OLS when the errors are normally distributed
 /// - Huber regression provides a continuous transition between L1 and L2 loss, unlike RANSAC
 /// - The method works best when outliers are in the response variable (y) rather than in the predictors (x)
-/// - Adding alpha > 0 enables ridge-like regularization, useful for high-dimensional or collinear data
 ///
 /// # Examples
 ///
@@ -897,7 +896,7 @@ where
 /// assert!(result.r_squared >= 0.0 && result.r_squared <= 1.0);
 /// ```
 ///
-/// Using custom epsilon and regularization:
+/// Using a smaller epsilon with an intercept.
 /// ```
 /// use scirs2_core::ndarray::{array, Array2};
 /// use scirs2_stats::huber_regression;
@@ -919,7 +918,7 @@ where
 /// // y = x1 + 0.5*x2 + noise with one outlier
 /// let y = array![2.6, 5.2, 7.6, 10.1, 12.6, 15.1, 17.5, 20.1, 22.7, 40.0];
 ///
-/// // Use custom epsilon and add L2 regularization
+/// // Use a custom epsilon and fit the intercept
 /// let result = huber_regression(
 ///     &x.view(),
 ///     &y.view(),

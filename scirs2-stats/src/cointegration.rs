@@ -764,7 +764,7 @@ fn residualize(y: &Array2<f64>, x: &Array2<f64>, xtx: &Array2<f64>) -> StatsResu
 /// estimated rank at the given significance level.
 ///
 /// # Arguments
-/// * `johansen_result` - Result from `johansen_test`
+/// * `result` - Result from `johansen_test`
 /// * `significance` - Significance level (default 0.05)
 /// * `method` - "trace" or "max_eig"
 pub fn determine_rank(

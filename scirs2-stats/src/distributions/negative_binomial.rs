@@ -283,7 +283,7 @@ impl<F: Float + NumCast + std::fmt::Display> NegativeBinomial<F> {
     ///
     /// # Arguments
     ///
-    /// * `p` - Probability value (between 0 and 1)
+    /// * `pval` - Probability value (between 0 and 1)
     ///
     /// # Returns
     ///
