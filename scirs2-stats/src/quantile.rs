@@ -118,7 +118,7 @@ where
     }
 
     // Validate the quantile value
-    if q < F::zero() || q > F::one() {
+    if !q.is_finite() || q < F::zero() || q > F::one() {
         return Err(StatsError::InvalidArgument(
             "Quantile must be between 0 and 1".to_string(),
         ));
@@ -167,60 +167,35 @@ where
                 .min(sorteddata.len() - 1);
             Ok((sorteddata[i_lower] + sorteddata[i_upper]) / const_f64::<F>(2.0))
         }
-        QuantileInterpolation::InvertedCdf => {
-            let jg = q * n;
-            let j = jg.floor().to_usize().expect("Failed to convert to usize");
-            let g = if jg % F::one() > F::zero() {
-                F::one()
-            } else {
-                F::zero()
-            };
-
-            let j = j.min(sorteddata.len() - 1);
-            let jp1 = (j + 1).min(sorteddata.len() - 1);
-
-            if g <= F::epsilon() {
-                Ok(sorteddata[j])
-            } else {
-                Ok(sorteddata[jp1])
+        QuantileInterpolation::InvertedCdf
+        | QuantileInterpolation::AveragedInvertedCdf
+        | QuantileInterpolation::ClosestObservation => {
+            // Hyndman-Fan types 1-3 use one-based ranks. Clip to the sample
+            // before converting an order statistic to a zero-based index.
+            let rank = q * n;
+            if rank < F::one() {
+                return Ok(sorteddata[0]);
             }
-        }
-        QuantileInterpolation::AveragedInvertedCdf => {
-            let jg = q * n;
-            let j = jg.floor().to_usize().expect("Failed to convert to usize");
-            let g = if jg % F::one() > F::zero() {
-                const_f64::<F>(0.5)
-            } else {
-                F::zero()
-            };
-
-            let j = j.min(sorteddata.len() - 1);
-            let jp1 = (j + 1).min(sorteddata.len() - 1);
-
-            if g <= F::epsilon() {
-                Ok(sorteddata[j])
-            } else {
-                Ok(sorteddata[j] * (F::one() - g) + sorteddata[jp1] * g)
+            if rank >= n {
+                return Ok(sorteddata[sorteddata.len() - 1]);
             }
-        }
-        QuantileInterpolation::ClosestObservation => {
-            let jg = q * n - const_f64::<F>(0.5);
-            let j = jg.floor().to_usize().expect("Failed to convert to usize");
-
-            // Determine g value for closest observation
-            let g = if jg % F::one() == F::zero() && j % 2 == 1 {
-                F::zero()
-            } else {
-                F::one()
-            };
-
-            let j = j.min(sorteddata.len() - 1);
-            let jp1 = (j + 1).min(sorteddata.len() - 1);
-
-            if g <= F::epsilon() {
-                Ok(sorteddata[j])
-            } else {
-                Ok(sorteddata[jp1])
+            let j = rank
+                .floor()
+                .to_usize()
+                .ok_or_else(|| StatsError::InvalidArgument("Invalid quantile rank".to_string()))?;
+            let fraction = rank - rank.floor();
+            let half = const_f64::<F>(0.5);
+            match method {
+                QuantileInterpolation::AveragedInvertedCdf if fraction == F::zero() => {
+                    Ok(half * sorteddata[j - 1] + half * sorteddata[j])
+                }
+                QuantileInterpolation::ClosestObservation => {
+                    // Round an exact half rank to the even order statistic.
+                    let up = fraction > half || (fraction == half && j % 2 == 1);
+                    Ok(sorteddata[if up { j } else { j - 1 }])
+                }
+                _ if fraction == F::zero() => Ok(sorteddata[j - 1]),
+                _ => Ok(sorteddata[j]),
             }
         }
         // Use linear interpolation with different m values
@@ -240,21 +215,22 @@ where
                 _ => unreachable!(),
             };
 
-            let jg = q * n + m - F::one();
-            let j = jg.floor().to_usize().expect("Failed to convert to usize");
-            let g = jg % F::one();
-
-            // Boundary handling
-            let j = if jg < F::zero() {
-                0
-            } else {
-                j.min(sorteddata.len() - 1)
-            };
-            let jp1 = (j + 1).min(sorteddata.len() - 1);
-            let g = if jg < F::zero() { F::zero() } else { g };
-
-            // Linear interpolation
-            Ok((F::one() - g) * sorteddata[j] + g * sorteddata[jp1])
+            let position = q * n + m - F::one();
+            // Types 4-6 and 8-9 can place the first quantile below index 0.
+            if position <= F::zero() {
+                return Ok(sorteddata[0]);
+            }
+            if position >= n - F::one() {
+                return Ok(sorteddata[sorteddata.len() - 1]);
+            }
+            let j = position.floor().to_usize().ok_or_else(|| {
+                StatsError::InvalidArgument("Invalid quantile position".to_string())
+            })?;
+            let g = position - position.floor();
+            if g == F::zero() {
+                return Ok(sorteddata[j]);
+            }
+            Ok((F::one() - g) * sorteddata[j] + g * sorteddata[j + 1])
         }
     }
 }
@@ -798,7 +774,7 @@ mod tests {
         // Test methods equivalent to R's quantile types 1-9
         let q_type1 = quantile(&data.view(), 0.4, QuantileInterpolation::InvertedCdf)
             .expect("Test/example failed");
-        assert_abs_diff_eq!(q_type1, 5.0, epsilon = 1e-10);
+        assert_abs_diff_eq!(q_type1, 4.0, epsilon = 1e-10);
 
         let q_type2 = quantile(
             &data.view(),
@@ -806,11 +782,11 @@ mod tests {
             QuantileInterpolation::AveragedInvertedCdf,
         )
         .expect("Test/example failed");
-        assert_abs_diff_eq!(q_type2, 4.5, epsilon = 1e-10);
+        assert_abs_diff_eq!(q_type2, 4.0, epsilon = 1e-10);
 
         let q_type3 = quantile(&data.view(), 0.4, QuantileInterpolation::ClosestObservation)
             .expect("Test/example failed");
-        assert_abs_diff_eq!(q_type3, 5.0, epsilon = 1e-10);
+        assert_abs_diff_eq!(q_type3, 4.0, epsilon = 1e-10);
 
         let q_type4 = quantile(
             &data.view(),
@@ -839,6 +815,48 @@ mod tests {
         let q_type9 = quantile(&data.view(), 0.4, QuantileInterpolation::NormalUnbiased)
             .expect("Test/example failed");
         assert_abs_diff_eq!(q_type9, 4.075, epsilon = 1e-10);
+    }
+
+    #[test]
+    fn discontinuous_quantiles_use_order_statistics() -> StatsResult<()> {
+        use QuantileInterpolation::{AveragedInvertedCdf, ClosestObservation, InvertedCdf};
+        let data = array![8.0, 1.0, 4.0, 2.0];
+        let x = data.view();
+        assert_eq!(quantile(&x, 0.25, InvertedCdf)?, 1.0);
+        assert_eq!(quantile(&x, 0.25, AveragedInvertedCdf)?, 1.5);
+        assert_eq!(quantile(&x, 0.5, AveragedInvertedCdf)?, 3.0);
+        assert_eq!(quantile(&x, 0.6, AveragedInvertedCdf)?, 4.0);
+        assert_eq!(quantile(&x, 0.375, ClosestObservation)?, 2.0);
+        assert_eq!(quantile(&x, 0.625, ClosestObservation)?, 2.0);
+        assert_eq!(quantile(&x, 0.875, ClosestObservation)?, 8.0);
+        Ok(())
+    }
+
+    #[test]
+    fn quantiles_clip_to_endpoints_before_indexing() -> StatsResult<()> {
+        use QuantileInterpolation::*;
+        let data = array![4.0_f32, 1.0, 2.0, 3.0];
+        let single = array![7.0_f32];
+        for method in [
+            InvertedCdf,
+            AveragedInvertedCdf,
+            ClosestObservation,
+            InterpolatedInvertedCdf,
+            Hazen,
+            Weibull,
+            Linear,
+            MedianUnbiased,
+            NormalUnbiased,
+        ] {
+            assert_eq!(quantile(&data.view(), 0.0, method)?, 1.0);
+            assert_eq!(quantile(&data.view(), 1.0, method)?, 4.0);
+            assert_eq!(quantile(&single.view(), 0.1, method)?, 7.0);
+            if method != Linear {
+                assert_eq!(quantile(&data.view(), 0.05, method)?, 1.0);
+            }
+        }
+        assert!(quantile(&data.view(), f32::NAN, Linear).is_err());
+        Ok(())
     }
 
     #[test]
