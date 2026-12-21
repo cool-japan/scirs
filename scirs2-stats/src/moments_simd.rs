@@ -191,7 +191,7 @@ where
 /// # Arguments
 ///
 /// * `x` - Input data array
-/// * `moment_order` - Order of the moment to compute
+/// * `momentorder` - Order of the moment to compute
 /// * `center` - Whether to compute central moment (around mean) or raw moment
 ///
 /// # Returns

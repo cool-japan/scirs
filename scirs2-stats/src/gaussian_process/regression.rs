@@ -145,11 +145,10 @@ impl<K: Kernel> GaussianProcessRegressor<K> {
     /// # Arguments
     ///
     /// * `x` - Test features (n_samples, n_features)
-    /// * `return_std` - Whether to return standard deviation
     ///
     /// # Returns
     ///
-    /// (predictions, standard_deviations) if return_std is true
+    /// A pair of arrays containing the predictive means and standard deviations.
     pub fn predict_with_std(&self, x: &Array2<f64>) -> StatsResult<(Array1<f64>, Array1<f64>)> {
         let (mean, std) = self.gp.predict_with_std(x)?;
 

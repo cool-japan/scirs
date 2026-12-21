@@ -10,7 +10,7 @@
 //! | `Joint` | P(X₁, X₂, ...) |
 //! | `Conditional` | P(num) / P(den) |
 //! | `Marginal` | Σ_{vars} expr |
-//! | `Interventional` | P(Y | do(X)) |
+//! | `Interventional` | P(Y \| do(X)) |
 //! | `Product` | ∏ exprs |
 //! | `Quotient` | num / den |
 //!

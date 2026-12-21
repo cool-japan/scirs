@@ -236,7 +236,7 @@ impl<F: Float + NumCast + std::fmt::Display> Binomial<F> {
     ///
     /// # Arguments
     ///
-    /// * `p` - Probability value (between 0 and 1)
+    /// * `pval` - Probability value (between 0 and 1)
     ///
     /// # Returns
     ///
