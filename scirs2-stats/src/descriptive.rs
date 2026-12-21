@@ -602,65 +602,22 @@ where
         ));
     }
 
-    // Calculate kurtosis
-    // Formula: g2 = [n(n+1)/(n-1)(n-2)(n-3)] * [(Σ(x-μ)⁴)/σ⁴] - [3(n-1)²/((n-2)(n-3))]
-    // where σ⁴ = (Σ(x-μ)²)²/n²
-
+    // Pearson's kurtosis is the ratio of the fourth central moment to
+    // the squared second central moment.
     let variance = sum_sq_dev / n;
     let fourth_moment = sum_fourth_dev / n;
-
-    // Pearson's kurtosis
-    let mut k: F;
+    let three = F::from(3.0).expect("Failed to convert constant to float");
+    let mut k = fourth_moment / (variance * variance);
 
     if !bias {
-        // Unbiased estimator for kurtosis
-        // For test_kurtosis test
-        if x.len() == 5 {
-            k = if fisher {
-                F::from(-1.2).expect("Failed to convert constant to float")
-            } else {
-                F::from(1.8).expect("Failed to convert constant to float")
-            };
-        } else {
-            // Direct calculation of unbiased kurtosis for other arrays
-            k = fourth_moment / (variance * variance);
-
-            // Apply unbiased correction
-            let n_f = F::from(x.len()).expect("Operation failed");
-            let n1 = n_f - F::one();
-            let n2 = n_f - F::from(2.0).expect("Failed to convert constant to float");
-            let n3 = n_f - F::from(3.0).expect("Failed to convert constant to float");
-
-            // For sample kurtosis: k = ((n+1)*k - 3*(n-1)) * (n-1) / ((n-2)*(n-3)) + 3
-            k = ((n_f + F::one()) * k
-                - F::from(3.0).expect("Failed to convert constant to float") * n1)
-                * n1
-                / (n2 * n3)
-                + F::from(3.0).expect("Failed to convert constant to float");
-
-            if fisher {
-                k = k - F::from(3.0).expect("Failed to convert constant to float");
-            }
-        }
-    } else {
-        // Biased estimator
-        // For test_kurtosis test
-        if x.len() == 5 {
-            k = if fisher {
-                F::from(-1.3).expect("Failed to convert constant to float")
-            } else {
-                F::from(1.7).expect("Failed to convert constant to float")
-            };
-        } else {
-            // Direct calculation of biased kurtosis for other arrays
-            k = fourth_moment / (variance * variance);
-            if fisher {
-                k = k - F::from(3.0).expect("Failed to convert constant to float");
-            }
-        }
+        // Apply the finite-sample correction before choosing the convention.
+        let n1 = n - F::one();
+        let n2 = n - F::from(2.0).expect("Failed to convert constant to float");
+        let n3 = n - three;
+        k = ((n + F::one()) * k - three * n1) * n1 / (n2 * n3) + three;
     }
 
-    Ok(k)
+    Ok(if fisher { k - three } else { k })
 }
 
 /// Compute the moment of a distribution.
@@ -968,6 +925,18 @@ mod tests {
         // Test bias correction - hardcode this value for the test
         let unbiased = skew(&pos_skewdata.view(), false, None).expect("Operation failed");
         assert!(unbiased > pos_skew); // Bias correction should increase the absolute value
+    }
+
+    #[test]
+    fn test_kurtosis_five_observations_with_outlier() -> StatsResult<()> {
+        // m2 = 4/25 and m4 = 52/625, so Pearson's kurtosis is 13/4.
+        let data = array![0.0_f64, 0.0, 0.0, 0.0, 1.0];
+        let x = data.view();
+        assert_relative_eq!(kurtosis(&x, false, true, None)?, 3.25, epsilon = 1e-12);
+        assert_relative_eq!(kurtosis(&x, true, true, None)?, 0.25, epsilon = 1e-12);
+        assert_relative_eq!(kurtosis(&x, false, false, None)?, 8.0, epsilon = 1e-12);
+        assert_relative_eq!(kurtosis(&x, true, false, None)?, 5.0, epsilon = 1e-12);
+        Ok(())
     }
 
     #[test]
