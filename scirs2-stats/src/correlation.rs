@@ -312,7 +312,8 @@ fn assign_ranks<F: Float>(sorteddata: &[(F, usize)], ranks: &mut [F]) -> StatsRe
 ///
 /// * `x` - First input array
 /// * `y` - Second input array
-/// * `method` - Optional method specification: "b" (default) or "c"
+/// * `method` - "b" for Kendall's tau-b or "c" for Stuart's tau-c.
+///   Tau-c uses the smaller of the two numbers of distinct values.
 ///
 /// # Returns
 ///
@@ -331,6 +332,9 @@ fn assign_ranks<F: Float>(sorteddata: &[(F, usize)], ranks: &mut [F]) -> StatsRe
 /// println!("Kendall tau correlation: {}", corr);
 /// // This should be a perfect negative rank correlation, approximately -1.0
 /// assert!((corr - (-1.0f64)).abs() < 1e-10f64);
+///
+/// let tau_c = kendall_tau(&x.view(), &y.view(), "c").expect("valid ranks");
+/// assert!((tau_c + 1.0f64).abs() < 1e-10);
 /// ```
 #[allow(dead_code)]
 pub fn kendall_tau<F, D>(
@@ -369,18 +373,25 @@ where
     let mut discordant = 0;
     let mut ties_x = 0;
     let mut ties_y = 0;
-    let mut _ties_xy = 0;
+    let mut distinct_x = 0;
+    let mut distinct_y = 0;
 
     for i in 0..x.len() {
+        // Count each category at its last occurrence in the existing pair scan.
+        let mut last_x = true;
+        let mut last_y = true;
         for j in (i + 1)..x.len() {
             let x_diff = x[j] - x[i];
             let y_diff = y[j] - y[i];
 
             if x_diff.is_zero() && y_diff.is_zero() {
-                _ties_xy += 1;
+                last_x = false;
+                last_y = false;
             } else if x_diff.is_zero() {
+                last_x = false;
                 ties_x += 1;
             } else if y_diff.is_zero() {
+                last_y = false;
                 ties_y += 1;
             } else if (x_diff > F::zero() && y_diff > F::zero())
                 || (x_diff < F::zero() && y_diff < F::zero())
@@ -390,11 +401,12 @@ where
                 discordant += 1;
             }
         }
+        distinct_x += last_x as usize;
+        distinct_y += last_y as usize;
     }
 
     // Calculate denominator based on method
     let n = x.len();
-    let _n0 = F::from(n * (n - 1) / 2).expect("Test/example failed");
 
     let tau = match method {
         "b" => {
@@ -411,8 +423,14 @@ where
             F::from(concordant - discordant).expect("Failed to convert to float") / (n1 * n2).sqrt()
         }
         "c" => {
-            // Kendall's tau-c (more suitable for rectangular tables)
-            let m = F::from(n.min(2)).expect("Test/example failed");
+            let categories = distinct_x.min(distinct_y);
+            if categories < 2 {
+                return Err(crate::error::StatsError::InvalidArgument(
+                    "Cannot compute Kendall's tau-c when all values are tied in one variable."
+                        .to_string(),
+                ));
+            }
+            let m = F::from(categories).expect("Failed to convert category count to float");
             (const_f64::<F>(2.0)
                 * m
                 * F::from(concordant - discordant).expect("Failed to convert to float"))
@@ -1184,6 +1202,44 @@ mod tests {
 
         let corr = kendall_tau(&x.view(), &y.view(), "b").expect("Test/example failed");
         assert!(corr > 0.9); // Strong positive correlation but not exactly 1.0 due to ties
+    }
+
+    #[test]
+    fn test_kendall_tau_c_perfect_orderings() -> StatsResult<()> {
+        let x = array![1.0_f64, 2.0, 3.0, 4.0, 5.0];
+        let y = array![5.0_f64, 4.0, 3.0, 2.0, 1.0];
+        let positive = kendall_tau(&x.view(), &x.view(), "c")?;
+        let negative = kendall_tau(&x.view(), &y.view(), "c")?;
+        let (wrapped, _) = kendalltau(&x.view(), &y.view(), "c", "two-sided")?;
+        assert_abs_diff_eq!(positive, 1.0, epsilon = 1e-12);
+        assert_abs_diff_eq!(negative, -1.0, epsilon = 1e-12);
+        assert_abs_diff_eq!(wrapped, negative, epsilon = 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn test_kendall_tau_c_distinct_categories() -> StatsResult<()> {
+        // Seven concordant pairs and no discordant pairs in a 4 by 3 table.
+        let x = array![1.0_f64, 1.0, 2.0, 3.0, 4.0];
+        let y = array![1.0_f64, 2.0, 2.0, 3.0, 3.0];
+        let xy = kendall_tau(&x.view(), &y.view(), "c")?;
+        let yx = kendall_tau(&y.view(), &x.view(), "c")?;
+        assert_abs_diff_eq!(xy, 21.0 / 25.0, epsilon = 1e-12);
+        assert_abs_diff_eq!(yx, xy, epsilon = 1e-12);
+
+        // Nonadjacent joint ties must count as one category on both axes.
+        let tied = array![1.0_f64, 2.0, 1.0, 2.0, 3.0, 3.0];
+        let tau = kendall_tau(&tied.view(), &tied.view(), "c")?;
+        assert_abs_diff_eq!(tau, 1.0, epsilon = 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn test_kendall_tau_c_constant_variable() {
+        let x = array![1.0_f64, 1.0, 1.0];
+        let y = array![1.0_f64, 2.0, 3.0];
+        assert!(kendall_tau(&x.view(), &y.view(), "c").is_err());
+        assert!(kendall_tau(&y.view(), &x.view(), "c").is_err());
     }
 
     #[test]
