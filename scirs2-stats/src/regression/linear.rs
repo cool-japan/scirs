@@ -434,8 +434,10 @@ where
         ss_xy = ss_xy + x_diff * y_diff;
     }
 
-    // If there's no variation in x, we can't perform regression
-    if ss_x <= F::epsilon() {
+    // A fixed tolerance on the sum of squares rejects distinct predictors in
+    // small units. Check the input itself too, since summing identical values
+    // can round the mean away from their common value.
+    if ss_x == F::zero() || x.iter().all(|&v| v == x[0]) {
         return Err(StatsError::ComputationError(
             "No variation in input x (x values are all identical)".to_string(),
         ));
@@ -1168,6 +1170,25 @@ mod linregress_p_value_fix_tests {
             (p - 0.938).abs() > 0.1,
             "p={p} looks suspiciously close to the old formula's ~0.938"
         );
+    }
+
+    #[test]
+    fn test_linregress_small_predictor_units() -> StatsResult<()> {
+        let x = array![0.0_f64, 1.0, 2.0];
+        let y = array![1.0_f64, 2.0, 4.0];
+        let scaled = &x * 1e-10;
+        let (slope, intercept, r, p, stderr) = linregress(&scaled.view(), &y.view())?;
+        let original = linregress(&x.view(), &y.view())?;
+
+        assert_relative_eq!(slope * 1e-10, 1.5, epsilon = 1e-12);
+        assert_relative_eq!(intercept, 5.0 / 6.0, epsilon = 1e-12);
+        assert_relative_eq!(r, original.2, epsilon = 1e-12);
+        assert_relative_eq!(p, original.3, epsilon = 1e-12);
+        assert_relative_eq!(stderr * 1e-10, original.4, epsilon = 1e-12);
+
+        let constant = array![0.1_f64, 0.1, 0.1];
+        assert!(linregress(&constant.view(), &y.view()).is_err());
+        Ok(())
     }
 
     #[test]
