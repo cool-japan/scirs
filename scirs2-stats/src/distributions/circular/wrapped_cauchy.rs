@@ -8,7 +8,7 @@ use crate::traits::{CircularDistribution, Distribution};
 use scirs2_core::ndarray::Array1;
 use scirs2_core::numeric::Float;
 use scirs2_core::random::uniform::SampleUniform;
-use scirs2_core::random::{rng, Rng};
+use scirs2_core::random::Rng;
 use std::f64::consts::PI;
 use std::fmt::Debug;
 use std::marker::PhantomData;
@@ -26,6 +26,10 @@ use std::marker::PhantomData;
 /// - x is the angle on the circle (in radians)
 /// - μ is the mean direction (in radians)
 /// - γ is the concentration parameter (0 < γ < 1)
+///
+/// The circular CDF starts at the mean direction μ and measures mass
+/// counterclockwise over one period. In particular, both μ and μ + 2π
+/// represent the origin and have CDF zero.
 ///
 /// # Examples
 ///
@@ -69,9 +73,12 @@ impl<F: Float + SampleUniform + Debug + 'static + std::fmt::Display> WrappedCauc
     ///
     /// # Errors
     ///
-    /// Returns an error if gamma is not in the range (0, 1)
+    /// Returns an error if mu is nonfinite or gamma is outside the range (0, 1)
     pub fn new(mu: F, gamma: F) -> StatsResult<Self> {
-        if gamma <= F::zero() || gamma >= F::one() {
+        if !mu.is_finite() {
+            return Err(StatsError::InvalidArgument("mu must be finite".to_string()));
+        }
+        if gamma.is_nan() || gamma <= F::zero() || gamma >= F::one() {
             return Err(StatsError::InvalidArgument(format!(
                 "Concentration parameter gamma must be in range (0, 1), got {:?}",
                 gamma
@@ -80,13 +87,44 @@ impl<F: Float + SampleUniform + Debug + 'static + std::fmt::Display> WrappedCauc
 
         // Normalize mu to [0, 2π]
         let two_pi = F::from(2.0 * PI).expect("Failed to convert to float");
-        let normalized_mu = ((mu % two_pi) + two_pi) % two_pi;
+        let remainder = mu % two_pi;
+        let normalized_mu = if remainder < F::zero() {
+            remainder + two_pi
+        } else {
+            remainder
+        };
 
         Ok(Self {
             mu: normalized_mu,
             gamma,
             _phantom: PhantomData,
         })
+    }
+
+    /// Transform a uniform variate on [0, 1) to an angle in [-π, π).
+    fn angle_from_uniform(&self, u: f64) -> F {
+        let gamma = self.gamma.to_f64().expect("gamma is representable");
+        let mu = self.mu.to_f64().expect("mu is representable");
+        // Invert the CDF on each semicircle. Use the half-angle complement
+        // near the antipode so that u = 1/2 returns exactly that point.
+        let ratio = (1.0 - gamma) / (1.0 + gamma);
+        let p = u.min(1.0 - u);
+        let (sin, cos) = if p <= 0.25 {
+            (PI * p).sin_cos()
+        } else {
+            let (cos, sin) = (PI * (0.5 - p)).sin_cos();
+            (sin, cos)
+        };
+        let angle = 2.0 * (ratio * sin).atan2(cos);
+        // Preserve small deviations near zero by wrapping only if necessary.
+        let center = if mu > PI { mu - 2.0 * PI } else { mu };
+        let mut result = center + if u > 0.5 { -angle } else { angle };
+        if result >= PI {
+            result -= 2.0 * PI;
+        } else if result < -PI {
+            result += 2.0 * PI;
+        }
+        F::from(result).expect("angle is representable")
     }
 }
 
@@ -121,7 +159,7 @@ impl<F: Float + SampleUniform + Debug + 'static + std::fmt::Display> Distributio
         // Entropy of the wrapped Cauchy distribution:
         // H = ln(2π * (1 - γ²))
         let two_pi = F::from(2.0 * PI).expect("Failed to convert to float");
-        (two_pi * (F::one() - self.gamma * self.gamma)).ln()
+        (two_pi * (F::one() - self.gamma) * (F::one() + self.gamma)).ln()
     }
 }
 
@@ -129,67 +167,41 @@ impl<F: Float + SampleUniform + Debug + 'static + std::fmt::Display> CircularDis
     for WrappedCauchy<F>
 {
     fn pdf(&self, x: F) -> F {
-        // f(x; μ, γ) = (1 - γ²) / (2π * (1 + γ² - 2γ * cos(x - μ)))
+        // Avoid cancellation when gamma is close to one and x is near mu.
         let two_pi = F::from(2.0 * PI).expect("Failed to convert to float");
-        let one_minus_gamma_sq = F::one() - self.gamma * self.gamma;
-        let denom = F::one() + self.gamma * self.gamma
-            - F::from(2.0).expect("Failed to convert constant to float")
-                * self.gamma
-                * (x - self.mu).cos();
-
-        one_minus_gamma_sq / (two_pi * denom)
+        let two = F::one() + F::one();
+        let chord = two * (((x - self.mu) % two_pi) / two).sin();
+        let gap = F::one() - self.gamma;
+        let denom = gap * gap + self.gamma * chord * chord;
+        gap * (F::one() + self.gamma) / (two_pi * denom)
     }
 
     fn cdf(&self, x: F) -> F {
-        // Normalize x to [0, 2π]
         let two_pi = F::from(2.0 * PI).expect("Failed to convert to float");
         let pi = F::from(PI).expect("Failed to convert to float");
-        let x_norm = ((x % two_pi) + two_pi) % two_pi;
-
-        // Calculate CDF using the formula from SciPy implementation
-        // For 0 <= x < π: CDF = (1/π) * arctan(γ*tan(x/2))
-        // For π <= x <= 2π: CDF = 1 - (1/π) * arctan(γ*tan((2π - x)/2))
-
-        let cr = (F::one() + self.gamma) / (F::one() - self.gamma);
-
-        if x_norm < pi {
-            // CDF for 0 <= x < π
-            let half = F::from(0.5).expect("Failed to convert constant to float");
-            let pi_inv = F::from(1.0 / PI).expect("Failed to convert to float");
-            pi_inv * (cr * (x_norm * half).tan()).atan()
+        let phase = (x - self.mu) % two_pi;
+        // Preserve tiny negative offsets by reflecting the signed remainder
+        // directly. Adding 2π first would discard their low bits.
+        let distance = phase.abs();
+        let reflected = (phase < F::zero()) != (distance > pi);
+        let angle = if distance > pi {
+            two_pi - distance
         } else {
-            // CDF for π <= x <= 2π
-            let half = F::from(0.5).expect("Failed to convert constant to float");
-            let pi_inv = F::from(1.0 / PI).expect("Failed to convert to float");
-            F::one() - pi_inv * (cr * ((two_pi - x_norm) * half).tan()).atan()
+            distance
+        };
+        let half = angle / (F::one() + F::one());
+        let mass =
+            ((F::one() + self.gamma) * half.sin()).atan2((F::one() - self.gamma) * half.cos()) / pi;
+        if reflected {
+            F::one() - mass
+        } else {
+            mass
         }
     }
 
     fn rvs_single(&self) -> StatsResult<F> {
-        // Generate a sample from the wrapped Cauchy distribution
-
-        // Method 1: Inverse transform sampling
-        // Generate uniform random number in [0, 1)
         let mut rng = scirs2_core::random::thread_rng();
-        let u: f64 = rng.random();
-
-        // Convert to angle using inverse CDF
-        // For wrapped Cauchy: x = 2 * atan(tan(π*u)/γ)
-        let u_f64 = F::from(u)
-            .expect("Failed to convert to float")
-            .to_f64()
-            .expect("Operation failed");
-        let gamma_f64 = self.gamma.to_f64().expect("Operation failed");
-        let mu_f64 = self.mu.to_f64().expect("Operation failed");
-
-        let pi_u = PI * u_f64;
-        let angle = 2.0_f64 * (pi_u.tan() / gamma_f64).atan();
-
-        // Add the mean direction and normalize to [-π, π]
-        let result = angle + mu_f64;
-        let normalized = ((result + PI) % (2.0_f64 * PI)) - PI;
-
-        Ok(F::from(normalized).expect("Failed to convert to float"))
+        Ok(self.angle_from_uniform(rng.random()))
     }
 
     fn circular_mean(&self) -> F {
@@ -249,6 +261,8 @@ mod tests {
         let wc = wrapped_cauchy(0.0f64, 0.5);
         assert!(wc.is_ok());
 
+        assert!(wrapped_cauchy(f64::INFINITY, 0.5).is_err());
+
         // Invalid gamma (too low)
         let wc = wrapped_cauchy(0.0f64, 0.0);
         assert!(wc.is_err());
@@ -277,7 +291,7 @@ mod tests {
     fn test_wrapped_cauchy_cdf() {
         let wc = wrapped_cauchy(0.0f64, 0.5).expect("Operation failed");
 
-        // CDF at mean is 0.5
+        // The mean is the origin of the circular CDF.
         let cdf_at_mean = wc.cdf(0.0);
         assert_abs_diff_eq!(cdf_at_mean, 0.0, epsilon = 1e-10);
 
@@ -289,6 +303,45 @@ mod tests {
         let cdf_at_2pi = wc.cdf(2.0 * PI);
         let cdf_at_0 = wc.cdf(0.0);
         assert_abs_diff_eq!(cdf_at_2pi, cdf_at_0, epsilon = 1e-10);
+    }
+
+    #[test]
+    fn test_wrapped_cauchy_shifted_cdf() {
+        let wc = wrapped_cauchy(0.75_f64, 0.5).expect("valid parameters");
+        let expected = 3.0_f64.atan() / PI;
+        for shift in [-2.0 * PI, 0.0, 2.0 * PI] {
+            assert_abs_diff_eq!(wc.cdf(0.75 + shift), 0.0, epsilon = 1e-14);
+            assert_abs_diff_eq!(wc.cdf(0.75 + PI / 2.0 + shift), expected, epsilon = 1e-14);
+            assert_abs_diff_eq!(
+                wc.cdf(0.75 - PI / 2.0 + shift),
+                1.0 - expected,
+                epsilon = 1e-14
+            );
+        }
+    }
+
+    #[test]
+    fn test_wrapped_cauchy_inverse_transform() {
+        for gamma in [0.1, 0.5, 0.9] {
+            let wc = wrapped_cauchy(-0.75_f64, gamma).expect("valid parameters");
+            for u in [0.01, 0.25, 0.49, 0.5, 0.51, 0.75, 0.99] {
+                let angle = wc.angle_from_uniform(u);
+                assert!((-PI..PI).contains(&angle));
+                assert_abs_diff_eq!(wc.cdf(angle), u, epsilon = 1e-13);
+            }
+        }
+    }
+
+    #[test]
+    fn test_wrapped_cauchy_concentrated_mode() {
+        let gamma = 1.0 - 1e-10;
+        let wc = wrapped_cauchy(0.0_f64, gamma).expect("valid parameters");
+        let expected = (1.0 + gamma) / (2.0 * PI * (1.0 - gamma));
+        assert_abs_diff_eq!(wc.pdf(0.0) / expected, 1.0, epsilon = 1e-14);
+        assert_abs_diff_eq!(wc.cdf(-1e-10) + wc.cdf(1e-10), 1.0, epsilon = 1e-14);
+        for u in [0.0, 0.25, 0.5, 0.75] {
+            assert_abs_diff_eq!(wc.cdf(wc.angle_from_uniform(u)), u, epsilon = 1e-14);
+        }
     }
 
     #[test]
