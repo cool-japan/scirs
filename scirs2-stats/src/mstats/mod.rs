@@ -1,7 +1,8 @@
 //! Masked array statistics
 //!
 //! This module provides statistical functions that work with masked arrays,
-//! following SciPy's `stats.mstats` module.
+//! following SciPy's `stats.mstats` module. Here a `true` mask entry marks a valid
+//! observation. NumPy masked arrays use the opposite convention for their mask.
 
 use crate::error::{StatsError, StatsResult};
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
@@ -87,7 +88,7 @@ impl<T: Copy> MaskedArray2<T> {
 ///
 /// # Arguments
 /// * `maskedarray` - The masked array
-/// * `axis` - Axis along which to compute the mean (None for overall mean)
+/// * `axis` - Use `None` or `Some(0)` for this one-dimensional array.
 ///
 /// # Returns
 /// * Mean of valid values
@@ -110,6 +111,12 @@ pub fn masked_mean<T>(maskedarray: &MaskedArray<T>, axis: Option<usize>) -> Stat
 where
     T: Copy + Into<f64>,
 {
+    if !matches!(axis, None | Some(0)) {
+        return Err(StatsError::InvalidArgument(
+            "Only axis 0 is valid for a one-dimensional masked array".to_string(),
+        ));
+    }
+
     if !maskedarray.has_valid_values() {
         return Err(StatsError::InvalidArgument(
             "Array has no valid values".to_string(),
@@ -126,7 +133,7 @@ where
 /// # Arguments
 /// * `maskedarray` - The masked array
 /// * `ddof` - Delta degrees of freedom (0 for population variance, 1 for sample variance)
-/// * `axis` - Axis along which to compute the variance (None for overall variance)
+/// * `axis` - Use `None` or `Some(0)` for this one-dimensional array.
 ///
 /// # Returns
 /// * Variance of valid values
@@ -171,7 +178,7 @@ where
 /// # Arguments
 /// * `maskedarray` - The masked array
 /// * `ddof` - Delta degrees of freedom (0 for population std, 1 for sample std)
-/// * `axis` - Axis along which to compute the std (None for overall std)
+/// * `axis` - Use `None` or `Some(0)` for this one-dimensional array.
 ///
 /// # Returns
 /// * Standard deviation of valid values
@@ -221,11 +228,12 @@ where
     Ok(median)
 }
 
-/// Compute quantiles of a masked array
+/// Compute quantiles of a masked array by linear interpolation between
+/// consecutive valid order statistics (Hyndman-Fan type 7).
 ///
 /// # Arguments
 /// * `maskedarray` - The masked array
-/// * `q` - Quantile or sequence of quantiles to compute (0.0 to 1.0)
+/// * `q` - Array of probabilities in the closed interval [0, 1]
 ///
 /// # Returns
 /// * Array of quantiles
@@ -275,7 +283,10 @@ where
     Ok(quantiles)
 }
 
-/// Compute the correlation coefficient between two masked arrays
+/// Compute the correlation coefficient between two masked arrays.
+///
+/// Only pairs valid in both inputs contribute. Spearman uses average ranks
+/// for ties and Kendall uses the tie-adjusted tau-b coefficient.
 ///
 /// # Arguments
 /// * `x` - First masked array
@@ -351,85 +362,20 @@ where
                 return Ok(0.0);
             }
 
-            Ok(numerator / (x_var * y_var).sqrt())
+            // Keep the product of the two sums of squares from overflowing
+            // or underflowing when both variables use large or small units.
+            Ok((numerator / x_var.sqrt() / y_var.sqrt()).clamp(-1.0, 1.0))
         }
-        "spearman" => {
-            // Convert to ranks
-            let mut x_values: Vec<(f64, usize)> = valid_pairs
-                .iter()
-                .enumerate()
-                .map(|(i, (x, _))| ((*x).into(), i))
-                .collect();
-            let mut y_values: Vec<(f64, usize)> = valid_pairs
-                .iter()
-                .enumerate()
-                .map(|(i, (_, y))| ((*y).into(), i))
-                .collect();
-
-            x_values.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("Operation failed"));
-            y_values.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("Operation failed"));
-
-            let mut x_ranks = vec![0.0; valid_pairs.len()];
-            let mut y_ranks = vec![0.0; valid_pairs.len()];
-
-            for (rank, (_, original_idx)) in x_values.iter().enumerate() {
-                x_ranks[*original_idx] = rank as f64 + 1.0;
+        "spearman" | "kendall" => {
+            // Rank after applying the common mask, using the same tie
+            // handling as the unmasked correlation functions.
+            let xs = Array1::from_iter(valid_pairs.iter().map(|&(x, _)| x.into()));
+            let ys = Array1::from_iter(valid_pairs.iter().map(|&(_, y)| y.into()));
+            if method == "spearman" {
+                crate::spearman_r(&xs, &ys)
+            } else {
+                crate::kendall_tau(&xs, &ys, "b")
             }
-            for (rank, (_, original_idx)) in y_values.iter().enumerate() {
-                y_ranks[*original_idx] = rank as f64 + 1.0;
-            }
-
-            // Calculate Pearson correlation on ranks
-            let x_rank_mean = x_ranks.iter().sum::<f64>() / n;
-            let y_rank_mean = y_ranks.iter().sum::<f64>() / n;
-
-            let mut numerator = 0.0;
-            let mut x_var = 0.0;
-            let mut y_var = 0.0;
-
-            for (&x_rank, &y_rank) in x_ranks.iter().zip(y_ranks.iter()) {
-                let x_diff = x_rank - x_rank_mean;
-                let y_diff = y_rank - y_rank_mean;
-                numerator += x_diff * y_diff;
-                x_var += x_diff * x_diff;
-                y_var += y_diff * y_diff;
-            }
-
-            if x_var == 0.0 || y_var == 0.0 {
-                return Ok(0.0);
-            }
-
-            Ok(numerator / (x_var * y_var).sqrt())
-        }
-        "kendall" => {
-            // Kendall's tau
-            let mut concordant = 0;
-            let mut discordant = 0;
-
-            for i in 0..valid_pairs.len() {
-                for j in (i + 1)..valid_pairs.len() {
-                    let (x1, y1) = valid_pairs[i];
-                    let (x2, y2) = valid_pairs[j];
-
-                    let x1_f64 = x1.into();
-                    let y1_f64 = y1.into();
-                    let x2_f64 = x2.into();
-                    let y2_f64 = y2.into();
-
-                    let x_diff = x2_f64 - x1_f64;
-                    let y_diff = y2_f64 - y1_f64;
-
-                    if x_diff * y_diff > 0.0 {
-                        concordant += 1;
-                    } else if x_diff * y_diff < 0.0 {
-                        discordant += 1;
-                    }
-                    // Ties contribute 0
-                }
-            }
-
-            let total_pairs = valid_pairs.len() * (valid_pairs.len() - 1) / 2;
-            Ok((concordant - discordant) as f64 / total_pairs as f64)
         }
         _ => Err(StatsError::InvalidArgument(
             "Method must be one of 'pearson', 'spearman', or 'kendall'".to_string(),
@@ -533,7 +479,9 @@ where
     }
 
     let mean = masked_mean(maskedarray, None)?;
-    let std_dev = masked_std(maskedarray, 1, None)?;
+    // Standardize with the population second moment. The finite-sample
+    // correction is applied separately when bias is false.
+    let std_dev = masked_std(maskedarray, 0, None)?;
 
     if std_dev == 0.0 {
         return Ok(0.0);
@@ -591,7 +539,9 @@ where
     }
 
     let mean = masked_mean(maskedarray, None)?;
-    let std_dev = masked_std(maskedarray, 1, None)?;
+    // Standardize with the population second moment. The finite-sample
+    // correction is applied separately when bias is false.
+    let std_dev = masked_std(maskedarray, 0, None)?;
 
     if std_dev == 0.0 {
         return Err(StatsError::InvalidArgument(
@@ -628,7 +578,7 @@ where
 ///
 /// # Arguments
 /// * `maskedarray` - The masked array
-/// * `proportiontocut` - Fraction of values to trim from each end (0.0 to 0.5)
+/// * `proportiontocut` - Fraction to trim from each end, at least 0 and strictly below 0.5
 ///
 /// # Returns
 /// * Trimmed mean of valid values
@@ -665,4 +615,82 @@ where
     let sum: f64 = trimmed_values.iter().map(|&x| x.into()).sum();
 
     Ok(sum / trimmed_values.len() as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use approx::assert_relative_eq;
+    use scirs2_core::ndarray::array;
+
+    #[test]
+    fn masked_moments_use_population_variance() -> StatsResult<()> {
+        // The valid sample [0, 0, 0, 1] has variance 3/16.
+        let x = MaskedArray::new(
+            array![0.0, 0.0, 50.0, 0.0, 1.0],
+            array![true, true, false, true, true],
+        )?;
+        assert_relative_eq!(
+            masked_skew(&x, true)?,
+            2.0 / 3.0_f64.sqrt(),
+            epsilon = 1e-12
+        );
+        assert_relative_eq!(masked_skew(&x, false)?, 2.0, epsilon = 1e-12);
+        for (bias, pearson) in [(true, 7.0 / 3.0), (false, 7.0)] {
+            assert_relative_eq!(masked_kurtosis(&x, false, bias)?, pearson, epsilon = 1e-12);
+            assert_relative_eq!(
+                masked_kurtosis(&x, true, bias)?,
+                pearson - 3.0,
+                epsilon = 1e-12
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn masked_ranks_respect_ties_after_pairwise_deletion() -> StatsResult<()> {
+        // After masking, x = [1, 1, 3, 4] and y = [1, 2, 2, 3].
+        let x = MaskedArray::new(
+            array![1.0, 1.0, 11.0, 3.0, 4.0, 50.0],
+            array![true, true, false, true, true, true],
+        )?;
+        let y = MaskedArray::new(
+            array![1.0, 2.0, 10.0, 2.0, 3.0, 11.0],
+            array![true, true, true, true, true, false],
+        )?;
+        assert_relative_eq!(
+            masked_corrcoef(&x, &y, "spearman")?,
+            5.0 / 6.0,
+            epsilon = 1e-12
+        );
+        assert_relative_eq!(
+            masked_corrcoef(&x, &y, "kendall")?,
+            4.0 / 5.0,
+            epsilon = 1e-12
+        );
+        assert_relative_eq!(masked_corrcoef(&x, &x, "kendall")?, 1.0, epsilon = 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn masked_pearson_is_invariant_to_units() -> StatsResult<()> {
+        for scale in [1e-100_f64, 1e100] {
+            let x = MaskedArray::fromdata(array![1.0, 2.0, 3.0] * scale);
+            let y = MaskedArray::fromdata(array![3.0, 2.0, 1.0] * scale);
+            assert_relative_eq!(masked_corrcoef(&x, &y, "pearson")?, -1.0, epsilon = 1e-12);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn masked_reductions_check_axis_and_valid_count() -> StatsResult<()> {
+        let x = MaskedArray::new(array![1.0, 8.0, 3.0], array![true, false, true])?;
+        assert_eq!(masked_mean(&x, Some(0))?, 2.0);
+        assert_eq!(masked_var(&x, 1, None)?, 2.0);
+        assert!(masked_var(&x, 2, None).is_err());
+        assert!(masked_mean(&x, Some(1)).is_err());
+        assert!(masked_var(&x, 0, Some(1)).is_err());
+        assert!(masked_std(&x, 0, Some(1)).is_err());
+        Ok(())
+    }
 }
