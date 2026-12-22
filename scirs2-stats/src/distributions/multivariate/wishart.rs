@@ -12,67 +12,10 @@ use std::fmt::Debug;
 // Import helper functions from the multivariate module
 use super::normal::{compute_cholesky, compute_inverse_from_cholesky};
 
-/// Implementation of the natural logarithm of the gamma function
-/// This is a workaround for the unstable gamma function in Rust
-#[allow(dead_code)]
-fn lgamma(x: f64) -> f64 {
-    if x <= 0.0 {
-        panic!("lgamma requires positive input");
-    }
-
-    // For integers, we can use a simpler calculation
-    if x.fract() == 0.0 && x <= 20.0 {
-        let n = x as usize;
-        if n == 1 || n == 2 {
-            return 0.0; // ln(1) = 0
-        }
-
-        let mut result = 0.0;
-        for i in 2..n {
-            result += (i as f64).ln();
-        }
-        return result;
-    }
-
-    // For x = 0.5, we have Γ(0.5) = sqrt(π)
-    if (x - 0.5).abs() < 1e-10 {
-        return (std::f64::consts::PI.sqrt()).ln();
-    }
-
-    // For x > 1, use the recurrence relation: Γ(x+1) = x * Γ(x)
-    if x > 1.0 {
-        return (x - 1.0).ln() + lgamma(x - 1.0);
-    }
-
-    // For 0 < x < 1, use the reflection formula: Γ(x) * Γ(1-x) = π/sin(πx)
-    if x < 1.0 {
-        return (std::f64::consts::PI / (std::f64::consts::PI * x).sin()).ln() - lgamma(1.0 - x);
-    }
-
-    // Lanczos approximation for other values around 1
-    let p = [
-        676.5203681218851,
-        -1259.1392167224028,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507343278686905,
-        -0.13857109526572012,
-        9.984_369_578_019_572e-6,
-        1.5056327351493116e-7,
-    ];
-
-    let x_adj = x - 1.0;
-    let t = x_adj + 7.5;
-
-    let mut sum = 0.0;
-    for (i, &coef) in p.iter().enumerate() {
-        sum += coef / (x_adj + (i + 1) as f64);
-    }
-
-    let pi = std::f64::consts::PI;
-    let sqrt_2pi = (2.0 * pi).sqrt();
-
-    sqrt_2pi.ln() + sum.ln() + (x_adj + 0.5) * t.ln() - t
+// For A = L L^T, summing the log diagonals avoids overflowing or
+// underflowing a product before taking its logarithm.
+pub(super) fn log_det_from_cholesky(chol: &Array2<f64>) -> f64 {
+    2.0 * chol.diag().iter().map(|v| v.ln()).sum::<f64>()
 }
 
 /// Calculates the multivariate gamma function (natural log)
@@ -83,18 +26,12 @@ fn lgamma(x: f64) -> f64 {
 /// where p is the dimension and n is the degrees of freedom
 #[allow(dead_code)]
 pub fn lmultigamma(n: f64, p: usize) -> f64 {
-    // Calculate ln(π^(p(p-1)/4))
-    let pi = std::f64::consts::PI;
-    let term1 = (p * (p - 1)) as f64 / 4.0 * pi.ln();
-
-    // Calculate ln(∏ᵢ₌₁ᵖ Γ((n+1-i)/2))
-    let mut term2 = 0.0;
-    for i in 1..=p {
-        let arg = (n + 1.0 - i as f64) / 2.0;
-        term2 += lgamma(arg);
-    }
-
-    term1 + term2
+    let dim = p as f64;
+    let log_pi_term = dim * (dim - 1.0) / 4.0 * std::f64::consts::PI.ln();
+    log_pi_term
+        + (0..p)
+            .map(|i| statrs::function::gamma::ln_gamma((n - i as f64) / 2.0))
+            .sum::<f64>()
 }
 
 /// Wishart distribution structure
@@ -108,8 +45,8 @@ pub struct Wishart {
     pub dim: usize,
     /// Cholesky decomposition of the scale matrix
     scale_chol: Array2<f64>,
-    /// Determinant of the scale matrix
-    scale_det: f64,
+    /// Log determinant of the scale matrix
+    scale_log_det: f64,
 }
 
 impl Wishart {
@@ -162,21 +99,14 @@ impl Wishart {
             StatsError::DomainError("Scale matrix must be positive definite".to_string())
         })?;
 
-        // Compute determinant of the _scale matrix
-        let scale_det = {
-            let mut det = 1.0;
-            for i in 0..dim {
-                det *= scale_chol[[i, i]];
-            }
-            det * det // Square it since det(Σ) = det(L)^2
-        };
+        let scale_log_det = log_det_from_cholesky(&scale_chol);
 
         Ok(Wishart {
             scale: scale_owned,
             df,
             dim,
             scale_chol,
-            scale_det,
+            scale_log_det,
         })
     }
 
@@ -228,12 +158,7 @@ impl Wishart {
     where
         D: Data<Elem = f64>,
     {
-        // Calculate determinant of x
-        let mut x_det = 1.0;
-        for i in 0..self.dim {
-            x_det *= xchol[[i, i]];
-        }
-        x_det = x_det * x_det; // Square it since det(X) = det(L)^2
+        let x_log_det = log_det_from_cholesky(xchol);
 
         // Calculate trace(Σ^-1 X)
         let scale_inv = compute_inverse_from_cholesky(&self.scale_chol)
@@ -246,18 +171,13 @@ impl Wishart {
             }
         }
 
-        // Calculate log PDF
-        // ln(PDF) = -0.5 * [tr(Σ^-1 X) + n ln|Σ| + p ln 2 + 2 ln Γₚ(n/2)] + 0.5 * (n - p - 1) ln|X|
         let p = self.dim as f64;
         let n = self.df;
-
-        let term1 = -0.5 * trace;
-        let term2 = -0.5 * n * self.scale_det.ln();
-        let term3 = -0.5 * p * (2.0f64).ln();
-        let term4 = -lmultigamma(n, self.dim);
-        let term5 = 0.5 * (n - p - 1.0) * x_det.ln();
-
-        term1 + term2 + term3 + term4 + term5
+        0.5 * ((n - p - 1.0) * x_log_det
+            - trace
+            - n * self.scale_log_det
+            - n * p * std::f64::consts::LN_2)
+            - lmultigamma(n, self.dim)
     }
 
     /// Calculate the log probability density function (log PDF) at a given matrix point
@@ -627,6 +547,30 @@ mod tests {
         // Check pdf of non-positive definite matrix is zero
         let non_pd = array![[1.0, 2.0], [2.0, 1.0]];
         assert_eq!(wishart.pdf(&non_pd), 0.0);
+    }
+
+    #[test]
+    fn test_wishart_fractional_df_density() -> StatsResult<()> {
+        // scipy.stats.wishart with df = 6.5 and non-unit scale determinant.
+        let scale = array![[2.0, 0.5], [0.5, 1.0]];
+        let x = array![[1.5, 0.25], [0.25, 3.0]];
+        let dist = Wishart::new(scale, 6.5)?;
+        assert_relative_eq!(dist.logpdf(&x), -7.771358575904017, epsilon = 1e-12);
+        assert_relative_eq!(dist.pdf(&x), 0.0004216400475075596, max_relative = 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn test_wishart_scaled_identity_log_density() -> StatsResult<()> {
+        // For dimension 2 and df = 5 the density at identity with identity
+        // scale is exp(-1)/(24 pi). Scaling both arguments multiplies it by s^-3.
+        let at_identity = -1.0 - (24.0 * std::f64::consts::PI).ln();
+        for s in [1.0_f64, 1e-180, 1e180] {
+            let x = array![[s, 0.0], [0.0, s]];
+            let dist = Wishart::new(x.view(), 5.0)?;
+            assert_relative_eq!(dist.logpdf(&x), at_identity - 3.0 * s.ln(), epsilon = 1e-11);
+        }
+        Ok(())
     }
 
     #[test]

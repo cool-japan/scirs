@@ -9,7 +9,7 @@ use std::fmt::Debug;
 
 // Import helper functions from the multivariate module
 use super::normal::{compute_cholesky, compute_inverse_from_cholesky};
-use super::wishart::Wishart;
+use super::wishart::{lmultigamma, log_det_from_cholesky, Wishart};
 
 /// Inverse Wishart distribution structure
 #[derive(Debug, Clone)]
@@ -23,8 +23,8 @@ pub struct InverseWishart {
     /// Cholesky decomposition of the scale matrix
     #[allow(dead_code)]
     scale_chol: Array2<f64>,
-    /// Determinant of the scale matrix
-    scale_det: f64,
+    /// Log determinant of the scale matrix
+    scale_log_det: f64,
 }
 
 impl InverseWishart {
@@ -78,21 +78,14 @@ impl InverseWishart {
             StatsError::DomainError("Scale matrix must be positive definite".to_string())
         })?;
 
-        // Compute determinant of the _scale matrix
-        let scale_det = {
-            let mut det = 1.0;
-            for i in 0..dim {
-                det *= scale_chol[[i, i]];
-            }
-            det * det // Square it since det(Σ) = det(L)^2
-        };
+        let scale_log_det = log_det_from_cholesky(&scale_chol);
 
         Ok(InverseWishart {
             scale: scale_owned,
             df,
             dim,
             scale_chol,
-            scale_det,
+            scale_log_det,
         })
     }
 
@@ -136,20 +129,12 @@ impl InverseWishart {
         };
 
         // Compute the log PDF and exponentiate
-        self.logpdf_with_cholesky(x, &x_chol).exp()
+        self.logpdf_with_cholesky(&x_chol).exp()
     }
 
     /// Calculate the log PDF with precomputed Cholesky decomposition of x
-    fn logpdf_with_cholesky<D>(&self, x: &ArrayBase<D, Ix2>, xchol: &Array2<f64>) -> f64
-    where
-        D: Data<Elem = f64>,
-    {
-        // Calculate determinant of _x
-        let mut x_det = 1.0;
-        for i in 0..self.dim {
-            x_det *= xchol[[i, i]];
-        }
-        x_det = x_det * x_det; // Square it since det(X) = det(L)^2
+    fn logpdf_with_cholesky(&self, xchol: &Array2<f64>) -> f64 {
+        let x_log_det = log_det_from_cholesky(xchol);
 
         // Compute x_inv using its Cholesky decomposition
         let x_inv = compute_inverse_from_cholesky(xchol).expect("Failed to compute matrix inverse");
@@ -162,20 +147,13 @@ impl InverseWishart {
             }
         }
 
-        // Calculate log PDF
-        // ln(PDF) = -0.5 * [tr(Ψ·X^-1) + ln|Ψ| + p ln 2 + 2 ln Γₚ((n+p+1)/2)]
-        //           - 0.5 * (n + p + 1) ln|X|
-        // Note: For Inverse Wishart, we use n+p+1 as the effective degree of freedom
         let p = self.dim as f64;
         let n = self.df;
-
-        let term1 = -0.5 * trace;
-        let term2 = -0.5 * self.scale_det.ln();
-        let term3 = -0.5 * p * (2.0f64).ln();
-        let term4 = -super::wishart::lmultigamma(n, self.dim);
-        let term5 = -0.5 * (n + p + 1.0) * x_det.ln();
-
-        term1 + term2 + term3 + term4 + term5
+        0.5 * (n * self.scale_log_det
+            - (n + p + 1.0) * x_log_det
+            - trace
+            - n * p * std::f64::consts::LN_2)
+            - lmultigamma(n, self.dim)
     }
 
     /// Calculate the log probability density function (log PDF) at a given matrix point
@@ -218,7 +196,7 @@ impl InverseWishart {
         };
 
         // Compute the log PDF
-        self.logpdf_with_cholesky(x, &x_chol)
+        self.logpdf_with_cholesky(&x_chol)
     }
 
     /// Generate random samples from the distribution
@@ -493,6 +471,30 @@ mod tests {
         // Check pdf of non-positive definite matrix is zero
         let non_pd = array![[1.0, 2.0], [2.0, 1.0]];
         assert_eq!(inv_wishart.pdf(&non_pd), 0.0);
+    }
+
+    #[test]
+    fn test_inverse_wishart_fractional_df_density() -> StatsResult<()> {
+        // scipy.stats.invwishart with df = 6.5 and non-unit scale determinant.
+        let scale = array![[2.0, 0.5], [0.5, 1.0]];
+        let x = array![[1.5, 0.25], [0.25, 3.0]];
+        let dist = InverseWishart::new(scale, 6.5)?;
+        assert_relative_eq!(dist.logpdf(&x), -12.564921297555875, epsilon = 1e-12);
+        assert_relative_eq!(dist.pdf(&x), 3.4924002844695544e-6, max_relative = 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn test_inverse_wishart_scaled_identity_log_density() -> StatsResult<()> {
+        // For dimension 2 and df = 5 the density at identity with identity
+        // scale is exp(-1)/(24 pi). Scaling both arguments multiplies it by s^-3.
+        let at_identity = -1.0 - (24.0 * std::f64::consts::PI).ln();
+        for s in [1.0_f64, 1e-180, 1e180] {
+            let x = array![[s, 0.0], [0.0, s]];
+            let dist = InverseWishart::new(x.view(), 5.0)?;
+            assert_relative_eq!(dist.logpdf(&x), at_identity - 3.0 * s.ln(), epsilon = 1e-11);
+        }
+        Ok(())
     }
 
     #[test]
