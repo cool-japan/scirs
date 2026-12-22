@@ -9,73 +9,11 @@ use scirs2_core::ndarray::{
 };
 use scirs2_core::random::prelude::*;
 use scirs2_core::random::{ChiSquared, Distribution, Normal as RandNormal};
+use statrs::function::gamma::ln_gamma;
 use std::fmt::Debug;
 
 // Import the helper functions used by MultivariateNormal
 use super::normal::{compute_cholesky, compute_inverse_from_cholesky};
-
-// Implementation of the natural logarithm of the gamma function
-// This is a workaround for the unstable gamma function in Rust
-#[allow(dead_code)]
-fn lgamma(x: f64) -> f64 {
-    if x <= 0.0 {
-        panic!("lgamma requires positive input");
-    }
-
-    // For integers, we can use a simpler calculation
-    if x.fract() == 0.0 && x <= 20.0 {
-        let n = x as usize;
-        if n == 1 || n == 2 {
-            return 0.0; // ln(1) = 0
-        }
-
-        let mut result = 0.0;
-        for i in 2..n {
-            result += (i as f64).ln();
-        }
-        return result;
-    }
-
-    // For x = 0.5, we have Γ(0.5) = sqrt(π)
-    if (x - 0.5).abs() < 1e-10 {
-        return (std::f64::consts::PI.sqrt()).ln();
-    }
-
-    // For x > 1, use the recurrence relation: Γ(x+1) = x * Γ(x)
-    if x > 1.0 {
-        return (x - 1.0).ln() + lgamma(x - 1.0);
-    }
-
-    // For 0 < x < 1, use the reflection formula: Γ(x) * Γ(1-x) = π/sin(πx)
-    if x < 1.0 {
-        return (std::f64::consts::PI / (std::f64::consts::PI * x).sin()).ln() - lgamma(1.0 - x);
-    }
-
-    // Lanczos approximation for other values around 1
-    let p = [
-        676.5203681218851,
-        -1259.1392167224028,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507343278686905,
-        -0.13857109526572012,
-        9.984_369_578_019_572e-6,
-        1.5056327351493116e-7,
-    ];
-
-    let x_adj = x - 1.0;
-    let t = x_adj + 7.5;
-
-    let mut sum = 0.0;
-    for (i, &coef) in p.iter().enumerate() {
-        sum += coef / (x_adj + (i + 1) as f64);
-    }
-
-    let pi = std::f64::consts::PI;
-    let sqrt_2pi = (2.0 * pi).sqrt();
-
-    sqrt_2pi.ln() + sum.ln() + (x_adj + 0.5) * t.ln() - t
-}
 
 /// Multivariate Student's t-distribution structure
 #[derive(Debug, Clone)]
@@ -90,8 +28,8 @@ pub struct MultivariateT {
     pub df: f64,
     /// Cholesky decomposition of the scale matrix (lower triangular)
     cholesky_l: Array2<f64>,
-    /// Determinant of the scale matrix
-    scale_det: f64,
+    /// Log determinant of the scale matrix
+    log_scale_det: f64,
     /// Inverse of the scale matrix
     scale_inv: Array2<f64>,
 }
@@ -155,14 +93,9 @@ impl MultivariateT {
             StatsError::DomainError("Scale matrix must be positive definite".to_string())
         })?;
 
-        // For positive definite matrix, det(Σ) = det(L)^2 = prod(diag(L))^2
-        let scale_det = {
-            let mut det = 1.0;
-            for i in 0..dim {
-                det *= cholesky_l[[i, i]];
-            }
-            det * det // Square it since det(Σ) = det(L)^2
-        };
+        // log(det(Σ)) = 2 sum(log(diag(L))). The determinant itself may
+        // overflow or underflow even for a well-conditioned scale matrix.
+        let log_scale_det = 2.0 * cholesky_l.diag().iter().map(|x| x.ln()).sum::<f64>();
 
         // Compute inverse using Cholesky decomposition
         let scale_inv = compute_inverse_from_cholesky(&cholesky_l).map_err(|_| {
@@ -175,7 +108,7 @@ impl MultivariateT {
             dim,
             df,
             cholesky_l,
-            scale_det,
+            log_scale_det,
             scale_inv,
         })
     }
@@ -207,28 +140,7 @@ impl MultivariateT {
     where
         D: Data<Elem = f64>,
     {
-        if x.len() != self.dim {
-            return 0.0; // Return zero for invalid dimensions
-        }
-
-        let pi = std::f64::consts::PI;
-
-        // Calculate the constant part of the PDF
-        let gamma_term_num = lgamma((self.df + self.dim as f64) / 2.0).exp();
-        let gamma_term_denom = lgamma(self.df / 2.0).exp()
-            * lgamma(self.dim as f64 / 2.0).exp()
-            * self.df.powf(self.dim as f64 / 2.0);
-        let constant_factor = gamma_term_num
-            / (gamma_term_denom * pi.powf(self.dim as f64 / 2.0) * self.scale_det.sqrt());
-
-        // Calculate Mahalanobis distance: (x - μ)^T Σ^-1 (x - μ)
-        let diff = x - &self.mean;
-        let mahalanobis_squared = self.mahalanobis_distance_squared(&diff.view());
-
-        // PDF = C * [1 + (1/v) * dist]^(-(v+p)/2)
-        // where C is a normalization constant, v is df, p is dimension, and dist is Mahalanobis distance squared
-        constant_factor
-            * (1.0 + mahalanobis_squared / self.df).powf(-(self.df + self.dim as f64) / 2.0)
+        self.logpdf(x).exp()
     }
 
     /// Calculate the Mahalanobis distance squared: (x - μ)^T Σ^-1 (x - μ)
@@ -351,24 +263,25 @@ impl MultivariateT {
             return f64::NEG_INFINITY; // Return -∞ for invalid dimensions
         }
 
-        let pi = std::f64::consts::PI;
-
-        // Calculate the constant part of the log PDF
-        let gamma_term_num = lgamma((self.df + self.dim as f64) / 2.0);
-        let gamma_term_denom = lgamma(self.df / 2.0)
-            + lgamma(self.dim as f64 / 2.0)
-            + (self.dim as f64 / 2.0) * self.df.ln();
-        let log_const = gamma_term_num
-            - gamma_term_denom
-            - (self.dim as f64 / 2.0) * pi.ln()
-            - 0.5 * self.scale_det.ln();
-
-        // Calculate Mahalanobis distance: (x - μ)^T Σ^-1 (x - μ)
         let diff = x - &self.mean;
         let mahalanobis_squared = self.mahalanobis_distance_squared(&diff.view());
+        let half_dim = self.dim as f64 / 2.0;
+        let pi = std::f64::consts::PI;
 
-        // log(PDF) = log(C) - ((v+p)/2) * log(1 + (1/v) * dist)
-        log_const - ((self.df + self.dim as f64) / 2.0) * (1.0 + mahalanobis_squared / self.df).ln()
+        // At infinite degrees of freedom the law is multivariate normal.
+        if self.df == f64::INFINITY {
+            return -half_dim * (2.0 * pi).ln() - 0.5 * (self.log_scale_det + mahalanobis_squared);
+        }
+
+        // The normalization contains Γ((ν + k)/2) / Γ(ν/2). Work in log
+        // space so neither gamma value needs to be representable on its own.
+        let half_df = self.df / 2.0;
+        let exponent = half_df + half_dim;
+        let log_const = ln_gamma(exponent)
+            - ln_gamma(half_df)
+            - half_dim * (self.df.ln() + pi.ln())
+            - 0.5 * self.log_scale_det;
+        log_const - exponent * (mahalanobis_squared / self.df).ln_1p()
     }
 
     /// Get the dimension of the distribution
@@ -528,6 +441,40 @@ mod tests {
         let pdf = mvt.pdf(&x);
         let logpdf = mvt.logpdf(&x);
         assert_relative_eq!(logpdf.exp(), pdf, epsilon = 1e-7);
+    }
+
+    #[test]
+    fn test_mvt_fractional_and_large_df() {
+        // Γ(ν/2 + 1) / Γ(ν/2) = ν/2, so in two dimensions the density
+        // at the origin for identity scale is 1/(2π) for every ν > 0.
+        let expected = 1.0 / (2.0 * std::f64::consts::PI);
+        for df in [0.75, 500.0, f64::INFINITY] {
+            let dist =
+                MultivariateT::new(array![0.0, 0.0], Array2::eye(2), df).expect("valid parameters");
+            let x = array![0.0, 0.0];
+            assert_relative_eq!(dist.pdf(&x), expected, epsilon = 1e-12);
+            assert_relative_eq!(dist.logpdf(&x), expected.ln(), epsilon = 1e-12);
+        }
+    }
+
+    #[test]
+    fn test_mvt_three_dimensional_normalization() {
+        let dist = MultivariateT::new(array![0.0, 0.0, 0.0], Array2::eye(3), 4.0)
+            .expect("valid parameters");
+        let at_mode = 15.0 / (64.0 * std::f64::consts::PI);
+        let x = array![0.0, 1.0, 2.0];
+        let expected = at_mode * (1.0_f64 + 5.0 / 4.0).powf(-3.5);
+        assert_relative_eq!(dist.pdf(&x), expected, epsilon = 1e-14);
+        assert_relative_eq!(dist.logpdf(&x), expected.ln(), epsilon = 1e-13);
+    }
+
+    #[test]
+    fn test_mvt_large_scale_log_determinant() {
+        let scale = array![[1e200, 0.0], [0.0, 1e200]];
+        let x = array![0.0, 0.0];
+        let dist = MultivariateT::new(x.clone(), scale, 5.0).expect("positive definite");
+        let expected = -(2.0 * std::f64::consts::PI).ln() - 1e200_f64.ln();
+        assert_relative_eq!(dist.logpdf(&x), expected, epsilon = 1e-12);
     }
 
     #[test]
