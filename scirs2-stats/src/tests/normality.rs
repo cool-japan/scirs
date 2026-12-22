@@ -228,7 +228,9 @@ fn calculate_anderson_darling_p_value<F: Float + NumCast>(_asquared: F) -> F {
 
 /// Performs D'Agostino's K-squared test for normality.
 ///
-/// This test combines skewness and kurtosis to produce an omnibus test of normality.
+/// This test combines the D'Agostino skewness and Anscombe-Glynn kurtosis
+/// statistics. For exactly zero sample skewness, the skewness transform follows
+/// the convention of SciPy's skewtest.
 ///
 /// # Arguments
 ///
@@ -308,14 +310,9 @@ where
     // Combine the test statistics into the omnibus test
     let k2 = z1 * z1 + z2 * z2;
 
-    // Calculate the p-value (chi-square with 2 df)
-    let p_value = F::from(
-        1.0 - chi2_cdf(
-            <f64 as NumCast>::from(k2).expect("Failed to convert to float"),
-            2.0,
-        ),
-    )
-    .expect("Operation failed");
+    // For two degrees of freedom the chi-square survival function is
+    // exp(-K²/2). Evaluate it directly to preserve small probabilities.
+    let p_value = (-k2 / (F::one() + F::one())).exp();
 
     Ok((k2, p_value))
 }
@@ -326,8 +323,6 @@ fn calculate_dagostino_test_statistics<F>(g1: F, g2: F, n: usize) -> StatsResult
 where
     F: Float + NumCast + std::fmt::Display,
 {
-    let _n_f = F::from(n).expect("Failed to convert to float");
-
     // Calculations for skewness (g1)
     let g1_f64 = <f64 as NumCast>::from(g1).expect("Operation failed");
     let n_f64 = n as f64;
@@ -341,22 +336,32 @@ where
     let alpha = (2.0 / (omega2 - 1.0)).sqrt();
 
     let y = g1_f64 * ((n_f64 + 1.0) * (n_f64 + 3.0) / (6.0 * (n_f64 - 2.0))).sqrt();
+    // Match scipy.stats.skewtest for exactly symmetric samples.
+    let y = if y == 0.0 { 1.0 } else { y };
     let z1 = delta * (y / alpha).asinh();
 
-    // Calculations for kurtosis (g2)
+    // Anscombe & Glynn (1983), equations 1-5. The supplied g2 is excess
+    // kurtosis, so its null mean is 3(n-1)/(n+1) - 3.
     let g2_f64 = <f64 as NumCast>::from(g2).expect("Operation failed");
+    let n = n_f64;
+    let mean_g2 = -6.0 / (n + 1.0);
+    let var_g2 = 24.0 * n * (n - 2.0) * (n - 3.0) / ((n + 1.0).powi(2) * (n + 3.0) * (n + 5.0));
+    let standardized = (g2_f64 - mean_g2) / var_g2.sqrt();
 
-    // Anscombe & Glynn calculations for kurtosis
-    let mean_g2 = 6.0 / (n_f64 + 1.0);
-    let var_g2 = 24.0 * n_f64 * (n_f64 - 2.0) * (n_f64 - 3.0)
-        / ((n_f64 + 1.0).powi(2) * (n_f64 + 3.0) * (n_f64 + 5.0));
-    let std_g2 = var_g2.sqrt();
-
-    let a = 6.0 + 8.0 / std_g2 * (2.0 / std_g2 + (1.0 + 4.0 / std_g2.powi(2)).sqrt());
-    let cbrt_base =
-        (1.0 - 2.0 / a) * (1.0 + (g2_f64 - mean_g2) / std_g2 * (2.0 / (a - 4.0)).sqrt());
-    let z2 = cbrt_base.cbrt();
-    let z2 = (a - 2.0) / 2.0 * (z2 - 1.0 / z2);
+    // The shape parameter uses the skewness of the sampling distribution
+    // of kurtosis, distinct from its standard deviation.
+    let skew = 6.0 * (n * n - 5.0 * n + 2.0) / ((n + 7.0) * (n + 9.0))
+        * (6.0 * (n + 3.0) * (n + 5.0) / (n * (n - 2.0) * (n - 3.0))).sqrt();
+    let a = 6.0 + 8.0 / skew * (2.0 / skew + (1.0 + 4.0 / skew.powi(2)).sqrt());
+    let denominator = 1.0 + standardized * (2.0 / (a - 4.0)).sqrt();
+    let z2 = if denominator == 0.0 {
+        f64::NAN
+    } else {
+        // The real cube root also covers negative denominators.
+        let transformed = ((1.0 - 2.0 / a) / denominator).cbrt();
+        let variance = 2.0 / (9.0 * a);
+        (1.0 - variance - transformed) / variance.sqrt()
+    };
 
     Ok((
         F::from(z1).expect("Failed to convert to float"),
@@ -364,101 +369,51 @@ where
     ))
 }
 
-// Chi-square cumulative distribution function
-#[allow(dead_code)]
-fn chi2_cdf(x: f64, df: f64) -> f64 {
-    if x <= 0.0 {
-        return 0.0;
+#[cfg(test)]
+mod dagostino_tests {
+    use super::*;
+    use approx::assert_relative_eq;
+
+    #[test]
+    fn matches_scipy_normaltest() -> StatsResult<()> {
+        let mut x = Array1::<f64>::range(0.0, 20.0, 1.0);
+        let (stat, p) = dagostino_k2(&x.view())?;
+        assert_relative_eq!(stat, 3.992116190175702, epsilon = 1e-12);
+        assert_relative_eq!(p, 0.13586981489872588, epsilon = 1e-12);
+
+        x[19] = 30.0;
+        let (stat, p) = dagostino_k2(&x.view())?;
+        assert_relative_eq!(stat, 5.690800878570011, epsilon = 1e-12);
+        assert_relative_eq!(p, 0.058110992155953736, epsilon = 1e-12);
+        Ok(())
     }
 
-    // The Chi-square CDF is related to the incomplete gamma function
-    // P(x/2, df/2) where P is the regularized lower incomplete gamma function
-    let gamma_incomplete = lower_gamma_incomplete(df / 2.0, x / 2.0);
-    let gamma_complete = gamma_function(df / 2.0);
+    #[test]
+    fn preserves_small_chi_square_tails() -> StatsResult<()> {
+        let mut x = Array1::<f64>::zeros(50);
+        x[49] = 1.0;
+        let (stat, p) = dagostino_k2(&x.view())?;
+        assert_relative_eq!(stat, 112.24649953711294, epsilon = 1e-11);
+        assert_relative_eq!(
+            p,
+            4.2265140696523505e-25,
+            max_relative = 1e-11,
+            epsilon = 0.0
+        );
 
-    gamma_incomplete / gamma_complete
-}
-
-// Lower incomplete gamma function
-#[allow(dead_code)]
-fn lower_gamma_incomplete(s: f64, x: f64) -> f64 {
-    if x <= 0.0 {
-        return 0.0;
+        // Two equal-sized groups give a negative cube-root denominator.
+        x[49] = 0.0;
+        x.iter_mut().take(25).for_each(|v| *v = 1.0);
+        let (stat, p) = dagostino_k2(&x.view())?;
+        assert_relative_eq!(stat, 892.1954595986664, epsilon = 1e-9);
+        assert_relative_eq!(
+            p,
+            1.829016227148279e-194,
+            max_relative = 1e-9,
+            epsilon = 0.0
+        );
+        Ok(())
     }
-
-    // For small values of s, we can use the series expansion
-    if s < 1.0 {
-        let mut sum = 0.0;
-        let mut term = 1.0 / s;
-        let mut n = 1.0;
-
-        while n < 100.0 {
-            // Arbitrary limit
-            term *= x / (s + n);
-            let old_sum = sum;
-            sum += term;
-            if (sum - old_sum).abs() < 1e-10 {
-                break;
-            }
-            n += 1.0;
-        }
-
-        return x.powf(s) * (-x).exp() * sum;
-    }
-
-    // For larger s, we can use numerical integration
-    // Simple trapezoidal rule implementation
-    const N_STEPS: usize = 100;
-    let step = x / N_STEPS as f64;
-
-    let mut sum = 0.0;
-    for i in 0..N_STEPS {
-        let t1 = i as f64 * step;
-        let t2 = (i + 1) as f64 * step;
-
-        let y1 = t1.powf(s - 1.0) * (-t1).exp();
-        let y2 = t2.powf(s - 1.0) * (-t2).exp();
-
-        sum += (y1 + y2) * step / 2.0;
-    }
-
-    sum
-}
-
-// Gamma function approximation
-#[allow(dead_code)]
-fn gamma_function(x: f64) -> f64 {
-    if x <= 0.0 {
-        panic!("Gamma function not defined for non-positive values");
-    }
-
-    // For small values, use the reflection formula
-    if x < 0.5 {
-        return std::f64::consts::PI / ((std::f64::consts::PI * x).sin() * gamma_function(1.0 - x));
-    }
-
-    // Lanczos approximation for gamma function
-    let p = [
-        676.5203681218851,
-        -1259.1392167224028,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507343278686905,
-        -0.13857109526572012,
-        9.984_369_578_019_572e-6,
-        1.5056327351493116e-7,
-    ];
-
-    let z = x - 1.0;
-    let mut result = 0.999_999_999_999_809_9;
-
-    for (i, &p_val) in p.iter().enumerate() {
-        result += p_val / (z + (i + 1) as f64);
-    }
-
-    let t = z + p.len() as f64 - 0.5;
-
-    (2.0 * std::f64::consts::PI).sqrt() * t.powf(z + 0.5) * (-t).exp() * result
 }
 
 /// Performs the Kolmogorov-Smirnov two-sample test.
