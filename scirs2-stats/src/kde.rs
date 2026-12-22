@@ -144,80 +144,25 @@ impl Kernel {
 
     /// CDF of the kernel: integral of K(t) dt from -inf to u.
     fn cdf_kernel(&self, u: f64) -> f64 {
-        match self {
-            Kernel::Gaussian => scirs2_core::numeric::erf::norm_cdf(u),
-            Kernel::Epanechnikov => {
-                if u < -1.0 {
-                    0.0
-                } else if u > 1.0 {
-                    1.0
-                } else {
-                    0.5 + 0.75 * u - 0.25 * u * u * u
-                }
-            }
-            Kernel::Triangular => {
-                if u < -1.0 {
-                    0.0
-                } else if u < 0.0 {
-                    0.5 * (1.0 + u) * (1.0 + u)
-                } else if u <= 1.0 {
-                    1.0 - 0.5 * (1.0 - u) * (1.0 - u)
-                } else {
-                    1.0
-                }
-            }
-            Kernel::Uniform => {
-                if u < -1.0 {
-                    0.0
-                } else if u > 1.0 {
-                    1.0
-                } else {
-                    0.5 * (u + 1.0)
-                }
-            }
-            Kernel::Biweight => {
-                if u < -1.0 {
-                    0.0
-                } else if u > 1.0 {
-                    1.0
-                } else {
-                    let t = u;
-                    // Integral of 15/16 (1-t^2)^2 from -1 to u
-                    // = 15/16 * [t - 2t^3/3 + t^5/5] evaluated from -1 to u
-                    // At t=-1: -1 + 2/3 -1/5 = -8/15
-                    let val_u = t - 2.0 * t.powi(3) / 3.0 + t.powi(5) / 5.0;
-                    let val_neg1 = -1.0 + 2.0 / 3.0 - 1.0 / 5.0; // = -8/15
-                    (15.0 / 16.0) * (val_u - val_neg1)
-                }
-            }
-            Kernel::Triweight => {
-                if u < -1.0 {
-                    0.0
-                } else if u > 1.0 {
-                    1.0
-                } else {
-                    let t = u;
-                    // Integral of 35/32 (1-t^2)^3 from -1 to u
-                    // expand (1-t^2)^3 = 1 - 3t^2 + 3t^4 - t^6
-                    // antiderivative: t - t^3 + 3t^5/5 - t^7/7
-                    let anti =
-                        |x: f64| -> f64 { x - x.powi(3) + 3.0 * x.powi(5) / 5.0 - x.powi(7) / 7.0 };
-                    (35.0 / 32.0) * (anti(t) - anti(-1.0))
-                }
-            }
-            Kernel::Cosine => {
-                if u < -1.0 {
-                    0.0
-                } else if u > 1.0 {
-                    1.0
-                } else {
-                    // Integral of pi/4 cos(pi t/2) from -1 to u
-                    // = pi/4 * [2/pi sin(pi t/2)] from -1 to u
-                    // = 1/2 * (sin(pi u/2) - sin(-pi/2))
-                    // = 1/2 * (sin(pi u/2) + 1)
-                    0.5 * ((std::f64::consts::FRAC_PI_2 * u).sin() + 1.0)
-                }
-            }
+        // Integrate from the nearer endpoint to avoid subtracting nearly
+        // equal antiderivatives. The polynomial kernels are symmetric beta
+        // densities after mapping [-1, 1] to [0, 1].
+        let t = 0.5 * (1.0 - u.abs());
+        let tail = match self {
+            Kernel::Gaussian => return scirs2_core::numeric::erf::norm_cdf(u),
+            _ if u <= -1.0 => return 0.0,
+            _ if u >= 1.0 => return 1.0,
+            Kernel::Epanechnikov => t * t * (3.0 - 2.0 * t),
+            Kernel::Triangular => 2.0 * t * t,
+            Kernel::Uniform => t,
+            Kernel::Biweight => t.powi(3) * (10.0 + t * (6.0 * t - 15.0)),
+            Kernel::Triweight => t.powi(4) * (35.0 + t * (-84.0 + t * (70.0 - 20.0 * t))),
+            Kernel::Cosine => (std::f64::consts::FRAC_PI_2 * t).sin().powi(2),
+        };
+        if u > 0.0 {
+            1.0 - tail
+        } else {
+            tail
         }
     }
 }
@@ -275,7 +220,9 @@ impl KernelDensityEstimate {
 
     /// Create a weighted KDE.
     ///
-    /// `weights` must have the same length as `data` and all entries must be non-negative.
+    /// `weights` must have the same length as `data`. Weights must be finite
+    /// and non-negative, with at least one positive entry. Bandwidth selection
+    /// uses the same sample-based rule as the unweighted constructor.
     pub fn with_weights(data: &[f64], weights: &[f64], kernel: Kernel) -> StatsResult<Self> {
         if data.len() != weights.len() {
             return Err(StatsError::DimensionMismatch(format!(
@@ -284,22 +231,21 @@ impl KernelDensityEstimate {
                 weights.len()
             )));
         }
-        if weights.iter().any(|&w| w < 0.0) {
+        if weights.iter().any(|&w| !w.is_finite() || w < 0.0) {
             return Err(StatsError::InvalidArgument(
-                "Weights must be non-negative".to_string(),
+                "Weights must be finite and non-negative".to_string(),
             ));
         }
-        let bw = if data.len() < 2 {
-            1.0
-        } else {
-            silverman_bandwidth(data)
-        };
-        Ok(Self {
-            data: data.to_vec(),
-            bandwidth: bw,
-            kernel,
-            weights: Some(weights.to_vec()),
-        })
+        if !weights.iter().any(|&w| w > 0.0) {
+            return Err(StatsError::InvalidArgument(
+                "At least one weight must be positive".to_string(),
+            ));
+        }
+        // Keep even very small positive weights for support and leave-one-out
+        // folds in which the largest observation weight may be absent.
+        let mut kde = Self::new(data, kernel);
+        kde.weights = Some(weights.to_vec());
+        Ok(kde)
     }
 
     /// Return the selected bandwidth.
@@ -307,40 +253,38 @@ impl KernelDensityEstimate {
         self.bandwidth
     }
 
-    /// Evaluate the density estimate at a single point.
-    pub fn evaluate(&self, x: f64) -> f64 {
-        let n = self.data.len();
-        if n == 0 {
+    // A power-of-two divisor keeps sums finite without rounding ordinary
+    // weight ratios at a CDF plateau. Keep only the largest weight's exponent,
+    // using the smallest normal divisor if all weights are subnormal.
+    fn scaled_weights(weights: &[f64]) -> impl Iterator<Item = f64> + Clone + '_ {
+        let max = weights.iter().copied().fold(0.0, f64::max);
+        let scale = f64::from_bits(max.to_bits() & f64::INFINITY.to_bits()).max(f64::MIN_POSITIVE);
+        weights.iter().map(move |&w| w / scale)
+    }
+
+    // Average a component density or probability using the same mixing weights.
+    fn mixture(&self, component: impl Fn(f64) -> f64) -> f64 {
+        if self.data.is_empty() {
             return 0.0;
         }
-        let h = self.bandwidth;
-        let radius = self.kernel.support_radius();
-
-        match &self.weights {
-            None => {
-                let sum: f64 = self
-                    .data
-                    .iter()
-                    .filter(|&&xi| radius.is_infinite() || ((x - xi) / h).abs() <= radius)
-                    .map(|&xi| self.kernel.evaluate((x - xi) / h))
-                    .sum();
-                sum / (n as f64 * h)
-            }
-            Some(w) => {
-                let w_sum: f64 = w.iter().sum();
-                if w_sum <= 0.0 {
-                    return 0.0;
+        if let Some(weights) = &self.weights {
+            let mut sum = 0.0;
+            let mut total = 0.0;
+            for (&xi, w) in self.data.iter().zip(Self::scaled_weights(weights)) {
+                if w > 0.0 {
+                    sum += w * component(xi);
+                    total += w;
                 }
-                let sum: f64 = self
-                    .data
-                    .iter()
-                    .zip(w.iter())
-                    .filter(|(&xi, _)| radius.is_infinite() || ((x - xi) / h).abs() <= radius)
-                    .map(|(&xi, &wi)| wi * self.kernel.evaluate((x - xi) / h))
-                    .sum();
-                sum / (w_sum * h)
             }
+            sum / total
+        } else {
+            self.data.iter().copied().map(component).sum::<f64>() / self.data.len() as f64
         }
+    }
+
+    /// Evaluate the density estimate at a single point.
+    pub fn evaluate(&self, x: f64) -> f64 {
+        self.mixture(|xi| self.kernel.evaluate((x - xi) / self.bandwidth)) / self.bandwidth
     }
 
     /// Evaluate the density at multiple points (vectorised).
@@ -348,71 +292,52 @@ impl KernelDensityEstimate {
         xs.iter().map(|&x| self.evaluate(x)).collect()
     }
 
-    /// Leave-one-out log-likelihood of the data under the KDE.
-    ///
-    /// For each data point i, the density is estimated using all *other* points.
-    /// The returned value is sum_i ln f_{-i}(x_i).
+    /// Sum the log densities of the supplied test observations under the fitted KDE.
+    /// All training points contribute, even when a test value matches a training value.
     pub fn log_likelihood(&self, test_data: &[f64]) -> f64 {
-        let n = self.data.len();
-        if n < 2 {
-            return f64::NEG_INFINITY;
-        }
-        let h = self.bandwidth;
-        let radius = self.kernel.support_radius();
-
-        test_data
-            .iter()
-            .map(|&x| {
-                let sum: f64 = self
-                    .data
-                    .iter()
-                    .filter(|&&xj| {
-                        // For leave-one-out on the *training* data we skip exact matches below;
-                        // for external test data we use all training points.
-                        radius.is_infinite() || ((x - xj) / h).abs() <= radius
-                    })
-                    .map(|&xj| self.kernel.evaluate((x - xj) / h))
-                    .sum();
-                let density = sum / (n as f64 * h);
-                if density > 0.0 {
-                    density.ln()
-                } else {
-                    f64::NEG_INFINITY
-                }
-            })
-            .sum()
+        test_data.iter().map(|&x| self.log_density(x, None)).sum()
     }
 
-    /// Leave-one-out log-likelihood evaluated on the training data itself.
+    /// Sum the leave-one-out log densities of the training observations.
+    /// Each index is held out once. The bandwidth stays fixed and the remaining
+    /// fitting weights are renormalized in each fold.
     pub fn loo_log_likelihood(&self) -> f64 {
-        let n = self.data.len();
-        if n < 2 {
+        if self.data.len() < 2 {
             return f64::NEG_INFINITY;
         }
-        let h = self.bandwidth;
-        let radius = self.kernel.support_radius();
-
         self.data
             .iter()
             .enumerate()
-            .map(|(i, &xi)| {
-                let sum: f64 = self
-                    .data
-                    .iter()
-                    .enumerate()
-                    .filter(|&(j, &xj)| {
-                        j != i && (radius.is_infinite() || ((xi - xj) / h).abs() <= radius)
-                    })
-                    .map(|(_, &xj)| self.kernel.evaluate((xi - xj) / h))
-                    .sum();
-                let density = sum / ((n - 1) as f64 * h);
-                if density > 0.0 {
-                    density.ln()
-                } else {
-                    f64::NEG_INFINITY
-                }
-            })
+            .map(|(i, &x)| self.log_density(x, Some(i)))
             .sum()
+    }
+
+    fn log_density(&self, x: f64, exclude: Option<usize>) -> f64 {
+        // Both sums use the weights retained in this fold. Even when their
+        // ratio underflows, the log weights themselves remain finite.
+        let log_add = |a: f64, b: f64| a.max(b) + (-(a - b).abs()).exp().ln_1p();
+        let mut log_total = f64::NEG_INFINITY;
+        let mut log_sum = f64::NEG_INFINITY;
+        for (i, &xi) in self.data.iter().enumerate() {
+            let weight = self.weights.as_ref().map_or(1.0, |w| w[i]);
+            if weight == 0.0 || exclude == Some(i) {
+                continue;
+            }
+            let log_weight = weight.ln();
+            log_total = log_add(log_total, log_weight);
+            let u = (x - xi) / self.bandwidth;
+            let log_kernel = match self.kernel {
+                Kernel::Gaussian => (-0.5 * u) * u - 0.5 * std::f64::consts::TAU.ln(),
+                _ => self.kernel.evaluate(u).ln(),
+            };
+            if log_kernel != f64::NEG_INFINITY {
+                log_sum = log_add(log_sum, log_weight + log_kernel);
+            }
+        }
+        if log_total == f64::NEG_INFINITY {
+            return f64::NEG_INFINITY;
+        }
+        log_sum - log_total - self.bandwidth.ln()
     }
 
     /// Draw `n` random samples from the KDE.
@@ -439,21 +364,15 @@ impl KernelDensityEstimate {
         // Build cumulative weight vector for weighted sampling
         let cum_weights = match &self.weights {
             Some(w) => {
-                let total: f64 = w.iter().sum();
-                if total <= 0.0 {
-                    // Fallback to uniform
-                    (0..data_len)
-                        .map(|i| (i + 1) as f64 / data_len as f64)
-                        .collect::<Vec<_>>()
-                } else {
-                    let mut cw = Vec::with_capacity(data_len);
-                    let mut acc = 0.0;
-                    for &wi in w {
-                        acc += wi / total;
-                        cw.push(acc);
-                    }
-                    cw
+                let weights = Self::scaled_weights(w);
+                let total: f64 = weights.clone().sum();
+                let mut cw = Vec::with_capacity(data_len);
+                let mut acc = 0.0;
+                for wi in weights {
+                    acc += wi;
+                    cw.push(acc / total);
                 }
+                cw
             }
             None => (0..data_len)
                 .map(|i| (i + 1) as f64 / data_len as f64)
@@ -464,12 +383,7 @@ impl KernelDensityEstimate {
         for _ in 0..n {
             // Pick a data point according to weights
             let u: f64 = rng.gen_range(0.0..1.0);
-            let idx = match cum_weights
-                .binary_search_by(|cw| cw.partial_cmp(&u).unwrap_or(std::cmp::Ordering::Equal))
-            {
-                Ok(i) => i.min(data_len - 1),
-                Err(i) => i.min(data_len - 1),
-            };
+            let idx = cum_weights.partition_point(|&cw| cw <= u).min(data_len - 1);
 
             // Add noise from scaled kernel
             let noise = sample_from_kernel(&self.kernel, &mut rng) * h;
@@ -481,38 +395,12 @@ impl KernelDensityEstimate {
 
     /// Estimate the CDF at point `x` — i.e. integral of the KDE from -inf to x.
     pub fn cdf(&self, x: f64) -> f64 {
-        let n = self.data.len();
-        if n == 0 {
-            return 0.0;
-        }
-        let h = self.bandwidth;
-
-        match &self.weights {
-            None => {
-                let sum: f64 = self
-                    .data
-                    .iter()
-                    .map(|&xi| self.kernel.cdf_kernel((x - xi) / h))
-                    .sum();
-                sum / n as f64
-            }
-            Some(w) => {
-                let w_sum: f64 = w.iter().sum();
-                if w_sum <= 0.0 {
-                    return 0.0;
-                }
-                let sum: f64 = self
-                    .data
-                    .iter()
-                    .zip(w.iter())
-                    .map(|(&xi, &wi)| wi * self.kernel.cdf_kernel((x - xi) / h))
-                    .sum();
-                sum / w_sum
-            }
-        }
+        self.mixture(|xi| self.kernel.cdf_kernel((x - xi) / self.bandwidth))
     }
 
-    /// Estimate the p-th quantile (0 < p < 1) by inverting the CDF via bisection.
+    /// Invert the fitted CDF by bisection for probabilities in [0, 1].
+    /// Probabilities 0 and 1 return the limits of the support, which are
+    /// infinite for a Gaussian kernel.
     pub fn quantile(&self, p: f64) -> StatsResult<f64> {
         if !(0.0..=1.0).contains(&p) {
             return Err(StatsError::InvalidArgument(format!(
@@ -526,26 +414,61 @@ impl KernelDensityEstimate {
             ));
         }
 
-        // Determine search bounds
-        let min_val = self.data.iter().copied().fold(f64::INFINITY, f64::min);
-        let max_val = self.data.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let spread = (max_val - min_val).max(1.0);
-        let mut lo = min_val - 5.0 * self.bandwidth - spread;
-        let mut hi = max_val + 5.0 * self.bandwidth + spread;
+        let mut min = f64::INFINITY;
+        let mut max = f64::NEG_INFINITY;
+        for (i, &xi) in self.data.iter().enumerate() {
+            if self.weights.as_ref().is_some_and(|w| w[i] == 0.0) {
+                continue;
+            }
+            if !xi.is_finite() {
+                return Err(StatsError::InvalidArgument(
+                    "Quantile requires finite sample values".to_string(),
+                ));
+            }
+            min = min.min(xi);
+            max = max.max(xi);
+        }
+        let h = self.bandwidth;
+        if !h.is_finite() || h <= 0.0 {
+            return Err(StatsError::InvalidArgument(
+                "Quantile requires a finite positive bandwidth".to_string(),
+            ));
+        }
+        if p == 0.0 {
+            return Ok(min - h * self.kernel.support_radius());
+        }
+        if p == 1.0 {
+            return Ok(max + h * self.kernel.support_radius());
+        }
 
-        // Bisection to find x such that cdf(x) ~= p
-        for _ in 0..200 {
-            let mid = 0.5 * (lo + hi);
-            if self.cdf(mid) < p {
+        let target = p.min(1.0 - p);
+        // For t >= 0, Phi(-t) <= exp(-t^2 / 2). Bracket the requested
+        // tail for every component, including probabilities far below 1e-9.
+        let margin = if self.kernel == Kernel::Gaussian {
+            h * (-2.0 * target.ln()).sqrt()
+        } else {
+            h
+        };
+        let mut lo = (min - margin).max(-f64::MAX);
+        let mut hi = (max + margin).min(f64::MAX);
+        loop {
+            let mid = lo.midpoint(hi);
+            if mid == lo || mid == hi {
+                return Ok(hi);
+            }
+            let below = if p <= 0.5 {
+                self.cdf(mid) < p
+            } else {
+                // Every kernel is symmetric. Evaluate survival directly
+                // instead of subtracting a nearly unit CDF from one.
+                self.mixture(|xi| self.kernel.cdf_kernel((xi - mid) / h)) > target
+            };
+            if below {
                 lo = mid;
             } else {
                 hi = mid;
             }
-            if (hi - lo).abs() < 1e-12 {
-                break;
-            }
         }
-        Ok(0.5 * (lo + hi))
     }
 }
 
@@ -1308,6 +1231,100 @@ mod tests {
             "Median quantile should be near 5, got {}",
             q50
         );
+    }
+
+    #[test]
+    fn test_kde_gaussian_quantile_tails_and_scale() -> StatsResult<()> {
+        // With one observation at zero, the quantile divided by h is the
+        // standard normal quantile for every positive bandwidth.
+        for h in [1e-16, 1.0, 10.0] {
+            let kde = KernelDensityEstimate::with_bandwidth(&[0.0], h, Kernel::Gaussian);
+            assert!((kde.quantile(1e-100)? / h + 21.273453560965322).abs() < 1e-12);
+            assert!((kde.quantile(1.0 - 1e-12)? / h - 7.034486910047836).abs() < 1e-12);
+            assert_eq!(kde.quantile(0.0)?, f64::NEG_INFINITY);
+            assert_eq!(kde.quantile(1.0)?, f64::INFINITY);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_kde_compact_quantiles_and_weights() -> StatsResult<()> {
+        // Triweight on [-1, 1] is a shifted and scaled beta(4, 4).
+        let kde = KernelDensityEstimate::new(&[0.0], Kernel::Triweight);
+        assert!((kde.quantile(1e-12)? + 0.999177529823478).abs() < 1e-12);
+
+        let data = [-5.0, 0.0, 1.0, 10.0];
+        let weights = [0.0, 1e308, 1e308, 0.0];
+        let kde = KernelDensityEstimate::with_weights(&data, &weights, Kernel::Uniform)?;
+        let h = kde.bandwidth();
+        assert_eq!(kde.quantile(0.0)?, -h);
+        assert_eq!(kde.quantile(1.0)?, 1.0 + h);
+        assert_eq!(kde.cdf(100.0), 1.0);
+        assert!((kde.cdf(0.5) - 0.5).abs() < 1e-14);
+        for w in [0.0, f64::NAN, f64::INFINITY] {
+            assert!(KernelDensityEstimate::with_weights(&data, &[w; 4], Kernel::Uniform).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_kde_extreme_weights_preserve_support_and_folds() -> StatsResult<()> {
+        let data = [0.0, 1.0];
+        let weights = [1e308, 1e-300];
+        let compact = KernelDensityEstimate::with_weights(&data, &weights, Kernel::Uniform)?;
+        assert_eq!(compact.quantile(1.0)?, 1.0 + compact.bandwidth());
+
+        // A single point remains in each fold, so its weight cancels.
+        let gaussian = KernelDensityEstimate::with_weights(&data, &weights, Kernel::Gaussian)?;
+        let h = gaussian.bandwidth();
+        let expected = 2.0 * (Kernel::Gaussian.evaluate(1.0 / h) / h).ln();
+        assert!((gaussian.loo_log_likelihood() - expected).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn test_kde_quantile_at_weighted_plateau() -> StatsResult<()> {
+        let kde = KernelDensityEstimate::with_weights(
+            &[0.0, 0.0, 10.0],
+            &[2.0, 5.0, 1.0],
+            Kernel::Uniform,
+        )?;
+        // The left edge of the 7/8 plateau is h. Its right edge is 10 - h.
+        assert!((kde.quantile(0.875)? - kde.bandwidth()).abs() < 1e-14);
+        Ok(())
+    }
+
+    #[test]
+    fn test_kde_weighted_likelihoods() -> StatsResult<()> {
+        let kde = KernelDensityEstimate::with_weights(
+            &[0.0, 0.0, 2.0],
+            &[1.0, 3.0, 5.0],
+            Kernel::Gaussian,
+        )?;
+        let expected = kde.evaluate(0.0).ln() + kde.evaluate(2.0).ln();
+        assert!((kde.log_likelihood(&[0.0, 2.0]) - expected).abs() < 1e-13);
+
+        // The two zero observations are held out separately.
+        let h = kde.bandwidth();
+        let peak = Kernel::Gaussian.evaluate(0.0) / h;
+        let cross = Kernel::Gaussian.evaluate(2.0 / h) / h;
+        let loo = ((3.0 * peak + 5.0 * cross) / 8.0).ln()
+            + ((peak + 5.0 * cross) / 6.0).ln()
+            + cross.ln();
+        assert!((kde.loo_log_likelihood() - loo).abs() < 1e-13);
+        Ok(())
+    }
+
+    #[test]
+    fn test_kde_log_likelihood_singleton_and_far_tail() {
+        let kde = KernelDensityEstimate::new(&[0.0], Kernel::Gaussian);
+        let expected = -5000.0 - 0.5 * std::f64::consts::TAU.ln();
+        assert!((kde.log_likelihood(&[100.0]) - expected).abs() < 1e-12);
+        // Squaring u first would overflow even though -u^2/2 is finite.
+        assert!((kde.log_likelihood(&[1.4e154]) / -9.8e307 - 1.0).abs() < 1e-15);
+        assert_eq!(kde.loo_log_likelihood(), f64::NEG_INFINITY);
+        let finite = KernelDensityEstimate::new(&[0.0], Kernel::Uniform);
+        assert_eq!(finite.log_likelihood(&[2.0]), f64::NEG_INFINITY);
     }
 
     #[test]
