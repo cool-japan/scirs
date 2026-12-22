@@ -43,17 +43,17 @@ fn poly(c: &[f64], x: f64) -> f64 {
 }
 
 /// Normal quantile, algorithm AS 111 (Beasley & Springer, 1977), the routine
-/// `swilk` itself uses for the order-statistic medians `m_i`.
+/// used by SciPy 1.17's `swilk` for the order-statistic medians `m_i`.
 ///
 /// This is deliberately NOT the exact quantile
 /// (`scirs2_core::numeric::erf::norm_ppf`): AS 111 is part of the published
-/// algorithm as implemented in SciPy, whose coefficient corrections (`C1`,
+/// algorithm as implemented in SciPy 1.17, whose coefficient corrections (`C1`,
 /// `C2`) sit on top of it. Its relative error is up to ~5e-8 (absolute
 /// ~2e-7), but the exact quantile moves W by up to 1.2e-7 and
-/// p by up to 4e-7 relative against `scipy.stats.shapiro` (measured for
+/// p by up to 4e-7 relative against SciPy 1.17's `shapiro` (measured for
 /// n = 5000, Cauchy-tailed data), whereas with AS 111 the agreement is
 /// ~1e-14 for W.
-fn ppnd_as111(p: f64) -> f64 {
+pub(super) fn ppnd_as111(p: f64) -> f64 {
     const SPLIT: f64 = 0.42;
     const A: [f64; 4] = [
         2.50662823884,
@@ -91,7 +91,7 @@ fn ppnd_as111(p: f64) -> f64 {
 /// convention of AS R94 (`a_1 > 0` pairs with the smallest observation, i.e.
 /// the full antisymmetric vector is `(a_1, .., a_{n/2}, [0], -a_{n/2}, .., -a_1)`
 /// up to sign).
-fn coefficients(n: usize) -> Vec<f64> {
+fn coefficients(n: usize, quantile: fn(f64) -> f64) -> Vec<f64> {
     let nn2 = n / 2;
     if n == 3 {
         return vec![std::f64::consts::FRAC_1_SQRT_2];
@@ -99,7 +99,7 @@ fn coefficients(n: usize) -> Vec<f64> {
     let an = n as f64;
     let an25 = an + 0.25;
     let m: Vec<f64> = (1..=nn2)
-        .map(|i| ppnd_as111((i as f64 - 0.375) / an25))
+        .map(|i| quantile((i as f64 - 0.375) / an25))
         .collect();
     let summ2 = 2.0 * m.iter().map(|v| v * v).sum::<f64>();
     let ssumm2 = summ2.sqrt();
@@ -130,7 +130,7 @@ fn coefficients(n: usize) -> Vec<f64> {
 /// Errors: fewer than 3 or more than [`SWILK_MAX_N`] observations, a
 /// non-finite value, or a sample of zero range (all values equal; SciPy
 /// returns `(1, 1)` with a warning there, which is not a test result).
-pub(crate) fn swilk(x: &[f64]) -> StatsResult<(f64, f64)> {
+pub(super) fn swilk(x: &[f64], quantile: fn(f64) -> f64) -> StatsResult<(f64, f64)> {
     let n = x.len();
     if n < 3 {
         return Err(StatsError::InvalidArgument(format!(
@@ -165,7 +165,7 @@ pub(crate) fn swilk(x: &[f64]) -> StatsResult<(f64, f64)> {
         ));
     }
 
-    let a = coefficients(n);
+    let a = coefficients(n, quantile);
     let an = n as f64;
 
     // Full antisymmetric coefficient vector in R94's sign convention:
@@ -196,11 +196,15 @@ pub(crate) fn swilk(x: &[f64]) -> StatsResult<(f64, f64)> {
     // this way to avoid cancellation for W close to 1.
     let ssassx = (ssa * ssx).sqrt();
     let w1 = (ssassx - sax) * (ssassx + sax) / (ssa * ssx);
+    // Cauchy-Schwarz bounds W by one. Roundoff can make w1 slightly
+    // negative when the ordered values are proportional to the weights.
+    let w1 = w1.max(0.0);
     let w = 1.0 - w1;
 
     // Exact p-value for n = 3: (6/pi) (asin(sqrt(W)) - pi/3), written as
     // 1 - (6/pi) acos(sqrt(W)).
     if n == 3 {
+        let w = w.clamp(0.75, 1.0);
         let pw = 1.0 - 6.0 / std::f64::consts::PI * w.sqrt().acos();
         return Ok((w, pw.clamp(0.0, 1.0)));
     }
@@ -240,9 +244,41 @@ mod tests {
     }
 
     #[test]
+    fn scipy_1_18_normal_scores() {
+        use scirs2_core::ndarray::array;
+        let x = array![0.0_f64, 1.0, 2.0, 4.0, 8.0];
+        let y = array![0.0_f64, 1.0, 2.0, 3.0, 4.0, 8.0, 10.0, 31.0];
+        for (sample, expected_w, expected_p) in [
+            (x, 0.912400656158813, 0.4821505301733924),
+            (y, 0.716483224544839, 0.0034552128695779323),
+        ] {
+            let (w, p) = crate::shapiro_with_exact_quantiles(&sample.view())
+                .expect("nonconstant finite sample");
+            assert!((w - expected_w).abs() < 1e-12);
+            assert!((p - expected_p).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn exact_scores_share_validation_and_three_point_formula() {
+        use scirs2_core::ndarray::array;
+        for x in [
+            array![1.0_f64, 2.0],
+            array![2.0, 2.0, 2.0],
+            array![0.0, f64::NAN, 2.0],
+        ] {
+            assert!(crate::shapiro_with_exact_quantiles(&x.view()).is_err());
+        }
+        let x = array![0.0_f64, 1.0, 2.0];
+        let (w, p) = crate::shapiro_with_exact_quantiles(&x.view()).expect("three points");
+        assert!((0.75..=1.0).contains(&w));
+        assert!((0.0..=1.0).contains(&p));
+    }
+
+    #[test]
     fn coefficient_vector_has_unit_norm() {
         for n in [3usize, 4, 5, 6, 7, 10, 11, 12, 50, 51, 1000, 5000] {
-            let a = coefficients(n);
+            let a = coefficients(n, ppnd_as111);
             let norm2 = 2.0 * a.iter().map(|v| v * v).sum::<f64>();
             assert!((norm2 - 1.0).abs() < 1e-12, "n={n}: |a|^2 = {norm2}");
         }

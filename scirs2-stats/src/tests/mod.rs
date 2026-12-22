@@ -440,9 +440,9 @@ fn calculate_ks_p_value<F: Float + NumCast>(_ksstat: F, n: F) -> F {
 
 /// Perform a Shapiro-Wilk test for normality.
 ///
-/// Royston's algorithm AS R94, the routine behind `scipy.stats.shapiro`
-/// (W agrees with SciPy to about 1e-14 and the p-value to about 1e-10
-/// relative). This function and [`shapiro_wilk`] are the same test.
+/// Uses Royston's AS R94 with AS 111 normal scores as in SciPy 1.17.
+/// This function and [`shapiro_wilk`] are the same test. For the inverse
+/// normal scores used by SciPy 1.18, see [`shapiro_with_exact_quantiles`].
 ///
 /// # Arguments
 ///
@@ -483,12 +483,36 @@ where
     swilk_generic(x)
 }
 
-/// Shared entry of [`shapiro`] and [`shapiro_wilk`]: converts the sample to
-/// `f64`, runs the AS R94 kernel ([`swilk::swilk`]) and converts back.
-pub(crate) fn swilk_generic<F>(x: &ArrayView1<F>) -> StatsResult<(F, F)>
-where
-    F: Float + NumCast,
-{
+/// Perform the Shapiro-Wilk test with inverse normal scores as in SciPy 1.18.
+///
+/// This uses the normal quantile function for the order-statistic medians
+/// before Royston's corrections. [`shapiro`] and [`shapiro_wilk`] retain the
+/// AS 111 approximation for reproducibility with SciPy 1.17. The choice can
+/// affect both W and the p-value. The three-point formula is unchanged.
+///
+/// Returns `(W, p_value)`. As for [`shapiro`], the sample must contain
+/// 3 to 5000 finite values and have positive range.
+///
+/// ```
+/// use scirs2_core::ndarray::array;
+/// use scirs2_stats::shapiro_with_exact_quantiles;
+///
+/// let x = array![0.0_f64, 1.0, 2.0, 4.0, 8.0];
+/// let (w, _) = shapiro_with_exact_quantiles(&x.view()).expect("valid sample");
+/// assert!((w - 0.912400656158813).abs() < 1e-12);
+/// ```
+pub fn shapiro_with_exact_quantiles<F: Float + NumCast>(x: &ArrayView1<F>) -> StatsResult<(F, F)> {
+    shapiro_with_scores(x, scirs2_core::numeric::erf::norm_ppf)
+}
+
+pub(crate) fn swilk_generic<F: Float + NumCast>(x: &ArrayView1<F>) -> StatsResult<(F, F)> {
+    shapiro_with_scores(x, swilk::ppnd_as111)
+}
+
+fn shapiro_with_scores<F: Float + NumCast>(
+    x: &ArrayView1<F>,
+    quantile: fn(f64) -> f64,
+) -> StatsResult<(F, F)> {
     if x.is_empty() {
         return Err(StatsError::InvalidArgument(
             "Input array cannot be empty".to_string(),
@@ -503,7 +527,7 @@ where
                 "Shapiro-Wilk test input cannot be represented as f64".to_string(),
             )
         })?;
-    let (w, p) = swilk::swilk(&data)?;
+    let (w, p) = swilk::swilk(&data, quantile)?;
     let to_f = |v: f64| {
         F::from(v).ok_or_else(|| {
             StatsError::ComputationError(format!(
