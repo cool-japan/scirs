@@ -467,6 +467,11 @@ fn gamma_function(x: f64) -> f64 {
 /// two samples come from the same distribution, without making any assumptions
 /// about what that common distribution is.
 ///
+/// The p-value assumes a common continuous null distribution. When
+/// `x.len() * y.len() <= 1_000_000` it uses the exact permutation tail.
+/// Larger samples use the limiting Kolmogorov distribution. Tied values
+/// contribute a single jump to each CDF, but the null law is still continuous.
+///
 /// # Arguments
 ///
 /// * `x` - First sample
@@ -524,164 +529,158 @@ where
         }
     }
 
-    let n1 = x.len();
-    let n2 = y.len();
-    let n1_f = F::from(n1).expect("Failed to convert to float");
-    let n2_f = F::from(n2).expect("Failed to convert to float");
-
-    // Sort the data
-    let mut x_sorted = Vec::with_capacity(n1);
-    let mut y_sorted = Vec::with_capacity(n2);
-
-    for &val in x.iter() {
-        x_sorted.push(val);
-    }
-    for &val in y.iter() {
-        y_sorted.push(val);
-    }
-
-    x_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    y_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-    // Calculate empirical distribution functions
-    let mut ecdf_x = Vec::with_capacity(n1);
-    let mut ecdf_y = Vec::with_capacity(n2);
-
-    for (i, &val) in x_sorted.iter().enumerate() {
-        ecdf_x.push((
-            val,
-            F::from(i + 1).expect("Failed to convert to float") / n1_f,
-        ));
-    }
-    for (i, &val) in y_sorted.iter().enumerate() {
-        ecdf_y.push((
-            val,
-            F::from(i + 1).expect("Failed to convert to float") / n2_f,
+    if x.iter().chain(y.iter()).any(|v| v.is_nan()) {
+        return Err(StatsError::InvalidArgument(
+            "The two-sample KS test requires ordered observations".to_string(),
         ));
     }
 
-    // Combine samples to get all points where the ECDFs are evaluated
-    let mut all_points: Vec<F> = Vec::with_capacity(n1 + n2);
-    for &val in &x_sorted {
-        all_points.push(val);
-    }
-    for &val in &y_sorted {
-        all_points.push(val);
-    }
-    all_points.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    all_points.dedup();
+    let (n, m) = (x.len(), y.len());
+    let mut xs = x.to_vec();
+    let mut ys = y.to_vec();
+    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
-    // Calculate ECDFs at all points
-    let mut fx = F::zero();
-    let mut fy = F::zero();
-
-    let mut d_plus = F::zero(); // max(Fy - Fx), when Fy > Fx
-    let mut d_minus = F::zero(); // max(Fx - Fy), when Fx > Fy
-
-    let mut ix = 0;
-    let mut iy = 0;
-
-    for &point in &all_points {
-        // Update Fx (ECDF of x)
-        while ix < n1 && x_sorted[ix] <= point {
-            fx = F::from(ix + 1).expect("Failed to convert to float") / n1_f;
-            ix += 1;
+    // Measure both ECDFs after the entire jump at a shared value. Work on
+    // the integer lattice so equality at the tail boundary is exact.
+    let (mut i, mut j) = (0, 0);
+    let mut boundary = 0_u128;
+    while i < n || j < m {
+        let point = if j == m || (i < n && xs[i] <= ys[j]) {
+            xs[i]
+        } else {
+            ys[j]
+        };
+        while i < n && xs[i] <= point {
+            i += 1;
         }
-
-        // Update Fy (ECDF of y)
-        while iy < n2 && y_sorted[iy] <= point {
-            fy = F::from(iy + 1).expect("Failed to convert to float") / n2_f;
-            iy += 1;
+        while j < m && ys[j] <= point {
+            j += 1;
         }
-
-        // Update D+ and D-
-        // D+ measures if y values tend to be larger (Fy > Fx)
-        // D- measures if x values tend to be larger (Fx > Fy)
-        if fy > fx {
-            let diff = fy - fx;
-            if diff > d_plus {
-                d_plus = diff;
-            }
-        }
-
-        if fx > fy {
-            let diff = fx - fy;
-            if diff > d_minus {
-                d_minus = diff;
-            }
-        }
+        let left = i as u128 * m as u128;
+        let right = j as u128 * n as u128;
+        let gap = match alternative {
+            "greater" => left.saturating_sub(right),
+            "less" => right.saturating_sub(left),
+            _ => left.abs_diff(right),
+        };
+        boundary = boundary.max(gap);
     }
 
-    // Calculate the test statistic based on the alternative hypothesis
-    let d = match alternative {
-        // "less" - testing if x tends to have smaller values than y (x ≤ y)
-        // Reject when y has too many larger values (large D+)
-        "less" => d_plus,
-
-        // "greater" - testing if x tends to have larger values than y (x ≥ y)
-        // Reject when x has too many larger values (large D-)
-        "greater" => d_minus,
-
-        // "two-sided" - testing if distributions are different
-        // Reject when the largest difference in either direction is large
-        _ => d_plus.max(d_minus),
+    let cells = n as u128 * m as u128;
+    let d = boundary as f64 / cells as f64;
+    let two_sided = alternative == "two-sided";
+    let p = if boundary == 0 {
+        1.0
+    } else if cells <= 1_000_000 {
+        exact_ks_tail(n.max(m), n.min(m), boundary as usize, two_sided)
+    } else {
+        let z = d * (cells as f64 / (n as f64 + m as f64)).sqrt();
+        if two_sided {
+            kolmogorov_tail(z)
+        } else {
+            (-2.0 * z * z).exp()
+        }
     };
-
-    // Calculate p-value
-    let p_value = calculate_ks_2samp_p_value(d, n1, n2, alternative);
-
-    Ok((d, p_value))
+    let convert = |value| {
+        F::from(value).ok_or_else(|| {
+            StatsError::ComputationError(
+                "KS result cannot be represented in input type".to_string(),
+            )
+        })
+    };
+    Ok((convert(d)?, convert(p)?))
 }
 
-// Calculate the p-value for the two-sample KS test
-#[allow(dead_code)]
-fn calculate_ks_2samp_p_value<F: Float + NumCast>(
-    d: F,
-    n1: usize,
-    n2: usize,
-    alternative: &str,
-) -> F {
-    let d_f64 = <f64 as NumCast>::from(d).expect("Operation failed");
-    let n1_f64 = n1 as f64;
-    let n2_f64 = n2 as f64;
-
-    // Effective sample size
-    let n = (n1_f64 * n2_f64) / (n1_f64 + n2_f64);
-    let z = d_f64 * (n * 0.5).sqrt();
-
-    let p = if alternative == "two-sided" {
-        // Asymptotic p-value for two-sided test
-        // Using the Kolmogorov distribution
-        if z < 0.27 {
-            1.0
-        } else if z < 1.0 {
-            let z_sq = z * z;
-            let z_cb = z_sq * z;
-            let z_4 = z_cb * z;
-            let z_5 = z_4 * z;
-            let z_6 = z_5 * z;
-
-            1.0 - 2.506628275 * (z - (z_cb / 3.0) + (7.0 * z_5 / 90.0) - (z_6 / 42.0)).exp()
-        } else if z < 3.1 {
-            2.0 * (-2.0 * z * z).exp()
-        } else {
-            0.0
+// Condition on the final label of each path to (i, j). Store the probability
+// of *having crossed*, avoiding subtraction from one for very small tails.
+// Reversing the label sequence exchanges the two one-sided null laws.
+fn exact_ks_tail(n: usize, m: usize, boundary: usize, two_sided: bool) -> f64 {
+    let mut row = vec![0.0; m + 1];
+    for i in 0..=n {
+        for j in 0..=m {
+            let left = i * m;
+            let right = j * n;
+            if left >= right + boundary || (two_sided && right >= left + boundary) {
+                row[j] = 1.0;
+            } else if j > 0 {
+                row[j] = (i as f64 * row[j] + j as f64 * row[j - 1]) / (i + j) as f64;
+            }
         }
-    } else {
-        // One-sided test ("less" uses d_plus, "greater" uses d_minus --
-        // the caller already selected the appropriate one-sided statistic,
-        // so both directions share the same asymptotic tail-probability
-        // formula here).
-        //
-        // NOTE: this used to special-case "greater" as `1.0 - (-2*z*z).exp()`.
-        // That was wrong: at d=0 (z=0, i.e. no evidence at all in the tested
-        // direction) it returned p=0 (maximal evidence against the null)
-        // instead of p=1 (no evidence against the null). Confirmed against
-        // the independent sibling implementation `nonparametric::ks_2samp`,
-        // which uses this same unified formula for both one-sided cases.
-        (-2.0 * z * z).exp()
-    };
+    }
+    row[m].clamp(0.0, 1.0)
+}
 
-    // Ensure p-value is in [0, 1]
-    F::from(p.clamp(0.0, 1.0)).expect("Operation failed")
+// Complementary Jacobi theta series. For small z the transformed CDF
+// converges quickly. For larger z sum the upper tail directly.
+fn kolmogorov_tail(z: f64) -> f64 {
+    use std::f64::consts::PI;
+    if z == 0.0 {
+        return 1.0;
+    }
+    let mut sum = 0.0;
+    if z < 0.82 {
+        for k in 1..=16 {
+            let odd = (2 * k - 1) as f64;
+            let term = (-(PI * odd / z).powi(2) / 8.0).exp();
+            sum += term;
+            if term <= f64::EPSILON * sum {
+                break;
+            }
+        }
+        1.0 - (2.0 * PI).sqrt() * sum / z
+    } else {
+        for k in 1..=16 {
+            let term = (-2.0 * (k as f64 * z).powi(2)).exp();
+            sum += if k % 2 == 1 { term } else { -term };
+            if term <= f64::EPSILON * sum {
+                break;
+            }
+        }
+        2.0 * sum
+    }
+}
+
+#[cfg(test)]
+mod two_sample_regressions {
+    use super::*;
+    use scirs2_core::ndarray::array;
+
+    #[test]
+    fn direction_and_exact_tail_in_both_interfaces() {
+        let x = array![1.0_f64, 2.0, 3.0];
+        let y = array![4.0_f64, 5.0];
+        // Ten equally likely paths, one for each extreme order.
+        for (alt, d, p) in [
+            ("two-sided", 1.0, 0.2),
+            ("greater", 1.0, 0.1),
+            ("less", 0.0, 1.0),
+        ] {
+            let pair = ks_2samp(&x.view(), &y.view(), alt).expect("valid samples");
+            let result =
+                crate::nonparametric::ks_2samp(&x.view(), &y.view(), alt).expect("valid samples");
+            assert_eq!(pair, (result.statistic, result.pvalue));
+            assert_eq!(pair.0, d);
+            assert!((pair.1 - p).abs() < 1e-14);
+        }
+    }
+
+    #[test]
+    fn jumps_are_evaluated_after_all_ties() {
+        let x = array![0.0_f64, 1.0];
+        let y = array![0.0_f64, 0.0, 1.0, 1.0];
+        let result = crate::nonparametric::ks_2samp(&x.view(), &y.view(), "two-sided")
+            .expect("proportional samples");
+        assert_eq!((result.statistic, result.pvalue), (0.0, 1.0));
+        let bad = array![0.0_f64, f64::NAN];
+        assert!(ks_2samp(&x.view(), &bad.view(), "two-sided").is_err());
+    }
+
+    #[test]
+    fn exact_tail_does_not_cancel_and_limit_has_both_branches() {
+        // 2 / C(80, 40) and scipy.stats.kstwobign.sf at 0.5 and 2.
+        assert!((exact_ks_tail(40, 40, 1600, true) / 1.860340365603627e-23 - 1.0).abs() < 1e-12);
+        assert!((kolmogorov_tail(0.5) - 0.9639452436648751).abs() < 1e-14);
+        assert!((kolmogorov_tail(2.0) - 0.0006709252557796953).abs() < 1e-15);
+    }
 }
