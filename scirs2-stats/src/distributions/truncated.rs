@@ -480,7 +480,7 @@ pub struct TruncatedExponential<F: Float> {
     pub lower: F,
     /// Upper truncation bound
     pub upper: F,
-    /// Normalization: F(upper) - F(lower)
+    /// Probability mass of the residual interval [0, upper - lower].
     z: F,
 }
 
@@ -495,28 +495,28 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedExponential<F> {
     ///
     /// # Errors
     ///
-    /// Returns error if rate <= 0, lower < 0, or lower >= upper.
+    /// Returns an error if the rate or lower bound is nonfinite, the upper bound is NaN,
+    /// rate <= 0, lower < 0, or lower >= upper.
     pub fn new(rate: F, lower: F, upper: F) -> StatsResult<Self> {
-        if rate <= F::zero() {
+        if !rate.is_finite() || rate <= F::zero() {
             return Err(StatsError::InvalidArgument(
                 "rate must be positive".to_string(),
             ));
         }
-        if lower < F::zero() {
+        if !lower.is_finite() || lower < F::zero() {
             return Err(StatsError::InvalidArgument(
                 "lower bound must be >= 0 for exponential distribution".to_string(),
             ));
         }
-        if lower >= upper {
+        if upper.is_nan() || lower >= upper {
             return Err(StatsError::InvalidArgument(
                 "lower bound must be strictly less than upper bound".to_string(),
             ));
         }
 
-        // CDF of exponential: 1 - exp(-λx)
-        let cdf_lower = F::one() - (-rate * lower).exp();
-        let cdf_upper = F::one() - (-rate * upper).exp();
-        let z = cdf_upper - cdf_lower;
+        // By memorylessness, X - lower has the same exponential law on
+        // [0, upper - lower]. This also works when both original CDFs round to 1.
+        let z = -(-rate * (upper - lower)).exp_m1();
 
         if z <= F::zero() {
             return Err(StatsError::InvalidArgument(
@@ -537,7 +537,7 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedExponential<F> {
         if x < self.lower || x > self.upper {
             return F::zero();
         }
-        self.rate * (-self.rate * x).exp() / self.z
+        self.rate * (-self.rate * (x - self.lower)).exp() / self.z
     }
 
     /// Log-PDF of the truncated exponential at x.
@@ -545,7 +545,7 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedExponential<F> {
         if x < self.lower || x > self.upper {
             return F::neg_infinity();
         }
-        self.rate.ln() - self.rate * x - self.z.ln()
+        self.rate.ln() - self.rate * (x - self.lower) - self.z.ln()
     }
 
     /// CDF of the truncated exponential at x.
@@ -556,8 +556,7 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedExponential<F> {
         if x >= self.upper {
             return F::one();
         }
-        let cdf_lower = F::one() - (-self.rate * self.lower).exp();
-        ((F::one() - (-self.rate * x).exp()) - cdf_lower) / self.z
+        -(-self.rate * (x - self.lower)).exp_m1() / self.z
     }
 
     /// Inverse CDF (quantile function).
@@ -566,7 +565,7 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedExponential<F> {
     ///
     /// Returns error if p is outside [0, 1].
     pub fn ppf(&self, p: F) -> StatsResult<F> {
-        if p < F::zero() || p > F::one() {
+        if p.is_nan() || p < F::zero() || p > F::one() {
             return Err(StatsError::InvalidArgument(
                 "probability p must be in [0, 1]".to_string(),
             ));
@@ -577,10 +576,16 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedExponential<F> {
         if p == F::one() {
             return Ok(self.upper);
         }
-        // x = -ln(1 - (CDF(lower) + p*Z)) / rate
-        let cdf_lower = F::one() - (-self.rate * self.lower).exp();
-        let target_cdf = cdf_lower + p * self.z;
-        Ok(-(F::one() - target_cdf).ln() / self.rate)
+        // Near the upper endpoint form 1 - p*z as a sum of two positive
+        // terms, retaining the exponential tail even when z rounded to one.
+        let half = F::from(0.5).expect("0.5 is representable");
+        let log_tail = if p * self.z > half {
+            let width = self.upper - self.lower;
+            (F::one() - p + p * (-self.rate * width).exp()).ln()
+        } else {
+            (-p * self.z).ln_1p()
+        };
+        Ok((self.lower - log_tail / self.rate).min(self.upper))
     }
 
     /// Generate random samples using the inverse-CDF method.
@@ -607,49 +612,41 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedExponential<F> {
     }
 
     /// Mean of the truncated exponential.
-    ///
-    /// Formula: (1/λ) + (lower·exp(-λ·lower) - upper·exp(-λ·upper)) / Z  ─ simplified
     pub fn mean(&self) -> F {
-        // E[X | a ≤ X ≤ b] = (1/λ) + (a·e^{-λa} - b·e^{-λb}) / (e^{-λa} - e^{-λb})
-        //                        or equivalently using the normalization Z
-        let ea = (-self.rate * self.lower).exp();
-        let eb = (-self.rate * self.upper).exp();
-        let denom = ea - eb; // = Z / rate  (since Z = (1-eb) - (1-ea) = ea-eb)
-        if denom.abs() < F::from(1e-15).expect("F::from should not fail for 1e-15") {
-            // When interval is very short, mean ≈ midpoint
-            (self.lower + self.upper) / F::from(2.0).expect("F::from should not fail for 2.0")
-        } else {
-            F::one() / self.rate + (self.lower * ea - self.upper * eb) / denom
+        let width = self.upper - self.lower;
+        let u = self.rate * width;
+        if u.is_infinite() {
+            return self.lower + self.rate.recip();
         }
+        // For a short interval expand 1/u - 1/expm1(u) at zero.
+        if u < F::from(0.05).expect("constant") {
+            let c = |x| F::from(x).expect("constant");
+            let u2 = u * u;
+            let correction = c(1.0 / 12.0)
+                - u2 * (c(1.0 / 720.0) - u2 * (c(1.0 / 30240.0) - u2 * c(1.0 / 1209600.0)));
+            return self.lower + width * (c(0.5) - u * correction);
+        }
+        self.lower + (self.rate.recip() - width / u.exp_m1())
     }
 
     /// Variance of the truncated exponential.
     pub fn var(&self) -> F {
-        let mu = self.mean();
-        // Use E[X²] - (E[X])²; E[X²] via integration by parts
-        let ea = (-self.rate * self.lower).exp();
-        let eb = (-self.rate * self.upper).exp();
-        let denom = ea - eb;
-        if denom.abs() < F::from(1e-15).expect("F::from should not fail for 1e-15") {
-            let half_width =
-                (self.upper - self.lower) / F::from(2.0).expect("F::from should not fail for 2.0");
-            return half_width * half_width
-                / F::from(3.0).expect("F::from should not fail for 3.0");
+        let width = self.upper - self.lower;
+        let u = self.rate * width;
+        if u.is_infinite() {
+            return self.rate.recip().powi(2);
         }
-        let two_over_lam2 =
-            F::from(2.0).expect("F::from should not fail for 2.0") / (self.rate * self.rate);
-        let ex2 = two_over_lam2
-            + (self.lower * self.lower * ea - self.upper * self.upper * eb) / denom
-            + (F::from(2.0).expect("F::from should not fail for 2.0") / self.rate)
-                * (self.lower * ea - self.upper * eb)
-                / denom;
-        let var_raw = ex2 - mu * mu;
-        // Clamp to avoid floating-point negatives
-        if var_raw < F::zero() {
-            F::zero()
-        } else {
-            var_raw
+        // The variance is the negative rate derivative of the mean. Work
+        // entirely in the residual interval to avoid subtracting large moments.
+        if u < F::from(0.05).expect("constant") {
+            let c = |x| F::from(x).expect("constant");
+            let u2 = u * u;
+            let factor = c(1.0 / 12.0)
+                - u2 * (c(1.0 / 240.0) - u2 * (c(1.0 / 6048.0) - u2 * c(1.0 / 172800.0)));
+            return width * (width * factor);
         }
+        let ratio = u / self.z * (-(u / F::from(2.0).expect("constant"))).exp();
+        (F::one() - ratio * ratio) / self.rate / self.rate
     }
 }
 
@@ -1440,6 +1437,33 @@ mod tests {
     }
 
     // --- TruncatedExponential tests ---
+
+    #[test]
+    fn test_truncated_exponential_tail_translation() {
+        // scipy.stats.truncexpon(3, loc=1000). The two original CDFs both
+        // round to one, although the conditional distribution is well-defined.
+        let dist = TruncatedExponential::new(1.0_f64, 1000.0, 1003.0).expect("valid tail");
+        assert!((dist.pdf(1000.0) - 1.052395696491256).abs() < 1e-14);
+        assert!((dist.logpdf(1000.0) - 0.051069180942701596).abs() < 1e-14);
+        let median = dist.ppf(0.5).expect("valid probability");
+        assert!((median - 1000.6445598289862).abs() < 1e-12);
+        assert!((dist.cdf(median) - 0.5).abs() < 1e-12);
+        assert!((dist.mean() - 1000.8428129105262).abs() < 1e-12);
+        assert!((dist.var() - 0.5037309504814621).abs() < 1e-14);
+    }
+
+    #[test]
+    fn test_truncated_exponential_narrow_and_unbounded() {
+        let width = 1e-8_f64;
+        let dist = TruncatedExponential::new(1.0, 0.0, width).expect("narrow interval");
+        assert!((dist.mean() / width - (0.5 - width / 12.0)).abs() < 1e-15);
+        assert!((dist.var() / width.powi(2) - 1.0 / 12.0).abs() < 1e-15);
+        let tail = TruncatedExponential::new(2.0, 40.0, f64::INFINITY).expect("open tail");
+        assert_eq!(tail.mean(), 40.5);
+        assert_eq!(tail.var(), 0.25);
+        assert_eq!(tail.ppf(1.0).expect("endpoint"), f64::INFINITY);
+        assert!(tail.ppf(f64::NAN).is_err());
+    }
 
     #[test]
     fn test_truncated_exponential_pdf_bounds() {
