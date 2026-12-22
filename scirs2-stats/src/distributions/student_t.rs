@@ -9,7 +9,7 @@ use scirs2_core::ndarray::Array1;
 use scirs2_core::numeric::{Float, NumCast};
 use scirs2_core::random::prelude::*;
 use scirs2_core::random::{Distribution, StudentT as RandStudentT};
-use statrs::function::beta::{beta_reg, inv_beta_reg};
+use statrs::function::beta::{beta_reg, inv_beta_reg, ln_beta};
 use statrs::function::gamma::{digamma, ln_gamma};
 use std::f64::consts::PI;
 
@@ -17,6 +17,51 @@ use std::f64::consts::PI;
 #[inline(always)]
 fn const_f64<F: Float + NumCast>(value: f64) -> F {
     F::from(value).expect("Failed to convert constant to target float type")
+}
+
+/// Standardized CDF. Near the mode, df/(df+t²) rounds to one even
+/// when the mass between zero and t is much larger than machine epsilon.
+fn standard_cdf(t: f64, df: f64) -> f64 {
+    if t.is_nan() || df.is_nan() {
+        return f64::NAN;
+    }
+    let sq = t * t;
+    if sq <= 1.0 && sq < df {
+        let central = beta_reg(0.5, df / 2.0, sq / (df + sq));
+        return 0.5 + 0.5 * central.copysign(t);
+    }
+    let tail = 0.5 * beta_reg(df / 2.0, 0.5, df / (df + sq));
+    if t < 0.0 {
+        tail
+    } else {
+        1.0 - tail
+    }
+}
+
+/// For I_y(a,b) = p, return sqrt(y / (1-y)). The inverse beta solver
+/// uses an absolute tolerance in y. Very small y needs a relative estimate.
+fn inverse_beta_odds(a: f64, b: f64, p: f64) -> f64 {
+    // At zero I_y = y^a / (a B(a,b)) * (1 + a(1-b)y/(a+1) + O(y²)).
+    // Keep the square root representable even when y itself underflows.
+    let log_beta = ln_beta(a, b);
+    let log_z = (p.ln() + a.ln() + log_beta) / a;
+    let z = log_z.exp();
+    if z * (1.0 + b) < f64::EPSILON.sqrt() {
+        return (0.5 * log_z).exp() * (1.0 + 0.5 * z * (a + b) / (a + 1.0));
+    }
+    let y = inv_beta_reg(a, b, p);
+    let odds = (y / (1.0 - y)).sqrt();
+    // Near either endpoint an absolute error in y can still be large
+    // relative to y or 1-y. Refine log(odds) with a single Newton step.
+    // dI_y / dlog(odds) = 2 y^a (1-y)^b / B(a,b).
+    if y > 0.0 && y < 1.0 {
+        let residual = beta_reg(a, b, y) - p;
+        let step = 0.5 * residual * (log_beta - a * y.ln() - b * (-y).ln_1p()).exp();
+        if step.abs() < 0.5 {
+            return odds * (-step).exp();
+        }
+    }
+    odds
 }
 
 /// Student's t distribution structure
@@ -171,41 +216,18 @@ impl<F: Float + NumCast + Send + Sync + 'static + std::fmt::Display> StudentT<F>
     /// ```
     #[inline]
     pub fn cdf(&self, x: F) -> F {
-        // Standardize the variable
-        let x_std = (x - self.loc) / self.scale;
+        self.probability(x, false)
+    }
 
-        // Handle NaN
-        if x_std.is_nan() {
+    fn probability(&self, x: F, upper: bool) -> F {
+        let (Some(t), Some(df)) = (
+            <f64 as NumCast>::from((x - self.loc) / self.scale),
+            <f64 as NumCast>::from(self.df),
+        ) else {
             return F::nan();
-        }
-
-        // Handle infinities
-        if x_std == F::infinity() {
-            return F::one();
-        }
-        if x_std == F::neg_infinity() {
-            return F::zero();
-        }
-
-        // For t-distribution, CDF at 0 is exactly 0.5 by symmetry
-        if x_std == F::zero() {
-            return const_f64::<F>(0.5);
-        }
-
-        // Convert to f64 for statrs beta_reg computation
-        let x_f64: f64 = NumCast::from(x_std).unwrap_or(0.0);
-        let df_f64: f64 = NumCast::from(self.df).unwrap_or(1.0);
-
-        // Regularized incomplete beta function approach:
-        // h = df / (df + x^2)
-        // ib = 0.5 * I_h(df/2, 0.5)
-        // CDF = ib if x <= 0, 1 - ib if x > 0
-        let h = df_f64 / (df_f64 + x_f64 * x_f64);
-        let ib = 0.5 * beta_reg(df_f64 / 2.0, 0.5, h);
-
-        let result = if x_f64 <= 0.0 { ib } else { 1.0 - ib };
-
-        const_f64::<F>(result)
+        };
+        let value = standard_cdf(if upper { -t } else { t }, df);
+        F::from(value).unwrap_or_else(F::nan)
     }
 
     /// Survival function `P(X > x) = 1 - CDF(x)`, evaluated directly.
@@ -214,27 +236,7 @@ impl<F: Float + NumCast + Send + Sync + 'static + std::fmt::Display> StudentT<F>
     /// (e.g. beyond ~8 standard deviations for a normal), so the upper tail is
     /// computed from its own closed or regularized form instead.
     pub fn sf(&self, x: F) -> F {
-        let (Some(t), Some(df)) = (
-            <f64 as NumCast>::from((x - self.loc) / self.scale),
-            <f64 as NumCast>::from(self.df),
-        ) else {
-            return F::nan();
-        };
-        if t.is_nan() || df.is_nan() {
-            return F::nan();
-        }
-        if t == f64::INFINITY {
-            return F::zero();
-        }
-        if t == f64::NEG_INFINITY {
-            return F::one();
-        }
-        // One tail is 0.5 * I_{df/(df+t^2)}(df/2, 1/2); take it directly for
-        // t > 0 and its complement (no cancellation: it is >= 0.5) otherwise.
-        let h = (df / (df + t * t)).clamp(0.0, 1.0);
-        let tail = 0.5 * beta_reg(df / 2.0, 0.5, h);
-        let sf = if t > 0.0 { tail } else { 1.0 - tail };
-        F::from(sf.clamp(0.0, 1.0)).unwrap_or_else(F::nan)
+        self.probability(x, true)
     }
 
     /// Inverse survival function: the `x` with `sf(x) = q`.
@@ -443,19 +445,18 @@ impl<F: Float + NumCast + Send + Sync + 'static + std::fmt::Display> ContinuousD
         let p_f64: f64 = NumCast::from(p).unwrap_or(0.5);
         let df_f64: f64 = NumCast::from(self.df).unwrap_or(1.0);
 
-        // Use inverse beta regularized function:
-        // p1 = min(p, 1-p)
-        // y = inv_beta_reg(df/2, 0.5, 2*p1)
-        // t = sqrt(df * (1-y) / y)
-        // sign from p >= 0.5
-        let p1 = p_f64.min(1.0 - p_f64);
-        let y = inv_beta_reg(df_f64 / 2.0, 0.5, 2.0 * p1);
-
-        let t_value = if y == 0.0 {
-            // Edge case: y=0 means infinite quantile
-            f64::INFINITY
+        if p_f64.is_nan() || df_f64.is_nan() {
+            return Ok(F::nan());
+        }
+        // Invert the mass between zero and |t| near the median, and
+        // the smaller tail further out. Both avoid subtracting y from one
+        // when the inverse beta variate would round to one.
+        let tail = p_f64.min(1.0 - p_f64);
+        let central = 1.0 - 2.0 * tail;
+        let t_value = if central <= 0.5_f64.min(df_f64) {
+            df_f64.sqrt() * inverse_beta_odds(0.5, df_f64 / 2.0, central)
         } else {
-            (df_f64 * (1.0 - y) / y).sqrt()
+            df_f64.sqrt() / inverse_beta_odds(df_f64 / 2.0, 0.5, 2.0 * tail)
         };
 
         let signed_t = if p_f64 >= 0.5 { t_value } else { -t_value };
@@ -577,6 +578,40 @@ mod tests {
             let p_roundtrip = t5.cdf(x);
             assert_relative_eq!(p_roundtrip, p, epsilon = 1e-6);
         }
+    }
+
+    #[test]
+    fn test_student_t_probabilities_near_mode() {
+        // Student t with one degree of freedom is Cauchy.
+        let dist = StudentT::new(1.0_f64, 0.0, 1.0).expect("valid parameters");
+        for x in [-1e-8_f64, 1e-8] {
+            let mass = x.atan() / std::f64::consts::PI;
+            assert!((dist.cdf(x) - (0.5 + mass)).abs() < 2e-16);
+            assert!((dist.sf(x) - (0.5 - mass)).abs() < 2e-16);
+            let p = 0.5 + x;
+            let quantile = ((p - 0.5) * std::f64::consts::PI).tan();
+            assert!((dist.ppf(p).expect("valid p") - quantile).abs() < 1e-20);
+            assert!((dist.isf(p).expect("valid p") + quantile).abs() < 1e-20);
+        }
+    }
+
+    #[test]
+    fn test_student_t_small_inverse_beta_argument() {
+        let dist = StudentT::new(0.5_f64, 0.0, 1.0).expect("valid parameters");
+        let p = 1e-5;
+        let x = dist.ppf(p).expect("valid p");
+        // scipy.stats.t.ppf(1e-5, 0.5)
+        assert!((x / -1028491156.3163396 - 1.0).abs() < 1e-11);
+        assert!((dist.cdf(x) - p).abs() < 1e-17);
+        assert!((dist.sf(-x) - p).abs() < 1e-17);
+    }
+
+    #[test]
+    fn test_student_t_inverse_large_degrees_of_freedom() {
+        let dist = StudentT::new(10000.0_f64, 0.0, 1.0).expect("valid parameters");
+        let q = dist.isf(0.1).expect("valid probability");
+        assert!((q - 1.2816362297304775).abs() < 1e-10);
+        assert!((dist.sf(q) - 0.1).abs() < 1e-10);
     }
 
     #[test]
