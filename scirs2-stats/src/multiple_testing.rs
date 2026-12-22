@@ -367,13 +367,12 @@ pub fn sidak(pvalues: &[f64], alpha: f64) -> StatsResult<MultipleCorrectionResul
     let corrected: Vec<f64> = pvalues
         .iter()
         .map(|&p| {
-            // 1 - (1 - p)^m, but handle edge cases
-            if p >= 1.0 {
-                1.0
-            } else if p <= 0.0 {
-                0.0
+            if m == 1.0 || p == 0.0 || p == 1.0 {
+                p
             } else {
-                (1.0 - (1.0 - p).powf(m)).min(1.0)
+                // Evaluate 1 - (1 - p)^m without rounding either subtraction
+                // to zero for small probabilities.
+                -(m * (-p).ln_1p()).exp_m1()
             }
         })
         .collect();
@@ -589,6 +588,20 @@ mod tests {
         let result2 = sidak(&pvals2, 0.05).expect("Sidak failed");
         // 1 - (1 - 0.01)^2 = 1 - 0.99^2 = 1 - 0.9801 = 0.0199
         assert!((result2.pvalues_corrected[0] - 0.0199).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_sidak_tiny_pvalue_and_rejection() -> StatsResult<()> {
+        // For two tests the adjusted value is 2p - p^2. Here 1 - p
+        // rounds to 1, but the adjusted probability is still positive.
+        let p = 1e-20_f64;
+        let result = sidak(&[p, 0.1], 1.5 * p)?;
+        let expected = 2.0 * p - p * p;
+        assert!((result.pvalues_corrected[0] / expected - 1.0).abs() < 1e-14);
+        assert!(!result.reject[0]);
+        assert_eq!(sidak(&[p], 0.05)?.pvalues_corrected, vec![p]);
+        assert_eq!(sidak(&[0.0, 1.0], 0.05)?.pvalues_corrected, vec![0.0, 1.0]);
+        Ok(())
     }
 
     #[test]
