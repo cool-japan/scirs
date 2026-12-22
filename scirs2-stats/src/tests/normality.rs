@@ -12,9 +12,9 @@ use scirs2_core::numeric::{Float, NumCast};
 /// The Shapiro-Wilk test tests the null hypothesis that the data was drawn from a
 /// normal distribution.
 ///
-/// Royston's algorithm AS R94, the routine behind `scipy.stats.shapiro`
-/// (W agrees with SciPy to about 1e-14 and the p-value to about 1e-10
-/// relative); [`crate::shapiro`] is the same test.
+/// Uses Royston's AS R94 with AS 111 normal scores as in SciPy 1.17.
+/// [`crate::shapiro`] is the same test. For the inverse normal scores used
+/// by SciPy 1.18, see [`crate::shapiro_with_exact_quantiles`].
 ///
 /// # Arguments
 ///
