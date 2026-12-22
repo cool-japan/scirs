@@ -881,6 +881,9 @@ fn ks_pvalue(d: f64, n: f64, alternative: &str) -> f64 {
 ///
 /// Tests whether two samples come from the same distribution.
 ///
+/// Uses the same directional CDF convention and exact or asymptotic
+/// tail calculation as [`crate::ks_2samp`].
+///
 /// # Arguments
 ///
 /// * `x` - First sample
@@ -914,97 +917,10 @@ pub fn ks_2samp<F>(
 where
     F: Float + std::iter::Sum<F> + NumCast + std::fmt::Display,
 {
-    if x.is_empty() || y.is_empty() {
-        return Err(StatsError::InvalidArgument(
-            "Input arrays cannot be empty".to_string(),
-        ));
-    }
-    if !["two-sided", "less", "greater"].contains(&alternative) {
-        return Err(StatsError::InvalidArgument(format!(
-            "alternative must be 'two-sided', 'less', or 'greater', got '{}'",
-            alternative
-        )));
-    }
-
-    let n1 = x.len();
-    let n2 = y.len();
-
-    let mut xs: Vec<f64> = x
-        .iter()
-        .map(|&v| <f64 as NumCast>::from(v).unwrap_or(0.0))
-        .collect();
-    let mut ys: Vec<f64> = y
-        .iter()
-        .map(|&v| <f64 as NumCast>::from(v).unwrap_or(0.0))
-        .collect();
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-    ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-
-    let n1f = n1 as f64;
-    let n2f = n2 as f64;
-
-    // Merge sorted arrays and track ECDFs
-    let mut d_plus = 0.0_f64;
-    let mut d_minus = 0.0_f64;
-    let mut i = 0_usize;
-    let mut j = 0_usize;
-    let mut ecdf1 = 0.0_f64;
-    let mut ecdf2 = 0.0_f64;
-
-    while i < n1 || j < n2 {
-        let v1 = if i < n1 { xs[i] } else { f64::INFINITY };
-        let v2 = if j < n2 { ys[j] } else { f64::INFINITY };
-
-        if v1 <= v2 {
-            i += 1;
-            ecdf1 = i as f64 / n1f;
-        }
-        if v2 <= v1 {
-            j += 1;
-            ecdf2 = j as f64 / n2f;
-        }
-
-        let diff = ecdf1 - ecdf2;
-        if diff > d_plus {
-            d_plus = diff;
-        }
-        if -diff > d_minus {
-            d_minus = -diff;
-        }
-    }
-
-    let en = (n1f * n2f / (n1f + n2f)).sqrt();
-
-    let (d, p) = match alternative {
-        "less" => (
-            d_plus,
-            (-2.0 * (en * d_plus).powi(2)).exp().max(0.0).min(1.0),
-        ),
-        "greater" => (
-            d_minus,
-            (-2.0 * (en * d_minus).powi(2)).exp().max(0.0).min(1.0),
-        ),
-        _ => {
-            let d = d_plus.max(d_minus);
-            let z = en * d;
-            // Kolmogorov distribution
-            let mut p = 0.0_f64;
-            for k in 1..100 {
-                let kf = k as f64;
-                let sign = if k % 2 == 0 { -1.0 } else { 1.0 };
-                let term = sign * (-2.0 * kf * kf * z * z).exp();
-                p += term;
-                if term.abs() < 1e-15 {
-                    break;
-                }
-            }
-            (d, (2.0 * p).max(0.0).min(1.0))
-        }
-    };
-
+    let (statistic, pvalue) = crate::tests::normality::ks_2samp(x, y, alternative)?;
     Ok(NonparametricTestResult {
-        statistic: F::from(d).unwrap_or(F::zero()),
-        pvalue: F::from(p).unwrap_or(F::one()),
+        statistic,
+        pvalue,
         test_name: "Kolmogorov-Smirnov two-sample test".to_string(),
         alternative: alternative.to_string(),
     })
