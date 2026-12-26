@@ -7,13 +7,15 @@
 
 A comprehensive, production-ready neural network library for Rust, part of the [SciRS2](https://github.com/cool-japan/scirs) scientific computing ecosystem.
 
+**0.6.7:** `linalg::batch_matmul` returned wrong results above the block size of `scirs2-core`, and `linalg::batch_matmul_backward` a wrong gradient for the first factor from 64 elements on (`f32` and `f64`). See CHANGELOG.md `[0.6.7]`.
+
 **0.6.6:** `GELU::new()`, documented as the exact GELU, used a tanh form with a wrong sqrt(pi/2) factor (GELU(1) = 0.932, true 0.8413) and is now exact; the 4.1 MB `src/layers/test_neural_network_demo` executable is excluded from the crates.io package. See CHANGELOG.md `[0.6.6]`.
 
 ## Overview
 
 `scirs2-neural` provides PyTorch-style neural network building blocks with state-of-the-art architectures, training utilities, and advanced capabilities including Mixture of Experts, Spiking Neural Networks, Graph Neural Networks, Reinforcement Learning, and generative models. The library is designed for both research and production use, with a focus on correctness, performance, and idiomatic Rust.
 
-**Status (2026-12-08, v0.6.6):** Stable. `Lstm` (`layers/recurrent/lstm.rs`), the `Transformer` encoder/decoder stack (`transformer/`), and the `BatchNorm`/`LayerNorm` (`layers/normalization.rs`) plus `RMSNorm`/`GroupNorm`/`InstanceNorm`/`WeightNorm` (`layers/norm_variants.rs`) layers gained real `backward()` implementations computing genuine parameter/input gradients in 0.6.5 — these paths previously returned a zero or input-shaped placeholder gradient, so gradient descent silently failed to learn through them even though forward inference was already correct. Last full suite verification: `cargo nextest run -p scirs2-neural` passed 1917/1917 tests with default features and 1966/1966 with `--all-features` (2026-12-08, 0 failed; 186 doc tests pass — see [TODO.md](TODO.md)); 0 `todo!()`/`unimplemented!()` stubs remain in `src/`. A small number of peripheral export/packaging formats intentionally return "not yet implemented" errors rather than panicking — see [TODO.md](TODO.md) for details.
+**Status (2026-12-26, v0.6.7):** Stable. `Lstm` (`layers/recurrent/lstm.rs`), the `Transformer` encoder/decoder stack (`transformer/`), and the `BatchNorm`/`LayerNorm` (`layers/normalization.rs`) plus `RMSNorm`/`GroupNorm`/`InstanceNorm`/`WeightNorm` (`layers/norm_variants.rs`) layers gained real `backward()` implementations computing genuine parameter/input gradients in 0.6.5 — these paths previously returned a zero or input-shaped placeholder gradient, so gradient descent silently failed to learn through them even though forward inference was already correct. Last full suite verification: `cargo nextest run -p scirs2-neural` passed 1919/1919 tests with default features and 1968/1968 with `--all-features` (2026-12-26, 0 failed; 186 doc tests pass — see [TODO.md](TODO.md)); 0 `todo!()`/`unimplemented!()` stubs remain in `src/`. A small number of peripheral export/packaging formats intentionally return "not yet implemented" errors rather than panicking — see [TODO.md](TODO.md) for details.
 
 ## Features
 
@@ -147,15 +149,16 @@ scirs2-neural = { version = "0.6.7", features = ["gpu"] }
 use scirs2_neural::prelude::*;
 use scirs2_core::random::rng;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+// `Result` is the one of the prelude, with the error type `NeuralError`
+fn main() -> Result<()> {
     let mut rng = rng();
 
     let mut model = Sequential::<f32>::new();
-    model.add_layer(Dense::new(784, 256, Some("relu"), &mut rng)?);
-    model.add_layer(Dense::new(256, 128, Some("relu"), &mut rng)?);
-    model.add_layer(Dense::new(128, 10, None, &mut rng)?);
+    model.add(Dense::new(784, 256, Some("relu"), &mut rng)?);
+    model.add(Dense::new(256, 128, Some("relu"), &mut rng)?);
+    model.add(Dense::new(128, 10, None, &mut rng)?);
 
-    println!("Model: {} layers", model.num_layers());
+    println!("Model: {} layers", model.len());
     Ok(())
 }
 ```
@@ -184,22 +187,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### Knowledge Distillation
 
 ```rust
-use scirs2_neural::training::knowledge_distillation::{distillation_loss, DistillationConfig};
+use scirs2_neural::distillation::{DistillationMethod, DistillationTrainer};
 use scirs2_core::ndarray::array;
+use std::collections::HashMap;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = DistillationConfig {
+    let mut trainer = DistillationTrainer::<f64>::new(DistillationMethod::ResponseBased {
         temperature: 4.0,
         alpha: 0.7, // weight for soft-target (teacher) loss
-    };
-    let student_logits = array![[2.0_f64, 1.0, 0.5], [0.1, 3.0, 1.2]];
-    let teacher_logits = array![[1.8_f64, 1.1, 0.6], [0.0, 2.8, 1.0]];
-    let true_labels = vec![0usize, 1];
-    let loss = distillation_loss(
-        student_logits.view(),
-        teacher_logits.view(),
-        &true_labels,
-        &config,
+        beta: 0.3,  // weight for true-label loss
+    });
+    let student_logits = array![[2.0_f64, 1.0, 0.5], [0.1, 3.0, 1.2]].into_dyn();
+    let teacher_logits = array![[1.8_f64, 1.1, 0.6], [0.0, 2.8, 1.0]].into_dyn();
+    let true_labels = array![[1.0_f64, 0.0, 0.0], [0.0, 1.0, 0.0]].into_dyn(); // one-hot
+    // The response-based loss reads the entry "output"
+    let loss = trainer.compute_distillation_loss(
+        &HashMap::from([("output".to_string(), teacher_logits)]),
+        &HashMap::from([("output".to_string(), student_logits)]),
+        Some(&true_labels),
     )?;
     println!("distillation loss: {loss}");
     Ok(())

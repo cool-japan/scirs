@@ -5,7 +5,9 @@
 
 use scirs2_core::ndarray::Array2;
 use scirs2_core::simd_ops::functions::SimdUnifiedOps;
-use scirs2_core::simd_ops::matmul::{simd_dot_product_f32, simd_matrix_multiply_f32};
+use scirs2_core::simd_ops::matmul::{
+    simd_dot_product_f32, simd_matrix_multiply_f32, simd_matrix_multiply_f64,
+};
 
 #[test]
 fn test_simd_gemm_integration() {
@@ -222,5 +224,48 @@ fn test_performance_benchmark() {
             expected,
             val
         );
+    }
+}
+
+/// The blocked product splits the inner dimension into blocks of 64 to 256 elements, depending on
+/// the type and on the CPU. Whole numbers: all products and sums are exact, so the comparison needs
+/// no tolerance. The rows of A differ from each other, unlike those of a constant matrix.
+#[test]
+fn test_inner_dimension_longer_than_one_block() {
+    let (m, n) = (70, 66);
+    for k in [63, 64, 65, 127, 128, 129, 255, 256, 257, 520] {
+        let a = Array2::from_shape_fn((m, k), |(i, j)| ((i * 7 + j * 13) % 17) as f64 - 8.0);
+        let b = Array2::from_shape_fn((k, n), |(i, j)| ((i * 5 + j * 11) % 19) as f64 - 9.0);
+        let mut expected = vec![0.0f64; m * n];
+        for i in 0..m {
+            for p in 0..k {
+                for j in 0..n {
+                    expected[i * n + j] += a[[i, p]] * b[[p, j]];
+                }
+            }
+        }
+        let (a_values, b_values): (Vec<f64>, Vec<f64>) =
+            (a.iter().copied().collect(), b.iter().copied().collect());
+
+        let mut c = Array2::<f64>::zeros((m, n));
+        f64::simd_gemm(1.0, &a.view(), &b.view(), 0.0, &mut c);
+        assert!(c.iter().eq(&expected), "f64::simd_gemm, k = {k}");
+
+        let mut c = vec![0.0f64; m * n];
+        simd_matrix_multiply_f64(m, k, n, 1.0, &a_values, &b_values, 0.0, &mut c);
+        assert!(c == expected, "simd_matrix_multiply_f64, k = {k}");
+
+        let (a, b) = (a.mapv(|x| x as f32), b.mapv(|x| x as f32));
+        let expected: Vec<f32> = expected.iter().map(|x| *x as f32).collect();
+        let (a_values, b_values): (Vec<f32>, Vec<f32>) =
+            (a.iter().copied().collect(), b.iter().copied().collect());
+
+        let mut c = Array2::<f32>::zeros((m, n));
+        f32::simd_gemm(1.0, &a.view(), &b.view(), 0.0, &mut c);
+        assert!(c.iter().eq(&expected), "f32::simd_gemm, k = {k}");
+
+        let mut c = vec![0.0f32; m * n];
+        simd_matrix_multiply_f32(m, k, n, 1.0, &a_values, &b_values, 0.0, &mut c);
+        assert!(c == expected, "simd_matrix_multiply_f32, k = {k}");
     }
 }

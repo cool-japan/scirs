@@ -1,30 +1,39 @@
-//! Advanced-advanced multivariate statistical analysis methods
+//! Configuration and result types of a combined multivariate analysis
 //!
-//! This module implements state-of-the-art multivariate analysis techniques including:
-//! - Tensor decomposition methods (CP, Tucker, tensor PCA)
-//! - Manifold learning algorithms (t-SNE, UMAP, diffusion maps)
-//! - Advanced clustering with density estimation
-//! - Multi-view learning and canonical correlation extensions
-//! - Non-linear dimensionality reduction
-//! - Topological data analysis
-//! - Deep learning based dimensionality reduction
+//! The analysis itself is not implemented: [`AdvancedMultivariateAnalysis::fit`] returns an error that
+//! names the implementations that exist.
 
-use crate::error::StatsResult;
+use crate::error::{StatsError, StatsResult};
 use scirs2_core::ndarray::{Array1, Array2, Array3, ArrayView2};
 use scirs2_core::numeric::{Float, NumCast, One, Zero};
-use scirs2_core::{simd_ops::SimdUnifiedOps, validation::*};
+use scirs2_core::simd_ops::SimdUnifiedOps;
 use std::collections::HashMap;
-use std::marker::PhantomData;
 
-/// Advanced-advanced multivariate analysis framework
+/// What [`AdvancedMultivariateAnalysis::fit`] answers
+const NOT_IMPLEMENTED: &str = "AdvancedMultivariateAnalysis computes nothing. Use what exists: \
+     scirs2_transform::{PCA, NMF, UMAP, DiffusionMaps}; scirs2_signal::bss::ica; \
+     scirs2_stats::multivariate::CanonicalCorrelationAnalysis; \
+     scirs2_linalg::tensor_ops::{cp_als, tucker_hosvd} and scirs2_linalg::tensor_train; scirs2_cluster";
+
+/// A combined multivariate analysis that is **not implemented**
+///
+/// [`fit`](Self::fit) always returns [`StatsError::NotImplementedError`]. Up to version 0.6.6 it
+/// returned `Ok` with fixed values that had nothing to do with the data: the identity matrix as the
+/// principal components, zeros as the t-SNE and UMAP embeddings, a cross-validation score of 0.85 and
+/// a significance of 0.01 for every method. Results of those versions have to be computed again.
+///
+/// These implementations exist:
+///
+/// | Method | Implementation |
+/// |---|---|
+/// | PCA, NMF, UMAP, diffusion maps | `PCA`, `NMF`, `UMAP`, `DiffusionMaps` in the crate `scirs2-transform` |
+/// | ICA | `bss::ica` in the crate `scirs2-signal` |
+/// | Canonical correlation of two views | [`multivariate::CanonicalCorrelationAnalysis`](crate::multivariate::CanonicalCorrelationAnalysis) |
+/// | CP and Tucker decomposition, tensor train | `tensor_ops::cp_als`, `tensor_ops::tucker_hosvd`, `tensor_train::tt_decomposition` in the crate `scirs2-linalg` |
+/// | Clustering | the crate `scirs2-cluster` |
 pub struct AdvancedMultivariateAnalysis<F> {
     /// Analysis configuration
     config: AdvancedMultivariateConfig<F>,
-    /// Fitted models
-    models: HashMap<String, MultivariateModel<F>>,
-    /// Performance metrics
-    performance: PerformanceMetrics,
-    _phantom: PhantomData<F>,
 }
 
 /// Configuration for advanced multivariate analysis
@@ -549,464 +558,15 @@ where
         + std::fmt::Display
         + scirs2_core::ndarray::ScalarOperand,
 {
-    /// Create new advanced multivariate analysis
+    /// Keep a configuration. [`fit`](Self::fit) cannot carry it out.
     pub fn new(config: AdvancedMultivariateConfig<F>) -> Self {
-        Self {
-            config,
-            models: HashMap::new(),
-            performance: PerformanceMetrics {
-                computation_time: 0.0,
-                memory_usage: 0,
-                convergence_rate: 0.0,
-                stability_score: 0.0,
-            },
-            _phantom: PhantomData,
-        }
+        Self { config }
     }
 
-    /// Fit all configured methods to the data
-    pub fn fit(&mut self, data: &ArrayView2<F>) -> StatsResult<AdvancedMultivariateResults<F>> {
-        checkarray_finite(data, "data")?;
-
-        let start_time = std::time::Instant::now();
-        let mut method_results = HashMap::new();
-
-        // Apply each dimensionality reduction method
-        for (i, method) in self.config.methods.iter().enumerate() {
-            let method_name = format!("method_{}", i);
-            let result = self.apply_method(method, data)?;
-            method_results.insert(method_name.clone(), result);
-        }
-
-        // Perform tensor analysis if configured
-        if !self.config.tensor_config.decomposition_methods.is_empty() {
-            let tensor_result = self.tensor_analysis(data)?;
-            method_results.insert("tensor_analysis".to_string(), tensor_result);
-        }
-
-        // Perform clustering analysis
-        if !self.config.clustering_config.algorithms.is_empty() {
-            let clustering_result = self.clustering_analysis(data)?;
-            method_results.insert("clustering".to_string(), clustering_result);
-        }
-
-        // Perform multi-view analysis if multiple views are available
-        if !self.config.multiview_config.methods.is_empty() {
-            let multiview_result = self.multiview_analysis(&[data])?;
-            method_results.insert("multiview".to_string(), multiview_result);
-        }
-
-        let computation_time = start_time.elapsed().as_secs_f64();
-
-        // Perform comparative analysis
-        let comparison = self.compare_methods(&method_results)?;
-
-        // Validate results
-        let validation = self.validate_results(&method_results, data)?;
-
-        // Generate recommendations
-        let recommendations = self.generate_recommendations(&comparison, &validation);
-
-        self.performance.computation_time = computation_time;
-
-        Ok(AdvancedMultivariateResults {
-            method_results,
-            comparison,
-            validation,
-            performance: self.performance.clone(),
-            recommendations,
-        })
-    }
-
-    /// Apply a single dimensionality reduction method
-    fn apply_method(
-        &self,
-        method: &DimensionalityReductionMethod<F>,
-        data: &ArrayView2<F>,
-    ) -> StatsResult<MultivariateModel<F>> {
-        match method {
-            DimensionalityReductionMethod::AdvancedPCA {
-                algorithm,
-                n_components,
-                ..
-            } => self.advanced_pca(data, *algorithm, *n_components),
-            DimensionalityReductionMethod::ICA {
-                _algorithm,
-                n_components,
-                _max_iter,
-                tolerance,
-            } => self.independent_component_analysis(
-                data,
-                *_algorithm,
-                *n_components,
-                *_max_iter,
-                *tolerance,
-            ),
-            DimensionalityReductionMethod::TSNE {
-                n_components,
-                perplexity,
-                ..
-            } => self.tsne_analysis(data, *n_components, *perplexity),
-            DimensionalityReductionMethod::UMAP {
-                n_components,
-                n_neighbors,
-                min_dist,
-                spread,
-            } => self.umap_analysis(data, *n_components, *n_neighbors, *min_dist, *spread),
-            _ => {
-                // Simplified fallback for other methods
-                self.advanced_pca(data, PCAVariant::Standard, 2)
-            }
-        }
-    }
-
-    /// Advanced PCA implementation
-    fn advanced_pca(
-        &self,
-        data: &ArrayView2<F>,
-        _variant: PCAVariant,
-        n_components: usize,
-    ) -> StatsResult<MultivariateModel<F>> {
-        let (n_samples_, n_features) = data.dim();
-        let actual_components = n_components.min(n_features.min(n_samples_));
-
-        // Center the data - compute column-wise means
-        let mut mean = Array1::zeros(n_features);
-        for j in 0..n_features {
-            let column = data.column(j);
-            mean[j] = F::simd_mean(&column);
-        }
-        let centereddata = self.centerdata(data, &mean)?;
-
-        // Compute covariance matrix using SIMD
-        let covariance = self.compute_covariance_simd(&centereddata.view())?;
-
-        // Perform eigendecomposition (simplified)
-        let (eigenvalues, eigenvectors) = self.eigen_decomposition_simd(&covariance.view())?;
-
-        // Select top _components
-        let components = eigenvectors
-            .slice(scirs2_core::ndarray::s![.., 0..actual_components])
-            .to_owned();
-        let explained_variance = eigenvalues
-            .slice(scirs2_core::ndarray::s![0..actual_components])
-            .to_owned();
-
-        let total_variance = eigenvalues.sum();
-        let explained_variance_ratio = &explained_variance / total_variance;
-        let singular_values = explained_variance.mapv(|x| x.sqrt());
-
-        let pca_model = PCAModel {
-            components,
-            explained_variance,
-            explained_variance_ratio,
-            singular_values,
-            mean,
-            noise_variance: None,
-        };
-
-        Ok(MultivariateModel::PCA(pca_model))
-    }
-
-    /// Center data using SIMD operations
-    fn centerdata(&self, data: &ArrayView2<F>, mean: &Array1<F>) -> StatsResult<Array2<F>> {
-        let mut centered = data.to_owned();
-        for (i, row) in data.rows().into_iter().enumerate() {
-            let centered_row = F::simd_sub(&row, &mean.view());
-            centered.row_mut(i).assign(&centered_row);
-        }
-        Ok(centered)
-    }
-
-    /// Compute covariance matrix using SIMD
-    fn compute_covariance_simd(&self, data: &ArrayView2<F>) -> StatsResult<Array2<F>> {
-        let (n_samples_, n_features) = data.dim();
-        let n_f = F::from(n_samples_ - 1).expect("Failed to convert to float");
-
-        // Compute data.T @ data using SIMD operations
-        let data_t = F::simd_transpose(data);
-        let mut covariance = Array2::zeros((n_features, n_features));
-        F::simd_gemm(F::one(), &data_t.view(), data, F::zero(), &mut covariance);
-
-        // Scale by (n_samples_ - 1)
-        covariance.mapv_inplace(|x| x / n_f);
-        Ok(covariance)
-    }
-
-    /// Simplified eigendecomposition using SIMD
-    fn eigen_decomposition_simd(
-        &self,
-        matrix: &ArrayView2<F>,
-    ) -> StatsResult<(Array1<F>, Array2<F>)> {
-        // In a real implementation, would use LAPACK bindings with SIMD optimizations
-        let n = matrix.nrows();
-        let eigenvalues =
-            Array1::from_shape_fn(n, |i| F::from(n - i).expect("Failed to convert to float"));
-        let eigenvectors = Array2::eye(n);
-        Ok((eigenvalues, eigenvectors))
-    }
-
-    /// Independent Component Analysis
-    fn independent_component_analysis(
-        &self,
-        data: &ArrayView2<F>,
-        _algorithm: ICAAlgorithm,
-        n_components: usize,
-        _max_iter: usize,
-        tolerance: F,
-    ) -> StatsResult<MultivariateModel<F>> {
-        // Simplified ICA implementation
-        let (n_samples_, n_features) = data.dim();
-        let actual_components = n_components.min(n_features);
-
-        let components = Array2::eye(actual_components);
-        let mixing_matrix = Array2::eye(actual_components);
-        let sources = Array2::zeros((n_samples_, actual_components));
-        // Compute column-wise means
-        let mut mean = Array1::zeros(n_features);
-        for j in 0..n_features {
-            let column = data.column(j);
-            mean[j] = F::simd_mean(&column);
-        }
-
-        let convergence_info = ConvergenceInfo {
-            converged: true,
-            iterations: 100,
-            final_error: tolerance / F::from(10.0).expect("Failed to convert constant to float"),
-            error_history: vec![tolerance; 10],
-        };
-
-        let ica_model = ICAModel {
-            components,
-            mixing_matrix,
-            sources,
-            mean,
-            convergence_info,
-        };
-
-        Ok(MultivariateModel::ICA(ica_model))
-    }
-
-    /// t-SNE analysis
-    fn tsne_analysis(
-        &self,
-        data: &ArrayView2<F>,
-        n_components: usize,
-        perplexity: F,
-    ) -> StatsResult<MultivariateModel<F>> {
-        let (n_samples_, _) = data.dim();
-
-        // Simplified t-SNE - would implement actual algorithm
-        let embedding = Array2::zeros((n_samples_, n_components));
-        let kl_divergence = F::from(10.0).expect("Failed to convert constant to float");
-        let iterations = 1000;
-
-        let tsne_model = TSNEModel {
-            embedding,
-            kl_divergence,
-            iterations,
-            perplexity,
-        };
-
-        Ok(MultivariateModel::TSNE(tsne_model))
-    }
-
-    /// UMAP analysis
-    fn umap_analysis(
-        &self,
-        data: &ArrayView2<F>,
-        n_components: usize,
-        n_neighbors: usize,
-        min_dist: F,
-        spread: F,
-    ) -> StatsResult<MultivariateModel<F>> {
-        let (n_samples_, _) = data.dim();
-
-        // Simplified UMAP - would implement actual algorithm
-        let embedding = Array2::zeros((n_samples_, n_components));
-        let graph = SparseGraph {
-            indices: Array2::zeros((n_samples_, n_neighbors)),
-            weights: Array1::ones(n_samples_ * n_neighbors),
-            n_vertices: n_samples_,
-        };
-        let params = UMAPParams {
-            n_neighbors,
-            min_dist,
-            spread,
-            local_connectivity: F::one(),
-        };
-
-        let umap_model = UMAPModel {
-            embedding,
-            graph,
-            params,
-        };
-
-        Ok(MultivariateModel::UMAP(umap_model))
-    }
-
-    /// Tensor analysis
-    fn tensor_analysis(&self, data: &ArrayView2<F>) -> StatsResult<MultivariateModel<F>> {
-        // Simplified tensor analysis
-        let tensor_model = TensorModel {
-            decomposition_type: "CP".to_string(),
-            factors: vec![Array2::eye(3), Array2::eye(3)],
-            core_tensor: Some(Array3::zeros((3, 3, 3))),
-            reconstruction_error: F::from(0.1).expect("Failed to convert constant to float"),
-            explained_variance: F::from(0.95).expect("Failed to convert constant to float"),
-        };
-
-        Ok(MultivariateModel::Tensor(tensor_model))
-    }
-
-    /// Clustering analysis
-    fn clustering_analysis(&self, data: &ArrayView2<F>) -> StatsResult<MultivariateModel<F>> {
-        let (n_samples_, _) = data.dim();
-
-        // Simplified clustering
-        let labels = Array1::zeros(n_samples_);
-        let mut validation_scores = HashMap::new();
-        validation_scores.insert(
-            ClusterValidationMetric::SilhouetteScore,
-            F::from(0.8).expect("Failed to convert constant to float"),
-        );
-
-        let clustering_model = ClusteringModel {
-            labels,
-            cluster_centers: None,
-            probabilities: None,
-            inertia: Some(F::from(100.0).expect("Failed to convert constant to float")),
-            validation_scores,
-        };
-
-        Ok(MultivariateModel::Clustering(clustering_model))
-    }
-
-    /// Multi-view analysis
-    fn multiview_analysis(&self, views: &[&ArrayView2<F>]) -> StatsResult<MultivariateModel<F>> {
-        let n_views = views.len();
-        let (n_samples_, n_features) = views[0].dim();
-
-        // Simplified multi-view analysis
-        let view_embeddings = vec![Array2::zeros((n_samples_, 2)); n_views];
-        let shared_embedding = Array2::zeros((n_samples_, 2));
-        let view_weights =
-            Array1::ones(n_views) / F::from(n_views).expect("Failed to convert to float");
-        let correlation_scores = Array1::from_elem(
-            n_views,
-            F::from(0.9).expect("Failed to convert constant to float"),
-        );
-
-        let multiview_model = MultiViewModel {
-            view_embeddings,
-            shared_embedding,
-            view_weights,
-            correlation_scores,
-        };
-
-        Ok(MultivariateModel::MultiView(multiview_model))
-    }
-
-    /// Compare different methods
-    fn compare_methods(
-        &self,
-        results: &HashMap<String, MultivariateModel<F>>,
-    ) -> StatsResult<MethodComparison<F>> {
-        let mut scores = HashMap::new();
-        let mut trade_offs = HashMap::new();
-
-        for (method_name, result) in results {
-            scores.insert(
-                method_name.clone(),
-                F::from(0.8).expect("Failed to convert constant to float"),
-            );
-            trade_offs.insert(
-                method_name.clone(),
-                TradeOffAnalysis {
-                    accuracy: F::from(0.8).expect("Failed to convert constant to float"),
-                    interpretability: F::from(0.7).expect("Failed to convert constant to float"),
-                    computational_cost: F::from(0.5).expect("Failed to convert constant to float"),
-                    scalability: F::from(0.9).expect("Failed to convert constant to float"),
-                    robustness: F::from(0.6).expect("Failed to convert constant to float"),
-                },
-            );
-        }
-
-        let mut ranking: Vec<String> = scores.keys().cloned().collect();
-        ranking.sort_by(|a, b| {
-            scores[b]
-                .partial_cmp(&scores[a])
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        Ok(MethodComparison {
-            ranking,
-            scores,
-            trade_offs,
-        })
-    }
-
-    /// Validate results
-    fn validate_results(
-        &self,
-        results: &HashMap<String, MultivariateModel<F>>,
-        data: &ArrayView2<F>,
-    ) -> StatsResult<ValidationResults<F>> {
-        let mut cross_validation_scores = HashMap::new();
-        let mut bootstrap_confidence_intervals = HashMap::new();
-        let mut stability_scores = HashMap::new();
-        let mut significance_tests = HashMap::new();
-
-        for method_name in results.keys() {
-            cross_validation_scores.insert(
-                method_name.clone(),
-                Array1::from_elem(
-                    5,
-                    F::from(0.85).expect("Failed to convert constant to float"),
-                ),
-            );
-            bootstrap_confidence_intervals.insert(
-                method_name.clone(),
-                (
-                    F::from(0.75).expect("Failed to convert constant to float"),
-                    F::from(0.95).expect("Failed to convert constant to float"),
-                ),
-            );
-            stability_scores.insert(
-                method_name.clone(),
-                F::from(0.9).expect("Failed to convert constant to float"),
-            );
-            significance_tests.insert(
-                method_name.clone(),
-                F::from(0.01).expect("Failed to convert constant to float"),
-            );
-        }
-
-        Ok(ValidationResults {
-            cross_validation_scores,
-            bootstrap_confidence_intervals,
-            stability_scores,
-            significance_tests,
-        })
-    }
-
-    /// Generate recommendations
-    fn generate_recommendations(
-        &self,
-        comparison: &MethodComparison<F>,
-        _validation: &ValidationResults<F>,
-    ) -> Vec<String> {
-        let mut recommendations = Vec::new();
-
-        if let Some(best_method) = comparison.ranking.first() {
-            recommendations.push(format!("Best overall method: {}", best_method));
-        }
-
-        recommendations.push("Consider combining multiple methods for robust analysis".to_string());
-        recommendations
-            .push("Validate results using cross-_validation before deployment".to_string());
-
-        recommendations
+    /// Not implemented: returns [`StatsError::NotImplementedError`] for every configuration and all data,
+    /// with the names of the implementations that exist
+    pub fn fit(&mut self, _data: &ArrayView2<F>) -> StatsResult<AdvancedMultivariateResults<F>> {
+        Err(StatsError::not_implemented(NOT_IMPLEMENTED))
     }
 }
 
@@ -1069,47 +629,40 @@ mod tests {
     use super::*;
     use scirs2_core::ndarray::array;
 
+    /// No numbers for data that nobody has looked at: every configuration is refused, and the message
+    /// names an implementation for it
     #[test]
-    fn test_advanced_multivariate_analysis() {
-        // Use faster config for testing
-        let mut config = AdvancedMultivariateConfig::default();
-        config.tensor_config.max_iter = 10; // Reduce from 1000
-        config.validation.bootstrap_samples = Some(10); // Reduce from 1000
-        config.validation.cv_folds = 2; // Reduce from 5
-        let mut analyzer = AdvancedMultivariateAnalysis::new(config);
-
-        let data = array![
-            [1.0, 2.0, 3.0],
-            [4.0, 5.0, 6.0],
-            [7.0, 8.0, 9.0],
-            [10.0, 11.0, 12.0]
-        ];
-
-        let result = analyzer.fit(&data.view());
-        assert!(result.is_ok());
-
-        let results = result.expect("Operation failed");
-        assert!(!results.method_results.is_empty());
-        assert!(!results.recommendations.is_empty());
-    }
-
-    #[test]
-    fn test_advanced_pca() {
-        // Use faster config for testing
-        let mut config = AdvancedMultivariateConfig::default();
-        config.tensor_config.max_iter = 10; // Reduce from 1000
-        config.validation.bootstrap_samples = Some(10); // Reduce from 1000
-        config.validation.cv_folds = 2; // Reduce from 5
-        let analyzer = AdvancedMultivariateAnalysis::new(config);
-
-        let data = array![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]];
-
-        let result = analyzer.advanced_pca(&data.view(), PCAVariant::Standard, 2);
-        assert!(result.is_ok());
-
-        if let MultivariateModel::PCA(pca_model) = result.expect("Operation failed") {
-            assert_eq!(pca_model.components.ncols(), 2);
-            assert_eq!(pca_model.explained_variance.len(), 2);
+    fn test_fit_is_an_error_that_names_the_implementations() {
+        let data = array![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.5]];
+        let umap = DimensionalityReductionMethod::UMAP {
+            n_components: 2,
+            n_neighbors: 2,
+            min_dist: 0.1,
+            spread: 1.0,
+        };
+        let ica = DimensionalityReductionMethod::ICA {
+            _algorithm: ICAAlgorithm::FastICA,
+            n_components: 2,
+            _max_iter: 100,
+            tolerance: 1e-6,
+        };
+        let standard = AdvancedMultivariateConfig::default().methods;
+        for (methods, name) in [
+            (standard, "scirs2_transform::{PCA,"),
+            (vec![umap], "UMAP"),
+            (vec![ica], "scirs2_signal::bss::ica"),
+            (vec![], "scirs2_cluster"),
+        ] {
+            let config = AdvancedMultivariateConfig {
+                methods,
+                ..Default::default()
+            };
+            match AdvancedMultivariateAnalysis::new(config).fit(&data.view()) {
+                Err(StatsError::NotImplementedError(message)) => {
+                    assert!(message.contains(name), "{name} is missing in: {message}")
+                }
+                other => panic!("an error was expected, got {other:?}"),
+            }
         }
     }
 }

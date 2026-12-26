@@ -414,16 +414,8 @@ impl NumaTopology {
 
         // Distribute memory evenly across detected nodes
         let node_count = nodes.len() as u64;
-        let per_node_total = if node_count > 0 {
-            total_mem / node_count
-        } else {
-            0
-        };
-        let per_node_free = if node_count > 0 {
-            free_mem / node_count
-        } else {
-            0
-        };
+        let per_node_total = total_mem.checked_div(node_count).unwrap_or(0);
+        let per_node_free = free_mem.checked_div(node_count).unwrap_or(0);
         for node in &mut nodes {
             node.memory_bytes = per_node_total;
             node.memory_free_bytes = per_node_free;

@@ -8,6 +8,8 @@
 
 Data transformation, dimensionality reduction, and feature engineering library for machine learning in Rust, part of the [SciRS2](https://github.com/cool-japan/scirs) scientific computing ecosystem.
 
+**0.6.7:** `TSNE`, `KernelPCA` (with `inverse_transform` and `auto_select_gamma`) and `trustworthiness` returned wrong results; repaired and compared with scikit-learn. See CHANGELOG.md `[0.6.7]`.
+
 **0.6.6:** the chi-square drift p-value of the monitoring module (wrong for most df < 30) is exact; the quantile transformer's normal output map uses the exact `norm_ppf`; adapted to sysinfo 0.40. See CHANGELOG.md `[0.6.6]`.
 
 ## Overview
@@ -214,15 +216,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### UMAP
 
 ```rust
-use scirs2_transform::umap::UMAP;
+use scirs2_transform::UMAP;
 use scirs2_core::ndarray::Array2;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let data = Array2::<f64>::zeros((500, 100));
+    let data = Array2::<f64>::from_shape_fn((500, 100), |(i, j)| ((i * (j + 1)) as f64 * 0.01).sin());
 
-    let mut umap = UMAP::new(2)     // 2D embedding
-        .with_n_neighbors(15)
-        .with_min_dist(0.1);
+    // n_neighbors, n_components (2D embedding), min_dist, learning_rate, n_epochs
+    let mut umap = UMAP::new(15, 2, 0.1, 1.0, 200);
     let embedding = umap.fit_transform(&data)?;
 
     println!("UMAP embedding shape: {:?}", embedding.shape()); // (500, 2)
@@ -233,20 +234,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### Persistent Homology (TDA)
 
 ```rust
-use scirs2_transform::tda::{VietorisRips, PersistentHomology};
-use scirs2_core::ndarray::Array2;
+use scirs2_transform::tda::VietorisRips;
+use scirs2_core::ndarray::array;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let points = Array2::<f64>::zeros((50, 3));
+    // The corners of a unit square
+    let points = array![[0.0_f64, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
 
-    let vr = VietorisRips::new(2.0, 1); // max_radius, max_dim
-    let complex = vr.build(points.view())?;
+    let diagram = VietorisRips::compute(&points, 1, 2.0)?; // max_dim, max_radius
 
-    let ph = PersistentHomology::new();
-    let diagrams = ph.compute(&complex)?;
-
-    println!("H0 features: {}", diagrams[0].len());
-    println!("H1 features: {}", diagrams[1].len());
+    println!("H0 features: {}", diagram.points_in_dimension(0).len()); // 4 components
+    println!("H1 features: {}", diagram.points_in_dimension(1).len()); // 1 loop
     Ok(())
 }
 ```
@@ -254,19 +252,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### Optimal Transport
 
 ```rust
-use scirs2_transform::optimal_transport::{sinkhorn, wasserstein_distance};
-use scirs2_core::ndarray::{Array1, Array2};
+use scirs2_transform::tda::sinkhorn_log_stabilized;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let source = Array1::<f64>::from_vec(vec![0.5, 0.5]);
-    let target = Array1::<f64>::from_vec(vec![0.3, 0.7]);
-    let cost = Array2::<f64>::from_shape_vec((2, 2), vec![0.0, 1.0, 1.0, 0.0])?;
+    let source = vec![0.5, 0.5];
+    let target = vec![0.3, 0.7];
+    let cost = vec![vec![0.0, 1.0], vec![1.0, 0.0]];
 
-    // Sinkhorn regularized OT (reg=0.1)
-    let (transport_plan, ot_cost) = sinkhorn(
-        source.view(), target.view(), cost.view(), 0.1, 100
-    )?;
-    println!("OT cost: {:.4}", ot_cost);
+    // Sinkhorn regularized OT (reg=0.1, at most 100 iterations); the plan is a flat 2x2 matrix
+    let transport_plan = sinkhorn_log_stabilized(&source, &target, &cost, 0.1, 100);
+    let ot_cost: f64 = transport_plan.iter().zip(cost.iter().flatten()).map(|(t, c)| t * c).sum();
+    println!("OT cost: {:.4}", ot_cost); // 0.2000
     Ok(())
 }
 ```
@@ -285,7 +281,7 @@ Rayon-based parallel processing is always compiled in via `scirs2-core` and is n
 
 ## Testing
 
-515 tests passing (default features) / 565 tests passing (all-features, `cargo nextest run -p scirs2-transform --all-features`), plus 32 doc tests (2026-12-08). 0 `todo!()`/`unimplemented!()` markers in `src/` — see Known Issues in `TODO.md` for the silent-stub finding (`distributed::check_node_health`) that keeps this crate at "Partial" status despite the clean test run.
+535 tests passing (default features) / 585 tests passing (all-features, `cargo nextest run -p scirs2-transform --all-features`), plus 32 doc tests (2026-12-26). 0 `todo!()`/`unimplemented!()` markers in `src/` — see Known Issues in `TODO.md` for the silent-stub finding (`distributed::check_node_health`) that keeps this crate at "Partial" status despite the clean test run.
 
 **v0.6.3:** fixed `AdvancedMemoryPool::prewarm_common_sizes` (`src/performance.rs`), which eagerly pre-allocated up to ~5.5 GB of spare buffers just to construct an `AdvancedPCA` (Linux's overcommit hid the cost; Windows backed the whole reservation up front and aborted the process). Pre-warming is now capped by a 64 MB total budget spent smallest-size-first.
 

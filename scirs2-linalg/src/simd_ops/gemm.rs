@@ -449,6 +449,36 @@ mod tests {
         }
     }
 
+    /// Inner dimensions beyond one block of the kernels in scirs2-core. Whole numbers: all
+    /// products and sums are exact, so the comparison needs no tolerance.
+    #[test]
+    #[cfg(feature = "simd")]
+    fn test_simd_gemm_inner_dimension_longer_than_one_block() {
+        let (m, n) = (70, 66);
+        for k in [64, 65, 128, 129, 256, 257, 520] {
+            let a = Array2::from_shape_fn((m, k), |(i, j)| ((i * 7 + j * 13) % 17) as f64 - 8.0);
+            let b = Array2::from_shape_fn((k, n), |(i, j)| ((i * 5 + j * 11) % 19) as f64 - 9.0);
+            let expected = a.dot(&b);
+
+            let mut c = Array2::zeros((m, n));
+            simd_gemm_f64(1.0, &a.view(), &b.view(), 0.0, &mut c, None).expect("Operation failed");
+            assert!(c == expected, "simd_gemm_f64, k = {k}");
+            let c = simd_matmul_optimized_f64(&a.view(), &b.view()).expect("Operation failed");
+            assert!(c == expected, "simd_matmul_optimized_f64, k = {k}");
+
+            let (a, b) = (a.mapv(|x| x as f32), b.mapv(|x| x as f32));
+            let expected = expected.mapv(|x| x as f32);
+            let mut c = Array2::zeros((m, n));
+            simd_gemm_f32(1.0, &a.view(), &b.view(), 0.0, &mut c, None).expect("Operation failed");
+            assert!(c == expected, "simd_gemm_f32, k = {k}");
+            let c = simd_matmul_optimized_f32(&a.view(), &b.view()).expect("Operation failed");
+            assert!(c == expected, "simd_matmul_optimized_f32, k = {k}");
+            let c =
+                crate::simd_ops::simd_matmul_f32(&a.view(), &b.view()).expect("Operation failed");
+            assert!(c == expected, "simd_matmul_f32, k = {k}");
+        }
+    }
+
     #[test]
     #[cfg(feature = "simd")]
     fn test_gemm_error_handling() {

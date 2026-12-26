@@ -8,7 +8,7 @@
 [![Python](https://img.shields.io/pypi/pyversions/scirs2)](https://pypi.org/project/scirs2/)
 [![Version](https://img.shields.io/badge/version-0.6.7-green)]()
 
-**Testing status**: the Rust-side test suite is green (39/39 `cargo nextest` tests passing as of v0.6.5). A broader Python-facing `pytest` sweep across the full test suite currently shows approximately 1,146 passed / 404 failed, concentrated in the vision, neural, sparse, pandas-compat, async, io, and text binding modules — see [TODO.md](TODO.md#known-issues) for details. This is a pre-existing binding-surface gap, not a regression; treat module-level completeness claims below as "bindings exist and are registered," not as "fully verified end-to-end."
+**Testing status**: the Rust-side test suite is green (39/39 `cargo nextest` tests passing as of v0.6.7). A broader Python-facing `pytest` sweep across the full test suite shows 1,160 passed / 403 failed / 64 skipped (v0.6.7, Python 3.12, macOS), concentrated in the vision, pandas-compat, autograd, neural, graph, sparse, metrics, ndimage, io, async, text and datasets binding modules — see [TODO.md](TODO.md#known-issues) for details. This is a pre-existing binding-surface gap, not a regression; treat module-level completeness claims below as "bindings exist and are registered," not as "fully verified end-to-end."
 
 ## Overview
 

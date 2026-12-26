@@ -109,6 +109,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The root manifest replaces two crates by copies under patches/: one serves the benchmarks, the other an
+      # optional feature that the Python package does not turn on. maturin does not pack these copies, so nobody
+      # can build a source package whose manifest names them, and maturin 1.17 refuses to make one.
+      - name: Leave the workspace patches out of the source package
+        run: |
+          awk '/^\[/ { skip = ($0 == "[patch.crates-io]") } !skip' Cargo.toml > Cargo.toml.new
+          mv Cargo.toml.new Cargo.toml
+          ! grep -n 'patches/' Cargo.toml
+
       - name: Build sdist
         uses: PyO3/maturin-action@v1
         with:
@@ -127,7 +136,7 @@ jobs:
     name: Publish to PyPI
     runs-on: ubuntu-latest
     needs: [linux, macos, windows, sdist]
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || inputs.publish_target == 'pypi'
     environment:
       name: pypi
       url: https://pypi.org/project/scirs2/

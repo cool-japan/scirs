@@ -1,10 +1,12 @@
 # scirs2-sparse Development TODO
 
-## Status: v0.6.6 (released 2026-12-09)
+## Status: v0.6.7 (released 2026-12-26)
+
+**0.6.7:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades); the content below remains accurate.
+
+Test suite (`cargo nextest`, 2026-12-26, 0 failed): 1109 passed / 3 skipped with default features; 1109 passed / 3 skipped with `--all-features`.
 
 **0.6.6:** compiles with default features off (it uses `scirs2_core::parallel_ops` unconditionally; fixed by the `scirs2-core` change that makes `parallel_ops` available without `parallel`). See CHANGELOG.md `[0.6.6]`.
-
-Test suite (`cargo nextest`, 2026-12-08, 0 failed): 1109 passed / 3 skipped with default features; 1109 passed / 3 skipped with `--all-features`.
 
 Untouched by the 0.6.5 release's fix work (no sparse-specific changes shipped in 0.6.5); the test results below remain accurate since the crate source is unchanged.
 

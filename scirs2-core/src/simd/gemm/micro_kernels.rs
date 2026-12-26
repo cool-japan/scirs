@@ -20,7 +20,8 @@ use super::config::MatMulConfig;
 ///
 /// * `kc` - Inner dimension (number of elements to accumulate)
 /// * `alpha` - Scalar multiplier for A*B
-/// * `a` - Pointer to A panel (MR x KC, row-major)
+/// * `a` - Pointer to packed A panel (MR x KC, row-major, no gap between the rows: row `r`
+///   starts at `a + r * kc`; see [`pack_a_f32`](super::packing::pack_a_f32))
 /// * `b_packed` - Pointer to packed B panel (KC x NR, packed format)
 /// * `beta` - Scalar multiplier for existing C values
 /// * `c` - Pointer to C block (MR x NR, row-major)
@@ -51,7 +52,11 @@ pub unsafe fn micro_kernel_f32(
     {
         if is_x86_feature_detected!("avx512f") && nr == 16 && mr == 8 {
             avx512_micro_kernel_f32_8x16(kc, alpha, a, b_packed, beta, c, rs_c);
-        } else if is_x86_feature_detected!("avx2") && nr == 8 && mr == 8 {
+        } else if is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && nr == 8
+            && mr == 8
+        {
             avx2_micro_kernel_f32_8x8(kc, alpha, a, b_packed, beta, c, rs_c);
         } else if is_x86_feature_detected!("sse") && nr == 4 && mr == 4 {
             sse_micro_kernel_f32_4x4(kc, alpha, a, b_packed, beta, c, rs_c);
@@ -467,7 +472,8 @@ unsafe fn scalar_micro_kernel_f32(
 ///
 /// * `kc` - Inner dimension (number of elements to accumulate)
 /// * `alpha` - Scalar multiplier for A*B
-/// * `a` - Pointer to A panel (MR x KC, row-major)
+/// * `a` - Pointer to packed A panel (MR x KC, row-major, no gap between the rows: row `r`
+///   starts at `a + r * kc`; see [`pack_a_f32`](super::packing::pack_a_f32))
 /// * `b_packed` - Pointer to packed B panel (KC x NR, packed format)
 /// * `beta` - Scalar multiplier for existing C values
 /// * `c` - Pointer to C block (MR x NR, row-major)
@@ -498,7 +504,11 @@ pub unsafe fn micro_kernel_f64(
     {
         if is_x86_feature_detected!("avx512f") && nr == 8 && mr == 8 {
             avx512_micro_kernel_f64_8x8(kc, alpha, a, b_packed, beta, c, rs_c);
-        } else if is_x86_feature_detected!("avx2") && nr == 4 && mr == 8 {
+        } else if is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && nr == 4
+            && mr == 8
+        {
             avx2_micro_kernel_f64_8x4(kc, alpha, a, b_packed, beta, c, rs_c);
         } else if is_x86_feature_detected!("sse2") && nr == 2 && mr == 4 {
             sse2_micro_kernel_f64_4x2(kc, alpha, a, b_packed, beta, c, rs_c);
@@ -900,6 +910,198 @@ unsafe fn scalar_micro_kernel_f64(
             } else {
                 *c_ptr = beta * (*c_ptr) + alpha * sum;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Small whole numbers: every product and every sum below is exact in f32 and in f64, so the
+    // results are compared without a tolerance.
+    fn a_value(row: usize, p: usize) -> i32 {
+        ((row * 7 + p * 13) % 17) as i32 - 8
+    }
+
+    fn b_value(p: usize, col: usize) -> i32 {
+        ((p * 5 + col * 11) % 19) as i32 - 9
+    }
+
+    /// Short inner dimensions, and those around the block sizes of the configurations
+    const INNER: [usize; 10] = [1, 2, 3, 31, 64, 65, 127, 128, 129, 256];
+
+    macro_rules! kernel_check {
+        ($check:ident, $t:ty) => {
+            /// Runs one kernel and compares all of C with a plain triple loop, the gaps between
+            /// the rows of C included: they must stay as they were.
+            fn $check(
+                name: &str,
+                mr: usize,
+                nr: usize,
+                kernel: impl Fn(usize, $t, *const $t, *const $t, $t, *mut $t, usize),
+            ) {
+                let rs_c = nr + 3;
+                for kc in INNER {
+                    let a: Vec<$t> = (0..mr * kc)
+                        .map(|t| a_value(t / kc, t % kc) as $t)
+                        .collect();
+                    let b: Vec<$t> = (0..kc * nr)
+                        .map(|t| b_value(t / nr, t % nr) as $t)
+                        .collect();
+                    for (alpha, beta) in [(1.0, 0.0), (0.5, 0.0), (1.0, 1.0), (-2.0, 3.0)] {
+                        // with beta = 0 the old values of C must not be read
+                        let before = |t: usize| {
+                            if beta == 0.0 && t % rs_c < nr {
+                                <$t>::NAN
+                            } else {
+                                (t % 23) as $t - 11.0
+                            }
+                        };
+                        let mut c: Vec<$t> = (0..mr * rs_c).map(before).collect();
+                        kernel(
+                            kc,
+                            alpha,
+                            a.as_ptr(),
+                            b.as_ptr(),
+                            beta,
+                            c.as_mut_ptr(),
+                            rs_c,
+                        );
+                        for (t, got) in c.iter().enumerate() {
+                            let (i, j) = (t / rs_c, t % rs_c);
+                            let expected = if j >= nr {
+                                before(t)
+                            } else {
+                                let sum: i32 = (0..kc).map(|p| a_value(i, p) * b_value(p, j)).sum();
+                                let product = alpha * sum as $t;
+                                if beta == 0.0 {
+                                    product
+                                } else {
+                                    beta * before(t) + product
+                                }
+                            };
+                            assert_eq!(
+                                *got, expected,
+                                "{name}, kc {kc}, alpha {alpha}, beta {beta}: C[{i}][{j}]"
+                            );
+                        }
+                    }
+                }
+            }
+        };
+    }
+
+    kernel_check!(check_f32, f32);
+    kernel_check!(check_f64, f64);
+
+    /// `check!(f32, kernel, MR, NR)`: a kernel with a fixed size
+    macro_rules! check {
+        ($check:ident, $kernel:ident, $mr:expr, $nr:expr) => {
+            $check(
+                stringify!($kernel),
+                $mr,
+                $nr,
+                |kc, alpha, a, b, beta, c, rs_c| unsafe { $kernel(kc, alpha, a, b, beta, c, rs_c) },
+            )
+        };
+    }
+
+    #[test]
+    fn test_scalar_kernels() {
+        for (mr, nr) in [(4, 4), (8, 4), (3, 5), (1, 1)] {
+            check_f32(
+                "scalar f32",
+                mr,
+                nr,
+                |kc, alpha, a, b, beta, c, rs_c| unsafe {
+                    scalar_micro_kernel_f32(kc, alpha, a, b, beta, c, rs_c, mr, nr)
+                },
+            );
+            check_f64(
+                "scalar f64",
+                mr,
+                nr,
+                |kc, alpha, a, b, beta, c, rs_c| unsafe {
+                    scalar_micro_kernel_f64(kc, alpha, a, b, beta, c, rs_c, mr, nr)
+                },
+            );
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_neon_kernels() {
+        if !std::arch::is_aarch64_feature_detected!("neon") {
+            eprintln!("not run: this CPU has no NEON");
+            return;
+        }
+        check!(check_f32, neon_micro_kernel_f32_8x4, 8, 4);
+        check!(check_f64, neon_micro_kernel_f64_8x2, 8, 2);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_sse_kernels() {
+        check!(check_f32, sse_micro_kernel_f32_4x4, 4, 4);
+        check!(check_f64, sse2_micro_kernel_f64_4x2, 4, 2);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_avx2_kernels() {
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+            eprintln!("not run: this CPU has no AVX2 with FMA");
+            return;
+        }
+        check!(check_f32, avx2_micro_kernel_f32_8x8, 8, 8);
+        check!(check_f64, avx2_micro_kernel_f64_8x4, 8, 4);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_avx512_kernels() {
+        if !is_x86_feature_detected!("avx512f") {
+            eprintln!("not run: this CPU has no AVX-512");
+            return;
+        }
+        check!(check_f32, avx512_micro_kernel_f32_8x16, 8, 16);
+        check!(check_f64, avx512_micro_kernel_f64_8x8, 8, 8);
+    }
+
+    /// The sizes of all configurations on every CPU: with the kernel made for them where the CPU
+    /// has it, with the scalar one elsewhere
+    #[test]
+    fn test_dispatch_for_every_size() {
+        for (mr, nr) in [(8, 16), (8, 8), (8, 4), (4, 4), (3, 5)] {
+            let config = MatMulConfig {
+                mr,
+                nr,
+                ..MatMulConfig::for_f32()
+            };
+            check_f32(
+                "dispatch f32",
+                mr,
+                nr,
+                |kc, alpha, a, b, beta, c, rs_c| unsafe {
+                    micro_kernel_f32(kc, alpha, a, b, beta, c, rs_c, &config)
+                },
+            );
+        }
+        for (mr, nr) in [(8, 8), (8, 4), (8, 2), (4, 2), (3, 5)] {
+            let config = MatMulConfig {
+                mr,
+                nr,
+                ..MatMulConfig::for_f64()
+            };
+            check_f64(
+                "dispatch f64",
+                mr,
+                nr,
+                |kc, alpha, a, b, beta, c, rs_c| unsafe {
+                    micro_kernel_f64(kc, alpha, a, b, beta, c, rs_c, &config)
+                },
+            );
         }
     }
 }

@@ -9,7 +9,7 @@
 //! ```text
 //! for jc = 0:NC:N              // L3 cache: B[KC x NC]
 //!     for pc = 0:KC:K          // L2 cache: A[MC x KC], B[KC x NC]
-//!         for ic = 0:MC:M      // L3 cache: A[MC x KC]
+//!         for ic = 0:MC:M      // L3 cache: pack A[MC x KC]
 //!             for jr = 0:NR:NC  // Pack B[KC x NR]
 //!                 for ir = 0:MR:MC  // Micro-kernel: C[MR x NR] += A[MR x KC] * B[KC x NR]
 //! ```
@@ -22,7 +22,7 @@
 
 use super::config::MatMulConfig;
 use super::micro_kernels::{micro_kernel_f32, micro_kernel_f64};
-use super::packing::{pack_b_f32, pack_b_f32_fast, pack_b_f64_fast};
+use super::packing::{pack_a_f32, pack_a_f64, pack_b_f32_fast, pack_b_f64_fast};
 
 /// Blocked GEMM implementation for f32: C = beta*C + alpha*A*B
 ///
@@ -80,6 +80,12 @@ pub unsafe fn blocked_gemm_f32(
     let mut b_packed = vec![0.0f32; b_buffer_size];
     let b_packed_ptr = b_packed.as_mut_ptr();
 
+    // Allocate packing buffer for A
+    // Size: at most MC x KC (one block of A). The micro-kernels read row r of their panel
+    // at r * kc, but in A itself the rows lie lda elements apart.
+    let mut a_packed = vec![0.0f32; mc.min(m) * kc.min(k)];
+    let a_packed_ptr = a_packed.as_mut_ptr();
+
     // Loop over N dimension (columns of B and C) with NC blocking
     let mut jc = 0;
     while jc < n {
@@ -94,6 +100,9 @@ pub unsafe fn blocked_gemm_f32(
             let mut ic = 0;
             while ic < m {
                 let mc_curr = (m - ic).min(mc);
+
+                // Pack A[MC x KC]: rows of kc_curr elements without a gap between them
+                pack_a_f32(mc_curr, kc_curr, a.add(ic * lda + pc), lda, a_packed_ptr);
 
                 // Loop over NR panels (micro-panel of B)
                 let mut jr = 0;
@@ -110,14 +119,14 @@ pub unsafe fn blocked_gemm_f32(
                         let mr_curr = (mc_curr - ir).min(mr);
 
                         // Get pointers to current micro-panels
-                        let a_panel = a.add((ic + ir) * lda + pc);
+                        let a_panel = a_packed_ptr.add(ir * kc_curr);
                         let c_block = c.add((ic + ir) * ldc + jc + jr);
 
                         // Compute micro-kernel: C[MR x NR] += A[MR x KC] * B[KC x NR]
                         // Only apply beta on first iteration (pc == 0)
                         let beta_curr = if pc == 0 { beta } else { 1.0 };
 
-                        if mr_curr == mr && nr_curr == nr && kc_curr == kc {
+                        if mr_curr == mr && nr_curr == nr {
                             // Fast path: full micro-kernel
                             micro_kernel_f32(
                                 kc_curr,
@@ -137,7 +146,7 @@ pub unsafe fn blocked_gemm_f32(
                                 kc_curr,
                                 alpha,
                                 a_panel,
-                                lda,
+                                kc_curr,
                                 b_packed_ptr,
                                 beta_curr,
                                 c_block,
@@ -217,6 +226,12 @@ pub unsafe fn blocked_gemm_f64(
     let mut b_packed = vec![0.0f64; b_buffer_size];
     let b_packed_ptr = b_packed.as_mut_ptr();
 
+    // Allocate packing buffer for A
+    // Size: at most MC x KC (one block of A). The micro-kernels read row r of their panel
+    // at r * kc, but in A itself the rows lie lda elements apart.
+    let mut a_packed = vec![0.0f64; mc.min(m) * kc.min(k)];
+    let a_packed_ptr = a_packed.as_mut_ptr();
+
     // Loop over N dimension (columns of B and C) with NC blocking
     let mut jc = 0;
     while jc < n {
@@ -231,6 +246,9 @@ pub unsafe fn blocked_gemm_f64(
             let mut ic = 0;
             while ic < m {
                 let mc_curr = (m - ic).min(mc);
+
+                // Pack A[MC x KC]: rows of kc_curr elements without a gap between them
+                pack_a_f64(mc_curr, kc_curr, a.add(ic * lda + pc), lda, a_packed_ptr);
 
                 // Loop over NR panels (micro-panel of B)
                 let mut jr = 0;
@@ -247,14 +265,14 @@ pub unsafe fn blocked_gemm_f64(
                         let mr_curr = (mc_curr - ir).min(mr);
 
                         // Get pointers to current micro-panels
-                        let a_panel = a.add((ic + ir) * lda + pc);
+                        let a_panel = a_packed_ptr.add(ir * kc_curr);
                         let c_block = c.add((ic + ir) * ldc + jc + jr);
 
                         // Compute micro-kernel: C[MR x NR] += A[MR x KC] * B[KC x NR]
                         // Only apply beta on first iteration (pc == 0)
                         let beta_curr = if pc == 0 { beta } else { 1.0 };
 
-                        if mr_curr == mr && nr_curr == nr && kc_curr == kc {
+                        if mr_curr == mr && nr_curr == nr {
                             // Fast path: full micro-kernel
                             micro_kernel_f64(
                                 kc_curr,
@@ -274,7 +292,7 @@ pub unsafe fn blocked_gemm_f64(
                                 kc_curr,
                                 alpha,
                                 a_panel,
-                                lda,
+                                kc_curr,
                                 b_packed_ptr,
                                 beta_curr,
                                 c_block,
@@ -519,7 +537,7 @@ unsafe fn gemm_small_f32(
             // Vectorize the inner loop when possible
             #[cfg(target_arch = "x86_64")]
             {
-                if is_x86_feature_detected!("avx2") {
+                if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
                     use std::arch::x86_64::*;
 
                     let a_broadcast = _mm256_set1_ps(a_val);
@@ -713,5 +731,157 @@ mod tests {
         assert!(!should_use_blocked(64, 64, 32)); // K too small
         assert!(should_use_blocked(64, 64, 64)); // All dimensions large enough
         assert!(should_use_blocked(256, 256, 256)); // Large matrices
+    }
+
+    // Small whole numbers: every product and every sum below is exact in f32 and in f64, so the
+    // results are compared without a tolerance. The rows differ from each other, unlike those of
+    // a constant matrix: a kernel that reads the wrong row gives a wrong result.
+    fn a_value(row: usize, p: usize) -> i32 {
+        ((row * 7 + p * 13) % 17) as i32 - 8
+    }
+
+    fn b_value(p: usize, col: usize) -> i32 {
+        ((p * 5 + col * 11) % 19) as i32 - 9
+    }
+
+    macro_rules! blocked_check {
+        ($check:ident, $t:ty, $gemm:ident) => {
+            /// C = beta*C + alpha*A*B against a plain triple loop. `gap` elements lie between
+            /// the rows of A, of B and of C; they must neither be used nor be changed.
+            fn $check(
+                (m, k, n): (usize, usize, usize),
+                gap: usize,
+                (alpha, beta): ($t, $t),
+                config: &MatMulConfig,
+            ) {
+                let (lda, ldb, ldc) = (k + gap, n + gap, n + gap);
+                let value = |used: bool, x: i32| if used { x as $t } else { 1000.0 };
+                let a: Vec<$t> = (0..m * lda)
+                    .map(|t| value(t % lda < k, a_value(t / lda, t % lda)))
+                    .collect();
+                let b: Vec<$t> = (0..k * ldb)
+                    .map(|t| value(t % ldb < n, b_value(t / ldb, t % ldb)))
+                    .collect();
+                let before = |t: usize| (t % 23) as $t - 11.0;
+                let mut c: Vec<$t> = (0..m * ldc).map(before).collect();
+
+                unsafe {
+                    $gemm(
+                        m,
+                        k,
+                        n,
+                        alpha,
+                        a.as_ptr(),
+                        lda,
+                        b.as_ptr(),
+                        ldb,
+                        beta,
+                        c.as_mut_ptr(),
+                        ldc,
+                        config,
+                    );
+                }
+
+                let mut product = vec![0i32; m * n];
+                for i in 0..m {
+                    for p in 0..k {
+                        let x = a_value(i, p);
+                        for j in 0..n {
+                            product[i * n + j] += x * b_value(p, j);
+                        }
+                    }
+                }
+                for (t, got) in c.iter().enumerate() {
+                    let (i, j) = (t / ldc, t % ldc);
+                    let expected = if j < n {
+                        beta * before(t) + alpha * product[i * n + j] as $t
+                    } else {
+                        before(t)
+                    };
+                    assert_eq!(
+                        *got, expected,
+                        "{m} x {k} x {n}, gap {gap}, alpha {alpha}, beta {beta}, {config:?}: \
+                         C[{i}][{j}]"
+                    );
+                }
+            }
+        };
+    }
+
+    blocked_check!(check_f32, f32, blocked_gemm_f32);
+    blocked_check!(check_f64, f64, blocked_gemm_f64);
+
+    /// Small blocks, so that small matrices cross every boundary (rows, inner dimension, columns)
+    /// with a full and with a short last block, for the micro-panel sizes of all kernels
+    #[test]
+    fn test_block_boundaries_for_every_kernel_size() {
+        let blocks = |mr, nr| MatMulConfig {
+            mc: 20,
+            kc: 16,
+            nc: 40,
+            mr,
+            nr,
+        };
+        for m in [32, 40, 51] {
+            for k in [32, 33, 47] {
+                for n in [32, 40, 83] {
+                    for (gap, factors) in [(0, (1.0, 0.0)), (5, (-2.0, 3.0))] {
+                        for (mr, nr) in [(8, 16), (8, 8), (8, 4), (4, 4), (3, 5)] {
+                            check_f32((m, k, n), gap, factors, &blocks(mr, nr));
+                        }
+                    }
+                    for (gap, factors) in [(0, (1.0, 0.0)), (5, (-2.0, 3.0))] {
+                        for (mr, nr) in [(8, 8), (8, 4), (8, 2), (4, 2), (3, 5)] {
+                            check_f64((m, k, n), gap, factors, &blocks(mr, nr));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The blocks the crate uses: inner dimensions around one and two of them, and more rows
+    /// than one block has
+    #[test]
+    fn test_block_boundaries_of_the_default_configurations() {
+        let (f32_blocks, f64_blocks) = (MatMulConfig::for_f32(), MatMulConfig::for_f64());
+        for gap in [0, 24] {
+            let kc = f32_blocks.kc;
+            for k in [kc - 1, kc, kc + 1, 2 * kc, 2 * kc + 1] {
+                check_f32((64, k, 64), gap, (1.0, 0.0), &f32_blocks);
+            }
+            check_f32(
+                (f32_blocks.mc + 1, kc + 1, 33),
+                gap,
+                (1.0, 1.0),
+                &f32_blocks,
+            );
+
+            let kc = f64_blocks.kc;
+            for k in [kc - 1, kc, kc + 1, 2 * kc, 2 * kc + 1] {
+                check_f64((64, k, 64), gap, (1.0, 0.0), &f64_blocks);
+            }
+            check_f64(
+                (f64_blocks.mc + 1, kc + 1, 33),
+                gap,
+                (1.0, 1.0),
+                &f64_blocks,
+            );
+        }
+    }
+
+    /// Matrices below the threshold take the simple loops
+    #[test]
+    fn test_small_sizes() {
+        for (m, k, n) in [
+            (1, 1, 1),
+            (3, 7, 5),
+            (31, 40, 40),
+            (40, 31, 40),
+            (40, 40, 31),
+        ] {
+            check_f32((m, k, n), 3, (-2.0, 3.0), &MatMulConfig::for_f32());
+            check_f64((m, k, n), 3, (-2.0, 3.0), &MatMulConfig::for_f64());
+        }
     }
 }

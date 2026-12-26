@@ -40,7 +40,8 @@ pub struct PCAResult {
     pub components: Array2<f64>,
     /// Explained variance for each component
     pub explained_variance: Array1<f64>,
-    /// Explained variance ratio for each component
+    /// Fraction of the variance of the whole data that each component explains. The sum is less
+    /// than 1 if there are fewer components than features with a variance.
     pub explained_variance_ratio: Array1<f64>,
     /// Singular values corresponding to each component
     pub singular_values: Array1<f64>,
@@ -200,7 +201,7 @@ impl PCA {
         n_samples: usize,
     ) -> Result<(Array2<f64>, Array1<f64>, Array1<f64>, Array1<f64>)> {
         // Perform SVD: X = U * S * V^T using scirs2_linalg
-        let (_u, s, vt) = scirs2_linalg::svd(&data.view(), true, None)
+        let (_u, s, vt) = scirs2_linalg::svd(&data.view(), false, None)
             .map_err(|e| StatsError::ComputationError(format!("SVD failed: {}", e)))?;
         let v = vt.t().to_owned();
 
@@ -212,10 +213,7 @@ impl PCA {
         // Compute explained variance
         let singular_values = s.slice(scirs2_core::ndarray::s![..n_components]).to_owned();
         let explained_variance = &singular_values * &singular_values / (n_samples - 1) as f64;
-
-        // Compute explained variance ratio
-        let total_variance = explained_variance.sum();
-        let explained_variance_ratio = &explained_variance / total_variance;
+        let explained_variance_ratio = variance_ratio(&explained_variance, data, n_samples);
 
         Ok((
             components.t().to_owned(),
@@ -236,8 +234,7 @@ impl PCA {
         use scirs2_core::random::{Distribution, Normal};
 
         let n_features = data.ncols();
-        let n_oversamples = 10.min((n_features - n_components) / 2);
-        let n_random = n_components + n_oversamples;
+        let n_random = (n_components + 10).min(n_features);
 
         // Initialize RNG
         let mut rng = match self.random_state {
@@ -261,33 +258,17 @@ impl PCA {
 
         // Power iterations for better approximation
         let n_iter = 4;
-        let mut q = data.dot(&omega);
-
+        let mut q = orthonormal_basis(&data.dot(&omega))?;
         for _ in 0..n_iter {
-            // QR decomposition using scirs2_linalg
-            let (q_mat, _r) = scirs2_linalg::qr(&q.view(), None).map_err(|e| {
-                StatsError::ComputationError(format!("QR decomposition failed: {}", e))
-            })?;
-            q = q_mat;
-
-            // Project back
-            let z = data.t().dot(&q);
-            let (q_mat, _r) = scirs2_linalg::qr(&z.view(), None).map_err(|e| {
-                StatsError::ComputationError(format!("QR decomposition failed: {}", e))
-            })?;
-            q = data.dot(&q_mat);
+            let z = orthonormal_basis(&data.t().dot(&q))?;
+            q = orthonormal_basis(&data.dot(&z))?;
         }
 
-        // Final QR decomposition using scirs2_linalg
-        let (q_final, _r) = scirs2_linalg::qr(&q.view(), None).map_err(|e| {
-            StatsError::ComputationError(format!("Final QR decomposition failed: {}", e))
-        })?;
-
         // Project data onto subspace
-        let b = q_final.t().dot(data);
+        let b = q.t().dot(data);
 
         // SVD of small matrix B using scirs2_linalg
-        let (_u_small, s, vt) = scirs2_linalg::svd(&b.view(), true, None).map_err(|e| {
+        let (_u_small, s, vt) = scirs2_linalg::svd(&b.view(), false, None).map_err(|e| {
             StatsError::ComputationError(format!("SVD of projected matrix failed: {}", e))
         })?;
 
@@ -301,10 +282,7 @@ impl PCA {
         // Compute explained variance
         let singular_values = s.slice(scirs2_core::ndarray::s![..n_components]).to_owned();
         let explained_variance = &singular_values * &singular_values / (n_samples - 1) as f64;
-
-        // Compute explained variance ratio
-        let total_variance = explained_variance.sum();
-        let explained_variance_ratio = &explained_variance / total_variance;
+        let explained_variance_ratio = variance_ratio(&explained_variance, data, n_samples);
 
         Ok((
             components.t().to_owned(),
@@ -389,6 +367,28 @@ impl PCA {
     }
 }
 
+/// The explained variances as fractions of the variance of all columns of the centered data
+fn variance_ratio(
+    explained_variance: &Array1<f64>,
+    data: &Array2<f64>,
+    n_samples: usize,
+) -> Array1<f64> {
+    let total_variance = data.iter().map(|v| v * v).sum::<f64>() / (n_samples - 1) as f64;
+    if total_variance > 0.0 {
+        explained_variance / total_variance
+    } else {
+        Array1::zeros(explained_variance.len())
+    }
+}
+
+/// An orthonormal basis of the space that the columns of a matrix span: its left singular
+/// vectors, one for each column or row, whichever are fewer
+fn orthonormal_basis(a: &Array2<f64>) -> Result<Array2<f64>> {
+    let (u, _, _) = scirs2_linalg::svd(&a.view(), false, None)
+        .map_err(|e| StatsError::ComputationError(format!("Orthonormalization failed: {}", e)))?;
+    Ok(u)
+}
+
 /// Compute the optimal number of components using Minka's MLE
 #[allow(dead_code)]
 pub fn mle_components(data: ArrayView2<f64>, maxcomponents: Option<usize>) -> Result<usize> {
@@ -453,10 +453,6 @@ pub struct IncrementalPCA {
     singular_values: Option<Array1<f64>>,
     /// Number of samples seen
     n_samples_seen: usize,
-    /// Incremental SVD state
-    svd_u: Option<Array2<f64>>,
-    svd_s: Option<Array1<f64>>,
-    svd_v: Option<Array2<f64>>,
 }
 
 impl IncrementalPCA {
@@ -472,169 +468,255 @@ impl IncrementalPCA {
             components: None,
             singular_values: None,
             n_samples_seen: 0,
-            svd_u: None,
-            svd_s: None,
-            svd_v: None,
         })
     }
 
-    /// Partial fit on a batch of data
+    /// Update the model with a batch of samples
+    ///
+    /// The samples seen so far are represented by their mean and the components that were kept
+    /// (Ross, Lim, Lin, Yang, "Incremental Learning for Robust Visual Tracking", 2008). The model
+    /// is that of a PCA of all samples as long as the components left out had no variance, and an
+    /// approximation of it otherwise.
+    ///
+    /// The first batch needs at least as many samples as there are components.
     pub fn partial_fit(&mut self, batch: ArrayView2<f64>) -> Result<()> {
         checkarray_finite(&batch, "batch")?;
-        let (batchsize, n_features) = batch.dim();
-
-        // Update mean incrementally
-        let batch_mean = batch.mean_axis(Axis(0)).expect("Operation failed");
-        let old_n = self.n_samples_seen;
-        self.n_samples_seen += batchsize;
-
-        self.mean = match &self.mean {
-            None => Some(batch_mean.clone()),
-            Some(mean) => {
-                let updated = (mean * old_n as f64 + &batch_mean * batchsize as f64)
-                    / self.n_samples_seen as f64;
-                Some(updated)
-            }
-        };
-
-        // Center the batch
+        let (n_batch, n_features) = batch.dim();
+        let batch_mean = batch.mean_axis(Axis(0)).ok_or_else(|| {
+            StatsError::InvalidArgument("the batch needs at least one sample".to_string())
+        })?;
         let mut centered_batch = batch.to_owned();
         for mut row in centered_batch.rows_mut() {
             row -= &batch_mean;
         }
 
-        // Incremental SVD update using Brand's algorithm
-        let n_components = self
-            .pca
-            .n_components
-            .unwrap_or(n_features.min(self.n_samples_seen));
-
-        if self.svd_u.is_none() {
-            // First batch - initialize with standard SVD using scirs2_linalg
-            let (u, s, vt) = scirs2_linalg::svd(&centered_batch.view(), true, None)
-                .map_err(|e| StatsError::ComputationError(format!("Initial SVD failed: {}", e)))?;
-
-            // Keep only n_components
-            self.svd_u = Some(
-                u.slice(scirs2_core::ndarray::s![.., ..n_components])
-                    .to_owned(),
-            );
-            self.svd_s = Some(s.slice(scirs2_core::ndarray::s![..n_components]).to_owned());
-            self.svd_v = Some(
-                vt.slice(scirs2_core::ndarray::s![..n_components, ..])
-                    .t()
-                    .to_owned(),
-            );
-
-            self.components = Some(
-                self.svd_v
-                    .as_ref()
-                    .expect("Operation failed")
-                    .t()
-                    .to_owned(),
-            );
-            self.singular_values = Some(self.svd_s.as_ref().expect("Operation failed").clone());
-        } else {
-            // Incremental update
-            let u_old = self.svd_u.as_ref().expect("Operation failed");
-            let s_old = self.svd_s.as_ref().expect("Operation failed");
-            let v_old = self.svd_v.as_ref().expect("Operation failed");
-
-            // Project new data onto existing components
-            let projection = centered_batch.dot(v_old);
-            let residual = &centered_batch - &projection.dot(&v_old.t());
-
-            // QR decomposition of residual using scirs2_linalg
-            let (q_res, r_res) = scirs2_linalg::qr(&residual.view(), None).map_err(|e| {
-                StatsError::ComputationError(format!("QR decomposition failed: {}", e))
-            })?;
-
-            // Build augmented matrix
-            let k = s_old.len();
-            let p = r_res.ncols();
-
-            // Create block matrix [diag(s_old), projection^T; 0, r_res]
-            let mut augmented = Array2::zeros((k + p, k + p));
-            for i in 0..k {
-                augmented[[i, i]] = s_old[i];
-            }
-            for i in 0..projection.nrows() {
-                for j in 0..k {
-                    augmented[[j, k + i]] = projection[[i, j]];
+        // The rows whose singular values and right singular vectors are those of all samples
+        let (rows, mean) = match (&self.mean, &self.components, &self.singular_values) {
+            (Some(mean), Some(components), Some(singular_values)) => {
+                if n_features != mean.len() {
+                    return Err(StatsError::DimensionMismatch(format!(
+                        "the batch has {} features, expected {}",
+                        n_features,
+                        mean.len()
+                    )));
                 }
-            }
-            for i in 0..p {
-                for j in 0..p {
-                    augmented[[k + i, k + j]] = r_res[[i, j]];
+                let (n_old, n_new) = (self.n_samples_seen as f64, n_batch as f64);
+                let n_total = n_old + n_new;
+                let k = components.nrows();
+                let mut rows = Array2::zeros((k + n_batch + 1, n_features));
+                for (i, &value) in singular_values.iter().enumerate() {
+                    rows.row_mut(i).assign(&(&components.row(i) * value));
                 }
+                rows.slice_mut(scirs2_core::ndarray::s![k..k + n_batch, ..])
+                    .assign(&centered_batch);
+                let shift = (mean - &batch_mean) * (n_old * n_new / n_total).sqrt();
+                rows.row_mut(k + n_batch).assign(&shift);
+                (rows, (mean * n_old + &batch_mean * n_new) / n_total)
             }
+            _ => (centered_batch, batch_mean),
+        };
 
-            // SVD of augmented matrix using scirs2_linalg
-            let (u_aug, s_aug, vt_aug) = scirs2_linalg::svd(&augmented.view(), true, None)
-                .map_err(|e| {
-                    StatsError::ComputationError(format!("Augmented SVD failed: {}", e))
-                })?;
-
-            // Update U
-            let mut u_new = Array2::zeros((old_n + batchsize, n_components));
-            let u_aug_slice = u_aug.slice(scirs2_core::ndarray::s![..n_components, ..n_components]);
-
-            // Update old samples part
-            let u_old_part = u_old.dot(&u_aug_slice.t());
-            u_new
-                .slice_mut(scirs2_core::ndarray::s![..old_n, ..])
-                .assign(&u_old_part);
-
-            // Update new samples part
-            let u_batch_part =
-                projection.dot(&u_aug_slice.slice(scirs2_core::ndarray::s![.., ..k]).t());
-            let u_res_part = q_res.dot(&u_aug_slice.slice(scirs2_core::ndarray::s![.., k..]).t());
-            u_new
-                .slice_mut(scirs2_core::ndarray::s![old_n.., ..])
-                .assign(&(&u_batch_part + &u_res_part));
-
-            // Update singular values
-            self.svd_s = Some(
-                s_aug
-                    .slice(scirs2_core::ndarray::s![..n_components])
-                    .to_owned(),
-            );
-
-            // Update V
-            let v_aug_slice =
-                vt_aug.slice(scirs2_core::ndarray::s![..n_components, ..n_components]);
-            let mut v_new = Array2::zeros((n_features, n_components));
-
-            let v_old_part = v_old.dot(&v_aug_slice.slice(scirs2_core::ndarray::s![.., ..k]).t());
-            let v_res_part = q_res
-                .t()
-                .dot(&centered_batch)
-                .t()
-                .dot(&v_aug_slice.slice(scirs2_core::ndarray::s![.., k..]).t());
-            v_new.assign(&(&v_old_part + &v_res_part));
-
-            self.svd_u = Some(u_new);
-            self.svd_v = Some(v_new.clone());
-            self.components = Some(v_new.t().to_owned());
-            self.singular_values = Some(self.svd_s.as_ref().expect("Operation failed").clone());
+        let largest = n_batch.min(n_features);
+        let n_components = match &self.components {
+            Some(components) => components.nrows(),
+            None => self.pca.n_components.unwrap_or(largest),
+        };
+        if self.components.is_none() && n_components > largest {
+            return Err(StatsError::InvalidArgument(format!(
+                "n_components ({}) cannot be larger than the number of features or of samples in the first batch ({})",
+                n_components, largest
+            )));
         }
 
+        let (_u, s, vt) = scirs2_linalg::svd(&rows.view(), false, None)
+            .map_err(|e| StatsError::ComputationError(format!("SVD failed: {}", e)))?;
+        self.components = Some(
+            vt.slice(scirs2_core::ndarray::s![..n_components, ..])
+                .to_owned(),
+        );
+        self.singular_values = Some(s.slice(scirs2_core::ndarray::s![..n_components]).to_owned());
+        self.mean = Some(mean);
+        self.n_samples_seen += n_batch;
         Ok(())
     }
 
     /// Transform new data
     pub fn transform(&self, data: ArrayView2<f64>) -> Result<Array2<f64>> {
-        if self.components.is_none() || self.mean.is_none() {
+        let (Some(mean), Some(components)) = (&self.mean, &self.components) else {
             return Err(StatsError::ComputationError(
                 "IncrementalPCA must be fitted before transform".to_string(),
             ));
+        };
+        checkarray_finite(&data, "data")?;
+        if data.ncols() != mean.len() {
+            return Err(StatsError::DimensionMismatch(format!(
+                "data has {} features, expected {}",
+                data.ncols(),
+                mean.len()
+            )));
         }
 
         let mut centered = data.to_owned();
         for mut row in centered.rows_mut() {
-            row -= self.mean.as_ref().expect("Operation failed");
+            row -= mean;
         }
+        Ok(centered.dot(&components.t()))
+    }
+}
 
-        Ok(centered.dot(&self.components.as_ref().expect("Operation failed").t()))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 14 samples with three features
+    fn waves() -> Array2<f64> {
+        Array2::from_shape_fn((14, 3), |(i, k)| {
+            let i = i as f64;
+            match k {
+                0 => i.sin(),
+                1 => (1.7 * i).cos(),
+                _ => (2.3 * i + 1.0).sin(),
+            }
+        })
+    }
+
+    /// Column `j` of an orthogonal matrix of cosines; its sum is 0
+    fn wave(j: usize, n: usize) -> Array1<f64> {
+        let step = std::f64::consts::PI * j as f64 / n as f64;
+        Array1::from_shape_fn(n, |i| {
+            (2.0 / n as f64).sqrt() * (step * (i as f64 + 0.5)).cos()
+        })
+    }
+
+    const SINGULAR_VALUES: [f64; 4] = [9.0, 5.0, 2.0, 1.0];
+
+    /// The matrix with these singular values and with `wave(1, _)` to `wave(4, _)` as vectors
+    fn known(n: usize, p: usize) -> Array2<f64> {
+        let mut x = Array2::zeros((n, p));
+        for (j, s) in SINGULAR_VALUES.iter().enumerate() {
+            let (u, v) = (wave(j + 1, n), wave(j + 1, p));
+            x += &Array2::from_shape_fn((n, p), |(i, k)| s * u[i] * v[k]);
+        }
+        x
+    }
+
+    #[test]
+    fn every_solver_finds_known_components() {
+        for (n, p, solver) in [
+            (40, 6, SvdSolver::Randomized),
+            (6, 40, SvdSolver::Randomized),
+            (600, 500, SvdSolver::Auto),
+            (40, 6, SvdSolver::Full),
+            (6, 40, SvdSolver::Full),
+        ] {
+            let result = PCA::new()
+                .with_n_components(3)
+                .with_svd_solver(solver)
+                .with_random_state(5)
+                .fit(known(n, p).view())
+                .expect("a model");
+            assert_eq!(result.components.dim(), (3, p));
+            for (k, s) in SINGULAR_VALUES[..3].iter().enumerate() {
+                let name = format!("{solver:?} {n} {p} {k}");
+                assert!((result.singular_values[k] - s).abs() < 1e-10, "{name}");
+                let variance = s * s / (n - 1) as f64;
+                assert!(
+                    (result.explained_variance[k] - variance).abs() < 1e-10,
+                    "{name}"
+                );
+                // 81 + 25 + 4 + 1
+                let ratio = s * s / 111.0;
+                assert!(
+                    (result.explained_variance_ratio[k] - ratio).abs() < 1e-10,
+                    "{name}"
+                );
+                let along = result.components.row(k).dot(&wave(k + 1, p));
+                assert!((along.abs() - 1.0).abs() < 1e-10, "{name}: {along}");
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_model_of_all_samples() {
+        let x = known(60, 8);
+        let mut model = IncrementalPCA::new(4, 20).expect("a model");
+        for (from, to) in [(0, 20), (20, 21), (21, 27), (27, 60)] {
+            let batch = x.slice(scirs2_core::ndarray::s![from..to, ..]);
+            model.partial_fit(batch).expect("an update");
+        }
+        let scores = model.transform(x.view()).expect("scores");
+        assert_eq!(scores.dim(), (60, 4));
+        for (k, s) in SINGULAR_VALUES.iter().enumerate() {
+            // The scores are the left singular vector times the singular value
+            let along = scores.column(k).dot(&wave(k + 1, 60));
+            assert!((along.abs() - s).abs() < 1e-10, "{k}: {along}");
+            let size = scores.column(k).dot(&scores.column(k)).sqrt();
+            assert!((size - s).abs() < 1e-10, "{k}: {size}");
+        }
+    }
+
+    #[test]
+    fn incremental_model_agrees_with_scikit_learn() {
+        // scikit-learn: IncrementalPCA(n_components=2), partial_fit(x[0:5]), x[5:10], x[10:14]
+        let x = waves();
+        let mut model = IncrementalPCA::new(2, 5).expect("a model");
+        for (from, to) in [(0, 5), (5, 10), (10, 14)] {
+            let batch = x.slice(scirs2_core::ndarray::s![from..to, ..]);
+            model.partial_fit(batch).expect("an update");
+        }
+        let values = model.singular_values.as_ref().expect("singular values");
+        assert!((values[0] - 3.0799343744688343).abs() < 1e-12, "{values}");
+        assert!((values[1] - 2.2633138854016814).abs() < 1e-12, "{values}");
+        let sample = x.slice(scirs2_core::ndarray::s![3..4, ..]);
+        let scores = model.transform(sample).expect("scores");
+        // Up to the sign of a component
+        assert!((scores[[0, 0]].abs() - 0.7109747888141774).abs() < 1e-12);
+        assert!((scores[[0, 1]].abs() - 0.4207599686549605).abs() < 1e-12);
+    }
+
+    #[test]
+    fn incremental_model_refuses_unusable_batches() {
+        let x = waves();
+        let mut model = IncrementalPCA::new(3, 5).expect("a model");
+        assert!(model.transform(x.view()).is_err());
+        let few = x.slice(scirs2_core::ndarray::s![..2, ..]);
+        assert!(model.partial_fit(few).is_err());
+        assert!(model.partial_fit(Array2::zeros((0, 3)).view()).is_err());
+        model.partial_fit(x.view()).expect("an update");
+        let before = model.transform(x.view()).expect("scores");
+        assert!(model.partial_fit(Array2::zeros((5, 2)).view()).is_err());
+        assert!(model.transform(Array2::zeros((5, 2)).view()).is_err());
+        assert!(model
+            .partial_fit(Array2::from_elem((5, 3), f64::NAN).view())
+            .is_err());
+        assert_eq!(before, model.transform(x.view()).expect("scores"));
+    }
+
+    #[test]
+    fn ratio_counts_the_variance_that_is_left_out() {
+        // scikit-learn: PCA(n_components=2).fit(x)
+        let variance = [0.7299033413957511, 0.44992875072352567];
+        let ratio = [0.4622615296830839, 0.28494834968167015];
+        for solver in [SvdSolver::Full, SvdSolver::Randomized, SvdSolver::Auto] {
+            let result = PCA::new()
+                .with_n_components(2)
+                .with_svd_solver(solver)
+                .with_random_state(1)
+                .fit(waves().view())
+                .expect("a model");
+            for k in 0..2 {
+                let (a, b) = (result.explained_variance[k], variance[k]);
+                assert!((a - b).abs() < 1e-6, "{solver:?} {k}: {a} {b}");
+                let (a, b) = (result.explained_variance_ratio[k], ratio[k]);
+                assert!((a - b).abs() < 1e-6, "{solver:?} {k}: {a} {b}");
+            }
+        }
+        // All components together explain everything
+        let all = PCA::new().fit(waves().view()).expect("a model");
+        assert!((all.explained_variance_ratio.sum() - 1.0).abs() < 1e-12);
+        // Nothing varies
+        let constant = Array2::from_elem((5, 3), 2.0);
+        let none = PCA::new().fit(constant.view()).expect("a model");
+        assert!(none.explained_variance_ratio.iter().all(|r| *r == 0.0));
     }
 }

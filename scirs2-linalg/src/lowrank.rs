@@ -276,8 +276,8 @@ where
     // Explained variance is the square of singular values
     let explained_variance = s.mapv(|x| x * x);
 
-    // Total variance for computing explained variance ratio
-    let total_variance = explained_variance.sum();
+    // The variance of the whole data, not only of the components that are kept
+    let total_variance: F = centered_data.iter().map(|&x| x * x).sum();
     let explained_variance_ratio = if total_variance > F::zero() {
         explained_variance.mapv(|x| x / total_variance)
     } else {
@@ -715,6 +715,31 @@ mod tests {
 
         // For this perfectly correlated data, first component should explain most variance
         assert!(explained_var_ratio[0] > 0.9);
+    }
+
+    #[test]
+    fn pca_ratio_counts_the_variance_that_is_left_out() {
+        let data = Array2::from_shape_fn((14, 3), |(i, k)| {
+            let i = i as f64;
+            match k {
+                0 => i.sin(),
+                1 => (1.7 * i).cos(),
+                _ => (2.3 * i + 1.0).sin(),
+            }
+        });
+        // scikit-learn: PCA(n_components=2).fit(data)
+        let (_, variance, ratio) = pca(&data.view(), 2, None).expect("two components");
+        for (a, b) in variance
+            .iter()
+            .zip([0.7299033413957511, 0.44992875072352567])
+        {
+            assert!((a - b).abs() < 1e-10, "{a} {b}");
+        }
+        for (a, b) in ratio.iter().zip([0.4622615296830839, 0.28494834968167015]) {
+            assert!((a - b).abs() < 1e-10, "{a} {b}");
+        }
+        let (_, _, ratio) = pca(&data.view(), 3, None).expect("three components");
+        assert!((ratio.sum() - 1.0).abs() < 1e-12);
     }
 
     #[test]

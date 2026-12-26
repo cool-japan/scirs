@@ -129,7 +129,7 @@ fn bench_gradient_accumulation(c: &mut Criterion) {
                     #[cfg(feature = "simd")]
                     let result = ag::tensor_ops::simd_ops::simd_gradient_accumulate(&acc, &grad);
                     #[cfg(not(feature = "simd"))]
-                    let result = ag::tensor_ops::add(&acc, &grad);
+                    let result = ag::tensor_ops::add(acc, grad);
 
                     black_box(result.eval(ctx).expect("Operation failed"));
                 });
@@ -345,7 +345,7 @@ fn bench_dot_product(c: &mut Criterion) {
                     #[cfg(feature = "simd")]
                     let result = ag::tensor_ops::simd_ops::simd_dot_product(&a, &b);
                     #[cfg(not(feature = "simd"))]
-                    let result = ag::tensor_ops::sum_all(ag::tensor_ops::mul(&a, &b));
+                    let result = ag::tensor_ops::sum_all(ag::tensor_ops::mul(a, b));
 
                     black_box(result.eval(ctx).expect("Operation failed"));
                 });

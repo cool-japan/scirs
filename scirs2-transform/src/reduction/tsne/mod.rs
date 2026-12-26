@@ -1,38 +1,51 @@
-//! t-SNE (t-distributed Stochastic Neighbor Embedding) implementation
+//! t-SNE (t-distributed Stochastic Neighbor Embedding)
 //!
-//! This module provides an implementation of t-SNE, a technique for dimensionality
-//! reduction particularly well-suited for visualization of high-dimensional data.
-//!
-//! t-SNE converts similarities between data points to joint probabilities and tries
-//! to minimize the Kullback-Leibler divergence between the joint probabilities of
-//! the low-dimensional embedding and the high-dimensional data.
+//! t-SNE turns the distances between the samples into probabilities `P`, and those between the
+//! points of an embedding into probabilities `Q`, and moves the points until the Kullback-Leibler
+//! divergence `KL(P || Q)` is small. It is made for looking at data with many features in two or
+//! three dimensions.
 //!
 //! ## Features
 //!
-//! - **Barnes-Hut approximation** for O(N log N) complexity via spatial trees
-//! - **Perplexity-based bandwidth selection** using binary search for sigma
-//! - **Early exaggeration phase** for better global structure preservation
-//! - **Momentum-based gradient descent** with adaptive gains
-//! - **Multiple distance metrics**: euclidean, manhattan, cosine, chebyshev
-//! - **Sparse kNN affinity** for memory-efficient computation on large datasets
-//! - **Multicore support** via rayon parallel iterators
+//! - **Barnes-Hut method** (default): affinities to the `3 * perplexity` nearest neighbours of a
+//!   sample, and a space tree for the repulsive forces. The neighbours are found once by
+//!   comparing all pairs; after that an iteration takes `O(N log N)` time and `O(N)` memory.
+//! - **Exact method**: all pairs in every iteration, `O(N^2)` time and memory
+//! - **Bandwidth of every sample** from the perplexity, by bisection
+//! - **Early exaggeration**, momentum and adaptive gains
+//! - **Distances**: euclidean, manhattan, cosine, chebyshev
+//! - **Threads** through `scirs2_core::parallel_ops`
+//!
+//! ## References
+//!
+//! - L. van der Maaten, G. Hinton, "Visualizing Data using t-SNE", JMLR 9 (2008)
+//! - L. van der Maaten, "Accelerating t-SNE using Tree-Based Algorithms", JMLR 15 (2014)
 
 mod spatial_tree;
 
-use scirs2_core::ndarray::{Array1, Array2, ArrayBase, Data, Ix2};
+use scirs2_core::ndarray::{Array2, ArrayBase, ArrayView1, Axis, Data, Ix2};
 use scirs2_core::numeric::{Float, NumCast};
 use scirs2_core::parallel_ops::*;
-use scirs2_core::random::Normal;
-use scirs2_core::random::RandomExt;
+use scirs2_core::random::{seeded_rng, Distribution, Normal};
+use std::ops::Range;
 
 use crate::error::{Result, TransformError};
 use crate::reduction::PCA;
 
 use spatial_tree::SpatialTree;
 
-// Constants for numerical stability
-const MACHINE_EPSILON: f64 = 1e-14;
-const EPSILON: f64 = 1e-7;
+/// Iterations with exaggerated affinities
+const EARLY_ITERATIONS: usize = 250;
+/// Progress is looked at after every so many iterations
+const CHECK_EVERY: usize = 50;
+/// With fewer samples the threads would take longer to start than to do the work
+const PARALLEL_FROM: usize = 256;
+/// Standard deviation of the embedding at the start
+const START_SIZE: f64 = 1e-4;
+/// Largest number of steps in the search for the bandwidth of a sample
+const BANDWIDTH_STEPS: usize = 200;
+/// Accepted difference between the entropy of the affinities of a sample and `ln(perplexity)`
+const ENTROPY_TOLERANCE: f64 = 1e-10;
 
 /// t-SNE (t-distributed Stochastic Neighbor Embedding) for dimensionality reduction
 ///
@@ -45,7 +58,7 @@ const EPSILON: f64 = 1e-7;
 ///
 /// # Example
 ///
-/// ```rust,no_run
+/// ```rust
 /// use scirs2_transform::TSNE;
 /// use scirs2_core::ndarray::arr2;
 ///
@@ -69,9 +82,9 @@ pub struct TSNE {
     perplexity: f64,
     /// Weight of early exaggeration phase
     early_exaggeration: f64,
-    /// Learning rate for optimization
-    learning_rate: f64,
-    /// Maximum number of iterations
+    /// Learning rate for optimization, chosen from the number of samples if `None`
+    learning_rate: Option<f64>,
+    /// Number of iterations
     max_iter: usize,
     /// Maximum iterations without progress before early stopping
     n_iter_without_progress: usize,
@@ -85,11 +98,11 @@ pub struct TSNE {
     init: String,
     /// Angle for Barnes-Hut approximation (trade-off between speed and accuracy)
     angle: f64,
-    /// Whether to use multicore processing (-1 = all cores, 1 = single)
+    /// Whether to share the work among threads (1 = no)
     n_jobs: i32,
     /// Verbosity level
     verbose: bool,
-    /// Random state for reproducibility
+    /// Seed of the random start
     random_state: Option<u64>,
     /// Degrees of freedom for the t-distribution (default 1.0 = standard Cauchy)
     degrees_of_freedom: Option<f64>,
@@ -99,14 +112,151 @@ pub struct TSNE {
     kl_divergence_: Option<f64>,
     /// Total number of iterations run
     n_iter_: Option<usize>,
-    /// Effective learning rate used
-    learning_rate_: Option<f64>,
 }
 
 impl Default for TSNE {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The affinities `p_ij` of every sample `i`: pairs `(j, p_ij)` in the order of `j`.
+/// They are symmetric and their sum is 1.
+type Affinities = Vec<Vec<(usize, f64)>>;
+
+/// Student's t kernel with `dof` degrees of freedom, for two points at the squared distance `d2`:
+/// `u = 1 / (1 + d2 / dof)` and `w = u^((dof + 1) / 2)`.
+///
+/// `w` is the affinity in the embedding before it is normalised, and the derivative of `ln w`
+/// with respect to the first point is `-(dof + 1) / dof * u * (y_i - y_j)`.
+#[inline]
+fn kernel(d2: f64, dof: f64) -> (f64, f64) {
+    let u = 1.0 / (1.0 + d2 / dof);
+    let w = if dof == 1.0 {
+        u
+    } else {
+        u.powf(0.5 * (dof + 1.0))
+    };
+    (u, w)
+}
+
+/// Probabilities proportional to `exp(-beta * d2)` over the squared distances `d2`, with the
+/// `beta` for which their entropy is `ln(perplexity)`
+fn conditional_probabilities(d2: &[f64], perplexity: f64) -> Vec<f64> {
+    let target = perplexity.ln();
+    // What the distances exceed the smallest one by gives the same probabilities, and then the
+    // exponentials cannot all vanish. The mean as the unit makes `beta` a number around one.
+    let nearest = d2.iter().copied().fold(f64::INFINITY, f64::min);
+    let mean = d2.iter().map(|d| d - nearest).sum::<f64>() / d2.len() as f64;
+    let unit = if mean > 0.0 { mean } else { 1.0 };
+    let excess: Vec<f64> = d2.iter().map(|d| (d - nearest) / unit).collect();
+
+    let (mut low, mut high) = (0.0, f64::INFINITY);
+    let mut beta = 1.0;
+    let mut p = vec![0.0; d2.len()];
+    for _ in 0..BANDWIDTH_STEPS {
+        for (p, e) in p.iter_mut().zip(&excess) {
+            *p = (-beta * e).exp();
+        }
+        let sum: f64 = p.iter().sum();
+        p.iter_mut().for_each(|p| *p /= sum);
+        let mean_excess: f64 = p.iter().zip(&excess).map(|(p, e)| p * e).sum();
+        let difference = sum.ln() + beta * mean_excess - target;
+        if difference.abs() < ENTROPY_TOLERANCE {
+            break;
+        }
+        if difference > 0.0 {
+            low = beta;
+        } else {
+            high = beta;
+        }
+        beta = if high.is_finite() {
+            0.5 * (low + high)
+        } else {
+            2.0 * beta
+        };
+    }
+    p
+}
+
+/// How distances between samples are measured
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Metric {
+    Euclidean,
+    Manhattan,
+    Cosine,
+    Chebyshev,
+}
+
+impl Metric {
+    fn from_name(name: &str) -> Result<Self> {
+        match name {
+            "euclidean" => Ok(Metric::Euclidean),
+            "manhattan" => Ok(Metric::Manhattan),
+            "cosine" => Ok(Metric::Cosine),
+            "chebyshev" => Ok(Metric::Chebyshev),
+            _ => Err(TransformError::InvalidInput(format!(
+                "Metric '{name}' not supported. Use: 'euclidean', 'manhattan', 'cosine', 'chebyshev'"
+            ))),
+        }
+    }
+
+    /// Square of the distance; for the cosine distance the rows have to be of unit length
+    fn squared_distance(self, a: ArrayView1<f64>, b: ArrayView1<f64>) -> f64 {
+        let differences = a.iter().zip(b.iter()).map(|(a, b)| (a - b).abs());
+        match self {
+            Metric::Euclidean => differences.map(|d| d * d).sum(),
+            Metric::Manhattan => differences.sum::<f64>().powi(2),
+            Metric::Chebyshev => differences.fold(0.0, f64::max).powi(2),
+            Metric::Cosine => (1.0 - a.dot(&b).clamp(-1.0, 1.0)).powi(2),
+        }
+    }
+}
+
+/// Where the repulsive forces come from
+enum Repulsion<'a> {
+    /// From every other point
+    Exact(&'a Array2<f64>),
+    /// From the cells of a space tree
+    Tree1(SpatialTree<1>, f64),
+    Tree2(SpatialTree<2>, f64),
+    Tree3(SpatialTree<3>, f64),
+}
+
+impl Repulsion<'_> {
+    /// The sums over all other points `j` of `w * u * (y_i - y_j)` and of `w`, where `u` and `w`
+    /// are the factors of [`kernel`]
+    fn on(&self, i: usize, dof: f64) -> (Vec<f64>, f64) {
+        let y = match self {
+            Repulsion::Exact(y) => y,
+            Repulsion::Tree1(tree, angle) => return tree.repulsion(i, *angle, dof),
+            Repulsion::Tree2(tree, angle) => return tree.repulsion(i, *angle, dof),
+            Repulsion::Tree3(tree, angle) => return tree.repulsion(i, *angle, dof),
+        };
+        let point = y.row(i);
+        let mut force = vec![0.0; y.ncols()];
+        let mut sum_w = 0.0;
+        for (j, other) in y.axis_iter(Axis(0)).enumerate() {
+            if j != i {
+                let (u, w) = kernel(squared_euclidean(point, other), dof);
+                sum_w += w;
+                for ((f, a), b) in force.iter_mut().zip(point).zip(other) {
+                    *f += w * u * (a - b);
+                }
+            }
+        }
+        (force, sum_w)
+    }
+}
+
+fn squared_euclidean(a: ArrayView1<f64>, b: ArrayView1<f64>) -> f64 {
+    a.iter().zip(b.iter()).map(|(a, b)| (a - b) * (a - b)).sum()
+}
+
+/// What the descent remembers from one iteration to the next
+struct Motion {
+    update: Array2<f64>,
+    gains: Array2<f64>,
 }
 
 impl TSNE {
@@ -116,7 +266,7 @@ impl TSNE {
             n_components: 2,
             perplexity: 30.0,
             early_exaggeration: 12.0,
-            learning_rate: 200.0,
+            learning_rate: None,
             max_iter: 1000,
             n_iter_without_progress: 300,
             min_grad_norm: 1e-7,
@@ -131,7 +281,6 @@ impl TSNE {
             embedding_: None,
             kl_divergence_: None,
             n_iter_: None,
-            learning_rate_: None,
         }
     }
 
@@ -141,7 +290,7 @@ impl TSNE {
         self
     }
 
-    /// Sets the perplexity parameter
+    /// Sets the perplexity: about how many neighbours every sample has
     pub fn with_perplexity(mut self, perplexity: f64) -> Self {
         self.perplexity = perplexity;
         self
@@ -154,12 +303,17 @@ impl TSNE {
     }
 
     /// Sets the learning rate for gradient descent
+    ///
+    /// The default is `n_samples / early_exaggeration / 4`, but not less than 50 (the choice
+    /// "auto" of scikit-learn). Embeddings in one dimension need less, for example 10.
     pub fn with_learning_rate(mut self, learning_rate: f64) -> Self {
-        self.learning_rate = learning_rate;
+        self.learning_rate = Some(learning_rate);
         self
     }
 
-    /// Sets the maximum number of iterations
+    /// Sets the number of iterations
+    ///
+    /// The first 250 of them, but not more than half, use the exaggerated affinities.
     pub fn with_max_iter(mut self, max_iter: usize) -> Self {
         self.max_iter = max_iter;
         self
@@ -184,6 +338,8 @@ impl TSNE {
     /// - "manhattan": Manhattan distance (L1 norm)
     /// - "cosine": Cosine distance (1 - cosine similarity)
     /// - "chebyshev": Chebyshev distance (maximum coordinate difference)
+    ///
+    /// The affinities are computed from the squares of these distances.
     pub fn with_metric(mut self, metric: &str) -> Self {
         self.metric = metric.to_string();
         self
@@ -201,16 +357,19 @@ impl TSNE {
         self
     }
 
-    /// Sets the angle for Barnes-Hut approximation (0.0 = exact, 1.0 = fast but approximate)
+    /// Sets the angle for the Barnes-Hut approximation, from 0.0 (no approximation of the forces)
+    /// to 1.0 (fast): distant points count as one if their extent is less than `angle` times
+    /// their distance
     pub fn with_angle(mut self, angle: f64) -> Self {
         self.angle = angle;
         self
     }
 
-    /// Sets the number of parallel jobs to run
-    /// * n_jobs = -1: Use all available cores
-    /// * n_jobs = 1: Use single-core (disable multicore)
-    /// * n_jobs > 1: Use specific number of cores
+    /// Sets whether the work is shared among threads
+    /// * `n_jobs = 1`: the calling thread does everything
+    /// * any other value: the threads of the current thread pool
+    ///
+    /// The result does not depend on it.
     pub fn with_n_jobs(mut self, n_jobs: i32) -> Self {
         self.n_jobs = n_jobs;
         self
@@ -222,7 +381,7 @@ impl TSNE {
         self
     }
 
-    /// Sets the random state for reproducibility
+    /// Sets the seed of the random start, for reproducibility
     pub fn with_random_state(mut self, random_state: u64) -> Self {
         self.random_state = Some(random_state);
         self
@@ -231,8 +390,7 @@ impl TSNE {
     /// Sets the degrees of freedom for the Student-t distribution
     ///
     /// Default is n_components - 1 (or 1 if n_components <= 1).
-    /// Setting this to a larger value produces heavier tails, which can help
-    /// with crowding in higher-dimensional embeddings.
+    /// A smaller value gives heavier tails: dissimilar samples end up further apart.
     pub fn with_degrees_of_freedom(mut self, dof: f64) -> Self {
         self.degrees_of_freedom = Some(dof);
         self
@@ -240,846 +398,361 @@ impl TSNE {
 
     /// Fit t-SNE to input data and transform it to the embedded space
     ///
+    /// The unit of the data does not matter, only the ratios of the distances count.
+    ///
     /// # Arguments
     /// * `x` - Input data, shape (n_samples, n_features)
     ///
     /// # Returns
     /// * `Result<Array2<f64>>` - Embedding of the training data, shape (n_samples, n_components)
+    ///
+    /// # Errors
+    /// `InvalidInput` for an option that cannot be used and for data with fewer than two samples
+    /// or with NaN or infinite values, `ComputationError` if the points fly apart because the
+    /// learning rate is too large.
     pub fn fit_transform<S>(&mut self, x: &ArrayBase<S, Ix2>) -> Result<Array2<f64>>
     where
         S: Data,
         S::Elem: Float + NumCast,
     {
-        let x_f64 = x.mapv(|v| NumCast::from(v).unwrap_or(0.0));
+        // A value that has no `f64` is refused below
+        let mut x = x.mapv(|v| NumCast::from(v).unwrap_or(f64::NAN));
+        let n_samples = x.nrows();
+        self.check_options(&x)?;
+        let metric = Metric::from_name(&self.metric)?;
 
-        let n_samples = x_f64.shape()[0];
-        let n_features = x_f64.shape()[1];
-
-        // Input validation
-        if n_samples == 0 || n_features == 0 {
-            return Err(TransformError::InvalidInput("Empty input data".to_string()));
+        // The distances are squared: with the largest value as the unit nothing overflows
+        let largest = x.iter().fold(0.0, |m: f64, v| m.max(v.abs()));
+        if largest > 0.0 {
+            x.mapv_inplace(|v| v / largest);
+        }
+        let mut y = self.start(&x)?;
+        if metric == Metric::Cosine {
+            for mut row in x.axis_iter_mut(Axis(0)) {
+                let norm = row.dot(&row).sqrt();
+                if norm > 0.0 {
+                    row.mapv_inplace(|v| v / norm);
+                }
+            }
         }
 
-        if self.perplexity >= n_samples as f64 {
-            return Err(TransformError::InvalidInput(format!(
-                "perplexity ({}) must be less than n_samples ({})",
-                self.perplexity, n_samples
-            )));
+        let neighbors = if self.method == "exact" {
+            n_samples - 1
+        } else {
+            // Further away the Gaussian of a sample has practically no weight
+            (3.0 * self.perplexity + 1.0) as usize
+        };
+        let p = self.affinities(&x, metric, neighbors);
+
+        let early = EARLY_ITERATIONS.min(self.max_iter / 2);
+        let exaggeration = self.early_exaggeration;
+        let done = self.descend(&mut y, &p, exaggeration, 0.5, 0..early)?;
+        let n_iter = self.descend(&mut y, &p, 1.0, 0.8, done..self.max_iter)?;
+
+        let sum_w = self.gradient(&y, &p, 1.0).1;
+        let kl_divergence = self.divergence(&y, &p, 1.0, sum_w);
+        if !kl_divergence.is_finite() || y.iter().any(|v| !v.is_finite()) {
+            return Err(self.flown_apart(y.nrows()));
+        }
+        if self.verbose {
+            println!(
+                "[t-SNE] Finished after {n_iter} iterations with KL divergence {kl_divergence:.7}"
+            );
         }
 
-        if self.method == "barnes_hut" && self.n_components > 3 {
-            return Err(TransformError::InvalidInput(
-                "'n_components' should be <= 3 for barnes_hut algorithm".to_string(),
-            ));
-        }
-
-        self.learning_rate_ = Some(self.learning_rate);
-
-        // Initialize embedding
-        let x_embedded = self.initialize_embedding(&x_f64)?;
-
-        // Compute pairwise affinities (P)
-        let p = self.compute_pairwise_affinities(&x_f64)?;
-
-        // Run t-SNE optimization
-        let (embedding, kl_divergence, n_iter) =
-            self.tsne_optimization(p, x_embedded, n_samples)?;
-
-        self.embedding_ = Some(embedding.clone());
+        self.embedding_ = Some(y.clone());
         self.kl_divergence_ = Some(kl_divergence);
         self.n_iter_ = Some(n_iter);
-
-        Ok(embedding)
+        Ok(y)
     }
 
-    /// Initialize embedding either with PCA or random
-    fn initialize_embedding(&self, x: &Array2<f64>) -> Result<Array2<f64>> {
-        let n_samples = x.shape()[0];
-
-        if self.init == "pca" {
-            // Bound by both dimensions: PCA can return at most min(n_samples, n_features) components.
-            let n_components = self.n_components.min(x.shape()[0]).min(x.shape()[1]);
-            let mut pca = PCA::new(n_components, true, false);
-            let mut x_embedded = pca.fit_transform(x)?;
-
-            // Scale PCA initialization
-            let col_var = x_embedded.column(0).map(|&v| v * v).sum() / (n_samples as f64);
-            let std_dev = col_var.sqrt();
-            if std_dev > 0.0 {
-                x_embedded.mapv_inplace(|v| v / std_dev * 1e-4);
-            }
-
-            Ok(x_embedded)
-        } else if self.init == "random" {
-            use scirs2_core::random::{thread_rng, Distribution};
-            let normal = Normal::new(0.0, 1e-4).map_err(|e| {
-                TransformError::ComputationError(format!(
-                    "Failed to create normal distribution: {e}"
-                ))
-            })?;
-            let mut rng = thread_rng();
-
-            let data: Vec<f64> = (0..(n_samples * self.n_components))
-                .map(|_| normal.sample(&mut rng))
-                .collect();
-            Array2::from_shape_vec((n_samples, self.n_components), data).map_err(|e| {
-                TransformError::ComputationError(format!("Failed to create embedding array: {e}"))
-            })
-        } else {
-            Err(TransformError::InvalidInput(format!(
-                "Initialization method '{}' not recognized. Use 'pca' or 'random'.",
-                self.init
-            )))
+    /// Refuse data and options with which no embedding can be computed
+    fn check_options(&self, x: &Array2<f64>) -> Result<()> {
+        let refuse = |message: String| Err(TransformError::InvalidInput(message));
+        let (n_samples, n_features) = x.dim();
+        if n_samples == 0 || n_features == 0 {
+            return refuse("Empty input data".to_string());
         }
-    }
-
-    /// Compute pairwise affinities with perplexity-based normalization
-    fn compute_pairwise_affinities(&self, x: &Array2<f64>) -> Result<Array2<f64>> {
-        // Compute pairwise distances
-        let distances = self.compute_pairwise_distances(x)?;
-
-        // Convert distances to affinities using binary search for sigma
-        let p = self.distances_to_affinities(&distances)?;
-
-        // Symmetrize and normalize the affinity matrix
-        let mut p_symmetric = &p + &p.t();
-
-        let p_sum = p_symmetric.sum();
-        if p_sum > 0.0 {
-            p_symmetric.mapv_inplace(|v| v.max(MACHINE_EPSILON) / p_sum);
+        if n_samples < 2 {
+            return refuse("t-SNE needs at least 2 samples".to_string());
         }
-
-        Ok(p_symmetric)
-    }
-
-    /// Compute pairwise distances with optional multicore support
-    fn compute_pairwise_distances(&self, x: &Array2<f64>) -> Result<Array2<f64>> {
-        let n_samples = x.shape()[0];
-        let n_features = x.shape()[1];
-        let mut distances = Array2::zeros((n_samples, n_samples));
-
-        match self.metric.as_str() {
-            "euclidean" => {
-                if self.n_jobs == 1 {
-                    for i in 0..n_samples {
-                        for j in i + 1..n_samples {
-                            let mut dist_squared = 0.0;
-                            for k in 0..n_features {
-                                let diff = x[[i, k]] - x[[j, k]];
-                                dist_squared += diff * diff;
-                            }
-                            distances[[i, j]] = dist_squared;
-                            distances[[j, i]] = dist_squared;
-                        }
-                    }
-                } else {
-                    let upper_triangle_indices: Vec<(usize, usize)> = (0..n_samples)
-                        .flat_map(|i| ((i + 1)..n_samples).map(move |j| (i, j)))
-                        .collect();
-
-                    let squared_distances: Vec<f64> = upper_triangle_indices
-                        .par_iter()
-                        .map(|&(i, j)| {
-                            let mut dist_squared = 0.0;
-                            for k in 0..n_features {
-                                let diff = x[[i, k]] - x[[j, k]];
-                                dist_squared += diff * diff;
-                            }
-                            dist_squared
-                        })
-                        .collect();
-
-                    for (idx, &(i, j)) in upper_triangle_indices.iter().enumerate() {
-                        distances[[i, j]] = squared_distances[idx];
-                        distances[[j, i]] = squared_distances[idx];
-                    }
-                }
-            }
-            "manhattan" => {
-                let compute_manhattan = |i: usize, j: usize| -> f64 {
-                    let mut dist = 0.0;
-                    for k in 0..n_features {
-                        dist += (x[[i, k]] - x[[j, k]]).abs();
-                    }
-                    dist
-                };
-
-                if self.n_jobs == 1 {
-                    for i in 0..n_samples {
-                        for j in i + 1..n_samples {
-                            let dist = compute_manhattan(i, j);
-                            distances[[i, j]] = dist;
-                            distances[[j, i]] = dist;
-                        }
-                    }
-                } else {
-                    let upper: Vec<(usize, usize)> = (0..n_samples)
-                        .flat_map(|i| ((i + 1)..n_samples).map(move |j| (i, j)))
-                        .collect();
-                    let dists: Vec<f64> = upper
-                        .par_iter()
-                        .map(|&(i, j)| {
-                            let mut dist = 0.0;
-                            for k in 0..n_features {
-                                dist += (x[[i, k]] - x[[j, k]]).abs();
-                            }
-                            dist
-                        })
-                        .collect();
-                    for (idx, &(i, j)) in upper.iter().enumerate() {
-                        distances[[i, j]] = dists[idx];
-                        distances[[j, i]] = dists[idx];
-                    }
-                }
-            }
-            "cosine" => {
-                let mut normalized_x = Array2::zeros((n_samples, n_features));
-                for i in 0..n_samples {
-                    let row = x.row(i);
-                    let norm = row.iter().map(|v| v * v).sum::<f64>().sqrt();
-                    if norm > EPSILON {
-                        for j in 0..n_features {
-                            normalized_x[[i, j]] = x[[i, j]] / norm;
-                        }
-                    }
-                }
-
-                let upper: Vec<(usize, usize)> = (0..n_samples)
-                    .flat_map(|i| ((i + 1)..n_samples).map(move |j| (i, j)))
-                    .collect();
-
-                let compute_fn = |i: usize, j: usize| -> f64 {
-                    let mut dot_product = 0.0;
-                    for k in 0..n_features {
-                        dot_product += normalized_x[[i, k]] * normalized_x[[j, k]];
-                    }
-                    1.0 - dot_product.clamp(-1.0, 1.0)
-                };
-
-                if self.n_jobs == 1 {
-                    for &(i, j) in &upper {
-                        let d = compute_fn(i, j);
-                        distances[[i, j]] = d;
-                        distances[[j, i]] = d;
-                    }
-                } else {
-                    let dists: Vec<f64> = upper
-                        .par_iter()
-                        .map(|&(i, j)| {
-                            let mut dp = 0.0;
-                            for k in 0..n_features {
-                                dp += normalized_x[[i, k]] * normalized_x[[j, k]];
-                            }
-                            1.0 - dp.clamp(-1.0, 1.0)
-                        })
-                        .collect();
-                    for (idx, &(i, j)) in upper.iter().enumerate() {
-                        distances[[i, j]] = dists[idx];
-                        distances[[j, i]] = dists[idx];
-                    }
-                }
-            }
-            "chebyshev" => {
-                let upper: Vec<(usize, usize)> = (0..n_samples)
-                    .flat_map(|i| ((i + 1)..n_samples).map(move |j| (i, j)))
-                    .collect();
-
-                if self.n_jobs == 1 {
-                    for &(i, j) in &upper {
-                        let mut max_dist = 0.0;
-                        for k in 0..n_features {
-                            let diff = (x[[i, k]] - x[[j, k]]).abs();
-                            max_dist = max_dist.max(diff);
-                        }
-                        distances[[i, j]] = max_dist;
-                        distances[[j, i]] = max_dist;
-                    }
-                } else {
-                    let dists: Vec<f64> = upper
-                        .par_iter()
-                        .map(|&(i, j)| {
-                            let mut max_dist = 0.0;
-                            for k in 0..n_features {
-                                let diff = (x[[i, k]] - x[[j, k]]).abs();
-                                max_dist = max_dist.max(diff);
-                            }
-                            max_dist
-                        })
-                        .collect();
-                    for (idx, &(i, j)) in upper.iter().enumerate() {
-                        distances[[i, j]] = dists[idx];
-                        distances[[j, i]] = dists[idx];
-                    }
-                }
-            }
-            _ => {
-                return Err(TransformError::InvalidInput(format!(
-                    "Metric '{}' not supported. Use: 'euclidean', 'manhattan', 'cosine', 'chebyshev'",
-                    self.metric
-                )));
+        if x.iter().any(|v| !v.is_finite()) {
+            return refuse("The input data contain NaN or infinite values".to_string());
+        }
+        if self.n_components == 0 {
+            return refuse("n_components must be at least 1".to_string());
+        }
+        if self.perplexity >= n_samples as f64 {
+            return refuse(format!(
+                "perplexity ({}) must be less than n_samples ({})",
+                self.perplexity, n_samples
+            ));
+        }
+        for (name, value) in [
+            ("perplexity", self.perplexity),
+            ("early_exaggeration", self.early_exaggeration),
+            ("learning_rate", self.rate(n_samples)),
+            ("degrees_of_freedom", self.effective_dof()),
+        ] {
+            if !(value > 0.0 && value.is_finite()) {
+                return refuse(format!("{name} ({value}) must be a positive number"));
             }
         }
-
-        Ok(distances)
-    }
-
-    /// Convert distances to affinities using perplexity-based normalization
-    fn distances_to_affinities(&self, distances: &Array2<f64>) -> Result<Array2<f64>> {
-        let n_samples = distances.shape()[0];
-        let target = (2.0f64).ln() * self.perplexity;
-
-        if self.n_jobs == 1 {
-            let mut p = Array2::zeros((n_samples, n_samples));
-            for i in 0..n_samples {
-                self.binary_search_sigma(i, distances, target, &mut p)?;
-            }
-            Ok(p)
-        } else {
-            let prob_rows: Vec<Vec<f64>> = (0..n_samples)
-                .into_par_iter()
-                .map(|i| {
-                    let distances_i: Vec<f64> = (0..n_samples).map(|j| distances[[i, j]]).collect();
-                    Self::binary_search_sigma_row(i, &distances_i, n_samples, target)
-                })
-                .collect();
-
-            let mut p = Array2::zeros((n_samples, n_samples));
-            for (i, row) in prob_rows.iter().enumerate() {
-                for (j, &val) in row.iter().enumerate() {
-                    p[[i, j]] = val;
+        match self.method.as_str() {
+            "exact" => {}
+            "barnes_hut" => {
+                if self.n_components > 3 {
+                    return refuse(
+                        "'n_components' should be <= 3 for barnes_hut algorithm".to_string(),
+                    );
+                }
+                if !(0.0..=1.0).contains(&self.angle) {
+                    return refuse(format!("angle ({}) must be from 0 to 1", self.angle));
                 }
             }
-            Ok(p)
-        }
-    }
-
-    /// Binary search for the optimal sigma (bandwidth) for a single row
-    fn binary_search_sigma(
-        &self,
-        i: usize,
-        distances: &Array2<f64>,
-        target: f64,
-        p: &mut Array2<f64>,
-    ) -> Result<()> {
-        let n_samples = distances.shape()[0];
-        let mut beta_min = -f64::INFINITY;
-        let mut beta_max = f64::INFINITY;
-        let mut beta = 1.0;
-
-        for _ in 0..50 {
-            let mut sum_pi = 0.0;
-            let mut h = 0.0;
-
-            for j in 0..n_samples {
-                if i == j {
-                    p[[i, j]] = 0.0;
-                    continue;
-                }
-                let p_ij = (-beta * distances[[i, j]]).exp();
-                p[[i, j]] = p_ij;
-                sum_pi += p_ij;
-            }
-
-            if sum_pi > 0.0 {
-                for j in 0..n_samples {
-                    if i == j {
-                        continue;
-                    }
-                    p[[i, j]] /= sum_pi;
-                    if p[[i, j]] > MACHINE_EPSILON {
-                        h -= p[[i, j]] * p[[i, j]].ln();
-                    }
-                }
-            }
-
-            let h_diff = h - target;
-            if h_diff.abs() < EPSILON {
-                break;
-            }
-
-            if h_diff > 0.0 {
-                beta_min = beta;
-                beta = if beta_max == f64::INFINITY {
-                    beta * 2.0
-                } else {
-                    (beta + beta_max) / 2.0
-                };
-            } else {
-                beta_max = beta;
-                beta = if beta_min == -f64::INFINITY {
-                    beta / 2.0
-                } else {
-                    (beta + beta_min) / 2.0
-                };
+            method => {
+                return refuse(format!(
+                    "Method '{method}' not recognized. Use 'barnes_hut' or 'exact'."
+                ));
             }
         }
-
         Ok(())
     }
 
-    /// Parallel-safe binary search for a single row (returns Vec)
-    fn binary_search_sigma_row(
-        i: usize,
-        distances_i: &[f64],
-        n_samples: usize,
-        target: f64,
-    ) -> Vec<f64> {
-        let mut beta_min = -f64::INFINITY;
-        let mut beta_max = f64::INFINITY;
-        let mut beta = 1.0;
-        let mut p_row = vec![0.0; n_samples];
+    fn rate(&self, n_samples: usize) -> f64 {
+        self.learning_rate
+            .unwrap_or_else(|| (n_samples as f64 / self.early_exaggeration / 4.0).max(50.0))
+    }
 
-        for _ in 0..50 {
-            let mut sum_pi = 0.0;
-            let mut h = 0.0;
+    fn flown_apart(&self, n_samples: usize) -> TransformError {
+        TransformError::ComputationError(format!(
+            "t-SNE did not converge: the points flew apart. Use a learning rate below {}.",
+            self.rate(n_samples)
+        ))
+    }
 
-            for j in 0..n_samples {
-                if i == j {
-                    p_row[j] = 0.0;
-                    continue;
-                }
-                let p_ij = (-beta * distances_i[j]).exp();
-                p_row[j] = p_ij;
-                sum_pi += p_ij;
-            }
+    /// The value of `f` for every sample, computed by several threads if there are many samples
+    /// and `n_jobs` is not 1
+    fn for_samples<T, F>(&self, n_samples: usize, f: F) -> Vec<T>
+    where
+        T: Send,
+        F: Fn(usize) -> T + Sync + Send,
+    {
+        if self.n_jobs == 1 || n_samples < PARALLEL_FROM {
+            (0..n_samples).map(f).collect()
+        } else {
+            (0..n_samples).into_par_iter().map(f).collect()
+        }
+    }
 
-            if sum_pi > 0.0 {
-                for (j, prob) in p_row.iter_mut().enumerate().take(n_samples) {
-                    if i == j {
-                        continue;
-                    }
-                    *prob /= sum_pi;
-                    if *prob > MACHINE_EPSILON {
-                        h -= *prob * prob.ln();
-                    }
-                }
-            }
-
-            let h_diff = h - target;
-            if h_diff.abs() < EPSILON {
-                break;
-            }
-
-            if h_diff > 0.0 {
-                beta_min = beta;
-                beta = if beta_max == f64::INFINITY {
-                    beta * 2.0
+    /// The embedding at the start: the first principal components, or random numbers
+    fn start(&self, x: &Array2<f64>) -> Result<Array2<f64>> {
+        let (n_samples, n_features) = x.dim();
+        let seed = self
+            .random_state
+            .unwrap_or_else(scirs2_core::random::random);
+        let normal = Normal::new(0.0, START_SIZE).map_err(|e| {
+            TransformError::ComputationError(format!("Failed to create normal distribution: {e}"))
+        })?;
+        let mut rng = seeded_rng(seed);
+        let mut y =
+            Array2::from_shape_fn((n_samples, self.n_components), |_| normal.sample(&mut rng));
+        match self.init.as_str() {
+            "random" => {}
+            "pca" => {
+                // The data have no more components than this; the other columns stay random
+                let n_components = self.n_components.min(n_samples).min(n_features);
+                let projected = PCA::new(n_components, true, false).fit_transform(x)?;
+                let first = projected.column(0);
+                let deviation = (first.dot(&first) / n_samples as f64).sqrt();
+                let scale = if deviation > 0.0 {
+                    START_SIZE / deviation
                 } else {
-                    (beta + beta_max) / 2.0
+                    0.0
                 };
-            } else {
-                beta_max = beta;
-                beta = if beta_min == -f64::INFINITY {
-                    beta / 2.0
-                } else {
-                    (beta + beta_min) / 2.0
-                };
+                for (mut column, component) in
+                    y.axis_iter_mut(Axis(1)).zip(projected.axis_iter(Axis(1)))
+                {
+                    column.assign(&component.mapv(|v| v * scale));
+                }
+            }
+            init => {
+                return Err(TransformError::InvalidInput(format!(
+                    "Initialization method '{init}' not recognized. Use 'pca' or 'random'."
+                )));
             }
         }
+        Ok(y)
+    }
 
-        p_row
+    /// The affinities between the samples, from the nearest neighbours of each
+    fn affinities(&self, x: &Array2<f64>, metric: Metric, neighbors: usize) -> Affinities {
+        let n_samples = x.nrows();
+        let conditional = self.for_samples(n_samples, |i| {
+            let mut others: Vec<(usize, f64)> = (0..n_samples)
+                .filter(|&j| j != i)
+                .map(|j| (j, metric.squared_distance(x.row(i), x.row(j))))
+                .collect();
+            if neighbors < others.len() {
+                others.select_nth_unstable_by(neighbors, |a, b| {
+                    a.1.total_cmp(&b.1).then(a.0.cmp(&b.0))
+                });
+                others.truncate(neighbors);
+            }
+            let d2: Vec<f64> = others.iter().map(|&(_, d2)| d2).collect();
+            let p = conditional_probabilities(&d2, self.perplexity);
+            others.iter().map(|&(j, _)| j).zip(p).collect::<Vec<_>>()
+        });
+
+        // p_ij = (p_j|i + p_i|j) / 2n
+        let mut joint: Affinities = vec![Vec::new(); n_samples];
+        for (i, row) in conditional.into_iter().enumerate() {
+            for (j, p) in row {
+                let half = p / (2 * n_samples) as f64;
+                joint[i].push((j, half));
+                joint[j].push((i, half));
+            }
+        }
+        for row in &mut joint {
+            row.sort_unstable_by_key(|&(j, _)| j);
+            row.dedup_by(|second, first| {
+                let same = second.0 == first.0;
+                if same {
+                    first.1 += second.1;
+                }
+                same
+            });
+            row.retain(|&(_, p)| p > 0.0);
+        }
+        joint
     }
 
     /// Get the effective degrees of freedom for the t-distribution
     fn effective_dof(&self) -> f64 {
-        if let Some(dof) = self.degrees_of_freedom {
-            dof
-        } else {
-            (self.n_components - 1).max(1) as f64
-        }
+        self.degrees_of_freedom
+            .unwrap_or(self.n_components.saturating_sub(1).max(1) as f64)
     }
 
-    /// Main t-SNE optimization loop using gradient descent
-    fn tsne_optimization(
-        &self,
-        p: Array2<f64>,
-        initial_embedding: Array2<f64>,
-        n_samples: usize,
-    ) -> Result<(Array2<f64>, f64, usize)> {
-        let n_components = self.n_components;
-        let degrees_of_freedom = self.effective_dof();
-
-        let mut embedding = initial_embedding;
-        let mut update = Array2::zeros((n_samples, n_components));
-        let mut gains = Array2::ones((n_samples, n_components));
-        let mut error = f64::INFINITY;
-        let mut best_error = f64::INFINITY;
-        let mut best_iter = 0;
-        let mut iter = 0;
-
-        let exploration_n_iter = 250;
-        let n_iter_check = 50;
-
-        // Apply early exaggeration
-        let p_early = &p * self.early_exaggeration;
-
-        if self.verbose {
-            println!("[t-SNE] Starting optimization with early exaggeration phase...");
-        }
-
-        // Early exaggeration phase
-        for i in 0..exploration_n_iter {
-            let (curr_error, grad) = if self.method == "barnes_hut" {
-                self.compute_gradient_barnes_hut(&embedding, &p_early, degrees_of_freedom)?
-            } else {
-                self.compute_gradient_exact(&embedding, &p_early, degrees_of_freedom)?
-            };
-
-            self.gradient_update(
-                &mut embedding,
-                &mut update,
-                &mut gains,
-                &grad,
-                0.5,
-                self.learning_rate_,
-            )?;
-
-            if (i + 1) % n_iter_check == 0 {
-                if self.verbose {
-                    println!("[t-SNE] Iteration {}: error = {:.7}", i + 1, curr_error);
-                }
-
-                if curr_error < best_error {
-                    best_error = curr_error;
-                    best_iter = i;
-                } else if i - best_iter > self.n_iter_without_progress {
-                    if self.verbose {
-                        println!("[t-SNE] Early convergence at iteration {}", i + 1);
-                    }
-                    break;
-                }
-
-                let grad_norm = grad.mapv(|v| v * v).sum().sqrt();
-                if grad_norm < self.min_grad_norm {
-                    if self.verbose {
-                        println!(
-                            "[t-SNE] Gradient norm {} below threshold at iteration {}",
-                            grad_norm,
-                            i + 1
-                        );
-                    }
-                    break;
-                }
-            }
-
-            iter = i;
-        }
-
-        if self.verbose {
-            println!("[t-SNE] Completed early exaggeration, starting final optimization...");
-        }
-
-        // Final optimization phase without early exaggeration
-        for i in iter + 1..self.max_iter {
-            let (curr_error, grad) = if self.method == "barnes_hut" {
-                self.compute_gradient_barnes_hut(&embedding, &p, degrees_of_freedom)?
-            } else {
-                self.compute_gradient_exact(&embedding, &p, degrees_of_freedom)?
-            };
-            error = curr_error;
-
-            self.gradient_update(
-                &mut embedding,
-                &mut update,
-                &mut gains,
-                &grad,
-                0.8,
-                self.learning_rate_,
-            )?;
-
-            if (i + 1) % n_iter_check == 0 {
-                if self.verbose {
-                    println!("[t-SNE] Iteration {}: error = {:.7}", i + 1, curr_error);
-                }
-
-                if curr_error < best_error {
-                    best_error = curr_error;
-                    best_iter = i;
-                } else if i - best_iter > self.n_iter_without_progress {
-                    if self.verbose {
-                        println!("[t-SNE] Stopping optimization at iteration {}", i + 1);
-                    }
-                    break;
-                }
-
-                let grad_norm = grad.mapv(|v| v * v).sum().sqrt();
-                if grad_norm < self.min_grad_norm {
-                    if self.verbose {
-                        println!(
-                            "[t-SNE] Gradient norm {} below threshold at iteration {}",
-                            grad_norm,
-                            i + 1
-                        );
-                    }
-                    break;
-                }
-            }
-
-            iter = i;
-        }
-
-        if self.verbose {
-            println!(
-                "[t-SNE] Optimization finished after {} iterations with error {:.7}",
-                iter + 1,
-                error
-            );
-        }
-
-        Ok((embedding, error, iter + 1))
-    }
-
-    /// Compute gradient and error for exact t-SNE
-    fn compute_gradient_exact(
-        &self,
-        embedding: &Array2<f64>,
-        p: &Array2<f64>,
-        degrees_of_freedom: f64,
-    ) -> Result<(f64, Array2<f64>)> {
-        let n_samples = embedding.shape()[0];
-        let n_components = embedding.shape()[1];
-
-        // Compute Q matrix
-        let mut dist = Array2::zeros((n_samples, n_samples));
-        let upper: Vec<(usize, usize)> = (0..n_samples)
-            .flat_map(|i| ((i + 1)..n_samples).map(move |j| (i, j)))
-            .collect();
-
-        if self.n_jobs == 1 {
-            for &(i, j) in &upper {
-                let mut d_squared = 0.0;
-                for k in 0..n_components {
-                    let diff = embedding[[i, k]] - embedding[[j, k]];
-                    d_squared += diff * diff;
-                }
-                let q_ij =
-                    (1.0 + d_squared / degrees_of_freedom).powf(-(degrees_of_freedom + 1.0) / 2.0);
-                dist[[i, j]] = q_ij;
-                dist[[j, i]] = q_ij;
-            }
-        } else {
-            let q_values: Vec<f64> = upper
-                .par_iter()
-                .map(|&(i, j)| {
-                    let mut d_squared = 0.0;
-                    for k in 0..n_components {
-                        let diff = embedding[[i, k]] - embedding[[j, k]];
-                        d_squared += diff * diff;
-                    }
-                    (1.0 + d_squared / degrees_of_freedom).powf(-(degrees_of_freedom + 1.0) / 2.0)
-                })
-                .collect();
-
-            for (idx, &(i, j)) in upper.iter().enumerate() {
-                dist[[i, j]] = q_values[idx];
-                dist[[j, i]] = q_values[idx];
-            }
-        }
-
-        for i in 0..n_samples {
-            dist[[i, i]] = 0.0;
-        }
-
-        let sum_q = dist.sum().max(MACHINE_EPSILON);
-        let q = &dist / sum_q;
-
-        // Compute KL divergence
-        let kl_divergence: f64 = if self.n_jobs == 1 {
-            let mut kl = 0.0;
-            for i in 0..n_samples {
-                for j in 0..n_samples {
-                    if p[[i, j]] > MACHINE_EPSILON && q[[i, j]] > MACHINE_EPSILON {
-                        kl += p[[i, j]] * (p[[i, j]] / q[[i, j]]).ln();
-                    }
-                }
-            }
-            kl
-        } else {
-            (0..n_samples)
-                .into_par_iter()
-                .map(|i| {
-                    let mut local_kl = 0.0;
-                    for j in 0..n_samples {
-                        if p[[i, j]] > MACHINE_EPSILON && q[[i, j]] > MACHINE_EPSILON {
-                            local_kl += p[[i, j]] * (p[[i, j]] / q[[i, j]]).ln();
-                        }
-                    }
-                    local_kl
-                })
-                .sum()
+    /// The gradient of the divergence between `exaggeration * p` and the affinities of the
+    /// embedding `y`, and the sum of `w` over all pairs, by which the latter are normalised:
+    ///
+    /// `2 (dof + 1) / dof * sum_j (p_ij - w_ij / sum_w) * u_ij * (y_i - y_j)`
+    fn gradient(&self, y: &Array2<f64>, p: &Affinities, exaggeration: f64) -> (Array2<f64>, f64) {
+        let dof = self.effective_dof();
+        let repulsion = match (self.method.as_str(), y.ncols()) {
+            ("barnes_hut", 1) => Repulsion::Tree1(SpatialTree::new(y), self.angle),
+            ("barnes_hut", 2) => Repulsion::Tree2(SpatialTree::new(y), self.angle),
+            ("barnes_hut", 3) => Repulsion::Tree3(SpatialTree::new(y), self.angle),
+            _ => Repulsion::Exact(y),
         };
-
-        // Compute gradient
-        let factor = 4.0 * (degrees_of_freedom + 1.0) / (degrees_of_freedom * sum_q * sum_q);
-
-        let grad = if self.n_jobs == 1 {
-            let mut g = Array2::zeros((n_samples, n_components));
-            for i in 0..n_samples {
-                for j in 0..n_samples {
-                    if i != j {
-                        let p_q_diff = p[[i, j]] - q[[i, j]];
-                        for k in 0..n_components {
-                            g[[i, k]] += factor
-                                * p_q_diff
-                                * dist[[i, j]]
-                                * (embedding[[i, k]] - embedding[[j, k]]);
-                        }
-                    }
+        let forces = self.for_samples(y.nrows(), |i| {
+            let (repulsive, sum_w) = repulsion.on(i, dof);
+            let mut attractive = vec![0.0; y.ncols()];
+            for &(j, p_ij) in &p[i] {
+                let (u, _) = kernel(squared_euclidean(y.row(i), y.row(j)), dof);
+                for ((f, a), b) in attractive.iter_mut().zip(y.row(i)).zip(y.row(j)) {
+                    *f += exaggeration * p_ij * u * (a - b);
                 }
             }
-            g
-        } else {
-            let grad_rows: Vec<Vec<f64>> = (0..n_samples)
-                .into_par_iter()
-                .map(|i| {
-                    let mut grad_row = vec![0.0; n_components];
-                    for j in 0..n_samples {
-                        if i != j {
-                            let p_q_diff = p[[i, j]] - q[[i, j]];
-                            for k in 0..n_components {
-                                grad_row[k] += factor
-                                    * p_q_diff
-                                    * dist[[i, j]]
-                                    * (embedding[[i, k]] - embedding[[j, k]]);
-                            }
-                        }
-                    }
-                    grad_row
+            (attractive, repulsive, sum_w)
+        });
+
+        let sum_w = forces
+            .iter()
+            .map(|f| f.2)
+            .sum::<f64>()
+            .max(f64::MIN_POSITIVE);
+        let factor = 2.0 * (dof + 1.0) / dof;
+        let gradient = Array2::from_shape_fn(y.dim(), |(i, k)| {
+            factor * (forces[i].0[k] - forces[i].1[k] / sum_w)
+        });
+        (gradient, sum_w)
+    }
+
+    /// The divergence between `exaggeration * p` and the affinities of the embedding `y`;
+    /// `sum_w` comes from [`gradient`](Self::gradient)
+    fn divergence(&self, y: &Array2<f64>, p: &Affinities, exaggeration: f64, sum_w: f64) -> f64 {
+        let dof = self.effective_dof();
+        self.for_samples(y.nrows(), |i| {
+            p[i].iter()
+                .map(|&(j, p_ij)| {
+                    let p_ij = exaggeration * p_ij;
+                    let (u, _) = kernel(squared_euclidean(y.row(i), y.row(j)), dof);
+                    // ln(p / q) with q = u^((dof + 1) / 2) / sum_w
+                    p_ij * (p_ij.ln() - 0.5 * (dof + 1.0) * u.ln() + sum_w.ln())
                 })
-                .collect();
-
-            let mut g = Array2::zeros((n_samples, n_components));
-            for (i, row) in grad_rows.iter().enumerate() {
-                for (k, &val) in row.iter().enumerate() {
-                    g[[i, k]] = val;
-                }
-            }
-            g
-        };
-
-        Ok((kl_divergence, grad))
+                .sum::<f64>()
+        })
+        .iter()
+        .sum()
     }
 
-    /// Compute gradient and error using Barnes-Hut approximation
-    fn compute_gradient_barnes_hut(
+    /// Move the points in the iterations `range`, or until there is no more progress; returns
+    /// how many iterations have been done since the start.
+    ///
+    /// The motion begins anew in each of the two phases, as in scikit-learn. With the speed and
+    /// the gains of the exaggerated phase one-dimensional embeddings end in worse minima.
+    fn descend(
         &self,
-        embedding: &Array2<f64>,
-        p: &Array2<f64>,
-        degrees_of_freedom: f64,
-    ) -> Result<(f64, Array2<f64>)> {
-        let n_samples = embedding.shape()[0];
-        let n_components = embedding.shape()[1];
-
-        // Build spatial tree
-        let tree = if n_components == 2 {
-            SpatialTree::new_quadtree(embedding)?
-        } else if n_components == 3 {
-            SpatialTree::new_octree(embedding)?
-        } else {
-            return Err(TransformError::InvalidInput(
-                "Barnes-Hut only supports 2D and 3D embeddings".to_string(),
-            ));
-        };
-
-        let mut q = Array2::zeros((n_samples, n_samples));
-        let mut grad = Array2::zeros((n_samples, n_components));
-        let mut sum_q = 0.0;
-
-        // Compute repulsive forces using Barnes-Hut
-        for i in 0..n_samples {
-            let point = embedding.row(i).to_owned();
-            let (repulsive_force, q_sum) =
-                tree.compute_forces(&point, i, self.angle, degrees_of_freedom)?;
-
-            sum_q += q_sum;
-
-            for j in 0..n_components {
-                grad[[i, j]] += repulsive_force[j];
-            }
-
-            // Compute Q matrix entries for KL divergence
-            for j in 0..n_samples {
-                if i != j {
-                    let mut dist_squared = 0.0;
-                    for k in 0..n_components {
-                        let diff = embedding[[i, k]] - embedding[[j, k]];
-                        dist_squared += diff * diff;
-                    }
-                    let q_ij = (1.0 + dist_squared / degrees_of_freedom)
-                        .powf(-(degrees_of_freedom + 1.0) / 2.0);
-                    q[[i, j]] = q_ij;
-                }
-            }
-        }
-
-        sum_q = sum_q.max(MACHINE_EPSILON);
-        q.mapv_inplace(|v| v / sum_q);
-
-        // Add attractive forces
-        for i in 0..n_samples {
-            for j in 0..n_samples {
-                if i != j && p[[i, j]] > MACHINE_EPSILON {
-                    let mut dist_squared = 0.0;
-                    for k in 0..n_components {
-                        let diff = embedding[[i, k]] - embedding[[j, k]];
-                        dist_squared += diff * diff;
-                    }
-
-                    let q_ij = (1.0 + dist_squared / degrees_of_freedom)
-                        .powf(-(degrees_of_freedom + 1.0) / 2.0);
-                    let attraction = 4.0 * p[[i, j]] * q_ij;
-
-                    for k in 0..n_components {
-                        grad[[i, k]] -= attraction * (embedding[[i, k]] - embedding[[j, k]]);
-                    }
-                }
-            }
-        }
-
-        // Compute KL divergence
-        let mut kl_divergence = 0.0;
-        for i in 0..n_samples {
-            for j in 0..n_samples {
-                if p[[i, j]] > MACHINE_EPSILON && q[[i, j]] > MACHINE_EPSILON {
-                    kl_divergence += p[[i, j]] * (p[[i, j]] / q[[i, j]]).ln();
-                }
-            }
-        }
-
-        Ok((kl_divergence, grad))
-    }
-
-    /// Update embedding using gradient descent with momentum and adaptive gains
-    fn gradient_update(
-        &self,
-        embedding: &mut Array2<f64>,
-        update: &mut Array2<f64>,
-        gains: &mut Array2<f64>,
-        grad: &Array2<f64>,
+        y: &mut Array2<f64>,
+        p: &Affinities,
+        exaggeration: f64,
         momentum: f64,
-        learning_rate: Option<f64>,
-    ) -> Result<()> {
-        let n_samples = embedding.shape()[0];
-        let n_components = embedding.shape()[1];
-        let eta = learning_rate.unwrap_or(self.learning_rate);
-
-        for i in 0..n_samples {
-            for j in 0..n_components {
-                let same_sign = update[[i, j]] * grad[[i, j]] > 0.0;
-
-                if same_sign {
-                    gains[[i, j]] *= 0.8;
-                } else {
-                    gains[[i, j]] += 0.2;
+        range: Range<usize>,
+    ) -> Result<usize> {
+        let mut motion = Motion {
+            update: Array2::zeros(y.dim()),
+            gains: Array2::ones(y.dim()),
+        };
+        let mut best = (f64::INFINITY, range.start);
+        for i in range.clone() {
+            let (gradient, sum_w) = self.gradient(y, p, exaggeration);
+            let done = i + 1;
+            if done % CHECK_EVERY == 0 {
+                let error = self.divergence(y, p, exaggeration, sum_w);
+                if !error.is_finite() {
+                    return Err(self.flown_apart(y.nrows()));
                 }
-
-                gains[[i, j]] = gains[[i, j]].max(0.01);
-                update[[i, j]] = momentum * update[[i, j]] - eta * gains[[i, j]] * grad[[i, j]];
-                embedding[[i, j]] += update[[i, j]];
+                if self.verbose {
+                    println!("[t-SNE] Iteration {done}: error = {error:.7}");
+                }
+                if error < best.0 {
+                    best = (error, i);
+                }
+                let norm = gradient.iter().map(|g| g * g).sum::<f64>().sqrt();
+                if i - best.1 > self.n_iter_without_progress || norm < self.min_grad_norm {
+                    return Ok(done);
+                }
             }
+            self.step(y, &mut motion, &gradient, momentum);
         }
+        Ok(range.end)
+    }
 
-        Ok(())
+    /// One step of the gradient descent with momentum and adaptive gains
+    fn step(
+        &self,
+        y: &mut Array2<f64>,
+        motion: &mut Motion,
+        gradient: &Array2<f64>,
+        momentum: f64,
+    ) {
+        let rate = self.rate(y.nrows());
+        for (((y, update), gain), &g) in y
+            .iter_mut()
+            .zip(motion.update.iter_mut())
+            .zip(motion.gains.iter_mut())
+            .zip(gradient.iter())
+        {
+            // A coordinate that keeps its direction becomes faster
+            *gain = if *update * g > 0.0 {
+                (*gain * 0.8).max(0.01)
+            } else {
+                *gain + 0.2
+            };
+            *update = momentum * *update - rate * *gain * g;
+            *y += *update;
+        }
     }
 
     /// Returns the embedding after fitting
@@ -1101,14 +774,19 @@ impl TSNE {
 /// Calculate trustworthiness score for a dimensionality reduction
 ///
 /// Trustworthiness measures to what extent the local structure is retained when
-/// projecting data from the original space to the embedding space.
+/// projecting data from the original space to the embedding space: neighbours in the embedding
+/// that are none in the original space are counted by how far they are down the list there.
 ///
-/// A trustworthiness of 1.0 means all local neighborhoods are perfectly preserved.
+/// `T = 1 - 2 / (n k (2n - 3k - 1)) * sum_i sum_j max(0, r(i, j) - k)`, where `j` runs over the
+/// `k` nearest neighbours of `i` in the embedding and `r(i, j)` is the place of `j` among the
+/// neighbours of `i` in the original space, counted from 1.
+///
+/// A trustworthiness of 1.0 means that no sample has a new neighbour in the embedding.
 ///
 /// # Arguments
 /// * `x` - Original data, shape (n_samples, n_features)
 /// * `x_embedded` - Embedded data, shape (n_samples, n_components)
-/// * `n_neighbors` - Number of neighbors to consider
+/// * `n_neighbors` - Number of neighbors to consider, less than half of `n_samples`
 /// * `metric` - Metric to use (currently only 'euclidean' is supported)
 ///
 /// # Returns
@@ -1125,113 +803,56 @@ where
     S1::Elem: Float + NumCast,
     S2::Elem: Float + NumCast,
 {
-    let x_f64 = x.mapv(|v| NumCast::from(v).unwrap_or(0.0));
-    let x_embedded_f64 = x_embedded.mapv(|v| NumCast::from(v).unwrap_or(0.0));
+    let x = x.mapv(|v| NumCast::from(v).unwrap_or(f64::NAN));
+    let x_embedded = x_embedded.mapv(|v| NumCast::from(v).unwrap_or(f64::NAN));
+    let n_samples = x.nrows();
 
-    let n_samples = x_f64.shape()[0];
-
-    if n_neighbors >= n_samples / 2 {
+    if x_embedded.nrows() != n_samples {
         return Err(TransformError::InvalidInput(format!(
-            "n_neighbors ({}) should be less than n_samples / 2 ({})",
-            n_neighbors,
-            n_samples / 2
+            "The embedding has {} samples, the data have {n_samples}",
+            x_embedded.nrows()
         )));
     }
-
+    if n_neighbors == 0 || 2 * n_neighbors >= n_samples {
+        return Err(TransformError::InvalidInput(format!(
+            "n_neighbors ({n_neighbors}) should be at least 1 and less than n_samples / 2 ({})",
+            n_samples as f64 / 2.0
+        )));
+    }
     if metric != "euclidean" {
         return Err(TransformError::InvalidInput(format!(
             "Metric '{metric}' not supported. Currently only 'euclidean' is implemented."
         )));
     }
+    if x.iter().chain(x_embedded.iter()).any(|v| !v.is_finite()) {
+        return Err(TransformError::InvalidInput(
+            "The data contain NaN or infinite values".to_string(),
+        ));
+    }
 
-    // Compute pairwise distances in original space
-    let mut dist_x = Array2::zeros((n_samples, n_samples));
+    // The other samples from the nearest to the farthest
+    let by_distance = |data: &Array2<f64>, i: usize| -> Vec<usize> {
+        let mut others: Vec<(f64, usize)> = (0..n_samples)
+            .filter(|&j| j != i)
+            .map(|j| (squared_euclidean(data.row(i), data.row(j)), j))
+            .collect();
+        others.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        others.into_iter().map(|(_, j)| j).collect()
+    };
+    let mut excess = 0;
+    let mut rank = vec![0; n_samples];
     for i in 0..n_samples {
-        for j in 0..n_samples {
-            if i == j {
-                dist_x[[i, j]] = f64::INFINITY;
-                continue;
-            }
-            let mut d_squared = 0.0;
-            for k in 0..x_f64.shape()[1] {
-                let diff = x_f64[[i, k]] - x_f64[[j, k]];
-                d_squared += diff * diff;
-            }
-            dist_x[[i, j]] = d_squared.sqrt();
+        for (place, j) in by_distance(&x, i).into_iter().enumerate() {
+            rank[j] = place + 1;
+        }
+        for j in by_distance(&x_embedded, i).into_iter().take(n_neighbors) {
+            excess += rank[j].saturating_sub(n_neighbors);
         }
     }
 
-    // Compute pairwise distances in embedded space
-    let mut dist_embedded = Array2::zeros((n_samples, n_samples));
-    for i in 0..n_samples {
-        for j in 0..n_samples {
-            if i == j {
-                dist_embedded[[i, j]] = f64::INFINITY;
-                continue;
-            }
-            let mut d_squared = 0.0;
-            for k in 0..x_embedded_f64.shape()[1] {
-                let diff = x_embedded_f64[[i, k]] - x_embedded_f64[[j, k]];
-                d_squared += diff * diff;
-            }
-            dist_embedded[[i, j]] = d_squared.sqrt();
-        }
-    }
-
-    // For each point, find the n_neighbors nearest neighbors in the original space
-    let mut nn_orig = Array2::<usize>::zeros((n_samples, n_neighbors));
-    for i in 0..n_samples {
-        let row = dist_x.row(i).to_owned();
-        let mut pairs: Vec<(usize, f64)> = row.iter().enumerate().map(|(j, &d)| (j, d)).collect();
-        pairs.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-
-        for (j, &(idx, _)) in pairs.iter().enumerate().take(n_neighbors) {
-            nn_orig[[i, j]] = idx;
-        }
-    }
-
-    // For each point, find n_neighbors nearest neighbors in embedded space
-    let mut nn_embedded = Array2::<usize>::zeros((n_samples, n_neighbors));
-    for i in 0..n_samples {
-        let row = dist_embedded.row(i).to_owned();
-        let mut pairs: Vec<(usize, f64)> = row.iter().enumerate().map(|(j, &d)| (j, d)).collect();
-        pairs.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-
-        for (j, &(idx, _)) in pairs.iter().skip(1).take(n_neighbors).enumerate() {
-            nn_embedded[[i, j]] = idx;
-        }
-    }
-
-    // Calculate the trustworthiness score
-    let mut t = 0.0;
-    for i in 0..n_samples {
-        for &j in nn_embedded.row(i).iter() {
-            let is_not_neighbor = !nn_orig.row(i).iter().any(|&nn| nn == j);
-
-            if is_not_neighbor {
-                let row = dist_x.row(i).to_owned();
-                let mut pairs: Vec<(usize, f64)> =
-                    row.iter().enumerate().map(|(idx, &d)| (idx, d)).collect();
-                pairs.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-
-                let rank = pairs
-                    .iter()
-                    .position(|&(idx, _)| idx == j)
-                    .unwrap_or(n_neighbors)
-                    .saturating_sub(n_neighbors);
-
-                t += rank as f64;
-            }
-        }
-    }
-
-    // Normalize
     let n = n_samples as f64;
     let k = n_neighbors as f64;
-    let normalizer = 2.0 / (n * k * (2.0 * n - 3.0 * k - 1.0));
-    let trustworthiness_val = 1.0 - normalizer * t;
-
-    Ok(trustworthiness_val)
+    Ok(1.0 - 2.0 / (n * k * (2.0 * n - 3.0 * k - 1.0)) * excess as f64)
 }
 
 #[cfg(test)]

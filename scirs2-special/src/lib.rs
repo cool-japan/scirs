@@ -97,7 +97,7 @@
 //! ## 🔒 Version Information
 //!
 //! - **Version**: 0.6.7
-//! - **Release Date**: Unreleased
+//! - **Release Date**: 2026-12-26
 //! - **Repository**: [github.com/cool-japan/scirs](https://github.com/cool-japan/scirs)
 
 // Export error types

@@ -71,11 +71,12 @@ pub unsafe fn pack_b_f64(kc: usize, nr: usize, b: *const f64, ldb: usize, buffer
     }
 }
 
-/// Pack a panel of A matrix for efficient micro-kernel access
+/// Pack a block of A matrix for the micro-kernels
 ///
-/// Packs A[MR x KC] from the original matrix into a contiguous buffer.
-/// While the micro-kernel can work with A in original layout, packing
-/// can improve performance for very large problems.
+/// Packs A[MR x KC] from the original matrix into a contiguous buffer. The
+/// micro-kernels need this layout: they read row i of their panel at i * KC,
+/// while in the original matrix the rows lie `lda` elements apart. One call
+/// can pack several panels: the panel that starts at row i begins at i * KC.
 ///
 /// # Layout
 ///
@@ -84,7 +85,7 @@ pub unsafe fn pack_b_f64(kc: usize, nr: usize, b: *const f64, ldb: usize, buffer
 ///
 /// # Arguments
 ///
-/// * `mr` - Number of rows to pack (micro-kernel height)
+/// * `mr` - Number of rows to pack (one micro-panel or a whole block of them)
 /// * `kc` - Number of columns to pack (inner dimension)
 /// * `a` - Pointer to source A matrix
 /// * `lda` - Leading dimension of A (row stride)

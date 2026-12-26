@@ -9,7 +9,9 @@
 
 `scirs2-core` provides the essential utilities, abstractions, and optimizations shared by every SciRS2 module. It enforces the SciRS2 POLICY: only `scirs2-core` uses external dependencies directly; all other crates consume re-exports and abstractions from this crate.
 
-**Tests:** 4245 passed, 1 skipped (default features); 4703 passed, 1 skipped (`--all-features`) — `cargo nextest`, 2026-12-08, 0 failed; 557 doc tests pass.
+**Tests:** 4256 passed, 1 skipped (default features); 4710 passed, 1 skipped (`--all-features`) — `cargo nextest`, 2026-12-26, 0 failed; 557 doc tests pass.
+
+**0.6.7:** the blocked matrix product (`simd::gemm`, `f32::simd_gemm`, `simd_matrix_multiply_f32`/`_f64`) returned wrong results when the inner dimension was larger than one block (`f32`: 128 on ordinary x86-64 builds, 256 on ARM; `f64`: 64 and 128); A is packed for the micro-kernels now, the shorter last block goes through them as well, and kernels with FMA instructions ask the processor for FMA. See CHANGELOG.md `[0.6.7]`.
 
 **0.6.6:** new always-compiled `numeric::erf` module (`erf`, `erfc`, `norm_cdf`, `norm_sf`, `norm_pdf` plus the inverses `erfinv`, `erfcinv`, `norm_ppf`, `norm_isf`, each with `_f32` and `_generic` variants) and `numeric::gammainc` (double-precision regularized incomplete gamma functions and the exact chi-square `chi2_sf` / `chi2_isf`), the single kernels now shared by `scirs2-special`, `scirs2-stats`, `scirs2-series`, `scirs2-signal` and others. `parallel_ops` now compiles with or without the `parallel` feature (which also fixes `scirs2-sparse` with default features off), and `parallel_tree_reduce` no longer returns wrong results with `parallel` enabled. `libm` is a regular dependency, the `validation` feature no longer depends on `statrs`, and the crate is adapted to wgpu 31, sysinfo 0.40 and `cached` 4.
 
@@ -162,18 +164,23 @@ let val = queue.pop(); // Some(42)
 ### ML pipeline
 
 ```rust
-use scirs2_core::ml_pipeline::pipeline::{linear_regression_pipeline, RegressionPipeline};
-use scirs2_core::ndarray::{Array1, Array2};
+// needs the feature "ml_pipeline"
+use scirs2_core::ml_pipeline::{MinMaxScaler, Pipeline, StandardScaler};
+use scirs2_core::ndarray::Array2;
 
-// Convenience constructor: StandardScaler -> LinearRegressor
-let mut pipeline: RegressionPipeline = linear_regression_pipeline();
+// StandardScaler -> MinMaxScaler
+let mut pipeline = Pipeline::new()
+    .add_transformer(Box::new(StandardScaler::new()))
+    .add_transformer(Box::new(MinMaxScaler::new()));
 
 let x = Array2::from_shape_vec((4, 1), vec![1.0_f64, 2.0, 3.0, 4.0])?;
-let y = Array1::from_vec(vec![3.0_f64, 5.0, 7.0, 9.0]); // y = 2x + 1
 
-pipeline.fit(x.view(), y.view())?;
-let predictions = pipeline.predict(x.view())?;
+pipeline.fit(&x)?;
+let scaled = pipeline.transform(&x)?; // 0, 1/3, 2/3, 1
 ```
+
+A model of your own goes at the end of the pipeline with `add_predictor`: implement the trait
+`ModelPredictor` for it. The crate contains no ready-made model.
 
 ## v0.5.0 Additions
 

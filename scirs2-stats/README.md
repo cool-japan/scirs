@@ -9,13 +9,15 @@
 
 `scirs2-stats` is the statistical backbone of SciRS2, providing a production-ready, pure-Rust implementation of probability distributions, hypothesis testing, Bayesian inference, survival analysis, MCMC sampling, Gaussian processes, copulas, and much more. The API mirrors SciPy's `stats` module where sensible, while going considerably further in v0.5.0 with nonparametric Bayes, causal inference, sequential Monte Carlo, and advanced time-series-oriented statistics.
 
-**Tests:** 2759/2759 passing (default features), 2791/2791 passing (`--all-features`) — `cargo nextest`, 2026-12-08, 0 failed; 557 doc tests pass.
+**Tests:** 2763/2763 passing (default features), 2795/2795 passing (`--all-features`) — `cargo nextest`, 2026-12-26, 0 failed; 557 doc tests pass.
 
 **v0.6.5:** fixed several correctness bugs surfaced by a workspace-wide `#[ignore]`-legitimacy audit: the one-sided Kolmogorov-Smirnov test (`tests/normality.rs`) had an asymmetric/backwards p-value formula, printing logically-inverted "Rejected"/"Not rejected" conclusions; `polyfit`'s (`regression/polynomial.rs`) regression F-test hardcoded `f_p_value = F::zero()` instead of computing it from the F-statistic; `fisher_exact` (`contingency/mod.rs`) and the QMC low-discrepancy sequence generators (`qmc/advanced.rs`, `qmc/enhanced_sequences.rs` — Niederreiter/Sobol) produced garbage output on the affected code paths, now fixed; `ErrorMonitor::get_statistics()` (`error_diagnostics.rs`) self-deadlocked by re-locking its own non-reentrant `Mutex` from `detect_active_patterns()`. See [CHANGELOG.md](../CHANGELOG.md) `[0.6.5]` for full detail.
 
 **v0.6.3:** fixed `AdaptiveMemoryManager::infer_deallocation_strategy` (`src/adaptive_memory_advanced/`), which re-derived the strategy from config instead of the strategy `allocate` actually resolved for that pointer — wrong for `Adaptive`-configured pools, which could be freed through the wrong allocator/layout and corrupt the heap. `allocate` now records the resolved strategy per pointer for `deallocate` to look up.
 
 ---
+
+**0.6.7:** `AdvancedMultivariateAnalysis::fit`, which returned fixed numbers, is an error that names the implementations that exist. `multivariate::PCA`: explained variance ratio relative to the whole data, randomized solver with more samples than features; `IncrementalPCA` rewritten. See CHANGELOG.md `[0.6.7]`.
 
 **0.6.6:** Gamma `ppf`/`cdf`/`sf`/`pdf` rewritten on the shared regularized-incomplete-gamma kernel; `TruncatedNormal` `pdf`/`cdf`/`ppf` hold tail masses relative to a reference density (no `Phi(b) - Phi(a)` cancellation); about 46 private Abramowitz-Stegun / Zelen-Severo erf/Phi approximations and about 30 private inverse-normal approximations replaced by the exact `scirs2_core::numeric::erf` kernels; `linear_regression` takes coefficients, rank and standard errors from one SVD of the column-equilibrated design; `shapiro` / `shapiro_wilk` are Royston's AS R94 (3 <= n <= 5000); a confidence level or alpha outside (0, 1) is rejected instead of clamped. See CHANGELOG.md `[0.6.6]`.
 
@@ -28,7 +30,7 @@ Modern statistical workflows demand more than descriptive statistics and p-value
 - **Survival analysis**: Kaplan-Meier, Nelson-Aalen, Cox PH, AFT models, competing risks
 - **Nonparametric Bayes**: Dirichlet process mixtures, Chinese restaurant process, Indian buffet process
 - **Causal inference**: causal graphs (DAGs), do-calculus queries, cointegration tests
-- **Dependence modelling**: copulas (Frank, Clayton, Gumbel, Student-t, vine), Bayesian copulas
+- **Dependence modelling**: copulas (Frank, Clayton, Gumbel, Gaussian, Student-t), Bayesian copulas
 - **Advanced distributions**: GPD, stable, von Mises-Fisher, truncated, Tweedie
 - **Multiple testing & effect sizes**: FDR control, Bonferroni, BH, BY, Holm; Cohen's d, eta-squared, omega-squared
 
@@ -103,7 +105,6 @@ Modern statistical workflows demand more than descriptive statistics and p-value
 
 ### Copulas & Dependence Modelling
 - Parametric copulas: Frank, Clayton, Gumbel, Gaussian, Student-t
-- Vine copulas (C-vine, D-vine, R-vine structures)
 - Copula fitting (MLE, canonical ML), tail dependence coefficients
 - Conditional simulation from fitted copulas
 
@@ -232,21 +233,27 @@ println!("Cumulative hazard at each event time: {:?}", na.cumulative_hazard);
 ### Copula Modelling
 
 ```rust
-use scirs2_stats::copula::ClaytonCopula;
+use scirs2_stats::copulas::{ClaytonCopula, Copula};
 
-let clayton = ClaytonCopula::new(2.0).unwrap(); // theta=2; `new` validates theta > 0
+let clayton = ClaytonCopula::new(2.0).unwrap(); // theta=2; `new` rejects 0 and values below -1
 let (u, v) = (0.3f64, 0.7);
 println!("C({u},{v}) = {:.4}", clayton.cdf(u, v));
 println!("c({u},{v}) = {:.4}", clayton.pdf(u, v));
 ```
 
-(Vine copulas are exposed as `CVine` / `DVine` / `PairCopula` in `scirs2_stats::copula::vine`,
-not a unified `VineCopula` type.)
+(`scirs2_stats::copulas` has the bivariate Gaussian, Student-t, Clayton, Gumbel and Frank copulas.
+Vine copulas are not available.)
 
 ### Gaussian Process Regression
 
 ```rust
+use scirs2_core::ndarray::array;
 use scirs2_stats::gaussian_process::{GaussianProcess, Matern52, ZeroPrior};
+
+// One row per sample, one column per feature
+let x_train = array![[0.0_f64], [1.0], [2.0], [3.0]];
+let y_train = array![0.0_f64, 0.8, 0.9, 0.1];
+let x_test = array![[0.5_f64], [1.5]];
 
 let kernel = Matern52::new(1.0, 1.0);           // length_scale=1.0, signal_variance=1.0
 let mut gp = GaussianProcess::new(kernel, ZeroPrior, 1e-6); // (kernel, mean prior, noise)
@@ -278,7 +285,7 @@ let (mean_pred, std_pred) = gp.predict_with_std(&x_test).unwrap();
 | `gaussian_process` | GP regression and classification |
 | `gaussian_process::advanced` | Sparse GP, deep GP, non-Gaussian likelihoods |
 | `survival` | Kaplan-Meier, Nelson-Aalen, Cox PH, AFT, competing risks |
-| `copula` | Frank, Clayton, Gumbel, Gaussian, Student-t, vine copulas |
+| `copulas` | Frank, Clayton, Gumbel, Gaussian, Student-t copulas |
 | `mixture` | GMM, finite mixtures, Dirichlet process mixtures |
 | `nonparametric_bayes` | CRP, IBP, stick-breaking constructions |
 | `causal` | Causal DAGs, d-separation, do-calculus, SEM |

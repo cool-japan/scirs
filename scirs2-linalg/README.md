@@ -9,9 +9,11 @@
 
 `scirs2-linalg` provides a comprehensive linear algebra library with SciPy-compatible APIs, pure-Rust BLAS/LAPACK via OxiBLAS (no C or Fortran dependencies), SIMD acceleration, randomized methods, tensor decompositions, and iterative solvers suitable for large-scale scientific computing and machine learning.
 
-**Tests:** 2149/2149 passing (default features), 2380/2380 passing (`--all-features`) — `cargo nextest`, 2026-12-08, 0 failed; 574 doc tests pass.
+**Tests:** 2151/2151 passing (default features), 2382/2382 passing (`--all-features`) — `cargo nextest`, 2026-12-26, 0 failed; 574 doc tests pass.
 
 **Fixed in 0.6.5:** added a real, convergence-checked general (non-symmetric) eigenvalue/Schur decomposition engine (`eigen/general.rs`: Householder→upper-Hessenberg reduction, then implicit double-shift Francis QR with deflation, per Golub & Van Loan), now shared by `decomposition::schur`, `lapack::eig`, and `eigen::advanced_precision_eig`'s non-symmetric path. Each of those three previously carried its own broken implementation: a fixed count of *unshifted* QR iterations with no convergence check (empirically verified to leave sub-diagonal entries around `1e-4` and eigenvalues off by 1-3% on a companion matrix with closely-spaced eigenvalues), or a placeholder only correct for already-diagonal input. `lstsq`/`pinv` (`compat.rs`) were already real (both delegate to the crate's genuine SVD-based solvers), so this completes the eig/schur/lstsq trio end-to-end. See [CHANGELOG.md](../CHANGELOG.md) `[0.6.5]` for full detail.
+
+**0.6.7:** `simd_ops::{simd_matmul_f32, simd_gemm_f32, simd_matmul_optimized_f32}` returned wrong results above the block size of `scirs2-core`; repaired there, with tests around the block sizes here. `lowrank::pca` returns the explained variance ratio relative to the variance of the whole data. See CHANGELOG.md `[0.6.7]`.
 
 **0.6.6:** `svd` is backward stable (Householder bidiagonalisation followed by implicit-shift Golub-Kahan QR, `svd_kernel.rs`); routines given `workers = Some(n)` with n > 1 on matrices above 100 rows no longer hang or run out of memory; library code no longer writes the process environment (20 `std::env::set_var` / `remove_var` calls removed); `cp_als` no longer starts from rank-1 factors; the p-values of `box_m_test`, `mauchly_sphericity_test` and `mardia_normality_test` are the exact chi-square / normal tails. See CHANGELOG.md `[0.6.6]`.
 
@@ -150,7 +152,10 @@ All three return an `IterativeSolveResult<F>` bundling the solution vector with 
 ### Matrix functions
 
 ```rust
+use scirs2_core::ndarray::array;
 use scirs2_linalg::matrix_functions::{expm, logm, sqrtm};
+
+let a = array![[4.0_f64, 2.0], [2.0, 3.0]]; // logm and sqrtm need positive eigenvalues
 
 let exp_a = expm(&a.view(), None)?;       // workers: Option<usize>
 let log_a = logm(&a.view())?;
@@ -177,7 +182,13 @@ let tucker = hooi(&tensor, &[2, 2, 3], 100)?;
 ### Control theory
 
 ```rust
+use scirs2_core::ndarray::array;
 use scirs2_linalg::control::{care_solve, dare_solve, lyapunov_continuous};
+
+let a = array![[-0.5_f64, 0.1], [0.0, -0.3]]; // stable
+let b = array![[0.0_f64], [1.0]];
+let q = array![[1.0_f64, 0.0], [0.0, 1.0]];
+let r = array![[1.0_f64]];
 
 // Continuous algebraic Riccati equation: A^T X + X A - X B R^{-1} B^T X + Q = 0
 let p = care_solve(&a.view(), &b.view(), &q.view(), &r.view())?;
