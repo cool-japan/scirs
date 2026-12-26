@@ -17,17 +17,17 @@ Tested: 699/699 tests passing with default features, 743/743 with `--all-feature
 
 ```toml
 [dependencies]
-scirs2-fft = "0.6.6"
+scirs2-fft = "0.6.7"
 ```
 
 With parallel processing:
 
 ```toml
 [dependencies]
-scirs2-fft = { version = "0.6.6", features = ["parallel"] }
+scirs2-fft = { version = "0.6.7", features = ["parallel"] }
 ```
 
-## Features (v0.6.6)
+## Features (v0.6.7)
 
 ### Core Transforms
 

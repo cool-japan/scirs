@@ -30,7 +30,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! scirs2-transform = "0.6.6"
+//! scirs2-transform = "0.6.7"
 //! ```
 //!
 //! ```rust,no_run
@@ -42,7 +42,7 @@
 //! let normalized = normalize_array(&data, NormalizationMethod::ZScore, 0).expect("should succeed");
 //! ```
 //!
-//! ## 🔒 Version: 0.6.6
+//! ## 🔒 Version: 0.6.7
 
 #![warn(missing_docs)]
 #![allow(clippy::too_many_arguments)]

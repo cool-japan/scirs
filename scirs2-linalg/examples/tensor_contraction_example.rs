@@ -72,7 +72,8 @@ mod tensor_example {
 
         println!("Matrix:");
         println!("{:?}", matrix);
-        println!("Trace using einsum: {}", trace[0]);
+        // "ii->" leaves no index, so the result is an array without dimensions that holds one number
+        println!("Trace using einsum: {}", trace.sum());
         println!();
 
         // Outer product using einsum

@@ -341,9 +341,10 @@ where
                 .iter()
                 .map(|&v| unsafe { std::mem::transmute_copy(&v) })
                 .collect();
-            let b_t_vec: Vec<f32> = (0..k)
-                .flat_map(|l| {
-                    (0..n).map(move |j| {
+            // Row by row: n rows of k values
+            let b_t_vec: Vec<f32> = (0..n)
+                .flat_map(|j| {
+                    (0..k).map(move |l| {
                         let val: f32 = unsafe { std::mem::transmute_copy(&b_slice[[l, j]]) };
                         val
                     })
@@ -410,9 +411,10 @@ where
                 .iter()
                 .map(|&v| unsafe { std::mem::transmute_copy(&v) })
                 .collect();
-            let b_t_vec: Vec<f64> = (0..k)
-                .flat_map(|l| {
-                    (0..n).map(move |j| {
+            // Row by row: n rows of k values
+            let b_t_vec: Vec<f64> = (0..n)
+                .flat_map(|j| {
+                    (0..k).map(move |l| {
                         let val: f64 = unsafe { std::mem::transmute_copy(&b_slice[[l, j]]) };
                         val
                     })
@@ -503,4 +505,112 @@ where
     }
 
     Ok((grad_a, grad_b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Inner dimensions beyond one block of the kernels in scirs2-core. Whole numbers: all
+    /// products and sums are exact, so the comparison needs no tolerance.
+    #[test]
+    fn test_batch_matmul_inner_dimension_longer_than_one_block() {
+        fn check<F: Float + Debug + 'static>(k: usize) {
+            let (m, n) = (40, 36);
+            let value = |x: usize, shift: i32| F::from(x as i32 - shift).expect("a small number");
+            let a = Array3::from_shape_fn((2, m, k), |(t, i, j)| {
+                value((t * 3 + i * 7 + j * 13) % 17, 8)
+            });
+            let b = Array3::from_shape_fn((2, k, n), |(t, i, j)| {
+                value((t * 2 + i * 5 + j * 11) % 19, 9)
+            });
+            let c = batch_matmul(&a.view(), &b.view()).expect("the shapes fit");
+            for ((t, i, j), got) in c.indexed_iter() {
+                let expected = (0..k).fold(F::zero(), |sum, p| sum + a[[t, i, p]] * b[[t, p, j]]);
+                assert_eq!(
+                    *got,
+                    expected,
+                    "{}, k = {k}: [{t}, {i}, {j}]",
+                    std::any::type_name::<F>()
+                );
+            }
+        }
+        for k in [64, 65, 128, 129, 256, 257] {
+            check::<f32>(k);
+            check::<f64>(k);
+        }
+    }
+
+    /// Both gradients against their definition, and against the loss itself. The loss
+    /// `sum(G * (A B))` is linear in every element of A and of B, so one more in an element changes it
+    /// by exactly the gradient. Whole numbers: nothing is rounded.
+    #[test]
+    fn test_batch_matmul_backward_is_the_gradient() {
+        fn check<F: Float + Debug + 'static>(m: usize, k: usize, n: usize) {
+            let what = format!("{}, {m} x {k} x {n}", std::any::type_name::<F>());
+            let value = |x: usize, shift: i32| F::from(x as i32 - shift).expect("a small number");
+            let a = Array3::from_shape_fn((2, m, k), |(t, i, l)| {
+                value((t * 3 + i * 7 + l * 13) % 17, 8)
+            });
+            let b = Array3::from_shape_fn((2, k, n), |(t, l, j)| {
+                value((t * 2 + l * 5 + j * 11) % 19, 9)
+            });
+            let g = Array3::from_shape_fn((2, m, n), |(t, i, j)| {
+                value((t * 5 + i * 3 + j * 7) % 13, 6)
+            });
+            let (grad_a, grad_b) =
+                batch_matmul_backward(&a.view(), &b.view(), &g.view()).expect("the shapes fit");
+
+            for ((t, i, l), got) in grad_a.indexed_iter() {
+                let expected = (0..n).fold(F::zero(), |sum, j| sum + g[[t, i, j]] * b[[t, l, j]]);
+                assert_eq!(*got, expected, "{what}: gradient of A at [{t}, {i}, {l}]");
+            }
+            for ((t, l, j), got) in grad_b.indexed_iter() {
+                let expected = (0..m).fold(F::zero(), |sum, i| sum + a[[t, i, l]] * g[[t, i, j]]);
+                assert_eq!(*got, expected, "{what}: gradient of B at [{t}, {l}, {j}]");
+            }
+
+            let loss = |a: &Array3<F>, b: &Array3<F>| {
+                let c = batch_matmul(&a.view(), &b.view()).expect("the shapes fit");
+                c.iter()
+                    .zip(&g)
+                    .fold(F::zero(), |sum, (c, g)| sum + *c * *g)
+            };
+            let before = loss(&a, &b);
+            let corners = |last: usize| [0, last / 2, last - 1];
+            for (i, l, j) in (0..3).map(|c| (corners(m)[c], corners(k)[2 - c], corners(n)[c])) {
+                let mut more = a.clone();
+                more[[1, i, l]] = more[[1, i, l]] + F::one();
+                assert_eq!(
+                    loss(&more, &b) - before,
+                    grad_a[[1, i, l]],
+                    "{what}: loss, A"
+                );
+                let mut more = b.clone();
+                more[[1, l, j]] = more[[1, l, j]] + F::one();
+                assert_eq!(
+                    loss(&a, &more) - before,
+                    grad_b[[1, l, j]],
+                    "{what}: loss, B"
+                );
+            }
+        }
+        // The scalar loops (fewer than 64 elements in A and B), both sides of the limit, matrices
+        // that are longer and shorter than wide, one row, one column, more than one block
+        for (m, k, n) in [
+            (2, 3, 4),
+            (3, 7, 6),
+            (4, 7, 6),
+            (5, 7, 9),
+            (9, 7, 5),
+            (1, 64, 1),
+            (64, 1, 3),
+            (8, 8, 8),
+            (40, 129, 36),
+            (36, 257, 40),
+        ] {
+            check::<f32>(m, k, n);
+            check::<f64>(m, k, n);
+        }
+    }
 }

@@ -195,15 +195,8 @@ pub fn supports_color() -> bool {
     #[cfg(target_os = "windows")]
     {
         // On Windows, check for common terminals that support colors
-        if let Ok(term) = std::env::var("TERM_PROGRAM") {
-            if term == "vscode" || term == "mintty" || term == "alacritty" {
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        }
+        std::env::var("TERM_PROGRAM")
+            .is_ok_and(|term| matches!(term.as_str(), "vscode" | "mintty" | "alacritty"))
     }
 }
 

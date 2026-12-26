@@ -34,7 +34,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! scirs2-text = "0.6.6"
+//! scirs2-text = "0.6.7"
 //! ```
 //!
 //! ```rust,no_run
@@ -50,7 +50,7 @@
 //! let matrix = vectorizer.fit_transform(&docs).unwrap();
 //! ```
 //!
-//! ## 🔒 Version: 0.6.6
+//! ## 🔒 Version: 0.6.7
 //!
 //! ## Quick Start
 //!

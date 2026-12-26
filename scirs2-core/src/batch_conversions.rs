@@ -445,7 +445,7 @@ impl BatchConverter {
         let remainder = chunks.remainder();
 
         for (chunk_idx, chunk) in chunks.enumerate() {
-            let vec = f64x2::new([chunk[0], chunk[1]]);
+            let vec = f64x2::from_array([chunk[0], chunk[1]]);
 
             // Convert each element individually with proper checking
             for (i, &val) in chunk.iter().enumerate() {
@@ -513,7 +513,7 @@ impl BatchConverter {
         let remainder = chunks.remainder();
 
         for (chunk_idx, chunk) in chunks.enumerate() {
-            let vec = f32x4::new([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let vec = f32x4::from_array([chunk[0], chunk[1], chunk[2], chunk[3]]);
 
             for (i, &val) in chunk.iter().enumerate() {
                 let index = chunk_idx * 4 + i;
@@ -558,7 +558,7 @@ impl BatchConverter {
         let remainder = chunks.remainder();
 
         for chunk in chunks {
-            let vec = i32x4::new([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let vec = i32x4::from_array([chunk[0], chunk[1], chunk[2], chunk[3]]);
 
             for &val in chunk {
                 converted.push(val as f32);

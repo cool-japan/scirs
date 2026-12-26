@@ -91,7 +91,9 @@ where
 /// millisecond, so the reported duration is dominated by OS timer resolution
 /// noise rather than the operation itself. This warms up once, then doubles
 /// the iteration count until the measured window reaches `min_duration_ms`,
-/// reporting the per-iteration average.
+/// reporting the per-iteration average of the fastest of several windows: a
+/// window in which the scheduler took the thread away says nothing about the
+/// operation, and it can look long enough after a handful of iterations.
 pub fn measure_time_repeated<F, R>(
     operation_name: &str,
     min_duration_ms: f64,
@@ -103,8 +105,11 @@ where
     // Warm-up: prime caches/allocators once, discard timing and result.
     std::hint::black_box(f()?);
 
+    const WINDOWS: u32 = 5;
     let mut iterations: u32 = 1;
-    let (result, elapsed_ms) = loop {
+    let mut windows = 0;
+    let mut fastest_ms = f64::INFINITY;
+    let result = loop {
         let start = Instant::now();
         for _ in 0..iterations - 1 {
             std::hint::black_box(f()?);
@@ -113,14 +118,19 @@ where
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
 
         if elapsed_ms >= min_duration_ms || iterations >= 1_000_000 {
-            break (result, elapsed_ms);
+            fastest_ms = fastest_ms.min(elapsed_ms / f64::from(iterations));
+            windows += 1;
+            if windows == WINDOWS {
+                break result;
+            }
+        } else {
+            iterations = iterations.saturating_mul(2);
         }
         std::hint::black_box(&result);
-        iterations = iterations.saturating_mul(2);
     };
 
     let measurement = PerfMeasurement {
-        duration_ms: elapsed_ms / iterations as f64,
+        duration_ms: fastest_ms,
         operation_name: operation_name.to_string(),
         data_size: 0,
     };
@@ -247,6 +257,21 @@ mod tests {
 
         assert_eq!(result, 42);
         assert!(perf.duration_ms >= 10.0);
+    }
+
+    #[test]
+    fn test_measure_time_repeated_ignores_an_interruption() {
+        let calls = std::cell::Cell::new(0_u32);
+        let (_, perf) = measure_time_repeated("interrupted_once", 5.0, || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 3 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(())
+        })
+        .expect("Measurement failed");
+
+        assert!(perf.duration_ms < 1.0, "{} ms per call", perf.duration_ms);
     }
 
     #[test]

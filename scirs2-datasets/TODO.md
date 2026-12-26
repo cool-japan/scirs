@@ -1,10 +1,12 @@
 # scirs2-datasets TODO
 
-## Status: v0.3.4 Released (March 18, 2026) — v0.6.6 Released (2026-12-09)
+## Status: v0.3.4 Released (March 18, 2026) — v0.6.7 Released (2026-12-26)
+
+**0.6.7:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades); the content below remains accurate.
+
+Test suite (`cargo nextest`, 2026-12-26, 0 failed): 588 passed / 0 skipped with default features; 627 passed / 0 skipped with `--all-features`.
 
 **0.6.6:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades and packaging changes); the content below remains accurate.
-
-Test suite (`cargo nextest`, 2026-12-08, 0 failed): 588 passed / 0 skipped with default features; 627 passed / 0 skipped with `--all-features`.
 
 Untouched by the 0.6.5 release's fix work (no datasets-specific changes shipped in 0.6.3, 0.6.4, or 0.6.5); the 0.6.2
 change notes and audit information below remain accurate since the crate source is unchanged.

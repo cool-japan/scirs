@@ -5,7 +5,7 @@
 [![Documentation](https://img.shields.io/docsrs/scirs2-interpolate)](https://docs.rs/scirs2-interpolate)
 [![Status](https://img.shields.io/badge/status-stable-brightgreen)]()
 
-**Advanced interpolation and approximation for the SciRS2 scientific computing library (v0.6.6).**
+**Advanced interpolation and approximation for the SciRS2 scientific computing library (v0.6.7).**
 
 `scirs2-interpolate` provides comprehensive interpolation methods for 1D, 2D, and N-dimensional data. It covers standard spline families (cubic, Akima, PCHIP, B-splines, NURBS), scattered-data methods (RBF, Kriging, Moving Least Squares, Natural Neighbor, Barycentric Rational, Thin-Plate Splines, Shepard's method), and advanced features including adaptive error-controlled refinement, meshless methods, spherical harmonic interpolation, and B-spline surface fitting — all as pure Rust.
 
@@ -13,7 +13,7 @@ Tested: 1733/1733 tests passing with default features (7 skipped), 1768/1768 wit
 
 **0.6.6:** the largest hardening pass of the release, measured against SciPy 1.17.0 for the first time: `KrigingInterpolator`, `EnhancedKriging` and `FastKriging` now solve real kriging systems; `CubicSpline`, B-splines, PCHIP, Akima (incl. `makima`) and `BarycentricInterpolator` match SciPy and are safe over the whole floating-point range (`InterpolateError::Overflow`); `RBFInterpolator` interpolates its own data and smoothing works for every kernel; `constrained` splines enforce their constraints; bivariate splines, `RegularGridInterpolator` extrapolation, Delaunay scattered-data interpolation, `KdTree` neighbour searches, moving least squares, `numerical_stability` condition estimates and the streaming / online interpolators are fixed or rewritten; all 29 examples run to completion. Several changes are marked **BREAKING** in CHANGELOG.md `[0.6.6]`.
 
-## Features (v0.6.6)
+## Features (v0.6.7)
 
 ### 1D Interpolation
 - **Linear / nearest-neighbor**: Basic 1D interpolation with boundary handling
@@ -67,14 +67,14 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-scirs2-interpolate = "0.6.6"
+scirs2-interpolate = "0.6.7"
 ```
 
 With optional performance features:
 
 ```toml
 [dependencies]
-scirs2-interpolate = { version = "0.6.6", features = ["simd", "linalg"] }
+scirs2-interpolate = { version = "0.6.7", features = ["simd", "linalg"] }
 ```
 
 ### Cubic spline interpolation

@@ -1,10 +1,12 @@
 # scirs2-stability-tests TODO
 
-## Status: v0.6.6 (released 2026-12-09)
+## Status: v0.6.7 (released 2026-12-26)
+
+**0.6.7:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades); the content below remains accurate.
+
+Test suite (`cargo nextest`, 2026-12-26, 0 failed): 132 passed / 0 skipped with default features; 132 passed / 0 skipped with `--all-features`.
 
 **0.6.6:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades and packaging changes); the content below remains accurate.
-
-Test suite (`cargo nextest`, 2026-12-08, 0 failed): 132 passed / 0 skipped with default features; 132 passed / 0 skipped with `--all-features`.
 
 No scirs2-stability-tests-specific changes shipped in 0.6.3; all content below (verified as of 2026-07-22) remains accurate.
 

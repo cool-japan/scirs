@@ -43,7 +43,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! scirs2-optimize = "0.6.6"
+//! scirs2-optimize = "0.6.7"
 //! ```
 //!
 //! ### Unconstrained Minimization (Rosenbrock Function)

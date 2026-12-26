@@ -1,618 +1,168 @@
-//! Spatial tree data structures for Barnes-Hut approximation in t-SNE
+//! A space tree for the Barnes-Hut approximation of the repulsive forces in t-SNE
 //!
-//! This module provides QuadTree (2D) and OctTree (3D) implementations
-//! used by the Barnes-Hut variant of t-SNE for O(N log N) complexity.
+//! A cell is the bounding box of its points. It is divided at the middle of every axis, so that a
+//! cell has up to `2^D` children (a quadtree in two dimensions, an octree in three). Seen from a
+//! point outside, a cell that is small compared with its distance counts as one heavy point at the
+//! mean of its points.
 
-use scirs2_core::ndarray::{Array1, Array2};
+use super::kernel;
+use scirs2_core::ndarray::Array2;
 
-use crate::error::{Result, TransformError};
+/// A cell with at most this many points is not divided
+const LEAF_SIZE: usize = 4;
 
-// Constants for numerical stability
-const MACHINE_EPSILON: f64 = 1e-14;
-
-/// Spatial tree data structure for Barnes-Hut approximation
+/// One cell: the points `order[start..end]`
 #[derive(Debug, Clone)]
-pub(crate) enum SpatialTree {
-    /// QuadTree for 2D embeddings
-    QuadTree(QuadTreeNode),
-    /// OctTree for 3D embeddings
-    OctTree(OctTreeNode),
+struct Cell<const D: usize> {
+    start: usize,
+    end: usize,
+    /// Mean of the points
+    mean: [f64; D],
+    /// Longest side of the bounding box
+    size: f64,
+    /// The children lie one after the other; an empty range is a leaf
+    first_child: usize,
+    n_children: usize,
 }
 
-/// Node in a quadtree (for 2D embeddings)
+/// Space tree over the rows of an embedding with `D` columns
 #[derive(Debug, Clone)]
-pub(crate) struct QuadTreeNode {
-    /// Bounding box of this node
-    x_min: f64,
-    x_max: f64,
-    y_min: f64,
-    y_max: f64,
-    /// Center of mass
-    center_of_mass: Option<Array1<f64>>,
-    /// Total mass (number of points)
-    total_mass: f64,
-    /// Point indices in this node (for leaf nodes)
-    point_indices: Vec<usize>,
-    /// Children nodes (NW, NE, SW, SE)
-    children: Option<[Box<QuadTreeNode>; 4]>,
-    /// Whether this is a leaf node
-    is_leaf: bool,
+pub(super) struct SpatialTree<const D: usize> {
+    points: Vec<[f64; D]>,
+    /// The points in the order of the cells
+    order: Vec<usize>,
+    /// Where a point stands in `order`
+    position: Vec<usize>,
+    cells: Vec<Cell<D>>,
 }
 
-/// Node in an octree (for 3D embeddings)
-#[derive(Debug, Clone)]
-pub(crate) struct OctTreeNode {
-    /// Bounding box of this node
-    x_min: f64,
-    x_max: f64,
-    y_min: f64,
-    y_max: f64,
-    z_min: f64,
-    z_max: f64,
-    /// Center of mass
-    center_of_mass: Option<Array1<f64>>,
-    /// Total mass (number of points)
-    total_mass: f64,
-    /// Point indices in this node (for leaf nodes)
-    point_indices: Vec<usize>,
-    /// Children nodes (8 octants)
-    children: Option<[Box<OctTreeNode>; 8]>,
-    /// Whether this is a leaf node
-    is_leaf: bool,
-}
-
-impl SpatialTree {
-    /// Create a new quadtree for 2D embeddings
-    pub(crate) fn new_quadtree(embedding: &Array2<f64>) -> Result<Self> {
-        let n_samples = embedding.shape()[0];
-
-        if embedding.shape()[1] != 2 {
-            return Err(TransformError::InvalidInput(
-                "QuadTree requires 2D embedding".to_string(),
-            ));
-        }
-
-        // Find bounding box
-        let mut x_min = f64::INFINITY;
-        let mut x_max = f64::NEG_INFINITY;
-        let mut y_min = f64::INFINITY;
-        let mut y_max = f64::NEG_INFINITY;
-
-        for i in 0..n_samples {
-            let x = embedding[[i, 0]];
-            let y = embedding[[i, 1]];
-            x_min = x_min.min(x);
-            x_max = x_max.max(x);
-            y_min = y_min.min(y);
-            y_max = y_max.max(y);
-        }
-
-        // Add small margin to avoid edge cases
-        let margin = 0.01 * ((x_max - x_min) + (y_max - y_min));
-        x_min -= margin;
-        x_max += margin;
-        y_min -= margin;
-        y_max += margin;
-
-        let point_indices: Vec<usize> = (0..n_samples).collect();
-
-        let mut root = QuadTreeNode {
-            x_min,
-            x_max,
-            y_min,
-            y_max,
-            center_of_mass: None,
-            total_mass: 0.0,
-            point_indices,
-            children: None,
-            is_leaf: true,
+impl<const D: usize> SpatialTree<D> {
+    /// Build the tree. The first `D` columns of `embedding` are the coordinates; they have to be
+    /// finite.
+    pub(super) fn new(embedding: &Array2<f64>) -> Self {
+        let n = embedding.nrows();
+        let points: Vec<[f64; D]> = (0..n)
+            .map(|i| std::array::from_fn(|k| embedding[[i, k]]))
+            .collect();
+        let mut tree = SpatialTree {
+            points,
+            order: (0..n).collect(),
+            position: vec![0; n],
+            cells: Vec::new(),
         };
-
-        root.build_tree(embedding)?;
-
-        Ok(SpatialTree::QuadTree(root))
+        if n > 0 {
+            let root = tree.cell(0, n).0;
+            tree.cells.push(root);
+        }
+        // Every cell appends its children, so this visits all of them. There is no recursion,
+        // because the depth depends on the data.
+        let mut next = 0;
+        while next < tree.cells.len() {
+            tree.divide(next);
+            next += 1;
+        }
+        for (place, &i) in tree.order.iter().enumerate() {
+            tree.position[i] = place;
+        }
+        tree
     }
 
-    /// Create a new octree for 3D embeddings
-    pub(crate) fn new_octree(embedding: &Array2<f64>) -> Result<Self> {
-        let n_samples = embedding.shape()[0];
-
-        if embedding.shape()[1] != 3 {
-            return Err(TransformError::InvalidInput(
-                "OctTree requires 3D embedding".to_string(),
-            ));
+    /// The cell over `order[start..end]`, and the middle of its bounding box
+    fn cell(&self, start: usize, end: usize) -> (Cell<D>, [f64; D]) {
+        let mut low = [f64::INFINITY; D];
+        let mut high = [f64::NEG_INFINITY; D];
+        let mut sum = [0.0; D];
+        for &i in &self.order[start..end] {
+            for (k, &v) in self.points[i].iter().enumerate() {
+                low[k] = low[k].min(v);
+                high[k] = high[k].max(v);
+                sum[k] += v;
+            }
         }
-
-        let mut x_min = f64::INFINITY;
-        let mut x_max = f64::NEG_INFINITY;
-        let mut y_min = f64::INFINITY;
-        let mut y_max = f64::NEG_INFINITY;
-        let mut z_min = f64::INFINITY;
-        let mut z_max = f64::NEG_INFINITY;
-
-        for i in 0..n_samples {
-            let x = embedding[[i, 0]];
-            let y = embedding[[i, 1]];
-            let z = embedding[[i, 2]];
-            x_min = x_min.min(x);
-            x_max = x_max.max(x);
-            y_min = y_min.min(y);
-            y_max = y_max.max(y);
-            z_min = z_min.min(z);
-            z_max = z_max.max(z);
-        }
-
-        let margin = 0.01 * ((x_max - x_min) + (y_max - y_min) + (z_max - z_min));
-        x_min -= margin;
-        x_max += margin;
-        y_min -= margin;
-        y_max += margin;
-        z_min -= margin;
-        z_max += margin;
-
-        let point_indices: Vec<usize> = (0..n_samples).collect();
-
-        let mut root = OctTreeNode {
-            x_min,
-            x_max,
-            y_min,
-            y_max,
-            z_min,
-            z_max,
-            center_of_mass: None,
-            total_mass: 0.0,
-            point_indices,
-            children: None,
-            is_leaf: true,
+        let count = (end - start) as f64;
+        let size = (0..D).map(|k| high[k] - low[k]).fold(0.0, f64::max);
+        let cell = Cell {
+            start,
+            end,
+            mean: sum.map(|s| s / count),
+            size,
+            first_child: 0,
+            n_children: 0,
         };
-
-        root.build_tree(embedding)?;
-
-        Ok(SpatialTree::OctTree(root))
+        (
+            cell,
+            std::array::from_fn(|k| low[k] + (high[k] - low[k]) / 2.0),
+        )
     }
 
-    /// Compute forces on a point using Barnes-Hut approximation
-    pub(crate) fn compute_forces(
-        &self,
-        point: &Array1<f64>,
-        point_idx: usize,
-        angle: f64,
-        degrees_of_freedom: f64,
-    ) -> Result<(Array1<f64>, f64)> {
-        match self {
-            SpatialTree::QuadTree(root) => {
-                root.compute_forces_quad(point, point_idx, angle, degrees_of_freedom)
-            }
-            SpatialTree::OctTree(root) => {
-                root.compute_forces_oct(point, point_idx, angle, degrees_of_freedom)
-            }
+    /// Divide the cell with the number `at`, unless it is small or its points are all the same
+    fn divide(&mut self, at: usize) {
+        let (start, end) = (self.cells[at].start, self.cells[at].end);
+        if end - start <= LEAF_SIZE || self.cells[at].size <= 0.0 {
+            return;
         }
-    }
-}
-
-impl QuadTreeNode {
-    /// Build the quadtree recursively
-    fn build_tree(&mut self, embedding: &Array2<f64>) -> Result<()> {
-        if self.point_indices.len() <= 1 {
-            self.update_center_of_mass(embedding)?;
-            return Ok(());
+        let middle = self.cell(start, end).1;
+        let part = |p: &[f64; D]| -> usize {
+            (0..D).fold(0, |bits, k| bits | (usize::from(p[k] > middle[k]) << k))
+        };
+        let mut members: Vec<Vec<usize>> = vec![Vec::new(); 1 << D];
+        for &i in &self.order[start..end] {
+            members[part(&self.points[i])].push(i);
         }
-
-        let x_mid = (self.x_min + self.x_max) / 2.0;
-        let y_mid = (self.y_min + self.y_max) / 2.0;
-
-        let mut quadrants: [Vec<usize>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-
-        for &idx in &self.point_indices {
-            let x = embedding[[idx, 0]];
-            let y = embedding[[idx, 1]];
-
-            let quadrant = match (x >= x_mid, y >= y_mid) {
-                (false, false) => 0,
-                (true, false) => 1,
-                (false, true) => 2,
-                (true, true) => 3,
-            };
-
-            quadrants[quadrant].push(idx);
+        if members.iter().any(|m| m.len() == end - start) {
+            // The points differ in the last bit only, the middle does not separate them.
+            return;
         }
-
-        let mut children = [
-            Box::new(QuadTreeNode {
-                x_min: self.x_min,
-                x_max: x_mid,
-                y_min: self.y_min,
-                y_max: y_mid,
-                center_of_mass: None,
-                total_mass: 0.0,
-                point_indices: quadrants[0].clone(),
-                children: None,
-                is_leaf: true,
-            }),
-            Box::new(QuadTreeNode {
-                x_min: x_mid,
-                x_max: self.x_max,
-                y_min: self.y_min,
-                y_max: y_mid,
-                center_of_mass: None,
-                total_mass: 0.0,
-                point_indices: quadrants[1].clone(),
-                children: None,
-                is_leaf: true,
-            }),
-            Box::new(QuadTreeNode {
-                x_min: self.x_min,
-                x_max: x_mid,
-                y_min: y_mid,
-                y_max: self.y_max,
-                center_of_mass: None,
-                total_mass: 0.0,
-                point_indices: quadrants[2].clone(),
-                children: None,
-                is_leaf: true,
-            }),
-            Box::new(QuadTreeNode {
-                x_min: x_mid,
-                x_max: self.x_max,
-                y_min: y_mid,
-                y_max: self.y_max,
-                center_of_mass: None,
-                total_mass: 0.0,
-                point_indices: quadrants[3].clone(),
-                children: None,
-                is_leaf: true,
-            }),
-        ];
-
-        for child in &mut children {
-            child.build_tree(embedding)?;
+        let first_child = self.cells.len();
+        let mut from = start;
+        for m in members.iter().filter(|m| !m.is_empty()) {
+            let to = from + m.len();
+            self.order[from..to].copy_from_slice(m);
+            let child = self.cell(from, to).0;
+            self.cells.push(child);
+            from = to;
         }
-
-        self.children = Some(children);
-        self.is_leaf = false;
-        self.point_indices.clear();
-        self.update_center_of_mass(embedding)?;
-
-        Ok(())
+        self.cells[at].first_child = first_child;
+        self.cells[at].n_children = self.cells.len() - first_child;
     }
 
-    /// Update center of mass for this node
-    fn update_center_of_mass(&mut self, embedding: &Array2<f64>) -> Result<()> {
-        if self.is_leaf {
-            if self.point_indices.is_empty() {
-                self.total_mass = 0.0;
-                self.center_of_mass = None;
-                return Ok(());
+    /// The sums over all other points `j` of `w`, and of `w * u * (y_i - y_j)`, where `u` and `w`
+    /// are the factors of [`kernel`].
+    ///
+    /// A cell counts as one point if its size is less than `angle` times its distance; with
+    /// `angle = 0` the sums are exact.
+    pub(super) fn repulsion(&self, i: usize, angle: f64, dof: f64) -> (Vec<f64>, f64) {
+        let y = self.points[i];
+        let place = self.position[i];
+        let mut force = vec![0.0; D];
+        let mut sum_w = 0.0;
+        let mut add = |other: &[f64; D], count: f64| {
+            let diff: [f64; D] = std::array::from_fn(|k| y[k] - other[k]);
+            let (u, w) = kernel(diff.iter().map(|v| v * v).sum(), dof);
+            sum_w += count * w;
+            for (f, v) in force.iter_mut().zip(diff) {
+                *f += count * w * u * v;
             }
-
-            let mut com = Array1::zeros(2);
-            for &idx in &self.point_indices {
-                com[0] += embedding[[idx, 0]];
-                com[1] += embedding[[idx, 1]];
-            }
-
-            self.total_mass = self.point_indices.len() as f64;
-            com.mapv_inplace(|x| x / self.total_mass);
-            self.center_of_mass = Some(com);
-        } else if let Some(ref children) = self.children {
-            let mut com = Array1::zeros(2);
-            let mut total_mass = 0.0;
-
-            for child in children.iter() {
-                if let Some(ref child_com) = child.center_of_mass {
-                    total_mass += child.total_mass;
-                    for i in 0..2 {
-                        com[i] += child_com[i] * child.total_mass;
-                    }
+        };
+        let mut open = vec![0];
+        while let Some(at) = open.pop() {
+            let cell = &self.cells[at];
+            let inside = (cell.start..cell.end).contains(&place);
+            if !inside {
+                let d2: f64 = (0..D).map(|k| (y[k] - cell.mean[k]).powi(2)).sum();
+                if cell.size * cell.size < angle * angle * d2 {
+                    add(&cell.mean, (cell.end - cell.start) as f64);
+                    continue;
                 }
             }
-
-            if total_mass > 0.0 {
-                com.mapv_inplace(|x| x / total_mass);
-                self.center_of_mass = Some(com);
-                self.total_mass = total_mass;
+            if cell.n_children == 0 {
+                for &j in self.order[cell.start..cell.end].iter().filter(|&&j| j != i) {
+                    add(&self.points[j], 1.0);
+                }
             } else {
-                self.center_of_mass = None;
-                self.total_mass = 0.0;
+                open.extend(cell.first_child..cell.first_child + cell.n_children);
             }
         }
-
-        Ok(())
-    }
-
-    /// Compute forces using Barnes-Hut approximation for quadtree
-    fn compute_forces_quad(
-        &self,
-        point: &Array1<f64>,
-        point_idx: usize,
-        angle: f64,
-        degrees_of_freedom: f64,
-    ) -> Result<(Array1<f64>, f64)> {
-        let mut force = Array1::zeros(2);
-        let mut sum_q = 0.0;
-
-        self.compute_forces_recursive_quad(
-            point,
-            point_idx,
-            angle,
-            degrees_of_freedom,
-            &mut force,
-            &mut sum_q,
-        )?;
-
-        Ok((force, sum_q))
-    }
-
-    /// Recursive force computation for quadtree
-    #[allow(clippy::too_many_arguments)]
-    fn compute_forces_recursive_quad(
-        &self,
-        point: &Array1<f64>,
-        point_idx: usize,
-        angle: f64,
-        degrees_of_freedom: f64,
-        force: &mut Array1<f64>,
-        sum_q: &mut f64,
-    ) -> Result<()> {
-        if let Some(ref com) = self.center_of_mass {
-            if self.total_mass == 0.0 {
-                return Ok(());
-            }
-
-            let dx = point[0] - com[0];
-            let dy = point[1] - com[1];
-            let dist_squared = dx * dx + dy * dy;
-
-            if dist_squared < MACHINE_EPSILON {
-                return Ok(());
-            }
-
-            let node_size = (self.x_max - self.x_min).max(self.y_max - self.y_min);
-            let distance = dist_squared.sqrt();
-
-            if self.is_leaf || (node_size / distance) < angle {
-                let q_factor = (1.0 + dist_squared / degrees_of_freedom)
-                    .powf(-(degrees_of_freedom + 1.0) / 2.0);
-
-                *sum_q += self.total_mass * q_factor;
-
-                let force_factor =
-                    (degrees_of_freedom + 1.0) * self.total_mass * q_factor / degrees_of_freedom;
-                force[0] += force_factor * dx;
-                force[1] += force_factor * dy;
-            } else if let Some(ref children) = self.children {
-                for child in children.iter() {
-                    child.compute_forces_recursive_quad(
-                        point,
-                        point_idx,
-                        angle,
-                        degrees_of_freedom,
-                        force,
-                        sum_q,
-                    )?;
-                }
-            }
-        }
-
-        Ok(())
-    }
-}
-
-impl OctTreeNode {
-    /// Build the octree recursively
-    fn build_tree(&mut self, embedding: &Array2<f64>) -> Result<()> {
-        if self.point_indices.len() <= 1 {
-            self.update_center_of_mass(embedding)?;
-            return Ok(());
-        }
-
-        let x_mid = (self.x_min + self.x_max) / 2.0;
-        let y_mid = (self.y_min + self.y_max) / 2.0;
-        let z_mid = (self.z_min + self.z_max) / 2.0;
-
-        let mut octants: [Vec<usize>; 8] = [
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        ];
-
-        for &idx in &self.point_indices {
-            let x = embedding[[idx, 0]];
-            let y = embedding[[idx, 1]];
-            let z = embedding[[idx, 2]];
-
-            let octant = match (x >= x_mid, y >= y_mid, z >= z_mid) {
-                (false, false, false) => 0,
-                (true, false, false) => 1,
-                (false, true, false) => 2,
-                (true, true, false) => 3,
-                (false, false, true) => 4,
-                (true, false, true) => 5,
-                (false, true, true) => 6,
-                (true, true, true) => 7,
-            };
-
-            octants[octant].push(idx);
-        }
-
-        let bounds = [
-            (self.x_min, x_mid, self.y_min, y_mid, self.z_min, z_mid),
-            (x_mid, self.x_max, self.y_min, y_mid, self.z_min, z_mid),
-            (self.x_min, x_mid, y_mid, self.y_max, self.z_min, z_mid),
-            (x_mid, self.x_max, y_mid, self.y_max, self.z_min, z_mid),
-            (self.x_min, x_mid, self.y_min, y_mid, z_mid, self.z_max),
-            (x_mid, self.x_max, self.y_min, y_mid, z_mid, self.z_max),
-            (self.x_min, x_mid, y_mid, self.y_max, z_mid, self.z_max),
-            (x_mid, self.x_max, y_mid, self.y_max, z_mid, self.z_max),
-        ];
-
-        let mut children: Vec<Box<OctTreeNode>> = Vec::with_capacity(8);
-        for (i, &(xlo, xhi, ylo, yhi, zlo, zhi)) in bounds.iter().enumerate() {
-            children.push(Box::new(OctTreeNode {
-                x_min: xlo,
-                x_max: xhi,
-                y_min: ylo,
-                y_max: yhi,
-                z_min: zlo,
-                z_max: zhi,
-                center_of_mass: None,
-                total_mass: 0.0,
-                point_indices: octants[i].clone(),
-                children: None,
-                is_leaf: true,
-            }));
-        }
-
-        for child in &mut children {
-            child.build_tree(embedding)?;
-        }
-
-        // Convert Vec to fixed-size array
-        let children_array: [Box<OctTreeNode>; 8] = match children.try_into() {
-            Ok(arr) => arr,
-            Err(_) => {
-                return Err(TransformError::ComputationError(
-                    "Failed to build octree children array".to_string(),
-                ))
-            }
-        };
-
-        self.children = Some(children_array);
-        self.is_leaf = false;
-        self.point_indices.clear();
-        self.update_center_of_mass(embedding)?;
-
-        Ok(())
-    }
-
-    /// Update center of mass for this octree node
-    fn update_center_of_mass(&mut self, embedding: &Array2<f64>) -> Result<()> {
-        if self.is_leaf {
-            if self.point_indices.is_empty() {
-                self.total_mass = 0.0;
-                self.center_of_mass = None;
-                return Ok(());
-            }
-
-            let mut com = Array1::zeros(3);
-            for &idx in &self.point_indices {
-                com[0] += embedding[[idx, 0]];
-                com[1] += embedding[[idx, 1]];
-                com[2] += embedding[[idx, 2]];
-            }
-
-            self.total_mass = self.point_indices.len() as f64;
-            com.mapv_inplace(|x| x / self.total_mass);
-            self.center_of_mass = Some(com);
-        } else if let Some(ref children) = self.children {
-            let mut com = Array1::zeros(3);
-            let mut total_mass = 0.0;
-
-            for child in children.iter() {
-                if let Some(ref child_com) = child.center_of_mass {
-                    total_mass += child.total_mass;
-                    for i in 0..3 {
-                        com[i] += child_com[i] * child.total_mass;
-                    }
-                }
-            }
-
-            if total_mass > 0.0 {
-                com.mapv_inplace(|x| x / total_mass);
-                self.center_of_mass = Some(com);
-                self.total_mass = total_mass;
-            } else {
-                self.center_of_mass = None;
-                self.total_mass = 0.0;
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Compute forces using Barnes-Hut approximation for octree
-    fn compute_forces_oct(
-        &self,
-        point: &Array1<f64>,
-        point_idx: usize,
-        angle: f64,
-        degrees_of_freedom: f64,
-    ) -> Result<(Array1<f64>, f64)> {
-        let mut force = Array1::zeros(3);
-        let mut sum_q = 0.0;
-
-        self.compute_forces_recursive_oct(
-            point,
-            point_idx,
-            angle,
-            degrees_of_freedom,
-            &mut force,
-            &mut sum_q,
-        )?;
-
-        Ok((force, sum_q))
-    }
-
-    /// Recursive force computation for octree
-    #[allow(clippy::too_many_arguments)]
-    fn compute_forces_recursive_oct(
-        &self,
-        point: &Array1<f64>,
-        _point_idx: usize,
-        angle: f64,
-        degrees_of_freedom: f64,
-        force: &mut Array1<f64>,
-        sum_q: &mut f64,
-    ) -> Result<()> {
-        if let Some(ref com) = self.center_of_mass {
-            if self.total_mass == 0.0 {
-                return Ok(());
-            }
-
-            let dx = point[0] - com[0];
-            let dy = point[1] - com[1];
-            let dz = point[2] - com[2];
-            let dist_squared = dx * dx + dy * dy + dz * dz;
-
-            if dist_squared < MACHINE_EPSILON {
-                return Ok(());
-            }
-
-            let node_size = (self.x_max - self.x_min)
-                .max(self.y_max - self.y_min)
-                .max(self.z_max - self.z_min);
-            let distance = dist_squared.sqrt();
-
-            if self.is_leaf || (node_size / distance) < angle {
-                let q_factor = (1.0 + dist_squared / degrees_of_freedom)
-                    .powf(-(degrees_of_freedom + 1.0) / 2.0);
-
-                *sum_q += self.total_mass * q_factor;
-
-                let force_factor =
-                    (degrees_of_freedom + 1.0) * self.total_mass * q_factor / degrees_of_freedom;
-                force[0] += force_factor * dx;
-                force[1] += force_factor * dy;
-                force[2] += force_factor * dz;
-            } else if let Some(ref children) = self.children {
-                for child in children.iter() {
-                    child.compute_forces_recursive_oct(
-                        point,
-                        _point_idx,
-                        angle,
-                        degrees_of_freedom,
-                        force,
-                        sum_q,
-                    )?;
-                }
-            }
-        }
-
-        Ok(())
+        (force, sum_w)
     }
 }

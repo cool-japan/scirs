@@ -126,7 +126,9 @@ fn test_fft_signal_pipeline_performance() -> TestResult<()> {
     for size in signal_sizes {
         let signal = TestDatasets::sinusoid_signal(size, 10.0, size as f64);
 
-        let (_, perf) = measure_time(&format!("FFT pipeline size {}", size), || {
+        // The fastest of several runs, as in the image pipeline below
+        let label = format!("FFT pipeline size {}", size);
+        let (_, perf) = measure_time_repeated(&label, 0.0, || {
             // 1. Windowing: apply Hann window
             let n = signal.len();
             let windowed: Vec<f64> = signal
@@ -234,7 +236,10 @@ fn test_image_processing_pipeline_performance() -> TestResult<()> {
     for size in image_sizes {
         let image = TestDatasets::test_image_gradient(size);
 
-        let (_, perf) = measure_time(&format!("Image pipeline size {}", size), || {
+        // The fastest of several runs: one run on a busy machine says more about
+        // the machine than about the pipeline.
+        let label = format!("Image pipeline size {}", size);
+        let (_, perf) = measure_time_repeated(&label, 0.0, || {
             // 1. Filtering: Gaussian smooth
             let smoothed = scirs2_ndimage::filters::gaussian_filter(&image, 1.0, None, None)?;
             assert_eq!(smoothed.dim(), image.dim());

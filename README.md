@@ -28,25 +28,36 @@ cargo build --release
 ⚡ **Ultra-Fast**: 10-100x performance improvements through SIMD optimization
 🔒 **Memory Safe**: Rust's ownership system prevents memory leaks and data races
 🌍 **Cross-Platform**: Linux, macOS, Windows, WebAssembly - identical behavior
-🧪 **Battle-Tested**: 39,778 tests (all-features) / 37,989 (default-features) + 5,172 doc-tests — workspace-wide via `cargo nextest` — plus 3.1M+ lines of Rust code, 29 workspace crates
+🧪 **Battle-Tested**: 39,853 tests (all-features) / 38,068 (default-features) + 5,172 doc-tests — workspace-wide via `cargo nextest` — plus 3.1M+ lines of Rust code, 29 workspace crates
 📊 **Comprehensive**: Linear algebra, statistics, ML, FFT, signal processing, computer vision, and more
 
 ## Project Overview
 
 SciRS2 provides a complete ecosystem for scientific computing, data analysis, and machine learning in Rust, with production-grade quality and performance that rivals or exceeds traditional C/Fortran-based libraries.
 
-## 🎉 Release Status: v0.6.6 (2026-12-09)
+## 🎉 Release Status: v0.6.7 (2026-12-26)
 
-**Latest Stable Release** - v0.6.6 (December 9, 2026) 🚀
+**Latest Stable Release** - v0.6.7 (December 26, 2026) 🚀
 
-- ✅ **39,778 Tests (all-features) / 37,989 (default-features) + 5,172 Doc-Tests**: Full workspace-wide test suite via `cargo nextest`, across 29 workspace crates
+- ✅ **39,853 Tests (all-features) / 38,068 (default-features) + 5,172 Doc-Tests**: Full workspace-wide test suite via `cargo nextest`, across 29 workspace crates
 - ✅ **3.1M+ Lines of Rust Code**: Comprehensive coverage of scientific computing and AI/ML
 - ✅ **29 Workspace Crates**: Specialized modules for every scientific computing domain
 - ✅ **81,100+ Public API Items**: Extensive, well-documented API surface
 - ✅ **Near-complete implementation**: Minimal stubs remaining across all modules
 - ✅ **Pure Rust by Default**: OxiBLAS, OxiFFT, oxiarc-* - zero C/Fortran dependencies
 - ✅ **Zero Warnings Policy**: Clean build with 0 compilation errors, 0 clippy warnings, 0 rustdoc warnings
-- 📅 **Release Date**: December 9, 2026
+- 📅 **Release Date**: December 26, 2026
+
+**What's New in 0.6.7** — Matrix Products That Are Right at Every Size:
+
+- **scirs2-core**: the blocked matrix product (`f32::simd_gemm`, `simd_matrix_multiply_f32`/`_f64`, `blocked_gemm_f32`/`_f64`; feature `simd`) returned wrong results without an error when the inner dimension was larger than one block: above 128 (`f32`) or 64 (`f64`) on ordinary x86-64 builds, above 256 or 128 on ARM. **Results computed with these functions above those sizes have to be computed again.** Products whose inner dimension is no multiple of the block are 5 to 13 times faster now.
+- **scirs2-linalg / scirs2-neural**: `simd_ops::{simd_matmul_f32, simd_gemm_f32, simd_matmul_optimized_f32}` and `linalg::batch_matmul` had the same fault through `scirs2-core`; `linalg::batch_matmul_backward` also returned a wrong gradient for the first factor from 64 elements on.
+- **scirs2-stats**: `AdvancedMultivariateAnalysis::fit`, which returned fixed numbers for every data set, is an error now that names the implementations that exist.
+- **scirs2-transform**: `TSNE` (its pictures had nothing to do with the data) and `KernelPCA` (projections with a wrong scale) are repaired and compared with scikit-learn; so is `trustworthiness`.
+- **scirs2-stats / scirs2-linalg**: the explained variance ratio of `multivariate::PCA` and `lowrank::pca` counts the variance that is left out; the randomized solver works with more samples than features, and `IncrementalPCA` with more than one batch.
+- **Validation**: 39,853 tests pass with `--all-features` (38,068 with default features) plus 5,172 doc-tests on macOS (Apple M3), and 39,162 (37,439) on Linux (ARM64, without `scirs2-python` and `scirs2-datasets`), 0 failures; the x86-64 code is compiled and linted, and its matrix kernels were run in emulation (SSE and AVX2); clippy / rustdoc `-D warnings`, rustfmt, the policy check and `cargo deny` bans are clean, and `cargo publish --workspace --dry-run` verified all 30 publishable crates.
+
+See [CHANGELOG.md](CHANGELOG.md) `[0.6.7]` for the complete list.
 
 **What's New in 0.6.6** — Numerical Accuracy and wasm32 Buildability:
 
@@ -334,7 +345,7 @@ SciRS2 is a large-scale scientific computing ecosystem with comprehensive covera
 - **📊 Total Lines**: ~4.5M lines across all files (Rust, Python, Julia, TOML, Markdown, etc.)
 - **🦀 Rust Code**: ~3.13M SLoC across 8,152 files (tokei measured)
 - **📝 Documentation**: Comprehensive comment lines + embedded Markdown in Rust docs
-- **🧪 Testing**: 39,778 tests (all-features) / 37,989 (default-features) + 5,172 doc-tests passing — workspace-wide via `cargo nextest`
+- **🧪 Testing**: 39,853 tests (all-features) / 38,068 (default-features) + 5,172 doc-tests passing — workspace-wide via `cargo nextest`
 - **📦 Modules**: 29 workspace crates covering scientific computing, machine learning, and AI
 - **🔌 Public API**: 80,800+ public API items across all crates
 - **🏗️ Development Effort**: Estimated 89+ months with 136 developers (COCOMO model)
@@ -416,29 +427,38 @@ The core module (scirs2-core) provides several advanced features that are levera
 ### GPU Acceleration
 
 ```rust
-use scirs2_core::gpu::{GpuContext, GpuBackend, GpuBuffer};
+// needs the feature "gpu" of scirs2-core
+use scirs2_core::gpu::{GpuBackend, GpuContext, GpuError};
 
-// Create a GPU context with the default backend
+// Create a context with the default backend, which is the CPU fallback
 let ctx = GpuContext::new(GpuBackend::default())?;
 
-// Allocate memory on the GPU
-let mut buffer = ctx.create_buffer::<f32>(1024);
+// Allocate buffers
+let a = ctx.create_buffer_from_slice(&[1.0_f32, 2.0, 3.0, 4.0]);
+let b = ctx.create_buffer_from_slice(&[10.0_f32, 20.0, 30.0, 40.0]);
+let result = ctx.create_buffer::<f32>(4);
 
-// Execute a computation
+// Execute a computation: the built-in kernel "vector_add"
 ctx.execute(|compiler| {
-    let kernel = compiler.compile(kernel_code)?;
-    kernel.set_buffer(0, &mut buffer);
-    kernel.dispatch([1024, 1, 1]);
-    Ok(())
+    let kernel = compiler.compile_kernel::<f32, f32>("vector_add")?;
+    kernel.set_buffer("a", &a);
+    kernel.set_buffer("b", &b);
+    kernel.set_buffer("result", &result);
+    kernel.dispatch([1, 1, 1]);
+    Ok::<(), GpuError>(())
 })?;
+println!("{:?}", result.to_vec()); // [11.0, 22.0, 33.0, 44.0]
 ```
 
 ### Memory Management
 
 ```rust
+// needs the feature "memory_management" of scirs2-core
 use scirs2_core::memory::{ChunkProcessor2D, BufferPool, ZeroCopyView};
+use scirs2_core::ndarray::Array2;
 
 // Process large arrays in chunks
+let large_array = Array2::<f64>::zeros((4000, 3000));
 let mut processor = ChunkProcessor2D::new(&large_array, (1000, 1000));
 processor.process_chunks(|chunk, coords| {
     // Process each chunk...
@@ -473,7 +493,7 @@ Profiler::global().lock().unwrap().print_report();
 
 Each module has its own README with detailed documentation and is available on crates.io.
 
-### Complete Crate Reference (v0.6.6)
+### Complete Crate Reference (v0.6.7)
 
 | Crate | Description | docs.rs |
 |-------|-------------|---------|
@@ -633,7 +653,7 @@ SciRS2 follows the COOLJAPAN Pure Rust Policy. All default dependencies are 100%
 
 ### System Dependencies
 
-**v0.6.6 uses Pure Rust dependencies only - No system libraries required!** 🎉
+**v0.6.7 uses Pure Rust dependencies only - No system libraries required!** 🎉
 
 SciRS2 is **100% Pure Rust** with OxiBLAS (Pure Rust BLAS/LAPACK implementation). You don't need to install:
 - ❌ OpenBLAS
@@ -655,7 +675,7 @@ SciRS2 and all its modules are available on [crates.io](https://crates.io/crates
 ```toml
 # Add the main integration crate for all functionality
 [dependencies]
-scirs2 = "0.6.6"
+scirs2 = "0.6.7"
 ```
 
 Or include only the specific modules you need:
@@ -663,16 +683,16 @@ Or include only the specific modules you need:
 ```toml
 [dependencies]
 # Core utilities
-scirs2-core = "0.6.6"
+scirs2-core = "0.6.7"
 
 # Scientific computing modules
-scirs2-linalg = "0.6.6"
-scirs2-stats = "0.6.6"
-scirs2-optimize = "0.6.6"
+scirs2-linalg = "0.6.7"
+scirs2-stats = "0.6.7"
+scirs2-optimize = "0.6.7"
 
 # AI/ML modules
-scirs2-neural = "0.6.6"
-scirs2-autograd = "0.6.6"
+scirs2-neural = "0.6.7"
+scirs2-autograd = "0.6.7"
 # Note: For ML optimization algorithms, use the independent OptiRS project
 ```
 
@@ -683,28 +703,27 @@ scirs2-autograd = "0.6.6"
 ```rust
 // Using the main integration crate
 use scirs2::prelude::*;
-use ndarray::Array2;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create a matrix
     let a = Array2::from_shape_vec((3, 3), vec![
         1.0, 2.0, 3.0,
         4.0, 5.0, 6.0,
-        7.0, 8.0, 9.0
+        7.0, 8.0, 10.0
     ])?;
     
     // Perform matrix operations
-    let (u, s, vt) = scirs2::linalg::decomposition::svd(&a)?;
+    let (u, s, vt) = scirs2::linalg::svd(&a.view(), true, None)?;
     
     println!("Singular values: {:.4?}", s);
     
     // Compute the condition number
-    let cond = scirs2::linalg::basic::condition(&a, None)?;
+    let cond = scirs2::linalg::cond(&a.view(), None, None)?;
     println!("Condition number: {:.4}", cond);
     
     // Generate random samples from a distribution
     let normal = scirs2::stats::distributions::normal::Normal::new(0.0, 1.0)?;
-    let samples = normal.random_sample(5, None)?;
+    let samples = normal.rvs(5)?;
     println!("Random samples: {:.4?}", samples);
     
     Ok(())
@@ -714,29 +733,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #### Neural Network Example
 
 ```rust
-use scirs2_neural::layers::{Dense, Layer};
-use scirs2_neural::activations::{ReLU, Sigmoid};
-use scirs2_neural::models::sequential::Sequential;
-use scirs2_neural::losses::mse::MSE;
-use scirs2_neural::optimizers::sgd::SGD;
-use ndarray::{Array, Array2};
+use scirs2_core::ndarray::Array2;
+use scirs2_core::random::rng;
+use scirs2_neural::layers::{Dense, Layer, Sequential};
+use scirs2_neural::losses::{Loss, MeanSquaredError};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut rng = rng();
+
     // Create a simple feedforward neural network
-    let mut model = Sequential::new();
+    let mut model = Sequential::<f64>::new();
     
-    // Add layers
-    model.add(Dense::new(2, 8)?);
-    model.add(ReLU::new());
-    model.add(Dense::new(8, 4)?);
-    model.add(ReLU::new());
-    model.add(Dense::new(4, 1)?);
-    model.add(Sigmoid::new());
+    // Add layers (inputs, outputs, activation)
+    model.add(Dense::new(2, 8, Some("relu"), &mut rng)?);
+    model.add(Dense::new(8, 4, Some("relu"), &mut rng)?);
+    model.add(Dense::new(4, 1, Some("sigmoid"), &mut rng)?);
     
-    // Compile the model
-    let loss = MSE::new();
-    let optimizer = SGD::new(0.01);
-    model.compile(loss, optimizer);
+    let loss = MeanSquaredError::new();
     
     // Create dummy data
     let x = Array2::from_shape_vec((4, 2), vec![
@@ -744,20 +757,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         0.0, 1.0,
         1.0, 0.0,
         1.0, 1.0
-    ])?;
+    ])?.into_dyn();
     
     let y = Array2::from_shape_vec((4, 1), vec![
         0.0,
         1.0,
         1.0,
         0.0
-    ])?;
+    ])?.into_dyn();
     
-    // Train the model
-    model.fit(&x, &y, 1000, Some(32), Some(true));
+    // Train the model: 1000 steps of gradient descent with learning rate 0.5
+    for _ in 0..1000 {
+        let output = model.forward(&x)?;
+        let gradient = loss.backward(&output, &y)?;
+        model.backward(&x, &gradient)?;
+        model.update(0.5)?;
+    }
     
     // Make predictions
-    let predictions = model.predict(&x);
+    let predictions = model.forward(&x)?;
     println!("Predictions: {:.4?}", predictions);
     
     Ok(())
@@ -767,22 +785,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #### GPU-Accelerated Example
 
 ```rust
-use scirs2_core::gpu::{GpuContext, GpuBackend};
-use scirs2_linalg::batch::matrix_multiply_gpu;
-use ndarray::Array3;
+// needs the feature "array_protocol_wgpu" of scirs2-core; returns an error without a GPU adapter
+use scirs2_core::array_protocol::gpu_ndarray::GpuNdarray;
+use scirs2_core::ndarray::Array3;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Create GPU context
-    let ctx = GpuContext::new(GpuBackend::default())?;
-    
     // Create batch of matrices (batch_size x m x n)
     let a_batch = Array3::<f32>::ones((64, 128, 256));
     let b_batch = Array3::<f32>::ones((64, 256, 64));
     
-    // Perform batch matrix multiplication on GPU
-    let result = matrix_multiply_gpu(&ctx, &a_batch, &b_batch)?;
+    // Multiply the pairs on the GPU, one after the other
+    let mut results = Vec::new();
+    for (a, b) in a_batch.outer_iter().zip(b_batch.outer_iter()) {
+        let a = GpuNdarray::from_data(&a.iter().copied().collect::<Vec<_>>(), a.shape().to_vec())?;
+        let b = GpuNdarray::from_data(&b.iter().copied().collect::<Vec<_>>(), b.shape().to_vec())?;
+        results.push(a.matmul(&b)?.to_ndarray()?);
+    }
     
-    println!("Batch matrix multiply result shape: {:?}", result.shape());
+    println!("{} results of shape {:?}", results.len(), results[0].shape()); // 64 results of shape [128, 64]
     
     Ok(())
 }
@@ -790,15 +810,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Platform Compatibility
 
-SciRS2 v0.6.6 (December 9, 2026) has been tested on the following platforms:
+SciRS2 has been tested on the following platforms (the version is the last one tested there):
 
 ### ✅ Fully Supported Platforms
 
 | Platform | Architecture | Test Status | Notes |
 |----------|-------------|-------------|-------|
-| **macOS** | Apple M3 (ARM64) | ✅ All tests passing (39,778 tests, all-features) | macOS 15.6.1, 24GB RAM |
-| **Linux** | x86_64 | ✅ All tests passing (39,778 tests, all-features) | With required dependencies |
-| **Linux + CUDA** | x86_64 + NVIDIA GPU | ✅ All tests passing (39,778 tests, all-features) | CUDA support enabled |
+| **macOS** | Apple M3 (ARM64) | ✅ v0.6.7: all tests passing (39,853 tests, all-features) | macOS 27.3, 24GB RAM |
+| **Linux** | ARM64 | ✅ v0.6.7: all tests passing (39,162 tests, all-features) | Debian 13 in a container, without `scirs2-python` and `scirs2-datasets` |
+| **Linux** | x86_64 | ✅ v0.6.7: compiled and linted with all features; the matrix kernels ran in emulation (SSE, AVX2) | The whole test suite was last run there with an earlier version |
+| **Linux + CUDA** | x86_64 + NVIDIA GPU | Tested with an earlier version, not with v0.6.7 | CUDA support enabled |
 
 ### ⚠️ Partially Supported Platforms
 
@@ -812,7 +833,7 @@ SciRS2 v0.6.6 (December 9, 2026) has been tested on the following platforms:
 To run the full test suite with all features:
 ```bash
 # No system dependencies required - Pure Rust!
-cargo nextest run --nff --all-features  # 39,778 tests
+cargo nextest run --nff --all-features  # 39,853 tests
 ```
 
 #### Windows
@@ -839,7 +860,7 @@ cargo install cargo-nextest
 cargo nextest run --nff --all-features
 ```
 
-## Current Status (v0.6.6 - Released December 9, 2026)
+## Current Status (v0.6.7 - Released December 26, 2026)
 
 ### 🎉 Production-Ready Features
 
@@ -868,7 +889,7 @@ cargo nextest run --nff --all-features
   - Clustering (K-means, hierarchical, DBSCAN)
 - **AI/ML Infrastructure**: Automatic differentiation (with fixed optimizers), neural networks, graph processing, computer vision, time series
 - **Data I/O**: MATLAB, HDF5, NetCDF, Parquet, Arrow, CSV, image formats
-- **Production Quality**: 39,778 tests (all-features) / 37,989 (default-features) + 5,172 doc-tests, zero warnings policy, comprehensive error handling
+- **Production Quality**: 39,853 tests (all-features) / 38,068 (default-features) + 5,172 doc-tests, zero warnings policy, comprehensive error handling
 
 #### New in v0.4.0
 - ✨ **Massive Feature Expansion**: 39 waves of development adding 200+ major features
@@ -880,9 +901,9 @@ cargo nextest run --nff --all-features
 - ✨ **Statistics**: Conformal prediction (CQR/RAPS/Mondrian), Bayesian NNs, INLA, ADVI/Laplace/SWAG
 - ✨ **Zero Warnings**: 60+ clippy warnings fixed, 0 errors, 0 warnings, 0 rustdoc warnings
 
-### Stable Modules (Production Ready — v0.6.6)
+### Stable Modules (Production Ready — v0.6.7)
 
-All 29 workspace crates are production-ready with comprehensive test coverage (39,778 tests all-features, 37,989 default-features, + 5,172 doc-tests).
+All 29 workspace crates are production-ready with comprehensive test coverage (39,853 tests all-features, 38,068 default-features, + 5,172 doc-tests).
 
 #### Core Scientific Computing Modules
 - **Linear Algebra** (`scirs2-linalg`): Full decompositions, iterative solvers (GMRES/PCG/BiCGStab/MINRES), tensor decompositions, matrix functions, control theory
@@ -939,10 +960,10 @@ All SciRS2 modules are available on crates.io. Add the modules you need to your 
 
 ```toml
 [dependencies]
-scirs2 = "0.6.6"  # Core library with all modules
+scirs2 = "0.6.7"  # Core library with all modules
 # Or individual modules:
-scirs2-linalg = "0.6.6"  # Linear algebra
-scirs2-stats = "0.6.6"   # Statistics
+scirs2-linalg = "0.6.7"  # Linear algebra
+scirs2-stats = "0.6.7"   # Statistics
 # ... and more
 ```
 
@@ -1001,8 +1022,8 @@ use num_complex::Complex;
 
 // ✅ REQUIRED in non-core crates
 use scirs2_core::random::*;
-use scirs2_core::array::*;
-use scirs2_core::complex::*;
+use scirs2_core::ndarray::*;
+use scirs2_core::numeric::*; // Complex, Float, Zero, One, ...
 ```
 
 This policy ensures ecosystem consistency and enables better optimization across the entire SciRS2 framework.
@@ -1017,9 +1038,9 @@ For detailed development plans, upcoming features, and contribution opportunitie
 
 ## Development Branch Status
 
-**Current Branch**: `0.6.6` (released December 9, 2026)
+**Current Branch**: `0.6.7` (released December 26, 2026)
 
-**Release Status**: All major features through v0.6.6 have been implemented and tested (Waves 53–78, plus the 0.6.0 CUDA-decentralization, 0.6.1 hardening, 0.6.2 Pure-Rust dependency-elimination, 0.6.3 Windows-compatibility hardening, 0.6.4 wasm32 follow-up fix, 0.6.5 ignore-audit bug-hunt, and 0.6.6 numerical-accuracy / wasm32-buildability cycles):
+**Release Status**: All major features through v0.6.7 have been implemented and tested (Waves 53–78, plus the 0.6.0 CUDA-decentralization, 0.6.1 hardening, 0.6.2 Pure-Rust dependency-elimination, 0.6.3 Windows-compatibility hardening, 0.6.4 wasm32 follow-up fix, 0.6.5 ignore-audit bug-hunt, 0.6.6 numerical-accuracy / wasm32-buildability, and 0.6.7 matrix-product cycles):
 - ✅ 29 workspace crates fully implemented
 - ✅ 78 waves of development completed
 - ✅ Flash Attention 2, QAT, ONNX export, LoRA/DoRA/GPTQ in neural
@@ -1028,8 +1049,8 @@ For detailed development plans, upcoming features, and contribution opportunitie
 - ✅ NUMA-aware `par_map_chunks`, lock-free data structures, GpuNdarray<f32>
 - ✅ WebGPU/WASM backend, conformal prediction, Bayesian NNs
 - ✅ Complete EML-IR CAS: canonicalize, e-graphs, SMT (OxiZ), JIT, GPU eval, diffgeom, ALiBi
-- ✅ Pure-Rust `oxicuda-*` CUDA backend across 10 crates (0.6.0), real model-serving codegen + DLPack safety fixes (0.6.1), hdf5/tracy/libnuma/opencl3 C-dependency removal (0.6.2), Windows heap-corruption/stack-overflow/path-validation fixes (0.6.3), oxifft wasm32-threading compile-error fix enabling scirs2-wasm/scirs2 meta-crate to resume publishing (0.6.4), full `#[ignore]`-legitimacy audit fixing autograd's mostly-dead-code live backward pass (0.6.5), double-precision special-function / distribution kernels, a SciPy-parity interpolation hardening pass, and wasm32 buildability of every library crate (0.6.6)
-- ✅ 39,778 tests (all-features) / 37,989 (default-features) + 5,172 doc-tests passing
+- ✅ Pure-Rust `oxicuda-*` CUDA backend across 10 crates (0.6.0), real model-serving codegen + DLPack safety fixes (0.6.1), hdf5/tracy/libnuma/opencl3 C-dependency removal (0.6.2), Windows heap-corruption/stack-overflow/path-validation fixes (0.6.3), oxifft wasm32-threading compile-error fix enabling scirs2-wasm/scirs2 meta-crate to resume publishing (0.6.4), full `#[ignore]`-legitimacy audit fixing autograd's mostly-dead-code live backward pass (0.6.5), double-precision special-function / distribution kernels, a SciPy-parity interpolation hardening pass, and wasm32 buildability of every library crate (0.6.6), blocked matrix products and gradients that are right at every size (0.6.7)
+- ✅ 39,853 tests (all-features) / 38,068 (default-features) + 5,172 doc-tests passing
 - ✅ Zero warnings policy maintained (clippy, rustdoc, compilation)
 - ✅ 81,100+ public API items documented
 
@@ -1060,7 +1081,7 @@ All platforms benefit from:
 - Pure Rust BLAS/LAPACK (OxiBLAS) - no system library installation required
 - Pure Rust FFT (OxiFFT) - FFTW-comparable performance without C dependencies
 - Zero-allocation SIMD operations for high performance
-- Comprehensive test coverage (39,778 tests all-features, 37,989 default-features, + 5,172 doc-tests passing)
+- Comprehensive test coverage (39,853 tests all-features, 38,068 default-features, + 5,172 doc-tests passing)
 
 ### Module-Specific Notes
 
@@ -1078,6 +1099,14 @@ All platforms benefit from:
 #### scirs2-optimize / scirs2-stats / scirs2-special
 - 🚧 **Active Development**: These modules have ongoing compilation fixes and enhancements
 - ℹ️ Some features may be incomplete or in testing phase
+
+#### Known issues in 0.6.7
+Found while 0.6.7 was checked; they are older than this version and are not repaired in it. [CHANGELOG.md](CHANGELOG.md) has the measurements.
+- `scirs2_linalg::expm` and `logm`: relative error of up to 1e-3 and 2e-3 against SciPy
+- `scirs2_linalg::cond`: a small number instead of infinity for a singular matrix
+- `scirs2_stats::multivariate::FactorAnalysis::fit`: ends with an error
+- `scirs2_neural::models::Sequential::fit` and `scirs2_neural::distillation::distill`: change no weight
+- `scirs2_core::gpu::GpuBackend::default()`: the CPU fallback (`GpuNdarray` uses the GPU)
 
 ### Delivered in v0.4.0 (Previously Planned)
 All items from the v0.4.0 roadmap have been implemented:
@@ -1112,7 +1141,7 @@ See [TODO.md](TODO.md) for the complete development roadmap.
 - Specialized hardware support (FPGA, ASIC) uses mock implementations when hardware is not present
 
 ### Test Coverage
-- Total tests: 39,778 passing across all modules with `--all-features` (37,989 with default features; plus 5,172 doc-tests)
+- Total tests: 39,853 passing across all modules with `--all-features` (38,068 with default features; plus 5,172 doc-tests)
 - Regular CI tests: All passing ✅
 - Performance tests: Included in full test suite (run with `--all-features`)
 
@@ -1371,7 +1400,7 @@ If you use SciRS2 in your research, please cite:
   author = {{COOLJAPAN OU (Team KitaSan)}},
   year = {2026},
   url = {https://github.com/cool-japan/scirs},
-  version = {0.6.6}
+  version = {0.6.7}
 }
 ```
 

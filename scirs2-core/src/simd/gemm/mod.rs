@@ -60,8 +60,9 @@
 //! for jc = 0:NC:N              // L3: columns of B
 //!     for pc = 0:KC:K          // L2: inner dimension
 //!         for ic = 0:MC:M      // L3: rows of A
-//!             pack B[KC x NR]
+//!             pack A[MC x KC]
 //!             for jr = 0:NR:NC  // Micro-panel width
+//!                 pack B[KC x NR]
 //!                 for ir = 0:MR:MC  // Micro-panel height
 //!                     micro_kernel: C[MR x NR] += A[MR x KC] * B[KC x NR]
 //! ```
