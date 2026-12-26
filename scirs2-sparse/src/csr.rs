@@ -751,10 +751,30 @@ impl CsrMatrix<f64> {
         let mut result = vec![0.0; self.rows];
 
         for (row_idx, result_val) in result.iter_mut().enumerate() {
-            for j in self.indptr[row_idx]..self.indptr[row_idx + 1] {
-                let col_idx = self.indices[j];
-                *result_val += self.data[j] * vec[col_idx];
+            let start = self.indptr[row_idx];
+            let end = self.indptr[row_idx + 1];
+            let row_data = &self.data[start..end];
+            let row_cols = &self.indices[start..end];
+
+            let mut s0 = 0.0;
+            let mut s1 = 0.0;
+            let mut s2 = 0.0;
+            let mut s3 = 0.0;
+
+            let mut dc = row_data.chunks_exact(4);
+            let mut cc = row_cols.chunks_exact(4);
+            for (d, c) in dc.by_ref().zip(cc.by_ref()) {
+                s0 += d[0] * vec[c[0]];
+                s1 += d[1] * vec[c[1]];
+                s2 += d[2] * vec[c[2]];
+                s3 += d[3] * vec[c[3]];
             }
+
+            let mut sum = (s0 + s1) + (s2 + s3);
+            for (&dv, &cv) in dc.remainder().iter().zip(cc.remainder().iter()) {
+                sum += dv * vec[cv];
+            }
+            *result_val = sum;
         }
 
         Ok(result)
@@ -1094,6 +1114,35 @@ mod tests {
             Err(crate::error::SparseError::ComputationError(_))
             | Err(crate::error::SparseError::OperationNotSupported(_)) => {}
             Err(e) => panic!("Unexpected error in generic GPU SpMV: {:?}", e),
+        }
+    }
+
+    #[test]
+    fn test_csr_dot_varied_row_lengths() {
+        // Cover row lengths 0, 1, 2, 3, 4, 5, 7, 11, 16 to exercise 4-way chunks and tails.
+        let row_lens = [0usize, 1, 2, 3, 4, 5, 7, 11, 16];
+        let cols = 20usize;
+        let mut rows_i = Vec::new();
+        let mut cols_i = Vec::new();
+        let mut vals = Vec::new();
+        for (r, &len) in row_lens.iter().enumerate() {
+            for k in 0..len {
+                rows_i.push(r);
+                cols_i.push((r * 3 + k) % cols);
+                vals.push(((r * 7 + k * 5) % 19) as f64 * 0.25 - 2.0);
+            }
+        }
+        let m = CsrMatrix::new(vals, rows_i, cols_i, (row_lens.len(), cols))
+            .expect("Operation failed");
+        let x: Vec<f64> = (0..cols).map(|i| (i as f64) * 0.5 - 3.0).collect();
+        let y = m.dot(&x).expect("Operation failed");
+        assert_eq!(y.len(), row_lens.len());
+        for (r, &yr) in y.iter().enumerate() {
+            let mut expected = 0.0;
+            for j in m.indptr[r]..m.indptr[r + 1] {
+                expected += m.data[j] * x[m.indices[j]];
+            }
+            assert_relative_eq!(yr, expected, epsilon = 1e-12);
         }
     }
 }
