@@ -756,23 +756,10 @@ impl CsrMatrix<f64> {
             let row_data = &self.data[start..end];
             let row_cols = &self.indices[start..end];
 
-            let mut s0 = 0.0;
-            let mut s1 = 0.0;
-            let mut s2 = 0.0;
-            let mut s3 = 0.0;
-
-            let mut dc = row_data.chunks_exact(4);
-            let mut cc = row_cols.chunks_exact(4);
-            for (d, c) in dc.by_ref().zip(cc.by_ref()) {
-                s0 += d[0] * vec[c[0]];
-                s1 += d[1] * vec[c[1]];
-                s2 += d[2] * vec[c[2]];
-                s3 += d[3] * vec[c[3]];
-            }
-
-            let mut sum = (s0 + s1) + (s2 + s3);
-            for (&dv, &cv) in dc.remainder().iter().zip(cc.remainder().iter()) {
-                sum += dv * vec[cv];
+            // Keep the stored order so cancellation behaves like the scalar loop.
+            let mut sum = 0.0;
+            for (&value, &col) in row_data.iter().zip(row_cols) {
+                sum += value * vec[col];
             }
             *result_val = sum;
         }
@@ -1118,8 +1105,19 @@ mod tests {
     }
 
     #[test]
+    fn test_csr_dot_cancellation() {
+        let m = CsrMatrix::new(
+            vec![1e16, 1.0, -1e16, 1.0],
+            vec![0, 0, 0, 0],
+            vec![0, 1, 2, 3],
+            (1, 4),
+        )
+        .expect("valid row");
+        assert_eq!(m.dot(&[1.0; 4]).expect("compatible vector"), vec![1.0]);
+    }
+
+    #[test]
     fn test_csr_dot_varied_row_lengths() {
-        // Cover row lengths 0, 1, 2, 3, 4, 5, 7, 11, 16 to exercise 4-way chunks and tails.
         let row_lens = [0usize, 1, 2, 3, 4, 5, 7, 11, 16];
         let cols = 20usize;
         let mut rows_i = Vec::new();
@@ -1132,8 +1130,8 @@ mod tests {
                 vals.push(((r * 7 + k * 5) % 19) as f64 * 0.25 - 2.0);
             }
         }
-        let m = CsrMatrix::new(vals, rows_i, cols_i, (row_lens.len(), cols))
-            .expect("Operation failed");
+        let m =
+            CsrMatrix::new(vals, rows_i, cols_i, (row_lens.len(), cols)).expect("Operation failed");
         let x: Vec<f64> = (0..cols).map(|i| (i as f64) * 0.5 - 3.0).collect();
         let y = m.dot(&x).expect("Operation failed");
         assert_eq!(y.len(), row_lens.len());
@@ -1142,7 +1140,7 @@ mod tests {
             for j in m.indptr[r]..m.indptr[r + 1] {
                 expected += m.data[j] * x[m.indices[j]];
             }
-            assert_relative_eq!(yr, expected, epsilon = 1e-12);
+            assert_eq!(yr.to_bits(), expected.to_bits());
         }
     }
 }
