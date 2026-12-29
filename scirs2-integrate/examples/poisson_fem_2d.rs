@@ -28,8 +28,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  - {} triangular elements", mesh.elements.len());
     println!("  - {} boundary edges", mesh.boundary_edges.len());
 
-    // Source term: -2π² sin(πx) sin(πy)
-    let source_term = |x: f64, y: f64| -> f64 { -2.0 * PI * PI * (PI * x).sin() * (PI * y).sin() };
+    // The solver solves -∇²u = f; f = 2π² sin(πx) sin(πy) belongs to u = sin(πx) sin(πy)
+    let source_term = |x: f64, y: f64| -> f64 { 2.0 * PI * PI * (PI * x).sin() * (PI * y).sin() };
 
     // Boundary conditions: u = 0 on all boundaries (Dirichlet)
     let bcs = vec![

@@ -13,150 +13,8 @@
 //! - **Kernel Inception Distance (KID)** — unbiased MMD estimator computed on
 //!   random subsets to reduce variance.
 
+use crate::covariance_overlap::{trace_sqrt_product, Covariance};
 use crate::error::{MetricsError, Result};
-
-// ---------------------------------------------------------------------------
-// Internal matrix helpers (pure Rust, no external linalg dependency)
-// ---------------------------------------------------------------------------
-
-/// Matrix–vector product: `A x`, where A is `m×n` stored row-major and x has length n.
-fn mat_vec(a: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
-    a.iter()
-        .map(|row| row.iter().zip(x.iter()).map(|(a, b)| a * b).sum())
-        .collect()
-}
-
-/// Frobenius inner product Tr(A^T B) = Σ_{ij} A[i][j]*B[i][j].
-fn trace_product(a: &[Vec<f64>], b: &[Vec<f64>]) -> f64 {
-    a.iter()
-        .zip(b.iter())
-        .flat_map(|(ra, rb)| ra.iter().zip(rb.iter()).map(|(x, y)| x * y))
-        .sum()
-}
-
-/// Compute the matrix square root of a symmetric positive semi-definite matrix
-/// using the eigendecomposition approximated by power-iteration-based Jacobi sweeps.
-///
-/// The algorithm iterates Jacobi rotations until off-diagonal elements are
-/// negligible, then computes sqrt of eigenvalues and reconstructs.
-///
-/// For the FID formula we only need Tr(sqrt(Σ1 Σ2)); we compute it as
-/// Tr(sqrt(Σ1^{1/2} Σ2 Σ1^{1/2})) which avoids a full matrix square root when
-/// the dimension is small.  For clarity we expose a general `matrix_sqrt` here.
-fn symmetric_matrix_sqrt(m: &[Vec<f64>]) -> Result<Vec<Vec<f64>>> {
-    let n = m.len();
-    if n == 0 {
-        return Ok(vec![]);
-    }
-    // Validate square.
-    for (i, row) in m.iter().enumerate() {
-        if row.len() != n {
-            return Err(MetricsError::InvalidInput(format!(
-                "matrix row {i} has length {} but expected {n}",
-                row.len()
-            )));
-        }
-    }
-
-    // Copy into a working matrix.
-    let mut a: Vec<Vec<f64>> = m.to_vec();
-    // Accumulate eigenvector matrix V starting as identity.
-    let mut v: Vec<Vec<f64>> = (0..n)
-        .map(|i| {
-            let mut row = vec![0.0_f64; n];
-            row[i] = 1.0;
-            row
-        })
-        .collect();
-
-    // Jacobi iterations (convergence for symmetric matrices).
-    for _ in 0..200 {
-        // Find the off-diagonal element with largest absolute value.
-        let mut max_val = 0.0_f64;
-        let mut p = 0;
-        let mut q = 1;
-        for i in 0..n {
-            for j in (i + 1)..n {
-                let v_abs = a[i][j].abs();
-                if v_abs > max_val {
-                    max_val = v_abs;
-                    p = i;
-                    q = j;
-                }
-            }
-        }
-        if max_val < 1e-14 {
-            break;
-        }
-
-        // Compute rotation angle.
-        let theta = if (a[p][p] - a[q][q]).abs() < 1e-14 {
-            std::f64::consts::PI / 4.0
-        } else {
-            0.5 * ((2.0 * a[p][q]) / (a[p][p] - a[q][q])).atan()
-        };
-        let c = theta.cos();
-        let s = theta.sin();
-
-        // Apply rotation to a.
-        let mut a_new = a.clone();
-        a_new[p][p] = c * c * a[p][p] + 2.0 * s * c * a[p][q] + s * s * a[q][q];
-        a_new[q][q] = s * s * a[p][p] - 2.0 * s * c * a[p][q] + c * c * a[q][q];
-        a_new[p][q] = 0.0;
-        a_new[q][p] = 0.0;
-        for k in 0..n {
-            if k != p && k != q {
-                a_new[p][k] = c * a[p][k] + s * a[q][k];
-                a_new[k][p] = a_new[p][k];
-                a_new[q][k] = -s * a[p][k] + c * a[q][k];
-                a_new[k][q] = a_new[q][k];
-            }
-        }
-        a = a_new;
-
-        // Apply rotation to v.
-        for k in 0..n {
-            let vkp = v[k][p];
-            let vkq = v[k][q];
-            v[k][p] = c * vkp + s * vkq;
-            v[k][q] = -s * vkp + c * vkq;
-        }
-    }
-
-    // Eigenvalues are diagonal of a; clamp negatives (numerical error).
-    let eigenvalues: Vec<f64> = (0..n).map(|i| a[i][i].max(0.0)).collect();
-    let sqrt_eigenvalues: Vec<f64> = eigenvalues.iter().map(|&e| e.sqrt()).collect();
-
-    // Reconstruct: A^{1/2} = V diag(sqrt(lambda)) V^T.
-    let mut result: Vec<Vec<f64>> = vec![vec![0.0_f64; n]; n];
-    for i in 0..n {
-        for j in 0..n {
-            let mut s = 0.0_f64;
-            for k in 0..n {
-                s += v[i][k] * sqrt_eigenvalues[k] * v[j][k];
-            }
-            result[i][j] = s;
-        }
-    }
-
-    Ok(result)
-}
-
-/// Matrix multiply: C = A B, where A is `m×k` and B is `k×n`.
-fn mat_mul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let m = a.len();
-    let k = if m == 0 { 0 } else { a[0].len() };
-    let nn = if b.is_empty() { 0 } else { b[0].len() };
-    let mut c = vec![vec![0.0_f64; nn]; m];
-    for i in 0..m {
-        for j in 0..nn {
-            for l in 0..k {
-                c[i][j] += a[i][l] * b[l][j];
-            }
-        }
-    }
-    c
-}
 
 // ---------------------------------------------------------------------------
 // Inception Score (approximate)
@@ -174,9 +32,9 @@ fn mat_mul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
 ///
 /// # Arguments
 /// * `probs`  — slice of per-sample probability vectors; each must sum to ~1 and
-///              have the same length (number of classes).
+///   have the same length (number of classes).
 /// * `n_splits` — number of random splits used to estimate the mean and standard
-///                deviation of IS (typically 10).
+///   deviation of IS (typically 10).
 ///
 /// # Returns
 /// `(IS_mean, IS_std)` — mean and standard deviation over splits.
@@ -255,11 +113,8 @@ pub fn inception_score_approx(probs: &[Vec<f64>], n_splits: usize) -> Result<(f6
         return Ok((1.0, 0.0));
     }
     let mean = is_scores.iter().sum::<f64>() / is_scores.len() as f64;
-    let variance = is_scores
-        .iter()
-        .map(|&s| (s - mean).powi(2))
-        .sum::<f64>()
-        / is_scores.len() as f64;
+    let variance =
+        is_scores.iter().map(|&s| (s - mean).powi(2)).sum::<f64>() / is_scores.len() as f64;
     Ok((mean, variance.sqrt()))
 }
 
@@ -271,19 +126,17 @@ pub fn inception_score_approx(probs: &[Vec<f64>], n_splits: usize) -> Result<(f6
 ///
 /// FD = ||μ₁ - μ₂||² + Tr(Σ₁ + Σ₂ - 2·sqrt(Σ₁·Σ₂))
 ///
-/// This is the standard FID formula.  The matrix square root `sqrt(Σ₁ Σ₂)` is
-/// computed via the identity sqrt(Σ₁ Σ₂) = Σ₁^{1/2} sqrt(Σ₁^{1/2} Σ₂ Σ₁^{1/2}) Σ₁^{-1/2},
-/// which avoids an asymmetric square root.  The trace is invariant under cyclic
-/// permutations, so:
-///
-/// Tr(sqrt(Σ₁ Σ₂)) = Tr(sqrt(Σ₁^{1/2} Σ₂ Σ₁^{1/2}))
+/// This is the standard FID formula. `Tr(sqrt(Σ₁·Σ₂))` is computed as the sum of the singular
+/// values of `K₁ᵀ·K₂` with `Σ₁ = K₁·K₁ᵀ` and `Σ₂ = K₂·K₂ᵀ`, without an iteration that could stop
+/// early. The covariances may be singular. The time grows with the cube of the dimension.
 ///
 /// # Arguments
 /// * `mu1`, `sigma1` — mean and covariance of real features.
 /// * `mu2`, `sigma2` — mean and covariance of generated features.
 ///
 /// # Errors
-/// Returns an error on dimension mismatches or non-square covariance matrices.
+/// Returns an error on dimension mismatches, and if a covariance matrix is not symmetric, not
+/// positive semi-definite, or not finite.
 pub fn frechet_distance(
     mu1: &[f64],
     sigma1: &[Vec<f64>],
@@ -331,12 +184,15 @@ pub fn frechet_distance(
     let trace_sigma1: f64 = (0..d).map(|i| sigma1[i][i]).sum();
     let trace_sigma2: f64 = (0..d).map(|i| sigma2[i][i]).sum();
 
-    // Tr(sqrt(Σ₁ Σ₂)) via Tr(sqrt(Σ₁^{1/2} Σ₂ Σ₁^{1/2})).
-    let sigma1_sqrt = symmetric_matrix_sqrt(sigma1)?;
-    // M = Σ₁^{1/2} Σ₂ Σ₁^{1/2}
-    let m = mat_mul(&mat_mul(&sigma1_sqrt, sigma2), &sigma1_sqrt);
-    let m_sqrt = symmetric_matrix_sqrt(&m)?;
-    let trace_sqrt: f64 = (0..d).map(|i| m_sqrt[i][i]).sum();
+    let covariance = |name, rows: &[Vec<f64>]| Covariance {
+        name,
+        values: rows.concat(),
+    };
+    let trace_sqrt = trace_sqrt_product(
+        d,
+        covariance("sigma1", sigma1),
+        covariance("sigma2", sigma2),
+    )?;
 
     let fd = mean_sq_diff + trace_sigma1 + trace_sigma2 - 2.0 * trace_sqrt;
     // Numerical issues can make fd slightly negative; clamp.
@@ -421,10 +277,14 @@ fn unbiased_mmd_rbf(x: &[Vec<f64>], y: &[Vec<f64>], sigma: f64) -> f64 {
 /// dimensionality.
 pub fn mmd_rbf(x: &[Vec<f64>], y: &[Vec<f64>], sigma: f64) -> Result<f64> {
     if x.is_empty() {
-        return Err(MetricsError::InvalidInput("x must not be empty".to_string()));
+        return Err(MetricsError::InvalidInput(
+            "x must not be empty".to_string(),
+        ));
     }
     if y.is_empty() {
-        return Err(MetricsError::InvalidInput("y must not be empty".to_string()));
+        return Err(MetricsError::InvalidInput(
+            "y must not be empty".to_string(),
+        ));
     }
     if sigma <= 0.0 {
         return Err(MetricsError::InvalidInput(
@@ -582,11 +442,8 @@ pub fn kid_rbf(
     }
 
     let mean = mmd_scores.iter().sum::<f64>() / mmd_scores.len() as f64;
-    let variance = mmd_scores
-        .iter()
-        .map(|&s| (s - mean).powi(2))
-        .sum::<f64>()
-        / mmd_scores.len() as f64;
+    let variance =
+        mmd_scores.iter().map(|&s| (s - mean).powi(2)).sum::<f64>() / mmd_scores.len() as f64;
     Ok((mean, variance.sqrt()))
 }
 
@@ -622,7 +479,10 @@ mod tests {
         // When p(y|x) is the same for all x and equals the marginal, KL=0 → IS=1.
         let probs = vec![vec![0.5, 0.5]; 20];
         let (is_mean, _is_std) = inception_score_approx(&probs, 5).expect("IS failed");
-        assert!((is_mean - 1.0).abs() < 1e-6, "IS should be 1.0, got {is_mean}");
+        assert!(
+            (is_mean - 1.0).abs() < 1e-6,
+            "IS should be 1.0, got {is_mean}"
+        );
     }
 
     #[test]
@@ -637,7 +497,10 @@ mod tests {
             probs.push(vec![0.0, 0.0, 0.0, 1.0]);
         }
         let (is_mean, _is_std) = inception_score_approx(&probs, 2).expect("IS failed");
-        assert!(is_mean > 1.0, "IS for perfect diversity should be > 1, got {is_mean}");
+        assert!(
+            is_mean > 1.0,
+            "IS for perfect diversity should be > 1, got {is_mean}"
+        );
     }
 
     #[test]
@@ -659,7 +522,10 @@ mod tests {
         let mu = vec![1.0, 2.0];
         let sigma = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
         let fd = frechet_distance(&mu, &sigma, &mu, &sigma).expect("FD failed");
-        assert!(fd < 1e-6, "FD of identical Gaussians should be ~0, got {fd}");
+        assert!(
+            fd < 1e-6,
+            "FD of identical Gaussians should be ~0, got {fd}"
+        );
     }
 
     #[test]
@@ -670,7 +536,10 @@ mod tests {
         let fd = frechet_distance(&mu1, &sigma, &mu2, &sigma).expect("FD failed");
         // ||mu1 - mu2||^2 = 1, Tr(sigma1)+Tr(sigma2) - 2*Tr(sqrt(I*I)) = 2+2-4 = 0
         // So FD should be ~1.
-        assert!((fd - 1.0).abs() < 1e-4, "FD with unit mean shift should be ~1, got {fd}");
+        assert!(
+            (fd - 1.0).abs() < 1e-4,
+            "FD with unit mean shift should be ~1, got {fd}"
+        );
     }
 
     #[test]
@@ -691,10 +560,19 @@ mod tests {
         let x: Vec<Vec<f64>> = (0..10).map(|i| vec![i as f64, i as f64]).collect();
         let y = x.clone();
         let mmd = mmd_rbf(&x, &y, 1.0).expect("MMD failed");
-        // MMD of identical samples (unbiased) should be 0 or very close.
-        // Unbiased estimator: kxx + kyy - 2*kxy, with i≠j in xx and yy.
-        // For identical sets the cross term matches, so result ≈ 0.
-        assert!(mmd.abs() < 1e-4, "MMD of identical samples should be ~0, got {mmd}");
+        // The cross term contains the pairs of a sample with itself, the others do not:
+        // 2 (k - 1) / 10 with the mean k of the kernel for different samples.
+        let mut k = 0.0;
+        for i in 0..10_i32 {
+            for j in (0..10).filter(|&j| j != i) {
+                k += (-f64::from((i - j).pow(2))).exp() / 90.0;
+            }
+        }
+        let expected = 2.0 * (k - 1.0) / 10.0;
+        assert!(
+            (mmd - expected).abs() < 1e-14,
+            "{mmd} instead of {expected}"
+        );
     }
 
     #[test]
@@ -703,7 +581,10 @@ mod tests {
         let x: Vec<Vec<f64>> = (0..20).map(|i| vec![(i as f64) * 0.01]).collect();
         let y: Vec<Vec<f64>> = (0..20).map(|i| vec![100.0 + (i as f64) * 0.01]).collect();
         let mmd = mmd_rbf(&x, &y, 1.0).expect("MMD failed");
-        assert!(mmd > 0.0, "MMD of distant samples should be positive, got {mmd}");
+        assert!(
+            mmd > 0.0,
+            "MMD of distant samples should be positive, got {mmd}"
+        );
     }
 
     #[test]
@@ -726,7 +607,10 @@ mod tests {
         let x: Vec<Vec<f64>> = (0..30).map(|i| vec![i as f64 * 0.1]).collect();
         let y = x.clone();
         let (mean, _std) = kid_rbf(&x, &y, 1.0, 5, 10).expect("KID failed");
-        assert!(mean.abs() < 0.1, "KID of identical samples should be near 0, got {mean}");
+        assert!(
+            mean.abs() < 0.1,
+            "KID of identical samples should be near 0, got {mean}"
+        );
     }
 
     #[test]
@@ -740,36 +624,14 @@ mod tests {
     fn test_kid_returns_nonnegative_mean_for_well_separated() {
         // x ≈ N(0,1), y ≈ N(10,1) in 1D
         let x: Vec<Vec<f64>> = (0..20).map(|i| vec![(i as f64 - 10.0) * 0.1]).collect();
-        let y: Vec<Vec<f64>> = (0..20).map(|i| vec![10.0 + (i as f64 - 10.0) * 0.1]).collect();
+        let y: Vec<Vec<f64>> = (0..20)
+            .map(|i| vec![10.0 + (i as f64 - 10.0) * 0.1])
+            .collect();
         let (mean, _) = kid_rbf(&x, &y, 1.0, 4, 10).expect("KID failed");
         // Distributions are far apart; MMD should be positive.
-        assert!(mean > 0.0, "KID for well-separated distributions should be positive, got {mean}");
-    }
-
-    // -----------------------------------------------------------------------
-    // matrix_sqrt sanity check
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_matrix_sqrt_identity() {
-        let id = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
-        let sqrt_id = symmetric_matrix_sqrt(&id).expect("sqrt failed");
-        // sqrt(I) = I
-        for i in 0..2 {
-            for j in 0..2 {
-                let expected = if i == j { 1.0 } else { 0.0 };
-                assert!((sqrt_id[i][j] - expected).abs() < 1e-6,
-                    "sqrt_id[{i}][{j}] = {} expected {expected}", sqrt_id[i][j]);
-            }
-        }
-    }
-
-    #[test]
-    fn test_matrix_sqrt_diagonal() {
-        // sqrt([[4,0],[0,9]]) = [[2,0],[0,3]]
-        let m = vec![vec![4.0, 0.0], vec![0.0, 9.0]];
-        let s = symmetric_matrix_sqrt(&m).expect("sqrt failed");
-        assert!((s[0][0] - 2.0).abs() < 1e-5, "s[0][0]={}", s[0][0]);
-        assert!((s[1][1] - 3.0).abs() < 1e-5, "s[1][1]={}", s[1][1]);
+        assert!(
+            mean > 0.0,
+            "KID for well-separated distributions should be positive, got {mean}"
+        );
     }
 }

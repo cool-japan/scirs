@@ -152,7 +152,8 @@ pub fn cwt_synchrosqueeze(
     let mut sst: Array2<Complex64> = Array2::zeros((n_freqs, n));
 
     for (s_idx, &scale) in scales.iter().enumerate() {
-        let da = scale * log_ratio;
+        let step = log_ratio * voices_per_octave as f64 / std::f64::consts::LN_2;
+        let jacobian = step / (scale * dt).sqrt();
         for t in 0..n {
             let coeff = cwt[[s_idx, t]];
             if coeff.norm() < gamma_val {
@@ -167,8 +168,8 @@ pub fn cwt_synchrosqueeze(
                 continue;
             }
             let f_bin = bin_f as usize;
-            // Contribution proportional to |W| · |da| (Jacobian of scale map)
-            let contribution = coeff * (coeff.norm() * da.abs());
+            // W a^{-3/2} da of the definition, in units of the step ln 2 / voices_per_octave
+            let contribution = coeff * jacobian;
             sst[[f_bin, t]] += contribution;
         }
     }
@@ -294,13 +295,13 @@ pub fn stft_synchrosqueeze(
                 continue;
             }
             // Instantaneous frequency estimate (reassignment formula):
-            //   f̂ = f_nominal - Im{ S_Dh / S_h } · fs / (2π · nfft)
+            //   f̂ = f_nominal - Im{ S_Dh / S_h } · fs / 2π
             // where `S_Dh` is the STFT computed with the window's derivative
             // `Dh[k] = h'(k)`.
             let sdh = stft_dh[f];
             let ratio_dh = sdh / sh;
             let f_nominal = f as f64 * fs / nfft as f64;
-            let if_hz = f_nominal - ratio_dh.im * fs / (2.0 * PI * nfft as f64);
+            let if_hz = f_nominal - ratio_dh.im * fs / (2.0 * PI);
 
             if if_hz < 0.0 || if_hz > fs / 2.0 {
                 continue;
@@ -322,13 +323,13 @@ pub fn stft_synchrosqueeze(
 
 /// Compute the instantaneous frequency from a CWT coefficient array.
 ///
-/// Uses the central-difference phase-derivative formula:
+/// Uses the mean advance of the phase from the sample before and to the sample after:
 ///
 /// ```text
-/// ω(a, t) ≈ -Im{ [W(a,t+Δt) - W(a,t-Δt)] / [2·Δt·W(a,t)] }
+/// ω(a, t) = ( arg{ W(a,t) W*(a,t-Δt) } + arg{ W(a,t+Δt) W*(a,t) } ) / 2Δt
 /// ```
 ///
-/// Forward / backward differences are used at the edges.
+/// This is exact for a pure tone up to the Nyquist frequency. There is one neighbour at the edges.
 ///
 /// # Arguments
 ///
@@ -374,15 +375,17 @@ pub fn instantaneous_frequency_cwt(
                 omega[[s, t]] = 0.0;
                 continue;
             }
-            let dw = if t == 0 {
-                (cwt_coeffs[[s, 1]] - cwt_coeffs[[s, 0]]) / dt
-            } else if t == n_time - 1 {
-                (cwt_coeffs[[s, n_time - 1]] - cwt_coeffs[[s, n_time - 2]]) / dt
-            } else {
-                (cwt_coeffs[[s, t + 1]] - cwt_coeffs[[s, t - 1]]) / (2.0 * dt)
+            let advance = |from: usize| {
+                let step = cwt_coeffs[[s, from + 1]] * cwt_coeffs[[s, from]].conj();
+                step.arg() / dt
             };
-            // ω = -Im(∂_t W / W)  =  Im(W* · ∂_t W) / |W|²
-            omega[[s, t]] = (w_t.conj() * dw).im / w_t.norm_sqr();
+            omega[[s, t]] = if t == 0 {
+                advance(0)
+            } else if t == n_time - 1 {
+                advance(n_time - 2)
+            } else {
+                0.5 * (advance(t - 1) + advance(t))
+            };
         }
     }
 
@@ -464,15 +467,24 @@ pub fn squeezing_operator(
 
 /// Reconstruct a time-domain signal from SST coefficients.
 ///
-/// Sums SST columns over the requested number of dominant frequency voices.
-/// The reconstruction formula is:
+/// Sums the real part of the result of [`cwt_synchrosqueeze`] over all frequencies:
 ///
 /// ```text
-/// x̂(t) ≈  2 · Re{ Σ_{f: top voices}  SST(f, t) }  ·  C_ψ^{-1}
+/// x̂(t) = 2 Δ / C_ψ · Σ_f Re SST(f, t),   Δ = ln 2 / voices_per_octave,
+/// C_ψ = π^{-1/4} √(2π) ∫ exp(-(u - ω₀)² / 2) / u du
 /// ```
 ///
-/// where `C_ψ` is the Morlet wavelet admissibility constant (approximated as
-/// `π^{1/4} / (2·ω₀)` for the analytic Morlet).
+/// `C_ψ` is that of the default wavelet, `ω₀ = 6`. The four octaves of the transform are the band
+/// that comes back: components near its limits lose a part, and those outside are missing.
+///
+/// ```
+/// use scirs2_signal::synchrosqueezing::{cwt_synchrosqueeze, synchrosqueeze_invert};
+///
+/// let x: Vec<f64> = (0..1024).map(|i| (0.5 * i as f64).sin()).collect();
+/// let sst = cwt_synchrosqueeze(&x, 16, None, None, None).expect("transform");
+/// let y = synchrosqueeze_invert(&sst.mapv(|c| c.re), 16).expect("inverse");
+/// assert!((200..800).all(|i| (x[i] - y[i]).abs() < 0.02));
+/// ```
 ///
 /// # Arguments
 ///
@@ -510,12 +522,11 @@ pub fn synchrosqueeze_invert(
         ));
     }
 
-    // Admissibility normalisation factor for analytic Morlet with ω₀=6:
-    //   C_ψ ≈ π^{1/4} · sqrt(2π) / ω₀
-    let omega0 = 6.0f64;
-    let c_psi = PI.powf(0.25) * (2.0 * PI).sqrt() / omega0;
-    let dv = 1.0 / voices_per_octave as f64; // log-scale step
-    let norm = 2.0 / (c_psi * dv);
+    // ∫ exp(-(u - ω₀)² / 2) / u du over u > 0 for ω₀ = 6
+    const INTEGRAL: f64 = 0.430_513_646;
+    let c_psi = PI.powf(-0.25) * (2.0 * PI).sqrt() * INTEGRAL;
+    let dv = std::f64::consts::LN_2 / voices_per_octave as f64; // log-scale step
+    let norm = 2.0 * dv / c_psi;
 
     let mut output = Array1::<f64>::zeros(n_time);
     for t in 0..n_time {

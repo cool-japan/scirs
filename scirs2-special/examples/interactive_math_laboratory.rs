@@ -38,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         io::stdout().flush()?;
 
         let mut choice = String::new();
-        io::stdin().read_line(&mut choice)?;
+        read_line(&mut choice)?;
 
         match choice.trim() {
             "1" => function_explorer()?,
@@ -68,7 +68,7 @@ fn function_explorer() -> Result<(), Box<dyn std::error::Error>> {
     io::stdout().flush()?;
 
     let mut choice = String::new();
-    io::stdin().read_line(&mut choice)?;
+    read_line(&mut choice)?;
 
     match choice.trim() {
         "1" => explore_gamma()?,
@@ -87,7 +87,7 @@ fn explore_gamma() -> Result<(), Box<dyn std::error::Error>> {
     io::stdout().flush()?;
 
     let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
+    read_line(&mut input)?;
 
     match input.trim().parse::<f64>() {
         Ok(x) if x > 0.0 => {
@@ -122,7 +122,7 @@ fn explore_bessel() -> Result<(), Box<dyn std::error::Error>> {
     io::stdout().flush()?;
 
     let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
+    read_line(&mut input)?;
 
     match input.trim().parse::<f64>() {
         Ok(x) => {
@@ -153,7 +153,7 @@ fn explore_error_functions() -> Result<(), Box<dyn std::error::Error>> {
     io::stdout().flush()?;
 
     let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
+    read_line(&mut input)?;
 
     match input.trim().parse::<f64>() {
         Ok(x) => {
@@ -180,7 +180,7 @@ fn explore_orthogonal_polynomials() -> Result<(), Box<dyn std::error::Error>> {
     io::stdout().flush()?;
 
     let mut n_input = String::new();
-    io::stdin().read_line(&mut n_input)?;
+    read_line(&mut n_input)?;
 
     let n: usize = n_input.trim().parse().unwrap_or(0);
 
@@ -188,7 +188,7 @@ fn explore_orthogonal_polynomials() -> Result<(), Box<dyn std::error::Error>> {
     io::stdout().flush()?;
 
     let mut x_input = String::new();
-    io::stdin().read_line(&mut x_input)?;
+    read_line(&mut x_input)?;
 
     match x_input.trim().parse::<f64>() {
         Ok(x) => {
@@ -228,7 +228,7 @@ fn theorem_verifier() -> Result<(), Box<dyn std::error::Error>> {
     io::stdout().flush()?;
 
     let mut choice = String::new();
-    io::stdin().read_line(&mut choice)?;
+    read_line(&mut choice)?;
 
     match choice.trim() {
         "1" => verify_gamma_reflection()?,
@@ -324,7 +324,7 @@ fn numerical_experiments() -> Result<(), Box<dyn std::error::Error>> {
     io::stdout().flush()?;
 
     let mut choice = String::new();
-    io::stdin().read_line(&mut choice)?;
+    read_line(&mut choice)?;
 
     match choice.trim() {
         "1" => compare_methods()?,
@@ -433,4 +433,14 @@ fn view_workspace(workspace: &HashMap<String, f64>) {
     for (name, value) in workspace.iter() {
         println!("{:15} = {:.15}", name, value);
     }
+}
+
+/// Reads one line from the standard input. The program ends when there is no more input.
+fn read_line(buffer: &mut String) -> io::Result<usize> {
+    let count = io::stdin().read_line(buffer)?;
+    if count == 0 {
+        println!("\nEnd of input.");
+        std::process::exit(0);
+    }
+    Ok(count)
 }

@@ -5,17 +5,19 @@
 [![Documentation](https://img.shields.io/docsrs/scirs2-io)](https://docs.rs/scirs2-io)
 [![Status](https://img.shields.io/badge/status-partial-yellow)]()
 
-**Scientific data input/output for the SciRS2 scientific computing library (v0.6.7).**
+**Scientific data input/output for the SciRS2 scientific computing library (v0.6.8).**
 
-`scirs2-io` provides comprehensive, high-performance file I/O for scientific and numerical workloads. It covers everything from classic scientific formats (MATLAB, NetCDF, HDF5, WAV, NumPy, Fortran unformatted, IDL) through domain-specific formats (FITS/VOTable, FASTA/FASTQ/SAM/BAM/VCF, GeoTIFF/Shapefile/GeoJSON/KML), modern columnar and lakehouse formats (Parquet, Arrow IPC, Zarr, Delta Lake, Iceberg), to cloud storage, ETL pipelines, data catalogs, and lineage tracking — all as pure Rust with no required C/Fortran dependencies.
+`scirs2-io` provides comprehensive, high-performance file I/O for scientific and numerical workloads. It covers everything from classic scientific formats (MATLAB, NetCDF, HDF5, WAV, NumPy, Fortran unformatted, IDL) through domain-specific formats (FITS/VOTable, FASTA/FASTQ, GeoTIFF/Shapefile/GeoJSON/KML), modern columnar and lakehouse formats (Parquet, Arrow IPC, Zarr, Delta Lake, Iceberg), to cloud storage, ETL pipelines, data catalogs, and lineage tracking — all as pure Rust with no required C/Fortran dependencies.
+
+**0.6.8:** the feature `sqlite` uses OxiSQL 0.4.2, which has another engine. Files that 0.6.7 or older has written can have damaged indexes; a file with such damage is refused until it is converted once (copy it, then `oxisqlite::upgrade_file` 0.4.2), and a file in which nothing is wrong opens as before. `insert_array` leaves no row if one is refused; a test holds that now. `GeoTransform::geo_to_pixel` accepts small units and returns NaN for a singular transform. Known issue: `read_harwell_boeing` cannot read what `write_harwell_boeing` writes. See CHANGELOG.md `[0.6.8]`.
 
 **0.6.6:** compiles for 32-bit targets such as `wasm32-unknown-unknown` (the 4 GiB LZ4 output cap in `adaptive_compression` overflowed a 32-bit `usize`); `compressed_data.h5` (example output) is excluded from the crates.io package. See CHANGELOG.md `[0.6.6]`.
 
-## Features (v0.6.7)
+## Features (v0.6.8)
 
 ### Classic Scientific Formats
 - **MATLAB (.mat)**: `.mat` v4/v5 read/write with structures and cell arrays, plus v7.3 (HDF5-based) read/write — `EnhancedMatFile`, `V73MatFile`, `PartialIoSupport` — now available in default builds via the pure-Rust `oxih5` backend; no `hdf5` Cargo feature or system `libhdf5` required
-- **WAV**: Professional-grade WAV audio read/write
+- **WAV**: WAV audio read/write
 - **ARFF**: Complete Weka Attribute-Relation File Format support
 - **NetCDF**: NetCDF3 Classic (CDF-1/CDF-2) read/write via a real backend (`netcdf/classic_backend.rs`) that adapts `NetCDFFile` onto the pure-Rust `netcdf3` crate — including a documented workaround for a `netcdf3` 0.6.1 `FileWriter::close()` defect that could otherwise silently corrupt fixed-size-variable data in a dataset that also contains record variables; the pre-0.6.5 no-op stand-in is kept for reference under `netcdf/backup/`. NetCDF4 (HDF5-based) uses a separate, always-real in-crate HDF5 backend (`crate::hdf5`, `oxih5`-backed) with unlimited dimensions, chunking, and compression
 - **HDF5**: Pure-Rust hierarchical data format read/write via [`oxih5`](https://crates.io/crates/oxih5) — no `libhdf5`, no C toolchain, and no feature flag to enable. Covers superblocks v0–v3, version-1 and version-2 B-trees, fractal heaps, symbol-table and link-message groups, contiguous/chunked/compact layouts, extensible and fixed array chunk indices, virtual datasets, hyperslab selections, deflate and szip decompression, memory-mapped reads, and attributes on groups and datasets
@@ -27,7 +29,7 @@
 
 ### Domain-Specific Scientific Formats
 - **Astronomical**: FITS (Flexible Image Transport System) image/table read-write, VOTable (Virtual Observatory Table) column access
-- **Bioinformatics**: FASTA and FASTQ sequence read/write (with quality scores), SAM/BAM alignment format, VCF variant call format
+- **Bioinformatics**: FASTA and FASTQ sequence read/write (with quality scores)
 - **Geospatial**: GeoTIFF (georeferenced raster bands/windows), Shapefile, GeoJSON, KML/KMZ read/write
 
 ### Modern Columnar, Lakehouse, and Binary Formats
@@ -67,38 +69,33 @@
 - **Adaptive compression**: Runtime Shannon-entropy profiling auto-selects LZ4/Zstd/Brotli; `auto_compress`/`auto_decompress` embed a 1-byte algorithm tag
 - **GPU-assisted compression**: backend detection/capability probing for CUDA, Metal, and OpenCL (`gpu` module); the OpenCL compression header now reports the adapter's real compute-unit count instead of a hardcoded placeholder
 
-### Data Catalog, Lineage, and Governance
-- **Data catalog**: Register, tag, and discover datasets by name and schema
+### Lineage and Schemas
 - **Lineage tracking**: Record transformations and data provenance for auditability
-- **Schema module**: `Schema`/`SchemaField`/`SchemaBuilder` definitions, validation, and type inference against data
 - **Protobuf schema registry**: separate, versioned `SchemaRegistry` with compatibility checks for Protobuf-shaped schemas (pure Rust, no `prost`)
-- **Versioning support**: Immutable dataset versioning with diff and rollback
 - **Metadata management**: Unified metadata read/write across supported formats
 - **TOML configuration utilities**: Typed config wrapper, deep-merge, flattening, and validation on top of the `toml` crate
 
-### ETL, Query, and Analytics
-- **ETL pipeline framework**: Declarative source → transform → sink pipelines with parallel stages
+### Query
 - **Query interface**: SQL-like predicate pushdown and projection for tabular formats
 - **DataFusion-compatible table provider**: standalone abstraction mirroring the Apache DataFusion `TableProvider` trait without depending on the `datafusion`/`arrow` crates (two parallel implementations exist: `table_provider` and `datafusion_provider`)
 - **Vectorized expression evaluation**: Row-at-a-time and SIMD-friendly filter/project evaluation over record batches
 - **Join algorithms**: Hash join, sort-merge join, and nested-loop join across record batches
-- **Approximate analytics**: Bloom filter column indexes, HyperLogLog++ cardinality estimation, t-digest quantiles, count-min sketch frequency estimation
 - **Columnar encodings**: Dictionary encoding, run-length encoding, delta/zigzag/varint encoding, FSST string compression
 - **Universal reader**: Automatic format detection from magic bytes and file extension
 - **Format detection**: Detect dozens of formats without specifying them explicitly
 
 ### Streaming Protocols and Messaging
 - **Real network clients** (`realtime` feature, built on real crates): WebSocket (`tokio-tungstenite`), Server-Sent Events (`eventsource-client`), gRPC (`tonic`), and MQTT (`rumqttc`) client support
-- **In-memory protocol simulations** (for testing/offline development, no network involved): a Kafka-protocol in-memory broker (`protocols::kafka`), an Arrow Flight in-memory simulation (`protocols::arrow_flight`), and an in-process MQTT-style topic broker with full wildcard matching (`mqtt_broker`)
+- **In-memory broker** (for tests, no network involved): an in-process MQTT-style topic broker with wildcard matching (`mqtt_broker`)
 
 ### Machine Learning / Tensor Interop
 - **SafeTensors**: Read/write of the HuggingFace SafeTensors binary tensor format
 - **ONNX**: Minimal hand-rolled protobuf parser/writer for ONNX `ModelProto` (nodes, opsets, inputs/outputs)
 - **TFRecord**: Reader for TensorFlow's length-prefixed, CRC32C-checked record format
-- **Mini-batch sampling**: Shuffled/stratified batch sampling with train/validation/test splitting
+- **Mini-batch sampling**: Shuffled batch sampling with train/validation/test splitting
 
 ### Database Connectivity
-- **SQLite**: Real, pure-Rust implementation via `oxisql-sqlite-compat` (Limbo engine) behind the `sqlite` feature — query, execute, bulk array insert, schema introspection
+- **SQLite**: Real, pure-Rust implementation via `oxisql-sqlite-compat` behind the `sqlite` feature — query, execute, bulk array insert, schema introspection
 - **PostgreSQL / MySQL**: Feature flags exist (`postgres`, `mysql`) but the connection types are explicit stubs that return "implementation pending" errors — no `sqlx` or other real driver is wired in yet
 - **MongoDB / Redis**: Feature flags exist for API-surface compatibility only; there is no backing crate or implementation
 
@@ -127,14 +124,14 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-scirs2-io = "0.6.7"
+scirs2-io = "0.6.8"
 ```
 
 To enable optional feature groups:
 
 ```toml
 [dependencies]
-scirs2-io = { version = "0.6.7", features = ["async", "parquet"] }
+scirs2-io = { version = "0.6.8", features = ["async", "parquet"] }
 ```
 
 ### Reading a CSV file
@@ -263,22 +260,16 @@ println!(
 | `joins` | Hash / sort-merge / nested-loop joins |
 | `vectorized_eval` | Vectorized filter/project evaluation |
 | `table_provider` / `datafusion_provider` | DataFusion-compatible table provider interface |
-| `analytics` | Bloom filter, HyperLogLog++, t-digest, count-min sketch |
 | `columnar` | Dictionary, RLE, delta/zigzag, FSST encoding |
-| `catalog` | Data catalog |
 | `lineage` | Provenance and lineage tracking |
-| `schema` | Schema definitions, validation, and inference |
 | `schema_registry` | Versioned Protobuf schema registry |
-| `versioning` | Dataset versioning |
 | `metadata` | Cross-format metadata management |
 | `toml_ext` | Typed TOML configuration utilities |
-| `etl` | ETL pipeline framework |
 | `cloud` / `network` | Cloud storage connectors (S3/GCS/Azure — see Features) |
 | `s3_multipart` | S3 multipart upload state machine |
 | `distributed` | Distributed / partitioned I/O |
 | `database` | SQLite (real), PostgreSQL/MySQL (stub) |
 | `realtime` | Real WebSocket/SSE/gRPC/MQTT network clients |
-| `protocols::kafka` / `protocols::arrow_flight` | In-memory protocol simulations |
 | `mqtt_broker` | In-process MQTT-style pub/sub broker |
 | `tensors` | SafeTensors, ONNX, TFRecord |
 | `minibatch` | Mini-batch sampler |
@@ -318,14 +309,14 @@ println!(
 
 ## Testing
 
-`grep -rn "todo!()\|unimplemented!()" src/` returns 0 matches. Freshly measured 2026-12-08:
+`grep -rn "todo!()\|unimplemented!()" src/` returns 0 matches. Measured 2026-12-29:
 
 ```bash
-cargo nextest run -p scirs2-io               # default features: 1363 tests run, 1363 passed, 0 skipped
-cargo nextest run -p scirs2-io --all-features # all-features:     1466 tests run, 1466 passed, 0 skipped
+cargo test -p scirs2-io                # default features: 1365 passed, 0 ignored
+cargo test -p scirs2-io --all-features # all features:     1469 passed, 0 ignored
 ```
 
-Both runs: 0 failed (139 doc tests also pass). NetCDF3 Classic's real `netcdf3`-crate backend, `netcdf/classic_backend.rs`, landed in 0.6.5 and is included in these totals. See
+Both runs: 0 failed (with all features 139 documentation examples also pass). NetCDF3 Classic's real `netcdf3`-crate backend, `netcdf/classic_backend.rs`, landed in 0.6.5 and is included in these totals. See
 [TODO.md](./TODO.md) for the feature-by-feature maturity caveats (several feature-gated areas —
 `postgres`/`mysql`/`mongodb`/`redis`, live cloud HTTP, Azure SAS signing — are explicit,
 off-by-default stubs, not silent gaps in the tested surface above).

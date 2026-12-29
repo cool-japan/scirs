@@ -4,24 +4,28 @@
 //!
 //! ## Features
 //!
-//! - **Pure Rust**: 100% safe Rust code compiled to WASM
-//! - **SIMD Support**: Optional WASM SIMD (wasm32-simd128) acceleration
-//! - **Async Operations**: Non-blocking computations with async/await
-//! - **TypeScript Support**: Full TypeScript type definitions
-//! - **Memory Efficient**: Optimized memory management for browser environments
-//! - **Zero-copy**: Direct array buffer access when possible
+//! - **Pure Rust**: no C, C++ or Fortran code
+//! - **TypeScript**: `wasm-pack` generates the type definitions of the exported functions
+//! - **SIMD**: with `-C target-feature=+simd128` the compiler vectorises loops
+//! - **Zero-copy**: `alloc_f64_array` and `view_f64_array` give JavaScript a view of WASM memory
 //!
 //! ## Modules
 //!
 //! - `array`: N-dimensional array operations
-//! - `linalg`: Linear algebra (matrix operations, decompositions)
-//! - `stats`: Statistical functions (distributions, tests, descriptive stats)
+//! - `callbacks`: solvers that call a JavaScript function (minimum, root, initial value problem)
+//! - `linalg`: determinant, inverse, linear system, rank, singular value decomposition
+//! - `stats`: descriptive statistics and correlation
 //! - `fft`: Fast Fourier Transform operations
-//! - `signal`: Signal processing (filtering, convolution, wavelets)
-//! - `integrate`: Numerical integration and ODE solvers
+//! - `signal`: filters, convolution, windows
+//! - `integrate`: integrals of sampled functions
 //! - `interpolate`: Interpolation (linear, spline, Lagrange, PCHIP, Akima)
-//! - `optimize`: Optimization algorithms (minimize, curve fitting)
-//! - `random`: Random number generation and distributions
+//! - `optimize`: linear regression, polynomials, single steps of bisection and golden section
+//! - `random`: uniform, normal, exponential and integer random numbers
+//! - `shared_memory`, `async_streaming`, `webgpu`: shared arrays, spectra of streams, `gpu_*`
+//!   functions (computed on the CPU)
+//!
+//! `incremental_pca`, `mfcc`, `parallel`, `streaming_fft` and `wavelets` can be used from Rust;
+//! they have no JavaScript bindings yet.
 //!
 //! ## Example Usage (JavaScript)
 //!
@@ -32,21 +36,24 @@
 //! await scirs2.default();
 //!
 //! // Create arrays
-//! const a = scirs2.array([1, 2, 3, 4]);
-//! const b = scirs2.array([5, 6, 7, 8]);
+//! const a = new scirs2.WasmArray([1, 2, 3, 4]);
+//! const b = new scirs2.WasmArray([5, 6, 7, 8]);
 //!
 //! // Perform operations
-//! const sum = scirs2.add(a, b);
-//! const dot = scirs2.dot(a, b);
+//! const sum = scirs2.add(a, b).to_array(); // 6, 8, 10, 12
+//! const dot = scirs2.dot(a, b).get(0); // 70
 //!
 //! // Statistical operations
 //! const mean = scirs2.mean(a);
 //! const std = scirs2.std(a);
 //!
 //! // Linear algebra
-//! const matrix = scirs2.array2d([[1, 2], [3, 4]]);
+//! const matrix = scirs2.WasmArray.from_shape([2, 2], [1, 2, 3, 4]);
 //! const inv = scirs2.inv(matrix);
 //! const det = scirs2.det(matrix);
+//!
+//! // Solvers call JavaScript functions
+//! const root = scirs2.find_root((x) => Math.cos(x) - x, 0, 1, 1e-12, 100);
 //! ```
 
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -55,9 +62,11 @@
 use std::alloc::{alloc, dealloc, Layout};
 
 use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
 use web_sys::console;
 
 pub mod array;
+pub mod callbacks;
 pub mod error;
 pub mod fft;
 pub mod integrate;
@@ -131,13 +140,13 @@ pub fn capabilities() -> JsValue {
         "simd": has_simd_support(),
         "features": {
             "array": true,
-            "linalg": cfg!(feature = "linalg"),
-            "stats": cfg!(feature = "stats"),
-            "fft": cfg!(feature = "fft"),
-            "signal": cfg!(feature = "signal"),
-            "integrate": cfg!(feature = "integrate"),
-            "optimize": cfg!(feature = "optimize"),
-            "interpolate": cfg!(feature = "interpolate"),
+            "linalg": true,
+            "stats": true,
+            "fft": true,
+            "signal": true,
+            "integrate": true,
+            "optimize": true,
+            "interpolate": true,
         },
         "target": {
             "arch": std::env::consts::ARCH,
@@ -146,7 +155,16 @@ pub fn capabilities() -> JsValue {
         }
     });
 
-    serde_wasm_bindgen::to_value(&caps).unwrap_or(JsValue::NULL)
+    utils::json_to_js(&caps).unwrap_or(JsValue::NULL)
+}
+
+/// Milliseconds of the clock `performance`, which windows, workers and Node.js have
+fn now() -> Result<f64, JsValue> {
+    let clock = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("performance"))?;
+    if clock.is_undefined() || clock.is_null() {
+        return Err(JsValue::from_str("No performance object available"));
+    }
+    Ok(clock.unchecked_into::<web_sys::Performance>().now())
 }
 
 /// Performance timing utilities for benchmarking WASM operations
@@ -161,22 +179,14 @@ impl PerformanceTimer {
     /// Create a new performance timer with a label
     #[wasm_bindgen(constructor)]
     pub fn new(label: String) -> Result<PerformanceTimer, JsValue> {
-        let start = web_sys::window()
-            .ok_or_else(|| JsValue::from_str("No window object available"))?
-            .performance()
-            .ok_or_else(|| JsValue::from_str("No performance object available"))?
-            .now();
+        let start = now()?;
 
         Ok(PerformanceTimer { start, label })
     }
 
     /// Get elapsed time in milliseconds
     pub fn elapsed(&self) -> Result<f64, JsValue> {
-        let now = web_sys::window()
-            .ok_or_else(|| JsValue::from_str("No window object available"))?
-            .performance()
-            .ok_or_else(|| JsValue::from_str("No performance object available"))?
-            .now();
+        let now = now()?;
 
         Ok(now - self.start)
     }
@@ -197,7 +207,7 @@ pub fn memory_usage() -> JsValue {
         "note": "WASM memory usage should be checked via JavaScript Memory API"
     });
 
-    serde_wasm_bindgen::to_value(&info).unwrap_or(JsValue::NULL)
+    utils::json_to_js(&info).unwrap_or(JsValue::NULL)
 }
 
 // ---------------------------------------------------------------------------

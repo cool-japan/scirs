@@ -8,7 +8,7 @@
 //!   that complete `canonicalize` (log/exp expansion, power identities, etc.).
 //!
 //! Phase 1 includes:
-//! - [`smt`] — native OxiZ SMT solver wrapper for symbolic decision problems
+//! - `smt` — native OxiZ SMT solver wrapper for symbolic decision problems
 //!   (feature-gated on `smt`).
 //!
 //! A0 prerequisite for A1/A3/A4:

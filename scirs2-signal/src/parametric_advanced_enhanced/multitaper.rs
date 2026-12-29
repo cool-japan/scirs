@@ -7,8 +7,8 @@ use super::core::advanced_enhanced_arma;
 use super::types::*;
 use super::utils::{compute_ar_psd, compute_arma_psd, generate_frequency_grid};
 use crate::error::{SignalError, SignalResult};
+use crate::multitaper::dpss_enhanced;
 use scirs2_core::ndarray::{Array1, Array2};
-use std::f64::consts::PI;
 
 /// Multi-taper parametric spectral estimation
 ///
@@ -36,7 +36,9 @@ pub fn multitaper_parametric_estimation(
     }
 
     // Generate DPSS tapers
-    let tapers = generate_dpss_tapers(n, nw, k)?;
+    let (tapers, _) = dpss_enhanced(n, nw, k, false)?;
+    // The squares of a taper have the sum 1; the power of the signal must not shrink with 1 / n
+    let scale = (n as f64).sqrt();
 
     // Estimate AR parameters for each tapered signal
     let mut individual_estimates = Vec::new();
@@ -47,7 +49,7 @@ pub fn multitaper_parametric_estimation(
         let tapered_signal: Vec<f64> = signal
             .iter()
             .zip(taper.iter())
-            .map(|(&s, &t)| s * t)
+            .map(|(&s, &t)| s * t * scale)
             .collect();
 
         let tapered_signal_array = Array1::from_vec(tapered_signal);
@@ -88,8 +90,8 @@ pub fn multitaper_parametric_estimation(
         None
     };
 
-    // Compute bias correction factors
-    let bias_correction_factors = compute_bias_correction_factors(k, nw)?;
+    // Slepian tapers of unit energy have no bias for a spectrum that is flat in their band
+    let bias_correction_factors = Array1::ones(combined_spectrum.psd.len());
 
     Ok(MultitaperParametricResult {
         combined_spectrum,
@@ -99,35 +101,6 @@ pub fn multitaper_parametric_estimation(
         degrees_of_freedom: 2.0 * k as f64,
         bias_correction_factors,
     })
-}
-
-/// Generate DPSS (Discrete Prolate Spheroidal Sequence) tapers
-fn generate_dpss_tapers(n: usize, nw: f64, k: usize) -> SignalResult<Array2<f64>> {
-    // Simplified DPSS implementation
-    // In a full implementation, this would solve the eigenvalue problem for DPSS
-    let mut tapers = Array2::zeros((k, n));
-
-    for taper_idx in 0..k {
-        for i in 0..n {
-            let t = i as f64 / n as f64;
-            let phase = 2.0 * PI * (taper_idx as f64 + 1.0) * t;
-
-            // Simple sinusoidal tapers (approximation)
-            // Real DPSS would be computed from eigenvalue decomposition
-            let window = 0.5 * (1.0 - (2.0 * PI * t).cos()); // Hanning-like base
-            tapers[(taper_idx, i)] = window * phase.sin();
-        }
-
-        // Normalize the taper
-        let norm = tapers.row(taper_idx).mapv(|x| x * x).sum().sqrt();
-        if norm > 0.0 {
-            for i in 0..n {
-                tapers[(taper_idx, i)] /= norm;
-            }
-        }
-    }
-
-    Ok(tapers)
 }
 
 /// Combine multitaper spectral estimates
@@ -309,28 +282,12 @@ fn compute_jackknife_variance(spectra: &[SpectralEstimate]) -> SignalResult<Arra
                 .iter()
                 .map(|&x| (x - mean).powi(2))
                 .sum::<f64>()
-                / (jackknife_estimates.len() - 1) as f64;
+                / n_tapers as f64;
             variance[i] = var * (n_tapers - 1) as f64; // Jackknife variance correction
         }
     }
 
     Ok(variance)
-}
-
-/// Compute bias correction factors
-fn compute_bias_correction_factors(k: usize, nw: f64) -> SignalResult<Array1<f64>> {
-    // Simplified bias correction based on number of tapers and time-bandwidth product
-    let n_freq = 512; // Default frequency grid size
-    let mut factors = Array1::ones(n_freq);
-
-    // Apply frequency-dependent bias correction
-    for i in 0..n_freq {
-        let freq_norm = i as f64 / n_freq as f64;
-        let bias_factor = 1.0 - (freq_norm * nw / k as f64).min(0.1);
-        factors[i] = bias_factor.max(0.5); // Ensure reasonable correction
-    }
-
-    Ok(factors)
 }
 
 #[cfg(test)]
@@ -370,7 +327,7 @@ mod tests {
         let nw = 2.5;
         let k = 4;
 
-        let result = generate_dpss_tapers(n, nw, k);
+        let result = dpss_enhanced(n, nw, k, false).map(|(tapers, _)| tapers);
         assert!(result.is_ok());
 
         let tapers = result.expect("Operation failed");

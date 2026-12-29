@@ -3,7 +3,8 @@
 //! This module provides SIMD-accelerated implementations for f32/f64 1D arrays,
 //! with automatic fallback to generic implementations for other types/dimensions.
 
-use crate::error::Result;
+use crate::activations::softmax::{softmax_along, softmax_gradient};
+use crate::error::{NeuralError, Result};
 use scirs2_core::ndarray::{Array, ArrayView1, IxDyn, Zip};
 use scirs2_core::numeric::erf::{norm_cdf_generic, norm_pdf_generic};
 use scirs2_core::numeric::Float;
@@ -357,69 +358,37 @@ impl<F: Float + Debug> Activation<F> for ReLU {
     }
 }
 
-/// Softmax activation function
+/// Softmax activation function: `exp(x) / sum(exp(x))` along one axis
+///
+/// The axis counts from the end if it is negative. The default is the last axis, so that each
+/// row of a batch has the sum 1.
 #[derive(Debug, Clone, Copy)]
 pub struct Softmax {
     axis: isize,
 }
 
 impl Softmax {
+    /// Softmax along the given axis; -1 is the last one
     pub fn new(axis: isize) -> Self {
         Self { axis }
     }
 
-    /// Try SIMD path for f64 arrays
-    #[inline]
-    fn try_simd_f64<F: Float>(&self, input: &Array<F, IxDyn>) -> Option<Array<F, IxDyn>> {
-        // Check if F is f64 using size_of
-        if std::mem::size_of::<F>() != std::mem::size_of::<f64>() {
-            return None;
-        }
-
-        // SAFETY: We've verified the type size matches f64
-        unsafe {
-            let ptr = input.as_ptr() as *const f64;
-            let len = input.len();
-            let slice = std::slice::from_raw_parts(ptr, len);
-            let arr1d = ArrayView1::from(slice);
-
-            let result = f64::simd_softmax(&arr1d);
-
-            // Convert back to F
-            let result_ptr = result.as_ptr() as *const F;
-            let result_slice = std::slice::from_raw_parts(result_ptr, result.len());
-            let result_dyn =
-                Array::from_shape_vec(IxDyn(&[result.len()]), result_slice.to_vec()).ok()?;
-
-            Some(result_dyn)
-        }
-    }
-
-    /// Try SIMD path for f32 arrays
-    #[inline]
-    fn try_simd_f32<F: Float>(&self, input: &Array<F, IxDyn>) -> Option<Array<F, IxDyn>> {
-        // Check if F is f32 using size_of
-        if std::mem::size_of::<F>() != std::mem::size_of::<f32>() {
-            return None;
-        }
-
-        // SAFETY: We've verified the type size matches f32
-        unsafe {
-            let ptr = input.as_ptr() as *const f32;
-            let len = input.len();
-            let slice = std::slice::from_raw_parts(ptr, len);
-            let arr1d = ArrayView1::from(slice);
-
-            let result = f32::simd_softmax(&arr1d);
-
-            // Convert back to F
-            let result_ptr = result.as_ptr() as *const F;
-            let result_slice = std::slice::from_raw_parts(result_ptr, result.len());
-            let result_dyn =
-                Array::from_shape_vec(IxDyn(&[result.len()]), result_slice.to_vec()).ok()?;
-
-            Some(result_dyn)
-        }
+    /// Index of the axis in an array with `ndim` dimensions
+    fn axis_index(&self, ndim: usize) -> Result<usize> {
+        let index = if self.axis < 0 {
+            self.axis + ndim as isize
+        } else {
+            self.axis
+        };
+        usize::try_from(index)
+            .ok()
+            .filter(|&index| index < ndim)
+            .ok_or_else(|| {
+                NeuralError::InferenceError(format!(
+                    "Softmax axis {} is out of bounds for input with {ndim} dimensions",
+                    self.axis
+                ))
+            })
     }
 }
 
@@ -434,41 +403,7 @@ impl<F: Float + Debug> Activation<F> for Softmax {
         &self,
         input: &Array<F, scirs2_core::ndarray::IxDyn>,
     ) -> Result<Array<F, scirs2_core::ndarray::IxDyn>> {
-        // SIMD fast path for 1D f32/f64 arrays
-        if input.ndim() == 1 {
-            // Try f64 SIMD path
-            if let Some(result) = self.try_simd_f64(input) {
-                return Ok(result);
-            }
-            // Try f32 SIMD path
-            if let Some(result) = self.try_simd_f32(input) {
-                return Ok(result);
-            }
-        }
-
-        // Generic fallback for multi-dimensional or other types
-        let mut output = input.clone();
-
-        // Simple softmax implementation for the last axis
-        if self.axis == -1 || self.axis as usize == input.ndim() - 1 {
-            // For 1D case or applying to last axis
-            let max_val = input.fold(F::neg_infinity(), |acc, &x| if x > acc { x } else { acc });
-
-            // Subtract max for numerical stability
-            Zip::from(&mut output).for_each(|x| {
-                *x = (*x - max_val).exp();
-            });
-
-            // Sum all exponentials
-            let sum = output.sum();
-
-            // Normalize
-            Zip::from(&mut output).for_each(|x| {
-                *x = *x / sum;
-            });
-        }
-
-        Ok(output)
+        softmax_along(input, self.axis_index(input.ndim())?)
     }
 
     fn backward(
@@ -476,25 +411,11 @@ impl<F: Float + Debug> Activation<F> for Softmax {
         grad_output: &Array<F, scirs2_core::ndarray::IxDyn>,
         input: &Array<F, scirs2_core::ndarray::IxDyn>,
     ) -> Result<Array<F, scirs2_core::ndarray::IxDyn>> {
-        // Forward pass to get softmax _output
-        let softmax_output = self.forward(input)?;
-        let mut grad_input = Array::zeros(grad_output.raw_dim());
-
-        // For softmax: grad = softmax * (grad_out - (softmax * grad_out).sum())
-        let sum_grad = Zip::from(&softmax_output)
-            .and(grad_output)
-            .fold(F::zero(), |acc, &s, &g| acc + s * g);
-
-        Zip::from(&mut grad_input)
-            .and(&softmax_output)
-            .and(grad_output)
-            .for_each(|grad_in, &s, &grad_out| {
-                *grad_in = s * (grad_out - sum_grad);
-            });
-
-        Ok(grad_input)
+        let axis = self.axis_index(input.ndim())?;
+        softmax_gradient(grad_output, &softmax_along(input, axis)?, axis)
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

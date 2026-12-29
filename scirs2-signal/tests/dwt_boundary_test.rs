@@ -13,14 +13,14 @@ mod dwt_boundary_tests {
         let extended = extend_signal(&signal, 4, "symmetric").expect("Test: operation failed");
 
         // For symmetric extension, signal is reflected at the boundaries
-        // Expected pattern: [2, 1, *1, 2, 3, 4*, 4, 3]
+        // Expected pattern: [3, 2, 1, *1, 2, 3, 4*, 4, 3, 2]
         // where * marks the original signal
 
         // Check length
         assert_eq!(extended.len(), signal.len() + 2 * (4 - 1));
 
         // Check values
-        let expected = vec![2.0, 1.0, 1.0, 2.0, 3.0, 4.0, 4.0, 3.0, 2.0, 1.0];
+        let expected = vec![3.0, 2.0, 1.0, 1.0, 2.0, 3.0, 4.0, 4.0, 3.0, 2.0];
         assert_eq!(extended, expected);
     }
 
@@ -101,14 +101,14 @@ mod dwt_boundary_tests {
         let extended = extend_signal(&signal, 4, "reflect").expect("Test: operation failed");
 
         // For reflect extension, signal is reflected without repeating edge values
-        // Expected pattern: [3, 2, 1, *1, 2, 3, 4*, 3, 2, 1]
+        // Expected pattern: [4, 3, 2, *1, 2, 3, 4*, 3, 2, 1]
         // where * marks the original signal
 
         // Check length
         assert_eq!(extended.len(), signal.len() + 2 * (4 - 1));
 
         // Check values
-        let expected = vec![3.0, 2.0, 1.0, 1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0];
+        let expected = vec![4.0, 3.0, 2.0, 1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0];
         assert_eq!(extended, expected);
     }
 

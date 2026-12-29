@@ -598,6 +598,7 @@ impl<T: Float> crate::op::Op<T> for Conv2D {
         let gx = Tensor::builder(ctx.graph())
             .append_input(gy, false)
             .append_input(w, false)
+            .append_input(crate::tensor_ops::shape(x), false)
             .build(Conv2DInputGrad {
                 pad: self.pad,
                 stride: self.stride,
@@ -644,8 +645,15 @@ impl<T: Float> crate::op::Op<T> for Conv2DInputGrad {
             )));
         }
         let (pad, stride, dil) = (self.pad, self.stride, self.dilation);
-        let xh = stride * (yh - 1) + dil * (kh - 1) + 1 - 2 * pad;
-        let xw = stride * (yw - 1) + dil * (kw - 1) + 1 - 2 * pad;
+        // The size of the image does not follow from that of the output: with a stride, the last
+        // rows and columns may be under no filter.
+        let xshape = ndarray_ext::asshape(&ctx.input(2));
+        if xshape.len() != 4 {
+            return Err(op::OpError::IncompatibleShape(
+                "Conv2DInputGrad: x must be 4-D".to_string(),
+            ));
+        }
+        let (xh, xw) = (xshape[2], xshape[3]);
 
         let mut gx = NdArray::<T>::zeros(scirs2_core::ndarray::IxDyn(&[batch, xch, xh, xw]));
         for n in 0..batch {
@@ -682,10 +690,10 @@ impl<T: Float> crate::op::Op<T> for Conv2DInputGrad {
     }
 
     fn grad(&self, ctx: &mut crate::op::GradientContext<T>) {
-        // Second-order convolution gradients are not implemented; report an honest
-        // absence rather than an identity pass-through.
-        ctx.append_input_grad(0, None);
-        ctx.append_input_grad(1, None);
+        crate::tensor_ops::matrix_calculus::append_unsupported_grad(
+            ctx,
+            "conv2d: differentiation of the second order is not implemented".into(),
+        );
     }
 }
 
@@ -754,9 +762,10 @@ impl<T: Float> crate::op::Op<T> for Conv2DFilterGradFromX {
     }
 
     fn grad(&self, ctx: &mut crate::op::GradientContext<T>) {
-        ctx.append_input_grad(0, None);
-        ctx.append_input_grad(1, None);
-        ctx.append_input_grad(2, None);
+        crate::tensor_ops::matrix_calculus::append_unsupported_grad(
+            ctx,
+            "conv2d: differentiation of the second order is not implemented".into(),
+        );
     }
 }
 

@@ -1,9 +1,9 @@
-//! SQLite database implementation — Pure Rust via `oxisql-sqlite-compat` (Limbo engine).
+//! SQLite database implementation — Pure Rust via `oxisql-sqlite-compat`.
 //!
 //! # Architecture: sync/async bridge
 //!
 //! The `DatabaseConnection` trait used in scirs2-io is **synchronous**, while
-//! `oxisql-sqlite-compat` (and the underlying Limbo engine) is fully async (tokio).
+//! `oxisql-sqlite-compat` (and the engine below it) is fully async (tokio).
 //!
 //! The bridge function `run_sync` resolves this impedance mismatch:
 //! - If a tokio runtime is already active (`Handle::try_current()` succeeds) it
@@ -11,13 +11,10 @@
 //!   block without parking the entire executor.
 //! - Otherwise it spins up a fresh single-threaded `Runtime` for the call.
 //!
-//! # Limbo 0.0.22 caveats
+//! # Transactions
 //!
-//! - **ROLLBACK**: not implemented by Limbo; `SqliteTransaction::rollback()`
-//!   returns an error.  This file does not call `rollback()` — `commit()` is
-//!   the only transaction completion path used here.
-//! - **Affected-row count**: retrieved via `SELECT changes()` internally by
-//!   `oxisql-sqlite-compat`, adding one round-trip per DML.
+//! `insert_array` writes all of its rows in one transaction. If one of them is
+//! refused, the transaction is dropped, which rolls it back: no row stays.
 
 use crate::database::{
     ColumnDef, DataType, DatabaseConfig, DatabaseConnection, Index, QueryBuilder, QueryType,
@@ -115,10 +112,10 @@ fn json_param_to_oxi(p: &serde_json::Value) -> Value {
 
 // ── SQLiteConnection ──────────────────────────────────────────────────────────
 
-/// SQLite connection wrapper backed by `oxisql-sqlite-compat` (Pure Rust / Limbo).
+/// SQLite connection wrapper backed by `oxisql-sqlite-compat` (Pure Rust).
 pub struct SQLiteConnection {
     config: DatabaseConfig,
-    /// The underlying async Limbo connection, wrapped in `Mutex` so that the
+    /// The underlying async connection, wrapped in `Mutex` so that the
     /// synchronous `DatabaseConnection` methods can access it from any thread.
     connection: Option<Mutex<SqliteConnection>>,
 }

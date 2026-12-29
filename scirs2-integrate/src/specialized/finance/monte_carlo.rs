@@ -6,6 +6,7 @@
 
 use crate::error::{IntegrateError, IntegrateResult};
 use scirs2_core::ndarray::{Array1, Array2};
+use scirs2_core::random::digital_net::{digits_to_unit, DigitalNet};
 use scirs2_core::random::seeded_rng;
 use scirs2_core::random::{Normal, Rng, SeedableRng, StandardNormal};
 use std::f64::consts::PI;
@@ -1041,105 +1042,22 @@ fn cholesky_lower(a: &Array2<f64>, n: usize) -> IntegrateResult<Vec<Vec<f64>>> {
 
 /// Generate a Sobol low-discrepancy sequence using Gray code enumeration.
 ///
-/// Supports up to 10 dimensions using pre-computed direction numbers.
 /// Returns an Array2 of shape `(n_samples, n_dimensions)` with values in [0, 1).
+/// The sequence starts with the origin; `skip` points are left out.
+///
+/// # Panics
+///
+/// If `n_samples` is zero, or if `n_dimensions` is zero or larger than 21,201.
 pub fn sobol_sequence(n_samples: usize, n_dimensions: usize, skip: usize) -> Array2<f64> {
-    assert!(
-        n_dimensions <= 10,
-        "sobol_sequence supports at most 10 dimensions"
-    );
     assert!(n_samples > 0, "n_samples must be positive");
-
-    // Direction numbers for dimensions 1..10 (standard Joe-Kuo tables, s=1 polynomials)
-    // Dimension 1 is always powers of 2 (m_i = 1).
-    // For dims 2-10 we include the initial direction numbers m[1..s] and the
-    // polynomial degree s (number of initial values).
-    // Format: (degree_s, [m_1, ..., m_s])
-    let direction_data: &[(usize, &[u32])] = &[
-        (1, &[1]),               // dim 2:  x + 1
-        (2, &[1, 1]),            // dim 3:  x^2 + x + 1
-        (3, &[1, 1, 1]),         // dim 4:  x^3 + x^2 + 1
-        (3, &[1, 3, 7]),         // dim 5:  x^3 + x + 1
-        (4, &[1, 1, 5, 11]),     // dim 6
-        (4, &[1, 3, 13, 11]),    // dim 7
-        (5, &[1, 1, 19, 25, 7]), // dim 8
-        (5, &[1, 3, 7, 11, 1]),  // dim 9
-        (5, &[1, 1, 5, 1, 15]),  // dim 10
-    ];
-
-    let max_bits: usize = 32;
-    let scale = (u32::MAX as f64) + 1.0; // 2^32
-
-    // Build direction numbers for each dimension
-    let mut v: Vec<Vec<u32>> = Vec::with_capacity(n_dimensions);
-
-    // Dimension 0: v[i] = 2^(31-i) (powers of 2 in bit 31..0)
-    let mut v0 = vec![0u32; max_bits];
-    for i in 0..max_bits {
-        v0[i] = 1u32 << (max_bits - 1 - i);
-    }
-    v.push(v0);
-
-    for d in 1..n_dimensions {
-        let (s, m_init) = direction_data[d - 1];
-        let mut vd = vec![0u32; max_bits];
-        // Initial direction numbers (left-shifted to fill 32 bits)
-        for i in 0..s.min(max_bits) {
-            vd[i] = if i < m_init.len() {
-                m_init[i] << (max_bits - 1 - i)
-            } else {
-                0
-            };
-        }
-        // Recurrence: v_i = v_{i-s} XOR (v_{i-s} >> s) XOR sum of bit contributions
-        // Standard recurrence for primitive polynomial of degree s with coefficients a_{s-1}..a_1
-        // We use a simplified all-ones polynomial coefficient here
-        for i in s..max_bits {
-            let prev_s = vd[i - s];
-            let mut new_val = prev_s ^ (prev_s >> s);
-            for k in 1..s {
-                new_val ^= vd[i - k];
-            }
-            vd[i] = new_val;
-        }
-        v.push(vd);
-    }
-
-    let mut result = Array2::zeros((n_samples, n_dimensions));
-
-    // Current Sobol point (integer representation)
-    let mut x = vec![0u32; n_dimensions];
-
-    // Skip initial samples
-    for idx in 0..skip {
-        let c = gray_code_trailing_zeros(idx + 1);
-        for d in 0..n_dimensions {
-            x[d] ^= if c < max_bits { v[d][c] } else { 0 };
-        }
-    }
-
-    for sample in 0..n_samples {
-        // Record current point
-        for d in 0..n_dimensions {
-            result[[sample, d]] = x[d] as f64 / scale;
-        }
-        // Advance to next Gray code point
-        let c = gray_code_trailing_zeros(skip + sample + 1);
-        for d in 0..n_dimensions {
-            x[d] ^= if c < max_bits { v[d][c] } else { 0 };
-        }
-    }
-
-    result
-}
-
-/// Number of trailing zeros in the binary representation of n (= position of
-/// the rightmost changed bit in the Gray code sequence).
-fn gray_code_trailing_zeros(n: usize) -> usize {
-    if n == 0 {
-        return 0;
-    }
-    n.trailing_zeros() as usize
+    let net = match DigitalNet::sobol(n_dimensions) {
+        Ok(net) => net,
+        Err(error) => panic!("{error}"),
+    };
+    Array2::from_shape_fn((n_samples, n_dimensions), |(sample, d)| {
+        let index = (skip + sample) as u64;
+        digits_to_unit(net.digits(index ^ (index >> 1), d))
+    })
 }
 
 // ============================================================

@@ -62,7 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     print!("Please enter your name: ");
     io::stdout().flush()?;
     let mut name = String::new();
-    io::stdin().read_line(&mut name)?;
+    read_line(&mut name)?;
 
     let mut profile = UserProfile::new(name.trim().to_string());
 
@@ -78,7 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         io::stdout().flush()?;
 
         let mut choice = String::new();
-        io::stdin().read_line(&mut choice)?;
+        read_line(&mut choice)?;
 
         match choice.trim() {
             "1" => gamma_lesson(&mut profile)?,
@@ -129,7 +129,7 @@ fn gamma_lesson(profile: &mut UserProfile) -> Result<(), Box<dyn std::error::Err
     io::stdout().flush()?;
 
     let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
+    read_line(&mut answer)?;
 
     match answer.trim().parse::<f64>() {
         Ok(val) if (val - 24.0).abs() < 0.1 => {
@@ -151,7 +151,7 @@ fn gamma_lesson(profile: &mut UserProfile) -> Result<(), Box<dyn std::error::Err
     io::stdout().flush()?;
 
     let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
+    read_line(&mut answer)?;
 
     if answer.trim().to_lowercase() == "b" {
         println!("Correct! The functional equation is Γ(z+1) = z·Γ(z)");
@@ -168,7 +168,7 @@ fn gamma_lesson(profile: &mut UserProfile) -> Result<(), Box<dyn std::error::Err
     io::stdout().flush()?;
 
     let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
+    read_line(&mut answer)?;
 
     let sqrt_pi = PI.sqrt();
     match answer.trim().parse::<f64>() {
@@ -214,7 +214,7 @@ fn bessel_lesson(profile: &mut UserProfile) -> Result<(), Box<dyn std::error::Er
     io::stdout().flush()?;
 
     let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
+    read_line(&mut answer)?;
 
     if answer.trim().to_lowercase() == "a" {
         println!("Correct! J_n is regular at the origin, unlike Y_n.");
@@ -236,7 +236,7 @@ fn bessel_lesson(profile: &mut UserProfile) -> Result<(), Box<dyn std::error::Er
         io::stdout().flush()?;
 
         let mut answer = String::new();
-        io::stdin().read_line(&mut answer)?;
+        read_line(&mut answer)?;
 
         if answer.trim().to_lowercase() == "b" {
             println!("Correct! The first zero is approximately {:.6}", first_zero);
@@ -258,7 +258,7 @@ fn bessel_lesson(profile: &mut UserProfile) -> Result<(), Box<dyn std::error::Er
     io::stdout().flush()?;
 
     let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
+    read_line(&mut answer)?;
 
     if answer.trim().to_lowercase() == "c" {
         println!("Correct! Modified Bessel functions are related to regular Bessel functions.");
@@ -301,7 +301,7 @@ fn error_function_lesson(profile: &mut UserProfile) -> Result<(), Box<dyn std::e
     io::stdout().flush()?;
 
     let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
+    read_line(&mut answer)?;
 
     if answer.trim().to_lowercase() == "b" {
         println!("Correct! erf(∞) = 1");
@@ -319,7 +319,7 @@ fn error_function_lesson(profile: &mut UserProfile) -> Result<(), Box<dyn std::e
     io::stdout().flush()?;
 
     let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
+    read_line(&mut answer)?;
 
     if answer.trim().to_lowercase() == "b" {
         println!("Correct! The error function is an odd function.");
@@ -337,7 +337,7 @@ fn error_function_lesson(profile: &mut UserProfile) -> Result<(), Box<dyn std::e
     io::stdout().flush()?;
 
     let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
+    read_line(&mut answer)?;
 
     if answer.trim().to_lowercase() == "a" {
         println!("Correct! erfc is the complementary error function.");
@@ -371,7 +371,7 @@ fn practice_problems(profile: &mut UserProfile) -> Result<(), Box<dyn std::error
     io::stdout().flush()?;
 
     let mut choice = String::new();
-    io::stdin().read_line(&mut choice)?;
+    read_line(&mut choice)?;
 
     match choice.trim() {
         "1" => beginner_problems(profile)?,
@@ -390,7 +390,7 @@ fn beginner_problems(profile: &mut UserProfile) -> Result<(), Box<dyn std::error
     io::stdout().flush()?;
 
     let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
+    read_line(&mut answer)?;
 
     match answer.trim().parse::<f64>() {
         Ok(val) if (val - 2.0).abs() < 0.1 => {
@@ -416,7 +416,7 @@ fn intermediate_problems(profile: &mut UserProfile) -> Result<(), Box<dyn std::e
     io::stdout().flush()?;
 
     let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
+    read_line(&mut answer)?;
 
     if answer.trim().to_lowercase() == "false" {
         println!("Correct! The zeros are NOT equally spaced.");
@@ -448,7 +448,7 @@ fn advanced_problems(profile: &mut UserProfile) -> Result<(), Box<dyn std::error
     io::stdout().flush()?;
 
     let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
+    read_line(&mut answer)?;
 
     let expected_val = 0.5 * expected;
     match answer.trim().parse::<f64>() {
@@ -492,4 +492,14 @@ fn show_progress(profile: &UserProfile) {
     }
 
     println!("{:=^60}", "");
+}
+
+/// Reads one line from the standard input. The program ends when there is no more input.
+fn read_line(buffer: &mut String) -> io::Result<usize> {
+    let count = io::stdin().read_line(buffer)?;
+    if count == 0 {
+        println!("\nEnd of input.");
+        std::process::exit(0);
+    }
+    Ok(count)
 }

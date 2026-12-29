@@ -4,7 +4,8 @@ use crate::csr::CsrMatrix;
 use crate::error::SparseResult;
 use crate::linalg::interface::LinearOperator;
 use crate::sparray::SparseArray;
-use scirs2_core::ndarray::{Array1, ArrayView1};
+use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
+use scirs2_core::numeric::matrix_functions::{self, map_real};
 use scirs2_core::numeric::{Float, NumAssign};
 use scirs2_core::random::{Rng, RngExt};
 use scirs2_core::SparseElement;
@@ -15,7 +16,8 @@ use std::ops::{Add, Div, Mul, Sub};
 /// Compute the action of the matrix exponential on a vector: y = exp(t*A) * v
 ///
 /// This function computes y = exp(t*A) * v without explicitly forming exp(t*A),
-/// using a Krylov subspace approximation.
+/// using a Krylov subspace approximation. The way from 0 to `t` is divided into steps for which
+/// the subspace is large enough.
 ///
 /// # Arguments
 ///
@@ -23,7 +25,7 @@ use std::ops::{Add, Div, Mul, Sub};
 /// * `v` - The vector to multiply
 /// * `t` - The scalar parameter (usually time)
 /// * `m` - The dimension of the Krylov subspace (default: 30)
-/// * `tol` - Tolerance for the approximation (default: 1e-7)
+/// * `tol` - Relative tolerance for the approximation (default: 1e-7)
 ///
 /// # Returns
 ///
@@ -53,89 +55,78 @@ where
     }
 
     let n = rows;
-    let m = m.unwrap_or(30.min(n - 1));
-    let tol = tol.unwrap_or(F::from(1e-7).expect("Failed to convert constant to float"));
+    let number = |x: f64| F::from(x).unwrap_or_else(F::epsilon);
+    let m = m.unwrap_or(30).clamp(1, n.max(1));
+    let tol = tol.unwrap_or(number(1e-7)).max(F::epsilon() * number(10.0));
 
-    // Special case: t = 0
-    if t == F::sparse_zero() {
-        return Ok(v.to_vec());
-    }
-
-    // Normalize the initial vector
-    let v_norm = norm2(v);
-    if v_norm == F::sparse_zero() {
-        return Ok(vec![F::sparse_zero(); n]);
-    }
-
-    let v_normalized: Vec<F> = v.iter().map(|&vi| vi / v_norm).collect();
-
-    // Build Krylov subspace using Arnoldi iteration
-    let mut v = vec![v_normalized.clone()]; // Orthonormal basis
-    let mut h = vec![vec![F::sparse_zero(); m]; m + 1]; // Upper Hessenberg matrix
-
-    for j in 0..m {
-        // Compute w = A * v[j]
-        let mut w = a.matvec(&v[j])?;
-
-        // Orthogonalize w against previous vectors
-        for i in 0..=j {
-            let h_ij = dot(&v[i], &w);
-            h[i][j] = h_ij;
-            // w = w - h_ij * v[i]
-            for (k, w_val) in w.iter_mut().enumerate().take(n) {
-                *w_val -= h_ij * v[i][k];
-            }
-        }
-
-        let h_next = norm2(&w);
-        h[j + 1][j] = h_next;
-
-        // Check for breakdown
-        if h_next.abs() < tol * F::from(100).expect("Failed to convert constant to float") {
-            // Early termination - Krylov subspace is exhausted
+    let mut x = v.to_vec();
+    let mut done = F::sparse_zero(); // share of `t` that lies behind
+    let mut step = F::sparse_one();
+    while done < F::sparse_one() && t != F::sparse_zero() {
+        let beta = norm2(&x);
+        if beta == F::sparse_zero() {
             break;
         }
 
-        // Normalize w and add to basis
-        let w_normalized: Vec<F> = w.iter().map(|&wi| wi / h_next).collect();
-        v.push(w_normalized);
-    }
-
-    // Extract the square Hessenberg matrix
-    let actual_m = v.len() - 1;
-
-    // Special case: if Krylov subspace has dimension 1
-    if actual_m == 0 {
-        // For 1x1 case, h[0][0] contains the eigenvalue
-        let lambda = h[0][0];
-        let exp_t_lambda = (t * lambda).exp();
-        let mut y = vec![F::sparse_zero(); n];
-        for (j, y_val) in y.iter_mut().enumerate().take(n) {
-            *y_val = v_norm * exp_t_lambda * v[0][j];
+        // Krylov subspace by the Arnoldi iteration, with the orthogonalization made twice
+        let mut basis = vec![x.iter().map(|&xi| xi / beta).collect::<Vec<F>>()];
+        let mut h = vec![vec![F::sparse_zero(); m]; m];
+        let mut size = m;
+        let mut leaving = F::sparse_zero(); // norm of the part that leaves the subspace
+        for col in 0..m {
+            let mut w = a.matvec(&basis[col])?;
+            let before = norm2(&w);
+            for _ in 0..2 {
+                for (row, q) in basis.iter().enumerate() {
+                    let c = dot(q, &w);
+                    h[row][col] += c;
+                    for (wk, qk) in w.iter_mut().zip(q) {
+                        *wk -= c * *qk;
+                    }
+                }
+            }
+            let norm = norm2(&w);
+            if norm <= F::epsilon() * number(10.0) * before {
+                // an invariant subspace: the result is exact
+                size = col + 1;
+                leaving = F::sparse_zero();
+                break;
+            }
+            leaving = norm;
+            if col + 1 < m {
+                h[col + 1][col] = norm;
+                basis.push(w.iter().map(|&wi| wi / norm).collect());
+            }
         }
-        return Ok(y);
-    }
+        h.truncate(size);
+        h.iter_mut().for_each(|row| row.truncate(size));
 
-    let mut h_square = vec![vec![F::sparse_zero(); actual_m]; actual_m];
-    for (i, h_row) in h.iter().enumerate().take(actual_m) {
-        for (j, &h_val) in h_row.iter().enumerate().take(actual_m) {
-            h_square[i][j] = h_val;
+        step = step.min(F::sparse_one() - done);
+        loop {
+            let e = matrix_exponential_dense(&h, t * step)?;
+            let estimate = (t * step).abs() * leaving * e[size - 1][0].abs();
+            let growth = e.iter().fold(F::sparse_one(), |g, row| g.max(row[0].abs()));
+            if estimate <= tol * step * growth {
+                x = vec![F::sparse_zero(); n];
+                for (q, row) in basis.iter().zip(&e) {
+                    let c = beta * row[0];
+                    for (xk, qk) in x.iter_mut().zip(q) {
+                        *xk += c * *qk;
+                    }
+                }
+                break;
+            }
+            step /= number(2.0);
+            if step < F::epsilon() {
+                return Err(crate::error::SparseError::ConvergenceError(
+                    "expm_multiply: the steps became too small; use a larger subspace".to_string(),
+                ));
+            }
         }
+        done += step;
+        step *= number(2.0);
     }
-
-    // Compute exp(t*H) using scaling and squaring
-    let exp_t_h = matrix_exponential_dense(&h_square, t)?;
-
-    // Compute y = v_norm * V * exp(t*H) * e1
-    let mut y = vec![F::sparse_zero(); n];
-    for (i, v_row) in v.iter().enumerate().take(actual_m) {
-        let coeff = v_norm * exp_t_h[i][0];
-        for (j, y_val) in y.iter_mut().enumerate().take(n) {
-            *y_val += coeff * v_row[j];
-        }
-    }
-
-    Ok(y)
+    Ok(x)
 }
 
 /// Compute matrix exponential of a small dense matrix
@@ -144,93 +135,11 @@ fn matrix_exponential_dense<F>(h: &[Vec<F>], t: F) -> SparseResult<Vec<Vec<F>>>
 where
     F: Float + NumAssign + SparseElement + 'static,
 {
-    let _n = h.len();
-
-    // Scaling: find s such that ||t*H/2^s|| < 1
-    let mut s = 0;
-    let mut scale = F::sparse_one();
-    let h_norm = matrix_norm_inf(h);
-    let mut scaled_norm = (t * h_norm).abs();
-
-    while scaled_norm > F::sparse_one() {
-        s += 1;
-        scale *= F::from(2).expect("Failed to convert constant to float");
-        scaled_norm /= F::from(2).expect("Failed to convert constant to float");
-    }
-
-    let t_scaled = t / scale;
-
-    // Compute Padé approximation of exp(t_scaled * H)
-    let mut exp_h = pade_approximation(h, t_scaled, 6)?;
-
-    // Squaring phase: exp(t*H) = (exp(t*H/2^s))^(2^s)
-    for _ in 0..s {
-        exp_h = matrix_multiply_dense(&exp_h, &exp_h)?;
-    }
-
-    Ok(exp_h)
-}
-
-/// Padé approximation for matrix exponential
-#[allow(dead_code)]
-fn pade_approximation<F>(a: &[Vec<F>], t: F, order: usize) -> SparseResult<Vec<Vec<F>>>
-where
-    F: Float + NumAssign + SparseElement + 'static,
-{
-    let n = a.len();
-
-    // Compute powers of t*A
-    let mut t_a = vec![vec![F::sparse_zero(); n]; n];
-    for i in 0..n {
-        for j in 0..n {
-            t_a[i][j] = t * a[i][j];
-        }
-    }
-
-    let mut powers = vec![identity_matrix(n)];
-    powers.push(t_a.clone());
-
-    for p in 2..=order {
-        let prev = &powers[p - 1];
-        let next = matrix_multiply_dense(&t_a, prev)?;
-        powers.push(next);
-    }
-
-    // Padé coefficients for order 6
-    let num_coeffs = [
-        F::sparse_one(),
-        F::from(0.5).expect("Failed to convert constant to float"),
-        F::from(3.0 / 26.0).expect("Failed to convert to float"),
-        F::from(1.0 / 312.0).expect("Failed to convert to float"),
-        F::from(1.0 / 11232.0).expect("Failed to convert to float"),
-        F::from(1.0 / 506880.0).expect("Failed to convert to float"),
-        F::from(1.0 / 18811680.0).expect("Failed to convert to float"),
-    ];
-
-    let den_coeffs = [
-        F::sparse_one(),
-        F::from(-0.5).expect("Failed to convert constant to float"),
-        F::from(3.0 / 26.0).expect("Failed to convert to float"),
-        F::from(-1.0 / 312.0).expect("Failed to convert to float"),
-        F::from(1.0 / 11232.0).expect("Failed to convert to float"),
-        F::from(-1.0 / 506880.0).expect("Failed to convert to float"),
-        F::from(1.0 / 18811680.0).expect("Failed to convert to float"),
-    ];
-
-    // Compute numerator and denominator
-    let mut num = zero_matrix(n);
-    let mut den = zero_matrix(n);
-
-    for (i, coeff) in num_coeffs.iter().enumerate().take(order + 1) {
-        add_scaled_matrix(&mut num, &powers[i], *coeff);
-    }
-
-    for (i, coeff) in den_coeffs.iter().enumerate().take(order + 1) {
-        add_scaled_matrix(&mut den, &powers[i], *coeff);
-    }
-
-    // Solve den * exp_A = num for exp_A
-    solve_matrix_equation(&den, &num)
+    let n = h.len();
+    let scaled = Array2::from_shape_fn((n, n), |(i, j)| t * h[i][j]);
+    let e = map_real(&scaled.view(), matrix_functions::expm)
+        .map_err(|e| crate::error::SparseError::ComputationError(e.to_string()))?;
+    Ok(e.rows().into_iter().map(|row| row.to_vec()).collect())
 }
 
 /// Estimate the 2-norm (spectral norm) of a sparse matrix using power iteration
@@ -874,135 +783,6 @@ fn dot<F: Float + Sum>(x: &[F], y: &[F]) -> F {
 #[allow(dead_code)]
 fn norm2<F: Float + Sum>(x: &[F]) -> F {
     dot(x, x).sqrt()
-}
-
-/// Compute the infinity norm of a matrix
-#[allow(dead_code)]
-fn matrix_norm_inf<F: Float + SparseElement>(a: &[Vec<F>]) -> F {
-    let mut max_norm = F::sparse_zero();
-    for row in a {
-        let row_sum: F = row
-            .iter()
-            .map(|&x| x.abs())
-            .fold(F::sparse_zero(), |a, b| a + b);
-        if row_sum > max_norm {
-            max_norm = row_sum;
-        }
-    }
-    max_norm
-}
-
-/// Create an identity matrix
-#[allow(dead_code)]
-fn identity_matrix<F: Float + SparseElement>(n: usize) -> Vec<Vec<F>> {
-    let mut identity = vec![vec![F::sparse_zero(); n]; n];
-    for (i, row) in identity.iter_mut().enumerate().take(n) {
-        row[i] = F::sparse_one();
-    }
-    identity
-}
-
-/// Create a zero matrix
-#[allow(dead_code)]
-fn zero_matrix<F: Float + SparseElement>(n: usize) -> Vec<Vec<F>> {
-    vec![vec![F::sparse_zero(); n]; n]
-}
-
-/// Add a scaled matrix to another: A += alpha * B
-#[allow(dead_code)]
-fn add_scaled_matrix<F: Float + NumAssign>(a: &mut [Vec<F>], b: &[Vec<F>], alpha: F) {
-    let n = a.len();
-    for i in 0..n {
-        for j in 0..n {
-            a[i][j] += alpha * b[i][j];
-        }
-    }
-}
-
-/// Multiply two dense matrices
-#[allow(dead_code)]
-fn matrix_multiply_dense<F: Float + NumAssign + SparseElement>(
-    a: &[Vec<F>],
-    b: &[Vec<F>],
-) -> SparseResult<Vec<Vec<F>>> {
-    let n = a.len();
-    let mut c = vec![vec![F::sparse_zero(); n]; n];
-
-    for (i, c_row) in c.iter_mut().enumerate().take(n) {
-        for (j, c_val) in c_row.iter_mut().enumerate().take(n) {
-            for (k, &a_val) in a[i].iter().enumerate().take(n) {
-                *c_val += a_val * b[k][j];
-            }
-        }
-    }
-
-    Ok(c)
-}
-
-/// Solve the matrix equation AX = B for X
-#[allow(dead_code)]
-fn solve_matrix_equation<F: Float + NumAssign + SparseElement>(
-    a: &[Vec<F>],
-    b: &[Vec<F>],
-) -> SparseResult<Vec<Vec<F>>> {
-    let n = a.len();
-
-    // LU decomposition
-    let mut l = vec![vec![F::sparse_zero(); n]; n];
-    let mut u = a.to_vec();
-
-    for (i, l_row) in l.iter_mut().enumerate().take(n) {
-        l_row[i] = F::sparse_one();
-    }
-
-    // Gaussian elimination
-    if n > 1 {
-        for k in 0..n - 1 {
-            for i in k + 1..n {
-                if u[k][k].abs() < F::epsilon() {
-                    return Err(crate::error::SparseError::SingularMatrix(
-                        "Matrix is singular".to_string(),
-                    ));
-                }
-                let factor = u[i][k] / u[k][k];
-                l[i][k] = factor;
-                for j in k..n {
-                    u[i][j] = u[i][j] - factor * u[k][j];
-                }
-            }
-        }
-    }
-
-    // Solve LY = B for Y
-    let mut y = vec![vec![F::sparse_zero(); n]; n];
-    for j in 0..n {
-        for i in 0..n {
-            let mut sum = b[i][j];
-            for (k, &l_val) in l[i].iter().enumerate().take(i) {
-                sum -= l_val * y[k][j];
-            }
-            y[i][j] = sum;
-        }
-    }
-
-    // Solve UX = Y for X
-    let mut x = vec![vec![F::sparse_zero(); n]; n];
-    for j in 0..n {
-        for i in (0..n).rev() {
-            let mut sum = y[i][j];
-            for (k, &u_val) in u[i].iter().enumerate().skip(i + 1).take(n - i - 1) {
-                sum -= u_val * x[k][j];
-            }
-            if u[i][i].abs() < F::epsilon() {
-                return Err(crate::error::SparseError::SingularMatrix(
-                    "Matrix is singular".to_string(),
-                ));
-            }
-            x[i][j] = sum / u[i][i];
-        }
-    }
-
-    Ok(x)
 }
 
 /// Enhanced 2-norm estimation for sparse arrays using power iteration

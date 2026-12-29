@@ -7,7 +7,7 @@
 
 // Import internal modules
 #[allow(unused_imports)]
-mod adaptive;
+pub(crate) mod adaptive;
 pub mod dpss_enhanced; // Re-enabled with no external dependencies
 pub mod enhanced;
 mod ftest;

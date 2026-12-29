@@ -14,6 +14,7 @@
 //! - Skogestad & Postlethwaite, *Multivariable Feedback Design*, 2nd ed.
 //! - Zhou, Doyle & Glover, *Robust and Optimal Control*, Ch. 16
 
+use crate::equation_kernels::{balance, narrow, widen};
 use crate::error::{LinalgError, LinalgResult};
 use scirs2_core::ndarray::{Array1, Array2, ArrayView2, ScalarOperand};
 use scirs2_core::numeric::{Float, NumAssign};
@@ -37,101 +38,6 @@ impl<F> CtrlFloat for F where
 // ---------------------------------------------------------------------------
 // Internal dense matrix utilities (Vec<Vec<F>> based for solver internals)
 // ---------------------------------------------------------------------------
-
-/// Dense n×n matrix multiply C = A · B.
-fn matmul_sq<F: CtrlFloat>(a: &Array2<F>, b: &Array2<F>, n: usize) -> Array2<F> {
-    let mut c = Array2::<F>::zeros((n, n));
-    for i in 0..n {
-        for k in 0..n {
-            let a_ik = a[[i, k]];
-            if a_ik == F::zero() {
-                continue;
-            }
-            for j in 0..n {
-                c[[i, j]] += a_ik * b[[k, j]];
-            }
-        }
-    }
-    c
-}
-
-/// Transpose of an n×n matrix.
-fn transpose_sq<F: CtrlFloat>(a: &Array2<F>, n: usize) -> Array2<F> {
-    let mut t = Array2::<F>::zeros((n, n));
-    for i in 0..n {
-        for j in 0..n {
-            t[[j, i]] = a[[i, j]];
-        }
-    }
-    t
-}
-
-/// Add two n×n matrices in-place: a += b.
-fn mat_add_inplace<F: CtrlFloat>(a: &mut Array2<F>, b: &Array2<F>, n: usize) {
-    for i in 0..n {
-        for j in 0..n {
-            a[[i, j]] += b[[i, j]];
-        }
-    }
-}
-
-/// Gauss-Jordan inverse of a square matrix.
-fn mat_inv_gauss<F: CtrlFloat>(a: &Array2<F>, n: usize) -> LinalgResult<Array2<F>> {
-    let mut aug: Vec<Vec<F>> = (0..n)
-        .map(|i| {
-            let mut row: Vec<F> = (0..n).map(|j| a[[i, j]]).collect();
-            for j in 0..n {
-                row.push(if i == j { F::one() } else { F::zero() });
-            }
-            row
-        })
-        .collect();
-
-    let eps = F::epsilon() * F::from(1_000.0).unwrap_or(F::one());
-
-    for col in 0..n {
-        let pivot_row = (col..n)
-            .max_by(|&r1, &r2| {
-                aug[r1][col]
-                    .abs()
-                    .partial_cmp(&aug[r2][col].abs())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .unwrap_or(col);
-        aug.swap(col, pivot_row);
-
-        let pivot = aug[col][col];
-        if pivot.abs() < eps {
-            return Err(LinalgError::SingularMatrixError(
-                "Singular matrix in Gauss-Jordan inversion (control_theory)".into(),
-            ));
-        }
-        let inv_pivot = F::one() / pivot;
-        for elem in aug[col].iter_mut() {
-            *elem *= inv_pivot;
-        }
-        for i in 0..n {
-            if i != col {
-                let factor = aug[i][col];
-                if factor == F::zero() {
-                    continue;
-                }
-                let col_row = aug[col].clone();
-                for (j, &v) in col_row.iter().enumerate() {
-                    aug[i][j] -= factor * v;
-                }
-            }
-        }
-    }
-
-    let mut inv = Array2::<F>::zeros((n, n));
-    for i in 0..n {
-        for j in 0..n {
-            inv[[i, j]] = aug[i][n + j];
-        }
-    }
-    Ok(inv)
-}
 
 /// Solve a dense n×n linear system Ax = b via Gaussian elimination with partial pivoting.
 fn solve_linear<F: CtrlFloat>(a: &[Vec<F>], b: &[F], n: usize) -> LinalgResult<Vec<F>> {
@@ -351,8 +257,8 @@ pub fn lyapunov_discrete<F: CtrlFloat>(
 /// Solve the **Continuous Algebraic Riccati Equation (CARE)**:
 /// `AᵀX + XA − XBR⁻¹BᵀX + Q = 0`.
 ///
-/// Uses Newton's method (CARE Newton iteration) starting from the solution
-/// of the associated Lyapunov equation.
+/// The invariant subspace of the Hamiltonian matrix comes from the matrix sign function, followed by
+/// Newton's method.
 ///
 /// # Arguments
 /// * `a` - System matrix A (n×n)
@@ -361,10 +267,10 @@ pub fn lyapunov_discrete<F: CtrlFloat>(
 /// * `r` - Input cost matrix R (m×m), symmetric PD
 ///
 /// # Returns
-/// Symmetric positive semi-definite solution matrix X (n×n).
+/// The symmetric positive semi-definite solution matrix X (n×n) that stabilizes the system.
 ///
 /// # Errors
-/// Returns `LinalgError` if the system cannot be solved.
+/// Returns `LinalgError` if no control stabilizes the system.
 ///
 /// # Examples
 ///
@@ -405,100 +311,13 @@ pub fn riccati_continuous<F: CtrlFloat>(
         ));
     }
 
-    // R⁻¹
-    let r_inv = mat_inv_gauss(&r.to_owned(), m)?;
-
-    // S = B R⁻¹ Bᵀ  (n×n)
-    let r_inv_bt = {
-        let mut s = Array2::<F>::zeros((m, n));
-        for i in 0..m {
-            for j in 0..n {
-                for k in 0..m {
-                    s[[i, j]] += r_inv[[i, k]] * b[[j, k]];
-                }
-            }
-        }
-        s
-    };
-    let mut s_mat = Array2::<F>::zeros((n, n));
-    for i in 0..n {
-        for k in 0..m {
-            let b_ik = b[[i, k]];
-            if b_ik == F::zero() {
-                continue;
-            }
-            for j in 0..n {
-                s_mat[[i, j]] += b_ik * r_inv_bt[[k, j]];
-            }
-        }
-    }
-
-    // Newton iteration: starting with X_0 = Q (symmetric), iterate
-    //   A_k = A − S X_k
-    //   Solve Lyapunov: A_kᵀ X_{k+1} + X_{k+1} A_k + X_k S X_k + Q = 0
-    // Equivalently the Newton step for CARE.
-    //
-    // We use a simpler fixed-point / sign-function seed:
-    // Start with X₀ = 0 and apply Newton-Kleinman iteration.
-    let tol = F::epsilon() * F::from(1e6).unwrap_or(F::one());
-    let max_iter = 100usize;
-
-    let mut x = Array2::<F>::zeros((n, n));
-    let a_t = transpose_sq(&a.to_owned(), n);
-
-    for _iter in 0..max_iter {
-        // A_cl = A − S X
-        let sx = matmul_sq(&s_mat, &x, n);
-        let mut a_cl = a.to_owned();
-        for i in 0..n {
-            for j in 0..n {
-                a_cl[[i, j]] -= sx[[i, j]];
-            }
-        }
-
-        // Q_k = Q + X S X
-        let xs = matmul_sq(&x, &s_mat, n);
-        let xsx = matmul_sq(&xs, &x, n);
-        let mut q_k = q.to_owned();
-        mat_add_inplace(&mut q_k, &xsx, n);
-
-        // Solve Lyapunov: A_clᵀ X_new + X_new A_cl + Q_k = 0
-        let a_cl_t = transpose_sq(&a_cl, n);
-        let x_new = lyapunov_continuous(&a_cl_t.view(), &q_k.view())?;
-
-        // Check convergence
-        let mut diff = F::zero();
-        for i in 0..n {
-            for j in 0..n {
-                let d = (x_new[[i, j]] - x[[i, j]]).abs();
-                if d > diff {
-                    diff = d;
-                }
-            }
-        }
-        x = x_new;
-        if diff < tol {
-            break;
-        }
-    }
-
-    // Symmetrize
-    let x_t = transpose_sq(&x, n);
-    let two = F::from(2.0).unwrap_or(F::one());
-    for i in 0..n {
-        for j in 0..n {
-            x[[i, j]] = (x[[i, j]] + x_t[[i, j]]) / two;
-        }
-    }
-
-    let _ = a_t; // suppress unused warning
-    Ok(x)
+    crate::matrix_equations::solve_continuous_riccati(a, b, q, r)
 }
 
 /// Solve the **Discrete Algebraic Riccati Equation (DARE)**:
 /// `AᵀXA − X − AᵀXB(R + BᵀXB)⁻¹BᵀXA + Q = 0`.
 ///
-/// Uses Newton-Kleinman iteration: at each step solves a discrete Lyapunov equation.
+/// See [`crate::matrix_equations::solve_discrete_riccati`].
 ///
 /// # Arguments
 /// * `a` - System matrix A (n×n)
@@ -507,11 +326,11 @@ pub fn riccati_continuous<F: CtrlFloat>(
 /// * `r` - Input cost matrix R (m×m), symmetric PD
 ///
 /// # Returns
-/// Symmetric positive semi-definite solution matrix X (n×n).
+/// The symmetric positive semi-definite solution matrix X (n×n) that stabilizes the system.
 ///
 /// # Examples
 ///
-/// ```no_run
+/// ```
 /// use scirs2_core::ndarray::array;
 /// use scirs2_linalg::control_theory::riccati_discrete;
 ///
@@ -548,138 +367,7 @@ pub fn riccati_discrete<F: CtrlFloat>(
         ));
     }
 
-    let tol = F::epsilon() * F::from(1e6).unwrap_or(F::one());
-    let max_iter = 100usize;
-
-    let mut x = q.to_owned();
-
-    for _iter in 0..max_iter {
-        // Compute R + BᵀXB  (m×m)
-        let xb = {
-            let mut tmp = Array2::<F>::zeros((n, m));
-            for i in 0..n {
-                for j in 0..m {
-                    for k in 0..n {
-                        tmp[[i, j]] += x[[i, k]] * b[[k, j]];
-                    }
-                }
-            }
-            tmp
-        };
-        let mut rbxb = r.to_owned();
-        for i in 0..m {
-            for j in 0..m {
-                let mut s = F::zero();
-                for k in 0..n {
-                    s += b[[k, i]] * xb[[k, j]];
-                }
-                rbxb[[i, j]] += s;
-            }
-        }
-        let rbxb_inv = mat_inv_gauss(&rbxb, m)?;
-
-        // K = (R + BᵀXB)⁻¹ BᵀXA  (m×n)
-        // BᵀX  (m×n)
-        let btx = {
-            let mut tmp = Array2::<F>::zeros((m, n));
-            for i in 0..m {
-                for j in 0..n {
-                    for k in 0..n {
-                        tmp[[i, j]] += b[[k, i]] * x[[k, j]];
-                    }
-                }
-            }
-            tmp
-        };
-        // BᵀXA  (m×n)
-        let btxa = {
-            let mut tmp = Array2::<F>::zeros((m, n));
-            for i in 0..m {
-                for j in 0..n {
-                    for k in 0..n {
-                        tmp[[i, j]] += btx[[i, k]] * a[[k, j]];
-                    }
-                }
-            }
-            tmp
-        };
-        // K = Rinv_eff · BᵀXA
-        let k_gain = {
-            let mut tmp = Array2::<F>::zeros((m, n));
-            for i in 0..m {
-                for j in 0..n {
-                    for k in 0..m {
-                        tmp[[i, j]] += rbxb_inv[[i, k]] * btxa[[k, j]];
-                    }
-                }
-            }
-            tmp
-        };
-
-        // A_cl = A − B K  (n×n)
-        let bk = {
-            let mut tmp = Array2::<F>::zeros((n, n));
-            for i in 0..n {
-                for j in 0..n {
-                    for k in 0..m {
-                        tmp[[i, j]] += b[[i, k]] * k_gain[[k, j]];
-                    }
-                }
-            }
-            tmp
-        };
-        let mut a_cl = a.to_owned();
-        for i in 0..n {
-            for j in 0..n {
-                a_cl[[i, j]] -= bk[[i, j]];
-            }
-        }
-
-        // Q_k = Aᵀ X A_cl + Q  = AᵀXA − AᵀXBK + Q
-        // We compute Aᵀ X A_cl
-        let xa_cl = matmul_sq(&x, &a_cl, n);
-        let atxa_cl = {
-            let mut tmp = Array2::<F>::zeros((n, n));
-            for i in 0..n {
-                for j in 0..n {
-                    for k in 0..n {
-                        tmp[[i, j]] += a[[k, i]] * xa_cl[[k, j]];
-                    }
-                }
-            }
-            tmp
-        };
-        let mut q_k = q.to_owned();
-        mat_add_inplace(&mut q_k, &atxa_cl, n);
-
-        // Solve discrete Lyapunov: A_cl X_new A_clᵀ - X_new + Q_k = 0
-        let x_new = lyapunov_discrete(&a_cl.view(), &q_k.view())?;
-
-        // Check convergence
-        let mut diff = F::zero();
-        for i in 0..n {
-            for j in 0..n {
-                let d = (x_new[[i, j]] - x[[i, j]]).abs();
-                if d > diff {
-                    diff = d;
-                }
-            }
-        }
-        x = x_new;
-        if diff < tol {
-            break;
-        }
-    }
-
-    // Symmetrize
-    let two = F::from(2.0).unwrap_or(F::one());
-    let x_t = transpose_sq(&x, n);
-    for i in 0..n {
-        for j in 0..n {
-            x[[i, j]] = (x[[i, j]] + x_t[[i, j]]) / two;
-        }
-    }
-    Ok(x)
+    crate::matrix_equations::solve_discrete_riccati(a, b, q, r)
 }
 
 // ---------------------------------------------------------------------------
@@ -891,8 +579,7 @@ pub fn observability_gramian<F: CtrlFloat>(
     }
 
     // Solve Aᵀ Wo + Wo A + CᵀC = 0
-    let at = transpose_sq(&a.to_owned(), n);
-    lyapunov_continuous(&at.view(), &ctc.view())
+    lyapunov_continuous(&a.t(), &ctc.view())
 }
 
 // ---------------------------------------------------------------------------
@@ -910,7 +597,7 @@ pub struct BalancedTruncationResult<F: CtrlFloat> {
     pub c_r: Array2<F>,
     /// Hankel singular values (sorted descending)
     pub hankel_singular_values: Array1<F>,
-    /// Transformation matrix T used for balancing (n×r)
+    /// Transformation matrix T with x ≈ T x_r (n×r)
     pub transform: Array2<F>,
 }
 
@@ -930,7 +617,8 @@ pub struct BalancedTruncationResult<F: CtrlFloat> {
 /// [`BalancedTruncationResult`] containing the reduced matrices and Hankel singular values.
 ///
 /// # Errors
-/// Returns `LinalgError` if the Gramian computations fail or `r > n`.
+/// Returns `LinalgError` if the Gramian computations fail, if `r > n`, or if fewer than `r` states are
+/// both controllable and observable.
 ///
 /// # Examples
 ///
@@ -953,9 +641,6 @@ pub fn balanced_truncation<F: CtrlFloat>(
     r: usize,
 ) -> LinalgResult<BalancedTruncationResult<F>> {
     let n = a.nrows();
-    let m = b.ncols();
-    let p = c.nrows();
-
     check_square(a, "balanced_truncation: A")?;
     if b.nrows() != n {
         return Err(LinalgError::ShapeError(
@@ -973,190 +658,18 @@ pub fn balanced_truncation<F: CtrlFloat>(
         )));
     }
 
-    // Compute Gramians
     let wc = controllability_gramian(a, b)?;
     let wo = observability_gramian(a, c)?;
-
-    // Hankel singular values: sqrt(eigenvalues of Wc Wo)
-    let wc_wo = matmul_sq(&wc, &wo, n);
-
-    // Power-iteration eigenvalues of the symmetric part for Hankel SV
-    // The product Wc Wo is not necessarily symmetric; we compute eigenvalues of
-    // the symmetric part (Wc Wo + Wo Wc)/2 as an approximation for the HSV ordering.
-    let wo_wc = matmul_sq(&wo, &wc, n);
-    let mut wc_wo_sym = Array2::<F>::zeros((n, n));
-    let two = F::from(2.0).unwrap_or(F::one());
-    for i in 0..n {
-        for j in 0..n {
-            wc_wo_sym[[i, j]] = (wc_wo[[i, j]] + wo_wc[[i, j]]) / two;
-        }
-    }
-
-    // Eigenvalues of the symmetric positive-semidefinite matrix wc_wo_sym
-    let tol = F::epsilon() * F::from(1e6).unwrap_or(F::one());
-    let (eig_vals, _eig_vecs) = power_iter_eig(&wc_wo_sym, n, tol, 500)?;
-
-    // HSV = sqrt(|eigenvalue|)
-    let mut hsv_indexed: Vec<(usize, F)> = eig_vals
-        .iter()
-        .enumerate()
-        .map(|(i, &e)| (i, e.abs().sqrt()))
-        .collect();
-    hsv_indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-    let hsv: Array1<F> = Array1::from_vec(hsv_indexed.iter().map(|&(_, v)| v).collect());
-
-    // Simple Gramian-square-root balancing:
-    // Compute L = chol(Wc), then SVD of L Wo Lᵀ ≈ U Σ Vᵀ
-    // Balancing transformation: T = L^{-T} U Σ^{-1/2}
-    // Here we approximate with a simple coordinate transformation using
-    // the dominant Gramian directions.
-    //
-    // For numerical stability we use the approximation:
-    //   Project onto the top-r left singular vectors of [Wc; Wo] combined.
-    // A practical implementation uses the eigenvectors of (Wc Wo) for projection.
-    let (_, eig_vecs_sorted) = power_iter_eig(&wc_wo_sym, n, tol, 500)?;
-
-    // Build transformation matrix T using top-r eigenvectors
-    let mut transform = Array2::<F>::zeros((n, r));
-    for col in 0..r {
-        let orig_idx = hsv_indexed[col].0;
-        for row in 0..n {
-            transform[[row, col]] = eig_vecs_sorted[[row, orig_idx]];
-        }
-    }
-
-    // Project: Ar = Tᵀ A T, Br = Tᵀ B, Cr = C T
-    let t_t = transform.t().to_owned();
-
-    // Ar (r×r)
-    let at_t = {
-        let mut tmp = Array2::<F>::zeros((r, n));
-        for i in 0..r {
-            for j in 0..n {
-                for k in 0..n {
-                    tmp[[i, j]] += t_t[[i, k]] * a[[k, j]];
-                }
-            }
-        }
-        tmp
-    };
-    let mut a_r = Array2::<F>::zeros((r, r));
-    for i in 0..r {
-        for j in 0..r {
-            for k in 0..n {
-                a_r[[i, j]] += at_t[[i, k]] * transform[[k, j]];
-            }
-        }
-    }
-
-    // Br (r×m)
-    let mut b_r = Array2::<F>::zeros((r, m));
-    for i in 0..r {
-        for j in 0..m {
-            for k in 0..n {
-                b_r[[i, j]] += t_t[[i, k]] * b[[k, j]];
-            }
-        }
-    }
-
-    // Cr (p×r)
-    let mut c_r = Array2::<F>::zeros((p, r));
-    for i in 0..p {
-        for j in 0..r {
-            for k in 0..n {
-                c_r[[i, j]] += c[[i, k]] * transform[[k, j]];
-            }
-        }
-    }
-
+    let balanced = balance(&widen(&wc.view()), &widen(&wo.view()), r)?;
+    let (left, right) = (balanced.left.t(), &balanced.transform);
+    let values = Array1::from(balanced.hankel_singular_values);
     Ok(BalancedTruncationResult {
-        a_r,
-        b_r,
-        c_r,
-        hankel_singular_values: hsv,
-        transform,
+        a_r: narrow(&left.dot(&widen(a)).dot(right)),
+        b_r: narrow(&left.dot(&widen(b))),
+        c_r: narrow(&widen(c).dot(right)),
+        hankel_singular_values: values.mapv(|v| F::from(v).unwrap_or_else(F::nan)),
+        transform: narrow(right),
     })
-}
-
-// ---------------------------------------------------------------------------
-// Power-iteration eigendecomposition for symmetric matrices
-// ---------------------------------------------------------------------------
-
-/// Power-iteration + deflation eigendecomposition for symmetric matrices.
-/// Returns (eigenvalues, eigenvector matrix Q) where columns are eigenvectors.
-fn power_iter_eig<F: CtrlFloat>(
-    a: &Array2<F>,
-    n: usize,
-    tol: F,
-    max_iter: usize,
-) -> LinalgResult<(Vec<F>, Array2<F>)> {
-    let mut eigenvalues = Vec::with_capacity(n);
-    let mut evecs: Vec<Array1<F>> = Vec::with_capacity(n);
-    let mut a_work = a.clone();
-
-    for k in 0..n {
-        // Start with canonical basis vector, then Gram-Schmidt
-        let mut v = Array1::<F>::zeros(n);
-        v[k] = F::one();
-        for ev in &evecs {
-            let dot: F = v.iter().zip(ev.iter()).map(|(&vi, &ei)| vi * ei).sum();
-            for i in 0..n {
-                v[i] -= dot * ev[i];
-            }
-        }
-        let norm: F = v.iter().map(|&x| x * x).sum::<F>().sqrt();
-        if norm < tol {
-            v = Array1::<F>::zeros(n);
-            v[k % n] = F::one();
-        } else {
-            for x in v.iter_mut() {
-                *x /= norm;
-            }
-        }
-
-        let mut eigenval = F::zero();
-        for _ in 0..max_iter {
-            let mut av = Array1::<F>::zeros(n);
-            for i in 0..n {
-                for j in 0..n {
-                    av[i] += a_work[[i, j]] * v[j];
-                }
-            }
-            let new_eigenval: F = v.iter().zip(av.iter()).map(|(&vi, &avi)| vi * avi).sum();
-            let new_norm: F = av.iter().map(|&x| x * x).sum::<F>().sqrt();
-            if new_norm < tol {
-                eigenval = new_eigenval;
-                break;
-            }
-            let new_v: Array1<F> = av.mapv(|x| x / new_norm);
-            if (new_eigenval - eigenval).abs() < tol {
-                eigenval = new_eigenval;
-                v = new_v;
-                break;
-            }
-            eigenval = new_eigenval;
-            v = new_v;
-        }
-
-        eigenvalues.push(eigenval);
-        evecs.push(v.clone());
-
-        // Deflate
-        for i in 0..n {
-            for j in 0..n {
-                a_work[[i, j]] -= eigenval * v[i] * v[j];
-            }
-        }
-    }
-
-    let mut q = Array2::<F>::zeros((n, n));
-    for (col, ev) in evecs.iter().enumerate() {
-        for row in 0..n {
-            q[[row, col]] = ev[row];
-        }
-    }
-    Ok((eigenvalues, q))
 }
 
 // ---------------------------------------------------------------------------

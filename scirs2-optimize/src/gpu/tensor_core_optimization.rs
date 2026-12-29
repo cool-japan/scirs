@@ -489,10 +489,10 @@ impl TensorCoreOptimizer {
         ))
     }
 
-    /// Check if gradient clipping is needed and apply it
+    /// Scales the gradient down if its Euclidean norm exceeds the threshold of the configuration.
     #[allow(dead_code)]
-    pub fn clip_gradients(&self, _gradients: &mut Array1<f64>) -> ScirsResult<()> {
-        // TODO: Implement when GPU API supports array operations
+    pub fn clip_gradients(&self, gradients: &mut Array1<f64>) -> ScirsResult<()> {
+        clip_to_norm(gradients, self.config.gradient_clip_threshold);
         Ok(())
     }
 
@@ -506,12 +506,21 @@ impl TensorCoreOptimizer {
         self.config.loss_scale = loss_scale;
     }
 
-    /// Check if computation overflowed (for AMP)
+    /// Whether a value is infinite or not a number (for AMP)
     #[allow(dead_code)]
-    pub fn check_overflow(&self, _tensor: &Array2<f64>) -> ScirsResult<bool> {
-        // TODO: Implement when GPU API supports NaN/Inf checking
-        Ok(false)
+    pub fn check_overflow(&self, tensor: &Array2<f64>) -> ScirsResult<bool> {
+        Ok(has_overflow(tensor))
     }
+}
+
+fn clip_to_norm(gradients: &mut Array1<f64>, threshold: Option<f32>) {
+    if let Some(threshold) = threshold {
+        crate::stochastic::clip_gradients(gradients, f64::from(threshold));
+    }
+}
+
+fn has_overflow(tensor: &Array2<f64>) -> bool {
+    tensor.iter().any(|x| !x.is_finite())
 }
 
 /// Automatic Mixed Precision (AMP) manager for optimization
@@ -763,5 +772,20 @@ mod tests {
             "c[1,1] expected 4.0, got {}",
             c[[1, 1]]
         );
+    }
+
+    /// Clipping did nothing and no overflow was ever found.
+    #[test]
+    fn clipping_and_overflow() {
+        let mut gradient = Array1::from(vec![3.0, 4.0]);
+        clip_to_norm(&mut gradient, Some(1.0));
+        assert!((gradient[0] - 0.6).abs() < 1e-15 && (gradient[1] - 0.8).abs() < 1e-15);
+        clip_to_norm(&mut gradient, None);
+        assert!((gradient[0] - 0.6).abs() < 1e-15);
+
+        let mut tensor = Array2::zeros((2, 2));
+        assert!(!has_overflow(&tensor));
+        tensor[[1, 0]] = f64::INFINITY;
+        assert!(has_overflow(&tensor));
     }
 }

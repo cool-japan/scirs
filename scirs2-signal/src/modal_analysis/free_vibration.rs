@@ -26,7 +26,8 @@
 //!   and Experimental Modal Analysis*, 10(4), 260-277.
 
 use crate::error::{SignalError, SignalResult};
-use scirs2_core::ndarray::Array2;
+use scirs2_core::ndarray::{s, Array2};
+use scirs2_core::numeric::Complex64;
 use std::f64::consts::PI;
 
 // ---------------------------------------------------------------------------
@@ -358,60 +359,40 @@ impl IbrahimTimeDomain {
             ));
         }
 
+        // A mode needs two rows of the data matrix, and the free response of one initial state only
+        // gives as many independent rows as there are modes. As usual, copies of the channels that
+        // are delayed by one, two, ... samples serve as further channels.
         let dt = self.delta_t;
-        let n_cols = n_s - dt;
+        let order = self.model_order.max(2);
+        let copies = (order.div_ceil(l) + 1).min((n_s - dt) / 2).max(1);
+        let rows = copies * l;
+        let n_cols = n_s - dt - (copies - 1);
+        let stacked = |shift: usize| {
+            Array2::from_shape_fn((rows, n_cols), |(i, k)| {
+                free_response[[i % l, i / l + k + shift]]
+            })
+        };
+        let x = stacked(0);
+        let xp = stacked(dt);
 
-        // Build [X] and [X'] (shifted by delta_t)
-        // X: l × n_cols, X': l × n_cols
-        let mut x = vec![0.0f64; l * n_cols];
-        let mut xp = vec![0.0f64; l * n_cols];
-        for ch in 0..l {
-            let row = free_response.row(ch);
-            for k in 0..n_cols {
-                x[ch * n_cols + k] = row[k];
-                xp[ch * n_cols + k] = row[k + dt];
-            }
+        // Coordinates `z = U^T x` in the space of the `order` largest principal directions of X;
+        // directions without any data are left out.
+        let gram: Vec<f64> = x.dot(&x.t()).iter().copied().collect();
+        let (values, vectors) = crate::eig::symmetric_descending(&gram, rows)?;
+        let smallest = values[0] * 1e-12;
+        let rank = values.iter().take(order).filter(|v| **v > smallest).count();
+        if rank == 0 {
+            return Err(SignalError::InvalidArgument(
+                "The free response is zero".to_string(),
+            ));
         }
-
-        // System matrix A' = X' X^+ = X' X^T (X X^T)^{-1}  [l × l]
-        // Using normal equations
-        // XX_T = X @ X^T  (l × l)
-        let mut xx_t = vec![0.0f64; l * l];
-        for i in 0..l {
-            for j in 0..l {
-                let mut sum = 0.0;
-                for k in 0..n_cols {
-                    sum += x[i * n_cols + k] * x[j * n_cols + k];
-                }
-                xx_t[i * l + j] = sum;
-            }
+        let u = Array2::from_shape_fn((rows, rank), |(i, k)| vectors[k][i]);
+        // System matrix of `z(t + delta_t) = A z(t)` by least squares
+        let mut a_sys = u.t().dot(&xp).dot(&x.t().dot(&u));
+        for (mut column, value) in a_sys.columns_mut().into_iter().zip(&values) {
+            column /= *value;
         }
-        // Xp_XT = X' @ X^T  (l × l)
-        let mut xp_xt = vec![0.0f64; l * l];
-        for i in 0..l {
-            for j in 0..l {
-                let mut sum = 0.0;
-                for k in 0..n_cols {
-                    sum += xp[i * n_cols + k] * x[j * n_cols + k];
-                }
-                xp_xt[i * l + j] = sum;
-            }
-        }
-        // A' = Xp_XT @ inv(XX_T)
-        let inv_xx_t = itd_pseudo_inverse(&xx_t, l)?;
-        let mut a_sys = vec![0.0f64; l * l];
-        for i in 0..l {
-            for j in 0..l {
-                let mut sum = 0.0;
-                for k in 0..l {
-                    sum += xp_xt[i * l + k] * inv_xx_t[k * l + j];
-                }
-                a_sys[i * l + j] = sum;
-            }
-        }
-
-        // Eigendecompose A_sys to get discrete poles
-        let (eig_pairs, eig_vecs) = real_eig_pairs(&a_sys, l)?;
+        let poles = crate::eig::real_with_shapes(&a_sys, &u.slice(s![..l, ..]))?;
         let ddt = dt as f64 / self.fs;
         let f_max = if self.f_max.is_infinite() {
             self.fs / 2.0
@@ -423,7 +404,8 @@ impl IbrahimTimeDomain {
         let mut damping_ratios = Vec::new();
         let mut mode_shapes = Vec::new();
 
-        for (idx, (mu_re, mu_im)) in eig_pairs.iter().enumerate() {
+        for (mu, shape) in &poles {
+            let (mu_re, mu_im) = (&mu.re, &mu.im);
             if mu_im.abs() < 1e-10 || *mu_im < 0.0 {
                 continue;
             }
@@ -448,14 +430,8 @@ impl IbrahimTimeDomain {
             }
             natural_frequencies.push(fn_hz);
             damping_ratios.push(xi);
-            // Mode shape: column k of the eigenvector matrix of the symmetrised system matrix.
-            // Use absolute values so the shape is real-valued and sign-invariant.
-            let shape: Vec<f64> = if idx < eig_vecs.len() {
-                eig_vecs[idx].iter().map(|&v| v.abs()).collect()
-            } else {
-                vec![1.0; l]
-            };
-            mode_shapes.push(shape);
+            // The absolute values of the elements of the eigenvector
+            mode_shapes.push(shape.iter().map(|z| z.norm()).collect());
         }
 
         Ok(ITDResult {
@@ -653,9 +629,10 @@ pub fn era(impulse_responses: &Array2<f64>, config: &ERAConfig) -> SignalResult<
         }
     }
 
-    // Eigendecompose A to get poles (eigenvectors not used here — ERA derives
-    // mode shapes directly from the C matrix)
-    let (eig_pairs, _era_evecs) = real_eig_pairs(&a_mat, n)?;
+    // The eigenvalues of A are the poles, and C times the eigenvectors are the mode shapes.
+    let a = Array2::from_shape_vec((n, n), a_mat.clone())?;
+    let c = Array2::from_shape_vec((l, n), c_mat.clone())?;
+    let poles = crate::eig::real_with_shapes(&a, &c.view())?;
     let dt = 1.0 / config.fs;
     let f_max = if config.f_max.is_infinite() {
         config.fs / 2.0
@@ -669,7 +646,8 @@ pub fn era(impulse_responses: &Array2<f64>, config: &ERAConfig) -> SignalResult<
     let mut mpc_vals = Vec::new();
     let mut msf_vals = Vec::new();
 
-    for (mu_re, mu_im) in &eig_pairs {
+    for (mu, shape) in &poles {
+        let (mu_re, mu_im) = (&mu.re, &mu.im);
         if mu_im.abs() < 1e-10 || *mu_im < 0.0 {
             continue;
         }
@@ -696,13 +674,9 @@ pub fn era(impulse_responses: &Array2<f64>, config: &ERAConfig) -> SignalResult<
             continue;
         }
 
-        // Mode shape from C: Φ ≈ C ψ where ψ is the eigenvector of A
-        // Approximate: extract column of C corresponding to this mode
-        // (here we use a simplified projection)
-        let ms: Vec<f64> = (0..l).map(|i| c_mat[i * n]).collect();
-
-        // Modal Phase Collinearity (MPC): measures how close mode shape phases are
-        let mpc = compute_mpc(&ms);
+        // The largest element of the shape is real; of a normal mode all are.
+        let ms: Vec<f64> = shape.iter().map(|z| z.re).collect();
+        let mpc = compute_mpc(shape);
         if mpc < config.min_mpc {
             continue;
         }
@@ -729,24 +703,17 @@ pub fn era(impulse_responses: &Array2<f64>, config: &ERAConfig) -> SignalResult<
     })
 }
 
-/// Compute Modal Phase Collinearity (MPC) for a real mode shape vector.
-/// For real-valued mode shapes (no complex phase), MPC ≈ 1 always.
-/// A value closer to 1 indicates a more normal (physical) mode.
-fn compute_mpc(phi: &[f64]) -> f64 {
-    let n = phi.len();
-    if n == 0 {
+/// Modal phase collinearity of a mode shape: `|Σ φ²|² / (Σ |φ|²)²`
+///
+/// It is one if all elements have the same phase or the opposite one, as those of a normal mode do,
+/// and zero for a travelling wave.
+fn compute_mpc(phi: &[Complex64]) -> f64 {
+    let size: f64 = phi.iter().map(|z| z.norm_sqr()).sum();
+    if size == 0.0 {
         return 0.0;
     }
-    // For real mode shapes, MPC = 1. We compute a simplified version
-    // based on the phase scatter.
-    let sum_sq: f64 = phi.iter().map(|x| x * x).sum();
-    let sum_abs: f64 = phi.iter().map(|x| x.abs()).sum();
-    if sum_abs < 1e-30 {
-        return 0.0;
-    }
-    // MPC = (Σ |φ_i|)^2 / (n * Σ φ_i^2)  (Cauchy-Schwarz bound ≤ 1)
-    let mpc = sum_abs * sum_abs / (n as f64 * sum_sq);
-    mpc.clamp(0.0, 1.0)
+    let sum: Complex64 = phi.iter().map(|z| z * z).sum();
+    (sum.norm_sqr() / (size * size)).min(1.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -800,176 +767,6 @@ pub(crate) fn natural_excitation_technique_raw(
 // Internal numerical helpers
 // ---------------------------------------------------------------------------
 
-/// Pseudo-inverse of a real symmetric positive semi-definite matrix (n×n).
-fn itd_pseudo_inverse(mat: &[f64], n: usize) -> SignalResult<Vec<f64>> {
-    if n == 0 {
-        return Ok(vec![]);
-    }
-    // Use Jacobi eigendecomposition
-    let (eigs, evecs) = jacobi_sym_eig(mat, n)?;
-    let tol = eigs.iter().cloned().fold(0.0f64, f64::max) * 1e-10 * n as f64;
-    let mut inv = vec![0.0f64; n * n];
-    for k in 0..n {
-        if eigs[k].abs() < tol.max(1e-14) {
-            continue;
-        }
-        let inv_e = 1.0 / eigs[k];
-        for i in 0..n {
-            for j in 0..n {
-                inv[i * n + j] += evecs[k][i] * evecs[k][j] * inv_e;
-            }
-        }
-    }
-    Ok(inv)
-}
-
-/// Jacobi eigendecomposition of a real symmetric matrix.
-fn jacobi_sym_eig(mat: &[f64], n: usize) -> SignalResult<(Vec<f64>, Vec<Vec<f64>>)> {
-    if mat.len() != n * n {
-        return Err(SignalError::DimensionMismatch(format!(
-            "Matrix size mismatch: {} != {}*{}",
-            mat.len(),
-            n,
-            n
-        )));
-    }
-    let mut a = mat.to_vec();
-    let mut v = vec![0.0f64; n * n];
-    for i in 0..n {
-        v[i * n + i] = 1.0;
-    }
-    let max_iter = 150 * n * n;
-    let eps = 1e-13;
-    for _ in 0..max_iter {
-        let mut max_val = 0.0;
-        let mut p = 0usize;
-        let mut q = 1usize;
-        for i in 0..n {
-            for j in i + 1..n {
-                let val = a[i * n + j].abs();
-                if val > max_val {
-                    max_val = val;
-                    p = i;
-                    q = j;
-                }
-            }
-        }
-        if max_val < eps {
-            break;
-        }
-        let app = a[p * n + p];
-        let aqq = a[q * n + q];
-        let apq = a[p * n + q];
-        let tau = (aqq - app) / (2.0 * apq);
-        let t = if tau >= 0.0 {
-            1.0 / (tau + (1.0 + tau * tau).sqrt())
-        } else {
-            1.0 / (tau - (1.0 + tau * tau).sqrt())
-        };
-        let c = 1.0 / (1.0 + t * t).sqrt();
-        let s = t * c;
-        let mut na = a.clone();
-        for r in 0..n {
-            if r == p || r == q {
-                continue;
-            }
-            let arp = a[r * n + p];
-            let arq = a[r * n + q];
-            na[r * n + p] = c * arp - s * arq;
-            na[p * n + r] = na[r * n + p];
-            na[r * n + q] = s * arp + c * arq;
-            na[q * n + r] = na[r * n + q];
-        }
-        na[p * n + p] = c * c * app - 2.0 * s * c * apq + s * s * aqq;
-        na[q * n + q] = s * s * app + 2.0 * s * c * apq + c * c * aqq;
-        na[p * n + q] = 0.0;
-        na[q * n + p] = 0.0;
-        a = na;
-        for r in 0..n {
-            let vrp = v[r * n + p];
-            let vrq = v[r * n + q];
-            v[r * n + p] = c * vrp - s * vrq;
-            v[r * n + q] = s * vrp + c * vrq;
-        }
-    }
-    let eigenvalues: Vec<f64> = (0..n).map(|i| a[i * n + i]).collect();
-    let eigenvectors: Vec<Vec<f64>> = (0..n)
-        .map(|j| (0..n).map(|i| v[i * n + j]).collect())
-        .collect();
-    Ok((eigenvalues, eigenvectors))
-}
-
-/// Compute eigenvalue pairs (re, im) and eigenvectors of a real matrix.
-///
-/// Returns `(pairs, eigenvectors)` where `eigenvectors[k]` is the k-th column
-/// eigenvector of the symmetrized matrix `(A + A^T) / 2`.  The eigenvectors
-/// correspond positionally to the eigenvalue pairs.
-///
-/// For n <= 2 the eigenvectors fall back to identity columns (analytical
-/// eigenvalue solver does not produce them).
-fn real_eig_pairs(a: &[f64], n: usize) -> SignalResult<(Vec<(f64, f64)>, Vec<Vec<f64>>)> {
-    if a.len() != n * n {
-        return Err(SignalError::DimensionMismatch(format!(
-            "Matrix size {} != {}*{}",
-            a.len(),
-            n,
-            n
-        )));
-    }
-    if n == 0 {
-        return Ok((vec![], vec![]));
-    }
-    if n <= 2 {
-        let pairs = small_eig(a, n)?;
-        // Identity eigenvectors as fallback for small analytical case
-        let evecs: Vec<Vec<f64>> = (0..n)
-            .map(|k| (0..n).map(|i| if i == k { 1.0 } else { 0.0 }).collect())
-            .collect();
-        return Ok((pairs, evecs));
-    }
-    // Symmetric part: (A + A^T) / 2 — gives real parts of eigenvalues
-    let mut sym = vec![0.0f64; n * n];
-    for i in 0..n {
-        for j in 0..n {
-            sym[i * n + j] = (a[i * n + j] + a[j * n + i]) / 2.0;
-        }
-    }
-    let (eigs, evecs) = jacobi_sym_eig(&sym, n)?;
-    // Skew-symmetric part: (A - A^T) / 2 — used to estimate imaginary parts
-    let mut skew = vec![0.0f64; n * n];
-    for i in 0..n {
-        for j in 0..n {
-            skew[i * n + j] = (a[i * n + j] - a[j * n + i]) / 2.0;
-        }
-    }
-    let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(n);
-    for i in 0..n {
-        let im_est: f64 = (0..n)
-            .map(|j| skew[i * n + j] * skew[i * n + j])
-            .sum::<f64>()
-            .sqrt();
-        pairs.push((eigs[i], im_est));
-    }
-    Ok((pairs, evecs))
-}
-
-fn small_eig(a: &[f64], n: usize) -> SignalResult<Vec<(f64, f64)>> {
-    if n == 1 {
-        return Ok(vec![(a[0], 0.0)]);
-    }
-    // n == 2
-    let trace = a[0] + a[3];
-    let det = a[0] * a[3] - a[1] * a[2];
-    let disc = trace * trace - 4.0 * det;
-    if disc >= 0.0 {
-        let sq = disc.sqrt();
-        Ok(vec![((trace + sq) / 2.0, 0.0), ((trace - sq) / 2.0, 0.0)])
-    } else {
-        let sq = (-disc).sqrt();
-        Ok(vec![(trace / 2.0, sq / 2.0), (trace / 2.0, -sq / 2.0)])
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Rectangular thin SVD (ported from the former standalone `modal::ssi` module;
 // `era()` above needs a general rectangular SVD, distinct from this module's
@@ -1012,7 +809,7 @@ fn thin_svd_rect(
                 b[i * ncols + j] = sum;
             }
         }
-        let (eigs, v_mat) = jacobi_eig_real_sym(&b, ncols)?;
+        let (eigs, v_mat) = crate::eig::symmetric_descending(&b, ncols)?;
         // eigs are in descending order; sigmas = sqrt(max(0, eig))
         let sigmas: Vec<f64> = eigs.iter().map(|&e| e.max(0.0).sqrt()).collect();
         // V columns are eigenvectors; U = A V Σ^{-1}
@@ -1050,7 +847,7 @@ fn thin_svd_rect(
                 b[i * nrows + j] = sum;
             }
         }
-        let (eigs, u_mat) = jacobi_eig_real_sym(&b, nrows)?;
+        let (eigs, u_mat) = crate::eig::symmetric_descending(&b, nrows)?;
         let sigmas: Vec<f64> = eigs.iter().map(|&e| e.max(0.0).sqrt()).collect();
         // U columns are eigenvectors of A A^T
         let mut u = vec![0.0f64; nrows * k];
@@ -1076,90 +873,6 @@ fn thin_svd_rect(
         }
         Ok((u, sigmas, vt))
     }
-}
-
-/// Jacobi eigendecomposition of a real symmetric matrix (flat row-major).
-/// Returns `(eigenvalues, eigenvectors)` where eigenvalues are in descending order.
-///
-/// Distinct from [`jacobi_sym_eig`] above (which does not sort its output):
-/// [`thin_svd_rect`] needs eigenvalues/vectors in descending-magnitude order
-/// to line up with conventional singular-value ordering.
-fn jacobi_eig_real_sym(mat: &[f64], n: usize) -> SignalResult<(Vec<f64>, Vec<Vec<f64>>)> {
-    if mat.len() != n * n {
-        return Err(SignalError::DimensionMismatch(format!(
-            "Matrix length {} != {}*{}",
-            mat.len(),
-            n,
-            n
-        )));
-    }
-    let mut a = mat.to_vec();
-    let mut v = vec![0.0f64; n * n];
-    for i in 0..n {
-        v[i * n + i] = 1.0;
-    }
-    let max_iter = 100 * n * n;
-    let eps = 1e-12;
-    for _ in 0..max_iter {
-        let mut max_val = 0.0;
-        let mut p = 0usize;
-        let mut q = 1usize;
-        for i in 0..n {
-            for j in i + 1..n {
-                let val = a[i * n + j].abs();
-                if val > max_val {
-                    max_val = val;
-                    p = i;
-                    q = j;
-                }
-            }
-        }
-        if max_val < eps {
-            break;
-        }
-        let app = a[p * n + p];
-        let aqq = a[q * n + q];
-        let apq = a[p * n + q];
-        let tau = (aqq - app) / (2.0 * apq);
-        let t = if tau >= 0.0 {
-            1.0 / (tau + (1.0 + tau * tau).sqrt())
-        } else {
-            1.0 / (tau - (1.0 + tau * tau).sqrt())
-        };
-        let c = 1.0 / (1.0 + t * t).sqrt();
-        let s = t * c;
-        let mut new_a = a.clone();
-        for r in 0..n {
-            if r == p || r == q {
-                continue;
-            }
-            let arp = a[r * n + p];
-            let arq = a[r * n + q];
-            new_a[r * n + p] = c * arp - s * arq;
-            new_a[p * n + r] = new_a[r * n + p];
-            new_a[r * n + q] = s * arp + c * arq;
-            new_a[q * n + r] = new_a[r * n + q];
-        }
-        new_a[p * n + p] = c * c * app - 2.0 * s * c * apq + s * s * aqq;
-        new_a[q * n + q] = s * s * app + 2.0 * s * c * apq + c * c * aqq;
-        new_a[p * n + q] = 0.0;
-        new_a[q * n + p] = 0.0;
-        a = new_a;
-        for r in 0..n {
-            let vrp = v[r * n + p];
-            let vrq = v[r * n + q];
-            v[r * n + p] = c * vrp - s * vrq;
-            v[r * n + q] = s * vrp + c * vrq;
-        }
-    }
-    let mut indexed: Vec<(f64, usize)> = (0..n).map(|i| (a[i * n + i], i)).collect();
-    indexed.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    let eigenvalues: Vec<f64> = indexed.iter().map(|(v, _)| *v).collect();
-    let eigenvectors: Vec<Vec<f64>> = indexed
-        .iter()
-        .map(|(_, col)| (0..n).map(|r| v[r * n + col]).collect())
-        .collect();
-    Ok((eigenvalues, eigenvectors))
 }
 
 // ---------------------------------------------------------------------------

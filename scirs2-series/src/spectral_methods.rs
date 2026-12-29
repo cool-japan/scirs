@@ -147,155 +147,21 @@ pub fn dpss_tapers(n: usize, half_bandwidth: f64, n_tapers: usize) -> Result<Arr
 
     let off: Vec<f64> = (1..n).map(|i| (i as f64 * (n - i) as f64) / 2.0).collect();
 
-    // Symmetric QR iteration to find the top `n_tapers` eigenvectors.
-    // We use the power-iteration / Lanczos approach on the tridiagonal matrix
-    // (good enough for moderate n; full QL algorithm for production would be better).
-    // Here we implement a straightforward symmetric tridiagonal eigen-solver.
-    let eigenvecs = tridiag_eigenvecs(&diag, &off, n_tapers)?;
+    let pairs =
+        scirs2_core::numeric::matrix_functions::tridiagonal_largest_eigen(&diag, &off, n_tapers)
+            .map_err(|e| TimeSeriesError::ComputationError(format!("DPSS: {e}")))?;
 
-    // eigenvecs: Vec<Vec<f64>>, each inner vec is one eigenvector of length n
-    // Arrange into Array2 (n_tapers × n) and normalise rows
     let mut result = Array2::<f64>::zeros((n_tapers, n));
-    for (k, evec) in eigenvecs.iter().enumerate() {
-        // Ensure positive first lobe convention
-        let sign = if evec[n / 2] >= 0.0 { 1.0 } else { -1.0 };
-        let norm = evec
-            .iter()
-            .map(|v| v * v)
-            .sum::<f64>()
-            .sqrt()
-            .max(f64::EPSILON);
-        for j in 0..n {
-            result[[k, j]] = sign * evec[j] / norm;
+    for (mut row, (_, taper)) in result.rows_mut().into_iter().zip(&pairs) {
+        // An even taper is positive in the middle, an odd one before it.
+        let half: f64 = taper[..=n / 2].iter().sum();
+        let sign = if half >= 0.0 { 1.0 } else { -1.0 };
+        for (target, value) in row.iter_mut().zip(taper) {
+            *target = sign * value;
         }
     }
 
     Ok(result)
-}
-
-/// Power iteration with deflation to find the `k_want` eigenvectors of a
-/// symmetric tridiagonal matrix corresponding to the largest eigenvalues.
-///
-/// Returns `k_want` eigenvectors in descending eigenvalue order.
-fn tridiag_eigenvecs(d: &[f64], e: &[f64], k_want: usize) -> Result<Vec<Vec<f64>>> {
-    let n = d.len();
-
-    // Gershgorin upper bound on the spectral radius: used as a positive shift
-    // so that (A + shift·I) has all positive eigenvalues, making the plain
-    // power method converge to the eigenvector with the *largest* eigenvalue
-    // of A (which is what we want for the highest-concentration DPSS tapers).
-    let shift = d
-        .iter()
-        .enumerate()
-        .map(|(i, &di)| {
-            let ri = if i == 0 {
-                e[0].abs()
-            } else if i == n - 1 {
-                e[n - 2].abs()
-            } else {
-                e[i - 1].abs() + e[i].abs()
-            };
-            di.abs() + ri
-        })
-        .fold(0.0_f64, f64::max)
-        + 1.0;
-
-    let mut eigenvecs: Vec<Vec<f64>> = Vec::with_capacity(k_want);
-
-    for k in 0..k_want {
-        // Seed: alternating-sign cosine spread, then orthogonalise against
-        // previously found tapers so deflation forces convergence to the
-        // next-largest eigenvector.
-        let mut v: Vec<f64> = (0..n)
-            .map(|i| {
-                let sign = if i % 2 == 0 { 1.0_f64 } else { -1.0_f64 };
-                sign / (n as f64).sqrt()
-            })
-            .collect();
-        orthogonalise_and_normalise(&mut v, &eigenvecs);
-
-        const MAX_ITER: usize = 500;
-        const TOL: f64 = 1e-13;
-
-        for _ in 0..MAX_ITER {
-            // tv = (A + shift·I)·v
-            let mut tv = tridiag_matvec(d, e, &v);
-            for (tvi, &vi) in tv.iter_mut().zip(v.iter()) {
-                *tvi += shift * vi;
-            }
-
-            // Gram-Schmidt deflation
-            orthogonalise_and_normalise(&mut tv, &eigenvecs);
-
-            let norm = l2_norm(&tv);
-            if norm < f64::EPSILON {
-                break;
-            }
-            for val in &mut tv {
-                *val /= norm;
-            }
-
-            // Convergence check (allow sign flip)
-            let diff_pos: f64 = v.iter().zip(tv.iter()).map(|(&a, &b)| (a - b).abs()).sum();
-            let diff_neg: f64 = v.iter().zip(tv.iter()).map(|(&a, &b)| (a + b).abs()).sum();
-            let diff = diff_pos.min(diff_neg);
-
-            v = tv;
-
-            if diff < TOL {
-                break;
-            }
-        }
-
-        // Ensure the conventional positive-lobe sign (first large coefficient > 0)
-        let first_large = v.iter().find(|&&x| x.abs() > 1e-10).copied().unwrap_or(0.0);
-        if first_large < 0.0 {
-            for val in &mut v {
-                *val = -*val;
-            }
-        }
-
-        eigenvecs.push(v);
-    }
-
-    Ok(eigenvecs)
-}
-
-/// Tridiagonal matrix–vector product  A*x  where A has diagonal `d` and sub-diagonal `e`.
-fn tridiag_matvec(d: &[f64], e: &[f64], x: &[f64]) -> Vec<f64> {
-    let n = d.len();
-    let mut y = vec![0.0_f64; n];
-    for i in 0..n {
-        y[i] = d[i] * x[i];
-        if i > 0 {
-            y[i] += e[i - 1] * x[i - 1];
-        }
-        if i < n - 1 {
-            y[i] += e[i] * x[i + 1];
-        }
-    }
-    y
-}
-
-fn l2_norm(v: &[f64]) -> f64 {
-    v.iter().map(|x| x * x).sum::<f64>().sqrt()
-}
-
-/// Orthogonalise `v` against all vectors in `basis` using modified Gram-Schmidt,
-/// then normalise.
-fn orthogonalise_and_normalise(v: &mut Vec<f64>, basis: &[Vec<f64>]) {
-    for b in basis {
-        let dot = v.iter().zip(b.iter()).map(|(vi, bi)| vi * bi).sum::<f64>();
-        for (vi, bi) in v.iter_mut().zip(b.iter()) {
-            *vi -= dot * bi;
-        }
-    }
-    let norm = l2_norm(v);
-    if norm > f64::EPSILON {
-        for vi in v.iter_mut() {
-            *vi /= norm;
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

@@ -1,10 +1,12 @@
 # scirs2-numpy TODO
 
-## Status: v0.6.7 (released 2026-12-26)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** only the documentation changed: 53 examples named the crate `numpy` and run now, or are no code. Three examples fail: the one of `PyReadwriteArray::resize`, and two blocks of the README (`as_matrix` needs the feature `nalgebra-support`, and an undefined `array`). See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-numpy`, 2026-12-28, library tests: 0 failed): 98 passed / 0 ignored with default features. Of the documentation examples 70 pass and 3 fail.
 
 **0.6.7:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades); the content below remains accurate.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 98 passed / 0 skipped with default features; 98 passed / 0 skipped with `--all-features`.
 
 **0.6.6:** adapted to pyo3 0.30 (`PyTypeInfo::NAME` / `MODULE` were removed; the `PyTypeInfo` impls of `PyArray`, `PyArrayDescr` and the other types were updated). See CHANGELOG.md `[0.6.6]`.
 

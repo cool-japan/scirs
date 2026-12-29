@@ -12,6 +12,7 @@ pub mod exponential;
 pub mod fractional;
 pub mod hyperbolic;
 pub mod interpolation;
+pub(crate) mod kernel;
 pub mod markov;
 pub mod pade;
 pub mod polar_decomp;

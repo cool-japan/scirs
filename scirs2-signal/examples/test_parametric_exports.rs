@@ -72,5 +72,6 @@ fn main() {
         }
     }
 
-    println!("All parametric exports are working correctly!");
+    println!("All functions of the module could be called. `yule_walker` uses unbiased autocorrelations,");
+    println!("which need not belong to a stable model: an error is possible, and `burg_method` is the way round.");
 }

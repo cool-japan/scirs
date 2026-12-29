@@ -10,7 +10,8 @@
 //! * **Halton sequences**: Simple low-discrepancy sequences based on prime bases
 //! * **Latin hypercube sampling**: Stratified sampling for space-filling designs
 //! * **Faure sequences**: Another family of low-discrepancy sequences
-//! * **Niederreiter sequences**: Generalization of Sobol sequences
+//! * **Niederreiter sequences**: Generalization of Sobol sequences, see
+//!   [`DigitalNet::niederreiter`](super::digital_net::DigitalNet::niederreiter)
 //!
 //! ## Usage
 //!
@@ -35,6 +36,8 @@
 //! # example().expect("Operation failed");
 //! ```
 
+use super::digital_net::{digits_to_unit, DigitalNet, MAX_SOBOL_DIMENSION};
+use super::discrepancy::l2_star_discrepancy;
 use ::ndarray::{Array1, Array2};
 use rand::{Rng, RngExt};
 use thiserror::Error;
@@ -99,136 +102,64 @@ pub trait LowDiscrepancySequence {
 
 /// Sobol sequence generator
 ///
-/// Generates points in `[0,1]^d` using the Sobol low-discrepancy sequence.
-/// Excellent for high-dimensional integration and Monte Carlo methods.
+/// Generates points in `[0,1)^d` of the Sobol' sequence in the order of the Gray
+/// code; the first point is the origin. The first `2^m` points, and every later
+/// block of `2^m` points, form a digital net. See [`DigitalNet::sobol`] for the
+/// direction numbers and for random scrambling.
 pub struct SobolGenerator {
-    dimension: usize,
+    net: DigitalNet,
     current_index: u64,
-    direction_numbers: Vec<Vec<u32>>,
-    current_point: Vec<u64>,
-    max_bits: usize,
 }
 
 impl SobolGenerator {
     /// Maximum supported dimension for Sobol sequences
-    pub const MAX_DIMENSION: usize = 21201;
+    pub const MAX_DIMENSION: usize = MAX_SOBOL_DIMENSION;
 
     /// Create a new Sobol generator for the given dimension
     pub fn dimension(dimension: usize) -> Result<Self, QmcError> {
-        if dimension == 0 || dimension > Self::MAX_DIMENSION {
-            return Err(QmcError::InvalidDimension(dimension, Self::MAX_DIMENSION));
-        }
-
-        let max_bits = 63; // Using 64-bit integers, reserve 1 bit for safety
-        let mut generator = Self {
-            dimension,
+        Ok(Self {
+            net: DigitalNet::sobol(dimension)?,
             current_index: 0,
-            direction_numbers: Vec::new(),
-            current_point: vec![0; dimension],
-            max_bits,
-        };
-
-        generator.initialize_direction_numbers()?;
-        Ok(generator)
+        })
     }
 
-    /// Initialize direction numbers for Sobol sequence
-    fn initialize_direction_numbers(&mut self) -> Result<(), QmcError> {
-        self.direction_numbers.clear();
-
-        // First dimension uses powers of 2
-        let mut first_dim = Vec::new();
-        for i in 0..self.max_bits.min(32) {
-            if i <= 31 {
-                first_dim.push(1u32 << (31 - i));
+    /// Star discrepancy in the L2 norm of the first `n` points
+    ///
+    /// Computed with Warnock's formula in `O(n^2 d)` steps. The value is
+    /// infinite for `n = 0`.
+    pub fn estimate_discrepancy(&self, n: usize) -> f64 {
+        if n == 0 {
+            return f64::INFINITY;
+        }
+        let dimension = self.net.dimension();
+        let mut points = Array2::zeros((n, dimension));
+        for (i, mut row) in points.rows_mut().into_iter().enumerate() {
+            for (d, value) in row.iter_mut().enumerate() {
+                let index = i as u64;
+                *value = digits_to_unit(self.net.digits(index ^ (index >> 1), d));
             }
         }
-        self.direction_numbers.push(first_dim);
-
-        // For higher dimensions, we would need primitive polynomials and initial direction numbers
-        // For now, implementing a simplified version with basic polynomials
-        for dim in 1..self.dimension {
-            let direction_nums = self.generate_direction_numbers_for_dimension(dim)?;
-            self.direction_numbers.push(direction_nums);
-        }
-
-        Ok(())
-    }
-
-    /// Generate direction numbers for a specific dimension
-    fn generate_direction_numbers_for_dimension(&self, dim: usize) -> Result<Vec<u32>, QmcError> {
-        // Simplified implementation using basic recurrence relations
-        // In a full implementation, this would use tabulated primitive polynomials
-        let mut direction_nums = Vec::with_capacity(self.max_bits);
-
-        // Use different starting values for different dimensions
-        let base_values = [1, 1, 3, 1, 3, 3, 1];
-        let poly_coeffs = [0, 1, 1, 2, 1, 4, 2]; // Simplified polynomial coefficients
-
-        let start_val = base_values[dim % base_values.len()];
-        let poly_coeff = poly_coeffs[dim % poly_coeffs.len()];
-
-        // Initialize first few values
-        direction_nums.push(start_val << 30);
-        if self.max_bits > 1 {
-            direction_nums.push((start_val * 2 + 1) << 29);
-        }
-
-        // Generate remaining values using recurrence relation
-        for i in 2..self.max_bits {
-            let prev2 = direction_nums[i - 2];
-            let prev1 = direction_nums[i.saturating_sub(1)];
-
-            // Simplified recurrence (real Sobol uses proper polynomial recurrence)
-            let next_val = prev1 ^ (prev2 >> poly_coeff) ^ (prev1 >> 1);
-            direction_nums.push(next_val);
-        }
-
-        Ok(direction_nums)
-    }
-
-    /// Get the discrepancy of the current sequence (quality measure)
-    pub fn estimate_discrepancy(&self, n: usize) -> f64 {
-        // Simplified discrepancy estimation
-        // Real implementation would compute L2 or star discrepancy
-        let base_discrepancy = (self.dimension as f64).ln() / (n as f64);
-        base_discrepancy.max(1e-10)
+        l2_star_discrepancy(&points.view())
     }
 }
 
 impl LowDiscrepancySequence for SobolGenerator {
     fn next_point(&mut self) -> Vec<f64> {
-        if self.current_index == 0 {
-            self.current_index += 1;
-            return vec![0.0; self.dimension];
-        }
-
-        // Find the rightmost zero bit in the current index
-        let rightmost_zero_pos = (!self.current_index).trailing_zeros() as usize;
-
-        // Update current point using Gray code ordering
-        for dim in 0..self.dimension {
-            if rightmost_zero_pos < self.direction_numbers[dim].len() {
-                self.current_point[dim] ^= self.direction_numbers[dim][rightmost_zero_pos] as u64;
-            }
-        }
-
+        let point = self.net.gray_point(self.current_index);
         self.current_index += 1;
-
-        // Convert to floating point in [0,1)
-        self.current_point
-            .iter()
-            .map(|&x| (x as f64) / (1u64 << 32) as f64)
-            .collect()
+        point
     }
 
     fn dimension(&self) -> usize {
-        self.dimension
+        self.net.dimension()
     }
 
     fn reset(&mut self) {
         self.current_index = 0;
-        self.current_point.fill(0);
+    }
+
+    fn skip(&mut self, n: usize) {
+        self.current_index += n as u64;
     }
 }
 
@@ -264,7 +195,7 @@ impl HaltonGenerator {
     }
 
     /// Generate the first n prime numbers
-    fn generate_primes(n: usize) -> Vec<u32> {
+    pub fn generate_primes(n: usize) -> Vec<u32> {
         let mut primes = Vec::new();
         let mut candidate = 2u32;
 
@@ -448,33 +379,52 @@ impl<R: rand::Rng> LatinHypercubeSampler<R> {
 
 /// Faure sequence generator
 ///
-/// Another family of low-discrepancy sequences based on prime bases.
+/// The base `b` is the smallest prime that is not less than the dimension. The
+/// digits of coordinate `d` are the digits of the index, multiplied by the `d`-th
+/// power of the Pascal matrix modulo `b`. Every block of `b^m` points is a
+/// `(0, m, d)`-net.
 pub struct FaureGenerator {
     dimension: usize,
     base: u32,
     current_index: u64,
-    pascalmatrix: Vec<Vec<u32>>,
+    /// `pascal[r][l]` is the binomial coefficient of `l` over `r` modulo `base`
+    pascal: Vec<Vec<u64>>,
 }
 
 impl FaureGenerator {
     /// Create a new Faure generator
     pub fn dimension(dimension: usize) -> Result<Self, QmcError> {
-        if dimension == 0 {
-            return Err(QmcError::InvalidDimension(dimension, 1000));
+        if dimension == 0 || dimension > u32::MAX as usize / 2 {
+            return Err(QmcError::InvalidDimension(dimension, u32::MAX as usize / 2));
         }
 
         // Find the smallest prime >= dimension
         let base = Self::next_prime(dimension as u32);
+        // As many digits as a 64-bit index can have
+        let (mut digits, mut rest) = (0, u64::MAX);
+        while rest > 0 {
+            rest /= u64::from(base);
+            digits += 1;
+        }
+        let mut pascal = vec![vec![0; digits]; digits];
+        for l in 0..digits {
+            pascal[0][l] = 1;
+            for r in 1..=l {
+                pascal[r][l] = (pascal[r - 1][l - 1] + pascal[r][l - 1]) % u64::from(base);
+            }
+        }
 
-        let mut generator = Self {
+        Ok(Self {
             dimension,
             base,
             current_index: 0,
-            pascalmatrix: Vec::new(),
-        };
+            pascal,
+        })
+    }
 
-        generator.initialize_pascalmatrix();
-        Ok(generator)
+    /// The prime base of the sequence
+    pub fn base(&self) -> u32 {
+        self.base
     }
 
     /// Find the next prime number >= n
@@ -486,67 +436,53 @@ impl FaureGenerator {
         candidate
     }
 
-    /// Initialize the Pascal matrix modulo the base
-    fn initialize_pascalmatrix(&mut self) {
-        let size = self.base as usize;
-        self.pascalmatrix = vec![vec![0; size]; size];
-
-        // Initialize Pascal's triangle modulo base
-        for i in 0..size {
-            self.pascalmatrix[i][0] = 1;
-            for j in 1..=i {
-                let prev_row = if i > 0 {
-                    self.pascalmatrix[i.saturating_sub(1)][j.saturating_sub(1)]
-                } else {
-                    0
-                };
-                let prev_diag = if i > 0 && j < size {
-                    self.pascalmatrix[i.saturating_sub(1)][j]
-                } else {
-                    0
-                };
-                self.pascalmatrix[i][j] = (prev_row + prev_diag) % self.base;
-            }
+    /// Digits of all coordinates of the point with the given index
+    ///
+    /// Element `d` holds the digits of coordinate `d` in the base
+    /// [`FaureGenerator::base`], the first digit after the point first. All
+    /// digits that are left out are zero.
+    pub fn digits_at(&self, index: u64) -> Vec<Vec<u32>> {
+        let base = u64::from(self.base);
+        let mut digits = Vec::new();
+        let mut rest = index;
+        while rest > 0 {
+            digits.push(rest % base);
+            rest /= base;
         }
+        (0..self.dimension)
+            .map(|d| {
+                if d > 0 {
+                    for r in 0..digits.len() {
+                        digits[r] = (r..digits.len())
+                            .fold(0, |sum, l| (sum + self.pascal[r][l] * digits[l]) % base);
+                    }
+                }
+                digits.iter().map(|&digit| digit as u32).collect()
+            })
+            .collect()
     }
 
-    /// Compute the scrambled radical inverse
-    fn scrambled_radical_inverse(&self, n: u64, dimension: usize) -> f64 {
-        let mut result = 0.0;
-        let mut denominator = self.base as f64;
-        let mut index = n;
-
-        while index > 0 {
-            let digit = index % self.base as u64;
-
-            // Apply scrambling based on dimension and Pascal matrix
-            let scrambled_digit = if dimension < self.pascalmatrix.len() {
-                (digit
-                    + self.pascalmatrix[dimension % self.pascalmatrix.len()]
-                        [digit as usize % self.pascalmatrix.len()] as u64)
-                    % self.base as u64
-            } else {
-                digit
-            };
-
-            result += scrambled_digit as f64 / denominator;
-            index /= self.base as u64;
-            denominator *= self.base as f64;
-        }
-
-        result
+    /// The point with the given index
+    pub fn point_at(&self, index: u64) -> Vec<f64> {
+        self.digits_at(index)
+            .iter()
+            .map(|digits| digits_in_base(digits, self.base))
+            .collect()
     }
+}
+
+/// The number in `[0, 1)` with the given digits after the point
+pub fn digits_in_base(digits: &[u32], base: u32) -> f64 {
+    let value = digits.iter().rev().fold(0.0, |sum, &digit| {
+        (sum + f64::from(digit)) / f64::from(base)
+    });
+    // Rounding may reach 1 when all digits have their largest value.
+    value.min(1.0 - f64::EPSILON / 2.0)
 }
 
 impl LowDiscrepancySequence for FaureGenerator {
     fn next_point(&mut self) -> Vec<f64> {
-        let mut point = Vec::with_capacity(self.dimension);
-
-        for dim in 0..self.dimension {
-            let value = self.scrambled_radical_inverse(self.current_index, dim);
-            point.push(value);
-        }
-
+        let point = self.point_at(self.current_index);
         self.current_index += 1;
         point
     }
@@ -557,6 +493,10 @@ impl LowDiscrepancySequence for FaureGenerator {
 
     fn reset(&mut self) {
         self.current_index = 0;
+    }
+
+    fn skip(&mut self, n: usize) {
+        self.current_index += n as u64;
     }
 }
 
@@ -642,7 +582,12 @@ pub mod integration {
         F: Fn(&[f64]) -> f64 + Send + Sync + 'static,
     {
         let dimension = bounds.len();
-        let points_per_thread = n_points / n_threads;
+        if n_points == 0 {
+            return Err(QmcError::InvalidPointCount(n_points));
+        }
+        // Fail here and not in the threads when the sequence does not exist
+        create_qmc_generator(sequence_type, dimension)?;
+        let n_threads = n_threads.clamp(1, n_points);
         let f = Arc::new(f);
         let bounds = Arc::new(bounds.to_vec());
 
@@ -654,16 +599,19 @@ pub mod integration {
             let bounds_clone = Arc::clone(&bounds);
             let results_clone = Arc::clone(&results);
 
+            // The first threads take one of the points that are left over.
+            let count = n_points / n_threads + usize::from(thread_id < n_points % n_threads);
+            let first = thread_id * (n_points / n_threads) + thread_id.min(n_points % n_threads);
             let handle = thread::spawn(move || {
                 let mut generator =
                     create_qmc_generator(sequence_type, dimension).expect("Operation failed");
-                generator.skip(thread_id * points_per_thread);
+                generator.skip(first);
 
-                let points = generator.generate(points_per_thread);
+                let points = generator.generate(count);
                 let mut sum = 0.0;
                 let mut sum_sq = 0.0;
 
-                for i in 0..points_per_thread {
+                for i in 0..count {
                     let mut transformed_point = Vec::with_capacity(dimension);
                     for dim in 0..dimension {
                         let (a, b) = bounds_clone[dim];

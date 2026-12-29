@@ -469,115 +469,14 @@ where
         Ok(result)
     }
 
-    /// CPU SVD using bidiagonalization and QR iteration
+    /// SVD on the CPU
     pub fn cpu_svd(
         &self,
         a: &ArrayView2<T>,
         full_matrices: bool,
     ) -> LinalgResult<SvdDecomposition<T>> {
-        let (m, n) = a.dim();
-        let min_dim = m.min(n);
-
-        // Simple power iteration for largest singular values
-        // (Full implementation would use bidiagonalization)
-        let mut u = Array2::eye(m);
-        let mut vt = Array2::eye(n);
-        let mut s = Array1::zeros(min_dim);
-
-        let mut work = a.to_owned();
-
-        for k in 0..min_dim {
-            // Power iteration for singular value k
-            let mut v: Array1<T> = Array1::from_vec(
-                (0..n)
-                    .map(|i| if i == k { T::one() } else { T::zero() })
-                    .collect(),
-            );
-
-            let max_iter = 100;
-            let tol = T::from(self.config.tolerance).unwrap_or_else(|| T::epsilon());
-
-            for _ in 0..max_iter {
-                // u = A * v
-                let mut u_new = Array1::zeros(m);
-                for i in 0..m {
-                    for j in 0..n {
-                        u_new[i] += work[[i, j]] * v[j];
-                    }
-                }
-
-                // Normalize u
-                let norm_u = u_new.iter().fold(T::zero(), |acc, &x| acc + x * x).sqrt();
-                if norm_u < tol {
-                    break;
-                }
-                for val in u_new.iter_mut() {
-                    *val /= norm_u;
-                }
-
-                // v = A^T * u
-                let mut v_new = Array1::zeros(n);
-                for j in 0..n {
-                    for i in 0..m {
-                        v_new[j] += work[[i, j]] * u_new[i];
-                    }
-                }
-
-                // Check convergence
-                let norm_v = v_new.iter().fold(T::zero(), |acc, &x| acc + x * x).sqrt();
-                if norm_v < tol {
-                    break;
-                }
-
-                let diff: T = v
-                    .iter()
-                    .zip(v_new.iter())
-                    .map(|(&a, &b)| {
-                        let d = a - b / norm_v;
-                        d * d
-                    })
-                    .fold(T::zero(), |acc, x| acc + x)
-                    .sqrt();
-
-                for val in v_new.iter_mut() {
-                    *val /= norm_v;
-                }
-                v = v_new;
-
-                if diff < tol {
-                    s[k] = norm_v;
-                    for i in 0..m {
-                        u[[i, k]] = u_new[i];
-                    }
-                    for j in 0..n {
-                        vt[[k, j]] = v[j];
-                    }
-                    break;
-                }
-            }
-
-            // Deflate matrix
-            for i in 0..m {
-                for j in 0..n {
-                    work[[i, j]] -= s[k] * u[[i, k]] * vt[[k, j]];
-                }
-            }
-        }
-
-        // Trim if not full matrices
-        if full_matrices {
-            Ok(SvdDecomposition { u, s, vt })
-        } else {
-            let u_trimmed = u.slice(scirs2_core::ndarray::s![.., 0..min_dim]).to_owned();
-            let vt_trimmed = vt
-                .slice(scirs2_core::ndarray::s![0..min_dim, ..])
-                .to_owned();
-            Ok(SvdDecomposition {
-                u: u_trimmed,
-                s,
-                vt: vt_trimmed,
-            })
-        }
+        let (u, s, vt) = crate::nested::svd_in_f64(a, full_matrices)?;
+        Ok(SvdDecomposition { u, s, vt })
     }
 
     /// Symmetric eigendecomposition (for symmetric/Hermitian matrices)
@@ -614,75 +513,9 @@ where
         Ok(result)
     }
 
-    /// CPU symmetric eigendecomposition using power iteration
+    /// Symmetric eigendecomposition on the CPU, the eigenvalue with the largest absolute value first
     pub fn cpu_eigh(&self, a: &ArrayView2<T>) -> LinalgResult<EigenDecomposition<T>> {
-        let n = a.nrows();
-        let mut eigenvalues = Array1::zeros(n);
-        let mut eigenvectors = Array2::eye(n);
-        let mut work = a.to_owned();
-
-        let tol = T::from(self.config.tolerance).unwrap_or_else(|| T::epsilon());
-        let max_iter = 100;
-
-        for k in 0..n {
-            // Power iteration for eigenvalue k
-            let mut v = Array1::from_vec(
-                (0..n)
-                    .map(|i| if i == k { T::one() } else { T::zero() })
-                    .collect(),
-            );
-
-            for _ in 0..max_iter {
-                // v_new = A * v
-                let mut v_new = Array1::zeros(n);
-                for i in 0..n {
-                    for j in 0..n {
-                        v_new[i] += work[[i, j]] * v[j];
-                    }
-                }
-
-                // Compute Rayleigh quotient
-                let mut numerator = T::zero();
-                let mut denominator = T::zero();
-                for i in 0..n {
-                    numerator += v[i] * v_new[i];
-                    denominator += v[i] * v[i];
-                }
-                let eigenvalue = numerator / denominator;
-
-                // Normalize v_new
-                let norm = v_new.iter().fold(T::zero(), |acc, &x| acc + x * x).sqrt();
-                if norm < tol {
-                    break;
-                }
-                for val in v_new.iter_mut() {
-                    *val /= norm;
-                }
-
-                // Check convergence
-                let diff = (eigenvalue - eigenvalues[k]).abs();
-                eigenvalues[k] = eigenvalue;
-
-                if diff < tol {
-                    break;
-                }
-
-                v = v_new;
-            }
-
-            // Store eigenvector
-            for i in 0..n {
-                eigenvectors[[i, k]] = v[i];
-            }
-
-            // Deflate matrix
-            for i in 0..n {
-                for j in 0..n {
-                    work[[i, j]] -= eigenvalues[k] * v[i] * v[j];
-                }
-            }
-        }
-
+        let (eigenvalues, eigenvectors) = crate::nested::eigh_by_magnitude(a)?;
         Ok(EigenDecomposition {
             eigenvalues,
             eigenvectors,

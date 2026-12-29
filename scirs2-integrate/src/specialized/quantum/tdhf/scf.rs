@@ -253,14 +253,10 @@ impl HartreeFockSCF {
     /// S = U Λ Uᵀ  →  S^{-1/2} = U Λ^{-1/2} Uᵀ
     pub fn matrix_sqrt_inv(s: &Array2<f64>) -> IntegrateResult<Array2<f64>> {
         let n = s.shape()[0];
-        let mut m = s.clone();
-        let mut v = Array2::eye(n);
-        jacobi_diag(&mut m, &mut v, 1000);
-
-        // Eigenvalues on diagonal of m, eigenvectors in columns of v
+        let (eigenvalues, v) = symmetric_eigen(s)?;
         let mut result = Array2::zeros((n, n));
         for i in 0..n {
-            let lam = m[[i, i]];
+            let lam = eigenvalues[i];
             if lam <= 0.0 {
                 return Err(IntegrateError::ComputationError(format!(
                     "Overlap matrix is not positive definite (eigenvalue {lam} at index {i})"
@@ -281,12 +277,8 @@ impl HartreeFockSCF {
     /// Returns `(eigenvalues, eigenvectors)` sorted by ascending eigenvalue.
     pub fn diagonalize_symmetric(m: &Array2<f64>) -> IntegrateResult<(Array1<f64>, Array2<f64>)> {
         let n = m.shape()[0];
-        let mut a = m.clone();
-        let mut v = Array2::eye(n);
-        jacobi_diag(&mut a, &mut v, 5000);
-
-        // Eigenvalues are the diagonal of a
-        let mut pairs: Vec<(f64, usize)> = (0..n).map(|i| (a[[i, i]], i)).collect();
+        let (values, v) = symmetric_eigen(m)?;
+        let mut pairs: Vec<(f64, usize)> = values.into_iter().zip(0..n).collect();
         pairs.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
 
         let mut eigenvalues = Array1::zeros(n);
@@ -321,85 +313,79 @@ pub fn electronic_energy(p: &Array2<f64>, h_core: &Array2<f64>, fock: &Array2<f6
 // Jacobi diagonalization
 // ---------------------------------------------------------------------------
 
-/// Classical Jacobi diagonalization of symmetric matrix `m`.
+/// Cyclic Jacobi diagonalization of symmetric matrix `m`.
 ///
-/// Accumulates eigenvectors in `v` (initialized to identity by the caller).
-/// Convergence criterion: max |off-diagonal| < 1e-12.
+/// Accumulates eigenvectors in `v` (initialized to identity by the caller). Stops when every
+/// off-diagonal element is at the level of rounding, or after `max_iter` rotations: then
+/// off-diagonal elements are left in `m`. [`HartreeFockSCF::diagonalize_symmetric`] returns an
+/// error instead.
 pub fn jacobi_diag(m: &mut Array2<f64>, v: &mut Array2<f64>, max_iter: usize) {
+    jacobi_rotations(m, v, max_iter);
+}
+
+/// Work of [`jacobi_diag`]; tells whether `m` is diagonal at the end.
+fn jacobi_rotations(m: &mut Array2<f64>, v: &mut Array2<f64>, max_rotations: usize) -> bool {
     let n = m.shape()[0];
-    for _ in 0..max_iter {
-        // Find element with largest |off-diagonal| value
-        let mut max_val = 0.0_f64;
-        let mut p = 0;
-        let mut q = 1;
-        for i in 0..n {
-            for j in (i + 1)..n {
-                let abs_val = m[[i, j]].abs();
-                if abs_val > max_val {
-                    max_val = abs_val;
-                    p = i;
-                    q = j;
+    let norm = m.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let negligible = f64::EPSILON * norm / n.max(1) as f64;
+    let mut rotations = 0;
+    loop {
+        let mut changed = false;
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq = m[[p, q]];
+                if apq.abs() <= negligible {
+                    continue;
+                }
+                // Also reached with NaN
+                if rotations == max_rotations || !apq.is_finite() {
+                    return false;
+                }
+                rotations += 1;
+                changed = true;
+
+                // tan θ is the smaller root of t² + 2 τ t − 1 with τ = (a_qq − a_pp) / (2 a_pq).
+                let tau = (m[[q, q]] - m[[p, p]]) / (2.0 * apq);
+                let tan = tau.signum() / (tau.abs() + tau.hypot(1.0));
+                let cos = 1.0 / tan.hypot(1.0);
+                let sin = tan * cos;
+
+                m[[p, p]] -= tan * apq;
+                m[[q, q]] += tan * apq;
+                m[[p, q]] = 0.0;
+                m[[q, p]] = 0.0;
+                for r in (0..n).filter(|&r| r != p && r != q) {
+                    let (arp, arq) = (m[[r, p]], m[[r, q]]);
+                    m[[r, p]] = arp * cos - arq * sin;
+                    m[[p, r]] = m[[r, p]];
+                    m[[r, q]] = arp * sin + arq * cos;
+                    m[[q, r]] = m[[r, q]];
+                }
+                for r in 0..n {
+                    let (vrp, vrq) = (v[[r, p]], v[[r, q]]);
+                    v[[r, p]] = vrp * cos - vrq * sin;
+                    v[[r, q]] = vrp * sin + vrq * cos;
                 }
             }
         }
-        if max_val < 1e-12 {
-            break;
-        }
-
-        // Compute rotation angle θ
-        let diff = m[[q, q]] - m[[p, p]];
-        let tau = if diff.abs() < 1e-15 {
-            // m[p,p] ≈ m[q,q]: θ = π/4
-            1.0
-        } else {
-            // τ = (m[q,q] - m[p,p]) / (2 m[p,q])
-            let t_recip = diff / (2.0 * m[[p, q]]);
-            let t = 1.0 / (t_recip.abs() + (1.0 + t_recip * t_recip).sqrt());
-            if diff < 0.0 {
-                -t
-            } else {
-                t
-            }
-        };
-        let cos_th = 1.0 / (1.0 + tau * tau).sqrt();
-        let sin_th = tau * cos_th;
-
-        // Apply Jacobi rotation: M' = Jᵀ M J
-        // Update rows/columns p and q of m
-        let apq = m[[p, q]];
-        let app = m[[p, p]];
-        let aqq = m[[q, q]];
-
-        m[[p, p]] = app - tau * apq * 2.0 * cos_th * cos_th / (1.0 + tau * tau);
-        // Simpler closed-form:
-        m[[p, p]] = app - tau * 2.0 * m[[p, q]] / (1.0 + tau * tau) * cos_th * cos_th + 0.0;
-
-        // Recompute properly using standard Jacobi update formulas:
-        m[[p, p]] = app * cos_th * cos_th + aqq * sin_th * sin_th - 2.0 * apq * sin_th * cos_th;
-        m[[q, q]] = app * sin_th * sin_th + aqq * cos_th * cos_th + 2.0 * apq * sin_th * cos_th;
-        m[[p, q]] = 0.0;
-        m[[q, p]] = 0.0;
-
-        for r in 0..n {
-            if r == p || r == q {
-                continue;
-            }
-            let arp = m[[r, p]];
-            let arq = m[[r, q]];
-            m[[r, p]] = arp * cos_th - arq * sin_th;
-            m[[p, r]] = m[[r, p]];
-            m[[r, q]] = arp * sin_th + arq * cos_th;
-            m[[q, r]] = m[[r, q]];
-        }
-
-        // Update eigenvectors
-        for r in 0..n {
-            let vrp = v[[r, p]];
-            let vrq = v[[r, q]];
-            v[[r, p]] = vrp * cos_th - vrq * sin_th;
-            v[[r, q]] = vrp * sin_th + vrq * cos_th;
+        if !changed {
+            return norm.is_finite();
         }
     }
+}
+
+/// Eigenvalues (unordered) and eigenvectors (columns) of a symmetric matrix
+pub(super) fn symmetric_eigen(m: &Array2<f64>) -> IntegrateResult<(Vec<f64>, Array2<f64>)> {
+    let n = m.shape()[0];
+    let mut a = m.clone();
+    let mut v = Array2::eye(n);
+    // A sweep has n (n − 1) / 2 rotations; Jacobi's method needs about ten sweeps.
+    if !jacobi_rotations(&mut a, &mut v, 50 * n * n) {
+        return Err(IntegrateError::ConvergenceError(format!(
+            "The eigenvalues of a symmetric {n} x {n} matrix did not converge"
+        )));
+    }
+    Ok((a.diag().to_vec(), v))
 }
 
 // ---------------------------------------------------------------------------

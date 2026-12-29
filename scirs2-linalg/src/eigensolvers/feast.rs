@@ -189,7 +189,7 @@ pub fn feast_eig(a: &[Vec<f64>], config: &FeastConfig) -> LinalgResult<FeastResu
         let a_small = rayleigh_ritz_project(a, &v_cols, m0, n);
 
         // Solve small eigenproblem A_small C = C Λ via Jacobi or direct
-        let (small_evals, small_evecs) = symmetric_eigen_small(&a_small, m0)?;
+        let (small_evals, small_evecs) = crate::nested::eigh(&a_small, m0)?;
 
         // Ritz vectors: y_new[j] = V * c_j
         let mut y_new: Vec<Vec<f64>> = vec![vec![0.0f64; n]; m0];
@@ -235,7 +235,7 @@ pub fn feast_eig(a: &[Vec<f64>], config: &FeastConfig) -> LinalgResult<FeastResu
     // Redo Rayleigh-Ritz with final y (re-orthogonalize first)
     let (v_final, _) = qr_decompose(y);
     let a_small_final = rayleigh_ritz_project(a, &v_final, m0, n);
-    let (small_evals_final, small_evecs_final) = symmetric_eigen_small(&a_small_final, m0)?;
+    let (small_evals_final, small_evecs_final) = crate::nested::eigh(&a_small_final, m0)?;
 
     let mut result_pairs: Vec<(f64, Vec<f64>)> = Vec::new();
     for j in 0..m0 {
@@ -529,103 +529,6 @@ fn solve_complex_shifted(
 // ---------------------------------------------------------------------------
 // Small symmetric eigensolver (Jacobi iteration)
 // ---------------------------------------------------------------------------
-
-/// Compute all eigenvalues and eigenvectors of a small real symmetric matrix
-/// using Jacobi iteration.
-fn symmetric_eigen_small(a: &[Vec<f64>], n: usize) -> LinalgResult<(Vec<f64>, Vec<Vec<f64>>)> {
-    let max_sweeps = 100;
-    let tol = 1e-13;
-
-    let mut mat: Vec<Vec<f64>> = a.to_vec();
-    // Eigenvectors stored as columns: evecs[j] = j-th eigenvector
-    let mut evecs: Vec<Vec<f64>> = (0..n)
-        .map(|j| {
-            let mut col = vec![0.0f64; n];
-            col[j] = 1.0;
-            col
-        })
-        .collect();
-
-    for _sweep in 0..max_sweeps {
-        // Find max off-diagonal element
-        let mut max_off = 0.0f64;
-        let mut p = 0usize;
-        let mut q = 1usize;
-        for (i, mat_i) in mat.iter().enumerate().take(n) {
-            for (j, &mat_ij) in mat_i.iter().enumerate().take(n).skip(i + 1) {
-                let abs_ij = mat_ij.abs();
-                if abs_ij > max_off {
-                    max_off = abs_ij;
-                    p = i;
-                    q = j;
-                }
-            }
-        }
-        if max_off < tol {
-            break;
-        }
-
-        // Compute Jacobi rotation angle
-        let theta = (mat[q][q] - mat[p][p]) / (2.0 * mat[p][q]);
-        let sign_theta = if theta >= 0.0 { 1.0_f64 } else { -1.0_f64 };
-        let t = sign_theta / (theta.abs() + (1.0 + theta * theta).sqrt());
-        let cos_phi = 1.0 / (1.0 + t * t).sqrt();
-        let sin_phi = t * cos_phi;
-
-        // Update matrix: G^T A G
-        // pp, pq, qq elements
-        let app = mat[p][p];
-        let aqq = mat[q][q];
-        let apq = mat[p][q];
-
-        mat[p][p] = app - t * apq;
-        mat[q][q] = aqq + t * apq;
-        mat[p][q] = 0.0;
-        mat[q][p] = 0.0;
-
-        for (r, mat_r) in mat.iter_mut().enumerate().take(n) {
-            if r != p && r != q {
-                let arp = mat_r[p];
-                let arq = mat_r[q];
-                mat_r[p] = cos_phi * arp - sin_phi * arq;
-                mat_r[q] = sin_phi * arp + cos_phi * arq;
-            }
-        }
-        // Symmetrize
-        {
-            let col_p: Vec<f64> = (0..n).map(|r| mat[r][p]).collect();
-            let col_q: Vec<f64> = (0..n).map(|r| mat[r][q]).collect();
-            for r in 0..n {
-                if r != p && r != q {
-                    mat[p][r] = col_p[r];
-                    mat[q][r] = col_q[r];
-                }
-            }
-        }
-
-        // Update eigenvectors
-        {
-            let (left, right) = evecs.split_at_mut(q);
-            let ep = &mut left[p];
-            let eq = &mut right[0];
-            for (vp, vq) in ep.iter_mut().zip(eq.iter_mut()) {
-                let old_p = *vp;
-                let old_q = *vq;
-                *vp = cos_phi * old_p - sin_phi * old_q;
-                *vq = sin_phi * old_p + cos_phi * old_q;
-            }
-        }
-    }
-
-    // Extract eigenvalues from diagonal
-    let mut pairs: Vec<(f64, Vec<f64>)> = (0..n).map(|i| (mat[i][i], evecs[i].clone())).collect();
-    pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-
-    let evals: Vec<f64> = pairs.iter().map(|(e, _)| *e).collect();
-    let evecs_sorted: Vec<Vec<f64>> = pairs.into_iter().map(|(_, v)| v).collect();
-
-    Ok((evals, evecs_sorted))
-}
 
 // ---------------------------------------------------------------------------
 // Gauss-Legendre nodes and weights

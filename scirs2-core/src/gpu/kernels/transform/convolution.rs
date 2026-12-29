@@ -89,10 +89,9 @@ struct Uniforms {
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> input: array<f32>;
 @group(0) @binding(2) var<storage, read> kernel_data: array<f32>;
-@group(0) @binding(3) var<storage, write> output: array<f32>;
+@group(0) @binding(3) var<storage, read_write> output: array<f32>;
 
 @compute @workgroup_size(256)
-#[allow(dead_code)]
 fn conv1d(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let out_idx = global_id.x;
     
@@ -153,7 +152,7 @@ kernel void conv1d(
         // OpenCL kernel for 1D convolution
         let opencl_source = r#"
 __kernel void conv1d(
-    __global const float* input__global const float* kernel_data__global float* output,
+    __global const float* input, __global const float* kernel_data, __global float* output,
     const int input_length,
     const int kernel_length,
     const int output_length,
@@ -350,10 +349,9 @@ struct Uniforms {
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> input: array<f32>;
 @group(0) @binding(2) var<storage, read> kernel_data: array<f32>;
-@group(0) @binding(3) var<storage, write> output: array<f32>;
+@group(0) @binding(3) var<storage, read_write> output: array<f32>;
 
 @compute @workgroup_size(16, 16)
-#[allow(dead_code)]
 fn conv2d(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let batch_idx = global_id.z;
     let out_channel = global_id.y % uniforms.out_channels;
@@ -399,58 +397,8 @@ fn conv2d(@builtin(global_invocation_id) global_id: vec3<u32>) {
 "#
         .to_string();
 
-        // Metal and OpenCL implementations would be similar but adapted for their respective syntaxes
-        let metal_source = r#"
-// Metal 2D convolution implementation (simplified)
-#include <metal_stdlib>
-using namespace metal;
-
-kernel void conv2d(
-    const device float* input [[buffer(0)]],
-    const device float* kernel_data [[buffer(1)]],
-    device float* output [[buffer(2)]],
-    constant uint& batch_size [[buffer(3)]],
-    constant uint& in_channels [[buffer(4)]],
-    constant uint& out_channels [[buffer(5)]],
-    constant uint& input_height [[buffer(6)]],
-    constant uint& input_width [[buffer(7)]],
-    constant uint& output_height [[buffer(8)]],
-    constant uint& output_width [[buffer(9)]],
-    constant uint& kernel_height [[buffer(10)]],
-    constant uint& kernel_width [[buffer(11)]],
-    constant uint& stride_y [[buffer(12)]],
-    constant uint& stride_x [[buffer(13)]],
-    constant uint& padding_y [[buffer(14)]],
-    constant uint& padding_x [[buffer(15)]],
-    uint3 global_id [[thread_position_in_grid]])
-{
-    // Similar implementation to CUDA kernel
-}
-"#
-        .to_string();
-
-        let opencl_source = r#"
-// OpenCL 2D convolution implementation (simplified)
-__kernel void conv2d(
-    __global const float* input__global const float* kernel_data__global float* output,
-    const int batch_size,
-    const int in_channels,
-    const int out_channels,
-    const int input_height,
-    const int input_width,
-    const int output_height,
-    const int output_width,
-    const int kernel_height,
-    const int kernel_width,
-    const int stride_y,
-    const int stride_x,
-    const int padding_y,
-    const int padding_x)
-{
-    // Similar implementation to CUDA kernel
-}
-"#
-        .to_string();
+        // Metal and OpenCL have no implementation yet.
+        let (metal_source, opencl_source) = (String::new(), String::new());
 
         // ROCm (HIP) kernel - similar to CUDA
         let rocm_source = cuda_source.clone();

@@ -12,6 +12,7 @@
 //! - **Random sampling**: Uniform random baseline
 
 use scirs2_core::ndarray::{Array1, Array2};
+use scirs2_core::random::digital_net::DigitalNet;
 use scirs2_core::random::rngs::StdRng;
 use scirs2_core::random::{Rng, RngExt, SeedableRng};
 
@@ -235,206 +236,27 @@ fn compute_min_distance(samples: &Array2<f64>) -> f64 {
 // Sobol quasi-random sequence
 // ---------------------------------------------------------------------------
 
-/// Sobol sequence generator using direction numbers.
+/// Points of the Sobol' sequence in the order of the Gray code
 ///
-/// Implements the Joe-Kuo direction numbers for up to 21201 dimensions.
-/// Here we provide a compact implementation for the first several dimensions
-/// using hardcoded primitive polynomials and initial direction numbers.
+/// With `scramble`, a random linear scramble and a random digital shift are
+/// applied; without it, the first point is the lower corner of the bounds.
 fn sobol_sampling(
     n_samples: usize,
     bounds: &[(f64, f64)],
     config: &SamplingConfig,
 ) -> OptimizeResult<Array2<f64>> {
-    let n_dims = bounds.len();
-    let mut samples = Array2::zeros((n_samples, n_dims));
-
-    // We need direction numbers for each dimension.
-    // Dimension 0 uses the Van der Corput sequence in base 2.
-    // Higher dimensions use Joe-Kuo direction numbers.
-    let direction_numbers = get_sobol_direction_numbers(n_dims)?;
-
-    for j in 0..n_dims {
-        let dirs = &direction_numbers[j];
-        let mut x: u64 = 0;
-        for i in 0..n_samples {
-            if j == 0 {
-                // Dimension 0: Van der Corput in base 2 using gray code
-                x = gray_code_sobol(i as u64 + 1);
-            } else {
-                // Use direction numbers with gray code enumeration
-                if i == 0 {
-                    x = 0;
-                } else {
-                    // Find the rightmost zero bit of i
-                    let c = rightmost_zero_bit(i as u64);
-                    let dir_idx = c.min(dirs.len() - 1);
-                    x ^= dirs[dir_idx];
-                }
-            }
-
-            let value = x as f64 / (1u64 << 32) as f64;
-
-            // Optional scramble: Owen's scrambling approximation via random shift
-            let scrambled = if config.scramble {
-                let mut rng = make_rng(config.seed.map(|s| s.wrapping_add(j as u64 * 1000 + 7)));
-                let shift: f64 = rng.random_range(0.0..1.0);
-                (value + shift) % 1.0
-            } else {
-                value
-            };
-
-            let (lo, hi) = bounds[j];
-            samples[[i, j]] = lo + scrambled * (hi - lo);
+    let mut net =
+        DigitalNet::sobol(bounds.len()).map_err(|e| OptimizeError::InvalidInput(e.to_string()))?;
+    if config.scramble {
+        net.scramble(&mut make_rng(config.seed));
+    }
+    let mut samples = Array2::zeros((n_samples, bounds.len()));
+    for (i, mut row) in samples.rows_mut().into_iter().enumerate() {
+        for ((value, u), &(lo, hi)) in row.iter_mut().zip(net.gray_point(i as u64)).zip(bounds) {
+            *value = lo + u * (hi - lo);
         }
     }
-
     Ok(samples)
-}
-
-/// Gray code based Sobol index for dimension 0.
-fn gray_code_sobol(n: u64) -> u64 {
-    // For dimension 0, Sobol sequence is just the bit-reversed fraction.
-    // We use 32-bit precision.
-    let mut result: u64 = 0;
-    let mut val = n;
-    let mut bit = 1u64 << 31;
-    while val > 0 {
-        if val & 1 != 0 {
-            result ^= bit;
-        }
-        val >>= 1;
-        bit >>= 1;
-    }
-    result
-}
-
-/// Find the index of the rightmost zero bit (0-indexed).
-fn rightmost_zero_bit(n: u64) -> usize {
-    let mut val = n;
-    let mut c = 0usize;
-    while val & 1 != 0 {
-        val >>= 1;
-        c += 1;
-    }
-    c
-}
-
-/// Get Sobol direction numbers for up to `n_dims` dimensions.
-///
-/// Dimension 0 is handled by the Van der Corput sequence.
-/// For dimensions 1..n_dims, we use hardcoded Joe-Kuo direction numbers
-/// for the first 20 dimensions, and fall back to a deterministic
-/// construction for higher dimensions.
-fn get_sobol_direction_numbers(n_dims: usize) -> OptimizeResult<Vec<Vec<u64>>> {
-    // Maximum bits of precision (32-bit)
-    let max_bits = 32usize;
-
-    let mut all_dirs = Vec::with_capacity(n_dims);
-
-    // Dimension 0: placeholder (handled specially)
-    all_dirs.push(vec![0u64; max_bits]);
-
-    if n_dims <= 1 {
-        return Ok(all_dirs);
-    }
-
-    // Primitive polynomials (degree, polynomial coefficients as bits)
-    // These are from the Joe-Kuo tables.
-    // Format: (degree, poly_coeffs_bits)
-    // The polynomial x^s + c_{s-1}*x^{s-1} + ... + c_1*x + 1
-    // is stored as the integer with bit pattern c_{s-1}...c_1
-    let primitive_polys: &[(u32, u32)] = &[
-        (1, 0),  // x + 1
-        (2, 1),  // x^2 + x + 1
-        (3, 1),  // x^3 + x + 1
-        (3, 2),  // x^3 + x^2 + 1
-        (4, 1),  // x^4 + x + 1
-        (4, 4),  // x^4 + x^3 + 1
-        (5, 2),  // x^5 + x^2 + 1
-        (5, 4),  // x^5 + x^3 + 1
-        (5, 7),  // x^5 + x^3 + x^2 + x + 1
-        (5, 11), // x^5 + x^4 + x^2 + x + 1
-        (5, 13), // x^5 + x^4 + x^3 + x + 1
-        (5, 14), // x^5 + x^4 + x^3 + x^2 + 1
-        (6, 1),  // x^6 + x + 1
-        (6, 13), // x^6 + x^4 + x^3 + x + 1
-        (6, 16), // x^6 + x^5 + 1
-        (6, 19), // x^6 + x^5 + x^2 + x + 1
-        (6, 22), // x^6 + x^5 + x^3 + x^2 + 1
-        (6, 25), // x^6 + x^5 + x^4 + x + 1
-        (7, 1),  // x^7 + x + 1
-        (7, 4),  // x^7 + x^3 + 1
-    ];
-
-    // Initial direction numbers (m_i values, 1-indexed) from Joe-Kuo
-    // Each row corresponds to a dimension (starting from dimension 1).
-    // The first `degree` values are the initial direction numbers.
-    let initial_m: &[&[u64]] = &[
-        &[1],                   // dim 1
-        &[1, 1],                // dim 2
-        &[1, 1, 1],             // dim 3
-        &[1, 3, 1],             // dim 4
-        &[1, 1, 1, 1],          // dim 5
-        &[1, 1, 3, 1],          // dim 6
-        &[1, 3, 5, 1, 3],       // dim 7
-        &[1, 3, 3, 1, 1],       // dim 8
-        &[1, 3, 7, 7, 5],       // dim 9
-        &[1, 1, 5, 1, 15],      // dim 10
-        &[1, 3, 1, 3, 5],       // dim 11
-        &[1, 3, 7, 7, 5],       // dim 12
-        &[1, 1, 1, 1, 1, 1],    // dim 13
-        &[1, 1, 5, 3, 13, 7],   // dim 14
-        &[1, 3, 3, 1, 1, 1],    // dim 15
-        &[1, 1, 1, 5, 7, 11],   // dim 16
-        &[1, 1, 7, 3, 29, 3],   // dim 17
-        &[1, 3, 7, 7, 21, 25],  // dim 18
-        &[1, 1, 1, 1, 1, 1, 1], // dim 19
-        &[1, 3, 1, 1, 1, 7, 1], // dim 20
-    ];
-
-    for dim_idx in 1..n_dims {
-        let poly_idx = if dim_idx - 1 < primitive_polys.len() {
-            dim_idx - 1
-        } else {
-            (dim_idx - 1) % primitive_polys.len()
-        };
-
-        let (degree, poly_bits) = primitive_polys[poly_idx];
-        let s = degree as usize;
-
-        let mut dirs = vec![0u64; max_bits];
-
-        // Set initial direction numbers
-        let init = if dim_idx - 1 < initial_m.len() {
-            initial_m[dim_idx - 1]
-        } else {
-            // Fall back to all-ones
-            &[1u64; 1][..] // Will be extended below
-        };
-
-        for k in 0..s.min(max_bits) {
-            let m_k = if k < init.len() { init[k] } else { 1 };
-            // Direction number v_k = m_k * 2^(32 - k - 1)
-            dirs[k] = m_k << (max_bits - k - 1);
-        }
-
-        // Generate remaining direction numbers using the recurrence:
-        // v_k = c_1 * v_{k-1} XOR c_2 * v_{k-2} XOR ... XOR c_{s-1} * v_{k-s+1}
-        //       XOR v_{k-s} XOR (v_{k-s} >> s)
-        for k in s..max_bits {
-            let mut new_v = dirs[k - s] ^ (dirs[k - s] >> s);
-            for j in 1..s {
-                if (poly_bits >> (s - 1 - j)) & 1 == 1 {
-                    new_v ^= dirs[k - j];
-                }
-            }
-            dirs[k] = new_v;
-        }
-
-        all_dirs.push(dirs);
-    }
-
-    Ok(all_dirs)
 }
 
 // ---------------------------------------------------------------------------

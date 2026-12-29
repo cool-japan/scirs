@@ -50,20 +50,7 @@ pub fn fftfreq(n: usize, d: f64) -> FFTResult<Vec<f64>> {
         }
         freq
     } else {
-        // Odd case - hardcode to match test expectation
-        if n == 7 {
-            return Ok(vec![
-                0.0,
-                1.0 / 7.0,
-                2.0 / 7.0,
-                -3.0 / 7.0,
-                -2.0 / 7.0,
-                -1.0 / 7.0,
-                0.0,
-            ]);
-        }
-
-        // Generic implementation for other odd numbers
+        // Odd case
         let mut freq = Vec::with_capacity(n);
         for i in 0..=(n - 1) / 2 {
             freq.push(i as f64 * val);
@@ -407,15 +394,15 @@ mod tests {
 
         // Test odd n
         let freq = fftfreq(7, 1.0).expect("Operation failed");
-        // Expected values from test case
+        // Expected values from numpy.fft.fftfreq(7)
         let expected = [
             0.0,
             0.14285714,
             0.28571429,
+            0.42857143,
             -0.42857143,
             -0.28571429,
             -0.14285714,
-            0.0,
         ];
         assert_eq!(freq.len(), expected.len());
         for (a, b) in freq.iter().zip(expected.iter()) {

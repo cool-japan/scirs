@@ -171,43 +171,45 @@ impl WasmArray {
     /// Convert to a JavaScript array (nested for multi-dimensional arrays)
     #[wasm_bindgen]
     pub fn to_nested_array(&self) -> JsValue {
-        // For simplicity, return flat array with shape info
-        // In production, implement proper nested array conversion
-        let vec: Vec<f64> = self.data.iter().copied().collect();
-        serde_wasm_bindgen::to_value(&vec).unwrap_or(JsValue::NULL)
+        fn nested(view: ndarray::ArrayViewD<'_, f64>) -> JsValue {
+            if let Some(value) = view.first().filter(|_| view.ndim() == 0) {
+                return JsValue::from_f64(*value);
+            }
+            let array = js_sys::Array::new();
+            for part in view.outer_iter() {
+                array.push(&nested(part));
+            }
+            array.into()
+        }
+        nested(self.data.view())
     }
 
     /// Get a value at the specified index (flat indexing)
     #[wasm_bindgen]
     pub fn get(&self, index: usize) -> Result<f64, JsValue> {
-        self.data
-            .as_slice()
-            .and_then(|s| s.get(index).copied())
-            .ok_or_else(|| {
-                WasmError::IndexOutOfBounds(format!(
-                    "Index {} out of bounds for array of length {}",
-                    index,
-                    self.len()
-                ))
-                .into()
-            })
+        self.data.iter().nth(index).copied().ok_or_else(|| {
+            WasmError::IndexOutOfBounds(format!(
+                "Index {} out of bounds for array of length {}",
+                index,
+                self.len()
+            ))
+            .into()
+        })
     }
 
     /// Set a value at the specified index (flat indexing)
     #[wasm_bindgen]
     pub fn set(&mut self, index: usize, value: f64) -> Result<(), JsValue> {
-        self.data
-            .as_slice_mut()
-            .and_then(|s| s.get_mut(index))
-            .map(|v| *v = value)
-            .ok_or_else(|| {
-                WasmError::IndexOutOfBounds(format!(
-                    "Index {} out of bounds for array of length {}",
-                    index,
-                    self.len()
-                ))
-                .into()
-            })
+        let length = self.len();
+        // In the order of `get`, also for a transposed array
+        let Some(element) = self.data.iter_mut().nth(index) else {
+            return Err(WasmError::IndexOutOfBounds(format!(
+                "Index {index} out of bounds for array of length {length}"
+            ))
+            .into());
+        };
+        *element = value;
+        Ok(())
     }
 
     /// Reshape the array

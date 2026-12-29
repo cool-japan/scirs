@@ -95,7 +95,7 @@ where
         .collect::<SignalResult<Vec<_>>>()?;
 
     // Compute FFT of the input signal
-    let spectrum = scirs2_fft::fft(&signal, None)
+    let spectrum = scirs2_fft::fft(&signal, Some(signal.len()))
         .map_err(|e| SignalError::ComputationError(format!("FFT computation error: {e}")))?;
 
     // Create the frequency domain filter for the analytic signal
@@ -143,7 +143,7 @@ where
         .collect();
 
     // Compute inverse FFT using scirs2_fft
-    let analytic_signal = scirs2_fft::ifft(&filtered_spectrum, None)
+    let analytic_signal = scirs2_fft::ifft(&filtered_spectrum, Some(filtered_spectrum.len()))
         .map_err(|e| SignalError::ComputationError(format!("IFFT computation error: {e}")))?;
 
     Ok(analytic_signal)

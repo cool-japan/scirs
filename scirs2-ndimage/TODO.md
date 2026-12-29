@@ -1,10 +1,12 @@
 # scirs2-ndimage TODO
 
-## Status: v0.6.7 (released 2026-12-26)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** spline interpolation and its modes at the borders, `scipy_compat::affine_transform` (matrix from output to input coordinates, as in SciPy), `morphological_gradient_2d` and `black_tophat` are repaired. Known issues: `label`, `binary_fill_holes`, `sobel` and `prewitt` along axis 1, `BorderMode::Reflect` is what SciPy calls "mirror", the wavelet transforms cannot be inverted. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-ndimage`, 2026-12-28, 0 failed): 1208 passed / 0 ignored with default features; 1243 passed / 2 ignored with `--all-features`; 168 documentation examples pass.
 
 **0.6.7:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades); the content below remains accurate.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 1195 passed / 0 skipped with default features; 1230 passed / 2 skipped with `--all-features`.
 
 **0.6.6:** compiles for 32-bit targets such as `wasm32-unknown-unknown` (the 16 GB memory default in `profiling.rs` overflowed a 32-bit `usize`). See CHANGELOG.md `[0.6.6]`.
 

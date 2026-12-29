@@ -5,16 +5,18 @@
 [![Documentation](https://img.shields.io/docsrs/scirs2-integrate)](https://docs.rs/scirs2-integrate)
 [![Status](https://img.shields.io/badge/status-partial-yellow)]()
 
-**Numerical integration, ODE/PDE/SDE solvers, and physics simulation for the SciRS2 scientific computing library (v0.6.7).**
+**Numerical integration, ODE/PDE/SDE solvers, and physics simulation for the SciRS2 scientific computing library (v0.6.8).**
 
 `scirs2-integrate` provides a comprehensive suite of numerical integration methods modeled after SciPy's `integrate` module, extended with advanced capabilities including Stochastic Differential Equation (SDE) solvers, Lattice Boltzmann Method (LBM) fluid simulation, Discontinuous Galerkin (DG) finite elements, phase field models, Boundary Element Methods, Isogeometric Analysis, Port-Hamiltonian discretization, and Monte Carlo / Quasi-Monte Carlo integration — all as pure Rust.
 
+**0.6.8:** Gauss rules are right for every number of nodes (tested up to 150 nodes and more), `tanhsinh` computes the integral (it returned √π for every function equal to exp(-x²) at five points), Sobol points and sensitivity indices are repaired, and Hartree-Fock and the Gaussian integrals for p and d functions agree with PySCF. Known issues: `LSODA`, `Radau` and `Bdf` fail for y'' = -y at `rtol: 1e-8`, the solvers for differential-algebraic equations, `quad` for ordinary functions. See CHANGELOG.md `[0.6.8]`.
+
 **0.6.6:** `CompositionMethod::eighth_order` is now McLachlan's 15-stage symmetric composition (it pushed the centre coefficient twice and advanced the solution by about 0.2 dt per step); the Boys function F0, Black-Scholes / Monte-Carlo / Greeks helpers use the accurate core `erf` / `norm_cdf`, and parametric VaR and the Sobol Monte-Carlo engine use the exact `norm_ppf`. See CHANGELOG.md `[0.6.6]`.
 
-## Features (v0.6.7)
+## Features (v0.6.8)
 
 ### Quadrature (Definite Integrals)
-- **Adaptive quadrature**: Automatic error control; `quad`, `dblquad`, `tplquad`, `nquad`
+- **Adaptive quadrature**: Automatic error control; `quad`, and `nquad` for multiple integrals
 - **Gaussian quadrature**: Gauss-Legendre, Gauss-Hermite, Gauss-Laguerre, Gauss-Chebyshev
 - **Romberg integration**: Richardson extrapolation with configurable depth
 - **Tanh-sinh quadrature**: High accuracy near endpoint singularities
@@ -32,7 +34,7 @@
 ### ODE Solvers (Initial Value Problems)
 - **Explicit methods**: Euler, RK4 (fixed step), RK23 (Bogacki-Shampine), RK45 (Dormand-Prince)
 - **High-order explicit**: DOP853 (Dormand-Prince 8(5,3)), high-precision adaptive
-- **Implicit / stiff methods**: BDF (orders 1-5), Radau IIA (L-stable), LSODA (auto-switching)
+- **Implicit / stiff methods**: BDF (orders 1-5), Radau IIA (L-stable), LSODA (auto-switching). In 0.6.8 these three fail for y'' = -y with `rtol: 1e-8` (LSODA with NaN and `success: true`); check their results, and use RK45 or DOP853 for problems that are not stiff
 - **`solve_ivp`**: Unified solver interface supporting all methods
 - **Event detection**: Zero-crossing with direction control, terminal events, dense output
 - **Mass matrix support**: Constant, time-dependent, and state-dependent M(t,y)·y' = f(t,y)
@@ -49,7 +51,7 @@
 - **Block preconditioners**: Scalable Krylov methods for large DAE systems
 
 ### Partial Differential Equations (PDE)
-- **Finite Difference**: 1D/2D/3D spatial schemes; central, upwind, WENO
+- **Finite Difference**: 1D/2D/3D spatial schemes; central and upwind differences, irregular grids, immersed boundaries
 - **Finite Element (FEM)**: Linear/quadratic triangular elements (`TriangularMesh`, `ElementType::{Linear, Quadratic}`)
 - **Spectral methods**: Fourier, Chebyshev, Legendre, spectral element
 - **Finite Volume**: Conservative schemes; upwind and Lax-Wendroff flux, MUSCL reconstruction with minmod/superbee/van Leer limiters
@@ -61,7 +63,8 @@
 - **Milstein scheme**: Strong order 1.0 SDE solver
 - **Strong order 1.5**: Iterated stochastic integral methods
 - **Multi-dimensional SDEs**: Correlated noise, vector Wiener processes
-- **Stochastic PDE (SPDE)**: Space-time white and colored noise PDEs
+- **Processes**: geometric Brownian motion, Ornstein-Uhlenbeck, CIR, Heston, jump diffusions, fractional Brownian motion
+- **Stochastic PDE (SPDE)**: heat and wave equations with space-time noise (`spde`)
 
 ### Lattice Boltzmann Method (LBM)
 - **D2Q9 and D3Q19 lattices**: Standard 2D and 3D fluid simulation (`D2Q9Lbm`, `D3Q19Lbm`)
@@ -75,10 +78,10 @@
 - **Numerical fluxes**: Upwind, Lax-Friedrichs, Roe, HLLC (Euler systems via `pde::dg_systems`)
 
 ### Phase Field Models
-- **Cahn-Hilliard equation**: Phase separation with free energy functional
-- **Allen-Cahn equation**: Interface dynamics and crystal growth
-- **Phase field crystal**: Periodic density functional models
-- **Coupled mechanics**: Chemo-mechanical coupling for battery electrode models
+
+- **Cahn-Hilliard equation**: Phase separation (`CahnHilliardSolver`)
+- **Allen-Cahn equation**: Interface dynamics (`AllenCahnSolver`)
+- **Stefan problem**: Moving phase boundary (`StefanProblem`)
 
 ### Boundary Element Method (BEM)
 - **Laplace BEM**: Potential flow and heat conduction (`LaplaceKernel`)
@@ -91,9 +94,10 @@
 - **1D/2D IGA solvers**: Boundary-value problems over B-spline/NURBS geometry (`IGASolver1D`, `IGASolver2D`)
 
 ### Port-Hamiltonian Discretization
-- **Structure-preserving**: Discrete Dirac structures on staggered grids
-- **Interconnection**: Energy-routing between subsystems
-- **Passivity**: Guaranteed energy dissipation bounds
+
+- **Systems**: `PortHamiltonianSystem` with interconnection, dissipation and port matrices; pendulum, mass-spring-damper, RLC circuit and other ready models
+- **Integrators**: discrete gradients (Gonzalez, Itoh-Abe), average vector field, implicit midpoint, Störmer-Verlet, RATTLE
+- **Passivity**: check of the energy balance
 
 ### Symplectic Integrators
 - **Stormer-Verlet**: 2nd-order symplectic for separable Hamiltonians
@@ -113,14 +117,14 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-scirs2-integrate = "0.6.7"
+scirs2-integrate = "0.6.8"
 ```
 
 With optional performance features:
 
 ```toml
 [dependencies]
-scirs2-integrate = { version = "0.6.7", features = ["parallel", "simd"] }
+scirs2-integrate = { version = "0.6.8", features = ["parallel", "simd"] }
 ```
 
 ### Adaptive 1D quadrature
@@ -218,7 +222,7 @@ let order_param = &solver.phi; // phase field array (Vec<Vec<f64>>)
 
 | Module | Description |
 |--------|-------------|
-| `quad` | Adaptive 1D quadrature (`quad`, `dblquad`, `nquad`) |
+| `quad` | Adaptive 1D quadrature (`quad`) and `nquad` |
 | `gaussian` | Gauss-Legendre, Gauss-Hermite, etc. |
 | `romberg` | Romberg / Richardson extrapolation |
 | `tanhsinh` | Tanh-sinh quadrature for singular integrands |
@@ -229,10 +233,11 @@ let order_param = &solver.phi; // phase field array (Vec<Vec<f64>>)
 | `bvp` | Boundary value problems (`solve_bvp`) |
 | `dae` | Differential-algebraic equations |
 | `pde` | Finite difference, FEM, spectral, finite volume |
-| `sde` / `sde_simple` | Stochastic ODE and SPDE solvers |
+| `sde` / `sde_simple` | Stochastic differential equations |
+| `spde` | Stochastic heat and wave equations |
 | `lbm` | Lattice Boltzmann Method |
 | `dg` | Discontinuous Galerkin |
-| `phase_field` | Cahn-Hilliard, Allen-Cahn, phase field crystal |
+| `phase_field` | Cahn-Hilliard, Allen-Cahn, Stefan problem |
 | `bem` | Boundary Element Method |
 | `iga` | Isogeometric Analysis |
 | `port_hamiltonian` | Port-Hamiltonian structure-preserving methods |
@@ -260,19 +265,6 @@ let order_param = &solver.phi; // phase field array (Vec<Vec<f64>>)
 | `gpu_fem` | GPU-accelerated (wgpu) FEM stiffness-matrix assembly, with automatic CPU fallback |
 | `symplectic` | Reserved; currently has no compile-time effect — the `symplectic` module (Verlet, Ruth, Gauss-Legendre) is always available |
 | `new_ode` | Reserved; currently unused (no code is gated behind it) |
-
-## Test Coverage
-
-Freshly measured via `cargo nextest run -p scirs2-integrate` (2026-12-08):
-
-| Mode | Result |
-|------|--------|
-| Default features | 1833 tests run: 1833 passed, 4 skipped, 0 failed |
-| `--all-features` | 1891 tests run: 1891 passed, 4 skipped, 0 failed |
-
-The 4 skipped tests are `#[ignore]`d in both modes (PINN training tests in `src/pinn/high_level.rs`; reason: "slow: PINN training exceeds test timeout"). The slowest passing tests in both modes are the finance Monte Carlo Greeks/parity tests (`specialized::finance::monte_carlo`), each taking 30-90 seconds — expected given their sample sizes, not a hang.
-
-**0.6.5 update:** the DOP853/RK23 adaptive-step-control fix (see [TODO.md](./TODO.md) "Adaptive ODE step-control fix") added a new `tests/integration_ode.rs` integration suite (16 tests covering RK23/DOP853 convergence order, step-size control under stiffness, and cross-method agreement); it is included in the totals above. 165 doc tests pass. The 4-skipped/PINN figure is unaffected by the workspace-wide `#[ignore]`-legitimacy audit — this crate's 4 ignores were already reason-tagged in the `slow:`/etc. taxonomy that the audit went on to enforce workspace-wide.
 
 ## Documentation
 

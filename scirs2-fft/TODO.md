@@ -1,10 +1,12 @@
 # scirs2-fft Development TODO
 
-## Status: v0.6.7 (released 2026-12-26)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** `fft(x, None)` and `ifft(x, None)` return as many values as `x` has; they padded `x` with zeros to the next power of two. The same holds for `fft_simd`, `ifft_simd`, `fft_adaptive` and `ifft_adaptive`. Code that wants the padding passes `Some(x.len().next_power_of_two())`. `dct` and `idct` agree with SciPy for `"ortho"` and invert each other for all four types, and `fftfreq` is right for every spacing. Known issues: `fht`, `frft`, `hfft` of half a signal, `rfft2` with a norm, `dst` type 3 with `"ortho"`. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-fft`, 2026-12-28, 0 failed): 712 passed / 0 ignored with default features; 756 passed / 0 ignored with `--all-features`; 140 documentation examples pass.
 
 **0.6.7:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades); the content below remains accurate.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 699 passed / 0 skipped with default features; 743 passed / 0 skipped with `--all-features`.
 
 **0.6.6:** adapted to wgpu 31 (`get_mapped_range()` failures are returned as `FFTError`); `oxifft` 0.4.2; no longer pulls rand 0.8 / getrandom 0.2 (via `statrs` 0.19.1), so `wasm32-unknown-unknown` consumers no longer need getrandom 0.2's `js` feature. See CHANGELOG.md `[0.6.6]`.
 

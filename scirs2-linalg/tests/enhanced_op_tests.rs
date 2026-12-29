@@ -41,12 +41,12 @@ fn test_complexmatrix_operations() {
     let x = array![Complex::new(2.0, 1.0), Complex::new(1.0, -1.0)];
     let y = matvec(&a.view(), &x.view()).expect("Test: operation failed");
 
-    // y[0] = (1+0i)*(2+1i) + (2+1i)*(1-1i) = 2+1i + 2+1i-2i-1 = 3+0i
-    assert_abs_diff_eq!(y[0].re, 3.0, epsilon = 1e-10);
+    // y[0] = (1+0i)*(2+1i) + (2+1i)*(1-1i) = (2+1i) + (3-1i) = 5+0i
+    assert_abs_diff_eq!(y[0].re, 5.0, epsilon = 1e-10);
     assert_abs_diff_eq!(y[0].im, 0.0, epsilon = 1e-10);
 
-    // y[1] = (3-1i)*(2+1i) + (4+0i)*(1-1i) = 6+3i-2i-1i + 4-4i = 9-3i
-    assert_abs_diff_eq!(y[1].re, 9.0, epsilon = 1e-10);
+    // y[1] = (3-1i)*(2+1i) + (4+0i)*(1-1i) = (7+1i) + (4-4i) = 11-3i
+    assert_abs_diff_eq!(y[1].re, 11.0, epsilon = 1e-10);
     assert_abs_diff_eq!(y[1].im, -3.0, epsilon = 1e-10);
 
     // Test inner product
@@ -54,8 +54,8 @@ fn test_complexmatrix_operations() {
     let v2 = array![Complex::new(5.0, 6.0), Complex::new(7.0, 8.0)];
 
     let ip = inner_product(&v1.view(), &v2.view()).expect("Test: operation failed");
-    // <v1,v2> = (1-2i)*(5+6i) + (3-4i)*(7+8i) = 5-10i+6i-12 + 21-28i+24i-32 = -18-8i
-    assert_abs_diff_eq!(ip.re, -18.0, epsilon = 1e-10);
+    // <v1,v2> = (1-2i)*(5+6i) + (3-4i)*(7+8i) = (17-4i) + (53-4i) = 70-8i
+    assert_abs_diff_eq!(ip.re, 70.0, epsilon = 1e-10);
     assert_abs_diff_eq!(ip.im, -8.0, epsilon = 1e-10);
 
     // Test Hermitian checks

@@ -6,6 +6,7 @@ use std::fmt::Debug;
 
 mod coordinates;
 mod geometric;
+pub(crate) mod interpolator;
 mod optimized;
 mod specialized_transforms;
 mod spline;
@@ -40,11 +41,11 @@ pub enum InterpolationOrder {
 pub enum BoundaryMode {
     /// Fill with constant value
     Constant,
-    /// Reflect across boundary
+    /// Reflect across the outer edge of the boundary element: `d c b a | a b c d | d c b a`
     Reflect,
-    /// Mirror across boundary
+    /// Mirror at the center of the boundary element: `d c b | a b c d | c b a`
     Mirror,
-    /// Wrap around to opposite edge
+    /// Wrap around to opposite edge: `a b c d | a b c d | a b c d` (SciPy's `grid-wrap`)
     Wrap,
     /// Use nearest edge value
     Nearest,

@@ -547,22 +547,8 @@ pub mod resampling {
         }
     }
 
-    /// Modified Bessel function of the first kind, order 0
     fn bessel_i0(x: f64) -> f64 {
-        let mut sum = 1.0;
-        let mut term = 1.0;
-        let x_half_squared = (x / 2.0).powi(2);
-
-        for k in 1..=50 {
-            term *= x_half_squared / (k as f64).powi(2);
-            sum += term;
-
-            if term < 1e-12 * sum {
-                break;
-            }
-        }
-
-        sum
+        crate::window::families::exponential::modified_bessel_i0(x)
     }
 
     // Additional resampling utilities would be included here

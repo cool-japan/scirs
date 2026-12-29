@@ -436,14 +436,14 @@ fn analyze_poles_zeros(
 ) -> SignalResult<PoleZeroAnalysis> {
     // Find poles from AR coefficients (roots of AR polynomial)
     let poles = if ar_coeffs.len() > 1 {
-        find_polynomial_roots(&ar_coeffs.slice(s![1..]).to_owned())?
+        crate::poly::roots(&ar_coeffs.to_vec())?
     } else {
         Vec::new()
     };
 
     // Find zeros from MA coefficients (roots of MA polynomial)
     let zeros = if ma_coeffs.len() > 1 {
-        find_polynomial_roots(&ma_coeffs.slice(s![1..]).to_owned())?
+        crate::poly::roots(&ma_coeffs.to_vec())?
     } else {
         Vec::new()
     };
@@ -482,118 +482,6 @@ fn analyze_poles_zeros(
         stability_margin,
         frequency_peaks,
     })
-}
-
-/// Find roots of a polynomial using companion matrix eigenvalues
-fn find_polynomial_roots(coeffs: &Array1<f64>) -> SignalResult<Vec<Complex64>> {
-    let n = coeffs.len();
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-
-    if n == 1 {
-        // Linear case: ax + b = 0 => x = -b/a
-        if coeffs[0].abs() > 1e-15 {
-            return Ok(vec![Complex64::new(-coeffs[0], 0.0)]);
-        } else {
-            return Ok(Vec::new());
-        }
-    }
-
-    // Create companion matrix
-    let mut companion = Array2::zeros((n, n));
-
-    // Fill the companion matrix
-    // Last row contains negative coefficients divided by leading coefficient
-    let leading_coeff = coeffs[n - 1];
-    if leading_coeff.abs() < 1e-15 {
-        return Err(SignalError::ComputationError(
-            "Leading coefficient is zero in polynomial".to_string(),
-        ));
-    }
-
-    for i in 0..n {
-        companion[[n - 1, i]] = -coeffs[i] / leading_coeff;
-    }
-
-    // Fill the upper subdiagonal with ones
-    for i in 0..n - 1 {
-        companion[[i, i + 1]] = 1.0;
-    }
-
-    // Find eigenvalues using QR algorithm (simplified implementation)
-    eigenvalues_qr(&companion)
-}
-
-/// Simplified QR algorithm for eigenvalue computation
-fn eigenvalues_qr(matrix: &Array2<f64>) -> SignalResult<Vec<Complex64>> {
-    let n = matrix.nrows();
-    let mut a = matrix.to_owned();
-    let max_iter = 100;
-    let tolerance = 1e-10;
-
-    for _ in 0..max_iter {
-        // QR decomposition (simplified Givens rotations)
-        let (q, r) = qr_decomposition(&a)?;
-
-        // Update A = RQ
-        a = r.dot(&q);
-
-        // Check for convergence (off-diagonal elements should be small)
-        let mut converged = true;
-        for i in 0..n {
-            for j in 0..n {
-                if i != j && a[[i, j]].abs() > tolerance {
-                    converged = false;
-                    break;
-                }
-            }
-            if !converged {
-                break;
-            }
-        }
-
-        if converged {
-            break;
-        }
-    }
-
-    // Extract eigenvalues from diagonal (assuming convergence to quasi-triangular form)
-    let mut eigenvals = Vec::new();
-    let mut i = 0;
-    while i < n {
-        if i == n - 1 || a[[i + 1, i]].abs() < tolerance {
-            // Real eigenvalue
-            eigenvals.push(Complex64::new(a[[i, i]], 0.0));
-            i += 1;
-        } else {
-            // Complex conjugate pair (2x2 block)
-            let a11 = a[[i, i]];
-            let a12 = a[[i, i + 1]];
-            let a21 = a[[i + 1, i]];
-            let a22 = a[[i + 1, i + 1]];
-
-            let trace = a11 + a22;
-            let det = a11 * a22 - a12 * a21;
-            let discriminant = trace * trace - 4.0 * det;
-
-            if discriminant >= 0.0 {
-                // Two real eigenvalues
-                let sqrt_disc = discriminant.sqrt();
-                eigenvals.push(Complex64::new((trace + sqrt_disc) / 2.0, 0.0));
-                eigenvals.push(Complex64::new((trace - sqrt_disc) / 2.0, 0.0));
-            } else {
-                // Complex conjugate pair
-                let real_part = trace / 2.0;
-                let imag_part = (-discriminant).sqrt() / 2.0;
-                eigenvals.push(Complex64::new(real_part, imag_part));
-                eigenvals.push(Complex64::new(real_part, -imag_part));
-            }
-            i += 2;
-        }
-    }
-
-    Ok(eigenvals)
 }
 
 /// Simplified QR decomposition using Givens rotations
@@ -1274,17 +1162,7 @@ fn analyze_model_stability(result: &EnhancedARMAResult) -> SignalResult<Stabilit
     // `ma_coeffs` representation (`estimate_arma_enhanced` never returns a
     // model that fails it), so this is a genuine re-derivation rather than
     // an independent guess at a possibly-mismatched coefficient convention.
-    //
-    // NOTE: this deliberately does not attempt to report `critical_frequencies`
-    // via this file's `find_polynomial_roots`/companion-matrix root finder:
-    // that helper's companion matrix is sized for an (n-1)-degree polynomial
-    // from n coefficients but actually solves a degree-n one (its highest
-    // coefficient always normalizes to exactly 1), so its roots do not
-    // correspond to a well-defined polynomial in general. That is a
-    // separate, pre-existing issue in `find_polynomial_roots` itself
-    // (unrelated to the fabricated constants this function replaces) and is
-    // out of scope here; leaving `critical_frequencies` empty is an honest
-    // "not computed" rather than silently propagating that bug.
+    // `critical_frequencies` is not computed and stays empty.
     let is_stable =
         check_ar_stability(&result.ar_coeffs) && check_ma_invertibility(&result.ma_coeffs);
 

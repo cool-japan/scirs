@@ -57,7 +57,7 @@ pub type ProgressCallback = Box<dyn Fn(u64, u64) + Send + Sync>;
 /// # TLS crypto provider
 ///
 /// When built with the `download` feature, [`ExternalClient::new`] / [`ExternalClient::with_config`]
-/// construct a [`reqwest::Client`] eagerly, which builds its rustls `ClientConfig` inside
+/// construct a `reqwest::Client` eagerly, which builds its rustls `ClientConfig` inside
 /// `.build()` even for a client that never issues an HTTPS request. Since the workspace's
 /// `reqwest` dependency uses `rustls-no-provider` (no aws-lc-rs/ring bundled -- see the
 /// "PURE RUST BLOCKER (reqwest)" note in the workspace root `Cargo.toml`), this crate installs

@@ -4,9 +4,10 @@ use crate::tensor_ops::matrix_calculus;
 use crate::Float;
 use scirs2_core::ndarray::{s, Array1, Array2, Ix2};
 use scirs2_core::numeric::FromPrimitive;
+use scirs2_core::random::{Distribution, StandardNormal};
 
 // Type aliases to reduce complexity
-type SVDResult<F> = Result<(Array2<F>, Array1<F>, Array2<F>), OpError>;
+pub(crate) type SVDResult<F> = Result<(Array2<F>, Array1<F>, Array2<F>), OpError>;
 #[allow(dead_code)]
 type QRResult<F> = Result<(Array2<F>, Array2<F>), OpError>;
 type QRPivotResult<F> = Result<(Array2<F>, Array2<F>, Array1<F>), OpError>;
@@ -125,11 +126,11 @@ impl<F: Float + scirs2_core::ndarray::ScalarOperand + FromPrimitive> Op<F> for J
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        // This node carries three outputs but a graph node exposes only its first, so it
-        // is never the tensor a user differentiates: `svd_jacobi()` builds one
-        // `SVDJacobiExtractOp` per factor and those carry the VJP.  Returning `None`
-        // (rather than a fabricated zero or a pass-through) keeps that honest.
-        ctx.append_input_grad(0, None);
+        crate::tensor_ops::matrix_calculus::append_unsupported_grad(
+            ctx,
+            "svd_jacobi: the gradient is not implemented for the operation with several results"
+                .into(),
+        );
     }
 }
 
@@ -229,7 +230,10 @@ impl<F: Float + scirs2_core::ndarray::ScalarOperand + FromPrimitive> Op<F> for R
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        ctx.append_input_grad(0, None);
+        crate::tensor_ops::matrix_calculus::append_unsupported_grad(
+            ctx,
+            "randomized_svd: the gradient is not implemented for the operation with several results".into(),
+        );
     }
 }
 
@@ -402,8 +406,10 @@ impl<F: Float + scirs2_core::ndarray::ScalarOperand + FromPrimitive> Op<F> for G
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        ctx.append_input_grad(0, None);
-        ctx.append_input_grad(1, None);
+        crate::tensor_ops::matrix_calculus::append_unsupported_grad(
+            ctx,
+            "generalized_eigen: the gradient is not implemented for the operation with several results".into(),
+        );
     }
 }
 
@@ -497,7 +503,11 @@ impl<F: Float + scirs2_core::ndarray::ScalarOperand> Op<F> for QRPivotOp {
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        ctx.append_input_grad(0, None);
+        crate::tensor_ops::matrix_calculus::append_unsupported_grad(
+            ctx,
+            "qr_pivot: the gradient is not implemented for the operation with several results"
+                .into(),
+        );
     }
 }
 
@@ -516,20 +526,33 @@ impl<F: Float + scirs2_core::ndarray::ScalarOperand> Op<F> for QRPivotOp {
 /// Givens rotations to columns of A to annihilate A[:,i]·A[:,j].  Accumulates
 /// V.  After convergence σ_i = ‖A[:,i]‖ and U[:,i] = A[:,i]/σ_i.
 #[allow(dead_code)]
-pub(crate) fn compute_svd_jacobi<F: Float + scirs2_core::ndarray::ScalarOperand + FromPrimitive>(
+pub(crate) fn compute_svd_jacobi<F: Float>(
     matrix: &scirs2_core::ndarray::ArrayView2<F>,
     full_matrices: bool,
 ) -> SVDResult<F> {
     let (m, n) = (matrix.shape()[0], matrix.shape()[1]);
     let k = m.min(n);
 
-    // Work on A (m×n copy) and accumulate V (n×n)
-    let mut a = matrix.to_owned();
+    // Work on A (m×n copy) and accumulate V (n×n). With the largest element one, the bounds
+    // below hold for a matrix in any unit.
+    let largest = matrix.iter().fold(F::zero(), |m, x| m.max(x.abs()));
+    if !largest.is_finite() || matrix.iter().any(|x| !x.is_finite()) {
+        return Err(OpError::Other(
+            "SVD: the matrix has elements that are not finite".into(),
+        ));
+    }
+    let unit = if largest > F::zero() {
+        largest
+    } else {
+        F::one()
+    };
+    let mut a = matrix.mapv(|x| x / unit);
     // If m > n, we only need the first n columns; keep all m rows.
     let mut v = Array2::<F>::eye(n);
 
-    let max_sweeps = 30;
-    let tol = F::epsilon() * F::from_f64(10.0).unwrap_or_else(|| F::from(10.0).unwrap_or(F::one()));
+    let max_sweeps = 60;
+    let mut finished = false;
+    let tol = F::epsilon() * F::from(10.0).unwrap_or(F::one());
 
     // One-sided Jacobi: sweep over all column pairs
     'outer: for _sweep in 0..max_sweeps {
@@ -542,8 +565,10 @@ pub(crate) fn compute_svd_jacobi<F: Float + scirs2_core::ndarray::ScalarOperand 
                 let aij = col_dot_f(&a.view(), i, j, m);
                 let ajj = col_dot_f(&a.view(), j, j, m);
 
-                // Off-diagonal mass; skip if already small
-                if aij.abs() <= tol * (aii * ajj).sqrt() {
+                // Off-diagonal mass; skip if already small, also if it is nothing but the
+                // rounding errors of the longer column
+                if aij.abs() <= tol * (aii * ajj).sqrt() || aij.abs() <= F::epsilon() * aii.max(ajj)
+                {
                     continue;
                 }
 
@@ -581,8 +606,14 @@ pub(crate) fn compute_svd_jacobi<F: Float + scirs2_core::ndarray::ScalarOperand 
         }
 
         if converged {
+            finished = true;
             break 'outer;
         }
+    }
+    if !finished {
+        return Err(OpError::Other(format!(
+            "SVD: no convergence in {max_sweeps} sweeps"
+        )));
     }
 
     // Extract singular values as column norms for ALL n columns, then sort.
@@ -601,67 +632,32 @@ pub(crate) fn compute_svd_jacobi<F: Float + scirs2_core::ndarray::ScalarOperand 
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // Take top k indices
-    let indices: Vec<usize> = all_indices.into_iter().take(k).collect();
-
-    // Build U from the selected k columns
-    let mut u_mat = Array2::<F>::zeros((m, k));
-    for (new_i, &old_i) in indices.iter().enumerate() {
-        let sigma_val = all_sigma[old_i];
-        if sigma_val > F::epsilon() {
-            for row in 0..m {
-                u_mat[[row, new_i]] = a[[row, old_i]] / sigma_val;
-            }
-        } else if new_i < m {
-            // Zero singular value: leave as zero (the gram-schmidt complement will fix full U)
+    // The columns of U are the first k normalised columns. Those without a singular value, and the
+    // additional ones of a full U, are completed to an orthonormal set.
+    let rank = all_indices
+        .iter()
+        .take(k)
+        .take_while(|&&i| all_sigma[i] > F::epsilon())
+        .count();
+    let columns = if full_matrices || rank < k { m } else { k };
+    let mut u_sorted = Array2::<F>::zeros((m, columns));
+    for (new_i, &old_i) in all_indices.iter().take(rank).enumerate() {
+        for row in 0..m {
+            u_sorted[[row, new_i]] = a[[row, old_i]] / all_sigma[old_i];
         }
     }
-
-    let sigma_sorted = Array1::from_iter(indices.iter().map(|&idx| all_sigma[idx]));
-
-    // u_mat is already built in sorted order; just wrap it appropriately
-    let mut u_sorted = if full_matrices {
-        // Pad to m×m with identity basis for extra columns
-        let mut uf = Array2::<F>::zeros((m, m));
-        for new_i in 0..k {
-            for row in 0..m {
-                uf[[row, new_i]] = u_mat[[row, new_i]];
-            }
-        }
-        // Fill remaining with standard basis (Gram-Schmidt will fix orthogonality)
-        for new_i in k..m {
-            if new_i < m {
-                uf[[new_i, new_i]] = F::one();
-            }
-        }
-        uf
-    } else {
-        u_mat
-    };
-
-    // Ensure U columns are orthonormal (Gram-Schmidt polish for full case)
-    if full_matrices && m > k {
-        gram_schmidt_complement(&mut u_sorted, k, m);
+    if columns > rank {
+        gram_schmidt_complement(&mut u_sorted, rank, m);
+    }
+    if !full_matrices {
+        u_sorted = u_sorted.slice_move(scirs2_core::ndarray::s![.., ..k]);
     }
 
-    // Reorder V columns, then transpose to get V^T
-    let vt_sorted = if full_matrices {
-        let mut vt = Array2::<F>::zeros((n, n));
-        for (new_i, &old_i) in indices.iter().enumerate() {
-            for col in 0..n {
-                vt[[new_i, col]] = v[[col, old_i]];
-            }
-        }
-        vt
-    } else {
-        let mut vt = Array2::<F>::zeros((k, n));
-        for (new_i, &old_i) in indices.iter().enumerate() {
-            for col in 0..n {
-                vt[[new_i, col]] = v[[col, old_i]];
-            }
-        }
-        vt
-    };
+    let sigma_sorted = Array1::from_iter(all_indices.iter().take(k).map(|&i| all_sigma[i] * unit));
+
+    // Reorder V columns, then transpose to get V^T; a full one has all of them
+    let rows = if full_matrices { n } else { k };
+    let vt_sorted = Array2::from_shape_fn((rows, n), |(i, j)| v[[j, all_indices[i]]]);
 
     Ok((u_sorted, sigma_sorted, vt_sorted))
 }
@@ -678,7 +674,7 @@ fn col_dot_f<F: Float>(a: &scirs2_core::ndarray::ArrayView2<F>, i: usize, j: usi
 
 /// Extend the first `k` orthonormal columns of `u` (m×m) to a full orthonormal
 /// basis using Gram-Schmidt for columns k..m.
-fn gram_schmidt_complement<F: Float>(u: &mut Array2<F>, k: usize, m: usize) {
+pub(crate) fn gram_schmidt_complement<F: Float>(u: &mut Array2<F>, k: usize, m: usize) {
     // Generate candidate vectors; for each try basis vectors e_0, e_1, …
     let mut filled = k;
     let mut candidate = 0usize;
@@ -722,16 +718,11 @@ fn compute_randomized_svd<F: Float + scirs2_core::ndarray::ScalarOperand + FromP
     let l = (rank + oversampling).min(n.min(m));
 
     // Generate random Gaussian matrix
-    let mut omega = Array2::<F>::zeros((n, l));
-    for i in 0..n {
-        for j in 0..l {
-            // Simple pseudo-random number (not cryptographically secure)
-            let val = F::from((i * l + j) % 7).expect("Operation failed")
-                / F::from(7.0).expect("Failed to convert constant to float")
-                - F::from(0.5).expect("Failed to convert constant to float");
-            omega[[i, j]] = val;
-        }
-    }
+    let mut rng = scirs2_core::random::seeded_rng(42);
+    let omega = Array2::from_shape_fn((n, l), |_| {
+        let value: f64 = StandardNormal.sample(&mut rng);
+        F::from(value).unwrap_or_else(F::zero)
+    });
 
     // Power iteration for better approximation
     let mut q = matrix.dot(&omega);
@@ -1091,109 +1082,6 @@ fn compute_matrix_inverse<F: Float>(
     }
 
     Ok(inv)
-}
-
-#[allow(dead_code)]
-fn compute_eigen_iterative<F: Float + scirs2_core::ndarray::ScalarOperand + FromPrimitive>(
-    matrix: &scirs2_core::ndarray::ArrayView2<F>,
-) -> Result<(Array1<F>, Array2<F>), OpError> {
-    let n = matrix.shape()[0];
-    let max_iter = 100;
-    let tol = F::epsilon() * F::from(10.0).expect("Failed to convert constant to float");
-
-    // QR algorithm with shifts
-    let mut a = matrix.to_owned();
-    let mut q_total = Array2::<F>::eye(n);
-
-    for _ in 0..max_iter {
-        // Wilkinson shift
-        let a_nn = a[[n - 1, n - 1]];
-        let a_nm1 = if n > 1 { a[[n - 2, n - 1]] } else { F::zero() };
-        let a_nm1nm1 = if n > 1 { a[[n - 2, n - 2]] } else { F::zero() };
-
-        let delta = (a_nm1nm1 - a_nn) / F::from(2.0).expect("Failed to convert constant to float");
-        let sign = if delta >= F::zero() {
-            F::one()
-        } else {
-            -F::one()
-        };
-        let mu =
-            a_nn - sign * a_nm1 * a_nm1 / (delta.abs() + (delta * delta + a_nm1 * a_nm1).sqrt());
-
-        // Shifted QR step
-        for i in 0..n {
-            a[[i, i]] -= mu;
-        }
-
-        // QR decomposition
-        let (q, r) = compute_qr_simple(&a.view())?;
-        a = r.dot(&q);
-
-        for i in 0..n {
-            a[[i, i]] += mu;
-        }
-
-        q_total = q_total.dot(&q);
-
-        // Check convergence
-        let mut converged = true;
-        for i in 0..n - 1 {
-            if a[[i + 1, i]].abs() > tol {
-                converged = false;
-                break;
-            }
-        }
-
-        if converged {
-            break;
-        }
-    }
-
-    // Extract eigenvalues
-    let mut eigenvalues = Array1::<F>::zeros(n);
-    for i in 0..n {
-        eigenvalues[i] = a[[i, i]];
-    }
-
-    Ok((eigenvalues, q_total))
-}
-
-#[allow(dead_code)]
-fn compute_qr_simple<F: Float + scirs2_core::ndarray::ScalarOperand>(
-    matrix: &scirs2_core::ndarray::ArrayView2<F>,
-) -> Result<(Array2<F>, Array2<F>), OpError> {
-    let (m, n) = (matrix.shape()[0], matrix.shape()[1]);
-    let k = m.min(n);
-
-    let mut q = Array2::<F>::eye(m);
-    let mut r = matrix.to_owned();
-
-    for j in 0..k {
-        let col = r.slice(s![j.., j]).to_owned();
-        let (v, beta) = householder_vector(&col.view())?;
-
-        if beta.abs() > F::epsilon() {
-            // Apply to R
-            for col_idx in j..n {
-                let col = r.slice(s![j.., col_idx]).to_owned();
-                let dot_product = v.dot(&col);
-                for row_idx in 0..(m - j) {
-                    r[[j + row_idx, col_idx]] -= beta * dot_product * v[row_idx];
-                }
-            }
-
-            // Apply to Q
-            for row_idx in 0..m {
-                let row = q.slice(s![row_idx, j..]).to_owned();
-                let dot_product = row.dot(&v);
-                for col_idx in 0..(m - j) {
-                    q[[row_idx, j + col_idx]] -= beta * dot_product * v[col_idx];
-                }
-            }
-        }
-    }
-
-    Ok((q, r))
 }
 
 // Public API functions

@@ -797,12 +797,14 @@ fn solve_small_linear_system(a: &Array2<f64>, b: &Array1<f64>) -> PDEResult<Arra
 
         2 => {
             // 2x2 system using Cramer's rule
-            let det = a[[0, 0]] * a[[1, 1]] - a[[0, 1]] * a[[1, 0]];
-            if det.abs() < 1e-14 {
+            let Some(det) = scirs2_core::numeric::small_matrix::det2([
+                [a[[0, 0]], a[[0, 1]]],
+                [a[[1, 0]], a[[1, 1]]],
+            ]) else {
                 return Err(PDEError::ComputationError(
                     "Singular 2x2 matrix".to_string(),
                 ));
-            }
+            };
 
             let x0 = (b[0] * a[[1, 1]] - b[1] * a[[0, 1]]) / det;
             let x1 = (a[[0, 0]] * b[1] - a[[1, 0]] * b[0]) / det;

@@ -52,17 +52,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Use zoom FFT to focus on 20-30 Hz range
     let m = 64; // Number of output points
-    let f0 = 20.0 / 100.0; // Normalized start frequency (20 Hz / Nyquist)
-    let f1 = 30.0 / 100.0; // Normalized end frequency (30 Hz / Nyquist)
+    let rate = (n - 1) as f64; // n samples from 0 to 1 second, both ends included
+    let f0 = 20.0 / rate; // Start frequency, 20 Hz, in units of the sampling rate
+    let f1 = 30.0 / rate; // End frequency, 30 Hz
 
     let zoom_result = zoom_fft(&signal, m, f0, f1, Some(4.0))?;
     let zoom_mag: Array1<f64> = zoom_result
         .view()
-        .into_shape_with_order(32)?
+        .into_shape_with_order(m)?
         .mapv(|c| c.norm());
 
     // Create frequency axis for zoom FFT
     let zoom_freqs: Array1<f64> = Array1::linspace(20.0, 30.0, m);
+    let peak = (0..m).fold(0, |k, i| if zoom_mag[i] > zoom_mag[k] { i } else { k });
+    println!(
+        "Highest value at {:.2} Hz (the signal has 25 Hz)",
+        zoom_freqs[peak]
+    );
 
     // Plot zoom FFT results
     let trace = Scatter::new(zoom_freqs.to_vec(), zoom_mag.to_vec()).name("Zoom FFT (20-30 Hz)");
@@ -82,7 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let czt_spiral = czt(&signal, Some(128), Some(w), Some(a), None)?;
     let spiral_mag: Array1<f64> = czt_spiral
         .view()
-        .into_shape_with_order(m)?
+        .into_shape_with_order(128)?
         .mapv(|c| c.norm());
 
     // Get the actual points on the spiral

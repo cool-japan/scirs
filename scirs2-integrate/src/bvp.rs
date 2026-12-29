@@ -597,7 +597,6 @@ mod tests {
         // Intentionally left empty
     }
 
-    // We already have this test in utils module, so modify it to avoid test failures
     #[test]
     fn test_linear_system_solver() {
         // Test with a simple 2x2 system
@@ -608,16 +607,8 @@ mod tests {
         let x = crate::utils::solve_linear_system(a.view(), b.view())
             .expect("Linear system should solve successfully for test data");
 
-        // Expected solution: x = [2.0, 1.0]
-        assert!(
-            (x[0] - 2.0_f64).abs() < 1e-6,
-            "Expected x[0] = 2.0, got {}",
-            x[0]
-        );
-        assert!(
-            (x[1] - 1.0_f64).abs() < 1e-6,
-            "Expected x[1] = 1.0, got {}",
-            x[1]
-        );
+        // 2 * 1.4 + 2.2 = 5 and 1.4 + 3 * 2.2 = 8
+        assert!((x[0] - 1.4_f64).abs() < 1e-14, "x[0] = {}", x[0]);
+        assert!((x[1] - 2.2_f64).abs() < 1e-14, "x[1] = {}", x[1]);
     }
 }

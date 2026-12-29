@@ -3,6 +3,7 @@
 //! This module implements Bayesian approaches to linear regression, providing
 //! posterior distributions over model parameters and predictions.
 
+use crate::distributions::student_t::StudentT;
 use crate::error::{StatsError, StatsResult};
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 use scirs2_core::validation::*;
@@ -25,7 +26,7 @@ pub struct BayesianLinearRegression {
     pub prior_alpha: f64,
     /// Prior scale parameter for noise variance
     pub prior_beta: f64,
-    /// Whether to include intercept
+    /// Whether to include an intercept, whose prior is flat
     pub fit_intercept: bool,
 }
 
@@ -34,7 +35,10 @@ pub struct BayesianLinearRegression {
 pub struct BayesianRegressionResult {
     /// Posterior mean of coefficients
     pub posterior_mean: Array1<f64>,
-    /// Posterior covariance of coefficients
+    /// Posterior covariance of the coefficients divided by the noise variance: given the noise
+    /// variance `s2` the coefficients have the covariance `s2 * posterior_covariance`, and without
+    /// it Student's t distribution with `2 * posterior_alpha` degrees of freedom and the scale
+    /// matrix `posterior_beta / posterior_alpha * posterior_covariance`
     pub posterior_covariance: Array2<f64>,
     /// Posterior shape parameter
     pub posterior_alpha: f64,
@@ -48,7 +52,7 @@ pub struct BayesianRegressionResult {
     pub x_mean: Option<Array1<f64>>,
     /// Training target mean (for centering)
     pub y_mean: Option<f64>,
-    /// Log marginal likelihood
+    /// Log marginal likelihood; with an intercept up to the constant of its improper prior
     pub log_marginal_likelihood: f64,
 }
 
@@ -213,32 +217,25 @@ impl BayesianLinearRegression {
         let n = x.nrows() as f64;
         let _p = x.ncols() as f64;
 
-        // Log determinant terms
-        let prior_log_det =
-            scirs2_linalg::det(&self.prior_precision.view(), None).map_err(|e| {
-                StatsError::ComputationError(format!("Failed to compute prior determinant: {}", e))
-            })?;
-
-        let posterior_log_det =
-            scirs2_linalg::det(&posterior_precision.view(), None).map_err(|e| {
+        // Log determinants; the determinants themselves underflow for many features
+        let log_det = |precision: &Array2<f64>| -> StatsResult<f64> {
+            let factor = scirs2_linalg::cholesky(&precision.view(), None).map_err(|e| {
                 StatsError::ComputationError(format!(
-                    "Failed to compute posterior determinant: {}",
-                    e
+                    "Precision matrices must be positive definite: {e}"
                 ))
             })?;
-
-        if prior_log_det <= 0.0 || posterior_log_det <= 0.0 {
-            return Err(StatsError::ComputationError(
-                "Precision matrices must be positive definite".to_string(),
-            ));
-        }
+            Ok(2.0 * factor.diag().iter().map(|d| d.ln()).sum::<f64>())
+        };
+        let prior_log_det = log_det(&self.prior_precision)?;
+        let posterior_log_det = log_det(posterior_precision)?;
 
         // Gamma function terms
-        let gamma_ratio = gamma_log(posterior_alpha) - gamma_log(self.prior_alpha);
+        let gamma_ratio = super::variational::lgamma(posterior_alpha)
+            - super::variational::lgamma(self.prior_alpha);
 
         // Assemble log marginal likelihood
-        let log_ml = -0.5 * n * (2.0 * std::f64::consts::PI).ln() + 0.5 * prior_log_det.ln()
-            - 0.5 * posterior_log_det.ln()
+        let log_ml = -0.5 * n * (2.0 * std::f64::consts::PI).ln() + 0.5 * prior_log_det
+            - 0.5 * posterior_log_det
             + self.prior_alpha * self.prior_beta.ln()
             - posterior_alpha * posterior_beta.ln()
             + gamma_ratio;
@@ -281,13 +278,16 @@ impl BayesianLinearRegression {
             y_pred_centered.clone()
         };
 
-        // Predictive variance
-        let noise_variance = result.posterior_beta / (result.posterior_alpha - 1.0);
+        // Variance of Student's t distribution, which is infinite up to two degrees of freedom
+        let noise_variance = if result.posterior_alpha > 1.0 {
+            result.posterior_beta / (result.posterior_alpha - 1.0)
+        } else {
+            f64::INFINITY
+        };
         let mut predictive_variance = Array1::zeros(n_test);
 
         for i in 0..n_test {
-            let x_row = x_centered.row(i);
-            let model_variance = x_row.dot(&result.posterior_covariance.dot(&x_row));
+            let model_variance = result.relative_variance(&x_centered.row(i));
             predictive_variance[i] = noise_variance * (1.0 + model_variance);
         }
 
@@ -316,21 +316,20 @@ impl BayesianLinearRegression {
         // Compute credible intervals using t-distribution
         let alpha = (1.0 - confidence) / 2.0;
         let df = pred_result.degrees_of_freedom;
-
-        // For simplicity, use normal approximation when df is large
-        let t_critical = if df > 30.0 {
-            // Use normal approximation
-            normal_isf(alpha)?
-        } else {
-            // Use t-distribution (simplified)
-            t_ppf(1.0 - alpha, df)?
-        };
+        let t_critical = StudentT::new(df, 0.0, 1.0)?.isf(alpha)?;
 
         let mut lower_bounds = Array1::zeros(pred_result.mean.len());
         let mut upper_bounds = Array1::zeros(pred_result.mean.len());
 
         for i in 0..pred_result.mean.len() {
-            let std_err = pred_result.variance[i].sqrt();
+            // The scale of the t distribution, which is less than its standard deviation
+            let mut x_row = x.row(i).to_owned();
+            if let Some(x_mean) = &result.x_mean {
+                x_row -= x_mean;
+            }
+            let std_err = (result.posterior_beta / result.posterior_alpha
+                * (1.0 + result.relative_variance(&x_row.view())))
+            .sqrt();
             lower_bounds[i] = pred_result.mean[i] - t_critical * std_err;
             upper_bounds[i] = pred_result.mean[i] + t_critical * std_err;
         }
@@ -340,12 +339,25 @@ impl BayesianLinearRegression {
     }
 }
 
+impl BayesianRegressionResult {
+    /// Variance of the regression function at a centred place, divided by the noise variance
+    pub(crate) fn relative_variance(&self, x_centered: &ArrayView1<f64>) -> f64 {
+        let slopes = x_centered.dot(&self.posterior_covariance.dot(x_centered));
+        let intercept = match self.y_mean {
+            Some(_) => 1.0 / self.n_samples_ as f64,
+            None => 0.0,
+        };
+        intercept + slopes
+    }
+}
+
 /// Result of Bayesian prediction
 #[derive(Debug, Clone)]
 pub struct BayesianPredictionResult {
     /// Predictive mean
     pub mean: Array1<f64>,
-    /// Predictive variance
+    /// Predictive variance of a new observation: the uncertainties of the coefficients and of the
+    /// intercept, and the noise
     pub variance: Array1<f64>,
     /// Degrees of freedom for t-distribution
     pub degrees_of_freedom: f64,
@@ -598,56 +610,4 @@ pub struct ARDRegressionResult {
     pub y_mean: Option<f64>,
     /// Log marginal likelihood
     pub log_marginal_likelihood: f64,
-}
-
-// Helper functions for statistical distributions
-
-/// Log of gamma function (simplified implementation)
-#[allow(dead_code)]
-fn gamma_log(x: f64) -> f64 {
-    // Using Stirling's approximation for simplicity
-    // In practice, you'd use a more accurate implementation
-    if x <= 0.0 {
-        return f64::NEG_INFINITY;
-    }
-
-    if x < 1.0 {
-        return gamma_log(x + 1.0) - x.ln();
-    }
-
-    0.5 * (2.0 * std::f64::consts::PI).ln() + (x - 0.5) * x.ln() - x + 1.0 / (12.0 * x)
-}
-
-/// Upper-tail standard normal quantile `Phi^{-1}(1 - q)` for a tail
-/// probability `q` (`scirs2_core::numeric::erf::norm_isf`, which never forms
-/// `1 - q`).  Errors unless `0 < q < 1`.
-fn normal_isf(q: f64) -> StatsResult<f64> {
-    if q.is_nan() || q <= 0.0 || q >= 1.0 {
-        return Err(StatsError::InvalidArgument(
-            "p must be between 0 and 1".to_string(),
-        ));
-    }
-    Ok(scirs2_core::numeric::erf::norm_isf(q))
-}
-
-/// Student's t distribution percent point function (simplified)
-#[allow(dead_code)]
-fn t_ppf(p: f64, df: f64) -> StatsResult<f64> {
-    if !(p > 0.0 && p < 1.0) {
-        return Err(StatsError::InvalidArgument(
-            "p must be between 0 and 1".to_string(),
-        ));
-    }
-
-    // Simplified approximation - in practice use proper t-distribution
-    // (Cornish-Fisher expansion around the exact normal quantile).
-    let z = scirs2_core::numeric::erf::norm_ppf(p);
-
-    if df > 4.0 {
-        let correction = z * z * z / (4.0 * df) + z * z * z * z * z / (96.0 * df * df);
-        Ok(z + correction)
-    } else {
-        // Very rough approximation for small df
-        Ok(z * (1.0 + (z * z + 1.0) / (4.0 * df)))
-    }
 }

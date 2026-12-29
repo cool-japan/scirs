@@ -10,6 +10,7 @@
 // - More robust confidence interval computation
 // - Better parameter validation and edge case handling
 
+use super::adaptive::{adaptive_average, to_density, variance};
 use super::windows::dpss;
 use crate::error::{SignalError, SignalResult};
 use crate::simd_advanced::{simd_apply_window, SimdConfig};
@@ -294,11 +295,7 @@ where
     }
 
     // Combine spectra using adaptive or standard weighting
-    let (frequencies, psd) = if config.adaptive {
-        combine_spectra_adaptive(&spectra, &eigenvalues, config.fs, nfft, config.onesided)?
-    } else {
-        combine_spectra_standard(&spectra, &eigenvalues, config.fs, nfft, config.onesided)?
-    };
+    let (frequencies, psd) = combine_spectra(&spectra, &eigenvalues, &x_f64, nfft, config);
 
     // Final validation of PSD results
     for (i, &val) in psd.iter().enumerate() {
@@ -313,7 +310,7 @@ where
     // Compute confidence intervals if requested
     let confidence_intervals = if let Some(confidence_level) = config.confidence {
         Some(compute_confidence_intervals(
-            &spectra,
+            &psd,
             &eigenvalues,
             confidence_level,
         )?)
@@ -809,391 +806,54 @@ fn compute_validated_power_spectrum(spectrum: &[Complex64]) -> SignalResult<Vec<
     Ok(power_spectrum)
 }
 
-/// Combine spectra using standard eigenvalue weighting
-#[allow(dead_code)]
-fn combine_spectra_standard(
+/// The frequencies and the power per frequency from the eigenspectra (one per row), with Thomson's
+/// adaptive weights or with those of the concentrations.
+fn combine_spectra(
     spectra: &Array2<f64>,
     eigenvalues: &Array1<f64>,
-    fs: f64,
+    signal: &[f64],
     nfft: usize,
-    onesided: bool,
-) -> SignalResult<(Vec<f64>, Vec<f64>)> {
-    let k = spectra.nrows();
-
-    // Create frequency array
-    let frequencies = if onesided {
-        let n_freqs = nfft / 2 + 1;
-        (0..n_freqs).map(|i| i as f64 * fs / nfft as f64).collect()
-    } else {
-        (0..nfft)
-            .map(|i| {
-                if i <= nfft / 2 {
-                    i as f64 * fs / nfft as f64
-                } else {
-                    (i as f64 - nfft as f64) * fs / nfft as f64
-                }
-            })
-            .collect()
-    };
-
-    // Combine spectra with eigenvalue weights
-    let n_freqs = if onesided { nfft / 2 + 1 } else { nfft };
-    let mut psd = vec![0.0; n_freqs];
-
-    let weight_sum: f64 = eigenvalues.sum();
-    let scaling = if onesided {
-        2.0 / (fs * weight_sum)
-    } else {
-        1.0 / (fs * weight_sum)
-    };
-
-    for j in 0..n_freqs {
-        let mut weighted_sum = 0.0;
-        for i in 0..k {
-            weighted_sum += eigenvalues[i] * spectra[[i, j]];
-        }
-        psd[j] = weighted_sum * scaling;
-    }
-
-    Ok((frequencies, psd))
-}
-
-/// Combine spectra using Thomson's adaptive weighting method with enhanced robustness
-///
-/// This refined implementation includes:
-/// - Improved convergence detection with multiple criteria
-/// - Enhanced numerical stability for extreme values
-/// - Adaptive regularization based on signal characteristics
-/// - Better memory management for large frequency grids
-#[allow(dead_code)]
-fn combine_spectra_adaptive(
-    spectra: &Array2<f64>,
-    eigenvalues: &Array1<f64>,
-    fs: f64,
-    nfft: usize,
-    onesided: bool,
-) -> SignalResult<(Vec<f64>, Vec<f64>)> {
-    let k = spectra.nrows();
-    let n_freqs = if onesided { nfft / 2 + 1 } else { nfft };
-
-    // Validate input dimensions
-    if k == 0 || n_freqs == 0 {
-        return Err(SignalError::ValueError(
-            "Invalid dimensions for adaptive spectral combination".to_string(),
-        ));
-    }
-
-    // Initialize adaptive weights with enhanced memory management
-    let mut weights = Array2::zeros((k, n_freqs));
-    let mut psd = vec![0.0; n_freqs];
-
-    // Enhanced adaptive algorithm with refined parameters
-    let max_iter = 20; // Increased for more reliable convergence
-    let base_tolerance = 1e-12; // Enhanced precision
-    let min_weight = 1e-16; // Improved numerical precision
-
-    // Adaptive regularization based on eigenvalue spread
-    let eigenvalue_ratio = eigenvalues[eigenvalues.len() - 1] / eigenvalues[0];
-    let regularization = if eigenvalue_ratio < 1e-10 {
-        1e-10 // Stronger regularization for ill-conditioned cases
-    } else {
-        1e-14 // Standard regularization
-    };
-
-    let damping_start = 8; // Refined damping schedule
-    let damping_factor = 0.85; // More conservative damping
-
-    // Initialize with normalized eigenvalue weights
-    let lambda_sum: f64 = eigenvalues.sum();
-    for i in 0..k {
-        for j in 0..n_freqs {
-            weights[[i, j]] = eigenvalues[i] / lambda_sum;
-        }
-    }
-
-    // Enhanced adaptive iteration with multi-criteria convergence
-    let mut converged = false;
-    let mut convergence_history = Vec::new();
-    let mut oscillation_detector = 0;
-
-    for iter in 0..max_iter {
-        let old_psd = psd.clone();
-
-        // Update PSD estimate with numerical stabilization
-        for j in 0..n_freqs {
-            let mut weighted_sum = 0.0;
-            let mut weight_sum = 0.0;
-
-            for i in 0..k {
-                let w = weights[[i, j]];
-                weighted_sum += w * spectra[[i, j]];
-                weight_sum += w;
-            }
-
-            // Prevent division by zero
-            if weight_sum > min_weight {
-                psd[j] = weighted_sum / weight_sum;
-            } else {
-                // Fallback to eigenvalue-weighted average
-                let mut fallback_sum = 0.0;
-                for i in 0..k {
-                    fallback_sum += eigenvalues[i] * spectra[[i, j]];
-                }
-                psd[j] = fallback_sum / lambda_sum;
-            }
-
-            // Ensure PSD is positive
-            psd[j] = psd[j].max(regularization);
-        }
-
-        // Update weights with improved Thomson's method
-        for j in 0..n_freqs {
-            let mut new_weight_sum = 0.0;
-
-            for i in 0..k {
-                let lambda = eigenvalues[i];
-                let spectrum_val = spectra[[i, j]].max(regularization);
-                let psd_val = psd[j].max(regularization);
-
-                // Improved bias factor calculation
-                let ratio = psd_val / spectrum_val;
-                let bias_factor = if ratio > 1e-6 {
-                    lambda / (lambda + ratio.powi(2))
-                } else {
-                    lambda // Fallback for very small ratios
-                };
-
-                weights[[i, j]] = bias_factor.max(min_weight);
-                new_weight_sum += weights[[i, j]];
-            }
-
-            // Normalize weights for this frequency bin
-            if new_weight_sum > min_weight {
-                for i in 0..k {
-                    weights[[i, j]] /= new_weight_sum;
-                }
-            } else {
-                // Fallback to equal weights
-                for i in 0..k {
-                    weights[[i, j]] = 1.0 / k as f64;
-                }
-            }
-        }
-
-        // Enhanced multi-criteria convergence detection
-        let max_change = old_psd
-            .iter()
-            .zip(psd.iter())
-            .map(|(old, new)| {
-                let denominator = old.abs().max(new.abs()).max(regularization);
-                ((old - new) / denominator).abs()
-            })
-            .fold(0.0, f64::max);
-
-        let mean_change = old_psd
-            .iter()
-            .zip(psd.iter())
-            .map(|(old, new)| {
-                let denominator = old.abs().max(new.abs()).max(regularization);
-                ((old - new) / denominator).abs()
-            })
-            .sum::<f64>()
-            / n_freqs as f64;
-
-        // RMS change for stability assessment
-        let rms_change = (old_psd
-            .iter()
-            .zip(psd.iter())
-            .map(|(old, new)| {
-                let denominator = old.abs().max(new.abs()).max(regularization);
-                ((old - new) / denominator).powi(2)
-            })
-            .sum::<f64>()
-            / n_freqs as f64)
-            .sqrt();
-
-        // Track convergence history for oscillation detection
-        convergence_history.push(mean_change);
-        if convergence_history.len() > 4 {
-            convergence_history.remove(0);
-
-            // Detect oscillations in convergence
-            if convergence_history.len() >= 4 {
-                let recent_trend = convergence_history[3] - convergence_history[1];
-                let prev_trend = convergence_history[2] - convergence_history[0];
-                if recent_trend * prev_trend < 0.0 && recent_trend.abs() > base_tolerance {
-                    oscillation_detector += 1;
-                }
-            }
-        }
-
-        // Adaptive tolerance based on iteration progress
-        let adaptive_tolerance = base_tolerance * (1.0 + iter as f64 * 0.1);
-
-        // Enhanced convergence criteria
-        if max_change < adaptive_tolerance
-            && mean_change < adaptive_tolerance * 0.1
-            && rms_change < adaptive_tolerance * 0.5
-        {
-            converged = true;
-            break;
-        }
-
-        // Early convergence for stable oscillations
-        if oscillation_detector >= 3 && mean_change < adaptive_tolerance * 10.0 {
-            converged = true;
-            break;
-        }
-
-        // Enhanced adaptive damping strategy
-        if iter > damping_start {
-            // Multi-factor adaptive damping
-            let convergence_rate = if iter > 0 && convergence_history.len() > 1 {
-                convergence_history[convergence_history.len() - 1]
-                    / convergence_history[convergence_history.len() - 2].max(1e-15)
-            } else {
-                1.0
-            };
-
-            let adaptive_damping = if oscillation_detector > 0 {
-                0.6 // Strong damping for oscillations
-            } else if mean_change > adaptive_tolerance * 50.0 {
-                0.7 // Moderate damping for slow convergence
-            } else if convergence_rate > 0.95 {
-                0.8 // Light damping for good convergence
-            } else {
-                damping_factor // Standard damping
-            };
-
-            // Apply frequency-selective damping
-            for j in 0..n_freqs {
-                let local_change = (psd[j] - old_psd[j]).abs()
-                    / (psd[j].abs().max(old_psd[j].abs()).max(regularization));
-                let local_damping = if local_change > adaptive_tolerance * 100.0 {
-                    adaptive_damping * 0.8 // Stronger damping for highly variable frequencies
-                } else {
-                    adaptive_damping
-                };
-
-                psd[j] = local_damping * psd[j] + (1.0 - local_damping) * old_psd[j];
-            }
-        }
-    }
-
-    // Enhanced convergence diagnostics with actionable feedback
-    if !converged {
-        let final_change = if let Some(&last_change) = convergence_history.last() {
-            last_change
+    config: &MultitaperConfig,
+) -> (Vec<f64>, Vec<f64>) {
+    let n_freqs = if config.onesided { nfft / 2 + 1 } else { nfft };
+    let frequency = |i: usize| {
+        let bin = if i <= nfft / 2 {
+            i as f64
         } else {
-            1.0
+            i as f64 - nfft as f64
         };
-
-        // Provide more specific diagnostic information
-        if final_change < base_tolerance * 50.0 {
-            eprintln!(
-                "Info: Adaptive multitaper algorithm achieved acceptable convergence (final change: {:.2e}, oscillations: {})",
-                final_change, oscillation_detector
-            );
-        } else if oscillation_detector > 0 {
-            eprintln!(
-                "Warning: Adaptive algorithm experienced {} oscillations but stabilized (final change: {:.2e})",
-                oscillation_detector, final_change
-            );
-        } else {
-            eprintln!(
-                "Warning: Adaptive multitaper convergence incomplete after {} iterations (final change: {:.2e})",
-                max_iter, final_change
-            );
-            eprintln!("Consider: increasing signal length, reducing k, or adjusting nw parameter");
-        }
-    }
-
-    // Create frequency array
-    let frequencies = if onesided {
-        (0..n_freqs).map(|i| i as f64 * fs / nfft as f64).collect()
-    } else {
-        (0..nfft)
-            .map(|i| {
-                if i <= nfft / 2 {
-                    i as f64 * fs / nfft as f64
-                } else {
-                    (i as f64 - nfft as f64) * fs / nfft as f64
-                }
-            })
-            .collect()
+        bin * config.fs / nfft as f64
     };
-
-    // Apply final scaling with improved normalization
-    let scaling = if onesided { 2.0 / fs } else { 1.0 / fs };
-    psd.iter_mut().for_each(|p| *p *= scaling);
-
-    Ok((frequencies, psd))
+    let mut psd = if config.adaptive {
+        adaptive_average(spectra, &eigenvalues.to_vec(), variance(signal), 150)
+    } else {
+        let total = eigenvalues.sum();
+        let columns = spectra.columns().into_iter();
+        columns.map(|c| c.dot(eigenvalues) / total).collect()
+    };
+    psd.truncate(n_freqs);
+    to_density(&mut psd, config.fs, nfft, config.onesided);
+    ((0..n_freqs).map(frequency).collect(), psd)
 }
 
-/// Compute confidence intervals using enhanced chi-squared approximation
-///
-/// This implementation includes improved DOF calculation and better handling
-/// of edge cases for more accurate confidence intervals.
-#[allow(dead_code)]
+/// The interval that contains the true power with the given probability: `dof * psd / S` has a
+/// chi-squared distribution with `dof` degrees of freedom.
 fn compute_confidence_intervals(
-    spectra: &Array2<f64>,
+    psd: &[f64],
     eigenvalues: &Array1<f64>,
     confidence_level: f64,
 ) -> SignalResult<(Vec<f64>, Vec<f64>)> {
-    let _k = spectra.nrows() as f64;
-    // Enhanced DOF calculation using effective number of tapers
-    let effective_k = compute_effective_dof(eigenvalues) / 2.0;
-    let dof = 2.0 * effective_k; // More accurate degrees of freedom
-
-    // Chi-squared distribution
+    let dof = compute_effective_dof(eigenvalues);
     let chi2 = ChiSquared::new(dof).map_err(|e| {
         SignalError::ComputationError(format!("Failed to create chi-squared distribution: {}", e))
     })?;
-
-    // Confidence interval factors
     let alpha = 1.0 - confidence_level;
-    let lower_quantile = chi2.inverse_cdf(alpha / 2.0);
-    let upper_quantile = chi2.inverse_cdf(1.0 - alpha / 2.0);
-
-    let lower_factor = dof / upper_quantile;
-    let upper_factor = dof / lower_quantile;
-
-    // Apply factors to PSD estimate with improved scaling
-    let n_freqs = spectra.ncols();
-    let mut lower_ci = vec![0.0; n_freqs];
-    let mut upper_ci = vec![0.0; n_freqs];
-
-    let weight_sum: f64 = eigenvalues.sum();
-
-    for j in 0..n_freqs {
-        let mut weighted_sum = 0.0;
-        let mut variance_estimate = 0.0;
-
-        // Compute weighted mean and variance estimate
-        for i in 0..spectra.nrows() {
-            weighted_sum += eigenvalues[i] * spectra[[i, j]];
-        }
-        let psd_estimate = weighted_sum / weight_sum;
-
-        // Improved variance estimation for better confidence intervals
-        for i in 0..spectra.nrows() {
-            let deviation = spectra[[i, j]] - psd_estimate;
-            variance_estimate += eigenvalues[i] * deviation * deviation;
-        }
-        variance_estimate /= weight_sum;
-
-        // Apply chi-squared scaling with variance correction
-        let scale_factor = (1.0 + variance_estimate / (psd_estimate * psd_estimate + 1e-15)).sqrt();
-
-        lower_ci[j] = psd_estimate * lower_factor / scale_factor;
-        upper_ci[j] = psd_estimate * upper_factor * scale_factor;
-
-        // Ensure positive confidence intervals
-        lower_ci[j] = lower_ci[j].max(1e-15);
-        upper_ci[j] = upper_ci[j].max(lower_ci[j] * 1.01); // Ensure upper > lower
-    }
-
-    Ok((lower_ci, upper_ci))
+    let lower = dof / chi2.inverse_cdf(1.0 - alpha / 2.0);
+    let upper = dof / chi2.inverse_cdf(alpha / 2.0);
+    Ok((
+        psd.iter().map(|p| p * lower).collect(),
+        psd.iter().map(|p| p * upper).collect(),
+    ))
 }
 
 /// Compute effective degrees of freedom with enhanced numerical stability
@@ -1254,7 +914,7 @@ fn compute_pmtm_chunked(
     };
 
     let chunk_size = ((base_chunk_size as f64 * memory_factor) as usize)
-        .min(n / 8)  // Never use chunks larger than n/8
+        .min(n / 8) // Never use chunks larger than n/8
         .max((config.k * 25).min(n / 2)); // Ensure statistical validity
 
     // Intelligent overlap based on frequency content
@@ -1290,14 +950,6 @@ fn compute_pmtm_chunked(
             continue;
         }
 
-        // Additional validation for chunk quality
-        let chunk = &signal[start..end];
-        let chunk_energy: f64 = chunk.iter().map(|&x| x * x).sum();
-        if chunk_energy < 1e-20 {
-            // Skip near-zero energy chunks
-            continue;
-        }
-
         let chunk = &signal[start..end];
         let chunk_len = chunk.len();
 
@@ -1320,26 +972,11 @@ fn compute_pmtm_chunked(
         };
 
         // Combine spectra for this chunk
-        let (chunk_freqs, chunk_psd) = if config.adaptive {
-            combine_spectra_adaptive(
-                &spectra,
-                &eigenvalues,
-                config.fs,
-                chunk_nfft,
-                config.onesided,
-            )?
-        } else {
-            combine_spectra_standard(
-                &spectra,
-                &eigenvalues,
-                config.fs,
-                chunk_nfft,
-                config.onesided,
-            )?
-        };
+        let (chunk_freqs, chunk_psd) =
+            combine_spectra(&spectra, &eigenvalues, chunk, chunk_nfft, config);
 
         // Store frequencies from first chunk
-        if chunk_idx == 0 {
+        if frequencies.is_empty() {
             frequencies = chunk_freqs.clone();
         }
 
@@ -1356,12 +993,15 @@ fn compute_pmtm_chunked(
             * (chunk_len_actual as f64 / chunk_size as f64).sqrt(); // Quality factor
 
         for (i, &psd_val) in interpolated_psd.iter().enumerate() {
-            if i < psd_accumulator.len() && psd_val.is_finite() && psd_val > 0.0 {
+            if i < psd_accumulator.len() && psd_val.is_finite() {
                 psd_accumulator[i] += psd_val * chunk_weight;
                 weight_accumulator[i] += chunk_weight;
             }
         }
     }
+
+    // The chunks have fewer frequencies than a transform of the whole signal.
+    psd_accumulator.truncate(frequencies.len());
 
     // Normalize accumulated PSD
     for i in 0..psd_accumulator.len() {

@@ -303,8 +303,9 @@ impl OpenClApi {
     /// Load the OpenCL ICD and resolve every entry point used by the backend.
     ///
     /// Tries the versioned Linux runtime name first, then the unversioned
-    /// name, then the platform-neutral `OpenCL` name (Windows DLL / macOS
-    /// framework). Returns [`OpenClLoadError`] when no library can be opened
+    /// name, then the name of the Windows DLL, then that of the macOS framework,
+    /// which the loader finds if `DYLD_FRAMEWORK_PATH` contains the folder of the
+    /// system frameworks. Returns [`OpenClLoadError`] when no library can be opened
     /// or a required symbol is absent; never panics.
     pub fn load() -> Result<Self, OpenClLoadError> {
         // SAFETY: opening a vendor-provided shared library. A missing or
@@ -314,6 +315,7 @@ impl OpenClApi {
             Library::new("libOpenCL.so.1")
                 .or_else(|_| Library::new("libOpenCL.so"))
                 .or_else(|_| Library::new("OpenCL"))
+                .or_else(|_| Library::new("OpenCL.framework/OpenCL"))
         }
         .map_err(|e| OpenClLoadError::LibraryNotFound(e.to_string()))?;
 

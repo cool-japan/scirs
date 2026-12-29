@@ -288,10 +288,10 @@ fn generate_impulse_signal() -> (Array1<f64>, Array1<f64>) {
             clean_signal[i] = 2.0;
         } else if i < 300 {
             // Ramp
-            clean_signal[i] = 2.0 + (i - 300) as f64 / 100.0 * 1.0;
+            clean_signal[i] = 2.0 + (i - 200) as f64 / 100.0;
         } else if i < 400 {
             // Sine wave
-            clean_signal[i] = 3.0 + (i - 350) as f64 / 50.0 * std::f64::consts::PI;
+            clean_signal[i] = 3.0 + (i as f64 - 350.0) / 50.0 * std::f64::consts::PI;
             clean_signal[i] = 3.0 + (clean_signal[i].sin() + 1.0) / 2.0;
         } else {
             clean_signal[i] = 4.0;

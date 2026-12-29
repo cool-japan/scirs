@@ -116,7 +116,8 @@ where
 ///
 /// # Returns
 ///
-/// The reconstructed signal
+/// The reconstructed signal. The coefficients do not contain its length: there is one more value at the
+/// end if the signal had an odd number of samples. Cut it with `truncate(signal.len())`.
 ///
 /// # Examples
 ///

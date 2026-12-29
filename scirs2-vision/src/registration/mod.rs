@@ -775,15 +775,15 @@ fn invert_3x3_matrix(matrix: &TransformMatrix) -> Result<TransformMatrix> {
     }
 
     // Compute determinant
-    let det = matrix[[0, 0]] * (matrix[[1, 1]] * matrix[[2, 2]] - matrix[[1, 2]] * matrix[[2, 1]])
-        - matrix[[0, 1]] * (matrix[[1, 0]] * matrix[[2, 2]] - matrix[[1, 2]] * matrix[[2, 0]])
-        + matrix[[0, 2]] * (matrix[[1, 0]] * matrix[[2, 1]] - matrix[[1, 1]] * matrix[[2, 0]]);
-
-    if det.abs() < 1e-10 {
+    let Some(det) = scirs2_core::numeric::small_matrix::det3([
+        [matrix[[0, 0]], matrix[[0, 1]], matrix[[0, 2]]],
+        [matrix[[1, 0]], matrix[[1, 1]], matrix[[1, 2]]],
+        [matrix[[2, 0]], matrix[[2, 1]], matrix[[2, 2]]],
+    ]) else {
         return Err(VisionError::OperationError(
             "Matrix is singular, cannot invert".to_string(),
         ));
-    }
+    };
 
     let mut inv = Array2::zeros((3, 3));
 

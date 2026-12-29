@@ -40,7 +40,7 @@
 //! Add to your `Cargo.toml`:
 //! ```toml
 //! [dependencies]
-//! scirs2-interpolate = "0.6.7"
+//! scirs2-interpolate = "0.6.8"
 //! ```
 //!
 //! ### 1D Interpolation
@@ -168,18 +168,6 @@
 //!     └── Cross-platform benchmarking
 //! ```
 //!
-//! ## 📊 Performance
-//!
-//! | Method | Data Size | CPU | SIMD | GPU | Speedup |
-//! |--------|-----------|-----|------|-----|---------|
-//! | 1D Cubic | 10⁶ points | 45ms | 12ms | N/A | 3.8× |
-//! | B-spline eval | 10⁶ points | 38ms | 9ms | N/A | 4.2× |
-//! | RBF (2D) | 10⁴ points | 2.5s | 850ms | 45ms | 56× |
-//! | Kriging (3D) | 10³ points | 1.8s | N/A | 120ms | 15× |
-//! | Grid interp (3D) | 100³ grid | 180ms | 42ms | 8ms | 22.5× |
-//!
-//! **Note**: Benchmarks on AMD Ryzen 9 5950X + NVIDIA RTX 3090. SIMD uses AVX2.
-//!
 //! ## 🔗 Integration
 //!
 //! - **scirs2-linalg**: Matrix operations for RBF and kriging solvers
@@ -189,8 +177,8 @@
 //!
 //! ## 🔒 Version Information
 //!
-//! - **Version**: 0.6.7
-//! - **Release Date**: 2026-12-26
+//! - **Version**: 0.6.8
+//! - **Release Date**: 2026-12-29
 //! - **MSRV** (Minimum Supported Rust Version): 1.70.0
 //! - **Documentation**: [docs.rs/scirs2-interpolate](https://docs.rs/scirs2-interpolate)
 //! - **Repository**: [github.com/cool-japan/scirs](https://github.com/cool-japan/scirs)

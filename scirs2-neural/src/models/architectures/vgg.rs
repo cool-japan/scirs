@@ -6,6 +6,7 @@
 //! Reference: "Very Deep Convolutional Networks for Large-Scale Image Recognition", Simonyan & Zisserman (2014)
 //! <https://arxiv.org/abs/1409.1556>
 
+use super::no_gradient;
 use crate::error::{NeuralError, Result};
 use crate::layers::conv::PaddingMode;
 use crate::layers::{BatchNorm, Conv2D, Dense, Dropout, Layer};
@@ -822,11 +823,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        // Gradient passthrough for compatibility; full backprop through features
-        // would require caching intermediate activations per-stage.
-        Ok(grad_output.clone())
+        no_gradient("VGG")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {

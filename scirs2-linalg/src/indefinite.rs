@@ -136,6 +136,16 @@ pub fn bunch_kaufman(a: &Array2<f64>) -> LinalgResult<BunchKaufmanResult> {
         )));
     }
 
+    // The thresholds below are for matrices with elements near one; `2^k a` has the same `l`
+    let largest = a.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+    if let Some(k) = crate::pow2_scale::unit_exponent(largest).filter(|k| *k != 0) {
+        let mut factors = bunch_kaufman(&crate::pow2_scale::scaled(&a.view(), k))?;
+        for block in &mut factors.d_blocks {
+            block.mapv_inplace(|x| crate::pow2_scale::mul_pow2(x, -k));
+        }
+        return Ok(factors);
+    }
+
     // Work on a copy so we can do in-place elimination
     let mut work = a.clone();
     // L starts as identity; we fill in the subdiagonal columns during elimination
@@ -347,27 +357,43 @@ pub fn ldlt_solve(bk: &BunchKaufmanResult, b: &Array1<f64>) -> LinalgResult<Arra
     // Step 3: Solve D z = y  (block diagonal)
     let mut z = Array1::<f64>::zeros(n);
     let mut col = 0usize;
+    // Sum of the absolute values of the terms that make up a diagonal element of the matrix: a
+    // pivot that is small against it consists of rounding errors
+    let size = |row: usize| {
+        let mut start = 0;
+        let mut sum = 0.0;
+        for blk in &bk.d_blocks {
+            for ((i, j), d) in blk.indexed_iter() {
+                if start + i.max(j) <= row {
+                    sum += (bk.l[[row, start + i]] * d * bk.l[[row, start + j]]).abs();
+                }
+            }
+            start += blk.nrows();
+        }
+        sum
+    };
     for (block_idx, blk) in bk.d_blocks.iter().enumerate() {
         if blk.nrows() == 1 {
             let d = blk[[0, 0]];
-            if d.abs() < f64::EPSILON {
-                z[col] = 0.0;
-            } else {
-                z[col] = y[col] / d;
+            if d == 0.0 || d.abs() < 16.0 * f64::EPSILON * size(col) {
+                return Err(LinalgError::SingularMatrixError(format!(
+                    "ldlt_solve: pivot {block_idx} is zero"
+                )));
             }
+            z[col] = y[col] / d;
             col += 1;
         } else {
             // 2×2 block
             let d11 = blk[[0, 0]];
             let d12 = blk[[0, 1]];
             let d22 = blk[[1, 1]];
-            let det = d11 * d22 - d12 * d12;
-            if det.abs() < f64::EPSILON * (d11.abs() + d22.abs() + d12.abs() + 1.0) {
+            let Some(det) = scirs2_core::numeric::small_matrix::det2([[d11, d12], [d12, d22]])
+            else {
                 return Err(LinalgError::SingularMatrixError(format!(
                     "ldlt_solve: 2×2 D block {} is (near-)singular",
                     block_idx
                 )));
-            }
+            };
             let inv_det = 1.0 / det;
             z[col] = (d22 * y[col] - d12 * y[col + 1]) * inv_det;
             z[col + 1] = (d11 * y[col + 1] - d12 * y[col]) * inv_det;

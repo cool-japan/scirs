@@ -132,7 +132,7 @@ fn get_user_input(prompt: &str) -> io::Result<String> {
     print!("{}", prompt);
     io::stdout().flush()?;
     let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
+    read_line(&mut input)?;
     Ok(input.trim().to_string())
 }
 
@@ -609,7 +609,7 @@ fn custom_challenge_mode(
 #[allow(dead_code)]
 fn pause_for_user() {
     println!("\nPress Enter to continue...");
-    let _ = io::stdin().read_line(&mut String::new());
+    let _ = read_line(&mut String::new());
 }
 
 #[allow(dead_code)]
@@ -1086,4 +1086,14 @@ fn show_challenge_statistics(progress: &LearningProgress) {
         println!("✅ {}", exercise);
     }
     println!();
+}
+
+/// Reads one line from the standard input. The program ends when there is no more input.
+fn read_line(buffer: &mut String) -> io::Result<usize> {
+    let count = io::stdin().read_line(buffer)?;
+    if count == 0 {
+        println!("\nEnd of input.");
+        std::process::exit(0);
+    }
+    Ok(count)
 }

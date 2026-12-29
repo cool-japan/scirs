@@ -324,67 +324,11 @@ impl Default for PointCloud {
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Approximate the eigenvector of the *smallest* eigenvalue of a 3×3 symmetric
-/// positive semi-definite matrix via the inverse power method.
+/// The eigenvector of the smallest eigenvalue of a 3×3 symmetric matrix
 fn smallest_eigenvector_3x3(m: &[[f32; 3]; 3]) -> [f32; 3] {
-    // Shift: subtract a small multiple of I to avoid singularity during inversion.
-    let trace = m[0][0] + m[1][1] + m[2][2];
-    let shift = trace * 1e-3 + 1e-12;
-
-    // (M + shift·I)^-1 · v  via Cramer's rule (always well-defined for PSD + shift).
-    let a = [
-        [m[0][0] + shift, m[0][1], m[0][2]],
-        [m[1][0], m[1][1] + shift, m[1][2]],
-        [m[2][0], m[2][1], m[2][2] + shift],
-    ];
-
-    // Start with a random-like vector.
-    let mut v = [1.0_f32, 0.7, 0.5];
-    normalise_vec3(&mut v);
-
-    for _ in 0..20 {
-        // w = A^{-1} · v  (solve A·w = v).
-        let w = solve_3x3(&a, v);
-        let len = (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt();
-        if len < 1e-12 {
-            break;
-        }
-        v = [w[0] / len, w[1] / len, w[2] / len];
-    }
-    v
-}
-
-fn normalise_vec3(v: &mut [f32; 3]) {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if len > 1e-12 {
-        v[0] /= len;
-        v[1] /= len;
-        v[2] /= len;
-    }
-}
-
-/// Solve 3×3 linear system A·x = b via Cramer's rule.
-fn solve_3x3(a: &[[f32; 3]; 3], b: [f32; 3]) -> [f32; 3] {
-    let det = det_3x3(a);
-    if det.abs() < 1e-30 {
-        return b; // fallback
-    }
-    let inv_det = 1.0 / det;
-    let mut res = [0.0f32; 3];
-    for i in 0..3 {
-        let mut ai = *a;
-        ai[0][i] = b[0];
-        ai[1][i] = b[1];
-        ai[2][i] = b[2];
-        res[i] = det_3x3(&ai) * inv_det;
-    }
-    res
-}
-
-fn det_3x3(m: &[[f32; 3]; 3]) -> f32 {
-    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    let wide = m.map(|row| row.map(f64::from));
+    let vector = crate::null_vector::smallest_eigenvector_of(&wide);
+    vector.map_or([f32::NAN; 3], |v| v.map(|x| x as f32))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

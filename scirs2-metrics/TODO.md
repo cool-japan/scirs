@@ -1,10 +1,12 @@
 # scirs2-metrics TODO
 
-## Status: v0.6.7 (released 2026-12-26)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** the Fréchet distance (from about 16 dimensions on), the inception score and the kernel distance are repaired; the module `generative` is part of the crate now. Known issues: `anomaly::wasserstein_distance` is NaN, `distribution::kl_divergence` for distributions that do not overlap. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-metrics`, 2026-12-28, 0 failed): 1149 passed / 2 ignored with default features; 1160 passed / 2 ignored with `--all-features`; 204 documentation examples pass.
 
 **0.6.7:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades); the content below remains accurate.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 1131 passed / 1 skipped with default features; 1142 passed / 1 skipped with `--all-features`.
 
 **0.6.6:** the normal cdf / p-value helpers in `evaluation` and `temporal` and the power-analysis / residual Q-Q normal quantiles use the exact `scirs2_core::numeric` kernels (the power-analysis inverse cdf returned 1.9206 at p = 0.975); `mcnemars_test` and `cochrans_q_test` p-values (and the `cochrans_q_test` statistic) corrected. See CHANGELOG.md `[0.6.6]`.
 

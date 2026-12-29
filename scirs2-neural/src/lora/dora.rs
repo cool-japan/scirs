@@ -14,7 +14,9 @@
 //! - Liu et al., "DoRA: Weight-Decomposed Low-Rank Adaptation", 2024
 
 use scirs2_core::ndarray::{Array1, Array2};
+use scirs2_core::random::{Distribution, Normal};
 
+use crate::utils::initializers::layer_rng;
 use crate::{NeuralError, Result};
 
 // ──────────────────────────── Config ────────────────────────────────────────
@@ -92,7 +94,7 @@ impl DoraLinear {
     /// Create a new DoRA layer from a frozen weight matrix.
     ///
     /// - `lora_b` initialised to zeros (zero LoRA delta at init).
-    /// - `lora_a` initialised to small constant 0.02 (overwrite before training).
+    /// - `lora_a` normally distributed with the standard deviation 0.02, the same in each run.
     /// - `magnitude` initialised to per-row L2-norm of `weight`.
     ///
     /// # Errors
@@ -120,9 +122,12 @@ impl DoraLinear {
 
         // lora_b = 0 → zero contribution at initialisation.
         let lora_b = Array2::zeros((out_features, config.rank));
-        // lora_a initialised with small constant; caller should replace with
-        // Kaiming / Gaussian init before training.
-        let lora_a = Array2::from_elem((config.rank, in_features), 0.02);
+        // Equal rows of A would receive equal gradients: the adapter would keep rank one.
+        let normal =
+            Normal::new(0.0, 0.02).map_err(|e| NeuralError::InvalidArgument(e.to_string()))?;
+        let mut rng = layer_rng(&[config.rank, in_features, out_features], "DoRA");
+        let lora_a =
+            Array2::from_shape_simple_fn((config.rank, in_features), || normal.sample(&mut rng));
 
         // Magnitude = per-row L2 norm of base weight (clamped to eps).
         let magnitude = Array1::from_shape_fn(out_features, |i| {

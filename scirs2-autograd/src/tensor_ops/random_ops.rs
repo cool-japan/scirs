@@ -224,38 +224,44 @@ pub struct Dropout<F: Float> {
     pub train: bool,
 }
 
+impl<F: Float> Dropout<F> {
+    /// The factor of every element: zero or one in training, otherwise the probability to be kept
+    fn factors(&self, shape: &[usize]) -> Result<crate::NdArray<F>, op::OpError> {
+        let keep = F::one() - self.dropout_ratio;
+        if !(F::zero()..=F::one()).contains(&keep) {
+            return Err(op::OpError::Other(format!(
+                "dropout: the ratio must be between 0 and 1, got {}",
+                self.dropout_ratio
+            )));
+        }
+        Ok(if self.train {
+            // The same mask at every evaluation, so that the gradient belongs to the value
+            let mut arr_rng = self.arr_rng.clone();
+            arr_rng.bernoulli(shape, keep.to_f64().unwrap_or(1.0))
+        } else {
+            crate::NdArray::from_elem(shape, keep)
+        })
+    }
+}
+
 impl<F: Float> op::Op<F> for Dropout<F> {
     fn compute(&self, ctx: &mut crate::op::ComputeContext<F>) -> Result<(), crate::op::OpError> {
         let x = ctx.input(0);
-
-        // Clone the ArrayRng to get a mutable version
-        let mut arr_rng = self.arr_rng.clone();
-
-        if self.train {
-            let mask = arr_rng.bernoulli(
-                x.shape(),
-                (F::one() - self.dropout_ratio)
-                    .to_f64()
-                    .expect("Operation failed"),
-            );
-
-            // Calculate sum of mask elements
-            let sum = mask.fold(F::zero(), |acc, &val| acc + val);
-
-            // Create a new array with element-wise multiplication
-            let result = x.mapv(|v| v * sum / (F::from(mask.len()).expect("Operation failed")));
-            ctx.append_output(result);
-            ctx.append_output(mask);
-        } else {
-            let coef = F::one() - self.dropout_ratio;
-            ctx.append_output(x.mapv(move |x| x * coef));
-        }
+        let factors = self.factors(x.shape())?;
+        ctx.append_output(&x * &factors);
+        ctx.append_output(factors);
         Ok(())
     }
 
     fn grad<'a, 'g>(&self, ctx: &mut crate::op::GradientContext<'a, 'g, F>) {
-        let gy = ctx.output_grad();
-        let mask = nth_tensor(ctx.output(), 1);
-        ctx.append_input_grad(0, Some(gy * mask));
+        // The operation is linear and its own transpose.
+        let gx = crate::tensor::Tensor::builder(ctx.graph())
+            .append_input(ctx.output_grad(), false)
+            .build(Dropout {
+                arr_rng: self.arr_rng.clone(),
+                dropout_ratio: self.dropout_ratio,
+                train: self.train,
+            });
+        ctx.append_input_grad(0, Some(gx));
     }
 }

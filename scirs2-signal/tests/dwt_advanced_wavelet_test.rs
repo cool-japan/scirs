@@ -262,40 +262,23 @@ mod biorthogonal_tests {
         }
     }
 
-    /// Verify biorthogonal wavelets have asymmetric dec/rec filter lengths
-    /// (this is a key property of biorthogonal wavelets)
+    /// The low passes have different numbers of coefficients; zeros give all filters one length
     #[test]
-    fn test_bior_asymmetric_filter_lengths() {
-        // bior1.3: dec_lo should be shorter than rec_lo
-        let filters = Wavelet::BiorNrNd { nr: 1, nd: 3 }
-            .filters()
-            .expect("bior1.3 should work");
-        // dec_lo length != rec_lo length for bior1.3
-        assert_ne!(
-            filters.dec_lo.len(),
-            filters.rec_lo.len(),
-            "bior1.3 should have asymmetric filter lengths"
-        );
-    }
-
-    /// Verify biorthogonal filter creation works correctly for bior2.2
-    /// Note: DWT transform with asymmetric filter lengths is a known limitation
-    /// of the current implementation, tested here only at the filter level.
-    #[test]
-    fn test_bior22_filter_properties() {
-        let wavelet = Wavelet::BiorNrNd { nr: 2, nd: 2 };
-        let filters = wavelet
-            .filters()
-            .expect("bior2.2 filters should be available");
-
-        // bior2.2 has dec_lo of length 5 and rec_lo of length 3 (asymmetric)
-        assert_eq!(filters.dec_lo.len(), 5, "bior2.2 dec_lo should have 5 taps");
-        assert_eq!(filters.rec_lo.len(), 3, "bior2.2 rec_lo should have 3 taps");
-
-        // Verify the high-pass filters have correct asymmetric lengths
-        // dec_hi is derived from rec_lo (3 taps), rec_hi from dec_lo (5 taps)
-        assert_eq!(filters.dec_hi.len(), 3, "bior2.2 dec_hi should have 3 taps");
-        assert_eq!(filters.rec_hi.len(), 5, "bior2.2 rec_hi should have 5 taps");
+    fn test_bior_filter_lengths() {
+        let count = |filter: &[f64]| filter.iter().filter(|x| **x != 0.0).count();
+        for (nr, nd, dec, rec) in [(1, 3, 6, 2), (2, 2, 5, 3), (4, 4, 9, 7), (5, 5, 9, 11)] {
+            let wavelet = Wavelet::BiorNrNd { nr, nd };
+            let filters = wavelet.filters().expect("filters");
+            assert_eq!(count(&filters.dec_lo), dec, "bior{nr}.{nd}");
+            assert_eq!(count(&filters.dec_hi), rec, "bior{nr}.{nd}");
+            assert_eq!(count(&filters.rec_lo), rec, "bior{nr}.{nd}");
+            assert_eq!(count(&filters.rec_hi), dec, "bior{nr}.{nd}");
+            let length = filters.dec_lo.len();
+            assert!(length.is_multiple_of(2));
+            assert_eq!(filters.dec_hi.len(), length);
+            assert_eq!(filters.rec_lo.len(), length);
+            assert_eq!(filters.rec_hi.len(), length);
+        }
     }
 
     /// Verify bior decomposition works for bior1.1 (= Haar, simplest case)

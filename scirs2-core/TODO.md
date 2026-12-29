@@ -1,10 +1,12 @@
 # scirs2-core Development TODO
 
-## Status: v0.6.7 (released 2026-12-26)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** one generator for Sobol points, `random::qmc`, with its own direction numbers for 128 dimensions (the points are others than before); Halton and Faure points and discrepancies are repaired. Kernels for WebGPU and Metal compute what they should, and the parts of the GPU interface that are not implemented return an error. `GpuBackend::default()` is the CPU. New: `numeric::matrix_functions` and `numeric::small_matrix`, used by the other crates. Known issue: `memory_efficient::process_chunks` does nothing for a memory-mapped array with two or more dimensions. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-core`, 2026-12-28, 0 failed): 3181 passed / 1 ignored with default features; 4757 passed / 1 ignored with `--all-features`; 569 documentation examples pass. The number for the default features is that of this crate alone. The 4256 of 0.6.7 were counted in a run of the whole workspace, in which other crates switch on more features of this one.
 
 **0.6.7:** the blocked matrix product (`simd::gemm`, `f32::simd_gemm`, `simd_matrix_multiply_f32`/`_f64`) returned wrong results when the inner dimension was larger than one block (`f32`: 128 on ordinary x86-64 builds, 256 on ARM; `f64`: 64 and 128); A is packed for the micro-kernels now, the shorter last block goes through them as well, and kernels with FMA instructions ask the processor for FMA. See CHANGELOG.md `[0.6.7]`.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 4256 passed / 1 skipped with default features; 4710 passed / 1 skipped with `--all-features`.
 
 **0.6.6:** new always-compiled `numeric::erf` module (`erf`, `erfc`, `norm_cdf`, `norm_sf`, `norm_pdf` plus the inverses `erfinv`, `erfcinv`, `norm_ppf`, `norm_isf`, each with `_f32` and `_generic` variants) and `numeric::gammainc` (double-precision regularized incomplete gamma functions and the exact chi-square `chi2_sf` / `chi2_isf`), the single kernels now shared by `scirs2-special`, `scirs2-stats`, `scirs2-series`, `scirs2-signal` and others. `parallel_ops` now compiles with or without the `parallel` feature (which also fixes `scirs2-sparse` with default features off), and `parallel_tree_reduce` no longer returns wrong results with `parallel` enabled. `libm` is a regular dependency, the `validation` feature no longer depends on `statrs`, and the crate is adapted to wgpu 31, sysinfo 0.40 and `cached` 4.
 

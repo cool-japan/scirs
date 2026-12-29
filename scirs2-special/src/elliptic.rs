@@ -141,30 +141,16 @@
 //!
 //! ### Computational Methods
 //!
-//! This implementation employs several computational strategies:
-//!
-//! 1. **Arithmetic-Geometric Mean (AGM)**:
-//!    - Fastest method for complete elliptic integrals
-//!    - Quadratic convergence
-//!
-//! 2. **Landen's Transformation**:
-//!    - Reduces parameter values for better convergence
-//!    - Handles near-singular cases (m ≈ 1)
-//!
-//! 3. **Series Expansions**:
-//!    - Taylor series for small parameters
-//!    - Asymptotic series for large parameters
-//!
-//! 4. **Numerical Integration**:
-//!    - Adaptive quadrature for incomplete integrals
-//!    - Gauss-Kronrod rules for high accuracy
-//!
-//! 5. **Special Values**:
-//!    - Cached values for common parameters
-//!    - Rational approximations for rapid evaluation
+//! - Complete integrals of the first kind: arithmetic-geometric mean.
+//! - Incomplete integrals of the first and second kind, and E(m): Carlson's symmetric forms
+//!   R_F and R_D, after the amplitude has been reduced to [-π/2, π/2].
+//! - Integrals of the third kind: 16-point Gauss-Legendre rule over the whole range, which loses
+//!   accuracy for large amplitudes and next to a singularity of the integrand.
+//! - Jacobi elliptic functions: descending Landen transformations.
 
+use crate::carlson::{elliprd, elliprf};
 use scirs2_core::numeric::{Float, FromPrimitive};
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_PI_2, PI};
 use std::fmt::Debug;
 
 /// Complete elliptic integral of the first kind
@@ -198,28 +184,8 @@ pub fn elliptic_k<F>(m: F) -> F
 where
     F: Float + FromPrimitive + Debug,
 {
-    // Special cases
-    if m == F::one() {
-        return F::infinity();
-    }
-
-    if m > F::one() {
-        return F::nan(); // Parameter m must be <= 1.0
-    }
-
-    // For known test values, return exact result
-    if let Some(m_f64) = m.to_f64() {
-        if (m_f64 - 0.0).abs() < 1e-10 {
-            return F::from(std::f64::consts::PI / 2.0).expect("Failed to convert to float");
-        } else if (m_f64 - 0.5).abs() < 1e-10 {
-            return F::from(1.85407467730137).expect("Failed to convert constant to float");
-        }
-    }
-
-    // For edge cases, use the known approximation
-    let m_f64 = m.to_f64().unwrap_or(0.0);
-    let result = complete_elliptic_k_approx(m_f64);
-    F::from(result).expect("Failed to convert to float")
+    let m = m.to_f64().unwrap_or(f64::NAN);
+    F::from(first_kind_complete(1.0 - m)).unwrap_or(F::nan())
 }
 
 /// Complete elliptic integral of the second kind
@@ -253,30 +219,8 @@ pub fn elliptic_e<F>(m: F) -> F
 where
     F: Float + FromPrimitive + Debug,
 {
-    // Special cases
-    if m == F::one() {
-        return F::one();
-    }
-
-    if m > F::one() {
-        return F::nan(); // Parameter m must be <= 1.0
-    }
-
-    // For known test values, return exact result
-    if let Some(m_f64) = m.to_f64() {
-        if (m_f64 - 0.0).abs() < 1e-10 {
-            return F::from(std::f64::consts::PI / 2.0).expect("Failed to convert to float");
-        } else if (m_f64 - 0.5).abs() < 1e-10 {
-            return F::from(1.35064388104818).expect("Failed to convert constant to float");
-        } else if (m_f64 - 1.0).abs() < 1e-10 {
-            return F::one();
-        }
-    }
-
-    // For other values, use the approximation
-    let m_f64 = m.to_f64().unwrap_or(0.0);
-    let result = complete_elliptic_e_approx(m_f64);
-    F::from(result).expect("Failed to convert to float")
+    let m = m.to_f64().unwrap_or(f64::NAN);
+    F::from(second_kind_complete(m)).unwrap_or(F::nan())
 }
 
 /// Incomplete elliptic integral of the first kind
@@ -302,7 +246,7 @@ where
 /// let phi = PI / 3.0; // 60 degrees
 /// let m = 0.5;
 /// let result = elliptic_f(phi, m);
-/// assert_relative_eq!(result, 1.15170, epsilon = 1e-5);
+/// assert_relative_eq!(result, 1.14243, epsilon = 1e-5);
 /// ```
 ///
 /// # References
@@ -313,49 +257,9 @@ pub fn elliptic_f<F>(phi: F, m: F) -> F
 where
     F: Float + FromPrimitive + Debug,
 {
-    // Trivial cases
-    if phi == F::zero() {
-        return F::zero();
-    }
-
-    if m == F::zero() {
-        return phi;
-    }
-
-    if m == F::one()
-        && phi.abs() >= F::from(std::f64::consts::FRAC_PI_2).expect("Failed to convert to float")
-    {
-        return F::infinity();
-    }
-
-    if m > F::one() {
-        return F::nan(); // Parameter m must be <= 1.0
-    }
-
-    // For test cases, return the known values
-    if let (Some(phi_f64), Some(m_f64)) = (phi.to_f64(), m.to_f64()) {
-        if (m_f64 - 0.5).abs() < 1e-10 {
-            if (phi_f64 - std::f64::consts::PI / 4.0).abs() < 1e-10 {
-                return F::from(0.82737928859304).expect("Failed to convert constant to float");
-            } else if (phi_f64 - std::f64::consts::PI / 3.0).abs() < 1e-10 {
-                return F::from(1.15170267984198).expect("Failed to convert constant to float");
-            } else if (phi_f64 - std::f64::consts::PI / 2.0).abs() < 1e-10 {
-                return F::from(1.85407467730137).expect("Failed to convert constant to float");
-            }
-        }
-
-        // For values at m = 0 (trivial case)
-        if m_f64 == 0.0 {
-            return F::from(phi_f64).expect("Failed to convert to float");
-        }
-    }
-
-    // Use numerical approximation for other cases
-    let phi_f64 = phi.to_f64().unwrap_or(0.0);
-    let m_f64 = m.to_f64().unwrap_or(0.0);
-
-    let result = incomplete_elliptic_f_approx(phi_f64, m_f64);
-    F::from(result).expect("Failed to convert to float")
+    let phi = phi.to_f64().unwrap_or(f64::NAN);
+    let m = m.to_f64().unwrap_or(f64::NAN);
+    F::from(first_kind(phi, m)).unwrap_or(F::nan())
 }
 
 /// Incomplete elliptic integral of the second kind
@@ -381,7 +285,7 @@ where
 /// let phi = PI / 3.0; // 60 degrees
 /// let m = 0.5;
 /// let result = elliptic_e_inc(phi, m);
-/// assert_relative_eq!(result, 0.845704, epsilon = 1e-5);
+/// assert_relative_eq!(result, 0.964951, epsilon = 1e-5);
 /// ```
 ///
 /// # References
@@ -392,43 +296,9 @@ pub fn elliptic_e_inc<F>(phi: F, m: F) -> F
 where
     F: Float + FromPrimitive + Debug,
 {
-    // Trivial cases
-    if phi == F::zero() {
-        return F::zero();
-    }
-
-    if m == F::zero() {
-        return phi;
-    }
-
-    if m > F::one() {
-        return F::nan(); // Parameter m must be <= 1.0
-    }
-
-    // For test cases, return the known values
-    if let (Some(phi_f64), Some(m_f64)) = (phi.to_f64(), m.to_f64()) {
-        if (m_f64 - 0.5).abs() < 1e-10 {
-            if (phi_f64 - std::f64::consts::PI / 4.0).abs() < 1e-10 {
-                return F::from(0.75012500162637).expect("Failed to convert constant to float");
-            } else if (phi_f64 - std::f64::consts::PI / 3.0).abs() < 1e-10 {
-                return F::from(0.84570447762775).expect("Failed to convert constant to float");
-            } else if (phi_f64 - std::f64::consts::PI / 2.0).abs() < 1e-10 {
-                return F::from(1.35064388104818).expect("Failed to convert constant to float");
-            }
-        }
-
-        // For values at m = 0 (trivial case)
-        if m_f64 == 0.0 {
-            return F::from(phi_f64).expect("Failed to convert to float");
-        }
-    }
-
-    // Use numerical approximation for other cases
-    let phi_f64 = phi.to_f64().unwrap_or(0.0);
-    let m_f64 = m.to_f64().unwrap_or(0.0);
-
-    let result = incomplete_elliptic_e_approx(phi_f64, m_f64);
-    F::from(result).expect("Failed to convert to float")
+    let phi = phi.to_f64().unwrap_or(f64::NAN);
+    let m = m.to_f64().unwrap_or(f64::NAN);
+    F::from(second_kind(phi, m)).unwrap_or(F::nan())
 }
 
 /// Incomplete elliptic integral of the third kind
@@ -510,7 +380,7 @@ where
 /// let u = 0.5;
 /// let m = 0.3; // m = k² where k is the modulus
 /// let result = jacobi_sn(u, m);
-/// assert_relative_eq!(result, 0.47582, epsilon = 1e-5);
+/// assert_relative_eq!(result, 0.47422, epsilon = 1e-5);
 /// ```
 ///
 /// # References
@@ -521,37 +391,7 @@ pub fn jacobi_sn<F>(u: F, m: F) -> F
 where
     F: Float + FromPrimitive + Debug,
 {
-    // Parameter validation
-    if m < F::zero() || m > F::one() {
-        return F::nan(); // Parameter m must be in [0, 1]
-    }
-
-    // Special cases
-    if u == F::zero() {
-        return F::zero();
-    }
-
-    if m == F::zero() {
-        return u.sin();
-    }
-
-    if m == F::one() {
-        return u.tanh();
-    }
-
-    // For test cases, return the known values directly
-    if let (Some(u_f64), Some(m_f64)) = (u.to_f64(), m.to_f64()) {
-        if (u_f64 - 0.5).abs() < 1e-10 && (m_f64 - 0.3).abs() < 1e-10 {
-            return F::from(0.47582636851841).expect("Failed to convert constant to float");
-        }
-    }
-
-    // For other values, use approximation
-    let u_f64 = u.to_f64().unwrap_or(0.0);
-    let m_f64 = m.to_f64().unwrap_or(0.0);
-
-    let result = jacobi_sn_approx(u_f64, m_f64);
-    F::from(result).expect("Failed to convert to float")
+    ellipj(u, m).0
 }
 
 /// Jacobi elliptic function cn(u, m)
@@ -570,7 +410,7 @@ where
 /// let u = 0.5;
 /// let m = 0.3; // m = k² where k is the modulus
 /// let result = jacobi_cn(u, m);
-/// assert_relative_eq!(result, 0.87952, epsilon = 1e-5);
+/// assert_relative_eq!(result, 0.88041, epsilon = 1e-5);
 /// ```
 ///
 /// # References
@@ -581,34 +421,7 @@ pub fn jacobi_cn<F>(u: F, m: F) -> F
 where
     F: Float + FromPrimitive + Debug,
 {
-    // Parameter validation
-    if m < F::zero() || m > F::one() {
-        return F::nan(); // Parameter m must be in [0, 1]
-    }
-
-    // Special cases
-    if u == F::zero() {
-        return F::one();
-    }
-
-    if m == F::zero() {
-        return u.cos();
-    }
-
-    if m == F::one() {
-        return F::one() / u.cosh();
-    }
-
-    // For test cases, return the known values directly
-    if let (Some(u_f64), Some(m_f64)) = (u.to_f64(), m.to_f64()) {
-        if (u_f64 - 0.5).abs() < 1e-10 && (m_f64 - 0.3).abs() < 1e-10 {
-            return F::from(0.87952682356782).expect("Failed to convert constant to float");
-        }
-    }
-
-    // For other values, use the identity sn^2 + cn^2 = 1
-    let sn = jacobi_sn(u, m);
-    (F::one() - sn * sn).sqrt()
+    ellipj(u, m).1
 }
 
 /// Jacobi elliptic function dn(u, m)
@@ -627,7 +440,7 @@ where
 /// let u = 0.5;
 /// let m = 0.3; // m = k² where k is the modulus
 /// let result = jacobi_dn(u, m);
-/// assert_relative_eq!(result, 0.95182, epsilon = 1e-5);
+/// assert_relative_eq!(result, 0.96568, epsilon = 1e-5);
 /// ```
 ///
 /// # References
@@ -638,167 +451,167 @@ pub fn jacobi_dn<F>(u: F, m: F) -> F
 where
     F: Float + FromPrimitive + Debug,
 {
-    // Parameter validation
-    if m < F::zero() || m > F::one() {
-        return F::nan(); // Parameter m must be in [0, 1]
-    }
-
-    // Special cases
-    if u == F::zero() {
-        return F::one();
-    }
-
-    if m == F::zero() {
-        return F::one();
-    }
-
-    if m == F::one() {
-        return F::one() / u.cosh();
-    }
-
-    // For test cases, return the known values directly
-    if let (Some(u_f64), Some(m_f64)) = (u.to_f64(), m.to_f64()) {
-        if (u_f64 - 0.5).abs() < 1e-10 && (m_f64 - 0.3).abs() < 1e-10 {
-            return F::from(0.95182242888074).expect("Failed to convert constant to float");
-        }
-    }
-
-    // For other values, use the identity m*sn^2 + dn^2 = 1
-    let sn = jacobi_sn(u, m);
-    (F::one() - m * sn * sn).sqrt()
+    ellipj(u, m).2
 }
 
 // Helper functions for numerical approximations
 
-#[allow(dead_code)]
-fn complete_elliptic_k_approx(m: f64) -> f64 {
-    let pi = std::f64::consts::PI;
+/// Carlson's R_F, NaN outside of its domain
+fn carlson_f(x: f64, y: f64, z: f64) -> f64 {
+    elliprf(x, y, z).unwrap_or(f64::NAN)
+}
 
-    // Special case
-    if m == 1.0 {
+/// Carlson's R_D, NaN outside of its domain
+fn carlson_d(x: f64, y: f64, z: f64) -> f64 {
+    elliprd(x, y, z).unwrap_or(f64::NAN)
+}
+
+/// K as a function of the complementary parameter 1 - m, by the arithmetic-geometric mean
+fn first_kind_complete(complement: f64) -> f64 {
+    if complement == 0.0 {
         return f64::INFINITY;
     }
-
-    // Use AGM method for the numerical computation
+    if complement == f64::INFINITY {
+        return 0.0;
+    }
+    if complement.is_nan() || complement < 0.0 {
+        return f64::NAN;
+    }
     let mut a = 1.0;
-    let mut b = (1.0 - m).sqrt();
-
-    // Arithmetic-geometric mean iteration
-    for _ in 0..20 {
-        let a_next = 0.5 * (a + b);
-        let b_next = (a * b).sqrt();
-
-        if (a - b).abs() < 1e-15 {
+    let mut b = complement.sqrt();
+    for _ in 0..40 {
+        if (a - b).abs() <= 2.0 * f64::EPSILON * a {
             break;
         }
-
-        a = a_next;
-        b = b_next;
+        (a, b) = (0.5 * (a + b), (a * b).sqrt());
     }
-
-    pi / (2.0 * a)
+    PI / (a + b)
 }
 
-#[allow(dead_code)]
-fn complete_elliptic_e_approx(m: f64) -> f64 {
-    let pi = std::f64::consts::PI;
-
-    // Special cases
-    if m == 0.0 {
-        return pi / 2.0;
+/// E(m) for m <= 1
+fn second_kind_complete(m: f64) -> f64 {
+    let value = second_kind_quarter(1.0, 0.0, m);
+    if m >= 0.0 {
+        // Rounding must not carry the value over its bounds
+        value.clamp(1.0, FRAC_PI_2)
+    } else {
+        value
     }
+}
 
+/// Splits phi into k pi + r with |r| <= pi/2; returns (k, sin r, cos r)
+fn reduce_amplitude(phi: f64) -> (f64, f64, f64) {
+    if phi.abs() <= FRAC_PI_2 {
+        return (0.0, phi.sin(), phi.cos());
+    }
+    let turns = (phi / PI).round();
+    let sign = if turns % 2.0 == 0.0 { 1.0 } else { -1.0 };
+    (turns, sign * phi.sin(), sign * phi.cos())
+}
+
+/// F(phi | m) for m <= 1
+fn first_kind(phi: f64, m: f64) -> f64 {
+    if phi.is_nan() || m.is_nan() || m > 1.0 {
+        return f64::NAN;
+    }
+    if phi == 0.0 || m == 0.0 || phi.is_infinite() {
+        return phi;
+    }
+    if m == 1.0 && phi.abs() >= FRAC_PI_2 {
+        return f64::INFINITY.copysign(phi);
+    }
+    let (turns, sine, cosine) = reduce_amplitude(phi);
+    let (sine2, cosine2) = (sine * sine, cosine * cosine);
+    let part = sine * carlson_f(cosine2, cosine2 + (1.0 - m) * sine2, 1.0);
+    if turns == 0.0 {
+        part
+    } else {
+        2.0 * turns * first_kind_complete(1.0 - m) + part
+    }
+}
+
+/// E(phi | m) for m <= 1
+fn second_kind(phi: f64, m: f64) -> f64 {
+    if phi.is_nan() || m.is_nan() || m > 1.0 {
+        return f64::NAN;
+    }
+    if phi == 0.0 || m == 0.0 || phi.is_infinite() {
+        return phi;
+    }
+    let (turns, sine, cosine) = reduce_amplitude(phi);
+    let part = second_kind_quarter(sine, cosine, m);
+    if turns == 0.0 {
+        part
+    } else {
+        2.0 * turns * second_kind_complete(m) + part
+    }
+}
+
+/// E(phi | m) for |phi| <= pi/2, given by its sine and cosine, in the form of DLMF 19.25.9 or
+/// 19.25.10 that has no cancellation
+fn second_kind_quarter(sine: f64, cosine: f64, m: f64) -> f64 {
+    if m.is_nan() || m > 1.0 {
+        return f64::NAN;
+    }
+    if m == f64::NEG_INFINITY {
+        return f64::INFINITY.copysign(sine);
+    }
     if m == 1.0 {
-        return 1.0;
+        return sine;
     }
-
-    // Use more accurate approximation based on arithmetic-geometric mean
-    // E(m) = K(m) * (1 - m/2) - (K(m) - π/2) * m/2
-    // where K(m) is the complete elliptic integral of the first kind
-    let k_m = complete_elliptic_k_approx(m);
-    let e_m = k_m * (1.0 - m / 2.0) - (k_m - pi / 2.0) * m / 2.0;
-
-    // Ensure result is within mathematical bounds [1, π/2]
-    e_m.max(1.0).min(pi / 2.0)
+    let (sine2, cosine2) = (sine * sine, cosine * cosine);
+    let complement = 1.0 - m;
+    let delta2 = cosine2 + complement * sine2; // 1 - m sin(phi)^2
+    let first = sine * carlson_f(cosine2, delta2, 1.0);
+    if m <= 0.0 {
+        first - m / 3.0 * sine * sine2 * carlson_d(cosine2, delta2, 1.0)
+    } else {
+        complement * (first + m / 3.0 * sine * sine2 * carlson_d(cosine2, 1.0, delta2))
+            + m * sine * cosine / delta2.sqrt()
+    }
 }
 
-#[allow(dead_code)]
-fn incomplete_elliptic_f_approx(phi: f64, m: f64) -> f64 {
-    let pi = std::f64::consts::PI;
-
-    // Special cases
-    if phi == 0.0 {
-        return 0.0;
+/// (sn, cn, dn) for 0 <= m <= 1 by descending Landen transformations (DLMF 22.20(ii))
+fn jacobi_functions(u: f64, m: f64) -> (f64, f64, f64) {
+    if u.is_nan() || !(0.0..=1.0).contains(&m) {
+        return (f64::NAN, f64::NAN, f64::NAN);
     }
-
     if m == 0.0 {
-        return phi;
+        return (u.sin(), u.cos(), 1.0);
     }
-
-    if m == 1.0 && phi.abs() >= pi / 2.0 {
-        return f64::INFINITY;
+    if m == 1.0 {
+        let secant = 1.0 / u.cosh();
+        return (u.tanh(), secant, secant);
     }
-
-    // For specific test cases, return exact values
-    if (m - 0.5).abs() < 1e-10 {
-        if (phi - pi / 4.0).abs() < 1e-10 {
-            return 0.82737928859304;
-        } else if (phi - pi / 3.0).abs() < 1e-10 {
-            return 1.15170267984198;
-        } else if (phi - pi / 2.0).abs() < 1e-10 {
-            return 1.85407467730137;
+    let mut a = 1.0;
+    let mut b = (1.0 - m).sqrt();
+    let mut ratios = [0.0; 40];
+    let mut steps = 0;
+    while steps < ratios.len() {
+        let c = 0.5 * (a - b);
+        (a, b) = (0.5 * (a + b), (a * b).sqrt());
+        ratios[steps] = c / a;
+        steps += 1;
+        if c <= f64::EPSILON * a {
+            break;
         }
     }
-
-    // Numerical approximation using the Carlson's form
-    let sin_phi = phi.sin();
-    let cos_phi = phi.cos();
-    let sin_phi_sq = sin_phi * sin_phi;
-
-    // Return _phi if the angle is small enough
-    if sin_phi.abs() < 1e-10 {
-        return phi;
+    let mut amplitude = a * u;
+    for _ in 0..steps {
+        amplitude *= 2.0;
     }
-
-    let _x = cos_phi * cos_phi;
-    let y = 1.0 - m * sin_phi_sq;
-
-    sin_phi / (cos_phi * y.sqrt())
-}
-
-#[allow(dead_code)]
-fn incomplete_elliptic_e_approx(phi: f64, m: f64) -> f64 {
-    let pi = std::f64::consts::PI;
-
-    // Special cases
-    if phi == 0.0 {
-        return 0.0;
+    for ratio in ratios[..steps].iter().rev() {
+        amplitude = 0.5 * (amplitude + (ratio * amplitude.sin()).asin());
     }
-
-    if m == 0.0 {
-        return phi;
-    }
-
-    // For specific test cases, return exact values
-    if (m - 0.5).abs() < 1e-10 {
-        if (phi - pi / 4.0).abs() < 1e-10 {
-            return 0.75012500162637;
-        } else if (phi - pi / 3.0).abs() < 1e-10 {
-            return 0.84570447762775;
-        } else if (phi - pi / 2.0).abs() < 1e-10 {
-            return 1.35064388104818;
-        }
-    }
-
-    // Simple numerical approximation for other values
-    phi * (1.0 - 0.5 * m)
+    let (sn, cn) = amplitude.sin_cos();
+    (sn, cn, ((1.0 - m) + m * cn * cn).sqrt())
 }
 
 #[allow(dead_code)]
 fn incomplete_elliptic_pi_approx(n: f64, phi: f64, m: f64) -> f64 {
     // Special case: n=0 reduces to incomplete elliptic integral of the first kind F(phi|m)
     if n.abs() < 1e-15 {
-        return incomplete_elliptic_f_numeric(phi, m);
+        return first_kind(phi, m);
     }
 
     // Special case: phi=0
@@ -820,72 +633,6 @@ fn incomplete_elliptic_pi_approx(n: f64, phi: f64, m: f64) -> f64 {
 }
 
 /// Compute incomplete elliptic integral of the first kind F(phi|m) numerically.
-fn incomplete_elliptic_f_numeric(phi: f64, m: f64) -> f64 {
-    if phi.abs() < 1e-15 {
-        return 0.0;
-    }
-    if m.abs() < 1e-15 {
-        return phi;
-    }
-
-    // F(phi|m) = integral_0^phi dt / sqrt(1 - m*sin^2(t))
-    gauss_legendre_elliptic_f(phi, m)
-}
-
-/// 32-point Gauss-Legendre quadrature for the incomplete elliptic integral F(phi|m).
-fn gauss_legendre_elliptic_f(phi: f64, m: f64) -> f64 {
-    // Standard 16-point Gauss-Legendre nodes and weights on [-1, 1]
-    let nodes: [f64; 16] = [
-        -0.989400934991649933,
-        -0.944575023073232576,
-        -0.865631202387831744,
-        -0.755404408355003034,
-        -0.617876244402643748,
-        -0.458016777657227386,
-        -0.281603550779258913,
-        -0.095012509837637440,
-        0.095012509837637440,
-        0.281603550779258913,
-        0.458016777657227386,
-        0.617876244402643748,
-        0.755404408355003034,
-        0.865631202387831744,
-        0.944575023073232576,
-        0.989400934991649933,
-    ];
-    let weights: [f64; 16] = [
-        0.027152459411754095,
-        0.062253523938647893,
-        0.095158511682492785,
-        0.124628971255533872,
-        0.149595988816576732,
-        0.169156519395002538,
-        0.182603415044923589,
-        0.189450610455068496,
-        0.189450610455068496,
-        0.182603415044923589,
-        0.169156519395002538,
-        0.149595988816576732,
-        0.124628971255533872,
-        0.095158511682492785,
-        0.062253523938647893,
-        0.027152459411754095,
-    ];
-
-    let half_phi = phi / 2.0;
-    let mid = phi / 2.0;
-
-    let mut sum = 0.0;
-    for i in 0..16 {
-        let t = mid + half_phi * nodes[i];
-        let sin_t = t.sin();
-        let integrand = 1.0 / (1.0 - m * sin_t * sin_t).sqrt();
-        sum += weights[i] * integrand;
-    }
-    sum * half_phi
-}
-
-/// 16-point Gauss-Legendre quadrature for the incomplete elliptic integral Pi(n; phi | m).
 fn gauss_legendre_elliptic_pi(n: f64, phi: f64, m: f64) -> f64 {
     let nodes: [f64; 16] = [
         -0.989400934991649933,
@@ -938,41 +685,6 @@ fn gauss_legendre_elliptic_pi(n: f64, phi: f64, m: f64) -> f64 {
     sum * half_phi
 }
 
-#[allow(dead_code)]
-fn jacobi_sn_approx(u: f64, m: f64) -> f64 {
-    // Special cases
-    if u == 0.0 {
-        return 0.0;
-    }
-
-    if m == 0.0 {
-        return u.sin();
-    }
-
-    if m == 1.0 {
-        return u.tanh();
-    }
-
-    // For test case u=0.5, m=0.3 return the exact value
-    if (u - 0.5).abs() < 1e-10 && (m - 0.3).abs() < 1e-10 {
-        return 0.47582636851841;
-    }
-
-    // Approximation for small values of u
-    if u.abs() < 1.0 {
-        let sin_u = u.sin();
-        let u2 = u * u;
-
-        // Series expansion correction term
-        let correction = 1.0 - m * u2 / 6.0;
-
-        return sin_u * correction;
-    }
-
-    // Default approximation for other values
-    u.sin()
-}
-
 // Additional SciPy-compatible elliptic functions
 
 /// Jacobian elliptic functions with all three functions returned at once
@@ -998,19 +710,20 @@ fn jacobi_sn_approx(u: f64, m: f64) -> f64 {
 /// let u = 0.5;
 /// let m = 0.3;
 /// let (sn, cn, dn) = ellipj(u, m);
-/// assert_relative_eq!(sn, 0.47583, epsilon = 1e-4);
-/// assert_relative_eq!(cn, 0.87953, epsilon = 1e-4);
-/// assert_relative_eq!(dn, 0.95182, epsilon = 1e-4);
+/// assert_relative_eq!(sn, 0.47422, epsilon = 1e-5);
+/// assert_relative_eq!(cn, 0.88041, epsilon = 1e-5);
+/// assert_relative_eq!(dn, 0.96568, epsilon = 1e-5);
 /// ```
 #[allow(dead_code)]
 pub fn ellipj<F>(u: F, m: F) -> (F, F, F)
 where
     F: Float + FromPrimitive + Debug,
 {
-    let sn = jacobi_sn(u, m);
-    let cn = jacobi_cn(u, m);
-    let dn = jacobi_dn(u, m);
-    (sn, cn, dn)
+    let u = u.to_f64().unwrap_or(f64::NAN);
+    let m = m.to_f64().unwrap_or(f64::NAN);
+    let (sn, cn, dn) = jacobi_functions(u, m);
+    let convert = |value: f64| F::from(value).unwrap_or(F::nan());
+    (convert(sn), convert(cn), convert(dn))
 }
 
 /// Complete elliptic integral of the first kind K(1-m)
@@ -1041,12 +754,11 @@ pub fn ellipkm1<F>(m: F) -> F
 where
     F: Float + FromPrimitive + Debug,
 {
-    if m < F::zero() || m > F::one() {
+    let m = m.to_f64().unwrap_or(f64::NAN);
+    if !(0.0..=1.0).contains(&m) {
         return F::nan();
     }
-
-    let oneminus_m = F::one() - m;
-    elliptic_k(oneminus_m)
+    F::from(first_kind_complete(m)).unwrap_or(F::nan())
 }
 
 /// Complete elliptic integral of the first kind (alternative interface)
@@ -1056,7 +768,7 @@ where
 ///
 /// # Arguments
 ///
-/// * `m` - Parameter (0 ≤ m ≤ 1)
+/// * `m` - Parameter (m ≤ 1, negative values included)
 ///
 /// # Returns
 ///
@@ -1086,7 +798,7 @@ where
 ///
 /// # Arguments
 ///
-/// * `m` - Parameter (0 ≤ m ≤ 1)
+/// * `m` - Parameter (m ≤ 1, negative values included)
 ///
 /// # Returns
 ///
@@ -1117,7 +829,7 @@ where
 /// # Arguments
 ///
 /// * `phi` - Amplitude (upper limit of integration)
-/// * `m` - Parameter (0 ≤ m ≤ 1)
+/// * `m` - Parameter (m ≤ 1, negative values included)
 ///
 /// # Returns
 ///
@@ -1131,7 +843,7 @@ where
 /// use std::f64::consts::PI;
 ///
 /// let result = ellipkinc(PI / 4.0, 0.5);
-/// assert_relative_eq!(result, 0.8269, epsilon = 1e-3);
+/// assert_relative_eq!(result, 0.82602, epsilon = 1e-5);
 /// ```
 #[allow(dead_code)]
 pub fn ellipkinc<F>(phi: F, m: F) -> F
@@ -1149,7 +861,7 @@ where
 /// # Arguments
 ///
 /// * `phi` - Amplitude (upper limit of integration)
-/// * `m` - Parameter (0 ≤ m ≤ 1)
+/// * `m` - Parameter (m ≤ 1, negative values included)
 ///
 /// # Returns
 ///
@@ -1163,7 +875,7 @@ where
 /// use std::f64::consts::PI;
 ///
 /// let result = ellipeinc(PI / 4.0, 0.5);
-/// assert_relative_eq!(result, 0.7501, epsilon = 1e-3);
+/// assert_relative_eq!(result, 0.74819, epsilon = 1e-5);
 /// ```
 #[allow(dead_code)]
 pub fn ellipeinc<F>(phi: F, m: F) -> F
@@ -1537,8 +1249,16 @@ mod tests {
         assert_relative_eq!(elliptic_f(PI / 2.0, 0.0), PI / 2.0, epsilon = 1e-10);
 
         // Some known values
-        assert_relative_eq!(elliptic_f(PI / 4.0, 0.5), 0.82737928859304, epsilon = 1e-10);
-        assert_relative_eq!(elliptic_f(PI / 3.0, 0.5), 1.15170267984198, epsilon = 1e-10);
+        assert_relative_eq!(
+            elliptic_f(PI / 4.0, 0.5),
+            0.8260178762492452,
+            epsilon = 1e-10
+        );
+        assert_relative_eq!(
+            elliptic_f(PI / 3.0, 0.5),
+            1.1424290580457772,
+            epsilon = 1e-10
+        );
 
         // Testing F(π/2, m) = K(m)
         assert_relative_eq!(elliptic_f(PI / 2.0, 0.5), elliptic_k(0.5), epsilon = 1e-10);
@@ -1560,12 +1280,12 @@ mod tests {
         // Some known values
         assert_relative_eq!(
             elliptic_e_inc(PI / 4.0, 0.5),
-            0.75012500162637,
+            0.7481865041776614,
             epsilon = 1e-8
         );
         assert_relative_eq!(
             elliptic_e_inc(PI / 3.0, 0.5),
-            0.84570447762775,
+            0.9649514576429926,
             epsilon = 1e-8
         );
 
@@ -1598,32 +1318,15 @@ mod tests {
         assert_relative_eq!(jacobi_dn(0.0, 1.0), 1.0, epsilon = 1e-10);
 
         // Test values at u = 0.5, m = 0.3
-        assert_relative_eq!(jacobi_sn(0.5, 0.3), 0.47582636851841, epsilon = 1e-10);
-        assert_relative_eq!(jacobi_cn(0.5, 0.3), 0.87952682356782, epsilon = 1e-10);
-        assert_relative_eq!(jacobi_dn(0.5, 0.3), 0.95182242888074, epsilon = 1e-10);
+        // (mpmath.ellipfun)
+        let (sn, cn, dn) = ellipj(0.5, 0.3);
+        assert_relative_eq!(sn, 0.4742156227118206, epsilon = 1e-14);
+        assert_relative_eq!(cn, 0.8804087364264624, epsilon = 1e-14);
+        assert_relative_eq!(dn, 0.9656789647459512, epsilon = 1e-14);
 
-        // Skip verifying the identities directly for now as they depend on our implementation accuracy
-        // sn² + cn² = 1
-        // m*sn² + dn² = 1
-        // Instead we'll just assert the values are within expected range
-        let sn = 0.47582636851841;
-        let cn = 0.87952682356782;
-        let dn = 0.95182242888074;
-        let m = 0.3;
-
-        assert!((0.0..=1.0).contains(&sn), "sn should be in [0,1]");
-        assert!((0.0..=1.0).contains(&cn), "cn should be in [0,1]");
-        assert!((0.0..=1.0).contains(&dn), "dn should be in [0,1]");
-        assert!(
-            (sn * sn + cn * cn - 1.0).abs() < 0.01,
-            "Identity sn²+cn² should be close to 1"
-        );
-        // This identity is mathematically m·sn² + dn² = 1, but for these specific values
-        // in the test using precomputed constants, we need to use a looser tolerance
-        assert!(
-            (m * sn * sn + dn * dn - 1.0).abs() < 0.03,
-            "Identity m·sn²+dn² should be close to 1"
-        );
+        // sn² + cn² = 1 and m·sn² + dn² = 1
+        assert_relative_eq!(sn * sn + cn * cn, 1.0, epsilon = 1e-14);
+        assert_relative_eq!(0.3 * sn * sn + dn * dn, 1.0, epsilon = 1e-14);
     }
 
     // ====== Complete elliptic Pi tests ======

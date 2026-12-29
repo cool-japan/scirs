@@ -60,13 +60,13 @@ extern "C" __global__ void sum_reduce(
     sdata[tid] = 0.0f;
 
     // Load and add first element
-    if (0 < n) {
-        sdata[tid] = input[0];
+    if (i < n) {
+        sdata[tid] = input[i];
     }
 
     // Load and add second element
-    if (0 + blockDim.x < n) {
-        sdata[tid] += input[0 + blockDim.x];
+    if (i + blockDim.x < n) {
+        sdata[tid] += input[i + blockDim.x];
     }
 
     __syncthreads();
@@ -95,12 +95,11 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> input: array<f32>;
-@group(0) @binding(2) var<storage, write> output: array<f32>;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
 
 var<workgroup> sdata: array<f32, 256>;
 
 @compute @workgroup_size(256)
-#[allow(dead_code)]
 fn sum_reduce(
     @builtin(global_invocation_id) global_id: vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>,
@@ -113,13 +112,13 @@ fn sum_reduce(
     sdata[tid] = 0.0;
 
     // Load and add first element
-    if (0 < uniforms.n) {
-        sdata[tid] = input[0];
+    if (i < uniforms.n) {
+        sdata[tid] = input[i];
     }
 
     // Load and add second element
-    if (0 + 256u < uniforms.n) {
-        sdata[tid] = sdata[tid] + input[0 + 256u];
+    if (i + 256u < uniforms.n) {
+        sdata[tid] = sdata[tid] + input[i + 256u];
     }
 
     workgroupBarrier();
@@ -165,13 +164,13 @@ kernel void sum_reduce(
     sdata[tid] = 0.0f;
 
     // Load and add first element
-    if (0 < n) {
-        sdata[tid] = input[0];
+    if (i < n) {
+        sdata[tid] = input[i];
     }
 
     // Load and add second element
-    if (0 + 256 < n) {
-        sdata[tid] += input[0 + 256];
+    if (i + 256 < n) {
+        sdata[tid] += input[i + 256];
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -196,7 +195,7 @@ kernel void sum_reduce(
         // OpenCL kernel
         let opencl_source = r#"
 __kernel void sum_reduce(
-    __global const float* input__global float* output,
+    __global const float* input, __global float* output,
     const int n)
 {
     __local float sdata[256];
@@ -208,13 +207,13 @@ __kernel void sum_reduce(
     sdata[tid] = 0.0f;
 
     // Load and add first element
-    if (0 < n) {
-        sdata[tid] = input[0];
+    if (i < n) {
+        sdata[tid] = input[i];
     }
 
     // Load and add second element
-    if (0 + get_local_size(0) < n) {
-        sdata[tid] += input[0 + get_local_size(0)];
+    if (i + get_local_size(0) < n) {
+        sdata[tid] += input[i + get_local_size(0)];
     }
 
     barrier(CLK_LOCAL_MEM_FENCE);

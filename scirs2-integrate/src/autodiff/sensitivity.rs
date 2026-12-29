@@ -7,11 +7,103 @@ use crate::common::IntegrateFloat;
 use crate::error::{IntegrateError, IntegrateResult};
 use crate::ode::{solve_ivp, ODEOptions};
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
-use scirs2_core::random::{Rng, RngExt};
+use scirs2_core::random::digital_net::{digits_to_unit, DigitalNet};
+use scirs2_core::random::{rngs::StdRng, RngExt, SeedableRng};
 use std::collections::HashMap;
 
 // Type alias for complex return type
 type SensitivityResult<F> = IntegrateResult<(HashMap<usize, Array1<F>>, HashMap<usize, Array1<F>>)>;
+
+/// Solution of an initial value problem at the given times, one row per time
+///
+/// The times must rise and lie between the start time and the end time.
+fn solve_at<F, Sys>(
+    system: Sys,
+    y0: Array1<F>,
+    t_span: (F, F),
+    times: ArrayView1<F>,
+    options: &Option<ODEOptions<F>>,
+) -> IntegrateResult<Array2<F>>
+where
+    F: IntegrateFloat + std::default::Default,
+    Sys: Fn(F, ArrayView1<F>) -> Array1<F> + Clone,
+{
+    let mut solution = Array2::zeros((times.len(), y0.len()));
+    let mut time = t_span.0;
+    let mut state = y0;
+    for (i, &next) in times.iter().enumerate() {
+        if !(next >= time && next <= t_span.1) {
+            return Err(IntegrateError::ValueError(format!(
+                "evaluation times must rise from {} to {} at most, got {next} after {time}",
+                t_span.0, t_span.1
+            )));
+        }
+        if next > time {
+            let part = solve_ivp(system.clone(), [time, next], state, options.clone())?;
+            if !part.success {
+                return Err(IntegrateError::ConvergenceError(
+                    part.message.unwrap_or_else(|| {
+                        format!("the integration stopped before the time {next}")
+                    }),
+                ));
+            }
+            state = part.y.last().cloned().ok_or_else(|| {
+                IntegrateError::ComputationError("the solver returned no state".to_string())
+            })?;
+            time = next;
+        }
+        solution.row_mut(i).assign(&state);
+    }
+    Ok(solution)
+}
+
+/// Two independent samples of the parameters: the first and the second half of
+/// the coordinates of a randomly scrambled Sobol' sequence
+fn sample_pair<F: IntegrateFloat>(
+    bounds: &[(F, F)],
+    n_samples: usize,
+    seed: Option<u64>,
+) -> IntegrateResult<(Array2<F>, Array2<F>)> {
+    if n_samples < 2 {
+        return Err(IntegrateError::ValueError(
+            "at least two samples are necessary".to_string(),
+        ));
+    }
+    let mut net = DigitalNet::sobol(2 * bounds.len())
+        .map_err(|e| IntegrateError::ValueError(e.to_string()))?;
+    let seed = seed.unwrap_or_else(scirs2_core::random::random::<u64>);
+    net.scramble(&mut StdRng::seed_from_u64(seed));
+    let half = |first: usize| {
+        Array2::from_shape_fn((n_samples, bounds.len()), |(i, j)| {
+            let (low, high) = bounds[j];
+            let u = digits_to_unit(net.digits(i as u64, first + j));
+            low + (high - low) * F::from(u).unwrap_or_else(F::zero)
+        })
+    };
+    Ok((half(0), half(bounds.len())))
+}
+
+/// Variance-based indices of one parameter: `(first order, total)`
+///
+/// `y_c` belongs to the sample B with the parameter taken from A. First order:
+/// the estimator of Saltelli et al. (2010); total: the one of Jansen (1999). A
+/// constant output has the indices zero.
+fn variance_indices<F: IntegrateFloat>(y_a: &[F], y_b: &[F], y_c: &[F]) -> (F, F) {
+    let n = F::from(y_a.len()).unwrap_or_else(F::one);
+    let two = F::one() + F::one();
+    let all = || y_a.iter().chain(y_b);
+    let mean = all().fold(F::zero(), |sum, &y| sum + y) / (two * n);
+    let variance = all().fold(F::zero(), |sum, &y| sum + (y - mean) * (y - mean)) / (two * n);
+    if variance <= (F::epsilon() * mean).powi(2) {
+        return (F::zero(), F::zero());
+    }
+    let (mut first, mut total) = (F::zero(), F::zero());
+    for ((&a, &b), &c) in y_a.iter().zip(y_b).zip(y_c) {
+        first += (a - mean) * (c - b);
+        total += (b - c) * (b - c);
+    }
+    (first / (n * variance), total / (two * n * variance))
+}
 
 /// Parameter sensitivity information
 #[derive(Clone)]
@@ -97,6 +189,9 @@ impl<F: IntegrateFloat> SensitivityAnalysis<F> {
 }
 
 /// Compute sensitivities using forward sensitivity analysis
+///
+/// The solution and all sensitivities are given at the times `t_eval`, or, if
+/// there are none, at the steps of the solver for the nominal parameters.
 #[allow(dead_code)]
 pub fn compute_sensitivities<F, SysFunc, ParamFunc>(
     system: SysFunc,
@@ -105,7 +200,7 @@ pub fn compute_sensitivities<F, SysFunc, ParamFunc>(
     nominal_params: ArrayView1<F>,
     y0: ArrayView1<F>,
     t_span: (F, F),
-    _t_eval: Option<ArrayView1<F>>,
+    t_eval: Option<ArrayView1<F>>,
     options: Option<ODEOptions<F>>,
 ) -> IntegrateResult<SensitivityAnalysis<F>>
 where
@@ -123,16 +218,26 @@ where
     }
 
     // Solve nominal system
-    let opts = options.clone().unwrap_or_default();
-
-    let nominal_result = solve_ivp(
-        |t, y| system(t, y, nominal_params),
-        [t_span.0, t_span.1],
+    let nominal_system = |t: F, y: ArrayView1<F>| system(t, y, nominal_params);
+    let t_points = match t_eval {
+        Some(times) => times.to_owned(),
+        None => Array1::from_vec(
+            solve_ivp(
+                nominal_system,
+                [t_span.0, t_span.1],
+                y0.to_owned(),
+                options.clone(),
+            )?
+            .t,
+        ),
+    };
+    let nominal_solution = solve_at(
+        nominal_system,
         y0.to_owned(),
-        Some(opts),
+        t_span,
+        t_points.view(),
+        &options,
     )?;
-
-    let t_points = nominal_result.t.clone();
 
     // Compute sensitivities for each parameter
     let mut sensitivities = Vec::new();
@@ -163,11 +268,12 @@ where
             let f = system_clone(t, y, params.view());
 
             // Compute ∂f/∂y using finite differences
-            let eps = F::from(1e-8).expect("Failed to convert constant to float");
+            let step = |x: F| F::epsilon().sqrt() * x.abs().max(F::one());
             let mut df_dy = Array2::zeros((n_states, n_states));
 
             for j in 0..n_states {
                 let mut y_pert = y.to_owned();
+                let eps = step(y[j]);
                 y_pert[j] += eps;
                 let f_pert = system_clone(t, y_pert.view(), params.view());
 
@@ -178,6 +284,7 @@ where
 
             // Compute ∂f/∂p for the current parameter
             let mut params_pert = params.to_owned();
+            let eps = step(params[param_idx]);
             params_pert[param_idx] += eps;
             let f_pert = system_clone(t, y, params_pert.view());
             let df_dp = (f_pert - &f) / eps;
@@ -198,42 +305,23 @@ where
         };
 
         // Solve augmented system
-        let aug_opts = options.clone().unwrap_or_default();
-
-        let aug_result = solve_ivp(
-            augmented_system,
-            [t_span.0, t_span.1],
-            y0_aug,
-            Some(aug_opts),
-        )?;
-
-        // Extract sensitivity matrix
-        let aug_time = aug_result.t.len();
-        let mut sensitivity = Array2::zeros((aug_time, n_states));
-        for (i, sol) in aug_result.y.iter().enumerate() {
-            let s = sol.slice(scirs2_core::ndarray::s![n_states..]);
-            sensitivity.row_mut(i).assign(&s);
-        }
+        let augmented = solve_at(augmented_system, y0_aug, t_span, t_points.view(), &options)?;
+        let sensitivity = augmented
+            .slice(scirs2_core::ndarray::s![.., n_states..])
+            .to_owned();
 
         sensitivities.push(ParameterSensitivity {
             name: param_name.clone(),
             index: param_idx,
             nominal_value: nominal_params[param_idx],
             sensitivity,
-            t_eval: Array1::from_vec(aug_result.t.clone()),
+            t_eval: t_points.clone(),
         });
-    }
-
-    // Convert Vec<Array1<F>> to Array2<F>
-    let n_points = nominal_result.t.len();
-    let mut nominal_solution = Array2::zeros((n_points, n_states));
-    for (i, sol) in nominal_result.y.iter().enumerate() {
-        nominal_solution.row_mut(i).assign(sol);
     }
 
     Ok(SensitivityAnalysis {
         nominal_solution,
-        t_eval: Array1::from_vec(t_points),
+        t_eval: t_points,
         sensitivities,
         first_order_indices: None,
         total_indices: None,
@@ -305,6 +393,10 @@ impl<F: IntegrateFloat> SobolAnalysis<F> {
     }
 
     /// Compute Sobol indices
+    ///
+    /// `n_samples (n + 2)` evaluations of the model for `n` parameters that are
+    /// uniformly distributed within their bounds. Take a power of two for
+    /// `n_samples`.
     pub fn compute_indices<Func>(
         &self,
         model: Func,
@@ -320,39 +412,26 @@ impl<F: IntegrateFloat> SobolAnalysis<F> {
             ));
         }
 
-        // Generate quasi-random samples using Sobol sequence
-        let sample_matrix_a = self.generate_sample_matrix();
-        let sample_matrix_b = self.generate_sample_matrix();
-
-        // Evaluate model at base samples
-        let y_a = SobolAnalysis::<F>::evaluate_model(&model, &sample_matrix_a)?;
-        let y_b = SobolAnalysis::<F>::evaluate_model(&model, &sample_matrix_b)?;
-
-        // Compute variance
-        let var_y = SobolAnalysis::<F>::compute_variance(&y_a, &y_b, self.n_samples);
+        let (a, b) = sample_pair(&self.param_bounds, self.n_samples, self.seed)?;
+        let evaluate = |points: &Array2<F>| {
+            points
+                .rows()
+                .into_iter()
+                .map(&model)
+                .collect::<IntegrateResult<Vec<F>>>()
+        };
+        let y_a = evaluate(&a)?;
+        let y_b = evaluate(&b)?;
 
         let mut first_order = HashMap::new();
         let mut total = HashMap::new();
-
-        // Compute indices for each parameter
         for (i, name) in param_names.iter().enumerate() {
-            // Create matrix C_i where column i comes from B, rest from A
-            let sample_matrix_ci = self.create_mixed_matrix(&sample_matrix_a, &sample_matrix_b, i);
-            let y_ci = SobolAnalysis::<F>::evaluate_model(&model, &sample_matrix_ci)?;
-
-            // First-order index: S_i = V(E(Y|X_i)) / V(Y)
-            let s_i = SobolAnalysis::<F>::compute_first_order_index(
-                &y_a,
-                &y_b,
-                &y_ci,
-                var_y,
-                self.n_samples,
-            );
-            first_order.insert(name.clone(), s_i);
-
-            // Total index: S_Ti = 1 - V(E(Y|X_~i)) / V(Y)
-            let s_ti = SobolAnalysis::<F>::compute_total_index(&y_a, &y_ci, var_y, self.n_samples);
-            total.insert(name.clone(), s_ti);
+            let mut mixed = b.clone();
+            mixed.column_mut(i).assign(&a.column(i));
+            let (first, all) = variance_indices(&y_a, &y_b, &evaluate(&mixed)?);
+            // The estimates may leave the range of the indices a little.
+            first_order.insert(name.clone(), first.max(F::zero()).min(F::one()));
+            total.insert(name.clone(), all.max(F::zero()).min(F::one()));
         }
 
         Ok(SobolIndices {
@@ -361,109 +440,14 @@ impl<F: IntegrateFloat> SobolAnalysis<F> {
             second_order: None,
         })
     }
-
-    /// Generate sample matrix using quasi-random sequences
-    fn generate_sample_matrix(&self) -> Vec<Array1<F>> {
-        let n_params = self.param_bounds.len();
-        let mut samples = Vec::with_capacity(self.n_samples);
-
-        // Simple uniform random sampling (should use Sobol sequence for better coverage)
-        for i in 0..self.n_samples {
-            let mut sample = Array1::zeros(n_params);
-            for j in 0..n_params {
-                let (low, high) = self.param_bounds[j];
-                let u = F::from(i).expect("Failed to convert to float")
-                    / F::from(self.n_samples - 1).expect("Failed to convert to float");
-                sample[j] = low + (high - low) * u;
-            }
-            samples.push(sample);
-        }
-
-        samples
-    }
-
-    /// Evaluate model at all sample points
-    fn evaluate_model<Func>(model: &Func, samples: &[Array1<F>]) -> IntegrateResult<Vec<F>>
-    where
-        Func: Fn(ArrayView1<F>) -> IntegrateResult<F> + Sync + Send,
-    {
-        // Evaluate _model at each sample point
-        let mut results = Vec::with_capacity(samples.len());
-        for sample in samples {
-            results.push(model(sample.view())?);
-        }
-        Ok(results)
-    }
-
-    /// Create mixed sample matrix for computing indices
-    fn create_mixed_matrix(
-        &self,
-        matrix_a: &[Array1<F>],
-        matrix_b: &[Array1<F>],
-        param_idx: usize,
-    ) -> Vec<Array1<F>> {
-        let mut mixed = Vec::with_capacity(self.n_samples);
-
-        for i in 0..self.n_samples {
-            let mut sample = matrix_a[i].clone();
-            sample[param_idx] = matrix_b[i][param_idx];
-            mixed.push(sample);
-        }
-
-        mixed
-    }
-
-    /// Compute variance of model outputs
-    fn compute_variance(y_a: &[F], y_b: &[F], n_samples: usize) -> F {
-        let n = F::from(n_samples).expect("Failed to convert to float");
-        let mut sum = F::zero();
-        let mut sum_sq = F::zero();
-
-        for i in 0..n_samples {
-            let y = (y_a[i] + y_b[i]) / F::from(2.0).expect("Failed to convert constant to float");
-            sum += y;
-            sum_sq += y * y;
-        }
-
-        let mean = sum / n;
-        sum_sq / n - mean * mean
-    }
-
-    /// Compute first-order Sobol index
-    fn compute_first_order_index(
-        y_a: &[F],
-        y_b: &[F],
-        y_ci: &[F],
-        var_y: F,
-        n_samples: usize,
-    ) -> F {
-        let n = F::from(n_samples).expect("Failed to convert to float");
-        let mut sum = F::zero();
-
-        for i in 0..n_samples {
-            sum += y_b[i] * (y_ci[i] - y_a[i]);
-        }
-
-        let v_i = sum / n;
-        (v_i / var_y).max(F::zero()).min(F::one())
-    }
-
-    /// Compute total Sobol index
-    fn compute_total_index(y_a: &[F], y_ci: &[F], var_y: F, n_samples: usize) -> F {
-        let n = F::from(n_samples).expect("Failed to convert to float");
-        let mut sum = F::zero();
-
-        for i in 0..n_samples {
-            let diff = y_a[i] - y_ci[i];
-            sum += diff * diff;
-        }
-
-        let e_i = sum / (F::from(2.0).expect("Failed to convert constant to float") * n);
-        (e_i / var_y).max(F::zero()).min(F::one())
-    }
 }
 
 /// Extended Fourier Amplitude Sensitivity Test (eFAST)
+///
+/// Saltelli, Tarantola and Chan (1999): the parameters move along a curve
+/// `x_j = 1/2 + asin(sin(w_j s)) / pi`, one of them with a high frequency. Its first
+/// order index is the share of the variance of the model at this frequency and
+/// its harmonics.
 pub struct EFAST<F: IntegrateFloat> {
     /// Number of samples
     n_samples: usize,
@@ -474,7 +458,7 @@ pub struct EFAST<F: IntegrateFloat> {
 }
 
 impl<F: IntegrateFloat> EFAST<F> {
-    /// Create a new eFAST analysis
+    /// Create a new eFAST analysis with `n_samples` points per parameter
     pub fn new(n_samples: usize, param_bounds: Vec<(F, F)>) -> Self {
         EFAST {
             n_samples,
@@ -483,13 +467,18 @@ impl<F: IntegrateFloat> EFAST<F> {
         }
     }
 
-    /// Set interference factor
+    /// Set interference factor: the number of harmonics that are added up
     pub fn with_interference_factor(&mut self, factor: usize) -> &mut Self {
         self.interference_factor = factor;
         self
     }
 
-    /// Compute sensitivity indices using eFAST
+    /// Compute the first order indices of all parameters
+    ///
+    /// # Errors
+    ///
+    /// If there are not more than `4 m^2` samples for the interference factor `m`:
+    /// the frequencies of the parameters could not be told apart.
     pub fn compute_indices<Func>(
         &self,
         model: Func,
@@ -504,88 +493,82 @@ impl<F: IntegrateFloat> EFAST<F> {
                 "Number of parameter _names must match bounds".to_string(),
             ));
         }
-
-        let mut indices = HashMap::new();
-        let omega_max = (self.n_samples - 1) / (2 * self.interference_factor);
-
-        // Compute indices for each parameter
-        for (i, name) in param_names.iter().enumerate() {
-            let omega_i = omega_max;
-            let samples = self.generate_samples(i, omega_i);
-
-            // Evaluate model
-            let mut y_values = Vec::with_capacity(self.n_samples);
-            for sample in &samples {
-                y_values.push(model(sample.view())?);
-            }
-
-            // Compute Fourier coefficients
-            let sensitivity = self.compute_fourier_sensitivity(&y_values, omega_i);
-            indices.insert(name.clone(), sensitivity);
+        let harmonics = self.interference_factor;
+        if harmonics == 0 || self.n_samples <= 4 * harmonics * harmonics {
+            return Err(IntegrateError::ValueError(format!(
+                "eFAST needs more than {} samples and a positive interference factor",
+                4 * harmonics * harmonics
+            )));
         }
 
+        let omega = (self.n_samples - 1) / (2 * harmonics);
+        let mut indices = HashMap::new();
+        for (i, name) in param_names.iter().enumerate() {
+            let mut y_values = Vec::with_capacity(self.n_samples);
+            for sample in self.generate_samples(i, omega) {
+                y_values.push(model(sample.view())?);
+            }
+            indices.insert(name.clone(), self.first_order(&y_values, omega));
+        }
         Ok(indices)
     }
 
     /// Generate parameter samples using search curve
-    fn generate_samples(&self, _param_index: usize, omega: usize) -> Vec<Array1<F>> {
-        let n_params = self.param_bounds.len();
-        let mut samples = Vec::with_capacity(self.n_samples);
-
-        for k in 0..self.n_samples {
-            let s = F::from(k).expect("Failed to convert to float")
-                / F::from(self.n_samples).expect("Failed to convert to float");
-            let mut sample = Array1::zeros(n_params);
-
-            for j in 0..n_params {
-                let (low, high) = self.param_bounds[j];
-
-                if j == _param_index {
-                    // Use higher frequency for parameter of interest
-                    let angle = F::from(2.0 * std::f64::consts::PI * omega as f64)
-                        .expect("Failed to convert to float")
-                        * s;
-                    let x = (F::one() + angle.sin())
-                        / F::from(2.0).expect("Failed to convert constant to float");
-                    sample[j] = low + (high - low) * x;
-                } else {
-                    // Use lower frequencies for other parameters
-                    let omega_j = if j < _param_index { j + 1 } else { j };
-                    let angle = F::from(2.0 * std::f64::consts::PI * omega_j as f64)
-                        .expect("Failed to convert to float")
-                        * s;
-                    let x = (F::one() + angle.sin())
-                        / F::from(2.0).expect("Failed to convert constant to float");
-                    sample[j] = low + (high - low) * x;
-                }
+    fn generate_samples(&self, param_index: usize, omega: usize) -> Vec<Array1<F>> {
+        // The other parameters share the frequencies up to this one.
+        let highest = (omega / (2 * self.interference_factor)).max(1);
+        let others = self.param_bounds.len().saturating_sub(1);
+        let frequency = |j: usize| {
+            if j == param_index {
+                return omega;
             }
-
-            samples.push(sample);
-        }
-
-        samples
+            let rank = if j < param_index { j } else { j - 1 };
+            if highest >= others && others > 1 {
+                1 + rank * (highest - 1) / (others - 1)
+            } else {
+                1 + rank % highest
+            }
+        };
+        (0..self.n_samples)
+            .map(|k| {
+                Array1::from_shape_fn(self.param_bounds.len(), |j| {
+                    let (low, high) = self.param_bounds[j];
+                    // The phase is a different one for each parameter, so that
+                    // equal frequencies do not give equal parameters.
+                    let turns = (frequency(j) * k) as f64 / self.n_samples as f64
+                        + (j as f64 * 0.618_033_988_749_894_9).fract();
+                    let angle = 2.0 * std::f64::consts::PI * turns;
+                    let x = 0.5 + angle.sin().asin() / std::f64::consts::PI;
+                    low + (high - low) * F::from(x).unwrap_or_else(F::zero)
+                })
+            })
+            .collect()
     }
 
-    /// Compute Fourier-based sensitivity
-    fn compute_fourier_sensitivity(&self, y_values: &[F], omega: usize) -> F {
-        let n = self.n_samples;
-        let mut a_omega = F::zero();
-        let mut b_omega = F::zero();
-
-        for (k, y_value) in y_values.iter().enumerate().take(n) {
-            let angle = F::from(2.0 * std::f64::consts::PI * omega as f64 * k as f64 / n as f64)
-                .expect("Failed to convert to float");
-            a_omega += *y_value * angle.cos();
-            b_omega += *y_value * angle.sin();
+    /// Share of the variance at the frequency and its harmonics
+    fn first_order(&self, y_values: &[F], omega: usize) -> F {
+        let n = y_values.len();
+        let y: Vec<f64> = y_values
+            .iter()
+            .map(|y| y.to_f64().unwrap_or(f64::NAN))
+            .collect();
+        let mean = y.iter().sum::<f64>() / n as f64;
+        let variance = y.iter().map(|y| (y - mean).powi(2)).sum::<f64>() / n as f64;
+        if variance <= (f64::EPSILON * mean).powi(2) {
+            return F::zero();
         }
-
-        a_omega *= F::from(2.0).expect("Failed to convert constant to float")
-            / F::from(n).expect("Failed to convert to float");
-        b_omega *= F::from(2.0).expect("Failed to convert constant to float")
-            / F::from(n).expect("Failed to convert to float");
-
-        // Return normalized sensitivity
-        (a_omega * a_omega + b_omega * b_omega).sqrt()
+        let mut part = 0.0;
+        for harmonic in 1..=self.interference_factor {
+            let (mut cosine, mut sine) = (0.0, 0.0);
+            for (k, y) in y.iter().enumerate() {
+                let turns = (harmonic * omega * k % n) as f64 / n as f64;
+                let (s, c) = (2.0 * std::f64::consts::PI * turns).sin_cos();
+                cosine += (y - mean) * c;
+                sine += (y - mean) * s;
+            }
+            part += 2.0 * (cosine * cosine + sine * sine) / (n * n) as f64;
+        }
+        F::from(part / variance).unwrap_or_else(F::nan)
     }
 }
 
@@ -664,36 +647,25 @@ impl<F: IntegrateFloat + std::default::Default> SobolSensitivity<F> {
     }
 
     /// Generate Sobol sample matrices
+    ///
+    /// Two independent samples from one randomly scrambled Sobol' sequence with
+    /// twice as many coordinates as parameters.
+    ///
+    /// # Panics
+    ///
+    /// If there are fewer than two samples, or not 1 to 10,600 parameters.
     pub fn generate_samples(&self) -> (Array2<F>, Array2<F>) {
-        use scirs2_core::random::{Rng, RngExt};
-        let mut rng = scirs2_core::random::rng();
-
-        // Generate base sample matrix A
-        let mut a_matrix = Array2::zeros((self.n_samples, self.n_params));
-        for i in 0..self.n_samples {
-            for j in 0..self.n_params {
-                let (lower, upper) = self.param_bounds[j];
-                let u: f64 = rng.random();
-                a_matrix[[i, j]] =
-                    lower + (upper - lower) * F::from(u).expect("Failed to convert to float");
-            }
+        match sample_pair(&self.param_bounds, self.n_samples, None) {
+            Ok(samples) => samples,
+            Err(error) => panic!("{error}"),
         }
-
-        // Generate alternative sample matrix B
-        let mut b_matrix = Array2::zeros((self.n_samples, self.n_params));
-        for i in 0..self.n_samples {
-            for j in 0..self.n_params {
-                let (lower, upper) = self.param_bounds[j];
-                let u: f64 = rng.random();
-                b_matrix[[i, j]] =
-                    lower + (upper - lower) * F::from(u).expect("Failed to convert to float");
-            }
-        }
-
-        (a_matrix, b_matrix)
     }
 
     /// Compute first-order and total Sobol indices
+    ///
+    /// Each array holds the indices of all states at the first time of `t_eval`,
+    /// then those at the second time, and so on. A state that does not depend on
+    /// any parameter has the indices zero.
     pub fn compute_indices<Func, SysFunc>(
         &self,
         system: SysFunc,
@@ -706,116 +678,45 @@ impl<F: IntegrateFloat + std::default::Default> SobolSensitivity<F> {
         Func: Fn(ArrayView1<F>) -> Array1<F>,
         SysFunc: Fn(F, ArrayView1<F>, ArrayView1<F>) -> Array1<F> + Clone,
     {
-        let (a_matrix, b_matrix) = self.generate_samples();
-        let n_states = y0_func(a_matrix.row(0)).len();
-        let n_time = t_eval.len();
+        let (a_matrix, b_matrix) = sample_pair(&self.param_bounds, self.n_samples, None)?;
 
-        // Compute model outputs for base samples
-        let mut y_a = Array2::zeros((self.n_samples, n_states * n_time));
-        let mut y_b = Array2::zeros((self.n_samples, n_states * n_time));
-
-        for i in 0..self.n_samples {
-            let params_a = a_matrix.row(i);
-            let params_b = b_matrix.row(i);
-
-            let y0_a = y0_func(params_a);
-            let y0_b = y0_func(params_b);
-
-            let sol_a = solve_ivp(
-                |t, y| system(t, y, params_a),
-                [t_span.0, t_span.1],
-                y0_a,
-                options.clone(),
-            )?;
-
-            let sol_b = solve_ivp(
-                |t, y| system(t, y, params_b),
-                [t_span.0, t_span.1],
-                y0_b,
-                options.clone(),
-            )?;
-
-            // Flatten solutions
-            for (j, t) in t_eval.iter().enumerate() {
-                let idx_a = sol_a
-                    .t
-                    .iter()
-                    .position(|&t_sol| (t_sol - *t).abs() < F::epsilon())
-                    .unwrap_or(0);
-                let idx_b = sol_b
-                    .t
-                    .iter()
-                    .position(|&t_sol| (t_sol - *t).abs() < F::epsilon())
-                    .unwrap_or(0);
-
-                for k in 0..n_states {
-                    y_a[[i, j * n_states + k]] = sol_a.y[idx_a][k];
-                    y_b[[i, j * n_states + k]] = sol_b.y[idx_b][k];
+        // One vector of samples per output
+        let outputs = |samples: &Array2<F>| -> IntegrateResult<Vec<Vec<F>>> {
+            let mut columns: Vec<Vec<F>> = Vec::new();
+            for params in samples.rows() {
+                let solution = solve_at(
+                    |t, y: ArrayView1<F>| system(t, y, params),
+                    y0_func(params),
+                    t_span,
+                    t_eval,
+                    &options,
+                )?;
+                columns.resize(solution.len(), Vec::with_capacity(self.n_samples));
+                for (column, &value) in columns.iter_mut().zip(solution.iter()) {
+                    column.push(value);
                 }
             }
-        }
-
-        // Compute variance of outputs
-        let _mean_y = y_a
-            .mean_axis(scirs2_core::ndarray::Axis(0))
-            .expect("Operation failed");
-        let var_y = y_a.var_axis(scirs2_core::ndarray::Axis(0), F::zero());
+            Ok(columns)
+        };
+        let y_a = outputs(&a_matrix)?;
+        let y_b = outputs(&b_matrix)?;
 
         let mut first_order_indices = HashMap::new();
         let mut total_indices = HashMap::new();
-
-        // Compute indices for each parameter
         for param_idx in 0..self.n_params {
-            // Create C_i matrix (all columns from B except i-th from A)
-            let mut y_c_i = Array2::zeros((self.n_samples, n_states * n_time));
-
-            for sample in 0..self.n_samples {
-                let mut params_c_i = b_matrix.row(sample).to_owned();
-                params_c_i[param_idx] = a_matrix[[sample, param_idx]];
-
-                let y0_c = y0_func(params_c_i.view());
-                let sol_c = solve_ivp(
-                    |t, y| system(t, y, params_c_i.view()),
-                    [t_span.0, t_span.1],
-                    y0_c,
-                    options.clone(),
-                )?;
-
-                for (j, t) in t_eval.iter().enumerate() {
-                    let idx = sol_c
-                        .t
-                        .iter()
-                        .position(|&t_sol| (t_sol - *t).abs() < F::epsilon())
-                        .unwrap_or(0);
-                    for k in 0..n_states {
-                        y_c_i[[sample, j * n_states + k]] = sol_c.y[idx][k];
-                    }
-                }
-            }
-
-            // First-order index: S_i = V[E(Y|X_i)] / V(Y)
-            let mut s_i = Array1::zeros(n_states * n_time);
-            for j in 0..(n_states * n_time) {
-                let mut sum = F::zero();
-                for sample in 0..self.n_samples {
-                    sum += y_a[[sample, j]] * (y_c_i[[sample, j]] - y_b[[sample, j]]);
-                }
-                let v_i = sum / F::from(self.n_samples).expect("Failed to convert to float");
-                s_i[j] = v_i / var_y[j];
-            }
-            first_order_indices.insert(param_idx, s_i);
-
-            // Total index: ST_i = 1 - V[E(Y|X_~i)] / V(Y)
-            let mut st_i = Array1::zeros(n_states * n_time);
-            for j in 0..(n_states * n_time) {
-                let mut sum = F::zero();
-                for sample in 0..self.n_samples {
-                    sum += y_b[[sample, j]] * (y_c_i[[sample, j]] - y_a[[sample, j]]);
-                }
-                let v_not_i = sum / F::from(self.n_samples).expect("Failed to convert to float");
-                st_i[j] = F::one() - v_not_i / var_y[j];
-            }
-            total_indices.insert(param_idx, st_i);
+            let mut mixed = b_matrix.clone();
+            mixed
+                .column_mut(param_idx)
+                .assign(&a_matrix.column(param_idx));
+            let y_c = outputs(&mixed)?;
+            let (first, total): (Vec<F>, Vec<F>) = y_a
+                .iter()
+                .zip(&y_b)
+                .zip(&y_c)
+                .map(|((a, b), c)| variance_indices(a, b, c))
+                .unzip();
+            first_order_indices.insert(param_idx, Array1::from_vec(first));
+            total_indices.insert(param_idx, Array1::from_vec(total));
         }
 
         Ok((first_order_indices, total_indices))
@@ -859,7 +760,9 @@ impl<F: IntegrateFloat> MorrisScreening<F> {
         }
     }
 
-    /// Set number of grid levels
+    /// Set number of grid levels: the trajectories start at points of a grid with
+    /// this number of equally spaced values per parameter, or, with fewer than two
+    /// levels, anywhere
     pub fn with_grid_levels(mut self, levels: usize) -> Self {
         self.grid_levels = levels;
         self
@@ -878,7 +781,11 @@ impl<F: IntegrateFloat> MorrisScreening<F> {
             // Generate base point
             for j in 0..self.n_params {
                 let (lower, upper) = self.param_bounds[j];
-                let u: f64 = rng.random();
+                let u = if self.grid_levels > 1 {
+                    rng.random_range(0..self.grid_levels) as f64 / (self.grid_levels - 1) as f64
+                } else {
+                    rng.random::<f64>()
+                };
                 trajectory[[0, j]] =
                     lower + (upper - lower) * F::from(u).expect("Failed to convert to float");
             }
@@ -901,9 +808,13 @@ impl<F: IntegrateFloat> MorrisScreening<F> {
                 } else {
                     -F::one()
                 };
-                trajectory[[i + 1, param_idx]] += direction * self.delta * range;
+                let mut next = trajectory[[i, param_idx]] + direction * self.delta * range;
+                if next < lower || next > upper {
+                    next = trajectory[[i, param_idx]] - direction * self.delta * range;
+                }
+                trajectory[[i + 1, param_idx]] = next;
 
-                // Ensure within bounds
+                // Ensure within bounds, also for steps longer than half the range
                 trajectory[[i + 1, param_idx]] =
                     trajectory[[i + 1, param_idx]].max(lower).min(upper);
             }
@@ -986,80 +897,40 @@ impl<F: IntegrateFloat> MorrisScreening<F> {
             ));
         }
 
-        let mut effects = HashMap::new();
-        for name in &param_names {
-            effects.insert(name.clone(), (F::zero(), F::zero()));
-        }
+        let trajectories = self.generate_trajectories();
+        let (_, sigma) = self.compute_effects(&model, &trajectories)?;
+        let signed = self.mean_effects(&model, &trajectories)?;
+        Ok(param_names
+            .into_iter()
+            .enumerate()
+            .map(|(j, name)| (name, (signed[j].abs(), sigma[j])))
+            .collect())
+    }
 
-        // Generate trajectories and compute elementary effects
-        for _ in 0..self.n_trajectories {
-            let trajectory = self.generate_trajectory_legacy(n_params);
-
-            for i in 0..n_params {
-                let p1 = trajectory[i].view();
-                let p2 = trajectory[i + 1].view();
-
-                let y1 = model(p1)?;
-                let y2 = model(p2)?;
-
-                // Find which parameter changed
-                let mut changed_param = None;
-                for j in 0..n_params {
-                    if (p1[j] - p2[j]).abs() > F::epsilon() {
-                        changed_param = Some(j);
-                        break;
-                    }
-                }
-
-                if let Some(j) = changed_param {
-                    let delta = p2[j] - p1[j];
-                    let ee = (y2 - y1) / delta;
-
-                    let name = &param_names[j];
-                    let (sum, sum_sq) = effects.get_mut(name).expect("Operation failed");
-                    *sum += ee;
-                    *sum_sq += ee * ee;
+    /// Mean of the elementary effects with their signs
+    fn mean_effects<Func>(
+        &self,
+        model: &Func,
+        trajectories: &[Array2<F>],
+    ) -> IntegrateResult<Array1<F>>
+    where
+        Func: Fn(ArrayView1<F>) -> IntegrateResult<F>,
+    {
+        let mut sum = Array1::zeros(self.n_params);
+        let mut count = vec![0_usize; self.n_params];
+        for trajectory in trajectories {
+            for i in 0..self.n_params {
+                let (p, q) = (trajectory.row(i), trajectory.row(i + 1));
+                if let Some(j) = (0..self.n_params).find(|&j| p[j] != q[j]) {
+                    sum[j] += (model(q)? - model(p)?) / (q[j] - p[j]);
+                    count[j] += 1;
                 }
             }
         }
-
-        // Compute mean and standard deviation
-        let n_traj = F::from(self.n_trajectories).expect("Failed to convert to float");
-        let mut results = HashMap::new();
-
-        for (name, (sum, sum_sq)) in effects {
-            let mu = sum / n_traj;
-            let sigma = ((sum_sq / n_traj) - mu * mu).sqrt();
-            results.insert(name, (mu.abs(), sigma));
+        for (value, n) in sum.iter_mut().zip(count) {
+            *value /= F::from(n).unwrap_or_else(F::nan);
         }
-
-        Ok(results)
-    }
-
-    /// Generate a Morris trajectory (legacy compatibility)
-    fn generate_trajectory_legacy(&self, n_params: usize) -> Vec<Array1<F>> {
-        // Simplified trajectory generation
-        let mut trajectory = Vec::new();
-        let mut current = Array1::zeros(n_params);
-
-        // Random starting point
-        for i in 0..n_params {
-            let (low, high) = self.param_bounds[i];
-            current[i] =
-                low + (high - low) * F::from(0.5).expect("Failed to convert constant to float");
-        }
-        trajectory.push(current.clone());
-
-        // Change one parameter at a time
-        for i in 0..n_params {
-            let (low, high) = self.param_bounds[i];
-            let delta =
-                (high - low) / F::from((self.grid_levels - 1) as f64).expect("Operation failed");
-            current[i] += delta;
-            trajectory.push(current.clone());
-        }
-
-        trajectory
+        Ok(sum)
     }
 }
 

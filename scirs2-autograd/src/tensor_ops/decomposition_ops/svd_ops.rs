@@ -43,17 +43,10 @@ impl<F: Float + scirs2_core::ndarray::ScalarOperand + FromPrimitive> Op<F> for S
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        // NOTE: This multi-output `Op::grad` is NOT the live gradient path.
-        // The crate's reverse-mode engine (gradient.rs::compute_grad_for_input)
-        // dispatches SVD gradients per component via `SVDExtractU/S/Vt`
-        // → `SVDBackwardOp`, which implements the exact reduced-SVD VJP
-        // (see tensor_ops::decomposition_backward::svd_backward).
-        //
-        // We deliberately return `None` (truly non-differentiable through THIS
-        // op) instead of a fabricated zero gradient: a zero would silently and
-        // incorrectly claim ∂loss/∂A = 0.  The honest VJP is available through
-        // the public `svd()` API which builds `SVDExtractOp`s.
-        ctx.append_input_grad(0, None);
+        crate::tensor_ops::matrix_calculus::append_unsupported_grad(
+            ctx,
+            "SVDOp has several results and no gradient; use svd()".into(),
+        );
     }
 }
 
@@ -118,96 +111,6 @@ impl<F: Float + scirs2_core::ndarray::ScalarOperand + FromPrimitive> Op<F> for S
             });
         ctx.append_input_grad(0, Some(gx));
     }
-}
-
-/// The power iteration method for finding eigenvectors of a matrix.
-/// This is used in the SVD implementation for matrices larger than 2x2.
-#[allow(dead_code)]
-pub(crate) fn power_iteration<F: Float + scirs2_core::ndarray::ScalarOperand>(
-    matrix: &Array2<F>,
-    max_iter: usize,
-    tol: F,
-) -> (Array1<F>, F) {
-    let n = matrix.shape()[0];
-
-    // Initialize with random unit vector
-    let mut v = Array1::<F>::zeros(n);
-    v[0] = F::one(); // Start with [1, 0, 0, ...]
-
-    // Add small perturbation to avoid getting stuck
-    for i in 1..n {
-        v[i] = F::from(0.01).expect("Failed to convert constant to float")
-            * F::from(i as f64 / n as f64).expect("Failed to convert to float");
-    }
-
-    // Normalize initial vector
-    let norm = v.iter().fold(F::zero(), |acc, &x| acc + x * x).sqrt();
-    if norm > F::epsilon() {
-        v = &v / norm;
-    }
-
-    let mut lambda_prev = F::zero();
-
-    for _ in 0..max_iter {
-        // Multiply matrix by current vector: w = A*v
-        let w = matrix.dot(&v);
-
-        // Find largest component to estimate eigenvalue
-        let lambda = w.iter().fold(F::zero(), |acc, &x| acc.max(x.abs()));
-
-        // Check convergence
-        if (lambda - lambda_prev).abs() < tol {
-            // Return eigenvector and eigenvalue
-            return (w.clone(), lambda);
-        }
-
-        lambda_prev = lambda;
-
-        // Normalize w to get new v
-        let norm = w.iter().fold(F::zero(), |acc, &x| acc + x * x).sqrt();
-        if norm > F::epsilon() {
-            v = &w / norm;
-        } else {
-            // If norm is too small, we're converging to the zero vector
-            // This could happen with a nilpotent matrix, so we restart with a different vector
-            for i in 0..n {
-                v[i] = F::from((i + 1) as f64 / n as f64).expect("Operation failed");
-            }
-            let norm = v.iter().fold(F::zero(), |acc, &x| acc + x * x).sqrt();
-            if norm > F::epsilon() {
-                v = &v / norm;
-            }
-        }
-    }
-
-    // Return best guess if max iterations reached
-    let w = matrix.dot(&v);
-    let lambda = w.iter().fold(F::zero(), |acc, &x| acc.max(x.abs()));
-    (w, lambda)
-}
-
-/// Improved matrix deflation for SVD algorithm
-/// This removes the contribution of a found singular value and vectors
-/// from the matrix to find additional singular values.
-#[allow(dead_code)]
-pub(crate) fn improved_deflation<F: Float + scirs2_core::ndarray::ScalarOperand>(
-    matrix: &Array2<F>,
-    u_vec: &Array1<F>,
-    sigma: F,
-    v_vec: &Array1<F>,
-) -> Array2<F> {
-    let m = matrix.shape()[0];
-    let n = matrix.shape()[1];
-    let mut deflated = matrix.clone();
-
-    // Subtract the outer product sigma * u * v^T
-    for i in 0..m {
-        for j in 0..n {
-            deflated[[i, j]] -= sigma * u_vec[i] * v_vec[j];
-        }
-    }
-
-    deflated
 }
 
 /// Singular Value Decomposition (SVD)

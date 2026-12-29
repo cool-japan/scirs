@@ -65,7 +65,7 @@
 //!
 //! ## 🎯 Key Features
 //!
-//! - **SciPy Compatibility**: Drop-in replacement for `scipy.ndimage` functions
+//! - **Modeled after SciPy**: names and results follow `scipy.ndimage`; the arguments follow Rust
 //! - **Comprehensive Filters**: Gaussian, median, Sobel, bilateral, anisotropic diffusion
 //! - **Morphological Operations**: Erosion, dilation, opening, closing, skeletonization
 //! - **Image Measurements**: Center of mass, moments, label statistics
@@ -89,7 +89,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! scirs2-ndimage = "0.6.7"
+//! scirs2-ndimage = "0.6.8"
 //! ```
 //!
 //! ```rust,no_run
@@ -101,7 +101,7 @@
 //! let filtered = filters::gaussian_filter(&image, 2.0, None, None).unwrap();
 //! ```
 //!
-//! ## 🔒 Version: 0.6.7
+//! ## 🔒 Version: 0.6.8
 
 // Public modules
 pub mod adaptive_image_optimizer;

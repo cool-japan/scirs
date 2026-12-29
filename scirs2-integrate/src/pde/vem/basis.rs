@@ -258,13 +258,11 @@ pub fn compute_pi_nabla(
     let g12 = g_mat[[1, 2]];
     let g21 = g_mat[[2, 1]];
     let g22 = g_mat[[2, 2]];
-    let g_det = g11 * g22 - g12 * g21;
-
-    if g_det.abs() < 1e-20 {
-        return Err(IntegrateError::LinearSolveError(format!(
-            "Degenerate Gram matrix in Pi_nabla computation, det={g_det}"
-        )));
-    }
+    let Some(g_det) = scirs2_core::numeric::small_matrix::det2([[g11, g12], [g21, g22]]) else {
+        return Err(IntegrateError::LinearSolveError(
+            "Degenerate Gram matrix in Pi_nabla computation".to_string(),
+        ));
+    };
 
     let g_inv_11 = g22 / g_det;
     let g_inv_12 = -g12 / g_det;

@@ -12,17 +12,14 @@ use scirs2_core::ndarray_ext::{Array1, Array2};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "gpu")]
     {
-        // Try to create a GPU context with the preferred backend
-        let ctx = match GpuContext::new(GpuBackend::preferred()) {
-            Ok(ctx) => {
-                println!("Using GPU acceleration with {} backend", ctx.backend_name());
-                ctx
-            }
-            Err(e) => {
-                println!("GPU acceleration not available: {}. Using CPU fallback.", e);
-                GpuContext::new(GpuBackend::Cpu)?
-            }
+        // The kernels need a GPU, which a program asks for by name
+        let backends = [GpuBackend::Metal, GpuBackend::Wgpu];
+        let Some(backend) = backends.into_iter().find(|b| b.is_available()) else {
+            println!("No GPU found. The features `wgpu` and `metal` compile a GPU backend in.");
+            return Ok(());
         };
+        let ctx = GpuContext::new(backend)?;
+        println!("Using {}", ctx.backend_name());
 
         // Example 1: Matrix multiplication with GEMM kernel
         println!("\nExample 1: Matrix multiplication (GEMM)");
@@ -182,13 +179,14 @@ fn demo_axpy_kernel(ctx: &GpuContext) -> Result<(), GpuError> {
     // Execute kernel
     kernel.dispatch([(x.len() as u32).div_ceil(256), 1, 1]);
 
+    // What the CPU computes, before y is overwritten
+    let expected = alpha * &x + &y;
+
     // Get result (overwrite y)
     let _ = y_buffer.copy_to_host(y.as_slice_mut().expect("Operation failed"));
 
     println!("Result: {:?}", y);
 
-    // Verify with CPU implementation
-    let expected = alpha * &x + &y;
     println!(
         "Result matches CPU implementation: {}",
         y.iter()

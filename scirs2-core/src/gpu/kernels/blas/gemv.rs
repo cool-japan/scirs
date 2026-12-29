@@ -59,41 +59,6 @@ extern "C" __global__ void gemv(
         result[row] = alpha * sum + beta * result[row];
     }
 }
-
-// Optimized version using shared memory for larger matrices
-extern "C" __global__ void gemv_shared(
-    const float* __restrict__ matrix,
-    const float* __restrict__ vector,
-    float* __restrict__ result,
-    float alpha,
-    float beta,
-    int M,
-    int N
-) {
-    extern __shared__ float shared_vector[];
-
-    int row = blockIdx.x * blockDim.x + threadIdx.x;
-    int tid = threadIdx.x;
-
-    // Load vector into shared memory in chunks
-    for (int i = tid; i < N; i += blockDim.x) {
-        if (i < N) {
-            shared_vector[i] = vector[i];
-        }
-    }
-    __syncthreads();
-
-    if (row < M) {
-        float sum = 0.0f;
-
-        // Compute dot product using shared memory vector
-        for (int col = 0; col < N; col++) {
-            sum += matrix[row * N + col] * shared_vector[col];
-        }
-
-        result[row] = alpha * sum + beta * result[row];
-    }
-}
 "#
         .to_string();
 
@@ -110,7 +75,7 @@ struct Uniforms {
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> matrix: array<f32>;   // M x N matrix
 @group(0) @binding(2) var<storage, read> vector: array<f32>;   // N-dimensional vector
-@group(0) @binding(3) var<storage, write> result: array<f32>;  // M-dimensional result
+@group(0) @binding(3) var<storage, read_write> result: array<f32>;  // M-dimensional result
 
 @compute @workgroup_size(256)
 fn gemv(@builtin(global_invocation_id) global_id: vec3<u32>) {
@@ -158,41 +123,6 @@ kernel void gemv(
         result[gid] = alpha * sum + beta * result[gid];
     }
 }
-
-// Optimized version using threadgroup memory
-kernel void gemv_tiled(
-    const device float* matrix [[buffer(0)]],
-    const device float* vector [[buffer(1)]],
-    device float* result [[buffer(2)]],
-    constant float& alpha [[buffer(3)]],
-    constant float& beta [[buffer(4)]],
-    constant uint& M [[buffer(5)]],
-    constant uint& N [[buffer(6)]],
-    uint gid [[thread_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]],
-    uint blockSize [[threads_per_threadgroup]])
-{
-    threadgroup float shared_vector[256];  // Shared vector storage
-
-    // Load vector into threadgroup memory
-    for (uint i = lid; i < N; i += blockSize) {
-        if (i < N) {
-            shared_vector[i] = vector[i];
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (gid < M) {
-        float sum = 0.0f;
-
-        // Compute using shared vector
-        for (uint col = 0; col < N; col++) {
-            sum += matrix[gid * N + col] * shared_vector[col];
-        }
-
-        result[gid] = alpha * sum + beta * result[gid];
-    }
-}
 "#
         .to_string();
 
@@ -217,41 +147,6 @@ __kernel void gemv(
         }
 
         // Apply alpha and beta coefficients
-        result[row] = alpha * sum + beta * result[row];
-    }
-}
-
-// Version with local memory optimization
-__kernel void gemv_local(
-    __global const float* matrix,
-    __global const float* vector,
-    __global float* result,
-    const float alpha,
-    const float beta,
-    const int M,
-    const int N,
-    __local float* local_vector)
-{
-    int row = get_global_id(0);
-    int lid = get_local_id(0);
-    int local_size = get_local_size(0);
-
-    // Load vector into local memory
-    for (int i = lid; i < N; i += local_size) {
-        if (i < N) {
-            local_vector[i] = vector[i];
-        }
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    if (row < M) {
-        float sum = 0.0f;
-
-        // Compute using local vector
-        for (int col = 0; col < N; col++) {
-            sum += matrix[row * N + col] * local_vector[col];
-        }
-
         result[row] = alpha * sum + beta * result[row];
     }
 }
@@ -370,7 +265,7 @@ struct Uniforms {
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> matrices: array<f32>;  // Batch of matrices
 @group(0) @binding(2) var<storage, read> vectors: array<f32>;   // Batch of vectors
-@group(0) @binding(3) var<storage, write> results: array<f32>;  // Batch of results
+@group(0) @binding(3) var<storage, read_write> results: array<f32>;  // Batch of results
 
 @compute @workgroup_size(16, 16, 1)
 fn batch_gemv(@builtin(global_invocation_id) global_id: vec3<u32>) {

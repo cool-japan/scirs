@@ -98,7 +98,7 @@ fn run_gpu_foundation_demo() -> Result<(), Box<dyn std::error::Error>> {
     println!("------------------");
 
     // Test kernel retrieval
-    let kernel_names = ["gemm_standard", "sum_kernel", "relu_kernel"];
+    let kernel_names = ["gemm_standard", "sum_reduce", "relu"];
 
     for name in kernel_names.iter() {
         match ctx.get_kernel(name) {

@@ -2,7 +2,7 @@
 //! # SciRS2 Neural Networks
 //!
 //! **scirs2-neural** provides PyTorch-style neural network building blocks for Rust,
-//! with automatic differentiation integration and production-ready training utilities.
+//! with automatic differentiation integration and training utilities.
 //!
 //! ## 🎯 Key Features
 //!
@@ -33,7 +33,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! scirs2-neural = "0.6.7"
+//! scirs2-neural = "0.6.8"
 //! ```
 //!
 //! ### Building a Simple Neural Network
@@ -238,30 +238,18 @@
 //! - **Parallel**: Multi-threaded training
 //! - **GPU**: CUDA/Metal support (via scirs2-core)
 //!
-//! ## 📚 Comparison with PyTorch
-//!
-//! | Feature | PyTorch | scirs2-neural |
-//! |---------|---------|---------------|
-//! | Layer-based API | ✅ | ✅ |
-//! | Autograd | ✅ | ✅ (via scirs2-autograd) |
-//! | GPU Support | ✅ | ✅ (limited) |
-//! | Dynamic Graphs | ✅ | ✅ |
-//! | JIT Compilation | ✅ | ⚠️ (planned) |
-//! | Production Deployment | ⚠️ | ✅ (native Rust) |
-//! | Type Safety | ❌ | ✅ |
-//!
 //! ## 📜 Examples
 //!
 //! See the `examples/` directory for complete examples:
 //!
-//! - `mnist_mlp.rs` - Multi-layer perceptron for MNIST
-//! - `cifar_cnn.rs` - Convolutional network for CIFAR-10
-//! - `sentiment_lstm.rs` - LSTM for sentiment analysis
-//! - `custom_layer.rs` - Creating custom layers
+//! - `general_purpose_nn.rs`, `improved_xor.rs` - Multi-layer perceptrons
+//! - `convolutional_neural_network.rs` - Convolutional network
+//! - `bidirectional_lstm_embedding.rs` - Recurrent layers with an embedding
+//! - `transformer_example.rs` - Transformer
 //!
 //! ## 🔒 Version
 //!
-//! Current version: **0.6.7**
+//! Current version: **0.6.8**
 
 pub mod activations;
 pub mod activations_minimal;

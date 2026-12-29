@@ -36,3 +36,40 @@ pub use seq2seq::{
 };
 pub use vgg::{VGGConfig, VGGVariant, VGG};
 pub use vit::{ViTConfig, VisionTransformer};
+
+/// Error of the backward pass of a model that has none yet
+///
+/// Passing the gradient through unchanged would train the model with wrong numbers.
+pub(crate) fn no_gradient<T>(model: &str) -> crate::error::Result<T> {
+    Err(crate::error::NeuralError::NotImplementedError(format!(
+        "{model} has no backward pass yet: it can compute outputs, but it cannot be trained"
+    )))
+}
+
+/// Compares the gradient of `sum(output * g)` with respect to the input with finite differences.
+#[cfg(test)]
+pub(crate) fn check_input_gradient(layer: &dyn crate::layers::Layer<f64>, shape: &[usize]) {
+    use scirs2_core::ndarray::{Array, IxDyn};
+    let wave = |shape: &[usize], mut x: f64| {
+        Array::from_shape_simple_fn(IxDyn(shape), || {
+            x += 1.0;
+            (x * x * 0.37 + x).sin()
+        })
+    };
+    let x = wave(shape, 0.3);
+    let g = wave(layer.forward(&x).expect("output").shape(), 7.0);
+    let found = layer.backward(&x, &g).expect("gradient");
+    let h = 1e-5;
+    for (k, found) in found.iter().enumerate() {
+        let loss = |d: f64| {
+            let mut x = x.clone();
+            *x.iter_mut().nth(k).expect("element") += d;
+            (layer.forward(&x).expect("output") * &g).sum()
+        };
+        let slope = (loss(h) - loss(-h)) / (2.0 * h);
+        assert!(
+            (slope - found).abs() < 1e-7,
+            "element {k}: {found} instead of {slope}"
+        );
+    }
+}

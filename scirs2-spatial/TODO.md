@@ -1,10 +1,12 @@
 # scirs2-spatial TODO
 
-## Status: v0.6.7 (released 2026-12-26)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** the planner with a visibility graph finds the shortest path around an obstacle (it said "no path"). Known issues: `procrustes`, `SphericalVoronoi`, `HalfspaceIntersection` in space, `polygon_union` of separate polygons. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-spatial`, 2026-12-28, 0 failed): 864 passed / 0 ignored with default features; 900 passed / 0 ignored with `--all-features`; 315 documentation examples pass.
 
 **0.6.7:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades); the content below remains accurate.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 862 passed / 0 skipped with default features; 898 passed / 0 skipped with `--all-features`.
 
 **0.6.6:** Moran's I, Geary's C and LISA p-values use `norm_sf`, so far-tail p-values (|z| >= 6) keep full relative accuracy. See CHANGELOG.md `[0.6.6]`.
 

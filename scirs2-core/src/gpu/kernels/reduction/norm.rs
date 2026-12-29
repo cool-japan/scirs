@@ -86,13 +86,13 @@ extern "C" __global__ void norm_l2(
     sdata[tid] = 0.0f;
 
     // Load and square first element
-    if (0 < n) {
-        sdata[tid] = input[0] * input[0];
+    if (i < n) {
+        sdata[tid] = input[i] * input[i];
     }
 
     // Load and square second element
-    if (0 + blockDim.x < n) {
-        sdata[tid] += input[0 + blockDim.x] * input[0 + blockDim.x];
+    if (i + blockDim.x < n) {
+        sdata[tid] += input[i + blockDim.x] * input[i + blockDim.x];
     }
 
     __syncthreads();
@@ -121,12 +121,11 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> input: array<f32>;
-@group(0) @binding(2) var<storage, write> output: array<f32>;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
 
 var<workgroup> sdata: array<f32, 256>;
 
 @compute @workgroup_size(256)
-#[allow(dead_code)]
 fn norm_l2(
     @builtin(global_invocation_id) global_id: vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>,
@@ -139,13 +138,13 @@ fn norm_l2(
     sdata[tid] = 0.0;
 
     // Load and square first element
-    if (0 < uniforms.n) {
-        sdata[tid] = input[0] * input[0];
+    if (i < uniforms.n) {
+        sdata[tid] = input[i] * input[i];
     }
 
     // Load and square second element
-    if (0 + 256u < uniforms.n) {
-        sdata[tid] = sdata[tid] + input[0 + 256u] * input[0 + 256u];
+    if (i + 256u < uniforms.n) {
+        sdata[tid] = sdata[tid] + input[i + 256u] * input[i + 256u];
     }
 
     workgroupBarrier();
@@ -191,13 +190,13 @@ kernel void norm_l2(
     sdata[tid] = 0.0f;
 
     // Load and square first element
-    if (0 < n) {
-        sdata[tid] = input[0] * input[0];
+    if (i < n) {
+        sdata[tid] = input[i] * input[i];
     }
 
     // Load and square second element
-    if (0 + 256 < n) {
-        sdata[tid] += input[0 + 256] * input[0 + 256];
+    if (i + 256 < n) {
+        sdata[tid] += input[i + 256] * input[i + 256];
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -235,13 +234,13 @@ __kernel void norm_l2(
     sdata[tid] = 0.0f;
 
     // Load and square first element
-    if (0 < n) {
-        sdata[tid] = input[0] * input[0];
+    if (i < n) {
+        sdata[tid] = input[i] * input[i];
     }
 
     // Load and square second element
-    if (0 + get_local_size(0) < n) {
-        sdata[tid] += input[0 + get_local_size(0)] * input[0 + get_local_size(0)];
+    if (i + get_local_size(0) < n) {
+        sdata[tid] += input[i + get_local_size(0)] * input[i + get_local_size(0)];
     }
 
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -292,13 +291,13 @@ extern "C" __global__ void norm_l1(
     sdata[tid] = 0.0f;
 
     // Load and take absolute value of first element
-    if (0 < n) {
-        sdata[tid] = fabsf(input[0]);
+    if (i < n) {
+        sdata[tid] = fabsf(input[i]);
     }
 
     // Load and take absolute value of second element
-    if (0 + blockDim.x < n) {
-        sdata[tid] += fabsf(input[0 + blockDim.x]);
+    if (i + blockDim.x < n) {
+        sdata[tid] += fabsf(input[i + blockDim.x]);
     }
 
     __syncthreads();
@@ -327,12 +326,11 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> input: array<f32>;
-@group(0) @binding(2) var<storage, write> output: array<f32>;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
 
 var<workgroup> sdata: array<f32, 256>;
 
 @compute @workgroup_size(256)
-#[allow(dead_code)]
 fn norm_l1(
     @builtin(global_invocation_id) global_id: vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>,
@@ -345,13 +343,13 @@ fn norm_l1(
     sdata[tid] = 0.0;
 
     // Load and take absolute value of first element
-    if (0 < uniforms.n) {
-        sdata[tid] = abs(input[0]);
+    if (i < uniforms.n) {
+        sdata[tid] = abs(input[i]);
     }
 
     // Load and take absolute value of second element
-    if (0 + 256u < uniforms.n) {
-        sdata[tid] = sdata[tid] + abs(input[0 + 256u]);
+    if (i + 256u < uniforms.n) {
+        sdata[tid] = sdata[tid] + abs(input[i + 256u]);
     }
 
     workgroupBarrier();
@@ -397,13 +395,13 @@ kernel void norm_l1(
     sdata[tid] = 0.0f;
 
     // Load and take absolute value of first element
-    if (0 < n) {
-        sdata[tid] = abs(input[0]);
+    if (i < n) {
+        sdata[tid] = abs(input[i]);
     }
 
     // Load and take absolute value of second element
-    if (0 + 256 < n) {
-        sdata[tid] += abs(input[0 + 256]);
+    if (i + 256 < n) {
+        sdata[tid] += abs(input[i + 256]);
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -441,13 +439,13 @@ __kernel void norm_l1(
     sdata[tid] = 0.0f;
 
     // Load and take absolute value of first element
-    if (0 < n) {
-        sdata[tid] = fabs(input[0]);
+    if (i < n) {
+        sdata[tid] = fabs(input[i]);
     }
 
     // Load and take absolute value of second element
-    if (0 + get_local_size(0) < n) {
-        sdata[tid] += fabs(input[0 + get_local_size(0)]);
+    if (i + get_local_size(0) < n) {
+        sdata[tid] += fabs(input[i + get_local_size(0)]);
     }
 
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -498,13 +496,13 @@ extern "C" __global__ void norm_inf(
     sdata[tid] = 0.0f;
 
     // Load and take absolute value of first element
-    if (0 < n) {
-        sdata[tid] = fabsf(input[0]);
+    if (i < n) {
+        sdata[tid] = fabsf(input[i]);
     }
 
     // Load and take max of absolute value of second element
-    if (0 + blockDim.x < n) {
-        sdata[tid] = fmaxf(sdata[tid], fabsf(input[0 + blockDim.x]));
+    if (i + blockDim.x < n) {
+        sdata[tid] = fmaxf(sdata[tid], fabsf(input[i + blockDim.x]));
     }
 
     __syncthreads();
@@ -533,12 +531,11 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> input: array<f32>;
-@group(0) @binding(2) var<storage, write> output: array<f32>;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
 
 var<workgroup> sdata: array<f32, 256>;
 
 @compute @workgroup_size(256)
-#[allow(dead_code)]
 fn norm_inf(
     @builtin(global_invocation_id) global_id: vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>,
@@ -551,13 +548,13 @@ fn norm_inf(
     sdata[tid] = 0.0;
 
     // Load and take absolute value of first element
-    if (0 < uniforms.n) {
-        sdata[tid] = abs(input[0]);
+    if (i < uniforms.n) {
+        sdata[tid] = abs(input[i]);
     }
 
     // Load and take max of absolute value of second element
-    if (0 + 256u < uniforms.n) {
-        sdata[tid] = max(sdata[tid], abs(input[0 + 256u]));
+    if (i + 256u < uniforms.n) {
+        sdata[tid] = max(sdata[tid], abs(input[i + 256u]));
     }
 
     workgroupBarrier();
@@ -603,13 +600,13 @@ kernel void norm_inf(
     sdata[tid] = 0.0f;
 
     // Load and take absolute value of first element
-    if (0 < n) {
-        sdata[tid] = abs(input[0]);
+    if (i < n) {
+        sdata[tid] = abs(input[i]);
     }
 
     // Load and take max of absolute value of second element
-    if (0 + 256 < n) {
-        sdata[tid] = max(sdata[tid], abs(input[0 + 256]));
+    if (i + 256 < n) {
+        sdata[tid] = max(sdata[tid], abs(input[i + 256]));
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -647,13 +644,13 @@ __kernel void norm_inf(
     sdata[tid] = 0.0f;
 
     // Load and take absolute value of first element
-    if (0 < n) {
-        sdata[tid] = fabs(input[0]);
+    if (i < n) {
+        sdata[tid] = fabs(input[i]);
     }
 
     // Load and take max of absolute value of second element
-    if (0 + get_local_size(0) < n) {
-        sdata[tid] = fmax(sdata[tid], fabs(input[0 + get_local_size(0)]));
+    if (i + get_local_size(0) < n) {
+        sdata[tid] = fmax(sdata[tid], fabs(input[i + get_local_size(0)]));
     }
 
     barrier(CLK_LOCAL_MEM_FENCE);

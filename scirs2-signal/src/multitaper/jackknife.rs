@@ -158,7 +158,7 @@ pub fn jackknife_confidence_intervals(
 /// # Arguments
 ///
 /// * `eigenspectra` - Array of eigenspectra
-/// * `adaptive_weights` - Frequency-dependent weights from adaptive estimation
+/// * `adaptive_weights` - Frequency-dependent weights from adaptive estimation (of any scale)
 /// * `confidence` - Confidence level
 ///
 /// # Returns
@@ -181,12 +181,14 @@ pub fn weighted_jackknife(
     let mut psd_full = Array1::zeros(n_freq);
     for j in 0..n_freq {
         let mut weighted_sum = 0.0;
+        let mut weight_sum = 0.0;
 
         for i in 0..k {
             weighted_sum += adaptive_weights[[i, j]] * eigenspectra[[i, j]];
+            weight_sum += adaptive_weights[[i, j]];
         }
 
-        psd_full[j] = weighted_sum;
+        psd_full[j] = weighted_sum / weight_sum;
     }
 
     // Weighted jackknife estimates
@@ -354,7 +356,7 @@ pub fn cross_spectrum_jackknife(
 
                 if sxx > 0.0 && syy > 0.0 {
                     jack_coh[[i_out, j]] = sxy.norm_sqr() / (sxx * syy);
-                    jack_phase[[i_out, j]] = sxy.arg();
+                    jack_phase[[i_out, j]] = (sxy * Complex64::from_polar(1.0, -phase[j])).arg();
                 }
             }
         }
@@ -372,9 +374,7 @@ pub fn cross_spectrum_jackknife(
         let mut z_vals = vec![0.0; k];
         for i in 0..k {
             let coh = jack_coh[[i, j]];
-            if coh > 0.0 && coh < 1.0 {
-                z_vals[i] = 0.5 * ((1.0 + coh.sqrt()) / (1.0 - coh.sqrt())).ln();
-            }
+            z_vals[i] = coh.sqrt().min(1.0 - f64::EPSILON).atanh();
         }
 
         let z_mean: f64 = z_vals.iter().sum::<f64>() / k as f64;
@@ -386,12 +386,11 @@ pub fn cross_spectrum_jackknife(
         let z_upper = z_mean + t_critical * z_se;
 
         // Transform back
-        coherence_lower[j] = ((2.0 * z_lower).exp() - 1.0) / ((2.0 * z_lower).exp() + 1.0);
-        coherence_upper[j] = ((2.0 * z_upper).exp() - 1.0) / ((2.0 * z_upper).exp() + 1.0);
-        coherence_lower[j] = coherence_lower[j].powi(2).max(0.0).min(1.0);
-        coherence_upper[j] = coherence_upper[j].powi(2).max(0.0).min(1.0);
+        // A negative limit means that no coherence is possible, too
+        coherence_lower[j] = z_lower.max(0.0).tanh().powi(2);
+        coherence_upper[j] = z_upper.tanh().powi(2);
 
-        // Phase CI
+        // Phase CI, with the phases relative to that of the full estimate, so that they do not jump
         let mut phase_mean = 0.0;
         for i in 0..k {
             phase_mean += jack_phase[[i, j]];

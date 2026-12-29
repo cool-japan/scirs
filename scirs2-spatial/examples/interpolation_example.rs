@@ -201,16 +201,14 @@ fn print_grid(size: usize, values: &Array1<f64>) {
     }
 }
 
-/// Calculate the root mean square error between two arrays
-#[allow(dead_code)]
+/// Calculate the root mean square error between two arrays. Values that are not a number are left
+/// out: natural neighbour interpolation has none outside of the convex hull of the points.
 fn calculate_rmse(truth: &Array1<f64>, pred: &Array1<f64>) -> f64 {
-    let n = truth.len();
-    let mut sum_sq_err = 0.0;
-
-    for i in 0..n {
-        let err = truth[i] - pred[i];
-        sum_sq_err += err * err;
-    }
-
-    (sum_sq_err / n as f64).sqrt()
+    let squares: Vec<f64> = truth
+        .iter()
+        .zip(pred)
+        .filter(|(_, p)| !p.is_nan())
+        .map(|(t, p)| (t - p).powi(2))
+        .collect();
+    (squares.iter().sum::<f64>() / squares.len() as f64).sqrt()
 }

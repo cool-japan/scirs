@@ -196,10 +196,12 @@ where
     /// use scirs2_core::ndarray::array;
     /// use scirs2_linalg::circulant_toeplitz::CirculantMatrix;
     ///
-    /// let first_row = array![2.0, -1.0, 0.0, -1.0]; // Typical finite difference matrix
+    /// // The finite difference matrix [2, -1, 0, -1] alone is singular: its rows have the sum 0
+    /// let first_row = array![3.0, -1.0, 0.0, -1.0];
     /// let mut circ = CirculantMatrix::new(first_row).expect("Operation failed");
     /// let b = array![1.0, 1.0, 1.0, 1.0];
     /// let x = circ.solve(&b.view()).expect("Operation failed");
+    /// assert!(x.iter().all(|x: &f64| (x - 1.0).abs() < 1e-14));
     /// ```
     pub fn solve(&mut self, b: &ArrayView1<F>) -> LinalgResult<Array1<F>> {
         if b.len() != self.size {
@@ -235,8 +237,10 @@ where
 
         // Solve in frequency domain: X_fft = B_fft ./ eigenvals
         let mut x_fft = Array1::<Complex64>::zeros(self.size);
+        let largest = eigenvals.iter().fold(0.0_f64, |m, v| m.max(v.norm()));
+        let bound = largest * self.size as f64 * F::epsilon().into();
         for i in 0..self.size {
-            if eigenvals[i].norm() < F::epsilon().into() {
+            if eigenvals[i].norm() <= bound {
                 return Err(LinalgError::ComputationError(
                     "Circulant matrix is singular".to_string(),
                 ));

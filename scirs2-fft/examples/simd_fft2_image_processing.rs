@@ -114,9 +114,9 @@ fn frequency_domain_filter(
 
     for y in 0..height {
         for x in 0..width {
-            // Calculate frequency coordinates (shifted to center)
-            let freq_x = if x < center_x { x } else { x - width };
-            let freq_y = if y < center_y { y } else { y - height };
+            // Size of the frequency in each direction (the second half is negative)
+            let freq_x = if x < center_x { x } else { width - x };
+            let freq_y = if y < center_y { y } else { height - y };
 
             // Calculate normalized distance from center
             let distance = ((freq_x.pow(2) + freq_y.pow(2)) as f64) / max_distance;

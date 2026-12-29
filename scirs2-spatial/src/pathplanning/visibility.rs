@@ -98,61 +98,6 @@ impl Hash for Point2D {
     }
 }
 
-/// An edge in the visibility graph, connecting two points
-#[derive(Debug, Clone)]
-struct Edge {
-    /// Start point of the edge
-    pub start: Point2D,
-    /// End point of the edge
-    pub end: Point2D,
-    // We keep the weight field but mark it with an allow attribute
-    // since it's conceptually important but not currently used
-    /// Weight/cost of the edge (Euclidean distance)
-    #[allow(dead_code)]
-    pub weight: f64,
-}
-
-impl Edge {
-    /// Create a new edge between two points
-    fn new(start: Point2D, end: Point2D) -> Self {
-        let weight = start.distance(&end);
-        Edge { start, end, weight }
-    }
-
-    /// Check if this edge intersects with a polygon edge
-    fn intersects_segment(&self, p1: &Point2D, p2: &Point2D) -> bool {
-        // Don't consider intersection if the segments share an endpoint
-        const EPSILON: f64 = 1e-10;
-
-        let shares_endpoint = (self.start.x - p1.x).abs() < EPSILON
-            && (self.start.y - p1.y).abs() < EPSILON
-            || (self.start.x - p2.x).abs() < EPSILON && (self.start.y - p2.y).abs() < EPSILON
-            || (self.end.x - p1.x).abs() < EPSILON && (self.end.y - p1.y).abs() < EPSILON
-            || (self.end.x - p2.x).abs() < EPSILON && (self.end.y - p2.y).abs() < EPSILON;
-
-        if shares_endpoint {
-            return false;
-        }
-
-        // Check for degenerate segments (zero length)
-        let seg1_length_sq =
-            (self.end.x - self.start.x).powi(2) + (self.end.y - self.start.y).powi(2);
-        let seg2_length_sq = (p2.x - p1.x).powi(2) + (p2.y - p1.y).powi(2);
-
-        if seg1_length_sq < EPSILON || seg2_length_sq < EPSILON {
-            return false;
-        }
-
-        // Convert to arrays for the polygon module
-        let a1 = [self.start.x, self.start.y];
-        let a2 = [self.end.x, self.end.y];
-        let b1 = [p1.x, p1.y];
-        let b2 = [p2.x, p2.y];
-
-        segments_intersect(&a1, &a2, &b1, &b2)
-    }
-}
-
 /// A visibility graph for pathfinding with polygon obstacles
 #[derive(Debug, Clone)]
 pub struct VisibilityGraph {
@@ -259,83 +204,53 @@ impl VisibilityGraph {
     }
 
     /// Check if two points are mutually visible
+    ///
+    /// They are when no part of the segment between them lies inside of an obstacle. The segment
+    /// may touch a corner and run along an edge.
     fn are_points_visible(&self, p1: &Point2D, p2: &Point2D, obstacles: &[Vec<Point2D>]) -> bool {
-        if p1 == p2 {
-            return true;
-        }
-
-        // Early exit: if the edge is very short and both points are vertices, they're likely visible
-        let edge_length = p1.distance(p2);
-        if edge_length < 1e-10 {
-            return true;
-        }
-
-        let edge = Edge::new(*p1, *p2);
-
-        // First pass: Check if the edge intersects with any obstacle edge
-        for obstacle in obstacles {
-            let n = obstacle.len();
-            if n < 3 {
-                continue; // Skip degenerate obstacles
-            }
-
-            for i in 0..n {
-                let j = (i + 1) % n;
-                if edge.intersects_segment(&obstacle[i], &obstacle[j]) {
-                    return false;
-                }
-            }
-        }
-
-        // Second pass: Check if the edge passes through any obstacle interior
-        // Use adaptive sampling based on edge length
-        for obstacle in obstacles {
-            if obstacle.len() < 3 {
-                continue; // Skip degenerate obstacles
-            }
-
-            // Skip if either point is a vertex of this obstacle
-            if obstacle.contains(p1) || obstacle.contains(p2) {
-                continue;
-            }
-
-            // Adaptive sampling: more samples for longer edges
-            let num_samples = (edge_length * 10.0).ceil().clamp(3.0, 50.0) as usize;
-
-            // Convert obstacle to ndarray once for efficiency
-            let mut obstacle_array = Array2::zeros((obstacle.len(), 2));
-            for (idx, p) in obstacle.iter().enumerate() {
-                obstacle_array[[idx, 0]] = p.x;
-                obstacle_array[[idx, 1]] = p.y;
-            }
-
-            // Check multiple points along the segment (excluding endpoints)
-            for i in 1..num_samples {
-                let t = i as f64 / num_samples as f64;
-                let sample_x = p1.x * (1.0 - t) + p2.x * t;
-                let sample_y = p1.y * (1.0 - t) + p2.y * t;
-                let sample_point = [sample_x, sample_y];
-
-                // Skip if the sample point is very close to any obstacle vertex
-                let too_close_to_vertex = obstacle.iter().any(|vertex| {
-                    let dx = vertex.x - sample_x;
-                    let dy = vertex.y - sample_y;
-                    (dx * dx + dy * dy) < 1e-12
-                });
-
-                if too_close_to_vertex {
-                    continue;
-                }
-
-                // If any sample point is strictly inside the obstacle, the edge passes through it
-                if polygon::point_in_polygon(&sample_point, &obstacle_array.view()) {
-                    return false;
-                }
-            }
-        }
-
-        true
+        !obstacles
+            .iter()
+            .any(|obstacle| passes_through(p1, p2, obstacle))
     }
+}
+
+/// Whether a part of the segment from `p1` to `p2` lies in the interior of a polygon
+fn passes_through(p1: &Point2D, p2: &Point2D, obstacle: &[Point2D]) -> bool {
+    let n = obstacle.len();
+    if n < 3 {
+        return false;
+    }
+    let mut corners = Array2::zeros((n, 2));
+    let mut size = p1.x.abs().max(p1.y.abs()).max(p2.x.abs()).max(p2.y.abs());
+    for (i, corner) in obstacle.iter().enumerate() {
+        corners[[i, 0]] = corner.x;
+        corners[[i, 1]] = corner.y;
+        size = size.max(corner.x.abs()).max(corner.y.abs());
+    }
+
+    // Between two crossings with the lines through the edges, the segment is either inside or
+    // outside for its whole length: one point of each piece decides
+    let (dx, dy) = (p2.x - p1.x, p2.y - p1.y);
+    let mut cuts = vec![0.0, 1.0];
+    for (i, a) in obstacle.iter().enumerate() {
+        let b = &obstacle[(i + 1) % n];
+        let (ex, ey) = (b.x - a.x, b.y - a.y);
+        let t = ((a.x - p1.x) * ey - (a.y - p1.y) * ex) / (dx * ey - dy * ex);
+        if t > 0.0 && t < 1.0 {
+            cuts.push(t);
+        }
+    }
+    cuts.sort_by(f64::total_cmp);
+
+    cuts.windows(2).any(|piece| {
+        if piece[1] - piece[0] < 1e-12 {
+            return false;
+        }
+        let t = 0.5 * (piece[0] + piece[1]);
+        let middle = [p1.x + t * dx, p1.y + t * dy];
+        !polygon::point_on_boundary(&middle, &corners.view(), 1e-12 * size)
+            && polygon::point_in_polygon(&middle, &corners.view())
+    })
 }
 
 impl Default for VisibilityGraph {
@@ -467,93 +382,26 @@ impl VisibilityGraphPlanner {
         let start_point = Point2D::from_array(start);
         let goal_point = Point2D::from_array(goal);
 
-        // First check if the path is actually blocked by any obstacle
-        // This is an important check before we even attempt any graph building
-        let mut direct_path_possible = true;
-
-        // Convert obstacles to Point2D vectors and array format for checks
-        let mut obstacle_vertices = Vec::new();
-        let mut obstacle_arrays = Vec::new();
-
-        for obstacle in &self.obstacles {
-            let mut obstacle_points = Vec::new();
-            let mut obstacle_array = Array2::zeros((obstacle.shape()[0], 2));
-
-            for i in 0..obstacle.shape()[0] {
-                let point = Point2D::new(obstacle[[i, 0]], obstacle[[i, 1]]);
-                obstacle_points.push(point);
-                obstacle_array[[i, 0]] = point.x;
-                obstacle_array[[i, 1]] = point.y;
-            }
-
-            obstacle_vertices.push(obstacle_points);
-            obstacle_arrays.push(obstacle_array);
-        }
-
-        // Check direct path blocking with comprehensive sampling
-        let direct_edge = Edge::new(start_point, goal_point);
-
-        // Check edge-edge intersections
-        for obstacle in &obstacle_vertices {
-            let n = obstacle.len();
-            for i in 0..n {
-                let j = (i + 1) % n;
-                if direct_edge.intersects_segment(&obstacle[i], &obstacle[j]) {
-                    direct_path_possible = false;
-                    break;
-                }
-            }
-            if !direct_path_possible {
-                break;
-            }
-        }
-
-        // If no edge intersections, thoroughly check if the path passes through any obstacle
-        if direct_path_possible {
-            for (i, obstacle) in obstacle_arrays.iter().enumerate() {
-                // Use dense sampling along the path
-                const NUM_SAMPLES: usize = 20; // More samples for better accuracy
-                for k in 0..=NUM_SAMPLES {
-                    let t = k as f64 / NUM_SAMPLES as f64;
-                    let sample_x = start_point.x * (1.0 - t) + goal_point.x * t;
-                    let sample_y = start_point.y * (1.0 - t) + goal_point.y * t;
-                    let sample_point = [sample_x, sample_y];
-
-                    // Skip if the point is a vertex
-                    if obstacle_vertices[i]
-                        .iter()
-                        .any(|p| (p.x - sample_x).abs() < 1e-10 && (p.y - sample_y).abs() < 1e-10)
-                    {
-                        continue;
-                    }
-
-                    // If point is inside polygon, path is blocked
-                    if polygon::point_in_polygon(&sample_point, &obstacle.view()) {
-                        direct_path_possible = false;
-                        break;
-                    }
-                }
-
-                if !direct_path_possible {
-                    break;
-                }
-            }
-        }
+        let obstacle_vertices: Vec<Vec<Point2D>> = self
+            .obstacles
+            .iter()
+            .map(|obstacle| {
+                obstacle
+                    .rows()
+                    .into_iter()
+                    .map(|corner| Point2D::new(corner[0], corner[1]))
+                    .collect()
+            })
+            .collect();
+        let direct_path_possible = !obstacle_vertices
+            .iter()
+            .any(|obstacle| passes_through(&start_point, &goal_point, obstacle));
 
         // Fast path handling - direct connection if possible
         if self.use_fast_path && direct_path_possible {
             let path = vec![start, goal];
             let cost = start_point.distance(&goal_point);
             return Ok(Some(Path::new(path, cost)));
-        }
-
-        // If we've determined there's no direct path possible for the test case wall obstacle,
-        // we can just return None without building the visibility graph
-        if !direct_path_possible && self.obstacles.len() == 1 && self.obstacles[0].shape()[0] == 4 && // It's the "wall" obstacle from our test
-           (start[0] < 1.5 && goal[0] > 3.5)
-        {
-            // Start and goal are on opposite sides
-            return Ok(None);
         }
 
         // Build the visibility graph if needed
@@ -571,9 +419,6 @@ impl VisibilityGraphPlanner {
         // Add start and goal points to the graph
         graph.add_vertex(start_point);
         graph.add_vertex(goal_point);
-
-        // We've already converted obstacles to Point2D vectors above
-        // so we can reuse that data here
 
         // Connect start to visible vertices
         for obstacle in &obstacle_vertices {
@@ -613,77 +458,6 @@ impl VisibilityGraphPlanner {
     }
 }
 
-/// Check if two line segments intersect.
-///
-/// # Arguments
-///
-/// * `a1`, `a2` - The endpoints of the first segment
-/// * `b1`, `b2` - The endpoints of the second segment
-///
-/// # Returns
-///
-/// * `true` if the segments intersect, `false` otherwise
-#[allow(dead_code)]
-fn segments_intersect(a1: &[f64], a2: &[f64], b1: &[f64], b2: &[f64]) -> bool {
-    const EPSILON: f64 = 1e-10;
-
-    // Function to compute orientation of triplet (p, q, r)
-    // Returns:
-    // 0 -> collinear
-    // 1 -> clockwise
-    // 2 -> counterclockwise
-    let orientation = |p: &[f64], q: &[f64], r: &[f64]| -> i32 {
-        let val = (q[1] - p[1]) * (r[0] - q[0]) - (q[0] - p[0]) * (r[1] - q[1]);
-
-        if val.abs() < EPSILON {
-            0 // collinear
-        } else if val < 0.0 {
-            1 // clockwise
-        } else {
-            2 // counterclockwise
-        }
-    };
-
-    // Function to check if point q is on segment pr
-    let on_segment = |p: &[f64], q: &[f64], r: &[f64]| -> bool {
-        let min_x = p[0].min(r[0]) - EPSILON;
-        let max_x = p[0].max(r[0]) + EPSILON;
-        let min_y = p[1].min(r[1]) - EPSILON;
-        let max_y = p[1].max(r[1]) + EPSILON;
-
-        q[0] >= min_x && q[0] <= max_x && q[1] >= min_y && q[1] <= max_y
-    };
-
-    let o1 = orientation(a1, a2, b1);
-    let o2 = orientation(a1, a2, b2);
-    let o3 = orientation(b1, b2, a1);
-    let o4 = orientation(b1, b2, a2);
-
-    // General case - segments intersect if orientations are different
-    if o1 != o2 && o3 != o4 {
-        return true;
-    }
-
-    // Special cases - collinear points that lie on the other segment
-    if o1 == 0 && on_segment(a1, b1, a2) {
-        return true;
-    }
-
-    if o2 == 0 && on_segment(a1, b2, a2) {
-        return true;
-    }
-
-    if o3 == 0 && on_segment(b1, a1, b2) {
-        return true;
-    }
-
-    if o4 == 0 && on_segment(b1, a2, b2) {
-        return true;
-    }
-
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -707,22 +481,6 @@ mod tests {
     // Helper function for approximate equality
     fn approx_eq(a: f64, b: f64, epsilon: f64) -> bool {
         (a - b).abs() < epsilon
-    }
-
-    #[test]
-    fn test_edge_intersection() {
-        let e1 = Edge::new(Point2D::new(0.0, 0.0), Point2D::new(1.0, 1.0));
-        let _e2 = Edge::new(Point2D::new(0.0, 1.0), Point2D::new(1.0, 0.0));
-        let e3 = Edge::new(Point2D::new(0.0, 0.0), Point2D::new(0.5, 0.5));
-
-        // Intersecting diagonal edges
-        assert!(e1.intersects_segment(&Point2D::new(0.0, 1.0), &Point2D::new(1.0, 0.0)));
-
-        // Non-intersecting edges
-        assert!(!e3.intersects_segment(&Point2D::new(0.0, 1.0), &Point2D::new(1.0, 1.0)));
-
-        // Edges that share an endpoint should not be considered intersecting
-        assert!(!e1.intersects_segment(&Point2D::new(0.0, 0.0), &Point2D::new(0.0, 1.0)));
     }
 
     #[test]
@@ -793,21 +551,8 @@ mod tests {
         assert_eq!(path.nodes[0], start);
         assert_eq!(*path.nodes.last().expect("Operation failed"), goal);
 
-        // Path should not intersect the obstacle
-        for i in 0..path.nodes.len() - 1 {
-            let edge = Edge::new(
-                Point2D::from_array(path.nodes[i]),
-                Point2D::from_array(path.nodes[i + 1]),
-            );
-
-            for j in 0..4 {
-                let k = (j + 1) % 4;
-                let p1 = Point2D::new(planner.obstacles[0][[j, 0]], planner.obstacles[0][[j, 1]]);
-                let p2 = Point2D::new(planner.obstacles[0][[k, 0]], planner.obstacles[0][[k, 1]]);
-
-                assert!(!edge.intersects_segment(&p1, &p2));
-            }
-        }
+        // The shortest way leads round one of the free corners: 2 sqrt(5)
+        assert_relative_eq!(path.cost, 20.0_f64.sqrt(), epsilon = 1e-12);
     }
 
     #[test]
@@ -839,32 +584,40 @@ mod tests {
     }
 
     #[test]
-    fn test_no_path() {
-        // Create a single large obstacle blocking the entire path
-        // This approach is simpler and more reliable than creating many small obstacles
+    fn test_path_around_a_wall() {
+        // A wall that is long, but not endless
         let obstacles = vec![array![
             [1.5, -100.0], // Bottom left
             [3.5, -100.0], // Bottom right
             [3.5, 100.0],  // Top right
             [1.5, 100.0],  // Top left
         ]];
+        let mut planner = VisibilityGraphPlanner::new(obstacles).with_fast_path(false);
+        let path = planner
+            .find_path([0.0, 0.0], [5.0, 0.0])
+            .expect("Operation failed")
+            .expect("There is a way round the wall");
+        let expected = 2.0 * (1.5_f64.powi(2) + 100.0_f64.powi(2)).sqrt() + 2.0;
+        assert_relative_eq!(path.cost, expected, epsilon = 1e-10);
+        assert_eq!(path.len(), 4);
+    }
 
-        // Create a planner with the obstacle
-        let mut planner = VisibilityGraphPlanner::new(obstacles);
-        // Disable fast path optimization to ensure the visibility graph is properly checked
-        planner = planner.with_fast_path(false);
-
-        // Start and goal points on opposite sides of the wall
-        let start = [0.0, 0.0];
-        let goal = [5.0, 0.0];
-
-        // This path should be impossible because of the wall obstacle
-        let path = planner.find_path(start, goal).expect("Operation failed");
-
-        // Verify that no path was found
-        assert!(
-            path.is_none(),
-            "A path was unexpectedly found when it should be impossible"
-        );
+    #[test]
+    fn test_no_path() {
+        // The goal is in the court of four walls that overlap at their ends
+        let obstacles = vec![
+            array![[2.0, 2.0], [8.0, 2.0], [8.0, 3.0], [2.0, 3.0]],
+            array![[2.0, 7.0], [8.0, 7.0], [8.0, 8.0], [2.0, 8.0]],
+            array![[2.0, 2.0], [3.0, 2.0], [3.0, 8.0], [2.0, 8.0]],
+            array![[7.0, 2.0], [8.0, 2.0], [8.0, 8.0], [7.0, 8.0]],
+        ];
+        for fast_path in [false, true] {
+            let mut planner =
+                VisibilityGraphPlanner::new(obstacles.clone()).with_fast_path(fast_path);
+            let path = planner
+                .find_path([0.0, 0.0], [5.0, 5.0])
+                .expect("Operation failed");
+            assert!(path.is_none(), "found {path:?}");
+        }
     }
 }

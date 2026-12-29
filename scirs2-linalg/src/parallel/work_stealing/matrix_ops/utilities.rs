@@ -112,8 +112,8 @@ where
     Ok(x)
 }
 
-/// Matrix exponential by scaling and squaring of a degree-13 Taylor
-/// polynomial, with the matrix products on `workers` threads.
+/// Matrix exponential by scaling and squaring of a degree-18 Taylor
+/// polynomial (its remainder for a norm of 1 is 1 / 19! < 2^-56), with the matrix products on `workers` threads.
 pub fn parallel_matrix_exponential_work_stealing<F>(
     a: &ArrayView2<F>,
     workers: usize,
@@ -145,7 +145,7 @@ where
     let scaled_factor = two.powi(-(scaling_factor as i32));
     let scaled_matrix = a.mapv(|x| x * scaled_factor);
 
-    let mut result = taylor_exponential(&scaled_matrix.view(), 13, workers)?;
+    let mut result = taylor_exponential(&scaled_matrix.view(), 18, workers)?;
     for _ in 0..scaling_factor {
         result = parallel_gemm_work_stealing(&result.view(), &result.view(), workers)?;
     }

@@ -21,6 +21,7 @@
 //! - Sobol' sensitivity indices: S_i = Σ_{α: α_i>0, α_j=0 j≠i} c_α² / `Var[u]`
 
 use crate::error::{IntegrateError, IntegrateResult};
+use crate::quadrature::gaussian::{gauss_laguerre, golub_welsch};
 
 /// Family of orthogonal polynomials for PCE
 #[non_exhaustive]
@@ -385,9 +386,10 @@ impl PolynomialChaos {
     /// Gauss-Hermite quadrature (probabilist's weight: exp(-x²/2)/√(2π)).
     ///
     /// Returns n-point rule with nodes = roots of H_n(x) and weights normalized to sum to 1.
-    /// Uses Newton's method for accurate root finding.
     pub fn gauss_hermite(n: usize) -> (Vec<f64>, Vec<f64>) {
-        gauss_hermite_newton(n)
+        let off_diagonal: Vec<f64> = (1..n).map(|k| (k as f64).sqrt()).collect();
+        // Empty for n = 0, as for the Legendre rule
+        golub_welsch(&vec![0.0; n], &off_diagonal, 1.0).unwrap_or_default()
     }
 
     /// Gauss-Legendre quadrature on [-1, 1] with weight function 1.
@@ -401,7 +403,7 @@ impl PolynomialChaos {
     ///
     /// Returns n-point rule with weights normalized to sum to 1.
     pub fn gauss_laguerre(n: usize) -> (Vec<f64>, Vec<f64>) {
-        gauss_laguerre_newton(n)
+        gauss_laguerre(n).unwrap_or_default()
     }
 
     /// Probabilist's Hermite polynomial H_n(x) via recurrence.
@@ -554,223 +556,6 @@ fn gauss_legendre_newton(n: usize) -> (Vec<f64>, Vec<f64>) {
     }
 
     (pts, wts)
-}
-
-/// Gauss-Hermite quadrature via Newton's method on probabilist's Hermite polynomials H_n.
-///
-/// Nodes are roots of H_n(x), weights are n! / (n * H_{n-1}(x_k))².
-/// The weights are normalized to sum to 1 (matching the standard normal distribution).
-fn gauss_hermite_newton(n: usize) -> (Vec<f64>, Vec<f64>) {
-    if n == 0 {
-        return (vec![], vec![]);
-    }
-    if n == 1 {
-        return (vec![0.0], vec![1.0]);
-    }
-    if n == 2 {
-        return (vec![-1.0, 1.0], vec![0.5, 0.5]);
-    }
-
-    let mut pts = vec![0.0_f64; n];
-    let mut wts = vec![0.0_f64; n];
-
-    // Compute half the roots (symmetry: H_n has roots symmetric around 0)
-    let m = n.div_ceil(2);
-
-    for i in 0..m {
-        // Initial guess: use asymptotic approximation for Hermite roots
-        // x_i ≈ sqrt(2n+1) * cos(pi*(4*i+3)/(4*n+2)) for physicist's Hermite
-        // For probabilist's: scale by sqrt(2)
-        let nf = n as f64;
-        let mut x = (2.0_f64 * nf + 1.0).sqrt()
-            * (std::f64::consts::PI * (4.0 * i as f64 + 3.0) / (4.0 * nf + 2.0)).cos();
-
-        // Newton's method for H_n(x) = 0
-        for _ in 0..200 {
-            // Evaluate H_n(x) and H_{n-1}(x) via recurrence
-            let (h_n, h_nm1) = hermite_eval_pair(n, x);
-            // H'_n = n * H_{n-1} (probabilist's Hermite)
-            let dp = nf * h_nm1;
-            if dp.abs() < f64::MIN_POSITIVE {
-                break;
-            }
-            let dx = h_n / dp;
-            x -= dx;
-            if dx.abs() < f64::EPSILON * (x.abs() + 1.0) {
-                break;
-            }
-        }
-
-        // Weight: w_i = n! / (n * H_{n-1}(x_i)^2)
-        // For normalized weights summing to 1: divide by n! * sqrt(2pi)
-        let (_, h_nm1) = hermite_eval_pair(n, x);
-        // Standard formula for weights of Gauss-Hermite with exp(-x²/2) weight:
-        // w_i = (n-1)! * sqrt(2*pi) / (n * H_{n-1}(x_i)^2)
-        // We'll compute raw weights and then normalize.
-        let w_raw = if h_nm1.abs() > f64::MIN_POSITIVE {
-            1.0 / (nf * h_nm1 * h_nm1)
-        } else {
-            0.0
-        };
-
-        pts[i] = -x.abs();
-        pts[n - 1 - i] = x.abs();
-        wts[i] = w_raw;
-        wts[n - 1 - i] = w_raw;
-    }
-
-    // Handle middle point if n is odd
-    if n % 2 == 1 {
-        let mid = n / 2;
-        // Roots are symmetric; the middle root for odd n is 0
-        pts[mid] = 0.0;
-        let (_, h_nm1) = hermite_eval_pair(n, 0.0);
-        let nf = n as f64;
-        wts[mid] = if h_nm1.abs() > f64::MIN_POSITIVE {
-            1.0 / (nf * h_nm1 * h_nm1)
-        } else {
-            1.0 / nf
-        };
-    }
-
-    // Normalize so weights sum to 1
-    let w_sum: f64 = wts.iter().sum();
-    if w_sum > f64::MIN_POSITIVE {
-        for w in &mut wts {
-            *w /= w_sum;
-        }
-    }
-
-    // Sort ascending
-    let mut pairs: Vec<(f64, f64)> = pts.iter().zip(wts.iter()).map(|(&p, &w)| (p, w)).collect();
-    pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    let pts: Vec<f64> = pairs.iter().map(|(p, _)| *p).collect();
-    let wts: Vec<f64> = pairs.iter().map(|(_, w)| *w).collect();
-
-    (pts, wts)
-}
-
-/// Evaluate H_n(x) and H_{n-1}(x) (probabilist's Hermite) simultaneously.
-fn hermite_eval_pair(n: usize, x: f64) -> (f64, f64) {
-    if n == 0 {
-        return (1.0, 0.0);
-    }
-    if n == 1 {
-        return (x, 1.0);
-    }
-    let mut h_prev = 1.0_f64;
-    let mut h_curr = x;
-    for k in 1..n {
-        let h_next = x * h_curr - k as f64 * h_prev;
-        h_prev = h_curr;
-        h_curr = h_next;
-    }
-    (h_curr, h_prev)
-}
-
-/// Gauss-Laguerre quadrature via Newton's method.
-///
-/// Nodes are roots of L_n(x), weights = x_i / ((n+1)*L_{n+1}(x_i))^2.
-/// Normalized to sum to 1.
-fn gauss_laguerre_newton(n: usize) -> (Vec<f64>, Vec<f64>) {
-    if n == 0 {
-        return (vec![], vec![]);
-    }
-    if n == 1 {
-        return (vec![1.0], vec![1.0]);
-    }
-
-    let nf = n as f64;
-    let mut pts = vec![0.0_f64; n];
-    let mut wts = vec![0.0_f64; n];
-
-    for i in 0..n {
-        // Initial guess for Laguerre roots (Golub-Welsch or simple approximation)
-        let mut x = if i == 0 {
-            3.0 / (1.0 + 2.4 / nf)
-        } else if i == 1 {
-            7.5 / (1.0 + 2.5 / nf)
-        } else {
-            let ai = (i as f64 - 0.5) * std::f64::consts::PI / (nf + 0.5);
-            let x0 = (1.0 + 0.2 * ai * ai).sqrt() * ai;
-            x0 * x0
-        };
-
-        for _ in 0..200 {
-            let (l_n, l_nm1) = laguerre_eval_pair(n, x);
-            // L'_n(x) = -L_{n-1}(x) + (L_n - L_{n-1})/(x) ... use derivative formula
-            // L'_n(x) = (n * L_n(x) - n * L_{n-1}(x)) / x  (standard derivative recurrence)
-            // Actually: n*L_n = (2n-1-x)*L_{n-1} - (n-1)*L_{n-2}
-            // L'_n = (L_n - L_{n-1}) * n / x   for x > 0
-            let dp = if x.abs() > f64::EPSILON {
-                nf * (l_n - l_nm1) / x
-            } else {
-                -nf
-            };
-            if dp.abs() < f64::MIN_POSITIVE {
-                break;
-            }
-            let dx = l_n / dp;
-            x -= dx;
-            x = x.max(f64::MIN_POSITIVE); // Keep positive
-            if dx.abs() < f64::EPSILON * (x + 1.0) {
-                break;
-            }
-        }
-
-        pts[i] = x;
-        // Weight: w_i = x_i / ((n+1) * L_{n+1}(x_i))^2
-        let (_, l_nm1) = laguerre_eval_pair(n, x);
-        // Simpler: w_i = x_i / (n+1)^2 / L_{n+1}(x_i)^2
-        let l_np1 = laguerre_eval_n(n + 1, x);
-        let denom = (nf + 1.0) * l_np1;
-        wts[i] = if denom.abs() > f64::MIN_POSITIVE {
-            x / (denom * denom)
-        } else {
-            let _ = l_nm1;
-            1.0 / nf
-        };
-    }
-
-    // Normalize weights to sum to 1
-    let w_sum: f64 = wts.iter().sum();
-    if w_sum > f64::MIN_POSITIVE {
-        for w in &mut wts {
-            *w /= w_sum;
-        }
-    }
-
-    // Sort ascending
-    let mut pairs: Vec<(f64, f64)> = pts.iter().zip(wts.iter()).map(|(&p, &w)| (p, w)).collect();
-    pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    let pts: Vec<f64> = pairs.iter().map(|(p, _)| *p).collect();
-    let wts: Vec<f64> = pairs.iter().map(|(_, w)| *w).collect();
-
-    (pts, wts)
-}
-
-/// Evaluate L_n(x) and L_{n-1}(x) simultaneously.
-fn laguerre_eval_pair(n: usize, x: f64) -> (f64, f64) {
-    if n == 0 {
-        return (1.0, 0.0);
-    }
-    if n == 1 {
-        return (1.0 - x, 1.0);
-    }
-    let mut l_prev = 1.0_f64;
-    let mut l_curr = 1.0 - x;
-    for k in 1..n {
-        let kf = k as f64;
-        let l_next = ((2.0 * kf + 1.0 - x) * l_curr - kf * l_prev) / (kf + 1.0);
-        l_prev = l_curr;
-        l_curr = l_next;
-    }
-    (l_curr, l_prev)
-}
-
-/// Evaluate L_n(x) only.
-fn laguerre_eval_n(n: usize, x: f64) -> f64 {
-    laguerre_eval_pair(n, x).0
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@ use scirs2_core::numeric::Complex;
 use scirs2_core::numeric::{Float, NumAssign};
 use std::iter::Sum;
 
-use crate::decomposition::{cholesky, qz};
+use crate::decomposition::cholesky;
 use crate::error::{LinalgError, LinalgResult};
 use crate::parallel;
 use crate::solve::solve_triangular;
@@ -24,13 +24,12 @@ use super::standard::{eig, eigh, EigenResult};
 /// Solve the general generalized eigenvalue problem Ax = λBx.
 ///
 /// This function solves the generalized eigenvalue problem where both A and B
-/// can be arbitrary square matrices. It uses the QZ decomposition to compute
-/// the generalized eigenvalues and eigenvectors.
+/// can be arbitrary square matrices.
 ///
 /// # Arguments
 ///
 /// * `a` - Left-hand side matrix A
-/// * `b` - Right-hand side matrix B (should be non-singular)
+/// * `b` - Right-hand side matrix B; if it is singular, some eigenvalues are infinite
 /// * `workers` - Number of worker threads (None = use default)
 ///
 /// # Returns
@@ -51,7 +50,8 @@ use super::standard::{eig, eigh, EigenResult};
 ///
 /// # Notes
 ///
-/// This function uses the QZ decomposition to solve the generalized eigenvalue problem.
+/// The function solves the standard eigenvalue problem of `(A - s B)⁻¹ B` for a number `s` that is not
+/// an eigenvalue. If `A - s B` is singular for every `s`, it returns an error.
 /// For symmetric matrices with positive definite B, consider using `eigh_gen` for better
 /// numerical properties.
 #[allow(dead_code)]
@@ -85,55 +85,11 @@ where
         )));
     }
 
-    let n = a.nrows();
-
     // Special case: if B is identity matrix, solve standard eigenvalue problem
-    let is_identity = check_identitymatrix(b);
-
-    if is_identity {
-        // B is identity, so Ax = λBx becomes Ax = λx (standard eigenvalue problem)
+    if check_identitymatrix(b) {
         return eig(a, workers);
     }
-
-    // Special case for 1x1 matrices
-    if n == 1 {
-        let a_val = a[[0, 0]];
-        let b_val = b[[0, 0]];
-
-        if b_val.abs() < F::epsilon() {
-            return Err(LinalgError::ComputationError(
-                "Matrix B is singular (zero diagonal element)".to_string(),
-            ));
-        }
-
-        let eigenvalue = Complex::new(a_val / b_val, F::zero());
-        let eigenvector = Array2::eye(1).mapv(|x| Complex::new(x, F::zero()));
-
-        return Ok((Array1::from_elem(1, eigenvalue), eigenvector));
-    }
-
-    // For larger matrices, use QZ decomposition
-    let (_q, aa, bb, z) = qz(a, b)?;
-
-    // Extract generalized eigenvalues from the QZ decomposition
-    // The generalized eigenvalues are α_i/β_i where α_i = AA[i,i] and β_i = BB[i,i]
-    let mut eigenvalues = Array1::zeros(n);
-    for i in 0..n {
-        let alpha = aa[[i, i]];
-        let beta = bb[[i, i]];
-
-        if beta.abs() < F::epsilon() {
-            // Infinite eigenvalue - this is a special case
-            eigenvalues[i] = Complex::new(F::infinity(), F::zero());
-        } else {
-            eigenvalues[i] = Complex::new(alpha / beta, F::zero());
-        }
-    }
-
-    // The eigenvectors are the columns of Z
-    let eigenvectors = z.mapv(|x| Complex::new(x, F::zero()));
-
-    Ok((eigenvalues, eigenvectors))
+    super::pair::eig_pair(a, b)
 }
 
 /// Solve the symmetric generalized eigenvalue problem Ax = λBx where both A and B are symmetric.

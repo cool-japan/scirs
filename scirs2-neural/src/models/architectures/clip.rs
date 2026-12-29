@@ -6,7 +6,7 @@
 //! CLIP is a multi-modal model that learns visual concepts from natural language supervision,
 //! enabling zero-shot transfer to various visual classification tasks.
 
-use crate::error::Result;
+use crate::error::{NeuralError, Result};
 use crate::layers::{Dense, Layer, LayerNorm, Sequential};
 use crate::models::architectures::{ViTConfig, VisionTransformer};
 use crate::transformer::TransformerEncoderLayer;
@@ -146,6 +146,22 @@ impl<
             config: _config,
         })
     }
+
+    /// Embeds one-hot tokens, `[batch, sequence, vocabulary]` to `[batch, sequence, hidden]`.
+    fn embed_tokens(&self, input: &Array<F, IxDyn>) -> Result<Array<F, IxDyn>> {
+        let &[batch, sequence, vocabulary] = input.shape() else {
+            return Err(NeuralError::InferenceError(format!(
+                "Expected one-hot tokens [batch, sequence, vocabulary], got the shape {:?}",
+                input.shape()
+            )));
+        };
+        let tokens = input.to_shape((batch * sequence, vocabulary))?;
+        let embedded = self
+            .token_embedding
+            .forward(&tokens.to_owned().into_dyn())?;
+        let hidden = self.config.hidden_size;
+        Ok(embedded.into_shape_with_order(IxDyn(&[batch, sequence, hidden]))?)
+    }
 }
 impl<
         F: Float
@@ -168,7 +184,7 @@ impl<
 
     fn forward(&self, input: &Array<F, IxDyn>) -> Result<Array<F, IxDyn>> {
         // Apply token embedding
-        let mut x = self.token_embedding.forward(input)?;
+        let mut x = self.embed_tokens(input)?;
         // Apply position embedding
         x = self.position_embedding.forward(&x)?;
         // Apply transformer encoder layers
@@ -178,13 +194,8 @@ impl<
         // Apply layer normalization
         x = self.layer_norm.forward(&x)?;
         // Extract the [CLS] token embedding (assuming it's the first token)
-        let batch_size = x.shape()[0];
-        let hidden_size = x.shape()[2];
-        let cls_token = x
-            .slice_axis(Axis(1), scirs2_core::ndarray::Slice::from(0..1))
-            .into_shape_with_order((batch_size, hidden_size))?;
-        // Apply projection - convert to owned array to fix the reference type
-        let cls_token_owned = cls_token.to_owned().into_dyn();
+        let cls_token_owned = x.index_axis(Axis(1), 0).to_owned().into_dyn();
+        // Apply projection
         let output = self.projection.forward(&cls_token_owned)?;
         Ok(output)
     }
@@ -194,36 +205,35 @@ impl<
         input: &Array<F, IxDyn>,
         grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        // CLIPTextEncoder backward: reverse the forward pass
-        // Backward through projection
-        let grad_after_proj = self.projection.backward(grad_output, grad_output)?;
-        // Expand CLS token gradient back to full sequence
-        // Note: This is simplified - in reality we need to handle the slicing properly
-        let batch_size = input.shape()[0];
-        let seq_len = input.shape()[1];
-        let hidden_size = grad_after_proj.shape()[1];
-        // Create gradient for full sequence (most gradients go to CLS token position)
-        let mut grad_full_seq =
-            Array::<F, IxDyn>::zeros(IxDyn(&[batch_size, seq_len, hidden_size]));
-        // Put the gradient at the CLS token position (index 0)
-        for i in 0..batch_size {
-            for j in 0..hidden_size {
-                grad_full_seq[[i, 0, j]] = grad_after_proj[[i, j]];
-            }
+        // Input of every component, which the backward passes need
+        let embedded = self.embed_tokens(input)?;
+        let mut inputs = vec![self.position_embedding.forward(&embedded)?];
+        for layer in &self.encoder_layers {
+            let output = layer.forward(&inputs[inputs.len() - 1])?;
+            inputs.push(output);
         }
-        let grad_full_seq = grad_full_seq.into_dyn();
-        // Backward through layer normalization
-        let mut grad = self.layer_norm.backward(&grad_full_seq, &grad_full_seq)?;
-        // Backward through transformer encoder layers in reverse order
-        for layer in self.encoder_layers.iter().rev() {
-            grad = layer.backward(&grad, &grad)?;
+        let last = &inputs[self.encoder_layers.len()];
+        let normalized = self.layer_norm.forward(last)?;
+        let first_token = normalized.index_axis(Axis(1), 0).to_owned().into_dyn();
+        self.projection.forward(&first_token)?;
+
+        // Only the first token has an influence on the output.
+        let grad_first = self.projection.backward(&first_token, grad_output)?;
+        let mut grad = Array::<F, IxDyn>::zeros(normalized.raw_dim());
+        grad.index_axis_mut(Axis(1), 0).assign(&grad_first);
+        grad = self.layer_norm.backward(last, &grad)?;
+        for (layer, x) in self.encoder_layers.iter().zip(&inputs).rev() {
+            grad = layer.backward(x, &grad)?;
         }
-        // Backward through position embedding.
-        // SinusoidalPositionalEncoding is parameter-free; its backward is a pass-through
-        // (∂L/∂input = ∂L/∂output since output = input + fixed_encoding).
-        grad = self.position_embedding.backward(&grad, &grad)?;
-        // Backward through token embedding
-        let grad_input = self.token_embedding.backward(input, &grad)?;
+        grad = self.position_embedding.backward(&embedded, &grad)?;
+        let rows = |x: &Array<F, IxDyn>| -> Result<Array<F, IxDyn>> {
+            let width = x.shape()[2];
+            Ok(x.to_shape((x.len() / width, width))?.to_owned().into_dyn())
+        };
+        let grad_input = self
+            .token_embedding
+            .backward(&rows(input)?, &rows(&grad)?)?
+            .into_shape_with_order(input.raw_dim())?;
         Ok(grad_input)
     }
 
@@ -343,7 +353,9 @@ impl<
         input: &Array<F, IxDyn>,
         grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        let grad_after_proj = self.projection.backward(grad_output, grad_output)?;
+        let features = self.vision_transformer.forward(input)?;
+        self.projection.forward(&features)?;
+        let grad_after_proj = self.projection.backward(&features, grad_output)?;
         self.vision_transformer.backward(input, &grad_after_proj)
     }
 
@@ -564,7 +576,9 @@ impl<
     ) -> Result<Array<F, IxDyn>> {
         let mut grad = grad_output.clone();
         if let Some(ref classifier) = self.classifier {
-            grad = classifier.backward(&grad, &grad)?;
+            let features = self.vision_encoder.forward(input)?;
+            classifier.forward(&features)?;
+            grad = classifier.backward(&features, &grad)?;
         }
         self.vision_encoder.backward(input, &grad)
     }
@@ -659,4 +673,25 @@ fn compute_similarity<F: Float + Debug + ScalarOperand>(
     // Apply temperature scaling
     let scaled_similarity = similarity * temperature;
     Ok(scaled_similarity.into_dyn())
+}
+
+#[cfg(test)]
+mod gradient_tests {
+    use super::*;
+
+    #[test]
+    fn gradient_of_the_text_encoder() {
+        let config = CLIPTextConfig {
+            vocab_size: 5,
+            hidden_size: 4,
+            intermediate_size: 6,
+            num_layers: 2,
+            num_heads: 2,
+            max_position_embeddings: 7,
+            dropout_rate: 0.0,
+            layer_norm_eps: 1e-5,
+        };
+        let encoder = CLIPTextEncoder::<f64>::new(config, 3).expect("encoder");
+        super::super::check_input_gradient(&encoder, &[2, 3, 5]);
+    }
 }

@@ -1,10 +1,12 @@
 # scirs2-sparse Development TODO
 
-## Status: v0.6.7 (released 2026-12-26)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** `expm`, `expm_multiply` and the functions of `matfuncs` use the kernels of `scirs2-core`. Known issues: `cgs` diverges, `svds`, `eigs` and `eigsh` return wrong values or fail, and `bicgstab` and `gmres` (with a restart of 60) do not converge for a tridiagonal matrix of order 300; `spsolve` and `cg` are right. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-sparse`, 2026-12-28, 0 failed): 1113 passed / 3 ignored with default features; 1113 passed / 3 ignored with `--all-features`; 107 documentation examples pass.
 
 **0.6.7:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades); the content below remains accurate.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 1109 passed / 3 skipped with default features; 1109 passed / 3 skipped with `--all-features`.
 
 **0.6.6:** compiles with default features off (it uses `scirs2_core::parallel_ops` unconditionally; fixed by the `scirs2-core` change that makes `parallel_ops` available without `parallel`). See CHANGELOG.md `[0.6.6]`.
 

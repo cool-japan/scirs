@@ -19,7 +19,7 @@
 //!
 //! ## 🎯 Key Features
 //!
-//! - **SciPy Compatibility**: Drop-in replacement for `scipy.special` functions
+//! - **Modeled after SciPy**: names and results follow `scipy.special`; the arguments follow Rust
 //! - **100+ Functions**: Gamma, Bessel, error, elliptic, hypergeometric, orthogonal polynomials
 //! - **Numerical Stability**: Carefully implemented algorithms avoiding overflow/underflow
 //! - **GPU Acceleration**: CUDA/ROCm support for array operations
@@ -44,7 +44,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! scirs2-special = "0.6.7"
+//! scirs2-special = "0.6.8"
 //! ```
 //!
 //!
@@ -96,8 +96,8 @@
 //!
 //! ## 🔒 Version Information
 //!
-//! - **Version**: 0.6.7
-//! - **Release Date**: 2026-12-26
+//! - **Version**: 0.6.8
+//! - **Release Date**: 2026-12-29
 //! - **Repository**: [github.com/cool-japan/scirs](https://github.com/cool-japan/scirs)
 
 // Export error types
@@ -130,6 +130,7 @@ mod ellipsoidal;
 mod elliptic;
 pub mod elliptic_ext;
 pub mod erf;
+mod exponential_integrals;
 #[cfg(test)]
 mod extended_property_tests;
 pub mod extended_scipy_validation;
@@ -178,7 +179,6 @@ pub mod visualization;
 mod voigt;
 mod wright;
 mod wright_bessel;
-mod wright_simplified;
 mod zeta;
 mod zeta_ext;
 
@@ -533,11 +533,12 @@ pub use voigt::{
     pseudo_voigt, voigt_profile, voigt_profile_array, voigt_profile_fwhm, voigt_profile_fwhm_array,
     voigt_profile_normalized,
 };
-pub use wright::{wright_omega_optimized, wright_omega_real_optimized};
+pub use wright::{
+    wright_omega, wright_omega_optimized, wright_omega_real, wright_omega_real_optimized,
+};
 pub use wright_bessel::{
     log_wright_bessel, wright_bessel, wright_bessel_complex, wright_bessel_zeros,
 };
-pub use wright_simplified::{wright_omega, wright_omega_real};
 pub use zeta::{hurwitz_zeta, zeta, zetac};
 pub use zeta_ext::{dirichlet_eta, lerch_phi, riemann_zeta, riemann_zeta_complex};
 

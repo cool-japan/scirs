@@ -5,11 +5,9 @@
 // applications such as noise removal, echo cancellation, and phase shifting.
 
 use super::common::{validation::validate_cutoff_frequency, FilterCoefficients};
-use super::transform::zpk_to_tf;
 use crate::error::{SignalError, SignalResult};
 use crate::lti::design::tf as design_tf;
 use crate::lti::TransferFunction;
-use scirs2_core::numeric::Complex64;
 
 #[allow(unused_imports)]
 /// Design a notch filter to remove a specific frequency
@@ -21,7 +19,8 @@ use scirs2_core::numeric::Complex64;
 /// # Arguments
 ///
 /// * `notch_freq` - Frequency to notch (normalized from 0 to 1, where 1 is Nyquist)
-/// * `quality_factor` - Q factor controlling notch width (higher Q = narrower notch)
+/// * `quality_factor` - Q factor controlling notch width (higher Q = narrower notch): the notch
+///   frequency divided by the width of the band with an attenuation of more than 3 dB
 ///
 /// # Returns
 ///
@@ -46,28 +45,18 @@ pub fn notch_filter(notch_freq: f64, qualityfactor: f64) -> SignalResult<FilterC
         ));
     }
 
-    // Convert normalized frequency to angular frequency
+    // The bandwidth at -3 dB is notch_freq / Q; the gain is 1 at 0 and at the Nyquist frequency
     let omega = std::f64::consts::PI * notch_freq;
-
-    // Calculate pole radius and zero locations
-    let r = 1.0 - std::f64::consts::PI * notch_freq / qualityfactor;
-
-    // Zeros are on the unit circle at the notch frequency
-    let zeros = vec![
-        Complex64::new(omega.cos(), omega.sin()),  // e^(j*omega)
-        Complex64::new(omega.cos(), -omega.sin()), // e^(-j*omega)
-    ];
-
-    // Poles are inside the unit circle at the same angle
-    let poles = vec![
-        Complex64::new(r * omega.cos(), r * omega.sin()), // r * e^(j*omega)
-        Complex64::new(r * omega.cos(), -r * omega.sin()), // r * e^(-j*omega)
-    ];
-
-    // Unity gain at DC
-    let gain = 1.0;
-
-    zpk_to_tf(&zeros, &poles, gain)
+    let bandwidth = omega / qualityfactor;
+    if bandwidth >= std::f64::consts::PI {
+        return Err(SignalError::ValueError(
+            "Quality factor too small: the notch would be wider than all frequencies".to_string(),
+        ));
+    }
+    let gain = 1.0 / (1.0 + (bandwidth / 2.0).tan());
+    let b = vec![gain, -2.0 * gain * omega.cos(), gain];
+    let a = vec![1.0, -2.0 * gain * omega.cos(), 2.0 * gain - 1.0];
+    Ok((b, a))
 }
 
 /// Design a comb filter for echo/delay effects
@@ -170,20 +159,7 @@ pub fn allpass_filter(pole_frequency: f64, poleradius: f64) -> SignalResult<Filt
         ));
     }
 
-    let omega = std::f64::consts::PI * pole_frequency;
-
-    // For real allpass filter: H(z) = (a* + z^-1) / (1 + a*z^-1)
-    // where a* is the complex conjugate of the pole
-    let pole = Complex64::new(poleradius * omega.cos(), poleradius * omega.sin());
-
-    // Allpass property: zero is the complex conjugate of pole reflected across unit circle
-    let zero = 1.0 / pole.conj();
-
-    let zeros = vec![zero];
-    let poles = vec![pole];
-    let gain = poleradius; // Normalize for unity DC gain
-
-    zpk_to_tf(&zeros, &poles, gain)
+    allpass_second_order(pole_frequency, poleradius, 0.0)
 }
 
 /// Design a second-order allpass filter section
@@ -216,19 +192,11 @@ pub fn allpass_second_order(
 
     let omega = std::f64::consts::PI * pole_frequency + pole_angle_offset;
 
-    // Create complex conjugate pole pair
-    let pole1 = Complex64::new(pole_radius * omega.cos(), pole_radius * omega.sin());
-    let pole2 = pole1.conj();
-
-    // Zeros are reflections of poles across unit circle
-    let zero1 = 1.0 / pole1.conj();
-    let zero2 = 1.0 / pole2.conj();
-
-    let zeros = vec![zero1, zero2];
-    let poles = vec![pole1, pole2];
-    let gain = pole_radius.powi(2); // Normalize for unity DC gain
-
-    zpk_to_tf(&zeros, &poles, gain)
+    // Poles at r exp(+-j omega); the zeros are their reflections at the unit circle, so that b is a
+    // in reverse order
+    let a = vec![1.0, -2.0 * pole_radius * omega.cos(), pole_radius.powi(2)];
+    let b = a.iter().rev().copied().collect();
+    Ok((b, a))
 }
 
 /// Design a Hilbert transform filter (90-degree phase shifter)
@@ -307,7 +275,8 @@ pub fn hilbert_filter(numtaps: usize) -> SignalResult<Vec<f64>> {
 ///
 /// # Returns
 ///
-/// * Filter coefficients for FIR differentiator
+/// * Filter coefficients for FIR differentiator, for the derivative per sample, delayed by
+///   `(num_taps - 1) / 2` samples
 ///
 /// # Examples
 ///
@@ -339,7 +308,7 @@ pub fn differentiator_filter(numtaps: usize) -> SignalResult<Vec<f64>> {
             *item = 0.0; // Central coefficient is always zero
         } else {
             let n = i as i32 - center as i32;
-            *item = (-1.0_f64).powi(n + 1) / n as f64;
+            *item = (-1.0_f64).powi(n) / n as f64;
         }
     }
 
@@ -358,6 +327,9 @@ pub fn differentiator_filter(numtaps: usize) -> SignalResult<Vec<f64>> {
 /// An integrator filter approximates the integral of the input signal.
 /// The ideal frequency response is 1/(jω), providing decreasing gain with frequency
 /// and a -90-degree phase shift.
+///
+/// This one is the simplest possible: the mean of the last `num_taps` samples. Multiply its output by
+/// `num_taps` for the integral over these samples.
 ///
 /// # Arguments
 ///
@@ -395,7 +367,9 @@ pub fn integrator_filter(numtaps: usize) -> SignalResult<Vec<f64>> {
 /// Design a fractional delay filter
 ///
 /// A fractional delay filter provides non-integer sample delays, useful for
-/// interpolation, sample rate conversion, and fine timing adjustments.
+/// interpolation, sample rate conversion, and fine timing adjustments. The filter is causal: it
+/// delays the signal by `(num_taps - 1) / 2 + delay` samples. `delay` should be small in comparison
+/// with `num_taps`.
 ///
 /// # Arguments
 ///

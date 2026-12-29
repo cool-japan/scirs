@@ -105,7 +105,8 @@ pub struct Swt2dResult {
 /// * `data` - The input 2D array (image)
 /// * `wavelet` - The wavelet to use for the transform
 /// * `level` - The decomposition level (starting from 1)
-/// * `mode` - The signal extension mode (default: "symmetric")
+/// * `mode` - The signal extension mode: "periodic" (default), "symmetric" or "zero". The inverse
+///   transform is exact for "periodic"; for the other modes it is wrong near both ends
 ///
 /// # Returns
 ///
@@ -282,7 +283,8 @@ where
 /// * `data` - The input 2D array (image)
 /// * `wavelet` - The wavelet to use for the transform
 /// * `levels` - The number of decomposition levels
-/// * `mode` - The signal extension mode (default: "symmetric")
+/// * `mode` - The signal extension mode: "periodic" (default), "symmetric" or "zero". The inverse
+///   transform is exact for "periodic"; for the other modes it is wrong near both ends
 ///
 /// # Returns
 ///
@@ -363,7 +365,7 @@ where
 /// * `decomposition` - The wavelet decomposition to reconstruct from
 /// * `wavelet` - The wavelet used for the original transform
 /// * `level` - The decomposition level (starting from 1)
-/// * `mode` - The signal extension mode (default: "symmetric")
+/// * `mode` - Not used: the inverse is that of the mode "periodic"
 ///
 /// # Returns
 ///
@@ -540,13 +542,14 @@ pub fn swt2d_reconstruct(
 /// Reconstructs a 2D signal from its multi-level stationary wavelet decomposition.
 ///
 /// This function reconstructs a 2D array from a multi-level SWT decomposition,
-/// averaging the reconstructions from all levels.
+/// from the approximation of the last level and the details of all levels.
+/// The approximations of the other levels are not used.
 ///
 /// # Arguments
 ///
 /// * `decompositions` - The wavelet decompositions from `swt2d`
 /// * `wavelet` - The wavelet used for the original transform
-/// * `mode` - The signal extension mode (default: "symmetric")
+/// * `mode` - Not used: the inverse is that of the mode "periodic"
 ///
 /// # Returns
 ///
@@ -592,31 +595,28 @@ pub fn iswt2d(
     let shape = decompositions[0].approx.shape();
     let (rows, cols) = (shape[0], shape[1]);
 
-    // Create array to store sum of reconstructions
-    let mut result = Array2::zeros((rows, cols));
-
-    // For a better reconstruction, we'll use a weighted average strategy
-    // where earlier levels have more weight (as they contain more information)
-    let total_levels = decompositions.len();
-    let total_weight = (total_levels * (total_levels + 1)) / 2; // sum of 1..n
-
-    // Reconstruct each level and add to result with appropriate weight
-    for (level_idx, decomp) in decompositions.iter().enumerate() {
-        let level_num = level_idx + 1; // Levels are 1-indexed
-        let level_recon = swt2d_reconstruct(decomp, wavelet, level_num, mode)?;
-
-        // Weight is higher for earlier levels (level_weight = total_levels - level_idx)
-        let level_weight = (total_levels - level_idx) as f64 / total_weight as f64;
-
-        // Add weighted reconstruction to result
-        for i in 0..rows {
-            for j in 0..cols {
-                result[[i, j]] += level_weight * level_recon[[i, j]];
-            }
-        }
+    if decompositions
+        .iter()
+        .any(|d| d.approx.dim() != (rows, cols))
+    {
+        return Err(SignalError::ValueError(
+            "All decompositions must have the same shape".to_string(),
+        ));
     }
 
-    Ok(result)
+    // From the last approximation down to the image, with the details of each level
+    let mut approx = decompositions[decompositions.len() - 1].approx.clone();
+    for (index, decomposition) in decompositions.iter().enumerate().rev() {
+        let level = Swt2dResult {
+            approx,
+            detail_h: decomposition.detail_h.clone(),
+            detail_v: decomposition.detail_v.clone(),
+            detail_d: decomposition.detail_d.clone(),
+        };
+        approx = swt2d_reconstruct(&level, wavelet, index + 1, mode)?;
+    }
+
+    Ok(approx)
 }
 
 #[cfg(test)]

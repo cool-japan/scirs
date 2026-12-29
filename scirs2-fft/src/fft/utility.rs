@@ -81,7 +81,7 @@ pub fn next_power_of_two(n: usize) -> usize {
 /// # Arguments
 ///
 /// * `input_size` - The size of the input data
-/// * `n` - The requested output size (optional)
+/// * `n` - The requested output size (optional; the size of the input if `None`)
 ///
 /// # Returns
 ///
@@ -99,7 +99,7 @@ pub fn validate_fft_size(inputsize: usize, n: Option<usize>) -> FFTResult<usize>
     match n {
         Some(0) => Err(FFTError::ValueError("FFT _size cannot be zero".to_string())),
         Some(_size) => Ok(_size),
-        None => Ok(next_power_of_two(inputsize)),
+        None => Ok(inputsize),
     }
 }
 

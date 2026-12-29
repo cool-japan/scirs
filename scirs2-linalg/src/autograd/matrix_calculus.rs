@@ -11,7 +11,9 @@ use crate::error::{LinalgError, LinalgResult};
 /// Derivatives of specific matrix operations
 pub mod matrix_derivatives {
     use super::*;
+    use crate::matrix_functions::kernel;
     use scirs2_core::ndarray::{Array2, ArrayView2};
+    use scirs2_core::numeric::matrix_functions;
     use scirs2_core::numeric::{Float, One, Zero};
 
     /// Compute the derivative of the determinant of a matrix
@@ -253,8 +255,8 @@ pub mod matrix_derivatives {
 
     /// Compute the derivative of matrix exponential
     ///
-    /// For a matrix X, d/dX exp(X)\[dX\] ≈ exp(X) * dX + dX * exp(X) (first-order approximation)
-    /// The exact formula involves an integral: ∫₀¹ exp(sX) * dX * exp((1-s)X) ds
+    /// For a matrix X this is the integral ∫₀¹ exp(sX) * dX * exp((1-s)X) ds, computed as the
+    /// upper right block of exp(\[\[X, dX\], \[0, X\]\]).
     ///
     /// # Arguments
     /// * `x` - Input matrix
@@ -281,20 +283,14 @@ pub mod matrix_derivatives {
             ));
         }
 
-        // Compute matrix exponential
-        let exp_x = crate::matrix_functions::expm(x, None)?;
-
-        // First-order approximation: (exp(X) * dX + dX * exp(X)) / 2
-        let term1 = exp_x.dot(dx);
-        let term2 = dx.dot(&exp_x);
-        let result = (term1 + term2) * F::from(0.5).expect("Operation failed");
-
-        Ok(result)
+        let (_, derivative) = kernel::evaluate_derivative(x, dx, matrix_functions::expm_frechet)?;
+        Ok(derivative)
     }
 
     /// Compute the derivative of matrix logarithm
     ///
-    /// For a matrix X, d/dX log(X)\[dX\] = X^{-1} * dX
+    /// This is the upper right block of log(\[\[X, dX\], \[0, X\]\]); it equals X^{-1} * dX only
+    /// if X and dX commute.
     ///
     /// # Arguments
     /// * `x` - Input matrix
@@ -321,11 +317,8 @@ pub mod matrix_derivatives {
             ));
         }
 
-        // Compute inverse
-        let inv_x = crate::basic::inv(x, None)?;
-
-        // Return X^{-1} * dX
-        Ok(inv_x.dot(dx))
+        let (_, derivative) = kernel::evaluate_derivative(x, dx, matrix_functions::logm_frechet)?;
+        Ok(derivative)
     }
 }
 

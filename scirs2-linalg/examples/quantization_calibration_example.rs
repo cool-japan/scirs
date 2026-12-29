@@ -9,7 +9,7 @@ use scirs2_core::random::{Distribution, Normal, Uniform};
 use scirs2_linalg::quantization::calibration::{
     calibrate_matrix, CalibrationConfig, CalibrationMethod,
 };
-use scirs2_linalg::quantization::{dequantize_matrix, quantize_matrix};
+use scirs2_linalg::quantization::QuantizationParams;
 
 #[allow(dead_code)]
 fn main() {
@@ -159,8 +159,7 @@ fn compare_calibration_methods(data: &Array2<f32>, bits: u8) {
         let params = calibrate_matrix(&data.view(), bits, &config).expect("Operation failed");
 
         // Quantize and dequantize
-        let (quantized, _) = quantize_matrix(&data.view(), bits, params.method);
-        let dequantized = dequantize_matrix(&quantized, &params);
+        let dequantized = round_trip(data, &params);
 
         // Calculate MSE
         let mse = (data - &dequantized).mapv(|x| x * x).sum() / data.len() as f32;
@@ -189,8 +188,7 @@ fn compare_per_channel_quantization(data: &Array2<f32>, bits: u8) {
     };
 
     let params_std = calibrate_matrix(&data.view(), bits, &config_std).expect("Operation failed");
-    let (quantized_std_, _) = quantize_matrix(&data.view(), bits, params_std.method);
-    let dequantized_std = dequantize_matrix(&quantized_std_, &params_std);
+    let dequantized_std = round_trip(data, &params_std);
 
     let mse_std = (data - &dequantized_std).mapv(|x| x * x).sum() / data.len() as f32;
 
@@ -214,8 +212,7 @@ fn compare_per_channel_quantization(data: &Array2<f32>, bits: u8) {
         }
     }
 
-    let (quantized_pc_, _) = quantize_matrix(&data.view(), bits, params_pc.method);
-    let dequantized_pc = dequantize_matrix(&quantized_pc_, &params_pc);
+    let dequantized_pc = round_trip(data, &params_pc);
 
     let mse_pc = (data - &dequantized_pc).mapv(|x| x * x).sum() / data.len() as f32;
 
@@ -268,8 +265,7 @@ fn compare_bit_widths(data: &Array2<f32>) {
         let params = calibrate_matrix(&data.view(), bit, &config).expect("Operation failed");
 
         // Quantize and dequantize
-        let (quantized, _) = quantize_matrix(&data.view(), bit, params.method);
-        let dequantized = dequantize_matrix(&quantized, &params);
+        let dequantized = round_trip(data, &params);
 
         // Calculate MSE
         let mse = (data - &dequantized).mapv(|x| x * x).sum() / data.len() as f32;
@@ -284,4 +280,19 @@ fn compare_bit_widths(data: &Array2<f32>) {
             bit, params.scale, mse, rel_error
         );
     }
+}
+
+/// The values that are left after quantization with the calibrated scales (symmetric methods).
+/// Values beyond the calibrated range are cut to its ends.
+fn round_trip(data: &Array2<f32>, params: &QuantizationParams) -> Array2<f32> {
+    let largest = ((1_i64 << (params.bits - 1)) - 1) as f32;
+    let mut result = data.clone();
+    for ((_, column), value) in result.indexed_iter_mut() {
+        let scale = params
+            .channel_scales
+            .as_ref()
+            .map_or(params.scale, |scales| scales[column]);
+        *value = (*value / scale).round().clamp(-largest - 1.0, largest) * scale;
+    }
+    result
 }

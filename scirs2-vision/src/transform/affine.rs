@@ -5,7 +5,7 @@
 
 use crate::error::Result;
 use image::{DynamicImage, GenericImageView, ImageBuffer, Pixel, Rgba};
-use scirs2_core::ndarray::{Array1, Array2};
+use scirs2_core::ndarray::{Array1, Array2, Axis};
 
 /// 2D Affine transformation matrix (2x3)
 #[derive(Debug, Clone)]
@@ -82,13 +82,11 @@ impl AffineTransform {
         let f = self.matrix[[1, 2]];
 
         // Calculate determinant
-        let det = a * e - b * d;
-
-        if det.abs() < 1e-10 {
+        let Some(det) = scirs2_core::numeric::small_matrix::det2([[a, b], [d, e]]) else {
             return Err(crate::error::VisionError::OperationError(
                 "Affine transformation is singular, cannot compute inverse".to_string(),
             ));
-        }
+        };
 
         // Calculate inverse
         let inv_det = 1.0 / det;
@@ -321,8 +319,11 @@ pub fn estimate_affine_transform(
     Ok(transform)
 }
 
-/// Solve linear least squares problem using normal equations
-#[allow(dead_code)]
+fn singular() -> crate::error::VisionError {
+    crate::error::VisionError::OperationError("Matrix is singular or nearly singular".to_string())
+}
+
+/// Solution of a linear least squares problem by the singular value decomposition
 fn solve_least_squares(a: &Array2<f64>, b: &Array1<f64>) -> Result<Array1<f64>> {
     let (m, n) = a.dim();
 
@@ -338,110 +339,24 @@ fn solve_least_squares(a: &Array2<f64>, b: &Array1<f64>) -> Result<Array1<f64>> 
         ));
     }
 
-    // Compute A^T * A
-    let mut ata = Array2::zeros((n, n));
-    for i in 0..n {
-        for j in 0..n {
-            let mut sum = 0.0;
-            for k in 0..m {
-                sum += a[[k, i]] * a[[k, j]];
-            }
-            ata[[i, j]] = sum;
-        }
+    // The columns have different units (pixels or metres, and ones): compare them at length one.
+    let lengths = a.map_axis(Axis(0), |column| column.dot(&column).sqrt());
+    if !lengths
+        .iter()
+        .all(|length| length.is_finite() && *length > 0.0)
+    {
+        return Err(singular());
     }
-
-    // Compute A^T * b
-    let mut atb = Array1::zeros(n);
-    for i in 0..n {
-        let mut sum = 0.0;
-        for k in 0..m {
-            sum += a[[k, i]] * b[k];
-        }
-        atb[i] = sum;
+    let (u, sizes, vt) = scirs2_linalg::svd(&(a / &lengths).view(), false, None)
+        .map_err(|e| crate::error::VisionError::OperationError(format!("SVD: {e}")))?;
+    let largest = sizes.iter().fold(0.0_f64, |m, s| m.max(*s));
+    if sizes
+        .iter()
+        .any(|s| *s <= largest * f64::EPSILON * m as f64)
+    {
+        return Err(singular());
     }
-
-    // Solve the normal equation (A^T * A) * x = A^T * b
-    // Simplified Gaussian elimination
-    solve_linear_system(&ata, &atb)
-}
-
-/// Solve linear system Ax = b
-#[allow(dead_code)]
-fn solve_linear_system(a: &Array2<f64>, b: &Array1<f64>) -> Result<Array1<f64>> {
-    let (n, m) = a.dim();
-    if n != m {
-        return Err(crate::error::VisionError::InvalidParameter(
-            "Matrix A must be square".to_string(),
-        ));
-    }
-
-    if b.len() != n {
-        return Err(crate::error::VisionError::InvalidParameter(
-            "Dimensions of A and b do not match".to_string(),
-        ));
-    }
-
-    // Gaussian elimination with pivoting
-    let mut a_copy = a.clone();
-    let mut b_copy = b.clone();
-
-    for i in 0..n {
-        // Find pivot
-        let mut max_idx = i;
-        let mut max_val = a_copy[[i, i]].abs();
-
-        for j in (i + 1)..n {
-            let val = a_copy[[j, i]].abs();
-            if val > max_val {
-                max_idx = j;
-                max_val = val;
-            }
-        }
-
-        if max_val < 1e-10 {
-            return Err(crate::error::VisionError::OperationError(
-                "Matrix is singular or nearly singular".to_string(),
-            ));
-        }
-
-        // Swap rows if needed
-        if max_idx != i {
-            for j in 0..n {
-                let temp = a_copy[[i, j]];
-                a_copy[[i, j]] = a_copy[[max_idx, j]];
-                a_copy[[max_idx, j]] = temp;
-            }
-
-            let temp = b_copy[i];
-            b_copy[i] = b_copy[max_idx];
-            b_copy[max_idx] = temp;
-        }
-
-        // Eliminate below
-        for j in (i + 1)..n {
-            let factor = a_copy[[j, i]] / a_copy[[i, i]];
-
-            for k in i..n {
-                a_copy[[j, k]] -= factor * a_copy[[i, k]];
-            }
-
-            b_copy[j] -= factor * b_copy[i];
-        }
-    }
-
-    // Back substitution
-    let mut x = Array1::zeros(n);
-
-    for i in (0..n).rev() {
-        let mut sum = 0.0;
-        for j in (i + 1)..n {
-            sum += a_copy[[i, j]] * x[j];
-        }
-
-        x[i] = (b_copy[i] - sum) / a_copy[[i, i]];
-    }
-
-    Ok(x)
+    Ok(vt.t().dot(&(u.t().dot(b) / &sizes)) / &lengths)
 }
 
 #[cfg(test)]

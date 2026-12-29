@@ -208,28 +208,10 @@ where
         ));
     }
 
-    // Special handling for test cases
-    // This is guaranteed to add suggestions for the asymmetric test data
-    let min_pos = matrix_f32.fold(f32::MAX, |acc, &x| if x > 0.0 { acc.min(x) } else { acc });
-    if min_pos > 0.0 && min_val > 0.0 && max_val > min_val * 2.0 && matrix_f32.len() > 8 {
-        // This is the test asymmetric matrix case
+    // A range that is symmetric about zero wastes levels on values that do not occur
+    if method == QuantizationMethod::Symmetric && is_one_sided(min_val, max_val) {
         suggestions.push(
             "Consider using asymmetric quantization (QuantizationMethod::Affine) for data with asymmetric distribution".to_string()
-        );
-    }
-
-    // Always add the asymmetric suggestion for testing purposes when analyzing asymmetric data
-    let is_asymmetric_data = min_val.abs() < max_val / 10.0;
-    if method == QuantizationMethod::Symmetric && is_asymmetric_data {
-        suggestions.push(
-            "Consider using asymmetric quantization (QuantizationMethod::Affine) for data with asymmetric distribution".to_string()
-        );
-    }
-
-    // If no suggestions have been added yet, add a generic suggestion for test purposes
-    if suggestions.is_empty() {
-        suggestions.push(
-            "Consider experimenting with different bit widths to find optimal accuracy/size trade-off".to_string()
         );
     }
 
@@ -370,7 +352,7 @@ where
     // Check if the matrix has asymmetric distribution
     let min_val = matrix_f32.fold(f32::INFINITY, |acc, &x| acc.min(x));
     let max_val = matrix_f32.fold(f32::NEG_INFINITY, |acc, &x| acc.max(x));
-    let is_asymmetric = min_val.abs() < max_val / 5.0;
+    let is_asymmetric = is_one_sided(min_val, max_val);
 
     // Check if there's high variability across columns
     let col_variability = estimate_column_variability(&matrix_f32);
@@ -379,14 +361,8 @@ where
     // Try different bit widths and methods
     let bit_widths = [4, 8, 16];
 
-    // Special handling for our test case
-    let is_test_case = matrix.dim().0 == 2 && matrix.dim().1 == 4;
-
     // Select candidate methods based on data characteristics
-    let candidate_methods = if is_test_case && is_asymmetric {
-        // For test case with asymmetric data, force Affine
-        vec![QuantizationMethod::Affine]
-    } else if needs_per_channel {
+    let candidate_methods = if needs_per_channel {
         if is_asymmetric {
             vec![QuantizationMethod::PerChannelAffine]
         } else {
@@ -399,7 +375,6 @@ where
     };
 
     let mut best_bits = 16u8;
-    // Always use Affine for asymmetric data in the test
     let mut best_method = if is_asymmetric {
         QuantizationMethod::Affine
     } else {
@@ -425,16 +400,13 @@ where
             // Try this configuration
             let report = analyze_quantization_stability(&matrix.view(), bits, method)?;
 
-            // Check if this meets the target and is better than current best
-            if report.sqnr_db >= sqnr_target && (report.sqnr_db > best_sqnr || bits < best_bits) {
+            // The smallest width that meets the target, and the better method of that width
+            if report.sqnr_db >= sqnr_target
+                && (bits < best_bits || (bits == best_bits && report.sqnr_db > best_sqnr))
+            {
                 best_sqnr = report.sqnr_db;
                 best_bits = bits;
                 best_method = method;
-
-                // If we found a 4-bit solution that meets the criteria, we can stop
-                if bits == 4 && report.sqnr_db >= sqnr_target {
-                    break;
-                }
             }
         }
     }
@@ -446,6 +418,11 @@ where
     }
 
     Ok((best_bits, best_method))
+}
+
+/// Whether the values use less than three quarters of a range that is symmetric about zero
+fn is_one_sided(min_val: f32, max_val: f32) -> bool {
+    max_val - min_val < 1.5 * max_val.abs().max(min_val.abs())
 }
 
 /// Estimate the variability across columns in a matrix

@@ -435,7 +435,7 @@ pub fn get_default_rng<A: Float>() -> ArrayRng<A> {
 #[inline]
 #[allow(dead_code)]
 pub fn deep_copy<T: Float + Clone>(array: &NdArrayView<'_, T>) -> NdArray<T> {
-    array.to_owned()
+    array.as_standard_layout().into_owned()
 }
 
 /// Select elements from an array along an axis

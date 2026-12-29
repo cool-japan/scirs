@@ -1,10 +1,12 @@
 # scirs2-neural TODO
 
-## Status: v0.6.7 (released 2026-12-26)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** softmax for a batch: `Softmax` and the activation "softmax" of `Dense` normalized over the wrong elements. Results and training of every model with a softmax layer change, unless its batch had one row. Initial weights, `Conv2D`, `Dense`, attention, graph and residual layers were wrong in parts of their values or gradients; 33 stacks of layers are tested against finite differences now. `Sequential::fit` and `distillation::distill` train. Known issue: `gpu::NeuralOps::softmax_forward` for three and more dimensions. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-neural`, 2026-12-28, 0 failed): 1960 passed / 0 ignored with default features; 2009 passed / 0 ignored with `--all-features`; 186 documentation examples pass.
 
 **0.6.7:** `linalg::batch_matmul` returned wrong results above the block size of `scirs2-core`, and `linalg::batch_matmul_backward` a wrong gradient for the first factor from 64 elements on (`f32` and `f64`). See CHANGELOG.md `[0.6.7]`.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 1919 passed / 0 skipped with default features; 1968 passed / 0 skipped with `--all-features`.
 
 **0.6.6:** `GELU::new()`, documented as the exact GELU, used a tanh form with a wrong sqrt(pi/2) factor (GELU(1) = 0.932, true 0.8413) and is now exact; the 4.1 MB `src/layers/test_neural_network_demo` executable is excluded from the crates.io package. See CHANGELOG.md `[0.6.6]`.
 

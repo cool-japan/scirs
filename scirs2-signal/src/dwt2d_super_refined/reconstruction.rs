@@ -3,18 +3,20 @@
 //! This module provides reconstruction functions, denoising utilities, and
 //! coefficient processing functions for the advanced wavelet transform system.
 
+use super::packets::{basis_coefficients, packet, reconstruct};
 use super::types::*;
 use crate::dwt::Wavelet;
 use crate::error::{SignalError, SignalResult};
 use scirs2_core::ndarray::{Array2, Array3};
 use scirs2_core::random::{Rng, RngExt};
 
-/// Apply perceptual coefficient processing
+/// Amplify coefficients above 0.1 by 10 % and reduce the others by 10 %
+///
+/// The inverse transform does not do this: coefficients changed in this way give another image.
 pub fn apply_perceptual_coefficient_processing(
     coefficients: &Array3<f64>,
     _decomposition_tree: &DecompositionTree,
 ) -> SignalResult<Array3<f64>> {
-    // Simplified perceptual processing - apply slight enhancement to important coefficients
     let mut processed = coefficients.clone();
 
     let shape = coefficients.shape();
@@ -38,58 +40,22 @@ pub fn apply_perceptual_coefficient_processing(
     Ok(processed)
 }
 
-/// Reconstruct image using memory-efficient approach
+/// The image from the packets of the basis of the tree
 pub fn reconstruct_image_memory_efficient(
     coefficients: &Array3<f64>,
-    _decomposition_tree: &DecompositionTree,
-    _wavelet: &Wavelet,
+    decomposition_tree: &DecompositionTree,
+    wavelet: &Wavelet,
 ) -> SignalResult<Array2<f64>> {
-    // Simplified memory-efficient reconstruction
-    // In practice, this would use the actual wavelet reconstruction algorithm
-    reconstruct_from_coefficients_simple(coefficients)
+    reconstruct(coefficients, decomposition_tree, &wavelet.filters()?)
 }
 
-/// Reconstruct image using standard approach
+/// The image from the packets of the basis of the tree, as [`reconstruct_image_memory_efficient`]
 pub fn reconstruct_image_standard(
     coefficients: &Array3<f64>,
-    _decomposition_tree: &DecompositionTree,
-    _wavelet: &Wavelet,
+    decomposition_tree: &DecompositionTree,
+    wavelet: &Wavelet,
 ) -> SignalResult<Array2<f64>> {
-    // Simplified standard reconstruction
-    // In practice, this would use the actual wavelet reconstruction algorithm
-    reconstruct_from_coefficients_simple(coefficients)
-}
-
-/// Simple reconstruction from coefficients
-fn reconstruct_from_coefficients_simple(coefficients: &Array3<f64>) -> SignalResult<Array2<f64>> {
-    let shape = coefficients.shape();
-    if shape.len() != 3 || shape[0] == 0 {
-        return Err(SignalError::ValueError(
-            "Invalid coefficients shape for reconstruction".to_string(),
-        ));
-    }
-
-    let (levels, height, width) = (shape[0], shape[1], shape[2]);
-
-    if height == 0 || width == 0 {
-        return Err(SignalError::ValueError(
-            "Invalid image dimensions for reconstruction".to_string(),
-        ));
-    }
-
-    // Weighted sum reconstruction
-    let mut reconstructed = Array2::zeros((height, width));
-
-    for level in 0..levels {
-        let weight = 1.0 / (2.0_f64.powi(level as i32 + 1));
-        for y in 0..height {
-            for x in 0..width {
-                reconstructed[[y, x]] += weight * coefficients[[level, y, x]];
-            }
-        }
-    }
-
-    Ok(reconstructed)
+    reconstruct(coefficients, decomposition_tree, &wavelet.filters()?)
 }
 
 /// Compute reconstruction quality metrics.
@@ -121,7 +87,14 @@ pub fn compute_reconstruction_metrics_with_reference(
 ) -> SignalResult<ReconstructionQualityMetrics> {
     // Compute energy preservation
     let reconstructed_energy: f64 = reconstructed_image.iter().map(|&x| x * x).sum();
-    let original_energy: f64 = original_result.coefficients.iter().map(|&x| x * x).sum();
+    // Each level holds the whole image; the packets of the basis hold it once
+    let energy = |values: &mut dyn Iterator<Item = &f64>| values.map(|x| x * x).sum::<f64>();
+    let coefficients = &original_result.coefficients;
+    let original_energy =
+        match basis_coefficients(coefficients, &original_result.decomposition_tree) {
+            Ok(basis) => energy(&mut basis.iter()),
+            Err(_) => energy(&mut coefficients.iter()),
+        };
 
     let energy_preservation = if original_energy > 0.0 {
         reconstructed_energy / original_energy
@@ -332,8 +305,14 @@ pub fn apply_adaptive_denoising(
         // Scale threshold by level (higher levels = more aggressive thresholding)
         let level_threshold = base_threshold * (2.0_f64.powi(level as i32 / 2));
 
+        // The low band carries the image, not only noise
+        let low = packet(coefficients, level + 1, 0).map_or((0, 0), |packet| packet.dim());
+
         for y in 0..shape[1] {
             for x in 0..shape[2] {
+                if y < low.0 && x < low.1 {
+                    continue;
+                }
                 let coeff = coefficients[[level, y, x]];
 
                 let denoised_coeff = match denoising_config.threshold_method {
@@ -684,19 +663,6 @@ mod tests {
         let stats = compute_coefficient_statistics(&coefficients);
         assert!(stats.mean.is_finite());
         assert!(stats.variance >= 0.0);
-    }
-
-    #[test]
-    fn test_reconstruct_from_coefficients_simple() {
-        let coefficients = Array3::from_shape_fn((3, 8, 8), |(l, i, j)| {
-            1.0 / (1.0 + l as f64) * ((i + j) as f64 / 16.0)
-        });
-
-        let result = reconstruct_from_coefficients_simple(&coefficients);
-        assert!(result.is_ok());
-
-        let reconstructed = result.expect("Operation failed");
-        assert_eq!(reconstructed.dim(), (8, 8));
     }
 
     fn make_test_result(coefficients: Array3<f64>) -> AdvancedRefinedWaveletPacketResult {

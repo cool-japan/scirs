@@ -43,106 +43,16 @@ use crate::error::{GraphError, Result};
 use crate::spectral_graph::graph_laplacian;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers: symmetric tridiagonal eigendecomposition via Jacobi iterations
+// Helper: symmetric eigendecomposition
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Compute eigenvalues and eigenvectors of a real symmetric matrix via the
-/// classical Jacobi iteration method.
-///
-/// Returns `(eigenvalues, eigenvectors)` where eigenvectors are stored as
-/// columns of the returned matrix.
+/// Eigenvalues (ascending) and eigenvectors (columns) of a real symmetric matrix
 fn symmetric_eigen(a: &Array2<f64>) -> Result<(Array1<f64>, Array2<f64>)> {
-    let n = a.nrows();
-    if n == 0 {
+    if a.is_empty() {
         return Err(GraphError::InvalidGraph("empty matrix".into()));
     }
-    if a.ncols() != n {
-        return Err(GraphError::InvalidGraph("matrix must be square".into()));
-    }
-
-    // Work copy
-    let mut m = a.clone();
-    // Accumulate rotations in V (starts as identity)
-    let mut v = Array2::<f64>::eye(n);
-
-    const MAX_SWEEPS: usize = 500;
-    const TOL: f64 = 1e-12;
-
-    for _ in 0..MAX_SWEEPS {
-        // Find the largest off-diagonal element
-        let mut max_val = 0.0_f64;
-        let mut p = 0_usize;
-        let mut q = 1_usize;
-        for i in 0..n {
-            for j in (i + 1)..n {
-                let v_ij = m[[i, j]].abs();
-                if v_ij > max_val {
-                    max_val = v_ij;
-                    p = i;
-                    q = j;
-                }
-            }
-        }
-        if max_val < TOL {
-            break;
-        }
-
-        // Compute Jacobi rotation angle
-        let theta = if (m[[q, q]] - m[[p, p]]).abs() < TOL {
-            std::f64::consts::FRAC_PI_4
-        } else {
-            0.5 * ((2.0 * m[[p, q]]) / (m[[q, q]] - m[[p, p]])).atan()
-        };
-        let cos_t = theta.cos();
-        let sin_t = theta.sin();
-
-        // Apply rotation: M' = R^T M R, V' = V R
-        // Update rows / cols p and q of m
-        let mut new_m = m.clone();
-        for r in 0..n {
-            if r != p && r != q {
-                new_m[[r, p]] = cos_t * m[[r, p]] - sin_t * m[[r, q]];
-                new_m[[p, r]] = new_m[[r, p]];
-                new_m[[r, q]] = sin_t * m[[r, p]] + cos_t * m[[r, q]];
-                new_m[[q, r]] = new_m[[r, q]];
-            }
-        }
-        new_m[[p, p]] =
-            cos_t * cos_t * m[[p, p]] - 2.0 * sin_t * cos_t * m[[p, q]] + sin_t * sin_t * m[[q, q]];
-        new_m[[q, q]] =
-            sin_t * sin_t * m[[p, p]] + 2.0 * sin_t * cos_t * m[[p, q]] + cos_t * cos_t * m[[q, q]];
-        new_m[[p, q]] = 0.0;
-        new_m[[q, p]] = 0.0;
-        m = new_m;
-
-        // Update eigenvector matrix
-        let v_old = v.clone();
-        for r in 0..n {
-            v[[r, p]] = cos_t * v_old[[r, p]] - sin_t * v_old[[r, q]];
-            v[[r, q]] = sin_t * v_old[[r, p]] + cos_t * v_old[[r, q]];
-        }
-    }
-
-    // Eigenvalues are diagonal entries of m
-    let eigenvalues = Array1::from_iter((0..n).map(|i| m[[i, i]]));
-
-    // Sort eigenvalues (and eigenvectors) in ascending order
-    let mut idx: Vec<usize> = (0..n).collect();
-    idx.sort_by(|&a, &b| {
-        eigenvalues[a]
-            .partial_cmp(&eigenvalues[b])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let sorted_evals = Array1::from_iter(idx.iter().map(|&i| eigenvalues[i]));
-    let mut sorted_evecs = Array2::<f64>::zeros((n, n));
-    for (new_col, &old_col) in idx.iter().enumerate() {
-        for row in 0..n {
-            sorted_evecs[[row, new_col]] = v[[row, old_col]];
-        }
-    }
-
-    Ok((sorted_evals, sorted_evecs))
+    scirs2_core::numeric::matrix_functions::symmetric_eigen(&a.view())
+        .map_err(|e| GraphError::ComputationError(format!("Eigenvalues: {e}")))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

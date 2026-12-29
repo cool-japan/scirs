@@ -56,6 +56,10 @@ impl GaussianBasis {
 
 /// Build the STO-3G minimal basis set for `atom` centered at `center`.
 ///
+/// The primitives are separate basis functions: a calculation with them has more freedom than one
+/// with the contracted STO-3G functions, and gives a lower energy (H₂ at 1.4 bohr: −1.1200
+/// instead of −1.1167 Hartree).
+///
 /// Supported atoms: `"H"`, `"He"`, `"C"`, `"N"`, `"O"`.
 ///
 /// Exponents and coefficients from Hehre, Stewart & Pople, *J. Chem. Phys.*
@@ -152,44 +156,33 @@ fn build_p_type(exps: &[f64], coeffs: &[f64], center: [f64; 3]) -> Vec<GaussianB
 
 /// Boys function F_n(x) = ∫₀¹ t^{2n} exp(-x t²) dt.
 ///
-/// Uses analytical expressions for small/moderate x and asymptotic expansion
-/// for large x.  The series expansion `F_0(x) = 1 - x/3 + x²/10 - …` is
-/// used for |x| < 1e-7; otherwise the erf-based formula is used.
+/// `F_0` comes from the error function. For larger `n` a series of positive terms is summed when
+/// `x` is small, and the upward recurrence is used from `x = 30` on, where it is stable.
 pub fn boys_fn(n: u32, x: f64) -> f64 {
-    if x < 1e-7 {
-        // Taylor series: F_n(x) ≈ 1/(2n+1) - x/(2n+3) + x²/(2*(2n+5)) ...
-        let denom = (2 * n + 1) as f64;
-        1.0 / denom - x / ((2 * n + 3) as f64) + x * x / (2.0 * (2 * n + 5) as f64)
-    } else {
-        match n {
-            0 => {
-                // F_0(x) = sqrt(π/(4x)) * erf(sqrt(x))
-                let sqrtx = x.sqrt();
-                (PI / (4.0 * x)).sqrt() * erf(sqrtx)
-            }
-            _ => {
-                // Downward recurrence from F_0:
-                // F_{n-1}(x) = (2x F_n(x) + exp(-x)) / (2n-1)
-                // Use upward recurrence instead for stability.
-                // F_n = ((2n-1)!! / (2x)^n) * (sqrt(pi)/(2sqrt(x)) * erf(sqrt(x)) - sum)
-                // Simple but stable: incomplete-gamma-based formula
-                // F_n(x) = n! / (2 x^{n+0.5}) * gamma(n+0.5, x) / Gamma(n+0.5)
-                // Approximated via continued downward recursion from large n:
-                boys_upward_from_f0(n, x)
-            }
+    if n == 0 {
+        if x < 1e-7 {
+            return 1.0 - x / 3.0 + x * x / 10.0;
         }
+        return (PI / (4.0 * x)).sqrt() * erf(x.sqrt());
     }
-}
-
-/// Build F_n from F_0 using upward recurrence:
-/// F_n(x) = [(2n-1) F_{n-1}(x) - exp(-x)] / (2x)
-fn boys_upward_from_f0(n: u32, x: f64) -> f64 {
-    let mut f = boys_fn(0, x);
-    let exp_neg_x = (-x).exp();
-    for k in 1..=(n as usize) {
-        f = ((2 * k - 1) as f64 * f - exp_neg_x) / (2.0 * x);
+    let exponential = (-x).exp();
+    if x < 30.0_f64.max(2.0 * n as f64) {
+        // F_n(x) = exp(-x) sum_k (2x)^k / ((2n+1)(2n+3)...(2n+2k+1))
+        let mut denominator = 2.0 * n as f64 + 1.0;
+        let mut term = 1.0 / denominator;
+        let mut sum = term;
+        while term > f64::EPSILON * 0.1 * sum {
+            denominator += 2.0;
+            term *= 2.0 * x / denominator;
+            sum += term;
+        }
+        exponential * sum
+    } else {
+        // F_k(x) = ((2k-1) F_{k-1}(x) - exp(-x)) / (2x)
+        (1..=n).fold(boys_fn(0, x), |f, k| {
+            ((2 * k - 1) as f64 * f - exponential) / (2.0 * x)
+        })
     }
-    f
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -274,22 +267,12 @@ fn os_overlap_1d(i: i32, j: i32, pa: f64, pb: f64, gamma: f64) -> f64 {
         s[0][jj + 1] = pb * s[0][jj] + inv2g * jj_f * val_prev;
     }
 
-    // Fill rest
+    // Fill rest: S(i+1,j) = PA * S(i,j) + 1/(2γ)[i*S(i-1,j) + j*S(i,j-1)]
     for ii in 1..ni {
         for jj in 1..nj {
-            let ii_f = (ii - 1) as f64;
-            let jj_f = (jj - 1) as f64;
-            let s_im1_j = if ii == 1 { 0.0 } else { s[ii - 2][jj] };
-            let s_i_jm1 = if jj == 1 { 0.0 } else { s[ii][jj - 2] };
-            let s_im1_jm1 = if ii == 1 || jj == 1 {
-                0.0
-            } else {
-                s[ii - 2][jj - 2]
-            };
-            // S(i,j+1) direction: use the vertical recurrence
-            // S(i+1,j) = PA * S(i,j) + 1/(2γ)[i*S(i-1,j) + j*S(i,j-1)]
-            s[ii][jj] = pa * s[ii - 1][jj] + inv2g * (ii_f * s_im1_j + jj_f * s[ii - 1][jj - 1]);
-            let _ = (pb, s_i_jm1, s_im1_jm1); // suppress unused warnings
+            let lower = if ii == 1 { 0.0 } else { s[ii - 2][jj] };
+            s[ii][jj] = pa * s[ii - 1][jj]
+                + inv2g * ((ii - 1) as f64 * lower + jj as f64 * s[ii - 1][jj - 1]);
         }
     }
 
@@ -386,49 +369,160 @@ fn b2down_normalization_ratio(_b: &GaussianBasis, _d: usize) -> f64 {
 
 /// Nuclear attraction integral V_{μν}^A = −Z_A ∫ φ_μ(r) |r−R_A|⁻¹ φ_ν(r) dr.
 ///
-/// For s–s integrals (l=0): uses the Boys F_0 function.
-/// For higher angular momentum: approximate using a single-center expansion.
-///
-/// # Note
-/// The full multi-center higher-angular-momentum case uses the
-/// McMurchie–Davidson auxiliary integrals, which require a
-/// 3-index recursion.  For the common s–s case the exact formula is
-/// implemented; the higher-l terms are computed via a simplified
-/// single-center approximation sufficient for demonstrative purposes.
+/// Exact for every angular momentum, by the McMurchie–Davidson scheme: the product of the two
+/// functions is expanded in Hermite Gaussians, whose potentials follow from the Boys function.
 pub fn nuclear_attraction(
     a: &GaussianBasis,
     b: &GaussianBasis,
     nucleus: [f64; 3],
     charge: f64,
 ) -> f64 {
-    let za = a.exponent;
-    let zb = b.exponent;
-    let gamma = za + zb;
-    let inv_gamma = 1.0 / gamma;
+    let product = HermiteExpansion::new(a, b);
+    let distance = [0, 1, 2].map(|i| product.center[i] - nucleus[i]);
+    let potentials = HermitePotentials::new(product.order(), product.exponent, distance);
+    let sum: f64 = product.terms().map(|(t, e)| e * potentials.at(t)).sum();
+    -charge * a.coefficient * b.coefficient * 2.0 * PI / product.exponent * sum
+}
 
-    // Gaussian product center P
-    let p = [
-        (za * a.center[0] + zb * b.center[0]) * inv_gamma,
-        (za * a.center[1] + zb * b.center[1]) * inv_gamma,
-        (za * a.center[2] + zb * b.center[2]) * inv_gamma,
-    ];
+/// Matrices of the position operator, `<a|x|b>`, `<a|y|b>`, `<a|z|b>`, for a basis set
+pub fn build_position_matrices(basis: &[GaussianBasis]) -> [Array2<f64>; 3] {
+    let n = basis.len();
+    [0, 1, 2].map(|axis| {
+        Array2::from_shape_fn((n, n), |(i, j)| {
+            // x = (x - B) + B, and (x - B) raises the power of the second function.
+            let b = &basis[j];
+            let mut raised = b.clone();
+            raised.angular[axis] += 1;
+            overlap_integral(&basis[i], &raised) + b.center[axis] * overlap_integral(&basis[i], b)
+        })
+    })
+}
 
-    let ab2: f64 = (0..3).map(|i| (a.center[i] - b.center[i]).powi(2)).sum();
-    let pc2: f64 = (0..3).map(|i| (p[i] - nucleus[i]).powi(2)).sum();
+/// Electron repulsion integral `(ab|cd)` for every angular momentum (McMurchie–Davidson)
+pub fn electron_repulsion(
+    a: &GaussianBasis,
+    b: &GaussianBasis,
+    c: &GaussianBasis,
+    d: &GaussianBasis,
+) -> f64 {
+    let (left, right) = (HermiteExpansion::new(a, b), HermiteExpansion::new(c, d));
+    let (p, q) = (left.exponent, right.exponent);
+    let distance = [0, 1, 2].map(|i| left.center[i] - right.center[i]);
+    let potentials =
+        HermitePotentials::new(left.order() + right.order(), p * q / (p + q), distance);
+    let mut sum = 0.0;
+    for (t, e) in left.terms() {
+        for (u, f) in right.terms() {
+            let sign = if (u[0] + u[1] + u[2]) % 2 == 0 {
+                1.0
+            } else {
+                -1.0
+            };
+            sum += sign * e * f * potentials.at([t[0] + u[0], t[1] + u[1], t[2] + u[2]]);
+        }
+    }
+    let coefficients = a.coefficient * b.coefficient * c.coefficient * d.coefficient;
+    coefficients * 2.0 * PI.powf(2.5) / (p * q * (p + q).sqrt()) * sum
+}
 
-    let prefactor =
-        2.0 * PI * inv_gamma * (-za * zb * ab2 * inv_gamma).exp() * a.coefficient * b.coefficient;
+/// Product of two Cartesian Gaussians as a sum of Hermite Gaussians
+struct HermiteExpansion {
+    exponent: f64,
+    center: [f64; 3],
+    /// Coefficients for each axis; the order of the Hermite Gaussian is the index.
+    axes: [Vec<f64>; 3],
+}
 
-    // Determine total angular momentum
-    let la = a.l();
-    let lb = b.l();
-    let l_total = la + lb;
+impl HermiteExpansion {
+    fn new(a: &GaussianBasis, b: &GaussianBasis) -> Self {
+        let exponent = a.exponent + b.exponent;
+        let center =
+            [0, 1, 2].map(|i| (a.exponent * a.center[i] + b.exponent * b.center[i]) / exponent);
+        let axes = [0, 1, 2].map(|i| {
+            let separation = a.center[i] - b.center[i];
+            let (pa, pb) = (center[i] - a.center[i], center[i] - b.center[i]);
+            let start = (-a.exponent * b.exponent / exponent * separation * separation).exp();
+            // Multiplication by (x - A) or (x - B) raises the power of one of the functions.
+            let steps = std::iter::repeat_n(pa, a.angular[i].into())
+                .chain(std::iter::repeat_n(pb, b.angular[i].into()));
+            steps.fold(vec![start], |old, shift| {
+                let at = |t: usize| old.get(t).copied().unwrap_or(0.0);
+                (0..=old.len())
+                    .map(|t| {
+                        let below = if t == 0 {
+                            0.0
+                        } else {
+                            at(t - 1) / (2.0 * exponent)
+                        };
+                        below + shift * at(t) + (t + 1) as f64 * at(t + 1)
+                    })
+                    .collect()
+            })
+        });
+        Self {
+            exponent,
+            center,
+            axes,
+        }
+    }
 
-    // Boys function order = l_total for the leading term
-    let x = gamma * pc2;
-    let f = boys_fn(l_total, x);
+    fn order(&self) -> usize {
+        self.axes.iter().map(|e| e.len() - 1).sum()
+    }
 
-    -charge * prefactor * f
+    fn terms(&self) -> impl Iterator<Item = ([usize; 3], f64)> + '_ {
+        let [x, y, z] = &self.axes;
+        x.iter().enumerate().flat_map(move |(t, ex)| {
+            y.iter().enumerate().flat_map(move |(u, ey)| {
+                z.iter()
+                    .enumerate()
+                    .map(move |(v, ez)| ([t, u, v], ex * ey * ez))
+            })
+        })
+    }
+}
+
+/// Derivatives of the potential of a Gaussian charge, `R_tuv` for `t + u + v <= order`
+struct HermitePotentials {
+    size: usize,
+    values: Vec<f64>,
+}
+
+impl HermitePotentials {
+    fn new(order: usize, exponent: f64, distance: [f64; 3]) -> Self {
+        let size = order + 1;
+        let index = |t: [usize; 3]| (t[0] * size + t[1]) * size + t[2];
+        let argument = exponent * distance.iter().map(|d| d * d).sum::<f64>();
+        // values holds R^(n)_tuv for t + u + v <= order - n, from n = order down to 0.
+        let mut values = vec![0.0; size * size * size];
+        for n in (0..=order).rev() {
+            let above = values.clone();
+            values[0] = (-2.0 * exponent).powi(n as i32) * boys_fn(n as u32, argument);
+            for t in 0..=order - n {
+                for u in 0..=order - n - t {
+                    for v in 0..=order - n - t - u {
+                        let mut lower = [t, u, v];
+                        let Some(axis) = lower.iter().position(|&k| k > 0) else {
+                            continue;
+                        };
+                        lower[axis] -= 1;
+                        let mut value = distance[axis] * above[index(lower)];
+                        if lower[axis] > 0 {
+                            let k = lower[axis] as f64;
+                            lower[axis] -= 1;
+                            value += k * above[index(lower)];
+                        }
+                        values[index([t, u, v])] = value;
+                    }
+                }
+            }
+        }
+        Self { size, values }
+    }
+
+    fn at(&self, t: [usize; 3]) -> f64 {
+        self.values[(t[0] * self.size + t[1]) * self.size + t[2]]
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -474,28 +568,13 @@ pub fn gto_norm(exponent: f64, angular: [u8; 3]) -> f64 {
     let az = angular[2] as u32;
     let l = ax + ay + az;
 
-    let prefactor = (2.0 * zeta / PI).powi(3).sqrt().powi(1); // (2ζ/π)^{3/4}
-    let pref = (2.0 * zeta / PI).powf(0.75);
-
-    // (8ζ)^l / double_factorial product
-    let eight_zeta_l = (8.0 * zeta).powi(l as i32);
-    let num = eight_zeta_l * (factorial(ax) * factorial(ay) * factorial(az)) as f64;
-    let den =
-        (double_factorial(2 * ax) * double_factorial(2 * ay) * double_factorial(2 * az)) as f64;
-
-    let _ = prefactor; // suppress unused
-    pref * (num / den).sqrt()
+    let num = (8.0 * zeta).powi(l as i32) * factorial(ax) * factorial(ay) * factorial(az);
+    let den = factorial(2 * ax) * factorial(2 * ay) * factorial(2 * az);
+    (2.0 * zeta / PI).powf(0.75) * (num / den).sqrt()
 }
 
-fn factorial(n: u32) -> u64 {
-    (1..=n as u64).product()
-}
-
-fn double_factorial(n: u32) -> u64 {
-    if n == 0 {
-        return 1;
-    }
-    (1..=n as u64).filter(|&k| k % 2 == n as u64 % 2).product()
+fn factorial(n: u32) -> f64 {
+    (1..=n).map(f64::from).product()
 }
 
 /// Create a normalized s-type primitive GTO.

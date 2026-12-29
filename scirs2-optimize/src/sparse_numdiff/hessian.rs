@@ -170,6 +170,17 @@ where
     fill_symmetric_hessian(&hessian)
 }
 
+/// Steps for second differences; without a wish of the user larger than for a first derivative
+fn second_difference_steps(x: &ArrayView1<f64>, options: &SparseFiniteDiffOptions) -> Vec<f64> {
+    let step = crate::unconstrained::utils::second_difference_step(0.0);
+    let options = SparseFiniteDiffOptions {
+        rel_step: options.rel_step.or(Some(step)),
+        abs_step: options.abs_step.or(Some(step)),
+        ..options.clone()
+    };
+    compute_step_sizes(x, &options)
+}
+
 /// Computes Hessian using 2-point finite differences
 #[allow(dead_code)]
 fn compute_hessian_2point<F>(
@@ -188,7 +199,7 @@ where
     let groups = determine_column_groups(sparsity, None, None)?;
 
     // Compute step sizes
-    let h = compute_step_sizes(x, options);
+    let h = second_difference_steps(x, options);
 
     // Create result matrix with the same sparsity pattern as the upper triangle
     let (rows, cols, _) = sparsity.find();
@@ -335,7 +346,7 @@ where
     let groups = determine_column_groups(sparsity, None, None)?;
 
     // Compute step sizes
-    let h = compute_step_sizes(x, options);
+    let h = second_difference_steps(x, options);
 
     // Create result matrix with the same sparsity pattern as the upper triangle
     let (rows, cols, _) = sparsity.find();

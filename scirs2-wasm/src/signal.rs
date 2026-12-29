@@ -69,8 +69,7 @@ pub fn butter(order: u32, cutoff: f64, btype: &str, fs: f64) -> Result<JsValue, 
         "a": a_coeffs,
     });
 
-    serde_wasm_bindgen::to_value(&result)
-        .map_err(|e| WasmError::SerializationError(e.to_string()).into())
+    crate::utils::json_to_js(&result)
 }
 
 /// Perform 1D convolution of two arrays.

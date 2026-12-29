@@ -1,15 +1,11 @@
-//! Advanced-refined 2D wavelet transforms with memory efficiency and adaptive basis selection
+//! Wavelet packets of images with a choice of the basis
 //!
-//! This module provides the most advanced 2D wavelet packet analysis available in SciRS2,
-//! featuring:
-//!
-//! - Memory-efficient streaming decomposition for arbitrarily large images
-//! - Machine learning-guided adaptive decomposition strategies
-//! - SIMD-accelerated lifting schemes for maximum performance
-//! - Comprehensive quality analysis and perceptual optimization
-//! - Real-time processing capabilities with bounded memory usage
-//! - Advanced denoising with edge preservation
-//! - Optimal basis selection using various cost functions
+//! - All packets of up to `max_levels` levels, periodised, in an array of the size of the image for
+//!   each level. The transform is exact for every size of the image
+//! - Choice of the best basis by an additive cost (Coifman and Wickerhauser)
+//! - Inverse from the packets of the basis
+//! - Denoising by a threshold on the detail coefficients
+//! - Measures of quality
 //!
 //! # Examples
 //!
@@ -58,6 +54,7 @@
 
 // Module organization
 pub mod core;
+mod packets;
 pub mod processing;
 pub mod quality;
 pub mod reconstruction;

@@ -1,6 +1,6 @@
 //! Matrix and vector norms
 
-use scirs2_core::ndarray::{ArrayView1, ArrayView2, ScalarOperand};
+use scirs2_core::ndarray::{Array2, ArrayView1, ArrayView2, Axis, ScalarOperand};
 use scirs2_core::numeric::{Float, NumAssign};
 use scirs2_core::simd_ops::{AutoOptimizer, SimdUnifiedOps};
 use std::iter::Sum;
@@ -475,7 +475,11 @@ where
     }
 }
 
-/// Compute the condition number of a matrix.
+/// Compute the condition number of a matrix, `||A|| ||A^-1||`, as NumPy's `linalg.cond` does.
+///
+/// The condition number of a singular matrix is infinite. In floating point arithmetic a matrix
+/// that is singular on paper, as `[[1, 2, 3], [4, 5, 6], [7, 8, 9]]`, usually is not quite: the
+/// result is then a number of the order of `1 / EPSILON` or larger.
 ///
 /// # Arguments
 ///
@@ -512,65 +516,120 @@ where
     validate_squarematrix(a, "Condition number computation")?;
     validate_finitematrix(a, "Condition number computation")?;
 
-    let norm_type = p.unwrap_or("2");
+    let norm = match p.unwrap_or("2") {
+        "2" => ConditionNorm::Two,
+        "fro" | "f" | "frobenius" => ConditionNorm::Frobenius,
+        "1" => ConditionNorm::One,
+        "inf" => ConditionNorm::Infinity,
+        other => {
+            return Err(LinalgError::InvalidInputError(format!(
+                "Condition number computation failed: Invalid norm type '{other}'\nSupported norms: '1', '2' (default), 'fro', 'f', 'frobenius', 'inf'"
+            )))
+        }
+    };
+    condition_number(a, norm, workers)
+}
 
-    match norm_type {
-        "2" | "fro" | "f" | "frobenius" => {
-            // Use SVD for 2-norm and Frobenius norm condition number
-            let (_u, s, _vt) = svd(a, false, workers)?;
+/// Refuses matrices without elements and matrices that are not finite.
+pub(crate) fn validate_condition_input<F: Float>(a: &ArrayView2<F>) -> LinalgResult<()> {
+    validate_not_emptymatrix(a, "Condition number computation")?;
+    validate_finitematrix(a, "Condition number computation")
+}
 
-            if s.is_empty() {
-                return Ok(F::infinity());
-            }
+/// The norms for [`condition_number`]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ConditionNorm {
+    /// Largest singular value
+    Two,
+    /// Root of the sum of squares
+    Frobenius,
+    /// Largest absolute column sum
+    One,
+    /// Largest absolute row sum
+    Infinity,
+}
 
-            // Find the largest and smallest non-zero singular values
-            let sigma_max = s[0]; // Largest singular value (first in sorted order)
-            let mut sigma_min = F::zero();
-
-            // Find the smallest non-zero singular value
-            for &val in s.iter().rev() {
-                if val > F::epsilon() * F::from(100).expect("Operation failed") * sigma_max {
-                    sigma_min = val;
-                    break;
-                }
-            }
-
-            if sigma_min <= F::zero() {
-                Ok(F::infinity())
+/// Condition number of a finite matrix with elements, computed in `f64`.
+///
+/// It does not depend on the scale of the matrix, therefore the matrix is brought near 1 first:
+/// neither the squares in the norms nor the singular values leave the range of the type.
+pub(crate) fn condition_number<F>(
+    a: &ArrayView2<F>,
+    norm: ConditionNorm,
+    workers: Option<usize>,
+) -> LinalgResult<F>
+where
+    F: Float,
+{
+    use crate::matrix_functions::kernel::{common_exponent, times_power_of_two};
+    let wide = a.mapv(|x| x.to_f64().unwrap_or(f64::NAN));
+    let scaled = times_power_of_two(&wide.view(), -common_exponent(&wide.view()));
+    let value = match norm {
+        ConditionNorm::Two => {
+            let (_, s, _) = svd(&scaled.view(), false, workers)?;
+            let largest = s.iter().fold(0.0_f64, |m, &x| m.max(x));
+            let smallest = s.iter().fold(f64::INFINITY, |m, &x| m.min(x));
+            if smallest > 0.0 {
+                largest / smallest
             } else {
-                Ok(sigma_max / sigma_min)
+                f64::INFINITY
             }
         }
-        "1" | "inf" => {
-            // For 1-norm and inf-norm, we need matrix inverse
-            // This is more complex and would require computing the inverse
-            // For now, fall back to SVD-based computation
-            let (_u, s, _vt) = svd(a, false, workers)?;
-
-            if s.is_empty() {
-                return Ok(F::infinity());
+        _ => match inverse(&scaled) {
+            Some(inverse) => {
+                let size = |m: &Array2<f64>| {
+                    let sums = |axis: usize| {
+                        m.map_axis(Axis(axis), |v| v.iter().map(|x| x.abs()).sum::<f64>())
+                            .fold(0.0_f64, |m, &x| m.max(x))
+                    };
+                    match norm {
+                        ConditionNorm::One => sums(0),
+                        ConditionNorm::Infinity => sums(1),
+                        _ => m.iter().map(|x| x * x).sum::<f64>().sqrt(),
+                    }
+                };
+                size(&scaled) * size(&inverse)
             }
+            None => f64::INFINITY,
+        },
+    };
+    // NaN: the inverse left the range of the type
+    let value = if value.is_nan() { f64::INFINITY } else { value };
+    Ok(F::from(value).unwrap_or_else(F::infinity))
+}
 
-            let sigma_max = s[0];
-            let mut sigma_min = F::zero();
-
-            for &val in s.iter().rev() {
-                if val > F::epsilon() * F::from(100).expect("Operation failed") * sigma_max {
-                    sigma_min = val;
-                    break;
-                }
+/// Inverse by elimination with partial pivoting. `None` only if a pivot is exactly zero, so that
+/// nearly singular matrices give a large condition number and not infinity.
+fn inverse(a: &Array2<f64>) -> Option<Array2<f64>> {
+    let n = a.nrows();
+    let mut lu = a.clone();
+    let mut x = Array2::<f64>::eye(n);
+    for k in 0..n {
+        let pivot = (k..n).max_by(|&i, &j| lu[[i, k]].abs().total_cmp(&lu[[j, k]].abs()))?;
+        if lu[[pivot, k]] == 0.0 {
+            return None;
+        }
+        for j in 0..n {
+            lu.swap([k, j], [pivot, j]);
+            x.swap([k, j], [pivot, j]);
+        }
+        for i in k + 1..n {
+            let factor = lu[[i, k]] / lu[[k, k]];
+            for j in k..n {
+                lu[[i, j]] -= factor * lu[[k, j]];
             }
-
-            if sigma_min <= F::zero() {
-                Ok(F::infinity())
-            } else {
-                Ok(sigma_max / sigma_min)
+            for j in 0..n {
+                x[[i, j]] -= factor * x[[k, j]];
             }
         }
-        _ => Err(LinalgError::InvalidInputError(format!(
-            "Condition number computation failed: Invalid norm type '{norm_type}'\nSupported norms: '1', '2' (default), 'fro', 'f', 'frobenius', 'inf'"
-        ))),
     }
+    for k in (0..n).rev() {
+        for j in 0..n {
+            let sum: f64 = (k + 1..n).map(|i| lu[[k, i]] * x[[i, j]]).sum();
+            x[[k, j]] = (x[[k, j]] - sum) / lu[[k, k]];
+        }
+    }
+    Some(x)
 }
 
 /// Compute the rank of a matrix.

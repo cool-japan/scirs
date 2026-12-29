@@ -11,10 +11,11 @@
 //! - MobileNetV3: "Searching for MobileNetV3", Howard et al. (2019)
 //!   <https://arxiv.org/abs/1905.02244>
 
+use super::no_gradient;
 use crate::error::{NeuralError, Result};
 use crate::layers::conv::PaddingMode;
 use crate::layers::{BatchNorm, Conv2D, Dense, Dropout, Layer};
-use scirs2_core::ndarray::{Array, IxDyn, ScalarOperand};
+use scirs2_core::ndarray::{s, Array, Ix4, IxDyn, ScalarOperand};
 use scirs2_core::numeric::{Float, NumAssign};
 use scirs2_core::random::SeedableRng;
 use serde::{Deserialize, Serialize};
@@ -386,6 +387,24 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign> SqueezeExcitati
     }
 }
 
+impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign> SqueezeExcitation<F> {
+    /// Means over height and width, `[batch, channels, 1, 1]`
+    fn pool(input: &Array<F, IxDyn>) -> Result<Array<F, IxDyn>> {
+        let image = input.view().into_dimensionality::<Ix4>().map_err(|_| {
+            NeuralError::InferenceError(format!("Expected 4D input, got {:?}", input.shape()))
+        })?;
+        let size = F::from(image.dim().2 * image.dim().3).ok_or_else(|| {
+            NeuralError::InferenceError("Failed to convert spatial size".to_string())
+        })?;
+        Ok(
+            Array::from_shape_fn((image.dim().0, image.dim().1, 1, 1), |(b, c, _, _)| {
+                image.slice(s![b, c, .., ..]).sum() / size
+            })
+            .into_dyn(),
+        )
+    }
+}
+
 impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign> Layer<F> for SqueezeExcitation<F> {
     fn forward(&self, input: &Array<F, IxDyn>) -> Result<Array<F, IxDyn>> {
         // Input shape [batch_size, channels, height, width]
@@ -407,19 +426,7 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign> Layer<F> for Sq
             )));
         }
         // Global average pooling
-        let mut x = Array::zeros(IxDyn(&[batch_size, channels, 1, 1]));
-        for b in 0..batch_size {
-            for c in 0..channels {
-                let mut sum = F::zero();
-                for h in 0..height {
-                    for w in 0..width {
-                        sum += input[[b, c, h, w]];
-                    }
-                }
-                x[[b, c, 0, 0]] =
-                    sum / F::from(height * width).expect("Failed to convert to float");
-            }
-        }
+        let x = Self::pool(input)?;
         // Apply squeeze
         let x = self.fc1.forward(&x)?;
         // Apply ReLU
@@ -444,11 +451,45 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign> Layer<F> for Sq
     }
     fn backward(
         &self,
-        _input: &Array<F, IxDyn>,
+        input: &Array<F, IxDyn>,
         grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        // In a real implementation, we'd compute gradients for all parameters
-        Ok(grad_output.clone())
+        // Repeats the forward pass, which also fills the caches of the convolutions.
+        let pooled = Self::pool(input)?;
+        let squeezed = self.fc1.forward(&pooled)?;
+        let rectified = squeezed.mapv(|v: F| v.max(F::zero()));
+        let excited = self.fc2.forward(&rectified)?;
+        let scale = excited.mapv(hard_sigmoid);
+        if grad_output.shape() != input.shape() {
+            return Err(NeuralError::DimensionMismatch(format!(
+                "Expected a gradient of the shape {:?}, got {:?}",
+                input.shape(),
+                grad_output.shape()
+            )));
+        }
+        // Gradient with respect to the scale, then through the hard sigmoid with the slope 1/6
+        // between -3 and 3, fc2, ReLU, fc1 and the mean
+        let spatial = Self::pool(&(grad_output * input))?;
+        let size = F::from(input.shape()[2] * input.shape()[3]).ok_or_else(|| {
+            NeuralError::InferenceError("Failed to convert spatial size".to_string())
+        })?;
+        let three = F::from(3.0).unwrap_or_else(F::one);
+        let mut by_sigmoid = spatial;
+        by_sigmoid.zip_mut_with(&excited, |g, &v| {
+            *g = if v > -three && v < three {
+                *g * size / (three + three)
+            } else {
+                F::zero()
+            };
+        });
+        let mut by_relu = self.fc2.backward(&rectified, &by_sigmoid)?;
+        by_relu.zip_mut_with(&squeezed, |g, &v| {
+            if v <= F::zero() {
+                *g = F::zero();
+            }
+        });
+        let by_pooled = self.fc1.backward(&pooled, &by_relu)?.mapv(|g| g / size);
+        Ok(grad_output * &scale + &by_pooled)
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -610,9 +651,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign> Layer<F>
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        Ok(grad_output.clone())
+        no_gradient("InvertedResidualBlock")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -706,9 +747,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign> Layer<F>
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        Ok(grad_output.clone())
+        no_gradient("DepthwiseSeparableConv")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -887,9 +928,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign> Layer<F> for Mo
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        Ok(grad_output.clone())
+        no_gradient("MobileNet")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -911,5 +952,17 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign> Layer<F> for Mo
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The gradient once was that of the output, unchanged.
+    #[test]
+    fn gradient_of_squeeze_and_excitation() {
+        let block = SqueezeExcitation::<f64>::new(6, 4).expect("layer");
+        super::super::check_input_gradient(&block, &[2, 6, 2, 3]);
     }
 }

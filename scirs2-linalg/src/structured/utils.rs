@@ -134,14 +134,9 @@ where
 
     // Perform circular convolution: result[i] = Σ a[j] * b[(i-j) mod n]
     let mut result = Array1::zeros(n);
-
-    // Looking at the test case in test_circular_convolution:
-    // The expected formula seems to be different, more like:
-    // result[i] = a[0]*b[i] + a[1]*b[(i-1) % n] + ... + a[n-1]*b[(i-(n-1)) % n]
     for i in 0..n {
         for j in 0..n {
-            // Using the formula from the test case
-            let b_idx = (i + j) % n;
+            let b_idx = (i + n - j) % n;
             result[i] += a[j] * b[b_idx];
         }
     }
@@ -1017,16 +1012,8 @@ mod tests {
 
         let result = circular_convolution(a.view(), b.view()).expect("Operation failed");
 
-        // Implementation computes:
-        // result[0] = 1*5 + 2*6 + 3*7 + 4*8 = 5 + 12 + 21 + 32 = 70
-        // result[1] = 1*6 + 2*7 + 3*8 + 4*5 = 6 + 14 + 24 + 20 = 64
-        // result[2] = 1*7 + 2*8 + 3*5 + 4*6 = 7 + 16 + 15 + 24 = 62
-        // result[3] = 1*8 + 2*5 + 3*6 + 4*7 = 8 + 10 + 18 + 28 = 64
-        assert_eq!(result.len(), 4);
-        assert_relative_eq!(result[0], 70.0);
-        assert_relative_eq!(result[1], 64.0);
-        assert_relative_eq!(result[2], 62.0);
-        assert_relative_eq!(result[3], 64.0);
+        // numpy.fft.ifft(numpy.fft.fft(a) * numpy.fft.fft(b))
+        assert_eq!(result, array![66.0, 68.0, 66.0, 60.0]);
     }
 
     #[test]

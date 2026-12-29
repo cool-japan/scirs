@@ -9,7 +9,11 @@
 use crate::error::{StatsError, StatsResult};
 use scirs2_core::ndarray::{Array1, Array2};
 use scirs2_core::numeric::{Float, FromPrimitive, One, Zero};
-use scirs2_core::random::{rngs::StdRng, Rng, RngExt, SeedableRng};
+use scirs2_core::random::digital_net::{
+    digits_to_unit, multiply, random_lower_triangular, DigitalNet,
+};
+use scirs2_core::random::qmc::QmcError;
+use scirs2_core::random::{rngs::StdRng, RngExt, SeedableRng};
 use scirs2_core::{parallel_ops::*, simd_ops::SimdUnifiedOps, validation::*};
 use std::marker::PhantomData;
 
@@ -55,18 +59,16 @@ pub struct EnhancedQMCGenerator<F> {
     pub config: EnhancedQMCConfig,
     /// Generator state
     pub state: QMCGeneratorState,
-    /// Real per-dimension Sobol direction numbers (Joe-Kuo-style
-    /// construction shared with `qmc::advanced::AdvancedQMCGenerator`),
-    /// computed once at construction time and used by
-    /// `compute_sobol_advanced` -- and, transitively, by `DigitalNet` and
-    /// `Hybrid`, both of which currently delegate to it.
-    sobol_direction_numbers: Vec<Vec<u64>>,
-    /// Real Niederreiter (base-2 digital net) generating matrices, shared
-    /// with `qmc::advanced::AdvancedQMCGenerator` (see
-    /// `generate_niederreiter_matrices`), computed once at construction
-    /// and used by `compute_niederreiter_enhanced` -- and, transitively,
-    /// by `DigitalNet`'s `NiederreiterXing` construction method.
-    niederreiter_generating_matrices: Vec<Array2<u32>>,
+    /// Sobol' sequence
+    sobol: DigitalNet,
+    /// The same with its matrices multiplied by the scrambling matrices, when
+    /// these are in use
+    scrambled_sobol: Option<DigitalNet>,
+    /// Niederreiter sequence, used by `Niederreiter` and by `DigitalNet` with
+    /// the method `NiederreiterXing`
+    niederreiter: DigitalNet,
+    /// Seeds of the nested scrambling, one per coordinate
+    nested_seeds: Vec<u64>,
     /// Base used by the real Faure (permuted van der Corput) construction
     /// below: the smallest prime >= `dimension` (Faure 1982 requires
     /// base >= dimension for the construction's low-discrepancy
@@ -87,18 +89,21 @@ pub struct EnhancedQMCGenerator<F> {
 pub enum EnhancedSequenceType {
     /// Sobol sequence with advanced scrambling
     SobolAdvanced {
-        /// Use Owen scrambling
+        /// Multiply the generating matrices by random lower triangular matrices
+        /// (random linear scramble, as in SciPy)
         owen_scrambling: bool,
         /// Use digital shift
         digital_shift: bool,
-        /// Use nested scrambling
+        /// Permute each digit at random, with a permutation that depends on all
+        /// digits before it (Owen's nested uniform scramble)
         nested_scrambling: bool,
     },
     /// Niederreiter sequence with base optimization
     Niederreiter {
         /// Base selection strategy
         base_strategy: BaseSelectionStrategy,
-        /// Use generating matrix optimization
+        /// Use triangular generating matrices, with which each single
+        /// coordinate is perfectly stratified as well
         matrix_optimization: bool,
     },
     /// Faure sequence with improved uniformity
@@ -185,22 +190,21 @@ pub enum NetConstructionMethod {
 }
 
 /// Hybrid combination strategies
+///
+/// Each strategy gives points that are uniformly distributed when the two
+/// sequences are.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HybridCombinationStrategy {
-    /// Interleave sequences
+    /// Take points of the primary and of the secondary sequence in turn
     Interleave,
-    /// Weighted combination
+    /// Take the given share (0 to 1) of the points from the primary sequence and
+    /// the others from the secondary one, evenly mixed
     Weighted(f64),
-    /// Dimension-wise alternation
+    /// Take the coordinates of a point from the primary and from the secondary
+    /// sequence in turn
     DimensionAlternation,
-    /// Adaptive selection based on uniformity.
-    ///
-    /// Currently implemented as an equal-weight blend (the same
-    /// computation as `Weighted(0.5)`): true history-dependent
-    /// adaptivity would require mutable state across successive
-    /// `next_point`/`generate` calls that `EnhancedQMCGenerator`'s
-    /// current (pure, index-only) point-computation functions do not
-    /// retain. See `EnhancedQMCGenerator::compute_hybrid_sequence`.
+    /// Currently the same as `Interleave`: a selection based on the uniformity of
+    /// the points so far is not implemented.
     Adaptive,
 }
 
@@ -242,9 +246,11 @@ impl Default for EnhancedQMCConfig {
 pub struct QMCGeneratorState {
     /// Current index
     pub current_index: usize,
-    /// Scrambling matrices (if used)
+    /// Lower triangular scrambling matrices (if used): element `[i, j]` tells
+    /// whether output digit `i` depends on input digit `j`. For information:
+    /// the generator has them multiplied into its own matrices.
     pub scrambling_matrices: Option<Vec<Array2<u32>>>,
-    /// Digital shift vectors (if used)
+    /// Digital shift of each coordinate (if used): one element with 32 digits
     pub digital_shifts: Option<Vec<Array1<u32>>>,
     /// Quality metrics
     pub quality_metrics: QualityMetrics,
@@ -300,45 +306,18 @@ where
             quality_metrics: QualityMetrics::default(),
         };
 
-        // Real, per-dimension direction numbers for the Sobol/digital-net
-        // construction (see `compute_sobol_advanced`). Computed
-        // unconditionally: `DigitalNet` and `Hybrid` both currently
-        // delegate to the same Sobol machinery, and the cost is negligible
-        // relative to `dimension`'s hard cap of 1000 above.
-        let sobol_direction_numbers =
-            crate::qmc::advanced::AdvancedQMCGenerator::load_joe_kuo_direction_numbers(dimension)
-                .map_err(|e| {
-                StatsError::ComputationError(format!(
-                    "Failed to initialize Sobol direction numbers: {e}"
-                ))
-            })?;
-
-        // Real Niederreiter (base-2 digital net) generating matrices (see
-        // `compute_niederreiter_enhanced`). Also computed unconditionally
-        // for the same reason as `sobol_direction_numbers` above:
-        // `DigitalNet`'s `NiederreiterXing` construction method delegates
-        // to it too. `matrix_optimization` (part of the `Niederreiter`
-        // variant's own data, when that is the selected sequence type)
-        // drives the shared "uniformity transform" step; any other
-        // variant gets the transform applied (matching
-        // `qmc::advanced`'s own default behavior).
-        let niederreiter_matrix_optimization = match &sequence_type {
+        let net_error = |e: QmcError| StatsError::InvalidArgument(e.to_string());
+        let sobol = DigitalNet::sobol(dimension).map_err(net_error)?;
+        // `matrix_optimization` selects the triangular matrices, with which
+        // each single coordinate is perfectly stratified, too.
+        let triangular = !matches!(
+            &sequence_type,
             EnhancedSequenceType::Niederreiter {
-                matrix_optimization,
+                matrix_optimization: false,
                 ..
-            } => *matrix_optimization,
-            _ => true,
-        };
-        let niederreiter_generating_matrices =
-            crate::qmc::advanced::AdvancedQMCGenerator::generate_niederreiter_matrices(
-                dimension,
-                niederreiter_matrix_optimization,
-            )
-            .map_err(|e| {
-                StatsError::ComputationError(format!(
-                    "Failed to initialize Niederreiter generating matrices: {e}"
-                ))
-            })?;
+            }
+        );
+        let niederreiter = DigitalNet::niederreiter(dimension, triangular).map_err(net_error)?;
 
         // Real Faure (permuted van der Corput) construction parameters
         // (see `compute_faure_improved`): base = smallest prime >=
@@ -352,8 +331,10 @@ where
             dimension,
             config,
             state,
-            sobol_direction_numbers,
-            niederreiter_generating_matrices,
+            sobol,
+            scrambled_sobol: None,
+            niederreiter,
+            nested_seeds: Vec::new(),
             faure_base,
             faure_pascal_matrix,
             _phantom: PhantomData,
@@ -380,6 +361,7 @@ where
     fn generate_parallel(&mut self, n: usize) -> StatsResult<Array2<F>> {
         let chunksize = self.config.chunksize;
         let num_chunks = n.div_ceil(chunksize);
+        let first = self.state.current_index;
 
         let chunks = parallel_map_result(
             (0..num_chunks).collect::<Vec<_>>().as_slice(),
@@ -388,9 +370,11 @@ where
                 let end = (start + chunksize).min(n);
                 let chunksize = end - start;
 
-                self.generate_chunk(start, chunksize)
+                self.generate_chunk(first + start, chunksize)
             },
         )?;
+
+        self.state.current_index += n;
 
         // Combine chunks
         let mut result = Array2::zeros((n, self.dimension));
@@ -481,10 +465,9 @@ where
                 *digital_shift,
                 *nested_scrambling,
             ),
-            EnhancedSequenceType::Niederreiter {
-                base_strategy,
-                matrix_optimization,
-            } => self.compute_niederreiter_enhanced(index, base_strategy, *matrix_optimization),
+            EnhancedSequenceType::Niederreiter { base_strategy, .. } => {
+                self.compute_niederreiter_enhanced(index, base_strategy)
+            }
             EnhancedSequenceType::FaureImproved {
                 permutation_optimization,
                 radical_inverse_improvements,
@@ -507,109 +490,56 @@ where
 
     /// Compute advanced Sobol sequence point
     ///
-    /// Uses the real, per-dimension Joe-Kuo-style direction numbers from
-    /// `self.sobol_direction_numbers` (see `qmc::advanced::
-    /// AdvancedQMCGenerator::load_joe_kuo_direction_numbers`), combined via
-    /// the standard Gray-code XOR digital-net construction. The previous
-    /// implementation derived a value from `index` alone with no
-    /// per-dimension direction numbers at all, so every dimension of an
-    /// unscrambled point was numerically identical -- a degenerate,
-    /// non-space-filling sequence.
+    /// The points are in the order of the Gray code. The random linear scramble
+    /// is part of the matrices of `self.scrambled_sobol`; the nested scrambling
+    /// and the digital shift act on the digits of the point.
     fn compute_sobol_advanced(
         &self,
         index: usize,
         owen_scrambling: bool,
         digital_shift: bool,
-        _nested_scrambling: bool,
+        nested_scrambling: bool,
     ) -> StatsResult<Array1<F>> {
-        let mut point = Array1::zeros(self.dimension);
-
-        // Gray-code ordering: consecutive indices differ by exactly one
-        // set bit, which is what gives the digital-net construction its
-        // low-discrepancy property.
+        let index = index as u64;
         let gray_code = index ^ (index >> 1);
-
-        for dim in 0..self.dimension {
-            let dir_nums = &self.sobol_direction_numbers[dim];
-
-            let mut result_64 = 0u64;
-            for (bit, &dn) in dir_nums.iter().enumerate().take(32) {
-                if (gray_code >> bit) & 1 == 1 {
-                    result_64 ^= dn;
+        let net = self
+            .scrambled_sobol
+            .as_ref()
+            .filter(|_| owen_scrambling)
+            .unwrap_or(&self.sobol);
+        let mut point = Array1::zeros(self.dimension);
+        for (dim, value) in point.iter_mut().enumerate() {
+            let mut digits = net.digits(gray_code, dim);
+            if nested_scrambling {
+                if let Some(&seed) = self.nested_seeds.get(dim) {
+                    digits = nested_uniform_scramble(digits, seed);
                 }
             }
-
-            // Direction numbers are packed with the top bit at 2^63 (see
-            // `load_joe_kuo_direction_numbers`); the digital-shift /
-            // Owen-scrambling machinery below is 32-bit, so take the
-            // most-significant 32 bits.
-            let mut result = (result_64 >> 32) as u32;
-
-            // Apply _scrambling if enabled
-            if owen_scrambling {
-                if let Some(ref matrices) = self.state.scrambling_matrices {
-                    if dim < matrices.len() {
-                        result = self.apply_owen_scrambling(result, &matrices[dim]);
-                    }
-                }
-            }
-
-            // Apply digital _shift if enabled
             if digital_shift {
-                if let Some(ref shifts) = self.state.digital_shifts {
-                    if dim < shifts.len() {
-                        result ^= shifts[dim][0]; // Simplified
-                    }
+                if let Some(shifts) = &self.state.digital_shifts {
+                    digits ^= shifts[dim][0];
                 }
             }
-
-            point[dim] = F::from(result as f64 / (1u64 << 32) as f64).expect("Operation failed");
+            *value = unit_number(digits_to_unit(digits))?;
         }
-
         Ok(point)
     }
 
     /// Compute enhanced Niederreiter sequence point.
     ///
-    /// Delegates to the real base-2 digital-net construction shared with
-    /// `qmc::advanced::AdvancedQMCGenerator`
-    /// (`self.niederreiter_generating_matrices`, built from per-dimension
-    /// GF(2) generating matrices derived from primitive polynomials,
-    /// combined via the digit-reversed bit-packed XOR construction -- see
-    /// `AdvancedQMCGenerator::niederreiter_point_from_matrices`). The
-    /// previous implementation ignored the generating matrices entirely
-    /// and instead computed a plain per-dimension `radical_inverse` in a
-    /// distinct prime base per dimension -- i.e. a Halton sequence
-    /// mislabeled as "Niederreiter".
-    ///
-    /// `_base_strategy` is accepted (it is part of the public
-    /// `Niederreiter` variant's data) but does not yet select between
-    /// different underlying bases: the real, validated construction this
-    /// delegates to is a base-2 digital net (matching `qmc::advanced`'s
-    /// own tested implementation). A genuine per-`BaseSelectionStrategy`
-    /// multi-base Niederreiter construction would need a full GF(p)
-    /// polynomial-arithmetic implementation and is out of scope here;
-    /// `matrix_optimization` (baked into `self.niederreiter_generating_matrices`
-    /// at construction time, see `EnhancedQMCGenerator::new`) does
-    /// genuinely control whether the shared "uniformity transform" step
-    /// is applied.
+    /// `_base_strategy` has no effect: the sequence is the one in base 2 (see
+    /// [`BaseSelectionStrategy`]).
     fn compute_niederreiter_enhanced(
         &self,
         index: usize,
         _base_strategy: &BaseSelectionStrategy,
-        _matrix_optimization: bool,
     ) -> StatsResult<Array1<F>> {
-        let raw = crate::qmc::advanced::AdvancedQMCGenerator::niederreiter_point_from_matrices(
-            self.dimension,
-            index,
-            &self.niederreiter_generating_matrices,
-        );
-
-        let mut point = Array1::zeros(self.dimension);
-        for dim in 0..self.dimension {
-            point[dim] = F::from(raw[dim]).expect("Operation failed");
-        }
-        Ok(point)
+        self.niederreiter
+            .point(index as u64)
+            .into_iter()
+            .map(unit_number)
+            .collect::<StatsResult<Vec<F>>>()
+            .map(Array1::from_vec)
     }
 
     /// Compute improved Faure sequence point.
@@ -709,7 +639,7 @@ where
         match construction_method {
             NetConstructionMethod::Sobol => self.compute_sobol_advanced(index, false, false, false),
             NetConstructionMethod::NiederreiterXing => {
-                self.compute_niederreiter_enhanced(index, &BaseSelectionStrategy::Automatic, true)
+                self.compute_niederreiter_enhanced(index, &BaseSelectionStrategy::Automatic)
             }
             NetConstructionMethod::PolynomialLattice | NetConstructionMethod::FiniteField => {
                 Err(StatsError::NotImplementedError(format!(
@@ -722,10 +652,7 @@ where
         }
     }
 
-    /// Compute hybrid sequence point by genuinely combining `primary` and
-    /// `secondary` per `combination`, instead of (as before)
-    /// unconditionally evaluating the Sobol path regardless of what was
-    /// requested.
+    /// Compute the point of a hybrid sequence, see [`HybridCombinationStrategy`]
     fn compute_hybrid_sequence(
         &self,
         index: usize,
@@ -733,54 +660,34 @@ where
         secondary: &EnhancedSequenceType,
         combination: &HybridCombinationStrategy,
     ) -> StatsResult<Array1<F>> {
-        let p = self.compute_point_for_type(index, primary)?;
-        let s = self.compute_point_for_type(index, secondary)?;
-
-        let mut point = Array1::zeros(self.dimension);
-        match combination {
-            HybridCombinationStrategy::Interleave => {
-                // Alternate whole points by index parity: even indices
-                // take the primary sequence's point, odd indices the
-                // secondary's.
-                let use_primary = index.is_multiple_of(2);
-                for dim in 0..self.dimension {
-                    point[dim] = if use_primary { p[dim] } else { s[dim] };
-                }
-            }
-            HybridCombinationStrategy::Weighted(w) => {
-                let w = F::from(w.clamp(0.0, 1.0)).expect("Operation failed");
-                let one_minus_w = F::one() - w;
-                for dim in 0..self.dimension {
-                    point[dim] = w * p[dim] + one_minus_w * s[dim];
-                }
-            }
+        let primary_share = match combination {
             HybridCombinationStrategy::DimensionAlternation => {
-                // Alternate individual dimensions between the two
-                // sequences (distinct from `Interleave`, which alternates
-                // whole points by index).
-                for dim in 0..self.dimension {
-                    point[dim] = if dim.is_multiple_of(2) {
-                        p[dim]
-                    } else {
-                        s[dim]
-                    };
+                let mut point = self.compute_point_for_type(index, primary)?;
+                let other = self.compute_point_for_type(index, secondary)?;
+                for (dim, value) in point.iter_mut().enumerate() {
+                    if !dim.is_multiple_of(2) {
+                        *value = other[dim];
+                    }
                 }
+                return Ok(point);
             }
-            HybridCombinationStrategy::Adaptive => {
-                // Genuine per-point history-dependent adaptivity ("based
-                // on uniformity") would need mutable state across calls
-                // that this pure, index-only function does not retain;
-                // fall back to an honest equal-weight blend (the same
-                // real computation as `Weighted(0.5)`) rather than
-                // fabricating a fake uniformity metric.
-                let half = F::from(0.5).expect("Operation failed");
-                for dim in 0..self.dimension {
-                    point[dim] = half * p[dim] + half * s[dim];
-                }
+            HybridCombinationStrategy::Interleave | HybridCombinationStrategy::Adaptive => 0.5,
+            HybridCombinationStrategy::Weighted(w) if (0.0..=1.0).contains(w) => *w,
+            HybridCombinationStrategy::Weighted(w) => {
+                return Err(StatsError::InvalidArgument(format!(
+                    "the weight of a hybrid sequence must be between 0 and 1, got {w}"
+                )))
             }
+        };
+        // Both sequences are used from their beginning and without gaps: every
+        // second point of a net in base 2 lies in one half of the cube.
+        let before = (index as f64 * primary_share).ceil() as usize;
+        let after = ((index + 1) as f64 * primary_share).ceil() as usize;
+        if after > before {
+            self.compute_point_for_type(before, primary)
+        } else {
+            self.compute_point_for_type(index - before, secondary)
         }
-
-        Ok(point)
     }
 
     /// Initialize randomization (scrambling, digital shifts)
@@ -790,20 +697,32 @@ where
             None => StdRng::from_rng(&mut scirs2_core::random::thread_rng()),
         };
 
-        // Initialize scrambling matrices
+        // Random lower triangular matrices with a unit diagonal. Row i holds
+        // the input digits that output digit i depends on.
         if self.needs_scrambling() {
+            let mut columns = self.sobol.columns().to_vec();
             let mut matrices = Vec::with_capacity(self.dimension);
-            for _ in 0..self.dimension {
-                matrices.push(self.generate_scrambling_matrix(&mut rng)?);
+            for coordinate in &mut columns {
+                let lower = random_lower_triangular(&mut rng);
+                for column in coordinate.iter_mut() {
+                    *column = multiply(&lower, *column);
+                }
+                matrices.push(Array2::from_shape_fn((32, 32), |(i, j)| {
+                    lower[j] >> (31 - i) & 1
+                }));
             }
+            self.scrambled_sobol = Some(DigitalNet::from_columns(columns));
             self.state.scrambling_matrices = Some(matrices);
+        }
+        if self.needs_nested_scrambling() {
+            self.nested_seeds = (0..self.dimension).map(|_| rng.random()).collect();
         }
 
         // Initialize digital shifts
         if self.needs_digital_shift() {
             let mut shifts = Vec::with_capacity(self.dimension);
             for _ in 0..self.dimension {
-                let shift = Array1::from_shape_fn(32, |_| rng.random::<u32>());
+                let shift = Array1::from_elem(1, rng.random::<u32>());
                 shifts.push(shift);
             }
             self.state.digital_shifts = Some(shifts);
@@ -812,52 +731,35 @@ where
         Ok(())
     }
 
-    /// Check if sequence type needs scrambling
-    fn needs_scrambling(&self) -> bool {
-        match &self.sequence_type {
+    /// Whether the Sobol' variant that `select` is true for occurs in the type,
+    /// also as a part of a hybrid sequence
+    fn uses_sobol(kind: &EnhancedSequenceType, select: &dyn Fn(bool, bool, bool) -> bool) -> bool {
+        match kind {
             EnhancedSequenceType::SobolAdvanced {
-                owen_scrambling, ..
-            } => *owen_scrambling,
+                owen_scrambling,
+                digital_shift,
+                nested_scrambling,
+            } => select(*owen_scrambling, *digital_shift, *nested_scrambling),
+            EnhancedSequenceType::Hybrid {
+                primary, secondary, ..
+            } => Self::uses_sobol(primary, select) || Self::uses_sobol(secondary, select),
             _ => false,
         }
+    }
+
+    /// Check if sequence type needs scrambling
+    fn needs_scrambling(&self) -> bool {
+        Self::uses_sobol(&self.sequence_type, &|owen, _, _| owen)
     }
 
     /// Check if sequence type needs digital shift
     fn needs_digital_shift(&self) -> bool {
-        match &self.sequence_type {
-            EnhancedSequenceType::SobolAdvanced { digital_shift, .. } => *digital_shift,
-            _ => false,
-        }
+        Self::uses_sobol(&self.sequence_type, &|_, shift, _| shift)
     }
 
-    /// Generate scrambling matrix
-    fn generate_scrambling_matrix<R: Rng>(&self, rng: &mut R) -> StatsResult<Array2<u32>> {
-        let mut matrix = Array2::zeros((32, 32));
-
-        // Generate random permutation matrix
-        for i in 0..32 {
-            let j = rng.random_range(0..32);
-            matrix[[i, j]] = 1;
-        }
-
-        Ok(matrix)
-    }
-
-    /// Apply Owen scrambling to a value
-    fn apply_owen_scrambling(&self, value: u32, matrix: &Array2<u32>) -> u32 {
-        let mut result = 0u32;
-
-        for i in 0..32 {
-            let bit = (value >> (31 - i)) & 1;
-            for j in 0..32 {
-                if matrix[[i, j]] == 1 && bit == 1 {
-                    result |= 1u32 << (31 - j);
-                    break;
-                }
-            }
-        }
-
-        result
+    /// Check if sequence type needs nested scrambling
+    fn needs_nested_scrambling(&self) -> bool {
+        Self::uses_sobol(&self.sequence_type, &|_, _, nested| nested)
     }
 
     /// Find smallest prime >= n.
@@ -1105,6 +1007,30 @@ where
     pub fn quality_metrics(&self) -> &QualityMetrics {
         &self.state.quality_metrics
     }
+}
+
+/// A number of the unit interval in the type of the caller
+fn unit_number<F: Float>(value: f64) -> StatsResult<F> {
+    // Rounding to a shorter type may reach 1.
+    let below_one = F::one() - F::epsilon();
+    F::from(value)
+        .map(|x| if x < F::one() { x } else { below_one })
+        .ok_or_else(|| StatsError::ComputationError(format!("{value} cannot be converted")))
+}
+
+/// Owen's nested uniform scramble: digit `k` is flipped according to a random
+/// bit that is a function of the seed and of the first `k - 1` digits
+fn nested_uniform_scramble(digits: u32, seed: u64) -> u32 {
+    let mut result = digits;
+    for k in 0..32 {
+        let before = u64::from(digits) >> (32 - k);
+        // The leading one makes prefixes of different lengths different.
+        let mut z = seed ^ (before | 1 << k).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        result ^= ((z >> 63) as u32) << (31 - k);
+    }
+    result
 }
 
 /// Convenience functions for enhanced QMC

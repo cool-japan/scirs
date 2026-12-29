@@ -1,5 +1,11 @@
 # scirs2-python TODO
 
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** no source change in this crate. Its results change with the crates that it binds: `fft` and `ifft` without a length return as many values as the input has. See CHANGELOG.md `[0.6.8]`.
+
+Rust side (`cargo test -p scirs2-python`, 2026-12-28): 39 passed, 0 failed. The `pytest` numbers under "Known Issues" were measured with v0.6.7 and not again.
+
 ## Status: v0.6.5 (2026-07-31; fixes below verified 2026-07-07, re-confirmed in source + a fresh 39/39 `cargo nextest` run on 2026-07-15)
 
 Untouched by this release's fix work (no python-specific changes shipped in 0.6.3, 0.6.4, or 0.6.5); the fixes and re-verification recorded below remain accurate since the crate source is unchanged.
@@ -190,4 +196,4 @@ Untouched by this release's fix work (no python-specific changes shipped in 0.6.
 - Large matrix operations (>200x200) may be slower than SciPy with a well-tuned system LAPACK; use NumPy/SciPy for those cases.
 - `scirs2-python` is excluded from the default workspace build (`--exclude scirs2-python`) because it requires Python dev headers.
 - Graph module suppresses `#[allow(deprecated)]` for `PyAnyMethods::downcast`; will be updated when PyO3 stabilizes the replacement.
-- A broader `pytest` sweep across the full Python test suite (beyond `cargo nextest`, which passes cleanly at 39/39) shows 1,160 passed / 403 failed / 64 skipped with v0.6.7 (Python 3.12, macOS; the same tests fail with v0.6.6), concentrated in the vision, pandas-compat, autograd, neural, graph, sparse, metrics, ndimage, io, async, text and datasets binding modules. This is a pre-existing binding-surface gap relative to the underlying Rust crates — not a regression introduced this session — and is not yet root-caused per-module. The `- [x]` entries elsewhere in this file for those modules reflect that Rust-side bindings exist and are registered, not that every Python-facing behavior has been verified end-to-end against them; closing this gap needs a dedicated audit pass before any "complete parity" claim can be considered fully verified for those specific modules.
+- A broader `pytest` sweep across the full Python test suite (beyond the Rust-side tests, which pass at 39/39) shows 1,160 passed / 403 failed / 64 skipped with v0.6.7 (Python 3.12, macOS; the same tests fail with v0.6.6), concentrated in the vision, pandas-compat, autograd, neural, graph, sparse, metrics, ndimage, io, async, text and datasets binding modules. This is a pre-existing binding-surface gap relative to the underlying Rust crates — not a regression introduced this session — and is not yet root-caused per-module. The `- [x]` entries elsewhere in this file for those modules reflect that Rust-side bindings exist and are registered, not that every Python-facing behavior has been verified end-to-end against them; closing this gap needs a dedicated audit pass before any "complete parity" claim can be considered fully verified for those specific modules.

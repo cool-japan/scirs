@@ -110,7 +110,7 @@ fn main() {
     println!("Example 3: 5D Integration - Volume of 5D hypersphere");
 
     // The volume of a 5D hypersphere with radius 1 is pi^(5/2) / (5/2)!
-    let exact_volume_5d = PI.powf(2.5) * 8.0 / 15.0;
+    let exact_volume_5d = 8.0 * PI.powi(2) / 15.0;
     println!("Exact result: {exact_volume_5d:.10}");
 
     // Function that is 1 inside the 5D hypersphere, 0 outside

@@ -890,113 +890,23 @@ pub fn parallel_savgol_filter(
         ));
     }
 
-    // Compute Savitzky-Golay coefficients
-    let coefficients = compute_savgol_coefficients(window_size, poly_order)?;
-
-    // Apply as FIR filter
-    let config = ParallelFIRConfig {
-        method: FIRFilterMethod::Direct,
-        ..Default::default()
+    // At the ends, the polynomial of the first or last window; a signal shorter than that is
+    // extended by its end values
+    let mode = if n >= window_size {
+        "interp"
+    } else {
+        "nearest"
     };
-
-    parallel_fir_filter(signal, &coefficients, &config)
-}
-
-/// Compute Savitzky-Golay filter coefficients
-fn compute_savgol_coefficients(window_size: usize, poly_order: usize) -> SignalResult<Vec<f64>> {
-    let m = (window_size - 1) / 2;
-    let n_coeffs = window_size;
-
-    // Build Vandermonde matrix
-    let mut vandermonde = Array2::zeros((n_coeffs, poly_order + 1));
-    for i in 0..n_coeffs {
-        let x = (i as i32 - m as i32) as f64;
-        for j in 0..=poly_order {
-            vandermonde[[i, j]] = x.powi(j as i32);
-        }
-    }
-
-    // Compute pseudoinverse: (V^T V)^{-1} V^T
-    let vtv = vandermonde.t().dot(&vandermonde);
-    let vtv_inv = invert_matrix(&vtv)?;
-    let pinv = vtv_inv.dot(&vandermonde.t());
-
-    // Extract smoothing coefficients (first row of pseudoinverse transposed)
-    let coefficients: Vec<f64> = pinv.row(0).to_vec();
-
-    Ok(coefficients)
-}
-
-/// Simple matrix inversion for small matrices
-fn invert_matrix(a: &Array2<f64>) -> SignalResult<Array2<f64>> {
-    let n = a.nrows();
-    if a.ncols() != n {
-        return Err(SignalError::ValueError("Matrix must be square".to_string()));
-    }
-
-    // Gaussian elimination with augmented matrix
-    let mut aug = Array2::zeros((n, 2 * n));
-    for i in 0..n {
-        for j in 0..n {
-            aug[[i, j]] = a[[i, j]];
-        }
-        aug[[i, n + i]] = 1.0;
-    }
-
-    // Forward elimination
-    for k in 0..n {
-        // Find pivot
-        let mut max_row = k;
-        let mut max_val = aug[[k, k]].abs();
-        for i in (k + 1)..n {
-            if aug[[i, k]].abs() > max_val {
-                max_val = aug[[i, k]].abs();
-                max_row = i;
-            }
-        }
-
-        // Swap rows
-        if max_row != k {
-            for j in 0..(2 * n) {
-                let temp = aug[[k, j]];
-                aug[[k, j]] = aug[[max_row, j]];
-                aug[[max_row, j]] = temp;
-            }
-        }
-
-        // Check for singularity
-        if aug[[k, k]].abs() < 1e-14 {
-            return Err(SignalError::ComputationError(
-                "Matrix is singular".to_string(),
-            ));
-        }
-
-        // Scale row
-        let pivot = aug[[k, k]];
-        for j in 0..(2 * n) {
-            aug[[k, j]] /= pivot;
-        }
-
-        // Eliminate
-        for i in 0..n {
-            if i != k {
-                let factor = aug[[i, k]];
-                for j in 0..(2 * n) {
-                    aug[[i, j]] -= factor * aug[[k, j]];
-                }
-            }
-        }
-    }
-
-    // Extract inverse
-    let mut inv = Array2::zeros((n, n));
-    for i in 0..n {
-        for j in 0..n {
-            inv[[i, j]] = aug[[i, n + j]];
-        }
-    }
-
-    Ok(inv)
+    crate::savgol::savgol_filter(
+        &signal.to_vec(),
+        window_size,
+        poly_order,
+        None,
+        None,
+        Some(mode),
+        None,
+    )
+    .map(Array1::from_vec)
 }
 
 // ============================================================================

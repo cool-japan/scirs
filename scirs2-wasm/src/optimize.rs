@@ -1,9 +1,9 @@
 //! Optimization algorithms for WASM
 //!
 //! Provides optimization routines accessible from JavaScript/TypeScript via WebAssembly.
-//! Since WASM cannot receive function pointers from JS directly, these functions use
-//! evaluation-based approaches where the caller provides pre-computed function values
-//! or data arrays.
+//!
+//! The functions of this module get numbers, not functions. To minimize a JavaScript function or
+//! to find its root, use [`crate::callbacks`].
 
 use crate::error::WasmError;
 use wasm_bindgen::prelude::*;
@@ -12,10 +12,11 @@ use wasm_bindgen::prelude::*;
 // Nelder-Mead Simplex Optimization
 // ============================================================================
 
-/// Minimize a function using the Nelder-Mead simplex algorithm.
+/// Nelder-Mead steps on a model of a function that is known only at the vertices of a simplex.
 ///
-/// Since WASM cannot pass function closures from JS, this performs the Nelder-Mead
-/// optimization using pre-evaluated simplex vertices and their function values.
+/// The model is the mean of the given values, weighted with the inverse squared distances. It has
+/// no minimum below the smallest given value, so this does not find the minimum of the function
+/// behind the values: use [`crate::callbacks::minimize`] for that.
 ///
 /// # Arguments
 /// * `f_values` - Function values at the initial simplex vertices (n+1 values for n dimensions)
@@ -33,9 +34,7 @@ use wasm_bindgen::prelude::*;
 /// - `simplex`: final simplex vertices (flat array)
 /// - `simplex_values`: function values at final simplex vertices
 ///
-/// Note: With pre-evaluated data, this performs a single Nelder-Mead step cycle.
-/// For iterative optimization, call repeatedly from JS, re-evaluating the function
-/// at the new simplex points each iteration.
+/// The function values at the new vertices are those of the model.
 #[wasm_bindgen]
 pub fn minimize_nelder_mead(
     f_values: &[f64],
@@ -187,19 +186,18 @@ pub fn minimize_nelder_mead(
         "simplex_values": values,
     });
 
-    serde_wasm_bindgen::to_value(&result)
-        .map_err(|e| WasmError::SerializationError(e.to_string()).into())
+    crate::utils::json_to_js(&result)
 }
 
 // ============================================================================
 // Golden Section Search
 // ============================================================================
 
-/// Minimize a scalar function over a bracketed interval using golden section search.
+/// Golden section search for the minimum of `x^2` on an interval, as a demonstration.
 ///
-/// This is a derivative-free 1D optimization method. Since WASM cannot pass
-/// function closures, this method works on a tabulated function: the caller provides
-/// sample points and their values, and the algorithm interpolates.
+/// This function has no argument for the function to minimize: use
+/// [`crate::callbacks::minimize_scalar`] for a function of your own, or drive the search with
+/// [`golden_section_step`].
 ///
 /// # Arguments
 /// * `a` - Lower bound of the search interval
@@ -210,7 +208,7 @@ pub fn minimize_nelder_mead(
 /// # Returns
 /// A JsValue containing:
 /// - `x`: estimated minimizer
-/// - `fun`: estimated function value at minimizer (NaN if unknown)
+/// - `fun`: `x^2` at the minimizer
 /// - `a`: final bracket lower bound
 /// - `b`: final bracket upper bound
 /// - `nit`: number of iterations
@@ -280,8 +278,7 @@ pub fn minimize_golden(a: f64, b: f64, tol: f64, max_iter: u32) -> Result<JsValu
         "success": success,
     });
 
-    serde_wasm_bindgen::to_value(&result)
-        .map_err(|e| WasmError::SerializationError(e.to_string()).into())
+    crate::utils::json_to_js(&result)
 }
 
 /// Step-wise golden section search: given bracket [a, b] and two interior
@@ -334,18 +331,18 @@ pub fn golden_section_step(
         "x_min": (new_a + new_b) / 2.0,
     });
 
-    serde_wasm_bindgen::to_value(&result)
-        .map_err(|e| WasmError::SerializationError(e.to_string()).into())
+    crate::utils::json_to_js(&result)
 }
 
 // ============================================================================
 // Brent's Root Finding Method
 // ============================================================================
 
-/// Find a root of a function using Brent's method.
+/// Root of the straight line through two points of a function, found by Brent's method.
 ///
-/// Given an interval [a, b] where the function changes sign, finds x such that f(x) ~ 0.
-/// The caller provides the function values at the endpoints.
+/// Only the function values at the endpoints are known, so the result is exact for a linear
+/// function and an estimate otherwise: use [`crate::callbacks::find_root`] for the root of a
+/// function.
 ///
 /// # Arguments
 /// * `a` - Lower bracket endpoint
@@ -470,10 +467,11 @@ pub fn brent_root(
 // Bisection Root Finding
 // ============================================================================
 
-/// Find a root of a function using the bisection method.
+/// Root of the straight line through two points of a function, found by bisection.
 ///
-/// Given an interval [a, b] where the function changes sign, repeatedly halves
-/// the interval to converge on the root.
+/// Only the function values at the endpoints are known, so the result is exact for a linear
+/// function and an estimate otherwise: use [`crate::callbacks::find_root`] for the root of a
+/// function, or drive the search with [`bisection_step`].
 ///
 /// # Arguments
 /// * `a` - Lower bracket endpoint
@@ -586,8 +584,7 @@ pub fn bisection_step(a: f64, b: f64, fa: f64, fb: f64, f_mid: f64) -> Result<Js
         "mid": (new_a + new_b) / 2.0,
     });
 
-    serde_wasm_bindgen::to_value(&result)
-        .map_err(|e| WasmError::SerializationError(e.to_string()).into())
+    crate::utils::json_to_js(&result)
 }
 
 // ============================================================================
@@ -605,8 +602,8 @@ pub fn bisection_step(a: f64, b: f64, fa: f64, fb: f64, f_mid: f64) -> Result<Js
 /// - `slope`: regression slope
 /// - `intercept`: regression intercept
 /// - `r_squared`: coefficient of determination (R^2)
-/// - `std_err_slope`: standard error of the slope
-/// - `std_err_intercept`: standard error of the intercept
+/// - `std_err_slope`: standard error of the slope (`null` for two points)
+/// - `std_err_intercept`: standard error of the intercept (`null` for two points)
 /// - `n`: number of data points
 #[wasm_bindgen]
 pub fn linear_regression(x: &[f64], y: &[f64]) -> Result<JsValue, JsValue> {
@@ -629,33 +626,36 @@ pub fn linear_regression(x: &[f64], y: &[f64]) -> Result<JsValue, JsValue> {
     let n_f = n as f64;
     let sum_x: f64 = x.iter().sum();
     let sum_y: f64 = y.iter().sum();
-    let sum_xx: f64 = x.iter().map(|xi| xi * xi).sum();
-    let sum_xy: f64 = x.iter().zip(y.iter()).map(|(xi, yi)| xi * yi).sum();
+    let (x_mean, y_mean) = (sum_x / n_f, sum_y / n_f);
+    let sum_xx: f64 = x.iter().map(|xi| (xi - x_mean).powi(2)).sum();
+    let sum_xy: f64 = x
+        .iter()
+        .zip(y.iter())
+        .map(|(xi, yi)| (xi - x_mean) * (yi - y_mean))
+        .sum();
 
-    let denom = n_f * sum_xx - sum_x * sum_x;
-    if denom.abs() < f64::EPSILON {
+    if x.iter().all(|xi| *xi == x[0]) || sum_xx == 0.0 {
         return Err(WasmError::ComputationError(
             "All x values are identical; cannot compute regression".to_string(),
         )
         .into());
     }
 
-    let slope = (n_f * sum_xy - sum_x * sum_y) / denom;
-    let intercept = (sum_y - slope * sum_x) / n_f;
+    let slope = sum_xy / sum_xx;
+    let intercept = y_mean - slope * x_mean;
 
     // Compute R^2
-    let y_mean = sum_y / n_f;
     let ss_tot: f64 = y.iter().map(|yi| (yi - y_mean).powi(2)).sum();
     let ss_res: f64 = x
         .iter()
         .zip(y.iter())
         .map(|(xi, yi)| {
-            let predicted = slope * xi + intercept;
+            let predicted = slope * (xi - x_mean) + y_mean;
             (yi - predicted).powi(2)
         })
         .sum();
 
-    let r_squared = if ss_tot.abs() < f64::EPSILON {
+    let r_squared = if ss_tot == 0.0 {
         1.0 // All y values identical means perfect fit
     } else {
         1.0 - ss_res / ss_tot
@@ -664,8 +664,8 @@ pub fn linear_regression(x: &[f64], y: &[f64]) -> Result<JsValue, JsValue> {
     // Standard errors
     let (std_err_slope, std_err_intercept) = if n > 2 {
         let mse = ss_res / (n_f - 2.0);
-        let se_slope = (mse / (sum_xx - sum_x * sum_x / n_f)).sqrt();
-        let se_intercept = (mse * sum_xx / (n_f * (sum_xx - sum_x * sum_x / n_f))).sqrt();
+        let se_slope = (mse / sum_xx).sqrt();
+        let se_intercept = (mse * (1.0 / n_f + x_mean * x_mean / sum_xx)).sqrt();
         (se_slope, se_intercept)
     } else {
         (f64::NAN, f64::NAN)
@@ -680,8 +680,7 @@ pub fn linear_regression(x: &[f64], y: &[f64]) -> Result<JsValue, JsValue> {
         "n": n,
     });
 
-    serde_wasm_bindgen::to_value(&result)
-        .map_err(|e| WasmError::SerializationError(e.to_string()).into())
+    crate::utils::json_to_js(&result)
 }
 
 // ============================================================================
@@ -729,33 +728,13 @@ pub fn polynomial_fit(x: &[f64], y: &[f64], degree: u32) -> Result<Vec<f64>, JsV
         return Ok(vec![mean_y]);
     }
 
-    // Build the normal equations: (A^T A) c = A^T y
-    // where A is the Vandermonde matrix
-    let ncols = d + 1;
-
-    // Compute A^T A (symmetric matrix, size (d+1) x (d+1))
-    let mut ata = vec![0.0; ncols * ncols];
-    for row in 0..ncols {
-        for col in row..ncols {
-            let power = row + col;
-            let val: f64 = x.iter().map(|xi| xi.powi(power as i32)).sum();
-            ata[row * ncols + col] = val;
-            ata[col * ncols + row] = val;
-        }
-    }
-
-    // Compute A^T y (vector of size d+1)
-    let mut aty = vec![0.0; ncols];
-    for (row, aty_row) in aty.iter_mut().enumerate().take(ncols) {
-        *aty_row = x
-            .iter()
-            .zip(y.iter())
-            .map(|(xi, yi)| xi.powi(row as i32) * yi)
-            .sum();
-    }
-
-    // Solve using Gaussian elimination with partial pivoting
-    solve_linear_system_flat(&ata, &aty, ncols)
+    least_squares_polynomial(x, y, d).ok_or_else(|| {
+        WasmError::ComputationError(
+            "Polynomial fit needs finite data and more than `degree` different values of x"
+                .to_string(),
+        )
+        .into()
+    })
 }
 
 /// Evaluate a fitted polynomial at given points.
@@ -850,76 +829,50 @@ fn linear_interpolate_f(x: f64, x1: f64, f1: f64, x2: f64, f2: f64) -> f64 {
     f1 + (f2 - f1) * (x - x1) / dx
 }
 
-/// Solve a linear system Ax = b using Gaussian elimination with partial pivoting.
-/// Matrix A is stored in row-major flat array of size n*n.
-fn solve_linear_system_flat(a: &[f64], b: &[f64], n: usize) -> Result<Vec<f64>, JsValue> {
-    // Build augmented matrix [A | b]
-    let mut aug = vec![0.0; n * (n + 1)];
-    for i in 0..n {
-        for j in 0..n {
-            aug[i * (n + 1) + j] = a[i * n + j];
-        }
-        aug[i * (n + 1) + n] = b[i];
+/// Least squares by Householder reflections of the Vandermonde matrix of `x / max|x|`; `None` if
+/// its columns are linearly dependent
+fn least_squares_polynomial(x: &[f64], y: &[f64], degree: usize) -> Option<Vec<f64>> {
+    let scale = x.iter().fold(0.0_f64, |max, x| max.max(x.abs()));
+    if scale == 0.0 || x.iter().chain(y).any(|value| !value.is_finite()) {
+        return None;
     }
-
-    // Forward elimination with partial pivoting
-    for col in 0..n {
-        // Find pivot
-        let mut max_val = aug[col * (n + 1) + col].abs();
-        let mut max_row = col;
-        for row in (col + 1)..n {
-            let val = aug[row * (n + 1) + col].abs();
-            if val > max_val {
-                max_val = val;
-                max_row = row;
+    // Columns: the powers 0, 1, ..., degree, then the right-hand side
+    let mut columns: Vec<Vec<f64>> = (0..=degree)
+        .map(|power| x.iter().map(|x| (x / scale).powi(power as i32)).collect())
+        .collect();
+    columns.push(y.to_vec());
+    let tolerance = f64::EPSILON * x.len() as f64;
+    let mut diagonal = Vec::with_capacity(degree + 1);
+    for k in 0..=degree {
+        let whole = columns[k].iter().map(|v| v * v).sum::<f64>().sqrt();
+        let rest = columns[k][k..].iter().map(|v| v * v).sum::<f64>().sqrt();
+        if rest <= tolerance * whole {
+            return None;
+        }
+        let end = -rest.copysign(columns[k][k]);
+        let mut reflector = columns[k][k..].to_vec();
+        reflector[0] -= end;
+        let half = 0.5 * reflector.iter().map(|v| v * v).sum::<f64>();
+        for column in &mut columns[k + 1..] {
+            let product: f64 = reflector.iter().zip(&column[k..]).map(|(v, c)| v * c).sum();
+            for (c, v) in column[k..].iter_mut().zip(&reflector) {
+                *c -= product / half * v;
             }
         }
-
-        if max_val < 1e-15 {
-            return Err(WasmError::ComputationError(
-                "Singular or near-singular system in polynomial fit".to_string(),
-            )
-            .into());
-        }
-
-        // Swap rows
-        if max_row != col {
-            for j in 0..=n {
-                let idx_col = col * (n + 1) + j;
-                let idx_max = max_row * (n + 1) + j;
-                aug.swap(idx_col, idx_max);
-            }
-        }
-
-        // Eliminate below pivot
-        let pivot = aug[col * (n + 1) + col];
-        for row in (col + 1)..n {
-            let factor = aug[row * (n + 1) + col] / pivot;
-            for j in col..=n {
-                let above = aug[col * (n + 1) + j];
-                aug[row * (n + 1) + j] -= factor * above;
-            }
-        }
+        diagonal.push(end);
     }
-
-    // Back substitution
-    let mut result = vec![0.0; n];
-    for i in (0..n).rev() {
-        let mut sum = aug[i * (n + 1) + n];
-        for j in (i + 1)..n {
-            sum -= aug[i * (n + 1) + j] * result[j];
-        }
-        let diag = aug[i * (n + 1) + i];
-        if diag.abs() < 1e-15 {
-            return Err(WasmError::ComputationError(
-                "Zero diagonal in back substitution".to_string(),
-            )
-            .into());
-        }
-        result[i] = sum / diag;
+    let mut solution = vec![0.0; degree + 1];
+    for k in (0..=degree).rev() {
+        let known: f64 = (k + 1..=degree).map(|j| columns[j][k] * solution[j]).sum();
+        solution[k] = (columns[degree + 1][k] - known) / diagonal[k];
     }
-
-    Ok(result)
+    Some(
+        solution
+            .iter()
+            .enumerate()
+            .map(|(power, c)| c / scale.powi(power as i32))
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -1063,17 +1016,18 @@ mod tests {
     }
 
     #[test]
-    fn test_solve_linear_system_flat() {
-        // 2x + y = 5
-        // x + 3y = 7
-        // Solution: x = 1.6, y = 1.8
-        let a = vec![2.0, 1.0, 1.0, 3.0];
-        let b = vec![5.0, 7.0];
-        let result = solve_linear_system_flat(&a, &b, 2);
-        assert!(result.is_ok());
-        let sol = result.expect("solve should succeed");
-        assert!((sol[0] - 1.6).abs() < 1e-10);
-        assert!((sol[1] - 1.8).abs() < 1e-10);
+    fn polynomial_in_other_units() {
+        // 1 + x + x^2 / 2 at x = 0, 1, 2, 3; then the same with another unit of x
+        let y = [1.0, 2.5, 5.0, 8.5];
+        for unit in [1.0, 1e-5, 1e6] {
+            let x = [0.0, unit, 2.0 * unit, 3.0 * unit];
+            let found = polynomial_fit(&x, &y, 2).expect("fit");
+            let expected = [1.0, 1.0 / unit, 0.5 / (unit * unit)];
+            for (found, expected) in found.iter().zip(expected) {
+                assert!((found / expected - 1.0).abs() < 1e-13, "{unit}: {found}");
+            }
+        }
+        assert!(polynomial_fit(&[1.0, 1.0, 2.0], &[1.0, 2.0, 3.0], 2).is_err());
     }
 
     #[test]

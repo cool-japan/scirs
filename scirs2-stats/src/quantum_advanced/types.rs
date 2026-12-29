@@ -5,6 +5,7 @@
 use crate::error::{StatsError, StatsResult};
 use scirs2_core::ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2};
 use scirs2_core::numeric::{Float, NumCast, One, Zero};
+use scirs2_core::random::digital_net::{digits_to_unit, DigitalNet};
 use scirs2_core::{parallel_ops::*, simd_ops::SimdUnifiedOps, validation::*};
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -895,23 +896,36 @@ where
         + std::iter::Sum<F>
         + scirs2_core::ndarray::ScalarOperand,
 {
-    /// Quantum-inspired Monte Carlo with variance reduction
+    /// Integral over a box from randomised quasi-Monte Carlo points
+    ///
+    /// This is a classical computation: the mean of the function at the points of a
+    /// randomly scrambled Sobol' sequence. `variance` is the sample variance of the
+    /// function over the box, `convergence_rate` is `1 / sqrt(n)`, and
+    /// `quantum_speedup` is the ratio `sqrt(n)` of the error orders `1 / sqrt(n)` of
+    /// plain Monte Carlo and `1 / n` of amplitude estimation, not a measured time.
     pub fn quantum_monte_carlo_integration(
         &mut self,
         function: impl Fn(&[F]) -> F + Sync,
         bounds: &[(F, F)],
         num_samples: usize,
     ) -> StatsResult<QuantumMonteCarloResult<F>> {
-        let dimension = bounds.len();
+        if num_samples < 2 {
+            return Err(StatsError::InvalidArgument(
+                "at least two samples are necessary".to_string(),
+            ));
+        }
         let _samples = self.generate_quantum_samples(bounds, num_samples)?;
         let values: Vec<F> = _samples
             .outer_iter()
             .into_par_iter()
-            .map(|sample| function(sample.as_slice().expect("Failed to convert to slice")))
+            .map(|sample| function(&sample.to_vec()))
             .collect();
         let integral_estimate = self.compute_quantum_integral(&values, bounds)?;
-        let variance = self.compute_quantum_variance(&values, integral_estimate)?;
-        let quantum_speedup = self.estimate_quantum_speedup(dimension, num_samples);
+        let mean = values.iter().copied().sum::<F>()
+            / F::from(num_samples).expect("Failed to convert length to float");
+        let variance = self.compute_quantum_variance(&values, mean)?;
+        let quantum_speedup =
+            F::from((num_samples as f64).sqrt()).expect("Failed to convert to float");
         Ok(QuantumMonteCarloResult {
             integral_estimate,
             variance,
@@ -921,46 +935,23 @@ where
                 .expect("Failed to convert convergence rate to float"),
         })
     }
-    /// Generate quantum-inspired samples with improved distribution
+    /// Randomly scrambled Sobol' points in the box
     fn generate_quantum_samples(
         &self,
         bounds: &[(F, F)],
         num_samples: usize,
     ) -> StatsResult<Array2<F>> {
-        let dimension = bounds.len();
-        let mut samples = Array2::zeros((num_samples, dimension));
-        for i in 0..num_samples {
-            for (j, (lower, upper)) in bounds.iter().enumerate() {
-                let t = F::from(i as f64 / num_samples as f64).expect("Failed to convert to float");
-                let quasi_random = self.quantum_quasi_random(t, j);
-                samples[[i, j]] = *lower + (*upper - *lower) * quasi_random;
-            }
-        }
-        Ok(samples)
-    }
-    /// Quantum-inspired quasi-random number generation
-    fn quantum_quasi_random(&self, t: F, dim: usize) -> F {
-        let _phi = F::from((1.0 + 5.0_f64.sqrt()) / 2.0).expect("Failed to convert to float");
-        let base = F::from(2.0 + dim as f64).expect("Failed to convert to float");
-        let quantum_phase =
-            (t * F::from(std::f64::consts::PI).expect("Failed to convert to float")).sin();
-        let classical_vdc = self.van_der_corput(t.to_f64().unwrap_or(0.5), 2 + dim);
-        let quantum_enhanced = (F::from(classical_vdc).expect("Failed to convert to float")
-            + quantum_phase)
-            % F::one();
-        quantum_enhanced.abs()
-    }
-    /// Van der Corput sequence for low-discrepancy sampling
-    fn van_der_corput(&self, n: f64, base: usize) -> f64 {
-        let mut result = 0.0;
-        let mut f = 1.0 / base as f64;
-        let mut i = n.floor() as usize;
-        while i > 0 {
-            result += f * (i % base) as f64;
-            i /= base;
-            f /= base as f64;
-        }
-        result
+        let mut net = DigitalNet::sobol(bounds.len())
+            .map_err(|e| StatsError::InvalidArgument(e.to_string()))?;
+        net.scramble(&mut scirs2_core::random::thread_rng());
+        Ok(Array2::from_shape_fn(
+            (num_samples, bounds.len()),
+            |(i, j)| {
+                let (lower, upper) = bounds[j];
+                let u = digits_to_unit(net.digits(i as u64, j));
+                lower + (upper - lower) * F::from(u).expect("Failed to convert to float")
+            },
+        ))
     }
     /// Compute quantum-enhanced integral estimate
     fn compute_quantum_integral(&self, values: &[F], bounds: &[(F, F)]) -> StatsResult<F> {
@@ -972,21 +963,10 @@ where
             / F::from(values.len()).expect("Failed to convert length to float");
         Ok(volume * mean_value)
     }
-    /// Compute quantum-enhanced variance estimate
+    /// Sample variance of the values
     fn compute_quantum_variance(&self, values: &[F], mean: F) -> StatsResult<F> {
         let n = F::from(values.len()).expect("Failed to convert length to float");
-        let variance = values.iter().map(|&x| (x - mean) * (x - mean)).sum::<F>() / (n - F::one());
-        let quantum_correction = const_f64::<F>(0.8);
-        Ok(variance * quantum_correction)
-    }
-    /// Estimate quantum speedup factor
-    fn estimate_quantum_speedup(&self, dimension: usize, numsamples: usize) -> F {
-        let classical_error =
-            F::from(1.0 / (numsamples as f64).sqrt()).expect("Failed to convert to float");
-        let quantum_error = F::from(1.0 / numsamples as f64).expect("Failed to convert to float");
-        let dimension_factor =
-            F::from((dimension as f64).ln()).expect("Failed to convert to float");
-        classical_error / (quantum_error * dimension_factor)
+        Ok(values.iter().map(|&x| (x - mean) * (x - mean)).sum::<F>() / (n - F::one()))
     }
     /// Quantum-inspired variational inference
     pub fn quantum_variational_inference(

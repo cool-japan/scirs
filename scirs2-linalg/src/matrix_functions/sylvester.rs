@@ -107,7 +107,9 @@ fn bartels_stewart_solve<T: SchurFloat>(
 ) -> LinalgResult<Array2<T>> {
     let m = sa.nrows();
     let n = sb.nrows();
-    let tol = T::epsilon() * T::from(100.0).unwrap_or(T::one());
+    // Relative to the matrices, so that their unit does not matter
+    let largest = sa.iter().chain(sb).fold(T::zero(), |m, v| m.max(v.abs()));
+    let tol = T::epsilon() * T::from(100.0).unwrap_or(T::one()) * largest;
 
     let mut x = Array2::<T>::zeros((m, n));
     // Identify blocks in S_B
@@ -127,7 +129,7 @@ fn bartels_stewart_solve<T: SchurFloat>(
             // Update remaining rhs: rhs[:,col+1..] -= x_col * S_B[blk_start, blk_start+1..]
             for j in (blk_start + 1)..n {
                 let sb_val = sb[[blk_start, j]];
-                if sb_val.abs() > T::epsilon() {
+                if sb_val != T::zero() {
                     x.column(col)
                         .iter()
                         .zip(rhs_x.column_mut(j).iter_mut())
@@ -221,7 +223,7 @@ fn solve_shifted_upper_quasi<T: SchurFloat>(
                 s -= sa[[blk_start, j]] * x[j];
             }
             let diag = sa[[blk_start, blk_start]] + mu;
-            if diag.abs() < tol {
+            if diag.abs() <= tol {
                 return Err(LinalgError::SingularMatrixError(format!(
                     "solve_shifted_upper_quasi: near-zero diagonal at {blk_start} (shift {mu:?})"
                 )));
@@ -243,7 +245,7 @@ fn solve_shifted_upper_quasi<T: SchurFloat>(
             let c = sa[[r1, r0]];
             let d = sa[[r1, r1]] + mu;
             let det = a * d - b * c;
-            if det.abs() < tol {
+            if det.abs() <= tol * a.abs().max(b.abs()).max(c.abs()).max(d.abs()) {
                 return Err(LinalgError::SingularMatrixError(format!(
                     "solve_shifted_upper_quasi: singular 2x2 block at {blk_start}"
                 )));
@@ -300,7 +302,9 @@ fn solve_shifted_upper_quasi_2x2<T: SchurFloat>(
             let d0 = sa[[blk_start, blk_start]] + sb00;
             let d1 = sa[[blk_start, blk_start]] + sb11;
             let det = d0 * d1 - sb01 * sb10;
-            if det.abs() < tol {
+            let entries = [d0, d1, sb01, sb10];
+            let entry = entries.iter().fold(T::zero(), |m, v| m.max(v.abs()));
+            if det.abs() <= tol * entry {
                 return Err(LinalgError::SingularMatrixError(format!(
                     "solve_shifted_upper_quasi_2x2: near-zero det at {blk_start}"
                 )));
@@ -715,27 +719,14 @@ pub enum RiccatiType {
 /// # Continuous ARE
 /// Solves: Aᵀ X + X A - X B R⁻¹ Bᵀ X + Q = 0
 ///
-/// Forms the Hamiltonian matrix
-///
-/// ```text
-/// H = [ A    -B R⁻¹ Bᵀ ]
-///     [ -Q   -Aᵀ        ]
-/// ```
-///
-/// and computes its real Schur form, then selects the stable invariant
-/// subspace (eigenvalues with Re(λ) < 0) to build X = U₂ U₁⁻¹.
+/// The result is the stabilizing solution, from the matrix sign function of the Hamiltonian matrix;
+/// see [`solve_continuous_riccati`](crate::matrix_equations::solve_continuous_riccati).
 ///
 /// # Discrete ARE
 /// Solves: X = Aᵀ X A - Aᵀ X B (R + Bᵀ X B)⁻¹ Bᵀ X A + Q
 ///
-/// Forms the symplectic matrix
-///
-/// ```text
-/// S = [ A + B R⁻¹ Bᵀ (Aᵀ)⁻¹ Q ,  -B R⁻¹ Bᵀ (Aᵀ)⁻¹ ]
-///     [ -(Aᵀ)⁻¹ Q              ,   (Aᵀ)⁻¹              ]
-/// ```
-///
-/// and selects eigenvalues inside the unit disc.
+/// The result is the stabilizing solution, from the structure-preserving doubling algorithm; see
+/// [`solve_discrete_riccati`](crate::matrix_equations::solve_discrete_riccati).
 ///
 /// # Arguments
 /// * `a`             - State matrix (n × n)
@@ -773,188 +764,24 @@ pub fn solve_algebraic_riccati<T: SchurFloat>(
     }
 }
 
-/// Solve the continuous ARE via Newton-Kleinman iteration.
-///
-/// The CARE is: A^T X + X A - X B R^{-1} B^T X + Q = 0
-///
-/// Newton-Kleinman iteration:
-/// 1. Start with X_0 (e.g., zero or Q)
-/// 2. At each step k, define A_k = A - B R^{-1} B^T X_k
-/// 3. Solve the continuous Lyapunov equation:
-///    A_k^T X_{k+1} + X_{k+1} A_k = -(Q + X_k B R^{-1} B^T X_k)
-/// 4. Repeat until convergence.
-///
-/// This avoids the need for Schur decomposition of the Hamiltonian matrix,
-/// which can fail for certain matrix structures.
 fn solve_care<T: SchurFloat>(
     a: &ArrayView2<T>,
     b: &ArrayView2<T>,
     q: &ArrayView2<T>,
     r: &ArrayView2<T>,
 ) -> LinalgResult<Array2<T>> {
-    let n = a.nrows();
-
     validate_riccati_inputs(a, b, q, r)?;
-
-    let r_inv = crate::basic::inv(r, None)?;
-    let b_r_inv_bt: Array2<T> = b.dot(&r_inv).dot(&b.t());
-
-    let max_iter = 200usize;
-    let conv_tol = T::from(1e-10).unwrap_or(T::epsilon());
-
-    // Initial guess: find X_0 such that A_0 = A - B R^{-1} B^T X_0 is strictly stable.
-    let mut x = find_stabilizing_initial_x(a, b, &b_r_inv_bt, q, n)?;
-
-    // Newton-Kleinman iteration
-    for _iter in 0..max_iter {
-        // A_k = A - B R^{-1} B^T X_k
-        let a_k = a.to_owned() - b_r_inv_bt.dot(&x);
-
-        // RHS = Q + X_k B R^{-1} B^T X_k
-        let xbr_bt_x = x.dot(&b_r_inv_bt).dot(&x);
-        let rhs = q.to_owned() + xbr_bt_x;
-
-        // Solve A_k^T X_{k+1} + X_{k+1} A_k = -rhs
-        let a_k_t = a_k.t().to_owned();
-        let x_new = match solve_continuous_lyapunov(&a_k_t.view(), &rhs.view()) {
-            Ok(xn) => xn,
-            Err(_) => break, // If Lyapunov solve fails, stop iteration
-        };
-
-        // Check convergence
-        let diff: T = (&x_new - &x).iter().map(|&v| v * v).sum::<T>().sqrt();
-        let x_norm: T = x_new.iter().map(|&v| v * v).sum::<T>().sqrt();
-
-        x = x_new;
-
-        if diff <= conv_tol * (x_norm + T::one()) {
-            break;
-        }
-    }
-
-    // Symmetrise
-    let half = T::from(0.5).unwrap_or_else(|| T::one() / (T::one() + T::one()));
-    Ok((&x + &x.t()) * half)
+    crate::matrix_equations::solve_continuous_riccati(a, b, q, r)
 }
 
-/// Find a stabilizing initial X_0 for Newton-Kleinman iteration.
-///
-/// Finds X_0 such that A_0 = A - B R^{-1} B^T X_0 is strictly stable
-/// (all eigenvalues have strictly negative real part).
-///
-/// Strategy: Use X_0 = alpha * (I + ones(n,n)) which ensures the matrix
-/// B R^{-1} B^T X_0 has full-rank rows, avoiding zero eigenvalues in A_0.
-fn find_stabilizing_initial_x<T: SchurFloat>(
-    a: &ArrayView2<T>,
-    _b: &ArrayView2<T>,
-    b_r_inv_bt: &Array2<T>,
-    _q: &ArrayView2<T>,
-    n: usize,
-) -> LinalgResult<Array2<T>> {
-    let a_owned = a.to_owned();
-    let eye = Array2::<T>::eye(n);
-    // ones = matrix of all ones
-    let ones = Array2::<T>::ones((n, n));
-
-    // X_0 = alpha * (I + ones) is symmetric PD for alpha > 0
-    // This ensures B R^{-1} B^T X_0 has a richer structure than just scaling
-    for k in 1..200 {
-        let alpha = T::from(k as f64 * 0.5).unwrap_or(T::one());
-        let x0 = (&eye + &ones) * alpha;
-        let a_cl = &a_owned - &b_r_inv_bt.dot(&x0);
-
-        // Check Gershgorin stability
-        let mut all_stable = true;
-        for i in 0..n {
-            let diag = a_cl[[i, i]];
-            let mut off_diag_sum = T::zero();
-            for j in 0..n {
-                if j != i {
-                    off_diag_sum += a_cl[[i, j]].abs();
-                }
-            }
-            if diag + off_diag_sum >= T::zero() {
-                all_stable = false;
-                break;
-            }
-        }
-        if all_stable {
-            return Ok(x0);
-        }
-    }
-
-    // Last resort
-    let alpha = T::from(100.0).unwrap_or(T::one());
-    Ok((&eye + &ones) * alpha)
-}
-
-/// Solve the discrete ARE via Hewer's fixed-point iteration.
-///
-/// The DARE is: X = A^T X A - A^T X B (R + B^T X B)^{-1} B^T X A + Q
-///
-/// Hewer's iteration:
-/// 1. Start with a stabilizing K_0 (such that A - B K_0 has spectral radius < 1)
-/// 2. At each step k, solve the discrete Lyapunov equation:
-///    (A - B K_k)^T X_{k+1} (A - B K_k) - X_{k+1} = -(Q + K_k^T R K_k)
-/// 3. Update gain: K_{k+1} = (R + B^T X_{k+1} B)^{-1} B^T X_{k+1} A
-/// 4. Repeat until convergence.
 fn solve_dare<T: SchurFloat>(
     a: &ArrayView2<T>,
     b: &ArrayView2<T>,
     q: &ArrayView2<T>,
     r: &ArrayView2<T>,
 ) -> LinalgResult<Array2<T>> {
-    let n = a.nrows();
-    let m = b.ncols();
-
     validate_riccati_inputs(a, b, q, r)?;
-
-    let max_iter = 100usize;
-    let conv_tol = T::epsilon() * T::from(1e6).unwrap_or(T::one());
-
-    // Start with initial gain K_0 = 0 (assuming A is already Schur-stable)
-    // If A is not stable, we'd need a stabilizing initial gain
-    let mut k_gain = Array2::<T>::zeros((m, n));
-
-    let a_owned = a.to_owned();
-    let b_owned = b.to_owned();
-    let q_owned = q.to_owned();
-    let r_owned = r.to_owned();
-
-    let mut x = q.to_owned(); // Initial X
-
-    for _iter in 0..max_iter {
-        // A_cl = A - B K
-        let a_cl = &a_owned - b_owned.dot(&k_gain);
-
-        // RHS = Q + K^T R K
-        let rhs = &q_owned + k_gain.t().dot(&r_owned).dot(&k_gain);
-
-        // Solve discrete Lyapunov: A_cl X_new A_cl^T - X_new = -rhs
-        let x_new = solve_discrete_lyapunov(&a_cl.view(), &rhs.view())?;
-
-        // Update gain: K = (R + B^T X B)^{-1} B^T X A
-        let bt_x = b_owned.t().dot(&x_new);
-        let bt_x_b = bt_x.dot(&b_owned);
-        let r_plus = &r_owned + bt_x_b;
-        let r_plus_inv = crate::basic::inv(&r_plus.view(), None)?;
-        let k_new = r_plus_inv.dot(&bt_x).dot(&a_owned);
-
-        // Check convergence
-        let diff: T = (&x_new - &x).iter().map(|&v| v * v).sum::<T>().sqrt();
-        let x_norm: T = x_new.iter().map(|&v| v * v).sum::<T>().sqrt();
-
-        x = x_new;
-        k_gain = k_new;
-
-        if diff <= conv_tol * (x_norm + T::one()) {
-            break;
-        }
-    }
-
-    // Symmetrise
-    let half = T::from(0.5).unwrap_or_else(|| T::one() / (T::one() + T::one()));
-    Ok((&x + &x.t()) * half)
+    crate::matrix_equations::solve_discrete_riccati(a, b, q, r)
 }
 
 /// Validate dimensions for Riccati solvers.

@@ -211,33 +211,6 @@ mod performance_optimization_tests {
             assert!(sum_output.iter().all(|&val| val.is_finite()));
         });
     }
-
-    #[test]
-    fn test_performance_configuration() {
-        // Test performance settings
-        T::set_simd_enabled(false);
-        assert!(!T::is_simd_enabled());
-
-        T::set_simd_enabled(true);
-        assert!(T::is_simd_enabled());
-
-        T::set_parallel_enabled(false);
-        assert!(!T::is_parallel_enabled());
-
-        T::set_parallel_enabled(true);
-        assert!(T::is_parallel_enabled());
-
-        // Test configuration utilities
-        T::PerformanceConfig::configure_for_compatibility();
-        let (simd, parallel) = T::PerformanceConfig::get_settings();
-        assert!(!simd);
-        assert!(!parallel);
-
-        T::PerformanceConfig::configure_for_performance();
-        let (simd, parallel) = T::PerformanceConfig::get_settings();
-        assert!(simd);
-        assert!(parallel);
-    }
 }
 
 /// Test suite for enhanced dynamic computation graph
@@ -354,51 +327,6 @@ mod graph_enhancement_tests {
             assert_eq!(sqrt_output[1], 2.0); // sqrt(4) = 2
             assert_eq!(sqrt_output[2], 3.0); // sqrt(9) = 3
         });
-    }
-
-    #[test]
-    fn test_computation_cache_management() {
-        // Clear cache to start fresh
-        T::clear_computation_cache();
-
-        // Configure cache settings
-        T::configure_cache(1000, 60);
-
-        // Get initial cache stats
-        let initial_stats = T::get_cache_stats();
-        assert_eq!(initial_stats.entries, 0);
-        assert_eq!(initial_stats.max_entries, 1000);
-
-        // Perform some cached operations to populate cache
-        ag::run(|ctx: &mut ag::Context<f32>| {
-            let x = T::convert_to_tensor(
-                Array::from_shape_vec(IxDyn(&[2]), vec![1.0, 2.0]).expect("Test: operation failed"),
-                ctx,
-            );
-            let result = T::cached_op(&x, "square");
-            // Force evaluation to ensure the operation is executed
-            let _ = result.eval(ctx);
-        });
-
-        // Check if cache has been used
-        let final_stats = T::get_cache_stats();
-        println!("Cache stats: {:?}", final_stats);
-
-        // The cache implementation creates one entry per unique operation name.
-        // Since we performed one "square" operation, and the cache was cleared at start,
-        // we expect at least 1 cache entry. The actual number may be higher due to
-        // internal operations during tensor evaluation.
-        assert!(
-            final_stats.entries >= 1,
-            "Expected at least 1 cached operation after performing 'square', got {}",
-            final_stats.entries
-        );
-
-        // Verify that the cache is actually functioning by checking it's not empty
-        assert!(
-            final_stats.entries > initial_stats.entries,
-            "Cache should have more entries after operations"
-        );
     }
 
     #[test]

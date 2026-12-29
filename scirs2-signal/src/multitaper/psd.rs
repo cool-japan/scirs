@@ -169,47 +169,13 @@ where
     };
 
     // Combine spectra from different _tapers using eigenvalue weights
-    let mut psd = Vec::with_capacity(if return_onesided_val {
-        nfft_val / 2 + 1
-    } else {
-        nfft_val
-    });
+    let mut psd: Vec<f64> = Vec::with_capacity(freqs.len());
 
-    if return_onesided_val {
-        // One-sided spectrum
-        let n_freqs = nfft_val / 2 + 1;
-
-        for j in 0..n_freqs {
-            let mut weighted_sum = 0.0;
-            let mut weight_sum = 0.0;
-
-            for i in 0..k_val {
-                let weight = eigenvalues[i];
-                weighted_sum += weight * spectra[[i, j]];
-                weight_sum += weight;
-            }
-
-            // Scale by sampling frequency for correct units
-            let scaling = 2.0 / (fs_val * weight_sum); // Factor of 2 for one-sided spectrum
-            psd.push(weighted_sum * scaling);
-        }
-    } else {
-        // Two-sided spectrum
-        for j in 0..nfft_val {
-            let mut weighted_sum = 0.0;
-            let mut weight_sum = 0.0;
-
-            for i in 0..k_val {
-                let weight = eigenvalues[i];
-                weighted_sum += weight * spectra[[i, j]];
-                weight_sum += weight;
-            }
-
-            // Scale by sampling frequency for correct units
-            let scaling = 1.0 / (fs_val * weight_sum);
-            psd.push(weighted_sum * scaling);
-        }
+    let total = eigenvalues.sum();
+    for column in spectra.columns().into_iter().take(freqs.len()) {
+        psd.push(column.dot(&eigenvalues) / total);
     }
+    super::adaptive::to_density(&mut psd, fs_val, nfft_val, return_onesided_val);
 
     // Return results
     if return_tapers_val {

@@ -5,6 +5,7 @@
 //! Reference: "Deep Residual Learning for Image Recognition", He et al. (2015)
 //! <https://arxiv.org/abs/1512.03385>
 
+use super::no_gradient;
 use crate::error::{NeuralError, Result};
 use crate::layers::conv::PaddingMode;
 use crate::layers::{BatchNorm, Conv2D, Dense, Dropout, Layer};
@@ -323,9 +324,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        Ok(grad_output.clone())
+        no_gradient("BasicBlock")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -603,9 +604,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        Ok(grad_output.clone())
+        no_gradient("BottleneckBlock")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -757,9 +758,9 @@ pub struct ResNet<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + '
     conv1: Conv2D<F>,
     /// Initial batch normalization
     bn1: BatchNorm<F>,
-    /// ResNet layer groups
+    /// Basic blocks of all layer groups, in order
     layer1: Vec<BasicBlock<F>>,
-    /// ResNet layer groups (bottleneck)
+    /// Bottleneck blocks of all layer groups, in order
     layer1_bottleneck: Vec<BottleneckBlock<F>>,
     /// Fully connected layer
     fc: Dense<F>,
@@ -780,15 +781,34 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> ResNe
         let mut rng2 = scirs2_core::random::rngs::SmallRng::from_seed([57; 32]);
         let bn1 = BatchNorm::new(64, 0.1, 1e-5, &mut rng2)?;
 
-        // For simplicity, create a single layer with blocks
-        let layer1 = Vec::new();
-        let layer1_bottleneck = Vec::new();
+        // Residual blocks of all layer groups, one after the other. The first block of a group
+        // has its stride, and a projection in the shortcut where the shape changes.
+        let mut layer1 = Vec::new();
+        let mut layer1_bottleneck = Vec::new();
+        let mut channels = 64;
+        for group in &config.layers {
+            for block in 0..group.blocks {
+                let stride = if block == 0 { group.stride } else { 1 };
+                match config.block {
+                    ResNetBlock::Basic => {
+                        let out = group.channels;
+                        let project = stride != 1 || channels != out;
+                        layer1.push(BasicBlock::new(channels, out, stride, project)?);
+                        channels = out;
+                    }
+                    ResNetBlock::Bottleneck => {
+                        let out = group.channels * BottleneckBlock::<F>::EXPANSION;
+                        let project = stride != 1 || channels != out;
+                        layer1_bottleneck
+                            .push(BottleneckBlock::new(channels, out, stride, project)?);
+                        channels = out;
+                    }
+                }
+            }
+        }
 
         // Final FC layer
-        let fc_in_features = match config.block {
-            ResNetBlock::Basic => config.layers.last().map(|l| l.channels).unwrap_or(512),
-            ResNetBlock::Bottleneck => config.layers.last().map(|l| l.channels * 4).unwrap_or(2048),
-        };
+        let fc_in_features = channels;
 
         let mut rng3 = scirs2_core::random::rngs::SmallRng::from_seed([58; 32]);
         let fc = Dense::new(fc_in_features, config.num_classes, None, &mut rng3)?;
@@ -847,6 +867,29 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> ResNe
         &self.config
     }
 
+    /// Names of the residual blocks: `layer1.0`, `layer1.1`, ..., `layer2.0`, ...
+    fn block_names(&self) -> impl Iterator<Item = String> + '_ {
+        let groups = self.config.layers.iter().enumerate();
+        groups.flat_map(|(g, group)| (0..group.blocks).map(move |b| format!("layer{}.{b}", g + 1)))
+    }
+
+    /// Largest value of each 3 x 3 window with the stride 2 and a padding of 1
+    fn max_pool(x: &Array<F, IxDyn>) -> Result<Array<F, IxDyn>> {
+        let &[batch, channels, height, width] = x.shape() else {
+            return Err(NeuralError::InferenceError(format!(
+                "Expected 4D input for max pooling, got shape {:?}",
+                x.shape()
+            )));
+        };
+        let window = |i: usize, size: usize| (2 * i).saturating_sub(1)..(2 * i + 2).min(size);
+        let shape = [batch, channels, height.div_ceil(2), width.div_ceil(2)];
+        Ok(Array::from_shape_fn(IxDyn(&shape), |i| {
+            window(i[2], height)
+                .flat_map(|h| window(i[3], width).map(move |w| (h, w)))
+                .fold(F::neg_infinity(), |m, (h, w)| m.max(x[[i[0], i[1], h, w]]))
+        }))
+    }
+
     /// Global average pooling
     fn global_avg_pool(x: &Array<F, IxDyn>) -> Result<Array<F, IxDyn>> {
         let shape = x.shape();
@@ -898,7 +941,7 @@ impl<
     /// Parameter names follow PyTorch/HuggingFace ResNet naming convention:
     /// - `conv1.weight`, `bn1.weight`, `bn1.bias`
     /// - `layer1.0.conv1.weight`, `layer1.0.bn1.weight`, etc.
-    /// - `layer2.0.conv1.weight`, etc. (for bottleneck blocks)
+    /// - `layer2.0.conv1.weight`, etc. for the other layer groups
     /// - `fc.weight`, `fc.bias`
     pub fn extract_named_params(&self) -> Result<Vec<(String, Array<F, IxDyn>)>> {
         let mut result = Vec::new();
@@ -914,12 +957,12 @@ impl<
         }
 
         // Residual blocks: basic or bottleneck
-        for (idx, block) in self.layer1.iter().enumerate() {
-            let block_params = block.extract_named_params(&format!("layer1.{idx}"));
+        for (name, block) in self.block_names().zip(&self.layer1) {
+            let block_params = block.extract_named_params(&name);
             result.extend(block_params);
         }
-        for (idx, block) in self.layer1_bottleneck.iter().enumerate() {
-            let block_params = block.extract_named_params(&format!("layer1.{idx}"));
+        for (name, block) in self.block_names().zip(&self.layer1_bottleneck) {
+            let block_params = block.extract_named_params(&name);
             result.extend(block_params);
         }
 
@@ -958,12 +1001,13 @@ impl<
         }
 
         // Basic blocks
-        for (idx, block) in self.layer1.iter_mut().enumerate() {
-            block.load_named_params(&format!("layer1.{idx}"), params_map)?;
+        let names: Vec<String> = self.block_names().collect();
+        for (name, block) in names.iter().zip(&mut self.layer1) {
+            block.load_named_params(name, params_map)?;
         }
         // Bottleneck blocks
-        for (idx, block) in self.layer1_bottleneck.iter_mut().enumerate() {
-            block.load_named_params(&format!("layer1.{idx}"), params_map)?;
+        for (name, block) in names.iter().zip(&mut self.layer1_bottleneck) {
+            block.load_named_params(name, params_map)?;
         }
 
         // fc
@@ -985,6 +1029,7 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
         let mut x = self.conv1.forward(input)?;
         x = self.bn1.forward(&x)?;
         x = x.mapv(|v: F| v.max(F::zero())); // ReLU
+        x = Self::max_pool(&x)?;
 
         // Process through basic blocks
         for block in &self.layer1 {
@@ -1013,9 +1058,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        Ok(grad_output.clone())
+        no_gradient("ResNet")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -1081,5 +1126,29 @@ mod tests {
 
         let config152 = ResNetConfig::resnet152(3, 1000);
         assert_eq!(config152.layers[2].blocks, 36);
+    }
+
+    /// The model once had no residual blocks at all, and failed in the forward pass.
+    #[test]
+    fn standard_models_have_their_blocks() {
+        // Convolutional and dense weights as in torchvision's resnet18 and resnet50
+        for (config, weights) in [
+            (ResNetConfig::resnet18(3, 10), 18 + 3),
+            (ResNetConfig::resnet50(3, 10), 50 + 4),
+        ] {
+            let model = ResNet::<f32>::new(config).expect("model");
+            let names = model.extract_named_params().expect("parameters");
+            let count = names
+                .iter()
+                .filter(|(_, p)| p.ndim() == 4 || p.ndim() == 2 && p.len() > 2);
+            assert_eq!(count.count(), weights);
+            assert!(names
+                .iter()
+                .any(|(name, _)| name.starts_with("layer4.1.conv2")));
+            if weights == 21 {
+                let x = Array::<f32, _>::ones(IxDyn(&[2, 3, 32, 32]));
+                assert_eq!(model.forward(&x).expect("output").shape(), &[2, 10]);
+            }
+        }
     }
 }

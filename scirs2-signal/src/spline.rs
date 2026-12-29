@@ -72,9 +72,12 @@ impl std::str::FromStr for SplineOrder {
 
 /// Compute B-spline basis function of order n
 ///
+/// It is the piecewise polynomial of degree `n` with the knots 0, 1, ..., n + 1 and zero outside.
+/// Its copies, shifted by whole numbers, have the sum 1.
+///
 /// # Arguments
 ///
-/// * `x` - Input values (must be between 0 and 1)
+/// * `x` - Input values
 /// * `n` - Spline order
 ///
 /// # Returns
@@ -109,360 +112,88 @@ where
         })
         .collect::<SignalResult<Vec<f64>>>()?;
 
-    let order = n.as_int();
-    let mut result = vec![0.0; x_f64.len()];
-
-    match order {
-        0 => {
-            // Constant B-spline (box function)
-            for (i, &xi) in x_f64.iter().enumerate() {
-                if (0.0..1.0).contains(&xi) {
-                    result[i] = 1.0;
-                }
-            }
-        }
-        1 => {
-            // Linear B-spline (hat function)
-            for (i, &xi) in x_f64.iter().enumerate() {
-                if (0.0..1.0).contains(&xi) {
-                    result[i] = 1.0 - xi;
-                } else if (1.0..2.0).contains(&xi) {
-                    result[i] = 2.0 - xi;
-                }
-            }
-        }
-        2 => {
-            // Quadratic B-spline
-            for (i, &xi) in x_f64.iter().enumerate() {
-                if (0.0..1.0).contains(&xi) {
-                    result[i] = 0.5 * xi.powi(2) - xi + 0.5;
-                } else if (1.0..2.0).contains(&xi) {
-                    result[i] = -xi.powi(2) + 3.0 * xi - 1.5;
-                } else if (2.0..3.0).contains(&xi) {
-                    result[i] = 0.5 * xi.powi(2) - 3.0 * xi + 4.5;
-                }
-            }
-        }
-        3 => {
-            // Cubic B-spline
-            for (i, &xi) in x_f64.iter().enumerate() {
-                if (0.0..1.0).contains(&xi) {
-                    result[i] = (xi.powi(3)) / 6.0;
-                } else if (1.0..2.0).contains(&xi) {
-                    result[i] = (-3.0 * xi.powi(3) + 12.0 * xi.powi(2) - 12.0 * xi + 4.0) / 6.0;
-                } else if (2.0..3.0).contains(&xi) {
-                    result[i] = (3.0 * xi.powi(3) - 24.0 * xi.powi(2) + 60.0 * xi - 44.0) / 6.0;
-                } else if (3.0..4.0).contains(&xi) {
-                    result[i] = (4.0 - xi).powi(3) / 6.0;
-                }
-            }
-        }
-        4 => {
-            // Quartic B-spline
-            for (i, &xi) in x_f64.iter().enumerate() {
-                if (0.0..1.0).contains(&xi) {
-                    result[i] = xi.powi(4) / 24.0;
-                } else if (1.0..2.0).contains(&xi) {
-                    result[i] = (-4.0 * xi.powi(4) + 16.0 * xi.powi(3) - 12.0 * xi.powi(2)
-                        + 0.0 * xi
-                        + 0.0)
-                        / 24.0;
-                } else if (2.0..3.0).contains(&xi) {
-                    result[i] = (6.0 * xi.powi(4) - 48.0 * xi.powi(3) + 108.0 * xi.powi(2)
-                        - 72.0 * xi
-                        + 0.0)
-                        / 24.0;
-                } else if (3.0..4.0).contains(&xi) {
-                    result[i] = (-4.0 * xi.powi(4) + 64.0 * xi.powi(3) - 348.0 * xi.powi(2)
-                        + 768.0 * xi
-                        - 576.0)
-                        / 24.0;
-                } else if (4.0..5.0).contains(&xi) {
-                    result[i] = (5.0 - xi).powi(4) / 24.0;
-                }
-            }
-        }
-        5 => {
-            // Quintic B-spline
-            for (i, &xi) in x_f64.iter().enumerate() {
-                if (0.0..1.0).contains(&xi) {
-                    result[i] = xi.powi(5) / 120.0;
-                } else if (1.0..2.0).contains(&xi) {
-                    result[i] = (-5.0 * xi.powi(5) + 25.0 * xi.powi(4) - 0.0 * xi.powi(3)
-                        + 0.0 * xi.powi(2)
-                        + 0.0 * xi
-                        + 0.0)
-                        / 120.0;
-                } else if (2.0..3.0).contains(&xi) {
-                    result[i] = (10.0 * xi.powi(5) - 100.0 * xi.powi(4) + 350.0 * xi.powi(3)
-                        - 500.0 * xi.powi(2)
-                        + 250.0 * xi
-                        - 0.0)
-                        / 120.0;
-                } else if (3.0..4.0).contains(&xi) {
-                    result[i] = (-10.0 * xi.powi(5) + 200.0 * xi.powi(4) - 1400.0 * xi.powi(3)
-                        + 4200.0 * xi.powi(2)
-                        - 5250.0 * xi
-                        + 2100.0)
-                        / 120.0;
-                } else if (4.0..5.0).contains(&xi) {
-                    result[i] = (5.0 * xi.powi(5) - 150.0 * xi.powi(4) + 1700.0 * xi.powi(3)
-                        - 8550.0 * xi.powi(2)
-                        + 18250.0 * xi
-                        - 13020.0)
-                        / 120.0;
-                } else if (5.0..6.0).contains(&xi) {
-                    result[i] = (6.0 - xi).powi(5) / 120.0;
-                }
-            }
-        }
-        _ => {
-            return Err(SignalError::ValueError(format!(
-                "Unsupported spline order: {}. Valid values are 0 through 5.",
-                order
-            )));
-        }
-    }
-
-    Ok(result)
+    Ok(x_f64.iter().map(|&x| cardinal(n.as_int(), x)).collect())
 }
 
-/// Compute the spline coefficient filters for a given order
-///
-/// # Arguments
-///
-/// * `n` - Spline order
-///
-/// # Returns
-///
-/// * Tuple of (IIR numerator, IIR denominator) for the B-spline filter
-#[allow(dead_code)]
-fn spline_filter_coeffs(n: SplineOrder) -> (Vec<f64>, Vec<f64>) {
-    match n {
-        SplineOrder::Constant => {
-            // No filtering for constant B-splines
-            (vec![1.0], vec![1.0])
-        }
-        SplineOrder::Linear => {
-            // Linear B-spline filter coefficients
-            (vec![1.0], vec![1.0])
-        }
-        SplineOrder::Quadratic => {
-            // Quadratic B-spline filter coefficients
-            let num = vec![1.0 / 8.0, 3.0 / 4.0, 1.0 / 8.0];
-            let den = vec![1.0, 0.0];
-            (num, den)
-        }
-        SplineOrder::Cubic => {
-            // Cubic B-spline filter coefficients
-            let num = vec![1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0];
-            let den = vec![1.0, -2.0 / 3.0];
-            (num, den)
-        }
-        SplineOrder::Quartic => {
-            // Quartic B-spline filter coefficients
-            let num = vec![
-                1.0 / 384.0,
-                19.0 / 96.0,
-                115.0 / 192.0,
-                19.0 / 96.0,
-                1.0 / 384.0,
-            ];
-            let den = vec![1.0, -0.43247347];
-            (num, den)
-        }
-        SplineOrder::Quintic => {
-            // Quintic B-spline filter coefficients
-            let num = vec![
-                1.0 / 120.0,
-                13.0 / 60.0,
-                11.0 / 20.0,
-                13.0 / 60.0,
-                1.0 / 120.0,
-            ];
-            let den = vec![1.0, -0.55466462, 0.11201776];
-            (num, den)
-        }
-    }
-}
-
-/// Compute initial coefficient for causal B-spline filter
-///
-/// # Arguments
-///
-/// * `c` - Input signal samples
-/// * `n` - Spline order
-/// * `tolerance` - Tolerance for convergence
-///
-/// # Returns
-///
-/// * Initial coefficient
-#[allow(dead_code)]
-fn get_initial_causal_coefficient(c: &[f64], n: SplineOrder, tolerance: f64) -> f64 {
-    // Calculate poles of the IIR filter
-    let poles = match n {
-        SplineOrder::Constant | SplineOrder::Linear => vec![],
-        SplineOrder::Quadratic => vec![1.0],
-        SplineOrder::Cubic => vec![0.58578644],
-        SplineOrder::Quartic => vec![0.43247347],
-        SplineOrder::Quintic => vec![0.42687543, 0.26292962],
-    };
-
-    let len = c.len();
-    if len < 2 {
-        return c[0];
-    }
-
-    let z_i = poles[0];
-
-    // Calculate the homogeneous solution
-    let z_n = z_i.powi(len as i32);
-
-    // Tolerance for geometric series convergence
-    if z_n > tolerance {
-        // Initialization using the first samples
-        let sum = c[0] + z_i * c[1];
-        let _z_1 = z_i;
-        let _z_2 = z_i * z_i;
-
-        sum / (1.0 - z_n)
-    } else {
-        // Initialization using all samples (geometric series)
-        let mut sum = c[0];
-        let mut z_k = z_i;
-
-        for (_k, &c_val) in c.iter().enumerate().skip(1).take(len - 1) {
-            sum += z_k * c_val;
-            z_k *= z_i;
-        }
-
-        sum / (1.0 - z_i)
-    }
-}
-
-/// Compute initial coefficient for anti-causal B-spline filter
-///
-/// # Arguments
-///
-/// * `c` - Input signal samples
-/// * `n` - Spline order
-///
-/// # Returns
-///
-/// * Initial coefficient
-#[allow(dead_code)]
-fn get_initial_anticausal_coefficient(c: &[f64], n: SplineOrder) -> f64 {
-    let len = c.len();
-    if len < 2 {
+/// B-spline with the knots 0, 1, ..., n + 1 (Cox-de Boor recursion)
+fn cardinal(n: usize, x: f64) -> f64 {
+    if x < 0.0 || x >= (n + 1) as f64 {
         return 0.0;
     }
+    // Values of the splines of degree 0 at x, x - 1, ..., x - n
+    let mut values: Vec<f64> = (0..=n)
+        .map(|j| if x.floor() == j as f64 { 1.0 } else { 0.0 })
+        .collect();
+    for degree in 1..=n {
+        for j in 0..=n - degree {
+            let y = x - j as f64;
+            values[j] = (y * values[j] + ((degree + 1) as f64 - y) * values[j + 1]) / degree as f64;
+        }
+    }
+    values[0]
+}
 
-    match n {
-        SplineOrder::Cubic => {
-            // Cubic spline anti-causal coefficient
-            let z_i = -0.58578644;
-            z_i * (c[len - 1] - c[len - 2])
-        }
-        SplineOrder::Quartic => {
-            // Quartic spline anti-causal coefficient
-            let z_i = -0.43247347;
-            z_i * (c[len - 1] - c[len - 2])
-        }
-        SplineOrder::Quintic => {
-            // Quintic spline has 2 poles
-            let z_i = -0.42687543;
-
-            z_i * (c[len - 1] - z_i * c[len - 2])
-        }
-        _ => 0.0,
+/// Derivative of the B-spline of degree `n` whose middle is at 0
+fn centered(n: usize, deriv: usize, x: f64) -> f64 {
+    if deriv == 0 {
+        cardinal(n, x + (n + 1) as f64 / 2.0)
+    } else {
+        centered(n - 1, deriv - 1, x + 0.5) - centered(n - 1, deriv - 1, x - 0.5)
     }
 }
 
-/// Apply causal B-spline filter to signal
-///
-/// # Arguments
-///
-/// * `c` - Input signal to filter
-/// * `n` - Spline order
-///
-/// # Returns
-///
-/// * Filtered signal
-#[allow(dead_code)]
-fn apply_causal_filter(c: &mut [f64], n: SplineOrder) {
-    let len = c.len();
-    if len < 2 {
-        return;
-    }
-
-    // Get filter poles for the specified spline order
-    let poles = match n {
-        SplineOrder::Constant | SplineOrder::Linear => vec![],
-        SplineOrder::Quadratic => vec![1.0],
-        SplineOrder::Cubic => vec![0.58578644],
-        SplineOrder::Quartic => vec![0.43247347],
-        SplineOrder::Quintic => vec![0.42687543, 0.26292962],
-    };
-
-    if poles.is_empty() {
-        return;
-    }
-
-    // Calculate initial coefficient
-    let tolerance = 1e-10;
-    let mut c_prev = get_initial_causal_coefficient(c, n, tolerance);
-
-    // Apply causal filter pass (left to right)
-    for c_i in c.iter_mut().take(len) {
-        let orig = *c_i;
-        *c_i = orig + poles[0] * c_prev;
-        c_prev = *c_i;
-    }
+/// Index of the sample at position `i` of a signal that is reflected at its ends: the first and the
+/// last sample appear twice, as in SciPy (`c b a a b c ... x y z z y x`)
+fn mirror(i: isize, n: usize) -> usize {
+    let period = 2 * n as isize;
+    let i = i.rem_euclid(period);
+    i.min(period - 1 - i) as usize
 }
 
-/// Apply anti-causal B-spline filter to signal
-///
-/// # Arguments
-///
-/// * `c` - Input signal to filter
-/// * `n` - Spline order
-///
-/// # Returns
-///
-/// * Filtered signal
-#[allow(dead_code)]
-fn apply_anticausal_filter(c: &mut [f64], n: SplineOrder) {
-    let len = c.len();
-    if len < 2 {
-        return;
-    }
+/// Values of the B-spline of this order at the integers 0, 1, ... up to the end of its support
+fn sampled_spline(order: SplineOrder) -> Vec<f64> {
+    let n = order.as_int();
+    (0..=n / 2).map(|k| centered(n, 0, k as f64)).collect()
+}
 
-    // Get filter poles for the specified spline order
-    let poles = match n {
-        SplineOrder::Constant | SplineOrder::Linear => vec![],
-        SplineOrder::Quadratic => vec![-1.0],
-        SplineOrder::Cubic => vec![-0.58578644],
-        SplineOrder::Quartic => vec![-0.43247347],
-        SplineOrder::Quintic => vec![-0.42687543, -0.26292962],
-    };
-
-    if poles.is_empty() {
-        return;
-    }
-
-    // Calculate initial coefficient
-    let mut c_prev = get_initial_anticausal_coefficient(c, n);
-
-    // Apply anti-causal filter pass (right to left)
-    for i in (0..len).rev() {
-        for &pole in &poles {
-            c_prev = pole * (c_prev + c[i]);
-            c[i] = c_prev;
+/// Solve `sum_k g[|i - k|] c[k] = s[i]` for coefficients `c` that are reflected at both ends
+///
+/// The matrix has a narrow band. It is symmetric and, for the kernels used here, positive definite,
+/// so that no pivots are needed.
+fn solve_mirrored(kernel: &[f64], s: &[f64]) -> Vec<f64> {
+    let (n, w) = (s.len(), kernel.len() - 1);
+    let width = 2 * w + 1;
+    let mut band = vec![0.0; n * width];
+    for i in 0..n {
+        for d in -(w as isize)..=w as isize {
+            let column = mirror(i as isize + d, n);
+            band[i * width + column + w - i] += kernel[d.unsigned_abs()];
         }
     }
+    let mut c = s.to_vec();
+    for i in 0..n {
+        for row in i + 1..n.min(i + w + 1) {
+            let factor = band[row * width + i + w - row] / band[i * width + w];
+            for column in i..n.min(i + w + 1) {
+                band[row * width + column + w - row] -= factor * band[i * width + column + w - i];
+            }
+            c[row] -= factor * c[i];
+        }
+    }
+    for i in (0..n).rev() {
+        for column in i + 1..n.min(i + w + 1) {
+            c[i] -= band[i * width + column + w - i] * c[column];
+        }
+        c[i] /= band[i * width + w];
+    }
+    c
 }
 
 /// Apply B-spline filter to signal
+///
+/// The signal is convolved with the samples of the B-spline (1/6, 2/3, 1/6 for the cubic one) and
+/// reflected at its ends, `c b a a b c`. This smooths the signal, and it is the inverse of
+/// [`bspline_coefficients`].
 ///
 /// # Arguments
 ///
@@ -493,7 +224,7 @@ where
     T: Float + NumCast + Debug,
 {
     // Convert to f64
-    let mut signal_f64: Vec<f64> = signal
+    let signal_f64: Vec<f64> = signal
         .iter()
         .map(|&val| {
             NumCast::from(val).ok_or_else(|| {
@@ -506,14 +237,22 @@ where
         return Err(SignalError::ValueError("Input signal is empty".to_string()));
     }
 
-    // Apply causal and anti-causal filters
-    apply_causal_filter(&mut signal_f64, order);
-    apply_anticausal_filter(&mut signal_f64, order);
-
-    Ok(signal_f64)
+    let kernel = sampled_spline(order);
+    let n = signal_f64.len();
+    let sample = |i: isize| signal_f64[mirror(i, n)];
+    Ok((0..n as isize)
+        .map(|i| {
+            let sides = kernel.iter().enumerate().skip(1);
+            let sides = sides.map(|(k, w)| w * (sample(i - k as isize) + sample(i + k as isize)));
+            kernel[0] * sample(i) + sides.sum::<f64>()
+        })
+        .collect())
 }
 
 /// Compute the B-spline coefficients for a signal
+///
+/// The spline with these coefficients, [`bspline_evaluate`], goes through all samples. The signal is
+/// reflected at its ends, `c b a a b c`.
 ///
 /// # Arguments
 ///
@@ -569,30 +308,13 @@ where
         return Err(SignalError::ValueError("Input signal is empty".to_string()));
     }
 
-    // Gain factor for the b-spline filter
-    let gain = match order {
-        SplineOrder::Constant => 1.0,
-        SplineOrder::Linear => 2.0,
-        SplineOrder::Quadratic => 3.0,
-        SplineOrder::Cubic => 6.0,
-        SplineOrder::Quartic => 120.0,
-        SplineOrder::Quintic => 720.0,
-    };
-
-    // Apply b-spline filter
-    let mut coeffs = signal_f64.clone();
-    apply_causal_filter(&mut coeffs, order);
-    apply_anticausal_filter(&mut coeffs, order);
-
-    // Apply gain
-    for val in &mut coeffs {
-        *val *= gain;
-    }
-
-    Ok(coeffs)
+    Ok(solve_mirrored(&sampled_spline(order), &signal_f64))
 }
 
 /// Evaluate a B-spline curve at specified points
+///
+/// The B-spline that belongs to coefficient `k` has its middle at `x = k`; the coefficients are
+/// reflected at the ends, `c b a a b c`.
 ///
 /// # Arguments
 ///
@@ -625,6 +347,15 @@ where
 /// ```
 #[allow(dead_code)]
 pub fn bspline_evaluate<T, U>(coeffs: &[T], x: &[U], order: SplineOrder) -> SignalResult<Vec<f64>>
+where
+    T: Float + NumCast + Debug,
+    U: Float + NumCast + Debug,
+{
+    evaluate(coeffs, x, order, 0)
+}
+
+/// Derivative of a B-spline curve; `deriv` must not be larger than the order
+fn evaluate<T, U>(coeffs: &[T], x: &[U], order: SplineOrder, deriv: usize) -> SignalResult<Vec<f64>>
 where
     T: Float + NumCast + Debug,
     U: Float + NumCast + Debug,
@@ -664,8 +395,6 @@ where
     let n = coeffs_f64.len();
     let mut result = vec![0.0; x_f64.len()];
 
-    let _spline_len = order.as_int() + 1;
-
     for (i, &xi) in x_f64.iter().enumerate() {
         // Check if point is within valid range
         if xi < 0.0 || xi > (n - 1) as f64 {
@@ -676,113 +405,22 @@ where
             )));
         }
 
-        // Find the spline segment that contains xi
-        let segment = xi.floor() as usize;
-        let t = xi - segment as f64; // Fractional part
-
-        // Evaluate the B-spline basis functions at t
-        let mut value = 0.0;
-
-        match order {
-            SplineOrder::Constant => {
-                // Constant B-spline (nearest neighbor)
-                value = coeffs_f64[segment];
-            }
-            SplineOrder::Linear => {
-                // Linear B-spline (linear interpolation)
-                if segment < n - 1 {
-                    value = (1.0 - t) * coeffs_f64[segment] + t * coeffs_f64[segment + 1];
-                } else {
-                    value = coeffs_f64[segment];
-                }
-            }
-            SplineOrder::Quadratic => {
-                // Quadratic B-spline
-                let t2 = t * t;
-
-                if segment > 0 && segment < n - 1 {
-                    value = 0.5
-                        * ((1.0 - t).powi(2) * coeffs_f64[segment - 1]
-                            + (1.0 + t - 2.0 * t2) * coeffs_f64[segment]
-                            + t2 * coeffs_f64[segment + 1]);
-                } else if segment == 0 && n > 1 {
-                    value = (1.0 - t2) * coeffs_f64[0] + t2 * coeffs_f64[1];
-                } else {
-                    value = coeffs_f64[segment];
-                }
-            }
-            SplineOrder::Cubic => {
-                // Cubic B-spline
-                let t2 = t * t;
-                let t3 = t * t2;
-
-                if segment > 0 && segment < n - 2 {
-                    let c0 = (1.0 - t).powi(3) / 6.0;
-                    let c1 = (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0;
-                    let c2 = (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0;
-                    let c3 = t3 / 6.0;
-
-                    value = c0 * coeffs_f64[segment - 1]
-                        + c1 * coeffs_f64[segment]
-                        + c2 * coeffs_f64[segment + 1]
-                        + c3 * coeffs_f64[segment + 2];
-                } else if segment == 0 && n > 2 {
-                    // Handle boundary at left edge
-                    let c1 = (4.0 - 6.0 * t2 + 3.0 * t3) / 6.0;
-                    let c2 = (1.0 + 3.0 * t + 3.0 * t2 - 3.0 * t3) / 6.0;
-                    let c3 = t3 / 6.0;
-
-                    value = c1 * coeffs_f64[0] + c2 * coeffs_f64[1] + c3 * coeffs_f64[2];
-                } else if segment == n - 2 && n > 2 {
-                    // Handle boundary at right edge
-                    let c0 = (1.0 - t).powi(3) / 6.0;
-                    let c1 = (4.0 - 6.0 * t2 + 3.0 * t3) / 6.0;
-                    let c2 = (1.0 + 3.0 * t + 3.0 * t2 - 3.0 * t3) / 6.0;
-
-                    value = c0 * coeffs_f64[segment - 1]
-                        + c1 * coeffs_f64[segment]
-                        + c2 * coeffs_f64[segment + 1];
-                } else {
-                    // Fallback for short signals
-                    value = coeffs_f64[segment];
-                }
-            }
-            _ => {
-                // For higher-order splines, use a more general approach
-                // with direct evaluation of basis functions
-                let order_int = order.as_int();
-                let extent = order_int + 1;
-
-                // Calculate basis functions for each control point that affects this x
-                for j in 0..extent {
-                    if let Some(idx) = segment
-                        .checked_add(j)
-                        .and_then(|sum| sum.checked_sub(order_int / 2))
-                    {
-                        if idx < n {
-                            let basis_x = (t + (j as f64) - (order_int as f64) / 2.0)
-                                + order_int as f64 / 2.0;
-
-                            // Create grid for basis function
-                            let basis_grid: Vec<f64> = vec![basis_x];
-
-                            // Evaluate basis function
-                            let basis = bspline_basis(&basis_grid, order)?;
-
-                            value += basis[0] * coeffs_f64[idx];
-                        }
-                    }
-                }
-            }
-        }
-
-        result[i] = value;
+        // Middles of the B-splines that are not zero at xi
+        let half = (order.as_int() + 1) as f64 / 2.0;
+        result[i] = ((xi - half).ceil() as isize..=(xi + half).floor() as isize)
+            .map(|k| coeffs_f64[mirror(k, n)] * centered(order.as_int(), deriv, xi - k as f64))
+            .sum();
     }
 
     Ok(result)
 }
 
 /// Smooth a signal using B-spline filtering.
+///
+/// The result `f` minimizes `sum (signal - f)^2 + lam int (f^(m))^2` for the odd orders `2 m - 1`: the
+/// integral is that of the squared first (linear), second (cubic) or third (quintic) derivative.
+/// The even orders use the penalty of the next odd one. SciPy's `cspline1d` with `lamb` is the cubic
+/// case.
 ///
 /// # Arguments
 ///
@@ -833,38 +471,24 @@ where
         return Err(SignalError::ValueError("Input signal is empty".to_string()));
     }
 
-    let n = signal_f64.len();
-
     if lam == 0.0 {
         // No smoothing, return the original signal
         return Ok(signal_f64);
     }
 
-    // For extreme smoothing, return the mean
-    if lam > 1e6 {
-        let mean = signal_f64.iter().sum::<f64>() / n as f64;
-        return Ok(vec![mean; n]);
+    // Symmetric kernel of the difference of order 2 m
+    let m = order.as_int() / 2 + 1;
+    let mut kernel = sampled_spline(order);
+    kernel.resize(kernel.len().max(m + 1), 0.0);
+    let mut binomial = 1.0;
+    for j in 0..=m {
+        // (-1)^k binom(2m, m + k) for k = m - j
+        let k = m - j;
+        kernel[k] += lam * if k % 2 == 0 { binomial } else { -binomial };
+        binomial *= (2 * m - j) as f64 / (j + 1) as f64;
     }
-
-    // Calculate coefficients
-    let mut coeffs = signal_f64.clone();
-
-    // Apply regularization
-    let h: f64 = 1.0;
-    let gamma = 1.0 / (1.0 + lam * h.powi(2 * order.as_int() as i32));
-
-    for i in 0..n {
-        coeffs[i] = gamma * signal_f64[i] + (1.0 - gamma) * coeffs[i];
-    }
-
-    // Compute B-spline coefficients
-    let spline_coeffs = bspline_coefficients(&coeffs, order)?;
-
-    // Evaluate the spline at the original points
-    let x: Vec<f64> = (0..n).map(|i| i as f64).collect();
-    let smoothed = bspline_evaluate(&spline_coeffs, &x, order)?;
-
-    Ok(smoothed)
+    let coeffs = solve_mirrored(&kernel, &signal_f64);
+    bspline_filter(&coeffs, order)
 }
 
 /// Compute the derivative of a B-spline curve.
@@ -909,80 +533,12 @@ where
     T: Float + NumCast + Debug,
     U: Float + NumCast + Debug,
 {
-    // Validate inputs
-    if deriv == 0 {
-        // Zero-th derivative is just the function itself
-        return bspline_evaluate(coeffs, x, order);
-    }
-
-    // Convert coefficients to f64
-    let coeffs_f64: Vec<f64> = coeffs
-        .iter()
-        .map(|&val| {
-            NumCast::from(val).ok_or_else(|| {
-                SignalError::ValueError(format!("Could not convert {:?} to f64", val))
-            })
-        })
-        .collect::<SignalResult<Vec<f64>>>()?;
-
-    // Convert x to f64
-    let x_f64: Vec<f64> = x
-        .iter()
-        .map(|&val| {
-            NumCast::from(val).ok_or_else(|| {
-                SignalError::ValueError(format!("Could not convert {:?} to f64", val))
-            })
-        })
-        .collect::<SignalResult<Vec<f64>>>()?;
-
-    if coeffs_f64.is_empty() {
-        return Err(SignalError::ValueError(
-            "Coefficient array is empty".to_string(),
-        ));
-    }
-
-    if x_f64.is_empty() {
-        return Err(SignalError::ValueError(
-            "Evaluation points array is empty".to_string(),
-        ));
-    }
-
-    let order_int = order.as_int();
-
-    if deriv > order_int {
+    if deriv > order.as_int() {
         // Derivative order exceeds spline order, result is zero
-        return Ok(vec![0.0; x_f64.len()]);
+        return Ok(vec![0.0; x.len()]);
     }
 
-    let _n = coeffs_f64.len();
-
-    // Compute the derivative by using finite differences on the coefficients
-    let mut deriv_coeffs = coeffs_f64.clone();
-
-    for _ in 0..deriv {
-        let mut new_coeffs = vec![0.0; deriv_coeffs.len() - 1];
-
-        for i in 0..new_coeffs.len() {
-            new_coeffs[i] = order_int as f64 * (deriv_coeffs[i + 1] - deriv_coeffs[i]);
-        }
-
-        deriv_coeffs = new_coeffs;
-    }
-
-    // Evaluate the differentiated spline at the specified points
-    let _result = vec![0.0; x_f64.len()];
-
-    // Adjust the order for the derivative
-    let new_order = if order_int >= deriv {
-        SplineOrder::from_int(order_int - deriv)?
-    } else {
-        SplineOrder::Constant
-    };
-
-    // Evaluate using the derivative coefficients and reduced order
-    let values = bspline_evaluate(&deriv_coeffs, x, new_order)?;
-
-    Ok(values)
+    evaluate(coeffs, x, order, deriv)
 }
 
 #[cfg(test)]
@@ -1111,7 +667,8 @@ mod tests {
             bspline_smooth(&signal, SplineOrder::Cubic, 1e7).expect("Operation failed");
         let mean = signal.iter().sum::<f64>() / signal.len() as f64;
         for &val in &high_smooth {
-            assert_relative_eq!(val, mean, epsilon = 1e-6);
+            // the slowest wave is damped by the factor 1 / (1 + 1.4e5)
+            assert_relative_eq!(val, mean, epsilon = 1e-5);
         }
     }
 

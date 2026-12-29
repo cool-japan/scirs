@@ -3,6 +3,7 @@
 //! This module provides sophisticated indexing operations that go beyond basic slicing,
 //! including boolean masking, fancy indexing, and multi-dimensional selection operations.
 
+use crate::ndarray_ext::NdArrayView;
 use crate::op::{ComputeContext, GradientContext, Op, OpError};
 use crate::tensor::Tensor;
 use crate::Float;
@@ -55,21 +56,7 @@ impl<F: Float> Op<F> for BooleanMaskOp {
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        let _gy = ctx.output_grad();
-        let _mask = ctx.input(1);
-        let g = ctx.graph();
-
-        // Get the input shape for creating gradient array
-        let inputshape = crate::tensor_ops::shape(ctx.input(0));
-
-        // Create gradient tensor with same shape as input, filled with zeros
-        let zeros = crate::tensor_ops::zeros(&inputshape, g);
-
-        // In a full implementation, we'd need to scatter the gradient values
-        // back to their original positions based on the mask
-        // For now, we provide a simplified gradient
-        ctx.append_input_grad(0, Some(zeros));
-        ctx.append_input_grad(1, None); // No gradient for boolean mask
+        Selection::Mask.append_grad(ctx);
     }
 }
 
@@ -100,16 +87,7 @@ impl<F: Float> Op<F> for TakeOp {
         let datashape = data.shape();
         let indicesshape = indices.shape();
 
-        // Normalize axis
-        let axis = if self.axis < 0 {
-            (datashape.len() as isize + self.axis) as usize
-        } else {
-            self.axis as usize
-        };
-
-        if axis >= datashape.len() {
-            return Err(OpError::IncompatibleShape("Axis out of bounds".into()));
-        }
+        let axis = normalize_axis(self.axis, datashape.len())?;
 
         // For simplicity, we'll handle 1D indices for now
         if indicesshape.len() != 1 {
@@ -123,21 +101,7 @@ impl<F: Float> Op<F> for TakeOp {
         let axis_size = datashape[axis];
 
         // Collect indices as integers
-        let index_values: Result<Vec<usize>, OpError> = indices_view
-            .iter()
-            .map(|&idx| {
-                let idx_int = idx
-                    .to_usize()
-                    .ok_or_else(|| OpError::Other("Index must be non-negative integer".into()))?;
-                if idx_int >= axis_size {
-                    Err(OpError::Other("Index out of bounds".into()))
-                } else {
-                    Ok(idx_int)
-                }
-            })
-            .collect();
-
-        let index_values = index_values?;
+        let index_values = integers(&indices_view, axis_size)?;
 
         // Create output shape: replace axis dimension with number of indices
         let mut outputshape = datashape.to_vec();
@@ -158,17 +122,7 @@ impl<F: Float> Op<F> for TakeOp {
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        let _gy = ctx.output_grad();
-        let _indices = ctx.input(1);
-        let g = ctx.graph();
-
-        // Create gradient with same shape as input
-        let inputshape = crate::tensor_ops::shape(ctx.input(0));
-        let zeros = crate::tensor_ops::zeros(&inputshape, g);
-
-        // In a full implementation, we'd scatter gradients back to original positions
-        ctx.append_input_grad(0, Some(zeros));
-        ctx.append_input_grad(1, None); // No gradient for indices
+        Selection::Along(self.axis).append_grad(ctx);
     }
 }
 
@@ -184,7 +138,6 @@ impl<F: Float> Op<F> for TakeOp {
 /// let result = scatter(5, indices, updates, 0); // [10.0, 20.0, 30.0, 0.0, 0.0]
 /// ```
 pub struct ScatterOp {
-    #[allow(dead_code)]
     pub axis: isize,
     pub output_size: usize,
 }
@@ -201,6 +154,7 @@ impl<F: Float> Op<F> for ScatterOp {
         let indicesshape = indices.shape();
         let updatesshape = updates.shape();
 
+        normalize_axis(self.axis, 1)?;
         // For simplicity, handle 1D case
         if indicesshape.len() != 1 || updatesshape.len() != 1 {
             return Err(OpError::IncompatibleShape(
@@ -221,15 +175,8 @@ impl<F: Float> Op<F> for ScatterOp {
         let mut output = Array::<F, Ix1>::zeros(self.output_size);
 
         // Scatter updates into output
-        for (idx_val, update_val) in indices_view.iter().zip(updates_view.iter()) {
-            let idx = idx_val
-                .to_usize()
-                .ok_or_else(|| OpError::Other("Index must be non-negative integer".into()))?;
-
-            if idx >= self.output_size {
-                return Err(OpError::Other("Index out of bounds".into()));
-            }
-
+        let indices = integers(&indices_view, self.output_size)?;
+        for (idx, update_val) in indices.into_iter().zip(updates_view.iter()) {
             output[idx] = *update_val;
         }
 
@@ -238,17 +185,15 @@ impl<F: Float> Op<F> for ScatterOp {
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        let _gy = ctx.output_grad();
-        let _indices = ctx.input(0);
-        let g = ctx.graph();
-
-        // Gradient w.r.t. updates: gather from output gradient at specified indices
-        // This is essentially a gather operation
-        let updatesshape = crate::tensor_ops::shape(ctx.input(1));
-        let zeros_updates = crate::tensor_ops::zeros(&updatesshape, g);
-
+        let gx = Tensor::builder(ctx.graph())
+            .append_input(ctx.input(0), false)
+            .append_input(ctx.output_grad(), false)
+            .build(ScatterGrad {
+                axis: self.axis,
+                output_size: self.output_size,
+            });
         ctx.append_input_grad(0, None); // No gradient for indices
-        ctx.append_input_grad(1, Some(zeros_updates)); // Simplified gradient for updates
+        ctx.append_input_grad(1, Some(gx));
     }
 }
 
@@ -304,21 +249,16 @@ impl<F: Float> Op<F> for WhereOp {
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        let _gy = ctx.output_grad();
-        let _condition = ctx.input(0);
-        let g = ctx.graph();
-
-        // Gradient flows to x where condition is true, to y where condition is false
-        // This requires evaluating the condition, which we'll simplify for now
-        let xshape = crate::tensor_ops::shape(ctx.input(1));
-        let yshape = crate::tensor_ops::shape(ctx.input(2));
-
-        let zeros_x = crate::tensor_ops::zeros(&xshape, g);
-        let zeros_y = crate::tensor_ops::zeros(&yshape, g);
-
+        let condition = ctx.input(0);
+        let gy = ctx.output_grad();
+        let zeros = crate::tensor_ops::zeros(&crate::tensor_ops::shape(gy), ctx.graph());
+        let gradients = [
+            where_op(condition, gy, &zeros),
+            where_op(condition, &zeros, gy),
+        ];
         ctx.append_input_grad(0, None); // No gradient for condition
-        ctx.append_input_grad(1, Some(zeros_x)); // Simplified gradient for x
-        ctx.append_input_grad(2, Some(zeros_y)); // Simplified gradient for y
+        ctx.append_input_grad(1, Some(gradients[0]));
+        ctx.append_input_grad(2, Some(gradients[1]));
     }
 }
 
@@ -356,49 +296,179 @@ impl<F: Float> Op<F> for AdvancedGatherOp {
             ));
         }
 
-        let indices0_view = indices0.view();
-        let indices1_view = indices1.view();
-        let data_view = data.view();
-
-        // Create output array with same shape as index arrays
-        let outputshape = indices0.shape();
-        let mut output = Array::<F, IxDyn>::zeros(outputshape);
-
-        // Gather elements using paired indices
-        for ((out_elem, &idx0), &idx1) in output
-            .iter_mut()
-            .zip(indices0_view.iter())
-            .zip(indices1_view.iter())
-        {
-            let i0 = idx0
-                .to_usize()
-                .ok_or_else(|| OpError::Other("Index must be non-negative integer".into()))?;
-            let i1 = idx1
-                .to_usize()
-                .ok_or_else(|| OpError::Other("Index must be non-negative integer".into()))?;
-
-            if i0 >= datashape[0] || i1 >= datashape[1] {
-                return Err(OpError::Other("Index out of bounds".into()));
-            }
-
-            *out_elem = data_view[[i0, i1]];
-        }
+        let positions = pairs(datashape, &self.axes, &indices0, &indices1)?;
+        let output = positions.into_iter().map(|at| data[at]).collect();
+        let output = Array::from_shape_vec(indices0.raw_dim(), output)
+            .map_err(|e| OpError::IncompatibleShape(e.to_string()))?;
 
         ctx.append_output(output);
         Ok(())
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        let _gy = ctx.output_grad();
-        let g = ctx.graph();
+        Selection::Pairs(self.axes.clone()).append_grad(ctx);
+    }
+}
 
-        // Create gradient with same shape as input
-        let inputshape = crate::tensor_ops::shape(ctx.input(0));
-        let zeros = crate::tensor_ops::zeros(&inputshape, g);
+/// The integers in a tensor of indices, all below `size`
+fn integers<F: Float>(indices: &NdArrayView<F>, size: usize) -> Result<Vec<usize>, OpError> {
+    let convert = |index: &F| match index.to_usize() {
+        None => Err(OpError::Other("Index must be non-negative integer".into())),
+        Some(i) if i >= size => Err(OpError::Other("Index out of bounds".into())),
+        Some(i) => Ok(i),
+    };
+    indices.iter().map(convert).collect()
+}
 
-        ctx.append_input_grad(0, Some(zeros));
-        ctx.append_input_grad(1, None); // No gradient for indices
-        ctx.append_input_grad(2, None); // No gradient for indices
+fn normalize_axis(axis: isize, ndim: usize) -> Result<usize, OpError> {
+    let axis = if axis < 0 { axis + ndim as isize } else { axis };
+    usize::try_from(axis)
+        .ok()
+        .filter(|a| *a < ndim)
+        .ok_or_else(|| OpError::IncompatibleShape("Axis out of bounds".into()))
+}
+
+/// Positions in a matrix of the shape `shape` of the elements whose index on the axis `axes[0]` is in
+/// `first` and that on the axis `axes[1]` in `second`
+fn pairs<F: Float>(
+    shape: &[usize],
+    axes: &[isize],
+    first: &NdArrayView<F>,
+    second: &NdArrayView<F>,
+) -> Result<Vec<[usize; 2]>, OpError> {
+    if shape.len() != 2 || axes.len() != 2 {
+        return Err(OpError::IncompatibleShape(
+            "Advanced gather currently supports 2D indexing only".into(),
+        ));
+    }
+    let axes = [normalize_axis(axes[0], 2)?, normalize_axis(axes[1], 2)?];
+    if axes[0] == axes[1] {
+        return Err(OpError::IncompatibleShape(
+            "Advanced gather needs two different axes".into(),
+        ));
+    }
+    let first = integers(first, shape[axes[0]])?;
+    let second = integers(second, shape[axes[1]])?;
+    let place = |(i, j)| if axes[0] == 0 { [i, j] } else { [j, i] };
+    Ok(first.into_iter().zip(second).map(place).collect())
+}
+
+/// How an operation selects elements of its first input; the other inputs are masks or indices.
+#[derive(Clone)]
+enum Selection {
+    Mask,
+    Along(isize),
+    Pairs(Vec<isize>),
+}
+
+impl Selection {
+    /// Gradient of the operation: that of the selected elements at their places, sums where an
+    /// element is selected more than once, and zero elsewhere
+    fn append_grad<F: Float>(self, ctx: &mut GradientContext<F>) {
+        let count = ctx.inputs().len();
+        let mut builder = Tensor::builder(ctx.graph())
+            .append_input(ctx.output_grad(), false)
+            .append_input(crate::tensor_ops::shape(ctx.input(0)), false);
+        for i in 1..count {
+            builder = builder.append_input(ctx.input(i), false);
+        }
+        let gx = builder.build(SelectionGrad(self));
+        ctx.append_input_grad(0, Some(gx));
+        for i in 1..count {
+            ctx.append_input_grad(i, None); // No gradient for masks and indices
+        }
+    }
+}
+
+/// Inputs: the gradient of the selected elements, the shape of the tensor that they are from, and the
+/// masks or indices
+struct SelectionGrad(Selection);
+
+impl<F: Float> Op<F> for SelectionGrad {
+    fn name(&self) -> &'static str {
+        "SelectionGrad"
+    }
+
+    fn compute(&self, ctx: &mut ComputeContext<F>) -> Result<(), OpError> {
+        let gy = ctx.input(0);
+        let shape = crate::ndarray_ext::asshape(&ctx.input(1));
+        let selector = ctx.input(2);
+        let mut gx = Array::<F, IxDyn>::zeros(IxDyn(&shape));
+        match &self.0 {
+            Selection::Mask => {
+                let chosen = gx.iter_mut().zip(selector.iter());
+                let chosen = chosen.filter(|(_, m)| **m != F::zero());
+                chosen.zip(gy.iter()).for_each(|((x, _), g)| *x = *g);
+            }
+            Selection::Along(axis) => {
+                let axis = Axis(normalize_axis(*axis, shape.len())?);
+                let indices = integers(&selector, shape[axis.index()])?;
+                for (part, i) in gy.axis_iter(axis).zip(indices) {
+                    let mut target = gx.index_axis_mut(axis, i);
+                    target += &part;
+                }
+            }
+            Selection::Pairs(axes) => {
+                let positions = pairs(&shape, axes, &selector, &ctx.input(3))?;
+                for (at, g) in positions.into_iter().zip(gy.iter()) {
+                    gx[at] += *g;
+                }
+            }
+        }
+        ctx.append_output(gx);
+        Ok(())
+    }
+
+    fn grad(&self, ctx: &mut GradientContext<F>) {
+        // The operation is linear, and the selection is its transpose.
+        let count = ctx.inputs().len();
+        let mut builder = Tensor::builder(ctx.graph()).append_input(ctx.output_grad(), false);
+        for i in 2..count {
+            builder = builder.append_input(ctx.input(i), false);
+        }
+        let ggy = match &self.0 {
+            Selection::Mask => builder.build(BooleanMaskOp),
+            Selection::Along(axis) => builder.build(TakeOp { axis: *axis }),
+            Selection::Pairs(axes) => builder.build(AdvancedGatherOp { axes: axes.clone() }),
+        };
+        ctx.append_input_grad(0, Some(ggy));
+        for i in 1..count {
+            ctx.append_input_grad(i, None);
+        }
+    }
+}
+
+/// Gradient of the updates of [`ScatterOp`]: an update that a later one replaces has none.
+///
+/// Inputs: the indices and the gradient of the output
+struct ScatterGrad {
+    axis: isize,
+    output_size: usize,
+}
+
+impl<F: Float> Op<F> for ScatterGrad {
+    fn name(&self) -> &'static str {
+        "ScatterGrad"
+    }
+
+    fn compute(&self, ctx: &mut ComputeContext<F>) -> Result<(), OpError> {
+        let indices = integers(&ctx.input(0), self.output_size)?;
+        let gy = ctx.input(1);
+        let mut gx = Array::<F, Ix1>::zeros(indices.len());
+        let mut replaced = vec![false; self.output_size];
+        for (i, &index) in indices.iter().enumerate().rev() {
+            if !std::mem::replace(&mut replaced[index], true) {
+                gx[i] = gy[index];
+            }
+        }
+        ctx.append_output(gx.into_dyn());
+        Ok(())
+    }
+
+    fn grad(&self, ctx: &mut GradientContext<F>) {
+        let ggy = scatter(ctx.input(0), ctx.output_grad(), self.output_size, self.axis);
+        ctx.append_input_grad(0, None);
+        ctx.append_input_grad(1, Some(ggy));
     }
 }
 

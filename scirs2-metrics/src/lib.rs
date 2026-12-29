@@ -39,7 +39,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! scirs2-metrics = "0.6.7"
+//! scirs2-metrics = "0.6.8"
 //! ```
 //!
 //! ```rust,no_run
@@ -58,7 +58,7 @@
 //! let mse = mean_squared_error(&y_true_reg, &y_pred_reg).expect("should succeed");
 //! ```
 //!
-//! ## 🔒 Version: 0.6.7
+//! ## 🔒 Version: 0.6.8
 //!
 //! # Classification Metrics
 //!
@@ -688,6 +688,7 @@ pub mod benchmark_harness;
 pub mod calibration;
 pub mod classification;
 pub mod clustering;
+mod covariance_overlap;
 pub mod custom;
 pub mod dashboard;
 pub mod distance;
@@ -696,6 +697,7 @@ pub mod error;
 pub mod evaluation;
 pub mod explainability;
 pub mod fairness;
+pub mod generative;
 pub mod information_retrieval;
 pub mod information_theory;
 

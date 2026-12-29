@@ -22,6 +22,10 @@ fn run_gpu_example() -> Result<(), Box<dyn std::error::Error>> {
     let ctx = match GpuContext::new(GpuBackend::default()) {
         Ok(ctx) => {
             println!("Created GPU context with {} backend", ctx.backend());
+            if ctx.backend() == GpuBackend::Cpu {
+                println!("There is no GPU, and the CPU backend compiles no kernels");
+                return Ok(());
+            }
             ctx
         }
         Err(e) => {

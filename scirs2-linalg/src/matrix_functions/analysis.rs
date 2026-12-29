@@ -4,6 +4,7 @@ use scirs2_core::ndarray::{Array2, ArrayView2};
 use scirs2_core::numeric::{Float, NumAssign, One};
 use std::iter::Sum;
 
+use super::kernel::symmetric_eigen;
 use crate::eigen::eig;
 use crate::error::{LinalgError, LinalgResult};
 use crate::solve::solve_multiple;
@@ -62,7 +63,7 @@ where
 /// Compute the spectral condition number of a matrix.
 ///
 /// The spectral condition number is the ratio of the largest to smallest
-/// singular values (or eigenvalues for symmetric matrices).
+/// singular values, infinity for a singular matrix: [`cond`](crate::cond) for the 2-norm.
 ///
 /// # Arguments
 ///
@@ -88,36 +89,8 @@ pub fn spectral_condition_number<F>(a: &ArrayView2<F>, workers: Option<usize>) -
 where
     F: Float + NumAssign + Sum + One + Send + Sync + scirs2_core::ndarray::ScalarOperand + 'static,
 {
-    use crate::parallel;
-
-    // Configure workers for parallel operations
-    parallel::configure_workers(workers);
-
     validate_decomposition(a, "Spectral condition number computation", true)?;
-
-    // Compute eigenvalues
-    let (eigenvals, _) = eig(a, None)?;
-
-    // Find the maximum and minimum absolute values
-    let mut max_abs = F::zero();
-    let mut min_abs = F::infinity();
-
-    for &val in eigenvals.iter() {
-        let abs_val = (val.re * val.re + val.im * val.im).sqrt();
-        if abs_val > max_abs {
-            max_abs = abs_val;
-        }
-        if abs_val < min_abs && abs_val > F::epsilon() {
-            min_abs = abs_val;
-        }
-    }
-
-    // Check for singular matrix
-    if min_abs < F::epsilon() {
-        return Ok(F::infinity());
-    }
-
-    Ok(max_abs / min_abs)
+    crate::norm::condition_number(a, crate::norm::ConditionNorm::Two, workers)
 }
 
 /// Compute the polar decomposition of a matrix.
@@ -270,21 +243,7 @@ where
 
     let n = a.nrows();
 
-    // Check if matrices are symmetric
-    for i in 0..n {
-        for j in 0..n {
-            if (a[[i, j]] - a[[j, i]]).abs() > F::epsilon() {
-                return Err(LinalgError::InvalidInputError(
-                    "Matrix A must be symmetric".to_string(),
-                ));
-            }
-            if (b[[i, j]] - b[[j, i]]).abs() > F::epsilon() {
-                return Err(LinalgError::InvalidInputError(
-                    "Matrix B must be symmetric".to_string(),
-                ));
-            }
-        }
-    }
+    symmetric_eigen(b)?; // refuses a matrix B that is not symmetric; A is checked below
 
     // Compute A^{1/2}
     let a_half = spdmatrix_function(a, |x| x.sqrt(), true)?;
@@ -310,6 +269,9 @@ where
             }
         }
     }
+
+    // The product is symmetric but for rounding errors
+    let similarity = (&similarity + &similarity.t()) / (F::one() + F::one());
 
     // Compute (A^{-1/2} * B * A^{-1/2})^t
     let powered_similarity = spdmatrix_function(&similarity.view(), |x| x.powf(t), true)?;

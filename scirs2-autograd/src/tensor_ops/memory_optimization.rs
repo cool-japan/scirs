@@ -6,6 +6,7 @@
 
 use crate::op::{ComputeContext, GradientContext, Op, OpError};
 use crate::tensor::Tensor;
+use crate::tensor_ops::{binary_ops::maybe_reduce, shape};
 use crate::Float;
 use scirs2_core::ndarray::IxDyn;
 use std::collections::HashMap;
@@ -333,68 +334,33 @@ impl<F: Float> Op<F> for InPlaceOp<F> {
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        let gy = ctx.output_grad();
-        let _g = ctx.graph();
-
-        match self.operation {
-            InPlaceOperation::AddAssign => {
-                // Both inputs get the same gradient
-                ctx.append_input_grad(0, Some(*gy));
-                if ctx.inputs().len() > 1 {
-                    ctx.append_input_grad(1, Some(*gy));
-                }
+        use crate::tensor_ops::{neg, sign};
+        let gy = *ctx.output_grad();
+        let target = *ctx.input(0);
+        let operand = (ctx.inputs().len() > 1).then(|| *ctx.input(1));
+        let (gx, other) = match (self.operation, operand) {
+            (InPlaceOperation::AddAssign | InPlaceOperation::ScalarAddAssign, Some(_)) => {
+                (gy, Some(gy))
             }
-            InPlaceOperation::SubAssign => {
-                // Left input gets positive gradient, right gets negative
-                ctx.append_input_grad(0, Some(*gy));
-                if ctx.inputs().len() > 1 {
-                    ctx.append_input_grad(1, Some(crate::tensor_ops::neg(gy)));
-                }
+            (InPlaceOperation::SubAssign, Some(_)) => (gy, Some(neg(gy))),
+            (InPlaceOperation::MulAssign | InPlaceOperation::ScalarMulAssign, Some(factor)) => {
+                (gy * factor, Some(gy * target))
             }
-            InPlaceOperation::MulAssign => {
-                // Product rule gradients
-                if ctx.inputs().len() > 1 {
-                    let right_input = ctx.input(1);
-                    let left_input = ctx.input(0);
-                    ctx.append_input_grad(0, Some((*gy) * right_input));
-                    ctx.append_input_grad(1, Some((*gy) * left_input));
-                } else {
-                    ctx.append_input_grad(0, Some(*gy));
-                }
+            (InPlaceOperation::DivAssign, Some(divisor)) => {
+                let gx = gy / divisor;
+                (gx, Some(neg(gx * target / divisor)))
             }
-            InPlaceOperation::DivAssign => {
-                // Division rule gradients
-                if ctx.inputs().len() > 1 {
-                    let right_input = ctx.input(1);
-                    let left_input = ctx.input(0);
-                    ctx.append_input_grad(0, Some((*gy) / right_input));
-                    let neg_two = F::from(-2.0).expect("Failed to convert constant to float");
-                    let right_grad = crate::tensor_ops::neg(left_input)
-                        * crate::tensor_ops::pow(right_input, neg_two)
-                        * (*gy);
-                    ctx.append_input_grad(1, Some(right_grad));
-                } else {
-                    ctx.append_input_grad(0, Some(*gy));
-                }
-            }
-            InPlaceOperation::NegAssign => {
-                // Gradient of negation
-                ctx.append_input_grad(0, Some(crate::tensor_ops::neg(gy)));
-            }
-            InPlaceOperation::AbsAssign => {
-                // Gradient of absolute value (sign of input)
-                let input = ctx.input(0);
-                let sign = crate::tensor_ops::sign(input);
-                ctx.append_input_grad(0, Some((*gy) * sign));
-            }
-            InPlaceOperation::ScalarMulAssign | InPlaceOperation::ScalarAddAssign => {
-                // For scalar operations, gradient flows through unchanged
-                ctx.append_input_grad(0, Some(*gy));
-                if ctx.inputs().len() > 1 {
-                    // Scalar doesn't need gradient
-                    ctx.append_input_grad(1, None);
-                }
-            }
+            (InPlaceOperation::NegAssign, _) => (neg(gy), None),
+            (InPlaceOperation::AbsAssign, _) => (gy * sign(target), None),
+            // Without an operand the value is not changed
+            (_, None) => (gy, None),
+        };
+        ctx.append_input_grad(0, Some(gx));
+        if let Some(operand) = operand {
+            // The operand may have been repeated to the shape of the target.
+            let graph = ctx.graph();
+            let other = other.map(|x| maybe_reduce(&shape(operand), &x, graph));
+            ctx.append_input_grad(1, other);
         }
     }
 }

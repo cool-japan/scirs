@@ -644,76 +644,7 @@ pub fn sensitivity_functions(
 /// The polynomial is a_0 * x^n + a_1 * x^{n-1} + ... + a_n
 /// (highest power first).
 fn find_polynomial_roots(coeffs: &[f64]) -> SignalResult<Vec<Complex64>> {
-    // Remove leading zeros
-    let mut start_idx = 0;
-    while start_idx < coeffs.len() && coeffs[start_idx].abs() < 1e-15 {
-        start_idx += 1;
-    }
-    let c = &coeffs[start_idx..];
-
-    if c.is_empty() || c.len() == 1 {
-        return Ok(Vec::new());
-    }
-
-    let n = c.len() - 1; // degree
-
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-
-    // Normalize by leading coefficient
-    let lead = c[0];
-    if lead.abs() < 1e-30 {
-        return Err(SignalError::ComputationError(
-            "Leading coefficient is zero".into(),
-        ));
-    }
-
-    // Build companion matrix
-    let mut companion = scirs2_core::ndarray::Array2::<f64>::zeros((n, n));
-
-    // Sub-diagonal of 1s
-    for i in 1..n {
-        companion[[i, i - 1]] = 1.0;
-    }
-
-    // Last column = -coefficients (reversed)
-    for i in 0..n {
-        companion[[i, n - 1]] = -c[n - i] / lead;
-    }
-
-    // Compute eigenvalues of companion matrix
-    match scirs2_linalg::eig(&companion.view(), None) {
-        Ok((eigenvalues, _)) => Ok(eigenvalues.to_vec()),
-        Err(_) => {
-            // Fallback: for simple cases
-            if n == 1 {
-                Ok(vec![Complex64::new(-c[1] / c[0], 0.0)])
-            } else if n == 2 {
-                let a = c[0];
-                let b = c[1];
-                let cc = c[2];
-                let disc = b * b - 4.0 * a * cc;
-                if disc >= 0.0 {
-                    let sq = disc.sqrt();
-                    Ok(vec![
-                        Complex64::new((-b + sq) / (2.0 * a), 0.0),
-                        Complex64::new((-b - sq) / (2.0 * a), 0.0),
-                    ])
-                } else {
-                    let sq = (-disc).sqrt();
-                    Ok(vec![
-                        Complex64::new(-b / (2.0 * a), sq / (2.0 * a)),
-                        Complex64::new(-b / (2.0 * a), -sq / (2.0 * a)),
-                    ])
-                }
-            } else {
-                Err(SignalError::ComputationError(
-                    "Eigenvalue computation failed for polynomial root finding".into(),
-                ))
-            }
-        }
-    }
+    crate::poly::roots(coeffs)
 }
 
 /// Generate logarithmically spaced frequencies

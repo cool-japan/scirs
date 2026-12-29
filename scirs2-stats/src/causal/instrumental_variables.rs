@@ -17,6 +17,7 @@
 
 use crate::error::{StatsError, StatsResult};
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+use scirs2_core::numeric::matrix_functions::symmetric_definite_eigen;
 
 // ---------------------------------------------------------------------------
 // Result types
@@ -641,9 +642,10 @@ fn t_critical(alpha: f64, df: usize) -> f64 {
 
 /// Limited Information Maximum Likelihood estimator.
 ///
-/// LIML is obtained as the minimum eigenvalue solution of:
-///   W'(Y'MY - λ Y'M₀Y)W = 0
-/// where M and M₀ are annihilators of Z and X_exog respectively.
+/// With W = [y | X_endog], κ is the minimum eigenvalue of
+///   (W'M₀W) v = κ (W'MW) v
+/// where M₀ and M are the annihilators of X_exog and of all instruments, and the coefficients are
+///   β = (X'(I - κM)X)⁻¹ X'(I - κM)y.
 /// The LIML estimator is more robust to weak instruments than 2SLS.
 pub struct LIML;
 
@@ -674,15 +676,12 @@ impl LIML {
             )));
         }
 
-        // Build [y | X_endog | X_exog]
-        let mut w = Array2::<f64>::zeros((n, 1 + k_endog + k_exog));
+        // The endogenous variables [y | X_endog]
+        let mut w = Array2::<f64>::zeros((n, 1 + k_endog));
         for i in 0..n {
             w[[i, 0]] = y[i];
             for j in 0..k_endog {
                 w[[i, 1 + j]] = x_endog[[i, j]];
-            }
-            for j in 0..k_exog {
-                w[[i, 1 + k_endog + j]] = x_exog[[i, j]];
             }
         }
 
@@ -697,31 +696,18 @@ impl LIML {
             }
         }
 
-        // Projection M₀ = I - X_exog (X_exog'X_exog)^{-1} X_exog'
-        // Annihilator w.r.t. x_exog only
+        // Residuals of the endogenous variables after the regression on X_exog (M₀ W), and after
+        // the regression on all instruments (M W)
         let m0_w = annihilate(x_exog, &w.view())?;
-        // Projection M = I - Z (Z'Z)^{-1} Z'  (annihilator w.r.t. full Z)
         let m_w = annihilate(&z.view(), &w.view())?;
 
-        // Solve generalized eigenvalue problem: (W'M₀W) v = λ (W'MW) v
-        // The LIML eigenvalue is the minimum eigenvalue.
-        // W'M₀W and W'MW are (1+k_endog+k_exog) × (1+k_endog+k_exog)
-        let a = m0_w.t().dot(&m0_w); // W'M₀'M₀W = W'M₀W (M₀ idempotent)
-        let b = m_w.t().dot(&m_w); // W'M'MW = W'MW
+        // κ is the smallest eigenvalue of (W'M₀W) v = κ (W'MW) v.
+        let (a, b) = (m0_w.t().dot(&m0_w), m_w.t().dot(&m_w));
+        let (kappas, _) = symmetric_definite_eigen(&a.view(), &b.view())
+            .map_err(|e| StatsError::ComputationError(format!("LIML: {e}")))?;
+        let kappa = kappas[0];
 
-        // We want min λ s.t. A v = λ B v  => min λ s.t. (A - λB) v = 0
-        // Lambda_LIML = min eigenvalue of B^{-1} A
-        let b_inv = cholesky_invert(&b.view())?;
-        let c = b_inv.dot(&a);
-
-        // Power iteration to find minimum eigenvalue of C
-        let lambda_liml = min_eigenvalue(&c.view())?;
-
-        // LIML coefficient: solve (A - λ B) v = 0 for the first element of [y, x_endog]
-        // The structural equation selects the component for y as numeraire.
-        // beta_LIML = (X' (M₀ - λ M) X)^{-1} X' (M₀ - λ M) y
-        // where X here is x_endog | x_exog (not including y)
-        let scale = lambda_liml;
+        // The k-class estimator β = (X'(I - κ M) X)^{-1} X'(I - κ M) y
         // Build X (no y column)
         let mut x = Array2::<f64>::zeros((n, k_total));
         for i in 0..n {
@@ -732,16 +718,10 @@ impl LIML {
                 x[[i, k_endog + j]] = x_exog[[i, j]];
             }
         }
-        // M₀ X and M X and M₀ y and M y
-        let m0_x = annihilate(x_exog, &x.view())?;
         let m_x = annihilate(&z.view(), &x.view())?;
-        let m0_y = annihilate_vec(x_exog, y)?;
         let m_y = annihilate_vec(&z.view(), y)?;
-
-        // Effective moment matrix
-        // lhs = X'(M₀ - λM)X,  rhs = X'(M₀ - λM)y
-        let lhs_mat = m0_x.t().dot(&m0_x) - m_x.t().dot(&m_x) * scale;
-        let rhs_vec = m0_x.t().dot(&m0_y) - m_x.t().dot(&m_y) * scale;
+        let lhs_mat = x.t().dot(&x) - m_x.t().dot(&m_x) * kappa;
+        let rhs_vec = x.t().dot(y) - m_x.t().dot(&m_y) * kappa;
         let lhs_inv = cholesky_invert(&lhs_mat.view())?;
         let beta = lhs_inv.dot(&rhs_vec);
 
@@ -817,55 +797,6 @@ fn annihilate_vec(z: &ArrayView2<f64>, v: &ArrayView1<f64>) -> StatsResult<Array
     let coef = ztz_inv.dot(&z.t().dot(v));
     let proj = z.dot(&coef);
     Ok(v.to_owned() - proj)
-}
-
-/// Find the minimum eigenvalue of a symmetric matrix via inverse-power iteration.
-fn min_eigenvalue(a: &ArrayView2<f64>) -> StatsResult<f64> {
-    let n = a.nrows();
-    // Shift: use Gershgorin to bound the spectrum, then do inverse iteration
-    let shift: f64 = a.diag().iter().cloned().fold(f64::NEG_INFINITY, f64::max) + 1.0;
-    let mut a_shifted = a.to_owned();
-    for i in 0..n {
-        a_shifted[[i, i]] -= shift;
-    }
-    // Negate so minimum becomes maximum
-    let a_neg = a_shifted.mapv(|v| -v);
-
-    // Power iteration for dominant eigenvalue of -A_shifted
-    let mut v: Array1<f64> = Array1::ones(n);
-    let norm: f64 = v.iter().map(|&x| x * x).sum::<f64>().sqrt();
-    v.mapv_inplace(|x| x / norm);
-
-    let a_neg_inv = cholesky_invert(&a_neg.view()).unwrap_or_else(|_| Array2::eye(n));
-
-    let mut lambda = 0.0_f64;
-    for _ in 0..200 {
-        let av = a_neg_inv.dot(&v);
-        let new_lambda: f64 = v.iter().zip(av.iter()).map(|(&vi, &avi)| vi * avi).sum();
-        let norm_av: f64 = av.iter().map(|&x| x * x).sum::<f64>().sqrt();
-        if norm_av < 1e-15 {
-            break;
-        }
-        v = av.mapv(|x| x / norm_av);
-        if (new_lambda - lambda).abs() < 1e-12 {
-            lambda = new_lambda;
-            break;
-        }
-        lambda = new_lambda;
-    }
-    // lambda here is 1 / (dominant eigenvalue of -A_shifted)
-    // => dominant eigenvalue of -A_shifted = 1 / lambda_inv
-    // Min eigenvalue of A = -max(-A_shifted) + shift - shift = -1/lambda_inv - shift
-    // Actually: we compute the smallest eigenvalue directly:
-    // min eigen of A = shift - dominant(A_shifted_negated)
-    // Recompute more carefully using standard Rayleigh quotient
-    let av_direct = a.dot(&v);
-    let rayleigh: f64 = v
-        .iter()
-        .zip(av_direct.iter())
-        .map(|(&vi, &avi)| vi * avi)
-        .sum();
-    Ok(rayleigh)
 }
 
 // ---------------------------------------------------------------------------

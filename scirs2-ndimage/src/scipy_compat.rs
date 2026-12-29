@@ -12,7 +12,8 @@ use std::fmt::Debug;
 
 use crate::error::{NdimageError, NdimageResult};
 use crate::filters::{self, BorderMode as FilterBoundaryMode};
-use crate::interpolation::{self, BoundaryMode as InterpolationBoundaryMode, InterpolationOrder};
+use crate::interpolation::interpolator::{resample, Interpolator, Settings};
+use crate::interpolation::{self, BoundaryMode as InterpolationBoundaryMode};
 use crate::measurements;
 use crate::morphology;
 
@@ -63,7 +64,7 @@ impl Mode {
             "constant" => Ok(Mode::Constant),
             "nearest" | "edge" => Ok(Mode::Nearest),
             "mirror" => Ok(Mode::Mirror),
-            "wrap" => Ok(Mode::Wrap),
+            "wrap" | "grid-wrap" => Ok(Mode::Wrap),
             _ => Err(NdimageError::InvalidInput(format!("Unknown mode: {}", s))),
         }
     }
@@ -647,6 +648,10 @@ where
 }
 
 /// Affine transform with SciPy-compatible interface
+///
+/// The output has at `o` what the input has at `matrix @ o + offset`. This is the inverse of the
+/// convention of [`crate::interpolation::affine_transform`]. `order` is that of the spline, 0 to 5
+/// (default: 3).
 #[allow(dead_code)]
 pub fn affine_transform<T, D>(
     input: &ArrayBase<impl Data<Elem = T>, D>,
@@ -669,27 +674,40 @@ where
         .unwrap_or(Mode::Constant);
     let boundary_mode = mode.to_interpolation_boundary_mode();
 
-    // Convert types to match affine_transform expectations
-    let input_array = input.to_owned();
-    let matrix_t = matrix.map(|x| T::from_f64(*x).expect("Operation failed"));
-    let offset_t = {
-        let arr: Vec<T> = offset_vec
-            .iter()
-            .map(|x| T::from_f64(*x).expect("Operation failed"))
-            .collect();
-        Array1::from_vec(arr)
+    let ndim = input.ndim();
+    if matrix.dim() != (ndim, ndim) || offset_vec.len() != ndim {
+        return Err(NdimageError::DimensionError(format!(
+            "An input of dimension {ndim} needs a square matrix and an offset of this size, got \
+             {:?} and {}",
+            matrix.dim(),
+            offset_vec.len()
+        )));
+    }
+    let shape = outputshape.unwrap_or_else(|| input.shape().to_vec());
+    if shape.len() != ndim {
+        return Err(NdimageError::DimensionError(format!(
+            "Output shape length must match input dimensions (got {} expected {ndim})",
+            shape.len()
+        )));
+    }
+    let elements: Vec<T> = convert_all(matrix.iter().copied())?;
+    let offset: Vec<T> = convert_all(offset_vec.into_iter())?;
+    let settings = Settings {
+        degree: order.unwrap_or(3),
+        mode: boundary_mode,
+        cval: cval.unwrap_or(T::zero()),
+        prefilter: prefilter.unwrap_or(true),
     };
-
-    crate::interpolation::affine_transform(
-        &input_array,
-        &matrix_t,
-        Some(&offset_t),
-        outputshape.as_deref(),
-        Some(InterpolationOrder::Cubic), // order 3
-        Some(boundary_mode),
-        Some(cval.unwrap_or(T::zero())),
-        Some(prefilter.unwrap_or(true)),
-    )
+    resample(&input.to_owned(), &shape, settings, |index| {
+        let rows = elements.chunks(ndim).zip(&offset);
+        rows.map(|(row, &start)| {
+            let terms = row.iter().zip(index);
+            terms.fold(start, |sum, (&m, &i)| {
+                sum + m * T::from_usize(i).unwrap_or_else(T::nan)
+            })
+        })
+        .collect()
+    })
 }
 
 /// Distance transform with SciPy-compatible interface
@@ -916,7 +934,7 @@ where
 /// # Arguments
 /// * `input` - Input array (any dimensionality)
 /// * `coordinates` - Coordinates matrix of shape `[ndim, n_points]`
-/// * `order` - Spline interpolation order (0–3; default 3)
+/// * `order` - Spline interpolation order (0–5; default 3)
 /// * `mode` - Boundary mode string (e.g. `"constant"`, `"reflect"`, `"wrap"`)
 /// * `cval` - Fill value for constant mode (default 0)
 /// * `prefilter` - Whether to apply spline prefilter (default true)
@@ -958,182 +976,44 @@ where
         )));
     };
 
-    let shape = input.shape();
-    let cval_val = cval.unwrap_or(T::zero());
-    let do_prefilter = prefilter.unwrap_or(true);
-    let interp_order = order.unwrap_or(3).min(3);
-
-    // Convert input to owned IxDyn array
-    let input_dyn = input
+    let input = input
         .to_owned()
         .into_dimensionality::<IxDyn>()
         .map_err(|_| NdimageError::DimensionError("Failed to convert input to IxDyn".into()))?;
-
-    // Optionally apply spline prefilter (only meaningful for order >= 2).
-    // spline_filter takes an order as usize (degree of spline, e.g. 3 = cubic)
-    let filtered_input = if do_prefilter && interp_order >= 2 {
-        crate::interpolation::spline_filter(&input_dyn, Some(interp_order))
-            .unwrap_or_else(|_| input_dyn.clone())
+    let interpolator = Interpolator::new(
+        input,
+        order.unwrap_or(3),
+        boundary_mode,
+        cval.unwrap_or(T::zero()),
+        prefilter.unwrap_or(true),
+    )?;
+    let points = if coordinates.nrows() == ndim {
+        coordinates.view()
     } else {
-        input_dyn.clone()
+        coordinates.t()
     };
-
-    // Sample each output point
     let mut output = Array1::zeros(n_points);
-    let coords_rows_are_axes = coordinates.nrows() == ndim;
-
-    for p in 0..n_points {
-        // Gather coordinates for this point
-        let point_coords: Vec<f64> = (0..ndim)
-            .map(|ax| {
-                if coords_rows_are_axes {
-                    coordinates[[ax, p]]
-                } else {
-                    coordinates[[p, ax]]
-                }
-            })
-            .collect();
-
-        // Apply boundary mode to each coordinate
-        let clamped: Vec<f64> = point_coords
-            .iter()
-            .enumerate()
-            .map(|(ax, &c)| {
-                let max_idx = shape[ax] as f64 - 1.0;
-                match boundary_mode {
-                    InterpolationBoundaryMode::Constant => c, // OOB handled at sampling
-                    InterpolationBoundaryMode::Nearest => c.clamp(0.0, max_idx),
-                    InterpolationBoundaryMode::Reflect => {
-                        // Periodic reflection
-                        if max_idx <= 0.0 {
-                            return 0.0;
-                        }
-                        let period = 2.0 * max_idx;
-                        let c = c % period;
-                        let c = if c < 0.0 { c + period } else { c };
-                        if c <= max_idx {
-                            c
-                        } else {
-                            period - c
-                        }
-                    }
-                    InterpolationBoundaryMode::Wrap => {
-                        if shape[ax] == 0 {
-                            return 0.0;
-                        }
-                        let n = shape[ax] as f64;
-                        let c = c % n;
-                        if c < 0.0 {
-                            c + n
-                        } else {
-                            c
-                        }
-                    }
-                    _ => c.clamp(0.0, max_idx),
-                }
-            })
-            .collect();
-
-        // Check OOB for constant mode
-        let oob = if matches!(boundary_mode, InterpolationBoundaryMode::Constant) {
-            clamped
-                .iter()
-                .enumerate()
-                .any(|(ax, &c)| c < 0.0 || c > shape[ax] as f64 - 1.0)
-        } else {
-            false
-        };
-
-        if oob {
-            output[p] = cval_val;
-            continue;
-        }
-
-        // Linear (order ≤ 1) or trilinear/n-linear interpolation
-        // We implement multilinear (order 1) as it generalises cleanly; for order 0
-        // we round to nearest.
-        let value = if interp_order == 0 {
-            // Nearest neighbour
-            let idx: Vec<usize> = clamped
-                .iter()
-                .enumerate()
-                .map(|(ax, &c)| c.round() as usize % shape[ax].max(1))
-                .collect();
-            let dyn_idx = scirs2_core::ndarray::IxDyn(&idx);
-            filtered_input[dyn_idx]
-        } else {
-            // N-linear interpolation via recursive n-d linear interp
-            multilinear_nd_sample(&filtered_input, &clamped, shape)?
-        };
-
-        output[p] = value;
+    for (value, point) in output.iter_mut().zip(points.columns()) {
+        *value = interpolator.at(&convert_all(point.iter().copied())?);
     }
-
     Ok(output)
 }
 
-/// Multilinear interpolation at a fractional coordinate in an N-D array.
-fn multilinear_nd_sample<T>(
-    arr: &Array<T, IxDyn>,
-    coords: &[f64],
-    shape: &[usize],
-) -> NdimageResult<T>
-where
-    T: Float + FromPrimitive + Debug + Clone + 'static,
-{
-    // Recursive 2^ndim corner evaluation
-    let ndim = coords.len();
-    let mut result = T::zero();
-
-    // Enumerate all 2^ndim corners
-    let n_corners = 1usize << ndim;
-    for corner in 0..n_corners {
-        let mut weight = T::one();
-        let mut idx = vec![0usize; ndim];
-        let mut valid = true;
-
-        for ax in 0..ndim {
-            let c = coords[ax];
-            let lo = c.floor() as isize;
-            let hi = lo + 1;
-            let frac = c - lo as f64;
-
-            let use_hi = (corner >> ax) & 1 == 1;
-            let raw_idx = if use_hi { hi } else { lo };
-
-            if raw_idx < 0 || raw_idx >= shape[ax] as isize {
-                valid = false;
-                break;
-            }
-
-            idx[ax] = raw_idx as usize;
-
-            let w = if use_hi {
-                T::from_f64(frac).ok_or_else(|| {
-                    NdimageError::ComputationError("Float conversion failed".into())
-                })?
-            } else {
-                T::from_f64(1.0 - frac).ok_or_else(|| {
-                    NdimageError::ComputationError("Float conversion failed".into())
-                })?
-            };
-            weight = weight * w;
-        }
-
-        if valid {
-            let dyn_idx = scirs2_core::ndarray::IxDyn(&idx);
-            result = result + arr[dyn_idx] * weight;
-        }
-    }
-
-    Ok(result)
+/// The numbers in the type of the elements
+fn convert_all<T: FromPrimitive>(numbers: impl Iterator<Item = f64>) -> NdimageResult<Vec<T>> {
+    numbers
+        .map(|x| {
+            T::from_f64(x)
+                .ok_or_else(|| NdimageError::ComputationError("Float conversion failed".into()))
+        })
+        .collect()
 }
 
 /// Zoom array with SciPy-compatible interface
 ///
 /// # Arguments
 /// * `input` - Input array
-/// * `zoom` - The zoom factor along each axis
+/// * `zoom_factors` - The zoom factor along each axis, or a single one for all axes
 /// * `order` - The order of the spline interpolation
 /// * `mode` - How to handle boundaries
 /// * `cval` - Value to use for constant mode
@@ -1148,7 +1028,15 @@ pub fn zoom<T, D>(
     prefilter: Option<bool>,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + Clone + NumAssign + Send + Sync + 'static,
+    T: Float
+        + FromPrimitive
+        + Debug
+        + Clone
+        + std::ops::AddAssign
+        + std::ops::DivAssign
+        + Send
+        + Sync
+        + 'static,
     D: Dimension + 'static,
 {
     let zoom_factors = zoom_factors.into();
@@ -1158,23 +1046,47 @@ where
         .unwrap_or(Mode::Constant);
     let boundary_mode = mode.to_interpolation_boundary_mode();
 
-    // The zoom function only supports a single zoom factor, not per-dimension factors
-    // Use the first factor or average for now
-    let zoom_factor = if zoom_factors.is_empty() {
-        T::one()
-    } else {
-        T::from_f64(zoom_factors[0]).expect("Operation failed")
+    let zoom_factors = match zoom_factors.as_slice() {
+        [] => vec![1.0; input.ndim()],
+        [factor] => vec![*factor; input.ndim()],
+        factors if factors.len() == input.ndim() => factors.to_vec(),
+        factors => {
+            return Err(NdimageError::DimensionError(format!(
+                "{} zoom factors for an array with {} axes",
+                factors.len(),
+                input.ndim()
+            )))
+        }
     };
+    if zoom_factors.iter().any(|z| !z.is_finite() || *z <= 0.0) {
+        return Err(NdimageError::InvalidInput(
+            "Zoom factors must be positive".into(),
+        ));
+    }
 
-    let input_array = input.to_owned();
-    crate::interpolation::zoom(
-        &input_array,
-        zoom_factor,
-        Some(InterpolationOrder::Cubic), // order 3
-        Some(boundary_mode),
-        Some(cval.unwrap_or(T::zero())),
-        Some(prefilter.unwrap_or(true)),
-    )
+    // The first and last elements stay the first and last elements, as in SciPy
+    let shape: Vec<usize> = (input.shape().iter().zip(&zoom_factors))
+        .map(|(&n, z)| (n as f64 * z).round_ties_even() as usize)
+        .collect();
+    let steps = (input.shape().iter().zip(&shape)).map(|(&n, &m)| {
+        if m > 1 {
+            n.saturating_sub(1) as f64 / (m - 1) as f64
+        } else {
+            1.0
+        }
+    });
+    let steps: Vec<T> = convert_all(steps)?;
+    let settings = Settings {
+        degree: order.unwrap_or(3),
+        mode: boundary_mode,
+        cval: cval.unwrap_or(T::zero()),
+        prefilter: prefilter.unwrap_or(true),
+    };
+    resample(&input.to_owned(), &shape, settings, |index| {
+        (index.iter().zip(&steps))
+            .map(|(&i, &step)| T::from_usize(i).unwrap_or_else(T::zero) * step)
+            .collect()
+    })
 }
 
 /// Rotate array with SciPy-compatible interface
@@ -1183,7 +1095,7 @@ where
 /// * `input` - Input array
 /// * `angle` - The rotation angle in degrees
 /// * `axes` - The two axes that define the plane of rotation
-/// * `reshape` - Whether to reshape the output array
+/// * `reshape` - Whether to reshape the output array to contain the whole input (default true)
 /// * `order` - The order of the spline interpolation
 /// * `mode` - How to handle boundaries
 /// * `cval` - Value to use for constant mode
@@ -1198,7 +1110,15 @@ pub fn rotate<T>(
     cval: Option<T>,
 ) -> NdimageResult<Array<T, scirs2_core::ndarray::Ix2>>
 where
-    T: Float + FromPrimitive + Debug + Clone + NumAssign + Send + Sync + 'static,
+    T: Float
+        + FromPrimitive
+        + Debug
+        + Clone
+        + std::ops::AddAssign
+        + std::ops::DivAssign
+        + Send
+        + Sync
+        + 'static,
 {
     let mode = mode
         .map(Mode::from_str)
@@ -1209,16 +1129,14 @@ where
     let input_array = input.to_owned();
     let angle_t = T::from_f64(angle).expect("Operation failed");
 
-    crate::interpolation::rotate(
-        &input_array,
-        angle_t,
-        axes, // axes parameter
-        Some(reshape.unwrap_or(false)),
-        Some(InterpolationOrder::Cubic), // order 3
-        Some(boundary_mode),
-        Some(cval.unwrap_or(T::zero())),
-        None, // prefilter
-    )
+    let settings = Settings {
+        degree: order.unwrap_or(3),
+        mode: boundary_mode,
+        cval: cval.unwrap_or(T::zero()),
+        prefilter: true,
+    };
+    let reshape = reshape.unwrap_or(true);
+    crate::interpolation::rotate_with(&input_array, angle_t, axes, reshape, settings)
 }
 
 /// Shift array with SciPy-compatible interface
@@ -1242,26 +1160,25 @@ where
         .unwrap_or(Mode::Constant);
     let boundary_mode = mode.to_interpolation_boundary_mode();
 
-    let input_array = input.to_owned();
-    let shift_t: Vec<T> = shift
-        .iter()
-        .map(|&x| T::from_f64(x).expect("Operation failed"))
-        .collect();
-
-    crate::interpolation::shift(
-        &input_array,
-        &shift_t,
-        Some(match order.unwrap_or(3) {
-            0 => InterpolationOrder::Nearest,
-            1 => InterpolationOrder::Linear,
-            3 => InterpolationOrder::Cubic,
-            5 => InterpolationOrder::Spline,
-            _ => InterpolationOrder::Cubic, // default to cubic for other values
-        }),
-        Some(boundary_mode),
-        Some(cval.unwrap_or(T::zero())),
-        Some(prefilter.unwrap_or(true)),
-    )
+    if shift.len() != input.ndim() {
+        return Err(NdimageError::DimensionError(format!(
+            "Shift length must match input dimensions (got {} expected {})",
+            shift.len(),
+            input.ndim()
+        )));
+    }
+    let shift: Vec<T> = convert_all(shift.into_iter())?;
+    let settings = Settings {
+        degree: order.unwrap_or(3),
+        mode: boundary_mode,
+        cval: cval.unwrap_or(T::zero()),
+        prefilter: prefilter.unwrap_or(true),
+    };
+    resample(&input.to_owned(), input.shape(), settings, |index| {
+        (index.iter().zip(&shift))
+            .map(|(&i, &s)| T::from_usize(i).unwrap_or_else(T::zero) - s)
+            .collect()
+    })
 }
 
 /// Laplace filter with SciPy-compatible interface

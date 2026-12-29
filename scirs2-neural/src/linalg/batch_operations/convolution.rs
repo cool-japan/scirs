@@ -788,7 +788,7 @@ where
                                 if w_in < kw {
                                     continue;
                                 }
-                                let ow = (w_in - kw) % stride;
+                                let ow = (w_in - kw) / stride;
                                 if ow >= out_width || (w_in - kw) % stride != 0 {
                                     continue;
                                 }

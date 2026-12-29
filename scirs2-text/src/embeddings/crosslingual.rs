@@ -29,6 +29,7 @@
 //! ```
 
 use crate::error::{Result, TextError};
+use scirs2_core::ndarray::Array2;
 
 /// SVD decomposition result: (U, S, Vt).
 type SvdResult = (Vec<Vec<f64>>, Vec<f64>, Vec<Vec<f64>>);
@@ -134,120 +135,19 @@ fn matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
     c
 }
 
-/// Compute SVD of an m×n matrix using one-sided Jacobi rotations.
+/// Singular value decomposition of an m×n matrix
 /// Returns (U, S, Vt) where U is m×min(m,n), S is min(m,n), Vt is min(m,n)×n.
-fn svd_jacobi(matrix: &[Vec<f64>]) -> Result<SvdResult> {
-    let m = matrix.len();
-    if m == 0 {
+fn thin_svd(matrix: &[Vec<f64>]) -> Result<SvdResult> {
+    let (m, n) = (matrix.len(), matrix.first().map_or(0, Vec::len));
+    if m == 0 || n == 0 {
         return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
-    let n = matrix[0].len();
-    if n == 0 {
-        return Ok((vec![vec![]; m], Vec::new(), Vec::new()));
-    }
-
-    let k = m.min(n);
-    let max_iter = 100;
-    let tol = 1e-12;
-
-    // Work on A^T A for small cases, use a simpler power-iteration-based approach
-    // For the Procrustes problem we only need the thin SVD of X^T Y which is at most dim×dim.
-
-    // Compute A^T A (n×n)
-    let at = transpose(matrix);
-    let ata = matmul(&at, matrix);
-
-    // Eigen-decompose A^T A via Jacobi
-    let nn = ata.len();
-    let mut d = ata.clone(); // will be diagonalised
-    let mut v = vec![vec![0.0; nn]; nn]; // eigenvectors
-    for i in 0..nn {
-        v[i][i] = 1.0;
-    }
-
-    for _iter in 0..max_iter {
-        // Find max off-diagonal
-        let mut max_off = 0.0;
-        let mut p = 0;
-        let mut q = 1;
-        for i in 0..nn {
-            for j in (i + 1)..nn {
-                let val = d[i][j].abs();
-                if val > max_off {
-                    max_off = val;
-                    p = i;
-                    q = j;
-                }
-            }
-        }
-        if max_off < tol {
-            break;
-        }
-
-        // Compute Jacobi rotation
-        let theta = if (d[p][p] - d[q][q]).abs() < 1e-15 {
-            std::f64::consts::FRAC_PI_4
-        } else {
-            0.5 * (2.0 * d[p][q] / (d[p][p] - d[q][q])).atan()
-        };
-        let c = theta.cos();
-        let s = theta.sin();
-
-        // Apply rotation to d
-        let mut new_d = d.clone();
-        for i in 0..nn {
-            if i != p && i != q {
-                new_d[i][p] = c * d[i][p] + s * d[i][q];
-                new_d[p][i] = new_d[i][p];
-                new_d[i][q] = -s * d[i][p] + c * d[i][q];
-                new_d[q][i] = new_d[i][q];
-            }
-        }
-        new_d[p][p] = c * c * d[p][p] + 2.0 * s * c * d[p][q] + s * s * d[q][q];
-        new_d[q][q] = s * s * d[p][p] - 2.0 * s * c * d[p][q] + c * c * d[q][q];
-        new_d[p][q] = 0.0;
-        new_d[q][p] = 0.0;
-        d = new_d;
-
-        // Update eigenvectors
-        for i in 0..nn {
-            let vip = v[i][p];
-            let viq = v[i][q];
-            v[i][p] = c * vip + s * viq;
-            v[i][q] = -s * vip + c * viq;
-        }
-    }
-
-    // Extract eigenvalues and sort descending
-    let mut eig_pairs: Vec<(f64, usize)> = (0..nn).map(|i| (d[i][i].max(0.0), i)).collect();
-    eig_pairs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-
-    let mut sigma = vec![0.0; k];
-    let mut vt = vec![vec![0.0; n]; k];
-    for i in 0..k {
-        let (eigval, idx) = eig_pairs[i];
-        sigma[i] = eigval.sqrt();
-        for j in 0..nn {
-            vt[i][j] = v[j][idx];
-        }
-    }
-
-    // U = A V Σ^{-1}
-    // V columns (transposed from vt rows)
-    let mut u = vec![vec![0.0; k]; m];
-    for i in 0..m {
-        for j in 0..k {
-            if sigma[j] > 1e-15 {
-                let mut s = 0.0;
-                for p in 0..n {
-                    s += matrix[i][p] * vt[j][p];
-                }
-                u[i][j] = s / sigma[j];
-            }
-        }
-    }
-
-    Ok((u, sigma, vt))
+    let a = Array2::from_shape_vec((m, n), matrix.concat())
+        .map_err(|e| TextError::InvalidInput(format!("Rows of different lengths: {e}")))?;
+    let (u, s, vt) = scirs2_linalg::svd(&a.view(), false, None)
+        .map_err(|e| TextError::ProcessingError(format!("SVD: {e}")))?;
+    let rows = |x: Array2<f64>| x.rows().into_iter().map(|row| row.to_vec()).collect();
+    Ok((rows(u), s.to_vec(), rows(vt)))
 }
 
 // ─── Alignment functions ────────────────────────────────────────────────────
@@ -276,7 +176,7 @@ fn procrustes_align(
     let m = matmul(&xt, target_anchors);
 
     // SVD of M = X^T Y
-    let (u, _sigma, vt) = svd_jacobi(&m)?;
+    let (u, _sigma, vt) = thin_svd(&m)?;
 
     // Procrustes solution: W = U V^T
     // SVD(M) = U Σ V^T → W = U V^T

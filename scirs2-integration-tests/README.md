@@ -1,10 +1,10 @@
 # SciRS2 Integration Tests
 
 [![Stable](https://img.shields.io/badge/status-stable-brightgreen)]()
-[![Version](https://img.shields.io/badge/version-0.6.6-green)]()
+[![Version](https://img.shields.io/badge/version-0.6.8-green)]()
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)]()
 
-Cross-crate integration test suite for the SciRS2 ecosystem, v0.6.6.
+Cross-crate integration test suite for the SciRS2 ecosystem, v0.6.8.
 
 ## Purpose
 
@@ -14,7 +14,7 @@ All tests run with `--all-features` so that every optional sub-crate is exercise
 
 ---
 
-## Integration Scenarios Tested (v0.6.6)
+## Integration Scenarios Tested (v0.6.8)
 
 ### autograd + neural
 
@@ -92,10 +92,10 @@ cargo nextest run --all-features -p scirs2-integration-tests fft_signal
 cargo nextest run --all-features -p scirs2-integration-tests --no-capture
 ```
 
-### Performance / ignored tests
+### Performance tests
 
 ```bash
-cargo test --all-features --package scirs2-integration-tests -- --ignored
+cargo test --all-features --package scirs2-integration-tests performance
 ```
 
 ---
@@ -121,7 +121,7 @@ scirs2-integration-tests/
         ├── nlp_pipeline.rs           # text → neural → metrics
         ├── numerical_crosscrate.rs   # cross-crate numerical consistency (16 tests)
         ├── numerical_validation.rs   # numerical accuracy vs. known reference values (40 tests)
-        ├── performance.rs            # Cross-crate perf benchmarks (ignored by default)
+        ├── performance.rs            # Cross-crate perf benchmarks
         ├── common/                   # Shared helpers (array builders, timing)
         └── fixtures/                 # Test data generators
 ```
@@ -138,15 +138,14 @@ scirs2-integration-tests/
 
 ---
 
-## Current Status (v0.6.6, verified 2026-12-08)
+## Current Status (v0.6.8, verified 2026-12-28)
 
-- No integration-tests-specific changes shipped in 0.6.6; the suite was re-run as part of the workspace-wide validation (below).
+- No change of this crate in 0.6.8; the suite was run again (below).
 - All five baseline integration scenarios above are implemented and passing
 - v0.4.2 Wave 42/44 added 6 additional pipeline tests: ML pipeline, signal analysis, computer vision, graph ML, scientific computing, NLP — all green
 - v0.4.2 Wave 44 added 16 numerical cross-crate consistency tests and 40 numerical validation tests
-- 251 `#[test]` functions across the suite (246 run + 5 intentionally `#[ignore]`d performance/opt-in benchmarks); 0 doctests; 0 `todo!()`/`unimplemented!()`
-- 251/251 pass via `cargo nextest run --all-features -p scirs2-integration-tests` (2026-12-08, workspace-wide all-features run; 249 with default features)
-- Performance tests in `performance.rs` (plus a few long-running perf checks in other pipeline files) remain `#[ignore]`d by default and require explicit `--ignored` opt-in
+- 252 `#[test]` functions across the suite, none of them `#[ignore]`d; 0 doctests; 0 `todo!()`/`unimplemented!()`
+- 250 pass via `cargo test -p scirs2-integration-tests` (2026-12-28, default features); `--all-features` was not run for 0.6.8 (252 passed with 0.6.7)
 
 ---
 

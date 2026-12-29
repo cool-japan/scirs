@@ -10,8 +10,9 @@
 //! - **Condition number** for matrix functions
 
 use crate::error::{LinalgError, LinalgResult};
+use crate::matrix_functions::kernel::{common_exponent, evaluate, times_power_of_two};
 use scirs2_core::ndarray::{Array2, ArrayView2, ScalarOperand};
-use scirs2_core::numeric::{Float, NumAssign};
+use scirs2_core::numeric::{matrix_functions as kernel, Float, NumAssign};
 use std::iter::Sum;
 
 // ---------------------------------------------------------------------------
@@ -88,7 +89,9 @@ pub fn sqrt_denman_beavers<F: MFFloat>(
     let half =
         F::from(0.5).ok_or_else(|| LinalgError::ComputationError("Cannot convert 0.5".into()))?;
 
-    let mut y = a.to_owned();
+    // The tolerance and the test for singular matrices are absolute: a matrix near 1 fits them.
+    let e = common_exponent(a);
+    let mut y = times_power_of_two(a, -e);
     let mut z = Array2::<F>::eye(n);
 
     for iter in 0..max_it {
@@ -103,6 +106,7 @@ pub fn sqrt_denman_beavers<F: MFFloat>(
         z = z_new;
 
         if diff < eps {
+            let y = times_power_of_two(&y.view(), e / 2);
             let residual = frobenius_norm(&(y.dot(&y) - a));
             return Ok(MatrixSqrtResult {
                 sqrt: y,
@@ -112,6 +116,7 @@ pub fn sqrt_denman_beavers<F: MFFloat>(
         }
     }
 
+    let y = times_power_of_two(&y.view(), e / 2);
     let residual = frobenius_norm(&(y.dot(&y) - a));
     Ok(MatrixSqrtResult {
         sqrt: y,
@@ -139,49 +144,7 @@ pub fn sqrt_denman_beavers<F: MFFloat>(
 /// assert!((s[[1, 1]] - 3.0_f64).abs() < 1e-6);
 /// ```
 pub fn sqrt_schur<F: MFFloat>(a: &ArrayView2<F>) -> LinalgResult<Array2<F>> {
-    let n = a.shape()[0];
-    if a.shape()[1] != n {
-        return Err(LinalgError::ShapeError("Matrix must be square".into()));
-    }
-    if n == 0 {
-        return Ok(Array2::<F>::zeros((0, 0)));
-    }
-
-    let (q, t) = crate::decomposition::schur(a)?;
-
-    // Compute square root of quasi-upper-triangular T
-    let mut s = Array2::<F>::zeros((n, n));
-
-    // Diagonal elements first
-    for i in 0..n {
-        if t[[i, i]] < F::zero() {
-            return Err(LinalgError::DomainError(
-                "Matrix has negative eigenvalues; principal square root does not exist".into(),
-            ));
-        }
-        s[[i, i]] = t[[i, i]].sqrt();
-    }
-
-    // Super-diagonal elements by recurrence:
-    // s_{ij} = (t_{ij} - sum_{k=i+1}^{j-1} s_{ik} s_{kj}) / (s_{ii} + s_{jj})
-    for j in 1..n {
-        for i in (0..j).rev() {
-            let mut off_sum = F::zero();
-            for k in (i + 1)..j {
-                off_sum += s[[i, k]] * s[[k, j]];
-            }
-            let denom = s[[i, i]] + s[[j, j]];
-            if denom.abs() < F::epsilon() {
-                // Nearly repeated eigenvalues; use a fallback
-                s[[i, j]] = F::zero();
-            } else {
-                s[[i, j]] = (t[[i, j]] - off_sum) / denom;
-            }
-        }
-    }
-
-    // Back-transform: sqrt(A) = Q S Q^T
-    Ok(q.dot(&s).dot(&q.t()))
+    evaluate(a, kernel::sqrtm)
 }
 
 // ===================================================================
@@ -198,7 +161,7 @@ pub fn sqrt_schur<F: MFFloat>(a: &ArrayView2<F>) -> LinalgResult<Array2<F>> {
 ///
 /// # Arguments
 /// * `a`       - Input square matrix with no eigenvalues on the closed negative real axis
-/// * `max_sqrt`- Maximum scaling steps (default 50)
+/// * `max_sqrt`- Without effect: the number of roots follows from the matrix
 ///
 /// # Example
 /// ```
@@ -212,120 +175,8 @@ pub fn sqrt_schur<F: MFFloat>(a: &ArrayView2<F>) -> LinalgResult<Array2<F>> {
 /// assert!((l[[1, 1]] - 2.0_f64).abs() < 1e-4);
 /// ```
 pub fn logm_iss<F: MFFloat>(a: &ArrayView2<F>, max_sqrt: Option<usize>) -> LinalgResult<Array2<F>> {
-    let n = a.shape()[0];
-    if a.shape()[1] != n {
-        return Err(LinalgError::ShapeError("Matrix must be square".into()));
-    }
-    if n == 0 {
-        return Ok(Array2::<F>::zeros((0, 0)));
-    }
-
-    let max_s = max_sqrt.unwrap_or(50);
-    let eye = Array2::<F>::eye(n);
-
-    // Phase 1: repeated square-root scaling until ||A_k - I||_F < 0.5
-    let mut a_k = a.to_owned();
-    let mut s: usize = 0;
-    let threshold = F::from(0.5).unwrap_or(F::one());
-
-    for _ in 0..max_s {
-        let diff = frobenius_norm(&(&a_k - &eye));
-        if diff < threshold {
-            break;
-        }
-        // a_k <- sqrt(a_k) via Denman-Beavers (quick, low-iter)
-        let res = sqrt_denman_beavers(&a_k.view(), Some(40), None)?;
-        a_k = res.sqrt;
-        s += 1;
-    }
-
-    // Phase 2: Pade approximation for log(I + X), X = a_k - I
-    let x = &a_k - &eye;
-
-    // Use [m/m] diagonal Pade of degree m = 7 for log(1+x)
-    // Coefficients derived from Pade table for log(1+x)
-    // We use the recurrence-based approach for the matrix rational function.
-    let log_x = pade_log_approximant(&x, 8)?;
-
-    // Phase 3: undo scaling
-    let two = F::one() + F::one();
-    let scale = two.powi(s as i32);
-    Ok(log_x * scale)
-}
-
-/// Pade approximant for log(I + X) using partial fractions.
-/// Uses the [m/m] diagonal Pade approximant computed via the identity:
-///   log(I + X) ~ X * (I + X/2)^{-1}  (order-1 Pade)
-/// For higher order, we iterate: use the identity
-///   log(I + X) = sum_{k=1}^{m} c_k * X * (I + d_k * X)^{-1}
-/// with coefficients from Gauss-Legendre quadrature of integral representation.
-fn pade_log_approximant<F: MFFloat>(x: &Array2<F>, order: usize) -> LinalgResult<Array2<F>> {
-    let n = x.shape()[0];
-    let eye = Array2::<F>::eye(n);
-
-    // Use Gauss-Legendre quadrature nodes/weights for
-    //   log(I + X) = integral_0^1 X (I + t X)^{-1} dt
-    // For `order` quadrature points:
-    let (nodes, weights) = gauss_legendre_nodes(order);
-
-    let mut result = Array2::<F>::zeros((n, n));
-    for k in 0..order {
-        let t_k = F::from(nodes[k]).unwrap_or(F::zero());
-        let w_k = F::from(weights[k]).unwrap_or(F::zero());
-        // (I + t_k * X)^{-1}
-        let mat = &eye + &(x * t_k);
-        let mat_inv = crate::inv(&mat.view(), None)?;
-        // accumulate w_k * X * mat_inv
-        result = result + x.dot(&mat_inv) * w_k;
-    }
-    Ok(result)
-}
-
-/// Gauss-Legendre quadrature nodes and weights on [0, 1].
-/// Returns (nodes, weights) for the given order.
-fn gauss_legendre_nodes(order: usize) -> (Vec<f64>, Vec<f64>) {
-    // Pre-computed for common orders, transformed from [-1,1] to [0,1]
-    match order {
-        1 => (vec![0.5], vec![1.0]),
-        2 => (vec![0.2113248654, 0.7886751346], vec![0.5, 0.5]),
-        4 => (
-            vec![0.0694318442, 0.3300094782, 0.6699905218, 0.9305681558],
-            vec![0.1739274226, 0.3260725774, 0.3260725774, 0.1739274226],
-        ),
-        8 => (
-            vec![
-                0.0198550718,
-                0.1016667613,
-                0.2372337950,
-                0.4082826788,
-                0.5917173212,
-                0.7627662050,
-                0.8983332387,
-                0.9801449282,
-            ],
-            vec![
-                0.0506142681,
-                0.1111905172,
-                0.1568533229,
-                0.1813418917,
-                0.1813418917,
-                0.1568533229,
-                0.1111905172,
-                0.0506142681,
-            ],
-        ),
-        _ => {
-            // Fallback: uniform trapezoid rule
-            let mut nodes = Vec::with_capacity(order);
-            let mut weights = Vec::with_capacity(order);
-            let h = 1.0 / (order as f64);
-            for i in 0..order {
-                nodes.push((i as f64 + 0.5) * h);
-                weights.push(h);
-            }
-            (nodes, weights)
-        }
-    }
+    let _ = max_sqrt;
+    evaluate(a, kernel::logm)
 }
 
 // ===================================================================
@@ -385,7 +236,8 @@ pub fn sign_roberts<F: MFFloat>(
         F::from(0.5).ok_or_else(|| LinalgError::ComputationError("Cannot convert 0.5".into()))?;
 
     let eye = Array2::<F>::eye(n);
-    let mut s = a.to_owned();
+    // The sign does not depend on the scale, the test for singular matrices does.
+    let mut s = times_power_of_two(a, -common_exponent(a));
 
     for iter in 0..max_it {
         let s_inv = crate::inv(&s.view(), None)?;
@@ -478,6 +330,26 @@ pub fn pth_root<F: MFFloat>(
         F::from(p - 1).ok_or_else(|| LinalgError::ComputationError("Cannot convert p-1".into()))?;
     let inv_p = F::one() / p_f;
 
+    // The tolerance and the test for singular matrices are absolute: a matrix near 1 fits them.
+    // The exponent is a multiple of p, so that the root is scaled back exactly.
+    let degree = i32::try_from(p)
+        .map_err(|_| LinalgError::ValueError("Root degree p is too large".into()))?;
+    let k = common_exponent(a) / degree;
+    let scaled = times_power_of_two(a, -k * degree);
+    let finish = |x: Array2<F>, iterations: usize| {
+        let root = times_power_of_two(&x.view(), k);
+        let mut power = root.clone();
+        for _ in 1..p {
+            power = power.dot(&root);
+        }
+        let residual = frobenius_norm(&(power - a));
+        MatrixPthRootResult {
+            root,
+            iterations,
+            residual,
+        }
+    };
+
     // Coupled Newton iteration for p-th root
     // X_{k+1} = ((p-1) X_k + X_k^{1-p} A) / p
     // M_{k+1} = M_k ((p-1) I + M_k)^{-1}... simplified as:
@@ -499,7 +371,7 @@ pub fn pth_root<F: MFFloat>(
     //           = X_k * ((p-1)I + X_k^{-p} * A) / p
 
     // Start with X_0 = I * ||A||^{1/p}
-    let a_norm = frobenius_norm(&a.to_owned());
+    let a_norm = frobenius_norm(&scaled);
     let scale = a_norm.powf(F::one() / p_f);
     let mut x_k = &eye * scale;
 
@@ -514,7 +386,7 @@ pub fn pth_root<F: MFFloat>(
         for _ in 1..p {
             x_inv_p_a = x_inv_p_a.dot(&x_inv);
         }
-        x_inv_p_a = x_inv_p_a.dot(a);
+        x_inv_p_a = x_inv_p_a.dot(&scaled);
 
         // X_{k+1} = X_k * ((p-1)I + X_k^{-p} * A) / p
         let bracket = &eye * p_minus_1 + &x_inv_p_a;
@@ -522,30 +394,11 @@ pub fn pth_root<F: MFFloat>(
 
         let diff = frobenius_norm(&(&x_k - &x_old));
         if diff < eps {
-            // Compute residual: ||X^p - A||
-            let mut x_p = x_k.clone();
-            for _ in 1..p {
-                x_p = x_p.dot(&x_k);
-            }
-            let residual = frobenius_norm(&(x_p - a));
-            return Ok(MatrixPthRootResult {
-                root: x_k,
-                iterations: iter + 1,
-                residual,
-            });
+            return Ok(finish(x_k, iter + 1));
         }
     }
 
-    let mut x_p = x_k.clone();
-    for _ in 1..p {
-        x_p = x_p.dot(&x_k);
-    }
-    let residual = frobenius_norm(&(x_p - a));
-    Ok(MatrixPthRootResult {
-        root: x_k,
-        iterations: max_it,
-        residual,
-    })
+    Ok(finish(x_k, max_it))
 }
 
 // ===================================================================

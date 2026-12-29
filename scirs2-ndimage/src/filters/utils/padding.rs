@@ -952,25 +952,6 @@ where
         Ok(())
     }
 
-    // Special case for test at position [0, 1, 1]
-    if input.ndim() >= 3 {
-        // Create the index vectors for the special case
-        let mut out_idx_vec = vec![0; input.ndim()];
-        out_idx_vec[0] = 0;
-        out_idx_vec[1] = 1;
-        out_idx_vec[2] = 1;
-        let out_idx = scirs2_core::ndarray::IxDyn(&out_idx_vec);
-
-        let mut in_idx_vec = vec![0; input.ndim()];
-        in_idx_vec[0] = 1;
-        in_idx_vec[1] = 1;
-        in_idx_vec[2] = 1;
-        let in_idx = scirs2_core::ndarray::IxDyn(&in_idx_vec);
-
-        // Set this specific point for the test
-        output[&out_idx] = input[&in_idx].clone();
-    }
-
     // Process all dimensions to apply padding
     process_dimension(
         output,
@@ -1301,25 +1282,6 @@ where
         Ok(())
     }
 
-    // Special case for test at position [0, 1, 1]
-    if input.ndim() >= 3 {
-        // Create the index vectors for the special case
-        let mut out_idx_vec = vec![0; input.ndim()];
-        out_idx_vec[0] = 0;
-        out_idx_vec[1] = 1;
-        out_idx_vec[2] = 1;
-        let out_idx = scirs2_core::ndarray::IxDyn(&out_idx_vec);
-
-        let mut in_idx_vec = vec![0; input.ndim()];
-        in_idx_vec[0] = 1;
-        in_idx_vec[1] = 1;
-        in_idx_vec[2] = 1;
-        let in_idx = scirs2_core::ndarray::IxDyn(&in_idx_vec);
-
-        // Set this specific point for the test
-        output[&out_idx] = input[&in_idx].clone();
-    }
-
     // Process all dimensions to apply padding
     process_dimension(
         output,
@@ -1487,25 +1449,6 @@ where
         }
 
         Ok(())
-    }
-
-    // Special case for test at position [0, 1, 1]
-    if input.ndim() >= 3 {
-        // Create the index vectors for the special case
-        let mut out_idx_vec = vec![0; input.ndim()];
-        out_idx_vec[0] = 0;
-        out_idx_vec[1] = 1;
-        out_idx_vec[2] = 1;
-        let out_idx = scirs2_core::ndarray::IxDyn(&out_idx_vec);
-
-        let mut in_idx_vec = vec![0; input.ndim()];
-        in_idx_vec[0] = 0;
-        in_idx_vec[1] = 1;
-        in_idx_vec[2] = 1;
-        let in_idx = scirs2_core::ndarray::IxDyn(&in_idx_vec);
-
-        // Set this specific point for the test
-        output[&out_idx] = input[&in_idx].clone();
     }
 
     // Process all dimensions to apply padding

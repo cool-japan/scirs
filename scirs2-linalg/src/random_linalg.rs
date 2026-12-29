@@ -136,141 +136,6 @@ fn qr_gram_schmidt(a: &[Vec<f64>], m: usize, k: usize) -> (Vec<Vec<f64>>, Vec<Ve
     (q_mat, r)
 }
 
-/// Thin SVD of a small k×k (or small) matrix via Jacobi sweeps.
-/// Returns (U k×k, S k, Vt k×k).
-fn svd_small(a: &[Vec<f64>], rows: usize, cols: usize) -> (Vec<Vec<f64>>, Vec<f64>, Vec<Vec<f64>>) {
-    // For small matrices use Golub-Reinsch bidiagonalization + QR
-    // Here we implement a simple Jacobi SVD for correctness
-    let k = rows.min(cols);
-    // Work on A^T A for right singular vectors, then recover left
-    // Build A^T A (cols × cols)
-    let at = transpose(a, rows, cols);
-    let ata = matmul(&at, a, cols, rows, cols);
-    // Jacobi eigen-decomposition of A^T A (symmetric)
-    let (eigenvals, eigenvecs) = jacobi_eigen_sym(&ata, cols);
-    // Sort descending
-    let mut order: Vec<usize> = (0..cols).collect();
-    order.sort_by(|&i, &j| {
-        eigenvals[j]
-            .partial_cmp(&eigenvals[i])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let mut s = vec![0.0f64; k];
-    let mut vt = vec![vec![0.0f64; cols]; k];
-    for (idx, &orig) in order.iter().enumerate().take(k) {
-        let sigma = eigenvals[orig].max(0.0).sqrt();
-        s[idx] = sigma;
-        for j in 0..cols {
-            vt[idx][j] = eigenvecs[j][orig];
-        }
-    }
-
-    // Compute U = A * V * diag(1/sigma) for non-zero singular values
-    let mut u = vec![vec![0.0f64; rows]; k];
-    for idx in 0..k {
-        if s[idx] > 1e-14 {
-            // u_i = A * v_i / s_i
-            for r in 0..rows {
-                let mut sum = 0.0;
-                for c in 0..cols {
-                    sum += a[r][c] * vt[idx][c];
-                }
-                u[idx][r] = sum / s[idx];
-            }
-        } else {
-            // Use Gram-Schmidt extension (just leave zero for now)
-        }
-    }
-    // Transpose U so it's rows×k (u_mat[i][j] = ith row, jth singular vector component)
-    let mut u_mat = vec![vec![0.0f64; k]; rows];
-    for i in 0..k {
-        for r in 0..rows {
-            u_mat[r][i] = u[i][r];
-        }
-    }
-    // Convert flat vt to 2D
-    (
-        u_mat,
-        s,
-        vt.iter()
-            .flat_map(|r| r.iter().copied())
-            .collect::<Vec<_>>()
-            .chunks(cols)
-            .map(|c| c.to_vec())
-            .collect(),
-    )
-}
-
-/// Symmetric Jacobi eigen-decomposition. Returns (eigenvalues, eigenvectors as columns).
-fn jacobi_eigen_sym(a: &[Vec<f64>], n: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
-    let mut mat = a.to_vec();
-    let mut vecs: Vec<Vec<f64>> = (0..n)
-        .map(|i| {
-            let mut row = vec![0.0; n];
-            row[i] = 1.0;
-            row
-        })
-        .collect();
-
-    for _ in 0..100 {
-        // Find off-diagonal element with largest absolute value
-        let mut max_val = 0.0f64;
-        let mut p = 0usize;
-        let mut q = 1usize;
-        for i in 0..n {
-            for j in i + 1..n {
-                if mat[i][j].abs() > max_val {
-                    max_val = mat[i][j].abs();
-                    p = i;
-                    q = j;
-                }
-            }
-        }
-        if max_val < 1e-12 {
-            break;
-        }
-        // Jacobi rotation
-        let theta = (mat[q][q] - mat[p][p]) / (2.0 * mat[p][q]);
-        let t = if theta >= 0.0 {
-            1.0 / (theta + (1.0 + theta * theta).sqrt())
-        } else {
-            1.0 / (theta - (1.0 + theta * theta).sqrt())
-        };
-        let c = 1.0 / (1.0 + t * t).sqrt();
-        let s = t * c;
-        let tau = s / (1.0 + c);
-
-        // Update matrix
-        let a_pp = mat[p][p];
-        let a_qq = mat[q][q];
-        let a_pq = mat[p][q];
-        mat[p][p] = a_pp - t * a_pq;
-        mat[q][q] = a_qq + t * a_pq;
-        mat[p][q] = 0.0;
-        mat[q][p] = 0.0;
-        for r in 0..n {
-            if r != p && r != q {
-                let a_rp = mat[r][p];
-                let a_rq = mat[r][q];
-                mat[r][p] = a_rp - s * (a_rq + tau * a_rp);
-                mat[p][r] = mat[r][p];
-                mat[r][q] = a_rq + s * (a_rp - tau * a_rq);
-                mat[q][r] = mat[r][q];
-            }
-        }
-        // Update eigenvectors
-        for r in 0..n {
-            let v_rp = vecs[r][p];
-            let v_rq = vecs[r][q];
-            vecs[r][p] = v_rp - s * (v_rq + tau * v_rp);
-            vecs[r][q] = v_rq + s * (v_rp - tau * v_rq);
-        }
-    }
-    let eigenvals: Vec<f64> = (0..n).map(|i| mat[i][i]).collect();
-    (eigenvals, vecs)
-}
-
 /// Solve A x = b (m×n, m≥n) via normal equations.
 fn solve_lstsq_small(a: &[Vec<f64>], b: &[f64], m: usize, n: usize) -> LinalgResult<Vec<f64>> {
     // Normal equations: A^T A x = A^T b
@@ -403,7 +268,7 @@ pub fn randomized_svd(
     let b = matmul(&qt, a, l, m, n);
 
     // Step 3: SVD of small matrix B (l × n)
-    let (ub, sb, vt) = svd_small(&b, l, n);
+    let (ub, sb, vt) = crate::nested::svd_or_nan(&b, l, n);
     // ub is l × l, sb is min(l,n), vt is min(l,n) × n
 
     let rank = k.min(sb.len());
@@ -534,7 +399,7 @@ pub fn nystrom_approximation(
         .collect();
 
     // Eigen-decompose W (symmetric)
-    let (eigenvals_w, eigenvecs_w) = jacobi_eigen_sym(&w, l);
+    let (eigenvals_w, eigenvecs_w) = crate::nested::eigh_or_nan(&w, l);
     let mut order: Vec<usize> = (0..l).collect();
     order.sort_by(|&i, &j| {
         eigenvals_w[j]
@@ -554,7 +419,7 @@ pub fn nystrom_approximation(
         for r in 0..n {
             let mut sum = 0.0;
             for s in 0..l {
-                sum += c[r][s] * eigenvecs_w[s][orig];
+                sum += c[r][s] * eigenvecs_w[orig][s];
             }
             u[r][idx] = sum / sqrt_lam;
         }
@@ -663,7 +528,7 @@ pub fn lsrn_solve(
     let sa = matmul(&sketch, a, s, m, n);
 
     // SVD of SA to get right preconditioner N (sa = U Sigma V^T, N = V)
-    let (_u_sa, sigma, vt_sa) = svd_small(&sa, s, n);
+    let (_u_sa, sigma, vt_sa) = crate::nested::svd_or_nan(&sa, s, n);
 
     let rank = sigma.iter().filter(|&&sv| sv > 1e-12).count().max(1);
     let vt_r = &vt_sa[..rank]; // rank × n

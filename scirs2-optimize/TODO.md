@@ -1,10 +1,12 @@
 # scirs2-optimize TODO
 
-## Status: v0.6.7 (released 2026-12-26)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** Hessians by finite differences use the right step, `trust_region_exact` needs fewer steps, and the Sobol points are those of `scirs2-core`. Known issues: `minimize_constrained` violates inequality constraints, `LBFGSB` returns the start with `success: true`, `SR1` and `TrustKrylov` end away from the minimum, and only `NelderMead` respects bounds. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-optimize`, 2026-12-28, 0 failed): 2039 passed / 2 ignored with default features; 2075 passed / 1 ignored with `--all-features`; 105 documentation examples pass.
 
 **0.6.7:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades); the content below remains accurate.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 2034 passed / 2 skipped with default features; 2070 passed / 1 skipped with `--all-features`.
 
 **0.6.6:** the Bayesian-optimisation acquisition functions (EI, PI, constrained, multi-fidelity, transfer, SMAC, global, NAS predictor, ...) use the tail-accurate `scirs2_core::numeric::erf` Phi / phi instead of private approximations. See CHANGELOG.md `[0.6.6]`.
 

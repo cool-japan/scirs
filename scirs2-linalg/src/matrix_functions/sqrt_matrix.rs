@@ -16,9 +16,10 @@
 //!   SIAM Journal on Matrix Analysis and Applications.
 //! - Higham, N.J. (2008). "Functions of Matrices: Theory and Computation."
 
+use super::kernel::{common_exponent, evaluate, is_square_root, times_power_of_two};
 use crate::error::{LinalgError, LinalgResult};
 use scirs2_core::ndarray::{Array2, ArrayView2, ScalarOperand};
-use scirs2_core::numeric::{Float, NumAssign, One};
+use scirs2_core::numeric::{matrix_functions as kernel, Float, NumAssign, One};
 use std::iter::Sum;
 
 // ---------------------------------------------------------------------------
@@ -164,6 +165,22 @@ fn mat_inv<F: SqrtFloat>(a: &Array2<F>) -> LinalgResult<Array2<F>> {
     Ok(lu_solve(&lu, &perm, &identity))
 }
 
+/// Checks that the iteration ended at a root of `scaled` and returns the root of `scaled * 2^e`.
+fn finish<F: SqrtFloat>(
+    x: Array2<F>,
+    scaled: &Array2<F>,
+    e: i32,
+    iterations: usize,
+) -> LinalgResult<Array2<F>> {
+    if !is_square_root(&x, scaled) {
+        return Err(LinalgError::ConvergenceError(format!(
+            "the iteration for the matrix square root found no root in {iterations} steps (does \
+             the matrix have a negative eigenvalue?)"
+        )));
+    }
+    Ok(times_power_of_two(&x.view(), e / 2))
+}
+
 // ---------------------------------------------------------------------------
 // Denman-Beavers iteration
 // ---------------------------------------------------------------------------
@@ -218,7 +235,10 @@ pub fn sqrtm_denman_beavers<F: SqrtFloat>(
     let max_iter = max_iter.unwrap_or(100);
     let tol = tol.unwrap_or_else(|| F::from(1e-10).unwrap_or(F::epsilon()));
 
-    let mut x = a.to_owned();
+    // The test for singular matrices is absolute: a matrix near 1 fits it.
+    let e = common_exponent(a);
+    let scaled = times_power_of_two(a, -e);
+    let mut x = scaled.clone();
     let mut y = Array2::<F>::eye(n);
 
     for _ in 0..max_iter {
@@ -257,12 +277,10 @@ pub fn sqrtm_denman_beavers<F: SqrtFloat>(
         y = y_new;
 
         if rel_change < tol {
-            return Ok(x);
+            break;
         }
     }
-
-    // Return best approximation even if not fully converged
-    Ok(x)
+    finish(x, &scaled, e, max_iter)
 }
 
 // ---------------------------------------------------------------------------
@@ -323,7 +341,8 @@ pub fn sqrtm_product_db<F: SqrtFloat>(
     // Iannazzo's one-time pre-scaling: mu0 = |det(A)|^{-1/(2n)}
     // Scale: A_scaled = mu0 * A.  Then run standard DB on A_scaled.
     // Post-scale: sqrt(A) = sqrt(A_scaled) / sqrt(mu0).
-    let a_owned = a.to_owned();
+    let e = common_exponent(a);
+    let a_owned = times_power_of_two(a, -e);
     let mu0 = compute_det_scale(&a_owned, n);
     let mu0_sqrt = mu0.sqrt();
     // Avoid divide-by-zero
@@ -334,7 +353,7 @@ pub fn sqrtm_product_db<F: SqrtFloat>(
     };
 
     // x0 = mu0 * A,  y0 = I  (standard DB initial conditions on scaled A)
-    let mut x = a.mapv(|v| v * mu0);
+    let mut x = a_owned.mapv(|v| v * mu0);
     let mut y = Array2::<F>::eye(n);
 
     for _ in 0..max_iter {
@@ -365,13 +384,12 @@ pub fn sqrtm_product_db<F: SqrtFloat>(
         y = y_new;
 
         if rel_change < tol {
-            // Post-scale: sqrt(A) = sqrt(mu0 * A) / sqrt(mu0)
-            return Ok(x.mapv(|v| v * mu0_sqrt_inv));
+            break;
         }
     }
 
-    // Post-scale at max_iter
-    Ok(x.mapv(|v| v * mu0_sqrt_inv))
+    // Post-scale: sqrt(A) = sqrt(mu0 * A) / sqrt(mu0)
+    finish(x.mapv(|v| v * mu0_sqrt_inv), &a_owned, e, max_iter)
 }
 
 /// Estimate |det(A)|^{-1/(2n)} for scaling.
@@ -473,17 +491,14 @@ where
 // Main sqrtm entry point (re-export wrapper)
 // ---------------------------------------------------------------------------
 
-/// Compute the matrix square root using the best available method.
-///
-/// Selects the algorithm based on matrix properties:
-/// - For small matrices (n <= 2): uses Denman-Beavers
-/// - Otherwise: uses the scaled product DB iteration for numerical stability
+/// Compute the principal matrix square root, the same function as
+/// [`matrix_functions::sqrtm`](super::sqrtm): the recurrence of Björck and Hammarling on the
+/// complex Schur form.
 ///
 /// # Arguments
 ///
 /// * `a` - Input square matrix
-/// * `max_iter` - Maximum iterations (default: method-specific)
-/// * `tol` - Convergence tolerance (default: method-specific)
+/// * `max_iter`, `tol` - Without effect: this method does not iterate towards the root
 ///
 /// # Returns
 ///
@@ -508,16 +523,8 @@ pub fn sqrtm<F: SqrtFloat>(
     max_iter: Option<usize>,
     tol: Option<F>,
 ) -> LinalgResult<Array2<F>> {
-    let n = a.nrows();
-    if a.ncols() != n {
-        return Err(LinalgError::ShapeError(
-            "sqrtm: matrix must be square".into(),
-        ));
-    }
-
-    // Denman-Beavers is numerically stable for all sizes
-    let _ = n; // n used only to satisfy square check above
-    sqrtm_denman_beavers(a, max_iter, tol)
+    let _ = (max_iter, tol);
+    evaluate(a, kernel::sqrtm)
 }
 
 // ---------------------------------------------------------------------------

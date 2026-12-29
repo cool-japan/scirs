@@ -13,7 +13,9 @@
 //!   and uncertainty V." Bell System Technical Journal, 57(5), 1371-1430.
 
 use crate::error::{SignalError, SignalResult};
+use crate::multitaper::adaptive::{adaptive_average, to_density, variance};
 use scirs2_core::ndarray::{Array1, Array2};
+use scirs2_core::numeric::matrix_functions::tridiagonal_largest_eigen;
 use scirs2_core::numeric::Complex64;
 use std::f64::consts::PI;
 
@@ -105,7 +107,7 @@ fn fft_inplace(buf: &mut Vec<Complex64>) {
 /// # Returns
 ///
 /// A vector of `k` DPSS sequences, each of length `n`.  The sequences are
-/// ordered by concentration (eigenvalue magnitude, decreasing).
+/// ordered by concentration, the best first, and have the unit norm.
 ///
 /// # Errors
 ///
@@ -155,272 +157,16 @@ pub fn dpss_windows(n: usize, nw: f64, k: usize) -> SignalResult<Vec<Vec<f64>>> 
         off[i] = i1 * (n as f64 - i1) / 2.0;
     }
 
-    // Compute the k largest eigenvalues / eigenvectors via QR iteration on the
-    // tridiagonal matrix.  We use implicit QR shifts (LAPACK dstebz approach
-    // reduced to pure Rust).
-    let eigvecs = tridiag_eig_k_largest(&diag, &off, k)?;
-
-    // Post-process: ensure positive polarity convention (first non-zero element positive)
-    let mut tapers: Vec<Vec<f64>> = Vec::with_capacity(k);
-    for mut v in eigvecs {
-        // Normalize
-        let norm = v.iter().map(|&x| x * x).sum::<f64>().sqrt();
-        if norm > 1e-30 {
-            for x in v.iter_mut() {
-                *x /= norm;
-            }
+    let pairs = tridiagonal_largest_eigen(&diag, &off, k)
+        .map_err(|e| SignalError::ComputationError(format!("dpss_windows: {e}")))?;
+    let tapers = pairs.into_iter().map(|(_, mut taper)| {
+        // An even taper is positive in the middle, an odd one before it.
+        if taper[..=n / 2].iter().sum::<f64>() < 0.0 {
+            taper.iter_mut().for_each(|x| *x = -*x);
         }
-        // Convention: sum of taper should be positive (or first non-zero positive)
-        let s: f64 = v.iter().sum();
-        if s < 0.0 {
-            for x in v.iter_mut() {
-                *x = -*x;
-            }
-        }
-        tapers.push(v);
-    }
-
-    Ok(tapers)
-}
-
-// ---------------------------------------------------------------------------
-// Tridiagonal symmetric eigenvector computation
-// ---------------------------------------------------------------------------
-
-/// Compute the `k` eigenvectors corresponding to the `k` largest (by absolute
-/// value) eigenvalues of the symmetric tridiagonal matrix defined by `diag`
-/// and `off`.
-///
-/// Uses inverse iteration with deflation to compute eigenvectors one by one.
-fn tridiag_eig_k_largest(diag: &[f64], off: &[f64], k: usize) -> SignalResult<Vec<Vec<f64>>> {
-    let n = diag.len();
-
-    // First estimate all eigenvalues using the bisection method (Sturm sequence).
-    let eigenvalues = tridiag_eigenvalues_bisection(diag, off)?;
-
-    // Sort by absolute value (descending) and take the first k
-    let mut indexed: Vec<(usize, f64)> = eigenvalues.iter().cloned().enumerate().collect();
-    indexed.sort_by(|a, b| {
-        b.1.abs()
-            .partial_cmp(&a.1.abs())
-            .unwrap_or(std::cmp::Ordering::Equal)
+        taper
     });
-    let selected: Vec<(usize, f64)> = indexed.into_iter().take(k).collect();
-
-    // For each selected eigenvalue, compute eigenvector by inverse iteration.
-    let mut eigenvectors: Vec<Vec<f64>> = Vec::with_capacity(k);
-    for &(_, lambda) in &selected {
-        let v = inverse_iteration(diag, off, lambda, n)?;
-        eigenvectors.push(v);
-    }
-
-    // Re-order eigenvectors so that they correspond to eigenvalues sorted by
-    // concentration (largest first).  For DPSS the concentration ordering
-    // matches the absolute-eigenvalue ordering already achieved above.
-    Ok(eigenvectors)
-}
-
-/// Estimate all n eigenvalues of a symmetric tridiagonal matrix using Sturm
-/// sequence bisection.
-fn tridiag_eigenvalues_bisection(diag: &[f64], off: &[f64]) -> SignalResult<Vec<f64>> {
-    let n = diag.len();
-    // Gershgorin bound on spectral radius
-    let mut lo = f64::MAX;
-    let mut hi = f64::MIN;
-    for i in 0..n {
-        let r = if i == 0 {
-            off[0].abs()
-        } else if i == n - 1 {
-            off[n - 2].abs()
-        } else {
-            off[i - 1].abs() + off[i].abs()
-        };
-        let lo_i = diag[i] - r;
-        let hi_i = diag[i] + r;
-        if lo_i < lo {
-            lo = lo_i;
-        }
-        if hi_i > hi {
-            hi = hi_i;
-        }
-    }
-    lo -= 1.0;
-    hi += 1.0;
-
-    // Find each eigenvalue by bisection to locate exactly one root
-    let mut eigenvalues: Vec<f64> = Vec::with_capacity(n);
-    // Divide spectral interval into n sub-intervals using Sturm counts
-    // to isolate each eigenvalue.
-    let intervals = isolate_eigenvalues(diag, off, lo, hi, n)?;
-    for (a, b) in intervals {
-        let lam = bisect_eigenvalue(diag, off, a, b, 1e-12)?;
-        eigenvalues.push(lam);
-    }
-    Ok(eigenvalues)
-}
-
-/// Sturm sequence count: number of eigenvalues < x.
-fn sturm_count(diag: &[f64], off: &[f64], x: f64) -> usize {
-    let n = diag.len();
-    let mut count = 0usize;
-    let mut d = diag[0] - x;
-    if d < 0.0 {
-        count += 1;
-    }
-    for i in 1..n {
-        let b = off[i - 1];
-        d = (diag[i] - x)
-            - if d.abs() > 1e-300 {
-                b * b / d
-            } else {
-                b.abs() / 1e-300
-            };
-        if d < 0.0 {
-            count += 1;
-        }
-    }
-    count
-}
-
-/// Isolate n eigenvalues into n separate sub-intervals via Sturm count.
-fn isolate_eigenvalues(
-    diag: &[f64],
-    off: &[f64],
-    lo: f64,
-    hi: f64,
-    n: usize,
-) -> SignalResult<Vec<(f64, f64)>> {
-    // Use divide-and-conquer: recursively split interval until we have singleton intervals.
-    let mut intervals: Vec<(f64, f64)> = Vec::with_capacity(n);
-    split_interval(
-        diag,
-        off,
-        lo,
-        hi,
-        sturm_count(diag, off, lo),
-        n,
-        &mut intervals,
-        0,
-    )?;
-    intervals.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    Ok(intervals)
-}
-
-fn split_interval(
-    diag: &[f64],
-    off: &[f64],
-    lo: f64,
-    hi: f64,
-    count_lo: usize,
-    count_hi: usize,
-    out: &mut Vec<(f64, f64)>,
-    depth: usize,
-) -> SignalResult<()> {
-    if depth > 200 {
-        // Safety guard; push whatever we have
-        out.push((lo, hi));
-        return Ok(());
-    }
-    let n_eig = count_hi.saturating_sub(count_lo);
-    if n_eig == 0 {
-        return Ok(());
-    }
-    if n_eig == 1 || (hi - lo) < 1e-14 {
-        out.push((lo, hi));
-        return Ok(());
-    }
-    let mid = (lo + hi) / 2.0;
-    let count_mid = sturm_count(diag, off, mid);
-    split_interval(diag, off, lo, mid, count_lo, count_mid, out, depth + 1)?;
-    split_interval(diag, off, mid, hi, count_mid, count_hi, out, depth + 1)?;
-    Ok(())
-}
-
-/// Bisect to find eigenvalue in (lo, hi).
-fn bisect_eigenvalue(
-    diag: &[f64],
-    off: &[f64],
-    mut lo: f64,
-    mut hi: f64,
-    tol: f64,
-) -> SignalResult<f64> {
-    let c_lo = sturm_count(diag, off, lo);
-    for _ in 0..200 {
-        if hi - lo <= tol * (1.0 + hi.abs() + lo.abs()) {
-            break;
-        }
-        let mid = (lo + hi) / 2.0;
-        let c_mid = sturm_count(diag, off, mid);
-        if c_mid == c_lo {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    Ok((lo + hi) / 2.0)
-}
-
-/// Compute eigenvector for eigenvalue `lambda` via inverse iteration with
-/// Rayleigh quotient shifts.
-fn inverse_iteration(diag: &[f64], off: &[f64], lambda: f64, n: usize) -> SignalResult<Vec<f64>> {
-    // Start with random-ish seed vector
-    let mut v: Vec<f64> = (0..n).map(|i| ((i as f64 + 1.0) * 0.7).sin()).collect();
-    let norm_v = v.iter().map(|&x| x * x).sum::<f64>().sqrt();
-    if norm_v > 1e-30 {
-        for x in v.iter_mut() {
-            *x /= norm_v;
-        }
-    }
-
-    // Perturb lambda to avoid exact singularity
-    let shift = lambda + 1e-8;
-
-    for _iter in 0..50 {
-        // Solve (T - shift*I) w = v  (tridiagonal system via LU)
-        let w = tridiag_solve(diag, off, shift, &v)?;
-        // Normalize
-        let norm_w = w.iter().map(|&x| x * x).sum::<f64>().sqrt();
-        if norm_w < 1e-30 {
-            break;
-        }
-        for (vi, &wi) in v.iter_mut().zip(w.iter()) {
-            *vi = wi / norm_w;
-        }
-    }
-    Ok(v)
-}
-
-/// Solve (T - shift*I) x = b for tridiagonal T.
-fn tridiag_solve(diag: &[f64], off: &[f64], shift: f64, b: &[f64]) -> SignalResult<Vec<f64>> {
-    let n = diag.len();
-    // Thomas algorithm (LU decomposition for tridiagonal)
-    let mut c: Vec<f64> = vec![0.0; n]; // upper diagonal of U
-    let mut d: Vec<f64> = b.to_vec(); // modified RHS
-
-    // Diagonal of U
-    c[0] = off[0] / (diag[0] - shift + 1e-30);
-    d[0] /= diag[0] - shift + 1e-30;
-
-    for i in 1..n {
-        let a_i = if i > 0 { off[i - 1] } else { 0.0 };
-        let denom = (diag[i] - shift) - a_i * c[i - 1];
-        let denom = if denom.abs() < 1e-30 {
-            denom.signum() * 1e-30
-        } else {
-            denom
-        };
-        if i < n - 1 {
-            c[i] = off[i] / denom;
-        }
-        d[i] = (d[i] - a_i * d[i - 1]) / denom;
-    }
-
-    // Back substitution
-    let mut x = d;
-    for i in (0..(n - 1)).rev() {
-        x[i] -= c[i] * x[i + 1];
-    }
-    Ok(x)
+    Ok(tapers.collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -479,22 +225,16 @@ pub fn multitaper_psd(x: &[f64], fs: f64, nw: f64, k: usize) -> SignalResult<(Ve
             .map(|(&xi, &wi)| xi * wi)
             .collect();
         let spectrum = rfft(&tapered, nfft);
-        // Accumulate |X|^2, with doubled weight for non-DC/Nyquist bins
+        // Accumulate |X|^2
         for (i, s) in spectrum.iter().enumerate() {
             let power = s.re * s.re + s.im * s.im;
             psd[i] += power;
         }
     }
 
-    // Normalise: average over tapers, convert to one-sided PSD
-    let scale = 1.0 / (k as f64 * fs * nfft as f64);
-    psd[0] *= scale;
-    if n_pos > 1 {
-        psd[n_pos - 1] *= scale;
-        for p in psd[1..n_pos - 1].iter_mut() {
-            *p *= 2.0 * scale; // one-sided: double for positive freqs
-        }
-    }
+    // The tapers have the unit norm.
+    psd.iter_mut().for_each(|p| *p /= k as f64);
+    to_density(&mut psd, fs, nfft, true);
 
     let df = fs / nfft as f64;
     let freqs: Vec<f64> = (0..n_pos).map(|i| i as f64 * df).collect();
@@ -505,6 +245,26 @@ pub fn multitaper_psd(x: &[f64], fs: f64, nw: f64, k: usize) -> SignalResult<(Ve
 // ---------------------------------------------------------------------------
 // Adaptive multitaper PSD (Thomson 1982)
 // ---------------------------------------------------------------------------
+
+/// The part of the energy of a taper of the unit norm that lies in the band `|f| <= nw / n`
+fn concentration(taper: &[f64], nw: f64) -> f64 {
+    let n = taper.len();
+    let w = nw / n as f64;
+    // The autocorrelation, by a transform long enough for all lags
+    let nfft = next_pow2(2 * n);
+    let mut powers = vec![0.0; nfft];
+    for (i, s) in rfft(taper, nfft).iter().enumerate() {
+        let power = s.re * s.re + s.im * s.im;
+        powers[i] = power;
+        powers[(nfft - i) % nfft] = power;
+    }
+    let correlation = rfft(&powers, nfft);
+    let lags = (1..n).map(|lag| {
+        let l = lag as f64;
+        2.0 * (2.0 * PI * w * l).sin() / (PI * l) * correlation[lag].re
+    });
+    (2.0 * w * correlation[0].re + lags.sum::<f64>()) / nfft as f64
+}
 
 /// Compute adaptive-weighted multitaper PSD.
 ///
@@ -558,94 +318,25 @@ pub fn adaptive_multitaper_psd(
 
     let tapers = dpss_windows(n, nw, k)?;
 
-    // Compute eigenspectra for each taper
-    let mut eigenspectra: Vec<Vec<f64>> = Vec::with_capacity(k);
-    for taper in &tapers {
-        let tapered: Vec<f64> = x
-            .iter()
-            .zip(taper.iter())
-            .map(|(&xi, &wi)| xi * wi)
-            .collect();
-        let spectrum = rfft(&tapered, nfft);
-        let ps: Vec<f64> = spectrum.iter().map(|s| s.re * s.re + s.im * s.im).collect();
-        eigenspectra.push(ps);
+    // Eigenspectra, one row for each taper
+    let mut eigenspectra = Array2::<f64>::zeros((k, n_pos));
+    for (taper, mut row) in tapers.iter().zip(eigenspectra.rows_mut()) {
+        let tapered: Vec<f64> = x.iter().zip(taper).map(|(xi, wi)| xi * wi).collect();
+        for (power, s) in row.iter_mut().zip(rfft(&tapered, nfft)) {
+            *power = s.re * s.re + s.im * s.im;
+        }
     }
-
-    // Concentration ratios λ_k: approximate as 1 - (small leakage)
-    // For DPSS, the first k tapers have concentration ≈ 1 - epsilon_k
-    // Use the approximation lambda_k ≈ 1 - 2^(1-2k) for NW >= k/2.
-    let lambda: Vec<f64> = (0..k)
-        .map(|i| 1.0 - 2.0_f64.powi(1 - 2 * i as i32).min(0.5))
+    let ratios: Vec<f64> = tapers
+        .iter()
+        .map(|taper| concentration(taper, nw))
         .collect();
-
-    // Initial estimate: simple average
-    let mut psd: Vec<f64> = vec![0.0f64; n_pos];
-    for ek in &eigenspectra {
-        for (i, &p) in ek.iter().enumerate() {
-            psd[i] += p;
-        }
-    }
-    for p in psd.iter_mut() {
-        *p /= k as f64;
-    }
-
-    // Estimate broadband noise variance σ^2 from the initial estimate
-    // (low-eigenvalue-weighted mean)
-    let sigma2 = estimate_noise_variance(x);
-
-    // Adaptive iteration
-    for _iter in 0..max_iter {
-        // Compute per-taper weights: b_k(f)^2 = lambda_k * S(f) / (lambda_k * S(f) + (1 - lambda_k) * sigma2)
-        let mut psd_new = vec![0.0f64; n_pos];
-        let mut weight_sum = vec![0.0f64; n_pos];
-
-        for (kk, ek) in eigenspectra.iter().enumerate() {
-            let lam = lambda[kk];
-            for i in 0..n_pos {
-                let s = psd[i].max(1e-30);
-                let b2 = (lam * s) / (lam * s + (1.0 - lam) * sigma2.max(1e-30));
-                psd_new[i] += b2 * ek[i];
-                weight_sum[i] += b2;
-            }
-        }
-
-        for i in 0..n_pos {
-            psd[i] = if weight_sum[i] > 1e-30 {
-                psd_new[i] / weight_sum[i]
-            } else {
-                psd_new[i]
-            };
-        }
-    }
-
-    // Normalise
-    let scale = 1.0 / (fs * nfft as f64);
-    psd[0] *= scale;
-    if n_pos > 1 {
-        psd[n_pos - 1] *= scale;
-        for p in psd[1..n_pos - 1].iter_mut() {
-            *p *= 2.0 * scale;
-        }
-    }
+    let mut psd = adaptive_average(&eigenspectra, &ratios, variance(x), max_iter);
+    to_density(&mut psd, fs, nfft, true);
 
     let df = fs / nfft as f64;
     let freqs: Vec<f64> = (0..n_pos).map(|i| i as f64 * df).collect();
 
     Ok((freqs, psd))
-}
-
-/// Estimate broadband noise variance from time series.
-fn estimate_noise_variance(x: &[f64]) -> f64 {
-    let n = x.len();
-    if n < 2 {
-        return 1.0;
-    }
-    // Use 2nd differences to estimate noise variance robustly
-    let sum_sq: f64 = x
-        .windows(3)
-        .map(|w| (w[2] - 2.0 * w[1] + w[0]).powi(2))
-        .sum();
-    sum_sq / (6.0 * (n - 2) as f64).max(1.0)
 }
 
 // ---------------------------------------------------------------------------

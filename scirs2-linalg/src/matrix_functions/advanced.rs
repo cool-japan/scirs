@@ -2,15 +2,16 @@
 //!
 //! These functions extend the basic matrix function library with:
 //!
-//! - **Matrix sign function**: Full iterative Newton-Schulz implementation for non-diagonal matrices
+//! - **Matrix sign function**: on the complex Schur form
 //! - **Matrix sector function**: Generalization of sign to m-th roots of unity
 //! - **Matrix geometric mean**: Geodesic mean on the manifold of SPD matrices
 //! - **Bregman matrix divergence**: Information-geometric divergence between SPD matrices
 //! - **Matrix p-th root**: Generalized integer p-th root via Schur-based iteration
 
+use super::kernel::evaluate;
 use crate::error::{LinalgError, LinalgResult};
 use scirs2_core::ndarray::{Array2, ArrayView2, ScalarOperand};
-use scirs2_core::numeric::{Complex, Float, NumAssign, One};
+use scirs2_core::numeric::{matrix_functions as kernel, Complex, Float, NumAssign, One};
 use std::iter::Sum;
 
 // ---------------------------------------------------------------------------
@@ -56,7 +57,7 @@ fn matmul<F: AdvFloat>(a: &Array2<F>, b: &Array2<F>) -> LinalgResult<Array2<F>> 
 }
 
 // ---------------------------------------------------------------------------
-// Task 2a: Matrix sign function (full Newton-Schulz iteration)
+// Task 2a: Matrix sign function
 // ---------------------------------------------------------------------------
 
 /// Compute the matrix sign function of a square real matrix.
@@ -66,17 +67,12 @@ fn matmul<F: AdvFloat>(a: &Array2<F>, b: &Array2<F>) -> LinalgResult<Array2<F>> 
 /// It is the unique solution to `S^2 = I` with eigenvalues ±1 that reduces
 /// to the scalar sign on diagonal matrices.
 ///
-/// This implementation uses the Newton iteration:
-/// ```text
-/// X_{k+1} = (X_k + X_k^{-1}) / 2
-/// ```
-/// which converges quadratically when eigenvalues are away from the imaginary axis.
+/// It is computed on the complex Schur form, see [`scirs2_core::numeric::matrix_functions`].
 ///
 /// # Arguments
 ///
 /// * `a` - Input square matrix (n x n); must have no purely imaginary eigenvalues
-/// * `max_iter` - Maximum iterations (default: 100)
-/// * `tol` - Convergence tolerance on ||X_{k+1} - X_k||_F (default: 1e-12)
+/// * `max_iter`, `tol` - Without effect: this method does not iterate towards the sign
 ///
 /// # Returns
 ///
@@ -98,84 +94,8 @@ pub fn matrix_sign<F: AdvFloat>(
     max_iter: Option<usize>,
     tol: Option<F>,
 ) -> LinalgResult<Array2<F>> {
-    let n = a.nrows();
-    if n != a.ncols() {
-        return Err(LinalgError::ShapeError(
-            "matrix_sign requires a square matrix".to_string(),
-        ));
-    }
-    if n == 0 {
-        return Ok(Array2::zeros((0, 0)));
-    }
-
-    let max_iter = max_iter.unwrap_or(100);
-    let tol = tol.unwrap_or_else(|| F::from(1e-12).expect("convert"));
-
-    // Special case: diagonal matrix
-    let mut is_diag = true;
-    for i in 0..n {
-        for j in 0..n {
-            if i != j && a[[i, j]].abs() > F::epsilon() {
-                is_diag = false;
-                break;
-            }
-        }
-        if !is_diag {
-            break;
-        }
-    }
-    if is_diag {
-        let mut result = Array2::<F>::zeros((n, n));
-        for i in 0..n {
-            let v = a[[i, i]];
-            if v > F::zero() {
-                result[[i, i]] = F::one();
-            } else if v < F::zero() {
-                result[[i, i]] = -F::one();
-            } else {
-                return Err(LinalgError::InvalidInputError(
-                    "matrix_sign: zero eigenvalue encountered; sign is undefined".to_string(),
-                ));
-            }
-        }
-        return Ok(result);
-    }
-
-    // Newton iteration: X_{k+1} = (X_k + X_k^{-1}) / 2
-    let mut x = a.to_owned();
-    let half = F::from(0.5).expect("convert");
-
-    for _iter in 0..max_iter {
-        let x_inv = crate::basic::inv(&x.view(), None).map_err(|e| {
-            LinalgError::ComputationError(format!(
-                "matrix_sign Newton step: matrix inversion failed at iteration {_iter}: {e}"
-            ))
-        })?;
-
-        let mut x_next = Array2::<F>::zeros((n, n));
-        for i in 0..n {
-            for j in 0..n {
-                x_next[[i, j]] = (x[[i, j]] + x_inv[[i, j]]) * half;
-            }
-        }
-
-        // Check convergence
-        let mut diff = Array2::<F>::zeros((n, n));
-        for i in 0..n {
-            for j in 0..n {
-                diff[[i, j]] = x_next[[i, j]] - x[[i, j]];
-            }
-        }
-        let res = frobenius_norm(&diff);
-        x = x_next;
-
-        if res < tol {
-            return Ok(x);
-        }
-    }
-
-    // Return the last iterate even if not fully converged
-    Ok(x)
+    let _ = (max_iter, tol);
+    evaluate(a, kernel::signm)
 }
 
 // ---------------------------------------------------------------------------
@@ -541,7 +461,7 @@ pub fn bregman_divergence<F: AdvFloat>(a: &ArrayView2<F>, b: &ArrayView2<F>) -> 
 /// 3. X = Q T^{1/p} Q^H
 ///
 /// For real SPD matrices this is equivalent to `A^{1/p}` via eigendecomposition.
-/// For general matrices with positive real eigenvalues a Newton iteration is used.
+/// For general matrices without negative eigenvalues the Schur-Padé method is used.
 ///
 /// # Arguments
 ///
@@ -618,66 +538,7 @@ pub fn matrix_pth_root<F: AdvFloat>(a: &ArrayView2<F>, p: u32) -> LinalgResult<A
         return reconstruct_symmetric(eigenvectors, root_diag, n);
     }
 
-    // General matrix: use Newton's method  X_{k+1} = (1/p)*((p-1)*X_k + A * X_k^{-(p-1)})
-    // starting from X_0 = I (works well when A close to identity or positive diag dominant)
-    // Better start: X_0 = A scaled to shrink the spectral radius.
-
-    // Find approximate starting point: scale A so largest element ~ 1
-    let max_elem = a.iter().fold(
-        F::zero(),
-        |acc, &x| if x.abs() > acc { x.abs() } else { acc },
-    );
-    let scale = if max_elem > F::epsilon() {
-        max_elem
-    } else {
-        F::one()
-    };
-    let a_scaled = a.mapv(|x| x / scale);
-    let scale_root = scale.powf(F::one() / p_f);
-
-    let max_iter = 200usize;
-    let tol = F::from(1e-12).expect("convert");
-    let p1 = p - 1;
-    let p1_f = F::from(p1).expect("convert");
-
-    let mut x = a_scaled.to_owned();
-
-    for _iter in 0..max_iter {
-        // x^{p-1}
-        let mut xp1 = Array2::<F>::eye(n);
-        for _ in 0..p1 {
-            xp1 = matmul(&xp1, &x)?;
-        }
-        let xp1_inv = crate::basic::inv(&xp1.view(), None).map_err(|e| {
-            LinalgError::ComputationError(format!(
-                "matrix_pth_root Newton inversion failed at iteration {_iter}: {e}"
-            ))
-        })?;
-        let ax_inv = matmul(&a_scaled, &xp1_inv)?;
-
-        let mut x_next = Array2::<F>::zeros((n, n));
-        for i in 0..n {
-            for j in 0..n {
-                x_next[[i, j]] = (p1_f * x[[i, j]] + ax_inv[[i, j]]) / p_f;
-            }
-        }
-
-        let mut diff_arr = Array2::<F>::zeros((n, n));
-        for i in 0..n {
-            for j in 0..n {
-                diff_arr[[i, j]] = x_next[[i, j]] - x[[i, j]];
-            }
-        }
-        let res = frobenius_norm(&diff_arr);
-        x = x_next;
-        if res < tol {
-            break;
-        }
-    }
-
-    // Unscale
-    let result = x.mapv(|v| v * scale_root);
-    Ok(result)
+    evaluate(a, |x| kernel::powm(x, 1.0 / f64::from(p)))
 }
 
 // ---------------------------------------------------------------------------
@@ -689,7 +550,9 @@ fn is_symmetric<F: AdvFloat>(a: &ArrayView2<F>) -> bool {
     if n != a.ncols() {
         return false;
     }
-    let eps = F::epsilon() * F::from(1000.0).expect("convert");
+    // relative to the matrix: an absolute bound takes every small matrix for symmetric
+    let size = a.iter().fold(F::zero(), |m, x| m.max(x.abs()));
+    let eps = F::epsilon() * F::from(1000.0).expect("convert") * size;
     for i in 0..n {
         for j in (i + 1)..n {
             if (a[[i, j]] - a[[j, i]]).abs() > eps {
@@ -721,10 +584,7 @@ fn reconstruct_symmetric<F: AdvFloat>(
 // Re-export for compatibility
 // ---------------------------------------------------------------------------
 
-/// Alias: matrix sign using Newton iteration (full implementation).
-///
-/// This replaces the partial implementation in `matrix_functions::special::signm`
-/// for non-diagonal matrices.
+/// Alias of [`matrix_sign`].
 ///
 /// See [`matrix_sign`] for full documentation.
 pub fn signm_newton<F: AdvFloat>(

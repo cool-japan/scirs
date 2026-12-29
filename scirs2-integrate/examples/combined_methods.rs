@@ -60,7 +60,7 @@ fn main() {
             Box::new(|x: ArrayView1<f64>| (-x[0] * x[0]).exp()),
             -2.0,
             2.0,
-            (PI).sqrt(),
+            PI.sqrt() * libm::erf(2.0),
         ),
         (
             "f(x) = x^3 * sin(x) over [0, 2π]",
@@ -68,7 +68,7 @@ fn main() {
             Box::new(|x: ArrayView1<f64>| x[0].powi(3) * x[0].sin()),
             0.0,
             2.0 * PI,
-            -6.0 * PI * PI,
+            12.0 * PI - (2.0 * PI).powi(3),
         ),
     ];
 

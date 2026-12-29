@@ -395,7 +395,7 @@ impl PerfectReconstructionFilterBank {
     fn kaiser_window(n: usize, length: usize, beta: f64) -> f64 {
         let arg = 2.0 * n as f64 / (length - 1) as f64 - 1.0;
         let i0_beta = Self::modified_bessel_i0(beta);
-        let i0_arg = Self::modified_bessel_i0((beta * (1.0 - arg * arg)).sqrt());
+        let i0_arg = Self::modified_bessel_i0(beta * (1.0 - arg * arg).sqrt());
         i0_arg / i0_beta
     }
 
@@ -405,34 +405,13 @@ impl PerfectReconstructionFilterBank {
             0.0
         } else {
             let i0_alpha = Self::modified_bessel_i0(alpha);
-            let i0_arg = Self::modified_bessel_i0((alpha * (1.0 - t * t)).sqrt());
+            let i0_arg = Self::modified_bessel_i0(alpha * (1.0 - t * t).sqrt());
             i0_arg / i0_alpha
         }
     }
 
-    /// Modified Bessel function I0 (approximation)
     fn modified_bessel_i0(x: f64) -> f64 {
-        if x.abs() < 3.75 {
-            let t = x / 3.75;
-            let t2 = t * t;
-            1.0 + 3.5156229 * t2
-                + 3.0899424 * t2.powi(2)
-                + 1.2067492 * t2.powi(3)
-                + 0.2659732 * t2.powi(4)
-                + 0.0360768 * t2.powi(5)
-                + 0.0045813 * t2.powi(6)
-        } else {
-            let t = 3.75 / x.abs();
-            let exp_term = x.abs().exp();
-            exp_term
-                * (0.39894228 + 0.01328592 * t + 0.00225319 * t.powi(2) - 0.00157565 * t.powi(3)
-                    + 0.00916281 * t.powi(4)
-                    - 0.02057706 * t.powi(5)
-                    + 0.02635537 * t.powi(6)
-                    - 0.01647633 * t.powi(7)
-                    + 0.00392377 * t.powi(8))
-                / x.abs().sqrt()
-        }
+        crate::window::families::exponential::modified_bessel_i0(x)
     }
 
     /// Create polyphase decomposition matrix

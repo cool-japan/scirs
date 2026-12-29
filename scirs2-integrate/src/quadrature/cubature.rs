@@ -3,6 +3,8 @@
 
 use super::gaussian::gauss_legendre;
 use crate::error::{IntegrateError, IntegrateResult};
+use scirs2_core::random::digital_net::DigitalNet;
+use scirs2_core::random::{rngs::StdRng, SeedableRng};
 use std::f64::consts::PI;
 
 // ---------------------------------------------------------------------------
@@ -120,11 +122,6 @@ where
         ));
     }
     let dim = bounds.len();
-    if dim > 21 {
-        return Err(IntegrateError::ValueError(
-            "quasi_monte_carlo: dim must be <= 21".to_string(),
-        ));
-    }
     for (i, &(a, b)) in bounds.iter().enumerate() {
         if a >= b {
             return Err(IntegrateError::ValueError(format!(
@@ -142,17 +139,21 @@ where
     let widths: Vec<f64> = bounds.iter().map(|&(a, b)| b - a).collect();
     let volume: f64 = widths.iter().product();
 
-    // Two separate Sobol sequences for error estimation
-    let mut sobol1 = SobolSeq::new(dim);
-    let mut sobol2 = SobolSeq::new_scrambled(dim, 0xDEAD_BEEF);
+    // Two independent scramblings of the Sobol sequence for error estimation
+    let mut sobol1 =
+        DigitalNet::sobol(dim).map_err(|e| IntegrateError::ValueError(e.to_string()))?;
+    let mut sobol2 = sobol1.clone();
+    let mut rng = StdRng::seed_from_u64(0xDEAD_BEEF);
+    sobol1.scramble(&mut rng);
+    sobol2.scramble(&mut rng);
 
     let mut sum1 = 0.0_f64;
     let mut sum2 = 0.0_f64;
     let mut point = vec![0.0_f64; dim];
 
-    for _ in 0..n_samples {
-        let p1 = sobol1.next_point();
-        let p2 = sobol2.next_point();
+    for index in 0..n_samples as u64 {
+        let p1 = sobol1.point(index);
+        let p2 = sobol2.point(index);
 
         for d in 0..dim {
             point[d] = lows[d] + widths[d] * p1[d];
@@ -169,7 +170,7 @@ where
     let est1 = volume * sum1 / nf;
     let est2 = volume * sum2 / nf;
     let estimate = (est1 + est2) / 2.0;
-    let std_error = (est1 - est2).abs() / 2.0_f64.sqrt();
+    let std_error = (est1 - est2).abs() / 2.0;
 
     Ok((estimate, std_error))
 }
@@ -694,148 +695,6 @@ impl LcgRng {
         // Map to [0, 1)
         (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
     }
-}
-
-/// Sobol low-discrepancy sequence generator (up to dimension 21).
-///
-/// Based on the Gray-code implementation with built-in direction numbers.
-struct SobolSeq {
-    dim: usize,
-    // Direction numbers: v[dim][max_bit]
-    v: Vec<Vec<u32>>,
-    // Current point (integer representation)
-    x: Vec<u32>,
-    // Scramble mask (per dimension)
-    scramble: Vec<u32>,
-    // Count of generated points
-    count: u32,
-}
-
-impl SobolSeq {
-    fn new(dim: usize) -> Self {
-        Self::new_scrambled(dim, 0)
-    }
-
-    fn new_scrambled(dim: usize, seed: u32) -> Self {
-        let v = sobol_direction_numbers(dim);
-        let scramble: Vec<u32> = (0..dim)
-            .map(|d| {
-                // simple hash for scramble
-                let mut h = seed.wrapping_mul(0x9e3779b9).wrapping_add(d as u32);
-                h ^= h >> 16;
-                h = h.wrapping_mul(0x45d9f3b);
-                h ^= h >> 16;
-                h
-            })
-            .collect();
-        let x = vec![0u32; dim];
-        Self {
-            dim,
-            v,
-            x,
-            scramble,
-            count: 0,
-        }
-    }
-
-    fn next_point(&mut self) -> Vec<f64> {
-        let c = self.count.trailing_zeros() as usize;
-        let max_bit = self.v[0].len();
-        let c = c.min(max_bit - 1);
-
-        for d in 0..self.dim {
-            self.x[d] ^= self.v[d][c];
-        }
-        self.count += 1;
-
-        let scale = 1.0 / (1u64 << 32) as f64;
-        self.x
-            .iter()
-            .zip(self.scramble.iter())
-            .map(|(&xi, &sc)| (xi ^ sc) as f64 * scale)
-            .collect()
-    }
-}
-
-/// Built-in Sobol direction numbers (Joe & Kuo 2010, first 21 dimensions).
-fn sobol_direction_numbers(dim: usize) -> Vec<Vec<u32>> {
-    // 32 bits per dimension; direction numbers in standard form
-    // Dimension 0 is the identity (all 1/2, 1/4, 1/8, ...)
-    let max_bit = 32usize;
-
-    // Pre-computed primitive polynomials and initial direction numbers
-    // for dimensions 1..21 (dimension 0 is trivial).
-    // Source: Joe & Kuo, "Constructing Sobol sequences with better
-    // two-dimensional projections", SIAM J. Sci. Comput. 30(5), 2008.
-    let poly_s: [u32; 21] = [
-        1, 1, 2, 3, 3, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7,
-    ];
-    let m_init: [&[u32]; 21] = [
-        &[1],
-        &[1, 1],
-        &[1, 3, 7],
-        &[1, 1, 5],
-        &[1, 3, 1, 1],
-        &[1, 1, 3, 7],
-        &[1, 3, 3, 9, 9],
-        &[1, 3, 7, 13, 3],
-        &[1, 1, 5, 11, 27],
-        &[1, 3, 5, 1, 15],
-        &[1, 1, 7, 3, 29],
-        &[1, 3, 7, 7, 21, 9],
-        &[1, 1, 1, 9, 23, 37],
-        &[1, 3, 3, 5, 19, 33],
-        &[1, 1, 3, 13, 11, 7],
-        &[1, 1, 7, 13, 25, 5, 49],
-        &[1, 3, 5, 11, 7, 11, 19],
-        &[1, 1, 1, 3, 13, 11, 37],
-        &[1, 3, 1, 15, 21, 3, 21],
-        &[1, 3, 3, 9, 31, 13, 9],
-        &[1, 1, 5, 5, 3, 3, 17, 27],
-    ];
-
-    let d = dim.min(21);
-    let mut v_all: Vec<Vec<u32>> = Vec::with_capacity(d);
-
-    for dd in 0..d {
-        let mut v = vec![0u32; max_bit];
-        if dd == 0 {
-            // Dimension 0: v[i] = 1 << (31 - i)
-            for i in 0..max_bit {
-                v[i] = 1u32 << (31 - i);
-            }
-        } else {
-            let idx = dd - 1;
-            let s = poly_s[idx] as usize;
-            let m = m_init[idx];
-            // Initial direction numbers
-            for i in 0..s.min(m.len()).min(max_bit) {
-                v[i] = m[i] << (31 - i);
-            }
-            // Recurrence to fill remaining
-            // Polynomial coefficients (the polynomial is implicitly degree s)
-            for i in s..max_bit {
-                let mut new_v = v[i - s];
-                new_v ^= new_v >> s;
-                // Apply intermediate terms
-                for k in 1..s {
-                    // Check bit k-1 of the polynomial representation
-                    let poly_coeff = if k < 32 {
-                        (poly_s[idx] >> (k - 1)) & 1
-                    } else {
-                        0
-                    };
-                    if poly_coeff == 1 {
-                        new_v ^= v[i - k];
-                    }
-                }
-                v[i] = new_v;
-            }
-        }
-        v_all.push(v);
-    }
-
-    v_all
 }
 
 // ---------------------------------------------------------------------------

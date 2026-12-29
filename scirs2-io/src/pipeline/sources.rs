@@ -10,7 +10,7 @@
 //! | [`StreamSource`]  | Kafka-like channel-based message consumption    |
 //! | [`GeneratorSource`]| Produce data from a user closure               |
 //!
-//! `DatabaseSource` uses `oxisql-sqlite-compat` (Pure Rust SQLite via Limbo engine)
+//! `DatabaseSource` uses `oxisql-sqlite-compat` (SQLite in pure Rust)
 //! with a sync/async bridge via `tokio::task::block_in_place` / a fresh `Runtime`.
 
 #![allow(missing_docs)]

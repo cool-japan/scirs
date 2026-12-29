@@ -8,7 +8,7 @@ use crate::ndarray_ext::NdArrayView;
 use crate::op::{ComputeContext, GradientContext, Op, OpError};
 use crate::tensor::Tensor;
 use crate::Float;
-use scirs2_core::ndarray::{Array, IxDyn, SliceInfo, SliceInfoElem};
+use scirs2_core::ndarray::{Array, Axis, IxDyn, Slice, SliceInfo, SliceInfoElem};
 use std::sync::{LazyLock, Mutex};
 
 /// Cache for storing reshape operation metadata
@@ -357,9 +357,14 @@ impl<F: Float> Op<F> for EfficientSliceBackwardOp {
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        // Second-order gradients through this scatter are not needed.
+        // Only the shape of the first input is used.
+        let part = Tensor::builder(ctx.graph())
+            .append_input(ctx.output_grad(), false)
+            .build(EfficientSliceOp {
+                slices: self.slices.clone(),
+            });
         ctx.append_input_grad(0, None);
-        ctx.append_input_grad(1, None);
+        ctx.append_input_grad(1, Some(part));
     }
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {
@@ -425,26 +430,14 @@ impl<F: Float> Op<F> for EfficientConcatOp {
         let concat_size: usize = inputs.iter().map(|input| input.shape()[axis]).sum();
         outputshape[axis] = concat_size;
 
-        // Create output array
         let mut output = Array::<F, IxDyn>::zeros(IxDyn(&outputshape));
-
-        // Copy data from each input
-        let mut current_offset = 0;
+        let mut start = 0;
         for input in inputs {
-            let input_size = input.shape()[axis];
-
-            // Create slice for where to place this input
-            let mut slice_start = vec![0; outputshape.len()];
-            let mut slice_end = outputshape.clone();
-
-            slice_start[axis] = current_offset;
-            slice_end[axis] = current_offset + input_size;
-
-            // Use a simple approach for copying - in a full implementation,
-            // this would be optimized for contiguous memory operations
-            copy_slice_data(&mut output, &input, &slice_start, &slice_end, axis);
-
-            current_offset += input_size;
+            let end = start + input.shape()[axis];
+            output
+                .slice_axis_mut(Axis(axis), Slice::from(start..end))
+                .assign(&input);
+            start = end;
         }
 
         ctx.append_output(output);
@@ -452,46 +445,18 @@ impl<F: Float> Op<F> for EfficientConcatOp {
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        let _gy = ctx.output_grad();
-
-        // Get inputs count before borrowing mutably
-        let num_inputs = ctx.inputs().len();
-        let graph = ctx.graph();
-
-        // Split the gradient back to each input
-        for i in 0..num_inputs {
-            let input = ctx.input(i);
-            let inputshape = crate::tensor_ops::shape(input);
-
-            // Create a slice of the gradient for this input
-            // For now, use a simplified approach
-            let grad_slice = crate::tensor_ops::zeros(&inputshape, graph);
-
-            ctx.append_input_grad(i, Some(grad_slice));
+        let inputs = ctx.inputs().len();
+        for index in 0..inputs {
+            let mut builder = Tensor::builder(ctx.graph()).append_input(ctx.output_grad(), false);
+            for i in 0..inputs {
+                builder = builder.append_input(ctx.input(i), false);
+            }
+            let part = builder.build(crate::tensor_ops::array_ops::ConcatGrad {
+                axis: self.axis as isize,
+                index,
+            });
+            ctx.append_input_grad(index, Some(part));
         }
-    }
-}
-
-/// Helper function to copy slice data efficiently
-#[allow(dead_code)]
-fn copy_slice_data<F: Float>(
-    output: &mut Array<F, IxDyn>,
-    input: &NdArrayView<F>,
-    _slice_start: &[usize],
-    _slice_end: &[usize],
-    _axis: usize,
-) {
-    // This is a simplified implementation
-    // In practice, this would use optimized memory copying operations
-
-    // For now, just copy element by element
-    // This would be replaced with vectorized operations in a full implementation
-    let input_iter = input.iter();
-
-    // Skip to the correct position and copy elements
-    // This is highly simplified - real implementation would handle multi-dimensional slicing properly
-    for (&input_val, output_val) in input_iter.zip(output.iter_mut()) {
-        *output_val = input_val;
     }
 }
 
@@ -568,26 +533,21 @@ pub fn efficient_concat<'g, F: Float>(tensors: &[&Tensor<'g, F>], axis: usize) -
     })
 }
 
-/// Efficient transpose operation with cache-friendly memory access
+/// Transposition: axis `i` of the result is axis `axes[i]` of the tensor. Without `axes` the tensor
+/// must be a matrix, whose rows and columns change places.
 #[allow(dead_code)]
 pub fn efficient_transpose<'g, F: Float>(
     tensor: &Tensor<'g, F>,
-    _axes: Option<&[usize]>,
+    axes: Option<&[usize]>,
 ) -> Tensor<'g, F> {
-    // For now, use the standard transpose operation
-    // In a full implementation, this would be optimized for cache efficiency
-    // We'll simplify this to just use the default transpose
-    let g = tensor.graph();
+    let axes: Vec<F> = axes
+        .unwrap_or(&[1, 0])
+        .iter()
+        .map(|&axis| F::from(axis).unwrap_or_else(F::nan))
+        .collect();
     let axes_tensor = crate::tensor_ops::convert_to_tensor(
-        scirs2_core::ndarray::Array::from_shape_vec(
-            scirs2_core::ndarray::IxDyn(&[2]),
-            vec![
-                F::from(1).expect("Failed to convert constant to float"),
-                F::from(0).expect("Failed to convert constant to float"),
-            ],
-        )
-        .expect("Failed to reshape"),
-        g,
+        scirs2_core::ndarray::Array1::from(axes),
+        tensor.graph(),
     );
     crate::tensor_ops::transpose(tensor, &axes_tensor)
 }

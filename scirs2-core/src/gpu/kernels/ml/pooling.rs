@@ -115,10 +115,9 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> input: array<f32>;
-@group(0) @binding(2) var<storage, write> output: array<f32>;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
 
 @compute @workgroup_size(16, 16)
-#[allow(dead_code)]
 fn max_pool2d(
     @builtin(global_invocation_id) global_id: vec3<u32>
 ) {
@@ -160,6 +159,7 @@ fn max_pool2d(
 #include <metal_stdlib>
 using namespace metal;
 
+// threads_per_threadgroup: 16 16 1
 kernel void max_pool2d(
     const device float* input [[buffer(0)]],
     device float* output [[buffer(1)]],
@@ -210,8 +210,9 @@ kernel void max_pool2d(
 
         // OpenCL kernel for max pooling
         let opencl_source = r#"
+__attribute__((reqd_work_group_size(16, 16, 1)))
 __kernel void max_pool2d(
-    __global const float* input__global float* output,
+    __global const float* input, __global float* output,
     const int batch_size,
     const int channels,
     const int input_height,
@@ -389,11 +390,8 @@ extern "C" __global__ void avg_pool2d(
 "#
         .to_string();
 
-        // Similar implementations for other backends...
-        // For brevity, I'll include shorter versions
         let wgpu_source = r#"
 // WebGPU average pooling implementation
-// Similar structure to max pooling but computing average instead of max
 struct Uniforms {
     batch_size: u32,
     channels: u32,
@@ -409,34 +407,47 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> input: array<f32>;
-@group(0) @binding(2) var<storage, write> output: array<f32>;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
 
 @compute @workgroup_size(16, 16)
-#[allow(dead_code)]
-fn avg_pool2d(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    // Implementation similar to max pooling but computing average
+fn avg_pool2d(
+    @builtin(global_invocation_id) global_id: vec3<u32>
+) {
+    let batch_idx = global_id.z;
+    let channel_idx = global_id.y % uniforms.channels;
+    let out_y = global_id.x;
+    let out_x = global_id.y / uniforms.channels;
+
+    if (batch_idx >= uniforms.batch_size || channel_idx >= uniforms.channels || 
+        out_y >= uniforms.output_height || out_x >= uniforms.output_width) {
+        return;
+    }
+
+    let input_offset = ((batch_idx * uniforms.channels + channel_idx) * uniforms.input_height) * uniforms.input_width;
+    let output_offset = ((batch_idx * uniforms.channels + channel_idx) * uniforms.output_height) * uniforms.output_width;
+
+    let start_y = out_y * uniforms.stride_y;
+    let start_x = out_x * uniforms.stride_x;
+    let end_y = min(start_y + uniforms.pool_height, uniforms.input_height);
+    let end_x = min(start_x + uniforms.pool_width, uniforms.input_width);
+
+    var sum = 0.0;
+
+    for (var y = start_y; y < end_y; y = y + 1u) {
+        for (var x = start_x; x < end_x; x = x + 1u) {
+            let input_idx = input_offset + y * uniforms.input_width + x;
+            sum = sum + input[input_idx];
+        }
+    }
+
+    let output_idx = output_offset + out_y * uniforms.output_width + out_x;
+    output[output_idx] = sum / f32((end_y - start_y) * (end_x - start_x));
 }
 "#
         .to_string();
 
-        let metal_source = r#"
-// Metal average pooling implementation
-#include <metal_stdlib>
-using namespace metal;
-
-kernel void avg_pool2d(/* parameters similar to max pooling */) {
-    // Implementation similar to max pooling but computing average
-}
-"#
-        .to_string();
-
-        let opencl_source = r#"
-// OpenCL average pooling implementation
-__kernel void avg_pool2d(/* parameters similar to max pooling */) {
-    // Implementation similar to max pooling but computing average
-}
-"#
-        .to_string();
+        // Metal and OpenCL have no implementation yet.
+        let (metal_source, opencl_source) = (String::new(), String::new());
 
         // ROCm (HIP) kernel - similar to CUDA
         let rocm_source = cuda_source.clone();

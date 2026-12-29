@@ -22,7 +22,9 @@ use std::fmt::Debug;
 /// * `x` - Sample times (must be sorted increasingly)
 /// * `y` - Signal values corresponding to sample times
 /// * `freqs` - Array of frequencies to evaluate (if None, automatic frequency selection is used)
-/// * `normalization` - Normalization method ('standard', 'model', 'log', or 'psd')
+/// * `normalization` - Normalization method. With `P` = the share of the squares of the data that the
+///   oscillation explains (0 to 1): 'standard' is `P`, 'model' is `P / (1 - P)`, 'log' is
+///   `-ln(1 - P)`, and 'psd' is `P n / 2` for `n` samples
 /// * `center_data` - If true, subtract the mean from the signal
 /// * `fit_mean` - If true, include a constant offset in the model
 /// * `nyquist_factor` - Factor determining the maximum frequency (default: 1)
@@ -392,9 +394,9 @@ impl std::str::FromStr for AutoFreqMethod {
 enum NormalizationMethod {
     /// Normalize by the residual variance of the data
     Standard,
-    /// Normalize by the sum of squares of the data
+    /// Normalize by the squares that the oscillation does not explain
     Model,
-    /// Return the logarithm of the standard normalization
+    /// Return the negative logarithm of the share that the oscillation does not explain
     Log,
     /// Normalize by the noise power (suitable for power spectral density)
     Psd,
@@ -525,146 +527,59 @@ fn _lombscargle_impl(
     let n_freqs = frequency.len();
 
     // Center the _data if requested
-    let (y_centered, y_mean) = if center_data {
+    let mean = y.sum() / n_samples as f64;
+    let y = if center_data { y - mean } else { y.clone() };
+
+    // Sum of squares that the model without an oscillation leaves
+    let reference: f64 = if fit_mean {
         let mean = y.sum() / n_samples as f64;
-        (y - mean, mean)
+        y.iter().map(|y| (y - mean).powi(2)).sum()
     } else {
-        (y.clone(), 0.0)
+        y.iter().map(|y| y * y).sum()
     };
-
-    // Initialize the periodogram array
-    let mut power = Array1::zeros(n_freqs);
-
-    // Calculate the weighted sum of y^2
-    let y2_sum = y_centered.iter().map(|&y| y * y).sum::<f64>();
-
-    if y2_sum == 0.0 {
+    if reference == 0.0 {
         return Err(SignalError::ValueError(
             "All _data values are identical".to_string(),
         ));
     }
 
-    // Compute the periodogram for each frequency
-    for (i, &freq) in frequency.iter().enumerate() {
+    let mut power = Array1::zeros(n_freqs);
+    for (p, &freq) in power.iter_mut().zip(frequency) {
+        // Orthonormal basis of the model: constant, cosine, sine
         let omega = 2.0 * PI * freq;
-
-        // Calculate tau for this frequency
-        let (s2omega, c2omega) = t
-            .iter()
-            .map(|&ti| {
-                let s = (2.0 * omega * ti).sin();
-                let c = (2.0 * omega * ti).cos();
-                (s, c)
-            })
-            .fold((0.0, 0.0), |acc, (s, c)| (acc.0 + s, acc.1 + c));
-
-        let tau = 0.5 * (s2omega / c2omega).atan2(1.0);
-
-        // Calculate the trigonometric terms
-        let (mut c_tau, mut s_tau) = (0.0, 0.0);
-        let (mut c_tau2, mut s_tau2) = (0.0, 0.0);
-        let mut _cs_tau = 0.0;
-
-        for (ti, &yi) in t.iter().zip(y_centered.iter()) {
-            let c = (omega * ti - tau).cos();
-            let s = (omega * ti - tau).sin();
-
-            c_tau += yi * c;
-            s_tau += yi * s;
-            c_tau2 += c * c;
-            s_tau2 += s * s;
-            _cs_tau += c * s;
+        let start = t[0];
+        let columns = [
+            fit_mean.then(|| Array1::ones(n_samples)),
+            Some(t.mapv(|t| (omega * (t - start)).cos())),
+            Some(t.mapv(|t| (omega * (t - start)).sin())),
+        ];
+        let mut basis: Vec<Array1<f64>> = Vec::with_capacity(3);
+        let mut explained = 0.0;
+        for (index, column) in columns.into_iter().enumerate() {
+            let Some(mut column) = column else { continue };
+            for _ in 0..2 {
+                for q in &basis {
+                    let r = q.dot(&column);
+                    column.scaled_add(-r, q);
+                }
+            }
+            let norm = column.dot(&column).sqrt();
+            // At multiples of the Nyquist frequency, the sine is zero at all sample times
+            if norm > 1e-10 * (n_samples as f64).sqrt() {
+                column /= norm;
+                if index > 0 {
+                    explained += column.dot(&y).powi(2);
+                }
+                basis.push(column);
+            }
         }
-
-        // Compute the periodogram value based on the normalization method
-        let p = match normalization {
-            NormalizationMethod::Standard => {
-                // Compute the generalized Lomb-Scargle periodogram
-                if fit_mean {
-                    // Include a constant offset (_mean) in the model
-                    let y_dot_h = y_centered.iter().sum::<f64>();
-                    let h_dot_h = n_samples as f64;
-
-                    // Calculate YY = sum(y^2)
-                    let yy = y_centered.iter().map(|&y| y * y).sum::<f64>();
-
-                    // Calculate the numerator
-                    let n1 = c_tau * c_tau / c_tau2;
-                    let n2 = s_tau * s_tau / s_tau2;
-
-                    // Compute the final power value
-                    (n1 + n2) / (yy - y_dot_h * y_dot_h / h_dot_h)
-                } else {
-                    // Standard Lomb-Scargle periodogram (no constant offset)
-                    (c_tau * c_tau / c_tau2 + s_tau * s_tau / s_tau2) / y2_sum
-                }
-            }
-            NormalizationMethod::Model => {
-                // Normalize by the model chi-squared (Baluev 2008)
-                if fit_mean {
-                    let y_dot_h = y_centered.iter().sum::<f64>();
-                    let h_dot_h = n_samples as f64;
-
-                    // Calculate YY = sum(y^2)
-                    let yy = y_centered.iter().map(|&y| y * y).sum::<f64>();
-
-                    // Compute the model chi-squared
-                    let denominator = yy - y_dot_h * y_dot_h / h_dot_h;
-
-                    // Calculate the numerator
-                    let n1 = c_tau * c_tau / c_tau2;
-                    let n2 = s_tau * s_tau / s_tau2;
-
-                    // Compute the final power value
-                    1.0 - (denominator - (n1 + n2)) / denominator
-                } else {
-                    1.0 - (y2_sum - (c_tau * c_tau / c_tau2 + s_tau * s_tau / s_tau2)) / y2_sum
-                }
-            }
-            NormalizationMethod::Log => {
-                // Return the logarithm of the standard normalization
-                let standard = if fit_mean {
-                    let y_dot_h = y_centered.iter().sum::<f64>();
-                    let h_dot_h = n_samples as f64;
-
-                    // Calculate YY = sum(y^2)
-                    let yy = y_centered.iter().map(|&y| y * y).sum::<f64>();
-
-                    // Calculate the numerator
-                    let n1 = c_tau * c_tau / c_tau2;
-                    let n2 = s_tau * s_tau / s_tau2;
-
-                    // Compute the final power value
-                    (n1 + n2) / (yy - y_dot_h * y_dot_h / h_dot_h)
-                } else {
-                    (c_tau * c_tau / c_tau2 + s_tau * s_tau / s_tau2) / y2_sum
-                };
-
-                standard.ln()
-            }
-            NormalizationMethod::Psd => {
-                // Normalize for a power spectral density (Horne & Baliunas 1986)
-                if fit_mean {
-                    let y_dot_h = y_centered.iter().sum::<f64>();
-                    let h_dot_h = n_samples as f64;
-
-                    // Calculate YY = sum(y^2)
-                    let yy = y_centered.iter().map(|&y| y * y).sum::<f64>();
-
-                    // Calculate the numerator
-                    let n1 = c_tau * c_tau / c_tau2;
-                    let n2 = s_tau * s_tau / s_tau2;
-
-                    // Compute the final power value
-                    0.5 * n_samples as f64 * (n1 + n2) / (yy - y_dot_h * y_dot_h / h_dot_h)
-                } else {
-                    0.5 * n_samples as f64 * (c_tau * c_tau / c_tau2 + s_tau * s_tau / s_tau2)
-                        / y2_sum
-                }
-            }
+        let standard = (explained / reference).min(1.0);
+        *p = match normalization {
+            NormalizationMethod::Standard => standard,
+            NormalizationMethod::Model => standard / (1.0 - standard),
+            NormalizationMethod::Log => -(-standard).ln_1p(),
+            NormalizationMethod::Psd => 0.5 * n_samples as f64 * standard,
         };
-
-        power[i] = p;
     }
 
     Ok(power)

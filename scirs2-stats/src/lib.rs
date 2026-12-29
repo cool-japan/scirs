@@ -18,8 +18,8 @@
 //!
 //! ## 🎯 Key Features
 //!
-//! - **SciPy Compatibility**: Drop-in replacement for `scipy.stats` with familiar APIs
-//! - **100+ Distributions**: Continuous, discrete, and multivariate distributions
+//! - **Modeled after SciPy**: names and results follow `scipy.stats`; the arguments follow Rust
+//! - **Distributions**: Continuous, discrete, and multivariate distributions
 //! - **Hypothesis Testing**: Parametric and non-parametric tests with exact p-values
 //! - **Regression Models**: Linear, ridge, lasso, elastic net, and robust regression
 //! - **Advanced Methods**: Bayesian inference, MCMC, survival analysis, mixture models
@@ -31,7 +31,7 @@
 //! | SciRS2 Module | SciPy Equivalent | Description |
 //! |---------------|------------------|-------------|
 //! | Descriptive | `scipy.stats.describe` | Mean, median, variance, skewness, kurtosis |
-//! | Distributions | `scipy.stats.*` | 100+ probability distributions (Normal, Poisson, etc.) |
+//! | Distributions | `scipy.stats.*` | Probability distributions (Normal, Poisson, etc.) |
 //! | Tests | `scipy.stats.ttest_*` | t-tests, ANOVA, chi-square, normality tests |
 //! | Correlation | `scipy.stats.pearsonr` | Pearson, Spearman, Kendall tau correlations |
 //! | Regression | `scipy.stats.linregress` | Linear, regularized, and robust regression |
@@ -46,7 +46,7 @@
 //! Add to your `Cargo.toml`:
 //! ```toml
 //! [dependencies]
-//! scirs2-stats = "0.6.7"
+//! scirs2-stats = "0.6.8"
 //! ```
 //!
 //! ```rust
@@ -183,18 +183,6 @@
 //! └── QMC & Sampling (Sobol, Halton, Latin hypercube, bootstrap)
 //! ```
 //!
-//! ## 📊 Performance
-//!
-//! | Operation | Size | Pure Rust | SIMD | Parallel | Streaming |
-//! |-----------|------|-----------|------|----------|-----------|
-//! | Mean | 10M | 15ms | 3ms | 2ms | 1.8ms |
-//! | Variance | 10M | 28ms | 5ms | 3ms | 2.5ms |
-//! | Correlation | 10k×10k | 1.2s | 180ms | 50ms | N/A |
-//! | t-test | 10k samples | 8ms | 2ms | 1.5ms | N/A |
-//! | KDE | 10k points | 450ms | 85ms | 25ms | N/A |
-//!
-//! **Note**: Benchmarks on AMD Ryzen 9 5950X. SIMD uses AVX2, Parallel uses 16 threads.
-//!
 //! ## 🔗 Integration
 //!
 //! - **scirs2-linalg**: Matrix operations for multivariate statistics
@@ -204,8 +192,8 @@
 //!
 //! ## 🔒 Version Information
 //!
-//! - **Version**: 0.6.7
-//! - **Release Date**: 2026-12-26
+//! - **Version**: 0.6.8
+//! - **Release Date**: 2026-12-29
 //! - **MSRV** (Minimum Supported Rust Version): 1.70.0
 //! - **Documentation**: [docs.rs/scirs2-stats](https://docs.rs/scirs2-stats)
 //! - **Repository**: [github.com/cool-japan/scirs](https://github.com/cool-japan/scirs)

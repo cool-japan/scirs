@@ -24,6 +24,7 @@
 use std::collections::{HashMap, HashSet};
 
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+use scirs2_core::numeric::matrix_functions::symmetric_eigen;
 
 use crate::causal_graph::dag::CausalDAG;
 use crate::error::{StatsError, StatsResult};
@@ -877,8 +878,8 @@ fn whiten(data: ArrayView2<f64>) -> StatsResult<(Array2<f64>, Array2<f64>)> {
     }
     cov.mapv_inplace(|x| x / n as f64);
 
-    // Eigendecomposition via Jacobi iteration (simple, correct for moderate p)
-    let (eigvals, eigvecs) = jacobi_eigen(cov.view(), 100)?;
+    let (eigvals, eigvecs) = symmetric_eigen(&cov.view())
+        .map_err(|e| StatsError::ComputationError(format!("Eigenvalues: {e}")))?;
 
     // W = D^{-1/2} V'  (whitening matrix)
     let mut w = Array2::<f64>::zeros((p, p));
@@ -903,58 +904,6 @@ fn whiten(data: ArrayView2<f64>) -> StatsResult<(Array2<f64>, Array2<f64>)> {
         }
     }
     Ok((xw, w))
-}
-
-/// One-sided Jacobi eigendecomposition (symmetric matrix).
-fn jacobi_eigen(a: ArrayView2<f64>, max_iter: usize) -> StatsResult<(Array1<f64>, Array2<f64>)> {
-    let n = a.nrows();
-    let mut d = a.to_owned();
-    let mut v = Array2::<f64>::eye(n);
-    for _ in 0..max_iter {
-        // Find largest off-diagonal
-        let mut max_val = 0.0_f64;
-        let (mut p, mut q) = (0, 1);
-        for i in 0..n {
-            for j in (i + 1)..n {
-                if d[[i, j]].abs() > max_val {
-                    max_val = d[[i, j]].abs();
-                    p = i;
-                    q = j;
-                }
-            }
-        }
-        if max_val < 1e-12 {
-            break;
-        }
-        let theta = if (d[[p, p]] - d[[q, q]]).abs() < 1e-12 {
-            std::f64::consts::FRAC_PI_4
-        } else {
-            0.5 * ((2.0 * d[[p, q]]) / (d[[q, q]] - d[[p, p]])).atan()
-        };
-        let (s, c) = theta.sin_cos();
-        // Update D and V
-        let (dpp, dqq, dpq) = (d[[p, p]], d[[q, q]], d[[p, q]]);
-        d[[p, p]] = c * c * dpp - 2.0 * s * c * dpq + s * s * dqq;
-        d[[q, q]] = s * s * dpp + 2.0 * s * c * dpq + c * c * dqq;
-        d[[p, q]] = 0.0;
-        d[[q, p]] = 0.0;
-        for k in 0..n {
-            if k != p && k != q {
-                let dpk = d[[p, k]];
-                let dqk = d[[q, k]];
-                d[[p, k]] = c * dpk - s * dqk;
-                d[[k, p]] = d[[p, k]];
-                d[[q, k]] = s * dpk + c * dqk;
-                d[[k, q]] = d[[q, k]];
-            }
-            let vpk = v[[k, p]];
-            let vqk = v[[k, q]];
-            v[[k, p]] = c * vpk - s * vqk;
-            v[[k, q]] = s * vpk + c * vqk;
-        }
-    }
-    let eigvals: Array1<f64> = (0..n).map(|i| d[[i, i]]).collect();
-    Ok((eigvals, v))
 }
 
 /// Simplified FastICA (deflation, neg-entropy approximation).

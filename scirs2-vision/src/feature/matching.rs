@@ -1094,8 +1094,8 @@ fn estimate_homography(src_points: &[[f32; 2]], dstpoints: &[[f32; 2]]) -> Resul
     }
 
     // Solve for homography using SVD via eigenvalue decomposition of A^T*A
-    let ata = compute_ata(&a);
-    let h_vec = find_smallest_eigenvector_homography(&ata)?;
+    let h_vec = crate::null_vector::null_vector(&a.mapv(f64::from).view())?;
+    let h_vec: Vec<f32> = h_vec.iter().map(|x| *x as f32).collect();
 
     // Reshape to 3x3 matrix
     let mut h_norm = Array2::from_shape_vec((3, 3), h_vec)
@@ -1361,83 +1361,19 @@ fn normalize_points(points: &[[f32; 2]]) -> (Vec<[f32; 2]>, Array2<f32>) {
     (normalized, transform)
 }
 
-/// Compute A^T * A for homography estimation
-#[allow(dead_code)]
-fn compute_ata(a: &Array2<f32>) -> Array2<f32> {
-    let (m, n) = a.dim();
-    let mut ata = Array2::zeros((n, n));
-
-    for i in 0..n {
-        for j in 0..n {
-            for k in 0..m {
-                ata[[i, j]] += a[[k, i]] * a[[k, j]];
-            }
-        }
-    }
-
-    ata
-}
-
-/// Find smallest eigenvector for homography estimation using power iteration
-#[allow(dead_code)]
-fn find_smallest_eigenvector_homography(matrix: &Array2<f32>) -> Result<Vec<f32>> {
-    let n = matrix.shape()[0];
-    let mut v = vec![1.0; n];
-    v[n - 1] = 1.0; // Bias toward the last element
-
-    // Normalize
-    let mut norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    for val in &mut v {
-        *val /= norm;
-    }
-
-    // Power iteration to find smallest eigenvalue
-    for _ in 0..100 {
-        let mut mv = vec![0.0; n];
-        for i in 0..n {
-            for j in 0..n {
-                mv[i] += matrix[[i, j]] * v[j];
-            }
-        }
-
-        // Compute Rayleigh quotient
-        let mut rayleigh = 0.0;
-        for i in 0..n {
-            rayleigh += v[i] * mv[i];
-        }
-
-        // Inverse iteration for smallest eigenvalue
-        for i in 0..n {
-            v[i] = mv[i] - rayleigh * v[i];
-        }
-
-        // Renormalize
-        norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-        if norm < 1e-10 {
-            break;
-        }
-
-        for val in &mut v {
-            *val /= norm;
-        }
-    }
-
-    Ok(v)
-}
-
 /// Compute 3x3 matrix inverse
 #[allow(dead_code)]
 fn matrix_inverse_3x3(matrix: &Array2<f32>) -> Result<Array2<f32>> {
     let m = matrix;
-    let det = m[[0, 0]] * (m[[1, 1]] * m[[2, 2]] - m[[1, 2]] * m[[2, 1]])
-        - m[[0, 1]] * (m[[1, 0]] * m[[2, 2]] - m[[1, 2]] * m[[2, 0]])
-        + m[[0, 2]] * (m[[1, 0]] * m[[2, 1]] - m[[1, 1]] * m[[2, 0]]);
-
-    if det.abs() < 1e-10 {
+    let Some(det) = scirs2_core::numeric::small_matrix::det3([
+        [m[[0, 0]], m[[0, 1]], m[[0, 2]]],
+        [m[[1, 0]], m[[1, 1]], m[[1, 2]]],
+        [m[[2, 0]], m[[2, 1]], m[[2, 2]]],
+    ]) else {
         return Err(VisionError::OperationError(
             "Matrix is singular".to_string(),
         ));
-    }
+    };
 
     let mut inv = Array2::zeros((3, 3));
     inv[[0, 0]] = (m[[1, 1]] * m[[2, 2]] - m[[1, 2]] * m[[2, 1]]) / det;
@@ -1585,8 +1521,8 @@ fn estimate_fundamental_matrix(
     }
 
     // Solve using SVD approximation
-    let ata = compute_ata(&a);
-    let f_vec = find_smallest_eigenvector_homography(&ata)?;
+    let f_vec = crate::null_vector::null_vector(&a.mapv(f64::from).view())?;
+    let f_vec: Vec<f32> = f_vec.iter().map(|x| *x as f32).collect();
 
     // Reshape to 3x3 matrix
     let mut f_norm = Array2::from_shape_vec((3, 3), f_vec).map_err(|e| {

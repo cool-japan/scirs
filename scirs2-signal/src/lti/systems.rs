@@ -126,23 +126,23 @@ impl TransferFunction {
     /// ```
     pub fn new(mut num: Vec<f64>, mut den: Vec<f64>, dt: Option<bool>) -> SignalResult<Self> {
         // Remove leading zeros from numerator and denominator
-        while num.len() > 1 && num[0].abs() < 1e-10 {
+        while num.len() > 1 && num[0] == 0.0 {
             num.remove(0);
         }
 
-        while den.len() > 1 && den[0].abs() < 1e-10 {
+        while den.len() > 1 && den[0] == 0.0 {
             den.remove(0);
         }
 
         // Check if denominator is all zeros
-        if den.iter().all(|&x: &f64| x.abs() < 1e-10) {
+        if den.iter().all(|&x: &f64| x == 0.0) {
             return Err(SignalError::ValueError(
                 "Denominator polynomial cannot be zero".to_string(),
             ));
         }
 
         // Normalize the denominator so that the leading coefficient is 1
-        if !den.is_empty() && den[0].abs() > 1e-10 {
+        if !den.is_empty() {
             let den_lead = den[0];
             for coef in &mut den {
                 *coef /= den_lead;
@@ -196,7 +196,7 @@ impl TransferFunction {
         }
 
         // Return the ratio
-        if den_val.norm() < 1e-10 {
+        if den_val.norm() == 0.0 {
             Complex64::new(f64::INFINITY, 0.0)
         } else {
             num_val / den_val
@@ -254,7 +254,7 @@ impl LtiSystem for TransferFunction {
         // Get the order of the system (highest power of denominator)
         let n = self.den.len() - 1; // degree of denominator
 
-        if n == 0 {
+        if n == 0 && self.num.len() <= 1 {
             // Zero-order system: just a constant gain
             let d_val = if !self.num.is_empty() {
                 self.num[0] / self.den[0]
@@ -285,6 +285,13 @@ impl LtiSystem for TransferFunction {
             *coeff /= leading_coeff;
         }
 
+        if num_norm.len() > den_norm.len() {
+            return Err(SignalError::ValueError(
+                "A system whose numerator has a higher degree than the denominator has no state-space form"
+                    .to_string(),
+            ));
+        }
+
         // Pad numerator with zeros if necessary
         while num_norm.len() < den_norm.len() {
             num_norm.insert(0, 0.0);
@@ -310,20 +317,12 @@ impl LtiSystem for TransferFunction {
             b[n - 1] = 1.0;
         }
 
-        // C matrix contains numerator coefficients (after removing D term)
-        let mut c = vec![0.0; n];
-        for i in 0..n.min(num_norm.len()) {
-            if i + 1 < num_norm.len() {
-                c[i] = num_norm[i + 1];
-            }
-        }
-
-        // D matrix (direct feedthrough)
-        let d = if num_norm.len() > n {
-            vec![num_norm[0]]
-        } else {
-            vec![0.0]
-        };
+        // The numerator without the direct feedthrough; state i belongs to the power s^i
+        let feedthrough = num_norm[0];
+        let c = (0..n)
+            .map(|i| num_norm[n - i] - feedthrough * den_norm[n - i])
+            .collect();
+        let d = vec![feedthrough];
 
         Ok(StateSpace {
             a,
@@ -356,73 +355,11 @@ impl LtiSystem for TransferFunction {
     }
 
     fn impulse_response(&self, t: &[f64]) -> SignalResult<Vec<f64>> {
-        if t.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // For continuous-time systems, create an impulse input and use lsim
-        if !self.dt {
-            // Create impulse input: very short, high amplitude pulse
-            let dt = if t.len() > 1 { t[1] - t[0] } else { 0.001 };
-            let impulse_amplitude = 1.0 / dt;
-            let mut u = vec![0.0; t.len()];
-            if !u.is_empty() {
-                u[0] = impulse_amplitude;
-            }
-
-            // Use the improved lsim function with RK4 integration
-            crate::lti::response::lsim(self, &u, t)
-        } else {
-            // For discrete-time systems, use difference equation
-            let n = t.len();
-            let mut response = vec![0.0; n];
-
-            // Check if we have the right number of coefficients
-            if self.num.is_empty() || self.den.is_empty() {
-                return Ok(response);
-            }
-
-            // For a proper transfer function with normalized denominator,
-            // the first impulse response value is b[0]/a[0]
-            response[0] = if !self.den.is_empty() && self.den[0].abs() > 1e-10 {
-                self.num[0] / self.den[0]
-            } else {
-                self.num[0]
-            };
-
-            // For later samples, use the recurrence relation:
-            // h[n] = (b[n] - sum_{k=1}^n a[k]*h[n-k])/a[0]
-            for n in 1..response.len() {
-                // Add numerator contribution
-                if n < self.num.len() {
-                    response[n] = self.num[n];
-                }
-
-                // Subtract denominator * past outputs
-                for k in 1..std::cmp::min(n + 1, self.den.len()) {
-                    response[n] -= self.den[k] * response[n - k];
-                }
-
-                // Normalize by a[0]
-                if !self.den.is_empty() && self.den[0].abs() > 1e-10 {
-                    response[n] /= self.den[0];
-                }
-            }
-
-            Ok(response)
-        }
+        crate::lti::response::impulse_of(&self.to_ss()?, t)
     }
 
     fn step_response(&self, t: &[f64]) -> SignalResult<Vec<f64>> {
-        if t.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // For both continuous and discrete-time systems, create a step input and use lsim
-        let u = vec![1.0; t.len()]; // Unit step input
-
-        // Use the improved lsim function
-        crate::lti::response::lsim(self, &u, t)
+        crate::lti::response::step_of(&self.to_ss()?, t)
     }
 
     fn is_stable(&self) -> SignalResult<bool> {
@@ -857,8 +794,22 @@ impl StateSpace {
     }
 }
 
+impl StateSpace {
+    /// A transfer function belongs to one input and one output
+    fn single_channel(&self) -> SignalResult<()> {
+        if self.n_inputs > 1 || self.n_outputs > 1 {
+            return Err(SignalError::ValueError(format!(
+                "a system with {} inputs and {} outputs has no single transfer function",
+                self.n_inputs, self.n_outputs
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl LtiSystem for StateSpace {
     fn to_tf(&self) -> SignalResult<TransferFunction> {
+        self.single_channel()?;
         // Convert state-space to transfer function using Faddeev-LeVerrier algorithm
         // For SISO systems, TF(s) = C * (sI - A)^-1 * B + D
 
@@ -891,6 +842,7 @@ impl LtiSystem for StateSpace {
     }
 
     fn frequency_response(&self, w: &[f64]) -> SignalResult<Vec<Complex64>> {
+        self.single_channel()?;
         // Calculate H(jw) = C * (jwI - A)^-1 * B + D for each frequency
         // using complex linear system solve
 
@@ -943,15 +895,11 @@ impl LtiSystem for StateSpace {
     }
 
     fn impulse_response(&self, t: &[f64]) -> SignalResult<Vec<f64>> {
-        // Convert to TF and use its impulse response (which uses lsim)
-        let tf = self.to_tf()?;
-        tf.impulse_response(t)
+        crate::lti::response::impulse_of(self, t)
     }
 
     fn step_response(&self, t: &[f64]) -> SignalResult<Vec<f64>> {
-        // Convert to TF and use its step response (which uses lsim)
-        let tf = self.to_tf()?;
-        tf.step_response(t)
+        crate::lti::response::step_of(self, t)
     }
 
     fn is_stable(&self) -> SignalResult<bool> {
@@ -962,9 +910,11 @@ impl LtiSystem for StateSpace {
             return Ok(true);
         }
 
-        // Compute eigenvalues via characteristic polynomial roots
-        let char_poly = characteristic_polynomial(&self.a, self.n_states);
-        let eigenvalues = poly_roots_real(&char_poly)?;
+        let a =
+            scirs2_core::ndarray::ArrayView2::from_shape((self.n_states, self.n_states), &self.a)
+                .map_err(|e| SignalError::ValueError(e.to_string()))?;
+        let eigenvalues = scirs2_linalg::eigvals(&a, None)
+            .map_err(|e| SignalError::ComputationError(e.to_string()))?;
 
         for ev in &eigenvalues {
             if self.dt {
@@ -989,296 +939,7 @@ impl LtiSystem for StateSpace {
 /// Find roots of a polynomial using the companion matrix eigenvalue method.
 /// Polynomial coefficients are in descending power order: p[0]*x^n + p[1]*x^(n-1) + ... + p[n]
 fn poly_roots_real(coeffs: &[f64]) -> SignalResult<Vec<Complex64>> {
-    if coeffs.is_empty() || coeffs.len() == 1 {
-        return Ok(Vec::new());
-    }
-
-    // Normalize by leading coefficient
-    let lead = coeffs[0];
-    if lead.abs() < 1e-15 {
-        return Err(SignalError::ValueError(
-            "Leading coefficient is zero".to_string(),
-        ));
-    }
-
-    let n = coeffs.len() - 1; // degree of polynomial
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-
-    if n == 1 {
-        // Linear: lead*x + coeffs[1] = 0 => x = -coeffs[1]/lead
-        return Ok(vec![Complex64::new(-coeffs[1] / lead, 0.0)]);
-    }
-
-    if n == 2 {
-        // Quadratic formula
-        let a = lead;
-        let b = coeffs[1];
-        let c = coeffs[2];
-        let disc = b * b - 4.0 * a * c;
-        if disc >= 0.0 {
-            let sq = disc.sqrt();
-            return Ok(vec![
-                Complex64::new((-b + sq) / (2.0 * a), 0.0),
-                Complex64::new((-b - sq) / (2.0 * a), 0.0),
-            ]);
-        } else {
-            let sq = (-disc).sqrt();
-            return Ok(vec![
-                Complex64::new(-b / (2.0 * a), sq / (2.0 * a)),
-                Complex64::new(-b / (2.0 * a), -sq / (2.0 * a)),
-            ]);
-        }
-    }
-
-    // Build companion matrix for the monic polynomial
-    // x^n + (c1)*x^(n-1) + ... + c_n = 0
-    let mut companion = vec![0.0; n * n];
-    for i in 0..n {
-        // Last column contains negated coefficients
-        companion[i * n + (n - 1)] = -coeffs[i + 1] / lead;
-    }
-    // Sub-diagonal of ones
-    for i in 1..n {
-        companion[i * n + (i - 1)] = 1.0;
-    }
-
-    // Compute eigenvalues using QR iteration
-    qr_eigenvalues(&companion, n)
-}
-
-/// QR iteration for eigenvalues of a general matrix.
-/// Uses Hessenberg reduction followed by implicit QR shifts.
-fn qr_eigenvalues(matrix: &[f64], n: usize) -> SignalResult<Vec<Complex64>> {
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    if n == 1 {
-        return Ok(vec![Complex64::new(matrix[0], 0.0)]);
-    }
-
-    // First reduce to upper Hessenberg form
-    let mut h = matrix.to_vec();
-    hessenberg_reduce(&mut h, n);
-
-    let max_iter = 200 * n;
-    let mut eigenvalues = Vec::with_capacity(n);
-
-    let mut p = n;
-    let mut iter_count = 0;
-
-    while p > 0 && iter_count < max_iter {
-        if p == 1 {
-            eigenvalues.push(Complex64::new(h[0], 0.0));
-            break;
-        }
-
-        if p == 2 {
-            let evs = eigenvalues_2x2(h[0], h[1], h[n], h[n + 1]);
-            eigenvalues.push(evs.0);
-            eigenvalues.push(evs.1);
-            break;
-        }
-
-        // Check for convergence on subdiagonal
-        let sub_idx = (p - 1) * n + (p - 2);
-        let diag_sum = h[(p - 2) * n + (p - 2)].abs() + h[(p - 1) * n + (p - 1)].abs();
-        let threshold = 1e-14 * diag_sum.max(1e-15);
-
-        if h[sub_idx].abs() < threshold {
-            // Deflation: eigenvalue found
-            eigenvalues.push(Complex64::new(h[(p - 1) * n + (p - 1)], 0.0));
-            p -= 1;
-            iter_count = 0;
-            continue;
-        }
-
-        // Check 2x2 block at bottom
-        let sub_idx2 = if p >= 3 { (p - 2) * n + (p - 3) } else { 0 };
-        if p >= 3
-            && h[sub_idx2].abs()
-                < 1e-14
-                    * (h[(p - 3) * n + (p - 3)].abs() + h[(p - 2) * n + (p - 2)].abs()).max(1e-15)
-        {
-            // 2x2 block converged
-            let r1 = (p - 2) * n + (p - 2);
-            let r2 = (p - 2) * n + (p - 1);
-            let r3 = (p - 1) * n + (p - 2);
-            let r4 = (p - 1) * n + (p - 1);
-            let evs = eigenvalues_2x2(h[r1], h[r2], h[r3], h[r4]);
-            eigenvalues.push(evs.0);
-            eigenvalues.push(evs.1);
-            p -= 2;
-            iter_count = 0;
-            continue;
-        }
-
-        // Perform one implicit QR step with Wilkinson shift
-        implicit_qr_step(&mut h, n, p);
-        iter_count += 1;
-    }
-
-    // If we ran out of iterations, extract remaining diagonal elements
-    if eigenvalues.len() < n {
-        for i in 0..p {
-            eigenvalues.push(Complex64::new(h[i * n + i], 0.0));
-        }
-    }
-
-    Ok(eigenvalues)
-}
-
-/// Reduce a matrix to upper Hessenberg form using Householder reflections.
-fn hessenberg_reduce(h: &mut [f64], n: usize) {
-    for k in 0..n.saturating_sub(2) {
-        // Compute Householder vector for column k, rows k+1..n
-        let m = n - k - 1;
-        if m == 0 {
-            continue;
-        }
-
-        let mut v = vec![0.0; m];
-        for i in 0..m {
-            v[i] = h[(k + 1 + i) * n + k];
-        }
-
-        let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if norm < 1e-15 {
-            continue;
-        }
-
-        let sign = if v[0] >= 0.0 { 1.0 } else { -1.0 };
-        v[0] += sign * norm;
-        let v_norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if v_norm < 1e-15 {
-            continue;
-        }
-        for vi in &mut v {
-            *vi /= v_norm;
-        }
-
-        // Apply H = I - 2*v*v^T from the left: H * (submatrix)
-        for j in k..n {
-            let mut dot = 0.0;
-            for i in 0..m {
-                dot += v[i] * h[(k + 1 + i) * n + j];
-            }
-            for i in 0..m {
-                h[(k + 1 + i) * n + j] -= 2.0 * v[i] * dot;
-            }
-        }
-
-        // Apply from the right: (submatrix) * H
-        for i in 0..n {
-            let mut dot = 0.0;
-            for j in 0..m {
-                dot += h[i * n + (k + 1 + j)] * v[j];
-            }
-            for j in 0..m {
-                h[i * n + (k + 1 + j)] -= 2.0 * dot * v[j];
-            }
-        }
-    }
-}
-
-/// Compute eigenvalues of a 2x2 matrix [[a, b], [c, d]]
-fn eigenvalues_2x2(a: f64, b: f64, c: f64, d: f64) -> (Complex64, Complex64) {
-    let trace = a + d;
-    let det = a * d - b * c;
-    let disc = trace * trace - 4.0 * det;
-
-    if disc >= 0.0 {
-        let sq = disc.sqrt();
-        (
-            Complex64::new((trace + sq) / 2.0, 0.0),
-            Complex64::new((trace - sq) / 2.0, 0.0),
-        )
-    } else {
-        let sq = (-disc).sqrt();
-        (
-            Complex64::new(trace / 2.0, sq / 2.0),
-            Complex64::new(trace / 2.0, -sq / 2.0),
-        )
-    }
-}
-
-/// Perform one implicit QR step with Wilkinson shift on upper Hessenberg matrix.
-fn implicit_qr_step(h: &mut [f64], n: usize, p: usize) {
-    // Wilkinson shift: eigenvalue of bottom-right 2x2 block closest to h[p-1,p-1]
-    let a11 = h[(p - 2) * n + (p - 2)];
-    let a12 = h[(p - 2) * n + (p - 1)];
-    let a21 = h[(p - 1) * n + (p - 2)];
-    let a22 = h[(p - 1) * n + (p - 1)];
-
-    let trace = a11 + a22;
-    let det = a11 * a22 - a12 * a21;
-    let disc = trace * trace - 4.0 * det;
-
-    let shift = if disc >= 0.0 {
-        let sq = disc.sqrt();
-        let ev1 = (trace + sq) / 2.0;
-        let ev2 = (trace - sq) / 2.0;
-        if (ev1 - a22).abs() < (ev2 - a22).abs() {
-            ev1
-        } else {
-            ev2
-        }
-    } else {
-        // Complex eigenvalue pair - use real part of closest eigenvalue
-        trace / 2.0
-    };
-
-    // Apply shifted QR step: QR factorize (H - shift*I), then H = R*Q + shift*I
-    // Using Givens rotations for Hessenberg matrix
-    let mut cos_vals = vec![0.0; p - 1];
-    let mut sin_vals = vec![0.0; p - 1];
-
-    // Shift diagonal
-    for i in 0..p {
-        h[i * n + i] -= shift;
-    }
-
-    // QR via Givens rotations
-    for i in 0..p - 1 {
-        let a_val = h[i * n + i];
-        let b_val = h[(i + 1) * n + i];
-        let r = (a_val * a_val + b_val * b_val).sqrt();
-        if r < 1e-15 {
-            cos_vals[i] = 1.0;
-            sin_vals[i] = 0.0;
-            continue;
-        }
-        let c = a_val / r;
-        let s = b_val / r;
-        cos_vals[i] = c;
-        sin_vals[i] = s;
-
-        // Apply rotation to rows i, i+1
-        for j in i..p.min(n) {
-            let t1 = h[i * n + j];
-            let t2 = h[(i + 1) * n + j];
-            h[i * n + j] = c * t1 + s * t2;
-            h[(i + 1) * n + j] = -s * t1 + c * t2;
-        }
-    }
-
-    // Multiply R * Q (apply rotations from the right)
-    for i in 0..p - 1 {
-        let c = cos_vals[i];
-        let s = sin_vals[i];
-        for j in 0..(i + 2).min(p) {
-            let t1 = h[j * n + i];
-            let t2 = h[j * n + (i + 1)];
-            h[j * n + i] = c * t1 + s * t2;
-            h[j * n + (i + 1)] = -s * t1 + c * t2;
-        }
-    }
-
-    // Restore shift
-    for i in 0..p {
-        h[i * n + i] += shift;
-    }
+    crate::poly::roots(coeffs)
 }
 
 /// Expand polynomial from roots: (x - r1)(x - r2)...(x - rn) -> coefficient vector

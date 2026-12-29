@@ -113,12 +113,12 @@ fn inv3(m: &Array2<f64>) -> IntegrateResult<Array2<f64>> {
     let (a, b, c) = (m[[0, 0]], m[[0, 1]], m[[0, 2]]);
     let (d, e, f) = (m[[1, 0]], m[[1, 1]], m[[1, 2]]);
     let (g, h, k) = (m[[2, 0]], m[[2, 1]], m[[2, 2]]);
-    let det = a * (e * k - f * h) - b * (d * k - f * g) + c * (d * h - e * g);
-    if det.abs() < 1e-14 {
-        return Err(IntegrateError::LinearSolveError(format!(
-            "Singular 3x3 det={det:.2e}"
-        )));
-    }
+    let Some(det) = scirs2_core::numeric::small_matrix::det3([[a, b, c], [d, e, f], [g, h, k]])
+    else {
+        return Err(IntegrateError::LinearSolveError(
+            "Singular 3x3 matrix".to_string(),
+        ));
+    };
     let mut inv = Array2::<f64>::zeros((3, 3));
     inv[[0, 0]] = (e * k - f * h) / det;
     inv[[0, 1]] = (c * h - b * k) / det;

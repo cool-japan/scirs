@@ -10,7 +10,7 @@
 //! # Example
 //!
 //! ```
-//! use numpy::{datetime::{units, Datetime, Timedelta}, PyArray1, PyArrayMethods};
+//! use scirs2_numpy::{datetime::{units, Datetime, Timedelta}, PyArray1, PyArrayMethods};
 //! use pyo3::{Python, types::PyAnyMethods, ffi::c_str};
 //! # use pyo3::types::PyDict;
 //!

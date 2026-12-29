@@ -9,7 +9,7 @@
 //!
 //! # Algorithms
 //!
-//! - **Newton iteration**: S_{k+1} = (S_k + S_k^{-1}) / 2, quadratic convergence
+//! - **Schur form**: signs of the eigenvalues and a recurrence for the triangular factor
 //! - **Newton-Schulz iteration**: S_{k+1} = S_k(3I - S_k^2)/2, inversion-free,
 //!   convergence when ||I - S_k^T S_k||_F < 1
 //! - **Padé-based sign function**: Higher-order rational iterations
@@ -23,9 +23,10 @@
 //! - Byers, R. (1987). "Solving the algebraic Riccati equation with the matrix sign
 //!   function." Linear Algebra Appl.
 
+use super::kernel::evaluate;
 use crate::error::{LinalgError, LinalgResult};
 use scirs2_core::ndarray::{Array2, ArrayView2, ScalarOperand};
-use scirs2_core::numeric::{Float, NumAssign, One};
+use scirs2_core::numeric::{matrix_functions as kernel, Float, NumAssign, One};
 use std::iter::Sum;
 
 // ---------------------------------------------------------------------------
@@ -72,113 +73,22 @@ fn frobenius_norm<F: SignFloat>(a: &Array2<F>) -> F {
     acc.sqrt()
 }
 
-/// LU factorization with partial pivoting.
-fn lu_factorize<F: SignFloat>(a: &Array2<F>) -> LinalgResult<(Array2<F>, Vec<usize>)> {
-    let n = a.nrows();
-    let mut lu = a.clone();
-    let mut perm: Vec<usize> = (0..n).collect();
-
-    for k in 0..n {
-        let mut max_val = F::zero();
-        let mut max_row = k;
-        for i in k..n {
-            let v = lu[[i, k]].abs();
-            if v > max_val {
-                max_val = v;
-                max_row = i;
-            }
-        }
-
-        if max_val < F::epsilon() * F::from(100.0).unwrap_or(F::one()) {
-            return Err(LinalgError::SingularMatrixError(
-                "Near-singular matrix in signm LU".into(),
-            ));
-        }
-
-        if max_row != k {
-            perm.swap(k, max_row);
-            for j in 0..n {
-                let tmp = lu[[k, j]];
-                lu[[k, j]] = lu[[max_row, j]];
-                lu[[max_row, j]] = tmp;
-            }
-        }
-
-        for i in (k + 1)..n {
-            let lkk = lu[[k, k]];
-            lu[[i, k]] /= lkk;
-            for j in (k + 1)..n {
-                let l_ik = lu[[i, k]];
-                let u_kj = lu[[k, j]];
-                lu[[i, j]] -= l_ik * u_kj;
-            }
-        }
-    }
-    Ok((lu, perm))
-}
-
-fn lu_solve<F: SignFloat>(lu: &Array2<F>, perm: &[usize], b: &Array2<F>) -> Array2<F> {
-    let n = lu.nrows();
-    let nrhs = b.ncols();
-    let mut x = Array2::<F>::zeros((n, nrhs));
-
-    for col in 0..nrhs {
-        let mut y = vec![F::zero(); n];
-        for i in 0..n {
-            y[i] = b[[perm[i], col]];
-        }
-        for i in 0..n {
-            for j in 0..i {
-                let yj = y[j];
-                y[i] -= lu[[i, j]] * yj;
-            }
-        }
-        let mut z = vec![F::zero(); n];
-        for i in (0..n).rev() {
-            let mut sum = y[i];
-            for j in (i + 1)..n {
-                sum -= lu[[i, j]] * z[j];
-            }
-            z[i] = sum / lu[[i, i]];
-        }
-        for i in 0..n {
-            x[[i, col]] = z[i];
-        }
-    }
-    x
-}
-
-fn mat_inv<F: SignFloat>(a: &Array2<F>) -> LinalgResult<Array2<F>> {
-    let n = a.nrows();
-    let eye = Array2::<F>::eye(n);
-    let (lu, perm) = lu_factorize(a)?;
-    Ok(lu_solve(&lu, &perm, &eye))
-}
-
 // ---------------------------------------------------------------------------
-// Newton iteration for sign function
+// Sign function on the Schur form
 // ---------------------------------------------------------------------------
 
-/// Compute the matrix sign function via Newton iteration.
+/// Compute the matrix sign function.
 ///
-/// The Newton iteration:
-/// ```text
-/// S_{k+1} = (S_k + S_k^{-1}) / 2
-/// ```
-/// starting from S_0 = A converges quadratically to sign(A) when no eigenvalue
-/// of A lies on the imaginary axis.
+/// It is computed on the complex Schur form, see [`scirs2_core::numeric::matrix_functions`].
 ///
-/// An optional determinant-based scaling factor mu_k can accelerate convergence:
-/// ```text
-/// mu_k = |det(S_k)|^{-1/n}
-/// S_{k+1} = (mu_k S_k + mu_k^{-1} S_k^{-1}) / 2
-/// ```
+/// # Errors
+///
+/// If an eigenvalue of A lies on the imaginary axis, where the sign is not defined.
 ///
 /// # Arguments
 ///
 /// * `a` - Input square matrix (no purely imaginary eigenvalues)
-/// * `max_iter` - Maximum iterations (default 100)
-/// * `tol` - Convergence tolerance on ||S_{k+1} - S_k||_F / ||S_k||_F (default 1e-10)
+/// * `max_iter`, `tol` - Without effect: this method does not iterate towards the sign
 ///
 /// # Returns
 ///
@@ -200,94 +110,8 @@ pub fn signm<F: SignFloat>(
     max_iter: Option<usize>,
     tol: Option<F>,
 ) -> LinalgResult<Array2<F>> {
-    let n = a.nrows();
-    if a.ncols() != n {
-        return Err(LinalgError::ShapeError(
-            "signm: matrix must be square".into(),
-        ));
-    }
-    if n == 0 {
-        return Ok(Array2::<F>::zeros((0, 0)));
-    }
-
-    let max_iter = max_iter.unwrap_or(100);
-    let tol = tol.unwrap_or_else(|| F::from(1e-10).unwrap_or(F::epsilon()));
-    let two = F::from(2.0).unwrap_or(F::one() + F::one());
-
-    let mut s = a.to_owned();
-
-    for _ in 0..max_iter {
-        let s_inv = mat_inv(&s)?;
-
-        // Determinant-based scaling for faster convergence
-        let mu = compute_det_scaling(&s, n);
-
-        let mut s_new = Array2::<F>::zeros((n, n));
-        if (mu - F::one()).abs() < F::from(1e-6).unwrap_or(F::epsilon()) {
-            // No scaling needed
-            for i in 0..n {
-                for j in 0..n {
-                    s_new[[i, j]] = (s[[i, j]] + s_inv[[i, j]]) / two;
-                }
-            }
-        } else {
-            let mu_inv = F::one() / mu;
-            for i in 0..n {
-                for j in 0..n {
-                    s_new[[i, j]] = (mu * s[[i, j]] + mu_inv * s_inv[[i, j]]) / two;
-                }
-            }
-        }
-
-        // Check convergence
-        let mut diff = Array2::<F>::zeros((n, n));
-        for i in 0..n {
-            for j in 0..n {
-                diff[[i, j]] = s_new[[i, j]] - s[[i, j]];
-            }
-        }
-        let norm_s = frobenius_norm(&s_new);
-        let rel_change = frobenius_norm(&diff) / (norm_s + F::from(1e-30).unwrap_or(F::epsilon()));
-
-        s = s_new;
-
-        if rel_change < tol {
-            return Ok(s);
-        }
-    }
-
-    Ok(s)
-}
-
-/// Compute determinant-based scaling |det(S)|^{-1/n}.
-fn compute_det_scaling<F: SignFloat>(s: &Array2<F>, n: usize) -> F {
-    if let Ok((lu, _)) = lu_factorize(s) {
-        let mut log_abs_det = F::zero();
-        let mut sign_changes = 0i32;
-        for i in 0..n {
-            let d = lu[[i, i]];
-            if d.abs() < F::from(1e-15).unwrap_or(F::epsilon()) {
-                return F::one();
-            }
-            if d < F::zero() {
-                sign_changes += 1;
-                log_abs_det += (-d).ln();
-            } else {
-                log_abs_det += d.ln();
-            }
-        }
-        if sign_changes % 2 != 0 {
-            // Odd permutation: negative determinant — no real scaling
-            return F::one();
-        }
-        let exponent = -log_abs_det / F::from(n).unwrap_or(F::one());
-        let mu = exponent.exp();
-        // Clamp to reasonable range
-        mu.max(F::from(0.1).unwrap_or(F::one()))
-            .min(F::from(10.0).unwrap_or(F::one()))
-    } else {
-        F::one()
-    }
+    let _ = (max_iter, tol);
+    evaluate(a, kernel::signm)
 }
 
 // ---------------------------------------------------------------------------
@@ -349,7 +173,7 @@ pub fn signm_schulz<F: SignFloat>(
 
     // Normalize to improve convergence: S = A / ||A||_F
     let norm_a = frobenius_norm(&a.to_owned());
-    if norm_a < F::from(1e-15).unwrap_or(F::epsilon()) {
+    if norm_a == F::zero() {
         return Err(LinalgError::SingularMatrixError(
             "signm_schulz: zero matrix has no sign function".into(),
         ));
@@ -386,10 +210,18 @@ pub fn signm_schulz<F: SignFloat>(
         s = s_new;
 
         if rel_change < tol {
-            return Ok(s);
+            break;
         }
     }
 
+    // The iteration converges for some matrices only: the sign is a root of the identity.
+    let error = frobenius_norm(&(matmul_nn(&s, &s)? - Array2::<F>::eye(n)));
+    let size = frobenius_norm(&s);
+    if error.is_nan() || error > F::epsilon().sqrt() * size * size {
+        return Err(LinalgError::ConvergenceError(
+            "signm_schulz: the iteration did not converge for this matrix; use signm".into(),
+        ));
+    }
     Ok(s)
 }
 
@@ -546,7 +378,7 @@ mod tests {
         // sign(A)^{-1} = sign(A) (since sign(A)^2 = I)
         let a = array![[2.0_f64, 1.0], [0.0, -3.0]];
         let s = signm(&a.view(), None, None).expect("signm commutes");
-        let s_inv = mat_inv(&s).expect("s_inv");
+        let s_inv = crate::inv(&s.view(), None).expect("s_inv");
         for i in 0..2 {
             for j in 0..2 {
                 assert_abs_diff_eq!(s_inv[[i, j]], s[[i, j]], epsilon = 1e-6);

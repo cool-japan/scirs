@@ -24,30 +24,6 @@ impl Default for SimdWindowGenerator {
 }
 
 impl SimdWindowGenerator {
-    /// Approximation of modified Bessel function I0
-    fn bessel_i0_approx(x: f64) -> f64 {
-        let ax = x.abs();
-        if ax < 3.75 {
-            let y = (x / 3.75).powi(2);
-            1.0 + y
-                * (3.5156229
-                    + y * (3.0899424
-                        + y * (1.2067492 + y * (0.2659732 + y * (0.360768e-1 + y * 0.45813e-2)))))
-        } else {
-            let y = 3.75 / ax;
-
-            (ax.exp() / ax.sqrt())
-                * (0.39894228
-                    + y * (0.1328592e-1
-                        + y * (0.225319e-2
-                            + y * (-0.157565e-2
-                                + y * (0.916281e-2
-                                    + y * (-0.2057706e-1
-                                        + y * (0.2635537e-1
-                                            + y * (-0.1647633e-1 + y * 0.392377e-2))))))))
-        }
-    }
-
     /// Create new SIMD window generator with capability detection
     pub fn new() -> Self {
         let caps = scirs2_core::simd_ops::PlatformCapabilities::detect();
@@ -255,7 +231,7 @@ impl SimdWindowGenerator {
     fn kaiser_simd_kernel(&self, window: &mut [f64], beta: f64) -> SignalResult<()> {
         let n = window.len();
         let alpha = (n - 1) as f64 / 2.0;
-        let i0_beta = modified_bessel_i0_simd(beta);
+        let i0_beta = crate::window::families::exponential::modified_bessel_i0(beta);
         let chunk_size = self.simd_chunk_size;
 
         for chunk_start in (0..n).step_by(chunk_size) {
@@ -276,7 +252,7 @@ impl SimdWindowGenerator {
             // SIMD Bessel function approximation
             let bessel_values: Vec<f64> = bessel_args
                 .iter()
-                .map(|&x| Self::bessel_i0_approx(x))
+                .map(|&x| crate::window::families::exponential::modified_bessel_i0(x))
                 .collect();
 
             // Apply Kaiser formula
@@ -357,12 +333,12 @@ impl SimdWindowGenerator {
     fn kaiser_scalar_kernel(&self, window: &mut [f64], beta: f64) -> SignalResult<()> {
         let n = window.len();
         let alpha = (n - 1) as f64 / 2.0;
-        let i0_beta = modified_bessel_i0_simd(beta);
+        let i0_beta = crate::window::families::exponential::modified_bessel_i0(beta);
 
         for i in 0..n {
             let x = (i as f64 - alpha) / alpha;
             let arg = beta * (1.0 - x * x).max(0.0).sqrt();
-            let w_val = modified_bessel_i0_simd(arg) / i0_beta;
+            let w_val = crate::window::families::exponential::modified_bessel_i0(arg) / i0_beta;
             window[i] = w_val;
         }
         Ok(())
@@ -378,27 +354,6 @@ impl SimdWindowGenerator {
             window[i] = w_val;
         }
         Ok(())
-    }
-}
-
-/// SIMD-optimized Modified Bessel function I₀ approximation
-fn modified_bessel_i0_simd(x: f64) -> f64 {
-    let t = x / 3.75;
-    if x.abs() < 3.75 {
-        let y = t * t;
-        1.0 + y
-            * (3.515623
-                + y * (3.089943 + y * (1.20675 + y * (0.265973 + y * (0.0360768 + y * 0.0045813)))))
-    } else {
-        let y = 1.0 / t;
-        (x.abs().exp() / x.abs().sqrt())
-            * (0.39894228
-                + y * (0.01328592
-                    + y * (0.00225319
-                        + y * (-0.00157565
-                            + y * (0.00916281
-                                + y * (-0.02057706
-                                    + y * (0.02635537 + y * (-0.01647633 + y * 0.00392377))))))))
     }
 }
 

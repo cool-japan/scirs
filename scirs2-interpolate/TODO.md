@@ -1,10 +1,12 @@
 # scirs2-interpolate TODO
 
-## Status: v0.6.7 (released 2026-12-26)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** the truncated SVD of tensor trains is repaired. Known issue: the natural neighbour interpolation returns wrong values; use the RBF interpolation. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-interpolate`, 2026-12-28, 0 failed): 1735 passed / 7 ignored with default features; 1770 passed / 7 ignored with `--all-features`; 219 documentation examples pass.
 
 **0.6.7:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades); the content below remains accurate.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 1733 passed / 7 skipped with default features; 1768 passed / 7 skipped with `--all-features`.
 
 **0.6.6:** the largest hardening pass of the release, measured against SciPy 1.17.0 for the first time: `KrigingInterpolator`, `EnhancedKriging` and `FastKriging` now solve real kriging systems; `CubicSpline`, B-splines, PCHIP, Akima (incl. `makima`) and `BarycentricInterpolator` match SciPy and are safe over the whole floating-point range (`InterpolateError::Overflow`); `RBFInterpolator` interpolates its own data and smoothing works for every kernel; `constrained` splines enforce their constraints; bivariate splines, `RegularGridInterpolator` extrapolation, Delaunay scattered-data interpolation, `KdTree` neighbour searches, moving least squares, `numerical_stability` condition estimates and the streaming / online interpolators are fixed or rewritten; all 29 examples run to completion. Several changes are marked **BREAKING** in CHANGELOG.md `[0.6.6]`.
 

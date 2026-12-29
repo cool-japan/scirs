@@ -3,8 +3,10 @@
 High-performance scientific computing for JavaScript and TypeScript environments, powered by Rust compiled to WebAssembly. Part of the [SciRS2](https://github.com/cool-japan/scirs) ecosystem.
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](../LICENSE)
-[![Version](https://img.shields.io/badge/version-0.6.7-green)]()
+[![Version](https://img.shields.io/badge/version-0.6.8-green)]()
 [![Status](https://img.shields.io/badge/status-stable-brightgreen)]()
+
+**0.6.8:** `fft` and `ifft` return as many values as the input has; results with several values can be read as properties (`result.slope`); `set_random_seed` works; `minimize`, `minimize_scalar`, `find_root` and `solve_ivp` take JavaScript functions; transposed arrays are read and written in the right order. This document described many functions that the package never had; they are removed from it. See CHANGELOG.md `[0.6.8]`.
 
 **0.6.6:** `js/react-hooks/package.json` license corrected to `Apache-2.0` (it was `MIT`); the library crates it re-exports are checked for `wasm32-unknown-unknown` by `scripts/check-wasm32.sh`. See CHANGELOG.md `[0.6.6]`.
 
@@ -16,21 +18,17 @@ High-performance scientific computing for JavaScript and TypeScript environments
 
 ## Features
 
-- **Pure Rust**: 100% safe Rust code compiled to `wasm32-unknown-unknown`
-- **wasm-bindgen Interface**: Direct JS/TS interop without glue code overhead
-- **TypeScript Definitions**: Full type definitions in `ts-src/scirs2.ts` for strong IDE support
-- **SIMD Acceleration**: Optional `wasm32-simd128` acceleration for vectorized operations
-- **WasmMatrix Type**: First-class 2D matrix type for linear algebra in JS/TS
-- **Async Operations**: Non-blocking computations with JavaScript Promises
-- **WebWorker Support**: Offload heavy computations to worker threads
-- **Streaming Processing**: Process large datasets incrementally without exhausting memory
-- **Signal Processing**: FFT, filtering, spectrogram generation
-- **Linear Algebra**: Matrix operations, SVD, eigenvalue decomposition
-- **Statistics**: Descriptive statistics, distributions, hypothesis tests, regression
-- **ML Utilities**: Forward pass helpers, activation functions, loss computation
-- **Advanced Stats**: Time series primitives, regression diagnostics
-- **Memory Efficient**: Optimized allocations for browser memory constraints
-- **Zero JS Dependencies**: No external JavaScript runtime dependencies required
+- **Arrays**: `WasmArray` with any number of dimensions, arithmetic, reductions, reshape, transpose
+- **Linear algebra**: determinant, inverse, rank, singular values, linear systems
+- **FFT**: complex and real transforms, power spectrum, frequencies
+- **Signal processing**: Butterworth and FIR filters, convolution, correlation, windows
+- **Statistics**: mean, variance, median, percentiles, correlation, cumulative sums
+- **Optimization and equations**: minimizers and root finders for JavaScript functions, linear regression, polynomial fits
+- **Integration**: rules for samples (trapezoid, Simpson, Romberg), differential equations
+- **Interpolation**: linear, cubic spline, Lagrange, PCHIP, Akima
+- **Random numbers**: uniform, normal, integer, exponential, with a seed
+- TypeScript definitions of all functions come with the package (`scirs2_wasm.d.ts`)
+- No JavaScript dependencies
 
 ## Installation
 
@@ -76,31 +74,6 @@ async function main() {
 main();
 ```
 
-### TypeScript
-
-```typescript
-import init, * as scirs2 from 'scirs2-wasm';
-
-async function main(): Promise<void> {
-  await init();
-
-  // WasmMatrix for 2D linear algebra
-  const mat: scirs2.WasmMatrix = scirs2.WasmMatrix.from_rows([
-    [1.0, 2.0, 3.0],
-    [4.0, 5.0, 6.0],
-    [7.0, 8.0, 9.0],
-  ]);
-
-  const svd = scirs2.svd(mat);
-  console.log('Singular values:', svd.s.to_array());
-
-  // Check SIMD availability
-  console.log('SIMD support:', scirs2.has_simd_support());
-}
-
-main();
-```
-
 ### Node.js
 
 ```javascript
@@ -121,121 +94,95 @@ main();
 
 ## API Reference
 
-### Array Creation
+The examples run in Node.js with `const scirs2 = require('scirs2-wasm')`.
+
+### Arrays
 
 ```javascript
 const arr      = new scirs2.WasmArray([1, 2, 3, 4]);
 const typed    = new scirs2.WasmArray(new Float64Array([1, 2, 3, 4]));
 const matrix   = scirs2.WasmArray.from_shape([2, 2], [1, 2, 3, 4]);
 const zeros    = scirs2.WasmArray.zeros([3, 3]);
-const ones     = scirs2.WasmArray.ones([5]);
 const linspace = scirs2.WasmArray.linspace(0, 1, 50);
 const arange   = scirs2.WasmArray.arange(0, 10, 0.5);
+
+const sum     = scirs2.add(arr, typed);            // also subtract, multiply, divide
+const product = scirs2.dot(matrix, matrix);        // matrix product
+const turned  = matrix.transpose().reshape([4]);
+console.log(sum.to_array(), product.to_nested_array(), turned.get(1));
 ```
 
-### Linear Algebra (WasmMatrix)
+### Linear Algebra
 
 ```javascript
-const A = scirs2.WasmMatrix.from_rows([[1,2],[3,4]]);
-const B = scirs2.WasmMatrix.from_rows([[5,6],[7,8]]);
+const A = scirs2.WasmArray.from_shape([2, 2], [4, 1, 2, 3]);
+const b = new scirs2.WasmArray([1, 2]);
 
-const C         = scirs2.matmul(A, B);          // Matrix multiply
-const inv       = scirs2.inv(A);                // Inverse
-const det       = scirs2.det(A);                // Determinant
-const trace     = scirs2.trace(A);              // Trace
-const svd_res   = scirs2.svd(A);                // SVD: {U, s, Vt}
-const eig_res   = scirs2.eig(A);                // Eigenvalues/vectors
-const norm      = scirs2.norm_frobenius(A);     // Frobenius norm
-const rank      = scirs2.matrix_rank(A);        // Rank
-const x         = scirs2.solve(A, b_vec);       // Ax = b
-const transpose = A.transpose();
+console.log(scirs2.det(A), scirs2.trace(A), scirs2.rank(A), scirs2.norm_frobenius(A));
+console.log(scirs2.inv(A).to_nested_array());
+console.log(scirs2.solve(A, b).to_array());        // A x = b
+console.log(scirs2.svd(A));                        // decomposition as an object
 ```
 
-### Signal Processing
+### FFT and Signal Processing
 
 ```javascript
-const signal = new scirs2.WasmArray([/* samples */]);
+const signal = [1, 2, 3, 4, 3, 2, 1, 0];
 
-// FFT
-const spectrum      = scirs2.fft(signal);
-const power         = scirs2.periodogram(signal, 1024);
-const spectrogram   = scirs2.spectrogram(signal, { nperseg: 256, noverlap: 128 });
+// Complex numbers are interleaved: [re, im, re, im, ...]
+const spectrum = scirs2.rfft(signal);
+const back     = scirs2.irfft(spectrum, 8);
+const power    = scirs2.power_spectrum(signal);
+const freqs    = scirs2.rfftfreq(8, 1 / 100);      // sampling interval 1/100
 
-// Filtering
-const filtered_lp   = scirs2.lowpass_filter(signal, 0.2);
-const filtered_bp   = scirs2.bandpass_filter(signal, 0.1, 0.4);
-const filtered_hp   = scirs2.highpass_filter(signal, 0.3);
+// 2nd order Butterworth low-pass at 10 Hz for a sampling rate of 100 Hz
+const { b: num, a: den } = scirs2.butter(2, 10, 'low', 100);
+const filtered = scirs2.lfilter(num, den, signal);
 
-// Convolution
-const kernel        = new scirs2.WasmArray([0.25, 0.5, 0.25]);
-const convolved     = scirs2.convolve(signal, kernel);
+const smooth = scirs2.convolve(signal, [0.25, 0.5, 0.25], 'same');
+console.log(back, power, freqs, filtered, smooth);
 ```
 
 ### Statistics
 
 ```javascript
 const data = new scirs2.WasmArray([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+console.log(scirs2.mean(data), scirs2.std(data), scirs2.variance(data), scirs2.median(data));
+console.log(scirs2.percentile(data, 25), scirs2.percentile(data, 75));
 
-// Descriptive
-const mean     = scirs2.mean(data);
-const std      = scirs2.std(data);
-const variance = scirs2.variance(data);
-const median   = scirs2.median(data);
-const p25      = scirs2.percentile(data, 25);
-const p75      = scirs2.percentile(data, 75);
-const skew     = scirs2.skewness(data);
-const kurt     = scirs2.kurtosis(data);
+const x = new scirs2.WasmArray([1, 2, 3, 4, 5]);
+const y = new scirs2.WasmArray([2, 4, 6, 8, 11]);
+console.log(scirs2.corrcoef(x, y));
 
-// Correlation
-const x    = new scirs2.WasmArray([1, 2, 3, 4, 5]);
-const y    = new scirs2.WasmArray([2, 4, 6, 8, 10]);
-const corr = scirs2.corrcoef(x, y);
-
-// Advanced: regression diagnostics
-const reg_result = scirs2.linear_regression(x, y);
-console.log('Slope:', reg_result.slope, 'R2:', reg_result.r2);
+const line = scirs2.linear_regression([1, 2, 3, 4, 5], [2, 4, 6, 8, 11]);
+console.log(line.slope, line.intercept, line.r_squared);
 ```
 
-### ML Utilities
+### Functions as Arguments
 
 ```javascript
-// Activation functions
-const relu    = scirs2.relu(data);
-const sigmoid = scirs2.sigmoid(data);
-const softmax = scirs2.softmax(data);
-const tanh    = scirs2.tanh_activation(data);
+// minimum of (x - 2)^2 + 1 between 0 and 5: tolerance, number of steps
+console.log(scirs2.minimize_scalar((x) => (x - 2) ** 2 + 1, 0, 5, 1e-10, 200));
 
-// Loss functions
-const mse_loss  = scirs2.mse_loss(predictions, targets);
-const ce_loss   = scirs2.cross_entropy_loss(logits, labels);
+// cos x = x
+console.log(scirs2.find_root((x) => Math.cos(x) - x, 0, 1, 1e-14, 100));
 
-// Normalization
-const normalized    = scirs2.layer_norm(data);
-const batch_normed  = scirs2.batch_norm(data, mean_vec, var_vec);
+// Rosenbrock's function from [-1.2, 1]
+const rosenbrock = (x) => (1 - x[0]) ** 2 + 100 * (x[1] - x[0] ** 2) ** 2;
+console.log(scirs2.minimize(rosenbrock, [-1.2, 1], 1e-12, 2000));
+
+// y'' = -y with y(0) = 0, y'(0) = 1
+const orbit = scirs2.solve_ivp((t, y) => [y[1], -y[0]], [0, 1], [0, Math.PI / 2], 200);
+console.log(orbit.y[200]);
 ```
 
-### Streaming Data Processing
+### Random Numbers
 
 ```javascript
-// Process large datasets in chunks
-const processor = new scirs2.StreamingProcessor({ window_size: 1024 });
-
-for (const chunk of dataSource) {
-  processor.push(chunk);
-  const current_stats = processor.current_stats();
-  console.log('Running mean:', current_stats.mean);
-}
-
-const final_result = processor.finalize();
-```
-
-### WebWorker Support
-
-```javascript
-// In main thread
-const worker = new Worker('scirs2-worker.js');
-worker.postMessage({ op: 'fft', data: signal_data });
-worker.onmessage = (e) => console.log('FFT result:', e.data.result);
+scirs2.set_random_seed(5n);                        // a BigInt
+const uniform = scirs2.random_uniform([2, 3]);
+const normal  = scirs2.random_normal([100], 0, 1); // mean, standard deviation
+console.log(uniform.to_nested_array(), scirs2.mean(normal));
 ```
 
 ## Building from Source
@@ -287,21 +234,7 @@ npm run test:node
 cargo test --lib
 ```
 
-Native (non-WASM) test suite: 206 tests passing, both default features and all-features (`cargo nextest run -p scirs2-wasm[--all-features]`) — the count is unchanged between modes since the optional `simd`/`linalg`/`stats`/`fft`/`signal`/`integrate`/`optimize`/`interpolate`/`all-modules` features gate dispatch paths rather than adding new native `#[test]` functions. 0 `todo!()`/`unimplemented!()` markers in `src/`.
-
-## Performance
-
-SciRS2-WASM delivers near-native performance for scientific workloads:
-
-| Operation | Performance vs Native | Notes |
-|-----------|----------------------|-------|
-| Array arithmetic | 80-95% | Scalar fallback without SIMD |
-| Matrix multiply | Up to 90% | With `wasm32-simd128` |
-| Statistical functions | 85-95% | Parallel not available in WASM |
-| FFT | 75-90% | Depends on transform size |
-| Random number generation | 70-85% | WASM RNG overhead |
-
-### SIMD Acceleration
+## SIMD
 
 Build with `--features simd` for `wasm32-simd128` vectorization:
 
@@ -321,18 +254,6 @@ SIMD is supported in Chrome 91+, Firefox 89+, Safari 16.4+, Edge 91+, and Node.j
 | Edge    | 91+      | 91+       |
 | Node.js | 18+      | 20+       |
 
-## TypeScript Type Definitions
-
-Full TypeScript definitions are provided in `ts-src/scirs2.ts`. The `WasmMatrix` and `WasmArray` types are strongly typed for ergonomic IDE support:
-
-```typescript
-import type { WasmMatrix, WasmArray, SvdResult, EigResult } from 'scirs2-wasm';
-
-function process(m: WasmMatrix): SvdResult {
-  return scirs2.svd(m);
-}
-```
-
 ## Memory Management
 
 WASM uses a linear memory model. Best practices:
@@ -340,7 +261,7 @@ WASM uses a linear memory model. Best practices:
 1. **Reuse arrays** when possible to reduce allocation overhead
 2. **Process in chunks** for datasets larger than a few hundred MB
 3. **Monitor memory** with browser DevTools Performance panel
-4. **Dispose large temporaries** explicitly when done
+4. **Free large temporaries** with `array.free()` when done
 
 ## Module Architecture
 
@@ -349,18 +270,17 @@ scirs2-wasm/
 ├── src/
 │   ├── lib.rs           - WASM entry point, init, version
 │   ├── array.rs         - WasmArray type and array operations
-│   ├── linalg.rs        - WasmMatrix, decompositions, solvers
-│   ├── stats.rs         - Descriptive stats, distributions, tests
-│   ├── fft.rs           - FFT, spectrogram, periodogram
-│   ├── signal.rs        - Filters, convolution, denoising
-│   ├── optimize.rs      - Optimization algorithms
+│   ├── linalg.rs        - Decompositions, solvers
+│   ├── stats.rs         - Descriptive statistics
+│   ├── fft.rs           - FFT, power spectrum
+│   ├── signal.rs        - Filters, convolution, windows
+│   ├── optimize.rs      - Regression, minimizers for samples
+│   ├── callbacks.rs     - Minimizers, roots and ODEs for JavaScript functions
 │   ├── integrate.rs     - Numerical integration
 │   ├── interpolate.rs   - Interpolation methods
 │   ├── random.rs        - RNG and distributions
 │   ├── utils.rs         - Performance timer, capabilities
 │   └── error.rs         - WASM-friendly error types
-├── ts-src/
-│   └── scirs2.ts        - TypeScript definitions
 └── Cargo.toml
 ```
 

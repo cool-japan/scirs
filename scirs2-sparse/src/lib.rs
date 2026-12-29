@@ -16,7 +16,7 @@
 //!
 //! ## 🎯 Key Features
 //!
-//! - **SciPy Compatibility**: Drop-in replacement for `scipy.sparse` classes
+//! - **Modeled after SciPy**: names and results follow `scipy.sparse` classes; the arguments follow Rust
 //! - **Multiple Formats**: CSR, CSC, COO, DOK, LIL, DIA, BSR with easy conversion
 //! - **Efficient Operations**: Sparse matrix-vector/matrix multiplication
 //! - **Linear Solvers**: Direct (LU, Cholesky) and iterative (CG, GMRES) solvers
@@ -39,7 +39,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! scirs2-sparse = "0.6.7"
+//! scirs2-sparse = "0.6.8"
 //! ```
 //!
 //! ```rust
@@ -52,7 +52,7 @@
 //! let sparse = CsrArray::from_triplets(&rows, &cols, &data, (3, 3), false).expect("Operation failed");
 //! ```
 //!
-//! ## 🔒 Version: 0.6.7
+//! ## 🔒 Version: 0.6.8
 //!
 //! ## Matrix vs. Array API
 //!

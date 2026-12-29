@@ -9,7 +9,7 @@
 //!
 //! where the singles-singles coupling matrix is:
 //!
-//!   A_{ia,jb} = (ε_a − ε_i) δ_{ij} δ_{ab} + (ia|jb) − (ij|ab)
+//!   A_{ia,jb} = (ε_a − ε_i) δ_{ij} δ_{ab} + 2 (ia|jb) − (ij|ab)
 //!
 //! Indices: i,j run over occupied MOs; a,b run over virtual MOs.
 //! The MO-basis ERIs are obtained by transforming the AO-basis ERI tensor with
@@ -25,13 +25,12 @@
 //!   ⟨0|r_z|I⟩ = Σ_{ia} X_{ia,I} ⟨i|z|a⟩
 //! and ⟨i|z|a⟩ = Σ_{μν} C_{μi} ⟨μ|z|ν⟩ C_{νa}.
 //!
-//! The dipole integrals use the centroid approximation for simplicity.
 
 use crate::error::{IntegrateError, IntegrateResult};
-use crate::specialized::quantum::gaussian_integrals::build_overlap_matrix;
+use crate::specialized::quantum::gaussian_integrals::build_position_matrices;
 use crate::specialized::quantum::gaussian_integrals::GaussianBasis;
 use crate::specialized::quantum::tdhf::eri::get_eri;
-use crate::specialized::quantum::tdhf::scf::{jacobi_diag, HartreeFockSCF, ScfResult};
+use crate::specialized::quantum::tdhf::scf::{HartreeFockSCF, ScfResult};
 use scirs2_core::ndarray::{Array1, Array2};
 
 // ---------------------------------------------------------------------------
@@ -112,9 +111,8 @@ impl CasidaSolver {
             ));
         }
 
-        // ── Build MO-basis dipole integrals (centroid approximation) ────────
-        let overlap = build_overlap_matrix(basis);
-        let dipole_ao = build_dipole_ao(basis, &overlap);
+        // ── Build MO-basis dipole integrals ─────────────────────────────────
+        let dipole_ao = build_position_matrices(basis);
 
         // ── Build A matrix (TDA) ─────────────────────────────────────────────
         let a_mat = Self::build_a_matrix(scf_result, eri, n_basis, n_occ)?;
@@ -174,9 +172,9 @@ impl CasidaSolver {
         })
     }
 
-    /// Build the Tamm-Dancoff A matrix in the MO basis.
+    /// Build the Tamm-Dancoff A matrix of the singlet excitations in the MO basis.
     ///
-    /// A_{ia,jb} = (ε_a − ε_i) δ_{ij} δ_{ab} + (ia|jb) − (ij|ab)
+    /// A_{ia,jb} = (ε_a − ε_i) δ_{ij} δ_{ab} + 2 (ia|jb) − (ij|ab)
     ///
     /// MO-ERI: (ia|jb) = Σ_{μνλσ} C_{μi} C_{νa} (μν|λσ) C_{λj} C_{σb}
     pub fn build_a_matrix(
@@ -221,7 +219,7 @@ impl CasidaSolver {
                         let iajb = mo_eri(eri, n_basis, c, i, a_mo, j, b_mo);
                         let ijab = mo_eri(eri, n_basis, c, i, j, a_mo, b_mo);
 
-                        a[[row, col]] += iajb - ijab;
+                        a[[row, col]] += 2.0 * iajb - ijab;
                     }
                 }
             }
@@ -281,30 +279,9 @@ fn mo_eri(
 // Dipole integrals (AO basis)
 // ---------------------------------------------------------------------------
 
-/// Build the Cartesian (x,y,z) dipole integral matrices in the AO basis.
-///
-/// Uses centroid approximation: ⟨μ|r_α|ν⟩ ≈ (A_α + B_α)/2 · S_{μν}.
-fn build_dipole_ao(basis: &[GaussianBasis], overlap: &Array2<f64>) -> [Array2<f64>; 3] {
-    let n = basis.len();
-    let mut rmat: [Array2<f64>; 3] = [
-        Array2::zeros((n, n)),
-        Array2::zeros((n, n)),
-        Array2::zeros((n, n)),
-    ];
-    for mu in 0..n {
-        for nu in 0..n {
-            for alpha in 0..3 {
-                let centroid = 0.5 * (basis[mu].center[alpha] + basis[nu].center[alpha]);
-                rmat[alpha][[mu, nu]] = centroid * overlap[[mu, nu]];
-            }
-        }
-    }
-    rmat
-}
-
 /// Compute the transition dipole ⟨0|r_α|I⟩ for excitation I.
 ///
-/// ⟨0|r_α|I⟩ = Σ_{ia} X_{ia,I} ⟨i|r_α|a⟩_MO
+/// ⟨0|r_α|I⟩ = √2 Σ_{ia} X_{ia,I} ⟨i|r_α|a⟩_MO, where √2 stands for the two spins of a singlet
 /// ⟨i|r_α|a⟩_MO = Σ_{μν} C_{μi} r^AO_{α,μν} C_{νa}
 fn compute_transition_dipole(
     x_vec: &[f64],
@@ -336,7 +313,7 @@ fn compute_transition_dipole(
                 mu_alpha += x_ia * dp;
             }
         }
-        tdip[alpha] = mu_alpha;
+        tdip[alpha] = std::f64::consts::SQRT_2 * mu_alpha;
     }
     tdip
 }

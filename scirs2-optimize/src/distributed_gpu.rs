@@ -9,7 +9,7 @@
 //! When the `gpu` feature is enabled (`scirs2-core/array_protocol_wgpu`) and a
 //! wgpu adapter is available at runtime, the differential-evolution inner loop
 //! offloads its parallelizable numeric kernels to the GPU through the
-//! [`scirs2_core::array_protocol::gpu_ndarray::GpuNdarray`] dispatch surface,
+//! `scirs2_core::array_protocol::gpu_ndarray::GpuNdarray` dispatch surface,
 //! mirroring the canonical `unconstrained::lbfgs_gpu` implementation:
 //!
 //! * **Batch fitness reduction** (`evaluate_population_gpu`) — the per-row

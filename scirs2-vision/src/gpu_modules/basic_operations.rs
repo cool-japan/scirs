@@ -162,11 +162,10 @@ struct Params {
 
 @group(0) @binding(0) var<storage, read> input: array<f32>;
 @group(0) @binding(1) var<storage, read> kernel: array<f32>;
-@group(0) @binding(2) var<storage, write> output: array<f32>;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
 @group(0) @binding(3) var<uniform> params: Params;
 
 @compute @workgroup_size(16, 16)
-#[allow(dead_code)]
 fn conv2d_vision(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let y = global_id.y;
     let x = global_id.x;
@@ -336,14 +335,6 @@ fn gpu_separable_convolution(
     kernel_1d: &[f32],
 ) -> Result<Array2<f32>> {
     let (height, width) = image.dim();
-    let kernel_size = kernel_1d.len();
-
-    if !ctx.is_gpu_available() {
-        // Fall back to SIMD
-        return crate::simd_ops::simd_gaussian_blur(image, kernel_size as f32 / 6.0);
-    }
-
-    // GPU implementation - two pass separable convolution
     let image_flat: Vec<f32> = image.iter().cloned().collect();
 
     // First pass: horizontal convolution
@@ -380,6 +371,10 @@ fn gpu_separable_1d_pass(
     width: usize,
     horizontal: bool,
 ) -> Result<Vec<f32>> {
+    if !ctx.is_gpu_available() {
+        return Ok(separable_1d_pass(input, kernel, height, width, horizontal));
+    }
+
     let input_buffer = ctx.context.create_buffer_from_slice(input);
     let kernel_buffer = ctx.context.create_buffer_from_slice(kernel);
     let output_buffer = ctx.context.create_buffer::<f32>(height * width);
@@ -437,11 +432,10 @@ struct SeparableParams {
 
 @group(0) @binding(0) var<storage, read> input: array<f32>;
 @group(0) @binding(1) var<storage, read> kernel: array<f32>;
-@group(0) @binding(2) var<storage, write> output: array<f32>;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
 @group(0) @binding(3) var<uniform> params: SeparableParams;
 
 @compute @workgroup_size(256)
-#[allow(dead_code)]
 fn separable_conv_1d(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let idx = global_id.x;
     let total_size = params.height * params.width;
@@ -479,10 +473,8 @@ fn separable_conv_1d(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 "#
         .to_string(),
-        _ => {
-            // Fall back for unsupported backends
-            return Ok(input.to_vec());
-        }
+        // No source for this backend
+        _ => return Ok(separable_1d_pass(input, kernel, height, width, horizontal)),
     };
 
     ctx.context
@@ -526,9 +518,34 @@ fn separable_conv_1d(@builtin(global_invocation_id) global_id: vec3<u32>) {
                     ctx.backend(),
                     compile_error
                 );
-                Ok(input.to_vec())
+                Ok(separable_1d_pass(input, kernel, height, width, horizontal))
             },
         })
+}
+
+/// The same pass on the CPU: pixels outside of the image count as zero.
+fn separable_1d_pass(
+    input: &[f32],
+    kernel: &[f32],
+    height: usize,
+    width: usize,
+    horizontal: bool,
+) -> Vec<f32> {
+    let half = kernel.len() / 2;
+    let (length, stride) = if horizontal {
+        (width, 1)
+    } else {
+        (height, width)
+    };
+    let pixel = |i: usize| {
+        let position = if horizontal { i % width } else { i / width };
+        let terms = kernel.iter().enumerate().filter_map(|(k, weight)| {
+            let source = (position + k).checked_sub(half).filter(|s| *s < length)?;
+            Some(weight * input[i + source * stride - position * stride])
+        });
+        terms.sum()
+    };
+    (0..height * width).map(pixel).collect()
 }
 
 #[cfg(test)]
@@ -559,6 +576,32 @@ mod tests {
 
             let result = gpu_convolve_2d(&ctx, &image.view(), &kernel.view());
             assert!(result.is_ok());
+        }
+    }
+
+    /// Without a kernel for the backend, as on Metal, the image came back as it was.
+    #[test]
+    fn passes_blur_in_both_directions() {
+        let kernel = [0.25, 0.5, 0.25];
+        let image = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
+        assert_eq!(
+            separable_1d_pass(&image, &kernel, 2, 3, true),
+            [1.0, 2.25, 2.5, 8.0, 18.0, 20.0]
+        );
+        assert_eq!(
+            separable_1d_pass(&image, &kernel, 2, 3, false),
+            [2.5, 5.0, 10.0, 4.25, 8.5, 17.0]
+        );
+
+        if let Ok(ctx) = GpuVisionContext::new() {
+            let mut point = Array2::zeros((21, 21));
+            point[[10, 10]] = 1.0;
+            let blurred = gpu_gaussian_blur(&ctx, &point.view(), 1.0).expect("blur");
+            // SciPy: gaussian_filter(point, 1, truncate=3)[10, 10:13]
+            for (column, expected) in [(10, 0.159241), (11, 0.096585), (12, 0.021551)] {
+                let found = blurred[[10, column]];
+                assert!((found - expected).abs() < 1e-4, "{found} {expected}");
+            }
         }
     }
 }

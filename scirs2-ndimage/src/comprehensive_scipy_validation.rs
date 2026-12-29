@@ -103,13 +103,21 @@ impl SciPyValidationSuite {
     /// Validate Gaussian filter against known reference values
     pub fn validate_gaussian_filter(&mut self) -> Result<()> {
         // Test case 1: Simple 3x3 array with sigma=1.0
-        // Reference values computed with SciPy 1.11.0
+        // Reference values computed with SciPy (mode "reflect")
         let input = scirs2_core::ndarray::array![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]];
 
         let reference = scirs2_core::ndarray::array![
-            [2.9347, 3.9745, 4.5966],
-            [4.6665, 5.0000, 5.3335],
-            [5.4034, 6.0255, 7.0653]
+            [
+                2.688_295_065_090_733_3,
+                3.266_221_298_818_05,
+                3.844_147_532_545_367_3
+            ],
+            [4.422_073_766_272_684, 5.0, 5.577_926_233_727_317],
+            [
+                6.155_852_467_454_633_5,
+                6.733_778_701_181_951,
+                7.311_704_934_909_268
+            ]
         ];
 
         let result = gaussian_filter(&input, 1.0, None, None)?;
@@ -123,7 +131,7 @@ impl SciPyValidationSuite {
                 .iter()
                 .cloned()
                 .collect(),
-            "SciPy 1.11.0 reference values".to_string(),
+            "SciPy reference values".to_string(),
         );
 
         self.add_result(validation);

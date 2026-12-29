@@ -7,7 +7,7 @@ use super::processing::{
     optimize_simd_configuration, process_image_tiled, process_image_whole,
     should_use_tiled_processing, validate_input_image,
 };
-use super::quality::compute_advanced_refined_quality_metrics;
+use super::quality::quality_metrics as metrics_of_basis;
 use super::reconstruction::{
     analyze_noise_characteristics, apply_adaptive_denoising,
     apply_perceptual_coefficient_processing, compute_coefficient_statistics,
@@ -23,14 +23,11 @@ use scirs2_core::ndarray::Array2;
 use scirs2_core::random::{Rng, RngExt};
 use scirs2_core::simd_ops::PlatformCapabilities;
 
-/// Advanced-refined 2D wavelet packet decomposition with memory efficiency and adaptive basis selection
+/// Wavelet packets of an image, with the best basis for the cost function of the configuration
 ///
-/// This function provides the most advanced 2D wavelet packet analysis with:
-/// - Memory-efficient streaming decomposition for arbitrarily large images
-/// - Machine learning-guided adaptive decomposition strategies
-/// - SIMD-accelerated lifting schemes for maximum performance
-/// - Comprehensive quality analysis and perceptual optimization
-/// - Real-time processing capabilities with bounded memory usage
+/// All packets of up to `max_levels` levels are computed; blocks with an axis below
+/// `min_subband_size` are not split again. The image is continued periodically. See
+/// [`AdvancedRefinedWaveletPacketResult`] for the order of the coefficients.
 ///
 /// # Arguments
 ///
@@ -102,10 +99,11 @@ pub fn advanced_refined_wavelet_packet_2d(
     let tree_build_time = decomposition_time.elapsed().as_secs_f64() * 1000.0;
 
     // Compute comprehensive quality metrics
-    let quality_metrics = compute_advanced_refined_quality_metrics(
+    let quality_metrics = metrics_of_basis(
         image,
         &processing_result,
         &decomposition_tree,
+        wavelet,
         &config.quality_config,
     )?;
 
@@ -132,13 +130,10 @@ pub fn advanced_refined_wavelet_packet_2d(
     })
 }
 
-/// Advanced-refined inverse wavelet packet transform with perceptual optimization
+/// Inverse of [`advanced_refined_wavelet_packet_2d`]
 ///
-/// Reconstructs an image from wavelet packet coefficients with advanced optimization:
-/// - Perceptual quality optimization during reconstruction
-/// - Adaptive quantization based on human visual system models
-/// - Real-time denoising with edge preservation
-/// - Memory-efficient reconstruction for large coefficient sets
+/// Only the packets of the basis `decomposition_tree.optimal_basis` are used. Unchanged coefficients
+/// give the image back to rounding.
 ///
 /// # Arguments
 ///
@@ -157,25 +152,14 @@ pub fn advanced_refined_wavelet_packet_inverse_2d(
 ) -> SignalResult<AdvancedRefinedReconstructionResult> {
     let start_time = std::time::Instant::now();
 
-    // Initialize reconstruction with perceptual optimization
-    let _reconstruction_engine = PerceptualReconstructionEngine::new(config);
-
-    // Apply adaptive coefficient processing
-    let processed_coefficients = if config.quality_config.compute_perceptual_metrics {
-        apply_perceptual_coefficient_processing(&result.coefficients, &result.decomposition_tree)?
-    } else {
-        result.coefficients.clone()
-    };
-
-    // Memory-efficient reconstruction
     let reconstructed_image = if config.memory_efficient {
         reconstruct_image_memory_efficient(
-            &processed_coefficients,
+            &result.coefficients,
             &result.decomposition_tree,
             wavelet,
         )?
     } else {
-        reconstruct_image_standard(&processed_coefficients, &result.decomposition_tree, wavelet)?
+        reconstruct_image_standard(&result.coefficients, &result.decomposition_tree, wavelet)?
     };
 
     // Compute reconstruction quality metrics
@@ -186,17 +170,14 @@ pub fn advanced_refined_wavelet_packet_inverse_2d(
         image: reconstructed_image,
         reconstruction_time_ms: reconstruction_time,
         quality_metrics: reconstruction_metrics,
-        coefficient_utilization: compute_coefficient_utilization(&processed_coefficients),
+        coefficient_utilization: compute_coefficient_utilization(&result.coefficients),
     })
 }
 
-/// Advanced real-time denoising using advanced-refined wavelet analysis
+/// Denoising by a threshold on the detail coefficients of wavelet packets
 ///
-/// Provides state-of-the-art denoising with:
-/// - Multi-scale noise analysis and adaptive thresholding
-/// - Edge-preserving smoothing with perceptual optimization
-/// - Real-time processing for streaming applications
-/// - Memory-bounded operation for embedded systems
+/// The threshold is the standard deviation of the noise, from `noise_variance` or estimated from the
+/// image, times 2 for each two levels.
 ///
 /// # Arguments
 ///

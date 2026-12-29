@@ -50,6 +50,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Slope: {:.4}", ols_slope);
     println!();
 
+    // The charts have text, and a font is not part of this crate
+    let Some(font) = std::env::args().nth(1) else {
+        println!("To draw the charts, pass the path of a TrueType font as the first argument.");
+        return Ok(());
+    };
+    let font: &'static [u8] = Box::leak(std::fs::read(font)?.into_boxed_slice());
+    plotters::style::register_font("sans-serif", FontStyle::Normal, font)
+        .map_err(|_| "the file is not a TrueType font")?;
+
     // Create a plot to visualize the results
     let root = BitMapBackend::new("ransac_regression.png", (800, 600)).into_drawing_area();
 

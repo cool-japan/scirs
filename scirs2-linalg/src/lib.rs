@@ -20,7 +20,7 @@
 //!
 //! ## 🎯 Key Features
 //!
-//! - **SciPy/NumPy Compatibility**: Drop-in replacement for `scipy.linalg` and `numpy.linalg`
+//! - **Modeled after SciPy**: names and results follow `scipy.linalg` and `numpy.linalg`; the arguments follow Rust
 //! - **Native BLAS/LAPACK**: Pure Rust implementation via OxiBLAS (no system dependencies)
 //! - **SIMD Acceleration**: AVX/AVX2/AVX-512 optimized operations for f32/f64
 //! - **GPU Support**: CUDA, ROCm, OpenCL, and Metal acceleration
@@ -49,9 +49,9 @@
 //! Add to your `Cargo.toml`:
 //! ```toml
 //! [dependencies]
-//! scirs2-linalg = "0.6.7"
+//! scirs2-linalg = "0.6.8"
 //! # Optional features
-//! scirs2-linalg = { version = "0.6.7", features = ["simd", "parallel", "gpu"] }
+//! scirs2-linalg = { version = "0.6.8", features = ["simd", "parallel", "gpu"] }
 //! ```
 //!
 //! ### Basic Matrix Operations
@@ -189,17 +189,6 @@
 //! └── Compatibility Layer (SciPy-compatible API)
 //! ```
 //!
-//! ## 📊 Performance
-//!
-//! | Operation | Size | Pure Rust | BLAS/LAPACK | SIMD | GPU |
-//! |-----------|------|-----------|-------------|------|-----|
-//! | Matrix Multiply | 1000×1000 | 2.5s | 15ms | 180ms | 5ms |
-//! | SVD | 1000×1000 | 8.2s | 120ms | N/A | 35ms |
-//! | Eigenvalues | 1000×1000 | 6.8s | 95ms | N/A | 28ms |
-//! | Solve (direct) | 1000×1000 | 1.8s | 22ms | 140ms | 8ms |
-//!
-//! **Note**: Benchmarks on AMD Ryzen 9 5950X with NVIDIA RTX 3090. BLAS/LAPACK uses OxiBLAS (pure Rust).
-//!
 //! ## 🔗 Integration
 //!
 //! Works seamlessly with other SciRS2 crates:
@@ -210,8 +199,8 @@
 //!
 //! ## 🔒 Version Information
 //!
-//! - **Version**: 0.6.7
-//! - **Release Date**: 2026-12-26
+//! - **Version**: 0.6.8
+//! - **Release Date**: 2026-12-29
 //! - **MSRV** (Minimum Supported Rust Version): 1.70.0
 //! - **Documentation**: [docs.rs/scirs2-linalg](https://docs.rs/scirs2-linalg)
 //! - **Repository**: [github.com/cool-japan/scirs](https://github.com/cool-japan/scirs)
@@ -237,6 +226,7 @@ pub mod convolution;
 mod decomposition;
 pub mod decomposition_advanced;
 pub mod decomposition_enhanced;
+mod equation_kernels;
 // Main eigen module
 pub mod eigen;
 pub use self::eigen::{
@@ -265,6 +255,7 @@ pub mod matrixfree;
 pub mod mixed_precision;
 // Mixed CPU/GPU solver: f32/f64 factorization + iterative refinement
 pub mod mixed_cpu_gpu_solver;
+mod nested;
 mod norm;
 pub mod optim;
 pub mod parallel;
@@ -469,7 +460,7 @@ pub use self::complex::enhanced_ops::{
 };
 pub use self::complex::{complex_inverse, complex_matmul, hermitian_transpose};
 // Main decomposition functions with workers parameter
-pub use self::decomposition::{cholesky, lu, qr, schur, svd};
+pub use self::decomposition::{cholesky, lu, qr, qz, schur, svd};
 // Backward compatibility versions (deprecated)
 pub use self::decomposition::{cholesky_default, lu_default, qr_default, svd_default};
 // Advanced decomposition functions
@@ -658,8 +649,8 @@ pub mod prelude {
     // };
     // pub use super::matrix_calculus::{directional_derivative, gradient, hessian, jacobian};
     pub use super::matrix_dynamics::{
-        lyapunov_solve, matrix_exp_action, matrix_ode_solve, quantum_evolution, riccati_solve,
-        stability_analysis, DynamicsConfig, ODEResult,
+        lyapunov_solve, matrix_exp_action, matrix_ode_solve, quantum_evolution,
+        quantum_evolution_complex, riccati_solve, stability_analysis, DynamicsConfig, ODEResult,
     };
     pub use super::matrix_factorization::{
         interpolative_decomposition, nmf, rank_revealing_qr, utv_decomposition,

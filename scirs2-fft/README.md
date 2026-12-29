@@ -7,27 +7,25 @@
 
 **Fast Fourier Transform library for Rust, modeled after SciPy's fft module.**
 
-`scirs2-fft` provides a comprehensive suite of frequency-domain algorithms — FFT, RFFT, DCT/DST, STFT, NUFFT, sparse FFT, fractional FFT, wavelet packets, polyphase filter banks, and more — all in pure Rust using OxiFFT as the core FFT engine.
+`scirs2-fft` provides a comprehensive suite of frequency-domain algorithms — FFT, RFFT, DCT/DST, STFT, NUFFT, sparse FFT, fractional FFT, wavelet packets, the Hilbert-Huang transform, and more — all in pure Rust using OxiFFT as the core FFT engine.
 
-Tested: 699/699 tests passing with default features, 743/743 with `--all-features` (verified 2026-12-08); 140 doc tests pass.
-
-**0.6.6:** adapted to wgpu 31 (`get_mapped_range()` failures are returned as `FFTError`); `oxifft` 0.4.2; no longer pulls rand 0.8 / getrandom 0.2 (via `statrs` 0.19.1), so `wasm32-unknown-unknown` consumers no longer need getrandom 0.2's `js` feature. See CHANGELOG.md `[0.6.6]`.
+**0.6.8:** `fft(x, None)` and `ifft(x, None)` return as many values as `x` has; they padded `x` with zeros to the next power of two. The same holds for `fft_simd`, `ifft_simd`, `fft_adaptive` and `ifft_adaptive`. Code that wants the padding passes `Some(x.len().next_power_of_two())`. `dct` and `idct` agree with SciPy for `"ortho"` and invert each other for all four types, and `fftfreq` is right for every spacing. Known issues: `fht`, `frft`, `hfft` of half a signal, `rfft2` with a norm, `dst` type 3 with `"ortho"`. See CHANGELOG.md `[0.6.8]`.
 
 ## Installation
 
 ```toml
 [dependencies]
-scirs2-fft = "0.6.7"
+scirs2-fft = "0.6.8"
 ```
 
 With parallel processing:
 
 ```toml
 [dependencies]
-scirs2-fft = { version = "0.6.7", features = ["parallel"] }
+scirs2-fft = { version = "0.6.8", features = ["parallel"] }
 ```
 
-## Features (v0.6.7)
+## Features (v0.6.8)
 
 ### Core Transforms
 
@@ -45,82 +43,70 @@ scirs2-fft = { version = "0.6.7", features = ["parallel"] }
 
 ### DCT and DST Variants
 
-- DCT types I, II, III, IV, V, VI, VII, VIII
-- DST types I, II, III, IV, V, VI, VII, VIII
-- Inverse transforms for all types
-- MDCT (Modified DCT) and MDST
-- N-dimensional DCT/DST
+- DCT and DST types I to IV with their inverses, in one, two and N dimensions (`DCTType`, `DSTType`)
+- Types V to VIII as functions of their own (`dct_v` … `dct_viii`, `dst_v` … `dst_viii`)
+- MDCT and MDST (`mdct`, `imdct`, `mdst`, `imdst`)
 
 ### Window Functions Library
 
-100+ window functions including:
-- Standard: Hann, Hamming, Blackman, Bartlett, flat-top
-- Kaiser, Gaussian, Tukey, Parzen, Bohman
-- Nuttall, Blackman-Harris, Blackman-Nuttall
-- DPSS (discrete prolate spheroidal sequences) for multi-taper
-- Exponential, triangular, rectangular (boxcar)
-- General cosine and general Hamming families
-- Kaiser-Bessel derived (KBD)
+`Window` (`get_window`):
+- Rectangular, Hann, Hamming, Blackman, Bartlett, flat top
+- Kaiser, Gaussian, Tukey, Parzen, Bohman, Bartlett-Hann, cosine, exponential
+- Blackman-Harris, Nuttall
+
+`ExtendedWindow` (`get_extended_window`):
+- Dolph-Chebyshev, Slepian (DPSS), Taylor, Lanczos, Planck taper, Poisson, Hann-Poisson, Cauchy, ultraspherical
 
 ### Short-Time Fourier Transform
 
-- `stft` / `istft` with configurable window, overlap, and boundary handling
+- `spectrogram_stft` / `istft` with configurable window, overlap, and boundary handling
 - `spectrogram` (power spectral density)
 - Normalized spectrogram for visualization
 - Waterfall plot data generation (3D mesh, line stacks)
-- Coherence and cross-spectral density
+- Coherence (`spectral_coherence`), reassigned spectrogram, synchrosqueezing, Griffin-Lim
 
-### Sparse FFT (Sub-Linear Time)
+### Sparse FFT
 
 - Sublinear sparse FFT (O(k log n) for k-sparse signals)
 - Compressed sensing-based sparse FFT
 - Iterative sparse FFT (robust to noise)
 - Frequency pruning variant
-- Prony method for damped sinusoid recovery
-- MUSIC algorithm for super-resolution spectral estimation
+- Spectral flatness variant
 - Batch sparse FFT (parallel CPU processing)
 - GPU-accelerated sparse FFT (CUDA/ROCm/SYCL via feature flag)
 
 ### Specialized Transforms
 
-- Fractional Fourier Transform (FrFT) — 3 algorithm variants (Ozaktas-Arikan, Candan, sampling)
+- Fractional Fourier Transform (FrFT) — 3 algorithm variants (chirp decomposition, Ozaktas, eigenvectors of the DFT)
 - Chirp-Z Transform (CZT) — FFT on arbitrary contours in the z-plane
-- Non-Uniform FFT (NUFFT) types 1, 2, and 3 (Gaussian / sinc interpolation)
+- Non-Uniform FFT (NUFFT) types 1 and 2 (`nufft_type1`, `nufft_type2`)
 - Fast Hankel Transform (FHT)
 - Hilbert transform (analytic signal)
 - Hartley transform
-- Number-theoretic Transform (NTT) over prime fields
 - Bluestein's algorithm for prime-length FFT
 - Mixed-radix FFT (arbitrary composite lengths)
 
 ### Spectral Estimation
 
-- Lomb-Scargle periodogram for irregularly sampled data
-- MUSIC (Multiple Signal Classification) algorithm
-- ESPRIT algorithm for frequency estimation
-- Burg method (AR model-based PSD)
-- Welch's method for PSD estimation
-- Multitaper spectral analysis (DPSS windows)
+- `spectrogram` with density and spectrum scaling
+- Coherence of two signals (`spectral_coherence`)
+- Ambiguity function, cyclostationary analysis, Wigner-Ville distribution (`ambiguity`, `cyclostationary`, `wigner_ville`)
+
+The Lomb-Scargle periodogram, Welch's method, multitaper and parametric spectral estimation are in
+[`scirs2-signal`](https://crates.io/crates/scirs2-signal).
 
 ### Wavelet Packets
 
 - Wavelet packet transform tree
 - Best-basis selection (entropy criterion)
 - Reconstruction from wavelet packet tree
-- Available wavelet families: Daubechies, Symlets, Coiflets, Biorthogonal
-
-### Polyphase Filter Bank
-
-- Analysis and synthesis polyphase filter banks
-- Critically sampled and oversampled configurations
-- Perfect reconstruction condition verification
-- DFT modulated filter banks
+- Wavelets: Haar, Daubechies 2 to 5, Symlets 2 and 4, Coiflet 1, biorthogonal 2.2
 
 ### Hilbert-Huang Transform (HHT)
 
 - Empirical Mode Decomposition (EMD) into Intrinsic Mode Functions (IMFs)
 - Instantaneous frequency and amplitude via Hilbert transform
-- Ensemble EMD (EEMD) and Complete EEMD (CEEMDAN) for noise-assisted decomposition
+- Ensemble EMD (`eemd`) for noise-assisted decomposition
 - Hilbert spectrum visualization data
 
 ### Multidimensional FFT Utilities
@@ -132,10 +118,10 @@ scirs2-fft = { version = "0.6.7", features = ["parallel"] }
 
 ### Convolution and Correlation
 
-- Overlap-save and overlap-add convolution
-- Circular convolution via FFT
-- Cross-correlation and autocorrelation
-- FFT-based polynomial multiplication
+- Convolution, cross-correlation and FIR filters by FFT (`convolve`, `cross_correlate`, `fir_filter`)
+
+`convolve` uses only the first 512 samples of each input, and `frequency_filter` only the first 1024
+samples of the signal. For longer signals use `scirs2-signal`.
 
 ### Plan Caching and Execution
 
@@ -166,23 +152,23 @@ let real_spectrum = rfft(&signal, None)?;  // length = n/2 + 1
 ### DCT
 
 ```rust
-use scirs2_fft::dct::{dct, idct, DctType};
+use scirs2_fft::{dct, idct, DCTType};
 
 let data = vec![1.0_f64, 2.0, 3.0, 4.0];
-let coeffs = dct(&data, DctType::II, None)?;   // DCT-II (most common)
-let back = idct(&coeffs, DctType::II, None)?;
+let coeffs = dct(&data, Some(DCTType::Type2), Some("ortho"))?;   // DCT-II (most common)
+let back = idct(&coeffs, Some(DCTType::Type2), Some("ortho"))?;
 ```
 
 ### STFT and Spectrogram
 
 ```rust
-use scirs2_fft::{stft, spectrogram, Window};
+use scirs2_fft::{spectrogram, spectrogram_stft, Window};
 
 let fs = 44100.0_f64;
 let signal: Vec<f64> = (0..44100).map(|i| (2.0 * std::f64::consts::PI * 440.0 * i as f64 / fs).sin()).collect();
 
 // Short-Time Fourier Transform
-let (freqs, times, stft_mat) = stft(&signal, Window::Hann, 1024, Some(512), None, Some(fs), None, None)?;
+let (freqs, times, stft_mat) = spectrogram_stft(&signal, Window::Hann, 1024, Some(512), None, Some(fs), None, None, None)?;
 
 // Power spectral density spectrogram
 let (freqs, times, psd) = spectrogram(&signal, Some(fs), Some(Window::Hann), Some(1024), Some(512), None, None, Some("density"), Some("psd"))?;
@@ -191,7 +177,7 @@ let (freqs, times, psd) = spectrogram(&signal, Some(fs), Some(Window::Hann), Som
 ### Fractional Fourier Transform
 
 ```rust
-use scirs2_fft::fractional_ft::frft;
+use scirs2_fft::frft;
 
 let signal: Vec<f64> = (0..256).map(|i| (0.1 * i as f64).sin()).collect();
 // alpha = 0.5: halfway between time and frequency domain
@@ -203,43 +189,26 @@ let result = frft(&signal, 0.5, None)?;
 ```rust
 use scirs2_fft::sparse_fft::{sparse_fft, SparseFFTAlgorithm};
 
+let signal: Vec<f64> = (0..256)
+    .map(|i| (2.0 * std::f64::consts::PI * 10.0 * i as f64 / 256.0).sin())
+    .collect();
+
 // Signal with only a few significant frequency components
-let result = sparse_fft(&signal, 5, SparseFFTAlgorithm::Sublinear, None)?;
+let result = sparse_fft(&signal, 2, Some(SparseFFTAlgorithm::Sublinear), None)?;
 println!("Dominant frequencies: {:?}", result.indices);
 println!("Their amplitudes: {:?}", result.values);
-```
-
-### Lomb-Scargle Periodogram
-
-```rust
-use scirs2_fft::spectral_analysis::lomb_scargle;
-
-// Irregularly sampled time series
-let times: Vec<f64> = vec![0.0, 0.3, 0.7, 1.1, 2.0, 3.5, 5.1];
-let values: Vec<f64> = vec![1.0, 0.5, -0.3, -0.9, -0.2, 0.8, 0.4];
-let frequencies: Vec<f64> = (1..=50).map(|i| i as f64 * 0.1).collect();
-
-let power = lomb_scargle(&times, &values, &frequencies, true)?;
-```
-
-### NTT (Number-Theoretic Transform)
-
-```rust
-use scirs2_fft::ntt::ntt;
-
-let data: Vec<u64> = vec![1, 2, 3, 4, 5, 6, 7, 8];
-let prime = 998_244_353_u64;  // NTT-friendly prime
-let result = ntt(&data, prime)?;
 ```
 
 ### Wavelet Packet Transform
 
 ```rust
-use scirs2_fft::wavelet_packets::{WaveletPacketTree, WaveletFamily};
+use scirs2_fft::{wp_best_basis, wp_reconstruct, wpd, WaveletPacket};
 
 let signal: Vec<f64> = (0..256).map(|i| (i as f64 * 0.1).sin()).collect();
-let tree = WaveletPacketTree::new(&signal, WaveletFamily::Daubechies(4), 4)?;
-let best_basis = tree.best_basis()?;
+let tree = wpd(&signal, WaveletPacket::Db4, 4)?;
+let energy_entropy = |c: &[f64]| -c.iter().map(|x| x * x).filter(|e| *e > 0.0).map(|e| e * e.ln()).sum::<f64>();
+let basis = wp_best_basis(&tree, energy_entropy)?;
+let restored = wp_reconstruct(&tree, &basis)?;
 ```
 
 ## Feature Flags
@@ -255,7 +224,7 @@ let best_basis = tree.best_basis()?;
 | `sycl` | Cross-platform SYCL sparse FFT backend |
 | `python` | Python bindings (via `scirs2-core/python`) |
 
-Note: this crate's own `Cargo.toml` has no standalone `gpu` feature (corrected 2026-07-15 — the previous table entry named a feature that does not exist here; `scirs2-fft` unconditionally requests `scirs2-core`'s `gpu` feature as a dependency feature, but does not expose one of its own under that name). `default = ["helper", "window", "parallel", "oxifft"]`; `helper`/`window`/`minimal`/`oxifft`/`never` are internal composition features not intended for direct end-user toggling.
+There is no feature `gpu`. `default = ["helper", "window", "parallel", "oxifft"]`; `helper`, `window`, `minimal`, `oxifft` and `never` are internal.
 
 ## Links
 

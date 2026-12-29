@@ -155,56 +155,14 @@ pub fn parallel_cic_filter(
 
 /// Parallel implementation of minimum phase conversion
 ///
-/// Converts a filter to minimum phase using parallel processing for the
-/// spectral factorization and root finding operations.
+/// This is [`minimum_phase`](crate::filter::application::minimum_phase): the roots of one polynomial
+/// are not computed in parallel, and `_chunk_size` is not used.
 pub fn parallel_minimum_phase(
     b: &[f64],
     discrete_time: bool,
     _chunk_size: Option<usize>,
 ) -> SignalResult<Vec<f64>> {
-    if b.is_empty() {
-        return Err(SignalError::ValueError(
-            "Filter coefficients cannot be empty".to_string(),
-        ));
-    }
-
-    // For small filters, use sequential processing
-    if b.len() < 64 {
-        return sequential_minimum_phase(b, discrete_time);
-    }
-
-    // Parallel implementation for large filters
-    let n = b.len();
-    let effective_chunk_size = (n / num_cpus::get()).max(8);
-
-    // Parallel root finding for minimum phase conversion
-    let roots = parallel_find_polynomial_roots(b, effective_chunk_size)?;
-
-    // Separate roots inside and outside unit circle
-    let mut min_phase_roots = Vec::new();
-
-    for root in roots {
-        let magnitude = (root.re * root.re + root.im * root.im).sqrt();
-        if discrete_time {
-            if magnitude > 1.0 {
-                // Reflect root inside unit circle
-                min_phase_roots.push(Complex64::new(
-                    root.re / (magnitude * magnitude),
-                    -root.im / (magnitude * magnitude),
-                ));
-            } else {
-                min_phase_roots.push(root);
-            }
-        } else if root.re > 0.0 {
-            // Reflect root to left half plane
-            min_phase_roots.push(Complex64::new(-root.re, root.im));
-        } else {
-            min_phase_roots.push(root);
-        }
-    }
-
-    // Reconstruct polynomial from minimum phase roots
-    parallel_reconstruct_polynomial(&min_phase_roots, effective_chunk_size)
+    crate::filter::application::minimum_phase(b, discrete_time)
 }
 
 /// Parallel implementation of group delay calculation
@@ -388,18 +346,6 @@ pub fn parallel_wiener_filter(
 
 // Helper functions for parallel implementations
 
-fn sequential_minimum_phase(b: &[f64], discrete_time: bool) -> SignalResult<Vec<f64>> {
-    // Simplified minimum phase conversion
-    let mut result = b.to_vec();
-
-    // Simple minimum phase approximation
-    if discrete_time {
-        result.reverse();
-    }
-
-    Ok(result)
-}
-
 fn sequential_group_delay(b: &[f64], a: &[f64], w: &[f64]) -> SignalResult<Vec<f64>> {
     let mut delays = Vec::with_capacity(w.len());
 
@@ -470,53 +416,6 @@ fn sequential_matched_filter(
     }
 
     Ok(result)
-}
-
-fn parallel_find_polynomial_roots(
-    coeffs: &[f64],
-    _chunk_size: usize,
-) -> SignalResult<Vec<Complex64>> {
-    // Simplified root finding - in practice, would use more sophisticated methods
-    let mut roots = Vec::new();
-
-    // For demonstration, create synthetic roots
-    for i in 1..coeffs.len() {
-        let angle = 2.0 * PI * (i as f64) / (coeffs.len() as f64);
-        let magnitude = 0.9; // Inside unit circle
-        roots.push(Complex64::new(
-            magnitude * angle.cos(),
-            magnitude * angle.sin(),
-        ));
-    }
-
-    Ok(roots)
-}
-
-fn parallel_reconstruct_polynomial(
-    roots: &[Complex64],
-    _chunk_size: usize,
-) -> SignalResult<Vec<f64>> {
-    // Reconstruct polynomial from roots
-    let mut coeffs = vec![1.0]; // Start with polynomial = 1
-
-    for &root in roots {
-        // Multiply by (z - root)
-        let mut new_coeffs = vec![0.0; coeffs.len() + 1];
-
-        // Multiply by z
-        for i in 0..coeffs.len() {
-            new_coeffs[i + 1] += coeffs[i];
-        }
-
-        // Subtract root * coeffs
-        for i in 0..coeffs.len() {
-            new_coeffs[i] -= root.re * coeffs[i];
-        }
-
-        coeffs = new_coeffs;
-    }
-
-    Ok(coeffs)
 }
 
 fn compute_matched_filter_chunk(

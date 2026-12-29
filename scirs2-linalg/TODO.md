@@ -1,10 +1,12 @@
 # scirs2-linalg Development TODO
 
-## Status: v0.6.7 (released 2026-12-26)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** the functions of matrices (`expm`, `logm`, `sqrtm`, `signm` and their kin), `cond`, the eigenvalue functions (`eig` from order 3 on), the Riccati and Lyapunov solvers and balanced truncation were repaired and compared with SciPy and mpmath. The size of the elements does not decide any more whether a matrix is singular. Known issues: `HSSMatrix::matvec`, `simd_quantized_matmul` with `Affine`, `matrix_ode_solve` with the default options. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-linalg`, 2026-12-28, 0 failed): 2218 passed / 0 ignored with default features; 2449 passed / 0 ignored with `--all-features`; 577 documentation examples pass.
 
 **0.6.7:** `simd_ops::{simd_matmul_f32, simd_gemm_f32, simd_matmul_optimized_f32}` returned wrong results above the block size of `scirs2-core`; repaired there, with tests around the block sizes here. `lowrank::pca` returns the explained variance ratio relative to the variance of the whole data. See CHANGELOG.md `[0.6.7]`.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 2151 passed / 0 skipped with default features; 2382 passed / 0 skipped with `--all-features`.
 
 **0.6.6:** `svd` is backward stable (Householder bidiagonalisation followed by implicit-shift Golub-Kahan QR, `svd_kernel.rs`); routines given `workers = Some(n)` with n > 1 on matrices above 100 rows no longer hang or run out of memory; library code no longer writes the process environment (20 `std::env::set_var` / `remove_var` calls removed); `cp_als` no longer starts from rank-1 factors; the p-values of `box_m_test`, `mauchly_sphericity_test` and `mardia_normality_test` are the exact chi-square / normal tails. See CHANGELOG.md `[0.6.6]`.
 

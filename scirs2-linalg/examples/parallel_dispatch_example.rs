@@ -55,8 +55,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x_cg = ParallelSolver::conjugate_gradient(&a.view(), &b.view(), 100, 1e-10, Some(4))?;
     println!("CG solution norm: {}", x_cg.mapv(|x| x * x).sum().sqrt());
 
-    // Jacobi method
-    let x_jacobi = ParallelSolver::jacobi(&a.view(), &b.view(), 100, 1e-6, Some(4))?;
+    // Jacobi method; it converges for matrices with a dominant diagonal, such as `matrix`
+    let x_jacobi = ParallelSolver::jacobi(&matrix.view(), &b.view(), 100, 1e-6, Some(4))?;
     println!(
         "Jacobi solution norm: {}",
         x_jacobi.mapv(|x| x * x).sum().sqrt()

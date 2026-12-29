@@ -18,7 +18,7 @@
 
 // ✅ SciRS2 POLICY: Use scirs2_core for all external dependencies
 use crate::{LinalgError, LinalgResult};
-use scirs2_core::ndarray::{Array1, Array2, ArrayBase, Data, Ix1, Ix2, ScalarOperand};
+use scirs2_core::ndarray::{Array1, Array2, ArrayBase, Axis, Data, Ix1, Ix2, ScalarOperand};
 use scirs2_core::numeric::{Float, NumAssign, Zero};
 use scirs2_core::Complex;
 use std::iter::Sum;
@@ -604,24 +604,23 @@ where
     Ok(s.iter().filter(|&&val| val > threshold).count())
 }
 
-/// Condition number
+/// Condition number with respect to the 2-norm: the largest singular value divided by the
+/// smallest one, infinity if that is zero
 pub fn cond<A, S>(a: &ArrayBase<S, Ix2>) -> LinalgResult<A>
 where
     A: Float + NumAssign + Sum + Send + Sync + ScalarOperand + 'static,
     S: Data<Elem = A>,
 {
-    let (_, s, _) = crate::svd(&a.view(), false, None)?;
-    let s_max = s.iter().fold(A::zero(), |a, &b| if b > a { b } else { a });
-    let s_min = s
-        .iter()
-        .fold(s_max, |a, &b| if b < a && b > A::zero() { b } else { a });
-    if s_min == A::zero() {
-        return Ok(A::infinity());
-    }
-    Ok(s_max / s_min)
+    crate::norm::validate_condition_input(&a.view())?;
+    crate::norm::condition_number(&a.view(), crate::norm::ConditionNorm::Two, None)
 }
 
 /// Matrix norm
+///
+/// `ord` is one of `"fro"` (also `None`), `"nuc"` (the sum of the singular values), `"2"` and
+/// `"-2"` (the largest and the smallest singular value), `"1"` and `"-1"` (the largest and the
+/// smallest sum of the absolute values of a column), `"inf"` and `"-inf"` (of a row), as in
+/// `scipy.linalg.norm`. Everything else is an error.
 pub fn norm<A, S>(a: &ArrayBase<S, Ix2>, ord: Option<&str>) -> LinalgResult<A>
 where
     A: Float + NumAssign + Sum + Send + Sync + ScalarOperand + 'static,
@@ -632,6 +631,25 @@ where
         Some("2") => {
             let (_, s, _) = crate::svd(&a.view(), false, None)?;
             Ok(s[[0]])
+        }
+        Some("-2") => {
+            let (_, s, _) = crate::svd(&a.view(), false, None)?;
+            Ok(s.iter().copied().fold(A::infinity(), A::min))
+        }
+        Some("nuc") => {
+            let (_, s, _) = crate::svd(&a.view(), false, None)?;
+            Ok(s.iter().copied().sum())
+        }
+        Some(ord @ ("1" | "-1" | "inf" | "-inf")) => {
+            let axis = usize::from(ord.ends_with("inf"));
+            let sums = a.map_axis(Axis(axis), |lane| {
+                lane.iter().map(|value| value.abs()).sum::<A>()
+            });
+            if ord.starts_with('-') {
+                Ok(sums.iter().copied().fold(A::infinity(), A::min))
+            } else {
+                Ok(sums.iter().copied().fold(A::zero(), A::max))
+            }
         }
         _ => Err(LinalgError::ComputationError(format!(
             "norm ord={:?} not implemented",

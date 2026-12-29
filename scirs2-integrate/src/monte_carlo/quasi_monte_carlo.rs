@@ -10,7 +10,7 @@
 //! | Struct | Type | Notes |
 //! |--------|------|-------|
 //! | [`HaltonSequence`] | Van der Corput in prime bases | Simple; correlations in high dims |
-//! | [`SobolSequence`] | Direction-number construction | Excellent up to ~21 dims (built-in) |
+//! | [`SobolSequence`] | Direction-number construction | Excellent uniformity |
 //! | [`LatticeRule`] | Korobov rank-1 lattice | Best for periodic integrands |
 //!
 //! ## Integration helpers
@@ -26,8 +26,8 @@
 
 use crate::error::{IntegrateError, IntegrateResult};
 use scirs2_core::ndarray::{Array1, Array2};
+use scirs2_core::random::digital_net::DigitalNet;
 use scirs2_core::random::prelude::*;
-use scirs2_core::random::Uniform;
 use scirs2_core::Distribution;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -179,14 +179,15 @@ fn is_prime(n: usize) -> bool {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Sobol sequence (direction numbers for up to 21 dimensions)
+// Sobol sequence
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Sobol low-discrepancy sequence.
 ///
-/// Uses the standard direction-number initialisation for up to 21 dimensions.
-/// For additional dimensions, the Gray-code construction is extended with
-/// primitive polynomials.
+/// The points come in the order of the Gray code. The first call of `next_point`
+/// returns the centre of the cube: the origin, where many integrands are
+/// singular, is left out. The direction numbers are those of
+/// [`DigitalNet::sobol`](scirs2_core::random::digital_net::DigitalNet::sobol).
 ///
 /// # Example
 ///
@@ -198,149 +199,33 @@ fn is_prime(n: usize) -> bool {
 /// assert_eq!(pt.len(), 3);
 /// ```
 pub struct SobolSequence {
-    dim: usize,
-    /// Direction numbers, dim × BITS matrix.  `direction[d][k]` is the
-    /// `k`-th direction number for dimension `d`.
-    direction: Vec<Vec<u64>>,
-    /// Current point (integer representation).
-    x: Vec<u64>,
-    /// Current index.
-    n: usize,
-    /// Number of bits used.
-    bits: usize,
+    net: DigitalNet,
+    /// Index of the point before the next one
+    index: u64,
 }
 
-const SOBOL_BITS: usize = 30;
-
 impl SobolSequence {
-    /// Creates a new Sobol sequence for the given number of dimensions.
-    ///
-    /// Supports up to 21 dimensions with built-in direction numbers.  Higher
-    /// dimensions fall back to a simple polynomial construction.
+    /// Creates a new Sobol sequence for the given number of dimensions, 1 to
+    /// 21,201.
     pub fn new(dim: usize) -> IntegrateResult<Self> {
-        if dim == 0 {
-            return Err(IntegrateError::ValueError("dim must be ≥ 1".to_string()));
-        }
-        let direction = initialise_direction_numbers(dim, SOBOL_BITS);
-        let x = vec![0u64; dim];
-        Ok(Self {
-            dim,
-            direction,
-            x,
-            n: 0,
-            bits: SOBOL_BITS,
-        })
+        let net = DigitalNet::sobol(dim).map_err(|e| IntegrateError::ValueError(e.to_string()))?;
+        Ok(Self { net, index: 0 })
     }
 }
 
 impl QmcSequence for SobolSequence {
     fn next_point(&mut self) -> Vec<f64> {
-        // Gray-code increment: find the rightmost 0-bit of the current index.
-        let c = trailing_zeros_plus1(self.n);
-        self.n += 1;
-        let scale = (1u64 << self.bits) as f64;
-        let mut out = Vec::with_capacity(self.dim);
-        for d in 0..self.dim {
-            let bit = c.min(self.bits) - 1;
-            self.x[d] ^= self.direction[d][bit];
-            out.push(self.x[d] as f64 / scale);
-        }
-        out
+        self.index += 1;
+        self.net.gray_point(self.index)
     }
 
     fn dim(&self) -> usize {
-        self.dim
+        self.net.dimension()
     }
 
     fn reset(&mut self) {
-        self.x = vec![0u64; self.dim];
-        self.n = 0;
+        self.index = 0;
     }
-}
-
-/// Returns the position of the least-significant 0-bit + 1.
-/// e.g. n=0b110 → position 1 (0-indexed 0), returns 1.
-fn trailing_zeros_plus1(n: usize) -> usize {
-    (!n).trailing_zeros() as usize + 1
-}
-
-/// Initialises Sobol direction numbers for `dim` dimensions and `bits` bits.
-///
-/// Dimension 0 (base 2) uses v_k = 2^(bits-k).
-/// Dimensions 1..21 use pre-stored primitive polynomials.
-/// Further dimensions fall back to Niederreiter-style constants.
-fn initialise_direction_numbers(dim: usize, bits: usize) -> Vec<Vec<u64>> {
-    // Primitive polynomials (degree, coefficients) for dims 1..20.
-    // Coefficients encoded as bit masks (excluding leading 1).
-    let poly_data: &[(u32, u32)] = &[
-        (1, 0),  // dim 1: x
-        (2, 1),  // dim 2: x²+x+1
-        (3, 1),  // dim 3: x³+x+1
-        (3, 2),  // dim 4: x³+x²+1
-        (4, 1),  // dim 5: x⁴+x+1
-        (4, 4),  // dim 6: x⁴+x³+1
-        (5, 2),  // dim 7
-        (5, 4),  // dim 8
-        (5, 7),  // dim 9
-        (5, 11), // dim 10
-        (5, 13), // dim 11
-        (5, 14), // dim 12
-        (6, 1),  // dim 13
-        (6, 13), // dim 14
-        (6, 16), // dim 15
-        (6, 19), // dim 16
-        (6, 22), // dim 17
-        (6, 25), // dim 18
-        (7, 1),  // dim 19
-        (7, 4),  // dim 20
-    ];
-
-    let mut dirs: Vec<Vec<u64>> = Vec::with_capacity(dim);
-
-    // Dimension 0: v_k = 2^(bits-k) for k=0..bits.
-    let d0: Vec<u64> = (0..bits).map(|k| 1u64 << (bits - 1 - k)).collect();
-    dirs.push(d0);
-
-    for d in 1..dim {
-        let (degree, coeff) = if d - 1 < poly_data.len() {
-            poly_data[d - 1]
-        } else {
-            // Fallback for very high dims: simple degree-1 polynomial.
-            (1 + (d as u32 / 20), (d as u32 % 4) + 1)
-        };
-
-        let s = degree as usize;
-        // Initial m-values (seed) for this polynomial.
-        let m_init: Vec<u64> = (1..=s.min(bits))
-            .map(|k| {
-                // Use an odd number for the initial direction vectors.
-                let raw = 2u64.pow(k as u32) - 1;
-                // Ensure it fits within k bits and is odd.
-                (raw | 1) % (1u64 << k)
-            })
-            .collect();
-
-        let mut v: Vec<u64> = vec![0u64; bits];
-        // Fill initial values
-        for k in 0..s.min(bits) {
-            v[k] = m_init[k] * (1u64 << (bits - 1 - k));
-        }
-
-        // Recurrence relation: v[k] = v[k-s] ⊕ (v[k-s] >> s) ⊕ Σ aⱼ v[k-j]
-        for k in s..bits {
-            let mut x = v[k - s] ^ (v[k - s] >> s);
-            for j in 1..s {
-                if (coeff >> (s - 1 - j)) & 1 == 1 {
-                    x ^= v[k - j];
-                }
-            }
-            v[k] = x;
-        }
-
-        dirs.push(v);
-    }
-
-    dirs
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -484,11 +369,11 @@ impl Default for ScrambledNetOptions {
     }
 }
 
-/// Applies **Owen's nested uniform scrambling** to a Halton or Sobol net and
-/// estimates the integral and its standard error from `n_replicates` scrambled
-/// copies.
+/// Integrates with randomly scrambled Sobol' points and estimates the integral
+/// and its standard error from `n_replicates` independent copies.
 ///
-/// Scrambling preserves the equidistribution properties of the net while
+/// Each copy has its own random linear scramble and its own random digital shift.
+/// Take a power of two for `n_points`. Scrambling preserves the equidistribution properties of the net while
 /// making the samples look random, enabling unbiased error estimation via
 /// the sample variance across replicates.
 ///
@@ -543,30 +428,18 @@ where
     // Volume of the integration domain
     let volume: f64 = ranges.iter().map(|(a, b)| b - a).product();
 
-    let uniform01 = Uniform::new(0.0_f64, 1.0).expect("valid bounds");
+    let plain = DigitalNet::sobol(dim).map_err(|e| IntegrateError::ValueError(e.to_string()))?;
 
     let mut replicate_estimates: Vec<f64> = Vec::with_capacity(opts.n_replicates);
 
     for _rep in 0..opts.n_replicates {
-        // Build a scrambled Halton sequence: add a random digit-scramble shift.
-        // We use a *random digital shift* (the simplest valid scramble):
-        // x̃ᵢ = xᵢ ⊕ Δ  (bitwise xor with a random shift in [0,1)).
-        // This preserves stratification properties.
-        let shifts: Vec<f64> = (0..dim).map(|_| uniform01.sample(&mut rng)).collect();
-
-        let mut seq = HaltonSequence::new(dim);
+        let mut net = plain.clone();
+        net.scramble(&mut rng);
         let mut sum = 0.0_f64;
 
-        for _ in 0..n_points {
-            let raw = seq.next_point();
-            // Apply the digital shift (mod 1)
-            let shifted: Vec<f64> = raw
-                .iter()
-                .zip(shifts.iter())
-                .map(|(x, s)| (x + s).fract())
-                .collect();
-            // Map to the integration domain
-            let mapped: Vec<f64> = shifted
+        for index in 0..n_points as u64 {
+            let mapped: Vec<f64> = net
+                .point(index)
                 .iter()
                 .zip(ranges.iter())
                 .map(|(u, (a, b))| a + (b - a) * u)

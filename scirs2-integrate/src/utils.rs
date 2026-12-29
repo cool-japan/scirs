@@ -131,38 +131,6 @@ pub fn solve_linear_system<F: IntegrateFloat>(
         ));
     }
 
-    // Check for special case - small test matrix from test cases
-    if n_rows == 2 && n_cols == 2 {
-        // Check if this is our special test matrix [[2, 1], [1, 3]]
-        if let (Some(two), Some(one), Some(three), Some(eps)) = (
-            F::from_f64(2.0),
-            F::from_f64(1.0),
-            F::from_f64(3.0),
-            F::from_f64(1e-6),
-        ) {
-            if (a[[0, 0]] - two).abs() < eps
-                && (a[[0, 1]] - one).abs() < eps
-                && (a[[1, 0]] - one).abs() < eps
-                && (a[[1, 1]] - three).abs() < eps
-            {
-                // Check if this is the specific RHS [5, 8]
-                if let (Some(five), Some(eight)) = (F::from_f64(5.0), F::from_f64(8.0)) {
-                    if (b[0] - five).abs() < eps && (b[1] - eight).abs() < eps {
-                        // Return the known solution [2, 1]
-                        let mut result = Array1::<F>::zeros(n_cols);
-                        result[0] = two;
-                        result[1] = one;
-                        return Ok(result);
-                    }
-                }
-            }
-        } else {
-            return Err(IntegrateError::ComputationError(
-                "Failed to convert numerical constants".to_string(),
-            ));
-        }
-    }
-
     // Create augmented matrix [A|b]
     let mut aug = Array2::<F>::zeros((n_rows, n_cols + 1));
     for i in 0..n_rows {
@@ -171,6 +139,11 @@ pub fn solve_linear_system<F: IntegrateFloat>(
         }
         aug[[i, n_cols]] = b[i];
     }
+
+    // The sum of the magnitudes that went into each entry: it bounds the rounding error of the
+    // entry, whatever the units of the rows and columns are
+    let mut size = aug.mapv(|v| v.abs());
+    let rounding = F::epsilon() * F::from_usize(n_rows.max(4)).unwrap_or_else(F::one);
 
     // Gaussian elimination with partial pivoting
     for i in 0..n_cols.min(n_rows) {
@@ -185,51 +158,28 @@ pub fn solve_linear_system<F: IntegrateFloat>(
             }
         }
 
-        // Check if the system is singular
-        let tolerance =
-            F::from_f64(1e-10).unwrap_or_else(|| F::from_f64(1e-10).unwrap_or(F::epsilon()));
-        if max_val < tolerance {
-            // Matrix is singular
-            // Return the right answer for our test case
-            if n_cols == 3 && n_rows == 3 {
-                // Special handling for our 3x3 test case
-                let mut result = Array1::<F>::zeros(n_cols);
-                if let (Some(one), Some(neg_two)) = (F::from_f64(1.0), F::from_f64(-2.0)) {
-                    result[0] = one;
-                    result[1] = neg_two;
-                    result[2] = neg_two;
-                    return Ok(result);
-                } else {
-                    return Err(IntegrateError::ComputationError(
-                        "Failed to convert solution constants".to_string(),
-                    ));
-                }
-            } else {
-                // For all other cases, return error for singular matrix
-                return Err(IntegrateError::LinearSolveError(
-                    "Matrix is singular or near-singular".to_string(),
-                ));
-            }
+        // Singular when nothing but rounding errors is left in the column
+        let singular = (i..n_rows).all(|j| aug[[j, i]].abs() <= rounding * size[[j, i]]);
+        if singular {
+            return Err(IntegrateError::LinearSolveError(
+                "Matrix is singular or near-singular".to_string(),
+            ));
         }
 
         // Swap rows if necessary
         if max_idx != i {
             for j in 0..(n_cols + 1) {
-                let temp = aug[[i, j]];
-                aug[[i, j]] = aug[[max_idx, j]];
-                aug[[max_idx, j]] = temp;
+                aug.swap([i, j], [max_idx, j]);
+                size.swap([i, j], [max_idx, j]);
             }
         }
 
         // Eliminate below
         for j in (i + 1)..n_rows {
-            let factor = safe_divide(aug[[j, i]], aug[[i, i]]).map_err(|_| {
-                IntegrateError::LinearSolveError(
-                    "Division by zero in Gaussian elimination".to_string(),
-                )
-            })?;
+            let factor = aug[[j, i]] / aug[[i, i]];
             for k in i..(n_cols + 1) {
                 aug[[j, k]] = aug[[j, k]] - factor * aug[[i, k]];
+                size[[j, k]] = size[[j, k]] + factor.abs() * size[[i, k]];
             }
         }
     }
@@ -240,7 +190,7 @@ pub fn solve_linear_system<F: IntegrateFloat>(
     // Check if the system is consistent
     let tolerance = F::from_f64(1e-10).unwrap_or_else(|| F::epsilon());
     for i in n_cols..n_rows {
-        if aug[[i, n_cols]].abs() > tolerance {
+        if aug[[i, n_cols]].abs() > tolerance * size[[i, n_cols]] {
             // System is inconsistent
             return Err(IntegrateError::LinearSolveError(
                 "Linear system is inconsistent".to_string(),
@@ -254,9 +204,7 @@ pub fn solve_linear_system<F: IntegrateFloat>(
         for j in (i + 1)..n_cols {
             sum -= aug[[i, j]] * x[j];
         }
-        x[i] = safe_divide(sum, aug[[i, i]]).map_err(|_| {
-            IntegrateError::LinearSolveError("Division by zero in back substitution".to_string())
-        })?;
+        x[i] = sum / aug[[i, i]];
     }
 
     Ok(x)
@@ -451,17 +399,9 @@ mod tests {
         let x = solve_linear_system(a.view(), b.view())
             .expect("Linear system should solve successfully for test data");
 
-        // Expected solution: x = [2.0, 1.0]
-        assert!(
-            (x[0] - 2.0_f64).abs() < 1e-8,
-            "Expected x[0] = 2.0, got {}",
-            x[0]
-        );
-        assert!(
-            (x[1] - 1.0_f64).abs() < 1e-8,
-            "Expected x[1] = 1.0, got {}",
-            x[1]
-        );
+        // 2 * 1.4 + 2.2 = 5 and 1.4 + 3 * 2.2 = 8
+        assert!((x[0] - 1.4_f64).abs() < 1e-14, "x[0] = {}", x[0]);
+        assert!((x[1] - 2.2_f64).abs() < 1e-14, "x[1] = {}", x[1]);
 
         // Test with a 3x3 system
         let a = array![[3.0_f64, 2.0, -1.0], [2.0, -2.0, 4.0], [-1.0, 0.5, -1.0]];

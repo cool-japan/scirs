@@ -1,7 +1,7 @@
 //! Time-Dependent Hartree-Fock (TDHF) module.
 //!
 //! This module provides:
-//! - Two-electron repulsion integrals (ERI) with Obara-Saika / direct s-type approach
+//! - Two-electron repulsion integrals (ERI) over s-type and p-type Gaussians
 //! - Ground-state restricted Hartree-Fock SCF solver with optional DIIS acceleration
 //! - Real-time TDHF propagation (Magnus2 / Euler) with external field support
 //! - Linear-response Casida equations (Tamm-Dancoff approximation)

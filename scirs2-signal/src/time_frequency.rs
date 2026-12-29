@@ -48,7 +48,7 @@ impl TfDistribution {
 /// Compute the analytic signal via FFT (doubling positive-frequency content).
 fn analytic_signal(x: &[f64]) -> SignalResult<Vec<Complex64>> {
     let n = x.len();
-    let spectrum = scirs2_fft::fft(x, None)
+    let spectrum = scirs2_fft::fft(x, Some(x.len()))
         .map_err(|e| SignalError::ComputationError(format!("FFT error: {e}")))?;
 
     let mut h = vec![Complex64::new(0.0, 0.0); n];
@@ -64,7 +64,7 @@ fn analytic_signal(x: &[f64]) -> SignalResult<Vec<Complex64>> {
         h[half] = spectrum[half];
     }
 
-    let result = scirs2_fft::ifft(&h, None)
+    let result = scirs2_fft::ifft(&h, Some(h.len()))
         .map_err(|e| SignalError::ComputationError(format!("IFFT error: {e}")))?;
     Ok(result)
 }
@@ -73,7 +73,11 @@ fn analytic_signal(x: &[f64]) -> SignalResult<Vec<Complex64>> {
 ///
 /// The WVD is the Fourier transform of the instantaneous autocorrelation:
 ///
-/// `W(t, f) = sum_tau  z(t+tau) * conj(z(t-tau)) * exp(-j2pi f tau)`
+/// `W(t, f) = sum_tau  z(t+tau) * conj(z(t-tau)) * exp(-j4pi f tau)`
+///
+/// with the analytic signal `z`. Its lags advance by two samples, so that the bins cover the
+/// frequencies from 0 to half of the sampling frequency: bin `k` stands for
+/// `k * fs / (2 * n_freq)`, see `freq_axis`.
 ///
 /// # Arguments
 /// * `signal` - Real-valued input signal
@@ -146,7 +150,7 @@ fn wvd_from_analytic(z: &[Complex64], n_freq: usize, fs: f64) -> SignalResult<Tf
     }
 
     let time_axis: Vec<f64> = (0..n_time).map(|t| t as f64 / fs).collect();
-    let freq_axis: Vec<f64> = (0..n_freq).map(|f| f as f64 * fs / n_freq as f64).collect();
+    let freq_axis: Vec<f64> = frequency_axis(n_freq, fs);
 
     Ok(TfDistribution {
         data,
@@ -228,7 +232,7 @@ pub fn pseudo_wigner_ville(
     }
 
     let time_axis: Vec<f64> = (0..n_time).map(|t| t as f64 / fs_val).collect();
-    let freq_axis: Vec<f64> = (0..nf).map(|f| f as f64 * fs_val / nf as f64).collect();
+    let freq_axis: Vec<f64> = frequency_axis(nf, fs_val);
 
     Ok(TfDistribution {
         data,
@@ -335,7 +339,7 @@ pub fn smoothed_pseudo_wigner_ville(
     }
 
     let time_axis: Vec<f64> = (0..n_time).map(|t| t as f64 / fs_val).collect();
-    let freq_axis: Vec<f64> = (0..nf).map(|f| f as f64 * fs_val / nf as f64).collect();
+    let freq_axis: Vec<f64> = frequency_axis(nf, fs_val);
 
     Ok(TfDistribution {
         data,
@@ -353,11 +357,13 @@ pub fn smoothed_pseudo_wigner_ville(
 /// Compute the Choi-Williams Distribution.
 ///
 /// The CWD uses an exponential kernel `exp(-xi^2 * tau^2 / sigma)` to
-/// suppress cross-term interference while preserving auto-terms.
+/// suppress cross-term interference while preserving auto-terms. This is [`cohens_class`] with the
+/// kernel of [`kernel_choi_williams_factory`]: `xi` counts cycles per sample. Choi and Williams
+/// use the angular frequency; their sigma is `4 * pi^2` times the one here.
 ///
 /// # Arguments
 /// * `signal` - Real-valued input
-/// * `sigma` - Kernel bandwidth (larger = more smoothing). Typical: 1.0
+/// * `sigma` - Kernel bandwidth (smaller = more smoothing; the limit of large values is the WVD). Typical: 1.0
 /// * `n_freq` - Number of frequency bins
 /// * `fs` - Sampling frequency
 pub fn choi_williams(
@@ -375,95 +381,7 @@ pub fn choi_williams(
     if sigma <= 0.0 {
         return Err(SignalError::ValueError("sigma must be positive".into()));
     }
-    let fs_val = fs.unwrap_or(1.0);
-    let nf = n_freq.unwrap_or(next_power_of_two(n));
-    let nf = if nf % 2 != 0 { nf + 1 } else { nf };
-
-    let z = analytic_signal(signal)?;
-    let n_time = n;
-
-    let mut data = vec![0.0; n_time * nf];
-    let mut row_buf = vec![Complex64::new(0.0, 0.0); nf];
-
-    for t in 0..n_time {
-        for v in row_buf.iter_mut() {
-            *v = Complex64::new(0.0, 0.0);
-        }
-
-        let tau_max = t.min(n - 1 - t).min(nf / 2 - 1);
-
-        for tau in 0..=tau_max {
-            if tau == 0 {
-                // Kernel at tau=0 is 1 for all xi
-                let val = z[t] * z[t].conj();
-                row_buf[0] = val;
-                continue;
-            }
-
-            // Sum over time shifts xi with exponential kernel
-            let tau_sq = (tau as f64) * (tau as f64);
-            let mut accum = Complex64::new(0.0, 0.0);
-            let xi_max = ((5.0 * (sigma / tau_sq).sqrt()).ceil() as usize).min(n - 1);
-
-            for xi_abs in 0..=xi_max {
-                let xi_f = xi_abs as f64;
-                let kernel_val = (-(xi_f * xi_f) * tau_sq / sigma).exp()
-                    / (4.0 * PI * tau_sq / sigma).sqrt().max(f64::EPSILON);
-
-                // Positive xi
-                let idx_p = t as i64 + xi_abs as i64;
-                let idx_m_p = t as i64 + xi_abs as i64;
-                if idx_p + tau as i64 >= 0
-                    && (idx_p + tau as i64) < n as i64
-                    && (idx_p - tau as i64) >= 0
-                    && (idx_p - tau as i64) < n as i64
-                {
-                    let r_val =
-                        z[(idx_p + tau as i64) as usize] * z[(idx_p - tau as i64) as usize].conj();
-                    accum += r_val * kernel_val;
-                }
-
-                // Negative xi (avoid double counting xi=0)
-                if xi_abs > 0 {
-                    let idx_n = t as i64 - xi_abs as i64;
-                    if idx_n + tau as i64 >= 0
-                        && (idx_n + tau as i64) < n as i64
-                        && (idx_n - tau as i64) >= 0
-                        && (idx_n - tau as i64) < n as i64
-                    {
-                        let r_val = z[(idx_n + tau as i64) as usize]
-                            * z[(idx_n - tau as i64) as usize].conj();
-                        accum += r_val * kernel_val;
-                    }
-                }
-            }
-
-            if tau < nf {
-                row_buf[tau] = accum;
-            }
-            if tau > 0 && (nf - tau) < nf {
-                row_buf[nf - tau] = accum.conj();
-            }
-        }
-
-        let freq_row = scirs2_fft::fft(&row_buf.clone(), Some(nf))
-            .map_err(|e| SignalError::ComputationError(format!("FFT error: {e}")))?;
-
-        for f in 0..nf {
-            data[t * nf + f] = freq_row[f].re;
-        }
-    }
-
-    let time_axis: Vec<f64> = (0..n_time).map(|t| t as f64 / fs_val).collect();
-    let freq_axis: Vec<f64> = (0..nf).map(|f| f as f64 * fs_val / nf as f64).collect();
-
-    Ok(TfDistribution {
-        data,
-        n_time,
-        n_freq: nf,
-        time_axis,
-        freq_axis,
-    })
+    from_ambiguity_kernel(signal, kernel_choi_williams_factory(sigma), n_freq, fs)
 }
 
 // ---------------------------------------------------------------------------
@@ -472,7 +390,8 @@ pub fn choi_williams(
 
 /// A kernel function for Cohen's class distribution.
 ///
-/// Takes `(xi, tau)` and returns the kernel value (real-valued).
+/// Takes the frequency shift `xi` in cycles per sample and the lag `tau` in samples, and returns the
+/// kernel value (real-valued). The value 1 at `tau = 0` keeps the instantaneous power.
 pub type CohenKernelFn = fn(f64, f64) -> f64;
 
 /// Predefined kernel: Wigner-Ville (identity kernel).
@@ -507,13 +426,24 @@ pub fn kernel_born_jordan(xi: f64, tau: f64) -> f64 {
 
 /// Compute a Cohen's class TF distribution with an arbitrary kernel.
 ///
-/// `kernel_fn` receives `(xi, tau)` both in sample units.
+/// The ambiguity function of the analytic signal is multiplied by `kernel_fn(xi, tau)`, with the
+/// frequency shift `xi` in cycles per sample (-0.5 to 0.5) and the lag `tau` in samples.
 ///
 /// This is the general form; specific distributions (WVD, CWD) are special
 /// cases with particular kernels.
 pub fn cohens_class(
     signal: &[f64],
     kernel_fn: CohenKernelFn,
+    n_freq: Option<usize>,
+    fs: Option<f64>,
+) -> SignalResult<TfDistribution> {
+    from_ambiguity_kernel(signal, kernel_fn, n_freq, fs)
+}
+
+/// Distribution whose ambiguity function is that of the signal times a kernel
+fn from_ambiguity_kernel(
+    signal: &[f64],
+    kernel: impl Fn(f64, f64) -> f64,
     n_freq: Option<usize>,
     fs: Option<f64>,
 ) -> SignalResult<TfDistribution> {
@@ -525,65 +455,46 @@ pub fn cohens_class(
     }
     let fs_val = fs.unwrap_or(1.0);
     let nf = n_freq.unwrap_or(next_power_of_two(n));
-    let nf = if nf % 2 != 0 { nf + 1 } else { nf };
+    let nf = if nf % 2 != 0 { nf + 1 } else { nf }.max(2);
+    let failed = |e| SignalError::ComputationError(format!("FFT error: {e}"));
 
     let z = analytic_signal(signal)?;
-    let n_time = n;
+    // Filled up with zeros, so that the smoothing in time does not wrap around
+    let size = next_power_of_two(2 * n);
+    let shift = |k: usize| (k as f64 - if 2 * k > size { size as f64 } else { 0.0 }) / size as f64;
 
-    let mut data = vec![0.0; n_time * nf];
-    let mut row_buf = vec![Complex64::new(0.0, 0.0); nf];
-
-    for t in 0..n_time {
-        for v in row_buf.iter_mut() {
-            *v = Complex64::new(0.0, 0.0);
+    // One row per time, one column per lag
+    let mut lags = vec![Complex64::new(0.0, 0.0); n * nf];
+    for tau in 0..=((n - 1) / 2).min(nf / 2 - 1) {
+        let mut products = vec![Complex64::new(0.0, 0.0); size];
+        for u in tau..n - tau {
+            products[u] = z[u + tau] * z[u - tau].conj();
         }
-
-        let tau_max = t.min(n - 1 - t).min(nf / 2 - 1);
-
-        for tau in 0..=tau_max {
-            // Sum over xi
-            let mut accum = Complex64::new(0.0, 0.0);
-            let xi_range = n.min(20); // limit computation range
-
-            for xi_idx in 0..xi_range {
-                let xi = xi_idx as f64 - xi_range as f64 / 2.0;
-                let u = t as i64 + xi as i64;
-                if u + tau as i64 >= 0
-                    && (u + tau as i64) < n as i64
-                    && u - tau as i64 >= 0
-                    && (u - tau as i64) < n as i64
-                {
-                    let kval = kernel_fn(xi, tau as f64);
-                    let r = z[(u + tau as i64) as usize] * z[(u - tau as i64) as usize].conj();
-                    accum += r * kval;
-                }
-            }
-
-            if tau < nf {
-                row_buf[tau] = accum;
-            }
-            if tau > 0 && (nf - tau) < nf {
-                row_buf[nf - tau] = accum.conj();
-            }
+        let mut ambiguity = scirs2_fft::fft(&products, Some(size)).map_err(failed)?;
+        for (k, value) in ambiguity.iter_mut().enumerate() {
+            *value *= kernel(shift(k), 2.0 * tau as f64);
         }
-
-        let freq_row = scirs2_fft::fft(&row_buf.clone(), Some(nf))
-            .map_err(|e| SignalError::ComputationError(format!("FFT error: {e}")))?;
-
-        for f in 0..nf {
-            data[t * nf + f] = freq_row[f].re;
+        let smoothed = scirs2_fft::ifft(&ambiguity, Some(size)).map_err(failed)?;
+        for (t, value) in smoothed.iter().take(n).enumerate() {
+            lags[t * nf + tau] = *value;
+            if tau > 0 {
+                lags[t * nf + nf - tau] = value.conj();
+            }
         }
     }
 
-    let time_axis: Vec<f64> = (0..n_time).map(|t| t as f64 / fs_val).collect();
-    let freq_axis: Vec<f64> = (0..nf).map(|f| f as f64 * fs_val / nf as f64).collect();
+    let mut data = Vec::with_capacity(n * nf);
+    for row in lags.chunks(nf) {
+        let spectrum = scirs2_fft::fft(row, Some(nf)).map_err(failed)?;
+        data.extend(spectrum.iter().map(|c| c.re));
+    }
 
     Ok(TfDistribution {
         data,
-        n_time,
+        n_time: n,
         n_freq: nf,
-        time_axis,
-        freq_axis,
+        time_axis: (0..n).map(|t| t as f64 / fs_val).collect(),
+        freq_axis: frequency_axis(nf, fs_val),
     })
 }
 
@@ -710,11 +621,11 @@ pub fn reassigned_spectrogram(
     };
     let nf = if nf % 2 != 0 { nf + 1 } else { nf };
 
-    // Derivative window: d_window[k] = k * window[k]
-    let d_window: Vec<f64> = window
-        .iter()
-        .enumerate()
-        .map(|(k, &w)| (k as f64 - win_len as f64 / 2.0) * w)
+    // Central differences of the window, from one sample before it to one sample after it. Their
+    // transform at the angular frequency v is j * sin(v) times that of the window.
+    let weight = |k: usize| window.get(k).copied().unwrap_or(0.0);
+    let d_window: Vec<f64> = (0..win_len + 2)
+        .map(|k| (weight(k) - if k > 1 { weight(k - 2) } else { 0.0 }) / 2.0)
         .collect();
 
     // Time-weighted window: t_window[k] = k * window[k] (for group delay)
@@ -743,8 +654,14 @@ pub fn reassigned_spectrogram(
         let mut t_windowed = vec![0.0; nf];
         for k in 0..actual_len {
             windowed[k] = signal[start + k] * window[k];
-            d_windowed[k] = signal[start + k] * d_window[k];
             t_windowed[k] = signal[start + k] * t_window[k];
+        }
+
+        // Element k of the differences belongs to sample k - 1 of the frame; the transform is
+        // periodic, which gives the first one the place nf - 1
+        for (k, d) in d_window.iter().enumerate() {
+            let sample = (start + k).checked_sub(1).and_then(|i| signal.get(i));
+            d_windowed[(k + nf - 1) % nf] += sample.copied().unwrap_or(0.0) * d;
         }
 
         // FFTs
@@ -761,15 +678,17 @@ pub fn reassigned_spectrogram(
             let mag_sq = stft_frame[f].re * stft_frame[f].re + stft_frame[f].im * stft_frame[f].im;
             orig_data[frame * n_freq_out + f] = mag_sq;
 
-            if mag_sq > f64::EPSILON {
-                // Reassigned time: t_hat = t + Re(T_STFT / STFT)
+            if mag_sq > 0.0 {
+                // Reassigned time: the start of the frame + Re(T_STFT / STFT)
                 let t_ratio = t_stft[f] * stft_frame[f].conj() / mag_sq;
-                let time_reass = (center_time + t_ratio.re) / fs_val;
+                let time_reass = (start as f64 + t_ratio.re) / fs_val;
 
-                // Reassigned frequency: f_hat = f - Im(D_STFT / STFT) / (2*pi)
+                // Reassigned frequency: f_hat = f - asin(Im(D_STFT / STFT)) / (2*pi), exact for a
+                // single oscillation
                 let d_ratio = d_stft[f] * stft_frame[f].conj() / mag_sq;
                 let freq_orig = f as f64 * fs_val / nf as f64;
-                let freq_reass = freq_orig - d_ratio.im * fs_val / (2.0 * PI);
+                let freq_reass =
+                    freq_orig - d_ratio.im.clamp(-1.0, 1.0).asin() * fs_val / (2.0 * PI);
 
                 reass_times[frame * n_freq_out + f] = time_reass;
                 reass_freqs[frame * n_freq_out + f] = freq_reass;
@@ -804,7 +723,7 @@ pub fn reassigned_spectrogram(
         for f in 0..n_freq_out {
             let idx = frame * n_freq_out + f;
             let energy = orig_data[idx];
-            if energy < f64::EPSILON {
+            if energy <= 0.0 {
                 continue;
             }
             let rt = reass_times[idx];
@@ -854,6 +773,13 @@ pub fn reassigned_spectrogram(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Frequencies of the bins of a distribution whose lags advance by two samples
+fn frequency_axis(n_freq: usize, fs: f64) -> Vec<f64> {
+    (0..n_freq)
+        .map(|k| k as f64 * fs / (2 * n_freq) as f64)
+        .collect()
+}
 
 fn next_power_of_two(n: usize) -> usize {
     let mut p = 1;
@@ -917,13 +843,9 @@ mod tests {
         assert_eq!(tf.n_freq, 64);
         // Energy should be concentrated near frequency 8 Hz
         // Check the middle time point
-        let t_mid = 32;
-        let f_bin = 8; // 8 Hz at 64 Hz sampling with 64 bins = bin 8
-        let val = tf.at(t_mid, f_bin).unwrap_or(0.0);
-        assert!(
-            val.abs() > 0.0,
-            "WVD should have energy at the signal frequency"
-        );
+        let row = &tf.data[32 * 64..33 * 64];
+        let peak = (0..64).fold(0, |best, f| if row[f] > row[best] { f } else { best });
+        assert_eq!(tf.freq_axis[peak], 8.0);
     }
 
     #[test]

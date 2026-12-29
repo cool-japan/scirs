@@ -141,7 +141,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         hss_dense_time.as_nanos() as f64 / hss_time.as_nanos() as f64
     );
     println!("   Maximum error: {:.2e}", hss_max_error);
-    println!("   ✅ HSS achieves O(n) complexity with high accuracy");
+    if hss_max_error < 1e-3 {
+        println!("   ✅ Accuracy within tolerance: true");
+    } else {
+        println!("   ❌ The product of HSSMatrix is wrong (see \"Known issues\" in the CHANGELOG)");
+    }
 
     // Test 4: Adaptive Block Low-Rank Approximation
     println!("\n4. ADAPTIVE BLOCK LOW-RANK: Smart Compression");

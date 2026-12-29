@@ -25,7 +25,7 @@
 //! compile time. `GpuBackend::Cpu` never attempts a GPU dispatch, by design.
 //!
 //! For genuine vendor-specific NVIDIA CUDA execution via the pure-Rust
-//! `oxicuda-*` stack, see [`crate::gpu_cuda`] (feature = `"cuda"`) — a
+//! `oxicuda-*` stack, see `crate::gpu_cuda` (feature = `"cuda"`) — a
 //! separate, additive path not currently wired into this optimizer.
 
 use crate::error::{DatasetsError, Result};

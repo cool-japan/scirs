@@ -5,6 +5,7 @@
 
 use crate::op::{ComputeContext, GradientContext, Op, OpError};
 use crate::tensor::Tensor;
+use crate::tensor_ops::{binary_ops::maybe_reduce, shape};
 use crate::Float;
 use scirs2_core::ndarray::Axis;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,16 +53,17 @@ impl<F: Float> Op<F> for SimdBinaryOp {
         let left = ctx.input(0);
         let right = ctx.input(1);
 
-        match self.operation {
-            SimdBinaryOperation::Add => {
-                ctx.append_input_grad(0, Some(*gy));
-                ctx.append_input_grad(1, Some(*gy));
-            }
-            SimdBinaryOperation::Mul => {
-                ctx.append_input_grad(0, Some((*gy) * right));
-                ctx.append_input_grad(1, Some((*gy) * left));
-            }
-        }
+        let (gl, gr) = match self.operation {
+            SimdBinaryOperation::Add => (*gy, *gy),
+            SimdBinaryOperation::Mul => ((*gy) * right, (*gy) * left),
+        };
+        let g = ctx.graph();
+        let (gl, gr) = (
+            maybe_reduce(&shape(left), &gl, g),
+            maybe_reduce(&shape(right), &gr, g),
+        );
+        ctx.append_input_grad(0, Some(gl));
+        ctx.append_input_grad(1, Some(gr));
     }
 }
 
@@ -375,9 +377,17 @@ impl PerformanceConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    /// The settings belong to the whole process: one test at a time changes them.
+    fn settings() -> MutexGuard<'static, ()> {
+        static SETTINGS: Mutex<()> = Mutex::new(());
+        SETTINGS.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     #[test]
     fn test_simd_settings() {
+        let _settings = settings();
         set_simd_enabled(false);
         assert!(!is_simd_enabled());
 
@@ -387,6 +397,7 @@ mod tests {
 
     #[test]
     fn test_parallel_settings() {
+        let _settings = settings();
         set_parallel_enabled(false);
         assert!(!is_parallel_enabled());
 
@@ -396,6 +407,7 @@ mod tests {
 
     #[test]
     fn test_performance_config() {
+        let _settings = settings();
         PerformanceConfig::configure_for_compatibility();
         let (simd, parallel) = PerformanceConfig::get_settings();
         assert!(!simd);

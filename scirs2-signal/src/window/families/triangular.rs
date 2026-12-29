@@ -37,7 +37,7 @@ pub fn bartlett(m: usize, sym: bool) -> SignalResult<Vec<f64>> {
 
     let mut w = Vec::with_capacity(n);
     for i in 0..n {
-        let w_val = if i <= n / 2 {
+        let w_val = if 2 * i < n {
             2.0 * i as f64 / (n - 1) as f64
         } else {
             2.0 - 2.0 * i as f64 / (n - 1) as f64
@@ -76,10 +76,11 @@ pub fn triang(m: usize, sym: bool) -> SignalResult<Vec<f64>> {
 
     let mut w = Vec::with_capacity(n);
     for i in 0..n {
-        let w_val = if i < n / 2 {
-            2.0 * (i + 1) as f64 / (n + 1) as f64
+        let position = (i.min(n - 1 - i) + 1) as f64;
+        let w_val = if n.is_multiple_of(2) {
+            (2.0 * position - 1.0) / n as f64
         } else {
-            2.0 - 2.0 * (i + 1) as f64 / (n + 1) as f64
+            2.0 * position / (n + 1) as f64
         };
         w.push(w_val);
     }
@@ -90,7 +91,8 @@ pub fn triang(m: usize, sym: bool) -> SignalResult<Vec<f64>> {
 /// Parzen window (triangular-based window with improved sidelobes)
 ///
 /// The Parzen window is a 4th-order B-spline window that provides
-/// better sidelobe suppression than simple triangular windows.
+/// better sidelobe suppression than simple triangular windows. It is zero at both ends; SciPy's
+/// has its zeros half a sample beyond them.
 ///
 /// # Arguments
 /// * `m` - Number of points in the output window
@@ -194,13 +196,8 @@ pub fn generalized_triangular(
     let center = (n - 1) as f64 / 2.0;
 
     for i in 0..n {
-        let normalized_pos = if zero_endpoints {
-            i as f64 / (n - 1) as f64
-        } else {
-            (i + 1) as f64 / (n + 1) as f64
-        };
-
-        let distance_from_center = ((i as f64 - center) / center).abs();
+        let half_width = if zero_endpoints { center } else { center + 1.0 };
+        let distance_from_center = ((i as f64 - center) / half_width).abs();
         let triangular_value = (1.0 - distance_from_center.powf(slope_factor)).max(0.0);
 
         w.push(triangular_value);

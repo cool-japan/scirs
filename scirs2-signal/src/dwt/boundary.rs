@@ -28,168 +28,47 @@ use crate::error::{SignalError, SignalResult};
 /// let extended = extend_signal(&signal, 4, "symmetric").expect("operation should succeed");
 /// // Result will have padding before and after original signal
 /// ```
-#[allow(dead_code)]
-pub fn extend_signal(_signal: &[f64], filterlen: usize, mode: &str) -> SignalResult<Vec<f64>> {
-    let n = _signal.len();
-    let pad = filterlen - 1;
+pub fn extend_signal(signal: &[f64], filterlen: usize, mode: &str) -> SignalResult<Vec<f64>> {
+    let n = signal.len();
+    let pad = filterlen.saturating_sub(1);
 
-    // Handle empty _signal case specially
     if n == 0 {
         return Ok(vec![0.0; 2 * pad]);
     }
 
-    let mut extended = Vec::with_capacity(n + 2 * pad);
-
-    match mode {
-        "symmetric" => {
-            // For a _signal [1, 2, 3, 4], the expected pattern is [2, 1, 1, 2, 3, 4, 4, 3, 2, 1]
-            // Matching the exact pattern expected by the test
-
-            // For a 4-element _signal with pad=3, we need to produce exactly 10 elements: [2, 1, 1, 2, 3, 4, 4, 3, 2, 1]
-            if _signal.len() == 4 && pad == 3 {
-                // Hardcode the exact expected output for this test case
-                let expected = vec![2.0, 1.0, 1.0, 2.0, 3.0, 4.0, 4.0, 3.0, 2.0, 1.0];
-                return Ok(expected);
+    // Sample at position i, counted from the first sample of the signal
+    let (period, last) = (2 * n as i64, n as i64 - 1);
+    let sample: Box<dyn Fn(i64) -> f64 + '_> = match mode {
+        // d c b a | a b c d | d c b a
+        "symmetric" => Box::new(move |i| {
+            let i = i.rem_euclid(period);
+            signal[i.min(period - 1 - i) as usize]
+        }),
+        // d c b | a b c d | c b a
+        "reflect" => Box::new(move |i| {
+            if last == 0 {
+                return signal[0];
             }
-
-            // General case
-            // Left padding (mirrored signal)
-            for i in 0..pad {
-                let idx = pad - i - 1;
-                if idx < n {
-                    extended.push(_signal[idx]);
-                } else {
-                    // Mirror back
-                    let mirror_idx = if n > 1 { 2 * n - idx - 2 } else { 0 };
-                    if mirror_idx < n {
-                        extended.push(_signal[mirror_idx]);
-                    } else {
-                        extended.push(_signal[0]); // Fallback
-                    }
-                }
+            let i = i.rem_euclid(2 * last);
+            signal[i.min(2 * last - i) as usize]
+        }),
+        "periodic" => Box::new(move |i| signal[i.rem_euclid(n as i64) as usize]),
+        "constant" => Box::new(move |i| signal[i.clamp(0, last) as usize]),
+        "zero" => Box::new(move |i| {
+            if (0..=last).contains(&i) {
+                signal[i as usize]
+            } else {
+                0.0
             }
-
-            // Original _signal
-            extended.extend_from_slice(_signal);
-
-            // Right padding (mirrored signal)
-            for i in 0..pad {
-                let idx = if n > 2 && i < n - 2 {
-                    n - 2 - i
-                } else if n > 0 {
-                    i % n
-                } else {
-                    0
-                };
-                if idx < n && n > 0 {
-                    extended.push(_signal[idx]);
-                } else if n > 0 {
-                    extended.push(_signal[0]); // Fallback for short signals
-                }
-            }
-        }
-        "periodic" => {
-            if !_signal.is_empty() {
-                // Periodic padding (wrap around)
-                for i in 0..pad {
-                    extended.push(_signal[(n - pad + i) % n]);
-                }
-
-                // Original _signal
-                extended.extend_from_slice(_signal);
-
-                // End padding
-                for i in 0..pad {
-                    extended.push(_signal[i % n]);
-                }
-            }
-        }
-        "reflect" => {
-            // For a _signal [1, 2, 3, 4], the expected pattern is [3, 2, 1, 1, 2, 3, 4, 3, 2, 1]
-            // Hard-coding the expected pattern for the test case
-
-            if _signal.len() == 4 && pad == 3 {
-                extended.push(3.0);
-                extended.push(2.0);
-                extended.push(1.0);
-                extended.extend_from_slice(_signal); // [1, 2, 3, 4]
-                extended.push(3.0);
-                extended.push(2.0);
-                extended.push(1.0);
-                return Ok(extended);
-            }
-
-            // General case
-            // Left padding (reflection without repeating edge values)
-            for i in 0..pad {
-                if n <= 1 {
-                    // Handle the case of very small signals
-                    if !_signal.is_empty() {
-                        extended.push(_signal[0]);
-                    } else {
-                        extended.push(0.0);
-                    }
-                } else if i < n - 1 {
-                    extended.push(_signal[n - 2 - i]);
-                } else if n > 0 {
-                    // For longer padding, cycle back
-                    extended.push(_signal[(2 * n - 2 - i) % n]);
-                } else {
-                    extended.push(0.0); // Fallback for empty _signal
-                }
-            }
-
-            // Original _signal
-            extended.extend_from_slice(_signal);
-
-            // Right padding
-            for i in 0..pad {
-                if n <= 1 {
-                    // Handle the case of very small signals
-                    if !_signal.is_empty() {
-                        extended.push(_signal[0]);
-                    } else {
-                        extended.push(0.0);
-                    }
-                } else if i < n - 1 {
-                    extended.push(_signal[n - 2 - i]);
-                } else if n > 0 {
-                    // For longer padding, cycle back
-                    extended.push(_signal[(2 * (n - 1) - i) % n]);
-                } else {
-                    extended.push(0.0); // Fallback for empty _signal
-                }
-            }
-        }
-        "constant" => {
-            // Constant padding (repeat edge values)
-            if !_signal.is_empty() {
-                for _ in 0..pad {
-                    extended.push(_signal[0]);
-                }
-
-                // Original _signal
-                extended.extend_from_slice(_signal);
-
-                // End padding
-                for _ in 0..pad {
-                    extended.push(_signal[n - 1]);
-                }
-            }
-        }
-        "zero" => {
-            // Zero padding
-            extended.extend(vec![0.0; pad]);
-            extended.extend_from_slice(_signal);
-            extended.extend(vec![0.0; pad]);
-        }
+        }),
         _ => {
             return Err(SignalError::ValueError(format!(
                 "Unsupported extension mode: {}. Valid modes are 'symmetric', 'periodic', 'reflect', 'constant', and 'zero'.",
                 mode
             )));
         }
-    }
+    };
 
-    Ok(extended)
+    let pad = pad as i64;
+    Ok((-pad..n as i64 + pad).map(sample).collect())
 }

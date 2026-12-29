@@ -119,7 +119,8 @@ fn main() -> IntegrateResult<()> {
 
     type EventFunc = Box<dyn Fn(f64, ArrayView1<f64>) -> f64 + Send + Sync>;
     let event_funcs: Vec<EventFunc> = vec![
-        // Event 1: Velocity changes sign (turning points), Box::new(|t: f64, y: ArrayView1<f64>| y[1]),
+        // Event 1: Velocity changes sign (turning points)
+        Box::new(|t: f64, y: ArrayView1<f64>| y[1]),
         // Event 2: Bead passes through origin
         Box::new(|t: f64, y: ArrayView1<f64>| y[0]),
         // Event 3: Bead reaches maximum allowed radius (terminal event)

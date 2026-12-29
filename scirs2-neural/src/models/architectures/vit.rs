@@ -6,6 +6,7 @@
 //! Reference: "An Image is Worth 16x16 Words: Transformers for Image Recognition at Scale", Dosovitskiy et al. (2020)
 //! <https://arxiv.org/abs/2010.11929>
 
+use super::no_gradient;
 use crate::error::{NeuralError, Result};
 use crate::layers::{Dense, Dropout, Layer, LayerNorm, MultiHeadAttention, PatchEmbedding};
 use scirs2_core::ndarray::{Array, IxDyn, ScalarOperand};
@@ -163,9 +164,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        Ok(grad_output.clone())
+        no_gradient("TransformerMlp")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -301,9 +302,9 @@ impl<
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        Ok(grad_output.clone())
+        no_gradient("TransformerEncoderBlock")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -583,9 +584,9 @@ impl<
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        Ok(grad_output.clone())
+        no_gradient("VisionTransformer")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {

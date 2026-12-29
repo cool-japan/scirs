@@ -806,9 +806,7 @@ fn svd_nullspace_9(a: &[[f64; 9]]) -> Option<[f64; 9]> {
             }
         }
     }
-    // Eigenvector corresponding to smallest eigenvalue via Jacobi
-    let v = jacobi_eigen9_min(&ata)?;
-    Some(v)
+    crate::null_vector::smallest_eigenvector_of(&ata)
 }
 
 /// Compute the null-space vector of an (m × 12) matrix A (A^T A method).
@@ -821,53 +819,10 @@ fn svd_nullspace_12(a: &[[f64; 12]]) -> Option<[f64; 12]> {
             }
         }
     }
-    jacobi_eigen12_min(&ata)
+    crate::null_vector::smallest_eigenvector_of(&ata)
 }
 
 // ── Jacobi eigenvector for smallest eigenvalue of a symmetric 9×9 matrix ────
-
-fn jacobi_eigen9_min(a: &[[f64; 9]; 9]) -> Option<[f64; 9]> {
-    let mut m = *a;
-    let mut v = [[0.0f64; 9]; 9];
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..9 {
-        v[i][i] = 1.0;
-    }
-
-    for _ in 0..200 {
-        let (p, q, max_val) = largest_off_diag_9(&m);
-        if max_val < 1e-12 {
-            break;
-        }
-        givens_rotate_9(&mut m, &mut v, p, q);
-    }
-
-    // Find column index with smallest diagonal (eigenvalue)
-    let mut min_idx = 0;
-    let mut min_val = m[0][0];
-    #[allow(clippy::needless_range_loop)]
-    for i in 1..9 {
-        if m[i][i] < min_val {
-            min_val = m[i][i];
-            min_idx = i;
-        }
-    }
-
-    let mut result = [0.0f64; 9];
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..9 {
-        result[i] = v[i][min_idx];
-    }
-    // Normalise
-    let len = result.iter().map(|x| x * x).sum::<f64>().sqrt();
-    if len < 1e-12 {
-        return None;
-    }
-    for x in &mut result {
-        *x /= len;
-    }
-    Some(result)
-}
 
 fn largest_off_diag_9(m: &[[f64; 9]; 9]) -> (usize, usize, f64) {
     let mut max_val = 0.0f64;
@@ -924,47 +879,6 @@ fn givens_rotate_9(m: &mut [[f64; 9]; 9], v: &mut [[f64; 9]; 9], p: usize, q: us
 }
 
 // ── Jacobi eigenvector for smallest eigenvalue of a symmetric 12×12 matrix ──
-
-fn jacobi_eigen12_min(a: &[[f64; 12]; 12]) -> Option<[f64; 12]> {
-    let mut m = *a;
-    let mut v = [[0.0f64; 12]; 12];
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..12 {
-        v[i][i] = 1.0;
-    }
-
-    for _ in 0..1000 {
-        let (p, q, max_val) = largest_off_diag_12(&m);
-        if max_val < 1e-14 {
-            break;
-        }
-        givens_rotate_12(&mut m, &mut v, p, q);
-    }
-
-    let mut min_idx = 0;
-    let mut min_val = m[0][0];
-    #[allow(clippy::needless_range_loop)]
-    for i in 1..12 {
-        if m[i][i] < min_val {
-            min_val = m[i][i];
-            min_idx = i;
-        }
-    }
-
-    let mut result = [0.0f64; 12];
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..12 {
-        result[i] = v[i][min_idx];
-    }
-    let len = result.iter().map(|x| x * x).sum::<f64>().sqrt();
-    if len < 1e-12 {
-        return None;
-    }
-    for x in &mut result {
-        *x /= len;
-    }
-    Some(result)
-}
 
 fn largest_off_diag_12(m: &[[f64; 12]; 12]) -> (usize, usize, f64) {
     let mut max_val = 0.0f64;

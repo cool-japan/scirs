@@ -91,7 +91,7 @@ pub enum BoundaryMode {
 pub struct Dwt2dConfig {
     /// Boundary handling mode
     pub boundary_mode: BoundaryMode,
-    /// Use SIMD optimization
+    /// Without effect: the filters are plain loops, which the compiler vectorises
     pub use_simd: bool,
     /// Use parallel processing
     pub use_parallel: bool,
@@ -99,9 +99,9 @@ pub struct Dwt2dConfig {
     pub parallel_threshold: usize,
     /// Precision tolerance
     pub tolerance: f64,
-    /// Enable memory optimization for large images
+    /// Transform one line after the other, which needs the least memory, instead of in parallel
     pub memory_optimized: bool,
-    /// Block size for memory-optimized processing
+    /// Without effect since 0.6.8: a transform in blocks was wrong at the edges of the blocks
     pub block_size: usize,
     /// Enable advanced quality metrics
     pub compute_metrics: bool,

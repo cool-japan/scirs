@@ -26,7 +26,7 @@
 //! }
 //! ```
 
-use crate::dwt::{Wavelet, WaveletFilters};
+use crate::dwt::{analyse, coefficient_count, sample_count, synthesise, Wavelet, WaveletFilters};
 use crate::error::{SignalError, SignalResult};
 use scirs2_core::ndarray::Array2;
 
@@ -141,25 +141,25 @@ fn extend_1d(signal: &[f64], filter_len: usize, mode: EdgeMode2D) -> Vec<f64> {
         EdgeMode2D::Symmetric => {
             // Half-sample symmetric
             for i in 0..pad {
-                extended[pad - 1 - i] = signal[i.min(n - 1)];
-                // Safe saturating subtraction to avoid usize underflow
-                let back_idx = n.saturating_sub(1).saturating_sub(i);
-                extended[pad + n + i] = signal[back_idx];
+                let k = i % (2 * n);
+                let k = k.min(2 * n - 1 - k);
+                extended[pad - 1 - i] = signal[k];
+                extended[pad + n + i] = signal[n - 1 - k];
             }
         }
         EdgeMode2D::Reflect => {
             // Whole-sample symmetric (excludes boundary sample)
+            let period = (2 * n - 2).max(1);
             for i in 0..pad {
-                let idx = (i + 1).min(n - 1);
-                extended[pad - 1 - i] = signal[idx];
-                // Safe saturating subtraction to avoid usize underflow
-                let back_idx = n.saturating_sub(2).saturating_sub(i);
-                extended[pad + n + i] = signal[back_idx];
+                let k = (i + 1) % period;
+                let k = k.min(period - k).min(n - 1);
+                extended[pad - 1 - i] = signal[k];
+                extended[pad + n + i] = signal[n - 1 - k];
             }
         }
         EdgeMode2D::Periodic => {
             for i in 0..pad {
-                extended[i] = signal[(n - pad + i) % n];
+                extended[pad - 1 - i] = signal[n - 1 - i % n];
                 extended[pad + n + i] = signal[i % n];
             }
         }
@@ -226,7 +226,7 @@ fn extend_1d(signal: &[f64], filter_len: usize, mode: EdgeMode2D) -> Vec<f64> {
                 // Fallback to symmetric
                 for i in 0..pad {
                     extended[pad - 1 - i] = signal[i.min(n - 1)];
-                    extended[pad + n + i] = signal[(n - 1 - i).max(0)];
+                    extended[pad + n + i] = signal[(n - 1).saturating_sub(i)];
                 }
             }
         }
@@ -250,7 +250,8 @@ fn extend_1d(signal: &[f64], filter_len: usize, mode: EdgeMode2D) -> Vec<f64> {
 /// * `mode` - Edge handling mode
 ///
 /// # Returns
-/// * Dwt2DCoeffs containing the four subbands
+/// * Dwt2DCoeffs containing the four subbands, each with `(n + filter length - 1) / 2` coefficients
+///   along an axis of `n` values; with fewer ones the edges could not be reconstructed
 pub fn dwt2d_decompose(
     data: &Array2<f64>,
     wavelet: Wavelet,
@@ -264,19 +265,20 @@ pub fn dwt2d_decompose(
     }
 
     let filters = wavelet.filters()?;
-    let lo_dec = &filters.dec_lo;
-    let hi_dec = &filters.dec_hi;
+    let filter_len = filters.dec_lo.len();
+    let out_rows = coefficient_count(rows, filter_len);
+    let out_cols = coefficient_count(cols, filter_len);
 
     // Step 1: Filter rows
-    let mut row_lo = Array2::zeros((rows, cols / 2));
-    let mut row_hi = Array2::zeros((rows, cols / 2));
+    let mut row_lo = Array2::zeros((rows, out_cols));
+    let mut row_hi = Array2::zeros((rows, out_cols));
 
     for i in 0..rows {
         let row: Vec<f64> = data.row(i).to_vec();
-        let (lo, hi) = convolve_and_downsample(&row, lo_dec, hi_dec, mode)?;
+        let (lo, hi) = convolve_and_downsample(&row, &filters, mode);
 
         for (j, (&l, &h)) in lo.iter().zip(hi.iter()).enumerate() {
-            if j < cols / 2 {
+            if j < out_cols {
                 row_lo[[i, j]] = l;
                 row_hi[[i, j]] = h;
             }
@@ -284,9 +286,6 @@ pub fn dwt2d_decompose(
     }
 
     // Step 2: Filter columns
-    let out_rows = rows / 2;
-    let out_cols = cols / 2;
-
     let mut ll = Array2::zeros((out_rows, out_cols));
     let mut lh = Array2::zeros((out_rows, out_cols));
     let mut hl = Array2::zeros((out_rows, out_cols));
@@ -296,8 +295,8 @@ pub fn dwt2d_decompose(
         let col_lo: Vec<f64> = row_lo.column(j).to_vec();
         let col_hi: Vec<f64> = row_hi.column(j).to_vec();
 
-        let (ll_col, lh_col) = convolve_and_downsample(&col_lo, lo_dec, hi_dec, mode)?;
-        let (hl_col, hh_col) = convolve_and_downsample(&col_hi, lo_dec, hi_dec, mode)?;
+        let (ll_col, lh_col) = convolve_and_downsample(&col_lo, &filters, mode);
+        let (hl_col, hh_col) = convolve_and_downsample(&col_hi, &filters, mode);
 
         for (i, ((&l1, &l2), (&h1, &h2))) in ll_col
             .iter()
@@ -336,12 +335,29 @@ pub fn dwt2d_decompose(
 /// * Reconstructed 2D array
 pub fn dwt2d_reconstruct(coeffs: &Dwt2DCoeffs) -> SignalResult<Array2<f64>> {
     let filters = coeffs.wavelet.filters()?;
-    let lo_rec = &filters.rec_lo;
-    let hi_rec = &filters.rec_hi;
+    let filter_len = filters.rec_lo.len();
 
-    let (approx_rows, approx_cols) = coeffs.ll.dim();
-    let out_rows = approx_rows * 2;
-    let out_cols = approx_cols * 2;
+    let shape = coeffs.ll.dim();
+    let (approx_rows, approx_cols) = shape;
+    if [&coeffs.lh, &coeffs.hl, &coeffs.hh]
+        .iter()
+        .any(|band| band.dim() != shape)
+    {
+        return Err(SignalError::ValueError(
+            "All subbands must have the same shape".to_string(),
+        ));
+    }
+    let (out_rows, out_cols) = coeffs.original_shape;
+    let (most_rows, most_cols) = (
+        sample_count(approx_rows, filter_len),
+        sample_count(approx_cols, filter_len),
+    );
+    if out_rows > most_rows || out_cols > most_cols {
+        return Err(SignalError::ValueError(format!(
+            "Subbands of {approx_rows}x{approx_cols} coefficients determine {most_rows}x{most_cols} \
+             values at most with this wavelet, not {out_rows}x{out_cols}"
+        )));
+    }
 
     // Step 1: Upsample and filter columns
     let mut row_lo = Array2::zeros((out_rows, approx_cols));
@@ -353,8 +369,8 @@ pub fn dwt2d_reconstruct(coeffs: &Dwt2DCoeffs) -> SignalResult<Array2<f64>> {
         let hl_col: Vec<f64> = coeffs.hl.column(j).to_vec();
         let hh_col: Vec<f64> = coeffs.hh.column(j).to_vec();
 
-        let rec_lo = upsample_and_filter(&ll_col, &lh_col, lo_rec, hi_rec, coeffs.edge_mode)?;
-        let rec_hi = upsample_and_filter(&hl_col, &hh_col, lo_rec, hi_rec, coeffs.edge_mode)?;
+        let rec_lo = synthesise(&ll_col, &lh_col, &filters);
+        let rec_hi = synthesise(&hl_col, &hh_col, &filters);
 
         for i in 0..out_rows.min(rec_lo.len()) {
             row_lo[[i, j]] = rec_lo[i];
@@ -369,26 +385,14 @@ pub fn dwt2d_reconstruct(coeffs: &Dwt2DCoeffs) -> SignalResult<Array2<f64>> {
         let lo_row: Vec<f64> = row_lo.row(i).to_vec();
         let hi_row: Vec<f64> = row_hi.row(i).to_vec();
 
-        let rec_row = upsample_and_filter(&lo_row, &hi_row, lo_rec, hi_rec, coeffs.edge_mode)?;
+        let rec_row = synthesise(&lo_row, &hi_row, &filters);
 
         for j in 0..out_cols.min(rec_row.len()) {
             result[[i, j]] = rec_row[j];
         }
     }
 
-    // Trim to original size if needed
-    let (orig_rows, orig_cols) = coeffs.original_shape;
-    if result.dim() != coeffs.original_shape {
-        let mut trimmed = Array2::zeros((orig_rows, orig_cols));
-        for i in 0..orig_rows.min(result.nrows()) {
-            for j in 0..orig_cols.min(result.ncols()) {
-                trimmed[[i, j]] = result[[i, j]];
-            }
-        }
-        Ok(trimmed)
-    } else {
-        Ok(result)
-    }
+    Ok(result)
 }
 
 /// Perform multi-level 2D DWT decomposition
@@ -457,7 +461,9 @@ pub fn waverec2(decomp: &MultilevelDwt2D) -> SignalResult<Array2<f64>> {
     let mut current = decomp.approx.clone();
 
     // Process from coarsest (first in list) to finest (last in list)
-    for (lh, hl, hh) in &decomp.details {
+    for (index, (lh, hl, hh)) in decomp.details.iter().enumerate() {
+        // Every level gives the approximation of the next finer one, the last level the image
+        let finer = decomp.details.get(index + 1);
         let coeffs = Dwt2DCoeffs {
             ll: current,
             lh: lh.clone(),
@@ -465,25 +471,13 @@ pub fn waverec2(decomp: &MultilevelDwt2D) -> SignalResult<Array2<f64>> {
             hh: hh.clone(),
             wavelet: decomp.wavelet,
             edge_mode: decomp.edge_mode,
-            original_shape: (lh.nrows() * 2, lh.ncols() * 2),
+            original_shape: finer.map_or(decomp.original_shape, |(lh, _, _)| lh.dim()),
         };
 
         current = dwt2d_reconstruct(&coeffs)?;
     }
 
-    // Trim to original size
-    let (orig_rows, orig_cols) = decomp.original_shape;
-    if current.dim() != decomp.original_shape {
-        let mut trimmed = Array2::zeros((orig_rows, orig_cols));
-        for i in 0..orig_rows.min(current.nrows()) {
-            for j in 0..orig_cols.min(current.ncols()) {
-                trimmed[[i, j]] = current[[i, j]];
-            }
-        }
-        Ok(trimmed)
-    } else {
-        Ok(current)
-    }
+    Ok(current)
 }
 
 // =============================================================================
@@ -493,73 +487,10 @@ pub fn waverec2(decomp: &MultilevelDwt2D) -> SignalResult<Array2<f64>> {
 /// Convolve with low and high pass filters and downsample by 2
 fn convolve_and_downsample(
     signal: &[f64],
-    lo_filter: &[f64],
-    hi_filter: &[f64],
+    filters: &WaveletFilters,
     mode: EdgeMode2D,
-) -> SignalResult<(Vec<f64>, Vec<f64>)> {
-    let n = signal.len();
-    let filter_len = lo_filter.len();
-
-    // Extend signal
-    let extended = extend_1d(signal, filter_len, mode);
-
-    // Convolve (true convolution with reversed filter) and downsample
-    // Start at offset 1 in the extended signal for correct phase alignment
-    let out_len = n / 2;
-    let mut lo_out = vec![0.0; out_len];
-    let mut hi_out = vec![0.0; out_len];
-
-    let start_offset = 1;
-    for i in 0..out_len {
-        let idx = start_offset + 2 * i;
-        let mut lo_sum = 0.0;
-        let mut hi_sum = 0.0;
-
-        for j in 0..filter_len {
-            if idx + j < extended.len() {
-                // True convolution: use reversed filter indices
-                lo_sum += extended[idx + j] * lo_filter[filter_len - 1 - j];
-                hi_sum += extended[idx + j] * hi_filter[filter_len - 1 - j];
-            }
-        }
-
-        lo_out[i] = lo_sum;
-        hi_out[i] = hi_sum;
-    }
-
-    Ok((lo_out, hi_out))
-}
-
-/// Upsample by 2 and filter for reconstruction using transpose approach
-fn upsample_and_filter(
-    lo_coeffs: &[f64],
-    hi_coeffs: &[f64],
-    lo_filter: &[f64],
-    hi_filter: &[f64],
-    _mode: EdgeMode2D,
-) -> SignalResult<Vec<f64>> {
-    let n = lo_coeffs.len();
-    let out_len = n * 2;
-    let filter_len = lo_filter.len();
-    let pad = filter_len - 1;
-
-    // Use transpose approach: scatter coefficients through reconstruction filters
-    let full_len = out_len + pad;
-    let mut result = vec![0.0; full_len];
-
-    for i in 0..n {
-        for j in 0..filter_len {
-            let idx = 2 * i + j;
-            if idx < full_len {
-                result[idx] += lo_coeffs[i] * lo_filter[j] + hi_coeffs[i] * hi_filter[j];
-            }
-        }
-    }
-
-    // Skip pad-1 samples to align with original signal, take out_len samples
-    let skip = if pad > 0 { pad - 1 } else { 0 };
-    let take = out_len.min(full_len.saturating_sub(skip));
-    Ok(result[skip..skip + take].to_vec())
+) -> (Vec<f64>, Vec<f64>) {
+    analyse(&extend_1d(signal, filters.dec_lo.len(), mode), filters)
 }
 
 // =============================================================================
@@ -726,7 +657,7 @@ mod tests {
 
         // Check energy preservation
         let ratio = energy_preservation_ratio(&image, &reconstructed);
-        assert!(ratio > 0.9 && ratio < 1.1, "Energy ratio: {}", ratio);
+        assert!((ratio - 1.0).abs() < 1e-12, "Energy ratio: {}", ratio);
     }
 
     #[test]
@@ -741,8 +672,7 @@ mod tests {
         let reconstructed = waverec2(&decomp).expect("Reconstruction should succeed");
 
         let rmse = reconstruction_rmse(&image, &reconstructed);
-        // Allow some reconstruction error due to boundary handling
-        assert!(rmse < 1.0, "RMSE too high: {}", rmse);
+        assert!(rmse < 1e-10, "RMSE too high: {}", rmse);
     }
 
     #[test]

@@ -86,50 +86,30 @@ pub fn quadratic_regression(x: &[f64], y: &[f64]) -> (f64, f64, f64) {
 
     let n = x.len();
 
-    let sum_x: f64 = x.iter().sum();
-    let sum_x2: f64 = x.iter().map(|&xi| xi * xi).sum();
-    let sum_x3: f64 = x.iter().map(|&xi| xi * xi * xi).sum();
-    let sum_x4: f64 = x.iter().map(|&xi| xi * xi * xi * xi).sum();
-
-    let sum_y: f64 = y.iter().sum();
-    let sum_xy: f64 = x.iter().zip(y.iter()).map(|(&xi, &yi)| xi * yi).sum();
-    let sum_x2y: f64 = x.iter().zip(y.iter()).map(|(&xi, &yi)| xi * xi * yi).sum();
-
-    // Solve the normal equations
-    // [n     sum_x   sum_x2] [a]   [sum_y]
-    // [sum_x sum_x2  sum_x3] [b] = [sum_xy]
-    // [sum_x2 sum_x3 sum_x4] [c]   [sum_x2y]
-
-    let det = n as f64 * sum_x2 * sum_x4 + sum_x * sum_x3 * sum_x2 + sum_x2 * sum_x * sum_x3
-        - sum_x2 * sum_x2 * sum_x2
-        - sum_x3 * sum_x3 * n as f64
-        - sum_x4 * sum_x * sum_x;
-
-    if det.abs() < 1e-10 {
-        // Determinant is close to zero, matrix is singular
-        return (0.0, 0.0, 0.0);
+    // Normal equations for powers of the centred abscissa: with the plain one they are close to
+    // singular if the abscissa is far from zero
+    let center = x.iter().sum::<f64>() / n as f64;
+    let mut normal = [0.0; 9];
+    let mut right = [0.0; 3];
+    for (&xi, &yi) in x.iter().zip(y.iter()) {
+        let d = xi - center;
+        let powers = [1.0, d, d * d];
+        for (i, p) in powers.into_iter().enumerate() {
+            for (j, q) in powers.into_iter().enumerate() {
+                normal[3 * i + j] += p * q;
+            }
+            right[i] += p * yi;
+        }
     }
-
-    let a = (sum_y * sum_x2 * sum_x4 + sum_x * sum_x3 * sum_x2y + sum_xy * sum_x3 * sum_x2
-        - sum_x2 * sum_x2 * sum_x2y
-        - sum_x3 * sum_x3 * sum_y
-        - sum_x4 * sum_xy * sum_x)
-        / det;
-
-    let b = (n as f64 * sum_xy * sum_x4 + sum_y * sum_x3 * sum_x2 + sum_x2 * sum_x * sum_x2y
-        - sum_x2 * sum_xy * sum_x2
-        - sum_x3 * sum_y * sum_x
-        - sum_x4 * n as f64 * sum_x2y)
-        / det;
-
-    let c = (n as f64 * sum_x2 * sum_x2y + sum_x * sum_xy * sum_x2 + sum_y * sum_x * sum_x3
-        - sum_x2 * sum_x * sum_x2y
-        - sum_xy * sum_x3 * n as f64
-        - sum_x2 * sum_y * sum_x2)
-        / det;
+    let Some(solution) = scirs2_core::numeric::small_matrix::solve(3, &normal, &right) else {
+        return (0.0, 0.0, 0.0);
+    };
+    let c = solution[2];
+    let b = solution[1] - 2.0 * c * center;
+    let a = solution[0] - solution[1] * center + c * center * center;
 
     // Calculate R-squared
-    let mean_y = sum_y / n as f64;
+    let mean_y = y.iter().sum::<f64>() / n as f64;
 
     let ss_total: f64 = y.iter().map(|&yi| (yi - mean_y).powi(2)).sum();
     let ss_residual: f64 = y

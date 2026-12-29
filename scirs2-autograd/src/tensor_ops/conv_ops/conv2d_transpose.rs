@@ -57,8 +57,8 @@ fn conv2d_transpose_extract_params<F: Float>(
     let xch = fshape[1];
     let kh = fshape[2];
     let kw = fshape[3];
-    let xh = stride_h * (yh - 1) - 2 * pad_h + (dilation_h * (kh - 1) + 1);
-    let xw = stride_w * (yw - 1) - 2 * pad_w + (dilation_w * (kw - 1) + 1);
+    let xh = stride_h * (yh - 1) + (dilation_h * (kh - 1) + 1) - 2 * pad_h;
+    let xw = stride_w * (yw - 1) + (dilation_w * (kw - 1) + 1) - 2 * pad_w;
 
     if gyshape.len() != 4 {
         return Err(op::OpError::IncompatibleShape(format!(
@@ -323,7 +323,7 @@ fn conv2d_transpose_filter_grad_impl<F: Float>(
     let yh = (xh + 2 * pad_h - (dilation_h * (kh - 1) + 1)) / stride_h + 1;
     let yw = (xw + 2 * pad_w - (dilation_w * (kw - 1) + 1)) / stride_w + 1;
     let (ych, xch) = (xshape[1], gyshape[1]);
-    let size_per_batch_cols = yh * yh * kh * kw * gyshape[1];
+    let size_per_batch_cols = yh * yw * kh * kw * gyshape[1];
     let size_per_batch_x = xshape[1] * xshape[2] * xshape[3];
 
     // SAFETY PROOF for raw slice creation:

@@ -427,7 +427,7 @@ pub fn fastica(signal: &MultiChannelSignal, config: &FastIcaConfig) -> SignalRes
     let cov = compute_cov_matrix(&centered, n_ch, n_samp);
 
     // Eigendecomposition of covariance via Jacobi for whitening
-    let (eigenvalues, eigenvectors) = symmetric_eigen_jacobi(&cov, n_ch, 100)?;
+    let (eigenvalues, eigenvectors) = symmetric_eigen(&cov, n_ch)?;
 
     // Whitening matrix: D^{-1/2} * E^T  (use top n_ch eigenvalues)
     // eigenvalues are sorted descending
@@ -654,7 +654,7 @@ pub fn csp(
     }
 
     // Whitening: eigendecompose C_composite
-    let (ev_comp, u_comp) = symmetric_eigen_jacobi(&c_composite, n_ch, 200)?;
+    let (ev_comp, u_comp) = symmetric_eigen(&c_composite, n_ch)?;
 
     // P = D^{-1/2} * U^T
     let mut p_white = vec![0.0; n_ch * n_ch];
@@ -673,7 +673,7 @@ pub fn csp(
     let s1 = triple_product(&p_white, &cov1, n_ch);
 
     // Eigendecompose S1
-    let (eigenvalues, eigvecs) = symmetric_eigen_jacobi(&s1, n_ch, 200)?;
+    let (eigenvalues, eigvecs) = symmetric_eigen(&s1, n_ch)?;
 
     // Full spatial filter = eigvecs^T * P
     let mut full_filters = vec![0.0; n_ch * n_ch];
@@ -806,101 +806,12 @@ fn average_class_covariance(trials: &[MultiChannelSignal], n_ch: usize) -> Signa
     Ok(avg)
 }
 
-/// Jacobi eigendecomposition for symmetric matrices.
-/// Returns (eigenvalues_descending, eigenvectors_column_major_as_row_major).
-fn symmetric_eigen_jacobi(
-    matrix: &[f64],
-    n: usize,
-    max_sweeps: usize,
-) -> SignalResult<(Vec<f64>, Vec<f64>)> {
-    if matrix.len() != n * n {
-        return Err(SignalError::DimensionMismatch(format!(
-            "Matrix size {} != {} x {}",
-            matrix.len(),
-            n,
-            n
-        )));
-    }
-
-    let mut a = matrix.to_vec();
-    // Eigenvectors as identity
-    let mut v = vec![0.0; n * n];
-    for i in 0..n {
-        v[i * n + i] = 1.0;
-    }
-
-    for _sweep in 0..max_sweeps {
-        // Find max off-diagonal
-        let mut max_off = 0.0f64;
-        for i in 0..n {
-            for j in (i + 1)..n {
-                max_off = max_off.max(a[i * n + j].abs());
-            }
-        }
-        if max_off < 1e-15 {
-            break;
-        }
-
-        for i in 0..n {
-            for j in (i + 1)..n {
-                let aij = a[i * n + j];
-                if aij.abs() < 1e-15 {
-                    continue;
-                }
-                let diff = a[j * n + j] - a[i * n + i];
-                let t = if diff.abs() < 1e-15 {
-                    1.0
-                } else {
-                    let tau = diff / (2.0 * aij);
-                    let sign = if tau >= 0.0 { 1.0 } else { -1.0 };
-                    sign / (tau.abs() + (1.0 + tau * tau).sqrt())
-                };
-                let c = 1.0 / (1.0 + t * t).sqrt();
-                let s = t * c;
-
-                // Update matrix
-                let aii = a[i * n + i];
-                let ajj = a[j * n + j];
-                a[i * n + i] = aii - t * aij;
-                a[j * n + j] = ajj + t * aij;
-                a[i * n + j] = 0.0;
-                a[j * n + i] = 0.0;
-
-                for k in 0..n {
-                    if k != i && k != j {
-                        let aki = a[k * n + i];
-                        let akj = a[k * n + j];
-                        a[k * n + i] = c * aki - s * akj;
-                        a[i * n + k] = a[k * n + i];
-                        a[k * n + j] = s * aki + c * akj;
-                        a[j * n + k] = a[k * n + j];
-                    }
-                }
-
-                // Update eigenvectors
-                for k in 0..n {
-                    let vki = v[k * n + i];
-                    let vkj = v[k * n + j];
-                    v[k * n + i] = c * vki - s * vkj;
-                    v[k * n + j] = s * vki + c * vkj;
-                }
-            }
-        }
-    }
-
-    // Collect eigenvalues and sort descending
-    let mut eig_pairs: Vec<(f64, usize)> = (0..n).map(|i| (a[i * n + i], i)).collect();
-    eig_pairs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-
-    let eigenvalues: Vec<f64> = eig_pairs.iter().map(|&(e, _)| e).collect();
-    let mut sorted_v = vec![0.0; n * n];
-    for (new_col, &(_, old_col)) in eig_pairs.iter().enumerate() {
-        for row in 0..n {
-            sorted_v[row * n + new_col] = v[row * n + old_col];
-        }
-    }
-
-    Ok((eigenvalues, sorted_v))
+/// Eigenvalues of a symmetric matrix, the largest first, and the matrix (by rows) whose columns are
+/// the eigenvectors
+fn symmetric_eigen(matrix: &[f64], n: usize) -> SignalResult<(Vec<f64>, Vec<f64>)> {
+    let (values, vectors) = crate::eig::symmetric_descending(matrix, n)?;
+    let by_rows = (0..n * n).map(|k| vectors[k % n][k / n]).collect();
+    Ok((values, by_rows))
 }
 
 fn vec_norm(v: &[f64]) -> f64 {
@@ -1168,10 +1079,10 @@ mod tests {
     }
 
     #[test]
-    fn test_symmetric_eigen_jacobi() {
+    fn test_symmetric_eigen() {
         // 2x2 symmetric matrix: [[3, 1], [1, 3]] => eigenvalues 4, 2
         let m = vec![3.0, 1.0, 1.0, 3.0];
-        let (evals, _evecs) = symmetric_eigen_jacobi(&m, 2, 50).expect("eigen");
+        let (evals, _evecs) = symmetric_eigen(&m, 2).expect("eigen");
         assert!(
             (evals[0] - 4.0).abs() < 1e-10,
             "First eigenvalue should be 4, got {}",

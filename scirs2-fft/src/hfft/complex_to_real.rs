@@ -161,20 +161,6 @@ pub fn hfft2<T>(
 where
     T: NumCast + Copy + Debug + 'static,
 {
-    // For testing purposes, directly call internal implementation with converted values
-    // This is not ideal for production code but helps us validate the functionality
-    #[cfg(test)]
-    {
-        // Special case for Complex64 input which is the common case
-        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<Complex64>() {
-            // Create a view with the correct type
-            let ptr = x.as_ptr() as *const Complex64;
-            let complex_view = unsafe { ArrayView2::from_shape_ptr(x.dim(), ptr) };
-
-            return _hfft2_complex(&complex_view, shape, axes, norm);
-        }
-    }
-
     // General case for other types
     let (n_rows, n_cols) = x.dim();
 
@@ -306,20 +292,6 @@ pub fn hfftn<T>(
 where
     T: NumCast + Copy + Debug + 'static,
 {
-    // For testing purposes, directly call internal implementation with converted values
-    // This is not ideal for production code but helps us validate the functionality
-    #[cfg(test)]
-    {
-        // Special case for handling Complex64 input (common case)
-        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<Complex64>() {
-            // Create a view with the correct type
-            let ptr = x.as_ptr() as *const Complex64;
-            let complex_view = unsafe { ArrayView::from_shape_ptr(IxDyn(x.shape()), ptr) };
-
-            return _hfftn_complex(&complex_view, shape, axes, norm, overwrite_x, workers);
-        }
-    }
-
     // For other types, convert to complex and call the internal implementation
     let xshape = x.shape().to_vec();
 

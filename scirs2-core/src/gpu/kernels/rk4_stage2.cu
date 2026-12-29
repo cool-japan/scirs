@@ -28,8 +28,7 @@ extern "C" __global__ void rk4_stage2(
     const double t_mid = t + 0.5 * h;
     const double y_mid = y_val + 0.5 * k1_val;
     
-    // Placeholder ODE function: dy/dt = -y (exponential decay)
-    // In practice, this would evaluate f(t_mid, y_mid)
+    // The right-hand side is fixed: dy/dt = -y
     const double dydt = -y_mid;
     
     // Compute k2 = h * f(t + h/2, y + k1/2)
@@ -60,7 +59,7 @@ extern "C" __global__ void rk4_stage2_f32(
     const float t_mid = t + 0.5f * h;
     const float y_mid = y_val + 0.5f * k1_val;
     
-    const float dydt = -y_mid;  // Placeholder ODE function
+    const float dydt = -y_mid;
     const float k2_val = h * dydt;
     
     k2[idx] = k2_val;

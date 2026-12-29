@@ -11,13 +11,11 @@
 //!
 //! # Sobol variance reduction — scope
 //!
-//! The existing [`sobol_sequence`] helper supports at most 10 dimensions.
 //! A full multi-step GBM path (as used by the Asian/Barrier/Lookback/American
-//! pricers) needs one dimension per time step, which routinely exceeds that
-//! cap (e.g. 252 daily steps). Rather than inventing a new high-dimensional
-//! low-discrepancy construction (Brownian bridge, dimension reduction, …),
-//! this facade applies Sobol only where it is mathematically sound *and*
-//! bounded by the existing 10-dimension implementation: European-style
+//! pricers) needs one dimension per time step (e.g. 252 daily steps), where a
+//! low-discrepancy sequence gains little without a Brownian bridge or another
+//! reduction of the dimension. This facade therefore applies Sobol to
+//! European-style options only. Their
 //! payoffs under GBM depend only on the terminal price `S_T`, which has a
 //! closed-form single-draw representation
 //! `S_T = S0 * exp((r - 0.5*sigma^2)*T + sigma*sqrt(T)*Z)`. A 1-dimensional

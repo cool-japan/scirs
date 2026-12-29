@@ -1,10 +1,12 @@
 # scirs2-transform TODO
 
-## Status: v0.6.7 (released 2026-12-26)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** `FourierFeatures` returns the components of the signal itself (it was padded with zeros), and `EnhancedPCA` is repaired. Known issue: the wavelet transforms of this crate cannot be inverted; use those of `scirs2-signal`. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-transform`, 2026-12-28, 0 failed): 540 passed / 2 ignored with default features; 590 passed / 2 ignored with `--all-features`; 32 documentation examples pass.
 
 **0.6.7:** `TSNE`, `KernelPCA` (with `inverse_transform` and `auto_select_gamma`) and `trustworthiness` returned wrong results; repaired and compared with scikit-learn. See CHANGELOG.md `[0.6.7]`.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 535 passed / 2 skipped with default features; 585 passed / 2 skipped with `--all-features`.
 
 **0.6.6:** the chi-square drift p-value of the monitoring module (wrong for most df < 30) is exact; the quantile transformer's normal output map uses the exact `norm_ppf`; adapted to sysinfo 0.40. See CHANGELOG.md `[0.6.6]`.
 

@@ -57,15 +57,15 @@ extern "C" __global__ void min_reduce(
     unsigned int i = blockIdx.x * blockDim.x * 2 + threadIdx.x;
 
     // Initialize with first element or +infinity
-    if (0 < n) {
-        sdata[tid] = input[0];
+    if (i < n) {
+        sdata[tid] = input[i];
     } else {
         sdata[tid] = INFINITY;
     }
 
     // Load and compare second element
-    if (0 + blockDim.x < n) {
-        sdata[tid] = fminf(sdata[tid], input[0 + blockDim.x]);
+    if (i + blockDim.x < n) {
+        sdata[tid] = fminf(sdata[tid], input[i + blockDim.x]);
     }
 
     __syncthreads();
@@ -94,12 +94,11 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> input: array<f32>;
-@group(0) @binding(2) var<storage, write> output: array<f32>;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
 
 var<workgroup> sdata: array<f32, 256>;
 
 @compute @workgroup_size(256)
-#[allow(dead_code)]
 fn min_reduce(
     @builtin(global_invocation_id) global_id: vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>,
@@ -109,15 +108,15 @@ fn min_reduce(
     let i = workgroup_id.x * 256u * 2u + local_id.x;
 
     // Initialize with first element or +infinity
-    if (0 < uniforms.n) {
-        sdata[tid] = input[0];
+    if (i < uniforms.n) {
+        sdata[tid] = input[i];
     } else {
         sdata[tid] = 3.4028235e+38; // f32::INFINITY
     }
 
     // Load and compare second element
-    if (0 + 256u < uniforms.n) {
-        sdata[tid] = min(sdata[tid], input[0 + 256u]);
+    if (i + 256u < uniforms.n) {
+        sdata[tid] = min(sdata[tid], input[i + 256u]);
     }
 
     workgroupBarrier();
@@ -160,15 +159,15 @@ kernel void min_reduce(
     uint i = group_id * 256 * 2 + local_id;
 
     // Initialize with first element or +infinity
-    if (0 < n) {
-        sdata[tid] = input[0];
+    if (i < n) {
+        sdata[tid] = input[i];
     } else {
         sdata[tid] = INFINITY;
     }
 
     // Load and compare second element
-    if (0 + 256 < n) {
-        sdata[tid] = min(sdata[tid], input[0 + 256]);
+    if (i + 256 < n) {
+        sdata[tid] = min(sdata[tid], input[i + 256]);
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -193,7 +192,7 @@ kernel void min_reduce(
         // OpenCL kernel
         let opencl_source = r#"
 __kernel void min_reduce(
-    __global const float* input__global float* output,
+    __global const float* input, __global float* output,
     const int n)
 {
     __local float sdata[256];
@@ -202,15 +201,15 @@ __kernel void min_reduce(
     unsigned int i = get_group_id(0) * get_local_size(0) * 2 + get_local_id(0);
 
     // Initialize with first element or +infinity
-    if (0 < n) {
-        sdata[tid] = input[0];
+    if (i < n) {
+        sdata[tid] = input[i];
     } else {
         sdata[tid] = INFINITY;
     }
 
     // Load and compare second element
-    if (0 + get_local_size(0) < n) {
-        sdata[tid] = min(sdata[tid], input[0 + get_local_size(0)]);
+    if (i + get_local_size(0) < n) {
+        sdata[tid] = min(sdata[tid], input[i + get_local_size(0)]);
     }
 
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -328,15 +327,15 @@ extern "C" __global__ void max_reduce(
     unsigned int i = blockIdx.x * blockDim.x * 2 + threadIdx.x;
 
     // Initialize with first element or -infinity
-    if (0 < n) {
-        sdata[tid] = input[0];
+    if (i < n) {
+        sdata[tid] = input[i];
     } else {
         sdata[tid] = -INFINITY;
     }
 
     // Load and compare second element
-    if (0 + blockDim.x < n) {
-        sdata[tid] = fmaxf(sdata[tid], input[0 + blockDim.x]);
+    if (i + blockDim.x < n) {
+        sdata[tid] = fmaxf(sdata[tid], input[i + blockDim.x]);
     }
 
     __syncthreads();
@@ -365,12 +364,11 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> input: array<f32>;
-@group(0) @binding(2) var<storage, write> output: array<f32>;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
 
 var<workgroup> sdata: array<f32, 256>;
 
 @compute @workgroup_size(256)
-#[allow(dead_code)]
 fn max_reduce(
     @builtin(global_invocation_id) global_id: vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>,
@@ -380,15 +378,15 @@ fn max_reduce(
     let i = workgroup_id.x * 256u * 2u + local_id.x;
 
     // Initialize with first element or -infinity
-    if (0 < uniforms.n) {
-        sdata[tid] = input[0];
+    if (i < uniforms.n) {
+        sdata[tid] = input[i];
     } else {
         sdata[tid] = -3.4028235e+38; // f32::NEG_INFINITY
     }
 
     // Load and compare second element
-    if (0 + 256u < uniforms.n) {
-        sdata[tid] = max(sdata[tid], input[0 + 256u]);
+    if (i + 256u < uniforms.n) {
+        sdata[tid] = max(sdata[tid], input[i + 256u]);
     }
 
     workgroupBarrier();
@@ -431,15 +429,15 @@ kernel void max_reduce(
     uint i = group_id * 256 * 2 + local_id;
 
     // Initialize with first element or -infinity
-    if (0 < n) {
-        sdata[tid] = input[0];
+    if (i < n) {
+        sdata[tid] = input[i];
     } else {
         sdata[tid] = -INFINITY;
     }
 
     // Load and compare second element
-    if (0 + 256 < n) {
-        sdata[tid] = max(sdata[tid], input[0 + 256]);
+    if (i + 256 < n) {
+        sdata[tid] = max(sdata[tid], input[i + 256]);
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -464,7 +462,7 @@ kernel void max_reduce(
         // OpenCL kernel
         let opencl_source = r#"
 __kernel void max_reduce(
-    __global const float* input__global float* output,
+    __global const float* input, __global float* output,
     const int n)
 {
     __local float sdata[256];
@@ -473,15 +471,15 @@ __kernel void max_reduce(
     unsigned int i = get_group_id(0) * get_local_size(0) * 2 + get_local_id(0);
 
     // Initialize with first element or -infinity
-    if (0 < n) {
-        sdata[tid] = input[0];
+    if (i < n) {
+        sdata[tid] = input[i];
     } else {
         sdata[tid] = -INFINITY;
     }
 
     // Load and compare second element
-    if (0 + get_local_size(0) < n) {
-        sdata[tid] = max(sdata[tid], input[0 + get_local_size(0)]);
+    if (i + get_local_size(0) < n) {
+        sdata[tid] = max(sdata[tid], input[i + get_local_size(0)]);
     }
 
     barrier(CLK_LOCAL_MEM_FENCE);

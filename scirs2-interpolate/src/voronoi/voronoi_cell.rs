@@ -636,10 +636,12 @@ impl<
                         let p_n_l = Array1::from_vec(vec![n_l_[1], -n_l_[0]]); // Perpendicular to n_l
 
                         // Check if lines are parallel
-                        let det = p_n_k[0] * p_n_l[1] - p_n_k[1] * p_n_l[0];
-                        if det.abs() < F::epsilon() {
+                        let Some(det) = scirs2_core::numeric::small_matrix::det2([
+                            [p_n_k[0], p_n_k[1]],
+                            [p_n_l[0], p_n_l[1]],
+                        ]) else {
                             continue; // Parallel lines
-                        }
+                        };
 
                         // Solve the system of equations
                         let dx = mp_l[0] - mp_k[0];

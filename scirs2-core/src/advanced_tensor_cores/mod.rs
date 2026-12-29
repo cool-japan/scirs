@@ -729,7 +729,7 @@ mod tests {
 
         let context = GpuContext::new(GpuBackend::Cpu).expect("construct CPU context");
         let kernel = context
-            .execute(|compiler| compiler.compile("test kernel source"))
+            .execute(|compiler| compiler.compile_kernel::<f32, f32>("vector_add"))
             .expect("compile a real dispatchable kernel handle");
 
         let result = coordinator
@@ -767,7 +767,7 @@ mod tests {
 
         let context = GpuContext::new(GpuBackend::Cpu).expect("construct CPU context");
         let kernel = context
-            .execute(|compiler| compiler.compile("test kernel source"))
+            .execute(|compiler| compiler.compile_kernel::<f32, f32>("vector_add"))
             .expect("compile a real dispatchable kernel handle");
 
         let result = coordinator.auto_tune_kernel(

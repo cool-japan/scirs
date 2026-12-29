@@ -84,75 +84,6 @@ fn build_hankel(corrs: &[Array2<f64>], n_block_rows: usize, p: usize) -> Array2<
 // Truncated SVD via power iteration (rank-r approximation)
 // ---------------------------------------------------------------------------
 
-/// Compute the leading `rank` singular vectors / values of a symmetric PSD
-/// matrix `m` using `n_iter` power iterations (cheap and reliable for large gaps).
-///
-/// Returns `(u, s)` where `u` columns are left singular vectors and `s` are
-/// singular values (not squared).
-fn truncated_svd_sym(m: &Array2<f64>, rank: usize, n_iter: usize) -> (Array2<f64>, Vec<f64>) {
-    let n = m.nrows();
-    let r = rank.min(n);
-    let mut u = Array2::<f64>::zeros((n, r));
-    let mut sv = vec![0.0_f64; r];
-
-    // We use deflation: extract one vector at a time.
-    // Residual = m (we deflate it conceptually via projections).
-    let mut deflated = m.to_owned();
-
-    for k in 0..r {
-        // Random start for diversity
-        let mut v: Array1<f64> = Array1::from_iter((0..n).map(|i| {
-            // Deterministic pseudo-random start using index (wrapping to avoid overflow)
-            let seed = (i as u64)
-                .wrapping_mul(6364136223846793005_u64)
-                .wrapping_add(1442695040888963407_u64);
-            let f = (seed >> 33) as f64 / ((u64::MAX >> 33) as f64);
-            f - 0.5
-        }));
-        let norm: f64 = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if norm > f64::EPSILON {
-            v.mapv_inplace(|x| x / norm);
-        }
-
-        for _ in 0..n_iter {
-            // w = deflated * v
-            let mut w = Array1::<f64>::zeros(n);
-            for i in 0..n {
-                for j in 0..n {
-                    w[i] += deflated[[i, j]] * v[j];
-                }
-            }
-            let nw: f64 = w.iter().map(|x| x * x).sum::<f64>().sqrt();
-            if nw < f64::EPSILON {
-                break;
-            }
-            v = w.mapv(|x| x / nw);
-        }
-
-        // Rayleigh quotient
-        let mut rv = Array1::<f64>::zeros(n);
-        for i in 0..n {
-            for j in 0..n {
-                rv[i] += deflated[[i, j]] * v[j];
-            }
-        }
-        let sigma: f64 = v.iter().zip(rv.iter()).map(|(a, b)| a * b).sum::<f64>();
-        let sigma = sigma.abs().sqrt();
-        sv[k] = sigma;
-        for i in 0..n {
-            u[[i, k]] = v[i];
-        }
-
-        // Deflate: deflated -= sigma^2 * v v^T
-        for i in 0..n {
-            for j in 0..n {
-                deflated[[i, j]] -= sigma * sigma * v[i] * v[j];
-            }
-        }
-    }
-    (u, sv)
-}
-
 // ---------------------------------------------------------------------------
 // Least-squares shift-solve: A = O[1:]^+ O[:-1]
 // ---------------------------------------------------------------------------
@@ -266,94 +197,6 @@ fn chol_solve(g: &Array2<f64>, b: &Array2<f64>) -> SignalResult<Array2<f64>> {
 // Real eigendecomposition of a real matrix via the QR algorithm
 // ---------------------------------------------------------------------------
 
-/// Perform a basic QR iteration step on matrix `a`, returning the updated
-/// matrix.  Used to converge toward Schur form.
-fn qr_step(a: &mut Array2<f64>) {
-    let n = a.nrows();
-    // Householder QR
-    let mut q = Array2::<f64>::eye(n);
-    for col in 0..n.saturating_sub(1) {
-        let mut x: Vec<f64> = (col..n).map(|i| a[[i, col]]).collect();
-        let norm: f64 = x.iter().map(|v| v * v).sum::<f64>().sqrt();
-        if norm < 1e-14 {
-            continue;
-        }
-        x[0] += if x[0] >= 0.0 { norm } else { -norm };
-        let hn: f64 = x.iter().map(|v| v * v).sum::<f64>().sqrt();
-        if hn < 1e-14 {
-            continue;
-        }
-        let v: Vec<f64> = x.iter().map(|v| v / hn).collect();
-        // Apply H = I - 2 v v^T from the left to a[col:, col:]
-        let nv = v.len();
-        for j in 0..n {
-            let dot: f64 = (0..nv).map(|i| v[i] * a[[col + i, j]]).sum();
-            for i in 0..nv {
-                a[[col + i, j]] -= 2.0 * v[i] * dot;
-            }
-        }
-        // Apply H from the right to a[:, col:]
-        for i in 0..n {
-            let dot: f64 = (0..nv).map(|k| v[k] * a[[i, col + k]]).sum();
-            for k in 0..nv {
-                a[[i, col + k]] -= 2.0 * v[k] * dot;
-            }
-        }
-        // Accumulate Q
-        for i in 0..n {
-            let dot: f64 = (0..nv).map(|k| v[k] * q[[i, col + k]]).sum();
-            for k in 0..nv {
-                q[[i, col + k]] -= 2.0 * v[k] * dot;
-            }
-        }
-    }
-}
-
-/// Extract eigenvalues (real+imaginary) from a quasi-upper-triangular matrix
-/// (2×2 diagonal blocks for complex pairs).
-fn extract_eigenvalues(schur: &Array2<f64>) -> Vec<(f64, f64)> {
-    let n = schur.nrows();
-    let mut eigs = Vec::new();
-    let mut i = 0;
-    while i < n {
-        if i + 1 < n && schur[[i + 1, i]].abs() > 1e-10 {
-            // 2×2 block → complex pair
-            let a = schur[[i, i]];
-            let b = schur[[i, i + 1]];
-            let c = schur[[i + 1, i]];
-            let d = schur[[i + 1, i + 1]];
-            let trace = a + d;
-            let det = a * d - b * c;
-            let disc = trace * trace - 4.0 * det;
-            if disc < 0.0 {
-                let re = trace / 2.0;
-                let im = (-disc).sqrt() / 2.0;
-                eigs.push((re, im));
-                eigs.push((re, -im));
-            } else {
-                let s = disc.sqrt();
-                eigs.push(((trace + s) / 2.0, 0.0));
-                eigs.push(((trace - s) / 2.0, 0.0));
-            }
-            i += 2;
-        } else {
-            eigs.push((schur[[i, i]], 0.0));
-            i += 1;
-        }
-    }
-    eigs
-}
-
-/// Approximate eigendecomposition of `a` via repeated QR iteration.
-/// Returns eigenvalues as `(re, im)` pairs.
-fn eig_approx(a: &Array2<f64>, n_iter: usize) -> Vec<(f64, f64)> {
-    let mut work = a.clone();
-    for _ in 0..n_iter {
-        qr_step(&mut work);
-    }
-    extract_eigenvalues(&work)
-}
-
 // ---------------------------------------------------------------------------
 // Stabilisation check
 // ---------------------------------------------------------------------------
@@ -384,7 +227,7 @@ fn discrete_to_modal(lambda_re: f64, lambda_im: f64, fs: f64) -> Option<(f64, f6
         0.0
     };
     if freq > 1e-6 && damping >= 0.0 && damping < 1.0 {
-        Some((freq, damping))
+        Some((omega_n / (2.0 * PI), damping))
     } else {
         None
     }
@@ -443,8 +286,8 @@ pub fn ssi_cov(data: &Array2<f64>, config: &OmaConfig) -> SignalResult<OmaResult
 
     // Step 3: Truncated SVD
     let model_order = (config.n_modes * 2).min(n_block * n_ch);
-    let n_svd_iter = 30;
-    let (u, sv) = truncated_svd_sym(&h, model_order, n_svd_iter);
+    let (u, sv, _) = scirs2_linalg::svd(&h.view(), false, None)
+        .map_err(|e| SignalError::ComputationError(format!("SVD of the Hankel matrix: {e}")))?;
 
     // Observability matrix O = U * diag(sqrt(sv))  shape (n_block*p, model_order)
     let obs_rows = n_block * n_ch;
@@ -469,15 +312,20 @@ pub fn ssi_cov(data: &Array2<f64>, config: &OmaConfig) -> SignalResult<OmaResult
     let a_mat = shift_solve(&o_up, &o_down)?;
 
     // Step 5: Eigendecompose A
-    let eig_iter = 80;
-    let eigenvalues = eig_approx(&a_mat, eig_iter);
+    let output = obs.slice(s![..n_ch, ..]);
+    let poles = crate::eig::real_with_shapes(&a_mat, &output)?;
 
     // Step 6-7: Convert to physical poles and filter
     let fs = config.fs;
     let freq_max = config.freq_max.unwrap_or(fs / 2.0);
     let mut physical: Vec<PhysicalPole> = Vec::new();
 
-    for (idx, &(re, im)) in eigenvalues.iter().enumerate() {
+    for (idx, (value, _)) in poles.iter().enumerate() {
+        let (re, im) = (value.re, value.im);
+        if im <= 0.0 {
+            // One of the two conjugate poles of a mode is enough; a real pole does not vibrate.
+            continue;
+        }
         if let Some((freq, damping)) = discrete_to_modal(re, im, fs) {
             if freq >= config.freq_min && freq <= freq_max && damping >= 0.0 && damping <= 0.5 {
                 physical.push(PhysicalPole { freq, damping, idx });
@@ -492,21 +340,12 @@ pub fn ssi_cov(data: &Array2<f64>, config: &OmaConfig) -> SignalResult<OmaResult
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // Mode shape: use the corresponding row block of O (output matrix C = O[0..p, :])
-    // and the eigenvector column of A approximated by O itself.
+    // Mode shape: the output matrix C (the first block row of O) times the eigenvector of A
     let n_modes_found = physical.len().min(config.n_modes);
     let mut modes = Vec::with_capacity(n_modes_found);
 
     for pole in physical.iter().take(n_modes_found) {
-        // Approximate mode shape from the first block row of O (rows 0..n_ch)
-        // weighted by the eigenvalue magnitude
-        let mut shape = Array1::<f64>::zeros(n_ch);
-        // Use eigenvector derived from O: we take the column of U corresponding
-        // to the pole's model order component.
-        let col_idx = pole.idx.min(obs_cols - 1);
-        for i in 0..n_ch {
-            shape[i] = obs[[i, col_idx]];
-        }
+        let mut shape: Array1<f64> = poles[pole.idx].1.iter().map(|z| z.re).collect();
         let norm: f64 = shape.iter().map(|v| v * v).sum::<f64>().sqrt();
         if norm > f64::EPSILON {
             shape.mapv_inplace(|v| v / norm);

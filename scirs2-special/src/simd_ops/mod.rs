@@ -5,7 +5,7 @@
 //!
 //! ## Sub-modules
 //!
-//! - [`batch`] - SIMD-accelerated batch operations using `SimdUnifiedOps` trait from `scirs2-core`
+//! - `batch` - SIMD-accelerated batch operations using `SimdUnifiedOps` trait from `scirs2-core`
 //!   (feature-gated under `simd`)
 
 #[cfg(feature = "simd")]

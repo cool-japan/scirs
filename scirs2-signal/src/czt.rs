@@ -533,10 +533,10 @@ pub fn goertzel(x: &[f64], freqs: &[f64], fs: f64) -> SignalResult<Vec<Complex64
             s_prev1 = s;
         }
 
-        // Final complex output: X = s_prev1 - s_prev2 * exp(-j*omega)
+        // s_prev1 - s_prev2 * exp(-j*omega) has its phase relative to the last sample
         let re = s_prev1 - s_prev2 * omega.cos();
         let im = s_prev2 * omega.sin();
-        results.push(Complex64::new(re, im));
+        results.push(Complex64::new(re, im) * Complex64::from_polar(1.0, -omega * (n - 1) as f64));
     }
 
     Ok(results)

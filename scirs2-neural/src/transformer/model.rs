@@ -4,7 +4,7 @@
 //! as described in "Attention Is All You Need" by Vaswani et al.
 
 use crate::error::{NeuralError, Result};
-use crate::layers::Layer;
+use crate::layers::{set_params_of, Layer};
 use crate::transformer::{TransformerDecoder, TransformerEncoder};
 use crate::utils::{PositionalEncoding, PositionalEncodingFactory, PositionalEncodingType};
 use scirs2_core::ndarray::{Array, IxDyn, ScalarOperand};
@@ -409,6 +409,11 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + 'static + SimdUnifiedOps +
         let mut grads = self.encoder.gradients();
         grads.extend(self.decoder.gradients());
         grads
+    }
+
+    fn set_params(&mut self, params: &[Array<F, IxDyn>]) -> Result<()> {
+        let parts: [&mut dyn Layer<F>; 2] = [&mut self.encoder, &mut self.decoder];
+        set_params_of(parts, params)
     }
 
     fn layer_type(&self) -> &str {

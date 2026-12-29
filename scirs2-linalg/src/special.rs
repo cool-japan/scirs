@@ -167,7 +167,7 @@ where
     matrix_functions::sqrtm(a, 20, F::from(1e-10).expect("Operation failed"))
 }
 
-/// Compute the matrix sign function using Newton's method.
+/// Compute the matrix sign function.
 ///
 /// For a matrix A with no eigenvalues on the imaginary axis, the sign function is defined as:
 /// sign(A) = A(A²)^(-1/2)
@@ -177,8 +177,7 @@ where
 /// # Arguments
 ///
 /// * `a` - Input square matrix
-/// * `max_iter` - Maximum number of iterations
-/// * `tol` - Convergence tolerance
+/// * `maxiter`, `tol` - Without effect: the sign is computed on the Schur form
 ///
 /// # Returns
 ///
@@ -226,52 +225,8 @@ where
         return Ok(result);
     }
 
-    // Newton's method for the matrix sign function
-    // Xₙ₊₁ = 0.5 * (Xₙ + Xₙ⁻¹)
-    let mut x = a.to_owned();
-    let identity = Array2::eye(n);
-
-    for _ in 0..maxiter {
-        // Compute X_inv
-        let x_inv = match solve_multiple(&x.view(), &identity.view(), None) {
-            Ok(inv) => inv,
-            Err(_) => {
-                return Err(LinalgError::InvalidInputError(
-                    "Matrix is singular during sign function iteration".to_string(),
-                ))
-            }
-        };
-
-        // Newton iteration: X_{k+1} = 0.5 * (X_k + X_k^{-1})
-        let mut x_next = Array2::zeros((n, n));
-        let half = F::from(0.5).expect("Operation failed");
-
-        for i in 0..n {
-            for j in 0..n {
-                x_next[[i, j]] = half * (x[[i, j]] + x_inv[[i, j]]);
-            }
-        }
-
-        // Check for convergence
-        let mut error = F::zero();
-        for i in 0..n {
-            for j in 0..n {
-                let diff = (x_next[[i, j]] - x[[i, j]]).abs();
-                if diff > error {
-                    error = diff;
-                }
-            }
-        }
-
-        x = x_next;
-
-        if error < tol {
-            return Ok(x);
-        }
-    }
-
-    // Return the current approximation if max iterations reached
-    Ok(x)
+    let _ = (maxiter, tol);
+    matrix_functions::kernel::evaluate(a, scirs2_core::numeric::matrix_functions::signm)
 }
 
 #[cfg(test)]

@@ -96,17 +96,15 @@ where
     // Parameter validation using helper function
     validate_linear_system(a, b, "Linear system solve")?;
 
-    // For small matrices, we can solve directly using the inverse
+    // Small systems are not worth the machinery for larger ones
     if a.nrows() <= 4 {
-        let a_inv = inv(a, None)?;
-        // Compute x = a_inv * b
-        let mut x = Array1::zeros(a.nrows());
-        for i in 0..a.nrows() {
-            for j in 0..a.nrows() {
-                x[i] += a_inv[[i, j]] * b[j];
-            }
-        }
-        return Ok(x);
+        let (elements, right): (Vec<F>, Vec<F>) =
+            (a.iter().copied().collect(), b.iter().copied().collect());
+        return scirs2_core::numeric::small_matrix::solve(a.nrows(), &elements, &right)
+            .map(Array1::from)
+            .ok_or_else(|| {
+                LinalgError::singularmatrix_with_suggestions("linear system solve", a.dim(), None)
+            });
     }
 
     // For larger systems, use LU decomposition
@@ -147,6 +145,8 @@ where
 /// * `b` - Ordinate or "dependent variable" values
 /// * `lower` - If true, the matrix is lower triangular, if false, upper triangular
 /// * `unit_diagonal` - If true, the diagonal elements of a are assumed to be 1
+///
+/// The matrix counts as singular if a diagonal element is zero.
 ///
 /// # Returns
 ///
@@ -196,7 +196,7 @@ where
             if unit_diagonal {
                 x[i] = sum;
             } else {
-                if a[[i, i]].abs() < F::epsilon() {
+                if a[[i, i]] == F::zero() {
                     return Err(LinalgError::singularmatrix_with_suggestions(
                         "triangular system solve (forward substitution)",
                         a.dim(),
@@ -216,7 +216,7 @@ where
             if unit_diagonal {
                 x[i] = sum;
             } else {
-                if a[[i, i]].abs() < F::epsilon() {
+                if a[[i, i]] == F::zero() {
                     return Err(LinalgError::singularmatrix_with_suggestions(
                         "triangular system solve (back substitution)",
                         a.dim(),
@@ -535,7 +535,7 @@ where
             for jj in (i + 1)..n {
                 sum -= u_row[jj] * x_j[jj];
             }
-            if u_row[i].abs() < F::epsilon() {
+            if u_row[i] == F::zero() {
                 return Err(LinalgError::singularmatrix_with_suggestions(
                     "triangular system solve (back substitution)",
                     u.dim(),

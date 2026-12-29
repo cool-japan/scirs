@@ -1455,6 +1455,8 @@ pub(crate) fn digamma(x: f64) -> f64 {
 
     x.ln() - 0.5 * inv_x - inv_x2 / 12.0 + inv_x2 * inv_x2 / 120.0
         - inv_x2 * inv_x2 * inv_x2 / 252.0
+        + inv_x2.powi(4) / 240.0
+        - inv_x2.powi(5) / 132.0
 }
 
 /// Log gamma function (approximate using Stirling's series)
@@ -1508,6 +1510,8 @@ pub(crate) fn trigamma(x: f64) -> f64 {
 
     inv_x + 0.5 * inv_x2 + inv_x2 * inv_x / 6.0 - inv_x2 * inv_x2 * inv_x / 30.0
         + inv_x2 * inv_x2 * inv_x2 * inv_x / 42.0
+        - inv_x2.powi(4) * inv_x / 30.0
+        + 5.0 * inv_x2.powi(5) * inv_x / 66.0
 }
 
 // ============================================================================

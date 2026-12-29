@@ -29,8 +29,8 @@ pub use num_complex::{Complex32, Complex64};
 /// # Example
 ///
 /// ```
-/// use numpy::{dtype, get_array_module, PyArrayDescr, PyArrayDescrMethods};
-/// use numpy::pyo3::{types::{IntoPyDict, PyAnyMethods}, Python, ffi::c_str};
+/// use scirs2_numpy::{dtype, get_array_module, PyArrayDescr, PyArrayDescrMethods};
+/// use scirs2_numpy::pyo3::{types::{IntoPyDict, PyAnyMethods}, Python, ffi::c_str};
 ///
 /// # fn main() -> pyo3::PyResult<()> {
 /// Python::attach(|py| {

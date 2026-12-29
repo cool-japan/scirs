@@ -187,10 +187,10 @@ impl<F: Float> Op<F> for KroneckerGradOp {
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        // Higher-order gradient: pass None for safety (not needed for tests)
-        ctx.append_input_grad(0, None);
-        ctx.append_input_grad(1, None);
-        ctx.append_input_grad(2, None);
+        crate::tensor_ops::matrix_calculus::append_unsupported_grad(
+            ctx,
+            "kron: differentiation of the second order is not implemented".into(),
+        );
     }
 }
 

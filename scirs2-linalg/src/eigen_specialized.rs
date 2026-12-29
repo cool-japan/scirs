@@ -5,9 +5,8 @@
 //! algorithms can be significantly faster than general-purpose eigenvalue solvers.
 
 use crate::error::{LinalgError, LinalgResult};
-use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2, ScalarOperand};
+use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, ScalarOperand};
 use scirs2_core::numeric::{Float, NumAssign, One, Zero};
-use scirs2_core::random::{self, Rng, RngExt};
 use std::iter::Sum;
 
 // Compatibility wrapper functions for the compat module
@@ -74,8 +73,7 @@ where
 ///
 /// * `matrix` - Symmetric matrix
 /// * `k` - Number of largest eigenvalues to compute
-/// * `max_iter` - Maximum iterations for the algorithm
-/// * `tol` - Convergence tolerance
+/// * `max_iter`, `tol` - Without effect since 0.6.8
 ///
 /// # Returns
 ///
@@ -106,8 +104,7 @@ where
 ///
 /// * `matrix` - Symmetric matrix
 /// * `k` - Number of smallest eigenvalues to compute
-/// * `max_iter` - Maximum iterations for the algorithm
-/// * `tol` - Convergence tolerance
+/// * `max_iter`, `tol` - Without effect since 0.6.8
 ///
 /// # Returns
 ///
@@ -167,11 +164,11 @@ where
 {
     let n = diagonal.len();
 
-    if sub_diagonal.len() != n - 1 {
+    if sub_diagonal.len() != n.saturating_sub(1) {
         return Err(LinalgError::ShapeError(format!(
             "Sub-diagonal length {} must be n-1 = {}",
             sub_diagonal.len(),
-            n - 1
+            n.saturating_sub(1)
         )));
     }
 
@@ -240,6 +237,7 @@ where
         let mut s = F::one();
         let mut c = F::one();
         let mut p = F::zero();
+        let mut ended_early = false;
 
         for i in (l..m).rev() {
             let f = s * e[i];
@@ -251,6 +249,7 @@ where
             if r == F::zero() {
                 d[i + 1] -= p;
                 e[m] = F::zero();
+                ended_early = true;
                 break;
             }
 
@@ -272,6 +271,9 @@ where
             }
         }
 
+        if ended_early {
+            continue;
+        }
         d[l] -= p;
         e[l] = g;
         e[m] = F::zero();
@@ -311,8 +313,7 @@ where
 
 /// Eigenvalue solver for symmetric banded matrices
 ///
-/// Reduces the banded matrix to tridiagonal form using Householder transformations,
-/// then applies the tridiagonal eigenvalue solver.
+/// Elements outside of the band are not read. The eigenvalues ascend.
 ///
 /// # Arguments
 ///
@@ -345,25 +346,20 @@ where
         ));
     }
 
-    // For small bandwidth, reduce to tridiagonal form
-    let (tri_diag, tri_sub, qmatrix) = reduce_banded_to_tridiagonal(matrix, bandwidth)?;
+    if bandwidth <= 1 {
+        let (diagonal, sub_diagonal) = tridiagonal_part(matrix);
+        return tridiagonal_eigen(&diagonal.view(), &sub_diagonal.view(), compute_eigenvectors);
+    }
 
-    // Solve tridiagonal eigenvalue problem
-    let (eigenvals, tri_eigenvecs) =
-        tridiagonal_eigen(&tri_diag.view(), &tri_sub.view(), compute_eigenvectors)?;
-
-    // Transform _eigenvectors back if needed
-    let eigenvecs = if compute_eigenvectors {
-        if let (Some(q), Some(tri_vecs)) = (qmatrix, tri_eigenvecs) {
-            Some(q.dot(&tri_vecs))
+    let band = Array2::from_shape_fn((n, n), |(i, j)| {
+        if i.abs_diff(j) <= bandwidth {
+            matrix[[i, j]]
         } else {
-            None
+            F::zero()
         }
-    } else {
-        None
-    };
-
-    Ok((eigenvals, eigenvecs))
+    });
+    let (values, vectors) = sorted_eigen(&band.view(), n, "smallest")?;
+    Ok((values, compute_eigenvectors.then_some(vectors)))
 }
 
 /// Eigenvalue solver for circulant matrices
@@ -413,16 +409,14 @@ where
 
 /// Find the k largest (or smallest) eigenvalues using partial eigenvalue computation
 ///
-/// Uses the Lanczos algorithm for symmetric matrices to find a subset of eigenvalues
-/// without computing the full spectrum.
+/// They are taken from the full decomposition, so that repeated and close eigenvalues are complete.
 ///
 /// # Arguments
 ///
 /// * `matrix` - Symmetric matrix
 /// * `k` - Number of eigenvalues to compute
 /// * `which` - "largest" or "smallest" eigenvalues
-/// * `max_iter` - Maximum Lanczos iterations
-/// * `tol` - Convergence tolerance
+/// * `max_iter`, `tol` - Without effect since 0.6.8
 ///
 /// # Returns
 ///
@@ -445,11 +439,11 @@ where
     }
 
     // Check if matrix is symmetric
+    let largest = matrix.iter().fold(F::zero(), |m, x| m.max(x.abs()));
+    let allowed = largest * F::epsilon() * F::from(1000.0).unwrap_or_else(F::one);
     for i in 0..n {
         for j in (i + 1)..n {
-            if (matrix[[i, j]] - matrix[[j, i]]).abs()
-                > F::epsilon() * F::from(1000.0).expect("Operation failed")
-            {
+            if (matrix[[i, j]] - matrix[[j, i]]).abs() > allowed {
                 return Err(LinalgError::ShapeError(
                     "Matrix must be symmetric for partial eigenvalue computation".to_string(),
                 ));
@@ -463,252 +457,50 @@ where
         ));
     }
 
-    // Special case: if k == n, compute all eigenvalues using standard method
-    if k == n {
-        let (all_eigenvals, all_eigenvecs) = crate::eigen::eigh(matrix, None)?;
+    let _ = (max_iter, tol); // the full decomposition needs neither
+    sorted_eigen(matrix, k, which)
+}
 
-        // Sort according to the 'which' parameter
-        let mut eigen_pairs: Vec<(F, usize)> = all_eigenvals
-            .iter()
-            .enumerate()
-            .map(|(i, &val)| (val, i))
-            .collect();
+/// The diagonal and the elements below it
+fn tridiagonal_part<F: Float>(matrix: &ArrayView2<F>) -> (Array1<F>, Array1<F>) {
+    let n = matrix.nrows();
+    let below = (1..n).map(|i| matrix[[i, i - 1]]).collect();
+    (matrix.diag().to_owned(), below)
+}
 
-        match which {
-            "largest" => eigen_pairs
-                .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)),
-            "smallest" => eigen_pairs
-                .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)),
-            _ => {
-                return Err(LinalgError::InvalidInputError(
-                    "which must be 'largest' or 'smallest'".to_string(),
-                ))
-            }
-        }
-
-        let mut result_eigenvals = Array1::zeros(n);
-        let mut result_eigenvecs = Array2::zeros((n, n));
-
-        for (i, &(eigenval, old_idx)) in eigen_pairs.iter().enumerate() {
-            result_eigenvals[i] = eigenval;
-            for row in 0..n {
-                result_eigenvecs[[row, i]] = all_eigenvecs[[row, old_idx]];
-            }
-        }
-
-        return Ok((result_eigenvals, result_eigenvecs));
-    }
-
-    let max_iter = max_iter.unwrap_or(std::cmp::min(n, 3 * k + 50));
-    let tol = tol.unwrap_or(F::epsilon() * F::from(1000.0).expect("Operation failed"));
-
-    // Simplified Lanczos algorithm
-    let m = std::cmp::min(max_iter, n);
-    let mut qmatrix = Array2::zeros((n, m + 1));
-    let mut alpha = Array1::zeros(m);
-    let mut beta = Array1::zeros(m);
-
-    // Initialize with random vector
-    let mut rng = scirs2_core::random::rng();
-    for i in 0..n {
-        qmatrix[[i, 0]] = F::from(rng.random_range(-1.0..=1.0)).expect("Operation failed");
-    }
-
-    // Normalize
-    let mut norm = F::zero();
-    for i in 0..n {
-        norm += qmatrix[[i, 0]] * qmatrix[[i, 0]];
-    }
-    norm = norm.sqrt();
-    for i in 0..n {
-        qmatrix[[i, 0]] /= norm;
-    }
-
-    for j in 0..m {
-        // Compute w = A * q_j
-        let mut w = Array1::zeros(n);
-        for i in 0..n {
-            for l in 0..n {
-                w[i] += matrix[[i, l]] * qmatrix[[l, j]];
-            }
-        }
-
-        // Compute alpha_j = q_j^T * w
-        alpha[j] = F::zero();
-        for i in 0..n {
-            alpha[j] += qmatrix[[i, j]] * w[i];
-        }
-
-        // Update w = w - alpha_j * q_j
-        for i in 0..n {
-            w[i] -= alpha[j] * qmatrix[[i, j]];
-        }
-
-        // Orthogonalize against previous vector if j > 0
-        if j > 0 {
-            for i in 0..n {
-                w[i] -= beta[j - 1] * qmatrix[[i, j - 1]];
-            }
-        }
-
-        // Compute beta_j = ||w||
-        beta[j] = F::zero();
-        for i in 0..n {
-            beta[j] += w[i] * w[i];
-        }
-        beta[j] = beta[j].sqrt();
-
-        if j + 1 < m && beta[j] > tol {
-            // q_{j+1} = w / beta_j
-            for i in 0..n {
-                qmatrix[[i, j + 1]] = w[i] / beta[j];
-            }
-        } else {
-            break;
-        }
-    }
-
-    // Solve the tridiagonal eigenvalue problem
-    let m_actual = alpha.len();
-    let beta_sub = if m_actual > 1 {
-        Array1::from_iter(beta.iter().take(m_actual - 1).cloned())
-    } else {
-        Array1::zeros(0)
-    };
-
-    let (tri_eigenvals, tri_eigenvecs) = tridiagonal_eigen(&alpha.view(), &beta_sub.view(), true)?;
-
-    // Select k eigenvalues based on 'which' parameter
-    let mut eigen_pairs: Vec<(F, usize)> = tri_eigenvals
-        .iter()
-        .enumerate()
-        .map(|(i, &val)| (val, i))
-        .collect();
-
-    match which {
-        "largest" => {
-            eigen_pairs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal))
-        }
-        "smallest" => {
-            eigen_pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
-        }
+/// The first `k` eigenvalues of a symmetric matrix with their vectors, from the `largest` or from
+/// the `smallest` on.
+fn sorted_eigen<F>(
+    matrix: &ArrayView2<F>,
+    k: usize,
+    which: &str,
+) -> LinalgResult<(Array1<F>, Array2<F>)>
+where
+    F: Float + NumAssign + Sum + Send + Sync + ScalarOperand + 'static,
+{
+    let n = matrix.nrows();
+    let from_the_smallest = match which {
+        "largest" => false,
+        "smallest" => true,
         _ => {
             return Err(LinalgError::InvalidInputError(
                 "which must be 'largest' or 'smallest'".to_string(),
             ))
         }
+    };
+    if n == 0 {
+        return Ok((Array1::zeros(0), Array2::zeros((0, 0))));
     }
-
-    let k_actual = std::cmp::min(k, eigen_pairs.len());
-    let mut result_eigenvals = Array1::zeros(k_actual);
-    let mut result_eigenvecs = Array2::zeros((n, k_actual));
-
-    for (i, &(eigenval, tri_idx)) in eigen_pairs.iter().take(k_actual).enumerate() {
-        result_eigenvals[i] = eigenval;
-
-        // Transform eigenvector back to original space
-        if let Some(ref tri_vecs) = tri_eigenvecs {
-            for row in 0..n {
-                let mut sum = F::zero();
-                for col in 0..m_actual {
-                    sum += qmatrix[[row, col]] * tri_vecs[[col, tri_idx]];
-                }
-                result_eigenvecs[[row, i]] = sum;
-            }
-        }
-    }
-
-    Ok((result_eigenvals, result_eigenvecs))
-}
-
-/// Type alias for tridiagonal reduction result
-type TridiagonalReduction<F> = LinalgResult<(Array1<F>, Array1<F>, Option<Array2<F>>)>;
-
-/// Helper function to reduce banded matrix to tridiagonal form
-#[allow(dead_code)]
-fn reduce_banded_to_tridiagonal<F>(
-    matrix: &ArrayView2<F>,
-    bandwidth: usize,
-) -> TridiagonalReduction<F>
-where
-    F: Float + NumAssign + Zero + One + Sum + Send + Sync + ScalarOperand + 'static,
-{
-    let n = matrix.nrows();
-    let mut a = matrix.to_owned();
-    let q = Array2::eye(n);
-
-    // For small bandwidth, use direct reduction
-    if bandwidth <= 1 {
-        // Already tridiagonal
-        let mut diagonal = Array1::zeros(n);
-        let mut sub_diagonal = Array1::zeros(n - 1);
-
-        for i in 0..n {
-            diagonal[i] = a[[i, i]];
-            if i < n - 1 {
-                sub_diagonal[i] = a[[i + 1, i]];
-            }
-        }
-
-        return Ok((diagonal, sub_diagonal, Some(q)));
-    }
-
-    // Simplified reduction using Householder transformations
-    for k in 0..n - 2 {
-        let start = std::cmp::max(k + 1, k + 1);
-        let end = std::cmp::min(n, k + bandwidth + 1);
-
-        if start >= end {
-            continue;
-        }
-
-        // Extract subvector for Householder reflection
-        let subvec_len = end - start;
-        if subvec_len <= 1 {
-            continue;
-        }
-
-        let mut x = Array1::zeros(subvec_len);
-        for i in 0..subvec_len {
-            x[i] = a[[start + i, k]];
-        }
-
-        // Compute Householder vector
-        let x_norm = x.iter().fold(F::zero(), |acc, &val| acc + val * val).sqrt();
-        if x_norm > F::epsilon() {
-            let alpha = if x[0] >= F::zero() { -x_norm } else { x_norm };
-            let mut v = x.clone();
-            v[0] -= alpha;
-
-            let v_norm = v.iter().fold(F::zero(), |acc, &val| acc + val * val).sqrt();
-            if v_norm > F::epsilon() {
-                for i in 0..v.len() {
-                    v[i] /= v_norm;
-                }
-
-                // Apply Householder transformation (simplified)
-                // This is a simplified version - full implementation would be more complex
-                a[[start, k]] = alpha;
-                for i in 1..subvec_len {
-                    a[[start + i, k]] = F::zero();
-                    a[[k, start + i]] = F::zero();
-                }
-            }
-        }
-    }
-
-    // Extract tridiagonal elements
-    let mut diagonal = Array1::zeros(n);
-    let mut sub_diagonal = Array1::zeros(n - 1);
-
-    for i in 0..n {
-        diagonal[i] = a[[i, i]];
-        if i < n - 1 {
-            sub_diagonal[i] = a[[i + 1, i]];
-        }
-    }
-
-    Ok((diagonal, sub_diagonal, Some(q)))
+    let (values, vectors) = crate::eigen::symmetric_kernel::symmetric_eigen(matrix, false)?;
+    let order: Vec<usize> = if from_the_smallest {
+        (n - k..n).rev().collect()
+    } else {
+        (0..k).collect()
+    };
+    Ok((
+        values.select(Axis(0), &order),
+        vectors.select(Axis(1), &order),
+    ))
 }
 
 // Sub-modules providing additional specialized eigenvalue solvers

@@ -195,11 +195,10 @@ struct BatchParams {
 
 @group(0) @binding(0) var<storage, read> input: array<f32>;
 @group(0) @binding(1) var<storage, read> kernel: array<f32>;
-@group(0) @binding(2) var<storage, write> output: array<f32>;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
 @group(0) @binding(3) var<uniform> params: BatchParams;
 
 @compute @workgroup_size(8, 8, 4)
-#[allow(dead_code)]
 fn batch_conv2d(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let batch = global_id.z;
     let y = global_id.y;

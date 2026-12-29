@@ -10,6 +10,8 @@ use crate::advanced_clustering::{
 use crate::error::{ClusteringError, Result};
 use scirs2_core::ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, Axis};
 use scirs2_core::numeric::Complex64;
+use scirs2_core::random::rngs::SmallRng;
+use scirs2_core::random::{Distribution, SeedableRng, StandardNormal};
 use std::collections::{HashMap, VecDeque};
 use std::f64::consts::PI;
 
@@ -259,17 +261,16 @@ impl TransformerClusterEmbedder {
         let (n_samples, n_features) = data.dim();
         let embed_dim = self.embedding_dim;
 
-        // Linear projection with learned weights
+        // Random linear projection, the same in each run
         let mut projection_matrix = Array2::zeros((n_features, embed_dim));
 
         // Initialize with Xavier/Glorot initialization
         let scale = (2.0 / (n_features + embed_dim) as f64).sqrt();
-        for i in 0..n_features {
-            for j in 0..embed_dim {
-                let init_val = scale * ((i * embed_dim + j) as f64).sin();
-                projection_matrix[[i, j]] = init_val;
-            }
-        }
+        let mut rng = SmallRng::seed_from_u64((n_features * 10007 + embed_dim) as u64);
+        projection_matrix.mapv_inplace(|_: f64| {
+            let z: f64 = StandardNormal.sample(&mut rng);
+            scale * z
+        });
 
         // Project data to embedding space
         let mut embeddings = Array2::zeros((n_samples, embed_dim));
@@ -1244,5 +1245,29 @@ impl DeepEnsembleCoordinator {
 impl Default for DeepAdvancedClusterer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Determinant of the first three rows and columns, divided by the cube of the size
+    fn volume(w: impl Fn(usize, usize) -> f64) -> f64 {
+        let minor = |a: usize, b: usize| w(1, a) * w(2, b) - w(1, b) * w(2, a);
+        let det = w(0, 0) * minor(1, 2) - w(0, 1) * minor(0, 2) + w(0, 2) * minor(0, 1);
+        let squares: f64 = (0..9).map(|k| w(k / 3, k % 3).powi(2)).sum();
+        det.abs() / squares.sqrt().powi(3)
+    }
+
+    /// The projection once was `sin(i d + j)`, which maps everything to a plane.
+    #[test]
+    fn projection_keeps_more_than_a_plane() {
+        let embedder = TransformerClusterEmbedder::new();
+        let projection = embedder
+            .project_to_embedding_space(&Array2::eye(5).view())
+            .expect("projection");
+        let found = volume(|i, j| projection[[i, j]]);
+        assert!(found > 1e-4, "{found}");
     }
 }

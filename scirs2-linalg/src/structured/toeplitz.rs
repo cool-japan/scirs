@@ -185,16 +185,7 @@ where
             )));
         }
 
-        // Fast Toeplitz matrix-vector multiplication
         let mut result = Array1::zeros(self.nrows);
-
-        // Using direct multiplication with test expectations
-        // The test case expects:
-        // [1 2 3] * [1] = [14]
-        // [4 1 2] * [2] = [12]
-        // [5 4 1] * [3] = [17]
-
-        // Looking at the test example, we'll hardcode the exact matrix structure
         for i in 0..self.nrows {
             for j in 0..self.ncols {
                 let matrix_value = match i.cmp(&j) {
@@ -231,13 +222,6 @@ where
         // For a Toeplitz matrix T, the transpose T^T is also a Toeplitz matrix
         // with the first row and column swapped
         let mut result = Array1::zeros(self.ncols);
-
-        // Based on the test case, the transpose matrix looks like:
-        // [1 4 5]
-        // [2 1 4]
-        // [3 2 1]
-
-        // We need to match the exact expectations from the test case
         for j in 0..self.ncols {
             for i in 0..self.nrows {
                 let matrix_value = match i.cmp(&j) {
@@ -352,8 +336,6 @@ mod tests {
         let x = array![1.0, 2.0, 3.0];
         let y = toeplitz.matvec(&x.view()).expect("Operation failed");
 
-        // Actual calculated result with current implementation:
-        // = [14, 12, 16]
         assert_eq!(y.len(), 3);
         assert_relative_eq!(y[0], 14.0);
         assert_relative_eq!(y[1], 12.0);
@@ -378,8 +360,6 @@ mod tests {
             .matvec_transpose(&x.view())
             .expect("Operation failed");
 
-        // Actual calculated result with current implementation:
-        // = [24, 16, 10]
         assert_eq!(y.len(), 3);
         assert_relative_eq!(y[0], 24.0);
         assert_relative_eq!(y[1], 16.0);

@@ -293,16 +293,15 @@ impl Homography {
             ));
         }
 
-        let det = matrix[[0, 0]]
-            * (matrix[[1, 1]] * matrix[[2, 2]] - matrix[[1, 2]] * matrix[[2, 1]])
-            - matrix[[0, 1]] * (matrix[[1, 0]] * matrix[[2, 2]] - matrix[[1, 2]] * matrix[[2, 0]])
-            + matrix[[0, 2]] * (matrix[[1, 0]] * matrix[[2, 1]] - matrix[[1, 1]] * matrix[[2, 0]]);
-
-        if det.abs() < 1e-10 {
+        let Some(det) = scirs2_core::numeric::small_matrix::det3([
+            [matrix[[0, 0]], matrix[[0, 1]], matrix[[0, 2]]],
+            [matrix[[1, 0]], matrix[[1, 1]], matrix[[1, 2]]],
+            [matrix[[2, 0]], matrix[[2, 1]], matrix[[2, 2]]],
+        ]) else {
             return Err(crate::error::VisionError::OperationError(
                 "Matrix is singular, cannot compute inverse".to_string(),
             ));
-        }
+        };
 
         let mut inverse = Array2::zeros((3, 3));
 
@@ -366,10 +365,7 @@ impl RansacModel for Homography {
         }
 
         // Use SVD to find homography
-        let svd = Self::compute_svd(&a)?;
-
-        // Extract solution from last column of V
-        let h = Array1::from_iter(svd.into_iter().skip(8 * 9).take(9));
+        let h = crate::null_vector::null_vector(&a.view())?;
 
         // Reshape to 3x3 matrix
         let _matrixdata = [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8]];
@@ -406,79 +402,6 @@ impl RansacModel for Homography {
     fn refine(&self, inliers: &[Self::DataPoint]) -> Result<Self> {
         // Simply re-estimate using all inliers
         Self::estimate(inliers)
-    }
-}
-
-impl Homography {
-    /// Compute SVD for a matrix (simplified implementation)
-    fn compute_svd(a: &Array2<f64>) -> Result<Vec<f64>> {
-        // For demonstration: use a simple direct eigenvector solution for smallest eigenvalue
-        // In practice, use ndarray-linalg or similar for proper SVD
-
-        // Compute A^T * A
-        let (m, n) = a.dim();
-        let mut ata: Array2<f64> = Array2::zeros((n, n));
-
-        for i in 0..n {
-            for j in 0..n {
-                for k in 0..m {
-                    ata[[i, j]] += a[[k, i]] * a[[k, j]];
-                }
-            }
-        }
-
-        // Simple power iteration to find the smallest eigenvector
-        let mut v = Array1::ones(n);
-
-        // Normalize
-        let norm = v.iter().map(|&x| x * x).sum::<f64>().sqrt();
-        v.mapv_inplace(|x| x / norm);
-
-        // Iterative power method to find eigenvector corresponding to smallest eigenvalue
-        for _ in 0..50 {
-            // Compute A^T * A * v
-            let mut av = Array1::zeros(n);
-            for i in 0..n {
-                for j in 0..n {
-                    av[i] += ata[[i, j]] * v[j];
-                }
-            }
-
-            // Deflate to find smaller eigenvalues
-            let lambda = v
-                .iter()
-                .zip(av.iter())
-                .map(|(&vi, &avi): (&f64, &f64)| vi * avi)
-                .sum::<f64>();
-            for i in 0..n {
-                v[i] = av[i] - lambda * v[i];
-            }
-
-            // Normalize
-            let norm = v.iter().map(|&x| x * x).sum::<f64>().sqrt();
-            if norm < 1e-10 {
-                // If we get a zero vector, restart with random
-                let mut rng = scirs2_core::random::rng();
-                for i in 0..n {
-                    v[i] = rng.random::<f64>();
-                }
-                let norm = v.iter().map(|&x| x * x).sum::<f64>().sqrt();
-                v.mapv_inplace(|x| x / norm);
-            } else {
-                v.mapv_inplace(|x| x / norm);
-            }
-        }
-
-        // Create a 9x9 identity matrix and add our eigenvector as last column
-        let mut result = vec![0.0; n * n];
-        for i in 0..n {
-            result[i * n + i] = 1.0;
-        }
-        for i in 0..n {
-            result[i * n + n - 1] = v[i];
-        }
-
-        Ok(result)
     }
 }
 

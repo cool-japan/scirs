@@ -2,11 +2,32 @@
 
 use crate::activations_minimal::Activation;
 use crate::error::{NeuralError, Result};
-use crate::layers::{Layer, ParamLayer};
+use crate::layers::{replace_params, Layer, ParamLayer};
 use scirs2_core::ndarray::{Array, IxDyn, ScalarOperand};
 use scirs2_core::numeric::{Float, NumAssign};
 use scirs2_core::random::{Distribution, Uniform};
 use std::fmt::Debug;
+
+/// Activation function with the given name in lower case, `None` for the identity
+fn activation_from_name<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static>(
+    name: &str,
+) -> Result<Option<Box<dyn Activation<F> + Send + Sync>>> {
+    use crate::activations_minimal::{ReLU, Sigmoid, Softmax, Tanh, GELU};
+    Ok(match name {
+        "relu" => Some(Box::new(ReLU::new())),
+        "sigmoid" => Some(Box::new(Sigmoid::new())),
+        "tanh" => Some(Box::new(Tanh::new())),
+        "softmax" => Some(Box::new(Softmax::new(-1))),
+        "gelu" => Some(Box::new(GELU::new())),
+        "linear" | "identity" | "none" | "" => None,
+        _ => {
+            return Err(NeuralError::InvalidArchitecture(format!(
+                "Unknown activation function \"{name}\": Dense has relu, sigmoid, tanh, \
+                 softmax, gelu and linear"
+            )))
+        }
+    })
+}
 
 /// Dense (fully connected) layer for neural networks.
 ///
@@ -27,6 +48,8 @@ pub struct Dense<F: Float + Debug + Send + Sync + NumAssign> {
     dbiases: std::sync::RwLock<Array<F, IxDyn>>,
     /// Activation function, if any
     activation: Option<Box<dyn Activation<F> + Send + Sync>>,
+    /// Name of the activation function in lower case, as given to the constructor
+    activation_name: Option<String>,
     /// Input from the forward pass, needed in backward pass
     input: std::sync::RwLock<Option<Array<F, IxDyn>>>,
     /// Output before activation, needed in backward pass
@@ -58,8 +81,12 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Clone
                 self.dweights.read().expect("Operation failed").clone(),
             ),
             dbiases: std::sync::RwLock::new(self.dbiases.read().expect("Operation failed").clone()),
-            // We can't clone trait objects, so we skip the activation
-            activation: None,
+            // The activation functions keep no state, so a new one is a clone.
+            activation: self
+                .activation_name
+                .as_deref()
+                .and_then(|name| activation_from_name(name).ok().flatten()),
+            activation_name: self.activation_name.clone(),
             input: std::sync::RwLock::new(self.input.read().expect("Operation failed").clone()),
             output_pre_activation: std::sync::RwLock::new(
                 self.output_pre_activation
@@ -77,7 +104,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Dense
     /// # Arguments
     /// * `input_dim` - Number of input features
     /// * `output_dim` - Number of output features
-    /// * `activation_name` - Optional activation function name
+    /// * `activation_name` - Optional activation function: "relu", "sigmoid", "tanh",
+    ///   "softmax", "gelu" or "linear" (the same as `None`); case is ignored, and another
+    ///   name is an error
     /// * `rng` - Random number generator for weight initialization
     pub fn new<R: scirs2_core::random::Rng>(
         input_dim: usize,
@@ -85,26 +114,14 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Dense
         activation_name: Option<&str>,
         rng: &mut R,
     ) -> Result<Self> {
-        // Create activation function from _name
-        let activation = if let Some(name) = activation_name {
-            match name.to_lowercase().as_str() {
-                "relu" => Some(Box::new(crate::activations_minimal::ReLU::new())
-                    as Box<dyn Activation<F> + Send + Sync>),
-                "sigmoid" => Some(Box::new(crate::activations_minimal::Sigmoid::new())
-                    as Box<dyn Activation<F> + Send + Sync>),
-                "tanh" => Some(Box::new(crate::activations_minimal::Tanh::new())
-                    as Box<dyn Activation<F> + Send + Sync>),
-                "softmax" => Some(Box::new(crate::activations_minimal::Softmax::new(-1))
-                    as Box<dyn Activation<F> + Send + Sync>),
-                "gelu" => Some(Box::new(crate::activations_minimal::GELU::new())
-                    as Box<dyn Activation<F> + Send + Sync>),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let activation_name = activation_name.map(str::to_lowercase);
+        let activation = activation_name
+            .as_deref()
+            .map(activation_from_name)
+            .transpose()?
+            .flatten();
 
-        // Initialize weights with Xavier/Glorot initialization
+        // Uniform distribution in -1/sqrt(input_dim)..1/sqrt(input_dim)
         let scale = F::from(1.0 / f64::sqrt(input_dim as f64)).ok_or_else(|| {
             NeuralError::InvalidArchitecture("Failed to convert scale factor".to_string())
         })?;
@@ -142,6 +159,7 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Dense
             dweights,
             dbiases,
             activation,
+            activation_name,
             input: std::sync::RwLock::new(None),
             output_pre_activation: std::sync::RwLock::new(None),
         })
@@ -150,6 +168,11 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Dense
     /// Get the input dimension
     pub fn input_dim(&self) -> usize {
         self.input_dim
+    }
+
+    /// Get the name of the activation function in lower case, if one was given
+    pub fn activation_name(&self) -> Option<&str> {
+        self.activation_name.as_deref()
     }
 
     /// Get the output dimension
@@ -447,18 +470,16 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
         )
     }
 
+    fn gradients(&self) -> Vec<Array<F, IxDyn>> {
+        ParamLayer::get_gradients(self)
+    }
+
     fn params(&self) -> Vec<Array<F, IxDyn>> {
         vec![self.weights.clone(), self.biases.clone()]
     }
 
     fn set_params(&mut self, params: &[Array<F, IxDyn>]) -> Result<()> {
-        if params.len() >= 2 {
-            self.weights = params[0].clone();
-            self.biases = params[1].clone();
-        } else if params.len() == 1 {
-            self.weights = params[0].clone();
-        }
-        Ok(())
+        replace_params(&mut [&mut self.weights, &mut self.biases], params)
     }
 }
 
@@ -470,8 +491,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Param
     }
 
     fn get_gradients(&self) -> Vec<Array<F, scirs2_core::ndarray::IxDyn>> {
-        // This method has limitations with RwLock - in practice this would need redesign
-        vec![]
+        [&self.dweights, &self.dbiases]
+            .map(|gradient| gradient.read().expect("Operation failed").clone())
+            .to_vec()
     }
 
     fn set_parameters(&mut self, params: Vec<Array<F, scirs2_core::ndarray::IxDyn>>) -> Result<()> {

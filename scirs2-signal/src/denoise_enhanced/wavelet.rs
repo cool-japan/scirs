@@ -135,7 +135,10 @@ fn standard_denoise_1d(
     let coeffs = DecompositionResult::from_wavedec(wavedec_result);
 
     // Estimate noise level from finest scale coefficients
-    let noise_sigma = estimate_noise_mad(&coeffs.details[coeffs.details.len() - 1]);
+    let finest = coeffs.details.last().ok_or_else(|| {
+        SignalError::ValueError("The signal is too short for this wavelet".to_string())
+    })?;
+    let noise_sigma = estimate_noise_mad(finest);
 
     // Apply thresholding
     let (thresholded_coeffs, thresholds, retention_rates) =

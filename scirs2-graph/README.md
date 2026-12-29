@@ -7,9 +7,11 @@
 
 **scirs2-graph** is the graph theory and network analysis crate for the [SciRS2](https://github.com/cool-japan/scirs) scientific computing library. It provides a comprehensive suite of graph algorithms, data structures, graph neural networks, embeddings, and visualization tools for scientific computing, machine learning, and network science applications.
 
-**Status (2026-12-08, v0.6.6)**: Stable. No `todo!()`/`unimplemented!()` stubs found anywhere in `src/`. Test suite: 1444/1444 passing with default features (6 skipped), 1506/1506 passing with `--all-features` (6 skipped, including GPU-dispatch smoke tests under the `wgpu` feature) — 0 failures in either configuration (`cargo nextest`, 2026-12-08); 74 doc tests pass.
+**Status (2026-12-28, v0.6.8)**: Stable. No `todo!()`/`unimplemented!()` stubs found anywhere in `src/`. Test suite: 1446 passing with default features (6 ignored), 1508 passing with `--all-features` (6 ignored) — 0 failures in either configuration (`cargo test`, 2026-12-28); 74 documentation examples pass.
 
 **Fixed in 0.6.5**: spectral clustering (`spectral::spectral_clustering`, `spectral_graph::spectral_clustering`) and Hungarian (assignment-problem) matching (`algorithms::matching::hungarian_algorithm`) now compute their real linear-algebra/optimal-assignment answers instead of a random/stand-in result; `advanced::AdvancedProcessor` (`advanced/mod.rs`) now accumulates genuine wall-clock timing and structural/RSS-sampled memory statistics instead of fabricated constants; `generators::watts_strogatz_graph`'s rewiring step used `has_node` (always `true`) instead of `has_edge`, so it hung on ~99.8% of seeds at `p > 0` — now fixed. See [CHANGELOG.md](../CHANGELOG.md) `[0.6.5]` for full detail.
+
+**0.6.8:** communicability and subgraph centrality use the exponential of `scirs2-core` (error 8e-8 before), and the frequencies of graph signals are right. See CHANGELOG.md `[0.6.8]`.
 
 **0.6.6:** compiles for 32-bit targets such as `wasm32-unknown-unknown` (the label-propagation LCG in `social.rs` now runs in `u64`: bit-identical on 64-bit targets and the same permutation on every target); `RealTimeMemoryProfiler::is_available()` reports whether real process-memory data can be sampled, adapted to sysinfo 0.40 and wgpu 31. See CHANGELOG.md `[0.6.6]`.
 
@@ -26,7 +28,7 @@ Use scirs2-graph when you need to:
 - Visualize graphs as SVG or DOT output
 - Detect graph isomorphism or subgraph patterns
 
-## Features (v0.6.7)
+## Features (v0.6.8)
 
 ### Core Graph Representations
 - Directed and undirected graphs with efficient adjacency storage
@@ -97,12 +99,11 @@ Use scirs2-graph when you need to:
 ### Graph Self-Supervised Learning
 - Contrastive learning (GraphCL-style augmentation, SimGRACE weight perturbation, NT-Xent loss)
 - Graph masked autoencoders (GraphMAE)
-- Node-masking and graph-context pre-training objectives
+- Node-masking pre-training objectives
 
 ### Hypergraph Neural Networks
 - Hypergraph convolution layers (HGNN)
 - Hypergraph attention networks
-- Hyperedge prediction
 
 ### Signed and Directed Graph Learning
 - Signed Laplacian, SPONGE embedding, signed ratio-cut clustering
@@ -174,14 +175,14 @@ Use scirs2-graph when you need to:
 
 ```toml
 [dependencies]
-scirs2-graph = "0.6.7"
+scirs2-graph = "0.6.8"
 ```
 
 For parallel processing support:
 
 ```toml
 [dependencies]
-scirs2-graph = { version = "0.6.7", features = ["parallel"] }
+scirs2-graph = { version = "0.6.8", features = ["parallel"] }
 ```
 
 ## Quick Start
@@ -363,8 +364,6 @@ All GPU algorithms gracefully skip to CPU when no wgpu adapter is available (tes
 - GPU dispatch (wgpu) for BFS and SSSP on large graphs (n_edges ≥ 4096)
 - CSR representation for cache-efficient traversal
 - Memory profiling tools built in
-- Validated against NetworkX and igraph reference implementations
-- 10-50x faster than NetworkX for most core operations
 
 ## Documentation
 

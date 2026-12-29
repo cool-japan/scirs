@@ -6,6 +6,7 @@
 #![allow(clippy::too_many_arguments)]
 #![allow(dead_code)]
 
+use crate::covariance_overlap::{trace_sqrt_product, Covariance};
 use crate::error::{MetricsError, Result};
 use scirs2_core::ndarray::{Array2, ArrayView2, Axis};
 use scirs2_core::numeric::Float;
@@ -75,6 +76,9 @@ impl<
     }
 
     /// Compute Inception Score (IS)
+    ///
+    /// `features` are the logits of a classifier, one row for each sample. Their softmax gives
+    /// the class probabilities.
     pub fn inception_score(
         &self,
         features: &Array2<F>,
@@ -87,6 +91,11 @@ impl<
         }
 
         let n_samples = features.nrows();
+        if splits > n_samples {
+            return Err(MetricsError::InvalidInput(format!(
+                "{splits} splits of {n_samples} samples"
+            )));
+        }
         let split_size = n_samples / splits;
         let mut scores = Vec::with_capacity(splits);
 
@@ -100,8 +109,14 @@ impl<
 
             let split_features = features.slice(scirs2_core::ndarray::s![start_idx..end_idx, ..]);
 
-            // Convert features to probabilities (assuming they're logits)
-            let probabilities = split_features.mapv(|x| F::one() / (F::one() + (-x).exp()));
+            // Softmax of the logits
+            let mut probabilities = split_features.to_owned();
+            for mut row in probabilities.rows_mut() {
+                let largest = row.iter().copied().fold(F::neg_infinity(), F::max);
+                row.mapv_inplace(|x| (x - largest).exp());
+                let sum: F = row.iter().copied().sum();
+                row.mapv_inplace(|p| p / sum);
+            }
 
             // Compute marginal probability
             let marginal = probabilities.mean_axis(Axis(0)).expect("Operation failed");
@@ -191,22 +206,28 @@ impl<
         let trace_cov_real: F = (0..cov_real.nrows()).map(|i| cov_real[[i, i]]).sum();
         let trace_cov_fake: F = (0..cov_fake.nrows()).map(|i| cov_fake[[i, i]]).sum();
 
-        // Compute product of covariances (simplified to diagonal approximation for efficiency)
-        let mut trace_product = F::zero();
-        for i in 0..cov_real.nrows() {
-            for j in 0..cov_fake.ncols() {
-                if i == j {
-                    trace_product = trace_product + (cov_real[[i, j]] * cov_fake[[i, j]]).sqrt();
-                }
-            }
-        }
-        let trace_product_sqrt = trace_product;
+        let covariance = |name, matrix: &Array2<F>| Covariance {
+            name,
+            values: matrix
+                .iter()
+                .map(|v| v.to_f64().unwrap_or(f64::NAN))
+                .collect(),
+        };
+        let trace_product_sqrt = trace_sqrt_product(
+            cov_real.nrows(),
+            covariance("The covariance of the real features", &cov_real),
+            covariance("The covariance of the generated features", &cov_fake),
+        )?;
+        let trace_product_sqrt = F::from(trace_product_sqrt).ok_or_else(|| {
+            MetricsError::CalculationError("Failed to convert the trace".to_string())
+        })?;
 
         // FID = ||mu_1 - mu_2||^2 + Tr(C_1 + C_2 - 2*sqrt(C_1*C_2))
         let fid = mean_dist_sq + trace_cov_real + trace_cov_fake
             - F::from(2.0).expect("Failed to convert constant to float") * trace_product_sqrt;
 
-        Ok(fid)
+        // Rounding can make the distance of equal distributions slightly negative.
+        Ok(fid.max(F::zero()))
     }
 
     /// Compute Kernel Inception Distance (KID)
@@ -247,9 +268,18 @@ impl<
         let kid_estimate =
             term1 + term2 - F::from(2.0).expect("Failed to convert constant to float") * term3;
 
-        // Compute bias correction
-        let bias_correction = self.compute_kid_bias_correction(n_real, n_fake, &k_rr, &k_ff)?;
-        let kid_corrected = kid_estimate - bias_correction;
+        // The unbiased estimate leaves the kernel of a sample with itself out.
+        if n_real < 2 || n_fake < 2 {
+            return Err(MetricsError::InvalidInput(
+                "Need at least 2 samples of each kind for KID".to_string(),
+            ));
+        }
+        let off_diagonal = |k: &Array2<F>, n: usize| {
+            (k.sum() - k.diag().sum()) / F::from(n * (n - 1)).expect("Failed to convert to float")
+        };
+        let kid_corrected = off_diagonal(&k_rr, n_real) + off_diagonal(&k_ff, n_fake)
+            - F::from(2.0).expect("Failed to convert constant to float") * term3;
+        let bias_correction = kid_estimate - kid_corrected;
 
         Ok(KIDResult {
             kid_estimate,
@@ -323,24 +353,5 @@ impl<
         }
 
         Ok(kernel)
-    }
-
-    /// Compute KID bias correction
-    fn compute_kid_bias_correction(
-        &self,
-        n_real: usize,
-        n_fake: usize,
-        k_rr: &Array2<F>,
-        k_ff: &Array2<F>,
-    ) -> Result<F> {
-        // Simplified bias correction (diagonal terms)
-        let diag_rr = (0..n_real).map(|i| k_rr[[i, i]]).sum::<F>()
-            / F::from(n_real).expect("Failed to convert to float");
-        let diag_ff = (0..n_fake).map(|i| k_ff[[i, i]]).sum::<F>()
-            / F::from(n_fake).expect("Failed to convert to float");
-
-        let bias = (diag_rr / F::from(n_real).expect("Failed to convert to float"))
-            + (diag_ff / F::from(n_fake).expect("Failed to convert to float"));
-        Ok(bias)
     }
 }

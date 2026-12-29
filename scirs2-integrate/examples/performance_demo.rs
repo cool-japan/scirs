@@ -267,7 +267,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         if let Ok(mc_result) = result {
             let exact = std::f64::consts::PI; // ∫∫ exp(-x²-y²) dx dy over [-∞,∞]² = π
-            let domain_exact = exact * (1.0 - (-4.0_f64).exp()).powi(2); // Scaled for [-2,2]²
+            let domain_exact = exact * libm::erf(2.0).powi(2); // over [-2,2]²: π erf(2)²
             let error = (mc_result.value - domain_exact).abs();
             println!(
                 "  Result: {:.6}, Error: {:.2e}, Std: {:.2e}",

@@ -81,20 +81,8 @@ fn kaiser_window(n: usize, beta: f64) -> Vec<f64> {
         .collect()
 }
 
-/// Modified Bessel function of the first kind, order 0.
 fn i0(x: f64) -> f64 {
-    // Series expansion: I₀(x) = Σ_{k=0}^∞ (x/2)^{2k} / (k!)^2
-    let mut sum = 1.0_f64;
-    let mut term = 1.0_f64;
-    let half_x = x / 2.0;
-    for k in 1..=30 {
-        term *= half_x * half_x / (k as f64 * k as f64);
-        sum += term;
-        if term.abs() < 1e-15 * sum.abs() {
-            break;
-        }
-    }
-    sum
+    crate::window::families::exponential::modified_bessel_i0(x)
 }
 
 // ── QMF Analysis / Synthesis ──────────────────────────────────────────────────

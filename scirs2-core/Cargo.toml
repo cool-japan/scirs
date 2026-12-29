@@ -477,12 +477,12 @@ required-features = ["array_protocol", "random"]
 [[example]]
 name = "array_protocol_distributed_training"
 path = "examples/array_protocol_distributed_training.rs"
-required-features = ["array_protocol_distributed"]
+required-features = ["array_protocol_distributed", "random"]
 
 [[example]]
 name = "distributed_training_example"
 path = "examples/distributed_training_example.rs"
-required-features = ["array_protocol_distributed", "serialization"]
+required-features = ["array_protocol_distributed", "random", "serialization"]
 
 [[example]]
 name = "array_protocol_gpu"

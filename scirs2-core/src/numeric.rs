@@ -1126,8 +1126,12 @@ pub mod stability;
 /// Stable numerical algorithms
 pub mod stable_algorithms;
 
+pub mod matrix_functions;
+
 /// Extended numeric stability toolkit (gradients, error helpers, array-based activations)
 pub mod stability_toolkit;
+
+pub mod small_matrix;
 
 /// Advanced-optimized SIMD operations for numerical computations
 ///

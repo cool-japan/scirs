@@ -591,7 +591,7 @@ fn compute_2d_fft(matrix: &Array2<f64>, nfft: usize) -> SignalResult<Array2<Comp
             row
         };
 
-        match scirs2_fft::fft(&row_padded, None) {
+        match scirs2_fft::fft(&row_padded, Some(row_padded.len())) {
             Ok(fft_result) => row_fft.push(fft_result),
             Err(_) => {
                 return Err(SignalError::ComputationError(
@@ -617,7 +617,7 @@ fn compute_2d_fft(matrix: &Array2<f64>, nfft: usize) -> SignalResult<Array2<Comp
             col
         };
 
-        match scirs2_fft::fft(&col_padded, None) {
+        match scirs2_fft::fft(&col_padded, Some(col_padded.len())) {
             Ok(fft_result) => {
                 for i in 0..(nfft / 2 + 1) {
                     result[[i, j]] = fft_result[i];

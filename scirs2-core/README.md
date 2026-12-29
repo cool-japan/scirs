@@ -9,7 +9,9 @@
 
 `scirs2-core` provides the essential utilities, abstractions, and optimizations shared by every SciRS2 module. It enforces the SciRS2 POLICY: only `scirs2-core` uses external dependencies directly; all other crates consume re-exports and abstractions from this crate.
 
-**Tests:** 4256 passed, 1 skipped (default features); 4710 passed, 1 skipped (`--all-features`) — `cargo nextest`, 2026-12-26, 0 failed; 557 doc tests pass.
+**Tests:** 3181 passed, 1 ignored (default features of this crate alone); 4757 passed, 1 ignored (`--all-features`) — `cargo test`, 2026-12-28, 0 failed; 569 documentation examples pass (`--all-features`).
+
+**0.6.8:** one generator for Sobol points, `random::qmc`, with its own direction numbers for 128 dimensions (the points are others than before); Halton and Faure points and discrepancies are repaired. Kernels for WebGPU and Metal compute what they should, and the parts of the GPU interface that are not implemented return an error. `GpuBackend::default()` is the CPU. New: `numeric::matrix_functions` and `numeric::small_matrix`, used by the other crates. Known issue: `memory_efficient::process_chunks` does nothing for a memory-mapped array with two or more dimensions. See CHANGELOG.md `[0.6.8]`.
 
 **0.6.7:** the blocked matrix product (`simd::gemm`, `f32::simd_gemm`, `simd_matrix_multiply_f32`/`_f64`) returned wrong results when the inner dimension was larger than one block (`f32`: 128 on ordinary x86-64 builds, 256 on ARM; `f64`: 64 and 128); A is packed for the micro-kernels now, the shorter last block goes through them as well, and kernels with FMA instructions ask the processor for FMA. See CHANGELOG.md `[0.6.7]`.
 
@@ -19,21 +21,21 @@
 
 ```toml
 [dependencies]
-scirs2-core = "0.6.7"
+scirs2-core = "0.6.8"
 ```
 
 With optional feature flags:
 
 ```toml
 [dependencies]
-scirs2-core = { version = "0.6.7", features = ["validation", "simd", "parallel", "gpu"] }
+scirs2-core = { version = "0.6.8", features = ["validation", "simd", "parallel", "gpu"] }
 ```
 
-## Features (v0.6.7)
+## Features (v0.6.8)
 
 ### Performance
 
-- SIMD-accelerated array operations (SSE, AVX, AVX2, AVX-512, NEON) — up to 14x speedup over scalar
+- SIMD-accelerated array operations (SSE, AVX, AVX2, AVX-512, NEON)
 - Ultra-optimized SIMD with multiple accumulators, FMA, 8-way loop unrolling, software pipelining
 - Work-stealing scheduler with NUMA-aware thread placement
 - Parallel iterators (parallel map, reduce, scan, map-reduce)
@@ -43,18 +45,16 @@ scirs2-core = { version = "0.6.7", features = ["validation", "simd", "parallel",
 
 ### Data Structures
 
-- Lock-free queue, stack, and hash map (using CAS, epoch-based reclamation)
-- HAMT (Hash Array Mapped Trie) persistent functional data structure
-- Persistent red-black tree (immutable update)
-- Interval tree, segment tree, van Emde Boas tree
-- Skip list, finger tree, B-tree variants
-- String interning (global thread-safe interner)
+- Lock-free queue and stack, concurrent skip list and B-tree
+- Persistent (immutable) vectors: RRB trees
+- van Emde Boas tree, treap, wavelet tree, cuckoo hash map, Bloom filter
+- `BitVec`, `TinyVec`, `FlatMap`
 - Task graph with topological scheduling
 
 ### Memory Management
 
 - Arena allocator (bump allocation)
-- Slab allocator (fixed-size object pools)
+- Slab and buddy allocators
 - NUMA-aware allocator with topology detection
 - Object pool with configurable capacity
 - Zero-copy buffer management
@@ -63,50 +63,43 @@ scirs2-core = { version = "0.6.7", features = ["validation", "simd", "parallel",
 
 ### Distributed Computing
 
-- Ring allreduce (parameter averaging across nodes)
+- All-reduce
 - Parameter server (key-value store with async push/pull)
-- Collective operations: broadcast, scatter, gather, allgather, reduce-scatter
+- Collective operations: broadcast, scatter, gather, all-gather, all-reduce
 - Lock-free distributed data structures
 
 ### Validation
 
 - Schema-based data validation with constraints
-- Config file validation (JSON/TOML/YAML compatible schemas)
+- Config file validation (JSON, TOML, YAML)
 - Assertion helpers for scalars and arrays (`check_finite`, `check_positive`, `checkarray_finite`, `checkshape`)
-- Type coercion utilities
 
 ### Scientific Infrastructure
 
-- 30+ mathematical constants, 40+ physical constants
-- Generic numeric traits (`Float`, `ScalarElem`, `LinalgScalar`, etc.)
+- Mathematical and physical constants
+- Generic numeric traits (`Float`, `NumAssign`, ...)
 - Complex number support via `num-complex` re-exports
 - Arbitrary precision arithmetic (multi-precision floats and integers)
-- Interval arithmetic (verified computing)
 - Extended precision accumulators (Kahan, pairwise)
 
 ### ML Pipeline
 
 - `Transformer` trait for data preprocessing steps
-- `Predictor` trait for model inference
-- `Evaluator` trait for scoring and metrics
+- `ModelPredictor` trait for model inference
 - `Pipeline` struct for chaining transformers and a final predictor
-- Batch inference utilities
 
 ### Observability
 
 - Structured logging (tracing-compatible)
 - Metrics collector (counters, histograms, gauges)
 - GPU profiler and perf-event profiler stubs
-- Distributed tracing integration
+- Spans and trace export
 
 ### Other Utilities
 
-- Bioinformatics: sequence alignment extensions, motif finding, sequence type utilities
-- Geospatial: geodesic calculations, projections, spatial indexing
+- Bioinformatics: sequence alignment, phylogenetic distances, sequence statistics
 - Quantum computing primitives: qubit representation, gate operations, measurement simulation
 - Reactive programming primitives: observable, subject, operators
-- Combinatorics utilities: permutations, combinations, partitions
-- Concurrent collections: concurrent hash map, priority queue
 
 ## Usage Examples
 

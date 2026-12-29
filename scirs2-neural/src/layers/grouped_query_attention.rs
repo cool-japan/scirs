@@ -15,11 +15,12 @@
 //! attention, as used in LLaMA / Mistral / Gemma models.
 
 use crate::error::{NeuralError, Result};
-use crate::layers::Layer;
-use scirs2_core::ndarray::{Array, Array2, Array4, IxDyn, ScalarOperand};
+use crate::layers::{replace_params, Layer};
+use scirs2_core::ndarray::{Array, Array2, Array4, IxDyn, ScalarOperand, ShapeError};
 use scirs2_core::numeric::{Float, NumAssign};
 use scirs2_core::random::{Rng, RngExt};
 use std::fmt::Debug;
+use std::sync::RwLock;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -285,6 +286,8 @@ pub struct GroupedQueryAttention<F: Float + Debug + Send + Sync + NumAssign> {
     /// [num_heads * head_dim, d_model]
     w_o: Array<F, IxDyn>,
     scale: F,
+    /// Gradients of the weights from the last backward pass, in the order above
+    gradients: RwLock<Vec<Array<F, IxDyn>>>,
     rope: Option<RotaryPositionEmbedding>,
 }
 
@@ -343,6 +346,7 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + 'static + NumAssign>
             w_v,
             w_o,
             scale,
+            gradients: RwLock::new(Vec::new()),
             rope,
         })
     }
@@ -856,6 +860,31 @@ where
             .into_dimensionality::<scirs2_core::ndarray::Ix2>()
             .map_err(|_| NeuralError::InferenceError("GQA backward: W_v to Ix2".into()))?;
 
+        // Gradients of the weights: input^T @ gradient of the projection, and for W_o
+        // concat^T @ grad_output, where concat holds the outputs of the heads
+        let mut concat = Array4::<F>::zeros((batch, seq_len, num_heads, head_dim));
+        for ((b, t, q_h, d), out) in concat.indexed_iter_mut() {
+            for s_idx in 0..seq_len {
+                *out += attn_weights[[b, q_h, t, s_idx]] * v_4d[[b, s_idx, q_h / group_size, d]];
+            }
+        }
+        let shape_error =
+            |e: ShapeError| NeuralError::InferenceError(format!("GQA backward reshape: {e}"));
+        let concat_2d = concat
+            .into_shape_with_order((batch * seq_len, q_dim))
+            .map_err(shape_error)?;
+        let input_2d = input
+            .to_shape((batch * seq_len, d_model))
+            .map_err(shape_error)?;
+        *self.gradients.write().map_err(|_| {
+            NeuralError::InferenceError("Failed to acquire write lock on gradients".to_string())
+        })? = vec![
+            input_2d.t().dot(&d_q_2d).into_dyn(),
+            input_2d.t().dot(&d_k_2d).into_dyn(),
+            input_2d.t().dot(&d_v_2d).into_dyn(),
+            concat_2d.t().dot(&grad_out_2d_typed).into_dyn(),
+        ];
+
         let d_input_from_q = d_q_2d.dot(&w_q_2d.t());
         let d_input_from_k = d_k_2d.dot(&w_k_2d.t());
         let d_input_from_v = d_v_2d.dot(&w_v_2d.t());
@@ -871,8 +900,35 @@ where
         Ok(d_input)
     }
 
-    fn update(&mut self, _learning_rate: F) -> Result<()> {
+    /// Step of gradient descent with the gradients of the last backward pass
+    fn update(&mut self, learning_rate: F) -> Result<()> {
+        let gradients = self.gradients();
+        for (weights, gradient) in [&mut self.w_q, &mut self.w_k, &mut self.w_v, &mut self.w_o]
+            .into_iter()
+            .zip(&gradients)
+        {
+            weights.scaled_add(-learning_rate, gradient);
+        }
         Ok(())
+    }
+
+    /// Weights of the queries, keys, values and of the output
+    fn params(&self) -> Vec<Array<F, IxDyn>> {
+        [&self.w_q, &self.w_k, &self.w_v, &self.w_o]
+            .map(Clone::clone)
+            .to_vec()
+    }
+
+    /// Empty before the first backward pass
+    fn gradients(&self) -> Vec<Array<F, IxDyn>> {
+        self.gradients.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn set_params(&mut self, params: &[Array<F, IxDyn>]) -> Result<()> {
+        replace_params(
+            &mut [&mut self.w_q, &mut self.w_k, &mut self.w_v, &mut self.w_o],
+            params,
+        )
     }
 
     fn layer_type(&self) -> &str {

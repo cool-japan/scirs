@@ -469,12 +469,11 @@ pub fn det_jacobian(j: &[[f64; 2]; 2]) -> f64 {
 ///
 /// Returns an error if the Jacobian is singular (|det J| < ε).
 pub fn inv_jacobian(j: &[[f64; 2]; 2]) -> IntegrateResult<[[f64; 2]; 2]> {
-    let det = det_jacobian(j);
-    if det.abs() < 1e-14 {
+    let Some(det) = scirs2_core::numeric::small_matrix::det2(*j) else {
         return Err(IntegrateError::ValueError(
             "Jacobian is singular (det ≈ 0)".into(),
         ));
-    }
+    };
     let inv_det = 1.0 / det;
     Ok([
         [j[1][1] * inv_det, -j[0][1] * inv_det],

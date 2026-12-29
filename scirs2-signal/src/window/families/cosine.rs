@@ -153,7 +153,7 @@ pub fn blackmanharris(m: usize, sym: bool) -> SignalResult<Vec<f64>> {
 
 /// Nuttall window (four-term cosine series optimized for minimum sidelobe)
 ///
-/// The Nuttall window is designed to minimize the maximum sidelobe level.
+/// The Nuttall window is designed to minimize the maximum sidelobe level (-98 dB).
 ///
 /// # Arguments
 /// * `m` - Number of points in the output window
@@ -169,10 +169,10 @@ pub fn nuttall(m: usize, sym: bool) -> SignalResult<Vec<f64>> {
     let (n, needs_trunc) = _extend(m, sym);
 
     // Nuttall coefficients for minimum maximum sidelobe
-    let a0 = 0.355768;
-    let a1 = 0.487396;
-    let a2 = 0.144232;
-    let a3 = 0.012604;
+    let a0 = 0.3635819;
+    let a1 = 0.4891775;
+    let a2 = 0.1365995;
+    let a3 = 0.0106411;
 
     let mut w = Vec::with_capacity(n);
     for i in 0..n {
@@ -222,7 +222,8 @@ pub fn flattop(m: usize, sym: bool) -> SignalResult<Vec<f64>> {
 
 /// Simple cosine window (single cosine term)
 ///
-/// A single period cosine window, also known as the cosine window.
+/// Half a period of a sine, `sin(pi i / (m - 1))`, with zeros at both ends. SciPy's window of this
+/// name is `sin(pi (i + 1/2) / m)`, which has no zeros.
 ///
 /// # Arguments
 /// * `m` - Number of points in the output window
@@ -317,7 +318,7 @@ pub fn barthann(m: usize, sym: bool) -> SignalResult<Vec<f64>> {
     let mut w = Vec::with_capacity(n);
     for i in 0..n {
         let frac = i as f64 / (n - 1) as f64;
-        let w_val = 0.62 - 0.48 * (frac - 0.5).abs() + 0.38 * (2.0 * PI * frac).cos();
+        let w_val = 0.62 - 0.48 * (frac - 0.5).abs() - 0.38 * (2.0 * PI * frac).cos();
         w.push(w_val);
     }
 

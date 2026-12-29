@@ -4,106 +4,81 @@ use scirs2_core::ndarray::{Array, Array1, Axis, Dimension};
 use scirs2_core::numeric::{Float, FromPrimitive, One, Zero};
 use std::fmt::Debug;
 
+use super::utils::apply_boundary_condition;
+use super::BoundaryMode;
 use crate::error::{NdimageError, NdimageResult};
 
-/// B-spline poles for different orders
-/// Based on the theory of B-spline interpolation
-#[allow(dead_code)]
-fn get_spline_poles<T: Float + FromPrimitive>(order: usize) -> Vec<T> {
-    match order {
-        0 | 1 => vec![], // No poles for constant or linear
-        2 => {
-            // Quadratic B-spline has one pole at sqrt(8) - 3
-            let sqrt8 = T::from_f64(8.0).expect("Operation failed").sqrt();
-            let three = T::from_f64(3.0).expect("Operation failed");
-            vec![sqrt8 - three]
-        }
-        3 => {
-            // Cubic B-spline has one pole at sqrt(3) - 2
-            let sqrt3 = T::from_f64(3.0).expect("Operation failed").sqrt();
-            let two = T::from_f64(2.0).expect("Operation failed");
-            vec![sqrt3 - two]
-        }
+/// The poles of the filter that gives the coefficients of a B-spline of the given degree
+pub(crate) fn spline_poles<T: Float + FromPrimitive>(degree: usize) -> NdimageResult<Vec<T>> {
+    let poles = match degree {
+        0 | 1 => vec![],
+        2 => vec![8.0_f64.sqrt() - 3.0],
+        3 => vec![3.0_f64.sqrt() - 2.0],
         4 => {
-            // Quartic B-spline has two poles
-            let val1 = T::from_f64(0.361341225285).expect("Operation failed"); // sqrt(664 - sqrt(438976)) / 8 - 13
-            let val2 = T::from_f64(0.013725429297).expect("Operation failed"); // sqrt(664 + sqrt(438976)) / 8 - 13
-            vec![val1, val2]
+            let (a, b) = (438_976.0_f64.sqrt(), 304.0_f64.sqrt());
+            vec![(664.0 - a).sqrt() + b - 19.0, (664.0 + a).sqrt() - b - 19.0]
         }
         5 => {
-            // Quintic B-spline has two poles
-            let val1 = T::from_f64(0.430575347099).expect("Operation failed");
-            let val2 = T::from_f64(0.043096288203).expect("Operation failed");
-            vec![val1, val2]
+            let (a, b) = (4436.25_f64.sqrt(), 26.25_f64.sqrt());
+            vec![(67.5 - a).sqrt() + b - 6.5, (67.5 + a).sqrt() - b - 6.5]
         }
-        _ => vec![], // Higher orders not supported
-    }
-}
-
-/// Compute initial causal coefficient for B-spline filtering
-#[allow(dead_code)]
-fn get_initial_causal_coefficient<T: Float + FromPrimitive>(
-    coeffs: &[T],
-    pole: T,
-    tolerance: T,
-) -> T {
-    let mut sum = T::zero();
-    let mut z_power = T::one();
-    let _abs_pole = pole.abs();
-
-    for &coeff in coeffs {
-        sum = sum + coeff * z_power;
-        z_power = z_power * pole;
-        if z_power.abs() < tolerance {
-            break;
+        _ => {
+            return Err(NdimageError::InvalidInput(format!(
+                "Interpolation order must be 0-5, got {degree}"
+            )))
         }
-    }
-
-    sum
+    };
+    let convert = |pole| {
+        T::from_f64(pole).ok_or_else(|| {
+            NdimageError::ComputationError("The poles of the spline are not representable".into())
+        })
+    };
+    poles.into_iter().map(convert).collect()
 }
 
-/// Compute initial anti-causal coefficient for B-spline filtering
-#[allow(dead_code)]
-fn get_initial_anti_causal_coefficient<T: Float + FromPrimitive>(coeffs: &[T], pole: T) -> T {
-    let n = coeffs.len();
-    if n < 2 {
-        return T::zero();
-    }
-
-    let last_idx = n - 1;
-    (pole / (pole * pole - T::one())) * (pole * coeffs[last_idx] + coeffs[last_idx - 1])
-}
-
-/// Apply causal filtering (forward pass)
-#[allow(dead_code)]
-fn apply_causal_filter<T: Float + FromPrimitive>(coeffs: &mut [T], pole: T, initialcoeff: T) {
-    if coeffs.is_empty() {
+/// Replaces the elements of a line by the coefficients of the spline through them.
+///
+/// `extension` says how the line, and with it the coefficients, continue on both sides. The filter
+/// runs over so many elements more that their beginning does not matter.
+pub(crate) fn filter_line<T: Float + FromPrimitive>(
+    line: &mut [T],
+    poles: &[T],
+    extension: BoundaryMode,
+) {
+    let n = line.len();
+    if n == 0 {
         return;
     }
-
-    coeffs[0] = initialcoeff;
-
-    for i in 1..coeffs.len() {
-        coeffs[i] = coeffs[i] + pole * coeffs[i - 1];
-    }
-}
-
-/// Apply anti-causal filtering (backward pass)
-#[allow(dead_code)]
-fn apply_anti_causal_filter<T: Float + FromPrimitive>(coeffs: &mut [T], pole: T, initialcoeff: T) {
-    if coeffs.is_empty() {
-        return;
-    }
-
-    let last_idx = coeffs.len() - 1;
-    coeffs[last_idx] = initialcoeff;
-
-    for i in (0..last_idx).rev() {
-        coeffs[i] = pole * (coeffs[i + 1] - coeffs[i]);
+    for &pole in poles {
+        let reach = (T::epsilon().ln() / pole.abs().ln()).ceil();
+        let reach = reach.to_usize().unwrap_or(64) + 1;
+        let mut wide: Vec<T> = (0..n + 2 * reach)
+            .map(|i| {
+                let place = i as isize - reach as isize;
+                line[apply_boundary_condition(place, n as isize, &extension)]
+            })
+            .collect();
+        let mut previous = wide[0] / (T::one() - pole);
+        for value in wide.iter_mut() {
+            previous = *value + pole * previous;
+            *value = previous;
+        }
+        let mut next = -pole * previous / (T::one() - pole);
+        for value in wide.iter_mut().rev() {
+            next = pole * (next - *value);
+            *value = next;
+        }
+        let gain = (T::one() - pole) * (T::one() - T::one() / pole);
+        for (element, &value) in line.iter_mut().zip(&wide[reach..]) {
+            *element = value * gain;
+        }
     }
 }
 
 /// Spline filter for use in interpolation
+///
+/// Gives the coefficients of the B-spline through the elements of the array, which is taken as
+/// mirrored at its first and last elements.
 ///
 /// # Arguments
 ///
@@ -117,8 +92,7 @@ fn apply_anti_causal_filter<T: Float + FromPrimitive>(coeffs: &mut [T], pole: T,
 pub fn spline_filter<T, D>(input: &Array<T, D>, order: Option<usize>) -> NdimageResult<Array<T, D>>
 where
     T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + 'static,
-    D: Dimension + scirs2_core::ndarray::RemoveAxis + 'static,
-    usize: scirs2_core::ndarray::NdIndex<<D as scirs2_core::ndarray::Dimension>::Smaller>,
+    D: Dimension + 'static,
 {
     // Validate inputs
     if input.ndim() == 0 {
@@ -154,6 +128,8 @@ where
 
 /// Spline filter 1D for use in separable interpolation
 ///
+/// Gives the coefficients of the B-splines through the elements along one axis, see [`spline_filter`].
+///
 /// # Arguments
 ///
 /// * `input` - Input 1D array
@@ -171,8 +147,7 @@ pub fn spline_filter1d<T, D>(
 ) -> NdimageResult<Array<T, D>>
 where
     T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + 'static,
-    D: Dimension + scirs2_core::ndarray::RemoveAxis + 'static,
-    usize: scirs2_core::ndarray::NdIndex<<D as scirs2_core::ndarray::Dimension>::Smaller>,
+    D: Dimension + 'static,
 {
     // Validate inputs
     if input.ndim() == 0 {
@@ -266,35 +241,17 @@ where
 fn spline_filter_axis<T, D>(data: &mut Array<T, D>, order: usize, axis: usize) -> NdimageResult<()>
 where
     T: Float + FromPrimitive + Clone,
-    D: Dimension + scirs2_core::ndarray::RemoveAxis,
-    usize: scirs2_core::ndarray::NdIndex<<D as scirs2_core::ndarray::Dimension>::Smaller>,
+    D: Dimension,
 {
-    let poles = get_spline_poles::<T>(order);
+    let poles = spline_poles::<T>(order)?;
     if poles.is_empty() {
         return Ok(());
     }
-
-    let tolerance = T::from_f64(1e-10).expect("Operation failed");
-    let axis_len = data.shape()[axis];
-
-    // Process each 1D line along the specified axis
-    for mut lane in data.axis_iter_mut(Axis(axis)) {
-        let mut coeffs: Vec<T> = lane.iter().cloned().collect();
-
-        // Apply filtering for each pole
-        for &pole in &poles {
-            // Forward pass (causal)
-            let initial_causal = get_initial_causal_coefficient(&coeffs, pole, tolerance);
-            apply_causal_filter(&mut coeffs, pole, initial_causal);
-
-            // Backward pass (anti-causal)
-            let initial_anti_causal = get_initial_anti_causal_coefficient(&coeffs, pole);
-            apply_anti_causal_filter(&mut coeffs, pole, initial_anti_causal);
-        }
-
-        // Copy filtered coefficients back
-        for (i, &coeff) in coeffs.iter().enumerate() {
-            lane[i] = coeff;
+    for mut lane in data.lanes_mut(Axis(axis)) {
+        let mut line = lane.to_vec();
+        filter_line(&mut line, &poles, BoundaryMode::Mirror);
+        for (element, value) in lane.iter_mut().zip(line) {
+            *element = value;
         }
     }
 

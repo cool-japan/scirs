@@ -13,7 +13,7 @@ use scirs2_core::ndarray::s;
 // - Minimal artifacts at image borders
 // - Support for non-separable 2D wavelets (future extension)
 
-use crate::dwt::Wavelet;
+use crate::dwt::{sample_count, Wavelet};
 use crate::dwt2d_advanced::{dwt2d_decompose, dwt2d_reconstruct, Dwt2DCoeffs, EdgeMode2D};
 use crate::error::{SignalError, SignalResult};
 use scirs2_core::ndarray::Array2;
@@ -37,9 +37,9 @@ pub enum BoundaryMode2D {
     Zero,
     /// Constant extension (replicate edge values)
     Constant,
-    /// Symmetric extension without repeating edge
+    /// Symmetric extension with repeating edge, as "symmetric" of [`crate::dwt`]
     Symmetric,
-    /// Symmetric extension with repeating edge
+    /// The same as `Symmetric`
     SymmetricReflect,
     /// Periodic extension (wrap around)
     Periodic,
@@ -221,7 +221,7 @@ pub struct BoundaryQualityMetrics {
 /// the sophisticated, mode-specific 2D boundary extension *before* the
 /// underlying transform runs, so this mapping only needs to pick a reasonable
 /// secondary edge-handling mode for the (already safely-extended) array.
-fn to_edge_mode(mode: BoundaryMode2D) -> EdgeMode2D {
+pub(crate) fn to_edge_mode(mode: BoundaryMode2D) -> EdgeMode2D {
     match mode {
         BoundaryMode2D::Zero => EdgeMode2D::Zero,
         BoundaryMode2D::Constant => EdgeMode2D::Replicate,
@@ -314,6 +314,7 @@ pub fn dwt2d_reconstruct_enhanced(
     let edge_mode = to_edge_mode(enhanced_decomp.config.mode);
 
     let (ll_rows, ll_cols) = enhanced_decomp.decomposition.ll.dim();
+    let filter_len = wavelet.get_filter_length()?;
     let dwt_result = Dwt2DCoeffs {
         ll: enhanced_decomp.decomposition.ll.clone(),
         lh: enhanced_decomp.decomposition.lh.clone(),
@@ -321,7 +322,10 @@ pub fn dwt2d_reconstruct_enhanced(
         hh: enhanced_decomp.decomposition.hh.clone(),
         wavelet,
         edge_mode,
-        original_shape: (ll_rows * 2, ll_cols * 2),
+        original_shape: (
+            sample_count(ll_rows, filter_len),
+            sample_count(ll_cols, filter_len),
+        ),
     };
     let extended_reconstruction = dwt2d_reconstruct(&dwt_result)?;
 
@@ -435,7 +439,7 @@ where
 
     match config.mode {
         BoundaryMode2D::Symmetric => extend_symmetric_2d(data, ext_rows, ext_cols),
-        BoundaryMode2D::SymmetricReflect => extend_symmetric_reflect_2d(data, ext_rows, ext_cols),
+        BoundaryMode2D::SymmetricReflect => extend_symmetric_2d(data, ext_rows, ext_cols),
         BoundaryMode2D::Periodic => extend_periodic_2d(data, ext_rows, ext_cols),
         BoundaryMode2D::Zero => extend_zero_2d(data, ext_rows, ext_cols),
         BoundaryMode2D::Constant => extend_constant_2d(data, ext_rows, ext_cols),
@@ -449,8 +453,39 @@ where
     }
 }
 
-/// Symmetric extension without edge repetition
-#[allow(dead_code)]
+/// Position of an index before or behind an axis of `n` values, mirrored at the ends of the axis, and
+/// whether it was mirrored an odd number of times. The values at the ends are repeated.
+fn mirrored(index: isize, n: usize) -> (usize, bool) {
+    let n = n as isize;
+    let place = index.rem_euclid(2 * n);
+    if place < n {
+        (place as usize, false)
+    } else {
+        ((2 * n - 1 - place) as usize, true)
+    }
+}
+
+/// Extended image from the value for each row and column relative to the image, of any distance
+fn extend_with<T>(
+    data: &Array2<T>,
+    ext_rows: usize,
+    ext_cols: usize,
+    value: impl Fn(isize, isize) -> T,
+) -> SignalResult<Array2<T>> {
+    let (rows, cols) = data.dim();
+    if rows == 0 || cols == 0 {
+        return Err(SignalError::ValueError("Input image is empty".to_string()));
+    }
+    let shape = (rows + 2 * ext_rows, cols + 2 * ext_cols);
+    Ok(Array2::from_shape_fn(shape, |(i, j)| {
+        value(
+            i as isize - ext_rows as isize,
+            j as isize - ext_cols as isize,
+        )
+    }))
+}
+
+/// Symmetric extension (with edge repetition)
 fn extend_symmetric_2d<T>(
     data: &Array2<T>,
     ext_rows: usize,
@@ -460,113 +495,12 @@ where
     T: Float + NumCast + Debug + Zero + Copy,
 {
     let (rows, cols) = data.dim();
-    let new_rows = rows + 2 * ext_rows;
-    let new_cols = cols + 2 * ext_cols;
-
-    let mut extended = Array2::zeros((new_rows, new_cols));
-
-    // Copy original data to center
-    extended
-        .slice_mut(s![ext_rows..ext_rows + rows, ext_cols..ext_cols + cols])
-        .assign(data);
-
-    // Extend rows symmetrically
-    for i in 0..ext_rows {
-        // Top extension
-        let src_row = ext_rows - 1 - i;
-        if src_row < rows {
-            for j in ext_cols..ext_cols + cols {
-                extended[[i, j]] = extended[[ext_rows + src_row, j]];
-            }
-        }
-
-        // Bottom extension
-        let src_row = rows - 1 - i;
-        if src_row < rows {
-            for j in ext_cols..ext_cols + cols {
-                extended[[ext_rows + rows + i, j]] = extended[[ext_rows + src_row, j]];
-            }
-        }
-    }
-
-    // Extend columns symmetrically
-    for j in 0..ext_cols {
-        // Left extension
-        let src_col = ext_cols - 1 - j;
-        if src_col < cols {
-            for i in 0..new_rows {
-                extended[[i, j]] = extended[[i, ext_cols + src_col]];
-            }
-        }
-
-        // Right extension
-        let src_col = cols - 1 - j;
-        if src_col < cols {
-            for i in 0..new_rows {
-                extended[[i, ext_cols + cols + j]] = extended[[i, ext_cols + src_col]];
-            }
-        }
-    }
-
-    Ok(extended)
-}
-
-/// Symmetric reflection extension (with edge repetition)
-#[allow(dead_code)]
-fn extend_symmetric_reflect_2d<T>(
-    data: &Array2<T>,
-    ext_rows: usize,
-    ext_cols: usize,
-) -> SignalResult<Array2<T>>
-where
-    T: Float + NumCast + Debug + Zero + Copy,
-{
-    let (rows, cols) = data.dim();
-    let new_rows = rows + 2 * ext_rows;
-    let new_cols = cols + 2 * ext_cols;
-
-    let mut extended = Array2::zeros((new_rows, new_cols));
-
-    // Copy original data to center
-    extended
-        .slice_mut(s![ext_rows..ext_rows + rows, ext_cols..ext_cols + cols])
-        .assign(data);
-
-    // Extend rows with reflection
-    for i in 0..ext_rows {
-        // Top extension (reflect around first row)
-        let src_row = i % rows;
-        for j in ext_cols..ext_cols + cols {
-            extended[[ext_rows - 1 - i, j]] = extended[[ext_rows + src_row, j]];
-        }
-
-        // Bottom extension (reflect around last row)
-        let src_row = (rows - 1) - (i % rows);
-        for j in ext_cols..ext_cols + cols {
-            extended[[ext_rows + rows + i, j]] = extended[[ext_rows + src_row, j]];
-        }
-    }
-
-    // Extend columns with reflection
-    for j in 0..ext_cols {
-        // Left extension
-        let src_col = j % cols;
-        for i in 0..new_rows {
-            extended[[i, ext_cols - 1 - j]] = extended[[i, ext_cols + src_col]];
-        }
-
-        // Right extension
-        let src_col = (cols - 1) - (j % cols);
-        for i in 0..new_rows {
-            extended[[i, ext_cols + cols + j]] = extended[[i, ext_cols + src_col]];
-        }
-    }
-
-    Ok(extended)
+    extend_with(data, ext_rows, ext_cols, |i, j| {
+        data[[mirrored(i, rows).0, mirrored(j, cols).0]]
+    })
 }
 
 /// Periodic extension (wrap around)
-#[allow(dead_code)]
 fn extend_periodic_2d<T>(
     data: &Array2<T>,
     ext_rows: usize,
@@ -576,47 +510,10 @@ where
     T: Float + NumCast + Debug + Zero + Copy,
 {
     let (rows, cols) = data.dim();
-    let new_rows = rows + 2 * ext_rows;
-    let new_cols = cols + 2 * ext_cols;
-
-    let mut extended = Array2::zeros((new_rows, new_cols));
-
-    // Copy original data to center
-    extended
-        .slice_mut(s![ext_rows..ext_rows + rows, ext_cols..ext_cols + cols])
-        .assign(data);
-
-    // Extend rows periodically
-    for i in 0..ext_rows {
-        // Top extension
-        let src_row = (rows - ext_rows + i) % rows;
-        for j in ext_cols..ext_cols + cols {
-            extended[[i, j]] = data[[src_row, j - ext_cols]];
-        }
-
-        // Bottom extension
-        let src_row = i % rows;
-        for j in ext_cols..ext_cols + cols {
-            extended[[ext_rows + rows + i, j]] = data[[src_row, j - ext_cols]];
-        }
-    }
-
-    // Extend columns periodically
-    for j in 0..ext_cols {
-        // Left extension
-        let src_col = (cols - ext_cols + j) % cols;
-        for i in 0..new_rows {
-            extended[[i, j]] = extended[[i, ext_cols + src_col]];
-        }
-
-        // Right extension
-        let src_col = j % cols;
-        for i in 0..new_rows {
-            extended[[i, ext_cols + cols + j]] = extended[[i, ext_cols + src_col]];
-        }
-    }
-
-    Ok(extended)
+    extend_with(data, ext_rows, ext_cols, |i, j| {
+        let (i, j) = (i.rem_euclid(rows as isize), j.rem_euclid(cols as isize));
+        data[[i as usize, j as usize]]
+    })
 }
 
 /// Zero padding extension
@@ -702,7 +599,6 @@ where
 }
 
 /// Antisymmetric extension
-#[allow(dead_code)]
 fn extend_antisymmetric_2d<T>(
     data: &Array2<T>,
     ext_rows: usize,
@@ -712,55 +608,14 @@ where
     T: Float + NumCast + Debug + Zero + Copy,
 {
     let (rows, cols) = data.dim();
-    let new_rows = rows + 2 * ext_rows;
-    let new_cols = cols + 2 * ext_cols;
-
-    let mut extended = Array2::zeros((new_rows, new_cols));
-
-    // Copy original data to center
-    extended
-        .slice_mut(s![ext_rows..ext_rows + rows, ext_cols..ext_cols + cols])
-        .assign(data);
-
-    // Antisymmetric extension for rows
-    for i in 0..ext_rows {
-        // Top extension
-        let src_row = ext_rows - 1 - i;
-        if src_row < rows {
-            for j in ext_cols..ext_cols + cols {
-                extended[[i, j]] = -extended[[ext_rows + src_row, j]];
-            }
+    extend_with(data, ext_rows, ext_cols, |i, j| {
+        let ((i, row_mirrored), (j, col_mirrored)) = (mirrored(i, rows), mirrored(j, cols));
+        if row_mirrored == col_mirrored {
+            data[[i, j]]
+        } else {
+            -data[[i, j]]
         }
-
-        // Bottom extension
-        let src_row = rows - 1 - i;
-        if src_row < rows {
-            for j in ext_cols..ext_cols + cols {
-                extended[[ext_rows + rows + i, j]] = -extended[[ext_rows + src_row, j]];
-            }
-        }
-    }
-
-    // Antisymmetric extension for columns
-    for j in 0..ext_cols {
-        // Left extension
-        let src_col = ext_cols - 1 - j;
-        if src_col < cols {
-            for i in 0..new_rows {
-                extended[[i, j]] = -extended[[i, ext_cols + src_col]];
-            }
-        }
-
-        // Right extension
-        let src_col = cols - 1 - j;
-        if src_col < cols {
-            for i in 0..new_rows {
-                extended[[i, ext_cols + cols + j]] = -extended[[i, ext_cols + src_col]];
-            }
-        }
-    }
-
-    Ok(extended)
+    })
 }
 
 /// Smooth extension using polynomial extrapolation

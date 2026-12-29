@@ -1,10 +1,12 @@
 # scirs2-stats TODO
 
-## Status: v0.6.7 (released 2026-12-26)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** `FactorAnalysis::fit` works; permutations, `chi2`, `t(ν).ppf` far in the tails, `kurtosis` of five numbers, the samples of `BayesianAnalysisWorkflow`, DIC, WAIC, LOO, the Johansen test, VECM, LIML and the Sargan test are repaired; `qmc::sobol` uses the generator of `scirs2-core`. Known issues: `vonmises.cdf`, the p-values of `ks_2samp`, `dagostino_k2`, `anderson_darling` and `tukey_hsd`, `chi2_gof`, `chi2_contingency`, some methods of `quantile`. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-stats`, 2026-12-28, 0 failed): 2800 passed / 2 ignored with default features; 2832 passed / 2 ignored with `--all-features`; 557 documentation examples pass.
 
 **0.6.7:** `AdvancedMultivariateAnalysis::fit`, which returned fixed numbers, is an error that names the implementations that exist. `multivariate::PCA`: explained variance ratio relative to the whole data, randomized solver with more samples than features; `IncrementalPCA` rewritten. See CHANGELOG.md `[0.6.7]`.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 2763 passed / 2 skipped with default features; 2795 passed / 2 skipped with `--all-features`.
 
 **0.6.6:** Gamma `ppf`/`cdf`/`sf`/`pdf` rewritten on the shared regularized-incomplete-gamma kernel; `TruncatedNormal` `pdf`/`cdf`/`ppf` hold tail masses relative to a reference density (no `Phi(b) - Phi(a)` cancellation); about 46 private Abramowitz-Stegun / Zelen-Severo erf/Phi approximations and about 30 private inverse-normal approximations replaced by the exact `scirs2_core::numeric::erf` kernels; `linear_regression` takes coefficients, rank and standard errors from one SVD of the column-equilibrated design; `shapiro` / `shapiro_wilk` are Royston's AS R94 (3 <= n <= 5000); a confidence level or alpha outside (0, 1) is rejected instead of clamped. See CHANGELOG.md `[0.6.6]`.
 

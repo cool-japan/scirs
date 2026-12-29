@@ -984,11 +984,6 @@ where
             .zip(result_2d.iter_mut())
         {
             *r = *c - *i;
-
-            // Ensure values at the border are zero to match test expectations
-            if *r < safe_f64_to_float::<T>(0.1)? {
-                *r = safe_f64_to_float::<T>(0.0)?;
-            }
         }
 
         // Convert back to original dimensionality
@@ -1005,11 +1000,6 @@ where
     // Calculate black tophat as closed - input
     for ((cl, inp), r) in closed.iter().zip(input.iter()).zip(result.iter_mut()) {
         *r = *cl - *inp;
-
-        // Ensure values at the border are zero to match test expectations
-        if *r < safe_f64_to_float::<T>(0.1)? {
-            *r = safe_f64_to_float::<T>(0.0)?;
-        }
     }
 
     Ok(result)

@@ -1720,3 +1720,20 @@ pub mod advanced {
         }
     }
 }
+
+/// Determinant of the first three rows and columns, divided by the cube of the size
+fn volume(w: impl Fn(usize, usize) -> f64) -> f64 {
+    let minor = |a: usize, b: usize| w(1, a) * w(2, b) - w(1, b) * w(2, a);
+    let det = w(0, 0) * minor(1, 2) - w(0, 1) * minor(0, 2) + w(0, 2) * minor(0, 1);
+    let squares: f64 = (0..9).map(|k| w(k / 3, k % 3).powi(2)).sum();
+    det.abs() / squares.sqrt().powi(3)
+}
+
+/// The weights once were a matrix of the rank two, and tanh gave NaN for large arguments.
+#[test]
+fn weights_and_activation_of_the_dense_layer() {
+    let layer = simple_nn::DenseLayer::<f64>::new(5, 4);
+    let found = volume(|i, j| layer.weights[[i, j]]);
+    assert!(found > 1e-4, "{found}");
+    assert_eq!(simple_nn::tanh(-800.0_f64), -1.0);
+}

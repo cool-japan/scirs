@@ -77,7 +77,8 @@ fn compute_coefficient_entropy(
     detail_d: &Array2<f64>,
 ) -> SignalResult<f64> {
     // Combine all detail coefficients
-    let coeffs: Vec<f64> = detail_h.iter()
+    let coeffs: Vec<f64> = detail_h
+        .iter()
         .chain(detail_v.iter())
         .chain(detail_d.iter())
         .map(|&x: &f64| x.abs())

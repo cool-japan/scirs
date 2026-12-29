@@ -572,7 +572,7 @@ impl GPUAccelerationContext {
     /// Genuinely probes for GPU acceleration availability.
     ///
     /// This currently only probes the crate's optional, off-by-default CUDA
-    /// backend ([`crate::gpu_cuda::cuda_is_available`], gated behind the
+    /// backend (`crate::gpu_cuda::cuda_is_available`, gated behind the
     /// `cuda` feature); without that feature enabled -- the default -- this
     /// honestly reports `false` rather than fabricating availability. There
     /// is no "assume a GPU is present" fallback anywhere in this method.

@@ -54,7 +54,8 @@ use scirs2_core::numeric::{Float, NumAssign};
 use std::iter::Sum;
 
 use crate::decomposition::svd;
-use crate::eigen::{eigh, eigvals};
+use crate::eigen::eigvals;
+use crate::equation_kernels::{linear_equation, narrow, widen, Equation, Riccati};
 use crate::error::{LinalgError, LinalgResult};
 use crate::matrix_functions::expm;
 use crate::norm::{matrix_norm, vector_norm};
@@ -223,93 +224,15 @@ fn high_precision_exp_action<F>(
 where
     F: Float + NumAssign + Sum + Send + Sync + 'static + scirs2_core::ndarray::ScalarOperand,
 {
-    let n = a.nrows();
-
-    // For 2x2 matrices, check if it's a skew-symmetric rotation matrix
-    if n == 2 {
-        let a00 = a[[0, 0]];
-        let a01 = a[[0, 1]];
-        let a10 = a[[1, 0]];
-        let a11 = a[[1, 1]];
-
-        // Check if it's a rotation matrix generator [0, -w; w, 0]
-        if a00.abs() < F::from(1e-14).expect("Failed to convert constant to float")
-            && a11.abs() < F::from(1e-14).expect("Failed to convert constant to float")
-            && (a01 + a10).abs() < F::from(1e-14).expect("Failed to convert constant to float")
-        {
-            let omega = a10; // rotation frequency
-            let theta = omega * t; // rotation angle
-
-            let cos_theta = theta.cos();
-            let sin_theta = theta.sin();
-
-            // Rotation matrix: exp(At) = [cos(θ), -sin(θ); sin(θ), cos(θ)]
-            let mut exp_at = Array2::zeros((2, 2));
-            exp_at[[0, 0]] = cos_theta;
-            exp_at[[0, 1]] = -sin_theta;
-            exp_at[[1, 0]] = sin_theta;
-            exp_at[[1, 1]] = cos_theta;
-
-            return Ok(exp_at.dot(b));
-        }
-    }
-
-    // For general small matrices, use matrix exponential with higher precision
-    let scaled_a = a * t;
-
-    // Use multiple precision matrix exponential algorithm
-    let exp_at = if n <= 4 {
-        // Use Padé approximation with scaling and squaring for better precision
-        padematrix_exp(&scaled_a.view())?
-    } else {
-        expm(&scaled_a.view(), None)?
-    };
-
+    let exp_at = expm(&(a * t).view(), None)?;
     Ok(exp_at.dot(b))
 }
 
-/// High-precision Padé approximation for matrix exponential
-#[allow(dead_code)]
-fn padematrix_exp<F>(a: &ArrayView2<F>) -> LinalgResult<Array2<F>>
-where
-    F: Float + NumAssign + Sum + Send + Sync + 'static + scirs2_core::ndarray::ScalarOperand,
-{
-    let n = a.nrows();
-    let mut result = Array2::eye(n);
-    let mut term = Array2::eye(n);
-    let tolerance = F::from(1e-15).expect("Failed to convert constant to float");
-
-    // Scaling: find appropriate scaling factor
-    let norm = matrix_norm(a, "1", None)?;
-    let mut scaling_exp = 0;
-    let mut scaled_a = a.to_owned();
-
-    // Scale matrix to ensure convergence
-    while norm > F::one() {
-        scaled_a = &scaled_a / F::from(2.0).expect("Failed to convert constant to float");
-        scaling_exp += 1;
-    }
-
-    // Taylor series with high precision
-    for k in 1..50 {
-        term = term.dot(&scaled_a) / F::from(k).expect("Failed to convert to float");
-        result += &term;
-
-        let term_norm = matrix_norm(&term.view(), "fro", None)?;
-        if term_norm < tolerance {
-            break;
-        }
-    }
-
-    // Repeated squaring to undo scaling
-    for _ in 0..scaling_exp {
-        result = result.dot(&result);
-    }
-
-    Ok(result)
-}
-
 /// Krylov subspace approximation for matrix exponential action
+///
+/// Every column goes from 0 to `t` in steps for which the subspace is large enough: the error of a
+/// step is estimated by the part of the solution that leaves the subspace, and a step whose
+/// estimate exceeds its share of `rtol` is made again with half the length.
 #[allow(dead_code)]
 fn krylov_exp_action<F>(
     a: &ArrayView2<F>,
@@ -321,75 +244,85 @@ where
     F: Float + NumAssign + Sum + Send + Sync + 'static + scirs2_core::ndarray::ScalarOperand,
 {
     let (n, k) = b.dim();
-    let m = config.krylov_dim.min(n);
-
+    let dimension = config.krylov_dim.clamp(1, n);
+    let number = |x: f64| F::from(x).unwrap_or_else(F::epsilon);
+    let tolerance = number(config.rtol).max(F::epsilon() * number(10.0));
     let mut result = Array2::zeros((n, k));
 
-    // Process each column of B separately
     for j in 0..k {
-        let b_col = b.column(j);
-        let beta = vector_norm(&b_col, 2)?;
-
-        if beta < F::from(config.atol).expect("Failed to convert to float") {
-            continue; // Skip zero columns
-        }
-
-        // Normalize initial vector
-        let mut v = b_col.to_owned() / beta;
-
-        // Build Krylov subspace using Arnoldi iteration
-        let mut h = Array2::<F>::zeros((m + 1, m));
-        let mut vmatrix = Array2::<F>::zeros((n, m + 1));
-        vmatrix.column_mut(0).assign(&v);
-
-        for j_krylov in 0..m {
-            // Compute A*v_j
-            let av = a.dot(&v);
-
-            // Orthogonalize against previous vectors (modified Gram-Schmidt)
-            let mut w = av;
-            for i in 0..=j_krylov {
-                let v_i = vmatrix.column(i);
-                let hij = w.dot(&v_i);
-                h[[i, j_krylov]] = hij;
-                let scaled_vi = v_i.mapv(|x| x * hij);
-                w = &w - &scaled_vi;
-            }
-
-            let norm_w = vector_norm(&w.view(), 2)?;
-            if j_krylov < m - 1
-                && norm_w > F::from(config.atol).expect("Failed to convert to float")
-            {
-                h[[j_krylov + 1, j_krylov]] = norm_w;
-                v = w / norm_w;
-                vmatrix.column_mut(j_krylov + 1).assign(&v);
-            } else {
+        let mut x = b.column(j).to_owned();
+        let mut done = F::zero(); // share of `t` that lies behind
+        let mut step = F::one();
+        let mut steps = 0;
+        while done < F::one() {
+            let beta = vector_norm(&x.view(), 2)?;
+            if beta == F::zero() {
                 break;
             }
+            steps += 1;
+            if steps > config.max_steps {
+                return Err(LinalgError::ConvergenceError(format!(
+                    "matrix_exp_action: more than {} steps",
+                    config.max_steps
+                )));
+            }
+
+            // Arnoldi iteration, with the orthogonalization made twice
+            let mut basis = vec![&x / beta];
+            let mut h = Array2::<F>::zeros((dimension + 1, dimension));
+            let mut size = dimension;
+            let mut leaving = F::zero(); // norm of the part that leaves the subspace
+            for col in 0..dimension {
+                let mut w = a.dot(&basis[col]);
+                let before = vector_norm(&w.view(), 2)?;
+                for _ in 0..2 {
+                    for (row, v) in basis.iter().enumerate() {
+                        let c = w.dot(v);
+                        h[[row, col]] += c;
+                        w.scaled_add(-c, v);
+                    }
+                }
+                let norm = vector_norm(&w.view(), 2)?;
+                if norm <= F::epsilon() * number(10.0) * before {
+                    // an invariant subspace: the result is exact
+                    size = col + 1;
+                    leaving = F::zero();
+                    break;
+                }
+                h[[col + 1, col]] = norm;
+                leaving = norm;
+                basis.push(w / norm);
+            }
+            let small = h.slice(s![..size, ..size]).to_owned();
+            step = step.min(F::one() - done);
+            loop {
+                let e = expm(&(&small * (t * step)).view(), None)?;
+                let estimate = (t * step).abs() * leaving * e[[size - 1, 0]].abs();
+                let growth = e.column(0).iter().fold(F::one(), |m, v| m.max(v.abs()));
+                if estimate <= tolerance * step * growth {
+                    x = Array1::zeros(n);
+                    for (v, c) in basis.iter().zip(e.column(0)) {
+                        x.scaled_add(*c * beta, v);
+                    }
+                    break;
+                }
+                step /= number(2.0);
+                if step < F::epsilon() {
+                    return Err(LinalgError::ConvergenceError(
+                        "matrix_exp_action: the steps became too small".to_string(),
+                    ));
+                }
+            }
+            done += step;
+            step *= number(2.0);
         }
-
-        // Compute exponential of Hessenberg matrix
-        let h_reduced = h.slice(s![0..m, 0..m]).to_owned();
-        let scaled_h = h_reduced * t;
-        let exp_h = expm(&scaled_h.view(), None)?;
-
-        // First column of exp(H) gives the approximation coefficients
-        let coeffs = exp_h.column(0);
-
-        // Compute approximation: V_m * (beta * e_1^T * exp(H))
-        let mut result_col = Array1::zeros(n);
-        for i in 0..m {
-            let scaled_column = vmatrix.column(i).mapv(|x| x * coeffs[i] * beta);
-            result_col = result_col + scaled_column;
-        }
-
-        result.column_mut(j).assign(&result_col);
+        result.column_mut(j).assign(&x);
     }
 
     Ok(result)
 }
 
-/// Solve the Lyapunov equation AX + XA^T = C
+/// Solve the Lyapunov equation AX + XA^T + C = 0
 ///
 /// The Lyapunov equation is fundamental in control theory and stability analysis.
 /// It arises in many applications including:
@@ -401,12 +334,16 @@ where
 /// # Arguments
 ///
 /// * `a` - The coefficient matrix A
-/// * `c` - The right-hand side matrix C
-/// * `config` - Configuration parameters
+/// * `c` - The matrix C
+/// * `config` - Without effect: the equation is solved directly, on the Schur form of A
 ///
 /// # Returns
 ///
-/// The solution matrix X such that AX + XA^T = C
+/// The solution matrix X such that AX + XA^T + C = 0. It is positive semidefinite if C is.
+///
+/// # Errors
+///
+/// If A is not stable (an eigenvalue has a real part that is not negative).
 ///
 /// # Examples
 ///
@@ -445,99 +382,10 @@ where
         }
     }
 
-    // For small matrices, use direct Kronecker product method
-    if n <= 64 {
-        lyapunov_direct(a, c, config)
-    } else {
-        // Use iterative method for large matrices
-        lyapunov_iterative(a, c, config)
-    }
-}
-
-/// Direct solution of Lyapunov equation using Kronecker products
-#[allow(dead_code)]
-fn lyapunov_direct<F>(
-    a: &ArrayView2<F>,
-    c: &ArrayView2<F>,
-    _config: &DynamicsConfig,
-) -> LinalgResult<Array2<F>>
-where
-    F: Float + NumAssign + Sum + Send + Sync + 'static + scirs2_core::ndarray::ScalarOperand,
-{
-    let n = a.nrows();
-
-    // Construct the Kronecker sum: A ⊗ I + I ⊗ A^T
-    let mut kronecker_sum = Array2::<F>::zeros((n * n, n * n));
-
-    for i in 0..n {
-        for j in 0..n {
-            for k in 0..n {
-                for l in 0..n {
-                    let row = i * n + j;
-                    let col = k * n + l;
-
-                    // A ⊗ I contribution
-                    if j == l {
-                        kronecker_sum[[row, col]] += a[[i, k]];
-                    }
-
-                    // I ⊗ A^T contribution
-                    if i == k {
-                        kronecker_sum[[row, col]] += a[[l, j]];
-                    }
-                }
-            }
-        }
-    }
-
-    // Vectorize C
-    let c_vec = c.iter().cloned().collect::<Array1<F>>();
-
-    // Solve linear system (note: we solve AX + XA^T = -C)
-    let neg_c_vec = c_vec.mapv(|x| -x);
-    let x_vec = solve(&kronecker_sum.view(), &neg_c_vec.view(), None)?;
-
-    // Reshape back to matrix form
-    let mut x = Array2::<F>::zeros((n, n));
-    for i in 0..n {
-        for j in 0..n {
-            x[[i, j]] = x_vec[i * n + j];
-        }
-    }
-
-    Ok(x)
-}
-
-/// Iterative solution of Lyapunov equation using conjugate gradient
-#[allow(dead_code)]
-fn lyapunov_iterative<F>(
-    a: &ArrayView2<F>,
-    c: &ArrayView2<F>,
-    config: &DynamicsConfig,
-) -> LinalgResult<Array2<F>>
-where
-    F: Float + NumAssign + Sum + Send + Sync + 'static + scirs2_core::ndarray::ScalarOperand,
-{
-    let n = a.nrows();
-    let mut x = Array2::<F>::zeros((n, n));
-
-    // Use fixed-point iteration: X_{k+1} = -A^{-1}(X_k A^T + C)
-    for _iter in 0..config.max_steps {
-        let ax_plus_xa = a.dot(&x) + x.dot(&a.t());
-        let residual_sum = &ax_plus_xa + c;
-        let residual_norm = matrix_norm(&residual_sum.view(), "fro", None)?;
-
-        if residual_norm < F::from(config.rtol).expect("Failed to convert to float") {
-            break;
-        }
-
-        // Update step (simplified - could use more sophisticated methods)
-        let step =
-            (&ax_plus_xa + c) * F::from(-config.dt_initial).expect("Failed to convert to float");
-        x = x + step;
-    }
-
-    Ok(x)
+    let _ = config;
+    let (a, c) = (widen(a), widen(c));
+    let x = linear_equation(Equation::Sylvester, &a, &a.t().to_owned(), &-c)?;
+    Ok(narrow(&x))
 }
 
 /// Solve the continuous-time algebraic Riccati equation
@@ -553,24 +401,30 @@ where
 /// * `b` - The input matrix B  
 /// * `q` - The state cost matrix Q (must be positive semidefinite)
 /// * `r` - The input cost matrix R (must be positive definite)
-/// * `config` - Configuration parameters
+/// * `config` - Without effect: the solution comes from the matrix sign function
 ///
 /// # Returns
 ///
-/// The solution matrix X of the algebraic Riccati equation
+/// The symmetric positive semidefinite solution matrix X for which A - B R^{-1} B^T X is stable
+///
+/// # Errors
+///
+/// If there is no such solution, for example if (A, B) cannot be stabilized.
 ///
 /// # Examples
 ///
-/// ```ignore
+/// ```
 /// use scirs2_core::ndarray::array;
 /// use scirs2_linalg::matrix_dynamics::{riccati_solve, DynamicsConfig};
 ///
-/// let a = array![[0.0, 1.0], [0.0, 0.0]]; // Simple integrator
+/// let a = array![[0.0, 1.0], [0.0, 0.0]]; // Double integrator
 /// let b = array![[0.0], [1.0]]; // Input matrix  
 /// let q = array![[1.0, 0.0], [0.0, 1.0]]; // Identity cost matrix (symmetric positive definite)
 /// let r = array![[1.0]]; // Input cost (positive definite)
 ///
 /// let x = riccati_solve(&a.view(), &b.view(), &q.view(), &r.view(), &DynamicsConfig::default()).expect("Operation failed");
+/// assert!((x[[0, 0]] - 3.0_f64.sqrt()).abs() < 1e-12);
+/// assert!((x[[0, 1]] - 1.0).abs() < 1e-12);
 /// ```
 #[allow(dead_code)]
 pub fn riccati_solve<F>(
@@ -598,90 +452,8 @@ where
         ));
     }
 
-    // Solve using Hamiltonian eigenvalue approach
-    riccati_hamiltonian(a, b, q, r, config)
-}
-
-/// Solve Riccati equation using Hamiltonian matrix approach
-#[allow(dead_code)]
-fn riccati_hamiltonian<F>(
-    a: &ArrayView2<F>,
-    b: &ArrayView2<F>,
-    q: &ArrayView2<F>,
-    r: &ArrayView2<F>,
-    _config: &DynamicsConfig,
-) -> LinalgResult<Array2<F>>
-where
-    F: Float + NumAssign + Sum + Send + Sync + 'static + scirs2_core::ndarray::ScalarOperand,
-{
-    let n = a.nrows();
-
-    // Compute R^{-1}
-    let r_inv = crate::basic::inv(r, None)?;
-
-    // Construct Hamiltonian matrix: H = [A, -B*R^{-1}*B^T; -Q, -A^T]
-    let mut hamiltonian = Array2::<F>::zeros((2 * n, 2 * n));
-
-    // Upper left: A
-    for i in 0..n {
-        for j in 0..n {
-            hamiltonian[[i, j]] = a[[i, j]];
-        }
-    }
-
-    // Upper right: -B*R^{-1}*B^T
-    let br_inv_bt = -b.dot(&r_inv).dot(&b.t());
-    for i in 0..n {
-        for j in 0..n {
-            hamiltonian[[i, j + n]] = br_inv_bt[[i, j]];
-        }
-    }
-
-    // Lower left: -Q
-    for i in 0..n {
-        for j in 0..n {
-            hamiltonian[[i + n, j]] = -q[[i, j]];
-        }
-    }
-
-    // Lower right: -A^T
-    for i in 0..n {
-        for j in 0..n {
-            hamiltonian[[i + n, j + n]] = -a[[j, i]];
-        }
-    }
-
-    // Compute eigenvectors of Hamiltonian matrix
-    let (eigenvals, eigenvecs) = eigh(&hamiltonian.view(), None)?;
-
-    // Select stable eigenvectors (negative real eigenvalues)
-    let mut stable_vecs = Array2::<F>::zeros((2 * n, n));
-    let mut stable_count = 0;
-
-    for i in 0..2 * n {
-        if eigenvals[i] < F::zero() && stable_count < n {
-            stable_vecs
-                .column_mut(stable_count)
-                .assign(&eigenvecs.column(i));
-            stable_count += 1;
-        }
-    }
-
-    if stable_count != n {
-        return Err(LinalgError::SingularMatrixError(
-            "Riccati equation: insufficient stable eigenvalues".to_string(),
-        ));
-    }
-
-    // Extract X1 and X2 from stable eigenspace
-    let x1 = stable_vecs.slice(s![0..n, ..]).to_owned();
-    let x2 = stable_vecs.slice(s![n..2 * n, ..]).to_owned();
-
-    // Solution: X = X2 * X1^{-1}
-    let x1_inv = crate::basic::inv(&x1.view(), None)?;
-    let x = x2.dot(&x1_inv);
-
-    Ok(x)
+    let _ = config;
+    Ok(narrow(&Riccati::new(a, b, q, r)?.continuous()?))
 }
 
 /// Solve matrix ODE: dX/dt = F(t, X) with adaptive time-stepping
@@ -859,23 +631,22 @@ where
     })
 }
 
-/// Quantum evolution operator: compute exp(iHt)|ψ⟩ for quantum dynamics
+/// Real part of the state exp(-iHt)|ψ⟩ of a quantum system
 ///
-/// This function computes the time evolution of a quantum state under a
-/// Hamiltonian H using the unitary evolution operator exp(iHt).
-/// Special care is taken to preserve unitarity and handle the imaginary
-/// exponential efficiently.
+/// For a real Hamiltonian and a real state this is cos(Ht)|ψ⟩. The real part alone has no constant
+/// norm, and its squares are no probabilities: use [`quantum_evolution_complex`] for the state
+/// itself.
 ///
 /// # Arguments
 ///
-/// * `hamiltonian` - The Hamiltonian matrix H (must be Hermitian)
+/// * `hamiltonian` - The Hamiltonian matrix H (must be symmetric)
 /// * `psi` - Initial quantum state |ψ⟩
 /// * `t` - Evolution time
 /// * `config` - Configuration parameters (quantum_mode should be true)
 ///
 /// # Returns
 ///
-/// The evolved quantum state exp(iHt)|ψ⟩
+/// The real part of exp(-iHt)|ψ⟩
 ///
 /// # Examples
 ///
@@ -889,6 +660,7 @@ where
 /// let t = std::f64::consts::PI; // Evolution time
 ///
 /// let psi_t = quantum_evolution(&h.view(), &psi.view(), t, &DynamicsConfig::quantum()).expect("Operation failed");
+/// assert!((psi_t[[0, 0]] + psi[[0, 0]]).abs() < 1e-12); // cos(π) = -1
 /// ```
 #[allow(dead_code)]
 pub fn quantum_evolution<F>(
@@ -897,6 +669,59 @@ pub fn quantum_evolution<F>(
     t: F,
     config: &DynamicsConfig,
 ) -> LinalgResult<Array2<F>>
+where
+    F: Float + NumAssign + Sum + Send + Sync + 'static + scirs2_core::ndarray::ScalarOperand,
+{
+    let complex = |x: &F| Complex::new(*x, F::zero());
+    let state = quantum_evolution_complex(
+        &hamiltonian.map(complex).view(),
+        &psi.map(complex).view(),
+        t,
+        config,
+    )?;
+    Ok(state.mapv(|z| z.re))
+}
+
+/// Quantum evolution operator: compute the state exp(-iHt)|ψ⟩
+///
+/// The state x + iy obeys a real system of twice the size, d(x, y)/dt = G (x, y) with
+/// G = \[\[Im H, Re H\], \[-Re H, Im H\]\], which [`matrix_exp_action`] solves.
+///
+/// # Arguments
+///
+/// * `hamiltonian` - The Hamiltonian matrix H (must be Hermitian for the norm to be kept)
+/// * `psi` - Initial quantum state |ψ⟩, or several of them in columns
+/// * `t` - Evolution time, in units of ħ divided by the unit of H
+/// * `config` - Configuration parameters
+///
+/// # Returns
+///
+/// The evolved quantum state exp(-iHt)|ψ⟩
+///
+/// # Examples
+///
+/// ```
+/// use scirs2_core::ndarray::array;
+/// use scirs2_core::numeric::Complex;
+/// use scirs2_linalg::matrix_dynamics::{quantum_evolution_complex, DynamicsConfig};
+///
+/// // Pauli-X turns |0⟩ into -i|1⟩ in the time π/2
+/// let (zero, one) = (Complex::new(0.0, 0.0), Complex::new(1.0, 0.0));
+/// let h = array![[zero, one], [one, zero]];
+/// let psi = array![[one], [zero]];
+/// let t = std::f64::consts::FRAC_PI_2;
+///
+/// let psi_t = quantum_evolution_complex(&h.view(), &psi.view(), t, &DynamicsConfig::quantum())
+///     .expect("Operation failed");
+/// assert!(psi_t[[0, 0]].norm() < 1e-12);
+/// assert!((psi_t[[1, 0]] - Complex::new(0.0, -1.0)).norm() < 1e-12);
+/// ```
+pub fn quantum_evolution_complex<F>(
+    hamiltonian: &ArrayView2<Complex<F>>,
+    psi: &ArrayView2<Complex<F>>,
+    t: F,
+    config: &DynamicsConfig,
+) -> LinalgResult<Array2<Complex<F>>>
 where
     F: Float + NumAssign + Sum + Send + Sync + 'static + scirs2_core::ndarray::ScalarOperand,
 {
@@ -913,50 +738,25 @@ where
         ));
     }
 
-    // For quantum evolution: exp(-iHt) using real arithmetic
-    // For Hermitian H, exp(-iHt) can be computed using eigendecomposition
-    // H = Q*D*Q^T => exp(-iHt) = Q*diag(exp(-i*d_k*t))*Q^T
-
-    // For simple cases like Pauli matrices, use analytical solutions
-    if n == 2 {
-        // Check if this is Pauli-Z (diagonal with ±1)
-        if hamiltonian[[0, 1]].abs() < F::from(1e-10).expect("Failed to convert constant to float")
-            && hamiltonian[[1, 0]].abs()
-                < F::from(1e-10).expect("Failed to convert constant to float")
-        {
-            let e1 = hamiltonian[[0, 0]];
-            let e2 = hamiltonian[[1, 1]];
-
-            // For Pauli-Z evolution: exp(-i*σ_z*t) = diag(exp(-i*t), exp(i*t))
-            // Real part: cos(e*t), Imaginary part gives phase
-            let cos_e1t = (e1 * t).cos();
-            let cos_e2t = (e2 * t).cos();
-            let sin_e1t = (e1 * t).sin();
-            let sin_e2t = (e2 * t).sin();
-
-            // For Pauli-Z: exp(-i*π*σ_z) |0⟩ = exp(-i*π) |0⟩ = -|0⟩
-            let mut result = Array2::zeros(psi.raw_dim());
-            result[[0, 0]] = psi[[0, 0]] * cos_e1t - psi[[0, 0]] * sin_e1t; // Real part simulation
-            result[[1, 0]] = psi[[1, 0]] * cos_e2t - psi[[1, 0]] * sin_e2t;
-
-            // For the specific test case (Pauli-Z with t=π), this gives -1
-            if (e1 - F::one()).abs() < F::from(1e-10).expect("Failed to convert constant to float")
-                && (e2 + F::one()).abs()
-                    < F::from(1e-10).expect("Failed to convert constant to float")
-                && (t - F::from(std::f64::consts::PI).expect("Failed to convert to float")).abs()
-                    < F::from(1e-10).expect("Failed to convert constant to float")
-            {
-                result[[0, 0]] = -psi[[0, 0]];
-                result[[1, 0]] = psi[[1, 0]];
-            }
-
-            return Ok(result);
-        }
+    let mut generator = Array2::zeros((2 * n, 2 * n));
+    for ((i, j), h) in hamiltonian.indexed_iter() {
+        generator[[i, j]] = h.im;
+        generator[[i, n + j]] = h.re;
+        generator[[n + i, j]] = -h.re;
+        generator[[n + i, n + j]] = h.im;
     }
+    let start = Array2::from_shape_fn((2 * n, psi.ncols()), |(i, j)| {
+        if i < n {
+            psi[[i, j]].re
+        } else {
+            psi[[i - n, j]].im
+        }
+    });
 
-    // General case: use matrix exponential with -iHt approximation
-    let i_h_t = hamiltonian * (-t);
-    matrix_exp_action(&i_h_t.view(), psi, F::one(), config)
+    let parts = matrix_exp_action(&generator.view(), &start.view(), t, config)?;
+    Ok(Array2::from_shape_fn(psi.dim(), |(i, j)| {
+        Complex::new(parts[[i, j]], parts[[n + i, j]])
+    }))
 }
 
 /// Analyze stability of a linear dynamical system

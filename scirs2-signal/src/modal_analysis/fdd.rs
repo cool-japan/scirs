@@ -216,43 +216,18 @@ fn welch_cpsd(
 // Generalised SVD for n_ch × n_ch: power-iteration based
 // ---------------------------------------------------------------------------
 
-/// Compute the first singular value and left singular vector of a real symmetric
-/// PSD matrix `re` via a few steps of power iteration.
+/// Square root of the largest eigenvalue of a real symmetric positive semidefinite matrix, and its
+/// eigenvector
 ///
 /// `re` is the real part of the CPSD at one frequency bin (the imaginary part
 /// is skew-symmetric and its contribution to the first singular value is often
 /// small; we use only the real part for robustness).
-fn first_sv_power_iter(re: &Array2<f64>, n_iter: usize) -> (f64, Array1<f64>) {
-    let n = re.nrows();
-    if n == 0 {
-        return (0.0, Array1::zeros(0));
-    }
-    // Start with uniform vector
-    let mut v: Array1<f64> = Array1::from_elem(n, 1.0 / (n as f64).sqrt());
-    for _ in 0..n_iter {
-        // w = re * v
-        let mut w = Array1::<f64>::zeros(n);
-        for i in 0..n {
-            for j in 0..n {
-                w[i] += re[[i, j]] * v[j];
-            }
-        }
-        // Normalise
-        let norm: f64 = w.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if norm < f64::EPSILON {
-            return (0.0, v);
-        }
-        v = w.mapv(|x| x / norm);
-    }
-    // Compute Rayleigh quotient for the eigenvalue
-    let mut rv: Array1<f64> = Array1::zeros(n);
-    for i in 0..n {
-        for j in 0..n {
-            rv[i] += re[[i, j]] * v[j];
-        }
-    }
-    let sigma: f64 = v.iter().zip(rv.iter()).map(|(a, b)| a * b).sum::<f64>();
-    (sigma.abs().sqrt(), v)
+fn first_singular_pair(re: &Array2<f64>) -> SignalResult<(f64, Array1<f64>)> {
+    let by_rows: Vec<f64> = re.iter().copied().collect();
+    let (values, vectors) = crate::eig::symmetric_descending(&by_rows, re.nrows())?;
+    let vector = vectors.into_iter().next().unwrap_or_default();
+    let value = values.first().map_or(0.0, |v| v.max(0.0));
+    Ok((value.sqrt(), Array1::from(vector)))
 }
 
 // ---------------------------------------------------------------------------
@@ -332,11 +307,10 @@ pub fn fdd_identify(data: &Array2<f64>, config: &OmaConfig) -> SignalResult<OmaR
     }
 
     // Step 2-3: Power-iteration SVD at each bin
-    let n_power_iter = 20;
     let mut sv1: Vec<f64> = Vec::with_capacity(n_bins);
     let mut mode_shapes: Vec<Array1<f64>> = Vec::with_capacity(n_bins);
     for k in 0..n_bins {
-        let (sigma, u1) = first_sv_power_iter(&cpsd_re[k], n_power_iter);
+        let (sigma, u1) = first_singular_pair(&cpsd_re[k])?;
         sv1.push(sigma);
         mode_shapes.push(u1);
     }

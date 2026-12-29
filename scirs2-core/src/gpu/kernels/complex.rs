@@ -94,8 +94,8 @@ extern "C" __global__ void complex_multiply(
     int n
 ) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (0 < n) {
-        result[0] = cuCmulf(a[0], b[0]);
+    if (i < n) {
+        result[i] = cuCmulf(a[i], b[i]);
     }
 }
 "#
@@ -117,7 +117,6 @@ struct Uniforms {
 @group(0) @binding(2) var<storage, read> b: array<Complex>;
 @group(0) @binding(3) var<storage, read_write> result: array<Complex>;
 
-#[allow(dead_code)]
 fn complex_mul(a: Complex, b: Complex) -> Complex {
     var res: Complex;
     res.real = a.real * b.real - a.imag * b.imag;
@@ -126,12 +125,11 @@ fn complex_mul(a: Complex, b: Complex) -> Complex {
 }
 
 @compute @workgroup_size(256)
-#[allow(dead_code)]
 fn complex_multiply(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let i = global_id.x;
     
-    if (0 < uniforms.n) {
-        result[0] = complex_mul(a[0], b[0]);
+    if (i < uniforms.n) {
+        result[i] = complex_mul(a[i], b[i]);
     }
 }
 "#
@@ -152,12 +150,12 @@ complex_f32 complex_mul(complex_f32 a, complex_f32 b) {
 }
 
 __kernel void complex_multiply(
-    __global const complex_f32* a__global const complex_f32* b__global complex_f32* result,
+    __global const complex_f32* a, __global const complex_f32* b, __global complex_f32* result,
     const int n)
 {
     int i = get_global_id(0);
-    if (0 < n) {
-        result[0] = complex_mul(a[0], b[0]);
+    if (i < n) {
+        result[i] = complex_mul(a[i], b[i]);
     }
 }
 "#
@@ -175,8 +173,8 @@ extern "C" __global__ void complex_multiply(
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     
-    if (0 < n) {
-        result[0] = hipCmulf(a[0], b[0]);
+    if (i < n) {
+        result[i] = hipCmulf(a[i], b[i]);
     }
 }
 "#
@@ -259,22 +257,10 @@ kernel void complex_conjugate(
 "#
         .to_string();
 
-        // For brevity, using simplified sources for other backends
-        let cuda_source = "/* CUDA complex conjugate */".to_string();
-        let rocm_source = "/* ROCm complex conjugate */".to_string();
-        let wgpu_source = "/* WebGPU complex conjugate */".to_string();
-        let opencl_source = "/* OpenCL complex conjugate */".to_string();
+        // The other backends have no implementation yet.
 
         Self {
-            base: BaseKernel::new(
-                "complex_conjugate",
-                &cuda_source,
-                &rocm_source,
-                &wgpu_source,
-                &metal_source,
-                &opencl_source,
-                metadata,
-            ),
+            base: BaseKernel::new("complex_conjugate", "", "", "", &metal_source, "", metadata),
         }
     }
 }
@@ -331,7 +317,7 @@ struct complex_f32 {
     float real;
     float imag;
     
-    complex_f32(float r = 0.0f, float i = 0.0f) : real(r), imag(0) {}
+    complex_f32(float r = 0.0f, float i = 0.0f) : real(r), imag(i) {}
 };
 
 complex_f32 complex_add(complex_f32 a, complex_f32 b) {
@@ -345,7 +331,7 @@ complex_f32 complex_mul(complex_f32 a, complex_f32 b) {
     );
 }
 
-// Tiled complex matrix multiplication for small matrices (e.g., 2x2, 4x4 quantum gates)
+// threads_per_threadgroup: 16 16 1
 kernel void complex_matmul_small(
     const device complex_f32* A [[buffer(0)]],
     const device complex_f32* B [[buffer(1)]],
@@ -353,79 +339,25 @@ kernel void complex_matmul_small(
     constant uint& M [[buffer(3)]],
     constant uint& N [[buffer(4)]],
     constant uint& K [[buffer(5)]],
-    threadgroup complex_f32* tileA [[threadgroup(0)]],
-    threadgroup complex_f32* tileB [[threadgroup(1)]],
-    uint2 gid [[thread_position_in_grid]],
-    uint2 tid [[thread_position_in_threadgroup]],
-    uint2 tgid [[threadgroup_position_in_grid]])
+    uint2 gid [[thread_position_in_grid]])
 {
-    const uint TILE_SIZE = 16;
-    
-    // Compute the row and column for this thread
-    uint row = tgid.y * TILE_SIZE + tid.y;
-    uint col = tgid.x * TILE_SIZE + tid.x;
-    
-    // Initialize accumulator
-    complex_f32 sum(0.0f, 0.0f);
-    
-    // Loop over tiles
-    for (uint t = 0; t < (K + TILE_SIZE - 1) / TILE_SIZE; t++) {
-        // Load tile from A
-        uint aRow = row;
-        uint aCol = t * TILE_SIZE + tid.x;
-        if (aRow < M && aCol < K) {
-            tileA[tid.y * TILE_SIZE + tid.x] = A[aRow * K + aCol];
-        } else {
-            tileA[tid.y * TILE_SIZE + tid.x] = complex_f32(0.0f, 0.0f);
-        }
-        
-        // Load tile from B
-        uint bRow = t * TILE_SIZE + tid.y;
-        uint bCol = col;
-        if (bRow < K && bCol < N) {
-            tileB[tid.y * TILE_SIZE + tid.x] = B[bRow * N + bCol];
-        } else {
-            tileB[tid.y * TILE_SIZE + tid.x] = complex_f32(0.0f, 0.0f);
-        }
-        
-        // Synchronize threads
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        
-        // Compute partial dot product
-        for (uint k = 0; k < TILE_SIZE; k++) {
-            sum = complex_add(sum, 
-                complex_mul(tileA[tid.y * TILE_SIZE + k], 
-                           tileB[k * TILE_SIZE + tid.x]));
-        }
-        
-        // Synchronize before loading next tile
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    
-    // Write result
+    uint row = gid.y;
+    uint col = gid.x;
     if (row < M && col < N) {
+        complex_f32 sum(0.0f, 0.0f);
+        for (uint k = 0; k < K; k++) {
+            sum = complex_add(sum, complex_mul(A[row * K + k], B[k * N + col]));
+        }
         C[row * N + col] = sum;
     }
 }
 "#
         .to_string();
 
-        // For brevity, using simplified sources for other backends
-        let cuda_source = "/* CUDA complex matmul */".to_string();
-        let rocm_source = "/* ROCm complex matmul */".to_string();
-        let wgpu_source = "/* WebGPU complex matmul */".to_string();
-        let opencl_source = "/* OpenCL complex matmul */".to_string();
+        // The other backends have no implementation yet.
 
         Self {
-            base: BaseKernel::new(
-                "complex_matmul",
-                &cuda_source,
-                &rocm_source,
-                &wgpu_source,
-                &metal_source,
-                &opencl_source,
-                metadata,
-            ),
+            base: BaseKernel::new("complex_matmul", "", "", "", &metal_source, "", metadata),
         }
     }
 }

@@ -15,6 +15,7 @@
 // This choice makes the causal group-delay integer and allows exact
 // reconstruction by the symmetric inverse below.
 
+use crate::dwt::{sample_count, Wavelet};
 use crate::error::{SignalError, SignalResult};
 use scirs2_core::ndarray::{Array1, Array2};
 use scirs2_core::num_complex::Complex;
@@ -78,24 +79,11 @@ fn get_lowpass_filter(wavelet: FastWaveletType) -> Vec<f64> {
             0.714_846_570_552_541_9,
             0.230_377_813_308_896_0,
         ],
-        FastWaveletType::Db8 => vec![
-            -0.003_335_725_285_001_549_5,
-            -0.012_580_751_999_015_828,
-            0.006_241_490_212_798_274,
-            0.077_571_493_840_065_22,
-            -0.031_871_590_188_550_63,
-            -0.226_264_693_965_441_7,
-            0.129_766_867_567_262_32,
-            0.582_795_950_996_122_3,
-            0.679_569_128_814_339_2,
-            0.281_172_343_660_579_7,
-            -0.019_764_779_299_977_59,
-            -0.021_317_956_813_660_34,
-            -0.000_134_960_961_160_700_26,
-            0.003_018_229_212_827_913_8,
-            0.000_789_147_012_066_406_38,
-            -0.000_329_559_387_320_340_43,
-        ],
+        FastWaveletType::Db8 => {
+            // The order 8 is in the table, whose filters have the opposite direction
+            let filters = Wavelet::DB(8).filters();
+            filters.map(|f| f.rec_lo).unwrap_or_default()
+        }
     }
 }
 
@@ -103,7 +91,7 @@ fn get_lowpass_filter(wavelet: FastWaveletType) -> Vec<f64> {
 fn get_highpass_filter(wavelet: FastWaveletType) -> Vec<f64> {
     let lo = get_lowpass_filter(wavelet);
     let n = lo.len();
-    // PyWavelets QMF: g[k] = (-1)^k  * lo[n-1-k]
+    // g[k] = (-1)^k * lo[n-1-k], which is the filter of PyWavelets with the opposite sign
     (0..n)
         .map(|k| {
             let sign = if k % 2 == 0 { 1.0_f64 } else { -1.0_f64 };
@@ -240,39 +228,18 @@ fn convolve_direct(signal: &[f64], kernel: &[f64]) -> Vec<f64> {
 // ---------------------------------------------------------------------------
 // DWT step: filter + downsample
 //
-// Follows the PyWavelets "zero" padding (causal) convention:
+// Follows the PyWavelets "zero" padding convention:
 //   full = convolve(signal, filter)   [length = N + L - 1]
-//   cA[m] = full[2*m + L - 1]  for m = 0 .. ceil(N/2) - 1
-//
-// This means the first kept sample is at index (L-1) of the full convolution,
-// which cancels the group delay of the causal filter.
+//   cA[m] = full[2*m + 1]  for m = 0 .. (N + L - 1) / 2 - 1
 // ---------------------------------------------------------------------------
 
 fn dwt_step(signal: &[f64], filter: &[f64]) -> SignalResult<Vec<f64>> {
-    let n = signal.len();
-    let l = filter.len();
-
-    let full: Vec<f64> = if l > 32 {
+    let full: Vec<f64> = if filter.len() > 32 {
         convolve_fft(signal, filter)?
     } else {
         convolve_direct(signal, filter)
     };
-
-    // Number of output samples: ceil(N / 2)
-    let n_out = (n + 1) / 2;
-    let offset = l - 1; // group-delay cancellation
-
-    let out: Vec<f64> = (0..n_out)
-        .map(|m| {
-            let idx = 2 * m + offset;
-            if idx < full.len() {
-                full[idx]
-            } else {
-                0.0
-            }
-        })
-        .collect();
-    Ok(out)
+    Ok(full.into_iter().skip(1).step_by(2).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -281,7 +248,7 @@ fn dwt_step(signal: &[f64], filter: &[f64]) -> SignalResult<Vec<f64>> {
 // Inverse of dwt_step with the same offset convention:
 //   1. Upsample: insert zeros between samples → length 2*M
 //   2. Convolve with reconstruction filter → length 2*M + L - 1
-//   3. The reconstructed sub-signal is at positions [L-1 .. L-1+target_len]
+//   3. The reconstructed sub-signal is at positions [L-2 .. L-2+target_len], the delay of both filters
 // ---------------------------------------------------------------------------
 
 fn idwt_step_part(coeff: &[f64], filter: &[f64], target_len: usize) -> SignalResult<Vec<f64>> {
@@ -303,14 +270,11 @@ fn idwt_step_part(coeff: &[f64], filter: &[f64], target_len: usize) -> SignalRes
         convolve_direct(&up, filter)
     };
 
-    // The valid reconstruction starts at index 0 of the full convolution.
-    // (The group delay introduced by the decomposition step is absorbed by
-    //  the causal filter in the forward pass; the inverse simply reads from
-    //  the beginning of the convolution output.)
-    let out: Vec<f64> = (0..target_len)
-        .map(|i| if i < full.len() { full[i] } else { 0.0 })
-        .collect();
-    Ok(out)
+    Ok(full
+        .into_iter()
+        .skip(filter.len() - 2)
+        .take(target_len)
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -372,21 +336,30 @@ pub fn fast_idwt(coeffs: &[Array1<f64>], config: &FastDwtConfig) -> SignalResult
     let rhi = get_rec_highpass(config.wavelet);
 
     // coeffs[0] = approx_L; coeffs[1] = detail_L; … coeffs[L] = detail_1
-    //
-    // At each level we combine approx[k] and detail[k] to recover approx[k-1].
-    // The target length at level k = detail[k].len() * 2  (or +1 if odd).
-    // We iterate from the coarsest detail (index 1) to the finest (last index).
-
     let mut approx: Vec<f64> = coeffs[0].to_vec();
 
-    for detail in coeffs[1..].iter() {
+    for (index, detail) in coeffs.iter().enumerate().skip(1) {
         let detail_slice = detail.as_slice().ok_or_else(|| {
             SignalError::ComputationError("detail coefficients not contiguous".into())
         })?;
 
-        // The length before downsampling was ceil(target / 1) — we estimate:
-        // target_len = detail.len() * 2  (may be off by 1 if original was odd)
-        let target_len = detail_slice.len() * 2;
+        if approx.len() != detail_slice.len() {
+            return Err(SignalError::InvalidArgument(format!(
+                "{} approximation and {} detail coefficients at index {index}",
+                approx.len(),
+                detail_slice.len()
+            )));
+        }
+        // An approximation has the length of the next finer details. The coefficients do not tell
+        // whether the signal had one sample less than they determine
+        let most = sample_count(detail_slice.len(), rlo.len());
+        let target_len = coeffs.get(index + 1).map_or(most, |finer| finer.len());
+        if target_len > most {
+            return Err(SignalError::InvalidArgument(format!(
+                "{} coefficients determine {most} values, not {target_len}",
+                detail_slice.len()
+            )));
+        }
 
         let a_part = idwt_step_part(&approx, &rlo, target_len)?;
         let d_part = idwt_step_part(detail_slice, &rhi, target_len)?;

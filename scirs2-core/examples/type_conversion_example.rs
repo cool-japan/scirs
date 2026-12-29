@@ -37,9 +37,9 @@ fn numeric_conversion_example() {
     // Convert between numeric types
     let float_value: f64 = 42.5;
 
-    // Convert to integer (truncates)
-    let int_result: i32 = float_value.to_numeric().expect("Operation failed");
-    println!("f64 {} -> i32 {}", float_value, int_result);
+    // Convert to integer: an error, because the fraction would be lost
+    let int_result: Result<i32, _> = float_value.to_numeric();
+    println!("f64 {} -> i32: {:?}", float_value, int_result);
 
     // Convert integer to float (exact)
     let int_value: i32 = 42;

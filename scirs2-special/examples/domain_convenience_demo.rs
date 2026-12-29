@@ -173,7 +173,8 @@ fn main() {
     println!("Activity coefficient: {activity:.3}");
 
     // van der Waals pressure
-    let pressure = chemistry::van_der_waals_pressure(0.03, 300.0, 1.355, 0.0322)
+    // Argon in SI units: a = 0.1355 Pa m^6/mol^2, b = 3.20e-5 m^3/mol
+    let pressure = chemistry::van_der_waals_pressure(0.03, 300.0, 0.1355, 3.20e-5)
         .expect("Test: operation failed");
     println!("van der Waals pressure: {pressure:.0} Pa");
 

@@ -20,7 +20,8 @@
 //!   Autoregressive Models. Oxford University Press.
 
 use crate::error::{StatsError, StatsResult};
-use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+use scirs2_core::ndarray::{s, Array1, Array2, ArrayView1, ArrayView2, Axis};
+use scirs2_core::numeric::matrix_functions::{symmetric_definite_eigen, symmetric_eigen};
 
 // ---------------------------------------------------------------------------
 // Result types
@@ -56,7 +57,8 @@ pub struct JohansenResult {
     pub max_eig_p_values: Vec<f64>,
     /// Estimated eigenvalues (sorted descending)
     pub eigenvalues: Vec<f64>,
-    /// Eigenvectors (cointegrating vectors, columns of beta)
+    /// Eigenvectors (cointegrating vectors, columns of beta); a coefficient of a restricted constant
+    /// or trend is not part of them
     pub eigenvectors: Array2<f64>,
     /// Estimated cointegrating rank (trace test, 5% level)
     pub cointegrating_rank: usize,
@@ -111,9 +113,9 @@ pub enum JohansenDeterministic {
     RestrictedConstant,
     /// Unrestricted constant (Case 3, default)
     UnrestrictedConstant,
-    /// Restricted trend (linear trend in cointegrating relation, Case 4)
+    /// Unrestricted constant, linear trend in the cointegrating relation only (Case 4)
     RestrictedTrend,
-    /// Unrestricted constant and restricted trend (Case 5)
+    /// Constant and linear trend, both unrestricted in spite of the name (Case 5)
     UnrestrictedConstantRestrictedTrend,
 }
 
@@ -187,119 +189,16 @@ fn solve_spd(a: &Array2<f64>, b: &Array2<f64>) -> StatsResult<Array2<f64>> {
     Ok(result)
 }
 
-/// Compute eigenvalues and eigenvectors of a symmetric matrix using Jacobi iteration.
-fn symmetric_eigen(a: &Array2<f64>, max_iter: usize) -> StatsResult<(Vec<f64>, Array2<f64>)> {
-    let n = a.nrows();
-    if n != a.ncols() {
-        return Err(StatsError::DimensionMismatch(
-            "symmetric_eigen: matrix must be square".into(),
-        ));
-    }
-    let mut mat = a.clone();
-    let mut v = Array2::<f64>::zeros((n, n));
-    for i in 0..n {
-        v[[i, i]] = 1.0;
-    }
-    for _iter in 0..max_iter {
-        // Find largest off-diagonal element
-        let mut max_val = 0.0_f64;
-        let mut p = 0;
-        let mut q = 1;
-        for i in 0..n {
-            for j in (i + 1)..n {
-                if mat[[i, j]].abs() > max_val {
-                    max_val = mat[[i, j]].abs();
-                    p = i;
-                    q = j;
-                }
-            }
-        }
-        if max_val < 1e-14 {
-            break;
-        }
-        // Compute rotation
-        let app = mat[[p, p]];
-        let aqq = mat[[q, q]];
-        let apq = mat[[p, q]];
-        let theta = if (app - aqq).abs() < 1e-15 {
-            std::f64::consts::FRAC_PI_4
-        } else {
-            0.5 * (2.0 * apq / (app - aqq)).atan()
-        };
-        let c = theta.cos();
-        let s = theta.sin();
-        // Apply Givens rotation
-        let mut new_mat = mat.clone();
-        for i in 0..n {
-            if i != p && i != q {
-                new_mat[[i, p]] = c * mat[[i, p]] + s * mat[[i, q]];
-                new_mat[[p, i]] = new_mat[[i, p]];
-                new_mat[[i, q]] = -s * mat[[i, p]] + c * mat[[i, q]];
-                new_mat[[q, i]] = new_mat[[i, q]];
-            }
-        }
-        new_mat[[p, p]] = c * c * app + 2.0 * s * c * apq + s * s * aqq;
-        new_mat[[q, q]] = s * s * app - 2.0 * s * c * apq + c * c * aqq;
-        new_mat[[p, q]] = 0.0;
-        new_mat[[q, p]] = 0.0;
-        mat = new_mat;
-        // Update eigenvectors
-        let mut new_v = v.clone();
-        for i in 0..n {
-            new_v[[i, p]] = c * v[[i, p]] + s * v[[i, q]];
-            new_v[[i, q]] = -s * v[[i, p]] + c * v[[i, q]];
-        }
-        v = new_v;
-    }
-    let eigenvalues: Vec<f64> = (0..n).map(|i| mat[[i, i]]).collect();
-    Ok((eigenvalues, v))
-}
-
-/// Solve the generalized eigenvalue problem A*x = lambda*B*x
-/// Returns (eigenvalues, eigenvectors) sorted by descending eigenvalue.
+/// Solve the generalized eigenvalue problem A*x = lambda*B*x of symmetric matrices
+/// Returns (eigenvalues, eigenvectors) sorted by descending eigenvalue; x'Bx = 1.
 fn generalized_eigen(a: &Array2<f64>, b: &Array2<f64>) -> StatsResult<(Vec<f64>, Array2<f64>)> {
-    let n = a.nrows();
-    // Compute B^{-1} * A via solving B * X = A
-    let b_inv_a = solve_spd(b, a)?;
-    // Symmetrize for numerical stability: C = B^{-1/2} A B^{-1/2}
-    // For simplicity, use Jacobi on B^{-1}*A (may not be exactly symmetric)
-    // Symmetrize
-    let mut sym = Array2::<f64>::zeros((n, n));
-    for i in 0..n {
-        for j in 0..n {
-            sym[[i, j]] = 0.5 * (b_inv_a[[i, j]] + b_inv_a[[j, i]]);
-        }
-    }
-    let (mut evals, evecs) = symmetric_eigen(&sym, 200)?;
-    // Sort by descending eigenvalue
-    let mut indices: Vec<usize> = (0..n).collect();
-    indices.sort_by(|&a, &b| {
-        evals[b]
-            .partial_cmp(&evals[a])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let sorted_evals: Vec<f64> = indices.iter().map(|&i| evals[i]).collect();
-    let mut sorted_evecs = Array2::<f64>::zeros((n, n));
-    for (new_col, &old_col) in indices.iter().enumerate() {
-        for row in 0..n {
-            sorted_evecs[[row, new_col]] = evecs[[row, old_col]];
-        }
-    }
-    Ok((sorted_evals, sorted_evecs))
-}
-
-/// Mean-center columns of a matrix
-fn demean_columns(x: &Array2<f64>) -> Array2<f64> {
-    let n = x.nrows() as f64;
-    let k = x.ncols();
-    let mut result = x.clone();
-    for j in 0..k {
-        let mean: f64 = (0..x.nrows()).map(|i| x[[i, j]]).sum::<f64>() / n;
-        for i in 0..x.nrows() {
-            result[[i, j]] -= mean;
-        }
-    }
-    result
+    let (values, vectors) = symmetric_definite_eigen(&a.view(), &b.view())
+        .map_err(|e| StatsError::ComputationError(format!("Generalized eigenvalues: {e}")))?;
+    let descending: Vec<usize> = (0..values.len()).rev().collect();
+    Ok((
+        descending.iter().map(|k| values[*k]).collect(),
+        vectors.select(Axis(1), &descending),
+    ))
 }
 
 /// First-difference each column of a matrix
@@ -454,85 +353,97 @@ fn eg_p_value(stat: f64, n_vars: usize) -> f64 {
 // Johansen critical value tables
 // ---------------------------------------------------------------------------
 
-/// Johansen trace test critical values (Case 3: unrestricted constant)
-/// Source: Osterwald-Lenum (1992)
-fn johansen_trace_cv(n_vars: usize, rank: usize) -> CointegrationCriticalValues {
-    let p_minus_r = n_vars - rank;
-    match p_minus_r {
-        1 => CointegrationCriticalValues {
-            one_pct: 11.65,
-            five_pct: 8.18,
-            ten_pct: 6.50,
-        },
-        2 => CointegrationCriticalValues {
-            one_pct: 23.52,
-            five_pct: 17.95,
-            ten_pct: 15.66,
-        },
-        3 => CointegrationCriticalValues {
-            one_pct: 37.22,
-            five_pct: 31.52,
-            ten_pct: 28.71,
-        },
-        4 => CointegrationCriticalValues {
-            one_pct: 54.46,
-            five_pct: 47.21,
-            ten_pct: 43.95,
-        },
-        5 => CointegrationCriticalValues {
-            one_pct: 75.98,
-            five_pct: 68.52,
-            ten_pct: 64.84,
-        },
-        _ => {
-            // Extrapolation for larger systems
-            let base = 75.98 + 25.0 * ((p_minus_r as f64) - 5.0);
-            CointegrationCriticalValues {
-                one_pct: base,
-                five_pct: base - 7.5,
-                ten_pct: base - 11.0,
-            }
-        }
-    }
+/// Quantiles (90 %, 95 %, 99 %) of the trace statistic for the cases 1 to 5 and for one to
+/// eight variables less the rank. Cases 1, 3 and 5: MacKinnon, Haug & Michelis (1999); 2 and 4:
+/// simulated (200,000 paths, extrapolated in the number of steps; error below 1 %).
+#[rustfmt::skip]
+const JOHANSEN_TRACE: [[[f64; 3]; 8]; 5] = [
+    [
+        [2.98, 4.13, 6.94], [10.47, 12.32, 16.36], [21.78, 24.28, 29.51], [37.03, 40.17, 46.57],
+        [56.28, 60.06, 67.64], [79.53, 83.94, 92.71], [106.74, 111.78, 121.74], [138.00, 143.67, 154.80],
+    ],
+    [
+        [7.56, 9.19, 12.86], [18.04, 20.32, 24.87], [32.32, 35.29, 41.30], [50.45, 54.14, 61.33],
+        [72.64, 76.88, 85.29], [98.84, 103.76, 113.35], [129.04, 134.61, 144.91], [163.17, 169.01, 181.26],
+    ],
+    [
+        [2.71, 3.84, 6.63], [13.43, 15.49, 19.93], [27.07, 29.80, 35.46], [44.49, 47.85, 54.68],
+        [65.82, 69.82, 77.82], [91.11, 95.75, 104.96], [120.37, 125.62, 135.98], [153.63, 159.53, 171.09],
+    ],
+    [
+        [10.63, 12.45, 16.52], [23.31, 25.91, 31.31], [39.83, 43.00, 49.34], [59.99, 63.78, 71.27],
+        [84.26, 88.56, 97.22], [112.37, 117.41, 127.63], [144.55, 150.25, 161.64], [180.77, 186.90, 199.39],
+    ],
+    [
+        [2.71, 3.84, 6.63], [16.16, 18.40, 23.15], [32.06, 35.01, 41.08], [51.65, 55.25, 62.52],
+        [75.10, 79.34, 87.77], [102.47, 107.34, 116.98], [133.79, 139.28, 150.08], [169.06, 175.16, 187.19],
+    ],
+];
+
+/// Quantiles (90 %, 95 %, 99 %) of the largest eigenvalue statistic for the cases 1 to 5 and for one to
+/// eight variables less the rank. Cases 1, 3 and 5: MacKinnon, Haug & Michelis (1999); 2 and 4:
+/// simulated (200,000 paths, extrapolated in the number of steps; error below 1 %).
+#[rustfmt::skip]
+const JOHANSEN_MAX_EIG: [[[f64; 3]; 8]; 5] = [
+    [
+        [2.98, 4.13, 6.94], [9.47, 11.22, 15.09], [15.72, 17.80, 22.25], [21.84, 24.16, 29.06],
+        [27.92, 30.44, 35.74], [33.93, 36.63, 42.23], [39.91, 42.77, 48.66], [45.89, 48.88, 55.03],
+    ],
+    [
+        [7.56, 9.19, 12.86], [14.01, 16.01, 20.14], [20.10, 22.37, 27.04], [26.11, 28.58, 33.56],
+        [32.04, 34.66, 40.21], [38.10, 40.86, 46.65], [44.01, 46.97, 53.01], [50.02, 53.00, 59.32],
+    ],
+    [
+        [2.71, 3.84, 6.63], [12.30, 14.26, 18.52], [18.89, 21.13, 25.86], [25.12, 27.59, 32.72],
+        [31.24, 33.88, 39.37], [37.28, 40.08, 45.87], [43.29, 46.23, 52.31], [49.29, 52.36, 58.66],
+    ],
+    [
+        [10.63, 12.45, 16.52], [17.23, 19.35, 24.24], [23.48, 25.90, 31.06], [29.56, 32.15, 37.40],
+        [35.55, 38.20, 43.77], [41.47, 44.36, 50.29], [47.41, 50.39, 56.62], [53.32, 56.54, 63.00],
+    ],
+    [
+        [2.71, 3.84, 6.63], [15.00, 17.15, 21.75], [21.87, 24.25, 29.26], [28.24, 30.82, 36.19],
+        [34.42, 37.16, 42.86], [40.52, 43.42, 49.41], [46.56, 49.59, 55.82], [52.59, 55.73, 62.17],
+    ],
+];
+
+/// Critical values of the trace statistic, for `free` variables less the rank
+fn johansen_trace_cv(det_order: JohansenDeterministic, free: usize) -> CointegrationCriticalValues {
+    johansen_cv(&JOHANSEN_TRACE, 4.0, det_order, free)
 }
 
-/// Johansen max-eigenvalue critical values (Case 3)
-fn johansen_max_eig_cv(n_vars: usize, rank: usize) -> CointegrationCriticalValues {
-    let p_minus_r = n_vars - rank;
-    match p_minus_r {
-        1 => CointegrationCriticalValues {
-            one_pct: 11.65,
-            five_pct: 8.18,
-            ten_pct: 6.50,
-        },
-        2 => CointegrationCriticalValues {
-            one_pct: 19.19,
-            five_pct: 14.90,
-            ten_pct: 12.91,
-        },
-        3 => CointegrationCriticalValues {
-            one_pct: 25.75,
-            five_pct: 21.07,
-            ten_pct: 18.90,
-        },
-        4 => CointegrationCriticalValues {
-            one_pct: 32.14,
-            five_pct: 27.14,
-            ten_pct: 25.12,
-        },
-        5 => CointegrationCriticalValues {
-            one_pct: 38.78,
-            five_pct: 33.32,
-            ten_pct: 31.22,
-        },
-        _ => {
-            let base = 38.78 + 7.0 * ((p_minus_r as f64) - 5.0);
-            CointegrationCriticalValues {
-                one_pct: base,
-                five_pct: base - 5.5,
-                ten_pct: base - 7.5,
-            }
-        }
+/// Critical values of the statistic of the largest eigenvalue
+fn johansen_max_eig_cv(
+    det_order: JohansenDeterministic,
+    free: usize,
+) -> CointegrationCriticalValues {
+    johansen_cv(&JOHANSEN_MAX_EIG, 0.0, det_order, free)
+}
+
+/// A table is continued with a constant second difference.
+fn johansen_cv(
+    table: &[[[f64; 3]; 8]; 5],
+    second_difference: f64,
+    det_order: JohansenDeterministic,
+    free: usize,
+) -> CointegrationCriticalValues {
+    let rows = &table[match det_order {
+        JohansenDeterministic::None => 0,
+        JohansenDeterministic::RestrictedConstant => 1,
+        JohansenDeterministic::UnrestrictedConstant => 2,
+        JohansenDeterministic::RestrictedTrend => 3,
+        JohansenDeterministic::UnrestrictedConstantRestrictedTrend => 4,
+    }];
+    let value = |k: usize| {
+        let further = free.saturating_sub(rows.len()) as f64;
+        let last = rows[free.clamp(1, rows.len()) - 1][k];
+        let slope = rows[7][k] - rows[6][k];
+        last + further * slope + second_difference * further * (further + 1.0) / 2.0
+    };
+    CointegrationCriticalValues {
+        ten_pct: value(0),
+        five_pct: value(1),
+        one_pct: value(2),
     }
 }
 
@@ -609,71 +520,49 @@ pub fn johansen_test(
 
     // First differences
     let dy = diff_matrix(&data_owned);
-    let t_eff = dy.nrows() - p;
+    // Row `i` of the regression is the difference `dy[i + p - 1]`, for which the level before it
+    // and `p - 1` earlier differences are known.
+    let t_eff = dy.nrows() + 1 - p;
     if t_eff < k + 2 {
         return Err(StatsError::InsufficientData(
             "effective sample too small for Johansen".into(),
         ));
     }
-
-    // Build the Y0 (dy_t) and Y1 (y_{t-1}) matrices, plus lagged diffs
-    // Y0: dy from period p to end -> (t_eff x k)
-    let mut y0 = Array2::<f64>::zeros((t_eff, k));
-    let mut y1 = Array2::<f64>::zeros((t_eff, k));
-    for i in 0..t_eff {
-        for j in 0..k {
-            y0[[i, j]] = dy[[i + p, j]];
-            y1[[i, j]] = data_owned[[i + p, j]]; // y_{t-1}
-        }
-    }
-
-    // Lagged differences for short-run dynamics
-    let n_det = match det_order {
-        JohansenDeterministic::None => 0,
-        JohansenDeterministic::RestrictedConstant => 0, // goes into CI space
-        JohansenDeterministic::UnrestrictedConstant => 1,
-        JohansenDeterministic::RestrictedTrend => 1,
-        JohansenDeterministic::UnrestrictedConstantRestrictedTrend => 1,
+    let y0 = dy.slice(s![p - 1.., ..]).to_owned();
+    let trend = |i: usize| (i as f64 + 1.0) / t_eff as f64;
+    let (restricted, unrestricted) = match det_order {
+        JohansenDeterministic::None => (0, 0),
+        JohansenDeterministic::RestrictedConstant => (1, 0),
+        JohansenDeterministic::UnrestrictedConstant => (0, 1),
+        JohansenDeterministic::RestrictedTrend => (1, 1),
+        JohansenDeterministic::UnrestrictedConstantRestrictedTrend => (0, 2),
     };
-    let n_x_cols = (p - 1) * k + n_det;
-    let has_x = n_x_cols > 0;
-
-    // Build auxiliary regressors (lagged diffs + deterministic)
-    let mut x_mat = if has_x {
-        let mut x = Array2::<f64>::zeros((t_eff, n_x_cols));
-        let mut col = 0;
-        // Lagged differences
-        for lag in 1..p {
-            for j in 0..k {
-                for i in 0..t_eff {
-                    x[[i, col]] = dy[[i + p - lag, j]];
-                }
-                col += 1;
-            }
+    let y1 = Array2::from_shape_fn((t_eff, k + restricted), |(i, j)| {
+        if j < k {
+            data_owned[[i + p - 1, j]] // y_{t-1}
+        } else if unrestricted == 0 {
+            1.0
+        } else {
+            trend(i)
         }
-        // Deterministic
-        if n_det > 0 {
-            for i in 0..t_eff {
-                x[[i, col]] = 1.0; // constant
-            }
-        }
-        Some(x)
-    } else {
-        None
-    };
+    });
 
-    // Concentrate out the auxiliary regressors from Y0 and Y1
-    let (r0, r1) = if let Some(ref x) = x_mat {
-        // Regress Y0 on X, get residuals R0
-        // Regress Y1 on X, get residuals R1
-        let xtx = x.t().dot(x);
-        let r0 = residualize(&y0, x, &xtx)?;
-        let r1 = residualize(&y1, x, &xtx)?;
-        (r0, r1)
+    // Auxiliary regressors: lagged differences, then a constant and a trend
+    let lagged = (p - 1) * k;
+    let (r0, r1) = if lagged + unrestricted > 0 {
+        let x = Array2::from_shape_fn((t_eff, lagged + unrestricted), |(i, j)| {
+            if j < lagged {
+                dy[[i + p - 2 - j / k, j % k]]
+            } else if j == lagged {
+                1.0
+            } else {
+                trend(i)
+            }
+        });
+        let xtx = x.t().dot(&x);
+        (residualize(&y0, &x, &xtx)?, residualize(&y1, &x, &xtx)?)
     } else {
-        let r0 = demean_columns(&y0);
-        let r1 = demean_columns(&y1);
-        (r0, r1)
+        (y0, y1)
     };
 
     let tf = t_eff as f64;
@@ -694,6 +583,7 @@ pub fn johansen_test(
     // Clamp eigenvalues to [0, 1)
     let eigenvalues: Vec<f64> = eigenvalues
         .iter()
+        .take(k)
         .map(|&ev| ev.max(0.0).min(1.0 - 1e-15))
         .collect();
 
@@ -711,8 +601,8 @@ pub fn johansen_test(
             .sum();
         let max_eig = -(tf) * (1.0 - eigenvalues[r]).max(1e-15).ln();
 
-        let trace_cv = johansen_trace_cv(k, r);
-        let max_cv = johansen_max_eig_cv(k, r);
+        let trace_cv = johansen_trace_cv(det_order, k - r);
+        let max_cv = johansen_max_eig_cv(det_order, k - r);
 
         trace_stats.push(trace);
         trace_p_values.push(johansen_p_value(trace, &trace_cv));
@@ -723,7 +613,7 @@ pub fn johansen_test(
     // Determine cointegrating rank using trace test at 5%
     let mut coint_rank = 0;
     for r in 0..k {
-        let cv = johansen_trace_cv(k, r);
+        let cv = johansen_trace_cv(det_order, k - r);
         if trace_stats[r] > cv.five_pct {
             coint_rank = r + 1;
         } else {
@@ -737,7 +627,7 @@ pub fn johansen_test(
         max_eig_stats,
         max_eig_p_values,
         eigenvalues,
-        eigenvectors: eigenvectors.to_owned(),
+        eigenvectors: eigenvectors.slice(s![..k, ..k]).to_owned(),
         cointegrating_rank: coint_rank,
         n_vars: k,
         det_order,
@@ -773,13 +663,14 @@ pub fn determine_rank(
     method: &str,
 ) -> StatsResult<usize> {
     let k = result.n_vars;
+    let det_order = result.det_order;
     let use_trace = method != "max_eig";
 
     for r in 0..k {
         let cv = if use_trace {
-            johansen_trace_cv(k, r)
+            johansen_trace_cv(det_order, k - r)
         } else {
-            johansen_max_eig_cv(k, r)
+            johansen_max_eig_cv(det_order, k - r)
         };
         let stat = if use_trace {
             result.trace_stats[r]
@@ -811,7 +702,7 @@ pub fn determine_rank(
 /// # Arguments
 /// * `data` - Matrix of shape (T, n_vars)
 /// * `rank` - Cointegrating rank (from Johansen test or `determine_rank`)
-/// * `lags` - Number of lags in the VECM (number of lagged differences)
+/// * `lags` - Number of lags in the VAR model of the levels (the VECM has one lagged difference less)
 ///
 /// # Example
 /// ```
@@ -857,18 +748,18 @@ pub fn estimate_vecm(data: &ArrayView2<f64>, rank: usize, lags: usize) -> StatsR
 
     let data_owned = data.to_owned();
     let dy = diff_matrix(&data_owned);
-    let t_eff = dy.nrows() - p;
+    let t_eff = dy.nrows() + 1 - p;
     if t_eff < 2 {
         return Err(StatsError::InsufficientData(
             "effective sample too small for VECM".into(),
         ));
     }
 
-    // Build dependent: dy_t for t = p..end
+    // Build dependent: dy_t for t = p - 1..end
     let mut y_dep = Array2::<f64>::zeros((t_eff, k));
     for i in 0..t_eff {
         for j in 0..k {
-            y_dep[[i, j]] = dy[[i + p, j]];
+            y_dep[[i, j]] = dy[[i + p - 1, j]];
         }
     }
 
@@ -879,7 +770,7 @@ pub fn estimate_vecm(data: &ArrayView2<f64>, rank: usize, lags: usize) -> StatsR
         for r in 0..rank {
             let mut sum = 0.0;
             for j in 0..k {
-                sum += beta[[j, r]] * data_owned[[i + p, j]]; // y_{t-1}
+                sum += beta[[j, r]] * data_owned[[i + p - 1, j]]; // y_{t-1}
             }
             ec_term[[i, r]] = sum;
         }
@@ -897,7 +788,7 @@ pub fn estimate_vecm(data: &ArrayView2<f64>, rank: usize, lags: usize) -> StatsR
         // Lagged diffs
         for lag in 1..p {
             for j in 0..k {
-                x_reg[[i, col]] = dy[[i + p - lag, j]];
+                x_reg[[i, col]] = dy[[i + p - 1 - lag, j]];
                 col += 1;
             }
         }
@@ -951,7 +842,12 @@ pub fn estimate_vecm(data: &ArrayView2<f64>, rank: usize, lags: usize) -> StatsR
     // Log-likelihood (multivariate normal)
     let tf = t_eff as f64;
     let sigma = residuals.t().dot(&residuals) / tf;
-    let log_det = (0..k).map(|i| sigma[[i, i]].max(1e-15).ln()).sum::<f64>();
+    let (variances, _) = symmetric_eigen(&sigma.view())
+        .map_err(|e| StatsError::ComputationError(format!("Covariance of the residuals: {e}")))?;
+    let log_det = variances
+        .iter()
+        .map(|v| v.max(f64::MIN_POSITIVE).ln())
+        .sum::<f64>();
     let log_lik = -0.5 * tf * (k as f64 * (2.0 * std::f64::consts::PI).ln() + log_det + k as f64);
 
     Ok(VecmResult {
@@ -1122,7 +1018,7 @@ mod tests {
 
     #[test]
     fn test_johansen_critical_values() {
-        let cv = johansen_trace_cv(2, 0);
+        let cv = johansen_trace_cv(JohansenDeterministic::UnrestrictedConstant, 2);
         assert!(cv.one_pct > cv.five_pct);
         assert!(cv.five_pct > cv.ten_pct);
     }
@@ -1139,16 +1035,5 @@ mod tests {
         let data = make_cointegrated_pair(200);
         let result = johansen_test(&data.view(), 1, JohansenDeterministic::None);
         assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_symmetric_eigen_identity() {
-        let id = Array2::<f64>::from_diag(&Array1::from_vec(vec![3.0, 2.0, 1.0]));
-        let (evals, _evecs) = symmetric_eigen(&id, 100).expect("eigen should succeed");
-        let mut sorted = evals.clone();
-        sorted.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-        assert!((sorted[0] - 3.0).abs() < 1e-10);
-        assert!((sorted[1] - 2.0).abs() < 1e-10);
-        assert!((sorted[2] - 1.0).abs() < 1e-10);
     }
 }

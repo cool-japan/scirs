@@ -91,6 +91,8 @@ struct MetalBatchEntry {
     /// (buffer_index, raw_bytes) — inline scalar data for set_bytes
     scalar_bindings: Vec<(u64, Vec<u8>)>,
     workgroups: [u32; 3],
+    /// Threads in a threadgroup
+    threads: MTLSize,
 }
 
 /// Metal device capabilities
@@ -159,6 +161,12 @@ impl MetalContext {
 }
 
 impl GpuContextImpl for MetalContext {
+    fn memory(&self) -> Option<(usize, usize)> {
+        let total = self.device.recommended_max_working_set_size();
+        let used = self.device.current_allocated_size();
+        Some((total.saturating_sub(used) as usize, total as usize))
+    }
+
     fn create_buffer(&self, size: usize) -> Arc<dyn GpuBufferImpl> {
         Arc::new(MetalBuffer::new(
             &self.device,
@@ -234,13 +242,12 @@ impl GpuContextImpl for MetalContext {
                 );
             }
 
-            let threads_per_threadgroup = MTLSize::new(256, 1, 1);
             let threadgroups = MTLSize::new(
                 entry.workgroups[0] as u64,
                 entry.workgroups[1] as u64,
                 entry.workgroups[2] as u64,
             );
-            encoder.dispatch_thread_groups(threadgroups, threads_per_threadgroup);
+            encoder.dispatch_thread_groups(threadgroups, entry.threads);
         }
 
         encoder.end_encoding();
@@ -448,6 +455,7 @@ impl GpuCompilerImpl for MetalCompiler {
             self.command_queue.clone(),
             pipeline,
             self.batch_state.clone(),
+            source,
         )))
     }
 
@@ -482,7 +490,56 @@ pub struct MetalKernel {
     parameters: Arc<Mutex<KernelParameters>>,
     /// Shared batch state
     batch_state: Arc<Mutex<MetalBatchState>>,
+    /// Index of every `[[buffer(i)]]` parameter in the source
+    arguments: HashMap<String, u64>,
+    /// Threads in a threadgroup
+    threads: MTLSize,
 }
+
+/// Names and indices of the `[[buffer(i)]]` parameters of the first kernel in MSL source code
+fn buffer_arguments(source: &str) -> HashMap<String, u64> {
+    let parameters = source
+        .split_once("kernel void ")
+        .map_or("", |(_, rest)| rest);
+    let parameters = parameters.split_once('{').map_or("", |(head, _)| head);
+    let pieces: Vec<&str> = parameters.split("[[buffer(").collect();
+    let names = pieces.iter().map(|p| {
+        let end = p.trim_end();
+        let start = end.rfind(|c: char| !c.is_alphanumeric() && c != '_');
+        &end[start.map_or(0, |i| i + 1)..]
+    });
+    let indices = pieces
+        .iter()
+        .skip(1)
+        .map(|p| p.split(')').next()?.trim().parse().ok());
+    names
+        .zip(indices)
+        .filter_map(|(name, index)| Some((name.to_string(), index?)))
+        .collect()
+}
+
+/// Threads in a threadgroup: 256 in a row, or what a comment `// threads_per_threadgroup: x y z`
+/// in the source says, because MSL has no declaration for it.
+fn threads_per_threadgroup(source: &str) -> MTLSize {
+    let given: Vec<u64> = source
+        .split_once("// threads_per_threadgroup:")
+        .and_then(|(_, rest)| rest.lines().next())
+        .map(|line| {
+            line.split_whitespace()
+                .filter_map(|x| x.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    match given[..] {
+        [x, y, z] => MTLSize::new(x, y, z),
+        _ => MTLSize::new(256, 1, 1),
+    }
+}
+
+/// Buffers with their indices
+type BufferBindings = Vec<(u64, Arc<dyn GpuBufferImpl>)>;
+/// Bytes of scalars with their indices
+type ScalarBindings = Vec<(u64, Vec<u8>)>;
 
 /// Kernel parameters storage
 struct KernelParameters {
@@ -505,6 +562,7 @@ impl MetalKernel {
         command_queue: CommandQueue,
         pipeline: Arc<ComputePipelineState>,
         batch_state: Arc<Mutex<MetalBatchState>>,
+        source: &str,
     ) -> Self {
         Self {
             device,
@@ -515,6 +573,8 @@ impl MetalKernel {
                 scalars: HashMap::new(),
             })),
             batch_state,
+            arguments: buffer_arguments(source),
+            threads: threads_per_threadgroup(source),
         }
     }
 
@@ -534,7 +594,83 @@ impl MetalKernel {
                 scalars: HashMap::new(),
             })),
             batch_state,
+            arguments: HashMap::new(),
+            threads: MTLSize::new(256, 1, 1),
         }
+    }
+
+    /// Where the parameters belong: at the index that the source gives to their name. If the
+    /// source does not know one of the names, all of them are bound in a conventional order.
+    fn bindings(&self, params: &KernelParameters) -> (BufferBindings, ScalarBindings) {
+        let bytes = |value: &ScalarValue| match value {
+            ScalarValue::U32(v) => v.to_ne_bytes().to_vec(),
+            ScalarValue::I32(v) => v.to_ne_bytes().to_vec(),
+            ScalarValue::F32(v) => v.to_ne_bytes().to_vec(),
+            ScalarValue::F64(v) => v.to_ne_bytes().to_vec(),
+        };
+        let index = |name: &String| self.arguments.get(name).copied();
+        let buffers: Option<BufferBindings> = params
+            .buffers
+            .iter()
+            .map(|(name, b)| Some((index(name)?, b.clone())))
+            .collect();
+        let scalars: Option<ScalarBindings> = params
+            .scalars
+            .iter()
+            .map(|(name, value)| Some((index(name)?, bytes(value))))
+            .collect();
+        if let (Some(buffers), Some(scalars)) = (buffers, scalars) {
+            return (buffers, scalars);
+        }
+
+        let first = ["x", "y", "a", "b", "result", "output"];
+        let mut others: Vec<&String> = params
+            .buffers
+            .keys()
+            .filter(|name| !first.contains(&name.as_str()))
+            .collect();
+        others.sort();
+        let names = first
+            .into_iter()
+            .chain(others.into_iter().map(String::as_str));
+        let buffers: BufferBindings = (0..)
+            .zip(names.filter_map(|name| params.buffers.get(name).cloned()))
+            .collect();
+        let scalars = ["alpha", "beta", "n", "m", "k"]
+            .iter()
+            .filter_map(|name| params.scalars.get(*name).map(bytes));
+        let scalars = (buffers.len() as u64..).zip(scalars).collect();
+        (buffers, scalars)
+    }
+
+    /// Encodes one dispatch with the current parameters and commits it.
+    fn commit(&self, workgroups: [u32; 3]) -> Option<metal::CommandBuffer> {
+        let Some(pipeline) = &self.pipeline else {
+            eprintln!("Warning: Attempting to dispatch stub kernel");
+            return None;
+        };
+        let Ok(params) = self.parameters.lock() else {
+            eprintln!("Warning: kernel parameters lock poisoned in dispatch");
+            return None;
+        };
+        let (buffers, scalars) = self.bindings(&params);
+
+        let command_buffer = self.command_queue.new_command_buffer();
+        let encoder = command_buffer.new_compute_command_encoder();
+        encoder.set_compute_pipeline_state(pipeline);
+        for (index, buffer) in &buffers {
+            if let Some(metal_buffer) = buffer.as_any().downcast_ref::<MetalBuffer>() {
+                encoder.set_buffer(*index, Some(metal_buffer.metal_buffer()), 0);
+            }
+        }
+        for (index, data) in &scalars {
+            Self::bind_scalar_bytes(encoder, *index as usize, data);
+        }
+        let [x, y, z] = workgroups.map(u64::from);
+        encoder.dispatch_thread_groups(MTLSize::new(x, y, z), self.threads);
+        encoder.end_encoding();
+        command_buffer.commit();
+        Some(command_buffer.to_owned())
     }
 
     fn bind_scalar_bytes(encoder: &ComputeCommandEncoderRef, index: usize, bytes: &[u8]) {
@@ -596,91 +732,9 @@ impl GpuKernelImpl for MetalKernel {
     }
 
     fn dispatch(&self, workgroups: [u32; 3]) {
-        let Some(pipeline) = &self.pipeline else {
-            eprintln!("Warning: Attempting to dispatch stub kernel");
-            return;
-        };
-
-        // Create command buffer and encoder
-        let command_buffer = self.command_queue.new_command_buffer();
-        let encoder = command_buffer.new_compute_command_encoder();
-
-        // Set the compute pipeline
-        encoder.set_compute_pipeline_state(pipeline);
-
-        // Bind parameters
-        let Ok(params) = self.parameters.lock() else {
-            eprintln!("Warning: kernel parameters lock poisoned in dispatch");
-            return;
-        };
-
-        // Bind buffers in a specific order based on common kernel conventions
-        // For AXPY: x at index 0, y at index 1
-        let buffer_names = ["x", "y", "a", "b", "result", "output"];
-        let mut buffer_index = 0;
-
-        for name in &buffer_names {
-            if let Some(buffer) = params.buffers.get(*name) {
-                if let Some(metal_buffer) = buffer.as_any().downcast_ref::<MetalBuffer>() {
-                    encoder.set_buffer(buffer_index, Some(metal_buffer.metal_buffer()), 0);
-                    buffer_index += 1;
-                }
-            }
+        if let Some(command_buffer) = self.commit(workgroups) {
+            command_buffer.wait_until_completed();
         }
-
-        // Bind any remaining buffers not in the standard list
-        for (name, buffer) in &params.buffers {
-            if !buffer_names.contains(&name.as_str()) {
-                if let Some(metal_buffer) = buffer.as_any().downcast_ref::<MetalBuffer>() {
-                    encoder.set_buffer(buffer_index, Some(metal_buffer.metal_buffer()), 0);
-                    buffer_index += 1;
-                }
-            }
-        }
-
-        // Bind scalar parameters as constant buffers
-        // Try to bind scalars in a specific order for known kernels
-        let scalar_order = ["alpha", "beta", "n", "m", "k"];
-        let mut current_index = buffer_index;
-
-        for param_name in &scalar_order {
-            if let Some(value) = params.scalars.get(*param_name) {
-                // Create a small buffer for the scalar value
-                match value {
-                    ScalarValue::U32(v) => {
-                        let bytes = v.to_ne_bytes();
-                        Self::bind_scalar_bytes(&encoder, current_index as usize, &bytes);
-                    }
-                    ScalarValue::I32(v) => {
-                        let bytes = (*v as u32).to_ne_bytes();
-                        Self::bind_scalar_bytes(&encoder, current_index as usize, &bytes);
-                    }
-                    ScalarValue::F32(v) => {
-                        let bytes = v.to_ne_bytes();
-                        Self::bind_scalar_bytes(&encoder, current_index as usize, &bytes);
-                    }
-                    ScalarValue::F64(v) => {
-                        let bytes = v.to_ne_bytes();
-                        Self::bind_scalar_bytes(&encoder, current_index as usize, &bytes);
-                    }
-                };
-                current_index += 1;
-            }
-        }
-
-        let threads_per_threadgroup = MTLSize::new(256, 1, 1);
-        let threadgroups = MTLSize::new(
-            workgroups[0] as u64,
-            workgroups[1] as u64,
-            workgroups[2] as u64,
-        );
-
-        encoder.dispatch_thread_groups(threadgroups, threads_per_threadgroup);
-
-        // Finish encoding and commit
-        encoder.end_encoding();
-        command_buffer.commit();
-        command_buffer.wait_until_completed();
     }
 
     fn try_batch_dispatch(&self, workgroups: [u32; 3]) -> bool {
@@ -700,124 +754,19 @@ impl GpuKernelImpl for MetalKernel {
             return false;
         };
 
-        let buffer_names = ["x", "y", "a", "b", "result", "output"];
-        let mut buffer_bindings = Vec::new();
-        let mut buffer_index: u64 = 0;
-
-        for name in &buffer_names {
-            if let Some(buffer) = params.buffers.get(*name) {
-                buffer_bindings.push((buffer_index, buffer.clone()));
-                buffer_index += 1;
-            }
-        }
-        for (name, buffer) in &params.buffers {
-            if !buffer_names.contains(&name.as_str()) {
-                buffer_bindings.push((buffer_index, buffer.clone()));
-                buffer_index += 1;
-            }
-        }
-
-        let scalar_order = ["alpha", "beta", "n", "m", "k"];
-        let mut scalar_bindings = Vec::new();
-        let mut current_index = buffer_index;
-
-        for param_name in &scalar_order {
-            if let Some(value) = params.scalars.get(*param_name) {
-                let bytes: Vec<u8> = match value {
-                    ScalarValue::U32(v) => v.to_ne_bytes().to_vec(),
-                    ScalarValue::I32(v) => (*v as u32).to_ne_bytes().to_vec(),
-                    ScalarValue::F32(v) => v.to_ne_bytes().to_vec(),
-                    ScalarValue::F64(v) => v.to_ne_bytes().to_vec(),
-                };
-                scalar_bindings.push((current_index, bytes));
-                current_index += 1;
-            }
-        }
-
+        let (buffer_bindings, scalar_bindings) = self.bindings(&params);
         state.entries.push(MetalBatchEntry {
             pipeline: pipeline.clone(),
             buffer_bindings,
             scalar_bindings,
             workgroups,
+            threads: self.threads,
         });
         true
     }
 
     fn dispatch_no_wait(&self, workgroups: [u32; 3]) {
-        let Some(pipeline) = &self.pipeline else {
-            eprintln!("Warning: Attempting to dispatch stub kernel");
-            return;
-        };
-
-        let command_buffer = self.command_queue.new_command_buffer();
-        let encoder = command_buffer.new_compute_command_encoder();
-        encoder.set_compute_pipeline_state(pipeline);
-
-        let Ok(params) = self.parameters.lock() else {
-            eprintln!("Warning: kernel parameters lock poisoned in dispatch_no_wait");
-            return;
-        };
-
-        // Bind buffers (same order as dispatch)
-        let buffer_names = ["x", "y", "a", "b", "result", "output"];
-        let mut buffer_index = 0;
-
-        for name in &buffer_names {
-            if let Some(buffer) = params.buffers.get(*name) {
-                if let Some(metal_buffer) = buffer.as_any().downcast_ref::<MetalBuffer>() {
-                    encoder.set_buffer(buffer_index, Some(metal_buffer.metal_buffer()), 0);
-                    buffer_index += 1;
-                }
-            }
-        }
-
-        for (name, buffer) in &params.buffers {
-            if !buffer_names.contains(&name.as_str()) {
-                if let Some(metal_buffer) = buffer.as_any().downcast_ref::<MetalBuffer>() {
-                    encoder.set_buffer(buffer_index, Some(metal_buffer.metal_buffer()), 0);
-                    buffer_index += 1;
-                }
-            }
-        }
-
-        // Bind scalars (same order as dispatch)
-        let scalar_order = ["alpha", "beta", "n", "m", "k"];
-        let mut current_index = buffer_index;
-
-        for param_name in &scalar_order {
-            if let Some(value) = params.scalars.get(*param_name) {
-                match value {
-                    ScalarValue::U32(v) => {
-                        let bytes = v.to_ne_bytes();
-                        Self::bind_scalar_bytes(&encoder, current_index as usize, &bytes);
-                    }
-                    ScalarValue::I32(v) => {
-                        let bytes = (*v as u32).to_ne_bytes();
-                        Self::bind_scalar_bytes(&encoder, current_index as usize, &bytes);
-                    }
-                    ScalarValue::F32(v) => {
-                        let bytes = v.to_ne_bytes();
-                        Self::bind_scalar_bytes(&encoder, current_index as usize, &bytes);
-                    }
-                    ScalarValue::F64(v) => {
-                        let bytes = v.to_ne_bytes();
-                        Self::bind_scalar_bytes(&encoder, current_index as usize, &bytes);
-                    }
-                };
-                current_index += 1;
-            }
-        }
-
-        let threads_per_threadgroup = MTLSize::new(256, 1, 1);
-        let threadgroups = MTLSize::new(
-            workgroups[0] as u64,
-            workgroups[1] as u64,
-            workgroups[2] as u64,
-        );
-
-        encoder.dispatch_thread_groups(threadgroups, threads_per_threadgroup);
-        encoder.end_encoding();
-        command_buffer.commit();
+        self.commit(workgroups);
     }
 }
 

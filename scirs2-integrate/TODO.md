@@ -1,10 +1,12 @@
 # scirs2-integrate TODO
 
-## Status: v0.6.7 (released 2026-12-26)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** Gauss rules are right for every number of nodes (tested up to 150 nodes and more), `tanhsinh` computes the integral (it returned √π for every function equal to exp(-x²) at five points), Sobol points and sensitivity indices are repaired, and Hartree-Fock and the Gaussian integrals for p and d functions agree with PySCF. Known issues: `LSODA`, `Radau` and `Bdf` fail for y'' = -y at `rtol: 1e-8`, the solvers for differential-algebraic equations, `quad` for ordinary functions. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-integrate`, 2026-12-28, 0 failed): 1869 passed / 4 ignored with default features; 1927 passed / 4 ignored with `--all-features`; 165 documentation examples pass.
 
 **0.6.7:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades); the content below remains accurate.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 1833 passed / 4 skipped with default features; 1891 passed / 4 skipped with `--all-features`.
 
 **0.6.6:** `CompositionMethod::eighth_order` is now McLachlan's 15-stage symmetric composition (it pushed the centre coefficient twice and advanced the solution by about 0.2 dt per step); the Boys function F0, Black-Scholes / Monte-Carlo / Greeks helpers use the accurate core `erf` / `norm_cdf`, and parametric VaR and the Sobol Monte-Carlo engine use the exact `norm_ppf`. See CHANGELOG.md `[0.6.6]`.
 

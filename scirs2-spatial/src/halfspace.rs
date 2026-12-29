@@ -318,11 +318,12 @@ impl HalfspaceIntersection {
                 let hs2 = &halfspaces[j];
 
                 // Solve the 2x2 system: hs1.normal · x = hs1.offset, hs2.normal · x = hs2.offset
-                let det = hs1.normal[0] * hs2.normal[1] - hs1.normal[1] * hs2.normal[0];
-
-                if det.abs() < 1e-15 {
+                let Some(det) = scirs2_core::numeric::small_matrix::det2([
+                    [hs1.normal[0], hs1.normal[1]],
+                    [hs2.normal[0], hs2.normal[1]],
+                ]) else {
                     continue; // Parallel halfspaces
-                }
+                };
 
                 let x = (hs2.normal[1] * hs1.offset - hs1.normal[1] * hs2.offset) / det;
                 let y = (hs1.normal[0] * hs2.offset - hs2.normal[0] * hs1.offset) / det;

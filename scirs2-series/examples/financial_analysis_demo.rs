@@ -100,7 +100,7 @@ fn technical_indicators_demo(prices: &Array1<f64>) {
     }
 
     // Bollinger Bands (using basic version which returns a tuple)
-    if let Ok((middle, upper, lower)) =
+    if let Ok((upper, middle, lower)) =
         scirs2_series::financial::technical_indicators::basic::bollinger_bands(prices, 20, 2.0)
     {
         let idx = middle.len() - 1;

@@ -1,8 +1,8 @@
 //! Numerical integration and ODE solver functions for WASM
 //!
 //! Provides trapezoidal, Simpson's rule, Romberg integration, cumulative
-//! trapezoidal integration, and a basic Runge-Kutta 4th order ODE stepper
-//! accessible from JavaScript via `wasm_bindgen`.
+//! trapezoidal integration, accessible from JavaScript via `wasm_bindgen`. For initial value
+//! problems with a right-hand side of your own, use [`crate::callbacks::solve_ivp`].
 
 use crate::error::WasmError;
 use wasm_bindgen::prelude::*;
@@ -135,22 +135,16 @@ pub fn simpson(y_js: &JsValue, x_js: &JsValue) -> Result<f64, JsValue> {
 // RK4 single step
 // ---------------------------------------------------------------------------
 
-/// Perform a single explicit Runge-Kutta 4th order (RK4) step.
+/// Perform one step with a constant derivative (an Euler step): `y + h * f_vals`.
 ///
-/// Because JavaScript cannot pass function pointers, the caller must supply
-/// the derivative values pre-computed at the current state.
+/// In spite of its name this is not a step of fourth order, which needs the derivative at
+/// intermediate states: use [`crate::callbacks::solve_ivp`] for that.
 ///
 /// * `f_vals_js` -- derivative values dy/dt evaluated at (t, y), one per
 ///   component.
 /// * `t`         -- current time.
 /// * `y_js`      -- current state vector.
 /// * `h`         -- step size.
-///
-/// The function approximates the next state assuming a *constant* derivative
-/// (i.e. Euler) combined with the classical RK4 weighting using the provided
-/// derivative.  For a full multi-stage RK4 the caller would need to evaluate
-/// the derivative at the intermediate stages; this helper is therefore best
-/// suited for demonstration / simple cases.
 ///
 /// Returns the new state vector `y_{n+1}` as a `Float64Array`.
 ///
@@ -174,21 +168,6 @@ pub fn rk4_step(
         .into());
     }
 
-    // With only a single derivative evaluation available we use a simplified
-    // RK4 where all four stages use the same slope (equivalent to Euler but
-    // weighted as RK4 for consistency of the interface).
-    //
-    //   k1 = f_vals
-    //   k2 = f_vals  (approximation)
-    //   k3 = f_vals  (approximation)
-    //   k4 = f_vals  (approximation)
-    //   y_new = y + h * (k1 + 2*k2 + 2*k3 + k4) / 6
-    //         = y + h * f_vals  (simplifies to Euler)
-    //
-    // NOTE: for a true multi-stage RK4, the caller should invoke
-    // `rk4_step` at intermediate points.  See `ode_solve` for a
-    // fully self-contained solver that evaluates a built-in ODE.
-
     let result: Vec<f64> = y
         .iter()
         .zip(f_vals.iter())
@@ -205,9 +184,8 @@ pub fn rk4_step(
 /// Solve the ODE  dy/dt = -y  (exponential decay) using the classic RK4
 /// method.
 ///
-/// Since JavaScript cannot pass function pointers to WASM, this solver uses
-/// a built-in right-hand side (exponential decay, dy_i/dt = -y_i for every
-/// component).
+/// The right-hand side is built in, as a demonstration: use [`crate::callbacks::solve_ivp`] for
+/// one of your own.
 ///
 /// * `y0_js`     -- initial state vector (1-D array).
 /// * `t_span_js` -- two-element array `[t_start, t_end]`.
@@ -289,8 +267,7 @@ pub fn ode_solve(y0_js: &JsValue, t_span_js: &JsValue, n_steps: u32) -> Result<J
         "y": y_values,
     });
 
-    serde_wasm_bindgen::to_value(&result)
-        .map_err(|e| WasmError::SerializationError(e.to_string()).into())
+    crate::utils::json_to_js(&result)
 }
 
 // ---------------------------------------------------------------------------

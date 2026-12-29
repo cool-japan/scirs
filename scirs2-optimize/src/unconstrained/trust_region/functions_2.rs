@@ -7,6 +7,7 @@ use crate::unconstrained::result::OptimizeResult;
 use crate::unconstrained::utils::{finite_difference_gradient, finite_difference_hessian};
 use crate::unconstrained::Options;
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
+use scirs2_core::numeric::matrix_functions::symmetric_eigen;
 
 /// Implements the Trust-region nearly exact algorithm
 #[allow(dead_code)]
@@ -238,7 +239,10 @@ fn trust_region_exact_subproblem(
     if g.dot(g) < 1e-10 {
         return (Array1::zeros(n), false);
     }
-    let (eigvals, eigvecs) = compute_eig_decomposition(hess);
+    let Ok((eigvals, eigvecs)) = symmetric_eigen(&hess.view()) else {
+        // The Hessian is not finite: the direction of the gradient is all that is known.
+        return (g * (-trust_radius / g.dot(g).sqrt()), true);
+    };
     let min_eigval = eigvals.iter().cloned().fold(f64::INFINITY, f64::min);
     let mut g_transformed = Array1::zeros(n);
     for i in 0..n {
@@ -339,41 +343,6 @@ fn solve_tridiagonal_system(t: &Array2<f64>, b: &Array1<f64>, lambda: f64) -> Ar
         x[i] = u[i] - e[i] * x[i + 1] / d[i];
     }
     x
-}
-/// Compute eigendecomposition of a matrix (simplified version)
-#[allow(dead_code)]
-fn compute_eig_decomposition(mat: &Array2<f64>) -> (Array1<f64>, Array2<f64>) {
-    let n = mat.nrows();
-    let mut eigvals = Array1::zeros(n);
-    let mut eigvecs = Array2::zeros((n, n));
-    let mut mat_copy = mat.clone();
-    for k in 0..n {
-        let mut v = Array1::zeros(n);
-        v[k % n] = 1.0;
-        for i in 0..n {
-            v[i] += 0.01 * (i as f64);
-        }
-        v = &v / v.dot(&v).sqrt();
-        for _ in 0..50 {
-            let w = mat_copy.dot(&v);
-            let norm = w.dot(&w).sqrt();
-            if norm < 1e-10 {
-                break;
-            }
-            v = &w / norm;
-        }
-        let eigval = v.dot(&mat_copy.dot(&v));
-        eigvals[k] = eigval;
-        for i in 0..n {
-            eigvecs[[i, k]] = v[i];
-        }
-        for i in 0..n {
-            for j in 0..n {
-                mat_copy[[i, j]] -= eigval * v[i] * v[j];
-            }
-        }
-    }
-    (eigvals, eigvecs)
 }
 /// Find the optimal lambda using the bisection method
 #[allow(dead_code)]

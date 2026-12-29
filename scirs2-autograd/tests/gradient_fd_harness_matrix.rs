@@ -740,68 +740,42 @@ fn fd_eigenvalues_symmetric() {
     );
 }
 
-/// `T::eigen(A).1` (raw eigenvectors) has no correctly-implemented reverse-mode gradient:
-/// `eigendecomposition_gradient`'s eigenvector-cotangent handling does not match finite
-/// differences (found while testing the fix below) and has not been re-derived
-/// correctly, so `EigenExtractOp{component: 1}::grad` must fail loudly instead of
-/// returning a plausible-looking but wrong gradient. A loss that depends only on the
-/// eigenvalues from the same `eigen()` call must still work.
+/// The gradient through the eigenvectors, of a symmetric matrix and of a general one. The squares
+/// do not depend on the sign of a vector.
 #[test]
-fn fd_eigen_vectors_gradient_is_honestly_unsupported() {
-    ag::run(|g| {
-        let g: &Ctx = g;
-        let raw = T::variable(
-            Buf::new(&[3, 3], &[2.0, 0.6, 0.3, 0.4, 1.5, 0.1, 0.2, 0.1, 1.0]).to_array(),
-            g,
-        );
-        let a = T::add(raw, T::transpose(raw, &[1, 0]));
-        let (vals, vecs) = T::eigen(a);
-
-        // Eigenvalues-only loss: must still produce a correct, finite gradient.
-        let vals_loss = T::sum_all(vals);
-        let vals_grads = T::grad(&[vals_loss], &[&raw]);
-        let vals_grad_arr = vals_grads[0]
-            .eval(g)
-            .expect("eigenvalues-only gradient must evaluate");
-        for &v in vals_grad_arr.iter() {
-            assert!(v.is_finite(), "eigenvalues gradient must be finite: {v}");
-        }
-
-        // Eigenvectors-feeding loss: must fail loudly, not silently.
-        let vecs_loss = T::sum_all(vecs);
-        let vecs_grads = T::grad(&[vecs_loss], &[&raw]);
-        let err = vecs_grads[0].eval(g);
-        assert!(
-            err.is_err(),
-            "eigenvector gradient has no verified formula; it must not evaluate to a number"
-        );
-    });
+fn fd_eigen_vectors() {
+    let raw = Buf::new(&[3, 3], &[2.0, 0.6, 0.3, 0.4, 1.5, 0.1, 0.2, 0.1, 1.0]);
+    let cot = ramp(&[3, 3], -0.8, 0.35);
+    check_grads(
+        "eigenvectors, symmetric",
+        &[raw],
+        &cot,
+        |t, _| T::square(T::eigen(T::add(t[0], T::transpose(t[0], &[1, 0]))).1),
+        LOOSE,
+    );
+    let general = Buf::new(&[3, 3], &[5.0, 1.0, 0.3, 0.2, 4.0, 0.6, 0.1, 0.4, 3.0]);
+    check_grads(
+        "eigenvectors, general",
+        &[general],
+        &cot,
+        |t, _| T::square(T::eigen(t[0]).1),
+        LOOSE,
+    );
 }
 
-/// `eigendecomposition_gradient`'s eigenvalue formula (`V diag(g) Vᵀ`) assumes an
-/// orthogonal `V`, true only when the input to `eigen()`/`eigenvalues()` is exactly
-/// symmetric. For a genuinely asymmetric matrix that must fail loudly rather than
-/// silently reuse the symmetric-only formula (which would produce a plausible-looking
-/// but generally wrong value, since a general matrix's eigenvectors are not orthogonal).
+/// The eigenvectors of a matrix that is not symmetric are not orthogonal: the left ones are needed.
 #[test]
-fn fd_eigenvalues_asymmetric_gradient_is_honestly_unsupported() {
-    ag::run(|g| {
-        let g: &Ctx = g;
-        // Diagonally dominant but NOT symmetric (a[0][1] != a[1][0], etc.).
-        let a = T::variable(
-            Buf::new(&[3, 3], &[5.0, 1.0, 0.3, 0.2, 4.0, 0.6, 0.1, 0.4, 3.0]).to_array(),
-            g,
-        );
-        let vals = T::eigenvalues(a);
-        let loss = T::sum_all(vals);
-        let grads = T::grad(&[loss], &[&a]);
-        let err = grads[0].eval(g);
-        assert!(
-            err.is_err(),
-            "eigenvalue gradient of an asymmetric matrix has no verified formula; it must \
-             not evaluate to a number"
-        );
-    });
+fn fd_eigenvalues_asymmetric() {
+    check_grads(
+        "eigenvalues, general",
+        &[Buf::new(
+            &[3, 3],
+            &[5.0, 1.0, 0.3, 0.2, 4.0, 0.6, 0.1, 0.4, 3.0],
+        )],
+        &Buf::new(&[3], &[0.7, -1.3, 0.4]),
+        |t, _| T::eigenvalues(t[0]),
+        LOOSE,
+    );
 }
 
 /// Real-world usage pattern: parameters held in a `VariableEnvironment` (not

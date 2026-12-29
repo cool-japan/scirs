@@ -883,7 +883,7 @@ fn ola_convolve_same(signal: &[f32], coeffs: &[f32]) -> SignalResult<Vec<f32>> {
             .collect();
 
         // IFFT to time-domain; result length = fft_size.
-        let conv_block = ifft(&product, None)
+        let conv_block = ifft(&product, Some(product.len()))
             .map_err(|e| SignalError::ComputationError(format!("OLA IFFT failed: {e}")))?;
 
         // Overlap-add: add the convolved block into acc starting at block_start.

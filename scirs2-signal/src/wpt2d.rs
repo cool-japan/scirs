@@ -49,7 +49,7 @@
 // let reconstructed = decomp.reconstruct().expect("Operation failed");
 // ```
 
-use crate::dwt::Wavelet;
+use crate::dwt::{coefficient_count, Wavelet};
 use crate::dwt2d_advanced::{dwt2d_decompose, dwt2d_reconstruct, Dwt2DCoeffs, EdgeMode2D};
 use crate::error::{SignalError, SignalResult};
 use scirs2_core::ndarray::Array2;
@@ -242,6 +242,15 @@ impl WaveletPacketTree2D {
             current.insert((packet.row, packet.col), packet.coeffs.clone());
         }
 
+        // All packets of a level have the same shape.
+        let filter_len = self.wavelet.get_filter_length()?;
+        let mut shapes = vec![self.originalshape];
+        for level in 0..deepest {
+            let (rows, cols) = shapes[level];
+            let count = |n| coefficient_count(n, filter_len);
+            shapes.push((count(rows), count(cols)));
+        }
+
         for level in (1..=deepest).rev() {
             let parent_level = level - 1;
             // Determine the set of distinct parents at `parent_level` from the
@@ -261,9 +270,7 @@ impl WaveletPacketTree2D {
                 let hl = self.child_coeffs(&current, parent_level, prow, pcol, 1, 0, "HL")?;
                 let hh = self.child_coeffs(&current, parent_level, prow, pcol, 1, 1, "HH")?;
 
-                // The parent dimensions are twice the child sub-band dimensions.
-                let (sub_rows, sub_cols) = ll.dim();
-                let parent_shape = (sub_rows * 2, sub_cols * 2);
+                let parent_shape = shapes[parent_level];
 
                 let coeffs = Dwt2DCoeffs {
                     ll,
@@ -279,6 +286,14 @@ impl WaveletPacketTree2D {
                 next.insert((prow, pcol), parent_coeffs);
             }
 
+            // Packets that were not decomposed further stand beside the merged ones.
+            if parent_level > 0 {
+                for packet in self.get_level_packets(parent_level) {
+                    let place = (packet.row, packet.col);
+                    next.entry(place).or_insert_with(|| packet.coeffs.clone());
+                }
+            }
+
             current = next;
         }
 
@@ -290,23 +305,7 @@ impl WaveletPacketTree2D {
             )
         })?;
 
-        // The separable inverse DWT rounds dimensions up to even sizes. Crop back
-        // to the original shape if the root was odd-sized.
-        let (orig_rows, orig_cols) = self.originalshape;
-        if root.dim() == (orig_rows, orig_cols) {
-            Ok(root)
-        } else {
-            let (rrows, rcols) = root.dim();
-            let rows = orig_rows.min(rrows);
-            let cols = orig_cols.min(rcols);
-            let mut cropped = Array2::zeros((orig_rows, orig_cols));
-            for i in 0..rows {
-                for j in 0..cols {
-                    cropped[[i, j]] = root[[i, j]];
-                }
-            }
-            Ok(cropped)
-        }
+        Ok(root)
     }
 
     /// Returns the coefficients of a specific child sub-band of `(parent_level, prow, pcol)`.

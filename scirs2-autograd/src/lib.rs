@@ -24,7 +24,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! scirs2-autograd = { version = "0.6.7", features = ["blas"] }
+//! scirs2-autograd = { version = "0.6.8", features = ["blas"] }
 //! ```
 //!
 //! ### BLAS Acceleration (Recommended)
@@ -33,7 +33,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! scirs2-autograd = { version = "0.6.7", features = ["blas"] }
+//! scirs2-autograd = { version = "0.6.8", features = ["blas"] }
 //! ```
 //!
 //! ## 🚀 Quick Start
@@ -231,9 +231,9 @@
 //! ### Neural Network Ops
 //!
 //! - Activations: `relu`, `sigmoid`, `tanh`, `softmax`, `gelu`
-//! - Pooling: `max_pool2d`, `avg_pool2d`
+//! - Pooling: `max_pool2d`
 //! - Convolution: `conv2d`, `conv2d_transpose`
-//! - Normalization: `batch_norm`, `layer_norm`
+//! - Normalization: `batch_norm`
 //! - Dropout: `dropout`
 //!
 //! ### Matrix Operations
@@ -285,8 +285,6 @@
 //! - **BLAS Integration**: Fast matrix operations via OxiBLAS (pure Rust)
 //! - **Zero-copy**: Efficient data handling with ndarray views
 //!
-//! Typical training speed: **0.11 sec/epoch** for MNIST MLP (2.7GHz Intel Core i5)
-//!
 //! ## 🔗 Integration
 //!
 //! - **scirs2-neural**: High-level neural network layers
@@ -294,29 +292,9 @@
 //! - **scirs2-optimize**: Optimization algorithms
 //! - **ndarray**: Core array library (re-exported)
 //!
-//! ## 📚 Comparison with PyTorch
-//!
-//! | Feature | PyTorch | scirs2-autograd |
-//! |---------|---------|-----------------|
-//! | Autodiff | ✅ | ✅ |
-//! | Dynamic Graphs | ✅ | ✅ |
-//! | GPU Support | ✅ | ✅ (v0.5.0) |
-//! | Type Safety | ❌ | ✅ |
-//! | Memory Safety | ⚠️ | ✅ |
-//! | Pure Rust | ❌ | ✅ |
-//!
-//! ## 🚀 v0.5.0 Features
-//!
-//! - **GPU Acceleration**: CUDA, Metal, OpenCL, WebGPU backends
-//! - **Higher-Order Derivatives**: Hessian-vector products, full Jacobians
-//! - **Memory Optimization**: Advanced checkpointing, memory pooling
-//! - **Graph Optimization**: CSE, operation fusion
-//! - **Distributed Training**: Data/model parallelism
-//! - **Symbolic Differentiation**: Analytical derivatives
-//!
 //! ## 🔒 Version
 //!
-//! Current version: **0.6.7**
+//! Current version: **0.6.8**
 
 #[allow(unused_imports)]
 // Re-export from scirs2-core for POLICY compliance

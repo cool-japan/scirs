@@ -4,13 +4,17 @@
 //! layers together in a linear sequence.
 
 use crate::error::{NeuralError, Result};
-use crate::layers::{Layer, ParamLayer};
+use crate::layers::Layer;
 use crate::losses::Loss;
 use crate::models::{History, Model, TrainingConfig};
 use crate::optimizers::Optimizer;
-use scirs2_core::ndarray::{Array, ScalarOperand};
+use scirs2_core::ndarray::{Array, Axis, IxDyn, ScalarOperand, Slice};
 use scirs2_core::numeric::{Float, FromPrimitive, NumAssign};
+use scirs2_core::random::rngs::StdRng;
+use scirs2_core::random::seq::SliceRandom;
+use scirs2_core::random::SeedableRng;
 use std::fmt::{Debug, Display};
+
 /// A sequential model that chains layers together in a linear sequence
 pub struct Sequential<F: Float + Debug + ScalarOperand + NumAssign + 'static> {
     layers: Vec<Box<dyn Layer<F> + Send + Sync>>,
@@ -101,14 +105,18 @@ impl<F: Float + Debug + ScalarOperand + FromPrimitive + Display + NumAssign + 's
         batch_size: usize,
     ) -> Result<Array<F, scirs2_core::ndarray::IxDyn>> {
         let inputshape = inputs.shape();
-        let num_samples = inputshape[0];
+        let num_samples = inputshape.first().copied().unwrap_or(0);
+        if batch_size == 0 || num_samples == 0 {
+            return Err(NeuralError::InvalidArgument(format!(
+                "Batches of {batch_size} rows from {num_samples} rows"
+            )));
+        }
         let mut outputs = Vec::new();
         for i in (0..num_samples).step_by(batch_size) {
             let end_idx = std::cmp::min(i + batch_size, num_samples);
             let batch = inputs
-                .slice(scirs2_core::ndarray::s![i..end_idx, ..])
-                .to_owned()
-                .into_dyn();
+                .slice_axis(Axis(0), Slice::from(i..end_idx))
+                .to_owned();
             let batch_output = self.forward(&batch)?;
             outputs.push(batch_output);
         }
@@ -131,91 +139,232 @@ impl<F: Float + Debug + ScalarOperand + FromPrimitive + Display + NumAssign + 's
     }
 
     /// Fit the model to training data
+    ///
+    /// Every epoch goes once through the training rows in batches of `config.batch_size` (the
+    /// last batch may be smaller) with one step of `optimizer` for each. The learning rate is
+    /// the optimizer's own; `config.learning_rate` is not used.
+    ///
+    /// `config.validation_split` takes the last rows of the data, which do not train. With
+    /// `config.shuffle` the order of the training rows changes from epoch to epoch, in the same
+    /// way in every run.
+    ///
+    /// The history gets, for every epoch, the mean over the training rows of the loss with which
+    /// they trained, and the loss of the validation rows after the epoch. Without validation
+    /// rows `val_loss` stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` for data without training rows, for different numbers of rows in
+    /// `x_train` and `y_train`, a batch size of zero, and a validation split outside of
+    /// `0.0..1.0` or so small that it takes no row; and the errors of [`Model::train_batch`].
     pub fn fit(
         &mut self,
-        x_train: &Array<F, scirs2_core::ndarray::IxDyn>,
-        y_train: &Array<F, scirs2_core::ndarray::IxDyn>,
+        x_train: &Array<F, IxDyn>,
+        y_train: &Array<F, IxDyn>,
         config: &TrainingConfig,
         loss_fn: &dyn Loss<F>,
         optimizer: &mut dyn Optimizer<F>,
     ) -> Result<()> {
-        let num_samples = x_train.shape()[0];
-        let val_split_idx = if config.validation_split > 0.0 {
-            ((1.0 - config.validation_split) * num_samples as f64) as usize
-        } else {
-            num_samples
+        let invalid = |message: String| Err(NeuralError::InvalidArgument(message));
+        let rows = |a: &Array<F, IxDyn>| a.shape().first().copied().unwrap_or(0);
+        let num_samples = rows(x_train);
+        if rows(y_train) != num_samples {
+            let targets = rows(y_train);
+            return invalid(format!(
+                "{num_samples} rows of data and {targets} of targets"
+            ));
+        }
+        if config.batch_size == 0 {
+            return invalid("The batch size is zero".to_string());
+        }
+        let split = config.validation_split;
+        if !(0.0..1.0).contains(&split) {
+            return invalid(format!("The validation split {split} is not in 0.0..1.0"));
+        }
+        // the small number is for products like 0.1 * 10.0 that come out a little below
+        let num_train = ((1.0 - split) * num_samples as f64 + 1e-9) as usize;
+        if num_train == 0 {
+            return invalid(format!("No rows to train with among {num_samples}"));
+        }
+        if split > 0.0 && num_train == num_samples {
+            return invalid(format!(
+                "The validation split {split} of {num_samples} rows is empty"
+            ));
+        }
+        let validation = (num_train < num_samples).then(|| {
+            let part = Slice::from(num_train..);
+            [x_train, y_train].map(|a| a.slice_axis(Axis(0), part).to_owned())
+        });
+
+        let modes: Vec<bool> = self.layers.iter().map(|l| l.is_training()).collect();
+        let result = self.fit_epochs(
+            [x_train, y_train],
+            num_train,
+            validation.as_ref(),
+            config,
+            loss_fn,
+            optimizer,
+        );
+        for (layer, mode) in self.layers.iter_mut().zip(modes) {
+            layer.set_training(mode);
+        }
+        result
+    }
+
+    fn set_training(&mut self, training: bool) {
+        for layer in &mut self.layers {
+            layer.set_training(training);
+        }
+    }
+
+    fn fit_epochs(
+        &mut self,
+        [x, y]: [&Array<F, IxDyn>; 2],
+        num_train: usize,
+        validation: Option<&[Array<F, IxDyn>; 2]>,
+        config: &TrainingConfig,
+        loss_fn: &dyn Loss<F>,
+        optimizer: &mut dyn Optimizer<F>,
+    ) -> Result<()> {
+        let float = |n: usize| {
+            F::from_usize(n).ok_or_else(|| NeuralError::ComputationError(format!("{n} as a float")))
         };
-        // Split data into training and validation sets
-        let (x_train_split, x_val) = if config.validation_split > 0.0 {
-            let x_train_split = x_train
-                .slice(scirs2_core::ndarray::s![0..val_split_idx, ..])
-                .to_owned()
-                .into_dyn();
-            let x_val = x_train
-                .slice(scirs2_core::ndarray::s![val_split_idx.., ..])
-                .to_owned()
-                .into_dyn();
-            (x_train_split, Some(x_val))
-        } else {
-            (x_train.clone(), None)
-        };
-        let (y_train_split, y_val) = if config.validation_split > 0.0 {
-            let y_train_split = y_train
-                .slice(scirs2_core::ndarray::s![0..val_split_idx, ..])
-                .to_owned()
-                .into_dyn();
-            let y_val = y_train
-                .slice(scirs2_core::ndarray::s![val_split_idx.., ..])
-                .to_owned()
-                .into_dyn();
-            (y_train_split, Some(y_val))
-        } else {
-            (y_train.clone(), None)
-        };
-        // Training loop
+        let mut order: Vec<usize> = (0..num_train).collect();
         for epoch in 0..config.epochs {
-            let mut epoch_loss = F::zero();
-            let num_batches = x_train_split.shape()[0].div_ceil(config.batch_size);
-            // Training phase
-            for i in 0..num_batches {
-                let start_idx = i * config.batch_size;
-                let end_idx =
-                    std::cmp::min(start_idx + config.batch_size, x_train_split.shape()[0]);
-                let batch_x = x_train_split
-                    .slice(scirs2_core::ndarray::s![start_idx..end_idx, ..])
-                    .to_owned()
-                    .into_dyn();
-                let batch_y = y_train_split
-                    .slice(scirs2_core::ndarray::s![start_idx..end_idx, ..])
-                    .to_owned()
-                    .into_dyn();
-                let batch_loss = self.train_batch(&batch_x, &batch_y, loss_fn, optimizer)?;
-                epoch_loss += batch_loss;
+            if config.shuffle {
+                // a further call of `fit` goes on with other orders
+                let mut rng = StdRng::seed_from_u64(self.history.train_loss.len() as u64);
+                order.shuffle(&mut rng);
             }
-            let avg_train_loss =
-                epoch_loss / F::from_usize(num_batches).unwrap_or_else(|| F::one());
-            self.history.train_loss.push(avg_train_loss);
-            // Validation phase
-            if let (Some(x_val), Some(y_val)) = (&x_val, &y_val) {
+            self.set_training(true);
+            let mut sum = F::zero();
+            for batch in order.chunks(config.batch_size) {
+                let (batch_x, batch_y) = (x.select(Axis(0), batch), y.select(Axis(0), batch));
+                let loss = self.train_batch(&batch_x, &batch_y, loss_fn, optimizer)?;
+                sum += loss * float(batch.len())?;
+            }
+            let train_loss = sum / float(num_train)?;
+            self.history.train_loss.push(train_loss);
+            if let Some([x_val, y_val]) = validation {
+                self.set_training(false);
                 let val_loss = self.evaluate(x_val, y_val, loss_fn)?;
                 self.history.val_loss.push(val_loss);
-            } else {
-                // If no validation split, use training loss as validation loss
-                self.history.val_loss.push(avg_train_loss);
             }
 
             if config.verbose > 0 {
+                let validation = match (validation, self.history.val_loss.last()) {
+                    (Some(_), Some(loss)) => format!(" - val_loss: {loss:.4}"),
+                    _ => String::new(),
+                };
                 println!(
-                    "Epoch {}/{} - loss: {:.4}",
+                    "Epoch {}/{} - loss: {train_loss:.4}{validation}",
                     epoch + 1,
-                    config.epochs,
-                    avg_train_loss
+                    config.epochs
                 );
             }
         }
-
         Ok(())
     }
+
+    /// One step of the optimizer with the gradients of the last backward pass
+    ///
+    /// `reached` tells for every layer whether a gradient other than zero arrived at its output.
+    fn step(&mut self, reached: &[bool], optimizer: &mut dyn Optimizer<F>) -> Result<()> {
+        // Nothing changes before all gradients are known.
+        let mut plans = Vec::with_capacity(self.layers.len());
+        for (index, layer) in self.layers.iter_mut().enumerate() {
+            plans.push(plan(layer.as_mut(), reached[index]).map_err(|reason| {
+                let name = layer.layer_type();
+                NeuralError::TrainingError(format!("Layer {index} ({name}) {reason}"))
+            })?);
+        }
+
+        let mut params = Vec::new();
+        let mut gradients = Vec::new();
+        for (old, new) in plans.iter().flatten() {
+            params.extend(old.iter().cloned());
+            gradients.extend(new.iter().cloned());
+        }
+        if !params.is_empty() {
+            optimizer.update(&mut params, &gradients)?;
+        }
+
+        let mut rest = &params[..];
+        for (layer, plan) in self.layers.iter_mut().zip(&plans) {
+            match plan {
+                Some((old, _)) => {
+                    let (own, others) = rest.split_at(old.len());
+                    rest = others;
+                    // Some layers add up gradients until `update`; a rate of zero clears them.
+                    layer.update(F::zero())?;
+                    layer.set_params(own)?;
+                }
+                None => layer.update(optimizer.get_learning_rate())?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Parameters of a layer and their gradients
+type Parameters<F> = (Vec<Array<F, IxDyn>>, Vec<Array<F, IxDyn>>);
+
+fn same<F: Float>(a: &[Array<F, IxDyn>], b: &[Array<F, IxDyn>]) -> bool {
+    let equal = |(x, y): (&F, &F)| x == y || (x.is_nan() && y.is_nan());
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| a.shape() == b.shape() && a.iter().zip(b).all(equal))
+}
+
+/// How a layer takes part in a step: with its parameters and gradients for the optimizer, or, as
+/// `None`, through its own `update`. The error is the end of the sentence "Layer ...".
+fn plan<F: Float + Debug + ScalarOperand + NumAssign>(
+    layer: &mut dyn Layer<F>,
+    reached: bool,
+) -> std::result::Result<Option<Parameters<F>>, String> {
+    let params = layer.params();
+    if params.is_empty() {
+        return match layer.parameter_count() {
+            0 => Ok(None),
+            n => Err(format!(
+                "has {n} parameters and does not give access to them, so it cannot be trained here"
+            )),
+        };
+    }
+    // Does the layer take new parameters? The default of the trait ignores them.
+    let moved: Vec<_> = params.iter().map(|p| p.mapv(|x| x + F::one())).collect();
+    let settable = layer.set_params(&moved).is_ok() && same(&layer.params(), &moved);
+    if settable {
+        layer.set_params(&params).map_err(|e| e.to_string())?;
+    } else if !same(&layer.params(), &params) {
+        // a container with layers of both kinds
+        layer.set_params(&params).map_err(|e| e.to_string())?;
+    }
+
+    let gradients = layer.gradients();
+    let complete = gradients.len() == params.len()
+        && gradients
+            .iter()
+            .zip(&params)
+            .all(|(g, p)| g.shape() == p.shape());
+    if settable && complete {
+        return Ok(Some((params, gradients)));
+    }
+    if !settable {
+        return Ok(None);
+    }
+    // A step of gradient descent with the rate one from zero shows the gradient.
+    let zeros: Vec<_> = params.iter().map(|p| Array::zeros(p.raw_dim())).collect();
+    layer.set_params(&zeros).map_err(|e| e.to_string())?;
+    let updated = layer.update(F::one());
+    let gradients: Vec<_> = layer.params().iter().map(|p| p.mapv(|x| -x)).collect();
+    layer.set_params(&params).map_err(|e| e.to_string())?;
+    updated.map_err(|e| e.to_string())?;
+    if reached && gradients.iter().flatten().all(|g| g.is_zero()) {
+        return Err("has parameters, but neither gradients nor an `update` that uses them".into());
+    }
+    Ok(Some((params, gradients)))
 }
 
 impl<F: Float + Debug + ScalarOperand + FromPrimitive + Display + NumAssign + 'static> Model<F>
@@ -263,6 +412,16 @@ impl<F: Float + Debug + ScalarOperand + FromPrimitive + Display + NumAssign + 's
         }
         Ok(())
     }
+    /// Forward pass, backward pass and one step of the optimizer; returns the loss before the step
+    ///
+    /// The optimizer gets the parameters of all layers that report them ([`Layer::params`]) and
+    /// accept new ones ([`Layer::set_params`]). A layer that does not is trained by its own
+    /// [`Layer::update`], which is gradient descent, with the learning rate of the optimizer.
+    ///
+    /// # Errors
+    ///
+    /// `TrainingError`, before any parameter changes, for a layer that says that it has
+    /// parameters but offers no way to train them.
     fn train_batch(
         &mut self,
         inputs: &Array<F, scirs2_core::ndarray::IxDyn>,
@@ -289,7 +448,10 @@ impl<F: Float + Debug + ScalarOperand + FromPrimitive + Display + NumAssign + 's
         // Backward pass to compute gradients
         let loss_grad = loss_fn.backward(predictions, targets)?;
         let mut grad_input = loss_grad;
-        for (i, layer) in self.layers.iter_mut().enumerate().rev() {
+        // whether a gradient other than zero arrived at the output of a layer
+        let mut output_gradients = vec![false; self.layers.len()];
+        for (i, layer) in self.layers.iter().enumerate().rev() {
+            output_gradients[i] = grad_input.iter().any(|g| !g.is_zero());
             let layer_input = if i > 0 {
                 &self.layer_outputs[i - 1]
             } else {
@@ -297,43 +459,7 @@ impl<F: Float + Debug + ScalarOperand + FromPrimitive + Display + NumAssign + 's
             };
             grad_input = layer.backward(layer_input, &grad_input)?;
         }
-        // Update parameters using optimizer
-        let mut all_params = Vec::new();
-        let mut all_grads = Vec::new();
-        let mut param_layers = Vec::new();
-        // First, collect all parameters and gradients
-        for (i, layer) in self.layers.iter().enumerate() {
-            // Need to use concrete type instead of dyn trait for downcasting
-            // Try to use concrete implementations
-            if let Some(param_layer) = layer
-                .as_any()
-                .downcast_ref::<Box<dyn ParamLayer<F> + Send + Sync>>()
-            {
-                param_layers.push(i);
-                for param in param_layer.get_parameters() {
-                    all_params.push(param.clone());
-                }
-                for grad in param_layer.get_gradients() {
-                    all_grads.push(grad.clone());
-                }
-            }
-        }
-        optimizer.update(&mut all_params, &all_grads)?;
-        // Update the layers with the optimized parameters
-        let mut param_idx = 0;
-        for i in param_layers {
-            if let Some(param_layer) = self.layers[i]
-                .as_any_mut()
-                .downcast_mut::<Box<dyn ParamLayer<F> + Send + Sync>>()
-            {
-                let num_params = param_layer.get_parameters().len();
-                if param_idx + num_params <= all_params.len() {
-                    let layer_params = all_params[param_idx..param_idx + num_params].to_vec();
-                    param_layer.set_parameters(layer_params)?;
-                    param_idx += num_params;
-                }
-            }
-        }
+        self.step(&output_gradients, optimizer)?;
         Ok(loss)
     }
     fn predict(

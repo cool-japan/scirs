@@ -271,9 +271,9 @@ impl QuasiMonteCarloSampler {
     pub fn halton(dimensions: usize) -> Self {
         Self {
             sobol: None,
-            halton: Some(HaltonGenerator::new(
-                &(2u32..2u32 + dimensions as u32).collect::<Vec<_>>(),
-            )),
+            halton: Some(HaltonGenerator::new(&HaltonGenerator::generate_primes(
+                dimensions,
+            ))),
             lhs: None,
             dimensions,
         }

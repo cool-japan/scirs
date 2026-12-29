@@ -226,30 +226,28 @@ fn demo_comprehensive_reduction_operations(
         );
 
         // Test all reduction operations
-        let reductions = [
-            ("sum_reduce", "Sum"),
-            ("min_reduce", "Min"),
-            ("max_reduce", "Max"),
-            ("mean_reduce", "Mean"),
+        type Fold = fn(f32, f32) -> f32;
+        let reductions: [(&str, &str, Fold); 3] = [
+            ("sum_reduce", "Sum", |a, b| a + b),
+            ("min_reduce", "Min", f32::min),
+            ("max_reduce", "Max", f32::max),
         ];
 
-        for (kernel_name, op_name) in reductions {
+        for (kernel_name, op_name, fold) in reductions {
             if let Ok(kernel) = ctx.get_kernel(kernel_name) {
-                let output_buffer = ctx.create_buffer::<f32>(1);
+                // A work group takes 512 elements and writes one partial result
+                let work_groups = size.div_ceil(512);
+                let output_buffer = ctx.create_buffer::<f32>(work_groups);
 
                 kernel.set_buffer("input", &input_buffer);
                 kernel.set_buffer("output", &output_buffer);
                 kernel.set_u32("n", *size as u32);
 
-                if kernel_name == "mean_reduce" {
-                    kernel.set_u32("total_elements", *size as u32);
+                kernel.dispatch([work_groups as u32, 1, 1]);
+
+                if let Some(result) = output_buffer.to_vec().into_iter().reduce(fold) {
+                    println!("   GPU {}: {:.4}", op_name, result);
                 }
-
-                let work_groups = (*size as u32).div_ceil(512);
-                kernel.dispatch([work_groups, 1, 1]);
-
-                let result = output_buffer.to_vec();
-                println!("   GPU {}: {:.4}", op_name, result[0]);
             }
         }
     }
@@ -410,7 +408,7 @@ fn demo_transform_operations(ctx: &GpuContext) -> Result<(), Box<dyn std::error:
         let output_buffer = ctx.create_buffer::<f32>(output_length);
 
         kernel.set_buffer("input", &signal_buffer);
-        kernel.set_buffer("kernel", &kernel_buffer);
+        kernel.set_buffer("kernel_data", &kernel_buffer);
         kernel.set_buffer("output", &output_buffer);
         kernel.set_u32("input_length", signal_length as u32);
         kernel.set_u32("kernel_length", kernel_length as u32);
@@ -465,7 +463,7 @@ fn demo_transform_operations(ctx: &GpuContext) -> Result<(), Box<dyn std::error:
         let output_buffer = ctx.create_buffer::<f32>(output_height * output_width);
 
         kernel.set_buffer("input", &input_buffer);
-        kernel.set_buffer("kernel", &kernel_buffer);
+        kernel.set_buffer("kernel_data", &kernel_buffer);
         kernel.set_buffer("output", &output_buffer);
         kernel.set_u32("batch_size", batch_size as u32);
         kernel.set_u32("in_channels", in_channels as u32);

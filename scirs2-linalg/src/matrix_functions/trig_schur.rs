@@ -1,24 +1,17 @@
-//! Matrix trigonometric and hyperbolic functions via Schur decomposition
+//! Matrix trigonometric and hyperbolic functions, and functions given by a closure
 //!
-//! Provides numerically accurate implementations using Schur decomposition
-//! + pointwise computation on the quasi-triangular factor, as an alternative
-//!   to the truncated Taylor series in `trigonometric.rs` and `hyperbolic.rs`.
+//! - `sinm_schur`  / `cosm_schur`  / `tanm_schur` and `sinhm_schur` / `coshm_schur` /
+//!   `tanhm_schur`: other names of the functions in [`trigonometric`](super::trigonometric) and
+//!   [`hyperbolic`](super::hyperbolic). They do not use the recurrence of Parlett any more, which
+//!   fails for close eigenvalues and needs complex arithmetic for complex ones
+//! - [`apply_schur`]: any function of real numbers, for matrices with real eigenvalues
 //!
-//! # Available functions
+//! # Algorithm of `apply_schur`
 //!
-//! - `sinm_schur`  / `cosm_schur`  / `tanm_schur`   - trigonometric via Schur
-//! - `sinhm_schur` / `coshm_schur` / `tanhm_schur`  - hyperbolic via Schur
-//!
-//! # Algorithm
-//!
-//! The Schur method computes sin(A) (and similarly for other functions) by:
-//!   1. Compute Schur decomposition A = Q T Q^T
+//!   1. Compute the Schur decomposition A = Q T Q*
 //!   2. Apply the scalar function to each diagonal entry of T
-//!   3. Propagate super-diagonal corrections via the Sylvester recurrence
-//!   4. Back-transform: f(A) = Q f(T) Q^T
-//!
-//! This is significantly more accurate for non-normal matrices than the
-//! direct Taylor series, since it avoids cancellation errors.
+//!   3. Compute the entries above the diagonal with the recurrence of Parlett
+//!   4. Back-transform: f(A) = Q f(T) Q*
 //!
 //! # References
 //!
@@ -27,9 +20,10 @@
 //! - Parlett, B.N. (1974). "Computation of Functions of Triangular Matrices."
 //!   EECS Memorandum UCB/ERL M74/49.
 
+use super::kernel::evaluate;
 use crate::error::{LinalgError, LinalgResult};
 use scirs2_core::ndarray::{Array2, ArrayView2, ScalarOperand};
-use scirs2_core::numeric::{Float, NumAssign};
+use scirs2_core::numeric::{matrix_functions as kernel, Complex64, Float, NumAssign};
 use std::iter::Sum;
 
 // ---------------------------------------------------------------------------
@@ -45,6 +39,7 @@ impl<T> TrigFloat for T where T: Float + NumAssign + Sum + ScalarOperand + Send 
 // ---------------------------------------------------------------------------
 
 /// Dense square matrix multiplication.
+#[cfg(test)]
 fn matmul_nn<F: TrigFloat>(a: &Array2<F>, b: &Array2<F>) -> Array2<F> {
     let n = a.nrows();
     let mut c = Array2::<F>::zeros((n, n));
@@ -62,122 +57,71 @@ fn matmul_nn<F: TrigFloat>(a: &Array2<F>, b: &Array2<F>) -> Array2<F> {
     c
 }
 
-/// Solve the upper-triangular Sylvester equation T S + S D = C for upper-triangular S.
-/// Here T and D are upper-triangular diagonal matrices (only diags matter for this recurrence).
-/// Used to propagate off-diagonal corrections in the Parlett method.
+/// Applies a function of real numbers to a matrix through its Schur form.
 ///
-/// More precisely, this computes the super-diagonal entries of the upper-triangular
-/// f(T) matrix using Parlett's recurrence for f(T)_{ij} where j > i.
-fn parlett_recurrence<F: TrigFloat>(
-    t: &Array2<F>,
-    f_diag: &[F],
-    n: usize,
-    scalar_fn: fn(F) -> F,
-) -> Array2<F> {
-    // We work on the divided differences of f.
-    // For f applied to upper-triangular T:
-    //   f(T)_{ii} = f(t_{ii})
-    //   f(T)_{ij} for j > i satisfies the Sylvester-like recurrence:
-    //     (t_{jj} - t_{ii}) f(T)_{ij} = f(T)_{ii} t_{ij} - t_{ij} f(T)_{jj}
-    //                                   + sum_{k=i+1}^{j-1} (f(T)_{ik} t_{kj} - t_{ik} f(T)_{kj})
-    //
-    //   When t_{ii} ≈ t_{jj} (coalescent eigenvalues), the divided difference
-    //   [f; t_{ii}, t_{jj}] → f'(t_{ii}), so f(T)_{ij} → f'(t_{ii}) * t_{ij}  (for adjacent pair).
-    //   For the general case we compute the inner sum as well.
-    //
-    // Reference: Higham (2008), "Functions of Matrices", §4.6.
-    let mut ft = Array2::<F>::zeros((n, n));
-
-    // Diagonal
-    for i in 0..n {
-        ft[[i, i]] = f_diag[i];
-    }
-
-    let thresh = F::epsilon() * F::from(100.0).unwrap_or(F::one());
-
-    // Super-diagonal columns (column-wise for cache locality)
-    for j in 1..n {
-        for i in (0..j).rev() {
-            let fii = ft[[i, i]];
-            let fjj = ft[[j, j]];
-            let tij = t[[i, j]];
-            let denom = t[[j, j]] - t[[i, i]];
-
-            let mut inner_sum = F::zero();
-            for k in (i + 1)..j {
-                inner_sum = inner_sum + ft[[i, k]] * t[[k, j]] - t[[i, k]] * ft[[k, j]];
-            }
-
-            if denom.abs() < thresh {
-                // Coalescent eigenvalues: use the first divided difference f'(t_{ii}).
-                // Computed via symmetric finite differences for accuracy.
-                let f_prime = numerical_derivative(scalar_fn, t[[i, i]]);
-                ft[[i, j]] = f_prime * tij + inner_sum;
-            } else {
-                let numer = (fii - fjj) * tij + inner_sum;
-                ft[[i, j]] = numer / denom;
-            }
-        }
-    }
-
-    ft
-}
-
-/// Numerically differentiate `f` at `x` using a symmetric finite difference.
-///
-/// Used for the Parlett recurrence when two eigenvalues coincide (degenerate case).
-fn numerical_derivative<F: TrigFloat>(f: fn(F) -> F, x: F) -> F {
-    // Step h ≈ eps^(1/3) * max(1, |x|) gives O(eps^(2/3)) error in the derivative
-    let h = F::from(1e-5).unwrap_or(F::epsilon()) * (F::one() + x.abs());
-    (f(x + h) - f(x - h)) / (F::from(2.0).unwrap_or(F::one()) * h)
-}
-
-/// Generic Schur-based matrix function computation.
-///
-/// Computes f(A) using:
-///   1. A = Q T Q^T (Schur decomposition)
-///   2. f(T) via Parlett recurrence on upper-triangular T
-///   3. f(A) = Q f(T) Q^T
-///
-/// This is the internal implementation; use the public `schur_apply` for external calls.
+/// Symmetric matrices need the function at the eigenvalues only. For others the recurrence of
+/// Parlett divides by differences of eigenvalues; if two of them are too close, or if some are
+/// not real, the function on the real line does not determine the result, or not accurately, and
+/// this returns an error.
 fn schur_function<F: TrigFloat>(
     a: &ArrayView2<F>,
     scalar_fn: fn(F) -> F,
     name: &str,
 ) -> LinalgResult<Array2<F>> {
+    let value = |x: f64| -> LinalgResult<Complex64> {
+        F::from(x)
+            .and_then(|x| scalar_fn(x).to_f64())
+            .filter(|y| y.is_finite())
+            .map(|y| Complex64::new(y, 0.0))
+            .ok_or_else(|| {
+                LinalgError::DomainError(format!("{name}: no finite value at the eigenvalue {x}"))
+            })
+    };
     let n = a.nrows();
-    if a.ncols() != n {
-        return Err(LinalgError::ShapeError(format!(
-            "{name}: matrix must be square"
+    let symmetric = a.ncols() == n && a.indexed_iter().all(|((i, j), x)| *x == a[[j, i]]);
+    let wide = a.mapv(|x| Complex64::new(x.to_f64().unwrap_or(f64::NAN), 0.0));
+    let (q, t) = kernel::complex_schur(&wide.view())?;
+    let size = t.iter().fold(0.0_f64, |m, z| m.max(z.norm()));
+    if t.diag()
+        .iter()
+        .any(|z| z.im.abs() > 1e-12 * n as f64 * size)
+    {
+        return Err(LinalgError::DomainError(format!(
+            "{name}: the matrix has eigenvalues that are not real"
         )));
     }
-    if n == 0 {
-        return Ok(Array2::<F>::zeros((0, 0)));
+    let mut f = Array2::<Complex64>::zeros((n, n));
+    for j in 0..n {
+        f[[j, j]] = value(t[[j, j]].re)?;
+        if symmetric {
+            continue;
+        }
+        for i in (0..j).rev() {
+            let gap = t[[i, i]] - t[[j, j]];
+            let mut sum = t[[i, j]] * (f[[i, i]] - f[[j, j]]);
+            for k in i + 1..j {
+                sum += f[[i, k]] * t[[k, j]] - t[[i, k]] * f[[k, j]];
+            }
+            if (i..j).all(|k| t[[i, k + 1]].norm() == 0.0) {
+                // row i is zero up to column j, and so is its function
+                continue;
+            }
+            if gap.norm() <= 1e-6 * size {
+                return Err(LinalgError::NotImplementedError(format!(
+                    "{name}: the matrix is not symmetric and has two eigenvalues near {}",
+                    t[[i, i]].re
+                )));
+            }
+            f[[i, j]] = sum / gap;
+        }
     }
-    if n == 1 {
-        let mut result = Array2::<F>::zeros((1, 1));
-        result[[0, 0]] = scalar_fn(a[[0, 0]]);
-        return Ok(result);
-    }
-
-    // Schur decomposition A = Q T Q^T
-    let (q, t) = crate::decomposition::schur(a)?;
-
-    // Apply scalar function to diagonal
-    let f_diag: Vec<F> = (0..n).map(|i| scalar_fn(t[[i, i]])).collect();
-
-    // Propagate via Parlett recurrence (pass scalar_fn for derivative estimation)
-    let ft = parlett_recurrence(&t, &f_diag, n, scalar_fn);
-
-    // Back-transform: f(A) = Q f(T) Q^T
-    Ok(q.dot(&ft).dot(&q.t()))
+    let x = q.dot(&f).dot(&q.t().mapv(|z| z.conj()));
+    Ok(x.mapv(|z| F::from(z.re).unwrap_or_else(F::nan)))
 }
 
 /// Public entry point: apply a scalar function f to a matrix via Schur decomposition.
 ///
-/// This is a general-purpose helper that lets other modules (e.g. `trigonometric.rs`)
-/// apply arbitrary scalar functions to matrices without exposing the internal
-/// `schur_function` helper.
+/// The same function as [`apply_schur`].
 ///
 /// # Arguments
 /// * `a`         - Input square matrix
@@ -197,8 +141,7 @@ pub fn schur_apply<F: TrigFloat>(
 
 /// Compute the matrix sine via Schur decomposition.
 ///
-/// Uses the Parlett recurrence on the Schur form for numerically stable
-/// computation: sin(A) = Q * sin(T) * Q^T where A = Q T Q^T.
+/// The same function as [`sinm`](super::sinm).
 ///
 /// # Arguments
 /// * `a` - Input square matrix
@@ -219,13 +162,12 @@ pub fn schur_apply<F: TrigFloat>(
 /// assert!(s[[1, 1]].abs() < 1e-12);
 /// ```
 pub fn sinm_schur<F: TrigFloat>(a: &ArrayView2<F>) -> LinalgResult<Array2<F>> {
-    schur_function(a, |x: F| x.sin(), "sinm_schur")
+    evaluate(a, kernel::sinm)
 }
 
 /// Compute the matrix cosine via Schur decomposition.
 ///
-/// Uses the Parlett recurrence on the Schur form for numerically stable
-/// computation: cos(A) = Q * cos(T) * Q^T where A = Q T Q^T.
+/// The same function as [`cosm`](super::cosm).
 ///
 /// # Arguments
 /// * `a` - Input square matrix
@@ -246,13 +188,12 @@ pub fn sinm_schur<F: TrigFloat>(a: &ArrayView2<F>) -> LinalgResult<Array2<F>> {
 /// assert!((c[[1, 1]] - 1.0).abs() < 1e-12);
 /// ```
 pub fn cosm_schur<F: TrigFloat>(a: &ArrayView2<F>) -> LinalgResult<Array2<F>> {
-    schur_function(a, |x: F| x.cos(), "cosm_schur")
+    evaluate(a, kernel::cosm)
 }
 
 /// Compute the matrix tangent via Schur decomposition.
 ///
-/// Computed as tan(A) = sin(A) * cos(A)^{-1} using the Schur-based
-/// sin and cos implementations.
+/// The same function as [`tanm`](super::tanm).
 ///
 /// # Arguments
 /// * `a` - Input square matrix (cos(A) must be invertible)
@@ -272,19 +213,7 @@ pub fn cosm_schur<F: TrigFloat>(a: &ArrayView2<F>) -> LinalgResult<Array2<F>> {
 /// assert!(t[[0, 0]].abs() < 1e-12);
 /// ```
 pub fn tanm_schur<F: TrigFloat>(a: &ArrayView2<F>) -> LinalgResult<Array2<F>> {
-    let n = a.nrows();
-    if a.ncols() != n {
-        return Err(LinalgError::ShapeError(
-            "tanm_schur: matrix must be square".into(),
-        ));
-    }
-
-    let sin_a = sinm_schur(a)?;
-    let cos_a = cosm_schur(a)?;
-
-    // tan(A) = sin(A) * cos(A)^{-1} = solve(cos(A)^T, sin(A)^T)^T
-    // Equivalently: solve the system cos(A) X = sin(A)
-    crate::solve::solve_multiple(&cos_a.view(), &sin_a.view(), None)
+    evaluate(a, kernel::tanm)
 }
 
 // ---------------------------------------------------------------------------
@@ -293,8 +222,7 @@ pub fn tanm_schur<F: TrigFloat>(a: &ArrayView2<F>) -> LinalgResult<Array2<F>> {
 
 /// Compute the matrix hyperbolic sine via Schur decomposition.
 ///
-/// Uses the Parlett recurrence on the Schur form:
-/// sinh(A) = Q * sinh(T) * Q^T where A = Q T Q^T.
+/// The same function as [`sinhm`](super::sinhm).
 ///
 /// # Arguments
 /// * `a` - Input square matrix
@@ -313,13 +241,12 @@ pub fn tanm_schur<F: TrigFloat>(a: &ArrayView2<F>) -> LinalgResult<Array2<F>> {
 /// assert!(s[[0, 0]].abs() < 1e-12);
 /// ```
 pub fn sinhm_schur<F: TrigFloat>(a: &ArrayView2<F>) -> LinalgResult<Array2<F>> {
-    schur_function(a, |x: F| x.sinh(), "sinhm_schur")
+    evaluate(a, kernel::sinhm)
 }
 
 /// Compute the matrix hyperbolic cosine via Schur decomposition.
 ///
-/// Uses the Parlett recurrence on the Schur form:
-/// cosh(A) = Q * cosh(T) * Q^T where A = Q T Q^T.
+/// The same function as [`coshm`](super::coshm).
 ///
 /// # Arguments
 /// * `a` - Input square matrix
@@ -340,13 +267,12 @@ pub fn sinhm_schur<F: TrigFloat>(a: &ArrayView2<F>) -> LinalgResult<Array2<F>> {
 /// assert!((c[[1, 1]] - 1.0).abs() < 1e-12);
 /// ```
 pub fn coshm_schur<F: TrigFloat>(a: &ArrayView2<F>) -> LinalgResult<Array2<F>> {
-    schur_function(a, |x: F| x.cosh(), "coshm_schur")
+    evaluate(a, kernel::coshm)
 }
 
 /// Compute the matrix hyperbolic tangent via Schur decomposition.
 ///
-/// Computed as tanh(A) = sinh(A) * cosh(A)^{-1} using the Schur-based
-/// sinh and cosh implementations.
+/// The same function as [`tanhm`](super::tanhm).
 ///
 /// # Arguments
 /// * `a` - Input square matrix (cosh(A) must be invertible)
@@ -366,18 +292,7 @@ pub fn coshm_schur<F: TrigFloat>(a: &ArrayView2<F>) -> LinalgResult<Array2<F>> {
 /// assert!(t[[0, 0]].abs() < 1e-12);
 /// ```
 pub fn tanhm_schur<F: TrigFloat>(a: &ArrayView2<F>) -> LinalgResult<Array2<F>> {
-    let n = a.nrows();
-    if a.ncols() != n {
-        return Err(LinalgError::ShapeError(
-            "tanhm_schur: matrix must be square".into(),
-        ));
-    }
-
-    let sinh_a = sinhm_schur(a)?;
-    let cosh_a = coshm_schur(a)?;
-
-    // tanh(A) = sinh(A) * cosh(A)^{-1}
-    crate::solve::solve_multiple(&cosh_a.view(), &sinh_a.view(), None)
+    evaluate(a, kernel::tanhm)
 }
 
 // ---------------------------------------------------------------------------
@@ -390,6 +305,12 @@ pub fn tanhm_schur<F: TrigFloat>(a: &ArrayView2<F>) -> LinalgResult<Array2<F>> {
 ///   1. Compute Schur decomposition A = Q T Q^T
 ///   2. Compute f(T) via the recurrence for upper-triangular matrices
 ///   3. f(A) = Q f(T) Q^T
+///
+/// # Errors
+///
+/// If the matrix has eigenvalues that are not real or at which `f` is not finite, if it is not
+/// symmetric and has two eigenvalues that are (nearly) equal, which would need derivatives of
+/// `f`, or if it is not square or not finite.
 ///
 /// # Arguments
 /// * `a`   - Input square matrix
@@ -429,10 +350,7 @@ pub fn apply_schur<F: TrigFloat>(
 /// Using the formula:
 ///   exp(iA) = cos(A) + i * sin(A)  (for real A, taken formally)
 ///
-/// This is implemented via the doubled-up trick with the augmented real system:
-///   exp([[0, -A], [A, 0]]) = [[cos(A), sin(A)], [-sin(A), cos(A)]]
-///
-/// which is equivalent since \[\[0,-1\],\[1,0\]\] is a representation of i.
+/// The results are those of [`cosm`](super::cosm) and [`sinm`](super::sinm).
 ///
 /// # Arguments
 /// * `a` - Input square n x n real matrix
@@ -452,218 +370,7 @@ pub fn apply_schur<F: TrigFloat>(
 /// assert!((sin_a[[0, 0]] - 0.5_f64.sin()).abs() < 1e-10);
 /// ```
 pub fn sincos_expm<F: TrigFloat>(a: &ArrayView2<F>) -> LinalgResult<(Array2<F>, Array2<F>)> {
-    let n = a.nrows();
-    if a.ncols() != n {
-        return Err(LinalgError::ShapeError(
-            "sincos_expm: matrix must be square".into(),
-        ));
-    }
-
-    // Compute cos(A) and sin(A) simultaneously using the doubled real system.
-    //
-    // The identity exp([[0,-A],[A,0]]) = [[cos(A), -sin(A)],[sin(A), cos(A)]] holds
-    // for SYMMETRIC A (where [[0,-A],[A,0]] is skew-symmetric and real exp gives cosines).
-    //
-    // For general A we fall back to two independent Schur-based evaluations.
-    // This is still efficient as both share the same Schur decomposition of A.
-    //
-    // A future optimization could use a single 2n×2n Schur decomposition, but
-    // correctness takes priority here.
-
-    // First check if A is symmetric (so the doubled-system trick is valid)
-    let is_symmetric = {
-        let mut sym = true;
-        'outer: for i in 0..n {
-            for j in (i + 1)..n {
-                if (a[[i, j]] - a[[j, i]]).abs() > F::epsilon() * F::from(10.0).unwrap_or(F::one())
-                {
-                    sym = false;
-                    break 'outer;
-                }
-            }
-        }
-        sym
-    };
-
-    if is_symmetric {
-        // For symmetric A, use the doubled-up augmented matrix trick.
-        // aug = [[0,-A],[A,0]] is skew-symmetric, so exp(aug) is an orthogonal matrix.
-        let n2 = 2 * n;
-        let mut aug = Array2::<F>::zeros((n2, n2));
-        for i in 0..n {
-            for j in 0..n {
-                aug[[i, j + n]] = -a[[i, j]]; // top-right: -A
-                aug[[i + n, j]] = a[[i, j]]; // bottom-left: A
-            }
-        }
-
-        let exp_aug = crate::matrix_functions::pade::pade_expm(&aug.view())?;
-
-        // For skew-symmetric aug: exp_aug = [[cos(A), -sin(A)], [sin(A), cos(A)]]
-        let mut cos_a = Array2::<F>::zeros((n, n));
-        let mut sin_a = Array2::<F>::zeros((n, n));
-        for i in 0..n {
-            for j in 0..n {
-                cos_a[[i, j]] = exp_aug[[i, j]]; // top-left
-                sin_a[[i, j]] = exp_aug[[i + n, j]]; // bottom-left
-            }
-        }
-        Ok((cos_a, sin_a))
-    } else {
-        // For non-symmetric A (possibly with complex eigenvalues), use eigendecomposition.
-        // A = V D V^{-1}  =>  f(A) = V f(D) V^{-1}
-        // f(D) is diagonal with f(lambda_k) on the diagonal.
-        // We take the real part of the result (which is real for real-analytic functions
-        // applied to matrices whose complex eigenvalues come in conjugate pairs).
-        sincos_via_eig(a, n)
-    }
-}
-
-/// Compute sin(A) and cos(A) via eigendecomposition for matrices with complex eigenvalues.
-///
-/// Uses `A = V D V^{-1}`, computes `cos(A) = V cos(D) V^{-1}` and `sin(A) = V sin(D) V^{-1}`.
-fn sincos_via_eig<F: TrigFloat>(
-    a: &ArrayView2<F>,
-    n: usize,
-) -> LinalgResult<(Array2<F>, Array2<F>)> {
-    use scirs2_core::numeric::Complex;
-
-    // Compute eigendecomposition: (eigenvalues, eigenvectors)
-    let (eigenvals, eigenvecs) = crate::eigen::eig(a, None)?;
-
-    // Apply cos and sin to eigenvalues (complex)
-    let cos_eigs: Vec<Complex<F>> = eigenvals
-        .iter()
-        .map(|&lam| {
-            // cos(a + bi) = cos(a)*cosh(b) - i*sin(a)*sinh(b)
-            let (a, b) = (lam.re, lam.im);
-            let ca = a.cos();
-            let cb = b.cosh();
-            let sa = a.sin();
-            let sb = b.sinh();
-            Complex::new(ca * cb, -(sa * sb))
-        })
-        .collect();
-
-    let sin_eigs: Vec<Complex<F>> = eigenvals
-        .iter()
-        .map(|&lam| {
-            // sin(a + bi) = sin(a)*cosh(b) + i*cos(a)*sinh(b)
-            let (a, b) = (lam.re, lam.im);
-            let ca = a.cos();
-            let cb = b.cosh();
-            let sa = a.sin();
-            let sb = b.sinh();
-            Complex::new(sa * cb, ca * sb)
-        })
-        .collect();
-
-    // Build cos(D) and sin(D) as complex diagonal matrices
-    let cos_d: Array2<Complex<F>> =
-        Array2::from_diag(&cos_eigs.iter().copied().collect::<Array1<_>>());
-    let sin_d: Array2<Complex<F>> =
-        Array2::from_diag(&sin_eigs.iter().copied().collect::<Array1<_>>());
-
-    // cos(A) = V * cos(D) * V^{-1} — take real part for real matrix result
-    let v_cos_d = eigenvecs.dot(&cos_d);
-    let v_sin_d = eigenvecs.dot(&sin_d);
-
-    // Compute V^{-1} via conjugate transpose (for normal matrices V is unitary, V^{-1} = V^H)
-    // For non-normal matrices, we solve V * X = I.  Use the real system of equations.
-    // To stay in real arithmetic, solve via the least-squares approach on the real part.
-    // Since the matrix is real and the eigenvalues come in conjugate pairs, the real part
-    // of V cos(D) V^{-1} is the correct real result.
-    let v_inv = complex_inv(&eigenvecs, n)?;
-
-    let cos_a_complex = v_cos_d.dot(&v_inv);
-    let sin_a_complex = v_sin_d.dot(&v_inv);
-
-    // Extract real parts
-    let mut cos_a = Array2::<F>::zeros((n, n));
-    let mut sin_a = Array2::<F>::zeros((n, n));
-    for i in 0..n {
-        for j in 0..n {
-            cos_a[[i, j]] = cos_a_complex[[i, j]].re;
-            sin_a[[i, j]] = sin_a_complex[[i, j]].re;
-        }
-    }
-
-    Ok((cos_a, sin_a))
-}
-
-use scirs2_core::ndarray::Array1;
-
-/// Invert a complex matrix via Gaussian elimination with partial pivoting.
-fn complex_inv<F: TrigFloat>(
-    m: &Array2<scirs2_core::numeric::Complex<F>>,
-    n: usize,
-) -> LinalgResult<Array2<scirs2_core::numeric::Complex<F>>> {
-    use scirs2_core::numeric::Complex;
-
-    let mut a = m.to_owned();
-    let mut inv = Array2::<Complex<F>>::zeros((n, n));
-    // Identity
-    for i in 0..n {
-        inv[[i, i]] = Complex::new(F::one(), F::zero());
-    }
-
-    for col in 0..n {
-        // Find pivot
-        let mut max_row = col;
-        let mut max_val = a[[col, col]].norm_sqr();
-        for row in (col + 1)..n {
-            let v = a[[row, col]].norm_sqr();
-            if v > max_val {
-                max_val = v;
-                max_row = row;
-            }
-        }
-
-        if max_val < F::from(1e-30).unwrap_or(F::epsilon()) {
-            return Err(LinalgError::SingularMatrixError(
-                "sincos_via_eig: singular eigenvector matrix".to_string(),
-            ));
-        }
-
-        // Swap rows
-        if max_row != col {
-            for j in 0..n {
-                let tmp_a = a[[col, j]];
-                a[[col, j]] = a[[max_row, j]];
-                a[[max_row, j]] = tmp_a;
-                let tmp_i = inv[[col, j]];
-                inv[[col, j]] = inv[[max_row, j]];
-                inv[[max_row, j]] = tmp_i;
-            }
-        }
-
-        // Scale pivot row
-        let pivot = a[[col, col]];
-        let inv_pivot = pivot.inv();
-        for j in 0..n {
-            a[[col, j]] *= inv_pivot;
-            inv[[col, j]] *= inv_pivot;
-        }
-
-        // Eliminate
-        for row in 0..n {
-            if row == col {
-                continue;
-            }
-            let factor = a[[row, col]];
-            if factor.norm_sqr() < F::from(1e-30).unwrap_or(F::epsilon()) {
-                continue;
-            }
-            for j in 0..n {
-                let av = a[[col, j]] * factor;
-                let iv = inv[[col, j]] * factor;
-                a[[row, j]] -= av;
-                inv[[row, j]] -= iv;
-            }
-        }
-    }
-
-    Ok(inv)
+    Ok((evaluate(a, kernel::cosm)?, evaluate(a, kernel::sinm)?))
 }
 
 // ---------------------------------------------------------------------------

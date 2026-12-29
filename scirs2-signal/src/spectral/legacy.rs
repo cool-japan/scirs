@@ -24,50 +24,67 @@ pub type StftResult = SignalResult<(Vec<f64>, Vec<f64>, Vec<Vec<Complex64>>)>;
 /// Type alias for spectrogram result containing frequencies, time segments, and magnitude values
 pub type SpectrogramResult = SignalResult<(Vec<f64>, Vec<f64>, Vec<Vec<f64>>)>;
 
-/// Create a window function
+/// Symmetric window of any type that [`crate::window::get_window`] knows
+fn get_window(window_type: &str, nperseg: usize) -> SignalResult<Vec<f64>> {
+    crate::window::get_window(window_type, nperseg, false)
+}
+
+/// Number of bins from frequency 0 to the Nyquist frequency
+fn one_sided_bins(nfft: usize) -> usize {
+    nfft / 2 + 1
+}
+
+/// Frequencies of the one-sided spectrum
+fn one_sided_frequencies(nfft: usize, fs: f64) -> Vec<f64> {
+    (0..one_sided_bins(nfft))
+        .map(|k| k as f64 * fs / nfft as f64)
+        .collect()
+}
+
+/// Factor between the squared absolute value of a windowed transform and the power, for one side of
+/// the spectrum
 ///
-/// # Arguments
-///
-/// * `window_type` - Window type (e.g., "hann", "hamming", "blackman", "boxcar")
-/// * `nperseg` - Window length
-///
-/// # Returns
-///
-/// * Window function as a vector of length `nperseg`
-#[allow(dead_code)]
-fn get_window(_windowtype: &str, nperseg: usize) -> SignalResult<Vec<f64>> {
-    match _windowtype.to_lowercase().as_str() {
-        "hann" => {
-            let mut window = Vec::with_capacity(nperseg);
-            for i in 0..nperseg {
-                let value = 0.5 * (1.0 - (2.0 * PI * i as f64 / (nperseg - 1) as f64).cos());
-                window.push(value);
-            }
-            Ok(window)
+/// `density`: the sum over the frequencies times their distance is the mean power of the signal.
+/// `spectrum`: the value at the frequency of a sine is its mean power.
+fn power_factors(window: &[f64], fs: f64, nfft: usize, scaling: &str) -> SignalResult<Vec<f64>> {
+    let scale = match scaling {
+        "density" => fs * window.iter().map(|w| w * w).sum::<f64>(),
+        "spectrum" => window.iter().sum::<f64>().powi(2),
+        _ => {
+            return Err(SignalError::ValueError(format!(
+                "Unknown scaling: {scaling}, expected 'density' or 'spectrum'"
+            )))
         }
-        "hamming" => {
-            let mut window = Vec::with_capacity(nperseg);
-            for i in 0..nperseg {
-                let value = 0.54 - 0.46 * (2.0 * PI * i as f64 / (nperseg - 1) as f64).cos();
-                window.push(value);
+    };
+    // The frequencies between 0 and the Nyquist frequency stand for their negative, too
+    Ok((0..one_sided_bins(nfft))
+        .map(|k| {
+            if k == 0 || 2 * k == nfft {
+                1.0 / scale
+            } else {
+                2.0 / scale
             }
-            Ok(window)
-        }
-        "blackman" => {
-            let mut window = Vec::with_capacity(nperseg);
-            for i in 0..nperseg {
-                let value = 0.42 - 0.5 * (2.0 * PI * i as f64 / (nperseg - 1) as f64).cos()
-                    + 0.08 * (4.0 * PI * i as f64 / (nperseg - 1) as f64).cos();
-                window.push(value);
-            }
-            Ok(window)
-        }
-        "boxcar" | "rectangular" => Ok(vec![1.0; nperseg]),
-        _ => Err(SignalError::ValueError(format!(
-            "Unknown window type: {}",
-            _windowtype
-        ))),
-    }
+        })
+        .collect())
+}
+
+/// One-sided transform of a segment after detrending, windowing and filling up with zeros
+fn transform_segment(
+    segment: &[f64],
+    window: &[f64],
+    nfft: usize,
+    detrend: &str,
+) -> SignalResult<Vec<Complex64>> {
+    let mut values: Vec<f64> = apply_detrend(segment, detrend)?
+        .iter()
+        .zip(window)
+        .map(|(x, w)| x * w)
+        .collect();
+    values.resize(nfft, 0.0);
+    let mut spectrum = scirs2_fft::fft(&values, Some(values.len()))
+        .map_err(|e| SignalError::ComputationError(format!("FFT computation error: {e}")))?;
+    spectrum.truncate(one_sided_bins(nfft));
+    Ok(spectrum)
 }
 
 /// Ultra-optimized SIMD window generation using scirs2-core's enhanced operations
@@ -455,12 +472,15 @@ fn apply_detrend(x: &[f64], detrendtype: &str) -> SignalResult<Vec<f64>> {
 /// * `fs` - Sampling frequency (default = 1.0)
 /// * `window` - Window function to apply (default = "boxcar")
 /// * `nfft` - Length of the FFT (default = length of x)
-/// * `detrend` - Detrend option ("constant", "linear", or "none")
-/// * `scaling` - Scaling mode ("density" or "spectrum")
+/// * `detrend` - Detrend option ("constant", "linear", or "none"; default = "constant")
+/// * `scaling` - Scaling mode ("density" or "spectrum"; default = "density")
 ///
 /// # Returns
 ///
-/// * A tuple containing (frequencies, power spectral density)
+/// * A tuple containing (frequencies from 0 to the Nyquist frequency, power spectral density).
+///   For "density", the sum of the values times the distance of the frequencies is the mean power of
+///   the detrended signal; for "spectrum", the value at the frequency of a sine is its mean power.
+///   The windows are symmetric; SciPy uses periodic ones here.
 #[allow(dead_code)]
 pub fn periodogram<T>(
     x: &[T],
@@ -511,65 +531,16 @@ where
         )));
     }
 
-    // 1. Apply detrending
-    let detrended = apply_detrend(&x_f64, detrend_val)?;
-
-    // 2. Apply window
     let win = get_window(window_val, x_f64.len())?;
-    let windowed: Vec<f64> = detrended
+    let factors = power_factors(&win, fs_val, nfft_val, scaling_val)?;
+    let spectrum = transform_segment(&x_f64, &win, nfft_val, detrend_val)?;
+    let power = spectrum
         .iter()
-        .zip(win.iter())
-        .map(|(&x, &w)| x * w)
+        .zip(&factors)
+        .map(|(value, factor)| value.norm_sqr() * factor)
         .collect();
 
-    // Scale factor for the window
-    let win_scale = win.iter().map(|&w| w.powi(2)).sum::<f64>();
-    let scale = 1.0 / win_scale;
-
-    // 3. Zero-pad the signal if needed
-    let mut padded = windowed.clone();
-    if nfft_val > padded.len() {
-        padded.resize(nfft_val, 0.0);
-    }
-
-    // 4. Compute FFT
-    let spectrum = scirs2_fft::fft(&padded, None)
-        .map_err(|e| SignalError::ComputationError(format!("FFT computation error: {}", e)))?;
-
-    // 5. Compute periodogram (using magnitude squared)
-    let periodogram: Vec<f64> = spectrum
-        .iter()
-        .map(|&c| c.norm_sqr() * scale / (fs_val * x_f64.len() as f64))
-        .collect();
-
-    // 6. Generate frequency axis - be careful with bounds
-    let freqs = scirs2_fft::helper::fftfreq(nfft_val, 1.0 / fs_val).map_err(|e| {
-        SignalError::ComputationError(format!("Frequency computation error: {}", e))
-    })?;
-
-    // 7. Keep only positive frequencies
-    let mut result_freqs = Vec::new();
-    let mut result_psd = Vec::new();
-
-    let n_half = (nfft_val / 2) + (nfft_val % 2); // Handle both even and odd nfft
-
-    for i in 0..n_half {
-        if i < freqs.len() && i < periodogram.len() {
-            result_freqs.push(freqs[i]);
-
-            // Adjust scaling based on user preference
-            let psd_val = if scaling_val == "density" {
-                periodogram[i]
-            } else {
-                // "spectrum" - multiply by sampling frequency
-                periodogram[i] * fs_val
-            };
-
-            result_psd.push(psd_val);
-        }
-    }
-
-    Ok((result_freqs, result_psd))
+    Ok((one_sided_frequencies(nfft_val, fs_val), power))
 }
 
 /// Estimate the power spectral density using Welch's method
@@ -582,12 +553,12 @@ where
 /// * `nperseg` - Length of each segment (default = 256)
 /// * `noverlap` - Number of points to overlap between segments (default = nperseg // 2)
 /// * `nfft` - Length of the FFT (default = nperseg)
-/// * `detrend` - Detrend option ("constant", "linear", or "none")
-/// * `scaling` - Scaling mode ("density" or "spectrum")
+/// * `detrend` - Detrend option ("constant", "linear", or "none"; default = "constant")
+/// * `scaling` - Scaling mode ("density" or "spectrum"; default = "density")
 ///
 /// # Returns
 ///
-/// * A tuple containing (frequencies, power spectral density)
+/// * A tuple containing (frequencies, power spectral density), as for [`periodogram`]
 #[allow(clippy::too_many_arguments)]
 #[allow(dead_code)]
 pub fn welch<T>(
@@ -651,12 +622,11 @@ where
 
     // Create window function
     let win = get_window(window_val, nperseg_val)?;
-    let win_scale = win.iter().map(|&w| w.powi(2)).sum::<f64>();
-    let scale = 1.0 / win_scale;
+    let factors = power_factors(&win, fs_val, nfft_val, scaling_val)?;
 
     // Determine number of segments
     let step = nperseg_val - noverlap_val;
-    let num_segments = if step > 0 {
+    let num_segments = if x_f64.len() >= nperseg_val {
         (x_f64.len() - noverlap_val) / step
     } else {
         0
@@ -668,79 +638,16 @@ where
         ));
     }
 
-    // Calculate frequency bins
-    let freqs = scirs2_fft::helper::fftfreq(nfft_val, 1.0 / fs_val).map_err(|e| {
-        SignalError::ComputationError(format!("Frequency computation error: {}", e))
-    })?;
-
-    // Keep only positive frequencies
-    let n_half = (nfft_val / 2) + (nfft_val % 2); // Handle both even and odd nfft
-    let result_freqs: Vec<f64> = freqs.into_iter().take(n_half).collect();
-
-    // Initialize averaged periodogram
-    let mut psd_avg = vec![0.0; n_half];
-
-    // Process each segment
-    for i in 0..num_segments {
-        let start = i * step;
-        let end = start + nperseg_val;
-
-        if end > x_f64.len() {
-            break;
-        }
-
-        // Extract segment
-        let segment = x_f64[start..end].to_vec();
-
-        // Detrend the segment
-        let detrended = apply_detrend(&segment, detrend_val)?;
-
-        // Apply window
-        let windowed: Vec<f64> = detrended
-            .iter()
-            .zip(win.iter())
-            .map(|(&x, &w)| x * w)
-            .collect();
-
-        // Zero-pad if needed
-        let mut padded = windowed.clone();
-        if nfft_val > padded.len() {
-            padded.resize(nfft_val, 0.0);
-        }
-
-        // Compute FFT
-        let spectrum = scirs2_fft::fft(&padded, None)
-            .map_err(|e| SignalError::ComputationError(format!("FFT computation error: {}", e)))?;
-
-        // Compute periodogram for this segment
-        let segment_psd: Vec<f64> = spectrum
-            .iter()
-            .take(n_half)
-            .map(|&c| c.norm_sqr() * scale / (fs_val * nperseg_val as f64))
-            .collect();
-
-        // Accumulate into average
-        for (j, &psd) in segment_psd.iter().enumerate() {
-            if j < psd_avg.len() {
-                psd_avg[j] += psd;
-            }
+    let mut average = vec![0.0; factors.len()];
+    for start in (0..num_segments).map(|i| i * step) {
+        let segment = &x_f64[start..start + nperseg_val];
+        let spectrum = transform_segment(segment, &win, nfft_val, detrend_val)?;
+        for ((sum, value), factor) in average.iter_mut().zip(&spectrum).zip(&factors) {
+            *sum += value.norm_sqr() * factor / num_segments as f64;
         }
     }
 
-    // Normalize by number of segments
-    for psd in &mut psd_avg {
-        *psd /= num_segments as f64;
-    }
-
-    // Apply scaling
-    let result_psd = if scaling_val == "density" {
-        psd_avg
-    } else {
-        // "spectrum" - multiply by sampling frequency
-        psd_avg.iter().map(|&p| p * fs_val).collect()
-    };
-
-    Ok((result_freqs, result_psd))
+    Ok((one_sided_frequencies(nfft_val, fs_val), average))
 }
 
 /// Apply boundary handling to a signal for STFT
@@ -794,13 +701,18 @@ fn apply_boundary(x: &[f64], nperseg: usize, boundary: &str) -> SignalResult<Vec
 /// * `nperseg` - Length of each segment (default = 256)
 /// * `noverlap` - Number of points to overlap between segments (default = nperseg // 2)
 /// * `nfft` - Length of the FFT (default = nperseg)
-/// * `detrend` - Detrend option ("constant", "linear", or "none")
-/// * `boundary` - How to handle boundaries ("zeros", "extend", or "none")
-/// * `padded` - Whether to pad the signal (default = true)
+/// * `detrend` - Detrend option for each segment ("constant", "linear", or "none"; default =
+///   "constant", other than in SciPy)
+/// * `boundary` - What to put before and after the signal ("zeros", "extend", or "none"; default =
+///   "zeros"), half a segment at each side
+/// * `padded` - Whether to pad the signal (default = true): at the boundaries, and with zeros at the
+///   end up to a whole number of segments. If false, `boundary` has no effect
 ///
 /// # Returns
 ///
-/// * A tuple containing (frequencies, time segments, STFT values)
+/// * A tuple containing (frequencies from 0 to the Nyquist frequency, times of the centers of the
+///   segments, STFT values). The values are the plain transforms of the windowed segments, one row
+///   for each frequency; SciPy divides them by the sum of the window.
 #[allow(clippy::too_many_arguments)]
 #[allow(dead_code)]
 pub fn stft<T>(
@@ -867,16 +779,20 @@ where
     // Create window function
     let win = get_window(window_val, nperseg_val)?;
 
-    // Apply boundary handling if needed
-    let input_signal = if padded_val {
-        apply_boundary(&x_f64, nperseg_val, boundary_val)?
+    // Apply boundary handling if needed, and fill up the last segment
+    let step = nperseg_val - noverlap_val;
+    let (input_signal, first_center) = if padded_val {
+        let mut signal = apply_boundary(&x_f64, nperseg_val, boundary_val)?;
+        let extension = (signal.len() - x_f64.len()) / 2;
+        let beyond_first = signal.len().saturating_sub(nperseg_val);
+        signal.resize(nperseg_val + beyond_first.div_ceil(step) * step, 0.0);
+        (signal, nperseg_val as f64 / 2.0 - extension as f64)
     } else {
-        x_f64.clone()
+        (x_f64.clone(), nperseg_val as f64 / 2.0)
     };
 
-    // Determine number of segments and step size
-    let step = nperseg_val - noverlap_val;
-    let num_segments = if step > 0 {
+    // Determine number of segments
+    let num_segments = if input_signal.len() >= nperseg_val {
         (input_signal.len() - noverlap_val) / step
     } else {
         0
@@ -888,68 +804,22 @@ where
         ));
     }
 
-    // Calculate frequency bins
-    let freqs = scirs2_fft::helper::fftfreq(nfft_val, 1.0 / fs_val).map_err(|e| {
-        SignalError::ComputationError(format!("Frequency computation error: {}", e))
-    })?;
+    // The center of each segment, on the time axis of `x`
+    let times = (0..num_segments)
+        .map(|i| (first_center + (i * step) as f64) / fs_val)
+        .collect();
 
-    // Keep only positive frequencies (one-sided spectrum: nfft/2 + 1 bins)
-    let n_half = nfft_val / 2 + 1;
-    let result_freqs: Vec<f64> = freqs.into_iter().take(n_half).collect();
-
-    // Calculate time segments
-    let mut times = Vec::with_capacity(num_segments);
+    // Rows are frequencies, columns are times
+    let mut output = vec![vec![Complex64::new(0.0, 0.0); num_segments]; one_sided_bins(nfft_val)];
     for i in 0..num_segments {
-        let center = i * step + nperseg_val / 2;
-        times.push(center as f64 / fs_val);
-    }
-
-    // Initialize STFT output
-    let mut stft_output = Vec::with_capacity(n_half);
-    for _ in 0..n_half {
-        stft_output.push(vec![Complex64::new(0.0, 0.0); num_segments]);
-    }
-
-    // Process each segment
-    for i in 0..num_segments {
-        let start = i * step;
-        let end = start + nperseg_val;
-
-        if end > input_signal.len() {
-            break;
-        }
-
-        // Extract segment
-        let segment = input_signal[start..end].to_vec();
-
-        // Detrend the segment
-        let detrended = apply_detrend(&segment, detrend_val)?;
-
-        // Apply window
-        let windowed: Vec<f64> = detrended
-            .iter()
-            .zip(win.iter())
-            .map(|(&x, &w)| x * w)
-            .collect();
-
-        // Zero-pad if needed
-        let mut padded_segment = windowed.clone();
-        if nfft_val > padded_segment.len() {
-            padded_segment.resize(nfft_val, 0.0);
-        }
-
-        // Compute FFT
-        let spectrum = scirs2_fft::fft(&padded_segment, None)
-            .map_err(|e| SignalError::ComputationError(format!("FFT computation error: {}", e)))?;
-
-        // Store positive frequencies in output matrix
-        for (j, &val) in spectrum.iter().take(n_half).enumerate() {
-            stft_output[j][i] = val;
+        let segment = &input_signal[i * step..i * step + nperseg_val];
+        let spectrum = transform_segment(segment, &win, nfft_val, detrend_val)?;
+        for (row, value) in output.iter_mut().zip(spectrum) {
+            row[i] = value;
         }
     }
 
-    // Output is in (frequency, time) orientation: stft_output[freq_bin][time_frame]
-    Ok((result_freqs, times, stft_output))
+    Ok((one_sided_frequencies(nfft_val, fs_val), times, output))
 }
 
 /// Compute a spectrogram
@@ -962,13 +832,15 @@ where
 /// * `nperseg` - Length of each segment (default = 256)
 /// * `noverlap` - Number of points to overlap between segments (default = nperseg // 2)
 /// * `nfft` - Length of the FFT (default = nperseg)
-/// * `detrend` - Detrend option ("constant", "linear", or "none")
+/// * `detrend` - Detrend option ("constant", "linear", or "none"; default = "constant")
 /// * `scaling` - Scaling mode ("density" or "spectrum")
-/// * `mode` - Mode ("psd", "complex", "magnitude", "angle", "phase")
+/// * `mode` - Mode ("psd", "magnitude", "angle", "phase"; default = "psd")
 ///
 /// # Returns
 ///
-/// * A tuple containing (frequencies, time segments, spectrogram values)
+/// * A tuple containing (frequencies, times of the centers of the segments, spectrogram values), one
+///   row for each frequency. For "psd", each column is the [`periodogram`] of a segment. Only whole
+///   segments within the signal are used.
 #[allow(clippy::too_many_arguments)]
 #[allow(dead_code)]
 pub fn spectrogram<T>(
@@ -998,8 +870,8 @@ where
         noverlap,
         nfft,
         detrend,
-        Some("zeros"),
-        Some(true),
+        Some("none"),
+        Some(false),
     )?;
 
     // Extract magnitude or phase based on mode
@@ -1012,24 +884,13 @@ where
             // Create window function for scaling
             let window_val = window.unwrap_or("hann");
             let win = get_window(window_val, nperseg_val)?;
-            let win_scale = win.iter().map(|&w| w.powi(2)).sum::<f64>();
-            let scale = 1.0 / win_scale;
+            let nfft_val = nfft.unwrap_or(nperseg_val);
+            let factors = power_factors(&win, fs_val, nfft_val, scaling_val)?;
 
             stft_values
                 .iter()
-                .map(|col| {
-                    col.iter()
-                        .map(|&c| {
-                            let psd = c.norm_sqr() * scale / (fs_val * nperseg_val as f64);
-                            if scaling_val == "density" {
-                                psd
-                            } else {
-                                // "spectrum" - multiply by sampling frequency
-                                psd * fs_val
-                            }
-                        })
-                        .collect()
-                })
+                .zip(&factors)
+                .map(|(row, factor)| row.iter().map(|c| c.norm_sqr() * factor).collect())
                 .collect()
         }
         "magnitude" => {
@@ -1170,11 +1031,12 @@ mod tests {
 
         // For a chirp, the peak frequency should increase over time
         if times.len() >= 2 {
+            // The last segment is mostly filled up with zeros, so the one before it is taken
             // Extract first and last time segment from the frequency-major
             // matrix by collecting across frequency bins.
             let first_segment: Vec<_> = (0..freqs.len()).map(|f| stft_values[f][0]).collect();
             let last_segment: Vec<_> = (0..freqs.len())
-                .map(|f| stft_values[f][times.len() - 1])
+                .map(|f| stft_values[f][times.len() - 2])
                 .collect();
 
             let mut max_idx_first = 0;

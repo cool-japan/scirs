@@ -1,10 +1,60 @@
 //! LU decomposition operations — LUOp and LUExtractOp.
 
+use crate::ndarray_ext::NdArrayView;
 use crate::op::{ComputeContext, GradientContext, Op, OpError};
 use crate::tensor::Tensor;
 use crate::tensor_ops::decomposition_backward::lu_backward;
 use crate::Float;
 use scirs2_core::ndarray::{Array2, Ix2};
+
+/// `(P, L, U)` with `P A = L U` by elimination with partial pivoting
+///
+/// A column without a pivot is passed over: `L` is zero there and the element of `U` too.
+#[allow(clippy::type_complexity)]
+fn factorize<F: Float>(
+    input: &NdArrayView<F>,
+) -> Result<(Array2<F>, Array2<F>, Array2<F>), OpError> {
+    let mut u = input
+        .view()
+        .into_dimensionality::<Ix2>()
+        .map_err(|_| OpError::IncompatibleShape("LU decomposition requires a 2D matrix".into()))?
+        .to_owned();
+    let n = u.nrows();
+    if u.ncols() != n {
+        return Err(OpError::IncompatibleShape(
+            "LU decomposition requires square matrix".into(),
+        ));
+    }
+    let mut l = Array2::<F>::eye(n);
+    let mut p = Array2::<F>::eye(n);
+    for k in 0..n {
+        let mut pivot = k;
+        for i in (k + 1)..n {
+            if u[[i, k]].abs() > u[[pivot, k]].abs() {
+                pivot = i;
+            }
+        }
+        for j in 0..n {
+            u.swap([k, j], [pivot, j]);
+            p.swap([k, j], [pivot, j]);
+        }
+        for j in 0..k {
+            l.swap([k, j], [pivot, j]);
+        }
+        if u[[k, k]] == F::zero() {
+            continue;
+        }
+        for i in (k + 1)..n {
+            let factor = u[[i, k]] / u[[k, k]];
+            l[[i, k]] = factor;
+            u[[i, k]] = F::zero();
+            for j in (k + 1)..n {
+                u[[i, j]] = u[[i, j]] - factor * u[[k, j]];
+            }
+        }
+    }
+    Ok((p, l, u))
+}
 
 /// LU Decomposition Operation
 pub struct LUOp;
@@ -15,88 +65,7 @@ impl<F: Float + scirs2_core::ndarray::ScalarOperand> Op<F> for LUOp {
     }
 
     fn compute(&self, ctx: &mut ComputeContext<F>) -> Result<(), OpError> {
-        let input = ctx.input(0);
-        let shape = input.shape();
-
-        if shape.len() != 2 {
-            return Err(OpError::IncompatibleShape(format!(
-                "LU decomposition requires 2D matrix, got shape {shape:?}"
-            )));
-        }
-
-        let n = shape[0];
-        let m = shape[1];
-
-        if n != m {
-            return Err(OpError::IncompatibleShape(
-                "LU decomposition requires square matrix".into(),
-            ));
-        }
-
-        let input_2d = input
-            .view()
-            .into_dimensionality::<Ix2>()
-            .map_err(|_| OpError::IncompatibleShape("Failed to convert to 2D array".into()))?;
-
-        // Compute LU decomposition with partial pivoting
-        let mut l = Array2::<F>::eye(n);
-        let mut u = input_2d.to_owned();
-        let mut p = Array2::<F>::eye(n); // Permutation matrix
-
-        // Gaussian elimination with partial pivoting
-        for k in 0..n - 1 {
-            // Find pivot
-            let mut max_val = u[[k, k]].abs();
-            let mut max_row = k;
-
-            for i in (k + 1)..n {
-                if u[[i, k]].abs() > max_val {
-                    max_val = u[[i, k]].abs();
-                    max_row = i;
-                }
-            }
-
-            // Swap rows if needed
-            if max_row != k {
-                // Swap rows in U
-                for j in 0..m {
-                    let temp = u[[k, j]];
-                    u[[k, j]] = u[[max_row, j]];
-                    u[[max_row, j]] = temp;
-                }
-
-                // Swap rows in P
-                for j in 0..n {
-                    let temp = p[[k, j]];
-                    p[[k, j]] = p[[max_row, j]];
-                    p[[max_row, j]] = temp;
-                }
-
-                // Swap rows in L (only the computed part)
-                for j in 0..k {
-                    let temp = l[[k, j]];
-                    l[[k, j]] = l[[max_row, j]];
-                    l[[max_row, j]] = temp;
-                }
-            }
-
-            // Elimination
-            if u[[k, k]].abs() > F::epsilon() {
-                for i in (k + 1)..n {
-                    l[[i, k]] = u[[i, k]] / u[[k, k]];
-                    for j in k..m {
-                        u[[i, j]] = u[[i, j]] - l[[i, k]] * u[[k, j]];
-                    }
-                }
-            }
-        }
-
-        // Zero out lower triangular part of U
-        for i in 0..n {
-            for j in 0..i {
-                u[[i, j]] = F::zero();
-            }
-        }
+        let (p, l, u) = factorize(&ctx.input(0))?;
 
         // Append outputs: P, L, U
         ctx.append_output(p.into_dyn());
@@ -107,8 +76,10 @@ impl<F: Float + scirs2_core::ndarray::ScalarOperand> Op<F> for LUOp {
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        // LU decomposition gradient is complex, using simplified version
-        ctx.append_input_grad(0, None);
+        crate::tensor_ops::matrix_calculus::append_unsupported_grad(
+            ctx,
+            "LUOp has several results and no gradient; use lu()".into(),
+        );
     }
 }
 
@@ -132,44 +103,7 @@ impl<F: Float + scirs2_core::ndarray::ScalarOperand> Op<F> for LUExtractOp {
     }
 
     fn compute(&self, ctx: &mut ComputeContext<F>) -> Result<(), OpError> {
-        let input = ctx.input(0);
-        let shape = input.shape();
-
-        if shape.len() != 2 || shape[0] != shape[1] {
-            return Err(OpError::IncompatibleShape(
-                "LU requires square matrix".into(),
-            ));
-        }
-
-        let n = shape[0];
-        let input_2d = input
-            .view()
-            .into_dimensionality::<Ix2>()
-            .map_err(|_| OpError::IncompatibleShape("Failed to convert to 2D array".into()))?;
-
-        // Re-run the LU computation (no pivoting, so P = I)
-        let mut l = Array2::<F>::eye(n);
-        let mut u = input_2d.to_owned();
-        let p = Array2::<F>::eye(n);
-
-        // Simplified LU without pivoting for extraction
-        for k in 0..n - 1 {
-            if u[[k, k]].abs() > F::epsilon() {
-                for i in (k + 1)..n {
-                    l[[i, k]] = u[[i, k]] / u[[k, k]];
-                    for j in k..n {
-                        u[[i, j]] = u[[i, j]] - l[[i, k]] * u[[k, j]];
-                    }
-                }
-            }
-        }
-
-        // Zero out lower triangular part of U
-        for i in 0..n {
-            for j in 0..i {
-                u[[i, j]] = F::zero();
-            }
-        }
+        let (p, l, u) = factorize(&ctx.input(0))?;
 
         match self.component {
             0 => ctx.append_output(p.into_dyn()),
@@ -236,11 +170,13 @@ impl<F: Float + scirs2_core::ndarray::ScalarOperand> Op<F> for LUExtractGradOp {
     }
 
     fn compute(&self, ctx: &mut ComputeContext<F>) -> Result<(), OpError> {
-        let input_2d = ctx
-            .input(0)
-            .into_dimensionality::<Ix2>()
-            .map_err(|_| OpError::IncompatibleShape("LUExtractGrad: A must be 2D".into()))?
-            .to_owned();
+        let (p, l, u) = factorize(&ctx.input(0))?;
+        let n = u.nrows();
+        if (0..n).any(|i| u[[i, i]] == F::zero()) {
+            return Err(OpError::Other(
+                "LU: the factors of a singular matrix have no gradient".into(),
+            ));
+        }
         let grad_2d = ctx
             .input(1)
             .into_dimensionality::<Ix2>()
@@ -248,28 +184,6 @@ impl<F: Float + scirs2_core::ndarray::ScalarOperand> Op<F> for LUExtractGradOp {
                 OpError::IncompatibleShape("LUExtractGrad: upstream gradient must be 2D".into())
             })?
             .to_owned();
-
-        let n = input_2d.nrows();
-
-        // Re-run LU (no pivoting) to recover p, l, u.
-        let p = Array2::<F>::eye(n);
-        let mut l = Array2::<F>::eye(n);
-        let mut u = input_2d.clone();
-        for k in 0..n - 1 {
-            if u[[k, k]].abs() > F::epsilon() {
-                for i in (k + 1)..n {
-                    l[[i, k]] = u[[i, k]] / u[[k, k]];
-                    for j in k..n {
-                        u[[i, j]] = u[[i, j]] - l[[i, k]] * u[[k, j]];
-                    }
-                }
-            }
-        }
-        for i in 0..n {
-            for j in 0..i {
-                u[[i, j]] = F::zero();
-            }
-        }
 
         let zero = Array2::<F>::zeros((n, n));
         let (grad_l, grad_u) = match self.component {
@@ -297,7 +211,7 @@ impl<F: Float + scirs2_core::ndarray::ScalarOperand> Op<F> for LUExtractGradOp {
 
 /// Compute LU decomposition of a square matrix
 ///
-/// Returns (P, L, U) where PA = LU
+/// Returns (P, L, U) where PA = LU, with partial pivoting (SciPy's `lu` returns the transposed P)
 /// - P is the permutation matrix
 /// - L is lower triangular with ones on diagonal
 /// - U is upper triangular

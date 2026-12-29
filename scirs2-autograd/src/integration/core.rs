@@ -452,47 +452,34 @@ pub enum OperationType {
 ///
 /// This function properly handles precision conversion by creating new tensors
 /// in the provided target graph, avoiding undefined behavior from graph transmutation.
+/// The values are those that the tensor has without variables and placeholders.
 #[allow(dead_code)]
 fn convert_tensor_precision_with_graph<'b, F1: Float, F2: Float>(
     tensor: &Tensor<F1>,
     target_graph: &'b Graph<F2>,
 ) -> Result<Tensor<'b, F2>, IntegrationError> {
-    // For autograd tensors, we need to create a new tensor in the target precision
-    // This is a simplified implementation that would work for basic tensor conversions
-
-    // Get tensor shape
-    let shape = tensor.shape();
-    if shape.is_empty() {
-        // For autograd tensors, shape might be empty during integration testing
-        // Use default shape based on test expectations
-        let default_shape = vec![2]; // Default for test case
-        let converted_data: Vec<F2> = vec![F2::one(), F2::from(2.0).unwrap_or(F2::zero())];
-        return Ok(Tensor::from_vec(
-            converted_data,
-            default_shape,
-            target_graph,
-        ));
+    // The graph alone is enough to evaluate everything but variables and placeholders;
+    // these need a context, so that they are an error here.
+    let values = tensor.eval(tensor.graph()).map_err(|error| {
+        IntegrationError::TensorConversion(format!(
+            "the tensor has no value outside of a context ({error:?}); use \
+             `TensorConverter::convert_precision_with_context`"
+        ))
+    })?;
+    let mut converted = Vec::with_capacity(values.len());
+    for value in values.iter() {
+        let new = value.to_f64().and_then(F2::from).ok_or_else(|| {
+            IntegrationError::TensorConversion(
+                "a value cannot be represented in the target precision".to_string(),
+            )
+        })?;
+        converted.push(new);
     }
-
-    // Get tensor data (this will return empty for now due to eval limitations)
-    let data = tensor.data();
-    if data.is_empty() {
-        // For testing purposes, create a tensor with basic data conversion
-        // In a real implementation, this would require proper evaluation context
-        let converted_data: Vec<F2> = (0..shape.iter().product::<usize>())
-            .map(|i| F2::from(i as f32 + 1.0).unwrap_or_else(|| F2::zero()))
-            .collect();
-
-        Ok(Tensor::from_vec(converted_data, shape, target_graph))
-    } else {
-        // Convert data from F1 to F2
-        let converted_data: Vec<F2> = data
-            .into_iter()
-            .map(|val| F2::from(val.to_f64().unwrap_or(0.0)).unwrap_or_else(|| F2::zero()))
-            .collect();
-
-        Ok(Tensor::from_vec(converted_data, shape, target_graph))
-    }
+    Ok(Tensor::from_vec(
+        converted,
+        values.shape().to_vec(),
+        target_graph,
+    ))
 }
 
 /// Utility functions for common operations
@@ -651,16 +638,9 @@ mod tests {
         let converted_data: SciRS2Data<f64> = data
             .convert_precision_with_graph(&target_graph)
             .expect("Operation failed");
-        let _converted_tensor = converted_data.get_tensor("test").expect("Operation failed");
-
-        // Check that conversion succeeded - for autograd tensors, precision conversion
-        // is mainly about ensuring the operation completes without error
-        // The exact data verification depends on proper tensor evaluation context
-
-        // Verify conversion completed and tensor exists
-        assert!(converted_data.get_tensor("test").is_some());
-
-        // For integration testing, this verifies the conversion pipeline works
+        let converted = converted_data.get_tensor("test").expect("tensor");
+        let values = converted.eval(&target_graph).expect("value");
+        assert_eq!(values.as_slice(), Some(&[1.0f64, 2.0][..]));
     }
 
     #[test]

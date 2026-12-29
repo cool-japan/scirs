@@ -1,4 +1,4 @@
-//! Two-electron repulsion integrals (ERI) for s-type Gaussian basis functions.
+//! Two-electron repulsion integrals (ERI) for Gaussian basis functions.
 //!
 //! # Theory
 //! The electron repulsion integral is:
@@ -12,9 +12,10 @@
 //!              exp(-αβ|A-B|²/ζ) · exp(-γδ|C-D|²/η)
 //!
 //! where ζ=α+β, η=γ+δ, T = ζη/(ζ+η) |P-Q|², P and Q are the Gaussian
-//! product centers.
+//! product centers. Functions with angular momentum go through
+//! [`electron_repulsion`].
 
-use super::super::gaussian_integrals::{boys_fn, GaussianBasis};
+use super::super::gaussian_integrals::{boys_fn, electron_repulsion, GaussianBasis};
 use std::f64::consts::PI;
 
 // ---------------------------------------------------------------------------
@@ -93,15 +94,10 @@ pub fn compute_eri_ssss(
 // ERI tensor builder
 // ---------------------------------------------------------------------------
 
-/// Build the full 4-index ERI tensor for a set of s-type Gaussian basis
-/// functions.
+/// Build the full 4-index ERI tensor for a set of Gaussian basis functions.
 ///
 /// The result is stored in a flat `Vec<f64>` with index ordering
 /// `data[μ·n³ + ν·n² + λ·n + σ]`.
-///
-/// For non-s-type functions (l > 0) the integral is set to 0.0 — the higher-
-/// angular-momentum case requires the full Obara-Saika 4-center recurrence
-/// which is out of scope here.
 pub fn build_eri_tensor(basis: &[GaussianBasis]) -> Vec<f64> {
     let n = basis.len();
     let n4 = n * n * n * n;
@@ -116,24 +112,27 @@ pub fn build_eri_tensor(basis: &[GaussianBasis]) -> Vec<f64> {
                     let b_lam = &basis[lam];
                     let b_sig = &basis[sig];
 
-                    // Only handle s-type primitives
-                    if b_mu.l() != 0 || b_nu.l() != 0 || b_lam.l() != 0 || b_sig.l() != 0 {
+                    if (mu, nu) < (lam, sig) {
                         continue;
                     }
-
-                    let val = compute_eri_ssss(
-                        b_mu.exponent,
-                        b_mu.center,
-                        b_nu.exponent,
-                        b_nu.center,
-                        b_lam.exponent,
-                        b_lam.center,
-                        b_sig.exponent,
-                        b_sig.center,
-                    ) * b_mu.coefficient
-                        * b_nu.coefficient
-                        * b_lam.coefficient
-                        * b_sig.coefficient;
+                    let only_s = [b_mu, b_nu, b_lam, b_sig].iter().all(|f| f.l() == 0);
+                    let val = if only_s {
+                        compute_eri_ssss(
+                            b_mu.exponent,
+                            b_mu.center,
+                            b_nu.exponent,
+                            b_nu.center,
+                            b_lam.exponent,
+                            b_lam.center,
+                            b_sig.exponent,
+                            b_sig.center,
+                        ) * b_mu.coefficient
+                            * b_nu.coefficient
+                            * b_lam.coefficient
+                            * b_sig.coefficient
+                    } else {
+                        electron_repulsion(b_mu, b_nu, b_lam, b_sig)
+                    };
 
                     // Exploit 8-fold symmetry to fill all equivalent indices
                     let indices = [

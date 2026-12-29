@@ -607,11 +607,12 @@ mod tests {
         // DC component should be near zero for this signal
         assert!(features[[0, 0]].abs() < 1e-10);
 
-        // The fundamental frequency components should have significant magnitude
-        // sin(t) component should be at index 1
-        // sin(2t) component should be at index 2
-        assert!(features[[0, 1]] > 0.1); // Fundamental frequency
-        assert!(features[[0, 2]] > 0.04); // Second harmonic (0.5 amplitude)
+        // sin(t) has two periods in the 100 samples and sin(2t) has four:
+        // numpy.abs(numpy.fft.fft(signal))[:10] / 100 is [0, 0, 0.5, 0, 0.25, 0, 0, 0, 0, 0]
+        let expected = [0.0, 0.0, 0.5, 0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0];
+        for (k, e) in expected.iter().enumerate() {
+            assert!((features[[0, k]] - e).abs() < 1e-12, "component {k}");
+        }
     }
 
     #[test]

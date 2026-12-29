@@ -136,76 +136,10 @@ impl PerspectiveTransform {
             a[[2 * i + 1, 8]] = yp;
         }
 
-        // Solve using SVD (simplified approach using ATA eigendecomposition)
-        let ata = a.t().dot(&a);
-
-        // Find the eigenvector corresponding to the smallest eigenvalue
-        // Using power iteration method for simplicity
-        let h = Self::find_smallest_eigenvector(&ata)?;
+        let h = crate::null_vector::null_vector(&a.view())?;
 
         let matrix = Array2::from_shape_vec((3, 3), h.to_vec()).expect("Operation failed");
         Ok(Self { matrix })
-    }
-
-    /// Find the smallest eigenvector using power iteration
-    fn find_smallest_eigenvector(matrix: &Array2<f64>) -> Result<Array1<f64>> {
-        let n = matrix.nrows();
-        let mut v = Array1::<f64>::ones(n);
-
-        // Normalize
-        let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-        v.mapv_inplace(|x| x / norm);
-
-        // Inverse power iteration to find smallest eigenvalue
-        for _ in 0..100 {
-            // Solve (A + shift*I) * v_new = v_old
-            // Using simple iterative solver
-            let mut v_new = Array1::<f64>::zeros(n);
-            let shift = 1e-6;
-
-            // Gauss-Seidel iteration
-            for iter in 0..50 {
-                let mut converged = true;
-                for i in 0..n {
-                    let mut sum = 0.0;
-                    for j in 0..n {
-                        if i != j {
-                            sum += matrix[[i, j]] * v_new[j];
-                        }
-                    }
-                    let diagonal = matrix[[i, i]] + shift;
-                    let new_val = if diagonal.abs() > 1e-10 {
-                        (v[i] - sum) / diagonal
-                    } else {
-                        v[i]
-                    };
-
-                    if (new_val - v_new[i]).abs() > 1e-8 {
-                        converged = false;
-                    }
-                    v_new[i] = new_val;
-                }
-                if converged && iter > 5 {
-                    break;
-                }
-            }
-
-            // Normalize
-            let norm = v_new.iter().map(|x| x * x).sum::<f64>().sqrt();
-            if norm > 1e-10 {
-                v_new.mapv_inplace(|x| x / norm);
-            }
-
-            // Check convergence
-            let diff: f64 = v.iter().zip(v_new.iter()).map(|(a, b)| (a - b).abs()).sum();
-            if diff < 1e-8 {
-                break;
-            }
-
-            v = v_new;
-        }
-
-        Ok(v)
     }
 
     /// Create a perspective transformation to map a rectangle to a quadrilateral
@@ -240,12 +174,11 @@ impl PerspectiveTransform {
     /// * The inverse perspective transformation
     pub fn inverse(&self) -> Result<Self> {
         // Compute the determinant to check invertibility
-        let det = self.compute_determinant();
-        if det.abs() < 1e-10 {
+        let Some(det) = self.regular_determinant() else {
             return Err(VisionError::OperationError(
                 "Matrix is singular, cannot compute inverse".to_string(),
             ));
-        }
+        };
 
         // Compute the adjugate matrix
         let mut inv = Array2::zeros((3, 3));
@@ -396,5 +329,15 @@ impl PerspectiveTransform {
         m[[0, 0]] * (m[[1, 1]] * m[[2, 2]] - m[[1, 2]] * m[[2, 1]])
             - m[[0, 1]] * (m[[1, 0]] * m[[2, 2]] - m[[1, 2]] * m[[2, 0]])
             + m[[0, 2]] * (m[[1, 0]] * m[[2, 1]] - m[[1, 1]] * m[[2, 0]])
+    }
+
+    /// The determinant, or `None` if the matrix is singular
+    pub(crate) fn regular_determinant(&self) -> Option<f64> {
+        let m = &self.matrix;
+        scirs2_core::numeric::small_matrix::det3([
+            [m[[0, 0]], m[[0, 1]], m[[0, 2]]],
+            [m[[1, 0]], m[[1, 1]], m[[1, 2]]],
+            [m[[2, 0]], m[[2, 1]], m[[2, 2]]],
+        ])
     }
 }

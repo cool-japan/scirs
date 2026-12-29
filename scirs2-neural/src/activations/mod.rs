@@ -152,7 +152,7 @@ mod gelu;
 mod mish;
 mod relu;
 mod sigmoid;
-mod softmax;
+pub(crate) mod softmax;
 mod swish;
 #[cfg(feature = "symbolic")]
 pub mod symbolic;

@@ -568,13 +568,9 @@ fn dog_hessian_2d(
 
 /// Solve 3×3 linear system A·x = −b using Cramer's rule.
 fn solve_3x3(a: &[[f64; 3]; 3], b: &[f64; 3]) -> [f64; 3] {
-    let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
-        - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
-        + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
-
-    if det.abs() < 1e-10 {
+    let Some(det) = scirs2_core::numeric::small_matrix::det3(*a) else {
         return [0.0; 3];
-    }
+    };
 
     let inv_det = -1.0 / det;
 

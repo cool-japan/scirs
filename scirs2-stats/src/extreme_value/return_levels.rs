@@ -299,15 +299,11 @@ fn numerical_hessian_gev(gev: &GEV, data: &[f64]) -> StatsResult<[[f64; 3]; 3]> 
 
 /// Invert a 3x3 matrix using Cramer's rule.
 fn invert_3x3(m: &[[f64; 3]; 3]) -> StatsResult<[[f64; 3]; 3]> {
-    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
-
-    if det.abs() < 1e-15 {
+    let Some(det) = scirs2_core::numeric::small_matrix::det3(*m) else {
         return Err(StatsError::ComputationError(
             "Fisher information matrix is singular; cannot compute confidence intervals".into(),
         ));
-    }
+    };
 
     let inv_det = 1.0 / det;
     let cofactor = [

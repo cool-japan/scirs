@@ -89,6 +89,6 @@ fn main() {
     println!(
         "  (Should be approximately e^({:.1}) = {:.6e})",
         large_negative,
-        (-large_negative).exp()
+        large_negative.exp()
     );
 }
