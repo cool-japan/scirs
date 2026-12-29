@@ -257,7 +257,7 @@ pub fn denoise_wiener_1d(signal: &Array1<f64>, config: &WienerConfig) -> SignalR
         .collect();
 
     // Compute FFT
-    let signal_fft = fft(&complex_signal, None)?;
+    let signal_fft = fft(&complex_signal, Some(complex_signal.len()))?;
 
     // Estimate noise power spectral density
     let noise_psd = match config.noise_estimation {
@@ -298,7 +298,7 @@ pub fn denoise_wiener_1d(signal: &Array1<f64>, config: &WienerConfig) -> SignalR
     }
 
     // Inverse FFT
-    let filtered_complex = ifft(&filtered_fft, None)?;
+    let filtered_complex = ifft(&filtered_fft, Some(filtered_fft.len()))?;
 
     // Extract real part and trim to original size
     let filtered: Vec<f64> = filtered_complex[..n].iter().map(|c| c.re).collect();

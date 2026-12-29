@@ -81,7 +81,8 @@ fn main() -> IntegrateResult<()> {
             max_count: None,
             precise_time: true,
         },
-        // Event 3: Terminal event (stop when amplitude falls below threshold), terminal_event::<f64>("threshold", EventDirection::Falling),
+        // Event 3: Terminal event (stop when amplitude falls below threshold)
+        terminal_event::<f64>("threshold", EventDirection::Falling),
     ];
 
     // Step 4: Set up solver options

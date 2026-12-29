@@ -263,10 +263,10 @@ pub fn pinv(a: &ArrayView2<f64>, tol: Option<f64>) -> LinalgResult<Array2<f64>> 
 /// Compute the condition number of a matrix with respect to a given p-norm.
 ///
 /// For p = None or p = Some(2.0) uses the spectral condition number σ_max/σ_min.
-/// For p = Some(1.0) uses ‖A‖₁ · ‖A†‖₁.
-/// For p = Some(f64::INFINITY) uses ‖A‖_∞ · ‖A†‖_∞.
-/// For p = Some(-1.0) returns the *minimum* singular value (useful for
-/// near-singularity checking, not a true condition number).
+/// For p = Some(1.0) uses ‖A‖₁ · ‖A⁻¹‖₁, with the pseudoinverse if A is not square.
+/// For p = Some(f64::INFINITY) uses ‖A‖_∞ · ‖A⁻¹‖_∞, likewise.
+///
+/// The condition number of a singular matrix is infinite. Other values of p are an error.
 ///
 /// # Arguments
 /// * `a` - Input matrix (must be square for p≠2, or any shape for p=2)
@@ -286,23 +286,16 @@ pub fn pinv(a: &ArrayView2<f64>, tol: Option<f64>) -> LinalgResult<Array2<f64>> 
 /// ```
 pub fn cond(a: &ArrayView2<f64>, p: Option<f64>) -> LinalgResult<f64> {
     let p_val = p.unwrap_or(2.0);
+    crate::norm::validate_condition_input(a)?;
 
     match p_val {
         v if (v - 2.0).abs() < f64::EPSILON => {
-            // Spectral condition number
-            let s = singular_values(a)?;
-            if s.is_empty() {
-                return Err(LinalgError::ValueError("Empty matrix".into()));
-            }
-            let s_max = s.iter().cloned().fold(0.0_f64, f64::max);
-            let s_min = s.iter().cloned().fold(f64::INFINITY, f64::min);
-            if s_min < f64::EPSILON * s_max {
-                Ok(f64::INFINITY)
-            } else {
-                Ok(s_max / s_min)
-            }
+            crate::norm::condition_number(a, crate::norm::ConditionNorm::Two, None)
         }
         v if (v - 1.0).abs() < f64::EPSILON => {
+            if a.is_square() {
+                return crate::norm::condition_number(a, crate::norm::ConditionNorm::One, None);
+            }
             // 1-norm condition: ‖A‖₁ · ‖A†‖₁
             let norm_a = matrix_norm_1(a);
             let a_pinv = pinv(a, None)?;
@@ -310,6 +303,10 @@ pub fn cond(a: &ArrayView2<f64>, p: Option<f64>) -> LinalgResult<f64> {
             Ok(norm_a * norm_pinv)
         }
         v if v.is_infinite() && v > 0.0 => {
+            if a.is_square() {
+                let norm = crate::norm::ConditionNorm::Infinity;
+                return crate::norm::condition_number(a, norm, None);
+            }
             // inf-norm condition: ‖A‖_∞ · ‖A†‖_∞
             let norm_a = matrix_norm_inf(a);
             let a_pinv = pinv(a, None)?;

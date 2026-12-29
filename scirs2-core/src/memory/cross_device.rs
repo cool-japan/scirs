@@ -353,12 +353,11 @@ impl Device for CpuDevice {
     }
 
     fn available_memory(&self) -> CoreResult<usize> {
-        // Simple approximation - in reality would use platform-specific APIs
-        Ok(8 * 1024 * 1024 * 1024) // 8 GB
+        Ok(crate::resource::memory::MemoryInfo::detect()?.available_memory)
     }
 
     fn total_memory(&self) -> CoreResult<usize> {
-        Ok(16 * 1024 * 1024 * 1024) // 16 GB
+        Ok(crate::resource::memory::MemoryInfo::detect()?.total_memory)
     }
 }
 

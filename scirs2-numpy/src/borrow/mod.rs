@@ -15,7 +15,7 @@
 //! ```rust
 //! # use std::panic::{catch_unwind, AssertUnwindSafe};
 //! #
-//! use numpy::{PyArray1, PyArrayMethods, npyffi::flags};
+//! use scirs2_numpy::{PyArray1, PyArrayMethods, npyffi::flags};
 //! use ndarray::Zip;
 //! use pyo3::{Python, Bound};
 //!
@@ -62,7 +62,7 @@
 //! The second example shows that non-overlapping and interleaved views are also supported.
 //!
 //! ```rust
-//! use numpy::{PyArray1, PyArrayMethods};
+//! use scirs2_numpy::{PyArray1, PyArrayMethods};
 //! use pyo3::{types::{IntoPyDict, PyAnyMethods}, Python, ffi::c_str};
 //!
 //! # fn main() -> pyo3::PyResult<()> {
@@ -94,7 +94,7 @@
 //! ```rust
 //! # use std::panic::{catch_unwind, AssertUnwindSafe};
 //! #
-//! use numpy::{PyArray2, PyArrayMethods};
+//! use scirs2_numpy::{PyArray2, PyArrayMethods};
 //! use pyo3::{types::{IntoPyDict, PyAnyMethods}, Python, ffi::c_str};
 //!
 //! # fn main() -> pyo3::PyResult<()> {
@@ -300,7 +300,7 @@ where
     /// ```rust
     /// # use pyo3::prelude::*;
     /// use pyo3::{py_run, ffi::c_str};
-    /// use numpy::{get_array_module, PyReadonlyArray2};
+    /// use scirs2_numpy::{get_array_module, PyReadonlyArray2};
     /// use nalgebra::{MatrixView, Const, Dyn};
     ///
     /// #[pyfunction]
@@ -609,7 +609,7 @@ where
     /// # Example
     ///
     /// ```
-    /// use numpy::{PyArray, PyArrayMethods, PyUntypedArrayMethods};
+    /// use scirs2_numpy::{PyArray, PyArrayMethods, PyUntypedArrayMethods};
     /// use pyo3::Python;
     ///
     /// Python::attach(|py| {

@@ -93,6 +93,8 @@ impl<'graph, F: Float> Graph<F> {
 
         // Map to store computed values for each node
         let mut computed_values: HashMap<TensorID, NdArray<F>> = HashMap::new();
+        // The second and further outputs of operations that have them, for `nth_tensor`
+        let mut further_outputs: HashMap<TensorID, Vec<NdArray<F>>> = HashMap::new();
 
         // The first genuine failure seen during this pass -- an `Op::compute` error, an
         // unfed placeholder, or a `Variable` missing from the `VariableEnvironment` -- as
@@ -175,7 +177,13 @@ impl<'graph, F: Float> Graph<F> {
             // Collect input arrays from computed values
             let mut missing_input = None;
             for input_node in &node.incoming_nodes {
-                if let Some(input_array) = computed_values.get(&input_node.id) {
+                let found = match input_node.array_selector.checked_sub(1) {
+                    None => computed_values.get(&input_node.id),
+                    Some(n) => further_outputs
+                        .get(&input_node.id)
+                        .and_then(|outputs| outputs.get(n)),
+                };
+                if let Some(input_array) = found {
                     input_arrays.push(input_array.clone());
                 } else {
                     // An input failed to compute (or the topological order is broken).
@@ -212,6 +220,9 @@ impl<'graph, F: Float> Graph<F> {
                     let outputs = compute_ctx.get_outputs();
                     if !outputs.is_empty() {
                         computed_values.insert(node_id, outputs[0].clone());
+                        if outputs.len() > 1 {
+                            further_outputs.insert(node_id, outputs[1..].to_vec());
+                        }
                     } else {
                         // Operation produced no output
                         let err = OpError::RuntimeError(format!(

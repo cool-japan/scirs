@@ -20,7 +20,7 @@
 //!
 //! ## 🎯 Key Features
 //!
-//! - **SciPy Compatibility**: Drop-in replacement for `scipy.integrate` functions
+//! - **Modeled after SciPy**: names and results follow `scipy.integrate`; the arguments follow Rust
 //! - **Adaptive Quadrature**: Automatic error control for definite integrals
 //! - **ODE Solvers**: Explicit/implicit methods (RK45, BDF, Adams) for IVPs and BVPs
 //! - **PDE Solvers**: Finite difference, finite element, spectral methods
@@ -50,7 +50,7 @@
 //! Add to your `Cargo.toml`:
 //! ```toml
 //! [dependencies]
-//! scirs2-integrate = "0.6.7"
+//! scirs2-integrate = "0.6.8"
 //! ```
 
 //!
@@ -211,18 +211,6 @@
 //!     └── GPU-accelerated solvers
 //! ```
 //!
-//! ## 📊 Performance
-//!
-//! | Problem Type | Size | CPU | GPU | Speedup |
-//! |--------------|------|-----|-----|---------|
-//! | 1D Quadrature | 10⁶ points | 25ms | N/A | - |
-//! | ODE (RK45) | 10⁴ steps | 180ms | 15ms | 12× |
-//! | 2D Heat Equation | 100×100 grid | 450ms | 8ms | 56× |
-//! | 3D Poisson | 64³ grid | 3.2s | 45ms | 71× |
-//! | Navier-Stokes | 128² grid | 8.5s | 120ms | 71× |
-//!
-//! **Note**: Benchmarks on AMD Ryzen 9 5950X + NVIDIA RTX 3090.
-//!
 //! ## 🔗 Integration
 //!
 //! - **scirs2-linalg**: Matrix operations for implicit solvers
@@ -232,8 +220,8 @@
 //!
 //! ## 🔒 Version Information
 //!
-//! - **Version**: 0.6.7
-//! - **Release Date**: 2026-12-26
+//! - **Version**: 0.6.8
+//! - **Release Date**: 2026-12-29
 //! - **MSRV** (Minimum Supported Rust Version): 1.70.0
 //! - **Documentation**: [docs.rs/scirs2-integrate](https://docs.rs/scirs2-integrate)
 //! - **Repository**: [github.com/cool-japan/scirs](https://github.com/cool-japan/scirs)

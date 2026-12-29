@@ -1,14 +1,16 @@
 # scirs2 Meta-Crate TODO
 
-## Status: v0.6.6 (released 2026-12-09)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** the results of the crates that this one re-exports change: above all, `fft` and `ifft` without a length keep the length of the input, and wavelet coefficients stored with 0.6.7 or older must not be fed to the inverse transforms of 0.6.8. In this crate only the documentation changed. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2`, 2026-12-28, 0 failed): 31 passed / 0 ignored with default features; 12 documentation examples pass. `--all-features` was not run for this release.
 
 **0.6.6:** `special_fns::erf` and `erfc` of the umbrella crate use the exact `scirs2-core` kernels (they were the three-term Abramowitz-Stegun 7.1.26 approximation). See CHANGELOG.md `[0.6.6]`.
 
-Test suite (`cargo nextest`, 2026-12-08, 0 failed): 31 passed / 0 skipped with default features; 36 passed / 0 skipped with `--all-features`.
-
 ## Purpose
 
-The `scirs2` meta-crate is the all-in-one convenience entry-point for the SciRS2 ecosystem. It re-exports all sub-crates via Cargo feature flags, exposing them as unified top-level modules. Users who want a single dependency add `scirs2 = "0.6.5"` instead of listing each sub-crate individually.
+The `scirs2` meta-crate is the all-in-one convenience entry-point for the SciRS2 ecosystem. It re-exports all sub-crates via Cargo feature flags, exposing them as unified top-level modules. Users who want a single dependency add `scirs2 = "0.6.8"` instead of listing each sub-crate individually.
 
 ---
 

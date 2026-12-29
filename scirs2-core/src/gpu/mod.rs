@@ -17,6 +17,7 @@ pub mod device_info;
 pub mod heterogeneous;
 pub mod kernels;
 pub mod memory_management;
+mod operations;
 pub mod stream_allocator;
 pub mod tensor_cores;
 
@@ -25,6 +26,7 @@ pub use async_transfer::{
 };
 pub use device_info::GpuDeviceInfo;
 pub use memory_management::unified_memory::{SyncState, UnifiedAllocator, UnifiedBuffer};
+pub(crate) use operations::{F32Operation, Fold, Transpose};
 pub use stream_allocator::{StreamAllocator, StreamId};
 
 /// GPU backend type
@@ -45,40 +47,24 @@ pub enum GpuBackend {
 }
 
 impl Default for GpuBackend {
+    /// The CPU, always: nothing runs on a GPU unless a program asks for one by name, as with
+    /// `GpuContext::new(GpuBackend::Wgpu)`.
+    ///
+    /// On the CPU the operations of [`GpuContext`] (`gemm`, `relu`, `sum_all`, ...) compute.
+    /// Kernels compiled from shader source do not run there: their `dispatch` does nothing.
     fn default() -> Self {
-        Self::preferred()
+        GpuBackend::Cpu
     }
 }
 
 impl GpuBackend {
-    /// Get the preferred GPU backend for the current system
+    /// The backend that is used when none is asked for, which is the CPU, see
+    /// [`GpuBackend::default`].
+    ///
+    /// [`backends::detect_gpu_backends`] lists the devices of the system, and
+    /// [`GpuBackend::is_available`] tells whether a context can be made for a backend.
     pub fn preferred() -> Self {
-        // Use the backend detection system to find the optimal backend
-        // This will properly detect available GPUs and fall back to CPU if needed
-        match backends::initialize_optimal_backend() {
-            Ok(backend) => {
-                // If we get a non-CPU backend, verify it's actually usable
-                if backend != GpuBackend::Cpu {
-                    // Check if we can actually create a context with this backend
-                    // For now, since implementations are stubs, fall back to CPU
-                    #[cfg(not(test))]
-                    {
-                        // In non-test environments, we don't have real GPU implementations yet
-                        return GpuBackend::Cpu;
-                    }
-                    #[cfg(test)]
-                    {
-                        // In tests, we can pretend the backend works
-                        return backend;
-                    }
-                }
-                backend
-            }
-            Err(_) => {
-                // If detection fails entirely, use CPU
-                GpuBackend::Cpu
-            }
-        }
+        Self::default()
     }
 
     /// Check if this backend is available on the current system
@@ -86,7 +72,7 @@ impl GpuBackend {
         match self {
             // Check runtime availability for GPU backends
             GpuBackend::Cuda => false, // CUDA backend retired from scirs2-core in 0.6.x — use oxicuda-* crates
-            GpuBackend::Rocm => cfg!(feature = "rocm"), // Would use ROCm runtime check
+            GpuBackend::Rocm => false, // No context is implemented for ROCm, see `GpuContext::new`
             GpuBackend::Wgpu => {
                 #[cfg(feature = "wgpu")]
                 {
@@ -556,7 +542,18 @@ impl GpuCompiler {
         Self { inner }
     }
 
-    /// Compile a kernel from source
+    /// Compile a kernel from source. A kernel runs one entry point.
+    ///
+    /// The names for `set_buffer` and the setters of scalars are those of the source: on WebGPU
+    /// the variables and the fields of the uniform, on Metal the parameters. A threadgroup of
+    /// Metal has 256 threads in a row unless the source contains a comment such as
+    /// `// threads_per_threadgroup: 16 16 1`; a work-group of OpenCL has 256 work-items in a row
+    /// unless the source declares `reqd_work_group_size`.
+    ///
+    /// # Errors
+    ///
+    /// If the source does not compile, and always on [`GpuBackend::Cpu`], which cannot run
+    /// shaders.
     pub fn compile(&self, source: &str) -> Result<GpuKernelHandle, GpuError> {
         let kernel = self.inner.compile(source)?;
         Ok(GpuKernelHandle::new(kernel))
@@ -592,7 +589,13 @@ pub struct GpuContext {
 }
 
 impl GpuContext {
-    /// Create a new GPU context with the specified backend
+    /// Create a new GPU context with the specified backend.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::BackendNotAvailable`] if the backend was not compiled in or finds no device,
+    /// and [`GpuError::BackendNotImplemented`] for ROCm. A context for a GPU never falls back to
+    /// the CPU.
     pub fn new(backend: GpuBackend) -> Result<Self, GpuError> {
         // CUDA was retired from scirs2-core in 0.6.x (moved to the per-crate oxicuda-*
         // backends). Intercept it before the generic availability checks so callers
@@ -603,24 +606,13 @@ impl GpuContext {
             ));
         }
 
-        // First check if the backend is available at compile time
+        if backend == GpuBackend::Rocm {
+            return Err(GpuError::BackendNotImplemented(backend));
+        }
+        // Asks for the feature and for a device at runtime. `detect_gpu_backends` is no judge
+        // here: it asks command line tools of the vendors.
         if !backend.is_available() {
             return Err(GpuError::BackendNotAvailable(backend.to_string()));
-        }
-
-        // For non-CPU backends, also check runtime availability
-        if backend != GpuBackend::Cpu {
-            let detection_result = backends::detect_gpu_backends();
-            let backend_available = detection_result
-                .devices
-                .iter()
-                .any(|d| d.backend == backend && d.backend != GpuBackend::Cpu);
-
-            if !backend_available {
-                return Err(GpuError::BackendNotAvailable(format!(
-                    "{backend} (no devices detected at runtime)"
-                )));
-            }
         }
 
         let inner = match backend {
@@ -629,26 +621,7 @@ impl GpuContext {
                     "CUDA backend was removed from scirs2-core in 0.6.x; use the oxicuda-* crates directly (per-crate `cuda` feature). See SCIRS2_POLICY.md".to_string(),
                 ));
             }
-            GpuBackend::Rocm => {
-                #[cfg(feature = "rocm")]
-                {
-                    // This is just a stub - in a real implementation, we would use the hip-sys crate
-                    // to create a ROCm context and return it
-                    #[cfg(test)]
-                    {
-                        // For testing, we can use a mock implementation
-                        Arc::new(CpuContext::new()) as Arc<dyn GpuContextImpl>
-                    }
-                    #[cfg(not(test))]
-                    {
-                        return Err(GpuError::BackendNotImplemented(backend));
-                    }
-                }
-                #[cfg(not(feature = "rocm"))]
-                {
-                    return Err(GpuError::UnsupportedBackend(backend));
-                }
-            }
+            GpuBackend::Rocm => return Err(GpuError::BackendNotImplemented(backend)),
             GpuBackend::Wgpu => {
                 #[cfg(feature = "wgpu")]
                 {
@@ -776,8 +749,7 @@ impl GpuContext {
         let kernel_source = kernel.source_for_backend(self.backend)?;
         let metadata = kernel.metadata();
 
-        let handle = self.compile_kernel_with_metadata(&kernel_source, &metadata)?;
-        Ok(handle)
+        self.compile_registered(name, &kernel_source, &metadata)
     }
 
     /// Get a specialized kernel from the registry
@@ -790,8 +762,28 @@ impl GpuContext {
         let kernel_source = specialized.source_for_backend(self.backend)?;
         let metadata = specialized.metadata();
 
-        let handle = self.compile_kernel_with_metadata(&kernel_source, &metadata)?;
-        Ok(handle)
+        self.compile_registered(name, &kernel_source, &metadata)
+    }
+
+    /// Compile a kernel of the registry, unless it consists of several passes: a handle runs
+    /// one, and the first alone would give a wrong result.
+    fn compile_registered(
+        &self,
+        name: &str,
+        source: &str,
+        metadata: &kernels::KernelMetadata,
+    ) -> Result<GpuKernelHandle, GpuError> {
+        let entry_point = match self.backend {
+            GpuBackend::Wgpu => "@compute",
+            GpuBackend::Cuda | GpuBackend::Rocm => "__global__ void",
+            _ => "kernel void ",
+        };
+        match source.matches(entry_point).count() {
+            0 | 1 => self.compile_kernel_with_metadata(source, metadata),
+            passes => Err(GpuError::KernelCompilationError(format!(
+                "{name} has {passes} entry points, and a kernel runs one"
+            ))),
+        }
     }
 
     /// Compile a kernel with metadata
@@ -803,25 +795,26 @@ impl GpuContext {
         self.execute(|compiler| compiler.compile(source))
     }
 
-    /// Get available memory on the device
+    /// Bytes that this process can still allocate on the device without a loss of speed, or `None`
+    /// if the backend does not know
     pub fn get_available_memory(&self) -> Option<usize> {
-        // In a real implementation, this would query the device
-        // For now, return a placeholder value
-        Some(1024 * 1024 * 1024) // 1GB
+        let (available, _) = self.inner.memory()?;
+        Some(available)
     }
 
-    /// Get total memory on the device
+    /// Bytes that this process can allocate on the device without a loss of speed, or `None` if the
+    /// backend does not know
     pub fn get_total_memory(&self) -> Option<usize> {
-        // In a real implementation, this would query the device
-        // For now, return a placeholder value
-        #[cfg(target_arch = "wasm32")]
-        return Some(512 * 1024 * 1024); // 512MB for WASM32
-
-        #[cfg(not(target_arch = "wasm32"))]
-        Some((4u64 * 1024 * 1024 * 1024) as usize) // 4GB for native
+        let (_, total) = self.inner.memory()?;
+        Some(total)
     }
 
-    /// Launch a kernel with the given parameters
+    /// Launch a kernel by its name
+    ///
+    /// # Errors
+    ///
+    /// Always, because this is not implemented. Use [`GpuContext::get_kernel`] or
+    /// [`GpuContext::execute`] and [`GpuKernelHandle::dispatch`].
     pub fn launch_kernel(
         &self,
         kernel_name: &str,
@@ -829,57 +822,92 @@ impl GpuContext {
         block_size: (usize, usize, usize),
         args: &[DynamicKernelArg],
     ) -> Result<(), GpuError> {
-        // Placeholder implementation
         let _ = (kernel_name, grid_size, block_size, args);
-        Ok(())
+        Err(not_implemented(
+            "launch_kernel",
+            "use get_kernel and dispatch",
+        ))
     }
 
     /// Transfer data from host to device asynchronously
+    ///
+    /// # Errors
+    ///
+    /// Always, because this is not implemented: a [`GpuPtr`] is not backed by device memory.
+    /// Use [`GpuContext::create_buffer_from_slice`] and [`GpuBuffer::copy_to_host`].
     pub fn transfer_async_host_to_device<T: GpuDataType>(
         &self,
         ptr: &GpuPtr<T>,
         data: &[T],
     ) -> Result<(), GpuError> {
-        // Placeholder implementation
         let _ = (ptr, data);
-        Ok(())
+        Err(not_implemented(
+            "transfer_async_host_to_device",
+            "use create_buffer_from_slice and copy_to_host",
+        ))
     }
 
     /// Transfer data from host to device synchronously
+    ///
+    /// # Errors
+    ///
+    /// Always, because this is not implemented: a [`GpuPtr`] is not backed by device memory.
+    /// Use [`GpuContext::create_buffer_from_slice`] and [`GpuBuffer::copy_to_host`].
     pub fn transfer_host_to_device<T: GpuDataType>(
         &self,
         ptr: &GpuPtr<T>,
         data: &[T],
     ) -> Result<(), GpuError> {
-        // Placeholder implementation
         let _ = (ptr, data);
-        Ok(())
+        Err(not_implemented(
+            "transfer_host_to_device",
+            "use create_buffer_from_slice and copy_to_host",
+        ))
     }
 
     /// Transfer data from device to host asynchronously
+    ///
+    /// # Errors
+    ///
+    /// Always, because this is not implemented: a [`GpuPtr`] is not backed by device memory.
+    /// Use [`GpuContext::create_buffer_from_slice`] and [`GpuBuffer::copy_to_host`].
     pub fn transfer_async_device_to_host<T: GpuDataType>(
         &self,
         ptr: &GpuPtr<T>,
         data: &mut [T],
     ) -> Result<(), GpuError> {
-        // Placeholder implementation
         let _ = (ptr, data);
-        Ok(())
+        Err(not_implemented(
+            "transfer_async_device_to_host",
+            "use create_buffer_from_slice and copy_to_host",
+        ))
     }
 
     /// Transfer data from device to host synchronously
+    ///
+    /// # Errors
+    ///
+    /// Always, because this is not implemented: a [`GpuPtr`] is not backed by device memory.
+    /// Use [`GpuContext::create_buffer_from_slice`] and [`GpuBuffer::copy_to_host`].
     pub fn transfer_device_to_host<T: GpuDataType>(
         &self,
         ptr: &GpuPtr<T>,
         data: &mut [T],
     ) -> Result<(), GpuError> {
-        // Placeholder implementation
         let _ = (ptr, data);
-        Ok(())
+        Err(not_implemented(
+            "transfer_device_to_host",
+            "use create_buffer_from_slice and copy_to_host",
+        ))
     }
 
     /// Execute a kernel with dynamic compilation and parameter passing
-    /// This method is expected by scirs2-vision for GPU operations
+    ///
+    /// # Errors
+    ///
+    /// Always, because this is not implemented: the parameters do not say which binding of the
+    /// source a buffer belongs to. Use [`GpuContext::execute`], [`GpuCompiler::compile`] and
+    /// [`GpuKernelHandle::dispatch`].
     pub fn execute_kernel(
         &self,
         source: &str,
@@ -888,17 +916,11 @@ impl GpuContext {
         int_params: &[u32],
         float_params: &[f32],
     ) -> Result<(), GpuError> {
-        // For now, provide a basic implementation that logs the execution
-        // In a real implementation, this would compile and execute the kernel
-        eprintln!(
-            "GPU kernel execution (source length: {}, buffers: {}, workgroups: {:?})",
-            source.len(),
-            buffers.len(),
-            work_groups
-        );
-        eprintln!("Int params: {int_params:?}");
-        eprintln!("Float params: {float_params:?}");
-        Ok(())
+        let _ = (source, buffers, work_groups, int_params, float_params);
+        Err(not_implemented(
+            "execute_kernel",
+            "use execute, compile and dispatch",
+        ))
     }
 
     /// Read data from a GPU buffer
@@ -906,180 +928,12 @@ impl GpuContext {
     pub fn read_buffer<T: GpuDataType>(&self, buffer: &GpuBuffer<T>) -> Result<Vec<T>, GpuError> {
         Ok(buffer.to_vec())
     }
+}
 
-    /// Global sum reduction
-    pub fn sum_all<T: GpuDataType>(&self, buffer: &GpuBuffer<T>) -> Result<GpuBuffer<T>, GpuError> {
-        self.sum_all_cpu_fallback(buffer)
-    }
-
-    /// Global mean reduction
-    pub fn mean_all<T: GpuDataType>(
-        &self,
-        buffer: &GpuBuffer<T>,
-    ) -> Result<GpuBuffer<T>, GpuError> {
-        self.mean_all_cpu_fallback(buffer)
-    }
-
-    /// Global max reduction
-    pub fn max_all<T: GpuDataType>(&self, buffer: &GpuBuffer<T>) -> Result<GpuBuffer<T>, GpuError> {
-        self.max_all_cpu_fallback(buffer)
-    }
-
-    /// Global min reduction
-    pub fn min_all<T: GpuDataType>(&self, buffer: &GpuBuffer<T>) -> Result<GpuBuffer<T>, GpuError> {
-        self.min_all_cpu_fallback(buffer)
-    }
-
-    /// Sum reduction along an axis
-    pub fn sum_axis<T: GpuDataType>(
-        &self,
-        buffer: &GpuBuffer<T>,
-        shape: &[usize],
-        axis: usize,
-    ) -> Result<GpuBuffer<T>, GpuError> {
-        self.sum_axis_cpu_fallback(buffer, shape, axis)
-    }
-
-    /// Mean reduction along an axis
-    pub fn mean_axis<T: GpuDataType>(
-        &self,
-        buffer: &GpuBuffer<T>,
-        shape: &[usize],
-        axis: usize,
-    ) -> Result<GpuBuffer<T>, GpuError> {
-        self.mean_axis_cpu_fallback(buffer, shape, axis)
-    }
-
-    /// Max reduction along an axis
-    pub fn max_axis<T: GpuDataType>(
-        &self,
-        buffer: &GpuBuffer<T>,
-        shape: &[usize],
-        axis: usize,
-    ) -> Result<GpuBuffer<T>, GpuError> {
-        self.max_axis_cpu_fallback(buffer, shape, axis)
-    }
-
-    /// Min reduction along an axis
-    pub fn min_axis<T: GpuDataType>(
-        &self,
-        buffer: &GpuBuffer<T>,
-        shape: &[usize],
-        axis: usize,
-    ) -> Result<GpuBuffer<T>, GpuError> {
-        self.min_axis_cpu_fallback(buffer, shape, axis)
-    }
-
-    /// Broadcast a buffer to a different shape
-    pub fn broadcast<T: GpuDataType>(
-        &self,
-        buffer: &GpuBuffer<T>,
-        from_shape: &[usize],
-        to_shape: &[usize],
-    ) -> Result<GpuBuffer<T>, GpuError> {
-        self.broadcast_cpu_fallback(buffer, from_shape, to_shape)
-    }
-
-    /// Scale a buffer by a scalar value
-    pub fn scale<T: GpuDataType>(
-        &self,
-        buffer: &GpuBuffer<T>,
-        scalar: T,
-    ) -> Result<GpuBuffer<T>, GpuError> {
-        self.scale_cpu_fallback(buffer, scalar)
-    }
-
-    /// General matrix multiplication: C = A @ B
-    pub fn gemm<T: GpuDataType>(
-        &self,
-        a: &GpuBuffer<T>,
-        b: &GpuBuffer<T>,
-        m: usize,
-        k: usize,
-        n: usize,
-    ) -> Result<GpuBuffer<T>, GpuError> {
-        self.gemm_cpu_fallback(a, b, m, k, n)
-    }
-
-    /// GEMM with transposed B: C = A @ B^T
-    pub fn gemm_transpose_b<T: GpuDataType>(
-        &self,
-        a: &GpuBuffer<T>,
-        b: &GpuBuffer<T>,
-        m: usize,
-        k: usize,
-        n: usize,
-    ) -> Result<GpuBuffer<T>, GpuError> {
-        self.gemm_transpose_b_cpu_fallback(a, b, m, k, n)
-    }
-
-    /// GEMM with transposed A: C = A^T @ B
-    pub fn gemm_transpose_a<T: GpuDataType>(
-        &self,
-        a: &GpuBuffer<T>,
-        b: &GpuBuffer<T>,
-        m: usize,
-        k: usize,
-        n: usize,
-    ) -> Result<GpuBuffer<T>, GpuError> {
-        self.gemm_transpose_a_cpu_fallback(a, b, m, k, n)
-    }
-
-    /// ReLU activation forward pass
-    pub fn relu<T: GpuDataType>(&self, input: &GpuBuffer<T>) -> Result<GpuBuffer<T>, GpuError> {
-        self.relu_cpu_fallback(input)
-    }
-
-    /// ReLU backward pass
-    pub fn relu_backward<T: GpuDataType>(
-        &self,
-        grad_output: &GpuBuffer<T>,
-        input: &GpuBuffer<T>,
-    ) -> Result<GpuBuffer<T>, GpuError> {
-        self.relu_backward_cpu_fallback(grad_output, input)
-    }
-
-    /// Sigmoid activation forward pass
-    pub fn sigmoid<T: GpuDataType>(&self, input: &GpuBuffer<T>) -> Result<GpuBuffer<T>, GpuError> {
-        self.sigmoid_cpu_fallback(input)
-    }
-
-    /// Sigmoid backward pass
-    pub fn sigmoid_backward<T: GpuDataType>(
-        &self,
-        grad_output: &GpuBuffer<T>,
-        input: &GpuBuffer<T>,
-    ) -> Result<GpuBuffer<T>, GpuError> {
-        self.sigmoid_backward_cpu_fallback(grad_output, input)
-    }
-
-    /// Tanh activation forward pass
-    pub fn tanh<T: GpuDataType>(&self, input: &GpuBuffer<T>) -> Result<GpuBuffer<T>, GpuError> {
-        self.tanh_cpu_fallback(input)
-    }
-
-    /// Tanh backward pass
-    pub fn tanh_backward<T: GpuDataType>(
-        &self,
-        grad_output: &GpuBuffer<T>,
-        input: &GpuBuffer<T>,
-    ) -> Result<GpuBuffer<T>, GpuError> {
-        self.tanh_backward_cpu_fallback(grad_output, input)
-    }
-
-    /// GELU activation forward pass
-    pub fn gelu<T: GpuDataType>(&self, input: &GpuBuffer<T>) -> Result<GpuBuffer<T>, GpuError> {
-        self.gelu_cpu_fallback(input)
-    }
-
-    /// GELU backward pass
-    pub fn gelu_backward<T: GpuDataType>(
-        &self,
-        grad_output: &GpuBuffer<T>,
-        input: &GpuBuffer<T>,
-    ) -> Result<GpuBuffer<T>, GpuError> {
-        self.gelu_backward_cpu_fallback(grad_output, input)
-    }
+fn not_implemented(function: &str, instead: &str) -> GpuError {
+    GpuError::Other(format!(
+        "GpuContext::{function} is not implemented: {instead}"
+    ))
 }
 
 impl fmt::Debug for GpuContext {
@@ -1202,6 +1056,20 @@ pub(crate) trait GpuContextImpl: Send + Sync {
         Ok(()) // Default: no-op
     }
 
+    /// Available and total memory in bytes, or `None` if the backend cannot ask for them
+    fn memory(&self) -> Option<(usize, usize)> {
+        None
+    }
+
+    /// Compute an operation on the device, or `None` if the backend does not implement it.
+    fn compute_f32(
+        &self,
+        _operation: &F32Operation,
+        _inputs: &[&Arc<dyn GpuBufferImpl>],
+    ) -> Option<Result<Arc<dyn GpuBufferImpl>, GpuError>> {
+        None
+    }
+
     /// Support dynamic downcasting of concrete context implementations
     fn as_any(&self) -> &dyn std::any::Any
     where
@@ -1276,10 +1144,10 @@ impl GpuBufferImpl for CpuBuffer {
 struct CpuCompiler;
 
 impl GpuCompilerImpl for CpuCompiler {
-    fn compile(&self, source: &str) -> Result<Arc<dyn GpuKernelImpl>, GpuError> {
-        // In a real implementation, we would parse and execute the kernel
-        // For now, just return a dummy implementation
-        Ok(Arc::new(CpuKernel))
+    /// There is no interpreter for shader sources: a handle whose `dispatch` does nothing would
+    /// leave the output buffers as they are, without a word.
+    fn compile(&self, _source: &str) -> Result<Arc<dyn GpuKernelImpl>, GpuError> {
+        Err(GpuError::BackendNotImplemented(GpuBackend::Cpu))
     }
 
     fn compile_typed(
@@ -1304,37 +1172,8 @@ impl GpuCompilerImpl for CpuCompiler {
             "no CPU fallback implementation is registered for kernel '{name}' with the \
              requested types; only a real f32 'vector_add' kernel is available on the \
              pure-Rust CPU backend without a compiled GPU shader. Use GpuCompiler::compile \
-             with real kernel source for other kernels."
+             on a GPU backend for other kernels."
         )))
-    }
-}
-
-/// CPU kernel implementation
-struct CpuKernel;
-
-impl GpuKernelImpl for CpuKernel {
-    fn set_buffer(&self, _name: &str, buffer: &Arc<dyn GpuBufferImpl>) {
-        // In a real implementation, we would store the buffer
-    }
-
-    fn set_u32(&self, _name: &str, value: u32) {
-        // In a real implementation, we would store the value
-    }
-
-    fn set_i32(&self, _name: &str, value: i32) {
-        // In a real implementation, we would store the value
-    }
-
-    fn set_f32(&self, _name: &str, value: f32) {
-        // In a real implementation, we would store the value
-    }
-
-    fn set_f64(&self, _name: &str, value: f64) {
-        // In a real implementation, we would store the value
-    }
-
-    fn dispatch(&self, workgroups: [u32; 3]) {
-        // In a real implementation, we would execute the kernel
     }
 }
 
@@ -1598,21 +1437,16 @@ mod tests {
         buffer.copy_to_host(&mut data).expect("Operation failed");
     }
 
+    /// A kernel without an implementation once compiled, and its dispatch did nothing.
     #[test]
-    fn test_gpu_kernel_handle() {
-        let kernel = Arc::new(CpuKernel);
-        let handle = GpuKernelHandle::new(kernel);
-
-        // Test setting various parameter types
-        let buffer = GpuBuffer::<f32>::new(Arc::new(CpuBuffer::new(16)), 4);
-        handle.set_buffer("input", &buffer);
-        handle.set_u32("size", 100);
-        handle.set_i32("offset", -5);
-        handle.set_f32("scale", 2.5);
-        handle.set_f64("precision", 0.0001);
-
-        // Test dispatch
-        handle.dispatch([16, 8, 1]);
+    fn cpu_backend_does_not_compile_shaders() {
+        let context = GpuContext::new(GpuBackend::Cpu).expect("CPU context");
+        let compiled = context.execute(|compiler| compiler.compile("kernel void test() {}"));
+        assert!(matches!(
+            compiled.err(),
+            Some(GpuError::BackendNotImplemented(GpuBackend::Cpu))
+        ));
+        assert!(context.get_kernel("axpy").is_err());
     }
 
     #[test]
@@ -1622,8 +1456,8 @@ mod tests {
         assert_eq!(context.backend_name(), "CPU");
 
         // Test memory query methods
-        assert_eq!(context.get_available_memory(), Some(1024 * 1024 * 1024));
-        assert_eq!(context.get_total_memory(), Some(4 * 1024 * 1024 * 1024));
+        assert_eq!(context.get_available_memory(), None);
+        assert_eq!(context.get_total_memory(), None);
     }
 
     #[test]
@@ -1657,18 +1491,6 @@ mod tests {
                 panic!("expected BackendNotAvailable for retired CUDA backend, got: {other:?}")
             }
         }
-    }
-
-    #[test]
-    fn test_gpu_compiler() {
-        let compiler_impl = Arc::new(CpuCompiler);
-        let compiler = GpuCompiler::new(compiler_impl);
-
-        // Test compiling from source
-        let kernel = compiler
-            .compile("dummy kernel source")
-            .expect("Operation failed");
-        kernel.dispatch([1, 1, 1]);
     }
 
     /// Regression test: `compile_kernel::<f32, f32>("vector_add")` must
@@ -1718,10 +1540,7 @@ mod tests {
     #[test]
     fn test_gpu_context_execute() {
         let context = GpuContext::new(GpuBackend::Cpu).expect("Operation failed");
-
-        let result = context.execute(|compiler| compiler.compile("test kernel").is_ok());
-
-        assert!(result);
+        assert_eq!(context.execute(|_| 42), 42);
     }
 
     #[test]
@@ -1837,9 +1656,9 @@ mod tests {
 
         // Compile a kernel and dispatch it inside the batch
         let dispatch_result = context.execute(|compiler| {
-            compiler.compile("dummy kernel source").map(|kernel| {
-                kernel.dispatch([4, 1, 1]);
-            })
+            compiler
+                .compile_kernel::<f32, f32>("vector_add")
+                .map(|kernel| kernel.dispatch([4, 1, 1]))
         });
         assert!(
             dispatch_result.is_ok(),
@@ -1866,8 +1685,7 @@ mod tests {
 
     #[test]
     fn test_gpu_kernel_dispatch_no_wait() {
-        // Create a kernel handle backed by CpuKernel
-        let kernel = Arc::new(CpuKernel);
+        let kernel = Arc::new(CpuVectorAddKernel::new());
         let handle = GpuKernelHandle::new(kernel);
 
         // Bind a buffer and scalar so the kernel has state

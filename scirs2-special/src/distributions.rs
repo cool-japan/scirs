@@ -505,368 +505,102 @@ pub fn gdtrc<T: Float + FromPrimitive + Display + Debug + AddAssign>(
 
 /// Kolmogorov distribution CDF
 ///
-/// Computes the CDF of the Kolmogorov distribution (supremum of Brownian bridge).
+/// The limit distribution of `sqrt(n) D_n`, where `D_n` is the Kolmogorov-Smirnov statistic of a
+/// sample of size n (the supremum of a Brownian bridge).
+///
+/// This is the cumulative distribution function. `scipy.special.kolmogorov` is the survival
+/// function, `1 - kolmogorov(x)`.
 ///
 /// # Arguments
 /// * `x` - Point at which to evaluate
 ///
 /// # Returns
-/// P(D_n * sqrt(n) <= x) where D_n is the Kolmogorov-Smirnov statistic
+/// The limit of `P(sqrt(n) D_n <= x)`
+///
+/// # Examples
+/// ```
+/// use scirs2_special::kolmogorov;
+///
+/// // scipy.stats.kstwobign.cdf(1.2)
+/// assert!((kolmogorov(1.2f64) - 0.887750333329275).abs() < 1e-14);
+/// ```
 #[allow(dead_code)]
 pub fn kolmogorov<T: Float + FromPrimitive>(x: T) -> T {
-    if x <= T::zero() {
-        return T::zero();
-    }
-
-    if x >= const_f64::<T>(6.0) {
-        return T::one();
-    }
-
-    // Use the alternating series representation
-    let pi = const_f64::<T>(PI);
-    let mut sum = T::zero();
-    let mut k = T::one();
-    let tol = const_f64::<T>(1e-12);
-
-    loop {
-        let term = const_f64::<T>(2.0)
-            * (-(const_f64::<T>(2.0) * k * k * x * x)).exp()
-            * ((const_f64::<T>(2.0) * k * k * x * x - T::one()) * const_f64::<T>(2.0)).exp();
-
-        sum = sum
-            + if k
-                .to_isize()
-                .expect("Failed to convert Float to isize for parity check")
-                % 2
-                == 0
-            {
-                -term
-            } else {
-                term
-            };
-
-        if term.abs() < tol {
-            break;
-        }
-
-        k = k + T::one();
-    }
-
-    (const_f64::<T>(8.0) * x / pi.sqrt()) * sum
+    from_f64(kolmogorov_tails(to_f64(x)).0)
 }
 
-/// Inverse of Kolmogorov distribution with sophisticated root-finding
+/// `(P(K <= x), P(K > x))` for the Kolmogorov distribution, each without cancellation where it is
+/// the smaller one
+fn kolmogorov_tails(x: f64) -> (f64, f64) {
+    if x.is_nan() {
+        return (f64::NAN, f64::NAN);
+    }
+    if x <= 0.0 {
+        return (0.0, 1.0);
+    }
+    if x < 1.0 {
+        // sqrt(2 pi) / x * sum of exp(-(2k-1)^2 pi^2 / (8 x^2))
+        let exponent = PI * PI / (8.0 * x * x);
+        let sum: f64 = (0..5)
+            .map(|k| f64::from((2 * k + 1) * (2 * k + 1)))
+            .map(|square| (-square * exponent).exp())
+            .sum();
+        let lower = (2.0 * PI).sqrt() / x * sum;
+        (lower, 1.0 - lower)
+    } else {
+        // 2 * sum of (-1)^(k-1) exp(-2 k^2 x^2)
+        let exponent = 2.0 * x * x;
+        let mut upper = 0.0;
+        for k in (1..=5_i32).rev() {
+            let term = 2.0 * (-f64::from(k * k) * exponent).exp();
+            upper = term - upper;
+        }
+        (1.0 - upper, upper)
+    }
+}
+
+/// Inverse of [`kolmogorov`]: the x with `kolmogorov(x) = p`
+///
+/// `scipy.special.kolmogi` is the inverse of the survival function, `kolmogi(1 - p)` here.
+///
+/// # Returns
+/// 0 for p = 0 and infinity for p = 1
+///
+/// # Examples
+/// ```
+/// use scirs2_special::kolmogi;
+///
+/// // The critical value at the level of 5 %: scipy.stats.kstwobign.ppf(0.95)
+/// assert!((kolmogi(0.95f64).unwrap() - 1.3580986393225505).abs() < 1e-14);
+/// ```
 #[allow(dead_code)]
 pub fn kolmogi<T: Float + FromPrimitive + Display>(p: T) -> SpecialResult<T> {
     check_probability(p, "p")?;
 
-    // Handle special cases
-    let zero = T::zero();
-    let one = T::one();
-    let tol = const_f64::<T>(1e-12);
-
-    if p <= const_f64::<T>(1e-15) {
-        return Ok(zero);
+    let p = to_f64(p);
+    if p == 0.0 {
+        return Ok(T::zero());
     }
-    if p >= one - const_f64::<T>(1e-15) {
-        return Ok(const_f64::<T>(10.0)); // Very large value for p ≈ 1
+    if p == 1.0 {
+        return Ok(T::infinity());
     }
 
-    // Get a good initial guess using asymptotic approximations
-    let initial_guess = kolmogorov_inverse_initial_guess(p)?;
-
-    // Try different methods in order of sophistication
-
-    // Method 1: Halley's method (fastest convergence when it works)
-    if let Ok(result) = kolmogorov_inverse_halley(p, initial_guess, tol) {
-        return Ok(result);
-    } // Continue to next method
-
-    // Method 2: Newton's method with improved derivative estimation
-    if let Ok(result) = kolmogorov_inverse_newton_improved(p, initial_guess, tol) {
-        return Ok(result);
-    } // Continue to next method
-
-    // Method 3: Bracketed Newton (combines Newton with bracketing for robustness)
-    if let Ok(result) = kolmogorov_inverse_bracketed_newton(p, tol) {
-        return Ok(result);
-    } // Continue to next method
-
-    // Method 4: Enhanced bisection with better bounds as fallback
-    kolmogorov_inverse_enhanced_bisection(p, tol)
-}
-
-/// Get a good initial guess for Kolmogorov inverse using asymptotic approximations
-#[allow(dead_code)]
-fn kolmogorov_inverse_initial_guess<T: Float + FromPrimitive>(p: T) -> SpecialResult<T> {
-    let zero = T::zero();
-    let one = T::one();
-    let two = const_f64::<T>(2.0);
-    let _half = const_f64::<T>(0.5);
-
-    if p <= const_f64::<T>(0.1) {
-        // For small p, use the approximation: x ≈ sqrt(-ln(p/2)/2)
-        let ln_p_over_2 = (p / two).ln();
-        let arg = -ln_p_over_2 / two;
-        if arg > zero {
-            Ok(arg.sqrt())
+    // Bisection down to neighbouring numbers, on the smaller of the two tails. Every positive p
+    // has its x above 0.03, and every p < 1 below 5.
+    let (mut low, mut high) = (0.03, 5.0);
+    loop {
+        let middle = 0.5 * (low + high);
+        if middle <= low || middle >= high {
+            return Ok(from_f64(middle));
+        }
+        let (lower, upper) = kolmogorov_tails(middle);
+        let below = if p <= 0.5 { lower < p } else { upper > 1.0 - p };
+        if below {
+            low = middle;
         } else {
-            Ok(const_f64::<T>(0.1))
-        }
-    } else if p >= const_f64::<T>(0.9) {
-        // For large p (close to 1), use the approximation: x ≈ sqrt(-ln(2(1-p)))
-        let oneminus_p = one - p;
-        if oneminus_p > const_f64::<T>(1e-15) {
-            let ln_arg = two * oneminus_p;
-            let arg = -ln_arg.ln();
-            if arg > zero {
-                Ok(arg.sqrt())
-            } else {
-                Ok(const_f64::<T>(3.0))
-            }
-        } else {
-            Ok(const_f64::<T>(5.0))
-        }
-    } else {
-        // For intermediate p, use linear interpolation between known points
-        // This gives a reasonable starting point for iterative methods
-        let p_float = p.to_f64().unwrap_or(0.5);
-        let approx = if p_float < 0.5 {
-            // Lower range: interpolate between (0.1, ~0.895) and (0.5, ~1.36)
-            0.895 + (1.36 - 0.895) * (p_float - 0.1) / 0.4
-        } else {
-            // Upper range: interpolate between (0.5, ~1.36) and (0.9, ~1.95)
-            1.36 + (1.95 - 1.36) * (p_float - 0.5) / 0.4
-        };
-        Ok(const_f64::<T>(approx))
-    }
-}
-
-/// Halley's method for Kolmogorov inverse (cubic convergence)
-#[allow(dead_code)]
-fn kolmogorov_inverse_halley<T: Float + FromPrimitive + Display>(
-    target_p: T,
-    initial_x: T,
-    tolerance: T,
-) -> SpecialResult<T> {
-    let mut _x = initial_x;
-    let max_iterations = 50;
-
-    for _iteration in 0..max_iterations {
-        // Compute f(_x) = K(_x) - _p
-        let fx = kolmogorov(_x) - target_p;
-
-        // Check for convergence
-        if fx.abs() < tolerance {
-            return Ok(_x);
-        }
-
-        // Compute f'(_x) and f''(_x) using finite differences for accuracy
-        let h = const_f64::<T>(1e-8);
-        let f_plus = kolmogorov(_x + h) - target_p;
-        let fminus = kolmogorov(_x - h) - target_p;
-
-        let fprime = (f_plus - fminus) / (const_f64::<T>(2.0) * h);
-        let f2prime = (f_plus - const_f64::<T>(2.0) * fx + fminus) / (h * h);
-
-        // Check for zero derivative
-        if fprime.abs() < const_f64::<T>(1e-15) {
-            return Err(SpecialError::ConvergenceError(
-                "Zero derivative in Halley's method".to_string(),
-            ));
-        }
-
-        // Halley's formula: x_{n+1} = x_n - 2*f*f' / (2*f'^2 - f*f'')
-        let numerator = const_f64::<T>(2.0) * fx * fprime;
-        let denominator = const_f64::<T>(2.0) * fprime * fprime - fx * f2prime;
-
-        if denominator.abs() < const_f64::<T>(1e-15) {
-            return Err(SpecialError::ConvergenceError(
-                "Zero denominator in Halley's method".to_string(),
-            ));
-        }
-
-        let step = numerator / denominator;
-        _x = _x - step;
-
-        // Check bounds (Kolmogorov CDF is defined for _x >= 0)
-        if _x < T::zero() {
-            _x = const_f64::<T>(0.01);
-        }
-
-        // Check for convergence in _x
-        if step.abs() < tolerance {
-            return Ok(_x);
+            high = middle;
         }
     }
-
-    Err(SpecialError::ConvergenceError(
-        "Halley's method did not converge".to_string(),
-    ))
-}
-
-/// Improved Newton's method with better derivative estimation
-#[allow(dead_code)]
-fn kolmogorov_inverse_newton_improved<T: Float + FromPrimitive + Display>(
-    target_p: T,
-    initial_x: T,
-    tolerance: T,
-) -> SpecialResult<T> {
-    let mut _x = initial_x;
-    let max_iterations = 100;
-
-    for _iteration in 0..max_iterations {
-        // Compute f(_x) = K(_x) - _p
-        let fx = kolmogorov(_x) - target_p;
-
-        // Check for convergence
-        if fx.abs() < tolerance {
-            return Ok(_x);
-        }
-
-        // Compute derivative using central difference with adaptive step size
-        let h = const_f64::<T>(1e-8) * (T::one() + _x.abs());
-        let f_plus = kolmogorov(_x + h);
-        let fminus = kolmogorov(_x - h);
-        let fprime = (f_plus - fminus) / (const_f64::<T>(2.0) * h);
-
-        // Check for zero derivative
-        if fprime.abs() < const_f64::<T>(1e-15) {
-            return Err(SpecialError::ConvergenceError(
-                "Zero derivative in Newton's method".to_string(),
-            ));
-        }
-
-        // Newton step with damping for stability
-        let raw_step = fx / fprime;
-        let damping = if raw_step.abs() > const_f64::<T>(0.5) {
-            const_f64::<T>(0.5) / raw_step.abs()
-        } else {
-            T::one()
-        };
-
-        let step = raw_step * damping;
-        _x = _x - step;
-
-        // Ensure _x stays positive
-        if _x < T::zero() {
-            _x = const_f64::<T>(0.01);
-        }
-
-        // Check for convergence in _x
-        if step.abs() < tolerance {
-            return Ok(_x);
-        }
-    }
-
-    Err(SpecialError::ConvergenceError(
-        "Improved Newton's method did not converge".to_string(),
-    ))
-}
-
-/// Bracketed Newton method (combines Newton with bisection for robustness)
-#[allow(dead_code)]
-fn kolmogorov_inverse_bracketed_newton<T: Float + FromPrimitive + Display>(
-    target_p: T,
-    tolerance: T,
-) -> SpecialResult<T> {
-    // First, find a good bracket
-    let mut low = T::zero();
-    let mut high = const_f64::<T>(10.0);
-
-    // Ensure we have a proper bracket
-    let f_low = kolmogorov(low) - target_p;
-    let f_high = kolmogorov(high) - target_p;
-
-    if f_low * f_high > T::zero() {
-        // Expand the bracket if needed
-        while kolmogorov(high) < target_p && high < const_f64::<T>(20.0) {
-            high = high * const_f64::<T>(2.0);
-        }
-    }
-
-    let max_iterations = 100;
-
-    for _iteration in 0..max_iterations {
-        // Try Newton step from the midpoint
-        let mid = (low + high) / const_f64::<T>(2.0);
-        let f_mid = kolmogorov(mid) - target_p;
-
-        // Check for convergence
-        if f_mid.abs() < tolerance || (high - low) < tolerance {
-            return Ok(mid);
-        }
-
-        // Compute derivative for Newton step
-        let h = const_f64::<T>(1e-8) * (T::one() + mid.abs());
-        let f_plus = kolmogorov(mid + h) - target_p;
-        let fminus = kolmogorov(mid - h) - target_p;
-        let fprime = (f_plus - fminus) / (const_f64::<T>(2.0) * h);
-
-        if fprime.abs() > const_f64::<T>(1e-15) {
-            // Try Newton step
-            let newton_x = mid - f_mid / fprime;
-
-            // Check if Newton step is within bracket and improves the solution
-            if newton_x > low && newton_x < high {
-                let f_newton = kolmogorov(newton_x) - target_p;
-                if f_newton.abs() < f_mid.abs() {
-                    // Newton step is good, use it to update the bracket
-                    if f_newton * f_low < T::zero() {
-                        high = newton_x;
-                    } else {
-                        low = newton_x;
-                    }
-                    continue;
-                }
-            }
-        }
-
-        // Fall back to bisection step
-        if f_mid * f_low < T::zero() {
-            high = mid;
-        } else {
-            low = mid;
-        }
-    }
-
-    Ok((low + high) / const_f64::<T>(2.0))
-}
-
-/// Enhanced bisection with better bounds (fallback method)
-#[allow(dead_code)]
-fn kolmogorov_inverse_enhanced_bisection<T: Float + FromPrimitive + Display>(
-    target_p: T,
-    tolerance: T,
-) -> SpecialResult<T> {
-    let mut low = T::zero();
-    let mut high = const_f64::<T>(10.0);
-
-    // Ensure high is large enough
-    while kolmogorov(high) < target_p && high < const_f64::<T>(50.0) {
-        high = high * const_f64::<T>(2.0);
-    }
-
-    let max_iterations = 100;
-
-    for _iteration in 0..max_iterations {
-        let mid = (low + high) / const_f64::<T>(2.0);
-        let f_mid = kolmogorov(mid);
-
-        // Check for convergence
-        if (f_mid - target_p).abs() < tolerance || (high - low) < tolerance {
-            return Ok(mid);
-        }
-
-        // Update bracket
-        if f_mid < target_p {
-            low = mid;
-        } else {
-            high = mid;
-        }
-    }
-
-    Ok((low + high) / const_f64::<T>(2.0))
 }
 
 /// `(P(a, x), Q(a, x))` for `a > 0`, `x > 0` from the shared kernel, with a

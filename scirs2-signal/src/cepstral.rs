@@ -208,8 +208,25 @@ pub fn real_cepstrum(signal: &[f64]) -> SignalResult<Vec<f64>> {
 ///
 /// # Returns
 ///
-/// * Tuple of (complex_cepstrum, unwrapped_phase) where complex_cepstrum is the
-///   real part of the complex cepstrum and unwrapped_phase is the phase spectrum
+/// * Tuple of (complex_cepstrum, unwrapped_phase), both as long as the signal
+///
+/// A delay of the signal is a phase that grows linearly up to the Nyquist frequency. It has no
+/// cepstrum of finite length, so that its whole number of samples is removed before the logarithm is
+/// transformed, and so is the sign of a signal with a negative sum. Both can be read from the phase:
+/// the sign is negative if `unwrapped_phase[0]` is π, and the argument `ndelay` of
+/// [`inverse_complex_cepstrum`] is the slope of the first half of the phase,
+/// `((phase[h] - phase[0]) * n / (2π h)).round()` with `h = n / 2`.
+///
+/// ```
+/// use scirs2_signal::cepstral::{complex_cepstrum, inverse_complex_cepstrum};
+///
+/// let x = [0.0, 0.0, 1.0, 0.6, -0.3, 0.1, 0.05];
+/// let (cepstrum, phase) = complex_cepstrum(&x).expect("cepstrum");
+/// let (n, h) = (x.len() as f64, x.len() / 2);
+/// let slope = (phase[h] - phase[0]) * n / (2.0 * std::f64::consts::PI * h as f64);
+/// let y = inverse_complex_cepstrum(&cepstrum, slope.round() as isize).expect("inverse");
+/// assert!(x.iter().zip(&y).all(|(x, y)| (x - y).abs() < 1e-12));
+/// ```
 pub fn complex_cepstrum(signal: &[f64]) -> SignalResult<(Vec<f64>, Vec<f64>)> {
     if signal.is_empty() {
         return Err(SignalError::ValueError(
@@ -230,11 +247,28 @@ pub fn complex_cepstrum(signal: &[f64]) -> SignalResult<(Vec<f64>, Vec<f64>)> {
     // Unwrap phase
     let unwrapped_phase = unwrap_phase(&phases);
 
-    // Complex log spectrum: log|X| + j * unwrapped_phase
+    // The phase of a real signal is odd: that of the upper half follows from the lower half
+    let half = n / 2;
+    let sign = unwrapped_phase[0];
+    let slope = if half == 0 {
+        0.0
+    } else {
+        ((unwrapped_phase[half] - sign) * n as f64 / (2.0 * PI * half as f64)).round()
+    };
+    let phase = |k: usize| unwrapped_phase[k] - sign - 2.0 * PI * slope * k as f64 / n as f64;
+
+    // Complex log spectrum: log|X| + j * phase
     let log_spectrum: Vec<Complex64> = magnitudes
         .iter()
-        .zip(unwrapped_phase.iter())
-        .map(|(&mag, &phase)| Complex64::new(mag.ln(), phase))
+        .enumerate()
+        .map(|(k, mag)| {
+            let phase = match 2 * k {
+                twice if twice < n => phase(k),
+                twice if twice > n => -phase(n - k),
+                _ => 0.0,
+            };
+            Complex64::new(mag.ln(), phase)
+        })
         .collect();
 
     // IFFT to get complex cepstrum
@@ -601,13 +635,14 @@ pub fn compute_deltas(features: &[Vec<f64>], width: usize) -> SignalResult<Vec<V
 /// x = IFFT(exp(X̂))           # back to time domain
 /// ```
 /// The `ndelay` parameter accounts for a linear phase ramp that was removed
-/// during forward cepstrum computation. Positive `ndelay` means the original
-/// signal was delayed (non-minimum phase); negative indicates it was advanced.
+/// during forward cepstrum computation. The phase `2π ndelay k / N` is added, so
+/// that `ndelay = -3` delays the result by three samples (circularly) and
+/// `ndelay = 3` advances it. [`complex_cepstrum`] tells how to find the value.
 ///
 /// # Arguments
 ///
 /// * `cepstrum` - Complex cepstrum coefficients (real part, length N)
-/// * `ndelay` - Integer delay that was subtracted during `complex_cepstrum`.
+/// * `ndelay` - Slope of the phase that was subtracted during `complex_cepstrum`.
 ///              Pass 0 if the delay is unknown or not applicable.
 ///
 /// # Returns
@@ -688,7 +723,7 @@ pub fn inverse_complex_cepstrum(cepstrum: &[f64], ndelay: isize) -> SignalResult
 ///
 /// # Arguments
 ///
-/// * `magnitude` - One-sided or full magnitude spectrum (length must be ≥ 2).
+/// * `magnitude` - Full (two-sided) magnitude spectrum (length must be ≥ 2).
 ///   Typically this is the output of `|FFT(x)[:]|` for a length-N signal.
 ///
 /// # Returns
@@ -734,7 +769,7 @@ pub fn min_phase_reconstruction(magnitude: &[f64]) -> SignalResult<Vec<f64>> {
     let half = n / 2;
     let mut c_min: Vec<Complex64> = vec![Complex64::new(0.0, 0.0); n];
     c_min[0] = Complex64::new(cepstrum[0], 0.0);
-    for k in 1..half {
+    for k in 1..n.div_ceil(2) {
         c_min[k] = Complex64::new(2.0 * cepstrum[k], 0.0);
     }
     if n % 2 == 0 && half < n {

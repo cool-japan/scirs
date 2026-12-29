@@ -4,7 +4,7 @@
 //! including derivatives of matrix functions, eigenvalue derivatives, and matrix factorization
 //! derivatives. These are essential for optimization and machine learning applications.
 
-use scirs2_core::ndarray::{Array1, Array2, ArrayView2};
+use scirs2_core::ndarray::{s, Array1, Array2, ArrayView2};
 use scirs2_core::numeric::{Float, One, Zero};
 use std::fmt::Debug;
 
@@ -63,13 +63,7 @@ where
     // Compute determinant
     let det_x = det(x, None)?;
 
-    if det_x.abs() < F::epsilon() {
-        return Err(LinalgError::SingularMatrixError(
-            "Cannot compute determinant derivative for singular matrix".to_string(),
-        ));
-    }
-
-    // Compute inverse transpose
+    // Compute inverse transpose; a singular matrix is an error
     let x_inv = inv(x, None)?;
     let x_inv_t = x_inv.t().to_owned();
 
@@ -304,7 +298,8 @@ where
 ///
 /// For a symmetric matrix X, computes the directional derivative of eigenvalues
 /// in direction V. The k-th eigenvalue derivative is v_k^T * V * v_k where v_k
-/// is the k-th eigenvector.
+/// is the k-th eigenvector, from the largest eigenvalue on. The derivatives of a repeated eigenvalue
+/// are those of its branches in this direction.
 ///
 /// # Arguments
 ///
@@ -373,21 +368,24 @@ where
         }
     }
 
-    // For this implementation, we'll use a simple finite difference approach
-    // In practice, you'd want to use the actual eigendecomposition
-    let eps = F::epsilon().sqrt();
-
-    // Compute eigenvalues at X
-    let eig_x = simple_symmetric_eigenvalues(x)?;
-
-    // Compute eigenvalues at X + eps*V
-    let x_pert = x + &(direction * eps);
-    let eig_x_pert = simple_symmetric_eigenvalues(&x_pert.view())?;
-
-    // Finite difference approximation
+    let (values, vectors) = crate::eigen::symmetric_kernel::symmetric_eigen(x, false)?;
+    let rotated = vectors.t().dot(direction).dot(&vectors);
+    let largest = values.iter().fold(F::zero(), |m, v| m.max(v.abs()));
+    let close = largest * F::epsilon() * F::from(100 * n.max(1)).unwrap_or_else(F::one);
+    let half = F::from(0.5).unwrap_or_else(F::one);
     let mut derivatives = Array1::zeros(n);
-    for i in 0..n {
-        derivatives[i] = (eig_x_pert[i] - eig_x[i]) / eps;
+    let mut start = 0;
+    while start < n {
+        // Of a repeated eigenvalue the derivatives are the eigenvalues of the direction in its space
+        let mut end = start + 1;
+        while end < n && values[end - 1] - values[end] <= close {
+            end += 1;
+        }
+        let block = rotated.slice(s![start..end, start..end]);
+        let block = (&block + &block.t()) * half;
+        let (slopes, _) = crate::eigen::symmetric_kernel::symmetric_eigen(&block.view(), false)?;
+        derivatives.slice_mut(s![start..end]).assign(&slopes);
+        start = end;
     }
 
     Ok(derivatives)
@@ -561,47 +559,6 @@ where
     }
 
     Ok(result)
-}
-
-/// Simple eigenvalue computation for symmetric matrices (using power iteration for largest)
-/// This is a simplified version for demonstration purposes
-#[allow(dead_code)]
-fn simple_symmetric_eigenvalues<F>(x: &ArrayView2<F>) -> LinalgResult<Array1<F>>
-where
-    F: Float
-        + Zero
-        + One
-        + Copy
-        + Debug
-        + scirs2_core::ndarray::ScalarOperand
-        + scirs2_core::numeric::NumAssign
-        + std::iter::Sum
-        + Send
-        + Sync
-        + 'static,
-{
-    // For now, return the diagonal elements as a rough approximation
-    // In practice, you'd use a proper eigenvalue solver
-    let n = x.nrows();
-    let mut eigenvals = Array1::zeros(n);
-
-    for i in 0..n {
-        eigenvals[i] = x[[i, i]];
-    }
-
-    // Sort in descending order
-    let mut pairs: Vec<(F, usize)> = eigenvals
-        .iter()
-        .enumerate()
-        .map(|(i, &val)| (val, i))
-        .collect();
-    pairs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-
-    for (i, (val_, _)) in pairs.iter().enumerate() {
-        eigenvals[i] = *val_;
-    }
-
-    Ok(eigenvals)
 }
 
 #[cfg(test)]

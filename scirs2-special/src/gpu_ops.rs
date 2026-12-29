@@ -1,15 +1,10 @@
-//! GPU-accelerated implementations of special functions
+//! Special functions of arrays, on a GPU where that is implemented
 //!
-//! This module provides GPU-accelerated versions of special functions that can
-//! be used for large array computations when GPU hardware is available.
-//!
-//! The implementation automatically falls back to optimized CPU versions when:
-//! - GPU hardware is not available
-//! - Array size is too small to benefit from GPU acceleration (< 1000 elements)
-//! - GPU operations fail for any reason
-//!
-//! GPU acceleration is implemented using WebGPU compute shaders and provides
-//! significant performance improvements for large arrays (>1000 elements).
+//! At present only [`gamma_gpu`] of `f32` arrays can run on a GPU: with the feature `wgpu`, if
+//! there is a device and the array is large enough. Everything else is computed on the CPU, and
+//! says so at the level `debug` of the log: [`j0_gpu`], [`erf_gpu`], [`digamma_gpu`] and
+//! [`log_gamma_gpu`], and [`gamma_gpu`] of `f64` arrays, because the shaders compute in single
+//! precision.
 
 use crate::error::{SpecialError, SpecialResult};
 use scirs2_core::gpu::{GpuContext, GpuError};
@@ -81,7 +76,8 @@ fn cast_bytes_to_slice<T>(bytes: &[u8]) -> &[T] {
 #[cfg(feature = "gpu")]
 use log;
 
-/// Advanced GPU-accelerated gamma function with intelligent fallback and performance monitoring
+/// Gamma function for arrays: on a GPU for `f32` (see the module documentation), otherwise on the
+/// CPU
 #[cfg(feature = "gpu")]
 #[allow(dead_code)]
 pub fn gamma_gpu<F>(input: &ArrayView1<F>, output: &mut ArrayViewMut1<F>) -> SpecialResult<()>
@@ -143,9 +139,8 @@ where
                 );
                 return Ok(());
             }
-            Err(SpecialError::GpuNotAvailable(_)) => {
-                #[cfg(feature = "gpu")]
-                log::debug!("GPU not available, falling back to CPU");
+            Err(SpecialError::GpuNotAvailable(reason)) => {
+                log::debug!("gamma_gpu computes on the CPU: {reason}");
                 break;
             }
             Err(e) => {
@@ -182,7 +177,7 @@ where
     gamma_cpu_fallback(input, output)
 }
 
-/// GPU-accelerated Bessel J0 function for arrays
+/// Bessel J0 function for arrays, at present always computed on the CPU
 #[cfg(feature = "gpu")]
 #[allow(dead_code)]
 pub fn j0_gpu<F>(input: &ArrayView1<F>, output: &mut ArrayViewMut1<F>) -> SpecialResult<()>
@@ -203,12 +198,15 @@ where
     // Try GPU execution first, fall back to CPU if GPU is not available
     match try_j0_gpu_execution(input, output) {
         Ok(()) => Ok(()),
-        Err(SpecialError::GpuNotAvailable(_)) => j0_cpu_fallback(input, output),
+        Err(SpecialError::GpuNotAvailable(reason)) => {
+            log::debug!("j0_gpu computes on the CPU: {reason}");
+            j0_cpu_fallback(input, output)
+        }
         Err(e) => Err(e),
     }
 }
 
-/// GPU-accelerated error function (erf) for arrays
+/// Error function (erf) for arrays, at present always computed on the CPU
 #[cfg(feature = "gpu")]
 #[allow(dead_code)]
 pub fn erf_gpu<F>(input: &ArrayView1<F>, output: &mut ArrayViewMut1<F>) -> SpecialResult<()>
@@ -224,12 +222,15 @@ where
     // Try GPU execution first, fall back to CPU if GPU is not available
     match try_erf_gpu_execution(input, output) {
         Ok(()) => Ok(()),
-        Err(SpecialError::GpuNotAvailable(_)) => erf_cpu_fallback(input, output),
+        Err(SpecialError::GpuNotAvailable(reason)) => {
+            log::debug!("erf_gpu computes on the CPU: {reason}");
+            erf_cpu_fallback(input, output)
+        }
         Err(e) => Err(e),
     }
 }
 
-/// GPU-accelerated digamma function for arrays
+/// Digamma function for arrays, at present always computed on the CPU
 #[cfg(feature = "gpu")]
 #[allow(dead_code)]
 pub fn digamma_gpu<F>(input: &ArrayView1<F>, output: &mut ArrayViewMut1<F>) -> SpecialResult<()>
@@ -254,12 +255,15 @@ where
     // Try GPU execution first, fall back to CPU if GPU is not available
     match try_digamma_gpu_execution(input, output) {
         Ok(()) => Ok(()),
-        Err(SpecialError::GpuNotAvailable(_)) => digamma_cpu_fallback(input, output),
+        Err(SpecialError::GpuNotAvailable(reason)) => {
+            log::debug!("digamma_gpu computes on the CPU: {reason}");
+            digamma_cpu_fallback(input, output)
+        }
         Err(e) => Err(e),
     }
 }
 
-/// GPU-accelerated log gamma function for arrays
+/// Log gamma function for arrays, at present always computed on the CPU
 #[cfg(feature = "gpu")]
 #[allow(dead_code)]
 pub fn log_gamma_gpu<F>(input: &ArrayView1<F>, output: &mut ArrayViewMut1<F>) -> SpecialResult<()>
@@ -281,7 +285,10 @@ where
     // Try GPU execution first, fall back to CPU if GPU is not available
     match try_log_gamma_gpu_execution(input, output) {
         Ok(()) => Ok(()),
-        Err(SpecialError::GpuNotAvailable(_)) => log_gamma_cpu_fallback(input, output),
+        Err(SpecialError::GpuNotAvailable(reason)) => {
+            log::debug!("log_gamma_gpu computes on the CPU: {reason}");
+            log_gamma_cpu_fallback(input, output)
+        }
         Err(e) => Err(e),
     }
 }
@@ -516,7 +523,7 @@ where
 #[allow(dead_code)]
 fn try_gamma_gpu_execution_enhanced<F>(
     input: &ArrayView1<F>,
-    _output: &mut ArrayViewMut1<F>,
+    output: &mut ArrayViewMut1<F>,
 ) -> SpecialResult<scirs2_core::gpu::GpuBackend>
 where
     F: scirs2_core::numeric::Float
@@ -553,86 +560,36 @@ where
         }
     };
 
-    // Dispatch based on the concrete numeric type using TypeId.
-    // This replaces the previous blanket rejection of all non-f64 types.
-    try_gpu_dispatch_by_type::<F>(input.as_slice().ok_or_else(|| {
-        SpecialError::ComputationError("Input array is not contiguous".to_string())
-    })?)
-    .map(|()| backend_type)
+    gamma_of_f32_on_gpu(input, output)?;
+    Ok(backend_type)
 }
 
-/// TypeId-based GPU dispatch for batch special-function evaluation.
-///
-/// Dispatches the array data to the appropriate GPU kernel based on the
-/// concrete numeric type `T` determined at run-time via [`std::any::TypeId`].
-///
-/// Supported types and their dispatch paths:
-/// - `f32`              → f32 GPU kernel (WGSL `array<f32>` path)
-/// - `f64`              → f64 GPU kernel (WGSL `array<f32>` path via f32 cast)
-/// - `Complex<f32>`     → returns `GpuNotAvailable` (no complex special-function kernels)
-/// - `Complex<f64>`     → returns `GpuNotAvailable` (no complex special-function kernels)
-/// - any other type     → returns `GpuNotAvailable` with the type name in the message
-///
-/// The f32/f64 paths attempt the WGSL WebGPU dispatch stub; because the stub
-/// itself returns `WgslDispatchError::GpuNotAvailable` when no wgpu device is
-/// present, callers should treat both `Ok(())` and `Err(GpuNotAvailable(_))`
-/// from the f32/f64 paths as "handled" and fall back to CPU accordingly.
-///
-/// # Panics
-///
-/// This function does not panic.
+/// Runs the shader for `f32` arrays and writes its results; for all other types the answer is
+/// `GpuNotAvailable`, because the shader computes in single precision.
 #[cfg(feature = "gpu")]
-#[allow(dead_code)]
-fn try_gpu_dispatch_by_type<T: 'static>(input: &[T]) -> SpecialResult<()> {
-    use scirs2_core::numeric::{Complex32, Complex64};
-    use std::any::TypeId;
-
-    let tid = TypeId::of::<T>();
-
-    if tid == TypeId::of::<f32>() {
-        // SAFETY: We have verified via TypeId that T == f32, so the cast is valid.
-        let f32_input: &[f32] =
-            unsafe { std::slice::from_raw_parts(input.as_ptr() as *const f32, input.len()) };
-        // Attempt WGSL GPU dispatch for f32 data (stub currently returns GpuNotAvailable).
-        crate::gpu_kernels::wgsl::gamma_batch_wgpu(
-            f32_input
-                .iter()
-                .map(|&x| f64::from(x))
-                .collect::<Vec<_>>()
-                .as_slice(),
-        )
-        .map(|_| ())
-        .map_err(|e| SpecialError::GpuNotAvailable(format!("f32 GPU dispatch failed: {}", e)))
-    } else if tid == TypeId::of::<f64>() {
-        // SAFETY: We have verified via TypeId that T == f64, so the cast is valid.
-        let f64_input: &[f64] =
-            unsafe { std::slice::from_raw_parts(input.as_ptr() as *const f64, input.len()) };
-        // Attempt WGSL GPU dispatch for f64 data (stub currently returns GpuNotAvailable).
-        crate::gpu_kernels::wgsl::gamma_batch_wgpu(f64_input)
-            .map(|_| ())
-            .map_err(|e| SpecialError::GpuNotAvailable(format!("f64 GPU dispatch failed: {}", e)))
-    } else if tid == TypeId::of::<Complex32>() {
-        // Complex special-function GPU kernels are not yet implemented.
-        Err(SpecialError::GpuNotAvailable(
-            "GPU dispatch for Complex<f32> (complex32) is not yet implemented: \
-             no complex special-function WGSL kernels are available"
-                .to_string(),
-        ))
-    } else if tid == TypeId::of::<Complex64>() {
-        // Complex special-function GPU kernels are not yet implemented.
-        Err(SpecialError::GpuNotAvailable(
-            "GPU dispatch for Complex<f64> (complex64) is not yet implemented: \
-             no complex special-function WGSL kernels are available"
-                .to_string(),
-        ))
-    } else {
-        // All other types (e.g. i32, u32, bool …) are not supported.
-        Err(SpecialError::GpuNotAvailable(format!(
-            "GPU dispatch is not supported for type '{}': \
-             only f32, f64, Complex<f32>, and Complex<f64> are recognized",
+fn gamma_of_f32_on_gpu<T: scirs2_core::numeric::Float + 'static>(
+    input: &ArrayView1<T>,
+    output: &mut ArrayViewMut1<T>,
+) -> SpecialResult<()> {
+    if std::any::TypeId::of::<T>() != std::any::TypeId::of::<f32>() {
+        return Err(SpecialError::GpuNotAvailable(format!(
+            "the shader has the precision of f32, not of {}",
             std::any::type_name::<T>()
-        )))
+        )));
     }
+    let values: Option<Vec<f64>> = input.iter().map(|x| x.to_f64()).collect();
+    let values = values.unwrap_or_default();
+    let results = crate::gpu_kernels::wgsl::gamma_batch_wgpu(&values)
+        .map_err(|e| SpecialError::GpuNotAvailable(e.to_string()))?;
+    if results.len() != output.len() {
+        return Err(SpecialError::ComputationError(
+            "wrong number of results from the GPU".to_string(),
+        ));
+    }
+    for (y, result) in output.iter_mut().zip(results) {
+        *y = T::from(result).unwrap_or_else(T::nan);
+    }
+    Ok(())
 }
 
 /// Try GPU execution for Bessel J0 function
@@ -650,9 +607,8 @@ where
         + Sync
         + 'static,
 {
-    // GPU operations currently only support f64. Fall back to CPU for other types.
     Err(SpecialError::GpuNotAvailable(
-        "GPU operations currently only support f64 type".to_string(),
+        "no kernel for this function".to_string(),
     ))
 }
 
@@ -666,9 +622,8 @@ fn try_erf_gpu_execution<F>(
 where
     F: scirs2_core::numeric::Float + scirs2_core::numeric::FromPrimitive + Send + Sync + 'static,
 {
-    // GPU operations currently only support f64. Fall back to CPU for other types.
     Err(SpecialError::GpuNotAvailable(
-        "GPU operations currently only support f64 type".to_string(),
+        "no kernel for this function".to_string(),
     ))
 }
 
@@ -691,9 +646,8 @@ where
         + std::ops::MulAssign
         + std::ops::DivAssign,
 {
-    // GPU operations currently only support f64. Fall back to CPU for other types.
     Err(SpecialError::GpuNotAvailable(
-        "GPU operations currently only support f64 type".to_string(),
+        "no kernel for this function".to_string(),
     ))
 }
 
@@ -713,9 +667,8 @@ where
         + std::fmt::Debug
         + std::ops::AddAssign,
 {
-    // GPU operations currently only support f64. Fall back to CPU for other types.
     Err(SpecialError::GpuNotAvailable(
-        "GPU operations currently only support f64 type".to_string(),
+        "no kernel for this function".to_string(),
     ))
 }
 
@@ -1362,105 +1315,26 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // TypeId-based GPU dispatch tests
-    // -----------------------------------------------------------------------
-
-    /// f32 dispatch: must succeed (Ok) or indicate GPU unavailability, never panic.
+    /// The shader is for `f32` alone. Its results were once thrown away, with `Ok`.
     #[test]
     #[cfg(feature = "gpu")]
-    fn test_gpu_dispatch_f32_does_not_panic() {
-        let data: Vec<f32> = vec![1.0_f32, 2.0, 3.0, 4.0, 5.0];
-        let result = try_gpu_dispatch_by_type::<f32>(&data);
-        // Acceptable outcomes: Ok(()) or Err(GpuNotAvailable(_)).
-        // An Err of any other variant or a panic would indicate a regression.
-        match result {
-            Ok(()) => {}
+    fn gamma_on_the_gpu() {
+        let input = Array1::linspace(0.5_f32, 8.0, 5);
+        let mut output = Array1::zeros(5);
+        match gamma_of_f32_on_gpu(&input.view(), &mut output.view_mut()) {
+            Ok(()) => {
+                for (x, y) in input.iter().zip(&output) {
+                    let expected = crate::gamma::gamma(f64::from(*x)) as f32;
+                    assert!((y - expected).abs() < 2e-5 * expected, "{y} {expected}");
+                }
+            }
             Err(SpecialError::GpuNotAvailable(_)) => {}
-            Err(other) => panic!(
-                "f32 dispatch returned unexpected error variant: {:?}",
-                other
-            ),
+            Err(other) => panic!("{other}"),
         }
-    }
 
-    /// f64 dispatch: must succeed (Ok) or indicate GPU unavailability, never panic.
-    #[test]
-    #[cfg(feature = "gpu")]
-    fn test_gpu_dispatch_f64_does_not_panic() {
-        let data: Vec<f64> = vec![1.0_f64, 2.0, 3.0, 4.0, 5.0];
-        let result = try_gpu_dispatch_by_type::<f64>(&data);
-        match result {
-            Ok(()) => {}
-            Err(SpecialError::GpuNotAvailable(_)) => {}
-            Err(other) => panic!(
-                "f64 dispatch returned unexpected error variant: {:?}",
-                other
-            ),
-        }
-    }
-
-    /// Complex<f32> dispatch: must return GpuNotAvailable (no complex kernels), never panic.
-    #[test]
-    #[cfg(feature = "gpu")]
-    fn test_gpu_dispatch_complex_f32_returns_not_available() {
-        use scirs2_core::numeric::Complex32;
-        let data: Vec<Complex32> = vec![Complex32::new(1.0, 0.0), Complex32::new(0.0, 1.0)];
-        let result = try_gpu_dispatch_by_type::<Complex32>(&data);
-        assert!(
-            matches!(result, Err(SpecialError::GpuNotAvailable(_))),
-            "Complex<f32> dispatch must return GpuNotAvailable, got: {:?}",
-            result
-        );
-        // Also verify the error message identifies the type as complex.
-        if let Err(SpecialError::GpuNotAvailable(msg)) = result {
-            assert!(
-                msg.contains("complex") || msg.contains("Complex"),
-                "error message should mention complex type, got: {}",
-                msg
-            );
-        }
-    }
-
-    /// Complex<f64> dispatch: must return GpuNotAvailable (no complex kernels), never panic.
-    #[test]
-    #[cfg(feature = "gpu")]
-    fn test_gpu_dispatch_complex_f64_returns_not_available() {
-        use scirs2_core::numeric::Complex64;
-        let data: Vec<Complex64> = vec![Complex64::new(1.0, 0.0), Complex64::new(0.0, 1.0)];
-        let result = try_gpu_dispatch_by_type::<Complex64>(&data);
-        assert!(
-            matches!(result, Err(SpecialError::GpuNotAvailable(_))),
-            "Complex<f64> dispatch must return GpuNotAvailable, got: {:?}",
-            result
-        );
-        if let Err(SpecialError::GpuNotAvailable(msg)) = result {
-            assert!(
-                msg.contains("complex") || msg.contains("Complex"),
-                "error message should mention complex type, got: {}",
-                msg
-            );
-        }
-    }
-
-    /// Unsupported type (i32) dispatch: must return a descriptive error mentioning the type name.
-    #[test]
-    #[cfg(feature = "gpu")]
-    fn test_gpu_dispatch_unsupported_type_returns_descriptive_error() {
-        let data: Vec<i32> = vec![1_i32, 2, 3, 4, 5];
-        let result = try_gpu_dispatch_by_type::<i32>(&data);
-        assert!(
-            matches!(result, Err(SpecialError::GpuNotAvailable(_))),
-            "i32 dispatch must return GpuNotAvailable, got: {:?}",
-            result
-        );
-        if let Err(SpecialError::GpuNotAvailable(msg)) = result {
-            assert!(
-                msg.contains("i32"),
-                "error message for i32 should contain the type name 'i32', got: {}",
-                msg
-            );
-        }
+        let input = Array1::linspace(0.5_f64, 8.0, 5);
+        let result = gamma_of_f32_on_gpu(&input.view(), &mut Array1::zeros(5).view_mut());
+        assert!(matches!(result, Err(SpecialError::GpuNotAvailable(m)) if m.contains("f64")));
     }
 
     #[test]

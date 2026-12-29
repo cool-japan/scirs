@@ -125,11 +125,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
 
     let start = Instant::now();
-    let result_direct = execute_cuda_spectral_flatness_sparse_fft(
+    let result_direct = match execute_cuda_spectral_flatness_sparse_fft(
         &signal_complex,
         sparsity,
         0.3, // Flatness threshold
-    )?;
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            println!("No result from the kernel: {error}");
+            print_result("CPU Standard", &result_cpu, &expected_freqs);
+            print_result("CPU Spectral Flatness", &result_spectral, &expected_freqs);
+            return Ok(());
+        }
+    };
     let duration_direct = start.elapsed();
     println!(
         "Direct CUDA kernel time: {:.3} ms",

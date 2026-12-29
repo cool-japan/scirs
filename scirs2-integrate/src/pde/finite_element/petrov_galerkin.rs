@@ -422,13 +422,11 @@ impl<F: IntegrateFloat> PetrovGalerkinSolver<F> {
         let j21 = y2 - y1;
         let j22 = y3 - y1;
 
-        let det_j = j11 * j22 - j12 * j21;
-
-        if det_j.abs() < F::from(1e-12).expect("Failed to convert constant to float") {
+        let Some(det_j) = scirs2_core::numeric::small_matrix::det2([[j11, j12], [j21, j22]]) else {
             return Err(IntegrateError::ComputationError(
                 "Degenerate element (zero Jacobian)".to_string(),
             ));
-        }
+        };
 
         let inv_j = Array2::from_shape_vec(
             (2, 2),

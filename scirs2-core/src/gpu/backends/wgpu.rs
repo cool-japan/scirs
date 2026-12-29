@@ -7,7 +7,9 @@ use std::collections::HashMap;
 // wgpu 26 removed earlier Poll enum; Device::poll exists but Maintain enum not re-exported here; we avoid explicit polling for now.
 use std::sync::{Arc, Mutex};
 
-use crate::gpu::{GpuBufferImpl, GpuCompilerImpl, GpuContextImpl, GpuError, GpuKernelImpl};
+use crate::gpu::{
+    F32Operation, GpuBufferImpl, GpuCompilerImpl, GpuContextImpl, GpuError, GpuKernelImpl,
+};
 
 #[cfg(feature = "wgpu")]
 #[allow(unused_imports)]
@@ -159,7 +161,11 @@ pub struct WebGPUContext {
     device: Arc<WgpuDevice>,
     #[cfg(not(feature = "wgpu"))]
     queue: Arc<WgpuQueue>,
-    compiled_shaders: Arc<Mutex<HashMap<String, WebGPUShader>>>,
+    /// Pipelines of the operations of `GpuContext`, by their source
+    #[cfg(feature = "wgpu")]
+    pipelines: Arc<Mutex<HashMap<String, ComputePipeline>>>,
+    /// First error of a dispatch, which has no result of its own; `gpu_sync` returns it
+    first_error: Arc<Mutex<Option<GpuError>>>,
     memory_pool: Arc<Mutex<WebGPUMemoryPool>>,
 }
 
@@ -212,7 +218,8 @@ impl WebGPUContext {
             Ok(Self {
                 device: Arc::new(device),
                 queue: Arc::new(queue),
-                compiled_shaders: Arc::new(Mutex::new(HashMap::new())),
+                pipelines: Arc::new(Mutex::new(HashMap::new())),
+                first_error: Arc::new(Mutex::new(None)),
                 memory_pool: Arc::new(Mutex::new(WebGPUMemoryPool::new(1024 * 1024 * 1024))), // 1GB pool
             })
         }
@@ -232,42 +239,131 @@ impl WebGPUContext {
 
     /// Check if WebGPU is available and working
     pub fn is_available() -> bool {
+        Self::adapter_name().is_some()
+    }
+
+    /// Name of the adapter that [`WebGPUContext::new`] would use, if there is one
+    pub fn adapter_name() -> Option<String> {
         #[cfg(feature = "wgpu")]
         {
-            // Real WebGPU implementation - try to create an instance and adapter.
             // See the comment in `new()` for why this is restricted to `Backends::PRIMARY`.
-            let instance_desc = InstanceDescriptor {
+            let instance = Instance::new(InstanceDescriptor {
                 backends: Backends::PRIMARY,
                 flags: wgpu::InstanceFlags::default(),
                 memory_budget_thresholds: Default::default(),
                 backend_options: Default::default(),
                 display: None,
+            });
+            let options = RequestAdapterOptions {
+                power_preference: PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
             };
-            let instance = Instance::new(instance_desc);
-
-            // Try to get an adapter (this is async, so we use a simple runtime check)
-            pollster::block_on(async {
-                instance
-                    .request_adapter(&RequestAdapterOptions {
-                        power_preference: PowerPreference::default(),
-                        compatible_surface: None,
-                        force_fallback_adapter: false,
-                        apply_limit_buckets: false,
-                    })
-                    .await
-                    .is_ok()
-            })
+            let adapter = pollster::block_on(instance.request_adapter(&options)).ok()?;
+            Some(adapter.get_info().name)
         }
         #[cfg(not(feature = "wgpu"))]
         {
-            // Fallback: return false since we don't have real WebGPU
-            false
+            None
+        }
+    }
+
+    /// Runs `work` and returns the first validation error of the device, if there is one.
+    /// Without this wgpu ends the program at such an error.
+    #[cfg(feature = "wgpu")]
+    pub(super) fn checked<T>(&self, what: &str, work: impl FnOnce() -> T) -> Result<T, GpuError> {
+        let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let value = work();
+        let validation = pollster::block_on(validation.pop());
+        let memory = pollster::block_on(memory.pop());
+        match (validation, memory) {
+            (None, None) => Ok(value),
+            (_, Some(e)) => Err(GpuError::OutOfMemory(format!("WebGPU {what}: {e}"))),
+            (Some(e), None) => Err(GpuError::KernelExecutionError(format!(
+                "WebGPU {what}: {e}"
+            ))),
+        }
+    }
+
+    /// Pipeline of a shader with one entry point and a layout that follows from its bindings
+    #[cfg(feature = "wgpu")]
+    pub(super) fn cached_pipeline(&self, source: &str) -> Result<ComputePipeline, GpuError> {
+        let poisoned = |_| GpuError::Other("the lock of the pipelines is poisoned".to_string());
+        if let Some(pipeline) = self.pipelines.lock().map_err(poisoned)?.get(source) {
+            return Ok(pipeline.clone());
+        }
+        let pipeline = self.checked("shader", || {
+            let module = self.device.create_shader_module(ShaderModuleDescriptor {
+                label: Some("scirs2-operation"),
+                source: ShaderSource::Wgsl(source.into()),
+            });
+            self.device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("scirs2-operation"),
+                    layout: None,
+                    module: &module,
+                    entry_point: None,
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+        })?;
+        let mut pipelines = self.pipelines.lock().map_err(poisoned)?;
+        pipelines.insert(source.to_string(), pipeline.clone());
+        Ok(pipeline)
+    }
+
+    /// A buffer of zeros
+    #[cfg(feature = "wgpu")]
+    pub(super) fn new_buffer(&self, size: usize) -> WebGPUBuffer {
+        // copies need multiples of 4 bytes, and bindings must not be empty
+        let capacity = size.next_multiple_of(4).max(4);
+        let recycled = self
+            .memory_pool
+            .lock()
+            .ok()
+            .and_then(|mut p| p.allocate(capacity));
+        let buffer = match recycled {
+            Some(buffer) => {
+                let mut encoder = self.device.create_command_encoder(&Default::default());
+                encoder.clear_buffer(&buffer, 0, None);
+                self.queue.submit([encoder.finish()]);
+                buffer
+            }
+            None => self.device.create_buffer(&BufferDescriptor {
+                label: Some("SciRS2 Buffer"),
+                size: capacity as u64,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+        };
+        WebGPUBuffer {
+            device_buffer: std::mem::ManuallyDrop::new(buffer),
+            queue: Arc::clone(&self.queue),
+            device: Arc::clone(&self.device),
+            size,
+            memory_pool: Arc::clone(&self.memory_pool),
         }
     }
 
     /// Compile a shader from WGSL source
+    #[cfg(feature = "wgpu")]
     fn compile_shader_internal(&self, source: &str, name: &str) -> Result<WebGPUShader, GpuError> {
-        #[cfg(feature = "wgpu")]
+        let mut compiled = None;
+        let checked = self.checked("shader", || {
+            compiled = Some(self.compile_unchecked(source, name));
+        });
+        match (compiled, checked) {
+            (Some(Err(error)), _) => Err(error),
+            (Some(Ok(shader)), Ok(())) => Ok(shader),
+            (_, Err(error)) => Err(GpuError::KernelCompilationError(error.to_string())),
+            (None, Ok(())) => Err(GpuError::KernelCompilationError(name.to_string())),
+        }
+    }
+
+    #[cfg(feature = "wgpu")]
+    fn compile_unchecked(&self, source: &str, name: &str) -> Result<WebGPUShader, GpuError> {
         {
             // Real WebGPU implementation
             let shader_module = self.device.create_shader_module(ShaderModuleDescriptor {
@@ -275,8 +371,32 @@ impl WebGPUContext {
                 source: ShaderSource::Wgsl(source.into()),
             });
 
-            // Extract entry point from source or use default
-            let entry_point = Self::extract_entry_point(source).unwrap_or("main");
+            // The error of the device itself does not say what is wrong.
+            let info = pollster::block_on(shader_module.get_compilation_info());
+            let is_error = |m: &&wgpu::CompilationMessage| {
+                m.message_type == wgpu::CompilationMessageType::Error
+            };
+            if let Some(error) = info.messages.iter().find(is_error) {
+                let line = error.location.map_or(0, |l| l.line_number);
+                return Err(GpuError::KernelCompilationError(format!(
+                    "{name}, line {line}: {}",
+                    error.message
+                )));
+            }
+
+            let entry_point = match Self::entry_points(source)[..] {
+                [] => "main",
+                [name] => name,
+                // Running only the first of several passes would give a wrong result.
+                ref several => {
+                    return Err(GpuError::KernelCompilationError(format!(
+                        "{name} has {} entry points ({}), and a kernel runs one; compile them \
+                         one by one",
+                        several.len(),
+                        several.join(", ")
+                    )))
+                }
+            };
 
             // Create bind group layout + reflection infos
             let (bind_group_layout, binding_infos) =
@@ -303,27 +423,10 @@ impl WebGPUContext {
                         cache: None,
                     });
 
-            let workgroup_size = extract_workgroup_size(source);
-
             Ok(WebGPUShader {
                 pipeline: compute_pipeline,
                 bind_group_layout,
-                name: name.to_string(),
                 binding_infos,
-                workgroup_size,
-            })
-        }
-        #[cfg(not(feature = "wgpu"))]
-        {
-            // Fallback implementation
-            let pipeline = Self::compile_wgsl_source(source, name)?;
-
-            Ok(WebGPUShader {
-                pipeline,
-                bind_group_layout: std::ptr::null_mut(),
-                name: name.to_string(),
-                binding_infos: Vec::new(),
-                workgroup_size: [64, 1, 1],
             })
         }
     }
@@ -415,7 +518,7 @@ impl WebGPUContext {
                         infos.push(BindingInfo {
                             binding: binding_num,
                             name: name.to_string(),
-                            kind: BindingKind::Uniform,
+                            kind: BindingKind::Uniform(uniform_fields(source, line, name)),
                         });
                     }
                 }
@@ -476,14 +579,14 @@ impl WebGPUContext {
     /// Allocate device memory
     #[cfg(feature = "wgpu")]
     pub fn allocate_device_memory(&self, size: usize) -> Result<Buffer, GpuError> {
-        let buffer = self.device.create_buffer(&BufferDescriptor {
-            label: Some("SciRS2 Buffer"),
-            size: size as u64,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        Ok(buffer)
+        self.checked("allocation", || {
+            self.device.create_buffer(&BufferDescriptor {
+                label: Some("SciRS2 Buffer"),
+                size: size as u64,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        })
     }
 
     // Fallback methods for when WebGPU (the `wgpu` feature) is not compiled in.
@@ -514,7 +617,7 @@ impl WebGPUContext {
         Ok(WgpuComputePipeline {
             pipeline: shader.pipeline,
             bind_group_layout: shader.bind_group_layout,
-            workgroup_size: shader.workgroup_size,
+            workgroup_size: extract_workgroup_size(source),
         })
     }
 
@@ -703,114 +806,69 @@ impl WebGPUContext {
         Ok(result)
     }
 
-    /// Extract the entry point function name from WGSL source code
-    fn extract_entry_point(source: &str) -> Option<&str> {
-        let lines: Vec<&str> = source.lines().collect();
-
-        for (i, line) in lines.iter().enumerate() {
-            let trimmed = line.trim();
-
-            // Check if this line contains @compute
-            if trimmed.contains("@compute") {
-                // The function might be on the same line or the next line
-                let mut search_line = trimmed;
-                let mut search_idx = 0;
-
-                // If @compute and function are not on the same line, check next line
-                if !search_line.contains("fn ") && search_idx + 1 < lines.len() {
-                    search_idx += 1;
-                    search_line = lines[search_idx].trim();
-                }
-
-                // Extract function name
-                if let Some(start) = search_line.find("fn ") {
-                    let remaining = &search_line[start + 3..];
-                    if let Some(end) = remaining.find('(') {
-                        let funcname = remaining[..end].trim();
-                        return Some(funcname);
-                    }
-                }
-            }
-        }
-
-        None
+    /// Names of the functions with `@compute` in WGSL source code
+    fn entry_points(source: &str) -> Vec<&str> {
+        source
+            .split("@compute")
+            .skip(1)
+            .filter_map(|rest| {
+                let name = rest.split_once("fn ")?.1;
+                Some(name.split_once('(')?.0.trim())
+            })
+            .collect()
     }
 }
 
+#[cfg(feature = "wgpu")]
 impl GpuContextImpl for WebGPUContext {
     fn create_buffer(&self, size: usize) -> Arc<dyn GpuBufferImpl> {
-        // Try to allocate from memory pool first
-        if let Ok(mut pool) = self.memory_pool.lock() {
-            if let Some(device_buffer) = pool.allocate(size) {
-                return Arc::new(WebGPUBuffer {
-                    device_buffer: Some(device_buffer),
-                    #[cfg(feature = "wgpu")]
-                    queue: Arc::clone(&self.queue),
-                    #[cfg(feature = "wgpu")]
-                    device: Arc::clone(&self.device),
-                    #[cfg(not(feature = "wgpu"))]
-                    queue: self.queue,
-                    size,
-                    memory_pool: Arc::clone(&self.memory_pool),
-                });
+        match self.checked("allocation", || self.new_buffer(size)) {
+            Ok(buffer) => Arc::new(buffer),
+            Err(e) => {
+                // This function cannot return the error. The buffer keeps its data on the host;
+                // a kernel or an operation that gets it returns or records an error.
+                eprintln!(
+                    "Warning: {e}; the buffer stays on the host and cannot be used by kernels"
+                );
+                record(&self.first_error, e);
+                Arc::new(HostBuffer {
+                    data: Mutex::new(vec![0u8; size]),
+                })
             }
         }
-
-        // Fallback to direct allocation
-        let device_buffer = match self.allocate_device_memory(size) {
-            Ok(buffer) => buffer,
-            Err(e) => {
-                // Log the WebGPU allocation failure and create a CPU fallback
-                eprintln!(
-                    "Warning: WebGPU buffer allocation failed ({}), creating CPU fallback buffer",
-                    e
-                );
-
-                #[cfg(feature = "wgpu")]
-                {
-                    // Create a CPU fallback buffer with minimal size for WebGPU compatibility
-                    // This is a last resort when GPU memory is exhausted
-                    return Arc::new(WebGPUCpuFallbackBuffer {
-                        data: vec![0u8; size],
-                        size,
-                        memory_pool: Arc::clone(&self.memory_pool),
-                    });
-                }
-                #[cfg(not(feature = "wgpu"))]
-                {
-                    (0x2000 + size) as WgpuBuffer
-                }
-            }
-        };
-
-        Arc::new(WebGPUBuffer {
-            device_buffer: Some(device_buffer),
-            #[cfg(feature = "wgpu")]
-            queue: Arc::clone(&self.queue),
-            #[cfg(feature = "wgpu")]
-            device: Arc::clone(&self.device),
-            #[cfg(not(feature = "wgpu"))]
-            queue: self.queue,
-            size,
-            memory_pool: Arc::clone(&self.memory_pool),
-        })
     }
 
     fn create_compiler(&self) -> Arc<dyn GpuCompilerImpl> {
         Arc::new(WebGPUCompiler {
             context: Arc::new(WebGPUContext {
                 memory_pool: Arc::clone(&self.memory_pool),
-                compiled_shaders: Arc::clone(&self.compiled_shaders),
-                #[cfg(feature = "wgpu")]
+                pipelines: Arc::clone(&self.pipelines),
+                first_error: Arc::clone(&self.first_error),
                 device: Arc::clone(&self.device),
-                #[cfg(feature = "wgpu")]
-                queue: Arc::clone(&self.queue),
-                #[cfg(not(feature = "wgpu"))]
-                device: Arc::clone(&self.device),
-                #[cfg(not(feature = "wgpu"))]
                 queue: Arc::clone(&self.queue),
             }),
         })
+    }
+
+    /// Waits for the submitted work and returns the first error of a dispatch since the last call.
+    fn gpu_sync(&self) -> Result<(), GpuError> {
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| GpuError::KernelExecutionError(format!("WebGPU wait: {e}")))?;
+        match self.first_error.lock().ok().and_then(|mut e| e.take()) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn compute_f32(
+        &self,
+        operation: &F32Operation,
+        inputs: &[&Arc<dyn GpuBufferImpl>],
+    ) -> Option<Result<Arc<dyn GpuBufferImpl>, GpuError>> {
+        let buffers: Result<Vec<&Buffer>, GpuError> =
+            inputs.iter().map(|b| device_buffer(b)).collect();
+        Some(buffers.and_then(|b| super::wgpu_ops::run(self, operation, &b)))
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -818,65 +876,51 @@ impl GpuContextImpl for WebGPUContext {
     }
 }
 
-/// WebGPU shader wrapper (augmented with basic reflection info)
-struct WebGPUShader {
-    #[cfg(feature = "wgpu")]
-    pipeline: ComputePipeline,
-    #[cfg(not(feature = "wgpu"))]
-    pipeline: WgpuComputePipeline,
-    #[cfg(feature = "wgpu")]
-    #[allow(dead_code)]
-    bind_group_layout: BindGroupLayout,
-    #[cfg(not(feature = "wgpu"))]
-    #[allow(dead_code)]
-    bind_group_layout: *mut std::ffi::c_void,
-    #[allow(dead_code)]
-    name: String,
-    #[allow(dead_code)]
-    binding_infos: Vec<BindingInfo>, // basic reflection info (names may be synthetic when parser can't extract)
-    #[allow(dead_code)]
-    workgroup_size: [u32; 3],
+/// Keeps the first error
+fn record(slot: &Mutex<Option<GpuError>>, error: GpuError) {
+    if let Ok(mut first) = slot.lock() {
+        first.get_or_insert(error);
+    }
 }
 
-// WebGPU shader handles are safe to send between threads when properly synchronized
-unsafe impl Send for WebGPUShader {}
-unsafe impl Sync for WebGPUShader {}
+/// The device buffer behind a buffer of this backend
+#[cfg(feature = "wgpu")]
+pub(super) fn device_buffer(buffer: &Arc<dyn GpuBufferImpl>) -> Result<&Buffer, GpuError> {
+    buffer
+        .as_any()
+        .downcast_ref::<WebGPUBuffer>()
+        .map(WebGPUBuffer::buffer)
+        .ok_or_else(|| GpuError::InvalidParameter("the buffer is not on the WebGPU device".into()))
+}
+
+/// A compiled shader and what its source says about its bindings
+#[cfg(feature = "wgpu")]
+struct WebGPUShader {
+    pipeline: ComputePipeline,
+    bind_group_layout: BindGroupLayout,
+    binding_infos: Vec<BindingInfo>,
+}
 
 /// WebGPU compiler implementation
 struct WebGPUCompiler {
     context: Arc<WebGPUContext>,
 }
 
+#[cfg(feature = "wgpu")]
+impl WebGPUCompiler {
+    fn kernel(&self, source: &str, name: &str) -> Result<Arc<dyn GpuKernelImpl>, GpuError> {
+        Ok(Arc::new(WebGPUKernelHandle {
+            shader: self.context.compile_shader_internal(source, name)?,
+            params: Mutex::new(HashMap::new()),
+            context: Arc::clone(&self.context),
+        }))
+    }
+}
+
+#[cfg(feature = "wgpu")]
 impl GpuCompilerImpl for WebGPUCompiler {
     fn compile(&self, source: &str) -> Result<Arc<dyn GpuKernelImpl>, GpuError> {
-        let shader = self.context.compile_shader_internal(source, "shader")?;
-        let shader_name = shader.name.clone();
-        // Actually register the compiled shader so `dispatch` can find it:
-        // previously this was compiled and then immediately dropped, so
-        // every kernel produced by `compile()` silently no-op'd on dispatch.
-        self.context
-            .compiled_shaders
-            .lock()
-            .map_err(|_| {
-                GpuError::Other("WebGPU compiled-shader registry lock poisoned".to_string())
-            })?
-            .insert(shader_name.clone(), shader);
-
-        Ok(Arc::new(WebGPUKernelHandle {
-            shader_name,
-            compiled_shaders: Arc::clone(&self.context.compiled_shaders),
-            params: Arc::new(Mutex::new(HashMap::new())),
-            #[cfg(feature = "wgpu")]
-            device: Arc::clone(&self.context.device),
-            #[cfg(feature = "wgpu")]
-            queue: Arc::clone(&self.context.queue),
-            #[cfg(feature = "wgpu")]
-            ephemeral_uniforms: Mutex::new(Vec::new()),
-            #[cfg(not(feature = "wgpu"))]
-            device: self.context.device,
-            #[cfg(not(feature = "wgpu"))]
-            queue: self.context.queue,
-        }))
+        self.kernel(source, "shader")
     }
 
     fn compile_typed(
@@ -903,71 +947,74 @@ impl GpuCompilerImpl for WebGPUCompiler {
             )));
         }
 
-        let shader = self
-            .context
-            .compile_shader_internal(VECTOR_ADD_SHADER_WGSL, name)?;
-        self.context
-            .compiled_shaders
-            .lock()
-            .map_err(|_| {
-                GpuError::Other("WebGPU compiled-shader registry lock poisoned".to_string())
-            })?
-            .insert(name.to_string(), shader);
-
-        Ok(Arc::new(WebGPUKernelHandle {
-            shader_name: name.to_string(),
-            compiled_shaders: Arc::clone(&self.context.compiled_shaders),
-            params: Arc::new(Mutex::new(HashMap::new())),
-            #[cfg(feature = "wgpu")]
-            device: Arc::clone(&self.context.device),
-            #[cfg(feature = "wgpu")]
-            queue: Arc::clone(&self.context.queue),
-            #[cfg(feature = "wgpu")]
-            ephemeral_uniforms: Mutex::new(Vec::new()),
-            #[cfg(not(feature = "wgpu"))]
-            device: self.context.device,
-            #[cfg(not(feature = "wgpu"))]
-            queue: self.context.queue,
-        }))
+        self.kernel(VECTOR_ADD_SHADER_WGSL, name)
     }
 }
 
 /// WebGPU kernel handle for execution
+#[cfg(feature = "wgpu")]
 struct WebGPUKernelHandle {
-    shader_name: String,
-    compiled_shaders: Arc<Mutex<HashMap<String, WebGPUShader>>>,
-    params: Arc<Mutex<HashMap<String, KernelParam>>>,
-    #[cfg(feature = "wgpu")]
-    device: Arc<Device>,
-    #[cfg(feature = "wgpu")]
-    queue: Arc<Queue>,
-    #[cfg(feature = "wgpu")]
-    ephemeral_uniforms: Mutex<Vec<wgpu::Buffer>>,
-    #[cfg(not(feature = "wgpu"))]
-    device: WgpuDevice,
-    #[cfg(not(feature = "wgpu"))]
-    queue: WgpuQueue,
+    shader: WebGPUShader,
+    params: Mutex<HashMap<String, KernelParam>>,
+    context: Arc<WebGPUContext>,
 }
 
 enum KernelParam {
-    #[allow(dead_code)]
     Buffer(Arc<dyn GpuBufferImpl>),
-    #[allow(dead_code)]
     U32(u32),
-    #[allow(dead_code)]
     I32(i32),
-    #[allow(dead_code)]
     F32(f32),
-    #[allow(dead_code)]
     F64(f64),
-    Bytes(Vec<u8>),
+}
+
+impl KernelParam {
+    /// The four bytes of a scalar as the type `ty` of WGSL, or `None` if the value does not fit
+    fn bytes(&self, ty: &str) -> Option<[u8; 4]> {
+        let integer = match self {
+            KernelParam::U32(x) => Some(i64::from(*x)),
+            KernelParam::I32(x) => Some(i64::from(*x)),
+            _ => None,
+        };
+        match (ty, self) {
+            ("f32", KernelParam::F32(x)) => Some(x.to_le_bytes()),
+            ("f32", KernelParam::F64(x)) => Some((*x as f32).to_le_bytes()),
+            ("u32", _) => Some(u32::try_from(integer?).ok()?.to_le_bytes()),
+            ("i32", _) => Some(i32::try_from(integer?).ok()?.to_le_bytes()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 enum BindingKind {
     StorageRw,
     StorageRead,
-    Uniform,
+    /// Names and types of the scalars in the uniform buffer, in the order of the source
+    Uniform(Vec<(String, String)>),
+}
+
+/// Names and types of the fields of the uniform variable declared in `line`
+fn uniform_fields(source: &str, line: &str, name: &str) -> Vec<(String, String)> {
+    let Some(ty) = line
+        .split_once("var<uniform>")
+        .and_then(|(_, rest)| rest.split_once(':'))
+        .map(|(_, ty)| ty.trim().trim_end_matches(';').trim())
+    else {
+        return Vec::new();
+    };
+    let declaration = source.split("struct ").skip(1).find_map(|text| {
+        let (head, rest) = text.split_once('{')?;
+        (head.trim() == ty).then(|| rest.split('}').next().unwrap_or(""))
+    });
+    let Some(body) = declaration else {
+        return vec![(name.to_string(), ty.to_string())];
+    };
+    body.lines()
+        .map(|l| l.split_once("//").map_or(l, |(code, _)| code))
+        .flat_map(|l| l.split(','))
+        .filter_map(|field| field.split_once(':'))
+        .map(|(field, ty)| (field.trim().to_string(), ty.trim().to_string()))
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -1050,208 +1097,127 @@ impl GpuKernelImpl for WebGPUKernelHandle {
         }
     }
 
-    #[allow(dead_code)]
-    // raw bytes helper removed from trait; use internal helper if needed
-
+    /// Encodes and submits the kernel. An error (a missing parameter, a buffer that is too large)
+    /// is recorded, and `GpuContext::gpu_sync` returns it.
     fn dispatch(&self, workgroups: [u32; 3]) {
-        #[cfg(feature = "wgpu")]
-        {
-            // Real WebGPU compute dispatch
-            let shaders = match self.compiled_shaders.lock() {
-                Ok(g) => g,
-                Err(_) => return,
-            };
-            if let Some(shader) = shaders.get(&self.shader_name) {
-                let params = match self.params.lock() {
-                    Ok(g) => g,
-                    Err(_) => return,
-                };
-
-                // Create command encoder
-                let mut encoder =
-                    self.device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("Compute Command Encoder"),
-                        });
-
-                // Begin compute pass
-                {
-                    let mut compute_pass =
-                        encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("Compute Pass"),
-                            timestamp_writes: None,
-                        });
-
-                    // Set the compute pipeline
-                    compute_pass.set_pipeline(&shader.pipeline);
-
-                    if let Ok(bind_group) = self.create_bind_group_from_params(shader, &params) {
-                        compute_pass.set_bind_group(0, &bind_group, &[]);
+        let result = self.params.lock().map_err(|_| {
+            GpuError::Other("the lock of the kernel parameters is poisoned".to_string())
+        });
+        let result = result.and_then(|params| {
+            self.context
+                .checked("dispatch", || -> Result<(), GpuError> {
+                    let device = self.context.device();
+                    let bind_group = self.create_bind_group_from_params(&params)?;
+                    let mut encoder = device.create_command_encoder(&Default::default());
+                    {
+                        let mut pass = encoder.begin_compute_pass(&Default::default());
+                        pass.set_pipeline(&self.shader.pipeline);
+                        pass.set_bind_group(0, &bind_group, &[]);
+                        pass.dispatch_workgroups(workgroups[0], workgroups[1], workgroups[2]);
                     }
-                    // else: bind group creation failed; dispatch will proceed but produce undefined results
-
-                    // Dispatch the compute shader
-                    compute_pass.dispatch_workgroups(workgroups[0], workgroups[1], workgroups[2]);
-                }
-
-                // Submit the command buffer
-                let command_buffer = encoder.finish();
-                self.queue.submit(std::iter::once(command_buffer));
-            }
-        }
-        #[cfg(not(feature = "wgpu"))]
-        {
-            // Fallback: no GPU available; dispatch is a no-op
-            let _ = workgroups;
-            let _ = &self.shader_name;
+                    self.context.queue().submit([encoder.finish()]);
+                    Ok(())
+                })?
+        });
+        if let Err(e) = result {
+            record(&self.context.first_error, e);
         }
     }
 }
 
 /// WebGPU buffer implementation
-struct WebGPUBuffer {
-    #[cfg(feature = "wgpu")]
-    device_buffer: Option<Buffer>,
-    #[cfg(feature = "wgpu")]
+#[cfg(feature = "wgpu")]
+pub(super) struct WebGPUBuffer {
+    device_buffer: std::mem::ManuallyDrop<Buffer>,
     queue: Arc<Queue>,
-    #[cfg(feature = "wgpu")]
     device: Arc<Device>,
-    #[cfg(not(feature = "wgpu"))]
-    device_buffer: Option<WgpuBuffer>,
-    #[cfg(not(feature = "wgpu"))]
-    queue: WgpuQueue,
+    /// Size in bytes that was asked for; the device buffer is a multiple of 4 bytes long
     size: usize,
     memory_pool: Arc<Mutex<WebGPUMemoryPool>>,
 }
 
-// WebGPU buffer handles are safe to send between threads when properly synchronized
-// The real wgpu types (Buffer, Queue) are Send + Sync
-// For fallback types (raw pointers), we assume proper synchronization is handled externally
-unsafe impl Send for WebGPUBuffer {}
-unsafe impl Sync for WebGPUBuffer {}
+#[cfg(feature = "wgpu")]
+impl WebGPUBuffer {
+    pub(super) fn buffer(&self) -> &Buffer {
+        &self.device_buffer
+    }
+}
 
+#[cfg(feature = "wgpu")]
 impl GpuBufferImpl for WebGPUBuffer {
     fn size(&self) -> usize {
         self.size
     }
 
     unsafe fn copy_from_host(&self, data: *const u8, size: usize) {
-        #[cfg(feature = "wgpu")]
-        {
-            // Validate data size
-            if size > self.size {
-                // In unsafe context, we can't return an error, so we'll just log and return
-                eprintln!(
-                    "Warning: Data size {} exceeds buffer size {}",
-                    size, self.size
-                );
-                return;
-            }
-
-            // Convert raw pointer to slice for WebGPU API
-            let data_slice = std::slice::from_raw_parts(data, size);
-
-            // Real WebGPU implementation - write data to buffer
-            if let Some(ref buffer) = self.device_buffer {
-                self.queue.write_buffer(buffer, 0, data_slice);
-            }
+        if size > self.size {
+            eprintln!(
+                "Warning: Data size {} exceeds buffer size {}",
+                size, self.size
+            );
+            return;
         }
-        #[cfg(not(feature = "wgpu"))]
-        {
-            // Fallback implementation - just validate
-            if size > self.size {
-                eprintln!(
-                    "Warning: Data size {} exceeds buffer size {}",
-                    size, self.size
-                );
-            }
-            // In fallback mode, we just simulate the operation
+        if size == 0 {
+            return;
+        }
+        // SAFETY: the caller guarantees `size` readable bytes
+        let bytes = std::slice::from_raw_parts(data, size);
+        if size % 4 == 0 {
+            self.queue.write_buffer(self.buffer(), 0, bytes);
+        } else {
+            let mut padded = bytes.to_vec();
+            padded.resize(size.next_multiple_of(4), 0);
+            self.queue.write_buffer(self.buffer(), 0, &padded);
         }
     }
 
     unsafe fn copy_to_host(&self, data: *mut u8, size: usize) {
-        #[cfg(feature = "wgpu")]
-        {
-            // Validate data size
-            if size > self.size {
-                eprintln!(
-                    "Warning: Data size {} exceeds buffer size {}",
-                    size, self.size
-                );
-                return;
-            }
-
-            if let Some(ref buffer) = self.device_buffer {
-                let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("scirs2-readback"),
-                    size: size as u64,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                let mut encoder =
-                    self.device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("scirs2-readback-enc"),
-                        });
-                encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, size as u64);
-                self.queue.submit(Some(encoder.finish()));
-
-                // Poll the device until all submitted work completes before mapping.
-                // This is required on all native wgpu backends (Vulkan, Metal, DX12)
-                // to ensure the copy completes before the slice can be mapped.
-                let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-
-                let slice = staging.slice(0..size as u64);
-                let (tx, rx) = std::sync::mpsc::channel();
-                slice.map_async(wgpu::MapMode::Read, move |r| {
-                    let _ = tx.send(r);
-                });
-                // Drive map callback to completion
-                let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-                if let Ok(Ok(())) = rx.recv() {
-                    match slice.get_mapped_range() {
-                        Ok(mapped) => {
-                            let dst = std::slice::from_raw_parts_mut(data, size);
-                            dst.copy_from_slice(&mapped);
-                            drop(mapped);
-                            staging.unmap();
-                        }
-                        Err(e) => {
-                            eprintln!("Warning: get_mapped_range failed for readback: {e:?}");
-                        }
-                    }
-                } else {
-                    eprintln!("Warning: map_async failed for readback");
-                }
-            }
+        if size > self.size {
+            eprintln!(
+                "Warning: Data size {} exceeds buffer size {}",
+                size, self.size
+            );
+            return;
         }
-        #[cfg(not(feature = "wgpu"))]
-        {
-            // Fallback implementation - just validate and zero out
-            if size > self.size {
-                eprintln!(
-                    "Warning: Data size {} exceeds buffer size {}",
-                    size, self.size
-                );
-            }
+        if size == 0 {
+            return;
+        }
+        let length = size.next_multiple_of(4) as u64;
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scirs2-readback"),
+            size: length,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(self.buffer(), 0, &staging, 0, length);
+        self.queue.submit(Some(encoder.finish()));
 
-            // Zero out the data as a placeholder
-            let data_slice = std::slice::from_raw_parts_mut(data, size);
-            data_slice.fill(0);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        // Waits for the copy and drives the callback of the mapping
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        if !matches!(rx.recv(), Ok(Ok(()))) {
+            eprintln!("Warning: map_async failed for readback");
+            return;
+        }
+        match slice.get_mapped_range() {
+            Ok(mapped) => {
+                // SAFETY: the caller guarantees `size` writable bytes
+                std::slice::from_raw_parts_mut(data, size).copy_from_slice(&mapped[..size]);
+                drop(mapped);
+                staging.unmap();
+            }
+            Err(e) => eprintln!("Warning: get_mapped_range failed for readback: {e:?}"),
         }
     }
 
     fn device_ptr(&self) -> u64 {
-        #[cfg(feature = "wgpu")]
-        {
-            // WebGPU doesn't expose raw device pointers, so we return a placeholder
-            // In a real implementation, this might return a handle or ID
-            &self.device_buffer as *const _ as u64
-        }
-        #[cfg(not(feature = "wgpu"))]
-        {
-            self.device_buffer as u64
-        }
+        // WebGPU does not expose device pointers; the address of the handle tells buffers apart
+        self.buffer() as *const Buffer as u64
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -1263,175 +1229,97 @@ impl GpuBufferImpl for WebGPUBuffer {
 impl WebGPUKernelHandle {
     fn create_bind_group_from_params(
         &self,
-        shader: &WebGPUShader,
         params: &HashMap<String, KernelParam>,
     ) -> Result<wgpu::BindGroup, GpuError> {
-        let mut entries: Vec<wgpu::BindGroupEntry> = Vec::new();
-        // Hold uniform buffers so their lifetime extends until after bind_group creation
-        let mut owned_uniform_buffers: Vec<wgpu::Buffer> = Vec::new();
-        let mut uniform_bytes: Vec<u8> = Vec::new();
-        for info in &shader.binding_infos {
-            match info.kind {
+        use wgpu::util::DeviceExt;
+        let missing = |name: &str| {
+            GpuError::InvalidParameter(format!("Missing or unsuitable kernel parameter '{name}'"))
+        };
+        let device = self.context.device();
+        let mut uniforms: Vec<(u32, Buffer)> = Vec::new();
+        let mut entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::new();
+        for info in &self.shader.binding_infos {
+            match &info.kind {
                 BindingKind::StorageRw | BindingKind::StorageRead => {
-                    if let Some(KernelParam::Buffer(buf)) = params.get(&info.name) {
-                        if let Some(wbuf) = buf.as_any().downcast_ref::<WebGPUBuffer>() {
-                            if let Some(ref inner) = wbuf.device_buffer {
-                                entries.push(wgpu::BindGroupEntry {
-                                    binding: info.binding,
-                                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                        buffer: inner,
-                                        offset: 0,
-                                        size: None,
-                                    }),
-                                });
-                            }
-                        }
-                    } else {
-                        return Err(GpuError::InvalidParameter(format!(
-                            "Missing buffer param '{}'",
-                            info.name
-                        )));
-                    }
-                }
-                BindingKind::Uniform => {
-                    // Collect all scalars/bytes with key prefix or exact match
-                    for (k, v) in params.iter() {
-                        if k == &info.name || k.starts_with(&(info.name.clone() + ".")) {
-                            match v {
-                                KernelParam::U32(u) => {
-                                    uniform_bytes.extend_from_slice(&u.to_le_bytes())
-                                }
-                                KernelParam::I32(i) => {
-                                    uniform_bytes.extend_from_slice(&i.to_le_bytes())
-                                }
-                                KernelParam::F32(f) => {
-                                    uniform_bytes.extend_from_slice(&f.to_le_bytes())
-                                }
-                                KernelParam::F64(f) => {
-                                    uniform_bytes.extend_from_slice(&f.to_le_bytes())
-                                }
-                                KernelParam::Bytes(b) => uniform_bytes.extend_from_slice(b),
-                                KernelParam::Buffer(_) => {}
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if !uniform_bytes.is_empty() {
-            while uniform_bytes.len() % 16 != 0 {
-                uniform_bytes.push(0);
-            }
-            if let Some(uinfo) = shader
-                .binding_infos
-                .iter()
-                .find(|b| matches!(b.kind, BindingKind::Uniform))
-            {
-                if let Ok(mut list) = self.ephemeral_uniforms.lock() {
-                    list.clear();
-                    let ubuf = self
-                        .device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("scirs2-uniforms"),
-                            contents: &uniform_bytes,
-                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                        });
-                    list.push(ubuf.clone());
-                    owned_uniform_buffers.push(ubuf.clone());
-                    let idx = owned_uniform_buffers.len() - 1;
-                    let buf_ref = &owned_uniform_buffers[idx];
+                    let Some(KernelParam::Buffer(buffer)) = params.get(&info.name) else {
+                        return Err(missing(&info.name));
+                    };
                     entries.push(wgpu::BindGroupEntry {
-                        binding: uinfo.binding,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: buf_ref,
-                            offset: 0,
-                            size: None,
-                        }),
+                        binding: info.binding,
+                        resource: device_buffer(buffer)?.as_entire_binding(),
                     });
                 }
+                BindingKind::Uniform(fields) => {
+                    // scalars of four bytes follow each other without gaps
+                    let mut bytes = Vec::with_capacity(4 * fields.len());
+                    for (field, ty) in fields {
+                        let value = params
+                            .get(field)
+                            .or_else(|| params.get(&format!("{}.{field}", info.name)))
+                            .and_then(|p| p.bytes(ty));
+                        bytes.extend(value.ok_or_else(|| missing(field))?);
+                    }
+                    bytes.resize(bytes.len().next_multiple_of(16).max(16), 0);
+                    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("scirs2-uniforms"),
+                        contents: &bytes,
+                        usage: wgpu::BufferUsages::UNIFORM,
+                    });
+                    uniforms.push((info.binding, buffer));
+                }
             }
-        } else if let Ok(mut list) = self.ephemeral_uniforms.lock() {
-            list.clear();
         }
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        entries.extend(
+            uniforms
+                .iter()
+                .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                    binding: *binding,
+                    resource: buffer.as_entire_binding(),
+                }),
+        );
+        Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scirs2-bind-group"),
-            layout: &shader.bind_group_layout,
+            layout: &self.shader.bind_group_layout,
             entries: &entries,
-        });
-        Ok(bind_group)
+        }))
     }
 }
 
+#[cfg(feature = "wgpu")]
 impl Drop for WebGPUBuffer {
     fn drop(&mut self) {
-        // Return buffer to memory pool if possible
+        // SAFETY: nothing uses the field after this
+        let buffer = unsafe { std::mem::ManuallyDrop::take(&mut self.device_buffer) };
         if let Ok(mut pool) = self.memory_pool.lock() {
-            #[cfg(feature = "wgpu")]
-            {
-                // In real implementation, would return buffer to pool
-                if let Some(buffer) = self.device_buffer.take() {
-                    pool.deallocate(buffer);
-                }
-            }
-            #[cfg(not(feature = "wgpu"))]
-            {
-                if let Some(buffer) = self.device_buffer.take() {
-                    pool.deallocate(buffer);
-                }
-            }
+            pool.deallocate(buffer);
         }
     }
 }
 
-/// CPU fallback buffer for when WebGPU buffer allocation fails
-/// This provides a graceful degradation when GPU memory is exhausted
-struct WebGPUCpuFallbackBuffer {
-    data: Vec<u8>,
-    size: usize,
-    #[allow(dead_code)]
-    memory_pool: Arc<Mutex<WebGPUMemoryPool>>,
+/// Stands in for a device buffer that could not be allocated
+struct HostBuffer {
+    data: Mutex<Vec<u8>>,
 }
 
-impl GpuBufferImpl for WebGPUCpuFallbackBuffer {
+impl GpuBufferImpl for HostBuffer {
     fn size(&self) -> usize {
-        self.size
+        self.data.lock().map_or(0, |d| d.len())
     }
 
     unsafe fn copy_from_host(&self, data: *const u8, size: usize) {
-        if size > self.size {
-            eprintln!("Warning: WebGPU CPU fallback buffer copy_from_host size mismatch");
-            return;
+        if let Ok(mut own) = self.data.lock() {
+            let n = size.min(own.len());
+            // SAFETY: the caller guarantees `size` readable bytes
+            own[..n].copy_from_slice(std::slice::from_raw_parts(data, n));
         }
-
-        // Since this is a CPU fallback, we can use safe Rust internally
-        let data_slice = std::slice::from_raw_parts(data, size);
-        // We can't mutate self.data directly since &self is immutable
-        // In a real implementation, this would require interior mutability
-        eprintln!(
-            "Warning: CPU fallback buffer copy_from_host called (size: {})",
-            size
-        );
     }
 
     unsafe fn copy_to_host(&self, data: *mut u8, size: usize) {
-        if size > self.size {
-            eprintln!("Warning: WebGPU CPU fallback buffer copy_to_host size mismatch");
-            return;
+        if let Ok(own) = self.data.lock() {
+            let n = size.min(own.len());
+            // SAFETY: the caller guarantees `size` writable bytes
+            std::slice::from_raw_parts_mut(data, n).copy_from_slice(&own[..n]);
         }
-
-        // Copy from CPU buffer to host
-        let data_slice = std::slice::from_raw_parts_mut(data, size);
-        let copy_size = size.min(self.data.len());
-        data_slice[..copy_size].copy_from_slice(&self.data[..copy_size]);
-
-        eprintln!(
-            "Warning: CPU fallback buffer copy_to_host called (size: {})",
-            size
-        );
-    }
-
-    fn device_ptr(&self) -> u64 {
-        self.data.as_ptr() as u64
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -1439,79 +1327,38 @@ impl GpuBufferImpl for WebGPUCpuFallbackBuffer {
     }
 }
 
-// Safety: WebGPUCpuFallbackBuffer is thread-safe since it only contains owned data
-unsafe impl Send for WebGPUCpuFallbackBuffer {}
-unsafe impl Sync for WebGPUCpuFallbackBuffer {}
-
-/// WebGPU memory pool for efficient buffer management
+/// Buffers that can be used again, by their size
+#[cfg(feature = "wgpu")]
 struct WebGPUMemoryPool {
-    #[cfg(feature = "wgpu")]
     available_buffers: HashMap<usize, Vec<Buffer>>,
-    #[cfg(not(feature = "wgpu"))]
-    available_buffers: HashMap<usize, Vec<WgpuBuffer>>,
-    #[allow(dead_code)]
+    /// Largest number of bytes that the pool keeps
     total_size: usize,
-    used_size: usize,
+    /// Number of bytes in the pool
+    held_size: usize,
 }
 
+#[cfg(feature = "wgpu")]
 impl WebGPUMemoryPool {
-    fn new(totalsize: usize) -> Self {
+    fn new(total_size: usize) -> Self {
         Self {
             available_buffers: HashMap::new(),
-            total_size: totalsize,
-            used_size: 0,
+            total_size,
+            held_size: 0,
         }
     }
 
-    #[cfg(feature = "wgpu")]
     fn allocate(&mut self, size: usize) -> Option<Buffer> {
-        // Try to find a suitable buffer in the pool
-        if let Some(buffers) = self.available_buffers.get_mut(&size) {
-            if let Some(buffer) = buffers.pop() {
-                self.used_size += size;
-                return Some(buffer);
-            }
-        }
-        None
+        let buffer = self.available_buffers.get_mut(&size)?.pop()?;
+        self.held_size -= size;
+        Some(buffer)
     }
 
-    #[cfg(not(feature = "wgpu"))]
-    fn allocate(&mut self, size: usize) -> Option<WgpuBuffer> {
-        // Try to find a suitable buffer in the pool
-        if let Some(buffers) = self.available_buffers.get_mut(&size) {
-            if let Some(buffer) = buffers.pop() {
-                self.used_size += size;
-                return Some(buffer);
-            }
-        }
-        None
-    }
-
-    #[cfg(feature = "wgpu")]
     fn deallocate(&mut self, buffer: Buffer) {
-        // Return buffer to pool
         let size = buffer.size() as usize;
-        self.available_buffers
-            .entry(size)
-            .or_insert_with(Vec::new)
-            .push(buffer);
-        self.used_size = self.used_size.saturating_sub(size);
-    }
-
-    #[cfg(not(feature = "wgpu"))]
-    fn deallocate(&mut self, buffer: WgpuBuffer) {
-        // Fallback implementation - track the buffer
-        let size = 1024; // Placeholder size
-        self.available_buffers
-            .entry(size)
-            .or_insert_with(Vec::new)
-            .push(buffer);
-        self.used_size = self.used_size.saturating_sub(size);
-    }
-
-    #[allow(dead_code)]
-    fn get_memory_usage(&self) -> (usize, usize) {
-        (self.used_size, self.total_size)
+        if self.held_size + size <= self.total_size {
+            self.held_size += size;
+            self.available_buffers.entry(size).or_default().push(buffer);
+        }
     }
 }
 

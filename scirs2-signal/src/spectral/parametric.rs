@@ -605,7 +605,7 @@ pub fn music_algorithm(
     }
 
     // Eigendecompose R via the Jacobi method (symmetric, small matrix)
-    let (eigenvalues, eigenvectors) = jacobi_eigen(&r, m, 100)?;
+    let (eigenvalues, eigenvectors) = crate::eig::symmetric_descending(&r.concat(), m)?;
 
     // Sort eigenvectors by eigenvalue (ascending)
     let mut indexed: Vec<(usize, f64)> = eigenvalues.iter().cloned().enumerate().collect();
@@ -658,86 +658,6 @@ pub fn music_algorithm(
         .collect();
 
     Ok(pseudospectrum)
-}
-
-/// Jacobi eigendecomposition for small real symmetric matrices.
-///
-/// Returns `(eigenvalues, eigenvectors)` where eigenvectors[k] is the k-th
-/// eigenvector (column of the eigenvector matrix, as a Vec).
-fn jacobi_eigen(
-    a: &[Vec<f64>],
-    n: usize,
-    max_iter: usize,
-) -> SignalResult<(Vec<f64>, Vec<Vec<f64>>)> {
-    let mut mat: Vec<Vec<f64>> = a.to_vec();
-    // Eigenvector matrix (identity initially)
-    let mut v: Vec<Vec<f64>> = (0..n)
-        .map(|i| (0..n).map(|j| if i == j { 1.0 } else { 0.0 }).collect())
-        .collect();
-
-    for _iter in 0..max_iter {
-        // Find largest off-diagonal element
-        let mut max_val = 0.0f64;
-        let (mut p, mut q) = (0, 1);
-        for i in 0..n {
-            for j in (i + 1)..n {
-                if mat[i][j].abs() > max_val {
-                    max_val = mat[i][j].abs();
-                    p = i;
-                    q = j;
-                }
-            }
-        }
-        if max_val < 1e-12 {
-            break;
-        }
-
-        // Compute Jacobi rotation angle
-        let diff = mat[q][q] - mat[p][p];
-        let theta = if diff.abs() < 1e-30 {
-            PI / 4.0
-        } else {
-            0.5 * (2.0 * mat[p][q] / diff).atan()
-        };
-        let c = theta.cos();
-        let s = theta.sin();
-
-        // Apply rotation to mat
-        let app = mat[p][p];
-        let aqq = mat[q][q];
-        let apq = mat[p][q];
-        mat[p][p] = c * c * app - 2.0 * s * c * apq + s * s * aqq;
-        mat[q][q] = s * s * app + 2.0 * s * c * apq + c * c * aqq;
-        mat[p][q] = 0.0;
-        mat[q][p] = 0.0;
-
-        for r in 0..n {
-            if r != p && r != q {
-                let arp = mat[r][p];
-                let arq = mat[r][q];
-                mat[r][p] = c * arp - s * arq;
-                mat[p][r] = mat[r][p];
-                mat[r][q] = s * arp + c * arq;
-                mat[q][r] = mat[r][q];
-            }
-        }
-
-        // Update eigenvector matrix
-        for r in 0..n {
-            let vrp = v[r][p];
-            let vrq = v[r][q];
-            v[r][p] = c * vrp - s * vrq;
-            v[r][q] = s * vrp + c * vrq;
-        }
-    }
-
-    let eigenvalues: Vec<f64> = (0..n).map(|i| mat[i][i]).collect();
-    // v[row][col] => col is the eigenvector index; we want eigenvectors[k] = col k
-    let eigenvectors: Vec<Vec<f64>> = (0..n)
-        .map(|k| (0..n).map(|row| v[row][k]).collect())
-        .collect();
-
-    Ok((eigenvalues, eigenvectors))
 }
 
 // ---------------------------------------------------------------------------

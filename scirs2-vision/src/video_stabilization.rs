@@ -83,12 +83,14 @@ impl Affine2D {
 
     /// Approximate inverse via 2×2 adjugate.
     pub fn inverse(&self) -> Result<Affine2D> {
-        let det = self.m[0] * self.m[4] - self.m[1] * self.m[3];
-        if det.abs() < 1e-12 {
+        let Some(det) = scirs2_core::numeric::small_matrix::det2([
+            [self.m[0], self.m[1]],
+            [self.m[3], self.m[4]],
+        ]) else {
             return Err(VisionError::OperationError(
                 "Affine2D::inverse: matrix is singular".into(),
             ));
-        }
+        };
         let inv_det = 1.0 / det;
         let a = self.m[4] * inv_det;
         let b = -self.m[1] * inv_det;
@@ -267,15 +269,11 @@ fn fit_affine_ls(src: &[[f64; 2]], dst: &[[f64; 2]]) -> Result<Affine2D> {
 
 /// Solve a 3×3 linear system via Cramer's rule.
 fn solve_3x3(a: &[[f64; 3]; 3], b: &[f64; 3]) -> Result<[f64; 3]> {
-    let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
-        - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
-        + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
-
-    if det.abs() < 1e-12 {
+    let Some(det) = scirs2_core::numeric::small_matrix::det3(*a) else {
         return Err(VisionError::LinAlgError(
             "solve_3x3: singular matrix".into(),
         ));
-    }
+    };
 
     // Augment A with b and compute each solution component via Cramer.
     let mut result = [0.0f64; 3];

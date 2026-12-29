@@ -88,6 +88,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Slope: {:.4}", ols_slope);
     println!();
 
+    println!("\nSummary of Performance:");
+    println!("Method      | Intercept | Slope   | Deviation from True Model (y = 2x)");
+    println!("------------------------------------------------------------------------");
+    println!("True Model  |  0.0000   | 2.0000  |  -");
+    println!(
+        "OLS         | {:8.4}  | {:7.4} | {:7.4}%",
+        ols_intercept___,
+        ols_slope,
+        ((ols_slope - 2.0_f64) / 2.0 * 100.0).abs()
+    );
+    println!(
+        "Theil-Sen   | {:8.4}  | {:7.4} | {:7.4}%",
+        theilsen_intercept,
+        theilsen_slope,
+        ((theilsen_slope - 2.0_f64) / 2.0 * 100.0).abs()
+    );
+    println!(
+        "RANSAC      | {:8.4}  | {:7.4} | {:7.4}%",
+        ransac_intercept,
+        ransac_slope,
+        ((ransac_slope - 2.0_f64) / 2.0 * 100.0).abs()
+    );
+    println!(
+        "Huber       | {:8.4}  | {:7.4} | {:7.4}%",
+        huber_intercept,
+        huber_slope,
+        ((huber_slope - 2.0_f64) / 2.0 * 100.0).abs()
+    );
+    println!();
+
+    // The charts have text, and a font is not part of this crate
+    let Some(font) = std::env::args().nth(1) else {
+        println!("To draw the charts, pass the path of a TrueType font as the first argument.");
+        return Ok(());
+    };
+    let font: &'static [u8] = Box::leak(std::fs::read(font)?.into_boxed_slice());
+    plotters::style::register_font("sans-serif", FontStyle::Normal, font)
+        .map_err(|_| "the file is not a TrueType font")?;
+
     // Create a plot to visualize the results
     let root =
         BitMapBackend::new("robust_regression_comparison.png", (800, 600)).into_drawing_area();
@@ -292,34 +331,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Zoomed plot saved as 'robust_regression_comparison_zoom.png'");
 
     // Print a summary of each method's performance
-    println!("\nSummary of Performance:");
-    println!("Method      | Intercept | Slope   | Deviation from True Model (y = 2x)");
-    println!("------------------------------------------------------------------------");
-    println!("True Model  |  0.0000   | 2.0000  |  -");
-    println!(
-        "OLS         | {:8.4}  | {:7.4} | {:7.4}%",
-        ols_intercept___,
-        ols_slope,
-        (((ols_slope - 2.0) / 2.0) * 100.0).abs()
-    );
-    println!(
-        "Theil-Sen   | {:8.4}  | {:7.4} | {:7.4}%",
-        theilsen_intercept,
-        theilsen_slope,
-        (((theilsen_slope - 2.0) / 2.0) * 100.0).abs()
-    );
-    println!(
-        "RANSAC      | {:8.4}  | {:7.4} | {:7.4}%",
-        ransac_intercept,
-        ransac_slope,
-        (((ransac_slope - 2.0) / 2.0) * 100.0).abs()
-    );
-    println!(
-        "Huber       | {:8.4}  | {:7.4} | {:7.4}%",
-        huber_intercept,
-        huber_slope,
-        (((huber_slope - 2.0) / 2.0) * 100.0).abs()
-    );
-
     Ok(())
 }

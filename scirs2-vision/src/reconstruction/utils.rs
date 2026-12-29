@@ -13,7 +13,7 @@ use crate::error::VisionError;
 type Mat34 = [[f64; 4]; 3];
 type Mat3 = [[f64; 3]; 3];
 
-/// Solve a 4×4 homogeneous system A·x = 0 via the Jacobi SVD of A^T·A.
+/// Solve a 4×4 homogeneous system A·x = 0 by the eigenvectors of A^T·A.
 /// Returns the last right singular vector (homogeneous solution).
 fn null_space_4(a: &[[f64; 4]; 4]) -> [f64; 4] {
     // Build A^T A (4×4 symmetric).
@@ -26,89 +26,7 @@ fn null_space_4(a: &[[f64; 4]; 4]) -> [f64; 4] {
             }
         }
     }
-    jacobi_min_eigenvec_4(&ata)
-}
-
-/// Jacobi eigendecomposition of a 4×4 symmetric matrix.
-/// Returns the eigenvector corresponding to the smallest eigenvalue.
-fn jacobi_min_eigenvec_4(s: &[[f64; 4]; 4]) -> [f64; 4] {
-    let n = 4_usize;
-    let mut a = *s;
-    let mut v = [[0.0_f64; 4]; 4];
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..n {
-        v[i][i] = 1.0;
-    }
-
-    for _ in 0..200 {
-        let (mut p, mut q, mut mx) = (0, 1, 0.0_f64);
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..n {
-            for j in i + 1..n {
-                let av = a[i][j].abs();
-                if av > mx {
-                    mx = av;
-                    p = i;
-                    q = j;
-                }
-            }
-        }
-        if mx < 1e-14 {
-            break;
-        }
-        let tau = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
-        let t = if tau >= 0.0 {
-            1.0 / (tau + (1.0 + tau * tau).sqrt())
-        } else {
-            1.0 / (tau - (1.0 + tau * tau).sqrt())
-        };
-        let c = 1.0 / (1.0 + t * t).sqrt();
-        let sn = t * c;
-        let app = c * c * a[p][p] - 2.0 * sn * c * a[p][q] + sn * sn * a[q][q];
-        let aqq = sn * sn * a[p][p] + 2.0 * sn * c * a[p][q] + c * c * a[q][q];
-        a[p][p] = app;
-        a[q][q] = aqq;
-        a[p][q] = 0.0;
-        a[q][p] = 0.0;
-        #[allow(clippy::needless_range_loop)]
-        for r in 0..n {
-            if r != p && r != q {
-                let arp = a[r][p];
-                let arq = a[r][q];
-                a[r][p] = c * arp - sn * arq;
-                a[p][r] = a[r][p];
-                a[r][q] = sn * arp + c * arq;
-                a[q][r] = a[r][q];
-            }
-        }
-        #[allow(clippy::needless_range_loop)]
-        for r in 0..n {
-            let vrp = v[r][p];
-            let vrq = v[r][q];
-            v[r][p] = c * vrp - sn * vrq;
-            v[r][q] = sn * vrp + c * vrq;
-        }
-    }
-
-    let min_idx = (0..n)
-        .min_by(|&i, &j| {
-            a[i][i]
-                .partial_cmp(&a[j][j])
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .unwrap_or(0);
-
-    let mut ev = [0.0_f64; 4];
-    for r in 0..n {
-        ev[r] = v[r][min_idx];
-    }
-    let norm: f64 = ev.iter().map(|x| x * x).sum::<f64>().sqrt();
-    if norm > 1e-15 {
-        for x in ev.iter_mut() {
-            *x /= norm;
-        }
-    }
-    ev
+    crate::null_vector::smallest_eigenvector_of(&ata).unwrap_or([f64::NAN; 4])
 }
 
 // ─── DLT triangulation ───────────────────────────────────────────────────────

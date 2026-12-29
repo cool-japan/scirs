@@ -452,7 +452,7 @@ where
 
 /// Estimate condition number using SVD (more accurate but more expensive).
 ///
-/// Computes cond_2(A) = sigma_max / sigma_min.
+/// Computes cond_2(A) = sigma_max / sigma_min, infinity if sigma_min is zero.
 ///
 /// # Arguments
 ///
@@ -465,20 +465,8 @@ pub fn condition_number_svd<F>(a: &ArrayView2<F>) -> LinalgResult<F>
 where
     F: Float + NumAssign + Sum + scirs2_core::ndarray::ScalarOperand + Send + Sync + 'static,
 {
-    let (_u, s, _vt) = svd(a, false, None)?;
-
-    if s.is_empty() {
-        return Ok(F::infinity());
-    }
-
-    let sigma_max = s[0];
-    let sigma_min = s[s.len() - 1];
-
-    if sigma_min < F::epsilon() {
-        Ok(F::infinity())
-    } else {
-        Ok(sigma_max / sigma_min)
-    }
+    crate::norm::validate_condition_input(a)?;
+    crate::norm::condition_number(a, crate::norm::ConditionNorm::Two, None)
 }
 
 // ============================================================================

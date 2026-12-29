@@ -178,19 +178,21 @@ fn test_sobol_direction_numbers_vary_by_dimension() {
         EnhancedQMCGenerator::new(sequence_type, 4, EnhancedQMCConfig::default())
             .expect("generator should construct");
 
-    assert_eq!(generator.sobol_direction_numbers.len(), 4);
+    assert_eq!(generator.sobol.columns().len(), 4);
     // Dimension 0 is the canonical van-der-Corput direction numbers;
     // every other dimension must differ from it (and, pairwise, from
     // each other) -- otherwise every dimension collapses back to the
     // same 1-D sequence.
     for dim in 1..4 {
         assert_ne!(
-            generator.sobol_direction_numbers[dim], generator.sobol_direction_numbers[0],
+            generator.sobol.columns()[dim],
+            generator.sobol.columns()[0],
             "dimension {dim}'s direction numbers must differ from dimension 0's"
         );
         for other in (dim + 1)..4 {
             assert_ne!(
-                generator.sobol_direction_numbers[dim], generator.sobol_direction_numbers[other],
+                generator.sobol.columns()[dim],
+                generator.sobol.columns()[other],
                 "dimension {dim}'s direction numbers must differ from dimension {other}'s"
             );
         }
@@ -246,11 +248,11 @@ mod niederreiter_fix_tests {
             EnhancedQMCGenerator::new(niederreiter_type(true), 4, EnhancedQMCConfig::default())
                 .expect("generator should construct");
 
-        assert_eq!(generator.niederreiter_generating_matrices.len(), 4);
+        assert_eq!(generator.niederreiter.columns().len(), 4);
         for dim in 1..4 {
             assert_ne!(
-                generator.niederreiter_generating_matrices[dim],
-                generator.niederreiter_generating_matrices[0],
+                generator.niederreiter.columns()[dim],
+                generator.niederreiter.columns()[0],
                 "dimension {dim}'s Niederreiter generating matrix must differ from dimension 0's"
             );
         }
@@ -268,7 +270,7 @@ mod niederreiter_fix_tests {
                 .expect("generator should construct");
 
         assert_ne!(
-            gen_with.niederreiter_generating_matrices, gen_without.niederreiter_generating_matrices,
+            gen_with.niederreiter, gen_without.niederreiter,
             "matrix_optimization flag should genuinely affect the generating matrices"
         );
     }
@@ -755,10 +757,12 @@ mod hybrid_fix_tests {
         let (hybrid, primary, secondary) =
             generate_all(HybridCombinationStrategy::Interleave, 10, 3);
         for i in 0..10 {
+            // Both sequences without gaps: every second point of a net in base
+            // 2 would lie in one half of the cube.
             let expected = if i % 2 == 0 {
-                primary.row(i)
+                primary.row(i / 2)
             } else {
-                secondary.row(i)
+                secondary.row(i / 2)
             };
             for j in 0..3 {
                 assert!(
@@ -771,21 +775,22 @@ mod hybrid_fix_tests {
         }
     }
 
+    /// A weighted sum of two uniformly distributed points is not uniformly
+    /// distributed; the weight is the share of the points instead.
     #[test]
-    fn test_hybrid_weighted_matches_linear_blend_of_primary_and_secondary() {
-        let weight = 0.3;
+    fn test_hybrid_weighted_takes_a_share_of_the_points() {
         let (hybrid, primary, secondary) =
-            generate_all(HybridCombinationStrategy::Weighted(weight), 10, 3);
+            generate_all(HybridCombinationStrategy::Weighted(0.3), 10, 3);
+        let (mut from_primary, mut from_secondary) = (0, 0);
         for i in 0..10 {
-            for j in 0..3 {
-                let expected = weight * primary[[i, j]] + (1.0 - weight) * secondary[[i, j]];
-                assert!(
-                    (hybrid[[i, j]] - expected).abs() < 1e-9,
-                    "Weighted row {i} col {j}: expected {expected}, got {}",
-                    hybrid[[i, j]]
-                );
+            if from_primary < 3 && hybrid.row(i) == primary.row(from_primary) {
+                from_primary += 1;
+            } else {
+                assert_eq!(hybrid.row(i), secondary.row(from_secondary), "row {i}");
+                from_secondary += 1;
             }
         }
+        assert_eq!((from_primary, from_secondary), (3, 7));
     }
 
     #[test]
@@ -809,18 +814,10 @@ mod hybrid_fix_tests {
     }
 
     #[test]
-    fn test_hybrid_adaptive_equals_equal_weight_blend() {
-        let (hybrid, primary, secondary) = generate_all(HybridCombinationStrategy::Adaptive, 10, 3);
-        for i in 0..10 {
-            for j in 0..3 {
-                let expected = 0.5 * primary[[i, j]] + 0.5 * secondary[[i, j]];
-                assert!(
-                    (hybrid[[i, j]] - expected).abs() < 1e-9,
-                    "Adaptive row {i} col {j}: expected {expected}, got {}",
-                    hybrid[[i, j]]
-                );
-            }
-        }
+    fn test_hybrid_adaptive_equals_interleave() {
+        let (adaptive, _, _) = generate_all(HybridCombinationStrategy::Adaptive, 10, 3);
+        let (interleave, _, _) = generate_all(HybridCombinationStrategy::Interleave, 10, 3);
+        assert_eq!(adaptive, interleave);
     }
 
     /// Direct regression test for the historical bug: the old

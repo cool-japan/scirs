@@ -446,9 +446,10 @@ fn main() {
     let a = Array1::from_vec(vec![0.0; dim]);
     let b = Array1::from_vec(vec![1.0; dim]);
 
-    // For a 2D Gaussian peak centered at (0.5, 0.5), the integral is approximately
-    // 2π/(d*k) where d is dimension and k is the coefficient in exponent
-    let peak_reference = 2.0 * PI / (20.0 * 2.0);
+    // The integral of exp(-k (x - 0.5)^2) over [0, 1] is sqrt(π / k) erf(sqrt(k) / 2), and the
+    // peak is a product of such functions with k = 20
+    let peak_1d = (PI / 20.0).sqrt() * libm::erf(20.0_f64.sqrt() / 2.0);
+    let peak_reference = peak_1d.powi(2);
 
     run_test(
         peak_function,
@@ -466,10 +467,7 @@ fn main() {
     let a = Array1::from_vec(vec![0.0; dim]);
     let b = Array1::from_vec(vec![1.0; dim]);
 
-    // For a 4D Gaussian peak centered at (0.5, 0.5, 0.5, 0.5), the integral is approximately
-    // (2π)^(d/2)/(d*k)^(d/2) where d is dimension and k is the coefficient in exponent
-    let peak_4d_reference =
-        (2.0_f64 * PI).powf(dim as f64 / 2.0) / (20.0_f64 * dim as f64).powf(dim as f64 / 2.0);
+    let peak_4d_reference = peak_1d.powi(4);
 
     run_test(
         peak_function,
@@ -487,8 +485,12 @@ fn main() {
     let a = Array1::from_vec(vec![0.0; dim]);
     let b = Array1::from_vec(vec![1.0; dim]);
 
-    // No closed-form reference for multiple peaks, use approximation
-    let multi_peak_reference = 0.03947;
+    // The two peaks have the heights 1 and 0.8 and k = 80; both have the same integral in each
+    // direction, by symmetry
+    let k = 80.0_f64;
+    let one_peak =
+        0.5 * (PI / k).sqrt() * (libm::erf(0.25 * k.sqrt()) + libm::erf(0.75 * k.sqrt()));
+    let multi_peak_reference = 1.8 * one_peak.powi(2);
 
     run_test(
         multi_peak_function,
@@ -505,8 +507,8 @@ fn main() {
     let a = Array1::from_vec(vec![0.0, 0.0]);
     let b = Array1::from_vec(vec![1.0, 1.0]);
 
-    // For the ridge function, the reference is approximated with high-degree quadrature
-    let ridge_reference = 0.1772454;
+    // The integral of exp(-k |y - x|) over the unit square is 2 / k - 2 (1 - exp(-k)) / k^2
+    let ridge_reference = 2.0 / 100.0 - 2.0 * (1.0 - (-100.0_f64).exp()) / 10_000.0;
 
     run_test(
         ridge_function,

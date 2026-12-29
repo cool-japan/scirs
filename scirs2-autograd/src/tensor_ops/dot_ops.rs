@@ -85,12 +85,12 @@ fn batch_mat_mul_impl_slow<F: Float>(
     let copied_lhs;
     let copied_rhs;
     {
-        if batch_mat_mul_requires_copy(lhs_strides) {
+        if batch_mat_mul_requires_copy(&lhs_) {
             copied_lhs = crate::ndarray_ext::deep_copy(&lhs_);
             lhs_ = copied_lhs.view();
             lhs_strides = lhs_.strides();
         }
-        if batch_mat_mul_requires_copy(rhs_strides) {
+        if batch_mat_mul_requires_copy(&rhs_) {
             copied_rhs = crate::ndarray_ext::deep_copy(&rhs_);
             rhs_ = copied_rhs.view();
             rhs_strides = rhs_.strides();
@@ -108,20 +108,24 @@ fn batch_mat_mul_impl_slow<F: Float>(
         let strides = c_.strides();
         (strides[rank - 2], strides[rank - 1])
     };
+    if c_.is_empty() || k == 0 {
+        c.fill(F::zero());
+        return;
+    }
     let num_batches: usize = lhsshape[..rank - 2].iter().product();
     let lhs_batch_size = lhs_.len() / num_batches;
     let rhs_batch_size = rhs_.len() / num_batches;
     let c_batch_size = c_.len() / num_batches;
-    let ap_init = lhs.as_ptr();
-    let bp_init = rhs.as_ptr();
+    let ap_init = lhs_.as_ptr();
+    let bp_init = rhs_.as_ptr();
     let cp_init = c.as_mut_ptr();
 
     use scirs2_core::parallel_ops::*;
     use std::slice;
 
     unsafe {
-        let lhs_slice = slice::from_raw_parts(ap_init, lhs.len());
-        let rhs_slice = slice::from_raw_parts(bp_init, rhs.len());
+        let lhs_slice = slice::from_raw_parts(ap_init, lhs_.len());
+        let rhs_slice = slice::from_raw_parts(bp_init, rhs_.len());
         let c_slice = slice::from_raw_parts_mut(cp_init, c.len());
 
         macro_rules! kernel_call_def {
@@ -160,15 +164,13 @@ fn batch_mat_mul_impl_slow<F: Float>(
     }
 }
 
-#[inline]
-#[allow(dead_code)]
-fn batch_mat_mul_requires_copy(stride: &[scirs2_core::ndarray::Ixs]) -> bool {
-    let rank = stride.len();
-    // unwrap is ok since stride.len() > 2
-    let min_str = *stride[0..rank - 2].iter().min().expect("Operation failed");
-    let row_str = stride[rank - 2];
-    let col_str = stride[rank - 1];
-    min_str < row_str || min_str < col_str
+/// The kernel walks through the batches in the order of the memory: every matrix has to follow the one
+/// before, by rows or by columns.
+fn batch_mat_mul_requires_copy<F: Float>(x: &NdArrayView<'_, F>) -> bool {
+    let rank = x.ndim();
+    let mut transposed = x.view();
+    transposed.swap_axes(rank - 2, rank - 1);
+    !x.is_standard_layout() && !transposed.is_standard_layout()
 }
 
 #[allow(dead_code)]
@@ -323,25 +325,29 @@ impl<T: Float> op::Op<T> for MatMul {
     }
 
     fn grad(&self, ctx: &mut crate::op::GradientContext<T>) {
-        let gy = &ctx.output_grad();
-        let opa = Tensor::builder(ctx.graph())
-            .append_input(gy, false)
-            .append_input(ctx.input(1), false)
-            .build(MatMul {
-                transpose_a: false,
-                transpose_b: true,
-            });
-
-        let opb = Tensor::builder(ctx.graph())
-            .append_input(ctx.input(0), false)
-            .append_input(gy, false)
-            .build(MatMul {
-                transpose_a: true,
-                transpose_b: false,
-            });
-
-        ctx.append_input_grad(0, Some(opa));
-        ctx.append_input_grad(1, Some(opb));
+        let gy = *ctx.output_grad();
+        let (a, b) = (*ctx.input(0), *ctx.input(1));
+        let product = |x, y, transpose_a, transpose_b| {
+            Tensor::builder(ctx.graph())
+                .append_input(x, false)
+                .append_input(y, false)
+                .build(MatMul {
+                    transpose_a,
+                    transpose_b,
+                })
+        };
+        let ga = if self.transpose_a {
+            product(b, gy, self.transpose_b, true)
+        } else {
+            product(gy, b, false, !self.transpose_b)
+        };
+        let gb = if self.transpose_b {
+            product(gy, a, true, self.transpose_a)
+        } else {
+            product(a, gy, !self.transpose_a, false)
+        };
+        ctx.append_input_grad(0, Some(ga));
+        ctx.append_input_grad(1, Some(gb));
     }
 }
 
@@ -402,25 +408,29 @@ impl<T: Float> op::Op<T> for BatchMatMul {
     }
 
     fn grad(&self, ctx: &mut crate::op::GradientContext<T>) {
-        let gy = &ctx.output_grad();
-        let opa = Tensor::builder(ctx.graph())
-            .append_input(gy, false)
-            .append_input(ctx.input(1), false)
-            .build(BatchMatMul {
-                transpose_a: false,
-                transpose_b: true,
-            });
-
-        let opb = Tensor::builder(ctx.graph())
-            .append_input(ctx.input(0), false)
-            .append_input(gy, false)
-            .build(BatchMatMul {
-                transpose_a: true,
-                transpose_b: false,
-            });
-
-        ctx.append_input_grad(0, Some(opa));
-        ctx.append_input_grad(1, Some(opb));
+        let gy = *ctx.output_grad();
+        let (a, b) = (*ctx.input(0), *ctx.input(1));
+        let product = |x, y, transpose_a, transpose_b| {
+            Tensor::builder(ctx.graph())
+                .append_input(x, false)
+                .append_input(y, false)
+                .build(BatchMatMul {
+                    transpose_a,
+                    transpose_b,
+                })
+        };
+        let ga = if self.transpose_a {
+            product(b, gy, self.transpose_b, true)
+        } else {
+            product(gy, b, false, !self.transpose_b)
+        };
+        let gb = if self.transpose_b {
+            product(gy, a, true, self.transpose_a)
+        } else {
+            product(a, gy, !self.transpose_a, false)
+        };
+        ctx.append_input_grad(0, Some(ga));
+        ctx.append_input_grad(1, Some(gb));
     }
 }
 

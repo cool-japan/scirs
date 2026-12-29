@@ -4,6 +4,7 @@ use crate::array::WasmArray;
 use crate::error::WasmError;
 use crate::utils::parse_shape;
 use scirs2_core::ndarray::ArrayD;
+use scirs2_core::rand_prelude;
 use scirs2_core::random::*;
 use wasm_bindgen::prelude::*;
 
@@ -13,7 +14,7 @@ pub fn random_uniform(shape: &JsValue) -> Result<WasmArray, JsValue> {
     let shape_vec = parse_shape(shape)?;
     let total_size: usize = shape_vec.iter().product();
 
-    let mut rng = thread_rng();
+    let mut rng = generator();
     let vec: Vec<f64> = (0..total_size).map(|_| rng.random::<f64>()).collect();
 
     let array = ArrayD::from_shape_vec(shape_vec, vec)
@@ -34,7 +35,7 @@ pub fn random_normal(shape: &JsValue, mean: f64, std_dev: f64) -> Result<WasmArr
     let shape_vec = parse_shape(shape)?;
     let total_size: usize = shape_vec.iter().product();
 
-    let mut rng = thread_rng();
+    let mut rng = generator();
     let dist =
         RandNormal::new(mean, std_dev).map_err(|e| WasmError::ComputationError(e.to_string()))?;
 
@@ -56,7 +57,7 @@ pub fn random_integers(shape: &JsValue, low: i32, high: i32) -> Result<WasmArray
     let shape_vec = parse_shape(shape)?;
     let total_size: usize = shape_vec.iter().product();
 
-    let mut rng = thread_rng();
+    let mut rng = generator();
     let dist =
         RandUniform::new(low, high).map_err(|e| WasmError::ComputationError(e.to_string()))?;
 
@@ -80,7 +81,7 @@ pub fn random_exponential(shape: &JsValue, lambda: f64) -> Result<WasmArray, JsV
     let shape_vec = parse_shape(shape)?;
     let total_size: usize = shape_vec.iter().product();
 
-    let mut rng = thread_rng();
+    let mut rng = generator();
     let dist = Exponential::new(lambda).map_err(|e| WasmError::ComputationError(e.to_string()))?;
 
     let vec: Vec<f64> = (0..total_size).map(|_| dist.sample(&mut rng)).collect();
@@ -91,13 +92,45 @@ pub fn random_exponential(shape: &JsValue, lambda: f64) -> Result<WasmArray, JsV
     Ok(WasmArray::from_array(array))
 }
 
+thread_local! {
+    /// State of the generator after [`set_random_seed`]
+    static SEEDED: std::cell::RefCell<Option<CoreRandom<rand_prelude::StdRng>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Generator for one call: seeded from the seeded generator if there is one
+fn generator() -> CoreRandom<rand_prelude::StdRng> {
+    SEEDED.with_borrow_mut(|seeded| {
+        let seed = match seeded {
+            Some(rng) => rng.random::<u64>(),
+            None => thread_rng().random::<u64>(),
+        };
+        seeded_rng(seed)
+    })
+}
+
 /// Set the random seed for reproducibility
+///
+/// After the same seed, the same calls of the `random_*` functions return the same numbers. In
+/// JavaScript the seed is a `BigInt`: `set_random_seed(42n)`. Every worker has its own state.
 #[wasm_bindgen]
 pub fn set_random_seed(seed: u64) -> String {
-    // Note: In WASM, setting a global seed is not straightforward
-    // This is a placeholder implementation
-    format!(
-        "Note: Seed setting in WASM is limited. Provided seed: {}",
-        seed
-    )
+    SEEDED.set(Some(seeded_rng(seed)));
+    format!("Random seed set to {seed}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_after_a_seed() {
+        let draw = || [(); 3].map(|()| generator().random::<f64>());
+        set_random_seed(7);
+        let first = draw();
+        assert_ne!(first, draw());
+        set_random_seed(7);
+        assert_eq!(first, draw());
+        set_random_seed(8);
+        assert_ne!(first, draw());
+    }
 }

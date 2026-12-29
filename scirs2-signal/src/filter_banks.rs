@@ -45,7 +45,7 @@
 // # }
 // ```
 
-use crate::dwt::Wavelet;
+use crate::dwt::{analyse, extend_signal, sample_count, synthesise, Wavelet, WaveletFilters};
 use crate::error::{SignalError, SignalResult};
 use crate::filter::{butter, FilterType};
 use scirs2_core::ndarray::{Array1, Array2};
@@ -647,24 +647,22 @@ impl WaveletFilterBank {
     /// * `input` - Input signal
     ///
     /// # Returns
-    /// * Wavelet coefficients at each level
+    /// * Final approximation and the details of each level, the coarsest first. The signal is
+    ///   extended by zeros; `n` samples give `(n + filter length - 1) / 2` coefficients
     pub fn decompose(&self, input: &Array1<f64>) -> SignalResult<Vec<Array1<f64>>> {
+        let filters = self.filters();
         let mut coeffs = Vec::new();
-        let mut current = input.clone();
+        let mut current = input.to_vec();
 
         for _level in 0..self.levels {
-            // Low-pass filtering and downsampling (approximation)
-            let approx = self.filter_and_downsample(&current, &self.lowpass_dec)?;
-
-            // High-pass filtering and downsampling (detail)
-            let detail = self.filter_and_downsample(&current, &self.highpass_dec)?;
-
-            coeffs.push(detail);
+            let extended = extend_signal(&current, filters.dec_lo.len(), "zero")?;
+            let (approx, detail) = analyse(&extended, &filters);
+            coeffs.push(Array1::from(detail));
             current = approx;
         }
 
         // Add final approximation
-        coeffs.push(current);
+        coeffs.push(Array1::from(current));
         coeffs.reverse(); // Put approximation first
 
         Ok(coeffs)
@@ -676,7 +674,7 @@ impl WaveletFilterBank {
     /// * `coeffs` - Wavelet coefficients from decomposition
     ///
     /// # Returns
-    /// * Reconstructed signal
+    /// * Reconstructed signal, with one more value at the end if the number of samples was odd
     pub fn reconstruct(&self, coeffs: &[Array1<f64>]) -> SignalResult<Array1<f64>> {
         if coeffs.len() != self.levels + 1 {
             return Err(SignalError::ValueError(format!(
@@ -686,86 +684,35 @@ impl WaveletFilterBank {
             )));
         }
 
-        let mut current = coeffs[0].clone(); // Start with approximation
+        let filters = self.filters();
+        let mut current = coeffs[0].to_vec(); // Start with approximation
 
-        #[allow(clippy::needless_range_loop)]
         for level in 1..=self.levels {
-            let detail = &coeffs[level];
-
-            // Upsample and filter approximation
-            let upsampled_approx = self.upsample_and_filter(&current, &self.lowpass_rec)?;
-
-            // Upsample and filter detail
-            let upsampled_detail = self.upsample_and_filter(detail, &self.highpass_rec)?;
-
-            // Combine
-            let combined_len = upsampled_approx.len().max(upsampled_detail.len());
-            let mut combined = Array1::<f64>::zeros(combined_len);
-
-            for i in 0..combined_len {
-                if i < upsampled_approx.len() {
-                    combined[i] += upsampled_approx[i];
-                }
-                if i < upsampled_detail.len() {
-                    combined[i] += upsampled_detail[i];
-                }
+            let detail = coeffs[level].to_vec();
+            let most = sample_count(detail.len(), filters.rec_lo.len());
+            // An approximation has the length of the next finer details
+            let length = coeffs.get(level + 1).map_or(most, |finer| finer.len());
+            if current.len() != detail.len() || length > most {
+                return Err(SignalError::ValueError(format!(
+                    "The lengths of the coefficients of level {level} do not fit together"
+                )));
             }
-
-            current = combined;
+            current = synthesise(&current, &detail, &filters);
+            current.truncate(length);
         }
 
-        Ok(current)
+        Ok(Array1::from(current))
     }
 
-    /// Filter and downsample by 2
-    fn filter_and_downsample(
-        &self,
-        input: &Array1<f64>,
-        filter: &Array1<f64>,
-    ) -> SignalResult<Array1<f64>> {
-        // Convolve with filter
-        let filtered_vec = crate::convolve::convolve(
-            input.as_slice().expect("Operation failed"),
-            filter.as_slice().expect("Operation failed"),
-            "same",
-        )?;
-        let filtered = Array1::from(filtered_vec);
-
-        // Downsample by 2
-        let downsampled_len = filtered.len().div_ceil(2);
-        let mut downsampled = Array1::<f64>::zeros(downsampled_len);
-
-        for i in 0..downsampled_len {
-            let idx = i * 2;
-            if idx < filtered.len() {
-                downsampled[i] = filtered[idx];
-            }
-        }
-
-        Ok(downsampled)
-    }
-
-    /// Upsample by 2 and filter
-    fn upsample_and_filter(
-        &self,
-        input: &Array1<f64>,
-        filter: &Array1<f64>,
-    ) -> SignalResult<Array1<f64>> {
-        // Upsample by inserting zeros
-        let upsampled_len = input.len() * 2;
-        let mut upsampled = Array1::<f64>::zeros(upsampled_len);
-
-        for i in 0..input.len() {
-            upsampled[i * 2] = input[i];
-        }
-
-        // Filter the upsampled signal
-        let filtered_vec = crate::convolve::convolve(
-            upsampled.as_slice().expect("Operation failed"),
-            filter.as_slice().expect("Operation failed"),
-            "same",
-        )?;
-        Ok(Array1::from(filtered_vec))
+    fn filters(&self) -> WaveletFilters {
+        WaveletFilters::new(
+            self.lowpass_dec.to_vec(),
+            self.highpass_dec.to_vec(),
+            self.lowpass_rec.to_vec(),
+            self.highpass_rec.to_vec(),
+            &self.wavelet_name,
+            0,
+        )
     }
 }
 
@@ -823,7 +770,7 @@ impl CosineModulatedFilterBank {
                 for n in 0..filter_length {
                     let arg = 2.0 * (n as f64) / (filter_length - 1) as f64 - 1.0;
                     let i0_beta = Self::modified_bessel_i0(beta);
-                    let i0_arg = Self::modified_bessel_i0((beta * (1.0 - arg * arg) as f64).sqrt());
+                    let i0_arg = Self::modified_bessel_i0(beta * (1.0 - arg * arg).sqrt());
                     prototype[n] = i0_arg / i0_beta;
                 }
             }
@@ -863,29 +810,8 @@ impl CosineModulatedFilterBank {
         Ok(prototype)
     }
 
-    /// Modified Bessel function I0 (approximation)
     fn modified_bessel_i0(x: f64) -> f64 {
-        if x.abs() < 3.75 {
-            let t = x / 3.75;
-            let t2 = t * t;
-            1.0 + 3.5156229 * t2
-                + 3.0899424 * t2.powi(2)
-                + 1.2067492 * t2.powi(3)
-                + 0.2659732 * t2.powi(4)
-                + 0.0360768 * t2.powi(5)
-                + 0.0045813 * t2.powi(6)
-        } else {
-            let t = 3.75 / x.abs();
-            let exp_term = x.abs().exp();
-            exp_term
-                * (0.39894228 + 0.01328592 * t + 0.00225319 * t.powi(2) - 0.00157565 * t.powi(3)
-                    + 0.00916281 * t.powi(4)
-                    - 0.02057706 * t.powi(5)
-                    + 0.02635537 * t.powi(6)
-                    - 0.01647633 * t.powi(7)
-                    + 0.00392377 * t.powi(8))
-                / x.abs().sqrt()
-        }
+        crate::window::families::exponential::modified_bessel_i0(x)
     }
 
     /// Perform analysis using cosine modulation
@@ -945,7 +871,7 @@ impl IirStabilizer {
         a: &Array1<f64>,
     ) -> SignalResult<(Array1<f64>, Array1<f64>)> {
         // Find poles by solving characteristic polynomial
-        let poles = Self::find_polynomial_roots(a)?;
+        let poles = crate::poly::roots(&a.to_vec())?;
 
         // Project unstable poles inside unit circle
         let stabilized_poles: Vec<Complex64> = poles
@@ -961,7 +887,8 @@ impl IirStabilizer {
             .collect();
 
         // Reconstruct polynomial from stabilized poles
-        let stabilized_a = Self::polynomial_from_roots(&stabilized_poles)?;
+        let leading = a.iter().copied().find(|c| *c != 0.0).unwrap_or(1.0);
+        let stabilized_a = Array1::from(crate::poly::from_roots(&stabilized_poles)) * leading;
 
         Ok((b.clone(), stabilized_a))
     }
@@ -971,26 +898,18 @@ impl IirStabilizer {
         b: &Array1<f64>,
         a: &Array1<f64>,
     ) -> SignalResult<(Array1<f64>, Array1<f64>)> {
-        // Simple approach: ensure leading coefficient is positive and adjust
-        let mut stabilized_a = a.clone();
-        let mut stabilized_b = b.clone();
-
-        // Normalize by leading coefficient
-        if stabilized_a[0] != 0.0 {
-            let leading = stabilized_a[0];
-            stabilized_a /= leading;
-            stabilized_b /= leading;
-        }
-
-        // Check stability by examining coefficients (simplified)
-        // For a proper implementation, would need pole analysis
-        for i in 1..stabilized_a.len() {
-            if stabilized_a[i].abs() > 0.95 {
-                stabilized_a[i] *= 0.95 / stabilized_a[i].abs();
+        // An all-pass filter with its zeros at the unstable poles cancels them; its own poles are
+        // their reflections at the unit circle. The amplitude response stays the same.
+        let mut leading = a.iter().copied().find(|c| *c != 0.0).unwrap_or(1.0);
+        let mut poles = crate::poly::roots(&a.to_vec())?;
+        for pole in &mut poles {
+            if pole.norm() > 1.0 {
+                leading *= pole.norm();
+                *pole = 1.0 / pole.conj();
             }
         }
-
-        Ok((stabilized_b, stabilized_a))
+        let stabilized_a = Array1::from(crate::poly::from_roots(&poles));
+        Ok((b / leading, stabilized_a))
     }
 
     /// Balanced truncation stabilization (simplified)
@@ -1001,60 +920,6 @@ impl IirStabilizer {
         // This is a simplified version - full implementation would require
         // state-space conversion and balanced realization
         Self::radial_projection_stabilization(b, a)
-    }
-
-    /// Find roots of polynomial (simplified implementation)
-    fn find_polynomial_roots(coeffs: &Array1<f64>) -> SignalResult<Vec<Complex64>> {
-        // This is a simplified implementation for demonstration
-        // A full implementation would use a robust root-finding algorithm
-        let mut roots = Vec::new();
-
-        if coeffs.len() == 2 {
-            // Linear case: ax + b = 0
-            if coeffs[0] != 0.0 {
-                roots.push(Complex64::new(-coeffs[1] / coeffs[0], 0.0));
-            }
-        } else if coeffs.len() == 3 {
-            // Quadratic case: ax^2 + bx + c = 0
-            let a = coeffs[0];
-            let b = coeffs[1];
-            let c = coeffs[2];
-
-            if a != 0.0 {
-                let discriminant = b * b - 4.0 * a * c;
-                if discriminant >= 0.0 {
-                    let sqrt_disc = discriminant.sqrt();
-                    roots.push(Complex64::new((-b + sqrt_disc) / (2.0 * a), 0.0));
-                    roots.push(Complex64::new((-b - sqrt_disc) / (2.0 * a), 0.0));
-                } else {
-                    let sqrt_disc = (-discriminant).sqrt();
-                    roots.push(Complex64::new(-b / (2.0 * a), sqrt_disc / (2.0 * a)));
-                    roots.push(Complex64::new(-b / (2.0 * a), -sqrt_disc / (2.0 * a)));
-                }
-            }
-        }
-        // For higher-order polynomials, would need numerical methods
-
-        Ok(roots)
-    }
-
-    /// Reconstruct polynomial from roots
-    fn polynomial_from_roots(roots: &[Complex64]) -> SignalResult<Array1<f64>> {
-        let mut coeffs = vec![1.0];
-
-        for &root in roots {
-            let mut new_coeffs = vec![0.0; coeffs.len() + 1];
-
-            // Multiply by (z - root)
-            for i in 0..coeffs.len() {
-                new_coeffs[i] += coeffs[i] * (-root.re);
-                new_coeffs[i + 1] += coeffs[i];
-            }
-
-            coeffs = new_coeffs;
-        }
-
-        Ok(Array1::from(coeffs))
     }
 }
 

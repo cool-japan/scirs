@@ -59,7 +59,7 @@ impl Coerce for AllowTypeChange {
 /// ```rust
 /// # use pyo3::prelude::*;
 /// use pyo3::py_run;
-/// use numpy::{get_array_module, PyArrayLike1, TypeMustMatch};
+/// use scirs2_numpy::{get_array_module, PyArrayLike1, TypeMustMatch};
 ///
 /// #[pyfunction]
 /// fn sum_up<'py>(py: Python<'py>, array: PyArrayLike1<'py, f64, TypeMustMatch>) -> f64 {
@@ -80,7 +80,7 @@ impl Coerce for AllowTypeChange {
 /// ```rust,should_panic
 /// use pyo3::prelude::*;
 /// use pyo3::py_run;
-/// use numpy::{get_array_module, PyArrayLike1, TypeMustMatch};
+/// use scirs2_numpy::{get_array_module, PyArrayLike1, TypeMustMatch};
 ///
 /// #[pyfunction]
 /// fn sum_up<'py>(py: Python<'py>, array: PyArrayLike1<'py, i32, TypeMustMatch>) -> i32 {
@@ -100,7 +100,7 @@ impl Coerce for AllowTypeChange {
 /// ```rust
 /// use pyo3::prelude::*;
 /// use pyo3::py_run;
-/// use numpy::{get_array_module, AllowTypeChange, PyArrayLike1};
+/// use scirs2_numpy::{get_array_module, AllowTypeChange, PyArrayLike1};
 ///
 /// #[pyfunction]
 /// fn sum_up<'py>(py: Python<'py>, array: PyArrayLike1<'py, i32, AllowTypeChange>) -> i32 {

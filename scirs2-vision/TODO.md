@@ -1,10 +1,12 @@
 # scirs2-vision TODO
 
-## Status: v0.6.7 (released 2026-12-26)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** homographies, fundamental matrices and affine estimates from many points, `clahe` and `unsharp_mask` are repaired, and a blur on Metal blurs. Known issues: `registration::ransac_estimate_transform`, the image of `otsu_threshold`, `fast_corners` with 9 to 11 pixels, SURF keypoints near the edge. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-vision`, 2026-12-28, 0 failed): 1411 passed / 1 ignored with default features; 1415 passed / 1 ignored with `--all-features`; 131 documentation examples pass.
 
 **0.6.7:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades); the content below remains accurate.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 1397 passed / 1 skipped with default features; 1401 passed / 1 skipped with `--all-features`.
 
 **0.6.6:** `ransac_registration` is a real global rigid registration, and the rotations returned by `icp`, `optimal_rigid_transform`, `decompose_essential_matrix`, `EssentialMatrix::decompose` and the pose routines are corrected; `orb_matches.png` (example output) is excluded from the crates.io package. See CHANGELOG.md `[0.6.6]`.
 

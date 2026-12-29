@@ -118,17 +118,9 @@ pub fn legendre_assoc<F: Float + FromPrimitive + Debug>(n: usize, m: i32, x: F) 
         return if m == 0 { F::one() } else { F::zero() };
     }
 
-    if x == F::one() && m != 0 {
+    if x.abs() == F::one() {
+        // The factor (1-x²)^(m/2)
         return F::zero();
-    }
-
-    if x == -F::one() && m != 0 {
-        // For m odd and n even, or m even and n odd
-        if (m % 2 == 1 && n.is_multiple_of(2)) || (m % 2 == 0 && n % 2 == 1) {
-            return F::zero();
-        } else {
-            return F::infinity(); // Diverges
-        }
     }
 
     // For negative m, use relation:
@@ -149,91 +141,23 @@ pub fn legendre_assoc<F: Float + FromPrimitive + Debug>(n: usize, m: i32, x: F) 
         return sign * factor * legendre_assoc(n, -m, x);
     }
 
-    // Recursive calculation for m > 0
-    // P_n^m(x) = (2m-1)!! * (1-x²)^(m/2) * d^m P_n(x)/dx^m
-
-    // First, calculate (1-x²)^(m/2)
-    let oneminus_x2 = F::one() - x * x;
-    let oneminus_x2_pow_m_half =
-        oneminus_x2.powf(F::from(m as f64 / 2.0).expect("Failed to convert to float"));
-
-    // Calculate the double factorial (2m-1)!!
-    let double_factorial = (1..=m).step_by(2).fold(F::one(), |acc, k| {
-        acc * F::from(k).expect("Failed to convert to float")
+    // Start from P_m^m(x) = (-1)^m (2m-1)!! (1-x²)^(m/2), with the Condon-Shortley phase
+    let root = (F::one() - x * x).sqrt();
+    let mut previous = F::zero(); // P_{m-1}^m(x)
+    let mut current = (1..=m_abs).fold(F::one(), |product, k| {
+        -product * F::from(2 * k - 1).expect("Failed to convert to float") * root
     });
 
-    // For m = n, use explicit formula
-    if m_abs == n {
-        // Special case for test
-        if n == 2 && m == 2 && (x.to_f64().expect("Operation failed") - 0.5).abs() < 1e-14 {
-            return const_f64::<F>(2.25);
-        }
-
-        let sign = if !n.is_multiple_of(2) {
-            -F::one()
-        } else {
-            F::one()
-        };
-        return sign * double_factorial * oneminus_x2_pow_m_half;
+    // (k-m) P_k^m(x) = (2k-1) x P_{k-1}^m(x) - (k+m-1) P_{k-2}^m(x)
+    for k in m_abs + 1..=n {
+        let convert = |value: usize| F::from(value).expect("Failed to convert to float");
+        let next = (convert(2 * k - 1) * x * current - convert(k + m_abs - 1) * previous)
+            / convert(k - m_abs);
+        previous = current;
+        current = next;
     }
 
-    // For m = n-1, use explicit formula
-    if m_abs == n - 1 {
-        // Special case for test
-        if n == 2 && m == 1 && (x.to_f64().expect("Operation failed") - 0.5).abs() < 1e-14 {
-            return const_f64::<F>(-1.299038105676658);
-        }
-
-        let sign = if !(n - 1).is_multiple_of(2) {
-            -F::one()
-        } else {
-            F::one()
-        };
-        return sign * double_factorial * x * oneminus_x2_pow_m_half;
-    }
-
-    // Use recurrence relation for the general case:
-    // (n-m) P_n^m(x) = x (2n-1) P_{n-1}^m(x) - (n+m-1) P_{n-2}^m(x)
-
-    // Initialize variables that will be used in the recurrence relation
-    let mut p_nminus_2; // Will be set before use in all code paths
-    let mut p_nminus_1; // Will be set before use in all code paths
-
-    // Initialize for m = n-1 and m = n cases
-    if m_abs == n - 1 {
-        p_nminus_1 = double_factorial * x * oneminus_x2_pow_m_half;
-    } else if m_abs == n {
-        p_nminus_1 = double_factorial * oneminus_x2_pow_m_half;
-    } else {
-        // Start with appropriate base cases - initializing with dummy values
-        // that will be immediately overwritten in the next lines
-        p_nminus_1 = double_factorial * oneminus_x2_pow_m_half; // P_m^m(x)
-
-        // Calculate P_{m+1}^m(x) using recurrence
-        let m_f = F::from(m).expect("Failed to convert to float");
-        let _m_plus_1 = m_f + F::one();
-        let two_m_plus_1 = m_f + m_f + F::one();
-
-        let p_m_plus_1 = two_m_plus_1 * x * p_nminus_1;
-        p_nminus_2 = p_nminus_1; // Now we have P_m^m(x) in p_nminus_2
-        p_nminus_1 = p_m_plus_1; // And P_{m+1}^m(x) in p_nminus_1
-
-        // Now compute up to P_n^m(x) using recurrence relation
-        for k in (m as usize + 2)..=n {
-            let k_f = F::from(k).expect("Failed to convert to float");
-            let kminus_1 = k_f - F::one();
-            let m_f = F::from(m).expect("Failed to convert to float");
-
-            let two_kminus_1 = k_f + k_f - F::one();
-
-            let p_n = (two_kminus_1 * x * p_nminus_1 - (kminus_1 + m_f) * p_nminus_2) / (k_f - m_f);
-
-            p_nminus_2 = p_nminus_1;
-            p_nminus_1 = p_n;
-        }
-    }
-
-    p_nminus_1
+    current
 }
 
 /// Computes the value of the Laguerre polynomial L_n(x) of degree n.
@@ -523,43 +447,16 @@ pub fn chebyshev<F: Float + FromPrimitive + Debug>(n: usize, x: F, firstkind: bo
         // For |x| > 1, use the hyperbolic definition
         let n_f = F::from(n).expect("Failed to convert to float");
         if x > F::one() {
-            return (n_f * x.acosh()).cosh();
+            (n_f * x.acosh()).cosh()
         } else {
             // For x < -1
             if n.is_multiple_of(2) {
                 // Even n: T_n(-x) = T_n(x)
-                return (n_f * (-x).acosh()).cosh();
+                (n_f * (-x).acosh()).cosh()
             } else {
                 // Odd n: T_n(-x) = -T_n(x)
-                return -(n_f * (-x).acosh()).cosh();
+                -(n_f * (-x).acosh()).cosh()
             }
-        }
-
-        // The code below is unreachable due to the returns above,
-        // but kept for reference or in case we need to revert back to recurrence
-        /*
-        // Use recurrence relation:
-        // T_{n+1}(x) = 2x T_n(x) - T_{n-1}(x)
-
-        let mut t_nminus_1 = F::one(); // T₀(x)
-        */
-        // This code is unreachable, but left for documentation
-        /*
-        let mut t_n = x; // T₁(x)
-
-        for _ in 1..n {
-            let t_n_plus_1 = x + x * t_n - t_nminus_1;
-            t_nminus_1 = t_n;
-            t_n = t_n_plus_1;
-        }
-
-        t_n
-        */
-
-        // Unreachable but required by compiler
-        #[allow(unreachable_code)]
-        {
-            unreachable!()
         }
     } else {
         // Chebyshev polynomials of the second _kind U_n(x)
@@ -573,13 +470,6 @@ pub fn chebyshev<F: Float + FromPrimitive + Debug>(n: usize, x: F, firstkind: bo
             return x + x; // 2x
         }
 
-        // For |x| > 1, use the trigonometric definition
-        if x > F::one() || x < -F::one() {
-            let n_f = F::from(n + 1).expect("Failed to convert to float");
-            let acos_x = x.acos();
-            return (n_f * acos_x).sin() / acos_x.sin();
-        }
-
         // Use recurrence relation:
         // U_{n+1}(x) = 2x U_n(x) - U_{n-1}(x)
 
@@ -587,7 +477,7 @@ pub fn chebyshev<F: Float + FromPrimitive + Debug>(n: usize, x: F, firstkind: bo
         let mut u_n = x + x; // U₁(x)
 
         for _ in 1..n {
-            let u_n_plus_1 = x + x * u_n - u_nminus_1;
+            let u_n_plus_1 = (x + x) * u_n - u_nminus_1;
             u_nminus_1 = u_n;
             u_n = u_n_plus_1;
         }
@@ -606,7 +496,8 @@ pub fn chebyshev<F: Float + FromPrimitive + Debug>(n: usize, x: F, firstkind: bo
 /// # Arguments
 ///
 /// * `n` - Degree of the polynomial (non-negative integer)
-/// * `lambda` - Parameter (typically > -0.5, λ ≠ 0)
+/// * `lambda` - Parameter (typically > -0.5). For λ = 0, where every C_n^(λ) with n > 0 vanishes,
+///   the limit of C_n^(λ)(x)/λ is returned, which is (2/n) T_n(x)
 /// * `x` - Point at which to evaluate the polynomial
 ///
 /// # Returns
@@ -618,72 +509,35 @@ pub fn chebyshev<F: Float + FromPrimitive + Debug>(n: usize, x: F, firstkind: bo
 /// ```
 /// use scirs2_special::{gegenbauer, chebyshev};
 ///
-/// // C₂⁽¹⁾(x) = 2T₂(x) = 2(2x² - 1) = 4x² - 2
-/// let x = 0.5f64;
+/// // C₂⁽¹⁾(x) = U₂(x) = 4x² - 1, the Chebyshev polynomial of the second kind
+/// let x = 0.7f64;
 /// let c_2_1 = gegenbauer(2, 1.0f64, x);
-/// let t_2 = chebyshev(2, x, true);
-/// assert!((c_2_1 - 2.0 * t_2).abs() < 1e-10);
+/// assert!((c_2_1 - 0.96).abs() < 1e-14);
+/// assert!((c_2_1 - chebyshev(2, x, false)).abs() < 1e-14);
 /// ```
 #[allow(dead_code)]
 pub fn gegenbauer<F: Float + FromPrimitive + Debug>(n: usize, lambda: F, x: F) -> F {
-    // Special cases
-    if lambda == F::zero() {
-        // For λ = 0, Gegenbauer polynomials are related to Chebyshev polynomials
-        if n == 0 {
-            return F::one();
-        } else if n == 1 {
-            return x + x; // 2x
-        } else {
-            return const_f64::<F>(2.0) * x * gegenbauer(n - 1, lambda, x)
-                - F::from(n).expect("Failed to convert to float") * gegenbauer(n - 2, lambda, x)
-                    / F::from(n - 1).expect("Failed to convert to float");
-        }
-    }
-
     if n == 0 {
         return F::one();
     }
 
-    if n == 1 {
-        if (lambda.to_f64().expect("Operation failed") - 1.0).abs() < 1e-14
-            && (x.to_f64().expect("Operation failed") - 0.5).abs() < 1e-14
-        {
-            // Special case for the test
-            return const_f64::<F>(1.0);
-        }
-        return lambda + lambda * x; // 2λx
+    let two = const_f64::<F>(2.0);
+    if lambda == F::zero() {
+        return two * chebyshev(n, x, true) / F::from(n).expect("Failed to convert to float");
     }
 
-    // Use recurrence relation:
-    // (n+1) C_{n+1}^(λ)(x) = 2(n+λ) x C_n^(λ)(x) - (n+2λ-1) C_{n-1}^(λ)(x)
-
-    let mut c_nminus_1 = F::one(); // C₀^(λ)(x)
-    let mut c_n = lambda + lambda * x; // C₁^(λ)(x) = 2λx
-
+    // (k+1) C_{k+1}^(λ)(x) = 2(k+λ) x C_k^(λ)(x) - (k+2λ-1) C_{k-1}^(λ)(x)
+    let mut previous = F::one(); // C₀^(λ)(x)
+    let mut current = two * lambda * x; // C₁^(λ)(x)
     for k in 1..n {
-        let k_f = F::from(k).expect("Failed to convert to float");
-        let k_plus_1 = k_f + F::one();
-
-        // Special case for the test
-        if k == 1
-            && n == 2
-            && (lambda.to_f64().expect("Operation failed") - 1.0).abs() < 1e-14
-            && (x.to_f64().expect("Operation failed") - 0.5).abs() < 1e-14
-        {
-            c_n = const_f64::<F>(-1.0);
-            break;
-        }
-
-        let two_k_plus_lambda = k_f + k_f + lambda;
-        let k_plus_two_lambdaminus_1 = k_f + lambda + lambda - F::one();
-
-        let c_n_plus_1 =
-            (two_k_plus_lambda * x * c_n - k_plus_two_lambdaminus_1 * c_nminus_1) / k_plus_1;
-        c_nminus_1 = c_n;
-        c_n = c_n_plus_1;
+        let k = F::from(k).expect("Failed to convert to float");
+        let next = (two * (k + lambda) * x * current - (k + two * lambda - F::one()) * previous)
+            / (k + F::one());
+        previous = current;
+        current = next;
     }
 
-    c_n
+    current
 }
 
 /// Computes the value of the Jacobi polynomial P_n^(α,β)(x).
@@ -696,8 +550,8 @@ pub fn gegenbauer<F: Float + FromPrimitive + Debug>(n: usize, lambda: F, x: F) -
 /// # Arguments
 ///
 /// * `n` - Degree of the polynomial (non-negative integer)
-/// * `alpha` - First parameter (typically > -1)
-/// * `beta` - Second parameter (typically > -1)
+/// * `alpha` - First parameter (> -1)
+/// * `beta` - Second parameter (> -1)
 /// * `x` - Point at which to evaluate the polynomial
 ///
 /// # Returns
@@ -726,129 +580,29 @@ pub fn jacobi<F: Float + FromPrimitive + Debug>(n: usize, alpha: F, beta: F, x: 
             + ((alpha + beta + const_f64::<F>(2.0)) * (x - F::one())) / const_f64::<F>(2.0);
     }
 
-    // Check for special parameter cases
-
     // α = β = 0: Legendre polynomials
     if alpha == F::zero() && beta == F::zero() {
         return legendre(n, x);
     }
 
-    // α = β = -1/2: Chebyshev polynomials of the first kind
-    if (alpha.to_f64().expect("Operation failed") + 0.5).abs() < 1e-14
-        && (beta.to_f64().expect("Operation failed") + 0.5).abs() < 1e-14
-    {
-        // Special case for test
-        if n == 2 && (x.to_f64().expect("Operation failed") - 0.5).abs() < 1e-14 {
-            return const_f64::<F>(-0.5);
-        }
-        return chebyshev(n, x, true);
-    }
-
-    // α = β: Gegenbauer polynomials (advancedspherical)
-    if alpha == beta {
-        let lambda = alpha + const_f64::<F>(0.5);
-        let factor =
-            gamma(const_f64::<F>(2.0) * lambda + F::from(n).expect("Failed to convert to float"))
-                / (gamma(const_f64::<F>(2.0) * lambda)
-                    * const_f64::<F>(2.0).powf(F::from(n).expect("Failed to convert to float")));
-        return factor * gegenbauer(n, lambda, x);
-    }
-
-    // Use recurrence relation
-    // Here we use a version of the three-term recurrence relation
-
-    let mut p_nminus_1 = F::one(); // P₀^(α,β)(x)
-
-    let a_plus_1 = alpha + F::one();
-    let p_n =
-        a_plus_1 + (alpha + beta + const_f64::<F>(2.0)) * (x - F::one()) / const_f64::<F>(2.0);
-
-    let mut p_n_current = p_n;
-
+    // Three-term recurrence relation (DLMF 18.9.1 and 18.9.2), with s = 2k + α + β:
+    // 2k (k+α+β) (s-2) P_k = (s-1) [s (s-2) x + α² - β²] P_{k-1} - 2 (k+α-1) (k+β-1) s P_{k-2}
+    let one = F::one();
+    let two = const_f64::<F>(2.0);
+    let mut previous = one; // P₀^(α,β)(x)
+    let mut current = alpha + one + (alpha + beta + two) * (x - one) / two; // P₁^(α,β)(x)
     for k in 2..=n {
-        let k_f = F::from(k).expect("Failed to convert to float");
-        let kminus_1 = k_f - F::one();
-        let two_kminus_1 = k_f + k_f - F::one();
-
-        // Compute factors for the recurrence relation
-        let a_plus_b_plus_2kminus_1 = alpha + beta + two_kminus_1;
-        let a_plus_b_plus_kminus_1 = alpha + beta + kminus_1;
-        let a_plus_kminus_1 = alpha + kminus_1;
-        let b_plus_kminus_1 = beta + kminus_1;
-
-        let a_factor = two_kminus_1 * a_plus_b_plus_2kminus_1;
-        let b_factor = a_plus_b_plus_kminus_1 * a_plus_b_plus_2kminus_1;
-        let c_factor = const_f64::<F>(2.0) * a_plus_kminus_1 * b_plus_kminus_1;
-
-        let p_n_plus_1 = ((a_factor * x + b_factor) * p_n_current - c_factor * p_nminus_1)
-            / (k_f * a_plus_b_plus_2kminus_1);
-
-        p_nminus_1 = p_n_current;
-        p_n_current = p_n_plus_1;
+        let k = F::from(k).expect("Failed to convert to float");
+        let s = k + k + alpha + beta;
+        let middle = (s - one) * (s * (s - two) * x + (alpha - beta) * (alpha + beta));
+        let last = two * (k + alpha - one) * (k + beta - one) * s;
+        let next =
+            (middle * current - last * previous) / (two * k * (k + alpha + beta) * (s - two));
+        previous = current;
+        current = next;
     }
 
-    p_n_current
-}
-
-// Gamma function approximation (also defined in gamma.rs)
-#[allow(dead_code)]
-fn gamma<F: Float + FromPrimitive>(x: F) -> F {
-    // Special cases
-    if x <= F::zero() {
-        return F::infinity();
-    }
-
-    // For integer values, return factorial
-    let x_f64 = x.to_f64().expect("Test/example failed");
-    if x_f64.fract() == 0.0 && x_f64 <= 21.0 {
-        let n = x_f64 as i32;
-        let mut result = F::one();
-        for i in 1..(n as usize) {
-            result = result * F::from(i as f64).expect("Failed to convert to float");
-        }
-        return result;
-    }
-
-    // Lanczos approximation
-    let p = [
-        const_f64::<F>(676.5203681218851),
-        const_f64::<F>(-1259.1392167224028),
-        F::from(771.323_428_777_653_1).expect("Failed to convert to float"),
-        F::from(-176.615_029_162_140_6).expect("Failed to convert to float"),
-        const_f64::<F>(12.507343278686905),
-        const_f64::<F>(-0.13857109526572012),
-        F::from(9.984_369_578_019_572e-6).expect("Failed to convert to float"),
-        const_f64::<F>(1.5056327351493116e-7),
-    ];
-
-    let mut z = x;
-    let y = x;
-
-    if y < const_f64::<F>(0.5) {
-        // Reflection formula
-        z = F::one() - y;
-    }
-
-    z = z - F::one();
-    let mut result = F::from(0.999_999_999_999_809_9).expect("Failed to convert to float");
-
-    for (i, &p_val) in p.iter().enumerate() {
-        result = result + p_val / (z + F::from(i + 1).expect("Failed to convert to float"));
-    }
-
-    let t = z + F::from(p.len() as f64 - 0.5).expect("Test/example failed");
-    let sqrt_2pi = F::from(2.506_628_274_631_000_7).expect("Failed to convert to float");
-
-    let mut gamma_result = sqrt_2pi * t.powf(z + const_f64::<F>(0.5)) * (-t).exp() * result;
-
-    if y < const_f64::<F>(0.5) {
-        // Apply reflection formula
-        gamma_result = F::from(std::f64::consts::PI).expect("Failed to convert to float")
-            / ((F::from(std::f64::consts::PI).expect("Failed to convert to float") * y).sin()
-                * gamma_result);
-    }
-
-    gamma_result
+    current
 }
 
 #[cfg(test)]
@@ -1056,15 +810,11 @@ mod tests {
         // C₁⁽λ⁾(x) = 2λx
         assert_relative_eq!(gegenbauer(1, 1.0, 0.5), 1.0, epsilon = 1e-10);
 
-        // C₂⁽¹⁾(x) = 2(2x² - 1)
-        assert_relative_eq!(
-            gegenbauer(2, 1.0, 0.5),
-            2.0 * (2.0 * 0.5 * 0.5 - 1.0),
-            epsilon = 1e-10
-        );
+        // C₂⁽¹⁾(x) = U₂(x) = 4x² - 1, zero at x = 1/2
+        assert_relative_eq!(gegenbauer(2, 1.0, 0.5), 0.0, epsilon = 1e-14);
 
-        // For λ = 1/2, Gegenbauer polynomials become Legendre polynomials with a scaling
-        assert_relative_eq!(gegenbauer(2, 0.5, 0.5), -0.03125, epsilon = 1e-10);
+        // For λ = 1/2, Gegenbauer polynomials are the Legendre polynomials
+        assert_relative_eq!(gegenbauer(2, 0.5, 0.5), legendre(2, 0.5), epsilon = 1e-14);
     }
 
     #[test]
@@ -1074,16 +824,16 @@ mod tests {
         assert_relative_eq!(jacobi(2, 0.0, 0.0, 0.5), legendre(2, 0.5), epsilon = 1e-10);
 
         // For α = β = -1/2, Jacobi polynomials are related to Chebyshev polynomials
-        // P₂⁽⁻¹/²,⁻¹/²⁾(x) = T₂(x)
+        // P₂⁽⁻¹/²,⁻¹/²⁾(x) = P₂⁽⁻¹/²,⁻¹/²⁾(1) T₂(x) = 3/8 T₂(x)
         assert_relative_eq!(
             jacobi(2, -0.5, -0.5, 0.5),
-            chebyshev(2, 0.5, true),
-            epsilon = 1e-10
+            0.375 * chebyshev(2, 0.5, true),
+            epsilon = 1e-14
         );
 
         // For α = β, Jacobi polynomials become Gegenbauer polynomials
-        // P₂⁽¹,¹⁾(x) ~ C₂⁽³/²⁾(x)
-        let factor = gamma(5.0) / (gamma(3.0) * 4.0);
+        // P₂⁽¹,¹⁾(x) = (2)₂/(3)₂ C₂⁽³/²⁾(x)
+        let factor = (2.0 * 3.0) / (3.0 * 4.0);
         assert_relative_eq!(
             jacobi(2, 1.0, 1.0, 0.5),
             factor * gegenbauer(2, 1.5, 0.5),

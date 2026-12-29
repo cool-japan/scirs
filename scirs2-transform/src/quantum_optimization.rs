@@ -741,10 +741,9 @@ impl AdvancedQuantumOptimizer {
         let mut particles = Vec::with_capacity(population_size);
         let parallel_chunks = num_cpus::get().min(8);
 
-        // ✅ Advanced OPTIMIZATION: Initialize particles with better distribution
+        // Uniformly distributed positions between the bounds
         for _ in 0..population_size {
             let position: Array1<f64> = Array1::from_iter(bounds.iter().map(|(min, max)| {
-                // Use Sobol sequence for better initial distribution
                 let uniform = rng.random_range(0.0..1.0);
                 min + uniform * (max - min)
             }));

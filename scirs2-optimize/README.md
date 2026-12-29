@@ -8,9 +8,9 @@
 
 `scirs2-optimize` is a production-ready, pure-Rust optimization library providing classical numerical methods through state-of-the-art algorithms: mixed-integer programming, semidefinite and conic programming, NSGA-III multi-objective optimization, stochastic gradient methods with variance reduction, Bayesian optimization (constrained, multi-fidelity, transfer, warm-start), game-theoretic formulations, bilevel optimization, and combinatorial solvers.
 
-**Status: Stable.** 2034/2034 tests passing with default features; 2070/2070 passing with `--all-features` (both measured 2026-12-08). Zero `todo!()`/`unimplemented!()` stubs in the source tree.
-
 ---
+
+**0.6.8:** Hessians by finite differences use the right step, `trust_region_exact` needs fewer steps, and the Sobol points are those of `scirs2-core`. Known issues: `minimize_constrained` violates inequality constraints, `LBFGSB` returns the start with `success: true`, `SR1` and `TrustKrylov` end away from the minimum, and only `NelderMead` respects bounds. See CHANGELOG.md `[0.6.8]`.
 
 **0.6.6:** the Bayesian-optimisation acquisition functions (EI, PI, constrained, multi-fidelity, transfer, SMAC, global, NAS predictor, ...) use the tail-accurate `scirs2_core::numeric::erf` Phi / phi instead of private approximations. See CHANGELOG.md `[0.6.6]`.
 
@@ -19,37 +19,39 @@
 Optimization problems appear across all of scientific computing: fitting models to data, engineering design, portfolio construction, neural network training, logistics scheduling, and mechanism design. `scirs2-optimize` covers:
 
 - **Continuous optimization**: unconstrained, constrained (equality, inequality, bounds), conic
-- **Discrete & combinatorial**: mixed-integer programming, branch-and-bound, dynamic programming
+- **Discrete & combinatorial**: mixed-integer programming, branch-and-bound, matching, knapsack, tours
 - **Global optimization**: Bayesian optimization, DIRECT, differential evolution, metaheuristics
 - **Multi-objective**: NSGA-II, NSGA-III, scalarization, epsilon-constraint
 - **Stochastic & online**: SGD variants, Adam, variance reduction (SVRG, SARAH), schedules
-- **Structured problems**: game theory, bilevel, minimax, robust optimization, decomposition
+- **Structured problems**: game theory, bilevel, minimax, robust optimization, decomposition, Markov decision processes
 
 ---
 
-## Feature List (v0.6.7)
+## Feature List (v0.6.8)
 
 ### Unconstrained Optimization
 - Nelder-Mead simplex with adaptive parameter selection
 - BFGS and L-BFGS (limited-memory) quasi-Newton methods
-- L-BFGS-B: L-BFGS extended with bound constraints
+- L-BFGS-B: L-BFGS extended with bound constraints. Known issue in 0.6.8: it returns the starting point for Rosenbrock's function; use Nelder-Mead for problems with bounds, and Newton-CG or a trust region method without
 - Newton-CG (Hessian-free Newton with conjugate gradient inner loop)
 - Powell's direction set method with Brent line search
 - Conjugate Gradient (Polak-Ribiere, Fletcher-Reeves, Hestenes-Stiefel)
-- SR1 and DFP quasi-Newton updates
+- SR1 and DFP quasi-Newton updates (known issue in 0.6.8: SR1 can stop away from the minimum with `success: true`)
 - Hager-Zhang (CG_DESCENT) line search
 
 ### Constrained Optimization
+Known issue in 0.6.8: `minimize_constrained` does not respect inequality constraints (see "Known issues" in the CHANGELOG), and SLSQP reports success for points that violate them. Check every solution against the constraints.
+
 - SLSQP (Sequential Least Squares Programming) with active-set QP solver
-- SQP (Sequential Quadratic Programming) — enhanced with second-order corrections
-- Advanced SQP with exact second-order information and Hessian regularisation
+- SQP (Sequential Quadratic Programming)
+- Advanced SQP with Hessian regularisation
 - Trust Region Constrained (TRCON) algorithm
 - Augmented Lagrangian methods with adaptive penalty
 - Penalty methods (quadratic penalty, barrier, log-barrier)
 - Epsilon-constraint method for generating Pareto fronts
 
 ### Conic & Convex Optimization
-- **Semidefinite Programming (SDP)**: ADMM and interior-point solver for SDP in standard and dual form; linear matrix inequalities (LMIs)
+- **Semidefinite Programming (SDP)**: interior-point solver for SDP in standard form; max-cut and matrix completion relaxations
 - **Second-Order Cone Programming (SOCP)**: cone constraints via interior-point methods
 - **LP / QP interior point**: primal-dual path-following for linear and quadratic programs
 - Proximal gradient methods: gradient descent with proximal operator, ADMM, Douglas-Rachford splitting
@@ -57,21 +59,21 @@ Optimization problems appear across all of scientific computing: fitting models 
 
 ### Mixed Integer Programming (MIP)
 - Branch and bound framework with LP relaxation at each node
-- Cutting plane methods: Gomory (Chvátal-Gomory) cuts, lift-and-project cuts
-- Branch and cut combining LP-relaxation branching with cutting planes; CDCL-style conflict-driven branching
-- Lattice-reduction (LLL / BKZ) preprocessing for integer programs
-- MILP formulations for standard combinatorial problems (knapsack, set cover, assignment)
+- Cutting plane methods: Gomory cuts, lift-and-project cuts, column generation
+- CDCL-style conflict-driven branching
+- Knapsack solvers (0-1, bounded, fractional, multidimensional)
 
 ### Multi-Objective Optimization
 - NSGA-II: non-dominated sorting + crowding distance selection
 - NSGA-III: reference point-based selection for many-objective problems (4+ objectives)
 - MOEA/D: decomposition-based multi-objective EA
-- Weighted sum, Tchebycheff, and augmented Tchebycheff scalarisation
-- Epsilon-constraint with exact Pareto front enumeration
+- Tchebycheff scalarisation (MOEA/D)
+- Epsilon-constraint method
 - Pareto front approximation quality metrics (hypervolume, generational distance, IGD)
 
 ### Global Optimization
 - DIRECT (Dividing RECTangles) deterministic global optimizer
+- CMA-ES, monotonic basin hopping, stochastic tunnelling
 - DIRECT-L (locally biased DIRECT variant)
 - Multistart with clustering (systematic basin identification)
 - Simulated Annealing with adaptive cooling schedules (geometric, Cauchy, fast)
@@ -86,14 +88,14 @@ Optimization problems appear across all of scientific computing: fitting models 
 - Simulated Annealing variants (fast SA, generalized SA)
 
 ### Bayesian Optimization
-- Gaussian Process surrogate model with SE, Matern 5/2, and ARD kernels
+- Gaussian Process surrogate model with squared-exponential, Matern and rational quadratic kernels and their sums and products
 - Acquisition functions: Expected Improvement (EI), Lower Confidence Bound (LCB), Probability of Improvement (PI), Thompson sampling
 - **Constrained Bayesian optimization**: handles unknown feasibility constraints via separate GP models for each constraint
 - **Multi-fidelity Bayesian optimization**: AR(1) coregionalization (Kennedy & O'Hagan 2000) across fidelity levels with cost-normalized Expected Improvement
 - **Transfer Bayesian optimization**: task-similarity-weighted GP ensemble across source tasks with adaptively-weighted acquisition and warm-start injection
 - **Warm-start BO**: reuse of previous evaluations from prior runs
 - Hyperparameter optimization via marginal likelihood maximization
-- Parallel / batch acquisition (qEI, kriging believer, constant liar)
+- Parallel / batch acquisition (batch expected improvement, batch upper confidence bound)
 
 ### Stochastic Optimization
 - SGD with momentum (Polyak heavy ball), Nesterov Accelerated Gradient (NAG)
@@ -101,23 +103,20 @@ Optimization problems appear across all of scientific computing: fitting models 
 - RMSprop and Adadelta
 - **SVRG** (Stochastic Variance Reduced Gradient) for finite-sum problems
 - **SARAH / SPIDER** variance reduction with near-optimal convergence
-- **SARAH+** with automatic restart
-- Learning rate schedules: step decay, cosine annealing, cosine-with-warm-restarts (SGDR), cyclic LR, one-cycle, polynomial decay, warm-up linear
+- Learning rate schedules: step decay, cosine annealing with and without restarts, cyclic, one-cycle, polynomial decay, warm-up
 - Mini-batch processing and gradient clipping (global norm, value)
 
 ### Derivative-Free Optimization
 - Nelder-Mead and Powell as derivative-free fallbacks
 - COBYLA (Constrained Optimization BY Linear Approximation)
 - BOBYQA (Bound Optimization BY Quadratic Approximation)
-- NOMAD / MADS (Mesh Adaptive Direct Search) framework
-- Pattern search (coordinate search, Hooke-Jeeves)
+- Pattern search (`PatternSearchSolver`)
 
 ### Root Finding
-- Hybrid methods (modified Powell / hybrd)
+- Hybrid method (modified Powell / hybrd), Levenberg-Marquardt
 - Broyden's good and bad methods
 - Anderson acceleration for fixed-point iterations
 - Krylov subspace methods (GMRES-based)
-- Scalar root finding: Brent's method, Illinois algorithm, ridder's method, secant method
 
 ### Least Squares Optimization
 - Levenberg-Marquardt with adaptive damping and Jacobian scaling
@@ -129,41 +128,37 @@ Optimization problems appear across all of scientific computing: fitting models 
 
 ### Game Theory & Equilibrium
 - Nash equilibrium: pure-strategy enumeration, LP-based solving for 2-player zero-sum games, support enumeration for general-sum games
-- Fictitious play, best-response dynamics, and replicator dynamics; evolutionarily stable strategy (ESS) detection
+- Fictitious play and replicator dynamics; dominant strategies; evolutionarily stable strategy (ESS) detection
 - Cooperative game theory: Shapley value, Banzhaf power index, core membership, nucleolus, tau-value
 - Leader-follower (Stackelberg-style) problems via the generic bilevel KKT reformulation (see Bilevel Optimization)
 
 ### Bilevel Optimization
-- KKT-based reformulation of bilevel to single-level (MPEC/MPCC)
-- Penalty-based bilevel method for nonconvex followers
-- Value function approach for bilevel with convex lower level
-- Iterative best response dynamics
+
+- Single-level reduction of the lower level (`solve_bilevel_single_level`)
+- Replacement algorithm (`solve_bilevel_replacement`)
+- Penalty-based successive approximation (`solve_bilevel_psoa`)
 
 ### Decomposition Methods
 - Benders decomposition for structured MIPs
-- Lagrangian relaxation with subgradient and bundle methods
+- Proximal bundle method
 - Dantzig-Wolfe decomposition (column generation)
 - ADMM for distributed optimization
-- Alternating Direction Method of Multipliers with operator splitting
 
 ### Minimax & Robust Optimization
-- Minimax problems: alternating gradient descent-ascent, extragradient, optimistic gradient
+- Minimax problems: gradient descent-ascent, extragradient, primal-dual method
 - Distributionally robust optimization (DRO): Wasserstein-ball ambiguity sets, including a CVaR (Conditional Value-at-Risk) risk-measure formulation
 - Robust linear programming with uncertain right-hand side and constraint matrix
-- Worst-case analysis via second-order cone reformulations
+- Worst-case analysis over scenarios, affinely adjustable robust optimization, sample average approximation
 
 ### Combinatorial Optimization
-- Branch and bound with upper bounding heuristics
-- Dynamic programming (tabulation and memoization framework)
-- Knapsack (0-1, bounded, unbounded) via DP and LP relaxation
+
+- Knapsack by dynamic programming, branch and bound and greedily
 - Traveling salesman problem (TSP): nearest-neighbor heuristic, 2-opt, 3-opt, Or-opt segment relocation, MST-based lower bound
-- Assignment problem (Hungarian algorithm)
-- Shortest path: Dijkstra, Bellman-Ford, Floyd-Warshall
-- Bipartite matching via augmenting paths and the Hungarian algorithm
+- Assignment problem (Hungarian algorithm), minimum-cost matching
+- Set cover, vertex cover, hitting set, graph coloring
 
 ### Convex Optimization (Proximal Methods)
 - Proximal gradient descent (ISTA, FISTA)
-- Accelerated proximal gradient (APG) with adaptive restart
 - Proximal operators: L1, L2, Linf, nuclear norm, box/simplex projection
 - Primal-dual splitting: Chambolle-Pock, Douglas-Rachford, Peaceman-Rachford
 
@@ -184,139 +179,128 @@ Optimization problems appear across all of scientific computing: fitting models 
 
 ```toml
 [dependencies]
-scirs2-optimize = "0.6.7"
+scirs2-optimize = "0.6.8"
 ```
 
-### Unconstrained Minimisation (BFGS)
+### Unconstrained Minimisation
 
 ```rust
-use scirs2_optimize::minimize;
-use scirs2_optimize::unconstrained::UnconstrainedMethod;
+use scirs2_core::ndarray::ArrayView1;
+use scirs2_optimize::unconstrained::{minimize, Method};
 
-fn rosenbrock(x: &[f64]) -> f64 {
-    let (a, b) = (1.0, 100.0);
-    (a - x[0]).powi(2) + b * (x[1] - x[0].powi(2)).powi(2)
-}
+let rosenbrock = |x: &ArrayView1<f64>| (1.0 - x[0]).powi(2) + 100.0 * (x[1] - x[0].powi(2)).powi(2);
 
-let result = minimize(rosenbrock, &[0.0, 0.0], UnconstrainedMethod::BFGS, None).unwrap();
-println!("Minimum at {:?}, f = {:.2e}", result.x, result.fun);
+let result = minimize(rosenbrock, &[0.0, 0.0], Method::NewtonCG, None)?;
+println!("Minimum at {:.4}, success: {}", result.x, result.success);
 ```
 
 ### Mixed Integer Programming
 
 ```rust
-use scirs2_optimize::mip::{MIP, Variable, VariableKind};
+use scirs2_core::ndarray::array;
+use scirs2_optimize::mip::{solve_milp, IntegerConstraint, MilpProblem};
 
-let mut problem = MIP::new();
-let x = problem.add_variable(Variable::new(VariableKind::Binary));
-let y = problem.add_variable(Variable::new(VariableKind::Continuous { lo: 0.0, hi: 10.0 }));
+// Minimize -x - 2y subject to x + y <= 5.5 with x binary and y an integer from 0 to 10
+let problem = MilpProblem::builder(array![-1.0, -2.0])
+    .inequalities(array![[1.0, 1.0]], array![5.5])
+    .bounds(array![0.0, 0.0], array![1.0, 10.0])
+    .integer_constraints(vec![IntegerConstraint::Binary, IntegerConstraint::Integer])
+    .build()
+    .unwrap();
 
-// Minimize -x - 2y subject to x + y <= 5
-problem.set_objective(vec![-1.0, -2.0]);
-problem.add_constraint(vec![1.0, 1.0], "<=", 5.0);
-
-let result = problem.solve().unwrap();
-println!("MIP optimum: x={}, y={:.2}", result.x[x], result.x[y]);
+let result = solve_milp(&problem).unwrap();
+println!("x = {}, objective = {}", result.x, result.objective); // [0, 5], -10
 ```
 
 ### NSGA-III Multi-Objective Optimisation
 
 ```rust
-use scirs2_optimize::multiobjective::{nsga3, NSGA3Config};
+use scirs2_optimize::multiobjective::nsga3::{nsga3, Nsga3Config};
 
-// Minimise two conflicting objectives
-let objectives: Vec<Box<dyn Fn(&[f64]) -> f64>> = vec![
-    Box::new(|x| x[0]),
-    Box::new(|x| (1.0 - x[0].sqrt()) * x[0] + x[1]),
-];
-
-let config = NSGA3Config {
-    population_size: 100,
-    n_generations: 200,
-    bounds: vec![(0.0, 1.0), (0.0, 1.0)],
-    ..Default::default()
+// Minimise two conflicting objectives (ZDT1 in two variables)
+let objectives = |x: &[f64]| {
+    let g = 1.0 + 9.0 * x[1];
+    vec![x[0], g * (1.0 - (x[0] / g).sqrt())]
 };
+let config = Nsga3Config { population_size: 100, n_generations: 200, ..Default::default() };
 
-let pareto_front = nsga3(&objectives, config).unwrap();
-println!("Pareto front has {} points", pareto_front.len());
+let result = nsga3(2, &[(0.0, 1.0), (0.0, 1.0)], objectives, config).unwrap();
+println!("Pareto front has {} points", result.pareto_front.len());
 ```
 
 ### Constrained Bayesian Optimisation
 
 ```rust
-use scirs2_optimize::bayesian::constrained_bo::{ConstrainedBO, ConstrainedBOConfig};
+use scirs2_optimize::bayesian::constrained_bo::{constrained_optimize, BlackBoxConstraint};
 
-let config = ConstrainedBOConfig {
-    n_initial: 10,
-    n_iterations: 50,
-    bounds: vec![(-5.0, 5.0), (-5.0, 5.0)],
-    ..Default::default()
+// A constraint is satisfied where its value is <= 0: here x + y >= 1
+let constraint = BlackBoxConstraint {
+    name: "sum".to_string(),
+    evaluate: Box::new(|x: &[f64]| 1.0 - x[0] - x[1]),
 };
 
-let mut bo = ConstrainedBO::new(config);
-
-// Objective and constraint (must be <= 0 for feasibility)
-let result = bo
-    .minimize(|x| x[0].powi(2) + x[1].powi(2))
-    .with_constraint(|x| x[0] + x[1] - 1.0)  // x + y <= 1
-    .run()
-    .unwrap();
-
-println!("Best feasible: {:?}", result.x);
+let result = constrained_optimize(
+    |x: &[f64]| x[0].powi(2) + x[1].powi(2),
+    vec![constraint],
+    vec![(-5.0, 5.0), (-5.0, 5.0)],
+    40,       // evaluations
+    Some(42), // seed
+)
+.unwrap();
+println!("Best feasible: {:?}, f = {}", result.x_best, result.f_best);
 ```
 
 ### Stochastic Gradient Descent with Variance Reduction (SVRG)
 
 ```rust
-use scirs2_optimize::stochastic::new_variance_reduction::{SVRG, SVRGConfig};
+use scirs2_optimize::stochastic::new_variance_reduction::SvrgOptimizer;
 
-let config = SVRGConfig {
-    learning_rate: 0.01,
-    inner_loop_size: 100,
-    max_epochs: 50,
-    ..Default::default()
-};
-
-let mut optimizer = SVRG::new(config);
-optimizer.minimize(&finite_sum_gradient_fn, &mut params, n_samples).unwrap();
+// Mean of (p - t)^2 / 2 over four targets t; the minimum is their mean
+let targets = [1.0, 2.0, 3.0, 6.0];
+let mut params = vec![0.0];
+let mut optimizer = SvrgOptimizer::new(0.1, 40); // learning rate, inner iterations
+let mut sample = 0;
+for _epoch in 0..20 {
+    let full = targets.iter().map(|t| params[0] - t).sum::<f64>() / targets.len() as f64;
+    optimizer
+        .run_epoch(&mut params, vec![full], |p, snapshot| {
+            sample = (sample + 1) % targets.len();
+            (vec![p[0] - targets[sample]], vec![snapshot[0] - targets[sample]])
+        })
+        .unwrap();
+}
+println!("{}", params[0]); // 3
 ```
 
 ### Semidefinite Programming
 
 ```rust
-use scirs2_optimize::conic::{SDP, SDPConstraint};
-use scirs2_core::ndarray::{array, Array2};
+use scirs2_core::ndarray::array;
+use scirs2_optimize::conic::{SDPProblem, SDPSolver};
 
-// Maximise trace(C * X) subject to X >= 0 (PSD), trace(A_i * X) = b_i
+// Minimise trace(C X) subject to X >= 0 (PSD) and trace(A_i X) = b_i
 let c = array![[2.0, 0.5], [0.5, 1.0]];
-let mut sdp = SDP::new(c);
+let a = vec![array![[1.0, 0.0], [0.0, 0.0]], array![[0.0, 0.0], [0.0, 1.0]]];
+let problem = SDPProblem::new(c, a, array![1.0, 1.0]).unwrap();
 
-sdp.add_equality_constraint(
-    array![[1.0, 0.0], [0.0, 0.0]],
-    1.0,
-);
-sdp.add_equality_constraint(
-    array![[0.0, 0.0], [0.0, 1.0]],
-    1.0,
-);
-
-let result = sdp.solve().unwrap();
-println!("SDP optimal value: {:.4}", result.objective);
+let result = SDPSolver::new().solve(&problem).unwrap();
+println!("SDP optimal value: {:.4}", result.primal_obj); // 2.0
 ```
 
 ### Nash Equilibrium
 
 ```rust
-use scirs2_optimize::game_theory::{TwoPlayerGame, find_nash_equilibrium};
 use scirs2_core::ndarray::array;
+use scirs2_optimize::game_theory::{find_all_nash_equilibria, NormalFormGame};
 
-// Prisoner's Dilemma payoff matrix (row player)
-let payoffs_row = array![[-1.0, -3.0], [0.0, -2.0]];
-let payoffs_col = array![[-1.0, 0.0], [-3.0, -2.0]];
+// Prisoner's dilemma: the payoffs of both players
+let row = array![[-1.0, -3.0], [0.0, -2.0]];
+let column = array![[-1.0, 0.0], [-3.0, -2.0]];
 
-let game = TwoPlayerGame::new(payoffs_row, payoffs_col);
-let nash = find_nash_equilibrium(&game).unwrap();
-println!("Nash equilibrium: row={:?}, col={:?}", nash.strategy_row, nash.strategy_col);
+let game = NormalFormGame::new(row, column).unwrap();
+for equilibrium in find_all_nash_equilibria(&game, 1e-9).unwrap() {
+    println!("row = {:?}, column = {:?}", equilibrium.strategy_1, equilibrium.strategy_2);
+}
 ```
 
 ---
@@ -327,12 +311,12 @@ println!("Nash equilibrium: row={:?}, col={:?}", nash.strategy_row, nash.strateg
 |---|---|
 | `unconstrained` | Nelder-Mead, BFGS, L-BFGS, L-BFGS-B, Newton-CG, Powell, CG, SR1, DFP |
 | `constrained` | SLSQP, SQP, trust-region constrained, augmented Lagrangian, penalty |
-| `constrained::sqp_advanced` | SQP with second-order corrections |
+| `constrained::sqp_advanced` | SQP with Hessian regularisation |
 | `constrained::trust_constr_advanced` | Advanced trust-region constrained |
 | `constrained::epsilon_constraint` | Epsilon-constraint multi-objective |
 | `constrained::lp_qp_interior` | LP and QP interior-point |
 | `conic` | SDP and SOCP interior-point solvers |
-| `mip` | Mixed integer programming (branch and cut) |
+| `mip`, `integer` | Mixed integer programming (branch and bound, cutting planes) |
 | `multiobjective` | NSGA-II, NSGA-III, MOEA/D, scalarisation |
 | `multi_objective::advanced` | Hypervolume computation, IGD, Pareto pruning |
 | `global` | DIRECT, DIRECT-L, dual annealing, basin-hopping |
@@ -354,13 +338,13 @@ println!("Nash equilibrium: row={:?}, col={:?}", nash.strategy_row, nash.strateg
 | `stochastic::schedules` | LR schedules (cosine, cyclic, one-cycle) |
 | `proximal` | ISTA, FISTA, ADMM, Chambolle-Pock, Douglas-Rachford/Peaceman-Rachford splitting, proximal operators |
 | `convex` | Geometric programming (log-convex reformulation, barrier method) |
-| `decomposition` | Benders, Lagrangian relaxation, Dantzig-Wolfe |
-| `bilevel` | KKT reformulation, penalty, value function approaches |
-| `minimax` | Alternating GDA, extragradient, optimistic GD |
+| `decomposition` | Benders, Dantzig-Wolfe, ADMM, proximal bundle |
+| `bilevel` | Single-level reduction, replacement algorithm, penalty method |
+| `minimax` | Gradient descent-ascent, extragradient, primal-dual |
 | `robust` | DRO (Wasserstein-ball, CVaR), robust LP/QP |
 | `game_theory` | Nash (LP / support enumeration), fictitious play, cooperative games (Shapley/Banzhaf/nucleolus) |
-| `combinatorial` | Branch and bound, DP, TSP, knapsack, assignment |
-| `derivative_free` | BOBYQA, MADS / pattern search (COBYLA lives in `constrained::cobyla`) |
+| `combinatorial` | TSP, knapsack, assignment, covering, graph coloring |
+| `derivative_free` | BOBYQA, Nelder-Mead, pattern search (COBYLA lives in `constrained::cobyla`) |
 | `surrogate` | RBF, Kriging, ensemble surrogate models |
 | `hessian` | Hessian approximation and finite-difference utilities |
 | `line_search` | Wolfe, strong-Wolfe, Armijo, Hager-Zhang |
@@ -370,7 +354,7 @@ println!("Nash equilibrium: row={:?}, col={:?}", nash.strategy_row, nash.strateg
 | `symbolic` | Symbolic Newton (exact gradient/Hessian via `scirs2-symbolic`), Lagrangian/KKT, L-BFGS symbolic, trust-region symbolic |
 | `unconstrained` (`wgpu` feature) | GPU-accelerated dispatch for CG / Newton-CG / L-BFGS via `GpuNdarray`, internal to the existing solvers (see Feature Flags) |
 
-### Symbolic and GPU Optimizers (v0.6.7)
+### Symbolic and GPU Optimizers (v0.6.8)
 
 | Path | Description |
 |---|---|
@@ -396,7 +380,7 @@ println!("Nash equilibrium: row={:?}, col={:?}", nash.strategy_row, nash.strateg
 
 Serialization support (`serde`) and SIMD-accelerated linear algebra are always available — they come from mandatory `scirs2-core`/`serde` dependencies rather than optional feature flags.
 
-Pure Rust with no C/Fortran dependencies; `cuda` is the sole exception, and it is gated behind the pure-Rust `oxicuda-*` crates rather than a system CUDA toolchain.
+Pure Rust with no C/Fortran dependencies; `cuda` loads the NVIDIA driver at run time through the `oxicuda-*` crates.
 
 ---
 

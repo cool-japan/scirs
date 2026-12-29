@@ -43,7 +43,18 @@ where
     Ok(grad)
 }
 
+/// Step of a second difference: `step`, but not less than the fourth root of the precision
+///
+/// The rounding errors of the function are divided by the square of the step. With the step
+/// `1.5e-8` of a first derivative they are as large as the function itself.
+pub(crate) fn second_difference_step(step: f64) -> f64 {
+    step.abs().max(f64::EPSILON.powf(0.25))
+}
+
 /// Computes finite difference Hessian
+///
+/// A `step` below `1.2e-4` (the fourth root of the precision) is raised to this value, because
+/// the rounding errors are divided by its square.
 #[allow(dead_code)]
 pub fn finite_difference_hessian<F, S>(
     fun: &mut F,
@@ -55,6 +66,7 @@ where
     S: Into<f64>,
 {
     let n = x.len();
+    let step = second_difference_step(step);
     let mut hess = Array2::<f64>::zeros((n, n));
     let mut x_temp = x.to_owned();
 
@@ -220,5 +232,19 @@ mod tests {
 
         assert_abs_diff_eq!(grad[0], 2.0, epsilon = 1e-6);
         assert_abs_diff_eq!(grad[1], 8.0, epsilon = 1e-6);
+    }
+
+    /// The exact Hessian of `exp(a) sin(b) + a b^2` at (0.3, 1.1)
+    #[test]
+    fn hessian_with_the_default_step() {
+        let mut function = |x: &ArrayView1<f64>| x[0].exp() * x[1].sin() + x[0] * x[1] * x[1];
+        let x = Array1::from_vec(vec![0.3_f64, 1.1]);
+        let hessian = finite_difference_hessian(&mut function, &x.view(), f64::EPSILON.sqrt())
+            .expect("a finite function");
+        let (sin, cos) = (x[0].exp() * x[1].sin(), x[0].exp() * x[1].cos());
+        let expected = [sin, cos + 2.0 * x[1], cos + 2.0 * x[1], -sin + 2.0 * x[0]];
+        for (found, expected) in hessian.iter().zip(expected) {
+            assert_abs_diff_eq!(*found, expected, epsilon = 1e-6);
+        }
     }
 }

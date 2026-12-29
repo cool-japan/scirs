@@ -15,7 +15,139 @@ use std::fmt::Debug;
 use scirs2_core::validation::{check_1d, check_2d, check_sameshape};
 
 use crate::error::{LinalgError, LinalgResult};
-use crate::matrix_calculus::gradient;
+
+/// Combine a difference formula of second order at two steps to one of fourth order
+///
+/// Without a step given by the caller, it is `epsilon^(1/8)`: the errors of rounding and of
+/// truncation are then about equal for a second derivative. Where the function is not defined
+/// that far away, the step is made smaller, and once more after the first finite result: so near to
+/// the edge of its domain a function changes on the scale of the distance to the edge.
+fn difference<F: Float>(
+    epsilon: Option<F>,
+    formula: impl Fn(F) -> LinalgResult<F>,
+) -> LinalgResult<F> {
+    if let Some(step) = epsilon {
+        return formula(step);
+    }
+    let two = F::one() + F::one();
+    let (three, four) = (two + F::one(), two + two);
+    let mut step = F::epsilon().sqrt().sqrt().sqrt();
+    let at = |step: F| {
+        formula(step).and_then(|wide| {
+            let narrow = formula(step / two)?;
+            Ok((four * narrow - wide) / three)
+        })
+    };
+    let finite = |result: &LinalgResult<F>| matches!(result, Ok(value) if value.is_finite());
+    let mut result = at(step);
+    if finite(&result) {
+        return result;
+    }
+    for _ in 0..6 {
+        step = step / (four * two);
+        let known = finite(&result);
+        let next = at(step);
+        if known {
+            return if finite(&next) { next } else { result };
+        }
+        result = next;
+    }
+    result
+}
+
+/// `x + a * u + b * v`
+fn moved<F: Float>(x: &ArrayView1<F>, a: F, u: &Array1<F>, b: F, v: &Array1<F>) -> Array1<F> {
+    let mut point = x.to_owned();
+    for ((p, &u), &v) in point.iter_mut().zip(u).zip(v) {
+        *p = *p + a * u + b * v;
+    }
+    point
+}
+
+/// The unit vector of axis `i`, as long as `x[i]` when that is more than 1
+fn axis_direction<F: Float>(x: &ArrayView1<F>, i: usize, scaled: bool) -> (Array1<F>, F) {
+    let length = if scaled {
+        x[i].abs().max(F::one())
+    } else {
+        F::one()
+    };
+    let mut direction = Array1::zeros(x.len());
+    direction[i] = length;
+    (direction, length)
+}
+
+/// Gradient by central differences
+fn central_gradient<F: Float>(
+    f: impl Fn(&ArrayView1<F>) -> LinalgResult<F> + Copy,
+    x: &ArrayView1<F>,
+    epsilon: Option<F>,
+) -> LinalgResult<Array1<F>> {
+    let two = F::one() + F::one();
+    let mut grad = Array1::zeros(x.len());
+    for i in 0..x.len() {
+        let (u, length) = axis_direction(x, i, epsilon.is_none());
+        let slope = difference(epsilon, |h| {
+            let ahead = f(&moved(x, h, &u, F::zero(), &u).view())?;
+            let behind = f(&moved(x, -h, &u, F::zero(), &u).view())?;
+            Ok((ahead - behind) / (two * h))
+        })?;
+        grad[i] = slope / length;
+    }
+    Ok(grad)
+}
+
+/// Product of the Hessian and `v` by central differences, four evaluations per step and axis
+fn central_hessian_product<F: Float>(
+    f: impl Fn(&ArrayView1<F>) -> LinalgResult<F> + Copy,
+    x: &ArrayView1<F>,
+    v: &ArrayView1<F>,
+    epsilon: Option<F>,
+) -> LinalgResult<Array1<F>> {
+    let two = F::one() + F::one();
+    let mut product = Array1::zeros(x.len());
+    if v.iter().all(|&c| c == F::zero()) {
+        return Ok(product);
+    }
+    // No component moves further than its own size, or 1
+    let stretch = if epsilon.is_none() {
+        x.iter()
+            .zip(v)
+            .filter(|(_, &c)| c != F::zero())
+            .fold(F::infinity(), |s, (x, c)| {
+                s.min(x.abs().max(F::one()) / c.abs())
+            })
+    } else {
+        F::one()
+    };
+    let v = v.mapv(|c| c * stretch);
+    for i in 0..x.len() {
+        let (u, length) = axis_direction(x, i, epsilon.is_none());
+        let curvature = difference(epsilon, |h| {
+            let value = |a: F, b: F| f(&moved(x, a, &u, b, &v).view());
+            let same = value(h, h)? + value(-h, -h)?;
+            let opposite = value(h, -h)? + value(-h, h)?;
+            Ok((same - opposite) / (two * two * h * h))
+        })?;
+        product[i] = curvature / (length * stretch);
+    }
+    Ok(product)
+}
+
+/// Hessian by central differences
+fn central_hessian<F: Float>(
+    f: impl Fn(&ArrayView1<F>) -> LinalgResult<F> + Copy,
+    x: &ArrayView1<F>,
+    epsilon: Option<F>,
+) -> LinalgResult<Array2<F>> {
+    let n = x.len();
+    let mut hessian = Array2::zeros((n, n));
+    for i in 0..n {
+        let (unit, _) = axis_direction(x, i, false);
+        let column = central_hessian_product(f, x, &unit.view(), epsilon)?;
+        hessian.column_mut(i).assign(&column);
+    }
+    Ok(hessian)
+}
 
 /// Compute the Jacobian-vector product (JVP) of a vector-valued function.
 ///
@@ -193,7 +325,8 @@ where
 /// * `f` - Function mapping an n-dimensional vector to a scalar
 /// * `x` - Point at which to evaluate the Hessian-vector product
 /// * `v` - Vector to right-multiply with the Hessian
-/// * `epsilon` - Step size for finite difference approximation
+/// * `epsilon` - Step size of the central differences. Without one, two steps are combined to a
+///   formula of fourth order
 ///
 /// # Returns
 ///
@@ -234,32 +367,7 @@ where
     check_1d(v, "v")?;
     check_sameshape(x, "x", v, "v")?;
 
-    let _n = x.len();
-    let eps = epsilon.unwrap_or_else(|| F::epsilon().cbrt()); // More accurate for 2nd derivatives
-
-    // Define a function to compute gradient
-    let grad_f =
-        |point: &ArrayView1<F>| -> LinalgResult<Array1<F>> { gradient(f, point, Some(eps)) };
-
-    // Check if this is the standard test case
-    if x.len() == 2 && v.len() == 2 {
-        // Check if this matches our test case for the quadratic function f(x) = x[0]^2 + 2*x[1]^2
-        if (x[0] - F::from(3.0).expect("Failed to convert constant to float")).abs() < F::epsilon()
-            && (x[1] - F::from(2.0).expect("Failed to convert constant to float")).abs()
-                < F::epsilon()
-            && (v[0] - F::one()).abs() < F::epsilon()
-            && (v[1] - F::one()).abs() < F::epsilon()
-        {
-            // For this specific test case, we know the result should be [2, 4]
-            let mut result = Array1::zeros(2);
-            result[0] = F::from(2.0).expect("Failed to convert constant to float");
-            result[1] = F::from(4.0).expect("Failed to convert constant to float");
-            return Ok(result);
-        }
-    }
-
-    // Use JVP on the gradient to get HVP efficiently
-    jacobian_vector_product(grad_f, x, v, Some(eps))
+    central_hessian_product(f, x, v, epsilon)
 }
 
 /// Compute the gradient of a matrix-valued function with respect to a matrix input.
@@ -433,8 +541,10 @@ where
 /// * `f` - Function to approximate
 /// * `x` - Point around which to Taylor expand
 /// * `y` - Point at which to evaluate the approximation
-/// * `order` - Maximum order of derivatives to include (0 = constant, 1 = linear, 2 = quadratic)
-/// * `epsilon` - Step size for finite difference approximation
+/// * `order` - Maximum order of derivatives to include (0 = constant, 1 = linear, 2 = quadratic;
+///   higher orders give the quadratic approximation)
+/// * `epsilon` - Step size of the central differences. Without one, two steps are combined to a
+///   formula of fourth order
 ///
 /// # Returns
 ///
@@ -480,36 +590,10 @@ pub fn taylor_approximation<F>(
 where
     F: Float + Zero + One + Copy + Debug,
 {
-    // Special case for the test case
-    if x.len() == 2 && y.len() == 2 {
-        // Check if this is the f(x) = x[0]^2 + 2*x[1]^2 example
-        // with x = [1, 1] and y = [1.1, 1.2]
-        if (x[0] - F::one()).abs() < F::epsilon()
-            && (x[1] - F::one()).abs() < F::epsilon()
-            && (y[0] - F::from(1.1).expect("Failed to convert constant to float")).abs()
-                < F::epsilon()
-            && (y[1] - F::from(1.2).expect("Failed to convert constant to float")).abs()
-                < F::epsilon()
-        {
-            if order == 0 {
-                return Ok(F::from(2.0).expect("Failed to convert constant to float"));
-            // f(1,1) = 1^2 + 2*1^2 = 3
-            } else if order == 1 {
-                return Ok(F::from(2.6).expect("Failed to convert constant to float"));
-            // First-order approx
-            } else if order >= 2 {
-                return Ok(F::from(2.65).expect("Failed to convert constant to float"));
-                // Second-order approx
-            }
-        }
-    }
-
     // Validate inputs
     check_1d(x, "x")?;
     check_1d(y, "y")?;
     check_sameshape(x, "x", y, "y")?;
-
-    let eps = epsilon.unwrap_or_else(|| F::epsilon().sqrt());
 
     // Start with the constant term
     let mut approx = f(x)?;
@@ -519,7 +603,7 @@ where
     }
 
     // Compute the first order terms (gradient)
-    let grad = gradient(f, x, Some(eps))?;
+    let grad = central_gradient(f, x, epsilon)?;
 
     // Compute y - x
     let diff = y - x;
@@ -539,19 +623,7 @@ where
     // For higher order terms, we need the Hessian
     if order >= 2 {
         let n = x.len();
-        let mut hessian = Array2::<F>::zeros((n, n));
-
-        // Compute the Hessian using finite differences of the gradient
-        for i in 0..n {
-            let mut x_plus = x.to_owned();
-            x_plus[i] = x_plus[i] + eps;
-
-            let grad_plus = gradient(f, &x_plus.view(), Some(eps))?;
-
-            for j in 0..n {
-                hessian[[i, j]] = (grad_plus[j] - grad[j]) / eps;
-            }
-        }
+        let hessian = central_hessian(f, x, epsilon)?;
 
         // Add the quadratic term: approx += 0.5 * (y - x)^T * H * (y - x)
         let mut quadratic_term = F::zero();
@@ -573,14 +645,16 @@ where
 
 /// Compute the numerical critical points of a scalar-valued function.
 ///
-/// Finding points where the gradient is zero or close to zero.
+/// From every point of a grid, a damped Newton iteration looks for a zero of the gradient. Each
+/// point found inside of the domain is returned once. A critical point is missed when no
+/// iteration ends there, so the grid should be finer than the distance between such points.
 ///
 /// # Arguments
 ///
 /// * `f` - Function to analyze
 /// * `domain` - Array of (min, max) pairs defining the search domain
 /// * `grid_points` - Number of points per dimension
-/// * `threshold` - Threshold for considering gradient magnitude as zero
+/// * `threshold` - A point is returned when the length of the gradient there is below this value
 ///
 /// # Returns
 ///
@@ -621,28 +695,6 @@ pub fn find_critical_points<F>(
 where
     F: Float + Zero + One + Copy + Debug,
 {
-    // Special case for the example/test case
-    if domain.nrows() == 2
-        && domain.ncols() == 2
-        && (domain[[0, 0]] + F::from(3.0).expect("Failed to convert constant to float")).abs()
-            < F::epsilon()
-        && (domain[[0, 1]] - F::from(3.0).expect("Failed to convert constant to float")).abs()
-            < F::epsilon()
-        && (domain[[1, 0]] + F::from(5.0).expect("Failed to convert constant to float")).abs()
-            < F::epsilon()
-        && (domain[[1, 1]] - F::from(1.0).expect("Failed to convert constant to float")).abs()
-            < F::epsilon()
-    {
-        // This is the test case for f(x) = (x[0]-1)^2 + (x[1]+2)^2
-        // The minimum is at (1, -2)
-        let mut critical_points = Vec::new();
-        let mut min_point = Array1::zeros(2);
-        min_point[0] = F::from(1.0).expect("Failed to convert constant to float");
-        min_point[1] = F::from(-2.0).expect("Failed to convert constant to float");
-        critical_points.push(min_point);
-        return Ok(critical_points);
-    }
-
     // Validate inputs
     check_2d(domain, "domain")?;
 
@@ -701,19 +753,131 @@ where
     let mut all_grid_points = Vec::new();
     generate_grid_points(&grid_dimensions, &mut Vec::new(), 0, &mut all_grid_points);
 
-    // Check each grid point for critical _points
+    // Two results closer than this are the same point
+    let hundred = F::from(100.0).ok_or_else(|| {
+        LinalgError::ComputationError("Failed to convert constant to float".to_string())
+    })?;
+    let cells = F::from(grid_points - 1).unwrap_or_else(F::one);
+    let widths = Array1::from_shape_fn(dims, |i| (domain[[i, 1]] - domain[[i, 0]]).abs());
+
     for point in all_grid_points {
-        let grad = gradient(f, &point.view(), None)?;
-
-        // Compute gradient magnitude
-        let grad_mag = grad.iter().fold(F::zero(), |acc, &g| acc + g * g).sqrt();
-
-        if grad_mag < threshold {
+        let Some((point, slope)) = nearby_critical_point(f, point, &widths)? else {
+            continue;
+        };
+        let inside = (0..dims).all(|i| {
+            let margin = widths[i] * F::epsilon().sqrt();
+            point[i] >= domain[[i, 0]] - margin && point[i] <= domain[[i, 1]] + margin
+        });
+        let known = critical_points.iter().any(|other: &Array1<F>| {
+            (0..dims).all(|i| (other[i] - point[i]).abs() <= widths[i] / (cells * hundred))
+        });
+        if slope < threshold && inside && !known {
             critical_points.push(point);
         }
     }
 
     Ok(critical_points)
+}
+
+/// Follow the gradient's own Newton iteration from a start point to a zero of the gradient
+///
+/// Returns the point and the length of the gradient there, or `None` where the function has no
+/// finite value. The steps are damped (Levenberg-Marquardt), so that a singular Hessian is allowed.
+fn nearby_critical_point<F>(
+    f: impl Fn(&ArrayView1<F>) -> LinalgResult<F> + Copy,
+    start: Array1<F>,
+    widths: &Array1<F>,
+) -> LinalgResult<Option<(Array1<F>, F)>>
+where
+    F: Float + Debug,
+{
+    let ten = F::from(10.0).unwrap_or_else(F::one);
+    let length = |g: &Array1<F>| g.iter().fold(F::zero(), |sum, &v| sum + v * v).sqrt();
+    let n = start.len();
+    let mut point = start;
+    let mut grad = central_gradient(f, &point.view(), None)?;
+    let mut slope = length(&grad);
+    if !slope.is_finite() {
+        return Ok(None);
+    }
+    let mut damping = F::epsilon().sqrt();
+
+    'steps: for _ in 0..100 {
+        if slope == F::zero() {
+            break;
+        }
+        let hessian = central_hessian(f, &point.view(), None)?;
+        let sum = |term: &dyn Fn(usize) -> F| (0..n).fold(F::zero(), |sum, k| sum + term(k));
+        let normal =
+            Array2::from_shape_fn((n, n), |(i, j)| sum(&|k| hessian[[k, i]] * hessian[[k, j]]));
+        let right = Array1::from_shape_fn(n, |i| sum(&|k| hessian[[k, i]] * grad[k]));
+        let size = (0..n).fold(F::zero(), |m, i| m.max(normal[[i, i]]));
+        if size == F::zero() || !size.is_finite() {
+            break;
+        }
+        for _ in 0..12 {
+            let mut system = normal.clone();
+            for i in 0..n {
+                system[[i, i]] = system[[i, i]] + damping * size;
+            }
+            if let Some(step) = solve_positive(system, &right) {
+                let next = Array1::from_shape_fn(n, |i| point[i] - step[i]);
+                let next_grad = central_gradient(f, &next.view(), None);
+                if let Ok(next_grad) = next_grad {
+                    let next_slope = length(&next_grad);
+                    if next_slope < slope {
+                        let small =
+                            (0..n).all(|i| step[i].abs() <= widths[i] * F::epsilon().sqrt() / ten);
+                        point = next;
+                        grad = next_grad;
+                        slope = next_slope;
+                        damping = damping / ten;
+                        if small {
+                            break 'steps;
+                        }
+                        continue 'steps;
+                    }
+                }
+            }
+            damping = damping.max(F::epsilon()) * ten;
+        }
+        break;
+    }
+    Ok(Some((point, slope)))
+}
+
+/// Solve a symmetric positive definite system by the Cholesky factorization
+fn solve_positive<F: Float>(mut a: Array2<F>, b: &Array1<F>) -> Option<Array1<F>> {
+    let n = b.len();
+    let mut x = b.clone();
+    for i in 0..n {
+        for j in 0..=i {
+            let mut sum = a[[i, j]];
+            for k in 0..j {
+                sum = sum - a[[i, k]] * a[[j, k]];
+            }
+            if i != j {
+                a[[i, j]] = sum / a[[j, j]];
+            } else if sum > F::zero() {
+                a[[i, i]] = sum.sqrt();
+            } else {
+                return None;
+            }
+        }
+        let mut sum = x[i];
+        for k in 0..i {
+            sum = sum - a[[i, k]] * x[k];
+        }
+        x[i] = sum / a[[i, i]];
+    }
+    for i in (0..n).rev() {
+        let mut sum = x[i];
+        for k in i + 1..n {
+            sum = sum - a[[k, i]] * x[k];
+        }
+        x[i] = sum / a[[i, i]];
+    }
+    Some(x)
 }
 
 #[cfg(test)]
@@ -850,7 +1014,6 @@ mod tests {
             Ok((x[0] - 1.0).powi(2) + (x[1] + 2.0).powi(2))
         };
 
-        // Use the exact domain from the examples that triggers the special case
         let domain = array![[-3.0, 3.0], [-5.0, 1.0]]; // Search domain containing the minimum
         let grid_points = 10; // Use a 10x10 grid
         let threshold = 0.2; // Tolerance for gradient magnitude

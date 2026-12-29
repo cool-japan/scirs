@@ -1,4 +1,3 @@
-use scirs2_core::ndarray::s;
 // Dual-Tree Complex Wavelet Transform (DTCWT)
 //
 // The Dual-Tree Complex Wavelet Transform provides:
@@ -6,11 +5,13 @@ use scirs2_core::ndarray::s;
 // - Directional selectivity for 2D signals
 // - Perfect reconstruction
 // - Complex coefficients with magnitude and phase information
-// - 2x redundancy for improved analysis
+// - 2x redundancy for signals and 4x redundancy for images
 
-use crate::dwt::Wavelet;
+use crate::dwt::{
+    analyse, extend_signal, orthogonal, synthesise, Wavelet, WaveletFilters, HALF_SAMPLE_PAIR,
+};
 use crate::error::{SignalError, SignalResult};
-use scirs2_core::ndarray::{Array1, Array2, Array3};
+use scirs2_core::ndarray::{s, Array1, Array2, Array3};
 use scirs2_core::numeric::Complex64;
 
 #[allow(unused_imports)]
@@ -41,11 +42,12 @@ impl Default for DtcwtConfig {
 /// Filter sets for DTCWT
 #[derive(Debug, Clone, Copy)]
 pub enum FilterSet {
-    /// Kingsbury Q-shift filters (default, best overall performance)
+    /// Orthogonal filters of length 10 at all levels. From the second level on, the delays of the two
+    /// trees differ by half a sample, as those of Kingsbury's Q-shift filters (default)
     Kingsbury,
-    /// LeGall 5/3 filters (good for lossless compression)
+    /// LeGall 5/3 filters at the first level, those of `Kingsbury` at the others
     LeGall,
-    /// Daubechies 9/7 filters (good for compression)
+    /// Daubechies 9/7 filters at the first level, those of `Kingsbury` at the others
     Daubechies97,
     /// Custom filters (user-provided)
     Custom,
@@ -111,15 +113,33 @@ pub struct Dtcwt2dResult {
 /// Dual-Tree Complex Wavelet Transform processor
 pub struct DtcwtProcessor {
     config: DtcwtConfig,
-    filters: DtcwtFilters,
+    /// Filters of the trees A and B at the first level
+    first: [WaveletFilters; 2],
+    /// Filters of the trees A and B at the other levels
+    later: [WaveletFilters; 2],
 }
 
 impl DtcwtProcessor {
     /// Create a new DTCWT processor
     pub fn new(config: DtcwtConfig) -> SignalResult<Self> {
-        let filters = create_dtcwt_filters(config.filter_set)?;
-
-        Ok(Self { config, filters })
+        let later = HALF_SAMPLE_PAIR.map(|low| orthogonal(low, "half-sample pair", 3));
+        let first = match config.filter_set {
+            FilterSet::Kingsbury => later[0].clone(),
+            FilterSet::LeGall => Wavelet::BiorNrNd { nr: 2, nd: 2 }.filters()?,
+            FilterSet::Daubechies97 => Wavelet::BiorNrNd { nr: 4, nd: 4 }.filters()?,
+            FilterSet::Custom => {
+                return Err(SignalError::ValueError(
+                    "Custom filter sets require user-provided coefficients".to_string(),
+                ))
+            }
+        };
+        // At the first level, tree B takes the samples that tree A leaves out
+        let first = [delayed(&first, 0), delayed(&first, 1)];
+        Ok(Self {
+            config,
+            first,
+            later,
+        })
     }
 
     /// Forward 1D Dual-Tree Complex Wavelet Transform
@@ -139,50 +159,26 @@ impl DtcwtProcessor {
             ));
         }
 
-        // Initialize with input signal
-        let mut ya = signal.clone(); // Tree A
-        let mut yb = signal.clone(); // Tree B
-
+        let mut trees = [signal.to_vec(), signal.to_vec()];
         let mut coefficients = Vec::new();
 
-        // Perform decomposition for each level
-        for _level in 0..self.config.num_levels {
-            // Downsample and filter
-            let (ya_low, ya_high) = self.analysis_1d(&ya, &self.filters.h0a, &self.filters.h1a)?;
-            let (yb_low, yb_high) = self.analysis_1d(&yb, &self.filters.h0b, &self.filters.h1b)?;
-
-            // Form complex coefficients: w = ya_high + i * yb_high
-            let complex_coeffs: Array1<Complex64> = ya_high
-                .iter()
-                .zip(yb_high.iter())
-                .map(|(&real, &imag)| Complex64::new(real, imag))
-                .collect();
-
-            coefficients.push(complex_coeffs);
-
-            // Prepare for next level
-            ya = ya_low;
-            yb = yb_low;
+        for level in 0..self.config.num_levels {
+            let filters = self.filters(level);
+            let (low_a, high_a) = self.analysis(&trees[0], &filters[0])?;
+            let (low_b, high_b) = self.analysis(&trees[1], &filters[1])?;
+            coefficients.push(complex(&high_a, &high_b));
+            trees = [low_a, low_b];
 
             // Check if we have enough samples for next level
-            if ya.len() < 4 {
+            if trees[0].len() < 4 {
                 break;
             }
         }
 
-        // Final lowpass coefficients
-        let lowpass: Array1<Complex64> = ya
-            .iter()
-            .zip(yb.iter())
-            .map(|(&real, &imag)| Complex64::new(real, imag))
-            .collect();
-
-        let actual_levels = self.config.num_levels.min(coefficients.len());
-
         Ok(Dtcwt1dResult {
+            levels: coefficients.len(),
             coefficients,
-            lowpass,
-            levels: actual_levels,
+            lowpass: complex(&trees[0], &trees[1]),
         })
     }
 
@@ -194,7 +190,8 @@ impl DtcwtProcessor {
     ///
     /// # Returns
     ///
-    /// * Reconstructed signal
+    /// * Reconstructed signal. The result does not contain the length of the signal: for an odd number
+    ///   of samples there is one more value at the end
     pub fn dtcwt_1d_inverse(&self, dtcwtresult: &Dtcwt1dResult) -> SignalResult<Array1<f64>> {
         if dtcwtresult.coefficients.is_empty() {
             return Err(SignalError::ValueError(
@@ -202,31 +199,33 @@ impl DtcwtProcessor {
             ));
         }
 
-        // Start with lowpass coefficients
-        let mut ya: Array1<f64> = dtcwtresult.lowpass.iter().map(|c| c.re).collect();
-        let mut yb: Array1<f64> = dtcwtresult.lowpass.iter().map(|c| c.im).collect();
+        let mut trees = [
+            dtcwtresult.lowpass.iter().map(|c| c.re).collect::<Vec<_>>(),
+            dtcwtresult.lowpass.iter().map(|c| c.im).collect::<Vec<_>>(),
+        ];
 
         // Reconstruct level by level (in reverse order)
         for level in (0..dtcwtresult.levels).rev() {
-            let complex_coeffs = &dtcwtresult.coefficients[level];
-
-            // Extract real and imaginary parts
-            let ya_high: Array1<f64> = complex_coeffs.iter().map(|c| c.re).collect();
-            let yb_high: Array1<f64> = complex_coeffs.iter().map(|c| c.im).collect();
-
-            // Synthesis
-            ya = self.synthesis_1d(&ya, &ya_high, &self.filters.g0a, &self.filters.g1a)?;
-            yb = self.synthesis_1d(&yb, &yb_high, &self.filters.g0b, &self.filters.g1b)?;
+            let details = dtcwtresult
+                .coefficients
+                .get(level)
+                .ok_or_else(missing_level)?;
+            let details = [
+                details.iter().map(|c| c.re).collect::<Vec<_>>(),
+                details.iter().map(|c| c.im).collect::<Vec<_>>(),
+            ];
+            let finer = level
+                .checked_sub(1)
+                .map(|l| dtcwtresult.coefficients[l].len());
+            for ((tree, detail), filters) in trees.iter_mut().zip(&details).zip(self.filters(level))
+            {
+                *tree = synthesis(tree, detail, filters, finer)?;
+            }
         }
 
-        // Average the two trees for final reconstruction
-        let reconstructed: Array1<f64> = ya
-            .iter()
-            .zip(yb.iter())
-            .map(|(&a, &b)| (a + b) / 2.0)
-            .collect();
-
-        Ok(reconstructed)
+        // Each tree gives the signal back
+        let mean = trees[0].iter().zip(&trees[1]).map(|(a, b)| 0.5 * (a + b));
+        Ok(mean.collect())
     }
 
     /// Forward 2D Dual-Tree Complex Wavelet Transform
@@ -237,7 +236,14 @@ impl DtcwtProcessor {
     ///
     /// # Returns
     ///
-    /// * Complex wavelet coefficients with directional selectivity
+    /// * Complex wavelet coefficients with directional selectivity. The six orientations are the
+    ///   directions of the edges or stripes they answer to: +15, -15, +45, -45, +75 and -75 degrees
+    ///   against the horizontal (approximately), counted counterclockwise in an image whose rows go
+    ///   down.
+    ///
+    /// Rows and columns are filtered with both trees, which gives four real transforms. The lowpass
+    /// residual holds them side by side: `AA + i BB` in the left half and `AB + i BA` in the right
+    /// half, where the first letter is the tree of the columns.
     pub fn dtcwt_2d_forward(&self, image: &Array2<f64>) -> SignalResult<Dtcwt2dResult> {
         let (rows, cols) = image.dim();
         if rows < 8 || cols < 8 {
@@ -246,45 +252,51 @@ impl DtcwtProcessor {
             ));
         }
 
-        // Initialize with input image for both trees
-        let mut ya = image.clone();
-        let mut yb = image.clone();
-
+        // Approximations by the tree of the columns and the tree of the rows: AA, AB, BA, BB
+        let mut trees = [image.clone(), image.clone(), image.clone(), image.clone()];
         let mut coefficients = Vec::new();
 
-        // Perform decomposition for each level
-        for _level in 0..self.config.num_levels {
-            // 2D analysis - row-wise then column-wise filtering
-            let (ya_subbands, yb_subbands) = self.analysis_2d(&ya, &yb)?;
+        for level in 0..self.config.num_levels {
+            let filters = self.filters(level);
+            let mut bands = Vec::with_capacity(4);
+            for (index, tree) in trees.iter().enumerate() {
+                bands.push(self.analysis_2d(tree, &filters[index / 2], &filters[index % 2])?);
+            }
 
-            // Form complex subbands with 6 orientations
-            // Orientations: ±15°, ±45°, ±75° approximately
-            let complex_subbands = self.form_complex_subbands_2d(&ya_subbands, &yb_subbands)?;
+            let (rows, cols) = bands[0][0].dim();
+            let mut oriented = Array3::zeros((rows, cols, 6));
+            // Along the rows, along the diagonals, along the columns: 15, 45 and 75 degrees
+            for (band, source) in [1, 3, 2].into_iter().enumerate() {
+                for i in 0..rows {
+                    for j in 0..cols {
+                        let value = |tree: usize| bands[tree][source][[i, j]];
+                        let [plus, minus] =
+                            to_orientations([value(0), value(1), value(2), value(3)]);
+                        oriented[[i, j, 2 * band]] = plus;
+                        oriented[[i, j, 2 * band + 1]] = minus;
+                    }
+                }
+            }
+            coefficients.push(oriented);
 
-            coefficients.push(complex_subbands);
-
-            // Extract lowpass for next level
-            ya = ya_subbands.slice(s![.., .., 0]).to_owned(); // LL subband from tree A
-            yb = yb_subbands.slice(s![.., .., 0]).to_owned(); // LL subband from tree B
-
-            // Check if we have enough samples for next level
-            if ya.nrows() < 4 || ya.ncols() < 4 {
+            for (tree, mut band) in trees.iter_mut().zip(bands) {
+                *tree = band.swap_remove(0);
+            }
+            if rows < 4 || cols < 4 {
                 break;
             }
         }
 
-        // Final lowpass coefficients
-        let lowpass: Array2<Complex64> =
-            Array2::from_shape_fn((ya.nrows(), ya.ncols()), |(i, j)| {
-                Complex64::new(ya[[i, j]], yb[[i, j]])
-            });
-
-        let actual_levels = self.config.num_levels.min(coefficients.len());
+        let (rows, cols) = trees[0].dim();
+        let lowpass = Array2::from_shape_fn((rows, 2 * cols), |(i, j)| {
+            let (re, im) = if j < cols { (0, 3) } else { (1, 2) };
+            Complex64::new(trees[re][[i, j % cols]], trees[im][[i, j % cols]])
+        });
 
         Ok(Dtcwt2dResult {
+            levels: coefficients.len(),
             coefficients,
             lowpass,
-            levels: actual_levels,
             orientations: 6,
         })
     }
@@ -297,7 +309,7 @@ impl DtcwtProcessor {
     ///
     /// # Returns
     ///
-    /// * Reconstructed 2D signal/image
+    /// * Reconstructed 2D signal/image, with one more row or column if their number was odd
     pub fn dtcwt_2d_inverse(&self, dtcwtresult: &Dtcwt2dResult) -> SignalResult<Array2<f64>> {
         if dtcwtresult.coefficients.is_empty() {
             return Err(SignalError::ValueError(
@@ -305,606 +317,199 @@ impl DtcwtProcessor {
             ));
         }
 
-        // Start with lowpass coefficients
-        let mut ya: Array2<f64> = dtcwtresult.lowpass.mapv(|c| c.re);
-        let mut yb: Array2<f64> = dtcwtresult.lowpass.mapv(|c| c.im);
+        let low = &dtcwtresult.lowpass;
+        let cols = low.ncols() / 2;
+        let (left, right) = (low.slice(s![.., ..cols]), low.slice(s![.., cols..]));
+        let mut trees = [
+            left.mapv(|c| c.re),
+            right.mapv(|c| c.re),
+            right.mapv(|c| c.im),
+            left.mapv(|c| c.im),
+        ];
 
         // Reconstruct level by level (in reverse order)
         for level in (0..dtcwtresult.levels).rev() {
-            let complex_subbands = &dtcwtresult.coefficients[level];
-
-            // Decompose complex subbands back to tree A and B subbands
-            let (ya_subbands, yb_subbands) =
-                self.decompose_complex_subbands_2d(complex_subbands, &ya, &yb)?;
-
-            // 2D synthesis
-            ya = self.synthesis_2d(&ya_subbands)?;
-            yb = self.synthesis_2d(&yb_subbands)?;
+            let oriented = dtcwtresult
+                .coefficients
+                .get(level)
+                .ok_or_else(missing_level)?;
+            let (rows, cols, orientations) = oriented.dim();
+            if orientations != 6 || trees.iter().any(|tree| tree.dim() != (rows, cols)) {
+                return Err(SignalError::ValueError(format!(
+                    "The coefficients of level {level} do not fit to those of the next level"
+                )));
+            }
+            let finer = level
+                .checked_sub(1)
+                .map(|l| dtcwtresult.coefficients[l].dim());
+            let finer = finer.map(|(rows, cols, _)| (rows, cols));
+            let filters = self.filters(level);
+            for (index, tree) in trees.iter_mut().enumerate() {
+                let band = |band: usize| {
+                    Array2::from_shape_fn((rows, cols), |(i, j)| {
+                        let pair = [oriented[[i, j, 2 * band]], oriented[[i, j, 2 * band + 1]]];
+                        from_orientations(pair)[index]
+                    })
+                };
+                let bands = [tree.clone(), band(0), band(2), band(1)];
+                *tree = synthesis_2d(&bands, &filters[index / 2], &filters[index % 2], finer)?;
+            }
         }
 
-        // Average the two trees for final reconstruction
-        let reconstructed: Array2<f64> =
-            Array2::from_shape_fn((ya.nrows(), ya.ncols()), |(i, j)| {
-                (ya[[i, j]] + yb[[i, j]]) / 2.0
-            });
-
-        Ok(reconstructed)
+        // Each of the four transforms gives the image back
+        let [aa, ab, ba, bb] = trees;
+        Ok((aa + ab + ba + bb) * 0.25)
     }
 
     // Private helper methods
 
-    fn analysis_1d(
-        &self,
-        signal: &Array1<f64>,
-        h0: &Array1<f64>,
-        h1: &Array1<f64>,
-    ) -> SignalResult<(Array1<f64>, Array1<f64>)> {
-        // Apply filters and downsample by 2
-        let low = self.convolve_downsample(signal, h0)?;
-        let high = self.convolve_downsample(signal, h1)?;
-        Ok((low, high))
+    fn filters(&self, level: usize) -> &[WaveletFilters; 2] {
+        if level == 0 {
+            &self.first
+        } else {
+            &self.later
+        }
     }
 
-    fn synthesis_1d(
+    /// Low pass and high pass, every second value
+    fn analysis(
         &self,
-        low: &Array1<f64>,
-        high: &Array1<f64>,
-        g0: &Array1<f64>,
-        g1: &Array1<f64>,
-    ) -> SignalResult<Array1<f64>> {
-        // Upsample and apply synthesis filters
-        let low_up = self.upsample_convolve(low, g0)?;
-        let high_up = self.upsample_convolve(high, g1)?;
-
-        // Add the results
-        let result: Array1<f64> = low_up
-            .iter()
-            .zip(high_up.iter())
-            .map(|(&l, &h)| l + h)
-            .collect();
-
-        Ok(result)
+        signal: &[f64],
+        filters: &WaveletFilters,
+    ) -> SignalResult<(Vec<f64>, Vec<f64>)> {
+        let mode = match self.config.boundary_mode {
+            BoundaryMode::Symmetric => "symmetric",
+            BoundaryMode::Periodic => "periodic",
+            BoundaryMode::Zero => "zero",
+        };
+        let extended = extend_signal(signal, filters.dec_lo.len(), mode)?;
+        Ok(analyse(&extended, filters))
     }
 
+    /// The bands low-low, high-low, low-high and high-high, named by the filter along the columns first
     fn analysis_2d(
         &self,
-        ya: &Array2<f64>,
-        yb: &Array2<f64>,
-    ) -> SignalResult<(Array3<f64>, Array3<f64>)> {
-        let (rows, cols) = ya.dim();
-
-        // Row-wise filtering first
-        let mut ya_row_filtered = Array3::zeros((rows, cols / 2, 2));
-        let mut yb_row_filtered = Array3::zeros((rows, cols / 2, 2));
-
-        for i in 0..rows {
-            let row_ya = ya.row(i).to_owned();
-            let row_yb = yb.row(i).to_owned();
-
-            let (ya_low, ya_high) =
-                self.analysis_1d(&row_ya, &self.filters.h0a, &self.filters.h1a)?;
-            let (yb_low, yb_high) =
-                self.analysis_1d(&row_yb, &self.filters.h0b, &self.filters.h1b)?;
-
-            for j in 0..cols / 2 {
-                ya_row_filtered[[i, j, 0]] = ya_low[j];
-                ya_row_filtered[[i, j, 1]] = ya_high[j];
-                yb_row_filtered[[i, j, 0]] = yb_low[j];
-                yb_row_filtered[[i, j, 1]] = yb_high[j];
-            }
-        }
-
-        // Column-wise filtering
-        let mut ya_subbands = Array3::zeros((rows / 2, cols / 2, 4));
-        let mut yb_subbands = Array3::zeros((rows / 2, cols / 2, 4));
-
-        for j in 0..cols / 2 {
-            for k in 0..2 {
-                let col_ya: Array1<f64> = ya_row_filtered.slice(s![.., j, k]).to_owned();
-                let col_yb: Array1<f64> = yb_row_filtered.slice(s![.., j, k]).to_owned();
-
-                let (ya_low, ya_high) =
-                    self.analysis_1d(&col_ya, &self.filters.h0a, &self.filters.h1a)?;
-                let (yb_low, yb_high) =
-                    self.analysis_1d(&col_yb, &self.filters.h0b, &self.filters.h1b)?;
-
-                for i in 0..rows / 2 {
-                    ya_subbands[[i, j, k * 2]] = ya_low[i];
-                    ya_subbands[[i, j, k * 2 + 1]] = ya_high[i];
-                    yb_subbands[[i, j, k * 2]] = yb_low[i];
-                    yb_subbands[[i, j, k * 2 + 1]] = yb_high[i];
-                }
-            }
-        }
-
-        Ok((ya_subbands, yb_subbands))
+        image: &Array2<f64>,
+        columns: &WaveletFilters,
+        rows: &WaveletFilters,
+    ) -> SignalResult<Vec<Array2<f64>>> {
+        let (low, high) = self.analysis_rows(image, rows)?;
+        let (low_low, high_low) = self.analysis_rows(&low.reversed_axes(), columns)?;
+        let (low_high, high_high) = self.analysis_rows(&high.reversed_axes(), columns)?;
+        let bands = [low_low, high_low, low_high, high_high];
+        Ok(bands.into_iter().map(|band| band.reversed_axes()).collect())
     }
 
-    fn synthesis_2d(&self, subbands: &Array3<f64>) -> SignalResult<Array2<f64>> {
-        let (rows_half, cols_half, _) = subbands.dim();
-        let rows = rows_half * 2;
-        let cols = cols_half * 2;
-
-        // Column-wise synthesis first
-        let mut col_synthesized = Array3::zeros((rows, cols_half, 2));
-
-        for j in 0..cols_half {
-            for k in 0..2 {
-                let low: Array1<f64> = subbands.slice(s![.., j, k * 2]).to_owned();
-                let high: Array1<f64> = subbands.slice(s![.., j, k * 2 + 1]).to_owned();
-
-                let synthesized =
-                    self.synthesis_1d(&low, &high, &self.filters.g0a, &self.filters.g1a)?;
-
-                for i in 0..rows {
-                    col_synthesized[[i, j, k]] = synthesized[i];
-                }
-            }
-        }
-
-        // Row-wise synthesis
-        let mut result = Array2::zeros((rows, cols));
-
-        for i in 0..rows {
-            let low: Array1<f64> = col_synthesized.slice(s![i, .., 0]).to_owned();
-            let high: Array1<f64> = col_synthesized.slice(s![i, .., 1]).to_owned();
-
-            let synthesized =
-                self.synthesis_1d(&low, &high, &self.filters.g0a, &self.filters.g1a)?;
-
-            for j in 0..cols {
-                result[[i, j]] = synthesized[j];
-            }
-        }
-
-        Ok(result)
-    }
-
-    fn form_complex_subbands_2d(
+    fn analysis_rows(
         &self,
-        ya_subbands: &Array3<f64>,
-        yb_subbands: &Array3<f64>,
-    ) -> SignalResult<Array3<Complex64>> {
-        let (rows, cols, _) = ya_subbands.dim();
-        let mut complex_subbands = Array3::zeros((rows, cols, 6));
-
-        // Form 6 complex orientations from the 4 real _subbands of each tree
-        // Using specific combinations to get directional selectivity
-
-        // Orientation 1: +15° (approximately)
-        for i in 0..rows {
-            for j in 0..cols {
-                let real = (ya_subbands[[i, j, 1]] + ya_subbands[[i, j, 2]]) / 2.0;
-                let imag = (yb_subbands[[i, j, 1]] + yb_subbands[[i, j, 2]]) / 2.0;
-                complex_subbands[[i, j, 0]] = Complex64::new(real, imag);
-            }
+        image: &Array2<f64>,
+        filters: &WaveletFilters,
+    ) -> SignalResult<(Array2<f64>, Array2<f64>)> {
+        let mut lines = Vec::with_capacity(image.nrows());
+        for row in image.rows() {
+            lines.push(self.analysis(&row.to_vec(), filters)?);
         }
-
-        // Orientation 2: -15°
-        for i in 0..rows {
-            for j in 0..cols {
-                let real = (ya_subbands[[i, j, 1]] - ya_subbands[[i, j, 2]]) / 2.0;
-                let imag = (yb_subbands[[i, j, 1]] - yb_subbands[[i, j, 2]]) / 2.0;
-                complex_subbands[[i, j, 1]] = Complex64::new(real, imag);
-            }
-        }
-
-        // Orientation 3: +45°
-        for i in 0..rows {
-            for j in 0..cols {
-                let real = ya_subbands[[i, j, 1]];
-                let imag = yb_subbands[[i, j, 3]];
-                complex_subbands[[i, j, 2]] = Complex64::new(real, imag);
-            }
-        }
-
-        // Orientation 4: -45°
-        for i in 0..rows {
-            for j in 0..cols {
-                let real = ya_subbands[[i, j, 3]];
-                let imag = yb_subbands[[i, j, 1]];
-                complex_subbands[[i, j, 3]] = Complex64::new(real, imag);
-            }
-        }
-
-        // Orientation 5: +75°
-        for i in 0..rows {
-            for j in 0..cols {
-                let real = (ya_subbands[[i, j, 2]] + ya_subbands[[i, j, 3]]) / 2.0;
-                let imag = (yb_subbands[[i, j, 2]] + yb_subbands[[i, j, 3]]) / 2.0;
-                complex_subbands[[i, j, 4]] = Complex64::new(real, imag);
-            }
-        }
-
-        // Orientation 6: -75°
-        for i in 0..rows {
-            for j in 0..cols {
-                let real = (ya_subbands[[i, j, 2]] - ya_subbands[[i, j, 3]]) / 2.0;
-                let imag = (yb_subbands[[i, j, 2]] - yb_subbands[[i, j, 3]]) / 2.0;
-                complex_subbands[[i, j, 5]] = Complex64::new(real, imag);
-            }
-        }
-
-        Ok(complex_subbands)
-    }
-
-    fn decompose_complex_subbands_2d(
-        &self,
-        complex_subbands: &Array3<Complex64>,
-        ya_ll: &Array2<f64>,
-        yb_ll: &Array2<f64>,
-    ) -> SignalResult<(Array3<f64>, Array3<f64>)> {
-        let (rows, cols, _) = complex_subbands.dim();
-        let mut ya_subbands = Array3::zeros((rows, cols, 4));
-        let mut yb_subbands = Array3::zeros((rows, cols, 4));
-
-        // Set LL _subbands
-        for i in 0..rows {
-            for j in 0..cols {
-                ya_subbands[[i, j, 0]] = ya_ll[[i, j]];
-                yb_subbands[[i, j, 0]] = yb_ll[[i, j]];
-            }
-        }
-
-        // Reconstruct real _subbands from complex orientations
-        // This is the inverse of form_complex_subbands_2d
-
-        for i in 0..rows {
-            for j in 0..cols {
-                // Extract real and imaginary parts from orientations
-                let o1_real = complex_subbands[[i, j, 0]].re;
-                let o1_imag = complex_subbands[[i, j, 0]].im;
-                let o2_real = complex_subbands[[i, j, 1]].re;
-                let o2_imag = complex_subbands[[i, j, 1]].im;
-                let o3_real = complex_subbands[[i, j, 2]].re;
-                let o3_imag = complex_subbands[[i, j, 2]].im;
-                let o4_real = complex_subbands[[i, j, 3]].re;
-                let o4_imag = complex_subbands[[i, j, 3]].im;
-                let _o5_real = complex_subbands[[i, j, 4]].re;
-                let _o5_imag = complex_subbands[[i, j, 4]].im;
-                let _o6_real = complex_subbands[[i, j, 5]].re;
-                let _o6_imag = complex_subbands[[i, j, 5]].im;
-
-                // Reconstruct Tree A _subbands
-                ya_subbands[[i, j, 1]] = o3_real; // Direct from orientation 3
-                ya_subbands[[i, j, 2]] = o1_real + o2_real; // From orientations 1 and 2
-                ya_subbands[[i, j, 3]] = o4_real; // Direct from orientation 4
-
-                // Reconstruct Tree B _subbands
-                yb_subbands[[i, j, 1]] = o4_imag; // From orientation 4 imaginary
-                yb_subbands[[i, j, 2]] = o1_imag + o2_imag; // From orientations 1 and 2
-                yb_subbands[[i, j, 3]] = o3_imag; // From orientation 3 imaginary
-            }
-        }
-
-        Ok((ya_subbands, yb_subbands))
-    }
-
-    fn convolve_downsample(
-        &self,
-        signal: &Array1<f64>,
-        filter: &Array1<f64>,
-    ) -> SignalResult<Array1<f64>> {
-        let _n = signal.len();
-        let m = filter.len();
-
-        // Apply boundary extension
-        let extended = self.extend_signal(signal, m)?;
-
-        // Convolve and downsample
-        let conv_len = extended.len() - m + 1;
-        let mut result = Vec::with_capacity(conv_len / 2);
-
-        for i in (0..conv_len).step_by(2) {
-            let mut sum = 0.0;
-            for j in 0..m {
-                sum += extended[i + j] * filter[m - 1 - j]; // Flip filter
-            }
-            result.push(sum);
-        }
-
-        Ok(Array1::from_vec(result))
-    }
-
-    fn upsample_convolve(
-        &self,
-        signal: &Array1<f64>,
-        filter: &Array1<f64>,
-    ) -> SignalResult<Array1<f64>> {
-        let n = signal.len();
-        let m = filter.len();
-
-        // Upsample by inserting zeros
-        let mut upsampled = vec![0.0; n * 2];
-        for i in 0..n {
-            upsampled[i * 2] = signal[i];
-        }
-
-        // Convolve with synthesis filter
-        let conv_len = upsampled.len() + m - 1;
-        let mut result = vec![0.0; conv_len];
-
-        for i in 0..upsampled.len() {
-            for j in 0..m {
-                if i + j < conv_len {
-                    result[i + j] += upsampled[i] * filter[j];
-                }
-            }
-        }
-
-        Ok(Array1::from_vec(result))
-    }
-
-    fn extend_signal(&self, signal: &Array1<f64>, filterlen: usize) -> SignalResult<Array1<f64>> {
-        let n = signal.len();
-        let ext_len = filterlen - 1;
-
-        match self.config.boundary_mode {
-            BoundaryMode::Symmetric => {
-                let mut extended = Vec::with_capacity(n + 2 * ext_len);
-
-                // Left extension
-                for i in 0..ext_len {
-                    let idx = ext_len - 1 - i;
-                    extended.push(signal[idx.min(n - 1)]);
-                }
-
-                // Original signal
-                extended.extend_from_slice(signal.as_slice().expect("Operation failed"));
-
-                // Right extension
-                for i in 0..ext_len {
-                    let idx = if i < n { n - 1 - i } else { 0 };
-                    extended.push(signal[idx]);
-                }
-
-                Ok(Array1::from_vec(extended))
-            }
-            BoundaryMode::Periodic => {
-                let mut extended = Vec::with_capacity(n + 2 * ext_len);
-
-                // Left extension
-                for i in 0..ext_len {
-                    extended.push(signal[(n - ext_len + i) % n]);
-                }
-
-                // Original signal
-                extended.extend_from_slice(signal.as_slice().expect("Operation failed"));
-
-                // Right extension
-                for i in 0..ext_len {
-                    extended.push(signal[i % n]);
-                }
-
-                Ok(Array1::from_vec(extended))
-            }
-            BoundaryMode::Zero => {
-                let mut extended = vec![0.0; n + 2 * ext_len];
-
-                // Copy original signal to center
-                for i in 0..n {
-                    extended[ext_len + i] = signal[i];
-                }
-
-                Ok(Array1::from_vec(extended))
-            }
-        }
+        let shape = (lines.len(), lines.first().map_or(0, |line| line.0.len()));
+        Ok((
+            Array2::from_shape_fn(shape, |(i, j)| lines[i].0[j]),
+            Array2::from_shape_fn(shape, |(i, j)| lines[i].1[j]),
+        ))
     }
 }
 
-/// Create DTCWT filter banks
-#[allow(dead_code)]
-fn create_dtcwt_filters(_filterset: FilterSet) -> SignalResult<DtcwtFilters> {
-    match _filterset {
-        FilterSet::Kingsbury => {
-            // Kingsbury Q-shift filters (length 10/18)
-            // These provide excellent shift-invariance properties
+fn missing_level() -> SignalError {
+    SignalError::ValueError("The coefficients of a level are missing".to_string())
+}
 
-            // First stage filters (length 10) - properly normalized Kingsbury filters
-            let mut h0a = Array1::from_vec(vec![
-                0.0322231006040782,
-                -0.0126039672622618,
-                -0.0992195435769354,
-                0.2979656756067531,
-                0.8038932174056914,
-                0.4976186676324578,
-                -0.0296270479444703,
-                -0.0756637215080393,
-                0.0062414902127983,
-                0.0125807519990820,
-            ]);
+fn complex(re: &[f64], im: &[f64]) -> Array1<Complex64> {
+    re.iter()
+        .zip(im)
+        .map(|(re, im)| Complex64::new(*re, *im))
+        .collect()
+}
 
-            // Normalize h0a to sum to 1.0
-            let h0a_sum: f64 = h0a.sum();
-            h0a.mapv_inplace(|x| x / h0a_sum);
+/// The filters with two more coefficients, of which `delay` stand in front of the decomposition
+///
+/// The centre of the product of the low passes is at the odd position `length - 1`, whatever the delay is.
+fn delayed(filters: &WaveletFilters, delay: usize) -> WaveletFilters {
+    let pad = |filter: &[f64], front: usize| {
+        let mut result = vec![0.0; filter.len() + 2];
+        result[front..front + filter.len()].copy_from_slice(filter);
+        result
+    };
+    WaveletFilters::new(
+        pad(&filters.dec_lo, delay),
+        pad(&filters.dec_hi, delay),
+        pad(&filters.rec_lo, 2 - delay),
+        pad(&filters.rec_hi, 2 - delay),
+        &filters.family,
+        filters.vanishing_moments,
+    )
+}
 
-            let h1a = Array1::from_vec(vec![
-                0.0125807519990820,
-                -0.0062414902127983,
-                -0.0756637215080393,
-                0.0296270479444703,
-                0.4976186676324578,
-                -0.8038932174056914,
-                0.2979656756067531,
-                0.0992195435769354,
-                -0.0126039672622618,
-                -0.0322231006040782,
-            ]);
-
-            // Second tree filters (Q-shift) - properly normalized
-            let mut h0b = Array1::from_vec(vec![
-                0.0291342686842687,
-                0.0084123025673998,
-                -0.0847750766633936,
-                -0.0625000000000000,
-                0.406_25,
-                0.743_75,
-                0.406_25,
-                -0.0625000000000000,
-                -0.0847750766633936,
-                0.0084123025673998,
-            ]);
-
-            // Normalize h0b to sum to 1.0
-            let h0b_sum: f64 = h0b.sum();
-            h0b.mapv_inplace(|x| x / h0b_sum);
-
-            let h1b = Array1::from_vec(vec![
-                0.0084123025673998,
-                0.0847750766633936,
-                -0.0625000000000000,
-                -0.406_25,
-                0.743_75,
-                -0.406_25,
-                -0.0625000000000000,
-                0.0847750766633936,
-                0.0084123025673998,
-                -0.0291342686842687,
-            ]);
-
-            // Synthesis filters (time-reversed)
-            let g0a = h0a.iter().rev().cloned().collect();
-            let g1a = h1a.iter().rev().cloned().collect();
-            let g0b = h0b.iter().rev().cloned().collect();
-            let g1b = h1b.iter().rev().cloned().collect();
-
-            Ok(DtcwtFilters {
-                h0a,
-                h1a,
-                h0b,
-                h1b,
-                g0a,
-                g1a,
-                g0b,
-                g1b,
-            })
-        }
-        FilterSet::LeGall => {
-            // LeGall 5/3 filters
-            let h0a = Array1::from_vec(vec![
-                -1.0 / 8.0,
-                1.0 / 4.0,
-                3.0 / 4.0,
-                1.0 / 4.0,
-                -1.0 / 8.0,
-            ]);
-            let h1a = Array1::from_vec(vec![1.0 / 2.0, -1.0, 1.0 / 2.0]);
-
-            // For dual-tree, use slightly shifted versions
-            let h0b = Array1::from_vec(vec![
-                -1.0 / 16.0,
-                1.0 / 8.0,
-                5.0 / 8.0,
-                5.0 / 8.0,
-                1.0 / 8.0,
-                -1.0 / 16.0,
-            ]);
-            let h1b = Array1::from_vec(vec![1.0 / 4.0, -1.0 / 2.0, 1.0 / 2.0, -1.0 / 4.0]);
-
-            let g0a = h0a.clone();
-            let g1a = h1a.iter().map(|x| -x).collect();
-            let g0b = h0b.clone();
-            let g1b = h1b.iter().map(|x| -x).collect();
-
-            Ok(DtcwtFilters {
-                h0a,
-                h1a,
-                h0b,
-                h1b,
-                g0a,
-                g1a,
-                g0b,
-                g1b,
-            })
-        }
-        FilterSet::Daubechies97 => {
-            // Daubechies 9/7 filters (used in JPEG 2000)
-            // Analysis filters
-            let h0a = Array1::from_vec(vec![
-                0.0378284555,
-                -0.0238494650,
-                -0.1106244044,
-                0.3774028556,
-                0.8526986790,
-                0.3774028556,
-                -0.1106244044,
-                -0.0238494650,
-                0.0378284555,
-            ]);
-
-            let h1a = Array1::from_vec(vec![
-                -0.0645388826,
-                0.0406894251,
-                0.4180922732,
-                -0.7884856164,
-                0.4180922732,
-                0.0406894251,
-                -0.0645388826,
-            ]);
-
-            // For dual-tree implementation, create shifted versions
-            let h0b = Array1::from_vec(vec![
-                0.0189142278,
-                -0.0119247325,
-                -0.0553122022,
-                0.1887014278,
-                0.4263493395,
-                0.4263493395,
-                0.1887014278,
-                -0.0553122022,
-                -0.0119247325,
-                0.0189142278,
-            ]);
-
-            let h1b = Array1::from_vec(vec![
-                -0.0322694413,
-                0.0203447126,
-                0.2090461366,
-                -0.3942428082,
-                0.2090461366,
-                0.0203447126,
-                -0.0322694413,
-                0.0,
-            ]);
-
-            // Synthesis filters (time-reversed and possibly sign-flipped)
-            let g0a: Array1<f64> = h0a.iter().rev().cloned().collect();
-            let mut g1a: Array1<f64> = h1a.iter().rev().cloned().collect();
-            // Alternate signs for g1
-            for (i, val) in g1a.iter_mut().enumerate() {
-                if i % 2 == 1 {
-                    *val = -*val;
-                }
-            }
-
-            let g0b: Array1<f64> = h0b.iter().rev().cloned().collect();
-            let mut g1b: Array1<f64> = h1b.iter().rev().cloned().collect();
-            // Alternate signs for g1
-            for (i, val) in g1b.iter_mut().enumerate() {
-                if i % 2 == 1 {
-                    *val = -*val;
-                }
-            }
-
-            Ok(DtcwtFilters {
-                h0a,
-                h1a,
-                h0b,
-                h1b,
-                g0a,
-                g1a,
-                g0b,
-                g1b,
-            })
-        }
-        FilterSet::Custom => {
-            // For custom filters, return a simple default implementation
-            // In practice, this would accept user-provided filter coefficients
-            Err(SignalError::ValueError(
-                "Custom filter sets require user-provided coefficients".to_string(),
-            ))
-        }
+/// Inverse of the analysis; `length` values, or all that the coefficients determine
+fn synthesis(
+    low: &[f64],
+    high: &[f64],
+    filters: &WaveletFilters,
+    length: Option<usize>,
+) -> SignalResult<Vec<f64>> {
+    let most = crate::dwt::sample_count(low.len(), filters.rec_lo.len());
+    let length = length.unwrap_or(most);
+    if low.len() != high.len() || length > most {
+        return Err(SignalError::ValueError(format!(
+            "{} and {} coefficients do not determine {length} values",
+            low.len(),
+            high.len()
+        )));
     }
+    let mut result = synthesise(low, high, filters);
+    result.truncate(length);
+    Ok(result)
+}
+
+/// Inverse of `analysis_2d`
+fn synthesis_2d(
+    bands: &[Array2<f64>; 4],
+    columns: &WaveletFilters,
+    rows: &WaveletFilters,
+    shape: Option<(usize, usize)>,
+) -> SignalResult<Array2<f64>> {
+    let merge = |low: &Array2<f64>, high: &Array2<f64>, filters: &WaveletFilters, length| {
+        let mut lines = Vec::with_capacity(low.nrows());
+        for (low, high) in low.rows().into_iter().zip(high.rows()) {
+            lines.push(synthesis(&low.to_vec(), &high.to_vec(), filters, length)?);
+        }
+        let shape = (lines.len(), lines.first().map_or(0, Vec::len));
+        Ok::<_, SignalError>(Array2::from_shape_fn(shape, |(i, j)| lines[i][j]))
+    };
+    let upright = |band: &Array2<f64>| band.t().to_owned();
+    let height = shape.map(|s| s.0);
+    let low = merge(&upright(&bands[0]), &upright(&bands[1]), columns, height)?;
+    let high = merge(&upright(&bands[2]), &upright(&bands[3]), columns, height)?;
+    merge(&upright(&low), &upright(&high), rows, shape.map(|s| s.1))
+}
+
+/// Two complex wavelets of opposite inclination from the values of the trees AA, AB, BA and BB
+///
+/// `(a + i b)(y) (a + i b)(x)` has its spectrum in one quadrant, `(a + i b)(y) (a - i b)(x)` in the next.
+fn to_orientations([aa, ab, ba, bb]: [f64; 4]) -> [Complex64; 2] {
+    let scale = std::f64::consts::FRAC_1_SQRT_2;
+    [
+        Complex64::new(scale * (aa - bb), scale * (ba + ab)),
+        Complex64::new(scale * (aa + bb), scale * (ba - ab)),
+    ]
+}
+
+/// Inverse of `to_orientations`
+fn from_orientations([plus, minus]: [Complex64; 2]) -> [f64; 4] {
+    let scale = std::f64::consts::FRAC_1_SQRT_2;
+    [
+        scale * (minus.re + plus.re),
+        scale * (plus.im - minus.im),
+        scale * (plus.im + minus.im),
+        scale * (minus.re - plus.re),
+    ]
 }
 
 #[cfg(test)]
@@ -954,7 +559,7 @@ mod tests {
             .sum::<f64>()
             / n as f64;
 
-        assert!(mse < 1.0, "Reconstruction error too large: {}", mse); // Relaxed for basic dual-tree implementation
+        assert!(mse < 1e-20, "Reconstruction error too large: {}", mse);
     }
 
     #[test]
@@ -1039,40 +644,108 @@ mod tests {
         }
     }
 
+    /// The low passes sum to sqrt(2) and the high passes to 0, for both trees
     #[test]
     fn test_dtcwt_filters() {
-        let filters = create_dtcwt_filters(FilterSet::Kingsbury).expect("Operation failed");
-
-        // Check filter lengths
-        assert_eq!(filters.h0a.len(), 10);
-        assert_eq!(filters.h1a.len(), 10);
-        assert_eq!(filters.h0b.len(), 10);
-        assert_eq!(filters.h1b.len(), 10);
-
-        // Check filter properties (approximate)
-        let h0a_sum: f64 = filters.h0a.sum();
-        assert_relative_eq!(h0a_sum, 1.0, epsilon = 1e-10);
-
-        let h1a_sum: f64 = filters.h1a.sum();
-        assert!(h1a_sum.abs() < 0.1); // High-pass filters should have near-zero sum
+        for filter_set in [
+            FilterSet::Kingsbury,
+            FilterSet::LeGall,
+            FilterSet::Daubechies97,
+        ] {
+            let config = DtcwtConfig {
+                filter_set,
+                ..Default::default()
+            };
+            let processor = DtcwtProcessor::new(config).expect("processor");
+            for filters in processor.first.iter().chain(&processor.later) {
+                let sum = |filter: &[f64]| filter.iter().sum::<f64>();
+                assert_relative_eq!(sum(&filters.dec_lo), 2.0_f64.sqrt(), epsilon = 1e-12);
+                assert_relative_eq!(sum(&filters.rec_lo), 2.0_f64.sqrt(), epsilon = 1e-12);
+                assert!(sum(&filters.dec_hi).abs() < 1e-12);
+                assert!(sum(&filters.rec_hi).abs() < 1e-12);
+            }
+        }
     }
 
+    /// Waves of one direction appear in the orientation of that name: energy of the six orientations
     #[test]
-    fn test_boundary_extension() {
+    fn test_orientations() {
         let config = DtcwtConfig {
-            boundary_mode: BoundaryMode::Symmetric,
+            num_levels: 3,
             ..Default::default()
         };
-        let processor = DtcwtProcessor::new(config).expect("Operation failed");
+        let processor = DtcwtProcessor::new(config).expect("processor");
+        for (expected, angle) in [18.0, -18.0, 45.0, -45.0, 72.0, -72.0_f64]
+            .iter()
+            .enumerate()
+        {
+            // Crests along (cos, -sin) in x and y, as rows go down; the wave runs across them
+            let (sin, cos) = angle.to_radians().sin_cos();
+            // The larger frequency is in the middle of the high band of the second level
+            let step = 1.1 / f64::max(sin.abs(), cos.abs());
+            let wave = |(i, j): (usize, usize)| (step * (sin * j as f64 + cos * i as f64)).cos();
+            let result = processor
+                .dtcwt_2d_forward(&Array2::from_shape_fn((128, 128), wave))
+                .expect("transform");
+            let level = &result.coefficients[1];
+            let inside = s![12..level.shape()[0] - 12, 12..level.shape()[1] - 12, ..];
+            let level = level.slice(inside);
+            let energy: Vec<f64> = (0..6)
+                .map(|k| {
+                    level
+                        .slice(s![.., .., k])
+                        .iter()
+                        .map(|c| c.norm_sqr())
+                        .sum()
+                })
+                .collect();
+            for (k, other) in energy.iter().enumerate() {
+                assert!(
+                    k == expected || 2.0 * other < energy[expected],
+                    "{angle}: {energy:?}"
+                );
+            }
+            // The magnitude does not follow the phase of the wave, as that of a real wavelet does
+            let own: Vec<f64> = level
+                .slice(s![.., .., expected])
+                .iter()
+                .map(|c| c.norm())
+                .collect();
+            let (low, high) = own
+                .iter()
+                .fold((f64::MAX, 0.0_f64), |(l, h), x| (l.min(*x), h.max(*x)));
+            assert!(low > 0.7 * high, "{angle}: {low} {high}");
+        }
+    }
 
-        let signal = Array1::from_vec(vec![1.0, 2.0, 3.0, 4.0]);
-        let extended = processor
-            .extend_signal(&signal, 6)
-            .expect("Operation failed");
-
-        // Check symmetric extension
-        assert_eq!(extended.len(), 4 + 2 * 5); // original + 2 * (filter_len - 1)
-                                               // Check that boundary extension was applied
-        assert!(extended.len() > signal.len());
+    /// The complex coefficients see positive or negative frequencies only, from the second level on
+    #[test]
+    fn test_wavelets_are_one_sided() {
+        let config = DtcwtConfig {
+            num_levels: 4,
+            ..Default::default()
+        };
+        let processor = DtcwtProcessor::new(config).expect("processor");
+        for level in 1..4 {
+            // Energy for exp(i w n) and exp(-i w n), from the results for cos and sin
+            let w = 2.2 / (1 << level) as f64;
+            let wave = |f: fn(f64) -> f64| (0..512).map(|n| f(w * n as f64)).collect();
+            let cos = processor
+                .dtcwt_1d_forward(&wave(f64::cos))
+                .expect("transform");
+            let sin = processor
+                .dtcwt_1d_forward(&wave(f64::sin))
+                .expect("transform");
+            let pairs = cos.coefficients[level].iter().zip(&sin.coefficients[level]);
+            let (mut up, mut down) = (0.0, 0.0);
+            for (c, s) in pairs.skip(12).take((512 >> (level + 1)) - 12) {
+                up += (c + Complex64::i() * s).norm_sqr();
+                down += (c - Complex64::i() * s).norm_sqr();
+            }
+            assert!(
+                up.min(down) < 0.005 * up.max(down),
+                "level {level}: {up} {down}"
+            );
+        }
     }
 }

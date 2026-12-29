@@ -3,9 +3,8 @@
 // The Kaiser window is a flexible window function with a parameter that controls
 // the trade-off between the main lobe width and side lobe level.
 
-use crate::error::SignalResult;
-use scirs2_special::i0;
-use std::f64::consts::PI;
+use super::families::exponential::modified_bessel_i0 as i0;
+use crate::error::{SignalError, SignalResult};
 
 #[allow(unused_imports)]
 /// Kaiser window.
@@ -53,11 +52,7 @@ pub fn kaiser(m: usize, beta: f64, sym: bool) -> SignalResult<Vec<f64>> {
         let term = 1.0 - k * k;
 
         // Compute the window value
-        let w_val = if term > 0.0 {
-            i0(beta * term.sqrt()) / i0_beta
-        } else {
-            0.0
-        };
+        let w_val = i0(beta * term.max(0.0).sqrt()) / i0_beta;
 
         w.push(w_val);
     }
@@ -68,14 +63,15 @@ pub fn kaiser(m: usize, beta: f64, sym: bool) -> SignalResult<Vec<f64>> {
 /// Kaiser-Bessel derived window.
 ///
 /// The Kaiser-Bessel derived window has more controlled side-lobe behavior
-/// than the standard Kaiser window.
+/// than the standard Kaiser window. The squares of two points at a distance of `m / 2` have the sum
+/// 1, as the modified discrete cosine transform needs it.
 ///
 /// # Arguments
 ///
-/// * `m` - Number of points in the output window
-/// * `beta` - Shape parameter that determines the trade-off between main-lobe width
+/// * `m` - Number of points in the output window (even)
+/// * `beta` - Shape parameter (`pi alpha`) that determines the trade-off between main-lobe width
 ///   and side lobe level
-/// * `sym` - If true, generates a symmetric window, otherwise a periodic window
+/// * `sym` - Must be true: there is no periodic form of this window
 ///
 /// # Returns
 ///
@@ -95,65 +91,26 @@ pub fn kaiser_bessel_derived(m: usize, beta: f64, sym: bool) -> SignalResult<Vec
         return Ok(vec![1.0; m]);
     }
 
-    let (n, needs_trunc) = super::_extend(m, sym);
-
-    // Get the original Kaiser window
-    let kaiser_win = kaiser(n, beta, true)?;
-
-    // Compute the Kaiser-Bessel derived window using Fourier transform
-    let mut w = vec![0.0; n];
-    let _len_half = n / 2;
-
-    // Special handling for even and odd lengths
-    if n % 2 == 0 {
-        // Even
-        for (i, item) in w.iter_mut().enumerate().take(n) {
-            let mut sum = 0.0;
-            // Add DC component
-            sum += kaiser_win[0];
-
-            // Add positive frequencies
-            for j in 1..(n / 2) {
-                let idx = j;
-                if idx < kaiser_win.len() {
-                    let angle = 2.0 * PI * i as f64 * j as f64 / n as f64;
-                    sum += 2.0 * kaiser_win[idx] * angle.cos();
-                }
-            }
-
-            // Add Nyquist
-            if n / 2 < kaiser_win.len() {
-                let angle = PI * i as f64;
-                sum += kaiser_win[n / 2] * angle.cos();
-            }
-
-            *item = if sum > 0.0 {
-                (sum / n as f64).sqrt()
-            } else {
-                0.0
-            };
-        }
-    } else {
-        // Odd
-        for (i, item) in w.iter_mut().enumerate().take(n) {
-            let mut sum = 0.0;
-            // Add all components
-            for j in 0..n {
-                if j < kaiser_win.len() {
-                    let angle = 2.0 * PI * i as f64 * j as f64 / n as f64;
-                    sum += kaiser_win[j] * angle.cos();
-                }
-            }
-
-            *item = if sum > 0.0 {
-                (sum / n as f64).sqrt()
-            } else {
-                0.0
-            };
-        }
+    if !sym || !m.is_multiple_of(2) {
+        return Err(SignalError::ValueError(
+            "The Kaiser-Bessel derived window is only defined for an even length and as a symmetric window".to_string(),
+        ));
     }
 
-    Ok(super::_truncate(w, needs_trunc))
+    // Square roots of the partial sums of a Kaiser window with m / 2 + 1 points
+    let kaiser_win = kaiser(m / 2 + 1, beta, true)?;
+    let total: f64 = kaiser_win.iter().sum();
+    let mut partial = 0.0;
+    let mut w: Vec<f64> = kaiser_win[..m / 2]
+        .iter()
+        .map(|value| {
+            partial += value;
+            (partial / total).sqrt()
+        })
+        .collect();
+    w.extend_from_within(..);
+    w[m / 2..].reverse();
+    Ok(w)
 }
 
 #[cfg(test)]

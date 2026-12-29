@@ -57,7 +57,11 @@ pub mod distributions;
 pub mod distributions_unified;
 
 // Monte Carlo and variance reduction
+pub mod digital_net;
+mod digital_net_table;
+pub mod discrepancy;
 pub mod qmc;
+pub mod radical_inverse;
 pub mod variance_reduction;
 
 // Security and parallel computing

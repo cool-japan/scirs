@@ -92,11 +92,10 @@ fn mat3_transpose(m: &Mat3) -> Mat3 {
     t
 }
 
-// ─── SVD (thin) via Jacobi on the 9×9 normal system ─────────────────────────
+// ─── Null vector by the 9×9 normal system ───────────────────────────────────
 //
 // We only need the right singular vector for the smallest singular value.
 // For the 8-pt algorithm we solve a 9-dim homogeneous system Af = 0.
-// We use the Gram-Schmidt + power iteration approach on A^T A.
 
 /// Compute the right singular vector corresponding to the smallest singular
 /// value of an (n × 9) matrix A.  Returned as a 9-element vector.
@@ -116,103 +115,7 @@ fn right_singular_min(a: &[Vec<f64>]) -> [f64; 9] {
         }
     }
 
-    // Jacobi eigendecomposition of ata (symmetric 9×9).
-    // We want the eigenvector for the smallest eigenvalue.
-    jacobi_min_eigenvec(&ata)
-}
-
-/// One-sided Jacobi eigendecomposition: returns the eigenvector for the
-/// smallest eigenvalue of symmetric 9×9 matrix S.
-fn jacobi_min_eigenvec(s: &[[f64; 9]; 9]) -> [f64; 9] {
-    let n = 9_usize;
-    let mut a = *s;
-    // Accumulate eigenvectors in V (identity initially).
-    let mut v = [[0.0_f64; 9]; 9];
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..n {
-        v[i][i] = 1.0;
-    }
-
-    for _ in 0..100 {
-        // Find off-diagonal element with largest absolute value.
-        let (mut p, mut q, mut max_val) = (0, 1, 0.0_f64);
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..n {
-            for j in i + 1..n {
-                let av = a[i][j].abs();
-                if av > max_val {
-                    max_val = av;
-                    p = i;
-                    q = j;
-                }
-            }
-        }
-        if max_val < 1e-14 {
-            break;
-        }
-
-        let app = a[p][p];
-        let aqq = a[q][q];
-        let apq = a[p][q];
-        let tau = (aqq - app) / (2.0 * apq);
-        let t = if tau >= 0.0 {
-            1.0 / (tau + (1.0 + tau * tau).sqrt())
-        } else {
-            1.0 / (tau - (1.0 + tau * tau).sqrt())
-        };
-        let cos_a = 1.0 / (1.0 + t * t).sqrt();
-        let sin_a = t * cos_a;
-
-        // Apply rotation to a.
-        let new_app = cos_a * cos_a * app - 2.0 * sin_a * cos_a * apq + sin_a * sin_a * aqq;
-        let new_aqq = sin_a * sin_a * app + 2.0 * sin_a * cos_a * apq + cos_a * cos_a * aqq;
-        a[p][p] = new_app;
-        a[q][q] = new_aqq;
-        a[p][q] = 0.0;
-        a[q][p] = 0.0;
-        #[allow(clippy::needless_range_loop)]
-        for r in 0..n {
-            if r != p && r != q {
-                let arp = a[r][p];
-                let arq = a[r][q];
-                a[r][p] = cos_a * arp - sin_a * arq;
-                a[p][r] = a[r][p];
-                a[r][q] = sin_a * arp + cos_a * arq;
-                a[q][r] = a[r][q];
-            }
-        }
-        // Accumulate eigenvectors.
-        #[allow(clippy::needless_range_loop)]
-        for r in 0..n {
-            let vrp = v[r][p];
-            let vrq = v[r][q];
-            v[r][p] = cos_a * vrp - sin_a * vrq;
-            v[r][q] = sin_a * vrp + cos_a * vrq;
-        }
-    }
-
-    // Find index of smallest eigenvalue on diagonal.
-    let min_idx = (0..n)
-        .min_by(|&i, &j| {
-            a[i][i]
-                .partial_cmp(&a[j][j])
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .unwrap_or(0);
-
-    let mut ev = [0.0_f64; 9];
-    #[allow(clippy::needless_range_loop)]
-    for r in 0..n {
-        ev[r] = v[r][min_idx];
-    }
-    // Normalize.
-    let norm: f64 = ev.iter().map(|x| x * x).sum::<f64>().sqrt();
-    if norm > 1e-15 {
-        for x in ev.iter_mut() {
-            *x /= norm;
-        }
-    }
-    ev
+    crate::null_vector::smallest_eigenvector_of(&ata).unwrap_or([f64::NAN; 9])
 }
 
 // ─── 8-point fundamental matrix ──────────────────────────────────────────────

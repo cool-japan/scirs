@@ -41,9 +41,12 @@ fn simple_theilslopes(x: &[f64], y: &[f64]) -> SimpleTheilSlopes {
     };
 
     // Calculate the y-intercept using median values
-    let x_median = x.iter().sum::<f64>() / n as f64;
-    let y_median = y.iter().sum::<f64>() / n as f64;
-    let intercept = y_median - slope * x_median;
+    let median = |values: &[f64]| {
+        let mut sorted = values.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        (sorted[(n - 1) / 2] + sorted[n / 2]) / 2.0
+    };
+    let intercept = median(y) - slope * median(x);
 
     SimpleTheilSlopes { slope, intercept }
 }
@@ -91,7 +94,8 @@ fn simple_ransac(x: &[f64], y: &[f64], threshold: f64, ntrials: usize) -> (f64, 
     let mut rng = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("Operation failed")
-        .as_millis() as u64;
+        .as_millis() as u64
+        % 2147483648;
 
     let mut best_inlier_count = 0;
     let mut best_model = (0.0, 0.0); // (slope, intercept)

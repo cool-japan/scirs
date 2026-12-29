@@ -172,12 +172,12 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Selec
         let d = Array1::<F>::from_elem(d_inner, F::one());
 
         // Delta projection from dt_rank to d_inner
-        let dt_proj = Dense::<F>::new(dt_rank, d_inner, Some("dt_proj"), rng)?;
+        let dt_proj = Dense::<F>::new(dt_rank, d_inner, None, rng)?;
 
         // Projections for B, C, and dt from input
-        let x_proj_b = Dense::<F>::new(d_inner, d_state, Some("x_proj_b"), rng)?;
-        let x_proj_c = Dense::<F>::new(d_inner, d_state, Some("x_proj_c"), rng)?;
-        let x_proj_dt = Dense::<F>::new(d_inner, dt_rank, Some("x_proj_dt"), rng)?;
+        let x_proj_b = Dense::<F>::new(d_inner, d_state, None, rng)?;
+        let x_proj_c = Dense::<F>::new(d_inner, d_state, None, rng)?;
+        let x_proj_dt = Dense::<F>::new(d_inner, dt_rank, None, rng)?;
 
         Ok(Self {
             d_state,
@@ -423,7 +423,7 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + SimdUnifiedOps + NumAssign
         let dt_rank = config.get_dt_rank();
 
         // Input projection: d_model -> d_inner * 2 (for x and z branches)
-        let in_proj = Dense::<F>::new(config.d_model, d_inner * 2, Some("in_proj"), rng)?;
+        let in_proj = Dense::<F>::new(config.d_model, d_inner * 2, None, rng)?;
 
         // 1D causal convolution
         let conv1d = Conv1D::new(d_inner, config.d_conv, rng)?;
@@ -432,7 +432,7 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + SimdUnifiedOps + NumAssign
         let ssm = SelectiveSSM::new(d_inner, config.d_state, dt_rank, rng)?;
 
         // Output projection
-        let out_proj = Dense::<F>::new(d_inner, config.d_model, Some("out_proj"), rng)?;
+        let out_proj = Dense::<F>::new(d_inner, config.d_model, None, rng)?;
 
         // Layer norm
         let mut rng = scirs2_core::random::rngs::SmallRng::from_seed([42; 32]);
@@ -577,12 +577,7 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + SimdUnifiedOps + NumAssign
 
         // Optional classifier
         let classifier = if let Some(num_classes) = config.num_classes {
-            Some(Dense::<F>::new(
-                config.d_model,
-                num_classes,
-                Some("classifier"),
-                rng,
-            )?)
+            Some(Dense::<F>::new(config.d_model, num_classes, None, rng)?)
         } else {
             None
         };

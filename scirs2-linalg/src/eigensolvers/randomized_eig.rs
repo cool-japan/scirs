@@ -98,7 +98,7 @@ pub fn randomized_eig_symmetric(
     let b = project_symmetric(a, &q, k, n);
 
     // Step 3: Solve small eigenproblem B C = C Λ via Jacobi
-    let (b_evals, b_evecs) = jacobi_eig_small(&b, k)?;
+    let (b_evals, b_evecs) = crate::nested::eigh(&b, k)?;
 
     // Step 4: Reconstruct eigenvectors: v_j = Q * c_j
     // q is stored as: q[col_idx][row_idx] — q[j] is the j-th basis vector of length n
@@ -281,96 +281,6 @@ fn project_symmetric(a: &[Vec<f64>], q: &[Vec<f64>], k: usize, n: usize) -> Vec<
 // ---------------------------------------------------------------------------
 // Small symmetric eigensolver: Jacobi
 // ---------------------------------------------------------------------------
-
-fn jacobi_eig_small(a: &[Vec<f64>], n: usize) -> LinalgResult<(Vec<f64>, Vec<Vec<f64>>)> {
-    let max_sweeps = 200;
-    let tol = 1e-13;
-
-    let mut mat: Vec<Vec<f64>> = a.to_vec();
-    // evecs[j] = j-th column of eigenvector matrix, length n
-    let mut evecs: Vec<Vec<f64>> = (0..n)
-        .map(|j| {
-            let mut col = vec![0.0f64; n];
-            col[j] = 1.0;
-            col
-        })
-        .collect();
-
-    for _sweep in 0..max_sweeps {
-        let mut max_off = 0.0f64;
-        let mut p = 0usize;
-        let mut q_idx = 1usize;
-        for (i, mat_i) in mat.iter().enumerate().take(n) {
-            for (j, &mat_ij) in mat_i.iter().enumerate().take(n).skip(i + 1) {
-                let v = mat_ij.abs();
-                if v > max_off {
-                    max_off = v;
-                    p = i;
-                    q_idx = j;
-                }
-            }
-        }
-        if max_off < tol {
-            break;
-        }
-
-        let theta = (mat[q_idx][q_idx] - mat[p][p]) / (2.0 * mat[p][q_idx]);
-        let sign_t = if theta >= 0.0 { 1.0_f64 } else { -1.0_f64 };
-        let t = sign_t / (theta.abs() + (1.0 + theta * theta).sqrt());
-        let c = 1.0 / (1.0 + t * t).sqrt();
-        let s = t * c;
-
-        let app = mat[p][p];
-        let aqq = mat[q_idx][q_idx];
-        let apq = mat[p][q_idx];
-
-        mat[p][p] = app - t * apq;
-        mat[q_idx][q_idx] = aqq + t * apq;
-        mat[p][q_idx] = 0.0;
-        mat[q_idx][p] = 0.0;
-
-        for (r, mat_r) in mat.iter_mut().enumerate().take(n) {
-            if r != p && r != q_idx {
-                let arp = mat_r[p];
-                let arq = mat_r[q_idx];
-                mat_r[p] = c * arp - s * arq;
-                mat_r[q_idx] = s * arp + c * arq;
-            }
-        }
-        // Symmetrize
-        {
-            let col_p: Vec<f64> = (0..n).map(|r| mat[r][p]).collect();
-            let col_q: Vec<f64> = (0..n).map(|r| mat[r][q_idx]).collect();
-            for r in 0..n {
-                if r != p && r != q_idx {
-                    mat[p][r] = col_p[r];
-                    mat[q_idx][r] = col_q[r];
-                }
-            }
-        }
-
-        // Update eigenvectors
-        {
-            let (left, right) = evecs.split_at_mut(q_idx);
-            let ep = &mut left[p];
-            let eq = &mut right[0];
-            for (vp, vq) in ep.iter_mut().zip(eq.iter_mut()) {
-                let old_p = *vp;
-                let old_q = *vq;
-                *vp = c * old_p - s * old_q;
-                *vq = s * old_p + c * old_q;
-            }
-        }
-    }
-
-    let mut pairs: Vec<(f64, Vec<f64>)> = (0..n).map(|i| (mat[i][i], evecs[i].clone())).collect();
-    pairs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-
-    let evals: Vec<f64> = pairs.iter().map(|(e, _)| *e).collect();
-    let evecs_sorted: Vec<Vec<f64>> = pairs.into_iter().map(|(_, v)| v).collect();
-
-    Ok((evals, evecs_sorted))
-}
 
 // ---------------------------------------------------------------------------
 // Simple LCG random number generator

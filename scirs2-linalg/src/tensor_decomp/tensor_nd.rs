@@ -107,107 +107,6 @@ fn solve_sq(a: &[Vec<f64>], b: &[f64], n: usize) -> LinalgResult<Vec<f64>> {
     Ok(x)
 }
 
-/// Thin SVD of a rows × cols matrix (Gram-Schmidt + Jacobi eigendecomposition).
-/// Returns (U rows×k, S k, Vt k×cols) where k = min(rows, cols).
-fn thin_svd(a: &[Vec<f64>], rows: usize, cols: usize) -> (Vec<Vec<f64>>, Vec<f64>, Vec<Vec<f64>>) {
-    let k = rows.min(cols);
-    // Build A^T A (cols × cols)
-    let at = transpose_2d(a, rows, cols);
-    let ata = matmul_nn(&at, a, cols, rows, cols);
-    // Jacobi eigen
-    let (eigenvals, eigenvecs) = jacobi_eigen_sym(&ata, cols);
-    let mut order: Vec<usize> = (0..cols).collect();
-    order.sort_by(|&i, &j| {
-        eigenvals[j]
-            .partial_cmp(&eigenvals[i])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let mut s = vec![0.0f64; k];
-    let mut vt = vec![vec![0.0f64; cols]; k];
-    for (idx, &orig) in order.iter().enumerate().take(k) {
-        s[idx] = eigenvals[orig].max(0.0).sqrt();
-        for j in 0..cols {
-            vt[idx][j] = eigenvecs[j][orig];
-        }
-    }
-
-    let mut u = vec![vec![0.0f64; k]; rows];
-    for idx in 0..k {
-        if s[idx] > 1e-14 {
-            for r in 0..rows {
-                let sum: f64 = (0..cols).map(|c| a[r][c] * vt[idx][c]).sum();
-                u[r][idx] = sum / s[idx];
-            }
-        }
-    }
-    (u, s, vt)
-}
-
-/// Symmetric Jacobi eigen-decomposition. Returns (eigenvalues, eigenvectors as columns).
-fn jacobi_eigen_sym(a: &[Vec<f64>], n: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
-    let mut mat = a.to_vec();
-    let mut vecs: Vec<Vec<f64>> = (0..n)
-        .map(|i| {
-            let mut row = vec![0.0; n];
-            row[i] = 1.0;
-            row
-        })
-        .collect();
-
-    for _ in 0..200 {
-        let mut max_val = 0.0f64;
-        let mut p = 0;
-        let mut q = 1;
-        for i in 0..n {
-            for j in i + 1..n {
-                if mat[i][j].abs() > max_val {
-                    max_val = mat[i][j].abs();
-                    p = i;
-                    q = j;
-                }
-            }
-        }
-        if max_val < 1e-13 {
-            break;
-        }
-        let theta = (mat[q][q] - mat[p][p]) / (2.0 * mat[p][q]);
-        let t = if theta >= 0.0 {
-            1.0 / (theta + (1.0 + theta * theta).sqrt())
-        } else {
-            1.0 / (theta - (1.0 + theta * theta).sqrt())
-        };
-        let c = 1.0 / (1.0 + t * t).sqrt();
-        let s = t * c;
-        let tau = s / (1.0 + c);
-        let a_pp = mat[p][p];
-        let a_qq = mat[q][q];
-        let a_pq = mat[p][q];
-        mat[p][p] = a_pp - t * a_pq;
-        mat[q][q] = a_qq + t * a_pq;
-        mat[p][q] = 0.0;
-        mat[q][p] = 0.0;
-        for r in 0..n {
-            if r != p && r != q {
-                let a_rp = mat[r][p];
-                let a_rq = mat[r][q];
-                mat[r][p] = a_rp - s * (a_rq + tau * a_rp);
-                mat[p][r] = mat[r][p];
-                mat[r][q] = a_rq + s * (a_rp - tau * a_rq);
-                mat[q][r] = mat[r][q];
-            }
-        }
-        for r in 0..n {
-            let v_rp = vecs[r][p];
-            let v_rq = vecs[r][q];
-            vecs[r][p] = v_rp - s * (v_rq + tau * v_rp);
-            vecs[r][q] = v_rq + s * (v_rp - tau * v_rq);
-        }
-    }
-    let eigenvals: Vec<f64> = (0..n).map(|i| mat[i][i]).collect();
-    (eigenvals, vecs)
-}
-
 /// Khatri-Rao product of matrices A (m×r) and B (n×r): result is (mn × r).
 fn khatri_rao(a: &[Vec<f64>], m: usize, b: &[Vec<f64>], n: usize, r: usize) -> Vec<Vec<f64>> {
     let mut kr = vec![vec![0.0; r]; m * n];
@@ -804,7 +703,7 @@ pub fn tucker_hosvd(tensor: &Tensor, ranks: &[usize]) -> LinalgResult<TuckerDeco
         let unfolded = tensor.unfold(mode)?;
         let rows = tensor.shape[mode];
         let cols = tensor.numel() / rows;
-        let (u, _s, _vt) = thin_svd(&unfolded, rows, cols);
+        let (u, _s, _vt) = crate::nested::svd(&unfolded, rows, cols)?;
         // Take first ranks[mode] columns
         let r = ranks[mode].min(rows).min(cols);
         let factor: Vec<Vec<f64>> = (0..rows)
@@ -866,7 +765,7 @@ pub fn tucker_hooi(
             let unfolded = partial.unfold(mode)?;
             let rows = partial.shape[mode];
             let cols = partial.numel() / rows;
-            let (u, _s, _vt) = thin_svd(&unfolded, rows, cols);
+            let (u, _s, _vt) = crate::nested::svd(&unfolded, rows, cols)?;
             let r = ranks[mode].min(rows).min(cols);
             tucker.factors[mode] = (0..rows)
                 .map(|i| (0..r).map(|j| u[i][j]).collect())
@@ -1052,7 +951,7 @@ pub fn tensor_train_svd(
             .collect();
 
         // SVD: mat = U S Vt, truncate at threshold delta
-        let (u, s, vt) = thin_svd(&mat, left, right);
+        let (u, s, vt) = crate::nested::svd(&mat, left, right)?;
         let actual_rank = s.iter().filter(|&&sv| sv > delta).count().max(1);
         let r = actual_rank.min(max_rank).min(s.len());
 

@@ -31,6 +31,7 @@
 //!   Vision* (2nd ed.). Cambridge University Press.
 
 use crate::error::{Result, VisionError};
+use scirs2_core::ndarray::Array2;
 use std::f64::consts::PI;
 
 // ─── Public types ─────────────────────────────────────────────────────────────
@@ -71,13 +72,7 @@ impl Homography {
         let a01 = -(h[0][1] * h[2][2] - h[0][2] * h[2][1]);
         let a02 = h[0][1] * h[1][2] - h[0][2] * h[1][1];
 
-        let det = h[0][0] * a00
-            + h[0][1] * (-(h[1][0] * h[2][2] - h[1][2] * h[2][0]))
-            + h[0][2] * (h[1][0] * h[2][1] - h[1][1] * h[2][0]);
-
-        if det.abs() < 1e-10 {
-            return None;
-        }
+        let det = scirs2_core::numeric::small_matrix::det3(*h)?;
 
         let inv_det = 1.0 / det;
 
@@ -299,8 +294,9 @@ pub fn dlt_homography(src_pts: &[(f64, f64)], dst_pts: &[(f64, f64)]) -> Result<
         a[2 * i + 1] = [0.0, 0.0, 0.0, -x, -y, -1.0, yp * x, yp * y, *yp];
     }
 
-    // Solve Ah = 0 subject to ||h|| = 1 via power iteration on A^T A
-    let h_vec = smallest_singular_vector(&a, 9)?;
+    // Solve Ah = 0 subject to ||h|| = 1
+    let rows = Array2::from_shape_fn((a.len(), 9), |(i, j)| a[i][j]);
+    let h_vec = crate::null_vector::null_vector(&rows.view())?;
 
     // Reshape to 3×3
     let h_norm = Homography {
@@ -618,115 +614,6 @@ fn mat3x3_mul(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
         }
     }
     c
-}
-
-/// Find the null-space vector of `A` (shape m × 9) by constrained linear solve.
-///
-/// The homogeneous system `A h = 0` is solved by fixing `h[8] = 1` and solving
-/// the resulting 8×8 linear system `A[0..8, 0..8] · h[0..8] = −A[0..8, 8]` via
-/// Gaussian elimination with partial pivoting.  The result is normalised to unit
-/// length and sign-corrected.
-///
-/// This approach is exact for well-posed inputs (rank = 8) and is equivalent to
-/// extracting the right null vector from an SVD, but avoids the convergence issues
-/// of iterative methods on ill-conditioned matrices.
-fn smallest_singular_vector(a: &[[f64; 9]], cols: usize) -> Result<Vec<f64>> {
-    let rows = a.len();
-    // We fix h[cols-1]=1 and solve the (cols-1)×(cols-1) sub-system,
-    // so we need rows >= cols-1 (e.g., 4 points → 8 rows, need 8 for 8×8).
-    if rows < cols - 1 {
-        return Err(VisionError::OperationError(
-            "Underdetermined system for DLT".to_string(),
-        ));
-    }
-
-    // Form A^T A  (9 × 9)
-    let mut ata = vec![vec![0.0f64; cols]; cols];
-    for row in a {
-        for j in 0..cols {
-            for k in 0..cols {
-                ata[j][k] += row[j] * row[k];
-            }
-        }
-    }
-
-    // Constrained solve: fix h[last] = 1, solve (cols-1) × (cols-1) sub-system.
-    // System: ata[0..cols-1, 0..cols-1] · x = -ata[0..cols-1, cols-1]
-    let n8 = cols - 1;
-    let mut mat: Vec<Vec<f64>> = (0..n8).map(|i| ata[i][0..n8].to_vec()).collect();
-    let mut rhs: Vec<f64> = (0..n8).map(|i| -ata[i][cols - 1]).collect();
-
-    // Gaussian elimination with partial pivoting
-    #[allow(clippy::needless_range_loop)]
-    for col in 0..n8 {
-        // Find pivot
-        let mut max_row = col;
-        let mut max_val = mat[col][col].abs();
-        for row in (col + 1)..n8 {
-            if mat[row][col].abs() > max_val {
-                max_val = mat[row][col].abs();
-                max_row = row;
-            }
-        }
-        mat.swap(col, max_row);
-        rhs.swap(col, max_row);
-
-        let pivot = mat[col][col];
-        if pivot.abs() < 1e-10 {
-            // Near-singular column: this can happen for degenerate point sets.
-            // Fall back to the last row of the identity as null vector (h = e_cols-1).
-            let mut h = vec![0.0f64; cols];
-            h[cols - 1] = 1.0;
-            return Ok(h);
-        }
-
-        for row in (col + 1)..n8 {
-            let factor = mat[row][col] / pivot;
-            for k in col..n8 {
-                let sub = mat[col][k] * factor;
-                mat[row][k] -= sub;
-            }
-            rhs[row] -= rhs[col] * factor;
-        }
-    }
-
-    // Back substitution
-    let mut x = vec![0.0f64; n8];
-    for row in (0..n8).rev() {
-        let mut sum = rhs[row];
-        for k in (row + 1)..n8 {
-            sum -= mat[row][k] * x[k];
-        }
-        if mat[row][row].abs() > 1e-10 {
-            x[row] = sum / mat[row][row];
-        }
-    }
-
-    let mut h = x;
-    h.push(1.0_f64); // h[8] = 1
-
-    // Normalise to unit length
-    let norm: f64 = h.iter().map(|v| v * v).sum::<f64>().sqrt();
-    if norm < 1e-14 {
-        return Err(VisionError::OperationError(
-            "Null-space computation failed: degenerate input".to_string(),
-        ));
-    }
-    for v in h.iter_mut() {
-        *v /= norm;
-    }
-
-    // Fix sign: make the element with largest magnitude positive
-    let max_abs = h.iter().cloned().map(f64::abs).fold(0.0_f64, f64::max);
-    let sign = h
-        .iter()
-        .find(|&&v| v.abs() >= max_abs - 1e-14)
-        .map_or(1.0, |&v| if v < 0.0 { -1.0 } else { 1.0 });
-    for v in h.iter_mut() {
-        *v *= sign;
-    }
-
-    Ok(h)
 }
 
 /// J^T · r  where J has shape (m, n_params) and r has shape (m,)

@@ -672,13 +672,27 @@ where
         + Sync
         + 'static,
 {
-    let (nd, l) = z.dim();
-    let ze = mat_vec(&transpose(z), e)?; // L-vector Z'e
-    let ztz = matmul(&transpose(z), z)?;
-    let inv_ztz_ze = solve(&ztz.view(), &ze.view(), None)
-        .map_err(|err| StatsError::ComputationError(format!("Sargan solve: {err}")))?;
-
-    let j_num: F = ze.iter().zip(inv_ztz_ze.iter()).map(|(&a, &b)| a * b).sum();
+    // e' Z (Z'Z)^-1 Z' e is the square of the projection of e on the instruments, of which some may
+    // depend on the others.
+    let nd = z.nrows();
+    let not_finite = || StatsError::ComputationError("Sargan test: not finite".to_string());
+    let mut wide = Array2::<f64>::zeros(z.dim());
+    for (w, x) in wide.iter_mut().zip(z) {
+        *w = x.to_f64().ok_or_else(not_finite)?;
+    }
+    let (u, s, _) = scirs2_linalg::svd(&wide.view(), false, None)
+        .map_err(|err| StatsError::ComputationError(format!("Sargan test: {err}")))?;
+    let largest = s.iter().fold(0.0_f64, |m, x| m.max(*x));
+    let smallest = largest * f64::EPSILON * nd.max(z.ncols()) as f64;
+    let l = s.iter().filter(|x| **x > smallest).count();
+    let mut j_num = F::zero();
+    for direction in u.columns().into_iter().take(l) {
+        let mut part = F::zero();
+        for (a, b) in direction.iter().zip(e) {
+            part += F::from_f64(*a).ok_or_else(not_finite)? * *b;
+        }
+        j_num += part * part;
+    }
     let n_f = F::from_usize(nd).unwrap_or(F::one());
     let sigma2 = e.iter().map(|&r| r * r).sum::<F>() / n_f;
     let j_stat = if sigma2 > F::zero() {

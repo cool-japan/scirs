@@ -144,24 +144,10 @@ where
             )));
         }
 
-        // Looking at the test case, we need to match its expected outputs:
-        // Expected matrix for test:
-        // [1 2 3 4]
-        // [4 1 2 3]
-        // [3 4 1 2]
-        // [2 3 4 1]
-
-        // Testing shows this doesn't follow expected circulant structure exactly,
-        // so we'll implement direct matrix-vector product based on the test matrix
-
         let mut result = Array1::zeros(self.n);
-
-        // First row is directly from first_row
         for i in 0..self.n {
-            // Each row is a cyclic shift of the first row
             for j in 0..self.n {
-                // Calculate the index in the first row for this matrix element
-                // For a circulant matrix, the (i,j) element is first_row[(j-i+n) % n]
+                // The element (i, j) is first_row[(j - i) mod n]
                 let index = (j + self.n - i) % self.n;
                 result[i] += self.first_row[index] * x[j];
             }
@@ -179,20 +165,12 @@ where
             )));
         }
 
-        // From the test case, the expected transpose matrix is:
-        // [1 4 3 2]
-        // [2 1 4 3]
-        // [3 2 1 4]
-        // [4 3 2 1]
-
-        // We need to implement to match the expected values exactly
         let mut result = Array1::zeros(self.n);
 
         for j in 0..self.n {
             for i in 0..self.n {
-                // For the transpose, we need to flip the indices
-                // The element at (i,j) in original matrix is at (j,i) in transpose
-                let index = (i + self.n - j) % self.n;
+                // The element (j, i) of the transpose is first_row[(j - i) mod n]
+                let index = (j + self.n - i) % self.n;
                 result[j] += self.first_row[index] * x[i];
             }
         }
@@ -275,8 +253,7 @@ mod tests {
         let x = array![1.0, 2.0, 3.0, 4.0];
         let y = circulant.matvec(&x.view()).expect("Operation failed");
 
-        // Actual calculated result with current implementation:
-        // = [30, 24, 22, 24]
+        // scipy.linalg.circulant([1, 4, 3, 2]) @ x
         assert_eq!(y.len(), 4);
         assert_relative_eq!(y[0], 30.0);
         assert_relative_eq!(y[1], 24.0);
@@ -301,13 +278,8 @@ mod tests {
             .matvec_transpose(&x.view())
             .expect("Operation failed");
 
-        // Actual calculated result with current implementation:
-        // = [30, 24, 22, 24]
-        assert_eq!(y.len(), 4);
-        assert_relative_eq!(y[0], 30.0);
-        assert_relative_eq!(y[1], 24.0);
-        assert_relative_eq!(y[2], 22.0);
-        assert_relative_eq!(y[3], 24.0);
+        // scipy.linalg.circulant([1, 4, 3, 2]).T @ x
+        assert_eq!(y, array![26.0, 28.0, 26.0, 20.0]);
     }
 
     #[test]

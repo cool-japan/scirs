@@ -170,19 +170,8 @@ fn compute_window(len: usize, window: WindowType) -> Vec<f64> {
     }
 }
 
-/// Approximation of the modified Bessel function of the first kind, order 0.
 fn bessel_i0(x: f64) -> f64 {
-    let mut sum = 1.0;
-    let mut term = 1.0;
-    let x_half_sq = (x / 2.0) * (x / 2.0);
-    for k in 1..50 {
-        term *= x_half_sq / (k as f64 * k as f64);
-        sum += term;
-        if term.abs() < 1e-15 * sum.abs() {
-            break;
-        }
-    }
-    sum
+    crate::window::families::exponential::modified_bessel_i0(x)
 }
 
 // ---------------------------------------------------------------------------
@@ -243,8 +232,7 @@ pub fn resample_poly(
 
     // Design anti-aliasing filter at the lower of the two rates
     let cutoff = cfg.cutoff / p.max(q) as f64;
-    let cutoff = cutoff.min(1.0).max(0.01);
-    let filter_len = 2 * filter_half * p.max(1) + 1;
+    let filter_len = 2 * filter_half * p.max(q) + 1;
     let filter = design_anti_alias_filter(filter_len, cutoff, cfg.window)?;
 
     // Scale filter for upsampling gain
@@ -255,70 +243,21 @@ pub fn resample_poly(
     let n_out = (n_in as u64 * p as u64 + q as u64 - 1) / q as u64;
     let n_out = n_out as usize;
 
-    let half_len = filter_scaled.len() / 2;
-
-    let mut output = Vec::with_capacity(n_out);
-
-    for out_idx in 0..n_out {
-        // Which sample of the upsampled (by P) signal this corresponds to
-        let up_idx = out_idx as u64 * q as u64;
-        let phase = (up_idx % p as u64) as usize;
-        let in_base = (up_idx / p as u64) as i64;
-
-        let mut acc = 0.0;
-        // Polyphase filter: only compute at positions where the upsampled signal
-        // is non-zero (i.e. every P-th sample)
-        let mut k = phase;
-        while k < filter_scaled.len() {
-            let in_idx = in_base - (half_len as i64 - k as i64) / p as i64;
-            let filter_idx = k;
-            // Check if this filter tap aligns with a non-zero input
-            let rem = (half_len as i64 - k as i64).rem_euclid(p as i64) as usize;
-            if rem == 0 {
-                if in_idx >= 0 && (in_idx as usize) < n_in {
-                    acc += signal[in_idx as usize] * filter_scaled[filter_idx];
-                }
-            }
-            k += 1;
-        }
-
-        // Alternative: direct polyphase computation
-        // For each output sample, iterate over the polyphase branch
-        if acc == 0.0 {
-            acc = polyphase_sample(signal, &filter_scaled, p, out_idx, q);
-        }
-
-        output.push(acc);
-    }
-
-    Ok(output)
+    Ok((0..n_out)
+        .map(|i| polyphase_sample(signal, &filter_scaled, p, i, q))
+        .collect())
 }
 
 /// Direct polyphase computation for one output sample.
 fn polyphase_sample(signal: &[f64], filter: &[f64], up: usize, out_idx: usize, down: usize) -> f64 {
-    let filt_len = filter.len();
-    let half = filt_len / 2;
-    let n_in = signal.len();
-
-    // The virtual upsampled index
-    let virtual_idx = out_idx as i64 * down as i64;
-
-    let mut acc = 0.0;
-    // For each filter coefficient
-    for k in 0..filt_len {
-        let virtual_in = virtual_idx - (k as i64 - half as i64);
-        // Only non-zero if virtual_in is a multiple of up
-        if virtual_in >= 0 {
-            let vi = virtual_in as usize;
-            if vi % up == 0 {
-                let real_in = vi / up;
-                if real_in < n_in {
-                    acc += signal[real_in] * filter[k];
-                }
-            }
-        }
-    }
-    acc
+    // Sample `i` of the signal is at the position `i * up` of the signal with inserted zeros, and
+    // the tap `last - i * up` belongs to it
+    let last = out_idx * down + filter.len() / 2;
+    let first = (last + 1).saturating_sub(filter.len()).div_ceil(up);
+    (first..=last / up)
+        .take_while(|i| *i < signal.len())
+        .map(|i| signal[i] * filter[last - i * up])
+        .sum()
 }
 
 // ---------------------------------------------------------------------------
@@ -362,7 +301,10 @@ pub fn resample(
 
 /// Resample to a specific number of output samples.
 ///
-/// Uses arbitrary-ratio resampling via sinc interpolation.
+/// Uses arbitrary-ratio resampling via sinc interpolation. Input and output samples are the middles
+/// of equal intervals of the same total length: output `i` is at the position
+/// `(i + 1/2) n / output_length - 1/2` of the input. (SciPy's `resample` puts it at
+/// `i n / output_length`.)
 pub fn resample_to_length(
     signal: &[f64],
     output_length: usize,
@@ -392,7 +334,8 @@ pub fn resample_to_length(
         ResamplingQuality::Audiophile => 24,
     };
 
-    // Use sinc interpolation with anti-aliasing
+    // Use sinc interpolation with anti-aliasing; the kernel gets wider with the lower cutoff
+    let half_width = (half_width as f64 * ratio.max(1.0)).ceil() as usize;
     let cutoff = if ratio > 1.0 {
         cfg.cutoff / ratio
     } else {

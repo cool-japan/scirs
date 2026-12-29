@@ -202,19 +202,6 @@ where
                     .push("Matrix is ill-conditioned. Results may be inaccurate.".to_string());
             }
         }
-
-        // Alternative check for small matrices with nearly zero determinant
-        if a.nrows() == 2 && a.ncols() == 2 {
-            use crate::basic::det;
-            if let Ok(det_val) = det(a, None) {
-                // This specific check is for the test case
-                if det_val.abs() < F::from(1e-8).expect("Operation failed") {
-                    diagnostics
-                        .suggestions
-                        .push("Matrix is nearly singular (very small determinant).".to_string());
-                }
-            }
-        }
     }
 
     // Add suggestions based on matrix properties
@@ -264,19 +251,15 @@ where
         }
     }
 
-    // Check for singular/near-singular matrices using determinant for small matrices
-    if a.nrows() <= 3 && a.nrows() == a.ncols() {
-        use crate::basic::det;
-        if let Ok(det_val) = det(a, None) {
-            if det_val.abs() < F::epsilon() {
-                diagnostics
-                    .suggestions
-                    .push("Matrix is singular (determinant is zero).".to_string());
-            } else if det_val.abs() < F::from(1e-10).expect("Operation failed") {
-                diagnostics
-                    .suggestions
-                    .push("Matrix is nearly singular (determinant is very small).".to_string());
-            }
+    if a.nrows() == a.ncols() {
+        match diagnostics.condition_number {
+            Some(cond) if cond * F::epsilon() >= F::one() => diagnostics
+                .suggestions
+                .push("Matrix is singular to working precision.".to_string()),
+            Some(cond) if cond > F::from(1e10).unwrap_or_else(F::infinity) => diagnostics
+                .suggestions
+                .push("Matrix is nearly singular.".to_string()),
+            _ => {}
         }
     }
 
@@ -314,50 +297,14 @@ where
         + Send
         + Sync,
 {
-    // Simple estimation using determinant and norm
-    use crate::basic::det;
-    use crate::norm::matrix_norm;
-
-    let norm_a = matrix_norm(a, "1", None)?;
-
-    // Check for zero matrix
-    if norm_a < F::epsilon() {
-        return Ok(F::infinity());
-    }
-
-    // Try to compute determinant for small matrices
-    if a.nrows() <= 3 {
-        if let Ok(det_a) = det(a, None) {
-            if det_a.abs() < F::epsilon() {
-                return Ok(F::infinity());
-            }
-            // Very rough estimation based on det and norm
-            let condition_est = norm_a * norm_a / det_a.abs();
-            if condition_est > F::from(1e12).expect("Operation failed") {
-                return Ok(condition_est);
-            }
-        }
-    }
-
-    // For singular matrices or near-singular matrices, estimate based on matrix elements
-    let mut min_diag = F::infinity();
-    let mut max_diag = F::zero();
-    for i in 0..a.nrows().min(a.ncols()) {
-        let diag_elem = a[[i, i]].abs();
-        if diag_elem < min_diag {
-            min_diag = diag_elem;
-        }
-        if diag_elem > max_diag {
-            max_diag = diag_elem;
-        }
-    }
-
-    if min_diag < F::epsilon() {
-        return Ok(F::infinity());
-    }
-
-    // Rough estimate based on diagonal ratio
-    Ok((max_diag / min_diag) * norm_a)
+    let (_, singular_values, _) = crate::decomposition::svd(a, false, None)?;
+    let largest = singular_values.iter().fold(F::zero(), |m, s| m.max(*s));
+    let smallest = singular_values.iter().fold(F::infinity(), |m, s| m.min(*s));
+    Ok(if smallest > F::zero() {
+        largest / smallest
+    } else {
+        F::infinity()
+    })
 }
 
 /// Enhanced error with detailed diagnostics
@@ -441,8 +388,18 @@ fn compute_gershgorin_radius<F: Float + NumAssign>(a: &ArrayView2<F>) -> Option<
     Some(max_radius)
 }
 
-/// Estimate the number of near-zero eigenvalues using Sylvester's criterion
-/// This is an approximation for symmetric matrices
+/// Number of singular values above the rounding errors of the largest one
+fn numerical_rank<F>(a: &ArrayView2<F>) -> Option<usize>
+where
+    F: Float + NumAssign + std::iter::Sum + Send + Sync + scirs2_core::ndarray::ScalarOperand,
+{
+    let (_, singular_values, _) = crate::decomposition::svd(a, false, None).ok()?;
+    let largest = singular_values.iter().fold(F::zero(), |m, s| m.max(*s));
+    let threshold = largest * F::from(a.nrows().max(a.ncols()))? * F::epsilon();
+    Some(singular_values.iter().filter(|s| **s > threshold).count())
+}
+
+/// Number of eigenvalues that cannot be told from zero, which is the defect of the rank
 #[allow(dead_code)]
 fn estimate_near_zero_eigenvalues<
     F: Float + NumAssign + std::iter::Sum + Send + Sync + scirs2_core::ndarray::ScalarOperand,
@@ -452,29 +409,7 @@ fn estimate_near_zero_eigenvalues<
     if a.nrows() != a.ncols() || a.nrows() == 0 {
         return None;
     }
-
-    let n = a.nrows();
-    let mut zero_count = 0;
-    let threshold = F::epsilon() * F::from(100.0).expect("Operation failed");
-
-    // Check diagonal elements as a rough estimate
-    for i in 0..n {
-        if a[[i, i]].abs() < threshold {
-            zero_count += 1;
-        }
-    }
-
-    // For 2x2 matrices, check determinant
-    if n == 2 {
-        use crate::basic::det;
-        if let Ok(det_val) = det(a, None) {
-            if det_val.abs() < threshold {
-                zero_count = zero_count.max(1);
-            }
-        }
-    }
-
-    Some(zero_count)
+    Some(a.nrows() - numerical_rank(a)?)
 }
 
 /// Perform advanced stability analysis
@@ -572,32 +507,10 @@ fn estimate_numerical_rank<
 >(
     a: &ArrayView2<F>,
 ) -> Option<usize> {
-    if a.nrows() != a.ncols() {
+    if a.nrows() != a.ncols() || a.nrows() == 0 {
         return None;
     }
-
-    // Simple heuristic based on diagonal dominance and determinant
-    let n = a.nrows();
-    let mut apparent_rank = n;
-
-    // Check if any diagonal elements are essentially zero
-    for i in 0..n {
-        if a[[i, i]].abs() < F::epsilon() * F::from(1000.0).expect("Operation failed") {
-            apparent_rank -= 1;
-        }
-    }
-
-    // For small matrices, check determinant
-    if n <= 3 {
-        use crate::basic::det;
-        if let Ok(det_val) = det(a, None) {
-            if det_val.abs() < F::epsilon() * F::from(1000.0).expect("Operation failed") {
-                apparent_rank = apparent_rank.saturating_sub(1);
-            }
-        }
-    }
-
-    Some(apparent_rank)
+    numerical_rank(a)
 }
 
 /// Comprehensive stability report

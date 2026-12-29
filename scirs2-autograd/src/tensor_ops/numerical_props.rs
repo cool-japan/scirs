@@ -2,8 +2,9 @@
 
 use crate::op::{ComputeContext, GradientContext, Op, OpError};
 use crate::tensor::Tensor;
+use crate::tensor_ops::matrix_calculus::append_unsupported_grad;
 use crate::Float;
-use scirs2_core::ndarray::{Array1, Array2, Ix2};
+use scirs2_core::ndarray::{Array2, Axis, Ix2};
 use std::cmp::min;
 
 /// Matrix Rank Operation
@@ -30,7 +31,6 @@ impl<F: Float> Op<F> for RankOp<F> {
 
         let m = shape[0];
         let n = shape[1];
-        let min_dim = min(m, n);
 
         // Convert to 2D array
         let matrix = input
@@ -38,23 +38,8 @@ impl<F: Float> Op<F> for RankOp<F> {
             .into_dimensionality::<Ix2>()
             .map_err(|_| OpError::IncompatibleShape("Failed to convert to 2D array".into()))?;
 
-        // Compute proper singular values using SVD from scirs2-linalg
         let matrix_owned = matrix.to_owned();
-        let mut singular_values = match Self::compute_svd_singular_values(&matrix_owned) {
-            Ok(sv) => sv,
-            Err(_) => {
-                // Fallback to diagonal approximation if SVD fails
-                let mut sv = Vec::with_capacity(min_dim);
-                for i in 0..min_dim {
-                    if i < m && i < n {
-                        sv.push(matrix[[i, i]].abs());
-                    } else {
-                        sv.push(F::zero());
-                    }
-                }
-                sv
-            }
-        };
+        let mut singular_values = Self::compute_svd_singular_values(&matrix_owned)?;
 
         // Sort singular values in descending order
         singular_values.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
@@ -87,207 +72,103 @@ impl<F: Float> Op<F> for RankOp<F> {
     }
 }
 
-/// Singular values paired with their corresponding left/right singular
-/// vectors, as produced by the power-iteration-based SVD helper below.
-///
-/// Kept private to this module: it exists purely so that [`CondOp::grad`]
-/// can compute the analytic gradient of the 2-norm condition number (which
-/// needs `u_max`, `v_max`, `u_min`, `v_min`, not just the singular values)
-/// without duplicating the eigen-decomposition logic that
-/// [`RankOp::compute_svd_singular_values`] already implements for
-/// `matrix_rank`.
+/// Singular values paired with their corresponding left/right singular vectors.
 struct SvdVectors<F: Float> {
-    /// Singular values, in the order they were extracted. Barring
-    /// numerical noise this is descending, i.e. `values[0]` is the largest
-    /// and `values[values.len() - 1]` is the smallest that was found
-    /// (computation stops early -- see [`RankOp::compute_svd_full`] -- once
-    /// a remaining eigenvalue is numerically zero, so `values` may be
-    /// shorter than `min(m, n)` for a rank-deficient matrix).
+    /// All `min(m, n)` singular values, the largest first
     values: Vec<F>,
-    /// Left singular vectors, one per column (shape `m x k`, `k = values.len()`).
+    /// Left singular vectors, one per column (shape `m x k`, `k = values.len()`); zero for a
+    /// singular value of zero
     u: Array2<F>,
-    /// Right singular vectors, one per column (shape `n x k`).
+    /// Right singular vectors, one per column (shape `n x k`)
     v: Array2<F>,
 }
 
 impl<F: Float> RankOp<F> {
-    /// Compute singular values using proper SVD decomposition
+    /// Compute the singular values, the largest first
     fn compute_svd_singular_values(matrix: &Array2<F>) -> Result<Vec<F>, OpError> {
         Ok(Self::compute_svd_full(matrix)?.values)
     }
 
-    /// Compute singular values *and* their corresponding left/right singular
-    /// vectors.
+    /// Compute singular values *and* their corresponding left/right singular vectors with
+    /// one-sided Jacobi rotations (Hestenes), in `f64`.
     ///
-    /// The algorithm repeatedly runs power iteration on the Gram matrix
-    /// (`AᵀA` for a tall/square input, `AAᵀ` for a wide one) and removes
-    /// each eigenpair found via exact (Wielandt) deflation:
-    /// `M ← M − λ·v·vᵀ` for a unit-norm eigenvector `v`. Because `M` is
-    /// symmetric PSD, this leaves every *other* eigenpair of `M` numerically
-    /// untouched, so the next power iteration converges to the true
-    /// next-largest eigenvalue -- unlike a naive shift-and-clip
-    /// (`M ← clip_negative(M − λ·I)`), which perturbs the *entire* spectrum
-    /// and only happens to recover the correct answer for a diagonal input.
-    ///
-    /// Whichever side (`AᵀA` or `AAᵀ`) is *not* eigendecomposed is derived
-    /// directly from `A` itself (`u = A·v/σ` or `v = Aᵀ·u/σ`), so the
-    /// returned pairs always satisfy the defining SVD relations
-    /// `A·v_i = σ_i·u_i` and `Aᵀ·u_i = σ_i·v_i` exactly, even though the
-    /// power-iteration eigenvector estimate carries some residual error.
+    /// The rotations work on the columns of the matrix itself. The product `AᵀA`, whose
+    /// eigenvalues are the squares of the singular values, would lose every singular value below
+    /// `sqrt(EPSILON)` times the largest one, and with it large condition numbers.
     fn compute_svd_full(matrix: &Array2<F>) -> Result<SvdVectors<F>, OpError> {
         let (m, n) = matrix.dim();
-        let min_dim = m.min(n);
-
-        // Convert to f64 for numerical computation
-        let matrix_f64: Array2<f64> = matrix.mapv(|x| x.to_f64().unwrap_or(0.0));
-
-        // For a tall/square matrix (m >= n) the eigenvectors of A^T A
-        // (n x n) are the right singular vectors; for a wide matrix
-        // (m < n) the eigenvectors of A A^T (m x m) are the left singular
-        // vectors.
-        let wide = m < n;
-        let gram = if wide {
-            matrix_f64.dot(&matrix_f64.t())
-        } else {
-            matrix_f64.t().dot(&matrix_f64)
-        };
-
-        let mut values_f64: Vec<f64> = Vec::with_capacity(min_dim);
-        let mut primary_vectors: Vec<Array1<f64>> = Vec::with_capacity(min_dim);
-        let mut current = gram.clone();
-
-        for stage in 0..min_dim {
-            // Power iteration to find the dominant eigenvalue/eigenvector
-            // of the (deflated) Gram matrix.
-            let (eigenvalue, eigvec) = Self::power_iteration(&current, stage)?;
-            if eigenvalue <= 1e-12_f64 {
-                break; // Remaining spectrum is effectively zero.
-            }
-
-            values_f64.push(eigenvalue.sqrt());
-
-            // Exact (Wielandt) deflation: current -= eigenvalue * v * v^T
-            let dim = eigvec.len();
-            let mut outer = Array2::<f64>::zeros((dim, dim));
-            for a in 0..dim {
-                let va = eigvec[a];
-                for b in 0..dim {
-                    outer[[a, b]] = va * eigvec[b] * eigenvalue;
-                }
-            }
-            current = current - outer;
-
-            primary_vectors.push(eigvec);
+        if m < n {
+            let t = Self::compute_svd_full(&matrix.t().to_owned())?;
+            return Ok(SvdVectors {
+                values: t.values,
+                u: t.v,
+                v: t.u,
+            });
         }
-
-        let k = values_f64.len();
-        let mut u = Array2::<F>::zeros((m, k));
-        let mut v = Array2::<F>::zeros((n, k));
-        let mut values = Vec::with_capacity(k);
-
-        for (i, &sigma) in values_f64.iter().enumerate() {
-            values.push(F::from(sigma).unwrap_or(F::zero()));
-            if sigma <= 1e-14_f64 {
-                continue; // Leave u/v columns zeroed for a null singular value.
-            }
-
-            if wide {
-                // primary_vectors[i] is the left singular vector u_i (length m).
-                let u_i = &primary_vectors[i];
-                for r in 0..m {
-                    u[[r, i]] = F::from(u_i[r]).unwrap_or(F::zero());
-                }
-                let v_i = matrix_f64.t().dot(u_i).mapv(|x| x / sigma);
-                for r in 0..n {
-                    v[[r, i]] = F::from(v_i[r]).unwrap_or(F::zero());
-                }
-            } else {
-                // primary_vectors[i] is the right singular vector v_i (length n).
-                let v_i = &primary_vectors[i];
-                for r in 0..n {
-                    v[[r, i]] = F::from(v_i[r]).unwrap_or(F::zero());
-                }
-                let u_i = matrix_f64.dot(v_i).mapv(|x| x / sigma);
-                for r in 0..m {
-                    u[[r, i]] = F::from(u_i[r]).unwrap_or(F::zero());
-                }
-            }
-        }
-
-        Ok(SvdVectors { values, u, v })
-    }
-
-    /// Deterministic, stage-dependent starting vector for power iteration.
-    ///
-    /// Reusing the identical starting vector at every deflation stage is
-    /// unsound once deflation is exact: if the vector found at an earlier
-    /// stage happens to equal (or nearly equal) the fixed starting vector --
-    /// which happens for *any* matrix with a repeated top eigenvalue, e.g. a
-    /// multiple of the identity, or for a symmetric matrix whose dominant
-    /// eigenvector happens to be the naive all-ones vector, e.g.
-    /// `[[2,1],[1,2]]` -- the deflated matrix annihilates that same
-    /// starting vector exactly, and power iteration would spuriously
-    /// "converge" to eigenvalue 0 in a single step instead of finding the
-    /// true next singular value. Varying the seed with the stage index via
-    /// two independent irrational multipliers avoids re-using a direction
-    /// that was just removed.
-    fn power_iteration_seed(n: usize, stage: usize) -> Array1<f64> {
-        const ALPHA: f64 = std::f64::consts::SQRT_2;
-        const BETA: f64 = 1.324_717_957_244_746_f64; // the plastic number
-        Array1::from_shape_fn(n, |i| {
-            1.0 + ALPHA * (i as f64 + 1.0) + BETA * (stage as f64 + 1.0)
-        })
-    }
-
-    /// Power iteration to find the dominant eigenvalue and a corresponding
-    /// unit-norm eigenvector of a symmetric matrix. `stage` selects a
-    /// stage-dependent starting vector, see [`Self::power_iteration_seed`].
-    fn power_iteration(matrix: &Array2<f64>, stage: usize) -> Result<(f64, Array1<f64>), OpError> {
-        let n = matrix.nrows();
-        if n != matrix.ncols() {
-            return Err(OpError::IncompatibleShape(
-                "Matrix must be square for eigenvalue computation".into(),
+        let mut w: Array2<f64> = matrix.mapv(|x| x.to_f64().unwrap_or(f64::NAN));
+        let size = w.iter().fold(0.0_f64, |s, x| s.max(x.abs()));
+        if w.iter().any(|x| !x.is_finite()) {
+            return Err(OpError::Other(
+                "singular values: the matrix contains values that are not finite".into(),
             ));
         }
-
-        // Initialize with a stage-dependent vector (see doc comment above).
-        let mut v = Self::power_iteration_seed(n, stage);
-
-        // Normalize
-        let norm = v.dot(&v).sqrt();
-        if norm > 1e-12_f64 {
-            v.mapv_inplace(|x| x / norm);
-        }
-
-        // Power iteration
-        let max_iterations = 100;
-        let tolerance = 1e-10_f64;
-        let mut eigenvalue = 0.0_f64;
-
-        for _ in 0..max_iterations {
-            // Compute A * v
-            let av = matrix.dot(&v);
-
-            // Compute eigenvalue estimate (Rayleigh quotient): v^T * A * v
-            let new_eigenvalue = v.dot(&av);
-
-            // Check convergence
-            if (new_eigenvalue - eigenvalue).abs() < tolerance {
-                return Ok((new_eigenvalue.max(0.0_f64), v)); // Ensure non-negative
+        // A power of two brings the elements near 1, where their squares stay in the range.
+        let scale = if size > 0.0 {
+            size.log2().floor().exp2()
+        } else {
+            1.0
+        };
+        w.mapv_inplace(|x| x / scale);
+        let mut v = Array2::<f64>::eye(n);
+        let mut rotated = true;
+        let mut sweeps = 0;
+        while rotated {
+            rotated = false;
+            sweeps += 1;
+            if sweeps > 60 {
+                return Err(OpError::Other(
+                    "singular values: the Jacobi rotations did not converge".into(),
+                ));
             }
-
-            eigenvalue = new_eigenvalue;
-
-            // Normalize v = A * v / ||A * v||
-            let norm = av.dot(&av).sqrt();
-            if norm > 1e-12_f64 {
-                v = av.mapv(|x| x / norm);
+            for p in 0..n {
+                for q in p + 1..n {
+                    let (cp, cq) = (w.column(p), w.column(q));
+                    let (alpha, beta, gamma) = (cp.dot(&cp), cq.dot(&cq), cp.dot(&cq));
+                    if gamma.abs() <= f64::EPSILON * (alpha * beta).sqrt() {
+                        continue;
+                    }
+                    rotated = true;
+                    let zeta = (beta - alpha) / (2.0 * gamma);
+                    let t = zeta.signum() / (zeta.abs() + zeta.hypot(1.0));
+                    let c = 1.0 / t.hypot(1.0);
+                    let s = c * t;
+                    for x in [&mut w, &mut v] {
+                        for i in 0..x.nrows() {
+                            let (a, b) = (x[[i, p]], x[[i, q]]);
+                            x[[i, p]] = c * a - s * b;
+                            x[[i, q]] = s * a + c * b;
+                        }
+                    }
+                }
+            }
+        }
+        let norms: Vec<f64> = w.columns().into_iter().map(|c| c.dot(&c).sqrt()).collect();
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&i, &j| norms[j].total_cmp(&norms[i]));
+        let narrow = |x: f64| F::from(x).unwrap_or_else(F::nan);
+        let u = Array2::from_shape_fn((m, n), |(i, k)| {
+            let norm = norms[order[k]];
+            narrow(if norm > 0.0 {
+                w[[i, order[k]]] / norm
             } else {
-                break; // Converged to zero
-            }
-        }
-
-        Ok((eigenvalue.max(0.0_f64), v))
+                0.0
+            })
+        });
+        Ok(SvdVectors {
+            values: order.iter().map(|&k| narrow(norms[k] * scale)).collect(),
+            u,
+            v: Array2::from_shape_fn((n, n), |(i, k)| narrow(v[[i, order[k]]])),
+        })
     }
 }
 
@@ -313,20 +194,12 @@ pub enum ConditionType {
     One, // 1-norm condition number: ‖A‖₁·‖A⁻¹‖₁ (square matrices only)
     Two, // 2-norm (spectral) condition number: σ_max/σ_min (default, uses SVD)
     Inf, // Infinity-norm condition number: ‖A‖∞·‖A⁻¹‖∞ (square matrices only)
-    Fro, // Frobenius norm (NOT a true condition number -- see `CondOp::grad`)
+    Fro, // Frobenius-norm condition number: ‖A‖_F·‖A⁻¹‖_F (square matrices only)
 }
 
 impl<F: Float + scirs2_core::ndarray::ScalarOperand> Op<F> for CondOp {
     fn name(&self) -> &'static str {
         "Cond"
-    }
-
-    fn as_any(&self) -> Option<&dyn std::any::Any> {
-        // gradient.rs's op-name string dispatch (`op_name == "Cond"`)
-        // downcasts through this to recover `self.p` so it can tell whether
-        // the *live* backward pass should build a `CondTwoNormBackwardOp`
-        // (the `Two` variant only) or leave the input non-differentiable.
-        Some(self)
     }
 
     fn compute(&self, ctx: &mut ComputeContext<F>) -> Result<(), OpError> {
@@ -353,21 +226,7 @@ impl<F: Float + scirs2_core::ndarray::ScalarOperand> Op<F> for CondOp {
                 // For 2-norm, condition number is ratio of largest to smallest singular value
                 // Use proper SVD singular value computation
                 let matrix_owned = matrix.to_owned();
-                let mut singular_values =
-                    match RankOp::<F>::compute_svd_singular_values(&matrix_owned) {
-                        Ok(sv) => sv,
-                        Err(_) => {
-                            // Fallback to diagonal approximation if SVD fails
-                            let min_dim = min(m, n);
-                            let mut sv = Vec::with_capacity(min_dim);
-                            for i in 0..min_dim {
-                                if i < m && i < n {
-                                    sv.push(matrix[[i, i]].abs());
-                                }
-                            }
-                            sv
-                        }
-                    };
+                let mut singular_values = RankOp::<F>::compute_svd_singular_values(&matrix_owned)?;
 
                 singular_values
                     .sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
@@ -375,7 +234,7 @@ impl<F: Float + scirs2_core::ndarray::ScalarOperand> Op<F> for CondOp {
                 if let (Some(&max_sv), Some(&min_sv)) =
                     (singular_values.first(), singular_values.last())
                 {
-                    if min_sv > F::epsilon() {
+                    if min_sv > F::zero() {
                         max_sv / min_sv
                     } else {
                         F::infinity()
@@ -426,15 +285,27 @@ impl<F: Float + scirs2_core::ndarray::ScalarOperand> Op<F> for CondOp {
                 }
             }
             ConditionType::Fro => {
-                // Frobenius norm condition number
-                let mut sum = F::zero();
-                for i in 0..m {
-                    for j in 0..n {
-                        let val = matrix[[i, j]];
-                        sum += val * val;
-                    }
+                // Condition number for the Frobenius norm: ‖A‖_F · ‖A⁻¹‖_F, both of which are
+                // the roots of sums of squares of singular values. Ratios to the largest one keep
+                // the squares in the range.
+                if m != n {
+                    return Err(OpError::IncompatibleShape(format!(
+                        "Frobenius-norm condition number requires a square matrix, got shape {shape:?}"
+                    )));
                 }
-                sum.sqrt()
+                let values = RankOp::<F>::compute_svd_singular_values(&matrix.to_owned())?;
+                match (values.first(), values.last()) {
+                    (Some(&largest), Some(&smallest)) if smallest > F::zero() => {
+                        let sum = |f: &dyn Fn(F) -> F| {
+                            values
+                                .iter()
+                                .fold(F::zero(), |s, &x| s + f(x) * f(x))
+                                .sqrt()
+                        };
+                        sum(&|x| x / largest) * sum(&|x| smallest / x) * (largest / smallest)
+                    }
+                    _ => F::infinity(),
+                }
             }
         };
 
@@ -444,50 +315,12 @@ impl<F: Float + scirs2_core::ndarray::ScalarOperand> Op<F> for CondOp {
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        match self.p {
-            ConditionType::Two => {
-                // Spectral (2-norm) condition number κ₂(A) = σ_max/σ_min.
-                // Analytic gradient via SVD perturbation theory: see
-                // `Self::two_norm_gradient` for the formula and derivation.
-                let gy = ctx.output_grad();
-                let x = ctx.input(0);
-                let g = ctx.graph();
-
-                match (gy.eval(g), x.eval(g)) {
-                    (Ok(gy_val), Ok(x_val)) => {
-                        let x_2d = x_val
-                            .view()
-                            .into_dimensionality::<Ix2>()
-                            .expect("Operation failed")
-                            .to_owned();
-
-                        match Self::two_norm_gradient(&x_2d) {
-                            Ok(Some(grad_matrix)) => {
-                                let grad_tensor = crate::tensor_ops::scalar_mul(
-                                    crate::tensor_ops::convert_to_tensor(grad_matrix, g),
-                                    gy_val[[]],
-                                );
-                                ctx.append_input_grad(0, Some(grad_tensor));
-                            }
-                            _ => ctx.append_input_grad(0, None),
-                        }
-                    }
-                    _ => ctx.append_input_grad(0, None),
-                }
-            }
-            ConditionType::One | ConditionType::Inf | ConditionType::Fro => {
-                // No analytic gradient is implemented for these norms in
-                // this pass. A correct one would need the Fréchet
-                // derivative of the induced-norm ratio ‖A‖·‖A⁻¹‖ through
-                // *both* factors (d(A⁻¹) = −A⁻¹ dA A⁻¹ for the second one,
-                // composed with the subdifferential of the induced-norm
-                // maximum itself, which is only piecewise-smooth). Rather
-                // than fabricate a plausible-looking but wrong gradient, we
-                // return `None` (honestly: non-differentiable through this
-                // op as implemented) for these three variants.
-                ctx.append_input_grad(0, None);
-            }
-        }
+        // A node of its own: the matrix is known only when the graph is evaluated.
+        let gx = Tensor::builder(ctx.graph())
+            .append_input(ctx.input(0), false)
+            .append_input(ctx.output_grad(), false)
+            .build(CondBackwardOp { p: self.p });
+        ctx.append_input_grad(0, Some(gx));
     }
 }
 
@@ -550,7 +383,7 @@ impl CondOp {
         let max_sv = svd.values[0];
         let min_sv = svd.values[last];
 
-        if min_sv <= F::epsilon() {
+        if min_sv <= F::zero() {
             return Ok(None);
         }
 
@@ -574,76 +407,96 @@ impl CondOp {
     }
 }
 
-/// Backward op for the spectral (2-norm) condition number.
+/// Gradient of the condition number for an induced norm or the Frobenius norm:
+/// `d κ = ‖A⁻¹‖ d‖A‖ + ‖A‖ d‖A⁻¹‖` with `d(A⁻¹) = −A⁻¹ dA A⁻¹`.
 ///
-/// `crate::tensor_ops::grad()` (the main reverse-mode entry point) does
-/// *not* invoke `Op::grad` for the topological backward pass -- it
-/// dispatches on `Op::name()` via `gradient.rs::compute_grad_for_input`
-/// instead (see that function's `op_name == "Cond"` arm), the same way
-/// `Cholesky`/`MatrixSqrt`/`MatrixLog`/`MatrixPow`/`SVDExtractU` etc. are
-/// wired up. This op is what that dispatch arm actually builds for the
-/// `ConditionType::Two` case; `CondOp::grad` above remains the
-/// (mathematically identical) direct trait-level implementation.
-///
-/// Inputs: (0) the original matrix `A`, (1) the upstream cotangent `gy`
-/// (the condition number output's gradient, a scalar).
-/// Output: `gy · ∂κ₂/∂A`, shape matching `A` -- see
-/// [`CondOp::two_norm_gradient`] for the formula.
-pub(crate) struct CondTwoNormBackwardOp;
+/// The induced norms have an edge where two columns (rows) have the same sum; there it is the
+/// gradient for the first of them, as in PyTorch.
+fn norm_cond_gradient<F: Float>(a: &Array2<F>, p: ConditionType) -> Result<Array2<F>, OpError> {
+    let sign = |x: F| {
+        if x == F::zero() {
+            x
+        } else {
+            x.signum()
+        }
+    };
+    let norm = |m: &Array2<F>| -> (F, Array2<F>) {
+        if matches!(p, ConditionType::Fro) {
+            let largest = m.iter().fold(F::zero(), |s, x| s.max(x.abs()));
+            let sum = m
+                .iter()
+                .fold(F::zero(), |s, &x| s + (x / largest) * (x / largest));
+            let value = largest * sum.sqrt();
+            return (value, m.mapv(|x| x / value));
+        }
+        let axis = Axis(usize::from(matches!(p, ConditionType::One)));
+        let mut best = (0, F::neg_infinity());
+        for (i, lane) in m.axis_iter(axis).enumerate() {
+            let sum = lane.iter().fold(F::zero(), |s, x| s + x.abs());
+            if sum > best.1 {
+                best = (i, sum);
+            }
+        }
+        let mut gradient = Array2::<F>::zeros(m.dim());
+        gradient
+            .index_axis_mut(axis, best.0)
+            .assign(&m.index_axis(axis, best.0).mapv(sign));
+        (best.1, gradient)
+    };
+    let inverse = LogDetOp::matrix_inverse_transpose(a)?.reversed_axes();
+    let (size, d_size) = norm(a);
+    let (inverse_size, d_inverse) = norm(&inverse);
+    let through_inverse = inverse.t().dot(&d_inverse).dot(&inverse.t());
+    Ok(d_size.mapv(|x| x * inverse_size) - through_inverse.mapv(|x| x * size))
+}
 
-impl<F: Float> Op<F> for CondTwoNormBackwardOp {
+/// The gradient of a scalar result, which may have come as an array with one element
+fn scalar_gradient<F: Float>(ctx: &ComputeContext<F>, index: usize) -> Result<F, OpError> {
+    let gy = ctx.input(index);
+    match (gy.len(), gy.iter().next()) {
+        (1, Some(&value)) => Ok(value),
+        _ => Err(OpError::IncompatibleShape(
+            "the gradient of a number must be a number".into(),
+        )),
+    }
+}
+
+/// Backward op of [`CondOp`]. Inputs: the matrix and the gradient of the condition number.
+struct CondBackwardOp {
+    p: ConditionType,
+}
+
+impl<F: Float> Op<F> for CondBackwardOp {
     fn name(&self) -> &'static str {
-        "CondTwoNormBackward"
+        "CondBackward"
     }
 
     fn compute(&self, ctx: &mut ComputeContext<F>) -> Result<(), OpError> {
-        let x = ctx.input(0);
-        let gy = ctx.input(1);
-
-        let x_2d = x
-            .view()
+        let a = ctx
+            .input(0)
             .into_dimensionality::<Ix2>()
-            .map_err(|_| {
-                OpError::IncompatibleShape("CondTwoNormBackward: input must be 2D".into())
-            })?
+            .map_err(|_| OpError::IncompatibleShape("cond: input must be 2D".into()))?
             .to_owned();
-
-        // Extract the scalar cotangent (cond_2 produces a 0-d output, but be
-        // permissive about a single-element representation, matching the
-        // convention used by `TraceBackwardOp`).
-        let gy_scalar = if gy.ndim() == 0 {
-            gy[scirs2_core::ndarray::IxDyn(&[])]
-        } else if gy.len() == 1 {
-            match gy.iter().next() {
-                Some(&v) => v,
-                None => {
-                    return Err(OpError::IncompatibleShape(
-                        "CondTwoNormBackward: empty cotangent".into(),
-                    ))
-                }
-            }
-        } else {
-            return Err(OpError::IncompatibleShape(
-                "CondTwoNormBackward: cotangent of cond_2 must be a scalar".into(),
-            ));
+        let gy = scalar_gradient(ctx, 1)?;
+        let gradient = match self.p {
+            ConditionType::Two => CondOp::two_norm_gradient(&a)?.ok_or_else(|| {
+                OpError::Other(
+                    "cond: the condition number of a singular matrix is infinite and has no \
+                     gradient"
+                        .into(),
+                )
+            })?,
+            p => norm_cond_gradient(&a, p)?,
         };
-
-        let (m, n) = x_2d.dim();
-        let grad = match CondOp::two_norm_gradient(&x_2d)? {
-            Some(g) => g.mapv(|v| v * gy_scalar),
-            None => Array2::<F>::zeros((m, n)),
-        };
-
-        ctx.append_output(grad.into_dyn());
+        ctx.append_output(gradient.mapv(|v| v * gy).into_dyn());
         Ok(())
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        // Second-order differentiation (Hessian-vector products through
-        // cond_2) is not implemented; honestly report non-differentiable
-        // rather than fabricating a value.
-        ctx.append_input_grad(0, None);
-        ctx.append_input_grad(1, None);
+        append_unsupported_grad(
+            ctx,
+            "cond: second-order differentiation is not implemented".into(),
+        );
     }
 }
 
@@ -693,6 +546,53 @@ pub fn cond_fro<'g, F: Float + scirs2_core::ndarray::ScalarOperand>(
     cond(matrix, Some(ConditionType::Fro))
 }
 
+/// Sign of the determinant and logarithm of its absolute value by elimination with partial
+/// pivoting. `(0, -inf)` if a column has no pivot; the size of the pivots says nothing, because it
+/// depends on the unit of the matrix.
+fn signed_log_det<F: Float>(mut u: Array2<F>) -> (F, F) {
+    let n = u.nrows();
+    let mut sign = F::one();
+    let mut log_det = F::zero();
+    for k in 0..n {
+        let mut pivot = k;
+        for i in (k + 1)..n {
+            if u[[i, k]].abs() > u[[pivot, k]].abs() {
+                pivot = i;
+            }
+        }
+        if pivot != k {
+            sign = -sign;
+            for j in 0..n {
+                u.swap([k, j], [pivot, j]);
+            }
+        }
+        let value = u[[k, k]];
+        if value == F::zero() {
+            return (F::zero(), F::neg_infinity());
+        }
+        if value < F::zero() {
+            sign = -sign;
+        }
+        log_det += value.abs().ln();
+        for i in (k + 1)..n {
+            let factor = u[[i, k]] / value;
+            for j in k..n {
+                u[[i, j]] = u[[i, j]] - factor * u[[k, j]];
+            }
+        }
+    }
+    (sign, log_det)
+}
+
+/// The gradient `gy A⁻ᵀ` of `log|det A|` as a node of its own
+fn append_logdet_grad<F: Float>(ctx: &mut GradientContext<F>) {
+    let gx = Tensor::builder(ctx.graph())
+        .append_input(ctx.input(0), false)
+        .append_input(ctx.output_grad(), false)
+        .build(LogDetBackwardOp);
+    ctx.append_input_grad(0, Some(gx));
+}
+
 /// Log-determinant Operation
 ///
 /// Computes log(|det(A)|) in a numerically stable way
@@ -719,96 +619,14 @@ impl<F: Float> Op<F> for LogDetOp {
             .into_dimensionality::<Ix2>()
             .map_err(|_| OpError::IncompatibleShape("Failed to convert to 2D array".into()))?;
 
-        // Use LU decomposition to compute determinant
-        // det(A) = det(P) * det(L) * det(U) = ±1 * 1 * prod(diag(U))
-        // log|det(A)| = sum(log|diag(U)|)
-
-        let mut u = matrix.to_owned();
-        let mut sign = F::one();
-
-        // Simple LU decomposition without full pivoting
-        for k in 0..n - 1 {
-            // Find pivot
-            let mut max_val = u[[k, k]].abs();
-            let mut max_row = k;
-
-            for i in (k + 1)..n {
-                if u[[i, k]].abs() > max_val {
-                    max_val = u[[i, k]].abs();
-                    max_row = i;
-                }
-            }
-
-            // Swap rows if needed
-            if max_row != k {
-                sign = -sign; // Each swap changes sign of determinant
-                for j in 0..n {
-                    let temp = u[[k, j]];
-                    u[[k, j]] = u[[max_row, j]];
-                    u[[max_row, j]] = temp;
-                }
-            }
-
-            // Elimination
-            if u[[k, k]].abs() > F::epsilon() {
-                for i in (k + 1)..n {
-                    let factor = u[[i, k]] / u[[k, k]];
-                    for j in k..n {
-                        u[[i, j]] = u[[i, j]] - factor * u[[k, j]];
-                    }
-                }
-            }
-        }
-
-        // Compute log|det| = sum(log|diag(U)|)
-        let mut log_det = F::zero();
-        for i in 0..n {
-            if u[[i, i]].abs() <= F::epsilon() {
-                // Matrix is singular
-                log_det = F::neg_infinity();
-                break;
-            } else {
-                log_det += u[[i, i]].abs().ln();
-            }
-        }
-
+        let (_, log_det) = signed_log_det(matrix.to_owned());
         let result = scirs2_core::ndarray::arr0(log_det);
         ctx.append_output(result.into_dyn());
         Ok(())
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        let gy = ctx.output_grad();
-        let x = ctx.input(0);
-        let g = ctx.graph();
-
-        // Gradient of log|det(X)| w.r.t. X is (X^-T)
-        match (gy.eval(g), x.eval(g)) {
-            (Ok(gy_val), Ok(x_val)) => {
-                let x_2d = x_val
-                    .view()
-                    .into_dimensionality::<Ix2>()
-                    .expect("Operation failed");
-
-                // Compute inverse transpose using Gauss-Jordan elimination
-                let inv_t = match Self::matrix_inverse_transpose(&x_2d.to_owned()) {
-                    Ok(inv) => inv,
-                    Err(_) => {
-                        // If inversion fails, return None gradient
-                        ctx.append_input_grad(0, None);
-                        return;
-                    }
-                };
-
-                let grad = crate::tensor_ops::scalar_mul(
-                    crate::tensor_ops::convert_to_tensor(inv_t, g),
-                    gy_val[[]],
-                );
-
-                ctx.append_input_grad(0, Some(grad));
-            }
-            _ => ctx.append_input_grad(0, None),
-        }
+        append_logdet_grad(ctx);
     }
 }
 
@@ -844,8 +662,9 @@ impl LogDetOp {
                 }
             }
 
-            // Check for singularity
-            if max_val < 1e-10_f64 {
+            // A pivot of zero, and not a small one: small matrices are not singular, and nearly
+            // singular ones have large inverses
+            if max_val.is_nan() || max_val <= 0.0 {
                 return Err(OpError::RuntimeError(
                     "Matrix is singular or nearly singular".into(),
                 ));
@@ -883,23 +702,9 @@ impl LogDetOp {
     }
 }
 
-/// Backward op for `logdet` (log|det(A)|).
-///
-/// Wired from `gradient.rs`'s op-name string dispatch (`op_name ==
-/// "LogDet"`) for the same reason as [`CondTwoNormBackwardOp`]:
-/// `crate::tensor_ops::grad()` dispatches on `Op::name()`, not `Op::grad`,
-/// for the main reverse-mode backward pass, so `LogDetOp::grad` above --
-/// while mathematically correct -- was dead code until this was added.
-/// Discovered as a direct consequence of wiring up `Cond`: once `cond_2`'s
-/// gradient became properly `(m, n)`-shaped, `test_combined_operations`
-/// (which sums a `matrix_rank`/`cond_2`/`logdet` gradient contribution into
-/// a single accumulator) started failing to broadcast against `logdet`'s
-/// previously-scalar "gradient" (the default op-name-dispatch fallback
-/// simply passes `gy` through unchanged for any unrecognized op name).
-///
-/// Inputs: (0) the original matrix `A`, (1) upstream cotangent `gy` (scalar).
-/// Output: `gy · (A⁻¹)ᵀ` -- the standard `d log|det(A)| = tr(A⁻¹ dA)` result.
-pub(crate) struct LogDetBackwardOp;
+/// Backward op for `logdet`. Inputs: the matrix and the gradient of the logarithm. A singular
+/// matrix is an error, because the gradient does not exist there.
+struct LogDetBackwardOp;
 
 impl<F: Float> Op<F> for LogDetBackwardOp {
     fn name(&self) -> &'static str {
@@ -916,25 +721,7 @@ impl<F: Float> Op<F> for LogDetBackwardOp {
             .map_err(|_| OpError::IncompatibleShape("LogDetBackward: input must be 2D".into()))?
             .to_owned();
 
-        // Extract the scalar cotangent (logdet produces a 0-d output, but be
-        // permissive about a single-element representation, matching the
-        // convention used by `TraceBackwardOp`/`CondTwoNormBackwardOp`).
-        let gy_scalar = if gy.ndim() == 0 {
-            gy[scirs2_core::ndarray::IxDyn(&[])]
-        } else if gy.len() == 1 {
-            match gy.iter().next() {
-                Some(&v) => v,
-                None => {
-                    return Err(OpError::IncompatibleShape(
-                        "LogDetBackward: empty cotangent".into(),
-                    ))
-                }
-            }
-        } else {
-            return Err(OpError::IncompatibleShape(
-                "LogDetBackward: cotangent of logdet must be a scalar".into(),
-            ));
-        };
+        let gy_scalar = scalar_gradient(ctx, 1)?;
 
         // Singular input: log|det| is -∞ there and the gradient is
         // genuinely undefined, so propagate the honest error from
@@ -948,8 +735,10 @@ impl<F: Float> Op<F> for LogDetBackwardOp {
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        ctx.append_input_grad(0, None);
-        ctx.append_input_grad(1, None);
+        append_unsupported_grad(
+            ctx,
+            "logdet: second-order differentiation is not implemented".into(),
+        );
     }
 }
 
@@ -983,60 +772,11 @@ impl<F: Float> Op<F> for SLogDetOp {
             )));
         }
 
-        let n = shape[0];
         let matrix = input
             .view()
             .into_dimensionality::<Ix2>()
             .map_err(|_| OpError::IncompatibleShape("Failed to convert to 2D array".into()))?;
-
-        let mut u = matrix.to_owned();
-        let mut sign = F::one();
-
-        // LU decomposition with sign tracking
-        for k in 0..n - 1 {
-            let mut max_val = u[[k, k]].abs();
-            let mut max_row = k;
-
-            for i in (k + 1)..n {
-                if u[[i, k]].abs() > max_val {
-                    max_val = u[[i, k]].abs();
-                    max_row = i;
-                }
-            }
-
-            if max_row != k {
-                sign = -sign;
-                for j in 0..n {
-                    let temp = u[[k, j]];
-                    u[[k, j]] = u[[max_row, j]];
-                    u[[max_row, j]] = temp;
-                }
-            }
-
-            if u[[k, k]].abs() > F::epsilon() {
-                for i in (k + 1)..n {
-                    let factor = u[[i, k]] / u[[k, k]];
-                    for j in k..n {
-                        u[[i, j]] = u[[i, j]] - factor * u[[k, j]];
-                    }
-                }
-            }
-        }
-
-        // Compute sign and log|det|
-        let mut log_det = F::zero();
-        for i in 0..n {
-            if u[[i, i]].abs() <= F::epsilon() {
-                sign = F::zero();
-                log_det = F::neg_infinity();
-                break;
-            } else {
-                if u[[i, i]] < F::zero() {
-                    sign = -sign;
-                }
-                log_det += u[[i, i]].abs().ln();
-            }
-        }
+        let (sign, log_det) = signed_log_det(matrix.to_owned());
 
         // Output both sign and log|det|
         let sign_arr = scirs2_core::ndarray::arr0(sign);
@@ -1048,8 +788,10 @@ impl<F: Float> Op<F> for SLogDetOp {
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        // Similar to logdet, but only backprop through the log|det| output
-        ctx.append_input_grad(0, None);
+        append_unsupported_grad(
+            ctx,
+            "SLogDetOp has two results and no gradient; use slogdet()".into(),
+        );
     }
 }
 
@@ -1070,40 +812,11 @@ impl<F: Float> Op<F> for SLogDetExtractOp {
             ));
         }
 
-        let n = shape[0];
         let matrix = input
             .view()
             .into_dimensionality::<Ix2>()
-            .expect("Operation failed");
-
-        let mut u = matrix.to_owned();
-        let mut sign = F::one();
-
-        // Simplified LU decomposition
-        for k in 0..n - 1 {
-            if u[[k, k]].abs() > F::epsilon() {
-                for i in (k + 1)..n {
-                    let factor = u[[i, k]] / u[[k, k]];
-                    for j in k..n {
-                        u[[i, j]] = u[[i, j]] - factor * u[[k, j]];
-                    }
-                }
-            }
-        }
-
-        let mut log_det = F::zero();
-        for i in 0..n {
-            if u[[i, i]].abs() <= F::epsilon() {
-                sign = F::zero();
-                log_det = F::neg_infinity();
-                break;
-            } else {
-                if u[[i, i]] < F::zero() {
-                    sign = -sign;
-                }
-                log_det += u[[i, i]].abs().ln();
-            }
-        }
+            .map_err(|_| OpError::IncompatibleShape("Failed to convert to 2D array".into()))?;
+        let (sign, log_det) = signed_log_det(matrix.to_owned());
 
         match self.component {
             0 => ctx.append_output(scirs2_core::ndarray::arr0(sign).into_dyn()),
@@ -1115,7 +828,12 @@ impl<F: Float> Op<F> for SLogDetExtractOp {
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        ctx.append_input_grad(0, None);
+        if self.component == 1 {
+            append_logdet_grad(ctx);
+        } else {
+            // The sign is constant wherever it is differentiable
+            ctx.append_input_grad(0, None);
+        }
     }
 }
 

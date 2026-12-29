@@ -43,19 +43,8 @@ impl<F: Float> Op<F> for DebugScalarOne {
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        // Get input shape
-        let input = ctx.input(0);
-        let g = ctx.graph();
-
-        // Input shape may not be available, so we create a simple array of the same shape filled with 1s
-        if let Ok(input_array) = input.eval(g) {
-            let gradient = scirs2_core::ndarray::Array::ones(input_array.raw_dim());
-            let grad_tensor = crate::tensor_ops::convert_to_tensor(gradient, g);
-            ctx.append_input_grad(0, Some(grad_tensor));
-        } else {
-            // Fallback (shouldn't happen)
-            ctx.append_input_grad(0, None);
-        }
+        let ones = crate::tensor_ops::ones(&crate::tensor_ops::shape(ctx.input(0)), ctx.graph());
+        ctx.append_input_grad(0, Some(ones));
     }
 }
 

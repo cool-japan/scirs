@@ -18,6 +18,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Debug;
 
 use crate::error::{ClusteringError, Result};
+use crate::leading::{kmeans_labels, leading_eigenvectors, self_expression};
 
 // ---------------------------------------------------------------------------
 // CLIQUE algorithm
@@ -740,14 +741,14 @@ pub struct SscResult<F: Float> {
 
 /// Run Sparse Subspace Clustering via self-expression.
 ///
-/// Solves: min ||C||_1 subject to X = X C, diag(C) = 0
+/// Solves: min lambda ||C||_1 + 0.5 ||X - X C||_F^2 subject to diag(C) = 0
 /// using ADMM, then builds an affinity matrix |C| + |C^T| and performs
 /// spectral clustering to obtain final labels.
 pub fn ssc<F: Float + FromPrimitive + Debug>(
     data: ArrayView2<F>,
     config: &SscConfig,
 ) -> Result<SscResult<F>> {
-    let (n_samples, n_features) = (data.shape()[0], data.shape()[1]);
+    let n_samples = data.nrows();
 
     if n_samples == 0 {
         return Err(ClusteringError::InvalidInput("Empty input data".into()));
@@ -758,9 +759,17 @@ pub fn ssc<F: Float + FromPrimitive + Debug>(
         ));
     }
 
-    // Solve the L1-penalised self-expression problem via ADMM
-    // min lambda*||C||_1 + 0.5*||X - X*C||_F^2  s.t. diag(C)=0
-    let coefficients = ssc_admm(data, config)?;
+    let x = data.mapv(|v| v.to_f64().unwrap_or(f64::NAN));
+    let threshold = config.lambda / config.rho;
+    let (_, sparse) = self_expression(
+        x.dot(&x.t()).view(),
+        1.0,
+        0.0,
+        config.rho,
+        (config.max_iterations, config.tolerance),
+        |c| Ok(c.mapv(|v| soft_threshold(v, threshold))),
+    )?;
+    let coefficients = sparse.mapv(|v| F::from_f64(v).unwrap_or_else(F::nan));
 
     // Build symmetric affinity: W = |C| + |C^T|
     let mut affinity = Array2::<F>::zeros((n_samples, n_samples));
@@ -780,101 +789,6 @@ pub fn ssc<F: Float + FromPrimitive + Debug>(
         affinity,
         n_clusters,
     })
-}
-
-/// ADMM solver for L1-penalised self-expression.
-fn ssc_admm<F: Float + FromPrimitive + Debug>(
-    data: ArrayView2<F>,
-    config: &SscConfig,
-) -> Result<Array2<F>> {
-    let n = data.shape()[0];
-    let lambda_f = F::from(config.lambda).unwrap_or_else(|| F::one());
-    let rho_f = F::from(config.rho).unwrap_or_else(|| F::one());
-    let one = F::one();
-
-    // Compute X^T X
-    let mut xtx = Array2::<F>::zeros((n, n));
-    for i in 0..n {
-        for j in 0..n {
-            let mut dot = F::zero();
-            for d in 0..data.shape()[1] {
-                dot = dot + data[[i, d]] * data[[j, d]];
-            }
-            xtx[[i, j]] = dot;
-        }
-    }
-
-    // Precompute (X^T X + rho * I)^{-1} via simple iterative method
-    // For moderate n, use direct Cholesky-like decomposition
-    // We use a simplified approach: (X^T X + rho*I) * C_col = X^T X_col + rho * Z_col - U_col
-    // Solved per-column via conjugate gradient-like iterations
-
-    let mut c_mat = Array2::<F>::zeros((n, n));
-    let mut z_mat = Array2::<F>::zeros((n, n));
-    let mut u_mat = Array2::<F>::zeros((n, n));
-
-    // Build A = X^T X + rho * I
-    let mut a_mat = xtx.clone();
-    for i in 0..n {
-        a_mat[[i, i]] = a_mat[[i, i]] + rho_f;
-    }
-
-    let tol_f = F::from(config.tolerance).unwrap_or_else(|| F::epsilon());
-
-    for _iter in 0..config.max_iterations {
-        // C-update: solve A * c_j = xtx_j + rho*(z_j - u_j) for each column j
-        for j in 0..n {
-            let mut rhs = Array1::<F>::zeros(n);
-            for i in 0..n {
-                rhs[i] = xtx[[i, j]] + rho_f * (z_mat[[i, j]] - u_mat[[i, j]]);
-            }
-            // Solve A * x = rhs using Gauss-Seidel (few iterations for ADMM inner)
-            let mut x = Array1::<F>::zeros(n);
-            for _gs in 0..20 {
-                for i in 0..n {
-                    let mut sum = rhs[i];
-                    for k in 0..n {
-                        if k != i {
-                            sum = sum - a_mat[[i, k]] * x[k];
-                        }
-                    }
-                    if a_mat[[i, i]].abs() > F::epsilon() {
-                        x[i] = sum / a_mat[[i, i]];
-                    }
-                }
-            }
-            // Enforce diag(C) = 0
-            x[j] = F::zero();
-            for i in 0..n {
-                c_mat[[i, j]] = x[i];
-            }
-        }
-
-        // Z-update: soft thresholding
-        let thresh = lambda_f / rho_f;
-        for i in 0..n {
-            for j in 0..n {
-                let v = c_mat[[i, j]] + u_mat[[i, j]];
-                z_mat[[i, j]] = soft_threshold(v, thresh);
-            }
-        }
-
-        // U-update: dual variable
-        let mut primal_res = F::zero();
-        for i in 0..n {
-            for j in 0..n {
-                let r = c_mat[[i, j]] - z_mat[[i, j]];
-                u_mat[[i, j]] = u_mat[[i, j]] + r;
-                primal_res = primal_res + r * r;
-            }
-        }
-
-        if primal_res.sqrt() < tol_f {
-            break;
-        }
-    }
-
-    Ok(c_mat)
 }
 
 /// Soft thresholding operator: sign(x) * max(|x| - t, 0).
@@ -929,38 +843,13 @@ fn spectral_from_affinity<F: Float + FromPrimitive + Debug>(
         }
     }
 
-    // Extract k smallest eigenvectors via power iteration on (I - L_sym)
-    // which has largest eigenvalues corresponding to smallest eigenvalues of L_sym
-    let shifted = {
-        let mut m = Array2::<F>::zeros((n, n));
-        for i in 0..n {
-            for j in 0..n {
-                m[[i, j]] = if i == j {
-                    F::one() - l_sym[[i, j]]
-                } else {
-                    F::zero() - l_sym[[i, j]]
-                };
-            }
-        }
-        m
-    };
-
-    let mut eigvecs = Array2::<F>::zeros((n, k));
-    let mut deflated = shifted.clone();
-
-    for kk in 0..k {
-        let v = power_iteration(&deflated, 100)?;
-        for i in 0..n {
-            eigvecs[[i, kk]] = v[i];
-        }
-        // Deflate: remove component along v
-        let eigenval = rayleigh_quotient(&deflated, &v);
-        for i in 0..n {
-            for j in 0..n {
-                deflated[[i, j]] = deflated[[i, j]] - eigenval * v[i] * v[j];
-            }
-        }
-    }
+    // The k largest eigenvalues of I - L_sym belong to the k smallest of L_sym
+    let shifted = Array2::from_shape_fn((n, n), |(i, j)| {
+        let one = if i == j { 1.0 } else { 0.0 };
+        one - l_sym[[i, j]].to_f64().unwrap_or(f64::NAN)
+    });
+    let mut eigvecs =
+        leading_eigenvectors(shifted.view(), k)?.mapv(|x| F::from_f64(x).unwrap_or_else(F::nan));
 
     // Row-normalise eigenvectors
     for i in 0..n {
@@ -977,143 +866,9 @@ fn spectral_from_affinity<F: Float + FromPrimitive + Debug>(
     }
 
     // K-means on the rows of eigvecs
-    let labels = simple_kmeans(eigvecs.view(), k, 50);
-    Ok(labels)
-}
-
-/// Power iteration to find the dominant eigenvector.
-fn power_iteration<F: Float + FromPrimitive + Debug>(
-    mat: &Array2<F>,
-    max_iter: usize,
-) -> Result<Array1<F>> {
-    let n = mat.shape()[0];
-    let mut v = Array1::<F>::zeros(n);
-    // Initialize with alternating signs for better convergence
-    for i in 0..n {
-        v[i] = if i % 2 == 0 {
-            F::one()
-        } else {
-            F::zero() - F::one()
-        };
-    }
-    // Normalize
-    let mut norm = F::zero();
-    for i in 0..n {
-        norm = norm + v[i] * v[i];
-    }
-    let norm = norm.sqrt();
-    if norm > F::epsilon() {
-        for i in 0..n {
-            v[i] = v[i] / norm;
-        }
-    }
-
-    for _ in 0..max_iter {
-        // w = M * v
-        let mut w = Array1::<F>::zeros(n);
-        for i in 0..n {
-            for j in 0..n {
-                w[i] = w[i] + mat[[i, j]] * v[j];
-            }
-        }
-        // Normalize
-        let mut norm = F::zero();
-        for i in 0..n {
-            norm = norm + w[i] * w[i];
-        }
-        let norm = norm.sqrt();
-        if norm < F::epsilon() {
-            break;
-        }
-        for i in 0..n {
-            v[i] = w[i] / norm;
-        }
-    }
-    Ok(v)
-}
-
-/// Rayleigh quotient v^T M v / v^T v.
-fn rayleigh_quotient<F: Float>(mat: &Array2<F>, v: &Array1<F>) -> F {
-    let n = v.len();
-    let mut num = F::zero();
-    let mut den = F::zero();
-    for i in 0..n {
-        den = den + v[i] * v[i];
-        for j in 0..n {
-            num = num + v[i] * mat[[i, j]] * v[j];
-        }
-    }
-    if den > F::epsilon() {
-        num / den
-    } else {
-        F::zero()
-    }
-}
-
-/// Simple k-means for spectral clustering post-processing.
-fn simple_kmeans<F: Float + FromPrimitive + Debug>(
-    data: ArrayView2<F>,
-    k: usize,
-    max_iter: usize,
-) -> Array1<i32> {
-    let (n, d) = (data.shape()[0], data.shape()[1]);
-    if n == 0 || k == 0 {
-        return Array1::from_elem(n, -1i32);
-    }
-
-    // Initialize centroids from first k distinct rows
-    let mut centroids = Array2::<F>::zeros((k, d));
-    let step = (n as f64 / k as f64).max(1.0);
-    for ci in 0..k {
-        let idx = ((ci as f64 * step) as usize).min(n - 1);
-        centroids.row_mut(ci).assign(&data.row(idx));
-    }
-
-    let mut labels = Array1::from_elem(n, 0i32);
-
-    for _ in 0..max_iter {
-        // Assign
-        let mut changed = false;
-        for i in 0..n {
-            let mut best = 0i32;
-            let mut best_d = f64::MAX;
-            for ci in 0..k {
-                let dd = euclidean_sq_f64(data.row(i), centroids.row(ci));
-                if dd < best_d {
-                    best_d = dd;
-                    best = ci as i32;
-                }
-            }
-            if labels[i] != best {
-                labels[i] = best;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-
-        // Update centroids
-        let mut counts = vec![0usize; k];
-        let mut sums = Array2::<F>::zeros((k, d));
-        for i in 0..n {
-            let ci = labels[i] as usize;
-            counts[ci] += 1;
-            for dd in 0..d {
-                sums[[ci, dd]] = sums[[ci, dd]] + data[[i, dd]];
-            }
-        }
-        for ci in 0..k {
-            if counts[ci] > 0 {
-                let cnt = F::from(counts[ci]).unwrap_or_else(|| F::one());
-                for dd in 0..d {
-                    centroids[[ci, dd]] = sums[[ci, dd]] / cnt;
-                }
-            }
-        }
-    }
-
-    labels
+    let rows = eigvecs.mapv(|x| x.to_f64().unwrap_or(f64::NAN));
+    let labels = kmeans_labels(rows.view(), k, 50, 0);
+    Ok(labels.into_iter().map(|label| label as i32).collect())
 }
 
 /// Squared Euclidean distance as f64.

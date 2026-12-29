@@ -136,7 +136,7 @@ fn demo_stable_variance() -> CoreResult<()> {
     let stable_var = stable_variance(&data, 1)?;
 
     println!("Dataset: {n} points with large mean ({mean}) and small variance");
-    println!("Expected variance: ~{}", std * std);
+    println!("Expected variance: ~{}", std * std / 12.0); // of a uniform distribution of width std
     println!("Naive single-pass variance: {naive_var}");
     println!(
         "Welford's algorithm variance: {}",

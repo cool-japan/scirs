@@ -1,10 +1,12 @@
 # scirs2-cluster TODO
 
-## Status: v0.6.7 (released 2026-12-26)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** spectral co-clustering, biclustering and subspace clustering find planted groups that they missed. `SparseSubspaceClustering::gs_iter` has no effect any more. Known issues: `hierarchy::linkage` with `Centroid`, `Median` and `Ward`, `quantum_annealing_clustering`. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-cluster`, 2026-12-28, 0 failed): 982 passed / 0 ignored with default features; 1082 passed / 0 ignored with `--all-features`; 103 documentation examples pass.
 
 **0.6.7:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades); the content below remains accurate.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 978 passed / 0 skipped with default features; 1078 passed / 0 skipped with `--all-features`.
 
 **0.6.6:** Bayesian tuning acquisition functions use the tail-accurate `scirs2_core::numeric::erf` Phi / phi, and the Thompson-sampling inverse normal cdf is the exact `norm_ppf`; adapted to sysinfo 0.40 (`ResourceSampler` returns the penalty-neutral `(0.0, 0.0)` when the system cannot be read). See CHANGELOG.md `[0.6.6]`.
 

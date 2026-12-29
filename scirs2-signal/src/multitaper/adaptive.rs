@@ -3,7 +3,7 @@
 use super::utils::compute_fft;
 use super::windows::dpss;
 use crate::error::{SignalError, SignalResult};
-use scirs2_core::ndarray::Array2;
+use scirs2_core::ndarray::{Array2, ArrayView1};
 use scirs2_core::numeric::Complex64;
 use scirs2_core::numeric::{Float, NumCast};
 use scirs2_core::random::{Rng, RngExt};
@@ -165,96 +165,74 @@ where
         f
     };
 
-    // Compute adaptively weighted PSD
     let mut psd = vec![0.0; n_freqs];
 
     if adaptive_val {
-        // Adaptive weights (Thomson's method)
-        // Initial estimate using eigenvalue weights
-        let mut s_initial = vec![0.0; n_freqs];
-
-        for j in 0..n_freqs {
-            let mut weighted_sum = 0.0;
-            let mut weight_sum = 0.0;
-
-            for i in 0..k_val {
-                let weight = eigenvalues[i];
-                weighted_sum += weight * spectra[[i, j]];
-                weight_sum += weight;
-            }
-
-            s_initial[j] = weighted_sum / weight_sum;
-        }
-
-        // Compute adaptive weights using iterative procedure
-        let mut weights = Array2::zeros((k_val, n_freqs));
-        let iterations = 3; // Number of iterations for convergence
-
-        for _ in 0..iterations {
-            for j in 0..n_freqs {
-                // Compute weights
-                let mut denominator = 0.0;
-
-                for i in 0..k_val {
-                    let numerator = eigenvalues[i];
-                    denominator += numerator.powi(2) / (s_initial[j] + 1e-10);
-                    weights[[i, j]] = numerator / (s_initial[j] + 1e-10);
-                }
-
-                // Normalize weights
-                for i in 0..k_val {
-                    weights[[i, j]] /= denominator + 1e-10;
-                }
-
-                // Update PSD estimate
-                let mut weighted_sum = 0.0;
-                for i in 0..k_val {
-                    weighted_sum += weights[[i, j]] * spectra[[i, j]];
-                }
-
-                s_initial[j] = weighted_sum;
-            }
-        }
-
-        // Final PSD with adaptive weights
-        for j in 0..n_freqs {
-            let mut weighted_sum = 0.0;
-
-            for i in 0..k_val {
-                weighted_sum += weights[[i, j]] * spectra[[i, j]];
-            }
-
-            // Scale by sampling frequency for correct units
-            let scaling = if return_onesided_val && j > 0 && j < n_freqs - 1 {
-                2.0 / fs_val // Factor of 2 for one-sided spectrum (except DC and Nyquist)
-            } else {
-                1.0 / fs_val
-            };
-
-            psd[j] = weighted_sum * scaling;
-        }
+        psd = adaptive_average(&spectra, &eigenvalues.to_vec(), variance(&x_f64), 150);
     } else {
-        // Non-adaptive (eigenvalue-weighted)
-        for j in 0..n_freqs {
-            let mut weighted_sum = 0.0;
-            let mut weight_sum = 0.0;
-
-            for i in 0..k_val {
-                let weight = eigenvalues[i];
-                weighted_sum += weight * spectra[[i, j]];
-                weight_sum += weight;
-            }
-
-            // Scale by sampling frequency for correct units
-            let scaling = if return_onesided_val && j > 0 && j < n_freqs - 1 {
-                2.0 / (fs_val * weight_sum) // Factor of 2 for one-sided spectrum
-            } else {
-                1.0 / (fs_val * weight_sum)
-            };
-
-            psd[j] = weighted_sum * scaling;
+        let total = eigenvalues.sum();
+        for (value, column) in psd.iter_mut().zip(spectra.columns()) {
+            *value = column.dot(&eigenvalues) / total;
         }
     }
+    to_density(&mut psd, fs_val, nfft_val, return_onesided_val);
 
     Ok((freqs, psd))
+}
+
+/// Variance of a signal about its mean
+pub(crate) fn variance(x: &[f64]) -> f64 {
+    let n = x.len() as f64;
+    let mean = x.iter().sum::<f64>() / n;
+    x.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n
+}
+
+/// Thomson's adaptive average of the eigenspectra (one per row) of tapers with the concentrations
+/// `ratios`: the weights are `ratio * S^2 / (ratio * S + (1 - ratio) * variance)^2`, where `S` is the
+/// result itself (Percival and Walden, 1993, equations 368a and 370a).
+pub(crate) fn adaptive_average(
+    spectra: &Array2<f64>,
+    ratios: &[f64],
+    variance: f64,
+    max_iter: usize,
+) -> Vec<f64> {
+    let first = spectra.nrows().min(2);
+    let average = |column: ArrayView1<f64>| {
+        let mut s = column.iter().take(first).sum::<f64>() / first as f64;
+        for _ in 0..max_iter {
+            let (mut sum, mut weights) = (0.0, 0.0);
+            for (power, ratio) in column.iter().zip(ratios) {
+                let noise = (1.0 - ratio).max(0.0) * variance;
+                let gain = ratio * s + noise;
+                let weight = if gain > 0.0 {
+                    ratio * (s / gain).powi(2)
+                } else {
+                    *ratio
+                };
+                sum += weight * power;
+                weights += weight;
+            }
+            if weights <= 0.0 {
+                break;
+            }
+            let next = sum / weights;
+            let done = (next - s).abs() <= 1e-12 * next;
+            s = next;
+            if done {
+                break;
+            }
+        }
+        s
+    };
+    spectra.columns().into_iter().map(average).collect()
+}
+
+/// From the squared transform of a signal with a taper of the unit norm to the power per frequency.
+/// The one-sided spectrum has the power of both signs everywhere except at zero and at the Nyquist
+/// frequency.
+pub(crate) fn to_density(psd: &mut [f64], fs: f64, nfft: usize, onesided: bool) {
+    for (i, value) in psd.iter_mut().enumerate() {
+        let twice = onesided && i > 0 && 2 * i != nfft;
+        *value *= if twice { 2.0 } else { 1.0 } / fs;
+    }
 }

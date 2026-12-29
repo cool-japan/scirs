@@ -1,23 +1,39 @@
-//! Custom activation function framework (simplified)
+//! Custom activation functions
 //!
-//! This module provides a basic framework for custom activation functions.
-//! The implementation is simplified to focus on compilation and basic functionality.
+//! `swish`, `mish`, `gelu` and `parametric_relu` are built in; [`register_activation`] adds others,
+//! which [`custom_activation`] then finds by their name.
 
 use crate::op::{ComputeContext, GradientContext, Op, OpError};
 use crate::tensor::Tensor;
+use crate::tensor_ops::matrix_calculus::append_unsupported_grad;
 use crate::Float;
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-/// Simple registry for activation function names
-static ACTIVATION_REGISTRY: LazyLock<Mutex<HashMap<String, u8>>> = LazyLock::new(|| {
-    let mut registry = HashMap::new();
-    registry.insert("swish".to_string(), 1);
-    registry.insert("mish".to_string(), 2);
-    registry.insert("gelu".to_string(), 3);
-    registry.insert("parametric_relu".to_string(), 4);
-    Mutex::new(registry)
-});
+/// Names of the functions that need no registration
+const BUILT_IN: [&str; 4] = ["gelu", "mish", "parametric_relu", "swish"];
+
+/// The registered functions by name. Each entry is an `Arc<dyn CustomActivation<F>>`, one for each
+/// number type `F`.
+type Registry = BTreeMap<String, Vec<Box<dyn Any + Send + Sync>>>;
+
+static ACTIVATION_REGISTRY: Mutex<Registry> = Mutex::new(BTreeMap::new());
+
+fn registry() -> MutexGuard<'static, Registry> {
+    ACTIVATION_REGISTRY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The function `name` for the number type `F`
+fn find_activation<F: Float>(name: &str) -> Option<Arc<dyn CustomActivation<F>>> {
+    registry()
+        .get(name)?
+        .iter()
+        .find_map(|entry| entry.downcast_ref::<Arc<dyn CustomActivation<F>>>())
+        .cloned()
+}
 
 /// Properties of activation functions for optimization hints
 #[derive(Debug, Clone, Default)]
@@ -40,10 +56,74 @@ pub trait CustomActivation<F: Float>: Send + Sync {
     }
 }
 
+/// Value and derivative of a built-in function
+fn built_in<F: Float>(name: &str, params: &[f64], x: F) -> Option<(F, F)> {
+    let (x, one) = (x.to_f64()?, 1.0_f64);
+    let sigmoid = one / (one + (-x).exp());
+    let (value, derivative) = match name {
+        "swish" => (x * sigmoid, sigmoid + x * sigmoid * (one - sigmoid)),
+        "mish" => {
+            // ln(1 + eˣ) without overflow
+            let t = (x.max(0.0) + (-x.abs()).exp().ln_1p()).tanh();
+            (x * t, t + x * sigmoid * (one - t * t))
+        }
+        "gelu" => {
+            use special::Error;
+            // The distribution function of the normal distribution
+            let phi = 0.5 * (-x * std::f64::consts::FRAC_1_SQRT_2).compl_error();
+            let density = (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt();
+            (x * phi, phi + x * density)
+        }
+        "parametric_relu" => {
+            let slope = if x > 0.0 {
+                one
+            } else {
+                params.first().copied().unwrap_or(0.01)
+            };
+            (slope * x, slope)
+        }
+        _ => return None,
+    };
+    Some((F::from(value)?, F::from(derivative)?))
+}
+
+/// Values of the function `name`, or of its derivative
+fn apply<F: Float>(
+    name: &str,
+    params: &[f64],
+    input: &scirs2_core::ndarray::ArrayViewD<F>,
+    derivative: bool,
+) -> Result<scirs2_core::ndarray::ArrayD<F>, OpError> {
+    if let Some(function) = find_activation::<F>(name) {
+        return Ok(input.mapv(|x| {
+            if derivative {
+                function.derivative(x)
+            } else {
+                function.forward(x)
+            }
+        }));
+    }
+    if !BUILT_IN.contains(&name) {
+        return Err(OpError::Other(format!(
+            "Unknown activation function for this number type: {name}"
+        )));
+    }
+    Ok(input.mapv(|x| match built_in(name, params, x) {
+        Some((value, slope)) => {
+            if derivative {
+                slope
+            } else {
+                value
+            }
+        }
+        None => F::nan(),
+    }))
+}
+
 /// Operation for applying custom activation functions
 pub struct CustomActivationOp {
     pub function_name: String,
-    #[allow(dead_code)]
+    /// The first one is the slope of `parametric_relu` for negative numbers
     pub learnable_params: Vec<f64>,
 }
 
@@ -53,52 +133,58 @@ impl<F: Float> Op<F> for CustomActivationOp {
     }
 
     fn compute(&self, ctx: &mut ComputeContext<F>) -> Result<(), OpError> {
-        let input = ctx.input(0);
-
-        // Simple element-wise activation function
-        let output = match self.function_name.as_str() {
-            "swish" => input.mapv(|x| {
-                let sigmoid_x = F::one() / (F::one() + (-x).exp());
-                x * sigmoid_x
-            }),
-            "mish" => input.mapv(|x| {
-                let softplus_x = (F::one() + x.exp()).ln();
-                x * softplus_x.tanh()
-            }),
-            "gelu" => input.mapv(|x| {
-                let half = F::from(0.5).expect("Failed to convert constant to float");
-                let one = F::one();
-                half * x * (one + x.tanh())
-            }),
-            "parametric_relu" => {
-                let negative_slope = if self.learnable_params.is_empty() {
-                    F::from(0.01).expect("Failed to convert constant to float")
-                } else {
-                    F::from(self.learnable_params[0]).expect("Failed to convert to float")
-                };
-                input.mapv(|x| if x > F::zero() { x } else { negative_slope * x })
-            }
-            _ => {
-                return Err(OpError::Other(format!(
-                    "Unknown activation function: {}",
-                    self.function_name
-                )));
-            }
-        };
-
+        let output = apply(
+            &self.function_name,
+            &self.learnable_params,
+            &ctx.input(0),
+            false,
+        )?;
         ctx.append_output(output);
         Ok(())
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        let gy = ctx.output_grad();
-        let _input = ctx.input(0);
-
-        // Simplified gradient computation - use identity for now
-        let grad_multiplier = crate::tensor_ops::ones(&[1], ctx.graph());
-
-        let grad_input = gy * grad_multiplier;
+        let slope = Tensor::builder(ctx.graph())
+            .append_input(ctx.input(0), false)
+            .build(CustomActivationSlopeOp {
+                function_name: self.function_name.clone(),
+                learnable_params: self.learnable_params.clone(),
+            });
+        let grad_input = *ctx.output_grad() * slope;
         ctx.append_input_grad(0, Some(grad_input));
+    }
+}
+
+/// Derivative of a custom activation function
+struct CustomActivationSlopeOp {
+    function_name: String,
+    learnable_params: Vec<f64>,
+}
+
+impl<F: Float> Op<F> for CustomActivationSlopeOp {
+    fn name(&self) -> &'static str {
+        "CustomActivationSlope"
+    }
+
+    fn compute(&self, ctx: &mut ComputeContext<F>) -> Result<(), OpError> {
+        let output = apply(
+            &self.function_name,
+            &self.learnable_params,
+            &ctx.input(0),
+            true,
+        )?;
+        ctx.append_output(output);
+        Ok(())
+    }
+
+    fn grad(&self, ctx: &mut GradientContext<F>) {
+        append_unsupported_grad(
+            ctx,
+            format!(
+                "activation function {}: the second derivative is not known",
+                self.function_name
+            ),
+        );
     }
 }
 
@@ -173,11 +259,11 @@ impl<F: Float> CustomActivation<F> for BuiltCustomActivation<F> {
         if let Some(ref derivative_fn) = self.derivative_fn {
             (derivative_fn)(x)
         } else {
-            let h = F::from(1e-8).expect("Failed to convert constant to float");
-            let x_plus_h = x + h;
-            let x_minus_h = x - h;
-            ((self.forward_fn)(x_plus_h) - (self.forward_fn)(x_minus_h))
-                / (F::from(2.0).expect("Failed to convert constant to float") * h)
+            // The cube root of the precision balances rounding and the error of the formula, and the
+            // difference of the two places is the step that was really made.
+            let h = F::epsilon().cbrt() * x.abs().max(F::one());
+            let (above, below) = (x + h, x - h);
+            ((self.forward_fn)(above) - (self.forward_fn)(below)) / (above - below)
         }
     }
 
@@ -188,13 +274,37 @@ impl<F: Float> CustomActivation<F> for BuiltCustomActivation<F> {
 
 // Public API functions
 
-/// Register a custom activation function (simplified implementation)
+/// Registers a function for [`custom_activation`] under `name`, for the number type `F`
+///
+/// A function that was registered before under the same name, or a built-in one, is replaced.
+///
+/// ```
+/// use scirs2_autograd as ag;
+/// use ag::tensor_ops as T;
+///
+/// let cube = T::create_custom_activation::<f64>()
+///     .forward(|x| x * x * x)
+///     .derivative(|x| 3.0 * x * x)
+///     .build();
+/// T::register_activation("cube", cube);
+/// ag::run(|g| {
+///     let x = T::scalar(2.0, g);
+///     let y = T::custom_activation(&x, "cube");
+///     let slope = T::grad(&[y], &[x])[0];
+///     assert_eq!(y.eval(g).expect("value")[[]], 8.0);
+///     assert_eq!(slope.eval(g).expect("slope")[[]], 12.0);
+/// });
+/// ```
 #[allow(dead_code)]
 pub fn register_activation<F: Float + 'static>(
-    _name: &str,
+    name: &str,
     activation: impl CustomActivation<F> + 'static,
 ) {
-    // Simplified registration
+    let function: Arc<dyn CustomActivation<F>> = Arc::new(activation);
+    let mut registry = registry();
+    let entries = registry.entry(name.to_string()).or_default();
+    entries.retain(|entry| !entry.is::<Arc<dyn CustomActivation<F>>>());
+    entries.push(Box::new(function));
 }
 
 /// Apply a custom activation function to a tensor
@@ -237,17 +347,17 @@ pub fn create_custom_activation<F: Float>() -> CustomActivationBuilder<F> {
 /// Get list of registered activation functions
 #[allow(dead_code)]
 pub fn list_activation_functions() -> Vec<String> {
-    let registry = ACTIVATION_REGISTRY.lock().expect("Operation failed");
-    let mut functions: Vec<String> = registry.keys().cloned().collect();
+    let mut functions: Vec<String> = registry().keys().cloned().collect();
+    functions.extend(BUILT_IN.map(String::from));
     functions.sort();
+    functions.dedup();
     functions
 }
 
 /// Check if an activation function is registered
 #[allow(dead_code)]
 pub fn is_activation_registered(name: &str) -> bool {
-    let registry = ACTIVATION_REGISTRY.lock().expect("Operation failed");
-    registry.contains_key(name)
+    BUILT_IN.contains(&name) || registry().contains_key(name)
 }
 
 #[cfg(test)]

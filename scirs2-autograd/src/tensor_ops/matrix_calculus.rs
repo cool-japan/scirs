@@ -43,6 +43,7 @@
 use crate::op::{ComputeContext, GradientContext, Op, OpError};
 use crate::Float;
 use scirs2_core::ndarray::{Array1, Array2, ArrayView2, Ix2};
+use scirs2_core::numeric::matrix_functions as kernel;
 
 // ---------------------------------------------------------------------------
 // Small dense-linear-algebra helpers
@@ -60,18 +61,6 @@ pub(crate) fn max_abs<F: Float>(a: &ArrayView2<F>) -> F {
     })
 }
 
-/// Maximum absolute row sum (the induced infinity norm).
-pub(crate) fn inf_norm<F: Float>(a: &ArrayView2<F>) -> F {
-    let mut best = F::zero();
-    for row in a.rows() {
-        let s = row.iter().fold(F::zero(), |acc, &v| acc + v.abs());
-        if s > best {
-            best = s;
-        }
-    }
-    best
-}
-
 fn constant<F: Float>(v: f64) -> Result<F, OpError> {
     F::from(v).ok_or_else(|| {
         OpError::Other(format!(
@@ -80,66 +69,37 @@ fn constant<F: Float>(v: f64) -> Result<F, OpError> {
     })
 }
 
-/// Dense inverse by Gauss-Jordan elimination with partial pivoting.
-pub(crate) fn inverse<F: Float>(a: &ArrayView2<F>) -> Result<Array2<F>, OpError> {
+/// Solves `a x = b` for every column of `b` by elimination with partial pivoting.
+///
+/// A pivot that is nothing but the rounding error of the terms that it is made of is an error,
+/// whatever the unit of the matrix.
+pub(crate) fn solve_columns<F: Float>(
+    a: &ArrayView2<F>,
+    b: &ArrayView2<F>,
+) -> Result<Array2<F>, OpError> {
     let n = a.nrows();
-    if a.ncols() != n {
+    if a.ncols() != n || b.nrows() != n {
+        return Err(OpError::IncompatibleShape(
+            "a linear system requires a square matrix and as many equations".into(),
+        ));
+    }
+    if n == 0 || b.ncols() == 0 {
+        return Ok(b.to_owned());
+    }
+    let elements = |m: &ArrayView2<F>| m.iter().copied().collect::<Vec<F>>();
+    let x = scirs2_core::numeric::small_matrix::solve(n, &elements(a), &elements(b));
+    let x = x.ok_or_else(|| OpError::Other("Matrix is singular to working precision".into()))?;
+    Array2::from_shape_vec(b.dim(), x).map_err(|e| OpError::Other(e.to_string()))
+}
+
+/// Inverse of a matrix, see [`solve_columns`].
+pub(crate) fn inverse<F: Float>(a: &ArrayView2<F>) -> Result<Array2<F>, OpError> {
+    if a.nrows() != a.ncols() {
         return Err(OpError::IncompatibleShape(
             "matrix inverse requires a square matrix".into(),
         ));
     }
-    let mut work = a.to_owned();
-    let mut inv = Array2::<F>::eye(n);
-    let scale = max_abs(a);
-    // Relative singularity threshold: an absolute `epsilon` test declares a well
-    // conditioned but small-magnitude matrix singular, and a badly scaled but singular
-    // matrix non-singular.
-    let tol = if scale > F::zero() {
-        scale * F::epsilon() * constant::<F>(16.0)?
-    } else {
-        F::epsilon()
-    };
-
-    for col in 0..n {
-        let mut pivot_row = col;
-        for row in (col + 1)..n {
-            if work[[row, col]].abs() > work[[pivot_row, col]].abs() {
-                pivot_row = row;
-            }
-        }
-        if work[[pivot_row, col]].abs() <= tol {
-            return Err(OpError::Other(
-                "matrix calculus: matrix is singular to working precision".into(),
-            ));
-        }
-        if pivot_row != col {
-            for j in 0..n {
-                work.swap((col, j), (pivot_row, j));
-                inv.swap((col, j), (pivot_row, j));
-            }
-        }
-        let pivot = work[[col, col]];
-        for j in 0..n {
-            work[[col, j]] /= pivot;
-            inv[[col, j]] /= pivot;
-        }
-        for row in 0..n {
-            if row == col {
-                continue;
-            }
-            let factor = work[[row, col]];
-            if factor == F::zero() {
-                continue;
-            }
-            for j in 0..n {
-                let wj = work[[col, j]];
-                let ij = inv[[col, j]];
-                work[[row, j]] -= factor * wj;
-                inv[[row, j]] -= factor * ij;
-            }
-        }
-    }
-    Ok(inv)
+    solve_columns(a, &Array2::eye(a.nrows()).view())
 }
 
 /// `true` when `a` equals its own transpose to a *relative* tolerance.
@@ -149,10 +109,8 @@ pub(crate) fn is_symmetric<F: Float>(a: &ArrayView2<F>) -> bool {
         return false;
     }
     let scale = max_abs(a);
-    let tol = match F::from(1e-10) {
-        Some(t) => t * (scale + F::one()),
-        None => F::epsilon(),
-    };
+    let ten = F::from(10.0).unwrap_or_else(F::one);
+    let tol = scale * (ten * F::epsilon()).max(F::from(1e-10).unwrap_or_else(F::epsilon));
     for i in 0..n {
         for j in (i + 1)..n {
             if (a[[i, j]] - a[[j, i]]).abs() > tol {
@@ -208,24 +166,18 @@ pub(crate) fn symmetric_eigen<F: Float>(
     // practice; it exists only so a pathological input cannot spin forever.
     let max_sweeps = 60;
     let scale = max_abs(&work.view());
-    let tol = F::epsilon() * (scale + F::one());
+    let tol = F::epsilon() * scale;
+    let mut finished = false;
 
     for _ in 0..max_sweeps {
-        let mut off = F::zero();
-        for i in 0..n {
-            for j in (i + 1)..n {
-                off += work[[i, j]].abs();
-            }
-        }
-        if off <= tol {
-            break;
-        }
+        let mut rotated = false;
         for p in 0..n {
             for q in (p + 1)..n {
                 let apq = work[[p, q]];
                 if apq.abs() <= tol {
                     continue;
                 }
+                rotated = true;
                 let app = work[[p, p]];
                 let aqq = work[[q, q]];
                 let theta = (aqq - app) / (two * apq);
@@ -260,6 +212,15 @@ pub(crate) fn symmetric_eigen<F: Float>(
                 }
             }
         }
+        if !rotated {
+            finished = true;
+            break;
+        }
+    }
+    if !finished {
+        return Err(OpError::Other(format!(
+            "symmetric eigendecomposition: no convergence in {max_sweeps} sweeps"
+        )));
     }
 
     let mut order: Vec<usize> = (0..n).collect();
@@ -296,254 +257,53 @@ pub(crate) fn symmetric_eigen<F: Float>(
 // Matrix functions
 // ---------------------------------------------------------------------------
 
-/// Matrix exponential by scaling-and-squaring with a truncated Taylor series.
-///
-/// `A` is halved until `||A||_inf <= 1/4`, where 24 Taylor terms are accurate to well
-/// below `f64` rounding, and the result is squared back.
+/// Evaluates a function of the shared kernel, which works in `f64`.
+fn evaluate<F: Float>(
+    a: &ArrayView2<F>,
+    function: impl FnOnce(&ArrayView2<f64>) -> kernel::MatrixFunctionResult<f64>,
+) -> Result<Array2<F>, OpError> {
+    if a.nrows() != a.ncols() {
+        return Err(OpError::IncompatibleShape(format!(
+            "a matrix function requires a square matrix, got {} x {}",
+            a.nrows(),
+            a.ncols()
+        )));
+    }
+    kernel::map_real(a, function).map_err(|e| OpError::Other(e.to_string()))
+}
+
+/// Matrix exponential, see [`scirs2_core::numeric::matrix_functions`].
 pub(crate) fn expm<F: Float>(a: &ArrayView2<F>) -> Result<Array2<F>, OpError> {
-    let n = a.nrows();
-    if a.ncols() != n {
-        return Err(OpError::IncompatibleShape(
-            "matrix exponential requires a square matrix".into(),
-        ));
-    }
-    let half = constant::<F>(0.5)?;
-    let quarter = constant::<F>(0.25)?;
-
-    let mut scaled = a.to_owned();
-    let mut squarings = 0usize;
-    let mut norm = inf_norm(&scaled.view());
-    if !norm.is_finite() {
-        return Err(OpError::Other(
-            "matrix exponential: input contains non-finite entries".into(),
-        ));
-    }
-    while norm > quarter && squarings < 128 {
-        scaled.mapv_inplace(|v| v * half);
-        squarings += 1;
-        norm = inf_norm(&scaled.view());
-    }
-
-    let mut result = Array2::<F>::eye(n);
-    let mut term = Array2::<F>::eye(n);
-    for k in 1..=24u32 {
-        let kf = constant::<F>(f64::from(k))?;
-        term = term.dot(&scaled).mapv(|v| v / kf);
-        result += &term;
-    }
-    for _ in 0..squarings {
-        result = result.dot(&result);
-    }
-    Ok(result)
+    evaluate(a, kernel::expm)
 }
 
-/// Principal matrix square root by the Denman-Beavers iteration.
-///
-/// Converges for every matrix with no eigenvalue on the closed negative real axis, and
-/// preserves block-triangular structure (each step is built from inverses and sums),
-/// which is what makes the Fréchet block trick work through [`logm`].
-pub(crate) fn sqrtm<F: Float>(a: &ArrayView2<F>) -> Result<Array2<F>, OpError> {
-    let n = a.nrows();
-    if a.ncols() != n {
-        return Err(OpError::IncompatibleShape(
-            "matrix square root requires a square matrix".into(),
-        ));
-    }
-    let half = constant::<F>(0.5)?;
-    let mut y = a.to_owned();
-    let mut z = Array2::<F>::eye(n);
-    let tol = F::epsilon() * constant::<F>(64.0)?;
-
-    for _ in 0..100 {
-        let y_inv = inverse(&y.view())?;
-        let z_inv = inverse(&z.view())?;
-        let y_next = (&y + &z_inv).mapv(|v| v * half);
-        let z_next = (&z + &y_inv).mapv(|v| v * half);
-        let delta = max_abs(&(&y_next - &y).view());
-        y = y_next;
-        z = z_next;
-        if delta <= tol * (F::one() + max_abs(&y.view())) {
-            break;
-        }
-    }
-    Ok(y)
-}
-
-/// Principal matrix logarithm by inverse scaling and squaring.
-///
-/// Repeated square roots pull `A` towards the identity; once `||X - I||` is small the
-/// logarithm is evaluated from the rapidly convergent `2 atanh(Z)` series with
-/// `Z = (X - I)(X + I)^{-1}`, and the result is scaled back by `2^k`.
+/// Principal matrix logarithm; an error for matrices with an eigenvalue on the closed negative
+/// real axis.
 pub(crate) fn logm<F: Float>(a: &ArrayView2<F>) -> Result<Array2<F>, OpError> {
-    let n = a.nrows();
-    if a.ncols() != n {
-        return Err(OpError::IncompatibleShape(
-            "matrix logarithm requires a square matrix".into(),
-        ));
-    }
-    let two = constant::<F>(2.0)?;
-    let quarter = constant::<F>(0.25)?;
-    let eye = Array2::<F>::eye(n);
-
-    let mut x = a.to_owned();
-    let mut roots = 0usize;
-    while max_abs(&(&x - &eye).view()) > quarter {
-        if roots >= 60 {
-            return Err(OpError::Other(
-                "matrix logarithm: inverse scaling and squaring did not reach the \
-                 convergence region (the matrix may have a negative real eigenvalue)"
-                    .into(),
-            ));
-        }
-        x = sqrtm(&x.view())?;
-        roots += 1;
-    }
-
-    let z = (&x - &eye).dot(&inverse(&(&x + &eye).view())?);
-    let z2 = z.dot(&z);
-    let mut term = z.clone();
-    let mut acc = z;
-    for j in 1..=24u32 {
-        term = term.dot(&z2);
-        let denom = constant::<F>(f64::from(2 * j + 1))?;
-        acc += &term.mapv(|v| v / denom);
-    }
-
-    let mut scale = two;
-    for _ in 0..roots {
-        scale *= two;
-    }
-    Ok(acc.mapv(|v| v * scale))
+    evaluate(a, kernel::logm)
 }
 
-/// Matrix sine and cosine, computed together by scaling and double-angle recovery.
+/// Matrix sine and cosine.
 pub(crate) fn sin_cos_m<F: Float>(a: &ArrayView2<F>) -> Result<(Array2<F>, Array2<F>), OpError> {
-    let n = a.nrows();
-    if a.ncols() != n {
-        return Err(OpError::IncompatibleShape(
-            "matrix sine/cosine requires a square matrix".into(),
-        ));
-    }
-    let half = constant::<F>(0.5)?;
-    let quarter = constant::<F>(0.25)?;
-    let two = constant::<F>(2.0)?;
-
-    let mut scaled = a.to_owned();
-    let mut doublings = 0usize;
-    let mut norm = inf_norm(&scaled.view());
-    if !norm.is_finite() {
-        return Err(OpError::Other(
-            "matrix sine/cosine: input contains non-finite entries".into(),
-        ));
-    }
-    while norm > quarter && doublings < 128 {
-        scaled.mapv_inplace(|v| v * half);
-        doublings += 1;
-        norm = inf_norm(&scaled.view());
-    }
-
-    let a2 = scaled.dot(&scaled);
-    let mut sin = scaled.clone();
-    let mut sin_term = scaled;
-    let mut cos = Array2::<F>::eye(n);
-    let mut cos_term = Array2::<F>::eye(n);
-    for k in 1..=16u32 {
-        let sd = constant::<F>(f64::from((2 * k) * (2 * k + 1)))?;
-        sin_term = sin_term.dot(&a2).mapv(|v| -v / sd);
-        sin += &sin_term;
-
-        let cd = constant::<F>(f64::from((2 * k - 1) * (2 * k)))?;
-        cos_term = cos_term.dot(&a2).mapv(|v| -v / cd);
-        cos += &cos_term;
-    }
-
-    for _ in 0..doublings {
-        // sin(2X) = 2 sin X cos X, cos(2X) = cos^2 X - sin^2 X.
-        let sin_next = sin.dot(&cos).mapv(|v| v * two);
-        let cos_next = cos.dot(&cos) - sin.dot(&sin);
-        sin = sin_next;
-        cos = cos_next;
-    }
-    Ok((sin, cos))
+    Ok((evaluate(a, kernel::sinm)?, evaluate(a, kernel::cosm)?))
 }
 
-/// Matrix hyperbolic sine and cosine from `expm(A)` and `expm(-A)`.
+/// Matrix hyperbolic sine and cosine.
 pub(crate) fn sinh_cosh_m<F: Float>(a: &ArrayView2<F>) -> Result<(Array2<F>, Array2<F>), OpError> {
-    let half = constant::<F>(0.5)?;
-    let exp_a = expm(a)?;
-    let neg = a.mapv(|v| -v);
-    let exp_neg = expm(&neg.view())?;
-    let sinh = (&exp_a - &exp_neg).mapv(|v| v * half);
-    let cosh = (&exp_a + &exp_neg).mapv(|v| v * half);
-    Ok((sinh, cosh))
+    Ok((evaluate(a, kernel::sinhm)?, evaluate(a, kernel::coshm)?))
 }
 
-/// Matrix sign function by the (unscaled) Newton iteration `X <- (X + X^{-1})/2`.
+/// Matrix sign function; an error for matrices with an eigenvalue on the imaginary axis.
 pub(crate) fn signm<F: Float>(a: &ArrayView2<F>) -> Result<Array2<F>, OpError> {
-    let n = a.nrows();
-    if a.ncols() != n {
-        return Err(OpError::IncompatibleShape(
-            "matrix sign requires a square matrix".into(),
-        ));
-    }
-    let half = constant::<F>(0.5)?;
-    let tol = F::epsilon() * constant::<F>(64.0)?;
-    let mut x = a.to_owned();
-    for _ in 0..200 {
-        let x_inv = inverse(&x.view())?;
-        let x_next = (&x + &x_inv).mapv(|v| v * half);
-        let delta = max_abs(&(&x_next - &x).view());
-        x = x_next;
-        if delta <= tol * (F::one() + max_abs(&x.view())) {
-            break;
-        }
-    }
-    Ok(x)
-}
-
-/// Integer matrix power by binary exponentiation.
-fn int_powm<F: Float>(a: &ArrayView2<F>, exponent: u64) -> Array2<F> {
-    let n = a.nrows();
-    let mut result = Array2::<F>::eye(n);
-    let mut base = a.to_owned();
-    let mut e = exponent;
-    while e > 0 {
-        if e & 1 == 1 {
-            result = result.dot(&base);
-        }
-        e >>= 1;
-        if e > 0 {
-            base = base.dot(&base);
-        }
-    }
-    result
+    evaluate(a, kernel::signm)
 }
 
 /// Matrix power `A^p`.
 ///
-/// Integer exponents use binary exponentiation (exact, and valid for singular `A` when
-/// `p >= 0`); non-integer exponents use the principal branch `exp(p log A)`.
+/// Integer exponents use repeated squaring (valid for singular `A` when `p >= 0`), others the
+/// principal power.
 pub(crate) fn powm<F: Float>(a: &ArrayView2<F>, p: f64) -> Result<Array2<F>, OpError> {
-    let n = a.nrows();
-    if a.ncols() != n {
-        return Err(OpError::IncompatibleShape(
-            "matrix power requires a square matrix".into(),
-        ));
-    }
-    if p == 0.0 {
-        return Ok(Array2::<F>::eye(n));
-    }
-    if p.fract() == 0.0 && p.abs() <= 4096.0 {
-        let magnitude = p.abs() as u64;
-        if p > 0.0 {
-            return Ok(int_powm(a, magnitude));
-        }
-        let inv = inverse(a)?;
-        return Ok(int_powm(&inv.view(), magnitude));
-    }
-    let log_a = logm(a)?;
-    let pf = constant::<F>(p)?;
-    expm(&log_a.mapv(|v| v * pf).view())
+    evaluate(a, |x| kernel::powm(x, p))
 }
 
 // ---------------------------------------------------------------------------

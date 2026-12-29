@@ -4,7 +4,7 @@
 //! "Tensor-Train Decomposition", SIAM J. Sci. Comput., 33(5), 2295-2317.
 
 use crate::error::InterpolateError;
-use scirs2_core::ndarray::{Array2, Array3, ArrayD, IxDyn};
+use scirs2_core::ndarray::{s, Array2, Array3, ArrayD, IxDyn};
 
 /// Tensor-train representation of a d-dimensional array.
 ///
@@ -213,13 +213,12 @@ fn row_major_index(idx: &[usize], shape: &[usize]) -> usize {
     flat
 }
 
-// ─── Truncated SVD via deflation + power iteration ────────────────────────────
+// ─── Truncated SVD ────────────────────────────────────────────────────────────
 
 /// Compute a rank-`r` truncated SVD of an `m x n` matrix.
 ///
-/// Uses sequential deflation with power-iteration to extract singular triplets.
 /// Returns `(U, s, Vt)` where `U` is `m x r`, `s` is `r`, `Vt` is `r x n`.
-/// All singular values are non-negative; only those >= `tol * sigma_max` are kept
+/// All singular values are non-negative; only those >= `tol * |A|_F` are kept
 /// (and at most `max_rank`).
 pub fn truncated_svd(
     a: &Array2<f64>,
@@ -234,170 +233,20 @@ pub fn truncated_svd(
         });
     }
     let r_max = max_rank.min(m).min(n);
-    let mat_data: Vec<f64> = a.iter().copied().collect();
-    let (u_data, s_vals, vt_data) = svd_deflation(&mat_data, m, n, r_max, tol);
-
-    let r = s_vals.len();
-    let u_arr = Array2::from_shape_vec((m, r), u_data)
-        .map_err(|e| InterpolateError::ComputationError(format!("SVD U shape error: {e}")))?;
-    let vt_arr = Array2::from_shape_vec((r, n), vt_data)
-        .map_err(|e| InterpolateError::ComputationError(format!("SVD Vt shape error: {e}")))?;
-    Ok((u_arr, s_vals, vt_arr))
-}
-
-/// Extract singular triplets one by one via power-iteration + deflation.
-///
-/// Guarantees non-negative singular values and consistent U/Vt.
-fn svd_deflation(
-    a: &[f64],
-    m: usize,
-    n: usize,
-    max_rank: usize,
-    tol: f64,
-) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-    // Compute Frobenius norm to determine threshold
-    let frob_sq: f64 = a.iter().map(|x| x * x).sum();
-    let sigma_ref = frob_sq.sqrt();
-    if sigma_ref < 1e-300 {
-        let mut u0 = vec![0.0f64; m];
-        let mut v0 = vec![0.0f64; n];
-        if m > 0 {
-            u0[0] = 1.0;
-        }
-        if n > 0 {
-            v0[0] = 1.0;
-        }
-        return (u0, vec![0.0], v0);
-    }
-    let threshold = tol * sigma_ref;
-
-    let mut residual = a.to_vec();
-    let mut u_cols: Vec<Vec<f64>> = Vec::new();
-    let mut s_vals: Vec<f64> = Vec::new();
-    let mut v_rows: Vec<Vec<f64>> = Vec::new();
-
-    for _rank in 0..max_rank {
-        // Initialise v as the row of residual with largest norm
-        let mut vk: Vec<f64> = vec![0.0f64; n];
-        let mut best_norm = 0.0f64;
-        for i in 0..m {
-            let row_norm: f64 = (0..n)
-                .map(|j| residual[i * n + j] * residual[i * n + j])
-                .sum::<f64>()
-                .sqrt();
-            if row_norm > best_norm {
-                best_norm = row_norm;
-                for j in 0..n {
-                    vk[j] = residual[i * n + j];
-                }
-            }
-        }
-        let vnorm: f64 = vk.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if vnorm < 1e-300 {
-            break;
-        }
-        for x in vk.iter_mut() {
-            *x /= vnorm;
-        }
-
-        // Power iteration: alternate between A*v and A^T*u
-        let mut uk = vec![0.0f64; m];
-        for _iter in 0..20 {
-            // uk = A * vk
-            for i in 0..m {
-                let mut s = 0.0f64;
-                for j in 0..n {
-                    s += residual[i * n + j] * vk[j];
-                }
-                uk[i] = s;
-            }
-            let unorm: f64 = uk.iter().map(|x| x * x).sum::<f64>().sqrt();
-            if unorm < 1e-300 {
-                break;
-            }
-            for x in uk.iter_mut() {
-                *x /= unorm;
-            }
-
-            // vk = A^T * uk
-            let mut new_vk = vec![0.0f64; n];
-            for j in 0..n {
-                let mut s = 0.0f64;
-                for i in 0..m {
-                    s += residual[i * n + j] * uk[i];
-                }
-                new_vk[j] = s;
-            }
-            let new_vnorm: f64 = new_vk.iter().map(|x| x * x).sum::<f64>().sqrt();
-            if new_vnorm < 1e-300 {
-                break;
-            }
-            // Check convergence
-            let diff: f64 = new_vk
-                .iter()
-                .zip(vk.iter())
-                .map(|(a, b)| (a / new_vnorm - b).powi(2))
-                .sum::<f64>()
-                .sqrt();
-            for j in 0..n {
-                vk[j] = new_vk[j] / new_vnorm;
-            }
-            if diff < 1e-12 {
-                break;
-            }
-        }
-
-        // Compute sigma = ||A * vk||
-        let mut uk_final = vec![0.0f64; m];
-        for i in 0..m {
-            let mut s = 0.0f64;
-            for j in 0..n {
-                s += residual[i * n + j] * vk[j];
-            }
-            uk_final[i] = s;
-        }
-        let sigma: f64 = uk_final.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if sigma < threshold {
-            break;
-        }
-        for x in uk_final.iter_mut() {
-            *x /= sigma;
-        }
-
-        // Deflate: residual -= sigma * uk * vk^T
-        for i in 0..m {
-            for j in 0..n {
-                residual[i * n + j] -= sigma * uk_final[i] * vk[j];
-            }
-        }
-
-        u_cols.push(uk_final);
-        s_vals.push(sigma);
-        v_rows.push(vk);
-    }
-
-    if s_vals.is_empty() {
-        let mut u0 = vec![0.0f64; m];
-        let mut v0 = vec![0.0f64; n];
-        if m > 0 {
-            u0[0] = 1.0;
-        }
-        if n > 0 {
-            v0[0] = 1.0;
-        }
-        return (u0, vec![threshold.max(1e-300)], v0);
-    }
-
-    let r = s_vals.len();
-    // Pack U in row-major: u_data[i*r + k] = u_cols[k][i]
-    let mut u_data = vec![0.0f64; m * r];
-    for i in 0..m {
-        for k in 0..r {
-            u_data[i * r + k] = u_cols[k][i];
-        }
-    }
-    let vt_data: Vec<f64> = v_rows.into_iter().flatten().collect();
-    (u_data, s_vals, vt_data)
+    let (u, s, vt) = scirs2_linalg::svd(&a.view(), false, None)
+        .map_err(|e| InterpolateError::ComputationError(format!("SVD: {e}")))?;
+    // At least one term, also of a matrix of zeros
+    let threshold = tol * s.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let kept = s
+        .iter()
+        .take(r_max)
+        .take_while(|x| **x >= threshold && **x > 0.0);
+    let r = kept.count().max(1);
+    Ok((
+        u.slice(s![.., ..r]).to_owned(),
+        s.iter().take(r).copied().collect(),
+        vt.slice(s![..r, ..]).to_owned(),
+    ))
 }
 
 // ─── TT-SVD ──────────────────────────────────────────────────────────────────

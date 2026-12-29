@@ -73,7 +73,7 @@ android_min_api = 21
 supported_architectures = ["aarch64", "armv7"]
 
 [workspace.package]
-version = "0.6.8"  # scirs2 0.6.7
+version = "0.6.8"
 edition = "2021"
 authors = ["COOLJAPAN OU (Team KitaSan)"]
 description = "A Rust port of SciPy with AI/ML extensions - Scientific Computing and AI Library"
@@ -318,9 +318,9 @@ indexmap = { version = "2.15" }
 ahash = { version = "0.8" }
 
 # Database drivers
-# Pure-Rust SQLite-compatible backend (Limbo engine, alpha; ROLLBACK/savepoints incomplete)
-oxisql-core = "0.4.1"
-oxisql-sqlite-compat = "0.4.1"
+# SQLite files in pure Rust. 0.4.2 has another engine (turso_core); 0.1.2 to 0.4.1 damaged indexes.
+oxisql-core = "0.4.2"
+oxisql-sqlite-compat = "0.4.2"
 # sqlx removed - not used (postgres/mysql implementations are stubs)
 # mongodb removed - stub only, not actually used
 # redis removed - stub only, not actually used

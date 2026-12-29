@@ -319,11 +319,11 @@ for (let i = 0; i < 1000; i++) {
 ```javascript
 // ❌ Bad: Multiple small operations
 for (let i = 0; i < data.length; i++) {
-  result[i] = scirs2.compute(data[i]);
+  sum += scirs2.sum(new scirs2.WasmArray([data[i]]));
 }
 
 // ✅ Good: Single batch operation
-const result = scirs2.compute_batch(data);
+const sum = scirs2.sum(new scirs2.WasmArray(data));
 ```
 
 ### 3. Use Typed Arrays
@@ -361,7 +361,7 @@ self.onmessage = async (e) => {
   await wasm_bindgen('scirs2_wasm_bg.wasm');
 
   const arr = new wasm_bindgen.WasmArray(data);
-  const result = wasm_bindgen.compute(arr);
+  const result = wasm_bindgen.cumsum(arr);
 
   self.postMessage(result.to_array());
 };

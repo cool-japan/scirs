@@ -10,9 +10,10 @@
 //! - Al-Mohy, A.H. & Higham, N.J. (2009). "A New Scaling and Squaring
 //!   Algorithm for the Matrix Exponential." SIAM Journal on Matrix Analysis.
 
+use super::kernel::{evaluate, evaluate_derivative};
 use crate::error::{LinalgError, LinalgResult};
 use scirs2_core::ndarray::{Array2, ArrayView2, ScalarOperand};
-use scirs2_core::numeric::{Float, NumAssign};
+use scirs2_core::numeric::{matrix_functions as kernel, Float, NumAssign};
 use std::iter::Sum;
 
 // ---------------------------------------------------------------------------
@@ -342,25 +343,10 @@ fn pade_general_polynomials<F: PadeFloat>(
 // Scaling and squaring: main entry point
 // ---------------------------------------------------------------------------
 
-/// Theta values (1-norm thresholds) for choosing Padé order in scaling-and-squaring.
+/// Compute the matrix exponential via Padé approximants with scaling-and-squaring.
 ///
-/// These are taken from Higham (2005), Table 4.1.
-const THETA: [f64; 5] = [
-    1.495_585_217_958_292e-2, // m=3
-    2.539_398_330_063_23e-1,  // m=5
-    9.504_178_996_162_932e-1, // m=7
-    2.097_847_961_257_068,    // m=9
-    5.371_920_351_148_152,    // m=13
-];
-
-const PADE_ORDERS: [usize; 5] = [3, 5, 7, 9, 13];
-
-/// Compute the matrix exponential via [13/13] Padé approximant with scaling-and-squaring.
-///
-/// This is the algorithm of Higham (2005) / Al-Mohy & Higham (2009):
-///   1. Scale A: choose s such that ||A / 2^s||_1 <= theta_13
-///   2. Compute R = R_{13}(A / 2^s) via Padé approximant
-///   3. Unsquare: exp(A) = R^{2^s}
+/// This is the algorithm of Higham (2005) / Al-Mohy & Higham (2009), and the same function as
+/// [`expm`](super::expm).
 ///
 /// # Arguments
 /// * `a` - Input square matrix
@@ -385,57 +371,7 @@ const PADE_ORDERS: [usize; 5] = [3, 5, 7, 9, 13];
 /// assert!((ea[[1, 1]] - cos1).abs() < 1e-12);
 /// ```
 pub fn pade_expm<F: PadeFloat>(a: &ArrayView2<F>) -> LinalgResult<Array2<F>> {
-    let n = a.nrows();
-    if a.ncols() != n {
-        return Err(LinalgError::ShapeError(
-            "pade_expm: matrix must be square".into(),
-        ));
-    }
-    if n == 0 {
-        return Ok(Array2::<F>::zeros((0, 0)));
-    }
-
-    // Special case: 1x1
-    if n == 1 {
-        let mut result = Array2::<F>::zeros((1, 1));
-        result[[0, 0]] = a[[0, 0]].exp();
-        return Ok(result);
-    }
-
-    let a_owned = a.to_owned();
-    let norm = one_norm(&a_owned);
-    let norm_f64 = norm
-        .to_f64()
-        .ok_or_else(|| LinalgError::ComputationError("Cannot convert norm to f64".into()))?;
-
-    // Determine Padé order without scaling
-    for (idx, &theta) in THETA.iter().enumerate() {
-        if norm_f64 <= theta {
-            let m = PADE_ORDERS[idx];
-            return expm_pade(a, m);
-        }
-    }
-
-    // Need scaling
-    let theta_13 = THETA[4];
-    // Choose s such that ||A / 2^s|| <= theta_13
-    let s_f64 = (norm_f64 / theta_13).log2().ceil().max(0.0);
-    let s = s_f64 as u32;
-    let two_s = F::from(2.0_f64.powi(s as i32))
-        .ok_or_else(|| LinalgError::ComputationError("Cannot convert 2^s".into()))?;
-
-    // Scale A
-    let a_scaled = a_owned.map(|&x| x / two_s);
-
-    // Padé [13/13] approximant for the scaled matrix
-    let mut result = expm_pade(&a_scaled.view(), 13)?;
-
-    // Squaring phase: result = result^{2^s}
-    for _ in 0..s {
-        result = matmul_nn(&result.clone(), &result.clone());
-    }
-
-    Ok(result)
+    evaluate(a, kernel::expm)
 }
 
 // ---------------------------------------------------------------------------
@@ -479,46 +415,12 @@ pub fn expm_frechet<F: PadeFloat>(
     a: &ArrayView2<F>,
     e: &ArrayView2<F>,
 ) -> LinalgResult<(Array2<F>, Array2<F>)> {
-    let n = a.nrows();
-    if a.ncols() != n {
-        return Err(LinalgError::ShapeError(
-            "expm_frechet: A must be square".into(),
-        ));
-    }
-    if e.nrows() != n || e.ncols() != n {
+    if e.dim() != a.dim() {
         return Err(LinalgError::ShapeError(
             "expm_frechet: E must have same shape as A".into(),
         ));
     }
-
-    // Build 2n x 2n augmented matrix [[A, E], [0, A]]
-    let n2 = 2 * n;
-    let mut aug = Array2::<F>::zeros((n2, n2));
-
-    for i in 0..n {
-        for j in 0..n {
-            aug[[i, j]] = a[[i, j]]; // top-left block A
-            aug[[i, j + n]] = e[[i, j]]; // top-right block E
-            aug[[i + n, j + n]] = a[[i, j]]; // bottom-right block A
-                                             // bottom-left block remains zero
-        }
-    }
-
-    // Compute exp(aug) via pade_expm
-    let exp_aug = pade_expm(&aug.view())?;
-
-    // Extract exp(A) from top-left block and L(A,E) from top-right block
-    let mut exp_a = Array2::<F>::zeros((n, n));
-    let mut frechet = Array2::<F>::zeros((n, n));
-
-    for i in 0..n {
-        for j in 0..n {
-            exp_a[[i, j]] = exp_aug[[i, j]];
-            frechet[[i, j]] = exp_aug[[i, j + n]];
-        }
-    }
-
-    Ok((exp_a, frechet))
+    evaluate_derivative(a, e, kernel::expm_frechet)
 }
 
 // ---------------------------------------------------------------------------

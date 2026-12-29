@@ -15,6 +15,7 @@
 
 use crate::dwt::{dwt_decompose, dwt_reconstruct, Wavelet};
 use crate::error::{SignalError, SignalResult};
+use crate::wavelet_advanced::shannon_cost;
 use approx::assert_abs_diff_eq;
 use scirs2_core::numeric::{Float, NumCast};
 use std::collections::HashMap;
@@ -135,6 +136,9 @@ impl WaveletPacket {
     }
 
     /// Reconstruct this node from its children
+    ///
+    /// The children do not contain the length of their parent: if it had an odd number of values, the
+    /// result has one more at the end.
     pub fn reconstruct(left: &Self, right: &Self) -> SignalResult<Self> {
         // Check that the nodes are siblings
         if left.level != right.level || left.parent_position() != right.parent_position() {
@@ -151,7 +155,9 @@ impl WaveletPacket {
         }
 
         // Perform one level of inverse DWT
-        let reconstructed = dwt_reconstruct(&left.data, &right.data, left.wavelet)?;
+        let mut reconstructed = dwt_reconstruct(&left.data, &right.data, left.wavelet)?;
+        let filter_len = left.wavelet.get_filter_length()?;
+        reconstructed.truncate(crate::dwt::sample_count(left.data.len(), filter_len));
 
         // Create parent node
         let parent = WaveletPacket::new(
@@ -324,158 +330,8 @@ impl WaveletPacketTree {
             }
         }
 
-        // If we have all nodes at the same level, we need to reconstruct up the tree
-
-        // Group nodes by level
-        let mut nodes_by_level: HashMap<usize, Vec<usize>> = HashMap::new();
-        for &(level, position) in nodes {
-            nodes_by_level.entry(level).or_default().push(position);
-        }
-
-        // If all nodes are at the same level, try a direct reconstruction
-        if nodes_by_level.len() == 1 {
-            let level = *nodes_by_level.keys().next().expect("Operation failed");
-            let positions = nodes_by_level.get(&level).expect("Operation failed");
-
-            // If we have all nodes at this level, we can reconstruct
-            let nodes_at_level = 1 << level; // 2^level
-            if positions.len() == nodes_at_level {
-                // Reconstruct from this level to the root
-                // Start with clones of the nodes at this level
-                let mut current_nodes: HashMap<usize, WaveletPacket> = HashMap::new();
-                for &pos in positions {
-                    if let Some(node) = self.nodes.get(&(level, pos)) {
-                        current_nodes.insert(pos, node.clone());
-                    }
-                }
-
-                // Reconstruct level by level
-                for l in (0..level).rev() {
-                    let mut next_level_nodes = HashMap::new();
-
-                    // Process pairs of nodes
-                    for parent_pos in 0..(1 << l) {
-                        let left_pos = parent_pos * 2;
-                        let right_pos = left_pos + 1;
-
-                        if let (Some(left), Some(right)) =
-                            (current_nodes.get(&left_pos), current_nodes.get(&right_pos))
-                        {
-                            if let Ok(parent) = WaveletPacket::reconstruct(left, right) {
-                                next_level_nodes.insert(parent_pos, parent);
-                            }
-                        }
-                    }
-
-                    current_nodes = next_level_nodes;
-                }
-
-                // Return the root node data if available
-                if let Some(root) = current_nodes.get(&0) {
-                    return Ok(root.data.clone());
-                }
-            }
-        }
-
-        // If we can't do a direct reconstruction, try a more general approach
-        // For simplicity, we'll start by supporting only complete levels
-        let level = *nodes_by_level.keys().next().unwrap_or(&0);
-        if let Some(positions) = nodes_by_level.get(&level) {
-            if positions.len() == 1 << level {
-                // We have all nodes at this level, reconstruct the signal
-
-                // First, collect the nodes' data in correct order
-                let mut subbands = Vec::with_capacity(positions.len());
-                for pos in 0..(1 << level) {
-                    if let Some(node) = self.nodes.get(&(level, pos)) {
-                        subbands.push(node.data.clone());
-                    } else {
-                        return Err(SignalError::ValueError(format!(
-                            "Missing node at level {} position {}",
-                            level, pos
-                        )));
-                    }
-                }
-
-                // Enhanced reconstruction: Proper inverse wavelet packet transform
-                // This implementation correctly reconstructs from coefficients at any level
-                let mut current_nodes = HashMap::new();
-
-                // Initialize with the nodes at the given level
-                for (i, subband) in subbands.iter().enumerate() {
-                    let node = WaveletPacket::new(
-                        level,
-                        i,
-                        subband.clone(),
-                        self.root.wavelet,
-                        &self.root.mode,
-                    );
-                    current_nodes.insert(i, node);
-                }
-
-                // Reconstruct level by level up to the root
-                for l in (0..level).rev() {
-                    let mut next_level_nodes = HashMap::new();
-                    let nodes_at_level = 1 << l; // 2^l
-
-                    for parent_pos in 0..nodes_at_level {
-                        let left_pos = parent_pos * 2;
-                        let right_pos = left_pos + 1;
-
-                        if let (Some(left), Some(right)) =
-                            (current_nodes.get(&left_pos), current_nodes.get(&right_pos))
-                        {
-                            match WaveletPacket::reconstruct(left, right) {
-                                Ok(parent) => {
-                                    next_level_nodes.insert(parent_pos, parent);
-                                }
-                                Err(e) => {
-                                    return Err(SignalError::ComputationError(format!(
-                                        "Failed to reconstruct parent node at level {} position {}: {}",
-                                        l, parent_pos, e
-                                    )));
-                                }
-                            }
-                        } else {
-                            return Err(SignalError::ValueError(format!(
-                                "Missing child nodes for reconstruction at level {} position {}",
-                                l + 1,
-                                left_pos
-                            )));
-                        }
-                    }
-
-                    current_nodes = next_level_nodes;
-                }
-
-                // Extract the reconstructed signal from the root node
-                if let Some(root_node) = current_nodes.get(&0) {
-                    let reconstructed = root_node.data.clone();
-
-                    // Validate reconstruction quality
-                    let original_energy: f64 = self.root.data.iter().map(|x| x * x).sum();
-                    let reconstructed_energy: f64 = reconstructed.iter().map(|x| x * x).sum();
-
-                    if original_energy > 1e-12 {
-                        let energy_ratio = reconstructed_energy / original_energy;
-                        if ((energy_ratio - 1.0) as f64).abs() > 0.1 {
-                            eprintln!("Warning: Energy conservation issue in WPT reconstruction. Ratio: {:.6}", energy_ratio);
-                        }
-                    }
-
-                    return Ok(reconstructed);
-                } else {
-                    return Err(SignalError::ComputationError(
-                        "Failed to reconstruct root node".to_string(),
-                    ));
-                }
-            }
-        }
-
-        // If we can't do any reconstruction, return an error
-        Err(SignalError::ValueError(
-            "Could not reconstruct signal from the given nodes".to_string(),
-        ))
+        // Merge the nodes, of whatever levels, up to the root
+        self.reconstruct_best_basis(nodes, None)
     }
 
     /// Enhanced validation of the wavelet packet tree
@@ -706,9 +562,15 @@ impl WaveletPacketTree {
         }
 
         // Compute cost for every node in the tree.
+        let root = self.nodes.get(&(0, 0));
+        let energy = root.map_or(0.0, |node| node.data.iter().map(|x| x * x).sum());
         let mut cost_table: HashMap<(usize, usize), f64> = HashMap::new();
         for (&key, node) in &self.nodes {
-            cost_table.insert(key, Self::node_cost(&node.data, cost_function));
+            let cost = match cost_function {
+                "threshold" | "norm" => Self::node_cost(&node.data, cost_function),
+                _ => shannon_cost(&node.data, energy),
+            };
+            cost_table.insert(key, cost);
         }
 
         // Bottom-up pass: for each internal node, replace its cost with
@@ -866,8 +728,11 @@ impl WaveletPacketTree {
                             ))
                         })?;
 
-                    let reconstructed =
+                    let mut reconstructed =
                         crate::dwt::dwt_reconstruct(left_data, right_data, wavelet)?;
+                    // The coefficients determine one value more if the node had an odd number
+                    let length = self.nodes.get(&(level, pos)).map_or(0, |n| n.data.len());
+                    reconstructed.truncate(length);
 
                     let parent_node = WaveletPacket::new(level, pos, reconstructed, wavelet, &mode);
                     working.insert((level, pos), parent_node.data);

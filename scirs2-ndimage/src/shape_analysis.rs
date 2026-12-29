@@ -676,10 +676,7 @@ fn mat3_det(m: &[[f64; 3]; 3]) -> f64 {
 }
 
 fn mat3_inv(m: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
-    let det = mat3_det(m);
-    if det.abs() < 1e-14 {
-        return None;
-    }
+    let det = scirs2_core::numeric::small_matrix::det3(*m)?;
     let inv_det = 1.0 / det;
     let mut inv = [[0.0f64; 3]; 3];
     inv[0][0] = (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * inv_det;

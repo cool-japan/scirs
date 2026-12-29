@@ -25,7 +25,7 @@
 //!
 //! ## 🎯 Key Features
 //!
-//! - **SciPy Compatibility**: Drop-in replacement for `scipy.spatial` functions
+//! - **Modeled after SciPy**: names and results follow `scipy.spatial`; the arguments follow Rust
 //! - **Distance Metrics**: 20+ metrics (Euclidean, Manhattan, Minkowski, cosine, etc.)
 //! - **Spatial Trees**: KD-tree and ball tree for efficient nearest neighbor queries
 //! - **Computational Geometry**: Delaunay triangulation, Voronoi diagrams, convex hulls
@@ -39,7 +39,6 @@
 //! |---------------|------------------|-------------|
 //! | `distance` | `scipy.spatial.distance` | Distance metrics and matrices |
 //! | `KDTree` | `scipy.spatial.KDTree` | K-dimensional tree for nearest neighbors |
-//! | `cKDTree` | `scipy.spatial.cKDTree` | Optimized KD-tree (C-accelerated) |
 //! | `ConvexHull` | `scipy.spatial.ConvexHull` | Convex hull computation |
 //! | `Delaunay` | `scipy.spatial.Delaunay` | Delaunay triangulation |
 //! | `Voronoi` | `scipy.spatial.Voronoi` | Voronoi diagram |
@@ -49,7 +48,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! scirs2-spatial = "0.6.7"
+//! scirs2-spatial = "0.6.8"
 //! ```
 //!
 //! ```rust
@@ -65,7 +64,7 @@
 //! let d = distance::euclidean(&[1.0, 2.0], &[4.0, 6.0]);
 //! ```
 //!
-//! ## 🔒 Version: 0.6.7
+//! ## 🔒 Version: 0.6.8
 //
 // ## Features
 //

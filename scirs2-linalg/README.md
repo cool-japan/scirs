@@ -7,11 +7,13 @@
 
 **High-performance linear algebra for Rust, modeled after SciPy/NumPy linalg.**
 
-`scirs2-linalg` provides a comprehensive linear algebra library with SciPy-compatible APIs, pure-Rust BLAS/LAPACK via OxiBLAS (no C or Fortran dependencies), SIMD acceleration, randomized methods, tensor decompositions, and iterative solvers suitable for large-scale scientific computing and machine learning.
+`scirs2-linalg` provides a comprehensive linear algebra library with functions modelled on SciPy's, pure-Rust BLAS/LAPACK via OxiBLAS (no C or Fortran dependencies), SIMD acceleration, randomized methods, tensor decompositions, and iterative solvers suitable for large-scale scientific computing and machine learning.
 
-**Tests:** 2151/2151 passing (default features), 2382/2382 passing (`--all-features`) — `cargo nextest`, 2026-12-26, 0 failed; 574 doc tests pass.
+**Tests:** 2218 passing (default features), 2449 passing (`--all-features`) — `cargo test`, 2026-12-28, 0 failed; 577 documentation examples pass.
 
 **Fixed in 0.6.5:** added a real, convergence-checked general (non-symmetric) eigenvalue/Schur decomposition engine (`eigen/general.rs`: Householder→upper-Hessenberg reduction, then implicit double-shift Francis QR with deflation, per Golub & Van Loan), now shared by `decomposition::schur`, `lapack::eig`, and `eigen::advanced_precision_eig`'s non-symmetric path. Each of those three previously carried its own broken implementation: a fixed count of *unshifted* QR iterations with no convergence check (empirically verified to leave sub-diagonal entries around `1e-4` and eigenvalues off by 1-3% on a companion matrix with closely-spaced eigenvalues), or a placeholder only correct for already-diagonal input. `lstsq`/`pinv` (`compat.rs`) were already real (both delegate to the crate's genuine SVD-based solvers), so this completes the eig/schur/lstsq trio end-to-end. See [CHANGELOG.md](../CHANGELOG.md) `[0.6.5]` for full detail.
+
+**0.6.8:** the functions of matrices (`expm`, `logm`, `sqrtm`, `signm` and their kin), `cond`, the eigenvalue functions and the Riccati and Lyapunov solvers were repaired and compared with SciPy and mpmath. See CHANGELOG.md `[0.6.8]`.
 
 **0.6.7:** `simd_ops::{simd_matmul_f32, simd_gemm_f32, simd_matmul_optimized_f32}` returned wrong results above the block size of `scirs2-core`; repaired there, with tests around the block sizes here. `lowrank::pca` returns the explained variance ratio relative to the variance of the whole data. See CHANGELOG.md `[0.6.7]`.
 
@@ -21,20 +23,20 @@
 
 ```toml
 [dependencies]
-scirs2-linalg = "0.6.7"
+scirs2-linalg = "0.6.8"
 ```
 
 With optional acceleration:
 
 ```toml
 [dependencies]
-scirs2-linalg = { version = "0.6.7", features = ["simd", "parallel"] }
+scirs2-linalg = { version = "0.6.8", features = ["simd", "parallel"] }
 ```
 
-## Features (v0.6.7)
+## Features (v0.6.8)
 
 ### Core Decompositions
-- LU (with partial/rook/complete pivoting), QR, SVD, Cholesky, LDL^T
+- LU (with partial pivoting), QR, SVD, Cholesky, LDL^T
 - Eigendecomposition: `eig`, `eigh` (symmetric), generalized eigenproblem
 - Schur decomposition (real and complex), QZ decomposition
 - Polar decomposition, complete orthogonal decomposition
@@ -42,16 +44,16 @@ scirs2-linalg = { version = "0.6.7", features = ["simd", "parallel"] }
 - Randomized SVD (Halko, Martinsson, Tropp), Nystrom approximation
 
 ### Iterative Solvers
-- GMRES (restarted, deflated, recycled/GCRO-DR style)
+- GMRES (restarted)
 - Preconditioned Conjugate Gradient (PCG)
 - BiCGStab (stabilized bi-conjugate gradient)
-- MINRES, SYMMLQ
+- MINRES
 - Arnoldi iteration, Lanczos iteration (with thick restarts)
-- SOR, SSOR, Gauss-Seidel, Jacobi
+- SOR, Gauss-Seidel, Jacobi
 
 ### Matrix Functions
 - Matrix exponential `expm` (Pade approximant + scaling/squaring)
-- Matrix logarithm `logm` (inverse scaling/squaring)
+- Matrix logarithm `logm` (Schur form, then inverse scaling and squaring)
 - Matrix square root `sqrtm` (Schur-based)
 - Matrix sign function `signm`
 - Matrix trigonometric functions (sin, cos, tan, sinh, cosh via Schur)
@@ -59,9 +61,9 @@ scirs2-linalg = { version = "0.6.7", features = ["simd", "parallel"] }
 - Matrix polynomial evaluation
 
 ### Control Theory
-- Algebraic Riccati equations (CARE, DARE): Newton iteration, Hamiltonian Schur
+- Algebraic Riccati equations (CARE, DARE): stabilizing solution from the matrix sign function of the Hamiltonian, then Newton's method
 - Lyapunov equations (continuous and discrete)
-- Sylvester equations (Bartels-Stewart, Hessenberg-Schur)
+- Sylvester equations (Bartels-Stewart)
 - Controllability and observability Gramians
 
 ### Tensor Operations
@@ -69,7 +71,6 @@ scirs2-linalg = { version = "0.6.7", features = ["simd", "parallel"] }
 - Tucker decomposition (Higher-Order SVD / HOOI)
 - Tensor contractions and mode-n products
 - Einstein summation (`einsum`)
-- Hierarchical Tucker (HT) decomposition
 - Tensor-train format basics
 
 ### Randomized Linear Algebra
@@ -82,11 +83,11 @@ scirs2-linalg = { version = "0.6.7", features = ["simd", "parallel"] }
 - Toeplitz, Hankel, Circulant (FFT-based O(n log n) matvec)
 - Cauchy matrix, companion matrix
 - Banded matrices (tridiagonal, pentadiagonal), block tridiagonal
-- Block diagonal, block sparse row
+- Block diagonal
 - Indefinite systems (symmetric indefinite factorization)
 
 ### Matrix Completion and Low-Rank
-- Nuclear norm minimization via alternating projections
+- Nuclear norm minimization by proximal gradient steps, alternating least squares
 - Soft-impute algorithm for matrix completion
 - CUR decomposition (column-row factorization)
 - Sparse-dense hybrid operations
@@ -94,7 +95,7 @@ scirs2-linalg = { version = "0.6.7", features = ["simd", "parallel"] }
 ### Numerical Analysis
 - Perturbation theory: condition number bounds, backward error analysis
 - Numerical range (field of values) computation
-- Matrix pencil problems (regular and singular pencils)
+- Matrix pencil problems (regular pencils)
 - Error analysis for linear systems and least squares
 
 ### ML / AI Support
@@ -159,7 +160,7 @@ let a = array![[4.0_f64, 2.0], [2.0, 3.0]]; // logm and sqrtm need positive eige
 
 let exp_a = expm(&a.view(), None)?;       // workers: Option<usize>
 let log_a = logm(&a.view())?;
-let sqrt_a = sqrtm(&a.view(), 20, 1e-10)?; // max_iter, tol (Denman-Beavers iteration)
+let sqrt_a = sqrtm(&a.view(), 20, 1e-10)?; // max_iter and tol have no effect
 ```
 
 ### Tensor decompositions

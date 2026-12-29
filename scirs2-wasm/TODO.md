@@ -1,10 +1,12 @@
 # scirs2-wasm TODO
 
-## Status: v0.6.7 (released 2026-12-26)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** results with several values can be read as properties (`result.slope`), `set_random_seed` works, transposed arrays are read in the right order, `fft` and `ifft` keep the length of the input, and `minimize`, `minimize_scalar`, `find_root` and `solve_ivp` take JavaScript functions. Known issue: the wavelet transform cannot be inverted for odd lengths and filters longer than 2. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-wasm`, 2026-12-28, 0 failed): 213 passed / 0 ignored with default features; 213 passed / 0 ignored with `--all-features`; 3 documentation examples pass.
 
 **0.6.7:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades); the content below remains accurate.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 206 passed / 0 skipped with default features; 206 passed / 0 skipped with `--all-features`.
 
 **0.6.6:** `js/react-hooks/package.json` license corrected to `Apache-2.0` (it was `MIT`); the library crates it re-exports are checked for `wasm32-unknown-unknown` by `scripts/check-wasm32.sh`. See CHANGELOG.md `[0.6.6]`.
 

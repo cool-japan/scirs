@@ -1,10 +1,10 @@
 //! Geometric transformation functions
 
-use scirs2_core::ndarray::{Array, Dimension};
+use scirs2_core::ndarray::{Array, Dimension, IxDyn};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::Debug;
 
-use super::utils::{interpolate_linear, interpolate_nearest};
+use super::interpolator::{resample, Interpolator, Settings};
 use super::{BoundaryMode, InterpolationOrder};
 use crate::error::{NdimageError, NdimageResult};
 
@@ -49,11 +49,6 @@ where
         )));
     }
 
-    let interp_order = order.unwrap_or(InterpolationOrder::Linear);
-    let boundary = mode.unwrap_or(BoundaryMode::Constant);
-    let const_val = cval.unwrap_or_else(|| T::zero());
-    let _prefilter_input = prefilter.unwrap_or(true);
-
     // Calculate output shape - each dimension scaled by zoom _factor
     let inputshape = input.shape();
     let outputshape: Vec<usize> = inputshape
@@ -64,48 +59,22 @@ where
         })
         .collect();
 
-    // Create output array with calculated shape
-    let output = Array::zeros(scirs2_core::ndarray::IxDyn(&outputshape));
-
-    // Convert input to dynamic for easier indexing
-    let input_dyn = input.clone().into_dyn();
-
-    // Perform interpolation for each output pixel
-    let result = output;
-
-    // Convert to dynamic for easier indexing
-    let mut result_dyn = result.into_dyn();
-
-    for (output_idx, output_val) in result_dyn.indexed_iter_mut() {
-        // Map output coordinates back to input coordinates
-        let input_coords: Vec<T> = output_idx
-            .as_array_view()
-            .iter()
-            .map(|&out_coord| {
-                // Scale back by zoom _factor to get input coordinate
-                T::from_usize(out_coord).unwrap_or_else(|| T::zero()) / zoom_factor
-            })
+    let Settings {
+        degree,
+        mode,
+        cval,
+        prefilter,
+    } = Settings::from_options(order, mode, cval, prefilter);
+    let interpolator = Interpolator::new(input.clone().into_dyn(), degree, mode, cval, prefilter)?;
+    let result = Array::from_shape_fn(IxDyn(&outputshape), |index| {
+        let place: Vec<T> = (index.slice().iter())
+            .map(|&i| T::from_usize(i).unwrap_or_else(|| T::zero()) / zoom_factor)
             .collect();
-
-        // Perform interpolation
-        let interpolated_value = match interp_order {
-            InterpolationOrder::Nearest => {
-                interpolate_nearest(&input_dyn, &input_coords, &boundary, const_val)
-            }
-            InterpolationOrder::Linear => {
-                interpolate_linear(&input_dyn, &input_coords, &boundary, const_val)
-            }
-            _ => {
-                // For now, fall back to linear for unsupported orders
-                interpolate_linear(&input_dyn, &input_coords, &boundary, const_val)
-            }
-        };
-
-        *output_val = interpolated_value;
-    }
+        interpolator.at_with_margin(&place)
+    });
 
     // Convert back to original dimensionality
-    result_dyn.into_dimensionality::<D>().map_err(|_| {
+    result.into_dimensionality::<D>().map_err(|_| {
         NdimageError::DimensionError("Failed to convert back to original dimensions".into())
     })
 }
@@ -152,58 +121,11 @@ where
         )));
     }
 
-    let interp_order = order.unwrap_or(InterpolationOrder::Linear);
-    let boundary = mode.unwrap_or(BoundaryMode::Constant);
-    let const_val = cval.unwrap_or_else(|| T::zero());
-    let _prefilter_input = prefilter.unwrap_or(true);
-
-    // Create output array with same shape as input
-    let output = Array::zeros(input.raw_dim());
-
-    // Convert input to dynamic for easier indexing
-    let input_dyn = input.clone().into_dyn();
-
-    // Perform interpolation for each output pixel
-    let result = output;
-
-    // Convert to dynamic for easier indexing
-    let mut result_dyn = result.into_dyn();
-
-    for (output_idx, output_val) in result_dyn.indexed_iter_mut() {
-        // Map output coordinates back to input coordinates by subtracting shift
-        let input_coords: Vec<T> = output_idx
-            .as_array_view()
-            .iter()
-            .enumerate()
-            .map(|(i, &out_coord)| {
-                // Subtract shift to get input coordinate
-                T::from_usize(out_coord).unwrap_or_else(|| T::zero()) - shift[i]
-            })
-            .collect();
-
-        // Perform interpolation
-        let interpolated_value = match interp_order {
-            InterpolationOrder::Nearest => {
-                interpolate_nearest(&input_dyn, &input_coords, &boundary, const_val)
-            }
-            InterpolationOrder::Linear => {
-                interpolate_linear(&input_dyn, &input_coords, &boundary, const_val)
-            }
-            _ => {
-                // For now, fall back to linear for unsupported orders
-                interpolate_linear(&input_dyn, &input_coords, &boundary, const_val)
-            }
-        };
-
-        *output_val = interpolated_value;
-    }
-
-    // Convert back to original dimensionality
-    result_dyn.into_dimensionality::<D>().map_err(|e| {
-        NdimageError::DimensionError(format!(
-            "Failed to convert back to original dimensions: {}",
-            e
-        ))
+    let settings = Settings::from_options(order, mode, cval, prefilter);
+    resample(input, input.shape(), settings, |index| {
+        (index.iter().zip(shift))
+            .map(|(&i, &s)| T::from_usize(i).unwrap_or_else(|| T::zero()) - s)
+            .collect()
     })
 }
 
@@ -214,7 +136,8 @@ where
 /// * `input` - Input array
 /// * `angle` - Rotation angle in degrees
 /// * `axes` - Axes of rotation (default: (0, 1))
-/// * `reshape` - Whether to reshape the output to contain the full rotated input (default: true)
+/// * `reshape` - Whether to reshape the output to contain the full rotated input (default: false, the
+///   output has the shape of the input)
 /// * `order` - Interpolation order (default: Linear)
 /// * `mode` - Boundary handling mode (default: Constant)
 /// * `cval` - Value to use for constant mode (default: 0.0)
@@ -239,6 +162,22 @@ where
     T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + 'static,
     D: Dimension + 'static,
 {
+    let settings = Settings::from_options(order, mode, cval, prefilter);
+    rotate_with(input, angle, axes, reshape.unwrap_or(false), settings)
+}
+
+/// [`rotate`] with interpolation of any degree
+pub(crate) fn rotate_with<T, D>(
+    input: &Array<T, D>,
+    angle: T,
+    axes: Option<(usize, usize)>,
+    reshape: bool,
+    settings: Settings<T>,
+) -> NdimageResult<Array<T, D>>
+where
+    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + 'static,
+    D: Dimension + 'static,
+{
     // Validate inputs
     if input.ndim() < 2 {
         return Err(NdimageError::InvalidInput(
@@ -255,76 +194,45 @@ where
         )));
     }
 
-    let _do_reshape = reshape.unwrap_or(true);
-    let interp_order = order.unwrap_or(InterpolationOrder::Linear);
-    let boundary = mode.unwrap_or(BoundaryMode::Constant);
-    let const_val = cval.unwrap_or_else(|| T::zero());
-    let _prefilter_input = prefilter.unwrap_or(true);
+    // The sine and cosine are exact for quarter turns
+    let number = |x: f64| T::from_f64(x).unwrap_or_else(|| T::zero());
+    let quarters = angle / number(90.0);
+    let (sine, cosine) = if quarters.fract() == T::zero() {
+        match (quarters % number(4.0)).to_i32().map(|q| q.rem_euclid(4)) {
+            Some(0) => (T::zero(), T::one()),
+            Some(1) => (T::one(), T::zero()),
+            Some(2) => (T::zero(), -T::one()),
+            _ => (-T::one(), T::zero()),
+        }
+    } else {
+        angle.to_radians().sin_cos()
+    };
 
-    // Convert angle from degrees to radians
-    let pi = T::from_f64(std::f64::consts::PI).unwrap_or_else(|| T::one());
-    let angle_rad = angle * pi / T::from_f64(180.0).unwrap_or_else(|| T::one());
-
-    // Calculate rotation matrix
-    let cos_theta = angle_rad.cos();
-    let sin_theta = angle_rad.sin();
-
-    // Create output array with same shape as input (not implementing reshape for now)
-    let output = Array::zeros(input.raw_dim());
-    let mut result_dyn = output.into_dyn();
-    let input_dyn = input.clone().into_dyn();
-
-    // Get input shape and calculate center
-    let inputshape = input.shape();
-    let center1 =
-        T::from_usize(inputshape[axis1]).unwrap_or_else(|| T::one()) / (T::one() + T::one());
-    let center2 =
-        T::from_usize(inputshape[axis2]).unwrap_or_else(|| T::one()) / (T::one() + T::one());
-
-    // For each output pixel, calculate corresponding input coordinates
-    for (output_idx, output_val) in result_dyn.indexed_iter_mut() {
-        let mut input_coords: Vec<T> = output_idx
-            .as_array_view()
-            .iter()
-            .map(|&coord| T::from_usize(coord).unwrap_or_else(|| T::zero()))
-            .collect();
-
-        // Get output coordinates for rotation axes
-        let out_coord1 = input_coords[axis1];
-        let out_coord2 = input_coords[axis2];
-
-        // Translate to center, rotate, then translate back
-        let centered1 = out_coord1 - center1;
-        let centered2 = out_coord2 - center2;
-
-        // Apply rotation matrix (inverse rotation to map output to input)
-        let rotated1 = centered1 * cos_theta + centered2 * sin_theta;
-        let rotated2 = -centered1 * sin_theta + centered2 * cos_theta;
-
-        // Translate back from center
-        input_coords[axis1] = rotated1 + center1;
-        input_coords[axis2] = rotated2 + center2;
-
-        // Perform interpolation
-        let interpolated_value = match interp_order {
-            InterpolationOrder::Nearest => {
-                interpolate_nearest(&input_dyn, &input_coords, &boundary, const_val)
-            }
-            InterpolationOrder::Linear => {
-                interpolate_linear(&input_dyn, &input_coords, &boundary, const_val)
-            }
-            _ => {
-                // For now, fall back to linear for unsupported orders
-                interpolate_linear(&input_dyn, &input_coords, &boundary, const_val)
-            }
-        };
-
-        *output_val = interpolated_value;
+    let half = number(0.5);
+    let size = |axis: usize| T::from_usize(input.shape()[axis]).unwrap_or_else(|| T::zero());
+    let (size1, size2) = (size(axis1), size(axis2));
+    let mut outputshape = input.shape().to_vec();
+    if reshape {
+        // The size of the box around the turned corners
+        let extent = |a: T, b: T| (a.abs() + b.abs() + half).to_usize().unwrap_or(0);
+        outputshape[axis1] = extent(cosine * size1, sine * size2);
+        outputshape[axis2] = extent(sine * size1, cosine * size2);
     }
 
-    // Convert back to original dimensionality
-    result_dyn.into_dimensionality::<D>().map_err(|_| {
-        NdimageError::DimensionError("Failed to convert back to original dimensions".into())
+    // The center of the output goes to the center of the input
+    let center = |size: T| (size - T::one()) * half;
+    let (in1, in2) = (center(size1), center(size2));
+    let out = |axis: usize| center(T::from_usize(outputshape[axis]).unwrap_or_else(|| T::zero()));
+    let (out1, out2) = (out(axis1), out(axis2));
+
+    resample(input, &outputshape, settings, |index| {
+        let mut place: Vec<T> = (index.iter())
+            .map(|&i| T::from_usize(i).unwrap_or_else(|| T::zero()))
+            .collect();
+        let (a, b) = (place[axis1] - out1, place[axis2] - out2);
+        place[axis1] = a * cosine + b * sine + in1;
+        place[axis2] = b * cosine - a * sine + in2;
+        place
     })
 }
 

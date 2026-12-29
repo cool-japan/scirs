@@ -9,12 +9,11 @@
 //! frequency transformations and the bilinear transform, exactly like the
 //! other filter families in this module.
 
-use super::zpk_to_tf;
+use super::design::{self, Band};
 use crate::error::{SignalError, SignalResult};
 use crate::filter::common::{
-    math::{bilinear_pole_transform, prewarp_frequency},
     validation::{convert_filter_type, validate_cutoff_frequency, validate_order},
-    FilterCoefficients, FilterType, FilterTypeParam,
+    FilterCoefficients, FilterType, FilterTypeParam, ZerosPolesGain,
 };
 use scirs2_core::numeric::Complex64;
 use scirs2_core::numeric::{Float, NumCast};
@@ -37,6 +36,9 @@ use std::fmt::Debug;
 ///
 /// Designs a digital elliptic filter with equiripple passband and stopband.
 /// Elliptic filters provide the steepest roll-off of any IIR filter type.
+///
+/// For a bandpass or bandstop, `cutoff` is the middle of a narrow band (at most 10 % of it, or 0.05,
+/// to each side): use [`ellip_bandpass_bandstop`] to choose the band.
 ///
 /// # Arguments
 ///
@@ -74,134 +76,25 @@ where
     validate_order(order)?;
     let wn = validate_cutoff_frequency(cutoff)?;
     let filter_type = convert_filter_type(filter_type.into())?;
-
-    if passband_ripple <= 0.0 {
+    if !(passband_ripple > 0.0 && stopband_attenuation > passband_ripple) {
         return Err(SignalError::ValueError(
-            "Passband _ripple must be positive".to_string(),
+            "Passband ripple must be positive and stopband attenuation must exceed it".to_string(),
         ));
     }
-
-    if stopband_attenuation <= 0.0 {
-        return Err(SignalError::ValueError(
-            "Stopband _attenuation must be positive".to_string(),
-        ));
-    }
-
-    // Redirect bandpass/bandstop to companion function
-    match filter_type {
-        FilterType::Bandpass => {
-            let half_bw = (wn * 0.1).max(0.05).min(wn.min(1.0 - wn) * 0.4);
-            let low = (wn - half_bw).max(1e-4);
-            let high = (wn + half_bw).min(1.0 - 1e-4);
-            return ellip_bandpass_bandstop(
-                order,
-                passband_ripple,
-                stopband_attenuation,
-                low,
-                high,
-                FilterType::Bandpass,
-            );
-        }
-        FilterType::Bandstop => {
-            let half_bw = (wn * 0.1).max(0.05).min(wn.min(1.0 - wn) * 0.4);
-            let low = (wn - half_bw).max(1e-4);
-            let high = (wn + half_bw).min(1.0 - 1e-4);
-            return ellip_bandpass_bandstop(
-                order,
-                passband_ripple,
-                stopband_attenuation,
-                low,
-                high,
-                FilterType::Bandstop,
-            );
-        }
-        _ => {}
-    }
-
-    if stopband_attenuation <= passband_ripple {
-        return Err(SignalError::ValueError(
-            "Stopband attenuation must exceed passband ripple for a valid elliptic filter"
-                .to_string(),
-        ));
-    }
-
-    // Genuine elliptic (Cauer) analog lowpass prototype via Jacobi elliptic
-    // functions and the Landen-transform-based degree equation (Orfanidis,
-    // "Lecture Notes on Elliptic Filter Design"; Zverev, "Handbook of
-    // Filter Synthesis"), replacing the previous Chebyshev-like
-    // approximation that did not actually achieve an equiripple stopband.
-    let (poles, zeros) = ellip_analog_prototype(order, passband_ripple, stopband_attenuation)?;
-
-    // Apply frequency transformation and bilinear transform
-    let (analog_zeros, transformed_poles) = match filter_type {
-        FilterType::Lowpass => {
-            let warped_freq = prewarp_frequency(wn);
-            let scaled_poles: Vec<_> = poles.iter().map(|p| p * warped_freq).collect();
-            let scaled_zeros: Vec<_> = zeros.iter().map(|z| z * warped_freq).collect();
-            (scaled_zeros, scaled_poles)
-        }
-        FilterType::Highpass => {
-            let warped_freq = prewarp_frequency(wn);
-            let hp_poles: Vec<_> = poles.iter().map(|p| warped_freq / p).collect();
-            let hp_zeros: Vec<_> = zeros.iter().map(|z| warped_freq / z).collect();
-            (hp_zeros, hp_poles)
-        }
-        _ => unreachable!(),
-    };
-
-    let digital_poles: Vec<_> = transformed_poles
-        .iter()
-        .map(|&pole| bilinear_pole_transform(pole))
-        .collect();
-
-    let mut digital_zeros: Vec<_> = analog_zeros
-        .iter()
-        .map(|&zero| bilinear_pole_transform(zero))
-        .collect();
-
-    // Ensure we have the right number of zeros: an odd-order elliptic
-    // lowpass/highpass prototype has one fewer finite zero than poles (a
-    // genuine "zero at infinity", which the bilinear transform sends to
-    // z=-1 for lowpass or z=1 for highpass).
-    while digital_zeros.len() < order {
-        if filter_type == FilterType::Highpass {
-            digital_zeros.push(Complex64::new(1.0, 0.0)); // Zero at z=1 (DC)
-        } else {
-            digital_zeros.push(Complex64::new(-1.0, 0.0)); // Zero at z=-1 (Nyquist)
-        }
-    }
-
-    // Normalize gain for unit-magnitude response at the passband reference
-    // point (z=1/DC for lowpass, z=-1/Nyquist for highpass), computed
-    // directly in the digital domain so it is correct regardless of the
-    // bilinear transform's own implicit scale factor.
-    let reference_z = if filter_type == FilterType::Highpass {
-        Complex64::new(-1.0, 0.0)
-    } else {
-        Complex64::new(1.0, 0.0)
-    };
-    let gain = digital_gain_at(&digital_zeros, &digital_poles, reference_z);
-
-    zpk_to_tf(&digital_zeros, &digital_poles, gain)
+    let prototype = ellip_prototype(order, passband_ripple, stopband_attenuation)?;
+    design::digital_filter(&prototype, Band::around(wn, filter_type)?)
 }
 
-/// Compute the scalar gain `g` such that `H(z) = g * prod(z - zero) /
-/// prod(z - pole)` has unit magnitude at `reference_z`.
-#[allow(dead_code)]
-fn digital_gain_at(zeros: &[Complex64], poles: &[Complex64], reference_z: Complex64) -> f64 {
-    let mut num = Complex64::new(1.0, 0.0);
-    for &z in zeros {
-        num *= reference_z - z;
-    }
-    let mut den = Complex64::new(1.0, 0.0);
-    for &p in poles {
-        den *= reference_z - p;
-    }
-    if num.norm() < 1e-300 {
-        1.0
-    } else {
-        (den / num).re
-    }
+/// Prototype with zeros, poles and gain; the largest gain in the passband is 1
+fn ellip_prototype(
+    order: usize,
+    passband_ripple: f64,
+    stopband_attenuation: f64,
+) -> SignalResult<ZerosPolesGain> {
+    let (poles, zeros) = ellip_analog_prototype(order, passband_ripple, stopband_attenuation)?;
+    let epsilon = (10f64.powf(passband_ripple / 10.0) - 1.0).sqrt();
+    let dc = design::even_order_gain(order, epsilon);
+    Ok(design::with_dc_gain(zeros, poles, dc))
 }
 
 /// Compute the elliptic "nome" `q(m) = exp(-pi * K(1-m) / K(m))` for
@@ -357,10 +250,7 @@ fn solve_inverse_sc(target: f64, m: f64) -> f64 {
 /// (passband edge normalized to 1 rad/s) via Jacobi elliptic functions and
 /// the Landen-transform degree equation.
 ///
-/// Returns `(poles, zeros)` for the analog prototype; the gain is
-/// normalized separately by the caller after the frequency and bilinear
-/// transforms (since that normalization point differs between lowpass,
-/// highpass, bandpass, and bandstop designs).
+/// Returns `(poles, zeros)`; [`ellip_prototype`] adds the gain.
 #[allow(dead_code)]
 fn ellip_analog_prototype(
     order: usize,
@@ -505,140 +395,15 @@ where
     U: Float + NumCast + Debug,
 {
     validate_order(order)?;
-    let low_wn = validate_cutoff_frequency(low_freq)?;
-    let high_wn = validate_cutoff_frequency(high_freq)?;
-
-    if passband_ripple <= 0.0 {
+    let low = validate_cutoff_frequency(low_freq)?;
+    let high = validate_cutoff_frequency(high_freq)?;
+    if !(passband_ripple > 0.0 && stopband_attenuation > passband_ripple) {
         return Err(SignalError::ValueError(
-            "Passband ripple must be positive".to_string(),
+            "Passband ripple must be positive and stopband attenuation must exceed it".to_string(),
         ));
     }
-    if stopband_attenuation <= 0.0 {
-        return Err(SignalError::ValueError(
-            "Stopband attenuation must be positive".to_string(),
-        ));
-    }
-    if !matches!(filter_type, FilterType::Bandpass | FilterType::Bandstop) {
-        return Err(SignalError::ValueError(
-            "Filter type must be Bandpass or Bandstop".to_string(),
-        ));
-    }
-    if low_wn >= high_wn {
-        return Err(SignalError::ValueError(
-            "Low frequency must be less than high frequency".to_string(),
-        ));
-    }
-
-    // Genuine elliptic (Cauer) analog lowpass prototype (see `ellip` /
-    // `ellip_analog_prototype` for details), transformed to bandpass or
-    // bandstop via the standard LP->BP/BS analog frequency transformation
-    // already used by `cheby1_bandpass_bandstop`, rather than a
-    // Chebyshev-like approximation with ad hoc stopband zero placement.
-    let (proto_poles, proto_zeros) =
-        ellip_analog_prototype(order, passband_ripple, stopband_attenuation)?;
-
-    // Prewarp and compute band parameters
-    let w1 = prewarp_frequency(low_wn);
-    let w2 = prewarp_frequency(high_wn);
-    let w0 = (w1 * w2).sqrt();
-    let bw = w2 - w1;
-
-    let (analog_zeros, analog_poles) = match filter_type {
-        FilterType::Bandpass => {
-            let mut bp_poles = Vec::new();
-            let mut bp_zeros = Vec::new();
-
-            for &pole in &proto_poles {
-                let disc = (pole * bw / 2.0).powi(2) - w0 * w0;
-                let sqrt_disc = disc.sqrt();
-                bp_poles.push(pole * bw / 2.0 + sqrt_disc);
-                bp_poles.push(pole * bw / 2.0 - sqrt_disc);
-            }
-            for &zero in &proto_zeros {
-                let disc = (zero * bw / 2.0).powi(2) - w0 * w0;
-                let sqrt_disc = disc.sqrt();
-                bp_zeros.push(zero * bw / 2.0 + sqrt_disc);
-                bp_zeros.push(zero * bw / 2.0 - sqrt_disc);
-            }
-            // An odd-order prototype's single "zero at infinity" maps,
-            // under the LP->BP transform s_lp=(s^2+w0^2)/(bw*s), to BOTH
-            // s=0 AND s=infinity (as s->0 or s->infinity, s_lp->infinity
-            // either way): a zero at the origin (representable as a finite
-            // analog zero, handled here) *and* a zero at infinity, which
-            // the bilinear transform sends to z=-1 (Nyquist) -- added
-            // directly in the digital domain below since "infinity" has no
-            // finite analog representation.
-            if bp_zeros.len() + 1 < bp_poles.len() {
-                bp_zeros.push(Complex64::new(0.0, 0.0));
-            }
-            (bp_zeros, bp_poles)
-        }
-        FilterType::Bandstop => {
-            let mut bs_poles = Vec::new();
-            let mut bs_zeros = Vec::new();
-
-            for &pole in &proto_poles {
-                if pole.norm() > 1e-10 {
-                    let disc = (bw / (2.0 * pole)).powi(2) - w0 * w0;
-                    let sqrt_disc = disc.sqrt();
-                    bs_poles.push(bw / (2.0 * pole) + sqrt_disc);
-                    bs_poles.push(bw / (2.0 * pole) - sqrt_disc);
-                }
-            }
-            for &zero in &proto_zeros {
-                if zero.norm() > 1e-10 {
-                    let disc = (bw / (2.0 * zero)).powi(2) - w0 * w0;
-                    let sqrt_disc = disc.sqrt();
-                    bs_zeros.push(bw / (2.0 * zero) + sqrt_disc);
-                    bs_zeros.push(bw / (2.0 * zero) - sqrt_disc);
-                }
-            }
-            // An odd-order prototype's "zero at infinity" maps to a
-            // conjugate zero pair exactly at the notch frequency ±j*w0
-            // under the LP->BS transform; pad only up to the pole count
-            // (the previous code unconditionally added `order` extra
-            // pairs regardless of how many zeros already existed).
-            let mut sign = 1.0;
-            while bs_zeros.len() < bs_poles.len() {
-                bs_zeros.push(Complex64::new(0.0, sign * w0));
-                sign = -sign;
-            }
-            (bs_zeros, bs_poles)
-        }
-        _ => unreachable!(),
-    };
-
-    let digital_poles: Vec<_> = analog_poles
-        .iter()
-        .map(|&p| bilinear_pole_transform(p))
-        .collect();
-    let mut digital_zeros: Vec<_> = analog_zeros
-        .iter()
-        .map(|&z| bilinear_pole_transform(z))
-        .collect();
-
-    // See the comment above the bandpass zero construction: an odd-order
-    // prototype needs one more zero at z=-1 (Nyquist) than the analog
-    // pipeline above can produce (it has no finite s-domain representation).
-    if matches!(filter_type, FilterType::Bandpass) && digital_zeros.len() + 1 == digital_poles.len()
-    {
-        digital_zeros.push(Complex64::new(-1.0, 0.0));
-    }
-
-    // Normalize gain for unit-magnitude response at a passband reference
-    // point, computed directly in the digital domain: the (normalized)
-    // band center for bandpass, DC for bandstop (which passes DC as long
-    // as the notch does not include it, guaranteed since low_wn > 0).
-    let reference_z = match filter_type {
-        FilterType::Bandpass => {
-            let center = std::f64::consts::PI * (low_wn + high_wn) / 2.0;
-            Complex64::new(center.cos(), center.sin())
-        }
-        _ => Complex64::new(1.0, 0.0),
-    };
-    let gain = digital_gain_at(&digital_zeros, &digital_poles, reference_z);
-
-    zpk_to_tf(&digital_zeros, &digital_poles, gain)
+    let prototype = ellip_prototype(order, passband_ripple, stopband_attenuation)?;
+    design::digital_filter(&prototype, Band::between(low, high, filter_type)?)
 }
 
 #[cfg(test)]

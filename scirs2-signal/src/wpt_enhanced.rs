@@ -46,8 +46,9 @@
 //! }
 //! ```
 
-use crate::dwt::{dwt_decompose, dwt_reconstruct, Wavelet};
+use crate::dwt::{coefficient_count, dwt_decompose, dwt_reconstruct, Wavelet};
 use crate::error::{SignalError, SignalResult};
+use crate::wavelet_advanced::{shannon_cost, stein_risk, visushrink_threshold};
 use std::collections::HashMap;
 
 // =============================================================================
@@ -299,8 +300,14 @@ impl WaveletPacketTree {
         let mut keep: HashMap<(usize, usize), bool> = HashMap::new();
 
         // Initialize costs for all nodes
+        let root = self.nodes.get(&(0, 0));
+        let energy = root.map_or(0.0, |node| node.coeffs.iter().map(|x| x * x).sum());
         for ((level, position), node) in &self.nodes {
-            costs.insert((*level, *position), compute_cost(&node.coeffs, cost_fn));
+            let cost = match cost_fn {
+                CostFunction::Shannon => shannon_cost(&node.coeffs, energy),
+                _ => compute_cost(&node.coeffs, cost_fn),
+            };
+            costs.insert((*level, *position), cost);
         }
 
         // Bottom-up optimization
@@ -383,6 +390,13 @@ impl WaveletPacketTree {
             }
         }
 
+        // Number of coefficients of the nodes of each level
+        let filter_len = self.wavelet.get_filter_length()?;
+        let mut lengths = vec![self.original_length];
+        for level in 0..self.max_level {
+            lengths.push(coefficient_count(lengths[level], filter_len));
+        }
+
         // Work backwards from max level
         for level in (0..self.max_level).rev() {
             let positions: Vec<usize> = recon_coeffs
@@ -402,7 +416,8 @@ impl WaveletPacketTree {
                 let right = recon_coeffs.get(&(level + 1, right_pos)).cloned();
 
                 if let (Some(l), Some(r)) = (left, right) {
-                    let parent = dwt_reconstruct(&l, &r, self.wavelet)?;
+                    let mut parent = dwt_reconstruct(&l, &r, self.wavelet)?;
+                    parent.truncate(lengths[level]);
                     recon_coeffs.insert((level, parent_pos), parent);
 
                     // Remove children
@@ -577,27 +592,8 @@ fn sure_cost(coeffs: &[f64], sigma: f64) -> f64 {
         return 0.0;
     }
 
-    let n = coeffs.len() as f64;
-    let sigma_sq = sigma * sigma;
-
-    // Universal threshold
-    let threshold = sigma * (2.0 * n.ln()).sqrt();
-
-    // SURE formula
-    let mut cost = n * sigma_sq;
-
-    for &x in coeffs {
-        let x_sq = x * x;
-        let t_sq = threshold * threshold;
-
-        if x_sq <= t_sq {
-            cost += x_sq - sigma_sq;
-        } else {
-            cost += t_sq - sigma_sq;
-        }
-    }
-
-    cost
+    let threshold = visushrink_threshold(sigma, coeffs.len());
+    stein_risk(coeffs, sigma, threshold)
 }
 
 /// Concentration measure (Gini-like)
@@ -681,12 +677,15 @@ where
         .map(|n| (n.level, n.position))
         .collect();
 
-    // Apply thresholding and reconstruct
-    // For simplicity, we'll threshold all detail nodes
+    // Apply thresholding to all nodes but the approximation, which carries the signal, not only noise
     let mut modified_coeffs: HashMap<(usize, usize), Vec<f64>> = HashMap::new();
 
     for (level, position) in &leaves {
         if let Some(node) = tree.get_node(*level, *position) {
+            if *position == 0 {
+                modified_coeffs.insert((*level, *position), node.coeffs.clone());
+                continue;
+            }
             let threshold = threshold_fn(&node.coeffs);
             let thresholded: Vec<f64> = node
                 .coeffs
@@ -723,7 +722,10 @@ where
             let right = recon.get(&(level + 1, right_pos)).cloned();
 
             if let (Some(l), Some(r)) = (left, right) {
-                let parent = dwt_reconstruct(&l, &r, wavelet)?;
+                let mut parent = dwt_reconstruct(&l, &r, wavelet)?;
+                if let Some(node) = tree.get_node(level, parent_pos) {
+                    parent.truncate(node.coeffs.len());
+                }
                 recon.insert((level, parent_pos), parent);
                 recon.remove(&(level + 1, left_pos));
                 recon.remove(&(level + 1, right_pos));

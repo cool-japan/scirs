@@ -28,8 +28,7 @@ extern "C" __global__ void rk4_stage4(
     const double t_next = t + h;
     const double y_next = y_val + k3_val;
     
-    // Placeholder ODE function: dy/dt = -y (exponential decay)
-    // In practice, this would evaluate f(t_next, y_next)
+    // The right-hand side is fixed: dy/dt = -y
     const double dydt = -y_next;
     
     // Compute k4 = h * f(t + h, y + k3)
@@ -60,7 +59,7 @@ extern "C" __global__ void rk4_stage4_f32(
     const float t_next = t + h;
     const float y_next = y_val + k3_val;
     
-    const float dydt = -y_next;  // Placeholder ODE function
+    const float dydt = -y_next;
     const float k4_val = h * dydt;
     
     k4[idx] = k4_val;

@@ -5,6 +5,7 @@
 //! Reference: "BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding", Devlin et al. (2018)
 //! <https://arxiv.org/abs/1810.04805>
 
+use super::no_gradient;
 use crate::error::{NeuralError, Result};
 use crate::layers::{
     Dense, Dropout, Embedding, EmbeddingConfig, Layer, LayerNorm, MultiHeadAttention,
@@ -237,9 +238,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + SimdUnifiedOps + NumAssign
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        Ok(grad_output.clone())
+        no_gradient("BertEmbeddings")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -316,9 +317,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + SimdUnifiedOps + NumAssign
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        Ok(grad_output.clone())
+        no_gradient("BertSelfAttention")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -460,9 +461,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + SimdUnifiedOps + NumAssign
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        Ok(grad_output.clone())
+        no_gradient("BertFeedForward")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -542,9 +543,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + SimdUnifiedOps + NumAssign
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        Ok(grad_output.clone())
+        no_gradient("BertLayer")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -607,9 +608,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + SimdUnifiedOps + NumAssign
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        Ok(grad_output.clone())
+        no_gradient("BertEncoder")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -692,9 +693,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + SimdUnifiedOps + NumAssign
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        Ok(grad_output.clone())
+        no_gradient("BertPooler")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -812,9 +813,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + SimdUnifiedOps + NumAssign
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        Ok(grad_output.clone())
+        no_gradient("BertModel")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {

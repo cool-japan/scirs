@@ -185,19 +185,16 @@ where
                 }
             }
 
-            // Check for singularity
-            if max_val < F::epsilon() {
-                // Calculate condition number estimate based on pivot ratio
-                let condition_estimate = if max_val > F::zero() {
-                    Some((F::one() / max_val).to_f64().unwrap_or(1e16))
-                } else {
-                    None
-                };
-
+            // A pivot is zero if it is nothing but the rounding errors of the terms that make it up
+            let size = (0..k).fold(a[[piv[p], k]].abs(), |sum, j| {
+                sum + (data[p * m + j] * data[j * m + k]).abs()
+            });
+            let factor = F::from(16.0).unwrap_or_else(F::one);
+            if max_val == F::zero() || max_val < factor * F::epsilon() * size {
                 return Err(LinalgError::singularmatrix_with_suggestions(
                     "LU decomposition",
                     (n, m),
-                    condition_estimate,
+                    None,
                 ));
             }
 
@@ -333,6 +330,16 @@ where
         ));
     }
 
+    // The factors of `2^k a` are `q` and `2^k r`: with the elements near one no square of them
+    // overflows or underflows.
+    let largest = a.iter().fold(F::zero(), |m, x| m.max(x.abs()));
+    if let Some(k) = crate::pow2_scale::unit_exponent(largest).filter(|k| *k != 0) {
+        let QRDecomposition { q, mut r } =
+            qr_factor_with(&crate::pow2_scale::scaled(a, k).view(), parallel)?;
+        r.mapv_inplace(|x| crate::pow2_scale::mul_pow2(x, -k));
+        return Ok(QRDecomposition { q, r });
+    }
+
     // Work on R^T (row j = column j of R) so that every reflector acts on
     // contiguous rows. Reflector k is applied to column j as
     // `dot = sum_i v[i] * x[i]` (rows k.. in increasing order) followed by
@@ -355,7 +362,7 @@ where
 
             // Compute the Householder vector
             let x_norm = x.iter().map(|&xi| xi * xi).sum::<F>().sqrt();
-            if x_norm <= F::epsilon() {
+            if x_norm == F::zero() {
                 continue;
             }
             let alpha = if x[0] >= F::zero() { -x_norm } else { x_norm };
@@ -364,7 +371,7 @@ where
 
             // Normalize v
             let v_norm = v.iter().map(|&vi| vi * vi).sum::<F>().sqrt();
-            if v_norm <= F::epsilon() {
+            if v_norm == F::zero() {
                 continue;
             }
             for vi in v.iter_mut() {
@@ -615,11 +622,9 @@ where
     // cannot represent the result honestly, so return an explicit error
     // instead of silently discarding the imaginary parts.
     let tol = F::epsilon() * F::from(100.0).unwrap_or(F::one());
-    let scale =
-        complex_eigenvalues.iter().fold(
-            F::one(),
-            |acc, c| if c.re.abs() > acc { c.re.abs() } else { acc },
-        );
+    let scale = complex_eigenvalues
+        .iter()
+        .fold(F::zero(), |acc, c| acc.max(c.re.abs()).max(c.im.abs()));
     if complex_eigenvalues.iter().any(|c| c.im.abs() > tol * scale) {
         return Err(LinalgError::NotImplementedError(format!(
             "eig: {n}x{n} matrix has complex eigenvalues, which `lapack::EigDecomposition<F>` \

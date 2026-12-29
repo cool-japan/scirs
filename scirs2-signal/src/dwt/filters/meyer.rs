@@ -6,93 +6,10 @@
 use super::WaveletFilters;
 use crate::error::SignalResult;
 
-/// Meyer wavelet filters (62-tap FIR approximation)
-#[allow(dead_code)]
+/// Meyer wavelet filters: 61 values of the filter whose transform is `sqrt(2) cos(pi / 2 nu(3 |w| / pi
+/// - 1))` with the polynomial `nu(x) = x^4 (35 - 84 x + 70 x^2 - 20 x^3)`, and a zero
 pub(super) fn meyer_filters() -> SignalResult<WaveletFilters> {
-    let filter_len = 62;
-
-    let dec_lo = vec![
-        7.1309219e-12,
-        1.0688357e-10,
-        -5.3261485e-10,
-        -8.8552387e-09,
-        2.7119085e-08,
-        3.0267481e-07,
-        -1.6407453e-06,
-        -6.2269321e-06,
-        2.5793111e-05,
-        6.0813053e-05,
-        -0.00027621088,
-        -0.00030947155,
-        0.0018307326,
-        0.000696435,
-        -0.0088864178,
-        0.0012484424,
-        0.033691567,
-        -0.015998825,
-        -0.10265885,
-        0.067892542,
-        0.35479456,
-        0.5557998,
-        0.2401878,
-        -0.12884109,
-        -0.074692441,
-        0.046003769,
-        0.020097532,
-        -0.017381433,
-        -0.0031782150,
-        0.0072408077,
-        -0.00079317091,
-        -0.0030405847,
-        0.00070642294,
-        0.0012436464,
-        -0.00039874505,
-        -0.00049472577,
-        0.00017903174,
-        0.00019242973,
-        -6.6238912e-05,
-        -7.3570026e-05,
-        1.9853685e-05,
-        2.7768932e-05,
-        -4.8507756e-06,
-        -1.0397477e-05,
-        9.9514145e-07,
-        3.8124836e-06,
-        -1.6312518e-07,
-        -1.3809378e-06,
-        1.9624797e-08,
-        4.9276314e-07,
-        -3.4516297e-10,
-        -1.7338534e-07,
-        -3.4063187e-09,
-        6.0056844e-08,
-        1.6613729e-09,
-        -2.0312429e-08,
-        -4.6710593e-10,
-        6.7347885e-09,
-        9.9642783e-11,
-        -2.1761690e-09,
-        -1.5302224e-11,
-        6.8380581e-10,
-    ];
-
-    let mut dec_hi = vec![0.0; filter_len];
-    for i in 0..filter_len {
-        dec_hi[i] = (-1_f64).powi(i as i32 + 1) * dec_lo[filter_len - 1 - i];
-    }
-
-    let mut rec_lo = dec_lo.clone();
-    let mut rec_hi = dec_hi.clone();
-    rec_lo.reverse();
-    rec_hi.reverse();
-
-    for val in rec_hi.iter_mut() {
-        *val = -*val;
-    }
-
-    Ok(WaveletFilters::new(
-        dec_lo, dec_hi, rec_lo, rec_hi, "meyer", 1,
-    ))
+    Ok(super::orthogonal(super::coefficients::MEYER, "meyer", 1))
 }
 
 /// Discrete Meyer (DMeyer) wavelet filters
@@ -166,23 +83,5 @@ pub(super) fn dmeyer_filters() -> SignalResult<WaveletFilters> {
         0.0,
     ];
 
-    let filter_len = dec_lo.len();
-
-    let mut dec_hi = vec![0.0; filter_len];
-    for i in 0..filter_len {
-        dec_hi[i] = (-1_f64).powi(i as i32 + 1) * dec_lo[filter_len - 1 - i];
-    }
-
-    let mut rec_lo = dec_lo.clone();
-    let mut rec_hi = dec_hi.clone();
-    rec_lo.reverse();
-    rec_hi.reverse();
-
-    for val in rec_hi.iter_mut() {
-        *val = -*val;
-    }
-
-    Ok(WaveletFilters::new(
-        dec_lo, dec_hi, rec_lo, rec_hi, "dmey", 1,
-    ))
+    Ok(super::orthogonal(&dec_lo, "dmey", 1))
 }

@@ -6,6 +6,7 @@ use scirs2_core::ndarray::{Array1, Array2};
 
 use crate::error::{Result, VisionError};
 
+use super::initial_weights;
 use super::types::VoxelConfig;
 
 // ---------------------------------------------------------------------------
@@ -133,16 +134,8 @@ const RAW_FEAT_DIM: usize = 10;
 impl PillarFeatureNet {
     /// Create a new pillar feature network with Xavier-initialised weights.
     pub fn new(n_features: usize) -> Self {
-        // Simple deterministic initialisation (not random – tests stay deterministic).
         let scale = (2.0 / (RAW_FEAT_DIM + n_features) as f64).sqrt();
-        let mut weights = Array2::zeros((RAW_FEAT_DIM, n_features));
-        for i in 0..RAW_FEAT_DIM {
-            for j in 0..n_features {
-                // Deterministic pseudo-random via hashing indices.
-                let val = ((i * 7 + j * 13 + 3) as f64).sin() * scale;
-                weights[[i, j]] = val;
-            }
-        }
+        let weights = initial_weights((RAW_FEAT_DIM, n_features), scale);
         let bias = Array1::zeros(n_features);
         Self { weights, bias }
     }

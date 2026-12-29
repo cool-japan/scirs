@@ -631,9 +631,11 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Layer
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad: &Array<F, IxDyn>,
+        _grad: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        Ok(grad.clone())
+        Err(NeuralError::NotImplementedError(
+            "DiffPool: the backward pass is not implemented".to_string(),
+        ))
     }
 
     fn update(&mut self, lr: F) -> Result<()> {

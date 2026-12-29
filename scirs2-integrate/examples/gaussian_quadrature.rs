@@ -33,7 +33,7 @@ fn main() {
     // int_0^10 sin(x^2) dx
     println!("Example 3: Integrate sin(x^2) from 0 to 10");
     // Reference value computed with high precision
-    let reference_value = 0.544_083_001_724_177;
+    let reference_value = 0.583_670_899_929_623_4;
     println!("Reference value: {reference_value:.15}");
 
     for n_points in [10, 20, 50] {

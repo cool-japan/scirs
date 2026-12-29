@@ -162,7 +162,7 @@ fn svd_small(a: &Array2<f64>) -> (Array2<f64>, Array1<f64>, Array2<f64>) {
             }
         }
     }
-    let (eigenvalues, v) = symmetric_eigen(&ata);
+    let (eigenvalues, v) = crate::null_vector::descending_eigen(&ata);
     let mut s = Array1::zeros(n);
     for i in 0..n {
         s[i] = eigenvalues[i].max(0.0).sqrt();
@@ -187,85 +187,6 @@ fn svd_small(a: &Array2<f64>) -> (Array2<f64>, Array1<f64>, Array2<f64>) {
         }
     }
     (u, s, vt)
-}
-
-/// Jacobi eigendecomposition of a symmetric matrix.
-/// Returns (eigenvalues, eigenvectors) sorted by descending eigenvalue.
-fn symmetric_eigen(a: &Array2<f64>) -> (Vec<f64>, Array2<f64>) {
-    let n = a.nrows();
-    let mut d: Vec<f64> = (0..n).map(|i| a[[i, i]]).collect();
-    let mut v: Array2<f64> = Array2::eye(n);
-    let mut off_diag = a.clone();
-    // Zero the diagonal of off_diag
-    for i in 0..n {
-        off_diag[[i, i]] = 0.0;
-    }
-
-    for _ in 0..100 {
-        // Find max off-diagonal element
-        let mut max_val = 0.0f64;
-        let (mut p, mut q) = (0, 1);
-        for i in 0..n {
-            for j in (i + 1)..n {
-                let v_abs = off_diag[[i, j]].abs();
-                if v_abs > max_val {
-                    max_val = v_abs;
-                    p = i;
-                    q = j;
-                }
-            }
-        }
-        if max_val < 1e-14 {
-            break;
-        }
-        // Compute Jacobi rotation
-        let theta = if (d[p] - d[q]).abs() < 1e-14 {
-            std::f64::consts::FRAC_PI_4
-        } else {
-            0.5 * ((2.0 * off_diag[[p, q]]) / (d[p] - d[q])).atan()
-        };
-        let c = theta.cos();
-        let s = theta.sin();
-        // Update diagonal
-        let dp_new = c * c * d[p] + 2.0 * c * s * off_diag[[p, q]] + s * s * d[q];
-        let dq_new = s * s * d[p] - 2.0 * c * s * off_diag[[p, q]] + c * c * d[q];
-        d[p] = dp_new;
-        d[q] = dq_new;
-        // Update off_diag
-        for r in 0..n {
-            if r != p && r != q {
-                let apr = off_diag[[r.min(p), r.max(p)]];
-                let aqr = off_diag[[r.min(q), r.max(q)]];
-                let new_apr = c * apr + s * aqr;
-                let new_aqr = -s * apr + c * aqr;
-                off_diag[[r.min(p), r.max(p)]] = new_apr;
-                off_diag[[p.min(r), p.max(r)]] = new_apr;
-                off_diag[[r.min(q), r.max(q)]] = new_aqr;
-                off_diag[[q.min(r), q.max(r)]] = new_aqr;
-            }
-        }
-        off_diag[[p, q]] = 0.0;
-        off_diag[[q, p]] = 0.0;
-        // Update eigenvectors
-        for r in 0..n {
-            let vr_p = v[[r, p]];
-            let vr_q = v[[r, q]];
-            v[[r, p]] = c * vr_p + s * vr_q;
-            v[[r, q]] = -s * vr_p + c * vr_q;
-        }
-    }
-
-    // Sort by descending eigenvalue
-    let mut idx: Vec<usize> = (0..n).collect();
-    idx.sort_by(|&a, &b| d[b].partial_cmp(&d[a]).unwrap_or(std::cmp::Ordering::Equal));
-    let sorted_d: Vec<f64> = idx.iter().map(|&i| d[i]).collect();
-    let mut sorted_v = Array2::<f64>::zeros((n, n));
-    for (j, &i) in idx.iter().enumerate() {
-        for r in 0..n {
-            sorted_v[[r, j]] = v[[r, i]];
-        }
-    }
-    (sorted_d, sorted_v)
 }
 
 /// Normalize 2D point correspondences for numerical conditioning.

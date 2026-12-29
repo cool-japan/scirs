@@ -3,6 +3,7 @@
 //! This module provides functions for building optimal wavelet packet decomposition
 //! trees, basis selection, and tree traversal optimization.
 
+use super::packets::{packet, split_depth};
 use super::types::*;
 use crate::error::{SignalError, SignalResult};
 use scirs2_core::ndarray::Array3;
@@ -21,23 +22,20 @@ pub fn build_optimal_decomposition_tree(
         ));
     }
 
+    let (planes, height, width) = coefficients.dim();
+    let depth = split_depth((height, width), max_levels.min(planes), min_subband_size);
+    let cost = Cost::new(coefficients, cost_function);
     let mut nodes = Vec::new();
-    let mut node_id = 0;
-
-    // Build tree recursively
+    let mut optimal_basis = Vec::new();
     build_tree_recursive(
         coefficients,
-        0,
-        0,
+        (0, 0),
         None,
+        depth,
+        &cost,
         &mut nodes,
-        &mut node_id,
-        max_levels,
-        min_subband_size,
+        &mut optimal_basis,
     )?;
-
-    // Find optimal basis
-    let optimal_basis = find_optimal_basis(&nodes, cost_function)?;
 
     // Compute traversal statistics
     let traversal_stats = compute_traversal_statistics(&nodes);
@@ -50,67 +48,125 @@ pub fn build_optimal_decomposition_tree(
     })
 }
 
-/// Recursively build decomposition tree
+/// Recursively build decomposition tree; returns the cost of the best basis below the node
 fn build_tree_recursive(
     coefficients: &Array3<f64>,
-    level: usize,
-    index: usize,
+    (level, index): (usize, usize),
     parent: Option<usize>,
+    depth: usize,
+    cost: &Cost,
     nodes: &mut Vec<TreeNode>,
-    node_id: &mut usize,
-    max_levels: usize,
-    min_subband_size: usize,
-) -> SignalResult<()> {
-    let current_id = *node_id;
-    *node_id += 1;
-
-    // Extract coefficients for this node
-    let node_coefficients = extract_node_coefficients(coefficients, level, index)?;
-
-    // Compute node statistics
+    basis: &mut Vec<usize>,
+) -> SignalResult<f64> {
+    let node_coefficients = extract_node_coefficients(coefficients, level, index);
     let (energy, entropy) = compute_node_statistics(&node_coefficients)?;
+    let is_leaf = level == depth;
 
-    // Determine if this should be a leaf node
-    let estimated_size = estimate_subband_size(coefficients, level);
-    let is_leaf = level >= max_levels || estimated_size < min_subband_size;
-
-    // Classify subband type
-    let subband_type = classify_subband(index);
-
-    let mut children = Vec::new();
-
-    // If not a leaf, create children
-    if !is_leaf && level < max_levels {
-        // Create 4 children for 2D wavelet decomposition
-        for child_index in 0..4 {
-            children.push(*node_id);
-            build_tree_recursive(
-                coefficients,
-                level + 1,
-                index * 4 + child_index,
-                Some(current_id),
-                nodes,
-                node_id,
-                max_levels,
-                min_subband_size,
-            )?;
-        }
-    }
-
-    // Create tree node
-    let node = TreeNode {
+    // The node stands before its children, so that `parent`, `children` and the basis are positions
+    let current_id = nodes.len();
+    nodes.push(TreeNode {
         level,
         index,
         parent,
-        children,
+        children: Vec::new(),
         energy,
         entropy,
         is_leaf,
-        subband_type,
-    };
+        subband_type: classify_subband(index),
+    });
 
-    nodes.push(node);
-    Ok(())
+    let own_cost = cost.of(&node_coefficients);
+    let first = basis.len();
+    if !is_leaf {
+        let mut children_cost = 0.0;
+        // Create 4 children for 2D wavelet decomposition
+        for child_index in 0..4 {
+            let child_id = nodes.len();
+            nodes[current_id].children.push(child_id);
+            children_cost += build_tree_recursive(
+                coefficients,
+                (level + 1, index * 4 + child_index),
+                Some(current_id),
+                depth,
+                cost,
+                nodes,
+                basis,
+            )?;
+        }
+        // The image itself is no choice, as its values are not among the coefficients
+        if level == 0 || children_cost < own_cost {
+            return Ok(children_cost);
+        }
+    }
+    basis.truncate(first);
+    basis.push(current_id);
+    Ok(own_cost)
+}
+
+/// Additive cost of coefficients, so that the best basis can be found from the leaves upwards
+struct Cost {
+    function: CostFunction,
+    /// Energy of the image
+    energy: f64,
+    /// Mean energy of a coefficient
+    mean: f64,
+    /// Variance of the noise, from the median of the finest diagonal details
+    variance: f64,
+    /// Square of the universal threshold for that variance
+    threshold: f64,
+}
+
+impl Cost {
+    fn new(coefficients: &Array3<f64>, function: CostFunction) -> Self {
+        let values = extract_node_coefficients(coefficients, 0, 0);
+        let count = values.len().max(1) as f64;
+        let energy: f64 = values.iter().map(|x| x * x).sum();
+        let mut finest: Vec<f64> = extract_node_coefficients(coefficients, 1, 3);
+        finest.iter_mut().for_each(|x| *x = x.abs());
+        finest.sort_unstable_by(f64::total_cmp);
+        let median = finest.get(finest.len() / 2).copied().unwrap_or(0.0);
+        let variance = (median / 0.6745).powi(2);
+        Self {
+            function,
+            energy,
+            mean: energy / count,
+            variance,
+            threshold: 2.0 * variance * count.ln(),
+        }
+    }
+
+    fn of(&self, coefficients: &[f64]) -> f64 {
+        if self.energy <= 0.0 {
+            return 0.0;
+        }
+        let entropy = |square: f64| {
+            let share = square / self.energy;
+            if share > 0.0 {
+                -share * share.ln()
+            } else {
+                0.0
+            }
+        };
+        let sum = |term: &dyn Fn(f64) -> f64| coefficients.iter().map(|x| term(x * x)).sum();
+        match self.function {
+            CostFunction::Entropy => sum(&entropy),
+            CostFunction::Energy => sum(&|square| square.min(self.mean) / self.energy),
+            CostFunction::LogEntropy => sum(&|square| (square / self.mean).ln_1p()),
+            // Risk of the soft threshold
+            CostFunction::Sure => sum(&|square| {
+                if square <= self.threshold {
+                    square - self.variance
+                } else {
+                    self.threshold + self.variance
+                }
+            }),
+            // Risk of the best choice between keeping a coefficient and dropping it
+            CostFunction::Minimax => sum(&|square| square.min(self.variance)),
+            CostFunction::Adaptive => {
+                sum(&|square| 0.5 * entropy(square) + 0.5 * square.min(self.mean) / self.energy)
+            }
+        }
+    }
 }
 
 /// Compute statistics for a tree node
@@ -129,31 +185,14 @@ fn compute_node_statistics(coefficients: &[f64]) -> SignalResult<(f64, f64)> {
 }
 
 /// Extract coefficients for a specific tree node
-fn extract_node_coefficients(
-    coefficients: &Array3<f64>,
-    level: usize,
-    index: usize,
-) -> SignalResult<Vec<f64>> {
-    let shape = coefficients.shape();
-
-    if level >= shape[0] {
-        return Ok(Vec::new());
+///
+/// The root stands for the image. Its own values are not stored; it gets those of the first split.
+fn extract_node_coefficients(coefficients: &Array3<f64>, level: usize, index: usize) -> Vec<f64> {
+    if level == 0 {
+        let first = coefficients.outer_iter().next();
+        return first.map_or(Vec::new(), |plane| plane.iter().copied().collect());
     }
-
-    let level_coeffs = coefficients.slice(scirs2_core::ndarray::s![level, .., ..]);
-    let flat_coeffs: Vec<f64> = level_coeffs.iter().cloned().collect();
-
-    // For simplicity, return all coefficients for the level
-    // In practice, this would extract specific subband coefficients
-    let start_idx = index * (flat_coeffs.len() / (4_usize.pow(level as u32)).max(1));
-    let end_idx = ((index + 1) * (flat_coeffs.len() / (4_usize.pow(level as u32)).max(1)))
-        .min(flat_coeffs.len());
-
-    if start_idx < flat_coeffs.len() {
-        Ok(flat_coeffs[start_idx..end_idx].to_vec())
-    } else {
-        Ok(Vec::new())
-    }
+    packet(coefficients, level, index).map_or(Vec::new(), |p| p.iter().copied().collect())
 }
 
 /// Compute Shannon entropy of coefficients
@@ -178,84 +217,6 @@ fn compute_shannon_entropy(coefficients: &[f64]) -> SignalResult<f64> {
     }
 
     Ok(entropy)
-}
-
-/// Find optimal basis using dynamic programming
-fn find_optimal_basis(nodes: &[TreeNode], cost_function: CostFunction) -> SignalResult<Vec<usize>> {
-    if nodes.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut optimal_basis = Vec::new();
-    find_optimal_basis_recursive(nodes, 0, cost_function, &mut optimal_basis);
-    Ok(optimal_basis)
-}
-
-/// Recursively find optimal basis
-fn find_optimal_basis_recursive(
-    nodes: &[TreeNode],
-    node_index: usize,
-    cost_function: CostFunction,
-    optimal_basis: &mut Vec<usize>,
-) {
-    if node_index >= nodes.len() {
-        return;
-    }
-
-    let node = &nodes[node_index];
-
-    if node.is_leaf || node.children.is_empty() {
-        // This is a leaf node, include it in the basis
-        optimal_basis.push(node_index);
-        return;
-    }
-
-    // Compute cost of keeping this node vs expanding to children
-    let node_cost = compute_node_cost(node, cost_function);
-
-    let mut children_cost = 0.0;
-    for &child_index in &node.children {
-        if child_index < nodes.len() {
-            children_cost += compute_node_cost(&nodes[child_index], cost_function);
-        }
-    }
-
-    if node_cost <= children_cost {
-        // Keep this node
-        optimal_basis.push(node_index);
-    } else {
-        // Expand to children
-        for &child_index in &node.children {
-            find_optimal_basis_recursive(nodes, child_index, cost_function, optimal_basis);
-        }
-    }
-}
-
-/// Compute cost for a tree node based on the cost function
-fn compute_node_cost(_node: &TreeNode, cost_function: CostFunction) -> f64 {
-    match cost_function {
-        CostFunction::Entropy => _node.entropy,
-        CostFunction::Energy => _node.energy,
-        CostFunction::LogEntropy => {
-            if _node.entropy > 0.0 {
-                _node.entropy.ln()
-            } else {
-                0.0
-            }
-        }
-        CostFunction::Sure => {
-            // Simplified SURE estimate
-            _node.energy + 2.0 * _node.entropy
-        }
-        CostFunction::Minimax => {
-            // Simplified minimax criterion
-            _node.energy.max(_node.entropy)
-        }
-        CostFunction::Adaptive => {
-            // Adaptive cost combining multiple criteria
-            0.5 * _node.entropy + 0.3 * _node.energy + 0.2 * _node.entropy.ln().max(0.0)
-        }
-    }
 }
 
 /// Compute traversal statistics for the tree
@@ -285,18 +246,6 @@ fn compute_traversal_statistics(nodes: &[TreeNode]) -> TreeTraversalStats {
     }
 }
 
-/// Estimate subband size at a given level
-fn estimate_subband_size(coefficients: &Array3<f64>, level: usize) -> usize {
-    let shape = coefficients.shape();
-    if level < shape[0] {
-        // Estimate based on coefficient array dimensions
-        let level_size = shape[1] * shape[2];
-        level_size / (4_usize.pow(level as u32)).max(1)
-    } else {
-        0
-    }
-}
-
 /// Classify subband type based on index
 fn classify_subband(index: usize) -> SubbandType {
     match index % 4 {
@@ -311,7 +260,8 @@ fn classify_subband(index: usize) -> SubbandType {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scirs2_core::ndarray::Array3;
+    use crate::dwt2d_super_refined::packets::{decompose, reconstruct};
+    use scirs2_core::ndarray::{Array2, Array3};
 
     #[test]
     fn test_build_decomposition_tree() {
@@ -359,5 +309,49 @@ mod tests {
         assert_eq!(classify_subband(2), SubbandType::VerticalDetail);
         assert_eq!(classify_subband(3), SubbandType::DiagonalDetail);
         assert_eq!(classify_subband(4), SubbandType::Approximation);
+    }
+
+    /// A wave in one band costs least in the deepest packets, a single pixel in the first ones, and
+    /// each basis covers the image once
+    #[test]
+    fn test_basis_follows_the_image() {
+        let filters = crate::dwt::Wavelet::DB(4).filters().expect("filters");
+        let wave = |(_, j): (usize, usize)| (0.4 * std::f64::consts::PI * j as f64).cos();
+        let pixel = |(i, j): (usize, usize)| if (i, j) == (20, 33) { 1.0 } else { 0.0 };
+        let depth = |image: Array2<f64>, function| {
+            let planes = decompose(&image, &filters, 4, 4);
+            let tree = build_optimal_decomposition_tree(&planes, function, 4, 4).expect("tree");
+            assert_eq!(tree.nodes.len(), 341);
+            for (position, node) in tree.nodes.iter().enumerate() {
+                for child in &node.children {
+                    assert_eq!(tree.nodes[*child].parent, Some(position));
+                    assert_eq!(tree.nodes[*child].index / 4, node.index);
+                }
+            }
+            let y = reconstruct(&planes, &tree, &filters).expect("inverse");
+            assert!((&y - &image).iter().all(|x| x.abs() < 1e-11));
+            let basis = tree.optimal_basis.iter().map(|k| &tree.nodes[*k]);
+            let energy: f64 = image.iter().map(|x| x * x).sum();
+            basis
+                .map(|node| node.level as f64 * node.energy)
+                .sum::<f64>()
+                / energy
+        };
+        let wave = depth(Array2::from_shape_fn((64, 64), wave), CostFunction::Entropy);
+        let pixel = depth(
+            Array2::from_shape_fn((64, 64), pixel),
+            CostFunction::Entropy,
+        );
+        assert!(wave > 3.5 && pixel < 2.0, "{wave} {pixel}");
+        for function in [
+            CostFunction::Energy,
+            CostFunction::LogEntropy,
+            CostFunction::Sure,
+            CostFunction::Minimax,
+            CostFunction::Adaptive,
+        ] {
+            let image = Array2::from_shape_fn((40, 27), |(i, j)| ((i * j) as f64 * 0.13).sin());
+            depth(image, function);
+        }
     }
 }

@@ -20,10 +20,16 @@ fn main() {
         let gx = T::grad(&[z], &[x])[0];
 
         // Evaluate dz/dy (should be 3)
-        let gy_result = gy.eval(ctx).expect("Operation failed");
+        // (every placeholder of z needs a value, also where the derivative does not depend on it)
+        let gy_result = ctx
+            .evaluator()
+            .push(&gy)
+            .feed(x, scirs2_core::ndarray::arr0(2.).view().into_dyn())
+            .feed(y, scirs2_core::ndarray::arr0(1.).view().into_dyn())
+            .run();
         println!(
             "dz/dy = {:?} (expected: 3.0)",
-            gy_result[scirs2_core::ndarray::IxDyn(&[])]
+            gy_result[0].as_ref().expect("Operation failed")[scirs2_core::ndarray::IxDyn(&[])]
         );
 
         // Evaluate dz/dx at x=2 (should be 2*2*x = 8)
@@ -31,6 +37,7 @@ fn main() {
             .evaluator()
             .push(&gx)
             .feed(x, scirs2_core::ndarray::arr0(2.).view().into_dyn())
+            .feed(y, scirs2_core::ndarray::arr0(1.).view().into_dyn())
             .run();
         println!(
             "dz/dx at x=2 = {:?} (expected: 8.0)",
@@ -44,7 +51,12 @@ fn main() {
         let g_three_y = T::grad(&[three_y], &[y])[0];
         println!(
             "d(3y)/dy = {:?} (expected: 3.0)",
-            g_three_y.eval(ctx).expect("Operation failed")[scirs2_core::ndarray::IxDyn(&[])]
+            ctx.evaluator()
+                .push(&g_three_y)
+                .feed(y, scirs2_core::ndarray::arr0(1.).view().into_dyn())
+                .run()[0]
+                .as_ref()
+                .expect("Operation failed")[scirs2_core::ndarray::IxDyn(&[])]
         );
 
         // Test gradient of x^2
@@ -53,6 +65,7 @@ fn main() {
             .evaluator()
             .push(&g_x_squared)
             .feed(x, scirs2_core::ndarray::arr0(2.).view().into_dyn())
+            .feed(y, scirs2_core::ndarray::arr0(1.).view().into_dyn())
             .run();
         println!(
             "d(x^2)/dx at x=2 = {:?} (expected: 4.0)",
@@ -66,6 +79,7 @@ fn main() {
             .evaluator()
             .push(&g_two_x_squared)
             .feed(x, scirs2_core::ndarray::arr0(2.).view().into_dyn())
+            .feed(y, scirs2_core::ndarray::arr0(1.).view().into_dyn())
             .run();
         println!(
             "d(2x^2)/dx at x=2 = {:?} (expected: 8.0)",

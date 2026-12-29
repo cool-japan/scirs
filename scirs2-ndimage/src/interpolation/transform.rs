@@ -4,7 +4,7 @@ use scirs2_core::ndarray::{Array, Dimension};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::Debug;
 
-use super::utils::{interpolate_linear, interpolate_nearest};
+use super::interpolator::{resample, Settings};
 use super::{BoundaryMode, InterpolationOrder};
 use crate::error::{NdimageError, NdimageResult};
 
@@ -175,12 +175,11 @@ use crate::error::{NdimageError, NdimageResult};
 /// - Prefiltering is recommended for high-order interpolation to reduce artifacts
 /// - Consider using specialized functions like `rotate` or `zoom` for simple transformations
 ///
-/// # ⚠️ Known Issues
+/// # Difference to SciPy
 ///
-/// **WARNING**: Identity transformation behavior has known discrepancies with SciPy's
-/// implementation. Simple transformations may not preserve values exactly as
-/// scipy.ndimage.affine_transform does. This is being tracked for v0.2.0.
-/// For strict SciPy compatibility, validate results when transformation accuracy is critical.
+/// `matrix` and `offset` give the place in the output for a place in the input. For
+/// `scipy.ndimage.affine_transform` they give the place in the input for a place in the output, which
+/// is the inverse: use the matrix `inv(m)` and the offset `-inv(m) @ offset` here.
 #[allow(clippy::too_many_arguments)] // Necessary to match SciPy's API signature
 #[allow(dead_code)]
 pub fn affine_transform<T, D>(
@@ -233,11 +232,6 @@ where
         }
     }
 
-    let interp_order = order.unwrap_or(InterpolationOrder::Linear);
-    let boundary = mode.unwrap_or(BoundaryMode::Constant);
-    let const_val = cval.unwrap_or_else(|| T::zero());
-    let _prefilter_input = prefilter.unwrap_or(true);
-
     // Determine output shape
     let outshape = if let Some(shape) = outputshape {
         shape.to_vec()
@@ -245,81 +239,30 @@ where
         input.shape().to_vec()
     };
 
-    // Create output array
-    let output = Array::zeros(scirs2_core::ndarray::IxDyn(&outshape));
-    let mut result_dyn = output.into_dyn();
-    let input_dyn = input.clone().into_dyn();
-
     // Create default offset if not provided
     let zero_offset: Array<T, scirs2_core::ndarray::Ix1> = Array::zeros(input.ndim());
     let offset_vec = offset.unwrap_or(&zero_offset);
 
-    // For each output pixel, calculate corresponding input coordinates
-    for (output_idx, output_val) in result_dyn.indexed_iter_mut() {
-        // Convert output coordinates to floating point
-        let output_coords: Vec<T> = output_idx
-            .as_array_view()
-            .iter()
-            .map(|&coord| T::from_usize(coord).unwrap_or_else(|| T::zero()))
+    // The matrix maps input coordinates to output coordinates
+    let elements: Vec<T> = matrix.iter().copied().collect();
+    let inverse =
+        scirs2_core::numeric::small_matrix::inverse(input.ndim(), &elements).ok_or_else(|| {
+            NdimageError::InvalidInput("The matrix of the transformation is singular".into())
+        })?;
+
+    let settings = Settings::from_options(order, mode, cval, prefilter);
+    resample(input, &outshape, settings, |index| {
+        // input = matrix^-1 * (output - offset)
+        let shifted: Vec<T> = (index.iter().zip(offset_vec))
+            .map(|(&i, &o)| T::from_usize(i).unwrap_or_else(|| T::zero()) - o)
             .collect();
-
-        // Apply affine transformation: input_coords = matrix^-1 * (output_coords - offset)
-        // For now, assume the matrix is the forward transformation and we need to invert it
-        // Simple approach: solve the system matrix * input_coords + offset = output_coords
-        // So: input_coords = matrix^-1 * (output_coords - offset)
-
-        let mut input_coords = vec![T::zero(); input.ndim()];
-
-        // For 2D case, implement simple matrix inversion
-        if input.ndim() == 2 {
-            let det = matrix[[0, 0]] * matrix[[1, 1]] - matrix[[0, 1]] * matrix[[1, 0]];
-
-            if det.abs() < T::from_f64(1e-10).unwrap_or_else(|| T::zero()) {
-                // Singular matrix, fall back to identity
-                input_coords = output_coords;
-            } else {
-                // Calculate adjusted output coordinates
-                let adj_out_x = output_coords[0] - offset_vec[0];
-                let adj_out_y = output_coords[1] - offset_vec[1];
-
-                // Apply inverse transformation
-                input_coords[0] = (matrix[[1, 1]] * adj_out_x - matrix[[0, 1]] * adj_out_y) / det;
-                input_coords[1] = (-matrix[[1, 0]] * adj_out_x + matrix[[0, 0]] * adj_out_y) / det;
-            }
-        } else {
-            // For other dimensions, use a simple approach (assuming diagonal or near-identity matrix)
-            for i in 0..input.ndim() {
-                let adj_coord = output_coords[i] - offset_vec[i];
-
-                // Simple inversion for diagonal-dominant case
-                if matrix[[i, i]].abs() > T::from_f64(1e-10).unwrap_or_else(|| T::zero()) {
-                    input_coords[i] = adj_coord / matrix[[i, i]];
-                } else {
-                    input_coords[i] = adj_coord;
-                }
-            }
-        }
-
-        // Perform interpolation
-        let interpolated_value = match interp_order {
-            InterpolationOrder::Nearest => {
-                interpolate_nearest(&input_dyn, &input_coords, &boundary, const_val)
-            }
-            InterpolationOrder::Linear => {
-                interpolate_linear(&input_dyn, &input_coords, &boundary, const_val)
-            }
-            _ => {
-                // For now, fall back to linear for unsupported orders
-                interpolate_linear(&input_dyn, &input_coords, &boundary, const_val)
-            }
-        };
-
-        *output_val = interpolated_value;
-    }
-
-    // Convert back to original dimensionality
-    result_dyn.into_dimensionality::<D>().map_err(|_| {
-        NdimageError::DimensionError("Failed to convert back to original dimensions".into())
+        inverse
+            .chunks(shifted.len())
+            .map(|row| {
+                let terms = row.iter().zip(&shifted).map(|(&m, &x)| m * x);
+                terms.fold(T::zero(), |sum, term| sum + term)
+            })
+            .collect()
     })
 }
 
@@ -341,7 +284,7 @@ where
 #[allow(dead_code)]
 pub fn geometric_transform<T, D, F>(
     input: &Array<T, D>,
-    _mapping: F,
+    mapping: F,
     outputshape: Option<&[usize]>,
     order: Option<InterpolationOrder>,
     mode: Option<BoundaryMode>,
@@ -370,13 +313,13 @@ where
         }
     }
 
-    let _interp_order = order.unwrap_or(InterpolationOrder::Linear);
-    let _boundary = mode.unwrap_or(BoundaryMode::Constant);
-    let _const_val = cval.unwrap_or_else(|| T::zero());
-    let _prefilter_input = prefilter.unwrap_or(true);
-
-    // Placeholder implementation returning a copy of the input
-    Ok(input.to_owned())
+    let settings = Settings::from_options(order, mode, cval, prefilter);
+    resample(
+        input,
+        outputshape.unwrap_or(input.shape()),
+        settings,
+        mapping,
+    )
 }
 
 #[cfg(test)]

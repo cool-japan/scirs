@@ -5,22 +5,22 @@
 [![Documentation](https://img.shields.io/docsrs/scirs2-interpolate)](https://docs.rs/scirs2-interpolate)
 [![Status](https://img.shields.io/badge/status-stable-brightgreen)]()
 
-**Advanced interpolation and approximation for the SciRS2 scientific computing library (v0.6.7).**
+**Advanced interpolation and approximation for the SciRS2 scientific computing library (v0.6.8).**
 
-`scirs2-interpolate` provides comprehensive interpolation methods for 1D, 2D, and N-dimensional data. It covers standard spline families (cubic, Akima, PCHIP, B-splines, NURBS), scattered-data methods (RBF, Kriging, Moving Least Squares, Natural Neighbor, Barycentric Rational, Thin-Plate Splines, Shepard's method), and advanced features including adaptive error-controlled refinement, meshless methods, spherical harmonic interpolation, and B-spline surface fitting — all as pure Rust.
+`scirs2-interpolate` provides comprehensive interpolation methods for 1D, 2D, and N-dimensional data. It covers standard spline families (cubic, Akima, PCHIP, B-splines, NURBS), scattered-data methods (RBF, Kriging, Moving Least Squares, Natural Neighbor, Barycentric Rational, Thin-Plate Splines, Shepard's method), and advanced features including adaptive B-spline refinement, sparse grids, resampling, streaming interpolation and subdivision surfaces — all as pure Rust.
 
-Tested: 1733/1733 tests passing with default features (7 skipped), 1768/1768 with `--all-features` (7 skipped) (verified 2026-12-08); 219 doc tests pass.
+**0.6.8:** the truncated SVD of tensor trains is repaired. Known issue: the natural neighbour interpolation returns wrong values; use the RBF interpolation. See CHANGELOG.md `[0.6.8]`.
 
 **0.6.6:** the largest hardening pass of the release, measured against SciPy 1.17.0 for the first time: `KrigingInterpolator`, `EnhancedKriging` and `FastKriging` now solve real kriging systems; `CubicSpline`, B-splines, PCHIP, Akima (incl. `makima`) and `BarycentricInterpolator` match SciPy and are safe over the whole floating-point range (`InterpolateError::Overflow`); `RBFInterpolator` interpolates its own data and smoothing works for every kernel; `constrained` splines enforce their constraints; bivariate splines, `RegularGridInterpolator` extrapolation, Delaunay scattered-data interpolation, `KdTree` neighbour searches, moving least squares, `numerical_stability` condition estimates and the streaming / online interpolators are fixed or rewritten; all 29 examples run to completion. Several changes are marked **BREAKING** in CHANGELOG.md `[0.6.6]`.
 
-## Features (v0.6.7)
+## Features (v0.6.8)
 
 ### 1D Interpolation
 - **Linear / nearest-neighbor**: Basic 1D interpolation with boundary handling
 - **Cubic spline**: Natural, not-a-knot, clamped, and periodic boundary conditions
 - **Akima spline**: Outlier-robust local spline; resists oscillation from rogue data points
 - **PCHIP**: Piecewise Cubic Hermite Interpolating Polynomial; shape- and monotonicity-preserving
-- **B-splines**: Arbitrary-order B-spline basis with de Boor evaluation; knot insertion and removal
+- **B-splines**: Arbitrary-order B-spline basis with de Boor evaluation; interpolating, least-squares and smoothing fits
 - **NURBS**: Non-Uniform Rational B-Splines for exact conic sections and free-form curves
 - **Bezier curves**: Rational and polynomial Bezier; de Casteljau evaluation
 - **Tension splines**: Splines under tension for feature-preserving interpolation
@@ -31,35 +31,35 @@ Tested: 1733/1733 tests passing with default features (7 skipped), 1768/1768 wit
 
 ### Scattered Data Interpolation
 - **RBF (Radial Basis Function)**: Multiquadric, thin-plate spline, Gaussian, inverse multiquadric, linear; parameter optimization included
-- **Kriging**: Ordinary Kriging, Universal Kriging, Indicator Kriging; variogram fitting; Bayesian uncertainty quantification
-- **Moving Least Squares (MLS)**: Weighted polynomial fitting for scattered point clouds
-- **Natural Neighbor (Sibson)**: Voronoi-based area-steal interpolation; C1 continuity
+- **Kriging**: Ordinary and universal kriging with prediction variances; spherical, exponential, Gaussian and power variograms; fast kriging for large data (`advanced`)
+- **Moving Least Squares (MLS)**: Weighted polynomial fitting for scattered point clouds; LOESS
+- **Natural Neighbor**: Sibson and Laplace interpolation on the Voronoi diagram; gradients and extrapolation
 - **Thin-Plate Spline (TPS)**: Global scattered-data interpolant; bending energy minimization
-- **Shepard's method**: Inverse distance weighting; modified Shepard for reduced flat-spot artifacts
-- **Scattered 2D interpolation**: Delaunay triangulation based linear/cubic interpolation
+- **Shepard's method**: Inverse distance weighting (`make_shepard_interpolator`), nearest and k nearest neighbours
+- **Scattered 2D interpolation**: Delaunay triangulation with linear and Clough-Tocher interpolation, `griddata`
 
 ### Spherical and Parametric Interpolation
-- **Spherical harmonic interpolation**: Expand scattered data on the sphere in terms of real spherical harmonics
-- **Parametric curve interpolation**: Arc-length parameterized fitting of 2D/3D point sequences
-- **Barycentric coordinates on manifolds**: Interpolation in generalized barycentric coordinates
+
+- **Geospatial interpolation**: Data on the sphere with great-circle distances (`geospatial`)
+- **Barycentric interpolation on triangulations** (`BarycentricTriangulation`)
+- **Lie groups**: Interpolation of rotations and rigid motions (`lie_group`)
+- **Subdivision surfaces**: Loop and Catmull-Clark schemes (`subdivision`)
 
 ### Multidimensional Grid Interpolation
 - **Regular grid (N-D)**: `RegularGridInterpolator` for arbitrary-dimensional rectilinear grids; linear and cubic
-- **Tensor product interpolation**: Kronecker product construction for separable grids
+- **Tensor product interpolation**: Bilinear, bicubic, trilinear and N-dimensional grids; tensor B-splines
 - **Bivariate splines**: Smoothing and interpolating splines on 2D rectangular grids
-- **B-spline surface fitting**: NURBS surface interpolation of 3D point clouds
 
 ### Adaptive Interpolation
-- **Error-controlled refinement**: Iterative subdivision until local error tolerance is met
-- **Hierarchical adaptive interpolation**: Multi-level sparse-grid construction
-- **Meshless methods**: Partition-of-unity and reproducing-kernel methods for complex domains
+
+- **Multiscale B-splines**: Knots are added where the error or the curvature is large (`make_adaptive_bspline`)
+- **Sparse grids**: Smolyak grids and adaptive sparse grids for higher dimensions (`sparse_grid`)
 
 ### Performance and Accuracy
-- **SIMD-accelerated B-spline evaluation**: Vectorized de Boor algorithm (2-4x speedup)
+- **SIMD-accelerated B-spline evaluation**: Vectorized de Boor algorithm (`simd`)
 - **Parallel interpolation**: Multi-threaded batch evaluation for large point clouds
 - **Fast Kriging**: O(k^3) local Kriging; fixed-rank approximation; sparse tapering; HODLR
 - **Spatial data structures**: K-d trees and ball trees for O(log n) neighbor queries
-- **Cache-aware memory access**: Minimized cache misses in hot evaluation paths
 
 ## Quick Start
 
@@ -67,14 +67,14 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-scirs2-interpolate = "0.6.7"
+scirs2-interpolate = "0.6.8"
 ```
 
 With optional performance features:
 
 ```toml
 [dependencies]
-scirs2-interpolate = { version = "0.6.7", features = ["simd", "linalg"] }
+scirs2-interpolate = { version = "0.6.8", features = ["simd", "linalg"] }
 ```
 
 ### Cubic spline interpolation
@@ -86,32 +86,32 @@ use scirs2_interpolate::spline::{CubicSpline, SplineBoundaryCondition};
 let x = array![0.0f64, 1.0, 2.0, 3.0, 4.0];
 let y = array![0.0f64, 1.0, 4.0, 9.0, 16.0];
 
-let spline = CubicSpline::new(
-    x.view(),
-    y.view(),
-    SplineBoundaryCondition::Natural,
-    SplineBoundaryCondition::Natural,
+// `CubicSpline::new` has natural boundary conditions; SciPy's default is not-a-knot
+let spline = CubicSpline::with_boundary_condition(
+    &x.view(),
+    &y.view(),
+    SplineBoundaryCondition::NotAKnot,
 )?;
 
 let y_interp = spline.evaluate(2.5)?;
-println!("spline(2.5) = {}", y_interp);
+println!("spline(2.5) = {}", y_interp); // 6.25
 ```
 
 ### PCHIP (shape-preserving)
 
 ```rust
 use scirs2_core::ndarray::array;
-use scirs2_interpolate::pchip::{PchipInterpolator, pchip_interpolate};
+use scirs2_interpolate::interp1d::{pchip_interpolate, PchipInterpolator};
 
 let x = array![0.0f64, 1.0, 2.0, 3.0, 4.0];
 let y = array![0.0f64, 1.0, 4.0, 9.0, 16.0];
 
 // Convenience function
 let x_new = array![0.5f64, 1.5, 2.5, 3.5];
-let y_new = pchip_interpolate(&x.view(), &y.view(), &x_new.view())?;
+let y_new = pchip_interpolate(&x.view(), &y.view(), &x_new.view(), true)?;
 
 // Or create an object for repeated evaluation
-let interp = PchipInterpolator::new(&x.view(), &y.view())?;
+let interp = PchipInterpolator::new(&x.view(), &y.view(), true)?;
 println!("PCHIP(2.5) = {}", interp.evaluate(2.5)?);
 ```
 
@@ -119,7 +119,7 @@ println!("PCHIP(2.5) = {}", interp.evaluate(2.5)?);
 
 ```rust
 use scirs2_core::ndarray::{array, Array2};
-use scirs2_interpolate::rbf::{RBFInterpolator, RBFKernel};
+use scirs2_interpolate::advanced::rbf::{RBFInterpolator, RBFKernel};
 
 // Scattered points (x,y) in 2D
 let pts = Array2::from_shape_vec((5, 2), vec![
@@ -127,7 +127,7 @@ let pts = Array2::from_shape_vec((5, 2), vec![
 ])?;
 let vals = array![0.0f64, 1.0, 1.0, 2.0, 0.5];
 
-let interp = RBFInterpolator::new(&pts.view(), &vals.view(), RBFKernel::ThinPlateSpline, 0.0)?;
+let interp = RBFInterpolator::new(&pts.view(), &vals.view(), RBFKernel::ThinPlateSpline, 1.0)?;
 
 let query = Array2::from_shape_vec((1, 2), vec![0.25, 0.75])?;
 let result = interp.interpolate(&query.view())?;
@@ -137,30 +137,27 @@ println!("RBF(0.25, 0.75) = {}", result[0]);
 ### Kriging with uncertainty
 
 ```rust
-use scirs2_core::ndarray::{array, Array2};
-use scirs2_interpolate::kriging::{OrdinaryKriging, CovarianceFunction};
+use scirs2_interpolate::kriging::{GaussianVariogram, OrdinaryKriging};
 
-let pts = Array2::from_shape_vec((5, 2), vec![
-    0.0, 0.0,  1.0, 0.0,  0.0, 1.0,  1.0, 1.0,  0.5, 0.5,
-])?;
-let vals = array![0.0f64, 1.0, 1.0, 2.0, 0.5];
+let points = vec![
+    vec![0.0, 0.0], vec![1.0, 0.0], vec![0.0, 1.0], vec![1.0, 1.0], vec![0.5, 0.5],
+];
+let values = vec![0.0, 1.0, 1.0, 2.0, 0.5];
 
-let kriging = OrdinaryKriging::fit(
-    &pts.view(),
-    &vals.view(),
-    CovarianceFunction::SquaredExponential { variance: 1.0, length_scale: 0.5 },
-)?;
+let variogram = GaussianVariogram { nugget: 0.0, sill: 1.0, range: 1.0 };
+let kriging = OrdinaryKriging::fit(points, values, Box::new(variogram))?;
 
-let query = Array2::from_shape_vec((1, 2), vec![0.3, 0.7])?;
-let (pred, variance) = kriging.predict(&query.view())?;
-println!("Kriging pred = {}, std = {}", pred[0], variance[0].sqrt());
+let (prediction, variance) = kriging.predict(&[0.3, 0.7])?;
+println!("prediction = {}, standard deviation = {}", prediction, variance.sqrt());
 ```
 
 ### Natural Neighbor interpolation
 
+Known issue in 0.6.8: the values between the points are wrong (a plane is not reproduced); use the RBF interpolation.
+
 ```rust
 use scirs2_core::ndarray::{array, Array2};
-use scirs2_interpolate::natural_neighbor::NaturalNeighborInterpolator;
+use scirs2_interpolate::voronoi::make_sibson_interpolator;
 
 let pts = Array2::from_shape_vec((6, 2), vec![
     0.0, 0.0,  2.0, 0.0,  1.0, 1.5,
@@ -168,8 +165,8 @@ let pts = Array2::from_shape_vec((6, 2), vec![
 ])?;
 let vals = array![0.0f64, 1.0, 2.0, 3.0, 4.0, 5.0];
 
-let interp = NaturalNeighborInterpolator::new(&pts.view(), &vals.view())?;
-println!("NN(1.0, 1.0) = {}", interp.evaluate(&[1.0, 1.0])?);
+let interp = make_sibson_interpolator(pts, vals)?;
+println!("NN(1.0, 1.0) = {}", interp.interpolate(&array![1.0, 1.0].view())?); // 5
 ```
 
 ### Barycentric rational interpolation (Floater-Hormann)
@@ -186,15 +183,21 @@ let interp = FloaterHormann::new(&x.view(), &y.view(), 3)?;
 println!("FH(1.5) = {}", interp.evaluate(1.5)?);
 ```
 
-### Adaptive error-controlled refinement
+### Adaptive refinement of a B-spline
 
 ```rust
-use scirs2_core::ndarray::array;
-use scirs2_interpolate::adaptive_interpolation::{AdaptiveInterpolator, AdaptiveConfig};
+use scirs2_core::ndarray::{array, Array1};
+use scirs2_interpolate::multiscale::{MultiscaleBSpline, RefinementCriterion};
+use scirs2_interpolate::ExtrapolateMode;
 
-let cfg = AdaptiveConfig { tol: 1e-6, max_levels: 12, ..Default::default() };
-let interp = AdaptiveInterpolator::build(|x: f64| x.sin(), 0.0, 2.0 * std::f64::consts::PI, cfg)?;
-println!("adaptive sin(pi) = {}", interp.evaluate(std::f64::consts::PI)?);
+let x = Array1::linspace(0.0, 1.0, 101);
+let y = x.mapv(|x: f64| (12.0 * x * x).sin());
+
+// 6 initial knots, degree 3, at most 8 levels, error at most 1e-3
+let mut spline =
+    MultiscaleBSpline::new(&x.view(), &y.view(), 6, 3, 8, 1e-3, ExtrapolateMode::Extrapolate)?;
+spline.auto_refine(RefinementCriterion::AbsoluteError, 5)?;
+println!("{}", spline.evaluate(&array![0.5].view())?[0]); // sin(3) = 0.1411
 ```
 
 ## API Overview
@@ -204,27 +207,22 @@ println!("adaptive sin(pi) = {}", interp.evaluate(std::f64::consts::PI)?);
 | `interp1d` | 1D interpolation: linear, nearest, cubic, PCHIP |
 | `spline` | Cubic splines with multiple boundary conditions |
 | `bspline` | B-spline basis and fitting |
-| `bspline_curves` | B-spline curves: knot insertion, fitting |
-| `bspline_surface` | B-spline surface fitting of 3D clouds |
 | `nurbs` | NURBS curves and surfaces |
 | `bezier` | Rational and polynomial Bezier |
-| `pchip` | PCHIP shape-preserving interpolation |
-| `barycentric` | Floater-Hormann barycentric rational interpolation |
-| `rbf` | Radial Basis Function interpolation |
-| `rbf_compact` | Compactly supported RBF kernels |
-| `kriging` | Ordinary, Universal, Indicator Kriging |
-| `mls` / `moving_least_squares` | Moving Least Squares |
-| `natural_neighbor` | Natural Neighbor (Sibson) interpolation |
-| `thin_plate_spline` | Thin-Plate Spline scattered data |
-| `shepard` | Shepard inverse-distance weighting |
-| `scattered_2d` | Delaunay-based 2D scattered interpolation |
-| `spherical` | Spherical harmonic interpolation |
-| `parametric` | Parametric arc-length curve interpolation |
+| `rational_interpolation` | Floater-Hormann barycentric rational interpolation |
+| `advanced::rbf`, `rbf_interpolation` | Radial Basis Function interpolation, thin-plate splines |
+| `kriging`, `advanced` | Ordinary and universal kriging, fast kriging |
+| `local` | Moving Least Squares, local polynomials (LOESS) |
+| `voronoi` | Natural neighbor (Sibson, Laplace) interpolation |
+| `polyharmonic` | Polyharmonic and thin-plate splines |
+| `scattered_nd` | Shepard, nearest and k nearest neighbours |
+| `triangulation_interp`, `griddata` | Delaunay-based scattered interpolation |
+| `geospatial` | Interpolation on the sphere |
 | `tensor_product` | Tensor product N-D grid interpolation |
 | `interpnd` | Regular grid N-D interpolation |
 | `polynomial_interpolation` | Lagrange, Newton polynomial interpolation |
-| `adaptive_interpolation` | Error-controlled adaptive refinement |
-| `meshless` | Partition-of-unity and reproducing-kernel methods |
+| `multiscale` | Adaptive B-spline refinement |
+| `sparse_grid` | Smolyak and adaptive sparse grids |
 | `utils` | Differentiation, integration, error estimation helpers |
 
 ## Feature Flags

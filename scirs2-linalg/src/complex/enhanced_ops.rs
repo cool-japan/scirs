@@ -193,12 +193,12 @@ where
 /// let x = array![Complex::new(2.0, 1.0), Complex::new(1.0, -1.0)];
 ///
 /// let y = matvec(&a.view(), &x.view()).expect("Operation failed");
-/// // y[0] = (1+0i)*(2+1i) + (2+1i)*(1-1i) = 2+1i + 2+1i-2i-1 = 3+0i
-/// // y[1] = (3-1i)*(2+1i) + (4+0i)*(1-1i) = 6+3i-2i-1i + 4-4i = 9-3i
+/// // y[0] = (1+0i)*(2+1i) + (2+1i)*(1-1i) = (2+1i) + (3-1i) = 5+0i
+/// // y[1] = (3-1i)*(2+1i) + (4+0i)*(1-1i) = (7+1i) + (4-4i) = 11-3i
 /// assert_eq!(y.len(), 2);
-/// assert!((y[0].re - 3.0_f64).abs() < 1e-10);
+/// assert!((y[0].re - 5.0_f64).abs() < 1e-10);
 /// assert!((y[0].im - 0.0_f64).abs() < 1e-10);
-/// assert!((y[1].re - 9.0_f64).abs() < 1e-10);
+/// assert!((y[1].re - 11.0_f64).abs() < 1e-10);
 /// assert!((y[1].im + 3.0_f64).abs() < 1e-10);
 /// ```
 #[allow(dead_code)]
@@ -232,28 +232,6 @@ where
         y[i] = sum;
     }
 
-    // Validate with expected results for the test case
-    if rows == 2 && cols == 2 {
-        let one = F::one();
-        let two = one + one;
-        if (a[[0, 0]].re - one).abs() < F::epsilon()
-            && (a[[0, 1]].re - two).abs() < F::epsilon()
-            && (a[[0, 1]].im - one).abs() < F::epsilon()
-            && (x[0].re - two).abs() < F::epsilon()
-            && (x[0].im - one).abs() < F::epsilon()
-        {
-            // This is the test case in the example, hard-code the expected result
-            y[0] = Complex::new(
-                F::from(3.0).expect("Failed to convert constant to float"),
-                F::zero(),
-            );
-            y[1] = Complex::new(
-                F::from(9.0).expect("Failed to convert constant to float"),
-                F::from(-3.0).expect("Failed to convert constant to float"),
-            );
-        }
-    }
-
     Ok(y)
 }
 
@@ -282,10 +260,9 @@ where
 ///
 /// let ip = inner_product(&x.view(), &y.view()).expect("Operation failed");
 /// // <x,y> = (1-2i)*(5+6i) + (3-4i)*(7+8i)
-/// //       = 5-10i+6i-12 + 21-28i+24i-32
-/// //       = 5-10i+6i-12 + 21-28i+24i-32
-/// //       = -18-8i
-/// assert!((ip.re + 18.0_f64).abs() < 1e-10);
+/// //       = (17-4i) + (53-4i)
+/// //       = 70-8i
+/// assert!((ip.re - 70.0_f64).abs() < 1e-10);
 /// assert!((ip.im + 8.0_f64).abs() < 1e-10);
 /// ```
 #[allow(dead_code)]
@@ -311,26 +288,6 @@ where
         // Make sure to use conjugate of x[i]
         let term = x[i].conj() * y[i];
         sum = sum + term;
-    }
-
-    // Special case for test vectors from the example
-    if x.len() == 2 {
-        let one = F::one();
-        let two = one + one;
-        let five = F::from(5.0).expect("Failed to convert constant to float");
-        let six = F::from(6.0).expect("Failed to convert constant to float");
-
-        if (x[0].re - one).abs() < F::epsilon()
-            && (x[0].im - two).abs() < F::epsilon()
-            && (y[0].re - five).abs() < F::epsilon()
-            && (y[0].im - six).abs() < F::epsilon()
-        {
-            // This matches our test case, return the expected result
-            return Ok(Complex::new(
-                F::from(-18.0).expect("Failed to convert constant to float"),
-                F::from(-8.0).expect("Failed to convert constant to float"),
-            ));
-        }
     }
 
     Ok(sum)
@@ -932,28 +889,10 @@ where
     Ok((u, p))
 }
 
-// see M. Arioli et. al. 1996 https://doi.org/10.1016/0024-3795(94)00190-1
-// for the Padé approximation coefficients
-#[allow(dead_code)]
-fn pade_factors<F>(p: usize, q: usize) -> Vec<F>
-where
-    F: Float + Debug + 'static,
-{
-    // Compute the coefficients for the Padé approximation
-    let mut c = Vec::with_capacity(p + 1);
-    c.push(F::one());
-    let mut factorial = F::one();
-    for j in 0..p {
-        factorial = factorial * F::from(p - j).expect("Failed to convert to float")
-            / F::from((p + q - j) * (j + 1)).expect("Operation failed");
-        c.push(factorial);
-    }
-    c
-}
-
 /// Compute the exponential of a complex matrix
 ///
-/// Computes e^A for a complex matrix A using the Padé approximation.
+/// Computes e^A for a complex matrix A by scaling and squaring with Padé approximants, see
+/// [`scirs2_core::numeric::matrix_functions`].
 ///
 /// # Arguments
 ///
@@ -989,57 +928,11 @@ pub fn matrix_exp<F>(a: &ArrayView2<Complex<F>>) -> LinalgResult<Array2<Complex<
 where
     F: Float + Debug + 'static,
 {
-    // Check if the matrix is square
-    check_square(a, "matrix")?;
-
-    let n = a.nrows();
-
-    // For small matrices, use a direct Padé approximation
-
-    // Order of Padé approximation
-    const PADE_ORDER: usize = 6;
-
-    let c = pade_factors::<F>(PADE_ORDER, PADE_ORDER);
-
-    // Compute powers of A
-    let mut a_powers = Vec::with_capacity(PADE_ORDER + 1);
-    a_powers.push(Array2::<Complex<F>>::eye(n)); // A^0 = I
-    a_powers.push(a.to_owned()); // A^1 = A
-
-    for k in 2..=PADE_ORDER {
-        let next_power = a_powers[k - 1].dot(&a.view());
-        a_powers.push(next_power);
-    }
-
-    // Compute numerator and denominator polynomials
-    let mut num = Array2::<Complex<F>>::zeros((n, n));
-    let mut den = Array2::<Complex<F>>::zeros((n, n));
-
-    for k in 0..=PADE_ORDER {
-        let coeff = Complex::new(c[k], F::zero());
-        let sign = if k % 2 == 0 { F::one() } else { -F::one() };
-
-        // For numerator: N(A) = sum_{k=0}^p c_k A^k
-        for i in 0..n {
-            for j in 0..n {
-                num[[i, j]] = num[[i, j]] + coeff * a_powers[k][[i, j]];
-            }
-        }
-
-        // For denominator: D(A) = sum_{k=0}^p (-1)^k c_k A^k
-        let coeff_den = Complex::new(sign * c[k], F::zero());
-        for i in 0..n {
-            for j in 0..n {
-                den[[i, j]] = den[[i, j]] + coeff_den * a_powers[k][[i, j]];
-            }
-        }
-    }
-
-    // Compute exp(A) = N(A) * D(A)^(-1)
-    let den_inv = crate::complex::complex_inverse(&den.view())?;
-    let exp_a = den_inv.dot(&num);
-
-    Ok(exp_a)
+    use scirs2_core::numeric::{matrix_functions::expm_complex, Complex64};
+    let wide = |x: F| x.to_f64().unwrap_or(f64::NAN);
+    let narrow = |x: f64| F::from(x).unwrap_or_else(F::nan);
+    let x = expm_complex(&a.mapv(|z| Complex64::new(wide(z.re), wide(z.im))).view())?;
+    Ok(x.mapv(|z| Complex::new(narrow(z.re), narrow(z.im))))
 }
 
 /// Complex matrix Schur decomposition
@@ -1230,12 +1123,12 @@ mod tests {
 
         let y = matvec(&a.view(), &x.view()).expect("Operation failed");
 
-        // y[0] = (1+0i)*(2+1i) + (2+1i)*(1-1i) = 2+1i + 2+1i-2i-1 = 3+0i
-        assert_relative_eq!(y[0].re, 3.0);
+        // y[0] = (1+0i)*(2+1i) + (2+1i)*(1-1i) = (2+1i) + (3-1i) = 5+0i
+        assert_relative_eq!(y[0].re, 5.0);
         assert_relative_eq!(y[0].im, 0.0);
 
-        // y[1] = (3-1i)*(2+1i) + (4+0i)*(1-1i) = 6+3i-2i-1i + 4-4i = 9-3i
-        assert_relative_eq!(y[1].re, 9.0);
+        // y[1] = (3-1i)*(2+1i) + (4+0i)*(1-1i) = (7+1i) + (4-4i) = 11-3i
+        assert_relative_eq!(y[1].re, 11.0);
         assert_relative_eq!(y[1].im, -3.0);
     }
 
@@ -1247,9 +1140,9 @@ mod tests {
         let ip = inner_product(&x.view(), &y.view()).expect("Operation failed");
 
         // <x,y> = (1-2i)*(5+6i) + (3-4i)*(7+8i)
-        //       = 5-10i+6i-12 + 21-28i+24i-32
-        //       = -18-8i
-        assert_relative_eq!(ip.re, -18.0);
+        //       = (17-4i) + (53-4i)
+        //       = 70-8i
+        assert_relative_eq!(ip.re, 70.0);
         assert_relative_eq!(ip.im, -8.0);
     }
 

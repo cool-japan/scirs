@@ -3,10 +3,12 @@
 [![crates.io](https://img.shields.io/crates/v/scirs2-vision.svg)](https://crates.io/crates/scirs2-vision)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](../LICENSE)
 [![Documentation](https://img.shields.io/docsrs/scirs2-vision)](https://docs.rs/scirs2-vision)
-[![Version](https://img.shields.io/badge/version-0.6.7-green)]()
+[![Version](https://img.shields.io/badge/version-0.6.8-green)]()
 [![Status](https://img.shields.io/badge/status-partial-yellow)]()
 
 **scirs2-vision** is the computer vision crate for the [SciRS2](https://github.com/cool-japan/scirs) scientific computing library. It provides comprehensive tools for feature detection, image segmentation, geometric transformations, stereo vision, 3D reconstruction, object detection, video processing, and camera calibration with APIs familiar to users of OpenCV and scikit-image. Recent waves added Neural Radiance Fields (NeRF) with Instant-NGP hash-grid acceleration, monocular and sparse-LiDAR depth completion, and temporal action segmentation primitives.
+
+**0.6.8:** homographies, fundamental matrices and affine estimates from many points, `clahe` and `unsharp_mask` are repaired, and a blur on Metal blurs. Known issues: `registration::ransac_estimate_transform`, the image of `otsu_threshold`, `fast_corners` with 9 to 11 pixels, SURF keypoints near the edge. See CHANGELOG.md `[0.6.8]`.
 
 **0.6.6:** `ransac_registration` is a real global rigid registration, and the rotations returned by `icp`, `optimal_rigid_transform`, `decompose_essential_matrix`, `EssentialMatrix::decompose` and the pose routines are corrected; `orb_matches.png` (example output) is excluded from the crates.io package. See CHANGELOG.md `[0.6.6]`.
 
@@ -22,7 +24,7 @@ Use scirs2-vision when you need to:
 - Perform object detection and face detection
 - Apply style transfer or image quality enhancement
 
-## Features (v0.6.7)
+## Features (v0.6.8)
 
 ### Feature Detection and Description
 - **Edge Detection**: Sobel, Canny, Prewitt, Laplacian, Laplacian of Gaussian (LoG)
@@ -43,10 +45,10 @@ Use scirs2-vision when you need to:
 
 ### Camera and 3D Vision
 - **Camera Calibration**: Intrinsic parameter estimation, lens distortion correction
-- **Camera Models**: Pinhole, fisheye, and generic camera models
+- **Camera Models**: Pinhole camera with radial and tangential distortion
 - **Stereo Depth Estimation**: Disparity map computation, depth from stereo pairs
 - **PnP Pose Estimation**: Perspective-n-Point solver for 6-DOF pose from 2D-3D correspondences
-- **SLAM Foundations**: Feature tracking, map point management, loop closure detection
+- **SLAM Foundations**: Feature tracking, map points
 
 ### Point Cloud Processing
 - **ICP (Iterative Closest Point)**: Point cloud registration and alignment
@@ -63,7 +65,6 @@ Use scirs2-vision when you need to:
 ### Object Detection
 - **Detection Framework**: Bounding box prediction, Non-Maximum Suppression (NMS)
 - **Sliding Window**: Multi-scale sliding window detector
-- **HOG+SVM Pedestrian Detection**: Classical HOG-based detection pipeline
 
 ### Face Detection
 - **Viola-Jones Foundation**: Haar cascade evaluation
@@ -79,7 +80,6 @@ Use scirs2-vision when you need to:
 - **Color Space Conversions**: RGB to/from HSV, LAB, YCbCr, grayscale
 - **Channel Operations**: Splitting, merging, per-channel processing
 - **Color Quantization**: K-means, median cut, octree quantization
-- **Color Normalization**: Histogram matching, color transfer
 
 ### Geometric Transformations
 - **Affine**: Translation, rotation, scaling, shearing with multiple interpolation modes
@@ -122,173 +122,163 @@ Use scirs2-vision when you need to:
 
 ```toml
 [dependencies]
-scirs2-vision = "0.6.7"
+scirs2-vision = "0.6.8"
 ```
 
 Parallel (Rayon-based) processing is provided unconditionally via `scirs2-core` — there is no separate `parallel` feature to enable. For GPU-accelerated kernels:
 
 ```toml
 [dependencies]
-scirs2-vision = { version = "0.6.7", features = ["wgpu"] }
+scirs2-vision = { version = "0.6.8", features = ["wgpu"] }
 ```
 
 ## Quick Start
 
 ### Feature Detection
 
+Known issue in 0.6.8: `fast_corners` with 9 to 11 pixels in a row misses the corners of a
+square that lies parallel to the axes; use `harris_corners`.
+
 ```rust
-use scirs2_vision::{harris_corners, sobel_edges, image_to_array};
-use scirs2_vision::feature::{canny_simple, fast_corners};
-use image::open;
+use image::{DynamicImage, GrayImage, Luma};
+use scirs2_vision::feature::canny_simple;
+use scirs2_vision::harris_corners;
 
-fn feature_example() -> Result<(), Box<dyn std::error::Error>> {
-    let img = open("photo.jpg")?;
-    let arr = image_to_array(&img)?;
+// A white square on black; `image::open("photo.jpg")?` reads a file
+let img = DynamicImage::ImageLuma8(GrayImage::from_fn(64, 64, |x, y| {
+    Luma([if (20..44).contains(&x) && (20..44).contains(&y) { 255 } else { 0 }])
+}));
+let count = |mask: &GrayImage| mask.pixels().filter(|p| p[0] > 0).count();
 
-    // Harris corners
-    let corners = harris_corners(&img, 3, 0.04, 0.01)?;
-    println!("Harris corners: {}", corners.len());
-
-    // FAST corners (faster, less accurate)
-    let fast = fast_corners(&arr, 9, 0.05)?;
-    println!("FAST corners: {}", fast.len());
-
-    // Canny edge detection
-    let edges = canny_simple(&arr, 1.0)?;
-    println!("Edge map computed");
-
-    Ok(())
-}
+// The results are images that are white at the points found
+let corners = harris_corners(&img, 3, 0.04, 0.001)?;
+let edges = canny_simple(&img, 1.0)?;
+println!("Harris {}, Canny {} pixels", count(&corners), count(&edges));
 ```
 
 ### Stereo Depth Estimation
 
 ```rust
-use scirs2_vision::stereo::{compute_disparity, stereo_rectify};
-use scirs2_core::error::CoreResult;
+use scirs2_vision::stereo::BlockMatching;
 
-fn stereo_example() -> CoreResult<()> {
-    // let left = image_to_array(&open("left.jpg")?)?;
-    // let right = image_to_array(&open("right.jpg")?)?;
+// Rectified grey images, row by row: the right one is the left one shifted by 4 pixels
+let (width, height) = (64, 32);
+let texture = |x: usize, y: usize| ((x * x * 7 + y * 131 + x * y * 3) % 251) as u8;
+let left: Vec<u8> = (0..width * height).map(|i| texture(i % width, i / width)).collect();
+let right: Vec<u8> = (0..width * height).map(|i| texture(i % width + 4, i / width)).collect();
 
-    // Compute disparity map
-    // let disparity = compute_disparity(&left, &right, 64, 11)?;
-
-    // Convert disparity to depth (requires calibrated baseline and focal length)
-    // let depth = disparity_to_depth(&disparity, focal_length, baseline)?;
-
-    Ok(())
-}
+// Blocks of 7 x 7 pixels, disparities from 0 to 16
+let disparity = BlockMatching::new(7, 0, 16).compute(&left, &right, width, height)?;
+println!("Disparity {}", disparity.get(16, 40));
+// Baseline 0.1 m, focal length 500 pixels
+let depth = disparity.to_depth(0.1, 500.0);
+println!("Depth {} m", depth[16 * width + 40]);
 ```
 
 ### Camera Pose Estimation (PnP)
 
 ```rust
 use scirs2_vision::pose::solve_pnp;
-use scirs2_core::error::CoreResult;
+use scirs2_vision::camera::CameraIntrinsics;
 
-fn pose_example() -> CoreResult<()> {
-    // 3D world points and corresponding 2D image points
-    // let world_points: Vec<[f64; 3]> = vec![...];
-    // let image_points: Vec<[f64; 2]> = vec![...];
-    // let camera_matrix = ...;
+// Focal lengths, principal point, and five coefficients of distortion
+let intrinsics = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+let object = [
+    [0.0, 0.0, 0.0], [1.0, 0.0, 0.2], [0.0, 1.0, 0.5], [1.0, 1.0, 0.1],
+    [0.5, 0.2, 1.0], [0.2, 0.8, 0.9], [0.9, 0.4, 0.7],
+];
+// Pixels of a camera without rotation, 5 units in front of the object
+let image = object.map(|[x, y, z]: [f64; 3]| {
+    [320.0 + 500.0 * x / (z + 5.0), 240.0 + 500.0 * y / (z + 5.0)]
+});
 
-    // Solve for rotation and translation
-    // let (rvec, tvec) = solve_pnp(&world_points, &image_points, &camera_matrix, None)?;
-    // println!("Rotation: {:?}", rvec);
-    // println!("Translation: {:?}", tvec);
-
-    Ok(())
-}
+let pose = solve_pnp(&object, &image, &intrinsics, false)?;
+println!("Translation: {:.3?}, error {:.1e} pixels", pose.translation, pose.reprojection_error);
 ```
 
 ### ICP Point Cloud Registration
 
 ```rust
-use scirs2_vision::point_cloud::icp_registration;
-use scirs2_core::error::CoreResult;
+use scirs2_vision::point_cloud::{icp, PointCloud};
 
-fn icp_example() -> CoreResult<()> {
-    // let source: Vec<[f64; 3]> = vec![...];  // source point cloud
-    // let target: Vec<[f64; 3]> = vec![...];  // target point cloud
+let points = |shift: f64| -> Vec<[f64; 3]> {
+    (0..60)
+        .map(|i| i as f64)
+        .map(|t| [(0.7 * t).sin() + shift, (1.1 * t).cos(), (0.3 * t).sin()])
+        .collect()
+};
+let source = PointCloud::from_vec(points(0.0));
+let target = PointCloud::from_vec(points(0.05));
 
-    // Align source to target
-    // let result = icp_registration(&source, &target, 50, 1e-6)?;
-    // println!("ICP converged: {}", result.converged);
-    // println!("Final RMSE: {:.4}", result.rmse);
-    // println!("Transform:\n{:?}", result.transform);
-
-    Ok(())
-}
+// Pairs up to a distance of 0.5, at most 50 iterations
+let result = icp(&source, &target, 0.5, 50, 1e-9)?;
+println!("converged: {}, RMSE {:.1e}", result.converged, result.inlier_rmse);
+println!("{:.3}", result.transformation);
 ```
 
 ### Dense Optical Flow
 
 ```rust
-use scirs2_vision::optical_flow_dense::farneback_flow;
-use scirs2_vision::image_to_array;
-use image::open;
-use scirs2_core::error::CoreResult;
+use scirs2_core::ndarray::Array2;
+use scirs2_vision::optical_flow_dense::horn_schunck;
 
-fn flow_example() -> CoreResult<()> {
-    // let frame1 = image_to_array(&open("frame001.jpg")?)?;
-    // let frame2 = image_to_array(&open("frame002.jpg")?)?;
-
-    // Compute dense optical flow
-    // let (flow_x, flow_y) = farneback_flow(&frame1, &frame2, None)?;
-    // println!("Flow computed: {:?}", flow_x.shape());
-
-    Ok(())
-}
+// A blob that moves by half a pixel to the right
+let frame = |shift: f64| {
+    Array2::from_shape_fn((48, 48), |(y, x)| {
+        let (dx, dy) = (x as f64 - 24.0 - shift, y as f64 - 24.0);
+        (-(dx * dx + dy * dy) / 50.0).exp()
+    })
+};
+let (u, v) = horn_schunck(&frame(0.0), &frame(0.5), 0.01, 500)?;
+println!("Flow beside the centre: ({:.2}, {:.2})", u[[24, 28]], v[[24, 28]]);
 ```
 
 ### Instance Segmentation
 
 ```rust
-use scirs2_vision::instance_segmentation::{InstanceSegmenter, InstanceSegConfig};
-use scirs2_vision::image_to_array;
-use image::open;
-use scirs2_core::error::CoreResult;
+use scirs2_core::ndarray::Array2;
+use scirs2_vision::instance_segmentation::{label_map_to_instances, mask_nms};
 
-fn instance_seg_example() -> CoreResult<()> {
-    // let img = image_to_array(&open("scene.jpg")?)?;
-    // let config = InstanceSegConfig::default();
-    // let segmenter = InstanceSegmenter::new(config)?;
-    // let instances = segmenter.segment(&img)?;
-    // println!("Found {} instances", instances.len());
-    // for inst in &instances {
-    //     println!("  Class: {}, Score: {:.3}", inst.class_id, inst.score);
-    // }
-    Ok(())
+// Objects as masks out of a label map (0 = background); there is no neural network with
+// trained weights in the crate
+let mut labels = Array2::<i32>::zeros((32, 32));
+labels.slice_mut(scirs2_core::ndarray::s![2..10, 2..10]).fill(1);
+labels.slice_mut(scirs2_core::ndarray::s![15..30, 12..28]).fill(2);
+let instances = label_map_to_instances(&labels)?;
+
+// Of two masks that overlap by more than half only the better one stays
+for instance in mask_nms(&instances, 0.5)? {
+    println!("class {}: {} pixels, box {:?}", instance.class_id, instance.area(), instance.bbox);
 }
 ```
 
 ### Image Segmentation
 
 ```rust
-use scirs2_vision::{
-    otsu_threshold, adaptive_threshold, connected_components,
-    image_to_array, AdaptiveMethod,
+use image::{DynamicImage, GrayImage, Luma};
+use scirs2_vision::segmentation::{
+    adaptive_threshold, connected_components, otsu_threshold, threshold_binary, AdaptiveMethod,
 };
-use image::open;
 
-fn segmentation_example() -> Result<(), Box<dyn std::error::Error>> {
-    let img = open("image.png")?;
-    let arr = image_to_array(&img)?;
+// Two bright squares; `image::open("image.png")?` reads a file
+let img = DynamicImage::ImageLuma8(GrayImage::from_fn(64, 64, |x, y| {
+    let square = |a: u32| (a..a + 12).contains(&x) && (a..a + 12).contains(&y);
+    Luma([if square(8) || square(40) { 200 } else { 30 }])
+}));
 
-    // Otsu's automatic threshold
-    let (binary, threshold) = otsu_threshold(&arr)?;
-    println!("Otsu threshold: {}", threshold);
+// Otsu's automatic threshold
+let (_, threshold) = otsu_threshold(&img)?;
+// Known issue in 0.6.8: the image that `otsu_threshold` returns counts the brightest grey of the
+// background as an object; half a grey level more separates them
+let binary = threshold_binary(&img, threshold + 0.5 / 255.0)?;
+println!("Otsu threshold: {threshold}");
 
-    // Adaptive thresholding for uneven illumination
-    let adaptive = adaptive_threshold(&arr, 11, 0.02, AdaptiveMethod::Gaussian)?;
+// Adaptive thresholding for uneven illumination
+let _adaptive = adaptive_threshold(&img, 11, 0.02, AdaptiveMethod::Gaussian)?;
 
-    // Connected components labeling
-    let (labeled, count) = connected_components(&binary)?;
-    println!("Found {} objects", count);
-
-    Ok(())
-}
+// Connected components
+let (_labels, count) = connected_components(&binary)?;
+println!("Found {count} objects");
 ```
 
 ## Feature Flags
@@ -305,11 +295,10 @@ Rayon-based parallel processing is always compiled in via `scirs2-core` and is n
 - Parallel processing via Rayon for CPU-intensive operations
 - SIMD-accelerated convolution kernels for filtering
 - Memory-efficient streaming for video and large image sequences
-- Benchmarked against OpenCV and scikit-image reference implementations
 
 ## Testing
 
-1,397 tests passing (default features) / 1,401 tests passing (all-features, `cargo nextest run -p scirs2-vision --all-features`), plus 131 doc tests (2026-12-08). 0 `todo!()`/`unimplemented!()` markers in `src/` — see Known Issues in `TODO.md` for the silent-stub findings that keep this crate at "Partial" status despite the clean test run.
+1,411 tests passing (default features) / 1,415 tests passing (`cargo test -p scirs2-vision --all-features`), plus 131 documentation examples (2026-12-28). 0 `todo!()`/`unimplemented!()` markers in `src/` — see Known Issues in `TODO.md` for the silent-stub findings that keep this crate at "Partial" status despite the clean test run.
 
 ## Documentation
 

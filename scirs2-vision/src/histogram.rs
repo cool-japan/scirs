@@ -244,137 +244,20 @@ pub fn equalize_histogram(img: &DynamicImage) -> Result<DynamicImage> {
 /// Apply CLAHE (Contrast Limited Adaptive Histogram Equalization)
 ///
 /// Divides the image into tiles, applies contrast-limited equalization
-/// per tile, and bilinearly interpolates at boundaries.
+/// per tile, and interpolates between the centres of the tiles. The same as
+/// [`crate::preprocessing::clahe`].
 ///
 /// # Arguments
 ///
 /// * `img` - Input image
-/// * `tile_size` - Width/height of each tile in pixels (typically 8)
-/// * `clip_limit` - Contrast limit factor (>= 1.0; 1.0 = no clipping)
+/// * `tile_size` - Width/height of each tile in pixels (an eighth of the image is usual)
+/// * `clip_limit` - Contrast limit factor (>= 1.0; 1.0 = least contrast, 256.0 = no limit)
 ///
 /// # Returns
 ///
 /// Enhanced image
 pub fn clahe(img: &DynamicImage, tile_size: u32, clip_limit: f32) -> Result<DynamicImage> {
-    if tile_size == 0 {
-        return Err(VisionError::InvalidParameter(
-            "Tile size must be positive".to_string(),
-        ));
-    }
-    if clip_limit < 1.0 {
-        return Err(VisionError::InvalidParameter(
-            "Clip limit must be >= 1.0".to_string(),
-        ));
-    }
-
-    let gray = img.to_luma8();
-    let (width, height) = gray.dimensions();
-
-    let nx = width.div_ceil(tile_size);
-    let ny = height.div_ceil(tile_size);
-
-    // Build per-tile histograms
-    let mut histograms = vec![vec![[0u32; NUM_BINS]; nx as usize]; ny as usize];
-
-    for y in 0..height {
-        for x in 0..width {
-            let tx = (x / tile_size) as usize;
-            let ty = (y / tile_size) as usize;
-            histograms[ty][tx][gray.get_pixel(x, y)[0] as usize] += 1;
-        }
-    }
-
-    // Clip and redistribute
-    #[allow(clippy::needless_range_loop)]
-    for ty in 0..ny as usize {
-        for tx in 0..nx as usize {
-            let tw = tile_size.min(width.saturating_sub(tx as u32 * tile_size));
-            let th = tile_size.min(height.saturating_sub(ty as u32 * tile_size));
-            let area = tw * th;
-            if area == 0 {
-                continue;
-            }
-
-            let limit = (clip_limit * area as f32 / NUM_BINS as f32) as u32;
-            let mut excess = 0u32;
-
-            for bin in histograms[ty][tx].iter_mut() {
-                if *bin > limit {
-                    excess += *bin - limit;
-                    *bin = limit;
-                }
-            }
-
-            let per_bin = excess / NUM_BINS as u32;
-            let mut residual = excess % NUM_BINS as u32;
-            for bin in histograms[ty][tx].iter_mut() {
-                *bin += per_bin;
-                if residual > 0 {
-                    *bin += 1;
-                    residual -= 1;
-                }
-            }
-        }
-    }
-
-    // Compute CDFs per tile
-    let mut cdfs = vec![vec![[0u32; NUM_BINS]; nx as usize]; ny as usize];
-    for ty in 0..ny as usize {
-        for tx in 0..nx as usize {
-            let tw = tile_size.min(width.saturating_sub(tx as u32 * tile_size));
-            let th = tile_size.min(height.saturating_sub(ty as u32 * tile_size));
-            let area = tw * th;
-
-            cdfs[ty][tx][0] = histograms[ty][tx][0];
-            for i in 1..NUM_BINS {
-                cdfs[ty][tx][i] = cdfs[ty][tx][i - 1] + histograms[ty][tx][i];
-            }
-
-            for v in cdfs[ty][tx].iter_mut() {
-                *v = (*v * 255).checked_div(area).unwrap_or(0);
-            }
-        }
-    }
-
-    // Bilinear interpolation of tile CDFs
-    let mut result = ImageBuffer::new(width, height);
-
-    for y in 0..height {
-        for x in 0..width {
-            let val = gray.get_pixel(x, y)[0] as usize;
-            let tx = x / tile_size;
-            let ty = y / tile_size;
-
-            let fx = (x % tile_size) as f32 / tile_size as f32;
-            let fy = (y % tile_size) as f32 / tile_size as f32;
-
-            let mapped = if tx >= nx - 1 && ty >= ny - 1 {
-                cdfs[ty as usize][tx as usize][val] as f32
-            } else if tx >= nx - 1 {
-                let top = cdfs[ty as usize][tx as usize][val] as f32;
-                let bot = cdfs[((ty + 1) as usize).min((ny - 1) as usize)][tx as usize][val] as f32;
-                (1.0 - fy) * top + fy * bot
-            } else if ty >= ny - 1 {
-                let left = cdfs[ty as usize][tx as usize][val] as f32;
-                let right =
-                    cdfs[ty as usize][((tx + 1) as usize).min((nx - 1) as usize)][val] as f32;
-                (1.0 - fx) * left + fx * right
-            } else {
-                let tl = cdfs[ty as usize][tx as usize][val] as f32;
-                let tr = cdfs[ty as usize][(tx + 1) as usize][val] as f32;
-                let bl = cdfs[(ty + 1) as usize][tx as usize][val] as f32;
-                let br = cdfs[(ty + 1) as usize][(tx + 1) as usize][val] as f32;
-
-                let top = (1.0 - fx) * tl + fx * tr;
-                let bot = (1.0 - fx) * bl + fx * br;
-                (1.0 - fy) * top + fy * bot
-            };
-
-            result.put_pixel(x, y, Luma([mapped.clamp(0.0, 255.0) as u8]));
-        }
-    }
-
-    Ok(DynamicImage::ImageLuma8(result))
+    crate::preprocessing::clahe(img, tile_size, clip_limit)
 }
 
 // ---------------------------------------------------------------------------

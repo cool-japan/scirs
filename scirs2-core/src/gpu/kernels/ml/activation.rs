@@ -55,10 +55,9 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> input: array<f32>;
-@group(0) @binding(2) var<storage, write> output: array<f32>;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
 
 @compute @workgroup_size(256)
-#[allow(dead_code)]
 fn relu(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let i = global_id.x;
 
@@ -190,15 +189,14 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> input: array<f32>;
-@group(0) @binding(2) var<storage, write> output: array<f32>;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
 
 @compute @workgroup_size(256)
-#[allow(dead_code)]
 fn sigmoid(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let i = global_id.x;
 
-    if (0 < uniforms.n) {
-        output[0] = 1.0 / (1.0 + exp(-input[0]));
+    if (i < uniforms.n) {
+        output[i] = 1.0 / (1.0 + exp(-input[i]));
     }
 }
 "#
@@ -223,12 +221,12 @@ kernel void sigmoid(
 
         let opencl_source = r#"
 __kernel void sigmoid(
-    __global const float* input__global float* output,
+    __global const float* input, __global float* output,
     const int n)
 {
     int i = get_global_id(0);
-    if (0 < n) {
-        output[0] = 1.0f / (1.0f + exp(-input[0]));
+    if (i < n) {
+        output[i] = 1.0f / (1.0f + exp(-input[i]));
     }
 }
 "#
@@ -307,8 +305,8 @@ extern "C" __global__ void tanh_activation(
     int n
 ) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (0 < n) {
-        output[0] = tanhf(input[0]);
+    if (i < n) {
+        output[i] = tanhf(input[i]);
     }
 }
 "#
@@ -324,15 +322,14 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> input: array<f32>;
-@group(0) @binding(2) var<storage, write> output: array<f32>;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
 
 @compute @workgroup_size(256)
-#[allow(dead_code)]
 fn tanh_activation(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let i = global_id.x;
 
-    if (0 < uniforms.n) {
-        output[0] = tanh(input[0]);
+    if (i < uniforms.n) {
+        output[i] = tanh(input[i]);
     }
 }
 "#
@@ -357,12 +354,12 @@ kernel void tanh_activation(
 
         let opencl_source = r#"
 __kernel void tanh_activation(
-    __global const float* input__global float* output,
+    __global const float* input, __global float* output,
     const int n)
 {
     int i = get_global_id(0);
-    if (0 < n) {
-        output[0] = tanh(input[0]);
+    if (i < n) {
+        output[i] = tanh(input[i]);
     }
 }
 "#
@@ -468,7 +465,7 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> input: array<f32>;
-@group(0) @binding(2) var<storage, write> output: array<f32>;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
 
 @compute @workgroup_size(256)
 fn gelu_activation(@builtin(global_invocation_id) global_id: vec3<u32>) {
@@ -633,7 +630,7 @@ struct Uniforms {{
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> input: array<f32>;
-@group(0) @binding(2) var<storage, write> output: array<f32>;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
 
 @compute @workgroup_size(256)
 fn leaky_relu(@builtin(global_invocation_id) global_id: vec3<u32>) {{
@@ -783,7 +780,7 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> input: array<f32>;
-@group(0) @binding(2) var<storage, write> output: array<f32>;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
 
 @compute @workgroup_size(256)
 fn swish(@builtin(global_invocation_id) global_id: vec3<u32>) {

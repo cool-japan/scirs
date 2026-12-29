@@ -194,20 +194,38 @@ pub struct DistillationResult<F: Float + Debug> {
     pub epochs_trained: usize,
 }
 
-/// High-level knowledge distillation function
+/// Trains a student model with the outputs of a teacher model (Hinton, Vinyals and Dean 2015)
 ///
-/// Performs knowledge distillation from a teacher model to a student model
-/// using temperature-scaled soft targets and optional hard-target loss.
+/// The loss of a batch with student logits `z` and teacher logits `t` is
+///
+/// ```text
+/// alpha * T^2 * mean(p * (ln p - ln q)) + beta * mean over the rows of (-sum(y * ln softmax(z)))
+/// p = softmax(t / T), q = softmax(z / T)
+/// ```
+///
+/// The first mean is over all elements (`KLDivLoss(reduction="mean")` in PyTorch), so it is
+/// smaller by the number of classes than a mean over the rows. The second term is there for
+/// batches with hard targets `y`.
+///
+/// Every epoch goes through `data` in its order, with one step of gradient descent
+/// ([`Layer::update`]) per batch.
 ///
 /// # Arguments
 /// * `teacher` - The teacher model (frozen, used for inference only)
 /// * `student` - The student model (will be trained)
-/// * `data` - Training data as a slice of input arrays
-/// * `targets` - Optional hard targets for supervised loss
+/// * `data` - The batches of input
+/// * `targets` - Optional hard targets (class probabilities, one-hot rows), one array per batch
 /// * `config` - Distillation configuration (temperature, alpha, beta, epochs, lr)
 ///
 /// # Returns
-/// * `DistillationResult` with loss history and final loss
+/// * `DistillationResult` with, for every epoch, the mean over the batches of the loss before
+///   their steps, and the last of these means
+///
+/// # Errors
+///
+/// `InvalidArchitecture` for no data or a temperature that is not positive, `ShapeMismatch` for
+/// logits or targets of different shapes, and `TrainingError` for a student whose `update` leaves
+/// its parameters as they are.
 pub fn distill<F>(
     teacher: &dyn Layer<F>,
     student: &mut dyn Layer<F>,
@@ -227,63 +245,57 @@ where
             "Training data cannot be empty".to_string(),
         ));
     }
+    if !(config.temperature > 0.0 && config.temperature.is_finite()) {
+        return Err(NeuralError::InvalidArchitecture(format!(
+            "The temperature {} is not positive",
+            config.temperature
+        )));
+    }
 
-    let temp = F::from(config.temperature)
-        .ok_or_else(|| NeuralError::InvalidArchitecture("Invalid temperature".to_string()))?;
-    let alpha = F::from(config.alpha)
-        .ok_or_else(|| NeuralError::InvalidArchitecture("Invalid alpha".to_string()))?;
-    let beta = F::from(config.beta)
-        .ok_or_else(|| NeuralError::InvalidArchitecture("Invalid beta".to_string()))?;
-    let lr = F::from(config.learning_rate)
-        .ok_or_else(|| NeuralError::InvalidArchitecture("Invalid learning rate".to_string()))?;
+    let float = |x: f64, name: &str| {
+        F::from(x).ok_or_else(|| NeuralError::InvalidArchitecture(format!("Invalid {name}")))
+    };
+    let temperature = float(config.temperature, "temperature")?;
+    let alpha = float(config.alpha, "alpha")?;
+    let beta = float(config.beta, "beta")?;
+    let learning_rate = float(config.learning_rate, "learning rate")?;
+    let batches = float(data.len() as f64, "number of batches")?;
 
+    let before = student.params();
+    let mut first_gradient = None;
     let mut loss_history = Vec::with_capacity(config.epochs);
-
-    for _epoch in 0..config.epochs {
+    for _ in 0..config.epochs {
         let mut epoch_loss = F::zero();
-        let mut sample_count = 0usize;
-
         for (i, input) in data.iter().enumerate() {
-            // Get teacher predictions (soft targets)
             let teacher_logits = teacher.forward(input)?;
-
-            // Get student predictions
             let student_logits = student.forward(input)?;
+            let hard = targets.and_then(|t| t.get(i));
+            let (loss, gradient) = distillation_loss_and_gradient(
+                &teacher_logits,
+                &student_logits,
+                hard,
+                [temperature, alpha, beta],
+            )?;
+            epoch_loss += loss;
 
-            // Compute soft targets with temperature scaling
-            let teacher_soft = softmax_with_temperature(&teacher_logits, temp)?;
-            let student_soft = softmax_with_temperature(&student_logits, temp)?;
-
-            // KL divergence loss (distillation loss)
-            let kl_loss = kl_divergence_loss(&teacher_soft, &student_soft)?;
-            let distillation_loss = kl_loss * temp * temp;
-
-            let mut total_loss = alpha * distillation_loss;
-
-            // Add hard-target cross-entropy loss if targets are available
-            if let Some(tgts) = targets {
-                if i < tgts.len() {
-                    let ce_loss = cross_entropy_loss(&student_logits, &tgts[i])?;
-                    total_loss += beta * ce_loss;
-                }
+            student.backward(input, &gradient)?;
+            student.update(learning_rate)?;
+            // the first gradient, if it is more than rounding errors of the softmax
+            if first_gradient.is_none() {
+                let largest = gradient.iter().fold(F::zero(), |m, g| m.max(g.abs()));
+                first_gradient = Some(largest > F::epsilon().sqrt());
             }
-
-            epoch_loss += total_loss;
-            sample_count += 1;
         }
+        loss_history.push(epoch_loss / batches);
+    }
 
-        // Average loss over samples
-        if sample_count > 0 {
-            let count_f = F::from(sample_count).ok_or_else(|| {
-                NeuralError::ComputationError("Failed to convert count".to_string())
-            })?;
-            epoch_loss /= count_f;
-        }
-
-        loss_history.push(epoch_loss);
-
-        // Update student model
-        student.update(lr)?;
+    let to_learn = first_gradient == Some(true) && !learning_rate.is_zero();
+    if to_learn && !before.is_empty() && before == student.params() {
+        return Err(NeuralError::TrainingError(format!(
+            "The parameters of the student ({}) did not change in {} epochs",
+            student.layer_type(),
+            config.epochs
+        )));
     }
 
     let final_loss = loss_history.last().copied().unwrap_or(F::zero());
@@ -293,6 +305,74 @@ where
         final_loss,
         epochs_trained: config.epochs,
     })
+}
+
+/// The loss of [`distill`] for one batch and its gradient with respect to the student's logits
+fn distillation_loss_and_gradient<F>(
+    teacher_logits: &ArrayD<F>,
+    student_logits: &ArrayD<F>,
+    targets: Option<&ArrayD<F>>,
+    [temperature, alpha, beta]: [F; 3],
+) -> Result<(F, ArrayD<F>)>
+where
+    F: Float + Debug + scirs2_core::ndarray::ScalarOperand,
+{
+    let same_shape = |name: &str, other: &ArrayD<F>| {
+        if other.shape() == student_logits.shape() && other.ndim() > 0 {
+            return Ok(());
+        }
+        Err(NeuralError::ShapeMismatch(format!(
+            "The logits of the student have the shape {:?}, the {name} {:?}",
+            student_logits.shape(),
+            other.shape()
+        )))
+    };
+    let size = |n: usize| {
+        F::from(n.max(1)).ok_or_else(|| NeuralError::ComputationError(format!("{n} as a float")))
+    };
+
+    same_shape("logits of the teacher", teacher_logits)?;
+    let elements = size(student_logits.len())?;
+    let log_p = log_softmax(&(teacher_logits / temperature));
+    let log_q = log_softmax(&(student_logits / temperature));
+    let p = log_p.mapv(F::exp);
+    // `p ln p` is zero for `p = 0`, also where `ln p` is minus infinity
+    let mut divergence = F::zero();
+    for ((p, a), b) in p.iter().zip(&log_p).zip(&log_q) {
+        if !p.is_zero() {
+            divergence = divergence + *p * (*a - *b);
+        }
+    }
+    let mut loss = alpha * temperature * temperature * divergence / elements;
+    let mut gradient = (log_q.mapv(F::exp) - &p) * (alpha * temperature / elements);
+
+    if let Some(targets) = targets {
+        same_shape("targets", targets)?;
+        let rows = size(targets.shape()[0])?;
+        let log_probabilities = log_softmax(student_logits);
+        let mut entropy = F::zero();
+        for (y, l) in targets.iter().zip(&log_probabilities) {
+            if !y.is_zero() {
+                entropy = entropy - *y * *l;
+            }
+        }
+        loss = loss + beta * entropy / rows;
+        let last = Axis(targets.ndim() - 1);
+        let sums = targets.sum_axis(last).insert_axis(last);
+        gradient = gradient + (log_probabilities.mapv(F::exp) * &sums - targets) * (beta / rows);
+    }
+    Ok((loss, gradient))
+}
+
+/// Logarithm of the softmax along the last axis
+fn log_softmax<F: Float + Debug + scirs2_core::ndarray::ScalarOperand>(x: &ArrayD<F>) -> ArrayD<F> {
+    let last = Axis(x.ndim() - 1);
+    let largest = x.map_axis(last, |row| {
+        row.iter().copied().fold(F::neg_infinity(), F::max)
+    });
+    let shifted = x - &largest.insert_axis(last);
+    let sums = shifted.mapv(F::exp).sum_axis(last).mapv(F::ln);
+    shifted - &sums.insert_axis(last)
 }
 
 /// Compute softmax with temperature scaling

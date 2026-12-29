@@ -10,9 +10,9 @@
 //! - **Stein equation**: X - AXB = C
 //! - **Generalized Sylvester**: AXB + CXD = E
 
-use crate::eigen::eig;
+use crate::equation_kernels::{linear_equation, narrow, widen, Equation, Riccati};
 use crate::error::{LinalgError, LinalgResult};
-use scirs2_core::ndarray::{s, Array2, ArrayView2};
+use scirs2_core::ndarray::{Array2, ArrayView2};
 use scirs2_core::numeric::{Float, NumAssign};
 use std::fmt::{Debug, Display};
 
@@ -99,45 +99,8 @@ pub fn solve_sylvester<A: MatEqFloat>(
         )));
     }
 
-    let mn = m * n;
-    let mut coeff = Array2::<A>::zeros((mn, mn));
-
-    // I_n (x) A
-    for col_block in 0..n {
-        for i in 0..m {
-            for j in 0..m {
-                coeff[[col_block * m + i, col_block * m + j]] = a[[i, j]];
-            }
-        }
-    }
-
-    // B^T (x) I_m
-    for rb in 0..n {
-        for cb in 0..n {
-            for d in 0..m {
-                coeff[[rb * m + d, cb * m + d]] += b[[cb, rb]];
-            }
-        }
-    }
-
-    // vec(C) in column-major order
-    let mut c_vec = vec![A::zero(); mn];
-    for col in 0..n {
-        for row in 0..m {
-            c_vec[col * m + row] = c[[row, col]];
-        }
-    }
-    let c_arr = Array2::from_shape_vec((mn, 1), c_vec)
-        .map_err(|e| LinalgError::ShapeError(e.to_string()))?;
-    let x_vec = crate::solve::solve(&coeff.view(), &c_arr.column(0), None)?;
-
-    let mut result = Array2::<A>::zeros((m, n));
-    for col in 0..n {
-        for row in 0..m {
-            result[[row, col]] = x_vec[col * m + row];
-        }
-    }
-    Ok(result)
+    let x = linear_equation(Equation::Sylvester, &widen(a), &widen(b), &widen(c))?;
+    Ok(narrow(&x))
 }
 
 // ---------------------------------------------------------------------------
@@ -229,71 +192,9 @@ pub fn solve_discrete_lyapunov<A: MatEqFloat>(
         ));
     }
 
-    // For small n use direct vectorization; for larger n use bilinear transform
-    if n <= 10 {
-        solve_discrete_lyapunov_direct(a, q)
-    } else {
-        solve_discrete_lyapunov_bilinear(a, q)
-    }
-}
-
-/// Direct vectorization approach for discrete Lyapunov.
-fn solve_discrete_lyapunov_direct<A: MatEqFloat>(
-    a: &ArrayView2<A>,
-    q: &ArrayView2<A>,
-) -> LinalgResult<Array2<A>> {
-    let n = a.shape()[0];
-    let nn = n * n;
-    let mut coeff = Array2::<A>::zeros((nn, nn));
-
-    // (A (x) A - I) vec(X) = -vec(Q) where vec stacks rows
-    for i in 0..n {
-        for j in 0..n {
-            for k in 0..n {
-                for l in 0..n {
-                    coeff[[i * n + j, k * n + l]] = a[[i, k]] * a[[j, l]];
-                    if i == k && j == l {
-                        coeff[[i * n + j, k * n + l]] -= A::one();
-                    }
-                }
-            }
-        }
-    }
-
-    let q_vec: Vec<A> = q.t().iter().map(|&x| -x).collect();
-    let q_arr = Array2::from_shape_vec((nn, 1), q_vec)
-        .map_err(|e| LinalgError::ShapeError(e.to_string()))?;
-    let x_vec = crate::solve::solve(&coeff.view(), &q_arr.column(0), None)?;
-
-    let x_data: Vec<A> = x_vec.iter().cloned().collect();
-    Ok(Array2::from_shape_vec((n, n), x_data)
-        .map_err(|e| LinalgError::ShapeError(e.to_string()))?
-        .t()
-        .to_owned())
-}
-
-/// Bilinear transformation approach: convert discrete Lyapunov to continuous.
-/// Using substitution: A_c = (A - I)(A + I)^{-1}, Q_c = ...
-fn solve_discrete_lyapunov_bilinear<A: MatEqFloat>(
-    a: &ArrayView2<A>,
-    q: &ArrayView2<A>,
-) -> LinalgResult<Array2<A>> {
-    let n = a.shape()[0];
-    let eye = Array2::<A>::eye(n);
-    // a_plus_i = A + I,  a_minus_i = A - I
-    let a_plus_i = a + &eye;
-    let a_minus_i = a.to_owned() - &eye;
-    let a_plus_i_inv = crate::inv(&a_plus_i.view(), None)?;
-
-    // Continuous-time A: A_c = (A - I)(A + I)^{-1}
-    let a_c = a_minus_i.dot(&a_plus_i_inv);
-
-    // Continuous-time Q: Q_c = 2 (A + I)^{-T} Q (A + I)^{-1}
-    let two = A::one() + A::one();
-    let q_c = a_plus_i_inv.t().dot(q).dot(&a_plus_i_inv) * two;
-
-    // Solve continuous Lyapunov: A_c X + X A_c^T = Q_c
-    solve_continuous_lyapunov(&a_c.view(), &q_c.view())
+    // X - A X A^T = Q
+    let x = linear_equation(Equation::Stein, &widen(a), &widen(&a.t()), &widen(q))?;
+    Ok(narrow(&x))
 }
 
 // ---------------------------------------------------------------------------
@@ -345,44 +246,8 @@ pub fn solve_stein<A: MatEqFloat>(
         )));
     }
 
-    let mn = m * n;
-    let mut coeff = Array2::<A>::zeros((mn, mn));
-
-    // I_{mn} - (B^T (x) A)
-    // The Kronecker product B^T (x) A has element [i*m+k, j*m+l] = B[j,i] * A[k,l]
-    for i in 0..n {
-        for j in 0..n {
-            for k in 0..m {
-                for l in 0..m {
-                    let row = i * m + k;
-                    let col = j * m + l;
-                    coeff[[row, col]] = -a[[k, l]] * b[[j, i]];
-                    if row == col {
-                        coeff[[row, col]] += A::one();
-                    }
-                }
-            }
-        }
-    }
-
-    // vec(C) column-major
-    let mut c_vec = vec![A::zero(); mn];
-    for col in 0..n {
-        for row in 0..m {
-            c_vec[col * m + row] = c[[row, col]];
-        }
-    }
-    let c_arr = Array2::from_shape_vec((mn, 1), c_vec)
-        .map_err(|e| LinalgError::ShapeError(e.to_string()))?;
-    let x_vec = crate::solve::solve(&coeff.view(), &c_arr.column(0), None)?;
-
-    let mut result = Array2::<A>::zeros((m, n));
-    for col in 0..n {
-        for row in 0..m {
-            result[[row, col]] = x_vec[col * m + row];
-        }
-    }
-    Ok(result)
+    let x = linear_equation(Equation::Stein, &widen(a), &widen(b), &widen(c))?;
+    Ok(narrow(&x))
 }
 
 // ---------------------------------------------------------------------------
@@ -393,8 +258,9 @@ pub fn solve_stein<A: MatEqFloat>(
 /// Solves the continuous algebraic Riccati equation (CARE):
 ///   A^T X + X A - X B R^{-1} B^T X + Q = 0
 ///
-/// Uses the Hamiltonian-eigenvalue approach. Forms the 2n x 2n Hamiltonian
-/// matrix and extracts the stable invariant subspace.
+/// The solution is the stabilizing one: all eigenvalues of `A - B R^{-1} B^T X` have a negative real
+/// part. It comes from the matrix sign function of the 2n x 2n Hamiltonian matrix. If there is no
+/// such solution, the result is an error.
 ///
 /// # Arguments
 /// * `a` - State matrix A (n x n)
@@ -416,6 +282,7 @@ pub fn solve_stein<A: MatEqFloat>(
 /// let r = array![[1.0]];
 /// let x = solve_continuous_riccati(&a.view(), &b.view(), &q.view(), &r.view())
 ///     .expect("CARE solve failed");
+/// assert!((x[[0, 0]] - 3.0_f64.sqrt()).abs() < 1e-12 && (x[[0, 1]] - 1.0).abs() < 1e-12);
 /// ```
 pub fn solve_continuous_riccati<A: MatEqFloat>(
     a: &ArrayView2<A>,
@@ -423,71 +290,7 @@ pub fn solve_continuous_riccati<A: MatEqFloat>(
     q: &ArrayView2<A>,
     r: &ArrayView2<A>,
 ) -> LinalgResult<Array2<A>> {
-    let n = a.shape()[0];
-    let m_dim = b.shape()[1];
-
-    if a.shape()[1] != n {
-        return Err(LinalgError::ShapeError("Matrix A must be square".into()));
-    }
-    if b.shape()[0] != n {
-        return Err(LinalgError::ShapeError(format!(
-            "Matrix B must have {n} rows"
-        )));
-    }
-    if q.shape() != [n, n] {
-        return Err(LinalgError::ShapeError("Matrix Q must be n x n".into()));
-    }
-    if r.shape() != [m_dim, m_dim] {
-        return Err(LinalgError::ShapeError("Matrix R must be m x m".into()));
-    }
-
-    // Form the 2n x 2n Hamiltonian matrix:
-    // H = [  A,   -B R^{-1} B^T ]
-    //     [ -Q,       -A^T      ]
-    let mut h = Array2::<A>::zeros((2 * n, 2 * n));
-    let r_inv = crate::inv(r, None)?;
-    let br_inv_bt = b.dot(&r_inv).dot(&b.t());
-
-    h.slice_mut(s![..n, ..n]).assign(a);
-    h.slice_mut(s![..n, n..]).assign(&br_inv_bt.mapv(|x| -x));
-    h.slice_mut(s![n.., ..n]).assign(&q.mapv(|x| -x));
-    h.slice_mut(s![n.., n..]).assign(&a.t().mapv(|x| -x));
-
-    // Eigendecomposition of H
-    let (eigvals, eigvecs) = eig(&h.view(), None)?;
-
-    // Select stable eigenspace (Re(lambda) < 0)
-    let mut stable_indices = Vec::new();
-    for (i, &lambda) in eigvals.iter().enumerate() {
-        if lambda.re < A::zero() {
-            stable_indices.push(i);
-        }
-    }
-
-    if stable_indices.len() < n {
-        return Err(LinalgError::ConvergenceError(
-            "Could not find n stable eigenvalues for CARE".into(),
-        ));
-    }
-    // Take the first n stable eigenvalues
-    stable_indices.truncate(n);
-
-    let mut u1 = Array2::<A>::zeros((n, n));
-    let mut u2 = Array2::<A>::zeros((n, n));
-    for (j, &i) in stable_indices.iter().enumerate() {
-        for k in 0..n {
-            u1[[k, j]] = eigvecs[[k, i]].re;
-            u2[[k, j]] = eigvecs[[n + k, i]].re;
-        }
-    }
-
-    let u1_inv = crate::inv(&u1.view(), None)?;
-    let x = u2.dot(&u1_inv);
-
-    // Symmetrize
-    let half = A::from(0.5)
-        .ok_or_else(|| LinalgError::ComputationError("Cannot convert 0.5 to target type".into()))?;
-    Ok((&x + &x.t()) * half)
+    Ok(narrow(&Riccati::new(a, b, q, r)?.continuous()?))
 }
 
 // ---------------------------------------------------------------------------
@@ -498,7 +301,8 @@ pub fn solve_continuous_riccati<A: MatEqFloat>(
 /// Solves the discrete algebraic Riccati equation (DARE):
 ///   X = A^T X A - A^T X B (R + B^T X B)^{-1} B^T X A + Q
 ///
-/// Uses iterative fixed-point iteration with convergence checking.
+/// Uses the structure-preserving doubling algorithm, which converges quadratically to the stabilizing
+/// solution. An unstable `A` is allowed; if `(A, B)` cannot be stabilized, the result is an error.
 ///
 /// # Arguments
 /// * `a` - State matrix A (n x n)
@@ -527,91 +331,7 @@ pub fn solve_discrete_riccati<A: MatEqFloat>(
     q: &ArrayView2<A>,
     r: &ArrayView2<A>,
 ) -> LinalgResult<Array2<A>> {
-    let n = a.shape()[0];
-    let m_dim = b.shape()[1];
-
-    if a.shape()[1] != n {
-        return Err(LinalgError::ShapeError("Matrix A must be square".into()));
-    }
-    if b.shape()[0] != n {
-        return Err(LinalgError::ShapeError(format!(
-            "Matrix B must have {n} rows"
-        )));
-    }
-    if q.shape() != [n, n] {
-        return Err(LinalgError::ShapeError("Matrix Q must be n x n".into()));
-    }
-    if r.shape() != [m_dim, m_dim] {
-        return Err(LinalgError::ShapeError("Matrix R must be m x m".into()));
-    }
-
-    let tol = A::from(1e-10).ok_or_else(|| {
-        LinalgError::ComputationError("Cannot convert tolerance to target type".into())
-    })?;
-    let half = A::from(0.5)
-        .ok_or_else(|| LinalgError::ComputationError("Cannot convert 0.5 to target type".into()))?;
-    let max_iter = 200;
-
-    // Doubling algorithm for DARE (SDA)
-    // Initialize: A_k = A, G_k = B R^{-1} B^T, Q_k = Q
-    let r_inv = crate::inv(r, None)?;
-    let mut a_k = a.to_owned();
-    let mut g_k = b.dot(&r_inv).dot(&b.t());
-    let mut q_k = q.to_owned();
-
-    for _ in 0..max_iter {
-        let eye_plus_gq = Array2::<A>::eye(n) + g_k.dot(&q_k);
-        let inv_eye_gq = crate::inv(&eye_plus_gq.view(), None)?;
-
-        let a_next = a_k.dot(&inv_eye_gq).dot(&a_k);
-        let g_next = &g_k + a_k.dot(&inv_eye_gq).dot(&g_k).dot(&a_k.t());
-        let q_next = &q_k + a_k.t().dot(&q_k).dot(&inv_eye_gq).dot(&a_k);
-
-        // Check convergence on Q_k
-        let diff = &q_next - &q_k;
-        let err = diff
-            .iter()
-            .map(|&v| v.abs())
-            .fold(A::zero(), |acc, v| acc.max(v));
-        a_k = a_next;
-        g_k = g_next;
-        q_k = q_next;
-
-        if err < tol {
-            return Ok((&q_k + &q_k.t()) * half);
-        }
-    }
-
-    // Fallback: iterative fixed-point
-    let mut x = q.to_owned();
-    for _ in 0..max_iter {
-        let x_old = x.clone();
-        let r_tilde = r + &b.t().dot(&x).dot(b);
-        let r_tilde_inv = crate::inv(&r_tilde.view(), None)?;
-        let term1 = a.t().dot(&x).dot(a);
-        let term2 = a
-            .t()
-            .dot(&x)
-            .dot(b)
-            .dot(&r_tilde_inv)
-            .dot(&b.t())
-            .dot(&x)
-            .dot(a);
-        x = &term1 - &term2 + q;
-
-        let diff = &x - &x_old;
-        let err = diff
-            .iter()
-            .map(|&v| v.abs())
-            .fold(A::zero(), |acc, v| acc.max(v));
-        if err < tol {
-            return Ok((&x + &x.t()) * half);
-        }
-    }
-
-    Err(LinalgError::ConvergenceError(
-        "Discrete Riccati equation solver did not converge".into(),
-    ))
+    Ok(narrow(&Riccati::new(a, b, q, r)?.discrete()?))
 }
 
 // ---------------------------------------------------------------------------
@@ -666,11 +386,6 @@ pub fn solve_generalized_sylvester<A: MatEqFloat>(
         return Err(LinalgError::ShapeError(format!(
             "Matrix E must have shape [{m}, {n}]"
         )));
-    }
-
-    // Special case: when C and D are zero, this is just AXB = E
-    if c.iter().all(|&x| x.abs() < A::epsilon()) && d.iter().all(|&x| x.abs() < A::epsilon()) {
-        return solve_sylvester(a, b, e);
     }
 
     // (B^T (x) A + D^T (x) C) vec(X) = vec(E)
@@ -897,15 +612,12 @@ mod tests {
         let b = array![[0.0], [1.0]];
         let q = array![[1.0, 0.0], [0.0, 1.0]];
         let r = array![[1.0]];
-        let result = solve_continuous_riccati(&a.view(), &b.view(), &q.view(), &r.view());
-        // This may fail if complex eigenvalues dominate; we test it gracefully
-        if let Ok(x) = result {
-            // Check symmetry
-            for i in 0..2 {
-                for j in 0..2 {
-                    assert_abs_diff_eq!(x[[i, j]], x[[j, i]], epsilon = 1e-6);
-                }
-            }
+        let x = solve_continuous_riccati(&a.view(), &b.view(), &q.view(), &r.view())
+            .expect("complex eigenvalues of the Hamiltonian matrix");
+        let root = 3.0_f64.sqrt();
+        let expected = array![[root, 1.0], [1.0, root]];
+        for (value, expected) in x.iter().zip(&expected) {
+            assert_abs_diff_eq!(value, expected, epsilon = 1e-13);
         }
     }
 

@@ -155,7 +155,7 @@ pub fn ln_1p_optimized(x: f64) -> f64 {
     }
 }
 
-/// Pade approximation for the exponential integral Ei(x).
+/// The exponential integral Ei(x).
 ///
 /// # Arguments
 ///
@@ -166,49 +166,13 @@ pub fn ln_1p_optimized(x: f64) -> f64 {
 /// * `f64` - Exponential integral
 #[allow(dead_code)]
 pub fn exponential_integral_pade(x: f64) -> f64 {
-    // Only use Pade approximation for x > 0
-    if x <= 0.0 {
-        return -exponential_integral_e1_pade(-x);
+    if x == 0.0 {
+        return f64::NEG_INFINITY;
     }
-
-    if x < 6.0 {
-        // Coefficients for Pade approximation (numerator)
-        let num_coeffs = [1.0, 7.5, 18.75, 18.75, 7.5, 1.0];
-
-        // Coefficients for Pade approximation (denominator)
-        let den_coeffs = [1.0, -7.5, 18.75, -18.75, 7.5, -1.0];
-
-        // Evaluate the approximation
-        let mut num = 0.0;
-        let mut den = 0.0;
-        let z = x;
-
-        for i in 0..6 {
-            num = num * z + num_coeffs[5 - i];
-            den = den * z + den_coeffs[5 - i];
-        }
-
-        let euler_mascheroni = get_constant("euler_mascheroni");
-        euler_mascheroni + x.ln() + x * (num / den)
-    } else {
-        // For large x, use asymptotic expansion
-        let mut sum = 1.0;
-        let mut term = 1.0;
-
-        for k in 1..10 {
-            term *= k as f64 / x;
-            sum += term;
-
-            if term.abs() < 1e-15 * sum.abs() {
-                break;
-            }
-        }
-
-        sum * x.exp() / x
-    }
+    crate::exponential_integrals::ei(x)
 }
 
-/// Pade approximation for the exponential integral E₁(x).
+/// The exponential integral E₁(x).
 ///
 /// # Arguments
 ///
@@ -220,50 +184,7 @@ pub fn exponential_integral_pade(x: f64) -> f64 {
 #[allow(dead_code)]
 pub fn exponential_integral_e1_pade(x: f64) -> f64 {
     assert!(x > 0.0, "E₁(x) is only defined for x > 0");
-
-    if x < 1.0 {
-        // Use series expansion for small x
-        let euler_mascheroni = get_constant("euler_mascheroni");
-        let mut sum = -euler_mascheroni - x.ln();
-        let mut term = -1.0;
-        let mut factorial = 1.0;
-
-        for k in 1..15 {
-            let k_f64 = k as f64;
-            term *= -x / k_f64;
-            factorial *= k_f64;
-            let contribution = term / (k_f64 * factorial);
-            sum -= contribution;
-
-            if contribution.abs() < 1e-15 * sum.abs() {
-                break;
-            }
-        }
-
-        -sum
-    } else {
-        // Use a more efficient continued fraction for larger x
-        let mut b = x + 1.0;
-        let mut c = 1.0 / 1e-30; // Arbitrary large value
-        let mut d = 1.0 / b;
-        let mut h = d;
-
-        for i in 1..20 {
-            // Fewer iterations for efficiency
-            let a = -(i * i) as f64;
-            b += 2.0;
-            d = 1.0 / (b + a * d);
-            c = b + a / c;
-            let del = c * d;
-            h *= del;
-
-            if (del - 1.0).abs() < 1e-10 {
-                break;
-            }
-        }
-
-        h * (-x).exp()
-    }
+    crate::exponential_integrals::e1(x)
 }
 
 /// SIMD-optimized operations for vectorized computations

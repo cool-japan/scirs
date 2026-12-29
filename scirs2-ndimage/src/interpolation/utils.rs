@@ -42,6 +42,12 @@ where
     // Convert size to T for calculations
     let size_t = safe_usize_to_float(size)?;
 
+    if size == 0 {
+        return Err(NdimageError::InvalidInput(
+            "The array dimension is empty".into(),
+        ));
+    }
+
     // Handle within-bounds case
     if coord >= T::zero() && coord < size_t {
         return Ok(coord);
@@ -65,21 +71,28 @@ where
             }
         }
         BoundaryMode::Reflect => {
-            // Placeholder for reflect mode
-            // Would implement proper reflection calculation
-            Ok(T::zero())
+            // Reflected at -1/2 and size - 1/2
+            let two = T::one() + T::one();
+            let half = T::one() / two;
+            let place = remainder(coord + half, two * size_t);
+            Ok(place.min(two * size_t - place) - half)
         }
         BoundaryMode::Mirror => {
-            // Placeholder for mirror mode
-            // Would implement proper mirroring calculation
-            Ok(T::zero())
+            // Reflected at 0 and size - 1
+            let period = (T::one() + T::one()) * (size_t - T::one());
+            if period <= T::zero() {
+                return Ok(T::zero());
+            }
+            let place = remainder(coord, period);
+            Ok(place.min(period - place))
         }
-        BoundaryMode::Wrap => {
-            // Placeholder for wrap mode
-            // Would implement proper wrapping calculation
-            Ok(T::zero())
-        }
+        BoundaryMode::Wrap => Ok(remainder(coord, size_t)),
     }
+}
+
+/// The remainder of `x / period`, from zero to `period`
+fn remainder<T: Float>(x: T, period: T) -> T {
+    x - (x / period).floor() * period
 }
 
 /// Get the weights for linear interpolation
@@ -198,149 +211,74 @@ pub fn interpolate_linear<T>(
 where
     T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + 'static,
 {
-    let ndim = coords.len();
-    if ndim == 0 {
+    if coords.is_empty() {
+        return const_val;
+    }
+    let shape = input.shape();
+    let floors: Vec<isize> = coords
+        .iter()
+        .map(|x| x.floor().to_isize().unwrap_or(-1))
+        .collect();
+
+    // For Constant mode the point is outside if the element below it is. The elements above it
+    // that are outside count as the constant.
+    if matches!(boundary, BoundaryMode::Constant)
+        && (floors.iter().zip(shape)).any(|(&i, &n)| i < 0 || i >= n as isize)
+    {
         return const_val;
     }
 
-    // Handle 1D linear interpolation
-    if ndim == 1 {
-        let x = coords[0];
-        let x0 = x.floor();
-        let x1 = x0 + T::one();
-        let dx = x - x0;
-
-        let i0 = x0.to_isize().unwrap_or(0);
-        let i1 = x1.to_isize().unwrap_or(0);
-
-        let dim_size = input.shape()[0] as isize;
-        let idx0 = apply_boundary_condition(i0, dim_size, boundary);
-        let idx1 = apply_boundary_condition(i1, dim_size, boundary);
-
-        // Check bounds for constant mode
-        if matches!(boundary, BoundaryMode::Constant)
-            && (i0 < 0 || i0 >= dim_size || i1 < 0 || i1 >= dim_size)
-        {
-            return const_val;
+    // The mean over the corners of the cell, weighted by the opposite parts of the cell
+    let mut result = T::zero();
+    let mut index = vec![0; coords.len()];
+    for corner in 0..1_usize << coords.len() {
+        let mut weight = T::one();
+        for (axis, (&x, &floor)) in coords.iter().zip(&floors).enumerate() {
+            let part = x - x.floor();
+            let upper = (corner >> axis) & 1;
+            weight = weight * if upper == 1 { part } else { T::one() - part };
+            let size = shape[axis] as isize;
+            index[axis] = apply_boundary_condition(floor + upper as isize, size, boundary);
         }
-
-        let v0 = input.get([idx0]).copied().unwrap_or(const_val);
-        let v1 = input.get([idx1]).copied().unwrap_or(const_val);
-
-        return v0 * (T::one() - dx) + v1 * dx;
-    }
-
-    // For 2D and higher, use separable linear interpolation
-    if ndim == 2 {
-        let x = coords[0];
-        let y = coords[1];
-
-        let x0 = x.floor();
-        let x1 = x0 + T::one();
-        let y0 = y.floor();
-        let y1 = y0 + T::one();
-
-        let dx = x - x0;
-        let dy = y - y0;
-
-        let i0 = x0.to_isize().unwrap_or(0);
-        let i1 = x1.to_isize().unwrap_or(0);
-        let j0 = y0.to_isize().unwrap_or(0);
-        let j1 = y1.to_isize().unwrap_or(0);
-
-        let dim_size_x = input.shape()[0] as isize;
-        let dim_size_y = input.shape()[1] as isize;
-
-        // For Constant mode: check if the primary coordinate (floor) is out of bounds.
-        // Out-of-bounds corners are handled per-lookup via apply_boundary_condition +
-        // unwrap_or(const_val), so we only need to short-circuit when the primary
-        // (floor) coordinate is entirely outside the array.
-        if matches!(boundary, BoundaryMode::Constant)
-            && (i0 < 0 || i0 >= dim_size_x || j0 < 0 || j0 >= dim_size_y)
-        {
-            return const_val;
+        if weight != T::zero() {
+            result += weight * input.get(index.as_slice()).copied().unwrap_or(const_val);
         }
-
-        let idx0 = apply_boundary_condition(i0, dim_size_x, boundary);
-        let idx1 = apply_boundary_condition(i1, dim_size_x, boundary);
-        let jdx0 = apply_boundary_condition(j0, dim_size_y, boundary);
-        let jdx1 = apply_boundary_condition(j1, dim_size_y, boundary);
-
-        let v00 = input.get([idx0, jdx0]).copied().unwrap_or(const_val);
-        let v01 = input.get([idx0, jdx1]).copied().unwrap_or(const_val);
-        let v10 = input.get([idx1, jdx0]).copied().unwrap_or(const_val);
-        let v11 = input.get([idx1, jdx1]).copied().unwrap_or(const_val);
-
-        // Bilinear interpolation
-        let v0 = v00 * (T::one() - dy) + v01 * dy;
-        let v1 = v10 * (T::one() - dy) + v11 * dy;
-
-        return v0 * (T::one() - dx) + v1 * dx;
     }
-
-    // For higher dimensions, fall back to nearest neighbor
-    interpolate_nearest(input, coords, boundary, const_val)
+    result
 }
 
 /// Apply boundary condition to a coordinate
+///
+/// Gives the index of the element that stands for `_coord`, or `dimsize` for "outside". For the
+/// elements `a b c d`: `Nearest` continues with `d d d`, `Wrap` with `a b c`, `Reflect` with `d c b`
+/// and `Mirror` with `c b a`.
 #[allow(dead_code)]
 pub fn apply_boundary_condition(_coord: isize, dimsize: isize, mode: &BoundaryMode) -> usize {
-    match mode {
-        BoundaryMode::Constant => {
-            if _coord < 0 || _coord >= dimsize {
-                // Return a value that will be caught as out of bounds
-                dimsize as usize
-            } else {
-                _coord as usize
-            }
-        }
-        BoundaryMode::Nearest => {
-            if _coord < 0 {
-                0
-            } else if _coord >= dimsize {
-                (dimsize - 1) as usize
-            } else {
-                _coord as usize
-            }
-        }
-        BoundaryMode::Wrap => {
-            if dimsize == 0 {
-                0
-            } else {
-                let wrapped = ((_coord % dimsize) + dimsize) % dimsize;
-                wrapped as usize
-            }
-        }
-        BoundaryMode::Reflect => {
-            if dimsize <= 1 {
-                0
-            } else {
-                let reflected = if _coord < 0 {
-                    (-_coord - 1) % dimsize
-                } else if _coord >= dimsize {
-                    (2 * dimsize - _coord - 1) % dimsize
-                } else {
-                    _coord
-                };
-                reflected as usize
-            }
-        }
-        BoundaryMode::Mirror => {
-            if dimsize <= 1 {
-                0
-            } else {
-                let period = 2 * (dimsize - 1);
-                let mirrored = if _coord < 0 {
-                    (-_coord) % period
-                } else if _coord >= dimsize {
-                    period - ((_coord - dimsize + 1) % period) - 1
-                } else {
-                    _coord
-                };
-                (mirrored.min(dimsize - 1)) as usize
-            }
-        }
+    if dimsize <= 0 {
+        return 0;
     }
+    let index = match mode {
+        BoundaryMode::Constant => {
+            if (0..dimsize).contains(&_coord) {
+                _coord
+            } else {
+                dimsize
+            }
+        }
+        BoundaryMode::Nearest => _coord.clamp(0, dimsize - 1),
+        BoundaryMode::Wrap => _coord.rem_euclid(dimsize),
+        BoundaryMode::Reflect => {
+            let place = _coord.rem_euclid(2 * dimsize);
+            place.min(2 * dimsize - 1 - place)
+        }
+        BoundaryMode::Mirror if dimsize == 1 => 0,
+        BoundaryMode::Mirror => {
+            let period = 2 * (dimsize - 1);
+            let place = _coord.rem_euclid(period);
+            place.min(period - place)
+        }
+    };
+    index as usize
 }
 
 #[cfg(test)]

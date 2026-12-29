@@ -91,7 +91,7 @@ where
 
 /// Compute the LU decomposition of a matrix.
 ///
-/// Factors the matrix a as P * L * U, where P is a permutation matrix,
+/// Factors the matrix a as P * A = L * U, where P is a permutation matrix,
 /// L lower triangular with unit diagonal elements, and U upper triangular.
 ///
 /// # Arguments
@@ -114,7 +114,7 @@ where
 /// // Non-singular matrix example
 /// let a = array![[2.0_f64, 1.0], [4.0, 3.0]];
 /// let (p, l, u) = lu(&a.view(), None).expect("Operation failed");
-/// // Result should be a valid LU decomposition where P*L*U = A
+/// // Result should be a valid LU decomposition where P*A = L*U
 /// ```
 #[allow(dead_code)]
 pub fn lu<F>(
@@ -427,8 +427,9 @@ where
 
 /// Compute the QZ decomposition (generalized Schur decomposition) of a matrix pencil.
 ///
-/// Factors the matrix pencil (A, B) as (QAZ, QBZ) where Q and Z are orthogonal matrices,
-/// A is upper quasi-triangular (the Schur form of A), and B is upper triangular.
+/// Factors the matrices as `A = Q S Z^T` and `B = Q T Z^T`, where `Q` and `Z` are orthogonal, `S` is
+/// upper quasi-triangular (with blocks of two rows for pairs of complex eigenvalues) and `T` upper
+/// triangular. The order of the eigenvalues is not specified.
 ///
 /// This is useful for solving the generalized eigenvalue problem Ax = λBx.
 ///
@@ -439,92 +440,32 @@ where
 ///
 /// # Returns
 ///
-/// * Tuple (Q, A_decomp, B_decomp, Z) where Q and Z are orthogonal matrices,
-///   A_decomp is upper quasi-triangular, and B_decomp is upper triangular
+/// * Tuple (Q, S, T, Z)
+///
+/// # Errors
+///
+/// The matrices are not square, of different sizes, not finite, or `A - s B` is singular for every
+/// number `s`.
 ///
 /// # Examples
 ///
-/// ```ignore
-/// use scirs2_core::ndarray::{array, ScalarOperand};
+/// ```
+/// use scirs2_core::ndarray::array;
 /// use scirs2_linalg::qz;
 ///
 /// let a = array![[1.0_f64, 2.0], [3.0, 4.0]];
 /// let b = array![[5.0_f64, 6.0], [7.0, 8.0]];
-/// let (q, a_decomp, b_decomp, z) = qz(&a.view(), &b.view()).expect("Operation failed");
-/// // Result should be a valid QZ decomposition where Q*A*Z = A_decomp and Q*B*Z = B_decomp
+/// let (q, s, t, z) = qz(&a.view(), &b.view()).expect("a regular pair");
+/// assert!((q.dot(&s).dot(&z.t()) - &a).iter().all(|x| x.abs() < 1e-12));
+/// assert!((q.dot(&t).dot(&z.t()) - &b).iter().all(|x| x.abs() < 1e-12));
+/// assert_eq!(t[[1, 0]], 0.0);
 /// ```
 #[allow(dead_code)]
 pub fn qz<F>(a: &ArrayView2<F>, b: &ArrayView2<F>) -> QZResult<F>
 where
     F: Float + NumAssign + Sum + Send + Sync + ScalarOperand + 'static,
 {
-    if a.nrows() != a.ncols() || b.nrows() != b.ncols() {
-        return Err(LinalgError::ShapeError(format!(
-            "Matrices must be square for QZ decomposition, got shapes {:?} and {:?}",
-            a.shape(),
-            b.shape()
-        )));
-    }
-
-    if a.nrows() != b.nrows() {
-        return Err(LinalgError::ShapeError(format!(
-            "Matrices must have the same dimensions for QZ decomposition, got shapes {:?} and {:?}",
-            a.shape(),
-            b.shape()
-        )));
-    }
-
-    let n = a.nrows();
-
-    // A simplified implementation for small dimensions
-    // For a production implementation, we would use more sophisticated algorithms
-    // or call LAPACK functions directly
-
-    // Initialize the transformation matrices
-    let mut q = Array2::eye(n);
-    let mut z = Array2::eye(n);
-
-    // Make copies of input matrices that we'll transform
-    let mut a_temp = a.to_owned();
-    let mut b_temp = b.to_owned();
-
-    // Perform the QZ iteration using a simplified approach
-    let max_iter = 30;
-    for _ in 0..max_iter {
-        // QR factorization of B
-        let (q1, r1) = qr(&b_temp.view(), None)?;
-
-        // Apply to both matrices
-        let q1t = q1.t();
-        let a1 = q1t.dot(&a_temp);
-        let b1 = r1; // q1t.dot(&b_temp) = r1
-
-        // RQ factorization (via QR of transpose)
-        let (q2t, r2t) = qr(&a1.t().view(), None)?;
-        let q2 = q2t.t();
-        let r2 = r2t.t().to_owned();
-
-        // Update matrices
-        a_temp = r2;
-        b_temp = b1.dot(&q2);
-
-        // Update transformation matrices
-        q = q.dot(&q1);
-        z = z.dot(&q2);
-    }
-
-    // Final decomposition
-    let a_decomp = a_temp;
-    let mut b_decomp = b_temp;
-
-    // Ensure B is upper triangular (clear numerical noise below diagonal)
-    for i in 1..n {
-        for j in 0..i {
-            b_decomp[[i, j]] = F::zero();
-        }
-    }
-
-    Ok((q, a_decomp, b_decomp, z))
+    crate::eigen::pair::generalized_schur(a, b)
 }
 
 /// Compute the Complete Orthogonal Decomposition of a matrix.

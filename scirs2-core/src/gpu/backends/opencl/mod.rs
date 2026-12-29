@@ -8,7 +8,6 @@
 //! unavailable and callers fall through to another backend, exactly as with
 //! the wgpu/Metal/CPU paths.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::gpu::{GpuBufferImpl, GpuCompilerImpl, GpuContextImpl, GpuError, GpuKernelImpl};
@@ -88,7 +87,6 @@ pub struct OpenCLContext {
     device: ffi::cl_device_id,
     context: Arc<ClContext>,
     queue: Arc<ClQueue>,
-    compiled_kernels: Arc<Mutex<HashMap<String, OpenCLKernel>>>,
     memory_pool: Arc<Mutex<OpenCLMemoryPool>>,
 }
 
@@ -123,7 +121,6 @@ impl OpenCLContext {
             device,
             context: Arc::new(context),
             queue: Arc::new(queue),
-            compiled_kernels: Arc::new(Mutex::new(HashMap::new())),
             memory_pool: Arc::new(Mutex::new(OpenCLMemoryPool::new(1024 * 1024 * 1024))), // 1GB pool
         })
     }
@@ -147,7 +144,6 @@ impl OpenCLContext {
             program,
             kernel,
             queue: Arc::clone(&self.queue),
-            name: name.to_string(),
         })
     }
 
@@ -201,7 +197,6 @@ impl GpuContextImpl for OpenCLContext {
                 device: self.device,
                 context: Arc::clone(&self.context),
                 queue: Arc::clone(&self.queue),
-                compiled_kernels: Arc::clone(&self.compiled_kernels),
                 memory_pool: Arc::clone(&self.memory_pool),
             }),
         })
@@ -216,8 +211,6 @@ struct OpenCLKernel {
     program: ClProgram,
     kernel: ClKernel,
     queue: Arc<ClQueue>,
-    #[allow(dead_code)]
-    name: String,
 }
 
 /// OpenCL compiler implementation
@@ -227,16 +220,14 @@ struct OpenCLCompiler {
 
 impl GpuCompilerImpl for OpenCLCompiler {
     fn compile(&self, source: &str) -> Result<Arc<dyn GpuKernelImpl>, GpuError> {
-        let kernel = self.context.compile_kernel_internal(source, "kernel")?;
-        let name = kernel.name.clone();
-        // Store the compiled kernel so `dispatch` can look it up by name.
-        if let Ok(mut kernels) = self.context.compiled_kernels.lock() {
-            kernels.insert(name.clone(), kernel);
-        }
+        let (name, arguments) = signature(source).ok_or_else(|| {
+            GpuError::KernelCompilationError("the source has no `kernel void name(..)`".to_string())
+        })?;
         Ok(Arc::new(OpenCLKernelHandle {
-            kernel_name: name,
-            compiled_kernels: Arc::clone(&self.context.compiled_kernels),
-            params: Arc::new(Mutex::new(Vec::new())),
+            kernel: Mutex::new(self.context.compile_kernel_internal(source, &name)?),
+            arguments,
+            local: local_size(source),
+            params: Mutex::new(Vec::new()),
         }))
     }
 
@@ -248,12 +239,6 @@ impl GpuCompilerImpl for OpenCLCompiler {
     ) -> Result<Arc<dyn GpuKernelImpl>, GpuError> {
         // No source and no registry access are available here, so a real
         // OpenCL program can't actually be built for an arbitrary `name`.
-        // Previously this handed back a handle referencing a kernel name
-        // that was never inserted into `compiled_kernels`, so `dispatch`
-        // silently found nothing every time. Fail honestly instead: real
-        // compilation is available via `GpuCompilerImpl::compile` (real
-        // OpenCL C source) or `GpuContext::get_kernel` (registry-backed
-        // named kernels).
         Err(GpuError::KernelCompilationError(format!(
             "compile_typed has no generated OpenCL source for kernel '{name}'; use \
              GpuCompiler::compile with real OpenCL C source, or GpuContext::get_kernel for \
@@ -262,13 +247,43 @@ impl GpuCompilerImpl for OpenCLCompiler {
     }
 }
 
+/// Name and parameters of the first kernel in an OpenCL source
+fn signature(source: &str) -> Option<(String, Vec<String>)> {
+    let start = ["kernel void ", "kernel __attribute__"].map(|s| source.find(s));
+    let (_, rest) = source[start.into_iter().flatten().min()?..].split_once("void ")?;
+    let (name, rest) = rest.split_once('(')?;
+    let (parameters, _) = rest.split_once(')')?;
+    let arguments = parameters.split(',').map(|p| {
+        let p = p.trim_end();
+        let start = p.rfind(|c: char| !c.is_alphanumeric() && c != '_');
+        p[start.map_or(0, |i| i + 1)..].to_string()
+    });
+    Some((name.trim().to_string(), arguments.collect()))
+}
+
+/// Work-items of a group: 256 in a row, or what `reqd_work_group_size(x, y, z)` in the source says
+fn local_size(source: &str) -> [usize; 3] {
+    let given: Vec<usize> = source
+        .split_once("reqd_work_group_size(")
+        .and_then(|(_, rest)| rest.split(')').next())
+        .map(|sizes| {
+            let sizes = sizes.split(',');
+            sizes.filter_map(|x| x.trim().parse().ok()).collect()
+        })
+        .unwrap_or_default();
+    match given[..] {
+        [x, y, z] => [x, y, z],
+        _ => [256, 1, 1],
+    }
+}
+
 /// OpenCL kernel handle for execution
 struct OpenCLKernelHandle {
-    kernel_name: String,
-    compiled_kernels: Arc<Mutex<HashMap<String, OpenCLKernel>>>,
-    // Insertion-ordered parameter list. The order in which parameters are set
-    // is the stable OpenCL argument index order used when binding.
-    params: Arc<Mutex<Vec<(String, KernelParam)>>>,
+    kernel: Mutex<OpenCLKernel>,
+    /// Names of the parameters in the order of the source
+    arguments: Vec<String>,
+    local: [usize; 3],
+    params: Mutex<Vec<(String, KernelParam)>>,
 }
 
 enum KernelParam {
@@ -280,7 +295,7 @@ enum KernelParam {
 }
 
 impl OpenCLKernelHandle {
-    /// Insert or replace a parameter by name while preserving insertion order.
+    /// Insert or replace a parameter by name.
     fn set_param(&self, name: &str, param: KernelParam) {
         if let Ok(mut params) = self.params.lock() {
             if let Some(slot) = params.iter_mut().find(|(n, _)| n == name) {
@@ -289,6 +304,49 @@ impl OpenCLKernelHandle {
                 params.push((name.to_string(), param));
             }
         }
+    }
+}
+
+impl OpenCLKernelHandle {
+    /// Binds the parameters to the arguments with their names, runs the kernel and waits for it.
+    fn run(&self, workgroups: [u32; 3]) -> Result<(), GpuError> {
+        let api = ffi::api().ok_or_else(|| GpuError::BackendNotAvailable("OpenCL".to_string()))?;
+        let poisoned = |_| GpuError::Other("lock of the OpenCL kernel poisoned".to_string());
+        let kernel = self.kernel.lock().map_err(|_| poisoned(()))?;
+        let handle = kernel.kernel.0;
+
+        for (name, param) in self.params.lock().map_err(|_| poisoned(()))?.iter() {
+            let index = self
+                .arguments
+                .iter()
+                .position(|a| a == name)
+                .ok_or_else(|| {
+                    GpuError::InvalidParameter(format!("the kernel has no parameter {name}"))
+                })? as ffi::cl_uint;
+            match param {
+                KernelParam::Buffer(buffer) => {
+                    let mem = buffer
+                        .as_any()
+                        .downcast_ref::<OpenCLBuffer>()
+                        .and_then(OpenCLBuffer::mem_handle)
+                        .ok_or_else(|| {
+                            GpuError::InvalidParameter(format!("{name} is not in device memory"))
+                        })?;
+                    api.set_arg_mem(handle, index, &mem)
+                }
+                KernelParam::U32(value) => api.set_arg_bytes(handle, index, &value.to_ne_bytes()),
+                KernelParam::I32(value) => api.set_arg_bytes(handle, index, &value.to_ne_bytes()),
+                KernelParam::F32(value) => api.set_arg_bytes(handle, index, &value.to_ne_bytes()),
+                KernelParam::F64(value) => api.set_arg_bytes(handle, index, &value.to_ne_bytes()),
+            }?;
+        }
+
+        let mut global = self.local;
+        for (size, groups) in global.iter_mut().zip(workgroups) {
+            *size *= groups as usize;
+        }
+        api.enqueue_nd_range(kernel.queue.0, handle, &global, Some(&self.local))?;
+        api.finish(kernel.queue.0)
     }
 }
 
@@ -314,67 +372,9 @@ impl GpuKernelImpl for OpenCLKernelHandle {
     }
 
     fn dispatch(&self, workgroups: [u32; 3]) {
-        // Every step degrades to a no-op (never a panic) when a precondition
-        // is unmet: no ICD, poisoned lock, or unknown kernel name.
-        let Some(api) = ffi::api() else {
-            return;
-        };
-        let Ok(kernels) = self.compiled_kernels.lock() else {
-            return;
-        };
-        let Some(kernel) = kernels.get(&self.kernel_name) else {
-            return;
-        };
-        let Ok(params) = self.params.lock() else {
-            return;
-        };
-
-        let kernel_handle = kernel.kernel.0;
-
-        // Bind every argument in stable (insertion) index order.
-        for (index, (_name, param)) in params.iter().enumerate() {
-            let index = index as ffi::cl_uint;
-            let bind = match param {
-                KernelParam::Buffer(buffer) => {
-                    match buffer.as_any().downcast_ref::<OpenCLBuffer>() {
-                        Some(cl_buffer) => match cl_buffer.mem_handle() {
-                            // A buffer arg is bound as the address of its
-                            // `cl_mem` handle with size `size_of::<cl_mem>()`.
-                            Some(mem) => api.set_arg_mem(kernel_handle, index, &mem),
-                            None => Ok(()),
-                        },
-                        // A CPU fallback buffer has no device handle to bind.
-                        None => Ok(()),
-                    }
-                }
-                KernelParam::U32(value) => {
-                    api.set_arg_bytes(kernel_handle, index, &value.to_ne_bytes())
-                }
-                KernelParam::I32(value) => {
-                    api.set_arg_bytes(kernel_handle, index, &value.to_ne_bytes())
-                }
-                KernelParam::F32(value) => {
-                    api.set_arg_bytes(kernel_handle, index, &value.to_ne_bytes())
-                }
-                KernelParam::F64(value) => {
-                    api.set_arg_bytes(kernel_handle, index, &value.to_ne_bytes())
-                }
-            };
-            if bind.is_err() {
-                return;
-            }
+        if let Err(e) = self.run(workgroups) {
+            eprintln!("Warning: OpenCL kernel did not run: {e}");
         }
-
-        // Enqueue the kernel and block for completion.
-        let global = [workgroups[0] as usize];
-        let local = [64usize];
-        if api
-            .enqueue_nd_range(kernel.queue.0, kernel_handle, &global, Some(&local))
-            .is_err()
-        {
-            return;
-        }
-        let _ = api.finish(kernel.queue.0);
     }
 }
 

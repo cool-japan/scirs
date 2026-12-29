@@ -1,10 +1,12 @@
 # scirs2-io TODO
 
-## Status: v0.6.7 (released 2026-12-26)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** the feature `sqlite` uses OxiSQL 0.4.2, which has another engine. Files that 0.6.7 or older has written can have damaged indexes; a file with such damage is refused until it is converted once (copy it, then `oxisqlite::upgrade_file` 0.4.2), and a file in which nothing is wrong opens as before. `insert_array` leaves no row if one is refused; a test holds that now. `GeoTransform::geo_to_pixel` accepts small units and returns NaN for a singular transform. Known issue: `read_harwell_boeing` cannot read what `write_harwell_boeing` writes. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-io`, 2026-12-29, 0 failed): 1365 passed / 0 ignored with default features; 1469 passed / 0 ignored with `--all-features`; 139 documentation examples pass.
 
 **0.6.7:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades); the content below remains accurate.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 1363 passed / 0 skipped with default features; 1466 passed / 0 skipped with `--all-features`.
 
 **0.6.6:** compiles for 32-bit targets such as `wasm32-unknown-unknown` (the 4 GiB LZ4 output cap in `adaptive_compression` overflowed a 32-bit `usize`); `compressed_data.h5` (example output) is excluded from the crates.io package. See CHANGELOG.md `[0.6.6]`.
 

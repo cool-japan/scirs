@@ -43,10 +43,10 @@
 //!
 //! ## 🎯 Design Philosophy
 //!
-//! - **Zero-Cost Abstractions**: Performance without compromising safety
+//! - **Safe Abstractions**: No `unsafe` code is needed to use them
 //! - **Layered Architecture**: Clear separation between interface and implementation
 //! - **Policy Compliance**: Enforce [SciRS2 POLICY](https://github.com/cool-japan/scirs/blob/master/SCIRS2_POLICY.md) - only scirs2-core uses external dependencies directly
-//! - **Production Ready**: Enterprise-grade error handling, diagnostics, and stability guarantees
+//! - **Error Handling**: Typed errors and diagnostics
 //!
 //! ## 🚀 Key Features
 //!
@@ -116,7 +116,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! scirs2-core = { version = "0.6.7", features = ["simd", "parallel"] }
+//! scirs2-core = { version = "0.6.8", features = ["simd", "parallel"] }
 //! ```
 //!
 //! ### SIMD Operations
@@ -326,12 +326,10 @@
 //!
 //! scirs2-core provides multiple optimization levels:
 //!
-//! | Feature | Speedup | Use Case |
-//! |---------|---------|----------|
-//! | SIMD | 2-8x | Array operations, numerical computations |
-//! | Parallel | 2-16x | Large datasets, independent operations |
-//! | GPU | 10-100x | Massive parallelism, deep learning |
-//! | Memory-mapped | ∞ | Out-of-core processing, datasets larger than RAM |
+//! - SIMD: array operations, numerical computations
+//! - Parallel: large datasets, independent operations
+//! - GPU: when a program asks for a backend by name
+//! - Memory-mapped: datasets larger than RAM
 //!
 //! ### Platform Detection
 //!
@@ -357,7 +355,7 @@
 //!
 //! ## 🔒 Version
 //!
-//! Current version: **0.6.7**
+//! Current version: **0.6.8**
 //!
 //! ## 📚 Examples
 //!

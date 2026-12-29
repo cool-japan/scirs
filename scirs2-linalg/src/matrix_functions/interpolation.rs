@@ -30,6 +30,7 @@
 //! - Güttel (2013). "Rational Krylov approximation of matrix functions: Numerical methods and optimal pole selection"
 
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+use scirs2_core::numeric::matrix_functions as kernel;
 use scirs2_core::numeric::{Float, NumAssign, One, Zero};
 use std::fmt::Debug;
 use std::iter::Sum;
@@ -684,311 +685,33 @@ impl MatrixExpKrylov {
 // Dense matrix function helpers
 // ============================================================================
 
-/// Apply a matrix function to a small dense matrix using eigendecomposition.
-///
-/// For the small Hessenberg/tridiagonal matrices arising in Krylov methods,
-/// this is practical and avoids specialized matrix function implementations.
+/// Apply a matrix function to the small Hessenberg or tridiagonal matrix of a Krylov method.
 fn apply_dense_function(
     h: &ArrayView2<f64>,
     params: &MatrixFunctionParams,
 ) -> LinalgResult<Array2<f64>> {
-    match params.function {
-        MatrixFunctionType::Exponential => pade_expm(h),
-        MatrixFunctionType::ExponentialScaled(t) => {
-            let ht = h.mapv(|v| v * t);
-            pade_expm(&ht.view())
-        }
-        MatrixFunctionType::SquareRoot => dense_sqrtm(h),
-        MatrixFunctionType::Logarithm => dense_logm(h),
-        MatrixFunctionType::Sign => dense_signm(h),
-        MatrixFunctionType::Cosine => dense_cosm(h),
-        MatrixFunctionType::Sine => dense_sinm(h),
-    }
+    Ok(match params.function {
+        MatrixFunctionType::Exponential => kernel::expm(h),
+        MatrixFunctionType::ExponentialScaled(t) => kernel::expm(&h.mapv(|v| v * t).view()),
+        MatrixFunctionType::SquareRoot => kernel::sqrtm(h),
+        MatrixFunctionType::Logarithm => kernel::logm(h),
+        MatrixFunctionType::Sign => kernel::signm(h),
+        MatrixFunctionType::Cosine => kernel::cosm(h),
+        MatrixFunctionType::Sine => kernel::sinm(h),
+    }?)
 }
 
-/// Dense matrix exponential via order-[6/6] Padé approximation with scaling & squaring.
+/// Dense matrix exponential, the same function as [`expm`](super::expm).
 pub fn pade_expm(a: &ArrayView2<f64>) -> LinalgResult<Array2<f64>> {
-    let n = a.nrows();
-    if n == 0 {
-        return Ok(Array2::zeros((0, 0)));
-    }
-    if n == 1 {
-        let mut r = Array2::zeros((1, 1));
-        r[[0, 0]] = a[[0, 0]].exp();
-        return Ok(r);
-    }
-
-    // Compute the 1-norm of A
-    let a_norm = matrix_1norm(a);
-
-    // Scaling: choose s such that A/2^s has small 1-norm
-    let theta = 5.371920351148152; // threshold for [6/6] Padé
-    let mut s = 0i32;
-    let mut scale = 1.0f64;
-    if a_norm > theta {
-        s = (a_norm / theta).log2().ceil() as i32;
-        scale = 2.0f64.powi(-s);
-    }
-
-    // Scale A
-    let a_scaled = if scale != 1.0 {
-        a.mapv(|v| v * scale)
-    } else {
-        a.to_owned()
-    };
-
-    // Padé [6/6] coefficients
-    let c = [
-        1.0_f64,
-        0.5_f64,
-        12.0_f64.recip(),
-        120.0_f64.recip(),
-        // Padé [3/3] coefficients (scaled)
-        1.0 / 720.0,
-        1.0 / 30240.0,
-        1.0 / 1209600.0,
-    ];
-
-    let ident = Array2::eye(n);
-
-    // Compute powers of A
-    let a2 = matmul_dense(&a_scaled.view(), &a_scaled.view());
-    let a4 = matmul_dense(&a2.view(), &a2.view());
-    let a6 = matmul_dense(&a4.view(), &a2.view());
-
-    // U and V for Padé [6/6]
-    let u = &(c[6] * &a6 + c[4] * &a4 + c[2] * &a2 + c[0] * &ident);
-    let u = matmul_dense(&a_scaled.view(), &u.view());
-
-    let v = c[5] * &a6 + c[3] * &a4 + c[1] * &a2 + &ident;
-
-    // Padé approximant: R = (V - U)^{-1} (V + U)
-    let vpu = &v + &u;
-    let vmu = &v - &u;
-
-    // Solve (V - U) R = (V + U) via LU
-    let r = solve_dense(&vmu.view(), &vpu.view())?;
-
-    // Squaring: R = R^{2^s}
-    let mut result = r;
-    for _ in 0..s {
-        result = matmul_dense(&result.view(), &result.view());
-    }
-
-    Ok(result)
-}
-
-/// Dense matrix square root via Schur decomposition (simplified iterative approach).
-fn dense_sqrtm(a: &ArrayView2<f64>) -> LinalgResult<Array2<f64>> {
-    let n = a.nrows();
-    // Use Denman-Beavers iteration: X_{k+1} = (X_k + Y_k^{-1}) / 2, Y_{k+1} = (Y_k + X_k^{-1}) / 2
-    let mut x = a.to_owned();
-    let mut y = Array2::eye(n);
-
-    for _ in 0..50 {
-        let x_inv = solve_dense(&x.view(), &Array2::eye(n).view())?;
-        let y_inv = solve_dense(&y.view(), &Array2::eye(n).view())?;
-
-        let x_new = 0.5 * (&x + &y_inv);
-        let y_new = 0.5 * (&y + &x_inv);
-
-        // Check convergence: ‖X_new - X‖_1
-        let diff = (&x_new - &x).mapv(|v: f64| v.abs());
-        let err = diff.sum();
-        let x_norm = x_new.mapv(|v: f64| v.abs()).sum();
-
-        x = x_new;
-        y = y_new;
-
-        if err < 1e-14 * x_norm {
-            break;
-        }
-    }
-
-    Ok(x)
-}
-
-/// Dense matrix logarithm using inverse scaling and squaring.
-fn dense_logm(a: &ArrayView2<f64>) -> LinalgResult<Array2<f64>> {
-    let n = a.nrows();
-
-    // Scale A toward identity: use repeated square roots
-    // log(A) = 2^s * log(A^{1/2^s})
-    let mut a_scaled = a.to_owned();
-    let mut s = 0i32;
-
-    // Scale until ‖A - I‖₁ ≤ 0.5
-    for _ in 0..50 {
-        let diff: f64 = (0..n)
-            .map(|i| {
-                (0..n)
-                    .map(|j| {
-                        let v = a_scaled[[i, j]] - if i == j { 1.0 } else { 0.0 };
-                        v.abs()
-                    })
-                    .sum::<f64>()
-            })
-            .fold(0.0, f64::max);
-
-        if diff <= 0.5 {
-            break;
-        }
-
-        a_scaled = dense_sqrtm(&a_scaled.view())?;
-        s += 1;
-    }
-
-    // Compute log(A_scaled) via Padé on (A_scaled - I)
-    let ident = Array2::<f64>::eye(n);
-    let b = &a_scaled - &ident; // B = A_scaled - I
-
-    // Padé [2/2]: log(I + B) ≈ B(I + B/2) * (I + B/2 + B²/12)^{-1}
-    // Use a simple Taylor series for small ‖B‖
-    let b_norm = matrix_1norm(&b.view());
-
-    let log_scaled = if b_norm < 0.1 {
-        // Taylor series: sum_{k=1}^{K} (-1)^{k+1}/k * B^k
-        let mut log_a = b.clone();
-        let mut bpow = b.clone();
-        for k in 2..=20usize {
-            bpow = matmul_dense(&bpow.view(), &b.view());
-            let sign = if k % 2 == 0 { -1.0 } else { 1.0 };
-            log_a = log_a + (sign / k as f64) * &bpow;
-
-            let bpow_norm = matrix_1norm(&bpow.view());
-            if bpow_norm / (k as f64) < 1e-15 {
-                break;
-            }
-        }
-        log_a
-    } else {
-        // Use partial fractions for better accuracy
-        // log(I+B) = 2 * atanh(B * (2I + B)^{-1})
-        let two_plus_b = 2.0 * &ident + &b;
-        let z = solve_dense(&two_plus_b.view(), &b.view())?;
-        // atanh(Z) via Taylor: sum_{k=0}^{K} z^{2k+1} / (2k+1)
-        let mut atanh_z = z.clone();
-        let mut zpow = z.clone();
-        for k in 1..=20usize {
-            zpow = matmul_dense(&zpow.view(), &matmul_dense(&z.view(), &z.view()).view());
-            let coeff = 1.0 / (2 * k + 1) as f64;
-            atanh_z = atanh_z + coeff * &zpow;
-            let err = matrix_1norm(&zpow.view()) * coeff;
-            if err < 1e-15 {
-                break;
-            }
-        }
-        2.0 * atanh_z
-    };
-
-    // Unscale: log(A) = 2^s * log(A_scaled)
-    Ok(2.0f64.powi(s) * log_scaled)
-}
-
-/// Dense matrix sign function via Newton iteration.
-fn dense_signm(a: &ArrayView2<f64>) -> LinalgResult<Array2<f64>> {
-    let n = a.nrows();
-    let mut x = a.to_owned();
-
-    for _ in 0..50 {
-        let x_inv = solve_dense(&x.view(), &Array2::eye(n).view())?;
-        let x_new = 0.5 * (&x + &x_inv);
-
-        let diff_norm = (&x_new - &x).mapv(|v: f64| v.abs()).sum();
-        let x_norm = x_new.mapv(|v: f64| v.abs()).sum().max(1e-300);
-
-        x = x_new;
-
-        if diff_norm / x_norm < 1e-14 {
-            break;
-        }
-    }
-
-    Ok(x)
-}
-
-/// Dense matrix cosine via exp: cos(A) = Re(exp(iA)) computed via Taylor series
-fn dense_cosm(a: &ArrayView2<f64>) -> LinalgResult<Array2<f64>> {
-    let n = a.nrows();
-    let ident = Array2::<f64>::eye(n);
-
-    // cos(A) = I - A²/2! + A⁴/4! - A⁶/6! + ...
-    let a2 = matmul_dense(&a.view(), &a.view());
-    let mut result = ident.clone();
-    let mut apow = ident.clone();
-    let mut sign = 1.0_f64;
-
-    for k in 1..=16usize {
-        let two_k = 2 * k;
-        apow = matmul_dense(&apow.view(), &a2.view());
-        // Factorial: (2k)!
-        let mut fact = 1.0f64;
-        for i in 1..=(two_k as u64) {
-            fact *= i as f64;
-        }
-        sign = -sign;
-        result = result + (sign / fact) * &apow;
-
-        let apow_norm = matrix_1norm(&apow.view());
-        if apow_norm / fact < 1e-15 {
-            break;
-        }
-    }
-
-    Ok(result)
-}
-
-/// Dense matrix sine via Taylor series
-fn dense_sinm(a: &ArrayView2<f64>) -> LinalgResult<Array2<f64>> {
-    let n = a.nrows();
-    let a2 = matmul_dense(&a.view(), &a.view());
-
-    // sin(A) = A - A³/3! + A⁵/5! - ...
-    let mut result = a.to_owned();
-    let mut apow = a.to_owned();
-    let mut sign = 1.0_f64;
-
-    for k in 1..=16usize {
-        let two_k_plus_1 = 2 * k + 1;
-        apow = matmul_dense(
-            &matmul_dense(&apow.view(), &a2.view()).view(),
-            &Array2::eye(n).view(),
-        );
-        apow = matmul_dense(&apow.view(), &a2.view());
-        let mut fact = 1.0f64;
-        for i in 1..=(two_k_plus_1 as u64) {
-            fact *= i as f64;
-        }
-        sign = -sign;
-        result = result + (sign / fact) * &apow;
-
-        let apow_norm = matrix_1norm(&apow.view());
-        if apow_norm / fact < 1e-15 {
-            break;
-        }
-    }
-
-    Ok(result)
+    Ok(kernel::expm(a)?)
 }
 
 // ============================================================================
 // Small dense linear algebra helpers (avoiding circular dependencies)
 // ============================================================================
 
-/// Matrix 1-norm (max column sum)
-fn matrix_1norm(a: &ArrayView2<f64>) -> f64 {
-    let (m, n) = a.dim();
-    let mut max_col = 0.0f64;
-    for j in 0..n {
-        let col_sum: f64 = (0..m).map(|i| a[[i, j]].abs()).sum();
-        if col_sum > max_col {
-            max_col = col_sum;
-        }
-    }
-    max_col
-}
-
 /// Dense matrix multiplication C = A * B
+#[cfg(test)]
 fn matmul_dense(a: &ArrayView2<f64>, b: &ArrayView2<f64>) -> Array2<f64> {
     let (m, k) = a.dim();
     let (_, n) = b.dim();
@@ -1002,98 +725,6 @@ fn matmul_dense(a: &ArrayView2<f64>, b: &ArrayView2<f64>) -> Array2<f64> {
         }
     }
     c
-}
-
-/// Solve A X = B via LU with partial pivoting
-fn solve_dense(a: &ArrayView2<f64>, b: &ArrayView2<f64>) -> LinalgResult<Array2<f64>> {
-    let n = a.nrows();
-    let nb = b.ncols();
-
-    // LU with partial pivoting
-    let mut lu = a.to_owned();
-    let mut pivot = vec![0usize; n];
-
-    for k in 0..n {
-        // Find pivot
-        let mut max_val = lu[[k, k]].abs();
-        let mut max_row = k;
-        for i in (k + 1)..n {
-            let v = lu[[i, k]].abs();
-            if v > max_val {
-                max_val = v;
-                max_row = i;
-            }
-        }
-        pivot[k] = max_row;
-
-        // Swap rows
-        if max_row != k {
-            for j in 0..n {
-                let tmp = lu[[k, j]];
-                lu[[k, j]] = lu[[max_row, j]];
-                lu[[max_row, j]] = tmp;
-            }
-        }
-
-        let diag = lu[[k, k]];
-        if diag.abs() < 1e-300 {
-            return Err(LinalgError::SingularMatrixError(format!(
-                "solve_dense: matrix is singular at column {k}"
-            )));
-        }
-
-        for i in (k + 1)..n {
-            lu[[i, k]] /= diag;
-            for j in (k + 1)..n {
-                let luk = lu[[i, k]];
-                let lukj = lu[[k, j]];
-                lu[[i, j]] -= luk * lukj;
-            }
-        }
-    }
-
-    // Forward/backward substitution for each column of B
-    let mut x = b.to_owned();
-
-    // Apply row permutation to X
-    for k in 0..n {
-        let p = pivot[k];
-        if p != k {
-            for j in 0..nb {
-                let tmp = x[[k, j]];
-                x[[k, j]] = x[[p, j]];
-                x[[p, j]] = tmp;
-            }
-        }
-    }
-
-    // Forward substitution: L y = b (L has ones on diagonal)
-    for k in 0..n {
-        for i in (k + 1)..n {
-            let lk = lu[[i, k]];
-            for j in 0..nb {
-                let xkj = x[[k, j]];
-                x[[i, j]] -= lk * xkj;
-            }
-        }
-    }
-
-    // Backward substitution: U x = y
-    for k in (0..n).rev() {
-        let diag = lu[[k, k]];
-        for j in 0..nb {
-            x[[k, j]] /= diag;
-        }
-        for i in 0..k {
-            let uk = lu[[i, k]];
-            for j in 0..nb {
-                let xkj = x[[k, j]];
-                x[[i, j]] -= uk * xkj;
-            }
-        }
-    }
-
-    Ok(x)
 }
 
 // ============================================================================

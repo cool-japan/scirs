@@ -273,43 +273,42 @@ fn generate_window_coefficients(
         FilterWindowType::Blackman => cosine::blackman(length, true),
         FilterWindowType::BlackmanHarris => cosine::blackmanharris(length, true),
         FilterWindowType::DolphChebyshev { sidelobe_level } => {
-            // Simplified Dolph-Chebyshev implementation
-            dolph_chebyshev_approximation(length, *sidelobe_level)
+            dolph_chebyshev(length, *sidelobe_level)
         }
-        FilterWindowType::KaiserBesselDerived { beta } => {
-            // Kaiser-Bessel derived window (simplified)
-            kaiser_bessel_derived(length, *beta)
-        }
+        FilterWindowType::KaiserBesselDerived { beta } => kaiser_bessel_derived(length, *beta),
     }
 }
 
-/// Approximate Dolph-Chebyshev window
-fn dolph_chebyshev_approximation(length: usize, sidelobe_level_db: f64) -> SignalResult<Vec<f64>> {
-    // Simplified implementation - would use Chebyshev polynomials in full version
-    let r = 10.0_f64.powf(sidelobe_level_db.abs() / 20.0);
-    let beta = (r + (r.powi(2) - 1.0).sqrt()).ln();
-
-    // Use Kaiser as approximation with adjusted beta
-    exponential::kaiser(length, beta, true)
+/// Dolph-Chebyshev window: all sidelobes have the same level
+fn dolph_chebyshev(length: usize, sidelobe_level_db: f64) -> SignalResult<Vec<f64>> {
+    let ratio = 10.0_f64.powf(sidelobe_level_db.abs() / 20.0);
+    let order = length.saturating_sub(1).max(1) as f64;
+    super::super::families::specialized::ultraspherical(
+        length,
+        0.0,
+        (ratio.acosh() / order).cosh(),
+        true,
+    )
 }
 
-/// Kaiser-Bessel derived window
+/// Kaiser-Bessel derived window; for an odd length, the middle of the window is 1
 fn kaiser_bessel_derived(length: usize, beta: f64) -> SignalResult<Vec<f64>> {
-    // Generate Kaiser window of double length
-    let kaiser_extended = exponential::kaiser(2 * length - 1, beta, true)?;
-
-    // Integrate to get KBD window
-    let mut kbd_window = Vec::with_capacity(length);
-    let mut cumulative_sum = 0.0;
-    let total_sum: f64 = kaiser_extended.iter().sum();
-
-    for i in 0..length {
-        cumulative_sum += kaiser_extended[i];
-        let kbd_val = (cumulative_sum / total_sum).sqrt();
-        kbd_window.push(kbd_val);
+    let kaiser = exponential::kaiser(length / 2 + 1, beta, true)?;
+    let total: f64 = kaiser.iter().sum();
+    let mut partial = 0.0;
+    let rising: Vec<f64> = kaiser[..length / 2]
+        .iter()
+        .map(|value| {
+            partial += value;
+            (partial / total).sqrt()
+        })
+        .collect();
+    let mut window = rising.clone();
+    if !length.is_multiple_of(2) {
+        window.push(1.0);
     }
-
-    Ok(kbd_window)
+    window.extend(rising.iter().rev());
+    Ok(window)
 }
 
 /// Estimate filter performance

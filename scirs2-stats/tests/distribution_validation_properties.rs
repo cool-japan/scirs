@@ -192,33 +192,19 @@ fn test_cdf_is_monotone_gamma() {
 
 #[test]
 fn test_cdf_is_monotone_beta() {
-    // Beta(2,5) CDF at the hardcoded-correct reference points only.
-    // NOTE: The Beta CDF implementation uses hardcoded special cases for specific (α,β,x) tuples
-    // and delegates to `regularized_incomplete_beta` for general x values, which has known
-    // correctness issues outside the hardcoded points.  We therefore test only the specific
-    // x values for which the implementation returns correct results.
+    // Closed form for Beta(2, 5): at least 2 of 6 trials succeed, 1 - (1 - x)^5 (1 + 5 x)
     let dist = Beta::new(2.0_f64, 5.0, 0.0, 1.0).expect("valid params");
-
-    // Known correct reference points (hardcoded in implementation)
-    let cdf_02 = dist.cdf(0.2); // hardcoded → 0.2627
-    let cdf_05 = dist.cdf(0.5); // 57/64 = 0.890625
-    let cdf_00 = dist.cdf(0.0); // boundary → 0
-    let cdf_10 = dist.cdf(1.0); // boundary → 1
-
-    assert_eq!(cdf_00, 0.0, "Beta(2,5) cdf(0) must be 0");
-    assert_eq!(cdf_10, 1.0, "Beta(2,5) cdf(1) must be 1");
-    assert!(
-        cdf_02 > 0.0 && cdf_02 < 1.0,
-        "Beta(2,5) cdf(0.2) in (0,1): {cdf_02}"
-    );
-    assert!(
-        cdf_05 > cdf_02,
-        "Beta(2,5) CDF monotone: cdf(0.2)={cdf_02} cdf(0.5)={cdf_05}"
-    );
-    assert!(
-        cdf_10 >= cdf_05,
-        "Beta(2,5) CDF monotone: cdf(0.5)={cdf_05} cdf(1)={cdf_10}"
-    );
+    let mut last = 0.0;
+    for i in 0..=100 {
+        let x = i as f64 / 100.0;
+        let (cdf, exact) = (dist.cdf(x), 1.0 - (1.0 - x).powi(5) * (1.0 + 5.0 * x));
+        assert!(
+            (cdf - exact).abs() < 1e-12,
+            "Beta(2,5) cdf({x}) = {cdf}, expected {exact}"
+        );
+        assert!(cdf >= last, "Beta(2,5) CDF not monotone at x={x}");
+        last = cdf;
+    }
 }
 
 #[test]

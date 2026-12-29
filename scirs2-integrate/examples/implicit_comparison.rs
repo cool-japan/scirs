@@ -226,6 +226,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &domain,
     )?;
 
+    println!("\nThe pulse starts at x = 0.25 and moves with the speed 1, so that it is at x = 0.75 at the end.");
+    println!(
+        "Crank-Nicolson leaves it where it was, and the reaction term of both implicit solvers is"
+    );
+    println!("wrong: see \"Known issues\" in the CHANGELOG.");
+
     println!("\nConclusion:");
     println!("  * Explicit method (MOL): Only stable with very small time steps due to stiffness");
     println!("  * Crank-Nicolson: Stable for larger time steps, second-order accurate but can have oscillations");
@@ -262,7 +268,8 @@ fn try_explicit_method(
         boundary_conditions.to_vec(),
         Some(mol_options),
     )?
-    .with_advection(advection_coeff)
+    // This solver adds the term `b ∂u/∂x` to the right-hand side, so that b = -v
+    .with_advection(move |x, t, u| -advection_coeff(x, t, u))
     .with_reaction(reaction_term);
 
     let result = mol_solver.solve()?;
@@ -280,6 +287,8 @@ fn compare_solutions(
     // Get spatial grid
     let x_grid = domain.grid(0)?;
     let nx = x_grid.len();
+    // The method of lines returns [time, space]; the last row is the end of the time span
+    let last = mol_solution.nrows() - 1;
 
     // Calculate L2 norm differences
     let mut mol_cn_diff = 0.0;
@@ -287,8 +296,8 @@ fn compare_solutions(
     let mut cn_be_diff = 0.0;
 
     for i in 0..nx {
-        mol_cn_diff += (mol_solution[[i, 0]] - cn_solution[[i, 0]]).powi(2);
-        mol_be_diff += (mol_solution[[i, 0]] - be_solution[[i, 0]]).powi(2);
+        mol_cn_diff += (mol_solution[[last, i]] - cn_solution[[i, 0]]).powi(2);
+        mol_be_diff += (mol_solution[[last, i]] - be_solution[[i, 0]]).powi(2);
         cn_be_diff += (cn_solution[[i, 0]] - be_solution[[i, 0]]).powi(2);
     }
 
@@ -311,7 +320,7 @@ fn compare_solutions(
         println!(
             "{:.4} | {:.6} | {:.6} | {:.6}",
             x,
-            mol_solution[[i, 0]],
+            mol_solution[[last, i]],
             cn_solution[[i, 0]],
             be_solution[[i, 0]]
         );

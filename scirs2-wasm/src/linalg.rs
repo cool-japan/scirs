@@ -61,15 +61,6 @@ pub fn inv(arr: &WasmArray) -> Result<WasmArray, JsValue> {
         );
     }
 
-    // Check for singularity
-    let det_val = det(arr)?;
-    if det_val.abs() < 1e-10 {
-        return Err(
-            WasmError::ComputationError("Matrix is singular or near-singular".to_string()).into(),
-        );
-    }
-
-    // Use Gauss-Jordan elimination for matrix inverse
     let inv_matrix = compute_inverse_gauss_jordan(&matrix).map_err(WasmError::ComputationError)?;
 
     Ok(WasmArray::from_array(inv_matrix.into_dyn()))
@@ -102,7 +93,10 @@ pub fn trace(arr: &WasmArray) -> Result<f64, JsValue> {
     Ok(sum)
 }
 
-/// Compute the matrix rank
+/// Compute the matrix rank: the number of singular values above `tolerance`
+///
+/// Without a tolerance, singular values count if they are above the rounding errors of the
+/// largest one, `max(rows, cols) * EPSILON * largest`, as in NumPy.
 #[wasm_bindgen]
 pub fn rank(arr: &WasmArray, tolerance: Option<f64>) -> Result<usize, JsValue> {
     if arr.ndim() != 2 {
@@ -115,10 +109,14 @@ pub fn rank(arr: &WasmArray, tolerance: Option<f64>) -> Result<usize, JsValue> {
         .into_dimensionality::<ndarray::Ix2>()
         .map_err(|e: ndarray::ShapeError| WasmError::ComputationError(e.to_string()))?;
 
-    let tol = tolerance.unwrap_or(1e-10);
-    let rank = compute_rank(&matrix, tol);
+    if matrix.iter().any(|x| !x.is_finite()) {
+        return Err(WasmError::InvalidParameter(
+            "Rank of a matrix with non-finite values".to_string(),
+        )
+        .into());
+    }
 
-    Ok(rank)
+    Ok(compute_rank(&matrix, tolerance).map_err(WasmError::ComputationError)?)
 }
 
 /// Compute the Frobenius norm of a matrix
@@ -188,7 +186,7 @@ fn compute_det_lu(matrix: &Array2<f64>) -> f64 {
             }
         }
 
-        if max_val < 1e-15 {
+        if max_val == 0.0 {
             return 0.0; // Matrix is singular
         }
 
@@ -222,178 +220,32 @@ fn compute_det_lu(matrix: &Array2<f64>) -> f64 {
 
 fn compute_inverse_gauss_jordan(matrix: &Array2<f64>) -> Result<Array2<f64>, String> {
     let n = matrix.nrows();
-    let mut aug = Array2::zeros((n, 2 * n));
-
-    // Create augmented matrix [A | I]
-    for i in 0..n {
-        for j in 0..n {
-            aug[[i, j]] = matrix[[i, j]];
-        }
-        aug[[i, n + i]] = 1.0;
-    }
-
-    // Gauss-Jordan elimination
-    for i in 0..n {
-        // Find pivot
-        let mut max_val = aug[[i, i]].abs();
-        let mut max_row = i;
-
-        for k in (i + 1)..n {
-            let val = aug[[k, i]].abs();
-            if val > max_val {
-                max_val = val;
-                max_row = k;
-            }
-        }
-
-        if max_val < 1e-15 {
-            return Err("Matrix is singular".to_string());
-        }
-
-        // Swap rows
-        if max_row != i {
-            for j in 0..(2 * n) {
-                let temp = aug[[i, j]];
-                aug[[i, j]] = aug[[max_row, j]];
-                aug[[max_row, j]] = temp;
-            }
-        }
-
-        // Scale pivot row
-        let pivot = aug[[i, i]];
-        for j in 0..(2 * n) {
-            aug[[i, j]] /= pivot;
-        }
-
-        // Eliminate column
-        for k in 0..n {
-            if k != i {
-                let factor = aug[[k, i]];
-                for j in 0..(2 * n) {
-                    aug[[k, j]] -= factor * aug[[i, j]];
-                }
-            }
-        }
-    }
-
-    // Extract inverse matrix from right half
-    let mut inv = Array2::zeros((n, n));
-    for i in 0..n {
-        for j in 0..n {
-            inv[[i, j]] = aug[[i, n + j]];
-        }
-    }
-
-    Ok(inv)
+    let elements: Vec<f64> = matrix.iter().copied().collect();
+    let inverse = scirs2_core::numeric::small_matrix::inverse(n, &elements)
+        .ok_or_else(|| "Matrix is singular or near-singular".to_string())?;
+    Array2::from_shape_vec((n, n), inverse).map_err(|e| e.to_string())
 }
 
-fn compute_rank(matrix: &Array2<f64>, tolerance: f64) -> usize {
-    let mut temp = matrix.clone();
-    let (m, n) = temp.dim();
-    let mut rank = 0;
-
-    for col in 0..n.min(m) {
-        // Find pivot
-        let mut max_val = 0.0;
-        let mut max_row = col;
-
-        for row in col..m {
-            let val = temp[[row, col]].abs();
-            if val > max_val {
-                max_val = val;
-                max_row = row;
-            }
-        }
-
-        if max_val < tolerance {
-            continue;
-        }
-
-        // Swap rows
-        if max_row != col {
-            for j in 0..n {
-                let temp_val = temp[[col, j]];
-                temp[[col, j]] = temp[[max_row, j]];
-                temp[[max_row, j]] = temp_val;
-            }
-        }
-
-        rank += 1;
-
-        // Eliminate
-        for row in (col + 1)..m {
-            let factor = temp[[row, col]] / temp[[col, col]];
-            for j in col..n {
-                temp[[row, j]] -= factor * temp[[col, j]];
-            }
-        }
+/// Number of singular values above `tolerance`, whose default is NumPy's
+fn compute_rank(matrix: &Array2<f64>, tolerance: Option<f64>) -> Result<usize, String> {
+    if matrix.is_empty() {
+        return Ok(0);
     }
-
-    rank
+    let values = jacobi_svd(matrix)?.singular_values;
+    let size = matrix.nrows().max(matrix.ncols()) as f64;
+    let tolerance = tolerance.unwrap_or(values[0] * size * f64::EPSILON);
+    Ok(values.iter().filter(|value| **value > tolerance).count())
 }
 
 fn solve_linear_system(
     a: &Array2<f64>,
     b: &ndarray::Array1<f64>,
 ) -> Result<ndarray::Array1<f64>, String> {
-    let n = a.nrows();
-    let mut aug = Array2::zeros((n, n + 1));
-
-    // Create augmented matrix [A | b]
-    for i in 0..n {
-        for j in 0..n {
-            aug[[i, j]] = a[[i, j]];
-        }
-        aug[[i, n]] = b[i];
-    }
-
-    // Forward elimination with partial pivoting
-    for i in 0..n {
-        // Find pivot
-        let mut max_val = aug[[i, i]].abs();
-        let mut max_row = i;
-
-        for k in (i + 1)..n {
-            let val = aug[[k, i]].abs();
-            if val > max_val {
-                max_val = val;
-                max_row = k;
-            }
-        }
-
-        if max_val < 1e-15 {
-            return Err("System is singular or ill-conditioned".to_string());
-        }
-
-        // Swap rows
-        if max_row != i {
-            for j in 0..=n {
-                let temp = aug[[i, j]];
-                aug[[i, j]] = aug[[max_row, j]];
-                aug[[max_row, j]] = temp;
-            }
-        }
-
-        // Eliminate
-        for k in (i + 1)..n {
-            let factor = aug[[k, i]] / aug[[i, i]];
-            for j in i..=n {
-                aug[[k, j]] -= factor * aug[[i, j]];
-            }
-        }
-    }
-
-    // Back substitution
-    let mut x = ndarray::Array1::zeros(n);
-    for i in (0..n).rev() {
-        let mut sum = aug[[i, n]];
-        for j in (i + 1)..n {
-            sum -= aug[[i, j]] * x[j];
-        }
-        x[i] = sum / aug[[i, i]];
-    }
-
-    Ok(x)
+    let (a_flat, b_flat): (Vec<f64>, Vec<f64>) =
+        (a.iter().copied().collect(), b.iter().copied().collect());
+    scirs2_core::numeric::small_matrix::solve(a.nrows(), &a_flat, &b_flat)
+        .map(ndarray::Array1::from)
+        .ok_or_else(|| "System is singular or ill-conditioned".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -461,166 +313,125 @@ pub fn svd(arr: &WasmArray) -> Result<JsValue, JsValue> {
     serde_wasm_bindgen::to_value(&output).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
-/// One-sided Jacobi SVD.
+/// One-sided Jacobi SVD: rotations make the columns orthogonal; then their norms are the singular
+/// values, the normalised columns `U`, and the product of the rotations `V`.
 ///
-/// Works on `A` (m × n).  Applies Jacobi rotations directly to the columns
-/// of `A` until all column-pairs are orthogonal, accumulating the rotations
-/// into `V` (n × n).  After convergence:
-///   - σ_j = ‖A[:,j]‖₂   (singular values)
-///   - U[:,j] = A[:,j] / σ_j  (left singular vectors; zero for σ_j ≈ 0)
-///   - Vt = V^T            (right singular vectors transposed)
-///
-/// Complexity: O(n² · sweeps · m).  Typically 10–25 sweeps for small matrices.
+/// `U` and `V` have orthonormal columns also if singular values are zero. The error is relative to
+/// the largest singular value.
 fn jacobi_svd(a: &Array2<f64>) -> Result<SvdOutput, String> {
-    let m = a.nrows();
-    let n = a.ncols();
-    let k = m.min(n); // number of singular values
+    const MAX_SWEEPS: usize = 60;
 
+    let (m, n) = a.dim();
     if m == 0 || n == 0 {
         return Err("SVD: matrix must have non-zero dimensions".to_string());
     }
+    if m < n {
+        // A^T = V S U^T
+        let other = jacobi_svd(&a.t().to_owned())?;
+        let transpose = |data: &[f64], rows: usize, cols: usize| -> Vec<f64> {
+            (0..rows * cols)
+                .map(|i| data[(i % rows) * cols + i / rows])
+                .collect()
+        };
+        return Ok(SvdOutput {
+            u: transpose(&other.vt, m, m),
+            vt: transpose(&other.u, n, m),
+            singular_values: other.singular_values,
+            u_rows: m,
+            u_cols: m,
+            vt_rows: m,
+            vt_cols: n,
+        });
+    }
 
-    // Work on a flat column-major copy: columns[j] is column j, length m.
-    // We store columns as Vec<Vec<f64>> for clarity.
-    let mut cols: Vec<Vec<f64>> = (0..n)
-        .map(|j| (0..m).map(|i| a[[i, j]]).collect())
+    let dot = |x: &[f64], y: &[f64]| x.iter().zip(y).map(|(x, y)| x * y).sum::<f64>();
+    let rotate = |vectors: &mut [Vec<f64>], p: usize, q: usize, c: f64, s: f64| {
+        let (left, right) = vectors.split_at_mut(q);
+        for (x, y) in left[p].iter_mut().zip(right[0].iter_mut()) {
+            (*x, *y) = (c * *x - s * *y, s * *x + c * *y);
+        }
+    };
+
+    // With the largest element one, no square of the large ones overflows or underflows
+    let largest = a.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+    let unit = if largest > 0.0 { largest } else { 1.0 };
+    let mut columns: Vec<Vec<f64>> = a
+        .columns()
+        .into_iter()
+        .map(|column| column.iter().map(|x| x / unit).collect())
         .collect();
-
-    // V: n × n identity — accumulate column Jacobi rotations here.
     let mut v: Vec<Vec<f64>> = (0..n)
-        .map(|i| {
-            let mut row = vec![0.0_f64; n];
-            row[i] = 1.0;
-            row
-        })
+        .map(|i| (0..n).map(|j| f64::from(u8::from(i == j))).collect())
         .collect();
 
-    // Sweep until convergence (max 50 sweeps).
-    const MAX_SWEEPS: usize = 50;
-    const TOL: f64 = 1e-14;
-
-    for _sweep in 0..MAX_SWEEPS {
-        let mut converged = true;
-
-        for p in 0..(n - 1) {
+    let mut converged = false;
+    for _ in 0..MAX_SWEEPS {
+        converged = true;
+        for p in 0..n {
             for q in (p + 1)..n {
-                // Compute dot products: alpha = col_p · col_p, beta = col_q · col_q, gamma = col_p · col_q
-                let alpha: f64 = cols[p].iter().map(|&x| x * x).sum();
-                let beta: f64 = cols[q].iter().map(|&x| x * x).sum();
-                let gamma: f64 = cols[p]
-                    .iter()
-                    .zip(cols[q].iter())
-                    .map(|(&a, &b)| a * b)
-                    .sum();
-
-                // Skip if already orthogonal.
-                let norm_pq = (alpha * beta).sqrt();
-                if norm_pq < TOL || gamma.abs() <= TOL * norm_pq {
+                let alpha = dot(&columns[p], &columns[p]);
+                let beta = dot(&columns[q], &columns[q]);
+                let gamma = dot(&columns[p], &columns[q]);
+                // Rounding errors of the longer column do not count
+                if gamma.abs() <= f64::EPSILON * alpha.max(beta) {
                     continue;
                 }
-
                 converged = false;
-
-                // Compute Jacobi rotation angle.
                 let zeta = (beta - alpha) / (2.0 * gamma);
-                let t = if zeta >= 0.0 {
-                    1.0 / (zeta + (1.0 + zeta * zeta).sqrt())
-                } else {
-                    -1.0 / (-zeta + (1.0 + zeta * zeta).sqrt())
-                };
-                let c = 1.0 / (1.0 + t * t).sqrt();
-                let s = c * t;
-
-                // Apply rotation to columns p and q of A.
-                // Use split_at_mut so we can mutably borrow two disjoint slices.
-                let (lo, hi) = if p < q {
-                    let (left, right) = cols.split_at_mut(q);
-                    (&mut left[p], &mut right[0])
-                } else {
-                    let (left, right) = cols.split_at_mut(p);
-                    (&mut right[0], &mut left[q])
-                };
-                for (ap_ref, aq_ref) in lo.iter_mut().zip(hi.iter_mut()) {
-                    let ap = *ap_ref;
-                    let aq = *aq_ref;
-                    *ap_ref = c * ap - s * aq;
-                    *aq_ref = s * ap + c * aq;
-                }
-
-                // Apply rotation to rows p and q of V (i.e., columns of V^T).
-                let (vlo, vhi) = if p < q {
-                    let (left, right) = v.split_at_mut(q);
-                    (&mut left[p], &mut right[0])
-                } else {
-                    let (left, right) = v.split_at_mut(p);
-                    (&mut right[0], &mut left[q])
-                };
-                for (vp_ref, vq_ref) in vlo.iter_mut().zip(vhi.iter_mut()) {
-                    let vp = *vp_ref;
-                    let vq = *vq_ref;
-                    *vp_ref = c * vp - s * vq;
-                    *vq_ref = s * vp + c * vq;
-                }
+                let t = zeta.signum() / (zeta.abs() + 1.0_f64.hypot(zeta));
+                let c = 1.0 / 1.0_f64.hypot(t);
+                rotate(&mut columns, p, q, c, c * t);
+                rotate(&mut v, p, q, c, c * t);
             }
         }
-
         if converged {
             break;
         }
     }
-
-    // Extract singular values as column norms.
-    let mut sigma: Vec<f64> = (0..n)
-        .map(|j| cols[j].iter().map(|&x| x * x).sum::<f64>().sqrt())
-        .collect();
-
-    // Sort descending by σ; track permutation to reorder U columns and V rows.
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| {
-        sigma[b]
-            .partial_cmp(&sigma[a])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let sigma_sorted: Vec<f64> = order.iter().map(|&i| sigma[i]).collect();
-    let cols_sorted: Vec<Vec<f64>> = order.iter().map(|&i| cols[i].clone()).collect();
-    let v_sorted: Vec<Vec<f64>> = order.iter().map(|&i| v[i].clone()).collect();
-
-    // Re-assign for clarity.
-    sigma = sigma_sorted;
-    let cols = cols_sorted;
-    let v = v_sorted;
-
-    // Build U (m × k) in row-major order: U[i][j] = cols[j][i] / sigma[j].
-    // Only keep k = min(m, n) singular values.
-    let sv: Vec<f64> = sigma[..k].to_vec();
-    let mut u_flat: Vec<f64> = vec![0.0_f64; m * k];
-    for j in 0..k {
-        let s = sigma[j];
-        if s > TOL {
-            for i in 0..m {
-                // Row-major: U[i][j] = u_flat[i*k + j]
-                u_flat[i * k + j] = cols[j][i] / s;
-            }
-        }
-        // else: leave as 0.0 (rank-deficient column)
+    if !converged {
+        return Err(format!("SVD: no convergence in {MAX_SWEEPS} sweeps"));
     }
 
-    // Build Vt (k × n) in row-major order: Vt[j][i] = V[i][j] = v[j][i].
-    // v[j] is column j of V stored as a row vector of length n, so v[j][i] = V[i][j] = Vt[j][i].
-    let mut vt_flat: Vec<f64> = Vec::with_capacity(k * n);
-    for row in v.iter().take(k) {
-        // row has length n; this is one row of V^T.
-        vt_flat.extend_from_slice(row);
+    let norms: Vec<f64> = columns.iter().map(|x| dot(x, x).sqrt()).collect();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| norms[b].total_cmp(&norms[a]));
+
+    // Columns that are nothing but rounding errors are replaced by any orthogonal direction
+    let mut u: Vec<Vec<f64>> = Vec::with_capacity(n);
+    let orthogonal = |u: &[Vec<f64>], mut x: Vec<f64>| {
+        for _ in 0..2 {
+            for other in u {
+                let projection = dot(other, &x);
+                x.iter_mut()
+                    .zip(other)
+                    .for_each(|(x, other)| *x -= projection * other);
+            }
+        }
+        let norm = dot(&x, &x).sqrt();
+        (x, norm)
+    };
+    for &j in &order {
+        let (mut x, mut norm) = orthogonal(&u, columns[j].clone());
+        if norm <= 0.5 * norms[j] || norm == 0.0 {
+            for i in 0..m {
+                let unit_vector = (0..m).map(|k| f64::from(u8::from(k == i))).collect();
+                let (candidate, size) = orthogonal(&u, unit_vector);
+                if i == 0 || size > norm {
+                    (x, norm) = (candidate, size);
+                }
+            }
+        }
+        x.iter_mut().for_each(|x| *x /= norm);
+        u.push(x);
     }
 
     Ok(SvdOutput {
-        singular_values: sv,
-        u: u_flat,
+        singular_values: order.iter().map(|&j| norms[j] * unit).collect(),
+        u: (0..m * n).map(|i| u[i % n][i / n]).collect(),
         u_rows: m,
-        u_cols: k,
-        vt: vt_flat,
-        vt_rows: k,
+        u_cols: n,
+        vt: order.iter().flat_map(|&j| v[j].iter().copied()).collect(),
+        vt_rows: n,
         vt_cols: n,
     })
 }
@@ -735,6 +546,77 @@ mod svd_tests {
             min_sv < 1e-10,
             "min singular value should be near-zero: {min_sv}"
         );
+    }
+
+    fn assert_orthonormal_rows(x: &[f64], count: usize, len: usize) {
+        for i in 0..count {
+            for j in 0..count {
+                let product: f64 = (0..len).map(|k| x[i * len + k] * x[j * len + k]).sum();
+                let expected = f64::from(u8::from(i == j));
+                assert!((product - expected).abs() < 1e-13, "{i} {j}: {product}");
+            }
+        }
+    }
+
+    /// Singular values of a Vandermonde matrix and its transpose from NumPy, in several units; the
+    /// vectors of a matrix of rank one are orthonormal, too.
+    #[test]
+    fn factors_do_not_depend_on_the_unit() {
+        let tall = Array2::from_shape_fn((5, 3), |(i, j)| (i as f64 + 1.0).powi(j as i32));
+        let ones = Array2::from_elem((4, 3), 1.0);
+        let expected = [
+            32.156_333_925_677_76,
+            2.197_733_237_828_421,
+            0.374_375_581_000_029_3,
+        ];
+        for unit in [1e-200, 1e-15, 1.0, 1e200] {
+            for (a, values) in [
+                (tall.clone(), expected),
+                (tall.t().to_owned(), expected),
+                (ones.clone(), [12.0_f64.sqrt(), 0.0, 0.0]),
+                (ones.t().to_owned(), [12.0_f64.sqrt(), 0.0, 0.0]),
+                (Array2::zeros((3, 4)), [0.0; 3]),
+            ] {
+                let (m, n) = a.dim();
+                let found = jacobi_svd(&(&a * unit)).expect("svd");
+                for (x, y) in found.singular_values.iter().zip(values) {
+                    assert!((x / unit - y).abs() < 1e-12, "{unit} {x} {y}");
+                }
+                let u = Array2::from_shape_vec((m, 3), found.u).expect("u");
+                let u_rows: Vec<f64> = u.t().iter().copied().collect();
+                assert_orthonormal_rows(&u_rows, 3, m);
+                assert_orthonormal_rows(&found.vt, 3, n);
+                let vt = Array2::from_shape_vec((3, n), found.vt).expect("vt");
+                let s = Array2::from_diag(&ndarray::Array1::from(found.singular_values));
+                for (x, y) in u.dot(&s).dot(&vt).iter().zip(&a) {
+                    assert!((x / unit - y).abs() < 1e-13, "{x} {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rank_determinant_and_solution_in_several_units() {
+        // Elimination without regard to skipped columns found rank 0 here
+        let single = array![[0.0, 1.0], [0.0, 0.0]];
+        assert_eq!(compute_rank(&single, None), Ok(1));
+        let a = array![[4.0, 1.0, 0.0], [1.0, 5.0, 2.0], [0.0, 2.0, 6.0]];
+        for unit in [1e-20, 1.0, 1e20] {
+            let scaled = &a * unit;
+            assert_eq!(compute_rank(&scaled, None), Ok(3));
+            let det = compute_det_lu(&scaled) / unit.powi(3);
+            assert!((det - 98.0).abs() < 1e-12, "{det}");
+            let b = array![1.0, 2.0, 3.0];
+            let x = solve_linear_system(&scaled, &b).expect("solution") * unit;
+            for (x, y) in x.iter().zip([20.0, 18.0, 43.0]) {
+                assert!((x - y / 98.0).abs() < 1e-15, "{x} {y}");
+            }
+            let inverse = compute_inverse_gauss_jordan(&scaled).expect("inverse") * unit;
+            assert!((inverse[[0, 0]] - 26.0 / 98.0).abs() < 1e-15);
+        }
+        let singular = array![[0.1, 0.2], [0.3, 0.6]];
+        assert_eq!(compute_rank(&singular, None), Ok(1));
+        assert!(solve_linear_system(&singular, &array![1.0, 2.0]).is_err());
     }
 
     #[test]

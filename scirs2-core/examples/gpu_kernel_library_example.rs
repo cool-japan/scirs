@@ -13,21 +13,14 @@ use scirs2_core::gpu::{GpuBackend, GpuContext};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== GPU Kernel Library Demonstration ===");
 
-    // Initialize GPU context - automatically selects the best available backend
-    let context = match GpuContext::new(GpuBackend::preferred()) {
-        Ok(ctx) => {
-            println!(
-                "Successfully initialized GPU context with backend: {}",
-                ctx.backend_name()
-            );
-            ctx
-        }
-        Err(e) => {
-            println!("Failed to initialize preferred GPU backend: {}", e);
-            println!("Falling back to CPU backend...");
-            GpuContext::new(GpuBackend::Cpu)?
-        }
+    // The kernels need a GPU, which a program asks for by name
+    let backends = [GpuBackend::Metal, GpuBackend::Wgpu];
+    let Some(backend) = backends.into_iter().find(|b| b.is_available()) else {
+        println!("No GPU found. The features `wgpu` and `metal` compile a GPU backend in.");
+        return Ok(());
     };
+    let context = GpuContext::new(backend)?;
+    println!("GPU context with backend: {}", context.backend_name());
 
     println!();
 
@@ -150,25 +143,27 @@ fn demo_reduction_operations(context: &GpuContext) -> Result<(), Box<dyn std::er
     let data: Vec<f32> = (0..size).map(|i| ((i as f32) * 0.1).sin()).collect();
     let input_buffer = context.create_buffer_from_slice(&data);
 
+    // A work group takes 512 elements and writes one partial result
+    let work_groups = (size as u32).div_ceil(512);
+
     // Sum reduction
     println!("2.1 Sum Reduction");
     let sum_kernel = context.get_kernel("sum_reduce")?;
-    let sum_buffer = context.create_buffer::<f32>(1);
+    let sum_buffer = context.create_buffer::<f32>(work_groups as usize);
 
     sum_kernel.set_buffer("input", &input_buffer);
     sum_kernel.set_buffer("output", &sum_buffer);
     sum_kernel.set_u32("n", size as u32);
 
-    let work_groups = (size as u32).div_ceil(512); // 2 elements per thread
     sum_kernel.dispatch([work_groups, 1, 1]);
 
     let sum_result = sum_buffer.to_vec();
-    println!("   Sum: {:.4}", sum_result[0]);
+    println!("   Sum: {:.4}", sum_result.iter().sum::<f32>());
 
     // Min reduction
     println!("\n2.2 Min Reduction");
     let min_kernel = context.get_kernel("min_reduce")?;
-    let min_buffer = context.create_buffer::<f32>(1);
+    let min_buffer = context.create_buffer::<f32>(work_groups as usize);
 
     min_kernel.set_buffer("input", &input_buffer);
     min_kernel.set_buffer("output", &min_buffer);
@@ -177,12 +172,15 @@ fn demo_reduction_operations(context: &GpuContext) -> Result<(), Box<dyn std::er
     min_kernel.dispatch([work_groups, 1, 1]);
 
     let min_result = min_buffer.to_vec();
-    println!("   Min: {:.4}", min_result[0]);
+    println!(
+        "   Min: {:.4}",
+        min_result.iter().copied().fold(f32::MAX, f32::min)
+    );
 
     // Max reduction
     println!("\n2.3 Max Reduction");
     let max_kernel = context.get_kernel("max_reduce")?;
-    let max_buffer = context.create_buffer::<f32>(1);
+    let max_buffer = context.create_buffer::<f32>(work_groups as usize);
 
     max_kernel.set_buffer("input", &input_buffer);
     max_kernel.set_buffer("output", &max_buffer);
@@ -191,22 +189,17 @@ fn demo_reduction_operations(context: &GpuContext) -> Result<(), Box<dyn std::er
     max_kernel.dispatch([work_groups, 1, 1]);
 
     let max_result = max_buffer.to_vec();
-    println!("   Max: {:.4}", max_result[0]);
+    println!(
+        "   Max: {:.4}",
+        max_result.iter().copied().fold(f32::MIN, f32::max)
+    );
 
-    // Mean reduction
+    // Mean reduction: the sum divided by the number of elements
     println!("\n2.4 Mean Reduction");
-    let mean_kernel = context.get_kernel("mean_reduce")?;
-    let mean_buffer = context.create_buffer::<f32>(1);
-
-    mean_kernel.set_buffer("input", &input_buffer);
-    mean_kernel.set_buffer("output", &mean_buffer);
-    mean_kernel.set_u32("n", size as u32);
-    mean_kernel.set_u32("total_elements", size as u32);
-
-    mean_kernel.dispatch([work_groups, 1, 1]);
-
-    let mean_result = mean_buffer.to_vec();
-    println!("   Mean: {:.4}", mean_result[0]);
+    println!(
+        "   Mean: {:.4}",
+        sum_result.iter().sum::<f32>() / size as f32
+    );
 
     println!();
     Ok(())
@@ -294,46 +287,11 @@ fn demo_transform_operations(context: &GpuContext) -> Result<(), Box<dyn std::er
 
     println!("4.1 Fast Fourier Transform (1D)");
 
-    // Create a simple test signal
-    let size = 64;
-    let mut real_data: Vec<f32> = Vec::new();
-    let mut imag_data: Vec<f32> = Vec::new();
-
-    for i in 0..size {
-        let t = (i as f32) / (size as f32);
-        // Simple sinusoid + noise
-        real_data.push(
-            (2.0 * std::f32::consts::PI * 5.0 * t).sin()
-                + 0.1 * (2.0 * std::f32::consts::PI * 20.0 * t).sin(),
-        );
-        imag_data.push(0.0); // Start with real signal
+    // No backend has an FFT kernel yet, and the library says so
+    match context.get_kernel("fft_1d_forward") {
+        Ok(_) => println!("   FFT kernel available"),
+        Err(e) => println!("   FFT kernel not available: {e}"),
     }
-
-    // Interleave real and imaginary parts for complex input
-    let mut complex_data: Vec<f32> = Vec::new();
-    for i in 0..size {
-        complex_data.push(real_data[i]);
-        complex_data.push(imag_data[i]);
-    }
-
-    let input_buffer = context.create_buffer_from_slice(&complex_data);
-    let output_buffer = context.create_buffer::<f32>(complex_data.len());
-
-    // Get FFT kernel (note: this is currently a placeholder implementation)
-    let fft_kernel = context.get_kernel("fft_1d_forward")?;
-    fft_kernel.set_buffer("input", &input_buffer);
-    fft_kernel.set_buffer("output", &output_buffer);
-    fft_kernel.set_u32("n", size as u32);
-
-    let work_groups = (size as u32).div_ceil(256);
-    fft_kernel.dispatch([work_groups, 1, 1]);
-
-    let fft_result = output_buffer.to_vec();
-    println!("   FFT completed for {} complex samples", size);
-    println!("   First few output values: {:?}", &fft_result[0..8]);
-    println!(
-        "   Note: This is a placeholder implementation - real FFT would show frequency domain"
-    );
 
     println!();
     Ok(())

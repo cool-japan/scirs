@@ -340,7 +340,8 @@ where
         let x_inv_t = match crate::solve_multiple(&xt.view(), &eye.view(), None) {
             Ok(y) => y,
             Err(_) => {
-                // Matrix became singular, use current iterate
+                // The iteration needs a regular matrix.
+                residual = F::infinity();
                 break;
             }
         };
@@ -370,7 +371,14 @@ where
         }
     }
 
-    let u_polar = x;
+    let u_polar = if residual < tol {
+        x
+    } else {
+        // The factor from the singular vectors exists for every matrix.
+        let (u, _, vt) = crate::decomposition::svd(a, true, None)?;
+        residual = F::zero();
+        u.dot(&vt)
+    };
 
     // H = U^T * A
     let mut h = Array2::<F>::zeros((n, n));

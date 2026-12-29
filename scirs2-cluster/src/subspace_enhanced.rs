@@ -24,6 +24,7 @@
 use scirs2_core::ndarray::{Array1, Array2, ArrayView2};
 
 use crate::error::{ClusteringError, Result};
+use crate::leading::{kmeans_labels, leading_eigenvectors, leading_svd, self_expression};
 
 // ---------------------------------------------------------------------------
 // SparseSubspaceClustering (SSC)
@@ -55,7 +56,8 @@ pub struct SparseSubspaceClustering {
     pub max_iter: usize,
     /// Convergence tolerance on primal residual (default 1e-6).
     pub tol: f64,
-    /// Gauss-Seidel inner iterations for C-update (default 20).
+    /// Without effect since 0.6.8: the systems of the C-update are solved exactly. Before, this was
+    /// the number of Gauss-Seidel iterations (default 20).
     pub gs_iter: usize,
 }
 
@@ -112,15 +114,14 @@ impl SparseSubspaceClustering {
         // Compute Gram matrix G = X Xᵀ  (n × n).
         let gram = compute_gram(x);
 
-        // ADMM for elastic-net self-expression.
-        let c_mat = ssc_admm_elasticnet(
-            &gram,
-            lambda1,
+        let threshold = lambda1 / self.rho;
+        let (_, c_mat) = self_expression(
+            gram.view(),
+            1.0,
             self.lambda2,
             self.rho,
-            max_it,
-            self.tol,
-            self.gs_iter,
+            (max_it, self.tol),
+            |c| Ok(c.mapv(|v| soft_threshold(v, threshold))),
         )?;
 
         // Symmetric affinity W = |C| + |Cᵀ|.
@@ -205,7 +206,12 @@ impl LowRankSubspaceClustering {
         }
 
         let gram = compute_gram(x);
-        let c_mat = lrsc_admm_svt(&gram, lam, self.rho, max_it, self.tol)?;
+        let (c_mat, _) =
+            self_expression(gram.view(), lam, 0.0, self.rho, (max_it, self.tol), |c| {
+                let (u, values, vt) = leading_svd(c.view(), n, 42)?;
+                let kept = values.mapv(|value| (value - 1.0 / self.rho).max(0.0));
+                Ok((u * &kept).dot(&vt))
+            })?;
 
         let affinity = symmetrise_abs(&c_mat);
         let labels = spectral_on_affinity(&affinity, n_clusters)?;
@@ -366,231 +372,6 @@ fn compute_gram(x: ArrayView2<f64>) -> Array2<f64> {
     g
 }
 
-/// ADMM solver for elastic-net self-expression:
-///
-/// ```text
-/// min_C  0.5 ‖X − XC‖_F²  +  λ₁ ‖C‖₁  +  0.5 λ₂ ‖C‖_F²   s.t.  diag(C)=0
-/// ```
-///
-/// Uses the Gram matrix G = XᵀX to avoid redundant matrix multiplications.
-/// The C-update is solved column-wise using Gauss-Seidel iterations applied
-/// to the linear system  (G + (ρ + λ₂) I) c_j = G_{·j} + ρ (z_j − u_j).
-fn ssc_admm_elasticnet(
-    gram: &Array2<f64>,
-    lambda1: f64,
-    lambda2: f64,
-    rho: f64,
-    max_iter: usize,
-    tol: f64,
-    gs_iter: usize,
-) -> Result<Array2<f64>> {
-    let n = gram.shape()[0];
-
-    let mut c_mat = Array2::<f64>::zeros((n, n));
-    let mut z_mat = Array2::<f64>::zeros((n, n));
-    let mut u_mat = Array2::<f64>::zeros((n, n));
-
-    // Build system matrix A = G + (ρ + λ₂) I
-    let mut a_mat = gram.clone();
-    let diag_add = rho + lambda2;
-    for i in 0..n {
-        a_mat[[i, i]] += diag_add;
-    }
-
-    let thresh = lambda1 / rho;
-
-    for _iter in 0..max_iter {
-        // C-update: for each column j solve A c_j = G_{·j} + ρ (z_j − u_j)
-        for j in 0..n {
-            let mut rhs = Array1::<f64>::zeros(n);
-            for i in 0..n {
-                rhs[i] = gram[[i, j]] + rho * (z_mat[[i, j]] - u_mat[[i, j]]);
-            }
-
-            // Gauss-Seidel inner solve.
-            let mut x_col = Array1::<f64>::zeros(n);
-            for _gs in 0..gs_iter {
-                for i in 0..n {
-                    let mut sum = rhs[i];
-                    for k in 0..n {
-                        if k != i {
-                            sum -= a_mat[[i, k]] * x_col[k];
-                        }
-                    }
-                    let diag = a_mat[[i, i]];
-                    if diag.abs() > f64::EPSILON {
-                        x_col[i] = sum / diag;
-                    }
-                }
-            }
-            // Enforce diag(C) = 0.
-            x_col[j] = 0.0;
-            for i in 0..n {
-                c_mat[[i, j]] = x_col[i];
-            }
-        }
-
-        // Z-update: element-wise soft threshold.
-        let mut primal_res = 0.0f64;
-        for i in 0..n {
-            for j in 0..n {
-                let v = c_mat[[i, j]] + u_mat[[i, j]];
-                let new_z = soft_threshold(v, thresh);
-                primal_res += (c_mat[[i, j]] - new_z).powi(2);
-                z_mat[[i, j]] = new_z;
-            }
-        }
-
-        // U-update: dual ascent.
-        for i in 0..n {
-            for j in 0..n {
-                u_mat[[i, j]] += c_mat[[i, j]] - z_mat[[i, j]];
-            }
-        }
-
-        if primal_res.sqrt() < tol {
-            break;
-        }
-    }
-
-    Ok(c_mat)
-}
-
-/// ADMM with singular-value thresholding (SVT) for nuclear-norm minimisation:
-///
-/// ```text
-/// min_C  ‖C‖_*  +  0.5 λ ‖X − XC‖_F²   s.t.  diag(C)=0
-/// ```
-///
-/// The C-update solves  (G + ρ I) C = G + ρ (Z − U)  column-wise.
-/// The Z-update applies soft-thresholding to singular values of (C + U).
-fn lrsc_admm_svt(
-    gram: &Array2<f64>,
-    lambda: f64,
-    rho: f64,
-    max_iter: usize,
-    tol: f64,
-) -> Result<Array2<f64>> {
-    let n = gram.shape()[0];
-
-    let mut c_mat = Array2::<f64>::zeros((n, n));
-    let mut z_mat = Array2::<f64>::zeros((n, n));
-    let mut u_mat = Array2::<f64>::zeros((n, n));
-
-    // System matrix for C-update: A = λ G + ρ I.
-    let mut a_mat = Array2::<f64>::zeros((n, n));
-    for i in 0..n {
-        for j in 0..n {
-            a_mat[[i, j]] = lambda * gram[[i, j]];
-        }
-        a_mat[[i, i]] += rho;
-    }
-
-    let svt_thresh = 1.0 / rho;
-
-    for _iter in 0..max_iter {
-        // C-update: A c_j = λ G_{·j} + ρ (z_j − u_j).
-        for j in 0..n {
-            let mut rhs = Array1::<f64>::zeros(n);
-            for i in 0..n {
-                rhs[i] = lambda * gram[[i, j]] + rho * (z_mat[[i, j]] - u_mat[[i, j]]);
-            }
-            // Conjugate gradient for the symmetric positive-definite system.
-            let mut x_col = cg_solve(&a_mat, &rhs, 30, tol * 0.1);
-            x_col[j] = 0.0;
-            for i in 0..n {
-                c_mat[[i, j]] = x_col[i];
-            }
-        }
-
-        // Z-update: singular value thresholding of (C + U).
-        let cu = {
-            let mut m = Array2::<f64>::zeros((n, n));
-            for i in 0..n {
-                for j in 0..n {
-                    m[[i, j]] = c_mat[[i, j]] + u_mat[[i, j]];
-                }
-            }
-            m
-        };
-
-        // Singular values strictly below svt_thresh are zeroed by the SVT
-        // step below, so skip computing eigenpairs whose σ² is well under
-        // svt_thresh². The 0.9 slack guards against power-iteration drift.
-        let min_sigma_sq = svt_thresh * svt_thresh * 0.9;
-        let (u_svd, s_svd, vt_svd) = compact_svd(cu.view(), n, 42, min_sigma_sq)?;
-
-        // Threshold singular values.
-        let mut primal_res = 0.0f64;
-        z_mat = Array2::<f64>::zeros((n, n));
-        for k in 0..s_svd.len() {
-            let sv = (s_svd[k] - svt_thresh).max(0.0);
-            if sv > 0.0 {
-                for i in 0..n {
-                    for j in 0..n {
-                        z_mat[[i, j]] += sv * u_svd[[i, k]] * vt_svd[[k, j]];
-                    }
-                }
-            }
-        }
-
-        // U-update.
-        for i in 0..n {
-            for j in 0..n {
-                let r = c_mat[[i, j]] - z_mat[[i, j]];
-                u_mat[[i, j]] += r;
-                primal_res += r * r;
-            }
-        }
-
-        if primal_res.sqrt() < tol {
-            break;
-        }
-    }
-
-    Ok(c_mat)
-}
-
-/// Conjugate gradient solver for symmetric positive-definite system A x = b.
-fn cg_solve(a: &Array2<f64>, b: &Array1<f64>, max_iter: usize, tol: f64) -> Array1<f64> {
-    let n = b.len();
-    let mut x = Array1::<f64>::zeros(n);
-
-    // r = b - A x  (initially b since x = 0).
-    let mut r = b.clone();
-    let mut p = r.clone();
-    let mut r_sq: f64 = r.iter().map(|v| v * v).sum();
-
-    for _ in 0..max_iter {
-        if r_sq < tol * tol {
-            break;
-        }
-        // q = A p
-        let mut q = Array1::<f64>::zeros(n);
-        for i in 0..n {
-            for j in 0..n {
-                q[i] += a[[i, j]] * p[j];
-            }
-        }
-        let pq: f64 = p.iter().zip(q.iter()).map(|(a, b)| a * b).sum();
-        if pq.abs() < f64::EPSILON {
-            break;
-        }
-        let alpha = r_sq / pq;
-        for i in 0..n {
-            x[i] += alpha * p[i];
-            r[i] -= alpha * q[i];
-        }
-        let r_sq_new: f64 = r.iter().map(|v| v * v).sum();
-        let beta = r_sq_new / r_sq.max(f64::EPSILON);
-        for i in 0..n {
-            p[i] = r[i] + beta * p[i];
-        }
-        r_sq = r_sq_new;
-    }
-    x
-}
-
 /// Symmetrise absolute values: W[i,j] = |C[i,j]| + |C[j,i]|.
 fn symmetrise_abs(c: &Array2<f64>) -> Array2<f64> {
     let n = c.shape()[0];
@@ -606,7 +387,7 @@ fn symmetrise_abs(c: &Array2<f64>) -> Array2<f64> {
 /// Spectral clustering on a precomputed affinity matrix.
 ///
 /// Constructs the normalised graph Laplacian L_sym, extracts its k smallest
-/// eigenvectors via power-iteration deflation, row-normalises the resulting
+/// eigenvectors, row-normalises the resulting
 /// embedding, and applies k-means.
 fn spectral_on_affinity(affinity: &Array2<f64>, k: usize) -> Result<Array1<usize>> {
     let n = affinity.shape()[0];
@@ -645,32 +426,7 @@ fn spectral_on_affinity(affinity: &Array2<f64>, k: usize) -> Result<Array1<usize
         }
     }
 
-    // Extract k largest eigenvectors of M via power-iteration deflation.
-    let mut embedding = Array2::<f64>::zeros((n, k));
-    let mut deflated = m.clone();
-    let mut seed = 0xDEADBEEF_u64;
-
-    for kk in 0..k {
-        let v = power_iteration_vec(&deflated, 150, &mut seed);
-        for i in 0..n {
-            embedding[[i, kk]] = v[i];
-        }
-        // Rayleigh quotient for deflation.
-        let mut eigenval = 0.0f64;
-        for i in 0..n {
-            let mut av_i = 0.0f64;
-            for j in 0..n {
-                av_i += deflated[[i, j]] * v[j];
-            }
-            eigenval += v[i] * av_i;
-        }
-        // Deflate: A ← A − λ v vᵀ.
-        for i in 0..n {
-            for j in 0..n {
-                deflated[[i, j]] -= eigenval * v[i] * v[j];
-            }
-        }
-    }
+    let mut embedding = leading_eigenvectors(m.view(), k)?;
 
     // Row-normalise embedding.
     for i in 0..n {
@@ -686,123 +442,12 @@ fn spectral_on_affinity(affinity: &Array2<f64>, k: usize) -> Result<Array1<usize
     }
 
     // K-means on the embedding rows.
-    let mut rng = 0xCAFEBABE_u64;
-    let i_labels = kmeans_usize(embedding.view(), k, 100, &mut rng);
-    Ok(i_labels)
-}
-
-/// Power iteration to find the dominant eigenvector of a symmetric matrix.
-///
-/// Breaks out of the loop once the squared change in the normalised iterate
-/// falls below `1e-10` (matching the eigenvector up to a global sign). The
-/// `max_iter` cap is retained as a safeguard.
-fn power_iteration_vec(mat: &Array2<f64>, max_iter: usize, rng: &mut u64) -> Vec<f64> {
-    let n = mat.shape()[0];
-    let mut v: Vec<f64> = (0..n).map(|_| lcg_f64(rng) - 0.5).collect();
-    normalise_vec_f64(&mut v);
-
-    for _ in 0..max_iter {
-        let mut av = vec![0.0f64; n];
-        for i in 0..n {
-            for j in 0..n {
-                av[i] += mat[[i, j]] * v[j];
-            }
-        }
-        normalise_vec_f64(&mut av);
-        let mut delta_pos = 0.0f64;
-        let mut delta_neg = 0.0f64;
-        for i in 0..n {
-            let d_pos = av[i] - v[i];
-            let d_neg = av[i] + v[i];
-            delta_pos += d_pos * d_pos;
-            delta_neg += d_neg * d_neg;
-        }
-        v = av;
-        if delta_pos.min(delta_neg) < 1e-10 {
-            break;
-        }
-    }
-    v
-}
-
-/// Normalise a Vec<f64> in place; no-op if near-zero.
-fn normalise_vec_f64(v: &mut Vec<f64>) {
-    let norm: f64 = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-    if norm > 1e-12 {
-        for x in v.iter_mut() {
-            *x /= norm;
-        }
-    }
-}
-
-/// K-means returning `Array1<usize>` labels.
-fn kmeans_usize(
-    features: ArrayView2<f64>,
-    k: usize,
-    max_iter: usize,
-    rng: &mut u64,
-) -> Array1<usize> {
-    let (n, d) = (features.shape()[0], features.shape()[1]);
-    if n == 0 || k == 0 {
-        return Array1::zeros(n);
-    }
-    let k = k.min(n);
-
-    // Initialise centroids.
-    let step = (n as f64 / k as f64).max(1.0);
-    let mut centroids: Vec<Vec<f64>> = (0..k)
-        .map(|ci| {
-            let idx = ((ci as f64 * step) as usize).min(n - 1);
-            features.row(idx).to_vec()
-        })
-        .collect();
-
-    let mut labels = vec![0usize; n];
-
-    for _iter in 0..max_iter {
-        let mut changed = false;
-        for i in 0..n {
-            let best = (0..k)
-                .map(|j| {
-                    let dist: f64 = (0..d)
-                        .map(|l| (features[[i, l]] - centroids[j][l]).powi(2))
-                        .sum();
-                    (j, dist)
-                })
-                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-                .map(|(j, _)| j)
-                .unwrap_or(0);
-            if labels[i] != best {
-                labels[i] = best;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-        let mut sums: Vec<Vec<f64>> = vec![vec![0.0; d]; k];
-        let mut counts = vec![0usize; k];
-        for i in 0..n {
-            let c = labels[i];
-            counts[c] += 1;
-            for l in 0..d {
-                sums[c][l] += features[[i, l]];
-            }
-        }
-        for j in 0..k {
-            if counts[j] == 0 {
-                // Re-initialise to a random point.
-                let ri = lcg_usize(rng, n);
-                centroids[j] = features.row(ri).to_vec();
-            } else {
-                for l in 0..d {
-                    centroids[j][l] = sums[j][l] / counts[j] as f64;
-                }
-            }
-        }
-    }
-
-    Array1::from_vec(labels)
+    Ok(Array1::from_vec(kmeans_labels(
+        embedding.view(),
+        k,
+        100,
+        0xCAFEBABE,
+    )))
 }
 
 /// Soft-threshold operator: sign(x) max(|x| − t, 0).
@@ -871,84 +516,6 @@ fn lcg_f64(state: &mut u64) -> f64 {
     (*state >> 11) as f64 / (1u64 << 53) as f64
 }
 
-/// LCG usize in [0, n).
-fn lcg_usize(state: &mut u64, n: usize) -> usize {
-    (lcg_f64(state) * n as f64) as usize % n
-}
-
-/// Compact randomised SVD: returns (U, s, Vt) with shapes (m,kk), (kk,), (kk,n)
-/// where `kk <= k` may shrink if `min_sigma_sq > 0.0` truncates trailing modes
-/// whose squared singular value falls strictly below the threshold.
-///
-/// Pass `min_sigma_sq = 0.0` to keep all `k` modes (legacy behaviour).
-fn compact_svd(
-    x: ArrayView2<f64>,
-    k: usize,
-    seed: u64,
-    min_sigma_sq: f64,
-) -> Result<(Array2<f64>, Array1<f64>, Array2<f64>)> {
-    let (m, n) = (x.shape()[0], x.shape()[1]);
-    let k = k.min(m).min(n).max(1);
-    let mut rng = seed;
-
-    // Random Gaussian sketch Ω (n × k).
-    let mut omega = Array2::<f64>::zeros((n, k));
-    for v in omega.iter_mut() {
-        let u1 = lcg_f64(&mut rng).max(1e-15);
-        let u2 = lcg_f64(&mut rng);
-        *v = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
-    }
-
-    // Y = X Ω  (m × k).
-    let y = mat_mul_arr(x, omega.view());
-    let q = gram_schmidt_arr(y.view())?;
-
-    // B = Qᵀ X  (k × n).
-    let b = mat_mul_arr_t(q.view(), x);
-
-    // B Bᵀ  (k × k).
-    let bbt = mat_mul_arr(
-        b.view(),
-        {
-            let mut bt = Array2::<f64>::zeros((n, k));
-            for i in 0..k {
-                for j in 0..n {
-                    bt[[j, i]] = b[[i, j]];
-                }
-            }
-            bt
-        }
-        .view(),
-    );
-
-    // Eigenvalues of BBᵀ are σ², so the min-eigval threshold equals min_sigma_sq.
-    let (ub, sigma) = power_iter_eig_local(bbt.view(), k, seed.wrapping_add(1), min_sigma_sq)?;
-    let actual = sigma.len();
-    let s: Array1<f64> = sigma.mapv(|v| v.max(0.0).sqrt());
-
-    // U = Q U_B  (m × actual). Note `ub` has shape (k_ub, actual).
-    let u = mat_mul_arr(q.view(), ub.view());
-
-    // Vᵀ = U_Bᵀ B / σ  (actual × n).
-    let mut vt = Array2::<f64>::zeros((actual, n));
-    let ub_rows = ub.shape()[0];
-    for i in 0..actual {
-        let si = s[i];
-        if si < 1e-12 {
-            continue;
-        }
-        for j in 0..n {
-            let mut val = 0.0;
-            for l in 0..ub_rows {
-                val += ub[[l, i]] * b[[l, j]];
-            }
-            vt[[i, j]] = val / si;
-        }
-    }
-
-    Ok((u, s, vt))
-}
-
 /// Dense matrix multiplication for ArrayView2 operands.
 fn mat_mul_arr(a: ArrayView2<f64>, b: ArrayView2<f64>) -> Array2<f64> {
     let (m, k) = (a.shape()[0], a.shape()[1]);
@@ -985,130 +552,6 @@ fn mat_mul_arr_t(a: ArrayView2<f64>, b: ArrayView2<f64>) -> Array2<f64> {
         }
     }
     c
-}
-
-/// Gram-Schmidt orthonormalisation.
-fn gram_schmidt_arr(a: ArrayView2<f64>) -> Result<Array2<f64>> {
-    let (m, n) = (a.shape()[0], a.shape()[1]);
-    let mut q = Array2::<f64>::zeros((m, n));
-    for j in 0..n {
-        let mut v: Vec<f64> = (0..m).map(|i| a[[i, j]]).collect();
-        for i in 0..j {
-            let dot: f64 = (0..m).map(|r| v[r] * q[[r, i]]).sum();
-            for r in 0..m {
-                v[r] -= dot * q[[r, i]];
-            }
-        }
-        let norm: f64 = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if norm < 1e-12 {
-            if j < m {
-                q[[j, j]] = 1.0;
-            }
-        } else {
-            for r in 0..m {
-                q[[r, j]] = v[r] / norm;
-            }
-        }
-    }
-    Ok(q)
-}
-
-/// Power-iteration eigen-decomposition of a symmetric matrix (top-k).
-///
-/// `min_eigval` allows early truncation: once a computed eigenvalue is strictly
-/// below this threshold, the routine returns the prefix of eigenpairs gathered
-/// so far. Pass `f64::NEG_INFINITY` (or `0.0` for PSD inputs) to disable
-/// truncation. The inner power iteration breaks once the squared change in the
-/// candidate eigenvector drops below `1e-12`, capped at 200 iterations.
-fn power_iter_eig_local(
-    a: ArrayView2<f64>,
-    k: usize,
-    seed: u64,
-    min_eigval: f64,
-) -> Result<(Array2<f64>, Array1<f64>)> {
-    let n = a.shape()[0];
-    let k = k.min(n);
-    let mut rng = seed;
-
-    let mut eigvecs = Array2::<f64>::zeros((n, k));
-    let mut eigvals = Array1::<f64>::zeros(k);
-    let mut deflated = a.to_owned();
-    let mut actual: usize = 0;
-
-    for col in 0..k {
-        let mut v: Vec<f64> = (0..n).map(|_| lcg_f64(&mut rng) - 0.5).collect();
-        normalise_vec_f64(&mut v);
-
-        for _ in 0..200 {
-            let mut av = vec![0.0f64; n];
-            for i in 0..n {
-                for j in 0..n {
-                    av[i] += deflated[[i, j]] * v[j];
-                }
-            }
-            for prev in 0..col {
-                let dot: f64 = (0..n).map(|i| av[i] * eigvecs[[i, prev]]).sum();
-                for i in 0..n {
-                    av[i] -= dot * eigvecs[[i, prev]];
-                }
-            }
-            normalise_vec_f64(&mut av);
-            // Convergence test on the normalised vector. Sign of the
-            // eigenvector is arbitrary so we compare against both ±v.
-            let mut delta_pos = 0.0f64;
-            let mut delta_neg = 0.0f64;
-            for i in 0..n {
-                let d_pos = av[i] - v[i];
-                let d_neg = av[i] + v[i];
-                delta_pos += d_pos * d_pos;
-                delta_neg += d_neg * d_neg;
-            }
-            v = av;
-            if delta_pos.min(delta_neg) < 1e-12 {
-                break;
-            }
-        }
-
-        let mut av = vec![0.0f64; n];
-        for i in 0..n {
-            for j in 0..n {
-                av[i] += deflated[[i, j]] * v[j];
-            }
-        }
-        let eigenvalue: f64 = v.iter().zip(av.iter()).map(|(a, b)| a * b).sum();
-
-        if eigenvalue < min_eigval {
-            // Drop this and all later eigenpairs — they are below the caller's
-            // significance threshold (e.g. about to be killed by SVT anyway).
-            break;
-        }
-
-        eigvals[col] = eigenvalue;
-        for i in 0..n {
-            eigvecs[[i, col]] = v[i];
-        }
-        for i in 0..n {
-            for j in 0..n {
-                deflated[[i, j]] -= eigenvalue * v[i] * v[j];
-            }
-        }
-        actual = col + 1;
-    }
-
-    if actual == k {
-        Ok((eigvecs, eigvals))
-    } else {
-        // Truncate to the actually-significant columns.
-        let mut vecs = Array2::<f64>::zeros((n, actual));
-        let mut vals = Array1::<f64>::zeros(actual);
-        for col in 0..actual {
-            vals[col] = eigvals[col];
-            for i in 0..n {
-                vecs[[i, col]] = eigvecs[[i, col]];
-            }
-        }
-        Ok((vecs, vals))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1379,21 +822,6 @@ mod tests {
                 let diff = (w[[i, j]] - w[[j, i]]).abs();
                 assert!(diff < 1e-10, "symmetrise_abs not symmetric at ({i},{j})");
             }
-        }
-    }
-
-    #[test]
-    fn test_cg_solve_identity() {
-        // For A = I, CG should return b exactly.
-        let n = 5;
-        let mut a = Array2::<f64>::zeros((n, n));
-        for i in 0..n {
-            a[[i, i]] = 1.0;
-        }
-        let b = Array1::from_vec(vec![1.0, 2.0, 3.0, 4.0, 5.0]);
-        let x = cg_solve(&a, &b, 20, 1e-10);
-        for i in 0..n {
-            assert!((x[i] - b[i]).abs() < 1e-8, "CG solve error at {i}");
         }
     }
 }

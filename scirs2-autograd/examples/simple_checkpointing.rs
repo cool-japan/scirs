@@ -98,7 +98,7 @@ fn main() {
         println!("  Time: {:?}", checkpoint_time);
         println!(
             "- Time overhead: {:.1}%",
-            100.0 * ((checkpoint_time.as_millis() as f64 / normal_time.as_millis() as f64) - 1.0)
+            100.0 * ((checkpoint_time.as_secs_f64() / normal_time.as_secs_f64()) - 1.0)
         );
 
         // Note: The checkpoint_segment API has lifetime issues in this simplified example

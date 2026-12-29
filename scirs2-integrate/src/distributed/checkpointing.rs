@@ -626,13 +626,17 @@ pub enum RecoveryAction {
 mod tests {
     use super::*;
 
-    fn temp_storage_path() -> PathBuf {
-        std::env::temp_dir().join(format!("scirs_checkpoint_test_{}", std::process::id()))
+    /// One directory for each test: they run at the same time, and each removes its own
+    fn temp_storage_path(test: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "scirs_checkpoint_test_{test}_{}",
+            std::process::id()
+        ))
     }
 
     #[test]
     fn test_checkpoint_creation() {
-        let path = temp_storage_path();
+        let path = temp_storage_path("creation");
         let manager: CheckpointManager<f64> =
             CheckpointManager::new(path.clone(), CheckpointConfig::default())
                 .expect("Failed to create manager");
@@ -655,7 +659,7 @@ mod tests {
 
     #[test]
     fn test_checkpoint_restore() {
-        let path = temp_storage_path();
+        let path = temp_storage_path("restore");
         let mut config = CheckpointConfig::default();
         config.persist_to_disk = false;
 
@@ -681,7 +685,7 @@ mod tests {
 
     #[test]
     fn test_fault_tolerance_coordinator() {
-        let path = temp_storage_path();
+        let path = temp_storage_path("coordinator");
         let mut config = CheckpointConfig::default();
         config.persist_to_disk = false;
 

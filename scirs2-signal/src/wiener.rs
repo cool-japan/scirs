@@ -64,10 +64,10 @@ pub struct WienerConfig {
     /// Maximum number of iterations for iterative filtering
     pub max_iterations: usize,
 
-    /// Prior ratio of signal power to noise power (SNR)
+    /// Prior ratio of signal power to noise power (SNR): the larger, the weaker the filter; 1 if None
     pub prior_snr: Option<f64>,
 
-    /// Regularization parameter to prevent division by zero
+    /// Regularization parameter to prevent division by zero, relative to the largest power
     pub regularization: f64,
 
     /// Whether to apply boundary reflection
@@ -97,7 +97,8 @@ impl Default for WienerConfig {
 /// # Arguments
 /// * `signal` - Noisy input signal
 /// * `noise_power` - Estimated noise power (variance); if None, it's estimated from the signal
-/// * `window_size` - Window size for local variance estimation; if None, default is used
+/// * `window_size` - Has no effect on this filter, which works on the spectrum of the whole signal;
+///   [`wiener_filter_time`] uses it (`WienerConfig::window_size`), like SciPy's `wiener`
 ///
 /// # Returns
 /// * The denoised signal
@@ -154,7 +155,7 @@ pub fn wiener_filter_freq(
 
     // Apply FFT to signal
     let signal_vec = signal.to_vec();
-    let fft_result = match scirs2_fft::fft(&signal_vec, None) {
+    let fft_result = match scirs2_fft::fft(&signal_vec, Some(signal_vec.len())) {
         Ok(result) => result,
         Err(e) => {
             return Err(SignalError::ComputationError(format!(
@@ -164,27 +165,22 @@ pub fn wiener_filter_freq(
         }
     };
 
-    // Apply Wiener filter in frequency domain
-    // H(f) = |S(f)|² / (|S(f)|² + |N(f)|²)
-    let mut filtered_fft = Vec::with_capacity(fft_result.len());
-
-    for &freq_bin in &fft_result {
-        // Compute power
-        let power = freq_bin.norm_sqr();
-
-        // Apply Wiener filter
-        // If we have prior SNR, use it to guide the filtering
-        let snr_factor = config.prior_snr.unwrap_or(1.0);
-
-        // Wiener filter transfer function
-        let wiener_gain = power / (power + snr_factor * noise_power + config.regularization);
-
-        // Apply gain to frequency bin
-        filtered_fft.push(freq_bin * wiener_gain);
-    }
+    // H(f) = |S(f)|^2 / (|S(f)|^2 + |N(f)|^2), where the power of the signal is what the observed
+    // power exceeds that of the noise. White noise has n times its variance in each bin.
+    let noise = n as f64 * noise_power;
+    let signal_to_noise = config.prior_snr.unwrap_or(1.0);
+    let highest = fft_result.iter().fold(0.0_f64, |m, c| m.max(c.norm_sqr()));
+    let filtered_fft: Vec<_> = fft_result
+        .iter()
+        .map(|bin| {
+            let power = (bin.norm_sqr() - noise).max(0.0);
+            let total = power + noise / signal_to_noise + config.regularization * highest;
+            bin * if total > 0.0 { power / total } else { 0.0 }
+        })
+        .collect();
 
     // Inverse FFT to get filtered signal
-    let ifft_result = match scirs2_fft::ifft(&filtered_fft, None) {
+    let ifft_result = match scirs2_fft::ifft(&filtered_fft, Some(filtered_fft.len())) {
         Ok(result) => result,
         Err(e) => {
             return Err(SignalError::ComputationError(format!(
@@ -439,7 +435,9 @@ pub fn wiener_filter_2d(
 ///
 /// # Arguments
 /// * `signal` - Noisy input signal
-/// * `noise_power` - Estimated noise power spectrum (None = auto-estimate)
+/// * `noise_power` - Power spectrum of the noise at the frequencies 0 to n/2: squared absolute
+///   values of a transform of `signal.len()` samples, n times the variance for white noise
+///   (None = estimated from the first 5 % of the signal, at most 100 samples)
 /// * `alpha` - Oversubtraction factor (typically 1.0 to 2.0)
 /// * `beta` - Spectral floor parameter (0.0 to 1.0)
 ///
@@ -460,7 +458,7 @@ pub fn spectral_subtraction(
 
     // Apply FFT to signal
     let signal_vec = signal.to_vec();
-    let fft_result = match scirs2_fft::fft(&signal_vec, None) {
+    let fft_result = match scirs2_fft::fft(&signal_vec, Some(signal_vec.len())) {
         Ok(result) => result,
         Err(e) => {
             return Err(SignalError::ComputationError(format!(
@@ -494,7 +492,8 @@ pub fn spectral_subtraction(
                         noise_fft
                             .iter()
                             .take(n / 2 + 1)
-                            .map(|c| c.norm_sqr() / n as f64),
+                            // Power grows with the number of samples
+                            .map(|c| c.norm_sqr() * n as f64 / noise_samples as f64),
                     )
                 }
                 Err(e) => {
@@ -533,13 +532,13 @@ pub fn spectral_subtraction(
         filtered_fft[i] = Complex64::from_polar(new_mag, phase);
 
         // Apply to symmetric frequency (except DC and Nyquist)
-        if i > 0 && i < n / 2 {
+        if i > 0 && 2 * i != n {
             filtered_fft[n - i] = Complex64::from_polar(new_mag, -phase);
         }
     }
 
     // Inverse FFT to get filtered signal
-    let ifft_result = match scirs2_fft::ifft(&filtered_fft, None) {
+    let ifft_result = match scirs2_fft::ifft(&filtered_fft, Some(filtered_fft.len())) {
         Ok(result) => result,
         Err(e) => {
             return Err(SignalError::ComputationError(format!(
@@ -577,7 +576,7 @@ pub fn psd_wiener_filter(
 
     // Apply FFT to signal
     let signal_vec = signal.to_vec();
-    let fft_result = match scirs2_fft::fft(&signal_vec, None) {
+    let fft_result = match scirs2_fft::fft(&signal_vec, Some(signal_vec.len())) {
         Ok(result) => result,
         Err(e) => {
             return Err(SignalError::ComputationError(format!(
@@ -630,7 +629,7 @@ pub fn psd_wiener_filter(
 
         // Compute Wiener filter gain
         // H(f) = S(f) / (S(f) + N(f))
-        let wiener_gain = if s_power + n_power > 1e-10 {
+        let wiener_gain = if s_power + n_power > 0.0 {
             s_power / (s_power + n_power)
         } else {
             0.0
@@ -643,13 +642,13 @@ pub fn psd_wiener_filter(
         filtered_fft[i] = Complex64::from_polar(new_mag, phase);
 
         // Apply to symmetric frequency (except DC and Nyquist)
-        if i > 0 && i < n / 2 {
+        if i > 0 && 2 * i != n {
             filtered_fft[n - i] = Complex64::from_polar(new_mag, -phase);
         }
     }
 
     // Inverse FFT to get filtered signal
-    let ifft_result = match scirs2_fft::ifft(&filtered_fft, None) {
+    let ifft_result = match scirs2_fft::ifft(&filtered_fft, Some(filtered_fft.len())) {
         Ok(result) => result,
         Err(e) => {
             return Err(SignalError::ComputationError(format!(

@@ -286,123 +286,34 @@ where
 
     // For efficiency, we'll use a simpler approach for small matrices
     if n <= 3 {
-        // For small matrices, compute determinant directly
-        let det = compute_determinant(&matrix);
-        return det.abs() < F::from_f64(1e-14).expect("Operation failed");
+        let elements: Vec<F> = matrix.iter().copied().collect();
+        return scirs2_core::numeric::small_matrix::inverse(n, &elements).is_none();
     }
 
-    // For larger matrices, estimate condition number
-    let cond_number = estimate_condition_number(&matrix);
+    let cond_number = condition_number(&matrix);
 
     cond_number > thresh
 }
 
-/// Compute determinant for small matrices (up to 3x3)
-#[allow(dead_code)]
-fn compute_determinant<F: IntegrateFloat>(matrix: &ArrayView2<F>) -> F {
-    let (n, _) = matrix.dim();
-
-    match n {
-        1 => matrix[[0, 0]],
-        2 => matrix[[0, 0]] * matrix[[1, 1]] - matrix[[0, 1]] * matrix[[1, 0]],
-        3 => {
-            matrix[[0, 0]] * (matrix[[1, 1]] * matrix[[2, 2]] - matrix[[1, 2]] * matrix[[2, 1]])
-                - matrix[[0, 1]]
-                    * (matrix[[1, 0]] * matrix[[2, 2]] - matrix[[1, 2]] * matrix[[2, 0]])
-                + matrix[[0, 2]]
-                    * (matrix[[1, 0]] * matrix[[2, 1]] - matrix[[1, 1]] * matrix[[2, 0]])
-        }
-        _ => F::zero(), // Should not reach here
+/// Condition number of a matrix in the 2-norm, infinity for a singular one
+fn condition_number<F: IntegrateFloat>(matrix: &ArrayView2<F>) -> F {
+    let largest = matrix.iter().fold(F::zero(), |m, x| m.max(x.abs()));
+    if largest == F::zero() {
+        return F::infinity();
     }
-}
-
-/// Estimate condition number using iterative methods
-#[allow(dead_code)]
-fn estimate_condition_number<F: IntegrateFloat>(matrix: &ArrayView2<F>) -> F {
-    let _n = matrix.nrows();
-
-    // Estimate largest eigenvalue magnitude of A^T * A using power iteration
-    let max_singular_val_sq = estimate_largest_eigenvalue_ata(matrix);
-    let max_singular_val = max_singular_val_sq.sqrt();
-
-    // Estimate smallest eigenvalue magnitude of A^T * A using inverse power iteration
-    let min_singular_val_sq = estimate_smallest_eigenvalue_ata(matrix);
-    let min_singular_val = min_singular_val_sq.sqrt();
-
-    if min_singular_val < F::from_f64(1e-14).expect("Operation failed") {
-        F::from_f64(1e16).expect("Operation failed") // Very large condition number
-    } else {
-        max_singular_val / min_singular_val
-    }
-}
-
-/// Estimate largest eigenvalue of A^T * A using power iteration
-#[allow(dead_code)]
-fn estimate_largest_eigenvalue_ata<F: IntegrateFloat>(matrix: &ArrayView2<F>) -> F {
+    let scaled = matrix.mapv(|x| (x / largest).to_f64().unwrap_or(f64::NAN));
+    // The eigenvalues of [0 A; A' 0] are the singular values of A and their negatives; those of
+    // A'A would lose the ones below the root of the precision.
     let n = matrix.nrows();
-    let max_iterations = 10;
-
-    // Initialize with ones vector
-    let mut v = Array1::<F>::from_elem(n, F::one());
-
-    // Normalize
-    let mut norm = (v.dot(&v)).sqrt();
-    if norm > F::from_f64(1e-14).expect("Operation failed") {
-        v = &v / norm;
+    let mut both = Array2::<f64>::zeros((2 * n, 2 * n));
+    for ((i, j), x) in scaled.indexed_iter() {
+        both[[i, n + j]] = *x;
+        both[[n + j, i]] = *x;
     }
-
-    let mut eigenvalue = F::zero();
-
-    for _ in 0..max_iterations {
-        // Compute A * v
-        let mut av = Array1::<F>::zeros(n);
-        for i in 0..n {
-            for j in 0..n {
-                av[i] += matrix[[i, j]] * v[j];
-            }
-        }
-
-        // Compute A^T * (A * v) = A^T * av
-        let mut atav = Array1::<F>::zeros(n);
-        for i in 0..n {
-            for j in 0..n {
-                atav[i] += matrix[[j, i]] * av[j];
-            }
-        }
-
-        // Compute eigenvalue (Rayleigh quotient)
-        let new_eigenvalue = v.dot(&atav);
-
-        // Normalize atav for next iteration
-        norm = (atav.dot(&atav)).sqrt();
-        if norm > F::from_f64(1e-14).expect("Operation failed") {
-            v = &atav / norm;
-        }
-
-        eigenvalue = new_eigenvalue;
-    }
-
-    eigenvalue.abs()
-}
-
-/// Estimate smallest eigenvalue of A^T * A using simplified approach
-#[allow(dead_code)]
-fn estimate_smallest_eigenvalue_ata<F: IntegrateFloat>(matrix: &ArrayView2<F>) -> F {
-    let n = matrix.nrows();
-
-    // For simplicity, we'll use the minimum diagonal element of A^T * A as a lower bound
-    // This is not exact but gives a reasonable estimate for condition number purposes
-    let mut min_diag = F::from_f64(f64::INFINITY).expect("Operation failed");
-
-    for i in 0..n {
-        let mut diag_elem = F::zero();
-        for k in 0..n {
-            diag_elem += matrix[[k, i]] * matrix[[k, i]];
-        }
-        if diag_elem < min_diag {
-            min_diag = diag_elem;
-        }
-    }
-
-    min_diag.max(F::from_f64(1e-16).expect("Operation failed"))
+    let Ok((values, _)) = scirs2_core::numeric::matrix_functions::symmetric_eigen(&both.view())
+    else {
+        return F::infinity();
+    };
+    let (smallest, largest) = (values[n].max(0.0), values[2 * n - 1]);
+    F::from_f64(largest / smallest).unwrap_or_else(F::infinity)
 }

@@ -4,6 +4,8 @@ use scirs2_core::ndarray::Array2;
 
 use crate::error::{Result, VisionError};
 
+use super::initial_weights;
+
 // ---------------------------------------------------------------------------
 // Conv2D (lightweight implementation for this module)
 // ---------------------------------------------------------------------------
@@ -30,12 +32,7 @@ impl Conv2D {
         let k2 = kernel_size * kernel_size;
         let fan_in = in_channels * k2;
         let scale = (2.0 / fan_in as f64).sqrt();
-        let mut kernel = Array2::zeros((out_channels, in_channels * k2));
-        for i in 0..out_channels {
-            for j in 0..in_channels * k2 {
-                kernel[[i, j]] = ((i * 7 + j * 13 + 5) as f64).sin() * scale;
-            }
-        }
+        let kernel = initial_weights((out_channels, in_channels * k2), scale);
         Self {
             kernel,
             bias: vec![0.0; out_channels],

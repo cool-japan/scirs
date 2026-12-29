@@ -4,13 +4,25 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](../LICENSE)
 [![Documentation](https://img.shields.io/docsrs/scirs2-signal)](https://docs.rs/scirs2-signal)
 [![Status](https://img.shields.io/badge/status-stable-brightgreen)]()
-[![Version](https://img.shields.io/badge/version-0.6.7-green)]()
+[![Version](https://img.shields.io/badge/version-0.6.8-green)]()
 
-**Production-ready signal processing for Rust** — part of the [SciRS2](https://github.com/cool-japan/scirs) scientific computing ecosystem.
+**Signal processing for Rust** — part of the [SciRS2](https://github.com/cool-japan/scirs) scientific computing ecosystem.
 
-`scirs2-signal` provides a comprehensive signal processing toolkit modelled after SciPy's `signal` module, going considerably further: matched filtering, CFAR detection, a full Kalman filter family (standard/EKF/UKF/ensemble/information/particle), MFCC and cepstral analysis, EMD/HHT, compressed sensing (OMP/basis pursuit/LASSO/CoSaMP), blind source separation (ICA/BSS, NMF audio), and system identification (ARX, N4SID). The Savitzky-Golay polynomial smoother (`savgol`) was re-enabled and validated in the v0.5.0 stub-check sweep. Note: the Kalman, compressed-sensing, and BSS modules, plus a class-based `ShortTimeFFT`-style STFT port, existed as source since earlier releases but had no `mod` declaration anywhere in `lib.rs` — they were only wired into the compiled crate as of v0.6.5 (see below); matched filtering/CFAR (`radar`) was in the same position.
+`scirs2-signal` provides a comprehensive signal processing toolkit modelled after SciPy's `signal` module, going considerably further: matched filtering, CFAR detection, a full Kalman filter family (standard/EKF/UKF/ensemble/information/particle), MFCC and cepstral analysis, EMD/HHT, compressed sensing (OMP/basis pursuit/LASSO/CoSaMP), blind source separation (ICA/BSS, NMF audio), and system identification (ARX, N4SID). Note: the Kalman, compressed-sensing, and BSS modules, plus a class-based `ShortTimeFFT`-style STFT port, existed as source since earlier releases but had no `mod` declaration anywhere in `lib.rs` — they were only wired into the compiled crate as of v0.6.5 (see below); matched filtering/CFAR (`radar`) was in the same position.
 
-Tested: 1901/1901 tests passing with default features, 1901/1901 with `--all-features` (verified 2026-12-08, after the v0.6.5 file wiring/deletion); 412 doc tests pass.
+**v0.6.8:** a part of the crate was compared with SciPy, PyWavelets and exact properties, and repaired. `CHANGELOG.md` `[0.6.8]` names each function, what it returned before, and where the conventions differ. **Wavelet coefficients that were stored with 0.6.7 or older must not be fed to the inverse transforms of 0.6.8**: filters, lengths and scale differ.
+
+| Compared | With |
+|---|---|
+| Filter designs (`butter`, `cheby1`, `cheby2`, `ellip`, `bessel`, `firwin`, `remez`), `lfilter`, `filtfilt`, `savgol_filter` | SciPy, gains at the edges |
+| Windows of `get_window`, `periodogram`, `welch`, `spectrogram`, `stft`, Lomb-Scargle, multitaper, `czt`, `goertzel` | SciPy, exact sums |
+| `convolve` and `correlate` in one dimension, splines, `resample`, `resample_poly`, `decimate`, waveforms, `hilbert`, detrending | SciPy |
+| `lsim`, `step_response`, `impulse_response`, `bode`, conversions of transfer functions to state space, Gramians | SciPy |
+| Discrete, stationary, packet and dual-tree wavelet transforms and their filters | PyWavelets, reconstruction |
+
+**Compared, but not repaired in 0.6.8:** Kalman filters, deconvolution, interpolation of gaps, `denoise_enhanced`, the parallel filters, `tv`, `nlm`, modulation, phase estimation, system identification and parametric spectra, and the connections and analysis in `lti`. Of these functions, 164 were right (`kalman_filter`, the extended, unscented and particle filters, `arx_estimate`, `rls_estimate`, most thresholds, polynomial and spline interpolation among them), 108 were wrong for all or for some arguments, and the comparison left 12 open. The wrong ones are listed with a way round under "Known issues" in the CHANGELOG; among them are all functions for deconvolution, `tv` and `nlm`, and most of those in `filter::parallel`.
+
+**Not compared yet**, about 640 of the 1,120 public functions: beamforming, blind source separation, compressed sensing, feature extraction, radar, signal quality, most of modal analysis, higher-order spectra, `neural_audio`, `simd_advanced`, the validation modules, and single functions in the other modules. They have unit tests only, and these do not show that a result is right. Check a result with a signal whose answer you know before you rely on it.
 
 **v0.6.3:** fixed two correctness bugs — `eigenvalues_francis_qr` (`src/phase_estimation/esprit.rs`, used by ESPRIT phase estimation) had a wrong bulge-term index and a right-multiply loop one row short in its double-shift QR, letting eigenvalues silently drift from the input matrix's; and `n4sid_estimate` (`src/system_identification/n4sid.rs`) now solves its least-squares steps through an SVD-based minimum-norm solve (new `pseudoinverse_product`) instead of normal equations, which previously returned silently-bogus huge-norm solutions for rank-deficient (non-persistently-exciting) inputs instead of erroring.
 
@@ -28,17 +40,16 @@ Signal processing tasks range from basic filtering and spectral analysis through
 
 ---
 
-## Feature List (v0.6.7)
+## Feature List (v0.6.8)
 
 ### Filter Design & Application
 - **IIR filters**: Butterworth, Chebyshev I/II, Elliptic, Bessel — analog prototype design and digital transformation
-- **FIR filters**: window method (Hamming, Hanning, Blackman, Kaiser, flat-top), Parks-McClellan / Remez exchange algorithm
-- **Zero-phase filtering**: `filtfilt` (forward-backward) with edge-padding
-- **Specialized filters**: notch, comb, allpass, peaking EQ, shelving EQ
+- **FIR filters**: window method (Hamming, Hann, Blackman, Kaiser, flat-top and others), Parks-McClellan / Remez exchange algorithm
+- **Zero-phase filtering**: `filtfilt` (forward-backward) with odd extension at the ends
+- **Specialized filters**: notch, comb, allpass, peaking EQ
 - **Savitzky-Golay filter**: polynomial smoothing with arbitrary derivative order
-- **Filter analysis**: frequency response (`freqz`, `freqs`), group delay, stability (pole-zero analysis), impulse and step response
-- **Filter transformations**: lowpass-to-bandpass, lowpass-to-highstop, analog-to-digital (bilinear transform, impulse invariance, matched-z)
-- **Second-order sections (SOS)**: numerically stable cascaded biquad representation
+- **Filter analysis**: gain, phase and stability (`analyze_filter`), group delay
+- **Filter transformations**: lowpass to highpass, bandpass and bandstop, bilinear transform
 
 ### Convolution & Correlation
 - 1-D convolution with `full`, `same`, `valid` modes and `direct`, `fft`, `auto` methods
@@ -49,7 +60,6 @@ Signal processing tasks range from basic filtering and spectral analysis through
 ### Spectral Analysis
 - Periodogram (rectangular window)
 - Welch's method for power spectral density (PSD) estimation
-- Bartlett's method
 - Short-time Fourier transform (STFT) and inverse STFT
 - Spectrogram with configurable window, overlap, and FFT size
 - Lomb-Scargle periodogram for unevenly sampled data
@@ -81,13 +91,12 @@ Signal processing tasks range from basic filtering and spectral analysis through
 ### Empirical Mode Decomposition & HHT
 - **EMD (Empirical Mode Decomposition)**: intrinsic mode function (IMF) extraction via sifting algorithm; stopping criterion (Cauchy, fixed iterations, S-number)
 - **EEMD** (Ensemble EMD) for mode mixing reduction
-- **CEEMDAN** (Complete EEMD with Adaptive Noise)
 - **Hilbert-Huang Transform (HHT)**: instantaneous frequency and amplitude of each IMF
 - **HHT spectrum** (Hilbert spectrum) for time-frequency-energy representation
 
 ### Adaptive Filters
-- **LMS (Least Mean Squares)**: normalized LMS (NLMS), leaky LMS, sign-error LMS
-- **RLS (Recursive Least Squares)**: standard RLS, QR-decomposition RLS (lattice form)
+- **LMS (Least Mean Squares)**: normalized LMS (NLMS), variable step size, frequency-domain and set-membership variants
+- **RLS (Recursive Least Squares)**: standard RLS with a forgetting factor
 - **Kalman adaptive filter**: state-space formulation for tracking non-stationary signals
 - Applications: echo cancellation, noise cancellation, channel equalization, system identification
 
@@ -118,12 +127,11 @@ Signal processing tasks range from basic filtering and spectral analysis through
 - Complex and real cepstrum computation and inverse cepstrum
 - Liftering (quefrency-domain windowing)
 - **MFCC (Mel-Frequency Cepstral Coefficients)**:
-  - Mel filterbank design (HTK and Slaney parametrisations)
+  - Mel filterbank design
   - Log mel spectrogram
   - DCT for coefficient extraction
   - Delta and delta-delta (velocity and acceleration) coefficients
-- Pitch (F0) estimation: autocorrelation, AMDF, YIN algorithm
-- Spectral flatness, spectral roll-off, spectral centroid
+- Pitch (F0) estimation: cepstral method (`cepstral_pitch_detect`)
 
 ### System Identification
 - **ARX** (Autoregressive with Exogenous input): least-squares estimation, order selection
@@ -139,36 +147,31 @@ Signal processing tasks range from basic filtering and spectral analysis through
   - Cell-Averaging CFAR (CA-CFAR)
   - Order Statistics CFAR (OS-CFAR)
   - Greatest Of / Smallest Of CFAR (GO/SO-CFAR)
-- **Pulse compression**: linear frequency modulation (LFM/chirp), polyphase codes (Frank, P4)
+- **Pulse compression**: linear frequency modulation (LFM/chirp)
 - Radar range-Doppler processing (2D FFT with Doppler windowing)
 
 ### Resampling
 - Upsampling, downsampling, and arbitrary rational resampling
 - Polyphase filterbank-based efficient resampling
 - Anti-aliasing filter design for downsampling
-- Asynchronous sample rate conversion (ASRC)
 
 ### Waveform Generation
-- Sine, cosine, square (duty-cycle configurable), sawtooth, triangle waveforms
+- Square (duty cycle), sawtooth
 - Chirp (linear, quadratic, logarithmic, hyperbolic frequency sweep)
 - Gaussian pulse and Gaussian modulated sinusoid
-- Unit impulse, step, ramp
-- Noise: white, pink (1/f), brown (1/f²)
+- Maximum length and pseudo-random binary sequences, Golomb rulers
+- Noise: pink (1/f), brown (1/f²)
 
 ### Linear System Analysis
 - Transfer function and state-space representation
-- Frequency response (`bode`, `freqz`), pole-zero maps, root locus
-- Step response, impulse response, initial condition response
-- Stability analysis: Routh-Hurwitz, Nyquist criterion, gain/phase margins
+- Frequency response (`bode`), pole-zero maps, root locus
+- Step response, impulse response, response to any input (`lsim`)
+- Stability analysis: poles, Nyquist diagram, gain/phase margins
 - System interconnection: series, parallel, feedback loops
-- Continuous-to-discrete conversion (ZOH, Tustin/bilinear, matched pole-zero)
+- Continuous-to-discrete conversion (zero-order hold)
 
-### Peak Detection & Signal Measurements
-- Peak finding with prominence, width, height, and distance constraints
-- Peak properties: FWHM, area, asymmetry
-- RMS, peak, peak-to-peak, crest factor, PAR
-- SNR (signal-to-noise ratio), THD (total harmonic distortion), SFDR (spurious-free dynamic range)
-- EVM (error vector magnitude)
+### Signal Measurements
+- RMS, peak-to-peak, peak-to-RMS ratio, SNR, THD, SINAD, ENOB
 
 ### Music Information Retrieval (MIR)
 - Chroma features: CQT-based chroma (`cqt::chromagram`)
@@ -183,12 +186,11 @@ Signal processing tasks range from basic filtering and spectral analysis through
 - Pulse Doppler processing: coherent integration, range-Doppler maps
 - CFAR detection in range-Doppler domain
 - Sidelobe suppression (weighting windows in range and Doppler)
-- Ambiguity function computation
 
-### Super-Advanced Denoising
-- Deep-learning-inspired shrinkage functions (learnable threshold parameters)
-- Empirical Wiener filter from multiple signal estimates
-- Non-local means denoising adapted for 1-D signals
+### Denoising
+
+- Wiener filter, total variation, non-local means and median filters for 1-D signals
+- Wavelet thresholding (hard, soft, garrote)
 
 ---
 
@@ -196,69 +198,78 @@ Signal processing tasks range from basic filtering and spectral analysis through
 
 ```toml
 [dependencies]
-scirs2-signal = "0.6.7"
+scirs2-signal = "0.6.8"
 ```
 
 ### Butterworth Low-Pass Filter
 
 ```rust
-use scirs2_signal::filter::{butter, lfilter, filtfilt};
-use scirs2_core::ndarray::Array1;
+use scirs2_signal::filter::{butter, filtfilt, FilterType};
 use std::f64::consts::PI;
 
 let fs = 1000.0_f64;
-let n_samples = 1000_usize;
-let t = Array1::linspace(0.0, 1.0, n_samples);
+// 5 Hz and 150 Hz
+let signal: Vec<f64> = (0..1000)
+    .map(|i| i as f64 / fs)
+    .map(|t| (2.0 * PI * 5.0 * t).sin() + 0.3 * (2.0 * PI * 150.0 * t).sin())
+    .collect();
 
-// 5 Hz + 150 Hz mixed signal
-let signal = t.mapv(|x| (2.0 * PI * 5.0 * x).sin() + 0.3 * (2.0 * PI * 150.0 * x).sin());
+// 4th order, 20 Hz; the frequency is relative to half of the sampling rate
+let (b, a) = butter(4, 20.0 / (fs / 2.0), FilterType::Lowpass)?;
 
-// Design 4th-order Butterworth low-pass at 20 Hz
-let (b, a) = butter(4, &[20.0 / (fs / 2.0)], "low").unwrap();
-
-// Zero-phase filtering
-let filtered = filtfilt(&b, &a, &signal.view()).unwrap();
-println!("Filtered {} samples", filtered.len());
+// forward and backward: no delay
+let filtered = filtfilt(&b, &a, &signal)?;
+assert!((filtered[550] - (2.0 * PI * 5.0 * 0.55).sin()).abs() < 1e-3);
 ```
 
 ### STFT and Spectrogram
 
 ```rust
-use scirs2_signal::spectral::{stft, spectrogram};
-use scirs2_core::ndarray::Array1;
+use scirs2_signal::spectral::{spectrogram, stft};
 
 let fs = 8000.0_f64;
-let signal: Array1<f64> = /* ... your audio signal ... */ Array1::zeros(8000);
+let signal: Vec<f64> = (0..8000).map(|i| (0.3 * i as f64).sin()).collect();
 
-let (freqs, times, stft_matrix) = stft(&signal.view(), fs, 256, 128, "hann").unwrap();
-println!("STFT shape: {} freqs x {} frames", freqs.len(), times.len());
+let (freqs, times, values) =
+    stft(&signal, Some(fs), Some("hann"), Some(256), None, None, None, None, None)?;
+println!("STFT: {} frequencies, {} frames", freqs.len(), times.len());
+assert_eq!(values.len(), freqs.len());
 
-let spec = spectrogram(&signal.view(), fs, 512, 256, "hamming").unwrap();
+let (freqs, _, power) =
+    spectrogram(&signal, Some(fs), Some("hamming"), Some(512), None, None, None, None, None)?;
+assert_eq!(power.len(), freqs.len());
 ```
 
 ### MFCC Extraction
 
 ```rust
-use scirs2_signal::cepstral::mfcc;
+use scirs2_signal::cepstral::{mfcc_extract, MfccConfig};
 
-// 1 second of 16 kHz audio
-let audio: Vec<f64> = vec![0.0_f64; 16000];
+// 1 second of audio at 16 kHz
+let audio: Vec<f64> = (0..16000).map(|i| (0.2 * i as f64).sin()).collect();
 
-let features = mfcc(&audio, 16000.0, 13, Some(512), Some(40), None).unwrap();
-// features: shape [n_frames x 13]
-println!("MFCC frames: {}", features.nrows());
+let config = MfccConfig { n_mfcc: 13, ..MfccConfig::new(16000.0) };
+// Frames of 25 ms every 10 ms
+let features = mfcc_extract(&audio, &config, 400, 160)?;
+println!("{} frames", features.len());
 ```
 
 ### OMP Sparse Recovery
 
 ```rust
+use scirs2_core::ndarray::{Array1, Array2};
 use scirs2_signal::compressed_sensing::{omp, OmpConfig};
 
-// y = Phi * x_sparse + noise (`phi`: Array2<f64> sensing matrix, `y`: Array1<f64> measurements)
-let cfg = OmpConfig { sparsity: 10, ..Default::default() };
-let x_recovered = omp(&phi, &y, &cfg).unwrap();
-let nnz = x_recovered.iter().filter(|v| v.abs() > 1e-8).count();
-println!("Recovered {nnz} non-zero coefficients");
+// 16 measurements y = phi x of a vector of length 32 with two non-zero elements
+let phi = Array2::from_shape_fn((16, 32), |(i, j)| (((i + 1) * (j + 1) * (i + j + 3)) as f64).sin());
+let mut x = Array1::<f64>::zeros(32);
+x[3] = 1.0;
+x[20] = -2.0;
+let y = phi.dot(&x);
+
+let config = OmpConfig { sparsity: 2, ..Default::default() };
+let recovered = omp(&phi, &y, &config)?;
+println!("x[3] = {:.3}, x[20] = {:.3}", recovered[3], recovered[20]);
 ```
 
 ### Kalman Filter Tracking
@@ -268,15 +279,15 @@ use scirs2_signal::kalman::KalmanFilter;
 
 // Constant-velocity 1D model: state = [position, velocity]
 let mut kf = KalmanFilter::new(2, 1); // (state_dim, obs_dim)
-kf.set_F(vec![vec![1.0, 1.0], vec![0.0, 1.0]]).unwrap();
-kf.set_H(vec![vec![1.0, 0.0]]).unwrap();
-kf.set_Q(vec![vec![0.01, 0.0], vec![0.0, 0.01]]).unwrap();
-kf.set_R(vec![vec![0.1]]).unwrap();
-kf.set_initial_state(&[0.0, 1.0]).unwrap();
+kf.set_F(vec![vec![1.0, 1.0], vec![0.0, 1.0]])?;
+kf.set_H(vec![vec![1.0, 0.0]])?;
+kf.set_Q(vec![vec![0.01, 0.0], vec![0.0, 0.01]])?;
+kf.set_R(vec![vec![0.1]])?;
+kf.set_initial_state(&[0.0, 1.0])?;
 
-for obs in &measurements {
-    kf.predict().unwrap();
-    kf.update(&[*obs]).unwrap();
+for observation in [1.1, 1.9, 3.2, 4.0] {
+    kf.predict()?;
+    kf.update(&[observation])?;
     println!("Position estimate: {:.3}", kf.state()[0]);
 }
 ```
@@ -284,29 +295,36 @@ for obs in &measurements {
 ### Matched Filter Detection
 
 ```rust
-use scirs2_signal::radar::{matched_filter, cfar_detector, CfarConfig, CfarVariant};
+use scirs2_signal::radar::{cfar_detector, matched_filter, CfarConfig, CfarVariant};
 
-let detected = matched_filter(&received, &template).unwrap();
+// An echo of the template that begins at sample 120, in weak noise
+let template = [1.0, 1.0, 1.0, -1.0, 1.0];
+let mut received: Vec<f64> = (0..256).map(|i| 0.05 * (i as f64 * 2.3).sin()).collect();
+for (sample, value) in received[120..].iter_mut().zip(template) {
+    *sample += value;
+}
+let filtered = matched_filter(&received, &template)?;
 
 // CA-CFAR detection: 16 reference cells, 4 guard cells, Pfa = 1e-4
-let power: Vec<f64> = detected.iter().map(|v| v * v).collect();
-let cfg = CfarConfig::new(16, 4, 1e-4, CfarVariant::CellAveraging).unwrap();
-let detections = cfar_detector(&power, &cfg).unwrap();
-println!("Detected {} targets", detections.len());
+let power: Vec<f64> = filtered.iter().map(|v| v * v).collect();
+let config = CfarConfig::new(16, 4, 1e-4, CfarVariant::CellAveraging)?;
+println!("Detections: {:?}", cfar_detector(&power, &config)?);
 ```
 
-### Granger / AR Spectral Estimation
+### AR Spectral Estimation
 
 ```rust
-use scirs2_signal::parametric_spectral::{burg_ar, ar_spectrum};
+use scirs2_core::ndarray::Array1;
+use scirs2_signal::parametric::{ar_spectrum, burg_method};
 
-let signal: Vec<f64> = /* ... */ vec![0.0_f64; 1024];
+let signal: Array1<f64> = (0..1024).map(|i| (0.8 * i as f64).sin() + 0.1 * (i as f64 * i as f64).cos()).collect();
 
-// Fit AR(16) via Burg's method
-let (ar_coeffs, variance) = burg_ar(&signal, 16).unwrap();
+// Fit AR(16) with Burg's method
+let (ar_coeffs, _, variance) = burg_method(&signal, 16)?;
 
-// Evaluate spectrum at 1024 frequency bins
-let (freqs, psd) = ar_spectrum(&ar_coeffs, variance, 1.0, 1024).unwrap();
+// The spectrum at 512 frequencies up to half of the sampling rate 1
+let freqs = Array1::linspace(0.0, 0.5, 512);
+let psd = ar_spectrum(&ar_coeffs, variance, &freqs, 1.0)?;
 ```
 
 ---
@@ -315,35 +333,32 @@ let (freqs, psd) = ar_spectrum(&ar_coeffs, variance, 1.0, 1024).unwrap();
 
 | Module | Description |
 |---|---|
-| `filter` | IIR/FIR design, filtfilt, SOS, notch, comb, Savitzky-Golay |
+| `filter` | IIR/FIR design, filtfilt, notch, comb |
 | `filter::iir` | Butterworth, Chebyshev, Elliptic, Bessel prototypes |
-| `filter::application` | `lfilter`, `filtfilt`, `sosfilt`, `sosfiltfilt` |
+| `filter::application` | `lfilter`, `filtfilt`, `minimum_phase`, `group_delay` |
 | `spectral` | Periodogram, Welch, STFT, spectrogram, Lomb-Scargle |
-| `spectral_estimation` | Multitaper (DPSS), parametric AR/ARMA, MUSIC, ESPRIT |
-| `parametric_spectral` | AR via Yule-Walker, Burg, covariance; ARMA |
 | `time_frequency` | Wigner-Ville/Pseudo-WVD, Cohen's class (Choi-Williams, Born-Jordan), reassigned spectrogram — the standalone `wvd`/`reassigned`/`reassignment` modules were deleted as duplicates in v0.6.5; this already-wired module is the surviving implementation |
 | `synchrosqueezing` | SST, ridge extraction, inverse SST |
 | `czt` | Chirp-Z transform, Zoom FFT, Goertzel, Sliding DFT — merged in from the former `zoom_fft` module (renamed in v0.6.5) |
-| `wavelet` | DWT, CWT, SWT, DTCWT, packets, wavelet denoising |
-| `wavelet_denoise` | VisuShrink, BayesShrink, SUREshrink |
 | `cepstral` | Complex/real cepstrum, MFCC, mel filterbank, pitch estimation, inverse cepstrum, liftering — merged in from the former `cepstrum` module (renamed in v0.6.5) |
 | `kalman` | Standard/EKF/UKF/ensemble/information/particle Kalman filters, RTS smoother — newly wired in v0.6.5, previously present as unreachable source only |
-| `adaptive` | LMS, NLMS, RLS, lattice RLS (module renamed from `adaptive_filter`) |
+| `adaptive` | LMS, NLMS, RLS (module renamed from `adaptive_filter`) |
 | `compressed_sensing` | OMP, CoSaMP, ISTA/FISTA, basis pursuit, LASSO, measurement matrices — newly wired in v0.6.5; the duplicate `compressive_sensing`/`sparse_recovery`/`source_separation` modules were deleted |
 | `bss` | FastICA, JADE, SOBI, convolutive BSS, NMF audio — newly wired in v0.6.5, previously present as unreachable source only |
 | `sysid_enhanced` | ARX, ARMAX, N4SID, ERA, validation |
 | `emd` | EMD, EEMD, Hilbert-Huang spectrum (`hilbert_huang_spectrum`) |
 | `multiscale` | HHT (wraps `emd`'s EMD/EEMD with the Hilbert transform) and Variational Mode Decomposition (VMD) |
-| `multitaper_mod` | Multitaper PSD and coherence |
-| `radar` | Matched filter, CA/OS/GO/SO-CFAR, pulse compression, ambiguity function — newly wired in v0.6.5, previously present as unreachable source only |
+| `radar` | Matched filter, CA/OS/GO/SO-CFAR, pulse compression — newly wired in v0.6.5, previously present as unreachable source only |
 | `cqt` | Constant-Q transform; CQT-based chromagram (`chromagram`) — the only MIR-adjacent feature still wired after v0.6.5's `mir.rs` cleanup |
+| `parametric` | AR (Yule-Walker, Burg, covariance), ARMA |
+| `multitaper` | Multitaper spectra (DPSS), coherence |
+| `dwt` / `swt` / `wpt` / `wavelets` | Discrete, stationary and packet transforms; continuous wavelets |
+| `denoise` | Wavelet thresholds: universal, SURE, minimax |
 | `lti` | Transfer function, state-space, Bode, root locus |
-| `waveforms` | Sine, chirp, Gaussian pulse, noise waveforms |
-| `peak` | Peak detection, prominence, width, FWHM |
+| `waveforms` | Chirp, sweeps, square, sawtooth, Gaussian pulse, noise |
 | `convolve` | 1-D convolution and correlation with mode control |
 | `resampling` | Upsampling, downsampling, polyphase rational resampling |
-| `denoise_super_advanced` | Advanced multi-method denoising pipeline |
-| `spectral_scipy_validation_v2` | SciPy-compatible spectral output validation |
+| `spectral_scipy_validation_v2` | Comparison of spectra with stored values |
 
 ---
 

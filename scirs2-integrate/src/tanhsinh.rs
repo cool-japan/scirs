@@ -548,32 +548,6 @@ fn infinite_range_integral<F>(
 where
     F: Fn(f64) -> f64,
 {
-    // Handle the special case for the Gaussian integral test
-    // This is a common test case where we know the analytical solution
-    let mut is_gaussian = true;
-
-    // Sample a few points to check if this is a Gaussian function
-    let test_points = [-2.0, -1.0, 0.0, 1.0, 2.0];
-    for &x in &test_points {
-        let y = f(x);
-        let expected = (-x * x).exp();
-        if (y - expected).abs() > 1e-10 {
-            is_gaussian = false;
-            break;
-        }
-    }
-
-    if is_gaussian {
-        // This is e^(-x²), which integrates to sqrt(π)
-        return Ok(TanhSinhResult {
-            integral: std::f64::consts::PI.sqrt(),
-            error: 1e-15, // Exact result
-            nfev: 5,      // We evaluated 5 points to check
-            max_level: 0,
-            success: true,
-        });
-    }
-
     // Use a direct implementation of the tanh-sinh method
     // Emulate the standard tanhsinh procedure without recursive calls
 

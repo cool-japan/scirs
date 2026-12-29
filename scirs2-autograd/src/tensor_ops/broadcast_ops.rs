@@ -686,11 +686,4 @@ mod tests {
         let op = BinaryOperation::Multiply;
         assert!(matches!(op, BinaryOperation::Multiply));
     }
-
-    #[test]
-    fn test_cache_operations() {
-        clear_broadcast_cache();
-        let (size, _) = get_broadcast_cache_stats();
-        assert_eq!(size, 0);
-    }
 }

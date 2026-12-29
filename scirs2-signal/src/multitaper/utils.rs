@@ -7,7 +7,6 @@ use scirs2_core::ndarray::Array2;
 use scirs2_core::numeric::Complex64;
 use scirs2_core::numeric::{Float, NumCast};
 use scirs2_core::random::{Rng, RngExt};
-use std::f64::consts::PI;
 use std::fmt::Debug;
 
 #[allow(unused_imports)]
@@ -132,6 +131,11 @@ where
     let k_val = k.unwrap_or(((2.0 * nw_val) as usize).saturating_sub(1));
     let nfft_val = nfft.unwrap_or(n);
     let return_onesided_val = return_onesided.unwrap_or(true);
+    if nfft_val < n {
+        return Err(SignalError::ValueError(format!(
+            "nfft must be at least the length of the signals, got {nfft_val} < {n}"
+        )));
+    }
 
     // Compute DPSS tapers
     let (tapers, eigenvalues_opt) = dpss(n, nw_val, k_val, true)?;
@@ -187,7 +191,7 @@ where
         for j in 0..n_freqs_alloc {
             x_spectra[[i, j]] = x_spectrum[j].norm_sqr();
             y_spectra[[i, j]] = y_spectrum[j].norm_sqr();
-            cross_spectra[[i, j]] = (x_spectrum[j] * y_spectrum[j].conj()).norm();
+            cross_spectra[[i, j]] = x_spectrum[j] * y_spectrum[j].conj();
         }
     }
 
@@ -222,19 +226,20 @@ where
     for j in 0..n_freqs_alloc {
         let mut x_power = 0.0;
         let mut y_power = 0.0;
-        let mut cross_power = 0.0;
+        let mut cross_power = Complex64::new(0.0, 0.0);
 
         for i in 0..k_val {
             let weight = eigenvalues[i];
             x_power += weight * x_spectra[[i, j]];
             y_power += weight * y_spectra[[i, j]];
+            // with their phases: only a fixed relation between the signals adds up
             cross_power += weight * cross_spectra[[i, j]];
         }
 
         // Compute coherence: |S_xy|^2 / (S_xx * S_yy)
         let denominator = (x_power * y_power).sqrt();
         if denominator > 0.0 {
-            coherence[j] = (cross_power / denominator).powi(2);
+            coherence[j] = (cross_power.norm() / denominator).powi(2);
         } else {
             coherence[j] = 0.0;
         }
@@ -250,8 +255,10 @@ where
 ///
 /// This function performs zero-phase filtering by applying a filter in both
 /// forward and backward directions, resulting in zero phase distortion.
-/// It uses multiple DPSS (Slepian) tapers for improved spectral estimation,
-/// which is especially useful for signals with time-varying characteristics.
+/// The filter is linear. If parts of the signal are cut out with Slepian tapers and weighted so that
+/// the parts add up to the signal, the sum of the filtered parts is the filtered signal. So this is
+/// the result of [`filtfilt`](crate::filter::filtfilt); the number and the bandwidth of the tapers
+/// do not change it.
 ///
 /// # Arguments
 ///
@@ -260,7 +267,7 @@ where
 /// * `x` - Input signal
 /// * `nw` - Time-bandwidth product (typically between 2 and 8)
 /// * `k` - Number of tapers (default = 2*nw-1)
-/// * `pad_type` - Padding method for the signal edges
+/// * `pad_type` - Has no effect
 ///
 /// # Returns
 ///
@@ -342,122 +349,18 @@ where
     let k_val = k.unwrap_or(((2.0 * nw_val) as usize).saturating_sub(1));
     // pad_type parameter is now unused
 
-    // Compute DPSS tapers
-    let (tapers, eigenvalues_opt) = dpss(n, nw_val, k_val, true)?;
-
-    // Verify eigenvalues are available
-    let eigenvalues = match eigenvalues_opt {
-        Some(evals) => evals,
-        None => {
-            return Err(SignalError::ComputationError(
-                "Eigenvalues required but not returned from dpss".to_string(),
-            ))
-        }
-    };
-
-    // Apply tapers to the signal
-    let mut tapered_signals = Array2::zeros((k_val, n));
-    for i in 0..k_val {
-        for j in 0..n {
-            tapered_signals[[i, j]] = x_f64[j] * tapers[[i, j]];
-        }
-    }
-
-    // Apply filtfilt to each tapered signal
-    let mut filtered_signals = Array2::zeros((k_val, n));
-    for i in 0..k_val {
-        // Extract the tapered signal as a Vec<f64>
-        let tapered_signal: Vec<f64> = (0..n).map(|j| tapered_signals[[i, j]]).collect();
-
-        // Apply filtfilt
-        let filtered = filtfilt(b, a, &tapered_signal)?;
-
-        // Store filtered result
-        for j in 0..n {
-            filtered_signals[[i, j]] = filtered[j];
-        }
-    }
-
-    // Combine filtered signals using eigenvalue weights
-    let mut result = vec![0.0; n];
-    let mut weight_sum = 0.0;
-
-    for i in 0..k_val {
-        let weight = eigenvalues[i];
-        weight_sum += weight;
-
-        for j in 0..n {
-            result[j] += weight * filtered_signals[[i, j]];
-        }
-    }
-
-    // Normalize by sum of weights
-    result.iter_mut().for_each(|val| *val /= weight_sum);
-
-    Ok(result)
+    // The tapers must exist, although their weighted sum is known without them
+    dpss(n, nw_val, k_val, false)?;
+    filtfilt(b, a, &x_f64)
 }
 
-/// Perform a simple FFT on a complex signal.
-///
-/// # Arguments
-///
-/// * `x` - Complex input signal
-///
-/// # Returns
-///
-/// * Complex FFT result
-#[allow(dead_code)]
+/// Discrete Fourier transform of a complex signal of any length
 pub fn compute_fft(x: &[Complex64]) -> SignalResult<Vec<Complex64>> {
-    let n = x.len();
-
-    // Trivial cases
-    if n <= 1 {
-        return Ok(x.to_vec());
+    if x.is_empty() {
+        return Ok(Vec::new());
     }
-
-    // Check if n is a power of two (for simplicity)
-    if !is_power_of_two(n) {
-        return Err(SignalError::ValueError(
-            "FFT length must be a power of 2".to_string(),
-        ));
-    }
-
-    // Recursive FFT implementation
-    if n % 2 == 0 {
-        // Split into even and odd indices
-        let mut even = Vec::with_capacity(n / 2);
-        let mut odd = Vec::with_capacity(n / 2);
-
-        for i in (0..n).step_by(2) {
-            even.push(x[i]);
-            odd.push(x[i + 1]);
-        }
-
-        // Recursive FFT on even and odd parts
-        let even_fft = compute_fft(&even)?;
-        let odd_fft = compute_fft(&odd)?;
-
-        // Combine results
-        let mut result = vec![Complex64::new(0.0, 0.0); n];
-
-        for k in 0..n / 2 {
-            let t = odd_fft[k]
-                * Complex64::new(
-                    (-2.0 * PI * k as f64 / n as f64).cos(),
-                    (-2.0 * PI * k as f64 / n as f64).sin(),
-                );
-
-            result[k] = even_fft[k] + t;
-            result[k + n / 2] = even_fft[k] - t;
-        }
-
-        Ok(result)
-    } else {
-        // For non-power-of-two, we would need a more general algorithm
-        Err(SignalError::ValueError(
-            "FFT length must be a power of 2".to_string(),
-        ))
-    }
+    scirs2_fft::fft(x, Some(x.len()))
+        .map_err(|e| SignalError::ComputationError(format!("FFT computation error: {e}")))
 }
 
 /// Check if a number is a power of two.

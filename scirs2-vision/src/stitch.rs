@@ -734,12 +734,12 @@ fn invert_3x3(m: &Array2<f64>) -> Result<Array2<f64>> {
     let h = m[[2, 1]];
     let k = m[[2, 2]];
 
-    let det = a * (e * k - f * h) - b * (d * k - f * g) + c * (d * h - e * g);
-    if det.abs() < 1e-15 {
+    let Some(det) = scirs2_core::numeric::small_matrix::det3([[a, b, c], [d, e, f], [g, h, k]])
+    else {
         return Err(VisionError::OperationError(
             "Homography matrix is singular (determinant ≈ 0)".to_string(),
         ));
-    }
+    };
 
     let inv_det = 1.0 / det;
     let mut inv = Array2::<f64>::zeros((3, 3));
@@ -828,112 +828,11 @@ fn translation_3x3(tx: f64, ty: f64) -> Array2<f64> {
     t
 }
 
-/// Find the right singular vector corresponding to the smallest singular value
-/// of an `m×n` matrix A (given as a flat row-major slice) using the power /
-/// inverse power method on AᵀA.
-///
-/// This is a pure-Rust substitute for a full SVD, suitable for the 2n×9 matrix
-/// arising in DLT homography estimation.
+/// The right singular vector of the smallest singular value of an m×n matrix (by rows)
 fn svd_smallest_right_singular(a: &[f64], m: usize, n: usize) -> Result<Vec<f64>> {
-    // Build AᵀA (n×n)
-    let mut ata = vec![0.0f64; n * n];
-    for i in 0..m {
-        for j in 0..n {
-            for k in 0..n {
-                ata[j * n + k] += a[i * n + j] * a[i * n + k];
-            }
-        }
-    }
-
-    // Find smallest eigenvector via inverse power iteration with shift
-    // We subtract λ_max * I so that the smallest eigenvalue becomes the
-    // most negative (easiest to deflect towards).
-    // Use plain power iteration first to estimate λ_max
-    let lambda_max = power_iteration(&ata, n, 200)?;
-
-    // Shift: AᵀA - λ_max * I — we want eigenvector of shifted matrix for max eigenvalue
-    // (which corresponds to the smallest eigenvalue of AᵀA)
-    let mut ata_shifted = ata.clone();
-    for i in 0..n {
-        ata_shifted[i * n + i] -= lambda_max;
-    }
-
-    // Power iteration on negative-shifted matrix finds the most-negative eigenvalue
-    // which is the smallest (most negative relative to λ_max) of AᵀA
-    let v = power_iteration_vector(&ata_shifted, n, 500)?;
-    Ok(v)
-}
-
-/// Power iteration to estimate the dominant (largest magnitude) eigenvalue of
-/// a symmetric n×n matrix (flat row-major).
-fn power_iteration(a: &[f64], n: usize, iters: usize) -> Result<f64> {
-    let mut v = vec![1.0f64; n];
-    normalise_vec(&mut v);
-    let mut lambda = 0.0f64;
-
-    for _ in 0..iters {
-        let mut w = vec![0.0f64; n];
-        for i in 0..n {
-            for j in 0..n {
-                w[i] += a[i * n + j] * v[j];
-            }
-        }
-        lambda = dot(&v, &w);
-        let norm = dot(&w, &w).sqrt();
-        if norm < 1e-15 {
-            break;
-        }
-        for x in &mut w {
-            *x /= norm;
-        }
-        v = w;
-    }
-
-    Ok(lambda)
-}
-
-/// Power iteration returning the dominant eigenvector.
-fn power_iteration_vector(a: &[f64], n: usize, iters: usize) -> Result<Vec<f64>> {
-    // Initialise with all-ones + slight perturbation
-    let mut v: Vec<f64> = (0..n).map(|i| 1.0 + i as f64 * 0.01).collect();
-    normalise_vec(&mut v);
-
-    for _ in 0..iters {
-        let mut w = vec![0.0f64; n];
-        for i in 0..n {
-            for j in 0..n {
-                w[i] += a[i * n + j] * v[j];
-            }
-        }
-        let norm = dot(&w, &w).sqrt();
-        if norm < 1e-15 {
-            break;
-        }
-        for x in &mut w {
-            *x /= norm;
-        }
-        // Check convergence
-        let diff: f64 = v.iter().zip(w.iter()).map(|(a, b)| (a - b).abs()).sum();
-        v = w;
-        if diff < 1e-12 {
-            break;
-        }
-    }
-
-    Ok(v)
-}
-
-fn normalise_vec(v: &mut [f64]) {
-    let norm = dot(v, v).sqrt();
-    if norm > 1e-15 {
-        for x in v.iter_mut() {
-            *x /= norm;
-        }
-    }
-}
-
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+    let a = scirs2_core::ndarray::ArrayView2::from_shape((m, n), a)
+        .map_err(|e| VisionError::OperationError(format!("DLT matrix: {e}")))?;
+    Ok(crate::null_vector::null_vector(&a)?.to_vec())
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────────

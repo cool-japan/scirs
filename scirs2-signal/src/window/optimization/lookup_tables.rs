@@ -197,7 +197,8 @@ impl WindowLookupTable {
         let mut key = format!("{}_{}_sym{}", window_type, length, symmetric);
 
         for (i, &param) in parameters.iter().enumerate() {
-            key.push_str(&format!("_p{}_{:.6}", i, param));
+            // All digits: a rounded parameter would return the window of another one
+            key.push_str(&format!("_p{i}_{param:?}"));
         }
 
         key
@@ -341,90 +342,22 @@ pub mod cached_windows {
     }
 }
 
-/// Interpolated window generation for arbitrary lengths
+/// Window of any length from the global table
 ///
-/// For lengths not in the cache, interpolate between cached windows
+/// The window is computed if the table does not hold it; nothing is interpolated between other
+/// lengths, which would only give the first digits.
 pub fn interpolated_window(
     window_type: &str,
     target_length: usize,
     parameters: &[f64],
     symmetric: bool,
 ) -> SignalResult<Vec<f64>> {
-    if target_length <= 16 {
-        // For small windows, compute directly
-        return WindowLookupTable::global().get_or_compute_window(
-            window_type,
-            target_length,
-            parameters,
-            symmetric,
-        );
-    }
-
-    // Find nearest power-of-2 lengths in cache
-    let lower_length = (target_length as f64).log2().floor().exp2() as usize;
-    let upper_length = (target_length as f64).log2().ceil().exp2() as usize;
-
-    if lower_length == upper_length {
-        // Exact power of 2
-        return WindowLookupTable::global().get_or_compute_window(
-            window_type,
-            target_length,
-            parameters,
-            symmetric,
-        );
-    }
-
-    // Get windows at lower and upper lengths
-    let lower_window = WindowLookupTable::global().get_or_compute_window(
+    WindowLookupTable::global().get_or_compute_window(
         window_type,
-        lower_length,
+        target_length,
         parameters,
         symmetric,
-    )?;
-    let upper_window = WindowLookupTable::global().get_or_compute_window(
-        window_type,
-        upper_length,
-        parameters,
-        symmetric,
-    )?;
-
-    // Interpolate to target length
-    interpolate_window(&lower_window, &upper_window, target_length)
-}
-
-/// Interpolate between two windows to create window of target length
-fn interpolate_window(
-    lower_window: &[f64],
-    upper_window: &[f64],
-    target_length: usize,
-) -> SignalResult<Vec<f64>> {
-    let mut result = Vec::with_capacity(target_length);
-
-    for i in 0..target_length {
-        let normalized_pos = i as f64 / (target_length - 1) as f64;
-
-        // Sample from lower window
-        let lower_idx = (normalized_pos * (lower_window.len() - 1) as f64).round() as usize;
-        let lower_idx = lower_idx.min(lower_window.len() - 1);
-        let lower_val = lower_window[lower_idx];
-
-        // Sample from upper window
-        let upper_idx = (normalized_pos * (upper_window.len() - 1) as f64).round() as usize;
-        let upper_idx = upper_idx.min(upper_window.len() - 1);
-        let upper_val = upper_window[upper_idx];
-
-        // Linear interpolation weight
-        let lower_len = lower_window.len() as f64;
-        let upper_len = upper_window.len() as f64;
-        let target_len = target_length as f64;
-
-        let weight = (target_len - lower_len) / (upper_len - lower_len);
-        let interpolated = lower_val * (1.0 - weight) + upper_val * weight;
-
-        result.push(interpolated);
-    }
-
-    Ok(result)
+    )
 }
 
 /// Benchmark lookup table performance

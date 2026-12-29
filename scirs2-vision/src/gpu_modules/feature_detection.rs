@@ -93,11 +93,10 @@ extern "C" __global__ void gradient_magnitude(
             r#"
 @group(0) @binding(0) var<storage, read> grad_x: array<f32>;
 @group(0) @binding(1) var<storage, read> grad_y: array<f32>;
-@group(0) @binding(2) var<storage, write> magnitude: array<f32>;
+@group(0) @binding(2) var<storage, read_write> magnitude: array<f32>;
 @group(0) @binding(3) var<uniform> size: u32;
 
 @compute @workgroup_size(256)
-#[allow(dead_code)]
 fn gradient_magnitude(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let idx = global_id.x;
     if (idx >= size) {
@@ -237,11 +236,10 @@ extern "C" __global__ void element_wise_multiply(
             r#"
 @group(0) @binding(0) var<storage, read> a: array<f32>;
 @group(0) @binding(1) var<storage, read> b: array<f32>;
-@group(0) @binding(2) var<storage, write> output: array<f32>;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
 @group(0) @binding(3) var<uniform> size: u32;
 
 @compute @workgroup_size(256)
-#[allow(dead_code)]
 fn element_wise_multiply(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let idx = global_id.x;
     if (idx >= size) {
@@ -347,13 +345,12 @@ extern "C" __global__ void harris_response(
 @group(0) @binding(0) var<storage, read> sxx: array<f32>;
 @group(0) @binding(1) var<storage, read> syy: array<f32>;
 @group(0) @binding(2) var<storage, read> sxy: array<f32>;
-@group(0) @binding(3) var<storage, write> response: array<f32>;
+@group(0) @binding(3) var<storage, read_write> response: array<f32>;
 @group(0) @binding(4) var<uniform> k: f32;
 @group(0) @binding(5) var<uniform> threshold: f32;
 @group(0) @binding(6) var<uniform> size: u32;
 
 @compute @workgroup_size(256)
-#[allow(dead_code)]
 fn harris_response(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let idx = global_id.x;
     if (idx >= size) {

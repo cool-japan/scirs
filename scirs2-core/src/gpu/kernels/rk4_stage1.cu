@@ -22,14 +22,11 @@ extern "C" __global__ void rk4_stage1(
     if (idx >= n) return;
     
     // For RK4 stage 1: k1 = h * f(t, y)
-    // Since we don't have the actual ODE function here, we'll implement
-    // a placeholder that can be extended for specific ODE systems
     
     // Load y value with coalesced memory access
     const double y_val = y[idx];
     
-    // Placeholder ODE function: dy/dt = -y (exponential decay)
-    // In practice, this would be replaced with the actual ODE function
+    // The right-hand side is fixed: dy/dt = -y
     const double dydt = -y_val;
     
     // Compute k1 = h * f(t, y)
@@ -54,7 +51,7 @@ extern "C" __global__ void rk4_stage1_f32(
     if (idx >= n) return;
     
     const float y_val = y[idx];
-    const float dydt = -y_val;  // Placeholder ODE function
+    const float dydt = -y_val;
     const float k1_val = h * dydt;
     
     k1[idx] = k1_val;

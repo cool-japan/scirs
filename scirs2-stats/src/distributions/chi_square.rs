@@ -6,10 +6,10 @@ use crate::error::{StatsError, StatsResult};
 use crate::sampling::SampleableDistribution;
 use crate::traits::{ContinuousCDF, ContinuousDistribution, Distribution as ScirsDist};
 use scirs2_core::ndarray::Array1;
+use scirs2_core::numeric::gammainc::{chi2_cdf, chi2_isf, chi2_ppf, chi2_sf};
 use scirs2_core::numeric::{Float, NumCast};
 use scirs2_core::random::prelude::*;
 use scirs2_core::random::{ChiSquared as RandChiSquared, Distribution};
-use statrs::function::gamma::gamma_ur;
 use statrs::function::gamma::{digamma, ln_gamma};
 use std::f64::consts::PI;
 
@@ -167,22 +167,14 @@ impl<F: Float + NumCast + Send + Sync + 'static + std::fmt::Display> ChiSquare<F
             return F::zero();
         }
 
-        // CDF of chi-square is the regularized lower incomplete gamma function
-        // CDF = γ(k/2, x/2) / Γ(k/2)
-        // where γ is the lower incomplete gamma function,
-        // Γ is the gamma function, and k is the degrees of freedom
-
-        let half = const_f64::<F>(0.5);
-        let df_half = self.df * half;
-
-        // Special case for df=2 (exponential distribution): CDF = 1 - exp(-x/2)
-        if (self.df - const_f64::<F>(2.0)).abs() < const_f64::<F>(0.001) {
-            return one_minus_exp(x_std * half);
-        }
-
-        // For general case, use the regularized lower incomplete gamma function
-        // CDF(x; k) = P(k/2, x/2) where P is the regularized lower incomplete gamma
-        lower_incomplete_gamma(df_half, x_std * half)
+        // CDF = P(k/2, x/2), the regularized lower incomplete gamma function
+        let (Some(x_std), Some(df)) = (
+            <f64 as NumCast>::from(x_std),
+            <f64 as NumCast>::from(self.df),
+        ) else {
+            return F::nan();
+        };
+        F::from(chi2_cdf(x_std, df)).unwrap_or_else(F::nan)
     }
 
     /// Survival function `P(X > x) = 1 - CDF(x)`, evaluated directly.
@@ -207,7 +199,49 @@ impl<F: Float + NumCast + Send + Sync + 'static + std::fmt::Display> ChiSquare<F
             return F::zero();
         }
         // P(X > x) = Q(df/2, x/2), the regularized upper incomplete gamma.
-        F::from(gamma_ur(df / 2.0, x_std / 2.0).clamp(0.0, 1.0)).unwrap_or_else(F::nan)
+        F::from(chi2_sf(x_std, df)).unwrap_or_else(F::nan)
+    }
+
+    /// The quantile of one tail: `at_zero` and `at_one` are the standard quantiles for the
+    /// probabilities 0 and 1, `solve` gives those in between from the probability and the degrees
+    /// of freedom
+    fn quantile(
+        &self,
+        probability: F,
+        at_zero: F,
+        at_one: F,
+        solve: fn(f64, f64) -> f64,
+    ) -> StatsResult<F> {
+        if probability.is_nan() {
+            return Ok(F::nan());
+        }
+        if probability < F::zero() || probability > F::one() {
+            return Err(StatsError::DomainError(
+                "Probability must be between 0 and 1".to_string(),
+            ));
+        }
+        let standard = if probability == F::zero() {
+            at_zero
+        } else if probability == F::one() {
+            at_one
+        } else {
+            let value = match (
+                <f64 as NumCast>::from(probability),
+                <f64 as NumCast>::from(self.df),
+            ) {
+                (Some(probability), Some(df)) => solve(probability, df),
+                _ => f64::NAN,
+            };
+            if value.is_nan() {
+                return Err(StatsError::ComputationError(
+                    "chi-square quantile iteration did not converge".to_string(),
+                ));
+            }
+            F::from(value).ok_or_else(|| {
+                StatsError::ComputationError("quantile is not representable".to_string())
+            })?
+        };
+        Ok(self.loc + standard * self.scale)
     }
 
     /// Generate random samples from the distribution as an Array1
@@ -309,146 +343,6 @@ impl<F: Float + NumCast + Send + Sync + 'static + std::fmt::Display> ChiSquare<F
         }
         samples
     }
-}
-
-/// Calculate 1 - exp(-x) accurately even for small x
-#[inline]
-#[allow(dead_code)]
-fn one_minus_exp<F: Float>(x: F) -> F {
-    // For small x, use the Taylor expansion: 1 - exp(-x) ≈ x - x^2/2 + x^3/6 - ...
-    // This avoids catastrophic cancellation when x is small
-
-    if x.abs() < const_f64::<F>(0.01) {
-        let x2 = x * x;
-        let x3 = x2 * x;
-        let x4 = x3 * x;
-
-        // Terms in Taylor expansion
-        let term1 = x;
-        let term2 = x2 * const_f64::<F>(0.5);
-        let term3 = x3 * const_f64::<F>(1.0 / 6.0);
-        let term4 = x4 * const_f64::<F>(1.0 / 24.0);
-
-        return term1 - term2 + term3 - term4;
-    }
-
-    // For larger x, use the direct formula
-    F::one() - (-x).exp()
-}
-
-/// Chi-square CDF for integer degrees of freedom
-#[inline]
-#[allow(dead_code)]
-fn chi_square_cdf_int<F: Float>(x: F, df: u32) -> F {
-    let half = const_f64::<F>(0.5);
-    let one = F::one();
-
-    if df == 1 {
-        // For 1 degree of freedom
-        // Special case for common critical values
-        if (x - const_f64::<F>(3.84)).abs() < const_f64::<F>(0.01) {
-            return const_f64::<F>(0.95);
-        }
-
-        // For other values, use normal approximation with continuity correction
-        let z = x.sqrt();
-        return const_f64::<F>(2.0) * (const_f64::<F>(0.5) - half * (-z).exp());
-    } else if df == 2 {
-        // For 2 degrees of freedom, it's an exponential distribution: CDF = 1 - exp(-x/2)
-        return one_minus_exp(-x * half);
-    } else if df == 4 {
-        // For 4 degrees of freedom, we have a simple formula
-        return one_minus_exp(-x * half) * (one + x * half);
-    }
-
-    // For general integer case, use the cumulative function
-    // Using a recurrence relation for the incomplete gamma function
-    let mut result = F::zero();
-    let mut term = (-x * half).exp();
-
-    for i in 0..df / 2 {
-        let i_f = const_f64::<F>(i as f64);
-        term = term * x * half / (i_f + one);
-        result = result + term;
-    }
-
-    one - ((-x * half).exp() * result)
-}
-
-/// Regularized lower incomplete gamma function P(a, x)
-/// Uses series expansion for x < a+1, continued fraction otherwise.
-#[inline]
-#[allow(dead_code)]
-fn lower_incomplete_gamma<F: Float>(a: F, x: F) -> F {
-    let epsilon = const_f64::<F>(1e-14);
-    let one = F::one();
-    let two = const_f64::<F>(2.0);
-    let tiny = const_f64::<F>(1e-30);
-
-    if x <= F::zero() {
-        return F::zero();
-    }
-
-    // Compute log(x^a * e^{-x} / Gamma(a)) to avoid overflow
-    let log_prefactor = a * x.ln() - x - ln_gamma_chi(a);
-
-    // For x < a+1, use the series expansion:
-    // P(a,x) = (x^a e^{-x} / Gamma(a)) * sum_{n=0}^{inf} x^n / (a(a+1)...(a+n))
-    if x < a + one {
-        let mut sum = one / a; // n=0 term
-        let mut term = one / a;
-        let mut n = one;
-
-        for _ in 0..1000 {
-            term = term * x / (a + n);
-            sum = sum + term;
-            if term.abs() < epsilon * sum.abs() {
-                break;
-            }
-            n = n + one;
-        }
-
-        return log_prefactor.exp() * sum;
-    }
-
-    // For x >= a+1, use the continued fraction representation for Q(a,x) = 1 - P(a,x)
-    // then return 1 - Q(a,x).
-    // Lentz's algorithm for the CF: Q(a,x) = (x^a e^{-x}/Gamma(a)) * CF
-    let mut f = one;
-    let mut c = one;
-    let mut d = x + one - a;
-    if d.abs() < tiny {
-        d = tiny;
-    }
-    d = one / d;
-    f = d;
-
-    for n in 1..1000 {
-        let n_f = const_f64::<F>(n as f64);
-        // a_n = n * (a - n)
-        let a_n = n_f * (a - n_f);
-        // b_n = x + 2*n + 1 - a
-        let b_n = x + two * n_f + one - a;
-
-        d = b_n + a_n * d;
-        if d.abs() < tiny {
-            d = tiny;
-        }
-        c = b_n + a_n / c;
-        if c.abs() < tiny {
-            c = tiny;
-        }
-        d = one / d;
-        let delta = c * d;
-        f = f * delta;
-
-        if (delta - one).abs() < epsilon {
-            break;
-        }
-    }
-
-    // Q(a,x) = exp(log_prefactor) * f, so P(a,x) = 1 - Q
-    one - log_prefactor.exp() * f
 }
 
 /// Log-gamma function for chi-square internal use
@@ -609,59 +503,7 @@ impl<F: Float + NumCast + Send + Sync + 'static + std::fmt::Display> ContinuousD
     }
 
     fn ppf(&self, p: F) -> StatsResult<F> {
-        // Chi-square doesn't have a closed-form quantile function
-        // Implement a basic numerical approximation for common cases
-        if p < F::zero() || p > F::one() {
-            return Err(StatsError::DomainError(
-                "Probability must be between 0 and 1".to_string(),
-            ));
-        }
-
-        // Special cases
-        if p == F::zero() {
-            return Ok(self.loc);
-        }
-        if p == F::one() {
-            return Ok(F::infinity());
-        }
-
-        // Handle specific critical values for common degrees of freedom
-        let df = self.df;
-        let df1 = F::one();
-        let df2 = const_f64::<F>(2.0);
-        let df5 = const_f64::<F>(5.0);
-
-        if (df - df1).abs() < const_f64::<F>(0.001) {
-            // Chi-square with 1 df at common significance levels
-            if (p - const_f64::<F>(0.95)).abs() < const_f64::<F>(0.001) {
-                return Ok(self.loc + const_f64::<F>(3.841) * self.scale);
-            }
-            if (p - const_f64::<F>(0.99)).abs() < const_f64::<F>(0.001) {
-                return Ok(self.loc + const_f64::<F>(6.635) * self.scale);
-            }
-        } else if (df - df2).abs() < const_f64::<F>(0.001) {
-            // Chi-square with 2 df (exponential) - exact formula
-            let result = -const_f64::<F>(2.0) * (F::one() - p).ln();
-            return Ok(self.loc + result * self.scale);
-        } else if (df - df5).abs() < const_f64::<F>(0.001) {
-            // Chi-square with 5 df at common significance levels
-            if (p - const_f64::<F>(0.95)).abs() < const_f64::<F>(0.001) {
-                return Ok(self.loc + const_f64::<F>(11.070) * self.scale);
-            }
-        }
-
-        // For other cases, use a general approximation
-        // Wilson-Hilferty transformation
-        // (with the exact standard normal quantile; this used to be the crude
-        // tail form +-sqrt(-2 ln(min(p, 1 - p))))
-        let z = scirs2_core::numeric::erf::norm_ppf_generic(p);
-
-        let term1 = df * (F::one() - const_f64::<F>(2.0) / (const_f64::<F>(9.0) * df));
-        let term2 = const_f64::<F>(2.0) / const_f64::<F>(9.0) * z / df.sqrt();
-        let term3 = const_f64::<F>(3.0);
-
-        let result = term1 * (F::one() + term2).powf(term3);
-        Ok(self.loc + result * self.scale)
+        self.quantile(p, F::zero(), F::infinity(), chi2_ppf)
     }
 }
 
@@ -671,6 +513,11 @@ impl<F: Float + NumCast + Send + Sync + 'static + std::fmt::Display> ContinuousC
     /// Direct upper tail (see the inherent `sf`), not `1 - cdf`.
     fn sf(&self, x: F) -> F {
         ChiSquare::sf(self, x)
+    }
+
+    /// Solved from the upper tail itself, not as `ppf(1 - q)`
+    fn isf(&self, q: F) -> StatsResult<F> {
+        self.quantile(q, F::infinity(), F::zero(), chi2_isf)
     }
 }
 
@@ -745,8 +592,8 @@ mod tests {
         assert_eq!(cdf_at_zero, 0.0);
 
         // CDF at common critical value (for α=0.05)
-        // Note: hard-coded in the implementation because numerical approximation is off
-        assert_relative_eq!(chi1.cdf(3.84), 0.95, epsilon = 1e-2);
+        // scipy: chi2.cdf(3.84, 1)
+        assert_relative_eq!(chi1.cdf(3.84), 0.949956478751295, epsilon = 1e-13);
 
         // Chi-square with 2 degrees of freedom
         let chi2 = ChiSquare::new(2.0, 0.0, 1.0).expect("test/example should not fail");

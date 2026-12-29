@@ -123,7 +123,8 @@ pub struct WaveletEnergy {
 /// // Arrange the coefficients in a visually informative layout
 /// let arranged = arrange_coefficients_2d(&decomp);
 ///
-/// // The arranged array has the same shape as the original image
+/// // The arranged array has the same shape as the original image for the Haar wavelet; longer filters
+/// // have more coefficients, whose places are padded with zeros
 /// assert_eq!(arranged.shape(), image.shape());
 /// ```
 #[allow(dead_code)]
@@ -228,7 +229,8 @@ pub fn arrange_multilevel_coefficients_2d(
 
     for (level_idx, (lh, hl, hh)) in decomposition.details.iter().enumerate() {
         let (rows, cols) = current.dim();
-        if lh.dim() != (rows, cols) || hl.dim() != (rows, cols) || hh.dim() != (rows, cols) {
+        let (height, width) = lh.dim();
+        if hl.dim() != lh.dim() || hh.dim() != lh.dim() || height > rows || width > cols {
             return Err(SignalError::DimensionMismatch(format!(
                 "Level {level_idx} detail shape {:?}/{:?}/{:?} does not match \
                  accumulated approximation shape {:?}",
@@ -239,16 +241,17 @@ pub fn arrange_multilevel_coefficients_2d(
             )));
         }
 
-        let mut next = Array2::zeros((rows * 2, cols * 2));
+        // The approximation is the larger part for filters longer than 2, and for odd sizes. The
+        // places beside the smaller details stay zero, as in `coeffs_to_array` of PyWavelets.
+        let mut next = Array2::zeros((rows + height, cols + width));
         // LL (approximation accumulated so far): top-left
-        next.slice_mut(s![0..rows, 0..cols]).assign(&current);
+        next.slice_mut(s![..rows, ..cols]).assign(&current);
         // HL (vertical detail): top-right
-        next.slice_mut(s![0..rows, cols..2 * cols]).assign(hl);
+        next.slice_mut(s![..height, cols..]).assign(hl);
         // LH (horizontal detail): bottom-left
-        next.slice_mut(s![rows..2 * rows, 0..cols]).assign(lh);
+        next.slice_mut(s![rows.., ..width]).assign(lh);
         // HH (diagonal detail): bottom-right
-        next.slice_mut(s![rows..2 * rows, cols..2 * cols])
-            .assign(hh);
+        next.slice_mut(s![rows.., cols..]).assign(hh);
 
         current = next;
     }

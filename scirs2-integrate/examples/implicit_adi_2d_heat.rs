@@ -175,7 +175,10 @@ fn compare_with_analytical(
     ];
 
     for &idx in &time_indices {
-        let t = result.t[idx];
+        // Only every tenth step is kept in `u`
+        let saved = result.u.len() - 1;
+        let idx = idx * saved / (num_times - 1);
+        let t = result.t[idx * (num_times - 1) / saved];
         let ana_val = analytical_solution(0.5, 0.5, t);
         let num_val = result.u[idx][[i_center, j_center, 0]];
         let error = (ana_val - num_val).abs();

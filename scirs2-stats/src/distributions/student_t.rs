@@ -9,9 +9,9 @@ use scirs2_core::ndarray::Array1;
 use scirs2_core::numeric::{Float, NumCast};
 use scirs2_core::random::prelude::*;
 use scirs2_core::random::{Distribution, StudentT as RandStudentT};
-use statrs::function::beta::{beta_reg, inv_beta_reg};
+use statrs::function::beta::beta_reg;
 use statrs::function::gamma::{digamma, ln_gamma};
-use std::f64::consts::PI;
+use std::f64::consts::{LN_2, PI};
 
 /// Helper to convert f64 constants to generic Float type
 #[inline(always)]
@@ -443,20 +443,7 @@ impl<F: Float + NumCast + Send + Sync + 'static + std::fmt::Display> ContinuousD
         let p_f64: f64 = NumCast::from(p).unwrap_or(0.5);
         let df_f64: f64 = NumCast::from(self.df).unwrap_or(1.0);
 
-        // Use inverse beta regularized function:
-        // p1 = min(p, 1-p)
-        // y = inv_beta_reg(df/2, 0.5, 2*p1)
-        // t = sqrt(df * (1-y) / y)
-        // sign from p >= 0.5
-        let p1 = p_f64.min(1.0 - p_f64);
-        let y = inv_beta_reg(df_f64 / 2.0, 0.5, 2.0 * p1);
-
-        let t_value = if y == 0.0 {
-            // Edge case: y=0 means infinite quantile
-            f64::INFINITY
-        } else {
-            (df_f64 * (1.0 - y) / y).sqrt()
-        };
+        let t_value = upper_quantile(df_f64, p_f64.min(1.0 - p_f64));
 
         let signed_t = if p_f64 >= 0.5 { t_value } else { -t_value };
 
@@ -485,6 +472,58 @@ impl<F: Float + NumCast + Send + Sync + 'static + std::fmt::Display> SampleableD
     fn rvs(&self, size: usize) -> StatsResult<Vec<F>> {
         self.rvs_vec(size)
     }
+}
+
+/// The t > 0 with `P(T > t) = q` for 0 < q < 1/2, by a safeguarded Newton iteration in `ln t`
+///
+/// Small q is matched against the upper tail, and q near 1/2 against the mass between 0 and t, so
+/// that the quantity that is solved for keeps its relative accuracy.
+fn upper_quantile(df: f64, q: f64) -> f64 {
+    let half_df = 0.5 * df;
+    let ln_beta = ln_gamma(half_df) + ln_gamma(0.5) - ln_gamma(half_df + 0.5);
+    let central = q > 0.25;
+    let target = if central { 0.5 - q } else { q }.ln();
+
+    // The logarithm of the mass and its derivative with respect to u = ln t
+    let evaluate = |u: f64| -> (f64, f64) {
+        let ln_ratio = 2.0 * u - df.ln(); // ln(t^2 / df)
+        if !central && ln_ratio > 46.0 {
+            // Leading term of the tail; the next one is smaller by df / t^2
+            return (-half_df * ln_ratio - half_df.ln() - ln_beta - LN_2, -df);
+        }
+        let ratio = ln_ratio.exp();
+        let ln_density = 0.5 * ln_ratio - ln_beta - (half_df + 0.5) * ratio.ln_1p(); // ln(t f(t))
+        let (mass, sign) = if central {
+            (beta_reg(0.5, half_df, ratio / (1.0 + ratio)), 1.0)
+        } else {
+            (beta_reg(half_df, 0.5, 1.0 / (1.0 + ratio)), -1.0)
+        };
+        let ln_mass = (0.5 * mass).ln();
+        (ln_mass, sign * (ln_density - ln_mass).exp())
+    };
+
+    let (mut low, mut high) = (-800.0_f64, 1e5_f64);
+    let mut u = 0.0_f64;
+    for _ in 0..200 {
+        let (value, slope) = evaluate(u);
+        let excess = value - target;
+        // The central mass grows with t, the tail falls
+        if (excess > 0.0) == central {
+            high = u;
+        } else {
+            low = u;
+        }
+        let mut next = u - excess / slope;
+        if !(next > low && next < high) {
+            next = 0.5 * (low + high);
+        }
+        let step = (next - u).abs();
+        u = next;
+        if step <= 4.0 * f64::EPSILON * u.abs().max(1.0) {
+            break;
+        }
+    }
+    u.exp()
 }
 
 #[cfg(test)]

@@ -967,39 +967,35 @@ pub fn compute_cost(coeffs: &[f64], cost_fn: CostFunction) -> f64 {
         }
 
         CostFunction::Sure => {
-            // SURE cost for denoising applications
-            let n = coeffs.len() as f64;
             let sigma = estimate_noise_mad(coeffs);
             if sigma < 1e-12 {
                 return 0.0;
             }
-
-            let threshold = sureshrink_threshold(coeffs, sigma);
-            let soft_coeffs: Vec<f64> = coeffs
-                .iter()
-                .map(|&x| {
-                    if x.abs() <= threshold {
-                        0.0
-                    } else {
-                        x.signum() * (x.abs() - threshold)
-                    }
-                })
-                .collect();
-
-            // SURE = n + sum(min(x^2, t^2) - 2*x * soft(x))
-            let risk: f64 = coeffs
-                .iter()
-                .zip(soft_coeffs.iter())
-                .map(|(&x, &s)| {
-                    let x_sq = x * x;
-                    let t_sq = threshold * threshold;
-                    x_sq.min(t_sq) - 2.0 * x * s
-                })
-                .sum();
-
-            n + risk
+            stein_risk(coeffs, sigma, sureshrink_threshold(coeffs, sigma))
         }
     }
+}
+
+/// Entropy of the shares that the coefficients have in the energy of the whole signal
+///
+/// Only with one reference for all nodes do the costs of two children add up to a cost that can be
+/// compared with that of their parent. With the energy of each node as its own reference a split
+/// almost never pays.
+pub(crate) fn shannon_cost(coeffs: &[f64], signal_energy: f64) -> f64 {
+    if signal_energy <= 0.0 {
+        return 0.0;
+    }
+    let shares = coeffs.iter().map(|x| x * x / signal_energy);
+    shares.filter(|p| *p > 0.0).map(|p| -p * p.ln()).sum()
+}
+
+/// Stein's unbiased estimate of the squared error that soft thresholding leaves
+pub(crate) fn stein_risk(coeffs: &[f64], sigma: f64, threshold: f64) -> f64 {
+    let term = |x: &f64| {
+        let removed = if x.abs() <= threshold { 2.0 } else { 0.0 };
+        sigma * sigma * (1.0 - removed) + (x * x).min(threshold * threshold)
+    };
+    coeffs.iter().map(term).sum()
 }
 
 /// Wavelet packet node for best basis selection
@@ -1040,6 +1036,18 @@ pub fn select_best_basis(
         return Err(SignalError::ValueError("Empty signal".to_string()));
     }
 
+    let energy: f64 = signal.iter().map(|x| x * x).sum();
+    let sigma = match cost_fn {
+        CostFunction::Sure => estimate_noise_mad(&dwt_decompose(signal, wavelet, None)?.1),
+        _ => 0.0,
+    };
+    let cost = |coeffs: &[f64]| match cost_fn {
+        CostFunction::Shannon => shannon_cost(coeffs, energy),
+        // The noise is the same in every node, so that its size is estimated once
+        CostFunction::Sure => stein_risk(coeffs, sigma, visushrink_threshold(sigma, signal.len())),
+        _ => compute_cost(coeffs, cost_fn),
+    };
+
     // Build the full wavelet packet tree
     let mut nodes: HashMap<(usize, usize), WptNode> = HashMap::new();
 
@@ -1050,7 +1058,7 @@ pub fn select_best_basis(
             level: 0,
             position: 0,
             data: signal.to_vec(),
-            cost: compute_cost(signal, cost_fn),
+            cost: cost(signal),
             should_split: true,
         },
     );
@@ -1074,8 +1082,8 @@ pub fn select_best_basis(
             let (approx, detail) = dwt_decompose(&node.data, wavelet, None)?;
 
             // Create child nodes
-            let left_cost = compute_cost(&approx, cost_fn);
-            let right_cost = compute_cost(&detail, cost_fn);
+            let left_cost = cost(&approx);
+            let right_cost = cost(&detail);
 
             nodes.insert(
                 (level + 1, pos * 2),
@@ -1555,8 +1563,8 @@ pub fn denoise_wavelet_packet(
     // Apply thresholding to selected basis nodes
     for (level, position) in &basis_result.selected_nodes {
         if let Some(coeffs) = wpt_coeffs.get_mut(&(*level, *position)) {
-            // Only threshold detail coefficients (odd positions or level > 0)
-            if *position > 0 || *level > 0 {
+            // The approximation carries the signal, not only noise
+            if *position > 0 {
                 let threshold = calculate_threshold(coeffs, sigma, threshold_rule);
                 apply_soft_threshold(coeffs, threshold);
             }
@@ -1568,7 +1576,7 @@ pub fn denoise_wavelet_packet(
     for level in (0..max_level).rev() {
         let nodes: Vec<(usize, usize)> = wpt_coeffs
             .keys()
-            .filter(|(l, _)| *l == level)
+            .filter(|node| node.0 == level && !basis_result.selected_nodes.contains(node))
             .cloned()
             .collect();
 
@@ -1580,7 +1588,9 @@ pub fn denoise_wavelet_packet(
                 wpt_coeffs.get(&left_key).cloned(),
                 wpt_coeffs.get(&right_key).cloned(),
             ) {
-                let reconstructed = dwt_reconstruct(&left, &right, wavelet)?;
+                let mut reconstructed = dwt_reconstruct(&left, &right, wavelet)?;
+                let length = wpt_coeffs.get(&(level, pos)).map_or(0, |node| node.len());
+                reconstructed.truncate(length);
                 wpt_coeffs.insert((level, pos), reconstructed);
             }
         }

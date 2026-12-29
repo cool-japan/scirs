@@ -125,7 +125,7 @@ impl ESPRIT {
             }
         }
 
-        let (eigenvalues, eigenvectors) = hermitian_eig_flat(&cov_flat, m)?;
+        let (eigenvalues, eigenvectors) = crate::eig::hermitian_descending(&cov_flat, m)?;
         let signal_eigenvalues = eigenvalues[..d].to_vec();
 
         // Signal subspace: first d eigenvectors
@@ -148,7 +148,7 @@ impl ESPRIT {
         let psi = complex_solve_dd(&e1h_e1, &e1h_e2, d)?;
 
         // Eigenvalues of Phi
-        let phase_shifts = eigenvalues_complex_matrix(&psi, d)?;
+        let phase_shifts = crate::eig::complex(&psi, d)?;
 
         // Convert to DOA
         let doa_estimates = phase_shifts_to_doa(&phase_shifts, self.element_spacing);
@@ -251,7 +251,7 @@ impl TlsESPRIT {
             }
         }
 
-        let (eigenvalues, eigenvectors) = hermitian_eig_flat(&cov_flat, m)?;
+        let (eigenvalues, eigenvectors) = crate::eig::hermitian_descending(&cov_flat, m)?;
         let signal_eigenvalues = eigenvalues[..d].to_vec();
 
         let es: Vec<&Vec<Complex64>> = eigenvectors[..d].iter().collect();
@@ -288,7 +288,7 @@ impl TlsESPRIT {
         let psi_tls = complex_matmul_dd(&v12, &v22_inv, d);
         let psi_neg: Vec<Complex64> = psi_tls.iter().map(|x| -(*x)).collect();
 
-        let phase_shifts = eigenvalues_complex_matrix(&psi_neg, d)?;
+        let phase_shifts = crate::eig::complex(&psi_neg, d)?;
         let doa_estimates = phase_shifts_to_doa(&phase_shifts, self.element_spacing);
 
         Ok(ESPRITResult {
@@ -461,7 +461,7 @@ fn compute_right_singular_vectors(
             aha[i * n_cols + j] = sum;
         }
     }
-    let (_, evecs) = hermitian_eig_flat(&aha, n_cols)?;
+    let (_, evecs) = crate::eig::hermitian_descending(&aha, n_cols)?;
     let mut v = vec![Complex64::new(0.0, 0.0); n_cols * n_cols];
     for col in 0..n_cols {
         for row in 0..n_cols {
@@ -469,240 +469,6 @@ fn compute_right_singular_vectors(
         }
     }
     Ok(v)
-}
-
-/// Eigenvalues of a general complex matrix via QR iteration
-fn eigenvalues_complex_matrix(a: &[Complex64], d: usize) -> SignalResult<Vec<Complex64>> {
-    if d == 0 {
-        return Ok(Vec::new());
-    }
-    let mut h = a.to_vec();
-    let max_iter = 300 * d;
-    let eps = 1e-10;
-
-    for _ in 0..max_iter {
-        let mut max_off = 0.0_f64;
-        for i in 1..d {
-            max_off = max_off.max(h[i * d + (i - 1)].norm());
-        }
-        if max_off < eps {
-            break;
-        }
-        // Simple shift
-        let shift = if d >= 2 {
-            h[(d - 1) * d + (d - 1)]
-        } else {
-            Complex64::new(0.0, 0.0)
-        };
-        let mut hs = h.clone();
-        for i in 0..d {
-            hs[i * d + i] -= shift;
-        }
-        let (q, r) = complex_qr_thin(&hs, d)?;
-        h = complex_matmul_dd(&r, &q, d);
-        for i in 0..d {
-            h[i * d + i] += shift;
-        }
-    }
-    Ok((0..d).map(|i| h[i * d + i]).collect())
-}
-
-/// Complex QR decomposition via Gram-Schmidt
-fn complex_qr_thin(a: &[Complex64], d: usize) -> SignalResult<(Vec<Complex64>, Vec<Complex64>)> {
-    let mut q = vec![Complex64::new(0.0, 0.0); d * d];
-    let mut r = vec![Complex64::new(0.0, 0.0); d * d];
-
-    for j in 0..d {
-        let mut v: Vec<Complex64> = (0..d).map(|i| a[i * d + j]).collect();
-        for k in 0..j {
-            let q_col: Vec<Complex64> = (0..d).map(|i| q[i * d + k]).collect();
-            let dot: Complex64 = q_col
-                .iter()
-                .zip(v.iter())
-                .fold(Complex64::new(0.0, 0.0), |acc, (qi, vi)| {
-                    acc + qi.conj() * vi
-                });
-            r[k * d + j] = dot;
-            for i in 0..d {
-                v[i] -= dot * q_col[i];
-            }
-        }
-        let norm = v.iter().map(|x| x.norm_sqr()).sum::<f64>().sqrt();
-        r[j * d + j] = Complex64::new(norm, 0.0);
-        if norm > 1e-14 {
-            for i in 0..d {
-                q[i * d + j] = v[i] / norm;
-            }
-        } else {
-            q[j * d + j] = Complex64::new(1.0, 0.0);
-        }
-    }
-    Ok((q, r))
-}
-
-/// Hermitian eigendecomposition (same as in music.rs)
-fn hermitian_eig_flat(
-    matrix: &[Complex64],
-    n: usize,
-) -> SignalResult<(Vec<f64>, Vec<Vec<Complex64>>)> {
-    if matrix.len() != n * n {
-        return Err(SignalError::DimensionMismatch(format!(
-            "Matrix length {} does not match n={} (expected {})",
-            matrix.len(),
-            n,
-            n * n
-        )));
-    }
-    if n == 0 {
-        return Ok((Vec::new(), Vec::new()));
-    }
-
-    let n2 = 2 * n;
-    let mut real_mat = vec![0.0_f64; n2 * n2];
-    for i in 0..n {
-        for j in 0..n {
-            let c = matrix[i * n + j];
-            real_mat[i * n2 + j] = c.re;
-            real_mat[i * n2 + (n + j)] = -c.im;
-            real_mat[(n + i) * n2 + j] = c.im;
-            real_mat[(n + i) * n2 + (n + j)] = c.re;
-        }
-    }
-
-    let (eigs_real, evecs_real) = jacobi_eig(&real_mat, n2)?;
-
-    let mut indexed: Vec<(f64, usize)> = eigs_real
-        .iter()
-        .cloned()
-        .enumerate()
-        .map(|(i, v)| (v, i))
-        .collect();
-    indexed.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-
-    let mut eigenvalues: Vec<f64> = Vec::with_capacity(n);
-    let mut eigenvectors: Vec<Vec<Complex64>> = Vec::with_capacity(n);
-    let mut used = 0;
-    let mut i = 0;
-    while used < n && i < indexed.len() {
-        let (val, col_idx) = indexed[i];
-        if used > 0 {
-            let prev_val = eigenvalues[used - 1];
-            if (val - prev_val).abs() < 1e-8 * (prev_val.abs() + 1.0) {
-                i += 1;
-                continue;
-            }
-        }
-        eigenvalues.push(val);
-        let real_ev = &evecs_real[col_idx];
-        let cv: Vec<Complex64> = (0..n)
-            .map(|k| Complex64::new(real_ev[k], real_ev[n + k]))
-            .collect();
-        let norm = cv.iter().map(|x| x.norm_sqr()).sum::<f64>().sqrt();
-        let cv_norm = if norm > 1e-14 {
-            cv.iter().map(|x| *x / norm).collect()
-        } else {
-            cv
-        };
-        eigenvectors.push(cv_norm);
-        used += 1;
-        i += 1;
-    }
-
-    while eigenvalues.len() < n {
-        eigenvalues.push(0.0);
-        let mut zero_ev = vec![Complex64::new(0.0, 0.0); n];
-        let idx = eigenvalues.len() - 1;
-        if idx < n {
-            zero_ev[idx] = Complex64::new(1.0, 0.0);
-        }
-        eigenvectors.push(zero_ev);
-    }
-
-    Ok((eigenvalues, eigenvectors))
-}
-
-/// Jacobi eigenvalue algorithm
-fn jacobi_eig(matrix: &[f64], n: usize) -> SignalResult<(Vec<f64>, Vec<Vec<f64>>)> {
-    if matrix.len() != n * n {
-        return Err(SignalError::DimensionMismatch(
-            "Matrix size mismatch in Jacobi".to_string(),
-        ));
-    }
-    if n == 0 {
-        return Ok((Vec::new(), Vec::new()));
-    }
-
-    let mut a = matrix.to_vec();
-    let mut v = vec![0.0_f64; n * n];
-    for i in 0..n {
-        v[i * n + i] = 1.0;
-    }
-
-    let max_iter = 100 * n * n;
-    let eps = 1e-12;
-
-    for _ in 0..max_iter {
-        let mut max_val = 0.0_f64;
-        let mut p = 0_usize;
-        let mut q = 1_usize;
-        for ii in 0..n {
-            for jj in (ii + 1)..n {
-                let val = a[ii * n + jj].abs();
-                if val > max_val {
-                    max_val = val;
-                    p = ii;
-                    q = jj;
-                }
-            }
-        }
-        if max_val < eps {
-            break;
-        }
-
-        let app = a[p * n + p];
-        let aqq = a[q * n + q];
-        let apq = a[p * n + q];
-
-        let theta = if (aqq - app).abs() < 1e-30 {
-            PI / 4.0
-        } else {
-            0.5 * (2.0 * apq / (aqq - app)).atan()
-        };
-
-        let cos_t = theta.cos();
-        let sin_t = theta.sin();
-
-        let mut new_a = a.clone();
-        for r in 0..n {
-            if r != p && r != q {
-                let arp = a[r * n + p];
-                let arq = a[r * n + q];
-                new_a[r * n + p] = cos_t * arp - sin_t * arq;
-                new_a[p * n + r] = new_a[r * n + p];
-                new_a[r * n + q] = sin_t * arp + cos_t * arq;
-                new_a[q * n + r] = new_a[r * n + q];
-            }
-        }
-        new_a[p * n + p] = cos_t * cos_t * app - 2.0 * cos_t * sin_t * apq + sin_t * sin_t * aqq;
-        new_a[q * n + q] = sin_t * sin_t * app + 2.0 * cos_t * sin_t * apq + cos_t * cos_t * aqq;
-        new_a[p * n + q] = 0.0;
-        new_a[q * n + p] = 0.0;
-        a = new_a;
-
-        for r in 0..n {
-            let vrp = v[r * n + p];
-            let vrq = v[r * n + q];
-            v[r * n + p] = cos_t * vrp - sin_t * vrq;
-            v[r * n + q] = sin_t * vrp + cos_t * vrq;
-        }
-    }
-
-    let eigenvalues: Vec<f64> = (0..n).map(|i| a[i * n + i]).collect();
-    let eigenvectors: Vec<Vec<f64>> = (0..n)
-        .map(|col| (0..n).map(|row| v[row * n + col]).collect())
-        .collect();
-
-    Ok((eigenvalues, eigenvectors))
 }
 
 // ---------------------------------------------------------------------------

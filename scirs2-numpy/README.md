@@ -4,7 +4,9 @@ A SciRS2-maintained fork of [rust-numpy](https://github.com/PyO3/rust-numpy) pro
 
 [![Stable](https://img.shields.io/badge/status-stable-brightgreen)]()
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](../LICENSE)
-[![Version](https://img.shields.io/badge/version-0.6.7-green)]()
+[![Version](https://img.shields.io/badge/version-0.6.8-green)]()
+
+**0.6.8:** only the documentation changed: 53 examples named the crate `numpy` and run now, or are no code. Three examples fail: the one of `PyReadwriteArray::resize`, and two blocks of the README (`as_matrix` needs the feature `nalgebra-support`, and an undefined `array`). See CHANGELOG.md `[0.6.8]`.
 
 **0.6.6:** adapted to pyo3 0.30 (`PyTypeInfo::NAME` / `MODULE` were removed; the `PyTypeInfo` impls of `PyArray`, `PyArrayDescr` and the other types were updated). See CHANGELOG.md `[0.6.6]`.
 
@@ -59,10 +61,10 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-scirs2-numpy = "0.6.7"
+scirs2-numpy = "0.6.8"
 # or, for local development inside the SciRS2 workspace:
 # scirs2-numpy = { path = "../scirs2-numpy" }
-pyo3 = { version = "0.29", features = ["extension-module"] }
+pyo3 = { version = "0.30", features = ["extension-module"] }
 ```
 
 ### Basic Example: Accepting a NumPy Array and Returning One
@@ -170,7 +172,7 @@ fn scale_inplace<'py>(
 ### nalgebra Integration (Optional Feature)
 
 ```rust
-// Cargo.toml: scirs2-numpy = { version = "0.6.7", features = ["nalgebra-support"] }
+// Cargo.toml: scirs2-numpy = { version = "0.6.8", features = ["nalgebra-support"] }
 use pyo3::prelude::*;
 use scirs2_numpy::{PyArray2, PyArrayMethods};
 
@@ -248,7 +250,7 @@ fn mean_of<'py>(
 
 `scirs2-python` uses `scirs2-numpy` internally for all its Python binding modules. When you call `scirs2.fft_py(data)` from Python, the data flow is:
 
-```
+```text
 Python ndarray (NumPy)
     |
     v  zero-copy (via scirs2-numpy, PyReadonlyArray)
@@ -271,6 +273,8 @@ This crate is a standard Rust library. Build with:
 cargo build
 cargo test
 ```
+
+In 0.6.8 the 98 library tests and 70 documentation examples pass (`cargo test`, 2026-12-28); three examples fail (see 0.6.8 above).
 
 To run the Python integration tests, a Python environment with NumPy installed is required:
 

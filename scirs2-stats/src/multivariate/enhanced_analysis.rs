@@ -9,6 +9,8 @@
 //! - Multidimensional Scaling (MDS)
 
 use crate::error::{StatsError, StatsResult};
+use crate::multivariate::factor_analysis::orthomax;
+use crate::multivariate::{FactorAnalysis, RotationType};
 use scirs2_core::ndarray::{Array1, Array2, ArrayView2, Axis, ScalarOperand};
 use scirs2_core::numeric::{Float, FromPrimitive, One, Zero};
 use scirs2_core::{simd_ops::SimdUnifiedOps, validation::*};
@@ -658,317 +660,57 @@ where
         })
     }
 
-    /// Fit factor analysis to data using the full iterative EM algorithm (Rubin & Thayer, 1982)
+    /// Fit factor analysis to data by maximum likelihood, see [`FactorAnalysis::fit`], and rotate
+    /// the loadings.
+    ///
+    /// The scores are the regression scores `Φ Λ' Σ⁻¹ x` (Thomson), where `Φ` are the correlations
+    /// of the factors: the identity except for promax.
+    ///
+    /// # Errors
+    ///
+    /// As [`FactorAnalysis::fit`].
+    ///
+    /// [`FactorAnalysis::fit`]: crate::multivariate::FactorAnalysis::fit
     pub fn fit(&mut self, data: &ArrayView2<F>) -> StatsResult<&FactorAnalysisResult<F>> {
         checkarray_finite(data, "data")?;
-
-        let (n_samples, n_features) = data.dim();
-
-        if self.n_factors >= n_features {
-            return Err(StatsError::InvalidArgument(format!(
-                "n_factors ({}) must be less than n_features ({})",
-                self.n_factors, n_features
-            )));
-        }
-
-        if n_samples < 2 {
-            return Err(StatsError::InvalidArgument(
-                "At least 2 samples are required for factor analysis".to_string(),
-            ));
-        }
-
-        // Center the data (use mean-centered data for EM, not correlation matrix)
-        let mean = data.mean_axis(Axis(0)).ok_or_else(|| {
-            StatsError::ComputationError("Failed to compute data mean".to_string())
-        })?;
-        let mut x_centered = data.to_owned();
-        for mut row in x_centered.rows_mut() {
-            for (i, &m) in mean.iter().enumerate() {
-                row[i] = row[i] - m;
-            }
-        }
-
-        // Compute sample covariance matrix (p × p)
-        let mut x_f64_vec = Vec::with_capacity(n_samples * n_features);
-        for &val in x_centered.iter() {
-            let v = val.to_f64().ok_or_else(|| {
-                StatsError::ComputationError("Failed to convert to f64".to_string())
-            })?;
-            x_f64_vec.push(v);
-        }
-        let x_f64 = Array2::from_shape_vec((n_samples, n_features), x_f64_vec).map_err(|e| {
-            StatsError::ComputationError(format!("Failed to reshape f64 data: {}", e))
-        })?;
-
-        let cov_matrix = self.compute_sample_covariance(&x_f64)?;
-
-        // Get initial loadings from PCA of the covariance matrix
-        let (init_loadings_f64, _eigenvals) = self.initial_loadings_from_cov(&cov_matrix)?;
-
-        // Initialize Ψ (uniquenesses) = diag(C - Λ Λᵀ), clamped to [ε, 1.0]
-        let eps = 1e-6_f64;
-        let ll_t = init_loadings_f64.dot(&init_loadings_f64.t());
-        let mut psi_f64 = Array1::<f64>::zeros(n_features);
-        for j in 0..n_features {
-            let val = cov_matrix[[j, j]] - ll_t[[j, j]];
-            psi_f64[j] = val.max(eps).min(1.0_f64);
-        }
-
-        let mut loadings_f64 = init_loadings_f64;
-        let mut prev_log_lik = f64::NEG_INFINITY;
-
-        // EM iterations
-        let n_s = n_samples as f64;
-        let tol = self.config.tolerance;
-        let max_iter = self.config.max_iter;
-
-        for _iter in 0..max_iter {
-            // ------- E-step (Rubin & Thayer, 1982) -------
-            // Σ = Λ Λᵀ + diag(Ψ)
-            let sigma = self.build_sigma(&loadings_f64, &psi_f64, n_features);
-
-            // Σ⁻¹
-            let sigma_inv = scirs2_linalg::inv(&sigma.view(), None).map_err(|e| {
-                StatsError::ComputationError(format!("Sigma inversion failed: {}", e))
-            })?;
-
-            // beta = Λᵀ Σ⁻¹   (k × p)
-            let beta = loadings_f64.t().dot(&sigma_inv);
-
-            // Ez_x = X_centered * beta'  (n × k)
-            let ez_x = x_f64.dot(&beta.t());
-
-            // Ezz_x = n * (I_k - beta * Λ) + Ez_x' * Ez_x   (k × k)
-            let i_k = Array2::<f64>::eye(self.n_factors);
-            let beta_lambda = beta.dot(&loadings_f64);
-            let i_minus_beta_lambda = &i_k - &beta_lambda;
-            let ezz_x = i_minus_beta_lambda * n_s + ez_x.t().dot(&ez_x);
-
-            // ------- M-step -------
-            // Λ_new = X_centered' * Ez_x * pinv(Ezz_x)   (p × k)
-            let ezz_x_inv = scirs2_linalg::inv(&ezz_x.view(), None).map_err(|e| {
-                StatsError::ComputationError(format!("Ezz_x inversion failed: {}", e))
-            })?;
-
-            let xt_ez_x = x_f64.t().dot(&ez_x); // p × k
-            let new_loadings = xt_ez_x.dot(&ezz_x_inv); // p × k
-
-            // Ψ_new: ψ_j = C_jj - (Λ_new[j,:] · (X_centered[:,j]' * Ez_x / n))
-            let mut new_psi = Array1::<f64>::zeros(n_features);
-            for j in 0..n_features {
-                let col_j = x_f64.column(j);
-                let l_new_j = new_loadings.row(j);
-                // (X[:,j]' * Ez_x) / n  gives a vector of length k
-                let xj_t_ez = col_j.dot(&ez_x) / n_s; // shape (k,)
-                let val = cov_matrix[[j, j]] - l_new_j.dot(&xj_t_ez);
-                new_psi[j] = val.max(eps);
-            }
-
-            loadings_f64 = new_loadings;
-            psi_f64 = new_psi;
-
-            // ------- Log-likelihood check -------
-            let sigma_new = self.build_sigma(&loadings_f64, &psi_f64, n_features);
-            let log_lik = self.compute_log_likelihood_f64(&cov_matrix, &sigma_new, n_samples)?;
-
-            if (log_lik - prev_log_lik).abs() < tol {
-                break;
-            }
-            prev_log_lik = log_lik;
-        }
-
-        // Convert loadings back to type F
-        let mut loadings: Array2<F> = Array2::zeros((n_features, self.n_factors));
-        for j in 0..n_features {
-            for k in 0..self.n_factors {
-                loadings[[j, k]] = F::from(loadings_f64[[j, k]]).ok_or_else(|| {
-                    StatsError::ComputationError("Failed to convert loadings to F".to_string())
-                })?;
-            }
-        }
-
-        let mut uniquenesses: Array1<F> = Array1::zeros(n_features);
-        for j in 0..n_features {
-            uniquenesses[j] = F::from(psi_f64[j]).ok_or_else(|| {
-                StatsError::ComputationError("Failed to convert uniquenesses to F".to_string())
-            })?;
-        }
-
-        // Apply rotation if requested
-        if self.config.rotation != RotationMethod::None {
-            loadings = self.apply_rotation(loadings)?;
-        }
-
-        // Factor scores: F = X_centered * Σ⁻¹ * Λ   (n × k)
-        let sigma_final = self.build_sigma(&loadings_f64, &psi_f64, n_features);
-        let sigma_final_inv = scirs2_linalg::inv(&sigma_final.view(), None).map_err(|e| {
-            StatsError::ComputationError(format!("Final sigma inversion failed: {}", e))
-        })?;
-        let scores_f64 = x_f64.dot(&sigma_final_inv).dot(&loadings_f64);
-        let mut scores: Array2<F> = Array2::zeros((n_samples, self.n_factors));
-        for i in 0..n_samples {
-            for k in 0..self.n_factors {
-                scores[[i, k]] = F::from(scores_f64[[i, k]]).ok_or_else(|| {
-                    StatsError::ComputationError("Failed to convert scores to F".to_string())
-                })?;
-            }
-        }
-
-        // Final log-likelihood
-        let sigma_final2 = self.build_sigma(&loadings_f64, &psi_f64, n_features);
-        let log_lik_final =
-            self.compute_log_likelihood_f64(&cov_matrix, &sigma_final2, n_samples)?;
-        let log_likelihood_f = F::from(log_lik_final).ok_or_else(|| {
-            StatsError::ComputationError("Failed to convert log-likelihood to F".to_string())
-        })?;
-
-        // Communalities and explained variance
-        let communalities = loadings
-            .rows()
-            .into_iter()
-            .map(|row| row.mapv(|x| x * x).sum())
-            .collect::<Array1<F>>();
-
-        let explained_variance = loadings
-            .columns()
-            .into_iter()
-            .map(|col| col.mapv(|x| x * x).sum())
-            .collect::<Array1<F>>();
-
-        let results = FactorAnalysisResult {
-            loadings,
-            uniquenesses,
-            scores: Some(scores),
-            communalities,
-            explained_variance,
-            log_likelihood: Some(log_likelihood_f),
+        let wide = data.mapv(|x| x.to_f64().unwrap_or(f64::NAN));
+        let rotation = match self.config.rotation {
+            RotationMethod::Varimax => RotationType::Varimax,
+            RotationMethod::Promax => RotationType::Promax,
+            RotationMethod::None | RotationMethod::Quartimax => RotationType::None,
+        };
+        let model = FactorAnalysis::new(self.n_factors)?
+            .with_max_iter(self.config.max_iter)
+            .with_tolerance(self.config.tolerance)
+            .with_rotation(rotation);
+        let (fit, correlations) = model.fit_with_correlations(wide.view())?;
+        let loadings = if self.config.rotation == RotationMethod::Quartimax {
+            orthomax(&fit.loadings, 0.0)
+        } else {
+            fit.loadings
         };
 
-        self.results = Some(results);
-        Ok(self
-            .results
-            .as_ref()
-            .ok_or_else(|| StatsError::ComputationError("Results not set after fit".to_string()))?)
-    }
-
-    /// Build the model covariance matrix Σ = Λ Λᵀ + diag(Ψ)
-    fn build_sigma(
-        &self,
-        loadings: &Array2<f64>,
-        psi: &Array1<f64>,
-        n_features: usize,
-    ) -> Array2<f64> {
-        let mut sigma = loadings.dot(&loadings.t());
-        for j in 0..n_features {
-            sigma[[j, j]] += psi[j];
+        let structure = loadings.dot(&correlations);
+        let mut sigma = structure.dot(&loadings.t());
+        let communalities = sigma.diag().to_owned();
+        for (s, psi) in sigma.diag_mut().iter_mut().zip(&fit.noise_variance) {
+            *s += psi;
         }
-        sigma
-    }
+        let failed = |e| StatsError::ComputationError(format!("factor scores: {e}"));
+        let weights = scirs2_linalg::solve_multiple(&sigma.view(), &structure.view(), None)
+            .map_err(failed)?;
+        let scores = (&wide - &fit.mean).dot(&weights);
+        let explained_variance = loadings.map_axis(Axis(0), |column| column.dot(&column));
 
-    /// Compute log-likelihood: -n/2 * (p*ln(2π) + ln|Σ| + tr(Σ⁻¹ C))
-    fn compute_log_likelihood_f64(
-        &self,
-        cov: &Array2<f64>,
-        sigma: &Array2<f64>,
-        n_samples: usize,
-    ) -> StatsResult<f64> {
-        let n = n_samples as f64;
-        let p = cov.nrows() as f64;
-
-        let det_sigma = scirs2_linalg::det(&sigma.view(), None).map_err(|e| {
-            StatsError::ComputationError(format!("Determinant computation failed: {}", e))
-        })?;
-
-        if det_sigma <= 0.0 {
-            // Return a very low log-likelihood rather than an error
-            return Ok(f64::NEG_INFINITY);
-        }
-
-        let sigma_inv = scirs2_linalg::inv(&sigma.view(), None).map_err(|e| {
-            StatsError::ComputationError(format!("Sigma inversion for LL failed: {}", e))
-        })?;
-
-        // tr(Σ⁻¹ C)
-        let sigma_inv_cov = sigma_inv.dot(cov);
-        let trace_term: f64 = (0..cov.nrows()).map(|i| sigma_inv_cov[[i, i]]).sum();
-
-        let log_lik =
-            -0.5 * n * (p * (2.0 * std::f64::consts::PI).ln() + det_sigma.ln() + trace_term);
-
-        Ok(log_lik)
-    }
-
-    /// Compute sample covariance matrix from centered data (p × p)
-    fn compute_sample_covariance(&self, x_centered: &Array2<f64>) -> StatsResult<Array2<f64>> {
-        let n_samples = x_centered.nrows();
-        if n_samples < 2 {
-            return Err(StatsError::InvalidArgument(
-                "Need at least 2 samples for covariance".to_string(),
-            ));
-        }
-        let cov = x_centered.t().dot(x_centered) / (n_samples - 1) as f64;
-        Ok(cov)
-    }
-
-    /// Get initial loadings and eigenvalues from PCA of the covariance matrix
-    fn initial_loadings_from_cov(
-        &self,
-        cov: &Array2<f64>,
-    ) -> StatsResult<(Array2<f64>, Array1<f64>)> {
-        let n_features = cov.nrows();
-
-        let (eigenvalues, eigenvectors) = scirs2_linalg::eigh(&cov.view(), None).map_err(|e| {
-            StatsError::ComputationError(format!("Eigendecomposition failed: {}", e))
-        })?;
-
-        // Sort descending
-        let mut pairs: Vec<(f64, usize)> = eigenvalues
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| (v, i))
-            .collect();
-        pairs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-
-        let mut loadings = Array2::<f64>::zeros((n_features, self.n_factors));
-        let mut evals = Array1::<f64>::zeros(self.n_factors);
-
-        for (k, (eval, orig_idx)) in pairs[..self.n_factors].iter().enumerate() {
-            let sqrt_eval = eval.max(0.0).sqrt();
-            for j in 0..n_features {
-                loadings[[j, k]] = eigenvectors[[j, *orig_idx]] * sqrt_eval;
-            }
-            evals[k] = *eval;
-        }
-
-        Ok((loadings, evals))
-    }
-
-    /// Apply rotation to factor loadings
-    fn apply_rotation(&self, loadings: Array2<F>) -> StatsResult<Array2<F>> {
-        match self.config.rotation {
-            RotationMethod::Varimax => self.varimax_rotation(loadings),
-            RotationMethod::Quartimax => self.quartimax_rotation(loadings),
-            RotationMethod::Promax => self.promax_rotation(loadings),
-            RotationMethod::None => Ok(loadings),
-        }
-    }
-
-    /// Varimax rotation (simplified implementation)
-    fn varimax_rotation(&self, loadings: Array2<F>) -> StatsResult<Array2<F>> {
-        // Simplified implementation - full varimax would use iterative optimization
-        Ok(loadings)
-    }
-
-    /// Quartimax rotation
-    fn quartimax_rotation(&self, loadings: Array2<F>) -> StatsResult<Array2<F>> {
-        // Simplified implementation
-        Ok(loadings)
-    }
-
-    /// Promax rotation
-    fn promax_rotation(&self, loadings: Array2<F>) -> StatsResult<Array2<F>> {
-        // Simplified implementation
-        Ok(loadings)
+        let narrow = |x: f64| F::from(x).unwrap_or_else(F::nan);
+        Ok(self.results.insert(FactorAnalysisResult {
+            loadings: loadings.mapv(narrow),
+            uniquenesses: fit.noise_variance.mapv(narrow),
+            scores: Some(scores.mapv(narrow)),
+            communalities: communalities.mapv(narrow),
+            explained_variance: explained_variance.mapv(narrow),
+            log_likelihood: Some(narrow(fit.log_likelihood)),
+        }))
     }
 
     /// Get factor loadings

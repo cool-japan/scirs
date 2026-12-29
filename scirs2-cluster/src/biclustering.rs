@@ -16,6 +16,7 @@ use std::collections::HashSet;
 use std::fmt::Debug;
 
 use crate::error::{ClusteringError, Result};
+use crate::leading::{kmeans_labels, leading_svd, match_columns};
 
 // ---------------------------------------------------------------------------
 // Bicluster primitive
@@ -172,18 +173,20 @@ impl SpectralBiclustering {
         }
 
         // Step 4: Compact SVD (power iteration to extract top-n_clusters singular triplets).
-        let n_components = n_clusters.min(n_rows.min(n_cols));
-        let (u, _s, vt) = compact_svd(norm.view(), n_components, self.seed)?;
+        // The centred matrix of `k` blocks has `k - 1` of them; a further one is noise.
+        let n_components = (n_clusters - 1).max(1).min(n_rows.min(n_cols));
+        let (u, _s, vt) = leading_svd(norm.view(), n_components, self.seed)?;
 
         // Step 5: K-means on row features (U columns) and col features (V^T rows).
         let row_features = u; // (n_rows, n_components)
         let col_features = vt.t().to_owned(); // (n_cols, n_components)
 
-        let mut rng = self.seed;
         let row_labels =
-            kmeans_1d_labels(row_features.view(), n_clusters, self.km_max_iter, &mut rng)?;
-        let col_labels =
-            kmeans_1d_labels(col_features.view(), n_clusters, self.km_max_iter, &mut rng)?;
+            kmeans_labels(row_features.view(), n_clusters, self.km_max_iter, self.seed);
+        let mut col_labels =
+            kmeans_labels(col_features.view(), n_clusters, self.km_max_iter, self.seed);
+
+        match_columns(norm.view(), &row_labels, &mut col_labels, n_clusters);
 
         // Step 6: Build biclusters.
         let mut biclusters: Vec<Bicluster> = (0..n_clusters)
@@ -757,291 +760,6 @@ fn lcg_f64(state: &mut u64) -> f64 {
         .wrapping_mul(6_364_136_223_846_793_005)
         .wrapping_add(1_442_695_040_888_963_407);
     (*state >> 11) as f64 / (1u64 << 53) as f64
-}
-
-/// LCG usize in [0, n).
-fn lcg_usize(state: &mut u64, n: usize) -> usize {
-    (lcg_f64(state) * n as f64) as usize % n
-}
-
-/// Compact SVD via power iteration (randomised).
-///
-/// Returns (U, s, Vt) where U is (m, k), s is (k,), Vt is (k, n).
-fn compact_svd(
-    x: ArrayView2<f64>,
-    k: usize,
-    seed: u64,
-) -> Result<(Array2<f64>, Array1<f64>, Array2<f64>)> {
-    let (m, n) = (x.shape()[0], x.shape()[1]);
-    let k = k.min(m).min(n);
-    if k == 0 {
-        return Err(ClusteringError::ComputationError("Zero components".into()));
-    }
-
-    let mut rng = seed;
-    // Random Gaussian sketch matrix Omega (n × k).
-    let mut omega = Array2::<f64>::zeros((n, k));
-    for v in omega.iter_mut() {
-        // Box-Muller transform for normal samples.
-        let u1 = lcg_f64(&mut rng).max(1e-15);
-        let u2 = lcg_f64(&mut rng);
-        *v = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
-    }
-
-    // Y = X @ Omega  (m × k)
-    let mut y = Array2::<f64>::zeros((m, k));
-    for i in 0..m {
-        for j in 0..k {
-            let mut s = 0.0;
-            for l in 0..n {
-                s += x[[i, l]] * omega[[l, j]];
-            }
-            y[[i, j]] = s;
-        }
-    }
-
-    // QR decomposition of Y to get Q (m × k), orthonormal.
-    let q = gram_schmidt(y.view())?;
-
-    // B = Q^T @ X  (k × n)
-    let mut b = Array2::<f64>::zeros((k, n));
-    for i in 0..k {
-        for j in 0..n {
-            let mut s = 0.0;
-            for l in 0..m {
-                s += q[[l, i]] * x[[l, j]];
-            }
-            b[[i, j]] = s;
-        }
-    }
-
-    // SVD of B (k × n) via power iteration for small k.
-    // Since B is small (k × n), we compute B B^T (k × k) and diagonalise.
-    let mut bbt = Array2::<f64>::zeros((k, k));
-    for i in 0..k {
-        for j in 0..k {
-            let mut s = 0.0;
-            for l in 0..n {
-                s += b[[i, l]] * b[[j, l]];
-            }
-            bbt[[i, j]] = s;
-        }
-    }
-
-    // Power iteration to extract singular values and left singular vectors of B.
-    let (ub, sigma) = power_iter_eig(bbt.view(), k, seed + 1)?;
-
-    // Singular values: sqrt of eigenvalues.
-    let s: Array1<f64> = sigma.mapv(|v| v.max(0.0).sqrt());
-
-    // U = Q @ U_B  (m × k)
-    let mut u = Array2::<f64>::zeros((m, k));
-    for i in 0..m {
-        for j in 0..k {
-            let mut val = 0.0;
-            for l in 0..k {
-                val += q[[i, l]] * ub[[l, j]];
-            }
-            u[[i, j]] = val;
-        }
-    }
-
-    // V^T = (U_B^T @ B) / sigma   (k × n), with safe division.
-    let mut vt = Array2::<f64>::zeros((k, n));
-    for i in 0..k {
-        let si = s[i];
-        if si < 1e-12 {
-            continue;
-        }
-        for j in 0..n {
-            let mut val = 0.0;
-            for l in 0..k {
-                val += ub[[l, i]] * b[[l, j]];
-            }
-            vt[[i, j]] = val / si;
-        }
-    }
-
-    Ok((u, s, vt))
-}
-
-/// Gram-Schmidt orthonormalisation of columns of `a`.
-fn gram_schmidt(a: ArrayView2<f64>) -> Result<Array2<f64>> {
-    let (m, n) = (a.shape()[0], a.shape()[1]);
-    let mut q = Array2::<f64>::zeros((m, n));
-
-    for j in 0..n {
-        let mut v = a.column(j).to_owned();
-        // Subtract projection onto previous columns.
-        for i in 0..j {
-            let dot: f64 = v.iter().zip(q.column(i).iter()).map(|(a, b)| a * b).sum();
-            for k in 0..m {
-                v[k] -= dot * q[[k, i]];
-            }
-        }
-        let norm: f64 = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if norm < 1e-12 {
-            // Degenerate column — fill with unit vector.
-            if j < m {
-                q[[j, j]] = 1.0;
-            }
-        } else {
-            for k in 0..m {
-                q[[k, j]] = v[k] / norm;
-            }
-        }
-    }
-    Ok(q)
-}
-
-/// Power iteration to find top-k eigenvectors/values of a symmetric matrix.
-fn power_iter_eig(a: ArrayView2<f64>, k: usize, seed: u64) -> Result<(Array2<f64>, Array1<f64>)> {
-    let n = a.shape()[0];
-    let k = k.min(n);
-    let mut rng = seed;
-
-    let mut eigvecs = Array2::<f64>::zeros((n, k));
-    let mut eigvals = Array1::<f64>::zeros(k);
-
-    // Deflation: extract eigenvectors one by one.
-    let mut deflated = a.to_owned();
-
-    for col in 0..k {
-        // Start with random vector.
-        let mut v: Vec<f64> = (0..n).map(|_| lcg_f64(&mut rng) - 0.5).collect();
-        normalize_vec(&mut v);
-
-        // Power iteration.
-        for _ in 0..200 {
-            let mut av: Vec<f64> = vec![0.0; n];
-            for i in 0..n {
-                for j in 0..n {
-                    av[i] += deflated[[i, j]] * v[j];
-                }
-            }
-            // Orthogonalise against already-found vectors.
-            for prev in 0..col {
-                let dot: f64 = (0..n).map(|i| av[i] * eigvecs[[i, prev]]).sum();
-                for i in 0..n {
-                    av[i] -= dot * eigvecs[[i, prev]];
-                }
-            }
-            normalize_vec(&mut av);
-            v = av;
-        }
-
-        // Compute Rayleigh quotient.
-        let mut av: Vec<f64> = vec![0.0; n];
-        for i in 0..n {
-            for j in 0..n {
-                av[i] += deflated[[i, j]] * v[j];
-            }
-        }
-        let eigenvalue: f64 = v.iter().zip(av.iter()).map(|(a, b)| a * b).sum();
-        eigvals[col] = eigenvalue;
-        for i in 0..n {
-            eigvecs[[i, col]] = v[i];
-        }
-
-        // Deflate: A = A - λ v v^T
-        for i in 0..n {
-            for j in 0..n {
-                deflated[[i, j]] -= eigenvalue * v[i] * v[j];
-            }
-        }
-    }
-
-    Ok((eigvecs, eigvals))
-}
-
-/// Normalise a vector in-place; no-op if near-zero.
-fn normalize_vec(v: &mut Vec<f64>) {
-    let norm: f64 = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-    if norm > 1e-12 {
-        for x in v.iter_mut() {
-            *x /= norm;
-        }
-    }
-}
-
-/// K-means on row-vectors of a matrix, returning per-row labels.
-fn kmeans_1d_labels(
-    features: ArrayView2<f64>,
-    k: usize,
-    max_iter: usize,
-    rng: &mut u64,
-) -> Result<Vec<usize>> {
-    let (n, d) = (features.shape()[0], features.shape()[1]);
-    if n == 0 || k == 0 {
-        return Ok(vec![]);
-    }
-    let k = k.min(n);
-
-    // Initialise centroids by sampling.
-    let mut centroids: Vec<Vec<f64>> = {
-        let mut indices: Vec<usize> = (0..n).collect();
-        for i in (1..n).rev() {
-            let j = lcg_usize(rng, i + 1);
-            indices.swap(i, j);
-        }
-        indices[..k]
-            .iter()
-            .map(|&i| features.row(i).to_vec())
-            .collect()
-    };
-
-    let mut labels = vec![0usize; n];
-
-    for _iter in 0..max_iter {
-        // Assign.
-        let mut changed = false;
-        for i in 0..n {
-            let row = features.row(i).to_vec();
-            let best = (0..k)
-                .map(|j| {
-                    let d2: f64 = row
-                        .iter()
-                        .zip(centroids[j].iter())
-                        .map(|(a, b)| (a - b).powi(2))
-                        .sum();
-                    (j, d2)
-                })
-                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-                .map(|(j, _)| j)
-                .unwrap_or(0);
-            if labels[i] != best {
-                labels[i] = best;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-
-        // Update centroids.
-        let mut sums: Vec<Vec<f64>> = vec![vec![0.0; d]; k];
-        let mut counts: Vec<usize> = vec![0; k];
-        for i in 0..n {
-            let c = labels[i];
-            counts[c] += 1;
-            for dim in 0..d {
-                sums[c][dim] += features[[i, dim]];
-            }
-        }
-        for j in 0..k {
-            if counts[j] == 0 {
-                // Reinitialise dead centroid to a random point.
-                let ri = lcg_usize(rng, n);
-                centroids[j] = features.row(ri).to_vec();
-            } else {
-                for dim in 0..d {
-                    centroids[j][dim] = sums[j][dim] / counts[j] as f64;
-                }
-            }
-        }
-    }
-
-    Ok(labels)
 }
 
 // ---------------------------------------------------------------------------

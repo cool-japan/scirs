@@ -605,46 +605,11 @@ pub fn dpss_window(n: usize, nw: f64) -> FFTResult<Vec<f64>> {
         off_diag[i] = (i as f64 + 1.0) * (n as f64 - 1.0 - i as f64) / 2.0;
     }
 
-    // Use power iteration to find the dominant eigenvector
-    let mut v = vec![1.0 / (n as f64).sqrt(); n];
-    let max_iter = 200;
-
-    for _iter in 0..max_iter {
-        // Apply tridiagonal matrix: Tv
-        let mut tv = vec![0.0; n];
-        tv[0] = diag[0] * v[0];
-        if n > 1 {
-            tv[0] += off_diag[0] * v[1];
-        }
-        for i in 1..n - 1 {
-            tv[i] = off_diag[i - 1] * v[i - 1] + diag[i] * v[i] + off_diag[i] * v[i + 1];
-        }
-        if n > 1 {
-            tv[n - 1] = off_diag[n - 2] * v[n - 2] + diag[n - 1] * v[n - 1];
-        }
-
-        // Normalize
-        let norm: f64 = tv.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if norm < 1e-15 {
-            break;
-        }
-        for val in &mut tv {
-            *val /= norm;
-        }
-
-        // Check convergence
-        let diff: f64 = v
-            .iter()
-            .zip(tv.iter())
-            .map(|(&a, &b)| (a - b).abs())
-            .sum::<f64>();
-
-        v = tv;
-
-        if diff < 1e-12 {
-            break;
-        }
-    }
+    let mut v =
+        scirs2_core::numeric::matrix_functions::tridiagonal_largest_eigen(&diag, &off_diag, 1)
+            .map_err(|e| FFTError::ComputationError(format!("dpss_window: {e}")))?
+            .swap_remove(0)
+            .1;
 
     // Ensure the window is positive (DPSS can have sign ambiguity)
     let sum: f64 = v.iter().sum();

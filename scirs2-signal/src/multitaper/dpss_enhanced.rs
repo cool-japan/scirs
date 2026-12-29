@@ -5,13 +5,11 @@
 // Updated to remove ndarray-linalg dependency.
 
 use crate::error::{SignalError, SignalResult};
-use approx::assert_abs_diff_eq;
 use scirs2_core::ndarray::{Array1, Array2};
-use scirs2_core::numeric::Complex64;
+use scirs2_core::numeric::matrix_functions::tridiagonal_largest_eigen;
 use scirs2_core::validation::check_positive;
 use std::f64::consts::PI;
 
-#[allow(unused_imports)]
 /// Enhanced DPSS computation with proper SciPy-compatible implementation
 ///
 /// Computes the Discrete Prolate Spheroidal Sequences (Slepian sequences)
@@ -58,51 +56,21 @@ pub fn dpss_enhanced(
     // Compute normalized frequency
     let w = nw / n as f64;
 
-    // Build the Toeplitz concentration matrix B directly
-    // B[i,j] = sin(2*pi*W*(i-j)) / (pi*(i-j)) for i!=j, B[i,i] = 2*W
-    // The eigenvectors of B are the DPSS sequences and eigenvalues
-    // are the concentration ratios.
-    // For small n (up to ~128), dense Jacobi eigendecomposition is practical.
-    // For larger n, use the faster tridiagonal QR algorithm.
-    let (eigenvalues, eigenvectors) = if n <= 128 {
-        solve_concentration_matrix(n, w)?
-    } else {
-        // For larger n, use the tridiagonal formulation
-        let (diagonal, off_diagonal) = build_tridiagonal_matrix(n, w);
-        solve_tridiagonal_symmetric(&diagonal, &off_diagonal)?
-    };
-
-    // Sort by eigenvalue (descending, largest first)
-    let mut indices: Vec<usize> = (0..n).collect();
-    indices.sort_by(|&i, &j| {
-        eigenvalues[j]
-            .partial_cmp(&eigenvalues[i])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    // Build final tapers with correct ordering and sign convention
+    // The sequences are the eigenvectors of a tridiagonal matrix that commutes with the
+    // concentration matrix. Its eigenvalues are well separated, while the largest ones of the
+    // concentration matrix all round to 1.
+    let (diagonal, off_diagonal) = build_tridiagonal_matrix(n, w);
+    let pairs = tridiagonal_largest_eigen(&diagonal, &off_diagonal, k)
+        .map_err(|e| SignalError::ComputationError(format!("DPSS: {e}")))?;
     let mut tapers = Array2::zeros((k, n));
-    let mut final_ratios = Array1::zeros(k);
-
-    for i in 0..k {
-        let idx = indices[i];
-        let mut eigvec = eigenvectors.column(idx).to_owned();
-        normalize_eigenvector(&mut eigvec);
-        apply_sign_convention(&mut eigvec, i);
-
-        tapers.row_mut(i).assign(&eigvec);
-        // For the concentration matrix, eigenvalues ARE the concentration ratios
-        final_ratios[i] = eigenvalues[idx].clamp(0.0, 1.0);
+    for (i, (_, vector)) in pairs.into_iter().enumerate() {
+        let mut vector = Array1::from_vec(vector);
+        apply_sign_convention(&mut vector, i);
+        tapers.row_mut(i).assign(&vector);
     }
 
-    // If we used the tridiagonal approach (large n), compute concentration
-    // ratios from the Toeplitz matrix
     let ratios = if return_ratios {
-        if n > 128 {
-            Some(compute_concentration_ratios(&tapers, w, n)?)
-        } else {
-            Some(final_ratios)
-        }
+        Some(compute_concentration_ratios(&tapers, w, n)?)
     } else {
         None
     };
@@ -129,412 +97,17 @@ fn build_tridiagonal_matrix(n: usize, w: f64) -> (Vec<f64>, Vec<f64>) {
     (diagonal, off_diagonal)
 }
 
-/// Build and solve the Toeplitz concentration matrix eigenvalue problem directly.
-/// This gives more accurate DPSS sequences than the tridiagonal approach for small n.
-#[allow(dead_code)]
-fn solve_concentration_matrix(n: usize, w: f64) -> SignalResult<(Vec<f64>, Array2<f64>)> {
-    // Build the symmetric Toeplitz matrix B
-    // B[i,j] = sin(2*pi*W*(i-j)) / (pi*(i-j)) for i!=j
-    // B[i,i] = 2*W
-    let mut b_mat = Array2::zeros((n, n));
-    for i in 0..n {
-        b_mat[[i, i]] = 2.0 * w;
-        for j in (i + 1)..n {
-            let d = (j - i) as f64;
-            let val = (2.0 * PI * w * d).sin() / (PI * d);
-            b_mat[[i, j]] = val;
-            b_mat[[j, i]] = val;
-        }
-    }
-
-    // Solve using Jacobi eigenvalue algorithm for symmetric matrices
-    jacobi_eigendecomposition(&mut b_mat)
-}
-
-/// Jacobi eigenvalue algorithm for symmetric matrices (cyclic sweep variant)
-/// Returns eigenvalues and eigenvectors (columns of the returned matrix)
-#[allow(dead_code)]
-fn jacobi_eigendecomposition(a: &mut Array2<f64>) -> SignalResult<(Vec<f64>, Array2<f64>)> {
-    let n = a.nrows();
-    if n != a.ncols() {
-        return Err(SignalError::ValueError("Matrix must be square".to_string()));
-    }
-
-    let mut v = Array2::eye(n);
-    let max_sweeps = 100;
-    let eps = f64::EPSILON;
-
-    for _sweep in 0..max_sweeps {
-        // Compute off-diagonal norm
-        let mut off_norm = 0.0;
-        for i in 0..n {
-            for j in (i + 1)..n {
-                off_norm += a[[i, j]] * a[[i, j]];
-            }
-        }
-        off_norm = off_norm.sqrt();
-
-        // Check convergence
-        if off_norm < eps * 100.0 {
-            break;
-        }
-
-        // Threshold for this sweep (classical Jacobi with threshold)
-        let threshold = if _sweep < 3 {
-            0.2 * off_norm / (n * n) as f64
-        } else {
-            0.0
-        };
-
-        // Cyclic sweep: process all (i,j) pairs
-        for p in 0..n - 1 {
-            for q in (p + 1)..n {
-                let apq = a[[p, q]];
-
-                // Skip small elements
-                if apq.abs() < threshold {
-                    continue;
-                }
-
-                // For very small elements, just set to zero
-                if apq.abs() < eps * (a[[p, p]].abs() + a[[q, q]].abs()) * 0.01 {
-                    a[[p, q]] = 0.0;
-                    a[[q, p]] = 0.0;
-                    continue;
-                }
-
-                let app = a[[p, p]];
-                let aqq = a[[q, q]];
-
-                // Compute rotation angle
-                let (c, s) = if (app - aqq).abs() < eps * (app.abs() + aqq.abs()) {
-                    let inv_sqrt2 = 1.0 / std::f64::consts::SQRT_2;
-                    (inv_sqrt2, if apq >= 0.0 { inv_sqrt2 } else { -inv_sqrt2 })
-                } else {
-                    let tau = (aqq - app) / (2.0 * apq);
-                    let t = if tau >= 0.0 {
-                        1.0 / (tau + (1.0 + tau * tau).sqrt())
-                    } else {
-                        -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-                    };
-                    let c_val = 1.0 / (1.0 + t * t).sqrt();
-                    (c_val, t * c_val)
-                };
-
-                // Apply rotation: A' = J^T * A * J
-                for i in 0..n {
-                    if i != p && i != q {
-                        let aip = a[[i, p]];
-                        let aiq = a[[i, q]];
-                        a[[i, p]] = c * aip - s * aiq;
-                        a[[p, i]] = a[[i, p]];
-                        a[[i, q]] = s * aip + c * aiq;
-                        a[[q, i]] = a[[i, q]];
-                    }
-                }
-
-                let new_app = c * c * app - 2.0 * c * s * apq + s * s * aqq;
-                let new_aqq = s * s * app + 2.0 * c * s * apq + c * c * aqq;
-                a[[p, p]] = new_app;
-                a[[q, q]] = new_aqq;
-                a[[p, q]] = 0.0;
-                a[[q, p]] = 0.0;
-
-                // Accumulate eigenvectors
-                for i in 0..n {
-                    let vip = v[[i, p]];
-                    let viq = v[[i, q]];
-                    v[[i, p]] = c * vip - s * viq;
-                    v[[i, q]] = s * vip + c * viq;
-                }
-            }
-        }
-    }
-
-    // Extract eigenvalues from diagonal
-    let eigenvalues: Vec<f64> = (0..n).map(|i| a[[i, i]]).collect();
-
-    Ok((eigenvalues, v))
-}
-
-/// Solve symmetric tridiagonal eigenvalue problem using implicit QR algorithm
-/// with Wilkinson shift (Golub & Van Loan, Chapter 8)
-#[allow(dead_code)]
-fn solve_tridiagonal_symmetric(
-    diagonal: &[f64],
-    off_diagonal: &[f64],
-) -> SignalResult<(Vec<f64>, Array2<f64>)> {
-    let n = diagonal.len();
-
-    if n == 0 {
-        return Ok((vec![], Array2::zeros((0, 0))));
-    }
-    if n == 1 {
-        let mut q = Array2::zeros((1, 1));
-        q[[0, 0]] = 1.0;
-        return Ok((diagonal.to_vec(), q));
-    }
-
-    // Copy arrays for modification
-    let mut d = diagonal.to_vec();
-    let mut e = off_diagonal.to_vec();
-
-    // Initialize eigenvector matrix as identity
-    let mut z = Array2::eye(n);
-
-    // Implicit QR algorithm for symmetric tridiagonal matrices
-    // The QR algorithm typically converges in O(n) iterations per eigenvalue
-    // with Wilkinson shifts. Use 30*n as a safe upper bound.
-    let max_iterations = 30 * n;
-    let eps = f64::EPSILON;
-
-    let mut m_end = n - 1; // active submatrix upper index
-    let mut converged = false;
-
-    for _iter in 0..max_iterations {
-        // Check if we've deflated everything
-        if m_end == 0 {
-            converged = true;
-            break;
-        }
-
-        // Find the largest m_start such that e[m_start..m_end] are all non-negligible
-        // (i.e., find the unreduced block)
-        let mut m_start = m_end;
-        while m_start > 0 {
-            let test_val = e[m_start - 1].abs();
-            let threshold = eps * (d[m_start - 1].abs() + d[m_start].abs());
-            if test_val <= threshold {
-                e[m_start - 1] = 0.0;
-                break;
-            }
-            m_start -= 1;
-        }
-
-        if m_start == m_end {
-            // 1x1 block has converged, deflate
-            m_end -= 1;
-            continue;
-        }
-
-        // Wilkinson shift: eigenvalue of trailing 2x2 submatrix closer to d[m_end]
-        let shift = wilkinson_shift_val(d[m_end - 1], d[m_end], e[m_end - 1]);
-
-        // Implicit QR step with shift (chase the bulge)
-        implicit_qr_step(&mut d, &mut e, &mut z, m_start, m_end, shift);
-    }
-
-    if !converged {
-        eprintln!(
-            "Warning: QR algorithm did not fully converge after {} iterations (n={})",
-            max_iterations, n
-        );
-    }
-
-    Ok((d, z))
-}
-
-/// Refine eigenvectors using inverse iteration with deflation
-/// For each eigenvector, solve (T - lambda*I) * x = v iteratively
-/// to get a more accurate eigenvector, then orthogonalize.
-#[allow(dead_code)]
-fn refine_eigenvectors_inverse_iteration(
-    diag: &[f64],
-    offdiag: &[f64],
-    eigenvalues: &[f64],
-    z: &mut Array2<f64>,
-) {
-    let n = diag.len();
-    if n < 2 {
-        return;
-    }
-
-    // Sort eigenvalues by descending value to process most important first
-    let mut sorted_indices: Vec<usize> = (0..n).collect();
-    sorted_indices.sort_by(|&i, &j| {
-        eigenvalues[j]
-            .partial_cmp(&eigenvalues[i])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let n_refine_iters = 5;
-
-    // Collect refined eigenvectors
-    let mut refined_vecs: Vec<Vec<f64>> = Vec::with_capacity(n);
-    let mut refined_indices: Vec<usize> = Vec::with_capacity(n);
-
-    for &col in &sorted_indices {
-        let lambda = eigenvalues[col];
-        // Use a small perturbation proportional to machine epsilon
-        let perturbation = f64::EPSILON * lambda.abs().max(1.0) * 10.0;
-        let sigma = lambda + perturbation;
-
-        // Start with random-ish initial vector (use current QR eigenvector)
-        let mut x: Vec<f64> = (0..n).map(|i| z[[i, col]]).collect();
-
-        for _iter in 0..n_refine_iters {
-            // Solve (T - sigma*I) * y = x using Thomas algorithm
-            let mut d_s: Vec<f64> = diag.iter().map(|&d| d - sigma).collect();
-            let mut rhs = x.clone();
-
-            // Add small regularization to diagonal to prevent exact singularity
-            for d in d_s.iter_mut() {
-                if d.abs() < f64::EPSILON * 1e6 {
-                    *d = f64::EPSILON * 1e6 * if *d >= 0.0 { 1.0 } else { -1.0 };
-                }
-            }
-
-            // Forward elimination (Thomas algorithm)
-            let mut c = offdiag.to_vec();
-            for i in 1..n {
-                let factor = offdiag[i - 1] / d_s[i - 1];
-                d_s[i] -= factor * c[i - 1];
-                rhs[i] -= factor * rhs[i - 1];
-            }
-
-            // Back substitution
-            x[n - 1] = rhs[n - 1] / d_s[n - 1];
-            for i in (0..n - 1).rev() {
-                x[i] = (rhs[i] - c[i] * x[i + 1]) / d_s[i];
-            }
-
-            // Orthogonalize against previously refined eigenvectors
-            for prev_vec in &refined_vecs {
-                let dot: f64 = x.iter().zip(prev_vec.iter()).map(|(&a, &b)| a * b).sum();
-                for (xi, &pi) in x.iter_mut().zip(prev_vec.iter()) {
-                    *xi -= dot * pi;
-                }
-            }
-
-            // Normalize
-            let norm: f64 = x.iter().map(|&v| v * v).sum::<f64>().sqrt();
-            if norm > f64::EPSILON {
-                for v in x.iter_mut() {
-                    *v /= norm;
-                }
-            }
-        }
-
-        refined_vecs.push(x);
-        refined_indices.push(col);
-    }
-
-    // Store refined eigenvectors back into z
-    for (vec, &col) in refined_vecs.iter().zip(refined_indices.iter()) {
-        for i in 0..n {
-            z[[i, col]] = vec[i];
-        }
-    }
-}
-
-/// Compute Wilkinson shift for the trailing 2x2 submatrix
-#[allow(dead_code)]
-fn wilkinson_shift_val(a: f64, b: f64, e: f64) -> f64 {
-    // 2x2 matrix: [[a, e], [e, b]]
-    // Eigenvalue closer to b
-    let delta = (a - b) / 2.0;
-    if delta.abs() < f64::EPSILON {
-        b - e.abs()
-    } else {
-        let sign = if delta >= 0.0 { 1.0 } else { -1.0 };
-        b - e * e / (delta + sign * (delta * delta + e * e).sqrt())
-    }
-}
-
-/// Perform one implicit QR step on the tridiagonal submatrix d[m_start..=m_end]
-/// using Givens rotations to chase the bulge.
-#[allow(dead_code)]
-fn implicit_qr_step(
-    d: &mut [f64],
-    e: &mut [f64],
-    z: &mut Array2<f64>,
-    m_start: usize,
-    m_end: usize,
-    shift: f64,
-) {
-    let n = d.len();
-
-    // Initial bulge creation
-    let mut x = d[m_start] - shift;
-    let mut y = e[m_start];
-
-    for k in m_start..m_end {
-        // Compute Givens rotation to zero out y
-        let (c, s) = givens_rotation(x, y);
-
-        // Apply rotation from both sides to the tridiagonal matrix
-        // This is a similarity transform, so the matrix stays symmetric
-        if k > m_start {
-            e[k - 1] = c * x + s * y;
-        }
-
-        let d_k = d[k];
-        let d_k1 = d[k + 1];
-        let e_k = e[k];
-
-        // Update diagonal and off-diagonal elements
-        d[k] = c * c * d_k + 2.0 * c * s * e_k + s * s * d_k1;
-        d[k + 1] = s * s * d_k - 2.0 * c * s * e_k + c * c * d_k1;
-        e[k] = c * s * (d_k1 - d_k) + (c * c - s * s) * e_k;
-
-        // Compute next bulge element
-        if k + 1 < m_end {
-            x = e[k];
-            y = s * e[k + 1];
-            e[k + 1] = c * e[k + 1];
-        }
-
-        // Accumulate eigenvectors: Z = Z * G_k
-        for j in 0..n {
-            let temp = c * z[[j, k]] + s * z[[j, k + 1]];
-            z[[j, k + 1]] = -s * z[[j, k]] + c * z[[j, k + 1]];
-            z[[j, k]] = temp;
-        }
-    }
-}
-
-/// Compute Givens rotation parameters to zero out b in [a, b]
-/// Returns (c, s) such that [c, s; -s, c]^T * [a; b] = [r; 0]
-#[allow(dead_code)]
-fn givens_rotation(a: f64, b: f64) -> (f64, f64) {
-    if b.abs() < f64::EPSILON * a.abs().max(1.0) {
-        return (1.0, 0.0);
-    }
-
-    if a.abs() < f64::EPSILON * b.abs().max(1.0) {
-        return (0.0, if b >= 0.0 { 1.0 } else { -1.0 });
-    }
-
-    let r = a.hypot(b);
-    (a / r, b / r)
-}
-
-/// Normalize eigenvector to unit norm
-#[allow(dead_code)]
-fn normalize_eigenvector(eigvec: &mut Array1<f64>) {
-    let norm = eigvec.dot(eigvec).sqrt();
-    if norm > 1e-10 {
-        *eigvec /= norm;
-    }
-}
-
-/// Apply sign convention to ensure consistency
-#[allow(dead_code)]
+/// Signs as in SciPy: symmetric tapers have a positive mean, antisymmetric ones begin with a positive lobe
 fn apply_sign_convention(eigvec: &mut Array1<f64>, order: usize) {
-    let n = eigvec.len();
-
-    if order % 2 == 0 {
-        // Even order: ensure symmetric taper has positive average
-        let sum: f64 = eigvec.sum();
-        if sum < 0.0 {
-            *eigvec *= -1.0;
-        }
+    let sign = if order.is_multiple_of(2) {
+        eigvec.sum()
     } else {
-        // Odd order: ensure antisymmetric taper starts positive
-        let mid = n / 2;
-        if eigvec[0] < 0.0 || (n % 2 == 1 && eigvec[mid] < 0.0) {
-            *eigvec *= -1.0;
-        }
+        let threshold = (1.0 / eigvec.len() as f64).max(1e-7);
+        let first = eigvec.iter().find(|v| *v * *v > threshold);
+        first.copied().unwrap_or(eigvec[0])
+    };
+    if sign < 0.0 {
+        eigvec.mapv_inplace(|v| -v);
     }
 }
 
@@ -694,7 +267,7 @@ pub fn generate_reference_values() -> SignalResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use approx::assert_relative_eq;
+    use approx::{assert_abs_diff_eq, assert_relative_eq};
     #[test]
     fn test_dpss_basic() {
         let (tapers, ratios) = dpss_enhanced(64, 4.0, 7, true).expect("Operation failed");

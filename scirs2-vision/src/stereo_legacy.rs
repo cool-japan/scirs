@@ -1233,13 +1233,12 @@ fn invert_3x3(m: &Array2<f64>) -> Result<Array2<f64>> {
     let h = m[[2, 1]];
     let k = m[[2, 2]];
 
-    let det = a * (e * k - f * h) - b * (d * k - f * g) + c * (d * h - e * g);
-
-    if det.abs() < 1e-14 {
+    let Some(det) = scirs2_core::numeric::small_matrix::det3([[a, b, c], [d, e, f], [g, h, k]])
+    else {
         return Err(VisionError::LinAlgError(
             "Matrix is singular; cannot invert".to_string(),
         ));
-    }
+    };
 
     let inv_det = 1.0 / det;
     let data = vec![

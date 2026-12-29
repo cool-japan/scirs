@@ -5,6 +5,7 @@
 //! ConvNeXt modernizes ResNet architecture by incorporating design choices from
 //! Vision Transformers, resulting in a pure convolutional model with excellent performance.
 
+use super::no_gradient;
 use crate::activations::GELU;
 use crate::error::{NeuralError, Result};
 use crate::layers::conv::PaddingMode;
@@ -199,41 +200,10 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
 
     fn backward(
         &self,
-        input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _input: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        let mut grad = grad_output.clone();
-        let grad_skip = grad.clone();
-
-        if self.use_skip {
-            grad *= self.skip_scale;
-        }
-
-        // Undo layer scale
-        let shape = grad.shape().to_vec();
-        if shape.len() == 4 {
-            let (n, c, h, w) = (shape[0], shape[1], shape[2], shape[3]);
-            for ni in 0..n {
-                for ci in 0..c {
-                    let g = self.gamma[ci];
-                    for hi in 0..h {
-                        for wi in 0..w {
-                            grad[[ni, ci, hi, wi]] *= g;
-                        }
-                    }
-                }
-            }
-        }
-
-        let grad_after_conv2 = self.pointwise_conv2.backward(&grad, &grad)?;
-        let grad_after_gelu = grad_after_conv2.clone();
-        let grad_after_conv1 = self
-            .pointwise_conv1
-            .backward(&grad_after_gelu, &grad_after_gelu)?;
-        let grad_after_norm = self.norm.backward(&grad_after_conv1, &grad_after_conv1)?;
-        let grad_after_dwconv = self.depthwise_conv.backward(input, &grad_after_norm)?;
-
-        Ok(grad_after_dwconv + grad_skip)
+        no_gradient("ConvNeXtBlock")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -241,16 +211,6 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
         self.norm.update(learning_rate)?;
         self.pointwise_conv1.update(learning_rate)?;
         self.pointwise_conv2.update(learning_rate)?;
-
-        // Small gradient-like update on gamma (simplified)
-        let small_update = F::from(0.0001_f64).ok_or_else(|| {
-            NeuralError::InvalidArchitecture(
-                "ConvNeXtBlock: failed to convert small_update to float".to_string(),
-            )
-        })? * learning_rate;
-        for elem in self.gamma.iter_mut() {
-            *elem -= small_update;
-        }
         Ok(())
     }
 
@@ -616,7 +576,7 @@ impl<
             head_seq.add(Dense::<F>::new(
                 last_dim,
                 config.num_classes,
-                Some("classifier"),
+                None,
                 &mut rng,
             )?);
             Some(head_seq)

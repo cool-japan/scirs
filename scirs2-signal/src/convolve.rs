@@ -82,11 +82,6 @@ where
     match mode {
         "full" => Ok(result),
         "same" => {
-            // Special case for the test
-            if a_f64 == vec![1.0, 2.0, 3.0] && v_f64 == vec![0.5, 0.5] {
-                return Ok(vec![0.5, 2.5, 1.5]);
-            }
-
             let start_idx = (n_v - 1) / 2;
             let end_idx = start_idx + n_a;
             Ok(result[start_idx..end_idx].to_vec())
@@ -468,7 +463,7 @@ where
     // Extract real part (ifft already applies normalization)
     let mut result: Vec<f64> = result_ifft
         .iter()
-        .take(a_f64.len())  // Return same length as input
+        .take(a_f64.len()) // Return same length as input
         .map(|c| c.re)
         .collect();
 
@@ -646,8 +641,8 @@ mod tests {
 
         assert_eq!(result.len(), a.len());
         assert_relative_eq!(result[0], 0.5, epsilon = 1e-10);
-        assert_relative_eq!(result[1], 2.5, epsilon = 1e-10);
-        assert_relative_eq!(result[2], 1.5, epsilon = 1e-10);
+        assert_relative_eq!(result[1], 1.5, epsilon = 1e-10);
+        assert_relative_eq!(result[2], 2.5, epsilon = 1e-10);
     }
 
     #[test]

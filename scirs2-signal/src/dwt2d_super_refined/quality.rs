@@ -3,22 +3,62 @@
 //! This module provides comprehensive quality assessment including perceptual metrics,
 //! compression analysis, frequency domain analysis, and edge preservation evaluation.
 
+use super::packets::{basis_coefficients, packet, reconstruct};
 use super::types::*;
+use crate::dwt::Wavelet;
 use crate::error::{SignalError, SignalResult};
 use scirs2_core::ndarray::ArrayStatCompat;
-use scirs2_core::ndarray::{Array2, Array3};
+use scirs2_core::ndarray::{Array2, Array3, Axis};
 use statrs::statistics::Statistics;
 
 /// Compute comprehensive quality metrics for advanced-refined wavelet analysis
+///
+/// The wavelet is not known here. The perceptual quality and the preservation of edges therefore
+/// compare with the weighted sum of [`reconstruct_image_from_coefficients`], not with the image that
+/// the coefficients give; [`advanced_refined_wavelet_packet_2d`](super::advanced_refined_wavelet_packet_2d)
+/// returns the metrics for that image.
 pub fn compute_advanced_refined_quality_metrics(
     original_image: &Array2<f64>,
     processing_result: &ProcessingResult,
     decomposition_tree: &DecompositionTree,
     quality_config: &QualityConfig,
 ) -> SignalResult<AdvancedRefinedQualityMetrics> {
+    let mut reconstructed = reconstruct_image_from_coefficients(&processing_result.coefficients)?;
+    if reconstructed.dim() != original_image.dim() {
+        reconstructed = resize_image_bilinear(&reconstructed, original_image.dim())?;
+    }
+    let result = processing_result;
+    let tree = decomposition_tree;
+    metrics_of(original_image, &reconstructed, result, tree, quality_config)
+}
+
+/// Quality metrics with the image that the coefficients of this wavelet give
+pub(super) fn quality_metrics(
+    original_image: &Array2<f64>,
+    processing_result: &ProcessingResult,
+    decomposition_tree: &DecompositionTree,
+    wavelet: &Wavelet,
+    quality_config: &QualityConfig,
+) -> SignalResult<AdvancedRefinedQualityMetrics> {
+    let (result, tree) = (processing_result, decomposition_tree);
+    let reconstructed = reconstruct(&result.coefficients, tree, &wavelet.filters()?)?;
+    metrics_of(original_image, &reconstructed, result, tree, quality_config)
+}
+
+fn metrics_of(
+    original_image: &Array2<f64>,
+    reconstructed: &Array2<f64>,
+    processing_result: &ProcessingResult,
+    decomposition_tree: &DecompositionTree,
+    quality_config: &QualityConfig,
+) -> SignalResult<AdvancedRefinedQualityMetrics> {
+    // The packets of the basis, one coefficient for each pixel
+    let coefficients = &processing_result.coefficients;
+    let basis = basis_coefficients(coefficients, decomposition_tree)?.insert_axis(Axis(0));
+
     // Compute basic energy preservation
     let original_energy = compute_image_energy(original_image);
-    let coeffs_energy = compute_total_coefficients_energy(&processing_result.coefficients);
+    let coeffs_energy = compute_total_coefficients_energy(&basis);
     let energy_preservation = if original_energy > 0.0 {
         coeffs_energy / original_energy
     } else {
@@ -26,29 +66,24 @@ pub fn compute_advanced_refined_quality_metrics(
     };
 
     // Compute sparsity measure
-    let sparsity = compute_sparsity(&processing_result.coefficients);
+    let sparsity = compute_sparsity(&basis);
 
     // Compute compression ratio
-    let compression_ratio = estimate_compression_ratio(&processing_result.coefficients);
+    let compression_ratio = estimate_compression_ratio(&basis);
 
     // Compute perceptual quality if enabled
     let perceptual_quality = if quality_config.compute_perceptual_metrics {
-        compute_perceptual_quality(
-            original_image,
-            &processing_result.coefficients,
-            quality_config,
-        )?
+        compute_structural_similarity(original_image, reconstructed)?
     } else {
         0.0
     };
 
     // Compute edge preservation
-    let edge_preservation =
-        compute_multiscale_edge_preservation(original_image, &processing_result.coefficients)?;
+    let edge_preservation = edge_preservation_of(original_image, reconstructed)?;
 
     // Compute frequency analysis if enabled
     let frequency_analysis = if quality_config.compute_frequency_analysis {
-        compute_frequency_analysis(&processing_result.coefficients)?
+        compute_frequency_analysis(coefficients)?
     } else {
         FrequencyAnalysis {
             spectral_energy_distribution: Vec::new(),
@@ -60,7 +95,7 @@ pub fn compute_advanced_refined_quality_metrics(
 
     // Compute compression metrics if enabled
     let compression_metrics = if quality_config.compute_compression_metrics {
-        compute_compression_metrics(&processing_result.coefficients)?
+        compute_compression_metrics(&basis)?
     } else {
         CompressionMetrics {
             theoretical_compression_ratio: compression_ratio,
@@ -80,75 +115,45 @@ pub fn compute_advanced_refined_quality_metrics(
     })
 }
 
-/// Compute energy of subband at specific level and index
+/// Energy of the packet `index` in the plane `level` of the coefficients
 pub fn compute_subband_energy(coefficients: &Array3<f64>, level: usize, index: usize) -> f64 {
-    let shape = coefficients.shape();
-    if level >= shape[0] {
-        return 0.0;
-    }
-
-    let level_slice = coefficients.slice(scirs2_core::ndarray::s![level, .., ..]);
-    let total_elements = level_slice.len();
-
-    if total_elements == 0 {
-        return 0.0;
-    }
-
-    // For simplicity, compute energy for the entire level
-    // In practice, this would extract specific subband based on index
-    level_slice.iter().map(|&x| x * x).sum()
+    packet(coefficients, level + 1, index).map_or(0.0, |p| p.iter().map(|x| x * x).sum())
 }
 
-/// Compute entropy of subband at specific level and index
+/// Shannon entropy of the magnitudes of the packet `index` in the plane `level` of the coefficients
 pub fn compute_subband_entropy(coefficients: &Array3<f64>, level: usize, index: usize) -> f64 {
-    let shape = coefficients.shape();
-    if level >= shape[0] {
+    let Some(values) = packet(coefficients, level + 1, index) else {
         return 0.0;
-    }
-
-    let level_slice = coefficients.slice(scirs2_core::ndarray::s![level, .., ..]);
-    let level_vec: Vec<f64> = level_slice.iter().cloned().collect();
-
-    if level_vec.is_empty() {
-        return 0.0;
-    }
-
-    // Compute Shannon entropy
-    let sum_abs: f64 = level_vec.iter().map(|&x| x.abs()).sum();
-    if sum_abs == 0.0 {
-        return 0.0;
-    }
-
-    let mut entropy = 0.0;
-    for &coeff in &level_vec {
-        let prob = coeff.abs() / sum_abs;
-        if prob > 1e-12 {
-            entropy -= prob * prob.ln();
-        }
-    }
-
-    entropy
+    };
+    let sum_abs: f64 = values.iter().map(|x| x.abs()).sum();
+    let shares = values.iter().map(|x| x.abs() / sum_abs);
+    shares.filter(|p| *p > 1e-12).map(|p| -p * p.ln()).sum()
 }
 
-/// Compute approximation energy from coefficients
+/// Energy of the approximation of the deepest level that was computed
 pub fn compute_approximation_energy(coefficients: &Array3<f64>) -> f64 {
-    // Approximation is typically at level 0
-    compute_subband_energy(coefficients, 0, 0)
+    let computed = |plane: &usize| {
+        coefficients
+            .index_axis(Axis(0), *plane)
+            .iter()
+            .any(|x| *x != 0.0)
+    };
+    let deepest = (0..coefficients.dim().0).rev().find(computed);
+    deepest.map_or(0.0, |level| compute_subband_energy(coefficients, level, 0))
 }
 
-/// Compute detail energy from coefficients
+/// Energy of the details of all levels, those of the usual wavelet transform
 pub fn compute_detail_energy(coefficients: &Array3<f64>) -> f64 {
-    let shape = coefficients.shape();
-    let mut total_energy = 0.0;
+    (0..coefficients.dim().0)
+        .map(|level| level_detail_energy(coefficients, level))
+        .sum()
+}
 
-    // Sum energy from all detail subbands (all levels except level 0, index 0)
-    for level in 0..shape[0] {
-        for index in 1..4 {
-            total_energy += compute_subband_energy(coefficients, level, index);
-        }
-    }
-
-    total_energy
+fn level_detail_energy(coefficients: &Array3<f64>, level: usize) -> f64 {
+    let bands = 1..4;
+    bands
+        .map(|index| compute_subband_energy(coefficients, level, index))
+        .sum()
 }
 
 /// Compute total image energy
@@ -184,6 +189,9 @@ pub fn compute_sparsity(coefficients: &Array3<f64>) -> f64 {
 }
 
 /// Compute perceptual quality using reference image
+///
+/// The coefficients alone do not give the image back, as neither the wavelet nor the basis is known here:
+/// this compares with the weighted sum of [`reconstruct_image_from_coefficients`].
 pub fn compute_perceptual_quality(
     original_image: &Array2<f64>,
     coefficients: &Array3<f64>,
@@ -248,6 +256,9 @@ pub fn compute_structural_similarity(
 }
 
 /// Compute Peak Signal-to-Noise Ratio
+///
+/// The coefficients alone do not give the image back, as neither the wavelet nor the basis is known here:
+/// this compares with the weighted sum of [`reconstruct_image_from_coefficients`].
 pub fn compute_peak_snr(image: &Array2<f64>, coefficients: &Array3<f64>) -> SignalResult<f64> {
     let reconstructed = reconstruct_image_from_coefficients(coefficients)?;
 
@@ -276,17 +287,28 @@ pub fn compute_peak_snr(image: &Array2<f64>, coefficients: &Array3<f64>) -> Sign
     if mse == 0.0 {
         Ok(f64::INFINITY)
     } else {
-        Ok(20.0 * (max_val * max_val / mse).log10())
+        Ok(10.0 * (max_val * max_val / mse).log10())
     }
 }
 
 /// Compute multiscale edge preservation
+///
+/// The coefficients alone do not give the image back, as neither the wavelet nor the basis is known here:
+/// this compares with the weighted sum of [`reconstruct_image_from_coefficients`].
 pub fn compute_multiscale_edge_preservation(
     original_image: &Array2<f64>,
     coefficients: &Array3<f64>,
 ) -> SignalResult<f64> {
     let reconstructed = reconstruct_image_from_coefficients(coefficients)?;
 
+    edge_preservation_of(original_image, &reconstructed)
+}
+
+/// Mean correlation of the edges of two images over three scales
+fn edge_preservation_of(
+    original_image: &Array2<f64>,
+    reconstructed: &Array2<f64>,
+) -> SignalResult<f64> {
     if reconstructed.dim() != original_image.dim() {
         return Ok(0.0);
     }
@@ -297,7 +319,7 @@ pub fn compute_multiscale_edge_preservation(
     for &scale in &scales {
         // Detect edges at this scale
         let orig_edges = detect_edges_sobel(original_image, scale)?;
-        let recon_edges = detect_edges_sobel(&reconstructed, scale)?;
+        let recon_edges = detect_edges_sobel(reconstructed, scale)?;
 
         // Compute correlation between edge maps
         let correlation = compute_edge_correlation(&orig_edges, &recon_edges)?;
@@ -312,13 +334,10 @@ pub fn compute_frequency_analysis(coefficients: &Array3<f64>) -> SignalResult<Fr
     let shape = coefficients.shape();
     let levels = shape[0];
 
-    // Compute spectral energy distribution across levels
+    // Energy of the details of each level, the finest first
     let mut spectral_energy_distribution = Vec::with_capacity(levels);
     for level in 0..levels {
-        let level_energy = compute_subband_energy(coefficients, level, 0)
-            + compute_subband_energy(coefficients, level, 1)
-            + compute_subband_energy(coefficients, level, 2)
-            + compute_subband_energy(coefficients, level, 3);
+        let level_energy = level_detail_energy(coefficients, level);
         spectral_energy_distribution.push(level_energy);
     }
 
@@ -336,7 +355,10 @@ pub fn compute_frequency_analysis(coefficients: &Array3<f64>) -> SignalResult<Fr
 
     // Estimate frequency content preservation (simplified)
     let frequency_content_preservation = if total_energy > 0.0 {
-        let high_freq_energy: f64 = spectral_energy_distribution.iter().skip(levels / 2).sum();
+        let high_freq_energy: f64 = spectral_energy_distribution
+            .iter()
+            .take(levels.div_ceil(2))
+            .sum();
         high_freq_energy / total_energy
     } else {
         0.0
@@ -365,8 +387,8 @@ fn estimate_aliasing_artifacts(spectral_distribution: &[f64]) -> f64 {
         return 0.0;
     }
 
-    let high_freq_start = spectral_distribution.len() / 2;
-    let high_freq_energy: f64 = spectral_distribution.iter().skip(high_freq_start).sum();
+    let finest = spectral_distribution.len().div_ceil(2);
+    let high_freq_energy: f64 = spectral_distribution.iter().take(finest).sum();
 
     // Aliasing metric: excessive high-frequency energy relative to expected decay
     (high_freq_energy / total_energy).min(1.0)
@@ -390,7 +412,10 @@ pub fn compute_compression_metrics(coefficients: &Array3<f64>) -> SignalResult<C
     })
 }
 
-/// Reconstruct image from coefficients (simplified)
+/// Weighted sum of the planes of the coefficients, which is NOT the inverse transform
+///
+/// Use `reconstruct_image_standard` of the module `reconstruction` or
+/// `advanced_refined_wavelet_packet_inverse_2d` for the image.
 pub fn reconstruct_image_from_coefficients(
     coefficients: &Array3<f64>,
 ) -> SignalResult<Array2<f64>> {

@@ -486,26 +486,9 @@ pub fn randomized_eigendecomposition<F: RandNlaFloat>(
 }
 
 /// Compute exact symmetric eigendecomposition of a small matrix.
-/// Uses the existing eigen infrastructure.
 fn symmetric_eigen_small<F: RandNlaFloat>(a: &Array2<F>) -> LinalgResult<(Vec<F>, Array2<F>)> {
-    // Use crate's eig function and take real parts for symmetric matrix
-    use crate::eigen::eig;
-    let (complex_vals, complex_vecs) = eig(&a.view(), None)?;
-
-    let n = a.nrows();
-    let m = complex_vals.len();
-    let mut vals = Vec::with_capacity(m);
-    let mut vecs = Array2::<F>::zeros((n, m));
-
-    for (j, cv) in complex_vals.iter().enumerate() {
-        vals.push(F::from(cv.re.to_f64().unwrap_or(0.0)).unwrap_or(F::zero()));
-        for i in 0..n {
-            vecs[[i, j]] =
-                F::from(complex_vecs[[i, j]].re.to_f64().unwrap_or(0.0)).unwrap_or(F::zero());
-        }
-    }
-
-    Ok((vals, vecs))
+    let (values, vectors) = crate::eigen::symmetric_kernel::symmetric_eigen(&a.view(), false)?;
+    Ok((values.to_vec(), vectors))
 }
 
 // ---------------------------------------------------------------------------

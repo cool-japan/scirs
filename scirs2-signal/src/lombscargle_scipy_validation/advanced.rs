@@ -760,10 +760,10 @@ fn estimate_phase_at(times: &[f64], values: &[f64], freq: f64) -> f64 {
 
     // Solve the 2x2 normal equations [[cc, cs], [cs, ss]] * [c_coef,
     // s_coef] = [yc, ys] (fitting y ~= c_coef*cos(wt) + s_coef*sin(wt)).
-    let det = sum_cc * sum_ss - sum_cs * sum_cs;
-    if det.abs() < 1e-12 {
+    let Some(det) = scirs2_core::numeric::small_matrix::det2([[sum_cc, sum_cs], [sum_cs, sum_ss]])
+    else {
         return 0.0;
-    }
+    };
     let c_coef = (sum_yc * sum_ss - sum_ys * sum_cs) / det;
     let s_coef = (sum_ys * sum_cc - sum_yc * sum_cs) / det;
     c_coef.atan2(s_coef)

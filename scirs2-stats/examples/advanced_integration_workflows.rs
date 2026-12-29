@@ -87,11 +87,18 @@ fn bayesian_analysis_example() -> Result<(), Box<dyn std::error::Error>> {
 
 #[allow(dead_code)]
 fn dimensionality_analysis_example() -> Result<(), Box<dyn std::error::Error>> {
+    use scirs2_core::random::{rngs::StdRng, Distribution, Normal, SeedableRng};
+
     // Generate high-dimensional synthetic data with latent structure
     let n_samples = 200;
     let n_features = 10;
 
     let mut data = Array2::zeros((n_samples, n_features));
+
+    // Noise of its own for every value: columns that share their noise, or are equal, have a
+    // singular correlation matrix, for which the KMO measure and Bartlett's test do not exist
+    let mut rng = StdRng::seed_from_u64(42);
+    let normal = Normal::new(0.0, 1.0)?;
 
     // Create data with 2 underlying factors
     for i in 0..n_samples {
@@ -101,20 +108,20 @@ fn dimensionality_analysis_example() -> Result<(), Box<dyn std::error::Error>> {
         // First 4 features load on factor 1
         for j in 0..4 {
             let loading = 0.7 + 0.3 * (j as f64 / 4.0);
-            let noise = 0.1 * (i as f64 % 5.0 - 2.0);
+            let noise = 0.15 * normal.sample(&mut rng);
             data[[i, j]] = loading * factor1 + noise;
         }
 
         // Next 4 features load on factor 2
         for j in 4..8 {
             let loading = 0.6 + 0.4 * ((j - 4) as f64 / 4.0);
-            let noise = 0.1 * ((i + j) as f64 % 3.0 - 1.0);
+            let noise = 0.1 * normal.sample(&mut rng);
             data[[i, j]] = loading * factor2 + noise;
         }
 
         // Last 2 features are noise
         for j in 8..10 {
-            data[[i, j]] = 0.2 * (i as f64 % 7.0 - 3.0);
+            data[[i, j]] = 0.4 * normal.sample(&mut rng);
         }
     }
 

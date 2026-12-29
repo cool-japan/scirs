@@ -41,19 +41,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // Differential equations for the circuit
-    // di_l/dt = (v_in - v_c - r*i_r) / l
+    // (the inductor in series with the resistor and the capacitor, which are parallel)
+    // di_l/dt = (v_in - v_c) / l
     // dv_c/dt = i_c / c
     let f = move |t: f64, x: ArrayView1<f64>, y: ArrayView1<f64>| -> Array1<f64> {
         let _i_l = x[0]; // Inductor current
         let v_c = x[1]; // Capacitor voltage
-        let i_r = y[0]; // Resistor current
         let i_c = y[1]; // Capacitor current
 
         let v_source = input_voltage(t);
 
         array![
-            (v_source - v_c - r * i_r) / l, // di_l/dt
-            i_c / c                         // dv_c/dt
+            (v_source - v_c) / l, // di_l/dt
+            i_c / c               // dv_c/dt
         ]
     };
 
@@ -89,7 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Calculate the theoretical natural frequency and damping ratio
     let omega_n = (1.0 / (l * c)).sqrt();
-    let zeta = r / 2.0 * (c / l).sqrt();
+    let zeta = (l / c).sqrt() / (2.0 * r);
     let damped_freq = omega_n * (1.0 - zeta * zeta).sqrt();
 
     println!("Circuit characteristics:");

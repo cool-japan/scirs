@@ -1,10 +1,12 @@
 # scirs2-autograd TODO
 
-## Status: v0.6.7 (released 2026-12-26)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** about 200 gradients were compared with finite differences and PyTorch. Many were zero or wrong without an error (`take`, `scatter`, `where_op`, `polar`, strided `conv2d`, `batch_matmul`); they are right now, or evaluating them is an error that says why. `conv2d_transpose` agrees with PyTorch; the gradient of its filter could read past the end of a buffer for a batch of images whose height is above their width. `convert_precision` keeps the values. Known issue: the layers and most matrix operations in `integration` have no effect; use `tensor_ops`. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-autograd`, 2026-12-28, 0 failed): 1423 passed / 0 ignored with default features; 1508 passed / 0 ignored with `--all-features`; 154 documentation examples pass.
 
 **0.6.7:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades); the content below remains accurate.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 1393 passed / 0 skipped with default features; 1478 passed / 0 skipped with `--all-features`.
 
 **0.6.6:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades and packaging changes); the content below remains accurate.
 

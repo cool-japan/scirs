@@ -13,7 +13,7 @@
 
 use crate::error::OptimizeError;
 use crate::unconstrained::result::OptimizeResult;
-use crate::unconstrained::utils::finite_difference_gradient;
+use crate::unconstrained::utils::{finite_difference_gradient, second_difference_step};
 use crate::unconstrained::Bounds;
 use scirs2_core::ndarray::{Array1, ArrayView1};
 
@@ -829,6 +829,7 @@ where
     F: FnMut(&ArrayView1<f64>) -> f64,
 {
     let n = x.len();
+    let step = second_difference_step(step);
     let mut hess = vec![vec![0.0f64; n]; n];
     let mut x_tmp = x.to_owned();
 

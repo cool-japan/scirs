@@ -12,7 +12,7 @@
 //! | Struct | Method | Notes |
 //! |---|---|---|
 //! | [`HaltonSequence`] | van der Corput in coprime bases | Fast; suffers correlation in high dims |
-//! | [`SobolSequence`] | direction numbers (21 dims built-in) | Excellent uniformity up to 21 dims |
+//! | [`SobolSequence`] | direction numbers | Excellent uniformity |
 //! | [`LatticeRule`] | rank-1 lattice (Korobov) | Best when generator vector is carefully chosen |
 //!
 //! ## Integration helpers
@@ -30,6 +30,8 @@
 
 use crate::error::{IntegrateError, IntegrateResult};
 use scirs2_core::ndarray::{Array1, Array2};
+use scirs2_core::random::digital_net::{DigitalNet, MAX_SOBOL_DIMENSION};
+use scirs2_core::random::discrepancy;
 use scirs2_core::random::prelude::*;
 use scirs2_core::random::uniform::SampleUniform;
 use scirs2_core::random::{Distribution, Uniform};
@@ -160,51 +162,11 @@ impl QmcSequence for HaltonSequence {
 // Sobol sequence
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Direction numbers for the Sobol sequence, dimension 2–21.
-///
-/// These are the standard Joe–Kuo (2003) direction numbers for dimensions 2–21
-/// (dimension 1 is always powers of 2).  Each row contains the `s` initial
-/// direction numbers for that dimension, where `s` is the degree of the
-/// corresponding primitive polynomial over GF(2).
-///
-/// Source: Joe & Kuo (2008) "Constructing Sobol sequences with better
-/// two-dimensional projections".
-static JOE_KUO_DIRECTION_INIT: &[(
-    u32,    // degree of primitive polynomial
-    u32,    // polynomial coefficients (bits, excluding leading/trailing 1)
-    &[u32], // initial direction numbers m_i (before left-shift)
-)] = &[
-    (1, 0, &[1]),
-    (2, 1, &[1, 1]),
-    (3, 1, &[1, 3, 1]),
-    (3, 2, &[1, 1, 1]),
-    (4, 1, &[1, 1, 3, 3]),
-    (4, 4, &[1, 3, 5, 13]),
-    (5, 2, &[1, 1, 5, 5, 17]),
-    (5, 4, &[1, 1, 5, 5, 5]),
-    (5, 7, &[1, 1, 7, 11, 19]),
-    (5, 11, &[1, 1, 5, 1, 1]),
-    (5, 13, &[1, 1, 1, 3, 11]),
-    (5, 14, &[1, 3, 5, 5, 31]),
-    (6, 1, &[1, 3, 3, 9, 7, 49]),
-    (6, 13, &[1, 1, 1, 15, 21, 21]),
-    (6, 16, &[1, 3, 1, 13, 27, 49]),
-    (6, 19, &[1, 1, 1, 15, 3, 13]),
-    (6, 22, &[1, 3, 1, 15, 13, 17]),
-    (6, 25, &[1, 1, 5, 5, 19, 45]),
-    (7, 1, &[1, 3, 5, 5, 19, 27, 97]),
-    (7, 4, &[1, 3, 7, 5, 13, 29, 91]),
-];
-
 /// Sobol low-discrepancy sequence.
 ///
-/// Supports up to 21 dimensions using the Joe–Kuo (2008) direction numbers.
-/// The first dimension uses the standard van der Corput base-2 sequence; the
-/// remaining dimensions use properly initialised direction-number recurrences.
-///
-/// The sequence is generated with the **Gray-code** algorithm, which avoids
-/// recomputing all bits at each step and runs in O(1) amortised time per point
-/// for all dimensions.
+/// The points come in the order of the Gray code and start with the origin. The
+/// direction numbers are those of
+/// [`DigitalNet::sobol`](scirs2_core::random::digital_net::DigitalNet::sobol).
 ///
 /// # Example
 ///
@@ -217,120 +179,41 @@ static JOE_KUO_DIRECTION_INIT: &[(
 /// assert!(pt.iter().all(|&x| x >= 0.0 && x <= 1.0));
 /// ```
 pub struct SobolSequence {
-    dim: usize,
-    /// Current sample index (before first call to next_point this is 0).
+    net: DigitalNet,
     index: u64,
-    /// Current Sobol point (integer representation, one entry per dimension).
-    current: Vec<u64>,
-    /// Direction numbers: `dir[d][j]` for dimension `d`, bit position `j`.
-    dir: Vec<Vec<u64>>,
 }
 
 impl SobolSequence {
     /// Maximum supported dimension.
-    pub const MAX_DIM: usize = 21;
-
-    /// Bits of precision (= word size used for direction numbers).
-    const BITS: u32 = 32;
+    pub const MAX_DIM: usize = MAX_SOBOL_DIMENSION;
 
     /// Create a new Sobol sequence generator for `dim` dimensions.
     ///
     /// # Panics
     ///
-    /// Panics (debug) or clamps (release) if `dim > MAX_DIM`.
+    /// If `dim` is zero or larger than [`SobolSequence::MAX_DIM`].
     pub fn new(dim: usize) -> Self {
-        let dim = dim.min(Self::MAX_DIM);
-        let dir = build_sobol_direction_numbers(dim);
-        Self {
-            dim,
-            index: 0,
-            current: vec![0u64; dim],
-            dir,
+        match DigitalNet::sobol(dim) {
+            Ok(net) => Self { net, index: 0 },
+            Err(error) => panic!("{error}"),
         }
-    }
-
-    /// Generate the next Sobol point using the Gray-code recurrence.
-    fn advance(&mut self) -> Vec<f64> {
-        if self.index == 0 {
-            self.index = 1;
-            return vec![0.0f64; self.dim];
-        }
-
-        // Position of the rightmost zero bit of (index-1)
-        let c = (!(self.index - 1)).trailing_zeros() as usize;
-
-        for d in 0..self.dim {
-            if c < self.dir[d].len() {
-                self.current[d] ^= self.dir[d][c];
-            }
-        }
-        self.index += 1;
-
-        let scale = 2.0f64.powi(Self::BITS as i32);
-        self.current.iter().map(|&x| (x as f64) / scale).collect()
     }
 }
 
 impl QmcSequence for SobolSequence {
     fn next_point(&mut self) -> Vec<f64> {
-        self.advance()
+        let point = self.net.gray_point(self.index);
+        self.index += 1;
+        point
     }
 
     fn dim(&self) -> usize {
-        self.dim
+        self.net.dimension()
     }
 
     fn reset(&mut self) {
         self.index = 0;
-        self.current.iter_mut().for_each(|x| *x = 0);
     }
-}
-
-/// Build direction numbers for all `dim` dimensions of the Sobol sequence.
-fn build_sobol_direction_numbers(dim: usize) -> Vec<Vec<u64>> {
-    let bits = SobolSequence::BITS as usize;
-    let mut dir = vec![vec![0u64; bits]; dim];
-
-    // Dimension 1: standard van der Corput base-2, dir[0][j] = 2^(31-j)
-    for j in 0..bits {
-        dir[0][j] = 1u64 << (bits - 1 - j);
-    }
-
-    // Remaining dimensions from Joe–Kuo table (0-indexed table entry i → dimension i+2)
-    for d in 1..dim {
-        let table_idx = d - 1; // entry in JOE_KUO_DIRECTION_INIT
-        if table_idx >= JOE_KUO_DIRECTION_INIT.len() {
-            // Fall back to van der Corput (less ideal but safe)
-            for j in 0..bits {
-                dir[d][j] = 1u64 << (bits - 1 - j);
-            }
-            continue;
-        }
-
-        let (s, a, m_init) = JOE_KUO_DIRECTION_INIT[table_idx];
-        let s = s as usize;
-
-        // Set initial direction numbers m_i << (bits - i)
-        for i in 0..s {
-            if i < m_init.len() {
-                dir[d][i] = (m_init[i] as u64) << (bits - 1 - i);
-            }
-        }
-
-        // Recurrence: v_i = v_{i-s} XOR (v_{i-s} >> s) XOR XOR_{k=1}^{s-1} c_k * v_{i-k}
-        for j in s..bits {
-            let mut v = dir[d][j - s] ^ (dir[d][j - s] >> s);
-            for k in 1..s {
-                // bit k-1 of polynomial coefficient a indicates whether term k is present
-                if (a >> (s - 1 - k)) & 1 == 1 {
-                    v ^= dir[d][j - k];
-                }
-            }
-            dir[d][j] = v;
-        }
-    }
-
-    dir
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -594,80 +477,12 @@ pub fn star_discrepancy(points: &Array2<f64>) -> IntegrateResult<f64> {
         ));
     }
 
-    let n_f = n as f64;
-    let mut disc = 0.0f64;
-
-    // For each candidate corner x built from the coordinates of the point set:
-    // We use a column-by-column approach: for each point p_k, take x_j = p_k[j]
-    // for j=0 and enumerate all combinations from there.
-    // For large n*d this is expensive; we limit exact computation to n ≤ 2000.
-    if n > 2000 || d > 4 {
-        // Use the 1-D marginal approximation as a lower bound
-        for j in 0..d {
-            let mut col: Vec<f64> = (0..n).map(|i| points[[i, j]]).collect();
-            col.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let d_j = star_discrepancy_1d(&col, n_f);
-            disc = disc.max(d_j);
-        }
-        return Ok(disc);
+    if points.iter().any(|x| !(0.0..=1.0).contains(x)) {
+        return Err(IntegrateError::ValueError(
+            "points must be in the unit cube".to_string(),
+        ));
     }
-
-    // Exact computation: check all N coordinate values per dimension as candidate x_j
-    // For d dimensions, the candidate corners are products of the coordinate values.
-    // We implement a recursive enumeration.
-    let mut x = vec![0.0f64; d];
-    star_discrepancy_recursive(points, n, d, n_f, &mut x, 0, &mut disc);
-
-    Ok(disc)
-}
-
-/// Recursive helper to enumerate all coordinate-product corners.
-fn star_discrepancy_recursive(
-    points: &Array2<f64>,
-    n: usize,
-    d: usize,
-    n_f: f64,
-    x: &mut Vec<f64>,
-    dim: usize,
-    disc: &mut f64,
-) {
-    if dim == d {
-        // Count points in [0, x)
-        let count = (0..n)
-            .filter(|&i| (0..d).all(|j| points[[i, j]] < x[j]))
-            .count();
-
-        let vol: f64 = x.iter().product();
-        let gap = (count as f64 / n_f - vol).abs();
-        if gap > *disc {
-            *disc = gap;
-        }
-        return;
-    }
-
-    // Enumerate all distinct values of coordinate `dim` from the point set
-    let mut vals: Vec<f64> = (0..n).map(|i| points[[i, dim]]).collect();
-    vals.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    vals.dedup_by(|a, b| (*a - *b).abs() < 1e-15);
-
-    for &v in &vals {
-        x[dim] = v;
-        star_discrepancy_recursive(points, n, d, n_f, x, dim + 1, disc);
-    }
-}
-
-/// One-dimensional star discrepancy for a sorted column vector.
-fn star_discrepancy_1d(sorted: &[f64], n_f: f64) -> f64 {
-    let mut disc = 0.0f64;
-    for (i, &x) in sorted.iter().enumerate() {
-        let vol = x;
-        let count = i as f64; // points strictly less than x
-        disc = disc.max((count / n_f - vol).abs());
-        // Also check upper endpoint
-        let count_le = (i + 1) as f64;
-        disc = disc.max((count_le / n_f - vol).abs());
-    }
-    disc
+    Ok(discrepancy::star_discrepancy(&points.view()).0)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

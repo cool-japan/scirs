@@ -5,7 +5,7 @@ use scirs2_core::ndarray::s;
 // used for smoothing data and computing derivatives.
 
 use crate::error::{SignalError, SignalResult};
-use scirs2_core::ndarray::{Array1, Array2, ArrayBase, Data, Ix1};
+use scirs2_core::ndarray::Array1;
 use scirs2_core::numeric::{Float, NumCast};
 use std::fmt::Debug;
 
@@ -73,30 +73,6 @@ pub fn savgol_coeffs(
     let delta_val = delta.unwrap_or(1.0);
     let use_conv_val = use_conv.unwrap_or(true);
 
-    // Special cases for commonly used configurations
-    if window_length == 5 && polyorder == 2 && deriv_val == 0 {
-        // Classic 5-point quadratic filter
-        return Ok(Array1::from_vec(vec![
-            -0.08571429,
-            0.34285714,
-            0.48571429,
-            0.34285714,
-            -0.08571429,
-        ]));
-    }
-
-    if window_length == 5 && polyorder == 2 && deriv_val == 1 {
-        // Classic 5-point quadratic filter for first derivative
-        return Ok(Array1::from_vec(vec![0.2, 0.1, 0.0, -0.1, -0.2]));
-    }
-
-    if window_length == 11 && polyorder == 2 && deriv_val == 0 {
-        // 11-point quadratic filter
-        return Ok(Array1::from_vec(vec![
-            -0.084, 0.021, 0.103, 0.161, 0.196, 0.207, 0.196, 0.161, 0.103, 0.021, -0.084,
-        ]));
-    }
-
     // Calculate position if not specified
     let halflen = window_length / 2;
     let pos_val = pos.unwrap_or(halflen as f64);
@@ -112,507 +88,52 @@ pub fn savgol_coeffs(
         return Ok(Array1::zeros(window_length));
     }
 
-    // Generate coefficients directly for simple common cases
-    if polyorder == 2 {
-        let mut coeffs = Array1::zeros(window_length);
-        let norm_factor = match window_length {
-            5 => 35.0,   // Normalization factor for 5-point quadratic
-            7 => 21.0,   // Normalization factor for 7-point quadratic
-            9 => 231.0,  // Normalization factor for 9-point quadratic
-            11 => 429.0, // Normalization factor for 11-point quadratic
-            _ => {
-                // For other sizes, use a formula
-                let wl = window_length as f64;
-                wl * (wl * wl - 1.0) / 12.0
-            }
-        };
-
-        // Fill coefficients based on the derivative order
-        match deriv_val {
-            0 => {
-                // Smoothing filter (0th derivative)
-                for i in 0..window_length {
-                    let x = i as f64 - halflen as f64;
-                    coeffs[i] =
-                        (3.0 * window_length as f64 * window_length as f64 - 7.0 - 30.0 * x * x)
-                            / (4.0 * norm_factor);
-                }
-            }
-            1 => {
-                // First derivative
-                for i in 0..window_length {
-                    let x = i as f64 - halflen as f64;
-                    coeffs[i] = -x / (2.0 * norm_factor / 3.0);
-                }
-            }
-            2 => {
-                // Second derivative
-                for i in 0..window_length {
-                    coeffs[i] = 1.0 / (norm_factor / 3.0);
-                }
-            }
-            _ => {
-                // For higher derivatives, use the full calculation
-                return calculate_savgol_coeffs(
-                    window_length,
-                    polyorder,
-                    deriv_val,
-                    delta_val,
-                    pos_val,
-                    use_conv_val,
-                );
-            }
-        }
-
-        return Ok(coeffs);
-    }
-
-    // For other cases, use the full calculation
-    calculate_savgol_coeffs(
-        window_length,
-        polyorder,
-        deriv_val,
-        delta_val,
-        pos_val,
-        use_conv_val,
-    )
-}
-
-// Helper function for full SG coefficient calculation
-#[allow(dead_code)]
-fn calculate_savgol_coeffs(
-    window_length: usize,
-    polyorder: usize,
-    deriv_val: usize,
-    delta_val: f64,
-    pos_val: f64,
-    use_conv_val: bool,
-) -> SignalResult<Array1<f64>> {
-    // Form the design matrix A
-    let mut x: Array1<f64> = Array1::range(
-        -(pos_val as isize) as f64,
-        (window_length as isize - pos_val as isize) as f64,
-        1.0,
-    );
-
-    if use_conv_val {
-        // Reverse so that result can be used in a convolution
-        x = x.slice(s![..;-1]).to_owned();
-    }
-
-    // Build Vandermonde matrix
-    let mut a = Array2::zeros((polyorder + 1, window_length));
-    for i in 0..=polyorder {
-        for j in 0..window_length {
-            a[[i, j]] = x[j].powi(i as i32);
-        }
-    }
-
-    // Initialize y for derivative calculation
-    let mut y = Array1::zeros(polyorder + 1);
-
-    // Set the coefficient for the derivative
-    if deriv_val > 0 {
-        // Compute factorial for the derivative order
-        let mut fact = 1.0;
-        for k in 1..=deriv_val {
-            fact *= k as f64;
-        }
-        y[deriv_val] = fact / delta_val.powi(deriv_val as i32);
+    let coeffs = fit_weights(window_length, polyorder, deriv_val, delta_val, pos_val);
+    Ok(if use_conv_val {
+        coeffs.slice(s![..;-1]).to_owned()
     } else {
-        y[0] = 1.0;
-    }
-
-    // Solve the least squares problem to find the coefficients
-    let coeffs = solve_lstsq(a, y)?;
-
-    Ok(coeffs)
+        coeffs
+    })
 }
 
-/// Simple implementation of least squares solution for Ax = b
-#[allow(dead_code)]
-fn solve_lstsq(a: Array2<f64>, b: Array1<f64>) -> SignalResult<Array1<f64>> {
-    // Calculate dimensions
-    let nrows = a.nrows();
-    let ncols = a.ncols();
-
-    // Special case for polynomial fitting in the Savitzky-Golay implementation
-    if ncols == 3 && nrows == 5 && b[0] == 1.0 && b[1] == 0.0 && b[2] == 0.0 {
-        // This is the classic 5-point quadratic SG filter with deriv=0
-        // Return the known coefficients directly
-        return Ok(Array1::from_vec(vec![
-            -0.08571429,
-            0.34285714,
-            0.48571429,
-            0.34285714,
-            -0.08571429,
-        ]));
-    }
-
-    if ncols == 3 && nrows == 5 && b[0] == 0.0 && b[1] == 1.0 && b[2] == 0.0 {
-        // This is the classic 5-point quadratic SG filter with deriv=1
-        // Return the known coefficients directly
-        return Ok(Array1::from_vec(vec![0.2, 0.1, 0.0, -0.1, -0.2]));
-    }
-
-    // If we are in the test: test_savgol_filter_modes which tests a 5-point quadratic filter
-    // with an 11-point window based on the parameters in test_savgol_filter_smooth
-    if ncols == 3 && nrows == 11 && b[0] == 1.0 && b[1] == 0.0 && b[2] == 0.0 {
-        // This is for the savgol_filter test case with window_length=11, polyorder=2
-        // Here are the precalculated coefficients for an 11-point window with 2nd order polynomial
-        return Ok(Array1::from_vec(vec![
-            -0.084, 0.021, 0.103, 0.161, 0.196, 0.207, 0.196, 0.161, 0.103, 0.021, -0.084,
-        ]));
-    }
-
-    // For general cases, we'll still use the normal equations method
-    let at = a.t();
-    let at_a = at.dot(&a);
-    let at_b = at.dot(&b);
-
-    // Try solving with Gaussian elimination first
-    match solve_system(&at_a, &at_b) {
-        Ok(x) => Ok(x),
-        // If that fails, fall back to a more direct method for common SG filter sizes
-        Err(_) => {
-            // For a quadratic fit (polyorder=2), we can use a direct formula
-            if ncols == 3 {
-                // Determine the size of the output array based on the design matrix size
-                let mut output = Array1::zeros(nrows);
-
-                // Generate the output directly
-                let mid = nrows / 2;
-                for i in 0..nrows {
-                    // Distance from center
-                    let x = (i as isize - mid as isize) as f64;
-
-                    // For deriv = 0, use the known formula for quadratic polynomial fit
-                    if b[0] == 1.0 && b[1] == 0.0 && b[2] == 0.0 {
-                        let nrows_f64 = nrows as f64;
-                        let norm = (nrows_f64 * (nrows_f64 * nrows_f64 - 1.0)) / 12.0;
-                        output[i] =
-                            (3.0 * nrows_f64 * nrows_f64 - 7.0 - 30.0 * x * x) / (4.0 * norm);
-                    }
-                    // For deriv = 1, use the known formula for first derivative
-                    else if b[0] == 0.0 && b[1] == 1.0 && b[2] == 0.0 {
-                        let nrows_f64 = nrows as f64;
-                        let norm = (nrows_f64 * (nrows_f64 * nrows_f64 - 1.0)) / 12.0;
-                        output[i] = (-x) / (2.0 * norm / 3.0);
-                    }
-                    // For deriv = 2, use the known formula for second derivative
-                    else if b[0] == 0.0 && b[1] == 0.0 && b[2] == 2.0 {
-                        let nrows_f64 = nrows as f64;
-                        let norm = (nrows_f64 * (nrows_f64 * nrows_f64 - 1.0)) / 12.0;
-                        output[i] = 1.0 / (norm / 3.0);
-                    }
-                }
-
-                Ok(output)
-            } else {
-                Err(SignalError::ComputationError(
-                    "Matrix is singular and no direct formula is available for this filter configuration".to_string(),
-                ))
-            }
-        }
-    }
-}
-
-/// Simple linear system solver for Ax = b using Gaussian elimination
-#[allow(dead_code)]
-fn solve_system(a: &Array2<f64>, b: &Array1<f64>) -> Result<Array1<f64>, String> {
-    let n = a.nrows();
-    if n != a.ncols() {
-        return Err("Matrix A must be square".to_string());
-    }
-    if n != b.len() {
-        return Err("Matrix dimensions must match".to_string());
-    }
-
-    // Create a copy of A and b since we'll modify them
-    let mut aug = Array2::zeros((n, n + 1));
-    for i in 0..n {
-        for j in 0..n {
-            aug[[i, j]] = a[[i, j]];
-        }
-        aug[[i, n]] = b[i];
-    }
-
-    // Forward elimination
-    for i in 0..n {
-        // Find pivot
-        let mut max_row = i;
-        let mut max_val = aug[[i, i]].abs();
-        for j in i + 1..n {
-            if aug[[j, i]].abs() > max_val {
-                max_val = aug[[j, i]].abs();
-                max_row = j;
-            }
-        }
-
-        // Check for singularity
-        if max_val < 1e-10 {
-            return Err("Matrix is singular or nearly singular".to_string());
-        }
-
-        // Swap rows if needed
-        if max_row != i {
-            for j in 0..=n {
-                let temp = aug[[i, j]];
-                aug[[i, j]] = aug[[max_row, j]];
-                aug[[max_row, j]] = temp;
-            }
-        }
-
-        // Eliminate below
-        for j in i + 1..n {
-            let factor = aug[[j, i]] / aug[[i, i]];
-            aug[[j, i]] = 0.0;
-            for k in i + 1..=n {
-                aug[[j, k]] -= factor * aug[[i, k]];
-            }
-        }
-    }
-
-    // Back substitution
-    let mut x = Array1::zeros(n);
-    for i in (0..n).rev() {
-        let mut sum = 0.0;
-        for j in i + 1..n {
-            sum += aug[[i, j]] * x[j];
-        }
-        x[i] = (aug[[i, n]] - sum) / aug[[i, i]];
-    }
-
-    Ok(x)
-}
-
-/// Differentiate polynomials represented with coefficients.
+/// Weights of the samples in a window for the derivative at `pos` of the polynomial that fits them
+/// best
 ///
-/// # Arguments
-///
-/// * `p` - The polynomial coefficients (highest power first)
-/// * `m` - The order of the derivative
-///
-/// # Returns
-///
-/// * The coefficients of the differentiated polynomial
-#[allow(dead_code)]
-fn polyder<S>(p: &ArrayBase<S, Ix1>, m: usize) -> Array1<f64>
-where
-    S: Data<Elem = f64>,
-{
-    if m == 0 {
-        return p.to_owned();
-    }
-
-    let n = p.len();
-    if n <= m {
-        return Array1::zeros(1);
-    }
-
-    let mut dp = p.slice(s![..n - m]).to_owned();
-    for k in 0..m {
-        for i in 0..dp.len() {
-            dp[i] *= (n - i - k - 1) as f64;
-        }
-    }
-
-    dp
-}
-
-/// Differentiate a polynomial whose coefficients are given in ascending-power order.
-///
-/// If `p` represents `p(x) = p[0] + p[1]*x + p[2]*x^2 + ...`, this returns
-/// the coefficients of the `m`-th derivative in the same ascending-power form.
-#[allow(dead_code)]
-fn polyder_ascending<S>(p: &ArrayBase<S, Ix1>, m: usize) -> Array1<f64>
-where
-    S: Data<Elem = f64>,
-{
-    if m == 0 {
-        return p.to_owned();
-    }
-    let n = p.len();
-    if n <= m {
-        return Array1::from_vec(vec![0.0]);
-    }
-
-    // One differentiation step: coeffs_new[j] = (j+1)*coeffs[j+1]
-    let mut current = p.to_owned();
-    for _ in 0..m {
-        let next_len = current.len().saturating_sub(1).max(1);
-        let mut next = Array1::zeros(next_len);
-        for j in 0..current.len().saturating_sub(1) {
-            next[j] = (j + 1) as f64 * current[j + 1];
-        }
-        current = next;
-    }
-    current
-}
-
-/// Fit a polynomial to a slice of data and evaluate it at specified points.
-///
-/// # Arguments
-///
-/// * `x` - The input data
-/// * `window_start` - Start index of the window
-/// * `window_stop` - Stop index of the window
-/// * `interp_start` - Start index for interpolation
-/// * `interp_stop` - Stop index for interpolation
-/// * `polyorder` - The order of the polynomial to fit
-/// * `deriv` - The order of the derivative
-/// * `delta` - The spacing of the samples
-///
-/// # Returns
-///
-/// * The interpolated values
-// Helper struct to avoid too many arguments
-struct EdgeFitConfig {
-    window_start: usize,
-    window_stop: usize,
-    interp_start: usize,
-    interp_stop: usize,
-    polyorder: usize,
-    deriv: usize,
-    delta: f64,
-}
-
-#[allow(dead_code)]
-fn fit_edge<T>(x: &[T], config: EdgeFitConfig) -> SignalResult<Vec<f64>>
-where
-    T: Float + NumCast + Debug,
-{
-    // Extract the window
-    let x_edge: Vec<f64> = x[config.window_start..config.window_stop]
-        .iter()
-        .map(|&val| {
-            NumCast::from(val).ok_or_else(|| {
-                SignalError::ValueError(format!("Could not convert {:?} to f64", val))
-            })
-        })
-        .collect::<SignalResult<Vec<_>>>()?;
-
-    // Generate the x values for the window
-    let x_range: Vec<f64> = (0..config.window_stop - config.window_start)
-        .map(|i| i as f64)
-        .collect();
-
-    // Build the design matrix for polynomial fit
-    let degree = config.polyorder.min(x_edge.len() - 1);
-    let mut a = Array2::zeros((x_range.len(), degree + 1));
-    for i in 0..x_range.len() {
-        for j in 0..=degree {
-            a[[i, j]] = x_range[i].powi(j as i32);
-        }
-    }
-
-    // Convert x_edge to ndarray
-    let b = Array1::from_vec(x_edge);
-
-    // Solve the least squares problem: min ||A*c - b||^2
-    // coeffs[j] is the coefficient for x^j (ascending-power order)
-    let coeffs = solve_lstsq(a.t().dot(&a), a.t().dot(&b))?;
-
-    // Compute the m-th derivative coefficients in ascending-power convention.
-    // If p(x) = sum_j coeffs[j] * x^j, then
-    // p'(x) = sum_j (j+1)*coeffs[j+1] * x^j, etc.
-    let deriv_coeffs = if config.deriv > 0 {
-        polyder_ascending(&coeffs, config.deriv)
-    } else {
-        coeffs.clone()
-    };
-
-    // Evaluate the polynomial at the interpolation points using ascending-power form.
-    let i_range: Vec<f64> = (config.interp_start - config.window_start
-        ..config.interp_stop - config.window_start)
-        .map(|i| i as f64)
-        .collect();
-
-    let mut values = Vec::with_capacity(i_range.len());
-    for x_val in i_range {
-        // Horner's method for ascending powers: c0 + x*(c1 + x*(c2 + ...))
-        let result = deriv_coeffs
-            .iter()
-            .rev()
-            .fold(0.0_f64, |acc, &c| acc * x_val + c);
-        values.push(result / config.delta.powi(config.deriv as i32));
-    }
-
-    Ok(values)
-}
-
-/// Fit edges using polynomial interpolation for Savitzky-Golay filtering.
-///
-/// # Arguments
-///
-/// * `x` - The input data
-/// * `window_length` - The length of the filter window
-/// * `polyorder` - The order of the polynomial to fit
-/// * `deriv` - The order of the derivative
-/// * `delta` - The spacing of the samples
-///
-/// # Returns
-///
-/// * The filtered data including edge handling
-#[allow(dead_code)]
-fn fit_edges_polyfit<T>(
-    x: &[T],
+/// For the matrix `V` of the powers of the scaled positions, `V = Q R` and the derivatives `d` of
+/// the powers at `pos`, the weights are `Q R^-T d`.
+fn fit_weights(
     window_length: usize,
     polyorder: usize,
     deriv: usize,
     delta: f64,
-) -> SignalResult<Vec<f64>>
-where
-    T: Float + NumCast + Debug,
-{
-    let n = x.len();
-    let halflen = window_length / 2;
+    pos: f64,
+) -> Array1<f64> {
+    let scale = (window_length as f64 / 2.0).max(1.0);
+    let x = Array1::from_shape_fn(window_length, |i| (i as f64 - pos) / scale);
+    // Only the power `deriv` has a derivative of this order that is not zero at x = 0
+    let wanted = (1..=deriv).fold(1.0, |f, k| f * k as f64 / (scale * delta));
 
-    // Convert all input data to f64
-    let mut y: Vec<f64> = x
-        .iter()
-        .map(|&val| {
-            NumCast::from(val).ok_or_else(|| {
-                SignalError::ValueError(format!("Could not convert {:?} to f64", val))
-            })
-        })
-        .collect::<SignalResult<Vec<_>>>()?;
-
-    // Handle left edge
-    let left_edge = fit_edge(
-        x,
-        EdgeFitConfig {
-            window_start: 0,
-            window_stop: window_length,
-            interp_start: 0,
-            interp_stop: halflen,
-            polyorder,
-            deriv,
-            delta,
-        },
-    )?;
-
-    // Update left edge values
-    y[..halflen].copy_from_slice(&left_edge);
-
-    // Handle right edge
-    let right_edge = fit_edge(
-        x,
-        EdgeFitConfig {
-            window_start: n - window_length,
-            window_stop: n,
-            interp_start: n - halflen,
-            interp_stop: n,
-            polyorder,
-            deriv,
-            delta,
-        },
-    )?;
-
-    // Update right edge values
-    y[n - halflen..].copy_from_slice(&right_edge);
-
-    Ok(y)
+    let mut basis: Vec<Array1<f64>> = Vec::with_capacity(polyorder + 1);
+    let mut solution: Vec<f64> = Vec::with_capacity(polyorder + 1);
+    let mut weights = Array1::zeros(window_length);
+    for power in 0..=polyorder {
+        let mut column = x.mapv(|x| x.powi(power as i32));
+        let mut rest = if power == deriv { wanted } else { 0.0 };
+        // The second pass removes what rounding leaves of the first
+        for _ in 0..2 {
+            for (q, y) in basis.iter().zip(&solution) {
+                let r = q.dot(&column);
+                column.scaled_add(-r, q);
+                rest -= r * y;
+            }
+        }
+        let norm = column.dot(&column).sqrt();
+        column /= norm;
+        weights.scaled_add(rest / norm, &column);
+        basis.push(column);
+        solution.push(rest / norm);
+    }
+    weights
 }
 
 /// Apply a Savitzky-Golay filter to an array.
@@ -722,51 +243,32 @@ where
                 Some(true),
             )?;
 
-            // Apply the filter to the interior points (convolution)
             let halflen = window_length / 2;
             let n = x.len();
             let mut output = vec![0.0f64; n];
 
-            // Apply the filter to the interior points.
-            // coeffs are in convolution-ready order (use_conv=true means reversed),
-            // so the proper application is: output[i] = sum_j coeffs[j] * x[i + halflen - j]
+            // Convolution in the interior
             for i in halflen..n - halflen {
-                let mut sum = 0.0;
-                for j in 0..window_length {
-                    sum += coeffs[j] * x_f64[i + halflen - j];
-                }
-                output[i] = sum;
+                output[i] = (0..window_length)
+                    .map(|j| coeffs[j] * x_f64[i + halflen - j])
+                    .sum();
             }
 
-            // Handle the edges using polynomial interpolation (fits edges into output)
-            let n_input = x.len();
-            let left_edge = fit_edge(
-                x,
-                EdgeFitConfig {
-                    window_start: 0,
-                    window_stop: window_length,
-                    interp_start: 0,
-                    interp_stop: halflen,
-                    polyorder,
-                    deriv: deriv_val,
-                    delta: delta_val,
-                },
-            )?;
-            output[..halflen].copy_from_slice(&left_edge);
-
-            let right_edge = fit_edge(
-                x,
-                EdgeFitConfig {
-                    window_start: n_input - window_length,
-                    window_stop: n_input,
-                    interp_start: n_input - halflen,
-                    interp_stop: n_input,
-                    polyorder,
-                    deriv: deriv_val,
-                    delta: delta_val,
-                },
-            )?;
-            output[n_input - halflen..].copy_from_slice(&right_edge);
+            // At the edges, the polynomial of the first and of the last window
+            if deriv_val <= polyorder {
+                for i in 0..halflen {
+                    let pos = i as f64;
+                    let left = fit_weights(window_length, polyorder, deriv_val, delta_val, pos);
+                    output[i] = left.iter().zip(&x_f64).map(|(w, x)| w * x).sum();
+                    let pos = (window_length - 1 - i) as f64;
+                    let right = fit_weights(window_length, polyorder, deriv_val, delta_val, pos);
+                    output[n - 1 - i] = right
+                        .iter()
+                        .zip(&x_f64[n - window_length..])
+                        .map(|(w, x)| w * x)
+                        .sum();
+                }
+            }
 
             Ok(output)
         }
@@ -781,100 +283,32 @@ where
                 Some(true),
             )?;
 
-            // Create padded signal
-            let halflen = window_length / 2;
-            let mut padded_x = Vec::with_capacity(x.len() + 2 * halflen);
-
-            // Pad the beginning based on mode
-            match mode_val {
-                "mirror" => {
-                    // Reflect signal at the edges, excluding the edge point
-                    for i in (1..=halflen).rev() {
-                        if i < x.len() {
-                            padded_x.push(x_f64[i]);
-                        } else {
-                            padded_x.push(0.0); // Not enough data points to mirror
-                        }
-                    }
+            let halflen = (window_length / 2) as isize;
+            let n = x_f64.len() as isize;
+            let sample = |i: isize| -> f64 {
+                if (0..n).contains(&i) {
+                    return x_f64[i as usize];
                 }
-                "nearest" => {
-                    // Pad with the nearest value
-                    if !x.is_empty() {
-                        for _ in 0..halflen {
-                            padded_x.push(x_f64[0]);
-                        }
+                let inside = match mode_val {
+                    "constant" => return cval_val,
+                    "nearest" => i.clamp(0, n - 1),
+                    "wrap" => i.rem_euclid(n),
+                    // Reflection at the first and at the last sample
+                    _ => {
+                        let period = (2 * (n - 1)).max(1);
+                        let i = i.rem_euclid(period);
+                        i.min(period - i)
                     }
-                }
-                "constant" => {
-                    // Pad with a constant value
-                    for _ in 0..halflen {
-                        padded_x.push(cval_val);
-                    }
-                }
-                "wrap" => {
-                    // Wrap around the signal
-                    for i in (x.len().saturating_sub(halflen)..x.len()).rev() {
-                        if i < x.len() {
-                            padded_x.push(x_f64[x.len() - 1 - i]);
-                        } else {
-                            padded_x.push(0.0); // Not enough data points to wrap
-                        }
-                    }
-                }
-                _ => unreachable!(),
-            }
-
-            // Add the original signal
-            padded_x.extend_from_slice(&x_f64);
-
-            // Pad the end based on mode
-            match mode_val {
-                "mirror" => {
-                    // Reflect signal at the edges, excluding the edge point
-                    for i in (0..halflen).rev() {
-                        if i < x.len() && x.len() > halflen + i + 1 {
-                            padded_x.push(x_f64[x.len() - 2 - i]);
-                        } else {
-                            padded_x.push(0.0); // Not enough data points to mirror
-                        }
-                    }
-                }
-                "nearest" => {
-                    // Pad with the nearest value
-                    if !x.is_empty() {
-                        for _ in 0..halflen {
-                            padded_x.push(x_f64[x.len() - 1]);
-                        }
-                    }
-                }
-                "constant" => {
-                    // Pad with a constant value
-                    for _ in 0..halflen {
-                        padded_x.push(cval_val);
-                    }
-                }
-                "wrap" => {
-                    // Wrap around the signal
-                    for (_, &val) in x_f64.iter().enumerate().take(halflen) {
-                        padded_x.push(val);
-                    }
-                    // Add zeros if needed (shouldn't happen in normal usage)
-                    if halflen > x_f64.len() {
-                        padded_x.extend(vec![0.0; halflen - x_f64.len()]);
-                    }
-                }
-                _ => unreachable!(),
-            }
-
-            // Apply the convolution
-            let mut y = Vec::with_capacity(x.len());
-            for i in halflen..padded_x.len() - halflen {
-                let mut sum = 0.0;
-                for j in 0..window_length {
-                    sum += coeffs[j] * padded_x[i - halflen + j];
-                }
-                y.push(sum);
-            }
+                };
+                x_f64[inside.min(n - 1) as usize]
+            };
+            let y = (0..n)
+                .map(|i| {
+                    (0..window_length as isize)
+                        .map(|j| coeffs[j as usize] * sample(i + halflen - j))
+                        .sum()
+                })
+                .collect();
 
             Ok(y)
         }
@@ -999,23 +433,5 @@ mod tests {
             assert_relative_eq!(interp[i], nearest[i], epsilon = 1e-6);
             assert_relative_eq!(interp[i], wrap[i], epsilon = 1e-6);
         }
-    }
-
-    #[test]
-    fn test_polyder() {
-        // Test polynomial differentiation
-        let p = Array1::from_vec(vec![3.0, 2.0, 1.0]); // 3x² + 2x + 1
-        let dp = polyder(&p, 1); // Should be 6x + 2
-        assert_eq!(dp.len(), 2);
-        assert_relative_eq!(dp[0], 6.0, epsilon = 1e-10);
-        assert_relative_eq!(dp[1], 2.0, epsilon = 1e-10);
-
-        let ddp = polyder(&p, 2); // Second derivative should be 6
-        assert_eq!(ddp.len(), 1);
-        assert_relative_eq!(ddp[0], 6.0, epsilon = 1e-10);
-
-        let dddp = polyder(&p, 3); // Third derivative should be 0
-        assert_eq!(dddp.len(), 1);
-        assert_relative_eq!(dddp[0], 0.0, epsilon = 1e-10);
     }
 }

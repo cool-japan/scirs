@@ -12,7 +12,7 @@
 //!
 //! ## 🎯 Key Features
 //!
-//! - **SciPy Compatibility**: Drop-in replacement for `scipy.signal` functions
+//! - **Modeled after SciPy**: names and results follow `scipy.signal`; the arguments follow Rust
 //! - **Digital Filters**: FIR, IIR, Butterworth, Chebyshev, elliptic, Bessel
 //! - **Spectral Analysis**: FFT-based PSD, spectrograms, Lomb-Scargle periodograms
 //! - **Wavelet Transforms**: DWT, CWT, dual-tree complex wavelets, 2D transforms
@@ -37,7 +37,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! scirs2-signal = "0.6.7"
+//! scirs2-signal = "0.6.8"
 //! ```
 //!
 //! ```rust
@@ -49,7 +49,7 @@
 //! let filtered = convolve(&signal, &kernel, "same").expect("operation should succeed");
 //! ```
 //!
-//! ## 🔒 Version: 0.6.7
+//! ## 🔒 Version: 0.6.8
 
 // Core error handling - ESSENTIAL
 pub mod error;
@@ -96,13 +96,16 @@ pub mod wpt_enhanced;
 pub mod denoise;
 pub mod denoise_advanced;
 pub mod denoise_enhanced;
+mod eig;
 pub mod emd;
 pub mod hilbert;
 pub mod median;
 pub mod parametric;
 pub mod parametric_advanced;
 pub mod parametric_advanced_enhanced;
+mod poly;
 pub mod spline;
+mod state_space_kernel;
 pub mod swt;
 pub mod sysid;
 pub mod sysid_advanced_enhanced;

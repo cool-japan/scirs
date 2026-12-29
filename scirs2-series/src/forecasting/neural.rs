@@ -150,6 +150,8 @@ mod simple_nn {
     use super::*;
     use scirs2_core::ndarray::Array2;
     use scirs2_core::numeric::Float;
+    use scirs2_core::random::rngs::SmallRng;
+    use scirs2_core::random::{RngExt, SeedableRng};
 
     /// Simple feedforward layer
     #[derive(Debug, Clone)]
@@ -165,23 +167,12 @@ mod simple_nn {
         pub fn new(_input_size: usize, outputsize: usize) -> Self {
             // Initialize with small random values (simplified Xavier initialization)
             let scale = F::from(0.1).expect("Failed to convert constant to float");
-            let mut weights = Array2::zeros((_input_size, outputsize));
-            let mut biases = Array1::zeros(outputsize);
-
-            // Simple pseudo-random initialization
-            for i in 0.._input_size {
-                for j in 0..outputsize {
-                    let val = F::from((i * j + 1) as f64 * 0.001)
-                        .expect("Failed to convert to float")
-                        % scale;
-                    weights[[i, j]] =
-                        val - scale / F::from(2).expect("Failed to convert constant to float");
-                }
-            }
-
-            for i in 0..outputsize {
-                biases[i] = F::from(i as f64 * 0.001).expect("Failed to convert to float") % scale;
-            }
+            // Uniform in -scale/2..scale/2, the same in each run
+            let mut rng = SmallRng::seed_from_u64((_input_size * 10007 + outputsize) as u64);
+            let mut uniform =
+                || scale * F::from(rng.random::<f64>() - 0.5).expect("Failed to convert to float");
+            let weights = Array2::from_shape_simple_fn((_input_size, outputsize), &mut uniform);
+            let biases = Array1::from_shape_simple_fn(outputsize, &mut uniform);
 
             Self { weights, biases }
         }
@@ -202,9 +193,7 @@ mod simple_nn {
 
     /// Hyperbolic tangent activation function
     pub fn tanh<F: Float>(x: F) -> F {
-        let exp_pos = x.exp();
-        let exp_neg = (-x).exp();
-        (exp_pos - exp_neg) / (exp_pos + exp_neg)
+        x.tanh()
     }
 
     /// Sigmoid activation function

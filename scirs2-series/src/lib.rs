@@ -29,14 +29,14 @@
 //! | `arima` | `statsmodels.tsa.arima.model.ARIMA` | ARIMA forecasting |
 //! | `var` | `statsmodels.tsa.vector_ar.var_model.VAR` | Vector autoregression |
 //! | `anomaly` | - | Anomaly/outlier detection |
-//! | `changepoint` | `ruptures` | Change point detection |
+//! | `change_point` | `ruptures` | Change point detection |
 //! | `causality` | `statsmodels.tsa.stattools.grangercausalitytests` | Granger causality testing |
 //!
 //! ## 🚀 Quick Start
 //!
 //! ```toml
 //! [dependencies]
-//! scirs2-series = "0.6.7"
+//! scirs2-series = "0.6.8"
 //! ```
 //!
 //! ```rust,no_run
@@ -50,7 +50,7 @@
 //! // result.trend, result.seasonal, result.residual
 //! ```
 //!
-//! ## 🔒 Version: 0.6.7
+//! ## 🔒 Version: 0.6.8
 //! - Change point detection
 //!   - PELT (Pruned Exact Linear Time) algorithm
 //!   - Binary segmentation

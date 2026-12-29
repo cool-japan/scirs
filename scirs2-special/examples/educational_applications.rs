@@ -1240,7 +1240,9 @@ fn gradient_noise_2d(x: f64, y: f64) -> f64 {
 
     // Simple hash function for gradients
     let hash = |x: i32, y: i32| -> f64 {
-        let h = (x.wrapping_mul(374761393) + y.wrapping_mul(668265263)) as u32;
+        let h = x
+            .wrapping_mul(374761393)
+            .wrapping_add(y.wrapping_mul(668265263)) as u32;
         (h as f64 / u32::MAX as f64) * 2.0 - 1.0
     };
 

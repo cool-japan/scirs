@@ -109,12 +109,15 @@ impl GeoTransform {
         (geo_x, geo_y)
     }
 
-    /// Transform geographic coordinates to pixel coordinates
+    /// Transform geographic coordinates to pixel coordinates, or to NaN if the transform is
+    /// singular
     pub fn geo_to_pixel(&self, geo_x: f64, geo_y: f64) -> (f64, f64) {
-        let det = self.pixel_width * self.pixel_height - self.x_rotation * self.y_rotation;
-        if det.abs() < 1e-10 {
-            return (0.0, 0.0); // Singular transform
-        }
+        let Some(det) = scirs2_core::numeric::small_matrix::det2([
+            [self.pixel_width, self.x_rotation],
+            [self.y_rotation, self.pixel_height],
+        ]) else {
+            return (f64::NAN, f64::NAN); // Singular transform
+        };
 
         let dx = geo_x - self.x_origin;
         let dy = geo_y - self.y_origin;

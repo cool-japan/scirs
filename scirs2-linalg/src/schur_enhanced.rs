@@ -139,6 +139,15 @@ pub fn real_schur_decompose<T: SchurFloat>(
         });
     }
 
+    // The thresholds below are for matrices with elements near one; `2^k a` has the same `q`.
+    let largest = a.iter().fold(T::zero(), |m, x| m.max(x.abs()));
+    if let Some(k) = crate::pow2_scale::unit_exponent(largest).filter(|k| *k != 0) {
+        let scaled = crate::pow2_scale::scaled(a, k);
+        let RealSchurResult { q, mut t } = real_schur_decompose(&scaled.view(), max_iter, tol)?;
+        t.mapv_inplace(|x| crate::pow2_scale::mul_pow2(x, -k));
+        return Ok(RealSchurResult { q, t });
+    }
+
     // Reduce to upper Hessenberg form first (more efficient for QR iteration)
     let (mut h, mut q) = hessenberg_decompose(a)?;
 
@@ -842,7 +851,6 @@ where
                 blocks_cur[pos].0,
                 blocks_cur[pos].1,
                 blocks_cur[pos + 1].1,
-                tol,
             )?;
             // Update blocks_cur after swap
             let new_start = blocks_cur[pos].0;
@@ -877,97 +885,43 @@ fn identify_schur_blocks<T: SchurFloat>(t: &Array2<T>, tol: T) -> Vec<(usize, us
 }
 
 /// Swap two adjacent diagonal blocks of a real Schur form (T, Q).
-/// Block A starts at `start`, has size `size_a`; block B immediately follows
-/// with size `size_b`.
+/// Block A starts at `start`, has size `sa`; block B immediately follows
+/// with size `sb`.
 fn swap_schur_blocks<T: SchurFloat>(
     q: &mut Array2<T>,
     t: &mut Array2<T>,
     start: usize,
-    size_a: usize,
-    size_b: usize,
-    _tol: T,
+    sa: usize,
+    sb: usize,
 ) -> LinalgResult<()> {
-    let n = t.nrows();
-    let sa = size_a;
-    let sb = size_b;
-    let p = start;
-
-    // Extract the (sa+sb) × (sa+sb) sub-block
-    let blk_size = sa + sb;
-    if p + blk_size > n {
+    let end = start + sa + sb;
+    if end > t.nrows() {
         return Err(LinalgError::IndexError(
             "swap_schur_blocks: block exceeds matrix dimensions".into(),
         ));
     }
+    let block = t.slice(s![start..end, start..end]);
+    let (t_aa, t_bb) = (block.slice(s![..sa, ..sa]), block.slice(s![sa.., sa..]));
+    let t_ab = block.slice(s![..sa, sa..]);
 
-    // For 1×1 ↔ 1×1: direct swap via one Givens rotation
-    if sa == 1 && sb == 1 {
-        let t11 = t[[p, p]];
-        let t12 = t[[p, p + 1]];
-        let t22 = t[[p + 1, p + 1]];
-        // Find G such that G^T [[t11, t12],[0, t22]] G has swapped diagonal
-        // Solve: (t22 - t11) * c * s = t12 * c^2 - 0 * s^2
-        // Use standard formula from Golub & Van Loan
-        let diff = t22 - t11;
-        let (c, s) = if diff.abs() < T::epsilon() && t12.abs() < T::epsilon() {
-            (T::one(), T::zero())
-        } else {
-            let val = diff / (t12 + T::epsilon());
-            let theta = T::one() / (val + (T::one() + val * val).sqrt());
-            let c = T::one() / (T::one() + theta * theta).sqrt();
-            let s = c * theta;
-            (c, s)
-        };
-        apply_givens_cols(t, p, p + 1, p, n, c, s)?;
-        apply_givens_rows(t, p, p + 1, 0, p + 2, c, s)?;
-        apply_givens_rows(q, p, p + 1, 0, n, c, s)?;
-        return Ok(());
-    }
+    // The columns of [-X; I] with T_aa X - X T_bb = T_ab span the invariant subspace of block B
+    let x = crate::matrix_equations::solve_sylvester(&t_aa, &t_bb.mapv(|v| -v).view(), &t_ab)?;
+    // The other columns only complete them to a regular matrix
+    let mut basis = Array2::<T>::zeros((sa + sb, sa + sb));
+    basis.slice_mut(s![..sa, ..sb]).assign(&x.mapv(|v| -v));
+    basis.slice_mut(s![sa.., ..sb]).assign(&Array2::eye(sb));
+    basis.slice_mut(s![..sa, sb..]).assign(&Array2::eye(sa));
+    let (u, _) = crate::decomposition::qr(&basis.view(), None)?;
 
-    // For larger blocks: use the Sylvester equation approach.
-    // Solve T_bb X - X T_aa = T_ab, then eliminate T_ab via elementary transformation.
-    let t_aa = t.slice(s![p..p + sa, p..p + sa]).to_owned();
-    let t_bb = t
-        .slice(s![p + sa..p + blk_size, p + sa..p + blk_size])
-        .to_owned();
-    let t_ab = t.slice(s![p..p + sa, p + sa..p + blk_size]).to_owned();
-
-    // Solve Sylvester: T_bb X - X T_aa = T_ab
-    // Rewrite as: T_aa X^T + X^T (-T_bb) = -T_ab^T
-    let neg_tbb = t_bb.mapv(|v| -v);
-    let neg_tab_t = t_ab.t().mapv(|v| -v).to_owned();
-    let x_t =
-        crate::matrix_equations::solve_sylvester(&t_aa.view(), &neg_tbb.view(), &neg_tab_t.view())?;
-    let x = x_t.t().to_owned();
-
-    // Construct the transformation matrix Q_swap = [I_bb  0; X  I_aa]^{-1} ... [I_aa X; 0 I_bb]
-    // Build elementary block eliminator E = [[I, X], [0, I]] for the (sa, sb) partition
-    let mut e = Array2::<T>::eye(blk_size);
-    for i in 0..sa {
-        for j in 0..sb {
-            e[[i, sa + j]] = x[[i, j]];
-        }
-    }
-    // Orthogonalise E via QR to get orthogonal U
-    let e_t = e.t().to_owned();
-    let (u_t, _r) = crate::decomposition::qr(&e_t.view(), None)?;
-    let u = u_t.t().to_owned();
-
-    // Apply U: T[p..p+blk_size, *] <- U^T * T[p..p+blk_size, *]
-    let block_rows = t.slice(s![p..p + blk_size, ..]).to_owned();
-    let new_block_rows = u.t().dot(&block_rows);
-    t.slice_mut(s![p..p + blk_size, ..]).assign(&new_block_rows);
-
-    // Apply U from right: T[*, p..p+blk_size] <- T[*, p..p+blk_size] * U
-    let block_cols = t.slice(s![.., p..p + blk_size]).to_owned();
-    let new_block_cols = block_cols.dot(&u);
-    t.slice_mut(s![.., p..p + blk_size]).assign(&new_block_cols);
-
-    // Accumulate in Q
-    let q_block = q.slice(s![.., p..p + blk_size]).to_owned();
-    let new_q_block = q_block.dot(&u);
-    q.slice_mut(s![.., p..p + blk_size]).assign(&new_q_block);
-
+    let rows = u.t().dot(&t.slice(s![start..end, ..]));
+    t.slice_mut(s![start..end, ..]).assign(&rows);
+    let columns = t.slice(s![.., start..end]).dot(&u);
+    t.slice_mut(s![.., start..end]).assign(&columns);
+    // zero up to rounding errors
+    t.slice_mut(s![start + sb..end, start..start + sb])
+        .fill(T::zero());
+    let columns = q.slice(s![.., start..end]).dot(&u);
+    q.slice_mut(s![.., start..end]).assign(&columns);
     Ok(())
 }
 

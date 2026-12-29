@@ -5,6 +5,7 @@
 //! and Gauss quadrature rules for each polynomial family.
 
 use crate::error::{IntegrateError, IntegrateResult};
+use crate::quadrature::gaussian::golub_welsch;
 use std::f64::consts::PI;
 
 use super::types::{PolynomialBasis, TruncationScheme};
@@ -369,16 +370,14 @@ pub fn gauss_quadrature(
 /// Returns (nodes, weights) such that:
 /// sum_i w_i f(x_i) ≈ E\[f(X)\] = integral f(x) exp(-x^2/2)/sqrt(2 pi) dx
 ///
-/// The Golub-Welsch algorithm returns z_i^2 (summing to 1), which directly
-/// gives the expectation weights since mu_0/sqrt(2pi) = 1 for the probabilist
-/// convention (mu_0 = sqrt(2pi)).
+/// Weights sum to 1 (probability measure normalization).
 fn gauss_hermite(n: usize) -> IntegrateResult<(Vec<f64>, Vec<f64>)> {
-    let mut diag = vec![0.0_f64; n];
+    let diag = vec![0.0_f64; n];
     let mut off_diag = vec![0.0_f64; n.saturating_sub(1)];
     for i in 0..n.saturating_sub(1) {
         off_diag[i] = ((i + 1) as f64).sqrt();
     }
-    golub_welsch(&diag, &off_diag)
+    golub_welsch(&diag, &off_diag, 1.0)
 }
 
 /// Gauss-Legendre quadrature on \[-1, 1\] (uniform probability measure).
@@ -388,15 +387,13 @@ fn gauss_hermite(n: usize) -> IntegrateResult<(Vec<f64>, Vec<f64>)> {
 ///
 /// Weights sum to 1 (probability measure normalization).
 fn gauss_legendre_nodes_weights(n: usize) -> IntegrateResult<(Vec<f64>, Vec<f64>)> {
-    let mut diag = vec![0.0_f64; n];
+    let diag = vec![0.0_f64; n];
     let mut off_diag = vec![0.0_f64; n.saturating_sub(1)];
     for i in 0..n.saturating_sub(1) {
         let ip1 = (i + 1) as f64;
         off_diag[i] = ip1 / (4.0 * ip1 * ip1 - 1.0).sqrt();
     }
-    // Golub-Welsch returns z_i^2 summing to 1, which directly gives
-    // E[f(X)] for X ~ Uniform[-1,1] since mu_0/2 = 2/2 = 1.
-    golub_welsch(&diag, &off_diag)
+    golub_welsch(&diag, &off_diag, 1.0)
 }
 
 /// Gauss-Laguerre quadrature on \[0, inf) with exp(-x) probability measure.
@@ -404,8 +401,7 @@ fn gauss_legendre_nodes_weights(n: usize) -> IntegrateResult<(Vec<f64>, Vec<f64>
 /// Returns (nodes, weights) such that:
 /// sum_i w_i f(x_i) ≈ E\[f(X)\] = integral_0^inf f(x) exp(-x) dx
 ///
-/// For Laguerre, mu_0 = integral exp(-x) dx = 1, so Golub-Welsch z_i^2
-/// directly gives expectation weights.
+/// Weights sum to 1, the integral of exp(-x).
 fn gauss_laguerre(n: usize) -> IntegrateResult<(Vec<f64>, Vec<f64>)> {
     let mut diag = vec![0.0_f64; n];
     let mut off_diag = vec![0.0_f64; n.saturating_sub(1)];
@@ -415,7 +411,7 @@ fn gauss_laguerre(n: usize) -> IntegrateResult<(Vec<f64>, Vec<f64>)> {
     for i in 0..n.saturating_sub(1) {
         off_diag[i] = (i + 1) as f64;
     }
-    golub_welsch(&diag, &off_diag)
+    golub_welsch(&diag, &off_diag, 1.0)
 }
 
 /// Gauss-Jacobi quadrature on \[-1, 1\] with weight (1-x)^a (1+x)^b.
@@ -441,172 +437,19 @@ fn gauss_jacobi(n: usize, a: f64, b: f64) -> IntegrateResult<(Vec<f64>, Vec<f64>
     for i in 0..n.saturating_sub(1) {
         let nf = (i + 1) as f64;
         let denom = 2.0 * nf + a + b;
+        if i == 0 {
+            // nf + a + b and denom - 1 are equal, and zero for a + b = -1
+            off_diag[i] = (4.0 * (1.0 + a) * (1.0 + b) / (denom + 1.0)).sqrt() / denom;
+            continue;
+        }
         off_diag[i] = (4.0 * nf * (nf + a) * (nf + b) * (nf + a + b)
             / (denom * denom * (denom + 1.0) * (denom - 1.0)))
             .sqrt();
     }
 
-    // Golub-Welsch returns z_i^2 (summing to 1), which already gives
-    // expectation weights for the Beta(a+1, b+1) probability measure
-    // on [-1, 1] (the weight function normalized to integrate to 1).
-    golub_welsch(&diag, &off_diag)
-}
-
-// ---------------------------------------------------------------------------
-// Golub-Welsch algorithm
-// ---------------------------------------------------------------------------
-
-/// Golub-Welsch algorithm: compute quadrature nodes and weights from the
-/// symmetric tridiagonal Jacobi matrix of recurrence coefficients.
-///
-/// Input: diagonal `diag` (length n) and sub-diagonal `off_diag` (length n-1).
-///
-/// Output: (nodes, weights) where nodes are eigenvalues and
-/// weights\[i\] = first_component^2 of eigenvector i.
-fn golub_welsch(diag: &[f64], off_diag: &[f64]) -> IntegrateResult<(Vec<f64>, Vec<f64>)> {
-    symmetric_tridiag_eig(diag, off_diag)
-}
-
-/// Symmetric tridiagonal eigenvalue/eigenvector computation.
-///
-/// Uses the Jacobi eigenvalue algorithm on the full matrix built from the
-/// tridiagonal form. Returns eigenvalues and the squared first components
-/// of eigenvectors (for Golub-Welsch quadrature weights).
-fn symmetric_tridiag_eig(diag: &[f64], off_diag: &[f64]) -> IntegrateResult<(Vec<f64>, Vec<f64>)> {
-    let n = diag.len();
-    if n == 0 {
-        return Err(IntegrateError::ValueError(
-            "Empty quadrature matrix".to_string(),
-        ));
-    }
-    if n == 1 {
-        return Ok((vec![diag[0]], vec![1.0]));
-    }
-    if n == 2 {
-        // 2x2 symmetric: [d0, e; e, d1]
-        let d0 = diag[0];
-        let d1 = diag[1];
-        let e = off_diag[0];
-        let avg = (d0 + d1) / 2.0;
-        let diff = (d0 - d1) / 2.0;
-        let disc = (diff * diff + e * e).sqrt();
-        let lam1 = avg - disc;
-        let lam2 = avg + disc;
-
-        // Eigenvectors
-        let (v10, v11, v20, v21) = if e.abs() < 1e-30 {
-            (1.0, 0.0, 0.0, 1.0)
-        } else {
-            let theta = 0.5 * (d1 - d0).atan2(2.0 * e);
-            let c = theta.cos();
-            let s = theta.sin();
-            // Eigenvector for lam1: (c, s), for lam2: (-s, c)
-            // But we need to verify which is which
-            (c, s, -s, c)
-        };
-
-        let nodes = vec![lam1, lam2];
-        let weights = vec![v10 * v10, v20 * v20];
-        return Ok((nodes, weights));
-    }
-
-    // Build full symmetric matrix from tridiagonal form
-    let mut a = vec![0.0_f64; n * n];
-    for i in 0..n {
-        a[i * n + i] = diag[i];
-    }
-    for i in 0..off_diag.len() {
-        a[i * n + (i + 1)] = off_diag[i];
-        a[(i + 1) * n + i] = off_diag[i];
-    }
-
-    // Eigenvector matrix (starts as identity)
-    let mut v = vec![0.0_f64; n * n];
-    for i in 0..n {
-        v[i * n + i] = 1.0;
-    }
-
-    // Jacobi eigenvalue algorithm
-    let max_sweeps = 100;
-    for _sweep in 0..max_sweeps {
-        // Check convergence: sum of off-diagonal elements
-        let mut off_diag_sum = 0.0_f64;
-        for i in 0..n {
-            for j in (i + 1)..n {
-                off_diag_sum += a[i * n + j].abs();
-            }
-        }
-        if off_diag_sum < 1e-15 * n as f64 {
-            break;
-        }
-
-        for p in 0..n {
-            for q in (p + 1)..n {
-                let apq = a[p * n + q];
-                if apq.abs() < 1e-30 {
-                    continue;
-                }
-
-                let tau = (a[q * n + q] - a[p * n + p]) / (2.0 * apq);
-                let t = if tau.abs() > 1e15 {
-                    1.0 / (2.0 * tau)
-                } else {
-                    tau.signum() / (tau.abs() + (1.0 + tau * tau).sqrt())
-                };
-                let c = 1.0 / (1.0 + t * t).sqrt();
-                let s = t * c;
-                let tau_val = s / (1.0 + c);
-
-                // Update matrix
-                a[p * n + p] -= t * apq;
-                a[q * n + q] += t * apq;
-                a[p * n + q] = 0.0;
-                a[q * n + p] = 0.0;
-
-                for r in 0..n {
-                    if r != p && r != q {
-                        let arp = a[r * n + p];
-                        let arq = a[r * n + q];
-                        a[r * n + p] = arp - s * (arq + tau_val * arp);
-                        a[p * n + r] = a[r * n + p];
-                        a[r * n + q] = arq + s * (arp - tau_val * arq);
-                        a[q * n + r] = a[r * n + q];
-                    }
-                }
-
-                // Update eigenvectors
-                for r in 0..n {
-                    let vrp = v[r * n + p];
-                    let vrq = v[r * n + q];
-                    v[r * n + p] = vrp - s * (vrq + tau_val * vrp);
-                    v[r * n + q] = vrq + s * (vrp - tau_val * vrq);
-                }
-            }
-        }
-    }
-
-    // Extract eigenvalues (diagonal of a) and first-row components of eigenvectors
-    let mut evals = Vec::with_capacity(n);
-    let mut first_components = Vec::with_capacity(n);
-    for i in 0..n {
-        evals.push(a[i * n + i]);
-        first_components.push(v[i]); // first row, i-th column
-    }
-
-    // Weights = first_component^2
-    let weights: Vec<f64> = first_components.iter().map(|&z| z * z).collect();
-
-    // Sort by eigenvalue
-    let mut idx: Vec<usize> = (0..n).collect();
-    idx.sort_by(|&a, &b| {
-        evals[a]
-            .partial_cmp(&evals[b])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let sorted_evals: Vec<f64> = idx.iter().map(|&i| evals[i]).collect();
-    let sorted_weights: Vec<f64> = idx.iter().map(|&i| weights[i]).collect();
-
-    Ok((sorted_evals, sorted_weights))
+    // The weight function normalized to integrate to 1: the Beta(b+1, a+1)
+    // probability measure on [-1, 1]
+    golub_welsch(&diag, &off_diag, 1.0)
 }
 
 #[cfg(test)]

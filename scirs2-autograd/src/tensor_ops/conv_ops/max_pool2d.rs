@@ -52,23 +52,14 @@ macro_rules! impl_max_pool {
                     let c_base = xh * (c + b * ch);
                     for i in 0..yh {
                         let i_base = yw * (i + yh * (c + b * ch));
-                        let mut h_start = i * stride - pad;
-                        let h_end = if h_start + size > xh {
-                            xh
-                        } else {
-                            h_start + size
-                        };
-                        h_start = h_start * (h_start > 0) as usize;
+                        // The part of the window that is inside of the image
+                        let h_start = (i * stride).saturating_sub(pad);
+                        let h_end = (i * stride + size).saturating_sub(pad).min(xh);
                         for j in 0..yw {
                             let mut max = T::min_value();
                             let mut max_i = 0; // default
-                            let mut w_start = j * stride - pad;
-                            let w_end = if w_start + size > xw {
-                                xw
-                            } else {
-                                w_start + size
-                            };
-                            w_start = w_start * (w_start > 0) as usize;
+                            let w_start = (j * stride).saturating_sub(pad);
+                            let w_end = (j * stride + size).saturating_sub(pad).min(xw);
                             // in a window
                             for h in h_start..h_end {
                                 let rows = xw * (h + c_base);
@@ -258,6 +249,7 @@ impl<T: Float> crate::op::Op<T> for MaxPool2D {
         let gx = Tensor::builder(ctx.graph())
             .append_input(gy, false)
             .append_input(indices, false)
+            .append_input(x, false)
             .build(MaxPool2DGrad {
                 pad: self.pad,
                 stride: self.stride,
@@ -358,8 +350,10 @@ impl<T: Float> crate::op::Op<T> for MaxPool2DGrad {
             copied_gy.as_ptr()
         };
 
-        let xh = self.stride * (yh - 1) - 2 * self.pad + self.size;
-        let xw = self.stride * (yw - 1) - 2 * self.pad + self.size;
+        // The indices count the elements of the image, whose size does not follow from that of the
+        // output: the last rows and columns may be in no window.
+        let x = ctx.input(2);
+        let (xh, xw) = (x.shape()[2], x.shape()[3]);
         let gx = if same_type::<T, f32>() {
             max_pool_grad_f32(batch, gy, xh, xw, yh, yw, c, argmax.as_ptr() as *const f32)
         } else if same_type::<T, f64>() {
@@ -392,6 +386,7 @@ impl<T: Float> crate::op::Op<T> for MaxPool2DGrad {
             });
         ctx.append_input_grad(0, Some(ggy));
         ctx.append_input_grad(1, None);
+        ctx.append_input_grad(2, None);
     }
 }
 
@@ -432,7 +427,9 @@ impl<T: Float> crate::op::Op<T> for MaxPool2DGradGrad {
     }
 
     fn grad(&self, ctx: &mut crate::op::GradientContext<T>) {
-        ctx.append_input_grad(0, None);
-        ctx.append_input_grad(1, None);
+        crate::tensor_ops::matrix_calculus::append_unsupported_grad(
+            ctx,
+            "max_pool2d: differentiation of the third order is not implemented".into(),
+        );
     }
 }

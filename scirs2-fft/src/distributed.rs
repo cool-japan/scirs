@@ -166,14 +166,11 @@ impl DistributedFFT {
     where
         T: Into<Complex64> + Copy + NumCast,
     {
-        // For testing, limit the size to avoid timeouts
-        let is_testing = cfg!(test) || std::env::var("RUST_TEST").is_ok();
-
         match self.config.decomposition {
-            DecompositionStrategy::Slab => self.slab_decomposition(input, is_testing),
-            DecompositionStrategy::Pencil => self.pencil_decomposition(input, is_testing),
-            DecompositionStrategy::Volumetric => self.volumetric_decomposition(input, is_testing),
-            DecompositionStrategy::Adaptive => self.adaptive_decomposition(input, is_testing),
+            DecompositionStrategy::Slab => self.slab_decomposition(input),
+            DecompositionStrategy::Pencil => self.pencil_decomposition(input),
+            DecompositionStrategy::Volumetric => self.volumetric_decomposition(input),
+            DecompositionStrategy::Adaptive => self.adaptive_decomposition(input),
         }
     }
 
@@ -335,22 +332,11 @@ impl DistributedFFT {
 
     // Helper methods for different decomposition strategies
 
-    fn slab_decomposition<T>(
-        &self,
-        input: &ArrayD<T>,
-        is_testing: bool,
-    ) -> FFTResult<ArrayD<Complex64>>
+    fn slab_decomposition<T>(&self, input: &ArrayD<T>) -> FFTResult<ArrayD<Complex64>>
     where
         T: Into<Complex64> + Copy + NumCast,
     {
         let shape = input.shape();
-
-        // For testing, limit the size
-        let max_size = if is_testing {
-            self.config.max_local_size
-        } else {
-            usize::MAX
-        };
 
         // Validate the input
         if shape.is_empty() {
@@ -373,12 +359,9 @@ impl DistributedFFT {
             return Ok(ArrayD::zeros(IxDyn(&[0])));
         }
 
-        // Apply size limits for _testing (saturating_add prevents overflow when max_size=usize::MAX)
-        let actual_end = my_end.min(my_start.saturating_add(max_size));
-
         // Calculate my slab's shape
         let mut myshape: Vec<usize> = shape.to_vec();
-        myshape[0] = actual_end - my_start;
+        myshape[0] = my_end - my_start;
 
         // Create output array
         let mut output = ArrayD::zeros(IxDyn(myshape.as_slice()));
@@ -386,7 +369,7 @@ impl DistributedFFT {
         // Copy my portion of the _data using dynamic indexing
         if input.ndim() == 1 {
             // 1D case
-            for i in my_start..actual_end {
+            for i in my_start..my_end {
                 let input_idx = IxDyn(&[i]);
                 let output_idx = IxDyn(&[i - my_start]);
                 let val: Complex64 =
@@ -395,8 +378,8 @@ impl DistributedFFT {
             }
         } else if input.ndim() == 2 {
             // 2D case
-            for i in my_start..actual_end {
-                for j in 0..shape[1].min(max_size) {
+            for i in my_start..my_end {
+                for j in 0..shape[1] {
                     let input_idx = IxDyn(&[i, j]);
                     let output_idx = IxDyn(&[i - my_start, j]);
                     let val: Complex64 =
@@ -406,9 +389,9 @@ impl DistributedFFT {
             }
         } else if input.ndim() == 3 {
             // 3D case
-            for i in my_start..actual_end {
-                for j in 0..shape[1].min(max_size) {
-                    for k in 0..shape[2].min(max_size) {
+            for i in my_start..my_end {
+                for j in 0..shape[1] {
+                    for k in 0..shape[2] {
                         let input_idx = IxDyn(&[i, j, k]);
                         let output_idx = IxDyn(&[i - my_start, j, k]);
                         let val: Complex64 =
@@ -419,15 +402,15 @@ impl DistributedFFT {
             }
         } else {
             // General n-D path: slab decomposition partitions axis 0.
-            // All other axes are copied in full (up to max_size per axis).
+            // All other axes are copied in full.
             let ndim = input.ndim();
-            // Build the iteration shape: cap non-zero axes at max_size.
+            // Build the iteration shape
             let iter_shape: Vec<usize> = (0..ndim)
                 .map(|ax| {
                     if ax == 0 {
-                        actual_end - my_start
+                        my_end - my_start
                     } else {
-                        myshape[ax].min(max_size)
+                        myshape[ax]
                     }
                 })
                 .collect();
@@ -446,22 +429,11 @@ impl DistributedFFT {
         Ok(output)
     }
 
-    fn pencil_decomposition<T>(
-        &self,
-        input: &ArrayD<T>,
-        is_testing: bool,
-    ) -> FFTResult<ArrayD<Complex64>>
+    fn pencil_decomposition<T>(&self, input: &ArrayD<T>) -> FFTResult<ArrayD<Complex64>>
     where
         T: Into<Complex64> + Copy + NumCast,
     {
         let shape = input.shape();
-
-        // For testing, limit the size
-        let max_size = if is_testing {
-            self.config.max_local_size
-        } else {
-            usize::MAX
-        };
 
         // Validate the input
         if shape.len() < 2 {
@@ -512,14 +484,10 @@ impl DistributedFFT {
             return Ok(ArrayD::zeros(IxDyn(&[0])));
         }
 
-        // Apply size limits for _testing (saturating_add prevents overflow when max_size=usize::MAX)
-        let actual_end_row = my_end_row.min(my_start_row.saturating_add(max_size));
-        let actual_end_col = my_end_col.min(my_start_col.saturating_add(max_size));
-
         // Calculate my pencil's shape
         let mut myshape: Vec<usize> = shape.to_vec();
-        myshape[0] = actual_end_row - my_start_row;
-        myshape[1] = actual_end_col - my_start_col;
+        myshape[0] = my_end_row - my_start_row;
+        myshape[1] = my_end_col - my_start_col;
 
         // Create output array
         let mut output = ArrayD::zeros(IxDyn(myshape.as_slice()));
@@ -527,8 +495,8 @@ impl DistributedFFT {
         // Copy my portion of the _data using dynamic indexing
         if input.ndim() == 2 {
             // 2D case
-            for i in my_start_row..actual_end_row {
-                for j in my_start_col..actual_end_col {
+            for i in my_start_row..my_end_row {
+                for j in my_start_col..my_end_col {
                     let input_idx = IxDyn(&[i, j]);
                     let output_idx = IxDyn(&[i - my_start_row, j - my_start_col]);
                     let val: Complex64 =
@@ -538,9 +506,9 @@ impl DistributedFFT {
             }
         } else if input.ndim() == 3 {
             // 3D case
-            for i in my_start_row..actual_end_row {
-                for j in my_start_col..actual_end_col {
-                    for k in 0..shape[2].min(max_size) {
+            for i in my_start_row..my_end_row {
+                for j in my_start_col..my_end_col {
+                    for k in 0..shape[2] {
                         let input_idx = IxDyn(&[i, j, k]);
                         let output_idx = IxDyn(&[i - my_start_row, j - my_start_col, k]);
                         let val: Complex64 =
@@ -551,13 +519,13 @@ impl DistributedFFT {
             }
         } else {
             // General n-D path: pencil decomposition partitions axes 0 and 1.
-            // All remaining axes are copied in full (up to max_size per axis).
+            // All remaining axes are copied in full.
             let ndim = input.ndim();
             let iter_shape: Vec<usize> = (0..ndim)
                 .map(|ax| match ax {
-                    0 => actual_end_row - my_start_row,
-                    1 => actual_end_col - my_start_col,
-                    _ => myshape[ax].min(max_size),
+                    0 => my_end_row - my_start_row,
+                    1 => my_end_col - my_start_col,
+                    _ => myshape[ax],
                 })
                 .collect();
             let iter_dim = IxDyn(iter_shape.as_slice());
@@ -576,22 +544,11 @@ impl DistributedFFT {
         Ok(output)
     }
 
-    fn volumetric_decomposition<T>(
-        &self,
-        input: &ArrayD<T>,
-        is_testing: bool,
-    ) -> FFTResult<ArrayD<Complex64>>
+    fn volumetric_decomposition<T>(&self, input: &ArrayD<T>) -> FFTResult<ArrayD<Complex64>>
     where
         T: Into<Complex64> + Copy + NumCast,
     {
         let shape = input.shape();
-
-        // For testing, limit the size
-        let max_size = if is_testing {
-            self.config.max_local_size
-        } else {
-            usize::MAX
-        };
 
         // Validate the input
         if shape.len() < 3 {
@@ -650,16 +607,11 @@ impl DistributedFFT {
             return Ok(ArrayD::zeros(IxDyn(&[0])));
         }
 
-        // Apply size limits for _testing (saturating_add prevents overflow when max_size=usize::MAX)
-        let actual_end_plane = my_end_plane.min(my_start_plane.saturating_add(max_size));
-        let actual_end_row = my_end_row.min(my_start_row.saturating_add(max_size));
-        let actual_end_col = my_end_col.min(my_start_col.saturating_add(max_size));
-
         // Calculate my volume's shape
         let mut myshape: Vec<usize> = shape.to_vec();
-        myshape[0] = actual_end_plane - my_start_plane;
-        myshape[1] = actual_end_row - my_start_row;
-        myshape[2] = actual_end_col - my_start_col;
+        myshape[0] = my_end_plane - my_start_plane;
+        myshape[1] = my_end_row - my_start_row;
+        myshape[2] = my_end_col - my_start_col;
 
         // Create output array
         let mut output = ArrayD::zeros(IxDyn(myshape.as_slice()));
@@ -667,9 +619,9 @@ impl DistributedFFT {
         // Copy my portion of the _data using dynamic indexing
         if input.ndim() == 3 {
             // 3D case
-            for i in my_start_plane..actual_end_plane {
-                for j in my_start_row..actual_end_row {
-                    for k in my_start_col..actual_end_col {
+            for i in my_start_plane..my_end_plane {
+                for j in my_start_row..my_end_row {
+                    for k in my_start_col..my_end_col {
                         let input_idx = IxDyn(&[i, j, k]);
                         let output_idx =
                             IxDyn(&[i - my_start_plane, j - my_start_row, k - my_start_col]);
@@ -681,14 +633,14 @@ impl DistributedFFT {
             }
         } else {
             // General n-D path: volumetric decomposition partitions axes 0, 1, and 2.
-            // All remaining axes are copied in full (up to max_size per axis).
+            // All remaining axes are copied in full.
             let ndim = input.ndim();
             let iter_shape: Vec<usize> = (0..ndim)
                 .map(|ax| match ax {
-                    0 => actual_end_plane - my_start_plane,
-                    1 => actual_end_row - my_start_row,
-                    2 => actual_end_col - my_start_col,
-                    _ => myshape[ax].min(max_size),
+                    0 => my_end_plane - my_start_plane,
+                    1 => my_end_row - my_start_row,
+                    2 => my_end_col - my_start_col,
+                    _ => myshape[ax],
                 })
                 .collect();
             let iter_dim = IxDyn(iter_shape.as_slice());
@@ -708,11 +660,7 @@ impl DistributedFFT {
         Ok(output)
     }
 
-    fn adaptive_decomposition<T>(
-        &self,
-        input: &ArrayD<T>,
-        is_testing: bool,
-    ) -> FFTResult<ArrayD<Complex64>>
+    fn adaptive_decomposition<T>(&self, input: &ArrayD<T>) -> FFTResult<ArrayD<Complex64>>
     where
         T: Into<Complex64> + Copy + NumCast,
     {
@@ -721,10 +669,10 @@ impl DistributedFFT {
         // Choose the decomposition strategy based on the input dimensions and node count
         if ndim == 1 || self.config.node_count == 1 {
             // For 1D _data or single node, just use slab decomposition
-            self.slab_decomposition(input, is_testing)
+            self.slab_decomposition(input)
         } else if ndim == 2 || self.config.node_count < 8 {
             // For 2D _data or small node counts, use slab decomposition
-            self.slab_decomposition(input, is_testing)
+            self.slab_decomposition(input)
         } else if ndim == 3 && self.config.node_count >= 8 {
             // For 3D _data with enough nodes, use pencil decomposition
             // Create a reasonable process grid if not provided
@@ -740,7 +688,7 @@ impl DistributedFFT {
                 communicator: self.communicator.clone(),
             };
 
-            temp_dfft.pencil_decomposition(input, is_testing)
+            temp_dfft.pencil_decomposition(input)
         } else if ndim >= 3 && self.config.node_count >= 27 {
             // For 3D+ _data with many nodes, use volumetric decomposition
             // Create a reasonable process grid if not provided
@@ -758,10 +706,10 @@ impl DistributedFFT {
                 communicator: self.communicator.clone(),
             };
 
-            temp_dfft.volumetric_decomposition(input, is_testing)
+            temp_dfft.volumetric_decomposition(input)
         } else {
             // Default to slab decomposition for other cases
-            self.slab_decomposition(input, is_testing)
+            self.slab_decomposition(input)
         }
     }
 
@@ -1003,7 +951,7 @@ mod tests {
         let dfft = DistributedFFT::new_mock(config);
 
         let input = Array1::from_vec(vec![1.0, 2.0, 3.0, 4.0]).into_dyn();
-        let result = dfft.slab_decomposition(&input, true);
+        let result = dfft.slab_decomposition(&input);
         assert!(result.is_ok());
 
         let local_data = result.expect("Operation failed");
@@ -1028,7 +976,7 @@ mod tests {
         let input = Array2::from_shape_vec((4, 2), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
             .expect("Operation failed")
             .into_dyn();
-        let result = dfft.slab_decomposition(&input, true);
+        let result = dfft.slab_decomposition(&input);
         assert!(result.is_ok());
 
         let local_data = result.expect("Operation failed");
@@ -1054,7 +1002,7 @@ mod tests {
         let input = Array2::from_shape_vec((4, 4), (1..=16).map(|x| x as f64).collect())
             .expect("Operation failed")
             .into_dyn();
-        let result = dfft.pencil_decomposition(&input, true);
+        let result = dfft.pencil_decomposition(&input);
         assert!(result.is_ok());
 
         let local_data = result.expect("Operation failed");
@@ -1078,7 +1026,7 @@ mod tests {
 
         let dfft1 = DistributedFFT::new_mock(config1);
         let input1 = Array1::from_vec((1..=16).map(|x| x as f64).collect()).into_dyn();
-        let result1 = dfft1.adaptive_decomposition(&input1, true);
+        let result1 = dfft1.adaptive_decomposition(&input1);
         assert!(result1.is_ok());
 
         // Test 2D case
@@ -1096,7 +1044,7 @@ mod tests {
         let input2 = Array2::from_shape_vec((4, 4), (1..=16).map(|x| x as f64).collect())
             .expect("Operation failed")
             .into_dyn();
-        let result2 = dfft2.adaptive_decomposition(&input2, true);
+        let result2 = dfft2.adaptive_decomposition(&input2);
         assert!(result2.is_ok());
     }
 }

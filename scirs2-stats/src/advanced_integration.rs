@@ -5,10 +5,11 @@
 
 use crate::error::{StatsError, StatsResult as Result};
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+use scirs2_core::random::{rngs::StdRng, Distribution, Gamma, SeedableRng, StandardNormal};
 use scirs2_core::validation::*;
 
+use crate::bayesian::variational::{digamma, lgamma, trigamma};
 use crate::bayesian::{BayesianLinearRegression, BayesianRegressionResult};
-use crate::mcmc::{GibbsSampler, MultivariateNormalGibbs};
 use crate::multivariate::{FactorAnalysis, FactorAnalysisResult, PCAResult, PCA};
 use crate::qmc::{halton, latin_hypercube, sobol};
 use crate::survival::{CoxPHModel, KaplanMeierEstimator};
@@ -42,24 +43,31 @@ impl Default for BayesianAnalysisWorkflow {
 pub struct BayesianAnalysisResult {
     /// Bayesian regression results
     pub regression: BayesianRegressionResult,
-    /// MCMC samples (if requested)
+    /// Samples of the coefficients from their posterior (if requested), one in each row
     pub mcmc_samples: Option<Array2<f64>>,
-    /// Posterior predictive samples
+    /// Samples from the posterior predictive distribution at the rows of `x` (if MCMC is
+    /// requested), one in each row
     pub predictive_samples: Option<Array2<f64>>,
     /// Model comparison metrics
     pub model_metrics: BayesianModelMetrics,
 }
 
 /// Bayesian model comparison metrics
+///
+/// The information criteria are on the deviance scale (lower is better) and follow Gelman, Hwang
+/// and Vehtari, "Understanding predictive information criteria for Bayesian models" (2014).
 #[derive(Debug, Clone)]
 pub struct BayesianModelMetrics {
     /// Log marginal likelihood
     pub log_marginal_likelihood: f64,
-    /// Deviance Information Criterion
+    /// Deviance Information Criterion, with the posterior mean of the coefficients and of the
+    /// noise variance as the plug-in estimate
     pub dic: f64,
-    /// Widely Applicable Information Criterion
+    /// Widely Applicable Information Criterion, with the variance of the log likelihood as the
+    /// effective number of parameters
     pub waic: f64,
-    /// Leave-One-Out Cross-Validation
+    /// Exact leave-one-out cross-validation: minus twice the sum of the log predictive densities
+    /// of each observation given the others
     pub loo_ic: f64,
 }
 
@@ -113,7 +121,7 @@ impl BayesianAnalysisWorkflow {
 
         // MCMC sampling if requested
         let mcmc_samples = if self.use_mcmc {
-            Some(self.perform_mcmc_sampling(&regression, n_features)?)
+            Some(self.perform_mcmc_sampling(&regression)?)
         } else {
             None
         };
@@ -126,7 +134,7 @@ impl BayesianAnalysisWorkflow {
         };
 
         // Compute model metrics
-        let model_metrics = self.compute_model_metrics(&regression, x, y)?;
+        let model_metrics = self.compute_model_metrics(&bayesian_reg, &regression, x, y)?;
 
         Ok(BayesianAnalysisResult {
             regression,
@@ -136,132 +144,188 @@ impl BayesianAnalysisWorkflow {
         })
     }
 
-    /// Perform MCMC sampling from posterior
-    fn perform_mcmc_sampling(
-        &self,
-        regression: &BayesianRegressionResult,
-        _n_features: usize,
-    ) -> Result<Array2<f64>> {
-        use scirs2_core::random::{rngs::StdRng, SeedableRng};
+    /// Random numbers for one kind of samples
+    fn random_numbers(&self, stream: u64) -> StdRng {
+        let seed = self.random_seed.unwrap_or_else(|| {
+            use std::time::{SystemTime, UNIX_EPOCH};
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|time| time.as_nanos() as u64)
+                .unwrap_or_default()
+        });
+        StdRng::seed_from_u64(seed.wrapping_add(stream))
+    }
 
-        let mut rng = match self.random_seed {
-            Some(seed) => StdRng::seed_from_u64(seed),
-            None => {
-                use std::time::{SystemTime, UNIX_EPOCH};
-                let seed = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                StdRng::seed_from_u64(seed)
+    /// Coefficients from their posterior: a Gibbs sampler that draws the noise variance given the
+    /// coefficients and all the coefficients given the noise variance
+    fn perform_mcmc_sampling(&self, regression: &BayesianRegressionResult) -> Result<Array2<f64>> {
+        let posterior = PosteriorSampler::new(regression)?;
+        let mut rng = self.random_numbers(0);
+        let p = posterior.mean.len();
+        let mut samples = Array2::zeros((self.n_mcmc_samples, p));
+
+        // The coefficients are `mean + sqrt(variance) * factor * z`
+        let mut quadratic_form = 0.0;
+        for i in 0..self.mcmc_burnin + self.n_mcmc_samples {
+            let shape = regression.posterior_alpha + 0.5 * p as f64;
+            let scale = regression.posterior_beta + 0.5 * quadratic_form;
+            let variance = inverse_gamma(shape, scale, &mut rng)?;
+            let deviation = posterior.deviation(variance, &mut rng);
+            quadratic_form = deviation.1;
+            if i >= self.mcmc_burnin {
+                samples
+                    .row_mut(i - self.mcmc_burnin)
+                    .assign(&(posterior.mean + &deviation.0));
             }
-        };
-
-        // Use Gibbs sampling for multivariate normal posterior
-        let gibbs_sampler = MultivariateNormalGibbs::from_precision(
-            regression.posterior_mean.clone(),
-            regression.posterior_covariance.clone(),
-        )?;
-
-        let mut sampler = GibbsSampler::new(gibbs_sampler, regression.posterior_mean.clone())?;
-
-        // Burn-in
-        for _ in 0..self.mcmc_burnin {
-            sampler.step(&mut rng)?;
         }
-
-        // Collect samples
-        let samples = sampler.sample(self.n_mcmc_samples, &mut rng)?;
         Ok(samples)
     }
 
-    /// Generate posterior predictive samples
+    /// New observations at the rows of `x_test` from the posterior predictive distribution: each
+    /// row of the result has one draw of the parameters and independent noise
     fn generate_predictive_samples(
         &self,
         bayesian_reg: &BayesianLinearRegression,
         regression: &BayesianRegressionResult,
         x_test: ArrayView2<f64>,
     ) -> Result<Array2<f64>> {
-        use scirs2_core::random::{rngs::StdRng, SeedableRng};
-        use scirs2_core::random::{Distribution, Normal};
+        let posterior = PosteriorSampler::new(regression)?;
+        let mut rng = self.random_numbers(1);
+        let mean = bayesian_reg.predict(x_test, regression)?.mean;
+        let mut x_centered = x_test.to_owned();
+        if let Some(x_mean) = &regression.x_mean {
+            x_centered -= x_mean;
+        }
 
-        let mut rng = match self.random_seed {
-            Some(seed) => StdRng::seed_from_u64(seed),
-            None => {
-                use std::time::{SystemTime, UNIX_EPOCH};
-                let seed = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                StdRng::seed_from_u64(seed)
-            }
-        };
-
-        let n_test = x_test.nrows();
-        let mut predictive_samples = Array2::zeros((self.n_mcmc_samples, n_test));
-
-        // Generate predictive samples
-        for i in 0..self.n_mcmc_samples {
-            // Sample from posterior parameter distribution
-            let mut beta_sample = Array1::zeros(regression.posterior_mean.len());
-            for j in 0..beta_sample.len() {
-                let var = regression.posterior_covariance[[j, j]];
-                let normal =
-                    Normal::new(regression.posterior_mean[j], var.sqrt()).map_err(|e| {
-                        StatsError::ComputationError(format!("Failed to create normal: {}", e))
-                    })?;
-                beta_sample[j] = normal.sample(&mut rng);
-            }
-
-            // Generate predictions with this parameter sample
-            let pred_result = bayesian_reg.predict(x_test, regression)?;
-
-            // Add noise
-            let noise_std = (regression.posterior_beta / regression.posterior_alpha).sqrt();
-            let noise_normal = Normal::new(0.0, noise_std).map_err(|e| {
-                StatsError::ComputationError(format!("Failed to create noise normal: {}", e))
-            })?;
-
-            for j in 0..n_test {
-                let noise = noise_normal.sample(&mut rng);
-                predictive_samples[[i, j]] = pred_result.mean[j] + noise;
+        let mut predictive_samples = Array2::zeros((self.n_mcmc_samples, x_test.nrows()));
+        for mut row in predictive_samples.rows_mut() {
+            let variance = inverse_gamma(
+                regression.posterior_alpha,
+                regression.posterior_beta,
+                &mut rng,
+            )?;
+            let (slopes, _) = posterior.deviation(variance, &mut rng);
+            let intercept = if regression.y_mean.is_some() {
+                let z: f64 = StandardNormal.sample(&mut rng);
+                z * (variance / regression.n_samples_ as f64).sqrt()
+            } else {
+                0.0
+            };
+            row.assign(&(&mean + &x_centered.dot(&slopes) + intercept));
+            for value in &mut row {
+                let noise: f64 = StandardNormal.sample(&mut rng);
+                *value += noise * variance.sqrt();
             }
         }
 
         Ok(predictive_samples)
     }
 
-    /// Compute Bayesian model comparison metrics
+    /// Model comparison metrics on the deviance scale, from the exact posterior
+    ///
+    /// The posterior of the linear model has closed forms for all expectations that the
+    /// definitions need, so that no Monte Carlo error enters. `h` is the variance of the
+    /// regression function at an observation divided by the noise variance, and `r` its residual.
     fn compute_model_metrics(
         &self,
+        bayesian_reg: &BayesianLinearRegression,
         regression: &BayesianRegressionResult,
         x: ArrayView2<f64>,
-        _y: ArrayView1<f64>,
+        y: ArrayView1<f64>,
     ) -> Result<BayesianModelMetrics> {
-        let n_samples_ = x.nrows() as f64;
-        let n_params = regression.posterior_mean.len() as f64;
+        let (alpha, beta) = (regression.posterior_alpha, regression.posterior_beta);
+        let ln_2pi = (2.0 * std::f64::consts::PI).ln();
+        let precision = alpha / beta;
+        let log_precision = digamma(alpha) - beta.ln();
+        // The plug-in estimate of DIC is the posterior mean of the coefficients and the variance
+        let variance = if alpha > 1.0 {
+            beta / (alpha - 1.0)
+        } else {
+            f64::INFINITY
+        };
 
-        // Log marginal likelihood (already computed)
-        let log_marginal_likelihood = regression.log_marginal_likelihood;
+        let residuals = &y - &bayesian_reg.predict(x, regression)?.mean;
+        let mut x_centered = x.to_owned();
+        if let Some(x_mean) = &regression.x_mean {
+            x_centered -= x_mean;
+        }
 
-        // Simplified DIC calculation
-        let deviance = -2.0 * log_marginal_likelihood;
-        let effective_params = n_params; // Simplified
-        let dic = deviance + 2.0 * effective_params;
+        let (mut plug_in, mut expected) = (0.0, 0.0);
+        let (mut lppd, mut p_waic, mut loo) = (0.0, 0.0, 0.0);
+        for (row, &r) in x_centered.rows().into_iter().zip(&residuals) {
+            let h = regression.relative_variance(&row);
+            let r2 = r * r;
 
-        // Simplified WAIC (Watanabe-Akaike Information Criterion)
-        let waic = -2.0 * log_marginal_likelihood + 2.0 * effective_params;
+            plug_in -= 0.5 * (ln_2pi + variance.ln() + r2 / variance);
+            expected += 0.5 * (log_precision - ln_2pi - r2 * precision - h);
 
-        // Simplified LOO-IC (Leave-One-Out Information Criterion)
-        let loo_ic = -2.0 * log_marginal_likelihood
-            + 2.0 * effective_params * n_samples_ / (n_samples_ - n_params - 1.0);
+            lppd += log_student_t(r, alpha, beta, 1.0 + h);
+            // Variance of the log likelihood over the posterior
+            p_waic += 0.25 * trigamma(alpha) + 0.25 * r2 * r2 * alpha / (beta * beta)
+                - 0.5 * r2 / beta
+                + precision * h * r2
+                + 0.5 * h * h;
+
+            // Posterior without this observation
+            let rest = 1.0 - h;
+            let beta_rest = (beta - 0.5 * r2 / rest).max(bayesian_reg.prior_beta);
+            loo += log_student_t(r / rest, alpha - 0.5, beta_rest, 1.0 / rest);
+        }
 
         Ok(BayesianModelMetrics {
-            log_marginal_likelihood,
-            dic,
-            waic,
-            loo_ic,
+            log_marginal_likelihood: regression.log_marginal_likelihood,
+            dic: -4.0 * expected + 2.0 * plug_in,
+            waic: -2.0 * (lppd - p_waic),
+            loo_ic: -2.0 * loo,
         })
     }
+}
+
+/// Coefficients given the noise variance
+struct PosteriorSampler<'a> {
+    mean: &'a Array1<f64>,
+    /// Cholesky factor of `posterior_covariance`
+    factor: Array2<f64>,
+}
+
+impl<'a> PosteriorSampler<'a> {
+    fn new(regression: &'a BayesianRegressionResult) -> Result<Self> {
+        let covariance = &regression.posterior_covariance;
+        let symmetric = (covariance + &covariance.t()) * 0.5;
+        let factor = scirs2_linalg::cholesky(&symmetric.view(), None).map_err(|e| {
+            StatsError::ComputationError(format!(
+                "The posterior covariance is not positive definite: {e}"
+            ))
+        })?;
+        Ok(Self {
+            mean: &regression.posterior_mean,
+            factor,
+        })
+    }
+
+    /// Deviation from the mean, and its quadratic form with the posterior precision
+    fn deviation(&self, variance: f64, rng: &mut StdRng) -> (Array1<f64>, f64) {
+        let z: Array1<f64> = (0..self.mean.len())
+            .map(|_| StandardNormal.sample(rng))
+            .collect();
+        (self.factor.dot(&z) * variance.sqrt(), variance * z.dot(&z))
+    }
+}
+
+fn inverse_gamma(shape: f64, scale: f64, rng: &mut StdRng) -> Result<f64> {
+    let gamma = Gamma::new(shape, 1.0 / scale)
+        .map_err(|e| StatsError::ComputationError(format!("Noise variance: {e}")))?;
+    Ok(1.0 / gamma.sample(rng))
+}
+
+/// Log density of `x` with a normal distribution of the variance `factor * v`, where `v` has the
+/// inverse gamma distribution with `alpha` and `beta`
+fn log_student_t(x: f64, alpha: f64, beta: f64, factor: f64) -> f64 {
+    let spread = 2.0 * beta * factor;
+    lgamma(alpha + 0.5)
+        - lgamma(alpha)
+        - 0.5 * (std::f64::consts::PI * spread).ln()
+        - (alpha + 0.5) * (x * x / spread).ln_1p()
 }
 
 /// Dimensionality reduction and analysis workflow

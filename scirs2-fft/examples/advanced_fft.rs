@@ -163,9 +163,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let n_nonuniform = 200;
     let mut rng = scirs2_core::random::rng();
 
-    // Generate random sampling points between 0 and 2π
+    // Generate random sampling points between -π and π
     let x: Vec<f64> = (0..n_nonuniform)
-        .map(|_| 2.0 * PI * scirs2_core::random::RngExt::random_range(&mut rng, 0.0..1.0))
+        .map(|_| PI * scirs2_core::random::RngExt::random_range(&mut rng, -1.0..1.0))
         .collect();
 
     // Generate a signal at these non-uniform points: sum of two sine waves

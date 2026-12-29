@@ -190,6 +190,32 @@ mod sqlite_tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// The third row breaks the primary key, so the two before it must not stay either.
+    #[test]
+    fn test_sqlite_refused_insert_array_leaves_no_row() {
+        let path = temp_db_path("refused_insert");
+        let config = DatabaseConfig::new(DatabaseType::SQLite, path.to_str().expect("valid path"));
+        let conn = DatabaseConnector::connect(&config).expect("connection");
+        conn.execute_sql("CREATE TABLE t (id REAL PRIMARY KEY, v REAL)", &[])
+            .expect("create");
+
+        let twice =
+            Array2::from_shape_vec((3, 2), vec![1.0, 10.0, 2.0, 20.0, 1.0, 30.0]).expect("shape");
+        assert!(conn.insert_array("t", twice.view(), &["id", "v"]).is_err());
+        let rows = |sql: &str| conn.execute_sql(sql, &[]).expect("select").rows;
+        assert_eq!(rows("SELECT id FROM t").len(), 0);
+
+        // The connection is usable afterwards, and nothing is left open in it.
+        let once = Array2::from_shape_vec((2, 2), vec![1.0, 10.0, 2.0, 20.0]).expect("shape");
+        assert_eq!(
+            conn.insert_array("t", once.view(), &["id", "v"])
+                .expect("insert"),
+            2
+        );
+        assert_eq!(rows("SELECT id FROM t").len(), 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
     // -------------------------------------------------------------------------
     // 6. QueryBuilder SELECT round-trip
     // -------------------------------------------------------------------------

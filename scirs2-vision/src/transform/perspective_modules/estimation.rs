@@ -322,9 +322,8 @@ pub fn find_homography_adaptive_ransac(
 /// * True if the transformation passes basic geometric validity checks
 pub fn validate_homography_geometry(transform: &PerspectiveTransform) -> bool {
     // Check if the transformation is well-conditioned
-    let det = transform.compute_determinant();
-    if det.abs() < 1e-12 {
-        return false; // Nearly singular
+    if transform.regular_determinant().is_none() {
+        return false;
     }
 
     // Check for reasonable scale factors

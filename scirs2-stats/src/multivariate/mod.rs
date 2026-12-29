@@ -2,7 +2,7 @@
 //!
 //! This module provides implementations of multivariate analysis techniques including:
 //! - Principal Component Analysis (PCA)
-//! - Factor Analysis (EFA with EM algorithm, varimax/promax rotation)
+//! - Factor Analysis (maximum likelihood, varimax/promax rotation)
 //! - Linear and Quadratic Discriminant Analysis (LDA/QDA)
 //! - Canonical Correlation Analysis (CCA)
 //! - Partial Least Squares (PLS)

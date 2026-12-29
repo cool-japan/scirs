@@ -28,7 +28,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // y' = [i_l', v_c', i_r', i_c']
     // For the initial condition, we need consistent derivatives
     // Based on the circuit equations and initial values:
-    let yprime0 = array![v_in / l, 0.0, 0.0, 0.0];
+    // the input voltage starts at 0, and so do all derivatives
+    let yprime0 = array![0.0, 0.0, 0.0, 0.0];
 
     // Define the input voltage function
     let input_voltage = |t: f64| -> f64 {
@@ -47,7 +48,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Define the DAE residual function
     // F(t, y, y') = 0
     // For the RLC circuit, we have:
-    // F1: l * i_l' - v_in + v_c + r * i_r = 0 (Kirchhoff's voltage law)
+    // (the inductor in series with the resistor and the capacitor, which are parallel)
+    // F1: l * i_l' - v_in + v_c = 0 (Kirchhoff's voltage law)
     // F2: v_c' - i_c / c = 0 (Capacitor relation)
     // F3: i_l - i_r - i_c = 0 (Kirchhoff's current law)
     // F4: i_r - v_c / r = 0 (Ohm's law)
@@ -63,10 +65,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let v_source = input_voltage(t);
 
         array![
-            l * i_l_prime - v_source + v_c + r * i_r, // Kirchhoff's voltage law
-            v_c_prime - i_c / c,                      // Capacitor relation
-            i_l - i_r - i_c,                          // Kirchhoff's current law
-            i_r - v_c / r                             // Ohm's law
+            l * i_l_prime - v_source + v_c, // Kirchhoff's voltage law
+            v_c_prime - i_c / c,            // Capacitor relation
+            i_l - i_r - i_c,                // Kirchhoff's current law
+            i_r - v_c / r                   // Ohm's law
         ]
     };
 
@@ -93,7 +95,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Calculate the theoretical natural frequency and damping ratio
     let omega_n = (1.0 / (l * c)).sqrt();
-    let zeta = r / 2.0 * (c / l).sqrt();
+    let zeta = (l / c).sqrt() / (2.0 * r);
     let damped_freq = omega_n * (1.0 - zeta * zeta).sqrt();
 
     println!("Circuit characteristics:");

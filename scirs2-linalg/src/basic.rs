@@ -233,36 +233,21 @@ where
         )));
     }
 
-    // Simple implementation for 2x2 matrices
-    if a.nrows() == 2 {
-        let det_val = det(a, workers)?;
-        if det_val.abs() < F::epsilon() {
-            // Calculate condition number estimate for 2x2 matrix
-            let norm_a = (a[[0, 0]] * a[[0, 0]]
-                + a[[0, 1]] * a[[0, 1]]
-                + a[[1, 0]] * a[[1, 0]]
-                + a[[1, 1]] * a[[1, 1]])
-            .sqrt();
-            let cond_estimate = if det_val.abs() > F::zero() {
-                Some((norm_a / det_val.abs()).to_f64().unwrap_or(1e16))
-            } else {
-                None
-            };
-
-            return Err(LinalgError::singularmatrix_with_suggestions(
-                "matrix inverse",
-                a.dim(),
-                cond_estimate,
+    // Small matrices are not worth the machinery for larger ones
+    if a.nrows() <= 4 {
+        let elements: Vec<F> = a.iter().copied().collect();
+        if elements.iter().any(|x| !x.is_finite()) {
+            return Err(LinalgError::InvalidInputError(
+                "Matrix inverse computation failed: Matrix contains non-finite values".to_string(),
             ));
         }
-
-        let inv_det = F::one() / det_val;
-        let mut result = Array2::zeros((2, 2));
-        result[[0, 0]] = a[[1, 1]] * inv_det;
-        result[[0, 1]] = -a[[0, 1]] * inv_det;
-        result[[1, 0]] = -a[[1, 0]] * inv_det;
-        result[[1, 1]] = a[[0, 0]] * inv_det;
-        return Ok(result);
+        let n = a.nrows();
+        let inverse =
+            scirs2_core::numeric::small_matrix::inverse(n, &elements).ok_or_else(|| {
+                LinalgError::singularmatrix_with_suggestions("matrix inverse", a.dim(), None)
+            })?;
+        return Array2::from_shape_vec((n, n), inverse)
+            .map_err(|e| LinalgError::ShapeError(e.to_string()));
     }
 
     // For larger matrices, use the solve_multiple function with an identity matrix

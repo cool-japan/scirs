@@ -375,80 +375,12 @@ pub mod scipy_ndimage {
             + 'static,
         D: Dimension + 'static,
     {
-        let boundary_mode = match mode.unwrap_or("reflect") {
-            "constant" => BorderMode::Constant,
-            "reflect" => BorderMode::Reflect,
-            "mirror" => BorderMode::Mirror,
-            "wrap" => BorderMode::Wrap,
-            "nearest" => BorderMode::Nearest,
-            _ => BorderMode::Reflect,
-        };
-
-        if D::NDIM == Some(2) {
-            let input_2d = input
-                .into_dimensionality::<scirs2_core::ndarray::Ix2>()
-                .map_err(|_| NdimageError::InvalidInput("Expected 2D array".to_string()))?;
-
-            if zoom.len() != 2 {
-                return Err(NdimageError::InvalidInput(
-                    "Zoom must have 2 elements for 2D arrays".to_string(),
-                ));
-            }
-
-            let input_2d = input_2d.to_owned();
-
-            // Use affine_transform for per-axis zooming
-            // Create a diagonal matrix with zoom factors
-            let mut matrix = scirs2_core::ndarray::Array2::<T>::zeros((2, 2));
-            matrix[[0, 0]] = T::from_f64(1.0 / zoom[0]).unwrap_or(T::one());
-            matrix[[1, 1]] = T::from_f64(1.0 / zoom[1]).unwrap_or(T::one());
-
-            // Calculate output shape
-            let input_shape = input_2d.shape();
-            let output_shape = vec![
-                (input_shape[0] as f64 * zoom[0]) as usize,
-                (input_shape[1] as f64 * zoom[1]) as usize,
-            ];
-
-            use crate::interpolation::{affine_transform, BoundaryMode, InterpolationOrder};
-
-            let interp_order = order
-                .map(|o| match o {
-                    0 => InterpolationOrder::Nearest,
-                    1 => InterpolationOrder::Linear,
-                    3 => InterpolationOrder::Cubic,
-                    _ => InterpolationOrder::Linear,
-                })
-                .unwrap_or(InterpolationOrder::Linear);
-
-            // Convert BorderMode to BoundaryMode
-            let interp_boundary_mode = match boundary_mode {
-                BorderMode::Constant => BoundaryMode::Constant,
-                BorderMode::Reflect => BoundaryMode::Reflect,
-                BorderMode::Mirror => BoundaryMode::Mirror,
-                BorderMode::Wrap => BoundaryMode::Wrap,
-                BorderMode::Nearest => BoundaryMode::Nearest,
-            };
-
-            let result = affine_transform(
-                &input_2d,
-                &matrix,
-                None, // offset
-                Some(&output_shape),
-                Some(interp_order),
-                Some(interp_boundary_mode),
-                cval,
-                prefilter,
-            )?;
-
-            result.into_dimensionality::<D>().map_err(|_| {
-                NdimageError::ComputationError("Failed to convert result dimension".to_string())
-            })
-        } else {
-            Err(NdimageError::InvalidInput(
-                "Only 2D arrays are currently supported in compatibility layer".to_string(),
-            ))
+        if grid_mode.unwrap_or(false) {
+            return Err(NdimageError::NotImplementedError(
+                "zoom with grid_mode".to_string(),
+            ));
         }
+        crate::scipy_compat::zoom(&input, zoom, order, mode, cval, prefilter)
     }
 
     /// SciPy-compatible rotate function
@@ -475,42 +407,17 @@ pub mod scipy_ndimage {
             + 'static,
         D: Dimension,
     {
-        let boundary_mode = match mode.unwrap_or("reflect") {
-            "constant" => BoundaryMode::Constant,
-            "reflect" => BoundaryMode::Reflect,
-            "mirror" => BoundaryMode::Mirror,
-            "wrap" => BoundaryMode::Wrap,
-            "nearest" => BoundaryMode::Nearest,
-            _ => BoundaryMode::Reflect,
-        };
-
         if D::NDIM == Some(2) {
             let input_2d = input
                 .into_dimensionality::<scirs2_core::ndarray::Ix2>()
-                .map_err(|_| NdimageError::InvalidInput("Expected 2D array".to_string()))?
-                .to_owned();
-
-            // Convert order parameter
-            let interp_order = order.map(|o| {
-                match o {
-                    0 => crate::interpolation::InterpolationOrder::Nearest,
-                    1 => crate::interpolation::InterpolationOrder::Linear,
-                    3 => crate::interpolation::InterpolationOrder::Cubic,
-                    5 => crate::interpolation::InterpolationOrder::Spline,
-                    _ => crate::interpolation::InterpolationOrder::Linear, // Default fallback
-                }
-            });
-
-            let result = crate::interpolation::rotate(
-                &input_2d,
-                T::from_f64(angle).unwrap_or(T::zero()),
-                None, // axes parameter not directly supported for 2D
-                reshape,
-                interp_order,
-                Some(boundary_mode),
-                None, // cval
-                None, // prefilter
-            )?;
+                .map_err(|_| NdimageError::InvalidInput("Expected 2D array".to_string()))?;
+            if prefilter == Some(false) && order.unwrap_or(3) > 1 {
+                return Err(NdimageError::NotImplementedError(
+                    "rotate without prefilter".to_string(),
+                ));
+            }
+            let result =
+                crate::scipy_compat::rotate(&input_2d, angle, axes, reshape, order, mode, cval)?;
 
             result.into_dimensionality::<D>().map_err(|_| {
                 NdimageError::ComputationError("Failed to convert result dimension".to_string())

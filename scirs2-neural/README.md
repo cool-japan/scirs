@@ -5,7 +5,9 @@
 [![Documentation](https://img.shields.io/docsrs/scirs2-neural)](https://docs.rs/scirs2-neural)
 [![Status](https://img.shields.io/badge/status-stable-brightgreen.svg)](TODO.md)
 
-A comprehensive, production-ready neural network library for Rust, part of the [SciRS2](https://github.com/cool-japan/scirs) scientific computing ecosystem.
+A neural network library for Rust, part of the [SciRS2](https://github.com/cool-japan/scirs) scientific computing ecosystem.
+
+**0.6.8:** softmax for a batch: `Softmax` and the activation "softmax" of `Dense` normalized over the wrong elements. Results and training of every model with a softmax layer change, unless its batch had one row. Initial weights, `Conv2D`, `Dense`, attention, graph and residual layers were wrong in parts of their values or gradients; 33 stacks of layers are tested against finite differences now. `Sequential::fit` and `distillation::distill` train. Known issue: `gpu::NeuralOps::softmax_forward` for three and more dimensions. See CHANGELOG.md `[0.6.8]`.
 
 **0.6.7:** `linalg::batch_matmul` returned wrong results above the block size of `scirs2-core`, and `linalg::batch_matmul_backward` a wrong gradient for the first factor from 64 elements on (`f32` and `f64`). See CHANGELOG.md `[0.6.7]`.
 
@@ -13,119 +15,53 @@ A comprehensive, production-ready neural network library for Rust, part of the [
 
 ## Overview
 
-`scirs2-neural` provides PyTorch-style neural network building blocks with state-of-the-art architectures, training utilities, and advanced capabilities including Mixture of Experts, Spiking Neural Networks, Graph Neural Networks, Reinforcement Learning, and generative models. The library is designed for both research and production use, with a focus on correctness, performance, and idiomatic Rust.
+`scirs2-neural` provides neural network building blocks, training utilities, and advanced capabilities including Spiking Neural Networks, Graph Neural Networks, Reinforcement Learning, and generative models. The library is designed for research and for applications in Rust.
 
-**Status (2026-12-26, v0.6.7):** Stable. `Lstm` (`layers/recurrent/lstm.rs`), the `Transformer` encoder/decoder stack (`transformer/`), and the `BatchNorm`/`LayerNorm` (`layers/normalization.rs`) plus `RMSNorm`/`GroupNorm`/`InstanceNorm`/`WeightNorm` (`layers/norm_variants.rs`) layers gained real `backward()` implementations computing genuine parameter/input gradients in 0.6.5 — these paths previously returned a zero or input-shaped placeholder gradient, so gradient descent silently failed to learn through them even though forward inference was already correct. Last full suite verification: `cargo nextest run -p scirs2-neural` passed 1919/1919 tests with default features and 1968/1968 with `--all-features` (2026-12-26, 0 failed; 186 doc tests pass — see [TODO.md](TODO.md)); 0 `todo!()`/`unimplemented!()` stubs remain in `src/`. A small number of peripheral export/packaging formats intentionally return "not yet implemented" errors rather than panicking — see [TODO.md](TODO.md) for details.
+**Status (0.6.8):** Stable. `Lstm` (`layers/recurrent/lstm.rs`), the `Transformer` encoder/decoder stack (`transformer/`), and the `BatchNorm`/`LayerNorm` (`layers/normalization.rs`) plus `RMSNorm`/`GroupNorm`/`InstanceNorm`/`WeightNorm` (`layers/norm_variants.rs`) layers gained real `backward()` implementations computing genuine parameter/input gradients in 0.6.5 — these paths previously returned a zero or input-shaped placeholder gradient, so gradient descent silently failed to learn through them even though forward inference was already correct. Last full suite verification: `cargo test -p scirs2-neural` passed 1960 tests with default features and 2009 with `--all-features` (2026-12-28, 0 failed; 186 documentation examples pass — see [TODO.md](TODO.md)); 0 `todo!()`/`unimplemented!()` stubs remain in `src/`. A small number of peripheral export/packaging formats intentionally return "not yet implemented" errors rather than panicking — see [TODO.md](TODO.md) for details.
 
 ## Features
 
-### Attention Mechanisms
-- Multi-head attention, self-attention, cross-attention
-- Rotary Position Embeddings (RoPE)
-- Grouped Query Attention (GQA) for memory-efficient inference
-- Multi-query attention (MQA)
-- Flash Attention v2 (tiled, memory-efficient)
-- Linear attention and efficient attention variants (including Performer)
-- Sparse attention and sliding-window attention patterns
-
-### Mixture of Experts (MoE)
-- Top-k routing with load balancing
-- Configurable expert capacity and auxiliary loss
-- Integration with transformer blocks
-
-### Capsule Networks
-- Dynamic routing between capsules (Sabour et al.)
-- Squash activation and routing agreement
-
-### Spiking Neural Networks (SNN)
-- Leaky Integrate-and-Fire (LIF) neurons
-- Spike-Timing Dependent Plasticity (STDP)
-- Temporal coding and rate coding
-
-### Graph Neural Networks (GNN)
-- Graph Convolutional Networks (GCN)
-- Graph Attention Networks (GAT)
-- GraphSAGE and GraphSAGE-Mean
-- Graph Isomorphism Network (GIN)
-- Message Passing Neural Networks (MPNN)
-- Graph pooling: DiffPool, SAGPool, global pooling
-
-### Vision Architectures
-- SWIN Transformer (shifted window attention)
-- Vision Transformer (ViT) with patch embeddings
-- UNet for dense prediction / segmentation
-- CLIP dual-encoder for vision-language alignment
-- ConvNeXt (Tiny to XLarge variants)
-- PatchEmbedding layers
-
-### NLP / Sequence Architectures
-- GPT-2 architecture (decoder-only transformer)
-- T5 encoder-decoder architecture
-- Full transformer (encoder + decoder)
-- Positional encodings: sinusoidal, learned, RoPE, relative
-
-### Generative Models
-- Generative Adversarial Networks (GAN)
-- Variational Autoencoders (VAE / autoencoder)
-- Diffusion models (DDPM-style)
-- Normalizing flow models
-- Energy-based models (EBM)
-
-### Training Infrastructure
-- Knowledge distillation (response-based and feature-based)
-- Continual learning (EWC, progressive networks)
-- Meta-learning (MAML-style)
-- Contrastive learning (SimCLR, MoCo-style)
-- Multitask learning
-- Self-supervised pretraining utilities
-- Magnitude-based and structured pruning
-- Post-training and quantization-aware training
-- DPO (Direct Preference Optimization)
-- PPO for reinforcement learning from human feedback
-- Reward modeling and preference data handling
-
-### Reinforcement Learning
-- Proximal Policy Optimization (PPO)
-- Actor-critic architectures
-- Policy and value networks
-- Replay buffers (uniform and prioritized)
-
-### Serialization and Deployment
-- Model graph serialization
-- Weight format (portable, versioned)
-- Gradient checkpointing for memory-efficient training
-- Half-precision (FP16) support
-- Real host-target code generation: compiles packaged models to native binaries / C-shared-libraries via `cargo build --release`
-
 ### Core Layers
-- Dense / Linear with configurable activations
-- Conv1D, Conv2D, Conv3D and transposed variants
-- Depthwise separable convolutions
-- MaxPool, AvgPool, GlobalPool, AdaptivePool
-- LSTM, GRU, bidirectional RNNs
-- BatchNorm, LayerNorm, GroupNorm, InstanceNorm, RMSNorm
-- Dropout
-- Embedding layers
-- Mamba / Selective State Space (S4)
-- MLP-Mixer blocks
+- `Dense` with configurable activations, `Embedding`, `PositionalEmbedding`, `PatchEmbedding`
+- `Conv2D`, `MaxPool2D`, `AvgPool2D`, `GlobalAvgPool2D`
+- `LSTM`, `RNN` and thread-safe recurrent layers, LSTM and GRU cells, bidirectional wrapper
+- `BatchNorm`, `LayerNorm`, `LayerNorm2D`, `GroupNorm`, `InstanceNorm`, `RMSNorm`, `WeightNorm`
+- `Dropout`, L1 and L2 activity regularization
+
+### Attention
+- Multi-head, self- and cross-attention, causal masks
+- Grouped-query and multi-query attention with key-value caches
+- Flash attention (tiled), sparse and sliding-window patterns
+- Rotary position embeddings (RoPE), ALiBi
+
+### Architectures
+- `Sequential` models, transformer encoder and decoder
+- BERT, GPT, ViT, CLIP (image and text encoder), ConvNeXt, ResNet, VGG, EfficientNet, MobileNet, MLP-Mixer, Mamba, Seq2Seq
+- Capsule networks with dynamic routing
+- Graph layers: GCN, GAT, GIN, GraphSAGE; DiffPool and global pooling
+- Spiking neurons (leaky integrate-and-fire), spike-timing dependent plasticity, population coding
+- Generative models: DDPM, flow matching, score matching, VQ-VAE
+
+### Training
+- `Sequential::fit` and `train_batch`, validation split, shuffling, callbacks (early stopping, model checkpoints, learning rate schedules)
+- Knowledge distillation (response, feature and attention based)
+- Gradient clipping, accumulation and checkpointing
+- Quantization (int4, int8, GPTQ, quantization-aware training)
+- Reinforcement learning: PPO, DQN, SAC, actor-critic, uniform and prioritized replay buffers
 
 ### Activation Functions
-- ReLU, LeakyReLU, ELU, SELU
-- GELU, Swish/SiLU, Mish
-- Sigmoid, Tanh, Softmax, LogSoftmax
+- ReLU, GELU, Swish/SiLU, Mish, Sigmoid, Tanh, Softmax
 
 ### Loss Functions
-- MSE, MAE, Huber / Smooth-L1
-- Cross-entropy
-- Focal loss for class-imbalanced datasets
-- Dice loss, Tversky loss (for segmentation)
-- Contrastive loss, Triplet loss
+- MSE, MAE, Huber, cross-entropy, focal, contrastive and triplet loss
 
 ### Optimizers
-- SGD (with momentum and Nesterov)
-- Adam, AdamW, RAdam
-- AdaGrad, RMSprop
-- Learning rate schedulers: step decay, cosine annealing, warm restarts
+- SGD, momentum SGD, Adam, AdamW, RAdam, AdaGrad, RMSprop
+- Learning rate schedules: step decay, cosine annealing and others
+
+### Serialization and Deployment
+- Saving and loading of models and weights
+- Real host-target code generation: compiles packaged models to native binaries / C-shared-libraries via `cargo build --release`
 
 ## Quick Start
 
@@ -133,14 +69,14 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-scirs2-neural = "0.6.7"
+scirs2-neural = "0.6.8"
 ```
 
 With optional features:
 
 ```toml
 [dependencies]
-scirs2-neural = { version = "0.6.7", features = ["gpu"] }
+scirs2-neural = { version = "0.6.8", features = ["gpu"] }
 ```
 
 ### Building a Sequential MLP

@@ -42,6 +42,10 @@ serde_json = { workspace = true }
 criterion = { workspace = true }
 plotters = { workspace = true, default-features = false }
 
+[[example]]
+name = "penalized_splines"
+required-features = ["linalg"]
+
 [features]
 # Default features
 default = []

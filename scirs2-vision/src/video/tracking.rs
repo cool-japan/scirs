@@ -707,11 +707,10 @@ fn mat_sub(a: &[f64], b: &[f64], n: usize) -> Vec<f64> {
 }
 
 fn invert_2x2(m: &[f64]) -> Vec<f64> {
-    let det = m[0] * m[3] - m[1] * m[2];
-    if det.abs() < 1e-30 {
+    let Some(det) = scirs2_core::numeric::small_matrix::det2([[m[0], m[1]], [m[2], m[3]]]) else {
         // Return identity as fallback.
         return vec![1.0, 0.0, 0.0, 1.0];
-    }
+    };
     let inv_det = 1.0 / det;
     vec![
         m[3] * inv_det,

@@ -9,7 +9,9 @@
 
 `scirs2-sparse` provides comprehensive sparse matrix formats, iterative solvers, eigenvalue algorithms, preconditioners, graph algorithms, and advanced sparse linear algebra — all in pure Rust with no C or Fortran dependencies.
 
-Tested: 1109/1109 tests passing with default features, 1109/1109 with `--all-features` (verified 2026-12-08); 107 doc tests pass.
+Tests (`cargo test`, 2026-12-28): 1113 pass with default features, 1113 with `--all-features`; 107 documentation examples pass.
+
+**0.6.8:** `expm`, `expm_multiply` and the functions of `matfuncs` use the kernels of `scirs2-core`. Known issues: `cgs` diverges, `svds`, `eigs` and `eigsh` return wrong values or fail, and `bicgstab` and `gmres` (with a restart of 60) do not converge for a tridiagonal matrix of order 300; `spsolve` and `cg` are right. See CHANGELOG.md `[0.6.8]`.
 
 **0.6.6:** compiles with default features off (it uses `scirs2_core::parallel_ops` unconditionally; fixed by the `scirs2-core` change that makes `parallel_ops` available without `parallel`). See CHANGELOG.md `[0.6.6]`.
 
@@ -17,17 +19,17 @@ Tested: 1109/1109 tests passing with default features, 1109/1109 with `--all-fea
 
 ```toml
 [dependencies]
-scirs2-sparse = "0.6.7"
+scirs2-sparse = "0.6.8"
 ```
 
 With optional acceleration:
 
 ```toml
 [dependencies]
-scirs2-sparse = { version = "0.6.7", features = ["parallel", "simd"] }
+scirs2-sparse = { version = "0.6.8", features = ["parallel", "simd"] }
 ```
 
-## Features (v0.6.7)
+## Features (v0.6.8)
 
 ### Sparse Matrix Formats
 
@@ -40,8 +42,8 @@ scirs2-sparse = { version = "0.6.7", features = ["parallel", "simd"] }
 | `LilArray` / `LilMatrix` | List of Lists | Row-wise incremental build |
 | `DiaArray` / `DiaMatrix` | Diagonal | Banded matrices |
 | `BsrArray` / `BsrMatrix` | Block Sparse Row | Block-structured problems |
-| `EllpackArray` | ELLPACK | GPU-friendly, regular nnz/row |
-| `BcsrArray` | Block CSR | Dense block substructure |
+| `formats::EllpackMatrix` | ELLPACK | GPU-friendly, regular nnz/row |
+| `formats::BlockCSR` | Block CSR | Dense block substructure |
 
 Additional: `SymCsrArray`, `SymCooArray` for symmetric matrices with half-storage.
 

@@ -11,6 +11,12 @@ use std::sync::Arc;
 
 type ScirsResult<T> = Result<T, OptimizeError>;
 
+fn not_implemented(function: &str, instead: &str) -> OptimizeError {
+    OptimizeError::NotImplementedError(format!(
+        "{function} has no kernel; {instead} does this on the CPU"
+    ))
+}
+
 /// CUDA kernel for parallel function evaluation
 pub struct FunctionEvaluationKernel {
     context: Arc<GpuContext>,
@@ -47,20 +53,21 @@ impl FunctionEvaluationKernel {
     }
 
     /// Evaluate a batch of points using the specified function type
-    /// Note: This is a placeholder implementation that compiles correctly
+    ///
+    /// # Errors
+    ///
+    /// Always, because the kernel is not implemented.
     pub fn evaluate_batch(
         &self,
         points: &GpuBuffer<f64>,
-        _function_type: i32,
-        _stream: Option<&GpuStream>,
+        function_type: i32,
+        stream: Option<&GpuStream>,
     ) -> ScirsResult<GpuBuffer<f64>> {
-        // Placeholder implementation
-        let n_points = points.len();
-        let results = self.context.create_buffer::<f64>(n_points);
-
-        // In a real implementation, we would launch the kernel here
-        // For now, just return a buffer of zeros
-        Ok(results)
+        let _ = (points, function_type, stream);
+        Err(not_implemented(
+            "FunctionEvaluationKernel::evaluate_batch",
+            "parallel_evaluate_batch",
+        ))
     }
 }
 
@@ -99,22 +106,23 @@ impl GradientKernel {
     }
 
     /// Compute gradients for a batch of points using finite differences
-    /// Note: This is a placeholder implementation that compiles correctly
+    ///
+    /// # Errors
+    ///
+    /// Always, because the kernel is not implemented.
     pub fn compute_gradients(
         &self,
         points: &GpuBuffer<f64>,
-        _function_values: &GpuBuffer<f64>,
-        _function_type: i32,
-        _h: f64,
-        _stream: Option<&GpuStream>,
+        function_values: &GpuBuffer<f64>,
+        function_type: i32,
+        h: f64,
+        stream: Option<&GpuStream>,
     ) -> ScirsResult<GpuBuffer<f64>> {
-        // Placeholder implementation
-        let n_points = points.len();
-        let gradients = self.context.create_buffer::<f64>(n_points);
-
-        // In a real implementation, we would launch the kernel here
-        // For now, just return a buffer of zeros
-        Ok(gradients)
+        let _ = (points, function_values, function_type, h, stream);
+        Err(not_implemented(
+            "GradientKernel::compute_gradients",
+            "parallel_finite_diff_gradient",
+        ))
     }
 }
 
@@ -156,21 +164,35 @@ impl ParticleSwarmKernel {
     }
 
     /// Update particle positions and velocities
-    /// Note: This is a placeholder implementation that compiles correctly
+    ///
+    /// # Errors
+    ///
+    /// Always, because the kernel is not implemented.
     pub fn update_particles(
         &self,
         positions: &mut GpuBuffer<f64>,
         velocities: &mut GpuBuffer<f64>,
-        _personal_best: &GpuBuffer<f64>,
-        _global_best: &GpuBuffer<f64>,
-        _w: f64,
-        _c1: f64,
-        _c2: f64,
-        _stream: Option<&GpuStream>,
+        personal_best: &GpuBuffer<f64>,
+        global_best: &GpuBuffer<f64>,
+        w: f64,
+        c1: f64,
+        c2: f64,
+        stream: Option<&GpuStream>,
     ) -> ScirsResult<()> {
-        // Placeholder implementation
-        let _ = (positions, velocities);
-        Ok(())
+        let _ = (
+            positions,
+            velocities,
+            personal_best,
+            global_best,
+            w,
+            c1,
+            c2,
+            stream,
+        );
+        Err(not_implemented(
+            "ParticleSwarmKernel::update_particles",
+            "global::particle_swarm",
+        ))
     }
 }
 
@@ -208,20 +230,21 @@ impl DifferentialEvolutionKernel {
     }
 
     /// Generate mutant vectors for differential evolution
-    /// Note: This is a placeholder implementation that compiles correctly
+    ///
+    /// # Errors
+    ///
+    /// Always, because the kernel is not implemented.
     pub fn generate_mutants(
         &self,
         population: &GpuBuffer<f64>,
-        _indices: &GpuBuffer<i32>,
-        _f: f64,
-        _stream: Option<&GpuStream>,
+        indices: &GpuBuffer<i32>,
+        f: f64,
+        stream: Option<&GpuStream>,
     ) -> ScirsResult<GpuBuffer<f64>> {
-        // Placeholder implementation
-        let n_points = population.len();
-        let mutants = self.context.create_buffer::<f64>(n_points);
-
-        // In a real implementation, we would launch the kernel here
-        // For now, just return a buffer of zeros
-        Ok(mutants)
+        let _ = (population, indices, f, stream);
+        Err(not_implemented(
+            "DifferentialEvolutionKernel::generate_mutants",
+            "global::differential_evolution",
+        ))
     }
 }

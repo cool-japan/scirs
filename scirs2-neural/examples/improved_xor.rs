@@ -14,7 +14,7 @@ impl XORNetwork {
     fn new() -> Result<Self> {
         let mut rng = SmallRng::from_seed([42; 32]);
         // Create two layers: 2 inputs -> 5 hidden -> 1 output
-        let hidden_layer = Dense::new(2, 5, Some("relu"), &mut rng)?;
+        let hidden_layer = Dense::new(2, 5, Some("tanh"), &mut rng)?;
         let output_layer = Dense::new(5, 1, None, &mut rng)?;
         Ok(Self {
             hidden_layer,

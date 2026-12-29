@@ -8,281 +8,137 @@ use crate::error::{IntegrateError, IntegrateResult};
 use std::f64::consts::PI;
 
 // ---------------------------------------------------------------------------
-// Internal QR-based symmetric tridiagonal eigensolver
+// Golub-Welsch algorithm
 // ---------------------------------------------------------------------------
 
-/// Compute eigenvalues and first-row eigenvector components of a symmetric
-/// tridiagonal matrix given:
-///   - `diag`:    diagonal elements α[0..n]
-///   - `offdiag`: sub-diagonal elements β[0..n-1]
-///
-/// Returns `(eigenvalues, v0)` where `v0[i]` is the first component of the
-/// i-th normalized eigenvector (needed for weight computation).
-///
-/// Uses the standard QL algorithm with implicit Wilkinson shift.
-fn symtrid_eig(diag: &[f64], offdiag: &[f64]) -> IntegrateResult<(Vec<f64>, Vec<f64>)> {
+/// Eigenvalues of the symmetric tridiagonal matrix with the diagonal `diag` and the off-diagonal
+/// `offdiag`, in ascending order, by the QL algorithm with implicit shifts
+fn tridiagonal_eigenvalues(diag: &[f64], offdiag: &[f64]) -> IntegrateResult<Vec<f64>> {
     let n = diag.len();
-    if offdiag.len() != n.saturating_sub(1) {
-        return Err(IntegrateError::DimensionMismatch(
-            "offdiag length must be n-1".to_string(),
-        ));
-    }
-
     let mut d = diag.to_vec();
-    // e[i] holds the i-th off-diagonal entry (e[0] unused / zero)
-    let mut e = vec![0.0_f64; n];
-    e[1..=offdiag.len()].copy_from_slice(offdiag);
-
-    // Q is stored column-major: q[col][row]; we only need the first row.
-    // We accumulate Q as an n×n matrix but only the first row matters.
-    let mut q = vec![vec![0.0_f64; n]; n];
-    for i in 0..n {
-        q[i][i] = 1.0;
-    }
-
-    let max_iter = 300 * n;
-    let eps = f64::EPSILON;
-
-    for _ in 0..max_iter {
-        // Find largest m such that e[m] is negligible
-        let mut m = n;
-        'outer: for l in (1..n).rev() {
-            if e[l].abs() <= eps * (d[l - 1].abs() + d[l].abs()) {
-                m = l;
-                break 'outer;
-            }
-        }
-        if m == n || m == 0 {
-            // Already diagonal (or 1x1)
-            break;
-        }
-
-        // Wilkinson shift from 2×2 bottom submatrix
-        let sd = (d[m] - d[m - 1]) / 2.0;
-        let shift = if sd >= 0.0 {
-            d[m] - e[m] * e[m] / (sd + (sd * sd + e[m] * e[m]).sqrt())
-        } else {
-            d[m] - e[m] * e[m] / (sd - (sd * sd + e[m] * e[m]).sqrt())
-        };
-
-        // QL sweep from bottom to top (index m-1 down to 0)
-        let mut g = d[m - 1] - shift;
-        let mut p = g;
-        let mut qq_val = e[m];
-        let mut r_prev;
-
-        let mut cos_prev = 1.0_f64;
-        let mut sin_prev = 0.0_f64;
-
-        for i in (0..m - 1).rev() {
-            r_prev = (p * p + qq_val * qq_val).sqrt();
-            let cos_c;
-            let sin_c;
-            if r_prev < 1e-300 {
-                cos_c = 1.0;
-                sin_c = 0.0;
-            } else {
-                cos_c = p / r_prev;
-                sin_c = qq_val / r_prev;
-            }
-
-            // Update e[i+1]
-            if i < m - 2 {
-                e[i + 2] = sin_prev * r_prev;
-            }
-
-            g = cos_c * g + sin_c * e[i];
-            let new_d_next = sin_prev * (sin_prev * d[i] - cos_prev * e[i])
-                + cos_c * (cos_c * d[i] - sin_c * e[i]);
-            d[i + 1] = d[i + 1] - (new_d_next - d[i + 1]);
-            p = cos_c * (cos_c * d[i] - sin_c * e[i]) - sin_prev * g;
-            if i > 0 {
-                qq_val = sin_c * e[i - 1];
-            }
-            _ = qq_val; // suppress lint
-
-            // Accumulate rotation into q (only first row needed; update all for now)
-            for k in 0..n {
-                let tmp = q[i + 1][k];
-                q[i + 1][k] = sin_prev * q[i][k] + cos_prev * tmp;
-                q[i][k] = cos_prev * q[i][k] - sin_prev * tmp;
-                // Givens rotation to accumulate: apply (cos_c, sin_c)
-                let tmp2 = q[i + 1][k];
-                q[i + 1][k] = -sin_c * q[i][k] + cos_c * tmp2;
-                q[i][k] = cos_c * q[i][k] + sin_c * tmp2;
-            }
-
-            cos_prev = cos_c;
-            sin_prev = sin_c;
-            _ = sin_prev;
-            _ = cos_prev;
-        }
-
-        // Final update for boundary
-        e[1] = sin_prev.abs() * (p * p + qq_val * qq_val).sqrt();
-        d[0] = shift + p + g - d[0];
-        _ = d[0];
-        _ = e[1];
-    }
-
-    // Fall back to a robust LAPACK-style implementation instead:
-    // The QL above is tricky to get perfectly right; use the well-known
-    // Symmetric QR (Francis) algorithm via direct Jacobi for small n,
-    // or the standard textbook QL.
-    // For robustness, reimplement using the standard textbook QL.
-    symtrid_eig_robust(diag, offdiag)
-}
-
-/// Robust implementation of the symmetric tridiagonal QL algorithm with
-/// implicit Wilkinson shift.  This follows the classic `tqli` algorithm
-/// from Numerical Recipes (3rd ed., §11.4) / LAPACK `dsteqr`.
-///
-/// Given diagonal `diag[0..n]` and off-diagonal `offdiag[0..n-1]` of a
-/// symmetric tridiagonal matrix T, compute all eigenvalues and the first
-/// component of each eigenvector (needed for Golub-Welsch weights).
-fn symtrid_eig_robust(diag: &[f64], offdiag: &[f64]) -> IntegrateResult<(Vec<f64>, Vec<f64>)> {
-    let n = diag.len();
-
-    let mut d = diag.to_vec(); // diagonal elements
-                               // e[i] = off-diagonal T_{i, i+1}.  We use e[0..n-1]; e[n-1] unused.
-    let mut e = vec![0.0_f64; n];
-    for (i, &val) in offdiag.iter().enumerate() {
-        e[i] = val;
-    }
-
-    // Eigenvector matrix Z, stored as z[row][col] = Z_{row, col},
-    // initialised to identity.  We only need Z[0, :] at the end.
-    let mut z: Vec<Vec<f64>> = (0..n)
-        .map(|i| {
-            let mut row = vec![0.0_f64; n];
-            row[i] = 1.0;
-            row
-        })
-        .collect();
-
-    if n <= 1 {
-        let v0: Vec<f64> = (0..n).map(|j| z[0][j]).collect();
-        return Ok((d, v0));
-    }
-
-    let max_iter_per_eval = 30;
-    // e[n-1] is always zero (unused sentinel)
-    e[n - 1] = 0.0;
+    let mut e = offdiag.to_vec();
+    e.resize(n, 0.0);
 
     for l in 0..n {
-        let mut iter_count = 0usize;
-
-        loop {
-            // Find the smallest m >= l such that e[m] is negligible.
-            let mut m = l;
-            while m < n - 1 {
-                let dd = d[m].abs() + d[m + 1].abs();
-                if e[m].abs() <= f64::EPSILON * dd {
-                    break;
-                }
-                m += 1;
-            }
-
-            // If m == l, the eigenvalue d[l] has converged.
+        for iteration in 0.. {
+            // The first negligible off-diagonal element from l on
+            let m = (l..n - 1)
+                .find(|&m| e[m].abs() <= f64::EPSILON * (d[m].abs() + d[m + 1].abs()))
+                .unwrap_or(n - 1);
             if m == l {
                 break;
             }
-
-            iter_count += 1;
-            if iter_count > max_iter_per_eval {
-                return Err(IntegrateError::ComputationError(
-                    "symtrid_eig_robust: QL iteration did not converge".to_string(),
+            if iteration == 100 {
+                return Err(IntegrateError::ConvergenceError(
+                    "the QL iteration for the quadrature nodes did not converge".to_string(),
                 ));
             }
 
-            // Wilkinson shift from the 2x2 block [d[l], e[l]; e[l], d[l+1]].
-            let g_val = (d[l + 1] - d[l]) / 2.0;
-            let r_val = (g_val * g_val + e[l] * e[l]).sqrt();
-            let mut g_work = if g_val >= 0.0 {
-                d[m] - d[l] + e[l] / (g_val + r_val)
-            } else {
-                d[m] - d[l] + e[l] / (g_val - r_val)
-            };
-
-            // Implicit QL step from m down to l+1.
-            let mut c_rot = 1.0_f64;
-            let mut s_rot = 1.0_f64;
-            let mut p_acc = 0.0_f64;
-
+            // Shift: the eigenvalue of the leading 2x2 block that is nearer to d[l]
+            let half = (d[l + 1] - d[l]) / (2.0 * e[l]);
+            let mut g = d[m] - d[l] + e[l] / (half + half.hypot(1.0).copysign(half));
+            let (mut sine, mut cosine, mut p) = (1.0, 1.0, 0.0);
+            let mut split = false;
             for i in (l..m).rev() {
-                let f_val = s_rot * e[i];
-                let b_val = c_rot * e[i];
-
-                // Givens rotation that zeroes f_val
-                let r_cur;
-                if f_val.abs() >= g_work.abs() {
-                    c_rot = g_work / f_val;
-                    r_cur = (c_rot * c_rot + 1.0).sqrt();
-                    e[i + 1] = f_val * r_cur;
-                    s_rot = 1.0 / r_cur;
-                    c_rot *= s_rot;
-                } else {
-                    s_rot = f_val / g_work;
-                    r_cur = (s_rot * s_rot + 1.0).sqrt();
-                    e[i + 1] = g_work * r_cur;
-                    c_rot = 1.0 / r_cur;
-                    s_rot *= c_rot;
+                let f = sine * e[i];
+                let b = cosine * e[i];
+                let r = f.hypot(g);
+                e[i + 1] = r;
+                if r == 0.0 {
+                    d[i + 1] -= p;
+                    e[m] = 0.0;
+                    split = true;
+                    break;
                 }
-
-                let g_next = d[i + 1] - p_acc;
-                let r_new = (d[i] - g_next) * s_rot + 2.0 * c_rot * b_val;
-                p_acc = s_rot * r_new;
-                d[i + 1] = g_next + p_acc;
-                g_work = c_rot * r_new - b_val;
-
-                // Accumulate Givens rotation into eigenvector matrix.
-                // Q <- Q * G, where G acts on columns i and i+1.
-                // z[row][col], so we update z[k][i] and z[k][i+1] for all rows k.
-                for k in 0..n {
-                    let qi = z[k][i];
-                    let qi1 = z[k][i + 1];
-                    z[k][i] = c_rot * qi - s_rot * qi1;
-                    z[k][i + 1] = s_rot * qi + c_rot * qi1;
-                }
+                sine = f / r;
+                cosine = g / r;
+                g = d[i + 1] - p;
+                let s = (d[i] - g) * sine + 2.0 * cosine * b;
+                p = sine * s;
+                d[i + 1] = g + p;
+                g = cosine * s - b;
             }
-
-            d[l] -= p_acc;
-            e[l] = g_work;
-            e[m] = 0.0;
+            if !split {
+                d[l] -= p;
+                e[l] = g;
+                e[m] = 0.0;
+            }
         }
     }
-
-    // First row of eigenvector matrix: v0[j] = Z[0][j].
-    let v0: Vec<f64> = (0..n).map(|j| z[0][j]).collect();
-
-    Ok((d, v0))
+    d.sort_by(f64::total_cmp);
+    Ok(d)
 }
 
-// ---------------------------------------------------------------------------
-// Golub-Welsch helper
-// ---------------------------------------------------------------------------
-
-/// Golub-Welsch: given Jacobi matrix coefficients (diagonal α and off-diagonal β),
-/// compute nodes (eigenvalues) and weights (w[i] = mu_0 * v0[i]^2) where mu_0
-/// is the total measure of the weight function.
-fn golub_welsch(alpha: &[f64], beta: &[f64], mu0: f64) -> IntegrateResult<(Vec<f64>, Vec<f64>)> {
+/// The Gauss rule of a family of orthogonal polynomials, given by its Jacobi matrix.
+///
+/// `alpha` (length n) is the diagonal and `beta` (length n - 1) the off-diagonal of the matrix, and
+/// `mu0` is the integral of the weight function. The nodes are the eigenvalues of the matrix,
+/// improved by Newton steps on the n-th polynomial. A weight is `mu0` divided by the sum of the
+/// squares of the orthonormal polynomials at its node, which keeps the relative accuracy of the
+/// very small weights, too.
+pub(crate) fn golub_welsch(
+    alpha: &[f64],
+    beta: &[f64],
+    mu0: f64,
+) -> IntegrateResult<(Vec<f64>, Vec<f64>)> {
     let n = alpha.len();
     if n == 0 {
         return Err(IntegrateError::ValueError(
             "Number of quadrature points must be at least 1".to_string(),
         ));
     }
+    if beta.len() + 1 != n {
+        return Err(IntegrateError::DimensionMismatch(
+            "the off-diagonal must have one element less than the diagonal".to_string(),
+        ));
+    }
 
-    let (nodes, v0) = symtrid_eig_robust(alpha, beta)?;
+    let mut nodes = tridiagonal_eigenvalues(alpha, beta)?;
+    let mut weights = Vec::with_capacity(n);
+    for index in 0..n {
+        let mut x = nodes[index];
+        for _ in 0..2 {
+            let step = orthonormal_values(alpha, beta, x).0;
+            // The eigenvalue is right up to rounding; a longer step would be a failure of Newton
+            if step.is_finite() && step.abs() <= 1e-6 * (1.0 + x.abs()) {
+                x -= step;
+            }
+        }
+        nodes[index] = x;
+        weights.push(mu0 * orthonormal_values(alpha, beta, x).1);
+    }
+    Ok((nodes, weights))
+}
 
-    let weights: Vec<f64> = v0.iter().map(|&vi| mu0 * vi * vi).collect();
-
-    // Sort by node value
-    let mut pairs: Vec<(f64, f64)> = nodes.into_iter().zip(weights).collect();
-    pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    let (sorted_nodes, sorted_weights): (Vec<f64>, Vec<f64>) = pairs.into_iter().unzip();
-
-    Ok((sorted_nodes, sorted_weights))
+/// Newton's step `p_n / p_n'` and the reciprocal of `p_0^2 + ... + p_(n-1)^2` at x, where `p_k` are
+/// the orthonormal polynomials with `p_0 = 1`
+fn orthonormal_values(alpha: &[f64], beta: &[f64], x: f64) -> (f64, f64) {
+    const LARGE: f64 = 1e100;
+    let (mut previous, mut current) = (0.0_f64, 1.0_f64);
+    let (mut previous_slope, mut slope) = (0.0_f64, 0.0_f64);
+    let mut sum = 1.0_f64;
+    let mut factor = 1.0_f64; // The true sum is sum / factor^2
+    let mut last = 0.0;
+    for k in 0..alpha.len() {
+        // The n-th polynomial is needed up to a factor only
+        let next_beta = beta.get(k).copied().unwrap_or(1.0);
+        let next = ((x - alpha[k]) * current - last * previous) / next_beta;
+        let next_slope = (current + (x - alpha[k]) * slope - last * previous_slope) / next_beta;
+        (previous, current) = (current, next);
+        (previous_slope, slope) = (slope, next_slope);
+        last = next_beta;
+        if k + 1 < alpha.len() {
+            sum += current * current;
+        }
+        if current.abs() > LARGE || slope.abs() > LARGE {
+            for value in [&mut previous, &mut current, &mut previous_slope, &mut slope] {
+                *value /= LARGE;
+            }
+            sum = sum / LARGE / LARGE;
+            factor /= LARGE;
+        }
+    }
+    (current / slope, factor / sum * factor)
 }
 
 // ---------------------------------------------------------------------------
@@ -291,9 +147,8 @@ fn golub_welsch(alpha: &[f64], beta: &[f64], mu0: f64) -> IntegrateResult<(Vec<f
 
 /// Gauss-Legendre nodes and weights on `[-1, 1]` (weight function = 1).
 ///
-/// Uses the Golub-Welsch algorithm. Nodes are the eigenvalues of the
-/// symmetric tridiagonal Jacobi matrix; weights follow from the first
-/// components of the eigenvectors.
+/// Uses the Golub-Welsch algorithm: nodes are the eigenvalues of the symmetric
+/// tridiagonal Jacobi matrix.
 ///
 /// # Errors
 /// Returns an error if `n == 0` or the eigensolver fails to converge.
@@ -426,7 +281,12 @@ pub fn gauss_jacobi(n: usize, alpha: f64, beta: f64) -> IntegrateResult<(Vec<f64
             let k1 = kf + 1.0;
             let num = 4.0 * k1 * (k1 + alpha) * (k1 + beta) * (k1 + ab);
             let den = (two_k_ab + 2.0) * (two_k_ab + 2.0) * (two_k_ab + 3.0) * (two_k_ab + 1.0);
-            let b_k = (num / den).sqrt();
+            let b_k = if k == 0 {
+                // k1 + ab and two_k_ab + 1 are equal, and zero for alpha + beta = -1
+                (4.0 * (1.0 + alpha) * (1.0 + beta) / (ab + 3.0)).sqrt() / (ab + 2.0)
+            } else {
+                (num / den).sqrt()
+            };
             offdiag.push(b_k);
         }
     }

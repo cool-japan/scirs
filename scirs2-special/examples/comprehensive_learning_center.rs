@@ -574,7 +574,7 @@ impl LearningCenter {
                     estimated_duration: Duration::from_secs(3600 * 10),
                     resources: vec![
                         "wright_bessel_tutorial".to_string(),
-                        "wright_omega_standalone".to_string(),
+                        "wright_omega_example".to_string(),
                         "enhanced_derivation_studio".to_string(),
                     ],
                     assessments: vec![],
@@ -1089,7 +1089,7 @@ fn display_detailed_progress(
     }
 
     println!("\nPress Enter to continue...");
-    let _ = io::stdin().read_line(&mut String::new());
+    let _ = read_line(&mut String::new());
     Ok(())
 }
 
@@ -1173,7 +1173,7 @@ fn launch_resource(
     }
 
     println!("\nPress Enter to continue...");
-    let _ = io::stdin().read_line(&mut String::new());
+    let _ = read_line(&mut String::new());
     Ok(())
 }
 
@@ -1544,7 +1544,7 @@ fn check_certification_eligibility(
     }
 
     println!("\nPress Enter to continue...");
-    let _ = io::stdin().read_line(&mut String::new());
+    let _ = read_line(&mut String::new());
     Ok(())
 }
 
@@ -1582,7 +1582,7 @@ fn display_help() -> Result<(), Box<dyn std::error::Error>> {
     println!("  • Peer review may be required for advanced certifications");
 
     println!("\nPress Enter to continue...");
-    let _ = io::stdin().read_line(&mut String::new());
+    let _ = read_line(&mut String::new());
     Ok(())
 }
 
@@ -1600,6 +1600,16 @@ fn get_user_input(prompt: &str) -> io::Result<String> {
     print!("{}", prompt);
     io::stdout().flush()?;
     let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
+    read_line(&mut input)?;
     Ok(input.trim().to_string())
+}
+
+/// Reads one line from the standard input. The program ends when there is no more input.
+fn read_line(buffer: &mut String) -> io::Result<usize> {
+    let count = io::stdin().read_line(buffer)?;
+    if count == 0 {
+        println!("\nEnd of input.");
+        std::process::exit(0);
+    }
+    Ok(count)
 }

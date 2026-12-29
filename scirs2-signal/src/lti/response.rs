@@ -5,8 +5,9 @@
 // frequency-domain responses (Bode plots, Nyquist plots).
 
 use crate::error::{SignalError, SignalResult};
-use crate::lti::design::tf;
-use crate::lti::{LtiSystem, TransferFunction};
+use crate::lti::{LtiSystem, StateSpace};
+use scirs2_core::ndarray::Array2;
+use scirs2_linalg::expm;
 
 #[allow(unused_imports)]
 /// Calculate the impulse response of an LTI system
@@ -14,7 +15,7 @@ use crate::lti::{LtiSystem, TransferFunction};
 /// # Arguments
 ///
 /// * `system` - The LTI system
-/// * `t` - The time points at which to evaluate the response
+/// * `t` - The time points at which to evaluate the response, not decreasing; the impulse is at 0
 ///
 /// # Returns
 ///
@@ -42,9 +43,10 @@ use crate::lti::{LtiSystem, TransferFunction};
 /// // Check that we get a response vector of the right length
 /// assert_eq!(response.len(), t.len());
 ///
-/// // Due to placeholder implementation, response might be all zeros
-/// // Just check that we got a valid response vector
-/// assert!(response.iter().all(|x| x.is_finite()));
+/// // y(t) = e^(-t)
+/// for (y, t) in response.iter().zip(&t) {
+///     assert!((y - ((-t).exp())).abs() < 1e-12);
+/// }
 /// ```
 #[allow(dead_code)]
 pub fn impulse_response<T: LtiSystem>(system: &T, t: &[f64]) -> SignalResult<Vec<f64>> {
@@ -56,7 +58,7 @@ pub fn impulse_response<T: LtiSystem>(system: &T, t: &[f64]) -> SignalResult<Vec
 /// # Arguments
 ///
 /// * `system` - The LTI system
-/// * `t` - The time points at which to evaluate the response
+/// * `t` - The time points at which to evaluate the response, not decreasing; the step is at 0
 ///
 /// # Returns
 ///
@@ -84,9 +86,10 @@ pub fn impulse_response<T: LtiSystem>(system: &T, t: &[f64]) -> SignalResult<Vec
 /// // Check that we get a response vector of the right length
 /// assert_eq!(response.len(), t.len());
 ///
-/// // Due to placeholder implementation, response might be all zeros
-/// // Just check that we got a valid response vector
-/// assert!(response.iter().all(|x| x.is_finite()));
+/// // y(t) = 1 - e^(-t)
+/// for (y, t) in response.iter().zip(&t) {
+///     assert!((y - (1.0 - (-t).exp())).abs() < 1e-12);
+/// }
 /// ```
 #[allow(dead_code)]
 pub fn step_response<T: LtiSystem>(system: &T, t: &[f64]) -> SignalResult<Vec<f64>> {
@@ -94,6 +97,9 @@ pub fn step_response<T: LtiSystem>(system: &T, t: &[f64]) -> SignalResult<Vec<f6
 }
 
 /// Simulate the response of an LTI system to an arbitrary input
+///
+/// The system is at rest at the first time. Between two times, the input of a continuous-time system
+/// is a straight line; for such an input the result is exact, whatever the size of the steps.
 ///
 /// # Arguments
 ///
@@ -142,149 +148,140 @@ pub fn lsim<T: LtiSystem>(system: &T, u: &[f64], t: &[f64]) -> SignalResult<Vec<
         ));
     }
 
-    // Convert to state-space for simulation
     let ss = system.to_ss()?;
-
-    // Initialize state and output vectors
-    let mut x = vec![0.0; ss.n_states];
-    let mut y = vec![0.0; t.len()];
-
-    // For continuous-time systems, use RK4 numerical integration
-    if !ss.dt {
-        // Calculate time step (assuming uniform spacing)
-        let dt = if t.len() > 1 { t[1] - t[0] } else { 0.001 };
-
-        // Helper function to compute state derivative: x_dot = Ax + Bu
-        let compute_xdot = |x_state: &[f64], u_input: f64| -> Vec<f64> {
-            let mut x_dot = vec![0.0; ss.n_states];
-
-            for (i, x_dot_i) in x_dot.iter_mut().enumerate().take(ss.n_states) {
-                // Ax term
-                for (j, &x_val) in x_state.iter().enumerate().take(ss.n_states) {
-                    *x_dot_i += ss.a[i * ss.n_states + j] * x_val;
-                }
-
-                // Bu term if inputs are available
-                if !u.is_empty() && !ss.b.is_empty() && ss.n_inputs > 0 {
-                    *x_dot_i += ss.b[i * ss.n_inputs] * u_input;
-                }
-            }
-            x_dot
-        };
-
-        // Simulate using RK4 integration
-        for k in 0..t.len() {
-            // Calculate output: y = Cx + Du
-            for i in 0..ss.n_outputs {
-                let mut output = 0.0;
-
-                // Calculate the Cx term
-                for (j, &x_val) in x.iter().enumerate().take(ss.n_states) {
-                    output += ss.c[i * ss.n_states + j] * x_val;
-                }
-
-                // Add the Du term if we have inputs and D matrix
-                if !u.is_empty() && !ss.d.is_empty() && ss.n_inputs > 0 {
-                    output += ss.d[i * ss.n_inputs] * u[k];
-                }
-
-                // For single output case
-                if i == 0 || ss.n_outputs == 1 {
-                    y[k] = output;
-                }
-            }
-
-            // Update state using RK4: dx/dt = Ax + Bu
-            if k < t.len() - 1 {
-                let u_curr = if !u.is_empty() { u[k] } else { 0.0 };
-                let u_next = if !u.is_empty() && k + 1 < u.len() {
-                    u[k + 1]
-                } else {
-                    u_curr
-                };
-                let u_mid = (u_curr + u_next) / 2.0;
-
-                // RK4 coefficients
-                let k1 = compute_xdot(&x, u_curr);
-
-                let mut x_temp = vec![0.0; ss.n_states];
-                for (i, &x_val) in x.iter().enumerate() {
-                    x_temp[i] = x_val + k1[i] * dt / 2.0;
-                }
-                let k2 = compute_xdot(&x_temp, u_mid);
-
-                for (i, &x_val) in x.iter().enumerate() {
-                    x_temp[i] = x_val + k2[i] * dt / 2.0;
-                }
-                let k3 = compute_xdot(&x_temp, u_mid);
-
-                for (i, &x_val) in x.iter().enumerate() {
-                    x_temp[i] = x_val + k3[i] * dt;
-                }
-                let k4 = compute_xdot(&x_temp, u_next);
-
-                // Update state: x = x + (k1 + 2*k2 + 2*k3 + k4) * dt / 6
-                for (i, x_val) in x.iter_mut().enumerate() {
-                    *x_val += (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]) * dt / 6.0;
-                }
-            }
-        }
-    } else {
-        // For discrete-time systems, use difference equation
-        for k in 0..t.len() {
-            // Calculate output: y[k] = Cx[k] + Du[k]
-            for i in 0..ss.n_outputs {
-                let mut output = 0.0;
-
-                // Calculate Cx term
-                for (j, &x_val) in x.iter().enumerate().take(ss.n_states) {
-                    output += ss.c[i * ss.n_states + j] * x_val;
-                }
-
-                // Add Du term if inputs are available
-                if !u.is_empty() {
-                    for j in 0..ss.n_inputs {
-                        output += ss.d[i * ss.n_inputs + j] * u[k];
-                    }
-                }
-
-                // Store output for single output case
-                if i == 0 || ss.n_outputs == 1 {
-                    y[k] = output;
-                }
-            }
-
-            // Update state: x[k+1] = Ax[k] + Bu[k]
-            if k < t.len() - 1 {
-                let mut x_new = vec![0.0; ss.n_states];
-
-                // Calculate Ax term
-                for (i, x_new_val) in x_new.iter_mut().enumerate().take(ss.n_states) {
-                    for (j, &x_val) in x.iter().enumerate().take(ss.n_states) {
-                        *x_new_val += ss.a[i * ss.n_states + j] * x_val;
-                    }
-                }
-
-                // Add Bu term if inputs are available
-                if !u.is_empty() {
-                    for (i, x_new_val) in x_new.iter_mut().enumerate().take(ss.n_states) {
-                        for j in 0..ss.n_inputs {
-                            *x_new_val += ss.b[i * ss.n_inputs + j] * u[k];
-                        }
-                    }
-                }
-
-                x = x_new;
-            }
-        }
+    if ss.dt {
+        return Ok(difference_equation(&ss, |k| u[k], t.len()));
     }
 
+    // Between two times the input is a straight line, for which the solution is exact
+    let mut steps = Steps::new(&ss);
+    let mut x = vec![0.0; ss.n_states];
+    let mut y = Vec::with_capacity(t.len());
+    y.push(output(&ss, &x, u[0]));
+    for k in 1..t.len() {
+        x = steps.advance(&x, u[k - 1], u[k], t[k] - t[k - 1])?;
+        y.push(output(&ss, &x, u[k]));
+    }
     Ok(y)
+}
+
+/// First output for this state and this value of the input
+fn output(ss: &StateSpace, x: &[f64], u: f64) -> f64 {
+    let state: f64 = ss.c.iter().zip(x).map(|(c, x)| c * x).sum();
+    state + ss.d.first().copied().unwrap_or(0.0) * u
+}
+
+/// Response of a discrete-time system that starts at rest
+fn difference_equation(ss: &StateSpace, u: impl Fn(usize) -> f64, len: usize) -> Vec<f64> {
+    let mut x = vec![0.0; ss.n_states];
+    (0..len)
+        .map(|k| {
+            let y = output(ss, &x, u(k));
+            x = (0..ss.n_states)
+                .map(|i| {
+                    let row = &ss.a[i * ss.n_states..(i + 1) * ss.n_states];
+                    let state: f64 = row.iter().zip(&x).map(|(a, x)| a * x).sum();
+                    state + ss.b[i * ss.n_inputs] * u(k)
+                })
+                .collect();
+            y
+        })
+        .collect()
+}
+
+/// Exact steps of a continuous-time system with an input that is linear in each step
+///
+/// With `v(s) = u0 + (u1 - u0) s / h`, the state, `h v` and `h (u1 - u0)` satisfy one linear equation
+/// with constant coefficients, whose solution is a matrix exponential.
+struct Steps<'a> {
+    ss: &'a StateSpace,
+    last: Option<(f64, Array2<f64>)>,
+}
+
+impl<'a> Steps<'a> {
+    fn new(ss: &'a StateSpace) -> Self {
+        Self { ss, last: None }
+    }
+
+    fn advance(&mut self, x: &[f64], u0: f64, u1: f64, h: f64) -> SignalResult<Vec<f64>> {
+        if h.is_nan() || h < 0.0 {
+            return Err(SignalError::ValueError(
+                "The times must not decrease".to_string(),
+            ));
+        }
+        let n = self.ss.n_states;
+        // Equal steps differ by the rounding of the times only
+        let known = matches!(&self.last, Some((step, _)) if (step - h).abs() <= 1e-12 * h);
+        if !known {
+            let mut generator = Array2::zeros((n + 2, n + 2));
+            for i in 0..n {
+                for j in 0..n {
+                    generator[[i, j]] = self.ss.a[i * n + j] * h;
+                }
+                generator[[i, n]] = self.ss.b[i * self.ss.n_inputs] * h;
+            }
+            generator[[n, n + 1]] = 1.0;
+            let transition = expm(&generator.view(), None).map_err(|e| {
+                SignalError::ComputationError(format!("Transition matrix of a step: {e}"))
+            })?;
+            self.last = Some((h, transition));
+        }
+        let Some((_, transition)) = &self.last else {
+            return Ok(x.to_vec());
+        };
+        Ok((0..n)
+            .map(|i| {
+                let state: f64 = x
+                    .iter()
+                    .enumerate()
+                    .map(|(j, x)| transition[[i, j]] * x)
+                    .sum();
+                state + transition[[i, n]] * u0 + transition[[i, n + 1]] * (u1 - u0)
+            })
+            .collect())
+    }
+}
+
+/// Response of a system at rest to a unit impulse at time 0
+pub(crate) fn impulse_of(ss: &StateSpace, t: &[f64]) -> SignalResult<Vec<f64>> {
+    if ss.dt {
+        let impulse = |k| if k == 0 { 1.0 } else { 0.0 };
+        return Ok(difference_equation(ss, impulse, t.len()));
+    }
+    // The impulse moves the state by B
+    let start: Vec<f64> = (0..ss.n_states).map(|i| ss.b[i * ss.n_inputs]).collect();
+    from_time_zero(ss, t, start, 0.0)
+}
+
+/// Response of a system at rest to a unit step at time 0
+pub(crate) fn step_of(ss: &StateSpace, t: &[f64]) -> SignalResult<Vec<f64>> {
+    if ss.dt {
+        return Ok(difference_equation(ss, |_| 1.0, t.len()));
+    }
+    from_time_zero(ss, t, vec![0.0; ss.n_states], 1.0)
+}
+
+/// Output for a constant input after time 0; zero before
+fn from_time_zero(ss: &StateSpace, t: &[f64], start: Vec<f64>, u: f64) -> SignalResult<Vec<f64>> {
+    let mut steps = Steps::new(ss);
+    let mut x = start;
+    let mut now = 0.0;
+    t.iter()
+        .map(|&time| {
+            if time < 0.0 {
+                return Ok(0.0);
+            }
+            x = steps.advance(&x, u, u, time - now)?;
+            now = time;
+            Ok(output(ss, &x, u))
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lti::TransferFunction;
     #[test]
     fn test_first_order_impulse_response() {
         // Create a first-order system: H(s) = 1 / (s + 1)

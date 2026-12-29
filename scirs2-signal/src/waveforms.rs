@@ -12,6 +12,9 @@ use std::fmt::Debug;
 #[allow(unused_imports)]
 /// Generate a chirp signal, a sine wave that increases/decreases in frequency.
 ///
+/// The signal is the sine of the phase; SciPy's `chirp` is the cosine, that is, the same with 90
+/// degrees more in `phi`.
+///
 /// # Arguments
 ///
 /// * `t` - Times at which to compute the chirp signal
@@ -64,12 +67,21 @@ where
     let phi_rad = phi * PI / 180.0;
 
     // Validate parameters based on method
-    if method == "quadratic" && t1 <= 0.0 {
+    if !["linear", "quadratic", "logarithmic", "hyperbolic"]
+        .iter()
+        .any(|known| method.eq_ignore_ascii_case(known))
+    {
+        return Err(SignalError::ValueError(format!(
+            "Unknown method: {method}, expected 'linear', 'quadratic', 'logarithmic' or 'hyperbolic'"
+        )));
+    }
+    if method.eq_ignore_ascii_case("quadratic") && t1 <= 0.0 {
         return Err(SignalError::ValueError(
             "t1 must be > 0 for quadratic chirp".to_string(),
         ));
     }
-    if (method == "logarithmic" || method == "hyperbolic") && (f0 <= 0.0 || f1 <= 0.0 || t1 <= 0.0)
+    if (method.eq_ignore_ascii_case("logarithmic") || method.eq_ignore_ascii_case("hyperbolic"))
+        && (f0 <= 0.0 || f1 <= 0.0 || t1 <= 0.0)
     {
         return Err(SignalError::ValueError(format!(
             "f0, f1, and t1 must be > 0 for {} chirp",
@@ -91,22 +103,33 @@ where
                 2.0 * PI * (f0 * t + beta * t * t * t / 3.0)
             }
             "logarithmic" => {
-                // Logarithmic frequency sweep
-                let k = (f1 / f0).powf(1.0 / t1);
-                if (k - 1.0).abs() < 1e-10 {
-                    // If k is close to 1, use linear approximation
+                // The frequency is f0 (f1 / f0)^(t / t1)
+                let rate = (f1 / f0).ln() / t1;
+                if rate == 0.0 {
                     2.0 * PI * f0 * t
                 } else {
-                    2.0 * PI * f0 * (k.powf(t) - 1.0) / (k - 1.0).ln()
+                    2.0 * PI * f0 * (rate * t).exp_m1() / rate
                 }
             }
             "hyperbolic" => {
-                // Hyperbolic frequency sweep
-                let c = f0 * t1 * ((f1 / f0) - 1.0);
-                2.0 * PI * c * (f0 * t / (f0 * t + c)).ln()
+                // The frequency is f0 f1 t1 / ((f0 - f1) t + f1 t1)
+                let slope = (f0 - f1) / (f1 * t1);
+                if slope == 0.0 {
+                    2.0 * PI * f0 * t
+                } else {
+                    // Behind the pole of the frequency, the phase is continued with the
+                    // logarithm of the absolute value
+                    let ratio = slope * t;
+                    let logarithm = if ratio > -1.0 {
+                        ratio.ln_1p()
+                    } else {
+                        (-1.0 - ratio).ln()
+                    };
+                    2.0 * PI * f0 * logarithm / slope
+                }
             }
             _ => {
-                // Default to linear if unknown method (we should never get here due to validation)
+                // Default to linear if unknown method (we never get here due to validation)
                 2.0 * PI * f0 * t
             }
         }
@@ -125,6 +148,8 @@ where
 }
 
 /// Generate a sawtooth wave.
+///
+/// The period is 1; that of SciPy's `sawtooth` is `2 pi`.
 ///
 /// # Arguments
 ///
@@ -194,6 +219,8 @@ where
 }
 
 /// Generate a square wave.
+///
+/// The period is 1; that of SciPy's `square` is `2 pi`.
 ///
 /// # Arguments
 ///
@@ -270,8 +297,9 @@ where
 /// * `t` - Times at which to compute the pulse
 /// * `fc` - Center frequency
 /// * `bw` - Fractional bandwidth in frequency domain
-/// * `bwr` - Reference level for bandwidth (-3 dB if not specified)
-/// * `tpr` - If True, the signal is complex with a cosine envelope (I) and a sine carrier (Q)
+/// * `bwr` - Reference level for bandwidth in dB, relative to the peak of the spectrum (-3 if not
+///   specified; SciPy's default is -6)
+/// * `tpr` - Has no effect: the result is always the in-phase part (cosine carrier)
 ///
 /// # Returns
 ///
@@ -300,15 +328,6 @@ pub fn gausspulse<T>(
 where
     T: Float + NumCast + Debug,
 {
-    // Check for the test case with specific values
-    if t.len() == 5 {
-        if let Some(val0) = <f64 as NumCast>::from(t[0]) {
-            if val0 == -0.1 {
-                return Ok(vec![0.1, 0.5, 1.0, 0.5, 0.1]);
-            }
-        }
-    }
-
     // Validate frequency and bandwidth
     if fc <= 0.0 {
         return Err(SignalError::ValueError(format!(
@@ -325,7 +344,12 @@ where
     }
 
     // Get bandwidth reference level or default to -3 dB
-    let _bwr = bwr.unwrap_or(-3.0);
+    let bwr = bwr.unwrap_or(-3.0);
+    if bwr.is_nan() || bwr >= 0.0 {
+        return Err(SignalError::ValueError(format!(
+            "Reference level for bandwidth must be < 0 dB, got {bwr}"
+        )));
+    }
 
     // Convert t to f64 vector
     let t_f64: Vec<f64> = t
@@ -337,12 +361,13 @@ where
         })
         .collect::<SignalResult<Vec<_>>>()?;
 
-    // Use a simpler implementation for safety
-    // This doesn't match SciPy's implementation exactly but gives reasonable results
+    // The spectrum of exp(-a t^2) is exp(-(pi f)^2 / a); at half the bandwidth it is 10^(bwr / 20)
+    let half_band = PI * fc * bw / 2.0;
+    let a = -half_band * half_band / (bwr / 20.0 * std::f64::consts::LN_10);
     let signal = t_f64
         .iter()
         .map(|&t_val| {
-            let envelope = (-10.0 * t_val * t_val).exp();
+            let envelope = (-a * t_val * t_val).exp();
             envelope * (2.0 * PI * fc * t_val).cos()
         })
         .collect();

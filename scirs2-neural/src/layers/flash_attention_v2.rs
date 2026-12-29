@@ -12,7 +12,7 @@
 //! - Causal masking with early-exit: skip entire KV blocks beyond the diagonal
 
 use crate::error::{NeuralError, Result};
-use crate::layers::Layer;
+use crate::layers::{replace_params, Layer};
 use scirs2_core::ndarray::{s, Array, Array2, Array4, IxDyn, ScalarOperand, Zip};
 use scirs2_core::numeric::{Float, NumAssign};
 use scirs2_core::random::{Rng, RngExt};
@@ -807,7 +807,7 @@ where
                 .map_err(|_| NeuralError::InferenceError("dw_output Ix2".into()))?;
             Zip::from(gv)
                 .and(dw_o_update.view())
-                .for_each(|a, &b| *a += b);
+                .for_each(|a, &b| *a = b);
         }
 
         // ----------------------------------------------------------------
@@ -935,7 +935,7 @@ where
                 .map_err(|_| NeuralError::InferenceError("dw_query Ix2".into()))?;
             Zip::from(gv)
                 .and(dw_q_update.view())
-                .for_each(|a, &b| *a += b);
+                .for_each(|a, &b| *a = b);
         }
         {
             let mut g = self
@@ -948,7 +948,7 @@ where
                 .map_err(|_| NeuralError::InferenceError("dw_key Ix2".into()))?;
             Zip::from(gv)
                 .and(dw_k_update.view())
-                .for_each(|a, &b| *a += b);
+                .for_each(|a, &b| *a = b);
         }
         {
             let mut g = self
@@ -961,7 +961,7 @@ where
                 .map_err(|_| NeuralError::InferenceError("dw_value Ix2".into()))?;
             Zip::from(gv)
                 .and(dw_v_update.view())
-                .for_each(|a, &b| *a += b);
+                .for_each(|a, &b| *a = b);
         }
 
         // d_input = dq_flat @ W_Q^T + dk_flat @ W_K^T + dv_flat @ W_V^T
@@ -973,6 +973,36 @@ where
             .map_err(|e| NeuralError::InferenceError(format!("d_input reshape: {e}")))?;
 
         Ok(d_input)
+    }
+
+    fn params(&self) -> Vec<Array<F, IxDyn>> {
+        [&self.w_query, &self.w_key, &self.w_value, &self.w_output]
+            .map(Clone::clone)
+            .to_vec()
+    }
+
+    fn gradients(&self) -> Vec<Array<F, IxDyn>> {
+        [
+            &self.dw_query,
+            &self.dw_key,
+            &self.dw_value,
+            &self.dw_output,
+        ]
+        .iter()
+        .filter_map(|g| g.read().ok().map(|g| g.clone()))
+        .collect()
+    }
+
+    fn set_params(&mut self, params: &[Array<F, IxDyn>]) -> Result<()> {
+        replace_params(
+            &mut [
+                &mut self.w_query,
+                &mut self.w_key,
+                &mut self.w_value,
+                &mut self.w_output,
+            ],
+            params,
+        )
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {

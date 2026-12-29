@@ -117,10 +117,7 @@ impl<T: Float> op::Op<T> for SparseSoftmaxCrossEntropy {
         let x = ctx.input(0);
         let t = ctx.input(1);
         let gy = ctx.output_grad();
-        // Recompute log-softmax instead of reading output 1 of this node: the evaluator
-        // retains only output 0, so `nth_tensor(output, 1)` actually returned the
-        // *loss* (shape `[batch, 1]`) and the backward op then indexed class ids into a
-        // one-column row.
+        // Recompute log-softmax, so that the second derivative goes through it
         let log_x = log_softmax(x, 1);
 
         let gx1 = Tensor::builder(s)
@@ -153,8 +150,11 @@ impl<T: Float> op::Op<T> for SparseSoftmaxCrossEntropyGrad {
     }
 
     fn grad(&self, ctx: &mut crate::op::GradientContext<T>) {
-        ctx.append_input_grad(0, None);
-        ctx.append_input_grad(1, None);
+        crate::tensor_ops::matrix_calculus::append_unsupported_grad(
+            ctx,
+            "sparse_softmax_cross_entropy: differentiation of the second order is not implemented"
+                .into(),
+        );
     }
 }
 
@@ -182,9 +182,7 @@ impl<T: Float> op::Op<T> for SoftmaxCrossEntropy {
         let t = ctx.input(1);
         let gy = ctx.output_grad();
 
-        // Recompute log-softmax: this node's second output (log_x) is not reachable,
-        // because the evaluator retains only output 0.  `nth_tensor(output, 1)`
-        // therefore returned the loss itself, of shape `[batch]`.
+        // Recompute log-softmax, so that the second derivative goes through it
         let log_x = log_softmax(x_in, 1);
         let x = exp(log_x);
 

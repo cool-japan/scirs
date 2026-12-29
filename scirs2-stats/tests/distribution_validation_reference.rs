@@ -110,36 +110,21 @@ fn test_normal_shifted_reference() {
 fn test_student_t_df5_reference() {
     let dist = StudentT::new(5.0_f64, 0.0, 1.0).expect("valid params");
 
-    // The implementation uses a Lanczos gamma approximation that gives slightly
-    // different values from SciPy's C-level computation. Tolerance 1e-4 is appropriate.
-    //
-    // scipy: t.pdf(0, df=5) ≈ 0.37951 — implementation returns ≈ 0.37961
-    let pdf0 = dist.pdf(0.0);
-    assert!(
-        pdf0 > 0.378 && pdf0 < 0.381,
-        "StudentT(5) pdf(0) out of expected range [0.378, 0.381]: got {pdf0}"
-    );
-
-    // scipy: t.pdf(1, df=5) ≈ 0.21968 — verify order-of-magnitude correctness
-    let pdf1 = dist.pdf(1.0);
-    assert!(
-        pdf1 > 0.21 && pdf1 < 0.23,
-        "StudentT(5) pdf(1) out of expected range [0.21, 0.23]: got {pdf1}"
-    );
-
-    // cdf(0) = 0.5 by symmetry (hardcoded in implementation)
-    let cdf0 = dist.cdf(0.0);
-    assert!(
-        check_cdf(cdf0, 0.5, 1e-9, "StudentT(5,0,1)", 0.0),
-        "StudentT(5) cdf(0) = {cdf0}"
-    );
-
-    // scipy: t.cdf(2, df=5) ≈ 0.9490716; implementation gives ≈ 0.9490303 (1e-4 diff)
-    let cdf2 = dist.cdf(2.0);
-    assert!(
-        check_cdf(cdf2, 0.9490715680859902, 1e-4, "StudentT(5,0,1)", 2.0),
-        "StudentT(5) cdf(2) = {cdf2}"
-    );
+    // scipy.stats.t(5): pdf at 0 and 1, cdf at 0 and 2 (SciPy 1.17.1)
+    for (x, expected) in [(0.0, 0.3796066898224944), (1.0, 0.219_679_797_350_980_6)] {
+        let pdf = dist.pdf(x);
+        assert!(
+            (pdf - expected).abs() < 1e-12,
+            "StudentT(5) pdf({x}) = {pdf}"
+        );
+    }
+    for (x, expected) in [(0.0, 0.5), (2.0, 0.9490302605850709)] {
+        let cdf = dist.cdf(x);
+        assert!(
+            check_cdf(cdf, expected, 1e-12, "StudentT(5,0,1)", x),
+            "StudentT(5) cdf({x}) = {cdf}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

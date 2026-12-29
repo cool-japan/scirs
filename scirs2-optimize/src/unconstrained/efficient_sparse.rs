@@ -8,7 +8,7 @@ use crate::error::OptimizeError;
 use crate::sparse_numdiff::SparseFiniteDiffOptions;
 use crate::unconstrained::line_search::backtracking_line_search;
 use crate::unconstrained::result::OptimizeResult;
-use crate::unconstrained::utils::check_convergence;
+use crate::unconstrained::utils::{check_convergence, second_difference_step};
 use crate::unconstrained::Options;
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, Axis};
 use scirs2_sparse::{csr_array::CsrArray, sparray::SparseArray};
@@ -435,7 +435,7 @@ where
     F: FnMut(&ArrayView1<f64>) -> f64,
 {
     let n = x.len();
-    let eps = 1e-8; // Finite difference step size
+    let eps = second_difference_step(0.0);
 
     // Collect non-zero positions from pattern
     let mut triplets = Vec::new();

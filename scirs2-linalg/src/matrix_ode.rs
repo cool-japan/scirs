@@ -4,7 +4,7 @@
 //!
 //! - [`matrix_exp`] – matrix exponential via scaling-and-squaring + Padé approximant
 //! - [`matrix_log`] – matrix logarithm via inverse scaling-and-squaring + Schur
-//! - [`matrix_sqrt`] – matrix square root via Denman–Beavers iteration
+//! - [`matrix_sqrt`] – matrix square root via the Schur form
 //! - [`matrix_pow`] – matrix power A^p for arbitrary real p
 //! - [`matrix_sin`] / [`matrix_cos`] – matrix trigonometric functions
 //! - [`frechet_derivative_expm`] – Fréchet derivative of the matrix exponential
@@ -27,13 +27,17 @@
 //! assert!((ea[0][1] + s2).abs() < 1e-10);
 //! ```
 
-use crate::error::{LinalgError, LinalgResult};
+use crate::error::LinalgResult;
+use crate::matrix_functions::kernel::evaluate_rows;
+use scirs2_core::ndarray::Array2;
+use scirs2_core::numeric::matrix_functions as kernel;
 
 // ============================================================================
 // Internal dense matrix helpers (n×n row-major Vec<Vec<f64>>)
 // ============================================================================
 
 /// Identity matrix of size n.
+#[cfg(test)]
 fn eye(n: usize) -> Vec<Vec<f64>> {
     let mut m = vec![vec![0.0; n]; n];
     for i in 0..n {
@@ -43,6 +47,7 @@ fn eye(n: usize) -> Vec<Vec<f64>> {
 }
 
 /// Matrix multiply C = A * B (all n×n).
+#[cfg(test)]
 fn matmul(a: &[Vec<f64>], b: &[Vec<f64>], n: usize) -> Vec<Vec<f64>> {
     let mut c = vec![vec![0.0; n]; n];
     for i in 0..n {
@@ -59,33 +64,12 @@ fn matmul(a: &[Vec<f64>], b: &[Vec<f64>], n: usize) -> Vec<Vec<f64>> {
 }
 
 /// Matrix add A + B.
+#[cfg(test)]
 fn matadd(a: &[Vec<f64>], b: &[Vec<f64>], n: usize) -> Vec<Vec<f64>> {
     let mut c = a.to_vec();
     for i in 0..n {
         for j in 0..n {
             c[i][j] += b[i][j];
-        }
-    }
-    c
-}
-
-/// Matrix subtract A - B.
-fn matsub(a: &[Vec<f64>], b: &[Vec<f64>], n: usize) -> Vec<Vec<f64>> {
-    let mut c = a.to_vec();
-    for i in 0..n {
-        for j in 0..n {
-            c[i][j] -= b[i][j];
-        }
-    }
-    c
-}
-
-/// Scalar multiply s * A.
-fn scalmul(s: f64, a: &[Vec<f64>], n: usize) -> Vec<Vec<f64>> {
-    let mut c = a.to_vec();
-    for i in 0..n {
-        for j in 0..n {
-            c[i][j] *= s;
         }
     }
     c
@@ -102,232 +86,16 @@ fn frobenius_norm(a: &[Vec<f64>], n: usize) -> f64 {
     s.sqrt()
 }
 
-/// 1-norm (max column sum) of a matrix.
-fn one_norm(a: &[Vec<f64>], n: usize) -> f64 {
-    (0..n)
-        .map(|j| (0..n).map(|i| a[i][j].abs()).sum::<f64>())
-        .fold(0.0_f64, f64::max)
-}
-
-/// Transpose of a square matrix.
-fn transpose(a: &[Vec<f64>], n: usize) -> Vec<Vec<f64>> {
-    let mut t = vec![vec![0.0; n]; n];
-    for i in 0..n {
-        for j in 0..n {
-            t[j][i] = a[i][j];
-        }
-    }
-    t
-}
-
-/// Solve A * x = b using Gaussian elimination with partial pivoting.
-/// Returns x as a column vector.
-fn solve_linear(a: &[Vec<f64>], b: &[f64], n: usize) -> LinalgResult<Vec<f64>> {
-    let mut mat: Vec<Vec<f64>> = a.to_vec();
-    let mut rhs: Vec<f64> = b.to_vec();
-
-    for col in 0..n {
-        // Find pivot
-        let mut max_row = col;
-        let mut max_val = mat[col][col].abs();
-        for row in col + 1..n {
-            if mat[row][col].abs() > max_val {
-                max_val = mat[row][col].abs();
-                max_row = row;
-            }
-        }
-        if max_val < 1e-300 {
-            return Err(LinalgError::SingularMatrixError(
-                "Matrix is singular".to_string(),
-            ));
-        }
-        mat.swap(col, max_row);
-        rhs.swap(col, max_row);
-
-        let pivot = mat[col][col];
-        for row in col + 1..n {
-            let factor = mat[row][col] / pivot;
-            rhs[row] -= factor * rhs[col];
-            for j in col..n {
-                let v = mat[col][j];
-                mat[row][j] -= factor * v;
-            }
-        }
-    }
-
-    // Back substitution
-    let mut x = vec![0.0; n];
-    for i in (0..n).rev() {
-        let mut s = rhs[i];
-        for j in i + 1..n {
-            s -= mat[i][j] * x[j];
-        }
-        if mat[i][i].abs() < 1e-300 {
-            return Err(LinalgError::SingularMatrixError(
-                "Matrix is singular".to_string(),
-            ));
-        }
-        x[i] = s / mat[i][i];
-    }
-    Ok(x)
-}
-
-/// Solve A * X = B for matrix B (each column separately).
-fn solve_matrix(a: &[Vec<f64>], b: &[Vec<f64>], n: usize) -> LinalgResult<Vec<Vec<f64>>> {
-    let mut x = vec![vec![0.0; n]; n];
-    for col in 0..n {
-        let b_col: Vec<f64> = (0..n).map(|r| b[r][col]).collect();
-        let x_col = solve_linear(a, &b_col, n)?;
-        for row in 0..n {
-            x[row][col] = x_col[row];
-        }
-    }
-    Ok(x)
-}
-
-/// Compute A^k for integer k.
-fn mat_int_pow(a: &[Vec<f64>], mut k: u32, n: usize) -> Vec<Vec<f64>> {
-    let mut result = eye(n);
-    let mut base = a.to_vec();
-    while k > 0 {
-        if k % 2 == 1 {
-            result = matmul(&result, &base, n);
-        }
-        base = matmul(&base, &base, n);
-        k /= 2;
-    }
-    result
-}
-
 // ============================================================================
 // Padé approximant for matrix exponential
 // ============================================================================
-
-/// Padé approximant numerator/denominator coefficients (order m).
-/// Returns (p_coeff, q_coeff) such that expm ≈ Q^{-1} P.
-fn pade_coefficients(m: usize) -> (Vec<f64>, Vec<f64>) {
-    // Standard Padé coefficients for orders 3, 5, 7, 9, 13
-    // Reference: Higham, "Functions of Matrices", 2008
-    match m {
-        3 => {
-            let c = [120.0, 60.0, 12.0, 1.0];
-            let p: Vec<f64> = c.to_vec();
-            let q: Vec<f64> = c
-                .iter()
-                .enumerate()
-                .map(|(i, &v)| if i % 2 == 0 { v } else { -v })
-                .collect();
-            (p, q)
-        }
-        5 => {
-            let c = [30240.0, 15120.0, 3360.0, 420.0, 30.0, 1.0];
-            let p: Vec<f64> = c.to_vec();
-            let q: Vec<f64> = c
-                .iter()
-                .enumerate()
-                .map(|(i, &v)| if i % 2 == 0 { v } else { -v })
-                .collect();
-            (p, q)
-        }
-        7 => {
-            let c = [
-                17297280.0, 8648640.0, 1995840.0, 277200.0, 25200.0, 1512.0, 56.0, 1.0,
-            ];
-            let p: Vec<f64> = c.to_vec();
-            let q: Vec<f64> = c
-                .iter()
-                .enumerate()
-                .map(|(i, &v)| if i % 2 == 0 { v } else { -v })
-                .collect();
-            (p, q)
-        }
-        9 => {
-            let c = [
-                17643225600.0,
-                8821612800.0,
-                2075673600.0,
-                302702400.0,
-                30270240.0,
-                2162160.0,
-                110880.0,
-                3960.0,
-                90.0,
-                1.0,
-            ];
-            let p: Vec<f64> = c.to_vec();
-            let q: Vec<f64> = c
-                .iter()
-                .enumerate()
-                .map(|(i, &v)| if i % 2 == 0 { v } else { -v })
-                .collect();
-            (p, q)
-        }
-        13 => {
-            // Coefficients for order 13 Padé approximant (from Higham 2005)
-            let c = [
-                64764752532480000.0,
-                32382376266240000.0,
-                7771770303897600.0,
-                1187353796428800.0,
-                129060195264000.0,
-                10559470521600.0,
-                670442572800.0,
-                33522128640.0,
-                1323241920.0,
-                40840800.0,
-                960960.0,
-                16380.0,
-                182.0,
-                1.0,
-            ];
-            let p: Vec<f64> = c.to_vec();
-            let q: Vec<f64> = c
-                .iter()
-                .enumerate()
-                .map(|(i, &v)| if i % 2 == 0 { v } else { -v })
-                .collect();
-            (p, q)
-        }
-        _ => {
-            // Fall back to order 7
-            let c = [
-                17297280.0, 8648640.0, 1995840.0, 277200.0, 25200.0, 1512.0, 56.0, 1.0,
-            ];
-            let p: Vec<f64> = c.to_vec();
-            let q: Vec<f64> = c
-                .iter()
-                .enumerate()
-                .map(|(i, &v)| if i % 2 == 0 { v } else { -v })
-                .collect();
-            (p, q)
-        }
-    }
-}
-
-/// Evaluate Padé polynomial sum: c[0]*I + c[1]*A + c[2]*A^2 + ...
-fn eval_pade_poly(coeffs: &[f64], a: &[Vec<f64>], n: usize) -> Vec<Vec<f64>> {
-    let m = coeffs.len();
-    if m == 0 {
-        return vec![vec![0.0; n]; n];
-    }
-    let mut result = scalmul(coeffs[0], &eye(n), n);
-    let mut a_pow = a.to_vec(); // A^1
-    for k in 1..m {
-        let term = scalmul(coeffs[k], &a_pow, n);
-        result = matadd(&result, &term, n);
-        if k < m - 1 {
-            a_pow = matmul(&a_pow, a, n);
-        }
-    }
-    result
-}
 
 // ============================================================================
 // Public API
 // ============================================================================
 
 /// Compute the matrix exponential `expm(A)` using scaling and squaring
-/// with a Padé approximant of order 13.
+/// with Padé approximants. A matrix that is not finite gives NaN.
 ///
 /// # Arguments
 ///
@@ -346,67 +114,16 @@ fn eval_pade_poly(coeffs: &[f64], a: &[Vec<f64>], n: usize) -> Vec<Vec<f64>> {
 /// assert!((e[1][1] - 1.0).abs() < 1e-12);
 /// ```
 pub fn matrix_exp(a: &[Vec<f64>], n: usize) -> Vec<Vec<f64>> {
-    if n == 0 {
-        return vec![];
-    }
-    // Choose scaling: find s such that ||A/2^s||_1 ~ 1
-    let norm = one_norm(a, n);
-    let mut s = 0i32;
-    if norm > 1.0 {
-        s = (norm.log2().ceil() as i32).max(0);
-    }
-    let scale = (2.0f64).powi(s);
-    let a_scaled = scalmul(1.0 / scale, a, n);
-
-    // Padé order 13
-    let (p_coeff, q_coeff) = pade_coefficients(13);
-    let p_mat = eval_pade_poly(&p_coeff, &a_scaled, n);
-    let q_mat = eval_pade_poly(&q_coeff, &a_scaled, n);
-
-    // expm_scaled = Q^{-1} P
-    let exp_scaled = match solve_matrix(&q_mat, &p_mat, n) {
-        Ok(m) => m,
-        Err(_) => {
-            // Fallback: Taylor series (32 terms)
-            taylor_expm(a, n, 32)
-        }
-    };
-
-    // Squaring phase: exp(A) = exp(A/2^s)^(2^s)
-    let mut result = exp_scaled;
-    for _ in 0..s {
-        result = matmul(&result, &result, n);
-    }
-    result
-}
-
-/// Taylor series fallback for matrix exponential.
-fn taylor_expm(a: &[Vec<f64>], n: usize, terms: usize) -> Vec<Vec<f64>> {
-    let mut result = eye(n);
-    let mut term = eye(n);
-    let mut factorial = 1.0f64;
-    for k in 1..=terms {
-        factorial *= k as f64;
-        term = matmul(&term, a, n);
-        let scaled_term = scalmul(1.0 / factorial, &term, n);
-        result = matadd(&result, &scaled_term, n);
-        // Early termination
-        if frobenius_norm(&scaled_term, n) < 1e-16 * frobenius_norm(&result, n) {
-            break;
-        }
-    }
-    result
+    evaluate_rows(a, n, kernel::expm).unwrap_or_else(|_| vec![vec![f64::NAN; n]; n])
 }
 
 /// Compute the matrix logarithm `logm(A)` such that `expm(logm(A)) ≈ A`.
 ///
-/// Uses inverse scaling-and-squaring: repeatedly takes square roots until
-/// the matrix is close to identity, then applies the Gregory series.
+/// Uses inverse scaling and squaring with Padé approximants on the Schur form.
 ///
 /// # Errors
 ///
-/// Returns an error if `A` is singular or has non-positive eigenvalues
-/// (detected heuristically via near-zero pivots during square root iteration).
+/// Returns an error if `A` is singular or has a negative eigenvalue.
 ///
 /// # Examples
 ///
@@ -420,73 +137,16 @@ fn taylor_expm(a: &[Vec<f64>], n: usize, terms: usize) -> Vec<Vec<f64>> {
 /// assert!((exp_log_a[1][1] - a[1][1]).abs() < 1e-8);
 /// ```
 pub fn matrix_log(a: &[Vec<f64>], n: usize) -> LinalgResult<Vec<Vec<f64>>> {
-    if n == 0 {
-        return Ok(vec![]);
-    }
-
-    // Repeated square root: A = (A^{1/2^k})^{2^k}
-    // When A^{1/2^k} ≈ I, use Gregory series: log(I+X) = 2*atanh(X/(2+X))
-    let max_sq = 16usize;
-    let mut b = a.to_vec();
-    let mut k = 0usize;
-
-    // Take square roots until ||B - I|| < 0.5
-    let ident = eye(n);
-    while k < max_sq {
-        let diff = matsub(&b, &ident, n);
-        if frobenius_norm(&diff, n) < 0.5 {
-            break;
-        }
-        b = matrix_sqrt(&b, n)?;
-        k += 1;
-    }
-
-    // Gregory series: log(B) via Padé-like series for log(I + X), X = B - I
-    let x = matsub(&b, &ident, n);
-    let log_b = gregory_log(&x, n, 64)?;
-
-    // Scale back: log(A) = 2^k * log(A^{1/2^k})
-    let scale = (1u64 << k) as f64;
-    Ok(scalmul(scale, &log_b, n))
-}
-
-/// Gregory (Padé) series for log(I + X) when ||X|| < 1.
-/// Uses the identity log(I+X) = 2 * sum_{k=0}^{inf} X^{2k+1} / ((2k+1) * (2+X+X^{-1})^{...})
-/// Actually implements a direct power series: sum_{k=1}^{terms} (-1)^{k+1} X^k / k
-fn gregory_log(x: &[Vec<f64>], n: usize, terms: usize) -> LinalgResult<Vec<Vec<f64>>> {
-    let norm = frobenius_norm(x, n);
-    if norm >= 1.0 {
-        return Err(LinalgError::ComputationError(
-            "matrix_log: Gregory series: ||X|| >= 1, series may not converge".into(),
-        ));
-    }
-
-    let mut result = vec![vec![0.0; n]; n];
-    let mut x_pow = x.to_vec(); // X^1
-    for k in 1..=terms {
-        let sign = if k % 2 == 1 { 1.0 } else { -1.0 };
-        let term = scalmul(sign / k as f64, &x_pow, n);
-        result = matadd(&result, &term, n);
-        // Early termination
-        if frobenius_norm(&term, n) < 1e-15 * frobenius_norm(&result, n).max(1e-300) {
-            break;
-        }
-        x_pow = matmul(&x_pow, x, n);
-    }
-    Ok(result)
+    evaluate_rows(a, n, kernel::logm)
 }
 
 /// Compute the matrix square root `sqrtm(A)` such that `sqrtm(A)^2 ≈ A`.
 ///
-/// Uses the Denman–Beavers coupled iteration:
-/// - Y_{k+1} = (Y_k + Z_k^{-1}) / 2
-/// - Z_{k+1} = (Z_k + Y_k^{-1}) / 2
-///
-/// Starting with Y_0 = A, Z_0 = I.
+/// Uses the recurrence of Björck and Hammarling on the Schur form.
 ///
 /// # Errors
 ///
-/// Returns an error if the iteration fails to converge (e.g., A is singular).
+/// Returns an error if `A` has a negative eigenvalue or a defective eigenvalue 0.
 ///
 /// # Examples
 ///
@@ -500,48 +160,17 @@ fn gregory_log(x: &[Vec<f64>], n: usize, terms: usize) -> LinalgResult<Vec<Vec<f
 /// assert!((s[1][1] - 3.0).abs() < 1e-8);
 /// ```
 pub fn matrix_sqrt(a: &[Vec<f64>], n: usize) -> LinalgResult<Vec<Vec<f64>>> {
-    if n == 0 {
-        return Ok(vec![]);
-    }
-
-    let mut y = a.to_vec();
-    let mut z = eye(n);
-    let ident = eye(n);
-
-    for _ in 0..100 {
-        let y_inv = solve_matrix(&y, &ident, n)?;
-        let z_inv = solve_matrix(&z, &ident, n)?;
-
-        let y_new = scalmul(0.5, &matadd(&y, &z_inv, n), n);
-        let z_new = scalmul(0.5, &matadd(&z, &y_inv, n), n);
-
-        let delta = frobenius_norm(&matsub(&y_new, &y, n), n);
-        y = y_new;
-        z = z_new;
-
-        if delta < 1e-13 * frobenius_norm(&y, n).max(1e-300) {
-            return Ok(y);
-        }
-    }
-
-    // Return best iterate even if not fully converged
-    let residual = frobenius_norm(&matsub(&matmul(&y, &y, n), a, n), n);
-    if residual < 1e-6 * frobenius_norm(a, n).max(1e-300) {
-        Ok(y)
-    } else {
-        Err(LinalgError::ConvergenceError(
-            "matrix_sqrt: Denman-Beavers iteration did not converge".into(),
-        ))
-    }
+    evaluate_rows(a, n, kernel::sqrtm)
 }
 
 /// Compute the matrix power `A^p` for arbitrary real `p`.
 ///
-/// Uses the identity A^p = exp(p * log(A)).
+/// Uses repeated squaring for integers and the Schur-Padé method otherwise.
 ///
 /// # Errors
 ///
-/// Returns an error if `log(A)` cannot be computed (e.g., A has non-positive eigenvalues).
+/// Returns an error for a fractional power of a matrix with a negative eigenvalue and for a
+/// negative power of a singular one.
 ///
 /// # Examples
 ///
@@ -554,30 +183,13 @@ pub fn matrix_sqrt(a: &[Vec<f64>], n: usize) -> LinalgResult<Vec<Vec<f64>>> {
 /// assert!((a_half[1][1] - 3.0).abs() < 1e-6);
 /// ```
 pub fn matrix_pow(a: &[Vec<f64>], n: usize, p: f64) -> LinalgResult<Vec<Vec<f64>>> {
-    if n == 0 {
-        return Ok(vec![]);
-    }
-    // Integer powers via squaring
-    if p == p.floor() && p.abs() < 1e14 {
-        let k = p as i64;
-        if k >= 0 {
-            return Ok(mat_int_pow(a, k as u32, n));
-        } else {
-            let ident = eye(n);
-            let a_inv = solve_matrix(a, &ident, n)?;
-            return Ok(mat_int_pow(&a_inv, (-k) as u32, n));
-        }
-    }
-    // General case: A^p = exp(p * log(A))
-    let log_a = matrix_log(a, n)?;
-    let p_log_a = scalmul(p, &log_a, n);
-    Ok(matrix_exp(&p_log_a, n))
+    evaluate_rows(a, n, |x| kernel::powm(x, p))
 }
 
 /// Compute the matrix sine `sinm(A) = (expm(iA) - expm(-iA)) / (2i)`.
 ///
-/// Implemented via: sinm(A) = expm(A_skew) where we use the real formula:
-/// sinm(A) = Im(expm(iA)) = sum_{k=0}^{inf} (-1)^k A^{2k+1} / (2k+1)!
+/// This is the imaginary part of `expm(iA)` for the real matrix A. A matrix that is not finite
+/// gives NaN.
 ///
 /// # Examples
 ///
@@ -590,33 +202,13 @@ pub fn matrix_pow(a: &[Vec<f64>], n: usize, p: f64) -> LinalgResult<Vec<Vec<f64>
 /// assert!(s[0][0].abs() < 1e-12);
 /// ```
 pub fn matrix_sin(a: &[Vec<f64>], n: usize) -> Vec<Vec<f64>> {
-    if n == 0 {
-        return vec![];
-    }
-    // Series: sinm(A) = A - A^3/3! + A^5/5! - ...
-    let a2 = matmul(a, a, n); // A^2
-    let mut result = a.to_vec();
-    let mut term = a.to_vec();
-    let mut factorial = 1.0f64;
-    let mut sign = -1.0f64;
-
-    for k in 1..=32usize {
-        // next odd power: multiply term by A^2 / ((2k)(2k+1))
-        factorial *= (2 * k) as f64 * (2 * k + 1) as f64;
-        term = matmul(&term, &a2, n);
-        let scaled = scalmul(sign / factorial, &term, n);
-        if frobenius_norm(&scaled, n) < 1e-16 * frobenius_norm(&result, n).max(1e-300) {
-            break;
-        }
-        result = matadd(&result, &scaled, n);
-        sign = -sign;
-    }
-    result
+    evaluate_rows(a, n, kernel::sinm).unwrap_or_else(|_| vec![vec![f64::NAN; n]; n])
 }
 
 /// Compute the matrix cosine `cosm(A) = (expm(iA) + expm(-iA)) / 2`.
 ///
-/// Implemented via Taylor series: cosm(A) = I - A^2/2! + A^4/4! - ...
+/// This is the real part of `expm(iA)` for the real matrix A. A matrix that is not finite gives
+/// NaN.
 ///
 /// # Examples
 ///
@@ -630,27 +222,7 @@ pub fn matrix_sin(a: &[Vec<f64>], n: usize) -> Vec<Vec<f64>> {
 /// assert!((c[1][1] - 1.0).abs() < 1e-12);
 /// ```
 pub fn matrix_cos(a: &[Vec<f64>], n: usize) -> Vec<Vec<f64>> {
-    if n == 0 {
-        return vec![];
-    }
-    // Series: cosm(A) = I - A^2/2! + A^4/4! - ...
-    let a2 = matmul(a, a, n);
-    let mut result = eye(n);
-    let mut term = eye(n); // A^0
-    let mut factorial = 1.0f64;
-    let mut sign = -1.0f64;
-
-    for k in 1..=32usize {
-        factorial *= (2 * k - 1) as f64 * (2 * k) as f64;
-        term = matmul(&term, &a2, n);
-        let scaled = scalmul(sign / factorial, &term, n);
-        if frobenius_norm(&scaled, n) < 1e-16 * frobenius_norm(&result, n).max(1e-300) {
-            break;
-        }
-        result = matadd(&result, &scaled, n);
-        sign = -sign;
-    }
-    result
+    evaluate_rows(a, n, kernel::cosm).unwrap_or_else(|_| vec![vec![f64::NAN; n]; n])
 }
 
 // ============================================================================
@@ -689,30 +261,9 @@ pub fn matrix_cos(a: &[Vec<f64>], n: usize) -> Vec<Vec<f64>> {
 /// assert!((l[0][0] - diff00).abs() < 1e-5);
 /// ```
 pub fn frechet_derivative_expm(a: &[Vec<f64>], e: &[Vec<f64>], n: usize) -> Vec<Vec<f64>> {
-    if n == 0 {
-        return vec![];
-    }
-    // Build 2n × 2n augmented matrix [[A, E], [0, A]]
-    let n2 = 2 * n;
-    let mut aug = vec![vec![0.0; n2]; n2];
-    for i in 0..n {
-        for j in 0..n {
-            aug[i][j] = a[i][j]; // top-left: A
-            aug[i][j + n] = e[i][j]; // top-right: E
-            aug[i + n][j + n] = a[i][j]; // bottom-right: A
-        }
-    }
-
-    let exp_aug = matrix_exp(&aug, n2);
-
-    // Extract top-right n×n block: that is L_{expm,A}(E)
-    let mut frechet = vec![vec![0.0; n]; n];
-    for i in 0..n {
-        for j in 0..n {
-            frechet[i][j] = exp_aug[i][j + n];
-        }
-    }
-    frechet
+    let direction = Array2::from_shape_fn((n, n), |(i, j)| e[i][j]);
+    evaluate_rows(a, n, |x| Ok(kernel::expm_frechet(x, &direction.view())?.1))
+        .unwrap_or_else(|_| vec![vec![f64::NAN; n]; n])
 }
 
 /// Estimate the condition number of the matrix exponential at `A`.

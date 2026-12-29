@@ -21,9 +21,9 @@ as well as the [`PyReadonlyArray::try_as_matrix`] and [`PyReadwriteArray::try_as
 //! # Example
 //!
 //! ```
-//! use numpy::pyo3::Python;
-//! use numpy::ndarray::array;
-//! use numpy::{ToPyArray, PyArray, PyArrayMethods};
+//! use scirs2_numpy::pyo3::Python;
+//! use scirs2_numpy::ndarray::array;
+//! use scirs2_numpy::{ToPyArray, PyArray, PyArrayMethods};
 //!
 //! Python::attach(|py| {
 //!     let py_array = array![[1i64, 2], [3, 4]].to_pyarray(py);
@@ -37,9 +37,9 @@ as well as the [`PyReadonlyArray::try_as_matrix`] and [`PyReadwriteArray::try_as
 //!
 #![cfg_attr(feature = "nalgebra", doc = "```")]
 #![cfg_attr(not(feature = "nalgebra"), doc = "```rust,ignore")]
-//! use numpy::pyo3::Python;
-//! use numpy::nalgebra::Matrix3;
-//! use numpy::{pyarray, ToPyArray, PyArrayMethods};
+//! use scirs2_numpy::pyo3::Python;
+//! use scirs2_numpy::nalgebra::Matrix3;
+//! use scirs2_numpy::{pyarray, ToPyArray, PyArrayMethods};
 //!
 //! Python::attach(|py| {
 //!     let py_array = pyarray![py, [0, 1, 2], [3, 4, 5], [6, 7, 8]];
@@ -167,7 +167,7 @@ pub use ndarray::{array, Ix1, Ix2, Ix3, Ix4, Ix5, Ix6, IxDyn};
 ///
 /// ```
 /// # #![allow(unused_imports)]
-/// use numpy::prelude::*;
+/// use scirs2_numpy::prelude::*;
 /// ```
 pub mod prelude {
     pub use crate::array::{PyArray0Methods, PyArrayMethods};
@@ -198,9 +198,9 @@ fn cold() {}
 /// # Example
 ///
 /// ```
-/// use numpy::pyo3::Python;
-/// use numpy::ndarray::array;
-/// use numpy::{pyarray, PyArrayMethods};
+/// use scirs2_numpy::pyo3::Python;
+/// use scirs2_numpy::ndarray::array;
+/// use scirs2_numpy::{pyarray, PyArrayMethods};
 ///
 /// Python::attach(|py| {
 ///     let array = pyarray![py, [1, 2], [3, 4]];

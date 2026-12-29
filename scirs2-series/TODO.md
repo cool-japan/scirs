@@ -1,10 +1,12 @@
 # scirs2-series TODO
 
-## Status: v0.6.7 (2026-12-26)
+## Status: v0.6.8 (2026-12-29)
+
+**0.6.8:** the Slepian tapers are exact, and the Johansen test on a window uses the right eigenvalues. Known issue: `fit` of the LSTM, Transformer and N-BEATS forecasters in `forecasting::neural` does not train. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-series`, 2026-12-28, 0 failed): 1839 passed / 0 ignored with default features; 1892 passed / 0 ignored with `--all-features`; 228 documentation examples pass.
 
 **0.6.7:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades); the content below remains accurate.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 1835 passed / 0 skipped with default features; 1888 passed / 0 skipped with `--all-features`.
 
 **0.6.6:** every private erf / Phi and inverse-normal approximation replaced by the exact `scirs2_core::numeric` kernels; every chi-square p-value / critical value is exact (`chi2_sf` / `chi2_isf`); Engle's ARCH-LM test existed three times and two copies computed the wrong statistic (`diagnostics::arch_test` returned R^2 instead of (n - lags)*R^2); all now share one implementation; a confidence level or alpha outside (0, 1) is rejected instead of producing a nonsensical interval. See CHANGELOG.md `[0.6.6]`.
 

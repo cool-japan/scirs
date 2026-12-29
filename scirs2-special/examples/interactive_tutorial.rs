@@ -69,7 +69,7 @@ fn get_user_input(prompt: &str) -> io::Result<String> {
     print!("{}", prompt);
     io::stdout().flush()?;
     let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
+    read_line(&mut input)?;
     Ok(input.trim().to_string())
 }
 
@@ -1826,4 +1826,14 @@ where
         print!("{:8.1}  ", x);
     }
     println!();
+}
+
+/// Reads one line from the standard input. The program ends when there is no more input.
+fn read_line(buffer: &mut String) -> io::Result<usize> {
+    let count = io::stdin().read_line(buffer)?;
+    if count == 0 {
+        println!("\nEnd of input.");
+        std::process::exit(0);
+    }
+    Ok(count)
 }

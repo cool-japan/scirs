@@ -5,6 +5,7 @@
 
 use crate::error::{IntegrateResult, IntegrateResult as Result};
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
+use scirs2_core::numeric::matrix_functions;
 
 /// Trait for Lie algebra operations
 pub trait LieAlgebra: Clone {
@@ -402,18 +403,15 @@ impl SO3Integrator {
     /// Invert 3x3 matrix (for inertia tensor)
     fn invertinertia(inertia: &Array2<f64>) -> IntegrateResult<Array2<f64>> {
         // Simple 3x3 matrix inversion
-        let det = inertia[[0, 0]]
-            * (inertia[[1, 1]] * inertia[[2, 2]] - inertia[[1, 2]] * inertia[[2, 1]])
-            - inertia[[0, 1]]
-                * (inertia[[1, 0]] * inertia[[2, 2]] - inertia[[1, 2]] * inertia[[2, 0]])
-            + inertia[[0, 2]]
-                * (inertia[[1, 0]] * inertia[[2, 1]] - inertia[[1, 1]] * inertia[[2, 0]]);
-
-        if det.abs() < 1e-10 {
+        let Some(det) = scirs2_core::numeric::small_matrix::det3([
+            [inertia[[0, 0]], inertia[[0, 1]], inertia[[0, 2]]],
+            [inertia[[1, 0]], inertia[[1, 1]], inertia[[1, 2]]],
+            [inertia[[2, 0]], inertia[[2, 1]], inertia[[2, 2]]],
+        ]) else {
             return Err(crate::error::IntegrateError::ValueError(
                 "Singular inertia tensor".to_string(),
             ));
-        }
+        };
 
         let mut inv = Array2::zeros((3, 3));
         inv[[0, 0]] = (inertia[[1, 1]] * inertia[[2, 2]] - inertia[[1, 2]] * inertia[[2, 1]]) / det;
@@ -1249,50 +1247,17 @@ impl LieAlgebra for Gln {
     }
 }
 
-/// Helper function for matrix exponential
+/// Matrix exponential; NaN if the matrix is not finite
 #[allow(dead_code)]
 fn matrix_exponential(a: &Array2<f64>) -> Array2<f64> {
-    let n = a.nrows();
-    let mut result = Array2::eye(n);
-    let mut term = Array2::eye(n);
-
-    for k in 1..20 {
-        term = term.dot(a) / (k as f64);
-        result += &term;
-
-        if term.iter().map(|&x| x.abs()).sum::<f64>() < 1e-12 {
-            break;
-        }
-    }
-
-    result
+    matrix_functions::expm(&a.view()).unwrap_or_else(|_| Array2::from_elem(a.raw_dim(), f64::NAN))
 }
 
-/// Helper function for matrix logarithm
+/// Principal matrix logarithm; NaN if there is no real one (for an eigenvalue on the closed
+/// negative real axis)
 #[allow(dead_code)]
 fn matrix_logarithm(a: &Array2<f64>) -> Array2<f64> {
-    let n = a.nrows();
-    let i = Array2::<f64>::eye(n);
-    let x = a - &i;
-
-    let mut result = Array2::zeros((n, n));
-    let mut term = x.clone();
-
-    for k in 1..20 {
-        if k % 2 == 1 {
-            result = result + &term / (k as f64);
-        } else {
-            result = result - &term / (k as f64);
-        }
-
-        term = term.dot(&x);
-
-        if term.iter().map(|&x| x.abs()).sum::<f64>() < 1e-12 {
-            break;
-        }
-    }
-
-    result
+    matrix_functions::logm(&a.view()).unwrap_or_else(|_| Array2::from_elem(a.raw_dim(), f64::NAN))
 }
 
 #[cfg(test)]

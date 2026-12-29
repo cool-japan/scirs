@@ -71,7 +71,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let x = grid[i];
 
         // Exact solution: sin(x) + sin(3x)/9
-        let exact = x.sin() + (3.0 * x).sin() / 9.0;
+        let exact = x.sin() + (3.0 * x).sin() / 18.0;
 
         // Error
         let error = (u[i] - exact).abs();
@@ -108,7 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let x = grid[idx];
         let numerical = u[idx];
-        let exact = x.sin() + (3.0 * x).sin() / 9.0;
+        let exact = x.sin() + (3.0 * x).sin() / 18.0;
         let error = (numerical - exact).abs();
 
         println!("{x:<10.4} {numerical:<15.8e} {exact:<15.8e} {error:<10.2e}");
@@ -161,7 +161,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         for i in 0..grid.len() {
             let x = grid[i];
-            let exact = x.sin() + (3.0 * x).sin() / 9.0;
+            let exact = x.sin() + (3.0 * x).sin() / 18.0;
             let error = (u[i] - exact).abs();
             l2_error += error * error;
         }

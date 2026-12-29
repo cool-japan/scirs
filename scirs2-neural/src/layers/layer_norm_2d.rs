@@ -420,6 +420,10 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
         )
     }
 
+    fn gradients(&self) -> Vec<Array<F, IxDyn>> {
+        ParamLayer::get_gradients(self)
+    }
+
     fn params(&self) -> Vec<Array<F, IxDyn>> {
         vec![self.weight.clone().into_dyn(), self.bias.clone().into_dyn()]
     }
@@ -447,6 +451,14 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
                     "LayerNorm2D set_params: bias reshape error: {e}"
                 ))
             })?;
+        if w.len() != self.weight.len() || b.len() != self.bias.len() {
+            return Err(NeuralError::InvalidArchitecture(format!(
+                "LayerNorm2D set_params: expected {} channels, got {} and {}",
+                self.weight.len(),
+                w.len(),
+                b.len()
+            )));
+        }
         self.weight = w;
         self.bias = b;
         Ok(())

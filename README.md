@@ -28,25 +28,46 @@ cargo build --release
 ⚡ **Ultra-Fast**: 10-100x performance improvements through SIMD optimization
 🔒 **Memory Safe**: Rust's ownership system prevents memory leaks and data races
 🌍 **Cross-Platform**: Linux, macOS, Windows, WebAssembly - identical behavior
-🧪 **Battle-Tested**: 39,853 tests (all-features) / 38,068 (default-features) + 5,172 doc-tests — workspace-wide via `cargo nextest` — plus 3.1M+ lines of Rust code, 29 workspace crates
+🧪 **Battle-Tested**: 40,296 tests (all features) / 37,396 (default features) + 5,262 documentation examples — counted with `cargo test`, crate by crate — plus 3.1M+ lines of Rust code, 29 workspace crates
 📊 **Comprehensive**: Linear algebra, statistics, ML, FFT, signal processing, computer vision, and more
 
 ## Project Overview
 
 SciRS2 provides a complete ecosystem for scientific computing, data analysis, and machine learning in Rust, with production-grade quality and performance that rivals or exceeds traditional C/Fortran-based libraries.
 
-## 🎉 Release Status: v0.6.7 (2026-12-26)
+## 🎉 Release Status: v0.6.8 (2026-12-29)
 
-**Latest Stable Release** - v0.6.7 (December 26, 2026) 🚀
+**Latest Stable Release** - v0.6.8 (December 29, 2026) 🚀
 
-- ✅ **39,853 Tests (all-features) / 38,068 (default-features) + 5,172 Doc-Tests**: Full workspace-wide test suite via `cargo nextest`, across 29 workspace crates
+- ✅ **40,296 Tests (all features) / 37,396 (default features) + 5,262 Documentation Examples** pass, counted with `cargo test`, crate by crate; three examples in the documentation of `scirs2-numpy` fail
 - ✅ **3.1M+ Lines of Rust Code**: Comprehensive coverage of scientific computing and AI/ML
 - ✅ **29 Workspace Crates**: Specialized modules for every scientific computing domain
 - ✅ **81,100+ Public API Items**: Extensive, well-documented API surface
-- ✅ **Near-complete implementation**: Minimal stubs remaining across all modules
+- ⚠️ **Known issues**: some functions return wrong results or none; read the [list](#known-issues-in-068) before you rely on one
 - ✅ **Pure Rust by Default**: OxiBLAS, OxiFFT, oxiarc-* - zero C/Fortran dependencies
 - ✅ **Zero Warnings Policy**: Clean build with 0 compilation errors, 0 clippy warnings, 0 rustdoc warnings
-- 📅 **Release Date**: December 26, 2026
+- 📅 **Release Date**: December 29, 2026
+
+**What's New in 0.6.8** — Repaired Results, and Changes That Need a Look at Your Code:
+
+`cargo update` brings this version to every program that asks for `0.6`. Look for these first; the compiler does not see them:
+
+- **`fft(x, None)` and `ifft(x, None)`** (scirs2-fft, scirs2-wasm, Python) return as many values as `x` has. They padded `x` with zeros to the next power of two: 63 samples gave 64 values. Code that cut the result, or computed `n.next_power_of_two()` for the frequency axis, must not do so any more. Code that wants the padding asks for it: `fft(&x, Some(x.len().next_power_of_two()))`.
+- **Stored wavelet coefficients** (scirs2-signal): coefficients that 0.6.7 or older has written must not be fed to the inverse transforms of 0.6.8, because filters, lengths and scale differ. Transform the signal again. A subband of an image has `(n + L - 1) / 2` coefficients along an axis, not `n / 2`.
+- **SQLite files** (scirs2-io, feature `sqlite`): files written by 0.6.7 or older can have damaged indexes. A file with such damage is refused until it is converted once; a file in which nothing is wrong opens as before. See the CHANGELOG.
+- **Softmax for a batch** (scirs2-neural): the layer and the activation "softmax" of `Dense` normalized over the wrong elements. Results and training of every model with a softmax layer change, unless its batch had one row.
+
+Repaired; programs that call these get other numbers than with 0.6.7:
+
+- **The known issues of 0.6.7**: `expm`, `logm`, `cond`, `FactorAnalysis::fit`, `Sequential::fit` and `distill`. `GpuBackend::default()` is the CPU by definition.
+- **scirs2-linalg**: eigenvalues and eigenvectors (`eig` from order 3 on), algebraic Riccati and Lyapunov equations, matrices with very small elements.
+- **scirs2-autograd / scirs2-neural**: about 200 gradients, compared with finite differences; `conv2d_transpose`, whose gradient could also read past the end of a buffer; initial weights, `Conv2D`, graph and residual layers.
+- **scirs2-signal**: filter designs, `filtfilt`, `savgol_filter`, spectra, linear systems, wavelets and wavelet denoisers. **Repeat what was denoised with wavelets.**
+- **scirs2-special / scirs2-stats / scirs2-integrate / scirs2-core**: exponential and elliptic integrals, `chi2`, `kurtosis` of five numbers, permutations, Gauss rules and Sobol points.
+- **Answers typed in for a test**: functions that recognized the input of their own test and returned a stored result compute it now.
+- **Validation**: on macOS (Apple M3) 40,296 library and integration tests pass with all features, 37,396 with the default features of each crate, and 5,262 documentation examples; three examples in the documentation of `scirs2-numpy` fail. `scirs2`, `scirs2-numpy`, `scirs2-python`, `scirs2-symbolic-macros`, `scirs2-validation`, the two test crates and the policy tool were run with their default features only and count so in the first number. The runs are from 2026-12-28 and 29 and were made with `cargo test`, crate by crate. 0.6.7 was counted over the whole workspace, where crates switch on features of each other: that is why the number for the default features is lower than its 38,068. On Linux (ARM64, `cargo nextest` over the workspace without `scirs2-python` and `scirs2-datasets`) 39,616 tests pass with all features and 37,887 with the default ones. Clippy and rustdoc with warnings denied, rustfmt, the policy check and `cargo deny` bans are clean, and `cargo publish --workspace --dry-run` verified all 30 publishable crates.
+
+See [CHANGELOG.md](CHANGELOG.md) `[0.6.8]` for the complete list.
 
 **What's New in 0.6.7** — Matrix Products That Are Right at Every Size:
 
@@ -345,7 +366,7 @@ SciRS2 is a large-scale scientific computing ecosystem with comprehensive covera
 - **📊 Total Lines**: ~4.5M lines across all files (Rust, Python, Julia, TOML, Markdown, etc.)
 - **🦀 Rust Code**: ~3.13M SLoC across 8,152 files (tokei measured)
 - **📝 Documentation**: Comprehensive comment lines + embedded Markdown in Rust docs
-- **🧪 Testing**: 39,853 tests (all-features) / 38,068 (default-features) + 5,172 doc-tests passing — workspace-wide via `cargo nextest`
+- **🧪 Testing**: 40,296 tests (all features) / 37,396 (default features) + 5,262 documentation examples pass — counted with `cargo test`, crate by crate
 - **📦 Modules**: 29 workspace crates covering scientific computing, machine learning, and AI
 - **🔌 Public API**: 80,800+ public API items across all crates
 - **🏗️ Development Effort**: Estimated 89+ months with 136 developers (COCOMO model)
@@ -430,7 +451,7 @@ The core module (scirs2-core) provides several advanced features that are levera
 // needs the feature "gpu" of scirs2-core
 use scirs2_core::gpu::{GpuBackend, GpuContext, GpuError};
 
-// Create a context with the default backend, which is the CPU fallback
+// Create a context with the default backend, which is the CPU
 let ctx = GpuContext::new(GpuBackend::default())?;
 
 // Allocate buffers
@@ -493,7 +514,7 @@ Profiler::global().lock().unwrap().print_report();
 
 Each module has its own README with detailed documentation and is available on crates.io.
 
-### Complete Crate Reference (v0.6.7)
+### Complete Crate Reference (v0.6.8)
 
 | Crate | Description | docs.rs |
 |-------|-------------|---------|
@@ -653,7 +674,7 @@ SciRS2 follows the COOLJAPAN Pure Rust Policy. All default dependencies are 100%
 
 ### System Dependencies
 
-**v0.6.7 uses Pure Rust dependencies only - No system libraries required!** 🎉
+**v0.6.8 uses Pure Rust dependencies only - No system libraries required!** 🎉
 
 SciRS2 is **100% Pure Rust** with OxiBLAS (Pure Rust BLAS/LAPACK implementation). You don't need to install:
 - ❌ OpenBLAS
@@ -675,7 +696,7 @@ SciRS2 and all its modules are available on [crates.io](https://crates.io/crates
 ```toml
 # Add the main integration crate for all functionality
 [dependencies]
-scirs2 = "0.6.7"
+scirs2 = "0.6.8"
 ```
 
 Or include only the specific modules you need:
@@ -683,16 +704,16 @@ Or include only the specific modules you need:
 ```toml
 [dependencies]
 # Core utilities
-scirs2-core = "0.6.7"
+scirs2-core = "0.6.8"
 
 # Scientific computing modules
-scirs2-linalg = "0.6.7"
-scirs2-stats = "0.6.7"
-scirs2-optimize = "0.6.7"
+scirs2-linalg = "0.6.8"
+scirs2-stats = "0.6.8"
+scirs2-optimize = "0.6.8"
 
 # AI/ML modules
-scirs2-neural = "0.6.7"
-scirs2-autograd = "0.6.7"
+scirs2-neural = "0.6.8"
+scirs2-autograd = "0.6.8"
 # Note: For ML optimization algorithms, use the independent OptiRS project
 ```
 
@@ -816,10 +837,10 @@ SciRS2 has been tested on the following platforms (the version is the last one t
 
 | Platform | Architecture | Test Status | Notes |
 |----------|-------------|-------------|-------|
-| **macOS** | Apple M3 (ARM64) | ✅ v0.6.7: all tests passing (39,853 tests, all-features) | macOS 27.3, 24GB RAM |
-| **Linux** | ARM64 | ✅ v0.6.7: all tests passing (39,162 tests, all-features) | Debian 13 in a container, without `scirs2-python` and `scirs2-datasets` |
+| **macOS** | Apple M3 (ARM64) | ✅ v0.6.8: all library and integration tests passing (40,296, all features) | macOS 27.3, 24GB RAM; three examples in the documentation of `scirs2-numpy` fail |
+| **Linux** | ARM64 | ✅ v0.6.8: all tests passing (39,616 tests, all features) | Debian 13 in a container, without `scirs2-python` and `scirs2-datasets` |
 | **Linux** | x86_64 | ✅ v0.6.7: compiled and linted with all features; the matrix kernels ran in emulation (SSE, AVX2) | The whole test suite was last run there with an earlier version |
-| **Linux + CUDA** | x86_64 + NVIDIA GPU | Tested with an earlier version, not with v0.6.7 | CUDA support enabled |
+| **Linux + CUDA** | x86_64 + NVIDIA GPU | Tested with an earlier version, not with v0.6.8 | CUDA support enabled |
 
 ### ⚠️ Partially Supported Platforms
 
@@ -833,7 +854,7 @@ SciRS2 has been tested on the following platforms (the version is the last one t
 To run the full test suite with all features:
 ```bash
 # No system dependencies required - Pure Rust!
-cargo nextest run --nff --all-features  # 39,853 tests
+cargo nextest run --nff --all-features
 ```
 
 #### Windows
@@ -860,7 +881,7 @@ cargo install cargo-nextest
 cargo nextest run --nff --all-features
 ```
 
-## Current Status (v0.6.7 - Released December 26, 2026)
+## Current Status (v0.6.8 - Released December 29, 2026)
 
 ### 🎉 Production-Ready Features
 
@@ -889,7 +910,7 @@ cargo nextest run --nff --all-features
   - Clustering (K-means, hierarchical, DBSCAN)
 - **AI/ML Infrastructure**: Automatic differentiation (with fixed optimizers), neural networks, graph processing, computer vision, time series
 - **Data I/O**: MATLAB, HDF5, NetCDF, Parquet, Arrow, CSV, image formats
-- **Production Quality**: 39,853 tests (all-features) / 38,068 (default-features) + 5,172 doc-tests, zero warnings policy, comprehensive error handling
+- **Tests**: 40,296 tests (all features) / 37,396 (default features) + 5,262 documentation examples, zero warnings policy, comprehensive error handling
 
 #### New in v0.4.0
 - ✨ **Massive Feature Expansion**: 39 waves of development adding 200+ major features
@@ -901,9 +922,9 @@ cargo nextest run --nff --all-features
 - ✨ **Statistics**: Conformal prediction (CQR/RAPS/Mondrian), Bayesian NNs, INLA, ADVI/Laplace/SWAG
 - ✨ **Zero Warnings**: 60+ clippy warnings fixed, 0 errors, 0 warnings, 0 rustdoc warnings
 
-### Stable Modules (Production Ready — v0.6.7)
+### Stable Modules (v0.6.8)
 
-All 29 workspace crates are production-ready with comprehensive test coverage (39,853 tests all-features, 38,068 default-features, + 5,172 doc-tests).
+The 29 workspace crates have 40,296 tests (all features) / 37,396 (default features) + 5,262 documentation examples. A test that passes does not show that every function is right: see the [known issues](#known-issues-in-068).
 
 #### Core Scientific Computing Modules
 - **Linear Algebra** (`scirs2-linalg`): Full decompositions, iterative solvers (GMRES/PCG/BiCGStab/MINRES), tensor decompositions, matrix functions, control theory
@@ -960,10 +981,10 @@ All SciRS2 modules are available on crates.io. Add the modules you need to your 
 
 ```toml
 [dependencies]
-scirs2 = "0.6.7"  # Core library with all modules
+scirs2 = "0.6.8"  # Core library with all modules
 # Or individual modules:
-scirs2-linalg = "0.6.7"  # Linear algebra
-scirs2-stats = "0.6.7"   # Statistics
+scirs2-linalg = "0.6.8"  # Linear algebra
+scirs2-stats = "0.6.8"   # Statistics
 # ... and more
 ```
 
@@ -1038,9 +1059,9 @@ For detailed development plans, upcoming features, and contribution opportunitie
 
 ## Development Branch Status
 
-**Current Branch**: `0.6.7` (released December 26, 2026)
+**Current Branch**: `0.6.8` (released December 29, 2026)
 
-**Release Status**: All major features through v0.6.7 have been implemented and tested (Waves 53–78, plus the 0.6.0 CUDA-decentralization, 0.6.1 hardening, 0.6.2 Pure-Rust dependency-elimination, 0.6.3 Windows-compatibility hardening, 0.6.4 wasm32 follow-up fix, 0.6.5 ignore-audit bug-hunt, 0.6.6 numerical-accuracy / wasm32-buildability, and 0.6.7 matrix-product cycles):
+**Release Status**: v0.6.8 is a correction release. The branch holds Waves 53–78 (plus the 0.6.0 CUDA-decentralization, 0.6.1 hardening, 0.6.2 Pure-Rust dependency-elimination, 0.6.3 Windows-compatibility hardening, 0.6.4 wasm32 follow-up fix, 0.6.5 ignore-audit bug-hunt, 0.6.6 numerical-accuracy / wasm32-buildability, 0.6.7 matrix-product, and 0.6.8 repaired-results cycles):
 - ✅ 29 workspace crates fully implemented
 - ✅ 78 waves of development completed
 - ✅ Flash Attention 2, QAT, ONNX export, LoRA/DoRA/GPTQ in neural
@@ -1049,15 +1070,12 @@ For detailed development plans, upcoming features, and contribution opportunitie
 - ✅ NUMA-aware `par_map_chunks`, lock-free data structures, GpuNdarray<f32>
 - ✅ WebGPU/WASM backend, conformal prediction, Bayesian NNs
 - ✅ Complete EML-IR CAS: canonicalize, e-graphs, SMT (OxiZ), JIT, GPU eval, diffgeom, ALiBi
-- ✅ Pure-Rust `oxicuda-*` CUDA backend across 10 crates (0.6.0), real model-serving codegen + DLPack safety fixes (0.6.1), hdf5/tracy/libnuma/opencl3 C-dependency removal (0.6.2), Windows heap-corruption/stack-overflow/path-validation fixes (0.6.3), oxifft wasm32-threading compile-error fix enabling scirs2-wasm/scirs2 meta-crate to resume publishing (0.6.4), full `#[ignore]`-legitimacy audit fixing autograd's mostly-dead-code live backward pass (0.6.5), double-precision special-function / distribution kernels, a SciPy-parity interpolation hardening pass, and wasm32 buildability of every library crate (0.6.6), blocked matrix products and gradients that are right at every size (0.6.7)
-- ✅ 39,853 tests (all-features) / 38,068 (default-features) + 5,172 doc-tests passing
+- ✅ Pure-Rust `oxicuda-*` CUDA backend across 10 crates (0.6.0), real model-serving codegen + DLPack safety fixes (0.6.1), hdf5/tracy/libnuma/opencl3 C-dependency removal (0.6.2), Windows heap-corruption/stack-overflow/path-validation fixes (0.6.3), oxifft wasm32-threading compile-error fix enabling scirs2-wasm/scirs2 meta-crate to resume publishing (0.6.4), full `#[ignore]`-legitimacy audit fixing autograd's mostly-dead-code live backward pass (0.6.5), double-precision special-function / distribution kernels, a SciPy-parity interpolation hardening pass, and wasm32 buildability of every library crate (0.6.6), blocked matrix products and gradients that are right at every size (0.6.7), results repaired in 24 crates, many of them compared with SciPy, PyTorch, mpmath or PyWavelets (0.6.8)
+- ✅ 40,296 tests (all features) / 37,396 (default features) + 5,262 documentation examples passing
 - ✅ Zero warnings policy maintained (clippy, rustdoc, compilation)
 - ✅ 81,100+ public API items documented
 
-**Next Steps**:
-- Ready for git commit and version tagging
-- mdBook documentation (26 EN + 12 JP pages) completed
-- Preparing for crates.io publication
+**Next Steps**: the known issues of 0.6.8, worst first; see "Next: 0.6.9" in [TODO.md](TODO.md)
 
 ## Known Limitations
 
@@ -1075,13 +1093,13 @@ For detailed development plans, upcoming features, and contribution opportunitie
 #### Fully Supported Platforms
 - ✅ **Linux (x86_64)**: Full support with CUDA acceleration available
 - ✅ **macOS (Apple Silicon / Intel)**: Full support with Metal acceleration
-- ✅ **Windows (x86_64)**: Full support with Pure Rust OxiBLAS
+- ⚠️ **Windows (x86_64)**: builds, with Pure Rust OxiBLAS; see "Partially Supported Platforms" above
 
 All platforms benefit from:
 - Pure Rust BLAS/LAPACK (OxiBLAS) - no system library installation required
 - Pure Rust FFT (OxiFFT) - FFTW-comparable performance without C dependencies
 - Zero-allocation SIMD operations for high performance
-- Comprehensive test coverage (39,853 tests all-features, 38,068 default-features, + 5,172 doc-tests passing)
+- 40,296 tests (all features) / 37,396 (default features) + 5,262 documentation examples passing
 
 ### Module-Specific Notes
 
@@ -1097,16 +1115,23 @@ All platforms benefit from:
 - ✅ **Stable**: KD-trees, distance calculations, convex hull, Voronoi diagrams
 
 #### scirs2-optimize / scirs2-stats / scirs2-special
-- 🚧 **Active Development**: These modules have ongoing compilation fixes and enhancements
-- ℹ️ Some features may be incomplete or in testing phase
+- 🚧 Parts of these modules return wrong results: read the known issues below before you use them
 
-#### Known issues in 0.6.7
-Found while 0.6.7 was checked; they are older than this version and are not repaired in it. [CHANGELOG.md](CHANGELOG.md) has the measurements.
-- `scirs2_linalg::expm` and `logm`: relative error of up to 1e-3 and 2e-3 against SciPy
-- `scirs2_linalg::cond`: a small number instead of infinity for a singular matrix
-- `scirs2_stats::multivariate::FactorAnalysis::fit`: ends with an error
-- `scirs2_neural::models::Sequential::fit` and `scirs2_neural::distillation::distill`: change no weight
-- `scirs2_core::gpu::GpuBackend::default()`: the CPU fallback (`GpuNdarray` uses the GPU)
+#### Known issues in 0.6.8
+Found while 0.6.8 was made. All of them are older than this version and are not repaired in it. This is a selection; [CHANGELOG.md](CHANGELOG.md) has all of them, with the calls, the right values and ways round.
+- `scirs2_optimize`: `minimize_constrained` with inequality constraints returns points that violate them (`SLSQP` with `success: true`). `LBFGSB` returns the start with `success: true`; `SR1` and `TrustKrylov` end away from the minimum. Bounds are respected by `NelderMead` only
+- `scirs2_signal::convolve::convolve2d` with `"same"` and `"valid"` is a correlation. The parallel filters, the filter banks, deconvolution, `tv`, `nlm` and parts of the system identification are wrong, and about 640 of the 1,120 public functions of this crate were not compared with another program yet
+- `scirs2_integrate`: `LSODA` returns NaN with `success: true` for y'' = -y at `rtol: 1e-8`, and `Radau` and `Bdf` fail for it. The solvers for differential-algebraic equations, `ADI2D` and `CrankNicolson1D` with advection are wrong, and `quad` fails for ordinary functions
+- `scirs2_sparse::linalg`: `cgs`, `svds`, `eigs` and `eigsh`; `bicgstab` and `gmres` (with a restart of 60) do not converge for a tridiagonal matrix of order 300
+- `scirs2_stats`: `vonmises.cdf`, the p-values of `ks_2samp`, `dagostino_k2`, `anderson_darling` and `tukey_hsd`, `chi2_gof`, `chi2_contingency` and `quantile` with some methods
+- `scirs2_special`: about 420 of 2,948 compared calls, among them the Kelvin, parabolic cylinder and Mathieu functions, and `iv`, `ai`, `bi` and `hyp1f1` for large arguments
+- `scirs2_ndimage`: `label`, `binary_fill_holes`, `sobel` and `prewitt` along axis 1; `BorderMode::Reflect` is what SciPy calls "mirror". The wavelet transforms of ndimage, transform and wasm cannot be inverted
+- `scirs2_fft`: `fht`, `frft`, `hfft` of half a signal, and the norm of `rfft2`
+- `scirs2_autograd::integration`: the layers return their input, and most matrix operations return zeros. Use `tensor_ops`
+- `scirs2_neural`: `gpu::NeuralOps::softmax_forward` for three and more dimensions
+- `scirs2_series`: `fit` of the LSTM, Transformer and N-BEATS forecasters in `forecasting::neural` does not train
+- `scirs2_interpolate`: natural neighbour interpolation. `scirs2_cluster`: `linkage` with `Centroid`, `Median` and `Ward`. `scirs2_spatial`: `procrustes`, `SphericalVoronoi` and `HalfspaceIntersection` in space
+- `scirs2_core::memory_efficient`: `process_chunks` does nothing for a memory-mapped array with two or more dimensions
 
 ### Delivered in v0.4.0 (Previously Planned)
 All items from the v0.4.0 roadmap have been implemented:
@@ -1141,7 +1166,8 @@ See [TODO.md](TODO.md) for the complete development roadmap.
 - Specialized hardware support (FPGA, ASIC) uses mock implementations when hardware is not present
 
 ### Test Coverage
-- Total tests: 39,853 passing across all modules with `--all-features` (38,068 with default features; plus 5,172 doc-tests)
+- Total tests: 40,296 passing with all features (37,396 with default features), plus 5,262 documentation examples; counted with `cargo test`, crate by crate
+- Three examples in the documentation of `scirs2-numpy` fail
 - Regular CI tests: All passing ✅
 - Performance tests: Included in full test suite (run with `--all-features`)
 
@@ -1400,7 +1426,7 @@ If you use SciRS2 in your research, please cite:
   author = {{COOLJAPAN OU (Team KitaSan)}},
   year = {2026},
   url = {https://github.com/cool-japan/scirs},
-  version = {0.6.7}
+  version = {0.6.8}
 }
 ```
 

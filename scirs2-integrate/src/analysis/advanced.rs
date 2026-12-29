@@ -1364,38 +1364,10 @@ impl ContinuationAnalyzer {
         Ok(x)
     }
 
-    /// Compute eigenvalues for 2x2 matrices
+    /// Eigenvalues of a real matrix
     fn compute_eigenvalues(&self, matrix: &Array2<f64>) -> IntegrateResult<Vec<Complex64>> {
-        let n = matrix.nrows();
-
-        if n == 2 {
-            let a = matrix[[0, 0]];
-            let b = matrix[[0, 1]];
-            let c = matrix[[1, 0]];
-            let d = matrix[[1, 1]];
-
-            let trace = a + d;
-            let det = a * d - b * c;
-            let discriminant = trace * trace - 4.0 * det;
-
-            if discriminant >= 0.0 {
-                let sqrt_disc = discriminant.sqrt();
-                Ok(vec![
-                    Complex64::new((trace + sqrt_disc) / 2.0, 0.0),
-                    Complex64::new((trace - sqrt_disc) / 2.0, 0.0),
-                ])
-            } else {
-                let sqrt_disc = (-discriminant).sqrt();
-                Ok(vec![
-                    Complex64::new(trace / 2.0, sqrt_disc / 2.0),
-                    Complex64::new(trace / 2.0, -sqrt_disc / 2.0),
-                ])
-            }
-        } else {
-            Err(IntegrateError::InvalidInput(
-                "Only 2x2 matrices supported".to_string(),
-            ))
-        }
+        scirs2_core::numeric::matrix_functions::eigenvalues(&matrix.view())
+            .map_err(|e| IntegrateError::ComputationError(format!("Eigenvalues: {e}")))
     }
 
     /// Detect bifurcation types
@@ -1512,38 +1484,10 @@ impl MonodromyAnalyzer {
         Ok(jac)
     }
 
-    /// Compute eigenvalues
+    /// Eigenvalues of a real matrix
     fn compute_eigenvalues(&self, matrix: &Array2<f64>) -> IntegrateResult<Vec<Complex64>> {
-        let n = matrix.nrows();
-
-        if n == 2 {
-            let a = matrix[[0, 0]];
-            let b = matrix[[0, 1]];
-            let c = matrix[[1, 0]];
-            let d = matrix[[1, 1]];
-
-            let trace = a + d;
-            let det = a * d - b * c;
-            let discriminant = trace * trace - 4.0 * det;
-
-            if discriminant >= 0.0 {
-                let sqrt_disc = discriminant.sqrt();
-                Ok(vec![
-                    Complex64::new((trace + sqrt_disc) / 2.0, 0.0),
-                    Complex64::new((trace - sqrt_disc) / 2.0, 0.0),
-                ])
-            } else {
-                let sqrt_disc = (-discriminant).sqrt();
-                Ok(vec![
-                    Complex64::new(trace / 2.0, sqrt_disc / 2.0),
-                    Complex64::new(trace / 2.0, -sqrt_disc / 2.0),
-                ])
-            }
-        } else {
-            Err(IntegrateError::InvalidInput(
-                "Only 2x2 matrices supported".to_string(),
-            ))
-        }
+        scirs2_core::numeric::matrix_functions::eigenvalues(&matrix.view())
+            .map_err(|e| IntegrateError::ComputationError(format!("Eigenvalues: {e}")))
     }
 
     /// Classify periodic stability

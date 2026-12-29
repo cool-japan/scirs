@@ -1,10 +1,12 @@
 # scirs2-special TODO
 
-## Status: v0.6.7 (released 2026-12-26)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** exponential and elliptic integrals, `ellipj`, `gegenbauer`, `jacobi`, `legendre_assoc`, Chebyshev polynomials of the second kind, `wright_omega` and `kolmogorov` were wrong for ordinary arguments and are repaired. Known issue: about 420 of 2,948 compared calls are wrong or fail, among them the Kelvin, parabolic cylinder and Mathieu functions. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-special`, 2026-12-28, 0 failed): 1313 passed / 0 ignored with default features; 1462 passed / 0 ignored with `--all-features`; 362 documentation examples pass.
 
 **0.6.7:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades); the content below remains accurate.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 1288 passed / 0 skipped with default features; 1438 passed / 0 skipped with `--all-features`.
 
 **0.6.6:** the real-argument Bessel family (`j0`, `j1`, `jn`, `jv`, `y0`, `y1`, `yn` and the `*e` variants), the error-function family (`erf`/`erfc` were the Abramowitz-Stegun 7.1.26 approximation), the zeta family (including exact `zeta` at the negative odd integers -1 ... -29), the real gamma family (`src/gamma/real_kernels.rs`) and the incomplete-gamma family (`gammainc`/`gammaincc`, `chdtr`/`chdtrc`/`gdtr`/`gdtrc`, which returned `inf`/NaN from shape ~139 / 300 degrees of freedom) are rebuilt as double-precision kernels on the shared `scirs2_core::numeric::{erf, gammainc}`. `gammaln`/`loggamma` return log|Gamma(x)| for negative non-integer x. `statrs` moved to dev-dependencies and `libm` was added. See CHANGELOG.md `[0.6.6]`.
 

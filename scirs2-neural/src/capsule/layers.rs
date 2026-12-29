@@ -4,6 +4,8 @@
 //! (class-level capsules with transformation matrices).
 
 use crate::error::{NeuralError, Result};
+use crate::utils::initializers::layer_rng;
+use scirs2_core::random::RngExt;
 
 // ---------------------------------------------------------------------------
 // Squash activation (module-private + public re-export)
@@ -73,14 +75,11 @@ impl PrimaryCaps {
         let out_size = n_capsules * cap_dim;
         // Xavier uniform: limit = sqrt(6 / (fan_in + fan_out))
         let limit = (6.0_f32 / (input_size + out_size) as f32).sqrt();
-        // Deterministic initialisation using simple pattern (avoids rand dependency)
+        let mut rng = layer_rng(&[input_size, n_capsules, cap_dim], "PrimaryCaps");
         let weights: Vec<Vec<f32>> = (0..out_size)
-            .map(|c| {
+            .map(|_| {
                 (0..input_size)
-                    .map(|i| {
-                        let v = ((c * input_size + i) as f32 * std::f32::consts::E).sin();
-                        v * limit
-                    })
+                    .map(|_| rng.random_range(-limit..limit))
                     .collect()
             })
             .collect();
@@ -194,18 +193,13 @@ impl DigitCaps {
         }
         let mat_size = cap_dim * primary_dim;
         let scale = 0.01_f32;
-        // Deterministic small weights
+        let mut rng = layer_rng(&[n_classes, cap_dim, n_primary, primary_dim], "DigitCaps");
         let w: Vec<Vec<Vec<f32>>> = (0..n_classes)
-            .map(|i| {
+            .map(|_| {
                 (0..n_primary)
-                    .map(|j| {
+                    .map(|_| {
                         (0..mat_size)
-                            .map(|k| {
-                                let v = ((i * n_primary * mat_size + j * mat_size + k) as f32
-                                    * 1.6180339)
-                                    .sin();
-                                v * scale
-                            })
+                            .map(|_| rng.random_range(-scale..scale))
                             .collect()
                     })
                     .collect()

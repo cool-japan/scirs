@@ -163,7 +163,7 @@ impl MUSICEstimator {
             }
         }
 
-        let (eigenvalues, eigenvectors) = hermitian_eig_flat(&cov_flat, m)?;
+        let (eigenvalues, eigenvectors) = crate::eig::hermitian_descending(&cov_flat, m)?;
 
         // Noise subspace: eigenvectors for smallest eigenvalues (indices n_sources..)
         let noise_evecs = &eigenvectors[self.config.n_sources..];
@@ -285,7 +285,7 @@ impl RootMUSIC {
             }
         }
 
-        let (eigenvalues, eigenvectors) = hermitian_eig_flat(&cov_flat, m)?;
+        let (eigenvalues, eigenvectors) = crate::eig::hermitian_descending(&cov_flat, m)?;
         let noise_evecs = &eigenvectors[self.n_sources..];
 
         // Build noise subspace projection matrix C = E_n E_n^H (m x m)
@@ -312,28 +312,19 @@ impl RootMUSIC {
         // Find roots via companion matrix
         let roots = find_polynomial_roots(&poly)?;
 
-        // Select n_sources roots closest to the unit circle from inside
-        // Root-MUSIC roots come in reciprocal pairs; we want the ones
-        // inside (or on) the unit circle, sorted by closeness to |z|=1.
-        let mut root_with_dist: Vec<(Complex64, f64)> = roots
-            .iter()
-            .filter(|r| r.norm() <= 1.0 + 0.5) // allow slightly outside
-            .map(|&r| (r, (r.norm() - 1.0).abs()))
-            .collect();
-        root_with_dist.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-
-        let selected: Vec<Complex64> = root_with_dist
-            .iter()
-            .take(self.n_sources)
-            .map(|(r, _)| *r)
-            .collect();
+        // The roots are pairs `z`, `1 / conj(z)`: the half with the smaller absolute values has one of
+        // each pair, and those of the sources are the ones nearest to the unit circle.
+        let mut inside = roots.clone();
+        inside.sort_by(|a, b| a.norm().total_cmp(&b.norm()));
+        inside.truncate(m - 1);
+        let selected: Vec<Complex64> = inside.iter().rev().take(self.n_sources).copied().collect();
 
         // Convert roots to DOA angles
         let doa_estimates: Vec<f64> = selected
             .iter()
             .filter_map(|&z| {
                 let phase = z.arg();
-                let sin_theta = -phase / (2.0 * PI * self.element_spacing);
+                let sin_theta = phase / (2.0 * PI * self.element_spacing);
                 if sin_theta.abs() <= 1.0 {
                     Some(sin_theta.asin())
                 } else {
@@ -498,279 +489,10 @@ fn find_min_idx(values: &[f64]) -> usize {
         .unwrap_or(0)
 }
 
-/// Hermitian eigendecomposition (flat format) using 2n x 2n real representation + Jacobi
-///
-/// Returns (eigenvalues_descending, eigenvectors) where eigenvectors[k] is the k-th eigenvector.
-fn hermitian_eig_flat(
-    matrix: &[Complex64],
-    n: usize,
-) -> SignalResult<(Vec<f64>, Vec<Vec<Complex64>>)> {
-    if matrix.len() != n * n {
-        return Err(SignalError::DimensionMismatch(format!(
-            "Matrix length {} does not match n={} (expected {})",
-            matrix.len(),
-            n,
-            n * n
-        )));
-    }
-    if n == 0 {
-        return Ok((Vec::new(), Vec::new()));
-    }
-
-    let n2 = 2 * n;
-    let mut real_mat = vec![0.0_f64; n2 * n2];
-    for i in 0..n {
-        for j in 0..n {
-            let c = matrix[i * n + j];
-            real_mat[i * n2 + j] = c.re;
-            real_mat[i * n2 + (n + j)] = -c.im;
-            real_mat[(n + i) * n2 + j] = c.im;
-            real_mat[(n + i) * n2 + (n + j)] = c.re;
-        }
-    }
-
-    let (eigs_real, evecs_real) = jacobi_eig(&real_mat, n2)?;
-
-    let mut indexed: Vec<(f64, usize)> = eigs_real
-        .iter()
-        .cloned()
-        .enumerate()
-        .map(|(i, v)| (v, i))
-        .collect();
-    indexed.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-
-    let mut eigenvalues: Vec<f64> = Vec::with_capacity(n);
-    let mut eigenvectors: Vec<Vec<Complex64>> = Vec::with_capacity(n);
-    let mut used = 0;
-    let mut i = 0;
-    while used < n && i < indexed.len() {
-        let (val, col_idx) = indexed[i];
-        if used > 0 {
-            let prev_val = eigenvalues[used - 1];
-            if (val - prev_val).abs() < 1e-8 * (prev_val.abs() + 1.0) {
-                i += 1;
-                continue;
-            }
-        }
-        eigenvalues.push(val);
-        let real_ev = &evecs_real[col_idx];
-        let cv: Vec<Complex64> = (0..n)
-            .map(|k| Complex64::new(real_ev[k], real_ev[n + k]))
-            .collect();
-        let norm = cv.iter().map(|x| x.norm_sqr()).sum::<f64>().sqrt();
-        let cv_norm = if norm > 1e-14 {
-            cv.iter().map(|x| *x / norm).collect()
-        } else {
-            cv
-        };
-        eigenvectors.push(cv_norm);
-        used += 1;
-        i += 1;
-    }
-
-    while eigenvalues.len() < n {
-        eigenvalues.push(0.0);
-        let mut zero_ev = vec![Complex64::new(0.0, 0.0); n];
-        let idx = eigenvalues.len() - 1;
-        if idx < n {
-            zero_ev[idx] = Complex64::new(1.0, 0.0);
-        }
-        eigenvectors.push(zero_ev);
-    }
-
-    Ok((eigenvalues, eigenvectors))
-}
-
-/// Jacobi eigenvalue algorithm for real symmetric matrix
-fn jacobi_eig(matrix: &[f64], n: usize) -> SignalResult<(Vec<f64>, Vec<Vec<f64>>)> {
-    if matrix.len() != n * n {
-        return Err(SignalError::DimensionMismatch(
-            "Matrix size mismatch in Jacobi".to_string(),
-        ));
-    }
-    if n == 0 {
-        return Ok((Vec::new(), Vec::new()));
-    }
-
-    let mut a = matrix.to_vec();
-    let mut v = vec![0.0_f64; n * n];
-    for i in 0..n {
-        v[i * n + i] = 1.0;
-    }
-
-    let max_iter = 100 * n * n;
-    let eps = 1e-12;
-
-    for _ in 0..max_iter {
-        let mut max_val = 0.0_f64;
-        let mut p = 0_usize;
-        let mut q = 1_usize;
-        for i in 0..n {
-            for j in (i + 1)..n {
-                let val = a[i * n + j].abs();
-                if val > max_val {
-                    max_val = val;
-                    p = i;
-                    q = j;
-                }
-            }
-        }
-        if max_val < eps {
-            break;
-        }
-
-        let app = a[p * n + p];
-        let aqq = a[q * n + q];
-        let apq = a[p * n + q];
-
-        let theta = if (aqq - app).abs() < 1e-30 {
-            PI / 4.0
-        } else {
-            0.5 * (2.0 * apq / (aqq - app)).atan()
-        };
-
-        let cos_t = theta.cos();
-        let sin_t = theta.sin();
-
-        let mut new_a = a.clone();
-        for r in 0..n {
-            if r != p && r != q {
-                let arp = a[r * n + p];
-                let arq = a[r * n + q];
-                new_a[r * n + p] = cos_t * arp - sin_t * arq;
-                new_a[p * n + r] = new_a[r * n + p];
-                new_a[r * n + q] = sin_t * arp + cos_t * arq;
-                new_a[q * n + r] = new_a[r * n + q];
-            }
-        }
-        new_a[p * n + p] = cos_t * cos_t * app - 2.0 * cos_t * sin_t * apq + sin_t * sin_t * aqq;
-        new_a[q * n + q] = sin_t * sin_t * app + 2.0 * cos_t * sin_t * apq + cos_t * cos_t * aqq;
-        new_a[p * n + q] = 0.0;
-        new_a[q * n + p] = 0.0;
-        a = new_a;
-
-        for r in 0..n {
-            let vrp = v[r * n + p];
-            let vrq = v[r * n + q];
-            v[r * n + p] = cos_t * vrp - sin_t * vrq;
-            v[r * n + q] = sin_t * vrp + cos_t * vrq;
-        }
-    }
-
-    let eigenvalues: Vec<f64> = (0..n).map(|i| a[i * n + i]).collect();
-    let eigenvectors: Vec<Vec<f64>> = (0..n)
-        .map(|col| (0..n).map(|row| v[row * n + col]).collect())
-        .collect();
-
-    Ok((eigenvalues, eigenvectors))
-}
-
 /// Find roots of a polynomial via companion matrix eigenvalues
 fn find_polynomial_roots(coeffs: &[Complex64]) -> SignalResult<Vec<Complex64>> {
-    let n = coeffs.len();
-    if n <= 1 {
-        return Ok(Vec::new());
-    }
-    let mut deg = n - 1;
-    while deg > 0 && coeffs[deg].norm_sqr() < 1e-30 {
-        deg -= 1;
-    }
-    if deg == 0 {
-        return Ok(Vec::new());
-    }
-
-    let lead = coeffs[deg];
-    let d = deg;
-    let mut companion = vec![Complex64::new(0.0, 0.0); d * d];
-    for i in 1..d {
-        companion[i * d + (i - 1)] = Complex64::new(1.0, 0.0);
-    }
-    for i in 0..d {
-        companion[i * d + (d - 1)] = -(coeffs[i] / lead);
-    }
-
-    qr_companion_roots(&companion, d)
-}
-
-/// QR iteration on companion matrix
-fn qr_companion_roots(companion: &[Complex64], n: usize) -> SignalResult<Vec<Complex64>> {
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-
-    let mut h = companion.to_vec();
-    let max_iter = 300 * n;
-
-    for _ in 0..max_iter {
-        let mut max_off = 0.0_f64;
-        for i in 0..n {
-            for j in 0..n {
-                if j + 1 != i {
-                    max_off = max_off.max(h[i * n + j].norm());
-                }
-            }
-        }
-        if max_off < 1e-10 {
-            break;
-        }
-
-        let (q, r) = complex_qr_decompose(&h, n)?;
-        h = complex_matmul(&r, &q, n);
-    }
-
-    Ok((0..n).map(|i| h[i * n + i]).collect())
-}
-
-/// Complex QR decomposition via Gram-Schmidt
-fn complex_qr_decompose(
-    a: &[Complex64],
-    n: usize,
-) -> SignalResult<(Vec<Complex64>, Vec<Complex64>)> {
-    let mut q = vec![Complex64::new(0.0, 0.0); n * n];
-    let mut r = vec![Complex64::new(0.0, 0.0); n * n];
-
-    for j in 0..n {
-        let mut v: Vec<Complex64> = (0..n).map(|i| a[i * n + j]).collect();
-        for k in 0..j {
-            let q_col_k: Vec<Complex64> = (0..n).map(|i| q[i * n + k]).collect();
-            let dot: Complex64 = q_col_k
-                .iter()
-                .zip(v.iter())
-                .fold(Complex64::new(0.0, 0.0), |acc, (qi, vi)| {
-                    acc + qi.conj() * vi
-                });
-            r[k * n + j] = dot;
-            for i in 0..n {
-                v[i] -= dot * q_col_k[i];
-            }
-        }
-        let norm = v.iter().map(|x| x.norm_sqr()).sum::<f64>().sqrt();
-        r[j * n + j] = Complex64::new(norm, 0.0);
-        if norm > 1e-14 {
-            for i in 0..n {
-                q[i * n + j] = v[i] / norm;
-            }
-        } else {
-            q[j * n + j] = Complex64::new(1.0, 0.0);
-        }
-    }
-
-    Ok((q, r))
-}
-
-/// Complex matrix multiplication
-fn complex_matmul(a: &[Complex64], b: &[Complex64], n: usize) -> Vec<Complex64> {
-    let mut c = vec![Complex64::new(0.0, 0.0); n * n];
-    for i in 0..n {
-        for j in 0..n {
-            let mut sum = Complex64::new(0.0, 0.0);
-            for k in 0..n {
-                sum += a[i * n + k] * b[k * n + j];
-            }
-            c[i * n + j] = sum;
-        }
-    }
-    c
+    let descending: Vec<Complex64> = coeffs.iter().rev().copied().collect();
+    crate::poly::roots_complex(&descending)
 }
 
 // ---------------------------------------------------------------------------
@@ -1007,13 +729,11 @@ mod tests {
             !result.doa_estimates.is_empty(),
             "Root-MUSIC should produce at least one DOA estimate"
         );
-        // Root-MUSIC polynomial roots come in conjugate pairs, so the estimated
-        // DOA may have a sign ambiguity. Check that the absolute angle is correct.
         let est_deg = result.doa_estimates[0].to_degrees();
         let true_deg = theta.to_degrees();
         assert!(
-            (est_deg.abs() - true_deg.abs()).abs() < 10.0,
-            "Root-MUSIC DOA magnitude error: est={:.2} deg, true={:.2} deg",
+            (est_deg - true_deg).abs() < 1.0,
+            "Root-MUSIC DOA error: est={:.2} deg, true={:.2} deg",
             est_deg,
             true_deg
         );

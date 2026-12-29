@@ -47,7 +47,10 @@ pub trait Layer<F: Float + Debug + ScalarOperand + NumAssign>: Send + Sync {
         Vec::new()
     }
 
-    /// Get the gradients of the layer parameters
+    /// Get the gradients of the layer parameters, in the order of [`Layer::params`]
+    ///
+    /// They belong to the last call of [`Layer::backward`]. A layer that returns fewer gradients
+    /// than parameters is trained through [`Layer::update`] alone.
     fn gradients(&self) -> Vec<Array<F, scirs2_core::ndarray::IxDyn>> {
         Vec::new()
     }
@@ -145,6 +148,8 @@ pub struct Sequential<F: Float + Debug + ScalarOperand + NumAssign> {
     /// Output of every layer of the last forward pass, so that `backward` can
     /// hand each layer the input it actually saw
     layer_outputs: std::sync::RwLock<Vec<Array<F, scirs2_core::ndarray::IxDyn>>>,
+    /// Number of layers of the original, if this is a clone
+    missing_layers: usize,
 }
 
 impl<F: Float + Debug + ScalarOperand + NumAssign> std::fmt::Debug for Sequential<F> {
@@ -156,13 +161,14 @@ impl<F: Float + Debug + ScalarOperand + NumAssign> std::fmt::Debug for Sequentia
     }
 }
 
+/// The clone has no layers, because trait objects cannot be copied, but the same training
+/// flag. Until layers are added, its forward and backward passes are errors.
 impl<F: Float + Debug + ScalarOperand + NumAssign + 'static> Clone for Sequential<F> {
     fn clone(&self) -> Self {
-        // We can't clone the layers, so we just create an empty Sequential
-        // with the same training flag
         Self {
             layers: Vec::new(),
             training: self.training,
+            missing_layers: self.missing_layers.max(self.layers.len()),
             layer_outputs: std::sync::RwLock::new(Vec::new()),
         }
     }
@@ -175,11 +181,22 @@ impl<F: Float + Debug + ScalarOperand + NumAssign> Default for Sequential<F> {
 }
 
 impl<F: Float + Debug + ScalarOperand + NumAssign> Sequential<F> {
+    fn check_layers(&self) -> Result<()> {
+        if self.layers.is_empty() && self.missing_layers > 0 {
+            return Err(crate::error::NeuralError::InferenceError(format!(
+                "This Sequential is a clone, which has none of the {} layers of the original",
+                self.missing_layers
+            )));
+        }
+        Ok(())
+    }
+
     /// Create a new Sequential container
     pub fn new() -> Self {
         Self {
             layers: Vec::new(),
             training: true,
+            missing_layers: 0,
             layer_outputs: std::sync::RwLock::new(Vec::new()),
         }
     }
@@ -229,6 +246,7 @@ impl<F: Float + Debug + ScalarOperand + NumAssign + Send + Sync> Layer<F> for Se
         &self,
         input: &Array<F, scirs2_core::ndarray::IxDyn>,
     ) -> Result<Array<F, scirs2_core::ndarray::IxDyn>> {
+        self.check_layers()?;
         let mut outputs = Vec::with_capacity(self.layers.len());
         let mut output = input.clone();
         for layer in &self.layers {
@@ -248,6 +266,7 @@ impl<F: Float + Debug + ScalarOperand + NumAssign + Send + Sync> Layer<F> for Se
         input: &Array<F, scirs2_core::ndarray::IxDyn>,
         grad_output: &Array<F, scirs2_core::ndarray::IxDyn>,
     ) -> Result<Array<F, scirs2_core::ndarray::IxDyn>> {
+        self.check_layers()?;
         if self.layers.is_empty() {
             // An empty container is the identity, so is its gradient.
             return Ok(grad_output.clone());
@@ -300,6 +319,10 @@ impl<F: Float + Debug + ScalarOperand + NumAssign + Send + Sync> Layer<F> for Se
         grads
     }
 
+    fn set_params(&mut self, params: &[Array<F, scirs2_core::ndarray::IxDyn>]) -> Result<()> {
+        set_params_of(self.layers.iter_mut().map(|l| l.as_mut() as _), params)
+    }
+
     fn set_training(&mut self, training: bool) {
         self.training = training;
         for layer in &mut self.layers {
@@ -329,6 +352,88 @@ impl<F: Float + Debug + ScalarOperand + NumAssign + Send + Sync> Layer<F> for Se
             .map(|layer| layer.parameter_count())
             .sum()
     }
+}
+
+/// Lock whose clone holds a copy of the value
+///
+/// A clone of a layer has its own parameters, gradients and caches: training the one
+/// does not change the other.
+#[derive(Debug, Default)]
+pub(crate) struct OwnLock<T>(std::sync::RwLock<T>);
+
+impl<T> OwnLock<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self(std::sync::RwLock::new(value))
+    }
+}
+
+impl<T: Clone> Clone for OwnLock<T> {
+    fn clone(&self) -> Self {
+        let value = self.0.read().unwrap_or_else(|e| e.into_inner());
+        Self::new(value.clone())
+    }
+}
+
+impl<T> std::ops::Deref for OwnLock<T> {
+    type Target = std::sync::RwLock<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Replaces the parameters of a layer, or its first ones when fewer are given
+///
+/// Another shape or too many parameters are an error, and nothing changes then.
+pub(crate) fn replace_params<F: Float + Debug + ScalarOperand + NumAssign>(
+    own: &mut [&mut Array<F, scirs2_core::ndarray::IxDyn>],
+    params: &[Array<F, scirs2_core::ndarray::IxDyn>],
+) -> Result<()> {
+    if params.len() > own.len() || (params.is_empty() && !own.is_empty()) {
+        return Err(crate::error::NeuralError::InvalidArchitecture(format!(
+            "Expected {} parameters, got {}",
+            own.len(),
+            params.len()
+        )));
+    }
+    for (i, (old, new)) in own.iter().zip(params).enumerate() {
+        if old.shape() != new.shape() {
+            return Err(crate::error::NeuralError::InvalidArchitecture(format!(
+                "Parameter {i} has the shape {:?} instead of {:?}",
+                new.shape(),
+                old.shape()
+            )));
+        }
+    }
+    for (old, new) in own.iter_mut().zip(params) {
+        **old = new.clone();
+    }
+    Ok(())
+}
+
+/// Hand parameters to the parts of a layer, in the order in which [`Layer::params`] of the whole
+/// puts those of the parts one after the other
+pub(crate) fn set_params_of<'a, F: Float + Debug + ScalarOperand + NumAssign + 'a>(
+    parts: impl IntoIterator<Item = &'a mut dyn Layer<F>>,
+    params: &[Array<F, scirs2_core::ndarray::IxDyn>],
+) -> Result<()> {
+    let mut parts: Vec<_> = parts.into_iter().map(|p| (p.params().len(), p)).collect();
+    let expected: usize = parts.iter().map(|(count, _)| count).sum();
+    if params.len() != expected {
+        return Err(crate::error::NeuralError::InvalidArchitecture(format!(
+            "Expected {expected} parameters, got {}",
+            params.len()
+        )));
+    }
+    let mut rest = params;
+    for (count, part) in &mut parts {
+        let (own, others) = rest.split_at(*count);
+        if !own.is_empty() {
+            part.set_params(own)?;
+        }
+        rest = others;
+    }
+    Ok(())
 }
 
 /// Configuration enum for different types of layers

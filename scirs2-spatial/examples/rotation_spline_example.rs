@@ -144,6 +144,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
     }
 
+    // The charts have text, and a font is not part of this crate
+    let Some(font) = std::env::args().nth(1) else {
+        println!("To draw the charts, pass the path of a TrueType font as the first argument.");
+        return Ok(());
+    };
+    let font: &'static [u8] = Box::leak(std::fs::read(font)?.into_boxed_slice());
+    plotters::style::register_font("sans-serif", FontStyle::Normal, font)
+        .map_err(|_| "the file is not a TrueType font")?;
+
     // Generate 2D visualization
     visualize_spline_rotations(&spline, &point)?;
 

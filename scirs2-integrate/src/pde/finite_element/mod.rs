@@ -340,7 +340,7 @@ pub struct FEMResult {
     pub convergence_history: Option<Vec<f64>>,
 }
 
-/// Finite Element solver for Poisson's equation
+/// Finite Element solver for Poisson's equation, in the form -∇²u = f
 pub struct FEMPoissonSolver {
     /// Mesh for finite element discretization
     mesh: TriangularMesh,
@@ -573,12 +573,14 @@ impl FEMPoissonSolver {
         )
         .expect("Operation failed");
 
-        let det_j = jacobian[[0, 0]] * jacobian[[1, 1]] - jacobian[[0, 1]] * jacobian[[1, 0]];
-        if det_j.abs() < 1e-12 {
+        let Some(det_j) = scirs2_core::numeric::small_matrix::det2([
+            [jacobian[[0, 0]], jacobian[[0, 1]]],
+            [jacobian[[1, 0]], jacobian[[1, 1]]],
+        ]) else {
             return Err(PDEError::FiniteElementError(
                 "Degenerate element with zero Jacobian determinant".to_string(),
             ));
-        }
+        };
 
         // Inverse of Jacobian
         let inv_j = Array2::from_shape_vec(

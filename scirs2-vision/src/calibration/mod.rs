@@ -1048,12 +1048,15 @@ fn mat3_vec3_arr(
 }
 
 fn mat3_inv(m: &Array2<f64>) -> Result<Array2<f64>> {
-    let det = det3(m);
-    if det.abs() < 1e-14 {
+    let Some(det) = scirs2_core::numeric::small_matrix::det3([
+        [m[[0, 0]], m[[0, 1]], m[[0, 2]]],
+        [m[[1, 0]], m[[1, 1]], m[[1, 2]]],
+        [m[[2, 0]], m[[2, 1]], m[[2, 2]]],
+    ]) else {
         return Err(VisionError::LinAlgError(
             "mat3_inv: singular matrix".to_string(),
         ));
-    }
+    };
     let mut inv = Array2::<f64>::zeros((3, 3));
     inv[[0, 0]] = (m[[1, 1]] * m[[2, 2]] - m[[1, 2]] * m[[2, 1]]) / det;
     inv[[0, 1]] = (m[[0, 2]] * m[[2, 1]] - m[[0, 1]] * m[[2, 2]]) / det;
@@ -1219,7 +1222,7 @@ fn svd_small(a: &Array2<f64>) -> (Array2<f64>, scirs2_core::ndarray::Array1<f64>
             }
         }
     }
-    let (eigenvalues, v) = symmetric_eigen(&ata);
+    let (eigenvalues, v) = crate::null_vector::descending_eigen(&ata);
     let mut s = scirs2_core::ndarray::Array1::zeros(n);
     for i in 0..n {
         s[i] = eigenvalues[i].max(0.0).sqrt();
@@ -1242,73 +1245,6 @@ fn svd_small(a: &Array2<f64>) -> (Array2<f64>, scirs2_core::ndarray::Array1<f64>
         }
     }
     (u, s, vt)
-}
-
-fn symmetric_eigen(a: &Array2<f64>) -> (Vec<f64>, Array2<f64>) {
-    let n = a.nrows();
-    let mut d: Vec<f64> = (0..n).map(|i| a[[i, i]]).collect();
-    let mut v: Array2<f64> = Array2::eye(n);
-    let mut off = a.clone();
-    for i in 0..n {
-        off[[i, i]] = 0.0;
-    }
-    for _ in 0..100 {
-        let mut max_val = 0.0f64;
-        let (mut p, mut q) = (0, 1);
-        for i in 0..n {
-            for j in (i + 1)..n {
-                if off[[i, j]].abs() > max_val {
-                    max_val = off[[i, j]].abs();
-                    p = i;
-                    q = j;
-                }
-            }
-        }
-        if max_val < 1e-14 {
-            break;
-        }
-        let theta = if (d[p] - d[q]).abs() < 1e-14 {
-            std::f64::consts::FRAC_PI_4
-        } else {
-            0.5 * ((2.0 * off[[p, q]]) / (d[p] - d[q])).atan()
-        };
-        let c = theta.cos();
-        let s = theta.sin();
-        let dp = c * c * d[p] + 2.0 * c * s * off[[p, q]] + s * s * d[q];
-        let dq = s * s * d[p] - 2.0 * c * s * off[[p, q]] + c * c * d[q];
-        d[p] = dp;
-        d[q] = dq;
-        for r in 0..n {
-            if r != p && r != q {
-                let apr = off[[r.min(p), r.max(p)]];
-                let aqr = off[[r.min(q), r.max(q)]];
-                let na = c * apr + s * aqr;
-                let nb = -s * apr + c * aqr;
-                off[[r.min(p), r.max(p)]] = na;
-                off[[p.min(r), p.max(r)]] = na;
-                off[[r.min(q), r.max(q)]] = nb;
-                off[[q.min(r), q.max(r)]] = nb;
-            }
-        }
-        off[[p, q]] = 0.0;
-        off[[q, p]] = 0.0;
-        for r in 0..n {
-            let vr_p = v[[r, p]];
-            let vr_q = v[[r, q]];
-            v[[r, p]] = c * vr_p + s * vr_q;
-            v[[r, q]] = -s * vr_p + c * vr_q;
-        }
-    }
-    let mut idx: Vec<usize> = (0..n).collect();
-    idx.sort_by(|&a, &b| d[b].partial_cmp(&d[a]).unwrap_or(std::cmp::Ordering::Equal));
-    let sorted_d: Vec<f64> = idx.iter().map(|&i| d[i]).collect();
-    let mut sv = Array2::<f64>::zeros((n, n));
-    for (j, &i) in idx.iter().enumerate() {
-        for r in 0..n {
-            sv[[r, j]] = v[[r, i]];
-        }
-    }
-    (sorted_d, sv)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

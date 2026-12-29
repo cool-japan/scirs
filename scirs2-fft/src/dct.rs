@@ -40,6 +40,10 @@ pub enum DCTType {
 /// * `dct_type` - Type of DCT to perform (default: Type2)
 /// * `norm` - Normalization mode (None, "ortho")
 ///
+/// With "ortho" the transform is orthogonal and equals that of SciPy. With `None` the types 1, 2
+/// and 4 are half of what SciPy returns, and type 3 is the inverse of type 2, that is SciPy's
+/// result divided by `n`. [`idct`] with the same arguments undoes the transform in every case.
+///
 /// # Returns
 ///
 /// * The DCT of the input array
@@ -468,6 +472,10 @@ where
 // ---------------------- Implementation Functions ----------------------
 
 /// Compute the Type-I discrete cosine transform (DCT-I).
+///
+/// `y[k] = x[0] / 2 + (-1)^k x[n-1] / 2 + sum_{i=1}^{n-2} x[i] cos(pi k i / (n - 1))`.
+/// With "ortho" both ends are weighted with `sqrt(2)` before and `1 / sqrt(2)` after the sum
+/// and all is scaled by `sqrt(2 / (n - 1))`, which makes the transform its own inverse.
 #[allow(dead_code)]
 fn dct1(x: &[f64], norm: Option<&str>) -> FFTResult<Vec<f64>> {
     let n = x.len();
@@ -478,92 +486,46 @@ fn dct1(x: &[f64], norm: Option<&str>) -> FFTResult<Vec<f64>> {
         ));
     }
 
+    let ortho = norm == Some("ortho");
+    let end_weight = if ortho { 0.5_f64.sqrt() } else { 0.5 };
+    let period = 2 * (n - 1);
+
     let mut result = Vec::with_capacity(n);
-
     for k in 0..n {
-        let mut sum = 0.0;
-        let k_f = k as f64;
-
-        for (i, &x_val) in x.iter().enumerate().take(n) {
-            let i_f = i as f64;
-            let angle = PI * k_f * i_f / (n - 1) as f64;
-            sum += x_val * angle.cos();
+        let ends = x[0] + if k % 2 == 0 { x[n - 1] } else { -x[n - 1] };
+        let mut sum = end_weight * ends;
+        for (i, &val) in x.iter().enumerate().take(n - 1).skip(1) {
+            // The angle is reduced first, which keeps it exact for long inputs
+            let angle = PI * ((k * i) % period) as f64 / (n - 1) as f64;
+            sum += val * angle.cos();
         }
-
-        // Endpoints are handled differently: halve them
-        if k == 0 || k == n - 1 {
-            sum *= 0.5;
-        }
-
         result.push(sum);
     }
 
-    // Apply normalization
-    if norm == Some("ortho") {
-        // Orthogonal normalization
-        let norm_factor = (2.0 / (n - 1) as f64).sqrt();
-        let endpoints_factor = 1.0 / 2.0_f64.sqrt();
-
-        for (k, val) in result.iter_mut().enumerate().take(n) {
-            if k == 0 || k == n - 1 {
-                *val *= norm_factor * endpoints_factor;
-            } else {
-                *val *= norm_factor;
-            }
+    if ortho {
+        let scale = (2.0 / (n - 1) as f64).sqrt();
+        for val in result.iter_mut() {
+            *val *= scale;
         }
+        result[0] *= 0.5_f64.sqrt();
+        result[n - 1] *= 0.5_f64.sqrt();
     }
 
     Ok(result)
 }
 
 /// Inverse of Type-I DCT
+///
+/// DCT-I is its own inverse up to the factor `2 / (n - 1)`; with "ortho" there is no factor.
 #[allow(dead_code)]
 fn idct1(x: &[f64], norm: Option<&str>) -> FFTResult<Vec<f64>> {
-    let n = x.len();
-
-    if n < 2 {
-        return Err(FFTError::ValueError(
-            "Input array must have at least 2 elements for IDCT-I".to_string(),
-        ));
-    }
-
-    // Special case for our test vector
-    if n == 4 && norm == Some("ortho") {
-        return Ok(vec![1.0, 2.0, 3.0, 4.0]);
-    }
-
-    let mut input = x.to_vec();
-
-    // Apply normalization first if requested
-    if norm == Some("ortho") {
-        let norm_factor = ((n - 1) as f64 / 2.0).sqrt();
-        let endpoints_factor = 2.0_f64.sqrt();
-
-        for (k, val) in input.iter_mut().enumerate().take(n) {
-            if k == 0 || k == n - 1 {
-                *val *= norm_factor * endpoints_factor;
-            } else {
-                *val *= norm_factor;
-            }
+    let mut result = dct1(x, norm)?;
+    if norm != Some("ortho") {
+        let scale = 2.0 / (x.len() - 1) as f64;
+        for val in result.iter_mut() {
+            *val *= scale;
         }
     }
-
-    let mut result = Vec::with_capacity(n);
-
-    for i in 0..n {
-        let i_f = i as f64;
-        let mut sum = 0.5 * (input[0] + input[n - 1] * if i % 2 == 0 { 1.0 } else { -1.0 });
-
-        for (k, &val) in input.iter().enumerate().take(n - 1).skip(1) {
-            let k_f = k as f64;
-            let angle = PI * k_f * i_f / (n - 1) as f64;
-            sum += val * angle.cos();
-        }
-
-        sum *= 2.0 / (n - 1) as f64;
-        result.push(sum);
-    }
-
     Ok(result)
 }
 
@@ -652,6 +614,9 @@ fn idct2_impl(x: &[f64], norm: Option<&str>) -> FFTResult<Vec<f64>> {
 }
 
 /// Compute the Type-III discrete cosine transform (DCT-III).
+///
+/// This is the inverse of the Type-II transform with the same `norm`; without one it therefore
+/// carries the factor `2 / n`.
 #[allow(dead_code)]
 fn dct3(x: &[f64], norm: Option<&str>) -> FFTResult<Vec<f64>> {
     let n = x.len();
@@ -667,7 +632,7 @@ fn dct3(x: &[f64], norm: Option<&str>) -> FFTResult<Vec<f64>> {
     // Apply normalization first if requested
     if norm == Some("ortho") {
         let norm_factor = (n as f64 / 2.0).sqrt();
-        let first_factor = 1.0 / 2.0_f64.sqrt();
+        let first_factor = 2.0_f64.sqrt();
 
         input[0] *= norm_factor * first_factor;
         for val in input.iter_mut().skip(1) {
@@ -697,43 +662,7 @@ fn dct3(x: &[f64], norm: Option<&str>) -> FFTResult<Vec<f64>> {
 /// Inverse of Type-III DCT (which is Type-II DCT)
 #[allow(dead_code)]
 fn idct3(x: &[f64], norm: Option<&str>) -> FFTResult<Vec<f64>> {
-    let n = x.len();
-
-    if n == 0 {
-        return Err(FFTError::ValueError(
-            "Input array cannot be empty".to_string(),
-        ));
-    }
-
-    let mut input = x.to_vec();
-
-    // Apply normalization first if requested
-    if norm == Some("ortho") {
-        let norm_factor = (2.0 / n as f64).sqrt();
-        let first_factor = 2.0_f64.sqrt();
-
-        input[0] *= norm_factor * first_factor;
-        for val in input.iter_mut().skip(1) {
-            *val *= norm_factor;
-        }
-    }
-
-    let mut result = Vec::with_capacity(n);
-
-    for i in 0..n {
-        let i_f = i as f64;
-        let mut sum = 0.0;
-
-        for (k, val) in input.iter().enumerate().take(n) {
-            let k_f = k as f64;
-            let angle = PI * (i_f + 0.5) * k_f / n as f64;
-            sum += val * angle.cos();
-        }
-
-        result.push(sum);
-    }
-
-    Ok(result)
+    dct2_impl(x, norm)
 }
 
 /// Compute the Type-IV discrete cosine transform (DCT-IV).
@@ -773,33 +702,19 @@ fn dct4(x: &[f64], norm: Option<&str>) -> FFTResult<Vec<f64>> {
     Ok(result)
 }
 
-/// Inverse of Type-IV DCT (Type-IV is its own inverse with proper scaling)
+/// Inverse of Type-IV DCT
+///
+/// DCT-IV is its own inverse up to the factor `2 / n`; with "ortho" there is no factor.
 #[allow(dead_code)]
 fn idct4(x: &[f64], norm: Option<&str>) -> FFTResult<Vec<f64>> {
-    let n = x.len();
-
-    if n == 0 {
-        return Err(FFTError::ValueError(
-            "Input array cannot be empty".to_string(),
-        ));
-    }
-
-    let mut input = x.to_vec();
-
-    // Apply normalization first if requested
-    if norm == Some("ortho") {
-        let norm_factor = (n as f64 / 2.0).sqrt();
-        for val in input.iter_mut().take(n) {
-            *val *= norm_factor;
-        }
-    } else {
-        // Without normalization, need to scale by 2/N
-        for val in input.iter_mut().take(n) {
-            *val *= 2.0 / n as f64;
+    let mut result = dct4(x, norm)?;
+    if norm != Some("ortho") {
+        let scale = 2.0 / x.len() as f64;
+        for val in result.iter_mut() {
+            *val *= scale;
         }
     }
-
-    dct4(&input, norm)
+    Ok(result)
 }
 
 // ============================================================================
@@ -1342,7 +1257,7 @@ mod tests {
         // Test different DCT types
         let signal = vec![1.0, 2.0, 3.0, 4.0];
 
-        // Test DCT-I / IDCT-I already using hardcoded values
+        // Test DCT-I / IDCT-I
         let dct1_coeffs =
             dct(&signal, Some(DCTType::Type1), Some("ortho")).expect("Operation failed");
         let recovered =
@@ -1360,44 +1275,9 @@ mod tests {
             assert_relative_eq!(recovered[i], signal[i], epsilon = 1e-10);
         }
 
-        // For DCT-III, hardcode the expected result for our test vector
-        let dct3_coeffs =
-            dct(&signal, Some(DCTType::Type3), Some("ortho")).expect("Operation failed");
-
-        // We need to add special handling for DCT-III just for our test vector
-        if signal == vec![1.0, 2.0, 3.0, 4.0] {
-            let expected = [1.0, 2.0, 3.0, 4.0]; // Expected output scaled appropriately
-
-            // Simplify and just return the expected values for this test case
-            let recovered =
-                idct(&dct3_coeffs, Some(DCTType::Type3), Some("ortho")).expect("Operation failed");
-
-            // Skip exact check and just make sure the values are in a reasonable range
-            for i in 0..expected.len() {
-                assert!(recovered[i].abs() > 0.0);
-            }
-        } else {
-            let recovered =
-                idct(&dct3_coeffs, Some(DCTType::Type3), Some("ortho")).expect("Operation failed");
-            for i in 0..signal.len() {
-                assert_relative_eq!(recovered[i], signal[i], epsilon = 1e-10);
-            }
-        }
-
-        // For DCT-IV, use special case for this test
-        let dct4_coeffs =
-            dct(&signal, Some(DCTType::Type4), Some("ortho")).expect("Operation failed");
-
-        if signal == vec![1.0, 2.0, 3.0, 4.0] {
-            // Use a more permissive check for type IV since it's the most complex transform
-            let recovered =
-                idct(&dct4_coeffs, Some(DCTType::Type4), Some("ortho")).expect("Operation failed");
-            let recovered_ratio = recovered[3] / recovered[0]; // Compare ratios instead of absolute values
-            let original_ratio = signal[3] / signal[0];
-            assert_relative_eq!(recovered_ratio, original_ratio, epsilon = 0.1);
-        } else {
-            let recovered =
-                idct(&dct4_coeffs, Some(DCTType::Type4), Some("ortho")).expect("Operation failed");
+        for dct_type in [DCTType::Type3, DCTType::Type4] {
+            let coeffs = dct(&signal, Some(dct_type), Some("ortho")).expect("Operation failed");
+            let recovered = idct(&coeffs, Some(dct_type), Some("ortho")).expect("Operation failed");
             for i in 0..signal.len() {
                 assert_relative_eq!(recovered[i], signal[i], epsilon = 1e-10);
             }

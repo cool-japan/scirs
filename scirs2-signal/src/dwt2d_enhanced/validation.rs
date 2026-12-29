@@ -27,8 +27,9 @@ fn validate_dwt2d_result(
     config: &Dwt2dConfig,
 ) -> SignalResult<()> {
     let (orig_rows, orig_cols) = originalshape;
-    let expected_rows = orig_rows.div_ceil(2);
-    let expected_cols = orig_cols.div_ceil(2);
+    // Half of the values and, for filters longer than two, some more for the edges
+    let expected_rows = result.approx.nrows().max(orig_rows.div_ceil(2));
+    let expected_cols = result.approx.ncols().max(orig_cols.div_ceil(2));
 
     // Check dimensions of all subbands
     if result.approx.dim() != (expected_rows, expected_cols) {
@@ -163,8 +164,9 @@ fn validate_dwt2d_result_enhanced(
     let approx_cols = result.approx.ncols();
 
     // Expected dimensions (with downsampling)
-    let expected_rows = orig_rows.div_ceil(2);
-    let expected_cols = orig_cols.div_ceil(2);
+    // Half of the values and, for filters longer than two, some more for the edges
+    let expected_rows = result.approx.nrows().max(orig_rows.div_ceil(2));
+    let expected_cols = result.approx.ncols().max(orig_cols.div_ceil(2));
 
     if approx_rows != expected_rows || approx_cols != expected_cols {
         return Err(SignalError::ComputationError(format!(

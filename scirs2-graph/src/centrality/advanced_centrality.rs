@@ -20,6 +20,8 @@
 //! - Estrada, E. & Rodriguez-Velazquez, J. A. (2005). Subgraph centrality.
 //! - Estrada, E. & Hatano, N. (2008). Communicability in complex networks.
 
+use scirs2_core::ndarray::Array2;
+use scirs2_core::numeric::matrix_functions::expm;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
@@ -358,8 +360,7 @@ fn betweenness_contribution(
 ///
 /// `SC(v) = Σ_{k=0}^∞ (A^k)_{vv} / k! = [exp(A)]_{vv}`
 ///
-/// The matrix exponential is computed using a truncated Taylor series
-/// (Padé approximation order 6 is used for accuracy and stability).
+/// The matrix exponential is computed by scaling and squaring with Padé approximants.
 ///
 /// # Arguments
 /// * `adj`     – Weighted edge list `(src, dst, weight)`.
@@ -428,168 +429,27 @@ pub fn communicability(adj: &[(usize, usize, f64)], n_nodes: usize) -> Result<Ve
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Matrix exponential (Padé approximation, order 6)
+// Matrix exponential
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Compute matrix exponential exp(A) using scaling and squaring with Padé
-/// approximation of order 6.
-///
-/// Algorithm:
-/// 1. Scale A by 2^s so that ‖A/2^s‖ ≤ 0.5.
-/// 2. Compute Padé(6) approximant.
-/// 3. Square the result s times.
+/// Matrix exponential exp(A), see [`scirs2_core::numeric::matrix_functions`]. A matrix that is
+/// not finite gives NaN.
 fn matrix_exp(a: &[Vec<f64>], n: usize) -> Vec<Vec<f64>> {
-    if n == 0 {
-        return vec![];
+    let dense = Array2::from_shape_fn((n, n), |(i, j)| a[i][j]);
+    match expm(&dense.view()) {
+        Ok(e) => e.rows().into_iter().map(|row| row.to_vec()).collect(),
+        Err(_) => vec![vec![f64::NAN; n]; n],
     }
-
-    // Find scaling factor s such that ||A||_inf / 2^s <= 0.5
-    let norm_inf = mat_norm_inf(a, n);
-    let s = if norm_inf > 0.5 {
-        ((norm_inf / 0.5).log2().ceil() as i32).max(0)
-    } else {
-        0i32
-    };
-    let scale = 2.0f64.powi(s);
-    let a_scaled: Vec<Vec<f64>> = (0..n)
-        .map(|i| (0..n).map(|j| a[i][j] / scale).collect())
-        .collect();
-
-    // Padé(6) coefficients
-    // p_6 = Σ c_k A^k,  q_6 = Σ c_k (-A)^k
-    let c = [
-        1.0,
-        0.5,
-        0.12,
-        1.833333333333333e-2,
-        1.992753623188406e-3,
-        1.630434782608696e-4,
-        1.035_196_687_370_1e-5,
-    ];
-
-    // Compute powers: A^0=I, A^1, A^2, A^3, A^4, A^5, A^6
-    let mut powers: Vec<Vec<Vec<f64>>> = Vec::with_capacity(7);
-    powers.push(identity(n));
-    powers.push(a_scaled.to_vec());
-    for k in 2..=6 {
-        powers.push(mat_mul(&powers[k - 1], &powers[1], n));
-    }
-
-    // p = c_0*I + c_1*A + c_2*A^2 + ... + c_6*A^6
-    // q = c_0*I - c_1*A + c_2*A^2 - ... + c_6*A^6
-    let mut p = vec![vec![0.0f64; n]; n];
-    let mut q = vec![vec![0.0f64; n]; n];
-    for k in 0..=6 {
-        let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
-        for i in 0..n {
-            for j in 0..n {
-                p[i][j] += c[k] * powers[k][i][j];
-                q[i][j] += sign * c[k] * powers[k][i][j];
-            }
-        }
-    }
-
-    // exp(A_scaled) ≈ q^{-1} * p (via Gauss-Jordan)
-    let mut result = match mat_solve(&q, &p, n) {
-        Some(r) => r,
-        None => {
-            // Fallback: return identity if solve fails
-            identity(n)
-        }
-    };
-
-    // Squaring: exp(A) = exp(A_scaled)^{2^s}
-    for _ in 0..s {
-        result = mat_mul(&result.clone(), &result, n);
-    }
-    result
-}
-
-/// Compute infinity norm (max row sum) of a matrix.
-fn mat_norm_inf(a: &[Vec<f64>], n: usize) -> f64 {
-    (0..n)
-        .map(|i| (0..n).map(|j| a[i][j].abs()).sum::<f64>())
-        .fold(0.0f64, f64::max)
 }
 
 /// Create n×n identity matrix.
+#[cfg(test)]
 fn identity(n: usize) -> Vec<Vec<f64>> {
     let mut m = vec![vec![0.0f64; n]; n];
     for i in 0..n {
         m[i][i] = 1.0;
     }
     m
-}
-
-/// Matrix multiplication C = A * B for dense n×n matrices.
-fn mat_mul(a: &[Vec<f64>], b: &[Vec<f64>], n: usize) -> Vec<Vec<f64>> {
-    let mut c = vec![vec![0.0f64; n]; n];
-    for i in 0..n {
-        for k in 0..n {
-            if a[i][k].abs() < 1e-15 {
-                continue;
-            }
-            for j in 0..n {
-                c[i][j] += a[i][k] * b[k][j];
-            }
-        }
-    }
-    c
-}
-
-/// Solve the linear system A * X = B via Gauss-Jordan elimination.
-/// Returns `None` if A is singular.
-fn mat_solve(a: &[Vec<f64>], b: &[Vec<f64>], n: usize) -> Option<Vec<Vec<f64>>> {
-    // Build augmented matrix [A | B]
-    let ncols_b = b[0].len();
-    let mut aug: Vec<Vec<f64>> = (0..n)
-        .map(|i| {
-            let mut row = a[i].clone();
-            row.extend_from_slice(&b[i]);
-            row
-        })
-        .collect();
-
-    for col in 0..n {
-        // Partial pivoting
-        let pivot_row = (col..n).max_by(|&r1, &r2| {
-            aug[r1][col]
-                .abs()
-                .partial_cmp(&aug[r2][col].abs())
-                .unwrap_or(Ordering::Equal)
-        })?;
-
-        if aug[pivot_row][col].abs() < 1e-14 {
-            return None; // Singular
-        }
-
-        aug.swap(col, pivot_row);
-        let pivot = aug[col][col];
-
-        // Normalise pivot row
-        let total_cols = n + ncols_b;
-        for j in 0..total_cols {
-            aug[col][j] /= pivot;
-        }
-
-        // Eliminate column
-        for row in 0..n {
-            if row == col {
-                continue;
-            }
-            let factor = aug[row][col];
-            if factor.abs() < 1e-15 {
-                continue;
-            }
-            for j in 0..total_cols {
-                aug[row][j] -= factor * aug[col][j];
-            }
-        }
-    }
-
-    // Extract solution B
-    let x: Vec<Vec<f64>> = (0..n).map(|i| aug[i][n..].to_vec()).collect();
-    Some(x)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

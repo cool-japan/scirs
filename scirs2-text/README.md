@@ -3,10 +3,12 @@
 [![crates.io](https://img.shields.io/crates/v/scirs2-text.svg)](https://crates.io/crates/scirs2-text)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](../LICENSE)
 [![Documentation](https://img.shields.io/docsrs/scirs2-text)](https://docs.rs/scirs2-text)
-[![Version](https://img.shields.io/badge/version-0.6.7-green)]()
+[![Version](https://img.shields.io/badge/version-0.6.8-green)]()
 [![Status](https://img.shields.io/badge/status-partial-yellow)]()
 
-Comprehensive natural language processing and text processing library for the SciRS2 scientific computing ecosystem. Provides tokenization, vectorization, word embeddings, NER, CRF sequence labelling, BPE, dependency parsing, topic modeling, summarization, question answering, knowledge graph extraction, and much more — all in pure, safe Rust with parallel processing. Past releases added the `TransformerTextEncoder` (multi-head self-attention + sinusoidal positional encoding), `BertClassifier` (frozen-encoder fine-tuning with SGD head), `NeuralNer` (BIO-9 tagging with token-level F1), the Hierarchical Dirichlet Process Chinese Restaurant Franchise Gibbs sampler, the `UniversalSentenceEncoder` with six pooling strategies, and a language-agnostic Unicode tokenizer.
+Comprehensive natural language processing and text processing library for the SciRS2 scientific computing ecosystem. Provides tokenization, vectorization, word embeddings, NER, part-of-speech tagging, BPE, topic modeling, summarization, question answering, and more — all in pure, safe Rust with parallel processing. It also contains the `TransformerTextEncoder` (multi-head self-attention + sinusoidal positional encoding), `BertClassifier` (frozen-encoder fine-tuning with SGD head), `NeuralNer` (BIO-9 tagging with token-level F1), the Hierarchical Dirichlet Process Chinese Restaurant Franchise Gibbs sampler, the `UniversalSentenceEncoder` with six pooling strategies, and a language-agnostic Unicode tokenizer.
+
+**0.6.8:** the alignment of embeddings uses the right singular vectors. Known issue: `TextFeatureSelector::set_max_features` sets the largest document frequency. See CHANGELOG.md `[0.6.8]`.
 
 ## Features
 
@@ -24,7 +26,6 @@ Comprehensive natural language processing and text processing library for the Sc
 - Case folding, accent removal
 - HTML/XML stripping, URL and email normalization
 - Contraction expansion
-- Number normalization (dates, currencies, percentages)
 - Stopword removal, whitespace normalization
 - `TextPreprocessor` pipeline: chain normalizers and cleaners
 
@@ -49,35 +50,31 @@ Comprehensive natural language processing and text processing library for the Sc
 - Save/load in binary and text formats
 
 ### Sequence Labelling
-- **CRF** (Conditional Random Fields): Viterbi decoding, feature engineering, sequence-to-label
-- **HMM** (Hidden Markov Model): Forward-backward, Viterbi, for POS tagging
-- Custom feature extractors for NER, POS, chunking tasks
+
+- Part-of-speech tagging with a lexicon, patterns and Viterbi decoding (`pos_tagging`)
+- `NeuralNer` with BIO tags
 
 ### Named Entity Recognition (NER)
 - Rule-based NER with regex patterns
 - Dictionary-based NER with gazetteer support
-- CRF-based NER with feature engineering
-- Standard entity types: PER, ORG, LOC, DATE, TIME, MONEY, PERCENT
+- Entity types such as person, organization, location, date, time, money, percentage, URL, email
 
 ### Advanced NLP
 - **Coreference resolution**: mention detection and clustering
-- **Dependency parsing**: arc-factored dependency graph construction
 - **Discourse analysis**: rhetorical structure theory primitives
 - **Event extraction**: event trigger and argument extraction
 - **Question answering**: extractive span detection
-- **Knowledge graph extraction**: entity-relation-entity triples from text
-- **Semantic parsing**: logical form generation from natural language
-- **Temporal extraction**: date and time expression normalization
-- **Grammar checking**: rule-based error detection
+- **Relation extraction**: subject-verb-object triples from patterns (`SvoRelationExtractor`)
+- **Dialog**: intents, slots and a rule-based policy
 
 ### Topic Modeling
-- **LDA** (Latent Dirichlet Allocation): variational inference, coherence metrics (CV, UMass, UCI)
+- **LDA** (Latent Dirichlet Allocation): variational inference and Gibbs sampling, coherence metrics (`topic_coherence`)
 - **NMF-based topic modeling**: non-negative matrix factorization topics
-- `TopicModel` trait for interchangeable backends
+- **Hierarchical Dirichlet process**, **correlated** and **dynamic topic models** (`hdp`, `ctm`, `dtm`)
 
 ### Text Summarization
 - **Extractive**: TextRank, centroid-based, keyword-based extraction
-- **Abstractive**: sequence-to-sequence summarization primitives (`abstractive_summary.rs`)
+- **Sentence compression and fusion**, ROUGE scores (`abstractive_summary`)
 
 ### Sentiment Analysis
 - **Lexicon-based**: VADER-style sentiment scoring with basic lexicon
@@ -87,7 +84,7 @@ Comprehensive natural language processing and text processing library for the Sc
 ### Text Classification
 - Feature extraction pipeline for classification
 - Multinomial Naive Bayes (text-optimized)
-- Logistic regression adapter
+- Logistic regression on TF-IDF features
 - Dataset handling utilities
 
 ### String Metrics and Phonetics
@@ -102,26 +99,18 @@ Comprehensive natural language processing and text processing library for the Sc
 
 ### Language Model Primitives
 - N-gram language model with Kneser-Ney smoothing
-- Character-level language model
 - Perplexity computation
 
 ### Multilingual Support
 - Unicode-first throughout
 - Language detection via N-gram character models
-- Multilingual utilities (`multilingual_ext.rs`)
+- Multilingual utilities (`multilingual`)
 
-### Performance
-- **Parallel processing**: Rayon-based multi-threaded tokenization and corpus vectorization
-- **Batch processing**: Efficient large document collection handling
-- **Sparse matrices**: Memory-efficient vectorizer outputs
-- **SIMD operations**: `simd_ops.rs` for accelerated string comparisons and distance computation
-- **Memory-mapped corpus**: Streaming large corpus without full RAM loading
-
-## Installation
+### Installation
 
 ```toml
 [dependencies]
-scirs2-text = "0.6.7"
+scirs2-text = "0.6.8"
 ```
 
 ## Quick Start
@@ -165,86 +154,50 @@ let matrix    = tfidf.fit_transform(&documents)?;
 ### BPE Tokenizer
 
 ```rust
-use scirs2_text::bpe_tokenizer::BpeTokenizer;
+use scirs2_text::bpe_tokenizer::{bpe_decode, bpe_encode, bpe_tokenize, train_bpe};
 
-let corpus = vec![
-    "the quick brown fox",
-    "the lazy dog",
-    "quick brown dog",
-];
+let corpus = ["the quick brown fox", "the lazy dog", "quick brown dog"];
 
-// Learn BPE vocabulary from corpus
-let mut bpe = BpeTokenizer::new(1000);  // vocab_size=1000
-bpe.fit(&corpus)?;
+// Learn a vocabulary of at most 100 tokens
+let vocab = train_bpe(&corpus, 100)?;
 
-let tokens = bpe.tokenize("the quick fox")?;
-println!("{:?}", tokens);
-
-// Save/load vocabulary
-bpe.save_vocab("bpe_vocab.json")?;
-let loaded = BpeTokenizer::load_vocab("bpe_vocab.json")?;
-```
-
-### CRF Sequence Labelling (NER)
-
-```rust
-use scirs2_text::sequence_labeling::CrfTagger;
-
-// Build CRF tagger for NER
-let mut crf = CrfTagger::new();
-crf.add_feature_fn(|token, _context| {
-    vec![
-        format!("word={}", token.to_lowercase()),
-        format!("is_upper={}", token.chars().next().map_or(false, |c| c.is_uppercase())),
-    ]
-});
-
-// Train on labelled data
-crf.fit(&train_sequences, &train_labels, 100, 0.01)?;
-
-// Predict labels for new sequence
-let tokens = vec!["John", "Smith", "visited", "London"];
-let labels = crf.predict(&tokens)?;
-// e.g. ["B-PER", "I-PER", "O", "B-LOC"]
+println!("{:?}", bpe_tokenize("the quick fox", &vocab)?);
+let ids = bpe_encode("the quick fox", &vocab)?;
+println!("{}", bpe_decode(&ids, &vocab)?);
 ```
 
 ### Named Entity Recognition
 
 ```rust
-use scirs2_text::ner::NerTagger;
+use scirs2_text::ner::{EntityType, NerConfig, NerExtractor};
 
-let mut ner = NerTagger::new();
-ner.add_gazetteer("PER", &["John Smith", "Jane Doe"])?;
-ner.add_pattern("DATE", r"\d{4}-\d{2}-\d{2}")?;
+let mut extractor = NerExtractor::new(NerConfig::new());
+extractor.add_gazetteer_entry("Jane Doe", EntityType::Person);
 
-let text     = "John Smith visited London on 2024-01-15.";
-let entities = ner.extract(text)?;
-
-for entity in &entities {
-    println!("{}: {} ({}..{})", entity.label, entity.text, entity.start, entity.end);
+let text = "Jane Doe visited London on 2024-01-15.";
+for entity in extractor.extract(text)? {
+    println!("{:?}: {} ({}..{})", entity.entity_type, entity.text, entity.start, entity.end);
 }
 ```
 
 ### Topic Modeling (LDA)
 
 ```rust
-use scirs2_text::topic_model::LatentDirichletAllocation;
+use scirs2_text::topic_modeling::LdaBuilder;
+use scirs2_text::vectorize::{CountVectorizer, Vectorizer};
 
-let documents = load_corpus()?;
-let mut lda = LatentDirichletAllocation::new(10, 0.1, 0.01, 1000, Some(42));
-lda.fit(&documents)?;
+let documents = [
+    "cats and dogs are pets",
+    "dogs chase cats",
+    "stocks and bonds are investments",
+    "bonds and stocks fell",
+];
+let counts = CountVectorizer::new(false).fit_transform(&documents)?;
 
-// Get top words per topic
-for (topic_id, words) in lda.top_words(10).iter().enumerate() {
-    println!("Topic {}: {}", topic_id, words.join(", "));
-}
-
-// Document-topic distributions
-let dist = lda.transform(&["new document text"])?;
-
-// Coherence score
-let coherence = lda.coherence_cv(&documents, 10)?;
-println!("CV coherence: {:.4}", coherence);
+let mut lda = LdaBuilder::new().ntopics(2).maxiter(50).random_seed(42).build();
+let document_topics = lda.fit_transform(&counts)?; // one row per document
+println!("{:.2}", document_topics);
+println!("{:?}", lda.get_topic_word_distribution().map(|m| m.dim())); // (topics, words)
 ```
 
 ### Sentiment Analysis
@@ -256,44 +209,40 @@ let analyzer  = LexiconSentimentAnalyzer::with_basiclexicon();
 let result    = analyzer.analyze("I love this library! It's fantastic.")?;
 
 println!("Sentiment: {:?}", result.sentiment);   // Positive
-println!("Score: {:.4}", result.compound_score);
+println!("Score: {:.4}", result.score);
 ```
 
-### Knowledge Graph Extraction
+### Relation Extraction
 
 ```rust
-use scirs2_text::knowledge_graph::KnowledgeGraphExtractor;
+use scirs2_text::information_extraction::advanced_ner::SvoRelationExtractor;
 
-let extractor = KnowledgeGraphExtractor::new();
-let text      = "Albert Einstein developed the theory of relativity.";
-let triples   = extractor.extract(text)?;
-
-for triple in &triples {
-    println!("({}, {}, {})", triple.subject, triple.relation, triple.object);
+let extractor = SvoRelationExtractor::new();
+for triple in extractor.extract("Google acquired DeepMind.") {
+    println!("({}, {}, {})", triple.subject, triple.predicate, triple.object);
 }
-// -> ("Albert Einstein", "developed", "theory of relativity")
 ```
 
 ### Word Embeddings (Word2Vec)
 
 ```rust
-use scirs2_text::embeddings::{Word2Vec, Word2VecConfig, Word2VecAlgorithm};
+use scirs2_text::embeddings::{Word2Vec, Word2VecAlgorithm, Word2VecConfig};
 
 let config = Word2VecConfig {
-    vector_size: 100,
-    window: 5,
-    min_count: 2,
+    vector_size: 50,
+    window_size: 5,
+    min_count: 1,
     algorithm: Word2VecAlgorithm::SkipGram,
-    iterations: 15,
+    epochs: 15,
     negative_samples: 5,
     ..Default::default()
 };
 
-let mut model = Word2Vec::builder().config(config).build()?;
+let documents = ["the computer runs a program", "the program runs on the computer"];
+let mut model = Word2Vec::with_config(config);
 model.train(&documents)?;
 
-let similar = model.most_similar("computer", 5)?;
-for (word, similarity) in &similar {
+for (word, similarity) in model.most_similar("computer", 3)? {
     println!("{}: {:.4}", word, similarity);
 }
 ```
@@ -301,29 +250,31 @@ for (word, similarity) in &similar {
 ### Advanced String Metrics
 
 ```rust
-use scirs2_text::string_metrics::{DamerauLevenshteinMetric, StringMetric, Soundex};
-use scirs2_text::weighted_distance::{WeightedLevenshtein, LevenshteinWeights};
+use scirs2_text::string_metrics::{
+    DamerauLevenshteinMetric, PhoneticAlgorithm, Soundex, StringMetric,
+};
+use scirs2_text::weighted_distance::{
+    LevenshteinWeights, WeightedLevenshtein, WeightedStringMetric,
+};
 use std::collections::HashMap;
 
 // Damerau-Levenshtein with transpositions
-let dl = DamerauLevenshteinMetric::new();
-let d  = dl.distance("kitten", "sitting")?;
+let d = DamerauLevenshteinMetric::new().distance("kitten", "sitting")?; // 3
 
-// Weighted Levenshtein with custom operation costs
-let weights = LevenshteinWeights::new(2.0, 1.0, 0.5);  // ins=2, del=1, sub=0.5
-let wl      = WeightedLevenshtein::with_weights(weights);
-let wd      = wl.distance("kitten", "sitting")?;
+// Weighted Levenshtein: insertion 2, deletion 1, substitution 0.5
+let weights = LevenshteinWeights::new(2.0, 1.0, 0.5);
+let wd = WeightedLevenshtein::with_weights(weights).distance("kitten", "sitting")?; // 3
+println!("{d} {wd}");
 
-// Character-pair specific substitution costs
-let mut costs = HashMap::new();
-costs.insert(('k', 's'), 0.1);   // Make k→s substitution cheap
-let char_weights = LevenshteinWeights::default().with_substitution_costs(costs);
-let cwl = WeightedLevenshtein::with_weights(char_weights);
+// Costs of single substitutions: k for s is cheap
+let costs = HashMap::from([(('k', 's'), 0.1)]);
+let weights = LevenshteinWeights::default().with_substitutioncosts(costs);
+println!("{}", WeightedLevenshtein::with_weights(weights).distance("kit", "sit")?); // 0.1
 
 // Phonetic encoding
 let soundex = Soundex::new();
-println!("{}", soundex.encode("Robert")?);      // R163
-println!("{}", soundex.sounds_like("Smith", "Smythe")?);  // true
+println!("{}", soundex.encode("Robert")?); // R163
+println!("{}", soundex.sounds_like("Smith", "Smythe")?); // true
 ```
 
 ### Text Statistics and Readability
@@ -354,27 +305,23 @@ println!("Avg sentence length: {:.2}",          metrics.text_statistics.avg_sent
 | `vectorize` | Count, TF-IDF, binary vectorizers |
 | `enhanced_vectorize` | Enhanced vectorizers with n-gram and filtering |
 | `embeddings` | Word2Vec (Skip-gram/CBOW), GloVe loader, FastText |
-| `ner` | Named entity recognition (rule, dictionary, CRF-based) |
-| `sequence_labeling` | CRF and HMM for sequence labelling (POS, NER, chunking) |
+| `ner` | Named entity recognition (patterns, gazetteer) |
+| `pos_tagging` | Part-of-speech tagging |
 | `sentiment` | Lexicon-based and rule-based sentiment analysis |
-| `topic_model` | LDA, NMF-based topic modeling |
+| `topic_model`, `topic_modeling`, `hdp`, `ctm`, `dtm` | LDA, NMF, hierarchical, correlated and dynamic topic models |
 | `text_classification` | Feature extraction, Naive Bayes, evaluation |
 | `string_metrics` | Levenshtein, Damerau-Levenshtein, Jaro-Winkler, phonetics |
 | `weighted_distance` | Weighted edit distances with custom operation costs |
 | `text_statistics` | Readability metrics (Flesch, Gunning Fog, SMOG, etc.) |
-| `knowledge_graph` | Entity-relation triple extraction |
+| `information_extraction` | Entities, relations, key phrases |
 | `coreference` | Mention detection and coreference clustering |
-| `dependency` | Dependency parsing |
 | `discourse` | Discourse analysis and RST primitives |
 | `event_extraction` | Event trigger and argument extraction |
 | `question_answering` | Extractive QA |
-| `abstractive_summary` | Abstractive summarization primitives |
-| `temporal` | Date/time expression extraction and normalization |
-| `grammar` | Rule-based grammar checking |
-| `semantic_parsing` | Logical form generation |
-| `multilingual_ext` | Multilingual utilities and language detection |
-| `language_models` | N-gram language model, character LM, perplexity |
-| `information_theory` | Entropy, mutual information, KL divergence for text |
+| `abstractive_summary` | Sentence compression and fusion |
+| `dialog` | Intents, slots, policy |
+| `multilingual`, `language_detection` | Multilingual utilities and language detection |
+| `language_models` | N-gram language models, perplexity |
 | `simd_ops` | SIMD-accelerated string operations |
 | `parallel` | Parallel corpus processing utilities |
 
@@ -389,7 +336,7 @@ println!("Avg sentence length: {:.2}",          metrics.text_statistics.avg_sent
 
 ## Testing
 
-1,722 tests passing (default features) / 1,722 tests passing (all-features, `cargo nextest run -p scirs2-text --all-features`), plus 104 doc tests (2026-12-08). 0 `todo!()`/`unimplemented!()` markers in `src/` — see Known Issues in `TODO.md` for the one silent-stub finding (`FormatConverter`) that keeps this crate at "Partial" status despite the clean test run.
+See `TODO.md` for the known limits of this crate.
 
 ## Dependencies
 

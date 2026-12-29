@@ -20,6 +20,8 @@ pub mod opencl;
 
 #[cfg(feature = "wgpu")]
 pub mod wgpu;
+#[cfg(feature = "wgpu")]
+mod wgpu_ops;
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub mod metal;
@@ -105,6 +107,18 @@ pub fn detect_gpu_backends() -> GpuDetectionResult {
         if let Ok(opencl_devices) = detect_opencl_devices() {
             devices.extend(opencl_devices);
         }
+
+        // Ask WebGPU itself for its adapter
+        #[cfg(feature = "wgpu")]
+        if let Some(device_name) = WebGPUContext::adapter_name() {
+            devices.push(GpuInfo {
+                backend: GpuBackend::Wgpu,
+                device_name,
+                memory_bytes: None,
+                compute_capability: None,
+                supports_tensors: false,
+            });
+        }
     }
 
     // Determine recommended backend
@@ -128,6 +142,11 @@ pub fn detect_gpu_backends() -> GpuDetectionResult {
         .any(|d: &GpuInfo| d.backend == GpuBackend::OpenCL)
     {
         GpuBackend::OpenCL
+    } else if devices
+        .iter()
+        .any(|d: &GpuInfo| d.backend == GpuBackend::Wgpu)
+    {
+        GpuBackend::Wgpu
     } else {
         GpuBackend::Cpu
     };
@@ -512,8 +531,8 @@ pub fn check_backend_installation(backend: GpuBackend) -> Result<bool, GpuError>
             }
         }
         GpuBackend::Wgpu => {
-            // WebGPU is always available through wgpu crate
-            Ok(true)
+            // The feature, and an adapter at runtime
+            Ok(GpuBackend::Wgpu.is_available())
         }
         GpuBackend::Cpu => Ok(true),
     }
@@ -618,9 +637,11 @@ mod tests {
 
     #[test]
     fn test_check_backend_installation_wgpu() {
-        // WebGPU should always be available through wgpu crate
+        // Available exactly if a context can be opened: not without the feature, and not on a
+        // machine without an adapter
         let result = check_backend_installation(GpuBackend::Wgpu).expect("Operation failed");
-        assert!(result);
+        let opened = crate::gpu::GpuContext::new(GpuBackend::Wgpu).is_ok();
+        assert_eq!(result, opened);
     }
 
     #[test]

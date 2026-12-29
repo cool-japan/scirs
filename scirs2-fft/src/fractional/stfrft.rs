@@ -28,6 +28,7 @@
 use std::f64::consts::PI;
 
 use scirs2_core::ndarray::Array2;
+use scirs2_core::numeric::matrix_functions::symmetric_eigen;
 use scirs2_core::numeric::Complex64;
 
 use crate::error::{FFTError, FFTResult};
@@ -166,8 +167,10 @@ fn grunbaum_eigendecomp(n: usize) -> FFTResult<(Vec<Vec<f64>>, Vec<i32>)> {
     mat[n - 1] = 1.0;
     mat[(n - 1) * n] = 1.0;
 
-    // Symmetric Jacobi eigensolver (no convergence issues)
-    let (eigenvalues, eigenvectors) = symmetric_jacobi_eig(&mut mat, n);
+    let mat = Array2::from_shape_fn((n, n), |(i, j)| mat[i * n + j]);
+    let (eigenvalues, columns) = symmetric_eigen(&mat.view())
+        .map_err(|e| FFTError::ComputationError(format!("Grünbaum matrix: {e}")))?;
+    let eigenvectors: Vec<Vec<f64>> = columns.columns().into_iter().map(|v| v.to_vec()).collect();
 
     // Determine DFT eigenvalue order for each eigenvector.
     // DFT eigenvalues are 1, −i, −1, i with approximate multiplicities.
@@ -192,99 +195,6 @@ fn grunbaum_eigendecomp(n: usize) -> FFTResult<(Vec<Vec<f64>>, Vec<i32>)> {
     }
 
     Ok((eigenvectors, ev_orders))
-}
-
-/// Symmetric eigensolver via classical Jacobi rotations.
-///
-/// Handles a full symmetric dense matrix. Iterates until all off-diagonal elements
-/// are negligible (Frobenius off-diagonal norm < eps * diagonal norm).
-///
-/// This is O(n³) but numerically robust and simple to implement correctly.
-/// `mat_flat[i*n + j]` is the (i,j) element of the symmetric matrix.
-///
-/// Returns `(eigenvalues, eigenvectors)` where `eigenvectors[k]` is the k-th
-/// eigenvector (column k of the V matrix, stored as a Vec<f64>).
-fn symmetric_jacobi_eig(mat_flat: &mut [f64], n: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
-    // Eigenvector matrix: z[i][j] = column j of V at row i
-    let mut z: Vec<f64> = (0..n * n)
-        .map(|k| if k / n == k % n { 1.0 } else { 0.0 })
-        .collect();
-
-    const MAX_SWEEP: usize = 100;
-    let eps = 1e-15_f64;
-
-    for _ in 0..MAX_SWEEP {
-        // Find largest off-diagonal element
-        let mut max_val = 0.0_f64;
-        let mut p_idx = 0;
-        let mut q_idx = 1;
-        for i in 0..n {
-            for j in (i + 1)..n {
-                let v = mat_flat[i * n + j].abs();
-                if v > max_val {
-                    max_val = v;
-                    p_idx = i;
-                    q_idx = j;
-                }
-            }
-        }
-        if max_val < eps {
-            break;
-        }
-
-        // Compute Jacobi rotation angle
-        let p = p_idx;
-        let q = q_idx;
-        let app = mat_flat[p * n + p];
-        let aqq = mat_flat[q * n + q];
-        let apq = mat_flat[p * n + q];
-
-        let tau = (aqq - app) / (2.0 * apq);
-        let t = if tau >= 0.0 {
-            1.0 / (tau + (1.0 + tau * tau).sqrt())
-        } else {
-            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-        };
-        let c = 1.0 / (1.0 + t * t).sqrt();
-        let s = t * c;
-
-        // Apply Jacobi rotation: A = J^T A J
-        // Update diagonal
-        mat_flat[p * n + p] = app - t * apq;
-        mat_flat[q * n + q] = aqq + t * apq;
-        mat_flat[p * n + q] = 0.0;
-        mat_flat[q * n + p] = 0.0;
-
-        // Update off-diagonal rows/cols (r ≠ p, q)
-        for r in 0..n {
-            if r == p || r == q {
-                continue;
-            }
-            let arp = mat_flat[r * n + p];
-            let arq = mat_flat[r * n + q];
-            let new_rp = c * arp - s * arq;
-            let new_rq = s * arp + c * arq;
-            mat_flat[r * n + p] = new_rp;
-            mat_flat[p * n + r] = new_rp;
-            mat_flat[r * n + q] = new_rq;
-            mat_flat[q * n + r] = new_rq;
-        }
-
-        // Accumulate eigenvectors
-        for r in 0..n {
-            let zrp = z[r * n + p];
-            let zrq = z[r * n + q];
-            z[r * n + p] = c * zrp - s * zrq;
-            z[r * n + q] = s * zrp + c * zrq;
-        }
-    }
-
-    let eigenvalues: Vec<f64> = (0..n).map(|i| mat_flat[i * n + i]).collect();
-    let eigenvectors: Vec<Vec<f64>> = (0..n)
-        .map(|j| (0..n).map(|i| z[i * n + j]).collect())
-        .collect();
-
-    (eigenvalues, eigenvectors)
 }
 
 /// Compute the Discrete Fractional Fourier Transform of order α.

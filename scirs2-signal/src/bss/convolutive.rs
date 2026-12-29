@@ -73,8 +73,9 @@ fn cmat2_abs_det(a: &[Complex64]) -> f64 {
 
 /// Invert 2x2 complex matrix; returns None if singular.
 fn cmat2_inv(a: &[Complex64]) -> Option<[Complex64; 4]> {
-    let det = a[0] * a[3] - a[1] * a[2];
-    if det.norm() < 1e-15 {
+    let (p, q) = (a[0] * a[3], a[1] * a[2]);
+    let det = p - q;
+    if det.norm() <= 16.0 * f64::EPSILON * (p.norm() + q.norm()) {
         return None;
     }
     let inv_det = Complex64::new(1.0, 0.0) / det;

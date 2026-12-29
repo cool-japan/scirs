@@ -1052,7 +1052,7 @@ where
 
         // Shuffle the indices
         for i in (1..all_indices.len()).rev() {
-            let j = self.rng.random_range(0..i);
+            let j = self.rng.random_range(0..=i);
             all_indices.swap(i, j);
         }
 

@@ -328,173 +328,23 @@ impl<F: IntegrateFloat> BlockJacobiPreconditioner<F> {
 
     /// Compute the inverse of a small block matrix
     ///
-    /// For small blocks, we can compute the exact inverse.
-    /// For larger blocks, we might use an approximate inverse.
+    /// The diagonal of a singular block is shifted by a small part of its largest element, and a
+    /// block of zeros is left alone, so that the preconditioner stays regular.
     fn compute_block_inverse(block: &Array2<F>) -> Array2<F> {
-        let n = block.shape()[0];
-        let mut result = Array2::<F>::zeros((n, n));
+        use scirs2_core::numeric::small_matrix::inverse;
 
-        // For 1x1 blocks, just take the reciprocal
-        if n == 1 {
-            let val = block[[0, 0]];
-            if val.abs() < F::from_f64(1e-14).expect("Operation failed") {
-                result[[0, 0]] = F::from_f64(1e-14).expect("Operation failed") * val.signum();
-            } else {
-                result[[0, 0]] = F::one() / val;
-            }
-            return result;
-        }
-
-        // For 2x2 blocks, use the analytic formula
-        if n == 2 {
-            let a = block[[0, 0]];
-            let b = block[[0, 1]];
-            let c = block[[1, 0]];
-            let d = block[[1, 1]];
-
-            let det = a * d - b * c;
-            if det.abs() < F::from_f64(1e-14).expect("Operation failed") {
-                // If determinant is too small, use regularization
-                let reg = F::from_f64(1e-14).expect("Operation failed") * det.signum();
-                result[[0, 0]] = d / (det + reg);
-                result[[0, 1]] = -b / (det + reg);
-                result[[1, 0]] = -c / (det + reg);
-                result[[1, 1]] = a / (det + reg);
-            } else {
-                result[[0, 0]] = d / det;
-                result[[0, 1]] = -b / det;
-                result[[1, 0]] = -c / det;
-                result[[1, 1]] = a / det;
-            }
-            return result;
-        }
-
-        // For 3x3 blocks, still use the analytic formula
-        if n == 3 {
-            // Extract the _block elements
-            let a = block[[0, 0]];
-            let b = block[[0, 1]];
-            let c = block[[0, 2]];
-            let d = block[[1, 0]];
-            let e = block[[1, 1]];
-            let f = block[[1, 2]];
-            let g = block[[2, 0]];
-            let h = block[[2, 1]];
-            let i = block[[2, 2]];
-
-            // Compute the determinant
-            let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
-
-            if det.abs() < F::from_f64(1e-14).expect("Operation failed") {
-                // If determinant is too small, use regularization
-                let reg = F::from_f64(1e-14).expect("Operation failed") * det.signum();
-
-                // Compute the adjugate matrix elements
-                let a11 = (e * i - f * h) / (det + reg);
-                let a12 = (c * h - b * i) / (det + reg);
-                let a13 = (b * f - c * e) / (det + reg);
-                let a21 = (f * g - d * i) / (det + reg);
-                let a22 = (a * i - c * g) / (det + reg);
-                let a23 = (c * d - a * f) / (det + reg);
-                let a31 = (d * h - e * g) / (det + reg);
-                let a32 = (b * g - a * h) / (det + reg);
-                let a33 = (a * e - b * d) / (det + reg);
-
-                // Store the inverse
-                result[[0, 0]] = a11;
-                result[[0, 1]] = a12;
-                result[[0, 2]] = a13;
-                result[[1, 0]] = a21;
-                result[[1, 1]] = a22;
-                result[[1, 2]] = a23;
-                result[[2, 0]] = a31;
-                result[[2, 1]] = a32;
-                result[[2, 2]] = a33;
-            } else {
-                // Compute the adjugate matrix elements
-                let a11 = (e * i - f * h) / det;
-                let a12 = (c * h - b * i) / det;
-                let a13 = (b * f - c * e) / det;
-                let a21 = (f * g - d * i) / det;
-                let a22 = (a * i - c * g) / det;
-                let a23 = (c * d - a * f) / det;
-                let a31 = (d * h - e * g) / det;
-                let a32 = (b * g - a * h) / det;
-                let a33 = (a * e - b * d) / det;
-
-                // Store the inverse
-                result[[0, 0]] = a11;
-                result[[0, 1]] = a12;
-                result[[0, 2]] = a13;
-                result[[1, 0]] = a21;
-                result[[1, 1]] = a22;
-                result[[1, 2]] = a23;
-                result[[2, 0]] = a31;
-                result[[2, 1]] = a32;
-                result[[2, 2]] = a33;
-            }
-            return result;
-        }
-
-        // For larger blocks, use a more general approach
-        // This is a simple Gauss-Jordan elimination for demonstration
-        // In a production setting, consider using a more robust method
-
-        // Start with the identity matrix
-        let mut inv = Array2::<F>::eye(n);
-        let mut lu = block.clone();
-
-        // Perform Gaussian elimination with pivoting
-        for k in 0..n {
-            // Find the pivot
-            let mut p = k;
-            let mut max_val = lu[[k, k]].abs();
-
-            for i in (k + 1)..n {
-                if lu[[i, k]].abs() > max_val {
-                    max_val = lu[[i, k]].abs();
-                    p = i;
-                }
-            }
-
-            // If the pivot is too small, use a small value
-            if max_val < F::from_f64(1e-14).expect("Operation failed") {
-                lu[[p, k]] = F::from_f64(1e-14).expect("Operation failed") * lu[[p, k]].signum();
-            }
-
-            // Swap rows if necessary
-            if p != k {
-                for j in 0..n {
-                    let temp = lu[[k, j]];
-                    lu[[k, j]] = lu[[p, j]];
-                    lu[[p, j]] = temp;
-
-                    let temp = inv[[k, j]];
-                    inv[[k, j]] = inv[[p, j]];
-                    inv[[p, j]] = temp;
-                }
-            }
-
-            // Scale the pivot row
-            let pivot = lu[[k, k]];
-            for j in 0..n {
-                lu[[k, j]] /= pivot;
-                inv[[k, j]] /= pivot;
-            }
-
-            // Eliminate other rows
+        let n = block.nrows();
+        let mut elements: Vec<F> = block.iter().copied().collect();
+        let found = inverse(n, &elements).or_else(|| {
+            let largest = elements.iter().fold(F::zero(), |m, v| m.max(v.abs()));
             for i in 0..n {
-                if i != k {
-                    let factor = lu[[i, k]];
-                    for j in 0..n {
-                        lu[[i, j]] = lu[[i, j]] - factor * lu[[k, j]];
-                        inv[[i, j]] = inv[[i, j]] - factor * inv[[k, j]];
-                    }
-                }
+                elements[i * n + i] += largest * F::epsilon().sqrt();
             }
-        }
-
-        inv
+            inverse(n, &elements)
+        });
+        found
+            .and_then(|inverse| Array2::from_shape_vec((n, n), inverse).ok())
+            .unwrap_or_else(|| Array2::eye(n))
     }
 
     /// Apply the preconditioner: P⁻¹v

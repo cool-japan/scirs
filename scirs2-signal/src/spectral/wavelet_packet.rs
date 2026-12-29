@@ -29,7 +29,9 @@
 //! - Mallat, S. (1999). "A Wavelet Tour of Signal Processing." Academic Press.
 //! - Daubechies, I. (1992). "Ten Lectures on Wavelets." SIAM.
 
+use crate::dwt::Wavelet;
 use crate::error::{SignalError, SignalResult};
+use crate::wavelet_advanced::shannon_cost;
 use scirs2_core::ndarray::Array2;
 
 // ---------------------------------------------------------------------------
@@ -41,11 +43,11 @@ use scirs2_core::ndarray::Array2;
 pub enum WaveletType {
     /// Haar wavelet (1 vanishing moment).
     Haar,
-    /// Daubechies 4 wavelet (2 vanishing moments, filter length 8).
+    /// Daubechies D4 wavelet (2 vanishing moments, filter length 4), `Wavelet::DB(2)` elsewhere.
     Db4,
-    /// Symlet 8 wavelet (near-symmetric, 4 vanishing moments, filter length 16).
+    /// Symlet 8 wavelet (near-symmetric, 8 vanishing moments, filter length 16).
     Sym8,
-    /// Coiflet 2 wavelet (2 vanishing moments, filter length 12).
+    /// Coiflet 2 wavelet (4 vanishing moments, filter length 12).
     Coif2,
 }
 
@@ -57,13 +59,7 @@ impl WaveletType {
     pub fn filters(&self) -> (Vec<f64>, Vec<f64>) {
         let h = self.lowpass();
         let n = h.len();
-        let g: Vec<f64> = h
-            .iter()
-            .enumerate()
-            .map(|(k, &hk)| if k % 2 == 0 { hk } else { -hk })
-            .rev()
-            .collect();
-        // Re-derive QMF properly: g[k] = (-1)^(k+1) * h[N-1-k]
+        // g[k] = (-1)^(k+1) * h[N-1-k]
         let g: Vec<f64> = (0..n)
             .map(|k| {
                 let sign = if (k + 1) % 2 == 0 { 1.0 } else { -1.0 };
@@ -84,6 +80,8 @@ impl WaveletType {
     }
 
     fn lowpass(&self) -> Vec<f64> {
+        // Both orders have a filter in the table
+        let table = |wavelet: Wavelet| wavelet.filters().map(|f| f.dec_lo).unwrap_or_default();
         match self {
             WaveletType::Haar => vec![1.0 / 2.0_f64.sqrt(), 1.0 / 2.0_f64.sqrt()],
             WaveletType::Db4 => {
@@ -97,46 +95,8 @@ impl WaveletType {
                     (1.0 - sqrt3) / s,
                 ]
             }
-            WaveletType::Sym8 => {
-                // Symlet 8 low-pass filter (16 coefficients)
-                vec![
-                    -0.0757657_f64,
-                    -0.0296355,
-                    0.4976186,
-                    0.8037388,
-                    0.2978578,
-                    -0.0992195,
-                    -0.0126040,
-                    0.0322231,
-                    // Padded to 16 with near-zero values to complete the filter
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                ]
-            }
-            WaveletType::Coif2 => {
-                // Coiflet 2 low-pass filter (12 coefficients)
-                vec![
-                    -0.0727326_f64,
-                    -0.0166756,
-                    0.2788497,
-                    0.7748720,
-                    0.6226601,
-                    -0.0132555,
-                    // Symmetric extension (coiflet is near-symmetric)
-                    -0.0132555,
-                    0.6226601,
-                    0.7748720,
-                    0.2788497,
-                    -0.0166756,
-                    -0.0727326,
-                ]
-            }
+            WaveletType::Sym8 => table(Wavelet::Sym(8)),
+            WaveletType::Coif2 => table(Wavelet::Coif(2)),
         }
     }
 }
@@ -152,7 +112,7 @@ pub enum CostFunction {
     Shannon,
     /// Count of coefficients with |c| > threshold.
     Threshold(f64),
-    /// Log-energy entropy: `C(s) = -Σ log(s_i^2)` (for non-zero entries).
+    /// Log-energy entropy: `C(s) = Σ log(s_i^2)`, lower the more coefficients are near zero.
     Log,
 }
 
@@ -178,17 +138,7 @@ impl CostFunction {
                     .sum()
             }
             CostFunction::Threshold(t) => coeffs.iter().filter(|&&c| c.abs() > *t).count() as f64,
-            CostFunction::Log => coeffs
-                .iter()
-                .filter_map(|&c| {
-                    let c2 = c * c;
-                    if c2 > 1e-300 {
-                        Some(-c2.ln())
-                    } else {
-                        None
-                    }
-                })
-                .sum(),
+            CostFunction::Log => coeffs.iter().map(|&c| (c * c).max(1e-300).ln()).sum(),
         }
     }
 }
@@ -261,7 +211,9 @@ impl WaveletPacket {
 ///
 /// # Returns
 ///
-/// A `WaveletPacket` containing the full binary tree of subband coefficients.
+/// A `WaveletPacket` containing the full binary tree of subband coefficients. The signal is extended
+/// periodically, and each subband has half as many coefficients as its parent, rounded up. The
+/// transforms of [`crate::dwt`] need some more coefficients for the edges.
 ///
 /// # Errors
 ///
@@ -312,9 +264,6 @@ pub fn decompose(
         for pos in 0..n_at_depth {
             let idx = WaveletPacket::node_index(d, pos);
             let node_coeffs = tree[idx].clone();
-            if node_coeffs.len() < 2 {
-                continue;
-            }
             // Decompose: approximate + detail
             let approx = filter_downsample(&node_coeffs, &h);
             let detail = filter_downsample(&node_coeffs, &g);
@@ -369,6 +318,12 @@ pub fn reconstruct(wp: &WaveletPacket) -> SignalResult<Vec<f64>> {
 
     let mut tree = wp.tree.clone();
 
+    // Each level has half as many coefficients, rounded up; a single one is not split
+    let mut lengths = vec![wp.signal_length];
+    for d in 0..wp.level {
+        lengths.push(lengths[d].div_ceil(2));
+    }
+
     // Bottom-up reconstruction
     for d in (0..wp.level).rev() {
         let n_at_depth = 1 << d;
@@ -383,16 +338,21 @@ pub fn reconstruct(wp: &WaveletPacket) -> SignalResult<Vec<f64>> {
             let approx = tree[child_approx].clone();
             let detail = tree[child_detail].clone();
 
-            // Target length for the parent node
+            // Length of the parent node, whose last sample stands twice if the length is odd
             let parent_idx = WaveletPacket::node_index(d, pos);
-            let target_len = if parent_idx == 0 {
-                wp.signal_length
-            } else {
-                tree[parent_idx].len().max(approx.len() * 2)
-            };
+            let parent_len = lengths[d];
+            if approx.len() != lengths[d + 1] || detail.len() != lengths[d + 1] {
+                return Err(SignalError::ComputationError(format!(
+                    "Nodes of level {} need {} coefficients",
+                    d + 1,
+                    lengths[d + 1]
+                )));
+            }
+            let target_len = parent_len.next_multiple_of(2);
 
             let reconstructed = upsample_filter_add(&approx, &detail, &hr, &gr, target_len)?;
             tree[parent_idx] = reconstructed;
+            tree[parent_idx].truncate(parent_len);
         }
     }
 
@@ -433,7 +393,8 @@ pub fn best_basis(wp: &WaveletPacket, cost: CostFunction) -> SignalResult<Vec<(u
 
     // Recursive best-basis selection starting from the leaves
     let mut selected: Vec<(usize, usize)> = Vec::new();
-    best_basis_node(wp, 0, 0, &cost, &mut selected)?;
+    let energy = wp.tree[0].iter().map(|x| x * x).sum();
+    best_basis_node(wp, (0, 0), &cost, energy, &mut selected)?;
     Ok(selected)
 }
 
@@ -442,14 +403,17 @@ pub fn best_basis(wp: &WaveletPacket, cost: CostFunction) -> SignalResult<Vec<(u
 /// Returns the cost of the selected subtree rooted at `(level, pos)`.
 fn best_basis_node(
     wp: &WaveletPacket,
-    level: usize,
-    pos: usize,
+    (level, pos): (usize, usize),
     cost: &CostFunction,
+    signal_energy: f64,
     selected: &mut Vec<(usize, usize)>,
 ) -> SignalResult<f64> {
     let idx = WaveletPacket::node_index(level, pos);
     let node_cost = if idx < wp.tree.len() {
-        cost.evaluate(&wp.tree[idx])
+        match cost {
+            CostFunction::Shannon => shannon_cost(&wp.tree[idx], signal_energy),
+            _ => cost.evaluate(&wp.tree[idx]),
+        }
     } else {
         return Ok(f64::INFINITY);
     };
@@ -468,8 +432,11 @@ fn best_basis_node(
     let mut left_selected = Vec::new();
     let mut right_selected = Vec::new();
 
-    let left_cost = best_basis_node(wp, level + 1, child_approx_pos, cost, &mut left_selected)?;
-    let right_cost = best_basis_node(wp, level + 1, child_detail_pos, cost, &mut right_selected)?;
+    let child = |pos, selected: &mut _| {
+        best_basis_node(wp, (level + 1, pos), cost, signal_energy, selected)
+    };
+    let left_cost = child(child_approx_pos, &mut left_selected)?;
+    let right_cost = child(child_detail_pos, &mut right_selected)?;
 
     let split_cost = left_cost + right_cost;
 
@@ -535,18 +502,19 @@ pub fn energy_map(wp: &WaveletPacket) -> Array2<f64> {
 ///
 /// Implements the polyphase decimation filter bank:
 ///   `y[k] = sum_j  filter[j] * x[2k + j]`
-/// using periodic extension when indices exceed the signal length.
+/// using periodic extension when indices exceed the signal length. The last sample of a signal of odd
+/// length is taken twice, as in the mode "periodization" of PyWavelets.
 /// The output length is `ceil(n / 2)`.
 fn filter_downsample(signal: &[f64], filter: &[f64]) -> Vec<f64> {
-    let n = signal.len();
+    let n = signal.len().next_multiple_of(2);
     let m = filter.len();
-    let out_len = (n + 1) / 2;
+    let out_len = n / 2;
     let mut out = vec![0.0f64; out_len];
     for k in 0..out_len {
         let mut acc = 0.0f64;
         for j in 0..m {
             let s_idx = (2 * k + j) % n;
-            acc += filter[j] * signal[s_idx];
+            acc += filter[j] * signal[s_idx.min(signal.len() - 1)];
         }
         out[k] = acc;
     }

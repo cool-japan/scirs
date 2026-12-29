@@ -7,6 +7,7 @@ use crate::analysis::advanced;
 use crate::analysis::types::*;
 use crate::error::{IntegrateError, IntegrateResult};
 use scirs2_core::ndarray::{Array1, Array2};
+use scirs2_core::numeric::matrix_functions::{eigenvalues, eigenvectors};
 use scirs2_core::numeric::Complex64;
 
 /// Stability analyzer for dynamical systems
@@ -101,8 +102,10 @@ impl StabilityAnalyzer {
                 if !is_duplicate {
                     // Compute stability
                     let jacobian = self.compute_jacobian_at_point(system, &fixed_point)?;
-                    let eigenvalues = self.compute_real_eigenvalues(&jacobian)?;
-                    let eigenvectors = self.compute_eigenvectors(&jacobian, &eigenvalues)?;
+                    let (eigenvalues, eigenvectors) =
+                        eigenvectors(&jacobian.view()).map_err(|e| {
+                            IntegrateError::ComputationError(format!("Eigenvectors: {e}"))
+                        })?;
                     let stability = self.classify_stability(&eigenvalues);
 
                     fixed_points.push(FixedPoint {
@@ -294,217 +297,10 @@ impl StabilityAnalyzer {
         Ok(x)
     }
 
-    /// Compute real eigenvalues (simplified implementation)
+    /// Eigenvalues of a real matrix
     fn compute_real_eigenvalues(&self, matrix: &Array2<f64>) -> IntegrateResult<Vec<Complex64>> {
-        // For now, use a simplified approach for 2x2 matrices
-        let n = matrix.nrows();
-
-        if n == 2 {
-            let a = matrix[[0, 0]];
-            let b = matrix[[0, 1]];
-            let c = matrix[[1, 0]];
-            let d = matrix[[1, 1]];
-
-            let trace = a + d;
-            let det = a * d - b * c;
-            let discriminant = trace * trace - 4.0 * det;
-
-            if discriminant >= 0.0 {
-                let sqrt_disc = discriminant.sqrt();
-                let lambda1 = (trace + sqrt_disc) / 2.0;
-                let lambda2 = (trace - sqrt_disc) / 2.0;
-                Ok(vec![
-                    Complex64::new(lambda1, 0.0),
-                    Complex64::new(lambda2, 0.0),
-                ])
-            } else {
-                let real_part = trace / 2.0;
-                let imag_part = (-discriminant).sqrt() / 2.0;
-                Ok(vec![
-                    Complex64::new(real_part, imag_part),
-                    Complex64::new(real_part, -imag_part),
-                ])
-            }
-        } else {
-            // For higher dimensions, use the QR algorithm
-            self.eigenvalues_qr_algorithm(matrix)
-        }
-    }
-
-    /// Compute eigenvalues using QR algorithm for larger matrices
-    fn eigenvalues_qr_algorithm(&self, matrix: &Array2<f64>) -> IntegrateResult<Vec<Complex64>> {
-        let n = matrix.nrows();
-        let mut a = matrix.clone();
-        let max_iterations = 100;
-        let tolerance = 1e-10;
-
-        // First, reduce to upper Hessenberg form for better convergence
-        a = self.reduce_to_hessenberg(&a)?;
-
-        // Apply QR iterations
-        for _ in 0..max_iterations {
-            let (q, r) = self.qr_decomposition_real(&a)?;
-            a = r.dot(&q);
-
-            // Check convergence by examining sub-diagonal elements
-            let mut converged = true;
-            for i in 1..n {
-                if a[[i, i - 1]].abs() > tolerance {
-                    converged = false;
-                    break;
-                }
-            }
-
-            if converged {
-                break;
-            }
-        }
-
-        // Extract eigenvalues from the diagonal
-        let mut eigenvalues = Vec::new();
-        let mut i = 0;
-        while i < n {
-            if i == n - 1 || a[[i + 1, i]].abs() < tolerance {
-                // Real eigenvalue
-                eigenvalues.push(Complex64::new(a[[i, i]], 0.0));
-                i += 1;
-            } else {
-                // Complex conjugate pair
-                let trace = a[[i, i]] + a[[i + 1, i + 1]];
-                let det = a[[i, i]] * a[[i + 1, i + 1]] - a[[i, i + 1]] * a[[i + 1, i]];
-                let discriminant = trace * trace - 4.0 * det;
-
-                if discriminant >= 0.0 {
-                    let sqrt_disc = discriminant.sqrt();
-                    eigenvalues.push(Complex64::new((trace + sqrt_disc) / 2.0, 0.0));
-                    eigenvalues.push(Complex64::new((trace - sqrt_disc) / 2.0, 0.0));
-                } else {
-                    let real_part = trace / 2.0;
-                    let imag_part = (-discriminant).sqrt() / 2.0;
-                    eigenvalues.push(Complex64::new(real_part, imag_part));
-                    eigenvalues.push(Complex64::new(real_part, -imag_part));
-                }
-                i += 2;
-            }
-        }
-
-        Ok(eigenvalues)
-    }
-
-    /// Reduce matrix to upper Hessenberg form using Householder reflections
-    fn reduce_to_hessenberg(&self, matrix: &Array2<f64>) -> IntegrateResult<Array2<f64>> {
-        let n = matrix.nrows();
-        let mut h = matrix.clone();
-
-        for k in 0..(n - 2) {
-            // Extract the column below the diagonal
-            let mut x = Array1::<f64>::zeros(n - k - 1);
-            for i in 0..(n - k - 1) {
-                x[i] = h[[k + 1 + i, k]];
-            }
-
-            if x.iter().map(|&v| v * v).sum::<f64>().sqrt() > 1e-15 {
-                // Compute Householder vector
-                let alpha = if x[0] >= 0.0 {
-                    -x.iter().map(|&v| v * v).sum::<f64>().sqrt()
-                } else {
-                    x.iter().map(|&v| v * v).sum::<f64>().sqrt()
-                };
-
-                let mut v = x.clone();
-                v[0] -= alpha;
-                let v_norm = v.iter().map(|&vi| vi * vi).sum::<f64>().sqrt();
-
-                if v_norm > 1e-15 {
-                    v.mapv_inplace(|vi| vi / v_norm);
-
-                    // Apply Householder reflection: H = I - 2*v*v^T
-                    // H * A
-                    for j in k..n {
-                        let dot_product: f64 =
-                            (0..(n - k - 1)).map(|i| v[i] * h[[k + 1 + i, j]]).sum();
-                        for i in 0..(n - k - 1) {
-                            h[[k + 1 + i, j]] -= 2.0 * v[i] * dot_product;
-                        }
-                    }
-
-                    // A * H
-                    for i in 0..n {
-                        let dot_product: f64 =
-                            (0..(n - k - 1)).map(|j| h[[i, k + 1 + j]] * v[j]).sum();
-                        for j in 0..(n - k - 1) {
-                            h[[i, k + 1 + j]] -= 2.0 * v[j] * dot_product;
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(h)
-    }
-
-    /// QR decomposition for real matrices
-    fn qr_decomposition_real(
-        &self,
-        matrix: &Array2<f64>,
-    ) -> IntegrateResult<(Array2<f64>, Array2<f64>)> {
-        let (m, n) = matrix.dim();
-        let mut q = Array2::<f64>::eye(m);
-        let mut r = matrix.clone();
-
-        for k in 0..std::cmp::min(m - 1, n) {
-            // Extract column k from row k onwards
-            let mut x = Array1::<f64>::zeros(m - k);
-            for i in 0..(m - k) {
-                x[i] = r[[k + i, k]];
-            }
-
-            // Compute Householder vector
-            let norm_x = x.iter().map(|&v| v * v).sum::<f64>().sqrt();
-            if norm_x > 1e-15 {
-                let alpha = if x[0] >= 0.0 { -norm_x } else { norm_x };
-
-                let mut v = x.clone();
-                v[0] -= alpha;
-                let v_norm = v.iter().map(|&vi| vi * vi).sum::<f64>().sqrt();
-
-                if v_norm > 1e-15 {
-                    v.mapv_inplace(|vi| vi / v_norm);
-
-                    // Apply Householder reflection to R
-                    for j in k..n {
-                        let dot_product: f64 = (0..(m - k)).map(|i| v[i] * r[[k + i, j]]).sum();
-                        for i in 0..(m - k) {
-                            r[[k + i, j]] -= 2.0 * v[i] * dot_product;
-                        }
-                    }
-
-                    // Apply Householder reflection to Q
-                    for i in 0..m {
-                        let dot_product: f64 = (0..(m - k)).map(|j| q[[i, k + j]] * v[j]).sum();
-                        for j in 0..(m - k) {
-                            q[[i, k + j]] -= 2.0 * v[j] * dot_product;
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok((q, r))
-    }
-
-    /// Compute eigenvectors (simplified)
-    fn compute_eigenvectors(
-        &self,
-        _matrix: &Array2<f64>,
-        eigenvalues: &[Complex64],
-    ) -> IntegrateResult<Array2<Complex64>> {
-        let n = eigenvalues.len();
-        let eigenvectors = Array2::<Complex64>::zeros((n, n));
-
-        // Simplified: return identity matrix
-        // In practice, would solve (A - λI)v = 0 for each eigenvalue
-        Ok(eigenvectors)
+        eigenvalues(&matrix.view())
+            .map_err(|e| IntegrateError::ComputationError(format!("Eigenvalues: {e}")))
     }
 
     /// Classify stability based on eigenvalues
@@ -524,7 +320,13 @@ impl StabilityAnalyzer {
         }
 
         if has_zero_real {
-            StabilityType::Degenerate
+            // Purely imaginary eigenvalues only: the linear system turns around the point.
+            let turns = |z: &Complex64| z.re.abs() <= 1e-10 && z.im.abs() > 1e-10;
+            if eigenvalues.iter().all(turns) {
+                StabilityType::Center
+            } else {
+                StabilityType::Degenerate
+            }
         } else if has_positive_real && has_negative_real {
             StabilityType::Saddle
         } else if has_positive_real {

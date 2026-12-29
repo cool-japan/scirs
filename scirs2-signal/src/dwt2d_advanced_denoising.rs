@@ -8,7 +8,7 @@ use scirs2_core::ndarray::s;
 
 use crate::dwt::Wavelet;
 use crate::dwt2d_advanced::{dwt2d_decompose, dwt2d_reconstruct, Dwt2DCoeffs, EdgeMode2D};
-use crate::dwt2d_boundary_enhanced::{dwt2d_decompose_enhanced, BoundaryMode2D};
+use crate::dwt2d_boundary_enhanced::{to_edge_mode, BoundaryMode2D};
 use crate::error::{SignalError, SignalResult};
 use scirs2_core::ndarray::ArrayStatCompat;
 use scirs2_core::ndarray::{Array2, ArrayView1, ArrayView2};
@@ -238,9 +238,9 @@ pub fn advanced_wavelet_denoise_2d(
 
     // Step 6: Wavelet reconstruction with SIMD optimization
     let denoised_image = if config.enable_simd {
-        simd_dwt2d_reconstruct(&decomposition, config.wavelet)?
+        simd_dwt2d_reconstruct(&decomposition, config.wavelet, image.dim())?
     } else {
-        standard_dwt2d_reconstruct(&decomposition, config.wavelet)?
+        standard_dwt2d_reconstruct(&decomposition, config.wavelet, image.dim())?
     };
 
     // Step 7: Calculate denoising metrics
@@ -286,45 +286,23 @@ fn simd_dwt2d_decompose(
     levels: usize,
     boundary_mode: BoundaryMode2D,
 ) -> SignalResult<Vec<Array2<f64>>> {
-    let capabilities = PlatformCapabilities::detect();
-    let mut decomposition = Vec::new();
+    let mut details = Vec::with_capacity(levels);
     let mut current_image = image.to_owned();
 
-    for level in 0..levels {
-        // Enhanced boundary handling for better edge preservation
-        let boundary_config = crate::dwt2d_boundary_enhanced::BoundaryConfig2D::default();
-        let enhanced_result = dwt2d_decompose_enhanced(&current_image, wavelet, &boundary_config)?;
-
-        // Store detail coefficients with SIMD-optimized processing
-        if capabilities.simd_available {
-            // Apply SIMD vectorization to coefficient processing
-            let mut ll = enhanced_result.decomposition.ll.clone();
-            let mut lh = enhanced_result.decomposition.lh.clone();
-            let mut hl = enhanced_result.decomposition.hl.clone();
-            let mut hh = enhanced_result.decomposition.hh.clone();
-
-            // SIMD-optimized normalization
-            simd_normalize_coefficients(&mut ll)?;
-            simd_normalize_coefficients(&mut lh)?;
-            simd_normalize_coefficients(&mut hl)?;
-            simd_normalize_coefficients(&mut hh)?;
-
-            decomposition.extend(vec![lh, hl, hh]);
-            current_image = ll;
-        } else {
-            decomposition.extend(vec![
-                enhanced_result.decomposition.lh,
-                enhanced_result.decomposition.hl,
-                enhanced_result.decomposition.hh,
-            ]);
-            current_image = enhanced_result.decomposition.ll;
-        }
+    for _level in 0..levels {
+        let result = dwt2d_decompose(&current_image, wavelet, to_edge_mode(boundary_mode))?;
+        details.push([result.lh, result.hl, result.hh]);
+        current_image = result.ll;
     }
 
-    // Add final approximation coefficients
-    decomposition.insert(0, current_image);
+    Ok(coarsest_first(current_image, details))
+}
 
-    Ok(decomposition)
+/// The approximation, and three details for each level in the order of the reconstruction
+fn coarsest_first(approx: Array2<f64>, details: Vec<[Array2<f64>; 3]>) -> Vec<Array2<f64>> {
+    let mut decomposition = vec![approx];
+    decomposition.extend(details.into_iter().rev().flatten());
+    decomposition
 }
 
 /// Standard 2D wavelet decomposition (fallback)
@@ -334,80 +312,16 @@ fn standard_dwt2d_decompose(
     wavelet: Wavelet,
     levels: usize,
 ) -> SignalResult<Vec<Array2<f64>>> {
-    let mut decomposition = Vec::new();
+    let mut details = Vec::with_capacity(levels);
     let mut current_image = image.to_owned();
 
     for _level in 0..levels {
         let result = dwt2d_decompose(&current_image, wavelet, EdgeMode2D::Symmetric)?;
-        decomposition.extend(vec![result.lh, result.hl, result.hh]);
+        details.push([result.lh, result.hl, result.hh]);
         current_image = result.ll;
     }
 
-    decomposition.insert(0, current_image);
-    Ok(decomposition)
-}
-
-/// SIMD-optimized coefficient normalization
-#[allow(dead_code)]
-fn simd_normalize_coefficients(coeffs: &mut Array2<f64>) -> SignalResult<()> {
-    let data = coeffs
-        .as_slice_mut()
-        .ok_or_else(|| SignalError::ComputationError("Cannot get mutable slice".to_string()))?;
-
-    // Calculate mean using SIMD
-    let mean = simd_calculate_mean(data)?;
-
-    // Calculate standard deviation using SIMD
-    let std_dev = simd_calculate_std_dev(data, mean)?;
-
-    if std_dev > 1e-10 {
-        // Normalize using SIMD operations
-        simd_normalize_data(data, mean, std_dev)?;
-    }
-
-    Ok(())
-}
-
-/// SIMD mean calculation
-#[allow(dead_code)]
-fn simd_calculate_mean(data: &[f64]) -> SignalResult<f64> {
-    let data_view = scirs2_core::ndarray::ArrayView1::from(data);
-    let sum = f64::simd_sum(&data_view);
-    Ok(sum / data.len() as f64)
-}
-
-/// SIMD standard deviation calculation
-#[allow(dead_code)]
-fn simd_calculate_std_dev(data: &[f64], mean: f64) -> SignalResult<f64> {
-    let mean_array = vec![mean; data.len()];
-    let data_view = scirs2_core::ndarray::ArrayView1::from(data);
-    let mean_view = scirs2_core::ndarray::ArrayView1::from(&mean_array);
-
-    let diff = f64::simd_sub(&data_view, &mean_view);
-    let squared_diff = f64::simd_mul(&diff.view(), &diff.view());
-    let sum_squared = f64::simd_sum(&squared_diff.view());
-
-    Ok((sum_squared / (data.len() - 1) as f64).sqrt())
-}
-
-/// SIMD normalization
-#[allow(dead_code)]
-fn simd_normalize_data(data: &mut [f64], mean: f64, stddev: f64) -> SignalResult<()> {
-    let mean_array = vec![mean; data.len()];
-    let std_array = vec![stddev; data.len()];
-
-    let data_view = scirs2_core::ndarray::ArrayView1::from(&*data);
-    let mean_view = scirs2_core::ndarray::ArrayView1::from(&mean_array);
-    let std_view = scirs2_core::ndarray::ArrayView1::from(&std_array);
-
-    let centered = f64::simd_sub(&data_view, &mean_view);
-    let normalized = f64::simd_div(&centered.view(), &std_view);
-
-    for (i, &val) in normalized.iter().enumerate() {
-        data[i] = val;
-    }
-
-    Ok(())
+    Ok(coarsest_first(current_image, details))
 }
 
 /// Quantum-inspired threshold selection
@@ -424,7 +338,8 @@ fn quantum_inspired_threshold_selection(
         let energy_states = calculate_quantum_energy_states(coeffs)?;
 
         // Adaptive threshold based on quantum coherence
-        let base_threshold = (2.0 * noise_variance.ln()).sqrt();
+        let count = coeffs.len().max(2) as f64;
+        let base_threshold = (2.0 * noise_variance * count.ln()).sqrt();
         let quantum_factor = calculate_quantum_coherence_factor(&energy_states)?;
 
         // Apply quantum annealing for optimal threshold
@@ -858,6 +773,7 @@ fn apply_context_adaptive_weights(
 fn simd_dwt2d_reconstruct(
     decomposition: &[Array2<f64>],
     wavelet: Wavelet,
+    shape: (usize, usize),
 ) -> SignalResult<Array2<f64>> {
     let mut current_image = decomposition[0].clone();
     let levels = (decomposition.len() - 1) / 3;
@@ -869,7 +785,8 @@ fn simd_dwt2d_reconstruct(
         let hh = &decomposition[detail_start + 2];
 
         // SIMD-optimized reconstruction
-        let (approx_rows, approx_cols) = current_image.dim();
+        // An approximation has the shape of the next finer details
+        let finer = decomposition.get(detail_start + 3);
         let dwt_result = Dwt2DCoeffs {
             ll: current_image.clone(),
             lh: lh.clone(),
@@ -877,7 +794,7 @@ fn simd_dwt2d_reconstruct(
             hh: hh.clone(),
             wavelet,
             edge_mode: EdgeMode2D::Symmetric,
-            original_shape: (approx_rows * 2, approx_cols * 2),
+            original_shape: finer.map_or(shape, |band| band.dim()),
         };
         let result = dwt2d_reconstruct(&dwt_result)?;
 
@@ -892,8 +809,9 @@ fn simd_dwt2d_reconstruct(
 fn standard_dwt2d_reconstruct(
     decomposition: &[Array2<f64>],
     wavelet: Wavelet,
+    shape: (usize, usize),
 ) -> SignalResult<Array2<f64>> {
-    simd_dwt2d_reconstruct(decomposition, wavelet)
+    simd_dwt2d_reconstruct(decomposition, wavelet, shape)
 }
 
 /// Estimate noise variance from 2D image
@@ -941,8 +859,8 @@ fn estimate_noise_robust_mad_2d(image: &ArrayView2<f64>) -> SignalResult<f64> {
     let mut mad = mad;
     mad.sort_by(|a, b| a.partial_cmp(b).expect("Operation failed"));
 
-    let sigma = 1.4826 * mad[mad.len() / 2];
-    Ok(sigma)
+    // The squares of the filter coefficients sum to 72
+    Ok((1.4826 * mad[mad.len() / 2]).powi(2) / 72.0)
 }
 
 /// Wavelet-based noise estimation
@@ -961,8 +879,8 @@ fn estimate_noise_wavelet_based_2d(image: &ArrayView2<f64>) -> SignalResult<f64>
     let mut mad = mad;
     mad.sort_by(|a, b| a.partial_cmp(b).expect("Operation failed"));
 
-    let sigma = 1.4826 * mad[mad.len() / 2] / 0.6745; // Normalization factor
-    Ok(sigma)
+    // 1.4826 = 1 / 0.6745 is the ratio of deviation and median for normal noise
+    Ok((1.4826 * mad[mad.len() / 2]).powi(2))
 }
 
 /// Local variance noise estimation
@@ -995,10 +913,9 @@ fn estimate_noise_local_variance_2d(image: &ArrayView2<f64>) -> SignalResult<f64
         }
     }
 
-    // Use median of local variances as noise estimate
+    // The median of the variances of 9 values is 0.816 times the variance of normal noise
     local_variances.sort_by(|a, b| a.partial_cmp(b).expect("Operation failed"));
-    let noise_variance = local_variances[local_variances.len() / 4]; // 25th percentile
-    Ok(noise_variance.sqrt())
+    Ok(local_variances[local_variances.len() / 2] / 0.816)
 }
 
 /// Quantum-inspired noise estimation
@@ -1029,7 +946,7 @@ fn estimate_noise_quantum_inspired_2d(image: &ArrayView2<f64>) -> SignalResult<f
     // Noise estimate from quantum energy distribution
     quantum_energies.sort_by(|a, b| a.partial_cmp(b).expect("Operation failed"));
     let noise_estimate = quantum_energies[quantum_energies.len() / 10]; // 10th percentile
-    Ok(noise_estimate.sqrt())
+    Ok(noise_estimate)
 }
 
 /// Calculate comprehensive denoising metrics

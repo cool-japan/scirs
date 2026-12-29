@@ -97,7 +97,7 @@ fn compute_ls_power(t: &[f64], yc: &[f64], var: f64, freq: f64) -> f64 {
         s2tau += twoomegat.sin();
         c2tau += twoomegat.cos();
     }
-    let tau = (s2tau / c2tau).atan() / (2.0 * omega);
+    let tau = s2tau.atan2(c2tau) / (2.0 * omega);
 
     // Compute Scargle's normalised power
     let mut cc = 0.0f64;

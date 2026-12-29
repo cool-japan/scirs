@@ -424,7 +424,12 @@ impl<T: Float> op::Op<T> for IndexOpGrad {
     }
 
     fn grad(&self, ctx: &mut op::GradientContext<T>) {
+        // Only the shape of the input is used, and the result is linear in the gradient.
+        let element = Tensor::builder(ctx.graph())
+            .append_input(ctx.output_grad(), false)
+            .build(IndexOp { index: self.index });
         ctx.append_input_grad(0, None);
+        ctx.append_input_grad(1, Some(element));
     }
 }
 
@@ -477,7 +482,7 @@ impl<T: Float> op::Op<T> for Gather {
             .append_input(x, false)
             .append_input(x1, false)
             .append_input(gy, false)
-            .setshape(&shape(x))
+            .setshape(&shape(x1))
             .build(GatherGrad { axis: self.axis });
         ctx.append_input_grad(0, None);
         ctx.append_input_grad(1, Some(gx));
@@ -490,11 +495,7 @@ impl<T: Float> op::Op<T> for GatherGrad {
         let param = &ctx.input(1);
         let paramshape = param.shape();
         let gy = &ctx.input(2);
-        let axis = if self.axis == -1 {
-            param.ndim()
-        } else {
-            self.axis as usize
-        };
+        let axis = ndarray_ext::normalize_negative_axis(self.axis, param.ndim());
 
         // get read-only view of gy and reshape it
         let gy = {
@@ -515,6 +516,11 @@ impl<T: Float> op::Op<T> for GatherGrad {
 
         for (gy_sub, &i) in gy.axis_iter(scirs2_core::ndarray::Axis(axis)).zip(indices) {
             let i = i.to_isize().expect("Operation failed");
+            let i = if i < 0 {
+                i + paramshape[axis] as isize
+            } else {
+                i
+            };
             // get gx's sub view
             let gx_sliced = unsafe {
                 gx.slice_mut(
@@ -559,9 +565,17 @@ impl<T: Float> op::Op<T> for GatherGrad {
     }
 
     fn grad(&self, ctx: &mut op::GradientContext<T>) {
+        // Only the shape of the parameters is used, and the result is linear in the gradient.
+        let selected = Tensor::builder(ctx.graph())
+            .append_input(ctx.input(0), false)
+            .append_input(ctx.output_grad(), false)
+            .build(Gather {
+                axis: self.axis,
+                should_normalize_negative_indices: true,
+            });
         ctx.append_input_grad(0, None);
         ctx.append_input_grad(1, None);
-        ctx.append_input_grad(2, None);
+        ctx.append_input_grad(2, Some(selected));
     }
 }
 
@@ -660,8 +674,16 @@ impl<T: Float> op::Op<T> for ClipGrad<T> {
     }
 
     fn grad(&self, ctx: &mut op::GradientContext<T>) {
+        // The slope is constant on both sides of the limits.
+        let gx = Tensor::builder(ctx.graph())
+            .append_input(ctx.input(0), false)
+            .append_input(ctx.output_grad(), false)
+            .build(ClipGrad {
+                min: self.min,
+                max: self.max,
+            });
         ctx.append_input_grad(0, None);
-        ctx.append_input_grad(1, None);
+        ctx.append_input_grad(1, Some(gx));
     }
 }
 
@@ -780,8 +802,22 @@ impl<T: Float> op::Op<T> for ConcatGrad {
     }
 
     fn grad(&self, ctx: &mut op::GradientContext<T>) {
+        // The part that belongs to one input: elsewhere the incoming gradient has no influence.
+        let part = ctx.output_grad();
+        let graph = ctx.graph();
         let inputs = ctx.inputs();
-        for i in 0..inputs.len() {
+        let parts: Vec<Tensor<T>> = (1..inputs.len())
+            .map(|i| {
+                if i == self.index + 1 {
+                    *part
+                } else {
+                    zeros(&shape(ctx.input(i)), graph)
+                }
+            })
+            .collect();
+        let whole = concat(&parts, self.axis);
+        ctx.append_input_grad(0, Some(whole));
+        for i in 1..inputs.len() {
             ctx.append_input_grad(i, None);
         }
     }
@@ -860,7 +896,15 @@ impl<T: Float> op::Op<T> for SplitGrad {
     }
 
     fn grad(&self, ctx: &mut op::GradientContext<T>) {
+        let part = Tensor::builder(ctx.graph())
+            .append_input(ctx.output_grad(), false)
+            .build(Split {
+                axis: self.axis,
+                start_index: self.start_index,
+                end_index: self.end_index,
+            });
         ctx.append_input_grad(0, None);
+        ctx.append_input_grad(1, Some(part));
     }
 }
 
@@ -943,9 +987,13 @@ impl<T: Float> op::Op<T> for SliceGrad {
     }
 
     fn grad(&self, ctx: &mut op::GradientContext<T>) {
-        // is this ok?
+        let part = Tensor::builder(ctx.graph())
+            .append_input(ctx.output_grad(), false)
+            .build(Slice {
+                indices: self.indices.clone(),
+            });
         ctx.append_input_grad(0, None);
-        ctx.append_input_grad(1, None);
+        ctx.append_input_grad(1, Some(part));
     }
 }
 impl<T: Float> op::Op<T> for Squeeze {

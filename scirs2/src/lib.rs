@@ -89,14 +89,14 @@
 //!
 //! ```toml
 //! [dependencies]
-//! scirs2 = { version = "0.6.7", features = ["linalg", "stats"] }
+//! scirs2 = { version = "0.6.8", features = ["linalg", "stats"] }
 //! ```
 //!
 //! Or install all features:
 //!
 //! ```toml
 //! [dependencies]
-//! scirs2 = { version = "0.6.7", features = ["full"] }
+//! scirs2 = { version = "0.6.8", features = ["full"] }
 //! ```
 //!
 //! ### Linear Algebra Example
@@ -147,21 +147,26 @@
 //!
 //! ### Neural Network Example
 //!
-//! ```rust,ignore
-//! use scirs2::neural::{Sequential, Dense, ReLU};
+//! ```rust
+//! # #[cfg(feature = "neural")]
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use scirs2::neural::layers::{Dense, Layer, Sequential};
+//! use scirs2_core::ndarray::Array2;
+//! use scirs2_core::random::rng;
 //!
-//! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     // Build a simple neural network
-//!     let mut model = Sequential::new();
-//!     model.add(Dense::new(784, 128)?);
-//!     model.add(ReLU::new());
-//!     model.add(Dense::new(128, 10)?);
+//! // Build a simple neural network (feature "neural")
+//! let mut rng = rng();
+//! let mut model = Sequential::<f64>::new();
+//! model.add(Dense::new(784, 128, Some("relu"), &mut rng)?);
+//! model.add(Dense::new(128, 10, None, &mut rng)?);
 //!
-//!     // Forward pass
-//!     // let output = model.forward(&input)?;
-//!
-//!     Ok(())
-//! }
+//! // Forward pass for a batch of 32 samples
+//! let output = model.forward(&Array2::zeros((32, 784)).into_dyn())?;
+//! assert_eq!(output.shape(), [32, 10]);
+//! # Ok(())
+//! # }
+//! # #[cfg(not(feature = "neural"))]
+//! # fn main() {}
 //! ```
 //!
 //! ## 🎨 Feature Flags
@@ -253,7 +258,7 @@
 //! - **Deprecation Policy**: 2-release deprecation cycle
 //! - **Production Features**: Enterprise-grade error handling and diagnostics
 //!
-//! Current version: **0.6.7**
+//! Current version: **0.6.8**
 //!
 //! ## 🤝 Ecosystem Integration
 //!

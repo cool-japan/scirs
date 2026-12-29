@@ -247,7 +247,7 @@ impl ConditionalDistribution for MultivariateNormalGibbs {
         // Where Sigma_{ii|{-i}} = 1 / Precision_{ii}
 
         let precision_ii = self.precision[[variable_index, variable_index]];
-        if precision_ii.abs() < f64::EPSILON {
+        if precision_ii.is_nan() || precision_ii <= 0.0 {
             return Err(StatsError::ComputationError(
                 "Precision matrix must have positive diagonal elements".to_string(),
             ));

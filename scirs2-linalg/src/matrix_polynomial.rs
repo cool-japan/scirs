@@ -23,8 +23,9 @@
 //!   *Linear Algebra and its Applications*, 52–53, 127–140.
 
 use crate::error::{LinalgError, LinalgResult};
+use crate::matrix_functions::kernel;
 use scirs2_core::ndarray::{Array1, Array2, ArrayView2, ScalarOperand};
-use scirs2_core::numeric::{Complex, Float, NumAssign};
+use scirs2_core::numeric::{matrix_functions, Complex, Float, NumAssign};
 use std::iter::Sum;
 
 // ---------------------------------------------------------------------------
@@ -1089,15 +1090,16 @@ pub fn matrix_eval_poly<F: MatPolyFloat>(a: &ArrayView2<F>, poly: &[F]) -> Linal
 /// Compute the principal matrix square root via Schur decomposition.
 ///
 /// Algorithm (Björck-Hammarling):
-/// 1. Compute Schur decomposition A = Q T Q^T.
+/// 1. Compute the complex Schur decomposition A = Q T Q*.
 /// 2. Compute sqrt of upper triangular T using the diagonal recurrence:
 ///    - Diagonal entries: u_{ii} = sqrt(t_{ii})
 ///    - Off-diagonal: u_{ij} = (t_{ij} - Σ_{k=i+1}^{j-1} u_{ik} u_{kj}) / (u_{ii} + u_{jj})
-/// 3. Back-transform: sqrt(A) = Q * U * Q^T.
+/// 3. Back-transform: sqrt(A) = Q * U * Q*.
 ///
 /// # Errors
 ///
-/// * `DomainError` if any diagonal element of T is negative (no principal sqrt).
+/// * `InvalidInputError` if an eigenvalue is negative (the principal square root is not real).
+/// * `SingularMatrixError` if the eigenvalue 0 is defective (there is no square root).
 ///
 /// # Examples
 ///
@@ -1113,42 +1115,7 @@ pub fn matrix_eval_poly<F: MatPolyFloat>(a: &ArrayView2<F>, poly: &[F]) -> Linal
 pub fn matrix_sqrt_schur<F: MatPolyFloat + std::fmt::Debug>(
     a: &ArrayView2<F>,
 ) -> LinalgResult<Array2<F>> {
-    let n = check_square(a, "matrix_sqrt_schur")?;
-    let a_owned = a.to_owned();
-    let (t, q) = schur_decomp(&a_owned);
-
-    // Compute sqrt of upper triangular T
-    let mut u = Array2::<F>::zeros((n, n));
-    for i in 0..n {
-        let tii = t[[i, i]];
-        if tii < F::zero() {
-            return Err(LinalgError::DomainError(format!(
-                "matrix_sqrt_schur: negative diagonal T[{i},{i}] = {tii:?}, no real principal sqrt"
-            )));
-        }
-        u[[i, i]] = tii.sqrt();
-    }
-    // Off-diagonal recurrence (upper triangular)
-    for j in 1..n {
-        for i in (0..j).rev() {
-            let mut s = t[[i, j]];
-            for k in (i + 1)..j {
-                s -= u[[i, k]] * u[[k, j]];
-            }
-            let denom = u[[i, i]] + u[[j, j]];
-            if denom.abs() < F::epsilon() {
-                return Err(LinalgError::NumericalError(
-                    "matrix_sqrt_schur: zero diagonal sum in triangular sqrt".into(),
-                ));
-            }
-            u[[i, j]] = s / denom;
-        }
-    }
-
-    // Back-transform: sqrt(A) = Q * U * Q^T
-    let qu = matmul(&q, &u)?;
-    let qt = q.t().to_owned();
-    matmul(&qu, &qt)
+    kernel::evaluate(a, matrix_functions::sqrtm)
 }
 
 // ---------------------------------------------------------------------------
@@ -1157,18 +1124,15 @@ pub fn matrix_sqrt_schur<F: MatPolyFloat + std::fmt::Debug>(
 
 /// Compute the principal matrix logarithm via Schur decomposition.
 ///
-/// Algorithm:
-/// 1. Compute Schur decomposition A = Q T Q^T.
-/// 2. Compute log of upper triangular T:
-///    - Diagonal: l_{ii} = ln(t_{ii})
-///    - Off-diagonal Parlett recurrence:
-///      l_{ij} = (t_{ij} - Σ_{k=i+1}^{j-1} l_{ik} l_{kj}) / (t_{jj} - t_{ii})
-///      when t_{ii} ≠ t_{jj}; uses divided difference when equal.
-/// 3. Back-transform: log(A) = Q * L * Q^T.
+/// Algorithm (Al-Mohy and Higham 2012):
+/// 1. Compute the complex Schur decomposition A = Q T Q*.
+/// 2. Compute log of upper triangular T: inverse scaling and squaring with Padé approximants.
+/// 3. Back-transform: log(A) = Q * L * Q*.
 ///
 /// # Errors
 ///
-/// * `DomainError` if any eigenvalue is zero or negative real (log not defined).
+/// * `InvalidInputError` if an eigenvalue is negative (the principal logarithm is not real).
+/// * `SingularMatrixError` if an eigenvalue is zero.
 ///
 /// # Examples
 ///
@@ -1184,48 +1148,7 @@ pub fn matrix_sqrt_schur<F: MatPolyFloat + std::fmt::Debug>(
 pub fn matrix_log_schur<F: MatPolyFloat + std::fmt::Debug>(
     a: &ArrayView2<F>,
 ) -> LinalgResult<Array2<F>> {
-    let n = check_square(a, "matrix_log_schur")?;
-    let a_owned = a.to_owned();
-    let (t, q) = schur_decomp(&a_owned);
-
-    // Compute log of upper triangular T
-    let mut l = Array2::<F>::zeros((n, n));
-    for i in 0..n {
-        let tii = t[[i, i]];
-        if tii <= F::zero() {
-            return Err(LinalgError::DomainError(format!(
-                "matrix_log_schur: non-positive diagonal T[{i},{i}] = {:?}",
-                tii
-            )));
-        }
-        l[[i, i]] = tii.ln();
-    }
-    // Off-diagonal Parlett recurrence
-    for j in 1..n {
-        for i in (0..j).rev() {
-            let mut s = t[[i, j]];
-            for k in (i + 1)..j {
-                s -= l[[i, k]] * l[[k, j]];
-            }
-            let diff = t[[j, j]] - t[[i, i]];
-            if diff.abs() < F::epsilon() * F::from(1e4).unwrap_or(F::one()) {
-                // Confluent case: use derivative of log at t[i,i]
-                let tii = t[[i, i]];
-                if tii.abs() < F::epsilon() {
-                    l[[i, j]] = F::zero();
-                } else {
-                    l[[i, j]] = s / tii;
-                }
-            } else {
-                l[[i, j]] = s * (l[[j, j]] - l[[i, i]]) / diff;
-            }
-        }
-    }
-
-    // Back-transform: log(A) = Q * L * Q^T
-    let ql = matmul(&q, &l)?;
-    let qt = q.t().to_owned();
-    matmul(&ql, &qt)
+    kernel::evaluate(a, matrix_functions::logm)
 }
 
 // ---------------------------------------------------------------------------

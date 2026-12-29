@@ -3,11 +3,13 @@
 [![crates.io](https://img.shields.io/crates/v/scirs2.svg)](https://crates.io/crates/scirs2)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](../LICENSE)
 [![Documentation](https://img.shields.io/docsrs/scirs2)](https://docs.rs/scirs2)
-[![Version](https://img.shields.io/badge/version-0.6.7-green.svg)]()
+[![Version](https://img.shields.io/badge/version-0.6.8-green.svg)]()
 
 `scirs2` is the **all-in-one convenience meta-crate** for the SciRS2 scientific computing ecosystem. It re-exports the complete set of SciRS2 sub-crates through a unified interface, so you can depend on a single crate and enable only the domains you need via Cargo feature flags.
 
 If you prefer minimal compile times and finer dependency control, use the individual sub-crates directly (e.g., `scirs2-linalg`, `scirs2-stats`). If you want the full ecosystem available in one dependency, use this crate.
+
+**0.6.8:** the results of the crates that this one re-exports change: above all, `fft` and `ifft` without a length keep the length of the input, and wavelet coefficients stored with 0.6.7 or older must not be fed to the inverse transforms of 0.6.8. In this crate only the documentation changed. See CHANGELOG.md `[0.6.8]`.
 
 **v0.6.4:** resumes publishing after being skipped at 0.6.3 — this crate's optional `scirs2-wasm` dependency needed a resolvable `0.6.3` release that didn't exist (an `oxifft` wasm32 `compile_error!` blocked it), which blocked this meta-crate's own publish in turn. Both catch up together at 0.6.4.
 
@@ -19,30 +21,30 @@ Add the meta-crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-scirs2 = "0.6.7"
+scirs2 = "0.6.8"
 ```
 
 With only the sub-crates you need (recommended for production):
 
 ```toml
 [dependencies]
-scirs2 = { version = "0.6.7", default-features = false, features = ["linalg", "stats", "optimize"] }
+scirs2 = { version = "0.6.8", default-features = false, features = ["linalg", "stats", "optimize"] }
 ```
 
 For the complete ecosystem:
 
 ```toml
 [dependencies]
-scirs2 = { version = "0.6.7", features = ["full"] }
+scirs2 = { version = "0.6.8", features = ["full"] }
 ```
 
 Or depend on individual sub-crates directly for fastest compile times:
 
 ```toml
 [dependencies]
-scirs2-core     = "0.6.7"
-scirs2-linalg   = "0.6.7"
-scirs2-stats    = "0.6.7"
+scirs2-core     = "0.6.8"
+scirs2-linalg   = "0.6.8"
+scirs2-stats    = "0.6.8"
 ```
 
 ## Feature Flags
@@ -107,7 +109,7 @@ All sub-crates are accessible as top-level modules when their feature is enabled
 
 | Module path           | Feature flag   | Domain                             |
 |-----------------------|----------------|------------------------------------|
-| `scirs2::core`        | always         | Core utilities, SIMD, GPU, memory  |
+| `scirs2::error`, `validation`, `constants`, `utils` | always | From `scirs2-core`; for arrays, SIMD and GPU depend on `scirs2-core` itself |
 | `scirs2::linalg`      | `linalg`       | Linear algebra                     |
 | `scirs2::stats`       | `stats`        | Statistics and probability         |
 | `scirs2::integrate`   | `integrate`    | Numerical integration and ODEs     |
@@ -133,23 +135,25 @@ All sub-crates are accessible as top-level modules when their feature is enabled
 
 ## Quick Start Examples
 
+The examples use arrays and random numbers of `scirs2-core`, which has to be named in `Cargo.toml`, too.
+
 ### Linear Algebra + Statistics
 
 ```rust
 use scirs2::prelude::*;
-use ndarray::array;
+use scirs2_core::ndarray::array;
 
-fn main() -> CoreResult<()> {
-    // Matrix eigendecomposition (scirs2-linalg)
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Eigenvalues of a matrix (scirs2-linalg); they are complex numbers in general
     let a = array![[4.0_f64, 2.0], [1.0, 3.0]];
-    let eig = linalg::eigen::eig(&a)?;
-    println!("Eigenvalues: {:?}", eig.eigenvalues);
+    let (eigenvalues, _eigenvectors) = linalg::eig(&a.view(), None)?;
+    println!("Eigenvalues: {:.4}", eigenvalues); // 5 and 2
 
     // Normal distribution and sampling (scirs2-stats)
     let normal = stats::distributions::Normal::new(0.0_f64, 1.0)?;
+    println!("P(X < 1.96) = {:.4}", normal.cdf(1.96)); // 0.9750
     let samples = normal.rvs(1000)?;
-    let mean = stats::descriptive::mean(&samples.view())?;
-    println!("Sample mean: {:.4}", mean);
+    println!("Sample mean: {:.4}", stats::mean(&samples.view())?); // near 0
 
     Ok(())
 }
@@ -158,21 +162,19 @@ fn main() -> CoreResult<()> {
 ### Optimization + Special Functions
 
 ```rust
-use scirs2::{optimize, special};
+use scirs2::optimize::unconstrained::{minimize, Method};
+use scirs2::special::gamma;
+use scirs2_core::ndarray::ArrayView1;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Minimize the Rosenbrock function (scirs2-optimize)
-    let result = optimize::unconstrained::minimize(
-        |x: &[f64]| (1.0 - x[0]).powi(2) + 100.0 * (x[1] - x[0].powi(2)).powi(2),
-        &[0.0, 0.0],
-        "L-BFGS-B",
-        None,
-    )?;
-    println!("Minimum at: {:?}", result.x);
+    // Minimum of the Rosenbrock function (scirs2-optimize)
+    let rosenbrock =
+        |x: &ArrayView1<f64>| (1.0 - x[0]).powi(2) + 100.0 * (x[1] - x[0].powi(2)).powi(2);
+    let result = minimize(rosenbrock, &[-1.2, 1.0], Method::NewtonCG, None)?;
+    println!("Minimum at: {:.4}", result.x); // [1.0000, 1.0000]
 
     // Gamma function (scirs2-special)
-    let g5 = special::gamma::gamma(5.0_f64)?;
-    println!("Gamma(5) = {}", g5);  // 24.0
+    println!("Gamma(5) = {:.4}", gamma(5.0_f64)); // 24.0000
 
     Ok(())
 }
@@ -181,20 +183,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### Signal Processing + FFT
 
 ```rust
-use scirs2::{signal, fft};
-use ndarray::Array1;
+use scirs2::{fft, signal};
+use std::f64::consts::PI;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let t = Array1::linspace(0.0_f64, 1.0, 1024);
-    let sig = t.mapv(|ti| (2.0 * std::f64::consts::PI * 50.0 * ti).sin());
+    // One second with 1024 samples: a tone of 50 Hz and one of 300 Hz
+    let rate = 1024.0;
+    let tones: Vec<f64> = (0..1024)
+        .map(|i| i as f64 / rate)
+        .map(|t| (2.0 * PI * 50.0 * t).sin() + (2.0 * PI * 300.0 * t).sin())
+        .collect();
 
-    // Butterworth lowpass filter (scirs2-signal)
-    let sos = signal::filter::iirfilter(4, &[100.0], None, None, "butter", "low", 1024.0)?;
-    let filtered = signal::filter::sosfilt(&sos, sig.view())?;
+    // Butterworth lowpass filter at 100 Hz, as a fraction of half the rate (scirs2-signal)
+    let (b, a) = signal::filter::butter(4, 100.0 / (rate / 2.0), "lowpass")?;
+    let filtered = signal::filter::filtfilt(&b, &a, &tones)?;
 
-    // FFT of filtered signal (scirs2-fft)
-    let spectrum = fft::rfft(filtered.view())?;
-    println!("FFT output length: {}", spectrum.len());
+    // Spectrum before and after the filter; bin k belongs to k Hz (scirs2-fft)
+    for x in [&tones, &filtered] {
+        let spectrum = fft::rfft(x, None)?;
+        let amplitude = |k: usize| spectrum[k].norm() / 512.0;
+        println!("{} bins, 50 Hz: {:.3}, 300 Hz: {:.3}", spectrum.len(), amplitude(50), amplitude(300));
+    }
+    // 513 bins, 50 Hz: 1.000, 300 Hz: 1.000
+    // 513 bins, 50 Hz: 0.998, 300 Hz: 0.001
 
     Ok(())
 }
@@ -203,24 +214,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### Neural Network + Autograd
 
 ```rust
-use scirs2::{neural, autograd};
+// needs the features "neural" and "autograd" (or "ai")
+use scirs2::autograd::{self, tensor_ops as T};
+use scirs2::neural::layers::{Dense, Layer, Sequential};
+use scirs2::neural::losses::{Loss, MeanSquaredError};
+use scirs2_core::ndarray::array;
+use scirs2_core::random::{rngs::SmallRng, SeedableRng};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Build a feed-forward network (scirs2-neural)
-    let model = neural::Sequential::new()
-        .dense(784, 256)?
-        .relu()
-        .dense(256, 10)?
-        .softmax()?;
+    // A network that learns XOR (scirs2-neural)
+    let mut rng = SmallRng::seed_from_u64(42);
+    let mut model = Sequential::<f64>::new();
+    model.add(Dense::new(2, 8, Some("tanh"), &mut rng)?);
+    model.add(Dense::new(8, 1, None, &mut rng)?);
 
-    // Compute gradients via automatic differentiation (scirs2-autograd)
-    autograd::run(|ctx| {
-        let x = ctx.placeholder("x", &[1, 784]);
-        let logits = model.forward_autograd(ctx, x)?;
-        let loss = autograd::losses::cross_entropy(logits, &[3])?;
-        let grads = autograd::grad(&[loss], model.parameters())?;
-        println!("Gradient norms computed: {}", grads.len());
-        Ok(())
+    let x = array![[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]].into_dyn();
+    let y = array![[0.0], [1.0], [1.0], [0.0]].into_dyn();
+    let mse = MeanSquaredError::new();
+    for _ in 0..2000 {
+        let output = model.forward(&x)?;
+        model.backward(&x, &mse.backward(&output, &y)?)?;
+        model.update(0.1)?;
+    }
+    println!("{:.2}", model.forward(&x)?); // 0, 1, 1, 0
+
+    // The gradient of the sum of x^2 is 2 x (scirs2-autograd)
+    autograd::run(|ctx: &mut autograd::Context<f64>| {
+        let x = T::convert_to_tensor(array![1.0, 2.0, 3.0], ctx);
+        let loss = T::sum_all(x * x);
+        let gradient = T::grad(&[loss], &[x])[0];
+        println!("{}", gradient.eval(ctx)?); // [2, 4, 6]
+        Ok::<(), autograd::EvalError>(())
     })?;
 
     Ok(())

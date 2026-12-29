@@ -19,7 +19,7 @@ fn main() -> Result<()> {
     println!("Targets:\n{targets:?}");
     // Create neural network layers
     let mut rng = SmallRng::from_seed([42; 32]);
-    let mut hidden_layer = Dense::new(2, 4, Some("relu"), &mut rng)?;
+    let mut hidden_layer = Dense::new(2, 4, Some("tanh"), &mut rng)?;
     let mut output_layer = Dense::new(4, 1, None, &mut rng)?;
     // Create loss function
     let loss_fn = MeanSquaredError::new();

@@ -251,7 +251,7 @@ where
     F: Fn(&ArrayView1<f64>) -> f64 + Sync,
 {
     let n = x.len();
-    let eps = 1e-8;
+    let eps = crate::unconstrained::utils::second_difference_step(0.0);
 
     // For small problems, use sequential computation
     if n < options.min_parallel_size {

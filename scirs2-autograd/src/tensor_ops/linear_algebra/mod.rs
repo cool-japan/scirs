@@ -66,8 +66,7 @@ where
 ///
 /// # Examples
 ///
-/// ```ignore
-/// # tensordot needs further investigation for axes handling
+/// ```
 /// use scirs2_autograd as ag;
 /// use ag::tensor_ops::linear_algebra::tensordot;
 ///
@@ -424,11 +423,7 @@ pub fn eigenvalues<
 where
     A: AsRef<Tensor<'graph, F>> + Copy,
 {
-    let x = x.as_ref();
-    let g = x.graph();
-    Tensor::builder(g)
-        .append_input(x.as_ref(), false)
-        .build(crate::tensor_ops::eigen_ops::EigenvaluesOp)
+    crate::tensor_ops::eigen_ops::eigenvalues(x.as_ref())
 }
 
 /// Computes the eigenvalues and eigenvectors of a matrix.
@@ -548,7 +543,9 @@ where
     Tensor::builder(g)
         .append_input(a.as_ref(), false)
         .append_input(b.as_ref(), false)
-        .build(crate::tensor_ops::solver_ops::LinearSolveOp)
+        .build(crate::tensor_ops::solver_ops::SolveOp(
+            crate::tensor_ops::solver_ops::Equation::Linear,
+        ))
 }
 
 /// Computes least squares solution to Ax = b.
@@ -578,7 +575,9 @@ where
     Tensor::builder(g)
         .append_input(a.as_ref(), false)
         .append_input(b.as_ref(), false)
-        .build(crate::tensor_ops::solver_ops::LeastSquaresSolveOp)
+        .build(crate::tensor_ops::solver_ops::SolveOp(
+            crate::tensor_ops::solver_ops::Equation::LeastSquares,
+        ))
 }
 
 /// 2D convolution.
@@ -658,8 +657,8 @@ where
 ///
 /// where
 ///
-///   * `out_h` = `stride * (h - 1) - pad + filter_h`
-///   * `out_w` = `stride * (w - 1) - pad + filter_w`
+///   * `out_h` = `stride * (h - 1) - 2 * pad + filter_h`
+///   * `out_w` = `stride * (w - 1) - 2 * pad + filter_w`
 ///
 /// This function supports only f32 and f64.
 #[allow(dead_code)]

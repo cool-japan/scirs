@@ -3,7 +3,8 @@
 //!
 //! The dispatch logic is intentionally simple: a minimum array size threshold
 //! controls whether to attempt GPU execution. When `allow_gpu` is false (the
-//! default), all evaluation is performed on CPU regardless of array size.
+//! default), all evaluation is performed on CPU regardless of array size. The
+//! shaders compute in single precision, so that a GPU gives about six digits.
 //!
 //! # Example
 //!
@@ -22,7 +23,7 @@
 pub struct GpuDispatchConfig {
     /// Minimum array size to trigger GPU execution.
     pub min_gpu_size: usize,
-    /// Use GPU if available; always use CPU if false.
+    /// Use GPU if available, in single precision; always use CPU if false.
     pub allow_gpu: bool,
 }
 

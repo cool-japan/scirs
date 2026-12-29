@@ -251,91 +251,45 @@ fn take_cols<F: Float>(a: &Array2<F>, start: usize, end: usize) -> Array2<F> {
     out
 }
 
-/// Slice rows `rows` from a 2D array.
-fn take_rows<F: Float>(a: &Array2<F>, start: usize, end: usize) -> Array2<F> {
-    let ncols = a.ncols();
-    let k = end - start;
-    let mut out = Array2::<F>::zeros((k, ncols));
-    for (ii, i) in (start..end).enumerate() {
-        for j in 0..ncols {
-            out[[ii, j]] = a[[i, j]];
-        }
-    }
-    out
-}
-
-/// QR backward pass for `A = Q · R` (thin QR, Q m×k, R k×n, m ≥ k = n).
+/// QR backward pass for `A = Q R` with `k = min(m, n)`, `Q` of the shape `(m, k)` and `R` of `(k, n)`.
 ///
-/// Upstream gradients:
-/// - `grad_q` (m×k) — cotangent of Q_thin
-/// - `grad_r` (k×n) — cotangent of R_thin
+/// `grad_q` and `grad_r` are the gradients of the two factors; the result is that of `A`.
 ///
-/// Returns `dA` of shape `m × n`.
+/// For `n ≤ m` (Walter and Lehmann, "Algorithmic differentiation of linear algebra functions"):
 ///
-/// Thin formula (Giles 2008 §2.3 / Townsend 2016):
-///   M  =  R_thin · dR_thinᵀ − dQ_thinᵀ · Q_thin    (k × k, antisymmetric part)
-///   S  =  copyltu(M)  =  tril(M) + tril(M)ᵀ − diag(M)   (symmetrise using lower triangle)
-///   dA =  (dQ_thin + Q_thin · S) · R_thin⁻ᵀ
+/// ```text
+///   M  = R dRᵀ − dQᵀ Q
+///   dA = (dQ + Q copyltu(M)) R⁻ᵀ      copyltu: the lower triangle, reflected to the upper one
+/// ```
 ///
-/// Note: there is NO (I − QQᵀ) projection in the thin-QR formula.
+/// A wide matrix is `A = (X Y)`, `R = (U V)`. The first columns alone determine `X = Q U`, and
+/// `V = Qᵀ Y` depends on them through `Q`: with `dQ' = dQ + Y dVᵀ` the formula gives `dX`, and
+/// `dY = Q dV`.
 pub fn qr_backward<F: Float>(
     q: &Array2<F>,
     r: &Array2<F>,
     grad_q: &Array2<F>,
     grad_r: &Array2<F>,
 ) -> Array2<F> {
-    // Support both thin-QR (q: m×k, r: k×n) and full-QR (q: m×m, r: m×n).
-    // k = min(m, cols_of_q); we restrict to the thin part.
-    let k = q.ncols().min(r.nrows()); // number of Q columns / R rows used
-    let _n = r.ncols(); // columns of A (unused explicitly; keep for clarity)
+    let (k, n) = r.dim();
+    let grad_r = keep_upper(grad_r);
+    let u = take_cols(r, 0, k);
+    let grad_u = take_cols(&grad_r, 0, k);
+    let grad_v = take_cols(&grad_r, k, n);
+    let y = q.dot(&take_cols(r, k, n));
+    let grad_q = grad_q + &y.dot(&grad_v.t());
 
-    // Mask dR to upper triangle of its top-k×k block; extra rows ignored.
-    let grad_r_top = keep_upper(&take_rows(grad_r, 0, k));
-    let r_top = take_rows(r, 0, k); // k × n  (already upper triangular above diagonal)
-    let r_sq = take_cols(&r_top, 0, k); // k × k  (square upper-triangular block)
-    let q_thin = take_cols(q, 0, k); // m × k
-    let grad_q_thin = take_cols(grad_q, 0, k); // m × k
-
-    let rt_sq = r_sq.t().to_owned(); // k × k  lower triangular
-
-    // M = R_sq · dR_topᵀ[:k,:k]  -  dQ_thinᵀ · Q_thin   (k × k)
-    let dr_top_sq = take_cols(&grad_r_top, 0, k); // k × k
-    let r_drt = r_sq.dot(&dr_top_sq.t().to_owned()); // k × k
-    let dqt_q = grad_q_thin.t().to_owned().dot(&q_thin); // k × k
-    let m_mat = &r_drt - &dqt_q; // k × k
-
-    // S = copyltu(M): symmetrise by copying the lower triangle to the upper.
-    // S[i,j] = M[i,j] if i >= j  else  M[j,i]
-    let mut s = Array2::<F>::zeros((k, k));
-    for i in 0..k {
-        for j in 0..k {
-            s[[i, j]] = if i >= j { m_mat[[i, j]] } else { m_mat[[j, i]] };
+    let m = u.dot(&grad_u.t()) - grad_q.t().dot(q);
+    let s = Array2::from_shape_fn((k, k), |(i, j)| m[[i.max(j), i.min(j)]]);
+    let grad_x = right_solve_lower(&(&grad_q + &q.dot(&s)), &u.t().to_owned());
+    let grad_y = q.dot(&grad_v);
+    Array2::from_shape_fn((q.nrows(), n), |(i, j)| {
+        if j < k {
+            grad_x[[i, j]]
+        } else {
+            grad_y[[i, j - k]]
         }
-    }
-
-    // inner = dQ_thin + Q_thin · S   (m × k)
-    // There is NO (I - QQᵀ) projection for the thin-QR formula.
-    let q_s = q_thin.dot(&s); // m × k
-    let inner = &grad_q_thin + &q_s; // m × k
-
-    // dA (m × n) = inner · R_sq⁻ᵀ  padded with zeros for extra columns.
-    // First solve inner (m×k) with R_sq (k×k) giving m×k.
-    let da_thin = right_solve_lower(&inner, &rt_sq); // m × k
-
-    // If A has more columns than k (wide matrix, k < n), fill extra cols with zeros.
-    let n = r.ncols();
-    if n <= k {
-        da_thin
-    } else {
-        let m = q.nrows();
-        let mut da = Array2::<F>::zeros((m, n));
-        for i in 0..m {
-            for j in 0..k {
-                da[[i, j]] = da_thin[[i, j]];
-            }
-        }
-        da
-    }
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

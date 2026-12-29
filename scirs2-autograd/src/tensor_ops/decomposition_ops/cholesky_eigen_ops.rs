@@ -3,7 +3,6 @@
 use crate::op::{ComputeContext, GradientContext, Op, OpError};
 use crate::tensor::Tensor;
 use crate::tensor_ops::convert_to_tensor;
-use crate::tensor_ops::decomposition_backward::cholesky_backward;
 use crate::tensor_ops::matrix_calculus::{self, MatrixFnKind, MatrixFnVjpOp};
 use crate::Float;
 use scirs2_core::ndarray::{Array1, Array2, Ix2};
@@ -94,95 +93,12 @@ impl<F: Float> Op<F> for CholeskyOp {
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        // Murray (2016) Cholesky backward:
-        //   phi(Lᵀ · dL)  then  dA = ½ L⁻ᵀ (phi + phiᵀ) L⁻¹
-        let gy = ctx.output_grad();
-        let output = ctx.output(); // forward output = L (lower triangular factor)
-        let g = ctx.graph();
-
-        let l_array = match output.eval(g) {
-            Ok(arr) => arr,
-            Err(_) => {
-                ctx.append_input_grad(0, None);
-                return;
-            }
-        };
-
-        let grad_l_array = match gy.eval(g) {
-            Ok(arr) => arr,
-            Err(_) => {
-                ctx.append_input_grad(0, None);
-                return;
-            }
-        };
-
-        match (
-            l_array.view().into_dimensionality::<Ix2>(),
-            grad_l_array.view().into_dimensionality::<Ix2>(),
-        ) {
-            (Ok(l_2d), Ok(grad_l_2d)) => {
-                let l_owned = l_2d.to_owned();
-                let grad_l_owned = grad_l_2d.to_owned();
-                let grad_a = cholesky_backward(&l_owned, &grad_l_owned);
-                let grad_tensor = convert_to_tensor(grad_a.into_dyn(), g);
-                ctx.append_input_grad(0, Some(grad_tensor));
-            }
-            _ => {
-                ctx.append_input_grad(0, None);
-            }
-        }
+        let gx = Tensor::builder(ctx.graph())
+            .append_input(ctx.input(0), false)
+            .append_input(ctx.output_grad(), false)
+            .build(super::backward_ops::CholeskyBackwardOp);
+        ctx.append_input_grad(0, Some(gx));
     }
-}
-
-/// Compute gradient for Cholesky decomposition
-#[allow(dead_code)]
-pub(crate) fn compute_cholesky_gradient<F: Float>(
-    input: &scirs2_core::ndarray::ArrayView2<F>,
-    grad_output: &scirs2_core::ndarray::ArrayView2<F>,
-) -> Array2<F> {
-    let n = input.shape()[0];
-    let mut grad_input = Array2::<F>::zeros((n, n));
-
-    // Compute L from input (re-run Cholesky)
-    let mut l = Array2::<F>::zeros((n, n));
-
-    for i in 0..n {
-        for j in 0..=i {
-            if i == j {
-                let mut sum = F::zero();
-                for k in 0..j {
-                    sum += l[[j, k]] * l[[j, k]];
-                }
-                let diag_val = input[[j, j]] - sum;
-                if diag_val > F::zero() {
-                    l[[j, j]] = diag_val.sqrt();
-                }
-            } else {
-                let mut sum = F::zero();
-                for k in 0..j {
-                    sum += l[[i, k]] * l[[j, k]];
-                }
-                if l[[j, j]] != F::zero() {
-                    l[[i, j]] = (input[[i, j]] - sum) / l[[j, j]];
-                }
-            }
-        }
-    }
-
-    // Simplified gradient computation
-    // For A = L * L^T, if dL is the gradient w.r.t L, then dA = dL * L^T + L * dL^T
-    // This is a simplified version assuming grad_output represents dL
-    for i in 0..n {
-        for j in 0..n {
-            // Symmetrize the gradient since Cholesky input should be symmetric
-            grad_input[[i, j]] = grad_output[[i.min(j), j.min(i)]];
-        }
-    }
-
-    // Suppress unused variable — L is computed but only used for gradient shape
-    let _ = l;
-
-    grad_input
 }
 
 /// Cholesky decomposition of a positive definite matrix.
@@ -222,34 +138,16 @@ impl<F: Float + scirs2_core::ndarray::ScalarOperand> Op<F> for SymmetricEigenOp 
             ));
         }
 
-        let n = shape[0];
-
         let input_2d = input
             .view()
             .into_dimensionality::<Ix2>()
             .map_err(|_| OpError::IncompatibleShape("Failed to convert to 2D array".into()))?;
 
-        // Check if matrix is symmetric.  The tolerance is *relative* to the magnitude of
-        // the matrix: an absolute `1e-10` rejects a perfectly symmetric matrix whose
-        // entries are large enough that `a_ij - a_ji` cannot round to less than that.
-        let magnitude = input_2d.iter().fold(F::zero(), |acc, &v| {
-            let m = v.abs();
-            if m > acc {
-                m
-            } else {
-                acc
-            }
-        });
-        let symmetry_tolerance = F::from(1e-10).unwrap_or(F::epsilon()) * (F::one() + magnitude);
-        for i in 0..n {
-            for j in (i + 1)..n {
-                let diff = (input_2d[[i, j]] - input_2d[[j, i]]).abs();
-                if diff > symmetry_tolerance {
-                    return Err(OpError::Other(
-                        "Matrix is not symmetric for eigendecomposition".into(),
-                    ));
-                }
-            }
+        // The tolerance is relative to the largest element of the matrix.
+        if !matrix_calculus::is_symmetric(&input_2d) {
+            return Err(OpError::Other(
+                "Matrix is not symmetric for eigendecomposition".into(),
+            ));
         }
 
         // A single cyclic-Jacobi path for every size.  Special-casing `n == 1` / `n == 2`

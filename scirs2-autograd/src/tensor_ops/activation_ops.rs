@@ -194,8 +194,10 @@ impl<T: Float> op::Op<T> for EluGrad<T> {
     }
 
     fn grad<'a, 'g>(&self, ctx: &mut crate::op::GradientContext<'a, 'g, T>) {
-        ctx.append_input_grad(0, None);
-        ctx.append_input_grad(1, None);
+        crate::tensor_ops::matrix_calculus::append_unsupported_grad(
+            ctx,
+            "elu: differentiation of the second order is not implemented".into(),
+        );
     }
 }
 
@@ -451,10 +453,10 @@ impl<T: Float> op::Op<T> for LearnableELUGradGrad<T> {
     }
 
     fn grad<'a, 'g>(&self, ctx: &mut crate::op::GradientContext<'a, 'g, T>) {
-        // Third-order gradients not required; stop the chain.
-        ctx.append_input_grad(0, None);
-        ctx.append_input_grad(1, None);
-        ctx.append_input_grad(2, None);
+        crate::tensor_ops::matrix_calculus::append_unsupported_grad(
+            ctx,
+            "learnable_elu: differentiation of the third order is not implemented".into(),
+        );
     }
 }
 
@@ -495,9 +497,10 @@ impl<T: Float> op::Op<T> for LearnableSwishGradGrad<T> {
     }
 
     fn grad<'a, 'g>(&self, ctx: &mut crate::op::GradientContext<'a, 'g, T>) {
-        ctx.append_input_grad(0, None);
-        ctx.append_input_grad(1, None);
-        ctx.append_input_grad(2, None);
+        crate::tensor_ops::matrix_calculus::append_unsupported_grad(
+            ctx,
+            "learnable_swish: differentiation of the third order is not implemented".into(),
+        );
     }
 }
 
@@ -546,9 +549,10 @@ impl<T: Float> op::Op<T> for AdaptiveActivationGradGrad<T> {
     }
 
     fn grad<'a, 'g>(&self, ctx: &mut crate::op::GradientContext<'a, 'g, T>) {
-        ctx.append_input_grad(0, None);
-        ctx.append_input_grad(1, None);
-        ctx.append_input_grad(2, None);
+        crate::tensor_ops::matrix_calculus::append_unsupported_grad(
+            ctx,
+            "adaptive_activation: differentiation of the third order is not implemented".into(),
+        );
     }
 }
 

@@ -134,7 +134,9 @@ where
 /// # Arguments
 ///
 /// * `input` - Input data array
-/// * `n` - Length of the output (optional)
+/// * `n` - Length of the output (optional): the input is cut or filled up with zeros at its end to this
+///   length. `None` means the length of the input, which may be any number, primes included;
+///   [`next_fast_len`](crate::next_fast_len) gives lengths that are faster.
 ///
 /// # Returns
 ///
@@ -166,9 +168,9 @@ where
         return Err(FFTError::ValueError("Input cannot be empty".to_string()));
     }
 
-    // Determine the FFT size (n or next power of 2 if n is None)
+    // Determine the FFT size (n, or the length of the input if n is None)
     let input_len = input.len();
-    let fft_size = n.unwrap_or_else(|| input_len.next_power_of_two());
+    let fft_size = n.unwrap_or(input_len);
 
     // Convert _input to complex numbers
     let mut data = to_complex(input)?;
@@ -241,7 +243,9 @@ where
 /// # Arguments
 ///
 /// * `input` - Input data array
-/// * `n` - Length of the output (optional)
+/// * `n` - Length of the output (optional): the input is cut or filled up with zeros at its end to this
+///   length. `None` means the length of the input, which may be any number, primes included;
+///   [`next_fast_len`](crate::next_fast_len) gives lengths that are faster.
 ///
 /// # Returns
 ///
@@ -281,7 +285,7 @@ where
 
     // Determine the FFT size
     let input_len = input.len();
-    let fft_size = n.unwrap_or_else(|| input_len.next_power_of_two());
+    let fft_size = n.unwrap_or(input_len);
 
     // Convert _input to complex numbers
     let mut data = to_complex(input)?;

@@ -247,6 +247,23 @@ pub fn expm_nilpotent_2x2(m: &[[LoweredOp; 2]; 2], degree: usize) -> [[LoweredOp
 // General 2×2 — Cayley–Hamilton mean-shift
 // ---------------------------------------------------------------------------
 
+/// `cosh(δ)` and `sinh(δ) / δ` as functions of `δ²`, which may be negative or zero
+fn cosh_and_sinh_quotient(square: f64) -> (f64, f64) {
+    if square.abs() < 1e-3 {
+        // the next terms are below 1e-15 / 10! and 1e-15 / 11!
+        let series = |a: f64, b: f64, c: f64, d: f64| {
+            1.0 + square / a * (1.0 + square / b * (1.0 + square / c * (1.0 + square / d)))
+        };
+        return (series(2.0, 12.0, 30.0, 56.0), series(6.0, 20.0, 42.0, 72.0));
+    }
+    let delta = square.abs().sqrt();
+    if square > 0.0 {
+        (delta.cosh(), delta.sinh() / delta)
+    } else {
+        (delta.cos(), delta.sin() / delta)
+    }
+}
+
 /// Compute the matrix exponential of a general **2×2 symbolic matrix** using
 /// the Cayley–Hamilton mean-shift formula.
 ///
@@ -259,10 +276,10 @@ pub fn expm_nilpotent_2x2(m: &[[LoweredOp; 2]; 2], degree: usize) -> [[LoweredOp
 /// where `t = (m00 + m11)/2`, `M' = M − tI`, and
 /// `δ = sqrt(m'01·m'10 − m'00·m'11)`.
 ///
-/// When `δ = 0` (i.e. `M'` is the zero matrix), the formula degenerates to
-/// `exp(t)·I`. A fast path handles this case directly; otherwise all output
-/// entries are canonicalized so that `Mul(Const(0), sinh_δ_over_δ)` subtrees
-/// fold away and the expression remains well-behaved at `δ = 0`.
+/// If `M'` is the zero matrix, the result is `exp(t)·I`. If `t` and `δ²` are constants, the
+/// result is right for every sign of `δ²` (`cos` and `sin` for a negative one, the limit for
+/// zero). Otherwise the expression contains `sqrt(δ²)` and has a real value only where
+/// `δ² > 0`, that is where the matrix has two different real eigenvalues.
 pub fn expm_2x2(m: &[[LoweredOp; 2]; 2]) -> [[LoweredOp; 2]; 2] {
     // t = (m00 + m11) / 2
     let trace_sum = add2(m[0][0].clone(), m[1][1].clone());
@@ -288,6 +305,20 @@ pub fn expm_2x2(m: &[[LoweredOp; 2]; 2]) -> [[LoweredOp; 2]; 2] {
         mul2(mp[0][1].clone(), mp[1][0].clone()),
         mul2(mp[0][0].clone(), mp[1][1].clone()),
     );
+
+    // For constants the sign of δ² is known, and with it the real form of the functions.
+    if let (LoweredOp::Const(t), LoweredOp::Const(d)) = (canon(t.clone()), canon(delta_sq.clone()))
+    {
+        let (even, odd) = cosh_and_sinh_quotient(d);
+        let entry = |i: usize, j: usize| -> LoweredOp {
+            let diagonal = if i == j { even } else { 0.0 };
+            canon(mul2(
+                c(t.exp()),
+                add2(c(diagonal), mul2(c(odd), mp[i][j].clone())),
+            ))
+        };
+        return [[entry(0, 0), entry(0, 1)], [entry(1, 0), entry(1, 1)]];
+    }
 
     // δ = sqrt(δ²)
     let delta = sqrt1(delta_sq);

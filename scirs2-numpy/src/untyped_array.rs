@@ -25,8 +25,8 @@ use crate::npyffi;
 /// ```
 /// # use pyo3::prelude::*;
 /// use pyo3::exceptions::PyTypeError;
-/// use numpy::{Element, PyUntypedArray, PyArray1, dtype};
-/// use numpy::{PyUntypedArrayMethods, PyArrayMethods, PyArrayDescrMethods};
+/// use scirs2_numpy::{Element, PyUntypedArray, PyArray1, dtype};
+/// use scirs2_numpy::{PyUntypedArrayMethods, PyArrayMethods, PyArrayDescrMethods};
 ///
 /// #[pyfunction]
 /// fn entry_point(py: Python<'_>, array: &Bound<'_, PyUntypedArray>) -> PyResult<()> {
@@ -84,8 +84,8 @@ pub trait PyUntypedArrayMethods<'py>: Sealed {
     /// # Example
     ///
     /// ```
-    /// use numpy::prelude::*;
-    /// use numpy::{dtype, PyArray};
+    /// use scirs2_numpy::prelude::*;
+    /// use scirs2_numpy::{dtype, PyArray};
     /// use pyo3::Python;
     ///
     /// Python::attach(|py| {
@@ -105,7 +105,7 @@ pub trait PyUntypedArrayMethods<'py>: Sealed {
     /// # Example
     ///
     /// ```
-    /// use numpy::{PyArray1, PyUntypedArrayMethods};
+    /// use scirs2_numpy::{PyArray1, PyUntypedArrayMethods};
     /// use pyo3::{types::{IntoPyDict, PyAnyMethods}, Python, ffi::c_str};
     ///
     /// # fn main() -> pyo3::PyResult<()> {
@@ -147,7 +147,7 @@ pub trait PyUntypedArrayMethods<'py>: Sealed {
     /// # Example
     ///
     /// ```
-    /// use numpy::{PyArray3, PyUntypedArrayMethods};
+    /// use scirs2_numpy::{PyArray3, PyUntypedArrayMethods};
     /// use pyo3::Python;
     ///
     /// Python::attach(|py| {
@@ -171,7 +171,7 @@ pub trait PyUntypedArrayMethods<'py>: Sealed {
     /// # Example
     ///
     /// ```
-    /// use numpy::{PyArray3, PyUntypedArrayMethods};
+    /// use scirs2_numpy::{PyArray3, PyUntypedArrayMethods};
     /// use pyo3::Python;
     ///
     /// Python::attach(|py| {
@@ -203,7 +203,7 @@ pub trait PyUntypedArrayMethods<'py>: Sealed {
     /// # Example
     ///
     /// ```
-    /// use numpy::{PyArray3, PyUntypedArrayMethods};
+    /// use scirs2_numpy::{PyArray3, PyUntypedArrayMethods};
     /// use pyo3::Python;
     ///
     /// Python::attach(|py| {

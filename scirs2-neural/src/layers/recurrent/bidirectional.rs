@@ -1,7 +1,7 @@
 //! Bidirectional wrapper for recurrent layers
 
 use crate::error::{NeuralError, Result};
-use crate::layers::Layer;
+use crate::layers::{set_params_of, Layer};
 use scirs2_core::ndarray::{concatenate, Array, Axis, IxDyn, ScalarOperand};
 use scirs2_core::numeric::{Float, NumAssign};
 use std::fmt::Debug;
@@ -237,6 +237,12 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
         let mut params = self.forward_layer.params();
         params.extend(self.backward_layer.params());
         params
+    }
+
+    fn set_params(&mut self, params: &[Array<F, IxDyn>]) -> Result<()> {
+        let parts: [&mut dyn Layer<F>; 2] =
+            [self.forward_layer.as_mut(), self.backward_layer.as_mut()];
+        set_params_of(parts, params)
     }
 
     fn gradients(&self) -> Vec<Array<F, IxDyn>> {

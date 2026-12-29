@@ -5,7 +5,6 @@ use crate::error::{NeuralError, Result};
 use crate::layers::Layer;
 use scirs2_core::ndarray::{Array, Axis, IxDyn, ScalarOperand};
 use scirs2_core::numeric::{Float, NumAssign};
-use scirs2_core::simd_ops::SimdUnifiedOps;
 use std::fmt::Debug;
 
 /// Softmax activation function.
@@ -45,68 +44,63 @@ impl Default for Softmax {
     }
 }
 
+/// Softmax along one axis: `exp(x) / sum(exp(x))` for each lane of the axis
+pub(crate) fn softmax_along<F: Float>(
+    input: &Array<F, IxDyn>,
+    axis: usize,
+) -> Result<Array<F, IxDyn>> {
+    if axis >= input.ndim() {
+        return Err(NeuralError::InferenceError(format!(
+            "Softmax axis {axis} is out of bounds for input with {} dimensions",
+            input.ndim()
+        )));
+    }
+    let mut output = input.clone();
+    for mut lane in output.lanes_mut(Axis(axis)) {
+        // Without the largest value exp would overflow
+        let largest = lane.fold(F::neg_infinity(), |largest, &x| largest.max(x));
+        lane.mapv_inplace(|x| (x - largest).exp());
+        let sum = lane.fold(F::zero(), |sum, &x| sum + x);
+        lane.mapv_inplace(|x| x / sum);
+    }
+    Ok(output)
+}
+
+/// Gradient of a loss with respect to the input of a softmax: `s (g - sum(g s))` for each lane of
+/// the axis, with the output `s` of the softmax and the gradient `g` with respect to it
+pub(crate) fn softmax_gradient<F: Float>(
+    grad_output: &Array<F, IxDyn>,
+    output: &Array<F, IxDyn>,
+    axis: usize,
+) -> Result<Array<F, IxDyn>> {
+    if axis >= output.ndim() || grad_output.shape() != output.shape() {
+        return Err(NeuralError::InferenceError(format!(
+            "Softmax along axis {axis}: gradient of the shape {:?} for an output of the shape {:?}",
+            grad_output.shape(),
+            output.shape()
+        )));
+    }
+    let mut gradient = output.clone();
+    for (mut lane, given) in gradient
+        .lanes_mut(Axis(axis))
+        .into_iter()
+        .zip(grad_output.lanes(Axis(axis)))
+    {
+        let mean = lane
+            .iter()
+            .zip(given)
+            .fold(F::zero(), |sum, (&s, &g)| sum + s * g);
+        lane.zip_mut_with(&given, |s, &g| *s = *s * (g - mean));
+    }
+    Ok(gradient)
+}
+
 impl<F: Float + Debug + NumAssign> Activation<F> for Softmax {
     fn forward(
         &self,
         input: &Array<F, scirs2_core::ndarray::IxDyn>,
     ) -> Result<Array<F, scirs2_core::ndarray::IxDyn>> {
-        if input.ndim() <= self.axis {
-            return Err(NeuralError::InferenceError(format!(
-                "Softmax axis {} is out of bounds for input with {} dimensions",
-                self.axis,
-                input.ndim()
-            )));
-        }
-
-        // Special case for 1D arrays
-        if input.ndim() == 1 && self.axis == 0 {
-            // Generic softmax implementation for 1D arrays
-            // Find max for numerical stability
-            let max_val = input.fold(F::neg_infinity(), |a, &b| a.max(b));
-            // Compute exp(x - max)
-            let mut output = input.clone();
-            for val in output.iter_mut() {
-                *val = (*val - max_val).exp();
-            }
-            // Compute sum
-            let sum = output.fold(F::zero(), |a, &b| a + b);
-            // Normalize
-            for val in output.iter_mut() {
-                *val /= sum;
-            }
-            return Ok(output);
-        }
-
-        // General case for multi-dimensional arrays
-        // Numerical stability: subtract the maximum value to avoid overflow
-        let max_vals = input.map_axis(Axis(self.axis), |view| {
-            view.fold(F::neg_infinity(), |a, &b| a.max(b))
-        });
-
-        let mut output = input.clone();
-
-        // Apply exp(x - max) for numerical stability
-        for (mut out_subview, &max_val) in
-            output.axis_iter_mut(Axis(self.axis)).zip(max_vals.iter())
-        {
-            for val in out_subview.iter_mut() {
-                *val = (*val - max_val).exp();
-            }
-        }
-
-        // Calculate sum of exp(x - max) for each sample
-        let sum_vals = output.map_axis(Axis(self.axis), |view| view.fold(F::zero(), |a, &b| a + b));
-
-        // Normalize to get softmax values
-        for (mut out_subview, &sum_val) in
-            output.axis_iter_mut(Axis(self.axis)).zip(sum_vals.iter())
-        {
-            for val in out_subview.iter_mut() {
-                *val /= sum_val;
-            }
-        }
-
-        Ok(output)
+        softmax_along(input, self.axis)
     }
 
     fn backward(
@@ -114,43 +108,7 @@ impl<F: Float + Debug + NumAssign> Activation<F> for Softmax {
         grad_output: &Array<F, scirs2_core::ndarray::IxDyn>,
         output: &Array<F, scirs2_core::ndarray::IxDyn>,
     ) -> Result<Array<F, scirs2_core::ndarray::IxDyn>> {
-        // Softmax backward pass: grad_input = softmax * (grad_output - sum(grad_output * softmax))
-        // This implements the full Jacobian-vector product for softmax
-
-        if output.ndim() == 1 && self.axis == 0 {
-            // Compute dot product of grad_output and output (softmax values)
-            let dot_product = grad_output
-                .iter()
-                .zip(output.iter())
-                .map(|(&g, &s)| g * s)
-                .fold(F::zero(), |a, b| a + b);
-
-            // Compute gradient: s * (grad_output - dot_product)
-            let grad_input = output
-                .iter()
-                .zip(grad_output.iter())
-                .map(|(&s, &g)| s * (g - dot_product))
-                .collect::<Vec<_>>();
-
-            return Ok(Array::from_vec(grad_input).into_dyn());
-        }
-
-        // Multi-dimensional case
-        // Compute sum(grad_output * softmax) along the softmax axis
-        let weighted_sum = (grad_output * output).sum_axis(Axis(self.axis));
-
-        // Broadcast the weighted sum back to original shape
-        let mut sumshape = output.shape().to_vec();
-        sumshape[self.axis] = 1;
-        let weighted_sum_reshaped = weighted_sum.into_shape_with_order(sumshape)?;
-        let weighted_sum_broadcast = weighted_sum_reshaped
-            .broadcast(output.shape())
-            .expect("Operation failed");
-
-        // Compute gradient: softmax * (grad_output - weighted_sum)
-        let grad_input = output * (grad_output - &weighted_sum_broadcast);
-
-        Ok(grad_input)
+        softmax_gradient(grad_output, output, self.axis)
     }
 }
 

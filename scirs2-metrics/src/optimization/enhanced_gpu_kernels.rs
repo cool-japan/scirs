@@ -1081,7 +1081,6 @@ var<workgroup> local_y: array<f32, {workgroup_size}>;
 var<workgroup> local_results: array<f32, {workgroup_size}>;
 
 @compute @workgroup_size({workgroup_size}, 1, 1)
-#[allow(dead_code)]
 fn compute_correlation(@builtin(local_invocation_id) local_id: vec3<u32>,
                       @builtin(global_invocation_id) global_id: vec3<u32>,
                       @builtin(workgroup_id) workgroup_id: vec3<u32>) {{

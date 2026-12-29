@@ -3,10 +3,12 @@
 [![crates.io](https://img.shields.io/crates/v/scirs2-transform.svg)](https://crates.io/crates/scirs2-transform)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](../LICENSE)
 [![Documentation](https://img.shields.io/docsrs/scirs2-transform)](https://docs.rs/scirs2-transform)
-[![Version](https://img.shields.io/badge/version-0.6.7-green)]()
+[![Version](https://img.shields.io/badge/version-0.6.8-green)]()
 [![Status](https://img.shields.io/badge/status-partial-yellow)]()
 
 Data transformation, dimensionality reduction, and feature engineering library for machine learning in Rust, part of the [SciRS2](https://github.com/cool-japan/scirs) scientific computing ecosystem.
+
+**0.6.8:** `FourierFeatures` returns the components of the signal itself (it was padded with zeros), and `EnhancedPCA` is repaired. Known issue: the wavelet transforms of this crate cannot be inverted; use those of `scirs2-signal`. See CHANGELOG.md `[0.6.8]`.
 
 **0.6.7:** `TSNE`, `KernelPCA` (with `inverse_transform` and `auto_select_gamma`) and `trustworthiness` returned wrong results; repaired and compared with scikit-learn. See CHANGELOG.md `[0.6.7]`.
 
@@ -14,7 +16,7 @@ Data transformation, dimensionality reduction, and feature engineering library f
 
 ## Overview
 
-`scirs2-transform` provides comprehensive data preprocessing and transformation utilities following scikit-learn's `fit` / `transform` / `fit_transform` API pattern. Past releases carried forward the full suite of UMAP, Barnes-Hut t-SNE, persistent homology / TDA, metric learning, kernel methods, optimal transport, and advanced NMF variants introduced earlier in the v0.4.x line.
+`scirs2-transform` provides comprehensive data preprocessing and transformation utilities following scikit-learn's `fit` / `transform` / `fit_transform` API pattern. It includes UMAP, Barnes-Hut t-SNE, kernel PCA, persistent homology, unbalanced optimal transport and drift detection.
 
 ## Features
 
@@ -44,59 +46,39 @@ Data transformation, dimensionality reduction, and feature engineering library f
 - Isomap (geodesic-distance manifold learning)
 - Locally Linear Embedding (LLE)
 - Kernel PCA (RBF, polynomial, sigmoid kernels)
-- Probabilistic PCA (PPCA)
-- Factor analysis
+- Factor analysis with varimax and promax rotation
+- Diffusion maps, Laplacian eigenmaps, spectral embedding
 
-### Independent Component Analysis
-- FastICA (fixed-point iteration)
-- Spatial ICA
-- Infomax ICA
+### Non-Negative Matrix Factorization (NMF)
 
-### Non-Negative Matrix Factorization (NMF) Variants
-- Standard NMF (multiplicative update rules)
-- Sparse NMF
-- Convex NMF
-- Semi-NMF
-- Online NMF for streaming data
+- NMF with multiplicative update rules
 
-### Sparse PCA and Dictionary Learning
-- Sparse PCA via LASSO-based encoding
-- Dictionary learning (K-SVD style)
-- Sparse coding and reconstruction
+### Dictionary Learning
 
-### Metric Learning
-- Mahalanobis distance learning
-- LMNN (Large Margin Nearest Neighbor)
-- NCA (Neighborhood Components Analysis)
-- Metric learning extensions (`metric_learning_ext/`)
+- Dictionary learning (`DictionaryLearning`)
+
+### Alignment
+
+- Orthogonal and generalized Procrustes alignment (`alignment`)
 
 ### Kernel Methods
-- Kernel PCA with multiple kernels
-- Deep kernel learning
-- Random Fourier Features (RFF) for large-scale kernel approximation
-- Orthogonal Random Features (ORF)
-- Nystrom approximation
+
+- Kernel PCA with several kernels, pre-images and choice of gamma
+- Kernel ridge regression
+- Gram matrices, centering, kernel alignment
 
 ### Optimal Transport
-- Wasserstein distance computation
-- Sinkhorn-Knopp regularized OT
-- Sliced Wasserstein distance
-- OT-based domain adaptation
+
+- Sinkhorn iterations, stabilized in the log domain (`tda::sinkhorn_log_stabilized`)
+- Unbalanced optimal transport (`ot::unbalanced_sinkhorn`)
+- One-dimensional Wasserstein distance (`drift::wasserstein_distance_1d`)
 
 ### Topological Data Analysis (TDA)
 - Vietoris-Rips complex construction
 - Persistent homology computation (Betti numbers, persistence diagrams)
-- Persistence landscape features
-- Topological feature vectorization
-- Persistent diagram analysis
-
-### Archetypal Analysis
-- Archetypal analysis (convex hull vertex finding)
-- Simplex-based data representation
-
-### Autoencoder-Based Reduction
-- Linear autoencoder as PCA surrogate
-- Nonlinear autoencoder reduction
+- Persistence landscapes and images
+- Alpha complexes and cubical complexes
+- Bottleneck and Wasserstein distance of diagrams
 
 ### Categorical Encoding
 - One-hot encoding (sparse and dense)
@@ -132,22 +114,18 @@ Data transformation, dimensionality reduction, and feature engineering library f
 - Constant-Q Transform (CQT) for musical analysis
 - Chromagram (12-bin pitch class profiles)
 
-### Multi-View Learning
-- Multi-view PCA and CCA
-- Consensus multi-view embedding
-
 ### Online / Incremental Learning
-- Incremental PCA (chunk-by-chunk update)
-- Online NMF
-- Online t-SNE approximations
+
+- Streaming scalers, quantiles, PCA, feature selection and outlier detection (`streaming`)
+- Drift detection between data sets (`drift`)
 
 ### Out-of-Core Processing
 - Chunked array reader/writer for datasets larger than RAM
 - Streaming normalizer with partial-fit
 
-### Structure Learning
-- Covariance structure estimation
-- Graphical LASSO for sparse inverse covariance
+### Graph Embedding
+
+- DeepWalk, Node2Vec, spectral embedding, graph autoencoder (`graph`)
 
 ## Quick Start
 
@@ -155,14 +133,14 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-scirs2-transform = "0.6.7"
+scirs2-transform = "0.6.8"
 ```
 
 Parallel (Rayon-based) processing is provided unconditionally via `scirs2-core` — there is no separate `parallel` feature to enable. With SIMD and GPU-dispatch features:
 
 ```toml
 [dependencies]
-scirs2-transform = { version = "0.6.7", features = ["simd", "gpu"] }
+scirs2-transform = { version = "0.6.8", features = ["simd", "gpu"] }
 ```
 
 ### Normalization
@@ -281,9 +259,7 @@ Rayon-based parallel processing is always compiled in via `scirs2-core` and is n
 
 ## Testing
 
-535 tests passing (default features) / 585 tests passing (all-features, `cargo nextest run -p scirs2-transform --all-features`), plus 32 doc tests (2026-12-26). 0 `todo!()`/`unimplemented!()` markers in `src/` — see Known Issues in `TODO.md` for the silent-stub finding (`distributed::check_node_health`) that keeps this crate at "Partial" status despite the clean test run.
-
-**v0.6.3:** fixed `AdvancedMemoryPool::prewarm_common_sizes` (`src/performance.rs`), which eagerly pre-allocated up to ~5.5 GB of spare buffers just to construct an `AdvancedPCA` (Linux's overcommit hid the cost; Windows backed the whole reservation up front and aborted the process). Pre-warming is now capped by a 64 MB total budget spent smallest-size-first.
+See `TODO.md` for the known limits of this crate.
 
 ## Related Crates
 

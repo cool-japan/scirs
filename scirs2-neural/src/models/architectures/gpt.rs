@@ -6,6 +6,7 @@
 //! Reference: "Improving Language Understanding by Generative Pre-Training", Radford et al. (2018)
 //! <https://cdn.openai.com/research-covers/language-unsupervised/language_understanding_paper.pdf>
 
+use super::no_gradient;
 use crate::error::{NeuralError, Result};
 use crate::layers::{Dense, Dropout, Embedding, EmbeddingConfig, Layer, LayerNorm};
 use scirs2_core::ndarray::{Array, IxDyn, ScalarOperand};
@@ -216,9 +217,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + SimdUnifiedOps + NumAssign
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        Ok(grad_output.clone())
+        no_gradient("GPTEmbeddings")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -314,9 +315,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + SimdUnifiedOps + NumAssign
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        Ok(grad_output.clone())
+        no_gradient("GPTMlp")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -457,9 +458,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + SimdUnifiedOps + NumAssign
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        Ok(grad_output.clone())
+        no_gradient("GPTAttention")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -550,9 +551,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + SimdUnifiedOps + NumAssign
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        Ok(grad_output.clone())
+        no_gradient("GPTBlock")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -685,9 +686,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + SimdUnifiedOps + NumAssign
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        Ok(grad_output.clone())
+        no_gradient("GPTModel")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {

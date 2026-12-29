@@ -111,32 +111,19 @@ pub fn planck_taper(m: usize, epsilon: f64, sym: bool) -> SignalResult<Vec<f64>>
     }
 
     let (n, needs_trunc) = _extend(m, sym);
-    let taper_length = (epsilon * n as f64) as usize;
+    let last = (n - 1) as f64;
+    let taper_length = epsilon * last;
 
     let mut w = Vec::with_capacity(n);
     for i in 0..n {
-        let w_val = if i < taper_length {
-            // Left taper using Planck function
-            let x = (i as f64 / taper_length as f64 - 1.0) / (i as f64 / taper_length as f64);
-            if x.is_finite() && x != 0.0 {
-                1.0 / ((-1.0 / x).exp() + 1.0)
-            } else {
-                0.0
-            }
-        } else if i >= n - taper_length {
-            // Right taper using Planck function
-            let idx = n - 1 - i;
-            let x = (idx as f64 / taper_length as f64 - 1.0) / (idx as f64 / taper_length as f64);
-            if x.is_finite() && x != 0.0 {
-                1.0 / ((-1.0 / x).exp() + 1.0)
-            } else {
-                0.0
-            }
+        let distance = (i as f64).min(last - i as f64);
+        w.push(if distance == 0.0 {
+            0.0
+        } else if distance < taper_length {
+            1.0 / ((taper_length / distance - taper_length / (taper_length - distance)).exp() + 1.0)
         } else {
-            // Constant middle section
             1.0
-        };
-        w.push(w_val);
+        });
     }
 
     Ok(_truncate(w, needs_trunc))
@@ -193,10 +180,11 @@ pub fn general_cosine(m: usize, coeffs: &[f64], sym: bool) -> SignalResult<Vec<f
     Ok(_truncate(w, needs_trunc))
 }
 
-/// DPSS (Slepian) window approximation
+/// DPSS (Slepian) window
 ///
 /// Discrete Prolate Spheroidal Sequence window, optimized for concentration
-/// in frequency domain. This is a simplified approximation.
+/// in frequency domain. The values are those of `scipy.signal.windows.dpss(m, nw, sym=sym)`; up to
+/// 0.6.7 this was a Kaiser window, hence the name.
 ///
 /// # Arguments
 /// * `m` - Number of points in the output window
@@ -218,31 +206,31 @@ pub fn dpss_approximation(m: usize, nw: f64, sym: bool) -> SignalResult<Vec<f64>
 
     let (n, needs_trunc) = _extend(m, sym);
 
-    // Simplified DPSS approximation using Kaiser window
-    let beta = PI * (2.0 * nw - 1.0).sqrt();
-    let mut w = Vec::with_capacity(n);
-    let i0_beta = modified_bessel_i0(beta);
-    let alpha = (n - 1) as f64 / 2.0;
-
-    for i in 0..n {
-        let x = (i as f64 - alpha) / alpha;
-        let arg = beta * (1.0 - x * x).sqrt();
-        let w_val = modified_bessel_i0(arg) / i0_beta;
-        w.push(w_val);
-    }
+    let mut w = crate::spectral::multitaper::dpss_windows(n, nw, 1)?.swap_remove(0);
+    let highest = w.iter().copied().fold(0.0, f64::max);
+    // The middle of an even window lies between two points.
+    let points = (n * n) as f64;
+    let peak = if n % 2 == 0 {
+        points / (points + nw)
+    } else {
+        1.0
+    };
+    w.iter_mut().for_each(|x| *x *= peak / highest);
 
     Ok(_truncate(w, needs_trunc))
 }
 
 /// Ultraspherical window
 ///
-/// A family of windows based on ultraspherical polynomials.
-/// Provides good control over sidelobe behavior.
+/// A family of windows based on ultraspherical (Gegenbauer) polynomials (Streit, 1984): the
+/// spectrum is `C(beta cos(omega / 2))` with the polynomial `C` of degree `m - 1` and parameter
+/// `alpha`. With `alpha = 0`, it is the Dolph-Chebyshev window; with `alpha = 1`, that of Saramaki.
 ///
 /// # Arguments
 /// * `m` - Number of points in the output window
 /// * `alpha` - Ultraspherical parameter (>= 0)
-/// * `beta` - Window shaping parameter
+/// * `beta` - Window shaping parameter, at least 1: the larger, the lower the sidelobes and the wider
+///   the main lobe
 /// * `sym` - If true, generates a symmetric window, otherwise a periodic window
 ///
 /// # Returns
@@ -254,43 +242,56 @@ pub fn ultraspherical(m: usize, alpha: f64, beta: f64, sym: bool) -> SignalResul
         ));
     }
 
+    if beta.is_nan() || beta < 1.0 {
+        return Err(SignalError::ValueError(
+            "Beta parameter must be at least 1".to_string(),
+        ));
+    }
+
     if _len_guards(m) {
         return Ok(vec![1.0; m]);
     }
 
     let (n, needs_trunc) = _extend(m, sym);
 
-    let mut w = Vec::with_capacity(n);
-    for i in 0..n {
-        let x = 2.0 * i as f64 / (n - 1) as f64 - 1.0; // Map to [-1, 1]
-
-        // Simplified ultraspherical polynomial approximation
-        let w_val = if alpha == 0.0 {
-            // Chebyshev case (alpha = 0)
-            (beta * x.acos()).cos()
-        } else {
-            // General ultraspherical case (simplified)
-            let term1 = (1.0 - x * x).powf(alpha);
-            let term2 = (beta * x).cos();
-            term1 * term2
-        };
-
-        w.push(w_val.abs()); // Ensure non-negative
-    }
+    // Samples of the spectrum, relative to the one at frequency 0
+    let highest = gegenbauer(n - 1, alpha, beta);
+    let spectrum: Vec<f64> = (0..n)
+        .map(|k| gegenbauer(n - 1, alpha, beta * (PI * k as f64 / n as f64).cos()) / highest)
+        .collect();
+    let center = (n - 1) as f64 / 2.0;
+    let mut w: Vec<f64> = (0..n)
+        .map(|i| {
+            spectrum
+                .iter()
+                .enumerate()
+                .map(|(k, s)| s * (2.0 * PI * k as f64 * (i as f64 - center) / n as f64).cos())
+                .sum()
+        })
+        .collect();
 
     // Normalize to peak of 1.0
-    if let Some(&max_val) = w
-        .iter()
-        .max_by(|a, b| a.partial_cmp(b).expect("Operation failed"))
-    {
-        if max_val > 0.0 {
-            for val in &mut w {
-                *val /= max_val;
-            }
-        }
-    }
+    let peak = w.iter().copied().fold(0.0, f64::max);
+    w.iter_mut().for_each(|x| *x /= peak);
 
     Ok(_truncate(w, needs_trunc))
+}
+
+/// Gegenbauer polynomial of this degree up to a constant factor; the Chebyshev polynomial of the
+/// first kind for `alpha = 0`
+fn gegenbauer(degree: usize, alpha: f64, x: f64) -> f64 {
+    let (mut previous, mut current) = (1.0, x);
+    if degree == 0 {
+        return previous;
+    }
+    // Normalized to 1 at x = 1: (n + 2a) p(n + 1) = 2 (n + a) x p(n) - n p(n - 1)
+    for n in 1..degree {
+        let n = n as f64;
+        let next = (2.0 * (n + alpha) * x * current - n * previous) / (n + 2.0 * alpha);
+        previous = current;
+        current = next;
+    }
+    current
 }
 
 /// Riesz window
@@ -332,7 +333,7 @@ pub fn riesz(m: usize, alpha: f64, sym: bool) -> SignalResult<Vec<f64>> {
 /// De la Vallée Poussin window
 ///
 /// A smooth window function that provides good frequency characteristics
-/// with smooth transitions at the boundaries.
+/// with smooth transitions at the boundaries. It is the same function as the Parzen window.
 ///
 /// # Arguments
 /// * `m` - Number of points in the output window
@@ -352,9 +353,9 @@ pub fn de_la_vallee_poussin(m: usize, sym: bool) -> SignalResult<Vec<f64>> {
         let x = 2.0 * i as f64 / (n - 1) as f64 - 1.0; // Map to [-1, 1]
 
         let w_val = if x.abs() <= 0.5 {
-            1.0
+            1.0 - 6.0 * x * x * (1.0 - x.abs())
         } else if x.abs() <= 1.0 {
-            2.0 * (1.0 - x.abs()).powi(2)
+            2.0 * (1.0 - x.abs()).powi(3)
         } else {
             0.0
         };
@@ -446,27 +447,6 @@ pub enum SpecializedWindowType {
 }
 
 // Helper functions
-
-/// Modified Bessel function of the first kind, order 0
-fn modified_bessel_i0(x: f64) -> f64 {
-    let t = x / 3.75;
-    if x.abs() < 3.75 {
-        let y = t * t;
-        1.0 + y
-            * (3.515623
-                + y * (3.089943 + y * (1.20675 + y * (0.265973 + y * (0.0360768 + y * 0.0045813)))))
-    } else {
-        let y = 1.0 / t;
-        (x.abs().exp() / x.abs().sqrt())
-            * (0.39894228
-                + y * (0.01328592
-                    + y * (0.00225319
-                        + y * (-0.00157565
-                            + y * (0.00916281
-                                + y * (-0.02057706
-                                    + y * (0.02635537 + y * (-0.01647633 + y * 0.00392377))))))))
-    }
-}
 
 /// Estimate effective bandwidth of window
 fn estimate_effective_bandwidth(window: &[f64]) -> f64 {

@@ -1,10 +1,12 @@
 # scirs2-signal TODO
 
-## Status: v0.6.7 (released 2026-12-26)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** filter designs, `filtfilt`, `savgol_filter`, windows, spectra, linear systems, splines, waveforms, time-frequency distributions and wavelets were compared with SciPy, PyWavelets and exact properties, and repaired. **Wavelet coefficients stored with 0.6.7 or older must not be fed to the inverse transforms of 0.6.8**, and signals denoised with wavelets should be denoised again. Known issues: `convolve2d` with `"same"` and `"valid"`, the parallel filters, filter banks, deconvolution, parts of the identification; about 640 of the 1,120 public functions were not compared yet. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-signal`, 2026-12-28, 0 failed): 1974 passed / 0 ignored with default features; 1974 passed / 0 ignored with `--all-features`; 414 documentation examples pass.
 
 **0.6.7:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades); the content below remains accurate.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 1901 passed / 0 skipped with default features; 1901 passed / 0 skipped with `--all-features`.
 
 **0.6.6:** the system-identification residual tests (whiteness, independence, normality, cross-correlation), the multitaper F-test tail and the `sysid_enhanced::statistics` chi-square p-values (`ljung_box_test`, `jarque_bera_test`) are exact, and the confidence-interval critical values of recursive identification and ARMA estimation use `norm_isf(alpha/2)` from `scirs2_core::numeric`. See CHANGELOG.md `[0.6.6]`.
 

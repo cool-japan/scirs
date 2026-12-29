@@ -1,10 +1,12 @@
 # scirs2-text TODO
 
-## Status: v0.6.7 (current, 2026-12-26) — reassessed Stable → Partial
+## Status: v0.6.8 (current, 2026-12-29) — reassessed Stable → Partial
+
+**0.6.8:** the alignment of embeddings uses the right singular vectors. Known issue: `TextFeatureSelector::set_max_features` sets the largest document frequency. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-text`, 2026-12-28, 0 failed): 1723 passed / 0 ignored with default features; 1723 passed / 0 ignored with `--all-features`; 104 documentation examples pass.
 
 **0.6.7:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades); the content below remains accurate.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 1722 passed / 0 skipped with default features; 1722 passed / 0 skipped with `--all-features`.
 
 **0.6.6:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades and packaging changes); the content below remains accurate.
 

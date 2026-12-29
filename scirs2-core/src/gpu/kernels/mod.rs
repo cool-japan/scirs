@@ -166,7 +166,7 @@ pub struct BaseKernel {
 }
 
 impl BaseKernel {
-    /// Create a new base kernel
+    /// Create a new base kernel; an empty source stands for a backend without an implementation
     pub fn new(
         name: &str,
         cuda_source: &str,
@@ -194,14 +194,18 @@ impl GpuKernel for BaseKernel {
     }
 
     fn source_for_backend(&self, backend: GpuBackend) -> Result<String, GpuError> {
-        match backend {
-            GpuBackend::Cuda => Ok(self.cuda_source.clone()),
-            GpuBackend::Rocm => Ok(self.rocm_source.clone()),
-            GpuBackend::Wgpu => Ok(self.wgpu_source.clone()),
-            GpuBackend::Metal => Ok(self.metal_source.clone()),
-            GpuBackend::OpenCL => Ok(self.opencl_source.clone()),
-            _ => Err(GpuError::UnsupportedBackend(backend)),
+        let source = match backend {
+            GpuBackend::Cuda => &self.cuda_source,
+            GpuBackend::Rocm => &self.rocm_source,
+            GpuBackend::Wgpu => &self.wgpu_source,
+            GpuBackend::Metal => &self.metal_source,
+            GpuBackend::OpenCL => &self.opencl_source,
+            _ => return Err(GpuError::UnsupportedBackend(backend)),
+        };
+        if source.is_empty() {
+            return Err(GpuError::BackendNotImplemented(backend));
         }
+        Ok(source.clone())
     }
 
     fn metadata(&self) -> KernelMetadata {
@@ -306,6 +310,11 @@ impl KernelRegistry {
 
     /// Get a kernel by name
     pub fn get(&self, name: &str) -> Option<&dyn GpuKernel> {
+        // the matrix product registers itself under the name of its variant
+        let name = match name {
+            "gemm" | "gemm_standard" => "standard",
+            other => other,
+        };
         self.kernels.get(name).map(|k| k.as_ref())
     }
 
@@ -673,7 +682,7 @@ fn main(
 }
 "#;
 
-/// WGSL for RK4 stage 1: k1[i] = h * f(t, y[i])  where f(t, y) = -y  (exponential decay placeholder).
+/// WGSL for RK4 stage 1: k1[i] = h * f(t, y[i]) with f(t, y) = -y.
 ///
 /// Buffers: 0 → y (read), 1 → k1 (read_write)
 /// Uniforms: t, h, n
@@ -693,13 +702,13 @@ struct Rk4Uniforms {
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let idx = global_id.x;
     if idx >= uniforms.n { return; }
-    // Placeholder ODE: dy/dt = -y  (exponential decay)
+    // dy/dt = -y
     let dydt = -y[idx];
     k1[idx] = uniforms.h * dydt;
 }
 "#;
 
-/// WGSL for RK4 stage 2: k2[i] = h * f(t + h/2, y[i] + k1[i]/2).
+/// WGSL for RK4 stage 2: k2[i] = h * f(t + h/2, y[i] + k1[i]/2) with f(t, y) = -y.
 ///
 /// Buffers: 0 → y (read), 1 → k1 (read), 2 → k2 (read_write)
 /// Uniforms: t, h, n
@@ -727,7 +736,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 "#;
 
-/// WGSL for RK4 stage 3: k3[i] = h * f(t + h/2, y[i] + k2[i]/2).
+/// WGSL for RK4 stage 3: k3[i] = h * f(t + h/2, y[i] + k2[i]/2) with f(t, y) = -y.
 ///
 /// Buffers: 0 → y (read), 1 → k2 (read), 2 → k3 (read_write)
 /// Uniforms: t, h, n
@@ -755,7 +764,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 "#;
 
-/// WGSL for RK4 stage 4: k4[i] = h * f(t + h, y[i] + k3[i]).
+/// WGSL for RK4 stage 4: k4[i] = h * f(t + h, y[i] + k3[i]) with f(t, y) = -y.
 ///
 /// Buffers: 0 → y (read), 1 → k3 (read), 2 → k4 (read_write)
 /// Uniforms: t, h, n
@@ -846,7 +855,8 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
 // ─── Kernel factory functions ─────────────────────────────────────────────────
 
-/// Create RK4 Stage 1 kernel for advanced mode GPU acceleration
+/// Stage 1 of the classical Runge-Kutta method for the one equation dy/dt = -y: a kernel cannot
+/// take a right-hand side. For another equation compile a kernel of your own.
 fn create_rk4_stage1_kernel() -> BaseKernel {
     let cuda_source = include_str!("rk4_stage1.cu");
     let metadata = KernelMetadata {
@@ -862,13 +872,14 @@ fn create_rk4_stage1_kernel() -> BaseKernel {
         cuda_source,
         cuda_source, // Use CUDA source for ROCm (HIP compatible)
         RK4_STAGE1_WGSL,
-        "",          // Metal source not implemented yet
-        cuda_source, // Use CUDA source for OpenCL (with minor modifications)
+        "", // Metal source not implemented yet
+        "", // OpenCL source not implemented yet
         metadata,
     )
 }
 
-/// Create RK4 Stage 2 kernel for advanced mode GPU acceleration
+/// Stage 2 of the classical Runge-Kutta method for the one equation dy/dt = -y: a kernel cannot
+/// take a right-hand side. For another equation compile a kernel of your own.
 fn create_rk4_stage2_kernel() -> BaseKernel {
     let cuda_source = include_str!("rk4_stage2.cu");
     let metadata = KernelMetadata {
@@ -885,12 +896,13 @@ fn create_rk4_stage2_kernel() -> BaseKernel {
         cuda_source,
         RK4_STAGE2_WGSL,
         "",
-        cuda_source,
+        "",
         metadata,
     )
 }
 
-/// Create RK4 Stage 3 kernel for advanced mode GPU acceleration
+/// Stage 3 of the classical Runge-Kutta method for the one equation dy/dt = -y: a kernel cannot
+/// take a right-hand side. For another equation compile a kernel of your own.
 fn create_rk4_stage3_kernel() -> BaseKernel {
     let cuda_source = include_str!("rk4_stage3.cu");
     let metadata = KernelMetadata {
@@ -907,12 +919,13 @@ fn create_rk4_stage3_kernel() -> BaseKernel {
         cuda_source,
         RK4_STAGE3_WGSL,
         "",
-        cuda_source,
+        "",
         metadata,
     )
 }
 
-/// Create RK4 Stage 4 kernel for advanced mode GPU acceleration
+/// Stage 4 of the classical Runge-Kutta method for the one equation dy/dt = -y: a kernel cannot
+/// take a right-hand side. For another equation compile a kernel of your own.
 fn create_rk4_stage4_kernel() -> BaseKernel {
     let cuda_source = include_str!("rk4_stage4.cu");
     let metadata = KernelMetadata {
@@ -929,7 +942,7 @@ fn create_rk4_stage4_kernel() -> BaseKernel {
         cuda_source,
         RK4_STAGE4_WGSL,
         "",
-        cuda_source,
+        "",
         metadata,
     )
 }
@@ -951,7 +964,7 @@ fn create_rk4_combine_kernel() -> BaseKernel {
         cuda_source,
         RK4_COMBINE_WGSL,
         "",
-        cuda_source,
+        "",
         metadata,
     )
 }
@@ -973,7 +986,7 @@ fn createerror_estimate_kernel() -> BaseKernel {
         cuda_source,
         ERROR_ESTIMATE_WGSL,
         "",
-        cuda_source,
+        "",
         metadata,
     )
 }
@@ -995,7 +1008,7 @@ fn create_adam_optimizer_kernel() -> BaseKernel {
         cuda_source,
         ADAM_WGSL,
         "",
-        cuda_source,
+        "",
         metadata,
     )
 }
@@ -1017,7 +1030,7 @@ fn create_sgd_optimizer_kernel() -> BaseKernel {
         cuda_source,
         SGD_WGSL,
         "",
-        cuda_source,
+        "",
         metadata,
     )
 }
@@ -1039,7 +1052,7 @@ fn create_rmsprop_optimizer_kernel() -> BaseKernel {
         cuda_source,
         RMSPROP_WGSL,
         "",
-        cuda_source,
+        "",
         metadata,
     )
 }
@@ -1061,7 +1074,7 @@ fn create_adagrad_optimizer_kernel() -> BaseKernel {
         cuda_source,
         ADAGRAD_WGSL,
         "",
-        cuda_source,
+        "",
         metadata,
     )
 }
@@ -1083,7 +1096,7 @@ fn create_lamb_optimizer_kernel() -> BaseKernel {
         cuda_source,
         LAMB_WGSL,
         "",
-        cuda_source,
+        "",
         metadata,
     )
 }
@@ -1105,7 +1118,7 @@ fn create_memcpy_kernel() -> BaseKernel {
         cuda_source,
         MEMCPY_WGSL,
         "",
-        cuda_source,
+        "",
         metadata,
     )
 }
@@ -1127,7 +1140,7 @@ fn create_fill_kernel() -> BaseKernel {
         cuda_source,
         FILL_WGSL,
         "",
-        cuda_source,
+        "",
         metadata,
     )
 }
@@ -1149,7 +1162,7 @@ fn create_reduce_sum_kernel() -> BaseKernel {
         cuda_source,
         REDUCE_SUM_WGSL,
         "",
-        cuda_source,
+        "",
         metadata,
     )
 }
@@ -1171,7 +1184,7 @@ fn create_reduce_max_kernel() -> BaseKernel {
         cuda_source,
         REDUCE_MAX_WGSL,
         "",
-        cuda_source,
+        "",
         metadata,
     )
 }

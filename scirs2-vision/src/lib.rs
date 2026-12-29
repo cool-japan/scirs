@@ -35,7 +35,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! scirs2-vision = "0.6.7"
+//! scirs2-vision = "0.6.8"
 //! ```
 //!
 //! ### Feature Detection (Harris Corners)
@@ -230,7 +230,7 @@
 //! ### Thread Safety
 //!
 //! All functions are thread-safe and can be called concurrently on different images.
-//! When the `parallel` feature is enabled, many algorithms automatically utilize
+//! Many algorithms automatically utilize
 //! multiple CPU cores:
 //!
 //! - Gradient computations in edge detection
@@ -262,7 +262,7 @@
 //!
 //! ## 🔒 Version
 //!
-//! Current version: **0.6.7**
+//! Current version: **0.6.8**
 
 #![warn(missing_docs)]
 
@@ -297,6 +297,7 @@ pub mod gpu_ops;
 /// matching/specification, CDF, Otsu threshold (single and multi-level),
 /// and histogram backprojection.
 pub mod histogram;
+mod null_vector;
 /// Image preprocessing functionality
 ///
 /// Includes operations like filtering, histogram manipulation,

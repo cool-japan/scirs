@@ -9,7 +9,7 @@ use scirs2_core::numeric::{Float, FromPrimitive};
 use scirs2_core::parallel_ops;
 use std::fmt::Debug;
 
-use super::utils::{interpolate_linear, interpolate_nearest};
+use super::interpolator::{Interpolator, Settings};
 use super::{BoundaryMode, InterpolationOrder};
 use crate::error::{NdimageError, NdimageResult};
 
@@ -72,9 +72,12 @@ where
         ));
     }
 
-    let interp_order = order.unwrap_or(InterpolationOrder::Linear);
-    let boundary = mode.unwrap_or(BoundaryMode::Constant);
-    let const_val = cval.unwrap_or_else(|| T::zero());
+    let Settings {
+        degree,
+        mode,
+        cval,
+        prefilter,
+    } = Settings::from_options(order, mode, cval, None);
 
     // Determine output shape
     let outshape = if let Some(shape) = outputshape {
@@ -88,100 +91,33 @@ where
         [input.shape()[0], input.shape()[1]]
     };
 
-    // Create output array
-    let mut output = Array2::from_elem(outshape, const_val);
+    let interpolator = Interpolator::new(input.clone().into_dyn(), degree, mode, cval, prefilter)?;
+    let value = |y: usize, x: usize| -> T {
+        let out_x = T::from_usize(x).unwrap_or(T::zero());
+        let out_y = T::from_usize(y).unwrap_or(T::zero());
 
-    // Convert input to dynamic for easier interpolation
-    let input_dyn = input.clone().into_dyn();
-
-    // Process each output pixel
-    let (height, width) = (outshape[0], outshape[1]);
+        // Apply inverse perspective transformation
+        // [x', y', w'] = matrix * [x, y, 1]
+        let row = |i: usize| matrix[[i, 0]] * out_x + matrix[[i, 1]] * out_y + matrix[[i, 2]];
+        let w = row(2);
+        if w.abs() < T::from_f64(1e-10).unwrap_or(T::epsilon()) {
+            return cval;
+        }
+        interpolator.at(&[row(1) / w, row(0) / w])
+    };
 
     // For large images, use parallel processing
+    let (height, width) = (outshape[0], outshape[1]);
     if height * width > 10000 {
         let rows: Vec<usize> = (0..height).collect();
-
-        let process_row = |y: &usize| -> Result<Vec<T>, scirs2_core::CoreError> {
-            let mut row_values = Vec::with_capacity(width);
-
-            for x in 0..width {
-                // Convert to homogeneous coordinates
-                let out_x = T::from_usize(x).unwrap_or(T::zero());
-                let out_y = T::from_usize(*y).unwrap_or(T::zero());
-
-                // Apply inverse perspective transformation
-                // [x', y', w'] = matrix^-1 * [x, y, 1]
-                let w = matrix[[2, 0]] * out_x + matrix[[2, 1]] * out_y + matrix[[2, 2]];
-
-                if w.abs() < T::from_f64(1e-10).unwrap_or(T::epsilon()) {
-                    row_values.push(const_val);
-                    continue;
-                }
-
-                let x_prime =
-                    (matrix[[0, 0]] * out_x + matrix[[0, 1]] * out_y + matrix[[0, 2]]) / w;
-                let y_prime =
-                    (matrix[[1, 0]] * out_x + matrix[[1, 1]] * out_y + matrix[[1, 2]]) / w;
-
-                let input_coords = vec![y_prime, x_prime];
-
-                // Perform interpolation
-                let value = match interp_order {
-                    InterpolationOrder::Nearest => {
-                        interpolate_nearest(&input_dyn, &input_coords, &boundary, const_val)
-                    }
-                    _ => interpolate_linear(&input_dyn, &input_coords, &boundary, const_val),
-                };
-
-                row_values.push(value);
-            }
-
-            Ok(row_values)
+        let process_row = |&y: &usize| -> Result<Vec<T>, scirs2_core::CoreError> {
+            Ok((0..width).map(|x| value(y, x)).collect())
         };
-
         let results = parallel_ops::parallel_map_result(&rows, process_row)?;
-
-        // Copy results to output
-        for (y, row) in results.iter().enumerate() {
-            for (x, &value) in row.iter().enumerate() {
-                output[[y, x]] = value;
-            }
-        }
+        Ok(Array2::from_shape_fn(outshape, |(y, x)| results[y][x]))
     } else {
-        // Sequential processing for small images
-        for y in 0..height {
-            for x in 0..width {
-                // Convert to homogeneous coordinates
-                let out_x = T::from_usize(x).unwrap_or(T::zero());
-                let out_y = T::from_usize(y).unwrap_or(T::zero());
-
-                // Apply inverse perspective transformation
-                let w = matrix[[2, 0]] * out_x + matrix[[2, 1]] * out_y + matrix[[2, 2]];
-
-                if w.abs() < T::from_f64(1e-10).unwrap_or(T::epsilon()) {
-                    output[[y, x]] = const_val;
-                    continue;
-                }
-
-                let x_prime =
-                    (matrix[[0, 0]] * out_x + matrix[[0, 1]] * out_y + matrix[[0, 2]]) / w;
-                let y_prime =
-                    (matrix[[1, 0]] * out_x + matrix[[1, 1]] * out_y + matrix[[1, 2]]) / w;
-
-                let input_coords = vec![y_prime, x_prime];
-
-                // Perform interpolation
-                output[[y, x]] = match interp_order {
-                    InterpolationOrder::Nearest => {
-                        interpolate_nearest(&input_dyn, &input_coords, &boundary, const_val)
-                    }
-                    _ => interpolate_linear(&input_dyn, &input_coords, &boundary, const_val),
-                };
-            }
-        }
+        Ok(Array2::from_shape_fn(outshape, |(y, x)| value(y, x)))
     }
-
-    Ok(output)
 }
 
 /// Apply a thin-plate spline (TPS) transformation for non-rigid deformation
@@ -244,9 +180,12 @@ where
         ));
     }
 
-    let interp_order = order.unwrap_or(InterpolationOrder::Linear);
-    let boundary = mode.unwrap_or(BoundaryMode::Constant);
-    let const_val = cval.unwrap_or_else(|| T::zero());
+    let Settings {
+        degree,
+        mode,
+        cval,
+        prefilter,
+    } = Settings::from_options(order, mode, cval, None);
     let lambda = regularization.unwrap_or_else(|| T::zero());
 
     // Determine output shape
@@ -261,118 +200,86 @@ where
         [input.shape()[0], input.shape()[1]]
     };
 
-    // Compute TPS coefficients
-    let coeffs = compute_tps_coefficients(source_points, target_points, lambda)?;
-
-    // Create output array
-    let mut output = Array2::from_elem(outshape, const_val);
-    let input_dyn = input.clone().into_dyn();
-
-    // Apply TPS transformation to each output pixel
-    let (height, width) = (outshape[0], outshape[1]);
-
-    for y in 0..height {
-        for x in 0..width {
-            let out_x = T::from_usize(x).unwrap_or(T::zero());
-            let out_y = T::from_usize(y).unwrap_or(T::zero());
-
-            // Compute TPS mapping
-            let (src_x, src_y) =
-                apply_tps_mapping(out_x, out_y, source_points, &coeffs.0, &coeffs.1, &coeffs.2);
-
-            let input_coords = vec![src_y, src_x];
-
-            // Perform interpolation
-            output[[y, x]] = match interp_order {
-                InterpolationOrder::Nearest => {
-                    interpolate_nearest(&input_dyn, &input_coords, &boundary, const_val)
-                }
-                _ => interpolate_linear(&input_dyn, &input_coords, &boundary, const_val),
-            };
-        }
-    }
-
-    Ok(output)
+    // The spline that gives the place in the source image for a place in the target image
+    let coefficients = compute_tps_coefficients(target_points, source_points, lambda)?;
+    let interpolator = Interpolator::new(input.clone().into_dyn(), degree, mode, cval, prefilter)?;
+    Ok(Array2::from_shape_fn(outshape, |(y, x)| {
+        let out_x = T::from_usize(x).unwrap_or(T::zero());
+        let out_y = T::from_usize(y).unwrap_or(T::zero());
+        let place = apply_tps_mapping(out_x, out_y, target_points, &coefficients);
+        interpolator.at(&[place[1], place[0]])
+    }))
 }
 
-/// Compute thin-plate spline coefficients
-#[allow(dead_code)]
+/// The radial function `r² ln(r)` of the thin-plate spline
+fn tps_kernel<T: Float>(dx: T, dy: T) -> T {
+    let square = dx * dx + dy * dy;
+    if square > T::zero() {
+        square * square.ln() / (T::one() + T::one())
+    } else {
+        T::zero()
+    }
+}
+
+/// The coefficients of the thin-plate splines with the given values (two columns) at the points: the
+/// weights of the points, then those of `1`, `x` and `y`.
 fn compute_tps_coefficients<T>(
-    source_points: &Array2<T>,
-    target_points: &Array2<T>,
+    points: &Array2<T>,
+    values: &Array2<T>,
     lambda: T,
-) -> NdimageResult<(Array2<T>, T, T)>
+) -> NdimageResult<[Vec<T>; 2]>
 where
     T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + 'static,
 {
-    let n = source_points.shape()[0];
-
-    // Build the TPS matrix K
-    let mut k_matrix = Array2::zeros((n + 3, n + 3));
-
-    // Fill the radial basis function part
+    let n = points.nrows();
+    let size = n + 3;
+    let mut system = vec![T::zero(); size * size];
     for i in 0..n {
         for j in 0..n {
-            if i != j {
-                let dx = source_points[[i, 0]] - source_points[[j, 0]];
-                let dy = source_points[[i, 1]] - source_points[[j, 1]];
-                let r_sq = dx * dx + dy * dy;
-
-                if r_sq > T::zero() {
-                    k_matrix[[i, j]] =
-                        r_sq * (r_sq.ln() / T::from_f64(2.0).expect("Operation failed"));
-                }
+            system[i * size + j] = if i == j {
+                lambda
             } else {
-                k_matrix[[i, j]] = lambda;
-            }
+                tps_kernel(
+                    points[[i, 0]] - points[[j, 0]],
+                    points[[i, 1]] - points[[j, 1]],
+                )
+            };
+        }
+        for (k, value) in [T::one(), points[[i, 0]], points[[i, 1]]]
+            .into_iter()
+            .enumerate()
+        {
+            system[i * size + n + k] = value;
+            system[(n + k) * size + i] = value;
         }
     }
-
-    // Fill the polynomial part
-    for i in 0..n {
-        k_matrix[[i, n]] = T::one();
-        k_matrix[[i, n + 1]] = source_points[[i, 0]];
-        k_matrix[[i, n + 2]] = source_points[[i, 1]];
-
-        k_matrix[[n, i]] = T::one();
-        k_matrix[[n + 1, i]] = source_points[[i, 0]];
-        k_matrix[[n + 2, i]] = source_points[[i, 1]];
-    }
-
-    // Build target vectors
-    let mut v_x = Array2::zeros((n + 3, 1));
-    let mut v_y = Array2::zeros((n + 3, 1));
-
-    for i in 0..n {
-        v_x[[i, 0]] = target_points[[i, 0]];
-        v_y[[i, 0]] = target_points[[i, 1]];
-    }
-
-    // For simplicity, return identity transformation coefficients
-    // In a full implementation, this would solve the linear system
-    let w_x = Array2::zeros((n, 1));
-    let a_x = T::one();
-    let a_y = T::one();
-
-    Ok((w_x, a_x, a_y))
+    let solve = |column: usize| {
+        let mut right = values.column(column).to_vec();
+        right.resize(size, T::zero());
+        scirs2_core::numeric::small_matrix::solve(size, &system, &right).ok_or_else(|| {
+            NdimageError::InvalidInput(
+                "The control points are on one line, or two of them are at the same place".into(),
+            )
+        })
+    };
+    Ok([solve(0)?, solve(1)?])
 }
 
 /// Apply TPS mapping to a single point
-#[allow(dead_code)]
-fn apply_tps_mapping<T>(
+fn apply_tps_mapping<T: Float>(
     x: T,
     y: T,
     points: &Array2<T>,
-    _weights: &Array2<T>,
-    _a_x: &T,
-    _a_y: &T,
-) -> (T, T)
-where
-    T: Float + FromPrimitive,
-{
-    // Simplified implementation - return input coordinates
-    // In a full implementation, this would apply the TPS transformation
-    (x, y)
+    coefficients: &[Vec<T>; 2],
+) -> [T; 2] {
+    let n = points.nrows();
+    [0, 1].map(|column| {
+        let c = &coefficients[column];
+        let plane = c[n] + c[n + 1] * x + c[n + 2] * y;
+        (points.rows().into_iter().zip(c)).fold(plane, |sum, (point, &weight)| {
+            sum + weight * tps_kernel(x - point[0], y - point[1])
+        })
+    })
 }
 
 /// Apply a multi-resolution transformation using image pyramids

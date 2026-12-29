@@ -4,7 +4,7 @@
 //! as described in "Attention Is All You Need" by Vaswani et al.
 
 use crate::error::{NeuralError, Result};
-use crate::layers::{AttentionConfig, Layer, LayerNorm, ParamLayer, SelfAttention};
+use crate::layers::{set_params_of, AttentionConfig, Layer, LayerNorm, ParamLayer, SelfAttention};
 use scirs2_core::ndarray::{Array, IxDyn, ScalarOperand};
 use scirs2_core::numeric::{Float, NumAssign};
 use scirs2_core::random::{Rng, RngExt};
@@ -794,6 +794,16 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + 'static + SimdUnifiedOps +
         grads
     }
 
+    fn set_params(&mut self, params: &[Array<F, IxDyn>]) -> Result<()> {
+        let parts: [&mut dyn Layer<F>; 4] = [
+            &mut self.self_attn,
+            &mut self.norm1,
+            &mut self.feed_forward,
+            &mut self.norm2,
+        ];
+        set_params_of(parts, params)
+    }
+
     fn layer_type(&self) -> &str {
         "TransformerEncoderLayer"
     }
@@ -951,6 +961,10 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + 'static + SimdUnifiedOps +
 
     fn gradients(&self) -> Vec<Array<F, IxDyn>> {
         self.layers.iter().flat_map(|l| l.gradients()).collect()
+    }
+
+    fn set_params(&mut self, params: &[Array<F, IxDyn>]) -> Result<()> {
+        set_params_of(self.layers.iter_mut().map(|l| l as _), params)
     }
 
     fn layer_type(&self) -> &str {

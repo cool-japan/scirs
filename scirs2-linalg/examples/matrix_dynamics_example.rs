@@ -21,8 +21,9 @@
 //! - Epidemiological modeling and population studies
 
 use scirs2_core::ndarray::{array, Array2, ArrayView2};
+use scirs2_core::numeric::Complex;
 use scirs2_linalg::matrix_dynamics::{
-    lyapunov_solve, matrix_exp_action, matrix_ode_solve, quantum_evolution, riccati_solve,
+    lyapunov_solve, matrix_exp_action, matrix_ode_solve, quantum_evolution_complex, riccati_solve,
     stability_analysis, DynamicsConfig,
 };
 use std::f64::consts::PI;
@@ -74,14 +75,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n2. LYAPUNOV EQUATION SOLVER: Stability and Controllability Analysis");
     println!("-------------------------------------------------------------------");
 
-    // Control system: double integrator with damping
+    // Mass on a spring with damping. (Without the spring, the matrix has the eigenvalue 0 and the
+    // equation has no solution.)
     let systemmatrix = array![
-        [0.0, 1.0],  // Position -> Velocity
-        [0.0, -0.5]  // Velocity -> Acceleration (with damping)
+        [0.0, 1.0],   // Position -> Velocity
+        [-1.0, -0.5]  // Spring and damping -> Acceleration
     ];
     let noisematrix = array![[1.0, 0.0], [0.0, 1.0]]; // Identity noise covariance
 
-    println!("   System: Double integrator with damping");
+    println!("   System: Mass on a spring with damping");
     println!("   A matrix (state transition):");
     println!("   {:.3}", systemmatrix);
     println!("   C matrix (noise covariance):");
@@ -161,9 +163,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ];
 
     let initial_concentrations = array![
-        [1.0, 0.0, 0.0], // Initial: 100% A, 0% B, 0% C
-        [0.5, 0.3, 0.2]  // Alternative initial condition
-    ]; // Multiple initial conditions
+        [1.0, 0.5], // A
+        [0.0, 0.3], // B
+        [0.0, 0.2]  // C
+    ]; // One column for each initial condition: 100 % A, and a mixture
 
     println!("   Chemical Reaction Network: A → B → C");
     println!("   Reaction rate matrix:");
@@ -261,17 +264,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("   Quantum evolution at different times:");
     for &t in &evolution_times {
         let start_time = Instant::now();
-        let evolved_state = quantum_evolution(
-            &quantum_hamiltonian.view(),
-            &initial_state.view(),
+        let evolved_state = quantum_evolution_complex(
+            &quantum_hamiltonian.mapv(|v| Complex::new(v, 0.0)).view(),
+            &initial_state.mapv(|v| Complex::new(v, 0.0)).view(),
             t,
             &quantum_config,
         )?;
         let quantum_time = start_time.elapsed();
 
         // Calculate probabilities
-        let prob_0 = evolved_state[[0, 0]].powi(2);
-        let prob_1 = evolved_state[[1, 0]].powi(2);
+        let prob_0 = evolved_state[[0, 0]].norm_sqr();
+        let prob_1 = evolved_state[[1, 0]].norm_sqr();
 
         println!(
             "   t = {:.3}π: |ψ⟩ = [{:.3}, {:.3}], P₀ = {:.3}, P₁ = {:.3} ({:.1}μs)",

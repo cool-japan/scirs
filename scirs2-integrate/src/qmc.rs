@@ -10,11 +10,17 @@
 //! The module includes several low-discrepancy sequence generators:
 //! - **Sobol sequences**: Well-distributed points with good coverage
 //! - **Halton sequences**: Based on van der Corput sequences with different prime bases
-//! - **Faure sequences**: Based on prime bases with matrix scrambling for improved uniformity
+//! - **Faure sequences**: Based on the powers of the Pascal matrix in a prime base
+//!
+//! All of them are randomised by their seed, so that [`qmc_quad`] can estimate the
+//! error from independent repetitions.
 
-use scirs2_core::ndarray::{s, Array1, Array2, ArrayView1};
+use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
 use scirs2_core::numeric::{Float, FromPrimitive};
-use scirs2_core::random::random;
+use scirs2_core::random::digital_net::{digits_to_unit, DigitalNet};
+use scirs2_core::random::qmc::{digits_in_base, FaureGenerator, HaltonGenerator};
+use scirs2_core::random::radical_inverse::RadicalInverse;
+use scirs2_core::random::{random, rngs::StdRng, RngExt, SeedableRng};
 use std::fmt;
 
 use crate::error::{IntegrateError, IntegrateResult};
@@ -53,30 +59,23 @@ pub trait QRNGEngine: Send + Sync {
 /// Simple pseudorandom number generator for benchmarking
 pub struct RandomGenerator {
     dim: usize,
-    // We don't use the _seed for random generation, just for new_from_seed
-    _seed: u64,
+    rng: StdRng,
 }
 
 impl RandomGenerator {
-    /// Create a new random number generator
+    /// Create a new generator; without a seed, a random one is drawn
     pub fn new(dim: usize, seed: Option<u64>) -> Self {
-        let _seed = seed.unwrap_or_else(random::<u64>);
-
-        Self { dim, _seed }
+        let mut rng = StdRng::seed_from_u64(seed.unwrap_or_else(random::<u64>));
+        Self {
+            dim,
+            rng: StdRng::seed_from_u64(rng.random()),
+        }
     }
 }
 
 impl QRNGEngine for RandomGenerator {
     fn random(&mut self, n: usize) -> Array2<f64> {
-        let mut result = Array2::zeros((n, self.dim));
-
-        for i in 0..n {
-            for j in 0..self.dim {
-                result[[i, j]] = random::<f64>();
-            }
-        }
-
-        result
+        Array2::from_shape_fn((n, self.dim), |_| self.rng.random::<f64>())
     }
 
     fn dim(&self) -> usize {
@@ -88,178 +87,51 @@ impl QRNGEngine for RandomGenerator {
     }
 }
 
-/// Sobol sequence generator
+/// Scrambled Sobol sequence generator
+///
+/// The seed selects a random linear scramble and a random digital shift: each
+/// point is uniformly distributed, sequences with different seeds are
+/// independent, and every block of `2^m` points is a digital net. Take a power of
+/// two as the number of points.
 pub struct Sobol {
     dim: usize,
-    seed: u64,
+    net: DigitalNet,
     curr_index: u64,
-    direction_numbers: Vec<Vec<u64>>,
-    last_point: Vec<u64>,
 }
 
 impl Sobol {
-    /// Create a new Sobol sequence generator
+    /// Create a new generator; without a seed, a random one is drawn
+    ///
+    /// # Panics
+    ///
+    /// If `dim` is larger than 21,201.
     pub fn new(dim: usize, seed: Option<u64>) -> Self {
-        let seed = seed.unwrap_or_else(random::<u64>);
-
-        let mut sobol = Self {
-            dim,
-            seed,
-            curr_index: 0,
-            direction_numbers: Vec::new(),
-            last_point: vec![0; dim],
-        };
-
-        sobol.initialize_direction_numbers();
-        sobol
-    }
-
-    /// Initialize direction numbers for Sobol sequence
-    fn initialize_direction_numbers(&mut self) {
-        self.direction_numbers = vec![Vec::new(); self.dim];
-
-        // First dimension uses powers of 2
-        self.direction_numbers[0] = (0..64).map(|i| 1u64 << (63 - i)).collect();
-
-        // For higher dimensions, use primitive polynomials and initial direction numbers
-        // This is a simplified set for up to 10 dimensions
-        let primitive_polynomials = [
-            0,  // dimension 0 (not used)
-            0,  // dimension 1 (powers of 2)
-            3,  // x + 1
-            7,  // x^2 + x + 1
-            11, // x^3 + x + 1
-            13, // x^3 + x^2 + 1
-            19, // x^4 + x + 1
-            25, // x^4 + x^3 + 1
-            37, // x^5 + x^2 + 1
-            41, // x^5 + x^3 + 1
-            55, // x^5 + x^4 + x^2 + x + 1
-        ];
-
-        let initial_numbers = vec![
-            vec![], // dimension 0
-            vec![], // dimension 1 (powers of 2)
-            vec![1],
-            vec![1, 1],
-            vec![1, 3, 1],
-            vec![1, 1, 3],
-            vec![1, 3, 3, 9],
-            vec![1, 1, 5, 5],
-            vec![1, 3, 1, 13],
-            vec![1, 1, 5, 5, 17],
-            vec![1, 3, 5, 5, 5],
-        ];
-
-        for d in 1..std::cmp::min(self.dim, primitive_polynomials.len()) {
-            let poly = primitive_polynomials[d];
-            let init_nums = &initial_numbers[d];
-
-            self.direction_numbers[d] = vec![0; 64];
-
-            // Set initial direction numbers
-            for (i, &num) in init_nums.iter().enumerate() {
-                self.direction_numbers[d][i] = (num as u64) << (63 - i);
-            }
-
-            // Generate remaining direction numbers using recurrence relation
-            let degree = self.bit_length(poly) - 1;
-            for i in degree..64 {
-                let mut value = self.direction_numbers[d][i - degree];
-
-                // Apply primitive polynomial recurrence
-                let mut poly_temp = poly;
-                for j in 1..degree {
-                    if poly_temp & 1 == 1 {
-                        value ^= self.direction_numbers[d][i - j];
-                    }
-                    poly_temp >>= 1;
-                }
-
-                self.direction_numbers[d][i] = value;
-            }
-        }
-
-        // For dimensions beyond our predefined set, use van der Corput sequences
-        for d in primitive_polynomials.len()..self.dim {
-            self.direction_numbers[d] = (0..64)
-                .map(|i| {
-                    let base = 2 + (d - primitive_polynomials.len()) as u64;
-                    self.van_der_corput_direction_number(i, base)
-                })
-                .collect();
-        }
-    }
-
-    /// Calculate bit length of a number
-    fn bit_length(&self, mut n: u64) -> usize {
-        let mut length = 0;
-        while n > 0 {
-            length += 1;
-            n >>= 1;
-        }
-        length
-    }
-
-    /// Generate van der Corput direction number as fallback
-    fn van_der_corput_direction_number(&self, i: usize, base: u64) -> u64 {
-        if i == 0 {
-            1u64 << 63
+        let mut rng = StdRng::seed_from_u64(seed.unwrap_or_else(random::<u64>));
+        // The empty net has no points to compute.
+        let mut net = if dim == 0 {
+            DigitalNet::from_columns(Vec::new())
         } else {
-            let mut value = 0u64;
-            let mut n = i + 1;
-            let mut denom = base;
-
-            while n > 0 && denom <= (1u64 << 63) {
-                value |= ((n % base as usize) as u64) << (64 - self.bit_length(denom));
-                n /= base as usize;
-                denom *= base;
+            match DigitalNet::sobol(dim) {
+                Ok(net) => net,
+                Err(error) => panic!("{error}"),
             }
-
-            value
+        };
+        net.scramble(&mut rng);
+        Self {
+            dim,
+            net,
+            curr_index: 0,
         }
-    }
-
-    /// Generate a Sobol sequence point using proper Sobol algorithm
-    fn generate_point(&mut self) -> Vec<f64> {
-        if self.curr_index == 0 {
-            self.curr_index = 1;
-            return vec![0.0; self.dim];
-        }
-
-        // Find rightmost zero bit in Gray code representation
-        let gray_code_index = self.curr_index ^ (self.curr_index >> 1);
-        let rightmost_zero = (!gray_code_index).trailing_zeros() as usize;
-
-        // Update the Sobol point
-        for d in 0..self.dim {
-            if rightmost_zero < self.direction_numbers[d].len() {
-                self.last_point[d] ^= self.direction_numbers[d][rightmost_zero];
-            }
-        }
-
-        self.curr_index += 1;
-
-        // Convert to floating point
-        self.last_point
-            .iter()
-            .map(|&x| (x as f64) / u64::MAX as f64)
-            .collect()
     }
 }
 
 impl QRNGEngine for Sobol {
     fn random(&mut self, n: usize) -> Array2<f64> {
-        let mut result = Array2::zeros((n, self.dim));
-
-        for i in 0..n {
-            let point = self.generate_point();
-            for j in 0..self.dim {
-                result[[i, j]] = point[j];
-            }
-        }
-
-        result
+        let first = self.curr_index;
+        self.curr_index += n as u64;
+        Array2::from_shape_fn((n, self.dim), |(i, d)| {
+            digits_to_unit(self.net.digits(first + i as u64, d))
+        })
     }
 
     fn dim(&self) -> usize {
@@ -271,71 +143,37 @@ impl QRNGEngine for Sobol {
     }
 }
 
-/// Halton sequence generator
+/// Scrambled Halton sequence generator
+///
+/// The seed selects one random permutation for each digit of each coordinate:
+/// each point is uniformly distributed, and sequences with different seeds are
+/// independent. The bases are the first `dim` primes.
 pub struct Halton {
     dim: usize,
-    seed: u64,
-    curr_index: usize,
+    digits: RadicalInverse,
+    curr_index: u64,
 }
 
 impl Halton {
-    /// Create a new Halton sequence generator
+    /// Create a new generator; without a seed, a random one is drawn
     pub fn new(dim: usize, seed: Option<u64>) -> Self {
-        let seed = seed.unwrap_or_else(random::<u64>);
-
+        let mut rng = StdRng::seed_from_u64(seed.unwrap_or_else(random::<u64>));
+        let bases = HaltonGenerator::generate_primes(dim);
         Self {
             dim,
-            seed,
+            digits: RadicalInverse::scrambled(bases, &mut rng),
             curr_index: 0,
         }
-    }
-
-    /// Generate a Halton sequence point
-    fn generate_point(&mut self) -> Vec<f64> {
-        let first_primes = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53];
-        let mut result = vec![0.0; self.dim];
-
-        // Scrambling offset using seed
-        let offset = (self.seed % 1000) as usize;
-
-        for d in 0..self.dim {
-            let base = if d < first_primes.len() {
-                first_primes[d]
-            } else {
-                // For dimensions beyond stored primes, use a simple formula
-                first_primes[d % first_primes.len()] + d
-            };
-
-            let mut f = 1.0;
-            let mut r = 0.0;
-            let mut n = self.curr_index + offset;
-
-            while n > 0 {
-                f /= base as f64;
-                r += f * (n % base) as f64;
-                n /= base;
-            }
-
-            result[d] = r;
-        }
-
-        self.curr_index += 1;
-        result
     }
 }
 
 impl QRNGEngine for Halton {
     fn random(&mut self, n: usize) -> Array2<f64> {
-        let mut result = Array2::zeros((n, self.dim));
-
-        for i in 0..n {
-            let point = self.generate_point();
-            for j in 0..self.dim {
-                result[[i, j]] = point[j];
-            }
-        }
-
-        result
+        let first = self.curr_index;
+        self.curr_index += n as u64;
+        Array2::from_shape_fn((n, self.dim), |(i, d)| {
+            self.digits.value(first + i as u64, d)
+        })
     }
 
     fn dim(&self) -> usize {
@@ -347,130 +185,34 @@ impl QRNGEngine for Halton {
     }
 }
 
-/// Faure sequence generator
+/// Faure sequence generator with a random digital shift
+///
+/// The base is the smallest prime that is not less than `dim`. The seed selects
+/// the shift: each point is uniformly distributed, and every block of `base^m`
+/// points is a net.
 pub struct Faure {
     dim: usize,
-    seed: u64,
-    curr_index: usize,
+    sequence: Option<FaureGenerator>,
+    shift: Vec<Vec<u32>>,
+    curr_index: u64,
 }
 
 impl Faure {
-    /// Create a new Faure sequence generator
+    /// Create a new generator; without a seed, a random one is drawn
     pub fn new(dim: usize, seed: Option<u64>) -> Self {
-        let seed = seed.unwrap_or_else(random::<u64>);
-
+        let mut rng = StdRng::seed_from_u64(seed.unwrap_or_else(random::<u64>));
+        // Only the dimension 0 has no Faure sequence.
+        let sequence = FaureGenerator::dimension(dim).ok();
+        let base = sequence.as_ref().map_or(2, FaureGenerator::base);
+        let digits = (53.0 / f64::from(base).log2()).ceil() as usize;
+        let shift = (0..dim)
+            .map(|_| (0..digits).map(|_| rng.random_range(0..base)).collect())
+            .collect();
         Self {
             dim,
-            seed,
+            sequence,
+            shift,
             curr_index: 0,
-        }
-    }
-
-    /// Generate a Faure sequence point
-    ///
-    /// The Faure sequence is based on a prime base p >= dim, where p is the smallest
-    /// prime number greater than or equal to the dimension.
-    fn generate_point(&mut self) -> Vec<f64> {
-        let base = self.find_prime_base(self.dim);
-        let mut result = vec![0.0; self.dim];
-
-        // Scrambling offset using seed
-        let offset = (self.seed % 1000) as usize;
-        let scrambled_index = self.curr_index + offset;
-
-        // Generate coordinates using Faure matrices
-        for (d, result_elem) in result.iter_mut().enumerate().take(self.dim) {
-            *result_elem = self.faure_coordinate(scrambled_index, d, base);
-        }
-
-        self.curr_index += 1;
-        result
-    }
-
-    /// Find the smallest prime >= n
-    fn find_prime_base(&self, n: usize) -> usize {
-        if n <= 2 {
-            return 2;
-        }
-
-        let mut candidate = n;
-        while !self.is_prime(candidate) {
-            candidate += 1;
-        }
-        candidate
-    }
-
-    /// Simple primality test
-    fn is_prime(&self, n: usize) -> bool {
-        if n < 2 {
-            return false;
-        }
-        if n == 2 {
-            return true;
-        }
-        if n.is_multiple_of(2) {
-            return false;
-        }
-
-        let sqrt_n = (n as f64).sqrt() as usize;
-        for i in (3..=sqrt_n).step_by(2) {
-            if n.is_multiple_of(i) {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Generate d-th coordinate using Faure construction
-    fn faure_coordinate(&self, index: usize, dimension: usize, base: usize) -> f64 {
-        if index == 0 {
-            return 0.0;
-        }
-
-        // Convert index to base-p representation and apply Faure matrix
-        let digits = self.to_base_digits(index, base);
-        let mut result = 0.0;
-        let mut base_power = base as f64;
-
-        // Apply Faure matrix transformation for dimension d
-        for (i, &digit) in digits.iter().enumerate() {
-            let transformed_digit = self.faure_matrix_element(i, dimension, base) * digit;
-            result += (transformed_digit % base) as f64 / base_power;
-            base_power *= base as f64;
-        }
-
-        result.fract() // Ensure result is in [0, 1)
-    }
-
-    /// Convert integer to base-p digits (least significant first)
-    fn to_base_digits(&self, mut n: usize, base: usize) -> Vec<usize> {
-        if n == 0 {
-            return vec![0];
-        }
-
-        let mut digits = Vec::new();
-        while n > 0 {
-            digits.push(n % base);
-            n /= base;
-        }
-        digits
-    }
-
-    /// Simplified Faure matrix element (for educational implementation)
-    /// In practice, this would use precomputed Pascal triangle modulo p
-    fn faure_matrix_element(&self, i: usize, dimension: usize, base: usize) -> usize {
-        // Simplified implementation using binomial coefficients mod p
-        // For a proper implementation, use Lucas' theorem and Pascal's triangle
-        if dimension == 0 {
-            if i == 0 {
-                1
-            } else {
-                0
-            }
-        } else {
-            // Approximate with a simple formula for demonstration
-            let offset = dimension * 7 + self.seed as usize % 13; // Add some scrambling
-            ((i + offset + 1) % base + 1) % base
         }
     }
 }
@@ -478,14 +220,21 @@ impl Faure {
 impl QRNGEngine for Faure {
     fn random(&mut self, n: usize) -> Array2<f64> {
         let mut result = Array2::zeros((n, self.dim));
-
-        for i in 0..n {
-            let point = self.generate_point();
-            for j in 0..self.dim {
-                result[[i, j]] = point[j];
+        let Some(sequence) = &self.sequence else {
+            return result;
+        };
+        let base = sequence.base();
+        for mut row in result.rows_mut() {
+            let digits = sequence.digits_at(self.curr_index);
+            self.curr_index += 1;
+            for ((value, mut digits), shift) in row.iter_mut().zip(digits).zip(&self.shift) {
+                digits.resize(digits.len().max(shift.len()), 0);
+                for (digit, add) in digits.iter_mut().zip(shift) {
+                    *digit = (*digit + add) % base;
+                }
+                *value = digits_in_base(&digits, base);
             }
         }
-
         result
     }
 
@@ -529,7 +278,7 @@ pub fn scale<T: Float + FromPrimitive>(
 /// * `n_points` - Number of QMC points per sample (default: 1024).
 /// * `qrng` - QRNGEngine to use for sampling points. If None, a Halton sequence is used.
 /// * `log` - If true, treat func as returning the log of the integrand and return log
-///   of the result.
+///   of the result and of the standard error. The limits must then not be reversed.
 ///
 /// # Returns
 ///
@@ -587,10 +336,10 @@ where
 
     // Check if a = b for any dimension, return 0 if so
     for i in 0..dim {
-        if (a[i] - b[i]).abs() < f64::EPSILON {
+        if a[i] == b[i] {
             return Ok(QMCQuadResult {
                 integral: if log { f64::NEG_INFINITY } else { 0.0 },
-                standard_error: 0.0,
+                standard_error: if log { f64::NEG_INFINITY } else { 0.0 },
             });
         }
     }
@@ -608,120 +357,27 @@ where
         }
     }
 
-    // Volume of the hypercube
-    let volume = (0..dim).map(|i| b_mod[i] - a_mod[i]).product::<f64>();
-    let delta = volume / (n_points as f64);
-
-    // Prepare for multiple _estimates
-    let mut estimates = Array1::<f64>::zeros(n_estimates);
-
-    // Generate independent samples and compute _estimates
-    for i in 0..n_estimates {
-        // Generate QMC sample
-        let sample = qrng.random(n_points);
-
-        // Scale to integration domain
-        let x = scale(&sample, &a_mod, &b_mod);
-
-        // Evaluate function at sample _points
-        let mut sum = 0.0;
-
-        if log {
-            let mut max_val = f64::NEG_INFINITY;
-            let mut log_values = Vec::with_capacity(n_points);
-
-            for j in 0..n_points {
-                let val = func(x.slice(s![j, ..]));
-                log_values.push(val);
-                if val > max_val {
-                    max_val = val;
-                }
-            }
-
-            // Compute log sum exp
-            let mut sum_exp = 0.0;
-            for val in log_values {
-                sum_exp += (val - max_val).exp();
-            }
-
-            estimates[i] = max_val + sum_exp.ln() + delta.ln();
-        } else {
-            for j in 0..n_points {
-                sum += func(x.slice(s![j, ..]));
-            }
-
-            estimates[i] = sum * delta;
-        }
-
-        // Get a new QRNG for next estimate with different scrambling
-        let seed = i as u64 + 1;
-        qrng = qrng.new_from_seed(seed);
+    if log && sign < 0.0 {
+        return Err(IntegrateError::ValueError(
+            "the limits are reversed in an odd number of coordinates: the integral is negative \
+             and has no logarithm"
+                .to_string(),
+        ));
     }
 
-    // Compute final estimate and error
-    let integral = if log {
-        let mut max_val = f64::NEG_INFINITY;
-        for i in 0..n_estimates {
-            if estimates[i] > max_val {
-                max_val = estimates[i];
-            }
-        }
+    // Volume of the hypercube
+    let volume = (0..dim).map(|i| b_mod[i] - a_mod[i]).product::<f64>();
 
-        let mut sum_exp = 0.0;
-        for i in 0..n_estimates {
-            sum_exp += (estimates[i] - max_val).exp();
-        }
+    // Independent estimates, each with a new scrambling
+    let mut estimates = Vec::with_capacity(n_estimates);
+    for i in 0..n_estimates {
+        estimates.push(single_estimate(
+            &func, &a_mod, &b_mod, n_points, &mut *qrng, log, volume,
+        ));
+        qrng = qrng.new_from_seed(i as u64 + 1);
+    }
 
-        max_val + (sum_exp / (n_estimates as f64)).ln()
-    } else {
-        estimates.sum() / (n_estimates as f64)
-    };
-
-    // Compute standard error
-    let standard_error = if n_estimates > 1 {
-        if log {
-            // For log space, compute standard error differently
-            let mean = integral;
-            let mut variance = 0.0;
-
-            for i in 0..n_estimates {
-                let diff = (estimates[i] - mean).exp();
-                variance += (diff - 1.0).powi(2);
-            }
-
-            variance /= (n_estimates - 1) as f64;
-            (variance / (n_estimates as f64)).sqrt().ln()
-        } else {
-            let mean = integral;
-            let mut variance = 0.0;
-
-            for estimate in estimates.iter().take(n_estimates) {
-                variance += (estimate - mean).powi(2);
-            }
-
-            variance /= (n_estimates - 1) as f64;
-            (variance / (n_estimates as f64)).sqrt()
-        }
-    } else if log {
-        f64::NEG_INFINITY
-    } else {
-        0.0
-    };
-
-    // Apply sign correction for reversed limits
-    let final_integral = if log && sign < 0.0 {
-        // For negative results in log space, we'd need complex numbers
-        // Since we don't support complex results, we'll just negate the result
-        // and warn about it in the documentation
-        -integral
-    } else {
-        integral * sign
-    };
-
-    Ok(QMCQuadResult {
-        integral: final_integral,
-        standard_error,
-    })
+    compute_qmc_result(estimates, log, sign)
 }
 
 /// Parallel Quasi-Monte Carlo integration with workers parameter
@@ -738,7 +394,7 @@ where
 /// * `n_points` - Number of sample points per estimate (default: 1024)
 /// * `qrng` - QRNGEngine to use for sampling points. If None, a Halton sequence is used.
 /// * `log` - If true, treat func as returning the log of the integrand and return log
-///   of the result.
+///   of the result and of the standard error. The limits must then not be reversed.
 /// * `workers` - Number of worker threads to use. If None, uses all available cores.
 ///
 /// # Returns
@@ -800,10 +456,10 @@ where
 
     // Check if a = b for any dimension, return 0 if so
     for i in 0..dim {
-        if (a[i] - b[i]).abs() < f64::EPSILON {
+        if a[i] == b[i] {
             return Ok(QMCQuadResult {
                 integral: if log { f64::NEG_INFINITY } else { 0.0 },
-                standard_error: 0.0,
+                standard_error: if log { f64::NEG_INFINITY } else { 0.0 },
             });
         }
     }
@@ -819,6 +475,14 @@ where
             b_mod[i] = a[i];
             sign *= -1.0;
         }
+    }
+
+    if log && sign < 0.0 {
+        return Err(IntegrateError::ValueError(
+            "the limits are reversed in an odd number of coordinates: the integral is negative \
+             and has no logarithm"
+                .to_string(),
+        ));
     }
 
     // Calculate domain volume
@@ -911,39 +575,7 @@ where
         .map(|_| {
             // Each thread gets its own QRNG instance with different seed
             let mut local_qrng = qrng.new_from_seed(scirs2_core::random::random());
-
-            // Sample points
-            let points = local_qrng.random(n_points);
-
-            // Transform points to integration domain and evaluate function
-            let mut sum = 0.0;
-
-            for i in 0..n_points {
-                let point = points.row(i);
-
-                // Transform from [0,1]^d to [a,b]^d
-                let mut transformed_point = Array1::zeros(a.len());
-                for j in 0..a.len() {
-                    transformed_point[j] = a[j] + point[j] * (b[j] - a[j]);
-                }
-
-                let value = func(transformed_point.view());
-
-                if log {
-                    // For log-space integration, we accumulate log values
-                    if value > f64::NEG_INFINITY {
-                        sum += value.exp() / n_points as f64;
-                    }
-                } else {
-                    sum += value / n_points as f64;
-                }
-            }
-
-            if log {
-                sum.ln() + volume.ln()
-            } else {
-                sum * volume
-            }
+            single_estimate(&func, a, b, n_points, &mut *local_qrng, log, volume)
         })
         .collect();
 
@@ -967,45 +599,41 @@ where
     F: Fn(ArrayView1<f64>) -> f64,
 {
     let mut estimates = Vec::with_capacity(n_estimates);
-
     for _ in 0..n_estimates {
-        // Sample _points
-        let points = qrng.random(n_points);
-
-        // Transform _points to integration domain and evaluate function
-        let mut sum = 0.0;
-
-        for i in 0..n_points {
-            let point = points.row(i);
-
-            // Transform from [0,1]^d to [a,b]^d
-            let mut transformed_point = Array1::zeros(a.len());
-            for j in 0..a.len() {
-                transformed_point[j] = a[j] + point[j] * (b[j] - a[j]);
-            }
-
-            let value = func(transformed_point.view());
-
-            if log {
-                // For log-space integration, we accumulate log values
-                if value > f64::NEG_INFINITY {
-                    sum += value.exp() / n_points as f64;
-                }
-            } else {
-                sum += value / n_points as f64;
-            }
-        }
-
-        let estimate = if log {
-            sum.ln() + volume.ln()
-        } else {
-            sum * volume
-        };
-
-        estimates.push(estimate);
+        estimates.push(single_estimate(
+            &func, a, b, n_points, &mut *qrng, log, volume,
+        ));
+        qrng = qrng.new_from_seed(random::<u64>());
     }
 
     compute_qmc_result(estimates, log, sign)
+}
+
+/// Estimate of the integral (or of its logarithm) from one block of points
+fn single_estimate<F>(
+    func: &F,
+    a: &Array1<f64>,
+    b: &Array1<f64>,
+    n_points: usize,
+    qrng: &mut dyn QRNGEngine,
+    log: bool,
+    volume: f64,
+) -> f64
+where
+    F: Fn(ArrayView1<f64>) -> f64,
+{
+    let points = scale(&qrng.random(n_points), a, b);
+    let values: Vec<f64> = points.rows().into_iter().map(func).collect();
+    let n = n_points as f64;
+    if !log {
+        return values.iter().sum::<f64>() / n * volume;
+    }
+    let largest = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if largest == f64::NEG_INFINITY {
+        return f64::NEG_INFINITY;
+    }
+    let sum: f64 = values.iter().map(|value| (value - largest).exp()).sum();
+    largest + (sum / n).ln() + volume.ln()
 }
 
 #[allow(dead_code)]
@@ -1014,64 +642,43 @@ fn compute_qmc_result(
     log: bool,
     sign: f64,
 ) -> IntegrateResult<QMCQuadResult<f64>> {
-    let n_estimates = estimates.len();
-
-    // Compute mean and variance
-    let integral = if log {
-        // For log-space, use log-sum-exp for numerical stability
-        let max_val = estimates.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        if max_val == f64::NEG_INFINITY {
-            f64::NEG_INFINITY
-        } else {
-            let sum_exp: f64 = estimates.iter().map(|&x| (x - max_val).exp()).sum();
-            max_val + (sum_exp / n_estimates as f64).ln()
-        }
+    if estimates.is_empty() {
+        return Err(IntegrateError::ValueError(
+            "at least one estimate is necessary".to_string(),
+        ));
+    }
+    // In the logarithmic case the estimates are taken relative to the largest
+    // one, so that no exponential is too large or too small.
+    let largest = estimates.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if log && largest == f64::NEG_INFINITY {
+        return Ok(QMCQuadResult {
+            integral: f64::NEG_INFINITY,
+            standard_error: f64::NEG_INFINITY,
+        });
+    }
+    let values: Vec<f64> = if log {
+        estimates.iter().map(|x| (x - largest).exp()).collect()
     } else {
-        estimates.iter().sum::<f64>() / n_estimates as f64
+        estimates
     };
-
-    let standard_error = if estimates.len() > 1 {
-        if log {
-            // For log-space, compute variance in log domain
-            let mean = integral;
-            let mut variance = 0.0;
-
-            for estimate in estimates.iter().take(n_estimates) {
-                let diff = estimate - mean;
-                variance += diff * diff;
-            }
-
-            variance /= (n_estimates - 1) as f64;
-            (variance / (n_estimates as f64)).sqrt().ln()
-        } else {
-            let mean = integral;
-            let mut variance = 0.0;
-
-            for estimate in estimates.iter().take(n_estimates) {
-                variance += (estimate - mean).powi(2);
-            }
-
-            variance /= (n_estimates - 1) as f64;
-            (variance / (n_estimates as f64)).sqrt()
-        }
-    } else if log {
-        f64::NEG_INFINITY
+    let n = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / n;
+    let error = if values.len() > 1 {
+        let squares: f64 = values.iter().map(|x| (x - mean).powi(2)).sum();
+        (squares / (n - 1.0) / n).sqrt()
     } else {
         0.0
     };
-
-    // Apply sign correction for reversed limits
-    let final_integral = if log && sign < 0.0 {
-        // For negative results in log space, we'd need complex numbers
-        // Since we don't support complex results, we'll just negate the result
-        -integral
+    Ok(if log {
+        QMCQuadResult {
+            integral: largest + mean.ln(),
+            standard_error: largest + error.ln(),
+        }
     } else {
-        integral * sign
-    };
-
-    Ok(QMCQuadResult {
-        integral: final_integral,
-        standard_error,
+        QMCQuadResult {
+            integral: sign * mean,
+            standard_error: error,
+        }
     })
 }
 
@@ -1164,9 +771,7 @@ mod tests {
             .expect("Operation failed");
 
         // Expected result is 1/4 = 0.25
-        // Note: This simplified Faure implementation may not achieve optimal convergence
-        // Production implementations would use proper Pascal triangle modulo p matrices
-        assert_abs_diff_eq!(result.integral, 0.25, epsilon = 0.2);
+        assert_abs_diff_eq!(result.integral, 0.25, epsilon = 1e-3);
     }
 
     #[test]

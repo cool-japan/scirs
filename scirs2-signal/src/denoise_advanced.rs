@@ -253,7 +253,8 @@ fn bayesian_denoise(
     }
 
     // Reconstruct
-    let denoised = waverec(&denoised_coeffs.to_wavedec(), config.wavelet)?;
+    let mut denoised = waverec(&denoised_coeffs.to_wavedec(), config.wavelet)?;
+    denoised.truncate(signal.len());
 
     Ok((denoised, thresholds))
 }
@@ -311,7 +312,8 @@ fn block_threshold_denoise(
     }
 
     // Reconstruct
-    let denoised = waverec(&denoised_coeffs.to_wavedec(), config.wavelet)?;
+    let mut denoised = waverec(&denoised_coeffs.to_wavedec(), config.wavelet)?;
+    denoised.truncate(signal.len());
 
     Ok((denoised, thresholds))
 }
@@ -364,6 +366,10 @@ fn standard_denoise(
     Ok((result, thresholds))
 }
 
+fn too_short() -> SignalError {
+    SignalError::ValueError("The signal is too short for this wavelet".to_string())
+}
+
 /// Estimate noise level from signal
 #[allow(dead_code)]
 fn estimate_noise_level(signal: &[f64], config: &AdvancedDenoiseConfig) -> SignalResult<f64> {
@@ -371,7 +377,7 @@ fn estimate_noise_level(signal: &[f64], config: &AdvancedDenoiseConfig) -> Signa
         NoiseEstimation::MAD => {
             // Use MAD of finest scale wavelet coefficients
             let coeffs = wavedec(signal, config.wavelet, Some(1), None)?;
-            let detail = &coeffs[1]; // First detail coefficients
+            let detail = coeffs.get(1).ok_or_else(too_short)?; // First detail coefficients
 
             // Compute median
             let mut sorted = detail.clone();
@@ -390,7 +396,7 @@ fn estimate_noise_level(signal: &[f64], config: &AdvancedDenoiseConfig) -> Signa
             // Standard deviation of finest scale coefficients
             let coeffs_raw = wavedec(signal, config.wavelet, Some(1), None)?;
             let coeffs = DecompositionResult::from_wavedec(coeffs_raw);
-            let detail = &coeffs.details[0];
+            let detail = coeffs.details.first().ok_or_else(too_short)?;
 
             let mean = detail.iter().sum::<f64>() / detail.len() as f64;
             let variance =
@@ -402,7 +408,7 @@ fn estimate_noise_level(signal: &[f64], config: &AdvancedDenoiseConfig) -> Signa
             // Interquartile range based estimation
             let coeffs_raw = wavedec(signal, config.wavelet, Some(1), None)?;
             let coeffs = DecompositionResult::from_wavedec(coeffs_raw);
-            let mut detail = coeffs.details[0].to_vec();
+            let mut detail = coeffs.details.first().ok_or_else(too_short)?.to_vec();
             detail.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
             let q1_idx = detail.len() / 4;
@@ -530,6 +536,10 @@ pub fn wavelet_packet_denoise(
     let mut overrides: HashMap<(usize, usize), Vec<f64>> = HashMap::new();
 
     for &(level, pos) in &best_basis {
+        // The approximation carries the signal, not only noise
+        if pos == 0 {
+            continue;
+        }
         let node = tree.nodes.get(&(level, pos)).ok_or_else(|| {
             SignalError::ValueError(format!(
                 "Best-basis node ({}, {}) not found in tree",

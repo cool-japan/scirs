@@ -704,90 +704,24 @@ where
     ))
 }
 
-/// Stable computation of matrix exponential using scaling and squaring
+/// Matrix exponential, computed in `f64` by [`matrix_functions::expm`].
+///
+/// `scaling_threshold` was the norm up to which a truncated series was used. The scaling
+/// follows from the norms of the powers of the matrix now, and the argument has no effect.
+///
+/// # Errors
+///
+/// If the matrix is not square or not finite.
+///
+/// [`matrix_functions::expm`]: crate::numeric::matrix_functions::expm
 #[allow(dead_code)]
 pub fn matrix_exp_stable<T: Float + StableComputation>(
     a: &ArrayView2<T>,
     scaling_threshold: Option<T>,
 ) -> CoreResult<Array2<T>> {
-    let n = a.nrows();
-
-    if a.ncols() != n {
-        return Err(CoreError::ValidationError(ErrorContext::new(
-            "Matrix must be square",
-        )));
-    }
-
-    let threshold = scaling_threshold.unwrap_or(cast::<f64, T>(0.5).unwrap_or(T::one()));
-
-    // Compute matrix norm
-    let mut norm = T::zero();
-    for i in 0..n {
-        let mut row_sum = T::zero();
-        for j in 0..n {
-            row_sum = row_sum + a[[i, j]].abs();
-        }
-        norm = norm.max(row_sum);
-    }
-
-    // Determine scaling factor
-    let mut s = 0;
-    let mut scaled_norm = norm;
-    while scaled_norm > threshold {
-        scaled_norm = scaled_norm / cast::<f64, T>(2.0).unwrap_or(T::one());
-        s += 1;
-    }
-
-    // Scale matrix
-    let scale = cast::<f64, T>(2.0_f64.powi(s)).unwrap_or(T::one());
-    let mut a_scaled = Array2::zeros((n, n));
-    for i in 0..n {
-        for j in 0..n {
-            a_scaled[[i, j]] = a[[i, j]] / scale;
-        }
-    }
-
-    // Padé approximation (simplified - using Taylor series for demonstration)
-    let mut result = Array2::eye(n);
-    let mut term: Array2<T> = Array2::eye(n);
-    let mut factorial = T::one();
-
-    for k in 1..10 {
-        // Matrix multiplication
-        let mut new_term = Array2::zeros((n, n));
-        for i in 0..n {
-            for j in 0..n {
-                for l in 0..n {
-                    new_term[[i, j]] = new_term[[i, j]] + term[[i, l]] * a_scaled[[l, j]];
-                }
-            }
-        }
-        term = new_term;
-
-        factorial = factorial * cast::<i32, T>(k).unwrap_or(T::one());
-
-        // Add term
-        for i in 0..n {
-            for j in 0..n {
-                result[[i, j]] = result[[i, j]] + term[[i, j]] / factorial;
-            }
-        }
-    }
-
-    // Square s times
-    for _ in 0..s {
-        let mut squared = Array2::zeros((n, n));
-        for i in 0..n {
-            for j in 0..n {
-                for k in 0..n {
-                    squared[[i, j]] = squared[[i, j]] + result[[i, k]] * result[[k, j]];
-                }
-            }
-        }
-        result = squared;
-    }
-
-    Ok(result)
+    let _ = scaling_threshold;
+    use crate::numeric::matrix_functions::{expm, map_real};
+    map_real(a, expm).map_err(|e| CoreError::ValidationError(ErrorContext::new(e.to_string())))
 }
 
 #[cfg(test)]

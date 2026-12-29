@@ -273,19 +273,20 @@ where
                 sum_wxy = sum_wxy + w * x * y[j];
             }
 
-            let det = sum_w * sum_wxx - sum_wx * sum_wx;
-            if det.abs() < F::from(1e-15).unwrap_or(F::zero()) {
+            if let Some(det) =
+                scirs2_core::numeric::small_matrix::det2([[sum_w, sum_wx], [sum_wx, sum_wxx]])
+            {
+                let a = (sum_wxx * sum_wy - sum_wx * sum_wxy) / det;
+                // b = (sum_w * sum_wxy - sum_wx * sum_wy) / det;
+                // At x = x_target (i.e., x - x_target = 0), prediction = a
+                Ok(a)
+            } else {
                 // Singular, fall back to weighted mean
                 if sum_w > F::zero() {
                     Ok(sum_wy / sum_w)
                 } else {
                     Ok(y[target_idx])
                 }
-            } else {
-                let a = (sum_wxx * sum_wy - sum_wx * sum_wxy) / det;
-                // b = (sum_w * sum_wxy - sum_wx * sum_wy) / det;
-                // At x = x_target (i.e., x - x_target = 0), prediction = a
-                Ok(a)
             }
         }
         2 => {
@@ -321,20 +322,16 @@ where
             s[2][1] = s[1][2];
 
             // Solve 3x3 system using Cramer's rule
-            let det = s[0][0] * (s[1][1] * s[2][2] - s[1][2] * s[2][1])
-                - s[0][1] * (s[1][0] * s[2][2] - s[1][2] * s[2][0])
-                + s[0][2] * (s[1][0] * s[2][1] - s[1][1] * s[2][0]);
-
-            if det.abs() < F::from(1e-15).unwrap_or(F::zero()) {
-                // Singular, fall back to linear
-                fit_weighted_poly(target_idx, start, end, y, weights, 1)
-            } else {
+            if let Some(det) = scirs2_core::numeric::small_matrix::det3(s) {
                 let a = (rhs[0] * (s[1][1] * s[2][2] - s[1][2] * s[2][1])
                     - s[0][1] * (rhs[1] * s[2][2] - s[1][2] * rhs[2])
                     + s[0][2] * (rhs[1] * s[2][1] - s[1][1] * rhs[2]))
                     / det;
                 // At x = x_target (x - x_target = 0), prediction = a
                 Ok(a)
+            } else {
+                // Singular, fall back to linear
+                fit_weighted_poly(target_idx, start, end, y, weights, 1)
             }
         }
         _ => Err(TimeSeriesError::InvalidParameter {

@@ -168,7 +168,9 @@ where
     }
 
     // Reconstruct signal from thresholded coefficients
-    waverec(&thresholded_coeffs, wavelet)
+    let mut denoised = waverec(&thresholded_coeffs, wavelet)?;
+    denoised.truncate(data.len());
+    Ok(denoised)
 }
 
 /// Apply hard thresholding to wavelet coefficients

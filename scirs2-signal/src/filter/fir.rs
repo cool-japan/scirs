@@ -9,11 +9,6 @@ use crate::error::{SignalError, SignalResult};
 use scirs2_core::numeric::{Float, NumCast};
 use std::fmt::Debug;
 
-/// Minimum absolute difference for barycentric weight computation to avoid division by zero.
-const BARY_EPSILON: f64 = 1e-15;
-/// Minimum denominator magnitude for barycentric interpolation to avoid division by zero.
-const BARY_MIN_DENOM: f64 = 1e-30;
-
 #[allow(unused_imports)]
 /// FIR filter design using window method
 ///
@@ -25,7 +20,7 @@ const BARY_MIN_DENOM: f64 = 1e-30;
 /// * `numtaps` - Number of filter taps (filter order + 1)
 /// * `cutoff` - Cutoff frequency (normalized from 0 to 1, where 1 is Nyquist frequency)
 /// * `window` - Window function name ("hamming", "hann", "blackman", "kaiser", etc.)
-/// * `pass_zero` - If true, the filter is lowpass; if false, highpass
+/// * `pass_zero` - If true, the filter is lowpass; if false, highpass (odd `numtaps` only)
 ///
 /// # Returns
 ///
@@ -60,60 +55,48 @@ where
 
     let wc = validate_cutoff_frequency(cutoff)?;
 
-    // Calculate the ideal impulse response
+    if !pass_zero && _numtaps.is_multiple_of(2) {
+        return Err(SignalError::ValueError(
+            "A highpass filter needs an odd number of taps: with an even number the gain at the Nyquist frequency is zero".to_string(),
+        ));
+    }
+
+    // Ideal impulse response of the lowpass; the highpass is a unit impulse minus that
     let mid = (_numtaps - 1) as f64 / 2.0;
-    let mut h = vec![0.0; _numtaps];
-
-    for (i, item) in h.iter_mut().enumerate() {
-        let n = i as f64 - mid;
-
-        if n == 0.0 {
-            // At n=0, use L'Hôpital's rule result
-            *item = if pass_zero {
-                wc / std::f64::consts::PI
-            } else {
-                1.0 - wc / std::f64::consts::PI
-            };
-        } else {
-            // General case: sinc function
-            let sinc_val = (wc * std::f64::consts::PI * n).sin() / (std::f64::consts::PI * n);
-            *item = if pass_zero {
-                sinc_val
-            } else {
-                // Highpass: subtract lowpass from delta function
-                if i == _numtaps / 2 {
-                    1.0 - sinc_val
-                } else {
-                    -sinc_val
-                }
-            };
-        }
-    }
-
-    // Apply window function
     let window_coeffs = generate_window(_numtaps, window)?;
-    for (i, coeff) in h.iter_mut().enumerate() {
-        *coeff *= window_coeffs[i];
-    }
+    let mut h: Vec<f64> = window_coeffs
+        .iter()
+        .enumerate()
+        .map(|(i, weight)| {
+            let n = i as f64 - mid;
+            let angle = std::f64::consts::PI * n;
+            let lowpass = if n == 0.0 {
+                wc
+            } else {
+                (wc * angle).sin() / angle
+            };
+            let impulse = if n == 0.0 { 1.0 } else { 0.0 };
+            weight
+                * if pass_zero {
+                    lowpass
+                } else {
+                    impulse - lowpass
+                }
+        })
+        .collect();
 
-    // Normalize to ensure unity gain at DC (for lowpass) or Nyquist (for highpass)
-    let sum: f64 = h.iter().sum();
-    if pass_zero && sum.abs() > 1e-10 {
-        for coeff in &mut h {
-            *coeff /= sum;
-        }
-    } else if !pass_zero {
-        // For highpass, normalize for unity gain at Nyquist
-        let nyquist_response: f64 = h
-            .iter()
+    // Unit gain at DC (lowpass) or at the Nyquist frequency (highpass)
+    let gain: f64 = if pass_zero {
+        h.iter().sum()
+    } else {
+        // The middle tap has the sign +1
+        h.iter()
             .enumerate()
-            .map(|(i, &coeff)| coeff * (-1.0_f64).powi(i as i32))
-            .sum();
-        if nyquist_response.abs() > 1e-10 {
-            for coeff in &mut h {
-                *coeff /= nyquist_response;
-            }
-        }
+            .map(|(i, c)| if i % 2 == (_numtaps / 2) % 2 { *c } else { -c })
+            .sum()
+    };
+    if gain != 0.0 {
+        h.iter_mut().for_each(|c| *c /= gain);
     }
 
     Ok(h)
@@ -221,271 +204,244 @@ pub fn remez(
     let max_iter = max_iter.unwrap_or(25);
     let grid_density = grid_density.unwrap_or(16);
 
-    // Calculate filter half-order
-    let filter_order = numtaps - 1;
-    let m = filter_order / 2;
+    // The amplitude is a cosine polynomial P with `terms` coefficients for an odd number of taps
+    // and cos(omega / 2) P for an even number, which makes it zero at the Nyquist frequency
+    let odd = !numtaps.is_multiple_of(2);
+    let terms = numtaps.div_ceil(2);
+    let factor = |omega: f64| if odd { 1.0 } else { (0.5 * omega).cos() };
+    if !odd && bands[bands.len() - 1] == 1.0 && desired[desired.len() - 1] != 0.0 {
+        return Err(SignalError::ValueError(
+            "A filter with an even number of taps has the gain zero at the Nyquist frequency"
+                .to_string(),
+        ));
+    }
 
-    // Alternation theorem: M+2 extremal frequencies
-    let r = m + 2;
-
-    // Set up the dense frequency grid
-    let grid_size = grid_density * filter_order;
-    let mut omega_grid = Vec::with_capacity(grid_size);
-    let mut desired_grid = Vec::with_capacity(grid_size);
-    let mut weight_grid = Vec::with_capacity(grid_size);
-    let mut band_index_grid = Vec::with_capacity(grid_size);
-
-    // Build the frequency grid for each band
-    for band_idx in 0..num_bands {
-        let band_start = bands[2 * band_idx];
-        let band_end = bands[2 * band_idx + 1];
-        let band_points = ((band_end - band_start) * grid_size as f64)
-            .round()
-            .max(2.0) as usize;
-
-        for i in 0..band_points {
-            let frac = if band_points > 1 {
-                i as f64 / (band_points as f64 - 1.0)
-            } else {
-                0.0
-            };
-            let omega = band_start + (band_end - band_start) * frac;
-            omega_grid.push(omega * std::f64::consts::PI);
-
-            // Linear interpolation for desired response
-            let des = desired[2 * band_idx] * (1.0 - frac) + desired[2 * band_idx + 1] * frac;
-            desired_grid.push(des);
-
-            // Use per-band weight
-            weight_grid.push(band_weights[band_idx]);
-            band_index_grid.push(band_idx);
+    // Dense grid in each band
+    let spacing = 1.0 / (grid_density.max(1) * terms) as f64;
+    let mut grid: Vec<GridPoint> = Vec::new();
+    for band in 0..num_bands {
+        let (start, end) = (bands[2 * band], bands[2 * band + 1]);
+        let steps = ((end - start) / spacing).ceil().max(1.0) as usize;
+        for i in 0..=steps {
+            let fraction = i as f64 / steps as f64;
+            let omega = std::f64::consts::PI * (start + (end - start) * fraction);
+            let scale = factor(omega);
+            if scale < 1e-9 {
+                continue;
+            }
+            let wanted = desired[2 * band] * (1.0 - fraction) + desired[2 * band + 1] * fraction;
+            grid.push(GridPoint {
+                x: omega.cos(),
+                desired: wanted / scale,
+                weight: band_weights[band] * scale,
+                band,
+            });
         }
     }
 
-    let grid_len = omega_grid.len();
-    if grid_len < r {
+    // Alternation theorem: the error of the best P has terms + 1 extrema of alternating sign
+    let count = terms + 1;
+    if grid.len() < count {
         return Err(SignalError::ValueError(
             "Grid too small for the requested filter order".to_string(),
         ));
     }
-
-    // Initialize extremal frequencies uniformly across the grid
-    let mut extremal_freqs: Vec<usize> = (0..r).map(|i| i * (grid_len - 1) / (r - 1)).collect();
-
-    // Remez exchange algorithm
-    let mut prev_delta = f64::MAX;
-
-    for _iter in 0..max_iter {
-        // Step 1: Compute x = cos(omega) at extremal points
-        let x_ext: Vec<f64> = extremal_freqs
+    // Rounding errors of the error curve
+    let rounding = 1e-12
+        * grid
             .iter()
-            .map(|&idx| omega_grid[idx].cos())
-            .collect();
-
-        // Step 2: Compute barycentric weights
-        let bary = compute_barycentric_weights(&x_ext);
-
-        // Step 3: Gather desired and weight values at extremal points
-        let d_ext: Vec<f64> = extremal_freqs
-            .iter()
-            .map(|&idx| desired_grid[idx])
-            .collect();
-        let w_ext: Vec<f64> = extremal_freqs.iter().map(|&idx| weight_grid[idx]).collect();
-
-        // Step 4: Compute delta via alternation formula
-        let (num, den) = delta_numerator_denominator(&bary, &d_ext, &w_ext);
-        let delta = if den.abs() < BARY_MIN_DENOM {
-            0.0
-        } else {
-            num / den
-        };
-
-        // Step 5: Compute adjusted values E_i = D_i - (-1)^i * delta / W_i
-        let e_ext: Vec<f64> = (0..r)
-            .map(|i| {
-                let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
-                d_ext[i] - sign * delta / w_ext[i]
-            })
-            .collect();
-
-        // Step 6: Evaluate P on dense grid using barycentric interpolation with E values
-        let mut errors = Vec::with_capacity(grid_len);
-        for i in 0..grid_len {
-            let xg = omega_grid[i].cos();
-            let p_val = barycentric_eval(&bary, &x_ext, &e_ext, xg);
-            let err = weight_grid[i] * (desired_grid[i] - p_val);
-            errors.push(err);
-        }
-
-        // Step 7: Find new extremal set - local maxima of |weighted error|
-        let abs_errors: Vec<f64> = errors.iter().map(|e| e.abs()).collect();
-        let mut candidates: Vec<(usize, f64)> = Vec::new();
-
-        // Check boundaries
-        if grid_len > 1 && abs_errors[0] >= abs_errors[1] {
-            candidates.push((0, abs_errors[0]));
-        }
-        if grid_len > 1 && abs_errors[grid_len - 1] >= abs_errors[grid_len - 2] {
-            candidates.push((grid_len - 1, abs_errors[grid_len - 1]));
-        }
-
-        // Interior local maxima
-        for i in 1..(grid_len - 1) {
-            if abs_errors[i] >= abs_errors[i - 1] && abs_errors[i] >= abs_errors[i + 1] {
-                candidates.push((i, abs_errors[i]));
+            .fold(0.0_f64, |m, p| m.max((p.weight * p.desired).abs()));
+    // With evenly spread points a long filter with several bands starts so far from the solution
+    // that the exchange breaks down in rounding errors. The extrema of a filter of half the length
+    // show how the points divide among the bands, so the lengths are doubled up to the wanted one.
+    let mut counts = vec![count];
+    let mut smallest = count;
+    while smallest > 8 {
+        smallest = smallest.div_ceil(2);
+        counts.push(smallest);
+    }
+    let mut extrema = vec![0, grid.len() - 1];
+    let mut converged = None;
+    for &count in counts.iter().rev() {
+        extrema = spread(&extrema, count, grid.len());
+        converged = None;
+        for _ in 0..max_iter.max(1) {
+            let (interpolant, delta) = Interpolant::levelled(&grid, &extrema);
+            let errors: Vec<f64> = grid
+                .iter()
+                .map(|p| p.weight * (p.desired - interpolant.at(p.x)))
+                .collect();
+            let largest = errors.iter().fold(0.0_f64, |max, e| max.max(e.abs()));
+            let level = delta.abs() * (1.0 - 1e-9) - rounding;
+            let next = exchange(&grid, &errors, level, count);
+            if largest <= delta.abs() * (1.0 + 1e-6) + rounding || next.as_ref() == Some(&extrema) {
+                converged = Some(interpolant);
+                break;
+            }
+            match next {
+                Some(next) => extrema = next,
+                None => break,
             }
         }
-
-        // Sort by error magnitude descending, keep r largest
-        candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        candidates.truncate(r);
-
-        // Sort by grid index for proper ordering
-        candidates.sort_by_key(|c| c.0);
-
-        if candidates.len() >= r {
-            extremal_freqs = candidates.iter().map(|c| c.0).collect();
-        }
-
-        // Convergence check: relative change in delta
-        let abs_delta = delta.abs();
-        if abs_delta > 0.0 && (prev_delta - abs_delta).abs() < 1e-10 * abs_delta {
-            break;
-        }
-        prev_delta = abs_delta;
     }
-
-    // Final pass: compute the polynomial values at extremal points one more time
-    let x_ext: Vec<f64> = extremal_freqs
-        .iter()
-        .map(|&idx| omega_grid[idx].cos())
-        .collect();
-    let bary = compute_barycentric_weights(&x_ext);
-    let d_ext: Vec<f64> = extremal_freqs
-        .iter()
-        .map(|&idx| desired_grid[idx])
-        .collect();
-    let w_ext: Vec<f64> = extremal_freqs.iter().map(|&idx| weight_grid[idx]).collect();
-    let (num, den) = delta_numerator_denominator(&bary, &d_ext, &w_ext);
-    let delta = if den.abs() < BARY_MIN_DENOM {
-        0.0
-    } else {
-        num / den
+    let Some(interpolant) = converged else {
+        return Err(SignalError::ComputationError(format!(
+            "The Remez exchange did not converge within {max_iter} iterations; try more iterations, a denser grid or wider transition bands"
+        )));
     };
-    let e_ext: Vec<f64> = (0..r)
-        .map(|i| {
-            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
-            d_ext[i] - sign * delta / w_ext[i]
+
+    // The taps are the inverse discrete Fourier transform of `numtaps` samples of the amplitude
+    let n = numtaps as f64;
+    let samples: Vec<f64> = (0..=(numtaps - 1) / 2)
+        .map(|k| {
+            let omega = 2.0 * std::f64::consts::PI * k as f64 / n;
+            factor(omega) * interpolant.at(omega.cos())
         })
         .collect();
-
-    // Coefficient extraction via inverse DCT-I
-    // Sample P at M+1 evenly-spaced DCT-I nodes
-    let m_plus_1 = m + 1;
-    let mut p_samples = Vec::with_capacity(m_plus_1);
-    for k in 0..m_plus_1 {
-        let theta = std::f64::consts::PI * k as f64 / m as f64;
-        let xg = theta.cos();
-        let p_val = barycentric_eval(&bary, &x_ext, &e_ext, xg);
-        p_samples.push(p_val);
-    }
-
-    // Inverse DCT-I to get cosine-series coefficients
-    let mut a_coeffs = vec![0.0; m_plus_1];
-    for k in 0..m_plus_1 {
-        let mut sum = 0.0;
-        for (n, &p_n) in p_samples.iter().enumerate() {
-            let cos_val = (std::f64::consts::PI * k as f64 * n as f64 / m as f64).cos();
-            let weight = if n == 0 || n == m { 0.5 } else { 1.0 };
-            sum += weight * p_n * cos_val;
-        }
-        a_coeffs[k] = sum * 2.0 / m as f64;
-    }
-    // The first coefficient needs halving (DCT-I normalization)
-    a_coeffs[0] /= 2.0;
-
-    // Map to symmetric FIR taps: h[M] = a[0], h[M +/- k] = a[k]/2
+    let mid = (n - 1.0) / 2.0;
     let mut h = vec![0.0; numtaps];
-    h[m] = a_coeffs[0];
-    for k in 1..m_plus_1 {
-        let val = a_coeffs[k] / 2.0;
-        if m + k < numtaps {
-            h[m + k] = val;
-        }
-        if m >= k {
-            h[m - k] = val;
-        }
+    for i in 0..numtaps.div_ceil(2) {
+        let sum: f64 = samples[1..]
+            .iter()
+            .enumerate()
+            .map(|(k, sample)| {
+                let angle = 2.0 * std::f64::consts::PI * (k + 1) as f64 * (i as f64 - mid) / n;
+                sample * angle.cos()
+            })
+            .sum();
+        let tap = (samples[0] + 2.0 * sum) / n;
+        h[i] = tap;
+        h[numtaps - 1 - i] = tap;
     }
 
     Ok(h)
 }
 
-/// Compute barycentric weights for interpolation nodes.
+/// Point of the frequency grid of [`remez`]
+struct GridPoint {
+    /// Cosine of the angular frequency
+    x: f64,
+    desired: f64,
+    weight: f64,
+    band: usize,
+}
+
+/// Polynomial in barycentric form
+struct Interpolant {
+    nodes: Vec<(f64, f64, f64)>,
+}
+
+impl Interpolant {
+    /// Polynomial whose weighted error at the extrema has the same size and alternating signs,
+    /// together with that error
+    fn levelled(grid: &[GridPoint], extrema: &[usize]) -> (Self, f64) {
+        let points: Vec<&GridPoint> = extrema.iter().map(|&i| &grid[i]).collect();
+        // Factors of 2 keep the products near 1 (the nodes lie in an interval of length 2)
+        let weights: Vec<f64> = points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                points
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != i)
+                    .fold(1.0, |w, (_, q)| w / (2.0 * (p.x - q.x)))
+            })
+            .collect();
+        let sign = |i: usize| if i.is_multiple_of(2) { 1.0 } else { -1.0 };
+        let (mut numerator, mut denominator) = (0.0, 0.0);
+        for (i, (p, w)) in points.iter().zip(&weights).enumerate() {
+            numerator += w * p.desired;
+            denominator += sign(i) * w / p.weight;
+        }
+        let delta = numerator / denominator;
+        let nodes = points
+            .iter()
+            .zip(&weights)
+            .enumerate()
+            .map(|(i, (p, w))| (p.x, p.desired - sign(i) * delta / p.weight, *w))
+            .collect();
+        (Self { nodes }, delta)
+    }
+
+    fn at(&self, x: f64) -> f64 {
+        let (mut numerator, mut denominator) = (0.0, 0.0);
+        for (node, value, weight) in &self.nodes {
+            if x == *node {
+                return *value;
+            }
+            let term = weight / (x - node);
+            numerator += term * value;
+            denominator += term;
+        }
+        numerator / denominator
+    }
+}
+
+/// `count` different grid indices below `len` that are distributed like the given ones
 ///
-/// Given nodes `x[0..n]`, returns weights `lambda[i] = 1 / prod_{j != i}(x[i] - x[j])`.
-fn compute_barycentric_weights(x: &[f64]) -> Vec<f64> {
-    let n = x.len();
-    let mut w = vec![1.0; n];
-    for i in 0..n {
-        for j in 0..n {
-            if i != j {
-                let diff = x[i] - x[j];
-                if diff.abs() < BARY_EPSILON {
-                    // Avoid division by zero; use a large but finite weight contribution
-                    w[i] /= if diff >= 0.0 {
-                        BARY_EPSILON
-                    } else {
-                        -BARY_EPSILON
-                    };
-                } else {
-                    w[i] /= diff;
+/// `points` are at least two increasing indices, and `count` is at least two and at most `len`.
+fn spread(points: &[usize], count: usize, len: usize) -> Vec<usize> {
+    let last = points.len() - 1;
+    let mut spread: Vec<usize> = (0..count)
+        .map(|i| {
+            let position = i * last;
+            let k = (position / (count - 1)).min(last - 1);
+            let part = (position - k * (count - 1)) as f64 / (count - 1) as f64;
+            points[k] + ((points[k + 1] - points[k]) as f64 * part).round() as usize
+        })
+        .collect();
+    for i in 1..count {
+        spread[i] = spread[i].max(spread[i - 1] + 1);
+    }
+    for (i, index) in spread.iter_mut().enumerate() {
+        *index = (*index).min(len - (count - i));
+    }
+    spread
+}
+
+/// `count` extrema of the error with alternating signs, among them the largest one; `None` if there
+/// are not so many
+///
+/// Extrema below the present `level` are left out: with one of them the next level could be lower,
+/// and the exchange could run in a circle.
+fn exchange(grid: &[GridPoint], errors: &[f64], level: f64, count: usize) -> Option<Vec<usize>> {
+    let mut found: Vec<usize> = Vec::new();
+    for i in 0..errors.len() {
+        let size = |j: usize| errors[j] * errors[i].signum();
+        let before = i > 0 && grid[i - 1].band == grid[i].band && size(i - 1) > size(i);
+        let after =
+            i + 1 < errors.len() && grid[i + 1].band == grid[i].band && size(i + 1) >= size(i);
+        if before || after || errors[i] == 0.0 || errors[i].abs() < level {
+            continue;
+        }
+        match found.last_mut() {
+            Some(last) if errors[*last].signum() == errors[i].signum() => {
+                if errors[i].abs() > errors[*last].abs() {
+                    *last = i;
                 }
             }
+            _ => found.push(i),
         }
     }
-    w
-}
-
-/// Evaluate a polynomial at `xg` via barycentric interpolation.
-///
-/// `bary` are the barycentric weights, `x` are the nodes, `y` are the function values at nodes.
-fn barycentric_eval(bary: &[f64], x: &[f64], y: &[f64], xg: f64) -> f64 {
-    let n = x.len();
-    let mut num = 0.0;
-    let mut den = 0.0;
-
-    for i in 0..n {
-        let diff = xg - x[i];
-        if diff.abs() < BARY_EPSILON {
-            // xg is (nearly) coincident with node i; return the value directly
-            return y[i];
+    while found.len() > count {
+        let size = |k: usize| errors[found[k]].abs();
+        if found.len() == count + 1 {
+            // Only an end can go without two neighbours of the same sign
+            let smaller = if size(0) < size(count) { 0 } else { count };
+            found.remove(smaller);
+        } else {
+            let weakest = (0..found.len() - 1)
+                .min_by(|a, b| {
+                    size(*a)
+                        .max(size(a + 1))
+                        .total_cmp(&size(*b).max(size(b + 1)))
+                })
+                .unwrap_or(0);
+            found.drain(weakest..weakest + 2);
         }
-        let term = bary[i] / diff;
-        num += term * y[i];
-        den += term;
     }
-
-    if den.abs() < BARY_MIN_DENOM {
-        // Fallback: return average of y values
-        let sum: f64 = y.iter().sum();
-        return sum / n as f64;
-    }
-
-    num / den
-}
-
-/// Compute the numerator and denominator for the Remez delta formula.
-///
-/// `delta = sum(lambda_i * D_i) / sum((-1)^i * lambda_i / W_i)`
-fn delta_numerator_denominator(bary: &[f64], d: &[f64], w: &[f64]) -> (f64, f64) {
-    let mut num = 0.0;
-    let mut den = 0.0;
-    for i in 0..bary.len() {
-        num += bary[i] * d[i];
-        let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
-        den += sign * bary[i] / w[i];
-    }
-    (num, den)
+    (found.len() == count).then_some(found)
 }
 
 /// Generate a window function

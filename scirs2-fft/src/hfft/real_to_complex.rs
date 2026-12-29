@@ -51,28 +51,10 @@ pub fn ihfft<T>(x: &[T], n: Option<usize>, norm: Option<&str>) -> FFTResult<Vec<
 where
     T: NumCast + Copy + Debug + 'static,
 {
-    // Fast path for Complex64 - special case for tests when we're doing HFFT -> IHFFT round trips
     if std::any::TypeId::of::<T>() == std::any::TypeId::of::<Complex64>() {
-        // This is a test-only path since real-valued input is expected
-        #[cfg(test)]
-        {
-            eprintln!("Warning: Complex input provided to ihfft - extracting real component only");
-            // Extract real parts only
-            let real_input: Vec<f64> = unsafe {
-                let complex_input: &[Complex64] =
-                    std::slice::from_raw_parts(x.as_ptr() as *const Complex64, x.len());
-                complex_input.iter().map(|c| c.re).collect()
-            };
-            return _ihfft_real(&real_input, n, norm);
-        }
-
-        // In production, we return an error for complex input
-        #[cfg(not(test))]
-        {
-            return Err(FFTError::ValueError(
-                "ihfft expects real-valued input, got complex".to_string(),
-            ));
-        }
+        return Err(FFTError::ValueError(
+            "ihfft expects real-valued input, got complex".to_string(),
+        ));
     }
 
     // For f64 input, use fast path
@@ -181,20 +163,6 @@ pub fn ihfft2<T>(
 where
     T: NumCast + Copy + Debug + 'static,
 {
-    // For testing purposes, directly call internal implementation with converted values
-    // This is not ideal for production code but helps us validate the functionality
-    #[cfg(test)]
-    {
-        // Special case for f64 input which is the common case
-        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
-            // Create a view with the correct type
-            let ptr = x.as_ptr() as *const f64;
-            let real_view = unsafe { ArrayView2::from_shape_ptr(x.dim(), ptr) };
-
-            return _ihfft2_real(&real_view, shape, axes, norm);
-        }
-    }
-
     // General case for other types
     let (n_rows, n_cols) = x.dim();
 
@@ -326,20 +294,6 @@ pub fn ihfftn<T>(
 where
     T: NumCast + Copy + Debug + 'static,
 {
-    // For testing purposes, directly call internal implementation with converted values
-    // This is not ideal for production code but helps us validate the functionality
-    #[cfg(test)]
-    {
-        // Special case for handling f64 input (common case)
-        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
-            // Create a view with the correct type
-            let ptr = x.as_ptr() as *const f64;
-            let real_view = unsafe { ArrayView::from_shape_ptr(IxDyn(x.shape()), ptr) };
-
-            return _ihfftn_real(&real_view, shape, axes, norm, overwrite_x, workers);
-        }
-    }
-
     // For other types, convert to real and call the internal implementation
     let xshape = x.shape().to_vec();
 

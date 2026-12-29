@@ -3,11 +3,12 @@
 [![crates.io](https://img.shields.io/crates/v/scirs2-ndimage.svg)](https://crates.io/crates/scirs2-ndimage)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](../LICENSE)
 [![Documentation](https://img.shields.io/docsrs/scirs2-ndimage)](https://docs.rs/scirs2-ndimage)
-[![Version](https://img.shields.io/badge/version-0.6.7-green)]()
+[![Version](https://img.shields.io/badge/version-0.6.8-green)]()
 [![Status](https://img.shields.io/badge/status-partial-yellow)]()
-[![Tests](https://img.shields.io/badge/tests-1230%20passing-brightgreen)]()
 
 **scirs2-ndimage** is the N-dimensional image processing crate for the [SciRS2](https://github.com/cool-japan/scirs) scientific computing library. It provides a comprehensive toolkit for filtering, morphology, interpolation, measurements, segmentation, and feature detection on arrays of arbitrary dimensionality, modeled after SciPy's `ndimage` module.
+
+**0.6.8:** spline interpolation and its modes at the borders, `scipy_compat::affine_transform` (matrix from output to input coordinates, as in SciPy), `morphological_gradient_2d` and `black_tophat` are repaired. Known issues: `label`, `binary_fill_holes`, `sobel` and `prewitt` along axis 1, `BorderMode::Reflect` is what SciPy calls "mirror", the wavelet transforms cannot be inverted. See CHANGELOG.md `[0.6.8]`.
 
 **0.6.6:** compiles for 32-bit targets such as `wasm32-unknown-unknown` (the 16 GB memory default in `profiling.rs` overflowed a 32-bit `usize`). See CHANGELOG.md `[0.6.6]`.
 
@@ -26,22 +27,22 @@ Use scirs2-ndimage when you need to:
 - Detect features (corners, edges, SIFT descriptors, HOG)
 - Perform atlas-based segmentation
 
-## Features (v0.6.7)
+## Features (v0.6.8)
 
 ### Image Filtering
-- **Gaussian Filters**: `gaussian_filter`, `gaussian_filter1d`, `gaussian_gradient_magnitude`, `gaussian_laplace`
+- **Gaussian Filters**: `gaussian_filter`, gradient magnitude, Laplacian of Gaussian
 - **Median Filter**: N-dimensional median filter with configurable footprint
 - **Rank Filters**: Minimum, maximum, percentile, generic rank filter (full n-dimensional support)
 - **Edge Detection**: Sobel, Prewitt, Laplacian, Scharr, Roberts cross-gradient
 - **Bilateral Filter**: Edge-preserving bilateral filtering
 - **Uniform Filter**: Box/uniform convolution filter
 - **Generic Filter**: Apply any custom function over a sliding window
-- **Convolution**: N-dimensional `convolve` and `convolve1d`
+- **Convolution**: N-dimensional `convolve`
 - **Boundary Modes**: `reflect`, `nearest`, `wrap`, `mirror`, `constant`
 - **Fourier Filters**: Fourier Gaussian, uniform, ellipsoid, shift operations
 
 ### Morphological Operations
-- **Binary Morphology**: Erosion, dilation, opening, closing, hit-or-miss transform, propagation
+- **Binary Morphology**: Erosion, dilation, opening, closing, hit-or-miss transform
 - **Hole Filling**: `fill_holes_2d` (2D, via morphological reconstruction) is real and working; the general N-D `binary_fill_holes` is currently a no-op stub (returns its input unchanged — see Known Issues)
 - **Grayscale Morphology**: Erosion, dilation, opening, closing, top-hat (white/black), morphological gradient, Laplace
 - **Distance Transforms**: Euclidean (EDT via Felzenszwalb-Huttenlocher O(n) algorithm), city-block, chessboard
@@ -65,7 +66,7 @@ Use scirs2-ndimage when you need to:
 - **Level Set Methods**: Chan-Vese segmentation (single and multi-phase)
 - **Graph Cuts**: Max-flow/min-cut segmentation with interactive refinement
 - **SLIC Superpixels**: Simple Linear Iterative Clustering (2D grayscale; `segmentation_advanced::superpixels_slic`)
-- **Atlas-Based Segmentation**: Label fusion (majority voting, STAPLE, joint label fusion) over pre-registered atlas label volumes; no built-in registration
+- **Atlas-Based Segmentation**: Label fusion (majority voting, STAPLE) over pre-registered atlas label volumes; no built-in registration
 
 ### Feature Detection
 - **Edge Detection**: Canny edge detector, unified edge detection API
@@ -78,17 +79,13 @@ Use scirs2-ndimage when you need to:
 
 ### Geometric Interpolation
 - **Map Coordinates**: Interpolate array at arbitrary coordinates (0th-5th order splines)
-- **Affine Transform**: Apply an affine transformation matrix (exact 2x2 inversion in 2D; N-D beyond 2D uses a simplified diagonal-only approximation)
+- **Affine Transform**: Apply an affine transformation matrix
 - **Shift**: Sub-pixel shift with spline interpolation
 - **Rotate**: Array rotation about any axis (output keeps the input shape; the `reshape` option to grow the canvas is accepted but not yet honored)
 - **Zoom**: Uniform zooming (N-dimensional, `zoom`); anisotropic per-axis zoom for 2D via `interpolation::zoom_optimized`
 - **Spline Filter**: Pre-filter for spline interpolation (`spline_filter`, `spline_filter1d`)
 
-> **Known stub**: `interpolation::geometric_transform` (general transform with a custom
-> coordinate-mapping closure) is currently a no-op — it validates its arguments but its body
-> just returns a copy of the input, ignoring the supplied mapping function entirely
-> (`src/interpolation/transform.rs`). Use `map_coordinates`, `affine_transform`, `shift`,
-> `rotate`, or `zoom` instead, which are genuinely implemented.
+- **Geometric Transform**: any mapping from output to input coordinates (`geometric_transform`)
 
 ### 3D Volume Analysis
 - **Volumetric Operations**: 3D morphology, filtering, distance transforms
@@ -105,8 +102,7 @@ Use scirs2-ndimage when you need to:
 ### Hyperspectral Image Analysis
 - **Band Processing**: Per-band filtering and morphology
 - **Spectral Indices**: NDVI, NDWI, and custom spectral index computation
-- **Spectral Unmixing**: Linear unmixing of spectral signatures
-- **Cloud Detection**: Cloud and shadow masking for satellite imagery
+- **Cloud Detection**: Cloud masking for satellite imagery
 - **Pan-Sharpening**: Fusion of panchromatic and multispectral bands
 
 ### Co-occurrence Matrices and Texture
@@ -124,14 +120,14 @@ Use scirs2-ndimage when you need to:
 
 ```toml
 [dependencies]
-scirs2-ndimage = "0.6.7"
+scirs2-ndimage = "0.6.8"
 ```
 
 For parallel processing and SIMD:
 
 ```toml
 [dependencies]
-scirs2-ndimage = { version = "0.6.7", features = ["parallel", "simd"] }
+scirs2-ndimage = { version = "0.6.8", features = ["parallel", "simd"] }
 ```
 
 ## Feature Flags
@@ -149,7 +145,7 @@ scirs2-ndimage = { version = "0.6.7", features = ["parallel", "simd"] }
 Note: the `gpu`/`cuda`/`opencl`/`metal` flags expose device-detection and buffer-management
 scaffolding; generic GPU kernel dispatch (`backend::gpu_acceleration_framework`) currently
 returns an explicit "not yet implemented" error rather than executing on real hardware, so
-CPU code paths remain the primary, production-ready path.
+the filters run on the CPU.
 
 ## Quick Start
 
@@ -196,7 +192,7 @@ fn filtering_example() -> Result<(), Box<dyn std::error::Error>> {
     let median = filters::median_filter(&image, &[5, 5], None)?;
 
     // Maximum filter
-    let dilated = filters::maximum_filter(&image, &[3, 3], None)?;
+    let dilated = filters::maximum_filter(&image, &[3, 3], None, None)?;
 
     // Sobel edge detection
     let edges_x = filters::sobel(&image, 0, None)?;
@@ -325,7 +321,7 @@ fn volume_example() -> Result<(), Box<dyn std::error::Error>> {
     let smoothed = filters::gaussian_filter(&volume, 1.5, None, None)?;
 
     // 3D rank filter
-    let max_filtered = filters::maximum_filter(&volume, &[3, 3, 3], None)?;
+    let max_filtered = filters::maximum_filter(&volume, &[3, 3, 3], None, None)?;
 
     // 3D median filter
     let median = filters::median_filter(&volume, &[3, 3, 3], None)?;
@@ -382,12 +378,12 @@ fn atlas_example() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Test Coverage
 
-Freshly measured via `cargo nextest run -p scirs2-ndimage` (2026-12-08):
+Measured with `cargo test -p scirs2-ndimage` (2026-12-28):
 
 | Mode | Result |
 |------|--------|
-| Default features | 1195 tests run: 1195 passed, 0 skipped, 0 failed |
-| `--all-features` | 1230 tests run: 1230 passed, 2 skipped, 0 failed |
+| Default features | 1208 passed, 0 ignored, 0 failed |
+| `--all-features` | 1243 passed, 2 ignored, 0 failed |
 
 ## Compatibility with SciPy ndimage
 
@@ -412,16 +408,13 @@ API is modeled after `scipy.ndimage`. Key equivalents:
 A handful of functions validate their arguments correctly but have a body that does not perform
 the documented computation (no `todo!()`/`unimplemented!()` panic — they just silently return an
 unchanged copy of the input or a hardcoded placeholder value), so they will not show up in a
-naive stub scan. Confirmed as of 2026-07-15 (see `TODO.md` for detail and source locations):
+naive stub scan. Confirmed for 0.6.8 (see `TODO.md` for detail and source locations):
 
-- `interpolation::geometric_transform` — ignores its custom coordinate-mapping closure entirely
 - `morphology::iterate_structure` — does not actually grow/iterate the structuring element
 - `morphology::binary_fill_holes` (general N-D) — returns the input unchanged; use `fill_holes_2d` for 2D instead, which is a real, working implementation
-- `peak_prominences` / `peak_widths` — return hardcoded placeholder values, not computed ones
 
 Other known limitations:
 - `interpolation::rotate`'s `reshape` option is accepted but not honored (output always keeps the input's shape)
-- `interpolation::affine_transform` inverts the transformation matrix exactly in 2D; for N > 2 dimensions it falls back to a simplified diagonal-only approximation
 - GPU feature flags (`gpu`/`cuda`/`opencl`/`metal`) provide device-detection/buffer scaffolding only; generic kernel dispatch returns an explicit "not yet implemented" error rather than running on hardware
 - Bilateral filter performance degrades significantly for large kernel sizes (>21x21)
 - Chan-Vese segmentation convergence depends strongly on `mu`/`lambda1`/`lambda2`; automatic initialization is not implemented

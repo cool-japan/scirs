@@ -61,6 +61,36 @@ pub fn vec_f64_to_typed_array(vec: Vec<f64>) -> js_sys::Float64Array {
     array
 }
 
+/// Convert a JSON value to JavaScript
+///
+/// The entries of a JSON object can be read as properties (`result.x`) and, as in earlier
+/// versions, with `result.get("x")`: the result is a `Map` whose entries are also its properties.
+pub(crate) fn json_to_js(value: &serde_json::Value) -> Result<JsValue, JsValue> {
+    use serde_json::Value;
+    Ok(match value {
+        Value::Null => JsValue::NULL,
+        Value::Bool(value) => JsValue::from_bool(*value),
+        Value::Number(value) => value.as_f64().map_or(JsValue::NULL, JsValue::from_f64),
+        Value::String(value) => JsValue::from_str(value),
+        Value::Array(values) => {
+            let array = js_sys::Array::new();
+            for value in values {
+                array.push(&json_to_js(value)?);
+            }
+            array.into()
+        }
+        Value::Object(entries) => {
+            let map = js_sys::Map::new();
+            for (key, value) in entries {
+                let (key, value) = (JsValue::from_str(key), json_to_js(value)?);
+                map.set(&key, &value);
+                js_sys::Reflect::set(&map, &key, &value)?;
+            }
+            map.into()
+        }
+    })
+}
+
 /// Parse shape from JavaScript value
 pub fn parse_shape(js_value: &JsValue) -> WasmResult<Vec<usize>> {
     if js_value.is_array() {

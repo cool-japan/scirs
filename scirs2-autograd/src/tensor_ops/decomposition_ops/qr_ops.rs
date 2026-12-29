@@ -1,79 +1,66 @@
 //! QR decomposition operations — QROp and QRExtractOp.
 
+use crate::ndarray_ext::NdArrayView;
 use crate::op::{ComputeContext, GradientContext, Op, OpError};
 use crate::tensor::Tensor;
-use crate::tensor_ops::convert_to_tensor;
 use crate::tensor_ops::decomposition_backward::qr_backward;
 use crate::Float;
-use scirs2_core::ndarray::{Array2, Ix2};
+use scirs2_core::ndarray::{s, Array2, ArrayView1, Ix2};
+
+/// Thin QR decomposition: `Q` of the shape `(m, k)` and `R` of `(k, n)` with `k = min(m, n)`, by Gram
+/// and Schmidt with a second pass for the orthogonality. The diagonal of `R` is not negative; a
+/// column that depends on the ones before has a zero there and in `Q`.
+fn factorize<F: Float>(input: &NdArrayView<F>) -> Result<(Array2<F>, Array2<F>), OpError> {
+    let a = input
+        .view()
+        .into_dimensionality::<Ix2>()
+        .map_err(|_| OpError::IncompatibleShape("QR requires 2D matrix".into()))?;
+    let (m, n) = a.dim();
+    let k = m.min(n);
+    let mut q = a.slice(s![.., ..k]).to_owned();
+    for j in 0..k {
+        let before = length(&q.column(j));
+        for _ in 0..2 {
+            for i in 0..j {
+                let share = q.column(i).dot(&q.column(j));
+                for row in 0..m {
+                    let part = share * q[[row, i]];
+                    q[[row, j]] -= part;
+                }
+            }
+        }
+        let after = length(&q.column(j));
+        let limit = F::epsilon() * F::from(m).unwrap_or_else(F::one) * before;
+        let scale = if after > limit { after } else { F::infinity() };
+        q.column_mut(j).mapv_inplace(|x| x / scale);
+    }
+    let mut r = q.t().dot(&a);
+    for ((i, j), x) in r.indexed_iter_mut() {
+        if i > j {
+            *x = F::zero();
+        }
+    }
+    Ok((q, r))
+}
+
+/// Length of a vector, without overflow of the squares
+fn length<F: Float>(v: &ArrayView1<F>) -> F {
+    let largest = v.iter().fold(F::zero(), |m, x| m.max(x.abs()));
+    if largest == F::zero() {
+        return largest;
+    }
+    let sum = v
+        .iter()
+        .fold(F::zero(), |s, &x| s + (x / largest) * (x / largest));
+    largest * sum.sqrt()
+}
 
 /// QR Decomposition
 pub struct QROp;
 
 impl<F: Float> Op<F> for QROp {
     fn compute(&self, ctx: &mut ComputeContext<F>) -> Result<(), OpError> {
-        let input = ctx.input(0);
-        let shape = input.shape();
-
-        if shape.len() != 2 {
-            return Err(OpError::IncompatibleShape("QR requires 2D matrix".into()));
-        }
-
-        let m = shape[0];
-        let n = shape[1];
-        let k = m.min(n);
-
-        let input_2d = input
-            .view()
-            .into_dimensionality::<Ix2>()
-            .map_err(|_| OpError::IncompatibleShape("Failed to convert to 2D array".into()))?;
-
-        // Gram-Schmidt orthogonalization
-        let mut q = Array2::<F>::zeros((m, k));
-        let mut r = Array2::<F>::zeros((k, n));
-
-        for j in 0..k {
-            // Copy column j of input to column j of Q
-            for i in 0..m {
-                q[[i, j]] = input_2d[[i, j]];
-            }
-
-            // Orthogonalize against previous columns
-            for i in 0..j {
-                let mut dot_product = F::zero();
-                for row in 0..m {
-                    dot_product += q[[row, i]] * q[[row, j]];
-                }
-                r[[i, j]] = dot_product;
-
-                for row in 0..m {
-                    q[[row, j]] = q[[row, j]] - dot_product * q[[row, i]];
-                }
-            }
-
-            // Normalize
-            let mut norm = F::zero();
-            for row in 0..m {
-                norm += q[[row, j]] * q[[row, j]];
-            }
-            norm = norm.sqrt();
-
-            if norm > F::epsilon() {
-                r[[j, j]] = norm;
-                for row in 0..m {
-                    q[[row, j]] /= norm;
-                }
-            }
-
-            // Fill rest of R
-            for col in (j + 1)..n {
-                let mut dot_product = F::zero();
-                for row in 0..m {
-                    dot_product += q[[row, j]] * input_2d[[row, col]];
-                }
-                r[[j, col]] = dot_product;
-            }
-        }
+        let (q, r) = factorize(&ctx.input(0))?;
 
         // Append the outputs with their shapes preserved
         ctx.append_output(q.into_dyn());
@@ -83,22 +70,10 @@ impl<F: Float> Op<F> for QROp {
     }
 
     fn grad(&self, ctx: &mut GradientContext<F>) {
-        // QROp is no longer used directly (qr() calls QRExtractOp).
-        // Fallback: pass zero gradient to avoid panics.
-        let input = ctx.input(0);
-        let g = ctx.graph();
-
-        let input_array = match input.eval(g) {
-            Ok(arr) => arr,
-            Err(_) => {
-                ctx.append_input_grad(0, None);
-                return;
-            }
-        };
-
-        let zero_grad = Array2::<F>::zeros((input_array.shape()[0], input_array.shape()[1]));
-        let grad_tensor = convert_to_tensor(zero_grad.into_dyn(), g);
-        ctx.append_input_grad(0, Some(grad_tensor));
+        crate::tensor_ops::matrix_calculus::append_unsupported_grad(
+            ctx,
+            "QROp has several results and no gradient; use qr()".into(),
+        );
     }
 }
 
@@ -121,60 +96,7 @@ impl<F: Float> Op<F> for QRExtractOp {
     }
 
     fn compute(&self, ctx: &mut ComputeContext<F>) -> Result<(), OpError> {
-        let input = ctx.input(0);
-        let shape = input.shape();
-
-        if shape.len() != 2 {
-            return Err(OpError::IncompatibleShape("QR requires 2D matrix".into()));
-        }
-
-        let m = shape[0];
-        let n = shape[1];
-        let k = m.min(n); // thin QR: Q is m×k, R is k×n
-
-        let input_2d = input
-            .view()
-            .into_dimensionality::<Ix2>()
-            .map_err(|_| OpError::IncompatibleShape("Failed to convert to 2D array".into()))?;
-
-        // Thin QR via Gram-Schmidt.
-        let mut q = Array2::<F>::zeros((m, k));
-        let mut r = Array2::<F>::zeros((k, n));
-
-        for j in 0..k {
-            for i in 0..m {
-                q[[i, j]] = input_2d[[i, j]];
-            }
-            for i in 0..j {
-                let mut dot = F::zero();
-                for row in 0..m {
-                    dot += q[[row, i]] * q[[row, j]];
-                }
-                r[[i, j]] = dot;
-                for row in 0..m {
-                    q[[row, j]] = q[[row, j]] - dot * q[[row, i]];
-                }
-            }
-            let mut norm = F::zero();
-            for row in 0..m {
-                norm += q[[row, j]] * q[[row, j]];
-            }
-            norm = norm.sqrt();
-            if norm > F::epsilon() {
-                r[[j, j]] = norm;
-                for row in 0..m {
-                    q[[row, j]] /= norm;
-                }
-            }
-            for col in (j + 1)..n {
-                let mut dot = F::zero();
-                for row in 0..m {
-                    dot += q[[row, j]] * input_2d[[row, col]];
-                }
-                r[[j, col]] = dot;
-            }
-        }
-
+        let (q, r) = factorize(&ctx.input(0))?;
         match self.component {
             0 => ctx.append_output(q.into_dyn()),
             1 => ctx.append_output(r.into_dyn()),
@@ -230,11 +152,7 @@ impl<F: Float> Op<F> for QRExtractGradOp {
     }
 
     fn compute(&self, ctx: &mut ComputeContext<F>) -> Result<(), OpError> {
-        let input_2d = ctx
-            .input(0)
-            .into_dimensionality::<Ix2>()
-            .map_err(|_| OpError::IncompatibleShape("QRExtractGrad: A must be 2D".into()))?
-            .to_owned();
+        let (q, r) = factorize(&ctx.input(0))?;
         let grad_2d = ctx
             .input(1)
             .into_dimensionality::<Ix2>()
@@ -243,93 +161,19 @@ impl<F: Float> Op<F> for QRExtractGradOp {
             })?
             .to_owned();
 
-        let m = input_2d.nrows();
-        let n = input_2d.ncols();
-
-        // Re-compute full QR (Q is m×m, R is m×n) for backward.
-        let mut q_full = Array2::<F>::zeros((m, m));
-        let mut r_full = Array2::<F>::zeros((m, n));
-
-        let mut a_aug = Array2::<F>::zeros((m, m));
-        for i in 0..m {
-            for j in 0..n {
-                a_aug[[i, j]] = input_2d[[i, j]];
-            }
-            if i >= n {
-                a_aug[[i, i]] = F::one();
-            }
+        let (k, n) = r.dim();
+        if n >= k && (0..k).any(|i| r[[i, i]] == F::zero()) {
+            return Err(OpError::Other(
+                "QR: the factors have no gradient, because the first columns of the matrix depend on \
+                 each other"
+                    .into(),
+            ));
         }
-        for j in 0..m {
-            for i in 0..m {
-                q_full[[i, j]] = a_aug[[i, j]];
-            }
-            for i in 0..j {
-                let mut dot = F::zero();
-                for row in 0..m {
-                    dot += q_full[[row, i]] * q_full[[row, j]];
-                }
-                for row in 0..m {
-                    q_full[[row, j]] = q_full[[row, j]] - dot * q_full[[row, i]];
-                }
-            }
-            let mut norm = F::zero();
-            for row in 0..m {
-                norm += q_full[[row, j]] * q_full[[row, j]];
-            }
-            norm = norm.sqrt();
-            if norm > F::epsilon() {
-                for row in 0..m {
-                    q_full[[row, j]] /= norm;
-                }
-            }
-        }
-        for i in 0..m {
-            for j in 0..n {
-                let mut dot = F::zero();
-                for row in 0..m {
-                    dot += q_full[[row, i]] * input_2d[[row, j]];
-                }
-                r_full[[i, j]] = dot;
-            }
-        }
-
-        // Embed the thin upstream gradient into the full-QR shape expected by qr_backward.
-        // qr_backward takes grad_q as m×m and grad_r as m×n.
-        let grad_q_full;
-        let grad_r_full;
-        match self.component {
-            0 => {
-                // Upstream dQ is m×k (thin). Embed it in m×m by padding columns with zeros.
-                let k = grad_2d.ncols();
-                let mut gq = Array2::<F>::zeros((m, m));
-                for i in 0..m {
-                    for j in 0..k {
-                        gq[[i, j]] = grad_2d[[i, j]];
-                    }
-                }
-                grad_q_full = gq;
-                grad_r_full = Array2::<F>::zeros((m, n));
-            }
-            1 => {
-                // Upstream dR is k×n (thin). Embed it in m×n by padding rows with zeros.
-                let k = grad_2d.nrows();
-                let mut gr = Array2::<F>::zeros((m, n));
-                for i in 0..k {
-                    for j in 0..n {
-                        gr[[i, j]] = grad_2d[[i, j]];
-                    }
-                }
-                grad_q_full = Array2::<F>::zeros((m, m));
-                grad_r_full = gr;
-            }
-            _ => {
-                return Err(OpError::IncompatibleShape(
-                    "QRExtractGrad: invalid component".into(),
-                ))
-            }
-        }
-
-        let grad_a = qr_backward(&q_full, &r_full, &grad_q_full, &grad_r_full);
+        let grad_a = if self.component == 0 {
+            qr_backward(&q, &r, &grad_2d, &Array2::zeros((k, n)))
+        } else {
+            qr_backward(&q, &r, &Array2::zeros(q.dim()), &grad_2d)
+        };
         ctx.append_output(grad_a.into_dyn());
         Ok(())
     }

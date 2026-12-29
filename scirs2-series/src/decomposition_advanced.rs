@@ -884,10 +884,11 @@ fn loess_1d(data: &[f64], win: usize) -> Vec<f64> {
             }
 
             // Solve 2×2 weighted least squares: [w_sum, wt_sum; wt_sum, wtt_sum] * [a; b] = [wy_sum; wty_sum]
-            let det = w_sum * wtt_sum - wt_sum * wt_sum;
-            if det.abs() < 1e-14 {
+            let Some(det) =
+                scirs2_core::numeric::small_matrix::det2([[w_sum, wt_sum], [wt_sum, wtt_sum]])
+            else {
                 return if w_sum > 0.0 { wy_sum / w_sum } else { data[t] };
-            }
+            };
             let a = (wtt_sum * wy_sum - wt_sum * wty_sum) / det;
             let b = (w_sum * wty_sum - wt_sum * wy_sum) / det;
             a + b * t as f64

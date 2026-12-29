@@ -40,6 +40,7 @@ use scirs2_core::random::SeedableRng;
 use scirs2_core::random::{Rng, RngExt};
 use scirs2_stats::gaussian_process::{GaussianProcessRegressor, SquaredExponential};
 
+use crate::bayesian::sampling::{generate_samples, SamplingConfig, SamplingStrategy};
 use crate::error::OptimizeError;
 use crate::parallel::ParallelOptions;
 use crate::unconstrained::{minimize, Method, OptimizeResult, Options};
@@ -143,7 +144,7 @@ impl Space {
         let bounds = match &parameter {
             Parameter::Real(lower, upper) => (*lower, *upper),
             Parameter::Integer(lower, upper) => (*lower as f64, *upper as f64),
-            Parameter::Categorical(_) => (0.0, 1.0),
+            Parameter::Categorical(values) => (0.0, values.len().saturating_sub(1) as f64),
         };
         self.bounds.push(bounds);
 
@@ -279,7 +280,7 @@ impl Space {
             .map(|(_, param)| match param {
                 Parameter::Real(lower, upper) => (*lower, *upper),
                 Parameter::Integer(lower, upper) => (*lower as f64, *upper as f64),
-                Parameter::Categorical(_) => (0.0, 1.0), // Will be handled specially
+                Parameter::Categorical(values) => (0.0, values.len().saturating_sub(1) as f64), // Will be handled specially
             })
             .collect()
     }
@@ -532,6 +533,8 @@ pub struct BayesianOptimizer {
     rng: StdRng,
     /// Current iteration number
     iteration: usize,
+    /// Initial design in the unit cube, one row per point
+    initial_design: Option<Array2<f64>>,
 }
 
 impl BayesianOptimizer {
@@ -550,15 +553,68 @@ impl BayesianOptimizer {
             best_observation: None,
             rng,
             iteration: 0,
+            initial_design: None,
         }
     }
 
-    /// Enforce integer dimension constraints by rounding and clamping
+    /// Enforce integer and categorical constraints by rounding and clamping
     fn enforce_integer_dims(&self, x: &mut Array1<f64>) {
         for (i, (_, param)) in self.space.parameters.iter().enumerate() {
-            if let Parameter::Integer(lo, hi) = param {
-                x[i] = x[i].round().clamp(*lo as f64, *hi as f64);
+            match param {
+                Parameter::Integer(lo, hi) => x[i] = x[i].round().clamp(*lo as f64, *hi as f64),
+                Parameter::Categorical(values) => {
+                    x[i] = x[i]
+                        .round()
+                        .clamp(0.0, values.len().saturating_sub(1) as f64);
+                }
+                Parameter::Real(..) => {}
             }
+        }
+    }
+
+    /// Next point of the initial design
+    ///
+    /// The design is generated as a whole at the first call: only then does each
+    /// of the `n_initial_points` intervals of a Latin hypercube get one point.
+    /// Further points, if more are asked for than reported back, are random.
+    fn next_initial_point(&mut self) -> Array1<f64> {
+        let strategy = match self.options.initial_point_generator {
+            InitialPointGenerator::Random => None,
+            InitialPointGenerator::LatinHypercube => Some(SamplingStrategy::LatinHypercube),
+            InitialPointGenerator::Sobol => Some(SamplingStrategy::Sobol),
+            InitialPointGenerator::Halton => Some(SamplingStrategy::Halton),
+        };
+        if let (Some(strategy), true) = (strategy, self.initial_design.is_none()) {
+            let config = SamplingConfig {
+                seed: Some(self.rng.random()),
+                // The Halton sequence starts inside of the bounds as it is.
+                scramble: strategy == SamplingStrategy::Sobol,
+                ..Default::default()
+            };
+            let unit_cube = vec![(0.0, 1.0); self.space.bounds.len()];
+            self.initial_design = generate_samples(
+                self.options.n_initial_points,
+                &unit_cube,
+                strategy,
+                Some(config),
+            )
+            .ok();
+        }
+        match &self.initial_design {
+            Some(design) if self.iteration < design.nrows() => design
+                .row(self.iteration)
+                .iter()
+                .zip(&self.space.parameters)
+                .map(|(u, (_, parameter))| match parameter {
+                    Parameter::Real(low, high) => low + u * (high - low),
+                    // All values have the same probability, also the outer ones.
+                    Parameter::Integer(low, high) => {
+                        (*low as f64 + u * ((high - low) as f64 + 1.0)).floor()
+                    }
+                    Parameter::Categorical(values) => (u * values.len() as f64).floor(),
+                })
+                .collect(),
+            _ => self.space.sample(1, &mut self.rng).swap_remove(0),
         }
     }
 
@@ -566,95 +622,8 @@ impl BayesianOptimizer {
     pub fn ask(&mut self) -> Array1<f64> {
         // If we don't have enough points, sample randomly
         if self.observations.len() < self.options.n_initial_points {
-            let samples = match self.options.initial_point_generator {
-                InitialPointGenerator::Random => {
-                    // Simple random sampling
-                    self.space.sample(1, &mut self.rng)
-                }
-                InitialPointGenerator::LatinHypercube => {
-                    // Implement Latin Hypercube Sampling
-                    let dim = self.space.bounds.len();
-                    let n_samples = 1;
-
-                    // Create intervals for each dimension
-                    let mut sample = Array1::zeros(dim);
-
-                    for (i, (low, high)) in self.space.bounds.iter().enumerate() {
-                        // For single sample, pick random position in interval
-                        let interval_size = (high - low) / n_samples as f64;
-                        let offset = self.rng.random_range(0.0..1.0) * interval_size;
-                        sample[i] = low + offset;
-                    }
-
-                    vec![sample]
-                }
-                InitialPointGenerator::Sobol => {
-                    // Implement basic Sobol sequence
-                    let dim = self.space.bounds.len();
-                    let mut sample = Array1::zeros(dim);
-
-                    // Use iteration count as seed for Sobol sequence
-                    let seed = self.iteration as u32 + 1;
-
-                    for (i, (low, high)) in self.space.bounds.iter().enumerate() {
-                        // Simple digital scrambling based on Van der Corput sequence
-                        let mut n = seed;
-                        let mut denom = 1.0;
-                        let mut result = 0.0;
-                        let base = 2u32;
-
-                        while n > 0 {
-                            denom *= base as f64;
-                            result += (n % base) as f64 / denom;
-                            n /= base;
-                        }
-
-                        // Scale to bounds with dimension-specific offset
-                        let offset = ((i + 1) as f64 * 0.5).fract();
-                        let value = (result + offset).fract();
-                        sample[i] = low + value * (high - low);
-                    }
-
-                    vec![sample]
-                }
-                InitialPointGenerator::Halton => {
-                    // Implement Halton sequence
-                    let dim = self.space.bounds.len();
-                    let mut sample = Array1::zeros(dim);
-
-                    // First few prime numbers for Halton bases
-                    let primes = [2u32, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47];
-                    let seed = self.iteration as u32 + 1;
-
-                    for (i, (low, high)) in self.space.bounds.iter().enumerate() {
-                        // Use different prime base for each dimension
-                        let base = if i < primes.len() {
-                            primes[i]
-                        } else {
-                            primes[i % primes.len()]
-                        };
-
-                        // Compute Halton value using radical inverse
-                        let mut n = seed;
-                        let mut denom = 1.0;
-                        let mut result = 0.0;
-
-                        while n > 0 {
-                            denom *= base as f64;
-                            result += (n % base) as f64 / denom;
-                            n /= base;
-                        }
-
-                        // Scale to bounds
-                        sample[i] = low + result * (high - low);
-                    }
-
-                    vec![sample]
-                }
-            };
-
+            let mut point = self.next_initial_point();
             self.iteration += 1;
-            let mut point = samples[0].clone();
             self.enforce_integer_dims(&mut point);
             return point;
         }

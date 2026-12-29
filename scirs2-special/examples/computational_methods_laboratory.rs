@@ -70,7 +70,7 @@ fn get_user_input(prompt: &str) -> io::Result<String> {
     print!("{prompt}");
     io::stdout().flush()?;
     let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
+    read_line(&mut input)?;
     Ok(input.trim().to_string())
 }
 
@@ -1236,7 +1236,7 @@ fn pause_for_user() -> Result<(), Box<dyn std::error::Error>> {
     print!("Press Enter to continue...");
     io::stdout().flush()?;
     let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
+    read_line(&mut input)?;
     Ok(())
 }
 
@@ -1473,4 +1473,14 @@ fn estimate_asymptotic_terms_needed(x: f64) -> String {
     } else {
         "~10".to_string()
     }
+}
+
+/// Reads one line from the standard input. The program ends when there is no more input.
+fn read_line(buffer: &mut String) -> io::Result<usize> {
+    let count = io::stdin().read_line(buffer)?;
+    if count == 0 {
+        println!("\nEnd of input.");
+        std::process::exit(0);
+    }
+    Ok(count)
 }

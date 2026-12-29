@@ -4,7 +4,7 @@
 // decomposition and reconstruction.
 
 use super::boundary::extend_signal;
-use crate::dwt::Wavelet;
+use crate::dwt::{Wavelet, WaveletFilters};
 use crate::error::{SignalError, SignalResult};
 use scirs2_core::numeric::{Float, NumCast};
 use std::fmt::Debug;
@@ -65,42 +65,7 @@ where
     let mode_str = mode.unwrap_or("symmetric");
     let extended = extend_signal(&data_f64, filter_len, mode_str)?;
 
-    // Calculate output length
-    let input_len = data_f64.len();
-    let output_len = (input_len + filter_len - 1) / 2;
-
-    // Allocate output arrays
-    let mut approx = vec![0.0; output_len];
-    let mut detail = vec![0.0; output_len];
-
-    // Perform the convolution and downsample
-    // Start at offset 1 in the extended signal so the first filter window
-    // is aligned with the beginning of the original signal data.
-    // Use true convolution (reversed filter indices) for correct phase.
-    let start_offset = 1;
-    for i in 0..output_len {
-        let idx = start_offset + 2 * i;
-
-        // Convolve with low-pass filter for approximation coefficients
-        let mut approx_sum = 0.0;
-        for j in 0..filter_len {
-            if idx + j < extended.len() {
-                approx_sum += extended[idx + j] * filters.dec_lo[filter_len - 1 - j];
-            }
-        }
-        approx[i] = approx_sum;
-
-        // Convolve with high-pass filter for detail coefficients
-        let mut detail_sum = 0.0;
-        for j in 0..filter_len {
-            if idx + j < extended.len() {
-                detail_sum += extended[idx + j] * filters.dec_hi[filter_len - 1 - j];
-            }
-        }
-        detail[i] = detail_sum;
-    }
-
-    Ok((approx, detail))
+    Ok(analyse(&extended, &filters))
 }
 
 /// Perform single-level inverse discrete wavelet transform (IDWT) reconstruction
@@ -113,7 +78,10 @@ where
 ///
 /// # Returns
 ///
-/// The reconstructed signal
+/// The reconstructed signal: `2 m` values for `m` coefficients, of which the first
+/// `2 m + 2 - L` are determined, where `L` is the length of the filter. That is the length of the signal,
+/// or one more if it was odd. The coefficients do not contain the length; cut the result with
+/// `truncate(signal.len())`.
 ///
 /// # Examples
 ///
@@ -149,41 +117,56 @@ pub fn dwt_reconstruct(
 
     // Get wavelet filters
     let filters = wavelet.filters()?;
+    // The number of samples cannot be known: an odd signal has the coefficients of an even one. The
+    // samples behind `2 * len - filter_len + 2` are not determined by the coefficients
+    let mut result = synthesise(_approx, detail, &filters);
+    result.truncate(2 * _approx.len());
+    Ok(result)
+}
+
+/// Number of coefficients of a signal of `n` samples
+pub(crate) fn coefficient_count(n: usize, filter_len: usize) -> usize {
+    (n + filter_len - 1) / 2
+}
+
+/// Number of samples that `count` coefficients determine
+pub(crate) fn sample_count(count: usize, filter_len: usize) -> usize {
+    (2 * count + 2).saturating_sub(filter_len)
+}
+
+/// Filters a signal that has been extended by `filter_len - 1` samples on both sides, and keeps every
+/// second result: approximation and detail
+pub(crate) fn analyse(extended: &[f64], filters: &WaveletFilters) -> (Vec<f64>, Vec<f64>) {
+    // True convolution: the first window holds one sample of the signal behind those of the extension
+    let filtered = |filter: &[f64]| -> Vec<f64> {
+        let windows = extended[1..].windows(filter.len()).step_by(2);
+        let sum = |window: &[f64]| {
+            window
+                .iter()
+                .zip(filter.iter().rev())
+                .map(|(x, h)| x * h)
+                .sum()
+        };
+        windows.map(sum).collect()
+    };
+    if extended.is_empty() {
+        return (vec![], vec![]);
+    }
+    (filtered(&filters.dec_lo), filtered(&filters.dec_hi))
+}
+
+/// Inverse of [`analyse`]: `2 * approx.len() + 1` samples, of which the first [`sample_count`] ones
+/// are those of the signal
+pub(crate) fn synthesise(approx: &[f64], detail: &[f64], filters: &WaveletFilters) -> Vec<f64> {
     let filter_len = filters.rec_lo.len();
-    let pad = filter_len - 1;
-
-    // Calculate output length
-    let input_len = _approx.len();
-    // The full transposed convolution produces 2*input_len + filter_len - 2 samples
-    let full_len = 2 * input_len + pad;
-
-    // Allocate output array
-    let mut result = vec![0.0; full_len];
-
-    // Upsample and convolve (transpose of decimated convolution)
-    // This mirrors the analysis step: analysis did extended[2i+j] * dec[j]
-    // Synthesis does: result[2i+j] += coeff[i] * rec[j]
-    for i in 0..input_len {
-        for j in 0..filter_len {
-            let idx = 2 * i + j;
-            if idx < full_len {
-                result[idx] += _approx[i] * filters.rec_lo[j] + detail[i] * filters.rec_hi[j];
-            }
+    let mut result = vec![0.0; 2 * approx.len() + filter_len - 1];
+    for (i, (a, d)) in approx.iter().zip(detail).enumerate() {
+        let bands = filters.rec_lo.iter().zip(&filters.rec_hi);
+        for (sum, (low, high)) in result[2 * i..].iter_mut().zip(bands) {
+            *sum += a * low + d * high;
         }
     }
-
-    // The analysis used start_offset=1 and true convolution (reversed filter).
-    // The reconstruction group delay is (filter_len - 2), so we skip that many
-    // samples from the beginning to align with the original signal.
-    let skip = if pad > 0 { pad - 1 } else { 0 };
-    let max_output = 2 * input_len;
-    let available = if skip < full_len { full_len - skip } else { 0 };
-    let take = max_output.min(available);
-
-    if take > 0 && skip < full_len {
-        Ok(result[skip..skip + take].to_vec())
-    } else {
-        // Fallback: return full result
-        Ok(result)
-    }
+    // Delay of the two filters together
+    result.drain(..filter_len - 2);
+    result
 }

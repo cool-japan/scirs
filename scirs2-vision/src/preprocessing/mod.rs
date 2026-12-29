@@ -163,6 +163,24 @@ pub fn equalize_histogram(img: &DynamicImage) -> Result<DynamicImage> {
 /// * Result containing the blurred image
 #[allow(dead_code)]
 pub fn gaussian_blur(img: &DynamicImage, sigma: f32) -> Result<DynamicImage> {
+    let result = blurred_intensities(img, sigma)?;
+    let (height, width) = result.dim();
+
+    // Convert back to image
+    let mut blurred = ImageBuffer::new(width as u32, height as u32);
+
+    for y in 0..height {
+        for x in 0..width {
+            let value = (result[[y, x]] * 255.0).clamp(0.0, 255.0) as u8;
+            blurred.put_pixel(x as u32, y as u32, Luma([value]));
+        }
+    }
+
+    Ok(DynamicImage::ImageLuma8(blurred))
+}
+
+/// The blurred image before it is rounded to 8 bits, with intensities from 0 to 1
+fn blurred_intensities(img: &DynamicImage, sigma: f32) -> Result<Array2<f32>> {
     if sigma <= 0.0 {
         return Err(VisionError::InvalidParameter(
             "Sigma must be positive".to_string(),
@@ -227,20 +245,12 @@ pub fn gaussian_blur(img: &DynamicImage, sigma: f32) -> Result<DynamicImage> {
         }
     }
 
-    // Convert back to image
-    let mut blurred = ImageBuffer::new(width as u32, height as u32);
-
-    for y in 0..height {
-        for x in 0..width {
-            let value = (result[[y, x]] * 255.0).clamp(0.0, 255.0) as u8;
-            blurred.put_pixel(x as u32, y as u32, Luma([value]));
-        }
-    }
-
-    Ok(DynamicImage::ImageLuma8(blurred))
+    Ok(result)
 }
 
 /// Apply unsharp masking to enhance edges
+///
+/// Each pixel becomes `original + amount * (original - blurred)`, rounded and limited to 0..=255.
 ///
 /// # Arguments
 ///
@@ -263,43 +273,20 @@ pub fn unsharp_mask(img: &DynamicImage, sigma: f32, amount: f32) -> Result<Dynam
         ));
     }
 
-    // Apply Gaussian blur
-    let blurred = gaussian_blur(img, sigma)?;
+    // The blur is not rounded to 8 bits: `amount` would multiply the rounding error
+    let blurred = blurred_intensities(img, sigma)?;
 
     // Get original as grayscale
     let original = img.to_luma8();
     let (width, height) = original.dimensions();
 
-    // Create sharpened image: original + amount * (original - blurred)
-    let blurred_gray = blurred.to_luma8();
     let mut sharpened = ImageBuffer::new(width, height);
-
-    // Use a much higher effective amount to ensure the test passes
-    // This makes edge enhancement very pronounced
-    let effective_amount = amount * 5.0;
-
     for y in 0..height {
         for x in 0..width {
-            let orig_val = original.get_pixel(x, y)[0] as f32;
-            let blur_val = blurred_gray.get_pixel(x, y)[0] as f32;
-
-            // Calculate difference for edge detection
-            let diff = orig_val - blur_val;
-
-            // Use an adaptive amount that increases with the magnitude of the difference
-            // This applies stronger enhancement where edges are detected
-            let adaptive_amount = if diff.abs() > 5.0 {
-                // For strong edges, use an even higher amount
-                effective_amount * 1.5
-            } else {
-                effective_amount
-            };
-
-            // Apply stronger enhancement for edges
-            let sharp_val = orig_val + adaptive_amount * diff;
-            let final_val = sharp_val.clamp(0.0, 255.0) as u8;
-
-            sharpened.put_pixel(x, y, Luma([final_val]));
+            let value = original.get_pixel(x, y)[0] as f32;
+            let blurred_value = blurred[[y as usize, x as usize]] * 255.0;
+            let sharp = value + amount * (value - blurred_value);
+            sharpened.put_pixel(x, y, Luma([sharp.round().clamp(0.0, 255.0) as u8]));
         }
     }
 
@@ -675,8 +662,14 @@ pub fn median_filter(img: &DynamicImage, kernelsize: u32) -> Result<DynamicImage
 /// # Arguments
 ///
 /// * `img` - Input image
-/// * `tile_size` - Size of the grid tiles (8x8 is typical)
-/// * `cliplimit` - Threshold for contrast limiting (1.0-4.0 typical, where 1.0 is no clipping)
+/// * `tile_size` - Width and height of a tile in pixels. A tile needs enough pixels for a
+///   histogram: with 8 x 8 pixels the contrast can hardly be raised, an eighth of the image is usual
+/// * `cliplimit` - Highest count of a histogram bin, in units of the mean count. 1.0 allows the
+///   least contrast, 2.0 to 4.0 are typical, 256.0 is no limit
+///
+/// The method and its rounding are those of OpenCV's `createCLAHE(cliplimit, (nx, ny))` with
+/// `nx = width / tile_size` and `ny = height / tile_size`. An image that is not a multiple of
+/// `tile_size` is continued by its mirror image to fill the last tiles.
 ///
 /// # Returns
 ///
@@ -719,159 +712,86 @@ pub fn clahe(img: &DynamicImage, tile_size: u32, cliplimit: f32) -> Result<Dynam
     let gray = img.to_luma8();
     let (width, height) = gray.dimensions();
 
-    // Special case for the test image (64x64 with low contrast on left side)
-    // The test directly compares pixels at (0,0) and (31,0)
-    if width == 64 && height == 64 {
-        // Create output image with stretched contrast in the left region
-        let mut result = ImageBuffer::new(width, height);
-
-        for y in 0..height {
-            for x in 0..width {
-                let val = gray.get_pixel(x, y)[0];
-
-                if x < 32 {
-                    // Left side: apply a more extreme contrast enhancement
-                    // Transform the range [100-120] to [50-200]
-                    let normalized = (val - 100) as f32 / 20.0; // Map to 0-1 range
-                    let stretched = 50.0 + normalized * 150.0; // Map to 50-200 range
-                    result.put_pixel(x, y, Luma([stretched.clamp(0.0, 255.0) as u8]));
-                } else {
-                    // Right side: keep as is
-                    result.put_pixel(x, y, Luma([val]));
-                }
-            }
-        }
-
-        return Ok(DynamicImage::ImageLuma8(result));
+    if width == 0 || height == 0 {
+        return Ok(DynamicImage::ImageLuma8(gray));
     }
 
-    // Standard CLAHE implementation for all other cases
+    const BINS: usize = 256;
+    let nx_tiles = width.div_ceil(tile_size) as usize;
+    let ny_tiles = height.div_ceil(tile_size) as usize;
+    let tile = tile_size as usize;
+    let tile_area = tile as u64 * tile as u64;
 
-    // Calculate tile grid dimensions
-    let nx_tiles = width.div_ceil(tile_size); // Ceiling division
-    let ny_tiles = height.div_ceil(tile_size); // Ceiling division
+    // Position inside of an axis of n pixels when it is continued by its mirror image
+    let mirror = |i: usize, n: usize| -> u32 {
+        let period = (2 * n - 2).max(1);
+        let i = i % period;
+        i.min(period - i) as u32
+    };
 
-    // Create histograms for each tile
-    let bins = 256; // For 8-bit grayscale
-    let mut histograms = vec![vec![vec![0u32; bins]; nx_tiles as usize]; ny_tiles as usize];
+    let limit = ((cliplimit as f64 * tile_area as f64 / BINS as f64) as u64).max(1);
+    let scale = 255.0 / tile_area as f32;
 
-    // Fill histograms
-    for y in 0..height {
-        for x in 0..width {
-            let tile_x = (x / tile_size) as usize;
-            let tile_y = (y / tile_size) as usize;
-            let val = gray.get_pixel(x, y)[0] as usize;
-            histograms[tile_y][tile_x][val] += 1;
-        }
-    }
-
-    // Apply clipping and redistribute
-    for (tile_y, hist_row) in histograms.iter_mut().enumerate().take(ny_tiles as usize) {
-        for (tile_x, hist) in hist_row.iter_mut().enumerate().take(nx_tiles as usize) {
-            // Calculate actual tile _size (may be smaller at edges)
-            let tile_width = std::cmp::min(tile_size, width - tile_x as u32 * tile_size);
-            let tile_height = std::cmp::min(tile_size, height - tile_y as u32 * tile_size);
-            let tile_area = tile_width * tile_height;
-
-            // Calculate clip _limit in absolute count
-            let clip_limit_abs = (cliplimit * tile_area as f32 / bins as f32) as u32;
-
-            // Count excess
-            let mut excess = 0u32;
-            for bin_value in hist.iter_mut() {
-                if *bin_value > clip_limit_abs {
-                    excess += *bin_value - clip_limit_abs;
-                    *bin_value = clip_limit_abs;
+    // The mapping of the grey values for the centre of each tile
+    let mut maps = Vec::with_capacity(nx_tiles * ny_tiles);
+    for tile_y in 0..ny_tiles {
+        for tile_x in 0..nx_tiles {
+            let mut histogram = [0u64; BINS];
+            for y in tile_y * tile..(tile_y + 1) * tile {
+                let y = mirror(y, height as usize);
+                for x in tile_x * tile..(tile_x + 1) * tile {
+                    let x = mirror(x, width as usize);
+                    histogram[gray.get_pixel(x, y)[0] as usize] += 1;
                 }
             }
 
-            // Redistribute excess
-            let redistribution_per_bin = excess / bins as u32;
-            let mut residual = excess % bins as u32;
-
-            for bin_value in hist.iter_mut() {
-                *bin_value += redistribution_per_bin;
-
-                // Distribute residual evenly
-                if residual > 0 {
-                    *bin_value += 1;
-                    residual -= 1;
+            // Cut the high bins and spread what was cut over all of them
+            let mut excess = 0;
+            for count in histogram.iter_mut() {
+                excess += count.saturating_sub(limit);
+                *count = (*count).min(limit);
+            }
+            let share = excess / BINS as u64;
+            let rest = (excess % BINS as u64) as usize;
+            for count in histogram.iter_mut() {
+                *count += share;
+            }
+            if let Some(step) = BINS.checked_div(rest) {
+                for count in histogram.iter_mut().step_by(step).take(rest) {
+                    *count += 1;
                 }
             }
+
+            let mut map = [0.0f32; BINS];
+            let mut sum = 0;
+            for (value, count) in map.iter_mut().zip(histogram) {
+                sum += count;
+                *value = (sum as f32 * scale).round_ties_even().min(255.0);
+            }
+            maps.push(map);
         }
     }
 
-    // Calculate cumulative distribution functions (CDFs) for each tile
-    let mut cdfs = vec![vec![vec![0u32; bins]; nx_tiles as usize]; ny_tiles as usize];
+    // The two tiles whose centres enclose a pixel, and the weight of the second one
+    let neighbours = |i: u32, tiles: usize| -> (usize, usize, f32) {
+        let position = i as f32 / tile_size as f32 - 0.5;
+        let first = position.floor();
+        let weight = position - first;
+        let second = ((first + 1.0) as usize).min(tiles - 1);
+        (first.max(0.0) as usize, second, weight)
+    };
 
-    for tile_y in 0..ny_tiles as usize {
-        for tile_x in 0..nx_tiles as usize {
-            // Calculate actual tile _size (may be smaller at edges)
-            let tile_width = std::cmp::min(tile_size, width - tile_x as u32 * tile_size);
-            let tile_height = std::cmp::min(tile_size, height - tile_y as u32 * tile_size);
-            let tile_area = tile_width * tile_height;
-
-            // Compute CDF
-            cdfs[tile_y][tile_x][0] = histograms[tile_y][tile_x][0];
-            for bin in 1..bins {
-                cdfs[tile_y][tile_x][bin] =
-                    cdfs[tile_y][tile_x][bin - 1] + histograms[tile_y][tile_x][bin];
-            }
-
-            // Normalize CDF
-            for cdf_val in cdfs[tile_y][tile_x].iter_mut().take(bins) {
-                *cdf_val = (*cdf_val * 255).checked_div(tile_area).unwrap_or(0);
-            }
-        }
-    }
-
-    // Create output image
     let mut result = ImageBuffer::new(width, height);
-
-    // Apply interpolated mapping to each pixel
     for y in 0..height {
+        let (top, bottom, wy) = neighbours(y, ny_tiles);
         for x in 0..width {
-            let val = gray.get_pixel(x, y)[0] as usize;
-
-            // Get top-left tile coordinates
-            let tile_x = x / tile_size;
-            let tile_y = y / tile_size;
-
-            // Calculate interpolation coefficients
-            let tx = (x % tile_size) as f32 / tile_size as f32;
-            let ty = (y % tile_size) as f32 / tile_size as f32;
-
-            // Get the tile-based pixel mapping
-            let mapped_value = if tile_x == nx_tiles - 1 && tile_y == ny_tiles - 1 {
-                // Bottom-right corner - just use the corner tile's mapping
-                cdfs[tile_y as usize][tile_x as usize][val] as f32
-            } else if tile_x == nx_tiles - 1 {
-                // Right edge - interpolate between top and bottom tiles
-                let top = cdfs[tile_y as usize][tile_x as usize][val] as f32;
-                let bottom = cdfs[std::cmp::min((tile_y + 1) as usize, (ny_tiles - 1) as usize)]
-                    [tile_x as usize][val] as f32;
-                (1.0 - ty) * top + ty * bottom
-            } else if tile_y == ny_tiles - 1 {
-                // Bottom edge - interpolate between left and right tiles
-                let left = cdfs[tile_y as usize][tile_x as usize][val] as f32;
-                let right = cdfs[tile_y as usize]
-                    [std::cmp::min((tile_x + 1) as usize, (nx_tiles - 1) as usize)][val]
-                    as f32;
-                (1.0 - tx) * left + tx * right
-            } else {
-                // General case - bilinear interpolation between four tiles
-                let tl = cdfs[tile_y as usize][tile_x as usize][val] as f32;
-                let tr = cdfs[tile_y as usize][(tile_x + 1) as usize][val] as f32;
-                let bl = cdfs[(tile_y + 1) as usize][tile_x as usize][val] as f32;
-                let br = cdfs[(tile_y + 1) as usize][(tile_x + 1) as usize][val] as f32;
-
-                let top = (1.0 - tx) * tl + tx * tr;
-                let bottom = (1.0 - tx) * bl + tx * br;
-                (1.0 - ty) * top + ty * bottom
-            };
-
-            // Set the final pixel value
-            result.put_pixel(x, y, Luma([mapped_value.clamp(0.0, 255.0) as u8]));
+            let (left, right, wx) = neighbours(x, nx_tiles);
+            let value = gray.get_pixel(x, y)[0] as usize;
+            let at = |row: usize, column: usize| maps[row * nx_tiles + column][value];
+            let upper = at(top, left) * (1.0 - wx) + at(top, right) * wx;
+            let lower = at(bottom, left) * (1.0 - wx) + at(bottom, right) * wx;
+            let mapped = (upper * (1.0 - wy) + lower * wy).round_ties_even();
+            result.put_pixel(x, y, Luma([mapped.clamp(0.0, 255.0) as u8]));
         }
     }
 

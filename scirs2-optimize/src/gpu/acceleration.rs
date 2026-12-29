@@ -16,7 +16,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{
-    cuda_kernels::ParticleSwarmKernel,
     memory_management::GpuMemoryPool,
     tensor_core_optimization::{TensorCoreOptimizationConfig, TensorCoreOptimizer},
     GpuFunction, GpuOptimizationConfig, GpuOptimizationContext,
@@ -286,7 +285,6 @@ pub struct AlgorithmPerformance {
 
 /// Cache for specialized swarm intelligence kernels
 struct SwarmKernelCache {
-    pso_kernel: ParticleSwarmKernel,
     aco_kernel: AntColonyKernel,
     abc_kernel: ArtificialBeeKernel,
     firefly_kernel: FireflyKernel,
@@ -1702,7 +1700,6 @@ impl SwarmPerformanceMonitor {
 impl SwarmKernelCache {
     fn new(context: Arc<super::GpuContext>) -> ScirsResult<Self> {
         Ok(Self {
-            pso_kernel: ParticleSwarmKernel::new(Arc::clone(&context))?,
             aco_kernel: AntColonyKernel,
             abc_kernel: ArtificialBeeKernel,
             firefly_kernel: FireflyKernel,

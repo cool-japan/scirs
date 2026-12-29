@@ -14,7 +14,7 @@
 //!
 //! ## 🎯 Key Features
 //!
-//! - **SciPy Compatibility**: Drop-in replacement for `scipy.fft` functions
+//! - **Modeled after SciPy**: names and results follow `scipy.fft`; the arguments follow Rust
 //! - **Comprehensive Transforms**: FFT, RFFT, DCT, DST, fractional FFT, NUFFT
 //! - **Multi-dimensional**: Efficient 1D, 2D, and N-dimensional transforms
 //! - **Plan Caching**: Automatic plan reuse for repeated transforms
@@ -34,14 +34,14 @@
 //! | `dst` | `scipy.fft.dst` | Discrete Sine Transform |
 //! | `stft` | `scipy.signal.stft` | Short-Time Fourier Transform |
 //! | `nufft` | - | Non-Uniform FFT |
-//! | `frfft` | - | Fractional Fourier Transform |
+//! | `frft` | - | Fractional Fourier Transform |
 //!
 //! ## 🚀 Quick Start
 //!
 //! Add to your `Cargo.toml`:
 //! ```toml
 //! [dependencies]
-//! scirs2-fft = "0.6.7"
+//! scirs2-fft = "0.6.8"
 //! ```
 //!
 //!
@@ -137,17 +137,6 @@
 //!     └── Zero padding & normalization
 //! ```
 //!
-//! ## 📊 Performance
-//!
-//! | Transform | Size | CPU | GPU | Speedup |
-//! |-----------|------|-----|-----|---------|
-//! | FFT | 2²⁰ points | 85ms | 4ms | 21× |
-//! | RFFT | 2²⁰ points | 45ms | 2.5ms | 18× |
-//! | 2D FFT | 1024×1024 | 180ms | 8ms | 22.5× |
-//! | STFT | 10⁶ points | 420ms | 25ms | 17× |
-//!
-//! **Note**: Benchmarks on AMD Ryzen 9 5950X + NVIDIA RTX 3090. GPU uses cuFFT.
-//!
 //! ## 🔗 Integration
 //!
 //! - **scirs2-signal**: FFT-based filtering, spectral analysis
@@ -157,8 +146,8 @@
 //!
 //! ## 🔒 Version Information
 //!
-//! - **Version**: 0.6.7
-//! - **Release Date**: 2026-12-26
+//! - **Version**: 0.6.8
+//! - **Release Date**: 2026-12-29
 //! - **MSRV** (Minimum Supported Rust Version): 1.70.0
 //! - **Documentation**: [docs.rs/scirs2-fft](https://docs.rs/scirs2-fft)
 //! - **Repository**: [github.com/cool-japan/scirs](https://github.com/cool-japan/scirs)

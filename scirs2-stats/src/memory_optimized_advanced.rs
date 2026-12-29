@@ -5,6 +5,7 @@
 
 use crate::error::{StatsError, StatsResult};
 use scirs2_core::ndarray::{Array1, Array2, ArrayBase, ArrayView1, ArrayView2, Data, Ix2};
+use scirs2_core::numeric::matrix_functions::symmetric_eigen;
 use scirs2_core::numeric::{Float, NumCast, One, Zero};
 use scirs2_core::simd_ops::SimdUnifiedOps;
 use std::cmp::Ordering;
@@ -378,7 +379,6 @@ where
         // Compute covariance matrix
         let cov_matrix = compute_covariance_from_centered(&centereddata.view())?;
 
-        // Eigendecomposition (simplified - would use proper linear algebra library)
         let (eigenvectors, eigenvalues) =
             compute_eigendecomposition(&cov_matrix.view(), n_components)?;
 
@@ -453,26 +453,16 @@ where
             n_samples_ += 1;
             let row = chunk.row(i);
 
-            // Update mean
+            // `(x - mean before) (y - mean after)` is the growth of the sum of products.
             let n_f = F::from(n_samples_).expect("Failed to convert to float");
-            for j in 0..n_features {
-                let delta = row[j] - running_mean[j];
-                running_mean[j] = running_mean[j] + delta / n_f;
+            let before: Vec<F> = (0..n_features).map(|j| row[j] - running_mean[j]).collect();
+            for (mean, delta) in running_mean.iter_mut().zip(&before) {
+                *mean = *mean + *delta / n_f;
             }
-
-            // Update covariance (simplified incremental update)
-            if n_samples_ > 1 {
-                for j in 0..n_features {
-                    for k in j..n_features {
-                        let prod = (row[j] - running_mean[j]) * (row[k] - running_mean[k]);
-                        running_cov[[j, k]] = running_cov[[j, k]]
-                            * F::from(n_samples_ - 1).expect("Failed to convert to float")
-                            / n_f
-                            + prod / n_f;
-                        if j != k {
-                            running_cov[[k, j]] = running_cov[[j, k]];
-                        }
-                    }
+            for j in 0..n_features {
+                for k in j..n_features {
+                    let growth = before[j] * (row[k] - running_mean[k]);
+                    running_cov[[j, k]] = running_cov[[j, k]] + growth;
                 }
             }
         }
@@ -482,7 +472,14 @@ where
         return Err(StatsError::InvalidArgument("No data provided".to_string()));
     }
 
-    // Simplified eigendecomposition (would use proper SVD in production)
+    // Covariance with the divisor n - 1, as in `pca_memory_efficient`
+    let degrees = F::from(n_samples_.max(2) - 1).expect("Failed to convert to float");
+    for j in 0..n_features {
+        for k in j..n_features {
+            running_cov[[j, k]] = running_cov[[j, k]] / degrees;
+            running_cov[[k, j]] = running_cov[[j, k]];
+        }
+    }
     let (components, explained_variance) =
         compute_eigendecomposition(&running_cov.view(), n_components)?;
 
@@ -1066,100 +1063,29 @@ where
     Ok(cov_matrix)
 }
 
-#[allow(dead_code)]
+/// The `n_components` largest eigenvalues of a symmetric matrix, and the eigenvectors as columns
 fn compute_eigendecomposition<F>(
     matrix: &ArrayView2<F>,
     n_components: usize,
 ) -> StatsResult<(Array2<F>, Array1<F>)>
 where
-    F: Float + NumCast + Zero + One + Copy + std::fmt::Display,
+    F: Float + NumCast,
 {
-    let n = matrix.dim().0;
-    let n_components = n_components.min(n);
-
-    // Power iteration method for top eigenvalues/eigenvectors
-    // This is a simplified implementation - in practice would use LAPACK
-    let mut eigenvalues = Array1::<F>::zeros(n_components);
-    let mut eigenvectors = Array2::<F>::zeros((n, n_components));
-
-    for k in 0..n_components {
-        // Initialize random vector
-        let mut v = Array1::<F>::ones(n);
-
-        // Power iteration
-        for _ in 0..100 {
-            // Max iterations
-            let mut new_v = Array1::<F>::zeros(n);
-
-            // Matrix-vector multiplication
-            for i in 0..n {
-                let mut sum = F::zero();
-                for j in 0..n {
-                    sum = sum + matrix[[i, j]] * v[j];
-                }
-                new_v[i] = sum;
-            }
-
-            // Orthogonalize against previous eigenvectors
-            for prev_k in 0..k {
-                let mut dot_product = F::zero();
-                for i in 0..n {
-                    dot_product = dot_product + new_v[i] * eigenvectors[[i, prev_k]];
-                }
-
-                for i in 0..n {
-                    new_v[i] = new_v[i] - dot_product * eigenvectors[[i, prev_k]];
-                }
-            }
-
-            // Normalize
-            let mut norm = F::zero();
-            for i in 0..n {
-                norm = norm + new_v[i] * new_v[i];
-            }
-            norm = norm.sqrt();
-
-            if norm > F::epsilon() {
-                for i in 0..n {
-                    new_v[i] = new_v[i] / norm;
-                }
-            }
-
-            // Check convergence
-            let mut converged = true;
-            for i in 0..n {
-                if (new_v[i] - v[i]).abs()
-                    > F::from(1e-6).expect("Failed to convert constant to float")
-                {
-                    converged = false;
-                    break;
-                }
-            }
-
-            v = new_v;
-
-            if converged {
-                break;
-            }
-        }
-
-        // Compute eigenvalue
-        let mut eigenvalue = F::zero();
-        for i in 0..n {
-            let mut sum = F::zero();
-            for j in 0..n {
-                sum = sum + matrix[[i, j]] * v[j];
-            }
-            eigenvalue = eigenvalue + v[i] * sum;
-        }
-
-        eigenvalues[k] = eigenvalue;
-        for i in 0..n {
-            eigenvectors[[i, k]] = v[i];
-        }
+    let not_finite = || StatsError::ComputationError("The covariance is not finite".to_string());
+    let mut wide = Array2::<f64>::zeros(matrix.dim());
+    for (w, x) in wide.iter_mut().zip(matrix) {
+        *w = x.to_f64().ok_or_else(not_finite)?;
     }
-
-    Ok((eigenvectors, eigenvalues))
+    let (values, vectors) = symmetric_eigen(&wide.view())
+        .map_err(|e| StatsError::ComputationError(format!("Eigenvalues: {e}")))?;
+    let top: Vec<usize> = (0..values.len()).rev().take(n_components).collect();
+    let narrow = |x: f64| F::from(x).unwrap_or_else(F::nan);
+    Ok((
+        Array2::from_shape_fn((values.len(), top.len()), |(i, k)| {
+            narrow(vectors[[i, top[k]]])
+        }),
+        top.iter().map(|k| narrow(values[*k])).collect(),
+    ))
 }
 
 #[allow(dead_code)]
@@ -1207,76 +1133,30 @@ where
     // Batch size for incremental processing
     let batchsize = manager.get_optimal_chunksize(n_obs, std::mem::size_of::<F>() * n_vars);
 
-    // Initialize _components with random orthogonal matrix
-    let mut components = Array2::<F>::zeros((n_vars, n_components));
-    for i in 0..n_components {
-        components[[i % n_vars, i]] = F::one();
-    }
-
-    let mut explained_variance = Array1::<F>::zeros(n_components);
-    let mut _n_samples_seen = 0;
-
-    // Process data in batches
-    for batch_start in (0..n_obs).step_by(batchsize) {
-        let batch_end = (batch_start + batchsize).min(n_obs);
-        let batch = data.slice(scirs2_core::ndarray::s![batch_start..batch_end, ..]);
-
-        // Center the batch
-        let mut centered_batch = Array2::<F>::zeros(batch.dim());
-        for i in 0..batch.nrows() {
-            for j in 0..batch.ncols() {
-                centered_batch[[i, j]] = batch[[i, j]] - means[j];
+    // The covariance matrix is a sum over the rows, so one batch at a time is enough.
+    let mut covariance = Array2::<F>::zeros((n_vars, n_vars));
+    for batch_start in (0..n_obs).step_by(batchsize.max(1)) {
+        let batch_end = (batch_start + batchsize.max(1)).min(n_obs);
+        for row in batch_start..batch_end {
+            for i in 0..n_vars {
+                let x = data[[row, i]] - means[i];
+                for j in i..n_vars {
+                    covariance[[i, j]] = covariance[[i, j]] + x * (data[[row, j]] - means[j]);
+                }
             }
         }
-
-        // Update _components using simplified incremental update
-        for k in 0..n_components {
-            let component = components.column(k).to_owned();
-
-            // Project batch onto current component
-            let mut projections = Array1::<F>::zeros(batch.nrows());
-            for i in 0..batch.nrows() {
-                let mut projection = F::zero();
-                for j in 0..n_vars {
-                    projection = projection + centered_batch[[i, j]] * component[j];
-                }
-                projections[i] = projection;
-            }
-
-            // Update component direction
-            let mut new_component = Array1::<F>::zeros(n_vars);
-            for j in 0..n_vars {
-                let mut sum = F::zero();
-                for i in 0..batch.nrows() {
-                    sum = sum + centered_batch[[i, j]] * projections[i];
-                }
-                new_component[j] = sum;
-            }
-
-            // Normalize
-            let mut norm = F::zero();
-            for j in 0..n_vars {
-                norm = norm + new_component[j] * new_component[j];
-            }
-            norm = norm.sqrt();
-
-            if norm > F::epsilon() {
-                for j in 0..n_vars {
-                    components[[j, k]] = new_component[j] / norm;
-                }
-
-                // Update explained variance
-                let variance = projections
-                    .iter()
-                    .map(|&x| x * x)
-                    .fold(F::zero(), |acc, x| acc + x);
-                explained_variance[k] =
-                    variance / F::from(batch.nrows()).expect("Operation failed");
-            }
-        }
-
-        _n_samples_seen += batch.nrows();
     }
+    let degrees = F::from(n_obs.max(2) - 1).ok_or_else(|| {
+        StatsError::ComputationError("The number of rows has no floating point value".to_string())
+    })?;
+    for i in 0..n_vars {
+        for j in i..n_vars {
+            covariance[[i, j]] = covariance[[i, j]] / degrees;
+            covariance[[j, i]] = covariance[[i, j]];
+        }
+    }
+    let (components, explained_variance) =
+        compute_eigendecomposition(&covariance.view(), n_components)?;
 
     // Transform the data
     let mut transformeddata = Array2::<F>::zeros((n_obs, n_components));

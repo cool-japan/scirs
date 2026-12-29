@@ -57,7 +57,7 @@ struct Uniforms {
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> a: array<f32>;
 @group(0) @binding(2) var<storage, read> b: array<f32>;
-@group(0) @binding(3) var<storage, write> result: array<f32>;
+@group(0) @binding(3) var<storage, read_write> result: array<f32>;
 
 @compute @workgroup_size(256)
 fn elementwise_add(@builtin(global_invocation_id) global_id: vec3<u32>) {
@@ -194,7 +194,7 @@ struct Uniforms {
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> a: array<f32>;
 @group(0) @binding(2) var<storage, read> b: array<f32>;
-@group(0) @binding(3) var<storage, write> result: array<f32>;
+@group(0) @binding(3) var<storage, read_write> result: array<f32>;
 
 @compute @workgroup_size(256)
 fn elementwise_mul(@builtin(global_invocation_id) global_id: vec3<u32>) {
@@ -330,7 +330,7 @@ struct Uniforms {
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> a: array<f32>;
 @group(0) @binding(2) var<storage, read> b: array<f32>;
-@group(0) @binding(3) var<storage, write> result: array<f32>;
+@group(0) @binding(3) var<storage, read_write> result: array<f32>;
 
 @compute @workgroup_size(256)
 fn elementwise_div(@builtin(global_invocation_id) global_id: vec3<u32>) {
@@ -463,7 +463,7 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> input: array<f32>;
-@group(0) @binding(2) var<storage, write> output: array<f32>;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
 
 @compute @workgroup_size(256)
 fn scalar_mul(@builtin(global_invocation_id) global_id: vec3<u32>) {

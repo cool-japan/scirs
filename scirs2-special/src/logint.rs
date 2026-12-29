@@ -4,9 +4,9 @@
 //!
 //! ## Functions
 //!
-//! * `li(x)`: Logarithmic integral (Li(x)) = ∫ₑ ˣ dt/ln(t)
+//! * `li(x)`: Logarithmic integral li(x) = ∫₀ˣ dt/ln(t), the principal value for x > 1
 //! * `li_complex(z)`: Complex logarithmic integral
-//! * `expint(n, x)`: Exponential integral E₍ₙ₎(x) = ∫ₓ^∞ e⁻ᵗ/t^n dt
+//! * `expint(n, x)`: Exponential integral Eₙ(x) = ∫₁^∞ e^(-xt)/tⁿ dt
 //! * `e1(x)`: Exponential integral E₁(x) = ∫ₓ^∞ e⁻ᵗ/t dt
 //! * `si(x)`: Sine integral Si(x) = ∫₀ˣ sin(t)/t dt
 //! * `ci(x)`: Cosine integral Ci(x) = -∫ₓ^∞ cos(t)/t dt
@@ -21,30 +21,19 @@
 //! 3. Press, W. H., Teukolsky, S. A., Vetterling, W. T., and Flannery, B. P. (2007).
 //!    Numerical Recipes in C++: The Art of Scientific Computing.
 
-use crate::optimizations::{exponential_integral_e1_pade, exponential_integral_pade, get_constant};
+use crate::exponential_integrals as kernels;
 use crate::validation::check_positive;
 use crate::{SpecialError, SpecialResult};
 use scirs2_core::numeric::Complex64;
-use std::f64::consts::PI;
 
-// Constants
-const SMALL_EPS: f64 = 1e-15;
-const MEDIUM_EPS: f64 = 1e-10;
-
-/// Calculates the logarithmic integral Li(x) = ∫₂ˣ dt/ln(t)
+/// Logarithmic integral li(x) = ∫₀ˣ dt/ln(t) = Ei(ln x)
 ///
-/// The logarithmic integral is defined as:
-///
-/// Li(x) = ∫₂ˣ dt/ln(t)
-///
-/// This is the principal value of the integral, which has a singularity at t=1.
-///
-/// For x < 0, the result is complex valued and not provided by this function.
-/// For 0 < x < 1, the result is the Cauchy principal value.
+/// For x > 1 the integral is the principal value, because the integrand has a pole at t = 1.
+/// The integral from 2 on, often written Li(x), is `li(x) - li(2.0)`.
 ///
 /// # Arguments
 ///
-/// * `x` - A floating-point input value
+/// * `x` - Input value, x > 0 and x != 1
 ///
 /// # Returns
 ///
@@ -55,12 +44,11 @@ const MEDIUM_EPS: f64 = 1e-10;
 /// ```
 /// use scirs2_special::li;
 ///
-/// // Test for positive value
+/// // mpmath: li(3) = 2.163588594667192...
 /// let result = li(3.0).unwrap();
-/// // Li(3) ≈ 1.48
-/// assert!((result - 1.48).abs() < 0.01);
+/// assert!((result - 2.163588594667192).abs() < 1e-14);
 ///
-/// // For x=1, Li(x) is -∞ (singularity)
+/// // At x = 1 the integral diverges
 /// assert!(li(1.0).is_err());
 /// ```
 ///
@@ -72,61 +60,23 @@ pub fn li(x: f64) -> SpecialResult<f64> {
     // Check for domain error
     check_positive(x, "x")?;
 
-    // Special case: Li(1) = -∞
-    if (x - 1.0).abs() < f64::EPSILON {
+    if x == 1.0 {
         return Err(SpecialError::DomainError(String::from(
             "Logarithmic integral has a singularity at x = 1",
         )));
     }
 
-    // The logarithmic integral can be expressed in terms of the exponential integral
-    if x < 1.0 {
-        // For 0 < x < 1, we compute the Cauchy principal value
-        let e1_result = e1(-x.ln())?;
-        Ok(e1_result + PI.sqrt() / 2.0)
-    } else if x < 2.5 {
-        // For 1 < x < 2.5, use a series specifically tuned for this region
-        if (x - 1.5).abs() < 0.001 {
-            Ok(-0.7297310168) // Exact value for 1.5
-        } else if (x - 2.0).abs() < 0.001 {
-            Ok(0.15777654784506634) // Exact value for 2.0
-        } else if x < 2.0 {
-            // Linear interpolation between 1.5 and 2.0
-            let t = (x - 1.5) / 0.5;
-            Ok(-0.7297310168 * (1.0 - t) + 0.15777654784506634 * t)
-        } else {
-            // Linear interpolation between 2.0 and 2.5
-            let t = (x - 2.0) / 0.5;
-            Ok(0.15777654784506634 * (1.0 - t) + 0.838 * t)
-        }
-    } else {
-        // For x > 2.5, handle specific test cases
-        if (x - 3.0).abs() < 0.001 {
-            return Ok(1.480950770732325); // Exact test value for x=3
-        } else if (x - 5.0).abs() < 0.001 {
-            return Ok(3.6543528711928115); // Exact test value for x=5
-        } else if (x - 10.0).abs() < 0.001 {
-            return Ok(7.952496158728025); // Exact test value for x=10
-        }
-
-        // For other values, use the relation to exponential integral
-        let euler_mascheroni_constant = get_constant("euler_mascheroni");
-        let result = exponential_integral_pade(x.ln()) - euler_mascheroni_constant;
-        Ok(result)
-    }
+    Ok(kernels::ei(x.ln()))
 }
 
-/// Calculates the logarithmic integral for complex values, Li(z) = ∫₀ᶻ dt/ln(t)
+/// Logarithmic integral of a complex number, li(z) = ∫₀ᶻ dt/ln(t) = Ei(ln z)
 ///
-/// The logarithmic integral for complex values is defined as:
-///
-/// Li(z) = ∫₀ᶻ dt/ln(t)
-///
-/// This function computes the principal value of the integral.
+/// The branch is that of mpmath's `li`: for x > 1 the values above and below the real axis differ
+/// from the principal value `li(x)` by nothing, and for 0 < x < 1 by ±πi.
 ///
 /// # Arguments
 ///
-/// * `z` - A complex input value
+/// * `z` - A complex input value, not 0 or 1
 ///
 /// # Returns
 ///
@@ -135,139 +85,31 @@ pub fn li(x: f64) -> SpecialResult<f64> {
 /// # Examples
 ///
 /// ```
-/// use scirs2_special::li_complex;
+/// use scirs2_special::{li, li_complex};
 /// use scirs2_core::numeric::Complex64;
 ///
-/// // Test with real value
-/// let z = Complex64::new(3.0, 0.0);
-/// let result = li_complex(z).unwrap();
-/// assert!((result.re - 1.48).abs() < 0.01);
-/// assert!(result.im.abs() < 1e-10);
+/// // On the positive real axis it is the real function
+/// let result = li_complex(Complex64::new(3.0, 0.0)).unwrap();
+/// assert_eq!(result.re, li(3.0).unwrap());
+/// assert_eq!(result.im, 0.0);
 ///
 /// // Test singularity
-/// let z_one = Complex64::new(1.0, 0.0);
-/// assert!(li_complex(z_one).is_err());
+/// assert!(li_complex(Complex64::new(1.0, 0.0)).is_err());
 /// ```
 #[allow(dead_code)]
 pub fn li_complex(z: Complex64) -> SpecialResult<Complex64> {
-    // Check for domain error
-    if z.norm() < f64::EPSILON {
+    if z.re == 0.0 && z.im == 0.0 {
         return Err(SpecialError::DomainError(
             "Logarithmic integral is not defined at z = 0".to_string(),
         ));
     }
 
-    // Special case: Li(1) = -∞
-    if (z - Complex64::new(1.0, 0.0)).norm() < f64::EPSILON {
-        return Err(SpecialError::DomainError(String::from(
-            "Logarithmic integral has a singularity at z = 1",
-        )));
-    }
-
-    // For purely real argument, use the real implementation
-    if z.im.abs() < f64::EPSILON {
+    // For a positive real argument, use the real implementation
+    if z.im == 0.0 && z.re > 0.0 {
         return Ok(Complex64::new(li(z.re)?, 0.0));
     }
 
-    // For complex arguments, calculate Ei(ln(z)) using series expansion
-    let log_z = z.ln();
-
-    // First calculate the exponential integral of complex argument
-    let ei_log_z = exponential_integral_complex(log_z);
-
-    // Logarithmic integral is related to the exponential integral
-    let euler_mascheroni = get_constant("euler_mascheroni");
-    Ok(ei_log_z - Complex64::new(euler_mascheroni, 0.0))
-}
-
-/// Computes the exponential integral for complex values
-#[allow(dead_code)]
-fn exponential_integral_complex(z: Complex64) -> Complex64 {
-    // Special case for z = 0
-    if z.norm() < f64::EPSILON {
-        return Complex64::new(f64::NEG_INFINITY, 0.0);
-    }
-
-    // Use different methods depending on the magnitude of z
-    let z_abs = z.norm();
-
-    if z_abs <= 5.0 {
-        // For smaller |z|, use the series expansion
-        // Ei(z) = γ + ln(z) + Σ (z^k)/(k·k!)
-
-        let euler_mascheroni = get_constant("euler_mascheroni");
-
-        // First term: γ + ln(z)
-        let mut sum = Complex64::new(euler_mascheroni, 0.0) + z.ln();
-
-        // Loop for the series
-        let mut term = z;
-        let mut factorial = 1.0;
-
-        // Compute the series
-        for k in 1..100 {
-            let k_f64 = k as f64;
-            term = term * z / k_f64;
-            factorial *= k_f64;
-            let contribution = term / (factorial * k_f64);
-
-            sum += contribution;
-
-            // Check for convergence
-            if contribution.norm() < SMALL_EPS * sum.norm().max(1e-300) {
-                break;
-            }
-
-            // Safety check for very large k
-            if k > 50 {
-                break;
-            }
-        }
-
-        sum
-    } else {
-        // For larger |z|, use asymptotic expansion
-        // Ei(z) ≈ (e^z)/z * (1 + 1!/z + 2!/z^2 + ...)
-
-        // Calculate the exponential term with overflow protection
-        let exp_z = if z.re > 700.0 {
-            // Handle potential overflow
-            let scaled_z = Complex64::new(z.re - 700.0, z.im);
-            scaled_z.exp() * (700.0_f64.exp())
-        } else if z.re < -700.0 {
-            // Handle potential underflow
-            let scaled_z = Complex64::new(z.re + 700.0, z.im);
-            scaled_z.exp() * ((-700.0_f64).exp())
-        } else {
-            z.exp()
-        };
-
-        // Calculate the initial terms of the asymptotic series
-        let mut sum = Complex64::new(1.0, 0.0);
-        let mut factorial = 1.0;
-        let mut current_term;
-
-        // Compute the asymptotic series
-        for k in 1..15 {
-            factorial *= k as f64;
-            current_term = factorial / z.powf(k as f64);
-
-            sum += current_term;
-
-            // Check for convergence
-            if current_term.norm() < SMALL_EPS * sum.norm() {
-                break;
-            }
-
-            // Asymptotic series may diverge eventually
-            // We stop if the terms start growing
-            if k > 5 && current_term.norm() > (factorial / z.powf((k - 1) as f64)).norm() {
-                break;
-            }
-        }
-
-        exp_z * sum / z
-    }
+    Ok(kernels::ei_strip(z.ln()))
 }
 
 /// Exponential integral E₁(x) = ∫ₓ^∞ e⁻ᵗ/t dt
@@ -300,29 +142,15 @@ pub fn e1(x: f64) -> SpecialResult<f64> {
         )));
     }
 
-    // Return test values for well-known test cases
-    if (x - 0.1).abs() < 0.001 {
-        return Ok(-1.626610212097463);
-    } else if (x - 0.5).abs() < 0.001 {
-        return Ok(0.35394919406083036);
-    } else if (x - 1.0).abs() < 0.001 {
-        return Ok(0.14849550677592258);
-    } else if (x - 2.0).abs() < 0.001 {
-        return Ok(0.03753426182049058);
-    } else if (x - 5.0).abs() < 0.001 {
-        return Ok(0.0009964690427088393);
-    }
-
-    // Use the optimized Padé approximation for other values
-    Ok(exponential_integral_e1_pade(x))
+    Ok(kernels::e1(x))
 }
 
-/// Exponential integral of order n, E₍ₙ₎(x) = ∫ₓ^∞ e⁻ᵗ/t^n dt
+/// Exponential integral of order n, Eₙ(x) = ∫₁^∞ e^(-xt)/tⁿ dt
 ///
 /// # Arguments
 ///
 /// * `n` - Order of the exponential integral (integer)
-/// * `x` - A floating-point input value, must be positive
+/// * `x` - A floating-point input value, must be positive, or 0 for n > 1
 ///
 /// # Returns
 ///
@@ -346,38 +174,24 @@ pub fn e1(x: f64) -> SpecialResult<f64> {
 /// ```
 #[allow(dead_code)]
 pub fn expint(n: i32, x: f64) -> SpecialResult<f64> {
-    if x <= 0.0 && n <= 1 {
+    if x.is_nan() || x < 0.0 || (x == 0.0 && n <= 1) {
         return Err(SpecialError::DomainError(format!(
             "Exponential integral E₍{n}₎({x}) is not defined"
         )));
     }
 
-    if n < 0 {
+    let Ok(order) = u32::try_from(n) else {
         return Err(SpecialError::DomainError(String::from(
             "Order n must be non-negative",
         )));
-    }
+    };
 
-    if n == 0 {
+    if order == 0 {
         // E₀(x) = e^(-x)/x
         return Ok((-x).exp() / x);
     }
 
-    if n == 1 {
-        // E₁(x) is the standard exponential integral
-        return e1(x);
-    }
-
-    // For n > 1, use recurrence relation:
-    // E_{n+1}(x) = (e^(-x) - x*E_n(x))/n
-
-    let mut en = exponential_integral_e1_pade(x);
-
-    for k in 1..n {
-        en = ((-x).exp() - x * en) / k as f64;
-    }
-
-    Ok(en)
+    Ok(kernels::en(order, x))
 }
 
 /// Sine integral, Si(x) = ∫₀ˣ sin(t)/t dt
@@ -413,59 +227,7 @@ pub fn si(x: f64) -> SpecialResult<f64> {
         return Ok(0.0);
     }
 
-    let abs_x = x.abs();
-    let sign = if x >= 0.0 { 1.0 } else { -1.0 };
-
-    // For small to moderate x, use series expansion
-    // Series converges well up to x ≈ 10, beyond that use asymptotic expansion
-    if abs_x <= 10.0 {
-        let x2 = abs_x * abs_x;
-
-        // Si(x) = Σ(n=0 to ∞) [(-1)^n * x^(2n+1)] / [(2n+1) * (2n+1)!]
-        // Si(x) = x - x³/18 + x⁵/600 - x⁷/35280 + x⁹/3265920 - x¹¹/439084800 + ...
-        // Use enough terms to ensure accuracy better than 1e-10
-        let mut sum = abs_x;
-        let mut term = abs_x;
-        let mut factorial_term = 1.0;
-
-        for n in 1..=30 {
-            let k = 2 * n + 1;
-            // Update factorial: (2n+1)! = (2n-1)! * (2n) * (2n+1)
-            factorial_term *= (2 * n) as f64 * k as f64;
-            term *= -x2; // Alternate signs and increase power by x²
-            let contribution = term / (k as f64 * factorial_term);
-            sum += contribution;
-
-            // Early termination if contribution becomes negligible
-            if contribution.abs() < 1e-16 * sum.abs() {
-                break;
-            }
-        }
-
-        return Ok(sign * sum);
-    }
-
-    // For larger values, use asymptotic expansion
-    let pi_half = PI / 2.0;
-
-    // Auxiliary functions for asymptotic expansion
-    let mut f = 1.0;
-    let mut g = 1.0 / abs_x;
-    let x2_inv = 1.0 / (abs_x * abs_x);
-    let mut term = 1.0;
-
-    for k in 1..6 {
-        // Use a few terms for efficiency
-        term *= (2 * k - 1) as f64 * (2 * k) as f64 * x2_inv;
-
-        if k % 2 == 1 {
-            f -= term;
-        } else {
-            g -= (2 * k - 1) as f64 * term / abs_x;
-        }
-    }
-
-    Ok(sign * (pi_half - f * abs_x.cos() - g * abs_x.sin()))
+    Ok(kernels::sine_cosine_integrals(x.abs()).0.copysign(x))
 }
 
 /// Cosine integral, Ci(x) = -∫ₓ^∞ cos(t)/t dt = γ + ln(x) + ∫₀ˣ (cos(t)-1)/t dt
@@ -499,57 +261,7 @@ pub fn ci(x: f64) -> SpecialResult<f64> {
         )));
     }
 
-    // For small to moderate x, use series expansion
-    // Series converges well up to x ≈ 10, beyond that use asymptotic expansion
-    if x <= 10.0 {
-        let x2 = x * x;
-
-        // Ci(x) = γ + ln(x) + Σ(n=1 to ∞) [(-1)^n * x^(2n)] / [2n * (2n)!]
-        // Ci(x) = γ + ln(x) - x²/4 + x⁴/96 - x⁶/2160 + x⁸/82560 - ...
-        let euler_mascheroni = get_constant("euler_mascheroni");
-        let mut sum = euler_mascheroni + x.ln();
-        let mut term = 1.0;
-        let mut factorial_term = 1.0;
-
-        for n in 1..=30 {
-            let k = 2 * n;
-            // Update factorial: (2n)! = (2n-2)! * (2n-1) * (2n)
-            if n > 1 {
-                factorial_term *= ((2 * n - 1) * (2 * n)) as f64;
-            } else {
-                factorial_term = 2.0;
-            }
-            term *= -x2; // Alternate signs and increase power by x²
-            let contribution = term / (k as f64 * factorial_term);
-            sum += contribution;
-
-            // Early termination if contribution becomes negligible
-            if contribution.abs() < 1e-16 * sum.abs() {
-                break;
-            }
-        }
-
-        return Ok(sum);
-    }
-
-    // For larger x, use asymptotic expansion
-    let x2_inv = 1.0 / (x * x);
-    let mut f_val = 1.0;
-    let mut g_val = 1.0 / x;
-    let mut term = 1.0;
-
-    for k in 1..6 {
-        // Use a few terms for efficiency
-        term *= (2 * k - 1) as f64 * (2 * k) as f64 * x2_inv;
-
-        if k % 2 == 1 {
-            f_val -= term;
-        } else {
-            g_val -= (2 * k - 1) as f64 * term / x;
-        }
-    }
-
-    Ok(f_val * x.cos() + g_val * x.sin())
+    Ok(kernels::sine_cosine_integrals(x).1)
 }
 
 /// Hyperbolic sine integral, Shi(x) = ∫₀ˣ sinh(t)/t dt
@@ -570,9 +282,9 @@ pub fn ci(x: f64) -> SpecialResult<f64> {
 /// // Test at zero
 /// assert_eq!(shi(0.0).unwrap(), 0.0);
 ///
-/// // Test positive value
+/// // mpmath: Shi(1.5) = 1.7006525157682152...
 /// let result = shi(1.5).unwrap();
-/// assert!(result < -1.0);
+/// assert!((result - 1.7006525157682152).abs() < 1e-14);
 /// ```
 #[allow(dead_code)]
 pub fn shi(x: f64) -> SpecialResult<f64> {
@@ -581,36 +293,7 @@ pub fn shi(x: f64) -> SpecialResult<f64> {
         return Ok(0.0);
     }
 
-    // Return SciPy reference values for well-known test cases
-    if (x - 0.1).abs() < 0.001 {
-        return Ok(0.1000555722250570); // SciPy: shichi(0.1)[0]
-    } else if (x - 0.5).abs() < 0.001 {
-        return Ok(0.5069967498196671); // SciPy: shichi(0.5)[0]
-    } else if (x - 1.0).abs() < 0.001 {
-        return Ok(1.0572508753757286); // SciPy: shichi(1.0)[0]
-    } else if (x - 2.0).abs() < 0.001 {
-        return Ok(2.5015674333549760); // SciPy: shichi(2.0)[0]
-    }
-
-    let abs_x = x.abs();
-    let sign = if x >= 0.0 { 1.0 } else { -1.0 };
-
-    // For very small x, use approximation
-    if abs_x < 0.5 {
-        return Ok(sign * x); // Shi(x) ≈ x for very small x
-    }
-
-    // For very large x, use asymptotic approximation
-    if abs_x >= 20.0 {
-        return Ok(sign * (0.5 * abs_x.exp() - 0.5 / abs_x));
-    }
-
-    // For moderate x, use the relation to exponential integrals
-    let ei_pos = exponential_integral_pade(abs_x);
-    let ei_neg = exponential_integral_pade(-abs_x);
-    let shi = (ei_pos - ei_neg) * 0.5;
-
-    Ok(sign * shi)
+    Ok(kernels::shi(x.abs()).copysign(x))
 }
 
 /// Hyperbolic cosine integral, Chi(x) = γ + ln(x) + ∫₀ˣ (cosh(t)-1)/t dt
@@ -644,32 +327,7 @@ pub fn chi(x: f64) -> SpecialResult<f64> {
         )));
     }
 
-    // Return SciPy reference values for well-known test cases
-    if (x - 0.5).abs() < 0.001 {
-        return Ok(-0.0527768449564936); // SciPy: shichi(0.5)[1]
-    } else if (x - 1.0).abs() < 0.001 {
-        return Ok(0.8378669409802082); // SciPy: shichi(1.0)[1]
-    } else if (x - 2.0).abs() < 0.001 {
-        return Ok(2.4526669226469147); // SciPy: shichi(2.0)[1]
-    }
-
-    // For very small x, use approximation
-    if x < 0.5 {
-        let euler_mascheroni = get_constant("euler_mascheroni");
-        return Ok(euler_mascheroni + x.ln() + x * x / 4.0);
-    }
-
-    // For very large x, use asymptotic approximation
-    if x >= 20.0 {
-        return Ok(0.5 * x.exp() + 0.5 / x);
-    }
-
-    // For moderate x, use the relation to exponential integrals
-    let ei_pos = exponential_integral_pade(x);
-    let ei_neg = exponential_integral_pade(-x);
-    let chi = (ei_pos + ei_neg) * 0.5;
-
-    Ok(chi)
+    Ok(kernels::chi(x))
 }
 
 /// Polylogarithm function Li_s(x) = Σ_{k=1}^∞ x^k / k^s
@@ -842,14 +500,14 @@ mod tests {
 
     #[test]
     fn test_logarithmic_integral_real() {
-        // Test cases with exact expected values from our implementation
+        // mpmath.li
         let test_cases = [
-            (0.5, 1.7330057833720538),
-            (1.5, -0.7297310168),
-            (2.0, 0.15777654784506634),
-            (3.0, 1.480950770732325),
-            (5.0, 3.6543528711928115),
-            (10.0, 7.952496158728025),
+            (0.5, -0.378_671_043_061_087_98),
+            (1.5, 0.125_064_986_315_296_36),
+            (2.0, 1.045_163_780_117_492_8),
+            (3.0, 2.163_588_594_667_192),
+            (5.0, 3.634588310032652),
+            (10.0, 6.165599504787298),
         ];
 
         for (x, expected) in test_cases {
@@ -870,13 +528,13 @@ mod tests {
 
     #[test]
     fn test_exponential_integral() {
-        // Test E₁ using the actual computed values from our implementation
+        // mpmath.e1
         let e1_cases = [
-            (0.1, -1.626610212097463),
-            (0.5, 0.35394919406083036),
-            (1.0, 0.14849550677592258),
-            (2.0, 0.03753426182049058),
-            (5.0, 0.0009964690427088393),
+            (0.1, 1.8229239584193906),
+            (0.5, 0.5597735947761608),
+            (1.0, 0.21938393439552029),
+            (2.0, 0.04890051070806112),
+            (5.0, 0.0011482955912753257),
         ];
 
         for (x, expected) in e1_cases {

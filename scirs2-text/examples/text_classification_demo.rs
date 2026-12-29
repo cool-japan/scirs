@@ -67,7 +67,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Demonstrate feature selection
     let mut feature_selector = TextFeatureSelector::new()
-        .set_max_features(10.0)?
         .set_min_df(0.1)?
         .set_max_df(0.9)?;
 

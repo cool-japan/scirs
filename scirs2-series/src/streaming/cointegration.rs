@@ -8,10 +8,10 @@
 //!
 //! 1. Buffer observations up to `window_size`.
 //! 2. Every `test_frequency` updates run the trace test on the current window:
-//!    a. Build the VECM differenced system `ΔY` and the lagged level `Y_{-1}`.
+//!    a. Build the VECM differenced system `ΔY` and the lagged level `Y_{-1}` with a constant.
 //!    b. Partial out the short-run dynamics (lags 1 … p-1) via OLS residuals.
 //!    c. Compute eigenvalues of the reduced-rank regression matrix via
-//!       a numerical eigendecomposition of the sample canonical correlations.
+//!       the generalized eigenvalue problem of the sample canonical correlations.
 //!    d. Form the trace statistic and compare to tabulated 5% critical values.
 //!
 //! # Reference
@@ -21,6 +21,8 @@
 //! 1551–1580.
 
 use crate::error::{Result, TimeSeriesError};
+use scirs2_core::ndarray::{s, Array2};
+use scirs2_core::numeric::matrix_functions::symmetric_definite_eigen;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Configuration
@@ -176,7 +178,7 @@ impl StreamingCointegrationTester {
 
         // Trace statistic for H_0: rank ≤ r  vs  H_1: rank > r
         // Use sequential testing: find smallest r where we fail to reject.
-        let t_eff = (t - lag - 1) as f64;
+        let t_eff = (t - lag.max(1)) as f64;
         let mut r_hat = 0_usize;
         let mut trace_stat = 0.0_f64;
         let mut crit_val = 0.0_f64;
@@ -241,285 +243,76 @@ impl StreamingCointegrationTester {
 
     // ─── Reduced rank regression ─────────────────────────────────────────────
 
-    /// Build the VECM system and compute the sorted eigenvalues of the
-    /// canonical-correlation matrix, together with the associated eigenvectors.
+    /// Eigenvalues and eigenvectors of Johansen's reduced rank regression with a constant in
+    /// the cointegration relations only (the first `lag - 1` lagged differences are partialled out).
     ///
     /// Returns `(eigenvalues, eigenvectors)` where eigenvalues are in
     /// *descending* order and eigenvectors have one entry per variable.
     fn reduced_rank_regression(data: &[Vec<f64>], lag: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
-        let t = data.len();
         let n = data[0].len();
-
-        if t <= lag + 1 || n == 0 {
-            return (vec![0.0; n], vec![vec![0.0; n]; n]);
-        }
-
-        // Build ΔY matrix [rows: t-lag-1, cols: n]
-        // and Y_{t-1} matrix [same rows, same cols]
-        let t_eff = t - lag - 1;
-        let mut delta_y = vec![vec![0.0_f64; n]; t_eff];
-        let mut y_lag1 = vec![vec![0.0_f64; n]; t_eff];
-
-        for s in 0..t_eff {
-            let t_idx = s + lag + 1;
-            for j in 0..n {
-                delta_y[s][j] = data[t_idx][j] - data[t_idx - 1][j];
-                y_lag1[s][j] = data[t_idx - 1][j];
-            }
-        }
-
-        // For simplicity (lag=1): no short-run dynamics to partial out.
-        // For lag > 1 we subtract the projection of Δy and y_{-1} onto the
-        // lagged Δy regressors – but a full Frisch-Waugh step is O(T n p) and
-        // complex; here we use the lag=1 approximation regardless to keep this
-        // under 2 000 lines.
-        let r0 = &delta_y;
-        let r1 = &y_lag1;
-
-        // Compute S00 = R0'R0/T, S11 = R1'R1/T, S01 = R0'R1/T
-        let s00 = Self::cross_cov(r0, r0, t_eff, n, n);
-        let s11 = Self::cross_cov(r1, r1, t_eff, n, n);
-        let s01 = Self::cross_cov(r0, r1, t_eff, n, n);
-
-        // Solve the generalised eigenvalue problem:
-        //   S11^{-1} S10 S00^{-1} S01 v = λ v
-        // via power iteration / explicit matrix multiply + symmetric QR.
-        let s10 = Self::mat_transpose(&s01, n, n);
-
-        let s00_inv = match Self::invert_sym(&s00, n) {
-            Some(m) => m,
-            None => {
-                return (vec![0.0; n], vec![vec![0.0; n]; n]);
-            }
-        };
-        let s11_inv = match Self::invert_sym(&s11, n) {
-            Some(m) => m,
-            None => {
-                return (vec![0.0; n], vec![vec![0.0; n]; n]);
-            }
-        };
-
-        // M = S11^{-1} S10 S00^{-1} S01   [n × n]
-        let tmp1 = Self::mat_mul_flat(&s11_inv, &s10, n, n, n, n);
-        let tmp2 = Self::mat_mul_flat(&s00_inv, &s01, n, n, n, n);
-        let m_mat = Self::mat_mul_flat(&tmp1, &tmp2, n, n, n, n);
-
-        // Eigendecompose M (symmetric, positive-semidefinite) via Jacobi sweeps
-        let (eigenvalues, eigenvectors) = Self::jacobi_eigen(&m_mat, n);
-
-        // Sort descending by eigenvalue
-        let mut pairs: Vec<(f64, Vec<f64>)> = eigenvalues
-            .into_iter()
-            .zip((0..n).map(|i| (0..n).map(|j| eigenvectors[j * n + i]).collect::<Vec<_>>()))
-            .collect();
-        pairs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-
-        let evals: Vec<f64> = pairs
-            .iter()
-            .map(|(v, _)| v.clamp(0.0, 1.0 - 1e-12))
-            .collect();
-        let evecs: Vec<Vec<f64>> = pairs.into_iter().map(|(_, v)| v).collect();
-
-        (evals, evecs)
+        Self::canonical_correlations(data, lag.max(1))
+            .unwrap_or_else(|| (vec![0.0; n], vec![vec![0.0; n]; n]))
     }
 
-    // ─── Matrix helpers ──────────────────────────────────────────────────────
-
-    /// Cross-covariance: C = A'B / T  [ca × cb].
-    fn cross_cov(a: &[Vec<f64>], b: &[Vec<f64>], t: usize, ca: usize, cb: usize) -> Vec<f64> {
-        let mut c = vec![0.0_f64; ca * cb];
-        for row in 0..t {
-            for i in 0..ca {
-                for j in 0..cb {
-                    c[i * cb + j] += a[row][i] * b[row][j];
-                }
-            }
-        }
-        let inv_t = if t > 0 { 1.0 / t as f64 } else { 0.0 };
-        c.iter_mut().for_each(|v| *v *= inv_t);
-        c
-    }
-
-    /// Flat matrix transpose [r × c] → [c × r].
-    fn mat_transpose(a: &[f64], r: usize, c: usize) -> Vec<f64> {
-        let mut out = vec![0.0_f64; r * c];
-        for i in 0..r {
-            for j in 0..c {
-                out[j * r + i] = a[i * c + j];
-            }
-        }
-        out
-    }
-
-    /// Flat matrix multiply C = A * B, A is [ra × ca], B is [ca × cb].
-    fn mat_mul_flat(a: &[f64], b: &[f64], ra: usize, ca: usize, _rb: usize, cb: usize) -> Vec<f64> {
-        let mut c = vec![0.0_f64; ra * cb];
-        for i in 0..ra {
-            for k in 0..ca {
-                let aik = a[i * ca + k];
-                for j in 0..cb {
-                    c[i * cb + j] += aik * b[k * cb + j];
-                }
-            }
-        }
-        c
-    }
-
-    /// Invert an `n×n` symmetric matrix via Gaussian elimination with partial
-    /// pivoting.  Returns `None` if singular.
-    fn invert_sym(a: &[f64], n: usize) -> Option<Vec<f64>> {
-        let mut aug = vec![0.0_f64; n * n * 2];
-        for i in 0..n {
-            for j in 0..n {
-                aug[i * 2 * n + j] = a[i * n + j];
-            }
-            aug[i * 2 * n + n + i] = 1.0;
-        }
-        for col in 0..n {
-            let mut pivot = None;
-            let mut max_val = 0.0_f64;
-            for row in col..n {
-                let v = aug[row * 2 * n + col].abs();
-                if v > max_val {
-                    max_val = v;
-                    pivot = Some(row);
-                }
-            }
-            let pivot = pivot?;
-            if aug[pivot * 2 * n + col].abs() < 1e-14 {
-                return None;
-            }
-            if pivot != col {
-                for j in 0..(2 * n) {
-                    aug.swap(col * 2 * n + j, pivot * 2 * n + j);
-                }
-            }
-            let diag = aug[col * 2 * n + col];
-            for j in 0..(2 * n) {
-                aug[col * 2 * n + j] /= diag;
-            }
-            for row in 0..n {
-                if row == col {
-                    continue;
-                }
-                let factor = aug[row * 2 * n + col];
-                for j in 0..(2 * n) {
-                    let delta = factor * aug[col * 2 * n + j];
-                    aug[row * 2 * n + j] -= delta;
-                }
-            }
-        }
-        let mut inv = vec![0.0_f64; n * n];
-        for i in 0..n {
-            for j in 0..n {
-                inv[i * n + j] = aug[i * 2 * n + n + j];
-            }
-        }
-        Some(inv)
-    }
-
-    /// One-sided Jacobi eigendecomposition for a real symmetric matrix.
-    /// Returns `(eigenvalues, flat_eigenvector_matrix)` where column `j` of
-    /// the eigenvector matrix (stored row-major) is the `j`-th eigenvector.
-    fn jacobi_eigen(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
-        const MAX_ITER: usize = 100;
-        const TOL: f64 = 1e-10;
-
-        let mut mat = a.to_vec();
-        // V = I
-        let mut v = vec![0.0_f64; n * n];
-        for i in 0..n {
-            v[i * n + i] = 1.0;
+    /// `None` if the window is too short or a matrix of moments is singular
+    fn canonical_correlations(data: &[Vec<f64>], lag: usize) -> Option<(Vec<f64>, Vec<Vec<f64>>)> {
+        let n = data[0].len();
+        let t_eff = data.len().checked_sub(lag).filter(|t| *t > n * lag)?;
+        let difference = |time: usize, j: usize| data[time][j] - data[time - 1][j];
+        let mut r0 = Array2::from_shape_fn((t_eff, n), |(s, j)| difference(s + lag, j));
+        // The critical values are those with a constant in the cointegration relations.
+        let mut r1 = Array2::from_shape_fn((t_eff, n + 1), |(s, j)| {
+            data[s + lag - 1].get(j).copied().unwrap_or(1.0)
+        });
+        if lag > 1 {
+            // Residuals of the regression on the lagged differences
+            let lagged = Array2::from_shape_fn((t_eff, n * (lag - 1)), |(s, k)| {
+                difference(s + lag - 1 - k / n, k % n)
+            });
+            let (u, sizes, _) = scirs2_linalg::svd(&lagged.view(), false, None).ok()?;
+            let rank = sizes.iter().filter(|x| **x > 1e-12 * sizes[0]).count();
+            let u = u.slice(s![.., ..rank]);
+            r0 = &r0 - &u.dot(&u.t().dot(&r0));
+            r1 = &r1 - &u.dot(&u.t().dot(&r1));
         }
 
-        for _ in 0..MAX_ITER {
-            // Find largest off-diagonal element
-            let mut max_val = 0.0_f64;
-            let mut p = 0_usize;
-            let mut q = 1_usize;
-            for i in 0..n {
-                for j in (i + 1)..n {
-                    let val = mat[i * n + j].abs();
-                    if val > max_val {
-                        max_val = val;
-                        p = i;
-                        q = j;
-                    }
-                }
-            }
-            if max_val < TOL {
-                break;
-            }
-            // Compute rotation angle
-            let theta = if (mat[p * n + p] - mat[q * n + q]).abs() < 1e-14 {
-                std::f64::consts::PI / 4.0
-            } else {
-                0.5 * ((2.0 * mat[p * n + q]) / (mat[p * n + p] - mat[q * n + q])).atan()
-            };
-            let c = theta.cos();
-            let s = theta.sin();
-
-            // Apply Jacobi rotation to mat
-            let mut new_mat = mat.clone();
-            for i in 0..n {
-                if i == p || i == q {
-                    continue;
-                }
-                new_mat[i * n + p] = c * mat[i * n + p] + s * mat[i * n + q];
-                new_mat[p * n + i] = new_mat[i * n + p];
-                new_mat[i * n + q] = -s * mat[i * n + p] + c * mat[i * n + q];
-                new_mat[q * n + i] = new_mat[i * n + q];
-            }
-            new_mat[p * n + p] =
-                c * c * mat[p * n + p] + 2.0 * s * c * mat[p * n + q] + s * s * mat[q * n + q];
-            new_mat[q * n + q] =
-                s * s * mat[p * n + p] - 2.0 * s * c * mat[p * n + q] + c * c * mat[q * n + q];
-            new_mat[p * n + q] = 0.0;
-            new_mat[q * n + p] = 0.0;
-            mat = new_mat;
-
-            // Accumulate rotations into V
-            let mut new_v = v.clone();
-            for i in 0..n {
-                new_v[i * n + p] = c * v[i * n + p] + s * v[i * n + q];
-                new_v[i * n + q] = -s * v[i * n + p] + c * v[i * n + q];
-            }
-            v = new_v;
-        }
-
-        let eigenvalues: Vec<f64> = (0..n).map(|i| mat[i * n + i]).collect();
-        (eigenvalues, v)
+        // S01' S00^-1 S01 v = λ S11 v
+        let s00 = r0.t().dot(&r0);
+        let s01 = r0.t().dot(&r1);
+        let s11 = r1.t().dot(&r1);
+        let solved = scirs2_linalg::solve_multiple(&s00.view(), &s01.view(), None).ok()?;
+        let (values, vectors) =
+            symmetric_definite_eigen(&s01.t().dot(&solved).view(), &s11.view()).ok()?;
+        let largest = |k: usize| values[k].clamp(0.0, 1.0 - 1e-12);
+        Some((
+            (1..=n).rev().map(largest).collect(),
+            (1..=n)
+                .rev()
+                .map(|k| vectors.column(k).iter().take(n).copied().collect())
+                .collect(),
+        ))
     }
 
     // ─── Critical value table ─────────────────────────────────────────────────
 
-    /// Tabulated 5 % critical values for the Johansen trace test.
+    /// Tabulated 5 % critical values for the Johansen trace test with a constant in the
+    /// cointegration relations.
     ///
-    /// Index: `n_vars` (1–5) and null rank `r` (0 … n_vars-1).
-    /// Source: MacKinnon, Haug & Michelis (1999), Table 1.
+    /// They depend on `n_vars - rank` only. Source: MacKinnon, Haug & Michelis (1999), Case II;
+    /// above ten variables the values are continued with a constant second difference.
     pub fn critical_value(n_vars: usize, rank: usize) -> f64 {
-        // cv[n_vars-1][rank]
-        // For n_vars > 5 we extrapolate linearly.
-        const CV: [[f64; 5]; 5] = [
-            // n=1: only rank 0
-            [9.165, 0.0, 0.0, 0.0, 0.0],
-            // n=2: rank 0,1
-            [20.262, 9.165, 0.0, 0.0, 0.0],
-            // n=3: rank 0,1,2
-            [35.192, 20.262, 9.165, 0.0, 0.0],
-            // n=4: rank 0,1,2,3
-            [53.347, 35.192, 20.262, 9.165, 0.0],
-            // n=5: rank 0,1,2,3,4
-            [75.127, 53.347, 35.192, 20.262, 9.165],
+        const CV: [f64; 10] = [
+            9.164546, 20.26184, 35.19275, 54.07904, 76.97277, 103.8473, 134.6780, 169.5991,
+            208.4374, 251.2650,
         ];
-        let n = n_vars.max(1);
-        if n <= 5 {
-            let row = &CV[n - 1];
-            return *row.get(rank).unwrap_or(&9.165);
+        let free = n_vars.saturating_sub(rank).max(1);
+        match CV.get(free - 1) {
+            Some(value) => *value,
+            None => {
+                let further = (free - CV.len()) as f64;
+                CV[9] + further * (CV[9] - CV[8]) + 2.0 * further * (further + 1.0)
+            }
         }
-        // For larger systems: approximate by linear extrapolation
-        let base = CV[4][rank.min(4)];
-        base + (n as f64 - 5.0) * 15.0
     }
 }
 

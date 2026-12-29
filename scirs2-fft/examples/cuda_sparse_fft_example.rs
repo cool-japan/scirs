@@ -19,7 +19,7 @@ fn main() {
     // Check if CUDA is available
     println!("Checking for CUDA availability...");
     if !is_cuda_available() {
-        println!("CUDA is not available. Using CPU fallback implementation.");
+        println!("CUDA is not available.");
     } else {
         println!("CUDA is available!");
 
@@ -65,14 +65,19 @@ fn main() {
     println!("\nComputing CUDA-accelerated sparse FFT...");
 
     let cuda_start = std::time::Instant::now();
-    let cuda_result = cuda_sparse_fft(
+    let cuda_result = match cuda_sparse_fft(
         &signal,
         6,
         0, // Use first CUDA device
         Some(SparseFFTAlgorithm::Sublinear),
         None,
-    )
-    .expect("Operation failed");
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            println!("No result from CUDA: {error}");
+            return;
+        }
+    };
     let cuda_elapsed = cuda_start.elapsed();
 
     println!(

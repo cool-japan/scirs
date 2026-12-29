@@ -55,93 +55,14 @@ pub fn exp1(x: f64) -> SpecialResult<f64> {
         return Ok(0.0);
     }
 
-    Ok(exp1_impl(x))
-}
-
-/// Internal implementation of E_1(x) for x > 0.
-fn exp1_impl(x: f64) -> f64 {
-    const EULER_MASCHERONI: f64 = 0.5772156649015329;
-
-    if x <= 1.0 {
-        // Series expansion: E_1(x) = -gamma - ln(x) - sum_{k=1}^inf (-x)^k / (k * k!)
-        let mut sum = -EULER_MASCHERONI - x.ln();
-        let mut term = 1.0;
-
-        for k in 1..=100 {
-            let k_f = k as f64;
-            term *= -x / k_f;
-            let contribution = term / k_f;
-            sum -= contribution;
-
-            if contribution.abs() < 1e-16 * sum.abs() {
-                break;
-            }
-        }
-
-        sum
-    } else {
-        // Continued fraction (Lentz's method):
-        // E_1(x) = e^{-x} * CF where CF = 1/(x+1-1/(x+3-2/(x+5-3/(...))))
-        // Using the form: E_1(x) = e^{-x} / (x + 1/(1 + 1/(x + 2/(1 + 2/(x + 3/(1 + ...))))))
-        //
-        // Standard CF: a_i, b_i where
-        // b_0 = 0, b_i = x for odd i, b_i = 1 for even i
-        // a_0 = 1, a_i = ceil(i/2) for i >= 1
-        //
-        // Actually, the simplest CF for E_1 is:
-        // E_1(x) = e^{-x} * 1/(x + 1/(1 + 1/(x + 2/(1 + 2/(x + ...)))))
-        //
-        // Let's use a well-known CF:
-        // E_1(x) = exp(-x) * cfrac{1}{x+} cfrac{1}{1+} cfrac{1}{x+} cfrac{2}{1+} cfrac{2}{x+} ...
-        //
-        // Modified Lentz's method:
-        // Continued fraction (modified Lentz's method):
-        // E_1(x) = exp(-x) * CF(x) where
-        // CF(x) = 1/(x + 1/(1 + 1/(x + 2/(1 + 2/(x + 3/(1 + ...))))))
-        //
-        // Using a_n, b_n:
-        // a_{2k-1} = k, b_{2k-1} = 1 (odd steps)
-        // a_{2k} = k, b_{2k} = x (even steps)
-        // b_0 = x (initial)
-        let tiny = 1.0e-30;
-        let mut f = 1.0 / x;
-        let mut c = x;
-        let mut d = 1.0 / x;
-
-        for i in 1..=200 {
-            let (a_i, b_i) = if i % 2 == 1 {
-                (((i + 1) / 2) as f64, 1.0)
-            } else {
-                ((i / 2) as f64, x)
-            };
-
-            d = b_i + a_i * d;
-            if d.abs() < tiny {
-                d = tiny;
-            }
-            c = b_i + a_i / c;
-            if c.abs() < tiny {
-                c = tiny;
-            }
-            d = 1.0 / d;
-            let delta = c * d;
-            f *= delta;
-
-            if (delta - 1.0).abs() < 1e-15 {
-                break;
-            }
-        }
-
-        (-x).exp() * f
-    }
+    Ok(crate::exponential_integrals::e1(x))
 }
 
 /// Generalized exponential integral E_n(x).
 ///
 /// E_n(x) = integral_1^inf e^{-xt}/t^n dt
 ///
-/// Uses E_1(x) as base case and recurrence for n > 1:
-/// E_{n+1}(x) = (e^{-x} - x * E_n(x)) / n
+/// Computed by a power series for x <= 1 and by a continued fraction for larger x.
 ///
 /// # Arguments
 ///
@@ -165,41 +86,23 @@ pub fn expn(n: i32, x: f64) -> SpecialResult<f64> {
     if x.is_nan() {
         return Err(SpecialError::DomainError("NaN input to expn".to_string()));
     }
-    if n < 0 {
+    let Ok(order) = u32::try_from(n) else {
         return Err(SpecialError::DomainError(
             "expn requires n >= 0".to_string(),
         ));
-    }
-    if x <= 0.0 && n <= 1 {
+    };
+    if x < 0.0 || (x == 0.0 && n <= 1) {
         return Err(SpecialError::DomainError(
-            "expn requires x > 0 for n <= 1".to_string(),
+            "expn requires x > 0, or x = 0 for n > 1".to_string(),
         ));
     }
 
-    if n == 0 {
+    if order == 0 {
         // E_0(x) = e^{-x} / x
-        if x <= 0.0 {
-            return Err(SpecialError::DomainError(
-                "expn(0, x) requires x > 0".to_string(),
-            ));
-        }
         return Ok((-x).exp() / x);
     }
 
-    if n == 1 {
-        return exp1(x);
-    }
-
-    // For n > 1, use forward recurrence from E_1:
-    // E_{k+1}(x) = (e^{-x} - x * E_k(x)) / k
-    let mut en = exp1_impl(x);
-    let exp_neg_x = (-x).exp();
-
-    for k in 1..n {
-        en = (exp_neg_x - x * en) / k as f64;
-    }
-
-    Ok(en)
+    Ok(crate::exponential_integrals::en(order, x))
 }
 
 // ============================================================================

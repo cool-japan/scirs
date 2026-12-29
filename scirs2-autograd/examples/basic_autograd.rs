@@ -14,21 +14,24 @@ fn main() {
 
         // Calculate partial derivative dz/dy
         let gy = &T::grad(&[z], &[y])[0];
-        println!("dz/dy: {:?}", gy.eval(ctx)); // Should be 3.0
+        // (every placeholder of z needs a value, also where the derivative does not depend on it)
+        let (at_x, at_y) = (ag::ndarray::arr0(2.0), ag::ndarray::arr0(1.0));
+        let evaluate = |tensor: &ag::Tensor<f64>| {
+            ctx.evaluator()
+                .push(tensor)
+                .feed(x, at_x.view().into_dyn())
+                .feed(y, at_y.view().into_dyn())
+                .run()
+                .remove(0)
+        };
+        println!("dz/dy: {:?}", evaluate(gy)); // Should be 3.0
 
         // Calculate partial derivative dz/dx with x = 2.0
         let gx = &T::grad(&[z], &[x])[0];
-        let feed = ag::ndarray::arr0(2.0);
-        println!(
-            "dz/dx at x=2.0: {:?}",
-            ctx.evaluator()
-                .push(gx)
-                .feed(x, feed.into_dyn().view())
-                .run()[0]
-        ); // Should be 8.0
+        println!("dz/dx at x=2.0: {:?}", evaluate(gx)); // Should be 8.0
 
         // Calculate second derivative d²z/dx²
         let ggx = &T::grad(&[gx], &[x])[0];
-        println!("d²z/dx²: {:?}", ggx.eval(ctx)); // Should be 4.0
+        println!("d²z/dx²: {:?}", evaluate(ggx)); // Should be 4.0
     });
 }

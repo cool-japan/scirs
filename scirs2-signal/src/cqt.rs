@@ -308,7 +308,8 @@ fn compute_cqt_kernel(
         }
 
         // Compute FFT
-        let kernel_fft = scirs2_fft::fft(&padded_kernel, None).expect("FFT computation failed");
+        let kernel_fft = scirs2_fft::fft(&padded_kernel, Some(padded_kernel.len()))
+            .expect("FFT computation failed");
 
         // Create _sparse representation if requested
         if use_sparse {
@@ -366,7 +367,8 @@ fn compute_cqt_frame(signal: &Array1<f64>, kernel: &CqtKernel) -> SignalResult<V
         }
 
         // Compute FFT of padded _signal
-        let signal_fft = scirs2_fft::fft(&padded_signal, None).expect("FFT computation failed");
+        let signal_fft = scirs2_fft::fft(&padded_signal, Some(padded_signal.len()))
+            .expect("FFT computation failed");
 
         // Multiply with the kernels in the frequency domain
         let n_bins = kernel.kernels.len();
@@ -403,7 +405,8 @@ fn compute_cqt_frame(signal: &Array1<f64>, kernel: &CqtKernel) -> SignalResult<V
             }
 
             // Compute FFT
-            let chunk_fft = scirs2_fft::fft(&padded_chunk, None).expect("FFT computation failed");
+            let chunk_fft = scirs2_fft::fft(&padded_chunk, Some(padded_chunk.len()))
+                .expect("FFT computation failed");
 
             // Multiply with the kernels
             for (k, sparse_kernel) in kernel.kernels.iter().enumerate() {
@@ -682,8 +685,8 @@ pub fn inverse_constant_q_transform(
         }
 
         // Inverse FFT
-        let frame_signal =
-            scirs2_fft::ifft(&frame_spectrum, None).expect("IFFT computation failed");
+        let frame_signal = scirs2_fft::ifft(&frame_spectrum, Some(frame_spectrum.len()))
+            .expect("IFFT computation failed");
 
         // Overlap-add to output
         let start = frame * hop_size;

@@ -79,7 +79,7 @@ use crate::untyped_array::{PyUntypedArray, PyUntypedArrayMethods};
 /// # Example
 ///
 /// ```
-/// use numpy::{PyArray, PyArrayMethods};
+/// use scirs2_numpy::{PyArray, PyArrayMethods};
 /// use ndarray::{array, Array};
 /// use pyo3::Python;
 ///
@@ -187,8 +187,8 @@ impl<T: Element, D: Dimension> PyArray<T, D> {
     /// # Example
     ///
     /// ```
-    /// use numpy::prelude::*;
-    /// use numpy::PyArray3;
+    /// use scirs2_numpy::prelude::*;
+    /// use scirs2_numpy::PyArray3;
     /// use pyo3::Python;
     ///
     /// Python::attach(|py| {
@@ -302,7 +302,7 @@ impl<T: Element, D: Dimension> PyArray<T, D> {
     ///
     /// ```rust
     /// # use pyo3::prelude::*;
-    /// # use numpy::{ndarray::Array1, PyArray1};
+    /// # use scirs2_numpy::{ndarray::Array1, PyArray1};
     /// #
     /// #[pyclass]
     /// struct Owner {
@@ -355,7 +355,7 @@ impl<T: Element, D: Dimension> PyArray<T, D> {
     /// # Example
     ///
     /// ```
-    /// use numpy::{PyArray2, PyArrayMethods};
+    /// use scirs2_numpy::{PyArray2, PyArrayMethods};
     /// use pyo3::Python;
     ///
     /// Python::attach(|py| {
@@ -391,7 +391,7 @@ impl<T: Element, D: Dimension> PyArray<T, D> {
     /// # Example
     ///
     /// ```
-    /// use numpy::{PyArray, PyArrayMethods};
+    /// use scirs2_numpy::{PyArray, PyArrayMethods};
     /// use ndarray::array;
     /// use pyo3::Python;
     ///
@@ -423,7 +423,7 @@ impl<T: Element, D: Dimension> PyArray<T, D> {
     /// # Example
     ///
     /// ```
-    /// use numpy::{PyArray, PyArrayMethods};
+    /// use scirs2_numpy::{PyArray, PyArrayMethods};
     /// use ndarray::array;
     /// use pyo3::Python;
     ///
@@ -451,7 +451,7 @@ impl<D: Dimension> PyArray<Py<PyAny>, D> {
     /// ```
     /// use ndarray::array;
     /// use pyo3::{pyclass, Py, Python, types::PyAnyMethods};
-    /// use numpy::{PyArray, PyArrayMethods};
+    /// use scirs2_numpy::{PyArray, PyArrayMethods};
     ///
     /// #[pyclass]
     /// # #[allow(dead_code)]
@@ -498,7 +498,7 @@ impl<T: Element> PyArray<T, Ix1> {
     /// # Example
     ///
     /// ```
-    /// use numpy::{PyArray, PyArrayMethods};
+    /// use scirs2_numpy::{PyArray, PyArrayMethods};
     /// use pyo3::Python;
     ///
     /// Python::attach(|py| {
@@ -521,7 +521,7 @@ impl<T: Element> PyArray<T, Ix1> {
     /// # Example
     ///
     /// ```
-    /// use numpy::{PyArray, PyArrayMethods};
+    /// use scirs2_numpy::{PyArray, PyArrayMethods};
     /// use pyo3::Python;
     ///
     /// Python::attach(|py| {
@@ -543,7 +543,7 @@ impl<T: Element> PyArray<T, Ix1> {
     /// # Example
     ///
     /// ```
-    /// use numpy::{PyArray, PyArrayMethods};
+    /// use scirs2_numpy::{PyArray, PyArrayMethods};
     /// use pyo3::Python;
     ///
     /// Python::attach(|py| {
@@ -569,7 +569,7 @@ impl<T: Element> PyArray<T, Ix2> {
     /// # Example
     ///
     /// ```
-    /// use numpy::{PyArray, PyArrayMethods};
+    /// use scirs2_numpy::{PyArray, PyArrayMethods};
     /// use pyo3::Python;
     /// use ndarray::array;
     ///
@@ -610,7 +610,7 @@ impl<T: Element> PyArray<T, Ix3> {
     /// # Example
     ///
     /// ```
-    /// use numpy::{PyArray, PyArrayMethods};
+    /// use scirs2_numpy::{PyArray, PyArrayMethods};
     /// use pyo3::Python;
     /// use ndarray::array;
     ///
@@ -669,7 +669,7 @@ impl<T: Element + AsPrimitive<f64>> PyArray<T, Ix1> {
     /// # Example
     ///
     /// ```
-    /// use numpy::{PyArray, PyArrayMethods};
+    /// use scirs2_numpy::{PyArray, PyArrayMethods};
     /// use pyo3::Python;
     ///
     /// Python::attach(|py| {
@@ -783,7 +783,7 @@ pub trait PyArrayMethods<'py, T, D>: PyUntypedArrayMethods<'py> {
     /// # Example
     ///
     /// ```
-    /// use numpy::{PyArray, PyArrayMethods};
+    /// use scirs2_numpy::{PyArray, PyArrayMethods};
     /// use pyo3::Python;
     ///
     /// Python::attach(|py| {
@@ -810,7 +810,7 @@ pub trait PyArrayMethods<'py, T, D>: PyUntypedArrayMethods<'py> {
     /// # Example
     ///
     /// ```
-    /// use numpy::{PyArray, PyArrayMethods};
+    /// use scirs2_numpy::{PyArray, PyArrayMethods};
     /// use pyo3::Python;
     ///
     /// Python::attach(|py| {
@@ -845,7 +845,7 @@ pub trait PyArrayMethods<'py, T, D>: PyUntypedArrayMethods<'py> {
     /// # Example
     ///
     /// ```
-    /// use numpy::{PyArray, PyArrayMethods};
+    /// use scirs2_numpy::{PyArray, PyArrayMethods};
     /// use pyo3::Python;
     ///
     /// Python::attach(|py| {
@@ -906,7 +906,7 @@ pub trait PyArrayMethods<'py, T, D>: PyUntypedArrayMethods<'py> {
     ///
     /// # Example
     /// ```
-    /// use numpy::{PyArray, PyArrayMethods};
+    /// use scirs2_numpy::{PyArray, PyArrayMethods};
     /// use pyo3::Python;
     ///
     /// Python::attach(|py| {
@@ -934,7 +934,7 @@ pub trait PyArrayMethods<'py, T, D>: PyUntypedArrayMethods<'py> {
     /// # Example
     ///
     /// ```
-    /// use numpy::{PyArray2, PyArrayMethods};
+    /// use scirs2_numpy::{PyArray2, PyArrayMethods};
     /// use pyo3::{Python, types::PyAnyMethods, ffi::c_str};
     ///
     /// # fn main() -> pyo3::PyResult<()> {
@@ -1039,7 +1039,7 @@ pub trait PyArrayMethods<'py, T, D>: PyUntypedArrayMethods<'py> {
     /// # Example
     ///
     /// ```
-    /// use numpy::{PyArray, PyArrayMethods};
+    /// use scirs2_numpy::{PyArray, PyArrayMethods};
     /// use ndarray::array;
     /// use pyo3::Python;
     ///
@@ -1064,7 +1064,7 @@ pub trait PyArrayMethods<'py, T, D>: PyUntypedArrayMethods<'py> {
     /// # Example
     ///
     /// ```
-    /// use numpy::{PyArray, PyArrayMethods};
+    /// use scirs2_numpy::{PyArray, PyArrayMethods};
     /// use pyo3::Python;
     ///
     /// Python::attach(|py| {
@@ -1099,7 +1099,7 @@ pub trait PyArrayMethods<'py, T, D>: PyUntypedArrayMethods<'py> {
     /// # Example
     ///
     /// ```
-    /// use numpy::{PyArray, PyArrayMethods};
+    /// use scirs2_numpy::{PyArray, PyArrayMethods};
     /// use pyo3::Python;
     ///
     /// Python::attach(|py| {
@@ -1125,8 +1125,8 @@ pub trait PyArrayMethods<'py, T, D>: PyUntypedArrayMethods<'py> {
     /// # Example
     ///
     /// ```
-    /// use numpy::prelude::*;
-    /// use numpy::PyArray;
+    /// use scirs2_numpy::prelude::*;
+    /// use scirs2_numpy::PyArray;
     /// use pyo3::Python;
     /// use ndarray::array;
     ///
@@ -1162,8 +1162,8 @@ pub trait PyArrayMethods<'py, T, D>: PyUntypedArrayMethods<'py> {
     /// # Example
     ///
     /// ```
-    /// use numpy::prelude::*;
-    /// use numpy::{npyffi::NPY_ORDER, PyArray};
+    /// use scirs2_numpy::prelude::*;
+    /// use scirs2_numpy::{npyffi::NPY_ORDER, PyArray};
     /// use pyo3::Python;
     /// use ndarray::array;
     ///
@@ -1212,8 +1212,8 @@ pub trait PyArrayMethods<'py, T, D>: PyUntypedArrayMethods<'py> {
     /// # Example
     ///
     /// ```
-    /// use numpy::prelude::*;
-    /// use numpy::PyArray;
+    /// use scirs2_numpy::prelude::*;
+    /// use scirs2_numpy::PyArray;
     /// use pyo3::Python;
     ///
     /// Python::attach(|py| {

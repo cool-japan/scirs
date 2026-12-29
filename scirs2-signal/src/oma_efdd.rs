@@ -127,7 +127,7 @@ pub fn efdd(data: &[Vec<f64>], config: EfddConfig) -> SignalResult<EfddResult> {
     let mut u1: Vec<Vec<f64>> = Vec::with_capacity(n_bins);
 
     for bin in 0..n_bins {
-        let (sv, u) = first_sv_power_iter(&cpsd, bin, n_channels, 30);
+        let (sv, u) = first_singular_pair(&cpsd, bin, n_channels)?;
         sv1[bin] = sv;
         u1.push(u);
     }
@@ -427,62 +427,23 @@ pub fn compute_mac(u1: &[f64], u2: &[f64]) -> f64 {
 // Private helpers
 // ---------------------------------------------------------------------------
 
-/// Return the first singular value and left singular vector of the real part
-/// of the CPSD matrix at a given frequency bin via power iteration.
-fn first_sv_power_iter(
-    cpsd: &Vec<Vec<Vec<(f64, f64)>>>,
+/// The largest eigenvalue of the real part of the CPSD matrix at a frequency bin, and its
+/// eigenvector
+///
+/// The real part is sufficient for well-separated modes.
+fn first_singular_pair(
+    cpsd: &[Vec<Vec<(f64, f64)>>],
     bin: usize,
     n_ch: usize,
-    n_iter: usize,
-) -> (f64, Vec<f64>) {
-    if n_ch == 0 {
-        return (0.0, vec![]);
-    }
-
-    // Initialise with a uniform vector
-    let init_val = 1.0 / (n_ch as f64).sqrt();
-    let mut v = vec![init_val; n_ch];
-
-    for _ in 0..n_iter {
-        let mut w = vec![0.0f64; n_ch];
-        for i in 0..n_ch {
-            for j in 0..n_ch {
-                // Use only Re(G_{ij}) — sufficient for well-separated modes
-                let re = cpsd
-                    .get(i)
-                    .and_then(|row| row.get(j))
-                    .and_then(|col| col.get(bin))
-                    .map(|c| c.0)
-                    .unwrap_or(0.0);
-                w[i] += re * v[j];
-            }
-        }
-        let norm: f64 = w.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if norm < f64::EPSILON {
-            return (0.0, v);
-        }
-        for x in v.iter_mut().zip(w.iter()) {
-            *x.0 = x.1 / norm;
-        }
-    }
-
-    // Rayleigh quotient for eigenvalue estimate
-    let mut rq_num = 0.0f64;
-    for i in 0..n_ch {
-        let mut av_i = 0.0f64;
-        for j in 0..n_ch {
-            let re = cpsd
-                .get(i)
-                .and_then(|row| row.get(j))
-                .and_then(|col| col.get(bin))
-                .map(|c| c.0)
-                .unwrap_or(0.0);
-            av_i += re * v[j];
-        }
-        rq_num += v[i] * av_i;
-    }
-
-    (rq_num.max(0.0), v)
+) -> SignalResult<(f64, Vec<f64>)> {
+    let element = |k: usize| {
+        let row = cpsd.get(k / n_ch).and_then(|row| row.get(k % n_ch));
+        row.and_then(|bins| bins.get(bin)).map_or(0.0, |c| c.0)
+    };
+    let re: Vec<f64> = (0..n_ch * n_ch).map(element).collect();
+    let (values, vectors) = crate::eig::symmetric_descending(&re, n_ch)?;
+    let value = values.first().map_or(0.0, |v| v.max(0.0));
+    Ok((value, vectors.into_iter().next().unwrap_or_default()))
 }
 
 /// Normalise a vector to unit Euclidean norm.  Returns the vector unchanged

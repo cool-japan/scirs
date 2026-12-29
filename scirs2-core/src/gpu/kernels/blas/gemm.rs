@@ -211,20 +211,8 @@ extern "C" __global__ void gemm_standard(
 "#
             .to_string(),
             // Other implementations would have different optimized kernels
-            _ => r#"
-// Placeholder for other optimized CUDA kernels
-extern "C" __global__ void gemm_standard(
-    const float* __restrict__ a,
-    const float* __restrict__ b,
-    float* __restrict__ c,
-    int m, int n, int k,
-    float alpha, float beta
-) {
-    // Implementation similar to standard but with optimizations
-    // specific to the implementation type
-}
-"#
-            .to_string(),
+            // no implementation yet
+            _ => String::new(),
         };
 
         // WebGPU kernel for GEMM
@@ -240,13 +228,12 @@ struct Uniforms {
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> a: array<f32>;
 @group(0) @binding(2) var<storage, read> b: array<f32>;
-@group(0) @binding(3) var<storage, write> c: array<f32>;
+@group(0) @binding(3) var<storage, read_write> c: array<f32>;
 
 var<workgroup> As: array<array<f32, 16>, 16>;
 var<workgroup> Bs: array<array<f32, 16>, 16>;
 
 @compute @workgroup_size(16, 16)
-#[allow(dead_code)]
 fn gemm_standard(@builtin(global_invocation_id) global_id: vec3<u32>,
                  @builtin(workgroup_id) workgroup_id: vec3<u32>,
                  @builtin(local_invocation_id) local_id: vec3<u32>) {
@@ -309,6 +296,7 @@ fn gemm_standard(@builtin(global_invocation_id) global_id: vec3<u32>,
 #include <metal_stdlib>
 using namespace metal;
 
+// threads_per_threadgroup: 16 16 1
 kernel void gemm_standard(
     const device float* a [[buffer(0)]],
     const device float* b [[buffer(1)]],
@@ -382,6 +370,7 @@ kernel void gemm_standard(
 
         // OpenCL kernel for GEMM
         let opencl_source = r#"
+__attribute__((reqd_work_group_size(16, 16, 1)))
 __kernel void gemm_standard(
     __global const float* a,
     __global const float* b,

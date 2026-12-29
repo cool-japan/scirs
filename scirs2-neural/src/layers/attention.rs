@@ -5,13 +5,12 @@
 //! as used in transformer architectures.
 
 use crate::error::{NeuralError, Result};
-use crate::layers::Layer;
+use crate::layers::{replace_params, Layer, OwnLock};
 use scirs2_core::ndarray::{Array, IxDyn, ScalarOperand};
 use scirs2_core::numeric::{Float, NumAssign};
 use scirs2_core::random::{Rng, RngExt};
 use std::fmt::Debug;
 use std::marker::PhantomData;
-use std::sync::{Arc, RwLock};
 
 /// Different types of attention masks
 #[derive(Debug, Clone)]
@@ -105,28 +104,28 @@ pub struct MultiHeadAttention<F: Float + Debug + Send + Sync + NumAssign> {
     /// Weight matrix for output projection [d_model, d_model]
     w_output: Array<F, IxDyn>,
     /// Gradient of the query weights
-    dw_query: Arc<RwLock<Array<F, IxDyn>>>,
+    dw_query: OwnLock<Array<F, IxDyn>>,
     /// Gradient of the key weights
-    dw_key: Arc<RwLock<Array<F, IxDyn>>>,
+    dw_key: OwnLock<Array<F, IxDyn>>,
     /// Gradient of the value weights
-    dw_value: Arc<RwLock<Array<F, IxDyn>>>,
+    dw_value: OwnLock<Array<F, IxDyn>>,
     /// Gradient of the output weights
-    dw_output: Arc<RwLock<Array<F, IxDyn>>>,
+    dw_output: OwnLock<Array<F, IxDyn>>,
     /// Scaling factor for attention scores
     scale: F,
     /// Query-side input cache for backward pass
-    input_cache: Arc<RwLock<Option<Array<F, IxDyn>>>>,
+    input_cache: OwnLock<Option<Array<F, IxDyn>>>,
     /// Key/value-side input cache for backward pass
     ///
     /// Equal to `input_cache` for self-attention; different for cross-attention
     /// (see [`MultiHeadAttention::forward_with_kv`]).
-    kv_input_cache: Arc<RwLock<Option<Array<F, IxDyn>>>>,
+    kv_input_cache: OwnLock<Option<Array<F, IxDyn>>>,
     /// Whether the last forward pass was self-attention (query and key/value
     /// came from the same tensor), which decides how `Layer::backward` folds
     /// the two input gradients together
-    self_attention_cache: Arc<RwLock<bool>>,
+    self_attention_cache: OwnLock<bool>,
     /// Attention weights cache for backward pass
-    attention_weights_cache: Arc<RwLock<Option<Array<F, IxDyn>>>>,
+    attention_weights_cache: OwnLock<Option<Array<F, IxDyn>>>,
     /// Layer name
     name: Option<String>,
     /// Training mode
@@ -187,10 +186,10 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Multi
 
         // Initialize gradients to zeros
         let zeros = Array::zeros(IxDyn(&[d_model, d_model]));
-        let dw_query = Arc::new(RwLock::new(zeros.clone()));
-        let dw_key = Arc::new(RwLock::new(zeros.clone()));
-        let dw_value = Arc::new(RwLock::new(zeros.clone()));
-        let dw_output = Arc::new(RwLock::new(zeros));
+        let dw_query = OwnLock::new(zeros.clone());
+        let dw_key = OwnLock::new(zeros.clone());
+        let dw_value = OwnLock::new(zeros.clone());
+        let dw_output = OwnLock::new(zeros);
 
         // Compute scaling factor (1/sqrt(d_k))
         let scale = match config.scale {
@@ -214,10 +213,10 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Multi
             dw_value,
             dw_output,
             scale,
-            input_cache: Arc::new(RwLock::new(None)),
-            kv_input_cache: Arc::new(RwLock::new(None)),
-            self_attention_cache: Arc::new(RwLock::new(true)),
-            attention_weights_cache: Arc::new(RwLock::new(None)),
+            input_cache: OwnLock::new(None),
+            kv_input_cache: OwnLock::new(None),
+            self_attention_cache: OwnLock::new(true),
+            attention_weights_cache: OwnLock::new(None),
             name: None,
             training: true,
             _phantom: PhantomData,
@@ -646,7 +645,7 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Multi
             &mut grad_kv_input,
         );
 
-        let store = |cell: &Arc<RwLock<Array<F, IxDyn>>>, value: Array<F, IxDyn>| -> Result<()> {
+        let store = |cell: &OwnLock<Array<F, IxDyn>>, value: Array<F, IxDyn>| -> Result<()> {
             let mut guard = cell.write().map_err(|_| {
                 NeuralError::InferenceError(
                     "Failed to acquire write lock on weight gradients".to_string(),
@@ -786,17 +785,15 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Layer
     }
 
     fn set_params(&mut self, params: &[Array<F, IxDyn>]) -> Result<()> {
-        if params.len() >= 4 {
-            self.w_query = params[0].clone();
-            self.w_key = params[1].clone();
-            self.w_value = params[2].clone();
-            self.w_output = params[3].clone();
-        } else if params.len() == 3 {
-            self.w_query = params[0].clone();
-            self.w_key = params[1].clone();
-            self.w_value = params[2].clone();
-        }
-        Ok(())
+        replace_params(
+            &mut [
+                &mut self.w_query,
+                &mut self.w_key,
+                &mut self.w_value,
+                &mut self.w_output,
+            ],
+            params,
+        )
     }
 
     fn gradients(&self) -> Vec<Array<F, IxDyn>> {

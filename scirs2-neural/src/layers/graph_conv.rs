@@ -19,12 +19,12 @@
 //! `forward`.
 
 use crate::error::{NeuralError, Result};
-use crate::layers::Layer;
-use scirs2_core::ndarray::{Array, Array1, Array2, IxDyn, ScalarOperand};
+use crate::layers::{Layer, OwnLock};
+use scirs2_core::ndarray::{s, Array, Array1, Array2, ArrayViewMutD, Axis, IxDyn, ScalarOperand};
 use scirs2_core::numeric::{Float, NumAssign};
-use scirs2_core::random::{Distribution, Uniform};
+use scirs2_core::random::{Distribution, RngExt, Uniform};
 use std::fmt::Debug;
-use std::sync::{Arc, RwLock};
+use std::sync::RwLock;
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Helper: Xavier/Glorot weight initialisation
@@ -90,6 +90,84 @@ impl GraphActivation {
             }
         }
     }
+
+    /// Derivative of [`GraphActivation::apply`] at `x`
+    fn derivative<F: Float>(&self, x: F) -> F {
+        match self {
+            GraphActivation::None => F::one(),
+            GraphActivation::ReLU => {
+                if x > F::zero() {
+                    F::one()
+                } else {
+                    F::zero()
+                }
+            }
+            GraphActivation::Sigmoid => {
+                let y = self.apply(x);
+                y * (F::one() - y)
+            }
+            GraphActivation::Tanh => {
+                let y = x.tanh();
+                F::one() - y * y
+            }
+            GraphActivation::ELU => {
+                if x >= F::zero() {
+                    F::one()
+                } else {
+                    x.exp()
+                }
+            }
+        }
+    }
+}
+
+fn to_matrix<F: Float>(array: &Array<F, IxDyn>) -> Result<Array2<F>> {
+    array
+        .clone()
+        .into_dimensionality()
+        .map_err(|e| NeuralError::DimensionMismatch(format!("Expected 2D input: {e}")))
+}
+
+fn check_gradient<F: Float>(grad: &Array2<F>, nodes: usize, features: usize) -> Result<()> {
+    if grad.dim() != (nodes, features) {
+        return Err(NeuralError::DimensionMismatch(format!(
+            "Expected a gradient of the shape ({nodes}, {features}), got {:?}",
+            grad.dim()
+        )));
+    }
+    Ok(())
+}
+
+fn store<T>(place: &RwLock<T>, value: T) -> Result<()> {
+    *place
+        .write()
+        .map_err(|e| NeuralError::ComputationError(format!("RwLock poisoned: {e}")))? = value;
+    Ok(())
+}
+
+fn load<T: Clone>(place: &RwLock<T>) -> Result<T> {
+    Ok(place
+        .read()
+        .map_err(|e| NeuralError::ComputationError(format!("RwLock poisoned: {e}")))?
+        .clone())
+}
+
+/// Replaces parameters by arrays of the same shapes, or changes nothing
+fn assign<F: Float + Debug + ScalarOperand + NumAssign>(
+    own: Vec<ArrayViewMutD<'_, F>>,
+    new: &[Array<F, IxDyn>],
+) -> Result<()> {
+    if own.len() != new.len() || own.iter().zip(new).any(|(o, n)| o.shape() != n.shape()) {
+        return Err(NeuralError::InvalidArchitecture(format!(
+            "Expected {} parameters of the shapes {:?}",
+            own.len(),
+            own.iter().map(|o| o.shape().to_vec()).collect::<Vec<_>>()
+        )));
+    }
+    for (mut o, n) in own.into_iter().zip(new) {
+        o.assign(n);
+    }
+    Ok(())
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -134,9 +212,9 @@ pub struct GraphConvLayer<F: Float + Debug + Send + Sync + NumAssign> {
     /// Activation applied after the linear transform
     activation: GraphActivation,
     /// Gradient accumulator for `weight`
-    dweight: Arc<RwLock<Array2<F>>>,
+    dweight: OwnLock<Array2<F>>,
     /// Gradient accumulator for `bias`
-    dbias: Arc<RwLock<Option<Array1<F>>>>,
+    dbias: OwnLock<Option<Array1<F>>>,
     in_features: usize,
     out_features: usize,
 }
@@ -170,12 +248,12 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Graph
             None
         };
 
-        let dweight = Arc::new(RwLock::new(Array2::zeros((in_features, out_features))));
-        let dbias = Arc::new(RwLock::new(if use_bias {
+        let dweight = OwnLock::new(Array2::zeros((in_features, out_features)));
+        let dbias = OwnLock::new(if use_bias {
             Some(Array1::zeros(out_features))
         } else {
             None
-        }));
+        });
 
         Ok(Self {
             weight,
@@ -245,6 +323,16 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Graph
     /// # Returns
     /// `[N, out_features]` updated feature matrix after graph convolution and activation.
     pub fn forward_graph(&self, features: &Array2<F>, adjacency: &Array2<F>) -> Result<Array2<F>> {
+        let (_, linear) = self.linear(features, adjacency)?;
+        Ok(linear.mapv(|x| self.activation.apply(x)))
+    }
+
+    /// Aggregated features, and the output before the activation
+    fn linear(
+        &self,
+        features: &Array2<F>,
+        adjacency: &Array2<F>,
+    ) -> Result<(Array2<F>, Array2<F>)> {
         let n = features.nrows();
         let f_in = features.ncols();
 
@@ -295,19 +383,36 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Graph
             }
         }
 
-        // Add bias and apply activation
-        for i in 0..n {
-            for j in 0..self.out_features {
-                let v = if let Some(ref b) = self.bias {
-                    out[[i, j]] + b[j]
-                } else {
-                    out[[i, j]]
-                };
-                out[[i, j]] = self.activation.apply(v);
-            }
+        if let Some(ref b) = self.bias {
+            out += b;
         }
+        Ok((agg, out))
+    }
 
-        Ok(out)
+    /// Backward pass of the GCN layer for a graph.
+    ///
+    /// # Arguments
+    /// * `features`, `adjacency` — the arguments of [`GraphConvLayer::forward_graph`]
+    /// * `grad` — `[N, out_features]` gradient of the loss with respect to the output
+    ///
+    /// # Returns
+    /// The gradient with respect to `features`. Those with respect to the parameters are
+    /// kept for [`Layer::gradients`] and [`Layer::update`].
+    pub fn backward_graph(
+        &self,
+        features: &Array2<F>,
+        adjacency: &Array2<F>,
+        grad: &Array2<F>,
+    ) -> Result<Array2<F>> {
+        check_gradient(grad, features.nrows(), self.out_features)?;
+        let (aggregated, linear) = self.linear(features, adjacency)?;
+        let grad_linear = grad * &linear.mapv(|x| self.activation.derivative(x));
+        store(&self.dweight, aggregated.t().dot(&grad_linear))?;
+        if self.bias.is_some() {
+            store(&self.dbias, Some(grad_linear.sum_axis(Axis(0))))?;
+        }
+        let normalized = Self::normalize_adjacency(adjacency)?;
+        Ok(normalized.t().dot(&grad_linear.dot(&self.weight.t())))
     }
 
     /// Number of trainable parameters
@@ -332,12 +437,13 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Layer
         self.forward_graph(&f2, &adj).map(|a| a.into_dyn())
     }
 
-    fn backward(
-        &self,
-        _input: &Array<F, IxDyn>,
-        grad: &Array<F, IxDyn>,
-    ) -> Result<Array<F, IxDyn>> {
-        Ok(grad.clone())
+    /// Gradient for nodes without edges as in [`Layer::forward`];
+    /// `backward_graph` is the one for a graph
+    fn backward(&self, input: &Array<F, IxDyn>, grad: &Array<F, IxDyn>) -> Result<Array<F, IxDyn>> {
+        let features = to_matrix(input)?;
+        let graph = Array2::<F>::eye(features.nrows());
+        self.backward_graph(&features, &graph, &to_matrix(grad)?)
+            .map(|a| a.into_dyn())
     }
 
     fn update(&mut self, lr: F) -> Result<()> {
@@ -396,6 +502,18 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Layer
         }
         v
     }
+
+    fn gradients(&self) -> Vec<Array<F, IxDyn>> {
+        let weight = load(&self.dweight).ok().map(Array2::into_dyn);
+        let bias = load(&self.dbias).ok().flatten().map(Array1::into_dyn);
+        weight.into_iter().chain(bias).collect()
+    }
+
+    fn set_params(&mut self, params: &[Array<F, IxDyn>]) -> Result<()> {
+        let mut own = vec![self.weight.view_mut().into_dyn()];
+        own.extend(self.bias.as_mut().map(|b| b.view_mut().into_dyn()));
+        assign(own, params)
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -448,8 +566,19 @@ pub struct GraphAttentionLayer<F: Float + Debug + Send + Sync + NumAssign> {
     in_features: usize,
     out_features: usize,
     /// Gradient accumulators (per head)
-    dweights: Vec<Arc<RwLock<Array2<F>>>>,
-    dattn_vecs: Vec<Arc<RwLock<Array1<F>>>>,
+    dweights: Vec<OwnLock<Array2<F>>>,
+    dattn_vecs: Vec<OwnLock<Array1<F>>>,
+    /// Factors of the dropout of the last forward pass per head, empty without dropout
+    last_dropout: OwnLock<Vec<Array2<F>>>,
+}
+
+/// Attention of one node to its neighbours
+struct NodeAttention<F> {
+    neighbours: Vec<usize>,
+    /// Scores before the LeakyReLU
+    scores: Vec<F>,
+    /// Softmax of the scores after the LeakyReLU
+    coefficients: Vec<F>,
 }
 
 impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> GraphAttentionLayer<F> {
@@ -500,11 +629,8 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Graph
                 })
                 .collect();
             attention_vecs.push(Array1::from_vec(attn_data));
-            dweights.push(Arc::new(RwLock::new(Array2::zeros((
-                in_features,
-                out_features,
-            )))));
-            dattn_vecs.push(Arc::new(RwLock::new(Array1::zeros(2 * out_features))));
+            dweights.push(OwnLock::new(Array2::zeros((in_features, out_features))));
+            dattn_vecs.push(OwnLock::new(Array1::zeros(2 * out_features)));
         }
 
         let slope = F::from(0.2).unwrap_or_else(|| F::from(0.2).expect("slope convert"));
@@ -519,6 +645,7 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Graph
             out_features,
             dweights,
             dattn_vecs,
+            last_dropout: OwnLock::new(Vec::new()),
         })
     }
 
@@ -550,83 +677,53 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Graph
         }
     }
 
-    /// Forward pass for one attention head.
-    fn forward_head(
+    /// Projected features of one head, `[N, out_features]`, and for each node its
+    /// neighbours with the scores before the LeakyReLU and the attention coefficients
+    fn attention(
         &self,
         features: &Array2<F>,
         adjacency: &Array2<F>,
         head: usize,
-        training: bool,
-    ) -> Result<Array2<F>> {
-        let n = features.nrows();
-        let w = &self.weights[head];
+    ) -> (Array2<F>, Vec<NodeAttention<F>>) {
         let a = &self.attention_vecs[head];
-
-        // Project: H_proj = features @ W  [N, out_features]
-        let mut h_proj = Array2::<F>::zeros((n, self.out_features));
-        for i in 0..n {
-            for k in 0..self.in_features {
-                let f_ik = features[[i, k]];
-                if f_ik == F::zero() {
-                    continue;
+        let projected = features.dot(&self.weights[head]);
+        let left = projected.dot(&a.slice(s![..self.out_features]));
+        let right = projected.dot(&a.slice(s![self.out_features..]));
+        let nodes = (0..features.nrows())
+            .map(|i| {
+                // The node itself belongs to its neighbours.
+                let neighbours: Vec<usize> = (0..features.nrows())
+                    .filter(|&j| adjacency[[i, j]] != F::zero() || i == j)
+                    .collect();
+                // e_{ij} = LeakyReLU( a_left · W h_i + a_right · W h_j )
+                let scores: Vec<F> = neighbours.iter().map(|&j| left[i] + right[j]).collect();
+                let activated: Vec<F> = scores.iter().map(|&e| self.leaky_relu(e)).collect();
+                NodeAttention {
+                    coefficients: Self::softmax(&activated),
+                    neighbours,
+                    scores,
                 }
-                for j in 0..self.out_features {
-                    h_proj[[i, j]] += f_ik * w[[k, j]];
-                }
-            }
-        }
+            })
+            .collect();
+        (projected, nodes)
+    }
 
-        // Compute unnormalised attention scores e_{ij} for each edge
-        let mut out = Array2::<F>::zeros((n, self.out_features));
-        for i in 0..n {
-            // Collect neighbours (including self if diagonal is set)
-            let mut neighbours: Vec<usize> = Vec::new();
-            for j in 0..n {
-                if adjacency[[i, j]] != F::zero() || i == j {
-                    neighbours.push(j);
-                }
-            }
-            if neighbours.is_empty() {
-                continue;
-            }
-
-            // Attention scores for node i over its neighbours
-            let mut scores: Vec<F> = Vec::with_capacity(neighbours.len());
-            for &j in &neighbours {
-                // e_{ij} = LeakyReLU( [a_left · h_i + a_right · h_j] )
-                let mut e = F::zero();
-                for k in 0..self.out_features {
-                    e += a[k] * h_proj[[i, k]]; // left half
-                    e += a[self.out_features + k] * h_proj[[j, k]]; // right half
-                }
-                scores.push(self.leaky_relu(e));
-            }
-
-            let alphas = Self::softmax(&scores);
-
-            // Optional attention dropout (zero-out with probability `dropout`)
-            let use_dropout = training && self.dropout > 0.0;
-
-            // Aggregate: h'_i = Σ_j α_{ij} h_j
-            for (idx, &j) in neighbours.iter().enumerate() {
-                let alpha = if use_dropout {
-                    // Bernoulli approximation: scale by keep_prob inverse
-                    let keep = F::from(1.0 - self.dropout).unwrap_or(F::one());
-                    if keep == F::zero() {
+    /// Factors of the attention coefficients: 0 for a dropped one, otherwise
+    /// `1 / (1 - dropout)`
+    fn draw_dropout(&self, n: usize) -> Vec<Array2<F>> {
+        let mut rng = scirs2_core::random::rng();
+        let kept = F::from(1.0 / (1.0 - self.dropout)).unwrap_or(F::one());
+        (0..self.n_heads)
+            .map(|_| {
+                Array2::from_shape_simple_fn((n, n), || {
+                    if rng.random::<f64>() < self.dropout {
                         F::zero()
                     } else {
-                        alphas[idx] / keep
+                        kept
                     }
-                } else {
-                    alphas[idx]
-                };
-                for k in 0..self.out_features {
-                    out[[i, k]] += alpha * h_proj[[j, k]];
-                }
-            }
-        }
-
-        Ok(out)
+                })
+            })
+            .collect()
     }
 
     /// Forward pass of the GAT layer.
@@ -662,20 +759,109 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Graph
             )));
         }
 
-        let total_out = self.n_heads * self.out_features;
-        let mut out = Array2::<F>::zeros((n, total_out));
-
+        let dropout = if training && self.dropout > 0.0 {
+            self.draw_dropout(n)
+        } else {
+            Vec::new()
+        };
+        let mut out = Array2::<F>::zeros((n, self.n_heads * self.out_features));
         for h in 0..self.n_heads {
-            let head_out = self.forward_head(features, adjacency, h, training)?;
+            let (projected, nodes) = self.attention(features, adjacency, h);
             let offset = h * self.out_features;
-            for i in 0..n {
-                for k in 0..self.out_features {
-                    out[[i, offset + k]] = head_out[[i, k]];
+            let mut head = out.slice_mut(s![.., offset..offset + self.out_features]);
+            // h'_i = Σ_j α_{ij} W h_j
+            for (i, node) in nodes.iter().enumerate() {
+                for (&j, &alpha) in node.neighbours.iter().zip(&node.coefficients) {
+                    let factor = dropout.get(h).map_or(F::one(), |mask| mask[[i, j]]);
+                    head.row_mut(i)
+                        .scaled_add(alpha * factor, &projected.row(j));
                 }
             }
         }
-
+        store(&self.last_dropout, dropout)?;
         Ok(out)
+    }
+
+    /// Backward pass of the GAT layer for a graph.
+    ///
+    /// # Arguments
+    /// * `features`, `adjacency` — the arguments of the last call of
+    ///   [`GraphAttentionLayer::forward_graph`], whose dropout is applied again
+    /// * `grad` — `[N, n_heads * out_features]` gradient of the loss with respect to the output
+    ///
+    /// # Returns
+    /// The gradient with respect to `features`. Those with respect to the parameters are
+    /// kept for [`Layer::gradients`] and [`Layer::update`].
+    pub fn backward_graph(
+        &self,
+        features: &Array2<F>,
+        adjacency: &Array2<F>,
+        grad: &Array2<F>,
+    ) -> Result<Array2<F>> {
+        let n = features.nrows();
+        check_gradient(grad, n, self.n_heads * self.out_features)?;
+        if features.ncols() != self.in_features || adjacency.dim() != (n, n) {
+            return Err(NeuralError::DimensionMismatch(format!(
+                "Expected features of the width {} and an adjacency matrix of the shape \
+                 ({n}, {n}), got {:?} and {:?}",
+                self.in_features,
+                features.dim(),
+                adjacency.dim()
+            )));
+        }
+        let dropout = load(&self.last_dropout)?;
+        if dropout.first().is_some_and(|mask| mask.nrows() != n) {
+            return Err(NeuralError::InferenceError(
+                "The last forward pass had another number of nodes".to_string(),
+            ));
+        }
+        let mut grad_features = Array2::<F>::zeros(features.raw_dim());
+        for h in 0..self.n_heads {
+            let (projected, nodes) = self.attention(features, adjacency, h);
+            let offset = h * self.out_features;
+            let grad_head = grad.slice(s![.., offset..offset + self.out_features]);
+            let a = &self.attention_vecs[h];
+            let left = a.slice(s![..self.out_features]);
+            let right = a.slice(s![self.out_features..]);
+            let mut grad_projected = Array2::<F>::zeros(projected.raw_dim());
+            let mut grad_left = Array1::<F>::zeros(self.out_features);
+            let mut grad_right = Array1::<F>::zeros(self.out_features);
+            for (i, node) in nodes.iter().enumerate() {
+                let g = grad_head.row(i);
+                let factor = |j: usize| dropout.get(h).map_or(F::one(), |mask| mask[[i, j]]);
+                // Gradient with respect to the coefficients, then through the softmax
+                let by_alpha: Vec<F> = node
+                    .neighbours
+                    .iter()
+                    .map(|&j| factor(j) * g.dot(&projected.row(j)))
+                    .collect();
+                let mean = by_alpha
+                    .iter()
+                    .zip(&node.coefficients)
+                    .fold(F::zero(), |sum, (&d, &alpha)| sum + d * alpha);
+                for (k, &j) in node.neighbours.iter().enumerate() {
+                    let alpha = node.coefficients[k];
+                    let slope = if node.scores[k] >= F::zero() {
+                        F::one()
+                    } else {
+                        self.leaky_relu_slope
+                    };
+                    let by_score = alpha * (by_alpha[k] - mean) * slope;
+                    grad_left.scaled_add(by_score, &projected.row(i));
+                    grad_right.scaled_add(by_score, &projected.row(j));
+                    grad_projected.row_mut(i).scaled_add(by_score, &left);
+                    grad_projected.row_mut(j).scaled_add(by_score, &right);
+                    grad_projected.row_mut(j).scaled_add(alpha * factor(j), &g);
+                }
+            }
+            store(&self.dweights[h], features.t().dot(&grad_projected))?;
+            store(
+                &self.dattn_vecs[h],
+                grad_left.into_iter().chain(grad_right).collect(),
+            )?;
+            grad_features += &grad_projected.dot(&self.weights[h].t());
+        }
+        Ok(grad_features)
     }
 
     /// Number of trainable parameters
@@ -697,12 +883,13 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Layer
         self.forward_graph(&f2, &adj, false).map(|a| a.into_dyn())
     }
 
-    fn backward(
-        &self,
-        _input: &Array<F, IxDyn>,
-        grad: &Array<F, IxDyn>,
-    ) -> Result<Array<F, IxDyn>> {
-        Ok(grad.clone())
+    /// Gradient for nodes without edges as in [`Layer::forward`];
+    /// `backward_graph` is the one for a graph
+    fn backward(&self, input: &Array<F, IxDyn>, grad: &Array<F, IxDyn>) -> Result<Array<F, IxDyn>> {
+        let features = to_matrix(input)?;
+        let graph = Array2::<F>::eye(features.nrows());
+        self.backward_graph(&features, &graph, &to_matrix(grad)?)
+            .map(|a| a.into_dyn())
     }
 
     fn update(&mut self, lr: F) -> Result<()> {
@@ -743,6 +930,34 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Layer
             "type:GraphAttention in:{} out:{} heads:{} dropout:{}",
             self.in_features, self.out_features, self.n_heads, self.dropout
         )
+    }
+
+    /// Weight matrix and attention vector of each head in turn
+    fn params(&self) -> Vec<Array<F, IxDyn>> {
+        self.weights
+            .iter()
+            .zip(&self.attention_vecs)
+            .flat_map(|(w, a)| [w.clone().into_dyn(), a.clone().into_dyn()])
+            .collect()
+    }
+
+    fn gradients(&self) -> Vec<Array<F, IxDyn>> {
+        self.dweights
+            .iter()
+            .zip(&self.dattn_vecs)
+            .filter_map(|(w, a)| Some([load(w).ok()?.into_dyn(), load(a).ok()?.into_dyn()]))
+            .flatten()
+            .collect()
+    }
+
+    fn set_params(&mut self, params: &[Array<F, IxDyn>]) -> Result<()> {
+        let own = self
+            .weights
+            .iter_mut()
+            .zip(&mut self.attention_vecs)
+            .flat_map(|(w, a)| [w.view_mut().into_dyn(), a.view_mut().into_dyn()])
+            .collect();
+        assign(own, params)
     }
 }
 
@@ -806,9 +1021,9 @@ pub struct GraphSageLayer<F: Float + Debug + Send + Sync + NumAssign> {
     in_features: usize,
     out_features: usize,
     /// Gradient accumulators
-    dweight_self: Arc<RwLock<Array2<F>>>,
-    dweight_neigh: Arc<RwLock<Array2<F>>>,
-    dbias: Arc<RwLock<Option<Array1<F>>>>,
+    dweight_self: OwnLock<Array2<F>>,
+    dweight_neigh: OwnLock<Array2<F>>,
+    dbias: OwnLock<Option<Array1<F>>>,
 }
 
 impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> GraphSageLayer<F> {
@@ -849,13 +1064,13 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Graph
             activation: GraphActivation::ReLU,
             in_features,
             out_features,
-            dweight_self: Arc::new(RwLock::new(Array2::zeros((in_features, out_features)))),
-            dweight_neigh: Arc::new(RwLock::new(Array2::zeros((in_features, out_features)))),
-            dbias: Arc::new(RwLock::new(if use_bias {
+            dweight_self: OwnLock::new(Array2::zeros((in_features, out_features))),
+            dweight_neigh: OwnLock::new(Array2::zeros((in_features, out_features))),
+            dbias: OwnLock::new(if use_bias {
                 Some(Array1::zeros(out_features))
             } else {
                 None
-            })),
+            }),
         })
     }
 
@@ -911,6 +1126,16 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Graph
         features: &Array2<F>,
         adj_list: &[Vec<usize>],
     ) -> Result<Array2<F>> {
+        let (_, linear) = self.linear(features, adj_list)?;
+        Ok(linear.mapv(|x| self.activation.apply(x)))
+    }
+
+    /// Aggregated features of the neighbours, and the output before the activation
+    fn linear(
+        &self,
+        features: &Array2<F>,
+        adj_list: &[Vec<usize>],
+    ) -> Result<(Array2<F>, Array2<F>)> {
         let n = features.nrows();
         if features.ncols() != self.in_features {
             return Err(NeuralError::DimensionMismatch(format!(
@@ -938,27 +1163,68 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Graph
             }
         }
 
-        let mut out = Array2::<F>::zeros((n, self.out_features));
+        let mut aggregated = Array2::<F>::zeros((n, self.in_features));
+        for (mut row, neighbours) in aggregated.rows_mut().into_iter().zip(adj_list) {
+            row.assign(&self.aggregate(features, neighbours));
+        }
+        let mut linear = features.dot(&self.weight_self) + aggregated.dot(&self.weight_neigh);
+        if let Some(ref b) = self.bias {
+            linear += b;
+        }
+        Ok((aggregated, linear))
+    }
 
-        for i in 0..n {
-            let neighbours = &adj_list[i];
-            let agg = self.aggregate(features, neighbours);
-
-            // h'_i = W_self h_i + W_neigh agg_i  [out_features]
-            for j in 0..self.out_features {
-                let mut v = F::zero();
-                for k in 0..self.in_features {
-                    v += self.weight_self[[k, j]] * features[[i, k]];
-                    v += self.weight_neigh[[k, j]] * agg[k];
+    /// Backward pass of the GraphSAGE layer for a graph.
+    ///
+    /// # Arguments
+    /// * `features`, `adj_list` — the arguments of [`GraphSageLayer::forward_graph`]
+    /// * `grad` — `[N, out_features]` gradient of the loss with respect to the output
+    ///
+    /// # Returns
+    /// The gradient with respect to `features`. Those with respect to the parameters are
+    /// kept for [`Layer::gradients`] and [`Layer::update`]. Among equal maxima of the
+    /// neighbours the first one receives the gradient.
+    pub fn backward_graph(
+        &self,
+        features: &Array2<F>,
+        adj_list: &[Vec<usize>],
+        grad: &Array2<F>,
+    ) -> Result<Array2<F>> {
+        check_gradient(grad, features.nrows(), self.out_features)?;
+        let (aggregated, linear) = self.linear(features, adj_list)?;
+        let grad_linear = grad * &linear.mapv(|x| self.activation.derivative(x));
+        store(&self.dweight_self, features.t().dot(&grad_linear))?;
+        store(&self.dweight_neigh, aggregated.t().dot(&grad_linear))?;
+        if self.bias.is_some() {
+            store(&self.dbias, Some(grad_linear.sum_axis(Axis(0))))?;
+        }
+        let mut grad_features = grad_linear.dot(&self.weight_self.t());
+        let grad_aggregated = grad_linear.dot(&self.weight_neigh.t());
+        for (g, neighbours) in grad_aggregated.rows().into_iter().zip(adj_list) {
+            match self.aggregator {
+                SageAggregator::Mean => {
+                    let share = F::one() / F::from(neighbours.len()).unwrap_or(F::one());
+                    for &j in neighbours {
+                        grad_features.row_mut(j).scaled_add(share, &g);
+                    }
                 }
-                if let Some(ref b) = self.bias {
-                    v += b[j];
+                SageAggregator::Max => {
+                    for (k, &g) in g.iter().enumerate() {
+                        let largest = neighbours.iter().copied().reduce(|best, j| {
+                            if features[[j, k]] > features[[best, k]] {
+                                j
+                            } else {
+                                best
+                            }
+                        });
+                        if let Some(j) = largest {
+                            grad_features[[j, k]] += g;
+                        }
+                    }
                 }
-                out[[i, j]] = self.activation.apply(v);
             }
         }
-
-        Ok(out)
+        Ok(grad_features)
     }
 
     /// Forward pass using a dense adjacency matrix (convenience overload).
@@ -1007,12 +1273,13 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Layer
         self.forward_graph(&f2, &adj_list).map(|a| a.into_dyn())
     }
 
-    fn backward(
-        &self,
-        _input: &Array<F, IxDyn>,
-        grad: &Array<F, IxDyn>,
-    ) -> Result<Array<F, IxDyn>> {
-        Ok(grad.clone())
+    /// Gradient for nodes that are their own neighbours as in [`Layer::forward`];
+    /// `backward_graph` is the one for a graph
+    fn backward(&self, input: &Array<F, IxDyn>, grad: &Array<F, IxDyn>) -> Result<Array<F, IxDyn>> {
+        let features = to_matrix(input)?;
+        let graph: Vec<Vec<usize>> = (0..features.nrows()).map(|i| vec![i]).collect();
+        self.backward_graph(&features, &graph, &to_matrix(grad)?)
+            .map(|a| a.into_dyn())
     }
 
     fn update(&mut self, lr: F) -> Result<()> {
@@ -1081,6 +1348,23 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Layer
             v.push(b.clone().into_dyn());
         }
         v
+    }
+
+    fn gradients(&self) -> Vec<Array<F, IxDyn>> {
+        let weights = [&self.dweight_self, &self.dweight_neigh]
+            .into_iter()
+            .filter_map(|w| load(w).ok().map(Array2::into_dyn));
+        let bias = load(&self.dbias).ok().flatten().map(Array1::into_dyn);
+        weights.chain(bias).collect()
+    }
+
+    fn set_params(&mut self, params: &[Array<F, IxDyn>]) -> Result<()> {
+        let mut own = vec![
+            self.weight_self.view_mut().into_dyn(),
+            self.weight_neigh.view_mut().into_dyn(),
+        ];
+        own.extend(self.bias.as_mut().map(|b| b.view_mut().into_dyn()));
+        assign(own, params)
     }
 }
 

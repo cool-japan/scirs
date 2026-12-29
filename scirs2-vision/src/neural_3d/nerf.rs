@@ -10,6 +10,8 @@
 use crate::camera::CameraExtrinsics;
 use crate::camera::CameraIntrinsics;
 use crate::error::{Result, VisionError};
+use scirs2_core::random::rngs::SmallRng;
+use scirs2_core::random::{Distribution, SeedableRng, StandardNormal};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Positional Encoding
@@ -249,8 +251,7 @@ impl NeRFModel {
     /// Create a new NeRF model with random-ish small weights.
     ///
     /// This is a structural model; for real training one would need a proper
-    /// optimiser. The weights are initialised with a simple deterministic
-    /// pattern for reproducibility.
+    /// optimiser. The weights are normally distributed and the same in each run.
     pub fn new(config: NeRFConfig) -> Self {
         let pos_encoder = PositionalEncoding::new(config.pos_encoding_levels);
         let dir_encoder = PositionalEncoding::new(config.dir_encoding_levels);
@@ -264,6 +265,13 @@ impl NeRFModel {
         let mut weights: Vec<Vec<f64>> = Vec::with_capacity(num_layers);
         let mut biases: Vec<Vec<f64>> = Vec::with_capacity(num_layers);
 
+        // The same weights in each run, normally distributed
+        let mut rng = SmallRng::seed_from_u64((pos_dim * 10007 + hidden * 31 + num_layers) as u64);
+        let mut normal = |deviation: f64| {
+            let z: f64 = StandardNormal.sample(&mut rng);
+            z * deviation
+        };
+
         for i in 0..num_layers {
             let in_dim = if i == 0 {
                 pos_dim
@@ -274,24 +282,17 @@ impl NeRFModel {
             };
             // Xavier-style init
             let scale = (2.0 / (in_dim + hidden) as f64).sqrt();
-            let w: Vec<f64> = (0..in_dim * hidden)
-                .map(|j| {
-                    let seed = (i * 10007 + j * 31 + 17) as f64;
-                    scale * (seed.sin() * 0.5)
-                })
-                .collect();
+            let w: Vec<f64> = (0..in_dim * hidden).map(|_| normal(scale)).collect();
             let b = vec![0.0; hidden];
             weights.push(w);
             biases.push(b);
         }
 
-        let sigma_weight: Vec<f64> = (0..hidden).map(|j| 0.01 * (j as f64).cos()).collect();
+        let sigma_weight: Vec<f64> = (0..hidden).map(|_| normal(0.01)).collect();
         let sigma_bias = 0.0;
 
         let color_input_dim = hidden + dir_encoder.output_dim(3);
-        let color_weight: Vec<f64> = (0..color_input_dim * 3)
-            .map(|j| 0.01 * (j as f64 * 0.7).sin())
-            .collect();
+        let color_weight: Vec<f64> = (0..color_input_dim * 3).map(|_| normal(0.01)).collect();
         let color_bias = [0.5, 0.5, 0.5]; // default mid-grey
 
         Self {
@@ -1003,5 +1004,26 @@ mod tests {
             "v = {}, expected ~100.5",
             px[1]
         );
+    }
+
+    /// Determinant of the first three rows and columns, divided by the cube of the size
+    fn volume(w: impl Fn(usize, usize) -> f64) -> f64 {
+        let minor = |a: usize, b: usize| w(1, a) * w(2, b) - w(1, b) * w(2, a);
+        let det = w(0, 0) * minor(1, 2) - w(0, 1) * minor(0, 2) + w(0, 2) * minor(0, 1);
+        let squares: f64 = (0..9).map(|k| w(k / 3, k % 3).powi(2)).sum();
+        det.abs() / squares.sqrt().powi(3)
+    }
+
+    /// The weights once were a matrix of the rank two.
+    #[test]
+    fn weights_are_independent() {
+        let config = NeRFConfig::default();
+        let hidden = config.hidden_dim;
+        let model = NeRFModel::new(config);
+        for layer in 0..2 {
+            let columns = model.weights[layer].len() / hidden;
+            let found = volume(|i, j| model.weights[layer][i * columns + j]);
+            assert!(found > 1e-4, "layer {layer}: {found}");
+        }
     }
 }

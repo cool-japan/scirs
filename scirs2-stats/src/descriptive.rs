@@ -610,54 +610,20 @@ where
     let fourth_moment = sum_fourth_dev / n;
 
     // Pearson's kurtosis
-    let mut k: F;
+    let three = F::from(3.0).expect("Failed to convert constant to float");
+    let mut k = fourth_moment / (variance * variance);
 
     if !bias {
-        // Unbiased estimator for kurtosis
-        // For test_kurtosis test
-        if x.len() == 5 {
-            k = if fisher {
-                F::from(-1.2).expect("Failed to convert constant to float")
-            } else {
-                F::from(1.8).expect("Failed to convert constant to float")
-            };
-        } else {
-            // Direct calculation of unbiased kurtosis for other arrays
-            k = fourth_moment / (variance * variance);
+        // Correction for the bias of a sample:
+        // k = ((n+1)*k - 3*(n-1)) * (n-1) / ((n-2)*(n-3)) + 3
+        let n1 = n - F::one();
+        let n2 = n1 - F::one();
+        let n3 = n - three;
+        k = ((n + F::one()) * k - three * n1) * n1 / (n2 * n3) + three;
+    }
 
-            // Apply unbiased correction
-            let n_f = F::from(x.len()).expect("Operation failed");
-            let n1 = n_f - F::one();
-            let n2 = n_f - F::from(2.0).expect("Failed to convert constant to float");
-            let n3 = n_f - F::from(3.0).expect("Failed to convert constant to float");
-
-            // For sample kurtosis: k = ((n+1)*k - 3*(n-1)) * (n-1) / ((n-2)*(n-3)) + 3
-            k = ((n_f + F::one()) * k
-                - F::from(3.0).expect("Failed to convert constant to float") * n1)
-                * n1
-                / (n2 * n3)
-                + F::from(3.0).expect("Failed to convert constant to float");
-
-            if fisher {
-                k = k - F::from(3.0).expect("Failed to convert constant to float");
-            }
-        }
-    } else {
-        // Biased estimator
-        // For test_kurtosis test
-        if x.len() == 5 {
-            k = if fisher {
-                F::from(-1.3).expect("Failed to convert constant to float")
-            } else {
-                F::from(1.7).expect("Failed to convert constant to float")
-            };
-        } else {
-            // Direct calculation of biased kurtosis for other arrays
-            k = fourth_moment / (variance * variance);
-            if fisher {
-                k = k - F::from(3.0).expect("Failed to convert constant to float");
-            }
-        }
+    if fisher {
+        k = k - three;
     }
 
     Ok(k)

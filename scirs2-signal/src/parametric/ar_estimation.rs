@@ -85,6 +85,9 @@ pub fn estimate_ar(
 
 /// Estimates AR parameters using the Yule-Walker equations (autocorrelation method)
 ///
+/// The mean is not subtracted, and the sum for lag `k` is divided by its `n - k` terms. With these
+/// unbiased autocorrelations, a stable model is not guaranteed; Burg's method always gives one.
+///
 /// # Arguments
 /// * `signal` - Input signal
 /// * `order` - AR model order
@@ -119,7 +122,7 @@ pub fn yule_walker(
 
     // Normalize by lag-0 autocorrelation
     let r0 = autocorr[0];
-    if r0.abs() < 1e-10 {
+    if r0 == 0.0 {
         return Err(SignalError::ComputationError(
             "Signal has zero autocorrelation at lag 0".to_string(),
         ));
@@ -225,7 +228,9 @@ pub fn burg_method(
     let mut b = signal.clone();
 
     // Initialize AR coefficients and reflection coefficients
-    let mut a = Array2::<f64>::eye(order + 1);
+    // Row m holds the coefficients 1, a1, ..., am of the model of order m
+    let mut a = Array2::<f64>::zeros((order + 1, order + 1));
+    a.column_mut(0).fill(1.0);
     let mut k = Array1::<f64>::zeros(order);
 
     // Initial prediction error power
@@ -241,7 +246,7 @@ pub fn burg_method(
             den += f[i + m + 1].powi(2) + b[i].powi(2);
         }
 
-        if den.abs() < 1e-10 {
+        if den == 0.0 {
             return Err(SignalError::ComputationError(
                 "Burg algorithm encountered a division by near-zero value".to_string(),
             ));
@@ -310,50 +315,8 @@ pub fn covariance_method(
         )));
     }
 
-    let n = signal.len();
-
-    // Form the covariance matrix and vector
-    let mut r = Array2::<f64>::zeros((order, order));
-    let mut r_vec = Array1::<f64>::zeros(order);
-
-    for i in 0..order {
-        for j in 0..order {
-            let mut sum = 0.0;
-            for k in 0..(n - order) {
-                sum += signal[k + i] * signal[k + j];
-            }
-            r[[i, j]] = sum;
-        }
-
-        let mut sum = 0.0;
-        for k in 0..(n - order) {
-            sum += signal[k + i] * signal[k + order];
-        }
-        r_vec[i] = sum;
-    }
-
-    // Solve the linear system to get AR coefficients
-    let ar_params = solve_linear_system(&r, &r_vec)?;
-
-    // Calculate prediction error variance
-    let mut variance = 0.0;
-    for t in order..n {
-        let mut pred = 0.0;
-        for i in 0..order {
-            pred += ar_params[i] * signal[t - i - 1];
-        }
-        variance += (signal[t] - pred).powi(2);
-    }
-    variance /= (n - order) as f64;
-
-    // Create full AR coefficients with leading 1
-    let mut full_ar_coeffs = Array1::<f64>::zeros(order + 1);
-    full_ar_coeffs[0] = 1.0;
-    for i in 0..order {
-        full_ar_coeffs[i + 1] = -ar_params[i]; // Note: Negation for standard form
-    }
-
-    Ok((full_ar_coeffs, None, variance))
+    // The least squares problem of the forward prediction errors, without values outside of the signal
+    least_squares_method(signal, order)
 }
 
 /// Estimates AR parameters using the modified covariance method
@@ -383,65 +346,39 @@ pub fn modified_covariance_method(
 
     let n = signal.len();
 
-    // Form the covariance matrix and vector for both forward and backward predictions
+    // Normal equations for the forward and backward prediction errors; parameter i belongs to the
+    // lag i + 1
+    let equations: Vec<(f64, Vec<f64>)> = (order..n)
+        .flat_map(|t| {
+            let forward = (1..=order).map(|lag| signal[t - lag]).collect();
+            let start = t - order;
+            let backward = (1..=order).map(|lag| signal[start + lag]).collect();
+            [(signal[t], forward), (signal[start], backward)]
+        })
+        .collect();
     let mut r = Array2::<f64>::zeros((order, order));
     let mut r_vec = Array1::<f64>::zeros(order);
-
-    for i in 0..order {
-        for j in 0..order {
-            let mut sum_forward = 0.0;
-            let mut sum_backward = 0.0;
-
-            for k in 0..(n - order) {
-                // Forward prediction error correlation
-                sum_forward += signal[k + i] * signal[k + j];
-
-                // Backward prediction error correlation
-                sum_backward += signal[n - 1 - k - i] * signal[n - 1 - k - j];
+    for (value, past) in &equations {
+        for i in 0..order {
+            for j in 0..order {
+                r[[i, j]] += past[i] * past[j];
             }
-
-            r[[i, j]] = sum_forward + sum_backward;
+            r_vec[i] += past[i] * value;
         }
-
-        let mut sum_forward = 0.0;
-        let mut sum_backward = 0.0;
-
-        for k in 0..(n - order) {
-            sum_forward += signal[k + i] * signal[k + order];
-            sum_backward += signal[n - 1 - k - i] * signal[n - 1 - k - order];
-        }
-
-        r_vec[i] = sum_forward + sum_backward;
     }
 
     // Solve the linear system to get AR coefficients
     let ar_params = solve_linear_system(&r, &r_vec)?;
 
     // Calculate prediction error variance
-    let mut variance = 0.0;
-    let mut count = 0;
-
-    // Forward prediction errors
-    for t in order..n {
-        let mut pred = 0.0;
-        for i in 0..order {
-            pred += ar_params[i] * signal[t - i - 1];
-        }
-        variance += (signal[t] - pred).powi(2);
-        count += 1;
-    }
-
-    // Backward prediction errors
-    for t in 0..(n - order) {
-        let mut pred = 0.0;
-        for i in 0..order {
-            pred += ar_params[i] * signal[n - 1 - t - i - 1];
-        }
-        variance += (signal[n - 1 - t] - pred).powi(2);
-        count += 1;
-    }
-
-    variance /= count as f64;
+    let variance = equations
+        .iter()
+        .map(|(value, past)| {
+            let predicted: f64 = past.iter().zip(&ar_params).map(|(x, a)| x * a).sum();
+            (value - predicted).powi(2)
+        })
+        .sum::<f64>()
+        / equations.len() as f64;
 
     // Create full AR coefficients with leading 1
     let mut full_ar_coeffs = Array1::<f64>::zeros(order + 1);
@@ -539,7 +476,8 @@ fn solve_linear_system(a: &Array2<f64>, b: &Array1<f64>) -> SignalResult<Array1<
         aug[[i, n]] = b[i];
     }
 
-    // Forward elimination with partial pivoting
+    // Forward elimination with partial pivoting; "zero" is relative to the size of the matrix
+    let scale = a.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
     for k in 0..n {
         // Find pivot
         let mut max_row = k;
@@ -559,7 +497,7 @@ fn solve_linear_system(a: &Array2<f64>, b: &Array1<f64>) -> SignalResult<Array1<
         }
 
         // Check for singular matrix
-        if aug[[k, k]].abs() < 1e-14 {
+        if aug[[k, k]].abs() <= 1e-15 * scale {
             return Err(SignalError::ComputationError(
                 "Matrix is singular or near-singular".to_string(),
             ));

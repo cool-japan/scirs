@@ -831,7 +831,12 @@ fn extreme_parameter_validation() -> Result<(), Box<dyn std::error::Error>> {
         );
 
         // Check for reasonable values
-        assert!(gamma_result.is_finite(), "Gamma function should be finite");
+        // Γ(x) is larger than every `f64` from x = 171.63 on
+        assert_eq!(
+            gamma_result.is_finite(),
+            x < 171.6,
+            "Gamma function should be finite up to 171.6"
+        );
         assert!(
             bessel_result.is_finite(),
             "Bessel function should be finite"

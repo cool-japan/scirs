@@ -53,12 +53,13 @@ fn demonstrate_first_order_reaction() -> Result<(), Box<dyn std::error::Error>> 
     let initial_a = 1.0; // Initial concentration of A
     let initial_b = 0.0; // Initial concentration of B
 
-    let (config, properties, initial_state) =
+    let (mut config, properties, initial_state) =
         chemical_systems::first_order_reaction(rate_constant, initial_a, initial_b);
 
+    let dt = 0.1;
+    config.dt = dt;
     let mut integrator = ChemicalIntegrator::new(config, properties);
     let mut state = initial_state;
-    let dt = 0.1;
     let n_steps = 50;
 
     println!("   Rate constant k = {rate_constant} s^-1");
@@ -73,6 +74,7 @@ fn demonstrate_first_order_reaction() -> Result<(), Box<dyn std::error::Error>> 
         let t = i as f64 * dt;
         let result = integrator.step(t, &state)?;
         state = result.state;
+        let t = t + dt; // the time that the new state belongs to
 
         concentrations_a.push(state.concentrations[0]);
         concentrations_b.push(state.concentrations[1]);
@@ -116,12 +118,13 @@ fn demonstrate_reversible_reaction() -> Result<(), Box<dyn std::error::Error>> {
     let initial_a = 1.0;
     let initial_b = 0.0;
 
-    let (config, properties, initial_state) =
+    let (mut config, properties, initial_state) =
         chemical_systems::reversible_reaction(k_forward, k_reverse, initial_a, initial_b);
 
+    let dt = 0.05;
+    config.dt = dt;
     let mut integrator = ChemicalIntegrator::new(config, properties);
     let mut state = initial_state;
-    let dt = 0.05;
     let n_steps = 200;
 
     println!("   Forward rate k₁ = {k_forward} s^-1, Reverse rate k₋₁ = {k_reverse} s^-1");
@@ -294,12 +297,13 @@ fn demonstrate_competitive_reactions() -> Result<(), Box<dyn std::error::Error>>
     let initial_b = 0.5;
     let initial_d = 0.3;
 
-    let (config, properties, initial_state) =
+    let (mut config, properties, initial_state) =
         chemical_systems::competitive_reactions(k1, k2, initial_a, initial_b, initial_d);
 
+    let dt = 0.1;
+    config.dt = dt;
     let mut integrator = ChemicalIntegrator::new(config, properties);
     let mut state = initial_state;
-    let dt = 0.1;
     let n_steps = 100;
 
     println!("   Reaction 1: A + B -> C (k₁ = {k1} M⁻¹s⁻¹)");

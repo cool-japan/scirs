@@ -9,7 +9,7 @@
 //! Dosovitskiy et al. (2020). <https://arxiv.org/abs/2010.11929>
 
 use crate::error::{NeuralError, Result};
-use crate::layers::{Layer, ParamLayer};
+use crate::layers::{replace_params, Layer, ParamLayer};
 use scirs2_core::ndarray::{Array, IxDyn, ScalarOperand};
 use scirs2_core::numeric::{Float, NumAssign};
 use scirs2_core::random::{Distribution, Rng, RngExt, Uniform};
@@ -505,6 +505,10 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
         )
     }
 
+    fn gradients(&self) -> Vec<Array<F, IxDyn>> {
+        ParamLayer::get_gradients(self)
+    }
+
     fn params(&self) -> Vec<Array<F, IxDyn>> {
         if self.use_bias {
             vec![self.weight.clone(), self.bias.clone()]
@@ -514,16 +518,11 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
     }
 
     fn set_params(&mut self, params: &[Array<F, IxDyn>]) -> Result<()> {
-        if params.is_empty() {
-            return Err(NeuralError::InvalidArchitecture(
-                "PatchEmbedding set_params: expected at least 1 parameter (weight)".to_string(),
-            ));
+        if self.use_bias {
+            replace_params(&mut [&mut self.weight, &mut self.bias], params)
+        } else {
+            replace_params(&mut [&mut self.weight], params)
         }
-        self.weight = params[0].clone();
-        if self.use_bias && params.len() >= 2 {
-            self.bias = params[1].clone();
-        }
-        Ok(())
     }
 
     fn inputshape(&self) -> Option<Vec<usize>> {

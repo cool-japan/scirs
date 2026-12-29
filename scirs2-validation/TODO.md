@@ -1,10 +1,12 @@
 # scirs2-validation TODO
 
-## Status: v0.6.7 (released 2026-12-26)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** no source change in this release.
+
+Test suite (`cargo test -p scirs2-validation`, 2026-12-28, 0 failed): 25 passed / 0 ignored with default features; 1 documentation example passes. `--all-features` was not run for this release.
 
 **0.6.7:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades); the content below remains accurate.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 25 passed / 0 skipped with default features; 25 passed / 0 skipped with `--all-features`.
 
 **0.6.6:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades and packaging changes); the content below remains accurate.
 

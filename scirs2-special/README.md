@@ -5,13 +5,17 @@
 [![Documentation](https://img.shields.io/docsrs/scirs2-special)](https://docs.rs/scirs2-special)
 [![Status](https://img.shields.io/badge/status-stable-brightgreen)]()
 
-**Special mathematical functions for the SciRS2 scientific computing library (v0.6.7).**
+**Special mathematical functions for the SciRS2 scientific computing library (v0.6.8).**
 
-`scirs2-special` provides a comprehensive collection of special mathematical functions modeled after SciPy's `special` module. Past releases extended the classical function set with advanced additions: Mathieu functions, Coulomb wave functions, spherical harmonics with Wigner/Gaunt symbols, Jacobi theta functions, Weierstrass elliptic functions, parabolic cylinder functions, Fox H-functions, Appell hypergeometric functions, Meixner-Pollaczek polynomials, Heun functions, polylogarithm, q-analogs, number-theoretic functions, and information-theoretic functions — all as pure Rust.
+`scirs2-special` provides special mathematical functions modeled after SciPy's `special` module: the gamma, error, Bessel, elliptic, Airy, hypergeometric and zeta families, orthogonal polynomials, Mathieu, spheroidal, Coulomb and parabolic cylinder functions, Jacobi theta functions, spherical harmonics with Wigner symbols, polylogarithms, and several functions that SciPy does not have (Painlevé transcendents, Schur and Hall polynomials, L-functions, Tutte polynomials). All of it is pure Rust.
+
+**Accuracy, measured for 0.6.8:** of 2,948 calls compared with SciPy and mpmath, 2,407 agree to 1e-6 or better, about 120 follow another convention (`betainc` is not regularized, `kolmogorov` is the distribution function), and about 420 are wrong or fail. Some of these are for ordinary arguments: the Kelvin functions, `pbdv`, `pbvv`, `pbwa`, `mathieu_a`, `mathieu_b`, `wright_bessel`, `aip`, `bip`; and `iv`, `ai`, `bi`, `hyp1f1`, `hyperu`, `struve` and the spherical Bessel functions for large arguments. The full list is under "Known issues" of version 0.6.8 in the CHANGELOG. The gamma, beta and error functions, `jv`, the elliptic, exponential and logarithmic integrals, `ellipj`, `ndtr`, `chdtr` and `stdtr` agree.
+
+**0.6.8:** exponential and elliptic integrals, `ellipj`, `gegenbauer`, `jacobi`, `legendre_assoc`, Chebyshev polynomials of the second kind, `wright_omega` and `kolmogorov` were wrong for ordinary arguments and are repaired. Known issue: about 420 of 2,948 compared calls are wrong or fail, among them the Kelvin, parabolic cylinder and Mathieu functions. See CHANGELOG.md `[0.6.8]`.
 
 **0.6.6:** the real-argument Bessel family (`j0`, `j1`, `jn`, `jv`, `y0`, `y1`, `yn` and the `*e` variants), the error-function family (`erf`/`erfc` were the Abramowitz-Stegun 7.1.26 approximation), the zeta family (including exact `zeta` at the negative odd integers -1 ... -29), the real gamma family (`src/gamma/real_kernels.rs`) and the incomplete-gamma family (`gammainc`/`gammaincc`, `chdtr`/`chdtrc`/`gdtr`/`gdtrc`, which returned `inf`/NaN from shape ~139 / 300 degrees of freedom) are rebuilt as double-precision kernels on the shared `scirs2_core::numeric::{erf, gammainc}`. `gammaln`/`loggamma` return log|Gamma(x)| for negative non-integer x. `statrs` moved to dev-dependencies and `libm` was added. See CHANGELOG.md `[0.6.6]`.
 
-## Features (v0.6.7)
+## Features (v0.6.8)
 
 ### Classical Special Functions
 
@@ -42,10 +46,10 @@
 - Bessel function zeros
 
 #### Elliptic Integrals and Functions
-- Complete integrals: `K(k)`, `E(k)`, `Pi(n,k)`
-- Incomplete integrals: `F(phi,k)`, `E(phi,k)`, `Pi(phi,n,k)`
-- Jacobi elliptic functions: `sn`, `cn`, `dn` and 12 reciprocal/quotient variants
-- Carlson symmetric forms: `R_F`, `R_D`, `R_J`, `R_C`
+- Complete integrals `ellipk(m)`, `ellipe(m)`, `ellipkm1(m)`, `elliptic_pi`, and incomplete ones `ellipkinc(phi, m)`, `ellipeinc(phi, m)`; the parameter is `m = k^2`, as in SciPy
+- Jacobi elliptic functions `sn`, `cn`, `dn` (`ellipj`)
+- Carlson symmetric forms `R_F`, `R_D`, `R_G`, `R_J`, `R_C`
+- Weierstrass `p`, `p'`, `zeta`, `sigma` (`elliptic::weierstrass_p` and others)
 
 #### Orthogonal Polynomials
 - Legendre: `P_n(x)`, associated `P_n^m(x)`
@@ -54,18 +58,16 @@
 - Laguerre: `L_n(x)` and associated `L_n^alpha(x)`
 - Gegenbauer (ultraspherical): `C_n^lambda(x)`
 - Jacobi: `P_n^(alpha,beta)(x)`
-- Zernike radial polynomials
 
 #### Airy Functions
 - `Ai(x)`, `Bi(x)` and their derivatives `Ai'(x)`, `Bi'(x)`
-- Exponentially scaled variants for large |x|
-- Complex argument support
+- Exponentially scaled variants for large |x|, zeros, integrals (`itairy`)
 
 #### Hypergeometric Functions
 - Confluent hypergeometric limit `_0F_1(b; z)`
 - Kummer's confluent `_1F_1(a; b; z)` and Tricomi's `U(a,b,z)`
 - Gauss hypergeometric `_2F_1(a,b; c; z)`: analytic continuation for |z| >= 1
-- Generalized hypergeometric `_pF_q`
+- Regularized variants and the Whittaker functions `M` and `W` (`hypergeometric_enhanced`)
 
 #### Zeta and Related
 - Riemann zeta `ζ(s)`, Hurwitz zeta `ζ(s,a)`, Dirichlet eta `η(s)`
@@ -73,14 +75,14 @@
 - Lambert W function: real branches W_0 and W_{-1}
 
 #### Other Classical Functions
-- Struve functions `H_n(x)` and `L_n(x)` with asymptotic expansions
+- Struve functions `H_v(x)` and `L_v(x)`, Anger and Weber functions, Lommel functions
 - Kelvin functions: `ber`, `bei`, `ker`, `kei` and derivatives
-- Fresnel integrals `S(x)` and `C(x)` with modulus and phase
-- Parabolic cylinder functions: Weber `D_n(x)`, `U(a,x)`, `V(a,x)`
+- Fresnel integrals `S(x)` and `C(x)`
+- Parabolic cylinder functions: `D_v(x)` and `V_v(x)` (`pbdv`, `pbvv`), `W(a,x)` (`pbwa`), with derivatives
 - Spheroidal wave functions: prolate and oblate, angular and radial
 - Wright functions: Wright Omega `omega(z)`, Wright Bessel generalizations
 - Coulomb wave functions: regular `F_l(eta,rho)`, irregular `G_l(eta,rho)`, `H_l^+/-`
-- Logarithmic integral `li(x)`, offset logarithmic integral `Li(x)`
+- Logarithmic integral `li(x)`, sine, cosine and hyperbolic integrals
 - Exponential integrals `Ei(x)`, `E_n(x)`, `E_1(x)`
 
 ### Advanced Special Functions
@@ -89,105 +91,36 @@
 - Characteristic values of even functions `a_r(q)` and odd functions `b_r(q)`
 - Even (cosine-elliptic) functions `ce_r(q, x)` with Fourier coefficients
 - Odd (sine-elliptic) functions `se_r(q, x)` with Fourier coefficients
-- Radial Mathieu functions of the first kind `Mc_r(q, x)` and second kind `Ms_r(q, x)`
-- Asymptotic expansions for large |q|
+- Modified Mathieu functions of the first kind
 
 #### Spherical Harmonics and Angular Momentum
-- Real spherical harmonics `Y_l^m(theta, phi)` for arbitrary l, m
-- Complex spherical harmonics with Condon-Shortley phase
-- Gaunt coefficients: integrals of products of three spherical harmonics
-- Wigner 3-j symbols by Racah formula
-- Wigner 6-j symbols (Racah W-coefficients)
-- Wigner 9-j symbols for compound angular momentum coupling
-- Clebsch-Gordan coefficients
+- Real and complex spherical harmonics, regular and irregular solid harmonics
+- Wigner 3-j and 6-j symbols, Clebsch-Gordan coefficients (`clebsch_gordan`), also for SU(3) and SO(5) (`clebsch_gordan_lie`)
 
 #### Jacobi Theta Functions
 - `theta_1(z, q)`, `theta_2(z, q)`, `theta_3(z, q)`, `theta_4(z, q)`
-- Logarithmic derivatives (theta functions of the second kind)
-- Quasi-periodicity relations and heat equation connections
-- Modular transformations
-
-#### Weierstrass Elliptic Functions
-- Weierstrass P-function `p(z; g2, g3)`
-- Weierstrass zeta function `zeta(z; g2, g3)`
-- Weierstrass sigma function `sigma(z; g2, g3)`
-- Elliptic invariants `g2`, `g3` from half-periods `omega1`, `omega2`
-- Discriminant `Delta` and Klein j-invariant
-
-#### Parabolic Cylinder Functions (Extended)
-- `D_n(x)` for non-integer n via connection to Whittaker functions
-- `U(a, x)` and `V(a, x)`: standard parabolic cylinder pair
-- Asymptotic expansions for large |x| and large |a|
-
-#### Fox H-Function
-- Generalized Fox H-function `H_{p,q}^{m,n}[z | (a,alpha)_p; (b,beta)_q]`
-- Series and integral representations
-- Special cases: Meijer G-function, Wright function, stable distributions
-
-#### Appell Hypergeometric Functions
-- `F_1(a; b1, b2; c; x, y)`: Appell first hypergeometric function
-- `F_2(a; b1, b2; c1, c2; x, y)`: Appell second
-- `F_3(a1, a2; b1, b2; c; x, y)`: Appell third
-- `F_4(a; b; c1, c2; x, y)`: Appell fourth
-
-#### Meixner-Pollaczek Polynomials
-- `P_n^lambda(x; phi)`: Meixner-Pollaczek polynomials
-- Recurrence relations and generating functions
-- Orthogonality weight and inner product
-
-#### Heun Functions
-- General Heun function `Hl(a, q; alpha, beta, gamma, delta; z)`
-- Confluent Heun function `HeunC`
-- Double-confluent Heun function `HeunD`
-- Biconfluent Heun function `HeunB`
-- Triconfluent Heun function `HeunT`
+- Derivatives with respect to `z`, conversion between nome and modulus
 
 #### Polylogarithm
-- `Li_s(z)` for complex `s` and `z`
-- Fermi-Dirac integrals `F_j(x)`
-- Bose-Einstein integrals `G_j(x)`
-- Clausen function `Cl_2(theta)`
+- `Li_s(z)` for real `s` and complex `z`, dilogarithm, Nielsen's polylogarithm, Lerch's `Phi(z, s, a)`
+- Clausen function, Debye functions `D_1` to `D_5`
 
-#### Q-Analogs
-- Q-Gamma function `Gamma_q(x)`
-- Q-Pochhammer symbol `(a; q)_n` and infinite product `(a; q)_infty`
-- Q-Binomial coefficient (Gaussian binomial)
-- Q-Exponential functions `e_q(z)` and `E_q(z)`
-- Q-Bessel functions of the first and second kind
-- Q-orthogonal polynomials: big and little q-Jacobi, q-Laguerre, q-Hermite
+#### Modular Forms and L-Functions
+- Eisenstein series `E_2`, `E_4`, `E_6`, Dedekind `eta`, Klein's `j`, modular `lambda`, Ramanujan `tau(n)` (`elliptic_modular`)
+- Dirichlet L-functions, L-functions of Hecke eigenforms and elliptic curves, Dedekind and Selberg zeta functions
 
-#### Number Theory Functions
-- Ramanujan tau function `tau(n)`
-- Euler's totient function `phi(n)` and Jordan's totient
-- Liouville function `lambda(n)`, von Mangoldt function `Lambda(n)`
-- Mobius function `mu(n)` and Mertens function `M(n)`
-- Number of divisors `d(n)`, sum of divisors `sigma_k(n)`
-- Partition function `p(n)` via pentagonal recurrence
-- Bell polynomials (complete and partial)
-- Bernoulli numbers and polynomials; Euler numbers and polynomials
-- Stirling numbers of the first and second kind; Lah numbers
+#### Combinatorics and Symmetric Functions
+- Factorials, binomial and multinomial coefficients, permutations, Bell, Bernoulli, Euler and Stirling numbers of both kinds
+- Partitions, Schur polynomials, Littlewood-Richardson coefficients, Hall polynomials
+- Chromatic and Tutte polynomials of small graphs
 
-#### Information-Theoretic Functions
-- KL divergence `D_KL(P || Q)` for discrete and Gaussian distributions
-- Jensen-Shannon divergence
-- Shannon entropy `H(p)`, Renyi entropy `H_alpha(p)`
-- Mutual information and conditional entropy
-- Cross-entropy and binary cross-entropy
-- Logistic function, softmax, logsumexp (numerically stable)
-- Sinc function
+#### Differential Equations of Mathematical Physics
+- Painlevé equations, Hill's equation, Lamé and ellipsoidal functions, Nield-Kuznetsov functions
 
-#### Combinatorics Extensions
-- Bell polynomials `Y_n(x_1,...,x_n)` complete and partial
-- Falling factorial, rising factorial (Pochhammer)
-- Catalan numbers, Narayana numbers, Motzkin numbers
-- Derangement count, subfactorial
-- Restricted growth strings and set partition enumeration
-
-#### Orthogonal Polynomial Extensions
-- Wilson polynomials and Racah polynomials
-- Askey-Wilson polynomials (q-extensions)
-- Dual Hahn polynomials, continuous dual Hahn
-- Krawtchouk, Meixner, Charlier discrete orthogonal polynomials
+#### Information Theory and Statistics
+- `entr`, `rel_entr`, `kl_div`, entropy, binary entropy, cross-entropy, Huber and pseudo-Huber loss
+- Distribution functions and their inverses under SciPy's names (`ndtr`, `bdtr`, `stdtr`, `fdtr` and others)
+- Logistic function, softmax, logsumexp (numerically stable), sinc
 
 ## Quick Start
 
@@ -195,159 +128,93 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-scirs2-special = "0.6.7"
+scirs2-special = "0.6.8"
 ```
 
 With parallel processing:
 
 ```toml
 [dependencies]
-scirs2-special = { version = "0.6.7", features = ["parallel"] }
+scirs2-special = { version = "0.6.8", features = ["parallel"] }
 ```
 
 ### Classical functions
 
 ```rust
-use scirs2_special::{gamma, bessel, erf, elliptic, orthogonal};
+use scirs2_special::{ellipk, erf, gamma, j0, legendre};
 
 // Gamma(5) = 4! = 24
-let g = gamma(5.0f64);
-assert!((g - 24.0).abs() < 1e-10);
+assert!((gamma(5.0_f64) - 24.0).abs() < 1e-10);
 
-// Bessel J_0(2.0)
-let j0 = bessel::j0(2.0f64);
-println!("J_0(2) = {}", j0);
+println!("J_0(2) = {}", j0(2.0_f64)); // 0.22389...
+println!("erf(1) = {}", erf(1.0_f64)); // 0.84270...
 
-// erf(1.0)
-let e = erf::erf(1.0f64);
-println!("erf(1) = {}", e);
+// Complete elliptic integral K(m = 0.5)
+println!("K(0.5) = {}", ellipk(0.5_f64)); // 1.85407...
 
-// Complete elliptic integral K(0.5)
-let k = elliptic::ellipk(0.5f64)?;
-println!("K(0.5) = {}", k);
-
-// Legendre polynomial P_3(0.5)
-let p3 = orthogonal::legendre(3, 0.5f64)?;
-println!("P_3(0.5) = {}", p3);
+// Legendre polynomial P_3(0.5) = -0.4375
+println!("P_3(0.5) = {}", legendre(3, 0.5_f64));
 ```
 
 ### Mathieu functions
 
 ```rust
-use scirs2_special::mathieu::{mathieu_a, mathieu_ce};
+use scirs2_special::{mathieu_a, mathieu_cem};
 
-// Characteristic value a_0(q=1.0)
-let a0 = mathieu_a(0, 1.0f64)?;
-println!("a_0(1.0) = {}", a0);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Characteristic value a_0(q = 1)
+    println!("a_0(1) = {}", mathieu_a(0, 1.0_f64)?); // -0.45513...
 
-// Even Mathieu function ce_0(q=1.0, x=0.5)
-let ce0 = mathieu_ce(0, 1.0f64, 0.5f64)?;
-println!("ce_0(1.0, 0.5) = {}", ce0);
+    // Even Mathieu function ce_0(x = 0.5 radians, q = 1) and its derivative
+    let (value, derivative) = mathieu_cem(0, 1.0_f64, 0.5)?;
+    println!("ce_0 = {value}, derivative {derivative}");
+    Ok(())
+}
 ```
 
-### Spherical harmonics and Wigner symbols
+### Wigner symbols and theta functions
 
 ```rust
-use scirs2_special::spherical_harmonics::{sph_harm, wigner_3j, gaunt};
+use scirs2_special::clebsch_gordan::wigner_3j;
+use scirs2_special::theta_functions::theta3;
 
-// Y_2^1(theta=0.5, phi=1.0)
-let y21 = sph_harm(2, 1, 0.5f64, 1.0f64)?;
-println!("Y_2^1 = {:?}", y21); // complex value
+println!("{}", wigner_3j(1.0, -1.0, 1.0, 0.0, 2.0, 1.0)); // (j1, m1, j2, m2, j3, m3): -0.31622...
 
-// Wigner 3-j symbol (j1=1, j2=1, j3=2, m1=-1, m2=0, m3=1)
-let w3j = wigner_3j(1, 1, 2, -1, 0, 1)?;
-println!("Wigner 3-j = {}", w3j);
-
-// Gaunt coefficient integral of Y_2^1 * Y_2^0 * Y_2^(-1)
-let g = gaunt(2, 1, 2, 0, 2, -1)?;
-println!("Gaunt = {}", g);
-```
-
-### Jacobi theta functions
-
-```rust
-use scirs2_special::theta_functions::{theta_1, theta_3};
-
-// theta_1(z=0.5, q=0.3)
-let t1 = theta_1(0.5f64, 0.3f64)?;
-println!("theta_1(0.5, 0.3) = {}", t1);
-
-// theta_3(z=0.0, q=0.5) -- the Jacobi nome series
-let t3 = theta_3(0.0f64, 0.5f64)?;
-println!("theta_3(0, 0.5) = {}", t3);
+// theta_3(z = 0, q = 0.5)
+println!("{}", theta3(0.0, 0.5)); // 2.12893...
 ```
 
 ### Polylogarithm
 
 ```rust
-use scirs2_special::polylogarithm::polylog;
-use num_complex::Complex64;
+use scirs2_core::numeric::Complex64;
+use scirs2_special::polylogarithm::dilogarithm;
 
 // Li_2(0.5) = pi^2/12 - (ln 0.5)^2 / 2
-let li2 = polylog(2.0f64, Complex64::new(0.5, 0.0))?;
-println!("Li_2(0.5) = {}", li2.re);
-```
-
-### Q-analogs
-
-```rust
-use scirs2_special::q_analogs::{q_gamma, q_pochhammer};
-
-// Q-Gamma(4, q=0.5) -> should approach 3! = 6 as q -> 1
-let qg = q_gamma(4.0f64, 0.5f64)?;
-println!("Gamma_q(4; q=0.5) = {}", qg);
-
-// Q-Pochhammer (0.3; 0.5)_5
-let qp = q_pochhammer(0.3f64, 0.5f64, 5)?;
-println!("(0.3; 0.5)_5 = {}", qp);
-```
-
-### Information-theoretic functions
-
-```rust
-use scirs2_special::information_theoretic::{kl_divergence, shannon_entropy, mutual_information};
-
-let p = vec![0.25, 0.25, 0.25, 0.25f64];
-let q = vec![0.5, 0.25, 0.125, 0.125f64];
-
-let kl = kl_divergence(&p, &q)?;
-let h = shannon_entropy(&p)?;
-println!("KL(P||Q) = {}, H(P) = {}", kl, h);
+println!("Li_2(0.5) = {:?}", dilogarithm(Complex64::new(0.5, 0.0))); // 0.58224...
 ```
 
 ## API Overview
 
 | Module | Description |
 |--------|-------------|
-| `gamma` | Gamma, log-gamma, digamma, beta, incomplete variants |
-| `erf` | Error, complementary error, scaled, imaginary, Dawson |
-| `bessel` | J, Y, I, K Bessel; spherical Bessel; Hankel; zeros |
-| `elliptic` / `elliptic_ext` | Complete/incomplete integrals; Jacobi functions; Carlson |
-| `orthogonal` | Legendre, Chebyshev, Hermite, Laguerre, Gegenbauer, Jacobi, Zernike |
-| `airy` / `airy_ext` | Ai, Bi and derivatives; complex argument |
-| `hypergeometric` / `hypergeometric_ext` | _0F_1, _1F_1, _2F_1, U, Tricomi |
-| `mathieu` | Characteristic values, ce/se functions, radial Mc/Ms |
-| `spherical_harmonics` | Real/complex Y_l^m; Gaunt; Wigner 3j/6j/9j; CG coefficients |
-| `theta_functions` | Jacobi theta theta_1 through theta_4 |
-| `weierstrass` | Weierstrass P, zeta, sigma; elliptic invariants |
-| `parabolic_cylinder` | Weber D_n, U, V; asymptotic expansions |
-| `fox_h` | Generalized Fox H-function |
-| `appell` | Appell F_1, F_2, F_3, F_4 hypergeometric |
-| `meixner_pollaczek` | Meixner-Pollaczek polynomials P_n^lambda |
-| `heun` | General, confluent, double-confluent, biconfluent, triconfluent Heun |
-| `polylogarithm` | Li_s(z), Fermi-Dirac, Bose-Einstein, Clausen |
-| `q_analogs` | Q-Gamma, q-Pochhammer, q-exponential, q-binomial |
-| `q_bessel` | Q-Bessel functions of first and second kind |
-| `q_orthogonal` | Q-Jacobi, q-Laguerre, q-Hermite polynomials |
-| `number_theory` / `number_theory_ext` | Ramanujan tau, totient, Mobius, divisors, partitions |
-| `information_theoretic` | KL divergence, entropy, mutual information |
-| `combinatorial_ext` | Bell polynomials, Catalan, Narayana, Motzkin, Stirling |
-| `orthogonal_polynomials` | Wilson, Askey-Wilson, Racah, Krawtchouk |
-| `zeta` / `zeta_ext` | Riemann zeta, Hurwitz zeta, Lerch transcendent |
-| `struve` / `struve_ext` | Struve H and L with asymptotic expansions |
-| `combinatorial` | Factorials, binomial, multinomial, Stirling numbers |
-| `lattice` | Lattice functions and modular forms |
-| `statistical` | Logistic, softmax, logsumexp, sinc |
+| `gamma`, `incomplete_gamma` | Gamma, log-gamma, digamma, polygamma, beta, incomplete variants and inverses |
+| `erf` | Error, complementary error, scaled, imaginary, Dawson, inverses |
+| `bessel`, `bessel_zeros`, `spherical_bessel_extended` | J, Y, I, K, Hankel, spherical and Riccati-Bessel functions; zeros |
+| `elliptic`, `elliptic_ext`, `carlson`, `legendre_elliptic` | Integrals, Jacobi and Weierstrass functions, Carlson forms |
+| `orthogonal` | Legendre, Chebyshev, Hermite, Laguerre, Gegenbauer, Jacobi |
+| `airy`, `nield_kuznetsov` | Ai, Bi, derivatives, zeros, related integrals |
+| `hypergeometric`, `hypergeometric_enhanced` | 0F1, 1F1, 2F1, U, Whittaker |
+| `mathieu`, `mathieu_hill`, `hill` | Characteristic values, even and odd functions, stability |
+| `spheroidal`, `parabolic`, `coulomb`, `kelvin`, `struve`, `anger_weber` | Functions of mathematical physics |
+| `spherical_harmonics`, `clebsch_gordan`, `clebsch_gordan_lie` | Spherical and solid harmonics; Wigner 3j and 6j; Clebsch-Gordan |
+| `theta_functions`, `elliptic_modular` | Jacobi theta functions, modular forms |
+| `polylogarithm`, `clausen`, `debye`, `lambert` | Polylogarithms, Clausen, Debye, Lambert W |
+| `zeta`, `zeta_ext`, `dedekind_zeta`, `selberg_zeta`, `l_functions`, `hecke_l`, `elliptic_l` | Zeta and L-functions |
+| `combinatorial`, `schur`, `hall_polynomials`, `chromatic`, `tutte` | Combinatorial numbers and polynomials |
+| `information_theory`, `statistical`, `distributions` | Entropies, softmax, distribution functions |
+| `painleve`, `lame` | Painlevé and Lamé equations |
+| `wright`, `wright_bessel` | Wright Omega and Wright's generalized Bessel function |
 
 ## Feature Flags
 
@@ -371,7 +238,7 @@ println!("KL(P||Q) = {}, H(P) = {}", kl, h);
 
 ## Testing
 
-1,288 tests passing (default features) / 1,438 tests passing (all-features, `cargo nextest run -p scirs2-special --all-features`), plus 362 doc tests (2026-12-08). 0 `todo!()`/`unimplemented!()` markers in `src/`.
+1,313 tests passing (default features) / 1,462 tests passing (`cargo test -p scirs2-special --all-features`), plus 362 documentation examples (2026-12-28). 0 `todo!()`/`unimplemented!()` markers in `src/`.
 
 ## Documentation
 

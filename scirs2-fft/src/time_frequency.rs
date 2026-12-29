@@ -134,17 +134,9 @@ pub fn time_frequency_transform<T>(
 where
     T: NumCast + Copy + Debug,
 {
-    // For test environments, limit size to avoid timeouts
-    let signal_len = if cfg!(test) || std::env::var("RUST_TEST").is_ok() {
-        signal.len().min(config.max_size)
-    } else {
-        signal.len()
-    };
-
-    // Convert input to f64, limiting size
+    // Convert input to f64
     let signal_f64: Vec<f64> = signal
         .iter()
-        .take(signal_len)
         .map(|&val| {
             NumCast::from(val)
                 .ok_or_else(|| FFTError::ValueError(format!("Could not convert {:?} to f64", val)))

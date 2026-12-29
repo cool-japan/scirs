@@ -4,12 +4,14 @@
 //! such as word embeddings, positional embeddings, and patch embeddings for vision.
 
 use crate::error::{NeuralError, Result};
-use crate::layers::Layer;
+use crate::layers::{replace_params, Layer, OwnLock};
+use crate::utils::initializers::{layer_rng, Initializer};
 use scirs2_core::ndarray::{Array, IxDyn, ScalarOperand};
 use scirs2_core::numeric::{Float, NumAssign};
+use scirs2_core::random::Rng;
 use std::fmt::Debug;
 use std::marker::PhantomData;
-use std::sync::{Arc, RwLock};
+use std::sync::RwLock;
 
 /// Configuration for the Embedding layer
 #[derive(Debug, Clone)]
@@ -70,20 +72,29 @@ pub struct Embedding<F: Float + Debug + Send + Sync + NumAssign> {
     /// Configuration for the embedding layer
     config: EmbeddingConfig,
     /// Weight matrix containing the embeddings (num_embeddings x embedding_dim)
-    weights: Arc<RwLock<Array<F, IxDyn>>>,
+    weights: OwnLock<Array<F, IxDyn>>,
     /// Gradient of the weight matrix
-    weight_grad: Arc<RwLock<Array<F, IxDyn>>>,
+    weight_grad: OwnLock<Array<F, IxDyn>>,
     /// Frequency counter for indices (for scale_grad_by_freq)
     freq_counter: Option<Vec<usize>>,
     /// Input cache for backward pass
-    input_cache: Arc<RwLock<Option<Array<F, IxDyn>>>>,
+    input_cache: OwnLock<Option<Array<F, IxDyn>>>,
     /// Phantom data
     _phantom: PhantomData<F>,
 }
 
 impl<F: Float + Debug + ScalarOperand + Send + Sync + 'static + NumAssign> Embedding<F> {
     /// Create a new Embedding layer with the given configuration
+    ///
+    /// The embeddings are uniformly distributed in -0.5..0.5 and the same in each run
+    /// for the same dimensions; [`Embedding::new_with_rng`] takes them from a generator.
     pub fn new(config: EmbeddingConfig) -> Result<Self> {
+        let dimensions = [config.num_embeddings, config.embedding_dim];
+        Self::new_with_rng(config, &mut layer_rng(&dimensions, "Embedding"))
+    }
+
+    /// Create a new Embedding layer whose initial embeddings come from the given generator
+    pub fn new_with_rng<R: Rng>(config: EmbeddingConfig, rng: &mut R) -> Result<Self> {
         if config.num_embeddings == 0 {
             return Err(NeuralError::InvalidArchitecture(
                 "num_embeddings must be greater than 0".to_string(),
@@ -106,14 +117,17 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + 'static + NumAssign> Embed
             }
         }
 
-        // Initialize weights with uniform distribution scaled to [-1, 1]
         let weights_shape = IxDyn(&[config.num_embeddings, config.embedding_dim]);
-        let mut weights = Array::from_shape_fn(weights_shape.clone(), |idx| {
-            // Simple deterministic initialization
-            let (i, j) = (idx[0], idx[1]);
-            let value = ((i * 31 + j * 17) % 1000) as f64 / 1000.0 - 0.5;
-            F::from(value).expect("Failed to convert to float")
-        });
+        let mut weights: Array<F, IxDyn> = Initializer::Uniform {
+            min: -0.5,
+            max: 0.5,
+        }
+        .initialize(
+            weights_shape.clone(),
+            config.num_embeddings,
+            config.embedding_dim,
+            rng,
+        )?;
 
         // Set padding_idx embeddings to zero if specified
         if let Some(idx) = config.padding_idx {
@@ -134,10 +148,10 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + 'static + NumAssign> Embed
 
         Ok(Self {
             config,
-            weights: Arc::new(RwLock::new(weights)),
-            weight_grad: Arc::new(RwLock::new(weight_grad)),
+            weights: OwnLock::new(weights),
+            weight_grad: OwnLock::new(weight_grad),
             freq_counter,
-            input_cache: Arc::new(RwLock::new(None)),
+            input_cache: OwnLock::new(None),
             _phantom: PhantomData,
         })
     }
@@ -187,10 +201,10 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + 'static + NumAssign> Embed
 
         Ok(Self {
             config,
-            weights: Arc::new(RwLock::new(embeddings)),
-            weight_grad: Arc::new(RwLock::new(weight_grad)),
+            weights: OwnLock::new(embeddings),
+            weight_grad: OwnLock::new(weight_grad),
             freq_counter,
-            input_cache: Arc::new(RwLock::new(None)),
+            input_cache: OwnLock::new(None),
             _phantom: PhantomData,
         })
     }
@@ -456,6 +470,27 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + 'static + NumAssign> Layer
         )
     }
 
+    fn gradients(&self) -> Vec<Array<F, IxDyn>> {
+        let Ok(gradient) = self.weight_grad.read() else {
+            return Vec::new();
+        };
+        let mut gradient = gradient.clone();
+        // what `update` subtracts
+        for (i, mut row) in gradient.outer_iter_mut().enumerate() {
+            if Some(i) == self.config.padding_idx {
+                row.fill(F::zero());
+            }
+            match self.freq_counter.as_ref().and_then(|c| c.get(i)) {
+                Some(&count) if count > 0 => {
+                    let scale = F::from(1.0 / count as f64).unwrap_or_else(F::one);
+                    row.mapv_inplace(|g| scale * g);
+                }
+                _ => {}
+            }
+        }
+        vec![gradient]
+    }
+
     fn params(&self) -> Vec<Array<F, IxDyn>> {
         if let Ok(w) = self.weights.read() {
             vec![w.clone()]
@@ -465,12 +500,10 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + 'static + NumAssign> Layer
     }
 
     fn set_params(&mut self, params: &[Array<F, IxDyn>]) -> Result<()> {
-        if let Some(new_weights) = params.first() {
-            if let Ok(mut w) = self.weights.write() {
-                *w = new_weights.clone();
-            }
-        }
-        Ok(())
+        let mut weights = self.weights.write().map_err(|_| {
+            NeuralError::InferenceError("Failed to acquire write lock on weights".to_string())
+        })?;
+        replace_params(&mut [&mut *weights], params)
     }
 }
 
@@ -487,9 +520,9 @@ pub struct PositionalEmbedding<F: Float + Debug + Send + Sync + NumAssign> {
     /// Whether to use learned positional embeddings (true) or fixed sinusoidal (false)
     learned: bool,
     /// Weight matrix for learned positional embeddings
-    weights: Option<Arc<RwLock<Array<F, IxDyn>>>>,
+    weights: Option<OwnLock<Array<F, IxDyn>>>,
     /// Weight gradients
-    weight_grad: Option<Arc<RwLock<Array<F, IxDyn>>>>,
+    weight_grad: Option<OwnLock<Array<F, IxDyn>>>,
     /// Phantom data
     _phantom: PhantomData<F>,
 }
@@ -513,21 +546,16 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + 'static + NumAssign> Posit
             // Initialize learned positional embeddings
             let weights_shape = IxDyn(&[max_seq_length, embedding_dim]);
 
-            // Xavier initialization
-            let scale = F::from((2.0 / (max_seq_length + embedding_dim) as f64).sqrt())
-                .expect("Operation failed");
-            let weights = Array::from_shape_fn(weights_shape.clone(), |_| {
-                scale
-                    * (F::from(0.5).expect("Failed to convert constant to float")
-                        - F::from(0.25).expect("Failed to convert constant to float"))
-            });
+            let weights = Initializer::XavierNormal.initialize(
+                weights_shape.clone(),
+                max_seq_length,
+                embedding_dim,
+                &mut layer_rng(&[max_seq_length, embedding_dim], "PositionalEmbedding"),
+            )?;
 
             let weight_grad = Array::zeros(weights_shape);
 
-            (
-                Some(Arc::new(RwLock::new(weights))),
-                Some(Arc::new(RwLock::new(weight_grad))),
-            )
+            (Some(OwnLock::new(weights)), Some(OwnLock::new(weight_grad)))
         } else {
             (None, None)
         };
@@ -627,26 +655,8 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + 'static + NumAssign> Layer
 
         // Add positional embeddings to input
         let mut output = input.clone();
-        let input_shape = input.shape();
-
-        // Simple broadcast: iterate over all positions and embedding dims
-        // Handle batch dimensions by iterating over the full array
-        let batch_dims: usize = input_shape[..seq_dim].iter().product();
-
-        for batch_idx in 0..batch_dims {
-            for pos in 0..seq_length {
-                for emb_idx in 0..self.embedding_dim {
-                    // Calculate flat index for this element
-                    // For a simple 3D case (batch, seq, emb), this is straightforward
-                    if input_shape.len() == 3 {
-                        let b = batch_idx;
-                        output[[b, pos, emb_idx]] += pos_embeddings[[pos, emb_idx]];
-                    } else if input_shape.len() == 2 {
-                        // 2D case (seq, emb)
-                        output[[pos, emb_idx]] += pos_embeddings[[pos, emb_idx]];
-                    }
-                }
-            }
+        for (index, value) in output.indexed_iter_mut() {
+            *value += pos_embeddings[[index[seq_dim], index[seq_dim + 1]]];
         }
 
         Ok(output)
@@ -657,7 +667,31 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + 'static + NumAssign> Layer
         _input: &Array<F, IxDyn>,
         grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        // For PositionalEmbedding, gradients flow through directly
+        if let Some(weight_grad) = &self.weight_grad {
+            let mut gradient = Array::zeros(IxDyn(&[self.max_seq_length, self.embedding_dim]));
+            let seq_dim = grad_output.ndim().saturating_sub(2);
+            if grad_output.ndim() < 2
+                || grad_output.shape()[seq_dim] > self.max_seq_length
+                || grad_output.shape()[seq_dim + 1] != self.embedding_dim
+            {
+                return Err(NeuralError::ShapeMismatch(format!(
+                    "Gradient of shape {:?} for {} positions of dimension {}",
+                    grad_output.shape(),
+                    self.max_seq_length,
+                    self.embedding_dim
+                )));
+            }
+            // every sequence of the batch uses the same positions
+            for (index, value) in grad_output.indexed_iter() {
+                gradient[[index[seq_dim], index[seq_dim + 1]]] += *value;
+            }
+            *weight_grad.write().map_err(|_| {
+                NeuralError::InferenceError(
+                    "Failed to acquire write lock on weight_grad".to_string(),
+                )
+            })? = gradient;
+        }
+        // The positions are added, so the gradient of the input is the one of the output.
         Ok(grad_output.clone())
     }
 
@@ -719,6 +753,33 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + 'static + NumAssign> Layer
         }
     }
 
+    fn params(&self) -> Vec<Array<F, IxDyn>> {
+        copies(self.weights.as_deref())
+    }
+
+    fn gradients(&self) -> Vec<Array<F, IxDyn>> {
+        copies(self.weight_grad.as_deref())
+    }
+
+    fn set_params(&mut self, params: &[Array<F, IxDyn>]) -> Result<()> {
+        let Some(weights) = &self.weights else {
+            return Ok(());
+        };
+        let mut weights = weights.write().map_err(|_| {
+            NeuralError::InferenceError("Failed to acquire write lock on weights".to_string())
+        })?;
+        match params {
+            [new] if new.shape() == weights.shape() => weights.assign(new),
+            _ => {
+                return Err(NeuralError::InvalidArchitecture(format!(
+                    "Expected one parameter of shape {:?}",
+                    weights.shape()
+                )))
+            }
+        }
+        Ok(())
+    }
+
     fn parameter_count(&self) -> usize {
         if self.learned {
             self.max_seq_length * self.embedding_dim
@@ -726,6 +787,14 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + 'static + NumAssign> Layer
             0
         }
     }
+}
+
+/// The array behind the lock, if the layer has one
+fn copies<F: Float>(array: Option<&RwLock<Array<F, IxDyn>>>) -> Vec<Array<F, IxDyn>> {
+    array
+        .and_then(|a| a.read().ok().map(|a| a.clone()))
+        .into_iter()
+        .collect()
 }
 
 #[cfg(test)]

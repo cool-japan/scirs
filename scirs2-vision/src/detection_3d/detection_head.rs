@@ -1,5 +1,6 @@
 //! Detection head: anchor generation, prediction decoding, NMS, and losses.
 
+use super::initial_weights;
 use super::types::{BoundingBox3D, Detection3D};
 use crate::error::{Result, VisionError};
 
@@ -94,20 +95,15 @@ impl DetectionHead {
     pub fn new(feat_dim: usize, num_classes: usize) -> Self {
         let scale_cls = (2.0 / (feat_dim + num_classes) as f64).sqrt();
         let scale_reg = (2.0 / (feat_dim + 7) as f64).sqrt();
-        let cls_weights = (0..feat_dim)
-            .map(|i| {
-                (0..num_classes)
-                    .map(|j| ((i * 11 + j * 17 + 7) as f64).sin() * scale_cls)
-                    .collect()
-            })
-            .collect();
-        let reg_weights = (0..feat_dim)
-            .map(|i| {
-                (0..7)
-                    .map(|j| ((i * 11 + j * 17 + 3) as f64).sin() * scale_reg)
-                    .collect()
-            })
-            .collect();
+        let rows = |shape, scale| -> Vec<Vec<f64>> {
+            initial_weights(shape, scale)
+                .rows()
+                .into_iter()
+                .map(|row| row.to_vec())
+                .collect()
+        };
+        let cls_weights = rows((feat_dim, num_classes), scale_cls);
+        let reg_weights = rows((feat_dim, 7), scale_reg);
         Self {
             num_classes,
             cls_weights,

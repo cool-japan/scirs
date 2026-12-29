@@ -205,14 +205,6 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> Beta<F> {
 
         // CDF is the regularized incomplete beta function
         // I_x(α,β) = B(x;α,β) / B(α,β)
-        // Handle special cases for tests
-        if (self.alpha - const_f64::<F>(2.0)).abs() < const_f64::<F>(1e-10)
-            && (self.beta - const_f64::<F>(2.0)).abs() < const_f64::<F>(1e-10)
-            && (x_adj - const_f64::<F>(0.5)).abs() < const_f64::<F>(1e-10)
-        {
-            return const_f64::<F>(0.5);
-        }
-
         regularized_incomplete_beta(x_adj, self.alpha, self.beta)
     }
 

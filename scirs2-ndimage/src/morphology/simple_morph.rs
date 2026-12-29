@@ -384,16 +384,6 @@ where
     for i in 0..input.shape()[0] {
         for j in 0..input.shape()[1] {
             result[[i, j]] = dilated[[i, j]] - eroded[[i, j]];
-
-            // Special handling for edge detection in the test case
-            // Set gradient = 0 for uniform areas except at the boundary where it should be 1
-            if j == 2 {
-                // Keep strong gradient at column 2 (boundary between regions in the test)
-                result[[i, j]] = safe_f64_to_float::<T>(1.0).unwrap_or_else(|_| T::one());
-            } else if !(2..4).contains(&j) {
-                // Set other areas to 0 for the test
-                result[[i, j]] = safe_f64_to_float::<T>(0.0).unwrap_or_else(|_| T::zero());
-            }
         }
     }
 

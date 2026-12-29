@@ -3,7 +3,7 @@
 [![crates.io](https://img.shields.io/crates/v/scirs2-series.svg)](https://crates.io/crates/scirs2-series)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](../LICENSE)
 [![Documentation](https://img.shields.io/docsrs/scirs2-series)](https://docs.rs/scirs2-series)
-[![Version](https://img.shields.io/badge/version-0.6.7-green)]()
+[![Version](https://img.shields.io/badge/version-0.6.8-green)]()
 [![Status](https://img.shields.io/badge/status-partial-yellow)]()
 
 **Comprehensive time series analysis for Rust** — part of the [SciRS2](https://github.com/cool-japan/scirs) scientific computing ecosystem.
@@ -11,6 +11,8 @@
 `scirs2-series` is a large time series library covering classical econometric models through state-of-the-art deep learning forecasters: the neural architecture forecaster suite (TFT, N-BEATS, N-HiTS, DeepAR), streaming/online algorithms, long-memory processes, intermittent demand forecasting, and hierarchical reconciliation are all real and reachable through the public API. A handful of advertised areas are weaker than the rest of the crate — see [TODO.md](./TODO.md) "Known Issues" for specifics (most notably: split/adaptive conformal prediction code exists in the source tree but is not yet wired into `lib.rs`, so it is not reachable from outside the crate; only Markov-switching autoregression is implemented among the regime-switching models; and `VECMModel::fit` is currently a placeholder that does not run the Johansen procedure). Everything else described below has been spot-checked against `src/`.
 
 ---
+
+**0.6.8:** the Slepian tapers are exact, and the Johansen test on a window uses the right eigenvalues. Known issue: `fit` of the LSTM, Transformer and N-BEATS forecasters in `forecasting::neural` does not train. See CHANGELOG.md `[0.6.8]`.
 
 **0.6.6:** every private erf / Phi and inverse-normal approximation replaced by the exact `scirs2_core::numeric` kernels; every chi-square p-value / critical value is exact (`chi2_sf` / `chi2_isf`); Engle's ARCH-LM test existed three times and two copies computed the wrong statistic (`diagnostics::arch_test` returned R^2 instead of (n - lags)*R^2); all now share one implementation; a confidence level or alpha outside (0, 1) is rejected instead of producing a nonsensical interval. See CHANGELOG.md `[0.6.6]`.
 
@@ -27,7 +29,7 @@ Key design goals:
 
 ---
 
-## Feature List (v0.6.7)
+## Feature List (v0.6.8)
 
 ### Decomposition
 - STL (Seasonal-Trend decomposition using Loess) with robustness iterations
@@ -50,8 +52,8 @@ Key design goals:
 - **Temporal Fusion Transformer (TFT)**: multi-horizon attention-based model with variable selection, gating, and static covariate encoding
 - **N-BEATS**: neural basis expansion for interpretable time series forecasting (trend and seasonality stacks)
 - **N-HiTS**: hierarchical interpolation with multi-rate signal sampling
-- **DeepAR**: autoregressive RNN with probabilistic output (Gaussian, negative binomial) for Amazon-style probabilistic forecasting
-- **Simple neural forecast API**: common interface across all neural models
+- **DeepAR**: autoregressive RNN with probabilistic output (Gaussian)
+- **Simple neural forecast API**: common interface across all neural models. Known issue in 0.6.8: `fit` of the older `forecasting::neural` forecasters (LSTM, Transformer, N-BEATS) does not train them
 
 ### State-Space Models & Kalman Filtering
 - Kalman filter and Rauch-Tung-Striebel smoother
@@ -78,13 +80,12 @@ Key design goals:
 - Convergent cross mapping (CCM) for nonlinear causality
 - Causal discovery: PC, PC-stable, PCMCI, FCI (latent confounders)
 - Johansen trace cointegration test over a rolling window (`streaming::cointegration::StreamingCointegrationTester`); a simplified Engle-Granger residual-based check is used internally by the ECM regression fitting path
-- `VECMModel` type exists in `var_models`, but `VECMModel::fit` is currently a placeholder that does not run the Johansen estimation procedure — see Known Issues in [TODO.md](./TODO.md)
+- Vector error correction models (`var_models::VECMModel`), fitted with Johansen's procedure
 
 ### Vector Autoregressive (VAR) Models
 - VAR(p) fitting with OLS and information criterion lag selection (AIC, BIC, HQIC)
 - Impulse response functions (IRF, `VARModel::impulse_response`) and forecast error variance decomposition (FEVD, `VARModel::variance_decomposition`); bootstrap confidence bands around the IRF are not implemented
-- Granger causality block-exogeneity Wald test — real and reachable via `causality::granger_causality_test` and friends. **Caveat**: the separate convenience method `VARModel::granger_causality(&self, ...)` is currently hardcoded (`f_stat = 2.5`, `p_value = 0.05` regardless of input — comment says "Would implement proper F-test for coefficient restrictions"); use the `causality` module function instead
-- VECM for cointegrated systems
+- Granger causality: F-test of the coefficient restrictions (`VARModel::granger_causality`), and `causality::granger_causality_test` for two series
 
 ### Functional Data Analysis (FDA)
 - Functional PCA (`dimensionality_reduction::functional_pca`), including bivariate and multilevel variants
@@ -94,7 +95,6 @@ Key design goals:
 ### Hierarchical Forecasting & Reconciliation
 - Bottom-up, top-down (average historical proportions, PHA, TDA), and middle-out aggregation
 - Optimal reconciliation: MinT (trace minimisation), WLS (weighted least squares), OLS
-- Cross-temporal reconciliation for multi-frequency hierarchies
 - Evaluation with hierarchical MASE and weighted MAPE
 
 ### Conformal Prediction for Time Series (not yet exposed publicly)
@@ -111,7 +111,7 @@ Key design goals:
 
 ### Change Detection
 - PELT (Pruned Exact Linear Time) for multiple change point detection
-- Binary segmentation (greedy and exact variants)
+- Binary segmentation
 - CUSUM (cumulative sum) control charts
 - Bayesian online change point detection (BOCPD)
 - Kernel-based change detection (MMD statistics)
@@ -181,7 +181,7 @@ Key design goals:
 
 ```toml
 [dependencies]
-scirs2-series = "0.6.7"
+scirs2-series = "0.6.8"
 ```
 
 ### ARIMA Forecasting
@@ -253,9 +253,11 @@ use scirs2_series::online_algorithms::ADWINDetector;
 
 let mut detector = ADWINDetector::new(0.002); // delta parameter
 
-for &obs in &stream_of_values {
-    if detector.update(obs) {
-        println!("Concept drift detected at this point!");
+// The mean jumps from 0 to 5 after 200 values
+let values = (0..400).map(|i| if i < 200 { 0.0 } else { 5.0 } + 0.1 * (i as f64 * 1.3).sin());
+for (i, value) in values.enumerate() {
+    if detector.update(value) {
+        println!("Concept drift detected at {i}");
     }
 }
 ```
@@ -263,18 +265,17 @@ for &obs in &stream_of_values {
 ### Hierarchical Reconciliation (MinT)
 
 ```rust
-use scirs2_series::reconciliation::{SummationMatrix, MinTraceReconciliation};
+use scirs2_core::ndarray::{array, Array2};
+use scirs2_series::reconciliation::{MinTraceReconciliation, SummationMatrix};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Node 0 is the aggregate total; nodes 1 and 2 are its two bottom-level children.
-    let parents: Vec<Option<usize>> = vec![None, Some(0), Some(0)];
-    let s = SummationMatrix::from_parents(&parents)?;
+// Node 0 is the total; nodes 1 and 2 are its two children
+let s = SummationMatrix::from_parents(&[None, Some(0), Some(0)])?;
+// Forecasts for two steps, one row per node, and the residuals of 20 earlier steps
+let base = array![[100.0, 102.0], [55.0, 57.0], [40.0, 41.0]];
+let residuals = Array2::from_shape_fn((3, 20), |(i, t)| ((i * 20 + t) as f64 * 1.3).sin());
 
-    let reconciled =
-        MinTraceReconciliation::reconcile_mint_shrink(&base_forecasts, &s, &residuals)?;
-    println!("{:?}", reconciled);
-    Ok(())
-}
+let reconciled = MinTraceReconciliation::reconcile_mint_shrink(&base, &s, &residuals)?;
+println!("{reconciled:.2}"); // the total is now the sum of the children
 ```
 
 Note: split/adaptive conformal prediction intervals are not shown here because that code
@@ -295,7 +296,7 @@ Known Issues in [TODO.md](./TODO.md).
 | `neural_forecast` | TFT, N-BEATS, N-HiTS, DeepAR, simple API |
 | `state_space` | Kalman filter, EKF, UKF, structural time series |
 | `forecasting` | Naive, drift, MA, ensemble of simple methods |
-| `var_models` | VAR, impulse response, variance decomposition; `VECMModel` type is present but `fit()` is a placeholder |
+| `var_models` | VAR, impulse response, variance decomposition; VECM (Johansen) |
 | `causality` | Granger causality (incl. spectral/conditional), transfer entropy, CCM, PC/PC-stable/PCMCI/FCI causal discovery |
 | `streaming::cointegration` | Rolling-window Johansen trace cointegration test |
 | `volatility` | GARCH, EGARCH, FIGARCH, GJR-GARCH |
@@ -349,14 +350,14 @@ does not depend on `rayon`.
 "Known Issues" for several public API methods that silently return placeholder/fabricated
 results instead of panicking or erroring, which a `todo!()` grep cannot catch.
 
-Freshly measured 2026-12-08:
+Measured 2026-12-28:
 
 ```bash
-cargo nextest run -p scirs2-series               # default features: 1835 tests run, 1835 passed, 0 skipped
-cargo nextest run -p scirs2-series --all-features # all-features:     1888 tests run, 1888 passed, 0 skipped
+cargo test -p scirs2-series                # default features: 1839 passed, 0 ignored
+cargo test -p scirs2-series --all-features # all features:     1892 passed, 0 ignored
 ```
 
-Both runs: 0 failed (228 doc tests also pass). **0.6.5 update:** the formerly skipped test `out_of_core::tests::test_csv_processing` (`#[ignore]`d for an infinite-loop bug) was fixed (see [TODO.md](./TODO.md) "Status: v0.6.5") and its `#[ignore]` removed, so the crate has zero `#[ignore]`d tests.
+Both runs: 0 failed (228 documentation examples also pass). **0.6.5 update:** the formerly skipped test `out_of_core::tests::test_csv_processing` (`#[ignore]`d for an infinite-loop bug) was fixed (see [TODO.md](./TODO.md) "Status: v0.6.5") and its `#[ignore]` removed, so the crate has zero `#[ignore]`d tests.
 
 ---
 

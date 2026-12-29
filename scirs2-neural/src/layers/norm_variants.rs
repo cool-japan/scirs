@@ -9,7 +9,7 @@
 //! - **Weight Normalization** (Salimans & Kingma, 2016): Reparameterizes weights.
 
 use crate::error::{NeuralError, Result};
-use crate::layers::Layer;
+use crate::layers::{replace_params, Layer};
 use scirs2_core::ndarray::{Array, IxDyn, ScalarOperand};
 use scirs2_core::numeric::{Float, NumAssign};
 use scirs2_core::random::{Rng, RngExt};
@@ -248,16 +248,26 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Layer
         self.d_model
     }
 
+    fn gradients(&self) -> Vec<Array<F, IxDyn>> {
+        read_gradients(&[&self.dgamma])
+    }
+
     fn params(&self) -> Vec<Array<F, IxDyn>> {
         vec![self.gamma.clone()]
     }
 
     fn set_params(&mut self, params: &[Array<F, IxDyn>]) -> Result<()> {
-        if let Some(p) = params.first() {
-            self.gamma = p.clone();
-        }
-        Ok(())
+        replace_params(&mut [&mut self.gamma], params)
     }
+}
+
+/// Copies of gradients that are behind locks
+fn read_gradients<F: Float>(gradients: &[&RwLock<Array<F, IxDyn>>]) -> Vec<Array<F, IxDyn>> {
+    let copy = |g: &&RwLock<Array<F, IxDyn>>| match g.read() {
+        Ok(gradient) => gradient.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
+    gradients.iter().map(copy).collect()
 }
 
 // ===========================================================================
@@ -665,18 +675,16 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Layer
         2 * self.num_channels
     }
 
+    fn gradients(&self) -> Vec<Array<F, IxDyn>> {
+        read_gradients(&[&self.dgamma, &self.dbeta])
+    }
+
     fn params(&self) -> Vec<Array<F, IxDyn>> {
         vec![self.gamma.clone(), self.beta.clone()]
     }
 
     fn set_params(&mut self, params: &[Array<F, IxDyn>]) -> Result<()> {
-        if params.len() >= 2 {
-            self.gamma = params[0].clone();
-            self.beta = params[1].clone();
-        } else if params.len() == 1 {
-            self.gamma = params[0].clone();
-        }
-        Ok(())
+        replace_params(&mut [&mut self.gamma, &mut self.beta], params)
     }
 }
 
@@ -961,6 +969,14 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Layer
         }
     }
 
+    fn gradients(&self) -> Vec<Array<F, IxDyn>> {
+        if self.affine {
+            read_gradients(&[&self.dgamma, &self.dbeta])
+        } else {
+            Vec::new()
+        }
+    }
+
     fn params(&self) -> Vec<Array<F, IxDyn>> {
         let mut p = Vec::new();
         if let Some(ref g) = self.gamma {
@@ -973,11 +989,11 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Layer
     }
 
     fn set_params(&mut self, params: &[Array<F, IxDyn>]) -> Result<()> {
-        if self.affine && params.len() >= 2 {
-            self.gamma = Some(params[0].clone());
-            self.beta = Some(params[1].clone());
-        }
-        Ok(())
+        let mut own: Vec<_> = [&mut self.gamma, &mut self.beta]
+            .into_iter()
+            .flatten()
+            .collect();
+        replace_params(&mut own, params)
     }
 }
 
@@ -1323,17 +1339,16 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Layer
         + self.out_features // bias
     }
 
+    fn gradients(&self) -> Vec<Array<F, IxDyn>> {
+        read_gradients(&[&self.dv, &self.dg, &self.dbias])
+    }
+
     fn params(&self) -> Vec<Array<F, IxDyn>> {
         vec![self.v.clone(), self.g.clone(), self.bias.clone()]
     }
 
     fn set_params(&mut self, params: &[Array<F, IxDyn>]) -> Result<()> {
-        if params.len() >= 3 {
-            self.v = params[0].clone();
-            self.g = params[1].clone();
-            self.bias = params[2].clone();
-        }
-        Ok(())
+        replace_params(&mut [&mut self.v, &mut self.g, &mut self.bias], params)
     }
 }
 

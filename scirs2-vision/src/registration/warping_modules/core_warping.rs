@@ -776,15 +776,15 @@ fn generate_clamp_boundary_code() -> String {
 #[allow(dead_code)]
 pub fn invert_3x3_matrix(matrix: &TransformMatrix) -> Result<TransformMatrix> {
     let m = matrix;
-    let det = m[[0, 0]] * (m[[1, 1]] * m[[2, 2]] - m[[1, 2]] * m[[2, 1]])
-        - m[[0, 1]] * (m[[1, 0]] * m[[2, 2]] - m[[1, 2]] * m[[2, 0]])
-        + m[[0, 2]] * (m[[1, 0]] * m[[2, 1]] - m[[1, 1]] * m[[2, 0]]);
-
-    if det.abs() < 1e-10 {
+    let Some(det) = scirs2_core::numeric::small_matrix::det3([
+        [m[[0, 0]], m[[0, 1]], m[[0, 2]]],
+        [m[[1, 0]], m[[1, 1]], m[[1, 2]]],
+        [m[[2, 0]], m[[2, 1]], m[[2, 2]]],
+    ]) else {
         return Err(VisionError::OperationError(
             "Matrix is singular".to_string(),
         ));
-    }
+    };
 
     let inv_det = 1.0 / det;
 

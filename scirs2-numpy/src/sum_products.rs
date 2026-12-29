@@ -32,7 +32,7 @@ impl<'a, 'py, T> ArrayOrScalar<'a, 'py, T> for T where T: Element + FromPyObject
 ///
 /// ```
 /// use pyo3::Python;
-/// use numpy::{inner, pyarray, PyArray0};
+/// use scirs2_numpy::{inner, pyarray, PyArray0};
 ///
 /// Python::attach(|py| {
 ///     let vector = pyarray![py, 1.0, 2.0, 3.0];
@@ -45,8 +45,8 @@ impl<'a, 'py, T> ArrayOrScalar<'a, 'py, T> for T where T: Element + FromPyObject
 ///
 /// ```
 /// use pyo3::{Python, Bound};
-/// use numpy::prelude::*;
-/// use numpy::{inner, pyarray, PyArray0};
+/// use scirs2_numpy::prelude::*;
+/// use scirs2_numpy::{inner, pyarray, PyArray0};
 ///
 /// Python::attach(|py| {
 ///     let vector = pyarray![py, 1, 2, 3];
@@ -85,7 +85,7 @@ where
 /// ```
 /// use pyo3::{Python, Bound};
 /// use ndarray::array;
-/// use numpy::{dot, pyarray, PyArray2, PyArrayMethods};
+/// use scirs2_numpy::{dot, pyarray, PyArray2, PyArrayMethods};
 ///
 /// Python::attach(|py| {
 ///     let matrix = pyarray![py, [1, 0], [0, 1]];
@@ -104,7 +104,7 @@ where
 ///
 /// ```
 /// use pyo3::Python;
-/// use numpy::{dot, pyarray, PyArray0};
+/// use scirs2_numpy::{dot, pyarray, PyArray0};
 ///
 /// Python::attach(|py| {
 ///     let vector = pyarray![py, 1.0, 2.0, 3.0];
@@ -175,7 +175,7 @@ where
 /// ```
 /// use pyo3::{Python, Bound};
 /// use ndarray::array;
-/// use numpy::{einsum, pyarray, PyArray, PyArray2, PyArrayMethods};
+/// use scirs2_numpy::{einsum, pyarray, PyArray, PyArray2, PyArrayMethods};
 ///
 /// Python::attach(|py| {
 ///     let tensor = PyArray::arange(py, 0, 2 * 3 * 4, 1).reshape([2, 3, 4]).expect("Operation failed");

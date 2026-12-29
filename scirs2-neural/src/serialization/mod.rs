@@ -259,7 +259,7 @@ fn serialize_model<
             let config = LayerConfig::Dense(DenseConfig {
                 input_dim: dense.input_dim(),
                 output_dim: dense.output_dim(),
-                activation: None, // Dense::activation_name() not available
+                activation: dense.activation_name().map(String::from),
             });
             layers.push(config);
             let layer_params_owned = dense.get_parameters();

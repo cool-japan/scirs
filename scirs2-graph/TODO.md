@@ -1,10 +1,12 @@
 # scirs2-graph TODO
 
-## Status: v0.6.7 (released 2026-12-26)
+## Status: v0.6.8 (released 2026-12-29)
+
+**0.6.8:** communicability and subgraph centrality use the exponential of `scirs2-core` (error 8e-8 before), and the frequencies of graph signals are right. See CHANGELOG.md `[0.6.8]`.
+
+Test suite (`cargo test -p scirs2-graph`, 2026-12-28, 0 failed): 1446 passed / 6 ignored with default features; 1508 passed / 6 ignored with `--all-features`; 74 documentation examples pass.
 
 **0.6.7:** no crate-specific source changes shipped in this release (only workspace-level dependency upgrades); the content below remains accurate.
-
-Test suite (`cargo nextest`, 2026-12-26, 0 failed): 1444 passed / 6 skipped with default features; 1506 passed / 6 skipped with `--all-features`.
 
 **0.6.6:** compiles for 32-bit targets such as `wasm32-unknown-unknown` (the label-propagation LCG in `social.rs` now runs in `u64`: bit-identical on 64-bit targets and the same permutation on every target); `RealTimeMemoryProfiler::is_available()` reports whether real process-memory data can be sampled, adapted to sysinfo 0.40 and wgpu 31. See CHANGELOG.md `[0.6.6]`.
 

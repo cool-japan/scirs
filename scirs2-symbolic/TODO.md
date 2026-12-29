@@ -8,11 +8,13 @@ This file tracks every work item from v0.4.4 onward. The item template (Why / De
 
 ---
 
-## Test status as of 2026-12-08 (v0.6.6)
+## Test status as of 2026-12-28 (v0.6.8)
+
+**0.6.8:** `expm_2x2` works for constant matrices with complex or equal eigenvalues. See CHANGELOG.md `[0.6.8]`.
 
 **0.6.6:** now compiles for `wasm32-unknown-unknown` (`ahash` reaches `getrandom 0.3`, whose `wasm_js` feature a target-gated dependency now enables); adapted to wgpu 31; the `wasm/` crate manifest version is 0.6.6. See CHANGELOG.md `[0.6.6]`.
 
-scirs2-symbolic's own test suite (2026-12-08, `cargo nextest`): 947 tests pass with default features, 1058 with `--all-features`, 0 failed; 55 doc tests pass.
+Test suite (`cargo test -p scirs2-symbolic`, 2026-12-28, 0 failed): 949 passed / 0 ignored with default features; 1060 passed / 0 ignored with `--all-features`; 55 documentation examples pass.
 
 ## Test status as of 2026-07-27 (v0.6.3)
 

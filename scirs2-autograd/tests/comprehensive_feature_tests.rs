@@ -222,123 +222,12 @@ mod broadcasting_tests {
             assert_eq!(result_array.shape(), &[2, 3]);
         });
     }
-
-    #[test]
-    fn test_broadcast_cache() {
-        // Test cache operations
-        T::clear_broadcast_cache();
-        let (size_, _) = T::get_broadcast_cache_stats();
-        assert_eq!(size_, 0);
-
-        // After some operations, cache should have entries
-        let leftshape = vec![2, 3];
-        let rightshape = vec![2, 3];
-        let _ = T::analyze_broadcast(&leftshape, &rightshape).expect("Test: operation failed");
-
-        let (size_, _) = T::get_broadcast_cache_stats();
-        assert!(size_ > 0);
-    }
 }
 
 /// Test memory optimization features
 #[cfg(test)]
 mod memory_optimization_tests {
     use super::*;
-
-    #[test]
-    fn test_memory_pool_operations() {
-        // First clear any existing state
-        T::clear_memory_pool();
-
-        // Configure memory pool
-        T::configure_memory_pool(8, 50 * 1024 * 1024);
-        T::set_memory_pool_enabled(true);
-
-        // Get a buffer from the pool
-        let buffer = T::get_pooled_buffer(1024);
-        assert_eq!(buffer.len(), 1024);
-
-        // Return buffer to pool
-        T::return_pooled_buffer(buffer);
-
-        // Check pool stats
-        let stats = T::get_memory_pool_stats();
-        assert!(stats.enabled);
-
-        // Clear pool
-        T::clear_memory_pool();
-    }
-
-    #[test]
-    fn test_memory_tracking() {
-        // First disable and reset to ensure clean state
-        T::disable_memory_tracking();
-        T::reset_memory_tracking();
-
-        // Enable memory tracking
-        T::enable_memory_tracking();
-
-        // Verify it's enabled immediately after enabling
-        let initial_stats = T::get_memory_tracking_stats();
-        assert!(
-            initial_stats.enabled,
-            "Memory tracking should be enabled after calling enable_memory_tracking()"
-        );
-
-        // Perform some operations that would be tracked
-        ag::run(|ctx: &mut ag::Context<'_, f32>| {
-            let a = T::ones(
-                &T::convert_to_tensor(
-                    Array::from_shape_vec(IxDyn(&[2]), vec![100.0, 100.0])
-                        .expect("Test: operation failed"),
-                    ctx,
-                ),
-                ctx,
-            );
-            let b = T::ones(
-                &T::convert_to_tensor(
-                    Array::from_shape_vec(IxDyn(&[2]), vec![100.0, 100.0])
-                        .expect("Test: operation failed"),
-                    ctx,
-                ),
-                ctx,
-            );
-            let _result = T::inplace_add(&a, &b);
-        });
-
-        // Check tracking stats again
-        let stats = T::get_memory_tracking_stats();
-        assert!(
-            stats.enabled,
-            "Memory tracking should still be enabled after operations"
-        );
-
-        // Reset tracking
-        T::reset_memory_tracking();
-        T::disable_memory_tracking();
-    }
-
-    #[test]
-    fn test_memory_optimizer() {
-        // Test memory optimizer sessions
-        T::MemoryOptimizer::start_session();
-
-        // Perform some operations
-        ag::run(|ctx: &mut ag::Context<'_, f32>| {
-            let a = T::efficient_zeros(&[10, 10], ctx);
-            let b = T::efficient_ones(&[10, 10], ctx);
-            let _result = T::inplace_mul(&a, &b);
-        });
-
-        let (tracking_stats, pool_stats) = T::MemoryOptimizer::end_session();
-
-        // Should have some statistics
-        assert!(tracking_stats.enabled || pool_stats.enabled);
-
-        // Clean up after the test
-        T::disable_memory_tracking();
-        T::reset_memory_tracking();
-    }
 
     #[test]
     fn test_inplace_operations() {
@@ -952,37 +841,5 @@ mod stress_tests {
                 assert!((val - 1.0_f32).abs() < 1e-6_f32);
             }
         });
-    }
-
-    #[test]
-    fn test_memory_pool_with_many_operations() {
-        // Enable memory pool
-        T::set_memory_pool_enabled(true);
-        T::enable_memory_tracking();
-
-        ag::run(|ctx: &mut ag::Context<'_, f32>| {
-            // Perform many operations that would benefit from memory pooling
-            for i in 0..10 {
-                let size = 100 + i * 10;
-                let a = T::efficient_zeros(&[size], ctx);
-                let b = T::efficient_ones(&[size], ctx);
-                let _result = T::inplace_add(&a, &b);
-            }
-        });
-
-        // Check that memory pool was used
-        let pool_stats = T::get_memory_pool_stats();
-        let tracking_stats = T::get_memory_tracking_stats();
-
-        // Should have some memory tracking activity
-        println!(
-            "Total memory allocations: {:?}",
-            tracking_stats.total_allocations
-        );
-        println!("Pool stats: {:?}", pool_stats);
-
-        // Cleanup
-        T::disable_memory_tracking();
-        T::reset_memory_tracking();
     }
 }

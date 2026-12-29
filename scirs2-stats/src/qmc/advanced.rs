@@ -7,10 +7,12 @@ use crate::error::{StatsError, StatsResult as Result};
 use crate::error_handling_v2::ErrorCode;
 use crate::unified_error_handling::global_error_handler;
 use scirs2_core::ndarray::{Array1, Array2};
-use scirs2_core::random::{rngs::StdRng, Rng, RngExt, SeedableRng};
+use scirs2_core::random::digital_net::DigitalNet;
+use scirs2_core::random::qmc::{digits_in_base, FaureGenerator, HaltonGenerator, QmcError};
+use scirs2_core::random::radical_inverse::RadicalInverse;
+use scirs2_core::random::{rngs::StdRng, RngExt, SeedableRng};
 use scirs2_core::validation::*;
-use statrs::statistics::Statistics;
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 /// Advanced QMC sequence types
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -36,13 +38,16 @@ pub struct StratifiedSamplingConfig {
     pub strata_per_dimension: usize,
     /// Sampling method within each stratum
     pub intra_stratum_method: IntraStratumMethod,
-    /// Whether to use proportional allocation
+    /// Whether to use proportional allocation. The strata have equal volumes, so
+    /// that the proportional and the equal allocation are the same.
     pub proportional_allocation: bool,
-    /// Minimum samples per stratum
+    /// Minimum samples per stratum. Without effect: every stratum gets
+    /// `n / strata` samples, and randomly drawn strata get one more.
     pub min_samples_per_stratum: usize,
-    /// Enable adaptive refinement
+    /// Reserved for an adaptive refinement, which needs the function that is
+    /// integrated; [`StratifiedSampler::generate`] does not refine
     pub adaptive_refinement: bool,
-    /// Refinement criterion threshold
+    /// Reserved for the adaptive refinement
     pub refinement_threshold: f64,
 }
 
@@ -53,9 +58,10 @@ pub enum IntraStratumMethod {
     Random,
     /// Centroid of the stratum
     Centroid,
-    /// QMC sequence within stratum
+    /// Randomised QMC sequence within stratum
     QMC(QMCSequenceType),
-    /// Antithetic sampling
+    /// Antithetic sampling: every second point of a stratum is the mirror image
+    /// of the one before it
     Antithetic,
 }
 
@@ -73,98 +79,33 @@ impl Default for StratifiedSamplingConfig {
 }
 
 /// Advanced QMC sequence generator
+///
+/// * `Sobol`: Sobol' sequence in the order of the Gray code; with `scramble`, a
+///   random linear scramble and a random digital shift.
+/// * `Niederreiter`: Niederreiter sequence in base 2; scrambled like `Sobol`.
+/// * `Halton`: Halton sequence; with `scramble`, an independent random
+///   permutation for each digit.
+/// * `GeneralizedHalton`: Halton sequence whose digits are multiplied by a fixed
+///   factor per base, which breaks the correlation between coordinates with
+///   large bases; scrambled like `Halton`.
+/// * `Faure`: Faure sequence in the smallest prime base that is not less than the
+///   dimension; with `scramble`, a random digital shift.
+/// * `OptimalLHS`: Latin hypercube sample with one point in each of the `n`
+///   intervals of each coordinate, improved by exchanges that make its centred
+///   discrepancy smaller. It is always random. A sample belongs to one number of
+///   points, so that [`AdvancedQMCGenerator::next_point`] is an error for it.
 pub struct AdvancedQMCGenerator {
-    sequence_type: QMCSequenceType,
     dimension: usize,
-    scramble: bool,
-    seed: Option<u64>,
     current_index: usize,
     generator_state: QMCGeneratorState,
 }
 
 /// Internal state for different QMC generators
-#[derive(Debug)]
 enum QMCGeneratorState {
-    Sobol(SobolState),
-    Halton(HaltonState),
-    Niederreiter(NiederreiterState),
-    Faure(FaureState),
-    GeneralizedHalton(GeneralizedHaltonState),
-    OptimalLHS(OptimalLHSState),
-}
-
-#[derive(Debug)]
-struct SobolState {
-    direction_numbers: Vec<Vec<u64>>,
-    #[allow(dead_code)]
-    scramble_matrices: Option<Vec<Array2<u32>>>,
-}
-
-impl SobolState {
-    /// Create a new SobolState with proper initialization
-    pub fn new(dimension: usize) -> Result<Self> {
-        let direction_numbers = Self::init_direction_numbers(dimension)?;
-        Ok(Self {
-            direction_numbers,
-            scramble_matrices: None,
-        })
-    }
-
-    /// Initialize direction numbers for given dimension
-    fn init_direction_numbers(dimension: usize) -> Result<Vec<Vec<u64>>> {
-        let mut direction_numbers = vec![vec![0u64; 32]; dimension];
-
-        // First dimension (standard powers of 2)
-        for i in 0..32 {
-            direction_numbers[0][i] = 1u64 << (63 - i);
-        }
-
-        // Additional dimensions with improved initialization
-        for dim in 1..dimension {
-            for i in 0..32 {
-                direction_numbers[dim][i] = 1u64 << (63 - i);
-            }
-        }
-
-        Ok(direction_numbers)
-    }
-}
-
-#[derive(Debug)]
-struct HaltonState {
-    bases: Vec<u32>,
-    #[allow(dead_code)]
-    permutations: Option<Vec<Vec<u32>>>,
-}
-
-#[derive(Debug)]
-struct NiederreiterState {
-    generating_matrices: Vec<Array2<u32>>,
-    #[allow(dead_code)]
-    polynomial_coefficients: Vec<Vec<u32>>,
-}
-
-#[derive(Debug)]
-struct FaureState {
-    base: u32,
-    #[allow(dead_code)]
-    permutation_matrices: Vec<Array2<u32>>,
-}
-
-#[derive(Debug)]
-struct GeneralizedHaltonState {
-    bases: Vec<u32>,
-    #[allow(dead_code)]
-    leap_values: Vec<usize>,
-    #[allow(dead_code)]
-    generalized_permutations: Vec<Vec<u32>>,
-}
-
-#[derive(Debug)]
-struct OptimalLHSState {
-    rng: StdRng,
-    #[allow(dead_code)]
-    correlation_matrix: Option<Array2<f64>>,
+    Net(DigitalNet),
+    Halton(RadicalInverse),
+    Faure(FaureGenerator, Vec<Vec<u32>>),
+    OptimalLHS(Box<StdRng>),
 }
 
 impl AdvancedQMCGenerator {
@@ -213,32 +154,49 @@ impl AdvancedQMCGenerator {
                 .error);
         }
 
+        let mut rng = generator_from_seed(seed);
+        let net = |net: std::result::Result<DigitalNet, QmcError>, rng: &mut StdRng| {
+            let mut net = net.map_err(|e| StatsError::InvalidArgument(e.to_string()))?;
+            if scramble {
+                net.scramble(rng);
+            }
+            Ok::<_, StatsError>(QMCGeneratorState::Net(net))
+        };
+        let primes = || HaltonGenerator::generate_primes(dimension);
         let generator_state = match sequence_type {
-            QMCSequenceType::Sobol => {
-                QMCGeneratorState::Sobol(Self::init_sobol_state(dimension, scramble, seed)?)
-            }
-            QMCSequenceType::Halton => {
-                QMCGeneratorState::Halton(Self::init_halton_state(dimension, scramble, seed)?)
-            }
+            QMCSequenceType::Sobol => net(DigitalNet::sobol(dimension), &mut rng)?,
             QMCSequenceType::Niederreiter => {
-                QMCGeneratorState::Niederreiter(Self::init_niederreiter_state(dimension, seed)?)
+                net(DigitalNet::niederreiter(dimension, true), &mut rng)?
+            }
+            QMCSequenceType::Halton | QMCSequenceType::GeneralizedHalton if scramble => {
+                QMCGeneratorState::Halton(RadicalInverse::scrambled(primes(), &mut rng))
+            }
+            QMCSequenceType::Halton => QMCGeneratorState::Halton(RadicalInverse::plain(primes())),
+            QMCSequenceType::GeneralizedHalton => {
+                QMCGeneratorState::Halton(RadicalInverse::multiplied(primes()))
             }
             QMCSequenceType::Faure => {
-                QMCGeneratorState::Faure(Self::init_faure_state(dimension, seed)?)
+                let faure = FaureGenerator::dimension(dimension)
+                    .map_err(|e| StatsError::InvalidArgument(e.to_string()))?;
+                let shift = if scramble {
+                    let digits = (53.0 / f64::from(faure.base()).log2()).ceil() as usize;
+                    (0..dimension)
+                        .map(|_| {
+                            (0..digits)
+                                .map(|_| rng.random_range(0..faure.base()))
+                                .collect()
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                QMCGeneratorState::Faure(faure, shift)
             }
-            QMCSequenceType::GeneralizedHalton => QMCGeneratorState::GeneralizedHalton(
-                Self::init_generalized_halton_state(dimension, seed)?,
-            ),
-            QMCSequenceType::OptimalLHS => {
-                QMCGeneratorState::OptimalLHS(Self::init_optimal_lhs_state(dimension, seed)?)
-            }
+            QMCSequenceType::OptimalLHS => QMCGeneratorState::OptimalLHS(Box::new(rng)),
         };
 
         Ok(Self {
-            sequence_type,
             dimension,
-            scramble,
-            seed,
             current_index: 0,
             generator_state,
         })
@@ -248,770 +206,129 @@ impl AdvancedQMCGenerator {
     pub fn generate(&mut self, n: usize) -> Result<Array2<f64>> {
         check_positive(n, "n")?;
 
-        let mut samples = Array2::zeros((n, self.dimension));
-
-        for i in 0..n {
-            let point = self.next_point()?;
-            for (j, &val) in point.iter().enumerate() {
-                samples[[i, j]] = val;
-            }
+        if let QMCGeneratorState::OptimalLHS(rng) = &mut self.generator_state {
+            return Ok(optimized_latin_hypercube(n, self.dimension, rng));
         }
 
+        let mut samples = Array2::zeros((n, self.dimension));
+        for mut row in samples.rows_mut() {
+            row.assign(&self.next_point()?);
+        }
         Ok(samples)
     }
 
     /// Get the next point in the sequence
+    ///
+    /// # Errors
+    ///
+    /// For `OptimalLHS`, which has no sequence of points: use
+    /// [`AdvancedQMCGenerator::generate`].
     pub fn next_point(&mut self) -> Result<Array1<f64>> {
-        use std::mem;
-
-        // Take ownership of generator_state to avoid borrowing conflicts
-        let mut temp_state = mem::replace(
-            &mut self.generator_state,
-            QMCGeneratorState::Sobol(SobolState::new(1).expect("Operation failed")),
-        );
-
-        let point = match &mut temp_state {
-            QMCGeneratorState::Sobol(state) => {
-                Self::next_sobol_point_static(self.dimension, self.current_index, state)?
+        let index = self.current_index as u64;
+        let point = match &self.generator_state {
+            QMCGeneratorState::Net(net) => Array1::from_vec(net.gray_point(index)),
+            QMCGeneratorState::Halton(digits) => Array1::from_vec(digits.point(index)),
+            QMCGeneratorState::Faure(faure, shift) if shift.is_empty() => {
+                Array1::from_vec(faure.point_at(index))
             }
-            QMCGeneratorState::Halton(state) => {
-                Self::next_halton_point_static(self.dimension, self.current_index, state)?
+            QMCGeneratorState::Faure(faure, shift) => {
+                let base = faure.base();
+                faure
+                    .digits_at(index)
+                    .iter_mut()
+                    .zip(shift)
+                    .map(|(digits, shift)| {
+                        digits.resize(digits.len().max(shift.len()), 0);
+                        for (digit, add) in digits.iter_mut().zip(shift) {
+                            *digit = (*digit + add) % base;
+                        }
+                        digits_in_base(digits, base)
+                    })
+                    .collect()
             }
-            QMCGeneratorState::Niederreiter(state) => {
-                Self::next_niederreiter_point_static(self.dimension, self.current_index, state)?
-            }
-            QMCGeneratorState::Faure(state) => {
-                Self::next_faure_point_static(self.dimension, self.current_index, state)?
-            }
-            QMCGeneratorState::GeneralizedHalton(state) => {
-                Self::next_generalized_halton_point_static(
-                    self.dimension,
-                    self.current_index,
-                    state,
-                )?
-            }
-            QMCGeneratorState::OptimalLHS(state) => {
-                Self::next_optimal_lhs_point_static(self.dimension, self.current_index, state)?
+            QMCGeneratorState::OptimalLHS(_) => {
+                return Err(StatsError::InvalidArgument(
+                    "a Latin hypercube sample has no next point: its intervals depend on the \
+                     number of points; use generate(n)"
+                        .to_string(),
+                ))
             }
         };
-
-        // Put the state back
-        self.generator_state = temp_state;
         self.current_index += 1;
         Ok(point)
     }
+}
 
-    /// Initialize Sobol state (enhanced version)
-    fn init_sobol_state(
-        _dimension: usize,
-        scramble: bool,
-        seed: Option<u64>,
-    ) -> Result<SobolState> {
-        // Use Joe-Kuo direction numbers for better quality
-        let direction_numbers = Self::load_joe_kuo_direction_numbers(_dimension)?;
+fn generator_from_seed(seed: Option<u64>) -> StdRng {
+    match seed {
+        Some(s) => StdRng::seed_from_u64(s),
+        None => StdRng::from_rng(&mut scirs2_core::random::thread_rng()),
+    }
+}
 
-        let scramble_matrices = if scramble {
-            Some(Self::generate_digital_shift_matrices(_dimension, seed)?)
-        } else {
-            None
-        };
-
-        Ok(SobolState {
-            direction_numbers,
-            scramble_matrices,
-        })
+/// Latin hypercube sample, improved by random exchanges
+///
+/// An exchange of one coordinate between two points keeps the Latin hypercube.
+/// It is kept if the centred discrepancy (Hickernell 1998) becomes smaller. The
+/// number of attempts is limited to about `5 10^6 / (n d)`.
+fn optimized_latin_hypercube(n: usize, d: usize, rng: &mut StdRng) -> Array2<f64> {
+    let mut sample = Array2::zeros((n, d));
+    for mut column in sample.columns_mut() {
+        let mut intervals: Vec<usize> = (0..n).collect();
+        for i in (1..n).rev() {
+            intervals.swap(i, rng.random_range(0..=i));
+        }
+        for (value, interval) in column.iter_mut().zip(intervals) {
+            let value_in_interval = (interval as f64 + rng.random::<f64>()) / n as f64;
+            // Rounding may reach the end of the interval.
+            *value = value_in_interval.min(1.0 - f64::EPSILON / 2.0);
+        }
+    }
+    if n < 2 || d < 2 {
+        return sample;
     }
 
-    /// Initialize Halton state (standard)
-    fn init_halton_state(
-        dimension: usize,
-        scramble: bool,
-        seed: Option<u64>,
-    ) -> Result<HaltonState> {
-        let bases = Self::first_primes(dimension)?;
-
-        let permutations = if scramble {
-            Some(Self::generate_faure_tezuka_permutations(&bases, seed)?)
-        } else {
-            None
-        };
-
-        Ok(HaltonState {
-            bases,
-            permutations,
-        })
-    }
-
-    /// Initialize Niederreiter state
-    fn init_niederreiter_state(dimension: usize, seed: Option<u64>) -> Result<NiederreiterState> {
-        let generating_matrices = Self::generate_niederreiter_matrices(dimension, true)?;
-        let polynomial_coefficients = Self::get_primitive_polynomials(dimension)?;
-
-        Ok(NiederreiterState {
-            generating_matrices,
-            polynomial_coefficients,
-        })
-    }
-
-    /// Initialize Faure state
-    fn init_faure_state(dimension: usize, seed: Option<u64>) -> Result<FaureState> {
-        let base = Self::smallest_prime_geq(dimension as u32)?;
-        let permutation_matrices = Self::generate_faure_permutations(dimension, base, seed)?;
-
-        Ok(FaureState {
-            base,
-            permutation_matrices,
-        })
-    }
-
-    /// Initialize Generalized Halton state
-    fn init_generalized_halton_state(
-        dimension: usize,
-        seed: Option<u64>,
-    ) -> Result<GeneralizedHaltonState> {
-        let bases = Self::first_primes(dimension)?;
-        let leap_values = Self::compute_optimal_leap_values(&bases);
-        let generalized_permutations = Self::generate_generalized_permutations(&bases, seed)?;
-
-        Ok(GeneralizedHaltonState {
-            bases,
-            leap_values,
-            generalized_permutations,
-        })
-    }
-
-    /// Initialize Optimal LHS state
-    fn init_optimal_lhs_state(dimension: usize, seed: Option<u64>) -> Result<OptimalLHSState> {
-        let rng = match seed {
-            Some(s) => StdRng::seed_from_u64(s),
-            None => StdRng::from_rng(&mut scirs2_core::random::thread_rng()),
-        };
-
-        Ok(OptimalLHSState {
-            rng,
-            correlation_matrix: None,
-        })
-    }
-
-    /// Generate next Sobol point (enhanced)
-    fn next_sobol_point_static(
-        dimension: usize,
-        current_index: usize,
-        state: &SobolState,
-    ) -> Result<Array1<f64>> {
-        let mut point = Array1::zeros(dimension);
-
-        for dim in 0..dimension {
-            let mut result = 0u64;
-            let _index = current_index;
-
-            // Apply Gray code ordering for better uniformity
-            let gray_code = _index ^ (_index >> 1);
-
-            for bit in 0..32 {
-                if (gray_code >> bit) & 1 == 1 {
-                    result ^= state.direction_numbers[dim][bit];
+    // Terms of the squared centred discrepancy that contain the points i or j
+    let terms = |sample: &Array2<f64>, i: usize, j: usize| {
+        let count = n as f64;
+        let mut sum = 0.0;
+        for p in [i, j] {
+            let mut single = 1.0;
+            for &x in sample.row(p) {
+                let a = (x - 0.5).abs();
+                single *= 1.0 + 0.5 * a - 0.5 * a * a;
+            }
+            sum -= 2.0 / count * single;
+            for q in 0..n {
+                if p == j && q == i {
+                    continue;
                 }
-            }
-
-            // Apply digital scrambling if enabled
-            if let Some(ref matrices) = state.scramble_matrices {
-                result = Self::apply_digital_shift(result, &matrices[dim]);
-            }
-
-            // Direction numbers are packed with the top bit at 2^63 (see
-            // init_direction_numbers / load_joe_kuo_direction_numbers), so the
-            // accumulated word spans the full 64 bits and must be normalized
-            // by 2^64, not 2^32 — dividing by 2^32 left every sample scaled up
-            // by 2^31 (e.g. the second Gray-code point returned ~2.1e9).
-            point[dim] = result as f64 / 2.0_f64.powi(64);
-        }
-
-        Ok(point)
-    }
-
-    /// Generate next Halton point
-    fn next_halton_point_static(
-        dimension: usize,
-        current_index: usize,
-        state: &HaltonState,
-    ) -> Result<Array1<f64>> {
-        let mut point = Array1::zeros(dimension);
-
-        for dim in 0..dimension {
-            let base = state.bases[dim];
-            let value = if let Some(ref perms) = state.permutations {
-                Self::scrambled_radical_inverse(current_index, base, &perms[dim])?
-            } else {
-                Self::radical_inverse(current_index, base)?
-            };
-            point[dim] = value;
-        }
-
-        Ok(point)
-    }
-
-    /// Generate next Niederreiter point
-    fn next_niederreiter_point_static(
-        dimension: usize,
-        current_index: usize,
-        state: &NiederreiterState,
-    ) -> Result<Array1<f64>> {
-        Ok(Self::niederreiter_point_from_matrices(
-            dimension,
-            current_index,
-            &state.generating_matrices,
-        ))
-    }
-
-    /// Compute a single point of a base-2 digital net from a set of
-    /// per-dimension 32x32 GF(2) generating matrices (as produced by
-    /// `generate_niederreiter_matrices`).
-    ///
-    /// `pub(crate)` so `qmc::enhanced_sequences`'s `Niederreiter` and
-    /// `DigitalNet` variants can reuse this real construction directly
-    /// instead of the per-dimension `radical_inverse` stand-in they used
-    /// before (which never looked at any generating matrix at all and was
-    /// mathematically a Halton sequence mislabeled as "Niederreiter").
-    pub(crate) fn niederreiter_point_from_matrices(
-        dimension: usize,
-        index: usize,
-        matrices: &[Array2<u32>],
-    ) -> Array1<f64> {
-        let mut point = Array1::zeros(dimension);
-
-        for (dim, matrix) in matrices.iter().enumerate().take(dimension) {
-            let mut result = 0u32;
-            let mut _index = index;
-
-            for i in 0..32 {
-                if _index & 1 == 1 {
-                    // XOR in row i of the generating matrix as a bit-packed
-                    // word, not as 32 separate {0,1} scalars — XORing
-                    // unpacked scalars collapses to a single parity bit,
-                    // making every generated point 0 or 1. Column j maps to
-                    // output bit (31-j): low-order index bits (which flip
-                    // most often) must land on the *high* output bits or
-                    // consecutive points barely move (e.g. index 0..49 would
-                    // all map near 0.0 instead of spreading across [0,1)) —
-                    // the same digit-reversal every radical-inverse/Sobol
-                    // construction relies on for low discrepancy.
-                    for j in 0..32 {
-                        result ^= matrix[[i, j]] << (31 - j);
-                    }
+                let mut pair = 1.0;
+                for (&x, &y) in sample.row(p).iter().zip(sample.row(q)) {
+                    pair *= 1.0 + 0.5 * ((x - 0.5).abs() + (y - 0.5).abs() - (x - y).abs());
                 }
-                _index >>= 1;
-                if _index == 0 {
-                    break;
-                }
-            }
-
-            point[dim] = result as f64 / (1u64 << 32) as f64;
-        }
-
-        point
-    }
-
-    /// Generate next Faure point
-    fn next_faure_point_static(
-        dimension: usize,
-        current_index: usize,
-        state: &FaureState,
-    ) -> Result<Array1<f64>> {
-        let mut point = Array1::zeros(dimension);
-        let base = state.base;
-
-        // Generate base sequence
-        let base_value = Self::radical_inverse(current_index, base)?;
-        point[0] = base_value;
-
-        // Generate other dimensions using powers of the base value
-        for dim in 1..dimension {
-            let power = (dim as f64 * base_value).fract();
-            point[dim] = power;
-        }
-
-        Ok(point)
-    }
-
-    /// Generate next Generalized Halton point
-    fn next_generalized_halton_point_static(
-        dimension: usize,
-        current_index: usize,
-        state: &GeneralizedHaltonState,
-    ) -> Result<Array1<f64>> {
-        let mut point = Array1::zeros(dimension);
-
-        for dim in 0..dimension {
-            let base = state.bases[dim];
-            let leap = state.leap_values[dim];
-            let effective_index = (current_index * leap) % (base.pow(10) as usize); // Cycle prevention
-
-            let value = Self::scrambled_radical_inverse(
-                effective_index,
-                base,
-                &state.generalized_permutations[dim],
-            )?;
-            point[dim] = value;
-        }
-
-        Ok(point)
-    }
-
-    /// Generate next Optimal LHS point
-    fn next_optimal_lhs_point_static(
-        dimension: usize,
-        current_index: usize,
-        state: &mut OptimalLHSState,
-    ) -> Result<Array1<f64>> {
-        let mut point = Array1::zeros(dimension);
-
-        // Generate correlated LHS if correlation matrix is specified
-        if let Some(ref corr_matrix) = state.correlation_matrix {
-            // Use Cholesky decomposition for correlated sampling
-            let chol = scirs2_linalg::cholesky(&corr_matrix.view(), None).map_err(|e| {
-                StatsError::ComputationError(format!("Cholesky decomposition failed: {}", e))
-            })?;
-
-            let mut uniform = Array1::zeros(dimension);
-            for i in 0..dimension {
-                uniform[i] = scirs2_core::random::thread_rng().random::<f64>();
-            }
-
-            // Apply inverse normal transformation and correlation
-            // Inverse-transform to standard normal (u = 0, probability 2^-53,
-            // is moved to the smallest normal double instead of giving -inf).
-            let normal = uniform
-                .mapv(|u: f64| scirs2_core::numeric::erf::norm_ppf(u.max(f64::MIN_POSITIVE)));
-
-            let corr_normal = chol.dot(&normal);
-
-            // Transform back to uniform using the standard normal CDF
-            for i in 0..dimension {
-                point[i] = scirs2_core::numeric::erf::norm_cdf(corr_normal[i]);
-            }
-        } else {
-            // Standard LHS
-            for i in 0..dimension {
-                let stratum = current_index % 1000; // Simplified stratification
-                let u = scirs2_core::random::thread_rng().random::<f64>();
-                point[i] = (stratum as f64 + u) / 1000.0;
+                sum += if p == q { pair } else { 2.0 * pair } / (count * count);
             }
         }
-
-        Ok(point)
-    }
-
-    /// Load Joe-Kuo direction numbers (simplified version)
-    ///
-    /// `pub(crate)` so `qmc::enhanced_sequences`'s "advanced" Sobol variant
-    /// can reuse these real, per-dimension direction numbers instead of
-    /// deriving a value from the index alone (which produced an identical,
-    /// degenerate value across every dimension).
-    pub(crate) fn load_joe_kuo_direction_numbers(dimension: usize) -> Result<Vec<Vec<u64>>> {
-        let mut direction_numbers = vec![vec![0u64; 32]; dimension];
-
-        // First dimension (standard powers of 2)
-        for i in 0..32 {
-            direction_numbers[0][i] = 1u64 << (63 - i);
-        }
-
-        // Simplified Joe-Kuo construction for other dimensions
-        for dim in 1..dimension {
-            // Use different polynomial basis for each _dimension
-            let poly_deg = 2 + (dim % 6); // Degrees 2-7
-            let polynomial = Self::get_primitive_polynomial(poly_deg);
-
-            // Initialize with specific patterns
-            for i in 0..poly_deg {
-                direction_numbers[dim][i] = (1u64 << (63 - i)) ^ ((dim as u64) << (60 - i));
-            }
-
-            // Recurrence relation
-            for i in poly_deg..32 {
-                let mut val = direction_numbers[dim][i - poly_deg];
-                val ^= val >> poly_deg;
-
-                for j in 1..poly_deg {
-                    if (polynomial >> j) & 1 == 1 {
-                        val ^= direction_numbers[dim][i - j];
-                    }
-                }
-
-                direction_numbers[dim][i] = val;
-            }
-        }
-
-        Ok(direction_numbers)
-    }
-
-    /// Get primitive polynomial for given degree
-    fn get_primitive_polynomial(degree: usize) -> u32 {
-        // Simplified set of primitive polynomials
-        match degree {
-            2 => 0b111,      // x^2 + x + 1
-            3 => 0b1011,     // x^3 + x + 1
-            4 => 0b10011,    // x^4 + x + 1
-            5 => 0b100101,   // x^5 + x^2 + 1
-            6 => 0b1000011,  // x^6 + x + 1
-            7 => 0b10000011, // x^7 + x + 1
-            _ => 0b111,      // Default to _degree 2
+        sum
+    };
+    let attempts = (5_000_000 / (n * d)).min(50 * n * d);
+    for _ in 0..attempts {
+        let (i, k) = (rng.random_range(0..n), rng.random_range(0..d));
+        let j = (i + rng.random_range(1..n)) % n;
+        let before = terms(&sample, i, j);
+        sample.swap([i, k], [j, k]);
+        if terms(&sample, i, j) >= before {
+            sample.swap([i, k], [j, k]);
         }
     }
-
-    /// Generate digital shift matrices for enhanced scrambling
-    fn generate_digital_shift_matrices(
-        dimension: usize,
-        seed: Option<u64>,
-    ) -> Result<Vec<Array2<u32>>> {
-        let mut rng = match seed {
-            Some(s) => StdRng::seed_from_u64(s),
-            None => StdRng::from_rng(&mut scirs2_core::random::thread_rng()),
-        };
-
-        let mut matrices = Vec::with_capacity(dimension);
-
-        for _ in 0..dimension {
-            let mut matrix = Array2::zeros((32, 32));
-
-            // Generate upper triangular matrix for better scrambling
-            for i in 0..32 {
-                matrix[[i, i]] = 1; // Diagonal
-                for j in (i + 1)..32 {
-                    matrix[[i, j]] = if rng.random::<f64>() < 0.5 { 1 } else { 0 };
-                }
-            }
-
-            matrices.push(matrix);
-        }
-
-        Ok(matrices)
-    }
-
-    /// Apply digital shift scrambling
-    fn apply_digital_shift(value: u64, matrix: &Array2<u32>) -> u64 {
-        let mut result = 0u64;
-
-        for i in 0..32 {
-            let mut bit_result = 0u32;
-            for j in 0..32 {
-                let input_bit = ((value >> (63 - j)) & 1) as u32;
-                bit_result ^= matrix[[i, j]] & input_bit;
-            }
-            result |= (bit_result as u64) << (63 - i);
-        }
-
-        result
-    }
-
-    /// Generate Faure-Tezuka permutations
-    fn generate_faure_tezuka_permutations(
-        bases: &[u32],
-        seed: Option<u64>,
-    ) -> Result<Vec<Vec<u32>>> {
-        let mut rng = match seed {
-            Some(s) => StdRng::seed_from_u64(s),
-            None => StdRng::from_rng(&mut scirs2_core::random::thread_rng()),
-        };
-
-        let mut permutations = Vec::with_capacity(bases.len());
-
-        for &base in bases {
-            let mut perm: Vec<u32> = (0..base).collect();
-
-            // Use Faure-Tezuka permutation pattern
-            for i in 1..base {
-                let j = rng.random_range(0..i);
-                perm.swap(i as usize, j as usize);
-            }
-
-            permutations.push(perm);
-        }
-
-        Ok(permutations)
-    }
-
-    /// Compute optimal leap values for Generalized Halton
-    fn compute_optimal_leap_values(bases: &[u32]) -> Vec<usize> {
-        bases
-            .iter()
-            .map(|&base| {
-                // Use coprime leap values for better equidistribution
-                let mut leap = (base / 2) as usize;
-                while Self::gcd(leap, base as usize) != 1 {
-                    leap += 1;
-                }
-                leap
-            })
-            .collect()
-    }
-
-    /// Generate generalized permutations
-    fn generate_generalized_permutations(
-        bases: &[u32],
-        seed: Option<u64>,
-    ) -> Result<Vec<Vec<u32>>> {
-        let mut rng = match seed {
-            Some(s) => StdRng::seed_from_u64(s),
-            None => StdRng::from_rng(&mut scirs2_core::random::thread_rng()),
-        };
-
-        let mut permutations = Vec::with_capacity(bases.len());
-
-        for &base in bases {
-            let mut perm: Vec<u32> = (0..base).collect();
-
-            // Enhanced shuffling with bias towards uniformity
-            for i in (1..base).rev() {
-                let j = rng.random_range(0..i);
-                perm.swap(i as usize, j as usize);
-            }
-
-            permutations.push(perm);
-        }
-
-        Ok(permutations)
-    }
-
-    /// Helper methods from base implementation
-    fn radical_inverse(index: usize, base: u32) -> Result<f64> {
-        let mut result = 0.0;
-        let mut fraction = 1.0 / base as f64;
-        let mut i = index;
-
-        while i > 0 {
-            result += (i % base as usize) as f64 * fraction;
-            i /= base as usize;
-            fraction /= base as f64;
-        }
-
-        Ok(result)
-    }
-
-    fn scrambled_radical_inverse(index: usize, base: u32, permutation: &[u32]) -> Result<f64> {
-        let mut result = 0.0;
-        let mut fraction = 1.0 / base as f64;
-        let mut i = index;
-
-        while i > 0 {
-            let digit = i % base as usize;
-            let scrambled_digit = permutation[digit];
-            result += scrambled_digit as f64 * fraction;
-            i /= base as usize;
-            fraction /= base as f64;
-        }
-
-        Ok(result)
-    }
-
-    fn first_primes(n: usize) -> Result<Vec<u32>> {
-        let mut primes = Vec::with_capacity(n);
-        let mut candidate = 2u32;
-
-        while primes.len() < n {
-            if Self::is_prime(candidate) {
-                primes.push(candidate);
-            }
-            candidate += 1;
-        }
-
-        Ok(primes)
-    }
-
-    fn is_prime(n: u32) -> bool {
-        if n < 2 {
-            return false;
-        }
-        if n == 2 {
-            return true;
-        }
-        if n.is_multiple_of(2) {
-            return false;
-        }
-
-        let sqrt_n = (n as f64).sqrt() as u32;
-        for i in (3..=sqrt_n).step_by(2) {
-            if n.is_multiple_of(i) {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn smallest_prime_geq(n: u32) -> Result<u32> {
-        let mut candidate = n;
-        while !Self::is_prime(candidate) {
-            candidate += 1;
-        }
-        Ok(candidate)
-    }
-
-    fn gcd(a: usize, b: usize) -> usize {
-        if b == 0 {
-            a
-        } else {
-            Self::gcd(b, a % b)
-        }
-    }
-
-    /// Generate proper Niederreiter generating matrices.
-    ///
-    /// `pub(crate)` (with the "dimension-specific transformation for
-    /// better uniformity" step now parameterized via
-    /// `apply_uniformity_transform` rather than being unconditional) so
-    /// `qmc::enhanced_sequences`'s `Niederreiter`/`DigitalNet` variants can
-    /// reuse this real construction, with their own `matrix_optimization`
-    /// flag driving the same transformation this function has always
-    /// applied internally.
-    pub(crate) fn generate_niederreiter_matrices(
-        dimension: usize,
-        apply_uniformity_transform: bool,
-    ) -> Result<Vec<Array2<u32>>> {
-        let mut matrices = Vec::with_capacity(dimension);
-
-        // Get primitive polynomials for each dimension
-        let polynomials = Self::get_primitive_polynomials(dimension)?;
-
-        for (dim, polynomial) in polynomials.iter().enumerate().take(dimension) {
-            let degree = polynomial.len() - 1;
-            let mut matrix = Array2::zeros((32, 32));
-
-            if dim == 0 {
-                // First dimension: identity matrix (shifted by powers of 2)
-                for i in 0..32 {
-                    matrix[[i, i]] = 1;
-                }
-            } else {
-                // Generate matrix using the polynomial recurrence relation
-                // Initialize first 'degree' rows with the polynomial coefficients
-                for i in 0..degree.min(32) {
-                    for j in 0..degree.min(32) {
-                        if j < polynomial.len() - 1 {
-                            matrix[[i, j]] = polynomial[j + 1];
-                        }
-                    }
-                }
-
-                // Generate remaining rows using the recurrence relation
-                for i in degree..32 {
-                    for j in 0..32 {
-                        let mut value = 0u32;
-
-                        // Apply the polynomial recurrence
-                        for k in 1..=degree {
-                            if i >= k && j < 32 {
-                                value ^= polynomial[k] * matrix[[i - k, j]];
-                            }
-                        }
-
-                        // Add the shift term for better distribution
-                        if j > 0 {
-                            value ^= matrix[[i - 1, j - 1]];
-                        }
-
-                        matrix[[i, j]] = value & 1;
-                    }
-                }
-
-                // Apply dimension-specific transformations for better uniformity
-                if apply_uniformity_transform {
-                    for i in 0..32 {
-                        for j in 0..32 {
-                            if (i + j + dim) % 3 == 0 {
-                                matrix[[i, j]] ^= 1;
-                            }
-                        }
-                    }
-                }
-            }
-
-            matrices.push(matrix);
-        }
-
-        Ok(matrices)
-    }
-
-    fn get_primitive_polynomials(dimension: usize) -> Result<Vec<Vec<u32>>> {
-        // Production-quality primitive polynomials for finite fields GF(2^m)
-        // These are irreducible polynomials over GF(2) that are commonly used in cryptography
-        let primitive_polys = [
-            // Degree 2: x^2 + x + 1
-            vec![1, 1, 1],
-            // Degree 3: x^3 + x + 1
-            vec![1, 0, 1, 1],
-            // Degree 4: x^4 + x + 1
-            vec![1, 0, 0, 1, 1],
-            // Degree 5: x^5 + x^2 + 1
-            vec![1, 0, 0, 1, 0, 1],
-            // Degree 6: x^6 + x + 1
-            vec![1, 0, 0, 0, 0, 1, 1],
-            // Degree 7: x^7 + x^3 + 1
-            vec![1, 0, 0, 0, 1, 0, 0, 1],
-            // Degree 8: x^8 + x^4 + x^3 + x + 1
-            vec![1, 0, 0, 0, 1, 1, 0, 1, 1],
-            // Degree 9: x^9 + x^4 + 1
-            vec![1, 0, 0, 0, 0, 1, 0, 0, 0, 1],
-            // Degree 10: x^10 + x^3 + 1
-            vec![1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1],
-            // Degree 11: x^11 + x^2 + 1
-            vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1],
-            // Degree 12: x^12 + x^6 + x^4 + x + 1
-            vec![1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1],
-        ];
-
-        let mut polynomials = Vec::with_capacity(dimension);
-
-        for i in 0..dimension {
-            if i < primitive_polys.len() {
-                polynomials.push(primitive_polys[i].clone());
-            } else {
-                // For dimensions beyond our table, use a pattern based on the dimension
-                let degree = 2 + (i % 10); // Degrees 2-11
-                let base_poly = &primitive_polys[degree.min(primitive_polys.len() - 1)];
-
-                // Create a variant by XORing with dimension-specific values
-                let mut poly = base_poly.clone();
-                let variation = (i / 10) as u32;
-                for j in 1..poly.len() - 1 {
-                    poly[j] ^= (variation >> j) & 1;
-                }
-
-                polynomials.push(poly);
-            }
-        }
-
-        Ok(polynomials)
-    }
-
-    fn generate_faure_permutations(
-        dimension: usize,
-        base: u32,
-        seed: Option<u64>,
-    ) -> Result<Vec<Array2<u32>>> {
-        let mut rng = match seed {
-            Some(s) => StdRng::seed_from_u64(s),
-            None => StdRng::from_rng(&mut scirs2_core::random::thread_rng()),
-        };
-
-        let mut matrices = Vec::with_capacity(dimension);
-        for _ in 0..dimension {
-            let mut matrix = Array2::zeros((base as usize, base as usize));
-            for i in 0..base as usize {
-                let j = rng.random_range(0..base as usize);
-                matrix[[i, j]] = 1;
-            }
-            matrices.push(matrix);
-        }
-        Ok(matrices)
-    }
+    sample
 }
 
 /// Stratified sampling implementation
 pub struct StratifiedSampler {
     config: StratifiedSamplingConfig,
     dimension: usize,
-    #[allow(dead_code)]
-    strata_counts: HashMap<Vec<usize>, usize>,
 }
 
 impl StratifiedSampler {
@@ -1031,11 +348,7 @@ impl StratifiedSampler {
                 .error);
         }
 
-        Ok(Self {
-            config,
-            dimension,
-            strata_counts: HashMap::new(),
-        })
+        Ok(Self { config, dimension })
     }
 
     /// Generate stratified samples
@@ -1054,7 +367,17 @@ impl StratifiedSampler {
                 .error);
         }
 
-        let total_strata = self.config.strata_per_dimension.pow(self.dimension as u32);
+        let per_dimension = self.config.strata_per_dimension;
+        let total_strata = u32::try_from(self.dimension)
+            .ok()
+            .and_then(|d| per_dimension.checked_pow(d))
+            .filter(|&total| total > 0)
+            .ok_or_else(|| {
+                StatsError::InvalidArgument(format!(
+                    "{per_dimension} strata in each of {} dimensions cannot be numbered",
+                    self.dimension
+                ))
+            })?;
 
         // Determine samples per stratum
         let base_samples_per_stratum = nsamples_ / total_strata;
@@ -1062,53 +385,56 @@ impl StratifiedSampler {
 
         let mut samples = Array2::zeros((nsamples_, self.dimension));
         let mut sample_idx = 0;
+        let mut rng = generator_from_seed(seed);
 
-        let mut rng = match seed {
-            Some(s) => StdRng::seed_from_u64(s),
-            None => StdRng::from_rng(&mut scirs2_core::random::thread_rng()),
-        };
-
-        // Generate samples for each stratum
-        for stratum_linear_idx in 0..total_strata {
-            let stratum_indices = self.linear_to_multi_index(stratum_linear_idx);
-
-            let samples_in_stratum =
-                base_samples_per_stratum + if stratum_linear_idx < remainder { 1 } else { 0 };
-
-            if samples_in_stratum < self.config.min_samples_per_stratum {
-                continue;
-            }
-
-            for _ in 0..samples_in_stratum {
-                let point = self.sample_within_stratum(&stratum_indices, &mut rng)?;
-                for (dim, &val) in point.iter().enumerate() {
-                    samples[[sample_idx, dim]] = val;
-                }
-                sample_idx += 1;
-
-                if sample_idx >= nsamples_ {
-                    break;
-                }
-            }
-
-            if sample_idx >= nsamples_ {
-                break;
+        if base_samples_per_stratum > 0 {
+            for stratum in 0..total_strata {
+                self.fill_stratum(
+                    stratum,
+                    base_samples_per_stratum,
+                    &mut samples,
+                    &mut sample_idx,
+                    &mut rng,
+                )?;
             }
         }
 
-        // Fill remaining samples if needed
-        while sample_idx < nsamples_ {
-            let random_stratum_idx = rng.random_range(0..total_strata);
-            let stratum_indices = self.linear_to_multi_index(random_stratum_idx);
-            let point = self.sample_within_stratum(&stratum_indices, &mut rng)?;
-
-            for (dim, &val) in point.iter().enumerate() {
-                samples[[sample_idx, dim]] = val;
-            }
-            sample_idx += 1;
+        // The remaining samples go to different strata that are drawn at random:
+        // the first strata would favour one corner of the cube.
+        let mut drawn = HashSet::with_capacity(remainder);
+        for last in total_strata - remainder..total_strata {
+            let candidate = rng.random_range(0..=last);
+            let stratum = if drawn.insert(candidate) {
+                candidate
+            } else {
+                drawn.insert(last);
+                last
+            };
+            self.fill_stratum(stratum, 1, &mut samples, &mut sample_idx, &mut rng)?;
         }
 
         Ok(samples)
+    }
+
+    /// Put `count` points into one stratum
+    fn fill_stratum(
+        &self,
+        stratum: usize,
+        count: usize,
+        samples: &mut Array2<f64>,
+        next: &mut usize,
+        rng: &mut StdRng,
+    ) -> Result<()> {
+        let width = 1.0 / self.config.strata_per_dimension as f64;
+        let stratum_indices = self.linear_to_multi_index(stratum);
+        let inside = self.points_in_unit_cube(count, rng)?;
+        for point in inside.rows() {
+            for (dim, (&u, &index)) in point.iter().zip(&stratum_indices).enumerate() {
+                samples[[*next, dim]] = ((index as f64 + u) * width).min(1.0);
+            }
+            *next += 1;
+        }
+        Ok(())
     }
 
     /// Convert linear stratum index to multi-dimensional indices
@@ -1124,38 +450,27 @@ impl StratifiedSampler {
         indices
     }
 
-    /// Sample a point within a specific stratum
-    fn sample_within_stratum(
-        &self,
-        stratum_indices: &[usize],
-        rng: &mut StdRng,
-    ) -> Result<Array1<f64>> {
-        let mut point = Array1::zeros(self.dimension);
-
-        for (dim, &stratum_idx) in stratum_indices.iter().enumerate() {
-            let stratum_width = 1.0 / self.config.strata_per_dimension as f64;
-            let stratum_start = stratum_idx as f64 * stratum_width;
-
-            let sample_within_stratum = match self.config.intra_stratum_method {
-                IntraStratumMethod::Random => stratum_start + rng.random::<f64>() * stratum_width,
-                IntraStratumMethod::Centroid => stratum_start + 0.5 * stratum_width,
-                IntraStratumMethod::QMC(_seq_type) => {
-                    // Simplified QMC within stratum
-                    stratum_start + (0.5 + 0.3 * (rng.random::<f64>() - 0.5)) * stratum_width
-                }
-                IntraStratumMethod::Antithetic => {
-                    if dim % 2 == 0 {
-                        stratum_start + rng.random::<f64>() * stratum_width
-                    } else {
-                        stratum_start + (1.0 - rng.random::<f64>()) * stratum_width
+    /// Points for one stratum, scaled to the unit cube
+    fn points_in_unit_cube(&self, count: usize, rng: &mut StdRng) -> Result<Array2<f64>> {
+        let shape = (count, self.dimension);
+        Ok(match self.config.intra_stratum_method {
+            IntraStratumMethod::Random => Array2::from_shape_fn(shape, |_| rng.random::<f64>()),
+            IntraStratumMethod::Centroid => Array2::from_elem(shape, 0.5),
+            IntraStratumMethod::QMC(sequence_type) => {
+                let seed = Some(rng.random::<u64>());
+                AdvancedQMCGenerator::new(sequence_type, self.dimension, true, seed)?
+                    .generate(count)?
+            }
+            IntraStratumMethod::Antithetic => {
+                let mut points = Array2::from_shape_fn(shape, |_| rng.random::<f64>());
+                for i in (1..count).step_by(2) {
+                    for d in 0..self.dimension {
+                        points[[i, d]] = 1.0 - points[[i - 1, d]];
                     }
                 }
-            };
-
-            point[dim] = sample_within_stratum.clamp(0.0, 1.0);
-        }
-
-        Ok(point)
+                points
+            }
+        })
     }
 }
 
@@ -1211,7 +526,7 @@ mod tests {
 
         // Basic uniformity check
         for j in 0..3 {
-            let column_mean = samples.column(j).mean();
+            let column_mean = samples.column(j).sum() / 50.0;
             assert!((column_mean - 0.5).abs() < 0.2); // Reasonable uniformity
         }
     }

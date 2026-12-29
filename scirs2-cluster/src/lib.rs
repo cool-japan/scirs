@@ -37,7 +37,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! scirs2-cluster = "0.6.7"
+//! scirs2-cluster = "0.6.8"
 //! ```
 //!
 //! ```rust
@@ -53,7 +53,7 @@
 //! let (centroids, labels) = kmeans(data.view(), 2, None, None, None, None).expect("operation should succeed");
 //! ```
 //!
-//! ## 🔒 Version: 0.6.7
+//! ## 🔒 Version: 0.6.8
 //!
 //! ## Features
 //!
@@ -272,6 +272,7 @@ pub mod graph;
 pub mod hierarchy;
 pub mod input_validation;
 pub mod leader;
+mod leading;
 /// Mean Shift clustering implementation.
 ///
 /// This module provides the Mean Shift clustering algorithm, which is a centroid-based
@@ -308,7 +309,7 @@ pub mod preprocess;
 ///
 /// # Features
 ///
-/// * **Scikit-learn Compatible**: Drop-in replacements for scikit-learn clustering algorithms
+/// * **Modeled after scikit-learn**: names and parameters follow its clustering algorithms
 /// * **K-means**: Python binding for K-means clustering with multiple initialization methods
 /// * **DBSCAN**: Python binding for DBSCAN density-based clustering
 /// * **Hierarchical**: Python binding for agglomerative clustering with various linkage methods

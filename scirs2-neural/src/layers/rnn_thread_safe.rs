@@ -5,7 +5,7 @@
 // of RefCell for internal state.
 
 use crate::error::{NeuralError, Result};
-use crate::layers::Layer;
+use crate::layers::{set_params_of, Layer};
 use scirs2_core::ndarray::{Array, ArrayView, Axis, Ix2, IxDyn, ScalarOperand, Slice};
 use scirs2_core::numeric::{Float, NumAssign};
 use scirs2_core::random::{Rng, RngExt, SeedableRng};
@@ -506,6 +506,25 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
         ]
     }
 
+    fn set_params(&mut self, params: &[Array<F, IxDyn>]) -> Result<()> {
+        let own = [
+            &mut self.weight_ih,
+            &mut self.weight_hh,
+            &mut self.bias_ih,
+            &mut self.bias_hh,
+        ];
+        if params.len() != own.len() || own.iter().zip(params).any(|(o, p)| o.shape() != p.shape())
+        {
+            return Err(NeuralError::InvalidArchitecture(
+                "The parameters do not have the shapes of those of the layer".to_string(),
+            ));
+        }
+        for (own, new) in own.into_iter().zip(params) {
+            own.assign(new);
+        }
+        Ok(())
+    }
+
     fn gradients(&self) -> Vec<Array<F, IxDyn>> {
         let read = |cell: &Arc<RwLock<Array<F, IxDyn>>>| match cell.read() {
             Ok(guard) => guard.clone(),
@@ -744,6 +763,11 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
         let mut params = self.forward_layer.params();
         params.extend(self.backward_layer.params());
         params
+    }
+
+    fn set_params(&mut self, params: &[Array<F, IxDyn>]) -> Result<()> {
+        let parts: [&mut dyn Layer<F>; 2] = [&mut self.forward_layer, &mut self.backward_layer];
+        set_params_of(parts, params)
     }
 
     fn gradients(&self) -> Vec<Array<F, IxDyn>> {

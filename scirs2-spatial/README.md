@@ -7,7 +7,9 @@
 
 **scirs2-spatial** is the spatial algorithms and computational geometry crate for the [SciRS2](https://github.com/cool-japan/scirs) scientific computing library. It provides spatial data structures, distance metrics, geometric algorithms, geospatial utilities, and path planning tools modeled after SciPy's `spatial` module.
 
-Tested: 862/862 tests passing with default features, 898/898 with `--all-features` (verified 2026-12-08); 315 doc tests pass.
+Tests (`cargo test`, 2026-12-28): 864 pass with default features, 900 with `--all-features`; 315 documentation examples pass.
+
+**0.6.8:** the planner with a visibility graph finds the shortest path around an obstacle (it said "no path"). Known issues: `procrustes`, `SphericalVoronoi`, `HalfspaceIntersection` in space, `polygon_union` of separate polygons. See CHANGELOG.md `[0.6.8]`.
 
 **v0.6.5:** fixed an inverted `Ord` implementation on `octree`'s and `quadtree`'s k-nearest-neighbor `BinaryHeap` (`DistancePoint` in `src/octree.rs`/`src/quadtree.rs`) that evicted the *closest* candidate instead of the *farthest* once the result set grew beyond k, silently returning the farthest points instead of the nearest; also fixed `pathplanning::astar::AStarPlanner::reconstruct_path` (`src/pathplanning/astar.rs`), which reassigned `cost` from every node's g-value while walking backward from goal to start, so it always ended on the start node's own g-value of `0.0` regardless of the real path cost — `cost` is now captured once from the goal node before the backward walk.
 
@@ -24,19 +26,18 @@ Use scirs2-spatial when you need to:
 - Build Voronoi diagrams, Delaunay triangulations, or convex hulls
 - Work with geospatial data (geodesic distances, map projections, Moran's I)
 - Perform spatial joins or grid-based indexing
-- Analyze trajectories or point clouds
+- Analyze trajectories
 - Plan paths in continuous space (A*, RRT)
 - Apply 3D transformations (quaternions, rigid transforms, SLERP)
 
-## Features (v0.6.7)
+## Features (v0.6.8)
 
 ### Spatial Data Structures
 - **KD-Tree**: Efficient k-nearest neighbor and radius search in any dimension
 - **Ball Tree**: Optimized for high-dimensional data (>10D)
-- **R*-Tree**: Improved R-tree variant for spatial indexing of 2D/3D bounding boxes
+- **R-Tree**: Spatial indexing of 2D/3D bounding boxes
 - **Octree**: 3D spatial partitioning for point clouds
 - **Quadtree**: 2D spatial partitioning
-- **Grid Index**: Hash-grid for fast spatial lookup at fixed resolution
 
 ### Distance Metrics (20+ metrics)
 - Euclidean, Manhattan (L1), Chebyshev (L-inf), Minkowski
@@ -61,9 +62,8 @@ Use scirs2-spatial when you need to:
 
 ### Geospatial Data
 - Geodesic distance calculations (Haversine, Vincenty)
-- Map projections (Mercator, Lambert, equirectangular)
+- Map projections (Mercator, web Mercator, Lambert conformal conic)
 - Geographic coordinate system conversions (WGS84, UTM)
-- Topography analysis (slope, aspect, curvature)
 - Spatial statistics: Moran's I (spatial autocorrelation), Ripley's K function
 
 ### Spatial Join Operations
@@ -79,14 +79,7 @@ Use scirs2-spatial when you need to:
 ### Trajectory Analysis
 - Trajectory smoothing and simplification (Ramer-Douglas-Peucker)
 - Frechet distance between trajectories
-- Dynamic time warping (DTW) for trajectory similarity
 - Speed, acceleration, and curvature analysis
-
-### Point Cloud Processing
-- Normal estimation via PCA
-- Outlier removal (statistical, radius-based)
-- Voxel grid downsampling
-- Point cloud registration (ICP - see scirs2-vision for full pipeline)
 
 ### Path Planning
 - A* on grids and continuous spaces
@@ -108,31 +101,28 @@ Use scirs2-spatial when you need to:
 - Inverse Distance Weighting (IDW)
 - Radial Basis Functions (RBF)
 - Natural neighbor interpolation
-- Shepard's method
 
 ### Geometric Algorithms
 - Sweep line algorithms for line segment intersection
-- Point location in planar subdivisions
-- Arrangement computation
 - Simplification of polylines and polygons (Visvalingam-Whyatt)
 
 ### Collision Detection
-- Primitive shape collision (circles, spheres, AABB, OBB)
+- Primitive shape collision (circles, spheres, boxes)
 - Continuous collision detection (swept volumes)
-- Broad-phase (BVH) and narrow-phase algorithms
+- Broad-phase (sweep and prune) and narrow-phase algorithms
 
 ## Installation
 
 ```toml
 [dependencies]
-scirs2-spatial = "0.6.7"
+scirs2-spatial = "0.6.8"
 ```
 
 For parallel processing:
 
 ```toml
 [dependencies]
-scirs2-spatial = { version = "0.6.7", features = ["parallel"] }
+scirs2-spatial = { version = "0.6.8", features = ["parallel"] }
 ```
 
 ## Quick Start
@@ -142,9 +132,9 @@ scirs2-spatial = { version = "0.6.7", features = ["parallel"] }
 ```rust
 use scirs2_spatial::KDTree;
 use scirs2_core::ndarray::array;
-use scirs2_core::error::CoreResult;
+use scirs2_spatial::SpatialResult;
 
-fn kdtree_example() -> CoreResult<()> {
+fn kdtree_example() -> SpatialResult<()> {
     let points = array![
         [2.0f64, 3.0],
         [5.0, 4.0],
@@ -175,9 +165,9 @@ fn kdtree_example() -> CoreResult<()> {
 
 ```rust
 use scirs2_spatial::distance;
-use scirs2_core::error::CoreResult;
+use scirs2_spatial::SpatialResult;
 
-fn distance_example() -> CoreResult<()> {
+fn distance_example() -> SpatialResult<()> {
     let p1 = [1.0f64, 2.0, 3.0];
     let p2 = [4.0, 5.0, 6.0];
 
@@ -198,13 +188,13 @@ fn distance_example() -> CoreResult<()> {
 ```rust
 use scirs2_spatial::distance;
 use scirs2_core::ndarray::array;
-use scirs2_core::error::CoreResult;
+use scirs2_spatial::SpatialResult;
 
-fn cdist_example() -> CoreResult<()> {
+fn cdist_example() -> SpatialResult<()> {
     let set_a = array![[0.0f64, 0.0], [1.0, 0.0], [0.0, 1.0]];
     let set_b = array![[1.0f64, 1.0], [2.0, 2.0]];
 
-    let dist_matrix = distance::cdist(&set_a.view(), &set_b.view(), "euclidean")?;
+    let dist_matrix = distance::cdist(&set_a, &set_b, distance::euclidean)?;
     println!("Distance matrix shape: {:?}", dist_matrix.shape());
 
     Ok(())
@@ -216,9 +206,9 @@ fn cdist_example() -> CoreResult<()> {
 ```rust
 use scirs2_spatial::voronoi::Voronoi;
 use scirs2_core::ndarray::array;
-use scirs2_core::error::CoreResult;
+use scirs2_spatial::SpatialResult;
 
-fn voronoi_example() -> CoreResult<()> {
+fn voronoi_example() -> SpatialResult<()> {
     let points = array![
         [0.0f64, 0.0],
         [1.0, 0.0],
@@ -228,7 +218,7 @@ fn voronoi_example() -> CoreResult<()> {
 
     let vor = Voronoi::new(&points.view(), false)?;
     println!("Voronoi vertices: {}", vor.vertices().len());
-    println!("Ridge count: {}", vor.ridge_points().len());
+    println!("Ridge count: {}", vor.ridgepoints().len());
 
     Ok(())
 }
@@ -238,9 +228,9 @@ fn voronoi_example() -> CoreResult<()> {
 
 ```rust
 use scirs2_spatial::geo::{haversine_distance, vincenty_distance};
-use scirs2_core::error::CoreResult;
+use scirs2_spatial::SpatialResult;
 
-fn geo_example() -> CoreResult<()> {
+fn geo_example() -> SpatialResult<()> {
     // Tokyo coordinates
     let lat1 = 35.6762_f64;
     let lon1 = 139.6503_f64;
@@ -258,34 +248,32 @@ fn geo_example() -> CoreResult<()> {
 ### Spatial Statistics (Moran's I)
 
 ```rust
-use scirs2_spatial::advanced_spatial_stats::morans_i;
-use scirs2_core::error::CoreResult;
+use scirs2_core::ndarray::{array, Array2};
+use scirs2_spatial::spatial_stats::morans_i;
 
-fn spatial_stats_example() -> CoreResult<()> {
-    // let values = ...;  // observed values at each location
-    // let weights = ...; // spatial weights matrix (e.g., contiguity or distance-based)
-    // let (i_stat, p_value) = morans_i(&values, &weights)?;
-    // println!("Moran's I = {:.4}, p = {:.4}", i_stat, p_value);
-    Ok(())
-}
+// Five places in a row; neighbours have the weight 1
+let values = array![1.0, 2.0, 3.0, 4.0, 5.0];
+let weights = Array2::from_shape_fn((5, 5), |(i, j)| if i.abs_diff(j) == 1 { 1.0 } else { 0.0 });
+let moran: f64 = morans_i(&values.view(), &weights.view())?;
+println!("Moran's I = {moran:.4}"); // 0.5000: similar values lie side by side
 ```
 
-### R*-Tree Spatial Index
+### R-Tree Spatial Index
 
 ```rust
-use scirs2_spatial::rtree::RStarTree;
-use scirs2_core::error::CoreResult;
+use scirs2_core::ndarray::array;
+use scirs2_spatial::RTree;
 
-fn rtree_example() -> CoreResult<()> {
-    let mut rtree = RStarTree::new();
-    // Insert bounding boxes (min_x, min_y, max_x, max_y) with IDs
-    // rtree.insert([0.0, 0.0, 1.0, 1.0], 0)?;
-    // rtree.insert([1.5, 1.5, 2.5, 2.5], 1)?;
+// Two dimensions, 2 to 8 entries for each node
+let mut tree = RTree::new(2, 2, 8)?;
+tree.insert(array![0.5, 0.5], "a")?;
+tree.insert(array![2.0, 2.0], "b")?;
+tree.insert(array![5.0, 1.0], "c")?;
 
-    // Query intersecting bounding boxes
-    // let results = rtree.search([0.5, 0.5, 2.0, 2.0])?;
-    Ok(())
-}
+// All points in the box from (0, 0) to (3, 3), and the point nearest to (4, 1)
+let found = tree.search_range(&array![0.0, 0.0].view(), &array![3.0, 3.0].view())?;
+let nearest = tree.nearest(&array![4.0, 1.0].view(), 1)?;
+println!("{} points in the box, nearest: {}", found.len(), nearest[0].1);
 ```
 
 ## Feature Flags

@@ -5,24 +5,41 @@
 // identify spectral lines against a background continuum.
 
 use crate::error::{SignalError, SignalResult};
-use scirs2_core::ndarray::ArrayStatCompat;
 use scirs2_core::ndarray::{Array1, Array2};
 use scirs2_core::numeric::Complex64;
 use scirs2_core::validation::{check_positive, checkshape};
-use statrs::distribution::{ContinuousCDF, FisherSnedecor};
-use statrs::statistics::Statistics;
+use statrs::distribution::{ChiSquared, ContinuousCDF, FisherSnedecor};
 
-#[allow(unused_imports)]
+/// Statistic `model / rest` and the probability of a larger one
+fn tail(distribution: &FisherSnedecor, model: f64, rest: f64) -> (f64, f64) {
+    if model <= 0.0 || model.is_nan() {
+        return (0.0, 1.0);
+    }
+    let statistic = model / rest;
+    if statistic.is_finite() {
+        (statistic, distribution.sf(statistic))
+    } else {
+        (f64::INFINITY, 0.0)
+    }
+}
+
 /// Compute F-test for line components in multitaper spectrum
 ///
 /// The F-test provides a statistical test for the presence of line components
-/// (sinusoidal signals) in the spectrum. It compares the power in a given
-/// frequency bin concentrated in the first few eigenspectra to the total power.
+/// (sinusoidal signals) in the spectrum when only the powers of the eigenspectra are known. A line
+/// appears in the tapers of even index alone, because the sum of each odd (antisymmetric) taper is
+/// zero. The statistic is the mean power of the even eigenspectra over that of the odd ones. For
+/// Gaussian noise with a flat spectrum in the band of the tapers it has the F-distribution with
+/// `2 * ceil(k / 2)` and `2 * floor(k / 2)` degrees of freedom.
+///
+/// [`multitaper_ftest_complex`] is the test of Thomson. It uses the phases, too, and finds weaker
+/// lines.
 ///
 /// # Arguments
 ///
 /// * `eigenspectra` - Array of eigenspectra from multitaper analysis (k x nfreq)
-/// * `eigenvalues` - Concentration values of the DPSS tapers
+/// * `eigenvalues` - Concentration values of the DPSS tapers (only the number is checked; they must be
+///   near 1 for the test to hold)
 /// * `p_value` - P-value threshold for significance (default = 0.05)
 ///
 /// # Returns
@@ -57,58 +74,26 @@ pub fn multitaper_ftest(
     let mut p_values = Array1::zeros(n_freq);
     let mut significant = Array1::from_elem(n_freq, false);
 
-    // Degrees of freedom for F-distribution
-    let dof1 = 2.0; // Numerator DOF (real and imaginary parts)
-    let dof2 = 2.0 * (k as f64 - 1.0); // Denominator DOF
+    if k < 2 {
+        return Err(SignalError::ValueError(
+            "The F-test needs at least 2 tapers".to_string(),
+        ));
+    }
 
-    // Create F-distribution
-    let f_dist = FisherSnedecor::new(dof1, dof2).map_err(|e| {
+    let (even, odd) = (k.div_ceil(2) as f64, (k / 2) as f64);
+    let f_dist = FisherSnedecor::new(2.0 * even, 2.0 * odd).map_err(|e| {
         SignalError::ComputationError(format!("Failed to create F-distribution: {}", e))
     })?;
 
     for j in 0..n_freq {
-        // Compute weighted mean spectrum
-        let mut s_bar = 0.0;
-        let mut lambda_sum = 0.0;
-
+        let mut powers = [0.0; 2];
         for i in 0..k {
-            s_bar += eigenvalues[i] * eigenspectra[[i, j]];
-            lambda_sum += eigenvalues[i];
+            powers[i % 2] += eigenspectra[[i, j]];
         }
-        s_bar /= lambda_sum;
-
-        // Compute regression coefficients for line component test
-        // Model: S_k = μ + U_k * Re(A) + V_k * Im(A) + ε_k
-        // where U_k and V_k are the real and imaginary parts of the kth taper
-
-        // For simplicity, we use the approximation that the line component
-        // amplitude is proportional to the concentration in the first eigenspectrum
-        let mut numerator = 0.0;
-        let mut denominator = 0.0;
-
-        // Compute weighted variance estimate
-        for i in 0..k {
-            let residual = eigenspectra[[i, j]] - s_bar;
-            denominator += eigenvalues[i] * residual * residual;
-        }
-
-        // Line component estimate from first eigenspectrum
-        if k > 0 {
-            let line_estimate = eigenspectra[[0, j]] - s_bar;
-            numerator = eigenvalues[0] * line_estimate * line_estimate;
-        }
-
-        // F-statistic
-        if denominator > 1e-10 {
-            let f_stat = (numerator * dof2) / (denominator * dof1);
-            f_statistic[j] = f_stat;
-
-            // Compute p-_value
-            p_values[j] = 1.0 - f_dist.cdf(f_stat);
-
-            // Test for significance
-            significant[j] = p_values[j] < p_threshold;
-        }
+        let (f_stat, p) = tail(&f_dist, powers[0] / even, powers[1] / odd);
+        f_statistic[j] = f_stat;
+        p_values[j] = p;
+        significant[j] = p < p_threshold;
     }
 
     Ok((f_statistic, p_values, significant))
@@ -116,32 +101,31 @@ pub fn multitaper_ftest(
 
 /// Refined F-test using regression approach
 ///
-/// This implements a more sophisticated F-test that properly accounts for
-/// the complex nature of the line component estimation.
+/// This is the test of Thomson (1982). At the frequency of a line with the complex amplitude `a`,
+/// the eigenspectrum with taper `k` is `a U_k` plus noise, where `U_k` is the sum of the taper. The
+/// statistic compares the power of the fitted line with that of the rest and has the F-distribution
+/// with 2 and `2 k - 2` degrees of freedom if there is no line.
 ///
 /// # Arguments
 ///
 /// * `eigenspectra` - Complex eigenspectra before taking magnitude squared
 /// * `tapers` - DPSS tapers used in the analysis
-/// * `eigenvalues` - Concentration values
+/// * `eigenvalues` - Concentration values (one for each taper; they have no other effect)
 /// * `p_value` - Significance threshold
 ///
 /// # Returns
 ///
 /// * `f_statistic` - F-statistic values
-/// * `line_amplitudes` - Estimated complex amplitudes of line components
+/// * `line_amplitudes` - Estimated complex amplitudes of line components; `c * cos(...)` has the
+///   amplitude `c / 2` at its positive frequency
 /// * `significant` - Boolean significance indicators
 #[allow(dead_code)]
 pub fn multitaper_ftest_complex(
-    eigenspectra: &Array2<scirs2_core::numeric::Complex64>,
+    eigenspectra: &Array2<Complex64>,
     tapers: &Array2<f64>,
     eigenvalues: &Array1<f64>,
     p_value: Option<f64>,
-) -> SignalResult<(
-    Array1<f64>,
-    Array1<scirs2_core::numeric::Complex64>,
-    Array1<bool>,
-)> {
+) -> SignalResult<(Array1<f64>, Array1<Complex64>, Array1<bool>)> {
     let (k, n_freq) = eigenspectra.dim();
     let (k_taper, n_time) = tapers.dim();
 
@@ -157,90 +141,38 @@ pub fn multitaper_ftest_complex(
     let mut line_amplitudes = Array1::zeros(n_freq);
     let mut significant = Array1::from_elem(n_freq, false);
 
+    if k < 2 || eigenvalues.len() != k {
+        return Err(SignalError::ShapeMismatch(
+            "The F-test needs at least 2 tapers and one eigenvalue for each".to_string(),
+        ));
+    }
+
     // F-distribution for hypothesis testing
-    let dof1 = 2.0;
-    let dof2 = 2.0 * (k as f64 - 1.0);
+    let (dof1, dof2) = (2.0, 2.0 * (k as f64 - 1.0));
     let f_dist = FisherSnedecor::new(dof1, dof2).map_err(|e| {
         SignalError::ComputationError(format!("Failed to create F-distribution: {}", e))
     })?;
 
-    // Compute mean taper values (for DC component regression)
-    let taper_means: Vec<f64> = (0..k)
-        .map(|i| {
-            let row = tapers.row(i);
-            row.mean_or(0.0)
-        })
-        .collect();
+    // Transforms of the tapers at frequency 0
+    let sums: Vec<f64> = tapers.outer_iter().map(|taper| taper.sum()).collect();
+    let square: f64 = sums.iter().map(|u| u * u).sum();
 
     for j in 0..n_freq {
-        // Weighted least squares regression for line component
-        // Model: Y_k = μ + a * U_k + ε_k
-        // where Y_k are the eigenspectra and U_k are the taper DC values
-
-        let mut sum_wy = scirs2_core::numeric::Complex64::new(0.0, 0.0);
-        let mut sum_wu = 0.0;
-        let mut sum_wuu = 0.0;
-        let mut sum_w = 0.0;
-
-        // Compute regression coefficients
-        for i in 0..k {
-            let w = eigenvalues[i];
-            let y = eigenspectra[[i, j]];
-            let u = taper_means[i];
-
-            sum_wy += w * y;
-            sum_wu += w * u;
-            sum_wuu += w * u * u;
-            sum_w += w;
+        // Least squares for Y_k = a U_k + noise
+        let mut amplitude = Complex64::new(0.0, 0.0);
+        for (y, u) in eigenspectra.column(j).iter().zip(&sums) {
+            amplitude += y * *u;
         }
+        amplitude /= square;
+        line_amplitudes[j] = amplitude;
 
-        // Mean estimates
-        let y_mean = sum_wy / sum_w;
-        let u_mean = sum_wu / sum_w;
-
-        // Regression coefficient
-        let mut beta = scirs2_core::numeric::Complex64::new(0.0, 0.0);
-        let denominator = sum_wuu - sum_wu * u_mean;
-
-        if denominator.abs() > 1e-10 {
-            let mut numerator = scirs2_core::numeric::Complex64::new(0.0, 0.0);
-            for i in 0..k {
-                let w = eigenvalues[i];
-                let y_centered = eigenspectra[[i, j]] - y_mean;
-                let u_centered = taper_means[i] - u_mean;
-                numerator += w * y_centered * u_centered;
-            }
-            beta = numerator / denominator;
-        }
-
-        line_amplitudes[j] = beta;
-
-        // Compute residual sum of squares
-        let mut rss = 0.0;
-        let mut tss = 0.0;
-
-        for i in 0..k {
-            let w = eigenvalues[i];
-            let y = eigenspectra[[i, j]];
-            let u = taper_means[i];
-            let y_pred = y_mean + beta * (u - u_mean);
-            let residual = y - y_pred;
-            let total_dev = y - y_mean;
-
-            rss += w * residual.norm_sqr();
-            tss += w * total_dev.norm_sqr();
-        }
-
-        // F-statistic
-        if rss > 1e-10 && tss > rss {
-            let mss = tss - rss; // Model sum of squares
-            let f_stat = (mss / dof1) / (rss / dof2);
-            f_statistic[j] = f_stat;
-
-            // P-_value and significance test
-            let p_val = 1.0 - f_dist.cdf(f_stat);
-            significant[j] = p_val < p_threshold;
-        }
+        let residuals = eigenspectra.column(j).into_iter().zip(&sums);
+        let rest: f64 = residuals
+            .map(|(y, u)| (y - amplitude * *u).norm_sqr())
+            .sum();
+        let (f_stat, p) = tail(&f_dist, amplitude.norm_sqr() * square / dof1, rest / dof2);
+        f_statistic[j] = f_stat;
+        significant[j] = p < p_threshold;
     }
 
     Ok((f_statistic, line_amplitudes, significant))
@@ -263,8 +195,10 @@ pub fn multitaper_ftest_complex(
 /// # Returns
 ///
 /// * `fundamental_freq` - Detected fundamental frequency (if any)
-/// * `harmonic_amplitudes` - Amplitudes of detected harmonics
-/// * `combined_significance` - Overall significance of harmonic series
+/// * `harmonic_amplitudes` - F-statistics of [`multitaper_ftest`] at the harmonics (0 above the
+///   highest frequency)
+/// * `combined_significance` - Probability of such small p-values without a harmonic series (Fisher's
+///   method); it does not account for the number of fundamental frequencies that were tried
 #[allow(dead_code)]
 pub fn harmonic_ftest(
     eigenspectra: &Array2<f64>,
@@ -285,21 +219,7 @@ pub fn harmonic_ftest(
     let p_threshold = p_value.unwrap_or(0.05);
     check_positive(n_harmonics as f64, "n_harmonics")?;
 
-    // Find frequency indices within fundamental _range
-    let mut fund_start = 0;
-    let mut fund_end = n_freq;
-
-    for (i, &f) in frequencies.iter().enumerate() {
-        if f >= fundamental_range.0 && fund_start == 0 {
-            fund_start = i;
-        }
-        if f > fundamental_range.1 {
-            fund_end = i;
-            break;
-        }
-    }
-
-    if fund_start >= fund_end {
+    if n_freq < 2 {
         return Ok((None, vec![], 1.0));
     }
 
@@ -309,13 +229,17 @@ pub fn harmonic_ftest(
     let mut best_significance = 1.0;
 
     // Compute F-statistics for all frequencies
-    let (f_stats, _p_values, _significant) =
+    let (f_stats, p_values, _significant) =
         multitaper_ftest(eigenspectra, eigenvalues, Some(p_threshold))?;
 
-    for i in fund_start..fund_end {
-        let fundamental = frequencies[i];
+    let (lowest, highest) = fundamental_range;
+    for &fundamental in frequencies {
+        // Every harmonic of 0 is 0
+        if fundamental <= 0.0 || fundamental < lowest || fundamental > highest {
+            continue;
+        }
         let mut harmonic_amps = vec![0.0; n_harmonics];
-        let mut combined_f = 0.0;
+        let mut fisher = 0.0;
         let mut valid_harmonics = 0;
 
         // Test each harmonic
@@ -337,23 +261,19 @@ pub fn harmonic_ftest(
             // Only include if within reasonable tolerance
             if min_diff < 0.5 * (frequencies[1] - frequencies[0]) {
                 harmonic_amps[h] = f_stats[closest_idx];
-                combined_f += f_stats[closest_idx];
+                fisher -= 2.0 * p_values[closest_idx].max(f64::MIN_POSITIVE).ln();
                 valid_harmonics += 1;
             }
         }
 
         if valid_harmonics > 0 {
             // Combined significance using Fisher's method
-            // -2 * sum(ln(p_i)) ~ chi-squared with 2k degrees of freedom
-            let avg_f = combined_f / valid_harmonics as f64;
-
-            // Approximate combined p-_value
-            let dof1 = 2.0;
-            let dof2 = 2.0 * (k as f64 - 1.0);
-            let f_dist = FisherSnedecor::new(dof1, dof2).map_err(|e| {
-                SignalError::ComputationError(format!("Failed to create F-distribution: {}", e))
+            // -2 * sum(ln(p_i)) ~ chi-squared with 2 m degrees of freedom for
+            // m harmonics
+            let chi_squared = ChiSquared::new(2.0 * valid_harmonics as f64).map_err(|e| {
+                SignalError::ComputationError(format!("Failed to create chi-squared: {e}"))
             })?;
-            let combined_p = 1.0 - f_dist.cdf(avg_f);
+            let combined_p = chi_squared.sf(fisher);
 
             if combined_p < best_significance {
                 best_fundamental = Some(fundamental);

@@ -4,7 +4,7 @@
 //! such as Layer Normalization, Batch Normalization, etc.
 
 use crate::error::{NeuralError, Result};
-use crate::layers::{Layer, ParamLayer};
+use crate::layers::{replace_params, Layer, ParamLayer};
 use scirs2_core::ndarray::{Array, ArrayView1, IxDyn, ScalarOperand};
 use scirs2_core::numeric::{Float, NumAssign};
 use scirs2_core::random::{Rng, RngExt};
@@ -404,13 +404,7 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + SimdUnifiedOps + 'static +
     }
 
     fn set_params(&mut self, params: &[Array<F, scirs2_core::ndarray::IxDyn>]) -> Result<()> {
-        if params.len() >= 2 {
-            self.gamma = params[0].clone();
-            self.beta = params[1].clone();
-        } else if params.len() == 1 {
-            self.gamma = params[0].clone();
-        }
-        Ok(())
+        replace_params(&mut [&mut self.gamma, &mut self.beta], params)
     }
 }
 
@@ -989,13 +983,7 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + 'static + NumAssign> Layer
     }
 
     fn set_params(&mut self, params: &[Array<F, scirs2_core::ndarray::IxDyn>]) -> Result<()> {
-        if params.len() >= 2 {
-            self.gamma = params[0].clone();
-            self.beta = params[1].clone();
-        } else if params.len() == 1 {
-            self.gamma = params[0].clone();
-        }
-        Ok(())
+        replace_params(&mut [&mut self.gamma, &mut self.beta], params)
     }
 }
 

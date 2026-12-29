@@ -785,18 +785,17 @@ fn local_linear_fit(
         t0 += y[k];
         t1 += x_c[k] * y[k];
     }
-    let det = s0 * s2 - s1 * s1;
-    if det.abs() < 1e-12 {
+    let Some(det) = scirs2_core::numeric::small_matrix::det2([[s0, s1], [s1, s2]]) else {
         return Err(StatsError::ComputationError(
             "Degenerate local linear design matrix".to_owned(),
         ));
-    }
+    };
     let intercept = (s2 * t0 - s1 * t1) / det;
     let slope = (s0 * t1 - s1 * t0) / det;
     // SE of intercept
     let residuals: Vec<f64> = (0..n).map(|k| y[k] - intercept - slope * x_c[k]).collect();
     let sigma2 = residuals.iter().map(|r| r * r).sum::<f64>() / (n.saturating_sub(2).max(1) as f64);
-    let se = (sigma2 * s2 / det.max(f64::EPSILON)).sqrt();
+    let se = (sigma2 * s2 / det).sqrt();
     Ok((intercept, se))
 }
 

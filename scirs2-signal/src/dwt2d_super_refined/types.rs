@@ -9,8 +9,13 @@ use scirs2_core::ndarray::{Array2, Array3};
 /// Advanced-refined 2D wavelet packet decomposition result
 #[derive(Debug, Clone)]
 pub struct AdvancedRefinedWaveletPacketResult {
-    /// Wavelet packet coefficients organized by level and orientation
-    pub coefficients: Array3<f64>, // [level][subband][data]
+    /// Wavelet packet coefficients, one plane of the size of the image for each level
+    ///
+    /// The plane `level` holds the `4^(level + 1)` packets after `level + 1` splits. A split puts the
+    /// low band to the top left, the band that is high along the rows to the top right, that along the
+    /// columns to the bottom left, and the band that is high along both to the bottom right. Planes
+    /// of levels that were not computed, because the blocks became too small, are zero.
+    pub coefficients: Array3<f64>,
     /// Subband energy distribution
     pub energy_map: Array2<f64>,
     /// Optimal decomposition tree structure
@@ -28,7 +33,7 @@ pub struct AdvancedRefinedWaveletPacketResult {
 pub struct DecompositionTree {
     /// Tree structure representing the decomposition
     pub nodes: Vec<TreeNode>,
-    /// Optimal basis selection
+    /// Positions in `nodes` of the packets of the best basis, which cover the image exactly once
     pub optimal_basis: Vec<usize>,
     /// Cost function used for basis selection
     pub cost_function: CostFunction,
@@ -39,7 +44,9 @@ pub struct DecompositionTree {
 /// Tree node for wavelet packet decomposition
 #[derive(Debug, Clone)]
 pub struct TreeNode {
+    /// Number of splits, 0 for the image
     pub level: usize,
+    /// The digits in base 4 tell the band of each split, the first split first
     pub index: usize,
     pub parent: Option<usize>,
     pub children: Vec<usize>,
@@ -64,7 +71,7 @@ pub enum SubbandType {
 pub enum CostFunction {
     /// Shannon entropy
     Entropy,
-    /// Threshold-based energy
+    /// Energy above the threshold of the mean energy is not counted
     Energy,
     /// Log-energy entropy
     LogEntropy,
@@ -143,7 +150,7 @@ pub struct ProcessingMetrics {
 /// Advanced-refined configuration for 2D wavelet operations
 #[derive(Debug, Clone)]
 pub struct AdvancedRefinedConfig {
-    /// Base 2D wavelet configuration
+    /// Base 2D wavelet configuration (without effect: the packets are periodised)
     pub base_config: Dwt2dConfig,
     /// Maximum decomposition levels
     pub max_levels: usize,
@@ -151,15 +158,15 @@ pub struct AdvancedRefinedConfig {
     pub min_subband_size: usize,
     /// Cost function for basis selection
     pub cost_function: CostFunction,
-    /// Enable adaptive decomposition strategies
+    /// Without effect: all packets are computed, and the basis is chosen by `cost_function`
     pub adaptive_decomposition: bool,
-    /// Use memory-efficient processing
+    /// Without effect on the result
     pub memory_efficient: bool,
-    /// Tile size for tiled processing
+    /// Without effect: tiles would not give the transform of the image
     pub tile_size: (usize, usize),
-    /// Overlap between tiles
+    /// Without effect, as `tile_size`
     pub tile_overlap: usize,
-    /// SIMD optimization level
+    /// Without effect on the result
     pub simd_level: SimdLevel,
     /// Quality computation configuration
     pub quality_config: QualityConfig,

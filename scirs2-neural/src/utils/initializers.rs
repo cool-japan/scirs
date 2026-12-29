@@ -29,7 +29,8 @@
 use crate::error::{NeuralError, Result};
 use scirs2_core::ndarray::{Array, Dimension, IxDyn};
 use scirs2_core::numeric::{Float, NumAssign};
-use scirs2_core::random::{Rng, RngExt};
+use scirs2_core::random::rngs::SmallRng;
+use scirs2_core::random::{Rng, RngExt, SeedableRng};
 use std::fmt::Debug;
 
 // ============================================================================
@@ -284,6 +285,21 @@ pub fn orthogonal<F: Float + Debug + NumAssign>(shape: IxDyn) -> Result<Array<F,
 // ============================================================================
 // Internal helpers
 // ============================================================================
+
+/// Generator for the constructors of layers that take none
+///
+/// The seed depends on the dimensions and the name of the layer only: models are
+/// the same in each run, and layers that differ in one of them differ in their weights.
+pub(crate) fn layer_rng(dimensions: &[usize], name: &str) -> SmallRng {
+    // FNV-1a
+    let bytes = dimensions
+        .iter()
+        .flat_map(|&d| (d as u64).to_le_bytes())
+        .chain(name.bytes());
+    SmallRng::seed_from_u64(bytes.fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    }))
+}
 
 /// Wrap a Vec into an Array with the given shape.
 fn make_array<F: Float + Debug>(shape: IxDyn, values: Vec<F>) -> Result<Array<F, IxDyn>> {

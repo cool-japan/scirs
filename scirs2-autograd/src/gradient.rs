@@ -100,7 +100,7 @@ where
                     let x_not_visited = x_grad_info.gradients.is_empty();
                     grad_map.push_grad(x.id, gx);
                     // update heap
-                    if !x.is_source() && x_not_visited {
+                    if !x.is_source() && x.is_differentiable() && x_not_visited {
                         heap.push(x.to_node());
                     }
                 }
@@ -135,7 +135,7 @@ where
 ///
 /// 1. Gradient-internal ops created by a previous differentiation pass
 ///    (`MaybeReduceSum`, `MaybeBroadcast`, `ReduceSumToScalarGrad`, `ReduceGradCommon`)
-///    plus the hand-written matrix backward ops (`TraceOp`, `CondOp`, `LogDetOp`,
+///    plus the hand-written matrix backward ops (`TraceOp`,
 ///    `RankOp`).  It is critical for correctness with higher-order differentiation
 ///    (e.g. Hessian) that gradient nodes do NOT introduce spurious dependencies on the
 ///    original forward-pass tensors.  For example, a reduction gradient must NOT create
@@ -214,57 +214,11 @@ fn compute_override_grads<'graph, F: Float>(
             .append_input(gy, false)
             .build(crate::tensor_ops::TraceBackwardOp);
         first_only(Some(gx))
-    } else if op_type_id == TypeId::of::<crate::tensor_ops::CondOp>() {
-        // Condition number.  Only the 2-norm (spectral) variant has an analytic gradient
-        // implemented -- see `CondOp::two_norm_gradient` in tensor_ops/numerical_props.rs
-        // for the derivation via SVD perturbation theory.  The 1-norm / inf-norm /
-        // Frobenius variants are honestly left non-differentiable (`None`) rather than
-        // fabricating a plausible-looking but wrong gradient, so recover which variant the
-        // forward op used via downcast before deciding. The downcast below is guaranteed
-        // to succeed: the `TypeId` check above already proved the concrete type.
-        let inner = y_tensor.inner();
-        let is_two_norm = inner
-            .get_op()
-            .as_any()
-            .and_then(|any| any.downcast_ref::<crate::tensor_ops::CondOp>())
-            .map(|op| matches!(op.p, crate::tensor_ops::ConditionType::Two));
-        drop(inner);
-
-        if is_two_norm == Some(true) {
-            let x_tensor = y_tensor.get_backprop_input(0);
-            let gx = crate::tensor::Tensor::builder(g)
-                .append_input(x_tensor, false)
-                .append_input(gy, false)
-                .build(crate::tensor_ops::CondTwoNormBackwardOp);
-            first_only(Some(gx))
-        } else {
-            first_only(None)
-        }
-    } else if op_type_id == TypeId::of::<crate::tensor_ops::LogDetOp>() {
-        // d log|det(A)| = tr(A^-1 dA), i.e. gradient (A^-1)^T * gy.  Delivered through a
-        // dedicated backward op so that the result is matrix-shaped and can be summed
-        // against other matrix-shaped gradients feeding the same input.
-        let x_tensor = y_tensor.get_backprop_input(0);
-        let gx = crate::tensor::Tensor::builder(g)
-            .append_input(x_tensor, false)
-            .append_input(gy, false)
-            .build(crate::tensor_ops::LogDetBackwardOp);
-        first_only(Some(gx))
     } else if op_type_id == TypeId::of::<crate::tensor_ops::RankOp<F>>() {
         // Matrix rank is a discrete, piecewise-constant function of A -- its gradient is
         // zero almost everywhere and undefined at rank transitions.  `None` is the honest
         // answer and also keeps its edge out of any shape-inconsistent accumulation.
         Some(vec![None; num_inputs])
-    }
-    // -----------------------------------------------------------
-    // 3) Checkpointing: forward is the identity, so the gradient passes through.
-    //    (`CheckpointOp::grad` is a stub; this rule is the correct behaviour.
-    //    `SmartCheckpointOp` is no longer listed here — its own `Op::grad` implements
-    //    exactly this pass-through, and `ConditionalOp` now routes the cotangent to the
-    //    branch that actually executed instead of to both.)
-    // -----------------------------------------------------------
-    else if op_type_id == TypeId::of::<crate::tensor_ops::CheckpointOp>() {
-        first_only(Some(gy))
     }
     // -----------------------------------------------------------
     // 5) Symbolic backends.  `EmlOp::grad` / `EmlElementWiseOp::grad` are empty; the real
@@ -359,9 +313,8 @@ fn compute_override_grads<'graph, F: Float>(
 /// evaluate `ctx.output()` — i.e. the very node being differentiated.
 ///
 /// Inputs the op does not produce a gradient for stay `None`.  That is deliberate: an
-/// absent gradient is loud (`grad()` substitutes an explicit zero and higher-level code
-/// can detect a non-differentiable path), whereas the pass-through default this replaced
-/// silently pretended that every unrecognised op was the identity function.
+/// absent gradient counts as zero (`grad()` substitutes an explicit zero). An op whose
+/// derivative is not zero but not implemented has to append a node that returns an error.
 fn compute_grads_via_op<'graph, F: Float>(
     y_tensor: Tensor<'graph, F>,
     gy: Tensor<'graph, F>,
@@ -561,8 +514,8 @@ where
     while let Some((curr_id, should_visit)) = dfs_stack.pop() {
         let curr_node = g.tensor(curr_id);
         if should_visit {
-            let on_backprop_path = curr_node.is_differentiable()
-                && (is_given_xs(curr_id, xs) || has_child_on_path(curr_node, &map));
+            let on_backprop_path = is_given_xs(curr_id, xs)
+                || (curr_node.is_differentiable() && has_child_on_path(curr_node, &map));
             map.insert(curr_id, GradientInfo::new(on_backprop_path));
         } else {
             // Put self on the stack top (should visit next time)
@@ -575,9 +528,9 @@ where
                     if child.is_source() || !child.is_differentiable() {
                         // Add to result, but don't allow any more recursive search
                         // because there will be no `xs` nodes in this direction....
-                        e.insert(GradientInfo::new(
-                            child.is_differentiable() && is_given_xs(child.id, xs),
-                        ));
+                        // A node that is asked for has its gradient, though, even if it is a
+                        // constant: without it the answer would be zero.
+                        e.insert(GradientInfo::new(is_given_xs(child.id, xs)));
                     } else {
                         // Recurse
                         dfs_stack.push((child.id, false));

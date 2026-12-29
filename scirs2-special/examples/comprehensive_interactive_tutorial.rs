@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         io::stdout().flush()?;
 
         let mut choice = String::new();
-        io::stdin().read_line(&mut choice)?;
+        read_line(&mut choice)?;
 
         match choice.trim() {
             "1" => gamma_tutorial()?,
@@ -73,7 +73,7 @@ fn gamma_tutorial() -> Result<(), Box<dyn std::error::Error>> {
     io::stdout().flush()?;
 
     let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
+    read_line(&mut answer)?;
 
     match answer.trim().parse::<f64>() {
         Ok(val) if (val - 6.0).abs() < 0.01 => {
@@ -122,7 +122,7 @@ fn bessel_tutorial() -> Result<(), Box<dyn std::error::Error>> {
     io::stdout().flush()?;
 
     let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
+    read_line(&mut answer)?;
 
     if answer.trim().to_lowercase() == "a" {
         println!("Correct! J_n(x) describes the radial component of vibration.");
@@ -176,7 +176,7 @@ fn error_function_tutorial() -> Result<(), Box<dyn std::error::Error>> {
     io::stdout().flush()?;
 
     let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
+    read_line(&mut answer)?;
 
     if answer.trim().to_lowercase() == "b" {
         println!("Correct! erf(∞) = 1");
@@ -234,7 +234,17 @@ fn quick_examples() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("\nPress Enter to continue...");
     let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
+    read_line(&mut input)?;
 
     Ok(())
+}
+
+/// Reads one line from the standard input. The program ends when there is no more input.
+fn read_line(buffer: &mut String) -> io::Result<usize> {
+    let count = io::stdin().read_line(buffer)?;
+    if count == 0 {
+        println!("\nEnd of input.");
+        std::process::exit(0);
+    }
+    Ok(count)
 }

@@ -62,8 +62,8 @@ const CAPSULE_NAME: &str = "_ARRAY_API";
 ///
 /// # Example
 /// ```
-/// use numpy::prelude::*;
-/// use numpy::{PyArray, npyffi::types::NPY_SORTKIND, PY_ARRAY_API};
+/// use scirs2_numpy::prelude::*;
+/// use scirs2_numpy::{PyArray, npyffi::types::NPY_SORTKIND, PY_ARRAY_API};
 /// pyo3::Python::attach(|py| {
 ///     let array = PyArray::from_slice(py, &[3, 2, 4]);
 ///     unsafe {

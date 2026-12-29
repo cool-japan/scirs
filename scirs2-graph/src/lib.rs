@@ -30,7 +30,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! scirs2-graph = "0.6.7"
+//! scirs2-graph = "0.6.8"
 //! ```
 //!
 //! ```rust,no_run
@@ -43,28 +43,7 @@
 //! g.add_edge(0, 1, 1.0);
 //! ```
 //!
-//! ## 🔒 Version: 0.6.7
-//!
-//! ## API Stability and Versioning
-//!
-//! scirs2-graph follows strict semantic versioning with clear stability guarantees:
-//!
-//! ### Stability Classifications
-//! - ✅ **Stable**: Core APIs guaranteed until next major version (2.0.0)
-//! - ⚠️ **Experimental**: May change in minor versions, marked with `#[cfg(feature = "experimental")]`
-//! - 📋 **Deprecated**: Will be removed in next major version, use alternatives
-//!
-//! ### Version Guarantees
-//! - **MAJOR** (1.x.x → 2.x.x): Breaking changes to stable APIs allowed
-//! - **MINOR** (1.0.x → 1.1.x): New features, deprecations only (no breaks to stable APIs)
-//! - **PATCH** (1.0.0 → 1.0.1): Bug fixes only, no API changes
-//!
-//! ### Stable Core APIs (v0.4.0+)
-//! - Graph data structures (`Graph`, `DiGraph`, `MultiGraph`)
-//! - Basic algorithms (traversal, shortest paths, connectivity)
-//! - Graph generators and I/O operations
-//! - Community detection with `_result` suffix functions
-//! - Error handling and core types
+//! ## 🔒 Version: 0.6.8
 
 #![warn(missing_docs)]
 

@@ -9,6 +9,7 @@
 //! is an entire curve rather than a finite-dimensional vector.
 
 use scirs2_core::ndarray::{Array1, Array2, Axis};
+use scirs2_core::numeric::matrix_functions::symmetric_eigen;
 
 use super::basis::{compute_basis_coefficients, evaluate_basis, gcv_select_lambda};
 use super::types::{FPCAResult, FunctionalConfig, FunctionalData};
@@ -103,7 +104,7 @@ pub fn functional_pca(data: &FunctionalData, config: &FunctionalConfig) -> Stats
         }
     }
 
-    // Step 7: Eigendecomposition using power iteration with deflation
+    // Step 7: Eigendecomposition
     let (eigenvalues, eigenvectors) = symmetric_eigen_decomposition(&weighted_cov, n_components)?;
 
     // Transform eigenvectors back: phi = diag(1/sqrt(dt)) * psi
@@ -210,70 +211,16 @@ fn compute_grid_spacing(grid: &[f64]) -> Vec<f64> {
     dt
 }
 
-/// Symmetric eigendecomposition via power iteration with deflation.
-///
-/// Returns the top `k` eigenvalues (descending) and corresponding eigenvectors
-/// (columns of the returned matrix).
+/// The top `k` eigenvalues (descending) and corresponding eigenvectors
+/// (columns of the returned matrix) of a symmetric matrix
 fn symmetric_eigen_decomposition(
     a: &Array2<f64>,
     k: usize,
 ) -> StatsResult<(Array1<f64>, Array2<f64>)> {
-    let n = a.nrows();
-    let k = k.min(n);
-    let max_iter = 1000;
-    let tol = 1e-12;
-
-    let mut eigenvalues = Array1::<f64>::zeros(k);
-    let mut eigenvectors = Array2::<f64>::zeros((n, k));
-    let mut deflated = a.clone();
-
-    for comp in 0..k {
-        // Power iteration for the dominant eigenvector of the deflated matrix
-        let mut v = Array1::<f64>::zeros(n);
-        // Initialize with a non-zero vector (use alternating pattern for diversity)
-        for i in 0..n {
-            v[i] = if i % 2 == 0 { 1.0 } else { -1.0 };
-        }
-        let norm: f64 = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if norm > 1e-14 {
-            v /= norm;
-        }
-
-        let mut eigenvalue = 0.0;
-        for _iter in 0..max_iter {
-            let w = deflated.dot(&v);
-            let new_eigenvalue: f64 = v.iter().zip(w.iter()).map(|(a, b)| a * b).sum();
-            let w_norm = w.iter().map(|x| x * x).sum::<f64>().sqrt();
-            if w_norm < 1e-14 {
-                // Zero eigenvalue
-                eigenvalue = 0.0;
-                break;
-            }
-            let new_v = &w / w_norm;
-
-            if (new_eigenvalue - eigenvalue).abs() < tol * (1.0 + eigenvalue.abs()) {
-                eigenvalue = new_eigenvalue;
-                v = new_v;
-                break;
-            }
-            eigenvalue = new_eigenvalue;
-            v = new_v;
-        }
-
-        eigenvalues[comp] = eigenvalue.max(0.0); // eigenvalues of covariance are non-negative
-        for i in 0..n {
-            eigenvectors[[i, comp]] = v[i];
-        }
-
-        // Deflate: A <- A - lambda * v * v^T
-        for i in 0..n {
-            for j in 0..n {
-                deflated[[i, j]] -= eigenvalue * v[i] * v[j];
-            }
-        }
-    }
-
-    Ok((eigenvalues, eigenvectors))
+    let (values, vectors) = symmetric_eigen(&a.view())
+        .map_err(|e| StatsError::ComputationError(format!("Eigenvalues: {e}")))?;
+    let top: Vec<usize> = (0..values.len()).rev().take(k).collect();
+    Ok((values.select(Axis(0), &top), vectors.select(Axis(1), &top)))
 }
 
 #[cfg(test)]

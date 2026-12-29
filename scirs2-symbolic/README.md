@@ -11,7 +11,9 @@
 algebraic simplification, and numeric evaluation of symbolic expressions — a computer algebra
 system (CAS) component designed to complement the numeric capabilities of SciRS2.
 
-**Tests:** 947/947 passing (default features), 1058/1058 passing (`--all-features`) — `cargo nextest`, 2026-12-08, 0 failed; 55 doc tests pass.
+**Tests:** 949 passing (default features), 1060 passing (`--all-features`) — `cargo test`, 2026-12-28, 0 failed; 55 documentation examples pass.
+
+**0.6.8:** `expm_2x2` works for constant matrices with complex or equal eigenvalues. See CHANGELOG.md `[0.6.8]`.
 
 **0.6.6:** now compiles for `wasm32-unknown-unknown` (`ahash` reaches `getrandom 0.3`, whose `wasm_js` feature a target-gated dependency now enables); adapted to wgpu 31; the `wasm/` crate manifest version is 0.6.6. See CHANGELOG.md `[0.6.6]`.
 
@@ -19,7 +21,7 @@ system (CAS) component designed to complement the numeric capabilities of SciRS2
 
 ```toml
 [dependencies]
-scirs2-symbolic = "0.6.7"
+scirs2-symbolic = "0.6.8"
 ```
 
 ## Quick Start

@@ -107,9 +107,7 @@ fn show_menu() {
 #[allow(dead_code)]
 fn get_user_choice() -> i32 {
     let mut input = String::new();
-    io::stdin()
-        .read_line(&mut input)
-        .expect("Failed to read input");
+    read_line(&mut input).expect("Failed to read input");
     input.trim().parse().unwrap_or(0)
 }
 
@@ -1141,9 +1139,7 @@ fn quiz_section() {
 #[allow(dead_code)]
 fn get_user_input() -> String {
     let mut input = String::new();
-    io::stdin()
-        .read_line(&mut input)
-        .expect("Failed to read input");
+    read_line(&mut input).expect("Failed to read input");
     input.trim().to_string()
 }
 
@@ -1152,12 +1148,20 @@ fn pause() {
     print!("\nPress Enter to continue...");
     io::stdout().flush().expect("Operation failed");
     let mut input = String::new();
-    io::stdin()
-        .read_line(&mut input)
-        .expect("Failed to read input");
+    read_line(&mut input).expect("Failed to read input");
 }
 
 #[allow(dead_code)]
 fn factorial(n: usize) -> f64 {
     (1..=n).map(|x| x as f64).product()
+}
+
+/// Reads one line from the standard input. The program ends when there is no more input.
+fn read_line(buffer: &mut String) -> io::Result<usize> {
+    let count = io::stdin().read_line(buffer)?;
+    if count == 0 {
+        println!("\nEnd of input.");
+        std::process::exit(0);
+    }
+    Ok(count)
 }

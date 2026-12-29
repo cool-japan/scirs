@@ -9,6 +9,7 @@
 //! speech recognition, and other sequence generation tasks.
 
 // use crate::activations::Softmax;
+use super::no_gradient;
 use crate::error::{NeuralError, Result};
 use crate::layers::recurrent::rnn::{RNNConfig, RecurrentActivation};
 use crate::layers::rnn_thread_safe::{
@@ -304,19 +305,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign> Layer<F> for At
     fn backward(
         &self,
         _input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        // Simplified backward pass for Attention
-        // Note: Proper implementation would require caching intermediate values from forward pass
-        // and handling the dual-input nature of attention (decoder_state, encoder_outputs)
-        // For now, create a placeholder gradient that matches input dimensions
-        // In a full implementation, this would:
-        // 1. Compute gradients w.r.t. attention weights
-        // 2. Backpropagate through softmax
-        // 3. Compute gradients for all projection layers
-        // 4. Return gradients for both decoder_state and encoder_outputs
-        let grad_input = Array::<F, IxDyn>::zeros(grad_output.dim());
-        Ok(grad_input)
+        no_gradient("Attention")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -583,25 +574,10 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign> Layer<F> for Se
 
     fn backward(
         &self,
-        input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _input: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        // Seq2SeqEncoder backward: reverse the forward pass
-        // Note: This is a simplified implementation
-        // A complete implementation would need to:
-        // 1. Cache intermediate states from forward pass
-        // 2. Implement proper RNN backpropagation through time
-        // 3. Handle bidirectional gradients correctly
-        let mut grad = grad_output.clone();
-        // Backward through RNN layers in reverse order
-        for layer in self.rnn_layers.iter().rev() {
-            grad = layer.backward(&grad, &grad)?;
-        }
-        // Backward through dropout if training
-        // (Dropout backward is typically identity during inference)
-        // Backward through embedding
-        let grad_input = self.embedding.backward(input, &grad)?;
-        Ok(grad_input)
+        no_gradient("Seq2SeqEncoder")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -918,45 +894,10 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign> Layer<F> for Se
 
     fn backward(
         &self,
-        input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _input: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        // Seq2SeqDecoder backward: reverse the forward pass
-        // Chain gradients through all subcomponents in reverse order
-        // Note: This is a simplified implementation for the Layer trait
-        // A complete implementation would need to:
-        // 1. Cache all intermediate values from forward pass
-        // 2. Properly backpropagate through the sequence generation process
-        // 3. Handle attention gradients correctly
-        // 4. Properly handle state propagation between timesteps
-        let mut grad = grad_output.clone();
-
-        // Backward through output projection
-        // Note: In a full implementation, we'd need the cached intermediate values
-        grad = self.output_projection.backward(&grad, &grad)?;
-
-        // Backward through attention if present
-        if let Some(ref attention) = self.attention {
-            // Note: Attention backward requires both decoder state and encoder outputs
-            // This is a simplified placeholder - full implementation needs proper caching
-            grad = attention.backward(&grad, &grad)?;
-        }
-
-        // Backward through RNN layers
-        for layer in self.rnn_layers.iter().rev() {
-            grad = layer.backward(&grad, &grad)?;
-        }
-
-        // Backward through dropout if training
-        if let Some(ref dropout) = self.dropout {
-            if self.is_training() {
-                grad = dropout.backward(&grad, &grad)?;
-            }
-        }
-
-        // Backward through embedding
-        let grad_input = self.embedding.backward(input, &grad)?;
-        Ok(grad_input)
+        no_gradient("Seq2SeqDecoder")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -1223,27 +1164,10 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign> Layer<F> for Se
 
     fn backward(
         &self,
-        input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _input: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        // Seq2Seq backward: chain gradients through encoder and decoder
-        // Note: This simplified implementation assumes a basic forward pass
-        // A complete implementation would need to:
-        // 1. Cache all intermediate values (encoder outputs, decoder states, attention weights)
-        // 2. Properly backpropagate through the sequence generation process
-        // 3. Handle teacher forcing vs. autoregressive generation modes
-        // 4. Implement proper gradient flow between encoder and decoder
-        // For the simplified Layer trait implementation, we approximate the gradient flow
-        // In practice, Seq2Seq training requires more sophisticated gradient computation
-
-        // Approximate decoder gradients (in reality, this depends on the specific forward mode)
-        let decoder_grad = self.decoder.backward(input, grad_output)?;
-
-        // Approximate encoder gradients
-        // Note: In teacher forcing mode, encoder gradients come through decoder attention
-        // In generation mode, encoder gradients flow through all generated timesteps
-        let encoder_grad = self.encoder.backward(input, &decoder_grad)?;
-        Ok(encoder_grad)
+        no_gradient("Seq2Seq")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {

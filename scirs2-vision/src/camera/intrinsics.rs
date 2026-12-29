@@ -355,10 +355,7 @@ impl StereoCameraSystem {
         let a = dot3(d1, d1);
         let b = dot3(d1, d2);
         let c = dot3(d2, d2);
-        let det = a * c - b * b;
-        if det.abs() < 1e-12 {
-            return None;
-        }
+        let det = scirs2_core::numeric::small_matrix::det2([[a, b], [b, c]])?;
         let e = dot3(o2, d1);
         let f = dot3(o2, d2);
         let s1 = (e * c - f * b) / det;

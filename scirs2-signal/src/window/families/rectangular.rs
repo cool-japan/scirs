@@ -233,12 +233,8 @@ pub fn rectangular_window_spectrum(
                 let denominator = (omega / 2.0).sin();
                 let magnitude = numerator / denominator;
 
-                // Phase is 0 or π depending on sign
-                if magnitude >= 0.0 {
-                    Complex64::new(magnitude, 0.0)
-                } else {
-                    Complex64::new(-magnitude, 0.0) * Complex64::i()
-                }
+                // The sign is the phase of 0 or pi
+                Complex64::new(magnitude, 0.0)
             }
         })
         .collect()

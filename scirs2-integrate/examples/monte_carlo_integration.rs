@@ -122,8 +122,8 @@ fn main() {
     // This function has a peak at x=0.5
     let peak_function = |x: ArrayView1<f64>| 1.0 / (0.1 + (x[0] - 0.5).powi(2));
 
-    // Approximate reference value
-    let reference = 3.139525976351711;
+    // Exact value: 2 / sqrt(0.1) * atan(0.5 / sqrt(0.1))
+    let reference = 2.0 / 0.1_f64.sqrt() * (0.5 / 0.1_f64.sqrt()).atan();
     println!("Reference value: {reference:.15}");
 
     // Standard Monte Carlo
@@ -143,21 +143,25 @@ fn main() {
         let normal = Normal::new(0.5, 0.2).expect("Operation failed"); // centered at peak x=0.5
 
         for i in 0..dims {
-            // Sample and clamp to [0, 1]
+            // Sample again until the point is inside [0, 1]
             let mut x: f64 = normal.sample(rng);
-            x = x.clamp(0.0, 1.0);
+            while !(0.0..=1.0).contains(&x) {
+                x = normal.sample(rng);
+            }
             point[i] = x;
         }
         point
     };
 
-    // PDF of the truncated normal distribution (simplified approximation)
+    // PDF of the truncated normal distribution: the normal density, divided by the part of it
+    // that lies in [0, 1], which is erf(0.5 / (0.2 * sqrt(2)))
+    let inside = libm::erf(0.5 / (0.2 * 2.0_f64.sqrt()));
     let normal_pdf = |x: ArrayView1<f64>| {
         let mut pdf = 1.0;
         for &xi in x.iter() {
             let z = (xi - 0.5) / 0.2;
             // Prevent numerical underflow by setting a minimum
-            let density = (-0.5 * z * z).exp() / (0.2 * (2.0 * PI).sqrt());
+            let density = (-0.5 * z * z).exp() / (0.2 * (2.0 * PI).sqrt() * inside);
             pdf *= density.max(1e-10); // Prevent zero density
         }
         pdf
@@ -198,9 +202,9 @@ fn main() {
     // Example 5: High-dimensional integration
     println!("Example 5: High-dimensional integration (5D hypersphere volume)");
 
-    // The volume of a 5D hypersphere with radius 1 is pi^(5/2) / (5/2 * Gamma(5/2))
-    // This simplifies to pi^(5/2) / (15/4), which is approximately 5.2638
-    let exact_volume: f64 = PI.powf(2.5) * 4.0 / 15.0;
+    // The volume of a 5D hypersphere with radius 1 is pi^(5/2) / Gamma(7/2) = 8 pi^2 / 15,
+    // which is approximately 5.2638
+    let exact_volume: f64 = 8.0 * PI.powi(2) / 15.0;
     println!("Exact volume of 5D unit hypersphere: {exact_volume:.15}");
 
     // Estimate the volume using Monte Carlo integration over [-1,1]^5
@@ -233,16 +237,11 @@ fn main() {
     )
     .expect("Operation failed");
 
-    // The Monte Carlo integration gives us the ratio of points inside the sphere
-    // To get the actual volume, we multiply by the volume of the 5D hypercube (2^5=32)
-    let estimated_volume = result.value * 32.0;
+    // The integral of the indicator function over the hypercube is the volume of the sphere
+    let estimated_volume = result.value;
 
-    println!(
-        "Monte Carlo result (ratio in hypercube): {:.8}",
-        result.value
-    );
     println!("Estimated hypersphere volume: {estimated_volume:.8}");
-    println!("Standard error (scaled): {:.8}", result.std_error * 32.0);
+    println!("Standard error: {:.8}", result.std_error);
     println!(
         "Absolute error: {:.8}",
         (estimated_volume as f64 - exact_volume).abs()

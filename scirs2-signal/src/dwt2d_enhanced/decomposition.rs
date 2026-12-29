@@ -16,15 +16,12 @@
 use super::types::{
     BoundaryMode, Dwt2dConfig, Dwt2dQualityMetrics, EnhancedDwt2dResult, MultilevelDwt2d,
 };
-use crate::dwt::{Wavelet, WaveletFilters};
+use crate::dwt::{analyse, coefficient_count, Wavelet, WaveletFilters};
 use crate::error::{SignalError, SignalResult};
-use scirs2_core::ndarray::{s, Array2, ArrayView1, ArrayView2};
+use scirs2_core::ndarray::Array2;
 use scirs2_core::parallel_ops::*;
-use scirs2_core::random::{Rng, RngExt};
-use scirs2_core::simd_ops::SimdUnifiedOps;
 use scirs2_core::validation::{check_positive, checkarray_finite};
 use statrs::statistics::Statistics;
-use std::sync::Arc;
 
 /// Enhanced 2D DWT decomposition with optimizations
 ///
@@ -112,19 +109,13 @@ pub fn enhanced_dwt2d_decompose(
         ..*config
     };
 
-    // Choose processing method based on configuration
-    let mut result = if use_memory_opt {
-        memory_optimized_dwt2d_decompose(data, &filters, &enhanced_config)?
-    } else if config.use_parallel && rows.min(cols) >= config.parallel_threshold {
-        parallel_dwt2d_decompose(data, &filters, &enhanced_config)?
-    } else if config.use_simd {
-        simd_dwt2d_decompose(data, &filters, &enhanced_config)?
-    } else {
-        standard_dwt2d_decompose(data, &filters, &enhanced_config)?
-    };
+    // One line after the other needs the least memory
+    let parallel =
+        !use_memory_opt && config.use_parallel && rows.min(cols) >= config.parallel_threshold;
+    let mut result = separable_dwt2d_decompose(data, &filters, &enhanced_config, parallel);
 
     // Enhanced result validation
-    validate_dwt2d_result(&result, data.dim(), config)?;
+    validate_dwt2d_result(&result, data.dim(), filters.dec_lo.len())?;
 
     // Compute quality metrics if requested
     if config.compute_metrics {
@@ -134,218 +125,51 @@ pub fn enhanced_dwt2d_decompose(
     Ok(result)
 }
 
-/// Parallel 2D DWT decomposition
-#[allow(dead_code)]
-fn parallel_dwt2d_decompose(
+/// Transforms the rows and then the columns, in parallel if asked for
+fn separable_dwt2d_decompose(
     data: &Array2<f64>,
     filters: &WaveletFilters,
     config: &Dwt2dConfig,
-) -> SignalResult<EnhancedDwt2dResult> {
-    let (rows, cols) = data.dim();
-    let data_arc = Arc::new(data.clone());
+    parallel: bool,
+) -> EnhancedDwt2dResult {
+    let transform = |values: Vec<f64>| {
+        let length = filters.dec_lo.len();
+        analyse(
+            &apply_boundary_padding(&values, length, config.boundary_mode),
+            filters,
+        )
+    };
+    let transform_all = |lines: &Array2<f64>| -> (Array2<f64>, Array2<f64>) {
+        let count = lines.nrows();
+        let line = |i: usize| transform(lines.row(i).to_vec());
+        let results: Vec<_> = if parallel {
+            (0..count).into_par_iter().map(line).collect()
+        } else {
+            (0..count).map(line).collect()
+        };
+        let shape = (
+            count,
+            coefficient_count(lines.ncols(), filters.dec_lo.len()),
+        );
+        (
+            Array2::from_shape_fn(shape, |(i, j)| results[i].0[j]),
+            Array2::from_shape_fn(shape, |(i, j)| results[i].1[j]),
+        )
+    };
 
-    // First, apply 1D DWT to all rows in parallel
-    let row_results: Vec<(Vec<f64>, Vec<f64>)> = (0..rows)
-        .into_par_iter()
-        .map(|i| {
-            let row = data_arc.row(i).to_vec();
-            let padded = apply_boundary_padding(&row, filters.dec_lo.len(), config.boundary_mode);
-            let (lo, hi) = apply_filters_simd(&padded, &filters.dec_lo, &filters.dec_hi);
-            (downsample(&lo), downsample(&hi))
-        })
-        .collect();
-
-    // Reorganize into low and high frequency components
-    let half_cols = cols.div_ceil(2);
-    let mut temp_lo = Array2::zeros((rows, half_cols));
-    let mut temp_hi = Array2::zeros((rows, half_cols));
-
-    for (i, (lo, hi)) in row_results.iter().enumerate() {
-        for (j, &val) in lo.iter().enumerate() {
-            if j < half_cols {
-                temp_lo[[i, j]] = val;
-            }
-        }
-        for (j, &val) in hi.iter().enumerate() {
-            if j < half_cols {
-                temp_hi[[i, j]] = val;
-            }
-        }
-    }
-
-    // Apply 1D DWT to columns of low and high frequency components
-    let half_rows = rows.div_ceil(2);
-
-    // Process low frequency columns
-    let lo_col_results: Vec<(usize, Vec<f64>, Vec<f64>)> = (0..half_cols)
-        .into_par_iter()
-        .map(|j| {
-            let col = temp_lo.column(j).to_vec();
-            let padded = apply_boundary_padding(&col, filters.dec_lo.len(), config.boundary_mode);
-            let (lo, hi) = apply_filters_simd(&padded, &filters.dec_lo, &filters.dec_hi);
-            (j, downsample(&lo), downsample(&hi))
-        })
-        .collect();
-
-    // Process high frequency columns
-    let hi_col_results: Vec<(usize, Vec<f64>, Vec<f64>)> = (0..half_cols)
-        .into_par_iter()
-        .map(|j| {
-            let col = temp_hi.column(j).to_vec();
-            let padded = apply_boundary_padding(&col, filters.dec_lo.len(), config.boundary_mode);
-            let (lo, hi) = apply_filters_simd(&padded, &filters.dec_lo, &filters.dec_hi);
-            (j, downsample(&lo), downsample(&hi))
-        })
-        .collect();
-
-    // Build output arrays
-    let mut approx = Array2::zeros((half_rows, half_cols));
-    let mut detail_v = Array2::zeros((half_rows, half_cols));
-    let mut detail_h = Array2::zeros((half_rows, half_cols));
-    let mut detail_d = Array2::zeros((half_rows, half_cols));
-
-    // Fill LL and HL from low frequency columns
-    for (j, lo, hi) in lo_col_results {
-        for (i, &val) in lo.iter().enumerate() {
-            if i < half_rows {
-                approx[[i, j]] = val;
-            }
-        }
-        for (i, &val) in hi.iter().enumerate() {
-            if i < half_rows {
-                detail_v[[i, j]] = val;
-            }
-        }
-    }
-
-    // Fill LH and HH from high frequency columns
-    for (j, lo, hi) in hi_col_results {
-        for (i, &val) in lo.iter().enumerate() {
-            if i < half_rows {
-                detail_h[[i, j]] = val;
-            }
-        }
-        for (i, &val) in hi.iter().enumerate() {
-            if i < half_rows {
-                detail_d[[i, j]] = val;
-            }
-        }
-    }
-
-    Ok(EnhancedDwt2dResult {
-        approx,
-        detail_h,
-        detail_v,
-        detail_d,
-        originalshape: (rows, cols),
+    let (low, high) = transform_all(data);
+    let (approx, detail_v) = transform_all(&low.reversed_axes());
+    let (detail_h, detail_d) = transform_all(&high.reversed_axes());
+    let upright = |band: Array2<f64>| band.reversed_axes().as_standard_layout().to_owned();
+    EnhancedDwt2dResult {
+        approx: upright(approx),
+        detail_h: upright(detail_h),
+        detail_v: upright(detail_v),
+        detail_d: upright(detail_d),
+        originalshape: data.dim(),
         boundary_mode: config.boundary_mode,
         metrics: None,
-    })
-}
-
-/// SIMD-optimized 2D DWT decomposition
-#[allow(dead_code)]
-fn simd_dwt2d_decompose(
-    data: &Array2<f64>,
-    filters: &WaveletFilters,
-    config: &Dwt2dConfig,
-) -> SignalResult<EnhancedDwt2dResult> {
-    let (rows, cols) = data.dim();
-
-    // Process rows with SIMD
-    let half_cols = cols.div_ceil(2);
-    let mut temp_lo = Array2::zeros((rows, half_cols));
-    let mut temp_hi = Array2::zeros((rows, half_cols));
-
-    for i in 0..rows {
-        let row = data.row(i).to_vec();
-        let padded = apply_boundary_padding(&row, filters.dec_lo.len(), config.boundary_mode);
-        let (lo, hi) = apply_filters_simd(&padded, &filters.dec_lo, &filters.dec_hi);
-
-        let lo_down = downsample(&lo);
-        let hi_down = downsample(&hi);
-
-        for (j, &val) in lo_down.iter().enumerate() {
-            if j < half_cols {
-                temp_lo[[i, j]] = val;
-            }
-        }
-        for (j, &val) in hi_down.iter().enumerate() {
-            if j < half_cols {
-                temp_hi[[i, j]] = val;
-            }
-        }
     }
-
-    // Process columns with SIMD
-    let half_rows = rows.div_ceil(2);
-    let mut approx = Array2::zeros((half_rows, half_cols));
-    let mut detail_v = Array2::zeros((half_rows, half_cols));
-    let mut detail_h = Array2::zeros((half_rows, half_cols));
-    let mut detail_d = Array2::zeros((half_rows, half_cols));
-
-    // Process low frequency columns
-    for j in 0..half_cols {
-        let col = temp_lo.column(j).to_vec();
-        let padded = apply_boundary_padding(&col, filters.dec_lo.len(), config.boundary_mode);
-        let (lo, hi) = apply_filters_simd(&padded, &filters.dec_lo, &filters.dec_hi);
-
-        let lo_down = downsample(&lo);
-        let hi_down = downsample(&hi);
-
-        for (i, &val) in lo_down.iter().enumerate() {
-            if i < half_rows {
-                approx[[i, j]] = val;
-            }
-        }
-        for (i, &val) in hi_down.iter().enumerate() {
-            if i < half_rows {
-                detail_v[[i, j]] = val;
-            }
-        }
-    }
-
-    // Process high frequency columns
-    for j in 0..half_cols {
-        let col = temp_hi.column(j).to_vec();
-        let padded = apply_boundary_padding(&col, filters.dec_lo.len(), config.boundary_mode);
-        let (lo, hi) = apply_filters_simd(&padded, &filters.dec_lo, &filters.dec_hi);
-
-        let lo_down = downsample(&lo);
-        let hi_down = downsample(&hi);
-
-        for (i, &val) in lo_down.iter().enumerate() {
-            if i < half_rows {
-                detail_h[[i, j]] = val;
-            }
-        }
-        for (i, &val) in hi_down.iter().enumerate() {
-            if i < half_rows {
-                detail_d[[i, j]] = val;
-            }
-        }
-    }
-
-    Ok(EnhancedDwt2dResult {
-        approx,
-        detail_h,
-        detail_v,
-        detail_d,
-        originalshape: (rows, cols),
-        boundary_mode: config.boundary_mode,
-        metrics: None,
-    })
-}
-
-/// Standard 2D DWT decomposition (fallback)
-#[allow(dead_code)]
-fn standard_dwt2d_decompose(
-    data: &Array2<f64>,
-    filters: &WaveletFilters,
-    config: &Dwt2dConfig,
-) -> SignalResult<EnhancedDwt2dResult> {
-    // Fallback to SIMD version without parallelism
-    simd_dwt2d_decompose(data, filters, config)
 }
 
 /// Multilevel 2D DWT decomposition with enhanced features
@@ -387,110 +211,6 @@ pub fn wavedec2_enhanced(
         originalshape: data.dim(),
         wavelet,
         config: config.clone(),
-    })
-}
-
-/// Memory-optimized 2D DWT decomposition for large images
-#[allow(dead_code)]
-fn memory_optimized_dwt2d_decompose(
-    data: &Array2<f64>,
-    filters: &WaveletFilters,
-    config: &Dwt2dConfig,
-) -> SignalResult<EnhancedDwt2dResult> {
-    let (rows, cols) = data.dim();
-    let block_size = config.block_size.min(rows.min(cols));
-
-    // Calculate output dimensions
-    let half_rows = rows.div_ceil(2);
-    let half_cols = cols.div_ceil(2);
-
-    // Initialize output arrays with better memory allocation
-    let mut approx = Array2::zeros((half_rows, half_cols));
-    let mut detail_h = Array2::zeros((half_rows, half_cols));
-    let mut detail_v = Array2::zeros((half_rows, half_cols));
-    let mut detail_d = Array2::zeros((half_rows, half_cols));
-
-    // Process in blocks to reduce memory usage
-    let overlap = filters.dec_lo.len(); // Filter length for overlap
-    let min_block_size = overlap * 2; // Minimum useful block size
-
-    // Adaptive block sizing based on available memory
-    let effective_block_size = if block_size < min_block_size {
-        min_block_size
-    } else {
-        block_size
-    };
-
-    for row_start in (0..rows).step_by(effective_block_size) {
-        let row_end = (row_start + effective_block_size + overlap).min(rows);
-
-        for col_start in (0..cols).step_by(effective_block_size) {
-            let col_end = (col_start + effective_block_size + overlap).min(cols);
-
-            // Extract block with overlap - use slice to avoid copying when possible
-            let block = data.slice(s![row_start..row_end, col_start..col_end]);
-
-            // Process block efficiently
-            let block_result = if block.is_standard_layout() {
-                // Can work directly with view for standard layout
-                process_dwt2d_block_view(&block, filters, config, row_start, col_start)?
-            } else {
-                // Need to copy for non-standard layout
-                process_dwt2d_block(&block.to_owned(), filters, config, row_start, col_start)?
-            };
-
-            // Copy valid region to output arrays with bounds checking
-            let out_row_start = row_start / 2;
-            let out_row_end = (row_start + effective_block_size).min(rows).div_ceil(2);
-            let out_col_start = col_start / 2;
-            let out_col_end = (col_start + effective_block_size).min(cols).div_ceil(2);
-
-            // Ensure we don't exceed output array bounds
-            let valid_row_end = out_row_end.min(half_rows);
-            let valid_col_end = out_col_end.min(half_cols);
-            let copy_rows = (valid_row_end - out_row_start).min(block_result.approx.nrows());
-            let copy_cols = (valid_col_end - out_col_start).min(block_result.approx.ncols());
-
-            // Vectorized copy when possible
-            if copy_rows > 0 && copy_cols > 0 {
-                let approxsrc = block_result.approx.slice(s![0..copy_rows, 0..copy_cols]);
-                let detail_hsrc = block_result.detail_h.slice(s![0..copy_rows, 0..copy_cols]);
-                let detail_vsrc = block_result.detail_v.slice(s![0..copy_rows, 0..copy_cols]);
-                let detail_dsrc = block_result.detail_d.slice(s![0..copy_rows, 0..copy_cols]);
-
-                let mut approx_dst = approx.slice_mut(s![
-                    out_row_start..out_row_start + copy_rows,
-                    out_col_start..out_col_start + copy_cols
-                ]);
-                let mut detail_h_dst = detail_h.slice_mut(s![
-                    out_row_start..out_row_start + copy_rows,
-                    out_col_start..out_col_start + copy_cols
-                ]);
-                let mut detail_v_dst = detail_v.slice_mut(s![
-                    out_row_start..out_row_start + copy_rows,
-                    out_col_start..out_col_start + copy_cols
-                ]);
-                let mut detail_d_dst = detail_d.slice_mut(s![
-                    out_row_start..out_row_start + copy_rows,
-                    out_col_start..out_col_start + copy_cols
-                ]);
-
-                approx_dst.assign(&approxsrc);
-                detail_h_dst.assign(&detail_hsrc);
-                detail_v_dst.assign(&detail_vsrc);
-                detail_d_dst.assign(&detail_dsrc);
-            }
-        }
-    }
-
-    Ok(EnhancedDwt2dResult {
-        approx,
-        detail_h,
-        detail_v,
-        detail_d,
-        originalshape: (rows, cols),
-        boundary_mode: config.boundary_mode,
-        metrics: None,
     })
 }
 
@@ -641,7 +361,7 @@ pub fn enhanced_dwt2d_adaptive(
 
 /// Apply boundary padding to a 1D signal
 fn apply_boundary_padding(signal: &[f64], filterlen: usize, mode: BoundaryMode) -> Vec<f64> {
-    let pad_len = filterlen / 2;
+    let pad_len = filterlen - 1;
     let n = signal.len();
     let mut padded = Vec::with_capacity(n + 2 * pad_len);
 
@@ -663,12 +383,12 @@ fn apply_boundary_padding(signal: &[f64], filterlen: usize, mode: BoundaryMode) 
         }
         BoundaryMode::Periodic => {
             // Wrap around
-            for i in (n - pad_len)..n {
-                padded.push(signal[i]);
+            for i in (0..pad_len).rev() {
+                padded.push(signal[n - 1 - i % n]);
             }
             padded.extend_from_slice(signal);
             for i in 0..pad_len {
-                padded.push(signal[i]);
+                padded.push(signal[i % n]);
             }
         }
         BoundaryMode::Constant(value) => {
@@ -684,7 +404,7 @@ fn apply_boundary_padding(signal: &[f64], filterlen: usize, mode: BoundaryMode) 
             }
             padded.extend_from_slice(signal);
             for i in 0..pad_len {
-                let idx = (n - 1 - i).max(0).min(n - 1);
+                let idx = (n - 1).saturating_sub(i);
                 padded.push(2.0 * signal[n - 1] - signal[idx]);
             }
         }
@@ -750,7 +470,7 @@ fn apply_boundary_padding(signal: &[f64], filterlen: usize, mode: BoundaryMode) 
             }
             padded.extend_from_slice(signal);
             for i in 0..pad_len {
-                let idx = (n - 1 - i).max(0).min(n - 1);
+                let idx = (n - 1).saturating_sub(i);
                 padded.push(2.0 * signal[n - 1] - signal[idx]);
             }
         }
@@ -767,134 +487,6 @@ fn apply_boundary_padding(signal: &[f64], filterlen: usize, mode: BoundaryMode) 
     }
 
     padded
-}
-
-/// Apply filters using SIMD optimization
-fn apply_filters_simd(
-    signal: &[f64],
-    lo_filter: &[f64],
-    hi_filter: &[f64],
-) -> (Vec<f64>, Vec<f64>) {
-    let n = signal.len();
-    let filter_len = lo_filter.len();
-    let output_len = n.saturating_sub(1) + filter_len;
-
-    let mut lo_out = vec![0.0; output_len];
-    let mut hi_out = vec![0.0; output_len];
-
-    // Enhanced SIMD convolution with better memory access patterns
-    if filter_len >= 8 && n >= 8 {
-        // Advanced vectorized path for large filters
-        apply_filters_simd_large(signal, lo_filter, hi_filter, &mut lo_out, &mut hi_out);
-    } else if filter_len >= 4 && n >= 4 {
-        // Standard SIMD path for medium filters
-        apply_filters_simd_medium(signal, lo_filter, hi_filter, &mut lo_out, &mut hi_out);
-    } else {
-        // Optimized scalar path for small filters
-        apply_filters_scalar_optimized(signal, lo_filter, hi_filter, &mut lo_out, &mut hi_out);
-    }
-
-    (lo_out, hi_out)
-}
-
-/// Downsample signal by factor of 2
-fn downsample(signal: &[f64]) -> Vec<f64> {
-    signal.iter().step_by(2).cloned().collect()
-}
-
-/// Process a single block for memory-optimized DWT
-#[allow(dead_code)]
-fn process_dwt2d_block(
-    block: &Array2<f64>,
-    filters: &WaveletFilters,
-    config: &Dwt2dConfig,
-    row_offset: usize,
-    col_offset: usize,
-) -> SignalResult<EnhancedDwt2dResult> {
-    // Enhanced block processing with offset-aware optimizations
-    let (_rows, _cols) = block.dim();
-
-    // Apply block-specific optimizations based on position
-    let optimized_config = if row_offset == 0 || col_offset == 0 {
-        // Edge blocks may benefit from different boundary handling
-        Dwt2dConfig {
-            boundary_mode: match config.boundary_mode {
-                BoundaryMode::Adaptive => BoundaryMode::Symmetric,
-                mode => mode,
-            },
-            ..*config
-        }
-    } else {
-        config.clone()
-    };
-
-    // Use enhanced SIMD processing for the block
-    simd_dwt2d_decompose(block, filters, &optimized_config)
-}
-
-/// Process a single block with ArrayView for memory-optimized DWT (zero-copy when possible)
-#[allow(dead_code)]
-fn process_dwt2d_block_view(
-    block: &ArrayView2<f64>,
-    filters: &WaveletFilters,
-    config: &Dwt2dConfig,
-    row_offset: usize,
-    col_offset: usize,
-) -> SignalResult<EnhancedDwt2dResult> {
-    // Convert view to owned array for processing
-    let block_owned = block.to_owned();
-    process_dwt2d_block(&block_owned, filters, config, row_offset, col_offset)
-}
-
-/// Advanced SIMD filter application for large filters
-#[allow(dead_code)]
-fn apply_filters_simd_large(
-    signal: &[f64],
-    lo_filter: &[f64],
-    hi_filter: &[f64],
-    lo_out: &mut [f64],
-    hi_out: &mut [f64],
-) {
-    // Optimized SIMD implementation for large filters (8+ coefficients)
-    // For now, fallback to scalar implementation
-    apply_filters_scalar_optimized(signal, lo_filter, hi_filter, lo_out, hi_out);
-}
-
-/// Standard SIMD filter application for medium filters
-#[allow(dead_code)]
-fn apply_filters_simd_medium(
-    signal: &[f64],
-    lo_filter: &[f64],
-    hi_filter: &[f64],
-    lo_out: &mut [f64],
-    hi_out: &mut [f64],
-) {
-    // Optimized SIMD implementation for medium filters (4-7 coefficients)
-    // For now, fallback to scalar implementation
-    apply_filters_scalar_optimized(signal, lo_filter, hi_filter, lo_out, hi_out);
-}
-
-/// Optimized scalar filter application
-#[allow(dead_code)]
-fn apply_filters_scalar_optimized(
-    signal: &[f64],
-    lo_filter: &[f64],
-    hi_filter: &[f64],
-    lo_out: &mut [f64],
-    hi_out: &mut [f64],
-) {
-    let n = signal.len();
-    let filter_len = lo_filter.len();
-
-    // Convolution with filters
-    for i in 0..n {
-        for j in 0..filter_len {
-            if i + j < lo_out.len() {
-                lo_out[i + j] += signal[i] * lo_filter[j];
-                hi_out[i + j] += signal[i] * hi_filter[j];
-            }
-        }
-    }
 }
 
 // =============================================================================
@@ -918,7 +510,8 @@ fn compute_subband_entropy(
     detail_d: &Array2<f64>,
 ) -> SignalResult<f64> {
     // Combine all detail coefficients
-    let coeffs: Vec<f64> = detail_h.iter()
+    let coeffs: Vec<f64> = detail_h
+        .iter()
         .chain(detail_v.iter())
         .chain(detail_d.iter())
         .map(|&x: &f64| x.abs())
@@ -974,11 +567,11 @@ fn analyze_and_select_boundary_mode(
 fn validate_dwt2d_result(
     result: &EnhancedDwt2dResult,
     originalshape: (usize, usize),
-    _config: &Dwt2dConfig,
+    filter_len: usize,
 ) -> SignalResult<()> {
     let (orig_rows, orig_cols) = originalshape;
-    let expected_rows = orig_rows.div_ceil(2);
-    let expected_cols = orig_cols.div_ceil(2);
+    let expected_rows = coefficient_count(orig_rows, filter_len);
+    let expected_cols = coefficient_count(orig_cols, filter_len);
 
     // Check dimensions of all subbands
     if result.approx.dim() != (expected_rows, expected_cols) {

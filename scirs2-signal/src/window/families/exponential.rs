@@ -127,7 +127,7 @@ pub fn kaiser(m: usize, beta: f64, sym: bool) -> SignalResult<Vec<f64>> {
 
     for i in 0..n {
         let x = (i as f64 - alpha) / alpha;
-        let arg = beta * (1.0 - x * x).sqrt();
+        let arg = beta * (1.0 - x * x).max(0.0).sqrt();
         let w_val = modified_bessel_i0(arg) / i0_beta;
         w.push(w_val);
     }
@@ -161,21 +161,16 @@ pub fn tukey(m: usize, alpha: f64, sym: bool) -> SignalResult<Vec<f64>> {
     let (n, needs_trunc) = _extend(m, sym);
 
     let mut w = Vec::with_capacity(n);
-    let taper_length = (alpha * (n - 1) as f64 / 2.0) as usize;
+    let last = (n - 1) as f64;
+    let taper_length = alpha * last / 2.0;
 
     for i in 0..n {
-        let w_val = if i < taper_length {
-            // Left taper
-            0.5 * (1.0 + (PI * i as f64 / taper_length as f64 - PI).cos())
-        } else if i >= n - taper_length {
-            // Right taper
-            let idx = n - 1 - i;
-            0.5 * (1.0 + (PI * idx as f64 / taper_length as f64 - PI).cos())
+        let distance = (i as f64).min(last - i as f64);
+        w.push(if distance < taper_length {
+            0.5 * (1.0 - (PI * distance / taper_length).cos())
         } else {
-            // Rectangular middle section
             1.0
-        };
-        w.push(w_val);
+        });
     }
 
     Ok(_truncate(w, needs_trunc))
@@ -184,7 +179,9 @@ pub fn tukey(m: usize, alpha: f64, sym: bool) -> SignalResult<Vec<f64>> {
 /// Lanczos window (sinc-based)
 ///
 /// The Lanczos window is based on the sinc function and provides
-/// good characteristics for interpolation applications.
+/// good characteristics for interpolation applications. It is the Lanczos kernel
+/// `sinc(x) sinc(x / a)` for `-a <= x <= a`; SciPy's window of this name is `sinc(x)` for
+/// `-1 <= x <= 1`.
 ///
 /// # Arguments
 /// * `m` - Number of points in the output window
@@ -363,24 +360,18 @@ pub enum ExponentialWindowType {
 // Helper functions
 
 /// Modified Bessel function of the first kind, order 0
-fn modified_bessel_i0(x: f64) -> f64 {
-    let t = x / 3.75;
-    if x.abs() < 3.75 {
-        let y = t * t;
-        1.0 + y
-            * (3.515623
-                + y * (3.089943 + y * (1.20675 + y * (0.265973 + y * (0.0360768 + y * 0.0045813)))))
-    } else {
-        let y = 1.0 / t;
-        (x.abs().exp() / x.abs().sqrt())
-            * (0.39894228
-                + y * (0.01328592
-                    + y * (0.00225319
-                        + y * (-0.00157565
-                            + y * (0.00916281
-                                + y * (-0.02057706
-                                    + y * (0.02635537 + y * (-0.01647633 + y * 0.00392377))))))))
+///
+/// All terms of the series are positive, so that their sum has full precision.
+pub(crate) fn modified_bessel_i0(x: f64) -> f64 {
+    let quarter = 0.25 * x * x;
+    let (mut sum, mut term) = (1.0, 1.0);
+    let mut k = 1.0;
+    while term > 0.25 * f64::EPSILON * sum && f64::is_finite(sum) {
+        term *= quarter / (k * k);
+        sum += term;
+        k += 1.0;
     }
+    sum
 }
 
 /// Estimate decay constant from window samples

@@ -4,8 +4,10 @@ use scirs2_core::ndarray::{Array2, ArrayView2};
 use scirs2_core::numeric::{Float, NumAssign, One};
 use std::iter::Sum;
 
+use super::kernel::evaluate;
 use crate::error::{LinalgError, LinalgResult};
 use crate::validation::validate_decomposition;
+use scirs2_core::numeric::matrix_functions as kernel;
 
 /// Compute the softmax function along a specified axis of a matrix.
 ///
@@ -192,7 +194,13 @@ where
 /// For eigendecomposition A = VDV^{-1}, this becomes:
 /// sign(A) = V * sign(D) * V^{-1}
 ///
-/// where sign(D) is the diagonal matrix with sign(λ_i) on the diagonal.
+/// where sign(D) is the diagonal matrix with sign(Re λ_i) on the diagonal. It is computed on the
+/// complex Schur form, see [`scirs2_core::numeric::matrix_functions`].
+///
+/// # Errors
+///
+/// If an eigenvalue lies on the imaginary axis (a diagonal matrix may have zeros: sign(0) = 0),
+/// or if the matrix is not square or not finite.
 ///
 /// # Arguments
 ///
@@ -217,115 +225,11 @@ pub fn signm<F>(a: &ArrayView2<F>) -> LinalgResult<Array2<F>>
 where
     F: Float + NumAssign + Sum + One + Send + Sync + scirs2_core::ndarray::ScalarOperand + 'static,
 {
-    use crate::eigen::eig;
-    use crate::solve::solve_multiple;
-
-    validate_decomposition(a, "Matrix sign computation", true)?;
-
-    let n = a.nrows();
-
-    // Special case for zero matrix
-    let mut is_zero = true;
-    for i in 0..n {
-        for j in 0..n {
-            if a[[i, j]].abs() > F::epsilon() {
-                is_zero = false;
-                break;
-            }
-        }
-        if !is_zero {
-            break;
-        }
+    // By convention sign(0) = 0 here for the elements of a diagonal matrix.
+    let zero = |x: F| x == F::zero();
+    if a.nrows() == a.ncols() && a.indexed_iter().all(|((i, j), x)| i == j || zero(*x)) {
+        validate_decomposition(a, "Matrix sign computation", true)?;
+        return Ok(a.mapv(|x| if zero(x) { x } else { x.signum() }));
     }
-
-    if is_zero {
-        return Ok(Array2::<F>::zeros((n, n))); // sign(0) = 0
-    }
-
-    // Special case for diagonal matrix
-    let mut is_diagonal = true;
-    for i in 0..n {
-        for j in 0..n {
-            if i != j && a[[i, j]].abs() > F::epsilon() {
-                is_diagonal = false;
-                break;
-            }
-        }
-        if !is_diagonal {
-            break;
-        }
-    }
-
-    if is_diagonal {
-        let mut result = Array2::<F>::zeros((n, n));
-        for i in 0..n {
-            let val = a[[i, i]];
-            if val > F::zero() {
-                result[[i, i]] = F::one();
-            } else if val < F::zero() {
-                result[[i, i]] = -F::one();
-            } else {
-                result[[i, i]] = F::zero();
-            }
-        }
-        return Ok(result);
-    }
-
-    // For general matrices, use the Newton-Schulz iteration for the matrix sign function.
-    //
-    // The matrix sign function sign(A) is defined via the Jordan decomposition:
-    // if A has no purely imaginary eigenvalues, then sign(A) satisfies
-    //   sign(A)^2 = I  and  sign(A) has the same eigenvectors as A
-    // with eigenvalues +1 (for eigenvectors with Re(lambda) > 0) and -1 otherwise.
-    //
-    // Newton's iteration: X_{k+1} = (X_k + X_k^{-1}) / 2
-    // converges quadratically to sign(A).
-    //
-    // Reference: Higham (2008), "Functions of Matrices", Chapter 5.
-    let half = F::from(0.5)
-        .ok_or_else(|| LinalgError::ComputationError("Failed to convert 0.5".to_string()))?;
-    let max_iter = 100usize;
-    let tol = F::from(1e-12).unwrap_or(F::epsilon());
-
-    let mut x = a.to_owned();
-
-    for _iter in 0..max_iter {
-        // Compute X^{-1} by solving X * X_inv = I
-        let eye = Array2::<F>::eye(n);
-        let x_inv = solve_multiple(&x.view(), &eye.view(), None)?;
-
-        // X_new = (X + X_inv) / 2
-        let x_new = (&x + &x_inv) * half;
-
-        // Check convergence: ||X_new - X||_F / ||X_new||_F
-        let diff_norm: F = x_new
-            .iter()
-            .zip(x.iter())
-            .map(|(&a, &b)| {
-                let d = a - b;
-                d * d
-            })
-            .fold(F::zero(), |acc, v| acc + v)
-            .sqrt();
-
-        let x_norm: F = x_new
-            .iter()
-            .map(|&v| v * v)
-            .fold(F::zero(), |acc, v| acc + v)
-            .sqrt();
-
-        x = x_new;
-
-        let rel_err = if x_norm > F::epsilon() {
-            diff_norm / x_norm
-        } else {
-            diff_norm
-        };
-
-        if rel_err < tol {
-            break;
-        }
-    }
-
-    Ok(x)
+    evaluate(a, kernel::signm)
 }

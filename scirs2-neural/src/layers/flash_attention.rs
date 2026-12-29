@@ -9,7 +9,7 @@
 
 use crate::error::{NeuralError, Result};
 use crate::layers::attention::AttentionConfig;
-use crate::layers::Layer;
+use crate::layers::{replace_params, Layer};
 use scirs2_core::ndarray::{s, Array, Array2, Array4, ArrayView2, IxDyn, ScalarOperand, Zip};
 use scirs2_core::numeric::{Float, NumAssign};
 use scirs2_core::random::{Rng, RngExt};
@@ -169,7 +169,7 @@ pub struct FlashAttention<F: Float + Debug + Send + Sync + NumAssign> {
     scale: F,
     /// Forward pass cache (Arc<RwLock<>> for interior mutability from &self)
     cache: Arc<RwLock<Option<ForwardCache<F>>>>,
-    /// Gradient of query weights — accumulated during backward
+    /// Gradient of query weights — of the last backward pass
     dw_query: Arc<RwLock<Array<F, IxDyn>>>,
     /// Gradient of key weights
     dw_key: Arc<RwLock<Array<F, IxDyn>>>,
@@ -883,7 +883,7 @@ where
         // d_output_concat: [B*S, D]
         let d_output_concat = grad_2d_view.dot(&w_o_2d.t());
 
-        // Accumulate dW_O: [D, D]
+        // dW_O: [D, D]
         // We need o4d reshaped to [B*S, D] as the "left" factor
         let o4d_2d = fc
             .o4d
@@ -906,10 +906,9 @@ where
                 .view_mut()
                 .into_dimensionality::<scirs2_core::ndarray::Ix2>()
                 .map_err(|_| NeuralError::InferenceError("dw_output to Ix2".into()))?;
-            // Add update (accumulate)
             Zip::from(dw_o_guard_2d)
                 .and(dw_o_update.view())
-                .for_each(|a, &b| *a += b);
+                .for_each(|a, &b| *a = b);
         }
 
         // ----------------------------------------------------------------
@@ -1031,7 +1030,7 @@ where
             .into_dimensionality::<scirs2_core::ndarray::Ix2>()
             .map_err(|_| NeuralError::InferenceError("W_V to Ix2".into()))?;
 
-        // Accumulate weight gradients
+        // Weight gradients
         let dw_q_update = input2d_view.t().dot(&dq_flat_2d);
         let dw_k_update = input2d_view.t().dot(&dk_flat_2d);
         let dw_v_update = input2d_view.t().dot(&dv_flat_2d);
@@ -1047,7 +1046,7 @@ where
                 .map_err(|_| NeuralError::InferenceError("dw_query to Ix2".into()))?;
             Zip::from(gv)
                 .and(dw_q_update.view())
-                .for_each(|a, &b| *a += b);
+                .for_each(|a, &b| *a = b);
         }
         {
             let mut g = self
@@ -1060,7 +1059,7 @@ where
                 .map_err(|_| NeuralError::InferenceError("dw_key to Ix2".into()))?;
             Zip::from(gv)
                 .and(dw_k_update.view())
-                .for_each(|a, &b| *a += b);
+                .for_each(|a, &b| *a = b);
         }
         {
             let mut g = self
@@ -1073,7 +1072,7 @@ where
                 .map_err(|_| NeuralError::InferenceError("dw_value to Ix2".into()))?;
             Zip::from(gv)
                 .and(dw_v_update.view())
-                .for_each(|a, &b| *a += b);
+                .for_each(|a, &b| *a = b);
         }
 
         // d_input = dq_flat @ W_Q^T + dk_flat @ W_K^T + dv_flat @ W_V^T
@@ -1085,6 +1084,36 @@ where
             .map_err(|e| NeuralError::InferenceError(format!("d_input reshape: {e}")))?;
 
         Ok(d_input)
+    }
+
+    fn params(&self) -> Vec<Array<F, IxDyn>> {
+        [&self.w_query, &self.w_key, &self.w_value, &self.w_output]
+            .map(Clone::clone)
+            .to_vec()
+    }
+
+    fn gradients(&self) -> Vec<Array<F, IxDyn>> {
+        [
+            &self.dw_query,
+            &self.dw_key,
+            &self.dw_value,
+            &self.dw_output,
+        ]
+        .iter()
+        .filter_map(|g| g.read().ok().map(|g| g.clone()))
+        .collect()
+    }
+
+    fn set_params(&mut self, params: &[Array<F, IxDyn>]) -> Result<()> {
+        replace_params(
+            &mut [
+                &mut self.w_query,
+                &mut self.w_key,
+                &mut self.w_value,
+                &mut self.w_output,
+            ],
+            params,
+        )
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {

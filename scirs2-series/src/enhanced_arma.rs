@@ -813,13 +813,14 @@ where
         }
 
         if n == 2 {
-            let det = matrix[[0, 0]] * matrix[[1, 1]] - matrix[[0, 1]] * matrix[[1, 0]];
-            let eps = F::from(1e-12).unwrap_or(F::epsilon());
-            if det.abs() < eps {
+            let Some(det) = scirs2_core::numeric::small_matrix::det2([
+                [matrix[[0, 0]], matrix[[0, 1]]],
+                [matrix[[1, 0]], matrix[[1, 1]]],
+            ]) else {
                 return Err(TimeSeriesError::ComputationError(
                     "Matrix is singular or nearly singular".to_string(),
                 ));
-            }
+            };
             let mut inv = Array2::zeros((2, 2));
             inv[[0, 0]] = matrix[[1, 1]] / det;
             inv[[0, 1]] = -matrix[[0, 1]] / det;

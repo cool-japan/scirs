@@ -25,13 +25,15 @@ fn main() {
         matrix.show().eval(ctx).expect("Operation failed");
 
         // Test matrix operations
-        let matrix_inv = T::matrix_inverse(matrix);
+        // (a matrix of ones has no inverse)
+        let regular = matrix + T::eye(2, ctx);
+        let matrix_inv = T::matrix_inverse(regular);
 
         println!("Matrix inverse:");
         matrix_inv.show().eval(ctx).expect("Operation failed");
 
         // Test determinant
-        let det = T::determinant(matrix);
+        let det = T::determinant(regular);
 
         println!("Determinant:");
         det.show().eval(ctx).expect("Operation failed");
@@ -42,8 +44,8 @@ fn main() {
         println!("Matrix + Scalar:");
         added.show().eval(ctx).expect("Operation failed");
 
-        // Test elementwise multiplication
-        let multiplied = matrix * vector.reshape(&[3, 1]);
+        // Test elementwise multiplication; a column is repeated for every column of the matrix
+        let multiplied = T::ones(&[3, 2], ctx) * vector.reshape(&[3, 1]);
 
         println!("Matrix * Vector:");
         multiplied.show().eval(ctx).expect("Operation failed");

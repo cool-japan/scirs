@@ -20,7 +20,7 @@ use crate::slice_container::PySliceContainer;
 /// # Example
 ///
 /// ```
-/// use numpy::{PyArray, IntoPyArray, PyArrayMethods};
+/// use scirs2_numpy::{PyArray, IntoPyArray, PyArrayMethods};
 /// use pyo3::Python;
 ///
 /// Python::attach(|py| {
@@ -100,7 +100,7 @@ where
 /// # Examples
 ///
 /// ```
-/// use numpy::{PyArray, ToPyArray, PyArrayMethods};
+/// use scirs2_numpy::{PyArray, ToPyArray, PyArrayMethods};
 /// use pyo3::Python;
 ///
 /// Python::attach(|py| {
@@ -113,8 +113,8 @@ where
 /// Due to copying the elments, this method converts non-contiguous arrays to C-order contiguous arrays.
 ///
 /// ```
-/// use numpy::prelude::*;
-/// use numpy::{PyArray, ToPyArray};
+/// use scirs2_numpy::prelude::*;
+/// use scirs2_numpy::{PyArray, ToPyArray};
 /// use ndarray::{arr3, s};
 /// use pyo3::Python;
 ///

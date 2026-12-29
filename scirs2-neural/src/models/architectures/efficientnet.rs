@@ -5,10 +5,11 @@
 //! Reference: "EfficientNet: Rethinking Model Scaling for Convolutional Neural Networks", Tan & Le (2019)
 //! <https://arxiv.org/abs/1905.11946>
 
+use super::no_gradient;
 use crate::error::{NeuralError, Result};
 use crate::layers::conv::PaddingMode;
 use crate::layers::{BatchNorm, Conv2D, Dense, Dropout, Layer};
-use scirs2_core::ndarray::{Array, IxDyn, ScalarOperand};
+use scirs2_core::ndarray::{s, Array, Ix4, IxDyn, ScalarOperand};
 use scirs2_core::numeric::{Float, NumAssign};
 use scirs2_core::random::{rngs::SmallRng, RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
@@ -287,6 +288,24 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign> SqueezeExcitati
     }
 }
 
+impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign> SqueezeExcitation<F> {
+    /// Means over height and width, `[batch, channels, 1, 1]`
+    fn pool(input: &Array<F, IxDyn>) -> Result<Array<F, IxDyn>> {
+        let image = input.view().into_dimensionality::<Ix4>().map_err(|_| {
+            NeuralError::InferenceError(format!("Expected 4D input, got {:?}", input.shape()))
+        })?;
+        let size = F::from(image.dim().2 * image.dim().3).ok_or_else(|| {
+            NeuralError::InferenceError("Failed to convert spatial size".to_string())
+        })?;
+        Ok(
+            Array::from_shape_fn((image.dim().0, image.dim().1, 1, 1), |(b, c, _, _)| {
+                image.slice(s![b, c, .., ..]).sum() / size
+            })
+            .into_dyn(),
+        )
+    }
+}
+
 impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign> Layer<F> for SqueezeExcitation<F> {
     fn forward(&self, input: &Array<F, IxDyn>) -> Result<Array<F, IxDyn>> {
         // Input shape [batch_size, channels, height, width]
@@ -308,21 +327,7 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign> Layer<F> for Sq
             )));
         }
         // Global average pooling
-        let spatial_size = F::from(height * width).ok_or_else(|| {
-            NeuralError::InferenceError("Failed to convert spatial size".to_string())
-        })?;
-        let mut x = Array::zeros(IxDyn(&[batch_size, channels, 1, 1]));
-        for b in 0..batch_size {
-            for c in 0..channels {
-                let mut sum = F::zero();
-                for h in 0..height {
-                    for w in 0..width {
-                        sum += input[[b, c, h, w]];
-                    }
-                }
-                x[[b, c, 0, 0]] = sum / spatial_size;
-            }
-        }
+        let x = Self::pool(input)?;
         // Apply squeeze
         let x = self.fc1.forward(&x)?;
         // Apply ReLU
@@ -351,51 +356,35 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign> Layer<F> for Sq
         input: &Array<F, IxDyn>,
         grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        // Approximate backward: pass gradient through the scaling operation
-        // For SE blocks, the gradient flows through the channel-wise scaling
-        let shape = input.shape();
-        if shape.len() != 4 {
-            return Ok(grad_output.clone());
+        // Repeats the forward pass, which also fills the caches of the convolutions.
+        let pooled = Self::pool(input)?;
+        let squeezed = self.fc1.forward(&pooled)?;
+        let rectified = squeezed.mapv(|v: F| v.max(F::zero()));
+        let scale = self
+            .fc2
+            .forward(&rectified)?
+            .mapv(|v| F::one() / (F::one() + (-v).exp()));
+        if grad_output.shape() != input.shape() {
+            return Err(NeuralError::DimensionMismatch(format!(
+                "Expected a gradient of the shape {:?}, got {:?}",
+                input.shape(),
+                grad_output.shape()
+            )));
         }
-        let batch_size = shape[0];
-        let channels = shape[1];
-        let height = shape[2];
-        let width = shape[3];
-
-        // Recompute the SE scale factors (forward pass values)
-        let spatial_size = F::from(height * width).ok_or_else(|| {
+        // Gradient with respect to the scale, then through sigmoid, fc2, ReLU, fc1 and the mean
+        let spatial = Self::pool(&(grad_output * input))?;
+        let size = F::from(input.shape()[2] * input.shape()[3]).ok_or_else(|| {
             NeuralError::InferenceError("Failed to convert spatial size".to_string())
         })?;
-        let mut pooled = Array::zeros(IxDyn(&[batch_size, channels, 1, 1]));
-        for b in 0..batch_size {
-            for c in 0..channels {
-                let mut sum = F::zero();
-                for h in 0..height {
-                    for w in 0..width {
-                        sum += input[[b, c, h, w]];
-                    }
-                }
-                pooled[[b, c, 0, 0]] = sum / spatial_size;
+        let by_sigmoid = spatial * &scale.mapv(|s| s * (F::one() - s) * size);
+        let mut by_relu = self.fc2.backward(&rectified, &by_sigmoid)?;
+        by_relu.zip_mut_with(&squeezed, |g, &v| {
+            if v <= F::zero() {
+                *g = F::zero();
             }
-        }
-        let squeezed = self.fc1.forward(&pooled)?;
-        let relu_out = squeezed.mapv(|v: F| v.max(F::zero()));
-        let excited = self.fc2.forward(&relu_out)?;
-        let scale = excited.mapv(|v| F::one() / (F::one() + (-v).exp()));
-
-        // Gradient through the scaling: grad_input = grad_output * scale
-        let mut grad_input = grad_output.clone();
-        for b in 0..batch_size {
-            for c in 0..channels {
-                let s = scale[[b, c, 0, 0]];
-                for h in 0..height {
-                    for w in 0..width {
-                        grad_input[[b, c, h, w]] = grad_output[[b, c, h, w]] * s;
-                    }
-                }
-            }
-        }
-        Ok(grad_input)
+        });
+        let by_pooled = self.fc1.backward(&pooled, &by_relu)?.mapv(|g| g / size);
+        Ok(grad_output * &scale + &by_pooled)
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -587,45 +576,10 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign> Layer<F> for MB
 
     fn backward(
         &self,
-        input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _input: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        // Backward pass through MBConv block
-        // If skip connection exists, gradient flows through both residual and main path
-        let mut grad = grad_output.clone();
-
-        // Backward through projection batch norm
-        grad = self.project_bn.backward(input, &grad)?;
-        // Backward through projection conv
-        grad = self.project_conv.backward(input, &grad)?;
-
-        // Backward through squeeze-and-excitation
-        if let Some(ref se) = self.se {
-            grad = se.backward(input, &grad)?;
-        }
-
-        // Backward through depthwise phases (apply swish derivative)
-        // swish'(x) = swish(x) + sigmoid(x) * (1 - swish(x))
-        grad = self.depthwise_bn.backward(input, &grad)?;
-        grad = self.depthwise_conv.backward(input, &grad)?;
-
-        // Backward through expansion phases
-        if let (Some(ref expand_conv), Some(ref expand_bn)) = (&self.expand_conv, &self.expand_bn) {
-            grad = expand_bn.backward(input, &grad)?;
-            grad = expand_conv.backward(input, &grad)?;
-        }
-
-        // For skip connection, add gradient from residual path
-        if self.has_skip_connection {
-            // Gradient flows through both paths: main path + skip
-            let mut result = grad_output.clone();
-            for i in 0..result.len() {
-                result[i] += grad[i];
-            }
-            return Ok(result);
-        }
-
-        Ok(grad)
+        no_gradient("MBConvBlock")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -868,29 +822,10 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign> Layer<F> for Ef
 
     fn backward(
         &self,
-        input: &Array<F, IxDyn>,
-        grad_output: &Array<F, IxDyn>,
+        _input: &Array<F, IxDyn>,
+        _grad_output: &Array<F, IxDyn>,
     ) -> Result<Array<F, IxDyn>> {
-        // Backward through classifier
-        let mut grad = self.classifier.backward(input, grad_output)?;
-
-        // Backward through dropout (pass-through in eval)
-        grad = self.dropout.backward(input, &grad)?;
-
-        // Backward through head
-        grad = self.head_bn.backward(input, &grad)?;
-        grad = self.head_conv.backward(input, &grad)?;
-
-        // Backward through blocks (reverse order)
-        for block in self.blocks.iter().rev() {
-            grad = block.backward(input, &grad)?;
-        }
-
-        // Backward through stem
-        grad = self.stem_bn.backward(input, &grad)?;
-        grad = self.stem_conv.backward(input, &grad)?;
-
-        Ok(grad)
+        no_gradient("EfficientNet")
     }
 
     fn update(&mut self, learning_rate: F) -> Result<()> {
@@ -926,6 +861,13 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign> Layer<F> for Ef
 mod tests {
     use super::*;
     use scirs2_core::ndarray::Array4;
+
+    /// The gradient once was that of the output, unchanged.
+    #[test]
+    fn gradient_of_squeeze_and_excitation() {
+        let block = SqueezeExcitation::<f64>::new(6, 4).expect("layer");
+        super::super::check_input_gradient(&block, &[2, 6, 2, 3]);
+    }
 
     /// Build a minimal EfficientNet config for fast testing.
     ///
@@ -1038,9 +980,9 @@ mod tests {
         let input = Array4::<f64>::from_elem((1, channels, 2, 2), 0.3).into_dyn();
         let grad_output = Array4::<f64>::from_elem((1, channels, 2, 2), 0.1).into_dyn();
 
-        let grad_input = se.backward(&input, &grad_output);
-        assert!(grad_input.is_ok());
-        let gi = grad_input.expect("Test: SE backward");
+        let gi = se
+            .backward(&input, &grad_output)
+            .expect("Test: SE backward");
         assert_eq!(gi.shape(), input.shape());
         assert!(gi.iter().all(|&v| v.is_finite()));
     }

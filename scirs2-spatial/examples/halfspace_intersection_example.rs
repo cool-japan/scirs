@@ -159,8 +159,9 @@ fn regular_polygon_example() -> Result<(), Box<dyn std::error::Error>> {
         let area = intersection.volume()?;
         println!("  Area: {area:.3}");
 
-        // Theoretical area of regular hexagon: 3*sqrt(3)/2 * radius^2
-        let theoretical_area = 3.0 * 3.0_f64.sqrt() / 2.0 * radius * radius;
+        // The sides have the distance `radius` from the centre, so that the area is
+        // 2 * sqrt(3) * radius^2
+        let theoretical_area = 2.0 * 3.0_f64.sqrt() * radius * radius;
         println!("  Theoretical area: {theoretical_area:.3}");
 
         if intersection.num_vertices() <= 8 {

@@ -1,418 +1,118 @@
 use crate::op::{ComputeContext, GradientContext, Op, OpError};
 use crate::tensor::Tensor;
-use crate::tensor_ops;
 use crate::Float;
-use scirs2_core::ndarray::{Array2, ArrayView2, Ix2};
+use scirs2_core::ndarray::{Array2, ArrayView2, Axis, Ix2};
 
-/// Matrix 1-norm (maximum column sum)
-pub struct Matrix1NormOp;
+/// The largest sum of absolute values: over the columns (the 1-norm) or over the rows (the
+/// infinity-norm) of a matrix.
+struct LargestSumNormOp {
+    /// The axis that numbers the sums: 1 for the 1-norm, 0 for the infinity-norm.
+    axis: usize,
+}
 
-impl<F: Float> Op<F> for Matrix1NormOp {
+fn matrix_of<'a, F: Float>(
+    input: &'a crate::ndarray_ext::NdArrayView<'_, F>,
+) -> Result<ArrayView2<'a, F>, OpError> {
+    input
+        .view()
+        .into_dimensionality::<Ix2>()
+        .map_err(|_| OpError::IncompatibleShape("The norm requires a 2D matrix".into()))
+}
+
+/// The number of the first largest sum and its value. A sum that is not a number is the largest.
+fn largest_sum<F: Float>(matrix: &ArrayView2<F>, axis: usize) -> (usize, F) {
+    let mut largest = (0, F::zero());
+    for (i, line) in matrix.axis_iter(Axis(axis)).enumerate() {
+        let sum = line.iter().fold(F::zero(), |sum, x| sum + x.abs());
+        if sum.is_nan() {
+            return (i, sum);
+        }
+        if sum > largest.1 {
+            largest = (i, sum);
+        }
+    }
+    largest
+}
+
+impl<F: Float> Op<F> for LargestSumNormOp {
     fn name(&self) -> &'static str {
-        "Matrix1Norm"
-    }
-
-    fn compute(&self, ctx: &mut ComputeContext<F>) -> Result<(), OpError> {
-        let input = ctx.input(0);
-        let shape = input.shape();
-
-        if shape.len() != 2 {
-            return Err(OpError::IncompatibleShape(
-                "Matrix 1-norm requires 2D matrix".into(),
-            ));
-        }
-
-        let matrix = input
-            .view()
-            .into_dimensionality::<Ix2>()
-            .map_err(|_| OpError::IncompatibleShape("Failed to convert to 2D array".into()))?;
-
-        let norm = compute_matrix_1_norm(&matrix);
-        ctx.append_output(scirs2_core::ndarray::arr0(norm).into_dyn());
-        Ok(())
-    }
-
-    fn grad(&self, ctx: &mut GradientContext<F>) {
-        let grad_output = ctx.output_grad();
-        let input = ctx.input(0);
-        let g = ctx.graph();
-
-        let input_array = match input.eval(g) {
-            Ok(arr) => arr,
-            Err(_) => {
-                ctx.append_input_grad(0, None);
-                return;
-            }
-        };
-
-        let grad_output_array = match grad_output.eval(g) {
-            Ok(arr) => arr,
-            Err(_) => {
-                ctx.append_input_grad(0, None);
-                return;
-            }
-        };
-
-        let grad_scalar = grad_output_array[[]];
-
-        if let Ok(matrix) = input_array.view().into_dimensionality::<Ix2>() {
-            let grad_matrix = compute_matrix_1_norm_gradient(&matrix, grad_scalar);
-            let grad_tensor = tensor_ops::convert_to_tensor(grad_matrix.into_dyn(), g);
-            ctx.append_input_grad(0, Some(grad_tensor));
-            return;
-        }
-
-        ctx.append_input_grad(0, None);
-    }
-}
-
-/// Matrix infinity-norm (maximum row sum)
-pub struct MatrixInfNormOp;
-
-impl<F: Float> Op<F> for MatrixInfNormOp {
-    fn name(&self) -> &'static str {
-        "MatrixInfNorm"
-    }
-
-    fn compute(&self, ctx: &mut ComputeContext<F>) -> Result<(), OpError> {
-        let input = ctx.input(0);
-        let shape = input.shape();
-
-        if shape.len() != 2 {
-            return Err(OpError::IncompatibleShape(
-                "Matrix infinity-norm requires 2D matrix".into(),
-            ));
-        }
-
-        let matrix = input
-            .view()
-            .into_dimensionality::<Ix2>()
-            .map_err(|_| OpError::IncompatibleShape("Failed to convert to 2D array".into()))?;
-
-        let norm = compute_matrix_inf_norm(&matrix);
-        ctx.append_output(scirs2_core::ndarray::arr0(norm).into_dyn());
-        Ok(())
-    }
-
-    fn grad(&self, ctx: &mut GradientContext<F>) {
-        let grad_output = ctx.output_grad();
-        let input = ctx.input(0);
-        let g = ctx.graph();
-
-        let input_array = match input.eval(g) {
-            Ok(arr) => arr,
-            Err(_) => {
-                ctx.append_input_grad(0, None);
-                return;
-            }
-        };
-
-        let grad_output_array = match grad_output.eval(g) {
-            Ok(arr) => arr,
-            Err(_) => {
-                ctx.append_input_grad(0, None);
-                return;
-            }
-        };
-
-        let grad_scalar = grad_output_array[[]];
-
-        if let Ok(matrix) = input_array.view().into_dimensionality::<Ix2>() {
-            let grad_matrix = compute_matrix_inf_norm_gradient(&matrix, grad_scalar);
-            let grad_tensor = tensor_ops::convert_to_tensor(grad_matrix.into_dyn(), g);
-            ctx.append_input_grad(0, Some(grad_tensor));
-            return;
-        }
-
-        ctx.append_input_grad(0, None);
-    }
-}
-
-/// Matrix 2-norm (largest singular value, same as spectral norm)
-/// This is an alias for spectral norm with consistent naming
-pub struct Matrix2NormOp;
-
-impl<F: Float + scirs2_core::ndarray::ScalarOperand> Op<F> for Matrix2NormOp {
-    fn name(&self) -> &'static str {
-        "Matrix2Norm"
-    }
-
-    fn compute(&self, ctx: &mut ComputeContext<F>) -> Result<(), OpError> {
-        let input = ctx.input(0);
-        let shape = input.shape();
-
-        if shape.len() != 2 {
-            return Err(OpError::IncompatibleShape(
-                "Matrix 2-norm requires 2D matrix".into(),
-            ));
-        }
-
-        let matrix = input
-            .view()
-            .into_dimensionality::<Ix2>()
-            .map_err(|_| OpError::IncompatibleShape("Failed to convert to 2D array".into()))?;
-
-        let norm = compute_matrix_2_norm(&matrix);
-        ctx.append_output(scirs2_core::ndarray::arr0(norm).into_dyn());
-        Ok(())
-    }
-
-    fn grad(&self, ctx: &mut GradientContext<F>) {
-        // Delegate to spectral norm gradient computation
-        // since 2-norm is the same as spectral norm
-        let grad_output = ctx.output_grad();
-        let input = ctx.input(0);
-        let g = ctx.graph();
-
-        let input_array = match input.eval(g) {
-            Ok(arr) => arr,
-            Err(_) => {
-                ctx.append_input_grad(0, None);
-                return;
-            }
-        };
-
-        let grad_output_array = match grad_output.eval(g) {
-            Ok(arr) => arr,
-            Err(_) => {
-                ctx.append_input_grad(0, None);
-                return;
-            }
-        };
-
-        let grad_scalar = grad_output_array[[]];
-
-        if let Ok(matrix) = input_array.view().into_dimensionality::<Ix2>() {
-            let grad_matrix = compute_matrix_2_norm_gradient(&matrix, grad_scalar);
-            let grad_tensor = tensor_ops::convert_to_tensor(grad_matrix.into_dyn(), g);
-            ctx.append_input_grad(0, Some(grad_tensor));
-            return;
-        }
-
-        ctx.append_input_grad(0, None);
-    }
-}
-
-// Helper functions
-
-/// Compute matrix 1-norm (maximum column sum)
-#[allow(dead_code)]
-fn compute_matrix_1_norm<F: Float>(matrix: &ArrayView2<F>) -> F {
-    let (m, n) = matrix.dim();
-    let mut max_col_sum = F::zero();
-
-    for j in 0..n {
-        let mut col_sum = F::zero();
-        for i in 0..m {
-            col_sum += matrix[[i, j]].abs();
-        }
-        if col_sum > max_col_sum {
-            max_col_sum = col_sum;
-        }
-    }
-
-    max_col_sum
-}
-
-/// Compute gradient for matrix 1-norm
-#[allow(dead_code)]
-fn compute_matrix_1_norm_gradient<F: Float>(matrix: &ArrayView2<F>, gradscalar: F) -> Array2<F> {
-    let (m, n) = matrix.dim();
-    let mut grad_matrix = Array2::zeros((m, n));
-
-    // Find column with maximum sum
-    let mut max_col = 0;
-    let mut max_col_sum = F::zero();
-
-    for j in 0..n {
-        let mut col_sum = F::zero();
-        for i in 0..m {
-            col_sum += matrix[[i, j]].abs();
-        }
-        if col_sum > max_col_sum {
-            max_col_sum = col_sum;
-            max_col = j;
-        }
-    }
-
-    // Gradient is sign of elements in the maximum column
-    for i in 0..m {
-        let elem = matrix[[i, max_col]];
-        grad_matrix[[i, max_col]] = if elem > F::zero() {
-            gradscalar
-        } else if elem < F::zero() {
-            -gradscalar
+        if self.axis == 1 {
+            "Matrix1Norm"
         } else {
-            F::zero()
-        };
+            "MatrixInfNorm"
+        }
     }
 
-    grad_matrix
+    fn compute(&self, ctx: &mut ComputeContext<F>) -> Result<(), OpError> {
+        let input = ctx.input(0);
+        let (_, norm) = largest_sum(&matrix_of(&input)?, self.axis);
+        ctx.append_output(scirs2_core::ndarray::arr0(norm).into_dyn());
+        Ok(())
+    }
+
+    fn grad(&self, ctx: &mut GradientContext<F>) {
+        // A node of its own: the values of the inputs are known only when the graph is evaluated.
+        let x = *ctx.input(0);
+        let gy = *ctx.output_grad();
+        let gx = Tensor::builder(ctx.graph())
+            .append_input(x, false)
+            .append_input(gy, false)
+            .build(LargestSumNormBackwardOp { axis: self.axis });
+        ctx.append_input_grad(0, Some(gx));
+    }
 }
 
-/// Compute matrix infinity-norm (maximum row sum)
-#[allow(dead_code)]
-fn compute_matrix_inf_norm<F: Float>(matrix: &ArrayView2<F>) -> F {
-    let (m, n) = matrix.dim();
-    let mut max_row_sum = F::zero();
-
-    for i in 0..m {
-        let mut row_sum = F::zero();
-        for j in 0..n {
-            row_sum += matrix[[i, j]].abs();
-        }
-        if row_sum > max_row_sum {
-            max_row_sum = row_sum;
-        }
-    }
-
-    max_row_sum
+/// Backward node of [`LargestSumNormOp`]: the signs of the elements in the largest sum.
+struct LargestSumNormBackwardOp {
+    axis: usize,
 }
 
-/// Compute gradient for matrix infinity-norm
-#[allow(dead_code)]
-fn compute_matrix_inf_norm_gradient<F: Float>(matrix: &ArrayView2<F>, grad_scalar: F) -> Array2<F> {
-    let (m, n) = matrix.dim();
-    let mut grad_matrix = Array2::zeros((m, n));
+impl<F: Float> Op<F> for LargestSumNormBackwardOp {
+    fn name(&self) -> &'static str {
+        "MatrixNormBackward"
+    }
 
-    // Find row with maximum sum
-    let mut max_row = 0;
-    let mut max_row_sum = F::zero();
-
-    for i in 0..m {
-        let mut row_sum = F::zero();
-        for j in 0..n {
-            row_sum += matrix[[i, j]].abs();
+    fn compute(&self, ctx: &mut ComputeContext<F>) -> Result<(), OpError> {
+        let input = ctx.input(0);
+        let matrix = matrix_of(&input)?;
+        let gy = ctx.input(1);
+        let gy = gy.iter().next().copied().ok_or_else(|| {
+            OpError::IncompatibleShape("The gradient of a norm is a single number".into())
+        })?;
+        let mut gradient = Array2::<F>::zeros(matrix.dim());
+        if !matrix.is_empty() {
+            let (i, _) = largest_sum(&matrix, self.axis);
+            let axis = Axis(self.axis);
+            for (g, &x) in gradient
+                .index_axis_mut(axis, i)
+                .iter_mut()
+                .zip(matrix.index_axis(axis, i))
+            {
+                *g = if x == F::zero() {
+                    F::zero()
+                } else {
+                    gy * x.signum()
+                };
+            }
         }
-        if row_sum > max_row_sum {
-            max_row_sum = row_sum;
-            max_row = i;
-        }
+        ctx.append_output(gradient.into_dyn());
+        Ok(())
     }
 
-    // Gradient is sign of elements in the maximum row
-    for j in 0..n {
-        let elem = matrix[[max_row, j]];
-        grad_matrix[[max_row, j]] = if elem > F::zero() {
-            grad_scalar
-        } else if elem < F::zero() {
-            -grad_scalar
-        } else {
-            F::zero()
-        };
+    fn grad(&self, ctx: &mut GradientContext<F>) {
+        // The signs are constant: only the gradient that came in is passed on.
+        let x = *ctx.input(0);
+        let gradient = *ctx.output_grad();
+        let g = ctx.graph();
+        let ones = crate::tensor_ops::ones(&crate::tensor_ops::shape(ctx.input(1)), g);
+        let signs = Tensor::builder(g)
+            .append_input(x, false)
+            .append_input(ones, false)
+            .build(LargestSumNormBackwardOp { axis: self.axis });
+        let zeros = crate::tensor_ops::zeros(&crate::tensor_ops::shape(x), g);
+        ctx.append_input_grad(0, Some(zeros));
+        ctx.append_input_grad(1, Some(crate::tensor_ops::sum_all(gradient * signs)));
     }
-
-    grad_matrix
-}
-
-/// Compute matrix 2-norm (largest singular value)
-#[allow(dead_code)]
-fn compute_matrix_2_norm<F: Float + scirs2_core::ndarray::ScalarOperand>(
-    matrix: &ArrayView2<F>,
-) -> F {
-    // Use power iteration to find the largest singular value
-    let (_, sigma_max) = power_iteration_2norm(
-        matrix,
-        50,
-        F::from(1e-8).expect("Failed to convert constant to float"),
-    );
-    sigma_max
-}
-
-/// Power iteration for 2-norm computation
-#[allow(dead_code)]
-fn power_iteration_2norm<F: Float + scirs2_core::ndarray::ScalarOperand>(
-    matrix: &ArrayView2<F>,
-    max_iter: usize,
-    tol: F,
-) -> (scirs2_core::ndarray::Array1<F>, F) {
-    let (m, n) = matrix.dim();
-
-    // Initialize with normalized vector
-    let mut u = scirs2_core::ndarray::Array1::<F>::zeros(m);
-    u[0] = F::one();
-
-    // Add some perturbation to avoid getting stuck
-    for i in 1..m {
-        u[i] = F::from(0.01).expect("Failed to convert constant to float")
-            * F::from(i as f64).expect("Failed to convert to float");
-    }
-
-    // Normalize
-    let norm = u.iter().fold(F::zero(), |acc, &x| acc + x * x).sqrt();
-    if norm > F::epsilon() {
-        u.mapv_inplace(|x| x / norm);
-    }
-
-    let mut prev_sigma = F::zero();
-
-    for _iter in 0..max_iter {
-        // A * u
-        let au = matrix.dot(&u);
-
-        // A^T * (A * u)
-        let atau = matrix.t().dot(&au);
-
-        // Compute norm (approximate eigenvalue of A^T * A)
-        let sigma = atau.iter().fold(F::zero(), |acc, &x| acc + x * x).sqrt();
-
-        // Check convergence
-        if (sigma - prev_sigma).abs() < tol {
-            // Final computation of actual singular value
-            let au_final = matrix.dot(&u);
-            let sigma_final = au_final
-                .iter()
-                .fold(F::zero(), |acc, &x| acc + x * x)
-                .sqrt();
-            return (u, sigma_final);
-        }
-
-        prev_sigma = sigma;
-
-        // Normalize for next iteration
-        let norm = atau.iter().fold(F::zero(), |acc, &x| acc + x * x).sqrt();
-        if norm > F::epsilon() {
-            u = atau.mapv(|x| x / norm);
-        }
-    }
-
-    // Final estimate
-    let au = matrix.dot(&u);
-    let sigma = au.iter().fold(F::zero(), |acc, &x| acc + x * x).sqrt();
-    (u, sigma)
-}
-
-/// Compute gradient for matrix 2-norm
-#[allow(dead_code)]
-fn compute_matrix_2_norm_gradient<F: Float + scirs2_core::ndarray::ScalarOperand>(
-    matrix: &ArrayView2<F>,
-    grad_scalar: F,
-) -> Array2<F> {
-    let (m, n) = matrix.dim();
-
-    // Recompute the singular vectors
-    let (u, sigma) = power_iteration_2norm(
-        matrix,
-        20,
-        F::from(1e-6).expect("Failed to convert constant to float"),
-    );
-
-    // Compute v = A^T * u / sigma
-    let v = if sigma > F::epsilon() {
-        matrix.t().dot(&u) / sigma
-    } else {
-        scirs2_core::ndarray::Array1::zeros(n)
-    };
-
-    // Create outer product u * v^T
-    let mut grad_matrix = Array2::zeros((m, n));
-    for i in 0..m {
-        for j in 0..n {
-            grad_matrix[[i, j]] = u[i] * v[j] * grad_scalar;
-        }
-    }
-
-    grad_matrix
 }
 
 // Public API functions
@@ -420,30 +120,27 @@ fn compute_matrix_2_norm_gradient<F: Float + scirs2_core::ndarray::ScalarOperand
 /// Compute the 1-norm of a matrix (maximum column sum)
 #[allow(dead_code)]
 pub fn norm1<'g, F: Float>(matrix: &Tensor<'g, F>) -> Tensor<'g, F> {
-    let g = matrix.graph();
-    Tensor::builder(g)
+    Tensor::builder(matrix.graph())
         .append_input(matrix, false)
-        .build(Matrix1NormOp)
+        .build(LargestSumNormOp { axis: 1 })
 }
 
 /// Compute the 2-norm of a matrix (largest singular value)
+///
+/// The same as [`spectral_norm`](crate::tensor_ops::spectral_norm).
 #[allow(dead_code)]
 pub fn norm2<'g, F: Float + scirs2_core::ndarray::ScalarOperand>(
     matrix: &Tensor<'g, F>,
 ) -> Tensor<'g, F> {
-    let g = matrix.graph();
-    Tensor::builder(g)
-        .append_input(matrix, false)
-        .build(Matrix2NormOp)
+    crate::tensor_ops::norm_ops::spectral_norm(matrix)
 }
 
 /// Compute the infinity-norm of a matrix (maximum row sum)
 #[allow(dead_code)]
 pub fn norminf<'g, F: Float>(matrix: &Tensor<'g, F>) -> Tensor<'g, F> {
-    let g = matrix.graph();
-    Tensor::builder(g)
+    Tensor::builder(matrix.graph())
         .append_input(matrix, false)
-        .build(MatrixInfNormOp)
+        .build(LargestSumNormOp { axis: 0 })
 }
 
 /// Compute the Frobenius norm of a matrix

@@ -343,71 +343,7 @@ fn chi_square_pvalue(x: f64, df: usize) -> f64 {
 
 /// Compute polynomial roots using companion matrix method
 fn compute_polynomial_roots(coeffs: &Array1<f64>) -> SignalResult<Vec<Complex64>> {
-    let n = coeffs.len().saturating_sub(1);
-
-    if n == 0 {
-        return Ok(vec![]);
-    }
-
-    if coeffs[0].abs() < 1e-15 {
-        return Err(SignalError::ComputationError(
-            "Leading coefficient is too small".to_string(),
-        ));
-    }
-
-    // For simple cases, provide analytical solutions
-    match n {
-        1 => {
-            // Linear: ax + b = 0 => x = -b/a
-            let root = Complex64::new(-coeffs[1] / coeffs[0], 0.0);
-            Ok(vec![root])
-        }
-        2 => {
-            // Quadratic: ax² + bx + c = 0
-            let a = coeffs[0];
-            let b = coeffs[1];
-            let c = coeffs[2];
-
-            let discriminant = b * b - 4.0 * a * c;
-
-            if discriminant >= 0.0 {
-                let sqrt_d = discriminant.sqrt();
-                let root1 = Complex64::new((-b + sqrt_d) / (2.0 * a), 0.0);
-                let root2 = Complex64::new((-b - sqrt_d) / (2.0 * a), 0.0);
-                Ok(vec![root1, root2])
-            } else {
-                let sqrt_d = (-discriminant).sqrt();
-                let real_part = -b / (2.0 * a);
-                let imag_part = sqrt_d / (2.0 * a);
-                let root1 = Complex64::new(real_part, imag_part);
-                let root2 = Complex64::new(real_part, -imag_part);
-                Ok(vec![root1, root2])
-            }
-        }
-        _ => {
-            // For higher-order polynomials, find the genuine roots as the
-            // eigenvalues of the monic polynomial's companion matrix
-            // (Frobenius form), rather than fabricating a hardcoded
-            // "likely stable"/"potentially unstable" placeholder root from
-            // a coarse coefficient-sum heuristic.
-            let mut companion = Array2::<f64>::zeros((n, n));
-            for i in 0..n {
-                companion[[0, i]] = -coeffs[i + 1] / coeffs[0];
-            }
-            for i in 1..n {
-                companion[[i, i - 1]] = 1.0;
-            }
-
-            let (eigenvalues, _) = linalg_eig(&companion.view(), None).map_err(|e| {
-                SignalError::ComputationError(format!("Polynomial root computation failed: {e}"))
-            })?;
-
-            Ok(eigenvalues
-                .iter()
-                .map(|z| Complex64::new(z.re, z.im))
-                .collect())
-        }
-    }
+    crate::poly::roots(&coeffs.to_vec())
 }
 
 /// Information criteria for model selection

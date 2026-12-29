@@ -99,9 +99,7 @@ pub fn discrete_lyapunov(a: &ArrayView2<f64>, q: &ArrayView2<f64>) -> LinalgResu
 /// Solve the continuous algebraic Riccati equation (CARE):
 ///   A^T X + X A - X B R^{-1} B^T X + Q = 0
 ///
-/// Uses the Hamiltonian matrix eigenvalue decomposition approach.  The 2n×2n
-/// Hamiltonian is formed and its stable invariant subspace (eigenvalues with
-/// negative real part) is extracted to compute X.
+/// This is [`solve_continuous_riccati`](crate::matrix_equations::solve_continuous_riccati) for `f64`.
 ///
 /// # Arguments
 /// * `a` - State matrix A (n×n)
@@ -131,79 +129,7 @@ pub fn care(
     q: &ArrayView2<f64>,
     r: &ArrayView2<f64>,
 ) -> LinalgResult<Array2<f64>> {
-    let n = a.shape()[0];
-    let m = b.shape()[1];
-
-    if a.shape()[1] != n {
-        return Err(LinalgError::ShapeError("Matrix A must be square".into()));
-    }
-    if b.shape()[0] != n {
-        return Err(LinalgError::ShapeError(format!(
-            "Matrix B must have {n} rows"
-        )));
-    }
-    if q.shape() != [n, n] {
-        return Err(LinalgError::ShapeError("Matrix Q must be n×n".into()));
-    }
-    if r.shape() != [m, m] {
-        return Err(LinalgError::ShapeError("Matrix R must be m×m".into()));
-    }
-
-    // Form the Hamiltonian H = [[A, -S], [-Q, -A^T]] where S = B R^{-1} B^T
-    let r_inv = crate::inv(r, None)?;
-    let s = b.dot(&r_inv).dot(&b.t()); // n×n
-
-    let mut h = Array2::<f64>::zeros((2 * n, 2 * n));
-    h.slice_mut(s![..n, ..n]).assign(a);
-    h.slice_mut(s![..n, n..]).assign(&s.mapv(|v| -v));
-    h.slice_mut(s![n.., ..n]).assign(&q.mapv(|v| -v));
-    h.slice_mut(s![n.., n..]).assign(&a.t().mapv(|v| -v));
-
-    // Compute the stable invariant subspace via the matrix sign function.
-    //
-    // The matrix sign function sign(H) satisfies:
-    //   sign(H)^2 = I,  and the stable/unstable invariant subspaces are the
-    //   eigenspaces of sign(H) corresponding to ±1.
-    //
-    // Iteration (Roberts/Kenney-Laub):
-    //   S_{k+1} = (S_k + S_k^{-1}) / 2,  S_0 = H
-    // This converges quadratically to sign(H).
-    //
-    // The stable projector is P = (I - sign(H)) / 2 (rank n).
-    let frob_norm: f64 = h.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let mut sign_h = h.clone();
-
-    for _ in 0..50 {
-        let sign_inv = crate::inv(&sign_h.view(), None)?;
-        let sign_new = (&sign_h + &sign_inv) * 0.5;
-        let diff: f64 = (&sign_new - &sign_h)
-            .iter()
-            .map(|v| v.abs())
-            .fold(0.0_f64, f64::max);
-        sign_h = sign_new;
-        if diff < 1e-12 * (1.0 + frob_norm) {
-            break;
-        }
-    }
-
-    // Stable projector P = (I - sign(H)) / 2
-    let eye_2n = Array2::<f64>::eye(2 * n);
-    let p_stable = (&eye_2n - &sign_h) * 0.5;
-
-    // The stable invariant subspace = column space of p_stable (rank n).
-    // Extract an orthonormal basis via SVD.
-    let (u_svd, _sv, _vt) = crate::decomposition::svd(&p_stable.view(), true, None)?;
-
-    // First n left singular vectors span the stable subspace
-    let u_stable = u_svd.slice(s![.., ..n]).to_owned();
-    let u1 = u_stable.slice(s![..n, ..]).to_owned();
-    let u2 = u_stable.slice(s![n.., ..]).to_owned();
-
-    let u1_inv = crate::inv(&u1.view(), None)?;
-    let x = u2.dot(&u1_inv);
-
-    // Symmetrize
-    Ok((&x + &x.t()) * 0.5)
+    crate::matrix_equations::solve_continuous_riccati(a, b, q, r)
 }
 
 // -----------------------------------------------------------------------
@@ -213,8 +139,7 @@ pub fn care(
 /// Solve the discrete algebraic Riccati equation (DARE):
 ///   X = A^T X A - A^T X B (R + B^T X B)^{-1} B^T X A + Q
 ///
-/// Uses a Structure-Preserving Doubling Algorithm (SDA) followed by a
-/// Newton refinement step if the doubling algorithm does not converge.
+/// This is [`solve_discrete_riccati`](crate::matrix_equations::solve_discrete_riccati) for `f64`.
 ///
 /// # Arguments
 /// * `a` - State matrix A (n×n)
