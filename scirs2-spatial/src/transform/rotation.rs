@@ -894,10 +894,10 @@ impl Rotation {
         let two_pi_u3 = 2.0 * PI * u3;
 
         let quat = array![
-            sqrt_1_minus_u1 * (two_pi_u2 / 2.0).sin(),
-            sqrt_1_minus_u1 * (two_pi_u2 / 2.0).cos(),
-            sqrt_u1 * (two_pi_u3 / 2.0).sin(),
-            sqrt_u1 * (two_pi_u3 / 2.0).cos()
+            sqrt_1_minus_u1 * two_pi_u2.sin(),
+            sqrt_1_minus_u1 * two_pi_u2.cos(),
+            sqrt_u1 * two_pi_u3.sin(),
+            sqrt_u1 * two_pi_u3.cos()
         ];
 
         Rotation { quat }
@@ -1206,5 +1206,33 @@ mod tests {
         // Distance from rotation to itself should be 0
         let dist3 = rot1.angular_distance(&rot1);
         assert_relative_eq!(dist3, 0.0, epsilon = 1e-10);
+    }
+
+    #[test]
+    fn test_rotation_random_is_uniform() {
+        // The columns of the matrix are the rotated x, y and z axes. For uniform
+        // rotations, each of them falls into the 8 octants of space equally often.
+        let n = 80_000;
+        let mut counts = [[0_i32; 8]; 3];
+        for _ in 0..n {
+            let matrix = Rotation::random().as_matrix();
+            for (axis, octants) in counts.iter_mut().enumerate() {
+                let octant = usize::from(matrix[[0, axis]] > 0.0)
+                    + 2 * usize::from(matrix[[1, axis]] > 0.0)
+                    + 4 * usize::from(matrix[[2, axis]] > 0.0);
+                octants[octant] += 1;
+            }
+        }
+
+        // 10_000 are expected in each octant, with a standard deviation of 94.
+        // There is no seed, so the limit is more than 10 standard deviations.
+        for octants in &counts {
+            for count in octants {
+                assert!(
+                    (count - n / 8).abs() < 1_000,
+                    "not uniform, counts per axis and octant: {counts:?}"
+                );
+            }
+        }
     }
 }
