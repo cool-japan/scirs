@@ -319,8 +319,8 @@ ahash = { version = "0.8" }
 
 # Database drivers
 # SQLite files in pure Rust. 0.4.2 has another engine (turso_core); 0.1.2 to 0.4.1 damaged indexes.
-oxisql-core = "0.4.2"
-oxisql-sqlite-compat = "0.4.2"
+oxisql-core = "0.4.3"
+oxisql-sqlite-compat = "0.4.3"
 # sqlx removed - not used (postgres/mysql implementations are stubs)
 # mongodb removed - stub only, not actually used
 # redis removed - stub only, not actually used
