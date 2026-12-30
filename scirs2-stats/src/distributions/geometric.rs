@@ -81,18 +81,15 @@ impl<F: Float + NumCast + std::fmt::Display> Geometric<F> {
     /// ```
     pub fn pmf(&self, k: F) -> F {
         let zero = F::zero();
-        let one = F::one();
-
-        // Check if k is a non-negative integer
-        if k < zero || !Self::is_integer(k) {
+        if !k.is_finite() || k < zero || !Self::is_integer(k) {
             return zero;
         }
+        if k == zero {
+            return self.p;
+        }
 
-        let k_usize = k.to_usize().expect("Operation failed");
-
-        // PMF = p * (1 - p)^k
-        let q = one - self.p; // q = 1 - p
-        self.p * q.powf(F::from(k_usize).expect("Failed to convert to float"))
+        // Retain the decay even when 1 - p rounds to 1.
+        self.p * (k * (-self.p).ln_1p()).exp()
     }
 
     /// Calculate the log of the probability mass function (log-PMF) at a given point
@@ -112,25 +109,19 @@ impl<F: Float + NumCast + std::fmt::Display> Geometric<F> {
     ///
     /// let geom = Geometric::new(0.3f64).expect("Operation failed");
     /// let log_pmf_at_2 = geom.log_pmf(2.0);
-    /// assert!((log_pmf_at_2 - (-1.9164)) < 1e-4);
+    /// assert!((log_pmf_at_2 - (-1.917323)).abs() < 1e-6);
     /// ```
     pub fn log_pmf(&self, k: F) -> F {
         let zero = F::zero();
-        let neg_infinity = F::neg_infinity();
-
-        // Check if k is a non-negative integer
-        if k < zero || !Self::is_integer(k) {
-            return neg_infinity;
+        if !k.is_finite() || k < zero || !Self::is_integer(k) {
+            return F::neg_infinity();
+        }
+        // At p = 1 the unguarded product would be 0 * -infinity.
+        if k == zero {
+            return self.p.ln();
         }
 
-        let k_usize = k.to_usize().expect("Operation failed");
-        let k_f = F::from(k_usize).expect("Failed to convert to float");
-
-        // log-PMF = ln(p) + k * ln(1 - p)
-        let one = F::one();
-        let q = one - self.p; // q = 1 - p
-
-        self.p.ln() + k_f * q.ln()
+        self.p.ln() + k * (-self.p).ln_1p()
     }
 
     /// Calculate the cumulative distribution function (CDF) at a given point
@@ -161,13 +152,12 @@ impl<F: Float + NumCast + std::fmt::Display> Geometric<F> {
             return zero;
         }
 
-        // Floor k to handle non-integer values
-        let k_floor = k.floor();
-        let k_int = k_floor.to_usize().expect("Operation failed");
+        if k < one {
+            return self.p;
+        }
 
-        // Calculate CDF = 1 - (1 - p)^(k+1)
-        let q = one - self.p; // q = 1 - p
-        one - q.powf(F::from(k_int + 1).expect("Failed to convert to float"))
+        // Evaluate 1 - (1 - p)^(floor(k) + 1) without cancelling either tail.
+        -((k.floor() + one) * (-self.p).ln_1p()).exp_m1()
     }
 
     /// Inverse of the cumulative distribution function (quantile function)
@@ -359,7 +349,7 @@ impl<F: Float + NumCast + std::fmt::Display> Geometric<F> {
     ///
     /// let geom = Geometric::new(0.3f64).expect("Operation failed");
     /// let kurtosis = geom.kurtosis();
-    /// assert!((kurtosis - 6.9) < 1e-1);
+    /// assert!((kurtosis - 6.128571).abs() < 1e-6);
     /// ```
     pub fn kurtosis(&self) -> F {
         // Excess Kurtosis = 6 + p^2/(1-p)
@@ -383,14 +373,14 @@ impl<F: Float + NumCast + std::fmt::Display> Geometric<F> {
     ///
     /// let geom = Geometric::new(0.3f64).expect("Operation failed");
     /// let entropy = geom.entropy();
-    /// assert!((entropy - 2.937588) < 1e-6);
+    /// assert!((entropy - 2.036214).abs() < 1e-6);
     /// ```
     pub fn entropy(&self) -> F {
-        // Entropy = -[(1-p)*ln(1-p) + p*ln(p)] / p
-        let one = F::one();
-        let q = one - self.p; // q = 1 - p
-
-        -(q * q.ln() + self.p * self.p.ln()) / self.p
+        if self.p == F::one() {
+            return F::zero();
+        }
+        let q = F::one() - self.p;
+        -self.p.ln() - q * (-self.p).ln_1p() / self.p
     }
 
     /// Calculate the median of the distribution
@@ -411,10 +401,10 @@ impl<F: Float + NumCast + std::fmt::Display> Geometric<F> {
     pub fn median(&self) -> F {
         // Median = ceiling(ln(0.5)/ln(1-p)) - 1
         let half = F::from(0.5).expect("Failed to convert constant to float");
-        let one = F::one();
-        let q = one - self.p; // q = 1 - p
-
-        (half.ln() / q.ln()).ceil() - one
+        if self.p >= half {
+            return F::zero();
+        }
+        (half.ln() / (-self.p).ln_1p()).ceil() - F::one()
     }
 
     /// Calculate the mode of the distribution
@@ -484,6 +474,58 @@ impl<F: Float + NumCast + std::fmt::Display> SampleableDistribution<F> for Geome
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+
+    #[test]
+    fn test_geometric_certain_success() {
+        let geom = Geometric::new(1.0f64).expect("valid probability");
+        assert_eq!(geom.log_pmf(0.0), 0.0);
+        assert_eq!(geom.log_pmf(1.0), f64::NEG_INFINITY);
+        assert_eq!(geom.entropy(), 0.0);
+        assert_eq!(geom.median(), 0.0);
+    }
+
+    #[test]
+    fn test_geometric_count_beyond_usize() {
+        let geom = Geometric::new(0.5f64).expect("valid probability");
+        let k = 2.0f64.powi(64);
+        assert_eq!(geom.pmf(k), 0.0);
+        assert_relative_eq!(geom.log_pmf(k), -k * std::f64::consts::LN_2);
+        assert_eq!(geom.cdf(k), 1.0);
+    }
+
+    #[test]
+    fn test_geometric_small_success_probability() {
+        // Rounding 1 - p to 1 loses both the lower tail and the decay at k = 1/p.
+        let p = 2.0f64.powi(-56);
+        let geom = Geometric::new(p).expect("valid probability");
+        assert_eq!(geom.cdf(0.0), p);
+        assert_relative_eq!(geom.cdf(1.5), 2.0 * p, epsilon = 0.0, max_relative = 1e-14);
+        let k = p.recip();
+        assert_relative_eq!(
+            geom.pmf(k),
+            p / std::f64::consts::E,
+            epsilon = 0.0,
+            max_relative = 1e-14
+        );
+        assert_relative_eq!(geom.log_pmf(k), p.ln() - 1.0, epsilon = 1e-14);
+        assert_relative_eq!(geom.cdf(k), -(-1.0f64).exp_m1(), epsilon = 1e-14);
+        assert_relative_eq!(geom.entropy(), 1.0 - p.ln(), epsilon = 1e-14);
+        assert_relative_eq!(
+            geom.median(),
+            std::f64::consts::LN_2 / p,
+            max_relative = 1e-14
+        );
+
+        let p32 = 2.0f32.powi(-26);
+        let geom32 = Geometric::new(p32).expect("valid probability");
+        assert_eq!(geom32.cdf(0.5), p32);
+        assert_relative_eq!(
+            geom32.cdf(2.0),
+            3.0 * p32,
+            epsilon = 0.0,
+            max_relative = 1e-6
+        );
+    }
 
     #[test]
     fn test_geometric_creation() {
