@@ -492,7 +492,7 @@ const supportsThreads = typeof SharedArrayBuffer !== 'undefined';
 
 ## Resources
 
-- [wasm-bindgen documentation](https://rustwasm.github.io/wasm-bindgen/)
+- [wasm-bindgen documentation](https://wasm-bindgen.github.io/wasm-bindgen/)
 - [wasm-pack documentation](https://rustwasm.github.io/wasm-pack/)
 - [WebAssembly MDN](https://developer.mozilla.org/en-US/docs/WebAssembly)
 - [Rust WASM Book](https://rustwasm.github.io/docs/book/)
