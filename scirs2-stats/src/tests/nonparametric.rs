@@ -540,6 +540,10 @@ where
 /// in treatments across multiple test attempts. It is similar to the Kruskal-Wallis test,
 /// but used for dependent samples (repeated measures design).
 ///
+/// Equal values within a row receive average ranks. The statistic includes
+/// the within-row tie correction. If every row is constant, the result is
+/// a statistic of zero and a p-value of one.
+///
 /// # Arguments
 ///
 /// * `data` - A matrix where rows represent subjects and columns represent treatments/conditions
@@ -579,6 +583,13 @@ where
         + std::ops::AddAssign
         + std::fmt::Display,
 {
+    friedman_impl(data)
+}
+
+// Shared by the tuple and structured APIs without adding bounds to either.
+pub(crate) fn friedman_impl<F: Float>(
+    data: &scirs2_core::ndarray::ArrayView2<F>,
+) -> StatsResult<(F, F)> {
     // Get the number of subjects (n) and treatments (k)
     let n = data.nrows();
     let k = data.ncols();
@@ -590,8 +601,9 @@ where
         ));
     }
 
-    // Rank data within each subject (row)
-    let mut ranks = scirs2_core::ndarray::Array2::<F>::zeros((n, k));
+    // Accumulate ranks directly to avoid storing a full matrix of ranks.
+    let mut rank_sums = vec![0.0_f64; k];
+    let mut tie_sum = 0.0_f64;
 
     for i in 0..n {
         // Extract the row
@@ -617,52 +629,36 @@ where
                 tied_idx += 1;
             }
 
-            // Calculate average rank for this tie group
-            let _tie_count = tied_idx - rank_idx + 1;
-            let avg_rank = F::from(rank_idx + tied_idx).expect("Failed to convert to float")
-                / F::from(2.0).expect("Failed to convert constant to float")
-                + F::one();
-
-            // Assign average rank to all tied values
-            for data_item in rowdata.iter().take(tied_idx + 1).skip(rank_idx) {
-                let col_idx = data_item.1;
-                ranks[[i, col_idx]] = avg_rank;
+            let t = (tied_idx - rank_idx + 1) as f64;
+            tie_sum += t * (t * t - 1.0);
+            let avg_rank = (rank_idx + tied_idx) as f64 / 2.0 + 1.0;
+            for &(_, col) in &rowdata[rank_idx..=tied_idx] {
+                rank_sums[col] += avg_rank;
             }
-
-            // Move to the next group
             rank_idx = tied_idx + 1;
         }
     }
 
-    // Calculate rank sums for each treatment (column)
-    let mut rank_sums = vec![F::zero(); k];
-    for j in 0..k {
-        let mut col_sum = F::zero();
-        for i in 0..n {
-            col_sum += ranks[[i, j]];
-        }
-        rank_sums[j] = col_sum;
+    // A tie of size t removes (t^3 - t) / 12 from within-row rank variation.
+    let n_f = n as f64;
+    let k_f = k as f64;
+    let correction = 1.0 - tie_sum / (n_f * k_f * (k_f * k_f - 1.0));
+    if correction <= 0.0 {
+        // All treatments are tied within each subject.
+        return Ok((F::zero(), F::one()));
     }
 
-    // Calculate the test statistic
-    let n_f = F::from(n).expect("Failed to convert to float");
-    let k_f = F::from(k).expect("Failed to convert to float");
-
-    let mut sum_ranks_squared = F::zero();
-    for &rank_sum in &rank_sums {
-        sum_ranks_squared += rank_sum.powi(2);
-    }
-
-    let chi2 = (F::from(12.0).expect("Failed to convert constant to float")
-        / (n_f * k_f * (k_f + F::one())))
-        * sum_ranks_squared
-        - F::from(3.0).expect("Failed to convert constant to float") * n_f * (k_f + F::one());
-
-    // Calculate p-value (chi-square distribution with k-1 degrees of freedom)
-    let df = k_f - F::one();
-    let p_value = chi_square_sf(chi2, df);
-
-    Ok((chi2, p_value))
+    let mean_sum = n_f * (k_f + 1.0) / 2.0;
+    let ss = rank_sums
+        .iter()
+        .map(|sum| (sum - mean_sum).powi(2))
+        .sum::<f64>();
+    let chi2 = 12.0 * ss / (n_f * k_f * (k_f + 1.0) * correction);
+    let p_value = chi_square_sf(chi2, k_f - 1.0);
+    Ok((
+        F::from(chi2).expect("Failed to convert Friedman statistic"),
+        F::from(p_value).expect("Failed to convert Friedman p-value"),
+    ))
 }
 
 // Helper function: standard normal CDF (`scirs2_core::numeric::erf`)
@@ -742,6 +738,31 @@ mod chi_square_sf_tests {
         assert_eq!(chi_square_sf(f64::INFINITY, 3.0), 0.0);
         assert_eq!(chi_square_sf(4.0, 0.0), 0.0);
         assert!(chi_square_sf(f64::NAN, 3.0).is_nan());
+    }
+
+    #[test]
+    fn test_friedman_within_row_tie_correction() {
+        // Each row contributes one tie of size 2. The correction is 3/4,
+        // so the uncorrected statistic of 3 becomes 4.
+        let data = array![[1.0_f64, 1.0, 3.0], [1.0, 1.0, 3.0]];
+        let (stat, p) = friedman(&data.view()).expect("valid repeated measures");
+        assert_close(stat, 4.0, 1e-12);
+        assert_close(p, (-2.0_f64).exp(), 1e-12);
+        let result = crate::friedman_test(&data.view()).expect("valid repeated measures");
+        assert_eq!(result.statistic, stat);
+        assert_eq!(result.pvalue, p);
+    }
+
+    #[test]
+    fn test_friedman_mixed_tie_groups() {
+        let data = array![[1.0_f64, 1.0, 3.0], [1.0, 2.0, 3.0], [2.0, 3.0, 3.0]];
+        let (stat, p) = friedman(&data.view()).expect("valid repeated measures");
+        assert_close(stat, 5.0, 1e-12);
+        assert_close(p, (-2.5_f64).exp(), 1e-12);
+
+        let tied = array![[1.0_f64, 1.0, 1.0], [2.0, 2.0, 2.0]];
+        let result = crate::friedman_test(&tied.view()).expect("all treatments tied");
+        assert_eq!((result.statistic, result.pvalue), (0.0, 1.0));
     }
 
     /// Both callers must now report the exact chi-square tail of their own

@@ -657,7 +657,8 @@ where
 ///
 /// # Returns
 ///
-/// A `NonparametricTestResult` with the chi-square statistic and p-value.
+/// A `NonparametricTestResult` with the tie-corrected statistic and p-value
+/// from [`crate::friedman`].
 ///
 /// # Examples
 ///
@@ -679,54 +680,10 @@ pub fn friedman_test<F>(data: &ArrayView2<F>) -> StatsResult<NonparametricTestRe
 where
     F: Float + std::iter::Sum<F> + NumCast + std::fmt::Display,
 {
-    let n = data.nrows();
-    let k = data.ncols();
-
-    if n < 2 || k < 2 {
-        return Err(StatsError::InvalidArgument(
-            "At least 2 subjects and 2 treatments required for Friedman test".to_string(),
-        ));
-    }
-
-    let nf = n as f64;
-    let kf = k as f64;
-
-    // Rank within each row
-    let mut rank_sums = vec![0.0_f64; k];
-    for i in 0..n {
-        let mut row_vals: Vec<(usize, f64)> = (0..k)
-            .map(|j| (j, <f64 as NumCast>::from(data[[i, j]]).unwrap_or(0.0)))
-            .collect();
-        row_vals.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-
-        // Assign ranks with tie handling
-        let mut idx = 0;
-        while idx < k {
-            let mut end = idx;
-            while end < k - 1 && (row_vals[end + 1].1 - row_vals[idx].1).abs() < 1e-15 {
-                end += 1;
-            }
-            let avg_rank = (idx + end) as f64 / 2.0 + 1.0;
-            for r in idx..=end {
-                rank_sums[row_vals[r].0] += avg_rank;
-            }
-            idx = end + 1;
-        }
-    }
-
-    // Friedman statistic
-    let mut ss = 0.0_f64;
-    for &rs in &rank_sums {
-        ss += rs * rs;
-    }
-    let chi2 = 12.0 / (nf * kf * (kf + 1.0)) * ss - 3.0 * nf * (kf + 1.0);
-
-    let df = kf - 1.0;
-    let p = chi_square_sf_f64(chi2, df);
-
+    let (statistic, pvalue) = crate::tests::nonparametric::friedman_impl(data)?;
     Ok(NonparametricTestResult {
-        statistic: F::from(chi2).unwrap_or(F::zero()),
-        pvalue: F::from(p).unwrap_or(F::one()),
+        statistic,
+        pvalue,
         test_name: "Friedman test".to_string(),
         alternative: "not all treatment effects are equal".to_string(),
     })
