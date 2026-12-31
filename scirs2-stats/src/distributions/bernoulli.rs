@@ -171,7 +171,7 @@ impl<F: Float + NumCast + std::fmt::Display> Bernoulli<F> {
     ///
     /// # Arguments
     ///
-    /// * `p` - Probability value (between 0 and 1)
+    /// * `p_val` - Probability value (between 0 and 1)
     ///
     /// # Returns
     ///

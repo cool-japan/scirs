@@ -775,16 +775,16 @@ pub struct ExtendedCoxModel {
 }
 
 impl ExtendedCoxModel {
-    /// Fit extended Cox model with optional stratification and time-dependent covariates
+    /// Fit an extended Cox model with optional stratification.
     ///
     /// # Arguments
     /// * `durations` - Time to event or censoring
     /// * `events` - Whether event was observed
     /// * `covariates` - Covariate matrix (n_samples_ x n_features)
     /// * `strata` - Optional stratification variable
-    /// * `time_varying_indices` - Indices of time-varying covariates
-    /// * `time_points` - Time points for time-varying covariates (if any)
-    /// * `time_varying_values` - Values of time-varying covariates at each time point
+    /// * `time_varying_indices` - Covariate indices stored in the fitted model as metadata
+    /// * `max_iter` - Maximum number of iterations (default 100)
+    /// * `tol` - Convergence tolerance (default 1e-6)
     pub fn fit_stratified(
         durations: ArrayView1<f64>,
         events: ArrayView1<bool>,

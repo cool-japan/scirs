@@ -79,7 +79,7 @@ impl<F: Float + NumCast + FloatConst + std::fmt::Display> Hypergeometric<F> {
     ///
     /// * `n_population` - Population size
     /// * `n_success` - Number of success states in the population
-    /// * `n_draws` - Number of draws
+    /// * `ndraws` - Number of draws
     /// * `loc` - Support offset (default: 0.0)
     ///
     /// # Returns
@@ -89,9 +89,9 @@ impl<F: Float + NumCast + FloatConst + std::fmt::Display> Hypergeometric<F> {
     /// # Errors
     ///
     /// Returns an error if any of the parameters are invalid:
-    /// - if n_population, n_success, or n_draws is 0
-    /// - if n_success > n_population
-    /// - if n_draws > n_population
+    /// - if `n_population` is zero
+    /// - if `n_success > n_population`
+    /// - if `ndraws > n_population`
     pub fn new(n_population: usize, n_success: usize, ndraws: usize, loc: F) -> StatsResult<Self> {
         // Check parameter validity
         if n_population == 0 {

@@ -24,8 +24,8 @@ const CHUNK_SIZE: usize = 8192;
 ///
 /// # Arguments
 ///
-/// * `data_iter` - Iterator over data chunks
-/// * `total_count` - Total number of elements across all chunks
+/// * `data_iter` - Iterator over individual values
+/// * `totalcount` - Total number of values in the iterator
 ///
 /// # Returns
 ///
