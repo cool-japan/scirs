@@ -165,12 +165,27 @@ impl<F: Float + NumCast + std::fmt::Display> Tweedie<F> {
 
     /// Log probability density function (for p ∈ (1, 2), x > 0).
     ///
-    /// Uses the Dunn-Smyth series expansion truncated to `max_terms` terms.
+    /// For 1 < p < 2 this returns the log point mass at zero and the
+    /// log density elsewhere. The positive density sums at most `max_terms`
+    /// Poisson components, starting at one. Increase the limit for large
+    /// event rates or observations far into the right tail.
     pub fn log_pdf(&self, x: F, max_terms: usize) -> f64 {
         let x_f64: f64 = NumCast::from(x).unwrap_or(0.0);
         let mu_f64: f64 = NumCast::from(self.mu).unwrap_or(1.0);
         let phi_f64: f64 = NumCast::from(self.phi).unwrap_or(1.0);
         let p_f64: f64 = NumCast::from(self.p).unwrap_or(1.5);
+
+        // For a compound Poisson sum the atom is at exactly zero. A
+        // negative observation has no mass and no continuous density.
+        if p_f64 > 1.0 && p_f64 < 2.0 {
+            if x_f64 < 0.0 || x_f64 == f64::INFINITY {
+                return f64::NEG_INFINITY;
+            }
+            if x_f64 == 0.0 {
+                return -mu_f64.powf(2.0 - p_f64) / (phi_f64 * (2.0 - p_f64));
+            }
+            return self.log_pdf_cpg(x_f64, mu_f64, phi_f64, p_f64, max_terms);
+        }
 
         // Special cases
         if (p_f64 - 0.0).abs() < 1e-10 {
@@ -184,15 +199,6 @@ impl<F: Float + NumCast + std::fmt::Display> Tweedie<F> {
         }
         if (p_f64 - 3.0).abs() < 1e-10 {
             return self.log_pdf_inverse_gaussian(x_f64, mu_f64, phi_f64);
-        }
-
-        // Compound Poisson-Gamma (1 < p < 2)
-        if p_f64 > 1.0 && p_f64 < 2.0 {
-            if x_f64 <= 0.0 {
-                let lambda = mu_f64.powf(2.0 - p_f64) / (phi_f64 * (2.0 - p_f64));
-                return -lambda;
-            }
-            return self.log_pdf_cpg(x_f64, mu_f64, phi_f64, p_f64, max_terms);
         }
 
         // General case (p > 2): no closed form, use saddlepoint approximation
@@ -243,33 +249,27 @@ impl<F: Float + NumCast + std::fmt::Display> Tweedie<F> {
     fn log_pdf_cpg(&self, x: f64, mu: f64, phi: f64, p: f64, max_terms: usize) -> f64 {
         let alpha = (2.0 - p) / (p - 1.0); // > 0
         let lambda = mu.powf(2.0 - p) / (phi * (2.0 - p));
-        let theta = -mu.powf(1.0 - p) / (1.0 - p);
+        let scale = phi * (p - 1.0) * mu.powf(p - 1.0);
 
-        // Constant part
-        let log_const = x * theta - mu.powf(2.0 - p) / (phi * (2.0 - p)) - x.ln();
-
-        // Series: log sum_{j=1}^∞ W_j
-        let mut log_w_vec: Vec<f64> = Vec::with_capacity(max_terms);
-
+        // Conditional on N=j events the sum of their independent gamma
+        // severities has shape j*alpha and the same scale as in sample_cpg.
+        // Sum P(N=j) * gamma_pdf(x; j*alpha, scale) in log space.
+        let log_x = x.ln();
+        let log_scaled_x = log_x - scale.ln();
+        let log_lambda = lambda.ln();
+        let mut log_sum = f64::NEG_INFINITY;
         for j in 1..=max_terms {
-            let jf = j as f64;
-            let log_wj = jf * (alpha * x.ln() - (alpha * phi).ln() + lambda.ln())
-                - ln_gamma(jf * alpha + 1.0)
-                - ln_gamma(jf + 1.0);
-            log_w_vec.push(log_wj);
-
-            // Early stopping if contributions become negligible
-            if j > 5 && log_wj < log_w_vec[0] - 50.0 {
-                break;
+            let count = j as f64;
+            let shape = count * alpha;
+            let term =
+                count * log_lambda - ln_gamma(count + 1.0) + shape * log_scaled_x - ln_gamma(shape);
+            if term > log_sum {
+                log_sum = term + (log_sum - term).exp().ln_1p();
+            } else if term != f64::NEG_INFINITY {
+                log_sum += (term - log_sum).exp().ln_1p();
             }
         }
-
-        // log-sum-exp
-        let max_lw = log_w_vec.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let sum_exp: f64 = log_w_vec.iter().map(|&lw| (lw - max_lw).exp()).sum();
-        let log_series = max_lw + sum_exp.ln();
-
-        log_const - (phi * x).ln() + log_series
+        log_sum - lambda - x / scale - log_x
     }
 
     // ── Saddlepoint approximation for p > 2 ───────────────────────────────────
@@ -498,6 +498,28 @@ mod tests {
     #[test]
     fn test_invalid_power() {
         assert!(Tweedie::new(1.0f64, 1.0, 0.5).is_err()); // p in (0,1) is invalid
+    }
+
+    #[test]
+    fn test_compound_poisson_gamma_density() {
+        // Here N ~ Poisson(2), with exponential severities of rate 2.
+        // At x=1, term j is exp(-4) * 4^j / (j! (j-1)!).
+        let dist = Tweedie::new(1.0_f64, 1.0, 1.5).expect("valid parameters");
+        let base = (-4.0_f64).exp();
+        assert!((dist.log_pdf(1.0, 1).exp() - 4.0 * base).abs() < 1e-14);
+        assert!((dist.log_pdf(1.0, 2).exp() - 12.0 * base).abs() < 1e-14);
+        assert!((dist.pdf(1.0) - 0.3575016790048706).abs() < 1e-14);
+        assert_eq!(dist.pdf(-1.0), 0.0);
+        assert_eq!(dist.log_pdf(-1.0, 100), f64::NEG_INFINITY);
+        assert_eq!(dist.pdf(0.0), dist.prob_zero());
+    }
+
+    #[test]
+    fn test_compound_poisson_gamma_non_unit_shape() {
+        // Cross-checked by summing Poisson PMFs times Gamma PDFs in SciPy.
+        let dist = Tweedie::new(1.0_f64, 1.0, 1.2).expect("valid parameters");
+        assert!((dist.pdf(0.125) - 0.03900461267636645).abs() < 1e-14);
+        assert_eq!(dist.pdf(f64::INFINITY), 0.0);
     }
 
     #[test]
