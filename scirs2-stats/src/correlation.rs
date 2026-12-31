@@ -963,30 +963,7 @@ where
     // and for perfect correlations.
     let df = F::from(n - 2).expect("Failed to convert to float");
 
-    // Calculate p-value based on t-distribution
-    let p_value = match alternative {
-        "less" => {
-            // One-sided test: correlation is negative (less than zero)
-            if rpb >= F::zero() {
-                F::one() // r is non-negative, so p-value = 1
-            } else {
-                pvalue::tail_probability(rpb, df)
-            }
-        }
-        "greater" => {
-            // One-sided test: correlation is positive (greater than zero)
-            if rpb <= F::zero() {
-                F::one() // r is non-positive, so p-value = 1
-            } else {
-                pvalue::tail_probability(rpb, df)
-            }
-        }
-        _ => {
-            // Two-sided test: correlation is nonzero
-            pvalue::two_sided(rpb, df)
-        }
-    };
-
+    let p_value = pvalue::for_alternative(rpb, df, alternative);
     Ok((rpb, p_value))
 }
 
@@ -1330,6 +1307,38 @@ mod tests {
         assert_relative_close(p, 0.83022605430586989, 1e-9);
     }
 
+    #[test]
+    fn test_one_sided_correlation_tails() -> StatsResult<()> {
+        // With four observations Pearson's null distribution is uniform on [-1, 1].
+        // Both the Pearson coefficient and the rank correlation are 0.8 here.
+        let x = array![1.0_f64, 2.0, 3.0, 4.0];
+        let y = array![1.0_f64, 3.0, 2.0, 4.0];
+        for (alt, expected) in [("less", 0.9), ("greater", 0.1), ("two-sided", 0.2)] {
+            let (_, p) = pearsonr(&x.view(), &y.view(), alt)?;
+            assert_abs_diff_eq!(p, expected, epsilon = 1e-12);
+            let (_, p) = spearmanr(&x.view(), &y.view(), alt)?;
+            assert_abs_diff_eq!(p, expected, epsilon = 1e-12);
+        }
+        let (_, p) = pearsonr(&x.view(), &(-&y).view(), "greater")?;
+        assert_abs_diff_eq!(p, 0.9, epsilon = 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn test_zero_correlation_splits_the_two_tails() -> StatsResult<()> {
+        let x = array![1.0_f64, 2.0, 3.0, 4.0];
+        let binary = array![0.0_f64, 1.0, 1.0, 0.0];
+        for alt in ["less", "greater"] {
+            let (_, p) = point_biserialr(&binary.view(), &x.view(), alt)?;
+            assert_abs_diff_eq!(p, 0.5, epsilon = 1e-12);
+            let (_, p) = pearsonr(&binary.view(), &x.view(), alt)?;
+            assert_abs_diff_eq!(p, 0.5, epsilon = 1e-12);
+            let (_, p) = spearmanr(&binary.view(), &x.view(), alt)?;
+            assert_abs_diff_eq!(p, 0.5, epsilon = 1e-12);
+        }
+        Ok(())
+    }
+
     /// A strong *negative* correlation: the one-sided "less" test is the most
     /// significant test there is for this data, so its p-value must be the
     /// lower tail (half of the two-sided value), not ~1.
@@ -1520,30 +1529,7 @@ where
     // and for |r| -> 1 (see cool-japan/scirs#131).
     let df = F::from(n - 2).expect("Failed to convert to float");
 
-    // Calculate p-value based on t-distribution
-    let p_value = match alternative {
-        "less" => {
-            // One-sided test: correlation is negative (less than zero)
-            if r >= F::zero() {
-                F::one() // r is non-negative, so p-value = 1
-            } else {
-                pvalue::tail_probability(r, df)
-            }
-        }
-        "greater" => {
-            // One-sided test: correlation is positive (greater than zero)
-            if r <= F::zero() {
-                F::one() // r is non-positive, so p-value = 1
-            } else {
-                pvalue::tail_probability(r, df)
-            }
-        }
-        _ => {
-            // Two-sided test: correlation is nonzero
-            pvalue::two_sided(r, df)
-        }
-    };
-
+    let p_value = pvalue::for_alternative(r, df, alternative);
     Ok((r, p_value))
 }
 
@@ -1631,30 +1617,7 @@ where
     // infinite t-statistic with a large finite value.
     let df = F::from(n - 2).expect("Failed to convert to float");
 
-    // Calculate p-value based on t-distribution
-    let p_value = match alternative {
-        "less" => {
-            // One-sided test: correlation is negative (less than zero)
-            if rho >= F::zero() {
-                F::one() // rho is non-negative, so p-value = 1
-            } else {
-                pvalue::tail_probability(rho, df)
-            }
-        }
-        "greater" => {
-            // One-sided test: correlation is positive (greater than zero)
-            if rho <= F::zero() {
-                F::one() // rho is non-positive, so p-value = 1
-            } else {
-                pvalue::tail_probability(rho, df)
-            }
-        }
-        _ => {
-            // Two-sided test: correlation is nonzero
-            pvalue::two_sided(rho, df)
-        }
-    };
-
+    let p_value = pvalue::for_alternative(rho, df, alternative);
     Ok((rho, p_value))
 }
 

@@ -54,6 +54,18 @@ pub(super) fn tail_probability<F: Float + NumCast>(r: F, df: F) -> F {
     F::from(tail_probability_f64(r_f64, df_f64)).unwrap_or_else(F::nan)
 }
 
+/// Select the requested tail after the caller has validated the alternative.
+/// The tail opposite the observed sign is the complement of the small tail.
+/// At zero correlation each one-sided probability is exactly one half.
+pub(super) fn for_alternative<F: Float + NumCast>(r: F, df: F, alternative: &str) -> F {
+    match alternative {
+        "less" if r > F::zero() => F::one() - tail_probability(r, df),
+        "greater" if r < F::zero() => F::one() - tail_probability(r, df),
+        "less" | "greater" => tail_probability(r, df),
+        _ => two_sided(r, df),
+    }
+}
+
 /// Two-sided p-value `P(|T| >= |t|) = I_x(df/2, 1/2)` for a correlation `r`.
 ///
 /// Equal to twice [`tail_probability`], clamped to `[0, 1]`.
