@@ -61,7 +61,10 @@ impl<F: Float + NumCast + std::fmt::Display> Uniform<F> {
         }
     }
 
-    /// Calculate the probability density function (PDF) at a given point
+    /// Calculate the probability density function (PDF) at a given point.
+    ///
+    /// Uses the half-open interval `[low, high)`. See [`Self::pdf_inclusive`]
+    /// to include the upper endpoint as in SciPy.
     ///
     /// # Arguments
     ///
@@ -86,6 +89,26 @@ impl<F: Float + NumCast + std::fmt::Display> Uniform<F> {
             F::one() / (self.high - self.low)
         } else {
             F::zero()
+        }
+    }
+
+    /// Density on the closed interval `[low, high]` as in `scipy.stats.uniform.pdf`.
+    ///
+    /// Both choices of endpoint give the same probability to every interval.
+    /// The distinction matters when evaluating a likelihood at a sample maximum.
+    /// This method leaves [`Self::pdf`] and the distribution trait unchanged.
+    ///
+    /// ```
+    /// use scirs2_stats::distributions::uniform::Uniform;
+    /// let u = Uniform::new(-1.25_f64, 0.75).expect("valid bounds");
+    /// assert_eq!(u.pdf(0.75), 0.0);
+    /// assert_eq!(u.pdf_inclusive(0.75), 0.5);
+    /// ```
+    pub fn pdf_inclusive(&self, x: F) -> F {
+        if x == self.high {
+            self.pdf(self.low)
+        } else {
+            self.pdf(x)
         }
     }
 
@@ -270,6 +293,25 @@ impl<F: Float + NumCast + std::fmt::Display> SampleableDistribution<F> for Unifo
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+
+    #[test]
+    fn closed_density_differs_only_at_the_upper_endpoint() {
+        for (low, high) in [(0.0_f64, 1.0), (-1.25, 0.75)] {
+            let u = Uniform::new(low, high).expect("valid bounds");
+            assert_eq!(u.pdf_inclusive(high), 1.0 / (high - low));
+            assert_eq!(u.pdf(high), 0.0);
+            assert_eq!(ContinuousDistribution::pdf(&u, high), 0.0);
+            for x in [
+                low - 1.0,
+                low,
+                0.5 * (low + high),
+                high.next_down(),
+                high.next_up(),
+            ] {
+                assert_eq!(u.pdf_inclusive(x), u.pdf(x));
+            }
+        }
+    }
 
     #[test]
     fn test_uniform_creation() {
