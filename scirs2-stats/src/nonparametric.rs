@@ -1317,8 +1317,9 @@ where
             binomial_cdf(n_pos, n, 0.5)
         }
         "greater" => {
-            // H1: median(x-y) > 0 => more positive diffs
-            1.0 - binomial_cdf(n_pos.saturating_sub(1), n, 0.5)
+            // By symmetry P(X >= n_pos) = P(X <= n_neg). This includes
+            // n_pos = 0 and avoids subtracting a CDF close to one.
+            binomial_cdf(n_neg, n, 0.5)
         }
         _ => 1.0,
     };
@@ -1622,6 +1623,32 @@ mod tests {
         assert!(result_greater.pvalue < 0.10);
         // "less" should not be significant
         assert!(result_less.pvalue > 0.5);
+    }
+
+    #[test]
+    fn test_sign_test_greater_ignores_ties_at_both_extremes() {
+        let x = array![1.0_f64, 2.0, 3.0, 4.0];
+        let y = array![2.0_f64, 3.0, 4.0, 4.0];
+
+        // The tied pair leaves three trials. Every outcome has at least zero positives.
+        let none = sign_test(&x.view(), &y.view(), "greater").expect("Sign test failed");
+        assert_eq!(none.statistic, 0.0);
+        assert_eq!(none.pvalue, 1.0);
+
+        let all = sign_test(&y.view(), &x.view(), "greater").expect("Sign test failed");
+        assert_eq!(all.statistic, 3.0);
+        assert!((all.pvalue - 0.125).abs() < 1e-14);
+    }
+
+    #[test]
+    fn test_sign_test_greater_small_upper_tail() {
+        let x = Array1::from_elem(60, 1.0_f64);
+        let y = Array1::zeros(60);
+        let result = sign_test(&x.view(), &y.view(), "greater").expect("Sign test failed");
+
+        // Exactly one of the 2^60 equally likely sign sequences is all positive.
+        let expected = 2.0_f64.powi(-60);
+        assert!((result.pvalue / expected - 1.0).abs() < 1e-12);
     }
 
     #[test]
