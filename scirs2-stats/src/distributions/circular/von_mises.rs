@@ -10,62 +10,116 @@ use scirs2_core::ndarray::Array1;
 use scirs2_core::numeric::Float;
 use scirs2_core::random::prelude::*;
 use scirs2_core::random::uniform::SampleUniform;
-use scirs2_core::random::Distribution as RandDistribution;
+use std::f64::consts::{PI, TAU};
 use std::fmt::Debug;
 use std::marker::PhantomData;
-// Use simple approximations for bessel functions
-use statrs::statistics::Statistics;
-use std::f64::consts::PI;
 
-/// Approximation of the modified Bessel function I0(x)
-fn bessel_i0(x: f64) -> f64 {
-    let ax = x.abs();
-    if ax < 3.75 {
-        let y = (x / 3.75).powi(2);
-        1.0 + y
-            * (3.5156229
-                + y * (3.0899424
-                    + y * (1.2067492 + y * (0.2659732 + y * (0.360768e-1 + y * 0.45813e-2)))))
-    } else {
-        let z = 3.75 / ax;
-        (ax.exp() / ax.sqrt())
-            * (0.39894228
-                + z * (0.1328592e-1
-                    + z * (0.225319e-2
-                        + z * (-0.157565e-2
-                            + z * (0.916281e-2
-                                + z * (-0.2057706e-1
-                                    + z * (0.2635537e-1
-                                        + z * (-0.1647633e-1 + z * 0.392377e-2))))))))
+/// Scaled I0, mean resultant length I1/I0, and circular variance 1 - I1/I0.
+/// Evaluate all three together to avoid overflow and cancellation at large κ.
+fn moments(kappa: f64) -> (f64, f64, f64) {
+    if kappa < 32.0 {
+        // Positive power series for I0 and I1 (DLMF 10.25.2).
+        let half = 0.5 * kappa;
+        let (mut i0, mut i1, mut term) = (1.0, half, 1.0);
+        for n in 1..=100 {
+            let m = n as f64;
+            term *= (half / m).powi(2);
+            i0 += term;
+            i1 += term * half / (m + 1.0);
+            if term <= i0 * f64::EPSILON {
+                break;
+            }
+        }
+        let ratio = i1 / i0;
+        return (i0 * (-kappa).exp(), ratio, 1.0 - ratio);
     }
-}
 
-/// Approximation of the modified Bessel function I1(x)
-fn bessel_i1(x: f64) -> f64 {
-    let ax = x.abs();
-    if ax < 3.75 {
-        let y = (x / 3.75).powi(2);
-        ax * (0.5
-            + y * (0.87890594
-                + y * (0.51498869
-                    + y * (0.15084934 + y * (0.2658733e-1 + y * (0.301532e-2 + y * 0.32411e-3))))))
-    } else {
-        let z = 3.75 / ax;
-        let result = (ax.exp() / ax.sqrt())
-            * (0.39894228
-                + z * (-0.3988024e-1
-                    + z * (-0.362018e-2
-                        + z * (0.163801e-2
-                            + z * (-0.1031555e-1
-                                + z * (0.2282967e-1
-                                    + z * (-0.2895312e-1
-                                        + z * (0.1787654e-1 + z * (-0.420059e-2)))))))));
-        if x < 0.0 {
-            -result
-        } else {
-            result
+    // Large-argument asymptotic expansion (DLMF 10.40.1). The leading
+    // terms cancel in I0 - I1, so sum the differences starting at n=1.
+    let (mut sum, mut gap) = (1.0, 0.0);
+    let (mut t0, mut t1) = (1.0, 1.0);
+    for n in 1..=32 {
+        let odd_sq = ((2 * n - 1) as f64).powi(2);
+        let factor = (0.125 / n as f64) / kappa;
+        t0 *= odd_sq * factor;
+        t1 *= (odd_sq - 4.0) * factor;
+        sum += t0;
+        gap += t0 - t1;
+        if t0 <= gap * f64::EPSILON {
+            break;
         }
     }
+    let variance = gap / sum;
+    (sum / (TAU.sqrt() * kappa.sqrt()), 1.0 - variance, variance)
+}
+
+/// Unnormalized density divided by exp(κ). The half-angle identity
+/// retains precision for narrow peaks where cos(x) would round to one.
+fn scaled_density(x: f64, kappa: f64) -> f64 {
+    (-2.0 * (kappa * (0.5 * x).sin().powi(2))).exp()
+}
+
+/// Integral over [angle, π] for 0 <= angle <= π.
+fn upper_mass(angle: f64, kappa: f64) -> f64 {
+    // Positive nodes and weights of the 16-point Gauss-Legendre rule.
+    const RULE: [(f64, f64); 8] = [
+        (0.09501250983763744, 0.1894506104550685),
+        (0.2816035507792589, 0.18260341504492358),
+        (0.45801677765722737, 0.16915651939500254),
+        (0.6178762444026438, 0.14959598881657674),
+        (0.755404408355003, 0.12462897125553387),
+        (0.8656312023878318, 0.09515851168249279),
+        (0.9445750230732326, 0.06225352393864789),
+        (0.9894009349916499, 0.027152459411754096),
+    ];
+    // In u = theta * max(1,sqrt(κ)) the peak has width of order one.
+    // sin(theta/2) >= theta/π implies that for u >= 64 the integrand
+    // has underflowed. Integrate the small tail directly.
+    let scale = kappa.sqrt().max(1.0);
+    let limit = (PI * scale).min(64.0);
+    let mut left = angle * scale;
+    let mut mass = 0.0;
+    while left < limit {
+        let right = (left + 1.0).min(limit);
+        let half = (right - left) / 2.0;
+        let mid = left + half;
+        let mut sum = 0.0;
+        for (node, weight) in RULE {
+            let offset = half * node;
+            sum += weight
+                * (scaled_density((mid - offset) / scale, kappa)
+                    + scaled_density((mid + offset) / scale, kappa));
+        }
+        let part = sum * half;
+        mass += part;
+        if part <= mass * f64::EPSILON {
+            break;
+        }
+        left = right;
+    }
+    mass / (scale * moments(kappa).0 * TAU)
+}
+
+/// SciPy's circular convention adds one unit of mass per full turn.
+fn von_mises_cdf(kappa: f64, x: f64) -> f64 {
+    if !x.is_finite() || !kappa.is_finite() {
+        return f64::NAN;
+    }
+    if kappa == 0.0 {
+        return 0.5 + x / TAU;
+    }
+    let mut angle = x % TAU;
+    if angle > PI {
+        angle -= TAU;
+    } else if angle < -PI {
+        angle += TAU;
+    }
+    let turns = ((x - angle) / TAU).round();
+    if angle == 0.0 {
+        return turns + 0.5;
+    }
+    let tail = upper_mass(angle.abs(), kappa).min(0.5);
+    turns + if angle < 0.0 { tail } else { 1.0 - tail }
 }
 
 /// Von Mises distribution
@@ -83,6 +137,10 @@ fn bessel_i1(x: f64) -> f64 {
 /// - μ is the mean direction (in radians)
 /// - κ is the concentration parameter (κ ≥ 0)
 /// - I₀(κ) is the modified Bessel function of the first kind of order 0
+///
+/// Like scipy.stats.vonmises, the circular CDF integrates from μ - π
+/// and adds one for each complete turn. It equals 1/2 at μ and ranges
+/// from zero to one over the central interval [μ - π, μ + π].
 ///
 /// # Examples
 ///
@@ -126,8 +184,13 @@ impl<F: Float + SampleUniform + Debug + 'static + std::fmt::Display> VonMises<F>
     ///
     /// # Errors
     ///
-    /// Returns an error if kappa is negative
+    /// Returns an error if a parameter is nonfinite or kappa is negative
     pub fn new(mu: F, kappa: F) -> StatsResult<Self> {
+        if !mu.is_finite() || !kappa.is_finite() {
+            return Err(StatsError::InvalidArgument(
+                "mu and kappa must be finite".to_string(),
+            ));
+        }
         if kappa < F::zero() {
             return Err(StatsError::InvalidArgument(format!(
                 "Concentration parameter kappa must be >= 0, got {:?}",
@@ -138,12 +201,12 @@ impl<F: Float + SampleUniform + Debug + 'static + std::fmt::Display> VonMises<F>
         // Normalize mu to [-π, π]
         let two_pi = F::from(2.0 * PI).expect("Failed to convert to float");
         let pi = F::from(PI).expect("Failed to convert to float");
-        let normalized_mu = ((mu % two_pi) + two_pi) % two_pi;
-        let normalized_mu = if normalized_mu > pi {
-            normalized_mu - two_pi
-        } else {
-            normalized_mu
-        };
+        let mut normalized_mu = mu % two_pi;
+        if normalized_mu > pi {
+            normalized_mu = normalized_mu - two_pi;
+        } else if normalized_mu <= -pi {
+            normalized_mu = normalized_mu + two_pi;
+        }
 
         Ok(Self {
             mu: normalized_mu,
@@ -152,145 +215,53 @@ impl<F: Float + SampleUniform + Debug + 'static + std::fmt::Display> VonMises<F>
         })
     }
 
-    /// Bessel function I0(x) (modified Bessel function of the first kind of order 0)
-    fn bessel_i0(&self, x: F) -> F {
-        // Convert to f64 for calculation
-        let x_f64 = x.to_f64().expect("Operation failed");
-        let result = bessel_i0(x_f64);
-        F::from(result).expect("Failed to convert to float")
+    fn concentration_f64(&self) -> f64 {
+        self.kappa.to_f64().expect("kappa is representable")
     }
 
-    /// Scaled Bessel function I0e(x) = exp(-x) * I0(x)
-    fn bessel_i0e(&self, x: F) -> F {
-        // Convert to f64 for calculation
-        let x_f64 = x.to_f64().expect("Operation failed");
-        let result = bessel_i0(x_f64) * (-x_f64).exp();
-        F::from(result).expect("Failed to convert to float")
-    }
-
-    /// Bessel function I1(x) (modified Bessel function of the first kind of order 1)
-    fn bessel_i1(&self, x: F) -> F {
-        // Convert to f64 for calculation
-        let x_f64 = x.to_f64().expect("Operation failed");
-        let result = bessel_i1(x_f64);
-        F::from(result).expect("Failed to convert to float")
-    }
-
-    /// Scaled Bessel function I1e(x) = exp(-x) * I1(x)
-    fn bessel_i1e(&self, x: F) -> F {
-        // Convert to f64 for calculation
-        let x_f64 = x.to_f64().expect("Operation failed");
-        let result = bessel_i1(x_f64) * (-x_f64).exp();
-        F::from(result).expect("Failed to convert to float")
-    }
-
-    /// Sample from von Mises distribution using rejection sampling
+    /// Rejection method of Best and Fisher (1979).
     fn sample_von_mises<R: scirs2_core::random::Rng>(
         &self,
         mu: f64,
         kappa: f64,
         rng: &mut R,
     ) -> f64 {
-        use scirs2_core::random::{Distribution, Uniform};
-
-        if kappa < 1e-6 {
-            // For very small kappa, distribution is nearly uniform
-            let uniform = Uniform::new(0.0, 2.0 * PI).expect("Operation failed");
-            return uniform.sample(rng);
-        }
-
-        // Use rejection sampling with wrapped Cauchy envelope
-        // Based on Fishman & Snyder (1976) algorithm
-        let uniform = Uniform::new(0.0, 1.0).expect("Operation failed");
-
-        loop {
-            let u1 = uniform.sample(rng);
-            let u2 = uniform.sample(rng);
-            let u3 = uniform.sample(rng);
-
-            let a = 1.0 + (1.0 + 4.0 * kappa * kappa).sqrt();
-            let b = (a - (2.0 * a).sqrt()) / (2.0 * kappa);
-            let r = (1.0 + b * b) / (2.0 * b);
-
-            let theta = (2.0 * u1 - 1.0) / r;
-            let z = (r * theta).cos();
-
-            if z * z < 1.0 {
-                let f = (1.0 + r * z) / (r + z);
-                let c = kappa * (r - f);
-
-                if c * (2.0 - c) - u2 > 0.0 || (c / u2.ln() + 1.0).ln() - c >= 0.0 {
-                    let angle = if u3 > 0.5f64 {
-                        theta.acos()
-                    } else {
-                        -theta.acos()
-                    };
-                    let result = mu + angle;
-                    // Normalize to [-π, π]
-                    return ((result + PI) % (2.0 * PI)) - PI;
+        // A uniform proposal is efficient at low concentration and avoids
+        // division by zero for the uniform law.
+        if kappa < 0.1 {
+            loop {
+                let theta = TAU * rng.random::<f64>() - PI;
+                if rng.random::<f64>() <= scaled_density(theta - mu, kappa) {
+                    return theta;
                 }
             }
         }
-    }
 
-    /// cosm1(x) = cos(x) - 1, computed in a way that's accurate for small x
-    fn cosm1(&self, x: F) -> F {
-        // For small x, use Taylor series expansion
-        // cosm1(x) = cos(x) - 1 = -x²/2 + x⁴/24 - ... ≈ -x²/2 for small x
-        let x_f64 = x.to_f64().expect("Operation failed");
-        if x_f64.abs() < 1e-4 {
-            return F::from(-x_f64 * x_f64 / 2.0).expect("Failed to convert to float");
+        // r = s + sqrt(1 + s²). Keep r - 1 even when r rounds to one.
+        let s = 0.5 / kappa;
+        let delta = s + s * s / (1.0 + s.hypot(1.0));
+        loop {
+            let z = (PI * rng.random::<f64>()).cos();
+            let denom = (1.0 + z) + delta;
+            // f = (1 + r z)/(r + z) and c = κ(r - f) = r/(r + z).
+            let c = (1.0 + delta) / denom;
+            let u = rng.random::<f64>();
+            if u <= c * (2.0 - c) || c.ln() - u.ln() + 1.0 >= c {
+                let sin_sq = 0.5 * delta * (1.0 - z) / denom;
+                let theta = 2.0 * sin_sq.min(1.0).sqrt().asin();
+                let angle = mu + if rng.random::<bool>() { theta } else { -theta };
+                // Adding pi before reduction erases very small deviations
+                // about zero for highly concentrated distributions.
+                return if angle >= PI {
+                    angle - TAU
+                } else if angle < -PI {
+                    angle + TAU
+                } else {
+                    angle
+                };
+            }
         }
-        x.cos() - F::one()
     }
-}
-
-/// Custom von Mises CDF calculation
-/// This function calculates the CDF of the von Mises distribution
-/// It's complicated due to the lack of a simple closed-form expression
-#[allow(dead_code)]
-fn von_mises_cdf<F: Float + 'static>(kappa: F, x: F) -> F {
-    // Convert to f64 for calculation
-    let kappa_f64 = kappa.to_f64().expect("Operation failed");
-    let x_f64 = x.to_f64().expect("Operation failed");
-
-    // For small kappa, approximate with wrapped normal distribution
-    if kappa_f64 < 1e-8 {
-        return F::from((x_f64 + PI) / (2.0 * PI)).expect("Operation failed");
-    }
-
-    // Algorithm implementation based on SciPy's von_mises_cdf
-    // This is a simplified version for now - we can optimize it later
-
-    // Normalize x to [-π, π]
-    let two_pi = 2.0 * PI;
-    let pi = PI;
-    let mut x_norm = x_f64 % two_pi;
-    if x_norm > pi {
-        x_norm -= two_pi;
-    } else if x_norm < -pi {
-        x_norm += two_pi;
-    }
-
-    // For high kappa, use normal approximation
-    if kappa_f64 > 50.0 {
-        let sigma = 1.0 / kappa_f64.sqrt();
-        let z = x_norm / ((2.0_f64).sqrt() * sigma);
-        // Use this approximation instead of erf which is unstable
-        let cdf = 0.5 * (1.0 + z / (1.0 + z * z / 2.0).sqrt());
-        return F::from(cdf).expect("Failed to convert to float");
-    }
-
-    // Series expansion for moderate kappa
-    let mut cdf = 0.5;
-
-    // For moderate kappa, we use a simpler approximation
-    // CDF ≈ 0.5 + x/(2π) for -π ≤ x ≤ π
-    // This is less accurate but avoids type conversion issues
-
-    // Map to [0, 1] range
-    cdf = cdf / two_pi + x_norm / two_pi;
-    F::from(cdf).expect("Failed to convert to float")
 }
 
 impl<F: Float + SampleUniform + Debug + 'static + std::fmt::Display> Distribution<F>
@@ -301,20 +272,11 @@ impl<F: Float + SampleUniform + Debug + 'static + std::fmt::Display> Distributio
     }
 
     fn var(&self) -> F {
-        // Circular variance is 1 - mean resultant length
-        // For von Mises, this is 1 - I₁(κ)/I₀(κ)
-        let one = F::one();
-        if self.kappa == F::zero() {
-            return one;
-        }
-        one - self.bessel_i1(self.kappa) / self.bessel_i0(self.kappa)
+        self.circular_variance()
     }
 
     fn std(&self) -> F {
-        // Circular standard deviation is sqrt(-2 * ln(1 - var))
-        let var = self.var();
-        let neg_two = F::from(-2.0).expect("Failed to convert constant to float");
-        (neg_two * (F::one() - var).ln()).sqrt()
+        self.circular_std()
     }
 
     fn rvs(&self, size: usize) -> StatsResult<Array1<F>> {
@@ -334,21 +296,9 @@ impl<F: Float + SampleUniform + Debug + 'static + std::fmt::Display> Distributio
     }
 
     fn entropy(&self) -> F {
-        // von Mises entropy:
-        // H = -κ * I₁(κ)/I₀(κ) + ln(2π*I₀(κ))
-        let kappa = self.kappa;
-        let two_pi = F::from(2.0 * PI).expect("Failed to convert to float");
-
-        if kappa == F::zero() {
-            return two_pi.ln(); // Entropy of a uniform distribution on the circle
-        }
-
-        // Use scaled bessel functions for better numerical stability
-        let i0e = self.bessel_i0e(kappa);
-        let i1e = self.bessel_i1e(kappa);
-        let ratio = i1e / i0e;
-
-        -kappa * ratio + (two_pi * self.bessel_i0(kappa)).ln()
+        let kappa = self.concentration_f64();
+        let (i0e, _, variance) = moments(kappa);
+        F::from(kappa * variance + (TAU * i0e).ln()).expect("entropy is representable")
     }
 }
 
@@ -356,19 +306,15 @@ impl<F: Float + SampleUniform + Debug + 'static + std::fmt::Display> CircularDis
     for VonMises<F>
 {
     fn pdf(&self, x: F) -> F {
-        // f(x; μ, κ) = (1 / (2π * I₀(κ))) * exp(κ * cos(x - μ))
-
-        let two_pi = F::from(2.0 * PI).expect("Failed to convert to float");
-        let cos_term = (x - self.mu).cos();
-        let i0 = self.bessel_i0(self.kappa);
-
-        (self.kappa * cos_term).exp() / (two_pi * i0)
+        let angle = (x - self.mu).to_f64().expect("angle is representable");
+        let kappa = self.concentration_f64();
+        F::from(scaled_density(angle % TAU, kappa) / (TAU * moments(kappa).0))
+            .expect("density is representable")
     }
 
     fn cdf(&self, x: F) -> F {
-        // The CDF of the von Mises distribution doesn't have a simple form
-        // We use a custom implementation based on SciPy's von_mises_cdf
-        von_mises_cdf(self.kappa, x - self.mu)
+        let angle = (x - self.mu).to_f64().expect("angle is representable");
+        F::from(von_mises_cdf(self.concentration_f64(), angle)).expect("CDF is representable")
     }
 
     fn rvs_single(&self) -> StatsResult<F> {
@@ -388,23 +334,21 @@ impl<F: Float + SampleUniform + Debug + 'static + std::fmt::Display> CircularDis
     }
 
     fn circular_variance(&self) -> F {
-        // 1 - mean resultant length
-        F::one() - self.mean_resultant_length()
+        F::from(moments(self.concentration_f64()).2).expect("variance is representable")
     }
 
     fn circular_std(&self) -> F {
-        // sqrt(-2 * ln(mean_resultant_length))
-        let neg_two = F::from(-2.0).expect("Failed to convert constant to float");
-        (neg_two * self.mean_resultant_length().ln()).sqrt()
+        let (_, ratio, variance) = moments(self.concentration_f64());
+        let log_ratio = if variance < 0.5 {
+            (-variance).ln_1p()
+        } else {
+            ratio.ln()
+        };
+        F::from((-2.0 * log_ratio).sqrt()).expect("standard deviation is representable")
     }
 
     fn mean_resultant_length(&self) -> F {
-        // R = I₁(κ)/I₀(κ)
-        if self.kappa == F::zero() {
-            return F::zero(); // For uniform distribution
-        }
-
-        self.bessel_i1(self.kappa) / self.bessel_i0(self.kappa)
+        F::from(moments(self.concentration_f64()).1).expect("resultant is representable")
     }
 
     fn concentration(&self) -> F {
@@ -454,12 +398,12 @@ mod tests {
 
         // PDF at mean: f(μ; μ, κ) = exp(κ) / (2π * I₀(κ))
         let pdf_at_mean = vm.pdf(0.0);
-        let expected = 1.0_f64.exp() / (2.0 * PI * bessel_i0(1.0));
+        let expected = 1.0_f64.exp() / (2.0 * PI * 1.2660658777520082);
         assert_abs_diff_eq!(pdf_at_mean, expected, epsilon = 1e-10);
 
         // PDF at π (minimum): f(π; 0, κ) = exp(-κ) / (2π * I₀(κ))
         let pdf_at_pi = vm.pdf(PI);
-        let expected = (-1.0_f64).exp() / (2.0 * PI * bessel_i0(1.0));
+        let expected = (-1.0_f64).exp() / (2.0 * PI * 1.2660658777520082);
         assert_abs_diff_eq!(pdf_at_pi, expected, epsilon = 1e-10);
 
         // PDF is symmetric around mean
@@ -502,8 +446,56 @@ mod tests {
 
         // For kappa > 0, mean resultant length = I₁(κ)/I₀(κ)
         let vm = von_mises(0.0f64, 1.0).expect("Operation failed");
-        let expected = bessel_i1(1.0) / bessel_i0(1.0);
+        let expected = 0.4463899658965346; // scipy.special.i1e(1) / i0e(1)
         assert_abs_diff_eq!(vm.mean_resultant_length(), expected, epsilon = 1e-10);
+    }
+
+    #[test]
+    fn test_von_mises_cdf_winding_and_symmetry() {
+        let vm = von_mises(0.75_f64, 2.5).expect("valid parameters");
+        assert_eq!(vm.cdf(0.75), 0.5);
+        assert_eq!(vm.cdf(0.75 - PI), 0.0);
+        assert_eq!(vm.cdf(0.75 + PI), 1.0);
+        // scipy.stats.vonmises.cdf(1.0, 2.5)
+        let expected = 0.9192162280201515;
+        assert_abs_diff_eq!(vm.cdf(1.75), expected, epsilon = 1e-13);
+        assert_abs_diff_eq!(vm.cdf(-0.25), 1.0 - expected, epsilon = 1e-13);
+        assert_abs_diff_eq!(vm.cdf(1.75 + TAU), expected + 1.0, epsilon = 1e-13);
+        assert_abs_diff_eq!(vm.cdf(1.75 - TAU), expected - 1.0, epsilon = 1e-13);
+        let uniform = von_mises(0.0_f64, 0.0).expect("uniform law");
+        assert_eq!(uniform.cdf(PI / 2.0), 0.75);
+    }
+
+    #[test]
+    fn test_von_mises_concentrated() {
+        let vm = von_mises(0.0_f64, 1000.0).expect("valid parameters");
+        // Scaled Bessel references from scipy.special.i0e and i1e.
+        assert_abs_diff_eq!(vm.pdf(0.0), 12.614084961627448, epsilon = 1e-12);
+        assert_abs_diff_eq!(vm.var(), 0.0005001251251957051, epsilon = 1e-15);
+        assert_abs_diff_eq!(vm.entropy(), -2.034688918525603, epsilon = 1e-12);
+        // Direct quadrature of the normalized PDF on [-π, 0.025].
+        assert_abs_diff_eq!(vm.cdf(0.025), 0.7853674818745315, epsilon = 1e-13);
+        let single = von_mises(0.0_f32, 1000.0).expect("valid parameters");
+        assert_abs_diff_eq!(single.pdf(0.0), 12.614085, epsilon = 1e-5);
+        assert!(single.circular_std().is_finite());
+        assert!(von_mises(0.0_f64, f64::NAN).is_err());
+    }
+
+    #[test]
+    fn test_von_mises_sample_concentration() {
+        let narrow = von_mises(0.0_f64, 1e40).expect("finite concentration");
+        let mut tight_rng = StdRng::seed_from_u64(123);
+        assert!((0..32)
+            .any(|_| narrow.sample_von_mises(narrow.mu, narrow.kappa, &mut tight_rng) != 0.0));
+        let vm = von_mises(-2.8_f64, 5.0).expect("valid parameters");
+        let mut rng = StdRng::seed_from_u64(123);
+        let mut sum = 0.0;
+        for _ in 0..8192 {
+            let sample = vm.sample_von_mises(vm.mu, vm.kappa, &mut rng);
+            assert!((-PI..PI).contains(&sample));
+            sum += (sample - vm.mu).cos();
+        }
+        assert_abs_diff_eq!(sum / 8192.0, vm.mean_resultant_length(), epsilon = 0.02);
     }
 
     #[test]
