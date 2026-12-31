@@ -232,7 +232,9 @@ fn ln_binomial(n: u64, k: u64) -> f64 {
 ///
 /// # Returns
 ///
-/// A `NonparametricTestResult` with the W statistic (min of W+, W-) and p-value.
+/// The smaller rank sum for a two-sided test, or the positive rank sum
+/// for either one-sided alternative, and a normal-approximation p-value.
+/// Pairs with zero differences are discarded before ranking.
 ///
 /// # Examples
 ///
@@ -258,123 +260,11 @@ pub fn wilcoxon_signed_rank<F>(
 where
     F: Float + std::iter::Sum<F> + NumCast + std::fmt::Display,
 {
-    if x.is_empty() || y.is_empty() {
-        return Err(StatsError::InvalidArgument(
-            "Input arrays cannot be empty".to_string(),
-        ));
-    }
-    if x.len() != y.len() {
-        return Err(StatsError::DimensionMismatch(
-            "Input arrays must have equal length for paired test".to_string(),
-        ));
-    }
-    if !["two-sided", "less", "greater"].contains(&alternative) {
-        return Err(StatsError::InvalidArgument(format!(
-            "alternative must be 'two-sided', 'less', or 'greater', got '{}'",
-            alternative
-        )));
-    }
-
-    // Compute nonzero differences
-    let mut diffs: Vec<f64> = Vec::with_capacity(x.len());
-    for i in 0..x.len() {
-        let d = <f64 as NumCast>::from(x[i] - y[i]).unwrap_or(0.0);
-        if d.abs() > 0.0 {
-            diffs.push(d);
-        }
-    }
-
-    let n = diffs.len();
-    if n == 0 {
-        return Err(StatsError::InvalidArgument(
-            "All differences are zero; cannot perform Wilcoxon signed-rank test".to_string(),
-        ));
-    }
-
-    // Rank absolute differences
-    let abs_diffs: Vec<f64> = diffs.iter().map(|d| d.abs()).collect();
-    let mut indexed: Vec<(usize, f64)> = abs_diffs.iter().copied().enumerate().collect();
-    indexed.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-
-    let mut ranks = vec![0.0_f64; n];
-    let mut tie_sizes = Vec::new();
-    let mut i = 0;
-    while i < n {
-        let mut j = i;
-        while j < n - 1 && (indexed[j + 1].1 - indexed[i].1).abs() < 1e-15 {
-            j += 1;
-        }
-        let tie_count = j - i + 1;
-        if tie_count > 1 {
-            tie_sizes.push(tie_count);
-        }
-        let avg_rank = (i + j) as f64 / 2.0 + 1.0;
-        for k in i..=j {
-            ranks[indexed[k].0] = avg_rank;
-        }
-        i = j + 1;
-    }
-
-    // Sum positive and negative signed ranks
-    let mut w_plus = 0.0_f64;
-    let mut w_minus = 0.0_f64;
-    for (idx, &d) in diffs.iter().enumerate() {
-        if d > 0.0 {
-            w_plus += ranks[idx];
-        } else {
-            w_minus += ranks[idx];
-        }
-    }
-
-    let w = w_plus.min(w_minus);
-    let nf = n as f64;
-
-    // Normal approximation
-    let mean_w = nf * (nf + 1.0) / 4.0;
-    // Tie correction for variance
-    let mut tie_term = 0.0_f64;
-    for &t in &tie_sizes {
-        let tf = t as f64;
-        tie_term += tf * tf * tf - tf;
-    }
-    let var_w = nf * (nf + 1.0) * (2.0 * nf + 1.0) / 24.0 - tie_term / 48.0;
-    let sd_w = var_w.sqrt();
-
-    if sd_w < 1e-30 {
-        let stat = F::from(w).unwrap_or(F::zero());
-        return Ok(NonparametricTestResult {
-            statistic: stat,
-            pvalue: F::one(),
-            test_name: "Wilcoxon signed-rank test".to_string(),
-            alternative: alternative.to_string(),
-        });
-    }
-
-    let cc = if correction { 0.5 } else { 0.0 };
-
-    let p = match alternative {
-        "two-sided" => {
-            let z = ((w - mean_w).abs() - cc) / sd_w;
-            2.0 * normal_cdf_f64(-z.abs())
-        }
-        "less" => {
-            // H1: location of x < location of y => W+ is small
-            let z = (w_plus - mean_w - cc) / sd_w;
-            normal_cdf_f64(z)
-        }
-        "greater" => {
-            // H1: location of x > location of y => W+ is large
-            let z = (w_plus - mean_w + cc) / sd_w;
-            scirs2_core::numeric::erf::norm_sf(z)
-        }
-        _ => 1.0,
-    };
-
-    let p = p.max(0.0).min(1.0);
-
+    let (statistic, pvalue) =
+        crate::tests::nonparametric::wilcoxon_impl(x, y, "wilcox", alternative, correction)?;
     Ok(NonparametricTestResult {
-        statistic: F::from(w).unwrap_or(F::zero()),
-        pvalue: F::from(p).unwrap_or(F::one()),
+        statistic,
+        pvalue,
         test_name: "Wilcoxon signed-rank test".to_string(),
         alternative: alternative.to_string(),
     })
@@ -398,7 +288,8 @@ where
 ///
 /// # Returns
 ///
-/// A `NonparametricTestResult` with the U statistic and p-value.
+/// The U statistic for the first sample and a tie-corrected normal-approximation
+/// p-value. Swapping the samples replaces U with x.len() * y.len() - U.
 ///
 /// # Examples
 ///
@@ -424,6 +315,22 @@ pub fn mann_whitney_u<F>(
 where
     F: Float + std::iter::Sum<F> + NumCast + std::fmt::Display,
 {
+    let (statistic, pvalue) = mann_whitney_impl(x, y, alternative, use_continuity)?;
+    Ok(NonparametricTestResult {
+        statistic,
+        pvalue,
+        test_name: "Mann-Whitney U test".to_string(),
+        alternative: alternative.to_string(),
+    })
+}
+
+// Compute the same first-sample U and directional tail for both public APIs.
+pub(crate) fn mann_whitney_impl<F: Float + NumCast>(
+    x: &ArrayView1<F>,
+    y: &ArrayView1<F>,
+    alternative: &str,
+    use_continuity: bool,
+) -> StatsResult<(F, F)> {
     if x.is_empty() || y.is_empty() {
         return Err(StatsError::InvalidArgument(
             "Input arrays cannot be empty".to_string(),
@@ -436,81 +343,41 @@ where
         )));
     }
 
-    let n1 = x.len();
-    let n2 = y.len();
-
-    // Combine and rank
-    let mut combined: Vec<f64> = Vec::with_capacity(n1 + n2);
-    for &v in x.iter() {
-        combined.push(<f64 as NumCast>::from(v).unwrap_or(0.0));
+    let combined: Vec<_> = x.iter().chain(y.iter()).copied().collect();
+    if combined.iter().any(|v| v.is_nan()) {
+        return Ok((F::nan(), F::nan()));
     }
-    for &v in y.iter() {
-        combined.push(<f64 as NumCast>::from(v).unwrap_or(0.0));
-    }
-
-    let (ranks, tie_sizes) = rank_data_f64(&combined);
-
-    // Sum ranks for x
-    let rank_sum_x: f64 = ranks[..n1].iter().sum();
-
-    let n1f = n1 as f64;
-    let n2f = n2 as f64;
-
-    let u1 = rank_sum_x - n1f * (n1f + 1.0) / 2.0;
-    let u2 = n1f * n2f - u1;
-
-    // Normal approximation
-    let mean_u = n1f * n2f / 2.0;
-    let nf = (n1 + n2) as f64;
-
-    // Tie correction
-    let mut tie_term = 0.0_f64;
-    for &t in &tie_sizes {
-        let tf = t as f64;
-        tie_term += tf * tf * tf - tf;
-    }
-    let var_u = n1f * n2f / 12.0 * (nf + 1.0 - tie_term / (nf * (nf - 1.0)));
-    let sd_u = var_u.sqrt();
-
-    if sd_u < 1e-30 {
-        let u = u1.min(u2);
-        return Ok(NonparametricTestResult {
-            statistic: F::from(u).unwrap_or(F::zero()),
-            pvalue: F::one(),
-            test_name: "Mann-Whitney U test".to_string(),
-            alternative: alternative.to_string(),
-        });
+    let (ranks, tie_sizes) = rank_data(&combined);
+    let nx = x.len() as f64;
+    let ny = y.len() as f64;
+    let n = nx + ny;
+    let u = ranks[..x.len()].iter().sum::<f64>() - nx * (nx + 1.0) / 2.0;
+    let statistic = F::from(u).expect("Failed to convert U statistic");
+    if tie_sizes.first() == Some(&combined.len()) {
+        // No ordering information when every pooled observation is equal.
+        return Ok((statistic, F::one()));
     }
 
+    let tie_sum: f64 = tie_sizes
+        .iter()
+        .map(|&size| {
+            let t = size as f64;
+            t * (t * t - 1.0)
+        })
+        .sum();
+    let sd = (nx * ny / 12.0 * (n + 1.0 - tie_sum / (n * (n - 1.0)))).sqrt();
+    let delta = u - nx * ny / 2.0;
     let cc = if use_continuity { 0.5 } else { 0.0 };
 
-    let (u_stat, p) = match alternative {
-        "two-sided" => {
-            let u = u1.min(u2);
-            let z = ((u - mean_u).abs() - cc) / sd_u;
-            (u, 2.0 * normal_cdf_f64(-z.abs()))
-        }
-        "less" => {
-            // H1: F_x(t) > F_y(t) for some t, i.e. x tends smaller
-            let z = (u1 - mean_u + cc) / sd_u;
-            (u1, normal_cdf_f64(z))
-        }
-        "greater" => {
-            // H1: F_x(t) < F_y(t), i.e. x tends larger
-            let z = (u1 - mean_u - cc) / sd_u;
-            (u1, scirs2_core::numeric::erf::norm_sf(z))
-        }
-        _ => (u1.min(u2), 1.0),
+    // Each inclusive tail starts half a unit outside the observed U.
+    // The two-sided distance cannot shrink past zero at the mean.
+    let p = match alternative {
+        "less" => normal_cdf_f64((delta + cc) / sd),
+        "greater" => scirs2_core::numeric::erf::norm_sf((delta - cc) / sd),
+        _ => 2.0 * normal_cdf_f64(-(delta.abs() - cc).max(0.0) / sd),
     };
 
-    let p = p.max(0.0).min(1.0);
-
-    Ok(NonparametricTestResult {
-        statistic: F::from(u_stat).unwrap_or(F::zero()),
-        pvalue: F::from(p).unwrap_or(F::one()),
-        test_name: "Mann-Whitney U test".to_string(),
-        alternative: alternative.to_string(),
-    })
+    Ok((statistic, F::from(p).expect("Failed to convert p-value")))
 }
 
 /// Internal rank function for f64 slices
@@ -1366,6 +1233,50 @@ mod tests {
     }
 
     #[test]
+    fn test_wilcoxon_zero_methods() -> StatsResult<()> {
+        let x = array![0.0_f64, 0.0, 1.0, -2.0, 3.0];
+        let y = Array1::zeros(x.len());
+        // The zero ranks sum to 3. Pratt omits them and zsplit adds 1.5
+        // to each rank sum. P-values use SciPy's asymptotic method.
+        for (method, w, p) in [
+            ("wilcox", 2.0, 0.5929800980174267),
+            ("pratt", 4.0, 0.5716076449533316),
+            ("zsplit", 5.5, 0.5879367461735663),
+        ] {
+            let (stat, prob) = crate::wilcoxon(&x.view(), &y.view(), method, false)?;
+            assert_eq!(stat, w);
+            assert!((prob - p).abs() < 1e-13);
+        }
+        let flat = crate::wilcoxon(&y.view(), &y.view(), "zsplit", true)?;
+        assert_eq!(flat, (7.5, 1.0));
+        assert!(crate::wilcoxon(&x.view(), &y.view(), "invalid", false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_wilcoxon_ties_and_continuity() -> StatsResult<()> {
+        let x = array![1.0_f64, 1.0, -1.0, -2.0, 3.0];
+        let y = Array1::zeros(x.len());
+        let (w, p) = crate::wilcoxon(&x.view(), &y.view(), "wilcox", true)?;
+        assert_eq!(w, 6.0);
+        assert!((p - 0.7835304977741095).abs() < 1e-13);
+        for (alt, expected) in [
+            ("two-sided", p),
+            ("less", 0.708649008933026),
+            ("greater", 0.3917652488870548),
+        ] {
+            let result = wilcoxon_signed_rank(&x.view(), &y.view(), alt, true)?;
+            assert_eq!(result.statistic, if alt == "two-sided" { 6.0 } else { 9.0 });
+            assert!((result.pvalue - expected).abs() < 1e-13);
+        }
+        let balanced = array![1.0_f64, -1.0];
+        let zero = array![0.0_f64, 0.0];
+        let pair = crate::wilcoxon(&balanced.view(), &zero.view(), "wilcox", true)?;
+        assert_eq!(pair, (1.5, 1.0));
+        Ok(())
+    }
+
+    #[test]
     fn test_wilcoxon_signed_rank_identical() {
         let x = array![1.0, 2.0, 3.0, 4.0, 5.0];
         let y = array![1.0, 2.0, 3.0, 4.0, 5.0];
@@ -1407,6 +1318,39 @@ mod tests {
 
         // Very similar distributions, p should not be very small
         assert!(result.pvalue >= 0.0 && result.pvalue <= 1.0);
+    }
+
+    #[test]
+    fn test_mann_whitney_first_sample_and_tie_correction() -> StatsResult<()> {
+        let x = array![2.0_f64, 2.0, 3.0];
+        let y = array![1.0_f64, 2.0, 2.0];
+        // Ux = 7, Uy = 2. The pooled tie of length 4 gives variance 15/4.
+        // Reference probabilities use scipy.stats.mannwhitneyu(method="asymptotic").
+        for (alternative, continuity, expected) in [
+            ("greater", true, 0.1508497912391739),
+            ("less", true, 0.9393323748207589),
+            ("two-sided", true, 0.3016995824783478),
+            ("two-sided", false, 0.19670560245894686),
+        ] {
+            let (u, p) = crate::mann_whitney(&x.view(), &y.view(), alternative, continuity)?;
+            let result = mann_whitney_u(&x.view(), &y.view(), alternative, continuity)?;
+            assert_eq!(u, 7.0);
+            assert!((p - expected).abs() < 1e-13);
+            assert_eq!((u, p), (result.statistic, result.pvalue));
+        }
+        let (u, p) = crate::mann_whitney(&y.view(), &x.view(), "less", true)?;
+        assert_eq!(u, 2.0);
+        assert!((p - 0.1508497912391739).abs() < 1e-13);
+        Ok(())
+    }
+
+    #[test]
+    fn test_mann_whitney_correction_at_center() -> StatsResult<()> {
+        for x in [array![1.0_f64, 2.0], array![1.0, 1.0]] {
+            let result = mann_whitney_u(&x.view(), &x.view(), "two-sided", true)?;
+            assert_eq!((result.statistic, result.pvalue), (2.0, 1.0));
+        }
+        Ok(())
     }
 
     #[test]

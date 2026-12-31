@@ -25,7 +25,11 @@ use std::cmp::Ordering;
 ///
 /// # Returns
 ///
-/// A tuple containing (test statistic, p-value)
+/// The smaller of the positive and negative rank sums and a two-sided
+/// p-value from a normal approximation with average ranks for ties.
+/// The wilcox method discards zeros before ranking. Pratt includes zeros
+/// in the ranking but omits their ranks from the test. The zsplit method
+/// divides their ranks equally between the two sums.
 ///
 /// # Examples
 ///
@@ -54,131 +58,107 @@ pub fn wilcoxon<F>(
 where
     F: Float + std::iter::Sum<F> + std::ops::Div<Output = F> + NumCast + std::fmt::Display,
 {
-    // Check if the arrays are empty
+    wilcoxon_impl(x, y, zero_method, "two-sided", correction)
+}
+
+// Both public interfaces use the same signed ranks and normal approximation.
+pub(crate) fn wilcoxon_impl<F: Float + NumCast>(
+    x: &ArrayView1<F>,
+    y: &ArrayView1<F>,
+    zero_method: &str,
+    alternative: &str,
+    correction: bool,
+) -> StatsResult<(F, F)> {
     if x.is_empty() || y.is_empty() {
         return Err(StatsError::InvalidArgument(
             "Input arrays cannot be empty".to_string(),
         ));
     }
-
-    // Check if the arrays have the same length
     if x.len() != y.len() {
         return Err(StatsError::DimensionMismatch(
             "Input arrays must have the same length for paired test".to_string(),
         ));
     }
-
-    // Calculate the differences between paired observations
-    let mut differences = Vec::with_capacity(x.len());
-    for i in 0..x.len() {
-        differences.push((x[i] - y[i], i));
+    if !matches!(zero_method, "wilcox" | "pratt" | "zsplit") {
+        return Err(StatsError::InvalidArgument(format!(
+            "Unknown zero_method: {}. Use 'wilcox', 'pratt', or 'zsplit'",
+            zero_method
+        )));
+    }
+    if !matches!(alternative, "two-sided" | "less" | "greater") {
+        return Err(StatsError::InvalidArgument(format!(
+            "alternative must be 'two-sided', 'less', or 'greater', got '{}'",
+            alternative
+        )));
     }
 
-    // Handle zero differences according to the specified _method
-    let differences = match zero_method {
-        "wilcox" => {
-            // Remove zero differences
-            differences
-                .into_iter()
-                .filter(|(diff_, _)| !diff_.is_zero())
-                .collect::<Vec<_>>()
-        }
-        "pratt" => {
-            // Include zeros in ranking
-            differences
-        }
-        "zsplit" => {
-            // Split zeros evenly between positive and negative ranks
-            // This is more complex and would require special handling
-            return Err(StatsError::InvalidArgument(
-                "zsplit _method not implemented yet".to_string(),
-            ));
-        }
-        _ => {
-            return Err(StatsError::InvalidArgument(format!(
-                "Unknown zero_method: {}. Use 'wilcox', 'pratt', or 'zsplit'",
-                zero_method
-            )))
-        }
-    };
+    let mut differences: Vec<_> = x
+        .iter()
+        .zip(y.iter())
+        .map(|(&a, &b)| a - b)
+        .filter(|d| zero_method != "wilcox" || !d.is_zero())
+        .collect();
+    if differences.iter().any(|d| d.is_nan()) {
+        return Ok((F::nan(), F::nan()));
+    }
+    differences.sort_by(|a, b| a.abs().partial_cmp(&b.abs()).unwrap_or(Ordering::Equal));
 
-    // If no non-zero differences, return error
-    if differences.is_empty() {
+    let mut plus = 0.0_f64;
+    let mut minus = 0.0_f64;
+    let mut sum_sq = 0.0_f64;
+    let mut start = 0;
+    while start < differences.len() {
+        let magnitude = differences[start].abs();
+        let mut end = start + 1;
+        while end < differences.len() && differences[end].abs() == magnitude {
+            end += 1;
+        }
+        // The group occupies one-based ranks start+1 through end.
+        let rank = (start + 1 + end) as f64 / 2.0;
+        let size = (end - start) as f64;
+        if !magnitude.is_zero() {
+            for &d in &differences[start..end] {
+                if d > F::zero() {
+                    plus += rank;
+                } else {
+                    minus += rank;
+                }
+            }
+            sum_sq += size * rank * rank;
+        } else if zero_method == "zsplit" {
+            plus += size * rank / 2.0;
+            minus += size * rank / 2.0;
+            sum_sq += size * rank * rank;
+        }
+        start = end;
+    }
+    if sum_sq == 0.0 {
         return Err(StatsError::InvalidArgument(
             "All differences are zero, cannot perform Wilcoxon test".to_string(),
         ));
     }
 
-    // Sort differences by absolute value for ranking
-    let mut ranked_diffs = differences;
-    ranked_diffs.sort_by(|(a, _), (b, _)| a.abs().partial_cmp(&b.abs()).unwrap_or(Ordering::Equal));
-
-    // Assign ranks, handling ties appropriately
-    let mut ranks = vec![F::zero(); ranked_diffs.len()];
-    let mut i = 0;
-    while i < ranked_diffs.len() {
-        let current_abs_diff = ranked_diffs[i].0.abs();
-        let mut j = i;
-
-        // Find the end of the tie group
-        while j < ranked_diffs.len() - 1 && ranked_diffs[j + 1].0.abs() == current_abs_diff {
-            j += 1;
+    // Each eligible rank r contributes r/2 to the null mean and r^2/4
+    // to the variance. Using midranks accounts for ties directly.
+    let delta = (plus - minus) / 2.0;
+    let sd = sum_sq.sqrt() / 2.0;
+    let cc = if correction { 0.5 } else { 0.0 };
+    let (w, p) = match alternative {
+        "less" => (plus, normal_cdf((delta + cc) / sd)),
+        "greater" => (plus, scirs2_core::numeric::erf::norm_sf((delta - cc) / sd)),
+        _ => {
+            let z = if delta == 0.0 {
+                0.0
+            } else {
+                (delta.abs() - cc) / sd
+            };
+            (plus.min(minus), 2.0 * normal_cdf(-z.abs()))
         }
-
-        // Calculate average rank for this tie group
-        let avg_rank = F::from(i + j).expect("Failed to convert to float")
-            / F::from(2.0).expect("Failed to convert constant to float")
-            + F::one();
-
-        // Assign ranks to all tied values
-        for (idx, rank) in ranks.iter_mut().enumerate().take(j + 1).skip(i) {
-            let _original_idx = ranked_diffs[idx].1;
-            *rank = avg_rank;
-        }
-
-        i = j + 1;
-    }
-
-    // Calculate the sum of positive ranks (W+) and negative ranks (W-)
-    let mut w_plus = F::zero();
-    let mut w_minus = F::zero();
-
-    for (i, (diff_, _)) in ranked_diffs.iter().enumerate() {
-        if diff_.is_sign_positive() {
-            w_plus = w_plus + ranks[i];
-        } else {
-            w_minus = w_minus + ranks[i];
-        }
-    }
-
-    // The test statistic is the smaller of W+ and W-
-    let w = if w_plus < w_minus { w_plus } else { w_minus };
-
-    // Calculate the p-value
-    let n = F::from(ranked_diffs.len()).expect("Operation failed");
-
-    // Expected value and standard deviation under the null hypothesis
-    let w_mean = n * (n + F::one()) / F::from(4.0).expect("Failed to convert constant to float");
-    let w_sd = (n
-        * (n + F::one())
-        * (F::from(2.0).expect("Failed to convert constant to float") * n + F::one())
-        / F::from(24.0).expect("Failed to convert constant to float"))
-    .sqrt();
-
-    // Apply continuity correction if requested
-    let correction_factor = if correction {
-        F::from(0.5).expect("Failed to convert constant to float")
-    } else {
-        F::zero()
     };
-
-    // Calculate z-statistic
-    let z = (w - w_mean + correction_factor) / w_sd;
-
-    // Convert to p-value (two-tailed test)
-    let p_value = F::from(2.0).expect("Failed to convert constant to float") * normal_cdf(-z.abs());
-
-    Ok((w, p_value))
+    Ok((
+        F::from(w).expect("Failed to convert signed rank sum"),
+        F::from(p).expect("Failed to convert p-value"),
+    ))
 }
 
 /// Performs the Mann-Whitney U test for independent samples.
@@ -197,7 +177,8 @@ where
 ///
 /// # Returns
 ///
-/// A tuple containing (test statistic, p-value)
+/// A tuple containing the U statistic for sample x and the p-value from
+/// a tie-corrected normal approximation.
 ///
 /// # Examples
 ///
@@ -231,159 +212,7 @@ where
         + std::fmt::Debug
         + std::fmt::Display,
 {
-    // Check if the arrays are empty
-    if x.is_empty() || y.is_empty() {
-        return Err(StatsError::InvalidArgument(
-            "Input arrays cannot be empty".to_string(),
-        ));
-    }
-
-    // Check alternative parameter
-    match alternative {
-        "two-sided" | "less" | "greater" => {}
-        _ => {
-            return Err(StatsError::InvalidArgument(format!(
-                "Unknown alternative: {}. Use 'two-sided', 'less', or 'greater'",
-                alternative
-            )))
-        }
-    }
-
-    // Get the sizes of the samples
-    let n1 = x.len();
-    let n2 = y.len();
-
-    // Combine all values into a single vector, keeping track of which sample they're from
-    let mut all_values = Vec::with_capacity(n1 + n2);
-
-    // 0 indicates group x, 1 indicates group y
-    for &value in x.iter() {
-        all_values.push((value, 0));
-    }
-    for &value in y.iter() {
-        all_values.push((value, 1));
-    }
-
-    // Sort the values
-    all_values.sort_by(|a_, b_| a_.partial_cmp(b_).unwrap_or(Ordering::Equal));
-
-    // Assign ranks, handling ties
-    let n = all_values.len();
-    let mut ranks = vec![F::zero(); n];
-
-    let mut i = 0;
-    while i < n {
-        let current_value = all_values[i].0;
-        let mut j = i;
-
-        // Find the end of the tie group
-        while j < n - 1 && all_values[j + 1].0 == current_value {
-            j += 1;
-        }
-
-        // Calculate average rank for this tie group
-        let avg_rank = F::from(i + j).expect("Failed to convert to float")
-            / F::from(2.0).expect("Failed to convert constant to float")
-            + F::one();
-
-        // Assign ranks to all tied values
-        for rank in ranks.iter_mut().take(j + 1).skip(i) {
-            *rank = avg_rank;
-        }
-
-        i = j + 1;
-    }
-
-    // Calculate the rank sum for group x
-    let mut rank_sum_x = F::zero();
-    for i in 0..n {
-        if all_values[i].1 == 0 {
-            rank_sum_x = rank_sum_x + ranks[i];
-        }
-    }
-
-    // Calculate the U statistics
-    let n1_f = F::from(n1).expect("Failed to convert to float");
-    let n2_f = F::from(n2).expect("Failed to convert to float");
-
-    let u1 = rank_sum_x
-        - (n1_f * (n1_f + F::one())) / F::from(2.0).expect("Failed to convert constant to float");
-    let u2 = n1_f * n2_f - u1;
-
-    // The Mann-Whitney U statistic is the minimum of U1 and U2
-    let u = u1.min(u2);
-
-    // Calculate the mean and standard deviation of U under the null hypothesis
-    let mean_u = n1_f * n2_f / F::from(2.0).expect("Failed to convert constant to float");
-
-    // Calculate tie correction factor
-    let mut tie_correction = F::zero();
-    if i < n {
-        let mut i = 0;
-        while i < n {
-            let current_value = all_values[i].0;
-            let mut j = i;
-
-            // Find the end of the tie group
-            while j < n - 1 && all_values[j + 1].0 == current_value {
-                j += 1;
-            }
-
-            // If there are ties, calculate the correction factor
-            if j > i {
-                let t = F::from(j - i + 1).expect("Failed to convert to float");
-                tie_correction = tie_correction + (t.powi(3) - t);
-            }
-
-            i = j + 1;
-        }
-    }
-
-    let n_f = F::from(n).expect("Failed to convert to float");
-    let tie_correction = tie_correction / (n_f.powi(3) - n_f);
-
-    let var_u = (n1_f * n2_f * (n_f + F::one())
-        / F::from(12.0).expect("Failed to convert constant to float"))
-        * (F::one() - tie_correction);
-    let std_dev_u = var_u.sqrt();
-
-    // Apply _continuity correction if requested
-    let correction = if use_continuity {
-        F::from(0.5).expect("Failed to convert constant to float")
-    } else {
-        F::zero()
-    };
-
-    // Calculate z-score based on the alternative hypothesis
-    let z = match alternative {
-        "less" => {
-            if u == u1 {
-                (u + correction - mean_u) / std_dev_u
-            } else {
-                (u - correction - mean_u) / std_dev_u
-            }
-        }
-        "greater" => {
-            if u == u1 {
-                (u - correction - mean_u) / std_dev_u
-            } else {
-                (u + correction - mean_u) / std_dev_u
-            }
-        }
-        _ => {
-            // "two-sided"
-            (u.abs() - correction - mean_u.abs()) / std_dev_u
-        }
-    };
-
-    // Calculate p-value based on the alternative hypothesis
-    let p_value = match alternative {
-        "less" => normal_cdf(z),
-        "greater" => scirs2_core::numeric::erf::norm_sf_generic(z),
-        _ => F::from(2.0).expect("Failed to convert constant to float") * normal_cdf(-z.abs()),
-    };
-
-    Ok((u, p_value))
+    crate::nonparametric::mann_whitney_impl(x, y, alternative, use_continuity)
 }
 
 /// Performs the Kruskal-Wallis H-test for independent samples.
