@@ -89,7 +89,7 @@ pub(super) fn convert_dtype(dtype: &Dtype) -> HDF5DataType {
                 Charset::Utf8 => StringEncoding::UTF8,
             },
         },
-        Dtype::Compound { fields } => HDF5DataType::Compound {
+        Dtype::Compound { fields, .. } => HDF5DataType::Compound {
             fields: fields
                 .iter()
                 .map(|field| (field.name.clone(), convert_dtype(&field.dtype)))
@@ -599,6 +599,7 @@ mod tests {
     #[test]
     fn test_convert_dtype_compound_fields() {
         let dtype = Dtype::Compound {
+            size: 12,
             fields: vec![
                 CompoundField {
                     name: "id".to_string(),
