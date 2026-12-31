@@ -10,33 +10,8 @@ use scirs2_core::ndarray::{Array1, ArrayBase, Data, Ix1};
 use scirs2_core::random::prelude::*;
 use scirs2_core::validation::{check_probabilities, check_probabilities_sum_to_one};
 use scirs2_core::Rng;
+use statrs::function::factorial::ln_factorial;
 use std::fmt::Debug;
-
-/// Implementation of the factorial function
-#[allow(dead_code)]
-fn factorial(n: u64) -> f64 {
-    if n <= 1 {
-        return 1.0;
-    }
-
-    let mut result = 1.0;
-    for i in 2..=n {
-        result *= i as f64;
-    }
-    result
-}
-
-/// Compute the multinomial coefficient
-///
-/// (n choose n₁, n₂, ..., nₖ) = n! / (n₁! * n₂! * ... * nₖ!)
-#[allow(dead_code)]
-fn multinomial_coef(n: u64, xs: &[u64]) -> f64 {
-    let mut denominator = 1.0;
-    for &x in xs {
-        denominator *= factorial(x);
-    }
-    factorial(n) / denominator
-}
 
 /// Multinomial distribution structure
 ///
@@ -131,46 +106,7 @@ impl Multinomial {
     where
         D: Data<Elem = f64>,
     {
-        let x_vec = x.to_owned();
-
-        // Check if x has the right dimension
-        if x_vec.len() != self.p.len() {
-            return 0.0;
-        }
-
-        // Convert x to u64 and check if all values are non-negative integers that sum to n
-        let mut x_u64 = Vec::with_capacity(x_vec.len());
-        let mut sum = 0;
-
-        for &val in x_vec.iter() {
-            // Check if value is a non-negative integer
-            if val < 0.0 || (val - val.floor()).abs() > 1e-10 {
-                return 0.0;
-            }
-
-            let val_u64 = val as u64;
-            x_u64.push(val_u64);
-            sum += val_u64;
-        }
-
-        // Check if values sum to n
-        if sum != self.n {
-            return 0.0;
-        }
-
-        // Calculate the multinomial PMF:
-        // P(X = x) = n! / (x₁! * x₂! * ... * xₖ!) * p₁^x₁ * p₂^x₂ * ... * pₖ^xₖ
-
-        // Multinomial coefficient
-        let coef = multinomial_coef(self.n, &x_u64);
-
-        // Product of p_i^x_i
-        let mut product = 1.0;
-        for (i, &count) in x_u64.iter().enumerate() {
-            product *= self.p[i].powf(count as f64);
-        }
-
-        coef * product
+        self.logpmf(x).exp()
     }
 
     /// Calculate the log probability mass function (log PMF) at a given point
@@ -201,52 +137,34 @@ impl Multinomial {
     where
         D: Data<Elem = f64>,
     {
-        let x_vec = x.to_owned();
-
-        // Check if x has the right dimension
-        if x_vec.len() != self.p.len() {
+        if x.len() != self.p.len() {
             return f64::NEG_INFINITY;
         }
 
-        // Convert x to u64 and check if all values are non-negative integers that sum to n
-        let mut x_u64 = Vec::with_capacity(x_vec.len());
-        let mut sum = 0;
-
-        for &val in x_vec.iter() {
-            // Check if value is a non-negative integer
-            if val < 0.0 || (val - val.floor()).abs() > 1e-10 {
+        // Form the coefficient in log space. Even 171! overflows f64,
+        // while both the probability and its logarithm can be finite.
+        let mut remaining = self.n;
+        let mut log_denom = 0.0;
+        let mut log_prob_sum = 0.0;
+        for (&value, &prob) in x.iter().zip(self.p.iter()) {
+            if value < 0.0 || value.fract() != 0.0 || value >= u64::MAX as f64 {
                 return f64::NEG_INFINITY;
             }
-
-            let val_u64 = val as u64;
-            x_u64.push(val_u64);
-            sum += val_u64;
-        }
-
-        // Check if values sum to n
-        if sum != self.n {
-            return f64::NEG_INFINITY;
-        }
-
-        // Calculate the log multinomial PMF:
-        // log(P(X = x)) = log(n! / (x₁! * x₂! * ... * xₖ!)) + x₁*log(p₁) + x₂*log(p₂) + ... + xₖ*log(pₖ)
-
-        // Log of multinomial coefficient
-        let log_coef = factorial(self.n).ln();
-        let mut log_denom = 0.0;
-        for &count in &x_u64 {
-            log_denom += factorial(count).ln();
-        }
-
-        // Sum of x_i*log(p_i)
-        let mut log_prob_sum = 0.0;
-        for (i, &count) in x_u64.iter().enumerate() {
+            let count = value as u64;
+            let Some(rest) = remaining.checked_sub(count) else {
+                return f64::NEG_INFINITY;
+            };
+            remaining = rest;
+            // A zero count contributes zero even if the category has zero mass.
             if count > 0 {
-                log_prob_sum += (count as f64) * self.p[i].ln();
+                log_denom += ln_factorial(count);
+                log_prob_sum += value * prob.ln();
             }
         }
-
-        log_coef - log_denom + log_prob_sum
+        if remaining != 0 {
+            return f64::NEG_INFINITY;
+        }
+        ln_factorial(self.n) - log_denom + log_prob_sum
     }
 
     /// Generate random samples from the distribution
@@ -616,13 +534,37 @@ mod tests {
     }
 
     #[test]
-    fn test_multinomial_coef() {
-        // (5 choose 2,3) = 5! / (2! * 3!)
-        let coef1 = multinomial_coef(5, &[2, 3]);
-        assert_eq!(coef1, 10.0);
+    fn test_multinomial_coef() -> StatsResult<()> {
+        // Exercise the exact small coefficients through the public PMF.
+        let two = Multinomial::new(5, array![0.5, 0.5])?;
+        assert_relative_eq!(two.pmf(&array![2.0, 3.0]) * 32.0, 10.0, epsilon = 1e-12);
+        let three = Multinomial::new(8, array![0.5, 0.25, 0.25])?;
+        assert_relative_eq!(
+            three.pmf(&array![3.0, 2.0, 3.0]) * 8192.0,
+            560.0,
+            epsilon = 1e-10
+        );
+        Ok(())
+    }
 
-        // (8 choose 3,2,3) = 8! / (3! * 2! * 3!)
-        let coef2 = multinomial_coef(8, &[3, 2, 3]);
-        assert_eq!(coef2, 560.0);
+    #[test]
+    fn test_multinomial_large_counts() -> StatsResult<()> {
+        let dist = Multinomial::new(200, array![0.5, 0.5])?;
+        let center = array![100.0, 100.0];
+        // C(200, 100) / 2^200
+        let expected = 0.05634847900925642_f64;
+        assert_relative_eq!(dist.pmf(&center), expected, epsilon = 1e-12);
+        assert_relative_eq!(dist.logpmf(&center), expected.ln(), epsilon = 1e-11);
+        let edge = array![0.0, 200.0];
+        assert_relative_eq!(
+            dist.logpmf(&edge),
+            -200.0 * std::f64::consts::LN_2,
+            epsilon = 1e-12
+        );
+
+        let sparse = Multinomial::new(200, array![0.0, 1.0])?;
+        assert_eq!(sparse.pmf(&edge), 1.0);
+        assert_eq!(sparse.logpmf(&center), f64::NEG_INFINITY);
+        Ok(())
     }
 }
