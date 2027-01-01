@@ -680,48 +680,13 @@ where
     T: Float + FromPrimitive + Clone,
 {
     let (height, width) = input.dim();
-
-    let (bounded_y, bounded_x) = match mode {
-        BoundaryMode::Constant => {
-            if y >= 0 && y < height as isize && x >= 0 && x < width as isize {
-                (y as usize, x as usize)
-            } else {
-                return Ok(T::zero()); // Return constant value for out-of-bounds
-            }
-        }
-        BoundaryMode::Reflect => {
-            let bounded_y = if y < 0 {
-                (-y - 1) as usize
-            } else if y >= height as isize {
-                height - 1 - ((y - height as isize) as usize)
-            } else {
-                y as usize
-            };
-
-            let bounded_x = if x < 0 {
-                (-x - 1) as usize
-            } else if x >= width as isize {
-                width - 1 - ((x - width as isize) as usize)
-            } else {
-                x as usize
-            };
-
-            (bounded_y.min(height - 1), bounded_x.min(width - 1))
-        }
-        BoundaryMode::Nearest => {
-            let bounded_y = (y.max(0).min(height as isize - 1)) as usize;
-            let bounded_x = (x.max(0).min(width as isize - 1)) as usize;
-            (bounded_y, bounded_x)
-        }
-        _ => {
-            // For other boundary modes, use nearest for simplicity
-            let bounded_y = (y.max(0).min(height as isize - 1)) as usize;
-            let bounded_x = (x.max(0).min(width as isize - 1)) as usize;
-            (bounded_y, bounded_x)
-        }
-    };
-
-    Ok(input[(bounded_y, bounded_x)])
+    let mode = super::BorderMode::from(mode);
+    Ok(
+        match (mode.source_index(y, height), mode.source_index(x, width)) {
+            (Some(row), Some(column)) => input[(row, column)],
+            _ => T::zero(),
+        },
+    )
 }
 
 #[cfg(test)]

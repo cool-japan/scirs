@@ -3,7 +3,7 @@
 //! This module provides utilities for applying functions to sliding windows
 //! across arrays with various border handling modes.
 
-use scirs2_core::ndarray::{Array, Dimension};
+use scirs2_core::ndarray::{Array, Dimension, Slice};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::Debug;
 
@@ -27,9 +27,9 @@ use crate::error::{NdimageError, NdimageResult};
 pub fn apply_window_function<T, D, F>(
     input: &Array<T, D>,
     window_size: &[usize],
-    _mode: &BorderMode,
+    mode: &BorderMode,
     value: Option<T>,
-    _func: F,
+    func: F,
 ) -> NdimageResult<Array<T, D>>
 where
     T: Float + FromPrimitive + Debug + Clone,
@@ -51,7 +51,20 @@ where
         )));
     }
 
-    // Placeholder implementation returning a copy of the input
-    // This will be implemented with proper window function application
-    Ok(input.to_owned())
+    let padding: Vec<(usize, usize)> = window_size
+        .iter()
+        .map(|&size| (size / 2, size.saturating_sub(size / 2 + 1)))
+        .collect();
+    let padded = super::pad_array(input, &padding, mode, value)?;
+    let mut output = Array::zeros(input.raw_dim()).into_dyn();
+    for (position, result) in output.indexed_iter_mut() {
+        let window = padded.slice_each_axis(|axis| {
+            let d = axis.axis.index();
+            Slice::from(position[d]..position[d] + window_size[d])
+        });
+        *result = func(&window.to_owned());
+    }
+    output.into_dimensionality::<D>().map_err(|_| {
+        NdimageError::DimensionError("Failed to convert back to original dimensions".into())
+    })
 }

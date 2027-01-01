@@ -7,7 +7,7 @@ use scirs2_core::ndarray::{Array, ArrayView2, Ix2};
 use scirs2_core::numeric::{Float, FromPrimitive, Zero};
 use std::fmt::Debug;
 
-use super::super::BorderMode;
+use super::super::{border, BorderMode};
 use crate::error::{NdimageError, NdimageResult};
 
 /// Memory-efficient convolution implementation
@@ -33,108 +33,9 @@ pub fn memory_efficient_convolution<T>(
 where
     T: Float + FromPrimitive + Debug + Clone + Zero,
 {
-    let (input_h, input_w) = input.dim();
-    let (kernel_h, kernel_w) = kernel.dim();
-
-    if kernel_h == 0 || kernel_w == 0 {
-        return Err(NdimageError::InvalidInput("Kernel cannot be empty".into()));
-    }
-
-    let kernel_half_h = kernel_h / 2;
-    let kernel_half_w = kernel_w / 2;
-
-    let mut output = Array::zeros((input_h, input_w));
-
-    for y in 0..input_h {
-        for x in 0..input_w {
-            let mut sum = T::zero();
-
-            for ky in 0..kernel_h {
-                for kx in 0..kernel_w {
-                    let src_y = y as isize + ky as isize - kernel_half_h as isize;
-                    let src_x = x as isize + kx as isize - kernel_half_w as isize;
-
-                    let pixel_value = match mode {
-                        BorderMode::Constant => {
-                            if src_y >= 0
-                                && src_y < input_h as isize
-                                && src_x >= 0
-                                && src_x < input_w as isize
-                            {
-                                input[(src_y as usize, src_x as usize)]
-                            } else {
-                                T::zero()
-                            }
-                        }
-                        BorderMode::Reflect => {
-                            let reflect_y = if src_y < 0 {
-                                (-src_y) as usize
-                            } else if src_y >= input_h as isize {
-                                input_h - 2 - (src_y - input_h as isize) as usize
-                            } else {
-                                src_y as usize
-                            }
-                            .min(input_h - 1);
-
-                            let reflect_x = if src_x < 0 {
-                                (-src_x) as usize
-                            } else if src_x >= input_w as isize {
-                                input_w - 2 - (src_x - input_w as isize) as usize
-                            } else {
-                                src_x as usize
-                            }
-                            .min(input_w - 1);
-
-                            input[(reflect_y, reflect_x)]
-                        }
-                        BorderMode::Nearest => {
-                            let clamp_y = src_y.clamp(0, input_h as isize - 1) as usize;
-                            let clamp_x = src_x.clamp(0, input_w as isize - 1) as usize;
-                            input[(clamp_y, clamp_x)]
-                        }
-                        BorderMode::Wrap => {
-                            let wrap_y = ((src_y % input_h as isize + input_h as isize)
-                                % input_h as isize)
-                                as usize;
-                            let wrap_x = ((src_x % input_w as isize + input_w as isize)
-                                % input_w as isize)
-                                as usize;
-                            input[(wrap_y, wrap_x)]
-                        }
-                        BorderMode::Mirror => {
-                            let mirror_y = if src_y < 0 {
-                                ((-src_y - 1) % (2 * input_h as isize)) as usize
-                            } else if src_y >= input_h as isize {
-                                ((2 * input_h as isize - src_y - 1) % (2 * input_h as isize))
-                                    as usize
-                            } else {
-                                src_y as usize
-                            }
-                            .min(input_h - 1);
-
-                            let mirror_x = if src_x < 0 {
-                                ((-src_x - 1) % (2 * input_w as isize)) as usize
-                            } else if src_x >= input_w as isize {
-                                ((2 * input_w as isize - src_x - 1) % (2 * input_w as isize))
-                                    as usize
-                            } else {
-                                src_x as usize
-                            }
-                            .min(input_w - 1);
-
-                            input[(mirror_y, mirror_x)]
-                        }
-                    };
-
-                    sum = sum + pixel_value * kernel[(ky, kx)];
-                }
-            }
-
-            output[(y, x)] = sum;
-        }
-    }
-
-    Ok(output)
+    border::convolve_all_axes(&input, &kernel, mode, T::zero())?
+        .into_dimensionality::<Ix2>()
+        .map_err(|_| NdimageError::DimensionError("Failed to convert back to 2D array".into()))
 }
 
 #[cfg(test)]

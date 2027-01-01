@@ -1,10 +1,10 @@
 //! Edge detection filters for n-dimensional arrays
 
-use scirs2_core::ndarray::{array, Array, Array2, Dimension, Ix2};
+use scirs2_core::ndarray::{array, Array, Array2, Dimension, Ix2, Zip};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::Debug;
 
-use super::{convolve, BorderMode};
+use super::{border, convolve, BorderMode};
 use crate::error::{NdimageError, NdimageResult};
 
 /// Helper function for safe conversion of hardcoded constants
@@ -53,7 +53,7 @@ pub fn sobel<T, D>(
     mode: Option<BorderMode>,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + Clone + 'static,
+    T: Float + FromPrimitive + Debug + Clone + 'static,
     D: Dimension + 'static,
 {
     let border_mode = mode.unwrap_or(BorderMode::Reflect);
@@ -73,36 +73,7 @@ where
         )));
     }
 
-    // For 2D arrays, we can implement the Sobel operator directly
-    if input.ndim() == 2 {
-        // Convert to 2D array for processing
-        let input_2d = input
-            .to_owned()
-            .into_dimensionality::<scirs2_core::ndarray::Ix2>()
-            .map_err(|_| NdimageError::DimensionError("Failed to convert to 2D array".into()))?;
-
-        // Apply the 2D Sobel filter
-        let result = match axis {
-            0 => sobel_2d_x(&input_2d, &border_mode)?, // Vertical edges (y-derivative)
-            1 => sobel_2d_y(&input_2d, &border_mode)?, // Horizontal edges (x-derivative)
-            _ => {
-                return Err(NdimageError::InvalidInput(format!(
-                    "Invalid axis {} for 2D array, must be 0 or 1",
-                    axis
-                )));
-            }
-        };
-
-        // Convert result back to original dimensionality
-        result.into_dimensionality::<D>().map_err(|_| {
-            NdimageError::DimensionError(
-                "Failed to convert result back to original dimensions".into(),
-            )
-        })
-    } else {
-        // For higher dimensions, apply separable 1D filters
-        sobel_nd(input, axis, &border_mode)
-    }
+    sobel_nd(input, axis, &border_mode)
 }
 
 /// Apply a Laplace filter to detect edges in an n-dimensional array
@@ -116,8 +87,10 @@ where
 /// * `input` - Input array to filter
 /// * `mode` - Border handling mode (defaults to Reflect)
 /// * `diagonal` - Whether to include diagonal neighbors in the Laplacian kernel (defaults to false)
-///   When true, uses an 8-connected kernel [-1,-1,-1; -1,8,-1; -1,-1,-1]
-///   When false, uses a 4-connected kernel [0,-1,0; -1,4,-1; 0,-1,0]
+///   When false, uses the 4-connected kernel [0,1,0; 1,-4,1; 0,1,0], the sum of the second
+///   differences along all axes as in `scipy.ndimage.laplace`.
+///   When true, uses the 8-connected kernel [-1,-1,-1; -1,8,-1; -1,-1,-1], which has the other
+///   sign, and its counterpart with all neighbors (3^n - 1 in the center) in n dimensions
 ///
 /// # Returns
 ///
@@ -148,7 +121,7 @@ pub fn laplace<T, D>(
     diagonal: Option<bool>,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + Clone + 'static,
+    T: Float + FromPrimitive + Debug + Clone + 'static,
     D: Dimension + 'static,
 {
     let border_mode = mode.unwrap_or(BorderMode::Reflect);
@@ -161,44 +134,42 @@ where
         ));
     }
 
-    // For 2D arrays, apply Laplacian filter directly
-    if input.ndim() == 2 {
-        // Convert to 2D array for processing
-        let input_2d = input
-            .to_owned()
-            .into_dimensionality::<scirs2_core::ndarray::Ix2>()
-            .map_err(|_| NdimageError::DimensionError("Failed to convert to 2D array".into()))?;
-
-        // Apply the 2D Laplacian filter
-        let result = if use_diagonal {
-            laplace_2d_8connected(&input_2d, &border_mode)?
-        } else {
-            laplace_2d_4connected(&input_2d, &border_mode)?
-        };
-
-        // Convert result back to original dimensionality
-        result.into_dimensionality::<D>().map_err(|_| {
-            NdimageError::DimensionError(
-                "Failed to convert result back to original dimensions".into(),
-            )
-        })
+    if use_diagonal {
+        laplace_all_neighbors(input, &border_mode)
     } else {
-        // For higher dimensions, compute the Laplacian as the sum of second derivatives
-        // along each axis: L = sum_i d²f/dx_i² = sum_i (corr1d(f, [-1,0,1]) along axis i)?
-        // More precisely, use the 1D Laplacian kernel [-1, 2, -1] along each axis and sum
         laplace_nd(input, &border_mode)
     }
 }
 
+/// `3^n` times the sample minus the sum over the block of `3^n` samples around it
+fn laplace_all_neighbors<T, D>(input: &Array<T, D>, mode: &BorderMode) -> NdimageResult<Array<T, D>>
+where
+    T: Float + FromPrimitive,
+    D: Dimension,
+{
+    let mut count = T::one();
+    let mut block = input.to_owned().into_dyn();
+    for axis in 0..input.ndim() {
+        block = border::correlate_axis(&block, &[T::one(); 3], 1, axis, *mode, T::zero());
+        count = count * safe_i32_to_float(3)?;
+    }
+    let mut result = block.into_dimensionality::<D>().map_err(|_| {
+        NdimageError::DimensionError("Failed to convert result back to original dimensions".into())
+    })?;
+    Zip::from(&mut result)
+        .and(input)
+        .for_each(|sum, &center| *sum = count * center - *sum);
+    Ok(result)
+}
+
 /// N-dimensional Laplacian: sum of second-order finite-difference along each axis.
 ///
-/// Uses the symmetric kernel [-1, 2, -1] along each axis. The n-D Laplacian
-/// equals the sum of these per-axis operators, so the net centre weight is 2*ndim
-/// and each neighbour in axis direction receives -1.
+/// Sums the second differences [1, -2, 1] along all axes, so that the centre weight is -2*ndim
+/// and each neighbour in axis direction receives 1.
 #[allow(dead_code)]
 fn laplace_nd<T, D>(input: &Array<T, D>, mode: &BorderMode) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + Clone + 'static,
+    T: Float + FromPrimitive + Debug + Clone + 'static,
     D: Dimension + 'static,
 {
     use super::convolve::correlate1d;
@@ -212,16 +183,10 @@ where
     // For a 3D impulse at centre, summing over 3 axes gives -6 (negative at centre).
     let kernel = Array1::from(vec![T::one(), neg_two, T::one()]);
 
-    // Accumulate the per-axis second-derivative into `acc`
-    // Start with zeros and add each axis contribution
     let mut acc: Array<T, D> = Array::zeros(input.raw_dim());
 
     for ax in 0..input.ndim() {
         let d2 = correlate1d(input, &kernel, ax, Some(*mode), None)?;
-        // Element-wise accumulation: subtract `two * input` and add `d2`
-        // because the kernel already produces the full second derivative including centre
-        // We just need to sum them: acc += correlate1d(input, [-1,2,-1], ax)
-        // After ndim axes, the centre of acc will have 2*ndim*centre - sum of neighbours
         for (a, b) in acc.iter_mut().zip(d2.iter()) {
             *a = *a + *b;
         }
@@ -271,7 +236,7 @@ pub fn prewitt<T, D>(
     mode: Option<BorderMode>,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + Clone + 'static,
+    T: Float + FromPrimitive + Debug + Clone + 'static,
     D: Dimension + 'static,
 {
     let border_mode = mode.unwrap_or(BorderMode::Reflect);
@@ -291,37 +256,7 @@ where
         )));
     }
 
-    // For 2D arrays, we can implement the Prewitt operator directly
-    if input.ndim() == 2 {
-        // Convert to 2D array for processing
-        let input_2d = input
-            .to_owned()
-            .into_dimensionality::<scirs2_core::ndarray::Ix2>()
-            .map_err(|_| NdimageError::DimensionError("Failed to convert to 2D array".into()))?;
-
-        // Apply the 2D Prewitt filter
-        let result = match axis {
-            0 => prewitt_2d_x(&input_2d, &border_mode)?, // Vertical edges (y-derivative)
-            1 => prewitt_2d_y(&input_2d, &border_mode)?, // Horizontal edges (x-derivative)
-            _ => {
-                return Err(NdimageError::InvalidInput(format!(
-                    "Invalid axis {} for 2D array, must be 0 or 1",
-                    axis
-                )));
-            }
-        };
-
-        // Convert result back to original dimensionality
-        result.into_dimensionality::<D>().map_err(|_| {
-            NdimageError::DimensionError(
-                "Failed to convert result back to original dimensions".into(),
-            )
-        })
-    } else {
-        // For higher dimensions, use separable 1D approach:
-        // derivative filter [-1, 0, 1] along `axis`, smoothing [1, 1, 1] along all other axes
-        prewitt_nd(input, axis, &border_mode)
-    }
+    prewitt_nd(input, axis, &border_mode)
 }
 
 /// N-dimensional Prewitt filter via separable 1D convolutions.
@@ -335,7 +270,7 @@ fn prewitt_nd<T, D>(
     mode: &BorderMode,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + Clone + 'static,
+    T: Float + FromPrimitive + Debug + Clone + 'static,
     D: Dimension + 'static,
 {
     use super::convolve::correlate1d;
@@ -399,7 +334,7 @@ pub fn roberts<T, D>(
     axis: Option<usize>,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + Clone + 'static,
+    T: Float + FromPrimitive + Debug + Clone + 'static,
     D: Dimension + 'static,
 {
     let border_mode = mode.unwrap_or(BorderMode::Reflect);
@@ -474,14 +409,12 @@ fn roberts_nd<T, D>(
     mode: &BorderMode,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + Clone + 'static,
+    T: Float + FromPrimitive + Debug + Clone + 'static,
     D: Dimension + 'static,
 {
-    use super::convolve::correlate1d;
-    use scirs2_core::ndarray::Array1;
-
-    // Forward-difference kernel [−1, 1] along a given axis
-    let fwd_kernel = Array1::from(vec![-T::one(), T::one()]);
+    // x[i + 1] - x[i]: the first weight belongs to the sample itself
+    let forward_difference =
+        |ax: usize| border::correlate_axis(input, &[-T::one(), T::one()], 0, ax, *mode, T::zero());
 
     if let Some(ax) = axis {
         // Single axis: simple forward difference
@@ -492,14 +425,20 @@ where
                 input.ndim()
             )));
         }
-        correlate1d(input, &fwd_kernel, ax, Some(*mode), None)
+        forward_difference(ax)
+            .into_dimensionality::<D>()
+            .map_err(|_| {
+                NdimageError::DimensionError(
+                    "Failed to convert result back to original dimensions".into(),
+                )
+            })
     } else {
         // Magnitude: sqrt(sum over all axes of (forward difference)^2)
         let ndim = input.ndim();
         let mut acc: Array<T, D> = Array::zeros(input.raw_dim());
 
         for ax in 0..ndim {
-            let d = correlate1d(input, &fwd_kernel, ax, Some(*mode), None)?;
+            let d = forward_difference(ax);
             for (a, b) in acc.iter_mut().zip(d.iter()) {
                 *a = *a + *b * *b;
             }
@@ -555,7 +494,7 @@ pub fn gradient_magnitude<T, D>(
     method: Option<&str>,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + Clone + 'static,
+    T: Float + FromPrimitive + Debug + Clone + 'static,
     D: Dimension + 'static,
 {
     let border_mode = mode.unwrap_or(BorderMode::Reflect);
@@ -579,13 +518,13 @@ where
         // Calculate gradients based on the specified method
         let (gradient_x, gradient_y) = match method_str.to_lowercase().as_str() {
             "sobel" => {
-                let gx = sobel_2d_y(&input_2d, &border_mode)?;
-                let gy = sobel_2d_x(&input_2d, &border_mode)?;
+                let gx = sobel_nd(&input_2d, 1, &border_mode)?;
+                let gy = sobel_nd(&input_2d, 0, &border_mode)?;
                 (gx, gy)
             }
             "prewitt" => {
-                let gx = prewitt_2d_y(&input_2d, &border_mode)?;
-                let gy = prewitt_2d_x(&input_2d, &border_mode)?;
+                let gx = prewitt_nd(&input_2d, 1, &border_mode)?;
+                let gy = prewitt_nd(&input_2d, 0, &border_mode)?;
                 (gx, gy)
             }
             "roberts" => {
@@ -594,8 +533,8 @@ where
                 (gx, gy)
             }
             "scharr" => {
-                let gx = scharr_2d_y(&input_2d, &border_mode)?;
-                let gy = scharr_2d_x(&input_2d, &border_mode)?;
+                let gx = scharr_nd(&input_2d, 1, &border_mode)?;
+                let gy = scharr_nd(&input_2d, 0, &border_mode)?;
                 (gx, gy)
             }
             _ => {
@@ -637,7 +576,7 @@ fn gradient_magnitude_nd<T, D>(
     mode: &BorderMode,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + Clone + 'static,
+    T: Float + FromPrimitive + Debug + Clone + 'static,
     D: Dimension + 'static,
 {
     let ndim = input.ndim();
@@ -665,99 +604,11 @@ where
     Ok(result)
 }
 
-// Helper function to apply Prewitt filter along y-axis (vertical gradient)
-#[allow(dead_code)]
-fn prewitt_2d_x<T>(input: &Array<T, Ix2>, mode: &BorderMode) -> NdimageResult<Array<T, Ix2>>
-where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + Clone + 'static,
-{
-    // Create the Prewitt 3x3 kernel for y-derivative (vertical gradient)
-    // [[ 1,  1,  1],
-    //  [ 0,  0,  0],
-    //  [-1, -1, -1]]
-    let mut kernel = Array2::<T>::zeros((3, 3));
-    kernel[[0, 0]] = T::one();
-    kernel[[0, 1]] = T::one();
-    kernel[[0, 2]] = T::one();
-    kernel[[2, 0]] = -T::one();
-    kernel[[2, 1]] = -T::one();
-    kernel[[2, 2]] = -T::one();
-
-    // Apply convolution
-    convolve(input, &kernel, Some(*mode))
-}
-
-// Helper function to apply Prewitt filter along x-axis (horizontal gradient)
-#[allow(dead_code)]
-fn prewitt_2d_y<T>(input: &Array<T, Ix2>, mode: &BorderMode) -> NdimageResult<Array<T, Ix2>>
-where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + Clone + 'static,
-{
-    // Create the Prewitt 3x3 kernel for x-derivative (horizontal gradient)
-    // [[-1,  0,  1],
-    //  [-1,  0,  1],
-    //  [-1,  0,  1]]
-    let mut kernel = Array2::<T>::zeros((3, 3));
-    kernel[[0, 0]] = -T::one();
-    kernel[[1, 0]] = -T::one();
-    kernel[[2, 0]] = -T::one();
-    kernel[[0, 2]] = T::one();
-    kernel[[1, 2]] = T::one();
-    kernel[[2, 2]] = T::one();
-
-    // Apply convolution
-    convolve(input, &kernel, Some(*mode))
-}
-
-// Helper function to apply Sobel filter along y-axis (vertical gradient)
-#[allow(dead_code)]
-fn sobel_2d_x<T>(input: &Array<T, Ix2>, mode: &BorderMode) -> NdimageResult<Array<T, Ix2>>
-where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + Clone + 'static,
-{
-    // Create the Sobel 3x3 kernel for y-derivative (vertical gradient)
-    // [[ 1,  2,  1],
-    //  [ 0,  0,  0],
-    //  [-1, -2, -1]]
-    let mut kernel = Array2::<T>::zeros((3, 3));
-    kernel[[0, 0]] = T::one();
-    kernel[[0, 1]] = safe_i32_to_float(2)?;
-    kernel[[0, 2]] = T::one();
-    kernel[[2, 0]] = -T::one();
-    kernel[[2, 1]] = -safe_i32_to_float(2)?;
-    kernel[[2, 2]] = -T::one();
-
-    // Apply convolution
-    convolve(input, &kernel, Some(*mode))
-}
-
-// Helper function to apply Sobel filter along x-axis (horizontal gradient)
-#[allow(dead_code)]
-fn sobel_2d_y<T>(input: &Array<T, Ix2>, mode: &BorderMode) -> NdimageResult<Array<T, Ix2>>
-where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + Clone + 'static,
-{
-    // Create the Sobel 3x3 kernel for x-derivative (horizontal gradient)
-    // [[-1,  0,  1],
-    //  [-2,  0,  2],
-    //  [-1,  0,  1]]
-    let mut kernel = Array2::<T>::zeros((3, 3));
-    kernel[[0, 0]] = -T::one();
-    kernel[[1, 0]] = -safe_i32_to_float(2)?;
-    kernel[[2, 0]] = -T::one();
-    kernel[[0, 2]] = T::one();
-    kernel[[1, 2]] = safe_i32_to_float(2)?;
-    kernel[[2, 2]] = T::one();
-
-    // Apply convolution
-    convolve(input, &kernel, Some(*mode))
-}
-
 // Helper function to apply Roberts Cross filter for the x-component
 #[allow(dead_code)]
 fn roberts_2d_x<T>(input: &Array<T, Ix2>, mode: &BorderMode) -> NdimageResult<Array<T, Ix2>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + Clone + 'static,
+    T: Float + FromPrimitive + Debug + Clone + 'static,
 {
     // Create the Roberts Cross kernel for x-component
     // [[ 1,  0],
@@ -774,7 +625,7 @@ where
 #[allow(dead_code)]
 fn roberts_2d_y<T>(input: &Array<T, Ix2>, mode: &BorderMode) -> NdimageResult<Array<T, Ix2>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + Clone + 'static,
+    T: Float + FromPrimitive + Debug + Clone + 'static,
 {
     // Create the Roberts Cross kernel for y-component
     // [[ 0,  1],
@@ -782,58 +633,6 @@ where
     let mut kernel = Array2::<T>::zeros((2, 2));
     kernel[[0, 1]] = T::one();
     kernel[[1, 0]] = -T::one();
-
-    // Apply convolution
-    convolve(input, &kernel, Some(*mode))
-}
-
-// Helper function to apply 4-connected Laplace filter (for 2D arrays)
-#[allow(dead_code)]
-fn laplace_2d_4connected<T>(
-    input: &Array<T, Ix2>,
-    mode: &BorderMode,
-) -> NdimageResult<Array<T, Ix2>>
-where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + Clone + 'static,
-{
-    // Create the Laplacian 3x3 kernel (4-connected)
-    // [[ 0,  1,  0],
-    //  [ 1, -4,  1],
-    //  [ 0,  1,  0]]
-    let mut kernel = Array2::<T>::zeros((3, 3));
-    kernel[[0, 1]] = T::one();
-    kernel[[1, 0]] = T::one();
-    kernel[[1, 1]] = -safe_i32_to_float(4)?;
-    kernel[[1, 2]] = T::one();
-    kernel[[2, 1]] = T::one();
-
-    // Apply convolution
-    convolve(input, &kernel, Some(*mode))
-}
-
-// Helper function to apply 8-connected Laplace filter (for 2D arrays)
-#[allow(dead_code)]
-fn laplace_2d_8connected<T>(
-    input: &Array<T, Ix2>,
-    mode: &BorderMode,
-) -> NdimageResult<Array<T, Ix2>>
-where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + Clone + 'static,
-{
-    // Create the Laplacian 3x3 kernel (8-connected)
-    // [[-1, -1, -1],
-    //  [-1,  8, -1],
-    //  [-1, -1, -1]]
-    let mut kernel = Array2::<T>::zeros((3, 3));
-    kernel[[0, 0]] = -T::one();
-    kernel[[0, 1]] = -T::one();
-    kernel[[0, 2]] = -T::one();
-    kernel[[1, 0]] = -T::one();
-    kernel[[1, 1]] = safe_i32_to_float(8)?;
-    kernel[[1, 2]] = -T::one();
-    kernel[[2, 0]] = -T::one();
-    kernel[[2, 1]] = -T::one();
-    kernel[[2, 2]] = -T::one();
 
     // Apply convolution
     convolve(input, &kernel, Some(*mode))
@@ -877,7 +676,7 @@ pub fn scharr<T, D>(
     mode: Option<BorderMode>,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + Clone + 'static,
+    T: Float + FromPrimitive + Debug + Clone + 'static,
     D: Dimension + 'static,
 {
     let border_mode = mode.unwrap_or(BorderMode::Reflect);
@@ -897,36 +696,7 @@ where
         )));
     }
 
-    // For 2D arrays, we can implement the Scharr operator directly
-    if input.ndim() == 2 {
-        // Convert to 2D array for processing
-        let input_2d = input
-            .to_owned()
-            .into_dimensionality::<scirs2_core::ndarray::Ix2>()
-            .map_err(|_| NdimageError::DimensionError("Failed to convert to 2D array".into()))?;
-
-        // Apply the 2D Scharr filter
-        let result = match axis {
-            0 => scharr_2d_x(&input_2d, &border_mode)?, // Vertical edges (y-derivative)
-            1 => scharr_2d_y(&input_2d, &border_mode)?, // Horizontal edges (x-derivative)
-            _ => {
-                return Err(NdimageError::InvalidInput(format!(
-                    "Invalid axis {} for 2D array, must be 0 or 1",
-                    axis
-                )));
-            }
-        };
-
-        // Convert result back to original dimensionality
-        result.into_dimensionality::<D>().map_err(|_| {
-            NdimageError::DimensionError(
-                "Failed to convert result back to original dimensions".into(),
-            )
-        })
-    } else {
-        // For higher dimensions, use separable 1D approach with Scharr coefficients
-        scharr_nd(input, axis, &border_mode)
-    }
+    scharr_nd(input, axis, &border_mode)
 }
 
 /// N-dimensional Scharr filter via separable 1D convolutions.
@@ -941,7 +711,7 @@ fn scharr_nd<T, D>(
     mode: &BorderMode,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + Clone + 'static,
+    T: Float + FromPrimitive + Debug + Clone + 'static,
     D: Dimension + 'static,
 {
     use super::convolve::correlate1d;
@@ -968,55 +738,11 @@ where
     Ok(result)
 }
 
-// Helper function to apply Scharr filter along y-axis (vertical gradient)
-#[allow(dead_code)]
-fn scharr_2d_x<T>(input: &Array<T, Ix2>, mode: &BorderMode) -> NdimageResult<Array<T, Ix2>>
-where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + Clone + 'static,
-{
-    // Create the Scharr 3x3 kernel for y-derivative (vertical gradient)
-    // [[ 3,  10,  3],
-    //  [ 0,   0,  0],
-    //  [-3, -10, -3]]
-    let mut kernel = Array2::<T>::zeros((3, 3));
-    kernel[[0, 0]] = safe_i32_to_float(3)?;
-    kernel[[0, 1]] = safe_i32_to_float(10)?;
-    kernel[[0, 2]] = safe_i32_to_float(3)?;
-    kernel[[2, 0]] = safe_i32_to_float(-3)?;
-    kernel[[2, 1]] = safe_i32_to_float(-10)?;
-    kernel[[2, 2]] = safe_i32_to_float(-3)?;
-
-    // Apply convolution
-    convolve(input, &kernel, Some(*mode))
-}
-
-// Helper function to apply Scharr filter along x-axis (horizontal gradient)
-#[allow(dead_code)]
-fn scharr_2d_y<T>(input: &Array<T, Ix2>, mode: &BorderMode) -> NdimageResult<Array<T, Ix2>>
-where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + Clone + 'static,
-{
-    // Create the Scharr 3x3 kernel for x-derivative (horizontal gradient)
-    // [[ -3,  0,  3],
-    //  [-10,  0, 10],
-    //  [ -3,  0,  3]]
-    let mut kernel = Array2::<T>::zeros((3, 3));
-    kernel[[0, 0]] = safe_i32_to_float(-3)?;
-    kernel[[1, 0]] = safe_i32_to_float(-10)?;
-    kernel[[2, 0]] = safe_i32_to_float(-3)?;
-    kernel[[0, 2]] = safe_i32_to_float(3)?;
-    kernel[[1, 2]] = safe_i32_to_float(10)?;
-    kernel[[2, 2]] = safe_i32_to_float(3)?;
-
-    // Apply convolution
-    convolve(input, &kernel, Some(*mode))
-}
-
 /// N-dimensional Sobel filter implementation
 #[allow(dead_code)]
 fn sobel_nd<T, D>(input: &Array<T, D>, axis: usize, mode: &BorderMode) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + Clone + 'static,
+    T: Float + FromPrimitive + Debug + Clone + 'static,
     D: Dimension + 'static,
 {
     use super::convolve::correlate1d;
@@ -1058,13 +784,13 @@ mod tests {
         assert_eq!(sobel_y.shape(), image.shape());
 
         // For a point in the center, we expect:
-        // - Positive response above the point and negative below in the y direction
-        // - Positive response to the right of the point and negative to the left in the x direction
+        // - Positive response before the point, where the values rise, and negative behind it,
+        //   along both axes, as in SciPy
         assert!(sobel_x[[1, 2]] > 0.0); // Top of point (positive y gradient)
         assert!(sobel_x[[3, 2]] < 0.0); // Bottom of point (negative y gradient)
 
-        assert!(sobel_y[[2, 3]] > 0.0); // Right of point (positive x gradient)
-        assert!(sobel_y[[2, 1]] < 0.0); // Left of point (negative x gradient)
+        assert!(sobel_y[[2, 1]] > 0.0); // Left of point (positive x gradient)
+        assert!(sobel_y[[2, 3]] < 0.0); // Right of point (negative x gradient)
     }
 
     #[test]
@@ -1082,13 +808,13 @@ mod tests {
         assert_eq!(scharr_y.shape(), image.shape());
 
         // For a point in the center, we expect:
-        // - Positive response above the point and negative below in the y direction
-        // - Positive response to the right of the point and negative to the left in the x direction
+        // - Positive response before the point, where the values rise, and negative behind it,
+        //   along both axes, as in SciPy
         assert!(scharr_x[[1, 2]] > 0.0); // Top of point (positive y gradient)
         assert!(scharr_x[[3, 2]] < 0.0); // Bottom of point (negative y gradient)
 
-        assert!(scharr_y[[2, 3]] > 0.0); // Right of point (positive x gradient)
-        assert!(scharr_y[[2, 1]] < 0.0); // Left of point (negative x gradient)
+        assert!(scharr_y[[2, 1]] > 0.0); // Left of point (positive x gradient)
+        assert!(scharr_y[[2, 3]] < 0.0); // Right of point (negative x gradient)
 
         // Scharr should give stronger diagonal response than Sobel
         let sobel_x = sobel(&image, 0, None).expect("sobel filter for comparison should succeed");
@@ -1175,13 +901,13 @@ mod tests {
         assert_eq!(prewitt_y.shape(), image.shape());
 
         // For a point in the center, we expect similar responses to Sobel:
-        // - Positive response above the point and negative below in the y direction
-        // - Positive response to the right of the point and negative to the left in the x direction
+        // - Positive response before the point, where the values rise, and negative behind it,
+        //   along both axes, as in SciPy
         assert!(prewitt_x[[1, 2]] > 0.0); // Top of point (positive y gradient)
         assert!(prewitt_x[[3, 2]] < 0.0); // Bottom of point (negative y gradient)
 
-        assert!(prewitt_y[[2, 3]] > 0.0); // Right of point (positive x gradient)
-        assert!(prewitt_y[[2, 1]] < 0.0); // Left of point (negative x gradient)
+        assert!(prewitt_y[[2, 1]] > 0.0); // Left of point (positive x gradient)
+        assert!(prewitt_y[[2, 3]] < 0.0); // Right of point (negative x gradient)
     }
 
     #[test]
@@ -1489,17 +1215,12 @@ mod tests {
         volume[[2, 2, 2]] = 1.0;
 
         // Roberts N-D on axis 2 = forward difference along axis 2.
-        // correlate1d with kernel [-1,1] and left-pad-1 gives output at position i:
-        //   out[i] = input[i-1]*(-1) + input[i]*(1)
-        // At i=2 (impulse at 2, input[1]=0, input[2]=1): out[2] = 0*(-1)+1*1 = +1
+        //   out[i] = input[i+1] - input[i]
         let result = roberts(&volume, None, Some(2)).expect("roberts 3D axis-2 should succeed");
         assert_eq!(result.shape(), volume.shape());
 
-        // The response at the impulse position should be non-zero
-        assert!(
-            result[[2, 2, 2]].abs() > 0.0,
-            "Roberts axis-2 should respond at impulse"
-        );
+        assert_eq!(result[[2, 2, 1]], 1.0);
+        assert_eq!(result[[2, 2, 2]], -1.0);
 
         // Neighbouring positions should also have non-zero response (transition region)
         // The key invariant: sum of the response is zero (conservation)

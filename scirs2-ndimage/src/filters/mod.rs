@@ -55,6 +55,7 @@ mod advanced_simd_extensions;
 #[cfg(feature = "simd")]
 mod advanced_simd_optimized;
 mod bilateral;
+pub(crate) mod border;
 mod boundary_handler;
 mod boundary_optimized;
 mod convolve;
@@ -157,20 +158,26 @@ pub use wavelets::{
 };
 
 /// Border handling modes for filters
+///
+/// The names mean what they mean in `scipy.ndimage`. The rows show how the elements
+/// `a b c d` of an axis are continued; they go on in the same way for filters that are
+/// wider than the array.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BorderMode {
-    /// Pad with zeros
+    /// A constant, zero unless the function has a parameter for it: `k k k k | a b c d | k k k k`
     Constant,
 
-    /// Reflect values across the edges
+    /// Reflected at the outer edge of the last element, which is repeated:
+    /// `d c b a | a b c d | d c b a`. The default of the filters, as in SciPy.
     Reflect,
 
-    /// Mirror and reflect values across the edges
+    /// Reflected at the centre of the last element, which is not repeated:
+    /// `d c b | a b c d | c b a`
     Mirror,
 
-    /// Wrap around to the opposite edge (periodic)
+    /// Periodic: `a b c d | a b c d | a b c d`
     Wrap,
 
-    /// Repeat edge values
+    /// The last element is repeated: `a a a a | a b c d | d d d d`
     Nearest,
 }

@@ -137,9 +137,12 @@ mod tests {
 
         // Check that the results are different for each mode
         assert!(constant[[0, 0]] != reflect[[0, 0]]);
-        assert!(reflect[[0, 0]] != nearest[[0, 0]]);
+        // One sample beyond the edge, both repeat the last element
+        assert_eq!(reflect, nearest);
+        assert!(reflect[[0, 0]] != mirror[[0, 0]]);
         assert!(nearest[[0, 0]] != wrap[[0, 0]]);
-        assert!(wrap[[0, 0]] != mirror[[0, 0]]);
+        // With two elements, the sample beyond the edge is the other one in both modes
+        assert_eq!(wrap, mirror);
 
         // Some specific checks for the border modes
         // Constant mode should have the lowest values (since padding with zeros)
@@ -251,16 +254,20 @@ mod tests {
         // Test filters with custom origin
         let input = array![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]];
 
-        // Default origin (centered, [1,1] for 3x3)
+        // Default origin (centered, 0 as in SciPy)
         let centered = uniform_filter(&input, &[3, 3], None, None)
             .expect("centered uniform_filter should succeed");
 
-        // Custom origin (top-left, [0,0] for 3x3)
-        let top_left = uniform_filter(&input, &[3, 3], None, Some(&[0, 0]))
+        // The window begins at the element with the origin -1
+        let top_left = uniform_filter(&input, &[3, 3], None, Some(&[-1, -1]))
             .expect("top_left uniform_filter should succeed");
 
         // Should be different
         assert!(centered[[0, 0]] != top_left[[0, 0]]);
+        assert!((top_left[[0, 0]] - 5.0_f64).abs() < 1e-12);
+        let zero = uniform_filter(&input, &[3, 3], None, Some(&[0, 0]))
+            .expect("uniform_filter with origin 0 should succeed");
+        assert_eq!(zero, centered);
     }
 
     #[test]
@@ -430,7 +437,8 @@ mod tests {
 
         // Results should be different for different border modes
         assert!(constant[[0, 0]] != reflect[[0, 0]]);
-        assert!(reflect[[0, 0]] != nearest[[0, 0]]);
+        // One sample beyond the edge, both repeat the last element
+        assert_eq!(reflect, nearest);
     }
 
     #[test]

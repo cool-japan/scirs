@@ -627,76 +627,13 @@ where
     T: Float + FromPrimitive + Clone,
 {
     let (height, width) = input.dim();
-
-    match mode {
-        BoundaryMode::Constant => {
-            if y >= 0 && y < height as isize && x >= 0 && x < width as isize {
-                Ok(input[(y as usize, x as usize)])
-            } else {
-                Ok(T::zero())
-            }
-        }
-        BoundaryMode::Reflect => {
-            let bounded_y = reflect_coordinate(y, height);
-            let bounded_x = reflect_coordinate(x, width);
-            Ok(input[(bounded_y, bounded_x)])
-        }
-        BoundaryMode::Nearest => {
-            let bounded_y = clamp_coordinate(y, height);
-            let bounded_x = clamp_coordinate(x, width);
-            Ok(input[(bounded_y, bounded_x)])
-        }
-        BoundaryMode::Wrap => {
-            let bounded_y = wrap_coordinate(y, height);
-            let bounded_x = wrap_coordinate(x, width);
-            Ok(input[(bounded_y, bounded_x)])
-        }
-        BoundaryMode::Mirror => {
-            let bounded_y = mirror_coordinate(y, height);
-            let bounded_x = mirror_coordinate(x, width);
-            Ok(input[(bounded_y, bounded_x)])
-        }
-    }
-}
-
-#[allow(dead_code)]
-fn reflect_coordinate(coord: isize, size: usize) -> usize {
-    let size_i = size as isize;
-    if coord < 0 {
-        (-coord - 1).min(size_i - 1) as usize
-    } else if coord >= size_i {
-        (2 * size_i - coord - 1).max(0) as usize
-    } else {
-        coord as usize
-    }
-}
-
-#[allow(dead_code)]
-fn clamp_coordinate(coord: isize, size: usize) -> usize {
-    coord.max(0).min(size as isize - 1) as usize
-}
-
-#[allow(dead_code)]
-fn wrap_coordinate(coord: isize, size: usize) -> usize {
-    let size_i = size as isize;
-    ((coord % size_i + size_i) % size_i) as usize
-}
-
-#[allow(dead_code)]
-fn mirror_coordinate(coord: isize, size: usize) -> usize {
-    let size_i = size as isize;
-    if size_i <= 1 {
-        return 0;
-    }
-
-    let period = 2 * (size_i - 1);
-    let wrapped = ((coord % period + period) % period) as usize;
-
-    if wrapped < size {
-        wrapped
-    } else {
-        2 * size - 2 - wrapped
-    }
+    let mode = super::BorderMode::from(mode);
+    Ok(
+        match (mode.source_index(y, height), mode.source_index(x, width)) {
+            (Some(row), Some(column)) => input[(row, column)],
+            _ => T::zero(),
+        },
+    )
 }
 
 /// Optimized quickselect algorithm for median finding

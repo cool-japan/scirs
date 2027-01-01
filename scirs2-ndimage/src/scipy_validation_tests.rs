@@ -54,11 +54,9 @@ mod tests {
         // Neighborhood values: [1,2,3,6,100,8,11,12,13] -> median = 8
         assert_abs_diff_eq!(result[[1, 1]], 8.0, epsilon = 0.1);
 
-        // Corner value at (0,0) with Reflect mode (whole-sample symmetric):
-        // The 3x3 window includes reflected rows/cols; with the outlier 100 at (1,1)
-        // reflected into all four corners of the padded window, the median is 6.
-        // Window: [[100,6,100],[2,1,2],[100,6,100]] -> sorted median = 6
-        assert_abs_diff_eq!(result[[0, 0]], 6.0, epsilon = 0.1);
+        // Corner value at (0,0) with Reflect mode, which repeats the first row and column:
+        // Window: [[1,1,2],[1,1,2],[6,6,100]] -> sorted median = 2
+        assert_abs_diff_eq!(result[[0, 0]], 2.0, epsilon = 1e-12);
     }
 
     /// Test morphological operations against mathematical properties

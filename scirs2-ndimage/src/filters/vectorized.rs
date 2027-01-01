@@ -580,11 +580,11 @@ mod tests {
         assert_eq!(result.shape(), batch.shape());
 
         // Check convolution results
-        // For convolution, kernel is flipped, so it becomes [[1,0],[0,1]]
-        // At position (0,0) of first image: 1*1 + 0*0 = 1
-        assert_eq!(result[[0, 0, 0]], 1.0);
+        // As in SciPy, the element (1, 1) of the kernel lies on the sample
+        // At position (0,0) of first image: 1*1 + 4*1 = 5
+        assert_eq!(result[[0, 0, 0]], 5.0);
 
-        // At position (0,0) of second image: 5*1 + 0*0 = 5
-        assert_eq!(result[[1, 0, 0]], 5.0);
+        // At position (0,0) of second image: 5*1 + 8*1 = 13
+        assert_eq!(result[[1, 0, 0]], 13.0);
     }
 }

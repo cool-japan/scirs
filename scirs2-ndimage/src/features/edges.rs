@@ -368,57 +368,25 @@ fn hysteresis_thresholding(
     low_threshold: f32,
     high_threshold: f32,
 ) -> Array<f32, Ix2> {
-    let shape = suppressed.dim();
-    let mut result = Array::from_elem(shape, 0.0);
-    let mut candidates = Vec::new();
+    let (rows, cols) = suppressed.dim();
+    let mut result = Array::zeros((rows, cols));
+    let mut queue = Vec::new();
 
-    // First pass: identify strong edges and potential candidates
-    for ((row, col), &val) in suppressed.indexed_iter() {
-        if val >= high_threshold {
-            // Mark as strong edge
-            result[(row, col)] = 1.0;
-
-            // Add strong edges to the candidates list to check their neighbors
-            candidates.push((row, col));
-        } else if val >= low_threshold {
-            // Potential edge candidate - will be processed in the next phase
-            candidates.push((row, col));
+    for (position, &value) in suppressed.indexed_iter() {
+        if value >= high_threshold && value > 0.0 {
+            result[position] = 1.0;
+            queue.push(position);
         }
     }
 
-    // Second pass: Process candidates using a queue-based approach for efficiency
-    let mut processed = Array::from_elem(shape, false);
-    for (row, col) in candidates.iter() {
-        if result[(*row, *col)] > 0.0 || processed[(*row, *col)] {
-            // Skip already processed pixels or confirmed edges
-            continue;
-        }
-
-        processed[(*row, *col)] = true;
-
-        // If this candidate is connected to a strong edge, mark it
-        if is_connected_to_strong_edge(*row, *col, &result) {
-            result[(*row, *col)] = 1.0;
-
-            // Add neighbors to the queue for further processing
-            let mut queue = Vec::with_capacity(8); // Pre-allocate for efficiency
-            queue.push((*row, *col));
-
-            while let Some((r, c)) = queue.pop() {
-                // Check all 8 neighbors
-                for nr in (r.saturating_sub(1))..=(r + 1).min(shape.0 - 1) {
-                    for nc in (c.saturating_sub(1))..=(c + 1).min(shape.1 - 1) {
-                        if processed[(nr, nc)] || result[(nr, nc)] > 0.0 {
-                            continue;
-                        }
-
-                        // If this is a candidate edge, mark it and add to queue
-                        if suppressed[(nr, nc)] >= low_threshold {
-                            result[(nr, nc)] = 1.0;
-                            processed[(nr, nc)] = true;
-                            queue.push((nr, nc));
-                        }
-                    }
+    // Weak edges count as far as a chain of them leads to a strong one
+    while let Some((r, c)) = queue.pop() {
+        for nr in r.saturating_sub(1)..(r + 2).min(rows) {
+            for nc in c.saturating_sub(1)..(c + 2).min(cols) {
+                let value = suppressed[(nr, nc)];
+                if result[(nr, nc)] == 0.0 && value >= low_threshold && value > 0.0 {
+                    result[(nr, nc)] = 1.0;
+                    queue.push((nr, nc));
                 }
             }
         }
@@ -439,33 +407,18 @@ fn get_gradient_neighbors(
     if direction == 0.0 {
         (magnitude[(row, col - 1)], magnitude[(row, col + 1)])
     }
-    // 45 degrees
+    // 45 degrees: rows are counted downwards, so this is the direction (+1, +1)
     else if direction == 45.0 {
-        (magnitude[(row - 1, col + 1)], magnitude[(row + 1, col - 1)])
+        (magnitude[(row - 1, col - 1)], magnitude[(row + 1, col + 1)])
     }
     // 90 degrees (vertical)
     else if direction == 90.0 {
         (magnitude[(row - 1, col)], magnitude[(row + 1, col)])
     }
-    // 135 degrees
+    // 135 degrees: (+1, -1)
     else {
-        (magnitude[(row - 1, col - 1)], magnitude[(row + 1, col + 1)])
+        (magnitude[(row - 1, col + 1)], magnitude[(row + 1, col - 1)])
     }
-}
-
-/// Helper function to check if a pixel is connected to a strong edge
-#[allow(dead_code)]
-fn is_connected_to_strong_edge(row: usize, col: usize, edges: &Array<f32, Ix2>) -> bool {
-    let shape = edges.dim();
-
-    for i in (row.saturating_sub(1))..=(row + 1).min(shape.0 - 1) {
-        for j in (col.saturating_sub(1))..=(col + 1).min(shape.1 - 1) {
-            if !(i == row && j == col) && edges[(i, j)] > 0.0 {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// Laplacian of Gaussian (LoG) edge detector

@@ -7,7 +7,7 @@ use scirs2_core::ndarray::{Array, ArrayView, Dimension};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::Debug;
 
-use super::BorderMode;
+use super::{border, BorderMode};
 use crate::error::{NdimageError, NdimageResult};
 
 /// A trait for efficient boundary handling without creating padded arrays
@@ -58,75 +58,14 @@ where
     /// Convert out-of-bounds indices to valid indices based on the boundary mode
     fn convert_indices(&self, indices: &[isize]) -> Option<Vec<usize>> {
         let shape = self.array.shape();
-        let mut converted = Vec::with_capacity(indices.len());
-
-        for (i, &idx) in indices.iter().enumerate() {
-            if i >= shape.len() {
-                return None;
-            }
-
-            let dim_size = shape[i] as isize;
-
-            let valid_idx = match self.mode {
-                BorderMode::Constant => {
-                    if idx < 0 || idx >= dim_size {
-                        return None; // Signal to use constant value
-                    }
-                    idx as usize
-                }
-                BorderMode::Nearest => {
-                    if idx < 0 {
-                        0
-                    } else if idx >= dim_size {
-                        (dim_size - 1) as usize
-                    } else {
-                        idx as usize
-                    }
-                }
-                BorderMode::Reflect => {
-                    // Reflect at boundaries: -1 -> 1, -2 -> 2, n -> n-2, n+1 -> n-3
-                    let mut reflected = idx;
-
-                    if reflected < 0 {
-                        reflected = -reflected;
-                    }
-
-                    if reflected >= dim_size {
-                        // Reflect from the end
-                        let over = reflected - dim_size + 1;
-                        reflected = dim_size - 1 - over;
-                    }
-
-                    // Ensure we're in bounds after reflection
-                    reflected.clamp(0, dim_size - 1) as usize
-                }
-                BorderMode::Mirror => {
-                    // Mirror at boundaries: -1 -> 0, -2 -> 1, n -> n-1, n+1 -> n-2
-                    let mut mirrored = idx;
-
-                    // Handle negative indices
-                    while mirrored < 0 {
-                        mirrored = -mirrored - 1;
-                    }
-
-                    // Handle indices beyond array
-                    while mirrored >= dim_size {
-                        mirrored = 2 * dim_size - mirrored - 1;
-                    }
-
-                    mirrored.clamp(0, dim_size - 1) as usize
-                }
-                BorderMode::Wrap => {
-                    // Periodic wrapping
-                    let wrapped = ((idx % dim_size) + dim_size) % dim_size;
-                    wrapped as usize
-                }
-            };
-
-            converted.push(valid_idx);
+        if indices.len() > shape.len() {
+            return None;
         }
-
-        Some(converted)
+        indices
+            .iter()
+            .zip(shape)
+            .map(|(&index, &len)| self.mode.source_index(index, len))
+            .collect()
     }
 }
 
@@ -246,64 +185,11 @@ where
     D: Dimension,
     E: Dimension,
 {
-    let kernelshape: Vec<usize> = kernel.shape().to_vec();
-    let kernel_center: Vec<isize> = kernelshape.iter().map(|&s| (s / 2) as isize).collect();
-
-    // Clone kernel for use in closure
-    let kernel_clone = kernel.clone();
-
-    apply_filter_with_boundary(
-        input,
-        &kernelshape,
-        mode,
-        constant_value,
-        |handler, center_pos| {
-            let mut sum = T::zero();
-            let mut kernel_indices = vec![0usize; handler.ndim()];
-
-            // Helper function to increment kernel indices
-            fn increment_kernel_indices(indices: &mut [usize], shape: &[usize]) -> bool {
-                for i in (0..indices.len()).rev() {
-                    indices[i] += 1;
-                    if indices[i] < shape[i] {
-                        return true;
-                    }
-                    indices[i] = 0;
-                }
-                false
-            }
-
-            // Iterate over kernel positions
-            loop {
-                // Calculate input position for this kernel element
-                let mut input_indices = vec![0isize; handler.ndim()];
-                for i in 0..handler.ndim() {
-                    input_indices[i] =
-                        center_pos[i] as isize + kernel_indices[i] as isize - kernel_center[i];
-                }
-
-                // Get _value from input (with boundary handling)
-                let input_val = handler.get_value(&input_indices);
-
-                // Get kernel _value (flipped for convolution)
-                let mut flipped_indices = vec![0usize; handler.ndim()];
-                for i in 0..handler.ndim() {
-                    flipped_indices[i] = kernelshape[i] - kernel_indices[i] - 1;
-                }
-                let kernel_dyn = kernel_clone.view().into_dyn();
-                let kernel_val = kernel_dyn[scirs2_core::ndarray::IxDyn(&flipped_indices)];
-
-                sum = sum + input_val * kernel_val;
-
-                // Move to next kernel position
-                if !increment_kernel_indices(&mut kernel_indices, &kernelshape) {
-                    break;
-                }
-            }
-
-            sum
-        },
-    )
+    border::convolve_all_axes(input, kernel, mode, constant_value.unwrap_or_else(T::zero))?
+        .into_dimensionality::<D>()
+        .map_err(|_| {
+            NdimageError::DimensionError("Failed to convert back to original dimensions".into())
+        })
 }
 
 #[cfg(test)]
@@ -378,10 +264,10 @@ mod tests {
         assert_eq!(result.shape(), input.shape());
 
         // Test specific values
-        // At position (0,0): input[0,0] * kernel[1,1] + input[-1,-1] * kernel[0,0] = 1*1 + 0*1 = 1
-        assert_eq!(result[[0, 0]], 1.0);
+        // At position (0,0): input[0,0] * kernel[1,1] + input[1,1] * kernel[0,0] = 1*1 + 5*1 = 6
+        assert_eq!(result[[0, 0]], 6.0);
 
-        // At position (1,1): input[1,1] * kernel[1,1] + input[0,0] * kernel[0,0] = 5*1 + 1*1 = 6
-        assert_eq!(result[[1, 1]], 6.0);
+        // At position (1,1): input[1,1] * kernel[1,1] + input[2,2] * kernel[0,0] = 5*1 + 9*1 = 14
+        assert_eq!(result[[1, 1]], 14.0);
     }
 }
