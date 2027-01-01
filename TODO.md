@@ -16,31 +16,32 @@ This document tracks the development roadmap for SciRS2. Completed items in v0.3
 Found while 0.6.8 was made and not repaired in it; worst first. "Known issues" in CHANGELOG.md `[0.6.8]` has the calls, the right values and ways round.
 
 **Wrong results**
-- [ ] scirs2-optimize: `minimize_constrained` with inequality constraints (all methods; `SLSQP` says `success: true`)
-- [ ] scirs2-signal: `convolve2d` with `"same"` and `"valid"` does not turn the kernel round; `parallel_convolve2d_ndarray`
-- [ ] scirs2-optimize: `LBFGSB`, `SR1`, `TrustKrylov`, early stops of `LBFGS` and `BFGS`; bounds are respected by `NelderMead` only
-- [ ] scirs2-integrate: `LSODA`, `Radau` and `Bdf` for y'' = -y at `rtol: 1e-8`; the solvers for differential-algebraic equations; `ADI2D`, `CrankNicolson1D`, `BackwardEuler1D`, `solve_bvp_extended`; `quad`, `quad_vec`, `romberg`; `lebedev_rule` of the orders 14, 26, 38 and 50
-- [ ] scirs2-sparse: `cgs`, `svds`, `eigs`, `eigsh`, `bicgstab`, `gmres` with a restart
-- [ ] scirs2-stats: `vonmises.cdf`, `ks_2samp`, `dagostino_k2`, `anderson_darling`, `tukey_hsd`, `chi2_gof`, `chi2_contingency`, `kendalltau`, `theilslopes`, `quantile`
-- [ ] scirs2-special: about 420 of 2,948 compared calls (Kelvin, parabolic cylinder, Mathieu and ellipsoidal functions, large arguments of `iv`, `ai`, `bi`, `hyp1f1`, `hyperu`, `struve`)
-- [ ] scirs2-ndimage: `label`, `binary_fill_holes`, `sobel`, `prewitt`, `iterate_structure`, the names `Reflect` and `Mirror`, padding wider than the array
-- [ ] scirs2-signal: filter banks, `inverse_constant_q_transform`, system identification, deconvolution, `tv`, `nlm`, the parallel filters, `ensemble_kalman_filter`; compare the about 640 public functions that were not compared yet
-- [ ] scirs2-transform, scirs2-ndimage, scirs2-wasm: inverse wavelet transforms (take the filters and conventions of scirs2-signal)
-- [ ] scirs2-autograd: `integration::linalg::execute_linalg_operation` and the layers of `integration::neural`
-- [ ] scirs2-fft: `dst` type 3 with `"ortho"`, `rfft2` and `irfft2`, `fht`, `hfft`, `frft`, `mdct_overlap_add`, and the functions behind the feature `never` that cut their input
-- [ ] scirs2-linalg: `HSSMatrix::matvec`, `simd_quantized_matmul` with `Affine`, `matrix_ode_solve` with the default options
-- [ ] scirs2-cluster: `linkage` with `Centroid`, `Median` and `Ward`, `quantum_annealing_clustering`; scirs2-spatial: `procrustes`, `SphericalVoronoi`, `HalfspaceIntersection`, `polygon_union`; scirs2-interpolate: natural neighbours; scirs2-metrics: `anomaly::wasserstein_distance`, `kl_divergence`
-- [ ] scirs2-vision: `ransac_estimate_transform`, the SURF detector near the edge, uniform LBP with 24 points, the image of `otsu_threshold`, `fast_corners`
-- [ ] scirs2-neural: `gpu::NeuralOps::softmax_forward`, `tracing::GraphExecutor`; scirs2-series: `fit` of the older neural forecasters
-- [ ] scirs2-core: `memory_efficient` (`process_chunks`, `slice` with a step, `create_mmap` read only); scirs2-io: `read_harwell_boeing`
+- [x] scirs2-optimize: `minimize_constrained` with inequality constraints (all methods; `SLSQP` says `success: true`)
+- [x] scirs2-signal: `convolve2d` with `"same"` and `"valid"` does not turn the kernel round; `parallel_convolve2d_ndarray`
+- [x] scirs2-optimize: `LBFGSB`, `SR1`, `TrustKrylov`, early stops of `LBFGS` and `BFGS`; bounds are respected by `NelderMead` only
+- [x] scirs2-integrate: `LSODA`, `Radau` and `Bdf` for y'' = -y at `rtol: 1e-8`; the solvers for differential-algebraic equations; `ADI2D`, `CrankNicolson1D`, `BackwardEuler1D`, `solve_bvp_extended`; `quad`, `quad_vec`, `romberg`; `lebedev_rule` of the orders 14, 26, 38 and 50
+- [x] scirs2-sparse: `cgs`, `svds`, `eigs`, `eigsh`, `bicgstab`, `gmres` with a restart
+- [x] scirs2-stats: `vonmises.cdf`, `ks_2samp`, `dagostino_k2`, `anderson_darling`, `tukey_hsd`, `chi2_gof`, `chi2_contingency`, `kendalltau`, `theilslopes`, `quantile`
+- [x] scirs2-special: about 420 of 2,948 compared calls (Kelvin, parabolic cylinder, Mathieu and ellipsoidal functions, large arguments of `iv`, `ai`, `bi`, `hyp1f1`, `hyperu`, `struve`)
+- [x] scirs2-ndimage: `label`, `binary_fill_holes`, `sobel`, `prewitt`, `iterate_structure`, the names `Reflect` and `Mirror`, padding wider than the array
+- [x] scirs2-signal: filter banks, `inverse_constant_q_transform`, system identification, deconvolution, `tv`, `nlm`, the parallel filters, `ensemble_kalman_filter`
+- [ ] scirs2-signal: about 500 public functions are still not compared with a reference (wavelets, empirical mode decomposition, higher-order spectra, beamforming, compressed sensing, image features, streaming); about 125 are
+- [x] scirs2-transform, scirs2-ndimage, scirs2-wasm: inverse wavelet transforms (take the filters and conventions of scirs2-signal)
+- [x] scirs2-autograd: `integration::linalg::execute_linalg_operation` and the layers of `integration::neural`
+- [x] scirs2-fft: `dst` type 3 with `"ortho"`, `rfft2` and `irfft2`, `fht`, `hfft`, `frft`, `mdct_overlap_add`, and the functions behind the feature `never` that cut their input
+- [x] scirs2-linalg: `HSSMatrix::matvec`, `simd_quantized_matmul` with `Affine`, `matrix_ode_solve` with the default options
+- [x] scirs2-cluster: `linkage` with `Centroid`, `Median` and `Ward`, `quantum_annealing_clustering`; scirs2-spatial: `procrustes`, `SphericalVoronoi`, `HalfspaceIntersection`, `polygon_union`; scirs2-interpolate: natural neighbours; scirs2-metrics: `anomaly::wasserstein_distance`, `kl_divergence`
+- [x] scirs2-vision: `ransac_estimate_transform`, the SURF detector near the edge, uniform LBP with 24 points, the image of `otsu_threshold`, `fast_corners`
+- [x] scirs2-neural: `gpu::NeuralOps::softmax_forward`, `tracing::GraphExecutor`; scirs2-series: `fit` of the older neural forecasters
+- [x] scirs2-core: `memory_efficient` (`process_chunks`, `slice` with a step, `create_mmap` read only); scirs2-io: `read_harwell_boeing`
 
 **Names that promise more than the code does**
-- [ ] Simulated parts: `quantum_advanced` in scirs2-stats, `tensor_cores` and `random::gpu` in scirs2-core, `gpu` in scirs2-cluster, elastic weight consolidation, TRPO and SAC in scirs2-neural
+- [x] Simulated parts: `quantum_advanced` in scirs2-stats, `tensor_cores` and `random::gpu` in scirs2-core, `gpu` in scirs2-cluster, elastic weight consolidation, TRPO and SAC in scirs2-neural
 - [ ] About 1,200 comments of the kind "in a real implementation, this would ..." in compiled code: look at each
 
 **Tests, documentation, files**
 - [ ] Tests that pass although the call fails, among them those of `eigs` and of the interior point method
-- [ ] Two tests of scirs2-autograd that share global state (`test_computation_cache_management`, `test_memory_tracking`)
+- [x] Two tests of scirs2-autograd that share global state (`test_computation_cache_management`, `test_memory_tracking`)
 - [ ] scirs2-numpy: the example of `PyReadwriteArray::resize` and two blocks of the README fail
 - [ ] Blocks that do not compile in the READMEs of sparse, datasets, symbolic, validation and optim
 - [ ] About 860 source files that belong to no module
