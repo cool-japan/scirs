@@ -22,6 +22,7 @@ mod nonparametric_tests;
 pub mod normality;
 #[cfg(test)]
 mod normality_tests;
+mod studentized_range;
 mod swilk;
 pub mod ttest;
 

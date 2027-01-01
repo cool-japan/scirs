@@ -3,9 +3,11 @@
 //! This module provides functions for performing ANOVA tests
 //! to analyze the differences among group means.
 
-use crate::distributions::f;
+use super::studentized_range::studentized_range_sf;
 use crate::error::{StatsError, StatsResult};
 use crate::mean;
+use crate::rank_tests::from_f64;
+use crate::regression::stat_tests::f_test_p_value;
 use scirs2_core::ndarray::{Array1, ArrayView1};
 use scirs2_core::numeric::{Float, NumCast};
 use std::fmt::Debug;
@@ -153,13 +155,7 @@ where
     let f_statistic = ms_treatment / ms_error;
 
     // Calculate p-value using F-distribution
-    let f_dist = f(
-        F::from(df_treatment).expect("Failed to convert to float"),
-        F::from(df_error).expect("Failed to convert to float"),
-        F::zero(),
-        F::one(),
-    )?;
-    let p_value = F::one() - f_dist.cdf(f_statistic);
+    let p_value = f_test_p_value(f_statistic, df_treatment, df_error);
 
     Ok(AnovaResult {
         f_statistic,
@@ -174,6 +170,10 @@ where
     })
 }
 
+/// One entry per pair of groups:
+/// (group1_index, group2_index, |mean difference|, p-value, significant)
+pub type TukeyHSDResult<F> = Vec<(usize, usize, F, F, bool)>;
+
 /// Perform Tukey's HSD (Honestly Significant Difference) post-hoc test.
 ///
 /// This test is used after ANOVA to determine which specific groups' means are
@@ -182,11 +182,15 @@ where
 /// # Arguments
 ///
 /// * `groups` - A slice of arrays, where each array contains the data for a group
-/// * `alpha` - Significance level (e.g., 0.05)
+/// * `alpha` - Significance level between 0 and 1 (e.g., 0.05)
 ///
 /// # Returns
 ///
-/// * A vector of tuples, each containing (group1_index, group2_index, mean_difference, p_value, significant)
+/// * A vector of tuples, each containing (group1_index, group2_index,
+///   |mean_difference|, p_value, significant). The p-values come from the
+///   studentized range distribution with the Tukey-Kramer standard error for
+///   unequal group sizes, as in `scipy.stats.tukey_hsd`; `significant` means
+///   `p_value <= alpha`.
 ///
 /// # Examples
 ///
@@ -215,9 +219,6 @@ where
 ///     }
 /// }
 /// ```
-/// Type alias for Tukey HSD results
-pub type TukeyHSDResult<F> = Vec<(usize, usize, F, F, bool)>;
-
 #[allow(dead_code)]
 pub fn tukey_hsd<F>(groups: &[&ArrayView1<F>], alpha: F) -> StatsResult<TukeyHSDResult<F>>
 where
@@ -236,6 +237,12 @@ where
         ));
     }
 
+    if !(alpha > F::zero() && alpha < F::one()) {
+        return Err(StatsError::InvalidArgument(
+            "Alpha must be between 0 and 1".to_string(),
+        ));
+    }
+
     // Perform one-way ANOVA first to get the mean square error
     let anova_result = one_way_anova(groups)?;
 
@@ -247,14 +254,6 @@ where
         group_means.push(mean(group)?);
         groupsizes.push(F::from(group.len()).expect("Test: operation failed"));
     }
-
-    // Calculate the studentized range critical value
-    // This is a simplification; in a real implementation, you would use a lookup table or function
-    let critical_q = calculate_studentized_range_critical_value(
-        alpha,
-        F::from(groups.len()).expect("Test: operation failed"),
-        F::from(anova_result.df_error).expect("Failed to convert to float"),
-    )?;
 
     let mut results = Vec::new();
 
@@ -271,19 +270,20 @@ where
                 / (groupsizes[i] + groupsizes[j]);
             let std_error = (anova_result.ms_error / harmonic_mean_n).sqrt();
 
-            // Calculate Tukey's q statistic
-            let q_stat = mean_diff / std_error;
+            // Without any within-group variation 0/0 would be undefined: equal
+            // means are no evidence of a difference.
+            let q_stat = if mean_diff == F::zero() {
+                F::zero()
+            } else {
+                mean_diff / std_error
+            };
 
-            // Calculate p-value
-            // Approximation for the studentized range distribution
-            let p_value = calculate_studentized_range_p_value(
-                q_stat,
-                F::from(groups.len()).expect("Test: operation failed"),
-                F::from(anova_result.df_error).expect("Failed to convert to float"),
-            );
-
-            // Determine if the difference is significant
-            let significant = q_stat > critical_q;
+            let p_value: F = from_f64(studentized_range_sf(
+                <f64 as NumCast>::from(q_stat).unwrap_or(f64::NAN),
+                groups.len() as f64,
+                anova_result.df_error as f64,
+            ));
+            let significant = p_value <= alpha;
 
             // Store the result
             results.push((i, j, mean_diff, p_value, significant));
@@ -291,135 +291,4 @@ where
     }
 
     Ok(results)
-}
-
-/// Calculate the critical value for the studentized range distribution.
-///
-/// This is a simplified approximation. A more accurate implementation would use
-/// a lookup table or a more complex algorithm.
-#[allow(dead_code)]
-fn calculate_studentized_range_critical_value<F: Float + NumCast>(
-    alpha: F,
-    k: F,
-    df: F,
-) -> StatsResult<F> {
-    // This is a very rough approximation for educational purposes
-    // In practice, you would use a proper statistical table or algorithm
-
-    // Some common critical values for alpha=0.05
-    let q_05_values = [
-        // k=2   k=3   k=4   k=5   k=6
-        [2.77, 3.31, 3.63, 3.86, 4.03], // df=10
-        [2.66, 3.17, 3.48, 3.70, 3.86], // df=20
-        [2.58, 3.08, 3.38, 3.60, 3.76], // df=30
-        [2.52, 3.01, 3.31, 3.51, 3.67], // df=60
-        [2.47, 2.95, 3.24, 3.45, 3.60], // df=120
-        [2.33, 2.77, 3.04, 3.22, 3.37], // df=inf
-    ];
-
-    // Some common critical values for alpha=0.01
-    let q_01_values = [
-        // k=2   k=3   k=4   k=5   k=6
-        [3.72, 4.32, 4.68, 4.93, 5.12], // df=10
-        [3.51, 4.07, 4.41, 4.64, 4.82], // df=20
-        [3.36, 3.89, 4.22, 4.44, 4.62], // df=30
-        [3.25, 3.76, 4.07, 4.28, 4.45], // df=60
-        [3.17, 3.66, 3.96, 4.17, 4.33], // df=120
-        [2.97, 3.43, 3.71, 3.89, 4.04], // df=inf
-    ];
-
-    // Convert parameters to f64 for easier comparison
-    let alpha_f64 = <f64 as NumCast>::from(alpha).expect("Test: operation failed");
-    let k_f64 = <f64 as NumCast>::from(k).expect("Test: operation failed");
-    let df_f64 = <f64 as NumCast>::from(df).expect("Test: operation failed");
-
-    // Simple validation
-    if alpha_f64 <= 0.0 || alpha_f64 >= 1.0 {
-        return Err(StatsError::InvalidArgument(
-            "Alpha must be between 0 and 1".to_string(),
-        ));
-    }
-
-    if !(2.0..=6.0).contains(&k_f64) {
-        return Err(StatsError::InvalidArgument(
-            "This approximation supports only 2 to 6 groups".to_string(),
-        ));
-    }
-
-    if df_f64 < 1.0 {
-        return Err(StatsError::InvalidArgument(
-            "Degrees of freedom must be positive".to_string(),
-        ));
-    }
-
-    // Choose the appropriate table based on alpha
-    let table = if (alpha_f64 - 0.05).abs() < 0.01 {
-        q_05_values
-    } else if (alpha_f64 - 0.01).abs() < 0.01 {
-        q_01_values
-    } else {
-        return Err(StatsError::InvalidArgument(
-            "This approximation supports only alpha=0.05 or alpha=0.01".to_string(),
-        ));
-    };
-
-    // Find the appropriate row based on degrees of freedom
-    let df_index = if df_f64 <= 10.0 {
-        0
-    } else if df_f64 <= 20.0 {
-        1
-    } else if df_f64 <= 30.0 {
-        2
-    } else if df_f64 <= 60.0 {
-        3
-    } else if df_f64 <= 120.0 {
-        4
-    } else {
-        5
-    };
-
-    // Find the appropriate column based on k (number of groups)
-    let k_index = k_f64 as usize - 2;
-
-    // Return the critical value
-    Ok(F::from(table[df_index][k_index]).expect("Failed to convert to float"))
-}
-
-/// Calculate the p-value for the studentized range distribution.
-///
-/// This is a very rough approximation for educational purposes.
-/// In practice, you would use a more accurate algorithm.
-#[allow(dead_code)]
-fn calculate_studentized_range_p_value<F: Float + NumCast>(q: F, k: F, df: F) -> F {
-    // This is a very rough approximation that assumes the studentized range
-    // distribution can be approximated using the standard normal distribution
-
-    // Convert to f64 for calculation
-    let q_f64 = <f64 as NumCast>::from(q).expect("Test: operation failed");
-    let k_f64 = <f64 as NumCast>::from(k).expect("Test: operation failed");
-    let df_f64 = <f64 as NumCast>::from(df).expect("Test: operation failed");
-
-    // Adjustment factor based on the number of groups
-    let adjustment = 0.7 + 0.1 * k_f64;
-
-    // Adjusted q-statistic to approximate using normal distribution
-    let z = q_f64 / adjustment;
-
-    // The former Zelen-Severo code computed 1 - Q(z)/2 (0.5 for z < 0);
-    // kept as is, computed exactly.
-    let p = if z < 0.0 {
-        0.5
-    } else {
-        1.0 - 0.5 * scirs2_core::numeric::erf::norm_sf(z)
-    };
-
-    // Convert p-value for a single comparison to p-value for k groups
-    let p_adjusted = 1.0 - (1.0 - p).powf(k_f64 - 1.0);
-
-    // Adjust further based on degrees of freedom
-    let df_adjustment = 1.0 - 10.0 / df_f64;
-    let final_p = p_adjusted * df_adjustment;
-
-    // Ensure p-value is in valid range [0,1]
-    F::from(final_p.clamp(0.0, 1.0)).expect("Test: operation failed")
 }
