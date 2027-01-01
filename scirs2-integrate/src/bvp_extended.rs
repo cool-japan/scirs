@@ -5,9 +5,10 @@
 //! boundary conditions.
 
 use crate::bvp::{BVPOptions, BVPResult};
+use crate::bvp_newton::{solve, uniform, Problem};
 use crate::common::IntegrateFloat;
 use crate::error::{IntegrateError, IntegrateResult};
-use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
+use scirs2_core::ndarray::{Array1, ArrayView1};
 
 /// Boundary condition types for extended BVP solver
 #[derive(Debug, Clone)]
@@ -160,7 +161,15 @@ impl<F: IntegrateFloat> ExtendedBoundaryConditions<F> {
     }
 }
 
-/// Solve BVP with extended boundary condition support
+/// Solve a boundary value problem with extended boundary conditions
+///
+/// The condition with the index i at either end belongs to the component i of the solution, and
+/// `u'` in it is the derivative of that component. There have to be as many conditions as
+/// components: `u'' = f` as the system `[u, u']` needs one at each end, or two at one of them. A
+/// component without a condition before one with a condition gets the empty condition
+/// `Robin { a: 0, b: 0, c: 0 }`, which does not count. [`ExtendedBoundaryConditions::periodic`]
+/// makes all components periodic; a single `Periodic` means `u(a) = u(b)` on the left and
+/// `u'(a) = u'(b)` on the right.
 #[allow(dead_code)]
 pub fn solve_bvp_extended<F, FunType>(
     fun: FunType,
@@ -173,107 +182,14 @@ where
     F: IntegrateFloat,
     FunType: Fn(F, ArrayView1<F>) -> Array1<F> + Copy,
 {
-    let [a, b] = x_span;
-
-    if a >= b {
-        return Err(IntegrateError::ValueError(
-            "Invalid interval: left bound must be less than right bound".to_string(),
-        ));
-    }
-
-    let ndim = boundary_conditions.left.len();
-    if boundary_conditions.right.len() != ndim {
-        return Err(IntegrateError::ValueError(
-            "Left and right boundary _conditions must have same dimension".to_string(),
-        ));
-    }
-
-    // Generate uniform mesh
-    let mesh: Vec<F> = (0..n_points)
-        .map(|i| {
-            a + (b - a) * F::from_usize(i).expect("Operation failed")
-                / F::from_usize(n_points - 1).expect("Operation failed")
-        })
-        .collect();
-
-    // Generate initial guess (zero solution for now - could be improved)
-    let mut y_init = Vec::with_capacity(n_points);
-    for _i in 0..n_points {
-        y_init.push(Array1::zeros(ndim));
-    }
-
-    // Apply initial guess based on boundary _conditions
-    match boundary_conditions.left[0] {
-        BoundaryConditionType::Dirichlet { value } => {
-            if let BoundaryConditionType::Dirichlet { value: right_value } =
-                boundary_conditions.right[0]
-            {
-                // Linear interpolation between boundary values
-                for (i, y_val) in y_init.iter_mut().enumerate().take(n_points) {
-                    let t = F::from_usize(i).expect("Operation failed")
-                        / F::from_usize(n_points - 1).expect("Operation failed");
-                    y_val[0] = value * (F::one() - t) + right_value * t;
-                }
-            }
-        }
-        _ => {
-            // For other boundary conditions, use zero initial guess
-        }
-    }
-
-    // Create boundary condition function for the main BVP solver
-    let bc_func = create_extended_bc_function(boundary_conditions, fun, a, b);
-
-    // Solve using the main BVP solver
-    crate::bvp::solve_bvp(fun, bc_func, Some(mesh), y_init, options)
-}
-
-/// Create boundary condition function for extended boundary conditions
-#[allow(dead_code)]
-fn create_extended_bc_function<F, FunType>(
-    boundary_conditions: ExtendedBoundaryConditions<F>,
-    fun: FunType,
-    a: F,
-    b: F,
-) -> impl Fn(ArrayView1<F>, ArrayView1<F>) -> Array1<F>
-where
-    F: IntegrateFloat,
-    FunType: Fn(F, ArrayView1<F>) -> Array1<F> + Copy,
-{
-    move |ya: ArrayView1<F>, yb: ArrayView1<F>| {
-        let ndim = ya.len();
-
-        if boundary_conditions.is_periodic {
-            // For periodic boundary _conditions: u(a) = u(b), u'(a) = u'(b)
-            let f_a = fun(a, ya);
-            let f_b = fun(b, yb);
-
-            let mut residuals = Array1::zeros(ndim * 2);
-            for i in 0..ndim {
-                residuals[i] = ya[i] - yb[i]; // u(a) = u(b)
-                residuals[i + ndim] = f_a[i] - f_b[i]; // u'(a) = u'(b)
-            }
-            residuals
-        } else {
-            // General boundary _conditions
-            let f_a = fun(a, ya);
-            let f_b = fun(b, yb);
-
-            let mut residuals = Array1::zeros(ndim * 2);
-
-            // Left boundary _conditions
-            for (i, bc) in boundary_conditions.left.iter().enumerate() {
-                residuals[i] = bc.evaluate_residual(a, ya, f_a.view(), i);
-            }
-
-            // Right boundary _conditions
-            for (i, bc) in boundary_conditions.right.iter().enumerate() {
-                residuals[i + ndim] = bc.evaluate_residual(b, yb, f_b.view(), i);
-            }
-
-            residuals
-        }
-    }
+    solve_multipoint_bvp(
+        fun,
+        x_span,
+        boundary_conditions,
+        MultipointBVP::new(),
+        n_points,
+        options,
+    )
 }
 
 /// Robin boundary condition builder for convenience
@@ -358,7 +274,10 @@ impl<F: IntegrateFloat> MultipointBVP<F> {
     }
 }
 
-/// Solve multipoint boundary value problem
+/// Solve a boundary value problem with conditions at interior points too
+///
+/// The conditions at all points together have to be as many as the components of the solution; see
+/// [`solve_bvp_extended`] for their meaning. The solution is continuous at the interior points.
 #[allow(dead_code)]
 pub fn solve_multipoint_bvp<F, FunType>(
     fun: FunType,
@@ -372,451 +291,117 @@ where
     F: IntegrateFloat,
     FunType: Fn(F, ArrayView1<F>) -> Array1<F> + Copy,
 {
-    if multipoint.interior_points.is_empty() {
-        // No interior points, solve as regular BVP
-        solve_bvp_extended(fun, x_span, boundary_conditions, n_points, options)
-    } else {
-        // Multipoint BVP using segmented collocation approach
+    let invalid = |reason: &str| Err(IntegrateError::ValueError(reason.to_string()));
+    let mut points = vec![x_span[0]];
+    points.extend(&multipoint.interior_points);
+    points.push(x_span[1]);
+    if points.windows(2).any(|pair| !(pair[1] > pair[0])) {
+        return invalid("The interval and the interior points must be in ascending order");
+    }
+    if n_points < 2 {
+        return invalid("At least 2 mesh points are necessary");
+    }
+    let last = points.len() - 1;
+    let is_empty = |condition: &BoundaryConditionType<F>| {
+        matches!(condition, BoundaryConditionType::Robin { a, b, c }
+            if *a == F::zero() && *b == F::zero() && *c == F::zero())
+    };
 
-        // Validate interior _points are within domain and sorted
-        let [a, b] = x_span;
-        let mut all_points = vec![a];
-        all_points.extend(multipoint.interior_points.clone());
-        all_points.push(b);
-
-        // Sort and check uniqueness
-        for i in 1..all_points.len() {
-            if all_points[i] <= all_points[i - 1] {
-                return Err(IntegrateError::ValueError(
-                    "Interior _points must be unique and in ascending order".to_string(),
-                ));
+    // Each condition with the point and the component that it belongs to
+    let mut conditions = Vec::new();
+    let periodic = boundary_conditions.is_periodic;
+    let sides = [
+        Some(&boundary_conditions.left),
+        Some(&boundary_conditions.right).filter(|_| !periodic),
+    ];
+    for (point, side) in [0, last].into_iter().zip(sides) {
+        for (component, condition) in side.into_iter().flatten().enumerate() {
+            conditions.push((point, component, condition.clone()));
+        }
+    }
+    for (k, inner) in multipoint.interior_conditions.iter().enumerate() {
+        for (component, condition) in inner.iter().enumerate() {
+            if matches!(condition, BoundaryConditionType::Periodic) {
+                return invalid("Interior conditions cannot be periodic");
             }
-        }
-
-        // Determine dimensions
-        let ndim = boundary_conditions.left.len();
-        let n_segments = all_points.len() - 1;
-        let points_per_segment = (n_points - 1) / n_segments + 1;
-
-        // Build global mesh
-        let mut global_mesh = Vec::new();
-        for i in 0..n_segments {
-            let segment_start = all_points[i];
-            let segment_end = all_points[i + 1];
-            let n_seg_points = if i == n_segments - 1 {
-                points_per_segment
-            } else {
-                points_per_segment - 1 // Avoid duplicating interior _points
-            };
-
-            for j in 0..n_seg_points {
-                let t = F::from_usize(j).expect("Operation failed")
-                    / F::from_usize(n_seg_points - 1).expect("Operation failed");
-                let x = segment_start + (segment_end - segment_start) * t;
-                global_mesh.push(x);
-            }
-        }
-
-        // Initialize solution with zeros
-        let total_points = global_mesh.len();
-        let mut y_solution: Array2<F> = Array2::zeros((total_points, ndim));
-
-        // Apply boundary _conditions at endpoints
-        apply_initial_boundary_values(&boundary_conditions, &mut y_solution, total_points, ndim);
-
-        // Set up collocation system
-        let options = options.unwrap_or_default();
-        let mut residuals = vec![F::zero(); total_points * ndim];
-        let mut max_residual = F::zero();
-
-        // Newton's method for solving the collocation system
-        for _iter in 0..options.max_iter {
-            // Compute residuals at all collocation _points
-            compute_multipoint_residuals(
-                &fun,
-                &global_mesh,
-                &y_solution,
-                &boundary_conditions,
-                &multipoint,
-                &mut residuals,
-                ndim,
-            )?;
-
-            // Check convergence
-            max_residual =
-                residuals
-                    .iter()
-                    .map(|&r| r.abs())
-                    .fold(F::zero(), |a, b| if a > b { a } else { b });
-
-            if max_residual < options.tol {
-                // Converged
-                let x = global_mesh.clone();
-                let y = transpose_solution(y_solution);
-
-                return Ok(BVPResult {
-                    x: x.to_vec(),
-                    y,
-                    n_iter: _iter + 1,
-                    success: true,
-                    message: Some("Converged".to_string()),
-                    residual_norm: max_residual,
-                });
-            }
-
-            // Compute Jacobian and solve linear system
-            let jacobian = compute_multipoint_jacobian(
-                &fun,
-                &global_mesh,
-                &y_solution,
-                &boundary_conditions,
-                &multipoint,
-                ndim,
-                F::from(1e-6).expect("Failed to convert constant to float"), // Default jacobian epsilon
-            )?;
-
-            // Solve J * delta_y = -residuals
-            let delta_y = solve_sparse_system(&jacobian, &residuals)?;
-
-            // Update solution
-            for (i, delta) in delta_y.iter().enumerate() {
-                let row = i / ndim;
-                let col = i % ndim;
-                y_solution[[row, col]] -= *delta;
-            }
-        }
-
-        // Did not converge
-        let x = global_mesh;
-        let y = transpose_solution(y_solution);
-
-        Ok(BVPResult {
-            x,
-            y,
-            n_iter: options.max_iter,
-            success: false,
-            message: Some("Did not converge within max iterations".to_string()),
-            residual_norm: max_residual,
-        })
-    }
-}
-
-/// Apply initial boundary values to solution array
-#[allow(dead_code)]
-fn apply_initial_boundary_values<F: IntegrateFloat>(
-    boundary_conditions: &ExtendedBoundaryConditions<F>,
-    y_solution: &mut Array2<F>,
-    n_points: usize,
-    _ndim: usize,
-) {
-    // Apply Dirichlet _conditions at boundaries if available
-    for (dim, bc) in boundary_conditions.left.iter().enumerate() {
-        if let BoundaryConditionType::Dirichlet { value } = bc {
-            y_solution[[0, dim]] = *value;
+            conditions.push((k + 1, component, condition.clone()));
         }
     }
-
-    for (dim, bc) in boundary_conditions.right.iter().enumerate() {
-        if let BoundaryConditionType::Dirichlet { value } = bc {
-            y_solution[[n_points - 1, dim]] = *value;
-        }
-    }
-}
-
-/// Compute residuals for multipoint BVP
-#[allow(dead_code)]
-fn compute_multipoint_residuals<F: IntegrateFloat, FunType>(
-    fun: &FunType,
-    mesh: &[F],
-    y_solution: &Array2<F>,
-    boundary_conditions: &ExtendedBoundaryConditions<F>,
-    multipoint: &MultipointBVP<F>,
-    residuals: &mut [F],
-    ndim: usize,
-) -> IntegrateResult<()>
-where
-    FunType: Fn(F, ArrayView1<F>) -> Array1<F>,
-{
-    let n_points = mesh.len();
-    let h = mesh[1] - mesh[0]; // Assuming uniform spacing for simplicity
-
-    // Interior point residuals (differential equations)
-    for i in 1..n_points - 1 {
-        let y_prev = y_solution.row(i - 1);
-        let y_curr = y_solution.row(i);
-        let y_next = y_solution.row(i + 1);
-
-        // Compute derivatives using central differences
-        let dydt = (&y_next - &y_prev) / (F::from_f64(2.0).expect("Operation failed") * h);
-
-        // Evaluate ODE
-        let f_val = fun(mesh[i], y_curr);
-
-        // Residual: dy/dt - f(t, y) = 0
-        for j in 0..ndim {
-            residuals[i * ndim + j] = dydt[j] - f_val[j];
-        }
-    }
-
-    // Boundary condition residuals
-    apply_boundary_residuals(
-        boundary_conditions,
-        y_solution,
-        residuals,
-        n_points,
-        ndim,
-        h,
-    );
-
-    // Interior point condition residuals
-    apply_interior_residuals(multipoint, mesh, y_solution, residuals, ndim, h)?;
-
-    Ok(())
-}
-
-/// Apply boundary condition residuals
-#[allow(dead_code)]
-fn apply_boundary_residuals<F: IntegrateFloat>(
-    boundary_conditions: &ExtendedBoundaryConditions<F>,
-    y_solution: &Array2<F>,
-    residuals: &mut [F],
-    n_points: usize,
-    ndim: usize,
-    h: F,
-) {
-    // Left boundary
-    let y_left = y_solution.row(0);
-    let y_left_next = y_solution.row(1);
-    let dydt_left = (&y_left_next - &y_left) / h;
-
-    for (dim, bc) in boundary_conditions.left.iter().enumerate() {
-        residuals[dim] = bc.evaluate_residual(F::zero(), y_left, dydt_left.view(), dim);
-    }
-
-    // Right boundary
-    let y_right = y_solution.row(n_points - 1);
-    let y_right_prev = y_solution.row(n_points - 2);
-    let dydt_right = (&y_right - &y_right_prev) / h;
-
-    for (dim, bc) in boundary_conditions.right.iter().enumerate() {
-        residuals[(n_points - 1) * ndim + dim] =
-            bc.evaluate_residual(F::zero(), y_right, dydt_right.view(), dim);
-    }
-}
-
-/// Apply interior point condition residuals
-#[allow(dead_code)]
-fn apply_interior_residuals<F: IntegrateFloat>(
-    multipoint: &MultipointBVP<F>,
-    mesh: &[F],
-    y_solution: &Array2<F>,
-    residuals: &mut [F],
-    ndim: usize,
-    h: F,
-) -> IntegrateResult<()> {
-    // Find indices of interior condition points
-    for (point_idx, &interior_x) in multipoint.interior_points.iter().enumerate() {
-        // Find closest mesh point
-        let mesh_idx = mesh
+    conditions.retain(|(_, _, condition)| !is_empty(condition));
+    let ndim = conditions.len();
+    if ndim == 0
+        || conditions
             .iter()
-            .position(|&x| (x - interior_x).abs() < F::from_f64(1e-10).expect("Operation failed"))
-            .ok_or_else(|| {
-                IntegrateError::ValueError("Interior point not found in mesh".to_string())
-            })?;
+            .any(|(_, component, _)| *component >= ndim)
+    {
+        return invalid("There have to be as many conditions as components of the solution");
+    }
 
-        let y_at_point = y_solution.row(mesh_idx);
+    let residuals = |y: &[Array1<F>]| {
+        let slopes: Vec<_> = points
+            .iter()
+            .zip(y)
+            .map(|(x, y)| fun(*x, y.view()))
+            .collect();
+        let each = conditions
+            .iter()
+            .map(|(point, k, condition)| match condition {
+                BoundaryConditionType::Periodic if *point == 0 => y[0][*k] - y[last][*k],
+                BoundaryConditionType::Periodic => slopes[0][*k] - slopes[last][*k],
+                _ => {
+                    let (y, slope) = (y[*point].view(), slopes[*point].view());
+                    condition.evaluate_residual(points[*point], y, slope, *k)
+                }
+            });
+        each.collect::<Array1<F>>()
+    };
 
-        // Compute derivative at interior point
-        let dydt_at_point = if mesh_idx > 0 && mesh_idx < mesh.len() - 1 {
-            let y_prev = y_solution.row(mesh_idx - 1);
-            let y_next = y_solution.row(mesh_idx + 1);
-            (&y_next - &y_prev) / (F::from_f64(2.0).expect("Operation failed") * h)
-        } else {
-            // Use one-sided difference at boundaries
-            if mesh_idx == 0 {
-                let y_next = y_solution.row(1);
-                (&y_next - &y_at_point) / h
-            } else {
-                let y_prev = y_solution.row(mesh_idx - 1);
-                (&y_at_point - &y_prev) / h
-            }
+    // The mesh consists of equidistant points between each two points with conditions.
+    let mut mesh = vec![points[0]];
+    for ends in points.windows(2) {
+        let share = (ends[1] - ends[0]) / (x_span[1] - x_span[0]);
+        let share = share.to_f64().unwrap_or(1.0) * (n_points - 1) as f64;
+        let intervals = (share.round() as usize).max(1);
+        mesh.extend(&uniform([ends[0], ends[1]], intervals + 1)[1..]);
+    }
+
+    // Prescribed values guide the initial guess, linear between two of them.
+    let mut guess = vec![Array1::zeros(ndim); mesh.len()];
+    for component in 0..ndim {
+        let given: Vec<(F, F)> = points
+            .iter()
+            .enumerate()
+            .filter_map(|(point, x)| {
+                conditions
+                    .iter()
+                    .find_map(|(p, k, condition)| match condition {
+                        BoundaryConditionType::Dirichlet { value }
+                            if (*p, *k) == (point, component) =>
+                        {
+                            Some((*x, *value))
+                        }
+                        _ => None,
+                    })
+            })
+            .collect();
+        let (Some(first), Some(end)) = (given.first(), given.last()) else {
+            continue;
         };
-
-        // Apply each condition at this interior point
-        for (cond_idx, condition) in multipoint.interior_conditions[point_idx].iter().enumerate() {
-            residuals[mesh_idx * ndim + cond_idx] =
-                condition.evaluate_residual(interior_x, y_at_point, dydt_at_point.view(), cond_idx);
+        for (x, y) in mesh.iter().zip(&mut guess) {
+            y[component] = match given.windows(2).find(|g| *x >= g[0].0 && *x <= g[1].0) {
+                Some(g) => g[0].1 + (g[1].1 - g[0].1) * (*x - g[0].0) / (g[1].0 - g[0].0),
+                None if *x <= first.0 => first.1,
+                None => end.1,
+            };
         }
     }
 
-    Ok(())
-}
-
-/// Compute Jacobian for multipoint BVP (simplified version)
-#[allow(dead_code)]
-fn compute_multipoint_jacobian<F: IntegrateFloat, FunType>(
-    fun: &FunType,
-    mesh: &[F],
-    y_solution: &Array2<F>,
-    boundary_conditions: &ExtendedBoundaryConditions<F>,
-    multipoint: &MultipointBVP<F>,
-    ndim: usize,
-    eps: F,
-) -> IntegrateResult<Vec<Vec<F>>>
-where
-    FunType: Fn(F, ArrayView1<F>) -> Array1<F>,
-{
-    let n_points = mesh.len();
-    let total_size = n_points * ndim;
-    let mut jacobian = vec![vec![F::zero(); total_size]; total_size];
-
-    // Use finite differences to approximate Jacobian
-    let mut residuals_base = vec![F::zero(); total_size];
-    let mut residuals_pert = vec![F::zero(); total_size];
-
-    // Compute base residuals
-    compute_multipoint_residuals(
-        fun,
-        mesh,
-        y_solution,
-        boundary_conditions,
-        multipoint,
-        &mut residuals_base,
-        ndim,
-    )?;
-
-    // Perturb each variable and compute Jacobian columns
-    let mut y_pert = y_solution.clone();
-
-    for col in 0..total_size {
-        let row_idx = col / ndim;
-        let dim_idx = col % ndim;
-
-        // Perturb
-        let original = y_pert[[row_idx, dim_idx]];
-        y_pert[[row_idx, dim_idx]] = original + eps;
-
-        // Compute perturbed residuals
-        compute_multipoint_residuals(
-            fun,
-            mesh,
-            &y_pert,
-            boundary_conditions,
-            multipoint,
-            &mut residuals_pert,
-            ndim,
-        )?;
-
-        // Compute Jacobian column
-        for row in 0..total_size {
-            jacobian[row][col] = (residuals_pert[row] - residuals_base[row]) / eps;
-        }
-
-        // Restore original value
-        y_pert[[row_idx, dim_idx]] = original;
-    }
-
-    Ok(jacobian)
-}
-
-/// Solve sparse linear system (simplified dense solver)
-#[allow(dead_code)]
-fn solve_sparse_system<F: IntegrateFloat>(
-    jacobian: &[Vec<F>],
-    residuals: &[F],
-) -> IntegrateResult<Vec<F>> {
-    // Convert to dense matrix and use LU decomposition
-    // In a real implementation, we'd use a sparse solver
-    let n = jacobian.len();
-    let mut a = Array2::zeros((n, n));
-    let mut b = Array1::zeros(n);
-
-    for i in 0..n {
-        for j in 0..n {
-            a[[i, j]] = jacobian[i][j];
-        }
-        b[i] = residuals[i];
-    }
-
-    // Use scirs2-linalg for solving
-    // For now, use a simple Gaussian elimination
-    let solution = gaussian_elimination(a, b)?;
-
-    Ok(solution.to_vec())
-}
-
-/// Simple Gaussian elimination solver
-#[allow(dead_code)]
-fn gaussian_elimination<F: IntegrateFloat>(
-    mut a: Array2<F>,
-    mut b: Array1<F>,
-) -> IntegrateResult<Array1<F>> {
-    let n = a.nrows();
-
-    // Forward elimination
-    for k in 0..n - 1 {
-        // Find pivot
-        let mut max_row = k;
-        for i in k + 1..n {
-            if a[[i, k]].abs() > a[[max_row, k]].abs() {
-                max_row = i;
-            }
-        }
-
-        // Swap rows
-        if max_row != k {
-            for j in 0..n {
-                let temp = a[[k, j]];
-                a[[k, j]] = a[[max_row, j]];
-                a[[max_row, j]] = temp;
-            }
-            let temp = b[k];
-            b[k] = b[max_row];
-            b[max_row] = temp;
-        }
-
-        // Check for singular matrix
-        if a[[k, k]].abs() < F::from_f64(1e-12).expect("Operation failed") {
-            return Err(IntegrateError::ComputationError(
-                "Singular matrix in Gaussian elimination".to_string(),
-            ));
-        }
-
-        // Eliminate column
-        for i in k + 1..n {
-            let factor = a[[i, k]] / a[[k, k]];
-            for j in k + 1..n {
-                a[[i, j]] = a[[i, j]] - factor * a[[k, j]];
-            }
-            b[i] = b[i] - factor * b[k];
-        }
-    }
-
-    // Back substitution
-    let mut x = Array1::zeros(n);
-    for i in (0..n).rev() {
-        x[i] = b[i];
-        for j in i + 1..n {
-            x[i] = x[i] - a[[i, j]] * x[j];
-        }
-        x[i] /= a[[i, i]];
-    }
-
-    Ok(x)
-}
-
-/// Transpose solution from row-major to column-major format
-#[allow(dead_code)]
-fn transpose_solution<F: IntegrateFloat>(solution: Array2<F>) -> Vec<Array1<F>> {
-    let n_points = solution.nrows();
-    let _ndim = solution.ncols();
-
-    let mut result = Vec::with_capacity(n_points);
-    for i in 0..n_points {
-        result.push(solution.row(i).to_owned());
-    }
-
-    result
+    let problem = Problem {
+        fun: &fun,
+        conditions: &residuals,
+        special: points.clone(),
+    };
+    solve(&problem, mesh, guess, &options.unwrap_or_default())
 }
 
 #[cfg(test)]

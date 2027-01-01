@@ -257,6 +257,7 @@ pub mod mode_tests;
 pub mod bvp;
 pub mod bvp_collocation;
 pub mod bvp_extended;
+mod bvp_newton;
 pub mod clenshaw_curtis;
 pub mod cubature;
 pub mod dae;

@@ -164,7 +164,7 @@ fn beam_deflection_example() -> Result<(), Box<dyn std::error::Error>> {
 
     let right_bcs = vec![
         BoundaryConditionType::Dirichlet { value: 0.0 }, // u(L) = 0
-        BoundaryConditionType::Dirichlet { value: 0.0 }, // u''(L) = 0
+        BoundaryConditionType::Neumann { value: 0.0 },   // (u')'(L) = 0
     ];
 
     let boundary_conditions = ExtendedBoundaryConditions::mixed(left_bcs, right_bcs);

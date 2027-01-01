@@ -9,21 +9,21 @@ fn main() {
 
     // Example 1: Solve the harmonic oscillator ODE: y'' + y = 0
     // as a first-order system: y0' = y1, y1' = -y0
-    // with boundary conditions y0(0) = 0, y0(π) = 0
+    // with boundary conditions y0(0) = 0, y0(π/2) = 1
     println!("Example 1: Harmonic Oscillator");
 
     let fun = |_x: f64, y: ArrayView1<f64>| array![y[1], -y[0]];
 
     let bc = |ya: ArrayView1<f64>, yb: ArrayView1<f64>| {
-        // Boundary conditions: y0(0) = 0, y0(π) = 0
-        array![ya[0], yb[0]]
+        // Boundary conditions: y0(0) = 0, y0(π/2) = 1
+        array![ya[0], yb[0] - 1.0]
     };
 
-    // Initial mesh: 10 points from 0 to π
+    // Initial mesh: 10 points from 0 to π/2
     let n_points = 10;
     let mut x = Vec::with_capacity(n_points);
     for i in 0..n_points {
-        x.push(PI * (i as f64) / (n_points as f64 - 1.0));
+        x.push(PI / 2.0 * (i as f64) / (n_points as f64 - 1.0));
     }
 
     // Initial guess: Simple sine function to help convergence
@@ -36,14 +36,8 @@ fn main() {
 
     match solve_bvp(fun, bc, Some(x.clone()), y_init, None) {
         Ok(result) => {
-            // The solution should be proportional to sin(x)
-            // Scale the solution for comparison with sin(x)
-            let idx_mid = result.x.len() / 2;
-            let scale = if result.y[idx_mid][0].abs() > 1e-10 {
-                result.y[idx_mid][0] / (PI / 2.0).sin()
-            } else {
-                1.0
-            };
+            // The solution is sin(x)
+            let scale = 1.0;
 
             println!("Solution for harmonic oscillator (should be proportional to sin(x)):");
             println!(
@@ -69,28 +63,28 @@ fn main() {
             // Example 2: Second Order ODE with Non-zero Boundary Conditions
             println!("\nExample 2: Second Order ODE with Non-zero Boundary Conditions");
 
-            // Solve y'' = -y with boundary conditions y(0) = 1, y(π) = -1
+            // Solve y'' = -y with boundary conditions y(0) = 1, y(π/2) = 0
             // This has solution y = cos(x)
 
             let fun2 = |_x: f64, y: ArrayView1<f64>| array![y[1], -y[0]];
 
             let bc2 = |ya: ArrayView1<f64>, yb: ArrayView1<f64>| {
-                // Boundary conditions: y0(0) = 1, y0(π) = -1
-                array![ya[0] - 1.0, yb[0] + 1.0]
+                // Boundary conditions: y0(0) = 1, y0(π/2) = 0
+                array![ya[0] - 1.0, yb[0]]
             };
 
             // Initial guess: cosine function to help convergence
             let mut y_init2 = Vec::with_capacity(n_points);
             for i in 0..n_points {
                 let t = i as f64 / (n_points as f64 - 1.0);
-                let x_val = PI * t;
+                let x_val = PI / 2.0 * t;
                 let y_val = x_val.cos(); // Exact solution as initial guess
                 y_init2.push(array![y_val, -x_val.sin()]); // y and y'
             }
 
             match solve_bvp(fun2, bc2, Some(x), y_init2, None) {
                 Ok(result2) => {
-                    println!("Solution for y'' = -y with y(0) = 1, y(π) = -1:");
+                    println!("Solution for y'' = -y with y(0) = 1, y(π/2) = 0:");
                     println!(
                         "{:>10} {:>15} {:>15} {:>15}",
                         "x", "y_numerical", "y_exact", "error"
