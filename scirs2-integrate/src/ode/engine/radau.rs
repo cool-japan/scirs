@@ -227,7 +227,7 @@ fn factors<F: IntegrateFloat>(
         for j in 0..3 {
             let mut block = &of.gyp * (tableau.inverse[i][j] / h);
             if i == j {
-                block = block + &of.gy;
+                block += &of.gy;
             }
             matrix
                 .slice_mut(s![i * n..(i + 1) * n, j * n..(j + 1) * n])

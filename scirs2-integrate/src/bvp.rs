@@ -173,7 +173,7 @@ where
 {
     let invalid = |reason: &str| Err(IntegrateError::ValueError(reason.to_string()));
     let [a, b] = x_span;
-    if !(a < b) {
+    if a.is_nan() || b.is_nan() || a >= b {
         return invalid("Invalid interval: left bound must be less than right bound");
     }
     if n_points < 2 {

@@ -322,7 +322,10 @@ pub(crate) fn solve<F: IntegrateFloat>(
     options: &BVPOptions<F>,
 ) -> IntegrateResult<BVPResult<F>> {
     let invalid = |reason: String| Err(IntegrateError::ValueError(reason));
-    if x.len() < 2 || x.windows(2).any(|pair| !(pair[1] > pair[0])) {
+    if x.len() < 2
+        || x.windows(2)
+            .any(|pair| pair[1].partial_cmp(&pair[0]) != Some(std::cmp::Ordering::Greater))
+    {
         return invalid("The mesh needs at least two strictly increasing points".to_string());
     }
     let n = y[0].len();

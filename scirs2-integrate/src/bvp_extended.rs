@@ -295,7 +295,10 @@ where
     let mut points = vec![x_span[0]];
     points.extend(&multipoint.interior_points);
     points.push(x_span[1]);
-    if points.windows(2).any(|pair| !(pair[1] > pair[0])) {
+    if points
+        .windows(2)
+        .any(|pair| pair[1].partial_cmp(&pair[0]) != Some(std::cmp::Ordering::Greater))
+    {
         return invalid("The interval and the interior points must be in ascending order");
     }
     if n_points < 2 {
@@ -312,7 +315,7 @@ where
     let periodic = boundary_conditions.is_periodic;
     let sides = [
         Some(&boundary_conditions.left),
-        Some(&boundary_conditions.right).filter(|_| !periodic),
+        (!periodic).then_some(&boundary_conditions.right),
     ];
     for (point, side) in [0, last].into_iter().zip(sides) {
         for (component, condition) in side.into_iter().flatten().enumerate() {

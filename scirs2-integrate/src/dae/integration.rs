@@ -602,7 +602,7 @@ fn consistent_algebraic<F: IntegrateFloat>(
         if change.iter().any(|v| !v.is_finite()) {
             return Ok(y0);
         }
-        yp = yp - &change;
+        yp -= &change;
         for &j in &algebraic {
             y[j] -= change[j];
             yp[j] = slope[j];

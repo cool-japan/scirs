@@ -283,37 +283,29 @@ where
     let mut traj = vec![y0];
     let mut times = vec![t0];
     let mut n_steps = 0_usize;
+    let smallest = f64::EPSILON * t0.abs().max(t_end.abs());
 
-    while state.t < t_end - 1e-14 * (t_end - t0) && n_steps < max_steps {
+    while state.t < t_end && n_steps < max_steps {
         let (y_new, k_new, h_next, accepted) = rk45_step(f, &state, t_end, rtol, atol, param);
 
         if accepted {
-            state.t = (state.t + state.h).min(t_end);
+            state.t = if state.t + state.h + smallest >= t_end {
+                t_end
+            } else {
+                state.t + state.h
+            };
             state.y = y_new.clone();
             state.k1 = k_new;
-            state.h = h_next.max(1e-14);
             n_steps += 1;
             traj.push(y_new);
             times.push(state.t);
-        } else {
-            // Step rejected; update step size only
-            state.h = h_next.max(1e-14);
-        }
-
-        // Avoid step-size going below machine epsilon
-        if state.h < 1e-14 * state.t.abs().max(1.0) {
+        } else if state.h <= smallest {
             break;
         }
+        state.h = h_next.max(smallest);
     }
 
-    let converged = if (state.t - t_end).abs() < 1e-12 * (t_end - t0 + 1.0) {
-        true
-    } else if n_steps == max_steps {
-        // Reached max; not fully converged
-        false
-    } else {
-        state.t >= t_end - 1e-10 * (t_end - t0)
-    };
+    let converged = state.t >= t_end;
 
     // Ensure state vector isn't empty
     if traj.is_empty() {

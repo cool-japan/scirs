@@ -810,7 +810,7 @@ fn solve_dense(mut a: Array2<f64>, mut b: Array1<f64>) -> PDEResult<Array1<f64>>
             }
         });
         // Also true for NaN
-        if !(a[[pivot, i]].abs() > 1e-14) {
+        if a[[pivot, i]].is_nan() || a[[pivot, i]].abs() <= 1e-14 {
             return Err(PDEError::ComputationError(
                 "The equations have no unique solution".to_string(),
             ));

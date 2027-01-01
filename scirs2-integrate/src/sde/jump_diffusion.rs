@@ -113,6 +113,10 @@ pub fn merton_jump_diffusion(
 
     for _ in 0..n_steps {
         let step = (t_span.1 - t).min(dt);
+        // By rounding, `n_steps` can be one more than needed.
+        if step <= 0.0 {
+            break;
+        }
         let sqrt_step = step.sqrt();
         let z: f64 = normal.sample(rng);
         let dw = z * sqrt_step;
@@ -130,7 +134,11 @@ pub fn merton_jump_diffusion(
         }
         // S_{t+dt} = S_t * jump_factor + continuous component
         s = ((s + ds_cont) * jump_factor).max(1e-10);
-        t += step;
+        t = if t_span.1 - t - step <= 1e-9 * dt {
+            t_span.1
+        } else {
+            t + step
+        };
         path.push((t, s));
     }
     Ok(path)
@@ -315,6 +323,10 @@ pub fn kou_double_exponential(
 
     for _ in 0..n_steps {
         let step = (t_span.1 - t).min(dt);
+        // By rounding, `n_steps` can be one more than needed.
+        if step <= 0.0 {
+            break;
+        }
         let sqrt_step = step.sqrt();
         let z: f64 = normal.sample(rng);
         let dw = z * sqrt_step;
@@ -335,7 +347,11 @@ pub fn kou_double_exponential(
         }
         let jump_mult = log_jump_sum.exp();
         s = ((s + ds_cont) * jump_mult).max(1e-10);
-        t += step;
+        t = if t_span.1 - t - step <= 1e-9 * dt {
+            t_span.1
+        } else {
+            t + step
+        };
         path.push((t, s));
     }
     Ok(path)
@@ -422,6 +438,10 @@ where
 
         for _ in 0..n_steps {
             let step = (self.t_span.1 - t).min(dt);
+            // By rounding, `n_steps` can be one more than needed.
+            if step <= 0.0 {
+                break;
+            }
             let sqrt_step = step.sqrt();
             let z: f64 = normal.sample(rng);
             let fx = (self.drift)(x, t);
@@ -429,7 +449,11 @@ where
             let n_jumps = poisson_sample(self.jump_intensity * step, rng, &uniform)?;
             let jump_sum: f64 = (0..n_jumps).map(|_| (self.jump_sampler)(rng)).sum();
             x = x + fx * step + gx * z * sqrt_step + jump_sum;
-            t += step;
+            t = if self.t_span.1 - t - step <= 1e-9 * dt {
+                self.t_span.1
+            } else {
+                t + step
+            };
             path.push((t, x));
         }
         Ok(path)

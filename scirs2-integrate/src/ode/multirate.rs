@@ -148,7 +148,8 @@ impl<F: IntegrateFloat> MultirateSolver<F> {
 
         while t < tf && step_count < self.options.max_steps {
             // Adjust step size near final time
-            let dt = if t + self.current_macro_step > tf {
+            let lands = t + self.current_macro_step * (F::one() + F::epsilon().sqrt()) >= tf;
+            let dt = if lands {
                 tf - t
             } else {
                 self.current_macro_step
@@ -204,7 +205,7 @@ impl<F: IntegrateFloat> MultirateSolver<F> {
             new_y.slice_mut(s![..slow_dim]).assign(&new_y_slow);
             new_y.slice_mut(s![slow_dim..]).assign(&new_y_fast);
 
-            t += dt;
+            t = if lands { tf } else { t + dt };
             y = new_y;
             solution_t.push(t);
             solution_y.push(y.clone());
@@ -219,7 +220,7 @@ impl<F: IntegrateFloat> MultirateSolver<F> {
             }
         }
 
-        if step_count >= self.options.max_steps {
+        if t < tf {
             return Err(IntegrateError::ConvergenceError(
                 "Maximum number of steps exceeded in multirate solver".to_string(),
             ));

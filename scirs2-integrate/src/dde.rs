@@ -115,10 +115,12 @@ struct DenseSegment<F: IntegrateFloat> {
     y_right: Array1<F>,
     yp_left: Array1<F>,
     yp_right: Array1<F>,
+    /// Coefficient of `s^2 (1 - s)^2`, which the values and slopes at the ends leave open
+    quartic: Array1<F>,
 }
 
 impl<F: IntegrateFloat> DenseSegment<F> {
-    /// Evaluate the Hermite interpolant at time t in [t_left, t_right].
+    /// The continuous extension of the Dormand–Prince method at time t in [t_left, t_right]
     fn evaluate(&self, t: F) -> Array1<F> {
         let h = self.t_right - self.t_left;
         if h.abs() < F::from_f64(1e-30).unwrap_or_else(|| F::epsilon()) {
@@ -142,6 +144,7 @@ impl<F: IntegrateFloat> DenseSegment<F> {
             + &(&self.yp_left * (h * h10))
             + &(&self.y_right * h01)
             + &(&self.yp_right * (h * h11))
+            + &(&self.quartic * ((s * (F::one() - s)) * (s * (F::one() - s))))
     }
 }
 
@@ -150,9 +153,6 @@ impl<F: IntegrateFloat> DenseSegment<F> {
 struct HistoryBuffer<F: IntegrateFloat> {
     /// Dense output segments, ordered by time
     segments: Vec<DenseSegment<F>>,
-    /// History function for t <= t0
-    /// Stored as a vector of (t, y) pairs for the pre-initial-time history
-    pre_history: Vec<(F, Array1<F>)>,
     /// The earliest time in the solution buffer
     t_start: F,
 }
@@ -161,17 +161,8 @@ impl<F: IntegrateFloat> HistoryBuffer<F> {
     fn new(t0: F) -> Self {
         HistoryBuffer {
             segments: Vec::new(),
-            pre_history: Vec::new(),
             t_start: t0,
         }
-    }
-
-    /// Add pre-history samples (for t <= t0)
-    fn add_pre_history(&mut self, t: F, y: Array1<F>) {
-        self.pre_history.push((t, y));
-        // Keep sorted
-        self.pre_history
-            .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     }
 
     /// Add a new dense output segment
@@ -179,72 +170,10 @@ impl<F: IntegrateFloat> HistoryBuffer<F> {
         self.segments.push(seg);
     }
 
-    /// Evaluate the history/solution at time t
-    fn evaluate(&self, t: F) -> IntegrateResult<Array1<F>> {
-        // Check if t falls in the pre-history
-        if t < self.t_start || (t <= self.t_start && self.segments.is_empty()) {
-            return self.evaluate_pre_history(t);
-        }
-
-        // Find the segment containing t
-        for seg in &self.segments {
-            if t >= seg.t_left && t <= seg.t_right {
-                return Ok(seg.evaluate(t));
-            }
-        }
-
-        // If t is at the very end, use the last segment
-        if let Some(last) = self.segments.last() {
-            if (t - last.t_right).abs() < F::from_f64(1e-12).unwrap_or_else(|| F::epsilon()) {
-                return Ok(last.y_right.clone());
-            }
-        }
-
-        Err(IntegrateError::ValueError(format!(
-            "Time {t} is outside the computed solution range"
-        )))
-    }
-
-    /// Evaluate pre-history via linear interpolation of stored samples
-    fn evaluate_pre_history(&self, t: F) -> IntegrateResult<Array1<F>> {
-        if self.pre_history.is_empty() {
-            return Err(IntegrateError::ValueError(
-                "No pre-history available for the requested time".into(),
-            ));
-        }
-
-        // If only one point, return it
-        if self.pre_history.len() == 1 {
-            return Ok(self.pre_history[0].1.clone());
-        }
-
-        // Clamp to the range of pre-history
-        let first_t = self.pre_history[0].0;
-        let last_t = self.pre_history[self.pre_history.len() - 1].0;
-
-        if t <= first_t {
-            return Ok(self.pre_history[0].1.clone());
-        }
-        if t >= last_t {
-            return Ok(self.pre_history[self.pre_history.len() - 1].1.clone());
-        }
-
-        // Find bracketing interval
-        for i in 0..self.pre_history.len() - 1 {
-            let (t_i, ref y_i) = self.pre_history[i];
-            let (t_ip1, ref y_ip1) = self.pre_history[i + 1];
-
-            if t >= t_i && t <= t_ip1 {
-                let dt = t_ip1 - t_i;
-                if dt.abs() < F::from_f64(1e-30).unwrap_or_else(|| F::epsilon()) {
-                    return Ok(y_i.clone());
-                }
-                let s = (t - t_i) / dt;
-                return Ok(y_i * (F::one() - s) + y_ip1 * s);
-            }
-        }
-
-        Ok(self.pre_history[self.pre_history.len() - 1].1.clone())
+    /// The solution at time `t` after the start, `None` beyond the part that is computed
+    fn evaluate(&self, t: F) -> Option<Array1<F>> {
+        let index = self.segments.partition_point(|seg| seg.t_right < t);
+        self.segments.get(index).map(|seg| seg.evaluate(t))
     }
 }
 
@@ -296,8 +225,7 @@ impl<F: IntegrateFloat> DiscontinuityTracker<F> {
 
     /// Get the next discontinuity time after `t_current`.
     fn next_after(&self, t_current: F) -> Option<F> {
-        let eps = F::from_f64(1e-12).unwrap_or_else(|| F::epsilon());
-        self.queue.iter().find(|&&td| td > t_current + eps).copied()
+        self.queue.iter().find(|&&td| td > t_current).copied()
     }
 
     /// Get all tracked discontinuity times.
@@ -383,16 +311,6 @@ pub fn solve_dde<F: IntegrateFloat>(
     // Initialize history buffer
     let mut history = HistoryBuffer::new(t0);
 
-    // Sample the history function on a grid before t0
-    let max_delay = delays.iter().fold(F::zero(), |a, &b| a.max(b));
-    let n_pre_samples = 100;
-    let pre_dt = max_delay / F::from_usize(n_pre_samples).unwrap_or_else(|| F::one());
-    for i in 0..=n_pre_samples {
-        let t_pre = t0 - max_delay + F::from_usize(i).unwrap_or_else(|| F::zero()) * pre_dt;
-        let y_pre = sys.history(t_pre);
-        history.add_pre_history(t_pre, y_pre);
-    }
-
     // Initialize discontinuity tracker
     let mut disc_tracker = DiscontinuityTracker::new(if options.track_discontinuities {
         options.max_discontinuity_order
@@ -441,40 +359,52 @@ pub fn solve_dde<F: IntegrateFloat>(
     let fac_max = F::from_f64(5.0).unwrap_or_else(|| F::one());
 
     while t < tf && n_steps < options.max_steps {
-        // Clamp step to not overshoot tf
-        if t + h > tf {
-            h = tf - t;
-        }
-
-        // Clamp step to next discontinuity
-        if let Some(t_disc) = disc_tracker.next_after(t) {
-            if t + h > t_disc {
-                h = t_disc - t;
-                // Record this discontinuity
-                let eps = F::from_f64(1e-12).unwrap_or_else(|| F::epsilon());
-                if (t + h - t_disc).abs() < eps {
-                    disc_times.push(t_disc);
-                }
+        // Within the smallest delay, all delayed values belong to the part already computed.
+        for tau in sys.state_dependent_delays(t, y.view()) {
+            if tau > F::zero() {
+                h = h.min(tau);
             }
         }
 
-        if h < min_step {
+        // The step ends exactly at the next kink or at tf instead of a rounding error before it.
+        let kink = disc_tracker.next_after(t).filter(|&kink| kink < tf);
+        let target = kink.unwrap_or(tf);
+        let lands = t + h + min_step >= target;
+        if lands {
+            h = target - t;
+        } else if h < min_step || t + h == t {
             break;
         }
+        n_steps += 1;
 
         // RK45 step with delay evaluation
-        let step_result = rk45_dde_step(sys, &history, t, h, &y, n, options.rtol, options.atol)?;
-        n_eval += 6;
+        let step_result =
+            match rk45_dde_step(sys, &history, t, h, &y, n, options.rtol, options.atol) {
+                Ok(step) => step,
+                Err(StageError::Failed(error)) => return Err(error),
+                Err(StageError::PastTheEnd) => {
+                    n_rejected += 1;
+                    h *= fac_min;
+                    if h < min_step {
+                        break;
+                    }
+                    continue;
+                }
+            };
+        n_eval += 7;
 
         let err_norm = step_result.error_norm;
 
         if err_norm <= F::one() {
             // Accept step
-            let t_new = t + h;
+            let t_new = if lands { target } else { t + h };
+            if lands && kink.is_some() {
+                disc_times.push(target);
+            }
 
             // Compute derivative at old and new points for dense output
-            let yp_old = evaluate_rhs(sys, &history, t, &y)?;
-            let yp_new = evaluate_rhs(sys, &history, t_new, &step_result.y_new)?;
+            let yp_old = step_result.slope_left;
+            let yp_new = step_result.slope_right;
 
             // Store dense output segment
             history.add_segment(DenseSegment {
@@ -484,6 +414,7 @@ pub fn solve_dde<F: IntegrateFloat>(
                 y_right: step_result.y_new.clone(),
                 yp_left: yp_old,
                 yp_right: yp_new,
+                quartic: step_result.quartic,
             });
 
             t = t_new;
@@ -494,10 +425,13 @@ pub fn solve_dde<F: IntegrateFloat>(
             y_out.push(y.clone());
         } else {
             n_rejected += 1;
+            if h < min_step {
+                break;
+            }
         }
 
         // Adjust step size
-        let factor = if err_norm > F::zero() {
+        let factor = if err_norm != F::zero() {
             safety
                 * (F::one() / err_norm)
                     .powf(F::one() / F::from_f64(5.0).unwrap_or_else(|| F::one()))
@@ -510,15 +444,13 @@ pub fn solve_dde<F: IntegrateFloat>(
         if let Some(max_h) = options.max_step {
             h = h.min(max_h);
         }
-
-        n_steps += 1;
     }
 
     Ok(DDEResult {
         t: t_out,
         y: y_out,
-        success: t >= tf - min_step,
-        message: if t >= tf - min_step {
+        success: t >= tf,
+        message: if t >= tf {
             Some("DDE integration completed successfully".into())
         } else {
             Some(format!("DDE integration stopped at t = {t}"))
@@ -538,6 +470,23 @@ pub fn solve_dde<F: IntegrateFloat>(
 struct RK45StepResult<F: IntegrateFloat> {
     y_new: Array1<F>,
     error_norm: F,
+    /// The derivatives at both ends of the step
+    slope_left: Array1<F>,
+    slope_right: Array1<F>,
+    quartic: Array1<F>,
+}
+
+/// Why a stage of a step has no value
+enum StageError {
+    /// A delayed time lies within the step itself, so that the step must be shorter.
+    PastTheEnd,
+    Failed(IntegrateError),
+}
+
+impl From<IntegrateError> for StageError {
+    fn from(error: IntegrateError) -> Self {
+        StageError::Failed(error)
+    }
 }
 
 /// Perform one RK45 (Dormand-Prince) step with delay evaluation.
@@ -550,7 +499,7 @@ fn rk45_dde_step<F: IntegrateFloat>(
     n: usize,
     rtol: F,
     atol: F,
-) -> IntegrateResult<RK45StepResult<F>> {
+) -> Result<RK45StepResult<F>, StageError> {
     // Dormand-Prince coefficients
     let a21 = F::from_f64(1.0 / 5.0).unwrap_or_else(|| F::zero());
     let a31 = F::from_f64(3.0 / 40.0).unwrap_or_else(|| F::zero());
@@ -640,9 +589,20 @@ fn rk45_dde_step<F: IntegrateFloat>(
     }
     let err_norm = (sum / F::from_usize(n).unwrap_or_else(|| F::one())).sqrt();
 
+    let d = |x: f64| F::from_f64(x).unwrap_or_else(F::zero) * h;
+    let quartic = &k1 * d(-12715105075.0 / 11282082432.0)
+        + &k3 * d(87487479700.0 / 32700410799.0)
+        + &k4 * d(-10690763975.0 / 1880347072.0)
+        + &k5 * d(701980252875.0 / 199316789632.0)
+        + &k6 * d(-1453857185.0 / 822651844.0)
+        + &k7 * d(69997945.0 / 29380423.0);
+
     Ok(RK45StepResult {
         y_new,
         error_norm: err_norm,
+        slope_left: k1,
+        slope_right: k7,
+        quartic,
     })
 }
 
@@ -652,7 +612,7 @@ fn evaluate_rhs<F: IntegrateFloat>(
     history: &HistoryBuffer<F>,
     t: F,
     y: &Array1<F>,
-) -> IntegrateResult<Array1<F>> {
+) -> Result<Array1<F>, StageError> {
     // Get delays (possibly state-dependent)
     let delays = sys.state_dependent_delays(t, y.view());
 
@@ -660,11 +620,15 @@ fn evaluate_rhs<F: IntegrateFloat>(
     let mut y_delayed = Vec::with_capacity(delays.len());
     for tau in &delays {
         let t_delayed = t - *tau;
-        let y_del = history.evaluate(t_delayed)?;
+        let y_del = if t_delayed <= history.t_start {
+            sys.history(t_delayed)
+        } else {
+            history.evaluate(t_delayed).ok_or(StageError::PastTheEnd)?
+        };
         y_delayed.push(y_del);
     }
 
-    sys.rhs(t, y.view(), &y_delayed)
+    Ok(sys.rhs(t, y.view(), &y_delayed)?)
 }
 
 // ---------------------------------------------------------------------------
@@ -1021,6 +985,7 @@ mod tests {
             y_right: array![0.0],
             yp_left: array![-1.0],  // derivative at left
             yp_right: array![-1.0], // derivative at right
+            quartic: array![0.0],
         };
 
         // For a linear function y = 1 - t, the Hermite interpolant should be exact
@@ -1040,15 +1005,22 @@ mod tests {
     }
 
     #[test]
+    fn test_curved_history() {
+        // y'(t) = y(t - 1) with y = 1 + 2t + 3t^2 before 0: y(1) = 1 + 1 - 1 + 1 = 2
+        let sys = SimpleConstantDDE::new(
+            1,
+            1.0,
+            |_t, _y: ArrayView1<f64>, y_del: ArrayView1<f64>| -> Array1<f64> { y_del.to_owned() },
+            |t| array![1.0 + 2.0 * t + 3.0 * t * t],
+        );
+        let result = solve_dde(&sys, [0.0, 1.0], &DDEOptions::default()).expect("a solution");
+        let y = result.y.last().expect("a solution")[0];
+        assert!((y - 2.0).abs() < 1e-12, "{y}");
+    }
+
+    #[test]
     fn test_history_buffer() {
         let mut buf = HistoryBuffer::new(0.0);
-        buf.add_pre_history(-1.0, array![2.0]);
-        buf.add_pre_history(-0.5, array![1.5]);
-        buf.add_pre_history(0.0, array![1.0]);
-
-        // Interpolate in pre-history
-        let y = buf.evaluate(-0.75).expect("pre-history eval");
-        assert!((y[0] - 1.75_f64).abs() < 1e-10, "y(-0.75) = {}", y[0]);
 
         // Add a segment
         buf.add_segment(DenseSegment {
@@ -1058,9 +1030,11 @@ mod tests {
             y_right: array![0.5],
             yp_left: array![-1.0],
             yp_right: array![-1.0],
+            quartic: array![0.0],
         });
 
         let y = buf.evaluate(0.25).expect("segment eval");
-        assert!((y[0] - 0.75_f64).abs() < 0.1, "y(0.25) = {}", y[0]);
+        assert!((y[0] - 0.75_f64).abs() < 1e-14, "y(0.25) = {}", y[0]);
+        assert!(buf.evaluate(0.6).is_none());
     }
 }

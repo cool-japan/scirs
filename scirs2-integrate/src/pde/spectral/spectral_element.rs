@@ -582,7 +582,7 @@ impl SpectralElementPoisson2D {
         });
         let residual_norm = (squares.sum::<f64>() / size as f64).sqrt();
         let scale = load.iter().chain(&u).fold(0.0f64, |m, v| m.max(v.abs()));
-        if !(residual_norm <= 1e-6 * scale) {
+        if residual_norm.is_nan() || residual_norm > 1e-6 * scale {
             return Err(PDEError::ComputationError(format!(
                 "The linear system was not solved: residual {residual_norm}"
             )));
@@ -609,7 +609,7 @@ fn solve_band(mut a: Vec<Vec<f64>>, mut b: Array1<f64>, width: usize) -> PDEResu
         let pivot_row = &upper[i];
         let pivot = pivot_row[width];
         // Also true for NaN
-        if !(pivot.abs() > 1e-11 * before[i]) {
+        if pivot.is_nan() || pivot.abs() <= 1e-11 * before[i] {
             return Err(PDEError::ComputationError(
                 "The equations have no unique solution".to_string(),
             ));

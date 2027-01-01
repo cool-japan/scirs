@@ -44,7 +44,7 @@ impl Dopri5DenseOutput {
         let t1 = 1.0 - theta;
         self.coeffs
             .iter()
-            .map(|c| c[0] + theta * (c[1] + t1 * (c[2] + theta * (c[3] + t1 * (c[4] * theta)))))
+            .map(|c| c[0] + theta * (c[1] + t1 * (c[2] + theta * (c[3] + t1 * c[4]))))
             .collect()
     }
 }
@@ -307,12 +307,11 @@ where
             )));
         }
 
-        // Clip step to not overshoot
-        if (h_sign > 0.0 && t + h > t_end) || (h_sign < 0.0 && t + h < t_end) {
+        // The last step also takes a rest that is too short for a step of its own.
+        let lands = (t_end - t - h) * h_sign < h_min;
+        if lands {
             h = t_end - t;
-        }
-
-        if h.abs() < h_min {
+        } else if h.abs() < h_min {
             return Err(IntegrateError::StepSizeTooSmall(format!(
                 "DOPRI5: step size {h} < minimum {h_min} at t={t}"
             )));
@@ -328,7 +327,7 @@ where
         if err <= 1.0 {
             // Step accepted
             n_steps += 1;
-            t += h;
+            t = if lands { t_end } else { t + h };
             y = y5.clone();
             k1 = k7;
             t_out.push(t);
@@ -410,11 +409,10 @@ where
             )));
         }
 
-        if (h_sign > 0.0 && t + h > t_end) || (h_sign < 0.0 && t + h < t_end) {
+        let lands = (t_end - t - h) * h_sign < h_min;
+        if lands {
             h = t_end - t;
-        }
-
-        if h.abs() < h_min {
+        } else if h.abs() < h_min {
             return Err(IntegrateError::StepSizeTooSmall(format!(
                 "DOPRI5: step size {h} < minimum {h_min} at t={t}"
             )));
@@ -436,7 +434,7 @@ where
             dense_out.push(dense);
 
             n_steps += 1;
-            t += h;
+            t = if lands { t_end } else { t + h };
             y = y5.clone();
             k1 = k7;
             t_out.push(t);
@@ -634,11 +632,10 @@ where
             )));
         }
 
-        if (h_sign > 0.0 && t + h > t_end) || (h_sign < 0.0 && t + h < t_end) {
+        let lands = (t_end - t - h) * h_sign < h_min;
+        if lands {
             h = t_end - t;
-        }
-
-        if h.abs() < h_min {
+        } else if h.abs() < h_min {
             return Err(IntegrateError::StepSizeTooSmall(format!(
                 "BS23: step size {h} < minimum {h_min} at t={t}"
             )));
@@ -673,7 +670,7 @@ where
 
         if err <= 1.0 {
             n_steps += 1;
-            t += h;
+            t = if lands { t_end } else { t + h };
             y = y3rd;
             k1 = k4; // FSAL reuse
             t_out.push(t);
@@ -811,11 +808,10 @@ where
             )));
         }
 
-        if (h_sign > 0.0 && t + h > t_end) || (h_sign < 0.0 && t + h < t_end) {
+        let lands = (t_end - t - h) * h_sign < h_min;
+        if lands {
             h = t_end - t;
-        }
-
-        if h.abs() < h_min {
+        } else if h.abs() < h_min {
             return Err(IntegrateError::StepSizeTooSmall(format!(
                 "RKCK: step size {h} < minimum {h_min} at t={t}"
             )));
@@ -863,7 +859,7 @@ where
 
         if err <= 1.0 {
             n_steps += 1;
-            t += h;
+            t = if lands { t_end } else { t + h };
             y = y5th;
             t_out.push(t);
             y_out.push(y.clone());

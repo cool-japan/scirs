@@ -456,11 +456,19 @@ impl CoxIngersollRoss {
 
         for _ in 0..n_steps {
             let step = (t_span.1 - t).min(dt);
+            // By rounding, `n_steps` can be one more than needed.
+            if step <= 0.0 {
+                break;
+            }
             let sqrt_step = step.sqrt();
             let z: f64 = normal.sample(rng);
             r = (r + kappa * (theta - r) * step + sigma * r.max(0.0).sqrt() * sqrt_step * z)
                 .max(0.0);
-            t += step;
+            t = if t_span.1 - t - step <= 1e-9 * dt {
+                t_span.1
+            } else {
+                t + step
+            };
             path.push((t, r));
         }
         Ok(path)
@@ -602,6 +610,10 @@ impl HestonModel {
 
         for _ in 0..n_steps {
             let step = (t_span.1 - t).min(dt);
+            // By rounding, `n_steps` can be one more than needed.
+            if step <= 0.0 {
+                break;
+            }
             let sqrt_step = step.sqrt();
             let z1: f64 = normal.sample(rng);
             let z2: f64 = normal.sample(rng);
@@ -611,7 +623,11 @@ impl HestonModel {
             let sqrt_v = v.max(0.0).sqrt();
             s *= (1.0 + mu * step + sqrt_v * dw1).max(1e-12);
             v = (v + kappa * (theta - v) * step + sigma * sqrt_v * dw2).max(0.0);
-            t += step;
+            t = if t_span.1 - t - step <= 1e-9 * dt {
+                t_span.1
+            } else {
+                t + step
+            };
             path.push((t, s, v));
         }
         Ok(path)

@@ -914,7 +914,8 @@ where
         let raw_dt = compute_dt(&u, config.gamma, h, config.cfl, p)?;
         let dt = raw_dt.min(t_final - t);
 
-        if dt < 1e-15 {
+        // A short last step is no collapse.
+        if raw_dt.is_nan() || raw_dt < 1e-15 {
             return Err(IntegrateError::ConvergenceError(
                 "Time step collapsed to zero — check CFL coefficient or initial condition"
                     .to_string(),

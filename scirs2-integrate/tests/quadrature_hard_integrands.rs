@@ -17,7 +17,7 @@ fn cases() -> [Case; 9] {
             |x| 1.0 / (1.0 + 25.0 * x * x),
             -1.0,
             1.0,
-            0.54936030677800634,
+            0.549_360_306_778_006_3,
         ),
         (|x| x.powi(3) * x.sin(), 0.0, 2.0 * PI, -210.35110159932104),
         (
@@ -147,7 +147,7 @@ fn romberg_in_two_and_three_dimensions() {
         None,
     )
     .expect("ok");
-    assert!((found.value + 0.68647880426935052).abs() < 1e-11 && found.abs_error < 1e-9);
+    assert!((found.value + 0.686_478_804_269_350_5).abs() < 1e-11 && found.abs_error < 1e-9);
     let found = multi_romberg_with_details(
         |p| (p[0] * p[1]).exp() * (p[0] + p[1] + p[2]).cos(),
         &ranges,

@@ -363,7 +363,7 @@ pub(crate) fn initial_slope<F: IntegrateFloat>(
             )
         })?;
         let change = lu.solve(&residual);
-        slope = slope - &change;
+        slope -= &change;
         let size = rms(&change, &scale) * step;
         if !size.is_finite() {
             break;

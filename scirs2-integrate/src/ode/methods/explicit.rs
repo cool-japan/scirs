@@ -46,7 +46,7 @@ where
     let mut trajectory = march(&interval, y0, h, opts.max_steps, |t, y, h| {
         y + &(f(t, y.view()) * h)
     });
-    trajectory.n_eval = 1 * trajectory.accepted;
+    trajectory.n_eval = trajectory.accepted;
     Ok(trajectory.into_result(ODEMethod::Euler, opts.max_steps))
 }
 
