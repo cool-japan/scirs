@@ -34,17 +34,12 @@
 //! ```
 
 use crate::error::{SignalError, SignalResult};
-use scirs2_core::ndarray::ArrayStatCompat;
-use scirs2_core::ndarray::{Array1, Array2};
-use statrs::statistics::Statistics;
+use crate::robust_prediction::{fit_robust_arma, mad, scale_qn, scale_sn};
+use scirs2_core::ndarray::{Array1, ArrayStatCompat};
 
-// Import types from the parent module
 use super::types::{
-    ARMethod, RobustARResult, RobustEstimationOptions, RobustScaleMethod, RobustWeightFunction,
+    RobustARResult, RobustEstimationOptions, RobustScaleMethod, RobustWeightFunction,
 };
-
-// Import AR estimation function from the ar_estimation module
-use super::ar_estimation::estimate_ar;
 
 /// Robust AR parameter estimation using M-estimators
 ///
@@ -52,6 +47,11 @@ use super::ar_estimation::estimate_ar;
 /// Huber's M-estimator with iterative reweighting. This method is less
 /// sensitive to outliers and provides more stable estimates in the presence
 /// of non-Gaussian noise.
+///
+/// The weights bound the influence of large errors of the predictions. A sample with an error above four times the
+/// scale is treated as missing, so that it has no influence on the prediction of the next ones. The mean of the
+/// signal is taken as 0. `error_variance` is the square of the robust scale of the errors. `outlier_indices` are
+/// the samples with a weight below `outlier_threshold`.
 ///
 /// # Arguments
 /// * `signal` - Input signal for parameter estimation
@@ -68,133 +68,74 @@ pub fn robust_ar_estimation(
 ) -> SignalResult<RobustARResult> {
     let opts = robust_options.unwrap_or_default();
 
-    // Step 1: Initial estimate using standard method
-    let initial_result = estimate_ar(signal, order, ARMethod::YuleWalker)?;
-    let mut ar_coeffs = initial_result.0;
-    let mut error_variance = initial_result.2;
-
-    // Step 2: Iterative robust estimation using Huber's M-estimator
-    let mut outliers = Vec::new();
-    let mut weights = Array1::ones(signal.len());
-
-    for iteration in 0..opts.max_iterations {
-        // Compute residuals with current parameter estimates
-        let residuals = compute_ar_residuals(signal, &ar_coeffs, order)?;
-
-        // Robust scale estimation (MAD - Median Absolute Deviation)
-        let scale = robust_scale_estimation(&residuals, opts.scale_method);
-
-        // Update weights using robust weight function
-        update_robust_weights(&mut weights, &residuals, scale, opts.weight_function);
-
-        // Detect outliers based on weights
-        let current_outliers: Vec<usize> = weights
-            .indexed_iter()
-            .filter_map(|(i, &w)| {
-                if w < opts.outlier_threshold {
-                    Some(i)
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        // Weighted least squares update
-        let (new_ar_coeffs, new_variance) = weighted_ar_estimation(signal, order, &weights)?;
-
-        // Check convergence
-        let parameter_change = compute_parameter_change(&ar_coeffs, &new_ar_coeffs);
-        if parameter_change < opts.tolerance {
-            ar_coeffs = new_ar_coeffs;
-            error_variance = new_variance;
-            outliers = current_outliers;
-            break;
-        }
-
-        ar_coeffs = new_ar_coeffs;
-        error_variance = new_variance;
-
-        if iteration == opts.max_iterations - 1 {
-            outliers = current_outliers;
-        }
+    if order == 0 {
+        return Err(SignalError::ValueError(
+            "The order of the model must be positive".to_string(),
+        ));
     }
-
-    // Compute robust model diagnostics
-    let final_residuals = compute_ar_residuals(signal, &ar_coeffs, order)?;
-    let robust_scale = robust_scale_estimation(&final_residuals, opts.scale_method);
-
+    if signal.iter().any(|x| !x.is_finite()) {
+        return Err(SignalError::ValueError(
+            "The signal must be finite".to_string(),
+        ));
+    }
+    let fit = fit_robust_arma(
+        &signal.to_vec(),
+        (order, 0),
+        &|r| robust_weight(r, opts.weight_function),
+        &|r| robust_scale_estimation(r, opts.scale_method),
+        opts.max_iterations,
+        opts.tolerance,
+    )?;
+    let weights = Array1::from(fit.weights);
     Ok(RobustARResult {
-        ar_coefficients: ar_coeffs,
-        error_variance,
-        robust_scale,
-        outlier_indices: outliers,
-        outlier_weights: weights.clone(),
-        breakdown_point: opts.breakdown_point,
+        ar_coefficients: Array1::from(fit.ar),
+        error_variance: fit.scale * fit.scale,
+        robust_scale: fit.scale,
+        outlier_indices: weights
+            .indexed_iter()
+            .filter(|(_, w)| **w < opts.outlier_threshold)
+            .map(|(i, _)| i)
+            .collect(),
         efficiency: compute_efficiency(&weights),
-        iterations_needed: opts.max_iterations,
+        outlier_weights: weights,
+        breakdown_point: opts.breakdown_point,
+        iterations_needed: fit.changes.len(),
     })
 }
 
-/// Compute AR model residuals given signal and coefficients
-///
-/// Computes the prediction residuals for an autoregressive model with
-/// given coefficients. The residuals are computed as the difference
-/// between observed values and AR predictions.
-///
-/// # Arguments
-/// * `signal` - Input signal
-/// * `ar_coeffs` - AR coefficients [1, a1, a2, ..., ap]
-/// * `order` - AR model order
-///
-/// # Returns
-/// * Array of residuals
-#[allow(dead_code)]
-fn compute_ar_residuals(
-    signal: &Array1<f64>,
-    ar_coeffs: &Array1<f64>,
-    order: usize,
-) -> SignalResult<Array1<f64>> {
-    let n = signal.len();
-    let mut residuals = Array1::zeros(n);
-
-    for i in order..n {
-        let mut prediction = 0.0;
-        for j in 0..order {
-            prediction += ar_coeffs[j + 1] * signal[i - j - 1]; // Skip the constant term
-        }
-        residuals[i] = signal[i] - prediction;
+/// Robust scale of the residuals, in units of the standard deviation of normal numbers
+fn robust_scale_estimation(residuals: &[f64], method: RobustScaleMethod) -> f64 {
+    match method {
+        RobustScaleMethod::MAD => mad(residuals),
+        RobustScaleMethod::Qn => scale_qn(residuals),
+        RobustScaleMethod::Sn => scale_sn(residuals),
     }
-
-    Ok(residuals)
 }
 
-/// Robust scale estimation using various methods
-///
-/// Computes robust estimates of the scale parameter using methods that
-/// are resistant to outliers. The most common method is the Median
-/// Absolute Deviation (MAD).
-///
-/// # Arguments
-/// * `residuals` - Array of residuals or deviations
-/// * `method` - Method for robust scale estimation
-///
-/// # Returns
-/// * Robust scale estimate
-#[allow(dead_code)]
-fn robust_scale_estimation(residuals: &Array1<f64>, method: RobustScaleMethod) -> f64 {
-    match method {
-        RobustScaleMethod::MAD => {
-            let mut sorted = residuals.to_vec();
-            sorted.sort_by(|a, b| a.partial_cmp(b).expect("Operation failed"));
-            let median = sorted[sorted.len() / 2];
-
-            let mut abs_deviations: Vec<f64> =
-                residuals.iter().map(|&x| (x - median).abs()).collect();
-            abs_deviations.sort_by(|a, b| a.partial_cmp(b).expect("Operation failed"));
-
-            1.4826 * abs_deviations[abs_deviations.len() / 2] // MAD * consistency factor
+/// Weight of a residual in units of the scale
+fn robust_weight(residual: f64, weight_function: RobustWeightFunction) -> f64 {
+    let size = residual.abs();
+    match weight_function {
+        // Constants for 95 % efficiency with normal errors
+        RobustWeightFunction::Huber => (1.345 / size).min(1.0),
+        RobustWeightFunction::Bisquare => (1.0 - (size / 4.685).powi(2)).max(0.0).powi(2),
+        RobustWeightFunction::Andrews => {
+            let angle = size / 1.339;
+            if angle >= std::f64::consts::PI {
+                0.0
+            } else if angle == 0.0 {
+                1.0
+            } else {
+                angle.sin() / angle
+            }
         }
-        _ => 1.0, // Placeholder for other robust scale estimators
+        // Hampel's constants 2, 4, 8
+        RobustWeightFunction::Hampel => match size {
+            s if s <= 2.0 => 1.0,
+            s if s <= 4.0 => 2.0 / s,
+            s if s <= 8.0 => 2.0 * (8.0 - s) / (4.0 * s),
+            _ => 0.0,
+        },
     }
 }
 
@@ -216,56 +157,14 @@ pub fn update_robust_weights(
     scale: f64,
     weight_function: RobustWeightFunction,
 ) {
-    for (i, &residual) in residuals.iter().enumerate() {
-        let standardized = residual / scale;
-        weights[i] = match weight_function {
-            RobustWeightFunction::Huber => {
-                let k = 1.345; // Tuning constant for 95% efficiency
-                if standardized.abs() <= k {
-                    1.0
-                } else {
-                    k / standardized.abs()
-                }
-            }
-            RobustWeightFunction::Bisquare => {
-                let k = 4.685; // Tuning constant
-                if standardized.abs() <= k {
-                    let u = standardized / k;
-                    (1.0 - u * u).powi(2)
-                } else {
-                    0.0
-                }
-            }
-            _ => 1.0, // Placeholder for other weight functions
+    for (weight, &residual) in weights.iter_mut().zip(residuals) {
+        // Errors that are not 0 are infinitely large for the scale 0
+        *weight = if residual == 0.0 {
+            1.0
+        } else {
+            robust_weight(residual / scale, weight_function)
         };
     }
-}
-
-/// Weighted AR parameter estimation
-///
-/// Performs weighted least squares estimation of AR parameters where
-/// each observation is weighted according to its robustness weight.
-/// This is used in the M-estimation iterative reweighting scheme.
-///
-/// # Arguments
-/// * `signal` - Input signal
-/// * `order` - AR model order
-/// * `weights` - Array of observation weights
-///
-/// # Returns
-/// * Tuple of (AR coefficients, error variance)
-#[allow(dead_code)]
-fn weighted_ar_estimation(
-    signal: &Array1<f64>,
-    order: usize,
-    weights: &Array1<f64>,
-) -> SignalResult<(Array1<f64>, f64)> {
-    // Weighted least squares implementation (simplified)
-    // In practice, this would use proper weighted regression
-
-    // For now, return a basic AR estimate
-    let result = estimate_ar(signal, order, ARMethod::YuleWalker)?;
-    Ok((result.0, result.2))
 }
 
 /// Compute parameter change between iterations
@@ -301,4 +200,46 @@ fn compute_efficiency(weights: &Array1<f64>) -> f64 {
     // Compute statistical efficiency of the robust estimator
     let mean_weight = weights.mean_or(1.0);
     mean_weight.min(1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prediction_error::{rational, tests::noise};
+
+    #[test]
+    fn outliers_are_found_with_all_functions() {
+        let mut x = rational(&[1.0], &[1.0, -1.2, 0.5], &noise(1000, 99));
+        for t in (30..1000).step_by(50) {
+            x[t] += 20.0;
+        }
+        let x = Array1::from(x);
+        for weight_function in [
+            RobustWeightFunction::Huber,
+            RobustWeightFunction::Bisquare,
+            RobustWeightFunction::Andrews,
+            RobustWeightFunction::Hampel,
+        ] {
+            for scale_method in [
+                RobustScaleMethod::MAD,
+                RobustScaleMethod::Qn,
+                RobustScaleMethod::Sn,
+            ] {
+                let options = RobustEstimationOptions {
+                    weight_function,
+                    scale_method,
+                    ..RobustEstimationOptions::default()
+                };
+                let result = robust_ar_estimation(&x, 2, Some(options)).expect("robust AR");
+                let a = &result.ar_coefficients;
+                assert!(
+                    (a[1] + 1.2).abs() < 0.07 && (a[2] - 0.5).abs() < 0.07,
+                    "{a}"
+                );
+                let planted: Vec<usize> = (30..1000).step_by(50).collect();
+                assert_eq!(result.outlier_indices, planted);
+                assert!(result.iterations_needed < 100);
+            }
+        }
+    }
 }

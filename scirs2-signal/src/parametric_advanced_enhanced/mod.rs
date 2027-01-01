@@ -207,27 +207,9 @@ mod tests {
             ma_order: 0,
             ..Default::default()
         };
-        // Robust parametric estimation can have deep numerical stability issues
-        // Use std::panic::catch_unwind to handle internal panics
-        let result = std::panic::catch_unwind(|| {
-            robust_parametric_spectral_estimation(&signal, 1, 0, &config)
-        });
-
-        if result.is_err() {
-            // Panic occurred during computation - this is a known limitation
-            return;
-        }
-
-        let estimation_result = result.expect("Operation failed");
-        if estimation_result.is_err() {
-            // Computation returned an error - also a known limitation
-            return;
-        }
-
-        // If we get here, everything worked
-        assert!(estimation_result.is_ok());
-
-        let robust_result = estimation_result.expect("Operation failed");
+        let robust_result = robust_parametric_spectral_estimation(&signal, 1, 0, &config)
+            .expect("Operation failed");
+        assert!(robust_result.outliers[64]);
         assert_eq!(robust_result.ar_coeffs.len(), 2); // AR(1) has 2 coefficients
         assert_eq!(robust_result.ma_coeffs.len(), 1); // MA(0) has 1 coefficient
         assert!(robust_result.robust_scale > 0.0);

@@ -4,7 +4,7 @@
 //! non-stationarities using sliding windows and exponential forgetting.
 
 use super::types::*;
-use super::utils::{compute_ar_psd, generate_frequency_grid};
+use super::utils::{compute_ar_psd, generate_frequency_grid, weighted_burg};
 use crate::error::{SignalError, SignalResult};
 use scirs2_core::ndarray::{Array1, Array2};
 use scirs2_core::validation::check_positive;
@@ -47,6 +47,7 @@ pub fn adaptive_ar_spectral_estimation(
 
     let mut time_centers = Vec::new();
     let mut ar_coefficients = Vec::new();
+    let mut error_variance = Vec::new();
     let mut orders = Vec::new();
     let mut spectral_estimates = Vec::new();
     let mut convergence_info = Vec::new();
@@ -63,11 +64,7 @@ pub fn adaptive_ar_spectral_estimation(
         let time_center = (start + end) as f64 / (2.0 * n as f64);
 
         // Adaptive order selection for this window
-        let optimal_order = if config.order_selection == OrderSelectionCriterion::AIC {
-            select_optimal_order_adaptive(window_signal, config)?
-        } else {
-            initial_order.min(config.max_order)
-        };
+        let optimal_order = select_optimal_order_adaptive(window_signal, config)?;
 
         // Estimate AR parameters for this window
         let ar_result = estimate_ar_with_forgetting(
@@ -81,6 +78,7 @@ pub fn adaptive_ar_spectral_estimation(
         let freqs = generate_frequency_grid(512, 1.0);
         let psd = compute_ar_psd(&ar_result.coeffs, ar_result.noise_variance, &freqs)?;
 
+        error_variance.push(ar_result.noise_variance);
         time_centers.push(time_center);
         ar_coefficients.push(ar_result.coeffs);
         orders.push(optimal_order);
@@ -120,7 +118,7 @@ pub fn adaptive_ar_spectral_estimation(
         ar_coeffs_time,
         orders: Array1::from_vec(orders),
         time_vector: Array1::from_vec(time_centers),
-        error_variance: Array1::ones(num_times), // Simplified for now
+        error_variance: Array1::from_vec(error_variance),
         spectral_estimates: spectral_matrix,
         frequencies: Array1::from_vec(generate_frequency_grid(num_freqs, 1.0)),
         convergence_info,
@@ -132,6 +130,7 @@ fn select_optimal_order_adaptive(signal: &[f64], config: &AdaptiveARConfig) -> S
     let signal_array = Array1::from_vec(signal.to_vec());
     let mut best_order = config.initial_order;
     let mut best_criterion = f64::INFINITY;
+    let mut inverse_sum = 0.0;
 
     for order in config.initial_order..=config.max_order.min(signal.len() / 10) {
         // Estimate AR model for this order
@@ -147,9 +146,11 @@ fn select_optimal_order_adaptive(signal: &[f64], config: &AdaptiveARConfig) -> S
                     OrderSelectionCriterion::FPE => {
                         variance * (n + order as f64) / (n - order as f64)
                     }
+                    // Parzen's criterion
                     OrderSelectionCriterion::CAT => {
-                        // Combined criterion (simplified)
-                        -2.0 * log_likelihood + 2.0 * order as f64 + order as f64 * n.ln()
+                        let inverse = (n - order as f64) / (n * variance);
+                        inverse_sum += inverse;
+                        inverse_sum / n - inverse
                     }
                 };
 
@@ -225,84 +226,7 @@ fn estimate_weighted_ar(
         weights /= weight_sum;
     }
 
-    // Use weighted version of Burg method
-    estimate_weighted_burg(signal, order, &weights)
-}
-
-/// Weighted Burg method implementation
-fn estimate_weighted_burg(
-    signal: &Array1<f64>,
-    order: usize,
-    weights: &Array1<f64>,
-) -> SignalResult<(Array1<f64>, f64)> {
-    let n = signal.len();
-    let mut ar_coeffs = Array1::zeros(order + 1);
-    ar_coeffs[0] = 1.0;
-
-    // Initialize forward and backward prediction errors
-    let mut forward_errors = signal.clone();
-    let mut backward_errors = signal.clone();
-
-    // Compute weighted variance
-    let weighted_mean = (signal * weights).sum();
-    let mut variance = (signal.mapv(|x| x * x) * weights).sum() - weighted_mean.powi(2);
-
-    for m in 1..=order {
-        // Compute weighted reflection coefficient
-        let mut numerator = 0.0;
-        let mut denominator = 0.0;
-
-        for i in 0..n - m {
-            let weight = weights[i];
-            numerator -= 2.0 * weight * forward_errors[i] * backward_errors[i + 1];
-            denominator += weight * (forward_errors[i].powi(2) + backward_errors[i + 1].powi(2));
-        }
-
-        if denominator.abs() < 1e-12 {
-            return Err(SignalError::ComputationError(
-                "Weighted Burg method: denominator too small".to_string(),
-            ));
-        }
-
-        let reflection_coeff = numerator / denominator;
-
-        // Check stability
-        if reflection_coeff.abs() >= 1.0 {
-            break;
-        }
-
-        // Update AR coefficients using Levinson-Durbin recursion
-        let mut new_ar_coeffs = ar_coeffs.clone();
-        for k in 1..m {
-            new_ar_coeffs[k] = ar_coeffs[k] + reflection_coeff * ar_coeffs[m - k];
-        }
-        new_ar_coeffs[m] = reflection_coeff;
-        ar_coeffs = new_ar_coeffs;
-
-        // Update prediction errors
-        let mut new_forward_errors = Array1::zeros(n);
-        let mut new_backward_errors = Array1::zeros(n);
-
-        for i in 0..n - m {
-            new_forward_errors[i] = forward_errors[i] + reflection_coeff * backward_errors[i + 1];
-            new_backward_errors[i + 1] =
-                backward_errors[i + 1] + reflection_coeff * forward_errors[i];
-        }
-
-        forward_errors = new_forward_errors;
-        backward_errors = new_backward_errors;
-
-        // Update variance estimate
-        variance *= 1.0 - reflection_coeff.powi(2);
-
-        if variance <= 0.0 {
-            return Err(SignalError::ComputationError(
-                "Weighted Burg method: negative variance estimate".to_string(),
-            ));
-        }
-    }
-
-    Ok((ar_coeffs, variance))
+    weighted_burg(signal, &weights, order)
 }
 
 #[cfg(test)]
@@ -373,7 +297,7 @@ mod tests {
         let signal = Array1::from_vec(vec![1.0, 2.0, 1.5, 2.5, 1.8, 2.2, 1.7, 2.3]);
         let weights = Array1::from_vec(vec![0.1, 0.1, 0.1, 0.1, 0.2, 0.2, 0.15, 0.05]);
 
-        let result = estimate_weighted_burg(&signal, 2, &weights);
+        let result = weighted_burg(&signal, &weights, 2);
         assert!(result.is_ok());
 
         let (ar_coeffs, variance) = result.expect("Operation failed");

@@ -138,6 +138,17 @@ pub fn estimate_var_model(
 
     checkshape(data, &[n_vars, n_obs], "data")?;
 
+    if n_vars == 0 || order == 0 {
+        return Err(SignalError::ValueError(
+            "A VAR model needs variables and a positive order".to_string(),
+        ));
+    }
+    if n_obs <= order * (n_vars + 1) {
+        return Err(SignalError::ValueError(
+            "Insufficient observations for VAR model".to_string(),
+        ));
+    }
+
     // Check for finite values
     for i in 0..n_vars {
         for j in 0..n_obs {
@@ -204,8 +215,10 @@ pub fn estimate_var_model(
     })
 }
 
-/// Estimate VAR coefficients using regularized least squares
-#[allow(dead_code)]
+/// Coefficients with a row per variable and a column per regressor
+///
+/// The penalties are `lambda` times the sum of squares (ridge), twice the sum of absolute values (lasso), the mean
+/// of both (elastic net), or the sum of squares of the second differences along the regressors (Tikhonov).
 fn estimate_var_coefficients(
     y: &Array2<f64>,
     x: &Array2<f64>,
@@ -226,11 +239,11 @@ fn estimate_var_coefficients(
             }
 
             let xty = x.dot(&y.t());
-            solve_linear_system(&xtx, &xty)
+            Ok(solve_linear_system(&xtx, &xty)?.reversed_axes())
         }
         RegularizationMethod::Lasso => {
             // LASSO regression using coordinate descent
-            estimate_lasso_coefficients(y, x, lambda)
+            estimate_elastic_net_coefficients(y, x, lambda, 1.0)
         }
         RegularizationMethod::ElasticNet => {
             // Elastic net: combine L1 and L2 penalties
@@ -242,69 +255,6 @@ fn estimate_var_coefficients(
             estimate_tikhonov_coefficients(y, x, lambda)
         }
     }
-}
-
-/// LASSO estimation using coordinate descent
-#[allow(dead_code)]
-fn estimate_lasso_coefficients(
-    y: &Array2<f64>,
-    x: &Array2<f64>,
-    lambda: f64,
-) -> SignalResult<Array2<f64>> {
-    let (n_vars, _) = y.dim();
-    let (n_regressors, n_obs) = x.dim();
-
-    let mut coeffs = Array2::zeros((n_vars, n_regressors));
-    let max_iter = 1000;
-    let tolerance = 1e-6;
-
-    // Coordinate descent for each equation
-    for eq in 0..n_vars {
-        let y_eq = y.row(eq);
-        let mut beta = Array1::<f64>::zeros(n_regressors);
-
-        for _iter in 0..max_iter {
-            let old_beta = beta.clone();
-
-            for j in 0..n_regressors {
-                // Compute partial residual
-                let mut partial_residual = 0.0;
-                for i in 0..n_obs {
-                    let mut pred = 0.0;
-                    for k in 0..n_regressors {
-                        if k != j {
-                            pred += beta[k] * x[[k, i]];
-                        }
-                    }
-                    partial_residual += x[[j, i]] * (y_eq[i] - pred);
-                }
-
-                // Compute x_j^T x_j
-                let xtx_jj: f64 = x.row(j).iter().map(|&xi| xi * xi).sum::<f64>();
-
-                // Soft thresholding
-                beta[j] = soft_threshold(partial_residual, lambda) / xtx_jj;
-            }
-
-            // Check convergence
-            let change: f64 = beta
-                .iter()
-                .zip(old_beta.iter())
-                .map(|(&new, &old)| (new - old).abs())
-                .sum();
-
-            if change < tolerance {
-                break;
-            }
-        }
-
-        // Store coefficients for this equation
-        for j in 0..n_regressors {
-            coeffs[[eq, j]] = beta[j];
-        }
-    }
-
-    Ok(coeffs)
 }
 
 /// Soft thresholding operator for LASSO
@@ -330,57 +280,34 @@ fn estimate_elastic_net_coefficients(
     let l1_lambda = alpha * lambda;
     let l2_lambda = (1.0 - alpha) * lambda;
 
-    let (n_vars, _) = y.dim();
-    let (n_regressors, n_obs) = x.dim();
-
+    let gram = x.dot(&x.t());
+    let right = x.dot(&y.t());
+    let (n_regressors, n_vars) = right.dim();
     let mut coeffs = Array2::zeros((n_vars, n_regressors));
-    let max_iter = 1000;
-    let tolerance = 1e-6;
-
-    // Coordinate descent with elastic net penalty
     for eq in 0..n_vars {
-        let y_eq = y.row(eq);
+        // Products of the regressors with the residual, updated with each coordinate
+        let mut rest = right.column(eq).to_owned();
         let mut beta = Array1::<f64>::zeros(n_regressors);
-
-        for _iter in 0..max_iter {
-            let old_beta = beta.clone();
-
+        for _ in 0..100_000 {
+            let mut largest = 0.0_f64;
             for j in 0..n_regressors {
-                // Compute partial residual
-                let mut partial_residual = 0.0;
-                for i in 0..n_obs {
-                    let mut pred = 0.0;
-                    for k in 0..n_regressors {
-                        if k != j {
-                            pred += beta[k] * x[[k, i]];
-                        }
-                    }
-                    partial_residual += x[[j, i]] * (y_eq[i] - pred);
+                if gram[[j, j]] <= 0.0 {
+                    continue;
                 }
-
-                // Compute x_j^T x_j + L2 penalty
-                let xtx_jj: f64 = x.row(j).iter().map(|&xi| xi * xi).sum::<f64>() + l2_lambda;
-
-                // Soft thresholding with L1 penalty
-                beta[j] = soft_threshold(partial_residual, l1_lambda) / xtx_jj;
+                let target = rest[j] + gram[[j, j]] * beta[j];
+                let new = soft_threshold(target, l1_lambda) / (gram[[j, j]] + l2_lambda);
+                let change = new - beta[j];
+                if change != 0.0 {
+                    rest.scaled_add(-change, &gram.column(j));
+                    beta[j] = new;
+                }
+                largest = largest.max(change.abs() * gram[[j, j]].sqrt());
             }
-
-            // Check convergence
-            let change: f64 = beta
-                .iter()
-                .zip(old_beta.iter())
-                .map(|(&new, &old)| (new - old).abs())
-                .sum();
-
-            if change < tolerance {
+            if largest * largest <= 1e-24 * y.row(eq).dot(&y.row(eq)) {
                 break;
             }
         }
-
-        // Store coefficients
-        for j in 0..n_regressors {
-            coeffs[[eq, j]] = beta[j];
-        }
+        coeffs.row_mut(eq).assign(&beta);
     }
 
     Ok(coeffs)
@@ -393,11 +320,11 @@ fn estimate_tikhonov_coefficients(
     x: &Array2<f64>,
     lambda: f64,
 ) -> SignalResult<Array2<f64>> {
-    let (_, n_regressors) = x.dim();
+    let (n_regressors, _) = x.dim();
 
     // Create smoothness penalty matrix (second-order differences)
     let mut penalty_matrix = Array2::zeros((n_regressors, n_regressors));
-    for i in 1..n_regressors - 1 {
+    for i in 1..n_regressors.saturating_sub(1) {
         penalty_matrix[[i, i - 1]] = 1.0;
         penalty_matrix[[i, i]] = -2.0;
         penalty_matrix[[i, i + 1]] = 1.0;
@@ -414,7 +341,7 @@ fn estimate_tikhonov_coefficients(
     }
 
     let xty = x.dot(&y.t());
-    solve_linear_system(&xtx, &xty)
+    Ok(solve_linear_system(&xtx, &xty)?.reversed_axes())
 }
 
 /// Compute VAR residuals
@@ -461,14 +388,14 @@ fn compute_covariance_matrix(residuals: &Array2<f64>) -> SignalResult<Array2<f64
     let (n_vars, n_obs) = residuals.dim();
     let mut cov_matrix = Array2::zeros((n_vars, n_vars));
 
-    // Compute sample covariance
+    // Maximum of the likelihood
     for i in 0..n_vars {
         for j in 0..n_vars {
             let mut cov = 0.0;
             for t in 0..n_obs {
                 cov += residuals[[i, t]] * residuals[[j, t]];
             }
-            cov_matrix[[i, j]] = cov / (n_obs - 1) as f64;
+            cov_matrix[[i, j]] = cov / n_obs as f64;
         }
     }
 
@@ -918,13 +845,13 @@ mod tests {
         let ridge_result = estimate_var_coefficients(&y, &x, RegularizationMethod::Ridge, 0.1)
             .expect("Operation failed");
 
-        assert_eq!(ridge_result.dim(), (n_regressors, 2));
+        assert_eq!(ridge_result.dim(), (2, n_regressors));
 
         // Test LASSO regression
         let lasso_result = estimate_var_coefficients(&y, &x, RegularizationMethod::Lasso, 0.1)
             .expect("Operation failed");
 
-        assert_eq!(lasso_result.dim(), (2, n_regressors)); // LASSO returns different shape than Ridge
+        assert_eq!(lasso_result.dim(), (2, n_regressors));
     }
 
     #[test]
@@ -1043,6 +970,133 @@ mod tests {
                     "A*A^-1 != I at ({i},{j}): {}",
                     identity[[i, j]]
                 );
+            }
+        }
+    }
+
+    /// References: `statsmodels.tsa.api.VAR(x).fit(2, trend="n")`, and the normal equations in NumPy for the penalty
+    /// 50
+    #[test]
+    fn var_coefficients_and_likelihood() {
+        let n = 400;
+        let e = [5, 6].map(|seed| crate::prediction_error::tests::noise(n, seed));
+        let lags = [[[0.5, -0.3], [0.2, 0.4]], [[0.1, 0.25], [-0.2, 0.3]]];
+        let mut x = Array2::<f64>::zeros((2, n));
+        for t in 0..n {
+            for i in 0..2 {
+                let mut value = e[i][t];
+                for (lag, a) in lags.iter().enumerate().take_while(|(lag, _)| *lag < t) {
+                    value += a[i][0] * x[[0, t - lag - 1]] + a[i][1] * x[[1, t - lag - 1]];
+                }
+                x[[i, t]] = value;
+            }
+        }
+        let fit = |method, strength| {
+            let config = AdvancedParametricConfig {
+                regularization_method: method,
+                regularization_strength: strength,
+                ..AdvancedParametricConfig::default()
+            };
+            let model = estimate_var_model(&x, 2, &config).expect("VAR");
+            // For each variable, the coefficients of all regressors
+            let rows: Vec<f64> = (0..2)
+                .flat_map(|i| (0..4).map(move |k| (k / 2, i, k % 2)))
+                .map(|(lag, i, j)| model.ar_matrices[lag][[i, j]])
+                .collect();
+            (rows, model)
+        };
+        let close = |found: &[f64], expected: &[f64]| {
+            assert_eq!(found.len(), expected.len());
+            for (f, e) in found.iter().zip(expected) {
+                assert!((f - e).abs() < 1e-10, "{found:?} {expected:?}");
+            }
+        };
+        let free = [
+            0.4678655592962619,
+            -0.3364378401255933,
+            0.2350005806193904,
+            0.3927104754116316,
+            0.1689442231502944,
+            0.31271584275310454,
+            -0.16548419471539066,
+            0.2832009134410712,
+        ];
+        // By lag, equation, variable
+        let by_row = [0, 1, 4, 5, 2, 3, 6, 7].map(|k: usize| free[k]);
+        for method in [
+            RegularizationMethod::Ridge,
+            RegularizationMethod::Lasso,
+            RegularizationMethod::ElasticNet,
+            RegularizationMethod::Tikhonov,
+        ] {
+            let (rows, model) = fit(method, 0.0);
+            close(&rows, &by_row);
+            let covariance: Vec<f64> = model.innovation_cov.iter().copied().collect();
+            close(
+                &covariance,
+                &[
+                    0.0825818272730976,
+                    0.00829855339109455,
+                    0.00829855339109455,
+                    0.07984326365191786,
+                ],
+            );
+            let likelihood = model.log_likelihood.expect("likelihood");
+            assert!(
+                (likelihood - -128.0762888373215).abs() < 1e-8,
+                "{likelihood}"
+            );
+        }
+        close(
+            &fit(RegularizationMethod::Ridge, 50.0).0,
+            &[
+                0.2197121120519138,
+                -0.08798977216076637,
+                0.13838822021499,
+                0.08220381348477425,
+                0.09037518416236756,
+                0.22486313126736152,
+                -0.025557148138098708,
+                0.17633856573124013,
+            ],
+        );
+        close(
+            &fit(RegularizationMethod::Tikhonov, 50.0).0,
+            &[
+                0.2952188238653086,
+                0.11545165490614713,
+                0.08008002029312815,
+                0.05397504326189747,
+                0.14095533881561245,
+                0.1748129275948946,
+                0.1648419486896003,
+                0.2561992769577365,
+            ],
+        );
+
+        // Conditions of the minimum of the lasso and of the elastic net
+        for (method, l1, l2) in [
+            (RegularizationMethod::Lasso, 4.0, 0.0),
+            (RegularizationMethod::ElasticNet, 2.0, 2.0),
+        ] {
+            let (rows, _) = fit(method, 4.0);
+            assert!(rows.iter().any(|b| *b != 0.0));
+            for i in 0..2 {
+                for k in 0..4 {
+                    let at = |k: usize, t: usize| x[[k % 2, t - 1 - k / 2]];
+                    let gradient: f64 = (2..n)
+                        .map(|t| {
+                            let past: f64 = (0..4).map(|m| rows[4 * i + m] * at(m, t)).sum();
+                            at(k, t) * (x[[i, t]] - past)
+                        })
+                        .sum();
+                    let b = rows[4 * i + k];
+                    if b == 0.0 {
+                        assert!(gradient.abs() <= l1 + 1e-8);
+                    } else {
+                        assert!((gradient - l1 * b.signum() - l2 * b).abs() < 1e-8);
+                    }
+                }
             }
         }
     }

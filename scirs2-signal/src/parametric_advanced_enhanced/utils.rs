@@ -166,12 +166,9 @@ pub fn compute_ar_residuals(
     let ar_order = ar_coeffs.len() - 1;
     let mut residuals = Array1::zeros(n);
 
+    // ar_coeffs = [1, a1, ...]: the prediction is -a1 x(t-1) - ...
     for t in ar_order..n {
-        let mut prediction = 0.0;
-        for i in 1..=ar_order {
-            prediction += ar_coeffs[i] * signal[t - i];
-        }
-        residuals[t] = signal[t] - prediction;
+        residuals[t] = (0..=ar_order).map(|i| ar_coeffs[i] * signal[t - i]).sum();
     }
 
     Ok(residuals)
@@ -187,28 +184,13 @@ pub fn compute_arma_residuals(
     let ar_order = ar_coeffs.len() - 1;
     let ma_order = ma_coeffs.len() - 1;
 
-    let mut residuals = Array1::zeros(n);
-    let mut innovations = Array1::zeros(n);
-
+    let mut residuals = Array1::<f64>::zeros(n);
     for t in ar_order.max(ma_order)..n {
-        // AR component
-        let mut ar_prediction = 0.0;
-        for i in 1..=ar_order {
-            if t >= i {
-                ar_prediction += ar_coeffs[i] * signal[t - i];
-            }
-        }
-
-        // MA component
-        let mut ma_prediction = 0.0;
-        for i in 1..=ma_order {
-            if t >= i {
-                ma_prediction += ma_coeffs[i] * innovations[t - i];
-            }
-        }
-
-        innovations[t] = signal[t] - ar_prediction - ma_prediction;
-        residuals[t] = innovations[t];
+        let output: f64 = (0..=ar_order).map(|i| ar_coeffs[i] * signal[t - i]).sum();
+        let noise: f64 = (1..=ma_order)
+            .map(|i| ma_coeffs[i] * residuals[t - i])
+            .sum();
+        residuals[t] = output - noise;
     }
 
     Ok(residuals)
@@ -232,19 +214,20 @@ pub fn compute_comprehensive_diagnostics(
     // Estimate condition number
     let condition_number = estimate_condition_number(ar_coeffs, ma_coeffs)?;
 
-    // Compute log-likelihood
-    let log_likelihood = -0.5 * n * (noise_variance.ln() + 2.0 * PI.ln())
+    // Likelihood of normal errors
+    let log_likelihood = -0.5 * n * (noise_variance.ln() + (2.0 * PI).ln())
         - 0.5 * residuals.mapv(|r| r * r).sum() / noise_variance;
 
-    // Information criteria
-    let aic = -2.0 * log_likelihood + 2.0 * (p + q) as f64;
-    let bic = -2.0 * log_likelihood + (p + q) as f64 * n.ln();
+    // The variance of the noise is a parameter as well
+    let parameters = (p + q + 1) as f64;
+    let aic = -2.0 * log_likelihood + 2.0 * parameters;
+    let bic = -2.0 * log_likelihood + parameters * n.ln();
 
-    // Prediction error variance (simplified)
-    let prediction_error_variance = residuals.var(0.0);
-
-    // Ljung-Box test p-value (simplified)
-    let ljung_box_p_value = compute_ljung_box_test(residuals, (n / 10.0) as usize);
+    // The first residuals are 0 for want of samples before them
+    let used: Vec<f64> = residuals.iter().skip(p.max(q)).copied().collect();
+    let prediction_error_variance =
+        used.iter().map(|r| r * r).sum::<f64>() / used.len().max(1) as f64;
+    let ljung_box_p_value = compute_ljung_box_test(&used, p + q);
 
     Ok(ModelDiagnostics {
         is_stable,
@@ -257,29 +240,21 @@ pub fn compute_comprehensive_diagnostics(
     })
 }
 
-/// Compute basic model diagnostics
+/// Diagnostics without the signal: the likelihood and the criteria from it are NaN
 pub fn compute_basic_diagnostics(
     ar_coeffs: &Array1<f64>,
     ma_coeffs: &Array1<f64>,
     noise_variance: f64,
 ) -> SignalResult<ModelDiagnostics> {
-    let p = ar_coeffs.len() - 1;
-    let q = ma_coeffs.len() - 1;
-
     let is_stable = check_ar_stability(ar_coeffs)?;
     let condition_number = estimate_condition_number(ar_coeffs, ma_coeffs)?;
-
-    // Simplified criteria (no data available)
-    let log_likelihood = -100.0; // Placeholder
-    let aic = 2.0 * (p + q) as f64;
-    let bic = (p + q) as f64 * 100.0_f64.ln();
 
     Ok(ModelDiagnostics {
         is_stable,
         condition_number,
-        aic,
-        bic,
-        log_likelihood,
+        aic: f64::NAN,
+        bic: f64::NAN,
+        log_likelihood: f64::NAN,
         prediction_error_variance: noise_variance,
         ljung_box_p_value: None,
     })
@@ -287,49 +262,62 @@ pub fn compute_basic_diagnostics(
 
 /// Check AR model stability by examining roots
 fn check_ar_stability(ar_coeffs: &Array1<f64>) -> SignalResult<bool> {
-    if ar_coeffs.len() <= 1 {
-        return Ok(true);
-    }
-
-    // For simplicity, check if any AR coefficient has magnitude >= 1
-    // In practice, we would find polynomial roots and check unit circle
-    for &coeff in ar_coeffs.iter().skip(1) {
-        if coeff.abs() >= 0.99 {
-            return Ok(false);
-        }
-    }
-
-    Ok(true)
+    Ok(crate::prediction_error::is_stable(&ar_coeffs.to_vec()))
 }
 
-/// Estimate condition number of coefficient matrix
+/// Condition number of large autocorrelation matrices of the process
+///
+/// By Szegő's theorem it tends to the ratio of the largest and the smallest value of the spectrum
+/// `|B / A|^2` (Grenander and Szegő, Toeplitz Forms and Their Applications).
 pub fn estimate_condition_number(
     ar_coeffs: &Array1<f64>,
-    _ma_coeffs: &Array1<f64>,
+    ma_coeffs: &Array1<f64>,
 ) -> SignalResult<f64> {
-    // Simplified condition number estimate based on AR coefficients
-    let max_coeff = ar_coeffs
-        .iter()
-        .skip(1)
-        .fold(0.0f64, |acc, &x| acc.max(x.abs()));
-    let min_coeff = ar_coeffs
-        .iter()
-        .skip(1)
-        .fold(1.0f64, |acc, &x| acc.min(x.abs()));
-
-    if min_coeff > 0.0 {
-        Ok(max_coeff / min_coeff)
-    } else {
-        Ok(1e6) // Large condition number for singular case
+    const POINTS: usize = 2048;
+    let power = |polynomial: &Array1<f64>, angle: f64| {
+        let (mut re, mut im) = (0.0, 0.0);
+        for (k, c) in polynomial.iter().enumerate() {
+            let (sin, cos) = (angle * k as f64).sin_cos();
+            re += c * cos;
+            im += c * sin;
+        }
+        re * re + im * im
+    };
+    let (mut low, mut high) = (f64::INFINITY, 0.0_f64);
+    for k in 0..=POINTS {
+        let angle = PI * k as f64 / POINTS as f64;
+        let value = power(ma_coeffs, angle) / power(ar_coeffs, angle);
+        low = low.min(value);
+        high = high.max(value);
     }
+    Ok(if low > 0.0 { high / low } else { f64::INFINITY })
 }
 
-/// Compute Ljung-Box test p-value (simplified)
-fn compute_ljung_box_test(_residuals: &Array1<f64>, _maxlag: usize) -> Option<f64> {
-    // Simplified implementation - return None for now
-    // In practice, this would compute the Ljung-Box Q statistic
-    // and return the corresponding p-value from chi-squared distribution
-    None
+/// p-value of the Ljung-Box test for the residuals of a model with `parameters` coefficients
+///
+/// It uses ten lags, or more for models with more than five coefficients.
+fn compute_ljung_box_test(residuals: &[f64], parameters: usize) -> Option<f64> {
+    let n = residuals.len();
+    let lags = (2 * parameters).max(10).min(n / 4);
+    let power: f64 = residuals.iter().map(|r| r * r).sum();
+    if lags <= parameters || power <= 0.0 {
+        return None;
+    }
+    let sum: f64 = (1..=lags)
+        .map(|k| {
+            let product: f64 = residuals[k..]
+                .iter()
+                .zip(residuals)
+                .map(|(a, b)| a * b)
+                .sum();
+            (product / power).powi(2) / (n - k) as f64
+        })
+        .sum();
+    let statistic = (n * (n + 2)) as f64 * sum;
+    Some(scirs2_core::numeric::gammainc::chi2_sf(
+        statistic,
+        (lags - parameters) as f64,
+    ))
 }
 
 /// Estimate memory usage for ARMA computation
@@ -343,6 +331,64 @@ pub fn estimate_memory_usage(n: usize, ar_order: usize, ma_order: usize) -> f64 
 
     let total_bytes = signal_size + ar_size + ma_size + residuals_size + working_memory;
     total_bytes as f64 / (1024.0 * 1024.0)
+}
+
+/// AR model by Burg's method with a weight for each predicted sample
+///
+/// Returns the coefficients `[1, a1, ...]` and the variance of the errors. With equal weights these are the
+/// values of [`crate::parametric::burg_method`].
+pub(super) fn weighted_burg(
+    signal: &Array1<f64>,
+    weights: &Array1<f64>,
+    order: usize,
+) -> SignalResult<(Array1<f64>, f64)> {
+    let n = signal.len();
+    if order >= n || weights.len() != n {
+        return Err(SignalError::ValueError(format!(
+            "{n} samples with {} weights for a model of the order {order}",
+            weights.len()
+        )));
+    }
+    let mut coefficients = vec![1.0];
+    let (mut forward, mut backward) = (signal.to_vec(), signal.to_vec());
+    let total = weights.sum();
+    let mut variance = signal
+        .iter()
+        .zip(weights)
+        .map(|(x, w)| w * x * x)
+        .sum::<f64>()
+        / total;
+    for m in 1..=order {
+        // The error of the backward prediction belongs to the sample m steps before
+        let (mut numerator, mut denominator) = (0.0, 0.0);
+        for t in m..n {
+            let (f, b) = (forward[t], backward[t - m]);
+            numerator -= 2.0 * weights[t] * f * b;
+            denominator += weights[t] * (f * f + b * b);
+        }
+        if !(denominator > 0.0) {
+            return Err(SignalError::ComputationError(
+                "Weighted Burg method: the signal is predicted without error".to_string(),
+            ));
+        }
+        let reflection = numerator / denominator;
+        for t in m..n {
+            let (f, b) = (forward[t], backward[t - m]);
+            forward[t] = f + reflection * b;
+            backward[t - m] = b + reflection * f;
+        }
+        coefficients.push(0.0);
+        coefficients = (0..=m)
+            .map(|k| coefficients[k] + reflection * coefficients[m - k])
+            .collect();
+        variance *= 1.0 - reflection * reflection;
+    }
+    if !(variance > 0.0) {
+        return Err(SignalError::ComputationError(
+            "Weighted Burg method: the signal is predicted without error".to_string(),
+        ));
+    }
+    Ok((Array1::from(coefficients), variance))
 }
 
 /// Compute autocorrelation function

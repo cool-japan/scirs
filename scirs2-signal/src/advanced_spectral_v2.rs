@@ -750,211 +750,43 @@ fn hannan_rissanen_improved(
     ))
 }
 
-/// Innovation algorithm with Aitken acceleration
+/// Likelihood from the innovations, for the deviations from the mean
 fn innovation_accelerated(
     signal: &Array1<f64>,
     config: &ARMASpectralConfig,
 ) -> SignalResult<(Array1<f64>, Array1<f64>, f64, bool, usize, Option<f64>)> {
-    let n = signal.len();
-    let p = config.ar_order;
-    let q = config.ma_order;
+    let mean = signal.iter().sum::<f64>() / signal.len() as f64;
+    likelihood(&signal.mapv(|x| x - mean), config)
+}
 
-    // Center the signal
-    let mean = signal.iter().sum::<f64>() / n as f64;
-    let centered = signal.mapv(|x| x - mean);
-
-    // Initialize parameters
-    let mut ar_coeffs = Array1::zeros(p + 1);
-    ar_coeffs[0] = 1.0;
-
-    let mut ma_coeffs = Array1::zeros(q + 1);
-    ma_coeffs[0] = 1.0;
-
-    let mut prev_variance = f64::INFINITY;
-    let mut converged = false;
-    let mut iterations = 0;
-
-    // Aitken acceleration storage
-    let mut var_history = Vec::with_capacity(3);
-
-    for iter in 0..config.max_iterations {
-        iterations = iter + 1;
-
-        // E-step: Compute innovations
-        let innovations = compute_arma_residuals(&centered, &ar_coeffs, &ma_coeffs)?;
-
-        // M-step: Update AR coefficients
-        if p > 0 {
-            let mut r_matrix = Array2::zeros((p, p));
-            let mut r_vec = Array1::zeros(p);
-
-            for i in 0..p {
-                for j in 0..p {
-                    let mut sum = 0.0;
-                    for t in p.max(q)..n {
-                        sum += centered[t - i - 1] * centered[t - j - 1];
-                    }
-                    r_matrix[[i, j]] = sum;
-                }
-
-                let mut sum = 0.0;
-                for t in p.max(q)..n {
-                    sum += centered[t - i - 1] * centered[t];
-                }
-                r_vec[i] = sum;
-            }
-
-            if let Ok(ar_params) = solve_linear_system_stable(&r_matrix, &r_vec) {
-                for i in 0..p {
-                    ar_coeffs[i + 1] = -ar_params[i];
-                }
-            }
-        }
-
-        // Update MA coefficients
-        if q > 0 {
-            let mut m_matrix = Array2::zeros((q, q));
-            let mut m_vec = Array1::zeros(q);
-
-            for i in 0..q {
-                for j in 0..q {
-                    let mut sum = 0.0;
-                    for t in p.max(q)..n {
-                        if t > i && t > j {
-                            sum += innovations[t - i - 1] * innovations[t - j - 1];
-                        }
-                    }
-                    m_matrix[[i, j]] = sum;
-                }
-
-                let mut sum = 0.0;
-                for t in p.max(q)..n {
-                    if t > i {
-                        sum += innovations[t - i - 1] * centered[t];
-                    }
-                }
-                m_vec[i] = sum;
-            }
-
-            if let Ok(ma_params) = solve_linear_system_stable(&m_matrix, &m_vec) {
-                for i in 0..q {
-                    ma_coeffs[i + 1] = ma_params[i];
-                }
-            }
-        }
-
-        // Compute current variance
-        let residuals = compute_arma_residuals(&centered, &ar_coeffs, &ma_coeffs)?;
-        let variance =
-            residuals.iter().skip(p.max(q)).map(|&r| r * r).sum::<f64>() / (n - p.max(q)) as f64;
-
-        // Aitken acceleration
-        var_history.push(variance);
-        if var_history.len() >= 3 {
-            let v0 = var_history[var_history.len() - 3];
-            let v1 = var_history[var_history.len() - 2];
-            let v2 = var_history[var_history.len() - 1];
-
-            let denom = v2 - 2.0 * v1 + v0;
-            if denom.abs() > 1e-15 {
-                let _accelerated = v2 - (v2 - v1).powi(2) / denom;
-            }
-        }
-
-        // Check convergence
-        if (variance - prev_variance).abs() < config.tolerance {
-            converged = true;
-            prev_variance = variance;
-            break;
-        }
-
-        prev_variance = variance;
-    }
-
-    // Compute log-likelihood
-    let log_likelihood = -0.5 * (n - p.max(q)) as f64 * (1.0 + (2.0 * PI * prev_variance).ln());
-
+/// Maximum of the exact likelihood of a stationary process with normal innovations and the mean 0
+fn likelihood(
+    signal: &Array1<f64>,
+    config: &ARMASpectralConfig,
+) -> SignalResult<(Array1<f64>, Array1<f64>, f64, bool, usize, Option<f64>)> {
+    let fit = crate::prediction_error::fit_arma(
+        &signal.to_vec(),
+        config.ar_order,
+        config.ma_order,
+        config.max_iterations,
+        config.tolerance,
+    )?;
     Ok((
-        ar_coeffs,
-        ma_coeffs,
-        prev_variance,
-        converged,
-        iterations,
-        Some(log_likelihood),
+        Array1::from(fit.ar),
+        Array1::from(fit.ma),
+        fit.variance,
+        fit.converged,
+        fit.iterations,
+        Some(fit.log_likelihood),
     ))
 }
 
-/// Maximum likelihood estimation with gradient descent
+/// Maximum likelihood estimation
 fn maximum_likelihood_gradient(
     signal: &Array1<f64>,
     config: &ARMASpectralConfig,
 ) -> SignalResult<(Array1<f64>, Array1<f64>, f64, bool, usize, Option<f64>)> {
-    // Start with Hannan-Rissanen estimates
-    let (mut ar_coeffs, mut ma_coeffs, mut variance, _, _, _) =
-        hannan_rissanen_improved(signal, config)?;
-
-    let n = signal.len();
-    let p = config.ar_order;
-    let q = config.ma_order;
-
-    let mut converged = false;
-    let mut iterations = 0;
-    let learning_rate = 0.001;
-
-    for iter in 0..config.max_iterations {
-        iterations = iter + 1;
-
-        // Compute residuals
-        let residuals = compute_arma_residuals(signal, &ar_coeffs, &ma_coeffs)?;
-
-        // Compute current log-likelihood
-        let n_eff = n - p.max(q);
-        let ss = residuals.iter().skip(p.max(q)).map(|&r| r * r).sum::<f64>();
-        let new_variance = ss / n_eff as f64;
-        let log_likelihood = -0.5 * n_eff as f64 * (1.0 + (2.0 * PI * new_variance).ln());
-
-        // Check convergence
-        if (new_variance - variance).abs() < config.tolerance {
-            converged = true;
-            variance = new_variance;
-            break;
-        }
-
-        // Gradient descent step for AR coefficients
-        for i in 1..=p {
-            let mut grad = 0.0;
-            for t in p.max(q)..n {
-                if t >= i {
-                    grad += 2.0 * residuals[t] * signal[t - i];
-                }
-            }
-            ar_coeffs[i] -= learning_rate * grad / n_eff as f64;
-        }
-
-        // Gradient descent step for MA coefficients
-        for i in 1..=q {
-            let mut grad = 0.0;
-            for t in p.max(q)..n {
-                if t >= i {
-                    grad -= 2.0 * residuals[t] * residuals[t - i];
-                }
-            }
-            ma_coeffs[i] -= learning_rate * grad / n_eff as f64;
-        }
-
-        variance = new_variance;
-    }
-
-    let log_likelihood = -0.5 * (n - p.max(q)) as f64 * (1.0 + (2.0 * PI * variance).ln());
-
-    Ok((
-        ar_coeffs,
-        ma_coeffs,
-        variance,
-        converged,
-        iterations,
-        Some(log_likelihood),
-    ))
+    likelihood(signal, config)
 }
 
 /// Durbin's method for ARMA estimation
@@ -962,72 +794,8 @@ fn durbin_method(
     signal: &Array1<f64>,
     config: &ARMASpectralConfig,
 ) -> SignalResult<(Array1<f64>, Array1<f64>, f64, bool, usize, Option<f64>)> {
-    let n = signal.len();
-    let p = config.ar_order;
-    let q = config.ma_order;
-
-    // Step 1: Fit high-order AR model
-    let ar_order_high = (p + q + 1).max((n as f64).sqrt() as usize).min(n / 3);
-    let (ar_high, _, _) = yule_walker_enhanced(signal, ar_order_high)?;
-
-    // Step 2: Compute extended autocorrelation from AR model
-    let mut acf_extended = Array1::zeros(p + q + 1);
-    for k in 0..=p + q {
-        let mut sum = 0.0;
-        for i in 0..(n - k) {
-            sum += signal[i] * signal[i + k];
-        }
-        acf_extended[k] = sum / n as f64;
-    }
-
-    // Step 3: Estimate AR parameters using first p+q autocorrelations
-    let (ar_coeffs, _, _) = if p > 0 {
-        yule_walker_enhanced(signal, p)?
-    } else {
-        let coeffs = Array1::from_elem(1, 1.0);
-        (coeffs, Array1::zeros(0), 0.0)
-    };
-
-    // Step 4: Compute MA parameters from AR residuals
-    let residuals = if p > 0 {
-        compute_ar_residuals(signal, &ar_coeffs)?
-    } else {
-        signal.clone()
-    };
-
-    let (ma_high, _, _) = if q > 0 {
-        yule_walker_enhanced(&residuals, q)?
-    } else {
-        let coeffs = Array1::from_elem(1, 1.0);
-        (coeffs, Array1::zeros(0), 0.0)
-    };
-
-    let mut ma_coeffs = Array1::zeros(q + 1);
-    ma_coeffs[0] = 1.0;
-    for i in 0..q.min(ma_high.len() - 1) {
-        ma_coeffs[i + 1] = -ma_high[i + 1]; // Convert AR-like coeffs to MA
-    }
-
-    // Compute final variance
-    let final_residuals = compute_arma_residuals(signal, &ar_coeffs, &ma_coeffs)?;
-    let start = p.max(q);
-    let variance = final_residuals
-        .iter()
-        .skip(start)
-        .map(|&r| r * r)
-        .sum::<f64>()
-        / (n - start) as f64;
-
-    let log_likelihood = -0.5 * (n - start) as f64 * (1.0 + (2.0 * PI * variance).ln());
-
-    Ok((
-        ar_coeffs,
-        ma_coeffs,
-        variance,
-        true,
-        1,
-        Some(log_likelihood),
-    ))
+    // Regression on the past samples and on the errors of a long AR model (Durbin, 1960)
+    hannan_rissanen_improved(signal, config)
 }
 
 // ============================================================================

@@ -822,7 +822,7 @@ pub(crate) fn array(values: &[f64]) -> Array1<f64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Uniform numbers in [-0.5, 0.5] (xorshift)

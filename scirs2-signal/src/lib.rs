@@ -62,6 +62,7 @@ pub mod convolve_parallel;
 pub mod measurements;
 mod perfect_reconstruction;
 mod prediction_error;
+mod robust_prediction;
 pub mod utils;
 
 // Window functions module
