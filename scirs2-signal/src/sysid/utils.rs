@@ -31,85 +31,24 @@ pub(super) fn calculate_fit_percentage(actual: &Array1<f64>, predicted: &Array1<
     (100.0 * fit).clamp(0.0, 100.0)
 }
 
-/// Simple Ljung-Box test for residual whiteness
-#[allow(dead_code)]
+/// Ljung-Box test for residual whiteness: the p-value of the chi-squared distribution with `maxlag` degrees
+/// of freedom
 pub(super) fn ljung_box_test(residuals: &Array1<f64>, maxlag: usize) -> f64 {
     let n = residuals.len();
-    if n <= maxlag {
+    let mean = residuals.iter().sum::<f64>() / n as f64;
+    let r: Vec<f64> = residuals.iter().map(|x| x - mean).collect();
+    let power: f64 = r.iter().map(|x| x * x).sum();
+    if n <= maxlag || !(power > 0.0) {
         return 1.0; // Cannot perform test
     }
-
-    // Calculate autocorrelations
-    let mean_residual = residuals.iter().copied().sum::<f64>() / n as f64;
-    let var_residual = residuals.mapv(|x| (x - mean_residual).powi(2)).sum() / n as f64;
-
-    let mut lb_stat = 0.0;
-
-    for lag in 1..=maxlag {
-        let mut autocorr = 0.0;
-        for t in lag..n {
-            autocorr += (residuals[t] - mean_residual) * (residuals[t - lag] - mean_residual);
-        }
-        autocorr /= (n - lag) as f64 * var_residual;
-
-        lb_stat += autocorr * autocorr / (n - lag) as f64;
-    }
-
-    lb_stat *= n as f64 * (n + 2) as f64;
-
-    // Return p-value approximation (simplified)
-    // In practice, would use chi-square distribution
-    (-lb_stat / 2.0).exp()
-}
-
-/// Solve linear system using LU decomposition
-#[allow(dead_code)]
-pub(super) fn solve_linear_system(a: &Array2<f64>, b: &Array1<f64>) -> SignalResult<Array1<f64>> {
-    match scirs2_linalg::solve(&a.view(), &b.view(), None) {
-        Ok(solution) => Ok(solution),
-        Err(_) => Err(SignalError::ComputationError(
-            "Failed to solve linear system - matrix may be singular".to_string(),
-        )),
-    }
-}
-
-/// Solve complex least squares problem by separating real and imaginary parts
-#[allow(dead_code)]
-pub(super) fn solve_complex_least_squares(
-    a: &Array2<Complex64>,
-    b: &Array1<Complex64>,
-) -> SignalResult<Array1<Complex64>> {
-    let m = a.nrows();
-    let n = a.ncols();
-
-    // Convert to real system: [Re(A); Im(A)] * [Re(x); Im(x)] = [Re(b); Im(b)]
-    let mut a_real = Array2::<f64>::zeros((2 * m, 2 * n));
-    let mut b_real = Array1::<f64>::zeros(2 * m);
-
-    // Fill real parts
-    for i in 0..m {
-        for j in 0..n {
-            a_real[[i, j]] = a[[i, j]].re;
-            a_real[[i, j + n]] = -a[[i, j]].im;
-            a_real[[i + m, j]] = a[[i, j]].im;
-            a_real[[i + m, j + n]] = a[[i, j]].re;
-        }
-        b_real[i] = b[i].re;
-        b_real[i + m] = b[i].im;
-    }
-
-    // Solve real system
-    let at_a = a_real.t().dot(&a_real);
-    let at_b = a_real.t().dot(&b_real);
-    let x_real = solve_linear_system(&at_a, &at_b)?;
-
-    // Convert back to complex
-    let mut result = Array1::<Complex64>::zeros(n);
-    for i in 0..n {
-        result[i] = Complex64::new(x_real[i], x_real[i + n]);
-    }
-
-    Ok(result)
+    let sum: f64 = (1..=maxlag)
+        .map(|lag| {
+            let product: f64 = r.iter().zip(&r[lag..]).map(|(a, b)| a * b).sum();
+            (product / power).powi(2) / (n - lag) as f64
+        })
+        .sum();
+    let statistic = n as f64 * (n + 2) as f64 * sum;
+    scirs2_core::numeric::gammainc::chi2_sf(statistic, maxlag as f64)
 }
 
 /// Compute FFT using scirs2_fft for O(n log n) performance
@@ -143,25 +82,23 @@ pub(super) fn next_power_of_2(n: usize) -> usize {
 // ROBUST ESTIMATION HELPERS (also used in robust.rs)
 // ============================================================================
 
-#[allow(dead_code)]
 pub(super) fn solve_least_squares(
     regressor: &Array2<f64>,
     target: &Array1<f64>,
 ) -> SignalResult<Array1<f64>> {
-    // Simple normal equations solution (A^T A)^-1 A^T b
-    let at = regressor.t();
-    let ata = at.dot(regressor);
-    let atb = at.dot(target);
-
-    // Solve using pseudo-inverse (simplified)
-    let mut result = Array1::zeros(regressor.ncols());
-    for i in 0..regressor.ncols() {
-        if i < atb.len() {
-            result[i] = atb[i] / (ata[[i, i]] + 1e-12);
-        }
+    let columns: Vec<Vec<f64>> = regressor
+        .columns()
+        .into_iter()
+        .map(|c| c.to_vec())
+        .collect();
+    let (solution, _) = crate::prediction_error::least_squares(&columns, &target.to_vec());
+    if solution.iter().all(|x| x.is_finite()) {
+        Ok(Array1::from(solution))
+    } else {
+        Err(SignalError::ComputationError(
+            "The least squares problem has no finite solution".to_string(),
+        ))
     }
-
-    Ok(result)
 }
 
 #[allow(dead_code)]
@@ -195,12 +132,13 @@ pub(super) fn update_huber_weights(
     threshold: f64,
     weights: &mut Array1<f64>,
 ) {
-    for i in 0..residuals.len() {
-        let standardized_residual = residuals[i].abs() / scale;
-        weights[i] = if standardized_residual <= threshold {
+    // Written without a division by the scale, which is 0 if most samples are fitted exactly
+    for (weight, residual) in weights.iter_mut().zip(residuals) {
+        let limit = threshold * scale;
+        *weight = if residual.abs() <= limit {
             1.0
         } else {
-            threshold / standardized_residual
+            limit / residual.abs()
         };
     }
 }
@@ -223,7 +161,8 @@ pub fn estimate_robust_scale(
         abs_residuals[median_idx]
     };
 
-    Ok(mad * 1.4826) // Scale factor for normal distribution
+    // 1 / norm.ppf(0.75): consistent for the normal distribution
+    Ok(mad * 1.482_602_218_505_602)
 }
 
 #[allow(dead_code)]
@@ -232,7 +171,7 @@ pub fn detect_outliers(residuals: &Array1<f64>, scale: f64, threshold: f64) -> V
         .iter()
         .enumerate()
         .filter_map(|(i, &r)| {
-            if r.abs() / scale > threshold {
+            if r.abs() > threshold * scale {
                 Some(i)
             } else {
                 None

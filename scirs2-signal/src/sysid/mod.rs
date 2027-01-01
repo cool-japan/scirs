@@ -89,7 +89,8 @@ pub use types::{
 pub use utils::{detect_outliers, estimate_robust_scale};
 
 use crate::error::{SignalError, SignalResult};
-use crate::parametric::{estimate_ar, estimate_arma, ARMethod, OrderSelection};
+use crate::parametric::{estimate_ar, ARMethod, OrderSelection};
+use crate::prediction_error::fit_arma;
 use scirs2_core::ndarray::{Array1, ArrayStatCompat};
 use statrs::statistics::Statistics;
 use std::f64::consts::PI;
@@ -147,37 +148,35 @@ pub fn identify_arma_model(
     selection_criterion: OrderSelection,
 ) -> SignalResult<ParametricResult> {
     let n = signal.len() as f64;
+    let samples = signal.to_vec();
     let mut best_criterion = f64::INFINITY;
     let mut best_result = None;
 
     // Grid search over AR and MA orders
-    for ar_order in 1..=max_ar_order {
+    for ar_order in 0..=max_ar_order {
         for ma_order in 0..=max_ma_order {
-            if ar_order + ma_order >= signal.len() / 2 {
+            if ar_order + ma_order == 0 || ar_order + ma_order >= signal.len() / 2 {
                 continue;
             }
 
-            if let Ok((ar_coeffs, ma_coeffs, noise_var)) = estimate_arma(signal, ar_order, ma_order)
-            {
-                // Calculate information _criterion
-                let k = ar_order + ma_order;
-                let log_likelihood = -0.5 * n * (2.0 * PI * noise_var).ln() - 0.5 * n;
+            if let Ok(fit) = fit_arma(&samples, ar_order, ma_order, 200, 1e-8) {
+                let k = (ar_order + ma_order) as f64;
+                let log_likelihood = fit.log_likelihood;
 
                 let criterion_value = match selection_criterion {
-                    OrderSelection::AIC => -2.0 * log_likelihood + 2.0 * k as f64,
-                    OrderSelection::BIC => -2.0 * log_likelihood + k as f64 * n.ln(),
-                    OrderSelection::AICc => {
-                        -2.0 * log_likelihood + 2.0 * k as f64 * n / (n - k as f64 - 1.0)
-                    }
-                    _ => -2.0 * log_likelihood + 2.0 * k as f64,
+                    OrderSelection::AIC => -2.0 * log_likelihood + 2.0 * k,
+                    OrderSelection::BIC => -2.0 * log_likelihood + k * n.ln(),
+                    OrderSelection::AICc => -2.0 * log_likelihood + 2.0 * k * n / (n - k - 1.0),
+                    OrderSelection::FPE => fit.variance * (n + k) / (n - k),
+                    OrderSelection::MDL => -2.0 * log_likelihood + 0.5 * k * n.ln(),
                 };
 
                 if criterion_value < best_criterion {
                     best_criterion = criterion_value;
                     best_result = Some(ParametricResult {
-                        ar_coefficients: ar_coeffs,
-                        ma_coefficients: Some(ma_coeffs),
-                        noise_variance: noise_var,
+                        ar_coefficients: Array1::from(fit.ar),
+                        ma_coefficients: Some(Array1::from(fit.ma)),
+                        noise_variance: fit.variance,
                         reflection_coefficients: None,
                         information_criterion: criterion_value,
                         model_order: (ar_order, ma_order),
@@ -404,5 +403,40 @@ mod tests {
         let fit_bad = calculate_fit_percentage(&actual, &predicted_bad);
         assert!(fit_bad < 100.0);
         assert!(fit_bad > 0.0);
+    }
+
+    // AR(2) with 300 uniform innovations of the variance 1/12
+    #[test]
+    fn orders_of_planted_processes() {
+        let mut state = 777_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as f64 / u64::MAX as f64 - 0.5
+        };
+        let e = Array1::from_shape_fn(300, |_| next());
+        let mut x = e.clone();
+        for t in 2..300 {
+            x[t] += 1.2 * x[t - 1] - 0.5 * x[t - 2];
+        }
+        for criterion in [OrderSelection::BIC, OrderSelection::MDL] {
+            let model = identify_ar_model(&x, 8, ARMethod::Burg, criterion).expect("AR");
+            assert_eq!(model.model_order, (2, 0), "{criterion:?}");
+            assert!((model.ar_coefficients[1] + 1.2).abs() < 0.1);
+            assert!((model.ar_coefficients[2] - 0.5).abs() < 0.1);
+            let white = identify_ar_model(&e, 8, ARMethod::Burg, criterion).expect("noise");
+            assert!(white.model_order.0 <= 1, "{criterion:?}");
+        }
+        let model = identify_arma_model(&x, 3, 2, OrderSelection::BIC).expect("ARMA");
+        assert_eq!(model.model_order, (2, 0));
+
+        // scipy.stats.chi2.sf of the statistic of statsmodels.stats.diagnostic.acorr_ljungbox
+        let validation = validate_model(&Array1::zeros(300), &e, 0, true).expect("validation");
+        assert!(
+            (validation.whiteness_test - 0.8677687832662837).abs() < 1e-10,
+            "{}",
+            validation.whiteness_test
+        );
     }
 }

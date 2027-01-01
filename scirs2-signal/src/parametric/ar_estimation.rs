@@ -589,7 +589,8 @@ pub fn ar_spectrum(
 ///
 /// # Returns
 /// * Optimal order
-/// * Criterion values for all tested orders
+/// * Criterion values for all tested orders, up to the same constant for all orders; the number of
+///   parameters is the order
 pub fn select_arorder(
     signal: &Array1<f64>,
     maxorder: usize,
@@ -608,46 +609,21 @@ pub fn select_arorder(
     let mut criteria = Array1::<f64>::zeros(maxorder + 1);
 
     for order in 0..=maxorder {
-        if order == 0 {
-            // Special case for order 0: just use the signal variance
-            let variance = signal.iter().map(|&x| x * x).sum::<f64>() / n;
-
-            // Compute information criteria based on variance
-            match criterion {
-                OrderSelection::AIC => criteria[order] = n * variance.ln() + 2.0,
-                OrderSelection::BIC => criteria[order] = n * variance.ln() + (0 as f64).ln() * n,
-                OrderSelection::FPE => criteria[order] = variance * (n + 1.0) / (n - 1.0),
-                OrderSelection::MDL => {
-                    criteria[order] = n * variance.ln() + 0.5 * (0 as f64).ln() * n
-                }
-                OrderSelection::AICc => criteria[order] = n * variance.ln() + 2.0,
-            }
+        let variance = if order == 0 {
+            // Without coefficients, the error of the prediction is the signal
+            signal.iter().map(|&x| x * x).sum::<f64>() / n
         } else {
-            // Estimate AR parameters
-            let result = estimate_ar(signal, order, ar_method)?;
-            let variance = result.2;
-
-            // Compute information criteria based on the method
-            match criterion {
-                OrderSelection::AIC => {
-                    criteria[order] = n * variance.ln() + 2.0 * order as f64;
-                }
-                OrderSelection::BIC => {
-                    criteria[order] = n * variance.ln() + order as f64 * n.ln();
-                }
-                OrderSelection::FPE => {
-                    criteria[order] = variance * (n + order as f64) / (n - order as f64);
-                }
-                OrderSelection::MDL => {
-                    criteria[order] = n * variance.ln() + 0.5 * order as f64 * n.ln();
-                }
-                OrderSelection::AICc => {
-                    // Corrected AIC for small samples
-                    criteria[order] =
-                        n * variance.ln() + 2.0 * order as f64 * (n / (n - order as f64 - 1.0));
-                }
-            }
-        }
+            estimate_ar(signal, order, ar_method)?.2
+        };
+        let k = order as f64;
+        criteria[order] = match criterion {
+            OrderSelection::AIC => n * variance.ln() + 2.0 * k,
+            OrderSelection::BIC => n * variance.ln() + k * n.ln(),
+            OrderSelection::FPE => variance * (n + k) / (n - k),
+            OrderSelection::MDL => n * variance.ln() + 0.5 * k * n.ln(),
+            // Corrected AIC for small samples
+            OrderSelection::AICc => n * variance.ln() + 2.0 * k * (n / (n - k - 1.0)),
+        };
     }
 
     // Find the order with the minimum criterion value

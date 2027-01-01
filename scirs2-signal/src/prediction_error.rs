@@ -95,7 +95,7 @@ pub(crate) fn is_stable(polynomial: &[f64]) -> bool {
 }
 
 /// Reflects roots outside the unit circle into it, and keeps them at a distance from the circle
-fn stabilised(polynomial: Vec<f64>) -> Vec<f64> {
+pub(crate) fn stabilised(polynomial: Vec<f64>) -> Vec<f64> {
     if is_stable(&polynomial) {
         return polynomial;
     }
@@ -136,7 +136,7 @@ pub(crate) fn rational(numerator: &[f64], denominator: &[f64], x: &[f64]) -> Vec
     y
 }
 
-fn delayed(x: &[f64], delay: usize, gain: f64) -> Vec<f64> {
+pub(crate) fn delayed(x: &[f64], delay: usize, gain: f64) -> Vec<f64> {
     let mut y = vec![0.0; x.len()];
     for (y, x) in y.iter_mut().skip(delay).zip(x) {
         *y = gain * x;

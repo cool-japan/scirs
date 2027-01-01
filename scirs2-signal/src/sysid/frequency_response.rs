@@ -3,9 +3,8 @@
 use super::types::{FreqResponseMethod, FreqResponseResult, SysIdConfig};
 use super::utils::{compute_fft, next_power_of_2};
 use crate::error::{SignalError, SignalResult};
-use crate::spectral::welch;
 use crate::window::get_window;
-use scirs2_core::ndarray::{Array1, Array2};
+use scirs2_core::ndarray::Array1;
 use scirs2_core::numeric::Complex64;
 
 /// Estimate frequency response function from input-output data
@@ -34,7 +33,7 @@ pub fn estimate_frequency_response(
     }
 
     match method {
-        FreqResponseMethod::Welch => estimate_freq_response_welch(input, output, fs, config),
+        FreqResponseMethod::Welch => estimate_freq_response_h1(input, output, fs, config),
         FreqResponseMethod::Periodogram => {
             estimate_freq_response_periodogram(input, output, fs, config)
         }
@@ -46,145 +45,85 @@ pub fn estimate_frequency_response(
     }
 }
 
-/// Frequency response estimation using Welch's method
-#[allow(dead_code)]
-fn estimate_freq_response_welch(
+/// Averaged auto and cross spectra of the same segments, up to a common factor
+struct Spectra {
+    frequencies: Array1<f64>,
+    xx: Vec<f64>,
+    yy: Vec<f64>,
+    /// Mean of `conj(X) Y`
+    xy: Vec<Complex64>,
+}
+
+impl Spectra {
+    fn coherence(&self) -> Array1<f64> {
+        let power = self.xx.iter().zip(&self.yy).map(|(x, y)| x * y);
+        let pairs = self.xy.iter().zip(power);
+        pairs
+            .map(|(xy, power)| {
+                if power > 0.0 {
+                    (xy.norm_sqr() / power).min(1.0)
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    }
+}
+
+/// Welch's method for input and output together; the mean of each segment is removed
+fn averaged_spectra(
     input: &Array1<f64>,
     output: &Array1<f64>,
     fs: f64,
     config: &SysIdConfig,
-) -> SignalResult<FreqResponseResult> {
-    // Use Welch's method to estimate cross-spectral density and auto-spectral density
-    let nfft = config.nfft.unwrap_or(next_power_of_2(input.len() / 8));
-    let overlap = (nfft as f64 * config.overlap) as usize;
-
-    // Get cross-power spectral density
-    let (freqs, pxy) =
-        cross_spectral_density_welch(input, output, fs, nfft, overlap, &config.window)?;
-
-    // Get input auto-power spectral density
-    let (_, pxx) = welch(
-        input.as_slice().expect("Operation failed"),
-        Some(fs),
-        Some(&config.window),
-        Some(nfft),
-        Some(overlap),
-        Some(nfft),
-        None,
-        None,
-    )?;
-
-    // Calculate frequency response H(f) = Pxy(f) / Pxx(f)
-    let mut freq_response = Array1::<Complex64>::zeros(freqs.len());
-    let mut coherence = Array1::<f64>::zeros(freqs.len());
-
-    // Also need output auto-spectral density for coherence
-    let (_, pyy) = welch(
-        output.as_slice().expect("Operation failed"),
-        Some(fs),
-        Some(&config.window),
-        Some(nfft),
-        Some(overlap),
-        Some(nfft),
-        None,
-        None,
-    )?;
-
-    for i in 0..freqs.len() {
-        if pxx[i].abs() > 1e-12 {
-            freq_response[i] = pxy[i] / pxx[i];
-
-            // Calculate coherence: |Pxy|^2 / (Pxx * Pyy)
-            let coherence_val = pxy[i].norm_sqr() / (pxx[i].abs() * pyy[i]);
-            coherence[i] = coherence_val.clamp(0.0, 1.0);
-        } else {
-            freq_response[i] = Complex64::new(0.0, 0.0);
-            coherence[i] = 0.0;
+) -> SignalResult<Spectra> {
+    let n = input.len();
+    let nfft = config.nfft.unwrap_or(next_power_of_2(n / 8)).max(2);
+    if !(0.0..1.0).contains(&config.overlap) {
+        return Err(SignalError::ValueError(format!(
+            "The overlap must be in [0, 1), not {}",
+            config.overlap
+        )));
+    }
+    if n < nfft {
+        return Err(SignalError::ValueError(format!(
+            "{n} samples are less than one segment of {nfft}"
+        )));
+    }
+    let step = nfft - (nfft as f64 * config.overlap) as usize;
+    let window = get_window(&config.window, nfft, true)?;
+    let bins = nfft / 2 + 1;
+    let (mut xx, mut yy) = (vec![0.0; bins], vec![0.0; bins]);
+    let mut xy = vec![Complex64::new(0.0, 0.0); bins];
+    for start in (0..=n - nfft).step_by(step) {
+        let spectrum = |signal: &Array1<f64>| {
+            let segment = signal.slice(scirs2_core::ndarray::s![start..start + nfft]);
+            let mean = segment.sum() / nfft as f64;
+            let values = segment.iter().zip(&window).map(|(x, w)| (x - mean) * w);
+            scirs2_fft::fft(&values.collect::<Vec<f64>>(), None)
+        };
+        let (x, y) = (spectrum(input)?, spectrum(output)?);
+        for i in 0..bins {
+            xx[i] += x[i].norm_sqr();
+            yy[i] += y[i].norm_sqr();
+            xy[i] += x[i].conj() * y[i];
         }
     }
-
-    Ok(FreqResponseResult {
-        frequency_response: freq_response,
-        frequencies: freqs,
-        coherence,
-        confidence_bounds: None,
+    let frequencies = Array1::from_shape_fn(bins, |i| i as f64 * fs / nfft as f64);
+    Ok(Spectra {
+        frequencies,
+        xx,
+        yy,
+        xy,
     })
 }
 
-/// Cross-spectral density estimation using Welch's method
-#[allow(dead_code)]
-pub(super) fn cross_spectral_density_welch(
-    x: &Array1<f64>,
-    y: &Array1<f64>,
-    fs: f64,
-    nfft: usize,
-    overlap: usize,
-    window_name: &str,
-) -> SignalResult<(Array1<f64>, Array1<Complex64>)> {
-    let n = x.len();
-    let step = nfft - overlap;
-
-    if step == 0 {
-        return Err(SignalError::ValueError(
-            "Invalid overlap specification".to_string(),
-        ));
+fn ratio(numerator: Complex64, denominator: Complex64) -> Complex64 {
+    if denominator.norm_sqr() > 0.0 {
+        numerator / denominator
+    } else {
+        Complex64::new(0.0, 0.0)
     }
-
-    // Generate window
-    let window = get_window(window_name, nfft, true)?;
-    let window_array = Array1::from(window);
-    let window_norm = window_array.mapv(|w| w * w).sum().sqrt();
-
-    let mut num_segments = 0;
-    let mut pxy_acc = Array1::<Complex64>::zeros(nfft / 2 + 1);
-
-    // Process overlapping segments
-    for start in (0..n).step_by(step) {
-        if start + nfft > n {
-            break;
-        }
-
-        // Extract segments and apply window
-        let x_seg = x
-            .slice(scirs2_core::ndarray::s![start..start + nfft])
-            .to_owned()
-            * &window_array;
-        let y_seg = y
-            .slice(scirs2_core::ndarray::s![start..start + nfft])
-            .to_owned()
-            * &window_array;
-
-        // Compute FFTs
-        let x_fft = compute_fft(&x_seg);
-        let y_fft = compute_fft(&y_seg);
-
-        // Compute cross-spectral density for this segment
-        let max_freq_bin = if nfft.is_multiple_of(2) {
-            nfft / 2
-        } else {
-            (nfft - 1) / 2
-        };
-        for i in 0..=max_freq_bin {
-            pxy_acc[i] += x_fft[i].conj() * y_fft[i];
-        }
-
-        num_segments += 1;
-    }
-
-    if num_segments == 0 {
-        return Err(SignalError::ValueError(
-            "No complete segments found".to_string(),
-        ));
-    }
-
-    // Average and normalize
-    let scale = fs * window_norm * window_norm * num_segments as f64;
-    pxy_acc.mapv_inplace(|x| x / scale);
-
-    // Create frequency vector
-    let freqs = Array1::linspace(0.0, fs / 2.0, nfft / 2 + 1);
-
-    Ok((freqs, pxy_acc))
 }
 
 /// Simple periodogram-based frequency response estimation
@@ -320,189 +259,60 @@ fn estimate_periodogram_coherence(
     coherence
 }
 
-/// H1 estimator (minimizes input noise effects)
-#[allow(dead_code)]
+/// H1 estimator `Pxy / Pxx`, unbiased for noise of the output; the same as Welch's method
 fn estimate_freq_response_h1(
     input: &Array1<f64>,
     output: &Array1<f64>,
     fs: f64,
     config: &SysIdConfig,
 ) -> SignalResult<FreqResponseResult> {
-    // H1 = Pyx / Pxx (same as Welch method)
-    estimate_freq_response_welch(input, output, fs, config)
+    let spectra = averaged_spectra(input, output, fs, config)?;
+    let pairs = spectra.xy.iter().zip(&spectra.xx);
+    Ok(FreqResponseResult {
+        frequency_response: pairs.map(|(xy, xx)| ratio(*xy, (*xx).into())).collect(),
+        coherence: spectra.coherence(),
+        frequencies: spectra.frequencies,
+        confidence_bounds: None,
+    })
 }
 
-/// H2 estimator (minimizes output noise effects)
-#[allow(dead_code)]
+/// H2 estimator `Pyy / Pyx`, unbiased for noise of the input
 fn estimate_freq_response_h2(
     input: &Array1<f64>,
     output: &Array1<f64>,
     fs: f64,
     config: &SysIdConfig,
 ) -> SignalResult<FreqResponseResult> {
-    // H2 = Pyy / Pxy
-    let nfft = config.nfft.unwrap_or(next_power_of_2(input.len() / 8));
-    let overlap = (nfft as f64 * config.overlap) as usize;
-
-    let (freqs, pxy) =
-        cross_spectral_density_welch(input, output, fs, nfft, overlap, &config.window)?;
-    let (_, pyy) = welch(
-        output.as_slice().expect("Operation failed"),
-        Some(fs),
-        Some(&config.window),
-        Some(nfft),
-        Some(overlap),
-        Some(nfft),
-        None,
-        None,
-    )?;
-    let (_, pxx) = welch(
-        input.as_slice().expect("Operation failed"),
-        Some(fs),
-        Some(&config.window),
-        Some(nfft),
-        Some(overlap),
-        Some(nfft),
-        None,
-        None,
-    )?;
-
-    let mut freq_response = Array1::<Complex64>::zeros(freqs.len());
-    let mut coherence = Array1::<f64>::zeros(freqs.len());
-
-    for i in 0..freqs.len() {
-        if pxy[i].norm() > 1e-12 {
-            freq_response[i] = Complex64::new(pyy[i], 0.0) / pxy[i];
-
-            let coherence_val = pxy[i].norm_sqr() / (pxx[i] * pyy[i]);
-            coherence[i] = coherence_val.clamp(0.0, 1.0);
-        }
-    }
-
+    let spectra = averaged_spectra(input, output, fs, config)?;
+    let pairs = spectra.xy.iter().zip(&spectra.yy);
     Ok(FreqResponseResult {
-        frequency_response: freq_response,
-        frequencies: freqs,
-        coherence,
+        frequency_response: pairs
+            .map(|(xy, yy)| ratio((*yy).into(), xy.conj()))
+            .collect(),
+        coherence: spectra.coherence(),
+        frequencies: spectra.frequencies,
         confidence_bounds: None,
     })
 }
 
 /// Coherence-weighted frequency response estimation
-#[allow(dead_code)]
 fn estimate_freq_response_coherence_weighted(
     input: &Array1<f64>,
     output: &Array1<f64>,
     fs: f64,
     config: &SysIdConfig,
 ) -> SignalResult<FreqResponseResult> {
-    let h1_result = estimate_freq_response_h1(input, output, fs, config)?;
-    let h2_result = estimate_freq_response_h2(input, output, fs, config)?;
-
-    let mut freq_response = Array1::<Complex64>::zeros(h1_result.frequencies.len());
-
-    // Weight estimates by coherence
-    for i in 0..freq_response.len() {
-        let gamma = h1_result.coherence[i];
-        freq_response[i] = gamma * h1_result.frequency_response[i]
-            + (1.0 - gamma) * h2_result.frequency_response[i];
-    }
-
+    let h1 = estimate_freq_response_h1(input, output, fs, config)?;
+    let h2 = estimate_freq_response_h2(input, output, fs, config)?;
+    let frequency_response = (0..h1.coherence.len())
+        .map(|i| {
+            let gamma = h1.coherence[i];
+            h1.frequency_response[i] * gamma + h2.frequency_response[i] * (1.0 - gamma)
+        })
+        .collect();
     Ok(FreqResponseResult {
-        frequency_response: freq_response,
-        frequencies: h1_result.frequencies,
-        coherence: h1_result.coherence,
-        confidence_bounds: None,
-    })
-}
-
-/// Fit parametric model to frequency response data (used by transfer_function module)
-#[allow(dead_code)]
-pub(super) fn fit_parametric_to_frequency_response(
-    freq_response: &Array1<Complex64>,
-    frequencies: &Array1<f64>,
-    num_order: usize,
-    den_order: usize,
-) -> SignalResult<super::types::TfEstimationResult> {
-    use super::utils::solve_complex_least_squares;
-    use crate::lti::systems::LtiSystem;
-    use crate::lti::TransferFunction;
-    use std::f64::consts::PI;
-
-    let n_freq = frequencies.len();
-    if n_freq < num_order + den_order + 1 {
-        return Err(SignalError::ValueError(
-            "Insufficient frequency points for model orders".to_string(),
-        ));
-    }
-
-    // Set up complex least squares problem
-    // H(jw) = (b0 + b1*(jw) + ... + bm*(jw)^m) / (1 + a1*(jw) + ... + an*(jw)^n)
-    let total_params = num_order + den_order + 1;
-    let mut a_matrix = Array2::<Complex64>::zeros((n_freq, total_params));
-    let mut b_vector = Array1::<Complex64>::zeros(n_freq);
-
-    for (i, &freq) in frequencies.iter().enumerate() {
-        let jw = Complex64::new(0.0, 2.0 * PI * freq);
-        let h_val = freq_response[i];
-
-        // Fill the regression matrix
-        let mut jw_power = Complex64::new(1.0, 0.0);
-
-        // Denominator terms (multiply by -H(jw))
-        for k in 1..=den_order {
-            jw_power *= jw;
-            a_matrix[[i, k - 1]] = -h_val * jw_power;
-        }
-
-        // Numerator terms
-        jw_power = Complex64::new(1.0, 0.0);
-        for k in 0..=num_order {
-            a_matrix[[i, den_order + k]] = jw_power;
-            if k < num_order {
-                jw_power *= jw;
-            }
-        }
-
-        b_vector[i] = h_val;
-    }
-
-    // Solve complex least squares (use real and imaginary parts separately)
-    let params = solve_complex_least_squares(&a_matrix, &b_vector)?;
-
-    // Extract real coefficients
-    let mut denominator = Array1::<f64>::zeros(den_order + 1);
-    denominator[0] = 1.0;
-    for i in 1..=den_order {
-        denominator[i] = params[i - 1].re;
-    }
-
-    let mut numerator = Array1::<f64>::zeros(num_order + 1);
-    for i in 0..=num_order {
-        numerator[i] = params[den_order + i].re;
-    }
-
-    // Calculate fit quality
-    let tf = TransferFunction::new(numerator.to_vec(), denominator.to_vec(), None)?;
-    let estimated_response = tf.frequency_response(&frequencies.mapv(|f| 2.0 * PI * f).to_vec())?;
-
-    let mut error_sum = 0.0;
-    let mut signal_sum = 0.0;
-
-    for i in 0..n_freq {
-        let error = (freq_response[i] - estimated_response[i]).norm_sqr();
-        error_sum += error;
-        signal_sum += freq_response[i].norm_sqr();
-    }
-
-    let fit_percentage = 100.0 * (1.0 - error_sum / signal_sum).max(0.0);
-
-    Ok(super::types::TfEstimationResult {
-        numerator,
-        denominator,
-        fit_percentage,
-        error_variance: error_sum / n_freq as f64,
-        frequency_response: Some(Array1::from_vec(estimated_response)),
-        frequencies: Some(frequencies.clone()),
+        frequency_response,
+        ..h1
     })
 }
 
@@ -567,5 +377,62 @@ mod tests {
             mean_coherence < 0.5,
             "mean coherence for unrelated signals unexpectedly high: {mean_coherence}"
         );
+    }
+
+    // Averages of scipy.signal.csd and welch (window 'hann', 64 points, 32 common ones, constant detrend)
+    #[test]
+    fn welch_estimates() {
+        let n = 400;
+        let x = Array1::from_vec(pseudo_random_sequence(n, 12345));
+        let e = pseudo_random_sequence(n, 999);
+        let at = |t: usize, k: usize| if t >= k { x[t - k] } else { 0.0 };
+        let y = Array1::from_shape_fn(n, |t| x[t] + 0.7 * at(t, 1) - 0.4 * at(t, 2) + 0.3 * e[t]);
+        let config = SysIdConfig {
+            nfft: Some(64),
+            ..SysIdConfig::default()
+        };
+        let run = |method| estimate_frequency_response(&x, &y, 10.0, method, &config).expect("ok");
+        for (method, values) in [
+            (
+                FreqResponseMethod::Welch,
+                [
+                    (1.3325256897388134, 0.06732028147905313),
+                    (1.4392664384132956, -0.8254415441392715),
+                    (-0.004933019241621975, -0.3629964105445948),
+                ],
+            ),
+            (
+                FreqResponseMethod::H1,
+                [
+                    (1.3325256897388134, 0.06732028147905313),
+                    (1.4392664384132956, -0.8254415441392715),
+                    (-0.004933019241621975, -0.3629964105445948),
+                ],
+            ),
+            (
+                FreqResponseMethod::H2,
+                [
+                    (1.3796457166558176, 0.0697008235577391),
+                    (1.4838788225389778, -0.851027435852994),
+                    (-0.010042061336497649, -0.7389454695130586),
+                ],
+            ),
+        ] {
+            let result = run(method);
+            assert_eq!(result.frequencies.len(), 33);
+            assert!((result.frequencies[16] - 2.5).abs() < 1e-15);
+            for (bin, (re, im)) in [3, 16, 29].into_iter().zip(values) {
+                let expected = Complex64::new(re, im);
+                let found = result.frequency_response[bin];
+                assert!((found - expected).norm() < 1e-12, "{method:?} {found}");
+            }
+            for (bin, expected) in [3, 16, 29].into_iter().zip([
+                0.9658462847757608,
+                0.9699352915830763,
+                0.49123572106585583,
+            ]) {
+                assert!((result.coherence[bin] - expected).abs() < 1e-12);
+            }
+        }
     }
 }
