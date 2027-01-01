@@ -2,12 +2,12 @@
 //!
 //! This module provides functionality for the Negative Binomial distribution.
 
+use super::special::{discrete_entropy, inc_beta, ln_poisson_kernel};
 use crate::error::{StatsError, StatsResult};
 use crate::sampling::SampleableDistribution;
 use scirs2_core::numeric::{Float, NumCast};
 use scirs2_core::random::prelude::*;
 use scirs2_core::random::Distribution;
-use statrs::function::gamma::ln_gamma;
 
 /// Negative Binomial distribution structure
 ///
@@ -45,13 +45,13 @@ impl<F: Float + NumCast + std::fmt::Display> NegativeBinomial<F> {
     /// ```
     pub fn new(r: F, p: F) -> StatsResult<Self> {
         // Validate parameters
-        if r <= F::zero() {
+        if !(r > F::zero() && r.is_finite()) {
             return Err(StatsError::DomainError(
                 "Number of successes must be positive".to_string(),
             ));
         }
 
-        if p <= F::zero() || p > F::one() {
+        if !(p > F::zero() && p <= F::one()) {
             return Err(StatsError::DomainError(
                 "Success probability must be between 0 and 1, exclusive of 0".to_string(),
             ));
@@ -80,71 +80,7 @@ impl<F: Float + NumCast + std::fmt::Display> NegativeBinomial<F> {
     /// assert!((pmf_at_7 - 0.0660).abs() < 1e-4);
     /// ```
     pub fn pmf(&self, k: F) -> F {
-        let zero = F::zero();
-        let one = F::one();
-
-        // Check if k is a non-negative integer
-        if k < zero || !Self::is_integer(k) {
-            return zero;
-        }
-
-        let k_usize = k.to_usize().unwrap_or(0);
-        let k_f = F::from(k_usize).unwrap_or_else(|| F::zero());
-
-        // Handle special cases
-        if self.p == one {
-            return if k_f == zero { one } else { zero };
-        }
-
-        // For integer r, we can use the binomial coefficient formula:
-        // PMF(k) = C(k+r-1, k) * p^r * (1-p)^k
-        if Self::is_integer(self.r) {
-            let r_usize = self.r.to_usize().unwrap_or(1);
-            if r_usize > 0 {
-                return self.binomial_pmf(k_usize);
-            }
-        }
-
-        // For non-integer r, we use the gamma function approach:
-        // PMF(k) = Gamma(r+k)/(Gamma(r)*k!) * p^r * (1-p)^k
-        self.gamma_pmf(k_f)
-    }
-
-    // Helper method for PMF calculation for integer r using binomial coefficient
-    fn binomial_pmf(&self, k: usize) -> F {
-        let one = F::one();
-        let k_f = F::from(k).unwrap_or_else(|| F::zero());
-
-        let r_usize = self.r.to_usize().unwrap_or(1);
-        let r_f = F::from(r_usize).unwrap_or_else(|| F::one());
-
-        // Calculate binomial coefficient C(k+r-1, k)
-        let binom_coef = self.binom_coef(k + r_usize - 1, k);
-
-        // Calculate p^r * (1-p)^k
-        let p_pow_r = self.p.powf(r_f);
-        let q_pow_k = (one - self.p).powf(k_f);
-
-        binom_coef * p_pow_r * q_pow_k
-    }
-
-    // Helper method for PMF calculation for non-integer r using gamma function
-    fn gamma_pmf(&self, k: F) -> F {
-        // Use F::one() directly in the code
-
-        // Convert k to f64 for gamma function
-        let k_f64 = <f64 as scirs2_core::numeric::NumCast>::from(k).unwrap_or(0.0);
-        let r_f64 = <f64 as scirs2_core::numeric::NumCast>::from(self.r).unwrap_or(1.0);
-
-        // Calculate ln(Gamma(r+k)/(Gamma(r)*k!))
-        let ln_coef = ln_gamma(r_f64 + k_f64) - ln_gamma(r_f64) - ln_gamma(k_f64 + 1.0);
-
-        // Calculate ln(p^r * (1-p)^k)
-        let p_f64 = <f64 as scirs2_core::numeric::NumCast>::from(self.p).unwrap_or(0.5);
-        let ln_prob = r_f64 * p_f64.ln() + k_f64 * (1.0 - p_f64).ln();
-
-        // Combine and convert back to F
-        F::from((ln_coef + ln_prob).exp()).unwrap_or_else(|| F::zero())
+        self.log_pmf(k).exp()
     }
 
     /// Calculate the log of the probability mass function (log-PMF) at a given point
@@ -167,70 +103,7 @@ impl<F: Float + NumCast + std::fmt::Display> NegativeBinomial<F> {
     /// assert!((log_pmf_at_7 - (-2.717)).abs() < 1e-3);
     /// ```
     pub fn log_pmf(&self, k: F) -> F {
-        let zero = F::zero();
-        let one = F::one();
-        let neg_infinity = F::neg_infinity();
-
-        // Check if k is a non-negative integer
-        if k < zero || !Self::is_integer(k) {
-            return neg_infinity;
-        }
-
-        let k_usize = k.to_usize().expect("Operation failed");
-        let k_f = F::from(k_usize).expect("Failed to convert to float");
-
-        // Handle special cases
-        if self.p == one {
-            return if k_f == zero { zero } else { neg_infinity };
-        }
-
-        // For integer r, we can use the binomial coefficient formula
-        if Self::is_integer(self.r) {
-            let r_usize = self.r.to_usize().expect("Operation failed");
-            if r_usize > 0 {
-                return self.log_binomial_pmf(k_usize);
-            }
-        }
-
-        // For non-integer r, we use the gamma function approach
-        self.log_gamma_pmf(k_f)
-    }
-
-    // Helper method for log-PMF calculation for integer r
-    fn log_binomial_pmf(&self, k: usize) -> F {
-        let one = F::one();
-        let k_f = F::from(k).expect("Failed to convert to float");
-
-        let r_usize = self.r.to_usize().expect("Operation failed");
-        let r_f = F::from(r_usize).expect("Failed to convert to float");
-
-        // Calculate ln(C(k+r-1, k))
-        let ln_binom_coef = self.ln_binom_coef(k + r_usize - 1, k);
-
-        // Calculate ln(p^r * (1-p)^k)
-        let ln_p_pow_r = r_f * self.p.ln();
-        let ln_q_pow_k = k_f * (one - self.p).ln();
-
-        ln_binom_coef + ln_p_pow_r + ln_q_pow_k
-    }
-
-    // Helper method for log-PMF calculation for non-integer r
-    fn log_gamma_pmf(&self, k: F) -> F {
-        // Use F::one() directly in the code
-
-        // Convert k to f64 for gamma function
-        let k_f64 = <f64 as scirs2_core::numeric::NumCast>::from(k).unwrap_or(0.0);
-        let r_f64 = <f64 as scirs2_core::numeric::NumCast>::from(self.r).unwrap_or(1.0);
-
-        // Calculate ln(Gamma(r+k)/(Gamma(r)*k!))
-        let ln_coef = ln_gamma(r_f64 + k_f64) - ln_gamma(r_f64) - ln_gamma(k_f64 + 1.0);
-
-        // Calculate ln(p^r * (1-p)^k)
-        let p_f64 = <f64 as scirs2_core::numeric::NumCast>::from(self.p).unwrap_or(0.5);
-        let ln_prob = r_f64 * p_f64.ln() + k_f64 * (1.0 - p_f64).ln();
-
-        // Convert back to F
-        F::from(ln_coef + ln_prob).expect("Failed to convert to float")
+        F::from(self.ln_pmf(k.to_f64().unwrap_or(f64::NAN))).unwrap_or_else(F::nan)
     }
 
     /// Calculate the cumulative distribution function (CDF) at a given point
@@ -253,30 +126,8 @@ impl<F: Float + NumCast + std::fmt::Display> NegativeBinomial<F> {
     /// assert!((cdf_at_7 - 0.2763).abs() < 1e-4);
     /// ```
     pub fn cdf(&self, k: F) -> F {
-        let zero = F::zero();
-        let one = F::one();
-
-        // CDF = 0 for k < 0
-        if k < zero {
-            return zero;
-        }
-
-        // Handle special cases
-        if self.p == one {
-            return one; // Always 1 for p=1
-        }
-
-        // Floor k to handle non-integer values
-        let k_floor = k.floor();
-        let k_int = k_floor.to_usize().expect("Operation failed");
-
-        // Calculate CDF as sum of PMFs from 0 to k_int
-        let mut sum = zero;
-        for i in 0..=k_int {
-            sum = sum + self.pmf(F::from(i).expect("Failed to convert to float"));
-        }
-
-        sum
+        F::from(self.probability_up_to(k.to_f64().unwrap_or(f64::NAN).floor()))
+            .unwrap_or_else(F::nan)
     }
 
     /// Inverse of the cumulative distribution function (quantile function)
@@ -302,7 +153,7 @@ impl<F: Float + NumCast + std::fmt::Display> NegativeBinomial<F> {
         let zero = F::zero();
         let one = F::one();
 
-        if pval < zero || pval > one {
+        if !(pval >= zero && pval <= one) {
             return Err(StatsError::DomainError(
                 "Probability must be between 0 and 1".to_string(),
             ));
@@ -321,26 +172,32 @@ impl<F: Float + NumCast + std::fmt::Display> NegativeBinomial<F> {
             return Ok(zero); // When p=1, X is always 0
         }
 
-        // For actual calculation, we need to find the smallest k where CDF(k) >= p_val
-        // Use an iterative approach
-        let mut k = zero;
-
-        // Maximum number of iterations to avoid infinite loops
-        let max_iter = 1000;
-        let mut iter = 0;
-
-        while self.cdf(k) < pval && iter < max_iter {
-            k = k + one;
-            iter += 1;
+        let p = pval.to_f64().unwrap_or(f64::NAN);
+        // Bracket: P(X <= low) < p <= P(X <= high)
+        let (mut low, mut high) = (-1.0, self.mean().to_f64().unwrap_or(f64::NAN).ceil());
+        while self.probability_up_to(high) < p {
+            low = high;
+            high = 2.0 * high + 1.0;
         }
-
-        if iter == max_iter {
+        if !high.is_finite() {
             return Err(StatsError::ComputationError(
-                "Failed to converge in PPF calculation".to_string(),
+                "The quantile is not representable".to_string(),
             ));
         }
-
-        Ok(k)
+        loop {
+            let middle = (0.5 * (low + high)).floor();
+            if !(middle > low && middle < high) {
+                break;
+            }
+            if self.probability_up_to(middle) < p {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        F::from(high).ok_or_else(|| {
+            StatsError::ComputationError("The quantile is not representable".to_string())
+        })
     }
 
     /// Generate random samples from the distribution
@@ -366,55 +223,27 @@ impl<F: Float + NumCast + std::fmt::Display> NegativeBinomial<F> {
         let mut rng = thread_rng();
         let mut samples = Vec::with_capacity(size);
 
-        // For integer r, we can use a sum of geometric variables
-        if Self::is_integer(self.r) {
-            let r_usize = self.r.to_usize().expect("Operation failed");
-
-            for _ in 0..size {
-                // Generate r geometric variables and sum them
-                let mut sum = 0;
-                for _ in 0..r_usize {
-                    // Generate geometric random variable (# failures before first success)
-                    let u: f64 = rng.random_range(0.0..1.0);
-                    let p_f64 = <f64 as scirs2_core::numeric::NumCast>::from(self.p).unwrap_or(0.5);
-                    let geom_sample = (u.ln()
-                        / (F::from(1.0)
-                            .expect("Failed to convert constant to float")
-                            .to_f64()
-                            .expect("Operation failed")
-                            - p_f64)
-                            .ln())
-                    .floor() as usize;
-                    sum += geom_sample;
+        let r = self.r.to_f64().unwrap_or(f64::NAN);
+        let p = self.p.to_f64().unwrap_or(f64::NAN);
+        if p == 1.0 {
+            return Ok(vec![F::zero(); size]);
+        }
+        // A Poisson variable whose mean has a gamma distribution
+        let gamma = scirs2_core::random::Gamma::new(r, (1.0 - p) / p).map_err(|_| {
+            StatsError::ComputationError("Failed to create gamma distribution".to_string())
+        })?;
+        for _ in 0..size {
+            let mean: f64 = gamma.sample(&mut rng);
+            let sample = if mean > 0.0 {
+                match scirs2_core::random::Poisson::new(mean) {
+                    Ok(poisson) => poisson.sample(&mut rng),
+                    // Beyond the sampler's range, where the relative spread is below 1e-8
+                    Err(_) => mean,
                 }
-                samples.push(F::from(sum).expect("Failed to convert to float"));
-            }
-        } else {
-            // For non-integer r..use gamma-Poisson mixture
-            let r_f64 = <f64 as scirs2_core::numeric::NumCast>::from(self.r).unwrap_or(1.0);
-            let p_f64 = <f64 as scirs2_core::numeric::NumCast>::from(self.p).unwrap_or(0.5);
-
-            for _ in 0..size {
-                // Generate gamma random variable with shape r and scale (1-p)/p
-                let gamma_distr = scirs2_core::random::Gamma::new(r_f64, (1.0 - p_f64) / p_f64)
-                    .map_err(|_| {
-                        StatsError::ComputationError(
-                            "Failed to create gamma distribution".to_string(),
-                        )
-                    })?;
-                let gamma_sample: f64 = gamma_distr.sample(&mut rng);
-
-                // Generate Poisson random variable with mean gamma_sample
-                let poisson_distr =
-                    scirs2_core::random::Poisson::new(gamma_sample).map_err(|_| {
-                        StatsError::ComputationError(
-                            "Failed to create Poisson distribution".to_string(),
-                        )
-                    })?;
-                let poisson_sample = poisson_distr.sample(&mut rng);
-
-                samples.push(F::from(poisson_sample).expect("Failed to convert to float"));
-            }
+            } else {
+                0.0
+            };
+            samples.push(F::from(sample).unwrap_or_else(F::nan));
         }
 
         Ok(samples)
@@ -548,31 +377,14 @@ impl<F: Float + NumCast + std::fmt::Display> NegativeBinomial<F> {
     /// assert!(entropy > 0.0);
     /// ```
     pub fn entropy(&self) -> F {
-        // For integer r, approximate using the mean and variance
-        // This is a reasonable approximation for large r
-        let half = F::from(0.5).expect("Failed to convert constant to float");
-        let two_pi_e = F::from(2.0 * std::f64::consts::PI * std::f64::consts::E)
-            .expect("Failed to convert to float");
-
-        // If r is large, use normal approximation
-        if self.r >= F::from(10.0).expect("Failed to convert constant to float") {
-            let variance = self.var();
-            return half * (two_pi_e * variance).ln();
+        let p = self.p.to_f64().unwrap_or(f64::NAN);
+        if p == 1.0 {
+            return F::zero();
         }
-
-        // For smaller r, compute entropy directly for some values
-        // (This is an approximation for the general case)
-        let one = F::one();
-        let q = one - self.p; // q = 1 - p
-        let mean = self.mean();
-
-        if Self::is_integer(self.r) {
-            // r * ln(1/p) - mean * ln(q)
-            return self.r * (-self.p.ln()) - mean * q.ln();
-        }
-
-        // For non-integer r, use mean and variance to approximate
-        half * (two_pi_e * self.var()).ln()
+        let r = self.r.to_f64().unwrap_or(f64::NAN);
+        let mode = ((r - 1.0) * (1.0 - p) / p).floor();
+        let entropy = discrete_entropy(|k| ln_probability(k, r, p), mode, f64::INFINITY);
+        F::from(entropy).unwrap_or_else(F::nan)
     }
 
     /// Calculate the mode of the distribution
@@ -604,36 +416,46 @@ impl<F: Float + NumCast + std::fmt::Display> NegativeBinomial<F> {
         ((self.r - one) * q / self.p).floor()
     }
 
-    // Helper method to check if a value is an integer
-    fn is_integer(value: F) -> bool {
-        value == value.floor()
-    }
-
-    // Helper method to calculate binomial coefficient C(n,k)
-    fn binom_coef(&self, n: usize, k: usize) -> F {
-        // For small values, calculate directly
-        if n <= 20 {
-            let mut result: u64 = 1;
-            for i in 0..k {
-                result = result * (n - i) as u64 / (i + 1) as u64;
-            }
-            F::from(result).expect("Failed to convert to float")
-        } else {
-            // For larger values, use ln_gamma for numerical stability
-            self.ln_binom_coef(n, k).exp()
+    fn ln_pmf(&self, k: f64) -> f64 {
+        let r = self.r.to_f64().unwrap_or(f64::NAN);
+        let p = self.p.to_f64().unwrap_or(f64::NAN);
+        if k.is_nan() {
+            return k;
         }
+        if !(k >= 0.0 && k.is_finite()) || k != k.floor() {
+            return f64::NEG_INFINITY;
+        }
+        if p == 1.0 {
+            return if k == 0.0 { 0.0 } else { f64::NEG_INFINITY };
+        }
+        ln_probability(k, r, p)
     }
 
-    // Helper method to calculate log of binomial coefficient ln(C(n,k))
-    fn ln_binom_coef(&self, n: usize, k: usize) -> F {
-        let n_f64 = n as f64;
-        let k_f64 = k as f64;
-
-        // ln(C(n,k)) = ln_gamma(n+1) - ln_gamma(k+1) - ln_gamma(n-k+1)
-        let result = ln_gamma(n_f64 + 1.0) - ln_gamma(k_f64 + 1.0) - ln_gamma(n_f64 - k_f64 + 1.0);
-
-        F::from(result).expect("Failed to convert to float")
+    /// `P(X <= k)` for an integer k
+    fn probability_up_to(&self, k: f64) -> f64 {
+        let r = self.r.to_f64().unwrap_or(f64::NAN);
+        let p = self.p.to_f64().unwrap_or(f64::NAN);
+        if k.is_nan() {
+            return k;
+        }
+        if k < 0.0 {
+            return 0.0;
+        }
+        if p == 1.0 || k == f64::INFINITY {
+            return 1.0;
+        }
+        // DLMF 8.17.24
+        inc_beta(r, k + 1.0, p, 1.0 - p).0
     }
+}
+
+/// Log-probability of k failures before success number r: `r / (r + k)` times the binomial
+/// probability of r successes in r + k trials, which is evaluated as in Loader (2000).
+fn ln_probability(k: f64, r: f64, p: f64) -> f64 {
+    let n = r + k;
+    ln_poisson_kernel(r, n * p) + ln_poisson_kernel(k, n * (1.0 - p))
+        - ln_poisson_kernel(n, n)
+        - (k / r).ln_1p()
 }
 
 /// Create a Negative Binomial distribution with the given parameters.
@@ -932,5 +754,71 @@ mod tests {
 
         // Variance = r(1-p)/p^2 = 2.5*0.7/0.3^2 = 19.44...
         assert_relative_eq!(var, 19.444444, epsilon = 1e-6);
+    }
+
+    /// References: mpmath
+    #[test]
+    fn test_negative_binomial_references() {
+        // r, p, k, pmf, cdf
+        for (r, p, k, pmf, cdf) in [
+            (3.0, 0.3, 7.0, 0.0800483796, 0.61721721359999997),
+            (2.5, 0.5, 0.0, 0.17677669529663688, 0.17677669529663688),
+            (0.1, 0.05, 40.0, 0.00036153998914161002, 0.99490276687823019),
+            (
+                3000.0,
+                0.6,
+                2000.0,
+                0.0069095183107843285,
+                0.50614173036519356,
+            ),
+            (
+                5.0,
+                0.001,
+                5000.0,
+                0.00017537926031330197,
+                0.56047174523295891,
+            ),
+        ] {
+            let nb = NegativeBinomial::new(r, p).expect("valid parameters");
+            assert_relative_eq!(nb.pmf(k), pmf, max_relative = 2e-13);
+            assert_relative_eq!(nb.cdf(k), cdf, max_relative = 2e-13);
+            assert_eq!(nb.ppf(cdf * (1.0 - 1e-9)).expect("valid p"), k);
+        }
+        // Quantiles beyond 1000 were an error
+        let nb = NegativeBinomial::new(1.0, 1e-9).expect("valid parameters");
+        let median = nb.ppf(0.5).expect("valid p");
+        assert_relative_eq!(median, 1e9 * std::f64::consts::LN_2, max_relative = 1e-8);
+        for k in [1e30, f64::INFINITY] {
+            assert_eq!((nb.pmf(k), nb.cdf(k)), (0.0, 1.0));
+        }
+        assert!(NegativeBinomial::new(f64::NAN, 0.5).is_err());
+    }
+
+    /// References: summation with mpmath
+    #[test]
+    fn test_negative_binomial_entropy() {
+        for (r, p, want) in [
+            (3.0, 0.3, 2.8627265125134086),
+            (2.5, 0.5, 2.0357246369078844),
+            (0.1, 0.05, 1.2958666656765258),
+            (300.0, 0.6, 4.3221459279064893),
+            (1.0, 0.01, 5.600153435484734),
+        ] {
+            let nb = NegativeBinomial::new(r, p).expect("valid parameters");
+            assert_relative_eq!(nb.entropy(), want, max_relative = 1e-13);
+        }
+        // r = 1 is the geometric distribution: -(ln p + (1 - p) / p ln(1 - p))
+        let p = 1e-9_f64;
+        let nb = NegativeBinomial::new(1.0, p).expect("valid parameters");
+        let want = -p.ln() - (1.0 - p) / p * (-p).ln_1p();
+        assert_relative_eq!(nb.entropy(), want, max_relative = 1e-12);
+    }
+
+    #[test]
+    fn test_negative_binomial_sampling_tiny_p() {
+        let nb = NegativeBinomial::new(4.0, 1e-20).expect("valid parameters");
+        let samples = nb.rvs(4000).expect("sampling");
+        let mean = samples.iter().sum::<f64>() / 4000.0;
+        assert!((mean / 4e20 - 1.0).abs() < 0.05, "mean {mean}");
     }
 }

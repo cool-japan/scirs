@@ -253,12 +253,12 @@ impl<F: Float + NumCast + std::fmt::Display> Distribution<F> for Normal<F> {
     }
 
     fn entropy(&self) -> F {
+        // ln(2 pi e scale^2) / 2
+        let two_pi_e = F::from(2.0 * std::f64::consts::PI * std::f64::consts::E)
+            .expect("Failed to convert to float");
         let half = F::from(0.5).expect("Failed to convert constant to float");
-        let two = F::from(2.0).expect("Failed to convert constant to float");
-        let pi = F::from(std::f64::consts::PI).expect("Failed to convert to float");
-        let e = F::from(std::f64::consts::E).expect("Failed to convert to float");
 
-        half + half * (two * pi * e * self.scale * self.scale).ln()
+        half * two_pi_e.ln() + self.scale.ln()
     }
 }
 
@@ -419,5 +419,15 @@ mod tests {
             "Sample std dev {} is outside expected range",
             std_dev
         );
+    }
+
+    /// The entropy was too large by 1/2
+    #[test]
+    fn test_normal_entropy() {
+        let normal = Normal::new(0.0, 1.0).expect("valid parameters");
+        assert_relative_eq!(normal.entropy(), 1.4189385332046727, epsilon = 1e-15);
+        let scaled = Normal::new(3.0, 1e-200).expect("valid parameters");
+        let want = 1.4189385332046727 + 1e-200_f64.ln();
+        assert_relative_eq!(scaled.entropy(), want, epsilon = 1e-13);
     }
 }

@@ -2,7 +2,8 @@
 //!
 //! This module provides functionality for the F distribution.
 
-use super::special::ln_gamma_generic;
+use super::special::{inc_beta, ln_gamma_generic};
+use super::truncated_kernel::f_quantile;
 use crate::error::{StatsError, StatsResult};
 use crate::sampling::SampleableDistribution;
 use scirs2_core::numeric::{Float, NumCast};
@@ -270,7 +271,7 @@ impl<T: Float + NumCast> F<T> {
     /// assert!((p_roundtrip - 0.5).abs() < 1e-6);
     /// ```
     pub fn ppf(&self, p: T) -> StatsResult<T> {
-        if p < T::zero() || p > T::one() {
+        if !(p >= T::zero() && p <= T::one()) {
             return Err(StatsError::DomainError(
                 "Probability must be between 0 and 1".to_string(),
             ));
@@ -300,37 +301,12 @@ impl<T: Float + NumCast> F<T> {
                 });
         }
 
-        let two = const_f64::<T>(2.0);
-        let dfn_half = self.dfn / two;
-        let dfd_half = self.dfd / two;
-
-        // Bisect on z in (0,1) against the regularized incomplete beta
-        // function I_z(dfn/2, dfd/2) = p (same pattern as `Beta::ppf`), then
-        // invert z = dfn*x_std/(dfn*x_std+dfd) to recover x_std.
-        let eps = const_f64::<T>(1e-12);
-        let mut lo = const_f64::<T>(1e-15);
-        let mut hi = T::one() - const_f64::<T>(1e-15);
-
-        for _ in 0..100 {
-            let mid = (lo + hi) * const_f64::<T>(0.5);
-            let cdf_mid = regularized_beta(mid, dfn_half, dfd_half);
-            if (cdf_mid - p).abs() < eps {
-                lo = mid;
-                hi = mid;
-                break;
-            }
-            if cdf_mid < p {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-            if (hi - lo) < eps {
-                break;
-            }
-        }
-
-        let z = (lo + hi) * const_f64::<T>(0.5);
-        let x_std = self.dfd * z / (self.dfn * (T::one() - z));
+        let quantile = match (self.dfn.to_f64(), self.dfd.to_f64(), p.to_f64()) {
+            (Some(d1), Some(d2), Some(p)) => f_quantile(d1, d2, p).and_then(|x| T::from(x)),
+            _ => None,
+        };
+        let x_std = quantile
+            .ok_or_else(|| StatsError::ComputationError("F quantile failed".to_string()))?;
 
         Ok(self.loc + x_std * self.scale)
     }
@@ -340,96 +316,10 @@ impl<T: Float + NumCast> F<T> {
 /// from Numerical Recipes / DLMF 8.17.22.
 #[allow(dead_code)]
 fn regularized_beta<T: Float>(x: T, a: T, b: T) -> T {
-    if x == T::zero() {
-        return T::zero();
-    }
-    if x == T::one() {
-        return T::one();
-    }
-
-    let one = T::one();
-    let two = const_f64::<T>(2.0);
-    let epsilon = const_f64::<T>(1e-14);
-    let tiny = const_f64::<T>(1e-30);
-    let max_iterations = 300;
-
-    // Use the symmetry relation I_x(a,b) = 1 - I_{1-x}(b,a)
-    // when x > (a+1)/(a+b+2) for better convergence.
-    let threshold = (a + one) / (a + b + two);
-    let use_symmetry = x > threshold;
-
-    let (x_cf, a_cf, b_cf) = if use_symmetry {
-        (one - x, b, a)
-    } else {
-        (x, a, b)
+    let (Some(x), Some(a), Some(b)) = (x.to_f64(), a.to_f64(), b.to_f64()) else {
+        return T::nan();
     };
-
-    // Compute the prefactor: x^a * (1-x)^b / (a * B(a,b))
-    // Use log to avoid overflow
-    let ln_prefactor =
-        a_cf * x_cf.ln() + b_cf * (one - x_cf).ln() - a_cf.ln() - ln_beta(a_cf, b_cf);
-    let prefactor = ln_prefactor.exp();
-
-    // Lentz's algorithm for the continued fraction
-    // CF = 1/(1 + d1/(1 + d2/(1 + ...)))
-    // where d_{2m+1} = -(a+m)(a+b+m) x / ((a+2m)(a+2m+1))
-    //       d_{2m}   =  m(b-m) x       / ((a+2m-1)(a+2m))
-    let mut f = one;
-    let mut c = one;
-    let mut d = one - (a_cf + b_cf) * x_cf / (a_cf + one);
-    if d.abs() < tiny {
-        d = tiny;
-    }
-    d = one / d;
-    f = d;
-
-    for m in 1..=max_iterations {
-        let m_f = T::from(m as f64).expect("Failed to convert to float");
-
-        // Even step: d_{2m} = m(b-m)x / ((a+2m-1)(a+2m))
-        let two_m = two * m_f;
-        let num_even = m_f * (b_cf - m_f) * x_cf / ((a_cf + two_m - one) * (a_cf + two_m));
-
-        d = one + num_even * d;
-        if d.abs() < tiny {
-            d = tiny;
-        }
-        c = one + num_even / c;
-        if c.abs() < tiny {
-            c = tiny;
-        }
-        d = one / d;
-        let delta = c * d;
-        f = f * delta;
-
-        // Odd step: d_{2m+1} = -(a+m)(a+b+m)x / ((a+2m)(a+2m+1))
-        let num_odd =
-            -(a_cf + m_f) * (a_cf + b_cf + m_f) * x_cf / ((a_cf + two_m) * (a_cf + two_m + one));
-
-        d = one + num_odd * d;
-        if d.abs() < tiny {
-            d = tiny;
-        }
-        c = one + num_odd / c;
-        if c.abs() < tiny {
-            c = tiny;
-        }
-        d = one / d;
-        let delta = c * d;
-        f = f * delta;
-
-        if (delta - one).abs() < epsilon {
-            break;
-        }
-    }
-
-    let result = prefactor * f;
-
-    if use_symmetry {
-        one - result
-    } else {
-        result
-    }
+    T::from(inc_beta(a, b, x, 1.0 - x).0).unwrap_or_else(T::nan)
 }
 
 /// Natural logarithm of the Beta function: ln B(a,b) = ln Γ(a) + ln Γ(b) - ln Γ(a+b)
@@ -643,6 +533,22 @@ mod tests {
                 "ppf({p}) = {x} should be >= ppf of smaller p = {prev}"
             );
             prev = x;
+        }
+    }
+
+    /// Small quantiles were those of an absolute error of 1e-12 in the CDF. References: mpmath.
+    #[test]
+    fn test_f_ppf_references() {
+        for (d1, d2, p, want) in [
+            (1.0, 1.0, 1e-08, 2.4674011002723402e-16),
+            (0.5, 7.0, 1e-08, 3.0119932802505185e-32),
+            (5.0, 10.0, 1e-08, 0.0003573206364386897),
+            (200.0, 9.0, 0.01, 0.40046897876746201),
+            (1.0, 1.0, 0.999, 405284.06790284819),
+            (5.0, 10.0, 0.9, 2.5216406862096238),
+        ] {
+            let dist = F::new(d1, d2, 0.0, 1.0).expect("valid parameters");
+            assert_relative_eq!(dist.ppf(p).expect("valid p"), want, max_relative = 1e-12);
         }
     }
 }

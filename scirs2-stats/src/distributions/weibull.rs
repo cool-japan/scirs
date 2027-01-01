@@ -149,7 +149,7 @@ impl<F: Float + NumCast + std::fmt::Display> Weibull<F> {
         // Calculate 1 - exp(-(x/scale)^shape)
         let x_scaled = x_shifted / self.scale;
         let x_powshape = x_scaled.powf(self.shape);
-        F::one() - (-x_powshape).exp()
+        -(-x_powshape).exp_m1()
     }
 
     /// Survival function `P(X > x) = 1 - CDF(x)`, evaluated directly.
@@ -202,7 +202,7 @@ impl<F: Float + NumCast + std::fmt::Display> Weibull<F> {
         // Compute the quantile directly from the formula
         // x = scale * (-ln(1-p))^(1/shape) + loc
         let one = F::one();
-        let ln_term = (one - p).ln();
+        let ln_term = (-p).ln_1p();
         let quantile = self.scale * ((-ln_term).powf(one / self.shape)) + self.loc;
 
         Ok(quantile)
@@ -696,5 +696,17 @@ mod tests {
                 "var for shape {shape}: got {got_var:e}, want {var:e}"
             );
         }
+    }
+
+    #[test]
+    fn test_weibull_small_probabilities() {
+        let weibull = Weibull::new(2.0, 2.0, 0.0).expect("valid parameters");
+        // 1 - exp(-t) = t (1 - t / 2 + ...) with t = 1e-20
+        assert_relative_eq!(weibull.cdf(2e-10), 1e-20, max_relative = 1e-15);
+        assert_relative_eq!(
+            weibull.ppf(1e-20).expect("ppf"),
+            2e-10,
+            max_relative = 1e-15
+        );
     }
 }

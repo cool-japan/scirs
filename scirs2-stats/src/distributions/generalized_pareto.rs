@@ -135,7 +135,7 @@ impl<F: Float + NumCast + std::fmt::Display> GeneralizedPareto<F> {
 
         if abs_xi < 1e-10 {
             // ξ → 0: Exponential
-            F::one() - (-z).exp()
+            -(-z).exp_m1()
         } else {
             let one = F::one();
             let base = one + self.xi * z;
@@ -143,7 +143,7 @@ impl<F: Float + NumCast + std::fmt::Display> GeneralizedPareto<F> {
                 return F::one();
             }
             let exponent = -one / self.xi;
-            F::one() - base.powf(exponent)
+            -(exponent * (self.xi * z).ln_1p()).exp_m1()
         }
     }
 
@@ -167,11 +167,10 @@ impl<F: Float + NumCast + std::fmt::Display> GeneralizedPareto<F> {
 
         let x = if abs_xi < 1e-10 {
             // Exponential quantile
-            self.mu + self.sigma * (-(F::one() - q).ln())
+            self.mu - self.sigma * (-q).ln_1p()
         } else {
             // General GPD quantile
-            let one = F::one();
-            let base = (one - q).powf(-self.xi) - one;
+            let base = (-self.xi * (-q).ln_1p()).exp_m1();
             self.mu + self.sigma * base / self.xi
         };
 
@@ -371,5 +370,15 @@ mod tests {
         // ξ=0 (exponential): mean=σ=2, var=σ²=4
         assert!((gpd.mean().expect("mean exists") - 2.0).abs() < 1e-10);
         assert!((gpd.variance().expect("variance exists") - 4.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_gpd_small_probabilities() {
+        for xi in [0.0, 0.5, -0.5] {
+            let gpd = GeneralizedPareto::new(xi, 1.0, 0.0).expect("valid parameters");
+            let (cdf, ppf) = (gpd.cdf(1e-20_f64), gpd.ppf(1e-20).expect("ppf"));
+            assert!((cdf / 1e-20 - 1.0).abs() < 1e-15, "{xi}: {cdf:e}");
+            assert!((ppf / 1e-20 - 1.0).abs() < 1e-15, "{xi}: {ppf:e}");
+        }
     }
 }

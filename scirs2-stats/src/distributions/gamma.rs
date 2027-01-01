@@ -357,8 +357,7 @@ impl<F: Float + NumCast + Debug + Send + Sync + 'static + std::fmt::Display> Sci
     for Gamma<F>
 {
     fn mean(&self) -> F {
-        // For Gamma distribution, mean = shape * scale
-        self.shape * self.scale
+        self.loc + self.shape * self.scale
     }
 
     fn var(&self) -> F {
@@ -728,5 +727,11 @@ mod tests {
                 "entropy for shape = {shape}: got {entropy}, want {expected} (relative {relative:e})"
             );
         }
+    }
+
+    #[test]
+    fn test_gamma_mean_includes_location() {
+        let gamma = Gamma::new(3.0, 2.0, 10.0).expect("valid parameters");
+        assert_eq!(ScirsDist::mean(&gamma), 16.0);
     }
 }

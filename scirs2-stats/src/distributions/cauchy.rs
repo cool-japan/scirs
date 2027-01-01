@@ -121,7 +121,12 @@ impl<F: Float + NumCast + std::fmt::Display> Cauchy<F> {
 
         // CDF = 0.5 + (1/π) * arctan((x - loc) / scale)
         let z = (x - self.loc) / self.scale;
-        half + z.atan() / pi
+        if z < -F::one() {
+            // The same angle without the cancellation in the lower tail
+            (-z.recip()).atan() / pi
+        } else {
+            half + z.atan() / pi
+        }
     }
 
     /// Survival function `P(X > x) = 1 - CDF(x)`, evaluated directly.
@@ -185,7 +190,15 @@ impl<F: Float + NumCast + std::fmt::Display> Cauchy<F> {
         let half = F::from(0.5).expect("Failed to convert constant to float");
 
         // Quantile = loc + scale * tan(π * (p - 0.5))
-        let tan_term = (pi * (p - half)).tan();
+        // and close to 0 and 1, where that angle is rounded to a pole, its complement
+        let quarter = half * half;
+        let tan_term = if p < quarter {
+            -(pi * p).tan().recip()
+        } else if p > half + quarter {
+            (pi * (F::one() - p)).tan().recip()
+        } else {
+            (pi * (p - half)).tan()
+        };
         let quantile = self.loc + self.scale * tan_term;
 
         Ok(quantile)
@@ -672,5 +685,17 @@ mod tests {
             let x_back = cauchy.ppf(p).expect("Operation failed");
             assert_relative_eq!(x_back, x, epsilon = 1e-7);
         }
+    }
+
+    /// In the tails, cdf(-x) = 1 / (pi x) up to terms of order x^-3
+    #[test]
+    fn test_cauchy_lower_tail() {
+        let cauchy = Cauchy::new(0.0, 1.0).expect("valid parameters");
+        let pi = std::f64::consts::PI;
+        assert_relative_eq!(cauchy.cdf(-1e20), 1e-20 / pi, max_relative = 1e-15);
+        assert_relative_eq!(cauchy.cdf(-1.0), 0.25, max_relative = 1e-15);
+        let quantile = cauchy.ppf(1e-20).expect("ppf");
+        assert_relative_eq!(quantile, -1e20 / pi, max_relative = 1e-15);
+        assert_eq!(cauchy.ppf(0.0).expect("ppf"), f64::NEG_INFINITY);
     }
 }

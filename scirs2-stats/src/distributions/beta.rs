@@ -2,7 +2,8 @@
 //!
 //! This module provides functionality for the Beta distribution.
 
-use super::special::ln_gamma_generic;
+use super::special::{inc_beta, ln_gamma, ln_gamma_generic, ln_gamma_ratio};
+use super::truncated_kernel::beta_quantile;
 use crate::error::{StatsError, StatsResult};
 use crate::sampling::SampleableDistribution;
 use crate::traits::{ContinuousCDF, ContinuousDistribution, Distribution as ScirsDist};
@@ -10,6 +11,7 @@ use scirs2_core::ndarray::Array1;
 use scirs2_core::numeric::{Float, NumCast};
 use scirs2_core::random::{Beta as RandBeta, Distribution};
 use statrs::function::beta::beta_reg;
+use statrs::function::gamma::digamma;
 use std::fmt::Debug;
 
 /// Helper to convert f64 constants to generic Float type
@@ -256,7 +258,7 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> Beta<F> {
     /// assert!((x - 0.5).abs() < 1e-6);
     /// ```
     pub fn ppf(&self, p: F) -> StatsResult<F> {
-        if p < F::zero() || p > F::one() {
+        if !(p >= F::zero() && p <= F::one()) {
             return Err(StatsError::DomainError(
                 "Probability must be between 0 and 1".to_string(),
             ));
@@ -270,38 +272,22 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> Beta<F> {
             return Ok(self.loc + self.scale);
         }
 
-        // For the symmetric case where alpha = beta
-        if self.alpha == self.beta {
-            // Symmetric around 0.5
-            if p == const_f64::<F>(0.5) {
-                return Ok(self.loc + self.scale * const_f64::<F>(0.5));
-            }
-        }
-
-        // Use bisection method for robustness, then polish with Newton-Raphson.
-        let eps = const_f64::<F>(1e-12);
-        let mut lo = const_f64::<F>(1e-15);
-        let mut hi = F::one() - const_f64::<F>(1e-15);
-
-        // Bisection to get a good bracket
-        for _ in 0..100 {
-            let mid = (lo + hi) * const_f64::<F>(0.5);
-            let cdf_mid = regularized_incomplete_beta(mid, self.alpha, self.beta);
-            if (cdf_mid - p).abs() < eps {
-                return Ok(self.loc + mid * self.scale);
-            }
-            if cdf_mid < p {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-            if (hi - lo) < eps {
-                break;
-            }
-        }
-
-        let x_unit = (lo + hi) * const_f64::<F>(0.5);
-        Ok(self.loc + x_unit * self.scale)
+        let (Some(a), Some(b), Some(p)) = (self.alpha.to_f64(), self.beta.to_f64(), p.to_f64())
+        else {
+            return Err(StatsError::ComputationError(
+                "Beta quantile arguments are not representable as f64".to_string(),
+            ));
+        };
+        // The median of a symmetric distribution is known exactly
+        let quantile = if a == b && p == 0.5 {
+            Some(0.5)
+        } else {
+            beta_quantile(a, b, p)
+        };
+        quantile
+            .and_then(F::from)
+            .map(|x| self.loc + x * self.scale)
+            .ok_or_else(|| StatsError::ComputationError("Beta quantile failed".to_string()))
     }
 
     /// Generate random samples from the distribution
@@ -417,93 +403,10 @@ fn initial_beta_quantile_guess<F: Float + NumCast>(p: F, alpha: F, beta: F) -> F
 /// (same algorithm as DLMF 8.17.22 / Numerical Recipes).
 #[allow(dead_code)]
 fn regularized_incomplete_beta<F: Float + NumCast>(x: F, a: F, b: F) -> F {
-    if x <= F::zero() {
-        return F::zero();
-    }
-    if x >= F::one() {
-        return F::one();
-    }
-
-    let one = F::one();
-    let two = const_f64::<F>(2.0);
-    let epsilon = const_f64::<F>(1e-14);
-    let tiny = const_f64::<F>(1e-30);
-    let max_iterations = 300;
-
-    // Use the symmetry relation I_x(a,b) = 1 - I_{1-x}(b,a)
-    // when x > (a+1)/(a+b+2) for better convergence.
-    let threshold = (a + one) / (a + b + two);
-    let use_symmetry = x > threshold;
-
-    let (x_cf, a_cf, b_cf) = if use_symmetry {
-        (one - x, b, a)
-    } else {
-        (x, a, b)
+    let (Some(x), Some(a), Some(b)) = (x.to_f64(), a.to_f64(), b.to_f64()) else {
+        return F::nan();
     };
-
-    // Compute the prefactor: x^a * (1-x)^b / (a * B(a,b))
-    // Use log to avoid overflow
-    let ln_prefactor =
-        a_cf * x_cf.ln() + b_cf * (one - x_cf).ln() - a_cf.ln() - ln_beta_fn(a_cf, b_cf);
-    let prefactor = ln_prefactor.exp();
-
-    // Lentz's algorithm for the continued fraction
-    let mut f = one;
-    let mut c = one;
-    let mut d = one - (a_cf + b_cf) * x_cf / (a_cf + one);
-    if d.abs() < tiny {
-        d = tiny;
-    }
-    d = one / d;
-    f = d;
-
-    for m in 1..=max_iterations {
-        let m_f = const_f64::<F>(m as f64);
-
-        // Even step: d_{2m} = m(b-m)x / ((a+2m-1)(a+2m))
-        let two_m = two * m_f;
-        let num_even = m_f * (b_cf - m_f) * x_cf / ((a_cf + two_m - one) * (a_cf + two_m));
-
-        d = one + num_even * d;
-        if d.abs() < tiny {
-            d = tiny;
-        }
-        c = one + num_even / c;
-        if c.abs() < tiny {
-            c = tiny;
-        }
-        d = one / d;
-        let delta = c * d;
-        f = f * delta;
-
-        // Odd step: d_{2m+1} = -(a+m)(a+b+m)x / ((a+2m)(a+2m+1))
-        let num_odd =
-            -(a_cf + m_f) * (a_cf + b_cf + m_f) * x_cf / ((a_cf + two_m) * (a_cf + two_m + one));
-
-        d = one + num_odd * d;
-        if d.abs() < tiny {
-            d = tiny;
-        }
-        c = one + num_odd / c;
-        if c.abs() < tiny {
-            c = tiny;
-        }
-        d = one / d;
-        let delta = c * d;
-        f = f * delta;
-
-        if (delta - one).abs() < epsilon {
-            break;
-        }
-    }
-
-    let result = prefactor * f;
-
-    if use_symmetry {
-        one - result
-    } else {
-        result
-    }
+    F::from(inc_beta(a, b, x, 1.0 - x).0).unwrap_or_else(F::nan)
 }
 
 /// Natural logarithm of the Beta function: ln B(a,b) = ln Γ(a) + ln Γ(b) - ln Γ(a+b)
@@ -523,8 +426,7 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> SampleableDistribution<F> f
 impl<F: Float + NumCast + Debug + std::fmt::Display> ScirsDist<F> for Beta<F> {
     /// Return the mean of the distribution
     fn mean(&self) -> F {
-        // Mean = alpha / (alpha + beta)
-        self.alpha / (self.alpha + self.beta)
+        self.loc + self.scale * self.alpha / (self.alpha + self.beta)
     }
 
     /// Return the variance of the distribution
@@ -547,16 +449,17 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> ScirsDist<F> for Beta<F> {
 
     /// Return the entropy of the distribution
     fn entropy(&self) -> F {
-        // Entropy for Beta distribution:
-        // log(B(a,b)) - (a-1)*(psi(a) - psi(a+b)) - (b-1)*(psi(b) - psi(a+b))
-        // where psi is the digamma function
-        //
-        // For simplicity, we'll return a basic approximation using the beta
-        // function -- `ln B(a,b)` taken straight from log-gamma, since
-        // `beta_function(a, b).ln()` overflowed to `-inf`/`NaN` for
-        // `a + b` above ~142 (defect class of cool-japan/scirs#131). The
-        // digamma terms of the exact formula above are still omitted.
-        ln_beta_fn(self.alpha, self.beta) + self.scale.ln()
+        // ln B(a,b) - (a-1) psi(a) - (b-1) psi(b) + (a+b-2) psi(a+b) + ln(scale)
+        let (Some(a), Some(b), Some(scale)) =
+            (self.alpha.to_f64(), self.beta.to_f64(), self.scale.to_f64())
+        else {
+            return F::nan();
+        };
+        let entropy =
+            ln_gamma(a) - ln_gamma_ratio(b, a) - (a - 1.0) * digamma(a) - (b - 1.0) * digamma(b)
+                + (a + b - 2.0) * digamma(a + b)
+                + scale.ln();
+        F::from(entropy).unwrap_or_else(F::nan)
     }
 }
 
@@ -866,17 +769,17 @@ mod tests {
         assert_relative_eq!(scaled.pdf(1.0), standard.pdf(0.5) / 2.0, epsilon = 1e-12);
     }
 
-    /// `entropy` returns `ln B(a, b) + ln(scale)`; it used to go through
-    /// `beta_function(a, b).ln()`, i.e. `-inf` for `a + b >= ~142` and `NaN`
-    /// beyond. Reference `ln B(a,b)` values from mpmath at 50 digits.
+    /// `entropy` left the digamma terms out, and before that it overflowed for `a + b` above 142.
+    /// References: mpmath.
     #[test]
     fn test_beta_entropy_finite_for_large_parameters() {
         let cases: &[(f64, f64, f64)] = &[
-            (2.0, 3.0, -2.4849066497880003),
-            (0.5, 0.5, 1.1447298858494002),
-            (80.0, 80.0, -111.82748759361559),
-            (100.0, 100.0, -139.66525908670664),
-            (1000.0, 1000.0, -1388.4826016359023),
+            (2.0, 3.0, -0.23490664978800031),
+            (0.5, 0.5, -0.24156447527049044),
+            (80.0, 80.0, -1.8149401265279897),
+            (100.0, 100.0, -1.9258798513054446),
+            (1000.0, 1000.0, -3.0749100021471314),
+            (0.1, 3.0, -8.0107842781892747),
         ];
 
         for &(alpha, beta_param, expected) in cases {
@@ -893,6 +796,29 @@ mod tests {
                 "entropy for Beta({alpha}, {beta_param}): got {entropy}, want {expected} \
                  (relative {relative:e})"
             );
+        }
+    }
+
+    #[test]
+    fn test_beta_mean_and_entropy_with_location_and_scale() {
+        let dist = Beta::new(2.0, 3.0, 10.0, 5.0).expect("valid parameters");
+        assert_eq!(ScirsDist::mean(&dist), 12.0);
+        let want = -0.23490664978800031 + 5.0_f64.ln();
+        assert_relative_eq!(ScirsDist::entropy(&dist), want, epsilon = 1e-14);
+    }
+
+    /// The quantile was only accurate to an absolute 1e-12. References: mpmath.
+    #[test]
+    fn test_beta_ppf_references() {
+        for (a, b, p, want) in [
+            (2.0, 2.0, 1e-08, 5.7736138083535339e-5),
+            (0.1, 3.0, 1e-05, 2.366901351944922e-51),
+            (300.0, 200.0, 1e-08, 0.47487455837751287),
+            (2.0, 5.0, 0.75, 0.38947948520072443),
+            (100.0, 0.1, 0.25, 0.99964540485859695),
+        ] {
+            let dist = Beta::new(a, b, 0.0, 1.0).expect("valid parameters");
+            assert_relative_eq!(dist.ppf(p).expect("valid p"), want, max_relative = 1e-12);
         }
     }
 }

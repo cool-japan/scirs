@@ -139,8 +139,12 @@ impl<F: Float + NumCast + std::fmt::Display> Pareto<F> {
         }
 
         // CDF = 1 - (scale / (x - loc))^shape
-        let ratio = self.scale / x_adjusted;
-        F::one() - ratio.powf(self.shape)
+        if x_adjusted == F::infinity() {
+            return F::one();
+        }
+        // = 1 - exp(shape ln(1 - (x - loc - scale) / (x - loc)))
+        let excess = (x_adjusted - self.scale) / x_adjusted;
+        -(self.shape * (-excess).ln_1p()).exp_m1()
     }
 
     /// Survival function `P(X > x) = 1 - CDF(x)`, evaluated directly.
@@ -193,8 +197,7 @@ impl<F: Float + NumCast + std::fmt::Display> Pareto<F> {
         // Compute the quantile directly from the formula
         // x = scale / (1 - p)^(1/shape) + loc
         let one = F::one();
-        let one_minus_p = one - p;
-        let pow = one_minus_p.powf(one / self.shape);
+        let pow = ((-p).ln_1p() / self.shape).exp();
         let quantile = self.scale / pow + self.loc;
 
         Ok(quantile)
@@ -573,5 +576,16 @@ mod tests {
 
         // Median should be close to 1.2599210 (within reason for random samples)
         assert!((median - 1.2599210).abs() < 0.2);
+    }
+
+    #[test]
+    fn test_pareto_small_probabilities() {
+        let pareto = Pareto::new(3.0, 1.0, 0.0).expect("valid parameters");
+        // 1 - (1 + e)^-3 = 3 e - 6 e^2 + ...
+        let e = 2.0_f64.powi(-50);
+        assert_relative_eq!(pareto.cdf(1.0 + e), 3.0 * e, max_relative = 1e-14);
+        assert_relative_eq!(pareto.cdf(2.0), 0.875, max_relative = 1e-15);
+        assert_relative_eq!(pareto.ppf(0.875).expect("ppf"), 2.0, max_relative = 1e-15);
+        assert_eq!(pareto.cdf(f64::INFINITY), 1.0);
     }
 }

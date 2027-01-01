@@ -316,12 +316,14 @@ impl<F: Float + NumCast + Send + Sync + 'static + std::fmt::Display> ScirsDist<F
     }
 
     fn var(&self) -> F {
-        // Variance is df/(df-2) * scale^2 for df > 2
-        // Undefined for df <= 2
-        if self.df <= const_f64::<F>(2.0) {
-            F::nan()
+        let two = const_f64::<F>(2.0);
+        if self.df > two {
+            self.df / (self.df - two) * self.scale * self.scale
+        } else if self.df > F::one() {
+            F::infinity()
         } else {
-            self.df / (self.df - const_f64::<F>(2.0)) * self.scale * self.scale
+            // Without a mean there is no variance either
+            F::nan()
         }
     }
 
@@ -656,6 +658,10 @@ mod tests {
         assert!(t1.mean().is_nan());
         assert!(t1.var().is_nan());
         assert!(t1.std().is_nan());
+
+        // The mean exists for 1 < df <= 2, the variance is infinite
+        let t2 = StudentT::new(2.0, 0.0, 1.0).expect("test/example should not fail");
+        assert_eq!((t2.mean(), t2.var()), (0.0, f64::INFINITY));
 
         // Check that entropy returns a reasonable value
         let entropy = t5.entropy();

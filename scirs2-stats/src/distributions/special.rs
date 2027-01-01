@@ -289,7 +289,9 @@ fn adaptive(f: &dyn Fn(f64) -> f64, length: f64) -> f64 {
         // A coarse rule can miss a peak, so the scale may grow
         scale = scale.max(left_abs + right_abs);
         let fine = left + right;
-        if (fine - coarse).abs() <= 4.0 * f64::EPSILON * scale || depth >= 60 {
+        // For a smooth function, halving divides the error of the rule by about 2^40, so that
+        // `fine` is exact to rounding long before the two values agree to rounding
+        if (fine - coarse).abs() <= 1e-12 * scale || depth >= 60 {
             total += fine;
         } else {
             pending.push((middle, b, right, depth + 1));
@@ -297,6 +299,82 @@ fn adaptive(f: &dyn Fn(f64) -> f64, length: f64) -> f64 {
         }
     }
     total
+}
+
+/// Terms of a discrete entropy that are added one by one on either side of the mode
+const DIRECT_TERMS: usize = 20_000;
+
+/// Entropy `-sum p(k) ln p(k)` over the integers `0..=last` of a unimodal distribution.
+///
+/// `ln_pmf` must also make sense between the integers: where the distribution is so wide that
+/// many terms are left, each of them is the integral over the unit interval around it to within
+/// rounding, and the integral over all of them replaces the sum. The result then has a relative
+/// accuracy of about 1e-11, because the distance from the mode is rounded in `k`.
+pub(crate) fn discrete_entropy<G: Fn(f64) -> f64>(ln_pmf: G, mode: f64, last: f64) -> f64 {
+    let mode = mode.max(0.0).min(last);
+    let mut sum = 0.0;
+    // Adds up to `count` terms; returns where to go on, if there are terms left that matter
+    let mut add = |start: f64, direction: f64, count: usize| -> Option<f64> {
+        let mut k = start;
+        for _ in 0..count {
+            if !(k >= 0.0 && k <= last) {
+                return None;
+            }
+            let ln_p = ln_pmf(k);
+            if ln_p > f64::NEG_INFINITY {
+                let term = -ln_p * ln_p.exp();
+                sum += term;
+                if ln_p < -1.0 && term <= 1e-18 * sum {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+            k += direction;
+        }
+        (k >= 0.0 && k <= last).then_some(k)
+    };
+    let above = add(mode, 1.0, DIRECT_TERMS);
+    let below = add(mode - 1.0, -1.0, DIRECT_TERMS);
+    // The mass function can be steep at 0, so its first terms are not left to the integral
+    if let Some(k) = below {
+        add(0.0, 1.0, DIRECT_TERMS.min(k as usize + 1));
+    }
+
+    let integral = |from: f64, to: f64| {
+        let part = integrate_peaked(&ln_pmf, |k| -ln_pmf(k), from, to, mode);
+        part.ln_scale.exp() * part.value
+    };
+    if let Some(k) = above {
+        sum += integral(k - 0.5, last);
+    }
+    if let Some(k) = below {
+        sum += integral(DIRECT_TERMS as f64 - 0.5, k + 0.5);
+    }
+    sum
+}
+
+/// `exp(x) E1(x)` with the exponential integral E1, for x > 0
+pub(crate) fn scaled_exp_integral(x: f64) -> f64 {
+    if x < 1.0 {
+        // DLMF 6.6.2
+        const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
+        let (mut power, mut sum) = (1.0, -EULER_GAMMA - x.ln());
+        for k in 1..40 {
+            let k = k as f64;
+            power *= -x / k;
+            sum -= power / k;
+        }
+        return sum * x.exp();
+    }
+    // Continued fraction (DLMF 6.9.1, contracted) from the back; its error falls like
+    // exp(-4 sqrt(n x))
+    let mut tail = 0.0;
+    for n in (1..=120).rev() {
+        let n = n as f64;
+        tail = n * n / (x + 2.0 * n + 1.0 - tail);
+    }
+    1.0 / (x + 1.0 - tail)
 }
 
 #[cfg(test)]
@@ -389,5 +467,21 @@ mod tests {
         );
         let empty = integrate_peaked(normal, |_| 1.0, 1.0, 1.0, 0.0);
         assert_eq!(empty.value, 0.0);
+    }
+
+    /// References: mpmath
+    #[test]
+    fn scaled_exp_integral_references() {
+        for (x, want) in [
+            (1e-10, 22.448635267383787),
+            (0.3, 1.2225356050805856),
+            (0.999, 0.59675131336868582),
+            (1.0, 0.59634736232319407),
+            (2.0, 0.36132861688822258),
+            (15.0, 0.062720279107409242),
+            (1000000.0, 9.9999900000199999e-7),
+        ] {
+            close(scaled_exp_integral(x), want, 1e-14);
+        }
     }
 }

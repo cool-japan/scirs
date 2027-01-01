@@ -66,6 +66,7 @@
 //! assert_eq!(block.shape(), &[8, 6]);
 //! ```
 
+use super::special::scaled_exp_integral;
 use crate::distributions::normal::Normal;
 use crate::error::{StatsError, StatsResult};
 use crate::error_messages::validation;
@@ -438,21 +439,15 @@ where
     }
 
     fn entropy(&self) -> F {
-        // Exact entropy involves the modified Bessel function K_{1/2}, which
-        // simplifies because K_{1/2} has a closed form. For the Inverse
-        // Gaussian distribution:
-        //   H(X) = (1/2) log(2π e μ³ / λ) - (3/2) E[log(X / μ)]
-        // The expectation E[log(X/μ)] does not have a simple closed form in
-        // standard libraries, so we report the lower-bound dominant term
-        // matching SciPy's `entropy` (estimated by series). For now we return
-        // the leading Gaussian-like term, which is accurate to first order
-        // and never causes nonsense outputs:
-        //   ≈ (1/2) log(2π e μ³ / λ)
-        let half = F::from(0.5).expect("0.5 representable");
-        let two = F::from(2.0).expect("2.0 representable");
-        let pi = F::from(std::f64::consts::PI).expect("π representable");
-        let e = F::from(std::f64::consts::E).expect("e representable");
-        half * (two * pi * e * self.mu * self.mu * self.mu / self.lambda).ln()
+        // H = ln(2 pi e mu^3 / lambda) / 2 + 3/2 E[ln(X / mu)], and the expectation is
+        // -exp(t) E1(t) with t = 2 lambda / mu
+        let (Some(mu), Some(lambda)) = (self.mu.to_f64(), self.lambda.to_f64()) else {
+            return F::nan();
+        };
+        let two_pi_e = 2.0 * std::f64::consts::PI * std::f64::consts::E;
+        let entropy = 0.5 * (two_pi_e.ln() + 3.0 * mu.ln() - lambda.ln())
+            - 1.5 * scaled_exp_integral(2.0 * lambda / mu);
+        F::from(entropy).unwrap_or_else(F::nan)
     }
 }
 
@@ -768,5 +763,24 @@ mod tests {
         let block = n.rvs_array(&[4, 5]).expect("rvs_array");
         assert_eq!(block.shape(), &[4, 5]);
         assert_eq!(block.len(), 20);
+    }
+
+    /// The term with the expectation of ln(X) was left out. References: mpmath.
+    #[test]
+    fn test_inverse_gaussian_entropy() {
+        for (mu, lambda, want) in [
+            (1.0, 1.0, 0.87694560787233886),
+            (2.0, 0.5, 1.4208669455989677),
+            (0.5, 30.0, -1.3337784558973164),
+            (1.0, 0.001, -3.603206082012285),
+            (1.0, 100000.0, -4.3375316992429418),
+        ] {
+            let ig = InverseGaussian::new(mu, lambda).expect("valid parameters");
+            let got: f64 = crate::traits::Distribution::entropy(&ig);
+            assert!(
+                (got - want).abs() < 1e-14 * want.abs().max(1.0),
+                "{got} vs {want}"
+            );
+        }
     }
 }

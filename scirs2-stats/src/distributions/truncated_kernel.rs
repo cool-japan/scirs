@@ -176,6 +176,11 @@ impl TruncatedKernel {
         if p >= 1.0 {
             return self.upper;
         }
+        (self.x0 + self.offset(self.transformed_quantile(p))).clamp(self.lower, self.upper)
+    }
+
+    /// The quantile for `0 < p < 1` in the transformed variable relative to `x0`
+    fn transformed_quantile(&self, p: f64) -> f64 {
         // The logarithm of either tail mass is concave in s, for which Newton's method is
         // safe; the smaller tail is the one that determines x accurately.
         let from_below = p <= 0.5;
@@ -226,7 +231,7 @@ impl TruncatedKernel {
                 break;
             }
         }
-        (self.x0 + self.offset(s)).clamp(self.lower, self.upper)
+        s
     }
 
     /// Mean and variance
@@ -238,4 +243,23 @@ impl TruncatedKernel {
             .ratio(self.total);
         ((self.x0 + shift).clamp(self.lower, self.upper), variance)
     }
+}
+
+/// The quantile of the whole beta distribution for `0 < p < 1`
+pub(super) fn beta_quantile(a: f64, b: f64, p: f64) -> Option<f64> {
+    TruncatedKernel::new(Family::Beta { a, b }, 0.0, 1.0).map(|kernel| kernel.quantile(p))
+}
+
+/// The quantile of the F distribution for `0 < p < 1`
+///
+/// `Z = d1 X / (d1 X + d2)` has the distribution Beta(d1/2, d2/2), with a peak at
+/// `d1 / (d1 + d2)`, where X is 1. The transformed variable is the logarithm of the odds of Z
+/// relative to the peak, and so that of X.
+pub(super) fn f_quantile(d1: f64, d2: f64, p: f64) -> Option<f64> {
+    let family = Family::Beta {
+        a: 0.5 * d1,
+        b: 0.5 * d2,
+    };
+    let kernel = TruncatedKernel::new(family, 0.0, 1.0)?;
+    Some(kernel.transformed_quantile(p).exp())
 }

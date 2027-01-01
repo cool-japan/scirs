@@ -206,7 +206,7 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> Exponential<F> {
         }
 
         // CDF = 1 - exp(-λ * x)
-        F::one() - (-self.rate * x_adj).exp()
+        -(-self.rate * x_adj).exp_m1()
     }
 
     /// Survival function `P(X > x) = 1 - CDF(x)`, evaluated directly.
@@ -270,7 +270,7 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> Exponential<F> {
 
         // For exponential distribution, the quantile function has a simple analytic form:
         // x = -ln(1-p) / λ
-        let result = -((F::one() - p).ln()) / self.rate;
+        let result = -(-p).ln_1p() / self.rate;
         Ok(result + self.loc)
     }
 
@@ -659,5 +659,12 @@ mod tests {
             dist.ppf(0.5).expect("Operation failed"),
             epsilon = 1e-7
         );
+    }
+
+    #[test]
+    fn test_exponential_small_probabilities() {
+        let exp = Exponential::new(2.0, 0.0).expect("valid parameters");
+        assert_relative_eq!(exp.cdf(1e-20), 2e-20, max_relative = 1e-15);
+        assert_relative_eq!(exp.ppf(2e-20).expect("ppf"), 1e-20, max_relative = 1e-15);
     }
 }

@@ -2,11 +2,11 @@
 //!
 //! This module provides functionality for the Binomial distribution.
 
+use super::special::{discrete_entropy, inc_beta, ln_poisson_kernel};
 use crate::error::{StatsError, StatsResult};
 use crate::sampling::SampleableDistribution;
 use scirs2_core::numeric::{Float, NumCast};
 use scirs2_core::random::{Binomial as RandBinomial, Distribution};
-use statrs::function::gamma::ln_gamma;
 
 /// Helper to convert f64 constants to generic Float type
 #[inline(always)]
@@ -89,41 +89,7 @@ impl<F: Float + NumCast + std::fmt::Display> Binomial<F> {
     /// assert!((pmf_at_5 - 0.24609375).abs() < 1e-7);
     /// ```
     pub fn pmf(&self, k: F) -> F {
-        let zero = F::zero();
-        let one = F::one();
-
-        // Check if k is a non-negative integer
-        if k < zero
-            || k > F::from(self.n).expect("Failed to convert to float")
-            || !Self::is_integer(k)
-        {
-            return zero;
-        }
-
-        let k_usize = k.to_usize().expect("Test/example failed");
-
-        // Special case for n = 0
-        if self.n == 0 {
-            return if k_usize == 0 { one } else { zero };
-        }
-
-        // Special cases for p = 0 or p = 1
-        if self.p == zero {
-            return if k_usize == 0 { one } else { zero };
-        }
-        if self.p == one {
-            return if k_usize == self.n { one } else { zero };
-        }
-
-        // Normal case: Calculate PMF using the binomial coefficient
-        let binom_coef = self.binom_coef(k_usize);
-        let p_pow_k = self
-            .p
-            .powf(F::from(k_usize).expect("Failed to convert to float"));
-        let q_pow_nk =
-            (one - self.p).powf(F::from(self.n - k_usize).expect("Failed to convert to float"));
-
-        binom_coef * p_pow_k * q_pow_nk
+        self.log_pmf(k).exp()
     }
 
     /// Calculate the log of the probability mass function (log-PMF) at a given point
@@ -146,44 +112,7 @@ impl<F: Float + NumCast + std::fmt::Display> Binomial<F> {
     /// assert!((log_pmf_at_5 - (-1.402)) < 1e-3);
     /// ```
     pub fn log_pmf(&self, k: F) -> F {
-        let zero = F::zero();
-        let one = F::one();
-        let neg_infinity = F::neg_infinity();
-
-        // Check if k is a non-negative integer
-        if k < zero
-            || k > F::from(self.n).expect("Failed to convert to float")
-            || !Self::is_integer(k)
-        {
-            return neg_infinity;
-        }
-
-        let k_usize = k.to_usize().expect("Test/example failed");
-
-        // Special case for n = 0
-        if self.n == 0 {
-            return if k_usize == 0 { zero } else { neg_infinity };
-        }
-
-        // Special cases for p = 0 or p = 1
-        if self.p == zero {
-            return if k_usize == 0 { zero } else { neg_infinity };
-        }
-        if self.p == one {
-            return if k_usize == self.n {
-                zero
-            } else {
-                neg_infinity
-            };
-        }
-
-        // Normal case: Calculate log-PMF
-        let ln_binom_coef = self.ln_binom_coef(k_usize);
-        let ln_p_pow_k = F::from(k_usize).expect("Failed to convert to float") * self.p.ln();
-        let ln_q_pow_nk =
-            F::from(self.n - k_usize).expect("Failed to convert to float") * (one - self.p).ln();
-
-        ln_binom_coef + ln_p_pow_k + ln_q_pow_nk
+        F::from(self.ln_pmf(k.to_f64().unwrap_or(f64::NAN))).unwrap_or_else(F::nan)
     }
 
     /// Calculate the cumulative distribution function (CDF) at a given point
@@ -206,30 +135,20 @@ impl<F: Float + NumCast + std::fmt::Display> Binomial<F> {
     /// assert!((cdf_at_5 - 0.623046875).abs() < 1e-7);
     /// ```
     pub fn cdf(&self, k: F) -> F {
-        let zero = F::zero();
-        let one = F::one();
-
-        // CDF = 0 for k < 0
-        if k < zero {
-            return zero;
+        let k = k.to_f64().unwrap_or(f64::NAN).floor();
+        let n = self.n as f64;
+        if k.is_nan() {
+            return F::nan();
         }
-
-        // CDF = 1 for k ≥ n
-        if k >= F::from(self.n).expect("Failed to convert to float") {
-            return one;
+        if k < 0.0 {
+            return F::zero();
         }
-
-        // Floor k to handle non-integer values
-        let k_floor = k.floor();
-        let k_int = k_floor.to_usize().expect("Test/example failed");
-
-        // Calculate CDF as sum of PMFs from 0 to k_int
-        let mut sum = zero;
-        for i in 0..=k_int {
-            sum = sum + self.pmf(F::from(i).expect("Failed to convert to float"));
+        if k >= n {
+            return F::one();
         }
-
-        sum
+        // DLMF 8.17.5
+        let p = self.p.to_f64().unwrap_or(f64::NAN);
+        F::from(inc_beta(n - k, k + 1.0, 1.0 - p, p).0).unwrap_or_else(F::nan)
     }
 
     /// Inverse of the cumulative distribution function (quantile function)
@@ -469,20 +388,13 @@ impl<F: Float + NumCast + std::fmt::Display> Binomial<F> {
     /// assert!(entropy > 0.0);
     /// ```
     pub fn entropy(&self) -> F {
-        // For large n, we can approximate the entropy using the normal distribution
-        // This is not exact but provides a reasonable estimate
-        let half = const_f64::<F>(0.5);
-        let two_pi_e = F::from(2.0 * std::f64::consts::PI * std::f64::consts::E)
-            .expect("Failed to convert to float");
-
-        // Handle special cases
-        if self.n == 0 || self.p == F::zero() || self.p == F::one() {
+        let p = self.p.to_f64().unwrap_or(f64::NAN);
+        let n = self.n as f64;
+        if self.n == 0 || p == 0.0 || p == 1.0 {
             return F::zero();
         }
-
-        // Use normal approximation: H(X) ≈ 0.5 * ln(2πe * n * p * (1-p))
-        let variance = self.var();
-        half * (two_pi_e * variance).ln()
+        let mode = ((n + 1.0) * p).floor();
+        F::from(discrete_entropy(|k| self.ln_probability(k, p), mode, n)).unwrap_or_else(F::nan)
     }
 
     /// Calculate the mode of the distribution
@@ -501,6 +413,14 @@ impl<F: Float + NumCast + std::fmt::Display> Binomial<F> {
     /// assert_eq!(modes, vec![5.0]);
     /// ```
     pub fn mode(&self) -> Vec<F> {
+        // The general formula leaves the support for a certain outcome
+        if self.p == F::zero() {
+            return vec![F::zero()];
+        }
+        if self.p == F::one() {
+            return vec![F::from(self.n).unwrap_or_else(F::nan)];
+        }
+
         let n_plus_1 = F::from(self.n + 1).expect("Failed to convert to float");
 
         // Mode calculation: floor((n+1)*p) and/or ceil((n+1)*p) - 1
@@ -542,35 +462,29 @@ impl<F: Float + NumCast + std::fmt::Display> Binomial<F> {
         }
     }
 
-    // Helper method to check if a value is an integer
-    fn is_integer(value: F) -> bool {
-        value == value.floor()
-    }
-
-    // Helper method to calculate binomial coefficient n choose k
-    fn binom_coef(&self, k: usize) -> F {
-        // Calculate directly for small values
-        if self.n <= 20 {
-            let mut result: u64 = 1;
-            for i in 0..k {
-                result = result * (self.n - i) as u64 / (i + 1) as u64;
-            }
-            F::from(result).expect("Failed to convert to float")
-        } else {
-            // For larger values, use ln_gamma for numerical stability
-            self.ln_binom_coef(k).exp()
+    fn ln_pmf(&self, k: f64) -> f64 {
+        let p = self.p.to_f64().unwrap_or(f64::NAN);
+        let n = self.n as f64;
+        if k.is_nan() {
+            return k;
         }
+        if k < 0.0 || k > n || k != k.floor() {
+            return f64::NEG_INFINITY;
+        }
+        if p == 0.0 || p == 1.0 || n == 0.0 {
+            let certain = if p == 1.0 { n } else { 0.0 };
+            return if k == certain { 0.0 } else { f64::NEG_INFINITY };
+        }
+        self.ln_probability(k, p)
     }
 
-    // Helper method to calculate log of binomial coefficient ln(n choose k)
-    fn ln_binom_coef(&self, k: usize) -> F {
-        let n_f64 = self.n as f64;
-        let k_f64 = k as f64;
-
-        // ln(n choose k) = ln_gamma(n+1) - ln_gamma(k+1) - ln_gamma(n-k+1)
-        let result = ln_gamma(n_f64 + 1.0) - ln_gamma(k_f64 + 1.0) - ln_gamma(n_f64 - k_f64 + 1.0);
-
-        F::from(result).expect("Failed to convert to float")
+    /// Log-probability in the form of Loader (2000), without the large canceling logarithms of
+    /// the binomial coefficient: the Poisson masses of both outcomes given their expected
+    /// numbers, over that of the total.
+    fn ln_probability(&self, k: f64, p: f64) -> f64 {
+        let n = self.n as f64;
+        ln_poisson_kernel(k, n * p) + ln_poisson_kernel(n - k, n * (1.0 - p))
+            - ln_poisson_kernel(n, n)
     }
 }
 
@@ -823,23 +737,96 @@ mod tests {
     fn test_binomial_coef() {
         let binom = Binomial::new(10, 0.5).expect("Test/example failed");
 
-        // Check a few known values
-        assert_eq!(binom.binom_coef(0), 1.0);
-        assert_eq!(binom.binom_coef(1), 10.0);
-        assert_eq!(binom.binom_coef(2), 45.0);
-        assert_eq!(binom.binom_coef(5), 252.0);
-        assert_eq!(binom.binom_coef(10), 1.0);
+        // The coefficient is pmf(k) 2^n for p = 1/2
+        for (k, want) in [
+            (0.0, 1.0),
+            (1.0, 10.0),
+            (2.0, 45.0),
+            (5.0, 252.0),
+            (10.0, 1.0),
+        ] {
+            assert_relative_eq!(binom.pmf(k) * 1024.0, want, max_relative = 1e-14);
+        }
 
         // Test with larger n
         let binom_large = Binomial::new(100, 0.5).expect("Test/example failed");
+        for (k, want) in [(0.0, 1.0), (1.0, 100.0), (2.0, 4950.0)] {
+            let coefficient = binom_large.pmf(k) * 2.0_f64.powi(100);
+            assert_relative_eq!(coefficient, want, max_relative = 1e-13);
+        }
+    }
 
-        // C(100, 0) = 1
-        assert_relative_eq!(binom_large.binom_coef(0), 1.0, epsilon = 1e-8);
+    /// The coefficient overflowed for n above about 1000, and ppf searched on a NaN CDF.
+    /// References: mpmath.
+    #[test]
+    fn test_binomial_large_n() {
+        // n, p, k, pmf, cdf
+        for (n, p, k, pmf, cdf) in [
+            (2000, 0.5, 1000.0, 0.017839011145854321, 0.50891950557292716),
+            (
+                2000,
+                0.5,
+                875.0,
+                2.8258896080873813e-9,
+                1.2390122663094963e-8,
+            ),
+            (
+                1000000,
+                0.25,
+                249000.0,
+                6.3949889989525102e-5,
+                0.010469538162867196,
+            ),
+            (
+                1000000000,
+                1e-09,
+                3.0,
+                0.061313240164583774,
+                0.98101184318515943,
+            ),
+            (
+                1500,
+                0.3,
+                0.0,
+                4.4366995681112509e-233,
+                4.4366995681112509e-233,
+            ),
+        ] {
+            let binom = Binomial::new(n, p).expect("valid parameters");
+            assert_relative_eq!(binom.pmf(k), pmf, max_relative = 2e-13);
+            assert_relative_eq!(binom.cdf(k), cdf, max_relative = 2e-13);
+            assert_eq!(binom.ppf(cdf * (1.0 - 1e-9)).expect("valid p"), k);
+        }
+        let binom = Binomial::new(10, 0.5).expect("valid parameters");
+        assert!(binom.pmf(f64::NAN).is_nan() && binom.cdf(f64::NAN).is_nan());
+        assert_eq!(binom.pmf(f64::INFINITY), 0.0);
+    }
 
-        // C(100, 1) = 100
-        assert_relative_eq!(binom_large.binom_coef(1), 100.0, epsilon = 1e-8);
-
-        // C(100, 2) = 4950
-        assert_relative_eq!(binom_large.binom_coef(2), 4950.0, epsilon = 1e-8);
+    /// The entropy was that of the normal distribution. References: summation with mpmath.
+    #[test]
+    fn test_binomial_entropy() {
+        for (n, p, want) in [
+            (1, 0.3, 0.61086430205489345),
+            (20, 0.1, 1.6671380516507136),
+            (2000, 0.5, 4.5262425615615691),
+            (1000000, 1e-06, 1.3048420052060397),
+        ] {
+            let binom = Binomial::new(n, p).expect("valid parameters");
+            assert_relative_eq!(binom.entropy(), want, max_relative = 1e-13);
+        }
+        // Wide enough for the integral: ln(2 pi e v) / 2 up to terms of order 1 / v
+        for n in [1_000_000_000_000, 1_000_000_000_000_000] {
+            let binom = Binomial::new(n, 0.5).expect("valid parameters");
+            let variance = 0.25 * n as f64;
+            let two_pi_e = 2.0 * std::f64::consts::PI * std::f64::consts::E;
+            let normal = 0.5 * (two_pi_e * variance).ln();
+            assert_relative_eq!(binom.entropy(), normal, max_relative = 1e-11);
+        }
+        let binom = Binomial::new(10, 0.0).expect("valid parameters");
+        assert_eq!(binom.entropy(), 0.0);
+        assert_eq!(binom.mode(), vec![0.0]);
+        let certain = Binomial::new(10, 1.0).expect("valid parameters");
+        assert_eq!(certain.mode(), vec![10.0]);
+        assert_eq!((certain.pmf(10.0), certain.cdf(9.0)), (1.0, 0.0));
     }
 }
