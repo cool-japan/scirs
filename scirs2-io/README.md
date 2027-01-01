@@ -28,7 +28,7 @@
 - **Sparse matrix formats**: Unified COO/CSR/CSC support with conversions between representations
 
 ### Domain-Specific Scientific Formats
-- **Astronomical**: FITS (Flexible Image Transport System) image/table read-write, VOTable (Virtual Observatory Table) column access
+- **Astronomical**: FITS (Flexible Image Transport System) images (plain, tile-compressed, `.fits.gz`), binary and ASCII tables, TAN world coordinates, image writing; VOTable (Virtual Observatory Table) reading and writing (`TABLEDATA`)
 - **Bioinformatics**: FASTA and FASTQ sequence read/write (with quality scores)
 - **Geospatial**: GeoTIFF (georeferenced raster bands/windows), Shapefile, GeoJSON, KML/KMZ read/write
 
