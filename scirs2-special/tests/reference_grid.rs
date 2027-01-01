@@ -80,6 +80,7 @@ fn evaluate(name: &str, a: &[f64]) -> Option<Vec<f64>> {
         "mathieu_sem" => two(mathieu_sem(a[0] as usize, a[1], a[2])),
         // SciPy's sign convention
         "wright_bessel" => one(wright_bessel(a[0], a[1], -a[2])),
+        "itj0y0" => two(itj0y0(a[0], 0)),
         _ => return None,
     })
 }
@@ -144,6 +145,11 @@ fn airy_functions() {
 #[test]
 fn modified_bessel_functions() {
     check(include_str!("data/reference_grid/iv.txt"));
+}
+
+#[test]
+fn bessel_integrals() {
+    check(include_str!("data/reference_grid/itj0y0.txt"));
 }
 
 #[test]

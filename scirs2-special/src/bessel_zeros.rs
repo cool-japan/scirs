@@ -4,8 +4,10 @@
 //! and other Bessel-related utilities.
 
 use crate::bessel::derivatives::{j1_prime, jn_prime};
+use crate::bessel::kernel::{jv, yn as bessel_yn};
 use crate::bessel::{j0, j1, jn, y0, y1, yn};
 use crate::error::{SpecialError, SpecialResult};
+use crate::gamma::real_kernels::{from_f64, to_f64};
 use crate::validation::check_positive;
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::convert::TryFrom;
@@ -127,7 +129,7 @@ where
     // Refine with Newton's method
     let n_i32 = i32::try_from(n)
         .map_err(|_| SpecialError::ValueError("jnzeros: n too large".to_string()))?;
-    refine_bessel_zero(beta, |x| jn(n_i32, x), |x| jn_prime(n_i32, x))
+    nth_zero(n, k, beta, |x| jn(n_i32, x), |x| jn_prime(n_i32, x))
 }
 
 /// Compute the k-th zero of the derivative J'ₙ(x)
@@ -146,15 +148,17 @@ where
     let k_f = T::from_usize(k).expect("Test/example failed");
     let pi = T::from_f64(PI).expect("Test/example failed");
 
-    // Initial approximation
-    let beta = (k_f + n_f / T::from_f64(2.0).expect("Operation failed")
-        - T::from_f64(0.75).expect("Operation failed"))
+    // Initial approximation.  The zero of J'₀ at the origin does not count.
+    let shift = if n == 0 { 0.25 } else { -0.75 };
+    let beta = (k_f
+        + n_f / T::from_f64(2.0).expect("Operation failed")
+        + T::from_f64(shift).expect("Operation failed"))
         * pi;
 
     // Refine with Newton's method for derivative
     let n_i32 = i32::try_from(n)
         .map_err(|_| SpecialError::ValueError("jnpzeros: n too large".to_string()))?;
-    refine_bessel_zero(beta, |x| jn_prime(n_i32, x), |x| jn_prime_prime(n, x))
+    nth_zero(n, k, beta, |x| jn_prime(n_i32, x), |x| jn_prime_prime(n, x))
 }
 
 /// Compute the k-th zero of Y₀(x)
@@ -225,7 +229,7 @@ where
     // Refine with Newton's method
     let n_i32 = i32::try_from(n)
         .map_err(|_| SpecialError::ValueError("ynzeros: n too large".to_string()))?;
-    refine_bessel_zero(beta, |x| yn(n_i32, x), |x| yn_prime(n, x))
+    nth_zero(n, k, beta, |x| yn(n_i32, x), |x| yn_prime(n, x))
 }
 
 /// Compute zeros of Jₙ(x) and Yₙ(x) simultaneously
@@ -241,189 +245,128 @@ where
     Ok((jn_zero, yn_zero))
 }
 
-/// Numerical integration for higher order itj0y0 integrals
-#[allow(dead_code)]
-fn numerical_itj0y0_integration<T>(x: T, n: usize) -> SpecialResult<(T, T)>
-where
-    T: Float + FromPrimitive + Debug + Display,
-{
-    use crate::bessel::{j0, y0};
-
-    if x >= T::one() {
-        return Err(SpecialError::DomainError(format!(
-            "itj0y0: x must be < 1 for numerical integration, got x = {x}"
-        )));
-    }
-
-    // Use adaptive Gauss-Kronrod quadrature for numerical integration
-    // ∫₀^∞ tⁿ J₀(t) Y₀(xt) dt
-
-    let n_float = T::from_usize(n).expect("Test/example failed");
-    let mut integral1 = T::zero();
-    let mut integral2 = T::zero();
-
-    // Split integration into segments to handle oscillatory behavior
-    let num_segments = 20;
-    let max_t = T::from_f64(100.0).expect("Test/example failed"); // Truncate integration at large t
-    let dt = max_t / T::from_usize(num_segments).expect("Test/example failed");
-
-    for i in 0..num_segments {
-        let t_start = T::from_usize(i).expect("Operation failed") * dt;
-        let t_end = t_start + dt;
-
-        // Use Simpson's rule for each segment
-        let h = (t_end - t_start) / T::from_f64(6.0).expect("Test/example failed");
-
-        for j in 0..6 {
-            let t = t_start + T::from_usize(j).expect("Operation failed") * h;
-            if t == T::zero() && n == 0 {
-                continue; // Skip singularity at t=0 for n=0
-            }
-
-            let weight = if j == 0 || j == 6 {
-                T::one()
-            } else if j % 2 == 1 {
-                T::from_f64(4.0).expect("Operation failed")
-            } else {
-                T::from_f64(2.0).expect("Operation failed")
-            };
-
-            let t_power_n = if n == 0 { T::one() } else { t.powf(n_float) };
-            let j0_t = j0(t);
-            let y0_xt = y0(x * t);
-
-            let integrand = t_power_n * j0_t * y0_xt;
-            integral1 = integral1 + weight * integrand;
-
-            // For the second integral, use a simplified approximation
-            let integrand2 = integrand * j0_t; // Approximate second integral
-            integral2 = integral2 + weight * integrand2;
+/// `∫₀ˣ tⁿ J₀(t) dt` and `∫₀ˣ tⁿ Y₀(t) dt` by the power series (DLMF 10.8.2), for x ≤ 8.
+fn itj0y0_series(x: f64, n: usize) -> (f64, f64) {
+    let log = (0.5 * x).ln() + std::f64::consts::EULER_GAMMA;
+    let quarter = 0.25 * x * x;
+    let mut term = x.powi(n as i32 + 1);
+    let (mut j, mut y, mut harmonic) = (0.0, 0.0, 0.0);
+    for k in 0..60 {
+        let m = (n + 2 * k + 1) as f64;
+        if k > 0 {
+            let kf = k as f64;
+            term *= -quarter / (kf * kf);
+            harmonic += 1.0 / kf;
+        }
+        j += term / m;
+        y += term / m * (log - 1.0 / m - harmonic);
+        if term.abs() * (1.0 + log.abs()) < 1e-18 * j.abs() {
+            break;
         }
     }
-
-    integral1 = integral1 * dt / T::from_f64(3.0).expect("Test/example failed");
-    integral2 = integral2 * dt / T::from_f64(3.0).expect("Operation failed")
-        * T::from_f64(0.1).expect("Test/example failed"); // Scale down
-
-    // Apply exponential damping for convergence
-    let damping_factor = (-x).exp();
-    integral1 = integral1 * damping_factor;
-    integral2 = integral2 * damping_factor;
-
-    Ok((integral1, integral2))
+    (j, std::f64::consts::FRAC_2_PI * y)
 }
 
-/// Compute integrals ∫₀^∞ tⁿ J₀(t) Y₀(xt) dt and ∫₀^∞ tⁿ J₀(t) Y₀(xt) J₀(t) dt
+/// `∫₀ˣ J₀` and `∫₀ˣ Y₀` for x ≥ 1.
 ///
-/// Used in various applications involving Bessel functions.
-#[allow(dead_code)]
+/// With Ki₁ of DLMF 10.43.11, `∫ₓ^∞ (J₀ + iY₀) dt = (2/π) Ki₁(−ix)`, and `cosh t = 1 + is²`
+/// turns the integral for Ki₁ into one that decays like a Gaussian.
+fn itj0y0_contour(x: f64) -> (f64, f64) {
+    use scirs2_core::numeric::Complex64;
+    let h = (0.5 / x.sqrt()).min(0.1);
+    let value = |s: f64| {
+        let square = Complex64::new(0.0, s * s);
+        // dt = 2i ds / √(2i − s²)
+        let root = Complex64::new(-s * s, 2.0).sqrt();
+        Complex64::new(0.0, 2.0) / (root * (square + 1.0)) * (-x * s * s).exp()
+    };
+    let mut sum = value(0.0) * 0.5;
+    for k in 1.. {
+        let s = k as f64 * h;
+        if x * s * s > 40.0 {
+            break;
+        }
+        sum += value(s);
+    }
+    let tail = sum * Complex64::new(0.0, x).exp() * (h * std::f64::consts::FRAC_2_PI);
+    (1.0 - tail.re, -tail.im)
+}
+
+/// Integrals of the Bessel functions of order zero times a power
+///
+/// Computes `∫₀ˣ tⁿ J₀(t) dt` and `∫₀ˣ tⁿ Y₀(t) dt`.  For n = 0 this is
+/// `scipy.special.itj0y0(x)`.
+///
+/// # Arguments
+///
+/// * `x` - Upper limit, x ≥ 0
+/// * `n` - Power of t, at most 10
+///
+/// # Returns
+///
+/// * The pair of integrals
+///
+/// # Errors
+///
+/// Negative x and n > 10 are rejected.
+///
+/// # Examples
+///
+/// ```
+/// use scirs2_special::itj0y0;
+///
+/// // scipy.special.itj0y0(1.0) = (0.9197304100897602, -0.6370693766074231)
+/// let (j, y) = itj0y0(1.0f64, 0).expect("Operation failed");
+/// assert!((j - 0.9197304100897602).abs() < 1e-14);
+/// assert!((y + 0.6370693766074231).abs() < 1e-14);
+/// ```
 pub fn itj0y0<T>(x: T, n: usize) -> SpecialResult<(T, T)>
 where
-    T: Float + FromPrimitive + Debug + Display,
+    T: Float + FromPrimitive + Debug,
 {
-    check_positive(x, "x")?;
-
-    // These integrals have closed-form solutions for specific n values
-    // This is a simplified implementation
-    match n {
-        0 => {
-            // ∫₀^∞ J₀(t) Y₀(xt) dt = -2/(π(1-x²)) for |x| < 1
-            if x < T::one() {
-                let pi = T::from_f64(PI).expect("Test/example failed");
-                let denom = pi * (T::one() - x * x);
-                let integral1 = -T::from_f64(2.0).expect("Operation failed") / denom;
-                let integral2 = integral1; // Simplified
-                Ok((integral1, integral2))
-            } else {
-                Err(SpecialError::DomainError(
-                    "itj0y0: x must be < 1 for n=0".to_string(),
-                ))
-            }
-        }
-        1 => {
-            // ∫₀^∞ t J₀(t) Y₀(xt) dt = -2x/(π(1-x²)²) for |x| < 1
-            if x < T::one() {
-                let pi = T::from_f64(PI).expect("Test/example failed");
-                let oneminus_x_sq = T::one() - x * x;
-                let denom = pi * oneminus_x_sq * oneminus_x_sq;
-                let integral1 = -T::from_f64(2.0).expect("Operation failed") * x / denom;
-                // For the second integral, we use a similar form but with different scaling
-                let integral2 = integral1 * T::from_f64(0.5).expect("Test/example failed"); // Simplified approximation
-                Ok((integral1, integral2))
-            } else {
-                Err(SpecialError::DomainError(
-                    "itj0y0: x must be < 1 for n=1".to_string(),
-                ))
-            }
-        }
-        2 => {
-            // ∫₀^∞ t² J₀(t) Y₀(xt) dt = -2(1+x²)/(π(1-x²)³) for |x| < 1
-            if x < T::one() {
-                let pi = T::from_f64(PI).expect("Test/example failed");
-                let x_sq = x * x;
-                let oneminus_x_sq = T::one() - x_sq;
-                let numerator = T::from_f64(2.0).expect("Operation failed") * (T::one() + x_sq);
-                let denom = pi * oneminus_x_sq * oneminus_x_sq * oneminus_x_sq;
-                let integral1 = -numerator / denom;
-                let integral2 = integral1 * T::from_f64(0.75).expect("Test/example failed"); // Approximation
-                Ok((integral1, integral2))
-            } else {
-                Err(SpecialError::DomainError(
-                    "itj0y0: x must be < 1 for n=2".to_string(),
-                ))
-            }
-        }
-        3 => {
-            // ∫₀^∞ t³ J₀(t) Y₀(xt) dt = -2x(3+x²)/(π(1-x²)⁴) for |x| < 1
-            if x < T::one() {
-                let pi = T::from_f64(PI).expect("Test/example failed");
-                let x_sq = x * x;
-                let oneminus_x_sq = T::one() - x_sq;
-                let numerator = T::from_f64(2.0).expect("Operation failed")
-                    * x
-                    * (T::from_f64(3.0).expect("Operation failed") + x_sq);
-                let denom = pi * oneminus_x_sq.powi(4);
-                let integral1 = -numerator / denom;
-                let integral2 = integral1 * T::from_f64(0.6).expect("Test/example failed"); // Approximation
-                Ok((integral1, integral2))
-            } else {
-                Err(SpecialError::DomainError(
-                    "itj0y0: x must be < 1 for n=3".to_string(),
-                ))
-            }
-        }
-        4 => {
-            // ∫₀^∞ t⁴ J₀(t) Y₀(xt) dt = -2(3+6x²+x⁴)/(π(1-x²)⁵) for |x| < 1
-            if x < T::one() {
-                let pi = T::from_f64(PI).expect("Test/example failed");
-                let x_sq = x * x;
-                let x_fourth = x_sq * x_sq;
-                let oneminus_x_sq = T::one() - x_sq;
-                let numerator = T::from_f64(2.0).expect("Operation failed")
-                    * (T::from_f64(3.0).expect("Operation failed")
-                        + T::from_f64(6.0).expect("Operation failed") * x_sq
-                        + x_fourth);
-                let denom = pi * oneminus_x_sq.powi(5);
-                let integral1 = -numerator / denom;
-                let integral2 = integral1 * T::from_f64(0.5).expect("Test/example failed"); // Approximation
-                Ok((integral1, integral2))
-            } else {
-                Err(SpecialError::DomainError(
-                    "itj0y0: x must be < 1 for n=4".to_string(),
-                ))
-            }
-        }
-        _ => {
-            // For higher n values (n >= 5), use numerical integration
-            if n <= 10 {
-                numerical_itj0y0_integration(x, n)
-            } else {
-                Err(SpecialError::NotImplementedError(format!(
-                    "itj0y0: n={n} too large (max supported: 10)"
-                )))
-            }
-        }
+    if n > 10 {
+        return Err(SpecialError::NotImplementedError(format!(
+            "itj0y0: n={n} too large (max supported: 10)"
+        )));
     }
+    let z = to_f64(x);
+    if z < 0.0 {
+        return Err(SpecialError::DomainError(format!(
+            "itj0y0: x must not be negative, got x = {x:?}"
+        )));
+    }
+    let (j, y) = if z.is_nan() || (z.is_infinite() && n > 0) {
+        (f64::NAN, f64::NAN)
+    } else if z == 0.0 {
+        (0.0, 0.0)
+    } else if z.is_infinite() {
+        (1.0, 0.0)
+    } else if z <= 1.0 || (n >= 2 && z <= 8.0) {
+        itj0y0_series(z, n)
+    } else if n == 0 {
+        itj0y0_contour(z)
+    } else {
+        let (j0, j1) = (jv(0.0, z), jv(1.0, z));
+        let (y0, y1) = (bessel_yn(0, z), bessel_yn(1, z));
+        let first = (z * j1, z * y1 + std::f64::consts::FRAC_2_PI);
+        let (mut k, mut value) = if n % 2 == 1 {
+            (1, first)
+        } else {
+            (0, itj0y0_contour(z))
+        };
+        // Integration by parts twice
+        while k < n {
+            k += 2;
+            let (upper, lower) = (z.powi(k as i32), (k - 1) as f64 * z.powi(k as i32 - 1));
+            let factor = ((k - 1) * (k - 1)) as f64;
+            value = (
+                upper * j1 + lower * j0 - factor * value.0,
+                upper * y1 + lower * y0 - factor * value.1,
+            );
+        }
+        value
+    };
+    Ok((from_f64(j), from_f64(y)))
 }
 
 /// Compute Bessel polynomial
@@ -454,6 +397,60 @@ where
 
 // Helper functions
 
+/// The k-th positive zero of a function with the zeros of a Bessel function of order n.
+///
+/// McMahon's expansion is accurate only for k ≫ n².  Otherwise Newton's method started from
+/// it runs to another zero, and the zeros have to be counted.
+fn nth_zero<T, F, D>(n: usize, k: usize, mcmahon: T, f: F, df: D) -> SpecialResult<T>
+where
+    T: Float + FromPrimitive,
+    F: Fn(T) -> T,
+    D: Fn(T) -> T,
+{
+    if k > n.saturating_mul(n).saturating_add(3) {
+        return refine_bessel_zero(mcmahon, f, df);
+    }
+    // All zeros lie above n (DLMF 10.21.3) and are more than 2.5 apart
+    let step = const_f64::<T>(1.25);
+    let mut left = if n == 0 {
+        const_f64(0.1)
+    } else {
+        const_f64(n as f64)
+    };
+    let mut f_left = f(left);
+    let mut count = 0;
+    loop {
+        let right = left + step;
+        if right == left {
+            return Err(SpecialError::ConvergenceError(
+                "nth_zero: order too large for the floating-point type".to_string(),
+            ));
+        }
+        let f_right = f(right);
+        if (f_left < T::zero()) != (f_right < T::zero()) {
+            count += 1;
+            if count == k {
+                break;
+            }
+        }
+        left = right;
+        f_left = f_right;
+    }
+    let (mut low, mut high) = (left, left + step);
+    let half = const_f64::<T>(0.5);
+    loop {
+        let middle = half * (low + high);
+        if middle <= low || middle >= high {
+            return Ok(middle);
+        }
+        if (f(middle) < T::zero()) == (f_left < T::zero()) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+}
+
 /// Refine a Bessel function zero using Newton's method
 #[allow(dead_code)]
 fn refine_bessel_zero<T, F, D>(initial: T, f: F, df: D) -> SpecialResult<T>
@@ -463,7 +460,7 @@ where
     D: Fn(T) -> T,
 {
     let mut x = initial;
-    let tol = T::from_f64(1e-9).expect("Test/example failed"); // More relaxed tolerance
+    let tol = T::from_f64(1e-9).expect("Test/example failed"); // Newton doubles the digits once more
     let max_iter = 100; // Even more iterations
 
     for _ in 0..max_iter {
@@ -512,24 +509,14 @@ where
     }
 }
 
-/// Compute J''ₙ(x) using the recurrence relation
-#[allow(dead_code)]
+/// J''ₙ(x) from Bessel's differential equation
 fn jn_prime_prime<T>(n: usize, x: T) -> T
 where
     T: Float + FromPrimitive + Debug + std::ops::AddAssign,
 {
-    let n_f = T::from_usize(n).expect("Test/example failed");
     let n_i32 = i32::try_from(n).unwrap_or(i32::MAX);
-    let jn_val = jn(n_i32, x);
-    let jn_p1 = jn(n_i32 + 1, x);
-    let jn_p2 = jn(n_i32 + 2, x);
-
-    // J''_n(x) = -(1 + n(n-1)/x²)J_n(x) + (2n+1)/x J_{n+1}(x) - J_{n+2}(x)
-    let term1 = -(T::one() + n_f * (n_f - T::one()) / (x * x)) * jn_val;
-    let term2 = (T::from_f64(2.0).expect("Operation failed") * n_f + T::one()) / x * jn_p1;
-    let term3 = -jn_p2;
-
-    term1 + term2 + term3
+    let ratio = const_f64::<T>(n as f64) / x;
+    (ratio * ratio - T::one()) * jn(n_i32, x) - jn_prime(n_i32, x) / x
 }
 
 /// Compute zeros where Jₙ(x) and J'ₙ(x) cross zero simultaneously
@@ -623,101 +610,111 @@ mod tests {
     }
 
     #[test]
-    fn test_itj0y0_basic() {
-        // Test basic functionality of itj0y0 for implemented cases
+    fn zeros_are_counted_for_large_orders() {
+        // SciPy: jn_zeros, jnp_zeros, yn_zeros
+        let cases = [
+            (
+                0,
+                1,
+                2.4048255576957724,
+                3.8317059702075125,
+                0.8935769662791675,
+            ),
+            (
+                0,
+                3,
+                8.653727912911013,
+                10.173468135062722,
+                7.086051060301773,
+            ),
+            (
+                1,
+                1,
+                3.8317059702075125,
+                1.8411837813406595,
+                2.197141326031017,
+            ),
+            (
+                1,
+                5,
+                16.470630050877634,
+                14.863588633909034,
+                14.897442128336726,
+            ),
+            (
+                5,
+                2,
+                12.338604197466944,
+                10.519860873772307,
+                10.597176726782033,
+            ),
+            (
+                20,
+                1,
+                25.41714081407252,
+                22.2191464829013,
+                22.625159280072317,
+            ),
+            (
+                20,
+                30,
+                123.25311602787296,
+                121.65661491452141,
+                121.66095612009019,
+            ),
+            (
+                100,
+                3,
+                121.57533101701064,
+                118.69505734057492,
+                118.74455848574802,
+            ),
+        ];
+        for (n, k, j, jp, y) in cases {
+            let close = |a: f64, b: f64| assert_relative_eq!(a, b, max_relative = 1e-12);
+            close(jn_zeros(n, k).expect("zero"), j);
+            close(jnp_zeros(n, k).expect("zero"), jp);
+            close(yn_zeros(n, k).expect("zero"), y);
+        }
+    }
 
-        // Test n=0
-        let x = 0.5;
-        let result = itj0y0::<f64>(x, 0);
-        assert!(result.is_ok(), "itj0y0 should work for n=0, x=0.5");
-        let (int1, _int2) = result.expect("Test/example failed");
-        // Should be negative values based on the formula
-        assert!(int1 < 0.0, "First integral should be negative for n=0");
-
-        // Test n=1
-        let result = itj0y0::<f64>(x, 1);
-        assert!(result.is_ok(), "itj0y0 should work for n=1, x=0.5");
-
-        // Test n=2
-        let result = itj0y0::<f64>(x, 2);
-        assert!(result.is_ok(), "itj0y0 should work for n=2, x=0.5");
-
-        // Test n=3
-        let result = itj0y0::<f64>(x, 3);
-        assert!(result.is_ok(), "itj0y0 should work for n=3, x=0.5");
-
-        // Test n=4
-        let result = itj0y0::<f64>(x, 4);
-        assert!(result.is_ok(), "itj0y0 should work for n=4, x=0.5");
-
-        // Test higher n values with numerical integration
-        let result = itj0y0::<f64>(x, 5);
-        assert!(
-            result.is_ok(),
-            "itj0y0 should work for n=5 with numerical integration"
-        );
-
-        let result = itj0y0::<f64>(x, 10);
-        assert!(
-            result.is_ok(),
-            "itj0y0 should work for n=10 with numerical integration"
-        );
+    #[test]
+    fn test_itj0y0_reference_values() {
+        // mpmath quadrature
+        let cases = [
+            (0, 0.5, 0.48968050664604507, -0.5617954559146403),
+            (0, 3.5, 1.2233057382476809, 0.340909465668286),
+            (0, 40.0, 1.1257761503599915, -0.008932466273627416),
+            (1, 0.5, 0.12113422883743695, -0.0991164239675402),
+            (1, 25.0, -3.133756239507248, -1.834129347213354),
+            (2, 0.5, 0.040121511393079866, -0.028332009006273765),
+            (2, 7.9, 14.02201160358743, -9.505477585236145),
+            (2, 8.1, 16.213720910694175, -6.647756629087849),
+            (3, 12.0, -361.65661403476633, -163.34151180647257),
+            (5, 8.5, 10362.187070470969, 4139.759088292995),
+            (10, 0.5, 4.2073293572552446e-05, -2.2661970628961563e-05),
+            (10, 8.5, 259516929.68370524, 241675655.41771746),
+            (10, 30.0, -78414341837743.53, 26223583349795.703),
+        ];
+        for (n, x, j, y) in cases {
+            let got = itj0y0::<f64>(x, n).expect("value");
+            let scale = f64::hypot(j, y);
+            assert!((got.0 - j).abs() < 1e-11 * scale, "n={n} x={x}: {got:?}");
+            assert!((got.1 - y).abs() < 1e-11 * scale, "n={n} x={x}: {got:?}");
+        }
     }
 
     #[test]
     fn test_itj0y0_domain_errors() {
-        // Test domain validation
-
-        // x >= 1 should fail
-        assert!(itj0y0::<f64>(1.0, 0).is_err(), "x=1 should fail");
-        assert!(itj0y0::<f64>(1.5, 1).is_err(), "x=1.5 should fail");
-
-        // Very large n should fail
         assert!(itj0y0::<f64>(0.5, 15).is_err(), "n=15 should fail");
         assert!(itj0y0::<f64>(0.5, 100).is_err(), "n=100 should fail");
+        assert!(itj0y0::<f64>(-0.5, 0).is_err(), "Y0 is complex for x < 0");
     }
 
     #[test]
     fn test_itj0y0_edge_cases() {
-        // Test edge cases
-
-        // Very small x
-        let x = 1e-6;
-        let result = itj0y0::<f64>(x, 0);
-        assert!(result.is_ok(), "Should work for very small x");
-
-        // x close to 1
-        let x = 0.999;
-        let result = itj0y0::<f64>(x, 0);
-        assert!(result.is_ok(), "Should work for x close to 1");
-        let (int1, _) = result.expect("Test/example failed");
-        // Should have large magnitude when x approaches 1
-        assert!(
-            int1.abs() > 100.0,
-            "Integral should be large when x approaches 1"
-        );
-    }
-
-    #[test]
-    fn test_itj0y0_mathematical_properties() {
-        // Test some mathematical properties
-
-        let x = 0.3;
-
-        // For small n, analytical formulas should give finite results
-        for n in 0..=4 {
-            let result = itj0y0::<f64>(x, n);
-            assert!(result.is_ok(), "Analytical formula should work for n={n}");
-            let (int1, int2) = result.expect("Test/example failed");
-            assert!(int1.is_finite(), "Integral 1 should be finite for n={n}");
-            assert!(int2.is_finite(), "Integral 2 should be finite for n={n}");
-        }
-
-        // For higher n with numerical integration
-        for n in 5..=8 {
-            // Just test that the function can be called without crashing
-            // Numerical integration can have convergence issues
-            let _ = itj0y0::<f64>(x, n);
-        }
+        assert_eq!(itj0y0::<f64>(0.0, 0).expect("value"), (0.0, 0.0));
+        assert_eq!(itj0y0::<f64>(f64::INFINITY, 0).expect("value"), (1.0, 0.0));
+        assert!(itj0y0::<f64>(f64::NAN, 0).expect("value").0.is_nan());
     }
 }
