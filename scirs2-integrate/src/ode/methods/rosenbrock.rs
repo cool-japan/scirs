@@ -11,15 +11,21 @@
 //!
 //! | Name        | Order | Stages | Properties                       |
 //! |-------------|-------|--------|----------------------------------|
-//! | ROS3w       | 3     | 3      | L-stable, cheap, moderate order  |
-//! | ROS34PW2    | 4     | 4      | L-stable, general purpose        |
-//! | RODAS3      | 3(2)  | 4      | Stiffly accurate, DAE-capable    |
+//! | ROS3w       | 3(2)  | 3      | L-stable, order 2 for any matrix used as Jacobian |
+//! | ROS34PW2    | 3(2)  | 4      | L-stable, stiffly accurate, order 3 for any matrix used as Jacobian |
+//! | RODAS3      | 3(2)  | 4      | L-stable, stiffly accurate       |
+//!
+//! The coefficients of ROS34PW2 and RODAS3 are the published ones. Those of `ROS3w` are
+//! derived in this module from the order conditions; they are not the table published
+//! under a similar name by Rang and Angermann.
 //!
 //! ## References
 //!
 //! - E. Hairer, G. Wanner (1996), "Solving Ordinary Differential Equations II"
-//! - J. Rang, L. Angermann (2005), "New Rosenbrock W-methods of order 3"
-//! - G. Steinebach (1995), "Order reduction of ROW methods"
+//! - J. Rang, L. Angermann (2005), "New Rosenbrock W-methods of order 3 for partial
+//!   differential algebraic equations of index 1"
+//! - A. Sandu et al. (1997), "Benchmarking stiff ODE solvers for atmospheric chemistry
+//!   problems II: Rosenbrock solvers"
 
 use crate::error::{IntegrateError, IntegrateResult};
 use crate::ode::types::{ODEOptions, ODEResult};
@@ -41,8 +47,11 @@ fn to_f<F: IntegrateFloat>(v: f64) -> F {
 /// The method is defined by:
 ///   k_i = h * f(t + alpha_i*h, y + sum_{j<i} a_{ij}*k_j)
 ///         + h * J * sum_{j<=i} gamma_{ij} * k_j
+///         + h^2 * gamma_i * df/dt,   gamma_i = sum_{j<=i} gamma_{ij}
 ///
-/// where J is the Jacobian df/dy evaluated at the current point.
+/// where J is the Jacobian df/dy, and J and df/dt are evaluated at the current point.
+/// The last term is what makes the order conditions of the autonomous case sufficient for
+/// non-autonomous problems (Hairer & Wanner II, eq. (IV.7.4a)).
 #[derive(Debug, Clone)]
 struct RosenbrockTableau {
     /// Number of stages
@@ -59,8 +68,6 @@ struct RosenbrockTableau {
     b: Vec<f64>,
     /// b_hat_i weights for the embedded error estimate
     b_hat: Vec<f64>,
-    /// Order of the main solution
-    order: usize,
     /// Order of the embedded solution
     embedded_order: usize,
 }
@@ -79,88 +86,95 @@ impl RosenbrockTableau {
         let idx = i * (i + 1) / 2 + j;
         self.gamma[idx]
     }
+
+    /// `gamma_i = sum_{j<=i} gamma_{ij}`, the factor of `h^2 df/dt` in stage i.
+    fn gamma_sum(&self, i: usize) -> f64 {
+        (0..=i).map(|j| self.gamma_ij(i, j)).sum()
+    }
 }
 
-/// ROS3w: A 3-stage, order-3, L-stable Rosenbrock W-method.
+/// The root of `g^3 - 3 g^2 + 3/2 g - 1/6 = 0` for which a method with a stability function
+/// of order 3 and three equal poles is L-stable (Hairer & Wanner II, Table IV.6.4).
+const L_STABLE_GAMMA: f64 = 0.435_866_521_508_459;
+
+/// 3-stage, L-stable method of order 3, and of order 2 for an arbitrary matrix J.
 ///
-/// Uses the classical ROS3 coefficients from Sandu et al. (1997).
+/// Derivation: the stage times 0, 2/3, 2/3 with the weights 1/4, 3/8, 3/8 integrate
+/// quadratics exactly, and `a32 = 2/3` makes the method an explicit one of order 3 for J = 0.
+/// `gamma_2 = -g` and `gamma_3 = g/3` give `sum b_i gamma_i = 0`, the condition for
+/// order 2 with any J. The last condition of order 3, `sum b_i beta_ij beta_j = 1/6` with
+/// `beta = a + gamma`, then determines `gamma_32 = 4 g (g - 1/2) / (1 - 3 g)`.
+///
+/// The embedded weights are `b - n/10`, where n is the direction (normalized to n_3 = 1) with
+/// `sum n_i = 0` and `sum n_i beta_i = 0`. This keeps order 2 for the exact Jacobian and
+/// gives a stability function with the limit -0.255 at infinity, so stiff components are
+/// neither amplified nor hidden from the error estimate.
 fn ros3w_tableau() -> RosenbrockTableau {
-    // Sandu, Verwer, Blom, Spee, Carmichael, Potra (1997)
-    // "Benchmarking stiff ODE solvers for atmospheric chemistry problems"
-    // ROS3 method (3-stage, L-stable, order 3(2))
-    let gamma_val = 0.435_866_521_508_459;
+    let g = L_STABLE_GAMMA;
+    let third = 1.0 / 3.0;
+    let g32 = 4.0 * g * (g - 0.5) / (1.0 - 3.0 * g);
+
+    let beta = [g, 2.0 * third - g, (2.0 + g) * third];
+    let scale = 0.1 / (beta[0] - beta[1]);
+    let b = [0.25, 0.375, 0.375];
+
     RosenbrockTableau {
         stages: 3,
-        // a: a21, a31, a32
-        a: vec![
-            1.0, // a21
-            1.0, 0.0, // a31, a32
-        ],
-        c: vec![
-            0.0,                   // c1 = 0
-            0.435_866_521_508_459, // c2
-            0.435_866_521_508_459, // c3
-        ],
-        // gamma: g11, g21, g22, g31, g32, g33
+        a: vec![2.0 * third, 0.0, 2.0 * third],
+        c: vec![0.0, 2.0 * third, 2.0 * third],
         gamma: vec![
-            gamma_val, // g11
-            -0.192_946_556_960_290_95,
-            gamma_val, // g21, g22
-            0.0,
-            1.749_271_481_253_087,
-            gamma_val, // g31, g32, g33
+            g, // row 1
+            -2.0 * g,
+            g, // row 2
+            -2.0 * third * g - g32,
+            g32,
+            g, // row 3
         ],
-        gamma_diag: gamma_val,
-        // Higher-order weights (order 3)
-        b: vec![
-            0.242_919_964_548_163_2,
-            0.070_388_567_562_680_46,
-            0.686_691_467_889_156_4,
-        ],
-        // Lower-order weights (order 2) - NOT summing to 1.0
+        gamma_diag: g,
+        b: b.to_vec(),
         b_hat: vec![
-            0.208_557_688_403_812_48,
-            0.064_139_660_247_965_14,
-            0.727_302_651_348_222_4,
+            b[0] - scale * (beta[1] - beta[2]),
+            b[1] - scale * (beta[2] - beta[0]),
+            b[2] - 0.1,
         ],
-        order: 3,
         embedded_order: 2,
     }
 }
 
-/// ROS34PW2: A 4-stage, order-4, L-stable Rosenbrock method.
+/// ROS34PW2 of Rang and Angermann (2005): 4 stages, order 3 with an embedded method of
+/// order 2, L-stable and stiffly accurate; the orders hold for an arbitrary matrix J.
 fn ros34pw2_tableau() -> RosenbrockTableau {
-    let gamma_val = 0.435_866_521_508_459;
+    let gamma_val = L_STABLE_GAMMA;
     RosenbrockTableau {
         stages: 4,
         // a: a21, a31, a32, a41, a42, a43
         a: vec![
             0.871_733_043_016_918,
-            0.844_570_600_153_694_4,
-            -0.112_990_642_363_971_6,
+            0.844_570_600_153_694_23,
+            -0.112_990_642_364_841_85,
             0.0,
             0.0,
             1.0,
         ],
-        c: vec![0.0, 0.871_733_043_016_918, 0.731_580_007_789_722_8, 1.0],
+        c: vec![0.0, 0.871_733_043_016_918, 0.731_579_957_788_852_4, 1.0],
         // gamma: g11, g21, g22, g31, g32, g33, g41, g42, g43, g44
         gamma: vec![
             gamma_val,
             -0.871_733_043_016_918,
             gamma_val,
             -0.903_380_570_130_440_8,
-            0.054_180_672_388_095_47,
+            0.054_180_672_388_095_33,
             gamma_val,
-            0.242_123_807_060_954_64,
+            0.242_123_807_060_953_46,
             -1.223_250_583_904_514_7,
-            0.545_260_255_335_102_3,
+            0.545_260_255_335_102_1,
             gamma_val,
         ],
         gamma_diag: gamma_val,
         b: vec![
-            0.242_123_807_060_954_64,
+            0.242_123_807_060_953_46,
             -1.223_250_583_904_514_7,
-            1.545_260_255_335_102_3,
+            1.545_260_255_335_102_1,
             0.435_866_521_508_459,
         ],
         b_hat: vec![
@@ -169,16 +183,34 @@ fn ros34pw2_tableau() -> RosenbrockTableau {
             0.5,
             0.217_933_260_754_229_5,
         ],
-        order: 4,
-        embedded_order: 3,
+        embedded_order: 2,
     }
 }
 
-/// RODAS3: Uses the same well-tested ROS3 tableau as ROS3w.
-/// Provides order 3(2) with L-stability.
+/// RODAS3 of Sandu et al. (1997): 4 stages, order 3 with an embedded method of order 2,
+/// both L-stable and stiffly accurate.
 fn rodas3_tableau() -> RosenbrockTableau {
-    // Same as ROS3w since both are 3-stage L-stable order 3(2) methods
-    ros3w_tableau()
+    RosenbrockTableau {
+        stages: 4,
+        a: vec![0.0, 1.0, 0.0, 0.75, -0.25, 0.5],
+        c: vec![0.0, 0.0, 1.0, 1.0],
+        gamma: vec![
+            0.5, // row 1
+            1.0,
+            0.5, // row 2
+            -0.25,
+            -0.25,
+            0.5, // row 3
+            1.0 / 12.0,
+            1.0 / 12.0,
+            -2.0 / 3.0,
+            0.5, // row 4
+        ],
+        gamma_diag: 0.5,
+        b: vec![5.0 / 6.0, -1.0 / 6.0, -1.0 / 6.0, 0.5],
+        b_hat: vec![0.75, -0.25, 0.5, 0.0],
+        embedded_order: 2,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -188,12 +220,14 @@ fn rodas3_tableau() -> RosenbrockTableau {
 /// Which Rosenbrock variant to use
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RosenbrockVariant {
-    /// 3-stage, order 3, L-stable W-method
+    /// 3-stage, order 3(2), L-stable; order 2 if the Jacobian is inexact.
+    ///
+    /// The coefficients are derived in this module, not taken from the literature.
     ROS3w,
-    /// 4-stage, order 4, L-stable (default, recommended)
+    /// 4-stage, order 3(2), L-stable, stiffly accurate W-method (default, recommended)
     #[default]
     ROS34PW2,
-    /// 4-stage, order 3(2), stiffly accurate (good for DAEs)
+    /// 4-stage, order 3(2), L-stable, stiffly accurate
     RODAS3,
 }
 
@@ -223,6 +257,29 @@ where
     }
 
     jac
+}
+
+/// Compute the partial derivative df/dt by a forward finite difference.
+///
+/// `h` is the step size, the time scale on which f is assumed to vary near t = 0.
+fn numerical_time_derivative<F, Func>(
+    f: &Func,
+    t: F,
+    h: F,
+    y: &Array1<F>,
+    f_at_y: &Array1<F>,
+) -> Array1<F>
+where
+    F: IntegrateFloat,
+    Func: Fn(F, ArrayView1<F>) -> Array1<F>,
+{
+    let t_shifted = t + F::epsilon().sqrt() * t.abs().max(h);
+    // The difference actually taken, after rounding of the sum.
+    let delta = t_shifted - t;
+    if delta <= F::zero() {
+        return Array1::zeros(y.len());
+    }
+    (f(t_shifted, y.view()) - f_at_y) / delta
 }
 
 // ---------------------------------------------------------------------------
@@ -395,6 +452,8 @@ where
     func_evals += 1;
     let mut jac = numerical_jacobian(&f, t, &y, &f_current);
     jac_evals += 1;
+    let mut f_t = numerical_time_derivative(&f, t, h, &y, &f_current);
+    func_evals += 1;
 
     let safety: F = to_f(0.9);
     let fac_min: F = to_f(0.2);
@@ -424,6 +483,7 @@ where
         // Standard Rosenbrock formulation (Hairer & Wanner):
         //   (I - h*gamma*J) * k_i = h * f(t + c_i*h, y + sum_{j<i} a_{ij}*k_j)
         //                            + h * J * sum_{j<i} gamma_{ij} * k_j
+        //                            + h^2 * gamma_i * df/dt
         let mut stage_ok = true;
         for i in 0..s {
             // Build y_stage = y + sum_{j<i} a_{ij} * k_j
@@ -439,6 +499,7 @@ where
 
             // RHS = h * f_stage + h * J * sum_{j<i} gamma_{ij} * k_j
             let mut rhs = &f_stage * h;
+            rhs += &(&f_t * (h * h * to_f::<F>(tab.gamma_sum(i))));
 
             // Compute J * (sum_{j<i} gamma_{ij} * k_j) and add h * that
             if i > 0 {
@@ -503,11 +564,16 @@ where
             t += h;
             y = y_new;
 
-            // Update Jacobian and f for the new point
-            f_current = f(t, y.view());
-            func_evals += 1;
-            jac = numerical_jacobian(&f, t, &y, &f_current);
-            jac_evals += 1;
+            // Update the derivatives for the next step. After the last one they are not
+            // needed, and f may not be defined beyond the end of the interval.
+            if t < tf {
+                f_current = f(t, y.view());
+                func_evals += 1;
+                jac = numerical_jacobian(&f, t, &y, &f_current);
+                jac_evals += 1;
+                f_t = numerical_time_derivative(&f, t, h.min(tf - t), &y, &f_current);
+                func_evals += 1;
+            }
 
             t_vals.push(t);
             y_vals.push(y.clone());
@@ -521,7 +587,11 @@ where
         let q: F = to_f((tab.embedded_order + 1) as f64);
         let err_safe = err_norm.max(to_f::<F>(1e-6));
         let factor = safety * (F::one() / err_safe).powf(F::one() / q);
-        let factor = factor.max(fac_min).min(fac_max);
+        let factor = if err_norm.is_finite() {
+            factor.max(fac_min).min(fac_max)
+        } else {
+            fac_min
+        };
         h *= factor;
         h = h.min(h_max).max(h_min);
 
@@ -564,6 +634,287 @@ where
 mod tests {
     use super::*;
     use scirs2_core::ndarray::array;
+
+    const VARIANTS: [RosenbrockVariant; 3] = [
+        RosenbrockVariant::ROS3w,
+        RosenbrockVariant::ROS34PW2,
+        RosenbrockVariant::RODAS3,
+    ];
+
+    fn tableau(variant: RosenbrockVariant) -> RosenbrockTableau {
+        match variant {
+            RosenbrockVariant::ROS3w => ros3w_tableau(),
+            RosenbrockVariant::ROS34PW2 => ros34pw2_tableau(),
+            RosenbrockVariant::RODAS3 => rodas3_tableau(),
+        }
+    }
+
+    /// The coefficients as full matrices `(a, gamma)`, read as the solver reads them.
+    fn matrices(tab: &RosenbrockTableau) -> (Array2<f64>, Array2<f64>) {
+        let s = tab.stages;
+        let a = Array2::from_shape_fn((s, s), |(i, j)| if j < i { tab.a_ij(i, j) } else { 0.0 });
+        let gamma = Array2::from_shape_fn(
+            (s, s),
+            |(i, j)| if j <= i { tab.gamma_ij(i, j) } else { 0.0 },
+        );
+        (a, gamma)
+    }
+
+    fn assert_conditions(name: &str, conditions: &[(&str, f64, f64)]) {
+        for (condition, value, expected) in conditions {
+            assert!(
+                (value - expected).abs() < 1e-14,
+                "{name}: {condition} = {value}, expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn tableaux_are_consistent() {
+        for variant in VARIANTS {
+            let tab = tableau(variant);
+            let s = tab.stages;
+            assert_eq!(tab.a.len(), s * (s - 1) / 2);
+            assert_eq!(tab.gamma.len(), s * (s + 1) / 2);
+            assert_eq!((tab.b.len(), tab.b_hat.len(), tab.c.len()), (s, s, s));
+            let (a, gamma) = matrices(&tab);
+            for i in 0..s {
+                assert!(
+                    (a.row(i).sum() - tab.c[i]).abs() < 1e-15,
+                    "{variant:?}: c[{i}] is not the row sum of a"
+                );
+                assert_eq!(gamma[[i, i]], tab.gamma_diag);
+            }
+        }
+    }
+
+    /// Order conditions for the exact Jacobian (Hairer & Wanner II, Table IV.7.1), with
+    /// beta = a + gamma including the diagonal.
+    #[test]
+    fn tableaux_satisfy_order_conditions() {
+        for variant in VARIANTS {
+            let tab = tableau(variant);
+            let (a, gamma) = matrices(&tab);
+            let ones = Array1::<f64>::ones(tab.stages);
+            let alpha = a.dot(&ones);
+            let beta_matrix = &a + &gamma;
+            let beta = beta_matrix.dot(&ones);
+            let b = Array1::from(tab.b.clone());
+            let b_hat = Array1::from(tab.b_hat.clone());
+
+            assert_conditions(
+                &format!("{variant:?}"),
+                &[
+                    ("sum b_i", b.sum(), 1.0),
+                    ("sum b_i beta_i", b.dot(&beta), 0.5),
+                    ("sum b_i alpha_i^2", b.dot(&(&alpha * &alpha)), 1.0 / 3.0),
+                    (
+                        "sum b_i beta_ij beta_j",
+                        b.dot(&beta_matrix.dot(&beta)),
+                        1.0 / 6.0,
+                    ),
+                    ("sum b_hat_i", b_hat.sum(), 1.0),
+                    ("sum b_hat_i beta_i", b_hat.dot(&beta), 0.5),
+                ],
+            );
+            // The embedded method must differ in order 3, or there is no error estimate.
+            assert!((b_hat.dot(&(&alpha * &alpha)) - 1.0 / 3.0).abs() > 0.05);
+        }
+    }
+
+    /// Additional conditions for an arbitrary matrix in place of the Jacobian (Hairer &
+    /// Wanner II, section IV.7, "W-methods").
+    #[test]
+    fn tableaux_satisfy_w_method_conditions() {
+        for (variant, order) in [
+            (RosenbrockVariant::ROS3w, 2),
+            (RosenbrockVariant::ROS34PW2, 3),
+        ] {
+            let tab = tableau(variant);
+            let (a, gamma) = matrices(&tab);
+            let ones = Array1::<f64>::ones(tab.stages);
+            let alpha = a.dot(&ones);
+            let gamma_i = gamma.dot(&ones);
+            let b = Array1::from(tab.b.clone());
+            let name = format!("{variant:?}");
+            assert_conditions(
+                &name,
+                &[
+                    ("sum b_i alpha_i", b.dot(&alpha), 0.5),
+                    ("sum b_i gamma_i", b.dot(&gamma_i), 0.0),
+                    ("sum b_i a_ij alpha_j", b.dot(&a.dot(&alpha)), 1.0 / 6.0),
+                ],
+            );
+            if order == 3 {
+                let b_hat = Array1::from(tab.b_hat.clone());
+                assert_conditions(
+                    &name,
+                    &[
+                        ("sum b_i a_ij gamma_j", b.dot(&a.dot(&gamma_i)), 0.0),
+                        ("sum b_i gamma_ij alpha_j", b.dot(&gamma.dot(&alpha)), 0.0),
+                        ("sum b_i gamma_ij gamma_j", b.dot(&gamma.dot(&gamma_i)), 0.0),
+                        ("sum b_hat_i alpha_i", b_hat.dot(&alpha), 0.5),
+                    ],
+                );
+            }
+        }
+    }
+
+    /// `R(z) = 1 + z b^T (I - z beta)^(-1) 1` for real z, with beta lower triangular.
+    fn stability_function(tab: &RosenbrockTableau, weights: &[f64], z: f64) -> f64 {
+        let (a, gamma) = matrices(tab);
+        let beta = a + gamma;
+        let mut stages = vec![0.0; tab.stages];
+        for i in 0..tab.stages {
+            let previous: f64 = (0..i).map(|j| beta[[i, j]] * stages[j]).sum();
+            stages[i] = z * (1.0 + previous) / (1.0 - z * beta[[i, i]]);
+        }
+        1.0 + weights.iter().zip(&stages).map(|(b, k)| b * k).sum::<f64>()
+    }
+
+    #[test]
+    fn methods_are_l_stable_on_the_negative_axis() {
+        for variant in VARIANTS {
+            let tab = tableau(variant);
+            for exponent in -20..=60 {
+                let z = -10.0_f64.powf(f64::from(exponent) / 10.0);
+                let r = stability_function(&tab, &tab.b, z);
+                assert!(r.abs() < 1.0, "{variant:?}: R({z}) = {r}");
+                let r_hat = stability_function(&tab, &tab.b_hat, z);
+                assert!(r_hat.abs() < 1.0, "{variant:?}: embedded R({z}) = {r_hat}");
+            }
+            assert!(stability_function(&tab, &tab.b, -1e8).abs() < 1e-6);
+        }
+    }
+
+    /// Error at the end of the interval for `steps` equal steps.
+    fn fixed_step_error(
+        variant: RosenbrockVariant,
+        f: impl Fn(f64, ArrayView1<f64>) -> Array1<f64>,
+        y0: Array1<f64>,
+        exact: impl Fn(f64) -> f64,
+        steps: usize,
+    ) -> f64 {
+        let t_end = 2.0;
+        let h = t_end / steps as f64;
+        let result = rosenbrock_method(
+            f,
+            [0.0, t_end],
+            y0,
+            ODEOptions {
+                rtol: 1e10,
+                atol: 1e10,
+                h0: Some(h),
+                min_step: Some(h * 1e-9),
+                max_step: Some(h),
+                max_steps: 10 * steps,
+                ..Default::default()
+            },
+            variant,
+        )
+        .expect("fixed step solve");
+        assert!(result.success);
+        (result.y.last().expect("has solution")[0] - exact(*result.t.last().expect("has time")))
+            .abs()
+    }
+
+    fn assert_order_three(name: &str, error: impl Fn(usize) -> f64) {
+        let (coarse, fine) = (error(256), error(512));
+        let order = (coarse / fine).log2();
+        assert!(
+            (order - 3.0).abs() < 0.3,
+            "{name}: observed order {order} (errors {coarse:e}, {fine:e})"
+        );
+    }
+
+    #[test]
+    fn observed_order_on_autonomous_problem() {
+        // y'' = 2 y^3 with the solution 1/(1+t)
+        for variant in VARIANTS {
+            assert_order_three(&format!("{variant:?}"), |steps| {
+                fixed_step_error(
+                    variant,
+                    |_t, y| array![y[1], 2.0 * y[0].powi(3)],
+                    array![1.0, -1.0],
+                    |t| 1.0 / (1.0 + t),
+                    steps,
+                )
+            });
+        }
+    }
+
+    #[test]
+    fn observed_order_on_forced_problems() {
+        for variant in VARIANTS {
+            // Pure quadrature: only the term with df/dt gives order 3 here.
+            assert_order_three(&format!("{variant:?}, quadrature"), |steps| {
+                fixed_step_error(
+                    variant,
+                    |t, _y| array![(1.0 + t).cos()],
+                    array![1.0_f64.sin()],
+                    |t| (1.0 + t).sin(),
+                    steps,
+                )
+            });
+            // Coupled forcing, with the solution cos(t)
+            assert_order_three(&format!("{variant:?}, forced"), |steps| {
+                fixed_step_error(
+                    variant,
+                    |t, y| array![-t.sin() + (1.0 + t) * (t.cos().powi(2) - y[0] * y[0])],
+                    array![1.0],
+                    f64::cos,
+                    steps,
+                )
+            });
+        }
+    }
+
+    #[test]
+    fn stiff_forced_problem_follows_the_slow_solution() {
+        // Prothero-Robinson problem with the solution sin(t)
+        let lambda = 1e6;
+        // The two stiffly accurate methods damp the error of the stiff component in the
+        // step itself; ROS3w only does so in the following steps.
+        for (variant, limit) in [
+            (RosenbrockVariant::ROS3w, 2e-5),
+            (RosenbrockVariant::ROS34PW2, 1e-6),
+            (RosenbrockVariant::RODAS3, 1e-6),
+        ] {
+            let result = rosenbrock_method(
+                |t: f64, y: ArrayView1<f64>| array![-lambda * (y[0] - t.sin()) + t.cos()],
+                [0.0, 3.0],
+                array![0.0],
+                ODEOptions {
+                    rtol: 1e-6,
+                    atol: 1e-8,
+                    max_steps: 5000,
+                    ..Default::default()
+                },
+                variant,
+            )
+            .expect("stiff forced solve");
+            assert!(result.success, "{variant:?} did not finish");
+            let error = (result.y.last().expect("has solution")[0] - 3.0_f64.sin()).abs();
+            assert!(error < limit, "{variant:?}: error {error:e}");
+        }
+    }
+
+    #[test]
+    fn rhs_is_not_evaluated_far_beyond_the_interval() {
+        // The finite difference for df/dt must not be taken after the last step.
+        let result = rosenbrock_method(
+            |t: f64, _y: ArrayView1<f64>| {
+                assert!(t <= 1.0 + 1e-12, "f evaluated at t = {t}");
+                array![t]
+            },
+            [0.0, 1.0],
+            array![0.0],
+            ODEOptions::default(),
+            RosenbrockVariant::RODAS3,
+        )
+        .expect("solve");
+        assert!((result.y.last().expect("has solution")[0] - 0.5).abs() < 1e-9);
+    }
 
     #[test]
     fn test_exponential_decay() {
