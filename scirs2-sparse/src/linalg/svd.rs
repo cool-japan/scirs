@@ -3,19 +3,17 @@
 //! This module provides efficient SVD algorithms for sparse matrices,
 //! including truncated SVD and randomized SVD methods.
 
-#![allow(unused_variables)]
-#![allow(unused_assignments)]
-#![allow(unused_mut)]
-
 use crate::error::{SparseError, SparseResult};
+use crate::linalg::eigen::dense::jacobi_svd;
+use crate::linalg::eigen::general::triplets;
+use crate::linalg::eigen::restarted::{self, scattered, Request, Target};
+use crate::linalg::eigen::symmetric::Triplets;
+use crate::linalg::krylov_core::{axpy, dot, norm2};
 use crate::sparray::SparseArray;
 use scirs2_core::ndarray::{Array1, Array2};
-use scirs2_core::numeric::{Float, SparseElement};
+use scirs2_core::numeric::{Float, SparseElement, Zero};
 use std::fmt::Debug;
 use std::ops::{Add, Div, Mul, Sub};
-
-/// Type alias for bidiagonal SVD result
-type BidiagonalSvdResult<T> = (Vec<T>, Vec<Vec<f64>>, Vec<Vec<f64>>);
 
 /// SVD computation methods
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -201,7 +199,8 @@ where
     svds(matrix, Some(k), Some(options))
 }
 
-/// Lanczos bidiagonalization SVD algorithm
+/// The Lanczos method for the smaller Gram matrix. This is equivalent to a
+/// bidiagonalisation of the matrix itself (Golub & Van Loan, 10.4).
 #[allow(dead_code)]
 fn lanczos_bidiag_svd<T, S>(
     matrix: &S,
@@ -222,135 +221,50 @@ where
     S: SparseArray<T>,
 {
     let (m, n) = matrix.shape();
-    let max_lanczos_size = (2 * k + 10).min(m.min(n));
-
-    // Initialize starting vector
-    let mut u = Array1::zeros(m);
-    u[0] = T::sparse_one();
-
-    // Normalize
-    let norm = (u.iter().map(|&v| v * v).sum::<T>()).sqrt();
-    if !SparseElement::is_zero(&norm) {
-        for i in 0..m {
-            u[i] = u[i] / norm;
-        }
-    }
-
-    let mut alpha = Vec::<T>::new();
-    let mut beta = Vec::<T>::new();
-    let mut u_vectors = Vec::<Array1<T>>::with_capacity(max_lanczos_size);
-    let mut v_vectors = Vec::<Array1<T>>::with_capacity(max_lanczos_size);
-
-    u_vectors.push(u.clone());
-
-    let mut converged = false;
-    let mut iter = 0;
-
-    // Lanczos bidiagonalization loop
-    while iter < options.maxiter && alpha.len() < max_lanczos_size {
-        // v = A^T * u - beta[j-1] * v[j-1]
-        let av = matrix_transpose_vector_product(matrix, &u_vectors[iter])?;
-        let mut v = av;
-
-        if iter > 0 && !beta.is_empty() {
-            let prev_beta = beta[iter - 1];
-            for i in 0..n {
-                v[i] = v[i] - prev_beta * v_vectors[iter - 1][i];
-            }
-        }
-
-        // alpha[j] = ||v||
-        let alpha_j = (v.iter().map(|&val| val * val).sum::<T>()).sqrt();
-        alpha.push(alpha_j);
-
-        if SparseElement::is_zero(&alpha_j) {
-            break;
-        }
-
-        // Normalize v
-        for i in 0..n {
-            v[i] = v[i] / alpha_j;
-        }
-        v_vectors.push(v.clone());
-
-        // u = A * v - alpha[j] * u[j]
-        let avu = matrix_vector_product(matrix, &v)?;
-        let mut u_next = avu;
-
-        for i in 0..m {
-            u_next[i] = u_next[i] - alpha_j * u_vectors[iter][i];
-        }
-
-        // beta[j] = ||u||
-        let beta_j = (u_next.iter().map(|&val| val * val).sum::<T>()).sqrt();
-        beta.push(beta_j);
-
-        if beta_j < T::from(options.tol).expect("Operation failed") {
-            converged = true;
-            break;
-        }
-
-        // Normalize u
-        for i in 0..m {
-            u_next[i] = u_next[i] / beta_j;
-        }
-
-        u_vectors.push(u_next);
-        iter += 1;
-    }
-
-    // Solve the bidiagonal SVD problem
-    let (singular_values, u_bidiag, vt_bidiag) = solve_bidiagonal_svd(&alpha, &beta, k)?;
-
-    // Compute final U and V^T matrices
-    let final_u = if options.compute_u {
-        let mut u_final = Array2::zeros((m, k.min(singular_values.len())));
-        for j in 0..k.min(singular_values.len()) {
-            for i in 0..m {
-                let mut sum = T::sparse_zero();
-                for l in 0..u_vectors.len().min(u_bidiag.len()) {
-                    if j < u_bidiag[l].len() {
-                        sum = sum
-                            + T::from(u_bidiag[l][j]).expect("Operation failed") * u_vectors[l][i];
-                    }
-                }
-                u_final[[i, j]] = sum;
-            }
-        }
-        Some(u_final)
-    } else {
-        None
+    let elements = triplets(matrix);
+    let forward = |x: &[T]| product(&elements, m, x);
+    let backward = |y: &[T]| transposed_product(&elements, n, y);
+    // The smaller one of the matrices AᵀA and AAᵀ.
+    let wide = m < n;
+    let gram = |x: &[T]| {
+        Ok(if wide {
+            forward(&backward(x))
+        } else {
+            backward(&forward(x))
+        })
     };
-
-    let final_vt = if options.compute_vt {
-        let mut vt_final = Array2::zeros((k.min(singular_values.len()), n));
-        for j in 0..k.min(singular_values.len()) {
-            for i in 0..n {
-                let mut sum = T::sparse_zero();
-                for l in 0..v_vectors.len().min(vt_bidiag.len()) {
-                    if j < vt_bidiag[l].len() {
-                        sum = sum
-                            + T::from(vt_bidiag[l][j]).expect("Operation failed") * v_vectors[l][i];
-                    }
-                }
-                vt_final[[j, i]] = sum;
-            }
-        }
-        Some(vt_final)
-    } else {
-        None
+    let request = Request {
+        count: k,
+        target: Target::LargestReal,
+        subspace: (2 * k + 10).max(20),
+        grow: true,
+        max_restarts: options.maxiter,
+        tolerance: T::from(options.tol.min(1e-10)).unwrap_or_else(T::epsilon),
     };
-
-    Ok(SVDResult {
-        u: final_u,
-        s: Array1::from_vec(singular_values[..k.min(singular_values.len())].to_vec()),
-        vt: final_vt,
-        iterations: iter,
-        converged,
-    })
+    let pairs = restarted::lanczos(m.min(n), &gram, None, None, &request)?;
+    // Squares lose the digits of small singular values; the images of the
+    // vectors have them.
+    let images = pairs
+        .vectors
+        .iter()
+        .map(|x| if wide { backward(x) } else { forward(x) })
+        .collect();
+    let triplet = refine(pairs.vectors, images)?;
+    Ok(finish(
+        triplet,
+        wide,
+        options,
+        pairs.applications,
+        |_| pairs.converged,
+        (&forward, &backward),
+    ))
 }
 
-/// Randomized SVD algorithm
+/// Subspace iteration with a random start (N. Halko, P. G. Martinsson, J. A.
+/// Tropp, SIAM Review 53, 2011, 217-288).
+///
+/// The number of steps is fixed, so that the result is as good as the decay of
+/// the singular values allows; `converged` says whether it meets `tol`.
 #[allow(dead_code)]
 fn randomized_svd<T, S>(matrix: &S, k: usize, options: &SVDOptions) -> SparseResult<SVDResult<T>>
 where
@@ -367,98 +281,41 @@ where
     S: SparseArray<T>,
 {
     let (m, n) = matrix.shape();
-    // Limit l to the smaller dimension to ensure we can form orthonormal basis
-    let l = (k + options.n_oversamples).min(m).min(n);
-
-    // Generate random matrix
-    let mut omega = Array2::zeros((n, l));
-    for i in 0..n {
-        for j in 0..l {
-            // Simple pseudo-random generation (replace with proper RNG in production)
-            let val = ((i * 17 + j * 13) % 1000) as f64 / 1000.0 - 0.5;
-            omega[[i, j]] = T::from(val).expect("Operation failed");
-        }
-    }
-
-    // Y = A * Omega
-    let mut y = Array2::zeros((m, l));
-    for j in 0..l {
-        let omega_col = omega.column(j).to_owned();
-        let y_col = matrix_vector_product(matrix, &omega_col)?;
-        for i in 0..m {
-            y[[i, j]] = y_col[i];
-        }
-    }
-
-    // Power iterations to improve quality
+    let elements = triplets(matrix);
+    let forward = |x: &[T]| product(&elements, m, x);
+    let backward = |y: &[T]| transposed_product(&elements, n, y);
+    let sketch = (k + options.n_oversamples).min(m).min(n);
+    let seed = options.random_seed.unwrap_or(0);
+    let mut range: Vec<Vec<T>> = (0..sketch)
+        .map(|j| forward(&scattered(n, seed.wrapping_add((j as u64 + 1) << 32))))
+        .collect();
+    orthonormalize(&mut range);
     for _ in 0..options.n_iter {
-        // Y = A * (A^T * Y)
-        let mut y_new = Array2::zeros((m, l));
-        for j in 0..l {
-            let y_col = y.column(j).to_owned();
-            let at_y_col = matrix_transpose_vector_product(matrix, &y_col)?;
-            let a_at_y_col = matrix_vector_product(matrix, &at_y_col)?;
-            for i in 0..m {
-                y_new[[i, j]] = a_at_y_col[i];
-            }
-        }
-        y = y_new;
+        let mut corange: Vec<Vec<T>> = range.iter().map(|q| backward(q)).collect();
+        orthonormalize(&mut corange);
+        range = corange.iter().map(|q| forward(q)).collect();
+        orthonormalize(&mut range);
     }
-
-    // QR decomposition of Y
-    let q = qr_decomposition_orthogonal(&y)?;
-
-    // B = Q^T * A
-    // Q has shape (m, l) with orthonormal columns
-    // Q^T * A has shape (l, n)
-    // The i-th row of Q^T is the i-th column of Q
-    let mut b = Array2::zeros((l, n));
-    for i in 0..l {
-        let q_col = q.column(i).to_owned();
-
-        // Compute A^T * q_col which gives the i-th row of Q^T * A
-        let b_row = matrix_transpose_vector_product(matrix, &q_col)?;
-        for j in 0..n {
-            b[[i, j]] = b_row[j];
-        }
-    }
-
-    // SVD of B
-    let b_svd = dense_svd(&b, k)?;
-
-    // Compute final U and V^T
-    // U = Q * U_B where Q is (m, l) and U_B is (l, k)
-    // So U is (m, k) with U[i,j] = sum_l Q[i,l] * U_B[l,j]
-    let final_u = if options.compute_u {
-        if let Some(ref u_b) = b_svd.u {
-            let mut u_result = Array2::zeros((m, k));
-            for i in 0..m {
-                for j in 0..k {
-                    let mut sum = T::sparse_zero();
-                    for l_idx in 0..l {
-                        sum = sum + q[[i, l_idx]] * u_b[[l_idx, j]];
-                    }
-                    u_result[[i, j]] = sum;
-                }
-            }
-            Some(u_result)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    Ok(SVDResult {
-        u: final_u,
-        s: b_svd.s,
-        vt: b_svd.vt,
-        iterations: options.n_iter + 1,
-        converged: true,
-    })
+    let images = range.iter().map(|q| backward(q)).collect();
+    let (x, s, y) = refine(range, images)?;
+    let cut = (
+        x.into_iter().take(k).collect(),
+        s[..k].to_vec(),
+        y.into_iter().take(k).collect(),
+    );
+    let tolerance = T::from(options.tol.max(1e-10)).unwrap_or_else(T::epsilon);
+    Ok(finish(
+        cut,
+        true,
+        options,
+        options.n_iter + 1,
+        |error| error <= tolerance,
+        (&forward, &backward),
+    ))
 }
 
-/// Power method SVD (simplified implementation)
+/// The singular triplets that a power method with deflation would find; the
+/// Lanczos method finds them with fewer products.
 #[allow(dead_code)]
 fn power_method_svd<T, S>(matrix: &S, k: usize, options: &SVDOptions) -> SparseResult<SVDResult<T>>
 where
@@ -474,12 +331,11 @@ where
         + std::iter::Sum,
     S: SparseArray<T>,
 {
-    // For now, fall back to Lanczos method
-    // A full implementation would use deflation and multiple power iterations
     lanczos_bidiag_svd(matrix, k, options)
 }
 
-/// Cross-approximation SVD (simplified implementation)
+/// The singular triplets are the same for every method. Those of a cross
+/// approximation would not be the largest ones of the matrix itself.
 #[allow(dead_code)]
 fn cross_approximation_svd<T, S>(
     matrix: &S,
@@ -499,333 +355,114 @@ where
         + std::iter::Sum,
     S: SparseArray<T>,
 {
-    // For now, fall back to Lanczos method
-    // A full implementation would use adaptive cross-approximation
     lanczos_bidiag_svd(matrix, k, options)
 }
 
-/// Matrix-vector product: y = A * x
-#[allow(dead_code)]
-fn matrix_vector_product<T, S>(matrix: &S, vector: &Array1<T>) -> SparseResult<Array1<T>>
-where
-    T: Float
-        + SparseElement
-        + Debug
-        + Copy
-        + Add<Output = T>
-        + Sub<Output = T>
-        + Mul<Output = T>
-        + Div<Output = T>
-        + 'static
-        + std::iter::Sum,
-    S: SparseArray<T>,
-{
-    let (m, n) = matrix.shape();
-    if vector.len() != n {
-        return Err(SparseError::DimensionMismatch {
-            expected: n,
-            found: vector.len(),
-        });
+/// `y = A x` for a matrix with `rows` rows.
+fn product<T: Float>(elements: &Triplets<T>, rows: usize, x: &[T]) -> Vec<T> {
+    let mut y = vec![T::zero(); rows];
+    for &(i, j, v) in elements {
+        y[i] = y[i] + v * x[j];
     }
-
-    let mut result = Array1::zeros(m);
-    let (row_indices, col_indices, values) = matrix.find();
-
-    for (k, (&i, &j)) in row_indices.iter().zip(col_indices.iter()).enumerate() {
-        result[i] = result[i] + values[k] * vector[j];
-    }
-
-    Ok(result)
+    y
 }
 
-/// Matrix-transpose-vector product: y = A^T * x
-#[allow(dead_code)]
-fn matrix_transpose_vector_product<T, S>(matrix: &S, vector: &Array1<T>) -> SparseResult<Array1<T>>
-where
-    T: Float
-        + SparseElement
-        + Debug
-        + Copy
-        + Add<Output = T>
-        + Sub<Output = T>
-        + Mul<Output = T>
-        + Div<Output = T>
-        + 'static
-        + std::iter::Sum,
-    S: SparseArray<T>,
-{
-    let (m, n) = matrix.shape();
-    if vector.len() != m {
-        return Err(SparseError::DimensionMismatch {
-            expected: m,
-            found: vector.len(),
-        });
+/// `x = Aᵀ y` for a matrix with `cols` columns.
+fn transposed_product<T: Float>(elements: &Triplets<T>, cols: usize, y: &[T]) -> Vec<T> {
+    let mut x = vec![T::zero(); cols];
+    for &(i, j, v) in elements {
+        x[j] = x[j] + v * y[i];
     }
-
-    let mut result = Array1::zeros(n);
-    let (row_indices, col_indices, values) = matrix.find();
-
-    for (k, (&i, &j)) in row_indices.iter().zip(col_indices.iter()).enumerate() {
-        result[j] = result[j] + values[k] * vector[i];
-    }
-
-    Ok(result)
+    x
 }
 
-/// Solve SVD of a bidiagonal matrix (simplified implementation)
-#[allow(dead_code)]
-fn solve_bidiagonal_svd<T>(
-    alpha: &[T],
-    beta: &[T],
-    k: usize,
-) -> SparseResult<BidiagonalSvdResult<T>>
-where
-    T: Float
-        + SparseElement
-        + Debug
-        + Copy
-        + Add<Output = T>
-        + Sub<Output = T>
-        + Mul<Output = T>
-        + Div<Output = T>
-        + 'static
-        + std::iter::Sum,
-{
-    let n = alpha.len();
-
-    // For simplicity, use power iteration on A^T * A
-    // In a real implementation, we'd use the QR algorithm for bidiagonal matrices
-
-    let mut singular_values = Vec::with_capacity(k);
-    let mut u_vectors = Vec::with_capacity(k);
-    let mut vt_vectors = Vec::with_capacity(k);
-
-    // Approximate largest singular value using power iteration
-    if n > 0 {
-        let largest_sv = alpha
-            .iter()
-            .map(|&x| x.abs())
-            .fold(T::sparse_zero(), |a, b| if a > b { a } else { b });
-        singular_values.push(largest_sv);
-
-        // Create identity-like vectors
-        let mut u_vec = vec![0.0; n];
-        let mut vt_vec = vec![0.0; n];
-
-        if n > 0 {
-            u_vec[0] = 1.0;
-            vt_vec[0] = 1.0;
+/// Gram-Schmidt orthogonalisation, twice. A vector that depends on those before
+/// it is replaced by one that does not.
+fn orthonormalize<T: Float>(vectors: &mut [Vec<T>]) {
+    for j in 0..vectors.len() {
+        let (before, rest) = vectors.split_at_mut(j);
+        let v = &mut rest[0];
+        for attempt in 0..4u64 {
+            let size = norm2(v);
+            for _ in 0..2 {
+                for q in before.iter() {
+                    let c = dot(q, v);
+                    axpy(-c, q, v);
+                }
+            }
+            let norm = norm2(v);
+            if norm > T::epsilon().sqrt() * size {
+                v.iter_mut().for_each(|x| *x = *x / norm);
+                break;
+            }
+            *v = scattered(v.len(), (j as u64) << 8 | attempt);
         }
-
-        u_vectors.push(u_vec);
-        vt_vectors.push(vt_vec);
     }
-
-    // Fill remaining with zeros (simplified)
-    while singular_values.len() < k && singular_values.len() < n {
-        singular_values.push(T::sparse_zero());
-        u_vectors.push(vec![0.0_f64; n]);
-        vt_vectors.push(vec![0.0_f64; n]);
-    }
-
-    Ok((singular_values, u_vectors, vt_vectors))
 }
 
-/// QR decomposition returning only Q (simplified implementation)
-#[allow(dead_code)]
-fn qr_decomposition_orthogonal<T>(matrix: &Array2<T>) -> SparseResult<Array2<T>>
-where
-    T: Float
-        + SparseElement
-        + Debug
-        + Copy
-        + Add<Output = T>
-        + Sub<Output = T>
-        + Mul<Output = T>
-        + Div<Output = T>
-        + 'static
-        + std::iter::Sum,
-{
-    let (m, n) = matrix.dim();
-    let mut q = matrix.clone();
+/// Vectors `x`, singular values and vectors `y` with `M x = s y`.
+type SingularTriplets<T> = (Vec<Vec<T>>, Vec<T>, Vec<Vec<T>>);
 
-    // Simple Gram-Schmidt orthogonalization
-    for j in 0..n {
-        // Normalize column j
-        let mut norm = T::sparse_zero();
-        for i in 0..m {
-            norm = norm + q[[i, j]] * q[[i, j]];
-        }
-        norm = norm.sqrt();
-
-        if !SparseElement::is_zero(&norm) {
-            for i in 0..m {
-                q[[i, j]] = q[[i, j]] / norm;
+/// The best singular triplets of a matrix M in the span of the orthonormal
+/// `vectors`, whose images under M are given.
+fn refine<T: Float>(
+    vectors: Vec<Vec<T>>,
+    images: Vec<Vec<T>>,
+) -> SparseResult<SingularTriplets<T>> {
+    let (mut y, s, w) = jacobi_svd(images)?;
+    let x = w
+        .iter()
+        .map(|c| {
+            let mut sum = vec![T::zero(); vectors.first().map_or(0, Vec::len)];
+            for (&ci, v) in c.iter().zip(&vectors) {
+                axpy(ci, v, &mut sum);
             }
-        }
-
-        // Orthogonalize remaining columns against column j
-        for k in (j + 1)..n {
-            let mut dot = T::sparse_zero();
-            for i in 0..m {
-                dot = dot + q[[i, j]] * q[[i, k]];
-            }
-
-            for i in 0..m {
-                q[[i, k]] = q[[i, k]] - dot * q[[i, j]];
-            }
-        }
-    }
-
-    Ok(q)
+            sum
+        })
+        .collect();
+    // The images of the null space are zero; any orthonormal vectors will do.
+    orthonormalize(&mut y);
+    Ok((x, s, y))
 }
 
-/// Dense SVD via the one-sided Jacobi method.
-///
-/// Computes A = U * diag(s) * V^T for a dense (m x n) matrix by
-/// diagonalising G = A^T A with cyclic Jacobi rotations, recovering
-/// singular values as sqrt of eigenvalues, then reconstructing U.
-///
-/// Returns the `k` largest singular triplets.
-#[allow(dead_code)]
-fn dense_svd<T>(matrix: &Array2<T>, k: usize) -> SparseResult<SVDResult<T>>
-where
-    T: Float
-        + SparseElement
-        + Debug
-        + Copy
-        + Add<Output = T>
-        + Sub<Output = T>
-        + Mul<Output = T>
-        + Div<Output = T>
-        + 'static
-        + std::iter::Sum,
-{
-    let (m, n) = matrix.dim();
-    let rank = k.min(m).min(n);
+type Product<'a, T> = &'a dyn Fn(&[T]) -> Vec<T>;
 
-    // Step 1: Form G = A^T A  (n x n, symmetric positive semidefinite)
-    let mut g = Array2::zeros((n, n));
-    for i in 0..n {
-        for j in i..n {
-            let mut s = T::sparse_zero();
-            for r in 0..m {
-                s = s + matrix[[r, i]] * matrix[[r, j]];
-            }
-            g[[i, j]] = s;
-            g[[j, i]] = s;
-        }
+/// Puts the result together. `left` says that the first vectors are the left
+/// ones, `accept` whether the largest relative residual is small enough.
+fn finish<T: Float + SparseElement + Debug + Copy>(
+    (x, s, y): SingularTriplets<T>,
+    left: bool,
+    options: &SVDOptions,
+    iterations: usize,
+    accept: impl Fn(T) -> bool,
+    (forward, backward): (Product<T>, Product<T>),
+) -> SVDResult<T> {
+    let (u, v) = if left { (x, y) } else { (y, x) };
+    let mut error = <T as Zero>::zero();
+    for ((u, &s), v) in u.iter().zip(&s).zip(&v) {
+        let mut r = forward(v);
+        axpy(-s, u, &mut r);
+        error = error.max(norm2(&r));
+        let mut r = backward(u);
+        axpy(-s, v, &mut r);
+        error = error.max(norm2(&r));
     }
-
-    // Step 2: Jacobi eigenvalue algorithm on G
-    let mut v_mat = Array2::<T>::eye(n);
-    let max_sweeps = 100usize;
-    let tol = T::from(1e-14).unwrap_or_else(|| T::epsilon());
-
-    for _sweep in 0..max_sweeps {
-        let mut off_norm = T::sparse_zero();
-        for i in 0..n {
-            for j in (i + 1)..n {
-                off_norm = off_norm + g[[i, j]] * g[[i, j]];
-            }
-        }
-        if off_norm < tol * tol {
-            break;
-        }
-
-        for i in 0..n {
-            for j in (i + 1)..n {
-                let gij = g[[i, j]];
-                if gij.abs() < tol {
-                    continue;
-                }
-                let diff = g[[j, j]] - g[[i, i]];
-                let tau = if diff.abs() < tol {
-                    T::sparse_one()
-                } else {
-                    let ratio = T::from(2.0).expect("conv") * gij / diff;
-                    let sign_r = if ratio >= T::sparse_zero() {
-                        T::sparse_one()
-                    } else {
-                        -T::sparse_one()
-                    };
-                    sign_r / (ratio.abs() + (ratio * ratio + T::sparse_one()).sqrt())
-                };
-                let cos_t = T::sparse_one() / (tau * tau + T::sparse_one()).sqrt();
-                let sin_t = tau * cos_t;
-
-                for r in 0..n {
-                    if r == i || r == j {
-                        continue;
-                    }
-                    let gri = g[[r, i]];
-                    let grj = g[[r, j]];
-                    g[[r, i]] = cos_t * gri - sin_t * grj;
-                    g[[i, r]] = g[[r, i]];
-                    g[[r, j]] = sin_t * gri + cos_t * grj;
-                    g[[j, r]] = g[[r, j]];
-                }
-                let gii = g[[i, i]];
-                let gjj = g[[j, j]];
-                let two = T::from(2.0).expect("conv");
-                g[[i, i]] = cos_t * cos_t * gii - two * sin_t * cos_t * gij + sin_t * sin_t * gjj;
-                g[[j, j]] = sin_t * sin_t * gii + two * sin_t * cos_t * gij + cos_t * cos_t * gjj;
-                g[[i, j]] = T::sparse_zero();
-                g[[j, i]] = T::sparse_zero();
-
-                for r in 0..n {
-                    let vri = v_mat[[r, i]];
-                    let vrj = v_mat[[r, j]];
-                    v_mat[[r, i]] = cos_t * vri - sin_t * vrj;
-                    v_mat[[r, j]] = sin_t * vri + cos_t * vrj;
-                }
-            }
-        }
+    let largest = s.first().copied().unwrap_or_else(<T as Zero>::zero);
+    let relative = if largest > <T as Zero>::zero() {
+        error / largest
+    } else {
+        error
+    };
+    let columns = |w: &[Vec<T>]| {
+        Array2::from_shape_fn((w.first().map_or(0, Vec::len), w.len()), |(i, j)| w[j][i])
+    };
+    SVDResult {
+        u: options.compute_u.then(|| columns(&u)),
+        vt: options.compute_vt.then(|| columns(&v).reversed_axes()),
+        s: Array1::from_vec(s),
+        iterations,
+        converged: accept(relative),
     }
-
-    // Step 3: Extract singular values and V^T, sorted descending
-    let mut sigma_sq: Vec<(T, usize)> = (0..n).map(|i| (g[[i, i]], i)).collect();
-    sigma_sq.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-
-    let take = rank.min(sigma_sq.len());
-    let mut singular_values = Vec::with_capacity(take);
-    let mut vt_final = Array2::zeros((take, n));
-
-    for j in 0..take {
-        let (lam, idx) = sigma_sq[j];
-        let sv = if lam > T::sparse_zero() {
-            lam.sqrt()
-        } else {
-            T::sparse_zero()
-        };
-        singular_values.push(sv);
-        for col in 0..n {
-            vt_final[[j, col]] = v_mat[[col, idx]];
-        }
-    }
-
-    // Step 4: Compute U = A * V * Sigma^{-1}
-    let mut u_final = Array2::zeros((m, take));
-    for j in 0..take {
-        let sv = singular_values[j];
-        if sv > tol {
-            for i in 0..m {
-                let mut dot = T::sparse_zero();
-                for l in 0..n {
-                    dot = dot + matrix[[i, l]] * vt_final[[j, l]];
-                }
-                u_final[[i, j]] = dot / sv;
-            }
-        }
-    }
-
-    Ok(SVDResult {
-        u: Some(u_final),
-        s: Array1::from_vec(singular_values),
-        vt: Some(vt_final),
-        iterations: max_sweeps,
-        converged: true,
-    })
 }
 
 #[cfg(test)]
@@ -859,19 +496,17 @@ mod tests {
             assert_eq!(vt.shape(), [2, 3]);
         }
 
-        // Singular values should be non-negative and sorted
-        assert!(result.s[0] >= 0.0);
-        if result.s.len() > 1 {
-            assert!(result.s[0] >= result.s[1]);
-        }
+        // The eigenvalues of AᵀA are 1 and 27 ± sqrt(680).
+        assert_relative_eq!(result.s[0], (27.0 + 680f64.sqrt()).sqrt(), epsilon = 1e-13);
+        assert_relative_eq!(result.s[1], 1.0, epsilon = 1e-13);
     }
 
     #[test]
     fn test_matrix_vector_product() {
         let matrix = create_test_matrix();
-        let x = Array1::from_vec(vec![1.0, 2.0, 3.0]);
+        let x = [1.0, 2.0, 3.0];
 
-        let y = matrix_vector_product(&matrix, &x).expect("Operation failed");
+        let y = product(&triplets(&matrix), 3, &x);
 
         // Check result dimensions
         assert_eq!(y.len(), 3);
@@ -885,9 +520,9 @@ mod tests {
     #[test]
     fn test_matrix_transpose_vector_product() {
         let matrix = create_test_matrix();
-        let x = Array1::from_vec(vec![1.0, 2.0, 3.0]);
+        let x = [1.0, 2.0, 3.0];
 
-        let y = matrix_transpose_vector_product(&matrix, &x).expect("Operation failed");
+        let y = transposed_product(&triplets(&matrix), 3, &x);
 
         // Check result dimensions
         assert_eq!(y.len(), 3);
@@ -945,26 +580,6 @@ mod tests {
 
         assert_eq!(result.s.len(), 2);
         assert!(result.converged);
-    }
-
-    #[test]
-    fn test_qr_decomposition() {
-        let matrix = Array2::from_shape_vec((3, 2), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
-            .expect("Operation failed");
-
-        let q = qr_decomposition_orthogonal(&matrix).expect("Operation failed");
-
-        // Check orthogonality (Q^T * Q = I)
-        assert_eq!(q.shape(), [3, 2]);
-
-        // Check that columns are orthonormal
-        for j in 0..2 {
-            let mut norm = 0.0;
-            for i in 0..3 {
-                norm += q[[i, j]] * q[[i, j]];
-            }
-            assert_relative_eq!(norm, 1.0, epsilon = 1e-10);
-        }
     }
 
     #[test]

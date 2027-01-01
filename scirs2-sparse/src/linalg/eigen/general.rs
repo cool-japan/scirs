@@ -3,12 +3,15 @@
 //! This module provides eigenvalue solvers for general (non-symmetric) sparse matrices.
 
 use super::lanczos::{EigenResult, LanczosOptions};
-use super::symmetric;
+use super::restarted::{self, Eigenpairs, Request, Target};
+use super::sparse_lu::{Pivoting, SparseLu};
+use super::symmetric::{multiply, symmetric_pencil, Triplets};
 use crate::error::{SparseError, SparseResult};
 use crate::sparray::SparseArray;
-use scirs2_core::ndarray::{Array1, Array2};
-use scirs2_core::numeric::Float;
+use scirs2_core::ndarray::{Array1, Array2, Axis};
+use scirs2_core::numeric::{Complex, Float};
 use scirs2_core::SparseElement;
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::ops::{Add, Div, Mul, Sub};
 
@@ -33,7 +36,10 @@ use std::ops::{Add, Div, Mul, Sub};
 ///
 /// # Returns
 ///
-/// Eigenvalue computation result with the requested eigenvalues and eigenvectors
+/// Eigenvalue computation result with the requested eigenvalues and eigenvectors,
+/// the eigenvalue that is wanted most first. `EigenResult` holds real numbers: if
+/// one of the eigenvalues that were asked for is complex, the function returns an
+/// error that says so, and [`eigs_complex`] gives the result.
 ///
 /// # Examples
 ///
@@ -75,361 +81,269 @@ where
         + scirs2_core::ndarray::ScalarOperand,
     S: SparseArray<T>,
 {
+    let n = square_order(matrix)?;
     let opts = options.unwrap_or_default();
     let k = k.unwrap_or(6);
-    let which = which.unwrap_or("LM");
-
-    let (n, m) = matrix.shape();
-    if n != m {
-        return Err(SparseError::ValueError(
-            "Matrix must be square for eigenvalue computation".to_string(),
-        ));
+    let target = Target::parse(which.unwrap_or("LM"))?;
+    let triplets = triplets(matrix);
+    let imaginary = matches!(target, Target::LargestImaginary | Target::SmallestImaginary);
+    if !imaginary && is_symmetric(&triplets) {
+        return symmetric_pencil(&triplets, None, n, k, target, &opts);
     }
-
-    // Check if matrix is symmetric to use optimized solver
-    if is_approximately_symmetric(matrix)? {
-        // Convert to symmetric matrix format and use symmetric solver
-        let sym_matrix = convert_to_symmetric(matrix)?;
-        return symmetric::eigsh(&sym_matrix, Some(k), Some(which), Some(opts));
-    }
-
-    // For general matrices, use Arnoldi iteration (simplified implementation)
-    general_arnoldi_iteration(matrix, k, which, &opts)
+    general_eigen(&triplets, n, k, target, &opts)?.into_real()
 }
 
-/// Check if a sparse matrix is approximately symmetric
-fn is_approximately_symmetric<T, S>(matrix: &S) -> SparseResult<bool>
+/// Eigenvalues of a real matrix, which can be complex, with their eigenvectors.
+#[derive(Debug, Clone)]
+pub struct ComplexEigenResult<T> {
+    /// The eigenvalues, the one that is wanted most first
+    pub eigenvalues: Array1<Complex<T>>,
+    /// Eigenvectors of norm one in the columns (if requested)
+    pub eigenvectors: Option<Array2<Complex<T>>>,
+    /// How often the operator was applied to a vector
+    pub iterations: usize,
+    /// `||A x - λ x||` for each eigenpair
+    pub residuals: Array1<T>,
+    /// Whether all of them have converged
+    pub converged: bool,
+}
+
+/// Find eigenvalues and eigenvectors of a general sparse matrix, complex ones
+/// included.
+///
+/// The arguments are those of [`eigs`]. "LR" and "SR" go by the real part, "LI"
+/// and "SI" by the modulus of the imaginary part, "LM" and "SM" by the modulus.
+/// Complex eigenvalues come in conjugate pairs, of which `k` can cut off one.
+///
+/// # Examples
+///
+/// ```
+/// use scirs2_sparse::csr_array::CsrArray;
+/// use scirs2_sparse::linalg::eigs_complex;
+///
+/// // A rotation by a right angle has the eigenvalues i and -i.
+/// let a = CsrArray::from_triplets(&[0, 1], &[1, 0], &[-1.0, 1.0], (2, 2), false)?;
+/// let result = eigs_complex(&a, Some(2), Some("LM"), None)?;
+/// assert!((result.eigenvalues[0].im - 1.0_f64).abs() < 1e-12);
+/// assert!((result.eigenvalues[1].im + 1.0_f64).abs() < 1e-12);
+/// # Ok::<(), scirs2_sparse::error::SparseError>(())
+/// ```
+pub fn eigs_complex<T, S>(
+    matrix: &S,
+    k: Option<usize>,
+    which: Option<&str>,
+    options: Option<LanczosOptions>,
+) -> SparseResult<ComplexEigenResult<T>>
+where
+    T: Float + SparseElement + Debug + Copy + 'static,
+    S: SparseArray<T>,
+{
+    let n = square_order(matrix)?;
+    general_eigen(
+        &triplets(matrix),
+        n,
+        k.unwrap_or(6),
+        Target::parse(which.unwrap_or("LM"))?,
+        &options.unwrap_or_default(),
+    )
+}
+
+/// The order of a square matrix.
+pub(super) fn square_order<T, S>(matrix: &S) -> SparseResult<usize>
 where
     T: Float + SparseElement + Debug + Copy + 'static,
     S: SparseArray<T>,
 {
     let (n, m) = matrix.shape();
     if n != m {
-        return Ok(false);
+        return Err(SparseError::ValueError(
+            "Matrix must be square for eigenvalue computation".to_string(),
+        ));
     }
-
-    // For this simplified implementation, we'll assume the matrix is not symmetric
-    // unless it's explicitly in a symmetric format. A full implementation would
-    // check the structure and values.
-    let tolerance = T::from(1e-12).unwrap_or(T::epsilon());
-
-    // Sample a few elements to check symmetry
-    for i in 0..n.min(10) {
-        for j in 0..m.min(10) {
-            let aij = matrix.get(i, j);
-            let aji = matrix.get(j, i);
-
-            if (aij - aji).abs() > tolerance {
-                return Ok(false);
-            }
-        }
-    }
-
-    Ok(true)
+    Ok(n)
 }
 
-/// Convert a general sparse matrix to symmetric format (simplified)
-fn convert_to_symmetric<T, S>(matrix: &S) -> SparseResult<crate::sym_csr::SymCsrMatrix<T>>
+pub(crate) fn triplets<T, S>(matrix: &S) -> Triplets<T>
 where
-    T: Float + SparseElement + Debug + Copy + Add<Output = T> + Div<Output = T> + 'static,
+    T: Float + SparseElement + Debug + Copy + 'static,
     S: SparseArray<T>,
 {
-    let (n, _) = matrix.shape();
-
-    // This is a simplified conversion that assumes the matrix is already symmetric
-    // A full implementation would properly symmetrize the matrix
-
-    let mut data = Vec::new();
-    let mut indices = Vec::new();
-    let mut indptr = vec![0];
-
-    for i in 0..n {
-        let mut row_nnz = 0;
-
-        // Only store lower triangular part for symmetric matrix
-        for j in 0..=i {
-            let value = matrix.get(i, j);
-            if !SparseElement::is_zero(&value) {
-                data.push(value);
-                indices.push(j);
-                row_nnz += 1;
-            }
-        }
-
-        indptr.push(indptr[i] + row_nnz);
-    }
-
-    crate::sym_csr::SymCsrMatrix::new(data, indices, indptr, (n, n))
+    let (rows, cols, values) = matrix.find();
+    rows.iter()
+        .zip(&cols)
+        .zip(&values)
+        .map(|((&i, &j), &v)| (i, j, v))
+        .collect()
 }
 
-/// General Arnoldi iteration for non-symmetric matrices
-fn general_arnoldi_iteration<T, S>(
-    matrix: &S,
-    k: usize,
-    which: &str,
-    options: &LanczosOptions,
-) -> SparseResult<EigenResult<T>>
-where
-    T: Float
-        + SparseElement
-        + Debug
-        + Copy
-        + Add<Output = T>
-        + Sub<Output = T>
-        + Mul<Output = T>
-        + Div<Output = T>
-        + std::iter::Sum
-        + scirs2_core::simd_ops::SimdUnifiedOps
-        + Send
-        + Sync
-        + 'static
-        + scirs2_core::ndarray::ScalarOperand,
-    S: SparseArray<T>,
-{
-    let (n, _) = matrix.shape();
-    let subspace_size = options.max_subspace_size.min(n);
-    let num_eigenvalues = k.min(subspace_size);
-
-    // Initialize first Arnoldi vector
-    let mut v = Array1::zeros(n);
-    v[0] = T::sparse_one(); // Simple initialization
-
-    // Normalize the initial vector
-    let norm = (v.iter().map(|&x| x * x).sum::<T>()).sqrt();
-    if !SparseElement::is_zero(&norm) {
-        v = v / norm;
+/// Whether a matrix equals its transpose up to the rounding of a few operations.
+fn is_symmetric<T: Float>(triplets: &Triplets<T>) -> bool {
+    let mut elements: HashMap<(usize, usize), T> = HashMap::with_capacity(triplets.len());
+    let mut largest = T::zero();
+    for &(i, j, v) in triplets {
+        let element = elements.entry((i, j)).or_insert_with(T::zero);
+        *element = *element + v;
+        largest = largest.max(v.abs());
     }
-
-    // Allocate space for Arnoldi vectors
-    let mut v_vectors = Vec::with_capacity(subspace_size);
-    v_vectors.push(v.clone());
-
-    // Upper Hessenberg matrix elements
-    let mut h_matrix = Array2::zeros((subspace_size + 1, subspace_size));
-
-    let mut converged = false;
-    let mut iter = 0;
-
-    // Arnoldi iteration
-    for j in 0..subspace_size.min(options.max_iter) {
-        // Matrix-vector multiplication: w = A * v_j
-        let w = matrix_vector_multiply(matrix, &v_vectors[j])?;
-
-        // Orthogonalize against previous vectors (Modified Gram-Schmidt)
-        let mut w_orth = w;
-        for i in 0..=j {
-            let h_ij = v_vectors[i]
-                .iter()
-                .zip(w_orth.iter())
-                .map(|(&vi, &wi)| vi * wi)
-                .sum::<T>();
-
-            h_matrix[[i, j]] = h_ij;
-
-            // w_orth = w_orth - h_ij * v_i
-            for k in 0..n {
-                w_orth[k] = w_orth[k] - h_ij * v_vectors[i][k];
-            }
-        }
-
-        // Compute the norm for the next vector
-        let norm_w = (w_orth.iter().map(|&x| x * x).sum::<T>()).sqrt();
-        h_matrix[[j + 1, j]] = norm_w;
-
-        // Check for breakdown
-        if norm_w < T::from(options.tol).expect("Operation failed") {
-            converged = true;
-            break;
-        }
-
-        // Add the next Arnoldi vector
-        if j + 1 < subspace_size {
-            let v_next = w_orth / norm_w;
-            v_vectors.push(v_next);
-        }
-
-        iter += 1;
-
-        // Check convergence periodically
-        if (j + 1) >= num_eigenvalues && (j + 1) % 5 == 0 {
-            // In a full implementation, we would solve the Hessenberg eigenvalue problem
-            // and check residuals here
-            converged = true; // Simplified convergence check
-            break;
-        }
-    }
-
-    // Solve the reduced Hessenberg eigenvalue problem
-    let (eigenvalues, eigenvectors) = solve_hessenberg_eigenproblem(
-        &h_matrix
-            .slice(scirs2_core::ndarray::s![..iter + 1, ..iter])
-            .to_owned(),
-        num_eigenvalues,
-        which,
-    )?;
-
-    // Compute Ritz vectors in the original space
-    let mut ritz_vectors = Array2::zeros((n, eigenvalues.len()));
-    for (k, eigvec) in eigenvectors.iter().enumerate() {
-        for i in 0..n {
-            let mut sum = T::sparse_zero();
-            for j in 0..eigvec.len().min(v_vectors.len()) {
-                sum = sum + eigvec[j] * v_vectors[j][i];
-            }
-            ritz_vectors[[i, k]] = sum;
-        }
-    }
-
-    // Compute residuals: for each Ritz pair (lambda_k, x_k), ||A*x_k - lambda_k*x_k||_2
-    let mut residuals = Array1::zeros(eigenvalues.len());
-    for k in 0..eigenvalues.len() {
-        let x_k = ritz_vectors.column(k).to_owned();
-        match matrix_vector_multiply(matrix, &x_k) {
-            Ok(ax) => {
-                let lambda_k = eigenvalues[k];
-                let mut res_norm_sq = T::sparse_zero();
-                for i in 0..n {
-                    let diff = ax[i] - lambda_k * x_k[i];
-                    res_norm_sq = res_norm_sq + diff * diff;
-                }
-                residuals[k] = res_norm_sq.sqrt();
-            }
-            Err(_) => {
-                residuals[k] = T::from(1.0).expect("conv");
-            }
-        }
-    }
-
-    Ok(EigenResult {
-        eigenvalues: Array1::from_vec(eigenvalues),
-        eigenvectors: Some(ritz_vectors),
-        iterations: iter,
-        residuals,
-        converged,
+    let tolerance = T::from(4.0).unwrap_or_else(T::one) * T::epsilon() * largest;
+    elements.iter().all(|(&(i, j), &v)| {
+        let mirrored = elements.get(&(j, i)).copied().unwrap_or_else(T::zero);
+        (v - mirrored).abs() <= tolerance
     })
 }
 
-/// Matrix-vector multiplication for general sparse matrix
-fn matrix_vector_multiply<T, S>(matrix: &S, vector: &Array1<T>) -> SparseResult<Array1<T>>
-where
-    T: Float
-        + SparseElement
-        + Debug
-        + Copy
-        + Add<Output = T>
-        + Mul<Output = T>
-        + std::iter::Sum
-        + 'static,
-    S: SparseArray<T>,
-{
-    let (n, m) = matrix.shape();
-    if m != vector.len() {
-        return Err(SparseError::DimensionMismatch {
-            expected: m,
-            found: vector.len(),
-        });
-    }
-
-    let mut result = Array1::zeros(n);
-
-    // For each row, compute the dot product with the vector
-    for i in 0..n {
-        let mut sum = T::sparse_zero();
-        for j in 0..m {
-            let aij = matrix.get(i, j);
-            sum = sum + aij * vector[j];
-        }
-        result[i] = sum;
-    }
-
-    Ok(result)
+fn general_eigen<T: Float + Debug + Copy>(
+    a: &Triplets<T>,
+    n: usize,
+    k: usize,
+    target: Target,
+    options: &LanczosOptions,
+) -> SparseResult<ComplexEigenResult<T>> {
+    let request = Request {
+        count: k.min(n),
+        target,
+        subspace: options.max_subspace_size.max(2 * k + 10),
+        grow: true,
+        max_restarts: options.max_iter,
+        tolerance: T::from(options.tol).unwrap_or_else(T::epsilon),
+    };
+    let pairs = general_pairs(a, n, None, &request)?;
+    ComplexEigenResult::from_pairs(a, pairs, options.compute_eigenvectors)
 }
 
-/// Solve the Hessenberg eigenvalue problem (simplified implementation)
-fn solve_hessenberg_eigenproblem<T>(
-    h_matrix: &Array2<T>,
-    num_eigenvalues: usize,
-    which: &str,
-) -> SparseResult<(Vec<T>, Vec<Vec<T>>)>
-where
-    T: Float
-        + SparseElement
-        + Debug
-        + Copy
-        + Add<Output = T>
-        + Sub<Output = T>
-        + Mul<Output = T>
-        + Div<Output = T>,
-{
-    let n = h_matrix.nrows().min(h_matrix.ncols());
-
-    if n == 0 {
-        return Ok((Vec::new(), Vec::new()));
+/// The Krylov-Schur method for `a`, or for its inverse if the eigenvalues of
+/// the smallest modulus are wanted.
+pub(crate) fn general_pairs<T: Float + Debug + Copy>(
+    a: &Triplets<T>,
+    n: usize,
+    start: Option<&[T]>,
+    request: &Request<T>,
+) -> SparseResult<Eigenpairs<Complex<T>>> {
+    if request.target != Target::SmallestMagnitude {
+        return restarted::krylov_schur(n, &|x: &[T]| Ok(multiply(a, x)), start, request);
     }
-
-    // For this simplified implementation, we'll just extract the diagonal
-    // as approximate eigenvalues. A full implementation would use the QR algorithm.
-    let mut eigenvalues = Vec::new();
-    let mut eigenvectors = Vec::new();
-
-    for i in 0..n.min(num_eigenvalues) {
-        eigenvalues.push(h_matrix[[i, i]]);
-
-        // Create a unit eigenvector
-        let mut eigvec = vec![T::sparse_zero(); n];
-        eigvec[i] = T::sparse_one();
-        eigenvectors.push(eigvec);
+    let largest = a.iter().fold(T::zero(), |m, &(_, _, v)| m.max(v.abs()));
+    match general_shift_invert_pairs(a, n, T::zero(), start, request) {
+        Err(SparseError::SingularMatrix(_)) if largest > T::zero() => {
+            // Zero is an eigenvalue: see `symmetric_pairs`.
+            let more = Request {
+                count: (request.count + 2).min(n),
+                ..*request
+            };
+            let sigma = T::epsilon().cbrt() * largest;
+            let pairs = general_shift_invert_pairs(a, n, sigma, start, &more)?;
+            let mut order = request.target.order(&pairs.values);
+            order.truncate(request.count);
+            Ok(pairs.select(&order))
+        }
+        other => other,
     }
+}
 
-    // Sort based on 'which' parameter
-    let mut indices: Vec<usize> = (0..eigenvalues.len()).collect();
-
-    match which {
-        "LM" => {
-            // Largest magnitude
-            indices.sort_by(|&i, &j| {
-                eigenvalues[j]
-                    .abs()
-                    .partial_cmp(&eigenvalues[i].abs())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-        }
-        "SM" => {
-            // Smallest magnitude
-            indices.sort_by(|&i, &j| {
-                eigenvalues[i]
-                    .abs()
-                    .partial_cmp(&eigenvalues[j].abs())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-        }
-        "LR" => {
-            // Largest real part
-            indices.sort_by(|&i, &j| {
-                eigenvalues[j]
-                    .partial_cmp(&eigenvalues[i])
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-        }
-        "SR" => {
-            // Smallest real part
-            indices.sort_by(|&i, &j| {
-                eigenvalues[i]
-                    .partial_cmp(&eigenvalues[j])
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-        }
-        _ => {
-            // Default to largest magnitude
+/// The eigenvalues closest to `sigma`.
+pub(crate) fn general_shift_invert_pairs<T: Float + Debug + Copy>(
+    a: &Triplets<T>,
+    n: usize,
+    sigma: T,
+    start: Option<&[T]>,
+    request: &Request<T>,
+) -> SparseResult<Eigenpairs<Complex<T>>> {
+    let mut shifted = a.clone();
+    shifted.extend((0..n).map(|i| (i, i, -sigma)));
+    let lu = SparseLu::new(n, &shifted, Pivoting::Partial)?;
+    let request = Request {
+        target: Target::LargestMagnitude,
+        ..*request
+    };
+    let mut pairs = restarted::krylov_schur(n, &|x: &[T]| Ok(lu.solve(x)), start, &request)?;
+    for value in &mut pairs.values {
+        *value = value.inv() + sigma;
+    }
+    // An inversion turns the order of a conjugate pair round.
+    let mut order: Vec<usize> = (0..pairs.values.len()).collect();
+    for k in 1..order.len() {
+        let (x, y) = (pairs.values[order[k - 1]], pairs.values[order[k]]);
+        if x.im < y.im && restarted::are_conjugate(x, y) {
+            order.swap(k - 1, k);
         }
     }
+    Ok(pairs.select(&order))
+}
 
-    // Reorder results
-    let sorted_eigenvalues: Vec<T> = indices.iter().map(|&i| eigenvalues[i]).collect();
-    let sorted_eigenvectors: Vec<Vec<T>> =
-        indices.iter().map(|&i| eigenvectors[i].clone()).collect();
+impl<T: Float + Debug + Copy> ComplexEigenResult<T> {
+    pub(crate) fn from_pairs(
+        a: &Triplets<T>,
+        pairs: Eigenpairs<Complex<T>>,
+        with_vectors: bool,
+    ) -> SparseResult<Self> {
+        let n = pairs.vectors.first().map_or(0, Vec::len);
+        let zero = Complex::new(T::zero(), T::zero());
+        let residuals = pairs
+            .values
+            .iter()
+            .zip(&pairs.vectors)
+            .map(|(&lambda, x)| {
+                let mut r: Vec<Complex<T>> = x.iter().map(|&xi| -lambda * xi).collect();
+                for &(i, j, v) in a {
+                    r[i] = r[i] + x[j] * v;
+                }
+                r.iter().fold(T::zero(), |s, z| s + z.norm_sqr()).sqrt()
+            })
+            .collect();
+        let eigenvectors = with_vectors.then(|| {
+            let mut vectors = Array2::from_elem((n, pairs.vectors.len()), zero);
+            for (k, x) in pairs.vectors.iter().enumerate() {
+                // The phase is free; make the largest component real.
+                let largest = x
+                    .iter()
+                    .fold(zero, |m, &z| if z.norm() > m.norm() { z } else { m });
+                let phase = largest.conj() / largest.norm();
+                for (i, &z) in x.iter().enumerate() {
+                    vectors[[i, k]] = z * phase;
+                }
+            }
+            vectors
+        });
+        Ok(Self {
+            eigenvalues: Array1::from_vec(pairs.values),
+            eigenvectors,
+            iterations: pairs.applications,
+            residuals,
+            converged: pairs.converged,
+        })
+    }
 
-    Ok((sorted_eigenvalues, sorted_eigenvectors))
+    /// The result in real numbers; an error if an eigenvalue is not real.
+    pub(crate) fn into_real(self) -> SparseResult<EigenResult<T>> {
+        let largest = self
+            .eigenvalues
+            .iter()
+            .fold(T::zero(), |m, z| m.max(z.norm()));
+        // Rounding splits a real eigenvalue without a full set of eigenvectors
+        // into a pair that is this far apart.
+        let tolerance = T::from(8.0).unwrap_or_else(T::one) * T::epsilon().sqrt() * largest;
+        if let Some(z) = self.eigenvalues.iter().find(|z| z.im.abs() > tolerance) {
+            return Err(SparseError::ComputationError(format!(
+                "The matrix has the complex eigenvalue {:?} {:+?}i; use eigs_complex",
+                z.re, z.im
+            )));
+        }
+        let eigenvectors = self.eigenvectors.map(|v| {
+            let mut real = v.mapv(|z| z.re);
+            for mut x in real.columns_mut() {
+                let norm = x.iter().fold(T::zero(), |s, &v| s + v * v).sqrt();
+                x.mapv_inplace(|v| v / norm);
+            }
+            real
+        });
+        Ok(EigenResult {
+            eigenvalues: self.eigenvalues.mapv(|z| z.re),
+            eigenvectors,
+            iterations: self.iterations,
+            residuals: self.residuals,
+            converged: self.converged,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -447,31 +361,15 @@ mod tests {
         let matrix = CsrArray::new(data.into(), indices.into(), indptr.into(), (2, 2))
             .expect("Operation failed");
 
-        let result = eigs(&matrix, Some(1), Some("LM"), None);
-
-        // For this simplified implementation, we just check that it doesn't error
-        assert!(result.is_ok() || result.is_err()); // Placeholder test
+        let result = eigs(&matrix, Some(1), Some("LM"), None).expect("Operation failed");
+        assert!(result.converged);
+        assert!((result.eigenvalues[0] - 2.0).abs() < 1e-14);
+        let x = result.eigenvectors.expect("eigenvectors");
+        assert!((x[[0, 0]].abs() - 1.0).abs() < 1e-14 && x[[1, 0]].abs() < 1e-14);
     }
 
     #[test]
-    fn test_matrix_vector_multiply() {
-        let data = vec![1.0, 2.0, 3.0, 4.0];
-        let indices = vec![0, 1, 0, 1];
-        let indptr = vec![0, 2, 4];
-        let matrix = CsrArray::new(data.into(), indices.into(), indptr.into(), (2, 2))
-            .expect("Operation failed");
-
-        let vector = Array1::from_vec(vec![1.0, 2.0]);
-        let result = matrix_vector_multiply(&matrix, &vector).expect("Operation failed");
-
-        // Expected: [1*1 + 2*2, 3*1 + 4*2] = [5, 11]
-        assert_eq!(result.len(), 2);
-        assert!((result[0] - 5.0).abs() < 1e-10);
-        assert!((result[1] - 11.0).abs() < 1e-10);
-    }
-
-    #[test]
-    fn test_is_approximately_symmetric() {
+    fn test_is_symmetric() {
         // Create a symmetric matrix
         let data = vec![2.0, 1.0, 1.0, 2.0];
         let indices = vec![0, 1, 0, 1];
@@ -479,20 +377,7 @@ mod tests {
         let matrix = CsrArray::new(data.into(), indices.into(), indptr.into(), (2, 2))
             .expect("Operation failed");
 
-        let is_sym = is_approximately_symmetric(&matrix).expect("Operation failed");
+        let is_sym = is_symmetric(&triplets(&matrix));
         assert!(is_sym);
-    }
-
-    #[test]
-    fn test_solve_hessenberg_simple() {
-        let h = Array2::from_shape_vec((2, 2), vec![3.0, 1.0, 0.0, 2.0]).expect("Operation failed");
-        let (eigenvals, eigenvecs) =
-            solve_hessenberg_eigenproblem(&h, 2, "LM").expect("Operation failed");
-
-        assert_eq!(eigenvals.len(), 2);
-        assert_eq!(eigenvecs.len(), 2);
-        // The diagonal elements should be 3.0 and 2.0
-        assert!(eigenvals.contains(&3.0));
-        assert!(eigenvals.contains(&2.0));
     }
 }

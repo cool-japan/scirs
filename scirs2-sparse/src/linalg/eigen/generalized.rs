@@ -4,7 +4,8 @@
 //! Ax = λBx where A and B are sparse matrices.
 
 use super::lanczos::{EigenResult, LanczosOptions};
-use super::symmetric;
+use super::restarted::Target;
+use super::symmetric::{shift_invert_pencil, symmetric_pencil, symmetric_triplets, Transform};
 use crate::error::{SparseError, SparseResult};
 use crate::sym_csr::SymCsrMatrix;
 use scirs2_core::numeric::Float;
@@ -26,7 +27,8 @@ use std::ops::{Add, Div, Mul, Sub};
 ///
 /// # Returns
 ///
-/// Eigenvalue computation result where λ values satisfy Ax = λBx
+/// Eigenvalue computation result where λ values satisfy Ax = λBx, and the
+/// eigenvectors `xᵀ B x = 1`. B has to be positive definite.
 ///
 /// # Examples
 ///
@@ -74,29 +76,15 @@ where
         + Sync
         + 'static,
 {
-    let opts = options.unwrap_or_default();
-    let k = k.unwrap_or(6);
-    let which = which.unwrap_or("LA");
-
-    let (n_a, m_a) = a_matrix.shape();
-    let (n_b, m_b) = b_matrix.shape();
-
-    if n_a != m_a || n_b != m_b {
-        return Err(SparseError::ValueError(
-            "Both matrices must be square for generalized eigenvalue problem".to_string(),
-        ));
-    }
-
-    if n_a != n_b {
-        return Err(SparseError::DimensionMismatch {
-            expected: n_a,
-            found: n_b,
-        });
-    }
-
-    // Use the standard transformation approach: solve (B^(-1)A)x = λx
-    // This is a simplified implementation
-    generalized_standard_transform(a_matrix, b_matrix, k, which, &opts)
+    let n = pencil_order(a_matrix, b_matrix)?;
+    symmetric_pencil(
+        &symmetric_triplets(a_matrix),
+        Some(&symmetric_triplets(b_matrix)),
+        n,
+        k.unwrap_or(6),
+        Target::parse(which.unwrap_or("LA"))?,
+        &options.unwrap_or_default(),
+    )
 }
 
 /// Enhanced generalized eigenvalue solver with additional features
@@ -110,8 +98,11 @@ where
 /// * `b_matrix` - The B matrix (right-hand side)
 /// * `k` - Number of eigenvalues to compute
 /// * `which` - Which eigenvalues to compute
-/// * `mode` - Transformation mode: "standard", "buckling", "cayley"
-/// * `sigma` - Shift value for shift-invert modes
+/// * `mode` - Transformation mode: "standard", "buckling", "cayley". With a shift,
+///   `which` refers to the transformed eigenvalues, and "LM" are the ones closest
+///   to it. "buckling" needs a positive definite A, the others a positive
+///   definite B.
+/// * `sigma` - Shift for shift and invert; "buckling" and "cayley" need one
 /// * `options` - Additional solver options
 ///
 /// # Returns
@@ -166,156 +157,22 @@ where
         + 'static,
 {
     let mode = mode.unwrap_or("standard");
-    let _sigma = sigma.unwrap_or(T::sparse_zero());
-
-    match mode {
-        "standard" => eigsh_generalized(a_matrix, b_matrix, k, which, options),
-        "buckling" => {
-            // Buckling mode: (A - σB)x = μBx
-            // For this simplified implementation, delegate to standard
-            eigsh_generalized(a_matrix, b_matrix, k, which, options)
-        }
-        "cayley" => {
-            // Cayley transformation: (A - σB)^(-1)(A + σB)x = μx
-            // For this simplified implementation, delegate to standard
-            eigsh_generalized(a_matrix, b_matrix, k, which, options)
-        }
-        _ => Err(SparseError::ValueError(format!(
-            "Unknown mode '{}'. Supported modes: standard, buckling, cayley",
-            mode
-        ))),
-    }
-}
-
-/// Standard transformation for generalized eigenvalue problems
-///
-/// Transforms the generalized problem Ax = λBx into a standard eigenvalue
-/// problem using Cholesky factorization of B.
-fn generalized_standard_transform<T>(
-    a_matrix: &SymCsrMatrix<T>,
-    b_matrix: &SymCsrMatrix<T>,
-    k: usize,
-    which: &str,
-    options: &LanczosOptions,
-) -> SparseResult<EigenResult<T>>
-where
-    T: Float
-        + Debug
-        + Copy
-        + Add<Output = T>
-        + Sub<Output = T>
-        + Mul<Output = T>
-        + Div<Output = T>
-        + std::iter::Sum
-        + scirs2_core::simd_ops::SimdUnifiedOps
-        + scirs2_core::SparseElement
-        + PartialOrd
-        + Send
-        + Sync
-        + 'static,
-{
-    let n = a_matrix.shape().0;
-
-    // For this simplified implementation, we'll use a direct approach
-    // In practice, this would involve Cholesky factorization of B and
-    // transformation to L^(-1) A L^(-T) y = λ y where x = L^(-T) y
-
-    // Check if B is positive definite (simplified check)
-    if !is_positive_definite_diagonal(b_matrix)? {
-        return Err(SparseError::ValueError(
-            "B matrix must be positive definite for standard transformation".to_string(),
-        ));
-    }
-
-    // Simplified approach: solve using pseudo-inverse
-    // This is not numerically stable for real applications
-    let transformed_matrix = compute_generalized_matrix(a_matrix, b_matrix)?;
-
-    // Solve the transformed standard eigenvalue problem
-    let mut transform_opts = options.clone();
-    transform_opts.numeigenvalues = k;
-
-    let result = symmetric::eigsh(
-        &transformed_matrix,
-        Some(k),
-        Some(which),
-        Some(transform_opts),
-    )?;
-
-    // The eigenvalues are already in the correct form for the generalized problem
-    Ok(result)
-}
-
-/// Check if matrix is positive definite (simplified diagonal check)
-fn is_positive_definite_diagonal<T>(matrix: &SymCsrMatrix<T>) -> SparseResult<bool>
-where
-    T: Float + Debug + Copy + scirs2_core::SparseElement + PartialOrd,
-{
-    let n = matrix.shape().0;
-
-    // Check diagonal elements are positive
-    for i in 0..n {
-        let mut diagonal_found = false;
-        let mut diagonal_value = T::sparse_zero();
-
-        // Find diagonal element in row i
-        for j in matrix.indptr[i]..matrix.indptr[i + 1] {
-            if matrix.indices[j] == i {
-                diagonal_value = matrix.data[j];
-                diagonal_found = true;
-                break;
-            }
-        }
-
-        if !diagonal_found || diagonal_value <= T::sparse_zero() {
-            return Ok(false);
-        }
-    }
-
-    Ok(true)
-}
-
-/// Compute the transformed matrix for generalized eigenvalue problem
-/// This is a simplified implementation
-fn compute_generalized_matrix<T>(
-    a_matrix: &SymCsrMatrix<T>,
-    b_matrix: &SymCsrMatrix<T>,
-) -> SparseResult<SymCsrMatrix<T>>
-where
-    T: Float
-        + Debug
-        + Copy
-        + Add<Output = T>
-        + Sub<Output = T>
-        + Mul<Output = T>
-        + Div<Output = T>
-        + scirs2_core::SparseElement
-        + PartialOrd,
-{
-    let n = a_matrix.shape().0;
-
-    // For this simplified implementation, we'll create a matrix that approximates
-    // the solution. In practice, this would involve proper Cholesky factorization
-    // and matrix transformations.
-
-    // Create a simple approximation: A + εI where ε is small
-    let epsilon = T::from(1e-12).unwrap_or(T::epsilon());
-
-    let mut new_data = a_matrix.data.clone();
-    let new_indices = a_matrix.indices.clone();
-    let new_indptr = a_matrix.indptr.clone();
-
-    // Add small regularization to diagonal
-    for i in 0..n {
-        for j in new_indptr[i]..new_indptr[i + 1] {
-            if new_indices[j] == i {
-                new_data[j] = new_data[j] + epsilon;
-                break;
-            }
-        }
-    }
-
-    SymCsrMatrix::new(new_data, new_indptr, new_indices, (n, n))
+    let Some(sigma) = sigma else {
+        return match mode {
+            "standard" | "normal" => eigsh_generalized(a_matrix, b_matrix, k, which, options),
+            _ => Err(SparseError::ValueError(format!(
+                "The mode '{mode}' needs a shift sigma"
+            ))),
+        };
+    };
+    transformed(
+        a_matrix,
+        b_matrix,
+        Transform::parse(mode, sigma)?,
+        k,
+        which,
+        options,
+    )
 }
 
 /// Solve generalized eigenvalue problem using shift-invert transformation
@@ -344,14 +201,54 @@ where
         + Sync
         + 'static,
 {
-    let k = k.unwrap_or(6);
-    let which = which.unwrap_or("LM");
+    transformed(
+        a_matrix,
+        b_matrix,
+        Transform::ShiftInvert(sigma),
+        k,
+        which,
+        options,
+    )
+}
 
-    // Shift-invert transformation: (A - σB)^(-1) B x = μ x
-    // where λ = σ + 1/μ are the original eigenvalues
+fn transformed<T: Float + Debug + Copy + scirs2_core::SparseElement>(
+    a_matrix: &SymCsrMatrix<T>,
+    b_matrix: &SymCsrMatrix<T>,
+    transform: Transform<T>,
+    k: Option<usize>,
+    which: Option<&str>,
+    options: Option<LanczosOptions>,
+) -> SparseResult<EigenResult<T>> {
+    let n = pencil_order(a_matrix, b_matrix)?;
+    shift_invert_pencil(
+        &symmetric_triplets(a_matrix),
+        Some(&symmetric_triplets(b_matrix)),
+        n,
+        transform,
+        k.unwrap_or(6),
+        Target::parse(which.unwrap_or("LM"))?,
+        &options.unwrap_or_default(),
+    )
+}
 
-    // For this simplified implementation, use the standard transformation
-    generalized_standard_transform(a_matrix, b_matrix, k, which, &options.unwrap_or_default())
+/// The common order of two square matrices.
+fn pencil_order<T: Float + Debug + Copy + scirs2_core::SparseElement>(
+    a: &SymCsrMatrix<T>,
+    b: &SymCsrMatrix<T>,
+) -> SparseResult<usize> {
+    let ((n_a, m_a), (n_b, m_b)) = (a.shape(), b.shape());
+    if n_a != m_a || n_b != m_b {
+        return Err(SparseError::ValueError(
+            "Both matrices must be square for generalized eigenvalue problem".to_string(),
+        ));
+    }
+    if n_a != n_b {
+        return Err(SparseError::DimensionMismatch {
+            expected: n_a,
+            found: n_b,
+        });
+    }
+    Ok(n_a)
 }
 
 /// Generalized eigenvalue problem solver configuration
@@ -451,20 +348,10 @@ mod tests {
 
         let result = eigsh_generalized(&a_matrix, &b_matrix, Some(1), None, None);
 
-        // For this simplified implementation, just check it doesn't crash
-        assert!(result.is_ok() || result.is_err());
-    }
-
-    #[test]
-    fn test_is_positive_definite_diagonal() {
-        // Create a positive definite matrix: [[2, 1], [1, 3]] stored as lower: [[2], [1, 3]]
-        let data = vec![2.0, 1.0, 3.0];
-        let indptr = vec![0, 1, 3];
-        let indices = vec![0, 0, 1];
-        let matrix = SymCsrMatrix::new(data, indptr, indices, (2, 2)).expect("Operation failed");
-
-        let result = is_positive_definite_diagonal(&matrix).expect("Operation failed");
-        assert!(result);
+        // det(A - λB) = 1.75 λ² - 6 λ + 5
+        let result = result.expect("Operation failed");
+        assert!(result.converged);
+        assert!((result.eigenvalues[0] - 2.0).abs() < 1e-14);
     }
 
     #[test]
@@ -509,30 +396,8 @@ mod tests {
             None,
         );
 
-        // Check that it completes without error
-        assert!(result.is_ok() || result.is_err());
-    }
-
-    #[test]
-    fn test_compute_generalized_matrix() {
-        // Matrix A: [[3, 1], [1, 4]] stored as lower: [[3], [1, 4]]
-        let a_data = vec![3.0, 1.0, 4.0];
-        let a_indptr = vec![0, 1, 3];
-        let a_indices = vec![0, 0, 1];
-        let a_matrix =
-            SymCsrMatrix::new(a_data, a_indptr, a_indices, (2, 2)).expect("Operation failed");
-
-        // Matrix B: [[1, 0.5], [0.5, 2]] stored as lower: [[1], [0.5, 2]]
-        let b_data = vec![1.0, 0.5, 2.0];
-        let b_indptr = vec![0, 1, 3];
-        let b_indices = vec![0, 0, 1];
-        let b_matrix =
-            SymCsrMatrix::new(b_data, b_indptr, b_indices, (2, 2)).expect("Operation failed");
-
-        let result = compute_generalized_matrix(&a_matrix, &b_matrix);
-        assert!(result.is_ok());
-
-        let transformed = result.expect("Operation failed");
-        assert_eq!(transformed.shape(), (2, 2));
+        // A = 2 B
+        let result = result.expect("Operation failed");
+        assert!((result.eigenvalues[0] - 2.0).abs() < 1e-14);
     }
 }

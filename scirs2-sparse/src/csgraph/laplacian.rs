@@ -409,7 +409,7 @@ where
         + Sync,
     S: SparseArray<T>,
 {
-    use crate::linalg::{lanczos, LanczosOptions};
+    use crate::linalg::{eigsh, LanczosOptions};
     use crate::sym_csr::SymCsrMatrix;
 
     validate_graph(graph, false)?; // Ensure it's a valid undirected graph
@@ -432,43 +432,34 @@ where
     let (row_indices, col_indices, values) = laplacian.find();
 
     // Extract lower triangular part for symmetric storage
-    let mut sym_indices = Vec::new();
-    let mut sym_data = Vec::new();
+    let mut lower: Vec<(usize, usize, T)> = row_indices
+        .iter()
+        .zip(&col_indices)
+        .zip(&values)
+        .filter(|((i, j), _)| j <= i)
+        .map(|((&i, &j), &v)| (i, j, v))
+        .collect();
+    lower.sort_by_key(|&(i, j, _)| (i, j));
     let mut sym_indptr = vec![0; rows + 1];
-
-    // Count non-zeros in lower triangle for each row
-    let mut nnz_count = 0;
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..rows {
-        sym_indptr[i] = nnz_count;
-        for k in 0..row_indices.len() {
-            let row = row_indices[k];
-            let col = col_indices[k];
-            if row == i && col <= i {
-                // Include diagonal and lower triangular elements
-                sym_indices.push(col);
-                sym_data.push(values[k]);
-                nnz_count += 1;
-            }
-        }
+    for &(i, _, _) in &lower {
+        sym_indptr[i + 1] += 1;
     }
-    sym_indptr[rows] = nnz_count;
+    for i in 0..rows {
+        sym_indptr[i + 1] += sym_indptr[i];
+    }
+    let sym_indices = lower.iter().map(|e| e.1).collect();
+    let sym_data = lower.iter().map(|e| e.2).collect();
 
     // Create symmetric CSR matrix
-    let sym_laplacian = SymCsrMatrix::new(sym_data, sym_indices, sym_indptr, (rows, cols))?;
+    let sym_laplacian = SymCsrMatrix::new(sym_data, sym_indptr, sym_indices, (rows, cols))?;
 
-    // Configure Lanczos options to find the 3 smallest eigenvalues
-    // We need 3 to be safe in case the smallest is not exactly zero
+    // All eigenvalues are >= 0, so that the smallest in modulus are the smallest.
     let options = LanczosOptions {
         max_iter: 1000,
-        max_subspace_size: (rows / 4).clamp(10, 50), // Reasonable subspace size
         tol: 1e-12,
-        numeigenvalues: 3.min(rows), // Find 3 smallest eigenvalues (or fewer if matrix is small)
-        compute_eigenvectors: false, // We only need eigenvalues
+        ..LanczosOptions::default()
     };
-
-    // Use Lanczos algorithm to find smallest eigenvalues
-    let eigen_result = lanczos(&sym_laplacian, &options, None)?;
+    let eigen_result = eigsh(&sym_laplacian, Some(2.min(rows)), Some("SM"), Some(options))?;
 
     if !eigen_result.converged {
         return Err(SparseError::ValueError(
@@ -478,8 +469,6 @@ where
 
     let eigenvalues = eigen_result.eigenvalues;
 
-    // Find the second smallest eigenvalue
-    // Note: Eigenvalues from Lanczos are typically in ascending order for smallest eigenvalues
     if eigenvalues.len() < 2 {
         return Err(SparseError::ValueError(
             "Not enough eigenvalues computed to determine algebraic connectivity".to_string(),

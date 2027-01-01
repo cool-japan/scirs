@@ -3,7 +3,9 @@
 //! This module implements the power iteration algorithm for finding the largest
 //! eigenvalue and corresponding eigenvector of symmetric sparse matrices.
 
+use super::restarted::scattered;
 use crate::error::{SparseError, SparseResult};
+use crate::linalg::krylov_core::{axpy, dot, norm2};
 use crate::sym_csr::SymCsrMatrix;
 use crate::sym_ops::sym_csr_matvec;
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
@@ -135,82 +137,56 @@ where
             x_arr
         }
         None => {
-            // Random initialization
-            let mut x_arr = Array1::zeros(n);
-            x_arr[0] = T::sparse_one(); // Simple initialization with [1, 0, 0, ...]
-            x_arr
+            // A unit vector can be orthogonal to the eigenvector.
+            Array1::from_vec(scattered(n, 0))
         }
     };
 
-    // Normalize the initial vector
+    let norm = norm2(&x.to_vec());
+    if norm == T::sparse_zero() {
+        return Err(SparseError::ValueError(
+            "The initial guess must not be zero".to_string(),
+        ));
+    }
     if options.normalize {
-        let norm = (x.iter().map(|&v| v * v).sum::<T>()).sqrt();
-        if !SparseElement::is_zero(&norm) {
-            for i in 0..n {
-                x[i] = x[i] / norm;
-            }
-        }
+        x.mapv_inplace(|v| v / norm);
     }
 
-    let mut lambda = T::sparse_zero();
-    let mut prev_lambda = T::sparse_zero();
+    let tolerance = T::from(options.tol).unwrap_or_else(<T as Float>::epsilon);
+    let mut lambda;
+    let mut residual_norm;
     let mut converged = false;
     let mut iter = 0;
-
-    // Power iteration loop
-    while iter < options.max_iter {
-        // Compute matrix-vector product: y = A * x
-        let y = sym_csr_matvec(matrix, &x.view())?;
-
-        // Compute Rayleigh quotient: lambda = (x^T * y) / (x^T * x)
-        let rayleigh_numerator = x.iter().zip(y.iter()).map(|(&xi, &yi)| xi * yi).sum::<T>();
-
-        if options.normalize {
-            lambda = rayleigh_numerator;
-
-            // Check for convergence
-            let diff = (lambda - prev_lambda).abs();
-            if diff < T::from(options.tol).expect("Operation failed") {
-                converged = true;
-                break;
-            }
-
-            // Normalize y to get the next x
-            let norm = (y.iter().map(|&v| v * v).sum::<T>()).sqrt();
-            if !SparseElement::is_zero(&norm) {
-                for i in 0..n {
-                    x[i] = y[i] / norm;
-                }
-            }
-        } else {
-            // If not normalizing at each iteration, just update x
-            x = y;
-
-            // Compute eigenvalue estimate
-            let norm_x = (x.iter().map(|&v| v * v).sum::<T>()).sqrt();
-            if !SparseElement::is_zero(&norm_x) {
-                lambda = rayleigh_numerator / (norm_x * norm_x);
-            }
-
-            // Check for convergence
-            let diff = (lambda - prev_lambda).abs();
-            if diff < T::from(options.tol).expect("Operation failed") {
-                converged = true;
-                break;
-            }
+    loop {
+        // The length of x is no part of the result. Without `normalize` it is
+        // left alone until the numbers would overflow.
+        let y = sym_csr_matvec(matrix, &x.view())?.to_vec();
+        let current = x.to_vec();
+        let length = norm2(&current);
+        lambda = dot(&current, &y) / (length * length);
+        let mut r = y.clone();
+        axpy(-lambda, &current, &mut r);
+        residual_norm = norm2(&r) / length;
+        // A small change of λ does not say that it is close to an eigenvalue.
+        if residual_norm <= tolerance * Float::abs(lambda).max(<T as Float>::min_positive_value()) {
+            converged = true;
+            break;
         }
-
-        prev_lambda = lambda;
+        if iter >= options.max_iter {
+            break;
+        }
+        let norm = norm2(&y);
+        if norm == T::sparse_zero() {
+            break;
+        }
+        let limit = <T as Float>::max_value().sqrt().sqrt();
+        let rescale = options.normalize || norm > limit || norm < T::sparse_one() / limit;
+        let factor = if rescale { norm } else { T::sparse_one() };
+        x = y.into_iter().map(|v| v / factor).collect();
         iter += 1;
     }
-
-    // Compute final residual: ||Ax - λx||
-    let ax = sym_csr_matvec(matrix, &x.view())?;
-    let mut residual = Array1::zeros(n);
-    for i in 0..n {
-        residual[i] = ax[i] - lambda * x[i];
-    }
-    let residual_norm = (residual.iter().map(|&v| v * v).sum::<T>()).sqrt();
+    let length = norm2(&x.to_vec());
+    x.mapv_inplace(|v| v / length);
 
     // Prepare eigenvectors if needed
     let eigenvectors = {

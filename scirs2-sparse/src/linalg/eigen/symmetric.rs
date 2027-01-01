@@ -3,19 +3,22 @@
 //! This module provides specialized eigenvalue solvers optimized for
 //! symmetric sparse matrices, including basic and shift-invert methods.
 
-use super::lanczos::{lanczos, EigenResult, LanczosOptions};
+use super::lanczos::{EigenResult, LanczosOptions};
+use super::restarted::{self, Eigenpairs, Request, Target};
+use super::sparse_lu::{Pivoting, SparseLu};
 use crate::error::{SparseError, SparseResult};
+use crate::linalg::krylov_core::{axpy, dot, Apply};
 use crate::sym_csr::SymCsrMatrix;
-use scirs2_core::ndarray::Array1;
-use scirs2_core::numeric::Float;
-use scirs2_core::SparseElement;
+use scirs2_core::numeric::{Complex, Float, SparseElement};
 use std::fmt::Debug;
 use std::ops::{Add, Div, Mul, Sub};
 
 /// Find eigenvalues and eigenvectors of a symmetric matrix using the Lanczos algorithm
 ///
-/// This is a convenience function that provides a simple interface to the
-/// Lanczos algorithm for finding eigenvalues of symmetric sparse matrices.
+/// The eigenvalue that is wanted most comes first: "LA" gives descending, "SA"
+/// ascending values, "LM" and "SM" the same by modulus. "SM" factorises the
+/// matrix. `options.max_subspace_size` is where the dimension of the subspace
+/// starts; it grows while an eigenvalue converges slowly.
 ///
 /// # Arguments
 ///
@@ -68,17 +71,14 @@ where
 {
     let opts = options.unwrap_or_default();
     let k = k.unwrap_or(opts.numeigenvalues);
-    let which = which.unwrap_or("LA");
-
+    let target = Target::parse(which.unwrap_or("LA"))?;
     let (n, m) = matrix.shape();
     if n != m {
         return Err(SparseError::ValueError(
             "Matrix must be square for eigenvalue computation".to_string(),
         ));
     }
-
-    // Use enhanced Lanczos method for symmetric matrices
-    enhanced_lanczos(matrix, k, which, &opts)
+    symmetric_pencil(&symmetric_triplets(matrix), None, n, k, target, &opts)
 }
 
 /// Find eigenvalues near a target value using shift-and-invert mode
@@ -93,7 +93,8 @@ where
 /// * `matrix` - The symmetric sparse matrix
 /// * `sigma` - The shift value (target eigenvalue)
 /// * `k` - Number of eigenvalues to compute (default: 6)
-/// * `which` - Which eigenvalues to compute after transformation (default: "LM")
+/// * `which` - Which eigenvalues of the transformed operator to compute (default: "LM",
+///   the ones closest to sigma)
 /// * `options` - Additional options for the solver
 ///
 /// # Returns
@@ -139,61 +140,21 @@ where
         + Sync
         + 'static,
 {
-    let opts = options.unwrap_or_default();
-    let k = k.unwrap_or(6);
-    let which = which.unwrap_or("LM");
-
     let (n, m) = matrix.shape();
     if n != m {
         return Err(SparseError::ValueError(
             "Matrix must be square for eigenvalue computation".to_string(),
         ));
     }
-
-    // For now, implement a simplified shift-invert using basic Lanczos
-    // In a complete implementation, this would use proper factorization
-    // and solve (A - σI)^(-1) x = μ x
-
-    // Create a shifted matrix (A - σI) - simplified implementation
-    let mut shifted_matrix = matrix.clone();
-
-    // Modify diagonal elements to subtract sigma
-    // This is a simplified approach - a proper implementation would
-    // use sparse LU factorization or Cholesky decomposition
-    for i in 0..n {
-        // Find diagonal element and subtract sigma
-        for j in shifted_matrix.indptr[i]..shifted_matrix.indptr[i + 1] {
-            if shifted_matrix.indices[j] == i {
-                shifted_matrix.data[j] = shifted_matrix.data[j] - sigma;
-                break;
-            }
-        }
-    }
-
-    // Use regular Lanczos on the shifted matrix as approximation
-    // Note: This is a simplified implementation
-    let mut shift_opts = opts.clone();
-    shift_opts.numeigenvalues = k;
-
-    let result = lanczos(&shifted_matrix, &shift_opts, None)?;
-
-    // Transform eigenvalues back: λ = σ + 1/μ (simplified)
-    let mut transformed_eigenvalues = Array1::zeros(result.eigenvalues.len());
-    for (i, &mu) in result.eigenvalues.iter().enumerate() {
-        if !SparseElement::is_zero(&mu) {
-            transformed_eigenvalues[i] = sigma + T::sparse_one() / mu;
-        } else {
-            transformed_eigenvalues[i] = sigma;
-        }
-    }
-
-    Ok(EigenResult {
-        eigenvalues: transformed_eigenvalues,
-        eigenvectors: result.eigenvectors,
-        iterations: result.iterations,
-        residuals: result.residuals,
-        converged: result.converged,
-    })
+    shift_invert_pencil(
+        &symmetric_triplets(matrix),
+        None,
+        n,
+        Transform::ShiftInvert(sigma),
+        k.unwrap_or(6),
+        Target::parse(which.unwrap_or("LM"))?,
+        &options.unwrap_or_default(),
+    )
 }
 
 /// Enhanced symmetric eigenvalue solver with additional features
@@ -207,7 +168,8 @@ where
 /// * `sigma` - Optional shift value for shift-invert mode
 /// * `k` - Number of eigenvalues to compute
 /// * `which` - Which eigenvalues to compute
-/// * `mode` - Solution mode: "normal", "buckling", "cayley"
+/// * `mode` - Solution mode: "normal" (shift and invert), "buckling" (for a
+///   positive definite matrix), "cayley"
 /// * `return_eigenvectors` - Whether to compute eigenvectors
 /// * `options` - Additional options for the solver
 ///
@@ -241,197 +203,277 @@ where
         + Sync
         + 'static,
 {
-    let _mode = mode.unwrap_or("normal");
-    let _return_eigenvectors = return_eigenvectors.unwrap_or(true);
-
-    // For this simplified implementation, delegate to the basic shift-invert
-    eigsh_shift_invert(matrix, sigma, k, which, options)
+    let (n, m) = matrix.shape();
+    if n != m {
+        return Err(SparseError::ValueError(
+            "Matrix must be square for eigenvalue computation".to_string(),
+        ));
+    }
+    let mut opts = options.unwrap_or_default();
+    opts.compute_eigenvectors = return_eigenvectors.unwrap_or(opts.compute_eigenvectors);
+    shift_invert_pencil(
+        &symmetric_triplets(matrix),
+        None,
+        n,
+        Transform::parse(mode.unwrap_or("normal"), sigma)?,
+        k.unwrap_or(6),
+        Target::parse(which.unwrap_or("LM"))?,
+        &opts,
+    )
 }
 
-/// Enhanced Lanczos algorithm implementation
-///
-/// This function provides an optimized Lanczos implementation with
-/// better convergence properties and numerical stability.
-fn enhanced_lanczos<T>(
+/// The elements of a matrix: row, column, value.
+pub(crate) type Triplets<T> = Vec<(usize, usize, T)>;
+
+/// All elements of a symmetric matrix of which one triangle is stored.
+pub(super) fn symmetric_triplets<T: Float + SparseElement + Debug + Copy>(
     matrix: &SymCsrMatrix<T>,
-    k: usize,
-    which: &str,
-    options: &LanczosOptions,
-) -> SparseResult<EigenResult<T>>
-where
-    T: Float
-        + Debug
-        + Copy
-        + Add<Output = T>
-        + Sub<Output = T>
-        + Mul<Output = T>
-        + Div<Output = T>
-        + std::iter::Sum
-        + scirs2_core::simd_ops::SimdUnifiedOps
-        + SparseElement
-        + PartialOrd
-        + Send
-        + Sync
-        + 'static,
-{
-    let n = matrix.shape().0;
-
-    // Create enhanced options for better convergence
-    let mut enhanced_opts = options.clone();
-    enhanced_opts.numeigenvalues = k;
-
-    // Adjust subspace size based on the problem size and requested eigenvalues
-    enhanced_opts.max_subspace_size = (k * 2 + 10).min(n);
-
-    // Use stricter tolerance for better accuracy
-    enhanced_opts.tol = enhanced_opts.tol.min(1e-10);
-
-    // Call the standard Lanczos algorithm with enhanced parameters
-    let result = lanczos(matrix, &enhanced_opts, None)?;
-
-    // Post-process results based on 'which' parameter
-    process_eigenvalue_selection(result, which, k)
+) -> Triplets<T> {
+    let mut triplets = Vec::with_capacity(2 * matrix.data.len());
+    for i in 0..matrix.shape.0 {
+        for k in matrix.indptr[i]..matrix.indptr[i + 1] {
+            let (j, v) = (matrix.indices[k], matrix.data[k]);
+            triplets.push((i, j, v));
+            if i != j {
+                triplets.push((j, i, v));
+            }
+        }
+    }
+    triplets
 }
 
-/// Process eigenvalue selection based on the 'which' parameter
-fn process_eigenvalue_selection<T>(
-    mut result: EigenResult<T>,
-    which: &str,
-    k: usize,
-) -> SparseResult<EigenResult<T>>
-where
-    T: Float + Debug + Copy,
-{
-    let n_computed = result.eigenvalues.len();
-    let n_requested = k.min(n_computed);
+pub(crate) fn multiply<T: Float>(triplets: &Triplets<T>, x: &[T]) -> Vec<T> {
+    let mut y = vec![T::zero(); x.len()];
+    for &(i, j, v) in triplets {
+        y[i] = y[i] + v * x[j];
+    }
+    y
+}
 
-    match which {
-        "LA" => {
-            // Largest algebraic - already sorted in descending order
-            result.eigenvalues = result
-                .eigenvalues
-                .slice(scirs2_core::ndarray::s![..n_requested])
-                .to_owned();
-            if let Some(ref mut evecs) = result.eigenvectors {
-                *evecs = evecs
-                    .slice(scirs2_core::ndarray::s![.., ..n_requested])
-                    .to_owned();
+fn request<T: Float>(count: usize, target: Target, options: &LanczosOptions) -> Request<T> {
+    Request {
+        count,
+        target,
+        subspace: options.max_subspace_size.max(2 * count + 10),
+        grow: true,
+        max_restarts: options.max_iter,
+        tolerance: T::from(options.tol).unwrap_or_else(T::epsilon),
+    }
+}
+
+/// Spectral transformations of `A x = λ B x` with the shift σ (R. G. Grimes,
+/// J. G. Lewis, H. D. Simon, SIAM J. Matrix Anal. Appl. 15, 1994, 228-272).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Transform<T> {
+    /// `(A - σB)⁻¹ B` with the eigenvalues `1 / (λ - σ)`, for a positive definite B
+    ShiftInvert(T),
+    /// `(A - σB)⁻¹ A` with the eigenvalues `λ / (λ - σ)`, for a positive definite A
+    Buckling(T),
+    /// `(A - σB)⁻¹ (A + σB)` with the eigenvalues `(λ + σ) / (λ - σ)`, for a
+    /// positive definite B
+    Cayley(T),
+}
+
+impl<T: Float> Transform<T> {
+    pub(super) fn parse(mode: &str, sigma: T) -> SparseResult<Self> {
+        let transform = match mode {
+            "normal" | "standard" => return Ok(Self::ShiftInvert(sigma)),
+            "buckling" => Self::Buckling(sigma),
+            "cayley" => Self::Cayley(sigma),
+            _ => {
+                return Err(SparseError::ValueError(format!(
+                    "Unknown mode '{mode}'. Supported modes: normal, buckling, cayley"
+                )))
             }
-            result.residuals = result
-                .residuals
-                .slice(scirs2_core::ndarray::s![..n_requested])
-                .to_owned();
-        }
-        "SA" => {
-            // Smallest algebraic - reverse the order
-            let mut eigenvals = result.eigenvalues.to_vec();
-            eigenvals.reverse();
-            result.eigenvalues = Array1::from_vec(eigenvals[..n_requested].to_vec());
-
-            if let Some(ref mut evecs) = result.eigenvectors {
-                let ncols = evecs.ncols();
-                let mut evecs_vec = Vec::new();
-                for j in (0..ncols).rev().take(n_requested) {
-                    for i in 0..evecs.nrows() {
-                        evecs_vec.push(evecs[[i, j]]);
-                    }
-                }
-                *evecs = scirs2_core::ndarray::Array2::from_shape_vec(
-                    (evecs.nrows(), n_requested),
-                    evecs_vec,
-                )
-                .map_err(|_| {
-                    SparseError::ValueError("Failed to reshape eigenvectors".to_string())
-                })?;
-            }
-
-            let mut residuals = result.residuals.to_vec();
-            residuals.reverse();
-            result.residuals = Array1::from_vec(residuals[..n_requested].to_vec());
-        }
-        "LM" => {
-            // Largest magnitude - sort by absolute value
-            let mut indices: Vec<usize> = (0..n_computed).collect();
-            indices.sort_by(|&i, &j| {
-                result.eigenvalues[j]
-                    .abs()
-                    .partial_cmp(&result.eigenvalues[i].abs())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-
-            let mut new_eigenvals = Vec::new();
-            let mut new_residuals = Vec::new();
-
-            for &idx in indices.iter().take(n_requested) {
-                new_eigenvals.push(result.eigenvalues[idx]);
-                new_residuals.push(result.residuals[idx]);
-            }
-
-            result.eigenvalues = Array1::from_vec(new_eigenvals);
-            result.residuals = Array1::from_vec(new_residuals);
-
-            if let Some(ref mut evecs) = result.eigenvectors {
-                let mut new_evecs = Vec::new();
-                for &idx in indices.iter().take(n_requested) {
-                    for i in 0..evecs.nrows() {
-                        new_evecs.push(evecs[[i, idx]]);
-                    }
-                }
-                *evecs = scirs2_core::ndarray::Array2::from_shape_vec(
-                    (evecs.nrows(), n_requested),
-                    new_evecs,
-                )
-                .map_err(|_| {
-                    SparseError::ValueError("Failed to reshape eigenvectors".to_string())
-                })?;
-            }
-        }
-        "SM" => {
-            // Smallest magnitude - sort by absolute value (ascending)
-            let mut indices: Vec<usize> = (0..n_computed).collect();
-            indices.sort_by(|&i, &j| {
-                result.eigenvalues[i]
-                    .abs()
-                    .partial_cmp(&result.eigenvalues[j].abs())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-
-            let mut new_eigenvals = Vec::new();
-            let mut new_residuals = Vec::new();
-
-            for &idx in indices.iter().take(n_requested) {
-                new_eigenvals.push(result.eigenvalues[idx]);
-                new_residuals.push(result.residuals[idx]);
-            }
-
-            result.eigenvalues = Array1::from_vec(new_eigenvals);
-            result.residuals = Array1::from_vec(new_residuals);
-
-            if let Some(ref mut evecs) = result.eigenvectors {
-                let mut new_evecs = Vec::new();
-                for &idx in indices.iter().take(n_requested) {
-                    for i in 0..evecs.nrows() {
-                        new_evecs.push(evecs[[i, idx]]);
-                    }
-                }
-                *evecs = scirs2_core::ndarray::Array2::from_shape_vec(
-                    (evecs.nrows(), n_requested),
-                    new_evecs,
-                )
-                .map_err(|_| {
-                    SparseError::ValueError("Failed to reshape eigenvectors".to_string())
-                })?;
-            }
-        }
-        _ => {
+        };
+        if sigma == T::zero() {
             return Err(SparseError::ValueError(format!(
-                "Unknown eigenvalue selection criterion: {}. Use 'LA', 'SA', 'LM', or 'SM'",
-                which
+                "The mode '{mode}' needs a shift sigma other than zero"
             )));
+        }
+        Ok(transform)
+    }
+
+    fn sigma(self) -> T {
+        match self {
+            Self::ShiftInvert(s) | Self::Buckling(s) | Self::Cayley(s) => s,
         }
     }
 
-    Ok(result)
+    /// The eigenvalue λ for an eigenvalue of the transformed operator.
+    fn back(self, mu: T) -> T {
+        let one = T::one();
+        match self {
+            Self::ShiftInvert(s) => s + one / mu,
+            Self::Buckling(s) => s * mu / (mu - one),
+            Self::Cayley(s) => s * (mu + one) / (mu - one),
+        }
+    }
+}
+
+fn positive_definite<T: Float>(n: usize, matrix: &Triplets<T>) -> SparseResult<SparseLu<T>> {
+    SparseLu::new(n, matrix, Pivoting::PositiveDiagonal)
+}
+
+/// `v ↦ B v`, which is `v` without `b`.
+fn apply_or_copy<T: Float>(b: Option<&Triplets<T>>, v: &[T]) -> Vec<T> {
+    b.map_or_else(|| v.to_vec(), |b| multiply(b, v))
+}
+
+/// Eigenvalues of `A x = λ B x`, or of `A` without `b`, where both are
+/// symmetric and B is positive definite. The vectors satisfy `xᵀ B x = 1`.
+pub(crate) fn symmetric_pairs<T: Float + Debug + Copy>(
+    a: &Triplets<T>,
+    b: Option<&Triplets<T>>,
+    n: usize,
+    start: Option<&[T]>,
+    request: &Request<T>,
+) -> SparseResult<Eigenpairs<T>> {
+    let apply_b = |x: &[T]| Ok(apply_or_copy(b, x));
+    let metric = b.map(|_| &apply_b as Apply<T>);
+
+    if request.target == Target::SmallestMagnitude {
+        // A Krylov space approximates the middle of a spectrum badly, its
+        // image under the inverse well.
+        let near_zero = Request {
+            target: Target::LargestMagnitude,
+            ..*request
+        };
+        let largest = a.iter().fold(T::zero(), |m, &(_, _, v)| m.max(v.abs()));
+        let zero = Transform::ShiftInvert(T::zero());
+        return match shift_invert_pairs(a, b, n, zero, start, &near_zero) {
+            Err(SparseError::SingularMatrix(_)) if largest > T::zero() => {
+                // Zero is an eigenvalue. Close to the shift the order by the
+                // distance from it and the order by modulus can differ.
+                let more = Request {
+                    count: (request.count + 2).min(n),
+                    ..near_zero
+                };
+                let nudge = Transform::ShiftInvert(T::epsilon().sqrt() * largest);
+                let mut pairs = shift_invert_pairs(a, b, n, nudge, start, &more)?;
+                // The huge image of zero spoils the other values; their vectors
+                // are good enough for Rayleigh quotients.
+                for (value, x) in pairs.values.iter_mut().zip(&pairs.vectors) {
+                    *value = dot(x, &multiply(a, x)) / dot(x, &apply_or_copy(b, x));
+                }
+                let values: Vec<Complex<T>> = pairs
+                    .values
+                    .iter()
+                    .map(|&v| Complex::new(v, T::zero()))
+                    .collect();
+                let mut order = request.target.order(&values);
+                order.truncate(request.count);
+                Ok(pairs.select(&order))
+            }
+            other => other,
+        };
+    }
+    match b {
+        None => restarted::lanczos(n, &|x: &[T]| Ok(multiply(a, x)), None, start, request),
+        Some(b) => {
+            let lu = positive_definite(n, b)?;
+            let operator = |x: &[T]| Ok(lu.solve(&multiply(a, x)));
+            restarted::lanczos(n, &operator, metric, start, request)
+        }
+    }
+}
+
+/// Eigenvalues of `A x = λ B x` by way of a transformed operator, whose
+/// eigenvalues `request.target` refers to.
+pub(crate) fn shift_invert_pairs<T: Float + Debug + Copy>(
+    a: &Triplets<T>,
+    b: Option<&Triplets<T>>,
+    n: usize,
+    transform: Transform<T>,
+    start: Option<&[T]>,
+    request: &Request<T>,
+) -> SparseResult<Eigenpairs<T>> {
+    let sigma = transform.sigma();
+    let apply_a = |x: &[T]| Ok(multiply(a, x));
+    let apply_b = |x: &[T]| Ok(apply_or_copy(b, x));
+    let mut shifted = a.clone();
+    match b {
+        Some(b) => shifted.extend(b.iter().map(|&(i, j, v)| (i, j, -sigma * v))),
+        None => shifted.extend((0..n).map(|i| (i, i, -sigma))),
+    }
+    let metric = match (transform, b) {
+        (Transform::Buckling(_), _) => {
+            positive_definite(n, a)?;
+            Some(&apply_a as Apply<T>)
+        }
+        (_, Some(b)) => {
+            positive_definite(n, b)?;
+            Some(&apply_b as Apply<T>)
+        }
+        (_, None) => None,
+    };
+    let lu = SparseLu::new(n, &shifted, Pivoting::Partial)?;
+    let operator = |x: &[T]| {
+        let y = match transform {
+            Transform::ShiftInvert(_) => apply_or_copy(b, x),
+            Transform::Buckling(_) => multiply(a, x),
+            Transform::Cayley(s) => {
+                let mut y = multiply(a, x);
+                axpy(s, &apply_or_copy(b, x), &mut y);
+                y
+            }
+        };
+        Ok(lu.solve(&y))
+    };
+    let mut pairs = restarted::lanczos(n, &operator, metric, start, request)?;
+    for value in &mut pairs.values {
+        *value = transform.back(*value);
+        if !value.is_finite() {
+            return Err(SparseError::ComputationError(
+                "An eigenvalue is infinite: the matrix B is singular".to_string(),
+            ));
+        }
+    }
+    Ok(pairs)
+}
+
+/// The public result: with the residuals of `A x = λ B x`.
+fn finish<T: Float + Debug + Copy>(
+    pairs: Eigenpairs<T>,
+    a: &Triplets<T>,
+    b: Option<&Triplets<T>>,
+    options: &LanczosOptions,
+) -> SparseResult<EigenResult<T>> {
+    let apply_b = |x: &[T]| Ok(apply_or_copy(b, x));
+    EigenResult::from_pairs(
+        pairs,
+        &|x: &[T]| Ok(multiply(a, x)),
+        b.map(|_| &apply_b as Apply<T>),
+        options.compute_eigenvectors,
+    )
+}
+
+/// See [`symmetric_pairs`].
+pub(super) fn symmetric_pencil<T: Float + Debug + Copy>(
+    a: &Triplets<T>,
+    b: Option<&Triplets<T>>,
+    n: usize,
+    k: usize,
+    target: Target,
+    options: &LanczosOptions,
+) -> SparseResult<EigenResult<T>> {
+    let pairs = symmetric_pairs(a, b, n, None, &request(k.min(n), target, options))?;
+    finish(pairs, a, b, options)
+}
+
+/// See [`shift_invert_pairs`].
+pub(super) fn shift_invert_pencil<T: Float + Debug + Copy>(
+    a: &Triplets<T>,
+    b: Option<&Triplets<T>>,
+    n: usize,
+    transform: Transform<T>,
+    k: usize,
+    target: Target,
+    options: &LanczosOptions,
+) -> SparseResult<EigenResult<T>> {
+    let request = request(k.min(n), target, options);
+    let pairs = shift_invert_pairs(a, b, n, transform, None, &request)?;
+    finish(pairs, a, b, options)
 }
 
 #[cfg(test)]
@@ -488,33 +530,5 @@ mod tests {
         // Check that we got results (convergence may vary)
         assert!(!result.eigenvalues.is_empty());
         assert!(result.eigenvalues[0].is_finite());
-    }
-
-    #[test]
-    fn test_process_eigenvalue_selection() {
-        // Create dummy eigenvalue result
-        let eigenvalues = Array1::from_vec(vec![5.0, 3.0, 1.0]);
-        let residuals = Array1::from_vec(vec![1e-8, 1e-9, 1e-7]);
-        let result = EigenResult {
-            eigenvalues,
-            eigenvectors: None,
-            iterations: 10,
-            residuals,
-            converged: true,
-        };
-
-        // Test LA (largest algebraic)
-        let result_la =
-            process_eigenvalue_selection(result.clone(), "LA", 2).expect("Operation failed");
-        assert_eq!(result_la.eigenvalues.len(), 2);
-        assert_eq!(result_la.eigenvalues[0], 5.0);
-        assert_eq!(result_la.eigenvalues[1], 3.0);
-
-        // Test SA (smallest algebraic)
-        let result_sa =
-            process_eigenvalue_selection(result.clone(), "SA", 2).expect("Operation failed");
-        assert_eq!(result_sa.eigenvalues.len(), 2);
-        assert_eq!(result_sa.eigenvalues[0], 1.0);
-        assert_eq!(result_sa.eigenvalues[1], 3.0);
     }
 }

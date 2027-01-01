@@ -35,7 +35,7 @@
 //!   LOBPCG". SIAM J. Sci. Comput.
 
 use crate::csr::CsrMatrix;
-use crate::direct_solver::{sparse_lu_solve, SparseLuSolver, SparseSolver};
+use crate::direct_solver::sparse_lu_solve;
 use crate::error::{SparseError, SparseResult};
 use crate::iterative_solvers::Preconditioner;
 use crate::krylov::{self, IramConfig, KrylovEigenResult, ThickRestartLanczosConfig};
@@ -210,14 +210,17 @@ where
     }
 
     // Select method
-    let method = select_method(config, m);
-
-    match method {
-        EigenMethod::Lobpcg => run_lobpcg(matrix, config, preconditioner),
-        EigenMethod::Iram => run_iram(matrix, config),
-        EigenMethod::ThickRestartLanczos => run_lanczos(matrix, config),
-        EigenMethod::Auto => unreachable!("select_method should never return Auto"),
+    if select_method(config, preconditioner.is_some()) == EigenMethod::Lobpcg {
+        return run_lobpcg(matrix, config, preconditioner);
     }
+    let which = match &config.target {
+        EigenvalueTarget::LargestMagnitude => krylov::WhichEigenvalues::LargestMagnitude,
+        EigenvalueTarget::SmallestMagnitude => krylov::WhichEigenvalues::SmallestMagnitude,
+        EigenvalueTarget::LargestAlgebraic => krylov::WhichEigenvalues::LargestReal,
+        EigenvalueTarget::SmallestAlgebraic => krylov::WhichEigenvalues::SmallestReal,
+        EigenvalueTarget::NearestTo(_) => krylov::WhichEigenvalues::NearShift,
+    };
+    run_krylov(matrix, config, which, None)
 }
 
 /// Convenience function: compute eigenvalues of a symmetric matrix.
@@ -282,64 +285,12 @@ pub fn shift_invert_eig<F>(
 where
     F: Float + NumAssign + Sum + SparseElement + Debug + 'static,
 {
-    let n = matrix.rows();
-    let sigma_f = F::from(sigma)
-        .ok_or_else(|| SparseError::ValueError("Failed to convert sigma".to_string()))?;
-
-    // Build (A - sigma * I) as a CSR matrix
-    let shifted = build_shifted_matrix(matrix, sigma_f)?;
-
-    // Factorize the shifted matrix for efficient repeated solves
-    let mut lu_solver = SparseLuSolver::new();
-    lu_solver.factorize(&shifted)?;
-
-    // Use IRAM or Lanczos on the operator (A - sigma I)^{-1}
-    // We do this by building a wrapper matrix that acts as the shifted-inverted operator
-    // Since our solvers work with CsrMatrix, we explicitly build the dense inverse
-    // for moderate-size matrices or use iterative approaches.
-    //
-    // For efficiency, we build a virtual operator using matvec callbacks.
-    // Since our current IRAM/Lanczos implementations require CsrMatrix,
-    // we construct a dense representation of (A - sigma I)^{-1} for small matrices
-    // and fall back to IRAM with shift for larger ones.
-
-    let krylov_dim = config
-        .krylov_dim
-        .unwrap_or((2 * config.n_eigenvalues + 1).min(n));
-
-    if config.symmetric {
-        // Use Lanczos with shift parameter
-        let lanczos_config = ThickRestartLanczosConfig {
-            n_eigenvalues: config.n_eigenvalues,
-            max_basis_size: krylov_dim.max(config.n_eigenvalues + 2).min(n),
-            max_restarts: config.max_iter,
-            tol: config.tol,
-            which: krylov::WhichEigenvalues::LargestMagnitude,
-            shift: Some(sigma),
-            verbose: config.verbose,
-        };
-
-        let result = krylov::thick_restart_lanczos(matrix, &lanczos_config, None)?;
-        Ok(convert_krylov_result(
-            result,
-            EigenMethod::ThickRestartLanczos,
-        ))
-    } else {
-        // Use IRAM with shift parameter
-        let iram_config = IramConfig {
-            n_eigenvalues: config.n_eigenvalues,
-            krylov_dim: krylov_dim.max(config.n_eigenvalues + 2).min(n),
-            max_restarts: config.max_iter,
-            tol: config.tol,
-            which: krylov::WhichEigenvalues::NearShift,
-            harmonic_ritz: true,
-            shift: Some(sigma),
-            verbose: config.verbose,
-        };
-
-        let result = krylov::iram(matrix, &iram_config, None)?;
-        Ok(convert_krylov_result(result, EigenMethod::Iram))
-    }
+    run_krylov(
+        matrix,
+        config,
+        krylov::WhichEigenvalues::NearShift,
+        Some(sigma),
+    )
 }
 
 /// Build the matrix (A - sigma * I) in CSR format.
@@ -464,52 +415,21 @@ where
 // Internal: method selection
 // ---------------------------------------------------------------------------
 
-fn select_method(config: &SparseEigenConfig, n: usize) -> EigenMethod {
+fn select_method(config: &SparseEigenConfig, preconditioned: bool) -> EigenMethod {
     if config.method != EigenMethod::Auto {
         return config.method;
     }
-
-    match &config.target {
-        EigenvalueTarget::NearestTo(_) => {
-            // Shift-and-invert handled separately
-            if config.symmetric {
-                EigenMethod::ThickRestartLanczos
-            } else {
-                EigenMethod::Iram
-            }
-        }
-        EigenvalueTarget::SmallestAlgebraic | EigenvalueTarget::LargestAlgebraic => {
-            if config.symmetric {
-                // LOBPCG is very efficient for extreme eigenvalues of symmetric matrices
-                // For small subspace sizes, Lanczos may be more efficient
-                if config.n_eigenvalues <= 10 && n > 100 {
-                    EigenMethod::Lobpcg
-                } else {
-                    EigenMethod::ThickRestartLanczos
-                }
-            } else {
-                EigenMethod::Iram
-            }
-        }
-        EigenvalueTarget::SmallestMagnitude => {
-            // Smallest magnitude often requires shift-and-invert
-            if config.symmetric {
-                EigenMethod::ThickRestartLanczos
-            } else {
-                EigenMethod::Iram
-            }
-        }
-        EigenvalueTarget::LargestMagnitude => {
-            if config.symmetric {
-                if config.n_eigenvalues <= 10 && n > 100 {
-                    EigenMethod::Lobpcg
-                } else {
-                    EigenMethod::ThickRestartLanczos
-                }
-            } else {
-                EigenMethod::Iram
-            }
-        }
+    let at_an_end = matches!(
+        config.target,
+        EigenvalueTarget::SmallestAlgebraic | EigenvalueTarget::LargestAlgebraic
+    );
+    if !config.symmetric {
+        EigenMethod::Iram
+    } else if at_an_end && preconditioned {
+        EigenMethod::Lobpcg
+    } else {
+        // Without a preconditioner it needs fewer products than LOBPCG.
+        EigenMethod::ThickRestartLanczos
     }
 }
 
@@ -517,6 +437,8 @@ fn select_method(config: &SparseEigenConfig, n: usize) -> EigenMethod {
 // Internal: run individual backends
 // ---------------------------------------------------------------------------
 
+/// LOBPCG finds the eigenvalues at one end of the spectrum; the other targets
+/// are derived from that.
 fn run_lobpcg<F>(
     matrix: &CsrMatrix<F>,
     config: &SparseEigenConfig,
@@ -525,98 +447,137 @@ fn run_lobpcg<F>(
 where
     F: Float + NumAssign + Sum + SparseElement + Debug + 'static,
 {
-    let target = match &config.target {
-        EigenvalueTarget::SmallestAlgebraic | EigenvalueTarget::SmallestMagnitude => {
-            EigenTarget::Smallest
+    let run = |target: EigenTarget| {
+        let lobpcg_config = LobpcgConfig {
+            block_size: config.n_eigenvalues,
+            max_iter: config.max_iter,
+            tol: config.tol,
+            target,
+            locking: true,
+            verbose: config.verbose,
+        };
+        lobpcg::lobpcg(matrix, &lobpcg_config, preconditioner, None).map(convert_lobpcg_result)
+    };
+    match &config.target {
+        EigenvalueTarget::SmallestAlgebraic => run(EigenTarget::Smallest),
+        EigenvalueTarget::LargestAlgebraic => run(EigenTarget::Largest),
+        EigenvalueTarget::SmallestMagnitude => {
+            let result = run(EigenTarget::Smallest)?;
+            if result.eigenvalues.iter().any(|&v| v < F::sparse_zero()) {
+                return Err(SparseError::ValueError(
+                    "LOBPCG finds the eigenvalues of the smallest modulus of positive \
+                     semidefinite matrices only; use another method"
+                        .to_string(),
+                ));
+            }
+            Ok(result)
         }
-        _ => EigenTarget::Largest,
-    };
-
-    let lobpcg_config = LobpcgConfig {
-        block_size: config.n_eigenvalues,
-        max_iter: config.max_iter,
-        tol: config.tol,
-        target,
-        locking: true,
-        verbose: config.verbose,
-    };
-
-    let result = lobpcg::lobpcg(matrix, &lobpcg_config, preconditioner, None)?;
-    Ok(convert_lobpcg_result(result))
+        EigenvalueTarget::LargestMagnitude => {
+            let (high, low) = (run(EigenTarget::Largest)?, run(EigenTarget::Smallest)?);
+            Ok(largest_magnitude(&high, &low, config.n_eigenvalues))
+        }
+        EigenvalueTarget::NearestTo(_) => Err(SparseError::ValueError(
+            "LOBPCG cannot find interior eigenvalues".to_string(),
+        )),
+    }
 }
 
-fn run_iram<F>(
+/// The eigenpairs of the largest modulus from both ends of the spectrum.
+fn largest_magnitude<F: Float + SparseElement>(
+    high: &SparseEigenResult<F>,
+    low: &SparseEigenResult<F>,
+    k: usize,
+) -> SparseEigenResult<F> {
+    let mut candidates: Vec<(&SparseEigenResult<F>, usize)> = Vec::new();
+    for source in [high, low] {
+        for i in 0..source.eigenvalues.len() {
+            // In a small matrix both ends can contain the same pair.
+            let known = candidates.iter().any(|&(other, j)| {
+                let overlap = other
+                    .eigenvectors
+                    .column(j)
+                    .iter()
+                    .zip(source.eigenvectors.column(i))
+                    .fold(F::sparse_zero(), |s, (&x, &y)| s + x * y);
+                overlap.abs() > F::epsilon().sqrt().sqrt()
+            });
+            if !known {
+                candidates.push((source, i));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| {
+        let modulus = |c: &(&SparseEigenResult<F>, usize)| c.0.eigenvalues[c.1].abs();
+        modulus(b)
+            .partial_cmp(&modulus(a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    candidates.truncate(k);
+    let converged = high.converged && low.converged;
+    SparseEigenResult {
+        eigenvalues: candidates.iter().map(|c| c.0.eigenvalues[c.1]).collect(),
+        eigenvectors: Array2::from_shape_fn(
+            (high.eigenvectors.nrows(), candidates.len()),
+            |(i, j)| candidates[j].0.eigenvectors[[i, candidates[j].1]],
+        ),
+        n_converged: if converged {
+            candidates.len()
+        } else {
+            high.n_converged.min(low.n_converged).min(candidates.len())
+        },
+        converged,
+        residual_norms: candidates.iter().map(|c| c.0.residual_norms[c.1]).collect(),
+        iterations: high.iterations + low.iterations,
+        matvec_count: 0,
+        method_used: EigenMethod::Lobpcg,
+    }
+}
+
+fn run_krylov<F>(
     matrix: &CsrMatrix<F>,
     config: &SparseEigenConfig,
+    which: krylov::WhichEigenvalues,
+    shift: Option<f64>,
 ) -> SparseResult<SparseEigenResult<F>>
 where
     F: Float + NumAssign + Sum + SparseElement + Debug + 'static,
 {
-    let n = matrix.rows();
-    let krylov_dim = config
-        .krylov_dim
-        .unwrap_or((2 * config.n_eigenvalues + 1).min(n));
-
-    let which = match &config.target {
-        EigenvalueTarget::LargestMagnitude => krylov::WhichEigenvalues::LargestMagnitude,
-        EigenvalueTarget::SmallestMagnitude => krylov::WhichEigenvalues::SmallestMagnitude,
-        EigenvalueTarget::LargestAlgebraic => krylov::WhichEigenvalues::LargestReal,
-        EigenvalueTarget::SmallestAlgebraic => krylov::WhichEigenvalues::SmallestReal,
-        EigenvalueTarget::NearestTo(_) => krylov::WhichEigenvalues::NearShift,
+    let k = config.n_eigenvalues;
+    let dimension = config.krylov_dim.unwrap_or((2 * k + 1).max(20)).max(k + 2);
+    let symmetric = match config.method {
+        EigenMethod::Iram => false,
+        EigenMethod::ThickRestartLanczos => true,
+        _ => config.symmetric,
     };
-
-    let iram_config = IramConfig {
-        n_eigenvalues: config.n_eigenvalues,
-        krylov_dim: krylov_dim.max(config.n_eigenvalues + 2).min(n),
-        max_restarts: config.max_iter,
-        tol: config.tol,
-        which,
-        harmonic_ritz: matches!(config.target, EigenvalueTarget::SmallestMagnitude),
-        shift: None,
-        verbose: config.verbose,
-    };
-
-    let result = krylov::iram(matrix, &iram_config, None)?;
-    Ok(convert_krylov_result(result, EigenMethod::Iram))
-}
-
-fn run_lanczos<F>(
-    matrix: &CsrMatrix<F>,
-    config: &SparseEigenConfig,
-) -> SparseResult<SparseEigenResult<F>>
-where
-    F: Float + NumAssign + Sum + SparseElement + Debug + 'static,
-{
-    let n = matrix.rows();
-    let krylov_dim = config
-        .krylov_dim
-        .unwrap_or((2 * config.n_eigenvalues + 1).min(n));
-
-    let which = match &config.target {
-        EigenvalueTarget::LargestMagnitude | EigenvalueTarget::LargestAlgebraic => {
-            krylov::WhichEigenvalues::LargestMagnitude
-        }
-        EigenvalueTarget::SmallestMagnitude | EigenvalueTarget::SmallestAlgebraic => {
-            krylov::WhichEigenvalues::SmallestMagnitude
-        }
-        EigenvalueTarget::NearestTo(_) => krylov::WhichEigenvalues::NearShift,
-    };
-
-    let lanczos_config = ThickRestartLanczosConfig {
-        n_eigenvalues: config.n_eigenvalues,
-        max_basis_size: krylov_dim.max(config.n_eigenvalues + 2).min(n),
-        max_restarts: config.max_iter,
-        tol: config.tol,
-        which,
-        shift: None,
-        verbose: config.verbose,
-    };
-
-    let result = krylov::thick_restart_lanczos(matrix, &lanczos_config, None)?;
-    Ok(convert_krylov_result(
-        result,
-        EigenMethod::ThickRestartLanczos,
-    ))
+    if symmetric {
+        let lanczos_config = ThickRestartLanczosConfig {
+            n_eigenvalues: k,
+            max_basis_size: dimension,
+            max_restarts: config.max_iter,
+            tol: config.tol,
+            which,
+            shift,
+            verbose: config.verbose,
+        };
+        let result = krylov::thick_restart_lanczos(matrix, &lanczos_config, None)?;
+        Ok(convert_krylov_result(
+            result,
+            EigenMethod::ThickRestartLanczos,
+        ))
+    } else {
+        let iram_config = IramConfig {
+            n_eigenvalues: k,
+            krylov_dim: dimension,
+            max_restarts: config.max_iter,
+            tol: config.tol,
+            which,
+            harmonic_ritz: false,
+            shift,
+            verbose: config.verbose,
+        };
+        let result = krylov::iram(matrix, &iram_config, None)?;
+        Ok(convert_krylov_result(result, EigenMethod::Iram))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -732,15 +693,24 @@ mod tests {
     }
 
     #[test]
-    fn test_method_selection_symmetric_largest() {
-        let config = SparseEigenConfig {
+    fn test_method_selection_symmetric() {
+        let mut config = SparseEigenConfig {
             n_eigenvalues: 3,
-            target: EigenvalueTarget::LargestMagnitude,
+            target: EigenvalueTarget::LargestAlgebraic,
             symmetric: true,
             ..Default::default()
         };
-        let method = select_method(&config, 200);
-        assert_eq!(method, EigenMethod::Lobpcg);
+        assert_eq!(select_method(&config, true), EigenMethod::Lobpcg);
+        assert_eq!(
+            select_method(&config, false),
+            EigenMethod::ThickRestartLanczos
+        );
+        // LOBPCG looks at one end of the spectrum only.
+        config.target = EigenvalueTarget::LargestMagnitude;
+        assert_eq!(
+            select_method(&config, true),
+            EigenMethod::ThickRestartLanczos
+        );
     }
 
     #[test]
@@ -751,7 +721,7 @@ mod tests {
             symmetric: false,
             ..Default::default()
         };
-        let method = select_method(&config, 200);
+        let method = select_method(&config, false);
         assert_eq!(method, EigenMethod::Iram);
     }
 
@@ -761,66 +731,8 @@ mod tests {
             method: EigenMethod::Lobpcg,
             ..Default::default()
         };
-        let method = select_method(&config, 200);
+        let method = select_method(&config, false);
         assert_eq!(method, EigenMethod::Lobpcg);
-    }
-
-    #[test]
-    fn test_sparse_eigsh_diagonal() {
-        let mat = create_diagonal_5x5();
-        // Eigenvalues should be {1, 2, 3, 4, 5}
-        // Compute 2 largest
-        let result = sparse_eigsh(
-            &mat,
-            2,
-            EigenvalueTarget::LargestAlgebraic,
-            Some(1e-6),
-            None,
-        );
-        // The solver may or may not converge for a diagonal matrix
-        // but it should not error on input validation
-        match result {
-            Ok(res) => {
-                assert!(res.eigenvalues.len() <= 2);
-            }
-            Err(e) => {
-                // Some solvers have specific requirements on Krylov dim
-                // that may not be satisfiable for very small matrices.
-                // This is acceptable.
-                let msg = format!("{e}");
-                assert!(
-                    msg.contains("krylov")
-                        || msg.contains("basis")
-                        || msg.contains("block")
-                        || msg.contains("dim")
-                        || msg.contains("Krylov")
-                        || msg.contains("eigenvalue"),
-                    "Unexpected error: {e}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_sparse_eigs_nonsymmetric() {
-        let mat = create_nonsymmetric_4x4();
-        let result = sparse_eigs(&mat, 2, EigenvalueTarget::LargestMagnitude, Some(1e-6));
-        match result {
-            Ok(res) => {
-                assert!(res.eigenvalues.len() <= 2);
-            }
-            Err(e) => {
-                let msg = format!("{e}");
-                assert!(
-                    msg.contains("krylov")
-                        || msg.contains("basis")
-                        || msg.contains("dim")
-                        || msg.contains("Krylov")
-                        || msg.contains("eigenvalue"),
-                    "Unexpected error: {e}"
-                );
-            }
-        }
     }
 
     #[test]
@@ -974,19 +886,6 @@ mod tests {
     }
 
     #[test]
-    fn test_method_selection_small_symmetric() {
-        let config = SparseEigenConfig {
-            n_eigenvalues: 3,
-            target: EigenvalueTarget::LargestAlgebraic,
-            symmetric: true,
-            ..Default::default()
-        };
-        // For small matrices (n=10), Lanczos is preferred
-        let method = select_method(&config, 10);
-        assert_eq!(method, EigenMethod::ThickRestartLanczos);
-    }
-
-    #[test]
     fn test_csr_matvec_internal() {
         let mat = create_diagonal_5x5();
         let x = vec![1.0, 2.0, 3.0, 4.0, 5.0];
@@ -1002,66 +901,93 @@ mod tests {
         assert!(result.is_err());
     }
 
+    fn assert_values(result: &SparseEigenResult<f64>, expected: &[f64]) {
+        assert!(result.converged);
+        assert_eq!(result.n_converged, expected.len());
+        assert_eq!(result.eigenvalues.len(), expected.len());
+        for (f, e) in result.eigenvalues.iter().zip(expected) {
+            assert!(
+                (f - e).abs() < 1e-7,
+                "{} instead of {expected:?}",
+                result.eigenvalues
+            );
+        }
+        assert!(result.residual_norms.iter().all(|&r| r < 1e-5));
+    }
+
     #[test]
-    fn test_shift_invert_eig_symmetric() {
-        let mat = create_diagonal_5x5();
-        // Eigenvalues nearest to 2.5 should be 2.0 and 3.0
-        let config = SparseEigenConfig {
-            n_eigenvalues: 2,
-            target: EigenvalueTarget::NearestTo(2.5),
-            symmetric: true,
-            max_iter: 500,
-            tol: 1e-6,
-            ..Default::default()
-        };
-        let result = sparse_eig(&mat, &config, None);
-        // This may succeed or fail depending on matrix size / Krylov dim constraints
-        match result {
-            Ok(res) => {
-                assert!(res.eigenvalues.len() <= 2);
+    fn test_sparse_eigsh_every_target() {
+        let largest = EigenvalueTarget::LargestAlgebraic;
+        let result = sparse_eigsh(&create_diagonal_5x5(), 2, largest.clone(), None, None);
+        assert_values(&result.expect("diagonal"), &[5.0, 4.0]);
+        // 4 + 2 cos(kπ/7)
+        let value = |k: f64| 4.0 + 2.0 * (k * std::f64::consts::PI / 7.0).cos();
+        let result = sparse_eigsh(&create_tridiag_6x6(), 2, largest, None, None);
+        assert_values(&result.expect("tridiagonal"), &[value(1.0), value(2.0)]);
+
+        // 1 + 1.5 cos(kπ/(n+1)) * 2: both signs
+        for n in [20, 300] {
+            let (mut rows, mut cols, mut data) = (vec![], vec![], vec![]);
+            for i in 0..n {
+                rows.push(i);
+                cols.push(i);
+                data.push(1.0);
+                if i > 0 {
+                    rows.extend([i, i - 1]);
+                    cols.extend([i - 1, i]);
+                    data.extend([1.5, 1.5]);
+                }
             }
-            Err(_) => {
-                // Acceptable for small matrices where Krylov dim is constrained
+            let matrix = CsrMatrix::new(data, rows, cols, (n, n)).expect("matrix");
+            let mut exact: Vec<f64> = (1..=n)
+                .map(|k| 1.0 + 3.0 * (k as f64 * std::f64::consts::PI / (n + 1) as f64).cos())
+                .collect();
+            for target in [
+                EigenvalueTarget::LargestAlgebraic,
+                EigenvalueTarget::SmallestAlgebraic,
+                EigenvalueTarget::LargestMagnitude,
+                EigenvalueTarget::SmallestMagnitude,
+                EigenvalueTarget::NearestTo(1.3),
+            ] {
+                let key = |x: f64| match &target {
+                    EigenvalueTarget::LargestAlgebraic => -x,
+                    EigenvalueTarget::SmallestAlgebraic => x,
+                    EigenvalueTarget::LargestMagnitude => -x.abs(),
+                    EigenvalueTarget::SmallestMagnitude => x.abs(),
+                    EigenvalueTarget::NearestTo(s) => (x - s).abs(),
+                };
+                exact.sort_by(|&a, &b| key(a).total_cmp(&key(b)));
+                let result = sparse_eigsh(&matrix, 3, target.clone(), None, None);
+                assert_values(&result.expect("symmetric"), &exact[..3]);
+                let result = sparse_eigs(&matrix, 3, target.clone(), None);
+                assert_values(&result.expect("general"), &exact[..3]);
             }
         }
     }
 
     #[test]
-    fn test_sparse_eigsh_tridiag() {
-        let mat = create_tridiag_6x6();
-        let result = sparse_eigsh(
-            &mat,
-            2,
-            EigenvalueTarget::LargestAlgebraic,
-            Some(1e-6),
-            None,
-        );
-        match result {
-            Ok(res) => {
-                assert!(res.eigenvalues.len() <= 2);
-                // For 6x6 tridiag with diag=4, offdiag=1:
-                // eigenvalues ≈ 4 + 2*cos(k*pi/7) for k=1..6
-                // Largest should be around 5.8
-                if res.n_converged > 0 {
-                    assert!(
-                        res.eigenvalues[0] > 3.0,
-                        "Largest eigenvalue should be > 3, got {}",
-                        res.eigenvalues[0]
-                    );
-                }
-            }
-            Err(e) => {
-                let msg = format!("{e}");
-                assert!(
-                    msg.contains("krylov")
-                        || msg.contains("basis")
-                        || msg.contains("dim")
-                        || msg.contains("Krylov")
-                        || msg.contains("eigenvalue")
-                        || msg.contains("block"),
-                    "Unexpected error: {e}"
-                );
-            }
-        }
+    fn test_lobpcg_of_the_largest_modulus() {
+        let n = 12;
+        let diagonal: Vec<f64> = (0..n).map(|i| i as f64 - 7.5).collect();
+        let places: Vec<usize> = (0..n).collect();
+        let matrix = CsrMatrix::new(diagonal, places.clone(), places, (n, n)).expect("matrix");
+        let config = |target| SparseEigenConfig {
+            n_eigenvalues: 3,
+            target,
+            method: EigenMethod::Lobpcg,
+            symmetric: true,
+            ..Default::default()
+        };
+        let result = sparse_eig(&matrix, &config(EigenvalueTarget::LargestMagnitude), None);
+        assert_values(&result.expect("LOBPCG"), &[-7.5, -6.5, -5.5]);
+        let result = sparse_eig(&matrix, &config(EigenvalueTarget::SmallestMagnitude), None);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_sparse_eigs_nonsymmetric() {
+        let mat = create_nonsymmetric_4x4();
+        let result = sparse_eigs(&mat, 2, EigenvalueTarget::LargestMagnitude, Some(1e-10));
+        assert_values(&result.expect("triangular"), &[5.0, 4.0]);
     }
 }

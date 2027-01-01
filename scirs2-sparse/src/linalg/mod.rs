@@ -7,7 +7,7 @@ mod amg;
 // mod banded_solvers; // Will be added separately
 mod cgs;
 mod decomposition;
-mod eigen;
+pub(crate) mod eigen;
 mod enhanced_operators;
 mod expm;
 mod gcrot;
@@ -39,10 +39,10 @@ pub use decomposition::{
     PivotedCholeskyResult, PivotingStrategy, QRResult,
 };
 pub use eigen::{
-    eigs, eigsh, eigsh_generalized, eigsh_generalized_enhanced, eigsh_shift_invert,
+    eigs, eigs_complex, eigsh, eigsh_generalized, eigsh_generalized_enhanced, eigsh_shift_invert,
     eigsh_shift_invert_enhanced, iram, iram_shift_invert, lanczos, power_iteration, ArnoldiConfig,
-    ArpackOptions, EigenResult, EigenvalueMethod, EigenvalueMode, LanczosOptions,
-    PowerIterationOptions,
+    ArpackOptions, ComplexEigenResult, EigenResult, EigenvalueMethod, EigenvalueMode,
+    LanczosOptions, PowerIterationOptions,
 };
 pub use enhanced_operators::{
     convolution_operator, enhanced_add, enhanced_diagonal, enhanced_scale, enhanced_subtract,
@@ -79,5 +79,5 @@ pub use specialized_solvers::{
     solve_arrow_matrix, solve_banded_system, solve_block_2x2, solve_kronecker_system,
     solve_saddle_point,
 }; // v0.2.0
-pub use svd::{svd_truncated, svds, SVDOptions, SVDResult};
+pub use svd::{svd_truncated, svds, SVDMethod, SVDOptions, SVDResult};
 pub use tfqmr::{tfqmr, TFQMROptions, TFQMRResult};

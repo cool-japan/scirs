@@ -4,15 +4,18 @@
 //! organized by algorithm type and matrix properties.
 
 pub mod arnoldi;
+pub(crate) mod dense;
 pub mod general;
 pub mod generalized;
 pub mod lanczos;
 pub mod power_iteration;
+pub(crate) mod restarted;
+pub(crate) mod sparse_lu;
 pub mod symmetric;
 
 // Re-export main types and functions for convenience
 pub use arnoldi::{iram, iram_shift_invert, ArnoldiConfig};
-pub use general::eigs;
+pub use general::{eigs, eigs_complex, ComplexEigenResult};
 pub use generalized::{eigsh_generalized, eigsh_generalized_enhanced};
 pub use lanczos::{lanczos, EigenResult, LanczosOptions};
 pub use power_iteration::{power_iteration, PowerIterationOptions};
@@ -166,18 +169,11 @@ where
         + Sync
         + 'static,
 {
-    let (n, _) = matrix.shape();
-
     let selected_strategy = match strategy {
         EigenSolverStrategy::Auto => {
-            // Automatic selection based on problem characteristics
-            if config.num_eigenvalues == 1 && config.which == "LA" {
-                EigenSolverStrategy::PowerIteration
-            } else if n < 1000 {
-                EigenSolverStrategy::Lanczos
-            } else {
-                EigenSolverStrategy::Symmetric
-            }
+            // Converges faster than the power iteration, and the latter finds
+            // the largest modulus only.
+            EigenSolverStrategy::Symmetric
         }
         other => other,
     };
@@ -195,12 +191,7 @@ where
                 converged: power_result.converged,
             })
         }
-        EigenSolverStrategy::Lanczos => {
-            let opts = config.to_lanczos_options();
-            let result = lanczos::lanczos(matrix, &opts, None)?;
-            Ok(result)
-        }
-        EigenSolverStrategy::Symmetric => {
+        EigenSolverStrategy::Lanczos | EigenSolverStrategy::Symmetric => {
             let opts = config.to_lanczos_options();
             let result = symmetric::eigsh(
                 matrix,

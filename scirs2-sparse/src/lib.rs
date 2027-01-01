@@ -192,6 +192,7 @@ pub use linalg::{
     convolution_operator,
     diag_matrix,
     eigs,
+    eigs_complex,
     eigsh,
     enhanced_add,
     enhanced_diagonal,
