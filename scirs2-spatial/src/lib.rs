@@ -768,6 +768,7 @@ pub mod alphashapes;
 pub use alphashapes::AlphaShape;
 
 // Halfspace intersection
+mod extreme_rays;
 pub mod halfspace;
 pub use halfspace::{Halfspace, HalfspaceIntersection};
 

@@ -42,10 +42,9 @@
 //! # }
 //! ```
 
-use crate::convex_hull::ConvexHull;
 use crate::error::{SpatialError, SpatialResult};
-use scirs2_core::ndarray::{arr1, Array1, Array2, ArrayView1};
-use statrs::statistics::Statistics;
+use crate::extreme_rays::{extreme_rays, ExtremeRay};
+use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
 
 /// Representation of a halfspace: a·x ≤ b
 #[derive(Debug, Clone, PartialEq)]
@@ -180,7 +179,7 @@ pub struct HalfspaceIntersection {
     halfspaces: Vec<Halfspace>,
     /// Vertices of the resulting polytope
     vertices: Array2<f64>,
-    /// Faces of the polytope (indices into vertices array)
+    /// Facets of the polytope (indices into vertices array)
     faces: Vec<Vec<usize>>,
     /// Dimension of the space
     dim: usize,
@@ -197,11 +196,13 @@ impl HalfspaceIntersection {
     /// # Arguments
     ///
     /// * `halfspaces` - Vector of halfspaces to intersect
-    /// * `interior_point` - Optional interior point for unbounded regions
+    /// * `interior_point` - Optional point of the intersection. It is not needed; if the
+    ///   polytope is small and far from the origin, it makes the vertices more accurate.
     ///
     /// # Returns
     ///
-    /// * HalfspaceIntersection result or error
+    /// * HalfspaceIntersection result, or an error if the intersection is empty or has no
+    ///   vertex, because it contains a whole line
     ///
     /// # Examples
     ///
@@ -260,13 +261,17 @@ impl HalfspaceIntersection {
             }
         }
 
-        // Use dual transformation to convert to convex hull problem
-        let (vertices, faces, is_bounded) =
-            if interior_point.is_some() || Self::is_likely_bounded(halfspaces) {
-                Self::compute_bounded_intersection(halfspaces, interior_point.as_ref())?
-            } else {
-                Self::compute_unbounded_intersection(halfspaces)?
-            };
+        if halfspaces
+            .iter()
+            .any(|hs| !hs.offset.is_finite() || hs.normal.iter().any(|x| !x.is_finite()))
+        {
+            return Err(SpatialError::ValueError(
+                "Halfspaces must be finite".to_string(),
+            ));
+        }
+
+        let origin = interior_point.clone().unwrap_or_else(|| Array1::zeros(dim));
+        let (vertices, faces, is_bounded) = Self::vertices_and_facets(halfspaces, &origin)?;
 
         Ok(HalfspaceIntersection {
             halfspaces: halfspaces.to_vec(),
@@ -278,548 +283,83 @@ impl HalfspaceIntersection {
         })
     }
 
-    /// Check if the intersection is likely to be bounded by examining halfspaces
-    fn is_likely_bounded(halfspaces: &[Halfspace]) -> bool {
-        let dim = halfspaces[0].dim();
-
-        // Check if we have enough "bounding" halfspaces in different directions
-        let mut positive_count = vec![0; dim];
-        let mut negative_count = vec![0; dim];
-
-        for hs in halfspaces {
-            for (i, &val) in hs.normal.iter().enumerate() {
-                if val > 1e-10 {
-                    positive_count[i] += 1;
-                } else if val < -1e-10 {
-                    negative_count[i] += 1;
-                }
-            }
-        }
-
-        // If we have constraints in both positive and negative directions for each dimension,
-        // the polytope is likely bounded
-        positive_count
-            .iter()
-            .zip(negative_count.iter())
-            .all(|(&pos, &neg)| pos > 0 && neg > 0)
-    }
-
-    /// Compute 2D polygon intersection using direct vertex enumeration
-    fn compute_2d_intersection(
+    /// Vertices, facets and whether there are no directions to infinity
+    ///
+    /// The points x of the polytope are the points (1, x) of the cone of all (t, y) with t ≥ 0
+    /// and a·y ≤ b t. Its extreme rays with t > 0 are the vertices, the others directions to
+    /// infinity.
+    fn vertices_and_facets(
         halfspaces: &[Halfspace],
+        origin: &Array1<f64>,
     ) -> SpatialResult<(Array2<f64>, Vec<Vec<usize>>, bool)> {
-        let mut vertices = Vec::new();
-        let n = halfspaces.len();
-
-        // Find all intersection points between pairs of halfspace boundaries
-        for i in 0..n {
-            for j in (i + 1)..n {
-                let hs1 = &halfspaces[i];
-                let hs2 = &halfspaces[j];
-
-                // Solve the 2x2 system: hs1.normal · x = hs1.offset, hs2.normal · x = hs2.offset
-                let Some(det) = scirs2_core::numeric::small_matrix::det2([
-                    [hs1.normal[0], hs1.normal[1]],
-                    [hs2.normal[0], hs2.normal[1]],
-                ]) else {
-                    continue; // Parallel halfspaces
-                };
-
-                let x = (hs2.normal[1] * hs1.offset - hs1.normal[1] * hs2.offset) / det;
-                let y = (hs1.normal[0] * hs2.offset - hs2.normal[0] * hs1.offset) / det;
-
-                let candidate = arr1(&[x, y]);
-
-                // Check if this intersection point satisfies all other halfspaces
-                let mut is_vertex = true;
-                for (k, hs_k) in halfspaces.iter().enumerate() {
-                    if k == i || k == j {
-                        continue;
-                    }
-                    if !hs_k.contains(&candidate.view()) {
-                        is_vertex = false;
-                        break;
-                    }
-                }
-
-                if is_vertex {
-                    vertices.push((x, y));
-                }
-            }
-        }
-
-        if vertices.is_empty() {
-            return Err(SpatialError::ComputationError(
-                "No vertices found in intersection".to_string(),
-            ));
-        }
-
-        // Remove duplicate vertices
-        vertices.sort_by(|a, b| {
-            a.0.partial_cmp(&b.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-        });
-        vertices.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-10 && (a.1 - b.1).abs() < 1e-10);
-
-        // Order vertices counter-clockwise
-        let center_x = vertices.iter().map(|v| v.0).sum::<f64>() / vertices.len() as f64;
-        let center_y = vertices.iter().map(|v| v.1).sum::<f64>() / vertices.len() as f64;
-
-        vertices.sort_by(|a, b| {
-            let angle_a = (a.1 - center_y).atan2(a.0 - center_x);
-            let angle_b = (b.1 - center_y).atan2(b.0 - center_x);
-            angle_a
-                .partial_cmp(&angle_b)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        // Convert to Array2
-        let vertex_array = Array2::from_shape_vec(
-            (vertices.len(), 2),
-            vertices.iter().flat_map(|&(x, y)| vec![x, y]).collect(),
-        )
-        .map_err(|_| SpatialError::ComputationError("Failed to create vertex array".to_string()))?;
-
-        // Create simple face list for 2D polygon (single face with all vertices)
-        let faces = if vertices.len() >= 3 {
-            vec![(0..vertices.len()).collect()]
-        } else {
-            vec![]
-        };
-
-        Ok((vertex_array, faces, true))
-    }
-
-    /// Compute intersection for bounded polytopes using dual transformation
-    fn compute_bounded_intersection(
-        halfspaces: &[Halfspace],
-        interior_point: Option<&Array1<f64>>,
-    ) -> SpatialResult<(Array2<f64>, Vec<Vec<usize>>, bool)> {
-        let dim = halfspaces[0].dim();
-
-        // For 2D case, use direct vertex enumeration which is more reliable
-        if dim == 2 {
-            return Self::compute_2d_intersection(halfspaces);
-        }
-
-        // Find or use provided interior point
-        let interior = if let Some(point) = interior_point {
-            point.clone()
-        } else {
-            Self::find_interior_point(halfspaces)?
-        };
-
-        // Transform halfspaces to dual points using interior point as origin
-        let mut dual_points = Vec::new();
-
+        let dim = origin.len();
+        let mut planes = Vec::with_capacity(halfspaces.len());
         for hs in halfspaces {
-            // Transform: each halfspace a·x ≤ b becomes point
-            // p = (a₁, a₂, ..., aₐ) / (b - a·interior)
-            let denominator = hs.offset - hs.normal.dot(&interior);
-
-            if denominator.abs() < 1e-15 {
-                // Halfspace passes through or very close to interior point
-                continue;
-            }
-
-            if denominator < 0.0 {
-                return Err(SpatialError::ComputationError(
-                    "Interior point violates halfspace constraint".to_string(),
-                ));
-            }
-
-            let dual_point: Vec<f64> = hs.normal.iter().map(|&a| a / denominator).collect();
-            dual_points.push(dual_point);
+            let length = hs.normal.iter().fold(0.0f64, |norm, x| norm.hypot(*x));
+            let gap = hs.offset - hs.normal.dot(origin);
+            // 0 ≤ b holds everywhere or nowhere
+            let length = if length == 0.0 {
+                gap.abs().max(1.0)
+            } else {
+                length
+            };
+            planes.push((gap / length, &hs.normal / length));
+        }
+        let scale = match planes.iter().fold(0.0f64, |m, (gap, _)| m.max(gap.abs())) {
+            0.0 => 1.0,
+            largest => largest,
+        };
+        let mut rows = Vec::with_capacity(planes.len() + 1);
+        rows.push(std::iter::once(1.0).chain(vec![0.0; dim]).collect());
+        for (gap, normal) in &planes {
+            rows.push(
+                std::iter::once(gap / scale)
+                    .chain(normal.iter().map(|x| -x))
+                    .collect(),
+            );
         }
 
-        if dual_points.len() < dim + 1 {
-            return Err(SpatialError::ComputationError(
-                "Insufficient halfspaces to form bounded polytope".to_string(),
-            ));
-        }
-
-        // Convert to ndarray for convex hull computation
-        let dual_array = Array2::from_shape_vec(
-            (dual_points.len(), dim),
-            dual_points.into_iter().flatten().collect(),
-        )
-        .map_err(|_| {
-            SpatialError::ComputationError("Failed to create dual points array".to_string())
+        let rays = extreme_rays(&rows).ok_or_else(|| {
+            SpatialError::ComputationError(
+                "The intersection has no vertex: it is empty or contains a line".to_string(),
+            )
         })?;
+        // The first row is t ≥ 0
+        let (infinite, corners): (Vec<ExtremeRay>, Vec<ExtremeRay>) = rays
+            .into_iter()
+            .partition(|ray| ray.tight.first() == Some(&0));
+        if corners.is_empty() {
+            return Err(SpatialError::ComputationError(
+                "The intersection is empty".to_string(),
+            ));
+        }
 
-        // Compute convex hull of dual points
-        let hull = ConvexHull::new(&dual_array.view())?;
-
-        // Transform hull vertices back to primal space
-        let hull_vertices = hull.vertex_indices();
-        let mut primal_vertices = Vec::new();
-
-        for &vertex_idx in hull_vertices {
-            let dual_vertex = dual_array.row(vertex_idx);
-
-            // Transform back: dual point (p₁, p₂, ..., pₐ) becomes primal vertex
-            // v = interior + p / ||p||²
-            let p_norm_sq: f64 = dual_vertex.iter().map(|x| x * x).sum();
-
-            if p_norm_sq < 1e-15 {
-                continue; // Skip degenerate points
+        let mut vertices = Array2::zeros((corners.len(), dim));
+        for (mut vertex, ray) in vertices.rows_mut().into_iter().zip(&corners) {
+            for (k, x) in vertex.iter_mut().enumerate() {
+                *x = origin[k] + scale * ray.direction[k + 1] / ray.direction[0];
             }
+        }
 
-            let primal_vertex: Vec<f64> = interior
-                .iter()
-                .zip(dual_vertex.iter())
-                .map(|(&interior_i, &p_i)| interior_i + p_i / p_norm_sq)
+        let mut facets = Vec::new();
+        for row in facet_rows(&corners, &infinite, rows.len()) {
+            let mut facet: Vec<usize> = (0..corners.len())
+                .filter(|i| corners[*i].tight.binary_search(&row).is_ok())
                 .collect();
-
-            primal_vertices.push(primal_vertex);
-        }
-
-        if primal_vertices.is_empty() {
-            return Err(SpatialError::ComputationError(
-                "No valid vertices found in intersection".to_string(),
-            ));
-        }
-
-        // Convert vertices to array
-        let vertices = Array2::from_shape_vec(
-            (primal_vertices.len(), dim),
-            primal_vertices.into_iter().flatten().collect(),
-        )
-        .map_err(|_| {
-            SpatialError::ComputationError("Failed to create vertices array".to_string())
-        })?;
-
-        // Extract faces from hull simplices
-        let faces = Self::extract_faces_from_hull(&hull)?;
-
-        Ok((vertices, faces, true))
-    }
-
-    /// Compute intersection for potentially unbounded polytopes
-    fn compute_unbounded_intersection(
-        halfspaces: &[Halfspace],
-    ) -> SpatialResult<(Array2<f64>, Vec<Vec<usize>>, bool)> {
-        let dim = halfspaces[0].dim();
-
-        // For unbounded case, we need to find intersection vertices by
-        // solving systems of linear equations
-        let vertices = Self::find_intersection_vertices(halfspaces)?;
-
-        if vertices.nrows() == 0 {
-            return Err(SpatialError::ComputationError(
-                "No intersection vertices found".to_string(),
-            ));
-        }
-
-        // Check if polytope is bounded by examining vertex distribution
-        let is_bounded = Self::check_boundedness(&vertices, halfspaces)?;
-
-        // For simplicity, create basic face structure
-        let faces = if vertices.nrows() > dim {
-            // Compute convex hull to get proper face structure
-            let hull = ConvexHull::new(&vertices.view())?;
-            Self::extract_faces_from_hull(&hull)?
-        } else {
-            // Create simple face structure for degenerate cases
-            vec![(0..vertices.nrows()).collect()]
-        };
-
-        Ok((vertices, faces, is_bounded))
-    }
-
-    /// Find an interior point for the given halfspaces using linear programming
-    fn find_interior_point(halfspaces: &[Halfspace]) -> SpatialResult<Array1<f64>> {
-        let dim = halfspaces[0].dim();
-
-        // Try simple candidate points first, ensuring they are truly interior
-        let candidates = vec![
-            Array1::from_elem(dim, 0.1),    // Small positive values
-            Array1::from_elem(dim, 0.01),   // Very small positive values
-            Array1::from_elem(dim, 0.5),    // Medium values
-            Array1::from_elem(dim, 0.3333), // 1/3 values
-            Array1::from_elem(dim, 0.25),   // 1/4 values
-            Array1::zeros(dim),             // Origin (try last)
-        ];
-
-        for candidate in candidates {
-            // Check that point is strictly interior (not on boundary)
-            let mut is_strictly_interior = true;
-            for hs in halfspaces {
-                let dot_product = hs.normal.dot(&candidate);
-                if dot_product >= hs.offset - 1e-10 {
-                    // Point is on or outside this halfspace
-                    is_strictly_interior = false;
-                    break;
-                }
+            if dim == 3 {
+                sort_around(&mut facet, &vertices, &halfspaces[row - 1].normal);
             }
-
-            if is_strictly_interior {
-                return Ok(candidate);
-            }
+            facets.push(facet);
         }
-
-        // Try to find a point by solving a linear programming problem
-        // Use Chebyshev center approach: find point that maximizes distance to closest constraint
-
-        // For simple cases, try analytical solutions
-        if dim == 2 && halfspaces.len() >= 3 {
-            // Try intersection of first two constraints, shifted inward
-            let hs1 = &halfspaces[0];
-            let hs2 = &halfspaces[1];
-
-            // Solve n1·x = b1 and n2·x = b2 system
-            let det = hs1.normal[0] * hs2.normal[1] - hs1.normal[1] * hs2.normal[0];
-
-            if det.abs() > 1e-10 {
-                let x = (hs2.normal[1] * hs1.offset - hs1.normal[1] * hs2.offset) / det;
-                let y = (hs1.normal[0] * hs2.offset - hs2.normal[0] * hs1.offset) / det;
-
-                let candidate = arr1(&[x, y]);
-
-                // Check if this intersection point is feasible for all constraints
-                if halfspaces.iter().all(|hs| hs.contains(&candidate.view())) {
-                    return Ok(candidate);
-                }
-
-                // If boundary point is feasible, move it slightly inward
-                // Find the direction that moves away from the closest constraint
-                let mut min_slack = f64::INFINITY;
-                let mut worst_constraint_idx = 0;
-
-                for (i, hs) in halfspaces.iter().enumerate() {
-                    let slack = hs.offset - hs.normal.dot(&candidate);
-                    if slack < min_slack {
-                        min_slack = slack;
-                        worst_constraint_idx = i;
-                    }
-                }
-
-                if min_slack >= -1e-10 {
-                    // Point is feasible or very close, shift inward slightly
-                    let shift_direction = &halfspaces[worst_constraint_idx].normal * (-0.1);
-                    let shifted_candidate = &candidate + &shift_direction;
-
-                    if halfspaces
-                        .iter()
-                        .all(|hs| hs.contains(&shifted_candidate.view()))
-                    {
-                        return Ok(shifted_candidate);
-                    }
-                }
-            }
+        if dim == 2 {
+            vertices = polygon_order(&vertices);
+            facets = if corners.len() >= 3 {
+                vec![(0..corners.len()).collect()]
+            } else {
+                Vec::new()
+            };
         }
-
-        Err(SpatialError::ComputationError(
-            "Cannot find feasible interior point".to_string(),
-        ))
-    }
-
-    /// Find intersection vertices by solving systems of linear equations
-    fn find_intersection_vertices(halfspaces: &[Halfspace]) -> SpatialResult<Array2<f64>> {
-        let dim = halfspaces[0].dim();
-        let n = halfspaces.len();
-
-        if n < dim {
-            return Err(SpatialError::ComputationError(
-                "Need at least d halfspaces to find intersection vertices in d dimensions"
-                    .to_string(),
-            ));
-        }
-
-        let mut vertices = Vec::new();
-
-        // Generate all combinations of d halfspaces
-        let combinations = Self::generate_combinations(n, dim);
-
-        for combo in combinations {
-            if let Ok(vertex) = Self::solve_intersection_system(halfspaces, &combo) {
-                // Check if vertex satisfies all other halfspaces
-                if halfspaces.iter().all(|hs| hs.contains(&vertex.view())) {
-                    vertices.push(vertex.to_vec());
-                }
-            }
-        }
-
-        // Remove duplicate vertices
-        vertices.sort_by(|a, b| {
-            for (x, y) in a.iter().zip(b.iter()) {
-                match x.partial_cmp(y) {
-                    Some(std::cmp::Ordering::Equal) => continue,
-                    Some(order) => return order,
-                    None => return std::cmp::Ordering::Equal,
-                }
-            }
-            std::cmp::Ordering::Equal
-        });
-        vertices.dedup_by(|a, b| a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 1e-10));
-
-        if vertices.is_empty() {
-            return Ok(Array2::zeros((0, dim)));
-        }
-
-        Array2::from_shape_vec(
-            (vertices.len(), dim),
-            vertices.into_iter().flatten().collect(),
-        )
-        .map_err(|_| SpatialError::ComputationError("Failed to create vertices array".to_string()))
-    }
-
-    /// Generate combinations of k elements from n elements
-    fn generate_combinations(n: usize, k: usize) -> Vec<Vec<usize>> {
-        if k > n {
-            return vec![];
-        }
-
-        if k == 0 {
-            return vec![vec![]];
-        }
-
-        if k == 1 {
-            return (0..n).map(|i| vec![i]).collect();
-        }
-
-        let mut result = Vec::new();
-
-        fn backtrack(
-            start: usize,
-            n: usize,
-            k: usize,
-            current: &mut Vec<usize>,
-            result: &mut Vec<Vec<usize>>,
-        ) {
-            if current.len() == k {
-                result.push(current.clone());
-                return;
-            }
-
-            for i in start..n {
-                current.push(i);
-                backtrack(i + 1, n, k, current, result);
-                current.pop();
-            }
-        }
-
-        let mut current = Vec::new();
-        backtrack(0, n, k, &mut current, &mut result);
-        result
-    }
-
-    /// Solve system of linear equations for intersection of d halfspaces
-    fn solve_intersection_system(
-        halfspaces: &[Halfspace],
-        indices: &[usize],
-    ) -> SpatialResult<Array1<f64>> {
-        let dim = halfspaces[0].dim();
-
-        if indices.len() != dim {
-            return Err(SpatialError::ValueError(
-                "Need exactly d halfspaces to solve for d-dimensional intersection".to_string(),
-            ));
-        }
-
-        // Build matrix A and vector b for system Ax = b
-        let mut matrix_data = Vec::with_capacity(dim * dim);
-        let mut rhs = Vec::with_capacity(dim);
-
-        for &idx in indices {
-            let hs = &halfspaces[idx];
-            matrix_data.extend(hs.normal.iter());
-            rhs.push(hs.offset);
-        }
-
-        // Use simple Gaussian elimination for small systems
-        Self::solve_linear_system(&matrix_data, &rhs, dim)
-    }
-
-    /// Simple Gaussian elimination solver for small linear systems
-    fn solve_linear_system(
-        matrix_data: &[f64],
-        rhs: &[f64],
-        n: usize,
-    ) -> SpatialResult<Array1<f64>> {
-        let mut aug_matrix = vec![vec![0.0; n + 1]; n];
-
-        // Build augmented matrix
-        for i in 0..n {
-            for j in 0..n {
-                aug_matrix[i][j] = matrix_data[i * n + j];
-            }
-            aug_matrix[i][n] = rhs[i];
-        }
-
-        // Forward elimination
-        for i in 0..n {
-            // Find pivot
-            let mut max_row = i;
-            for k in (i + 1)..n {
-                if aug_matrix[k][i].abs() > aug_matrix[max_row][i].abs() {
-                    max_row = k;
-                }
-            }
-
-            // Swap rows
-            aug_matrix.swap(i, max_row);
-
-            // Check for singular matrix
-            if aug_matrix[i][i].abs() < 1e-15 {
-                return Err(SpatialError::ComputationError(
-                    "Singular matrix in intersection computation".to_string(),
-                ));
-            }
-
-            // Eliminate
-            for k in (i + 1)..n {
-                let factor = aug_matrix[k][i] / aug_matrix[i][i];
-                for j in i..(n + 1) {
-                    aug_matrix[k][j] -= factor * aug_matrix[i][j];
-                }
-            }
-        }
-
-        // Back substitution
-        let mut solution = vec![0.0; n];
-        for i in (0..n).rev() {
-            solution[i] = aug_matrix[i][n];
-            for j in (i + 1)..n {
-                solution[i] -= aug_matrix[i][j] * solution[j];
-            }
-            solution[i] /= aug_matrix[i][i];
-        }
-
-        Ok(Array1::from(solution))
-    }
-
-    /// Check if a polytope is bounded by examining vertices
-    fn check_boundedness(vertices: &Array2<f64>, halfspaces: &[Halfspace]) -> SpatialResult<bool> {
-        if vertices.nrows() == 0 {
-            return Ok(false);
-        }
-
-        // Simple check: if all coordinates are finite and within reasonable bounds
-        let max_coord = vertices
-            .iter()
-            .map(|&x| x.abs())
-            .fold(0.0f64, |acc, x| acc.max(x));
-
-        Ok(max_coord.is_finite() && max_coord < 1e10)
-    }
-
-    /// Extract face structure from convex hull
-    fn extract_faces_from_hull(hull: &ConvexHull) -> SpatialResult<Vec<Vec<usize>>> {
-        // For now, create a simple face structure
-        // A complete implementation would extract actual facets from the _hull
-        let vertices = hull.vertex_indices();
-        if vertices.len() < 3 {
-            Ok(vec![vertices.to_vec()])
-        } else {
-            // Create triangular faces for simplicity
-            let mut faces = Vec::new();
-            for i in 1..(vertices.len() - 1) {
-                faces.push(vec![vertices[0], vertices[i], vertices[i + 1]]);
-            }
-            Ok(faces)
-        }
+        Ok((vertices, facets, infinite.is_empty()))
     }
 
     /// Get the vertices of the intersection polytope
@@ -828,6 +368,10 @@ impl HalfspaceIntersection {
     }
 
     /// Get the faces of the intersection polytope
+    ///
+    /// In the plane this is the polygon itself, with the vertices counter-clockwise. Otherwise
+    /// it is one list of vertices for each facet; in space they are in counter-clockwise order
+    /// seen from outside. Facets that reach to infinity have only their vertices.
     pub fn faces(&self) -> &[Vec<usize>] {
         &self.faces
     }
@@ -875,125 +419,202 @@ impl HalfspaceIntersection {
         }
 
         match self.dim {
-            2 => self.compute_polygon_area(),
-            3 => self.compute_polyhedron_volume(),
-            _ => self.compute_high_dim_volume(),
+            2 => Ok(self.polygon_area()),
+            3 => Ok(self.polyhedron_volume()),
+            _ => Ok(self.polytope_volume()),
         }
     }
 
-    /// Compute area of 2D polygon using shoelace formula
-    fn compute_polygon_area(&self) -> SpatialResult<f64> {
-        let vertices = &self.vertices;
-        let n = vertices.nrows();
+    /// Shoelace formula; the vertices are in order
+    fn polygon_area(&self) -> f64 {
+        let n = self.vertices.nrows();
+        let at = |i: usize, k: usize| self.vertices[[i % n, k]] - self.vertices[[0, k]];
+        (1..n)
+            .map(|i| at(i, 0) * at(i + 1, 1) - at(i + 1, 0) * at(i, 1))
+            .sum::<f64>()
+            / 2.0
+    }
 
-        if n < 3 {
-            return Ok(0.0);
-        }
-
-        // Order vertices counter-clockwise
-        let center_x = vertices.column(0).to_owned().mean();
-        let center_y = vertices.column(1).to_owned().mean();
-
-        let mut vertex_angles: Vec<(usize, f64)> = (0..n)
-            .map(|i| {
-                let dx = vertices[[i, 0]] - center_x;
-                let dy = vertices[[i, 1]] - center_y;
-                (i, dy.atan2(dx))
+    /// Tetrahedra between the first vertex and the triangles of the facets
+    fn polyhedron_volume(&self) -> f64 {
+        self.faces
+            .iter()
+            .filter(|facet| !facet.contains(&0))
+            .flat_map(|facet| {
+                facet[1..]
+                    .windows(2)
+                    .map(|edge| self.simplex_volume(&[0, facet[0], edge[0], edge[1]]))
             })
-            .collect();
-
-        vertex_angles.sort_by(|a, b| a.1.partial_cmp(&b.1).expect("Operation failed"));
-
-        // Apply shoelace formula
-        let mut area = 0.0;
-        for i in 0..n {
-            let curr = vertex_angles[i].0;
-            let next = vertex_angles[(i + 1) % n].0;
-            area += vertices[[curr, 0]] * vertices[[next, 1]];
-            area -= vertices[[next, 0]] * vertices[[curr, 1]];
-        }
-
-        Ok(area.abs() / 2.0)
+            .sum()
     }
 
-    /// Compute volume of 3D polyhedron using triangulation
-    fn compute_polyhedron_volume(&self) -> SpatialResult<f64> {
-        if self.vertices.nrows() < 4 {
-            return Ok(0.0);
-        }
+    fn polytope_volume(&self) -> f64 {
+        let all: Vec<usize> = (0..self.vertices.nrows()).collect();
+        let mut simplices = Vec::new();
+        self.triangulate(&all, &mut Vec::new(), &mut simplices);
+        simplices
+            .iter()
+            .filter(|simplex| simplex.len() == self.dim + 1)
+            .map(|simplex| self.simplex_volume(simplex))
+            .sum()
+    }
 
-        // Use triangulation approach: compute convex hull and sum tetrahedron volumes
-        let hull = ConvexHull::new(&self.vertices.view())?;
-        let hull_vertices = hull.vertices();
-
-        if hull_vertices.len() < 4 {
-            return Ok(0.0);
-        }
-
-        // Pick a reference point (first vertex)
-        let reference = self.vertices.row(0);
-        let mut total_volume = 0.0;
-
-        // Sum volumes of tetrahedra formed by reference point and triangular faces
-        for face in &self.faces {
-            if face.len() >= 3 {
-                let v1 = self.vertices.row(face[0]);
-                let v2 = self.vertices.row(face[1]);
-                let v3 = self.vertices.row(face[2]);
-
-                // Compute tetrahedron volume using scalar triple product
-                let a = [
-                    v1[0] - reference[0],
-                    v1[1] - reference[1],
-                    v1[2] - reference[2],
-                ];
-                let b = [
-                    v2[0] - reference[0],
-                    v2[1] - reference[1],
-                    v2[2] - reference[2],
-                ];
-                let c = [
-                    v3[0] - reference[0],
-                    v3[1] - reference[1],
-                    v3[2] - reference[2],
-                ];
-
-                let volume = (a[0] * (b[1] * c[2] - b[2] * c[1])
-                    - a[1] * (b[0] * c[2] - b[2] * c[0])
-                    + a[2] * (b[0] * c[1] - b[1] * c[0]))
-                    .abs()
-                    / 6.0;
-
-                total_volume += volume;
+    /// Splits a face into the pyramids between its first vertex and those of its own facets
+    /// that do not contain this vertex, and these facets in the same way
+    fn triangulate(
+        &self,
+        face: &[usize],
+        apexes: &mut Vec<usize>,
+        simplices: &mut Vec<Vec<usize>>,
+    ) {
+        let Some((&apex, rest)) = face.split_first() else {
+            return;
+        };
+        apexes.push(apex);
+        if rest.is_empty() {
+            simplices.push(apexes.clone());
+        } else {
+            let mut parts: Vec<Vec<usize>> = self
+                .faces
+                .iter()
+                .map(|facet| {
+                    face.iter()
+                        .copied()
+                        .filter(|i| facet.binary_search(i).is_ok())
+                        .collect::<Vec<usize>>()
+                })
+                .filter(|part| !part.is_empty() && part.len() < face.len())
+                .collect();
+            parts.sort_by_key(|part| std::cmp::Reverse(part.len()));
+            let mut facets: Vec<Vec<usize>> = Vec::new();
+            for part in parts {
+                let is_inside =
+                    |facet: &Vec<usize>| part.iter().all(|i| facet.binary_search(i).is_ok());
+                if !facets.iter().any(is_inside) {
+                    facets.push(part);
+                }
+            }
+            for facet in facets.iter().filter(|facet| facet[0] != apex) {
+                self.triangulate(facet, apexes, simplices);
             }
         }
-
-        Ok(total_volume)
+        apexes.pop();
     }
 
-    /// Compute volume for high-dimensional halfspace intersection
-    fn compute_high_dim_volume(&self) -> SpatialResult<f64> {
-        // For high-dimensional halfspace intersections, we can compute the volume
-        // by treating the vertices as a convex polytope and using convex hull algorithms
-
-        if self.vertices.nrows() < self.dim + 1 {
-            // Not enough vertices to form a polytope
-            return Ok(0.0);
+    fn simplex_volume(&self, simplex: &[usize]) -> f64 {
+        let n = self.dim;
+        let mut edges = Array2::from_shape_fn((n, n), |(i, k)| {
+            self.vertices[[simplex[i + 1], k]] - self.vertices[[simplex[0], k]]
+        });
+        let mut volume = 1.0;
+        for k in 0..n {
+            let pivot = (k..n).fold(k, |best, row| {
+                if edges[[row, k]].abs() > edges[[best, k]].abs() {
+                    row
+                } else {
+                    best
+                }
+            });
+            if edges[[pivot, k]] == 0.0 {
+                return 0.0;
+            }
+            for column in k..n {
+                edges.swap([pivot, column], [k, column]);
+            }
+            volume *= edges[[k, k]].abs() / (k + 1) as f64;
+            for row in k + 1..n {
+                let factor = edges[[row, k]] / edges[[k, k]];
+                for column in k..n {
+                    let change = factor * edges[[k, column]];
+                    edges[[row, column]] -= change;
+                }
+            }
         }
-
-        // Create a convex hull from the vertices
-        // The vertices of the halfspace intersection already form a convex polytope
-        let hull = ConvexHull::new(&self.vertices.view())?;
-
-        // Compute and return the volume of this convex polytope
-        hull.volume()
+        volume
     }
+}
+
+/// The rows whose planes contain a facet, each facet only once
+///
+/// The first row is the plane at infinity and does not count.
+fn facet_rows(corners: &[ExtremeRay], infinite: &[ExtremeRay], n_rows: usize) -> Vec<usize> {
+    let rays: Vec<&ExtremeRay> = corners.iter().chain(infinite).collect();
+    let mut rays_of_row = vec![Vec::new(); n_rows];
+    for (id, ray) in rays.iter().enumerate() {
+        for &row in &ray.tight {
+            rays_of_row[row].push(id);
+        }
+    }
+    (1..n_rows)
+        .filter(|&row| {
+            let own = &rays_of_row[row];
+            let Some(&first) = own.first() else {
+                return false;
+            };
+            first < corners.len()
+                && !rays[first].tight.iter().any(|&other| {
+                    let larger = &rays_of_row[other];
+                    other != 0
+                        && other != row
+                        && (larger.len() > own.len() || (larger.len() == own.len() && other < row))
+                        && own.iter().all(|id| larger.binary_search(id).is_ok())
+                })
+        })
+        .collect()
+}
+
+/// Sorts the corners of a convex polygon in space counter-clockwise around the normal
+fn sort_around(polygon: &mut [usize], vertices: &Array2<f64>, normal: &Array1<f64>) {
+    let mut center = [0.0; 3];
+    for &i in polygon.iter() {
+        for k in 0..3 {
+            center[k] += vertices[[i, k]] / polygon.len() as f64;
+        }
+    }
+    let to = |i: usize| [0, 1, 2].map(|k| vertices[[i, k]] - center[k]);
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let Some(&start) = polygon.first() else {
+        return;
+    };
+    let length = normal.iter().fold(0.0f64, |norm, x| norm.hypot(*x));
+    let axis = [0, 1, 2].map(|k| normal[k] / length);
+    let first = to(start);
+    let second = cross(axis, first);
+    let angle = |i: &usize| {
+        let angle = dot(to(*i), second).atan2(dot(to(*i), first));
+        if *i == start {
+            0.0
+        } else if angle < 0.0 {
+            angle + std::f64::consts::TAU
+        } else {
+            angle
+        }
+    };
+    polygon.sort_by(|a, b| angle(a).total_cmp(&angle(b)));
+}
+
+/// The corners of a convex polygon in the plane, counter-clockwise
+fn polygon_order(vertices: &Array2<f64>) -> Array2<f64> {
+    let n = vertices.nrows();
+    let center = vertices.sum_axis(scirs2_core::ndarray::Axis(0)) / n as f64;
+    let angle = |i: &usize| (vertices[[*i, 1]] - center[1]).atan2(vertices[[*i, 0]] - center[0]);
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|a, b| angle(a).total_cmp(&angle(b)));
+    vertices.select(scirs2_core::ndarray::Axis(0), &order)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+    use scirs2_core::ndarray::{arr1, array};
 
     #[test]
     fn test_halfspace_creation() {
@@ -1084,11 +705,15 @@ mod tests {
 
         // These halfspaces have no intersection
         let result = HalfspaceIntersection::new(&halfspaces, None);
-        // This should either fail or return empty intersection
-        if let Ok(intersection) = result {
-            assert!(!intersection.is_feasible())
-        }
-        // Also acceptable if Err
+        assert!(result.is_err());
+
+        let halfspaces = vec![
+            Halfspace::new(arr1(&[-1.0, 0.0, 0.0]), 0.0),
+            Halfspace::new(arr1(&[0.0, -1.0, 0.0]), 0.0),
+            Halfspace::new(arr1(&[0.0, 0.0, -1.0]), 0.0),
+            Halfspace::new(arr1(&[1.0, 1.0, 1.0]), -0.5),
+        ];
+        assert!(HalfspaceIntersection::new(&halfspaces, None).is_err());
     }
 
     #[test]
@@ -1131,5 +756,148 @@ mod tests {
         let invalid_interior = arr1(&[2.0, 2.0]);
         let result2 = HalfspaceIntersection::new(&halfspaces, Some(invalid_interior));
         assert!(result2.is_err());
+    }
+
+    fn cube(dim: usize, corner: f64, side: f64) -> Vec<Halfspace> {
+        (0..dim)
+            .flat_map(|k| {
+                let axis =
+                    |sign: f64| Array1::from_shape_fn(dim, |j| if j == k { sign } else { 0.0 });
+                [
+                    Halfspace::new(axis(-1.0), -corner),
+                    Halfspace::new(axis(1.0), corner + side),
+                ]
+            })
+            .collect()
+    }
+
+    /// Every vertex is in all halfspaces, and every facet on the boundary of one
+    fn check(polytope: &HalfspaceIntersection) {
+        for vertex in polytope.vertices().rows() {
+            for halfspace in polytope.halfspaces() {
+                assert!(halfspace.distance(&vertex).expect("distance") < 1e-9);
+            }
+        }
+        for facet in polytope.faces() {
+            let on_plane = |halfspace: &Halfspace| {
+                facet.iter().all(|i| {
+                    let vertex = polytope.vertices().row(*i);
+                    halfspace.distance(&vertex).expect("distance").abs() < 1e-9
+                })
+            };
+            assert!(polytope.dim() == 2 || polytope.halfspaces().iter().any(on_plane));
+        }
+    }
+
+    #[test]
+    fn cubes_of_every_dimension() {
+        for (corner, side) in [(0.0, 1.0), (-3.0, 2.0), (5.0, 0.5), (1000.0, 1.0)] {
+            for dim in 2..=5 {
+                let halfspaces = cube(dim, corner, side);
+                let inside = Array1::from_elem(dim, corner + side / 3.0);
+                for point in [None, Some(inside)] {
+                    let polytope = HalfspaceIntersection::new(&halfspaces, point).expect("cube");
+                    check(&polytope);
+                    assert!(polytope.is_bounded());
+                    assert_eq!(polytope.num_vertices(), 1 << dim);
+                    assert_eq!(polytope.num_faces(), if dim == 2 { 1 } else { 2 * dim });
+                    let volume = polytope.volume().expect("volume");
+                    assert_relative_eq!(volume, side.powi(dim as i32), max_relative = 1e-9);
+                }
+            }
+        }
+    }
+
+    /// Facets are polygons in order: neighbours have the distance one in the unit cube
+    #[test]
+    fn facets_are_ordered_and_redundant_halfspaces_have_none() {
+        let mut halfspaces = cube(3, 0.0, 1.0);
+        halfspaces.push(Halfspace::new(array![1.0, 1.0, 1.0], 9.0));
+        // Touches one corner, and one plane twice
+        halfspaces.push(Halfspace::new(array![1.0, 1.0, 1.0], 3.0));
+        halfspaces.push(Halfspace::new(array![0.0, 0.0, 4.0], 4.0));
+        halfspaces.push(Halfspace::new(array![0.0, 0.0, 0.0], 1.0));
+        let polytope = HalfspaceIntersection::new(&halfspaces, None).expect("cube");
+        assert_eq!((polytope.num_vertices(), polytope.num_faces()), (8, 6));
+        let vertices = polytope.vertices();
+        for facet in polytope.faces() {
+            assert_eq!(facet.len(), 4);
+            let edge = |a: usize, b: usize| &vertices.row(facet[b]) - &vertices.row(facet[a]);
+            for i in 0..4 {
+                let step = edge(i, (i + 1) % 4);
+                assert_relative_eq!(step.dot(&step), 1.0, epsilon = 1e-12);
+            }
+            let (u, v) = (edge(0, 1), edge(1, 2));
+            let normal = array![
+                u[1] * v[2] - u[2] * v[1],
+                u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0]
+            ];
+            let outwards = &vertices.row(facet[0]) - &array![0.5, 0.5, 0.5];
+            assert!(normal.dot(&outwards) > 0.0);
+        }
+        halfspaces.push(Halfspace::new(array![0.0, 0.0, 0.0], -1.0));
+        assert!(HalfspaceIntersection::new(&halfspaces, None).is_err());
+    }
+
+    /// Planes that touch the unit sphere; numbers and volumes of scipy.spatial
+    #[test]
+    fn planes_around_a_sphere() {
+        for (dim, n, vertices, volume) in [
+            (2, 15, 15, 3.6794850655506766),
+            (3, 12, 20, 10.42678247776212),
+            (3, 60, 116, 4.757236873263396),
+            (3, 400, 796, 4.2805849560092755),
+            (4, 25, 109, 94.85353074850289),
+            (5, 24, 246, 550.3386951057164),
+        ] {
+            let halfspaces: Vec<Halfspace> = (0..n)
+                .map(|i| {
+                    let normal = Array1::from_shape_fn(dim, |k| {
+                        ((i * i + 3 * i * (k + 1)) as f64 * 0.7 + (k * k) as f64).sin()
+                    });
+                    let norm = normal.dot(&normal).sqrt();
+                    Halfspace::new(normal, norm)
+                })
+                .collect();
+            let polytope = HalfspaceIntersection::new(&halfspaces, None).expect("polytope");
+            check(&polytope);
+            assert!(polytope.is_bounded());
+            assert_eq!(polytope.num_vertices(), vertices);
+            let result = polytope.volume().expect("volume");
+            assert_relative_eq!(result, volume, max_relative = 1e-9);
+        }
+    }
+
+    #[test]
+    fn unbounded_and_flat_intersections() {
+        // The octant x, y, z ≥ 0 without its corner
+        let mut halfspaces: Vec<Halfspace> = cube(3, 0.0, 1.0).into_iter().step_by(2).collect();
+        halfspaces.push(Halfspace::new(array![-1.0, -1.0, -1.0], -1.0));
+        let polytope = HalfspaceIntersection::new(&halfspaces, None).expect("octant");
+        check(&polytope);
+        assert!(!polytope.is_bounded() && polytope.volume().is_err());
+        assert_eq!((polytope.num_vertices(), polytope.num_faces()), (3, 4));
+
+        // Bounded in no direction, though every coordinate has a limit on both sides
+        let wedge = [
+            Halfspace::new(array![1.0, -1.0], 0.0),
+            Halfspace::new(array![-2.0, 1.0], 0.0),
+        ];
+        let wedge = HalfspaceIntersection::new(&wedge, None).expect("wedge");
+        assert!(!wedge.is_bounded() && wedge.num_vertices() == 1);
+
+        let mut square = cube(3, 0.0, 1.0);
+        square[1] = Halfspace::new(array![1.0, 0.0, 0.0], 0.0);
+        let square = HalfspaceIntersection::new(&square, None).expect("square");
+        assert_eq!((square.num_vertices(), square.num_faces()), (4, 1));
+        assert_eq!(square.volume().expect("volume"), 0.0);
+
+        let slab = cube(3, 0.0, 1.0);
+        assert!(HalfspaceIntersection::new(&slab[..2], None).is_err());
+        assert!(
+            HalfspaceIntersection::new(&[Halfspace::new(array![f64::NAN, 1.0], 1.0)], None)
+                .is_err()
+        );
     }
 }

@@ -4,19 +4,17 @@
 //! SphericalVoronoi. It computes Voronoi diagrams on the surface of a sphere.
 //!
 //! The Voronoi diagram is calculated from input points on the surface of the sphere.
-//! The algorithm calculates the convex hull of the input points (which is equivalent
-//! to their Delaunay triangulation on the sphere), and then determines the Voronoi
-//! vertices by calculating the circumcenters of those triangulations on the sphere.
+//! The algorithm calculates the convex hull of the input points, which is equivalent
+//! to their Delaunay triangulation on the sphere. The Voronoi vertices are the points of the
+//! sphere in the direction of the outward normals of its facets.
 
-use crate::delaunay::Delaunay;
 use crate::error::{SpatialError, SpatialResult};
-use num_traits::Float;
-use scirs2_core::ndarray::{Array1, Array2, ArrayBase, ArrayView1, ArrayView2, Dim};
-use std::f64::consts::PI;
+use crate::extreme_rays::extreme_rays;
+use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 use std::fmt;
 
-/// Type alias for the return value of compute_voronoi_diagram
-type VoronoiDiagramResult = (Array2<f64>, Vec<Vec<usize>>, Array2<f64>);
+/// Vertices, regions, circumcenters and simplices
+type VoronoiDiagramResult = (Array2<f64>, Vec<Vec<usize>>, Array2<f64>, Vec<Vec<usize>>);
 
 /// SphericalVoronoi calculates a Voronoi diagram on the surface of a sphere.
 ///
@@ -100,7 +98,7 @@ impl SphericalVoronoi {
     /// # Arguments
     ///
     /// * `points` - Coordinates of points from which to construct the diagram.
-    ///   These points should be on the surface of the sphere.
+    ///   These points should be on the surface of a sphere in the three-dimensional space.
     /// * `radius` - Radius of the sphere.
     /// * `center` - Center of the sphere. If None, the origin will be used.
     /// * `threshold` - Threshold for detecting duplicate points and mismatches
@@ -123,6 +121,14 @@ impl SphericalVoronoi {
         }
 
         let dim = points.ncols();
+        if dim != 3 {
+            return Err(SpatialError::DimensionError(format!(
+                "SphericalVoronoi is only supported for 3D spheres, got points with {dim} coordinates"
+            )));
+        }
+        if points.iter().any(|x| !x.is_finite()) {
+            return Err(SpatialError::ValueError("Points must be finite".into()));
+        }
 
         // Initialize center
         let center = match center {
@@ -162,13 +168,8 @@ impl SphericalVoronoi {
             ));
         }
 
-        // Compute Delaunay triangulation of the points on the sphere
-        let delaunay = Delaunay::new(&points_array)?;
-        let simplices = delaunay.simplices().to_vec();
-
-        // Calculate circumcenters (Voronoi vertices) and regions
-        let (vertices, regions, circumcenters) =
-            Self::compute_voronoi_diagram(&points_array, &center, radius, &simplices)?;
+        let (vertices, regions, circumcenters, simplices) =
+            Self::compute_voronoi_diagram(&points_array, &center, radius)?;
 
         Ok(SphericalVoronoi {
             points: points_array,
@@ -261,51 +262,25 @@ impl SphericalVoronoi {
 
         let mut areas = Vec::with_capacity(self.regions.len());
 
-        for region in &self.regions {
-            let n_verts = region.len();
-            if n_verts < 3 {
-                return Err(SpatialError::ValueError(
-                    "Cannot calculate area for region with fewer than 3 vertices".into(),
-                ));
-            }
-
-            // Calculate the sum of angles in spherical polygon using spherical excess formula
-            let mut area = 0.0;
-
-            for i in 0..n_verts {
-                let i_prev = (i + n_verts - 1) % n_verts;
-                let i_next = (i + 1) % n_verts;
-
-                let v1 = self.vertices.row(region[i_prev]).to_owned();
-                let v2 = self.vertices.row(region[i]).to_owned();
-                let v3 = self.vertices.row(region[i_next]).to_owned();
-
-                // Convert to unit vectors
-                let v1_unit = &v1 - &self.center;
-                let v2_unit = &v2 - &self.center;
-                let v3_unit = &v3 - &self.center;
-
-                let v1_norm = norm(&v1_unit);
-                let v2_norm = norm(&v2_unit);
-                let v3_norm = norm(&v3_unit);
-
-                let v1_unit = v1_unit / v1_norm;
-                let v2_unit = v2_unit / v2_norm;
-                let v3_unit = v3_unit / v3_norm;
-
-                // Calculate the angle between vectors using the formula for spherical triangles
-                let angle =
-                    Self::calculate_solid_angle(&[v1_unit.view(), v2_unit.view(), v3_unit.view()]);
-                area += angle;
-            }
-
-            // Adjust by removing (n-2)*pi due to spherical excess formula
-            area -= (n_verts as f64 - 2.0) * PI;
-
-            // Area on a sphere with radius r is r² * (spherical excess)
-            area *= self.radius * self.radius;
-
-            areas.push(area);
+        let direction = |point: ArrayView1<f64>| {
+            let vector = &point - &self.center;
+            let length = norm(&vector);
+            vector / length
+        };
+        for (region, point) in self.regions.iter().zip(self.points.rows()) {
+            // The region is the union of the triangles between the generator and its edges
+            let generator = direction(point);
+            let corners: Vec<Array1<f64>> = region
+                .iter()
+                .map(|vertex| direction(self.vertices.row(*vertex)))
+                .collect();
+            let solid_angle: f64 = (0..corners.len())
+                .map(|i| {
+                    let next = &corners[(i + 1) % corners.len()];
+                    Self::calculate_solid_angle(&[generator.view(), corners[i].view(), next.view()])
+                })
+                .sum();
+            areas.push(solid_angle * self.radius * self.radius);
         }
 
         // Store the areas
@@ -351,54 +326,6 @@ impl SphericalVoronoi {
             )));
         }
 
-        // Special case for 3D sphere (most common case)
-        if self.dim == 3 {
-            return self.geodesic_distance_3d(point1, point2);
-        }
-
-        // For other dimensions, use the general formula
-
-        // Convert points to vectors from center
-        let v1 = point1.to_owned() - &self.center;
-        let v2 = point2.to_owned() - &self.center;
-
-        // Normalize to unit vectors
-        let v1_norm = norm(&v1);
-        let v2_norm = norm(&v2);
-
-        if v1_norm < 1e-10 || v2_norm < 1e-10 {
-            return Err(SpatialError::ComputationError(
-                "Points too close to center for accurate geodesic distance calculation".into(),
-            ));
-        }
-
-        let v1_unit = v1 / v1_norm;
-        let v2_unit = v2 / v2_norm;
-
-        // Calculate dot product
-        let dot_product = dot(&v1_unit, &v2_unit);
-
-        // Clamp to [-1, 1] to handle numerical errors
-        let dot_clamped = dot_product.clamp(-1.0, 1.0);
-
-        // Calculate angular distance (in radians)
-        let angular_distance = dot_clamped.acos();
-
-        // Convert to geodesic distance on the surface
-        let distance = angular_distance * self.radius;
-
-        Ok(distance)
-    }
-
-    /// Calculate the geodesic distance between two points on a 3D sphere.
-    ///
-    /// This is an optimized version for the common 3D case, using the
-    /// haversine formula for better numerical stability.
-    fn geodesic_distance_3d(
-        &self,
-        point1: &ArrayView1<f64>,
-        point2: &ArrayView1<f64>,
-    ) -> SpatialResult<f64> {
         // Convert points to unit vectors (relative to center)
         let v1 = point1.to_owned() - &self.center;
         let v2 = point2.to_owned() - &self.center;
@@ -417,27 +344,12 @@ impl SphericalVoronoi {
         let v2_unit = v2 / v2_norm;
 
         // Calculate dot product and cross product
-        let dot_product = dot(&v1_unit, &v2_unit);
+        let dot_product = v1_unit.dot(&v2_unit);
         let cross_product = cross_3d(&v1_unit, &v2_unit);
         let cross_norm = norm(&cross_product);
 
-        // Use the haversine formula for better numerical stability
-        let angular_distance = 2.0 * (0.5 * cross_norm).asin();
-
-        // Alternatively, use atan2 for even better numerical stability
-        let angular_distance_alt = (cross_norm).atan2(dot_product);
-
-        // Choose the more stable result (usually atan2 is better for small angles)
-        let angular_distance = if angular_distance.is_nan() || angular_distance.abs() < 1e-10 {
-            angular_distance_alt
-        } else {
-            angular_distance
-        };
-
-        // Convert to geodesic distance on the surface
-        let distance = angular_distance.abs() * self.radius;
-
-        Ok(distance)
+        // Accurate for every angle, unlike the arc sine and the arc cosine
+        Ok(cross_norm.atan2(dot_product) * self.radius)
     }
 
     /// Calculate geodesic distances from a point to all generators.
@@ -500,48 +412,29 @@ impl SphericalVoronoi {
 
     // Private helper methods
 
-    /// Computes the numerical rank of a matrix.
+    /// Dimension of the smallest flat with a distance of at most `tol` from all points
     fn compute_rank(points: &ArrayView2<'_, f64>, tol: f64) -> SpatialResult<usize> {
         if points.is_empty() {
             return Err(SpatialError::ValueError("Empty _points array".into()));
         }
-
-        // Subtract the first point from all _points to center the data
-        let npoints = points.nrows();
-        let ndim = points.ncols();
-        let mut centered = Array2::zeros((npoints, ndim));
-
-        let first_point = points.row(0);
-        for i in 0..npoints {
-            let row = points.row(i);
-            for j in 0..ndim {
-                centered[[i, j]] = row[j] - first_point[j];
+        let mut rests = points - &points.row(0);
+        for rank in 0..points.ncols() {
+            let lengths = rests.map_axis(Axis(1), |rest| rest.dot(&rest).sqrt());
+            let (farthest, length) =
+                lengths.iter().enumerate().fold(
+                    (0, 0.0),
+                    |best, (i, l)| if *l > best.1 { (i, *l) } else { best },
+                );
+            if length <= tol {
+                return Ok(rank);
+            }
+            let axis = &rests.row(farthest) / length;
+            for mut rest in rests.rows_mut() {
+                let along = rest.dot(&axis);
+                rest.scaled_add(-along, &axis);
             }
         }
-
-        // Simple rank computation - count linearly independent columns
-        // This is a basic implementation; in practice, you'd use SVD
-        let eps = tol.max(1e-12);
-
-        // For simplicity, approximate rank as min(npoints-1, ndim)
-        // In a more sophisticated implementation, we'd perform SVD or QR decomposition
-        let mut rank = (npoints - 1).min(ndim);
-
-        // Apply tolerance check - if all _points are nearly identical, rank is 0
-        let mut max_distance = 0.0;
-        for i in 1..npoints {
-            let distance: f64 = (0..ndim)
-                .map(|j| centered[[i, j]].powi(2))
-                .sum::<f64>()
-                .sqrt();
-            max_distance = max_distance.max(distance);
-        }
-
-        if max_distance < eps {
-            rank = 0;
-        }
-
-        Ok(rank)
+        Ok(points.ncols())
     }
 
     /// Checks if there are duplicate points in the input.
@@ -601,247 +494,72 @@ impl SphericalVoronoi {
     }
 
     /// Computes the Voronoi diagram on the sphere.
+    ///
+    /// The planes n·x = h with all generators x on the side n·x ≤ h form a cone of pairs (h, n),
+    /// the extreme rays of which are the facets of the convex hull. The normal of a facet points
+    /// to the center of the empty circle through its generators, which is a Voronoi vertex.
     fn compute_voronoi_diagram(
         points: &Array2<f64>,
         center: &Array1<f64>,
         radius: f64,
-        simplices: &[Vec<usize>],
     ) -> SpatialResult<VoronoiDiagramResult> {
-        let npoints = points.nrows();
-        let dim = points.ncols();
+        let directions: Vec<Array1<f64>> = points
+            .rows()
+            .into_iter()
+            .map(|point| {
+                let vector = &point - center;
+                let length = norm(&vector);
+                vector / length
+            })
+            .collect();
+        let rows: Vec<Vec<f64>> = directions
+            .iter()
+            .map(|direction| vec![1.0, -direction[0], -direction[1], -direction[2]])
+            .collect();
+        let facets = extreme_rays(&rows).ok_or_else(|| {
+            SpatialError::ComputationError("All generators are on one circle".into())
+        })?;
 
-        // For each simplex, compute the circumcenter, which becomes a Voronoi vertex
-        // The circumcenter on a sphere is the center of the spherical cap
-        // We'll store vertices and track unique ones
-        let mut vertices_vec: Vec<Array1<f64>> = Vec::new();
-        let mut all_circumcenters = Vec::with_capacity(simplices.len());
-        let mut simplex_to_vertex = Vec::with_capacity(simplices.len());
+        let mut vertices = Array2::zeros((facets.len(), 3));
+        let mut regions = vec![Vec::new(); points.nrows()];
+        let mut simplices = Vec::new();
+        let mut simplex_vertices = Vec::new();
+        for (index, facet) in facets.iter().enumerate() {
+            let normal = Array1::from(facet.direction[1..].to_vec());
+            let length = norm(&normal);
+            let normal = normal / length;
+            vertices
+                .row_mut(index)
+                .assign(&(center + &(&normal * radius)));
 
-        for simplex in simplices.iter() {
-            // Get the points forming this simplex
-            let mut simplex_points = Vec::with_capacity(dim + 1);
-            for &idx in simplex {
-                simplex_points.push(points.row(idx).to_owned());
-            }
-
-            // Calculate the circumcenter of this simplex on the sphere
-            let circumcenter =
-                match Self::calculate_spherical_circumcenter(&simplex_points, center, radius) {
-                    Ok(c) => c,
-                    Err(_) => {
-                        // Skip degenerate simplices
-                        simplex_to_vertex.push(None);
-                        continue;
-                    }
-                };
-
-            // Store the circumcenter
-            all_circumcenters.push(circumcenter.clone());
-
-            // Check if this vertex already exists (within tolerance)
-            let mut found_idx = None;
-            for (idx, existing_vertex) in vertices_vec.iter().enumerate() {
-                let mut dist_sq = 0.0;
-                for j in 0..dim {
-                    dist_sq += (circumcenter[j] - existing_vertex[j]).powi(2);
+            // Generators around the circle; more than three of them make several triangles
+            let first = facet.tight[0];
+            let second = cross_3d(&normal, &directions[first]);
+            let angle = |generator: &usize| {
+                if *generator == first {
+                    return 0.0;
                 }
-                if dist_sq.sqrt() < 1e-10 * radius {
-                    found_idx = Some(idx);
-                    break;
+                let direction = &directions[*generator];
+                let along = direction - &(&normal * normal.dot(direction));
+                let angle = direction.dot(&second).atan2(along.dot(&directions[first]));
+                if angle < 0.0 {
+                    angle + std::f64::consts::TAU
+                } else {
+                    angle
                 }
-            }
-
-            let vertex_idx = if let Some(idx) = found_idx {
-                idx
-            } else {
-                vertices_vec.push(circumcenter.clone());
-                vertices_vec.len() - 1
             };
-
-            simplex_to_vertex.push(Some(vertex_idx));
-        }
-
-        // Convert vector of vertices to Array2
-        let n_vertices = vertices_vec.len();
-        let mut vertices_array = Array2::zeros((n_vertices, dim));
-        for (i, vert) in vertices_vec.iter().enumerate() {
-            for j in 0..dim {
-                vertices_array[[i, j]] = vert[j];
+            let mut circle = facet.tight.clone();
+            circle.sort_by(|a, b| angle(a).total_cmp(&angle(b)));
+            for &generator in &circle {
+                regions[generator].push(index);
+            }
+            for edge in circle[1..].windows(2) {
+                simplices.push(vec![first, edge[0], edge[1]]);
+                simplex_vertices.push(index);
             }
         }
-
-        // Create circumcenters array
-        let mut circumcenters = Array2::zeros((simplices.len(), dim));
-        for (i, circ) in all_circumcenters.iter().enumerate() {
-            for j in 0..dim {
-                circumcenters[[i, j]] = circ[j];
-            }
-        }
-
-        // For each input point, find all simplices it belongs to
-        // The corresponding circumcenters form the Voronoi region
-        let mut regions = vec![Vec::new(); npoints];
-
-        for (simplex_idx, simplex) in simplices.iter().enumerate() {
-            if let Some(Some(vertex_idx)) = simplex_to_vertex.get(simplex_idx) {
-                // Add this vertex to the region of each point in the simplex
-                for &point_idx in simplex {
-                    if !regions[point_idx].contains(vertex_idx) {
-                        regions[point_idx].push(*vertex_idx);
-                    }
-                }
-            }
-        }
-
-        Ok((vertices_array, regions, circumcenters))
-    }
-
-    /// Calculate the spherical distance between two points on a sphere
-    fn spherical_distance(p1: &Array1<f64>, p2: &Array1<f64>, radius: f64) -> f64 {
-        // Normalize vectors to unit sphere
-        let u1 = p1 / norm(p1);
-        let u2 = p2 / norm(p2);
-
-        // Calculate the dot product, clamped to [-1, 1] to avoid numerical errors
-        let dot = (u1.dot(&u2)).clamp(-1.0, 1.0);
-
-        // The spherical distance is radius * arccos(dot_product)
-        radius * dot.acos()
-    }
-
-    /// Calculates the circumcenter of a simplex on the sphere.
-    ///
-    /// For a spherical triangle, the circumcenter is the point that is equidistant
-    /// (in spherical distance) from all vertices of the triangle.
-    fn calculate_spherical_circumcenter(
-        simplex_points: &[Array1<f64>],
-        center: &Array1<f64>,
-        radius: f64,
-    ) -> SpatialResult<Array1<f64>> {
-        if simplex_points.len() < 3 {
-            return Err(SpatialError::ValueError(
-                "Need at least 3 _points to determine a spherical circumcenter".into(),
-            ));
-        }
-
-        let dim = simplex_points[0].len();
-        if dim != 3 {
-            return Err(SpatialError::ValueError(
-                "Spherical circumcenter calculation only supported for 3D".into(),
-            ));
-        }
-
-        // Use the first three _points to define the triangle
-        let p1 = &simplex_points[0] - center;
-        let p2 = &simplex_points[1] - center;
-        let p3 = &simplex_points[2] - center;
-
-        // Normalize _points to unit sphere (relative to center)
-        let a = &p1 / norm(&p1) * radius;
-        let b = &p2 / norm(&p2) * radius;
-        let c = &p3 / norm(&p3) * radius;
-
-        // Check for degeneracy - _points are collinear or too close
-        let ab = &b - &a;
-        let ac = &c - &a;
-        let normal = cross_3d(&ab, &ac);
-        let normal_norm = norm(&normal);
-
-        if normal_norm < 1e-12 * radius {
-            return Err(SpatialError::ComputationError(
-                "Degenerate simplex: _points are nearly collinear".into(),
-            ));
-        }
-
-        // Use the improved spherical circumcenter algorithm
-        // The circumcenter of a spherical triangle can be found using the fact that
-        // it lies at the intersection of great circles perpendicular to the sides
-
-        // Method: Use the dual of the spherical triangle
-        // The circumcenter is the pole of the great circle containing the triangle
-        let circumcenter = Self::compute_spherical_circumcenter_dual(&a, &b, &c, center, radius)?;
-
-        Ok(circumcenter)
-    }
-
-    /// Helper function to compute spherical circumcenter using the dual method
-    fn compute_spherical_circumcenter_dual(
-        a: &Array1<f64>,
-        b: &Array1<f64>,
-        c: &Array1<f64>,
-        center: &Array1<f64>,
-        radius: f64,
-    ) -> SpatialResult<Array1<f64>> {
-        // Convert to unit vectors from center
-        let u1 = a / norm(a);
-        let u2 = b / norm(b);
-        let u3 = c / norm(c);
-
-        // Compute normals to great circles formed by pairs of points
-        let n1 = cross_3d(&u1, &u2); // Normal to great circle through u1, u2
-        let n2 = cross_3d(&u2, &u3); // Normal to great circle through u2, u3
-
-        // The circumcenter is at the intersection of the great circles
-        // perpendicular to the sides of the triangle
-        let perpendicular_to_side1 = cross_3d(&n1, &u1); // Perpendicular to side u1-u2
-        let perpendicular_to_side2 = cross_3d(&n2, &u2); // Perpendicular to side u2-u3
-
-        // Find intersection of these two great circles
-        let circumcenter_direction = cross_3d(&perpendicular_to_side1, &perpendicular_to_side2);
-        let circumcenter_norm = norm(&circumcenter_direction);
-
-        if circumcenter_norm < 1e-12 {
-            // Try alternative method: use the normal to the triangle plane
-            let triangle_normal = cross_3d(&(&u2 - &u1), &(&u3 - &u1));
-            let triangle_normal_norm = norm(&triangle_normal);
-
-            if triangle_normal_norm < 1e-12 {
-                return Err(SpatialError::ComputationError(
-                    "Cannot compute circumcenter: degenerate configuration".into(),
-                ));
-            }
-
-            // Use the triangle normal (or its negative) as circumcenter direction
-            let normalized_normal = &triangle_normal / triangle_normal_norm;
-            let circumcenter = center + (radius * &normalized_normal);
-
-            // Check if this point is equidistant from the three vertices
-            // If not, try the antipodal point
-            let dist1 = Self::spherical_distance(&circumcenter, &(center + a), radius);
-            let dist2 = Self::spherical_distance(&circumcenter, &(center + b), radius);
-            let dist3 = Self::spherical_distance(&circumcenter, &(center + c), radius);
-
-            if (dist1 - dist2).abs() > 1e-8 || (dist1 - dist3).abs() > 1e-8 {
-                // Try antipodal point
-                let antipodal = center - (radius * &normalized_normal);
-                return Ok(antipodal);
-            }
-
-            return Ok(circumcenter);
-        }
-
-        // Normalize and scale to sphere
-        let circumcenter_unit = &circumcenter_direction / circumcenter_norm;
-        let circumcenter = center + (radius * &circumcenter_unit);
-
-        // Verify the circumcenter is equidistant from all three points
-        let dist1 = Self::spherical_distance(&circumcenter, &(center + a), radius);
-        let dist2 = Self::spherical_distance(&circumcenter, &(center + b), radius);
-        let dist3 = Self::spherical_distance(&circumcenter, &(center + c), radius);
-
-        // If distances are not equal, try the antipodal point
-        if (dist1 - dist2).abs() > 1e-6 || (dist1 - dist3).abs() > 1e-6 {
-            let antipodal = center - (radius * &circumcenter_unit);
-            let dist1_ant = Self::spherical_distance(&antipodal, &(center + a), radius);
-            let dist2_ant = Self::spherical_distance(&antipodal, &(center + b), radius);
-            let dist3_ant = Self::spherical_distance(&antipodal, &(center + c), radius);
-
-            if (dist1_ant - dist2_ant).abs() < 1e-6 && (dist1_ant - dist3_ant).abs() < 1e-6 {
-                return Ok(antipodal);
-            }
-        }
-
-        Ok(circumcenter)
+        let circumcenters = vertices.select(Axis(0), &simplex_vertices);
+        Ok((vertices, regions, circumcenters, simplices))
     }
 
     /// Sorts the vertices of a region counterclockwise around the generator point.
@@ -869,29 +587,13 @@ impl SphericalVoronoi {
 
         let gen_unit = gen_vec / gen_vec_norm;
 
-        // Find a reference direction perpendicular to the generator
-        let ref_dir = if self.dim == 3 {
-            // For 3D, we can use cross product to find perpendicular vector
-            let temp_vec = if gen_unit[0].abs() < 0.9 {
-                Array1::from_vec(vec![1.0, 0.0, 0.0])
-            } else {
-                Array1::from_vec(vec![0.0, 1.0, 0.0])
-            };
-
-            let cross = cross_3d(&gen_unit, &temp_vec);
-            let cross_norm = norm(&cross);
-
-            if cross_norm < 1e-10 {
-                return Err(SpatialError::ComputationError(
-                    "Could not find reference direction".into(),
-                ));
-            }
-
-            cross / cross_norm
+        let temp_vec = if gen_unit[0].abs() < 0.9 {
+            Array1::from_vec(vec![1.0, 0.0, 0.0])
         } else {
-            // For high dimensions, use Gram-Schmidt to find orthogonal vector
-            Self::find_orthogonal_vector(&gen_unit)?
+            Array1::from_vec(vec![0.0, 1.0, 0.0])
         };
+        let ref_dir = cross_3d(&gen_unit, &temp_vec);
+        let ref_dir = &ref_dir / norm(&ref_dir);
 
         // Calculate angles for sorting
         let mut vertex_angles = Vec::with_capacity(n_verts);
@@ -903,7 +605,7 @@ impl SphericalVoronoi {
             let vert_unit = vert_vec / vert_vec_norm;
 
             // Project vertex onto plane perpendicular to generator
-            let proj = &vert_unit - &gen_unit * dot(&vert_unit, &gen_unit);
+            let proj = &vert_unit - &gen_unit * vert_unit.dot(&gen_unit);
             let proj_norm = norm(&proj);
 
             if proj_norm < 1e-10 {
@@ -915,8 +617,8 @@ impl SphericalVoronoi {
             let proj_unit = proj / proj_norm;
 
             // Calculate angle from reference direction
-            let cos_angle = dot(&proj_unit, &ref_dir);
-            let sin_angle = dot(&cross_3d(&ref_dir, &proj_unit), &gen_unit);
+            let cos_angle = proj_unit.dot(&ref_dir);
+            let sin_angle = cross_3d(&ref_dir, &proj_unit).dot(&gen_unit);
             let angle = sin_angle.atan2(cos_angle);
 
             vertex_angles.push((vert_idx, angle));
@@ -935,398 +637,27 @@ impl SphericalVoronoi {
 
     /// Calculates the solid angle subtended by a triangle.
     fn calculate_solid_angle(vectors: &[ArrayView1<f64>; 3]) -> f64 {
-        // Create owned arrays from views to ensure proper operations
-        let a = vectors[0].to_owned();
-        let b = vectors[1].to_owned();
-        let c = vectors[2].to_owned();
-
-        // This implements the formula of Van Oosterom and Strackee
-        let numerator = determinant_3d(&a.view(), &b.view(), &c.view());
-
-        let denominator =
-            1.0 + dot(&a.view(), &b.view()) + dot(&b.view(), &c.view()) + dot(&c.view(), &a.view());
-
-        2.0 * (numerator / denominator).atan()
-    }
-
-    /// Compute matrix rank using proper SVD approach
-    #[allow(dead_code)]
-    fn compute_rank_svd(matrix: &Array2<f64>, tol: f64) -> SpatialResult<usize> {
-        let (nrows, ncols) = matrix.dim();
-        if nrows == 0 || ncols == 0 {
-            return Ok(0);
-        }
-
-        // For small matrices, use QR decomposition approach
-        if nrows <= 10 && ncols <= 10 {
-            return Self::compute_rank_qr(matrix, tol);
-        }
-
-        // For larger matrices, use iterative approach with column norms
-        // This is more computationally efficient than full SVD
-        let mut rank = 0;
-        let mut remaining_matrix = matrix.clone();
-
-        for _ in 0..ncols.min(nrows) {
-            // Find the column with maximum norm
-            let mut max_norm = 0.0;
-            let mut max_col = 0;
-
-            for j in 0..remaining_matrix.ncols() {
-                let col = remaining_matrix.column(j);
-                let norm_sq: f64 = col.iter().map(|&x| x * x).sum();
-                if norm_sq > max_norm {
-                    max_norm = norm_sq;
-                    max_col = j;
-                }
-            }
-
-            let max_norm = max_norm.sqrt();
-            if max_norm < tol {
-                break; // Remaining columns are linearly dependent
-            }
-
-            rank += 1;
-
-            // Perform Gram-Schmidt orthogonalization
-            let pivot_col = remaining_matrix.column(max_col).to_owned();
-            let pivot_unit = &pivot_col / max_norm;
-
-            // Update remaining matrix by removing component in direction of pivot
-            for j in 0..remaining_matrix.ncols() {
-                if j != max_col {
-                    let col = remaining_matrix.column(j).to_owned();
-                    let projection = dot(&col, &pivot_unit);
-                    let orthogonal = col - projection * &pivot_unit;
-
-                    for i in 0..remaining_matrix.nrows() {
-                        remaining_matrix[[i, j]] = orthogonal[i];
-                    }
-                }
-            }
-
-            // Remove the pivot column for next iteration (conceptually)
-            if max_col < remaining_matrix.ncols() - 1 {
-                // Set pivot column to zero to ignore it in future iterations
-                for i in 0..remaining_matrix.nrows() {
-                    remaining_matrix[[i, max_col]] = 0.0;
-                }
-            }
-        }
-
-        Ok(rank)
-    }
-
-    /// Compute matrix rank using QR decomposition for small matrices
-    #[allow(dead_code)]
-    fn compute_rank_qr(matrix: &Array2<f64>, tol: f64) -> SpatialResult<usize> {
-        let (nrows, ncols) = matrix.dim();
-        let mut working_matrix = matrix.clone();
-        let mut rank = 0;
-
-        for col in 0..ncols.min(nrows) {
-            // Find the pivot element
-            let mut max_val = 0.0;
-            let mut max_row = col;
-
-            for row in col..nrows {
-                let val = working_matrix[[row, col]].abs();
-                if val > max_val {
-                    max_val = val;
-                    max_row = row;
-                }
-            }
-
-            if max_val < tol {
-                continue; // Column is essentially zero
-            }
-
-            // Swap rows if needed
-            if max_row != col {
-                for j in 0..ncols {
-                    let temp = working_matrix[[col, j]];
-                    working_matrix[[col, j]] = working_matrix[[max_row, j]];
-                    working_matrix[[max_row, j]] = temp;
-                }
-            }
-
-            rank += 1;
-
-            // Eliminate below the pivot
-            let pivot = working_matrix[[col, col]];
-            for row in (col + 1)..nrows {
-                let factor = working_matrix[[row, col]] / pivot;
-                for j in col..ncols {
-                    working_matrix[[row, j]] -= factor * working_matrix[[col, j]];
-                }
-            }
-        }
-
-        Ok(rank)
-    }
-
-    /// Find an orthogonal vector to the given vector using Gram-Schmidt process
-    fn find_orthogonal_vector(vector: &Array1<f64>) -> SpatialResult<Array1<f64>> {
-        let dim = vector.len();
-        if dim < 2 {
-            return Err(SpatialError::ValueError(
-                "Vector dimension must be at least 2".into(),
-            ));
-        }
-
-        // Start with a standard basis _vector that's not parallel to the input
-        let mut candidate = Array1::zeros(dim);
-
-        // Find the dimension with the smallest absolute component
-        let mut min_abs = f64::MAX;
-        let mut min_idx = 0;
-        for (i, &val) in vector.iter().enumerate() {
-            let abs_val = val.abs();
-            if abs_val < min_abs {
-                min_abs = abs_val;
-                min_idx = i;
-            }
-        }
-
-        // Set the candidate _vector to the standard basis _vector for that dimension
-        candidate[min_idx] = 1.0;
-
-        // Apply Gram-Schmidt to get an orthogonal _vector
-        let projection = dot(&candidate, vector);
-        let orthogonal = candidate.clone() - projection * vector;
-
-        // Normalize the result
-        let norm_val = norm(&orthogonal);
-        if norm_val < 1e-12 {
-            // If still too small, try a different basis _vector
-            candidate.fill(0.0);
-            let next_idx = (min_idx + 1) % dim;
-            candidate[next_idx] = 1.0;
-
-            let projection = dot(&candidate, vector);
-            let orthogonal = candidate.clone() - projection * vector;
-            let norm_val = norm(&orthogonal);
-
-            if norm_val < 1e-12 {
-                return Err(SpatialError::ComputationError(
-                    "Could not find orthogonal _vector".into(),
-                ));
-            }
-
-            return Ok(orthogonal / norm_val);
-        }
-
-        Ok(orthogonal / norm_val)
+        // Formula of Van Oosterom and Strackee; for more than a hemisphere the denominator is
+        // negative
+        let [a, b, c] = vectors.each_ref().map(|vector| vector.to_owned());
+        let numerator = a.dot(&cross_3d(&b, &c));
+        let denominator = 1.0 + a.dot(&b) + b.dot(&c) + c.dot(&a);
+        2.0 * numerator.atan2(denominator)
     }
 }
-
-// Helper functions
 
 /// Computes the Euclidean norm of a vector.
-#[allow(dead_code)]
-fn norm<T: Float>(v: &Array1<T>) -> T {
-    v.iter()
-        .map(|&x| x * x)
-        .fold(T::zero(), |acc, x| acc + x)
-        .sqrt()
-}
-
-/// Computes the dot product of two vectors.
-#[allow(dead_code)]
-fn dot<T: Float, S1, S2>(
-    a: &ArrayBase<S1, Dim<[usize; 1]>>,
-    b: &ArrayBase<S2, Dim<[usize; 1]>>,
-) -> T
-where
-    S1: scirs2_core::ndarray::Data<Elem = T>,
-    S2: scirs2_core::ndarray::Data<Elem = T>,
-{
-    a.iter()
-        .zip(b.iter())
-        .map(|(&x, &y)| x * y)
-        .fold(T::zero(), |acc, x| acc + x)
-}
-
-/// Computes the cross product of three vectors to give a normal vector.
-#[allow(dead_code)]
-fn cross_product<T, S1, S2, S3>(
-    a: &ArrayBase<S1, Dim<[usize; 1]>>,
-    b: &ArrayBase<S2, Dim<[usize; 1]>>,
-    c: &ArrayBase<S3, Dim<[usize; 1]>>,
-) -> Array1<T>
-where
-    T: Float + std::ops::Sub<Output = T> + std::ops::Mul<Output = T>,
-    S1: scirs2_core::ndarray::Data<Elem = T>,
-    S2: scirs2_core::ndarray::Data<Elem = T>,
-    S3: scirs2_core::ndarray::Data<Elem = T>,
-{
-    let dim = a.len();
-    assert_eq!(dim, b.len());
-    assert_eq!(dim, c.len());
-
-    // For 3D vectors, compute the normal using the cross product
-    if dim == 3 {
-        let ab = Array1::from_vec(vec![
-            a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0],
-        ]);
-
-        let ac = Array1::from_vec(vec![
-            a[1] * c[2] - a[2] * c[1],
-            a[2] * c[0] - a[0] * c[2],
-            a[0] * c[1] - a[1] * c[0],
-        ]);
-
-        let bc = Array1::from_vec(vec![
-            b[1] * c[2] - b[2] * c[1],
-            b[2] * c[0] - b[0] * c[2],
-            b[0] * c[1] - b[1] * c[0],
-        ]);
-
-        // Return the sum as an approximation of the normal
-        ab + ac + bc
-    } else {
-        // For high dimensions, use generalized hyperplane normal computation
-        compute_hyperplane_normal_nd(a, b, c)
-    }
-}
-
-/// Computes hyperplane normal for high dimensions using generalized cross product
-#[allow(dead_code)]
-fn compute_hyperplane_normal_nd<T, S1, S2, S3>(
-    a: &ArrayBase<S1, Dim<[usize; 1]>>,
-    b: &ArrayBase<S2, Dim<[usize; 1]>>,
-    c: &ArrayBase<S3, Dim<[usize; 1]>>,
-) -> Array1<T>
-where
-    T: Float + std::ops::Sub<Output = T> + std::ops::Mul<Output = T>,
-    S1: scirs2_core::ndarray::Data<Elem = T>,
-    S2: scirs2_core::ndarray::Data<Elem = T>,
-    S3: scirs2_core::ndarray::Data<Elem = T>,
-{
-    let dim = a.len();
-    assert_eq!(dim, b.len());
-    assert_eq!(dim, c.len());
-
-    if dim < 3 {
-        // For dimensions < 3, return unit vector
-        let mut result = Array1::zeros(dim);
-        if dim > 0 {
-            result[0] = T::one();
-        }
-        return result;
-    }
-
-    // For high dimensions, compute normal using the Gram-Schmidt process
-    // to find a vector orthogonal to both (b-a) and (c-a)
-
-    // Create vectors from a to b and a to c
-    let ab: Array1<T> = (0..dim).map(|i| b[i] - a[i]).collect();
-    let ac: Array1<T> = (0..dim).map(|i| c[i] - a[i]).collect();
-
-    // Find a vector orthogonal to both ab and ac using Gram-Schmidt
-    // Start with a standard basis vector
-    let mut result = Array1::zeros(dim);
-
-    // Try each standard basis vector until we find one that works
-    for basis_idx in 0..dim {
-        result.fill(T::zero());
-        result[basis_idx] = T::one();
-
-        // Orthogonalize against ab
-        let proj_ab = dot_generic(&result, &ab) / dot_generic(&ab, &ab);
-        if proj_ab.is_finite() && !proj_ab.is_nan() {
-            for i in 0..dim {
-                result[i] = result[i] - proj_ab * ab[i];
-            }
-        }
-
-        // Orthogonalize against ac
-        let proj_ac = dot_generic(&result, &ac) / dot_generic(&ac, &ac);
-        if proj_ac.is_finite() && !proj_ac.is_nan() {
-            for i in 0..dim {
-                result[i] = result[i] - proj_ac * ac[i];
-            }
-        }
-
-        // Check if we have a valid non-zero result
-        let norm_sq = dot_generic(&result, &result);
-        if norm_sq > T::zero() {
-            let norm = norm_sq.sqrt();
-            if norm > T::from(1e-12).unwrap_or(T::zero()) {
-                // Normalize and return
-                for i in 0..dim {
-                    result[i] = result[i] / norm;
-                }
-                return result;
-            }
-        }
-    }
-
-    // Fallback: return first standard basis vector
-    let mut fallback = Array1::zeros(dim);
-    fallback[0] = T::one();
-    fallback
-}
-
-/// Helper function for generic dot product
-#[allow(dead_code)]
-fn dot_generic<T, S1, S2>(
-    a: &ArrayBase<S1, Dim<[usize; 1]>>,
-    b: &ArrayBase<S2, Dim<[usize; 1]>>,
-) -> T
-where
-    T: Float,
-    S1: scirs2_core::ndarray::Data<Elem = T>,
-    S2: scirs2_core::ndarray::Data<Elem = T>,
-{
-    a.iter()
-        .zip(b.iter())
-        .map(|(&x, &y)| x * y)
-        .fold(T::zero(), |acc, x| acc + x)
+fn norm(v: &Array1<f64>) -> f64 {
+    v.dot(v).sqrt()
 }
 
 /// Computes the cross product of two 3D vectors.
-#[allow(dead_code)]
-fn cross_3d<T, S1, S2>(
-    a: &ArrayBase<S1, Dim<[usize; 1]>>,
-    b: &ArrayBase<S2, Dim<[usize; 1]>>,
-) -> Array1<T>
-where
-    T: Float + std::ops::Sub<Output = T> + std::ops::Mul<Output = T>,
-    S1: scirs2_core::ndarray::Data<Elem = T>,
-    S2: scirs2_core::ndarray::Data<Elem = T>,
-{
-    assert_eq!(a.len(), 3);
-    assert_eq!(b.len(), 3);
-
+fn cross_3d(a: &Array1<f64>, b: &Array1<f64>) -> Array1<f64> {
     Array1::from_vec(vec![
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
         a[0] * b[1] - a[1] * b[0],
     ])
-}
-
-/// Computes the determinant of a 3x3 matrix formed by three 3D vectors.
-#[allow(dead_code)]
-fn determinant_3d<T, S1, S2, S3>(
-    a: &ArrayBase<S1, Dim<[usize; 1]>>,
-    b: &ArrayBase<S2, Dim<[usize; 1]>>,
-    c: &ArrayBase<S3, Dim<[usize; 1]>>,
-) -> T
-where
-    T: Float + std::ops::Sub<Output = T> + std::ops::Mul<Output = T>,
-    S1: scirs2_core::ndarray::Data<Elem = T>,
-    S2: scirs2_core::ndarray::Data<Elem = T>,
-    S3: scirs2_core::ndarray::Data<Elem = T>,
-{
-    assert_eq!(a.len(), 3);
-    assert_eq!(b.len(), 3);
-    assert_eq!(c.len(), 3);
-
-    a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
-        + a[2] * (b[0] * c[1] - b[1] * c[0])
 }
 
 #[cfg(test)]
@@ -1335,90 +666,136 @@ mod tests {
     use approx::assert_relative_eq;
     use scirs2_core::ndarray::array;
 
-    #[test]
-    fn test_spherical_voronoi_octahedron() {
-        // Create points at the vertices of an octahedron
-        let points = array![
+    fn octahedron() -> Array2<f64> {
+        array![
             [0.0, 0.0, 1.0],
             [0.0, 0.0, -1.0],
             [1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
             [0.0, -1.0, 0.0],
             [-1.0, 0.0, 0.0]
-        ];
+        ]
+    }
 
-        let radius = 1.0;
-        let center = array![0.0, 0.0, 0.0];
-
-        // Try to create spherical Voronoi diagram with improved tolerance
-        match SphericalVoronoi::new(&points.view(), radius, Some(&center), Some(1e-6)) {
-            Ok(voronoi) => {
-                // Basic validation that we got some regions
-                assert!(
-                    !voronoi.regions.is_empty(),
-                    "Should have some Voronoi regions"
-                );
-
-                // For an octahedron, we expect 6 regions (one per vertex)
-                // But the algorithm might produce fewer due to degenerate cases
-                assert!(voronoi.regions.len() >= 3, "Should have at least 3 regions");
-                assert!(voronoi.regions.len() <= 6, "Should have at most 6 regions");
-
-                // Count valid regions (with at least 1 vertex)
-                let valid_regions = voronoi.regions.iter().filter(|r| !r.is_empty()).count();
-                assert!(
-                    valid_regions >= 3,
-                    "Should have at least 3 valid regions with 1+ vertices"
-                );
+    /// Every vertex has the same distance to the generators of its regions and no nearer one,
+    /// and corners of a region follow each other counter-clockwise
+    fn check(sv: &SphericalVoronoi) {
+        for (index, vertex) in sv.vertices().rows().into_iter().enumerate() {
+            let (_, nearest) = sv.nearest_generator(&vertex).expect("nearest");
+            let distances = sv.geodesic_distances_to_generators(&vertex).expect("all");
+            for (distance, region) in distances.iter().zip(sv.regions()) {
+                let is_near = *distance < nearest + 1e-7;
+                assert_eq!(region.contains(&index), is_near, "vertex {index}");
             }
-            Err(e) => {
-                // If it still fails, we need to improve the algorithm further
-                panic!("Spherical Voronoi construction failed: {:?}", e);
+        }
+        for (simplex, vertex) in sv.simplices().iter().zip(sv.circumcenters().rows()) {
+            let (_, nearest) = sv.nearest_generator(&vertex).expect("nearest");
+            for generator in simplex {
+                let point = sv.points().row(*generator);
+                let distance = sv.geodesic_distance(&vertex, &point).expect("distance");
+                assert!((distance - nearest).abs() < 1e-7);
+            }
+        }
+        assert_eq!(sv.simplices().len(), 2 * sv.points().nrows() - 4);
+    }
+
+    #[test]
+    fn test_spherical_voronoi_octahedron() {
+        let mut sv =
+            SphericalVoronoi::new(&octahedron().view(), 1.0, None, None).expect("octahedron");
+        check(&sv);
+        assert_eq!(sv.vertices().nrows(), 8);
+        let third = 1.0 / 3.0f64.sqrt();
+        assert!(sv
+            .vertices()
+            .iter()
+            .all(|x| (x.abs() - third).abs() < 1e-12));
+        assert!(sv.regions().iter().all(|region| region.len() == 4));
+        for area in sv.areas().expect("areas") {
+            assert_relative_eq!(*area, 4.0 * std::f64::consts::PI / 6.0, epsilon = 1e-12);
+        }
+        // Sorted: neighbours in a region are corners of the cube with a common edge
+        for region in sv.regions() {
+            for i in 0..4 {
+                let edge = &sv.vertices().row(region[i]) - &sv.vertices().row(region[(i + 1) % 4]);
+                assert_relative_eq!(norm(&edge), 2.0 * third, epsilon = 1e-12);
             }
         }
     }
 
     #[test]
     fn test_spherical_voronoi_cube() {
-        // Create points at the vertices of a cube (normalized to unit sphere)
-        let sqrt3_inv = 1.0 / 3.0_f64.sqrt();
-        let points = array![
-            [sqrt3_inv, sqrt3_inv, sqrt3_inv],
-            [sqrt3_inv, sqrt3_inv, -sqrt3_inv],
-            [sqrt3_inv, -sqrt3_inv, sqrt3_inv],
-            [sqrt3_inv, -sqrt3_inv, -sqrt3_inv],
-            [-sqrt3_inv, sqrt3_inv, sqrt3_inv],
-            [-sqrt3_inv, sqrt3_inv, -sqrt3_inv],
-            [-sqrt3_inv, -sqrt3_inv, sqrt3_inv],
-            [-sqrt3_inv, -sqrt3_inv, -sqrt3_inv]
+        let side = 2.0 / 3.0f64.sqrt();
+        let center = array![4.0, 5.0, 6.0];
+        let points = Array2::from_shape_fn((8, 3), |(i, k)| {
+            center[k] + if (i >> k) & 1 == 1 { side } else { -side }
+        });
+        let mut sv = SphericalVoronoi::new(&points.view(), 2.0, Some(&center), None).expect("cube");
+        check(&sv);
+        assert_eq!((sv.vertices().nrows(), sv.circumcenters().nrows()), (6, 12));
+        assert!(sv.regions().iter().all(|region| region.len() == 3));
+        for area in sv.areas().expect("areas") {
+            assert_relative_eq!(*area, 2.0 * std::f64::consts::PI, epsilon = 1e-12);
+        }
+    }
+
+    /// Areas of scipy.spatial.SphericalVoronoi; the last points are all on one half of the sphere
+    #[test]
+    fn same_regions_as_scipy() {
+        let center = array![1.0, -2.0, 3.0];
+        let references = [
+            (
+                10,
+                0.97,
+                0.0,
+                [3.295796219903318, 13.03848139269435, 9.757068782277567],
+            ),
+            (
+                60,
+                0.97,
+                0.0,
+                [0.6397759946696024, 2.302235964155331, 0.7413660744308535],
+            ),
+            (
+                9,
+                0.45,
+                0.5,
+                [6.089260147667882, 18.619134400944883, 17.907118423465818],
+            ),
         ];
-
-        let radius = 1.0;
-        let center = array![0.0, 0.0, 0.0];
-
-        // Try to create spherical Voronoi diagram with improved tolerance for cube geometry
-        match SphericalVoronoi::new(&points.view(), radius, Some(&center), Some(1e-5)) {
-            Ok(voronoi) => {
-                // Basic validation that we got some regions
-                assert!(
-                    !voronoi.regions.is_empty(),
-                    "Should have some Voronoi regions"
-                );
-
-                // For a cube, we expect 8 regions (one per vertex)
-                // But allow flexibility due to potential degenerate cases
-                assert!(voronoi.regions.len() >= 4, "Should have at least 4 regions");
-                assert!(voronoi.regions.len() <= 8, "Should have at most 8 regions");
-
-                // Count valid regions (with at least 1 vertex - cube regions might be small)
-                let valid_regions = voronoi.regions.iter().filter(|r| !r.is_empty()).count();
-                assert!(valid_regions >= 4, "Should have at least 4 valid regions");
-            }
-            Err(e) => {
-                // If it still fails with degenerate simplex, the tolerance might need further adjustment
-                panic!("Spherical Voronoi construction failed for cube: {:?}", e);
+        for (n, height, shift, expected) in references {
+            let points = Array2::from_shape_fn((n, 3), |(i, k)| {
+                let i = i as f64;
+                let z = (i * 1.3 + 0.2).cos() * height + shift;
+                let angle = i * i * 0.9 + i * 0.37;
+                let rho = (1.0 - z * z).sqrt();
+                center[k] + 2.5 * [rho * angle.cos(), rho * angle.sin(), z][k]
+            });
+            let mut sv =
+                SphericalVoronoi::new(&points.view(), 2.5, Some(&center), None).expect("diagram");
+            check(&sv);
+            assert_eq!(sv.vertices().nrows(), 2 * n - 4);
+            let areas = sv.areas().expect("areas");
+            let sphere = 4.0 * std::f64::consts::PI * 6.25;
+            assert_relative_eq!(areas.iter().sum::<f64>(), sphere, max_relative = 1e-10);
+            for (area, expected) in areas.iter().zip(expected) {
+                assert_relative_eq!(*area, expected, max_relative = 1e-9);
             }
         }
+    }
+
+    #[test]
+    fn generators_without_a_diagram_are_errors() {
+        let new = |points: Array2<f64>| SphericalVoronoi::new(&points.view(), 1.0, None, None);
+        // All on the equator
+        let circle = Array2::from_shape_fn((6, 3), |(i, k)| {
+            let (sin, cos) = (i as f64).sin_cos();
+            [cos, sin, 0.0][k]
+        });
+        assert!(new(circle).is_err());
+        assert!(new(array![[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]]).is_err());
+        assert!(new(octahedron() * 1.1).is_err());
+        assert!(new(array![[f64::NAN, 0.0, 1.0], [0.0, 1.0, 0.0]]).is_err());
     }
 
     #[test]
@@ -1436,42 +813,23 @@ mod tests {
 
     #[test]
     fn test_geodesic_distance() {
-        // Create a sphere
-        let _points = array![
-            [2.0, 0.0, 0.0], // Scaling all points to match radius of 2.0
-            [0.0, 2.0, 0.0],
-            [0.0, 0.0, 2.0],
-            [-2.0, 0.0, 0.0],
-            [0.0, -2.0, 0.0],
-            [0.0, 0.0, -2.0]
-        ];
-
-        let radius = 2.0; // Using a non-unit radius
-        let center = array![0.0, 0.0, 0.0];
-
-        // The test is currently failing with "Radius inconsistent with generators"
-        // This is because the verification is too strict or there are numerical precision issues
-        // For now, we'll ignore this test
-        println!("Skipping test_geodesic_distance due to implementation issues");
-
-        // To manually test geodesic distance without creating a SphericalVoronoi object:
-        let p1 = array![2.0, 0.0, 0.0]; // point on x-axis
-        let p2 = array![0.0, 2.0, 0.0]; // point on y-axis
-
-        // Direct calculation
-        let v1 = p1.to_owned() - &center;
-        let v2 = p2.to_owned() - &center;
-        let v1_norm = norm(&v1);
-        let v2_norm = norm(&v2);
-        let v1_unit = v1 / v1_norm;
-        let v2_unit = v2 / v2_norm;
-        let dot_product = dot(&v1_unit, &v2_unit);
-        let angular_distance = dot_product.acos();
-        let distance = angular_distance * radius;
-
-        // This would be the expected value
-        let expected_distance = PI / 2.0 * radius;
-        assert_relative_eq!(distance, expected_distance, epsilon = 1e-10);
+        let points = octahedron() * 2.0;
+        let sv = SphericalVoronoi::new(&points.view(), 2.0, None, None).expect("octahedron");
+        for angle in [
+            1e-9f64,
+            0.1,
+            1.0,
+            std::f64::consts::FRAC_PI_2,
+            2.0,
+            3.0,
+            3.14,
+        ] {
+            let point = array![2.0 * angle.cos(), 0.0, 2.0 * angle.sin()];
+            let distance = sv
+                .geodesic_distance(&points.row(2), &point.view())
+                .expect("distance");
+            assert_relative_eq!(distance, 2.0 * angle, max_relative = 1e-12);
+        }
     }
 
     #[test]
