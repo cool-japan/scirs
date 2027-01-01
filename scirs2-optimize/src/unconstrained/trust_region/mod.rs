@@ -1,5 +1,6 @@
 //! Auto-generated module structure
 
+pub(crate) mod driver;
 pub mod functions;
 pub mod functions_2;
 pub mod functions_3;

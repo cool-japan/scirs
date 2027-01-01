@@ -6,14 +6,16 @@
 
 use crate::error::OptimizeError;
 use crate::sparse_numdiff::SparseFiniteDiffOptions;
-use crate::unconstrained::line_search::backtracking_line_search;
+use crate::unconstrained::descent::{
+    minimize_by_descent, shifted_newton_direction, Direction, DirectionModel, LimitedMemory,
+    Problem, Stopping,
+};
 use crate::unconstrained::result::OptimizeResult;
-use crate::unconstrained::utils::{check_convergence, second_difference_step};
+use crate::unconstrained::utils::second_difference_step;
 use crate::unconstrained::Options;
-use scirs2_core::ndarray::{Array1, Array2, ArrayView1, Axis};
+use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
 use scirs2_sparse::{csr_array::CsrArray, sparray::SparseArray};
-// Collections for potential future use
-// use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
 
 /// Options for efficient sparse optimization
 #[derive(Debug, Clone)]
@@ -87,86 +89,54 @@ impl SparsityInfo {
     }
 }
 
-/// Sparse quasi-Newton approximation using limited memory and sparsity
-struct SparseQuasiNewton {
-    /// Sparse approximation of inverse Hessian
-    h_inv_sparse: Option<CsrArray<f64>>,
-    /// History of sparse gradients
-    sparse_grad_history: Vec<CsrArray<f64>>,
-    /// History of sparse steps
-    sparse_step_history: Vec<Array1<f64>>,
-    /// Maximum history size
-    max_history: usize,
-    /// Sparsity pattern for Hessian approximation
-    #[allow(dead_code)]
+/// Newton's direction with a Hessian of which only the elements of the pattern are computed, or
+/// a quasi-Newton direction if the pattern is not known
+struct SparseNewton<'a> {
+    options: &'a EfficientSparseOptions,
     pattern: Option<CsrArray<f64>>,
+    fallback: LimitedMemory<'a>,
 }
 
-impl SparseQuasiNewton {
-    fn new(_n: usize, max_history: usize) -> Self {
-        Self {
-            h_inv_sparse: None,
-            sparse_grad_history: Vec::new(),
-            sparse_step_history: Vec::new(),
-            max_history,
-            pattern: None,
-        }
-    }
-
-    fn update_sparse_bfgs(
+impl DirectionModel for SparseNewton<'_> {
+    fn direction(
         &mut self,
-        s: &Array1<f64>,
-        y_sparse: &CsrArray<f64>,
-        sparsity_pattern: &CsrArray<f64>,
-    ) -> Result<(), OptimizeError> {
-        // Convert _sparse gradient difference to dense for computation
-        let y = sparse_to_dense(y_sparse);
-
-        let s_dot_y = s.dot(&y);
-        if s_dot_y <= 1e-10 {
-            return Ok(()); // Skip update if curvature condition not satisfied
+        problem: &mut Problem<'_>,
+        x: &Array1<f64>,
+        f: f64,
+        g: &Array1<f64>,
+        free: &[bool],
+    ) -> Result<Direction, OptimizeError> {
+        let Some(pattern) = &self.pattern else {
+            return self.fallback.direction(problem, x, f, g, free);
+        };
+        // Differences beside a bound are taken around a point inside the box.
+        let mut centre = x.clone();
+        for i in 0..x.len() {
+            let (lower, upper) = problem.limits(i);
+            let h = (second_difference_step(0.0) * (1.0 + x[i].abs())).min(0.5 * (upper - lower));
+            centre[i] = x[i].max(lower + h).min(upper - h);
         }
-
-        // Initialize inverse Hessian approximation if needed
-        if self.h_inv_sparse.is_none() {
-            self.h_inv_sparse = Some(create_sparse_identity(s.len(), sparsity_pattern)?);
-        }
-
-        // Perform _sparse BFGS update using the Sherman-Morrison-Woodbury formula
-        // This is a simplified version - a full implementation would use efficient
-        // _sparse matrix operations throughout
-        if let Some(ref mut h_inv) = self.h_inv_sparse {
-            // Convert to dense for update, then back to _sparse
-            let h_inv_dense = sparse_to_dense_matrix(h_inv);
-            let h_inv_updated = dense_bfgs_update(&h_inv_dense, s, &y)?;
-
-            // Convert back to _sparse format, preserving _pattern
-            *h_inv = dense_to_sparse_matrix(&h_inv_updated, sparsity_pattern)?;
-        }
-
-        // Update history (keep bounded)
-        self.sparse_step_history.push(s.clone());
-        self.sparse_grad_history.push(y_sparse.clone());
-
-        while self.sparse_step_history.len() > self.max_history {
-            self.sparse_step_history.remove(0);
-            self.sparse_grad_history.remove(0);
-        }
-
-        Ok(())
+        let hess = compute_sparse_hessian_fnmut(
+            &mut |p: &ArrayView1<f64>| {
+                let p = problem.projected(p.to_owned());
+                problem.value(&p)
+            },
+            &centre.view(),
+            pattern,
+            self.options,
+        )?;
+        Ok(Direction {
+            d: shifted_newton_direction(&sparse_to_dense_matrix(&hess), g, free, 0.0),
+            scaled: true,
+        })
     }
 
-    fn apply_inverse_hessian(
-        &self,
-        g_sparse: &CsrArray<f64>,
-    ) -> Result<Array1<f64>, OptimizeError> {
-        if let Some(ref h_inv) = self.h_inv_sparse {
-            // Sparse matrix-vector product
-            sparse_matrix_vector_product(h_inv, g_sparse)
-        } else {
-            // If no approximation available, use negative gradient
-            Ok(-sparse_to_dense(g_sparse))
-        }
+    fn update(&mut self, s: &Array1<f64>, y: &Array1<f64>) {
+        self.fallback.update(s, y);
+    }
+
+    fn reset(&mut self) {
+        self.fallback.reset();
     }
 }
 
@@ -182,156 +152,54 @@ where
     F: FnMut(&ArrayView1<f64>) -> f64 + Sync,
     G: FnMut(&ArrayView1<f64>) -> Array1<f64>,
 {
-    let n = x0.len();
     let base_opts = &options.base_options;
-
-    // Initialize variables
-    let mut x = x0.to_owned();
-    let mut f = fun(&x.view());
-    let mut g_dense = grad(&x.view());
-
-    // Initialize sparsity detection
-    let mut sparsity_info = SparsityInfo::new(n);
-    let mut sparse_qn = SparseQuasiNewton::new(n, 10);
-
-    // Detect initial sparsity pattern if requested
-    if options.auto_detect_sparsity {
-        sparsity_info = detect_sparsity_patterns(&mut fun, &mut grad, &x.view(), options)?;
-        println!(
-            "Detected sparsity: Jacobian {:.1}%, Hessian {:.1}%",
-            sparsity_info.jacobian_sparsity * 100.0,
-            sparsity_info.hessian_sparsity * 100.0
-        );
+    if let Some(bounds) = &base_opts.bounds {
+        if bounds.lower.len() != x0.len() || bounds.upper.len() != x0.len() {
+            return Err(OptimizeError::ValueError(format!(
+                "The number of bounds does not match the {} variables",
+                x0.len()
+            )));
+        }
     }
-
-    // Convert initial gradient to sparse if beneficial
-    let mut g_sparse = if should_use_sparse(&g_dense, options.sparse_percentage_threshold) {
-        dense_to_sparse_vector(&g_dense, options.sparsity_threshold)?
+    let sparsity_info = if options.auto_detect_sparsity {
+        detect_sparsity_patterns(&mut fun, &mut grad, &x0.view(), options)?
     } else {
-        dense_to_sparse_vector(&g_dense, 0.0)? // Keep all elements
+        SparsityInfo::new(x0.len())
     };
 
-    let mut iter = 0;
-    let mut nfev = 1;
-    let mut _njev = 1;
-
-    // Main optimization loop
-    while iter < base_opts.max_iter {
-        // Check convergence
-        let grad_norm = sparse_vector_norm(&g_sparse);
-        if grad_norm < base_opts.gtol {
-            break;
-        }
-
-        // Compute search direction using sparse operations
-        let p = if options.use_sparse_hessian && sparsity_info.hessian_pattern.is_some() {
-            // Use sparse Hessian for Newton step
-            compute_sparse_newton_direction(
-                &mut fun,
-                &x.view(),
-                &g_sparse,
-                &sparsity_info,
-                options,
-            )?
-        } else {
-            // Use sparse quasi-Newton approximation
-            sparse_qn.apply_inverse_hessian(&g_sparse)?
-        };
-
-        // Project search direction for bounds if needed
-        let p = apply_bounds_projection(&p, &x, &options.base_options);
-
-        // Line search
-        let alpha_init = 1.0;
-        let (alpha, f_new) = backtracking_line_search(
-            &mut fun,
-            &x.view(),
-            f,
-            &p.view(),
-            &sparse_to_dense(&g_sparse).view(),
-            alpha_init,
-            0.0001,
-            0.5,
-            base_opts.bounds.as_ref(),
+    let grad = RefCell::new(grad);
+    let gradient = |x: &ArrayView1<f64>| (*grad.borrow_mut())(x);
+    let mut problem = Problem::new(
+        &mut fun,
+        Some(&gradient),
+        None,
+        base_opts.bounds.as_ref(),
+        base_opts.eps,
+    );
+    let mut model = SparseNewton {
+        options,
+        pattern: sparsity_info
+            .hessian_pattern
+            .filter(|_| options.use_sparse_hessian),
+        fallback: LimitedMemory::new(10, None),
+    };
+    let mut outcome = minimize_by_descent(
+        &mut problem,
+        x0,
+        &Stopping::from_options(base_opts),
+        base_opts.initial_step,
+        base_opts.maxstep,
+        &mut model,
+    )?;
+    let nfev = problem.nfev;
+    let value = outcome.f;
+    if outcome.success {
+        outcome.message = format!(
+            "Sparse optimization terminated successfully. Sparsity: {:.1}%",
+            sparsity_info.jacobian_sparsity * 100.0
         );
-        nfev += 1;
-
-        // Update variables
-        let s = alpha * &p;
-        let x_new = &x + &s;
-
-        // Check step size convergence
-        if s.mapv(|x| x.abs()).sum() < base_opts.xtol {
-            x = x_new;
-            break;
-        }
-
-        // Compute new gradient
-        let g_new_dense = grad(&x_new.view());
-        _njev += 1;
-
-        let g_new_sparse = if should_use_sparse(&g_new_dense, options.sparse_percentage_threshold) {
-            dense_to_sparse_vector(&g_new_dense, options.sparsity_threshold)?
-        } else {
-            dense_to_sparse_vector(&g_new_dense, 0.0)?
-        };
-
-        // Check function value convergence
-        if check_convergence(
-            f - f_new,
-            0.0,
-            sparse_vector_norm(&g_new_sparse),
-            base_opts.ftol,
-            0.0,
-            base_opts.gtol,
-        ) {
-            x = x_new;
-            let _g_sparse_final = g_new_sparse; // Final gradient, loop will break
-            break;
-        }
-
-        // Update sparse quasi-Newton approximation
-        let y_sparse = sparse_vector_subtract(&g_new_sparse, &g_sparse)?;
-        if let Some(ref pattern) = sparsity_info.hessian_pattern {
-            sparse_qn.update_sparse_bfgs(&s, &y_sparse, pattern)?;
-        }
-
-        // Adaptive sparsity pattern refinement
-        if options.adaptive_sparsity && iter % 10 == 0 {
-            refine_sparsity_pattern(&mut sparsity_info, &g_new_sparse, options)?;
-        }
-
-        // Update for next iteration
-        x = x_new;
-        f = f_new;
-        g_sparse = g_new_sparse;
-        g_dense = g_new_dense;
-        iter += 1;
     }
-
-    // Final check for bounds
-    if let Some(bounds) = &base_opts.bounds {
-        bounds.project(x.as_slice_mut().expect("Operation failed"));
-    }
-
-    Ok(OptimizeResult {
-        x,
-        fun: f,
-        nit: iter,
-        func_evals: nfev,
-        nfev,
-        success: iter < base_opts.max_iter,
-        message: if iter < base_opts.max_iter {
-            format!(
-                "Sparse optimization terminated successfully. Sparsity: {:.1}%",
-                sparsity_info.jacobian_sparsity * 100.0
-            )
-        } else {
-            "Maximum iterations reached.".to_string()
-        },
-        jacobian: Some(g_dense),
-        hessian: None,
-    })
+    Ok(outcome.into_result(value, nfev))
 }
 
 /// Detect sparsity patterns in Jacobian and Hessian
@@ -352,12 +220,31 @@ where
     // Detect Jacobian sparsity by probing with unit vectors
     let mut jacobian_pattern = Vec::new();
     let eps = options.sparse_fd_options.rel_step.unwrap_or(1e-8);
-    let g0 = grad(x);
+
+    // At the start itself an element can vanish by accident, above all if the start is zero.
+    let inside = |i: usize, v: f64| match &options.base_options.bounds {
+        Some(b) => v
+            .max(b.lower[i].unwrap_or(f64::NEG_INFINITY))
+            .min(b.upper[i].unwrap_or(f64::INFINITY)),
+        None => v,
+    };
+    let x: Array1<f64> = x
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            let share = 0.5 + 0.5 * (0.618_033_988_75 * (i + 1) as f64).fract();
+            inside(i, v + 1e-3 * (1.0 + v.abs()) * share)
+        })
+        .collect();
+    let g0 = grad(&x.view());
 
     let mut nnz_count = 0;
     for i in 0..n {
-        let mut x_pert = x.to_owned();
-        x_pert[i] += eps;
+        let mut x_pert = x.clone();
+        x_pert[i] = inside(i, x[i] + eps);
+        if x_pert[i] == x[i] {
+            x_pert[i] = inside(i, x[i] - eps);
+        }
         let g_pert = grad(&x_pert.view());
 
         for j in 0..n {
@@ -397,30 +284,6 @@ where
     }
 
     Ok(sparsity_info)
-}
-
-/// Compute sparse Newton direction using sparse Hessian
-#[allow(dead_code)]
-fn compute_sparse_newton_direction<F>(
-    fun: &mut F,
-    x: &ArrayView1<f64>,
-    g_sparse: &CsrArray<f64>,
-    sparsity_info: &SparsityInfo,
-    options: &EfficientSparseOptions,
-) -> Result<Array1<f64>, OptimizeError>
-where
-    F: FnMut(&ArrayView1<f64>) -> f64 + Sync,
-{
-    if let Some(hessian_pattern) = &sparsity_info.hessian_pattern {
-        // Compute _sparse Hessian using finite differences compatible with FnMut
-        let sparse_hessian = compute_sparse_hessian_fnmut(fun, x, hessian_pattern, options)?;
-
-        // Solve Hessian * p = -gradient for Newton direction
-        solve_sparse_newton_system(&sparse_hessian, g_sparse)
-    } else {
-        // Fallback to negative gradient (steepest descent)
-        Ok(-sparse_to_dense(g_sparse))
-    }
 }
 
 /// Compute sparse Hessian using finite differences with FnMut compatibility
@@ -481,7 +344,7 @@ where
                 };
 
                 // Add to triplets if significant
-                if hessian_element.abs() > options.sparse_percentage_threshold {
+                if hessian_element.abs() > options.sparsity_threshold {
                     triplets.push((i, j, hessian_element));
                     // Add symmetric element if off-diagonal
                     if i != j {
@@ -518,35 +381,7 @@ where
     }
 }
 
-/// Solve sparse Newton system H * p = -g for search direction p
-#[allow(dead_code)]
-fn solve_sparse_newton_system(
-    hessian: &CsrArray<f64>,
-    gradient_sparse: &CsrArray<f64>,
-) -> Result<Array1<f64>, OptimizeError> {
-    // Convert _sparse gradient to dense
-    let gradient_dense = sparse_to_dense(gradient_sparse);
-    let neg_gradient = -gradient_dense;
-
-    // For _sparse systems, we can use iterative solvers or direct _sparse solvers
-    // For now, convert to dense and use dense linear algebra
-    let hessian_dense = sparse_to_dense_matrix(hessian);
-
-    // Use the existing solve function from scirs2-linalg
-    use scirs2_linalg::solve;
-
-    solve(&hessian_dense.view(), &neg_gradient.view(), None)
-        .map_err(|e| OptimizeError::ComputationError(format!("Newton system solve failed: {}", e)))
-}
-
 // Helper functions for sparse operations
-
-#[allow(dead_code)]
-fn should_use_sparse(vector: &Array1<f64>, threshold: f64) -> bool {
-    let nnz = vector.iter().filter(|&&x| x.abs() > 1e-12).count();
-    let sparsity = nnz as f64 / vector.len() as f64;
-    sparsity < threshold
-}
 
 #[allow(dead_code)]
 fn dense_to_sparse_vector(
@@ -600,70 +435,7 @@ fn sparse_vector_subtract(
     dense_to_sparse_vector(&diff, 1e-12)
 }
 
-#[allow(dead_code)]
-fn apply_bounds_projection(p: &Array1<f64>, x: &Array1<f64>, options: &Options) -> Array1<f64> {
-    let mut p_proj = p.clone();
-
-    if let Some(bounds) = &options.bounds {
-        for i in 0..p.len() {
-            let mut can_decrease = true;
-            let mut can_increase = true;
-
-            if let Some(lb) = bounds.lower[i] {
-                if x[i] <= lb + options.eps {
-                    can_decrease = false;
-                }
-            }
-            if let Some(ub) = bounds.upper[i] {
-                if x[i] >= ub - options.eps {
-                    can_increase = false;
-                }
-            }
-
-            if (p[i] < 0.0 && !can_decrease) || (p[i] > 0.0 && !can_increase) {
-                p_proj[i] = 0.0;
-            }
-        }
-    }
-
-    p_proj
-}
-
-#[allow(dead_code)]
-fn refine_sparsity_pattern(
-    _sparsity_info: &mut SparsityInfo,
-    _gradient: &CsrArray<f64>,
-    _options: &EfficientSparseOptions,
-) -> Result<(), OptimizeError> {
-    // Adaptive refinement of sparsity pattern based on current _gradient
-    // This is a simplified version - a full implementation would track
-    // the evolution of sparsity patterns over iterations
-    Ok(())
-}
-
 // Additional helper functions (simplified implementations)
-
-#[allow(dead_code)]
-fn create_sparse_identity(
-    n: usize,
-    pattern: &CsrArray<f64>,
-) -> Result<CsrArray<f64>, OptimizeError> {
-    let mut rows = Vec::new();
-    let mut cols = Vec::new();
-    let mut data = Vec::new();
-
-    for i in 0..n {
-        if pattern.get(i, i) != 0.0 {
-            rows.push(i);
-            cols.push(i);
-            data.push(1.0);
-        }
-    }
-
-    CsrArray::from_triplets(&rows, &cols, &data, (n, n), false).map_err(|_| {
-        OptimizeError::ComputationError("Failed to create sparse identity".to_string())
-    })
-}
 
 #[allow(dead_code)]
 fn sparse_to_dense_matrix(sparse: &CsrArray<f64>) -> Array2<f64> {
@@ -677,74 +449,6 @@ fn sparse_to_dense_matrix(sparse: &CsrArray<f64>) -> Array2<f64> {
     }
 
     dense
-}
-
-#[allow(dead_code)]
-fn dense_to_sparse_matrix(
-    dense: &Array2<f64>,
-    pattern: &CsrArray<f64>,
-) -> Result<CsrArray<f64>, OptimizeError> {
-    let (m, n) = dense.dim();
-    let mut rows = Vec::new();
-    let mut cols = Vec::new();
-    let mut data = Vec::new();
-
-    for i in 0..m {
-        for j in 0..n {
-            if pattern.get(i, j) != 0.0 {
-                rows.push(i);
-                cols.push(j);
-                data.push(dense[[i, j]]);
-            }
-        }
-    }
-
-    CsrArray::from_triplets(&rows, &cols, &data, (m, n), false)
-        .map_err(|_| OptimizeError::ComputationError("Failed to create sparse matrix".to_string()))
-}
-
-#[allow(dead_code)]
-fn dense_bfgs_update(
-    h_inv: &Array2<f64>,
-    s: &Array1<f64>,
-    y: &Array1<f64>,
-) -> Result<Array2<f64>, OptimizeError> {
-    let n = h_inv.nrows();
-    let s_dot_y = s.dot(y);
-
-    if s_dot_y <= 1e-10 {
-        return Ok(h_inv.clone());
-    }
-
-    let rho = 1.0 / s_dot_y;
-    let i_mat = Array2::eye(n);
-
-    // BFGS update formula
-    let y_col = y.clone().insert_axis(Axis(1));
-    let s_row = s.clone().insert_axis(Axis(0));
-    let y_s_t = y_col.dot(&s_row);
-    let term1 = &i_mat - &(&y_s_t * rho);
-
-    let s_col = s.clone().insert_axis(Axis(1));
-    let y_row = y.clone().insert_axis(Axis(0));
-    let s_y_t = s_col.dot(&y_row);
-    let term2 = &i_mat - &(&s_y_t * rho);
-
-    let term3 = term1.dot(h_inv);
-    let result = term3.dot(&term2) + rho * s_col.dot(&s_row);
-
-    Ok(result)
-}
-
-#[allow(dead_code)]
-fn sparse_matrix_vector_product(
-    matrix: &CsrArray<f64>,
-    vector_sparse: &CsrArray<f64>,
-) -> Result<Array1<f64>, OptimizeError> {
-    // Simplified _sparse matrix-vector product
-    let vector_dense = sparse_to_dense(vector_sparse);
-    let matrix_dense = sparse_to_dense_matrix(matrix);
-    Ok(matrix_dense.dot(&vector_dense))
 }
 
 /// Solves the dense-converted linear system `matrix * x = rhs`.

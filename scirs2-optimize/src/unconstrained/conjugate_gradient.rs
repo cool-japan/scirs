@@ -2,10 +2,8 @@
 
 use crate::error::OptimizeError;
 use crate::unconstrained::cg_gpu::{try_gpu_cg_update, GpuCgResult, GPU_CG_THRESHOLD};
+use crate::unconstrained::descent::{minimize_by_descent, ConjugateDirections, Problem, Stopping};
 use crate::unconstrained::result::OptimizeResult;
-use crate::unconstrained::utils::{
-    array_diff_norm, check_convergence, compute_gradient_with_jacobian, finite_difference_gradient,
-};
 use crate::unconstrained::{Bounds, Jacobian, Options};
 use scirs2_core::ndarray::{Array1, ArrayView1};
 
@@ -24,194 +22,36 @@ where
     F: FnMut(&ArrayView1<f64>) -> S + Clone,
     S: Into<f64> + Clone,
 {
-    // Get options or use defaults
-    let ftol = options.ftol;
-    let gtol = options.gtol;
-    let max_iter = options.max_iter;
-    let eps = options.eps;
-    let bounds = options.bounds.as_ref();
-
-    // Initialize variables
-    let n = x0.len();
-    let mut x = x0.to_owned();
-
-    // Ensure initial point is within bounds
-    if let Some(bounds) = bounds {
-        let slice = x.as_slice_mut().ok_or_else(|| {
-            OptimizeError::ComputationError(
-                "Failed to get mutable slice for bounds projection".to_string(),
-            )
-        })?;
-        bounds.project(slice);
-    }
-
-    let mut f = fun(&x.view()).into();
-
-    // Calculate initial gradient
-    let mut nfev: usize = 1; // count the initial f evaluation
-    let mut g = match jacobian {
-        Some(jac) => compute_gradient_with_jacobian(&mut fun, &x.view(), jac, eps, &mut nfev)?,
-        None => {
-            nfev += n;
-            finite_difference_gradient(&mut fun, &x.view(), eps)?
-        }
+    let threshold = options.gpu_threshold_override.unwrap_or(GPU_CG_THRESHOLD);
+    let on_gpu = |g_old: &Array1<f64>, g: &Array1<f64>, d_old: &Array1<f64>| match try_gpu_cg_update(
+        g_old,
+        g,
+        d_old,
+        options.use_gpu,
+        threshold,
+    ) {
+        GpuCgResult::Done(_, _, direction) => Some(direction),
+        GpuCgResult::FallbackToCpu => None,
     };
-
-    // Initialize search direction as projected steepest descent
-    let mut p = -g.clone();
-
-    // Project the search direction to respect bounds if at boundary
-    if let Some(bounds) = bounds {
-        project_search_direction(&mut p, &x, bounds);
-    }
-
-    // Counters
-    let mut iter = 0;
-
-    while iter < max_iter {
-        // Check convergence on gradient
-        if g.mapv(|gi| gi.abs()).sum() < gtol {
-            break;
-        }
-
-        // If search direction is zero (completely constrained),
-        // we're at a constrained optimum
-        if p.mapv(|pi| pi.abs()).sum() < 1e-10 {
-            break;
-        }
-
-        // Line search along the search direction, respecting bounds
-        let (alpha, f_new) = line_search_cg(&mut fun, &x, &p, f, &mut nfev, bounds);
-
-        // Update position
-        let mut x_new = &x + &(&p * alpha);
-
-        // Ensure we're within bounds (should be a no-op if line_search_cg respected bounds)
-        if let Some(bounds) = bounds {
-            let slice = x_new.as_slice_mut().ok_or_else(|| {
-                OptimizeError::ComputationError(
-                    "Failed to get mutable slice for bounds projection".to_string(),
-                )
-            })?;
-            bounds.project(slice);
-        }
-
-        // Check if the step actually moved the point
-        let step_size = array_diff_norm(&x_new.view(), &x.view());
-        if step_size < 1e-10 {
-            // We're at a boundary constraint and can't move further
-            x = x_new;
-            break;
-        }
-
-        // Compute new gradient
-        let g_new = match jacobian {
-            Some(jac) => {
-                compute_gradient_with_jacobian(&mut fun, &x_new.view(), jac, eps, &mut nfev)?
-            }
-            None => {
-                let g_fd = finite_difference_gradient(&mut fun, &x_new.view(), eps)?;
-                nfev += n;
-                g_fd
-            }
-        };
-
-        // Check convergence on function value
-        if check_convergence(
-            f - f_new,
-            step_size,
-            g_new.mapv(|x| x.abs()).sum(),
-            ftol,
-            options.xtol,
-            gtol,
-        ) {
-            x = x_new;
-            g = g_new;
-            break;
-        }
-
-        // Calculate beta (Fletcher-Reeves) and update search direction.
-        // Attempt GPU acceleration for large n; fall back to CPU on any error.
-        let threshold = options.gpu_threshold_override.unwrap_or(GPU_CG_THRESHOLD);
-        let gpu_result = try_gpu_cg_update(&g, &g_new, &p, options.use_gpu, threshold);
-
-        match gpu_result {
-            GpuCgResult::Done(_g_new_norm_sq, _beta, new_p) => {
-                p = new_p;
-            }
-            GpuCgResult::FallbackToCpu => {
-                // CPU path: Fletcher-Reeves beta.
-                let g_new_norm_sq = g_new.dot(&g_new);
-                let g_norm_sq = g.dot(&g);
-                let beta_fr = if g_norm_sq < 1e-10 {
-                    0.0
-                } else {
-                    g_new_norm_sq / g_norm_sq
-                };
-                p = -&g_new + beta_fr * &p;
-            }
-        }
-
-        // Project the search direction to respect bounds
-        if let Some(bounds) = bounds {
-            project_search_direction(&mut p, &x_new, bounds);
-
-            // If the projected direction is zero or too small, use the projected gradient
-            let dir_norm = p.dot(&p).sqrt();
-            if dir_norm < 1e-10 {
-                // Try using the projected gradient instead
-                p = -g_new.clone();
-                project_search_direction(&mut p, &x_new, bounds);
-            }
-        }
-
-        // Update variables for next iteration
-        x = x_new;
-        f = f_new;
-        g = g_new;
-
-        iter += 1;
-
-        // Restart direction to steepest descent every n iterations
-        if iter % n == 0 {
-            p = -g.clone();
-
-            // Project the restarted direction to respect bounds
-            if let Some(bounds) = bounds {
-                project_search_direction(&mut p, &x, bounds);
-            }
-        }
-    }
-
-    // Final check for bounds
-    if let Some(bounds) = bounds {
-        let slice = x.as_slice_mut().ok_or_else(|| {
-            OptimizeError::ComputationError(
-                "Failed to get mutable slice for bounds projection".to_string(),
-            )
-        })?;
-        bounds.project(slice);
-    }
-
-    // Use original function for final value
-    let final_fun = fun(&x.view());
-
-    // Create and return result
-    Ok(OptimizeResult {
-        x,
-        fun: final_fun,
-        nit: iter,
-        func_evals: nfev,
-        nfev,
-        success: iter < max_iter,
-        message: if iter < max_iter {
-            "Optimization terminated successfully.".to_string()
-        } else {
-            "Maximum iterations reached.".to_string()
-        },
-        jacobian: Some(g),
-        hessian: None,
-    })
+    let mut value = |x: &ArrayView1<f64>| fun(x).into();
+    let mut problem = Problem::new(
+        &mut value,
+        jacobian.and_then(Jacobian::function),
+        None,
+        options.bounds.as_ref(),
+        options.eps,
+    );
+    let outcome = minimize_by_descent(
+        &mut problem,
+        x0,
+        &Stopping::from_options(options),
+        options.initial_step,
+        options.maxstep,
+        &mut ConjugateDirections::new(Some(&on_gpu)),
+    )?;
+    let nfev = problem.nfev + 1;
+    let final_fun = fun(&outcome.x.view());
+    Ok(outcome.into_result(final_fun, nfev))
 }
 
 /// Implements the Conjugate Gradient method for unconstrained optimization with optional bounds support.
@@ -232,100 +72,6 @@ where
 {
     let jac = grad.map(|g| Jacobian::Function(Box::new(g)));
     minimize_conjugate_gradient_with_jacobian(fun, x0, jac.as_ref(), options)
-}
-
-/// Project search direction to respect bounds
-#[allow(dead_code)]
-fn project_search_direction(p: &mut Array1<f64>, x: &Array1<f64>, bounds: &Bounds) {
-    for i in 0..p.len() {
-        // For dimensions at the bound, zero out search direction if it would go outside bounds
-        if let Some(lb) = bounds.lower[i] {
-            if (x[i] - lb).abs() < 1e-10 && p[i] < 0.0 {
-                p[i] = 0.0;
-            }
-        }
-        if let Some(ub) = bounds.upper[i] {
-            if (x[i] - ub).abs() < 1e-10 && p[i] > 0.0 {
-                p[i] = 0.0;
-            }
-        }
-    }
-}
-
-/// Helper function for line search in Conjugate Gradient method with optional bounds support
-#[allow(dead_code)]
-fn line_search_cg<F, S>(
-    fun: &mut F,
-    x: &Array1<f64>,
-    direction: &Array1<f64>,
-    f_x: f64,
-    nfev: &mut usize,
-    bounds: Option<&Bounds>,
-) -> (f64, f64)
-where
-    F: FnMut(&ArrayView1<f64>) -> S,
-    S: Into<f64>,
-{
-    // Get bounds on the line search parameter
-    let (a_min, a_max) = if let Some(b) = bounds {
-        compute_line_bounds(x, direction, Some(b))
-    } else {
-        (f64::NEG_INFINITY, f64::INFINITY)
-    };
-
-    // Use a simple backtracking line search with bounds
-    let c1 = 1e-4; // Sufficient decrease parameter
-    let rho = 0.5; // Backtracking parameter
-
-    // Start with alpha with min(1.0, a_max) to ensure we're within bounds
-    let mut alpha = if a_max < 1.0 { a_max * 0.99 } else { 1.0 };
-
-    // If bounds fully constrain movement, return that constrained step
-    if a_max <= 0.0 || a_min >= a_max {
-        alpha = if a_max > 0.0 { a_max } else { 0.0 };
-        let x_new = x + alpha * direction;
-        *nfev += 1;
-        let f_new = fun(&x_new.view()).into();
-        return (alpha, f_new);
-    }
-
-    // Function to evaluate a point on the line
-    let mut f_line = |alpha: f64| {
-        let mut x_new = x + alpha * direction;
-
-        // Project onto bounds (if needed)
-        if let Some(bounds) = bounds {
-            if let Some(slice) = x_new.as_slice_mut() {
-                bounds.project(slice);
-            }
-        }
-
-        *nfev += 1;
-        fun(&x_new.view()).into()
-    };
-
-    // Initial step
-    let mut f_new = f_line(alpha);
-
-    // Backtracking until Armijo condition is satisfied or we hit the lower bound
-    let slope = direction.mapv(|d| d.powi(2)).sum();
-    while f_new > f_x - c1 * alpha * slope.abs() && alpha > a_min {
-        alpha *= rho;
-
-        // Ensure alpha is at least a_min
-        if alpha < a_min {
-            alpha = a_min;
-        }
-
-        f_new = f_line(alpha);
-
-        // Prevent infinite loops for very small steps
-        if alpha < 1e-10 {
-            break;
-        }
-    }
-
-    (alpha, f_new)
 }
 
 /// Compute bounds for line search parameter

@@ -6,11 +6,12 @@
 
 use crate::error::OptimizeError;
 use crate::sparse_numdiff::{sparse_jacobian, SparseFiniteDiffOptions};
-use crate::unconstrained::line_search::backtracking_line_search;
+use crate::unconstrained::descent::{
+    minimize_by_descent, Correction, DirectionModel, LimitedMemory, Problem, QuasiNewton, Stopping,
+};
 use crate::unconstrained::result::OptimizeResult;
-use crate::unconstrained::utils::check_convergence;
 use crate::unconstrained::Options;
-use scirs2_core::ndarray::{Array1, Array2, ArrayView1, Axis};
+use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
 use scirs2_core::random::{Rng, RngExt};
 use scirs2_sparse::{csr_array::CsrArray, sparray::SparseArray};
 
@@ -52,226 +53,42 @@ where
     F: Fn(&ArrayView1<f64>) -> S + Clone + Sync,
     S: Into<f64> + Clone,
 {
-    let n = x0.len();
     let base_opts = &options.base_options;
-    let sparse_opts = &options.sparse_options;
+    let use_sparse = options.use_sparse_operations && x0.len() >= options.sparse_threshold;
 
-    // Decide whether to use sparse operations based on problem size
-    let use_sparse = options.use_sparse_operations && n >= options.sparse_threshold;
-
-    // Initialize variables
-    let mut x = x0.to_owned();
-    let bounds = base_opts.bounds.as_ref();
-
-    // Ensure initial point is within bounds
-    if let Some(bounds) = bounds {
-        bounds.project(x.as_slice_mut().expect("Operation failed"));
-    }
-
-    let mut f = fun(&x.view()).into();
-
-    // Calculate initial gradient
-    let mut g = if use_sparse && options.sparsity_pattern.is_some() {
-        // Use sparse gradient computation
-        compute_sparse_gradient(&fun, &x.view(), sparse_opts)?
-    } else {
-        // Use dense gradient computation - create a mutable wrapper
-        let mut fun_wrapper = |x_val: &ArrayView1<f64>| fun(x_val);
-        crate::unconstrained::utils::finite_difference_gradient(
-            &mut fun_wrapper,
-            &x.view(),
-            base_opts.eps,
-        )?
+    let sparse_gradient = |x: &ArrayView1<f64>| {
+        compute_sparse_gradient(&fun, x, &options.sparse_options)
+            .unwrap_or_else(|_| Array1::from_elem(x.len(), f64::NAN))
     };
-
-    // Initialize inverse Hessian approximation
-    let mut h_inv = if use_sparse {
-        // For sparse case, we could use L-BFGS-like limited memory approach
-        // or a sparse approximation of the inverse Hessian
-        None
-    } else {
-        Some(Array2::eye(n))
-    };
-
-    // For sparse case, use L-BFGS-like storage
-    let mut s_history: Vec<Array1<f64>> = Vec::new();
-    let mut y_history: Vec<Array1<f64>> = Vec::new();
-    let max_history = 10; // L-BFGS memory
-
-    // Initialize counters
-    let mut iter = 0;
-    let mut nfev = 1; // Initial function evaluation
-
-    // Main loop
-    while iter < base_opts.max_iter {
-        // Check convergence on gradient
-        if g.mapv(|gi| gi.abs()).sum() < base_opts.gtol {
-            break;
-        }
-
-        // Compute search direction
-        let mut p = if use_sparse && !s_history.is_empty() {
-            // Use L-BFGS two-loop recursion for sparse case
-            compute_lbfgs_direction(&g, &s_history, &y_history)
-        } else if let Some(ref h) = h_inv {
-            // Use dense BFGS
-            -h.dot(&g)
+    // The points of these differences do not know about bounds.
+    let gradient: Option<&dyn Fn(&ArrayView1<f64>) -> Array1<f64>> =
+        if use_sparse && options.sparsity_pattern.is_some() && base_opts.bounds.is_none() {
+            Some(&sparse_gradient)
         } else {
-            // Fallback: steepest descent
-            -&g
+            None
         };
-
-        // Project search direction for bounded optimization
-        if let Some(bounds) = bounds {
-            for i in 0..n {
-                let mut can_decrease = true;
-                let mut can_increase = true;
-
-                // Check if at boundary
-                if let Some(lb) = bounds.lower[i] {
-                    if x[i] <= lb + base_opts.eps {
-                        can_decrease = false;
-                    }
-                }
-                if let Some(ub) = bounds.upper[i] {
-                    if x[i] >= ub - base_opts.eps {
-                        can_increase = false;
-                    }
-                }
-
-                // Project gradient component
-                if (g[i] > 0.0 && !can_decrease) || (g[i] < 0.0 && !can_increase) {
-                    p[i] = 0.0;
-                }
-            }
-
-            // If no movement is possible, we're at a constrained optimum
-            if p.mapv(|pi| pi.abs()).sum() < 1e-10 {
-                break;
-            }
-        }
-
-        // Line search
-        let alpha_init = 1.0;
-        let mut fun_wrapper = |x_val: &ArrayView1<f64>| fun(x_val);
-        let (alpha, f_new) = backtracking_line_search(
-            &mut fun_wrapper,
-            &x.view(),
-            f,
-            &p.view(),
-            &g.view(),
-            alpha_init,
-            0.0001,
-            0.5,
-            bounds,
-        );
-
-        nfev += 1;
-
-        // Update position
-        let s = alpha * &p;
-        let x_new = &x + &s;
-
-        // Check step size convergence
-        if s.mapv(|si| si.abs()).sum() < base_opts.xtol {
-            x = x_new;
-            break;
-        }
-
-        // Calculate new gradient
-        let g_new = if use_sparse && options.sparsity_pattern.is_some() {
-            compute_sparse_gradient(&fun, &x_new.view(), sparse_opts)?
-        } else {
-            let mut fun_wrapper = |x_val: &ArrayView1<f64>| fun(x_val);
-            crate::unconstrained::utils::finite_difference_gradient(
-                &mut fun_wrapper,
-                &x_new.view(),
-                base_opts.eps,
-            )?
-        };
-
-        nfev += n; // Approximate function evaluations for gradient
-
-        // Gradient difference
-        let y = &g_new - &g;
-
-        // Check convergence on function value
-        if check_convergence(
-            f - f_new,
-            0.0,
-            g_new.mapv(|gi| gi.abs()).sum(),
-            base_opts.ftol,
-            0.0,
-            base_opts.gtol,
-        ) {
-            x = x_new;
-            g = g_new;
-            break;
-        }
-
-        // Update approximation
-        let s_dot_y = s.dot(&y);
-        if s_dot_y > 1e-10 {
-            if use_sparse {
-                // Update L-BFGS history
-                s_history.push(s.clone());
-                y_history.push(y.clone());
-
-                // Keep only recent history
-                if s_history.len() > max_history {
-                    s_history.remove(0);
-                    y_history.remove(0);
-                }
-            } else if let Some(ref mut h) = h_inv {
-                // Dense BFGS update
-                let rho = 1.0 / s_dot_y;
-                let i_mat = Array2::eye(n);
-
-                let y_col = y.clone().insert_axis(Axis(1));
-                let s_row = s.clone().insert_axis(Axis(0));
-                let y_s_t = y_col.dot(&s_row);
-                let term1 = &i_mat - &(&y_s_t * rho);
-
-                let s_col = s.clone().insert_axis(Axis(1));
-                let y_row = y.clone().insert_axis(Axis(0));
-                let s_y_t = s_col.dot(&y_row);
-                let term2 = &i_mat - &(&s_y_t * rho);
-
-                let term3 = term1.dot(h);
-                *h = term3.dot(&term2) + rho * s_col.dot(&s_row);
-            }
-        }
-
-        // Update variables for next iteration
-        x = x_new;
-        f = f_new;
-        g = g_new;
-        iter += 1;
-    }
-
-    // Final check for bounds
-    if let Some(bounds) = bounds {
-        bounds.project(x.as_slice_mut().expect("Operation failed"));
-    }
-
-    // Use original function for final value
-    let final_fun = fun(&x.view());
-
-    Ok(OptimizeResult {
-        x,
-        fun: final_fun,
-        nit: iter,
-        func_evals: nfev,
-        nfev,
-        success: iter < base_opts.max_iter,
-        message: if iter < base_opts.max_iter {
-            "Sparse optimization terminated successfully.".to_string()
-        } else {
-            "Maximum iterations reached.".to_string()
-        },
-        jacobian: Some(g),
-        hessian: None,
-    })
+    let mut value = |x: &ArrayView1<f64>| fun(x).into();
+    let mut problem = Problem::new(
+        &mut value,
+        gradient,
+        None,
+        base_opts.bounds.as_ref(),
+        base_opts.eps,
+    );
+    let mut limited = LimitedMemory::new(10, None);
+    let mut dense = QuasiNewton::new(Correction::Bfgs);
+    let model: &mut dyn DirectionModel = if use_sparse { &mut limited } else { &mut dense };
+    let outcome = minimize_by_descent(
+        &mut problem,
+        x0,
+        &Stopping::from_options(base_opts),
+        base_opts.initial_step,
+        base_opts.maxstep,
+        model,
+    )?;
+    let nfev = problem.nfev + 1;
+    let final_fun = fun(&outcome.x.view());
+    Ok(outcome.into_result(final_fun, nfev))
 }
 
 /// Compute sparse gradient using sparse numerical differentiation

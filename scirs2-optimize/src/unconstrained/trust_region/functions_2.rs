@@ -1,18 +1,20 @@
-//! Auto-generated module
-//!
-//! 🤖 Generated with [SplitRS](https://github.com/cool-japan/splitrs)
+//! Trust-region methods with a nearly exact, a conjugate-gradient and a Lanczos solution of the
+//! subproblem
 
 use crate::error::OptimizeError;
 use crate::unconstrained::result::OptimizeResult;
-use crate::unconstrained::utils::{finite_difference_gradient, finite_difference_hessian};
 use crate::unconstrained::Options;
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
 use scirs2_core::numeric::matrix_functions::symmetric_eigen;
 
+use super::functions::minimize_dense;
+
 /// Implements the Trust-region nearly exact algorithm
+///
+/// `Options::bounds` are respected.
 #[allow(dead_code)]
 pub fn minimize_trust_exact<F, S>(
-    mut fun: F,
+    fun: F,
     x0: Array1<f64>,
     options: &Options,
 ) -> Result<OptimizeResult<S>, OptimizeError>
@@ -20,369 +22,232 @@ where
     F: FnMut(&ArrayView1<f64>) -> S,
     S: Into<f64> + Clone,
 {
-    let ftol = options.ftol;
-    let gtol = options.gtol;
-    let max_iter = options.max_iter;
-    let eps = options.eps;
-    let initial_trust_radius = options.trust_radius.unwrap_or(1.0);
-    let max_trust_radius = options.max_trust_radius.unwrap_or(1000.0);
-    let min_trust_radius = options.min_trust_radius.unwrap_or(1e-10);
-    let eta = options.trust_eta.unwrap_or(1e-4);
-    let n = x0.len();
-    let mut x = x0.to_owned();
-    let mut nfev = 0;
-    let mut f = fun(&x.view()).into();
-    nfev += 1;
-    let mut g = finite_difference_gradient(&mut fun, &x.view(), eps)?;
-    nfev += n;
-    let mut trust_radius = initial_trust_radius;
-    let mut iter = 0;
-    while iter < max_iter {
-        let g_norm = g.dot(&g).sqrt();
-        if g_norm < gtol {
-            break;
-        }
-        let f_old = f;
-        let hess = finite_difference_hessian(&mut fun, &x.view(), eps)?;
-        nfev += n * n;
-        let (step, hits_boundary) = trust_region_exact_subproblem(&g, &hess, trust_radius);
-        let pred_reduction = calculate_predicted_reduction(&g, &hess, &step);
-        let x_new = &x + &step;
-        let f_new = fun(&x_new.view()).into();
-        nfev += 1;
-        let actual_reduction = f - f_new;
-        let ratio = if pred_reduction.abs() < 1e-8 {
-            1.0
-        } else {
-            actual_reduction / pred_reduction
-        };
-        if ratio < 0.25 {
-            trust_radius *= 0.25;
-        } else if ratio > 0.75 && hits_boundary {
-            trust_radius = f64::min(2.0 * trust_radius, max_trust_radius);
-        }
-        if ratio > eta {
-            x = x_new;
-            f = f_new;
-            g = finite_difference_gradient(&mut fun, &x.view(), eps)?;
-            nfev += n;
-        }
-        if trust_radius < min_trust_radius {
-            break;
-        }
-        if ratio > eta && (f_old - f).abs() < ftol * (1.0 + f.abs()) {
-            break;
-        }
-        iter += 1;
-    }
-    let final_fun = fun(&x.view());
-    Ok(OptimizeResult {
-        x,
-        fun: final_fun,
-        nit: iter,
-        func_evals: nfev,
-        nfev,
-        success: iter < max_iter,
-        message: if iter < max_iter {
-            "Optimization terminated successfully.".to_string()
-        } else {
-            "Maximum iterations reached.".to_string()
-        },
-        jacobian: Some(g),
-        hessian: None,
-    })
+    minimize_dense(fun, x0, options, trust_region_exact_subproblem)
 }
-/// Solve the trust-region subproblem using the conjugate gradient method
-#[allow(dead_code)]
+
+/// Solve the trust-region subproblem using the conjugate gradient method of Steihaug and Toint
 pub(super) fn trust_region_subproblem(
     g: &Array1<f64>,
     hess: &Array2<f64>,
     trust_radius: f64,
 ) -> (Array1<f64>, bool) {
     let n = g.len();
-    let mut p = -g.clone();
-    if g.dot(g) < 1e-10 {
-        return (Array1::zeros(n), false);
-    }
-    let mut s = Array1::zeros(n);
-    let mut r = g.clone();
     let g_norm = g.dot(g).sqrt();
-    let cg_tol = f64::min(0.1, g_norm);
-    let max_cg_iters = n * 2;
-    let mut hits_boundary = false;
-    for _ in 0..max_cg_iters {
+    let mut s = Array1::zeros(n);
+    if g_norm == 0.0 {
+        return (s, false);
+    }
+    let cg_tol = g_norm * f64::min(0.1, g_norm.sqrt());
+    let mut p = -g;
+    let mut r = g.clone();
+    let mut rr = r.dot(&r);
+    for _ in 0..2 * n + 10 {
         let hp = hess.dot(&p);
         let php = p.dot(&hp);
-        if php <= 0.0 {
-            let (_alpha, boundary_step) = find_boundary_step(&s, &p, trust_radius);
-            hits_boundary = true;
-            return (boundary_step, hits_boundary);
+        if !(php > 0.0) {
+            return (find_boundary_step(&s, &p, trust_radius), true);
         }
-        let alpha = r.dot(&r) / php;
+        let alpha = rr / php;
         let s_next = &s + &(&p * alpha);
-        if s_next.dot(&s_next).sqrt() >= trust_radius {
-            let (_alpha, boundary_step) = find_boundary_step(&s, &p, trust_radius);
-            hits_boundary = true;
-            return (boundary_step, hits_boundary);
+        if !(s_next.dot(&s_next).sqrt() < trust_radius) {
+            return (find_boundary_step(&s, &p, trust_radius), true);
         }
         s = s_next;
         r = &r + &(&hp * alpha);
-        if r.dot(&r).sqrt() < cg_tol {
+        let rr_next = r.dot(&r);
+        if rr_next.sqrt() <= cg_tol {
             break;
         }
-        let r_new_norm_squared = r.dot(&r);
-        let r_old_norm_squared = p.dot(&p);
-        let beta = r_new_norm_squared / r_old_norm_squared;
-        p = -&r + &(&p * beta);
+        p = &p * (rr_next / rr) - &r;
+        rr = rr_next;
     }
-    (s, hits_boundary)
+    (s, false)
 }
+
 /// Solve the trust region subproblem using the Lanczos method
-#[allow(dead_code)]
+///
+/// In the basis of the Lanczos vectors the Hessian is tridiagonal and the gradient a multiple of
+/// the first basis vector. The small problem is solved exactly; the last component of its
+/// solution times the next off-diagonal element is the residual of the large one.
 pub(super) fn trust_region_lanczos_subproblem(
     g: &Array1<f64>,
     hess: &Array2<f64>,
     trust_radius: f64,
 ) -> (Array1<f64>, bool) {
     let n = g.len();
-    let mut v1 = -g.clone();
-    v1 = &v1 / v1.dot(&v1).sqrt();
-    if g.dot(g) < 1e-10 {
+    let g_norm = g.dot(g).sqrt();
+    if g_norm == 0.0 {
         return (Array1::zeros(n), false);
     }
-    let max_lanczos_iters = 10.min(n);
-    let mut v = Vec::with_capacity(max_lanczos_iters);
-    v.push(v1);
-    let mut alpha = Vec::with_capacity(max_lanczos_iters);
-    let mut beta = Vec::with_capacity(max_lanczos_iters);
-    let mut w = hess.dot(&v[0]);
-    alpha.push(w.dot(&v[0]));
-    let mut hits_boundary = false;
-    for j in 1..max_lanczos_iters {
-        if j > 1 {
-            w -= &(&v[j - 2] * beta[j - 2]);
-        }
-        w -= &(&v[j - 1] * alpha[j - 1]);
-        for vi in v.iter().take(j) {
-            let projection = w.dot(vi);
-            w -= &(vi * projection);
-        }
-        let b = w.dot(&w).sqrt();
-        beta.push(b);
-        if b < 1e-10 {
-            break;
-        }
-        let vj = &w / b;
-        v.push(vj.clone());
-        w = hess.dot(&vj);
-        alpha.push(w.dot(&vj));
-    }
-    let k = alpha.len();
-    let mut t = Array2::zeros((k, k));
-    for i in 0..k {
-        t[[i, i]] = alpha[i];
-        if i < k - 1 {
-            t[[i, i + 1]] = beta[i];
-            t[[i + 1, i]] = beta[i];
-        }
-    }
-    let mut lambda_min = alpha[0];
-    for &a in alpha.iter().take(k).skip(1) {
-        lambda_min = f64::min(lambda_min, a);
-    }
-    let mut lambda = if lambda_min < 0.0 {
-        -lambda_min + 0.1
-    } else {
-        0.0
-    };
-    let mut b = Array1::zeros(k);
-    b[0] = g.dot(g).sqrt();
-    let mut s = Array1::zeros(k);
-    let mut inside_trust_region = false;
-    let max_tr_iters = 10;
-    for _ in 0..max_tr_iters {
-        s = solve_tridiagonal_system(&t, &b, lambda);
-        let norm_s = s.dot(&s).sqrt();
-        if (norm_s - trust_radius).abs() < 1e-6 * trust_radius {
-            inside_trust_region = false;
-            hits_boundary = true;
-            break;
-        } else if norm_s < trust_radius {
-            inside_trust_region = true;
-            if lambda < 1e-10 {
-                break;
+    let tolerance = g_norm * f64::min(1e-2, g_norm.sqrt());
+    let mut basis: Vec<Array1<f64>> = vec![g / g_norm];
+    let mut diagonal: Vec<f64> = Vec::new();
+    let mut beside: Vec<f64> = Vec::new();
+    loop {
+        let k = basis.len();
+        let mut w = hess.dot(&basis[k - 1]);
+        diagonal.push(w.dot(&basis[k - 1]));
+        // Twice, because once is not enough to keep the vectors orthogonal.
+        for _ in 0..2 {
+            for v in &basis {
+                let overlap = w.dot(v);
+                w.scaled_add(-overlap, v);
             }
-            lambda /= 4.0;
-        } else {
-            lambda *= 2.0;
         }
+        let next = w.dot(&w).sqrt();
+        let scale = diagonal
+            .iter()
+            .chain(&beside)
+            .fold(f64::MIN_POSITIVE, |m: f64, v| m.max(v.abs()));
+        let last = k == n || !(next > 1e-12 * scale);
+        if last || k < 10 || k % 5 == 0 {
+            let small = Array2::from_shape_fn((k, k), |(i, j)| match i.abs_diff(j) {
+                0 => diagonal[i],
+                1 => beside[i.min(j)],
+                _ => 0.0,
+            });
+            let mut rhs = Array1::zeros(k);
+            rhs[0] = g_norm;
+            let (h, hits) = trust_region_exact_subproblem(&rhs, &small, trust_radius);
+            if last || next * h[k - 1].abs() <= tolerance {
+                let mut step = Array1::zeros(n);
+                for (v, &weight) in basis.iter().zip(&h) {
+                    step.scaled_add(weight, v);
+                }
+                return (step, hits);
+            }
+        }
+        beside.push(next);
+        basis.push(w / next);
     }
-    let mut step: Array1<f64> = Array1::zeros(n);
-    for (i, vi) in v.iter().take(k).enumerate() {
-        step += &(vi * s[i]);
-    }
-    if inside_trust_region && lambda > 1e-10 {
-        let norm_step = step.dot(&step).sqrt();
-        step = &step * (trust_radius / norm_step);
-        hits_boundary = true;
-    }
-    (step, hits_boundary)
 }
+
 /// Solve the trust region subproblem using the exact method with eigendecomposition
-#[allow(dead_code)]
+///
+/// The solution is `p(λ) = -(H + λ)⁻¹ g` with the smallest `λ >= 0` for which the matrix is
+/// positive semidefinite and `|p| <= radius` (Moré & Sorensen, SIAM J. Sci. Stat. Comput. 4,
+/// 1983). In the "hard case" a part along the eigenvector of the smallest eigenvalue is added.
 fn trust_region_exact_subproblem(
     g: &Array1<f64>,
     hess: &Array2<f64>,
     trust_radius: f64,
 ) -> (Array1<f64>, bool) {
     let n = g.len();
-    if g.dot(g) < 1e-10 {
+    let g_norm = g.dot(g).sqrt();
+    if g_norm == 0.0 {
         return (Array1::zeros(n), false);
     }
     let Ok((eigvals, eigvecs)) = symmetric_eigen(&hess.view()) else {
         // The Hessian is not finite: the direction of the gradient is all that is known.
-        return (g * (-trust_radius / g.dot(g).sqrt()), true);
+        return (g * (-trust_radius / g_norm), true);
     };
-    let min_eigval = eigvals.iter().cloned().fold(f64::INFINITY, f64::min);
-    let mut g_transformed = Array1::zeros(n);
-    for i in 0..n {
-        let eigvec_i = eigvecs.column(i);
-        g_transformed[i] = -eigvec_i.dot(g);
-    }
+    let (lowest, min_eigval) =
+        eigvals
+            .iter()
+            .copied()
+            .enumerate()
+            .fold(
+                (0, f64::INFINITY),
+                |m, (i, v)| if v < m.1 { (i, v) } else { m },
+            );
+    let rotated = eigvecs.t().dot(g);
+    let coefficients = |lambda: f64| -> Array1<f64> {
+        rotated
+            .iter()
+            .zip(&eigvals)
+            .map(|(&c, &e)| if c == 0.0 { 0.0 } else { -c / (e + lambda) })
+            .collect()
+    };
+    let length = |p: &Array1<f64>| p.dot(p).sqrt();
+
     if min_eigval > 0.0 {
-        let mut newton_step = Array1::zeros(n);
-        for i in 0..n {
-            newton_step[i] = g_transformed[i] / eigvals[i];
-        }
-        let mut step: Array1<f64> = Array1::zeros(n);
-        for i in 0..n {
-            let eigvec_i = eigvecs.column(i);
-            step += &(&eigvec_i * newton_step[i]);
-        }
-        let step_norm = step.dot(&step).sqrt();
-        if step_norm <= trust_radius {
-            return (step, false);
+        let p = coefficients(0.0);
+        if length(&p) <= trust_radius {
+            return (eigvecs.dot(&p), false);
         }
     }
-    let phi = |lambda: f64| -> f64 {
-        let mut norm_squared = 0.0;
-        for i in 0..n {
-            let step_i = g_transformed[i] / (eigvals[i] + lambda);
-            norm_squared += step_i * step_i;
-        }
-        norm_squared.sqrt() - trust_radius
-    };
-    let lambda_min = if min_eigval > 0.0 {
-        0.0
-    } else {
-        -min_eigval + 1e-6
-    };
-    let lambda_max = lambda_min + 1000.0;
-    let lambda = find_lambda_bisection(lambda_min, lambda_max, phi);
-    let mut opt_step_transformed = Array1::zeros(n);
-    for i in 0..n {
-        opt_step_transformed[i] = g_transformed[i] / (eigvals[i] + lambda);
-    }
-    let mut step: Array1<f64> = Array1::zeros(n);
-    for i in 0..n {
-        let eigvec_i = eigvecs.column(i);
-        step += &(&eigvec_i * opt_step_transformed[i]);
-    }
-    (step, true)
-}
-/// Find a step that lies on the trust region boundary
-#[allow(dead_code)]
-fn find_boundary_step(s: &Array1<f64>, p: &Array1<f64>, trust_radius: f64) -> (f64, Array1<f64>) {
-    let s_norm_squared = s.dot(s);
-    let p_norm_squared = p.dot(p);
-    let s_dot_p = s.dot(p);
-    let a = p_norm_squared;
-    let b = 2.0 * s_dot_p;
-    let c = s_norm_squared - trust_radius * trust_radius;
-    let disc = b * b - 4.0 * a * c;
-    let disc = f64::max(disc, 0.0);
-    let alpha = (-b + disc.sqrt()) / (2.0 * a);
-    let boundary_step = s + &(p * alpha);
-    (alpha, boundary_step)
-}
-/// Calculate the predicted reduction in the quadratic model
-#[allow(dead_code)]
-pub(super) fn calculate_predicted_reduction(
-    g: &Array1<f64>,
-    hess: &Array2<f64>,
-    step: &Array1<f64>,
-) -> f64 {
-    let g_dot_s = g.dot(step);
-    let s_dot_bs = step.dot(&hess.dot(step));
-    -g_dot_s - 0.5 * s_dot_bs
-}
-/// Solve a tridiagonal system (T + lambda*I)x = b
-#[allow(dead_code)]
-fn solve_tridiagonal_system(t: &Array2<f64>, b: &Array1<f64>, lambda: f64) -> Array1<f64> {
-    let n = t.shape()[0];
-    let mut d = Array1::zeros(n);
-    let mut e = Array1::zeros(n - 1);
-    for i in 0..n {
-        d[i] = t[[i, i]] + lambda;
-        if i < n - 1 {
-            e[i] = t[[i, i + 1]];
+
+    let mut low = (-min_eigval).max(0.0);
+    let mut high = (g_norm / trust_radius - min_eigval).max(low);
+    let spread = eigvals.iter().fold(0.0, |m: f64, v| m.max(v.abs()));
+
+    // Hard case: the gradient has no part along the lowest eigenvectors, so that `|p(λ)|` stays
+    // below the radius down to the smallest admissible λ.
+    if min_eigval <= 0.0 {
+        let mut p: Array1<f64> = rotated
+            .iter()
+            .zip(&eigvals)
+            .map(|(&c, &e)| {
+                if e - min_eigval <= 1e-12 * spread {
+                    0.0
+                } else {
+                    -c / (e - min_eigval)
+                }
+            })
+            .collect();
+        let along: f64 = rotated
+            .iter()
+            .zip(&eigvals)
+            .filter(|(_, &e)| e - min_eigval <= 1e-12 * spread)
+            .map(|(&c, _)| c * c)
+            .sum::<f64>()
+            .sqrt();
+        let missing = trust_radius * trust_radius - p.dot(&p);
+        if along <= 1e-14 * g_norm && missing >= 0.0 {
+            if min_eigval == 0.0 {
+                return (eigvecs.dot(&p), false);
+            }
+            p[lowest] = missing.sqrt();
+            return (eigvecs.dot(&p), true);
         }
     }
-    let mut u = Array1::zeros(n);
-    let mut w = d[0];
-    u[0] = b[0] / w;
-    for i in 1..n {
-        let temp = e[i - 1] / w;
-        d[i] -= temp * e[i - 1];
-        w = d[i];
-        u[i] = (b[i] - temp * u[i - 1]) / w;
-    }
-    let mut x = Array1::zeros(n);
-    x[n - 1] = u[n - 1];
-    for i in (0..n - 1).rev() {
-        x[i] = u[i] - e[i] * x[i + 1] / d[i];
-    }
-    x
-}
-/// Find the optimal lambda using the bisection method
-#[allow(dead_code)]
-fn find_lambda_bisection<F>(a: f64, b: f64, f: F) -> f64
-where
-    F: Fn(f64) -> f64,
-{
-    let mut a = a;
-    let mut b = b;
-    let tol = 1e-10;
-    let max_iter = 100;
-    let mut fa = f(a);
-    if fa > 0.0 {
-        let mut b_temp = a + 1.0;
-        let mut fb_temp = f(b_temp);
-        while fb_temp > 0.0 && b_temp < 1e6 {
-            b_temp *= 2.0;
-            fb_temp = f(b_temp);
+
+    let mut lambda = if low > 0.0 { 0.5 * (low + high) } else { low };
+    for _ in 0..200 {
+        let p = coefficients(lambda);
+        let size = length(&p);
+        if (size - trust_radius).abs() <= 1e-10 * trust_radius {
+            break;
         }
-        if fb_temp > 0.0 {
-            return a;
-        }
-        b = b_temp;
-    } else if fa == 0.0 {
-        return a;
-    }
-    let mut iter = 0;
-    while (b - a) > tol && iter < max_iter {
-        let c = (a + b) / 2.0;
-        let fc = f(c);
-        if fc.abs() < tol {
-            return c;
-        }
-        if fc * fa < 0.0 {
-            b = c;
+        if size > trust_radius {
+            low = lambda;
         } else {
-            a = c;
-            fa = fc;
+            high = lambda;
         }
-        iter += 1;
+        // Newton's method for 1/|p(λ)| - 1/radius, which is nearly linear in λ
+        let weighted: f64 = p
+            .iter()
+            .zip(&eigvals)
+            .map(|(&c, &e)| if c == 0.0 { 0.0 } else { c * c / (e + lambda) })
+            .sum();
+        let next = lambda + (size * size / weighted) * (size - trust_radius) / trust_radius;
+        lambda = if next > low && next < high {
+            next
+        } else {
+            0.5 * (low + high)
+        };
+        if high - low <= 1e-15 * high {
+            break;
+        }
     }
-    (a + b) / 2.0
+    let mut p = coefficients(lambda);
+    let size = length(&p);
+    if size > trust_radius {
+        p *= trust_radius / size;
+    }
+    (eigvecs.dot(&p), true)
+}
+
+/// Find a step that lies on the trust region boundary
+fn find_boundary_step(s: &Array1<f64>, p: &Array1<f64>, trust_radius: f64) -> Array1<f64> {
+    let a = p.dot(p);
+    let half_b = s.dot(p);
+    let c = f64::min(s.dot(s) - trust_radius * trust_radius, 0.0);
+    let root = (half_b * half_b - a * c).sqrt();
+    let alpha = if half_b > 0.0 {
+        -c / (half_b + root)
+    } else {
+        (root - half_b) / a
+    };
+    s + &(p * alpha)
 }

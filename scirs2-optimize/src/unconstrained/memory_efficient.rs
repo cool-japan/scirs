@@ -5,9 +5,8 @@
 //! memory pool management.
 
 use crate::error::OptimizeError;
-use crate::unconstrained::line_search::backtracking_line_search;
+use crate::unconstrained::lbfgs::minimize_limited_memory;
 use crate::unconstrained::result::OptimizeResult;
-use crate::unconstrained::utils::check_convergence;
 use crate::unconstrained::Options;
 use scirs2_core::ndarray::{Array1, ArrayView1};
 use std::collections::VecDeque;
@@ -135,7 +134,7 @@ impl StreamingGradient {
 /// Memory-efficient L-BFGS implementation with bounded history
 #[allow(dead_code)]
 pub fn minimize_memory_efficient_lbfgs<F, S>(
-    mut fun: F,
+    fun: F,
     x0: Array1<f64>,
     options: &MemoryOptions,
 ) -> Result<OptimizeResult<S>, OptimizeError>
@@ -143,18 +142,8 @@ where
     F: FnMut(&ArrayView1<f64>) -> S + Clone,
     S: Into<f64> + Clone,
 {
-    let n = x0.len();
-    let base_opts = &options.base_options;
-
-    // Initialize memory pool if enabled
-    let mut memory_pool = if options.use_memory_pool {
-        Some(MemoryPool::new(options.max_history * 2))
-    } else {
-        None
-    };
-
     // Estimate memory usage
-    let estimated_memory = estimate_memory_usage(n, options.max_history);
+    let estimated_memory = estimate_memory_usage(x0.len(), options.max_history);
     if options.max_memory_bytes > 0 && estimated_memory > options.max_memory_bytes {
         return Err(OptimizeError::ValueError(format!(
             "Estimated memory usage ({} bytes) exceeds limit ({} bytes). Consider reducing max_history or chunk_size.",
@@ -162,191 +151,13 @@ where
         )));
     }
 
-    // Initialize variables
-    let mut x = x0.to_owned();
-    let bounds = base_opts.bounds.as_ref();
-
-    // Ensure initial point is within bounds
-    if let Some(bounds) = bounds {
-        bounds.project(x.as_slice_mut().expect("Operation failed"));
-    }
-
-    let mut f = fun(&x.view()).into();
-
-    // Initialize streaming gradient computer
-    let streaming_grad = StreamingGradient::new(options.chunk_size, base_opts.eps);
-
-    // Calculate initial gradient
-    let mut g = streaming_grad.compute(&mut fun, &x.view())?;
-
-    // L-BFGS history with bounded size
-    let mut s_history: VecDeque<Array1<f64>> = VecDeque::new();
-    let mut y_history: VecDeque<Array1<f64>> = VecDeque::new();
-
-    // Initialize counters
-    let mut iter = 0;
-    let mut nfev = 1 + n.div_ceil(options.chunk_size); // Initial function evaluations
-
-    // Main loop
-    while iter < base_opts.max_iter {
-        // Check convergence on gradient
-        if g.mapv(|gi| gi.abs()).sum() < base_opts.gtol {
-            break;
-        }
-
-        // Compute search direction using L-BFGS two-loop recursion
-        let mut p = if s_history.is_empty() {
-            // Use steepest descent if no history
-            get_array_from_pool(&mut memory_pool, n, |_| -&g)
-        } else {
-            compute_lbfgs_direction_memory_efficient(&g, &s_history, &y_history, &mut memory_pool)?
-        };
-
-        // Project search direction for bounded optimization
-        if let Some(bounds) = bounds {
-            for i in 0..n {
-                let mut can_decrease = true;
-                let mut can_increase = true;
-
-                // Check if at boundary
-                if let Some(lb) = bounds.lower[i] {
-                    if x[i] <= lb + base_opts.eps {
-                        can_decrease = false;
-                    }
-                }
-                if let Some(ub) = bounds.upper[i] {
-                    if x[i] >= ub - base_opts.eps {
-                        can_increase = false;
-                    }
-                }
-
-                // Project gradient component
-                if (g[i] > 0.0 && !can_decrease) || (g[i] < 0.0 && !can_increase) {
-                    p[i] = 0.0;
-                }
-            }
-
-            // If no movement is possible, we're at a constrained optimum
-            if p.mapv(|pi| pi.abs()).sum() < 1e-10 {
-                return_array_to_pool(&mut memory_pool, p);
-                break;
-            }
-        }
-
-        // Line search
-        let alpha_init = 1.0;
-        let (alpha, f_new) = backtracking_line_search(
-            &mut fun,
-            &x.view(),
-            f,
-            &p.view(),
-            &g.view(),
-            alpha_init,
-            0.0001,
-            0.5,
-            bounds,
-        );
-
-        nfev += 1;
-
-        // Update position
-        let s = get_array_from_pool(&mut memory_pool, n, |_| alpha * &p);
-        let x_new = &x + &s;
-
-        // Check step size convergence
-        if array_norm_chunked(&s, options.chunk_size) < base_opts.xtol {
-            return_array_to_pool(&mut memory_pool, s);
-            return_array_to_pool(&mut memory_pool, p);
-            x = x_new;
-            break;
-        }
-
-        // Calculate new gradient using streaming approach
-        let g_new = streaming_grad.compute(&mut fun, &x_new.view())?;
-        nfev += n.div_ceil(options.chunk_size);
-
-        // Gradient difference
-        let y = get_array_from_pool(&mut memory_pool, n, |_| &g_new - &g);
-
-        // Check convergence on function value
-        if check_convergence(
-            f - f_new,
-            0.0,
-            g_new.mapv(|gi| gi.abs()).sum(),
-            base_opts.ftol,
-            0.0,
-            base_opts.gtol,
-        ) {
-            return_array_to_pool(&mut memory_pool, s);
-            return_array_to_pool(&mut memory_pool, y);
-            return_array_to_pool(&mut memory_pool, p);
-            x = x_new;
-            g = g_new;
-            break;
-        }
-
-        // Update L-BFGS history with memory management
-        let s_dot_y = chunked_dot_product(&s, &y, options.chunk_size);
-        if s_dot_y > 1e-10 {
-            // Add to history
-            s_history.push_back(s);
-            y_history.push_back(y);
-
-            // Remove oldest entries if history is too long
-            while s_history.len() > options.max_history {
-                if let Some(old_s) = s_history.pop_front() {
-                    return_array_to_pool(&mut memory_pool, old_s);
-                }
-                if let Some(old_y) = y_history.pop_front() {
-                    return_array_to_pool(&mut memory_pool, old_y);
-                }
-            }
-        } else {
-            // Don't update history, just return arrays to pool
-            return_array_to_pool(&mut memory_pool, s);
-            return_array_to_pool(&mut memory_pool, y);
-        }
-
-        return_array_to_pool(&mut memory_pool, p);
-
-        // Update variables for next iteration
-        x = x_new;
-        f = f_new;
-        g = g_new;
-        iter += 1;
-    }
-
-    // Clean up remaining arrays in history
-    while let Some(s) = s_history.pop_front() {
-        return_array_to_pool(&mut memory_pool, s);
-    }
-    while let Some(y) = y_history.pop_front() {
-        return_array_to_pool(&mut memory_pool, y);
-    }
-
-    // Final check for bounds
-    if let Some(bounds) = bounds {
-        bounds.project(x.as_slice_mut().expect("Operation failed"));
-    }
-
-    // Use original function for final value
-    let final_fun = fun(&x.view());
-
-    Ok(OptimizeResult {
-        x,
-        fun: final_fun,
-        nit: iter,
-        func_evals: nfev,
-        nfev,
-        success: iter < base_opts.max_iter,
-        message: if iter < base_opts.max_iter {
-            "Memory-efficient optimization terminated successfully.".to_string()
-        } else {
-            "Maximum iterations reached.".to_string()
-        },
-        jacobian: Some(g),
-        hessian: None,
-    })
+    minimize_limited_memory(
+        fun,
+        None::<fn(&ArrayView1<f64>) -> Array1<f64>>,
+        x0,
+        &options.base_options,
+        options.max_history,
+    )
 }
 
 /// Memory-efficient L-BFGS direction computation

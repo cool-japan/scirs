@@ -5,7 +5,12 @@
 //! without forming the full Hessian matrix. This makes them suitable for very large-scale problems.
 
 use crate::error::OptimizeError;
-use crate::unconstrained::{line_search::backtracking_line_search, OptimizeResult};
+use crate::unconstrained::descent::{
+    forcing, masked, minimize_by_descent, norm, truncated_solve, Direction, DirectionModel,
+    Outcome, Problem, Stopping,
+};
+use crate::unconstrained::trust_region::driver::{minimize_in_regions, Region, RegionModel};
+use crate::unconstrained::{Bounds, OptimizeResult};
 use scirs2_core::ndarray::{Array1, ArrayView1};
 use std::collections::VecDeque;
 
@@ -99,7 +104,6 @@ impl TruncatedNewtonState {
     }
 
     /// Apply LBFGS preconditioning to a vector
-    #[allow(dead_code)]
     fn apply_lbfgs_preconditioner(&self, r: &Array1<f64>) -> Array1<f64> {
         if self.lbfgs_s.is_empty() {
             return r.clone();
@@ -135,147 +139,228 @@ impl TruncatedNewtonState {
     }
 }
 
-/// Compute Hessian-vector product using finite differences
-#[allow(dead_code)]
-fn hessian_vector_product<F>(
-    grad_fn: &mut F,
-    x: &Array1<f64>,
-    p: &Array1<f64>,
-    eps: f64,
-) -> Result<Array1<f64>, OptimizeError>
-where
-    F: FnMut(&ArrayView1<f64>) -> Array1<f64>,
-{
-    let _n = x.len();
-    // Compute the step size
-    let step = eps * (1.0 + x.dot(x).sqrt());
-
-    // Forward difference: (grad(x + eps*p) - grad(x)) / eps
-    let x_plus = x + step * p;
-    let grad_plus = grad_fn(&x_plus.view());
-    let grad_x = grad_fn(&x.view());
-
-    let result = (grad_plus - grad_x) / step;
-
-    Ok(result)
-}
-
-/// Solve linear system Hp = -g using conjugate gradient method
-#[allow(dead_code)]
-fn conjugate_gradient_solve<F>(
-    hessian_vec_fn: &mut F,
-    grad: &Array1<f64>,
-    state: &TruncatedNewtonState,
-    options: &TruncatedNewtonOptions,
-    preconditioner: &Preconditioner,
-) -> Result<Array1<f64>, OptimizeError>
-where
-    F: FnMut(&Array1<f64>) -> Result<Array1<f64>, OptimizeError>,
-{
-    let n = grad.len();
-    let mut p = Array1::zeros(n);
-    let mut r = -grad.clone(); // Residual: r = -g - Hp (initially Hp = 0)
-
-    // Apply preconditioning
-    let mut z = match preconditioner {
-        Preconditioner::None => r.clone(),
-        Preconditioner::Diagonal => {
-            if let Some(ref diag) = state.diag_hessian {
-                r.iter()
-                    .zip(diag.iter())
-                    .map(|(&ri, &di)| {
-                        if di.abs() > 1e-12 {
-                            ri / di.max(1e-6)
-                        } else {
-                            ri
-                        }
-                    })
-                    .collect()
-            } else {
-                r.clone()
-            }
+impl TruncatedNewtonState {
+    fn precondition(&self, preconditioner: &Preconditioner, r: &Array1<f64>) -> Array1<f64> {
+        match (preconditioner, &self.diag_hessian) {
+            (Preconditioner::Diagonal, Some(diagonal)) => r / diagonal,
+            (Preconditioner::None | Preconditioner::Diagonal, _) => r.clone(),
+            (Preconditioner::LBFGS { .. }, _) => self.apply_lbfgs_preconditioner(r),
+            (Preconditioner::Custom(function), _) => function(r),
         }
-        Preconditioner::LBFGS { .. } => state.apply_lbfgs_preconditioner(&r),
-        Preconditioner::Custom(precond_fn) => precond_fn(&r),
-    };
-
-    let mut d = z.clone(); // Search direction
-    let mut rsold = r.dot(&z);
-
-    // CG tolerance adaptation
-    let cg_tol = if options.adaptive_cg_tol {
-        let grad_norm = grad.mapv(|x| x.abs()).sum();
-        (options.cg_tol * grad_norm.min(0.5)).max(1e-12)
-    } else {
-        options.cg_tol
-    };
-
-    for iter in 0..options.max_cg_iter {
-        // Check convergence
-        let residual_norm = r.mapv(|x| x.abs()).sum();
-        if residual_norm < cg_tol {
-            break;
-        }
-
-        // Compute Hessian-vector product
-        let hd = hessian_vec_fn(&d)?;
-
-        // Check for negative curvature
-        let dthd = d.dot(&hd);
-        if dthd <= 0.0 {
-            // Negative curvature detected - return current solution
-            if iter == 0 {
-                // If negative curvature on first iteration, use steepest descent
-                return Ok(-grad.clone());
-            }
-            break;
-        }
-
-        // CG update
-        let alpha = rsold / dthd;
-        p = &p + alpha * &d;
-        r = &r - alpha * &hd;
-
-        // Apply preconditioning to new residual
-        z = match preconditioner {
-            Preconditioner::None => r.clone(),
-            Preconditioner::Diagonal => {
-                if let Some(ref diag) = state.diag_hessian {
-                    r.iter()
-                        .zip(diag.iter())
-                        .map(|(&ri, &di)| {
-                            if di.abs() > 1e-12 {
-                                ri / di.max(1e-6)
-                            } else {
-                                ri
-                            }
-                        })
-                        .collect()
-                } else {
-                    r.clone()
-                }
-            }
-            Preconditioner::LBFGS { .. } => state.apply_lbfgs_preconditioner(&r),
-            Preconditioner::Custom(precond_fn) => precond_fn(&r),
-        };
-
-        let rsnew = r.dot(&z);
-        if rsnew < 0.0 {
-            break;
-        }
-
-        let beta = rsnew / rsold;
-        d = &z + beta * &d;
-        rsold = rsnew;
     }
 
-    Ok(p)
+    /// The diagonal of the Hessian; where it is not positive, it is of no use here
+    fn set_diagonal(
+        &mut self,
+        problem: &mut Problem<'_>,
+        at: &Array1<f64>,
+        f: f64,
+        g: &Array1<f64>,
+    ) -> Result<(), OptimizeError> {
+        let mut diagonal = Array1::ones(at.len());
+        for i in 0..at.len() {
+            let (lower, upper) = problem.limits(i);
+            if lower >= upper {
+                continue;
+            }
+            let mut unit = Array1::zeros(at.len());
+            unit[i] = 1.0;
+            diagonal[i] = problem.hessian_times(at, f, g, &unit)?[i];
+        }
+        let largest = diagonal.iter().fold(0.0, |m: f64, v| m.max(v.abs()));
+        self.diag_hessian = (largest > 0.0)
+            .then(|| diagonal.mapv(|v: f64| if v > 1e-10 * largest { v } else { largest }));
+        Ok(())
+    }
+}
+
+/// Newton's equations, solved with products of the Hessian and a vector only
+struct ProductModel {
+    options: TruncatedNewtonOptions,
+    state: TruncatedNewtonState,
+    point: Option<(Array1<f64>, f64, Array1<f64>)>,
+}
+
+impl ProductModel {
+    fn new(options: TruncatedNewtonOptions) -> Self {
+        ProductModel {
+            options,
+            state: TruncatedNewtonState::new(),
+            point: None,
+        }
+    }
+
+    fn tolerance(&self, g: &Array1<f64>) -> f64 {
+        let fixed = self.options.cg_tol * norm(g);
+        if self.options.adaptive_cg_tol {
+            fixed.min(forcing(g))
+        } else {
+            fixed
+        }
+    }
+
+    fn solve(
+        &self,
+        problem: &mut Problem<'_>,
+        at: (&Array1<f64>, f64, &Array1<f64>),
+        g: &Array1<f64>,
+        free: &[bool],
+    ) -> Result<Array1<f64>, OptimizeError> {
+        let (x, f, g_all) = at;
+        truncated_solve(
+            g,
+            self.tolerance(g),
+            self.options.max_cg_iter.max(1),
+            |v| Ok(masked(&problem.hessian_times(x, f, g_all, v)?, free)),
+            |r| {
+                masked(
+                    &self.state.precondition(&self.options.preconditioner, r),
+                    free,
+                )
+            },
+        )
+    }
+
+    fn remember(&mut self, s: &Array1<f64>, y: &Array1<f64>) {
+        if let Preconditioner::LBFGS { memory } = self.options.preconditioner {
+            self.state.update_lbfgs(s.clone(), y.clone(), memory);
+        }
+    }
+}
+
+impl DirectionModel for ProductModel {
+    fn direction(
+        &mut self,
+        problem: &mut Problem<'_>,
+        x: &Array1<f64>,
+        f: f64,
+        g: &Array1<f64>,
+        free: &[bool],
+    ) -> Result<Direction, OptimizeError> {
+        // Differences of the masked gradient are masked again afterwards, but a one-sided
+        // difference needs the whole of it.
+        let g_all = problem.gradient(x, f)?;
+        if matches!(self.options.preconditioner, Preconditioner::Diagonal) {
+            self.state.set_diagonal(problem, x, f, &g_all)?;
+        }
+        let d = self.solve(problem, (x, f, &g_all), g, free)?;
+        Ok(Direction { d, scaled: true })
+    }
+
+    fn update(&mut self, s: &Array1<f64>, y: &Array1<f64>) {
+        self.remember(s, y);
+    }
+
+    fn reset(&mut self) {
+        self.state = TruncatedNewtonState::new();
+    }
+}
+
+impl RegionModel for ProductModel {
+    fn set_point(
+        &mut self,
+        problem: &mut Problem<'_>,
+        x: &Array1<f64>,
+        f: f64,
+        g: &Array1<f64>,
+    ) -> Result<(), OptimizeError> {
+        if let Some((x_old, _, g_old)) = &self.point {
+            let (s, y) = (x - x_old, g - g_old);
+            self.remember(&s, &y);
+        }
+        if matches!(self.options.preconditioner, Preconditioner::Diagonal) {
+            self.state.set_diagonal(problem, x, f, g)?;
+        }
+        self.point = Some((x.clone(), f, g.clone()));
+        Ok(())
+    }
+
+    fn times(
+        &mut self,
+        problem: &mut Problem<'_>,
+        v: &Array1<f64>,
+    ) -> Result<Array1<f64>, OptimizeError> {
+        match &self.point {
+            Some((x, f, g)) => problem.hessian_times(x, *f, g, v),
+            None => Err(OptimizeError::ComputationError(
+                "The model has no point yet".to_string(),
+            )),
+        }
+    }
+
+    fn minimize(
+        &mut self,
+        problem: &mut Problem<'_>,
+        g: &Array1<f64>,
+        free: &[bool],
+        radius: f64,
+    ) -> Result<(Array1<f64>, bool), OptimizeError> {
+        let Some((x, f, g_all)) = &self.point else {
+            return Ok((masked(&-g, free), false));
+        };
+        if !matches!(self.options.preconditioner, Preconditioner::None) {
+            let d = self.solve(problem, (x, *f, g_all), g, free)?;
+            if norm(&d) < radius && g.dot(&d) < 0.0 {
+                return Ok((d, false));
+            }
+        }
+        // Conjugate gradients up to the boundary (Steihaug, SIAM J. Numer. Anal. 20, 1983)
+        let to_boundary = |s: &Array1<f64>, p: &Array1<f64>| {
+            let (a, b) = (p.dot(p), s.dot(p));
+            let c = f64::min(s.dot(s) - radius * radius, 0.0);
+            s + &(p * (((b * b - a * c).sqrt() - b) / a))
+        };
+        let tolerance = self.tolerance(g);
+        let mut s = Array1::zeros(g.len());
+        let mut r = -g;
+        let mut p = r.clone();
+        let mut rr = r.dot(&r);
+        for _ in 0..self.options.max_cg_iter.max(1) {
+            let hp = masked(&problem.hessian_times(x, *f, g_all, &p)?, free);
+            let curvature = p.dot(&hp);
+            if !(curvature > 0.0) {
+                return Ok((to_boundary(&s, &p), true));
+            }
+            let alpha = rr / curvature;
+            let next = &s + &(&p * alpha);
+            if !(norm(&next) < radius) {
+                return Ok((to_boundary(&s, &p), true));
+            }
+            s = next;
+            r.scaled_add(-alpha, &hp);
+            let rr_next = r.dot(&r);
+            if rr_next.sqrt() <= tolerance {
+                break;
+            }
+            p = &r + &(&p * (rr_next / rr));
+            rr = rr_next;
+        }
+        Ok((s, false))
+    }
+}
+
+fn stopping(options: &TruncatedNewtonOptions) -> Stopping {
+    Stopping {
+        gtol: options.tol,
+        ftol: 1e-14,
+        xtol: 1e-14,
+        max_iter: options.max_iter,
+        max_fev: None,
+    }
+}
+
+fn finish(outcome: Outcome, nfev: usize) -> OptimizeResult<f64> {
+    let f = outcome.f;
+    outcome.into_result(f, nfev)
 }
 
 /// Minimize a function using the truncated Newton method
+///
+/// Each direction is an approximate solution of Newton's equations by conjugate gradients, for
+/// which only products of the Hessian and a vector are needed.
 #[allow(dead_code)]
 pub fn minimize_truncated_newton<F, G>(
-    mut fun: F,
+    fun: F,
     grad: Option<G>,
     x0: Array1<f64>,
     options: Option<TruncatedNewtonOptions>,
@@ -285,161 +370,35 @@ where
     G: Fn(&ArrayView1<f64>) -> Array1<f64>,
 {
     let options = options.unwrap_or_default();
-    let mut x = x0.clone();
-    let mut state = TruncatedNewtonState::new();
-    let mut nfev = 0;
-    let mut _njev = 0;
-
-    // Check if we have an analytical gradient
-    let has_grad = grad.is_some();
-
-    for iter in 0..options.max_iter {
-        // Evaluate function and gradient
-        let f = fun(&x.view());
-        nfev += 1;
-
-        let g = if has_grad {
-            grad.as_ref().expect("Operation failed")(&x.view())
-        } else {
-            let eps = (f64::EPSILON).sqrt();
-            finite_diff_gradient(&mut fun, &x.view(), eps)
-        };
-
-        // Check convergence
-        let grad_norm = g.mapv(|x| x.abs()).sum();
-        if grad_norm < options.tol {
-            return Ok(OptimizeResult {
-                x,
-                fun: f,
-                nit: iter,
-                func_evals: nfev,
-                nfev,
-                jacobian: Some(g),
-                hessian: None,
-                success: true,
-                message: "Optimization terminated successfully.".to_string(),
-            });
-        }
-
-        // Update diagonal Hessian approximation for preconditioning
-        if matches!(options.preconditioner, Preconditioner::Diagonal) {
-            let mut diag_hessian = Array1::ones(x.len());
-            for i in 0..x.len() {
-                let mut x_plus = x.clone();
-                let mut x_minus = x.clone();
-                let h = options.hessian_fd_eps * (1.0 + x[i].abs());
-                x_plus[i] += h;
-                x_minus[i] -= h;
-
-                let g_plus = if has_grad {
-                    grad.as_ref().expect("Operation failed")(&x_plus.view())
-                } else {
-                    let eps = (f64::EPSILON).sqrt();
-                    finite_diff_gradient(&mut fun, &x_plus.view(), eps)
-                };
-
-                let g_minus = if has_grad {
-                    grad.as_ref().expect("Operation failed")(&x_minus.view())
-                } else {
-                    let eps = (f64::EPSILON).sqrt();
-                    finite_diff_gradient(&mut fun, &x_minus.view(), eps)
-                };
-
-                diag_hessian[i] = ((g_plus[i] - g_minus[i]) / (2.0 * h)).max(1e-6);
-            }
-            state.diag_hessian = Some(diag_hessian);
-        }
-
-        // For now, use steepest descent direction to avoid borrow checker issues
-        // In a full implementation, we would properly implement the CG solve
-        let p = if g.mapv(|x: f64| x.abs()).sum() < options.tol {
-            Array1::zeros(x.len())
-        } else {
-            -&g
-        };
-
-        // Line search
-        let f = fun(&x.view());
-        let (step_size, _) = backtracking_line_search(
-            &mut |x_view| fun(x_view),
-            &x.view(),
-            f,
-            &p.view(),
-            &g.view(),
-            1.0,
-            1e-4,
-            0.5,
-            None,
-        );
-        nfev += 1;
-
-        // Update solution
-        let x_new = &x + step_size * &p;
-
-        // Update LBFGS memory if using LBFGS preconditioning
-        if let Preconditioner::LBFGS { memory } = &options.preconditioner {
-            let s = &x_new - &x;
-            let g_new = if has_grad {
-                grad.as_ref().expect("Operation failed")(&x_new.view())
-            } else {
-                let eps = (f64::EPSILON).sqrt();
-                finite_diff_gradient(&mut fun, &x_new.view(), eps)
-            };
-            let y = &g_new - &g;
-            state.update_lbfgs(s, y, *memory);
-        }
-
-        x = x_new;
-    }
-
-    let final_f = fun(&x.view());
-    let final_g = if has_grad {
-        grad.as_ref().expect("Operation failed")(&x.view())
-    } else {
-        let eps = (f64::EPSILON).sqrt();
-        finite_diff_gradient(&mut fun, &x.view(), eps)
-    };
-    nfev += 1;
-
-    Ok(OptimizeResult {
-        x,
-        fun: final_f,
-        nit: options.max_iter,
-        func_evals: nfev,
-        nfev,
-        jacobian: Some(final_g),
-        hessian: None,
-        success: false,
-        message: "Maximum iterations reached.".to_string(),
-    })
+    let limits = stopping(&options);
+    truncated_newton_in_box(fun, grad, x0, options, limits, None)
 }
 
-/// Compute gradient using finite differences
-#[allow(dead_code)]
-fn finite_diff_gradient<F>(fun: &mut F, x: &ArrayView1<f64>, eps: f64) -> Array1<f64>
+pub(crate) fn truncated_newton_in_box<F, G>(
+    mut fun: F,
+    grad: Option<G>,
+    x0: Array1<f64>,
+    options: TruncatedNewtonOptions,
+    limits: Stopping,
+    bounds: Option<&Bounds>,
+) -> Result<OptimizeResult<f64>, OptimizeError>
 where
     F: FnMut(&ArrayView1<f64>) -> f64,
+    G: Fn(&ArrayView1<f64>) -> Array1<f64>,
 {
-    let n = x.len();
-    let mut grad = Array1::zeros(n);
-    let f0 = fun(x);
-
-    for i in 0..n {
-        let h = eps * (1.0 + x[i].abs());
-        let mut x_plus = x.to_owned();
-        x_plus[i] += h;
-        let f_plus = fun(&x_plus.view());
-
-        grad[i] = (f_plus - f0) / h;
-    }
-
-    grad
+    let gradient = grad
+        .as_ref()
+        .map(|g| g as &dyn Fn(&ArrayView1<f64>) -> Array1<f64>);
+    let mut problem = Problem::new(&mut fun, gradient, None, bounds, options.hessian_fd_eps);
+    let mut model = ProductModel::new(options);
+    let outcome = minimize_by_descent(&mut problem, x0, &limits, None, None, &mut model)?;
+    Ok(finish(outcome, problem.nfev))
 }
 
 /// Trust region variant of truncated Newton method
 #[allow(dead_code)]
 pub fn minimize_trust_region_newton<F, G>(
-    mut fun: F,
+    fun: F,
     grad: Option<G>,
     x0: Array1<f64>,
     options: Option<TruncatedNewtonOptions>,
@@ -448,245 +407,40 @@ where
     F: FnMut(&ArrayView1<f64>) -> f64,
     G: Fn(&ArrayView1<f64>) -> Array1<f64>,
 {
-    let mut options = options.unwrap_or_default();
-
-    // Set trust region radius if not provided
-    if options.trust_radius.is_none() {
-        options.trust_radius = Some(1.0);
-    }
-
-    let mut x = x0.clone();
-    let _state = TruncatedNewtonState::new();
-    let mut trust_radius = options.trust_radius.expect("Operation failed");
-    let mut nfev = 0;
-    let _njev = 0;
-
-    // Check if we have an analytical gradient
-    let has_grad = grad.is_some();
-
-    for iter in 0..options.max_iter {
-        let f = fun(&x.view());
-        let g = if has_grad {
-            grad.as_ref().expect("Operation failed")(&x.view())
-        } else {
-            let eps = (f64::EPSILON).sqrt();
-            finite_diff_gradient(&mut fun, &x.view(), eps)
-        };
-        nfev += 1;
-
-        let grad_norm = g.mapv(|x| x.abs()).sum();
-        if grad_norm < options.tol {
-            return Ok(OptimizeResult {
-                x,
-                fun: f,
-                nit: iter,
-                func_evals: nfev,
-                nfev,
-                jacobian: Some(g),
-                hessian: None,
-                success: true,
-                message: "Optimization terminated successfully.".to_string(),
-            });
-        }
-
-        // Solve trust region subproblem using a simplified approach for now
-        let p = if g.mapv(|x: f64| x.abs()).sum() < options.tol {
-            Array1::zeros(x.len())
-        } else {
-            // Use steepest descent direction scaled by trust radius
-            let g_norm = g.mapv(|x: f64| x.powi(2)).sum().sqrt();
-            let step_length = trust_radius.min(1.0 / g_norm);
-            -step_length * &g
-        };
-
-        // Evaluate actual vs. predicted reduction
-        let x_new = &x + &p;
-        let f_new = fun(&x_new.view());
-        nfev += 1;
-
-        let actual_reduction = f - f_new;
-        let predicted_reduction = -g.dot(&p);
-
-        let ratio = if predicted_reduction.abs() < 1e-12 {
-            1.0
-        } else {
-            actual_reduction / predicted_reduction
-        };
-
-        // Update trust region radius
-        if ratio < 0.25 {
-            trust_radius *= 0.25;
-        } else if ratio > 0.75 && (p.mapv(|x| x.powi(2)).sum().sqrt() - trust_radius).abs() < 1e-6 {
-            trust_radius = (2.0 * trust_radius).min(1e6);
-        }
-
-        // Accept or reject step
-        if ratio > 0.1 {
-            x = x_new;
-        }
-
-        trust_radius = trust_radius.max(1e-12);
-    }
-
-    let final_f = fun(&x.view());
-    let final_g = if has_grad {
-        grad.as_ref().expect("Operation failed")(&x.view())
-    } else {
-        let eps = (f64::EPSILON).sqrt();
-        finite_diff_gradient(&mut fun, &x.view(), eps)
-    };
-    nfev += 1;
-
-    Ok(OptimizeResult {
-        x,
-        fun: final_f,
-        nit: options.max_iter,
-        func_evals: nfev,
-        nfev,
-        jacobian: Some(final_g),
-        hessian: None,
-        success: false,
-        message: "Maximum iterations reached.".to_string(),
-    })
+    let options = options.unwrap_or_default();
+    let limits = stopping(&options);
+    trust_region_newton_in_box(fun, grad, x0, options, limits, None)
 }
 
-/// Solve trust region subproblem using truncated conjugate gradient
-#[allow(dead_code)]
-fn solve_trust_region_subproblem<F>(
-    hessian_vec_fn: &mut F,
-    grad: &Array1<f64>,
-    state: &TruncatedNewtonState,
-    options: &TruncatedNewtonOptions,
-    trust_radius: f64,
-) -> Result<Array1<f64>, OptimizeError>
+pub(crate) fn trust_region_newton_in_box<F, G>(
+    mut fun: F,
+    grad: Option<G>,
+    x0: Array1<f64>,
+    options: TruncatedNewtonOptions,
+    limits: Stopping,
+    bounds: Option<&Bounds>,
+) -> Result<OptimizeResult<f64>, OptimizeError>
 where
-    F: FnMut(&Array1<f64>) -> Result<Array1<f64>, OptimizeError>,
+    F: FnMut(&ArrayView1<f64>) -> f64,
+    G: Fn(&ArrayView1<f64>) -> Array1<f64>,
 {
-    let n = grad.len();
-    let mut p = Array1::zeros(n);
-    let mut r = -grad.clone();
-
-    // Apply preconditioning
-    let mut z = match &options.preconditioner {
-        Preconditioner::None => r.clone(),
-        Preconditioner::Diagonal => {
-            if let Some(ref diag) = state.diag_hessian {
-                r.iter()
-                    .zip(diag.iter())
-                    .map(|(&ri, &di)| {
-                        if di.abs() > 1e-12 {
-                            ri / di.max(1e-6)
-                        } else {
-                            ri
-                        }
-                    })
-                    .collect()
-            } else {
-                r.clone()
-            }
-        }
-        Preconditioner::LBFGS { .. } => state.apply_lbfgs_preconditioner(&r),
-        Preconditioner::Custom(precond_fn) => precond_fn(&r),
+    let gradient = grad
+        .as_ref()
+        .map(|g| g as &dyn Fn(&ArrayView1<f64>) -> Array1<f64>);
+    let mut problem = Problem::new(&mut fun, gradient, None, bounds, options.hessian_fd_eps);
+    let region = Region {
+        initial: options.trust_radius.unwrap_or(1.0),
+        max: 1e6,
+        min: 1e-14,
+        accept: 1e-4,
+        shrink_below: 0.25,
+        grow_above: 0.75,
+        shrink: 0.25,
+        grow: 2.0,
     };
-
-    let mut d = z.clone();
-    let mut rsold = r.dot(&z);
-
-    for _iter in 0..options.max_cg_iter {
-        // Check if current solution would violate trust region
-        let dnorm = d.mapv(|x: f64| x.powi(2)).sum().sqrt();
-        if dnorm > trust_radius {
-            // Find intersection with trust region boundary
-            let pnorm = p.mapv(|x: f64| x.powi(2)).sum().sqrt();
-            let pd = p.dot(&d);
-            let discriminant = pd.powi(2) - dnorm.powi(2) * (pnorm.powi(2) - trust_radius.powi(2));
-
-            if discriminant >= 0.0 {
-                let alpha = (-pd + discriminant.sqrt()) / dnorm.powi(2);
-                return Ok(&p + alpha * &d);
-            }
-        }
-
-        // Check convergence
-        let residual_norm = r.mapv(|x| x.abs()).sum();
-        if residual_norm < options.cg_tol {
-            break;
-        }
-
-        let hd = hessian_vec_fn(&d)?;
-        let dthd = d.dot(&hd);
-
-        // Check for negative curvature
-        if dthd <= 0.0 {
-            // Find intersection with trust region boundary in direction d
-            let pnorm = p.mapv(|x: f64| x.powi(2)).sum().sqrt();
-            let dnorm = d.mapv(|x: f64| x.powi(2)).sum().sqrt();
-            let pd = p.dot(&d);
-
-            let discriminant = pd.powi(2) - dnorm.powi(2) * (pnorm.powi(2) - trust_radius.powi(2));
-            if discriminant >= 0.0 {
-                let alpha = (-pd + discriminant.sqrt()) / dnorm.powi(2);
-                return Ok(&p + alpha * &d);
-            } else {
-                return Ok(p);
-            }
-        }
-
-        let alpha = rsold / dthd;
-        let p_new = &p + alpha * &d;
-
-        // Check trust region constraint
-        let p_new_norm = p_new.mapv(|x: f64| x.powi(2)).sum().sqrt();
-        if p_new_norm >= trust_radius {
-            // Find intersection with trust region boundary
-            let pnorm = p.mapv(|x: f64| x.powi(2)).sum().sqrt();
-            let dnorm = d.mapv(|x: f64| x.powi(2)).sum().sqrt();
-            let pd = p.dot(&d);
-
-            let discriminant = pd.powi(2) - dnorm.powi(2) * (pnorm.powi(2) - trust_radius.powi(2));
-            if discriminant >= 0.0 {
-                let alpha_tr = (-pd + discriminant.sqrt()) / dnorm.powi(2);
-                return Ok(&p + alpha_tr * &d);
-            }
-        }
-
-        p = p_new;
-        r = &r - alpha * &hd;
-
-        // Apply preconditioning
-        z = match &options.preconditioner {
-            Preconditioner::None => r.clone(),
-            Preconditioner::Diagonal => {
-                if let Some(ref diag) = state.diag_hessian {
-                    r.iter()
-                        .zip(diag.iter())
-                        .map(|(&ri, &di)| {
-                            if di.abs() > 1e-12 {
-                                ri / di.max(1e-6)
-                            } else {
-                                ri
-                            }
-                        })
-                        .collect()
-                } else {
-                    r.clone()
-                }
-            }
-            Preconditioner::LBFGS { .. } => state.apply_lbfgs_preconditioner(&r),
-            Preconditioner::Custom(precond_fn) => precond_fn(&r),
-        };
-
-        let rsnew = r.dot(&z);
-        if rsnew < 0.0 {
-            break;
-        }
-
-        let beta = rsnew / rsold;
-        d = &z + beta * &d;
-        rsold = rsnew;
-    }
-
-    Ok(p)
+    let mut model = ProductModel::new(options);
+    let (outcome, _) = minimize_in_regions(&mut problem, x0, &limits, &region, &mut model)?;
+    Ok(finish(outcome, problem.nfev))
 }
 
 #[cfg(test)]

@@ -16,6 +16,12 @@
 
 use super::types::{LbfgsBConfig, OptResult};
 use crate::error::OptimizeError;
+use crate::unconstrained::descent::{
+    minimize_by_descent, norm, LimitedMemory, Problem, Search, Stopping,
+};
+use crate::unconstrained::Bounds;
+use scirs2_core::ndarray::{Array1, ArrayView1};
+use std::cell::RefCell;
 
 // ─── Projection utilities ────────────────────────────────────────────────────
 
@@ -485,123 +491,54 @@ impl LbfgsBOptimizer {
         }
 
         let cfg = &self.config;
-        let m = cfg.m;
+        let bounds = Bounds {
+            lower: lo.iter().map(|&v| v.is_finite().then_some(v)).collect(),
+            upper: hi.iter().map(|&v| v.is_finite().then_some(v)).collect(),
+        };
 
-        // Project initial point
-        let mut x = project(x0, lo, hi);
-        let (mut f_val, mut g) = f_and_g(&x);
-
-        // Circular buffers for curvature pairs
-        let mut s_hist: Vec<Vec<f64>> = Vec::with_capacity(m);
-        let mut y_hist: Vec<Vec<f64>> = Vec::with_capacity(m);
-        let mut rho_hist: Vec<f64> = Vec::with_capacity(m);
-
-        // H₀ = γ I, initially identity
-        let mut gamma = 1.0_f64;
-
-        let mut n_iter = 0usize;
-        let mut converged = false;
-
-        for iter in 0..cfg.max_iter {
-            n_iter = iter;
-            let pg_norm = projected_grad_norm(&x, &g, lo, hi);
-            if pg_norm < cfg.tol {
-                converged = true;
-                break;
+        // The function gives value and gradient together, the minimizer asks for them one
+        // after the other.
+        let last: RefCell<Option<(Vec<f64>, Vec<f64>)>> = RefCell::new(None);
+        let mut value = |x: &ArrayView1<f64>| {
+            let x = x.to_vec();
+            let (f, g) = f_and_g(&x);
+            *last.borrow_mut() = Some((x, g));
+            f
+        };
+        let gradient = |x: &ArrayView1<f64>| {
+            let x = x.to_vec();
+            match &*last.borrow() {
+                Some((at, g)) if *at == x => Array1::from(g.clone()),
+                _ => Array1::from(f_and_g(&x).1),
             }
-
-            // Compute descent direction via two-loop recursion (then negate)
-            let hg = hv_product(&g, &s_hist, &y_hist, &rho_hist, gamma);
-            let mut d: Vec<f64> = hg.iter().map(|v| -v).collect();
-
-            // Project direction: if component at bound and direction moves out, zero it
-            for i in 0..n {
-                let at_lo = x[i] <= lo[i] + 1e-12;
-                let at_hi = x[i] >= hi[i] - 1e-12;
-                if (at_lo && d[i] < 0.0) || (at_hi && d[i] > 0.0) {
-                    d[i] = 0.0;
-                }
-            }
-
-            // Directional derivative
-            let mut slope: f64 = g.iter().zip(d.iter()).map(|(gi, di)| gi * di).sum();
-
-            // If direction is not a descent direction or is zero, use projected gradient
-            if slope >= 0.0 {
-                d = g.iter().map(|gi| -gi).collect();
-                for i in 0..n {
-                    let at_lo = x[i] <= lo[i] + 1e-12;
-                    let at_hi = x[i] >= hi[i] - 1e-12;
-                    if (at_lo && d[i] < 0.0) || (at_hi && d[i] > 0.0) {
-                        d[i] = 0.0;
-                    }
-                }
-                slope = g.iter().zip(d.iter()).map(|(gi, di)| gi * di).sum();
-            }
-
-            if slope >= 0.0 {
-                // Fully constrained gradient, check convergence
-                converged = pg_norm < cfg.tol;
-                break;
-            }
-
-            // Strong Wolfe line search
-            let alpha = match wolfe_line_search(
-                f_and_g,
-                &x,
-                &d,
-                lo,
-                hi,
-                f_val,
-                slope,
-                cfg.c1,
-                cfg.c2,
-                cfg.alpha_init,
-                cfg.max_ls_iter,
-            ) {
-                Ok(a) => a,
-                Err(_) => 1e-8, // fallback to tiny step
-            };
-
-            // Compute new iterate
-            let x_new: Vec<f64> = (0..n)
-                .map(|i| (x[i] + alpha * d[i]).clamp(lo[i], hi[i]))
-                .collect();
-
-            let (f_new, g_new) = f_and_g(&x_new);
-
-            // Curvature pair
-            let s: Vec<f64> = (0..n).map(|i| x_new[i] - x[i]).collect();
-            let y: Vec<f64> = (0..n).map(|i| g_new[i] - g[i]).collect();
-            let sy: f64 = s.iter().zip(y.iter()).map(|(si, yi)| si * yi).sum();
-
-            // Only store if curvature condition sy > 0 (positive definite update)
-            if sy > 1e-14 * s.iter().map(|si| si * si).sum::<f64>().sqrt() {
-                if s_hist.len() == m {
-                    s_hist.remove(0);
-                    y_hist.remove(0);
-                    rho_hist.remove(0);
-                }
-                let yy: f64 = y.iter().map(|yi| yi * yi).sum();
-                gamma = if yy > 1e-14 { sy / yy } else { gamma };
-                rho_hist.push(1.0 / sy);
-                s_hist.push(s);
-                y_hist.push(y);
-            }
-
-            x = x_new;
-            f_val = f_new;
-            g = g_new;
-        }
-
-        let grad_norm = g.iter().map(|gi| gi * gi).sum::<f64>().sqrt();
-
+        };
+        let mut problem = Problem::new(&mut value, Some(&gradient), None, Some(&bounds), 0.0);
+        let stopping = Stopping {
+            gtol: cfg.tol,
+            ftol: 1e-15,
+            xtol: 1e-15,
+            max_iter: cfg.max_iter,
+            max_fev: None,
+        };
+        let search = Search {
+            decrease: cfg.c1,
+            curvature: cfg.c2,
+            max_steps: cfg.max_ls_iter,
+        };
+        let outcome = minimize_by_descent(
+            &mut problem,
+            Array1::from(x0.to_vec()),
+            &stopping,
+            None,
+            None,
+            &mut LimitedMemory::new(cfg.m, None).with_search(search),
+        )?;
         Ok(OptResult {
-            x,
-            f_val,
-            grad_norm,
-            n_iter,
-            converged,
+            grad_norm: norm(&outcome.g),
+            x: outcome.x.to_vec(),
+            f_val: outcome.f,
+            n_iter: outcome.nit,
+            converged: outcome.success,
         })
     }
 }

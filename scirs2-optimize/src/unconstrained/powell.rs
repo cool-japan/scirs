@@ -1,11 +1,22 @@
 //! Powell's method for unconstrained optimization
 
 use crate::error::OptimizeError;
+use crate::unconstrained::descent::{
+    below_rounding, norm, Problem, CONVERGED, MAX_EVALUATIONS, MAX_ITERATIONS,
+};
 use crate::unconstrained::result::OptimizeResult;
-use crate::unconstrained::{Bounds, Options};
+use crate::unconstrained::Options;
 use scirs2_core::ndarray::{Array1, ArrayView1};
 
+/// Relative accuracy with which the place of a minimum can be told from values alone
+const PLACE_ACCURACY: f64 = 1.5e-8;
+
 /// Implements Powell's method for unconstrained optimization with optional bounds support
+///
+/// Powell, "An efficient method for finding the minimum of a function of several variables
+/// without calculating derivatives", Comput. J. 7, 1964. The method stops only when a round with
+/// the coordinate axes as directions brings nothing more: the directions that it has collected
+/// can become dependent, or can all lead out of the box.
 #[allow(dead_code)]
 pub fn minimize_powell<F, S>(
     mut fun: F,
@@ -16,318 +27,252 @@ where
     F: FnMut(&ArrayView1<f64>) -> S,
     S: Into<f64> + Clone,
 {
-    // Get options or use defaults
-    let ftol = options.ftol;
-    let max_iter = options.max_iter;
-    let bounds = options.bounds.as_ref();
-
-    // Initialize variables
-    let n = x0.len();
-    let mut x = x0.to_owned();
-
-    // If bounds are provided, ensure x0 is within bounds
-    if let Some(bounds) = bounds {
-        bounds.project(x.as_slice_mut().expect("Operation failed"));
+    let mut value = |x: &ArrayView1<f64>| fun(x).into();
+    let mut problem = Problem::new(&mut value, None, None, options.bounds.as_ref(), options.eps);
+    let mut x = problem.start(x0)?;
+    let n = x.len();
+    let mut f = problem.value(&x);
+    if !f.is_finite() {
+        return Err(OptimizeError::ComputationError(
+            "Initial function value is not finite".to_string(),
+        ));
     }
 
-    let mut f = fun(&x.view()).into();
+    let axes = || -> Vec<Array1<f64>> {
+        (0..n)
+            .map(|i| {
+                let mut axis = Array1::zeros(n);
+                axis[i] = 1.0;
+                axis
+            })
+            .collect()
+    };
+    let mut directions = axes();
+    let mut only_axes = true;
+    let mut nit = 0;
 
-    // Initialize the set of directions as the standard basis
-    let mut directions = Vec::with_capacity(n);
-    for i in 0..n {
-        let mut e_i = Array1::zeros(n);
-        e_i[i] = 1.0;
-        directions.push(e_i);
-    }
-
-    // Counters
-    let mut iter = 0;
-    let mut nfev = 1; // Initial function evaluation
-
-    // Powell's main loop
-    while iter < max_iter {
-        let x_old = x.clone();
-        let f_old = f;
-
-        // Keep track of the greatest function reduction
-        let mut f_reduction_max = 0.0;
-        let mut reduction_idx = 0;
-
-        // Line search along each direction
-        for (i, u) in directions.iter().enumerate().take(n) {
-            let f_before = f;
-
-            // Line search along direction u, respecting bounds
-            let (alpha, f_min) = line_search_powell(&mut fun, &x, u, f, &mut nfev, bounds);
-
-            // Update current position and function value
-            x = &x + &(alpha * u);
-            f = f_min;
-
-            // Update maximum reduction tracker
-            let reduction = f_before - f;
-            if reduction > f_reduction_max {
-                f_reduction_max = reduction;
-                reduction_idx = i;
+    let (success, message) = loop {
+        if nit >= options.max_iter {
+            break (false, MAX_ITERATIONS);
+        }
+        if options.max_fev.is_some_and(|limit| problem.nfev >= limit) {
+            break (false, MAX_EVALUATIONS);
+        }
+        nit += 1;
+        let (x_old, f_old) = (x.clone(), f);
+        let mut largest = (0.0, 0);
+        for (i, direction) in directions.iter().enumerate() {
+            let before = f;
+            (x, f) = minimize_along(&mut problem, &x, f, direction);
+            if before - f > largest.0 {
+                largest = (before - f, i);
             }
         }
 
-        // Compute the new direction
-        let new_dir = &x - &x_old;
-
-        // Check if the new direction is zero (happens if the point hits a bound and can't move)
-        let new_dir_norm = new_dir.mapv(|x| x.powi(2)).sum().sqrt();
-        if new_dir_norm < 1e-8 {
-            // We're likely at a bound constraint and can't make progress
-            break;
+        let moved = &x - &x_old;
+        let step = norm(&moved);
+        let decrease = f_old - f;
+        let small_step = step <= options.xtol.max(10.0 * PLACE_ACCURACY) * (1.0 + norm(&x));
+        if below_rounding(decrease, f) || (small_step && decrease <= options.ftol * (1.0 + f.abs()))
+        {
+            if only_axes {
+                break (true, CONVERGED);
+            }
+            directions = axes();
+            only_axes = true;
+            continue;
         }
 
-        // Extra line search along the extrapolated direction
-        let (alpha, f_min) = line_search_powell(&mut fun, &x, &new_dir, f, &mut nfev, bounds);
-        x = &x + &(alpha * &new_dir);
-        f = f_min;
-
-        // Only *now* check for convergence
-        if 2.0 * (f_old - f) <= ftol * (f_old.abs() + f.abs() + 1e-10) {
-            break;
+        // Powell's test whether the direction of the whole round is worth to be kept: only if
+        // the function goes on to fall along it, and the round was not the work of one
+        // direction.
+        let beyond = problem.projected(&x + &moved);
+        let f_beyond = problem.value(&beyond);
+        if f_beyond < f_old {
+            let left = 2.0 * (f_old - 2.0 * f + f_beyond) * (f_old - f - largest.0).powi(2);
+            if left < largest.0 * (f_old - f_beyond).powi(2) {
+                (x, f) = minimize_along(&mut problem, &x, f, &moved);
+                directions.remove(largest.1);
+                directions.push(moved / step);
+                only_axes = false;
+            }
         }
+    };
 
-        // Keep the basis full rank.
-        // If the extrapolated displacement is numerically zero we would
-        // lose a basis direction; just keep the old one instead.
-        if new_dir.iter().any(|v| v.abs() > 1e-12) {
-            // Update the set of directions by replacing the direction of greatest reduction
-            directions[reduction_idx] = new_dir;
-        }
-
-        iter += 1;
-    }
-
-    // Final check for bounds
-    if let Some(bounds) = bounds {
-        bounds.project(x.as_slice_mut().expect("Operation failed"));
-    }
-
-    // Use original function for final value
+    let nfev = problem.nfev + 1;
     let final_fun = fun(&x.view());
-
-    // Create and return result
     Ok(OptimizeResult {
         x,
         fun: final_fun,
-        nit: iter,
+        nit,
         func_evals: nfev,
         nfev,
-        success: iter < max_iter,
-        message: if iter < max_iter {
-            "Optimization terminated successfully.".to_string()
-        } else {
-            "Maximum iterations reached.".to_string()
-        },
+        success,
+        message: message.to_string(),
         jacobian: None,
         hessian: None,
     })
 }
 
-/// Calculate the range of the line search parameter to respect bounds.
-///
-/// For a point x and direction p, find a_min and a_max such that:
-/// x + a * p stays within the bounds for all a in [a_min, a_max].
-#[allow(dead_code)]
-fn line_bounds(x: &Array1<f64>, direction: &Array1<f64>, bounds: Option<&Bounds>) -> (f64, f64) {
-    // If no bounds are provided, use unbounded line search
-    if bounds.is_none() {
-        return (f64::NEG_INFINITY, f64::INFINITY);
-    }
-
-    let bounds = bounds.expect("Operation failed");
-
-    // Start with unbounded range
-    let mut a_min = f64::NEG_INFINITY;
-    let mut a_max = f64::INFINITY;
-
-    // For each dimension, calculate the range restriction
+/// The multiples of `direction` that stay in the box
+fn line_bounds(problem: &Problem<'_>, x: &Array1<f64>, direction: &Array1<f64>) -> (f64, f64) {
+    let (mut low, mut high) = (f64::NEG_INFINITY, f64::INFINITY);
     for i in 0..x.len() {
-        let xi = x[i];
-        let pi = direction[i];
-
-        if pi.abs() < 1e-16 {
-            // No movement in this dimension
-            continue;
-        }
-
-        // Lower bound constraint: x_i + a * p_i >= lb_i
-        if let Some(lb) = bounds.lower[i] {
-            let a_lb = (lb - xi) / pi;
-            if pi > 0.0 {
-                a_min = a_min.max(a_lb);
-            } else {
-                a_max = a_max.min(a_lb);
-            }
-        }
-
-        // Upper bound constraint: x_i + a * p_i <= ub_i
-        if let Some(ub) = bounds.upper[i] {
-            let a_ub = (ub - xi) / pi;
-            if pi > 0.0 {
-                a_max = a_max.min(a_ub);
-            } else {
-                a_min = a_min.max(a_ub);
-            }
+        let (lower, upper) = problem.limits(i);
+        if direction[i] != 0.0 {
+            let ends = ((lower - x[i]) / direction[i], (upper - x[i]) / direction[i]);
+            low = low.max(ends.0.min(ends.1));
+            high = high.min(ends.0.max(ends.1));
         }
     }
-
-    // Ensure a valid range exists
-    if a_min > a_max {
-        // No feasible movement, set range to zero
-        (0.0, 0.0)
-    } else {
-        (a_min, a_max)
-    }
+    (low.min(0.0), high.max(0.0))
 }
 
-/// Helper function for line search in Powell's method with bounds support
-/// One-dimensional minimization along `x + α·direction`.
-#[allow(dead_code)]
-fn line_search_powell<F, S>(
-    fun: &mut F,
+/// One-dimensional minimization along `x + α·direction`
+///
+/// The result is never worse than the start.
+fn minimize_along(
+    problem: &mut Problem<'_>,
     x: &Array1<f64>,
-    direction: &Array1<f64>,
     f_x: f64,
-    nfev: &mut usize,
-    bounds: Option<&Bounds>,
-) -> (f64, f64)
-where
-    F: FnMut(&ArrayView1<f64>) -> S,
-    S: Into<f64>,
-{
-    // Get bounds on the line search parameter
-    let (a_min, a_max) = line_bounds(x, direction, bounds);
-
-    // Degenerate direction ⇒ no movement
-    if direction.iter().all(|v| v.abs() <= 1e-16) {
-        return (0.0, f_x);
+    direction: &Array1<f64>,
+) -> (Array1<f64>, f64) {
+    let length = norm(direction);
+    let (low, high) = line_bounds(problem, x, direction);
+    if length == 0.0 || low >= high {
+        return (x.clone(), f_x);
     }
-
-    // helper ϕ(α)
-    let mut phi = |alpha: f64| -> f64 {
-        let y = x + &(direction * alpha);
-        // Project the point onto bounds if needed
-        let mut y_bounded = y.clone();
-        if let Some(bounds) = bounds {
-            bounds.project(y_bounded.as_slice_mut().expect("Operation failed"));
+    let resolution = PLACE_ACCURACY * (1.0 + norm(x)) / length;
+    let mut best = (0.0, f_x);
+    let mut phi = |alpha: f64| {
+        let value = problem.value(&problem.projected(x + &(direction * alpha)));
+        let value = if value.is_nan() { f64::INFINITY } else { value };
+        if value < best.1 {
+            best = (alpha, value);
         }
-        *nfev += 1;
-        fun(&y_bounded.view()).into()
+        value
     };
 
-    // --------------------------------------------------------------
-    // 1) Find the downhill direction and an initial bracket
-    // --------------------------------------------------------------
-    let golden = 1.618_033_988_75_f64; // φ
-    let mut step = 1.0; // Δ
-    let mut a = f64::max(0.0, a_min); // Start from 0 or a_min if it's positive
-    let mut fa = f_x; // ϕ(0)
+    // Look for three points of which the middle one is the lowest.
+    let mut step = 1.0 / length.max(f64::MIN_POSITIVE);
+    let mut bracket = None;
+    while step > resolution {
+        let (left, right) = ((-step).max(low), step.min(high));
+        let f_right = if right > 0.0 {
+            phi(right)
+        } else {
+            f64::INFINITY
+        };
+        let f_left = if left < 0.0 { phi(left) } else { f64::INFINITY };
+        if f_right.min(f_left) < f_x {
+            let sign = if f_right < f_left { 1.0 } else { -1.0 };
+            let limit = if sign > 0.0 { high } else { low };
+            let mut a = 0.0;
+            let (mut b, mut f_b) = if sign > 0.0 {
+                (right, f_right)
+            } else {
+                (left, f_left)
+            };
+            let mut c = limit;
+            while b != limit && b.abs() < 1e100 {
+                c = b + 2.0 * (b - a);
+                if (c - limit) * sign >= 0.0 {
+                    c = limit;
+                }
+                let f_c = phi(c);
+                if f_c >= f_b {
+                    break;
+                }
+                (a, b, f_b) = (b, c, f_c);
+            }
+            bracket = Some((a, b, f_b, c));
+            break;
+        }
+        if f_right.is_finite() && f_left.is_finite() {
+            bracket = Some((left, 0.0, f_x, right));
+            break;
+        }
+        step *= 0.25;
+    }
+    if let Some((a, b, f_b, c)) = bracket {
+        minimize_in_bracket(&mut phi, (a.min(c), a.max(c)), (b, f_b), resolution);
+    }
+    if best.0 == 0.0 {
+        return (x.clone(), f_x);
+    }
+    let (alpha, value) = best;
+    (problem.projected(x + &(direction * alpha)), value)
+}
 
-    // probe +Δ and –Δ
-    let mut b = f64::min(step, a_max);
-    let mut fb = phi(b);
-    if fb > fa {
-        // uphill → try –Δ
-        b = f64::max(-step, a_min);
-        fb = phi(b);
-        if fb > fa {
-            // no downhill yet: shrink Δ until we find one
-            for _ in 0..20 {
-                step *= 0.5;
-                if step < 1e-12 {
-                    break;
-                } // give up – extremely flat
-                b = f64::min(step, a_max);
-                fb = phi(b);
-                if fb < fa {
-                    break;
-                }
-                b = f64::max(-step, a_min);
-                fb = phi(b);
-                if fb < fa {
-                    break;
-                }
+/// Successive parabolas, safeguarded by the golden section (Brent, "Algorithms for Minimization
+/// without Derivatives", chapter 5)
+fn minimize_in_bracket(
+    phi: &mut impl FnMut(f64) -> f64,
+    (mut a, mut c): (f64, f64),
+    middle: (f64, f64),
+    resolution: f64,
+) {
+    const GOLDEN: f64 = 0.381_966_011_250_105;
+    let (mut best, mut second, mut third) = (middle, middle, middle);
+    let (mut before_last, mut last) = (c - a, c - a);
+    for _ in 0..100 {
+        let centre = 0.5 * (a + c);
+        let tolerance = 0.5 * PLACE_ACCURACY * best.0.abs() + 0.5 * resolution;
+        if (best.0 - centre).abs() <= 2.0 * tolerance - 0.5 * (c - a) {
+            return;
+        }
+        // The vertex of the parabola through the three best points
+        let r = (best.0 - second.0) * (best.1 - third.1);
+        let q = (best.0 - third.0) * (best.1 - second.1);
+        let p = (best.0 - third.0) * q - (best.0 - second.0) * r;
+        let shift = -0.5 * p / (q - r);
+        let usable = shift.is_finite()
+            && shift.abs() < 0.5 * before_last.abs()
+            && best.0 + shift > a
+            && best.0 + shift < c;
+        before_last = last;
+        let mut step = if usable {
+            shift
+        } else {
+            before_last = if best.0 >= centre {
+                a - best.0
+            } else {
+                c - best.0
+            };
+            GOLDEN * before_last
+        };
+        if step.abs() < tolerance {
+            step = tolerance.copysign(if step == 0.0 { centre - best.0 } else { step });
+        }
+        last = step;
+        let trial = best.0 + step;
+        let value = phi(trial);
+        if value <= best.1 {
+            if trial >= best.0 {
+                a = best.0;
+            } else {
+                c = best.0;
+            }
+            (third, second, best) = (second, best, (trial, value));
+        } else {
+            if trial < best.0 {
+                a = trial;
+            } else {
+                c = trial;
+            }
+            if value <= second.1 || second.0 == best.0 {
+                (third, second) = (second, (trial, value));
+            } else if value <= third.1 || third.0 == best.0 || third.0 == second.0 {
+                third = (trial, value);
             }
         }
-    }
-
-    // if we *still* have no downhill point, stay put
-    if fb >= fa {
-        return (0.0, f_x);
-    }
-
-    // at this point 'a = 0' is higher, 'b' is lower
-    // grow the interval until we are uphill again
-    let mut c = f64::min(b + golden * (b - a), a_max);
-    let mut fc = phi(c);
-    for _ in 0..50 {
-        if fc > fb {
-            break;
-        } // bracket found
-        a = b;
-        fa = fb;
-        b = c;
-        fb = fc;
-        c = f64::min(b + golden * (b - a), a_max);
-        fc = phi(c);
-    }
-
-    // sort so that a < b < c
-    if a > c {
-        std::mem::swap(&mut a, &mut c);
-        std::mem::swap(&mut fa, &mut fc);
-    }
-
-    // --------------------------------------------------------------
-    // 2) Golden-section search inside the bracket
-    // --------------------------------------------------------------
-    let mut lo = a;
-    let mut hi = c;
-    let mut x1 = hi - (hi - lo) / golden;
-    let mut x2 = lo + (hi - lo) / golden;
-    let mut f1 = phi(x1);
-    let mut f2 = phi(x2);
-
-    const IT_MAX: usize = 100;
-    const TOL: f64 = 1e-8;
-
-    for _ in 0..IT_MAX {
-        if (hi - lo).abs() < TOL {
-            let alpha = 0.5 * (hi + lo);
-            return (alpha, phi(alpha)); // φ counts this eval
-        }
-        if f1 < f2 {
-            hi = x2;
-            x2 = x1;
-            f2 = f1;
-            x1 = hi - (hi - lo) / golden;
-            f1 = phi(x1);
-        } else {
-            lo = x1;
-            x1 = x2;
-            f1 = f2;
-            x2 = lo + (hi - lo) / golden;
-            f2 = phi(x2);
-        }
-    }
-
-    // fall-back: return the best of the two interior points
-    if f1 < f2 {
-        (x1, f1)
-    } else {
-        (x2, f2)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::unconstrained::Bounds;
     use approx::assert_abs_diff_eq;
 
     #[test]

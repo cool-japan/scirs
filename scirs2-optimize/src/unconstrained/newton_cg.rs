@@ -12,8 +12,11 @@
 //! - Steihaug, "The conjugate gradient method and trust regions in large scale optimization", 1983
 
 use crate::error::OptimizeError;
+use crate::unconstrained::descent::{
+    forcing, masked, minimize_by_descent, norm, shifted_newton_direction, truncated_solve,
+    Direction, DirectionModel, Outcome, Problem, Search, Stopping,
+};
 use crate::unconstrained::result::OptimizeResult;
-use crate::unconstrained::utils::{finite_difference_gradient, second_difference_step};
 use crate::unconstrained::Bounds;
 use scirs2_core::ndarray::{Array1, ArrayView1};
 
@@ -412,11 +415,11 @@ pub struct NewtonCGOptions {
     pub eps: f64,
     /// Options forwarded to the inner Truncated CG solver
     pub cg_options: TruncatedCGOptions,
-    /// Whether to use a line search after each Newton step
+    /// Without effect: every step is searched, since a full step need not lead downhill
     pub use_line_search: bool,
     /// Line-search Armijo sufficient-decrease constant
     pub c1: f64,
-    /// Backtracking reduction factor
+    /// Without effect: the search interpolates instead of shrinking by a fixed factor
     pub backtrack_rho: f64,
     /// Box bounds (optional)
     pub bounds: Option<Bounds>,
@@ -480,139 +483,152 @@ impl NewtonCG {
         F: FnMut(&ArrayView1<f64>) -> f64,
         H: HVPFunction,
     {
-        let n = x0.len();
+        self.run(&mut fun, x0, Some(hvp_fn))
+    }
+
+    /// Without an oracle the products come from differences that respect the bounds.
+    fn run<H: HVPFunction>(
+        &self,
+        fun: &mut dyn FnMut(&ArrayView1<f64>) -> f64,
+        x0: &[f64],
+        hvp_fn: Option<&H>,
+    ) -> Result<NewtonCGResult, OptimizeError> {
         let opts = &self.options;
-        let cg_solver = TruncatedCG::new(opts.cg_options.clone());
-
-        let mut x = Array1::from(x0.to_vec());
-        if let Some(ref b) = opts.bounds {
-            b.project(x.as_slice_mut().ok_or_else(|| {
-                OptimizeError::ComputationError("Cannot get mutable slice".to_string())
-            })?);
-        }
-
-        let mut n_fev = 0usize;
-        let mut n_hvp = 0usize;
-
-        let mut f = {
-            n_fev += 1;
-            fun(&x.view())
+        let mut problem = Problem::new(fun, None, None, opts.bounds.as_ref(), opts.eps);
+        let mut model = InexactNewton {
+            options: opts,
+            hvp_fn,
+            grad_norms: Vec::new(),
+            n_hvp: 0,
         };
+        let outcome = minimize_by_descent(
+            &mut problem,
+            Array1::from(x0.to_vec()),
+            &stopping(opts.gtol, opts.ftol, opts.max_iter),
+            None,
+            None,
+            &mut model,
+        )?;
+        let (grad_norms, n_hvp) = (model.grad_norms, model.n_hvp);
+        Ok(NewtonCGResult::new(outcome, &problem, grad_norms, n_hvp))
+    }
+}
 
-        let mut g = {
-            let grad = finite_difference_gradient(&mut fun, &x.view(), opts.eps)?;
-            n_fev += 2 * n;
-            grad
-        };
+fn stopping(gtol: f64, ftol: f64, max_iter: usize) -> Stopping {
+    Stopping {
+        gtol,
+        ftol,
+        xtol: 1e-8,
+        max_iter,
+        max_fev: None,
+    }
+}
 
-        let mut grad_norm_history = Vec::new();
-        let mut iter = 0usize;
-        let mut converged = false;
-        let mut message = "Maximum iterations reached".to_string();
-
-        loop {
-            let g_norm = g.dot(&g).sqrt();
-            grad_norm_history.push(g_norm);
-
-            if g_norm <= opts.gtol {
-                converged = true;
-                message = "Gradient norm below tolerance".to_string();
-                break;
-            }
-
-            if iter >= opts.max_iter {
-                break;
-            }
-
-            // Solve Newton equation with Truncated CG
-            let x_slice = x.as_slice().ok_or_else(|| {
-                OptimizeError::ComputationError("Cannot get slice from x".to_string())
-            })?;
-            let g_slice = g.as_slice().ok_or_else(|| {
-                OptimizeError::ComputationError("Cannot get slice from g".to_string())
-            })?;
-
-            let cg_result = cg_solver.solve(x_slice, g_slice, hvp_fn)?;
-            n_hvp += cg_result.num_hvp;
-
-            let mut step = cg_result.step;
-
-            // Project step to respect bounds (if any)
-            if let Some(ref b) = opts.bounds {
-                project_step_bounds(&mut step, &x, b);
-            }
-
-            // Determine step length via backtracking line search
-            let step_norm = step.dot(&step).sqrt();
-            if step_norm < opts.cg_options.min_step_norm {
-                converged = true;
-                message = "Step size too small, converged".to_string();
-                break;
-            }
-
-            let slope = g.dot(&step);
-            let alpha = if opts.use_line_search {
-                backtrack_line_search(
-                    &mut fun,
-                    &x,
-                    &step,
-                    f,
-                    slope,
-                    opts.c1,
-                    opts.backtrack_rho,
-                    opts.bounds.as_ref(),
-                    &mut n_fev,
-                )
-            } else {
-                1.0
-            };
-
-            // Update iterate
-            let mut x_new = &x + &(alpha * &step);
-            if let Some(ref b) = opts.bounds {
-                b.project(x_new.as_slice_mut().ok_or_else(|| {
-                    OptimizeError::ComputationError("Cannot get mutable slice".to_string())
-                })?);
-            }
-
-            let f_new = {
-                n_fev += 1;
-                fun(&x_new.view())
-            };
-
-            let g_new = {
-                let grad = finite_difference_gradient(&mut fun, &x_new.view(), opts.eps)?;
-                n_fev += 2 * n;
-                grad
-            };
-
-            // Check function-value convergence
-            if (f - f_new).abs() < opts.ftol * (1.0 + f.abs()) {
-                x = x_new;
-                f = f_new;
-                g = g_new;
-                converged = true;
-                message = "Function value change below tolerance".to_string();
-                break;
-            }
-
-            x = x_new;
-            f = f_new;
-            g = g_new;
-            iter += 1;
-        }
-
-        Ok(NewtonCGResult {
-            x,
-            f_val: f,
-            gradient: g,
+impl NewtonCGResult {
+    fn new(
+        outcome: Outcome,
+        problem: &Problem<'_>,
+        mut grad_norm_history: Vec<f64>,
+        n_hvp: usize,
+    ) -> Self {
+        let free = problem.free(&outcome.x, &outcome.g);
+        grad_norm_history.push(norm(&masked(&outcome.g, &free)));
+        NewtonCGResult {
+            x: outcome.x,
+            f_val: outcome.f,
+            gradient: outcome.g,
             grad_norm_history,
-            n_iter: iter,
-            n_fev,
+            n_iter: outcome.nit,
+            n_fev: problem.nfev,
             n_hvp,
-            converged,
-            message,
-        })
+            converged: outcome.success,
+            message: outcome.message,
+        }
+    }
+}
+
+/// The step of the truncated conjugate gradients as a direction
+struct InexactNewton<'a, H> {
+    options: &'a NewtonCGOptions,
+    hvp_fn: Option<&'a H>,
+    grad_norms: Vec<f64>,
+    n_hvp: usize,
+}
+
+/// The part of the Hessian that belongs to the free variables
+struct FreePart<A> {
+    free: Vec<bool>,
+    apply: A,
+}
+
+impl<A> FreePart<A>
+where
+    A: FnMut(&[f64]) -> Result<Vec<f64>, OptimizeError>,
+{
+    fn times(&mut self, v: &Array1<f64>) -> Result<Array1<f64>, OptimizeError> {
+        Ok(masked(
+            &Array1::from((self.apply)(&v.to_vec())?),
+            &self.free,
+        ))
+    }
+}
+
+impl<H: HVPFunction> DirectionModel for InexactNewton<'_, H> {
+    fn direction(
+        &mut self,
+        problem: &mut Problem<'_>,
+        x: &Array1<f64>,
+        f: f64,
+        g: &Array1<f64>,
+        free: &[bool],
+    ) -> Result<Direction, OptimizeError> {
+        self.grad_norms.push(norm(g));
+        let cg = &self.options.cg_options;
+        let at = x.to_vec();
+        let g_all = if self.hvp_fn.is_none() {
+            problem.gradient(x, f)?
+        } else {
+            g.clone()
+        };
+        let hvp_fn = self.hvp_fn;
+        let n_hvp = &mut self.n_hvp;
+        let mut part = FreePart {
+            free: free.to_vec(),
+            apply: |v: &[f64]| {
+                *n_hvp += 1;
+                match hvp_fn {
+                    Some(oracle) => oracle.hvp(&at, v),
+                    None => problem
+                        .hessian_times(x, f, &g_all, &Array1::from(v.to_vec()))
+                        .map(|hv| hv.to_vec()),
+                }
+            },
+        };
+        // With a fixed relative accuracy the convergence would remain linear.
+        let tolerance = (cg.eta * norm(g)).min(forcing(g));
+        let mut d = truncated_solve(
+            g,
+            tolerance,
+            cg.max_iter.unwrap_or(2 * g.len()).max(1),
+            |v| part.times(v),
+            Array1::clone,
+        )?;
+        let length = norm(&d);
+        if length > cg.trust_radius {
+            d *= cg.trust_radius / length;
+        }
+        Ok(Direction { d, scaled: true })
+    }
+
+    fn update(&mut self, _s: &Array1<f64>, _y: &Array1<f64>) {}
+
+    fn reset(&mut self) {}
+
+    fn search(&self) -> Search {
+        Search {
+            decrease: self.options.c1,
+            ..Search::default()
+        }
     }
 }
 
@@ -635,7 +651,7 @@ pub struct DampedNewton {
     pub lambda_init: f64,
     /// Armijo constant for backtracking line search
     pub c1: f64,
-    /// Backtracking reduction factor
+    /// Without effect: the search interpolates instead of shrinking by a fixed factor
     pub rho: f64,
     /// Box bounds
     pub bounds: Option<Bounds>,
@@ -661,313 +677,59 @@ impl DampedNewton {
     where
         F: FnMut(&ArrayView1<f64>) -> f64,
     {
-        let n = x0.len();
-        let mut x = Array1::from(x0.to_vec());
-
-        if let Some(ref b) = self.bounds {
-            b.project(x.as_slice_mut().ok_or_else(|| {
-                OptimizeError::ComputationError("Cannot get mutable slice".to_string())
-            })?);
-        }
-
-        let mut n_fev = 0usize;
-        let mut f = {
-            n_fev += 1;
-            fun(&x.view())
+        let mut problem = Problem::new(&mut fun, None, None, self.bounds.as_ref(), self.eps);
+        let mut model = ShiftedNewton {
+            c1: self.c1,
+            lambda: self.lambda_init,
+            grad_norms: Vec::new(),
         };
-        let mut g = {
-            let grad = finite_difference_gradient(&mut fun, &x.view(), self.eps)?;
-            n_fev += 2 * n;
-            grad
-        };
+        let outcome = minimize_by_descent(
+            &mut problem,
+            Array1::from(x0.to_vec()),
+            &stopping(self.gtol, 1e-14, self.max_iter),
+            None,
+            None,
+            &mut model,
+        )?;
+        let grad_norms = model.grad_norms;
+        Ok(NewtonCGResult::new(outcome, &problem, grad_norms, 0))
+    }
+}
 
-        let mut grad_norm_history = Vec::new();
-        let mut iter = 0usize;
-        let mut converged = false;
-        let mut message = "Maximum iterations reached".to_string();
+/// Newton's direction with the full Hessian, shifted where it is not positive definite
+struct ShiftedNewton {
+    c1: f64,
+    lambda: f64,
+    grad_norms: Vec<f64>,
+}
 
-        while iter < self.max_iter {
-            let g_norm = g.dot(&g).sqrt();
-            grad_norm_history.push(g_norm);
-            if g_norm <= self.gtol {
-                converged = true;
-                message = "Gradient norm below tolerance".to_string();
-                break;
-            }
-
-            // Build finite-difference Hessian
-            let hess = build_finite_diff_hessian(&mut fun, &x.view(), self.eps, &mut n_fev)?;
-
-            // Regularised Cholesky solve: (H + λI) p = -g
-            let mut step = regularised_solve(&hess, g.as_slice().unwrap_or(&[]), self.lambda_init);
-
-            if let Some(ref b) = self.bounds {
-                project_step_bounds(&mut step, &x, b);
-            }
-
-            // Backtracking line search
-            let slope = g.dot(&step);
-            let alpha = backtrack_line_search(
-                &mut fun,
-                &x,
-                &step,
-                f,
-                slope,
-                self.c1,
-                self.rho,
-                self.bounds.as_ref(),
-                &mut n_fev,
-            );
-
-            let mut x_new = &x + &(alpha * &step);
-            if let Some(ref b) = self.bounds {
-                b.project(x_new.as_slice_mut().ok_or_else(|| {
-                    OptimizeError::ComputationError("Cannot get mutable slice".to_string())
-                })?);
-            }
-
-            let f_new = {
-                n_fev += 1;
-                fun(&x_new.view())
-            };
-            let g_new = {
-                let grad = finite_difference_gradient(&mut fun, &x_new.view(), self.eps)?;
-                n_fev += 2 * n;
-                grad
-            };
-
-            x = x_new;
-            f = f_new;
-            g = g_new;
-            iter += 1;
-        }
-
-        Ok(NewtonCGResult {
-            x,
-            f_val: f,
-            gradient: g,
-            grad_norm_history,
-            n_iter: iter,
-            n_fev,
-            n_hvp: 0,
-            converged,
-            message,
+impl DirectionModel for ShiftedNewton {
+    fn direction(
+        &mut self,
+        problem: &mut Problem<'_>,
+        x: &Array1<f64>,
+        _f: f64,
+        g: &Array1<f64>,
+        free: &[bool],
+    ) -> Result<Direction, OptimizeError> {
+        self.grad_norms.push(norm(g));
+        let hess = problem.hessian(x)?;
+        Ok(Direction {
+            d: shifted_newton_direction(&hess, g, free, self.lambda),
+            scaled: true,
         })
     }
-}
 
-// ─── Helper functions ─────────────────────────────────────────────────────────
+    fn update(&mut self, _s: &Array1<f64>, _y: &Array1<f64>) {}
 
-/// Backtracking Armijo line search (shared by Newton-CG and DampedNewton).
-fn backtrack_line_search<F>(
-    fun: &mut F,
-    x: &Array1<f64>,
-    step: &Array1<f64>,
-    f0: f64,
-    slope: f64,
-    c1: f64,
-    rho: f64,
-    bounds: Option<&Bounds>,
-    n_fev: &mut usize,
-) -> f64
-where
-    F: FnMut(&ArrayView1<f64>) -> f64,
-{
-    // If slope is non-negative we have a bad direction; return a tiny step
-    if slope >= 0.0 {
-        return 1e-14;
-    }
+    fn reset(&mut self) {}
 
-    let mut alpha = 1.0;
-    let max_steps = 60;
-
-    for _ in 0..max_steps {
-        let mut x_trial = x + alpha * step;
-        if let Some(b) = bounds {
-            if let Some(s) = x_trial.as_slice_mut() {
-                b.project(s);
-            }
-        }
-        *n_fev += 1;
-        let f_trial = fun(&x_trial.view());
-
-        if f_trial <= f0 + c1 * alpha * slope {
-            return alpha;
-        }
-        alpha *= rho;
-        if alpha < 1e-14 {
-            break;
+    fn search(&self) -> Search {
+        Search {
+            decrease: self.c1,
+            ..Search::default()
         }
     }
-    alpha
-}
-
-/// Project a step direction so that it respects box constraints at the boundary.
-fn project_step_bounds(step: &mut Array1<f64>, x: &Array1<f64>, bounds: &Bounds) {
-    for i in 0..x.len() {
-        if let Some(lb) = bounds.lower[i] {
-            if (x[i] - lb).abs() < 1e-12 && step[i] < 0.0 {
-                step[i] = 0.0;
-            }
-        }
-        if let Some(ub) = bounds.upper[i] {
-            if (x[i] - ub).abs() < 1e-12 && step[i] > 0.0 {
-                step[i] = 0.0;
-            }
-        }
-    }
-}
-
-/// Build a finite-difference Hessian (for `DampedNewton`).
-fn build_finite_diff_hessian<F>(
-    fun: &mut F,
-    x: &ArrayView1<f64>,
-    step: f64,
-    n_fev: &mut usize,
-) -> Result<Vec<Vec<f64>>, OptimizeError>
-where
-    F: FnMut(&ArrayView1<f64>) -> f64,
-{
-    let n = x.len();
-    let step = second_difference_step(step);
-    let mut hess = vec![vec![0.0f64; n]; n];
-    let mut x_tmp = x.to_owned();
-
-    *n_fev += 1;
-    let f0 = fun(&x.view());
-
-    for i in 0..n {
-        let hi = step * (1.0 + x[i].abs());
-
-        x_tmp[i] = x[i] + hi;
-        *n_fev += 1;
-        let fp = fun(&x_tmp.view());
-        x_tmp[i] = x[i] - hi;
-        *n_fev += 1;
-        let fm = fun(&x_tmp.view());
-        x_tmp[i] = x[i];
-
-        if !fp.is_finite() || !fm.is_finite() {
-            return Err(OptimizeError::ComputationError(
-                "Non-finite value during Hessian computation".to_string(),
-            ));
-        }
-        hess[i][i] = (fp - 2.0 * f0 + fm) / (hi * hi);
-
-        for j in (i + 1)..n {
-            let hj = step * (1.0 + x[j].abs());
-
-            x_tmp[i] = x[i] + hi;
-            x_tmp[j] = x[j] + hj;
-            *n_fev += 1;
-            let fpp = fun(&x_tmp.view());
-
-            x_tmp[i] = x[i] + hi;
-            x_tmp[j] = x[j] - hj;
-            *n_fev += 1;
-            let fpm = fun(&x_tmp.view());
-
-            x_tmp[i] = x[i] - hi;
-            x_tmp[j] = x[j] + hj;
-            *n_fev += 1;
-            let fmp = fun(&x_tmp.view());
-
-            x_tmp[i] = x[i] - hi;
-            x_tmp[j] = x[j] - hj;
-            *n_fev += 1;
-            let fmm = fun(&x_tmp.view());
-
-            x_tmp[i] = x[i];
-            x_tmp[j] = x[j];
-
-            let val = (fpp - fpm - fmp + fmm) / (4.0 * hi * hj);
-            hess[i][j] = val;
-            hess[j][i] = val;
-        }
-    }
-
-    Ok(hess)
-}
-
-/// Solve (H + λI) p = -g via Gauss elimination with adaptive regularisation.
-///
-/// Increases λ geometrically if the initial system is numerically singular,
-/// providing a fallback to steepest descent when H is far from positive definite.
-fn regularised_solve(hess: &[Vec<f64>], g: &[f64], lambda_init: f64) -> Array1<f64> {
-    let n = g.len();
-    if n == 0 {
-        return Array1::zeros(0);
-    }
-
-    let mut lambda = lambda_init;
-
-    // Try up to 10 times, doubling λ on each failure
-    for attempt in 0..10 {
-        let _ = attempt;
-        let mut a: Vec<Vec<f64>> = (0..n)
-            .map(|i| {
-                let mut row = hess[i].clone();
-                row[i] += lambda;
-                row
-            })
-            .collect();
-        let mut b: Vec<f64> = g.iter().map(|gi| -gi).collect();
-
-        if let Some(sol) = gaussian_elimination(&mut a, &mut b) {
-            return Array1::from(sol);
-        }
-        lambda *= 10.0;
-    }
-
-    // Absolute fallback: steepest descent direction
-    Array1::from(g.iter().map(|gi| -gi).collect::<Vec<_>>())
-}
-
-/// Simple Gaussian elimination with partial pivoting. Returns `None` if singular.
-fn gaussian_elimination(a: &mut Vec<Vec<f64>>, b: &mut Vec<f64>) -> Option<Vec<f64>> {
-    let n = b.len();
-
-    for col in 0..n {
-        // Find pivot
-        let mut max_row = col;
-        let mut max_val = a[col][col].abs();
-        for row in (col + 1)..n {
-            let v = a[row][col].abs();
-            if v > max_val {
-                max_val = v;
-                max_row = row;
-            }
-        }
-        if max_val < 1e-14 {
-            return None;
-        }
-        a.swap(col, max_row);
-        b.swap(col, max_row);
-
-        let pivot = a[col][col];
-        for row in (col + 1)..n {
-            let factor = a[row][col] / pivot;
-            b[row] -= factor * b[col];
-            for k in col..n {
-                let v = a[col][k];
-                a[row][k] -= factor * v;
-            }
-        }
-    }
-
-    // Back substitution
-    let mut x = vec![0.0f64; n];
-    for i in (0..n).rev() {
-        let mut s = b[i];
-        for j in (i + 1)..n {
-            s -= a[i][j] * x[j];
-        }
-        if a[i][i].abs() < 1e-14 {
-            return None;
-        }
-        x[i] = s / a[i][i];
-    }
-    Some(x)
 }
 
 /// Wrapper that integrates `NewtonCG` into the standard `OptimizeResult` API.
@@ -980,11 +742,12 @@ where
     F: Fn(&ArrayView1<f64>) -> f64 + Send + Sync + Clone,
 {
     let opts = options.unwrap_or_default();
-    let eps = opts.eps;
-    let fun_clone = fun.clone();
-    let hvp = FiniteDiffHVP::new(fun_clone, eps);
     let solver = NewtonCG::new(opts);
-    let result = solver.minimize(fun, x0, &hvp)?;
+    let result = solver.run(
+        &mut |x: &ArrayView1<f64>| fun(x),
+        x0,
+        None::<&FiniteDiffHVP<F>>,
+    )?;
 
     Ok(OptimizeResult {
         x: result.x.clone(),

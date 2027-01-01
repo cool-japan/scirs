@@ -3,14 +3,13 @@
 //! 🤖 Generated with [SplitRS](https://github.com/cool-japan/splitrs)
 
 use crate::error::OptimizeError;
+use crate::unconstrained::descent::{masked, norm, shifted_newton_direction, Problem, Stopping};
 use crate::unconstrained::result::OptimizeResult;
-use crate::unconstrained::utils::{finite_difference_gradient, finite_difference_hessian};
-use crate::unconstrained::Options;
+use crate::unconstrained::{Bounds, Options};
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
 
-use super::functions_2::{
-    calculate_predicted_reduction, trust_region_lanczos_subproblem, trust_region_subproblem,
-};
+use super::driver::{minimize_in_regions, DenseModel, DenseSolver, Region};
+use super::functions_2::{trust_region_lanczos_subproblem, trust_region_subproblem};
 use super::types::{TrustRegionConfig, TrustRegionResult};
 
 /// Computes the Cauchy point for the trust-region subproblem.
@@ -87,14 +86,10 @@ pub fn dogleg_step(
     if g_norm < 1e-15 {
         return (Array1::zeros(n), false);
     }
-    let newton_step = solve_symmetric_system(hessian, &(-gradient.clone()));
+    let everything = vec![true; n];
+    let newton_step = shifted_newton_direction(hessian, gradient, &everything, 0.0);
     let newton_valid = newton_step.iter().all(|v| v.is_finite());
-    if newton_valid {
-        let newton_norm = newton_step.dot(&newton_step).sqrt();
-        if newton_norm <= trust_radius {
-            return (newton_step, false);
-        }
-    }
+    let decrease = |p: &Array1<f64>| -gradient.dot(p) - 0.5 * p.dot(&hessian.dot(p));
     let (p_cauchy, _) = cauchy_point(gradient, hessian, trust_radius);
     let cauchy_norm = p_cauchy.dot(&p_cauchy).sqrt();
     if cauchy_norm >= trust_radius {
@@ -102,11 +97,16 @@ pub fn dogleg_step(
         return (p_cauchy * scale, true);
     }
     if !newton_valid {
-        if cauchy_norm > 1e-15 {
-            let scale = trust_radius / cauchy_norm;
-            return (p_cauchy * scale, true);
-        }
-        return (Array1::zeros(n), false);
+        return (p_cauchy, false);
+    }
+    // The Newton step of a matrix that is not positive definite is that of a shifted one, for
+    // which the path need not lead downhill all the way.
+    if newton_step.dot(&newton_step).sqrt() <= trust_radius {
+        return if decrease(&newton_step) >= decrease(&p_cauchy) {
+            (newton_step, false)
+        } else {
+            (p_cauchy, false)
+        };
     }
     let diff = &newton_step - &p_cauchy;
     let diff_norm_sq = diff.dot(&diff);
@@ -124,80 +124,11 @@ pub fn dogleg_step(
     };
     let tau = tau.clamp(0.0, 1.0);
     let step = &p_cauchy + &(&diff * tau);
-    (step, true)
-}
-/// Solve a symmetric positive definite system H * x = b using Cholesky-like factorization.
-///
-/// Falls back to regularized solve if the system is ill-conditioned.
-fn solve_symmetric_system(hess: &Array2<f64>, rhs: &Array1<f64>) -> Array1<f64> {
-    let n = hess.nrows();
-    let regularization_levels = [0.0, 1e-12, 1e-10, 1e-8, 1e-6, 1e-4, 1e-2];
-    for &reg in &regularization_levels {
-        let mut l = Array2::<f64>::zeros((n, n));
-        let mut success = true;
-        for i in 0..n {
-            for j in 0..=i {
-                let mut sum = hess[[i, j]];
-                if i == j {
-                    sum += reg;
-                }
-                for k in 0..j {
-                    sum -= l[[i, k]] * l[[j, k]];
-                }
-                if i == j {
-                    if sum <= 0.0 {
-                        success = false;
-                        break;
-                    }
-                    l[[i, j]] = sum.sqrt();
-                } else {
-                    if l[[j, j]].abs() < 1e-15 {
-                        success = false;
-                        break;
-                    }
-                    l[[i, j]] = sum / l[[j, j]];
-                }
-            }
-            if !success {
-                break;
-            }
-        }
-        if !success {
-            continue;
-        }
-        let mut y = Array1::<f64>::zeros(n);
-        for i in 0..n {
-            let mut sum = rhs[i];
-            for j in 0..i {
-                sum -= l[[i, j]] * y[j];
-            }
-            if l[[i, i]].abs() < 1e-15 {
-                success = false;
-                break;
-            }
-            y[i] = sum / l[[i, i]];
-        }
-        if !success {
-            continue;
-        }
-        let mut x = Array1::<f64>::zeros(n);
-        for i in (0..n).rev() {
-            let mut sum = y[i];
-            for j in (i + 1)..n {
-                sum -= l[[j, i]] * x[j];
-            }
-            if l[[i, i]].abs() < 1e-15 {
-                success = false;
-                break;
-            }
-            x[i] = sum / l[[i, i]];
-        }
-        if success && x.iter().all(|v| v.is_finite()) {
-            return x;
-        }
+    if decrease(&step) >= decrease(&p_cauchy) {
+        (step, true)
+    } else {
+        (p_cauchy, false)
     }
-    let max_diag = (0..n).map(|i| hess[[i, i]].abs()).fold(1.0, f64::max);
-    rhs / max_diag
 }
 /// Solve the trust-region subproblem using the dogleg method.
 ///
@@ -288,7 +219,7 @@ pub fn solve_trust_subproblem(
 /// assert!(result.converged);
 /// ```
 pub fn trust_region_minimize<F, G, H>(
-    mut objective: F,
+    objective: F,
     gradient_fn: Option<G>,
     hessian_fn: Option<H>,
     x0: Array1<f64>,
@@ -299,138 +230,102 @@ where
     G: Fn(&ArrayView1<f64>) -> Array1<f64>,
     H: Fn(&ArrayView1<f64>) -> Array2<f64>,
 {
+    trust_region_minimize_bounded(objective, gradient_fn, hessian_fn, x0, config, None, None)
+}
+
+pub(crate) fn trust_region_minimize_bounded<F, G, H>(
+    mut objective: F,
+    gradient_fn: Option<G>,
+    hessian_fn: Option<H>,
+    x0: Array1<f64>,
+    config: Option<TrustRegionConfig>,
+    bounds: Option<&Bounds>,
+    max_fev: Option<usize>,
+) -> Result<TrustRegionResult, OptimizeError>
+where
+    F: FnMut(&ArrayView1<f64>) -> f64,
+    G: Fn(&ArrayView1<f64>) -> Array1<f64>,
+    H: Fn(&ArrayView1<f64>) -> Array2<f64>,
+{
     let config = config.unwrap_or_default();
     config.validate()?;
-    let n = x0.len();
-    if n == 0 {
-        return Err(OptimizeError::ValueError(
-            "Initial guess must have at least one element".to_string(),
-        ));
-    }
-    let mut x = x0;
-    let mut trust_radius = config.initial_radius;
-    let mut n_fev: usize = 0;
-    let mut n_gev: usize = 0;
-    let mut n_hev: usize = 0;
-    let mut f_val = objective(&x.view());
-    n_fev += 1;
-    if !f_val.is_finite() {
-        return Err(OptimizeError::ComputationError(
-            "Initial function value is not finite".to_string(),
-        ));
-    }
-    let mut grad = match &gradient_fn {
-        Some(gf) => {
-            n_gev += 1;
-            gf(&x.view())
-        }
-        None => {
-            let g = finite_difference_gradient(&mut objective, &x.view(), config.eps)?;
-            n_fev += 2 * n;
-            g
-        }
+    let gradient = gradient_fn
+        .as_ref()
+        .map(|g| g as &dyn Fn(&ArrayView1<f64>) -> Array1<f64>);
+    let hessian = hessian_fn
+        .as_ref()
+        .map(|h| h as &dyn Fn(&ArrayView1<f64>) -> Array2<f64>);
+    let mut problem = Problem::new(&mut objective, gradient, hessian, bounds, config.eps);
+    let stopping = Stopping {
+        gtol: config.tolerance,
+        ftol: config.ftol,
+        xtol: config.ftol.sqrt(),
+        max_iter: config.max_iter,
+        max_fev,
     };
-    let mut converged = false;
-    let mut n_iter = 0;
-    let mut message = String::new();
-    for iter in 0..config.max_iter {
-        n_iter = iter + 1;
-        let grad_norm = grad.dot(&grad).sqrt();
-        if grad_norm < config.tolerance {
-            converged = true;
-            message = format!(
-                "Converged: gradient norm {:.2e} < tolerance {:.2e}",
-                grad_norm, config.tolerance
-            );
-            break;
-        }
-        let hess = match &hessian_fn {
-            Some(hf) => {
-                n_hev += 1;
-                hf(&x.view())
-            }
-            None => {
-                let h = finite_difference_hessian(&mut objective, &x.view(), config.eps)?;
-                n_fev += 1 + 4 * n * (n + 1) / 2;
-                h
-            }
-        };
-        let (step, predicted_reduction, hits_boundary) =
-            solve_trust_subproblem(&grad, &hess, trust_radius);
-        let x_trial = &x + &step;
-        let f_trial = objective(&x_trial.view());
-        n_fev += 1;
-        let actual_reduction = f_val - f_trial;
-        let ratio = if predicted_reduction.abs() < 1e-15 {
-            if actual_reduction.abs() < 1e-15 {
-                1.0
-            } else if actual_reduction > 0.0 {
-                1.0
-            } else {
-                0.0
-            }
-        } else {
-            actual_reduction / predicted_reduction
-        };
-        if ratio < config.eta1 {
-            trust_radius *= config.gamma1;
-        } else if ratio > config.eta2 && hits_boundary {
-            trust_radius = (trust_radius * config.gamma2).min(config.max_radius);
-        }
-        if ratio > config.eta1 {
-            x = x_trial;
-            f_val = f_trial;
-            grad = match &gradient_fn {
-                Some(gf) => {
-                    n_gev += 1;
-                    gf(&x.view())
-                }
-                None => {
-                    let g = finite_difference_gradient(&mut objective, &x.view(), config.eps)?;
-                    n_fev += 2 * n;
-                    g
-                }
-            };
-            if actual_reduction.abs() < config.ftol * (1.0 + f_val.abs()) {
-                converged = true;
-                message = format!(
-                    "Converged: function change {:.2e} < ftol {:.2e}",
-                    actual_reduction.abs(),
-                    config.ftol * (1.0 + f_val.abs())
-                );
-                break;
-            }
-        }
-        if trust_radius < config.min_radius {
-            converged = true;
-            message = format!(
-                "Converged: trust radius {:.2e} < minimum {:.2e}",
-                trust_radius, config.min_radius
-            );
-            break;
-        }
-    }
-    if !converged {
-        message = format!("Maximum iterations ({}) reached", config.max_iter);
-    }
-    let grad_norm = grad.dot(&grad).sqrt();
+    let region = Region {
+        initial: config.initial_radius,
+        max: config.max_radius,
+        min: config.min_radius,
+        accept: config.eta1.min(1e-4),
+        shrink_below: config.eta1,
+        grow_above: config.eta2,
+        shrink: config.gamma1,
+        grow: config.gamma2,
+    };
+    let (outcome, radius) = minimize_in_regions(
+        &mut problem,
+        x0,
+        &stopping,
+        &region,
+        &mut DenseModel::new(dogleg_step),
+    )?;
+    let free = problem.free(&outcome.x, &outcome.g);
     Ok(TrustRegionResult {
-        x,
-        f_val,
-        n_iter,
-        converged,
-        trust_radius_final: trust_radius,
-        n_fev,
-        n_gev,
-        n_hev,
-        grad_norm,
-        message,
+        grad_norm: norm(&masked(&outcome.g, &free)),
+        x: outcome.x,
+        f_val: outcome.f,
+        n_iter: outcome.nit,
+        converged: outcome.success,
+        trust_radius_final: radius,
+        n_fev: problem.nfev,
+        n_gev: problem.ngev,
+        n_hev: problem.nhev,
+        message: outcome.message,
     })
 }
+
+/// Minimize with the full Hessian and the given solver of the subproblem
+pub(super) fn minimize_dense<F, S>(
+    mut fun: F,
+    x0: Array1<f64>,
+    options: &Options,
+    solver: DenseSolver,
+) -> Result<OptimizeResult<S>, OptimizeError>
+where
+    F: FnMut(&ArrayView1<f64>) -> S,
+    S: Into<f64>,
+{
+    let mut value = |x: &ArrayView1<f64>| fun(x).into();
+    let mut problem = Problem::new(&mut value, None, None, options.bounds.as_ref(), options.eps);
+    let (outcome, _) = minimize_in_regions(
+        &mut problem,
+        x0,
+        &Stopping::from_options(options),
+        &Region::from_options(options),
+        &mut DenseModel::new(solver),
+    )?;
+    let nfev = problem.nfev + 1;
+    let final_fun = fun(&outcome.x.view());
+    Ok(outcome.into_result(final_fun, nfev))
+}
+
 /// Implements the Trust-Region Newton Conjugate Gradient method for optimization
+///
+/// `Options::bounds` are respected.
 #[allow(dead_code)]
 pub fn minimize_trust_ncg<F, S>(
-    mut fun: F,
+    fun: F,
     x0: Array1<f64>,
     options: &Options,
 ) -> Result<OptimizeResult<S>, OptimizeError>
@@ -438,82 +333,16 @@ where
     F: FnMut(&ArrayView1<f64>) -> S,
     S: Into<f64> + Clone,
 {
-    let ftol = options.ftol;
-    let gtol = options.gtol;
-    let max_iter = options.max_iter;
-    let eps = options.eps;
-    let initial_trust_radius = options.trust_radius.unwrap_or(1.0);
-    let max_trust_radius = options.max_trust_radius.unwrap_or(1000.0);
-    let min_trust_radius = options.min_trust_radius.unwrap_or(1e-10);
-    let eta = options.trust_eta.unwrap_or(1e-4);
-    let n = x0.len();
-    let mut x = x0.to_owned();
-    let mut nfev = 0;
-    let mut f = fun(&x.view()).into();
-    nfev += 1;
-    let mut g = finite_difference_gradient(&mut fun, &x.view(), eps)?;
-    nfev += n;
-    let mut trust_radius = initial_trust_radius;
-    let mut iter = 0;
-    while iter < max_iter {
-        let g_norm = g.dot(&g).sqrt();
-        if g_norm < gtol {
-            break;
-        }
-        let f_old = f;
-        let hess = finite_difference_hessian(&mut fun, &x.view(), eps)?;
-        nfev += n * n;
-        let (step, hits_boundary) = trust_region_subproblem(&g, &hess, trust_radius);
-        let pred_reduction = calculate_predicted_reduction(&g, &hess, &step);
-        let x_new = &x + &step;
-        let f_new = fun(&x_new.view()).into();
-        nfev += 1;
-        let actual_reduction = f - f_new;
-        let ratio = if pred_reduction.abs() < 1e-8 {
-            1.0
-        } else {
-            actual_reduction / pred_reduction
-        };
-        if ratio < 0.25 {
-            trust_radius *= 0.25;
-        } else if ratio > 0.75 && hits_boundary {
-            trust_radius = f64::min(2.0 * trust_radius, max_trust_radius);
-        }
-        if ratio > eta {
-            x = x_new;
-            f = f_new;
-            g = finite_difference_gradient(&mut fun, &x.view(), eps)?;
-            nfev += n;
-        }
-        if trust_radius < min_trust_radius {
-            break;
-        }
-        if ratio > eta && (f_old - f).abs() < ftol * (1.0 + f.abs()) {
-            break;
-        }
-        iter += 1;
-    }
-    let final_fun = fun(&x.view());
-    Ok(OptimizeResult {
-        x,
-        fun: final_fun,
-        nit: iter,
-        func_evals: nfev,
-        nfev,
-        success: iter < max_iter,
-        message: if iter < max_iter {
-            "Optimization terminated successfully.".to_string()
-        } else {
-            "Maximum iterations reached.".to_string()
-        },
-        jacobian: Some(g),
-        hessian: None,
-    })
+    minimize_dense(fun, x0, options, trust_region_subproblem)
 }
+
 /// Implements the Trust-Region truncated generalized Lanczos / conjugate gradient algorithm
+///
+/// The model is minimized in the space that the Lanczos vectors span (Gould, Lucidi, Roma and
+/// Toint, SIAM J. Optim. 9, 1999). `Options::bounds` are respected.
 #[allow(dead_code)]
 pub fn minimize_trust_krylov<F, S>(
-    mut fun: F,
+    fun: F,
     x0: Array1<f64>,
     options: &Options,
 ) -> Result<OptimizeResult<S>, OptimizeError>
@@ -521,75 +350,5 @@ where
     F: FnMut(&ArrayView1<f64>) -> S,
     S: Into<f64> + Clone,
 {
-    let ftol = options.ftol;
-    let gtol = options.gtol;
-    let max_iter = options.max_iter;
-    let eps = options.eps;
-    let initial_trust_radius = options.trust_radius.unwrap_or(1.0);
-    let max_trust_radius = options.max_trust_radius.unwrap_or(1000.0);
-    let min_trust_radius = options.min_trust_radius.unwrap_or(1e-10);
-    let eta = options.trust_eta.unwrap_or(1e-4);
-    let n = x0.len();
-    let mut x = x0.to_owned();
-    let mut nfev = 0;
-    let mut f = fun(&x.view()).into();
-    nfev += 1;
-    let mut g = finite_difference_gradient(&mut fun, &x.view(), eps)?;
-    nfev += n;
-    let mut trust_radius = initial_trust_radius;
-    let mut iter = 0;
-    while iter < max_iter {
-        let g_norm = g.dot(&g).sqrt();
-        if g_norm < gtol {
-            break;
-        }
-        let f_old = f;
-        let hess = finite_difference_hessian(&mut fun, &x.view(), eps)?;
-        nfev += n * n;
-        let (step, hits_boundary) = trust_region_lanczos_subproblem(&g, &hess, trust_radius);
-        let pred_reduction = calculate_predicted_reduction(&g, &hess, &step);
-        let x_new = &x + &step;
-        let f_new = fun(&x_new.view()).into();
-        nfev += 1;
-        let actual_reduction = f - f_new;
-        let ratio = if pred_reduction.abs() < 1e-8 {
-            1.0
-        } else {
-            actual_reduction / pred_reduction
-        };
-        if ratio < 0.25 {
-            trust_radius *= 0.25;
-        } else if ratio > 0.75 && hits_boundary {
-            trust_radius = f64::min(2.0 * trust_radius, max_trust_radius);
-        }
-        if ratio > eta {
-            x = x_new;
-            f = f_new;
-            g = finite_difference_gradient(&mut fun, &x.view(), eps)?;
-            nfev += n;
-        }
-        if trust_radius < min_trust_radius {
-            break;
-        }
-        if ratio > eta && (f_old - f).abs() < ftol * (1.0 + f.abs()) {
-            break;
-        }
-        iter += 1;
-    }
-    let final_fun = fun(&x.view());
-    Ok(OptimizeResult {
-        x,
-        fun: final_fun,
-        nit: iter,
-        func_evals: nfev,
-        nfev,
-        success: iter < max_iter,
-        message: if iter < max_iter {
-            "Optimization terminated successfully.".to_string()
-        } else {
-            "Maximum iterations reached.".to_string()
-        },
-        jacobian: Some(g),
-        hessian: None,
-    })
+    minimize_dense(fun, x0, options, trust_region_lanczos_subproblem)
 }

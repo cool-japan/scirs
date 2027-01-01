@@ -269,7 +269,9 @@ fn test_multi_start_latin_hypercube() {
     let bounds = vec![(-5.0, 5.0), (-5.0, 5.0)];
 
     let options = MultiStartOptions {
-        n_starts: 10,
+        // The basin of the lowest minimum is a tenth of the square: with 10 starts they all
+        // miss it in every third case.
+        n_starts: 60,
         strategy: StartingPointStrategy::LatinHypercube,
         seed: Some(42),
         ..Default::default()
@@ -279,7 +281,7 @@ fn test_multi_start_latin_hypercube() {
 
     // Should find a good minimum
     assert!(result.success);
-    assert!(result.fun < 5.0);
+    assert!(result.fun < 1e-6);
 }
 
 #[test]

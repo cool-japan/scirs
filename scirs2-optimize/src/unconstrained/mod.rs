@@ -14,6 +14,16 @@ pub enum Jacobian<'a> {
     Function(Box<dyn Fn(&ArrayView1<f64>) -> Array1<f64> + 'a>),
 }
 
+impl<'a> Jacobian<'a> {
+    /// The function of the user, if there is one
+    pub(crate) fn function(&self) -> Option<&(dyn Fn(&ArrayView1<f64>) -> Array1<f64> + 'a)> {
+        match self {
+            Jacobian::FiniteDiff => None,
+            Jacobian::Function(function) => Some(function.as_ref()),
+        }
+    }
+}
+
 impl<'a> std::fmt::Debug for Jacobian<'a> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -31,6 +41,7 @@ pub mod callback_diagnostics;
 pub(crate) mod cg_gpu;
 pub mod conjugate_gradient;
 pub mod convergence_diagnostics;
+pub(crate) mod descent;
 pub mod efficient_sparse;
 pub mod lbfgs;
 pub(crate) mod lbfgs_gpu;
@@ -423,11 +434,13 @@ where
     };
 
     // Convert result back to generic type
-    let result = truncated_newton::minimize_truncated_newton(
+    let result = truncated_newton::truncated_newton_in_box(
         fun_f64,
         None::<fn(&ArrayView1<f64>) -> Array1<f64>>,
         x0,
-        Some(truncated_options),
+        truncated_options,
+        descent::Stopping::from_options(options),
+        options.bounds.as_ref(),
     )?;
 
     Ok(OptimizeResult {
@@ -466,11 +479,13 @@ where
     };
 
     // Convert result back to generic type
-    let result = truncated_newton::minimize_trust_region_newton(
+    let result = truncated_newton::trust_region_newton_in_box(
         fun_f64,
         None::<fn(&ArrayView1<f64>) -> Array1<f64>>,
         x0,
-        Some(truncated_options),
+        truncated_options,
+        descent::Stopping::from_options(options),
+        options.bounds.as_ref(),
     )?;
 
     Ok(OptimizeResult {
@@ -510,12 +525,14 @@ where
         ..Default::default()
     };
 
-    let result = trust_region::trust_region_minimize(
+    let result = trust_region::trust_region_minimize_bounded(
         &mut fun_f64,
         None::<fn(&ArrayView1<f64>) -> Array1<f64>>,
         None::<fn(&ArrayView1<f64>) -> Array2<f64>>,
         x0,
         Some(config),
+        options.bounds.as_ref(),
+        options.max_fev,
     )?;
 
     Ok(OptimizeResult {

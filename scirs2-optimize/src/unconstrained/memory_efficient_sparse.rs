@@ -293,6 +293,16 @@ where
     let mut iteration = 0;
     let mut total_nfev = 0;
 
+    let base = &options.memory_options.base_options;
+    if let Some(bounds) = &base.bounds {
+        if bounds.lower.len() != n || bounds.upper.len() != n {
+            return Err(OptimizeError::ValueError(format!(
+                "The number of bounds does not match the {n} variables"
+            )));
+        }
+    }
+    let mut converged = false;
+
     // Progressive refinement loop
     for pass in 0..options.refinement_passes {
         println!(
@@ -312,6 +322,10 @@ where
                 .partial_cmp(&a.priority)
                 .expect("Operation failed")
         });
+
+        // Each block is at its minimum for the values of the others at the time when it was
+        // optimized. All of them are at the common minimum when a whole pass moves none.
+        let mut at_rest = true;
 
         // Process blocks in order of priority
         let num_blocks = state.blocks.len();
@@ -338,6 +352,7 @@ where
             )?;
 
             total_nfev += block_result.nfev;
+            at_rest &= block_result.success && block_result.nit == 0;
 
             // Update the full solution with optimized block
             let mut new_x = current_x.clone();
@@ -355,22 +370,6 @@ where
                 let f_val = fun(&new_x.view()).into();
                 let grad_norm = estimate_sparse_gradient_norm(&fun, &new_x.view(), options)?;
 
-                if grad_norm < options.memory_options.base_options.gtol {
-                    println!("Converged at pass {}, iteration {}", pass + 1, iteration);
-
-                    return Ok(OptimizeResult {
-                        x: new_x.clone(),
-                        fun: fun(&new_x.view()),
-                        nit: iteration,
-                        func_evals: total_nfev,
-                        nfev: total_nfev,
-                        success: true,
-                        message: "Advanced-scale optimization converged successfully.".to_string(),
-                        jacobian: None,
-                        hessian: None,
-                    });
-                }
-
                 println!(
                     "Iteration {}: f = {:.6e}, ||g|| ≈ {:.6e}",
                     iteration, f_val, grad_norm
@@ -378,8 +377,16 @@ where
             }
 
             if iteration >= options.memory_options.base_options.max_iter {
+                at_rest &= i + 1 == num_blocks;
                 break;
             }
+        }
+        if at_rest {
+            converged = true;
+            break;
+        }
+        if iteration >= options.memory_options.base_options.max_iter {
+            break;
         }
     }
 
@@ -391,11 +398,11 @@ where
         nit: iteration,
         func_evals: total_nfev,
         nfev: total_nfev,
-        success: iteration < options.memory_options.base_options.max_iter,
-        message: if iteration < options.memory_options.base_options.max_iter {
+        success: converged,
+        message: if converged {
             "Advanced-scale optimization completed successfully.".to_string()
         } else {
-            "Maximum iterations reached.".to_string()
+            "The blocks still moved in the last refinement pass.".to_string()
         },
         jacobian: None,
         hessian: None,
@@ -426,8 +433,15 @@ where
         fun(&temp_x.view()).into()
     };
 
+    let mut options = options.clone();
+    if let Some(bounds) = &mut options.base_options.bounds {
+        let block = block_start..block_start + block_x0.len();
+        bounds.lower = bounds.lower[block.clone()].to_vec();
+        bounds.upper = bounds.upper[block].to_vec();
+    }
+
     // Use memory-efficient L-BFGS for the block
-    super::memory_efficient::minimize_memory_efficient_lbfgs(block_fun, block_x0, options)
+    super::memory_efficient::minimize_memory_efficient_lbfgs(block_fun, block_x0, &options)
 }
 
 /// Update block priorities based on gradient magnitude

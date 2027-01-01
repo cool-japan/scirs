@@ -4,12 +4,13 @@
 //! It extends the standard L-BFGS method to handle box constraints of the form
 //! `lᵢ ≤ xᵢ ≤ uᵢ` (any combination of finite/infinite bounds) through:
 //!
-//! 1. **Cauchy point computation** – piecewise linear minimisation along the
-//!    projected gradient to identify an active set.
-//! 2. **Subspace minimisation** – quadratic minimisation in the free-variable
-//!    subspace using the compact L-BFGS representation.
-//! 3. **Backtracking line search** – projected backtracking that keeps the
-//!    iterate inside the feasible box.
+//! 1. **Active set** – the variables on a bound whose gradient points out of the box.
+//! 2. **Subspace minimisation** – the L-BFGS direction of the free variables.
+//! 3. **Line search** – along the path that is bent at the bounds, so that the iterate stays
+//!    inside the box.
+//!
+//! The generalised Cauchy point of the paper is available as [`CauchyPoint`]; [`LBFGSB`] finds
+//! the active set from the signs of the gradient instead.
 //!
 //! ## References
 //!
@@ -20,8 +21,10 @@
 //!   *ACM Trans. Math. Softw.* 23(4): 550–560.
 
 use crate::error::OptimizeError;
+use crate::unconstrained::descent::{
+    masked, minimize_by_descent, norm, LimitedMemory, Problem, Search, Stopping,
+};
 use crate::unconstrained::result::OptimizeResult;
-use crate::unconstrained::utils::finite_difference_gradient;
 use crate::unconstrained::Bounds;
 use scirs2_core::ndarray::{Array1, ArrayView1};
 
@@ -505,7 +508,7 @@ pub struct LBFGSBOptions {
     pub max_ls_steps: usize,
     /// Armijo sufficient-decrease constant
     pub c1: f64,
-    /// Backtracking reduction factor
+    /// Without effect: the search interpolates instead of shrinking by a fixed factor
     pub backtrack_rho: f64,
     /// Box bounds (required for the B in L-BFGS-B)
     pub bounds: Option<Bounds>,
@@ -556,310 +559,42 @@ impl LBFGSB {
         F: FnMut(&ArrayView1<f64>) -> f64,
     {
         let opts = &self.options;
-        let n = x0.len();
-        let m = opts.memory;
-        let machine_eps = f64::EPSILON;
-        let ftol = opts.factr * machine_eps;
-
-        // Extract bound arrays (replicated for lifetime)
-        let (lower, upper) = opts
-            .bounds
-            .as_ref()
-            .map(|b| (b.lower.clone(), b.upper.clone()))
-            .unwrap_or_else(|| (vec![None; n], vec![None; n]));
-
-        // Initialise iterate (projected)
-        let mut x: Vec<f64> = x0.to_vec();
-        project_point(&mut x, &lower, &upper);
-
-        let mut n_fev = 0usize;
-
-        let x_arr = Array1::from(x.clone());
-        let mut f = {
-            n_fev += 1;
-            fun(&x_arr.view())
+        let mut problem = Problem::new(&mut fun, None, None, opts.bounds.as_ref(), opts.eps);
+        let stopping = Stopping {
+            gtol: opts.pgtol,
+            ftol: opts.factr * f64::EPSILON,
+            xtol: 1e-8,
+            max_iter: opts.max_iter,
+            max_fev: None,
         };
-        let mut g = {
-            let xa = Array1::from(x.clone());
-            let grad = finite_difference_gradient(&mut fun, &xa.view(), opts.eps)?;
-            n_fev += 2 * n;
-            grad.to_vec()
+        let search = Search {
+            decrease: opts.c1,
+            max_steps: opts.max_ls_steps,
+            ..Search::default()
         };
-
-        // L-BFGS history
-        let mut s_vecs: Vec<Vec<f64>> = Vec::with_capacity(m);
-        let mut y_vecs: Vec<Vec<f64>> = Vec::with_capacity(m);
-        let mut rho_vals: Vec<f64> = Vec::with_capacity(m);
-
-        // theta: scaling for the L-BFGS Hessian approximation
-        let mut theta = 1.0f64;
-
-        let mut iter = 0usize;
-        let mut converged = false;
-        let mut message = "Maximum iterations reached".to_string();
-
-        loop {
-            // Optimality check using the projected gradient norm
-            let pg_norm = ProjectedGradient::optimality_measure(&x, &g, &lower, &upper);
-            if pg_norm <= opts.pgtol {
-                converged = true;
-                message = "Projected gradient norm below tolerance".to_string();
-                break;
-            }
-
-            if iter >= opts.max_iter {
-                break;
-            }
-
-            // 1. Compute generalised Cauchy point
-            let (x_cauchy, free) =
-                CauchyPoint::compute(&x, &g, &lower, &upper, theta, &s_vecs, &y_vecs);
-
-            // 2. Subspace minimisation
-            let x_bar = SubspaceMinimization::minimize(
-                &x_cauchy, &x, &g, &free, &lower, &upper, theta, &s_vecs, &y_vecs, &rho_vals,
-            );
-
-            // 3. Compute descent direction and do a projected line search
-            let d: Vec<f64> = (0..n).map(|i| x_bar[i] - x[i]).collect();
-
-            // Check that d is a descent direction
-            let slope: f64 = dot(&g, &d);
-            if slope >= 0.0 {
-                // Fall back to projected gradient direction
-                let pg: Vec<f64> = (0..n)
-                    .map(|i| {
-                        let at_lb = lower[i].map_or(false, |l| (x[i] - l).abs() < 1e-12);
-                        let at_ub = upper[i].map_or(false, |u| (x[i] - u).abs() < 1e-12);
-                        if at_lb && g[i] > 0.0 {
-                            0.0
-                        } else if at_ub && g[i] < 0.0 {
-                            0.0
-                        } else {
-                            -g[i]
-                        }
-                    })
-                    .collect();
-                let pg_norm_inner = dot(&pg, &pg).sqrt();
-                if pg_norm_inner < 1e-12 {
-                    converged = true;
-                    message = "Projected gradient is zero, at constrained optimum".to_string();
-                    break;
-                }
-                // Take a small step along the negative projected gradient
-                let alpha = projected_backtrack(
-                    &mut fun,
-                    &x,
-                    &pg,
-                    f,
-                    -dot(&g, &pg),
-                    &lower,
-                    &upper,
-                    opts.c1,
-                    opts.backtrack_rho,
-                    opts.max_ls_steps,
-                    &mut n_fev,
-                );
-                let mut x_new: Vec<f64> = (0..n).map(|i| x[i] + alpha * pg[i]).collect();
-                project_point(&mut x_new, &lower, &upper);
-
-                let x_new_arr = Array1::from(x_new.clone());
-                let f_new = {
-                    n_fev += 1;
-                    fun(&x_new_arr.view())
-                };
-
-                let s: Vec<f64> = (0..n).map(|i| x_new[i] - x[i]).collect();
-                let g_new = {
-                    let xa = Array1::from(x_new.clone());
-                    let grad = finite_difference_gradient(&mut fun, &xa.view(), opts.eps)?;
-                    n_fev += 2 * n;
-                    grad.to_vec()
-                };
-                let y: Vec<f64> = (0..n).map(|i| g_new[i] - g[i]).collect();
-                let sy = dot(&s, &y);
-                if sy > 1e-10 {
-                    update_lbfgs_history(&mut s_vecs, &mut y_vecs, &mut rho_vals, s, y, sy, m);
-                    theta = dot(
-                        &y_vecs.last().expect("unexpected None or Err"),
-                        &y_vecs.last().expect("unexpected None or Err"),
-                    ) / dot(
-                        &s_vecs.last().expect("unexpected None or Err"),
-                        &y_vecs.last().expect("unexpected None or Err"),
-                    )
-                    .max(1e-300);
-                }
-
-                // Check function-value convergence
-                if (f - f_new).abs() < ftol * (1.0 + f.abs()) {
-                    x = x_new;
-                    f = f_new;
-                    g = g_new;
-                    converged = true;
-                    message = "Function value change below tolerance".to_string();
-                    break;
-                }
-
-                x = x_new;
-                f = f_new;
-                g = g_new;
-                iter += 1;
-                continue;
-            }
-
-            // Projected backtracking line search
-            let alpha = projected_backtrack(
-                &mut fun,
-                &x,
-                &d,
-                f,
-                slope,
-                &lower,
-                &upper,
-                opts.c1,
-                opts.backtrack_rho,
-                opts.max_ls_steps,
-                &mut n_fev,
-            );
-
-            let mut x_new: Vec<f64> = (0..n).map(|i| x[i] + alpha * d[i]).collect();
-            project_point(&mut x_new, &lower, &upper);
-
-            let x_new_arr = Array1::from(x_new.clone());
-            let f_new = {
-                n_fev += 1;
-                fun(&x_new_arr.view())
-            };
-
-            // Update L-BFGS curvature pairs
-            let s: Vec<f64> = (0..n).map(|i| x_new[i] - x[i]).collect();
-            let g_new = {
-                let xa = Array1::from(x_new.clone());
-                let grad = finite_difference_gradient(&mut fun, &xa.view(), opts.eps)?;
-                n_fev += 2 * n;
-                grad.to_vec()
-            };
-            let y: Vec<f64> = (0..n).map(|i| g_new[i] - g[i]).collect();
-
-            let sy = dot(&s, &y);
-            if sy > machine_eps * dot(&y, &y) {
-                update_lbfgs_history(&mut s_vecs, &mut y_vecs, &mut rho_vals, s, y, sy, m);
-                // Update theta: θ = yᵀy / sᵀy
-                if let (Some(y_last), Some(s_last)) = (y_vecs.last(), s_vecs.last()) {
-                    let yy = dot(y_last, y_last);
-                    let sy_last = dot(s_last, y_last);
-                    if sy_last > 1e-300 {
-                        theta = yy / sy_last;
-                    }
-                }
-            }
-
-            // Check function-value convergence
-            if (f - f_new).abs() < ftol * (1.0 + f.abs()) {
-                x = x_new;
-                f = f_new;
-                g = g_new;
-                converged = true;
-                message = "Function value change below tolerance".to_string();
-                break;
-            }
-
-            x = x_new;
-            f = f_new;
-            g = g_new;
-            iter += 1;
-        }
-
-        let pg_final = ProjectedGradient::optimality_measure(&x, &g, &lower, &upper);
-
+        let outcome = minimize_by_descent(
+            &mut problem,
+            Array1::from(x0.to_vec()),
+            &stopping,
+            None,
+            None,
+            &mut LimitedMemory::new(opts.memory, None).with_search(search),
+        )?;
+        let free = problem.free(&outcome.x, &outcome.g);
         Ok(LBFGSBResult {
-            x: Array1::from(x),
-            f_val: f,
-            gradient: Array1::from(g),
-            proj_grad_norm: pg_final,
-            n_iter: iter,
-            n_fev,
-            converged,
-            message,
+            proj_grad_norm: norm(&masked(&outcome.g, &free)),
+            x: outcome.x,
+            f_val: outcome.f,
+            gradient: outcome.g,
+            n_iter: outcome.nit,
+            n_fev: problem.nfev,
+            converged: outcome.success,
+            message: outcome.message,
         })
     }
 }
 
 // ─── Helper functions ─────────────────────────────────────────────────────────
-
-/// Project a point onto the box defined by `lower` and `upper`.
-fn project_point(x: &mut Vec<f64>, lower: &[Option<f64>], upper: &[Option<f64>]) {
-    for i in 0..x.len() {
-        if let Some(l) = lower[i] {
-            if x[i] < l {
-                x[i] = l;
-            }
-        }
-        if let Some(u) = upper[i] {
-            if x[i] > u {
-                x[i] = u;
-            }
-        }
-    }
-}
-
-/// Projected backtracking line search.
-fn projected_backtrack<F>(
-    fun: &mut F,
-    x: &[f64],
-    d: &[f64],
-    f0: f64,
-    slope: f64,
-    lower: &[Option<f64>],
-    upper: &[Option<f64>],
-    c1: f64,
-    rho: f64,
-    max_steps: usize,
-    n_fev: &mut usize,
-) -> f64
-where
-    F: FnMut(&ArrayView1<f64>) -> f64,
-{
-    let n = x.len();
-    let mut alpha = 1.0f64;
-
-    for _ in 0..max_steps {
-        let mut x_trial: Vec<f64> = (0..n).map(|i| x[i] + alpha * d[i]).collect();
-        project_point(&mut x_trial, lower, upper);
-        let x_arr = Array1::from(x_trial);
-        *n_fev += 1;
-        let f_trial = fun(&x_arr.view());
-
-        if f_trial <= f0 + c1 * alpha * slope.abs() {
-            return alpha;
-        }
-        alpha *= rho;
-        if alpha < 1e-14 {
-            break;
-        }
-    }
-    alpha
-}
-
-/// Update L-BFGS history with a new (s, y) pair, evicting oldest if full.
-fn update_lbfgs_history(
-    s_vecs: &mut Vec<Vec<f64>>,
-    y_vecs: &mut Vec<Vec<f64>>,
-    rho_vals: &mut Vec<f64>,
-    s: Vec<f64>,
-    y: Vec<f64>,
-    sy: f64,
-    m: usize,
-) {
-    if s_vecs.len() >= m {
-        s_vecs.remove(0);
-        y_vecs.remove(0);
-        rho_vals.remove(0);
-    }
-    rho_vals.push(1.0 / sy.max(1e-300));
-    s_vecs.push(s);
-    y_vecs.push(y);
-}
 
 /// Wrapper for the standard `OptimizeResult` API.
 pub fn minimize_lbfgsb_advanced<F>(
@@ -935,8 +670,9 @@ mod tests {
         let result = solver
             .minimize(quadratic, &[0.0, 0.0])
             .expect("L-BFGS-B failed");
-        assert!(result.converged || result.n_iter > 0);
-        assert_abs_diff_eq!(result.x[1], 1.0, epsilon = 0.1);
+        assert!(result.converged);
+        assert_abs_diff_eq!(result.x[0], 1.0, epsilon = 1e-5);
+        assert_abs_diff_eq!(result.x[1], 1.0, epsilon = 1e-12);
     }
 
     #[test]

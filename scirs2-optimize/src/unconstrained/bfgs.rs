@@ -1,13 +1,11 @@
 //! BFGS (Broyden-Fletcher-Goldfarb-Shanno) algorithm for unconstrained optimization
 
 use crate::error::OptimizeError;
-use crate::unconstrained::line_search::backtracking_line_search;
+use crate::unconstrained::descent::Correction;
+use crate::unconstrained::quasi_newton::minimize_with_correction;
 use crate::unconstrained::result::OptimizeResult;
-use crate::unconstrained::utils::{
-    array_diff_norm, check_convergence, compute_gradient_with_jacobian, finite_difference_gradient,
-};
 use crate::unconstrained::{Jacobian, Options};
-use scirs2_core::ndarray::{Array1, Array2, ArrayView1, Axis};
+use scirs2_core::ndarray::{Array1, ArrayView1};
 
 /// Implements the BFGS algorithm with optional bounds support and a `Jacobian` enum
 /// for gradient computation.
@@ -16,7 +14,7 @@ use scirs2_core::ndarray::{Array1, Array2, ArrayView1, Axis};
 /// delegate to this function.
 #[allow(dead_code)]
 pub fn minimize_bfgs_with_jacobian<F, S>(
-    mut fun: F,
+    fun: F,
     x0: Array1<f64>,
     jacobian: Option<&Jacobian<'_>>,
     options: &Options,
@@ -25,200 +23,7 @@ where
     F: FnMut(&ArrayView1<f64>) -> S + Clone,
     S: Into<f64> + Clone,
 {
-    // Get options or use defaults
-    let ftol = options.ftol;
-    let gtol = options.gtol;
-    let max_iter = options.max_iter;
-    let eps = options.eps;
-    let bounds = options.bounds.as_ref();
-
-    // Initialize variables
-    let n = x0.len();
-    let mut x = x0.to_owned();
-
-    // Ensure initial point is within bounds
-    if let Some(bounds) = bounds {
-        let slice = x.as_slice_mut().ok_or_else(|| {
-            OptimizeError::ComputationError(
-                "Failed to get mutable slice for bounds projection".to_string(),
-            )
-        })?;
-        bounds.project(slice);
-    }
-
-    let mut f = fun(&x.view()).into();
-
-    // Calculate initial gradient
-    let mut nfev: usize = 1; // count the initial f evaluation
-    let mut g = match jacobian {
-        Some(jac) => compute_gradient_with_jacobian(&mut fun, &x.view(), jac, eps, &mut nfev)?,
-        None => {
-            nfev += n;
-            finite_difference_gradient(&mut fun, &x.view(), eps)?
-        }
-    };
-
-    // Initialize approximation of inverse Hessian with identity matrix
-    let mut h_inv = Array2::eye(n);
-
-    // Initialize iteration counter
-    let mut iter = 0;
-
-    // Main loop
-    while iter < max_iter {
-        // Check convergence on gradient
-        if g.mapv(|gi| gi.abs()).sum() < gtol {
-            break;
-        }
-
-        // Compute search direction
-        let mut p = -h_inv.dot(&g);
-
-        // Project search direction for bounded optimization
-        if let Some(bounds) = bounds {
-            for i in 0..n {
-                let mut can_decrease = true;
-                let mut can_increase = true;
-
-                // Check if at boundary
-                if let Some(lb) = bounds.lower[i] {
-                    if x[i] <= lb + eps {
-                        can_decrease = false;
-                    }
-                }
-                if let Some(ub) = bounds.upper[i] {
-                    if x[i] >= ub - eps {
-                        can_increase = false;
-                    }
-                }
-
-                // Project gradient component
-                if (g[i] > 0.0 && !can_decrease) || (g[i] < 0.0 && !can_increase) {
-                    p[i] = 0.0;
-                }
-            }
-
-            // If no movement is possible, we're at a constrained optimum
-            if p.mapv(|pi| pi.abs()).sum() < 1e-10 {
-                break;
-            }
-        }
-
-        // Line search
-        let alpha_init = 1.0;
-        let (alpha, f_new) = backtracking_line_search(
-            &mut fun,
-            &x.view(),
-            f,
-            &p.view(),
-            &g.view(),
-            alpha_init,
-            0.0001,
-            0.5,
-            bounds,
-        );
-
-        nfev += 1; // Count line search evaluations
-
-        // Update position
-        let s = alpha * &p;
-        let x_new = &x + &s;
-
-        // Check step size convergence
-        if array_diff_norm(&x_new.view(), &x.view()) < options.xtol {
-            x = x_new;
-            break;
-        }
-
-        // Calculate new gradient
-        let g_new = match jacobian {
-            Some(jac) => {
-                compute_gradient_with_jacobian(&mut fun, &x_new.view(), jac, eps, &mut nfev)?
-            }
-            None => {
-                let g_fd = finite_difference_gradient(&mut fun, &x_new.view(), eps)?;
-                nfev += n;
-                g_fd
-            }
-        };
-
-        // Gradient difference
-        let y = &g_new - &g;
-
-        // Check convergence on function value
-        if check_convergence(
-            f - f_new,
-            0.0,
-            g_new.mapv(|xi| xi.abs()).sum(),
-            ftol,
-            0.0,
-            gtol,
-        ) {
-            x = x_new;
-            g = g_new;
-            break;
-        }
-
-        // Update inverse Hessian approximation using BFGS formula
-        let s_dot_y = s.dot(&y);
-        if s_dot_y > 1e-10 {
-            let rho = 1.0 / s_dot_y;
-            let i_mat = Array2::eye(n);
-
-            // Compute (I - rho y s^T)
-            let y_col = y.clone().insert_axis(Axis(1));
-            let s_row = s.clone().insert_axis(Axis(0));
-            let y_s_t = y_col.dot(&s_row);
-            let term1 = &i_mat - &(&y_s_t * rho);
-
-            // Compute (I - rho s y^T)
-            let s_col = s.clone().insert_axis(Axis(1));
-            let y_row = y.clone().insert_axis(Axis(0));
-            let s_y_t = s_col.dot(&y_row);
-            let term2 = &i_mat - &(&s_y_t * rho);
-
-            // Update H_inv = (I - rho y s^T) H (I - rho s y^T) + rho s s^T
-            let term3 = term1.dot(&h_inv);
-            h_inv = term3.dot(&term2) + rho * s_col.dot(&s_row);
-        }
-
-        // Update variables for next iteration
-        x = x_new;
-        f = f_new;
-        g = g_new;
-
-        iter += 1;
-    }
-
-    // Final check for bounds
-    if let Some(bounds) = bounds {
-        let slice = x.as_slice_mut().ok_or_else(|| {
-            OptimizeError::ComputationError(
-                "Failed to get mutable slice for bounds projection".to_string(),
-            )
-        })?;
-        bounds.project(slice);
-    }
-
-    // Use original function for final value
-    let final_fun = fun(&x.view());
-
-    // Create and return result
-    Ok(OptimizeResult {
-        x,
-        fun: final_fun,
-        nit: iter,
-        func_evals: nfev,
-        nfev,
-        success: iter < max_iter,
-        message: if iter < max_iter {
-            "Optimization terminated successfully.".to_string()
-        } else {
-            "Maximum iterations reached.".to_string()
-        },
-        jacobian: Some(g),
-        hessian: None,
-    })
+    minimize_with_correction(fun, x0, jacobian, options, Correction::Bfgs)
 }
 
 /// Implements the BFGS algorithm with optional bounds support and optional user-provided gradient.
@@ -243,7 +48,7 @@ where
 
 /// Backward-compatible wrapper: calls `minimize_bfgs` with no user-provided gradient.
 ///
-/// Gradients are computed using forward finite differences. This function is provided
+/// Gradients are computed using finite differences. This function is provided
 /// for call sites that do not have an analytic gradient available.
 #[allow(dead_code)]
 pub fn minimize_bfgs_no_grad<F, S>(
@@ -261,9 +66,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::unconstrained::utils::{compute_gradient_with_jacobian, finite_difference_gradient};
     use crate::unconstrained::Bounds;
     use approx::assert_abs_diff_eq;
-    use scirs2_core::ndarray::array;
+    use scirs2_core::ndarray::{array, Array2};
 
     #[test]
     fn test_bfgs_quadratic() {

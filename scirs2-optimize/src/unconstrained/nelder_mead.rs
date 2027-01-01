@@ -43,44 +43,98 @@ where
                 return f64::MAX;
             }
         }
-        fun(x).into()
+        let value: f64 = fun(x).into();
+        if value.is_nan() {
+            f64::MAX
+        } else {
+            value
+        }
     };
 
-    // Initialize the simplex
-    let mut simplex = Vec::with_capacity(n + 1);
-    let x0_vec = x0.to_owned();
-    simplex.push((x0_vec.clone(), bounded_fun(&x0_vec.view())));
-
-    // Create the initial simplex, ensuring all points are within bounds
-    for i in 0..n {
-        let mut xi = x0.to_owned();
-        if xi[i] != 0.0 {
-            xi[i] *= 1.05;
-        } else {
-            xi[i] = 0.00025;
+    let mut start = x0;
+    if let Some(bounds) = bounds {
+        if bounds.lower.len() != n || bounds.upper.len() != n {
+            return Err(OptimizeError::ValueError(format!(
+                "The number of bounds does not match the {n} variables"
+            )));
         }
-
-        // Project the point onto bounds if needed
-        if let Some(bounds) = bounds {
-            bounds.project(xi.as_slice_mut().expect("Operation failed"));
-        }
-
-        simplex.push((xi.clone(), bounded_fun(&xi.view())));
+        start = start
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                v.max(bounds.lower[i].unwrap_or(f64::NEG_INFINITY))
+                    .min(bounds.upper[i].unwrap_or(f64::INFINITY))
+            })
+            .collect();
     }
 
+    // A simplex with one edge along each axis
+    let vertices = |base: &Array1<f64>, step_of: fn(f64) -> f64| -> Vec<Array1<f64>> {
+        (0..n)
+            .map(|i| {
+                let mut xi = base.clone();
+                let step = step_of(base[i]);
+                xi[i] += step;
+                // Beside a bound the vertex goes to the other side: projected onto the bound,
+                // it would coincide with the start, and the simplex could never leave it again.
+                if let Some(bounds) = bounds {
+                    let lower = bounds.lower[i].unwrap_or(f64::NEG_INFINITY);
+                    let upper = bounds.upper[i].unwrap_or(f64::INFINITY);
+                    if xi[i] < lower || xi[i] > upper {
+                        xi[i] = (base[i] - step).max(lower).min(upper);
+                    }
+                }
+                xi
+            })
+            .collect()
+    };
+
+    let mut simplex = Vec::with_capacity(n + 1);
+    let f_start = bounded_fun(&start.view());
+    for xi in vertices(&start, |v| if v != 0.0 { 0.05 * v } else { 0.00025 }) {
+        let f = bounded_fun(&xi.view());
+        simplex.push((xi, f));
+    }
+    simplex.push((start, f_start));
     let mut nfev = n + 1;
 
     // Sort the simplex by function value
-    simplex.sort_by(|a, b| a.1.partial_cmp(&b.1).expect("Operation failed"));
+    simplex.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+    // The best value when the simplex was last set up again
+    let mut f_restart = f64::INFINITY;
+    let mut converged = false;
 
     // Iteration counter
     let mut iter = 0;
 
     // Main iteration loop
     while iter < max_iter {
-        // Check convergence: if the difference in function values is less than the tolerance
-        if (simplex[n].1 - simplex[0].1).abs() < ftol {
-            break;
+        // Equal values alone are no sign of a minimum: they also occur when the vertices lie
+        // around it. The place of a minimum follows from values to about 1.5e-8 at best.
+        let size = simplex[1..]
+            .iter()
+            .flat_map(|vertex| vertex.0.iter().zip(&simplex[0].0))
+            .fold(0.0, |size: f64, (a, b)| size.max((a - b).abs()));
+        let largest = simplex[0].0.iter().fold(1.0, |m: f64, v| m.max(v.abs()));
+        let spread = (simplex[n].1 - simplex[0].1).abs();
+        if spread <= ftol && size <= options.xtol.sqrt() * largest {
+            // The simplex can also collapse where there is no minimum, above all with many
+            // variables. Only a minimum withstands a new simplex around it.
+            let best = simplex[0].clone();
+            if f_restart - best.1 <= ftol * (1.0 + best.1.abs()) {
+                converged = true;
+                break;
+            }
+            f_restart = best.1;
+            simplex.clear();
+            for xi in vertices(&best.0, |v| 0.05 * v.abs().max(1.0)) {
+                let f = bounded_fun(&xi.view());
+                simplex.push((xi, f));
+            }
+            simplex.push(best);
+            nfev += n;
+            simplex.sort_by(|a, b| a.1.total_cmp(&b.1));
         }
 
         // Compute the centroid of all points except the worst one
@@ -165,7 +219,7 @@ where
         }
 
         // Resort the simplex
-        simplex.sort_by(|a, b| a.1.partial_cmp(&b.1).expect("Operation failed"));
+        simplex.sort_by(|a, b| a.1.total_cmp(&b.1));
 
         iter += 1;
     }
@@ -190,8 +244,8 @@ where
         nit: iter,
         func_evals: nfev,
         nfev,
-        success: iter < max_iter,
-        message: if iter < max_iter {
+        success: converged,
+        message: if converged {
             "Optimization terminated successfully".to_string()
         } else {
             "Maximum number of iterations reached".to_string()
