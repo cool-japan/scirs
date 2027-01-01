@@ -73,16 +73,11 @@ fn test_minimize_slsqp() {
     )
     .expect("Operation failed");
 
-    // For the purpose of this test, we're just checking that the algorithm runs
-    // and produces reasonable output. The convergence may vary.
-
-    // Check that we're moving in the right direction
-    assert!(result.x[0] >= 0.0);
-    assert!(result.x[1] >= 0.0);
-
-    // Function value should be decreasing from initial point
-    let initial_value = objective(&[0.0, 0.0]);
-    assert!(result.fun <= initial_value);
+    // The projection of (1, 2.5) onto the line x + y = 3
+    assert!(result.success, "{}", result.message);
+    assert!((result.x[0] - 0.75).abs() < 1e-5, "{}", result.x);
+    assert!((result.x[1] - 2.25).abs() < 1e-5, "{}", result.x);
+    assert!((result.fun - 0.125).abs() < 1e-5);
 
     // Check that constraint values are computed
     assert!(result.constr.is_some());
@@ -122,13 +117,11 @@ fn test_minimize_trust_constr() {
     )
     .expect("Operation failed");
 
-    // Check that we're moving in the right direction
-    assert!(result.x[0] >= 0.0);
-    assert!(result.x[1] >= 0.0);
-
-    // Function value should be decreasing from initial point
-    let initial_value = objective(&[0.0, 0.0]);
-    assert!(result.fun <= initial_value);
+    // The projection of (1, 2.5) onto the line x + y = 3
+    assert!(result.success, "{}", result.message);
+    assert!((result.x[0] - 0.75).abs() < 1e-5, "{}", result.x);
+    assert!((result.x[1] - 2.25).abs() < 1e-5, "{}", result.x);
+    assert!((result.fun - 0.125).abs() < 1e-5);
 
     // Check that constraint values are computed
     assert!(result.constr.is_some());
@@ -204,32 +197,39 @@ fn test_constrained_rosenbrock() {
     assert!(result_slsqp.fun < initial_value);
     assert!(result_trust.fun < initial_value);
 
+    // Reference minimum: SciPy's SLSQP with ftol = 1e-15
+    for result in [&result_slsqp, &result_trust] {
+        assert!(result.success, "{}", result.message);
+        assert!((result.x[0] - 0.907234).abs() < 2e-3, "{}", result.x);
+        assert!((result.x[1] - 0.822755).abs() < 2e-3, "{}", result.x);
+    }
+
     // Check that constraint is satisfied
     let constr_slsqp = result_slsqp.constr.expect("Operation failed");
     let constr_trust = result_trust.constr.expect("Operation failed");
-    assert!(constr_slsqp[0] >= -0.01); // Relaxed tolerance for the test
-    assert!(constr_trust[0] >= -0.01); // Relaxed tolerance for the test
+    assert!(constr_slsqp[0] >= -1e-4);
+    assert!(constr_trust[0] >= -1e-4);
 }
 
 #[test]
 #[allow(dead_code)]
-fn test_cobyla_not_implemented() {
-    // Test that COBYLA returns a NotImplementedError
+fn test_cobyla() {
     let x0 = array![0.0, 0.0];
     let constraints = vec![Constraint::new(constraint, Constraint::INEQUALITY)];
 
     let result = minimize_constrained(objective, &x0.view(), &constraints, Method::COBYLA, None);
 
-    // COBYLA is now implemented, so it should succeed
-    assert!(result.is_ok());
-    let opt_result = result.expect("Operation failed");
-    assert!(opt_result.success || opt_result.nit > 0); // Should make progress or succeed
+    let result = result.expect("valid input");
+    // The projection of (1, 2.5) onto the line x + y = 3
+    assert!(result.success, "{}", result.message);
+    assert!((result.x[0] - 0.75).abs() < 1e-3, "{}", result.x);
+    assert!((result.x[1] - 2.25).abs() < 1e-3, "{}", result.x);
+    assert!((result.fun - 0.125).abs() < 1e-3);
 }
 
 /// Verify that Method::AugmentedLagrangian is wired up and returns a valid result.
 /// The inequality constraint is x0 + x1 <= 3, minimising (x0-1)^2 + (x1-2.5)^2.
-/// Unconstrained minimum at (1, 2.5) satisfies the constraint, so we expect success
-/// near that point when running enough iterations.
+/// The unconstrained minimum (1, 2.5) violates the constraint.
 #[test]
 fn test_augmented_lagrangian_wired_up() {
     let x0 = array![0.5, 0.5];
@@ -254,11 +254,12 @@ fn test_augmented_lagrangian_wired_up() {
         "AugmentedLagrangian returned an error: {:?}",
         result.err()
     );
-    let opt_result = result.expect("AugmentedLagrangian failed");
-    // Must make at least one iteration
-    assert!(opt_result.nit > 0 || opt_result.success);
-    // Objective must be finite
-    assert!(opt_result.fun.is_finite());
+    let result = result.expect("AugmentedLagrangian failed");
+    // The projection of (1, 2.5) onto the line x + y = 3
+    assert!(result.success, "{}", result.message);
+    assert!((result.x[0] - 0.75).abs() < 1e-5, "{}", result.x);
+    assert!((result.x[1] - 2.25).abs() < 1e-5, "{}", result.x);
+    assert!((result.fun - 0.125).abs() < 1e-5);
 }
 
 /// Test with equality constraint: x0 + x1 = 2, minimise x0^2 + x1^2.
@@ -295,7 +296,9 @@ fn test_augmented_lagrangian_equality_wired_up() {
         result.err()
     );
     let opt_result = result.expect("AugmentedLagrangian equality failed");
-    assert!(opt_result.fun.is_finite());
+    assert!(opt_result.success, "{}", opt_result.message);
+    assert!((opt_result.x[0] - 1.0).abs() < 1e-6, "{}", opt_result.x);
+    assert!((opt_result.x[1] - 1.0).abs() < 1e-6, "{}", opt_result.x);
 }
 
 // ---------------------------------------------------------------------------

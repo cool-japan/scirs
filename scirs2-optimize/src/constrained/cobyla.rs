@@ -1,17 +1,28 @@
 //! COBYLA (Constrained Optimization BY Linear Approximations) algorithm
 
-use crate::constrained::{Constraint, ConstraintKind, Options};
+use super::nlp::{box_of, rows_of, Nlp, Values};
+use super::qp_core::{solve_elastic, LinearRow};
+use crate::constrained::{Constraint, Options};
 use crate::error::{OptimizeError, OptimizeResult};
 use crate::result::OptimizeResults;
+use crate::unconstrained::descent::{CONVERGED, MAX_EVALUATIONS};
 use scirs2_core::ndarray::{Array1, Array2, ArrayBase, Data, Ix1};
 use scirs2_core::validation::check_finite;
+
+/// Distance of the interpolation points at the start
+const FIRST_RADIUS: f64 = 1.0;
 
 /// COBYLA optimizer for constrained optimization
 ///
 /// COBYLA is a numerical optimization method for constrained problems where
 /// the objective function and the constraints are not required to be differentiable.
-/// It works by building linear approximations of the objective function and
-/// constraints, then solving linear programming subproblems.
+/// It interpolates them linearly at the corners of a simplex, minimizes the linear
+/// functions within a trust region, and makes simplex and region smaller when that brings
+/// nothing more.
+///
+/// Linear functions know nothing about curvature, so that the method is slow in curved
+/// valleys. `Options::maxiter` limits the number of points at which the functions are
+/// evaluated (default: 2000 times the number of variables).
 ///
 /// # Arguments
 ///
@@ -36,314 +47,352 @@ where
     F: Fn(&[f64]) -> f64,
     S: Data<Elem = f64>,
 {
-    let n = x0.len();
-    let x0_vec = x0.to_vec();
-
-    // Validate inputs
-    for (i, &val) in x0_vec.iter().enumerate() {
+    for (i, &val) in x0.iter().enumerate() {
         check_finite(val, format!("x0[{}]", i))?;
     }
-    if n == 0 {
-        return Err(OptimizeError::ValueError("x0 cannot be empty".to_string()));
-    }
-
-    // Set up algorithm parameters
-    let maxiter = options.maxiter.unwrap_or(1000);
-    let ftol = options.ftol.unwrap_or(1e-8);
+    let n = x0.len();
+    let fun = |x: &[f64]| func(x);
+    let mut nlp = Nlp::new(
+        n,
+        &fun,
+        None,
+        None,
+        rows_of(constraints),
+        box_of(constraints, n)?,
+        0.0,
+    );
+    let max_points = options.maxiter.unwrap_or(2000 * n);
+    let last_radius = options.ftol.unwrap_or(1e-8).clamp(1e-10, 1e-2);
     let ctol = options.ctol.unwrap_or(1e-8);
 
-    // Initial trust region radius
-    let mut rho = 0.1;
-    let rho_end = 1e-8;
-    let rho_beg = 0.5;
-
-    if rho_beg < rho_end {
-        return Err(OptimizeError::ValueError(
-            "Initial trust region radius must be >= final radius".to_string(),
+    let start = nlp.start(&x0.to_vec())?;
+    let first = nlp.values(start);
+    if !first.f.is_finite() || first.c.iter().any(|v| !v.is_finite()) {
+        return Err(OptimizeError::ComputationError(
+            "The functions are not finite at the initial guess".to_string(),
         ));
     }
 
-    // Initialize state
-    let mut x = Array1::from_vec(x0_vec);
-    let mut f = func(&x.to_vec());
-    let mut nfev = 1;
-    let mut nit = 0;
-
-    // Count constraints
-    let num_constraints = constraints.len();
-
-    // Evaluate initial constraints
-    let mut constraint_values = Array1::zeros(num_constraints);
-    for (i, constraint) in constraints.iter().enumerate() {
-        constraint_values[i] = (constraint.fun)(&x.to_vec());
-        nfev += 1;
-    }
-
-    // Check initial constraint satisfaction
-    let mut max_constraint_violation: f64 = 0.0;
-    for (i, constraint) in constraints.iter().enumerate() {
-        let violation = match constraint.kind {
-            ConstraintKind::Equality => constraint_values[i].abs(),
-            ConstraintKind::Inequality => {
-                if constraint_values[i] < 0.0 {
-                    -constraint_values[i]
-                } else {
-                    0.0
-                }
-            }
-        };
-        max_constraint_violation = max_constraint_violation.max(violation);
-    }
-
-    // Build initial interpolation set
-    let npt = 2 * n + 1; // Number of interpolation points
-    let mut xpt = Array2::zeros((npt, n)); // Interpolation points
-    let mut fval = Array1::zeros(npt); // Function values at interpolation points
-    let mut con = Array2::zeros((npt, num_constraints)); // Constraint values
-
-    // First point is the starting point
-    xpt.row_mut(0).assign(&x);
-    fval[0] = f;
-    con.row_mut(0).assign(&constraint_values);
-
-    // Create additional interpolation points
-    for i in 1..=n {
-        let mut xi = x.clone();
-        xi[i - 1] += rho;
-        xpt.row_mut(i).assign(&xi);
-        fval[i] = func(&xi.to_vec());
-        nfev += 1;
-
-        for (j, constraint) in constraints.iter().enumerate() {
-            con[[i, j]] = (constraint.fun)(&xi.to_vec());
-            nfev += 1;
-        }
-    }
-
-    for i in (n + 1)..npt {
-        let mut xi = x.clone();
-        xi[i - n - 1] -= rho;
-        xpt.row_mut(i).assign(&xi);
-        fval[i] = func(&xi.to_vec());
-        nfev += 1;
-
-        for (j, constraint) in constraints.iter().enumerate() {
-            con[[i, j]] = (constraint.fun)(&xi.to_vec());
-            nfev += 1;
-        }
-    }
-
-    // Main optimization loop
-    let mut success = false;
-    let mut message = "Maximum number of iterations reached".to_string();
-
-    while nit < maxiter && rho > rho_end {
-        nit += 1;
-
-        // Build linear models for objective and constraints
-        let (grad_f, grad_c) = build_linear_models(&xpt, &fval, &con, &x, n, num_constraints)?;
-
-        // Solve trust region subproblem
-        let step = solve_trust_region_subproblem(&grad_f, &grad_c, constraints, rho, n)?;
-
-        // Compute trial point
-        let mut x_trial = x.clone();
-        for i in 0..n {
-            x_trial[i] += step[i];
-        }
-
-        // Evaluate objective and constraints at trial point
-        let f_trial = func(&x_trial.to_vec());
-        nfev += 1;
-
-        let mut c_trial = Array1::zeros(num_constraints);
-        for (i, constraint) in constraints.iter().enumerate() {
-            c_trial[i] = (constraint.fun)(&x_trial.to_vec());
-            nfev += 1;
-        }
-
-        // Compute predicted reduction
-        let pred_reduction = -grad_f.dot(&step);
-        let actual_reduction = f - f_trial;
-
-        // Compute constraint violation
-        let mut trial_violation: f64 = 0.0;
-        for (i, constraint) in constraints.iter().enumerate() {
-            let violation = match constraint.kind {
-                ConstraintKind::Equality => c_trial[i].abs(),
-                ConstraintKind::Inequality => {
-                    if c_trial[i] < 0.0 {
-                        -c_trial[i]
-                    } else {
-                        0.0
-                    }
-                }
-            };
-            trial_violation = trial_violation.max(violation);
-        }
-
-        // Accept or reject the step
-        let ratio = if pred_reduction.abs() > 1e-15 {
-            actual_reduction / pred_reduction
-        } else {
-            0.0
-        };
-
-        let accept_step = ratio > 0.1 && trial_violation <= max_constraint_violation * 1.1;
-
-        if accept_step {
-            x = x_trial;
-            f = f_trial;
-            constraint_values = c_trial;
-            max_constraint_violation = trial_violation;
-
-            // Update interpolation set
-            update_interpolation_set(&mut xpt, &mut fval, &mut con, &x, f, &constraint_values, 0);
-        }
-
-        // Update trust region radius
-        if ratio > 0.75 && step.dot(&step).sqrt() > 0.9 * rho {
-            rho = (2.0 * rho).min(rho_beg);
-        } else if ratio <= 0.25 {
-            rho *= 0.5;
-        }
-
-        // Check convergence
-        if max_constraint_violation <= ctol && step.dot(&step).sqrt() <= ftol {
-            success = true;
-            message = "Optimization terminated successfully".to_string();
-            break;
-        }
-
-        if rho <= rho_end {
-            if max_constraint_violation <= ctol {
-                success = true;
-                message = "Optimization terminated successfully".to_string();
-            } else {
-                message = "Trust region radius became too small".to_string();
-            }
+    let mut search = Search {
+        best: first,
+        penalty: 1.0,
+        iterations: 0,
+    };
+    // A radius can become small because the simplex got stuck in a curved valley. Only a
+    // minimum withstands a new and larger simplex.
+    let mut radius = FIRST_RADIUS;
+    let mut finished = search.run(&mut nlp, radius, last_radius, max_points);
+    while finished {
+        let before = (search.best.clone(), search.merit(&search.best, &nlp));
+        radius = (0.1 * radius).max(1e3 * last_radius);
+        finished = search.run(&mut nlp, radius, last_radius, max_points);
+        let moved = largest(&(&search.best.x - &before.0.x));
+        let gained = search.merit(&before.0, &nlp) - search.merit(&search.best, &nlp);
+        if moved <= 1e-6 * (1.0 + largest(&search.best.x))
+            || gained <= 1e-12 * (1.0 + search.best.f.abs())
+        {
             break;
         }
     }
 
-    Ok(OptimizeResults::<f64> {
-        x,
-        fun: f,
-        jac: None,
-        hess: None,
-        constr: Some(constraint_values),
-        nit,
-        nfev,
-        njev: 0,
-        nhev: 0,
-        maxcv: 0,
-        message,
+    let violation = largest(&nlp.violations(&search.best.c));
+    let allowed = ctol.max(10.0 * last_radius);
+    let success = finished && violation <= allowed;
+    let message = if success {
+        CONVERGED.to_string()
+    } else if finished {
+        format!("Converged to a point that violates the constraints by {violation:.3e}")
+    } else {
+        MAX_EVALUATIONS.to_string()
+    };
+    if options.disp {
+        println!("COBYLA: {message} f = {:.10e}", search.best.f);
+    }
+    Ok(OptimizeResults {
+        x: search.best.x,
+        fun: search.best.f,
+        constr: Some(search.best.c),
+        nit: search.iterations,
+        nfev: nlp.nfev,
         success,
         status: if success { 0 } else { 1 },
+        message,
+        ..OptimizeResults::default()
     })
 }
 
-/// Build linear models for the objective function and constraints
-#[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
-fn build_linear_models(
-    xpt: &Array2<f64>,
-    fval: &Array1<f64>,
-    con: &Array2<f64>,
-    _x: &Array1<f64>,
-    n: usize,
-    num_constraints: usize,
-) -> OptimizeResult<(Array1<f64>, Array2<f64>)> {
-    // Simple finite difference approximation for gradients
-    let mut grad_f = Array1::zeros(n);
-    let mut grad_c = Array2::zeros((num_constraints, n));
+fn largest(v: &Array1<f64>) -> f64 {
+    v.iter().fold(0.0, |m: f64, v| m.max(v.abs()))
+}
 
-    let _h = 1e-8;
+fn length(v: &Array1<f64>) -> f64 {
+    v.dot(v).sqrt()
+}
 
-    // Build gradient of objective function
-    for i in 0..n {
-        if i + 1 < xpt.nrows() {
-            grad_f[i] = (fval[i + 1] - fval[0]) / (xpt[[i + 1, i]] - xpt[[0, i]]);
+/// Inverse by elimination with pivots, if there is one
+fn inverse(matrix: &Array2<f64>) -> Option<Array2<f64>> {
+    let n = matrix.nrows();
+    let mut a = matrix.clone();
+    let mut inv = Array2::<f64>::eye(n);
+    for k in 0..n {
+        let pivot = (k..n).max_by(|&i, &j| a[[i, k]].abs().total_cmp(&a[[j, k]].abs()))?;
+        let value = a[[pivot, k]];
+        if value == 0.0 || !value.is_finite() {
+            return None;
         }
-    }
-
-    // Build gradients of constraint functions
-    for j in 0..num_constraints {
+        for j in 0..n {
+            a.swap([k, j], [pivot, j]);
+            inv.swap([k, j], [pivot, j]);
+        }
+        for j in 0..n {
+            a[[k, j]] /= value;
+            inv[[k, j]] /= value;
+        }
         for i in 0..n {
-            if i + 1 < xpt.nrows() {
-                grad_c[[j, i]] = (con[[i + 1, j]] - con[[0, j]]) / (xpt[[i + 1, i]] - xpt[[0, i]]);
-            }
-        }
-    }
-
-    Ok((grad_f, grad_c))
-}
-
-/// Solve the trust region subproblem
-#[allow(dead_code)]
-fn solve_trust_region_subproblem(
-    grad_f: &Array1<f64>,
-    grad_c: &Array2<f64>,
-    constraints: &[Constraint],
-    rho: f64,
-    n: usize,
-) -> OptimizeResult<Array1<f64>> {
-    // Simple approach: project the negative gradient onto the feasible region
-    let mut step = -grad_f.clone();
-
-    // Scale to trust region
-    let step_norm = step.dot(&step).sqrt();
-    if step_norm > rho {
-        step *= rho / step_norm;
-    }
-
-    // Simple constraint handling: if step violates linear constraints, scale it back
-    for (i, constraint) in constraints.iter().enumerate() {
-        if i < grad_c.nrows() {
-            let grad_ci = grad_c.row(i);
-            let pred_constraint = grad_ci.dot(&step);
-
-            match constraint.kind {
-                ConstraintKind::Inequality => {
-                    if pred_constraint < -0.1 * rho {
-                        // Scale back the step
-                        let scale = -0.1 * rho / pred_constraint;
-                        step *= scale;
-                    }
-                }
-                ConstraintKind::Equality => {
-                    // For equality constraints, project the step
-                    let norm_sq = grad_ci.dot(&grad_ci);
-                    if norm_sq > 1e-15 {
-                        let projection = pred_constraint / norm_sq;
-                        for j in 0..n {
-                            step[j] -= projection * grad_ci[j];
-                        }
-                    }
+            let factor = a[[i, k]];
+            if i != k && factor != 0.0 {
+                for j in 0..n {
+                    a[[i, j]] -= factor * a[[k, j]];
+                    inv[[i, j]] -= factor * inv[[k, j]];
                 }
             }
         }
     }
-
-    Ok(step)
+    Some(inv)
 }
 
-/// Update the interpolation set with a new point
-#[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
-fn update_interpolation_set(
-    xpt: &mut Array2<f64>,
-    fval: &mut Array1<f64>,
-    con: &mut Array2<f64>,
-    x: &Array1<f64>,
-    f: f64,
-    constraint_values: &Array1<f64>,
-    index: usize,
-) {
-    // Update the interpolation point
-    xpt.row_mut(index).assign(x);
-    fval[index] = f;
-    con.row_mut(index).assign(constraint_values);
+/// Linear functions through the corners of a simplex
+struct Linear {
+    /// Edges from the best corner, in rows
+    edges: Array2<f64>,
+    inverse: Array2<f64>,
+    gradient: Array1<f64>,
+    /// Gradients of the constraints, in rows
+    jacobian: Array2<f64>,
+}
+
+impl Linear {
+    fn new(best: &Values, others: &[Values]) -> Option<Self> {
+        let (n, m) = (best.x.len(), best.c.len());
+        let edges = Array2::from_shape_fn((n, n), |(i, j)| others[i].x[j] - best.x[j]);
+        let inverse = inverse(&edges)?;
+        let df: Array1<f64> = others.iter().map(|o| o.f - best.f).collect();
+        let dc = Array2::from_shape_fn((n, m), |(i, k)| others[i].c[k] - best.c[k]);
+        Some(Linear {
+            gradient: inverse.dot(&df),
+            jacobian: inverse.dot(&dc).t().to_owned(),
+            edges,
+            inverse,
+        })
+    }
+}
+
+struct Search {
+    best: Values,
+    /// Price of the violation of a constraint
+    penalty: f64,
+    iterations: usize,
+}
+
+impl Search {
+    fn merit(&self, at: &Values, nlp: &Nlp<'_>) -> f64 {
+        let value = at.f + self.penalty * nlp.violations(&at.c).sum();
+        if value.is_nan() {
+            f64::INFINITY
+        } else {
+            value
+        }
+    }
+
+    /// Search with a shrinking radius; `false` if the evaluations are used up before the end
+    fn run(&mut self, nlp: &mut Nlp<'_>, first: f64, last: f64, max_points: usize) -> bool {
+        let n = self.best.x.len();
+        let mut radius = first;
+        let mut others = self.simplex(nlp, radius);
+        loop {
+            self.iterations += 1;
+            if nlp.nfev >= max_points {
+                return false;
+            }
+            self.put_best_first(&mut others, nlp);
+            let Some(linear) = Linear::new(&self.best, &others) else {
+                others = self.simplex(nlp, radius);
+                continue;
+            };
+
+            // Each corner has a distance from the face that is opposite to it.
+            let heights: Vec<f64> = (0..n)
+                .map(|i| 1.0 / length(&linear.inverse.column(i).to_owned()))
+                .collect();
+            let bad = (0..n).find(|&i| {
+                length(&linear.edges.row(i).to_owned()) > 2.1 * radius || heights[i] < 0.2 * radius
+            });
+
+            let (step, hopeful) = self.step(nlp, &linear, radius);
+            let mut good = false;
+            if hopeful && largest(&step) >= 0.5 * radius {
+                let before = self.merit(&self.best, nlp);
+                let next = nlp.values(nlp.projected(&self.best.x + &step));
+                let linear_c = &self.best.c + &linear.jacobian.dot(&step);
+                let expected = before
+                    - (self.best.f
+                        + linear.gradient.dot(&step)
+                        + self.penalty * nlp.violations(&linear_c).sum());
+                let gained = before - self.merit(&next, nlp);
+                good = gained > 0.1 * expected && gained > 0.0;
+                // The corner that leaves is one that the new point can replace without making
+                // the simplex flat, and a distant one rather than a near one.
+                let weights = linear.inverse.t().dot(&step);
+                let leaving = (0..n)
+                    .map(|i| {
+                        let away = length(&(&others[i].x - &next.x));
+                        (i, weights[i].abs() * (away / radius).max(1.0))
+                    })
+                    .max_by(|a, b| a.1.total_cmp(&b.1));
+                if let Some((i, weight)) = leaving {
+                    if next.f.is_finite()
+                        && next.c.iter().all(|v| v.is_finite())
+                        && (gained > 0.0 || weight > 1.0)
+                        && weight > 1e-3
+                    {
+                        others[i] = next;
+                    } else if gained > 0.0 {
+                        self.best = next;
+                        others = self.simplex(nlp, radius);
+                    }
+                }
+            }
+            if good {
+                continue;
+            }
+            // The step may have failed because the linear functions are bad, not because the
+            // radius is too large.
+            if let Some(i) = bad {
+                let normal = linear.inverse.column(i).to_owned() * (heights[i] * 0.5 * radius);
+                let downhill = linear.gradient.dot(&normal) <= 0.0;
+                let sides = if downhill { [1.0, -1.0] } else { [-1.0, 1.0] };
+                let mut found = None;
+                for side in sides {
+                    let x = nlp.projected(&self.best.x + &(&normal * side));
+                    if length(&(&x - &self.best.x)) > 0.9 * 0.5 * radius {
+                        found = Some(nlp.values(x));
+                        break;
+                    }
+                }
+                match found {
+                    Some(corner) if corner.f.is_finite() => others[i] = corner,
+                    _ => others = self.simplex(nlp, radius),
+                }
+                continue;
+            }
+            if radius <= last {
+                self.put_best_first(&mut others, nlp);
+                return true;
+            }
+            radius = if radius <= 3.0 * last {
+                last
+            } else {
+                0.5 * radius
+            };
+        }
+    }
+
+    /// A simplex with edges along the axes
+    fn simplex(&self, nlp: &mut Nlp<'_>, radius: f64) -> Vec<Values> {
+        (0..self.best.x.len())
+            .map(|i| {
+                let (lower, upper) = nlp.limits(i);
+                let at = self.best.x[i];
+                let mut step = radius.min((upper - at).max(at - lower));
+                if at + step > upper {
+                    step = -step;
+                }
+                let mut corner = self.best.clone();
+                for _ in 0..60 {
+                    let mut x = self.best.x.clone();
+                    x[i] = at + step;
+                    corner = nlp.values(x);
+                    if corner.f.is_finite() && corner.c.iter().all(|v| v.is_finite()) {
+                        break;
+                    }
+                    step *= if step > 0.0 && at - step >= lower {
+                        -1.0
+                    } else {
+                        0.5
+                    };
+                }
+                corner
+            })
+            .collect()
+    }
+
+    fn put_best_first(&mut self, others: &mut [Values], nlp: &Nlp<'_>) {
+        for other in others {
+            if self.merit(other, nlp) < self.merit(&self.best, nlp) {
+                std::mem::swap(other, &mut self.best);
+            }
+        }
+    }
+
+    /// Minimize the linear functions in the trust region; the second value tells whether they
+    /// promise a decrease of the penalty function
+    fn step(&mut self, nlp: &Nlp<'_>, linear: &Linear, radius: f64) -> (Array1<f64>, bool) {
+        let n = self.best.x.len();
+        let size = length(&linear.gradient).max(f64::MIN_POSITIVE);
+        // In units of the radius. The small quadratic term makes the solution unique.
+        let matrix = Array2::<f64>::eye(n) * 1e-4;
+        let g = &linear.gradient / size;
+        let mut rows: Vec<LinearRow> = nlp
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(k, row)| {
+                let normal = linear.jacobian.row(k).to_owned();
+                let scale = length(&normal).max(f64::MIN_POSITIVE);
+                LinearRow {
+                    normal: normal / scale,
+                    offset: self.best.c[k] / (scale * radius),
+                    equality: row.equality,
+                    soft: true,
+                }
+            })
+            .collect();
+        for i in 0..n {
+            let (lower, upper) = nlp.limits(i);
+            let room = (
+                ((self.best.x[i] - lower) / radius).min(1.0),
+                ((upper - self.best.x[i]) / radius).min(1.0),
+            );
+            for (room, side) in [(room.0, 1.0), (room.1, -1.0)] {
+                let mut normal = Array1::zeros(n);
+                normal[i] = side;
+                rows.push(LinearRow {
+                    normal,
+                    offset: room,
+                    equality: false,
+                    soft: false,
+                });
+            }
+        }
+        let Ok(solution) = solve_elastic(&matrix, &g, &rows, 1e3) else {
+            return (Array1::zeros(n), false);
+        };
+        let needed = (0..nlp.rows.len())
+            .map(|k| {
+                let scale = length(&linear.jacobian.row(k).to_owned()).max(f64::MIN_POSITIVE);
+                solution.multipliers[k].abs() * size / scale
+            })
+            .filter(|v| v.is_finite())
+            .fold(0.0, f64::max);
+        if self.penalty < 1.5 * needed {
+            self.penalty = 2.0 * needed;
+        }
+        let step = &solution.d * radius;
+        let linear_c = &self.best.c + &linear.jacobian.dot(&step);
+        let change = linear.gradient.dot(&step)
+            + self.penalty * (nlp.violations(&linear_c).sum() - nlp.violations(&self.best.c).sum());
+        (step, change < 0.0)
+    }
 }
 
 // Implement error conversion for validation errors

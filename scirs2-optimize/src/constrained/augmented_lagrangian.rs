@@ -6,7 +6,8 @@
 //! penalty terms and Lagrange multiplier estimates.
 
 use crate::error::OptimizeError;
-use crate::unconstrained::{minimize, Method, Options};
+use crate::unconstrained::descent::{masked, Problem};
+use crate::unconstrained::{minimize, Bounds, Method, Options};
 use scirs2_core::ndarray::{Array1, ArrayView1};
 
 /// Options for augmented Lagrangian method
@@ -163,6 +164,9 @@ impl AugmentedLagrangianState {
 }
 
 /// Minimize a function subject to constraints using augmented Lagrangian method
+///
+/// The constraints are `eq_constraints(x) = 0` and `ineq_constraints(x) <= 0`; bounds can be given
+/// in `unconstrained_options`.
 #[allow(dead_code)]
 pub fn minimize_augmented_lagrangian<F, EqCon, IneqCon>(
     fun: F,
@@ -195,97 +199,88 @@ where
     };
 
     let mut state = AugmentedLagrangianState::new(n, m_eq, m_ineq, options.initial_penalty);
-    let mut x = x0.clone();
+    let mut x = x0;
     let mut total_nfev = 0;
+    let mut last_violation = f64::INFINITY;
+    let mut subproblem = options.unconstrained_options.clone();
+    let inner_gtol = subproblem.gtol.min(0.1 * options.optimality_tol);
+    subproblem.ftol = subproblem.ftol.min(1e-14);
+    subproblem.xtol = subproblem.xtol.min(1e-12);
+    let bounds = subproblem.bounds.clone();
+    let mut violation = f64::INFINITY;
+    let mut optimality = f64::INFINITY;
+    let mut nit = 0;
+    let mut success = false;
+    let mut acceptable = 0;
 
-    for iter in 0..options.max_iter {
-        // Create augmented Lagrangian function as a closure that captures by value
-        let penalty = state.penalty;
-        let lambda_eq = state.lambda_eq.clone();
-        let lambda_ineq = state.lambda_ineq.clone();
-        let fun_clone = fun.clone();
-        let eq_con_clone = eq_constraints.clone();
-        let ineq_con_clone = ineq_constraints.clone();
-
-        let augmented_lagrangian = move |x: &ArrayView1<f64>| -> f64 {
-            let mut result = fun_clone(x);
-
-            // Add equality constraint terms
-            if let (Some(ref eq_con), Some(ref lambda)) = (&eq_con_clone, &lambda_eq) {
-                let c_eq = eq_con(x);
-                for i in 0..c_eq.len() {
-                    result += lambda[i] * c_eq[i] + 0.5 * penalty * c_eq[i].powi(2);
-                }
-            }
-
-            // Add inequality constraint terms
-            if let (Some(ref ineq_con), Some(ref lambda)) = (&ineq_con_clone, &lambda_ineq) {
-                let c_ineq = ineq_con(x);
-                for i in 0..c_ineq.len() {
-                    let augmented_term = lambda[i] + penalty * c_ineq[i];
-                    if augmented_term > 0.0 {
-                        result += augmented_term * c_ineq[i] - 0.5 / penalty * lambda[i].powi(2);
-                    } else {
-                        result -= 0.5 / penalty * lambda[i].powi(2);
-                    }
-                }
-            }
-
-            result
-        };
-
-        // Solve unconstrained subproblem
+    while nit < options.max_iter {
+        nit += 1;
+        // The first subproblems only serve to find the multipliers.
+        subproblem.gtol = 0.1f64.powi(nit as i32 + 1).max(inner_gtol);
+        let lagrangian =
+            create_augmented_lagrangian(&fun, &eq_constraints, &ineq_constraints, &state);
         let result = minimize(
-            augmented_lagrangian,
-            x.as_slice().expect("Operation failed"),
+            |x: &ArrayView1<f64>| lagrangian(x),
+            &x.to_vec(),
             options.unconstrained_method,
-            Some(options.unconstrained_options.clone()),
+            Some(subproblem.clone()),
         )?;
-
-        x = result.x;
+        drop(lagrangian);
         total_nfev += result.func_evals;
 
-        // Evaluate constraints at current point
-        let c_eq = eq_constraints.as_ref().map(|f| f(&x.view()));
-        let c_ineq = ineq_constraints.as_ref().map(|f| f(&x.view()));
+        let value: f64 = result.fun;
+        let c_eq = eq_constraints.as_ref().map(|f| f(&result.x.view()));
+        let c_ineq = ineq_constraints.as_ref().map(|f| f(&result.x.view()));
+        violation = state.compute_constraint_violation(&c_eq, &c_ineq);
+        let lost = !value.is_finite()
+            || !violation.is_finite()
+            || (!result.success && violation > 1e3 * (1.0 + last_violation.min(1e10)));
+        if lost {
+            // With a small penalty the subproblem need not have a minimum.
+            if state.penalty >= options.max_penalty {
+                break;
+            }
+            state.penalty =
+                (state.penalty * options.penalty_update_factor).min(options.max_penalty);
+            continue;
+        }
+        x = result.x;
 
-        // Compute constraint violation and optimality
-        let constraint_violation = state.compute_constraint_violation(&c_eq, &c_ineq);
-        let optimality = compute_optimality(&fun, &x, &eq_constraints, &ineq_constraints, &state);
-
-        // Check convergence
-        if constraint_violation < options.constraint_tol && optimality < options.optimality_tol {
-            let final_fun = fun(&x.view());
-            return Ok(AugmentedLagrangianResult {
-                x,
-                fun: final_fun,
-                lambda_eq: state.lambda_eq.clone(),
-                lambda_ineq: state.lambda_ineq.clone(),
-                nit: iter,
-                nfev: total_nfev,
-                success: true,
-                message: "Optimization terminated successfully.".to_string(),
-                penalty: state.penalty,
-                constraint_violation,
-                optimality,
-            });
+        state.update_multipliers(&c_eq, &c_ineq);
+        let (residual, scale) = compute_optimality(
+            &fun,
+            &x,
+            &eq_constraints,
+            &ineq_constraints,
+            &state,
+            bounds.as_ref(),
+        )?;
+        optimality = residual;
+        let complementarity = match (&state.lambda_ineq, &c_ineq) {
+            (Some(lambda), Some(c)) => lambda.iter().zip(c).map(|(l, c)| (l * c).abs()).sum(),
+            _ => 0.0,
+        };
+        let within = |factor: f64| {
+            violation <= factor * options.constraint_tol
+                && optimality <= factor * options.optimality_tol * scale
+                && complementarity <= factor * options.constraint_tol * scale
+        };
+        // Rounding errors can keep the residuals just above the tolerances.
+        acceptable = if within(1e2) { acceptable + 1 } else { 0 };
+        if within(1.0) || acceptable >= 10 {
+            success = true;
+            break;
         }
 
-        // Update multipliers
-        state.update_multipliers(&c_eq, &c_ineq);
-
-        // Update penalty parameter if needed
-        if options.adaptive_penalty && constraint_violation > options.max_constraint_violation {
+        if options.adaptive_penalty
+            && violation > 0.25 * last_violation
+            && violation > options.constraint_tol
+        {
             state.penalty =
                 (state.penalty * options.penalty_update_factor).min(options.max_penalty);
         }
+        last_violation = violation;
     }
-
-    // Maximum iterations reached
-    let c_eq = eq_constraints.as_ref().map(|f| f(&x.view()));
-    let c_ineq = ineq_constraints.as_ref().map(|f| f(&x.view()));
-    let final_violation = state.compute_constraint_violation(&c_eq, &c_ineq);
-    let final_optimality = compute_optimality(&fun, &x, &eq_constraints, &ineq_constraints, &state);
 
     let final_fun = fun(&x.view());
     Ok(AugmentedLagrangianResult {
@@ -293,18 +288,23 @@ where
         fun: final_fun,
         lambda_eq: state.lambda_eq,
         lambda_ineq: state.lambda_ineq,
-        nit: options.max_iter,
+        nit,
         nfev: total_nfev,
-        success: false,
-        message: "Maximum iterations reached.".to_string(),
+        success,
+        message: if success {
+            "Optimization terminated successfully.".to_string()
+        } else if nit < options.max_iter {
+            "The subproblem has no minimum even with the largest penalty.".to_string()
+        } else {
+            "Maximum iterations reached.".to_string()
+        },
         penalty: state.penalty,
-        constraint_violation: final_violation,
-        optimality: final_optimality,
+        constraint_violation: violation,
+        optimality,
     })
 }
 
 /// Create augmented Lagrangian function
-#[allow(dead_code)]
 fn create_augmented_lagrangian<'a, F, EqCon, IneqCon>(
     fun: &'a F,
     eq_constraints: &'a Option<EqCon>,
@@ -332,13 +332,10 @@ where
         {
             let c_ineq = ineq_con(x);
             for i in 0..c_ineq.len() {
-                let augmented_term = lambda_ineq[i] + state.penalty * c_ineq[i];
-                if augmented_term > 0.0 {
-                    result +=
-                        augmented_term * c_ineq[i] - 0.5 / state.penalty * lambda_ineq[i].powi(2);
-                } else {
-                    result -= 0.5 / state.penalty * lambda_ineq[i].powi(2);
-                }
+                // Rockafellar, "The multiplier method of Hestenes and Powell applied to convex
+                // programming", J. Optim. Theory Appl. 12, 1973
+                let shifted = (lambda_ineq[i] + state.penalty * c_ineq[i]).max(0.0);
+                result += 0.5 / state.penalty * (shifted.powi(2) - lambda_ineq[i].powi(2));
             }
         }
 
@@ -350,70 +347,43 @@ where
 ///
 /// Returns the norm of the gradient of the Lagrangian
 /// `L(x, lambda) = f(x) + lambda_eq . c_eq(x) + lambda_ineq . c_ineq(x)`
-/// evaluated with the current Lagrange-multiplier estimates. The objective and
-/// constraint Jacobians are approximated by forward finite differences.
-///
-/// Together with the constraint violation this forms the standard augmented
-/// Lagrangian convergence test: at a KKT point the constraints are satisfied
-/// (so the multiplier estimates have stabilized at their optimal values) and
-/// the Lagrangian gradient vanishes. Inactive inequality constraints carry a
-/// zero multiplier (enforced by the projected multiplier update), so they drop
-/// out of the sum and complementary slackness is respected.
-#[allow(dead_code)]
+/// evaluated with the current Lagrange-multiplier estimates, and the scale to which it has to be
+/// compared. Inactive inequality constraints carry a zero multiplier (enforced by the projected
+/// multiplier update), so they drop out of the sum. Components that push against a bound do not
+/// count.
 fn compute_optimality<F, EqCon, IneqCon>(
     fun: &F,
     x: &Array1<f64>,
     eq_constraints: &Option<EqCon>,
     ineq_constraints: &Option<IneqCon>,
     state: &AugmentedLagrangianState,
-) -> f64
+    bounds: Option<&Bounds>,
+) -> Result<(f64, f64), OptimizeError>
 where
     F: Fn(&ArrayView1<f64>) -> f64,
     EqCon: Fn(&ArrayView1<f64>) -> Array1<f64>,
     IneqCon: Fn(&ArrayView1<f64>) -> Array1<f64>,
 {
-    let n = x.len();
-    let eps = 1e-8;
-
-    // Gradient of the objective via forward finite differences.
-    let mut grad: Array1<f64> = Array1::zeros(n);
-    let f0 = fun(&x.view());
-    for i in 0..n {
-        let mut x_plus = x.clone();
-        x_plus[i] += eps;
-        grad[i] = (fun(&x_plus.view()) - f0) / eps;
-    }
-
-    // Add equality-constraint contributions: sum_i lambda_eq[i] * grad(c_eq_i).
-    if let (Some(eq_con), Some(lambda_eq)) = (eq_constraints, state.lambda_eq.as_ref()) {
-        let c0 = eq_con(&x.view());
-        for j in 0..n {
-            let mut x_plus = x.clone();
-            x_plus[j] += eps;
-            let c_plus = eq_con(&x_plus.view());
-            for i in 0..lambda_eq.len() {
-                let dci_dxj = (c_plus[i] - c0[i]) / eps;
-                grad[j] += lambda_eq[i] * dci_dxj;
-            }
+    let mut lagrangian = |x: &ArrayView1<f64>| {
+        let mut value = fun(x);
+        if let (Some(c), Some(lambda)) = (eq_constraints, &state.lambda_eq) {
+            value += lambda.dot(&c(x));
         }
-    }
-
-    // Add inequality-constraint contributions: sum_i lambda_ineq[i] * grad(c_ineq_i).
-    if let (Some(ineq_con), Some(lambda_ineq)) = (ineq_constraints, state.lambda_ineq.as_ref()) {
-        let c0 = ineq_con(&x.view());
-        for j in 0..n {
-            let mut x_plus = x.clone();
-            x_plus[j] += eps;
-            let c_plus = ineq_con(&x_plus.view());
-            for i in 0..lambda_ineq.len() {
-                let dci_dxj = (c_plus[i] - c0[i]) / eps;
-                grad[j] += lambda_ineq[i] * dci_dxj;
-            }
+        if let (Some(c), Some(lambda)) = (ineq_constraints, &state.lambda_ineq) {
+            value += lambda.dot(&c(x));
         }
-    }
-
-    // First-order optimality measure: L1 norm of the Lagrangian gradient.
-    grad.mapv(|g| g.abs()).sum()
+        value
+    };
+    let mut problem = Problem::new(&mut lagrangian, None, None, bounds, 0.0);
+    let value = problem.value(x);
+    let g = problem.gradient(x, value)?;
+    let residual = masked(&g, &problem.free(x, &g));
+    let mut objective = |x: &ArrayView1<f64>| fun(x);
+    let mut problem = Problem::new(&mut objective, None, None, bounds, 0.0);
+    let value = problem.value(x);
+    let g = problem.gradient(x, value)?;
+    let largest = |v: &Array1<f64>| v.iter().fold(0.0, |m: f64, v| m.max(v.abs()));
+    Ok((largest(&residual), 1.0 + largest(&g)))
 }
 
 /// Minimize with equality constraints only
@@ -437,7 +407,7 @@ where
     )
 }
 
-/// Minimize with inequality constraints only
+/// Minimize with inequality constraints `ineq_constraints(x) <= 0` only
 #[allow(dead_code)]
 pub fn minimize_inequality_constrained<F, IneqCon>(
     fun: F,

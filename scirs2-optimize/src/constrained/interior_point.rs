@@ -3,7 +3,8 @@
 //! This module implements primal-dual interior point methods for solving
 //! constrained optimization problems with equality and inequality constraints.
 
-use super::{Constraint, ConstraintKind};
+use super::nlp::{box_of, rows_of, Row};
+use super::Constraint;
 use crate::error::OptimizeError;
 use crate::unconstrained::OptimizeResult;
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
@@ -29,6 +30,9 @@ type InequalityJacobianFn<'a> = dyn FnMut(&ArrayView1<f64>) -> Array2<f64> + 'a;
 /// Type alias for Newton direction result to reduce type complexity
 type NewtonDirectionResult = (Array1<f64>, Array1<f64>, Array1<f64>, Array1<f64>);
 
+/// Relative step of central differences, near the third root of the precision
+const DIFFERENCE_STEP: f64 = 6e-6;
+
 /// Interior point method options
 #[derive(Debug, Clone)]
 pub struct InteriorPointOptions {
@@ -50,7 +54,7 @@ pub struct InteriorPointOptions {
     pub beta: f64,
     /// Tolerance for feasibility
     pub feas_tol: f64,
-    /// Use Mehrotra's predictor-corrector method
+    /// Choose the barrier parameter by Mehrotra's predictor step
     pub use_mehrotra: bool,
     /// Regularization parameter for KKT system
     pub regularization: f64,
@@ -97,6 +101,16 @@ pub struct InteriorPointResult {
     pub barrier: f64,
     /// Final optimality measure
     pub optimality: f64,
+}
+
+/// The values and derivatives at a point
+struct Evaluation {
+    f: f64,
+    g: Array1<f64>,
+    c_eq: Option<Array1<f64>>,
+    c_ineq: Option<Array1<f64>>,
+    j_eq: Option<Array2<f64>>,
+    j_ineq: Option<Array2<f64>>,
 }
 
 /// Interior point solver for constrained optimization
@@ -243,123 +257,100 @@ impl<'a> InteriorPointSolver<'a> {
         F: FnMut(&ArrayView1<f64>) -> f64,
         G: FnMut(&ArrayView1<f64>) -> Array1<f64> + ?Sized,
     {
-        // Initialize variables
         let mut x = x0.clone();
-        let mut s = Array1::ones(self.m_ineq); // Slack variables
-        let mut lambda_eq = Array1::zeros(self.m_eq);
-        let mut lambda_ineq = Array1::ones(self.m_ineq);
         let mut barrier = self.options.initial_barrier;
+        // Below this, the remaining gap is within the tolerances.
+        let last_barrier = (0.1 * self.options.tol.min(self.options.feas_tol)
+            / self.m_ineq.max(1) as f64)
+            .max(self.options.min_barrier);
+        let mut at = self.evaluate(
+            fun,
+            grad,
+            &mut eq_con,
+            &mut eq_jac,
+            &mut ineq_con,
+            &mut ineq_jac,
+            &x,
+        );
+        if !at.f.is_finite() {
+            return Err(OptimizeError::ComputationError(
+                "Initial function value is not finite".to_string(),
+            ));
+        }
+        let mut s: Array1<f64> = match &at.c_ineq {
+            Some(c) => c.mapv(|c| (-c).max(1e-2)),
+            None => Array1::ones(self.m_ineq),
+        };
+        let mut lambda_eq = Array1::zeros(self.m_eq);
+        let mut lambda_ineq = s.mapv(|s| barrier / s);
 
-        // Initialize iteration counter
         let mut iter = 0;
-
-        // Tracks the point and Lagrangian gradient from the previous
-        // iteration so the shared BFGS Hessian approximation can be updated
-        // from the actual (step, gradient-change) pair once one is available.
-        let mut prev_lag_grad: Option<Array1<f64>> = None;
-        let mut prev_x: Option<Array1<f64>> = None;
-
-        // Main interior point loop
-        while iter < self.options.max_iter {
-            // Evaluate functions and gradients
-            let f = fun(&x.view());
-            let g = grad(&x.view());
-            self.nfev += 2;
-
-            // Evaluate constraints and Jacobians
-            let (c_eq, j_eq) = if self.m_eq > 0 && eq_con.is_some() && eq_jac.is_some() {
-                let c = eq_con.as_mut().expect("Operation failed")(&x.view());
-                let j = eq_jac.as_mut().expect("Operation failed")(&x.view());
-                self.nfev += 2;
-                (Some(c), Some(j))
-            } else {
-                (None, None)
-            };
-
-            let (c_ineq, j_ineq) = if self.m_ineq > 0 && ineq_con.is_some() && ineq_jac.is_some() {
-                let c = ineq_con.as_mut().expect("Operation failed")(&x.view());
-                let j = ineq_jac.as_mut().expect("Operation failed")(&x.view());
-                self.nfev += 2;
-                (Some(c), Some(j))
-            } else {
-                (None, None)
-            };
-
-            // Refine the shared BFGS Hessian-of-the-Lagrangian approximation
-            // from the step and gradient change since the previous iterate
-            // (nothing to update from on the very first iteration).
-            let lag_grad = self.lagrangian_gradient(&g, &j_eq, &lambda_eq, &j_ineq, &lambda_ineq);
-            if let (Some(prev_grad), Some(prev_x)) = (prev_lag_grad.as_ref(), prev_x.as_ref()) {
-                let y = &lag_grad - prev_grad;
-                let step = &x - prev_x;
-                self.update_hessian_bfgs(&step, &y);
-            }
-            prev_lag_grad = Some(lag_grad);
-            prev_x = Some(x.clone());
-
-            // Check convergence
+        let mut fresh = true;
+        let mut small_steps = 0;
+        let mut acceptable = 0;
+        let (success, message, optimality) = loop {
             let (optimality, feasibility) = self.compute_convergence_measures(
-                &g,
-                &c_eq,
-                &c_ineq,
-                &j_eq,
-                &j_ineq,
+                &at.g,
+                &at.c_eq,
+                &at.c_ineq,
+                &at.j_eq,
+                &at.j_ineq,
                 &lambda_eq,
                 &lambda_ineq,
                 &s,
             );
-
-            if optimality < self.options.tol && feasibility < self.options.feas_tol {
-                return Ok(InteriorPointResult {
-                    x,
-                    fun: f,
-                    lambda_eq: if self.m_eq > 0 { Some(lambda_eq) } else { None },
-                    lambda_ineq: if self.m_ineq > 0 {
-                        Some(lambda_ineq)
-                    } else {
-                        None
-                    },
-                    nit: iter,
-                    nfev: self.nfev,
-                    success: true,
-                    message: "Optimization terminated successfully.".to_string(),
-                    barrier,
+            let scale = 1.0 + at.g.iter().fold(0.0, |m: f64, v| m.max(v.abs()));
+            let within = |factor: f64| {
+                optimality <= factor * self.options.tol * scale
+                    && feasibility <= factor * self.options.feas_tol * scale
+            };
+            if within(1.0) {
+                break (
+                    true,
+                    "Optimization terminated successfully.".to_string(),
                     optimality,
-                });
+                );
+            }
+            // Rounding errors can keep the residuals just above the tolerances.
+            acceptable = if within(1e2) { acceptable + 1 } else { 0 };
+            if acceptable >= 15 {
+                break (
+                    true,
+                    "Optimization terminated at an accuracy of 100 tolerances.".to_string(),
+                    optimality,
+                );
+            }
+            if iter >= self.options.max_iter {
+                break (false, "Maximum iterations reached.".to_string(), optimality);
+            }
+            iter += 1;
+
+            // Solve the barrier problem roughly before the barrier is lowered.
+            let error = self.barrier_error(&at, &s, &lambda_ineq, barrier, optimality);
+            if error <= 10.0 * barrier * scale && barrier > last_barrier {
+                let next = if self.options.use_mehrotra && self.m_ineq > 0 {
+                    self.compute_mehrotra_barrier(&at, &s, &lambda_eq, &lambda_ineq)?
+                        .min(0.2 * barrier)
+                } else {
+                    self.update_barrier_parameter(barrier, &s, &lambda_ineq, error / scale)
+                        .min(0.9 * barrier)
+                };
+                barrier = next.max(last_barrier);
             }
 
-            // Compute search direction
-            let (dx, ds, dlambda_eq, dlambda_ineq) = if self.options.use_mehrotra {
-                self.compute_mehrotra_direction(
-                    &g,
-                    &c_eq,
-                    &c_ineq,
-                    &j_eq,
-                    &j_ineq,
-                    &s,
-                    &lambda_eq,
-                    &lambda_ineq,
-                    barrier,
-                )?
-            } else {
-                self.compute_newton_direction(
-                    &g,
-                    &c_eq,
-                    &c_ineq,
-                    &j_eq,
-                    &j_ineq,
-                    &s,
-                    &lambda_eq,
-                    &lambda_ineq,
-                    barrier,
-                )?
-            };
+            let (dx, ds, dlambda_eq, dlambda_ineq) = self.compute_newton_direction(
+                &at.g,
+                &at.c_eq,
+                &at.c_ineq,
+                &at.j_eq,
+                &at.j_ineq,
+                &s,
+                &lambda_eq,
+                &lambda_ineq,
+                barrier,
+            )?;
 
-            // Line search: fraction-to-boundary rule + Armijo backtracking on
-            // the l1-exact-penalty merit function (see `line_search` /
-            // `merit_value`), which rejects steps that reduce the objective
-            // while catastrophically worsening constraint feasibility --
-            // something a plain-objective Armijo check cannot detect.
+            // The multipliers have a step length of their own.
             let step_size = self.line_search(
                 fun,
                 eq_con.as_deref_mut(),
@@ -369,61 +360,153 @@ impl<'a> InteriorPointSolver<'a> {
                 &lambda_ineq,
                 &dx,
                 &ds,
-                &dlambda_ineq,
-                &g,
-                &c_eq,
-                &c_ineq,
+                &Array1::zeros(self.m_ineq),
+                &at.g,
+                &at.c_eq,
+                &at.c_ineq,
                 barrier,
             )?;
-
-            // Update variables
-            x = &x + step_size * &dx;
-            if self.m_ineq > 0 {
-                s = &s + step_size * &ds;
-                lambda_ineq = &lambda_ineq + step_size * &dlambda_ineq;
+            let length = step_size * dx.iter().fold(0.0, |m: f64, v| m.max(v.abs()));
+            let size = 1.0 + x.iter().fold(0.0, |m: f64, v| m.max(v.abs()));
+            small_steps = if length <= 1e-13 * size {
+                small_steps + 1
+            } else {
+                0
+            };
+            if small_steps > 2 && barrier <= last_barrier {
+                break (
+                    within(1e3),
+                    format!("The steps became too small; the optimality is {optimality:.3e}"),
+                    optimality,
+                );
             }
-            if self.m_eq > 0 {
-                lambda_eq = &lambda_eq + step_size * &dlambda_eq;
+
+            let dual_step = self.compute_max_step_dual(&lambda_ineq, &dlambda_ineq);
+            let x_new = &x + step_size * &dx;
+            s = &s + step_size * &ds;
+            lambda_ineq = &lambda_ineq + dual_step * &dlambda_ineq;
+            lambda_eq = &lambda_eq + step_size * &dlambda_eq;
+
+            let next = self.evaluate(
+                fun,
+                grad,
+                &mut eq_con,
+                &mut eq_jac,
+                &mut ineq_con,
+                &mut ineq_jac,
+                &x_new,
+            );
+            if !next.f.is_finite() || next.g.iter().any(|v| !v.is_finite()) {
+                break (
+                    false,
+                    "The function is not finite at the new point".to_string(),
+                    optimality,
+                );
+            }
+            if let Some(c) = &next.c_ineq {
+                for i in 0..self.m_ineq {
+                    // More room than the slack says can only help the barrier function.
+                    s[i] = s[i].max(-c[i]);
+                    // Multipliers far from the central path make the system useless.
+                    let central = barrier / s[i];
+                    lambda_ineq[i] = lambda_ineq[i].clamp(1e-10 * central, 1e10 * central);
+                }
             }
 
-            // Update barrier parameter: adaptive Fiacco-McCormick /
-            // Mehrotra-style rule (see `update_barrier_parameter`), replacing
-            // the previous unconditional fixed-factor shrink.
-            barrier = self.update_barrier_parameter(barrier, &s, &lambda_ineq, optimality);
-
-            iter += 1;
-        }
-
-        let final_f = fun(&x.view());
-        self.nfev += 1;
-        let (final_optimality, final_feasibility) = self.compute_convergence_measures(
-            &grad(&x.view()),
-            &None,
-            &None,
-            &None,
-            &None,
-            &lambda_eq,
-            &lambda_ineq,
-            &s,
-        );
-        self.nfev += 1;
+            // Both gradients with the same multipliers, or their difference would contain the
+            // change of the multipliers.
+            let y =
+                self.lagrangian_gradient(
+                    &next.g,
+                    &next.j_eq,
+                    &lambda_eq,
+                    &next.j_ineq,
+                    &lambda_ineq,
+                ) - self.lagrangian_gradient(&at.g, &at.j_eq, &lambda_eq, &at.j_ineq, &lambda_ineq);
+            let step = &x_new - &x;
+            if step_size < 1e-8 && !fresh {
+                self.hessian_approx = Array2::eye(self.n);
+                fresh = true;
+            } else {
+                let (sy, yy) = (step.dot(&y), y.dot(&y));
+                if fresh && sy > 1e-8 * (step.dot(&step) * yy).sqrt() {
+                    self.hessian_approx = Array2::eye(self.n) * (yy / sy);
+                }
+                self.update_hessian_bfgs(&step, &y);
+                fresh = false;
+            }
+            x = x_new;
+            at = next;
+        };
 
         Ok(InteriorPointResult {
             x,
-            fun: final_f,
-            lambda_eq: if self.m_eq > 0 { Some(lambda_eq) } else { None },
-            lambda_ineq: if self.m_ineq > 0 {
-                Some(lambda_ineq)
-            } else {
-                None
-            },
+            fun: at.f,
+            lambda_eq: (self.m_eq > 0).then_some(lambda_eq),
+            lambda_ineq: (self.m_ineq > 0).then_some(lambda_ineq),
             nit: iter,
             nfev: self.nfev,
-            success: false,
-            message: "Maximum iterations reached.".to_string(),
+            success,
+            message,
             barrier,
-            optimality: final_optimality,
+            optimality,
         })
+    }
+
+    /// Evaluate all functions and their derivatives
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate<F, G>(
+        &mut self,
+        fun: &mut F,
+        grad: &mut G,
+        eq_con: &mut Option<&mut EqualityConstraintFn<'_>>,
+        eq_jac: &mut Option<&mut EqualityJacobianFn<'_>>,
+        ineq_con: &mut Option<&mut InequalityConstraintFn<'_>>,
+        ineq_jac: &mut Option<&mut InequalityJacobianFn<'_>>,
+        x: &Array1<f64>,
+    ) -> Evaluation
+    where
+        F: FnMut(&ArrayView1<f64>) -> f64,
+        G: FnMut(&ArrayView1<f64>) -> Array1<f64> + ?Sized,
+    {
+        let x = x.view();
+        self.nfev += 2;
+        let (mut c_eq, mut j_eq, mut c_ineq, mut j_ineq) = (None, None, None, None);
+        if let (true, Some(con), Some(jac)) = (self.m_eq > 0, eq_con, eq_jac) {
+            (c_eq, j_eq) = (Some(con(&x)), Some(jac(&x)));
+            self.nfev += 2;
+        }
+        if let (true, Some(con), Some(jac)) = (self.m_ineq > 0, ineq_con, ineq_jac) {
+            (c_ineq, j_ineq) = (Some(con(&x)), Some(jac(&x)));
+            self.nfev += 2;
+        }
+        Evaluation {
+            f: fun(&x),
+            g: grad(&x),
+            c_eq,
+            c_ineq,
+            j_eq,
+            j_ineq,
+        }
+    }
+
+    /// Error of the optimality conditions of the barrier problem
+    fn barrier_error(
+        &self,
+        at: &Evaluation,
+        s: &Array1<f64>,
+        lambda_ineq: &Array1<f64>,
+        barrier: f64,
+        optimality: f64,
+    ) -> f64 {
+        let slack = at.c_ineq.as_ref().map(|c| c + s);
+        let gap = s
+            .iter()
+            .zip(lambda_ineq)
+            .fold(0.0, |m: f64, (s, l)| m.max((s * l - barrier).abs()));
+        optimality
+            .max(Self::l1_infeasibility(&at.c_eq, &slack))
+            .max(gap)
     }
 
     /// Compute convergence measures
@@ -697,328 +780,37 @@ impl<'a> InteriorPointSolver<'a> {
         Ok((dx, ds, dlambda_eq, dlambda_ineq))
     }
 
-    /// Compute Mehrotra's predictor-corrector direction
+    /// The next barrier parameter by Mehrotra's rule
     ///
-    /// This implements the full Mehrotra algorithm with predictor and corrector steps:
-    /// 1. Compute predictor step (affine scaling direction)
-    /// 2. Estimate complementarity gap after predictor step
-    /// 3. Compute centering parameter based on gap reduction
-    /// 4. Compute corrector step combining predictor and centering
-    fn compute_mehrotra_direction(
+    /// The step for the barrier parameter zero tells how far the complementarity gap can be
+    /// closed at once: `μ ← (μ_aff / μ)³ μ` (Mehrotra, SIAM J. Optim. 2, 1992). His second-order
+    /// correction is left out. It belongs to linear programs, whose constraints have no
+    /// curvature, and the corrected step need not decrease the penalty function.
+    fn compute_mehrotra_barrier(
         &self,
-        g: &Array1<f64>,
-        c_eq: &Option<Array1<f64>>,
-        c_ineq: &Option<Array1<f64>>,
-        j_eq: &Option<Array2<f64>>,
-        j_ineq: &Option<Array2<f64>>,
+        at: &Evaluation,
         s: &Array1<f64>,
         lambda_eq: &Array1<f64>,
         lambda_ineq: &Array1<f64>,
-        _barrier: f64,
-    ) -> Result<NewtonDirectionResult, OptimizeError> {
-        if self.m_ineq == 0 {
-            // No inequality constraints, use standard Newton direction
-            return self.compute_newton_direction(
-                g,
-                c_eq,
-                c_ineq,
-                j_eq,
-                j_ineq,
-                s,
-                lambda_eq,
-                lambda_ineq,
-                0.0,
-            );
-        }
-
-        // Step 1: Compute predictor step (affine scaling direction)
-        // This is the Newton step with zero _barrier parameter (affine scaling)
-        let (dx_aff, ds_aff, dlambda_eq_aff, dlambda_ineq_aff) = self
-            .compute_affine_scaling_direction(
-                g,
-                c_eq,
-                c_ineq,
-                j_eq,
-                j_ineq,
-                s,
-                lambda_eq,
-                lambda_ineq,
-            )?;
-
-        // Step 2: Compute maximum step lengths for predictor step
-        let alpha_primal_max = self.compute_max_step_primal(s, &ds_aff);
-        let alpha_dual_max = self.compute_max_step_dual(lambda_ineq, &dlambda_ineq_aff);
-
-        // Step 3: Estimate complementarity gap after predictor step
-        let current_gap = s
-            .iter()
-            .zip(lambda_ineq.iter())
-            .map(|(&si, &li)| si * li)
-            .sum::<f64>();
-        let mu = current_gap / (self.m_ineq as f64);
-
-        // Predict gap after affine step
-        let mut predicted_gap = 0.0;
-        for i in 0..self.m_ineq {
-            let s_new = s[i] + alpha_primal_max * ds_aff[i];
-            let lambda_new = lambda_ineq[i] + alpha_dual_max * dlambda_ineq_aff[i];
-            predicted_gap += s_new * lambda_new;
-        }
-
-        let mu_aff = predicted_gap / (self.m_ineq as f64);
-
-        // Step 4: Compute centering parameter using Mehrotra's heuristic
-        let sigma = if mu > 0.0 {
-            (mu_aff / mu).powi(3)
-        } else {
-            0.1 // Default centering when current gap is zero
-        };
-
-        // Ensure sigma is in reasonable bounds
-        let sigma = sigma.max(0.0).min(1.0);
-
-        // Step 5: Compute target _barrier parameter for corrector step
-        let sigma_mu = sigma * mu;
-
-        // Step 6: Compute corrector step
-        // This combines the predictor direction with centering and second-order corrections
-        self.compute_corrector_direction(
-            g,
-            c_eq,
-            c_ineq,
-            j_eq,
-            j_ineq,
+    ) -> Result<f64, OptimizeError> {
+        let (_, ds, _, dlambda) = self.compute_newton_direction(
+            &at.g,
+            &at.c_eq,
+            &at.c_ineq,
+            &at.j_eq,
+            &at.j_ineq,
             s,
+            lambda_eq,
             lambda_ineq,
-            &dx_aff,
-            &ds_aff,
-            &dlambda_ineq_aff,
-            sigma_mu,
-        )
-    }
-
-    /// Compute affine scaling direction (predictor step)
-    fn compute_affine_scaling_direction(
-        &self,
-        g: &Array1<f64>,
-        c_eq: &Option<Array1<f64>>,
-        c_ineq: &Option<Array1<f64>>,
-        j_eq: &Option<Array2<f64>>,
-        j_ineq: &Option<Array2<f64>>,
-        s: &Array1<f64>,
-        lambda_eq: &Array1<f64>,
-        lambda_ineq: &Array1<f64>,
-    ) -> Result<NewtonDirectionResult, OptimizeError> {
-        // Build KKT system for affine scaling (barrier = 0)
-        let n_total = self.n + self.m_eq + 2 * self.m_ineq;
-        let mut kkt_matrix = Array2::zeros((n_total, n_total));
-        let mut rhs = Array1::zeros(n_total);
-
-        let reg = self.options.regularization.max(1e-8);
-
-        // Hessian of the Lagrangian: shared BFGS approximation + regularization.
-        self.write_hessian_block(&mut kkt_matrix, reg);
-
-        // Stationarity residual: -∇_x L(x, λ), not just -g (see the matching
-        // comment in `compute_newton_direction`).
-        let lag_grad = self.lagrangian_gradient(g, j_eq, lambda_eq, j_ineq, lambda_ineq);
-        for i in 0..self.n {
-            rhs[i] = -lag_grad[i];
-        }
-
-        // See the matching comment in `compute_newton_direction`: this
-        // offset must start *after* the `ds` block at `[n, n+m_ineq)` (used
-        // directly as `self.n + i` below) to match how the solution vector
-        // is sliced in `extract_direction_components`.
-        let mut row_offset = self.n + self.m_ineq;
-
-        // Equality constraints
-        if let (Some(j_eq), Some(c_eq), true) = (j_eq, c_eq, self.m_eq > 0) {
-            for i in 0..self.m_eq {
-                for j in 0..self.n {
-                    kkt_matrix[[j, row_offset + i]] = j_eq[[i, j]];
-                    kkt_matrix[[row_offset + i, j]] = j_eq[[i, j]];
-                }
-            }
-
-            for i in 0..self.m_eq {
-                rhs[row_offset + i] = -c_eq[i];
-            }
-
-            row_offset += self.m_eq;
-        }
-
-        // Inequality constraints
-        if let (Some(j_ineq), Some(c_ineq), true) = (j_ineq, c_ineq, self.m_ineq > 0) {
-            for i in 0..self.m_ineq {
-                for j in 0..self.n {
-                    kkt_matrix[[j, row_offset + i]] = j_ineq[[i, j]];
-                    kkt_matrix[[row_offset + i, j]] = j_ineq[[i, j]];
-                }
-            }
-
-            for i in 0..self.m_ineq {
-                rhs[row_offset + i] = -(c_ineq[i] + s[i]);
-            }
-
-            // Complementarity conditions for affine scaling (no barrier
-            // term); see `compute_newton_direction` for why the ds<->dλ_ineq
-            // coupling must be the identity 1.0, not s_i/λ_i.
-            for i in 0..self.m_ineq {
-                let s_i = s[i].max(1e-10);
-                let lambda_i = lambda_ineq[i].max(0.0);
-
-                kkt_matrix[[self.n + i, self.n + i]] = lambda_i / s_i + reg;
-                kkt_matrix[[self.n + i, row_offset + i]] = 1.0;
-                kkt_matrix[[row_offset + i, self.n + i]] = 1.0;
-
-                // RHS for affine scaling: -s_i * lambda_i (no barrier term),
-                // row-scaled by 1/s_i like the diagonal above.
-                rhs[self.n + i] = -lambda_i;
-            }
-        }
-
-        // Solve KKT system
-        let solution = solve(&kkt_matrix, &rhs)?;
-
-        // Extract components
-        self.extract_direction_components(&solution)
-    }
-
-    /// Compute corrector direction combining predictor and centering
-    fn compute_corrector_direction(
-        &self,
-        self_g: &Array1<f64>,
-        _c_eq: &Option<Array1<f64>>,
-        _c_ineq: &Option<Array1<f64>>,
-        j_eq: &Option<Array2<f64>>,
-        j_ineq: &Option<Array2<f64>>,
-        s: &Array1<f64>,
-        lambda_ineq: &Array1<f64>,
-        dx_aff: &Array1<f64>,
-        ds_aff: &Array1<f64>,
-        dlambda_ineq_aff: &Array1<f64>,
-        sigma_mu: f64,
-    ) -> Result<NewtonDirectionResult, OptimizeError> {
-        // Build KKT system for corrector step
-        let n_total = self.n + self.m_eq + 2 * self.m_ineq;
-        let mut kkt_matrix = Array2::zeros((n_total, n_total));
-        let mut rhs = Array1::zeros(n_total);
-
-        let reg = self.options.regularization.max(1e-8);
-
-        // Hessian of the Lagrangian: shared BFGS approximation + regularization.
-        self.write_hessian_block(&mut kkt_matrix, reg);
-
-        // Gradient of Lagrangian (zero for corrector)
-        for i in 0..self.n {
-            rhs[i] = 0.0;
-        }
-
-        // See the matching comment in `compute_newton_direction`: this
-        // offset must start *after* the `ds` block at `[n, n+m_ineq)` (used
-        // directly as `self.n + i` below) to match how the solution vector
-        // is sliced in `extract_direction_components`.
-        let mut row_offset = self.n + self.m_ineq;
-
-        // Equality constraints (zero RHS for corrector)
-        if let (Some(j_eq), true) = (j_eq, self.m_eq > 0) {
-            for i in 0..self.m_eq {
-                for j in 0..self.n {
-                    kkt_matrix[[j, row_offset + i]] = j_eq[[i, j]];
-                    kkt_matrix[[row_offset + i, j]] = j_eq[[i, j]];
-                }
-            }
-
-            for i in 0..self.m_eq {
-                rhs[row_offset + i] = 0.0;
-            }
-
-            row_offset += self.m_eq;
-        }
-
-        // Inequality constraints (zero RHS for corrector)
-        if let (Some(j_ineq), true) = (j_ineq, self.m_ineq > 0) {
-            for i in 0..self.m_ineq {
-                for j in 0..self.n {
-                    kkt_matrix[[j, row_offset + i]] = j_ineq[[i, j]];
-                    kkt_matrix[[row_offset + i, j]] = j_ineq[[i, j]];
-                }
-            }
-
-            for i in 0..self.m_ineq {
-                rhs[row_offset + i] = 0.0;
-            }
-
-            // Complementarity conditions with centering and second-order
-            // corrections; see `compute_newton_direction` for why the
-            // ds<->dλ_ineq coupling must be the identity 1.0, not s_i/λ_i.
-            for i in 0..self.m_ineq {
-                let s_i = s[i].max(1e-10);
-                let lambda_i = lambda_ineq[i].max(0.0);
-
-                kkt_matrix[[self.n + i, self.n + i]] = lambda_i / s_i + reg;
-                kkt_matrix[[self.n + i, row_offset + i]] = 1.0;
-                kkt_matrix[[row_offset + i, self.n + i]] = 1.0;
-
-                // RHS includes centering term and second-order correction
-                // sigma_mu - ds_aff[i] * dlambda_ineq_aff[i]
-                let correction = sigma_mu - ds_aff[i] * dlambda_ineq_aff[i];
-                rhs[self.n + i] = correction / s_i;
-            }
-        }
-
-        // Solve KKT system
-        let solution = solve(&kkt_matrix, &rhs)?;
-
-        // Extract components and combine with predictor step
-        let (dx_cor, ds_cor, dlambda_eq_cor, dlambda_ineq_cor) =
-            self.extract_direction_components(&solution)?;
-
-        // Combine predictor and corrector steps
-        let dx_final = dx_aff + &dx_cor;
-        let ds_final = ds_aff + &ds_cor;
-        let dlambda_eq_final = &Array1::zeros(self.m_eq) + &dlambda_eq_cor;
-        let dlambda_ineq_final = dlambda_ineq_aff + &dlambda_ineq_cor;
-
-        Ok((dx_final, ds_final, dlambda_eq_final, dlambda_ineq_final))
-    }
-
-    /// Extract direction components from KKT solution
-    fn extract_direction_components(
-        &self,
-        solution: &Array1<f64>,
-    ) -> Result<NewtonDirectionResult, OptimizeError> {
-        let dx = solution
-            .slice(scirs2_core::ndarray::s![0..self.n])
-            .to_owned();
-        let ds = if self.m_ineq > 0 {
-            solution
-                .slice(scirs2_core::ndarray::s![self.n..self.n + self.m_ineq])
-                .to_owned()
-        } else {
-            Array1::zeros(0)
-        };
-
-        let mut offset = self.n + self.m_ineq;
-        let dlambda_eq = if self.m_eq > 0 {
-            solution
-                .slice(scirs2_core::ndarray::s![offset..offset + self.m_eq])
-                .to_owned()
-        } else {
-            Array1::zeros(0)
-        };
-
-        offset += self.m_eq;
-        let dlambda_ineq = if self.m_ineq > 0 {
-            solution
-                .slice(scirs2_core::ndarray::s![offset..offset + self.m_ineq])
-                .to_owned()
-        } else {
-            Array1::zeros(0)
-        };
-
-        Ok((dx, ds, dlambda_eq, dlambda_ineq))
+            0.0,
+        )?;
+        let primal = self.compute_max_step_primal(s, &ds);
+        let dual = self.compute_max_step_dual(lambda_ineq, &dlambda);
+        let gap = s.dot(lambda_ineq);
+        let predicted = (s + &(ds * primal)).dot(&(lambda_ineq + &(dlambda * dual)));
+        let mu = gap / self.m_ineq as f64;
+        let sigma = (predicted / gap).powi(3).clamp(0.0, 1.0);
+        Ok(if sigma.is_finite() { sigma * mu } else { mu })
     }
 
     /// Compute maximum step length for primal variables
@@ -1289,10 +1081,10 @@ fn solve(a: &Array2<f64>, b: &Array1<f64>) -> Result<Array1<f64>, OptimizeError>
 /// (to size the KKT system) but then unconditionally passed `None` for every
 /// constraint callback into [`InteriorPointSolver::solve`], so any supplied
 /// constraint was silently never enforced. When a constraint is supplied
-/// without its own Jacobian, a forward finite-difference approximation of
+/// without its own Jacobian, a finite-difference approximation of
 /// that specific constraint is used instead of dropping it.
 ///
-/// If `grad_fn` is `None`, the gradient is estimated via forward finite
+/// If `grad_fn` is `None`, the gradient is estimated via finite
 /// differences (as before); when supplied, the analytical gradient is used
 /// directly instead of unconditionally re-deriving it via finite
 /// differences.
@@ -1338,9 +1130,9 @@ where
     let mut solver = InteriorPointSolver::new(n, m_eq, m_ineq, &options);
 
     // Prepare function and gradient: use the caller's analytical gradient
-    // when supplied, falling back to forward finite differences otherwise.
+    // when supplied, falling back to finite differences otherwise.
     let mut fun_mut = fun.clone();
-    let eps = 1e-8;
+    let eps = DIFFERENCE_STEP;
     let mut fd_fun = fun.clone();
     let mut grad_owned: Box<dyn FnMut(&ArrayView1<f64>) -> Array1<f64>> = match grad_fn {
         Some(g) => Box::new(g),
@@ -1423,14 +1215,14 @@ where
 {
     let n = x.len();
     let mut grad = Array1::zeros(n);
-    let f0 = fun(x);
     let mut x_pert = x.to_owned();
 
     for i in 0..n {
         let h = eps * (1.0 + x[i].abs());
         x_pert[i] = x[i] + h;
         let f_plus = fun(&x_pert.view());
-        grad[i] = (f_plus - f0) / h;
+        x_pert[i] = x[i] - h;
+        grad[i] = (f_plus - fun(&x_pert.view())) / (2.0 * h);
         x_pert[i] = x[i];
     }
 
@@ -1438,15 +1230,14 @@ where
 }
 
 /// Compute the Jacobian of a single vector-valued constraint function via
-/// forward finite differences (one column per input dimension).
+/// central differences (one column per input dimension).
 #[allow(dead_code)]
 fn finite_diff_jacobian_fn<C>(con: &mut C, x: &ArrayView1<f64>, eps: f64) -> Array2<f64>
 where
     C: FnMut(&ArrayView1<f64>) -> Array1<f64>,
 {
     let n = x.len();
-    let f0 = con(x);
-    let m = f0.len();
+    let m = con(x).len();
     let mut jac = Array2::zeros((m, n));
     let mut x_pert = x.to_owned();
 
@@ -1454,8 +1245,10 @@ where
         let h = eps * (1.0 + x[j].abs());
         x_pert[j] = x[j] + h;
         let f_plus = con(&x_pert.view());
+        x_pert[j] = x[j] - h;
+        let f_minus = con(&x_pert.view());
         for i in 0..m {
-            jac[[i, j]] = (f_plus[i] - f0[i]) / h;
+            jac[[i, j]] = (f_plus[i] - f_minus[i]) / (2.0 * h);
         }
         x_pert[j] = x[j];
     }
@@ -1463,65 +1256,11 @@ where
     jac
 }
 
-/// Compute the Jacobian of multiple constraints.
-///
-/// For each constraint, the analytical Jacobian attached via
-/// [`Constraint::with_jacobian`] (issue #127) is used when present; otherwise a
-/// forward finite-difference approximation is computed. An analytical Jacobian
-/// of the wrong length falls back to finite differences (no panic, no unwrap).
-#[allow(dead_code)]
-fn finite_diff_jacobian_constraints(
-    constraints: &[&Constraint],
-    x: &ArrayView1<f64>,
-    eps: f64,
-) -> Array2<f64> {
-    let n = x.len();
-    let m = constraints.len();
-    let mut jac = Array2::zeros((m, n));
-    let x_slice = x.as_slice().expect("Operation failed");
-
-    // Evaluate constraints at current point (reused by the finite-difference path)
-    let f0: Vec<f64> = constraints.iter().map(|c| (c.fun)(x_slice)).collect();
-
-    // Track which rows still need finite differences (analytical not available)
-    let mut needs_fd = vec![true; m];
-    for (i, c) in constraints.iter().enumerate() {
-        if let Some(ref jac_fn) = c.jac {
-            let grad = jac_fn(x_slice);
-            if grad.len() == n {
-                for j in 0..n {
-                    jac[[i, j]] = grad[j];
-                }
-                needs_fd[i] = false;
-            }
-        }
-    }
-
-    if needs_fd.iter().any(|&b| b) {
-        let mut x_pert = x.to_owned();
-
-        for j in 0..n {
-            let h = eps * (1.0 + x[j].abs());
-            x_pert[j] = x[j] + h;
-            let x_pert_slice = x_pert.as_slice().expect("Operation failed");
-
-            // Evaluate constraints at perturbed point (FD rows only)
-            for i in 0..m {
-                if needs_fd[i] {
-                    let f_plus = (constraints[i].fun)(x_pert_slice);
-                    jac[[i, j]] = (f_plus - f0[i]) / h;
-                }
-            }
-
-            x_pert[j] = x[j]; // Reset
-        }
-    }
-
-    jac
-}
-
 /// Minimize a function subject to constraints using interior point method
 /// with constraint conversion from general format
+///
+/// The inequalities of the [`Constraint`]s are `fun(x) >= 0`, other than in
+/// [`minimize_interior_point`], which takes `ineq_con(x) <= 0`.
 #[allow(dead_code)]
 pub fn minimize_interior_point_constrained<F>(
     func: F,
@@ -1534,104 +1273,68 @@ where
 {
     let options = options.unwrap_or_default();
     let n = x0.len();
+    let bounds = box_of(constraints, n)?;
+    let (eq_rows, ineq_rows): (Vec<Row<'_>>, Vec<Row<'_>>) =
+        rows_of(constraints).into_iter().partition(|r| r.equality);
 
-    // Separate constraints by type
-    let eq_constraints: Vec<_> = constraints
-        .iter()
-        .filter(|c| c.kind == ConstraintKind::Equality && !c.is_bounds())
-        .collect();
-    let ineq_constraints: Vec<_> = constraints
-        .iter()
-        .filter(|c| c.kind == ConstraintKind::Inequality && !c.is_bounds())
-        .collect();
-
-    let m_eq = eq_constraints.len();
-    let m_ineq = ineq_constraints.len();
-
-    // Create solver with proper constraint counts
+    // Bounds as `side * x <= side * bound`
+    let mut sides = Vec::new();
+    for i in 0..n {
+        sides.extend(bounds.lower[i].map(|bound| (i, -1.0, bound)));
+        sides.extend(bounds.upper[i].map(|bound| (i, 1.0, bound)));
+    }
+    let (m_eq, m_ineq) = (eq_rows.len(), ineq_rows.len() + sides.len());
     let mut solver = InteriorPointSolver::new(n, m_eq, m_ineq, &options);
 
-    // Prepare function and gradient
-    let func_clone = func.clone();
-    let mut fun_mut =
-        move |x: &ArrayView1<f64>| -> f64 { func(x.as_slice().expect("Operation failed")) };
-    let mut grad_mut = move |x: &ArrayView1<f64>| -> Array1<f64> {
-        let mut fun_fd =
-            |x: &ArrayView1<f64>| -> f64 { func_clone(x.as_slice().expect("Operation failed")) };
-        finite_diff_gradient(&mut fun_fd, x, 1e-8)
+    let mut fun = |x: &ArrayView1<f64>| func(&x.to_vec());
+    let mut of_gradient = |x: &ArrayView1<f64>| func(&x.to_vec());
+    let mut grad = |x: &ArrayView1<f64>| finite_diff_gradient(&mut of_gradient, x, DIFFERENCE_STEP);
+    let mut eq_con = |x: &ArrayView1<f64>| row_values(&eq_rows, x);
+    let mut eq_jac = |x: &ArrayView1<f64>| row_slopes(&eq_rows, x);
+    // The solver takes inequalities as `c(x) <= 0`, a `Constraint` is `c(x) >= 0`.
+    let mut ineq_con = |x: &ArrayView1<f64>| -> Array1<f64> {
+        row_values(&ineq_rows, x)
+            .iter()
+            .map(|c| -c)
+            .chain(sides.iter().map(|&(i, side, bound)| side * (x[i] - bound)))
+            .collect()
+    };
+    let mut ineq_jac = |x: &ArrayView1<f64>| -> Array2<f64> {
+        let rows = row_slopes(&ineq_rows, x);
+        Array2::from_shape_fn((m_ineq, n), |(k, j)| {
+            if k < ineq_rows.len() {
+                -rows[[k, j]]
+            } else {
+                let (i, side, _) = sides[k - ineq_rows.len()];
+                if i == j {
+                    side
+                } else {
+                    0.0
+                }
+            }
+        })
     };
 
-    // Prepare constraint functions and Jacobians if needed.
-    //
-    // The constraint callables are boxed trait objects (issue #126) and cannot
-    // be copied out of the `Constraint` slice. Instead, each closure captures a
-    // shared reference to the partitioned constraint list and evaluates the
-    // constraints in place, preserving the original numerical behaviour. The
-    // closures borrow `eq_constraints` / `ineq_constraints` (and through them
-    // `constraints`), so they are scoped to this function via `+ '_`.
-    #[allow(clippy::type_complexity)]
-    let mut eq_con_mut: Option<Box<dyn FnMut(&ArrayView1<f64>) -> Array1<f64> + '_>> = if m_eq > 0 {
-        Some(Box::new(|x: &ArrayView1<f64>| -> Array1<f64> {
-            let x_slice = x.as_slice().expect("Operation failed");
-            Array1::from_vec(eq_constraints.iter().map(|c| (c.fun)(x_slice)).collect())
-        }))
-    } else {
-        None
-    };
-
-    #[allow(clippy::type_complexity)]
-    let mut eq_jac_mut: Option<Box<dyn FnMut(&ArrayView1<f64>) -> Array2<f64> + '_>> = if m_eq > 0 {
-        Some(Box::new(|x: &ArrayView1<f64>| -> Array2<f64> {
-            let eps = 1e-8;
-            finite_diff_jacobian_constraints(&eq_constraints, x, eps)
-        }))
-    } else {
-        None
-    };
-
-    #[allow(clippy::type_complexity)]
-    let mut ineq_con_mut: Option<Box<dyn FnMut(&ArrayView1<f64>) -> Array1<f64> + '_>> =
-        if m_ineq > 0 {
-            Some(Box::new(|x: &ArrayView1<f64>| -> Array1<f64> {
-                let x_slice = x.as_slice().expect("Operation failed");
-                Array1::from_vec(ineq_constraints.iter().map(|c| (c.fun)(x_slice)).collect())
-            }))
-        } else {
-            None
-        };
-
-    #[allow(clippy::type_complexity)]
-    let mut ineq_jac_mut: Option<Box<dyn FnMut(&ArrayView1<f64>) -> Array2<f64> + '_>> =
-        if m_ineq > 0 {
-            Some(Box::new(|x: &ArrayView1<f64>| -> Array2<f64> {
-                let eps = 1e-8;
-                finite_diff_jacobian_constraints(&ineq_constraints, x, eps)
-            }))
-        } else {
-            None
-        };
-
-    // Solve with constraints
     let result = solver.solve(
-        &mut fun_mut,
-        &mut grad_mut,
-        eq_con_mut.as_mut().map(|f| f.as_mut()),
-        eq_jac_mut.as_mut().map(|f| f.as_mut()),
-        ineq_con_mut.as_mut().map(|f| f.as_mut()),
-        ineq_jac_mut.as_mut().map(|f| f.as_mut()),
+        &mut fun,
+        &mut grad,
+        (m_eq > 0).then_some(&mut eq_con as &mut EqualityConstraintFn<'_>),
+        (m_eq > 0).then_some(&mut eq_jac as &mut EqualityJacobianFn<'_>),
+        (m_ineq > 0).then_some(&mut ineq_con as &mut InequalityConstraintFn<'_>),
+        (m_ineq > 0).then_some(&mut ineq_jac as &mut InequalityJacobianFn<'_>),
         &x0,
     )?;
 
-    // Handle bounds constraints separately if present
-    let bounds_constraints: Vec<_> = constraints.iter().filter(|c| c.is_bounds()).collect();
-
-    if !bounds_constraints.is_empty() {
-        eprintln!("Warning: Box constraints (bounds) are not yet fully integrated with interior point method");
+    // The last barrier parameter leaves the point closer to the bounds than this.
+    let mut x = result.x;
+    for &(i, side, bound) in &sides {
+        if side * (x[i] - bound) > 0.0 {
+            x[i] = bound;
+        }
     }
-
     Ok(OptimizeResult {
-        x: result.x,
-        fun: result.fun,
+        fun: func(&x.to_vec()),
+        x,
         nit: result.nit,
         func_evals: result.nfev,
         nfev: result.nfev,
@@ -1640,6 +1343,29 @@ where
         jacobian: None,
         hessian: None,
     })
+}
+
+fn row_values(rows: &[Row<'_>], x: &ArrayView1<f64>) -> Array1<f64> {
+    let x = x.to_vec();
+    rows.iter().map(|row| (row.fun)(&x)).collect()
+}
+
+/// The gradients of the constraints, from their own functions where there are any of the right
+/// length
+fn row_slopes(rows: &[Row<'_>], x: &ArrayView1<f64>) -> Array2<f64> {
+    let mut slopes = Array2::zeros((rows.len(), x.len()));
+    for (i, row) in rows.iter().enumerate() {
+        let given = row
+            .jac
+            .map(|jac| jac(&x.to_vec()))
+            .filter(|g| g.len() == x.len());
+        let gradient = given.unwrap_or_else(|| {
+            let mut fun = |x: &ArrayView1<f64>| (row.fun)(&x.to_vec());
+            finite_diff_gradient(&mut fun, x, DIFFERENCE_STEP)
+        });
+        slopes.row_mut(i).assign(&gradient);
+    }
+    slopes
 }
 
 // Tests live in `interior_point_tests.rs` (split out to keep this

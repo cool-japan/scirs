@@ -46,7 +46,7 @@
 
 use crate::error::OptimizeResult;
 use crate::result::OptimizeResults;
-use scirs2_core::ndarray::{Array1, ArrayBase, Data, Ix1};
+use scirs2_core::ndarray::{Array1, ArrayBase, ArrayView1, Data, Ix1};
 use std::fmt;
 
 // Re-export optimization methods
@@ -57,7 +57,9 @@ pub mod epsilon_constraint;
 pub mod feasibility_rules;
 pub mod interior_point;
 pub mod lp_qp_interior;
+pub(crate) mod nlp;
 pub mod penalty;
+pub(crate) mod qp_core;
 pub mod slsqp;
 pub mod sqp;
 pub mod sqp_advanced;
@@ -96,7 +98,7 @@ pub enum Method {
     /// Trust-region constrained algorithm
     TrustConstr,
 
-    /// Linear programming using the simplex algorithm
+    /// Linear approximations by interpolation, without derivatives
     COBYLA,
 
     /// Interior point method
@@ -236,6 +238,9 @@ impl Constraint {
     }
 
     /// Create a new box constraint
+    ///
+    /// It holds for each of the variables, and there can be only one of them. Bounds of single
+    /// variables are written as inequalities, for example `|x| x[1] - lower`.
     pub fn new_bounds(lb: Option<f64>, ub: Option<f64>) -> Self {
         Constraint {
             fun: Box::new(|_| 0.0), // Dummy function for box constraints
@@ -418,7 +423,7 @@ where
 
             // Create interior point options from general options
             let ip_options = InteriorPointOptions {
-                max_iter: options.maxiter.unwrap_or(100),
+                max_iter: options.maxiter.unwrap_or(200),
                 tol: options.gtol.unwrap_or(1e-8),
                 feas_tol: options.ctol.unwrap_or(1e-8),
                 ..Default::default()
@@ -428,19 +433,15 @@ where
             match minimize_interior_point_constrained(func, x0_arr, constraints, Some(ip_options)) {
                 Ok(result) => {
                     let opt_result = OptimizeResults::<f64> {
+                        constr: Some(nlp::constraint_values(constraints, &result.x)),
                         x: result.x,
                         fun: result.fun,
                         nit: result.nit,
                         nfev: result.nfev,
                         success: result.success,
                         message: result.message,
-                        jac: None,
-                        hess: None,
-                        constr: None,
-                        njev: 0,  // Not tracked by interior point method
-                        nhev: 0,  // Not tracked by interior point method
-                        maxcv: 0, // Not applicable for interior point
                         status: if result.success { 0 } else { 1 },
+                        ..OptimizeResults::default()
                     };
                     Ok(opt_result)
                 }
@@ -448,126 +449,44 @@ where
             }
         }
         Method::AugmentedLagrangian => {
-            use scirs2_core::ndarray::{Array1, ArrayView1};
-            use std::sync::Arc;
-
-            let x0_arr = Array1::from_vec(x0.to_vec());
-
-            // Partition constraints into equality and inequality index groups.
-            // The boxed closures cannot be copied out of the `Constraint` slice,
-            // so instead we capture the indices (cheaply `Clone`-able via `Arc`)
-            // and a shared reference to the original `constraints` slice, then
-            // evaluate the constraints in place. `Send + Sync` on the boxed
-            // closures preserves the threaded augmented-Lagrangian behaviour.
-            let eq_idx: Arc<Vec<usize>> = Arc::new(
-                constraints
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| c.kind == ConstraintKind::Equality)
-                    .map(|(i, _)| i)
-                    .collect(),
-            );
-
-            let ineq_idx: Arc<Vec<usize>> = Arc::new(
-                constraints
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| c.kind == ConstraintKind::Inequality)
-                    .map(|(i, _)| i)
-                    .collect(),
-            );
-
-            let has_eq = !eq_idx.is_empty();
-            let has_ineq = !ineq_idx.is_empty();
-
-            // Wrap the objective to accept an ArrayView
-            let func_clone = func.clone();
-            let al_fun = move |x: &ArrayView1<f64>| func_clone(x.as_slice().unwrap_or(&[]));
-
-            // Build combined equality constraint closure (Clone via Arc)
+            let rows = nlp::rows_of(constraints);
+            let of_kind = |equality: bool, sign: f64| {
+                let rows: Vec<&nlp::Row<'_>> =
+                    rows.iter().filter(|row| row.equality == equality).collect();
+                (!rows.is_empty()).then_some(move |x: &ArrayView1<f64>| -> Array1<f64> {
+                    let x = x.to_vec();
+                    rows.iter().map(|row| sign * (row.fun)(&x)).collect()
+                })
+            };
+            let defaults = AugmentedLagrangianOptions::default();
             let al_options = AugmentedLagrangianOptions {
                 max_iter: options.maxiter.unwrap_or(100),
                 constraint_tol: options.ctol.unwrap_or(1e-8),
                 optimality_tol: options.gtol.unwrap_or(1e-8),
-                ..Default::default()
+                unconstrained_options: crate::unconstrained::Options {
+                    bounds: Some(nlp::box_of(constraints, x0.len())?),
+                    ..defaults.unconstrained_options
+                },
+                ..defaults
             };
-
-            // Helper: emit a slice-backed value for a contiguous ArrayView1
-            #[inline]
-            fn view_to_slice(x: &ArrayView1<f64>) -> Vec<f64> {
-                x.iter().copied().collect()
-            }
-
-            let result = if has_eq && has_ineq {
-                let eq_arc = Arc::clone(&eq_idx);
-                let eq_closure = move |x: &ArrayView1<f64>| {
-                    let xs = view_to_slice(x);
-                    Array1::from_vec(eq_arc.iter().map(|&i| (constraints[i].fun)(&xs)).collect())
-                };
-                let ineq_arc = Arc::clone(&ineq_idx);
-                let ineq_closure = move |x: &ArrayView1<f64>| {
-                    let xs = view_to_slice(x);
-                    Array1::from_vec(
-                        ineq_arc
-                            .iter()
-                            .map(|&i| (constraints[i].fun)(&xs))
-                            .collect(),
-                    )
-                };
-                minimize_augmented_lagrangian(
-                    al_fun,
-                    x0_arr,
-                    Some(eq_closure),
-                    Some(ineq_closure),
-                    Some(al_options),
-                )?
-            } else if has_eq {
-                let eq_arc = Arc::clone(&eq_idx);
-                let eq_closure = move |x: &ArrayView1<f64>| {
-                    let xs = view_to_slice(x);
-                    Array1::from_vec(eq_arc.iter().map(|&i| (constraints[i].fun)(&xs)).collect())
-                };
-                minimize_augmented_lagrangian(
-                    al_fun,
-                    x0_arr,
-                    Some(eq_closure),
-                    None::<fn(&ArrayView1<f64>) -> Array1<f64>>,
-                    Some(al_options),
-                )?
-            } else {
-                let ineq_arc = Arc::clone(&ineq_idx);
-                let ineq_closure = move |x: &ArrayView1<f64>| {
-                    let xs = view_to_slice(x);
-                    Array1::from_vec(
-                        ineq_arc
-                            .iter()
-                            .map(|&i| (constraints[i].fun)(&xs))
-                            .collect(),
-                    )
-                };
-                minimize_augmented_lagrangian(
-                    al_fun,
-                    x0_arr,
-                    None::<fn(&ArrayView1<f64>) -> Array1<f64>>,
-                    Some(ineq_closure),
-                    Some(al_options),
-                )?
-            };
-
+            // That solver takes inequalities as `c(x) <= 0`.
+            let result = minimize_augmented_lagrangian(
+                |x: &ArrayView1<f64>| func(&x.to_vec()),
+                Array1::from(x0.to_vec()),
+                of_kind(true, 1.0),
+                of_kind(false, -1.0),
+                Some(al_options),
+            )?;
             Ok(OptimizeResults::<f64> {
+                constr: Some(nlp::constraint_values(constraints, &result.x)),
                 x: result.x,
                 fun: result.fun,
                 nit: result.nit,
                 nfev: result.nfev,
                 success: result.success,
                 message: result.message,
-                jac: None,
-                hess: None,
-                constr: None,
-                njev: 0,
-                nhev: 0,
-                maxcv: 0,
                 status: if result.success { 0 } else { 1 },
+                ..OptimizeResults::default()
             })
         }
         Method::SQP => sqp::minimize_sqp_compat(func, x0, constraints, &options),

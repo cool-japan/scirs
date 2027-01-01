@@ -38,24 +38,12 @@ fn test_interior_point_quadratic() {
         Some(options),
     );
 
-    // Interior point method may encounter numerical issues
-    // If it fails due to matrix singularity, that's acceptable for this test
-    match result {
-        Ok(res) => {
-            if res.success {
-                // If successful, check that solution is close to optimal
-                assert_abs_diff_eq!(res.x[0], 0.5, epsilon = 1e-2);
-                assert_abs_diff_eq!(res.x[1], 0.5, epsilon = 1e-2);
-                assert_abs_diff_eq!(res.fun, 0.5, epsilon = 1e-2);
-            }
-            // If not successful but returned a result, just check it made progress
-            assert!(res.nit > 0);
-        }
-        Err(_) => {
-            // Method may fail due to numerical issues with singular matrices
-            // This is acceptable behavior for interior point methods on some problems
-        }
-    }
+    let result = result.expect("a regular convex problem");
+    assert!(result.success, "{}", result.message);
+    assert!(result.nit > 0 && result.nfev > 0);
+    assert_abs_diff_eq!(result.x[0], 0.5, epsilon = 1e-4);
+    assert_abs_diff_eq!(result.x[1], 0.5, epsilon = 1e-4);
+    assert_abs_diff_eq!(result.fun, 0.5, epsilon = 1e-4);
 }
 
 #[test]
@@ -88,24 +76,12 @@ fn test_interior_point_with_equality() {
         Some(options),
     );
 
-    // Interior point method may encounter numerical issues with this simple problem
-    // If it fails due to matrix singularity, that's acceptable for this test
-    match result {
-        Ok(res) => {
-            if res.success {
-                // If successful, check that solution is close to optimal
-                assert_abs_diff_eq!(res.x[0], 1.0, epsilon = 1e-2);
-                assert_abs_diff_eq!(res.x[1], 1.0, epsilon = 1e-2);
-                assert_abs_diff_eq!(res.fun, 2.0, epsilon = 1e-2);
-            }
-            // If not successful but returned a result, just check it made progress
-            assert!(res.nit > 0);
-        }
-        Err(_) => {
-            // Method may fail due to numerical issues with singular matrices
-            // This is acceptable behavior for interior point methods on some problems
-        }
-    }
+    let result = result.expect("a regular convex problem");
+    assert!(result.success, "{}", result.message);
+    assert!(result.nit > 0 && result.nfev > 0);
+    assert_abs_diff_eq!(result.x[0], 1.0, epsilon = 1e-4);
+    assert_abs_diff_eq!(result.x[1], 1.0, epsilon = 1e-4);
+    assert_abs_diff_eq!(result.fun, 2.0, epsilon = 1e-4);
 }
 
 #[test]
@@ -124,10 +100,10 @@ fn test_interior_point_result_fields() {
 
     // Simple inequality constraint: x + y <= 10 (inactive at solution)
     let ineq_con =
-        |x: &ArrayView1<f64>| -> Array1<f64> { Array1::from_vec(vec![10.0 - x[0] - x[1]]) };
+        |x: &ArrayView1<f64>| -> Array1<f64> { Array1::from_vec(vec![x[0] + x[1] - 10.0]) };
 
     let ineq_jac = |_x: &ArrayView1<f64>| -> Array2<f64> {
-        Array2::from_shape_vec((1, 2), vec![-1.0, -1.0]).expect("Operation failed")
+        Array2::from_shape_vec((1, 2), vec![1.0, 1.0]).expect("Operation failed")
     };
 
     let x0 = Array1::from_vec(vec![1.0, 1.0]);
@@ -144,31 +120,26 @@ fn test_interior_point_result_fields() {
         Some(options),
     );
 
-    match result {
-        Ok(res) => {
-            // Check that result fields are populated
-            assert!(res.nit > 0);
-            assert!(res.nfev > 0);
-            assert!(res.fun.is_finite());
-            assert!(!res.message.is_empty());
-        }
-        Err(_) => {
-            // Acceptable for numerical reasons
-        }
-    }
+    let result = result.expect("a regular convex problem");
+    assert!(result.success, "{}", result.message);
+    assert!(result.nit > 0);
+    assert!(result.nfev > 0);
+    assert!(!result.message.is_empty());
+    assert_abs_diff_eq!(result.x[0], 0.0, epsilon = 1e-6);
+    assert_abs_diff_eq!(result.x[1], 0.0, epsilon = 1e-6);
 }
 
 #[test]
 fn test_interior_point_multiple_constraints() {
     // min x^2 + y^2
     // s.t. x + y >= 1  (i.e., 1 - x - y <= 0)
-    //      x - y <= 1  (i.e., 1 - x + y >= 0)
+    //      x - y >= 1  (i.e., 1 - x + y <= 0)
     let fun = |x: &ArrayView1<f64>| -> f64 { x[0].powi(2) + x[1].powi(2) };
 
     let ineq_con = |x: &ArrayView1<f64>| -> Array1<f64> {
         Array1::from_vec(vec![
             1.0 - x[0] - x[1], // x + y >= 1
-            1.0 - x[0] + x[1], // x - y <= 1
+            1.0 - x[0] + x[1], // x - y >= 1
         ])
     };
 
@@ -192,15 +163,12 @@ fn test_interior_point_multiple_constraints() {
         Some(options),
     );
 
-    match result {
-        Ok(res) => {
-            // Solution should satisfy constraints
-            assert!(res.nit > 0);
-        }
-        Err(_) => {
-            // Acceptable for numerical reasons
-        }
-    }
+    let result = result.expect("a regular convex problem");
+    assert!(result.success, "{}", result.message);
+    assert!(result.nit > 0 && result.nfev > 0);
+    assert_abs_diff_eq!(result.x[0], 1.0, epsilon = 1e-3);
+    assert_abs_diff_eq!(result.x[1], 0.0, epsilon = 1e-3);
+    assert_abs_diff_eq!(result.fun, 1.0, epsilon = 1e-3);
 }
 
 #[test]
@@ -231,22 +199,13 @@ fn test_interior_point_3d_problem() {
         Some(options),
     );
 
-    match result {
-        Ok(res) => {
-            if res.success {
-                // Optimal: x = y = z = 1.0, f = 3.0
-                assert!(
-                    res.fun < 5.0,
-                    "Should find reasonable solution, got {}",
-                    res.fun
-                );
-            }
-            assert!(res.nit > 0);
-        }
-        Err(_) => {
-            // Interior point may have numerical issues on some problems
-        }
-    }
+    let result = result.expect("a regular convex problem");
+    assert!(result.success, "{}", result.message);
+    assert!(result.nit > 0 && result.nfev > 0);
+    assert_abs_diff_eq!(result.x[0], 1.0, epsilon = 1e-3);
+    assert_abs_diff_eq!(result.x[1], 1.0, epsilon = 1e-3);
+    assert_abs_diff_eq!(result.x[2], 1.0, epsilon = 1e-3);
+    assert_abs_diff_eq!(result.fun, 3.0, epsilon = 1e-3);
 }
 
 #[test]
@@ -271,8 +230,19 @@ fn test_interior_point_constrained_helper() {
     };
 
     let result = minimize_interior_point_constrained(func, x0, &constraints, Some(options));
-    // Just ensure it doesn't crash
-    assert!(result.is_ok() || result.is_err());
+    let result = result.expect("a regular convex problem");
+    // The constraint is not active: x + y <= 1 holds at the minimum of the function.
+    assert!(result.success, "{}", result.message);
+    assert_abs_diff_eq!(result.x[0], 0.0, epsilon = 1e-3);
+    assert_abs_diff_eq!(result.x[1], 0.0, epsilon = 1e-3);
+
+    let above = Constraint::new(|x: &[f64]| x[0] + x[1] - 1.0, ConstraintKind::Inequality);
+    let result =
+        minimize_interior_point_constrained(func, Array1::from_vec(vec![0.1, 0.1]), &[above], None)
+            .expect("a regular convex problem");
+    assert!(result.success, "{}", result.message);
+    assert_abs_diff_eq!(result.x[0], 0.5, epsilon = 1e-7);
+    assert_abs_diff_eq!(result.x[1], 0.5, epsilon = 1e-7);
 }
 
 #[test]
@@ -344,29 +314,12 @@ fn test_interior_point_converges_correctly_with_constraints_and_analytical_gradi
     // blind spot this comment used to describe: a plain-objective Armijo
     // check that rejected any step increasing the raw objective, even one
     // required to restore feasibility, because feasibility was never
-    // evaluated at trial points at all. A feasible start remains standard
-    // practice for this class of solver and this test's tolerances were
-    // calibrated against it; see
+    // evaluated at trial points at all. See
     // `test_interior_point_infeasible_start_converges_with_merit_line_search`
     // below for a dedicated check of the (now improved) infeasible-start
     // case.
     let x0 = Array1::from_vec(vec![0.6, 0.6]);
-    // `tol`/`feas_tol` are calibrated to what this solver reaches on this
-    // problem under the default Mehrotra predictor-corrector path, which
-    // computes its own internal centering parameter independently of the
-    // outer `barrier` variable (see `compute_mehrotra_direction`) -- so
-    // `update_barrier_parameter`'s adaptive rule does not itself alter this
-    // test's trajectory (`test_interior_point_newton_path_converges_with_adaptive_barrier`
-    // below exercises the non-Mehrotra path, where it does). It drives x/f
-    // to well within 1e-3 of the true optimum, but `optimality`/`feasibility`
-    // themselves plateau before reaching a stricter tolerance like 1e-4.
-    let options = InteriorPointOptions {
-        regularization: 1e-4,
-        tol: 0.25,
-        feas_tol: 0.05,
-        max_iter: 100,
-        ..InteriorPointOptions::default()
-    };
+    let options = InteriorPointOptions::default();
 
     let result = minimize_interior_point(
         fun,
@@ -385,9 +338,9 @@ fn test_interior_point_converges_correctly_with_constraints_and_analytical_gradi
         "solver should report success (not merely 'made progress'): {}",
         result.message
     );
-    assert_abs_diff_eq!(result.x[0], 0.5, epsilon = 2e-2);
-    assert_abs_diff_eq!(result.x[1], 0.5, epsilon = 2e-2);
-    assert_abs_diff_eq!(result.fun, 0.5, epsilon = 2e-2);
+    assert_abs_diff_eq!(result.x[0], 0.5, epsilon = 1e-7);
+    assert_abs_diff_eq!(result.x[1], 0.5, epsilon = 1e-7);
+    assert_abs_diff_eq!(result.fun, 0.5, epsilon = 1e-7);
 
     // The constraint must actually bind at the reported solution --
     // under the old "constraints silently dropped" bug, the unconstrained
@@ -395,7 +348,7 @@ fn test_interior_point_converges_correctly_with_constraints_and_analytical_gradi
     // equal 1.0, the unconstrained optimum's distance from the boundary).
     let residual = 1.0 - result.x[0] - result.x[1];
     assert!(
-        residual.abs() < 2e-2,
+        residual.abs() < 1e-7,
         "constraint 1 - x - y should be ~0 (active) at the solution, got {residual}"
     );
 }
