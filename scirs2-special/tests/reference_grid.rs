@@ -78,6 +78,8 @@ fn evaluate(name: &str, a: &[f64]) -> Option<Vec<f64>> {
         "mathieu_b" => one(mathieu_b(a[0] as usize, a[1])),
         "mathieu_cem" => two(mathieu_cem(a[0] as usize, a[1], a[2])),
         "mathieu_sem" => two(mathieu_sem(a[0] as usize, a[1], a[2])),
+        // SciPy's sign convention
+        "wright_bessel" => one(wright_bessel(a[0], a[1], -a[2])),
         _ => return None,
     })
 }
@@ -147,4 +149,9 @@ fn modified_bessel_functions() {
 #[test]
 fn mathieu_functions() {
     check(include_str!("data/reference_grid/mathieu.txt"));
+}
+
+#[test]
+fn wright_bessel_function() {
+    check(include_str!("data/reference_grid/wright.txt"));
 }
