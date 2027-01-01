@@ -219,7 +219,8 @@ const SOLVERS: [Solver; 9] = [
 fn distance_to(x: &[f64], minimum: &[f64]) -> f64 {
     x.iter()
         .zip(minimum)
-        .fold(0.0, |m: f64, (a, b)| m.max((a - b).abs()))
+        .map(|(a, b)| (a - b).abs())
+        .sum::<f64>()
 }
 
 #[test]
@@ -230,7 +231,8 @@ fn all_solvers_find_the_minimum() {
             match solve(case) {
                 None => {}
                 Some(Ok((x, success))) => {
-                    if !success || !(distance_to(&x, case.minimum) < tolerance) {
+                    let error = distance_to(&x, case.minimum);
+                    if !success || error.is_nan() || error >= tolerance {
                         wrong.push(format!("{} {name}: {x:?} {success}", case.name));
                     }
                 }

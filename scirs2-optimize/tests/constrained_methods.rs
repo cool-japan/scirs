@@ -230,7 +230,8 @@ fn all_methods_find_the_minimum() {
                     let error =
                         r.x.iter()
                             .zip(case.minimum)
-                            .fold(0.0, |m: f64, (a, b)| m.max((a - b).abs()));
+                            .map(|(a, b)| (a - b).abs())
+                            .sum::<f64>();
                     println!(
                         "{:28} {:22} error {error:.1e} nit {} nfev {} {} {}",
                         case.name,
@@ -244,7 +245,11 @@ fn all_methods_find_the_minimum() {
                     // the point, but may say that its multipliers did not settle.
                     let may_fail =
                         case.name == "feasible set of one point" && method == Method::InteriorPoint;
-                    if !(r.success || may_fail) || !(error < tolerance) || !close(r.fun) {
+                    if !(r.success || may_fail)
+                        || error.is_nan()
+                        || error >= tolerance
+                        || !close(r.fun)
+                    {
                         wrong.push(format!(
                             "{} {method}: {} instead of {:?}, {}",
                             case.name, r.x, case.minimum, r.message

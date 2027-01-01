@@ -336,7 +336,8 @@ fn special_minimizers_find_the_minimum_and_stay_in_the_box() {
                 ),
             ));
         }
-        let mut points: Vec<(&str, Result<(Vec<f64>, bool), String>)> = results
+        type Found = Result<(Vec<f64>, bool), String>;
+        let mut points: Vec<(&str, Found)> = results
             .into_iter()
             .map(|(name, r)| {
                 let r = r
@@ -427,7 +428,8 @@ fn all_methods_find_the_minimum_and_stay_in_the_box() {
                 .x
                 .iter()
                 .zip(case.minimum)
-                .fold(0.0, |m: f64, (a, b)| m.max((a - b).abs()));
+                .map(|(a, b)| (a - b).abs())
+                .sum::<f64>();
             println!(
                 "{:36} {:20} error {error:.1e} f {:.10} nit {} nfev {} {}",
                 case.name,
@@ -437,7 +439,7 @@ fn all_methods_find_the_minimum_and_stay_in_the_box() {
                 result.nfev,
                 result.success
             );
-            if !result.success || !(error <= case.tolerance) {
+            if !result.success || error.is_nan() || error > case.tolerance {
                 wrong.push(format!(
                     "{} {method}: {} instead of {:?}, {}",
                     case.name, result.x, case.minimum, result.message
