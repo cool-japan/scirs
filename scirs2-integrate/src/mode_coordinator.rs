@@ -10,8 +10,7 @@
 use crate::advanced_memory_optimization::AdvancedMemoryOptimizer;
 use crate::advanced_simd_acceleration::AdvancedSimdAccelerator;
 use crate::common::IntegrateFloat;
-use crate::error::IntegrateResult;
-use crate::gpu_advanced_acceleration::AdvancedGPUAccelerator;
+use crate::error::{IntegrateError, IntegrateResult};
 use crate::neural_rl_step_control::{NeuralRLStepController, ProblemState};
 use crate::realtime_performance_adaptation::{
     AdaptationStrategy, AdaptationTriggers, OptimizationObjectives, PerformanceConstraints,
@@ -31,8 +30,6 @@ pub struct AdvancedModeCoordinator<
         + scirs2_core::simd_ops::SimdUnifiedOps
         + Default,
 > {
-    /// GPU advanced-acceleration engine
-    gpu_accelerator: Arc<Mutex<AdvancedGPUAccelerator<F>>>,
     /// Memory optimization engine
     memory_optimizer: Arc<Mutex<AdvancedMemoryOptimizer<F>>>,
     /// SIMD acceleration engine
@@ -48,7 +45,7 @@ pub struct AdvancedModeCoordinator<
 /// Configuration for Advanced mode operations
 #[derive(Debug, Clone)]
 pub struct AdvancedModeConfig {
-    /// Enable GPU acceleration
+    /// Without effect: the right-hand side is a Rust closure, which runs on the CPU
     pub enable_gpu: bool,
     /// Enable memory optimization
     pub enable_memory_optimization: bool,
@@ -111,20 +108,9 @@ impl<
     > AdvancedModeCoordinator<F>
 {
     /// Create a new Advanced mode coordinator
-    pub fn new(config: AdvancedModeConfig) -> IntegrateResult<Self> {
-        let gpu_accelerator = if config.enable_gpu {
-            // Try to create GPU accelerator, fallback to CPU mode if GPU not available
-            match AdvancedGPUAccelerator::new() {
-                Ok(accelerator) => Arc::new(Mutex::new(accelerator)),
-                Err(_) => {
-                    // GPU not available, use CPU fallback mode
-                    Arc::new(Mutex::new(AdvancedGPUAccelerator::new_with_cpu_fallback()?))
-                }
-            }
-        } else {
-            // Create a CPU fallback accelerator for interface consistency
-            Arc::new(Mutex::new(AdvancedGPUAccelerator::new_with_cpu_fallback()?))
-        };
+    pub fn new(mut config: AdvancedModeConfig) -> IntegrateResult<Self> {
+        // The right-hand side is a Rust closure, which no GPU kernel can evaluate.
+        config.enable_gpu = false;
 
         let memory_optimizer = Arc::new(Mutex::new(AdvancedMemoryOptimizer::new()?));
         let simd_accelerator = Arc::new(Mutex::new(AdvancedSimdAccelerator::new()?));
@@ -138,7 +124,6 @@ impl<
         };
 
         Ok(AdvancedModeCoordinator {
-            gpu_accelerator,
             memory_optimizer,
             simd_accelerator,
             adaptive_optimizer,
@@ -165,23 +150,11 @@ impl<
             optimizations_applied.push("Memory hierarchy optimization".to_string());
         }
 
-        // Step 2: Choose acceleration method based on problem size and configuration
-        let solution = if self.config.enable_gpu && y.len() > 1000 {
-            // Use GPU acceleration for large problems
-            let gpu_accelerator = self.gpu_accelerator.lock().expect("Operation failed");
-            let result = gpu_accelerator.advanced_rk4_step(t, y, h, f)?;
-            optimizations_applied.push("GPU advanced-acceleration".to_string());
-            result
-        } else if self.config.enable_simd {
-            // Use SIMD acceleration for smaller problems
-            let simd_accelerator = self.simd_accelerator.lock().expect("Operation failed");
-            let result = simd_accelerator.advanced_rk4_vectorized(t, y, h, f)?;
+        // Step 2: Integration with or without SIMD
+        let solution = self.rk4_step(t, y, h, &f)?;
+        if self.config.enable_simd {
             optimizations_applied.push("SIMD vectorization".to_string());
-            result
-        } else {
-            // Fallback to standard implementation
-            self.standard_rk4_step(t, y, h, f)?
-        };
+        }
 
         // Step 3: Real-time adaptation
         if self.config.enable_adaptive_optimization {
@@ -197,7 +170,7 @@ impl<
             performance_metrics: AdvancedModeMetrics {
                 execution_time,
                 peak_memory_usage: self.estimate_memory_usage(y.len()),
-                gpu_utilization: if self.config.enable_gpu { 85.0 } else { 0.0 },
+                gpu_utilization: 0.0,
                 simd_efficiency: if self.config.enable_simd { 92.0 } else { 0.0 },
                 cache_hit_rate: 0.95,
                 throughput: y.len() as f64 / execution_time.as_secs_f64(),
@@ -206,7 +179,10 @@ impl<
         })
     }
 
-    /// Perform neural RL-enhanced adaptive integration with intelligent step control
+    /// Integrate from t to t + h with step size control
+    ///
+    /// With `enable_neural_rl`, the controller proposes the first step. The error estimate decides
+    /// about all steps.
     pub fn neural_rl_adaptive_integration(
         &self,
         t: F,
@@ -228,7 +204,7 @@ impl<
         }
 
         // Use neural RL for step size prediction if enabled
-        let (solution, final_step_size) = if self.config.enable_neural_rl {
+        let solution = if self.config.enable_neural_rl {
             let neural_rl_controller = self.neural_rl_controller.lock().expect("Operation failed");
 
             // Initialize neural RL if not already done
@@ -259,18 +235,7 @@ impl<
 
             let predicted_step = step_prediction.predictedstep;
 
-            // Use the predicted step size for integration
-            let solution = if self.config.enable_gpu && y.len() > 500 {
-                let gpu_accelerator = self.gpu_accelerator.lock().expect("Operation failed");
-                let (result, new_h, accepted) =
-                    gpu_accelerator.advanced_adaptive_step(t, y, predicted_step, rtol, atol, f)?;
-                result
-            } else if self.config.enable_simd {
-                let simd_accelerator = self.simd_accelerator.lock().expect("Operation failed");
-                simd_accelerator.advanced_rk4_vectorized(t, y, predicted_step, f)?
-            } else {
-                self.standard_rk4_step(t, y, predicted_step, f)?
-            };
+            let solution = self.integrate_interval(t, y, h, predicted_step, [rtol, atol], &f)?;
 
             // Train the neural RL agent based on the result
             let reward = self.calculate_rl_reward(&solution, rtol, &start_time.elapsed())?;
@@ -286,38 +251,9 @@ impl<
             )?;
 
             optimizations_applied.push("Neural RL step size prediction".to_string());
-            (solution, predicted_step)
+            solution
         } else {
-            // Intelligent adaptive integration with workload optimization
-            let solution = if self.config.enable_gpu && y.len() > 500 {
-                let gpu_accelerator = self.gpu_accelerator.lock().expect("Operation failed");
-
-                // Estimate problem complexity for optimal GPU utilization
-                let problem_complexity = self.estimate_problem_complexity(y, h)?;
-                let _optimal_batch_size =
-                    self.calculate_optimal_batch_size(y.len(), problem_complexity);
-
-                // Use GPU advanced-acceleration for large systems
-                let (result, new_h, accepted) =
-                    gpu_accelerator.advanced_adaptive_step(t, y, h, rtol, atol, f)?;
-                if y.len() > 2000 {
-                    optimizations_applied
-                        .push("GPU advanced-acceleration (large scale)".to_string());
-                } else {
-                    optimizations_applied.push("GPU advanced-acceleration".to_string());
-                }
-                result
-            } else if self.config.enable_simd && y.len() > 64 {
-                // Use SIMD acceleration for medium-sized problems
-                let simd_accelerator = self.simd_accelerator.lock().expect("Operation failed");
-                let result = simd_accelerator.advanced_rk4_vectorized(t, y, h, f)?;
-                optimizations_applied.push("SIMD advanced-acceleration".to_string());
-                result
-            } else {
-                // Standard fallback
-                self.standard_rk4_step(t, y, h, f)?
-            };
-            (solution, h)
+            self.integrate_interval(t, y, h, h, [rtol, atol], &f)?
         };
 
         let execution_time = start_time.elapsed();
@@ -327,7 +263,7 @@ impl<
             performance_metrics: AdvancedModeMetrics {
                 execution_time,
                 peak_memory_usage: self.estimate_memory_usage(y.len()),
-                gpu_utilization: if self.config.enable_gpu { 85.0 } else { 0.0 },
+                gpu_utilization: 0.0,
                 simd_efficiency: if self.config.enable_simd { 90.0 } else { 0.0 },
                 cache_hit_rate: 0.95,
                 throughput: y.len() as f64 / execution_time.as_secs_f64(),
@@ -336,7 +272,7 @@ impl<
         })
     }
 
-    /// Perform advanced-optimized adaptive step size integration
+    /// Integrate from t to t + h with step size control
     pub fn advanced_adaptive_integration(
         &self,
         t: F,
@@ -356,23 +292,10 @@ impl<
             optimizations_applied.push("Adaptive memory optimization".to_string());
         }
 
-        // Use GPU acceleration for adaptive stepping if available
-        let (solution, new_h, accepted) = if self.config.enable_gpu && y.len() > 500 {
-            let gpu_accelerator = self.gpu_accelerator.lock().expect("Operation failed");
-            let result = gpu_accelerator.advanced_adaptive_step(t, y, h, rtol, atol, f)?;
-            optimizations_applied.push("GPU adaptive stepping".to_string());
-            result
-        } else {
-            // Fallback to SIMD or standard implementation
-            let solution = if self.config.enable_simd {
-                let simd_accelerator = self.simd_accelerator.lock().expect("Operation failed");
-                optimizations_applied.push("SIMD adaptive stepping".to_string());
-                simd_accelerator.advanced_rk4_vectorized(t, y, h, f)?
-            } else {
-                self.standard_rk4_step(t, y, h, f)?
-            };
-            (solution, h, true)
-        };
+        let solution = self.integrate_interval(t, y, h, h, [rtol, atol], &f)?;
+        if self.config.enable_simd {
+            optimizations_applied.push("SIMD adaptive stepping".to_string());
+        }
 
         let execution_time = start_time.elapsed();
 
@@ -381,7 +304,7 @@ impl<
             performance_metrics: AdvancedModeMetrics {
                 execution_time,
                 peak_memory_usage: self.estimate_memory_usage(y.len()),
-                gpu_utilization: if self.config.enable_gpu { 80.0 } else { 0.0 },
+                gpu_utilization: 0.0,
                 simd_efficiency: if self.config.enable_simd { 88.0 } else { 0.0 },
                 cache_hit_rate: 0.93,
                 throughput: y.len() as f64 / execution_time.as_secs_f64(),
@@ -506,24 +429,6 @@ impl<
     pub fn detect_performance_anomalies(&self) -> IntegrateResult<Vec<PerformanceAnomaly>> {
         let mut anomalies = Vec::new();
 
-        // Check GPU utilization anomalies
-        if self.config.enable_gpu {
-            let gpu_accelerator = self.gpu_accelerator.lock().expect("Operation failed");
-            let gpu_metrics = self.get_gpu_metrics(&*gpu_accelerator)?;
-
-            if gpu_metrics.utilization < 0.3 && gpu_metrics.expected_utilization > 0.7 {
-                anomalies.push(PerformanceAnomaly {
-                    anomaly_type: AnomalyType::LowGpuUtilization,
-                    severity: AnomalySeverity::Medium,
-                    description: "GPU utilization significantly below expected".to_string(),
-                    suggested_action:
-                        "Check for memory bottlenecks or suboptimal kernel configuration"
-                            .to_string(),
-                    detected_at: std::time::Instant::now(),
-                });
-            }
-        }
-
         // Check memory pressure anomalies
         if self.config.enable_memory_optimization {
             let memory_optimizer = self.memory_optimizer.lock().expect("Operation failed");
@@ -580,7 +485,7 @@ impl<
     fn analyze_hardware_utilization(&self) -> IntegrateResult<HardwareUtilization> {
         Ok(HardwareUtilization {
             cpu_utilization: 75.0,
-            gpu_utilization: if self.config.enable_gpu { 85.0 } else { 0.0 },
+            gpu_utilization: 0.0,
             memory_utilization: 60.0,
             cache_hit_rates: CacheHitRates {
                 l1_hit_rate: 0.95,
@@ -819,19 +724,6 @@ impl<
         Duration::from_millis(50)
     }
 
-    /// Get GPU-specific performance metrics
-    fn get_gpu_metrics(
-        &self,
-        _gpu_accelerator: &AdvancedGPUAccelerator<F>,
-    ) -> IntegrateResult<GpuMetrics> {
-        Ok(GpuMetrics {
-            utilization: 0.75,
-            expected_utilization: 0.85,
-            memory_bandwidth: 0.80,
-            kernel_efficiency: 0.90,
-        })
-    }
-
     /// Get memory-specific performance metrics
     fn get_memory_metrics(
         &self,
@@ -855,6 +747,85 @@ impl<
             instruction_efficiency: 0.85,
             alignment_efficiency: 0.90,
         })
+    }
+
+    fn rk4_step(
+        &self,
+        t: F,
+        y: &ArrayView1<F>,
+        h: F,
+        f: &impl Fn(F, &ArrayView1<F>) -> IntegrateResult<Array1<F>>,
+    ) -> IntegrateResult<Array1<F>> {
+        if self.config.enable_simd {
+            let simd_accelerator = self.simd_accelerator.lock().expect("Operation failed");
+            simd_accelerator.advanced_rk4_vectorized(t, y, h, f)
+        } else {
+            self.standard_rk4_step(t, y, h, f)
+        }
+    }
+
+    /// The solution at `t + h` with steps whose error, from the comparison with two steps of half
+    /// the size, is within the tolerances
+    fn integrate_interval(
+        &self,
+        t: F,
+        y: &ArrayView1<F>,
+        h: F,
+        first_step: F,
+        [rtol, atol]: [F; 2],
+        f: &impl Fn(F, &ArrayView1<F>) -> IntegrateResult<Array1<F>>,
+    ) -> IntegrateResult<Array1<F>> {
+        const MAX_STEPS: usize = 100_000;
+        let number = |x: f64| F::from_f64(x).unwrap_or_else(F::nan);
+        let end = t + h;
+        let mut y = y.to_owned();
+        let mut now = t;
+        let mut step = if first_step.abs() > F::zero() && first_step.abs() < h.abs() {
+            first_step.abs() * h.signum()
+        } else {
+            h
+        };
+        for _ in 0..MAX_STEPS {
+            let rest = end - now;
+            if rest == F::zero() {
+                return Ok(y);
+            }
+            let is_last = step.abs() >= rest.abs() * number(1.0 - 1e-10);
+            let size = if is_last { rest } else { step };
+            let half = size * number(0.5);
+            let whole = self.rk4_step(now, &y.view(), size, f)?;
+            let middle = self.rk4_step(now, &y.view(), half, f)?;
+            let fine = self.rk4_step(now + half, &middle.view(), half, f)?;
+            let mut error = F::zero();
+            for ((a, b), old) in whole.iter().zip(&fine).zip(&y) {
+                let scale = atol + rtol * old.abs().max(b.abs());
+                let ratio = (*a - *b).abs() / (number(15.0) * scale);
+                // `max` would ignore NaN.
+                error = if ratio.is_finite() {
+                    error.max(ratio)
+                } else {
+                    F::infinity()
+                };
+            }
+            let factor = number(0.9) * error.max(number(1e-10)).powf(number(-0.2));
+            let factor = if factor.is_finite() {
+                factor
+            } else {
+                F::zero()
+            };
+            step = size * factor.max(number(0.1)).min(number(4.0));
+            if error <= F::one() {
+                y = fine;
+                now = if is_last { end } else { now + size };
+            } else if now + step == now {
+                return Err(IntegrateError::StepSizeTooSmall(format!(
+                    "No step at t = {now} meets the tolerances"
+                )));
+            }
+        }
+        Err(IntegrateError::ConvergenceError(format!(
+            "{MAX_STEPS} steps reached only t = {now}"
+        )))
     }
 
     /// Standard RK4 implementation as fallback
@@ -982,12 +953,6 @@ impl<
     /// Generate optimization recommendations
     fn generate_optimization_recommendations(&self) -> Vec<String> {
         let mut recommendations = Vec::new();
-
-        if !self.config.enable_gpu {
-            recommendations.push(
-                "Consider enabling GPU acceleration for problems > 1000 elements".to_string(),
-            );
-        }
 
         if !self.config.enable_simd {
             recommendations

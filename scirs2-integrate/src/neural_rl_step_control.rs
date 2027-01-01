@@ -180,18 +180,10 @@ pub struct RLPerformanceAnalytics {
 impl<F: IntegrateFloat + GpuDataType + Default> NeuralRLStepController<F> {
     /// Create a new neural RL step controller
     pub fn new() -> IntegrateResult<Self> {
-        #[cfg(test)]
+        // The networks are evaluated on the CPU; only `gpu_accelerated_training` needs more.
         let gpu_context = Arc::new(Mutex::new(
-            gpu::GpuContext::new(gpu::GpuBackend::Cpu).unwrap_or_else(|_| {
-                // Fallback to a minimal mock GPU context for tests
-                gpu::GpuContext::new(gpu::GpuBackend::Cpu).expect("Operation failed")
-            }),
-        ));
-
-        #[cfg(not(test))]
-        let gpu_context = Arc::new(Mutex::new(
-            gpu::GpuContext::new(gpu::GpuBackend::Cuda).map_err(|e| {
-                IntegrateError::ComputationError(format!("GPU context creation failed: {e:?}"))
+            gpu::GpuContext::new(gpu::GpuBackend::Cpu).map_err(|e| {
+                IntegrateError::ComputationError(format!("No context for the CPU: {e:?}"))
             })?,
         ));
 

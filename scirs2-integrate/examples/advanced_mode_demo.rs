@@ -39,23 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Create the Advanced mode coordinator
     println!("\n📊 Initializing Advanced mode coordinator...");
-    let coordinator = match AdvancedModeCoordinator::<f64>::new(config.clone()) {
-        Ok(coordinator) => coordinator,
-        Err(error) => {
-            println!("   No GPU can be used ({error}); going on without one");
-            let without_gpu = AdvancedModeConfig {
-                enable_gpu: false,
-                ..config
-            };
-            match AdvancedModeCoordinator::<f64>::new(without_gpu) {
-                Ok(coordinator) => coordinator,
-                Err(_) => {
-                    println!("   The coordinator needs a GPU, even with `enable_gpu: false`");
-                    return Ok(());
-                }
-            }
-        }
-    };
+    let coordinator = AdvancedModeCoordinator::<f64>::new(config)?;
     println!("✅ Advanced mode coordinator initialized successfully");
 
     // Set up a simple ODE problem: dy/dt = -0.5 * y (exponential decay)
