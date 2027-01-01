@@ -63,7 +63,7 @@ symbolic.wasm_is_identity("x + 1", "x - 1");        // "false"
 ### Prerequisites
 
 - Rust with the `wasm32-unknown-unknown` target: `rustup target add wasm32-unknown-unknown`
-- [`wasm-pack`](https://rustwasm.github.io/wasm-pack/): `cargo install wasm-pack`
+- [`wasm-pack`](https://wasm-bindgen.github.io/wasm-pack/): `cargo install wasm-pack`
 
 ### Build
 

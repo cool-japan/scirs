@@ -25,7 +25,7 @@ Complete guide for building, testing, and deploying SciRS2 WebAssembly bindings.
 
 2. **wasm-pack**
    ```bash
-   curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+   curl https://wasm-bindgen.github.io/wasm-pack/installer/init.sh -sSf | sh
    ```
 
 3. **Node.js** (18+)
@@ -492,8 +492,8 @@ const supportsThreads = typeof SharedArrayBuffer !== 'undefined';
 
 ## Resources
 
-- [wasm-bindgen documentation](https://rustwasm.github.io/wasm-bindgen/)
-- [wasm-pack documentation](https://rustwasm.github.io/wasm-pack/)
+- [wasm-bindgen documentation](https://wasm-bindgen.github.io/wasm-bindgen/)
+- [wasm-pack documentation](https://wasm-bindgen.github.io/wasm-pack/)
 - [WebAssembly MDN](https://developer.mozilla.org/en-US/docs/WebAssembly)
 - [Rust WASM Book](https://rustwasm.github.io/docs/book/)
 

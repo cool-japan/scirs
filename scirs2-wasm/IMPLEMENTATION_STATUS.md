@@ -345,8 +345,8 @@ To contribute to WASM support:
 
 ## 📚 Resources
 
-- [wasm-bindgen Book](https://rustwasm.github.io/wasm-bindgen/)
-- [wasm-pack Documentation](https://rustwasm.github.io/wasm-pack/)
+- [wasm-bindgen Book](https://wasm-bindgen.github.io/wasm-bindgen/)
+- [wasm-pack Documentation](https://wasm-bindgen.github.io/wasm-pack/)
 - [Rust WASM Book](https://rustwasm.github.io/docs/book/)
 - [WebAssembly Specification](https://webassembly.github.io/spec/)
 - [MDN WebAssembly](https://developer.mozilla.org/en-US/docs/WebAssembly)

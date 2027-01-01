@@ -200,7 +200,7 @@ console.log(uniform.to_nested_array(), scirs2.mean(normal));
 rustup target add wasm32-unknown-unknown
 
 # Install wasm-pack
-curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+curl https://wasm-bindgen.github.io/wasm-pack/installer/init.sh -sSf | sh
 
 # Build for bundlers (webpack, rollup, Vite)
 npm run build
