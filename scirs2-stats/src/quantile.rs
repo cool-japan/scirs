@@ -198,7 +198,8 @@ where
         QuantileInterpolation::ClosestObservation => n * p - half,
         QuantileInterpolation::Hazen => n * p + half,
         QuantileInterpolation::Weibull => (n + F::one()) * p,
-        QuantileInterpolation::Linear => (n - F::one()) * p + F::one(),
+        // m = 1 - p; the 1 is added to the index below, which spares a rounding.
+        QuantileInterpolation::Linear => (n - F::one()) * p,
         QuantileInterpolation::MedianUnbiased => (n + third) * p + third,
         QuantileInterpolation::NormalUnbiased => {
             (n + const_f64::<F>(0.25)) * p + const_f64::<F>(0.375)
@@ -235,6 +236,11 @@ where
     let at = |index: F| {
         let index = index.max(F::one()).to_usize().unwrap_or(usize::MAX);
         sorted[index.min(sorted.len()) - 1]
+    };
+    let j = if method == QuantileInterpolation::Linear {
+        j + F::one()
+    } else {
+        j
     };
     let (lower, upper) = (at(j), at(j + F::one()));
     // Zero weights and equal neighbours are skipped because the data may be
@@ -386,7 +392,7 @@ where
 /// let q = quintiles(&data.view(), QuantileInterpolation::Linear).expect("Test/example failed");
 /// assert_eq!(q[0], 2.8);  // 20th percentile
 /// assert_eq!(q[1], 4.6);  // 40th percentile
-/// assert_eq!(q[2], 6.4);  // 60th percentile
+/// assert!((q[2] - 6.4f64).abs() < 1e-14);  // 60th percentile (rounded, as numpy.quantile)
 /// assert_eq!(q[3], 8.2);  // 80th percentile
 /// ```
 #[allow(dead_code)]
