@@ -40,6 +40,12 @@ Results change wherever the old ones were wrong. SciPy 1.18, NumPy, mpmath and a
 - **scirs2-spatial**: `procrustes`, `HalfspaceIntersection` (`faces` has one polygon for each facet), `SphericalVoronoi`, and Boolean operations of polygons
 - **scirs2-metrics**: Wasserstein distances; Kullback-Leibler divergences are infinite where the definition says so
 - **scirs2-text**: `set_max_features` limits the features
+- **scirs2-autograd**: the linear algebra and layers of `integration`, which returned zeros or their input; `step` of SGD and Adam; offsets of `TensorView::slice`
+- **scirs2-core**: `DoubleDouble` (e, exp, ln, sin, cos), memory-mapped chunks and slices with several axes, compressed files with many blocks. `tensor_core_gemm` computes its product, on the CPU, and `GpuRng` is Philox4x32-10, on the CPU too
+- **scirs2-core**, **scirs2-stats**, **scirs2-cluster**, **scirs2-neural**: **invented measurements and results are gone.** Throughput, power and predictions that nobody measured are `None`, NaN or an error, `list_devices()` of scirs2-cluster is empty, and its k-means says that it ran on the CPU. `quantum_advanced` computes its results; teleportation and error correction are not implemented
+- **scirs2-io**: Harwell-Boeing files have their fixed-width format, and files of SciPy can be read. Elemental matrices and complex right-hand sides are an error
+- **scirs2-neural**: `softmax` along any axis, `GraphExecutor`, continual learning (EWC, GEM, LwF, PackNet, MAML), and reinforcement learning (SAC, PPO, TRPO, TD3, DQN, A2C and others) with true gradients. `RainbowDQN::update` is not implemented
+- **scirs2-series**: the LSTM, Transformer and N-BEATS forecasters are trained
 
 ### Added
 - **scirs2-stats**: `mann_whitney_u_exact`, `shapiro_wilk_with_scores` with `NormalScores::Exact`, `Uniform::new_closed`
