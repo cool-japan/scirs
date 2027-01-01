@@ -133,8 +133,9 @@ impl EnhancedCountVectorizer {
             .filter(|(_, count)| *count >= min_count && *count <= max_count)
             .collect();
 
-        // Sort by frequency and limit features if needed
-        filtered_tokens.sort_by_key(|item| std::cmp::Reverse(item.1));
+        // Sort by frequency and limit features if needed. Equally frequent tokens come in the
+        // order of their text, as that of the hash map differs from run to run.
+        filtered_tokens.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         if let Some(max_features) = self.max_features {
             filtered_tokens.truncate(max_features);

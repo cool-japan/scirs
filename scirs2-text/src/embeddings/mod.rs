@@ -96,10 +96,12 @@
 //! # let texts = vec!["the quick brown fox jumps over the lazy dog"];
 //! # model.train(&texts).expect("Training failed");
 //! // Save trained model
-//! model.save("my_model.w2v").expect("Failed to save model");
+//! let directory = tempfile::tempdir().expect("Failed to create directory");
+//! let path = directory.path().join("my_model.w2v");
+//! model.save(&path).expect("Failed to save model");
 //!
 //! // Load model
-//! let loaded_model = Word2Vec::load("my_model.w2v")
+//! let loaded_model = Word2Vec::load(&path)
 //!     .expect("Failed to load model");
 //! ```
 //!

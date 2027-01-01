@@ -494,6 +494,17 @@ mod tests {
     }
 
     #[test]
+    fn feature_selection_limits_the_features() {
+        let texts = ["red apple", "red cherry", "green apple red"];
+        for max_features in [1, 2, 3, 50] {
+            let mut preprocessor = MLTextPreprocessor::new(FeatureExtractionMode::TfIdf)
+                .with_feature_selection(max_features);
+            let features = preprocessor.fit_transform(&texts).expect("fit_transform");
+            assert_eq!(features.features.ncols(), max_features.min(4));
+        }
+    }
+
+    #[test]
     fn test_feature_extraction_modes() {
         let modes = vec![
             FeatureExtractionMode::BagOfWords,

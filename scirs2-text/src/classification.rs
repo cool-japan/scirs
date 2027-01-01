@@ -31,6 +31,8 @@ pub struct TextFeatureSelector {
     min_df: f64,
     /// Maximum document frequency (fraction or count)
     max_df: f64,
+    /// Maximum number of features
+    max_features: Option<usize>,
     /// Whether to use raw counts instead of fractions
     use_counts: bool,
     /// Selected feature indices
@@ -42,6 +44,7 @@ impl Default for TextFeatureSelector {
         Self {
             min_df: 0.0,
             max_df: 1.0,
+            max_features: None,
             use_counts: false,
             selected_features: None,
         }
@@ -76,9 +79,18 @@ impl TextFeatureSelector {
         Ok(self)
     }
 
-    /// Set maximum document frequency (alias for set_max_df)
-    pub fn set_max_features(self, maxfeatures: f64) -> Result<Self> {
-        self.set_max_df(maxfeatures)
+    /// Set the maximum number of features, a whole number from 1
+    ///
+    /// Of the features that pass the limits of the document frequency, those in the most
+    /// documents are kept, and the first ones of equally frequent features.
+    pub fn set_max_features(mut self, maxfeatures: f64) -> Result<Self> {
+        if !(maxfeatures >= 1.0 && maxfeatures.is_finite() && maxfeatures.fract() == 0.0) {
+            return Err(TextError::InvalidInput(format!(
+                "max_features must be a whole number from 1, got {maxfeatures}"
+            )));
+        }
+        self.max_features = Some(maxfeatures as usize);
+        Ok(self)
     }
 
     /// Set to use absolute counts instead of fractions
@@ -120,6 +132,12 @@ impl TextFeatureSelector {
             if df_f64 >= min_count && df_f64 <= max_count {
                 selected_features.push(idx);
             }
+        }
+
+        if let Some(max_features) = self.max_features {
+            selected_features.sort_by_key(|&idx| std::cmp::Reverse(document_frequencies[idx]));
+            selected_features.truncate(max_features);
+            selected_features.sort_unstable();
         }
 
         self.selected_features = Some(selected_features);
@@ -1354,6 +1372,31 @@ mod tests {
 
         let filtered = selector.fit_transform(&features).expect("Operation failed");
         assert_eq!(filtered.ncols(), 1);
+    }
+
+    #[test]
+    fn max_features_is_a_number_of_features() {
+        // Document frequencies 1, 4, 2, 3, 2
+        let features = scirs2_core::ndarray::array![
+            [0.0, 2.0, 1.0, 1.0, 0.0],
+            [0.0, 1.0, 1.0, 1.0, 9.0],
+            [5.0, 1.0, 0.0, 1.0, 9.0],
+            [0.0, 1.0, 0.0, 0.0, 0.0]
+        ];
+        let select = |selector: Result<TextFeatureSelector>| {
+            let mut selector = selector.expect("selector");
+            selector.fit(&features).expect("fit");
+            selector.get_selected_features().cloned().expect("selected")
+        };
+        let new = TextFeatureSelector::new;
+        assert_eq!(select(new().set_max_features(1.0)), [1]);
+        assert_eq!(select(new().set_max_features(3.0)), [1, 2, 3]);
+        assert_eq!(select(new().set_max_features(100.0)), [0, 1, 2, 3, 4]);
+        let with_limit = new().set_max_df(0.8).and_then(|s| s.set_max_features(2.0));
+        assert_eq!(select(with_limit), [2, 3]);
+        for wrong in [0.0, 0.5, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(new().set_max_features(wrong).is_err());
+        }
     }
 
     #[test]
