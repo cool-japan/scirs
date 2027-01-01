@@ -415,7 +415,7 @@ where
 }
 
 /// The element of the given rank, with NaN as the largest
-fn select_rank<T: Float>(window: &mut [T], rank: usize) -> T {
+pub(crate) fn select_rank<T: Float>(window: &mut [T], rank: usize) -> T {
     let (_, selected, _) = window.select_nth_unstable_by(rank, |a, b| {
         a.partial_cmp(b)
             .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
@@ -424,7 +424,7 @@ fn select_rank<T: Float>(window: &mut [T], rank: usize) -> T {
 }
 
 /// Rank of a percentile among `count` samples as in SciPy, which cuts off the fraction
-fn percentile_rank(percentile: f64, count: usize) -> usize {
+pub(crate) fn percentile_rank(percentile: f64, count: usize) -> usize {
     ((count as f64 * percentile / 100.0) as usize).min(count - 1)
 }
 

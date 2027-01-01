@@ -1,6 +1,6 @@
 //! Functions for creating and manipulating structuring elements
 
-use scirs2_core::ndarray::{Array, Dimension, IxDyn};
+use scirs2_core::ndarray::{Array, Dimension, IxDyn, Slice};
 
 use super::Connectivity;
 use crate::error::{NdimageError, NdimageResult};
@@ -41,109 +41,26 @@ pub fn generate_binary_structure(
     rank: usize,
     connectivity: Connectivity,
 ) -> NdimageResult<Array<bool, IxDyn>> {
-    // Validate inputs
     if rank == 0 {
         return Err(NdimageError::InvalidInput(
             "Rank must be greater than 0".into(),
         ));
     }
-
-    // Create a structure of shape (3, 3, ..., 3) with rank dimensions
-    let shape = vec![3; rank];
-    let mut structure = Array::<bool, IxDyn>::from_elem(IxDyn(&shape), false);
-
-    // Center indices (1, 1, ..., 1)
-    let center = vec![1; rank];
-
-    // Set the center element to true
-    structure[IxDyn(&center)] = true;
-
-    // For each dimension, create indices that are adjacent in that dimension
-    for dim in 0..rank {
-        let mut lower_idx = center.clone();
-        let mut upper_idx = center.clone();
-
-        lower_idx[dim] = 0;
-        upper_idx[dim] = 2;
-
-        // Set adjacent elements to true for face connectivity
-        structure[IxDyn(&lower_idx)] = true;
-        structure[IxDyn(&upper_idx)] = true;
-    }
-
-    // For FaceEdge and Full connectivity, add edges and vertices
-    if connectivity == Connectivity::FaceEdge || connectivity == Connectivity::Full {
-        // Recursively add all combinations of indices that differ by at most 1
-        // from the center in each dimension
-        let mut indices = vec![1; rank];
-        add_connected_indices(&mut structure, &mut indices, 0, connectivity);
-    }
-
-    Ok(structure)
+    // Along how many axes a connected element may differ from the center
+    let steps = match connectivity {
+        Connectivity::Face => 1,
+        Connectivity::FaceEdge => 2,
+        Connectivity::Full => rank,
+    };
+    Ok(Array::from_shape_fn(IxDyn(&vec![3; rank]), |position| {
+        (0..rank).filter(|&d| position[d] != 1).count() <= steps
+    }))
 }
 
-/// Recursively add connected indices to the structure
-#[allow(dead_code)]
-fn add_connected_indices(
-    structure: &mut Array<bool, IxDyn>,
-    indices: &mut Vec<usize>,
-    dim: usize,
-    connectivity: Connectivity,
-) {
-    if dim == indices.len() {
-        // Set the current indices to true
-        structure[IxDyn(indices)] = true;
-        return;
-    }
-
-    // Save the original value for this dimension
-    let orig_val = indices[dim];
-
-    // Try all possible values for this dimension (0, 1, 2)
-    for val in 0..3 {
-        indices[dim] = val;
-
-        // Check if this combination is valid based on connectivity
-        let center_dist = indices
-            .iter()
-            .enumerate()
-            .map(|(i, &idx)| {
-                if i == dim {
-                    0 // Don't count the current dimension
-                } else {
-                    match idx {
-                        0 | 2 => 1, // Distance from center (1)
-                        _ => 0,     // No distance (at center)
-                    }
-                }
-            })
-            .sum::<usize>();
-
-        let is_valid = match connectivity {
-            Connectivity::Face => {
-                // Only direct neighbors (at most one dimension can differ from center)
-                center_dist == 0
-            }
-            Connectivity::FaceEdge => {
-                // Neighbors and diagonal connections (at most two dimensions can differ)
-                center_dist <= 1
-            }
-            Connectivity::Full => {
-                // All elements within the 3x3x... cube
-                true
-            }
-        };
-
-        if is_valid {
-            add_connected_indices(structure, indices, dim + 1, connectivity);
-        }
-    }
-
-    // Restore the original value
-    indices[dim] = orig_val;
-}
-
-/// Iterate binary erosion or dilation until convergence
+/// Add a structuring element to itself
+///
+/// One dilation with the result equals `iterations` dilations with `structure`, which
+/// for 0 and 1 iterations comes back as it is.
 ///
 /// # Arguments
 ///
@@ -168,13 +85,38 @@ where
         ));
     }
 
-    if iterations == 0 {
+    if iterations < 2 {
         return Ok(structure.to_owned());
     }
 
-    // Placeholder implementation returning a copy of the input
-    // This will be implemented with proper iteration of the structure
-    Ok(structure.to_owned())
+    // The iterated element is the sum of `iterations` elements, which a flood by dilations
+    // would also reach; its box grows by `n - 1` on every iteration
+    let repeats = iterations - 1;
+    let mut shape = structure.raw_dim();
+    for n in shape.slice_mut() {
+        *n += repeats * n.saturating_sub(1);
+    }
+    let mut grown = Array::from_elem(shape, false);
+    for (mut target, &active) in grown
+        .slice_each_axis_mut(|axis| {
+            let n = structure.len_of(axis.axis);
+            let start = repeats * (n / 2);
+            Slice::from(start..start + n)
+        })
+        .iter_mut()
+        .zip(structure.iter())
+    {
+        *target = active;
+    }
+    super::binary_dilation(
+        &grown,
+        Some(structure),
+        Some(repeats),
+        None,
+        None,
+        None,
+        None,
+    )
 }
 
 /// Create a box structuring element of given size
@@ -206,7 +148,7 @@ pub fn box_structure(shape: &[usize]) -> NdimageResult<Array<bool, IxDyn>> {
     Ok(structure)
 }
 
-/// Create a disk structuring element
+/// Create a disk, or a ball in more than two dimensions, as structuring element
 ///
 /// # Arguments
 ///
@@ -219,7 +161,7 @@ pub fn box_structure(shape: &[usize]) -> NdimageResult<Array<bool, IxDyn>> {
 #[allow(dead_code)]
 pub fn disk_structure(radius: f64, dimension: Option<usize>) -> NdimageResult<Array<bool, IxDyn>> {
     // Validate inputs
-    if radius <= 0.0 {
+    if !radius.is_finite() || radius <= 0.0 {
         return Err(NdimageError::InvalidInput(
             "Radius must be greater than 0".into(),
         ));
@@ -232,63 +174,16 @@ pub fn disk_structure(radius: f64, dimension: Option<usize>) -> NdimageResult<Ar
         ));
     }
 
-    // Create a disk structure by checking if each position is within the _radius
-    let size = (2.0 * radius).round() as usize;
-    if size % 2 == 0 {
-        // Make it odd for symmetry
-        let size = size + 1;
-        let shape = vec![size; dim];
-        let center = (size - 1) as f64 / 2.0;
-
-        let mut structure = Array::<bool, IxDyn>::from_elem(IxDyn(&shape), false);
-
-        // For 2D case
-        if dim == 2 {
-            for i in 0..size {
-                for j in 0..size {
-                    let dx = i as f64 - center;
-                    let dy = j as f64 - center;
-                    let distance = (dx * dx + dy * dy).sqrt();
-                    if distance <= radius {
-                        structure[[i, j]] = true;
-                    }
-                }
-            }
-        } else {
-            // For higher dimensions, still create a simple box for now
-            let size = (2.0 * radius.ceil() + 1.0) as usize;
-            let shape = vec![size; dim];
-            return box_structure(&shape);
-        }
-
-        Ok(structure)
-    } else {
-        let shape = vec![size; dim];
-        let center = (size - 1) as f64 / 2.0;
-
-        let mut structure = Array::<bool, IxDyn>::from_elem(IxDyn(&shape), false);
-
-        // For 2D case
-        if dim == 2 {
-            for i in 0..size {
-                for j in 0..size {
-                    let dx = i as f64 - center;
-                    let dy = j as f64 - center;
-                    let distance = (dx * dx + dy * dy).sqrt();
-                    if distance <= radius {
-                        structure[[i, j]] = true;
-                    }
-                }
-            }
-        } else {
-            // For higher dimensions, still create a simple box for now
-            let size = (2.0 * radius.ceil() + 1.0) as usize;
-            let shape = vec![size; dim];
-            return box_structure(&shape);
-        }
-
-        Ok(structure)
-    }
+    let reach = radius.floor() as usize;
+    Ok(Array::from_shape_fn(
+        IxDyn(&vec![2 * reach + 1; dim]),
+        |position| {
+            let squared: f64 = (0..dim)
+                .map(|d| (position[d] as f64 - reach as f64).powi(2))
+                .sum();
+            squared.sqrt() <= radius
+        },
+    ))
 }
 
 /// Generate a binary structure for morphological operations (dynamic dimension version)

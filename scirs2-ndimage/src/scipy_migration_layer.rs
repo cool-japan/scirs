@@ -9,12 +9,6 @@ use scirs2_core::ndarray::{Array, ArrayView2, Ix2, Ix3};
 use scirs2_core::numeric::{Float, FromPrimitive};
 
 use crate::error::{NdimageError, NdimageResult};
-use crate::filters::{gaussian_filter as internal_gaussian_filter, BorderMode};
-use crate::interpolation::BoundaryMode;
-use crate::measurements::center_of_mass as internal_center_of_mass;
-use crate::morphology::{
-    binary_dilation as internal_binary_dilation, binary_erosion as internal_binary_erosion,
-};
 
 /// SciPy ndimage compatibility layer
 pub struct SciPyCompatLayer {
@@ -106,52 +100,33 @@ impl SciPyCompatLayer {
     where
         T: Float + FromPrimitive + Clone + Send + Sync,
     {
-        // Handle parameter conversion
-        let sigma_tuple = self.convert_sigma_param(sigma)?;
-        let boundary_mode = self.convert_mode_param(mode)?;
-
-        // Check for unsupported parameters
-        if order.is_some() && order != Some(OrderParam::Single(0)) {
-            self.add_warning(
-                "gaussian_filter",
-                "Non-zero order parameter not yet supported, using order=0",
-            );
-        }
-
-        if cval.is_some() && cval != Some(0.0) {
-            self.add_warning(
-                "gaussian_filter",
-                "Custom cval not fully supported, using default boundary handling",
-            );
-        }
-
-        if truncate.is_some() && truncate != Some(4.0) {
-            self.add_warning(
-                "gaussian_filter",
-                "Custom truncate parameter not supported, using default value",
-            );
-        }
-
-        // Convert input to f64 array and sigma tuple to single value
-        let input_f64 = input.mapv(|x| x.to_f64().unwrap_or(0.0)).to_owned();
-        let sigma_single = (sigma_tuple.0 + sigma_tuple.1) / 2.0; // Use average of sigma values
-
-        // Convert BoundaryMode to BorderMode
-        let border_mode = match boundary_mode {
-            BoundaryMode::Constant => BorderMode::Constant,
-            BoundaryMode::Reflect => BorderMode::Reflect,
-            BoundaryMode::Mirror => BorderMode::Mirror,
-            BoundaryMode::Wrap => BorderMode::Wrap,
-            BoundaryMode::Nearest => BorderMode::Nearest,
+        let (first, second) = self.convert_sigma_param(sigma)?;
+        let orders = match order {
+            None => [0, 0],
+            Some(OrderParam::Single(n)) => [n, n],
+            Some(OrderParam::Tuple(first, second)) => [first, second],
+            Some(OrderParam::Array(orders)) => match orders[..] {
+                [n] => [n, n],
+                [first, second] => [first, second],
+                _ => {
+                    return Err(NdimageError::InvalidInput(
+                        "Order must be scalar or 2-element array".to_string(),
+                    ))
+                }
+            },
         };
-
-        // Call internal implementation
-        let result_f64 =
-            internal_gaussian_filter(&input_f64, sigma_single, Some(border_mode), None)?;
-
-        // Convert back to original type
-        let result = result_f64.mapv(|x| T::from_f64(x).unwrap_or(T::zero()));
-        Ok(result)
+        let mode = mode.unwrap_or(&self.config.default_mode);
+        let mode = crate::scipy_compat::Mode::from_str(mode)?.to_filter_boundary_mode();
+        let input = input.mapv(|x| x.to_f64().unwrap_or(f64::NAN));
+        let result = crate::scipy_compat::gaussian_axes(
+            &input,
+            &[first, second],
+            &orders,
+            mode,
+            cval,
+            truncate.unwrap_or(4.0),
+        )?;
+        Ok(result.mapv(|x| T::from_f64(x).unwrap_or_else(T::nan)))
     }
 
     /// Median filter with SciPy-compatible interface
@@ -182,37 +157,16 @@ impl SciPyCompatLayer {
             + std::ops::DivAssign
             + 'static,
     {
-        let filter_size = self.convert_size_param(size, (3, 3))?;
-        let boundary_mode = self.convert_mode_param(mode)?;
-
-        if footprint.is_some() {
-            self.add_warning(
-                "median_filter",
-                "Custom footprint not yet supported, using rectangular window",
-            );
-        }
-
-        if origin.is_some() {
-            self.add_warning(
-                "median_filter",
-                "Origin parameter not supported, using center origin",
-            );
-        }
-
-        // Convert input to owned array and convert parameters
-        let input_owned = input.to_owned();
-        let size_slice = [filter_size.0, filter_size.1];
-
-        // Convert BoundaryMode to BorderMode
-        let border_mode = match boundary_mode {
-            BoundaryMode::Constant => BorderMode::Constant,
-            BoundaryMode::Reflect => BorderMode::Reflect,
-            BoundaryMode::Mirror => BorderMode::Mirror,
-            BoundaryMode::Wrap => BorderMode::Wrap,
-            BoundaryMode::Nearest => BorderMode::Nearest,
-        };
-
-        crate::filters::median_filter(&input_owned, &size_slice, Some(border_mode))
+        let size = self.convert_size_param(size, (3, 3))?;
+        crate::scipy_compat::generic_rank(
+            &input,
+            Some(&[size.0, size.1]),
+            footprint.as_ref(),
+            Some(mode.unwrap_or(&self.config.default_mode)),
+            cval.and_then(T::from_f64),
+            origin.map(convert_origin_param).transpose()?.as_deref(),
+            |count| count / 2,
+        )
     }
 
     /// Uniform filter with SciPy-compatible interface
@@ -241,30 +195,14 @@ impl SciPyCompatLayer {
             + std::ops::DivAssign
             + 'static,
     {
-        let filter_size = self.convert_size_param(size, (3, 3))?;
-        let boundary_mode = self.convert_mode_param(mode)?;
-
-        if origin.is_some() {
-            self.add_warning(
-                "uniform_filter",
-                "Origin parameter not supported, using center origin",
-            );
-        }
-
-        // Convert input to owned array and convert parameters
-        let input_owned = input.to_owned();
-        let size_slice = [filter_size.0, filter_size.1];
-
-        // Convert BoundaryMode to BorderMode
-        let border_mode = match boundary_mode {
-            BoundaryMode::Constant => BorderMode::Constant,
-            BoundaryMode::Reflect => BorderMode::Reflect,
-            BoundaryMode::Mirror => BorderMode::Mirror,
-            BoundaryMode::Wrap => BorderMode::Wrap,
-            BoundaryMode::Nearest => BorderMode::Nearest,
-        };
-
-        crate::filters::uniform_filter(&input_owned, &size_slice, Some(border_mode), None)
+        let size = self.convert_size_param(size, (3, 3))?;
+        crate::scipy_compat::uniform_filter(
+            &input,
+            vec![size.0, size.1],
+            Some(mode.unwrap_or(&self.config.default_mode)),
+            cval.and_then(T::from_f64),
+            origin.map(convert_origin_param).transpose()?,
+        )
     }
 }
 
@@ -291,67 +229,16 @@ impl SciPyCompatLayer {
     where
         T: Float + FromPrimitive + Clone + Send + Sync + PartialOrd,
     {
-        // Convert input to binary
-        let binary_input = self.convert_to_binary(input);
-
-        // Use default 3x3 cross structure if none provided
-        let default_structure = Array::from_shape_vec(
-            (3, 3),
-            vec![false, true, false, true, true, true, false, true, false],
+        crate::scipy_compat_layer::scipy_ndimage::binary_erosion(
+            self.convert_to_binary(input).view(),
+            structure,
+            iterations,
+            mask,
+            None,
+            border_value,
+            origin.map(convert_origin_param).transpose()?,
+            brute_force,
         )
-        .expect("Operation failed");
-
-        let structure_elem = match structure {
-            Some(s) => s.to_owned(),
-            None => default_structure,
-        };
-
-        if iterations.is_some() && iterations != Some(1) {
-            self.add_warning(
-                "binary_erosion",
-                "Multiple iterations not yet optimized, using single iteration",
-            );
-        }
-
-        if mask.is_some() {
-            self.add_warning("binary_erosion", "Mask parameter not yet supported");
-        }
-
-        if origin.is_some() {
-            self.add_warning("binary_erosion", "Origin parameter not supported");
-        }
-
-        if brute_force.is_some() {
-            self.add_warning(
-                "binary_erosion",
-                "brute_force parameter not supported, using optimized algorithm",
-            );
-        }
-
-        // Apply multiple iterations if requested
-        let mut result = internal_binary_erosion(
-            &binary_input,
-            Some(&structure_elem),
-            None,
-            None,
-            None,
-            None,
-            None,
-        )?;
-
-        for _ in 1..iterations.unwrap_or(1) {
-            result = internal_binary_erosion(
-                &result,
-                Some(&structure_elem),
-                None,
-                None,
-                None,
-                None,
-                None,
-            )?;
-        }
-
-        Ok(result)
     }
 
     /// Binary dilation with SciPy-compatible interface
@@ -375,54 +262,16 @@ impl SciPyCompatLayer {
     where
         T: Float + FromPrimitive + Clone + Send + Sync + PartialOrd,
     {
-        let binary_input = self.convert_to_binary(input);
-
-        let default_structure = Array::from_shape_vec(
-            (3, 3),
-            vec![false, true, false, true, true, true, false, true, false],
+        crate::scipy_compat_layer::scipy_ndimage::binary_dilation(
+            self.convert_to_binary(input).view(),
+            structure,
+            iterations,
+            mask,
+            None,
+            border_value,
+            origin.map(convert_origin_param).transpose()?,
+            brute_force,
         )
-        .expect("Operation failed");
-
-        let structure_elem = match structure {
-            Some(s) => s.to_owned(),
-            None => default_structure,
-        };
-
-        if iterations.is_some() && iterations != Some(1) {
-            self.add_warning(
-                "binary_dilation",
-                "Multiple iterations not yet optimized, using single iteration",
-            );
-        }
-
-        if mask.is_some() {
-            self.add_warning("binary_dilation", "Mask parameter not yet supported");
-        }
-
-        // Apply multiple iterations if requested
-        let mut result = internal_binary_dilation(
-            &binary_input,
-            Some(&structure_elem),
-            None,
-            None,
-            None,
-            None,
-            None,
-        )?;
-
-        for _ in 1..iterations.unwrap_or(1) {
-            result = internal_binary_dilation(
-                &result,
-                Some(&structure_elem),
-                None,
-                None,
-                None,
-                None,
-                None,
-            )?;
-        }
-
-        Ok(result)
     }
 
     /// Distance transform with SciPy-compatible interface
@@ -510,26 +359,31 @@ impl SciPyCompatLayer {
             + scirs2_core::numeric::NumAssign
             + 'static,
     {
-        if labels.is_some() {
-            self.add_warning("center_of_mass", "Labels parameter not yet fully supported");
-        }
-
-        if index.is_some() {
-            self.add_warning("center_of_mass", "Index parameter not yet supported");
-        }
-
-        let com = internal_center_of_mass(&input.to_owned())?;
-        // Convert Vec<T> to (f64, f64)
-        if com.len() >= 2 {
-            let com_tuple = (
-                com[0].to_f64().unwrap_or(0.0),
-                com[1].to_f64().unwrap_or(0.0),
-            );
-            Ok(CenterOfMassResult::Single(com_tuple))
-        } else {
-            Err(NdimageError::ComputationError(
+        let single = labels.is_none() || matches!(index, Some(IndexParam::Single(_)));
+        let index = index.map(|index| match index {
+            IndexParam::Single(label) => vec![label],
+            IndexParam::Array(labels) => labels,
+        });
+        let centers = crate::scipy_compat::center_of_mass(&input, labels.as_ref(), index)?;
+        let mut pairs = centers.into_iter().map(|center| match center[..] {
+            [row, column] => Ok((row, column)),
+            _ => Err(NdimageError::ComputationError(
                 "Center of mass computation failed".to_string(),
-            ))
+            )),
+        });
+        if single {
+            pairs
+                .next()
+                .unwrap_or_else(|| {
+                    Err(NdimageError::ComputationError(
+                        "Center of mass computation failed".to_string(),
+                    ))
+                })
+                .map(CenterOfMassResult::Single)
+        } else {
+            pairs
+                .collect::<NdimageResult<_>>()
+                .map(CenterOfMassResult::Multiple)
         }
     }
 
@@ -547,25 +401,10 @@ impl SciPyCompatLayer {
     where
         T: Float + FromPrimitive + Clone + Send + Sync + PartialOrd,
     {
-        let binary_input = self.convert_to_binary(input);
-
-        if structure.is_some() {
-            self.add_warning(
-                "label",
-                "Custom structure not yet supported, using default connectivity",
-            );
-        }
-
-        let (labeled, num_labels) = crate::morphology::label(
-            &binary_input,
-            None, // structure
-            None, // connectivity
-            None, // background
-        )?;
-
+        let (labels, count) = crate::scipy_compat::label(&input, structure.as_ref())?;
         Ok(LabelResult {
-            labeled_array: labeled.mapv(|v| v as i32),
-            num_features: num_labels as i32,
+            labeled_array: labels,
+            num_features: count as i32,
         })
     }
 }
@@ -613,29 +452,11 @@ impl SciPyCompatLayer {
         }
     }
 
-    fn convert_mode_param(&self, mode: Option<&str>) -> NdimageResult<BoundaryMode> {
-        let mode_str = mode.unwrap_or(&self.config.default_mode);
-        match mode_str {
-            "reflect" => Ok(BoundaryMode::Reflect),
-            "constant" => Ok(BoundaryMode::Constant),
-            "nearest" => Ok(BoundaryMode::Nearest),
-            "mirror" => Ok(BoundaryMode::Mirror),
-            "wrap" => Ok(BoundaryMode::Wrap),
-            _ => {
-                self.add_warning_const(
-                    "parameter_conversion",
-                    &format!("Unknown mode '{}', using default 'reflect'", mode_str),
-                );
-                Ok(BoundaryMode::Reflect)
-            }
-        }
-    }
-
     fn convert_to_binary<T>(&self, input: ArrayView2<T>) -> Array<bool, Ix2>
     where
         T: Float + FromPrimitive + PartialOrd,
     {
-        input.mapv(|x| x > T::zero())
+        input.mapv(|x| x != T::zero())
     }
 
     fn add_warning(&mut self, function: &str, message: &str) {
@@ -647,11 +468,19 @@ impl SciPyCompatLayer {
             });
         }
     }
+}
 
-    fn add_warning_const(&self, function: &str, message: &str) {
-        if self.config.show_warnings {
-            eprintln!("Warning in {}: {}", function, message);
-        }
+fn convert_origin_param(origin: OriginParam) -> NdimageResult<Vec<isize>> {
+    match origin {
+        OriginParam::Single(o) => Ok(vec![o, o]),
+        OriginParam::Tuple(first, second) => Ok(vec![first, second]),
+        OriginParam::Array(origin) => match origin[..] {
+            [o] => Ok(vec![o, o]),
+            [_, _] => Ok(origin),
+            _ => Err(NdimageError::InvalidInput(
+                "Origin must be scalar or 2-element array".to_string(),
+            )),
+        },
     }
 }
 
@@ -995,14 +824,7 @@ mod tests {
         let input = array![[1.0, 2.0], [3.0, 4.0]];
 
         // This should generate a warning for unsupported parameter
-        let _ = gaussian_filter(
-            input.view(),
-            SigmaParam::Single(1.0),
-            Some(OrderParam::Single(1)), // Non-zero order should warn
-            None,
-            None,
-            None,
-        );
+        let _ = distance_transform_edt(input.view(), None, None, Some(true));
 
         let warnings = get_migration_warnings();
         assert!(!warnings.is_empty());

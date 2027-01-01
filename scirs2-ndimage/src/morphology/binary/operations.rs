@@ -8,7 +8,11 @@ use scirs2_core::ndarray::{Array, Dimension};
 
 use super::dilation::binary_dilation;
 use super::erosion::binary_erosion;
+use scirs2_core::ndarray::IxDyn;
+
 use crate::error::{NdimageError, NdimageResult};
+use crate::morphology::element::{flood, Element};
+use crate::morphology::structuring::generate_binary_structure_dyn;
 
 /// Open an array using a structuring element
 ///
@@ -131,14 +135,43 @@ where
 #[allow(dead_code)]
 pub fn binary_fill_holes<D>(
     input: &Array<bool, D>,
-    _structure: Option<&Array<bool, D>>,
-    _origin: Option<&[isize]>,
+    structure: Option<&Array<bool, D>>,
+    origin: Option<&[isize]>,
 ) -> NdimageResult<Array<bool, D>>
 where
     D: Dimension + 'static,
 {
-    // Currently not fully implemented, return a copy of the input
-    Ok(input.clone())
+    if input.ndim() == 0 {
+        return Err(NdimageError::InvalidInput(
+            "Input array cannot be 0-dimensional".into(),
+        ));
+    }
+    let cross = || generate_binary_structure_dyn(input.ndim());
+    let element = Element::from_structure(structure, cross, input.ndim(), origin)?;
+    // What is not a hole is reached by dilations that start outside of the array and do not
+    // enter the objects
+    let steps = element.steps();
+    let shape = input.shape();
+    let solid: Vec<bool> = input.iter().copied().collect();
+    let seeds = scirs2_core::ndarray::indices(IxDyn(shape))
+        .into_iter()
+        .enumerate()
+        .filter(|(at, position)| {
+            !solid[*at]
+                && steps.iter().any(|step| {
+                    (0..shape.len()).any(|d| {
+                        let source = position[d] as isize - step[d];
+                        source < 0 || source >= shape[d] as isize
+                    })
+                })
+        })
+        .map(|(at, _)| at)
+        .collect();
+    let mut outside = vec![0; solid.len()];
+    flood(shape, &steps, seeds, |at| !solid[at], &mut outside, 1);
+    let filled = outside.into_iter().map(|o| o == 0).collect();
+    Array::from_shape_vec(input.raw_dim(), filled)
+        .map_err(|e| NdimageError::DimensionError(e.to_string()))
 }
 
 /// Apply a binary hit-or-miss transform to an array
@@ -193,401 +226,37 @@ pub fn binary_hit_or_miss<D>(
 where
     D: Dimension + 'static,
 {
-    // Handle different dimensions based on input
-    match input.ndim() {
-        1 => {
-            let input_1d = input
-                .clone()
-                .into_dimensionality::<scirs2_core::ndarray::Ix1>()
-                .map_err(|_| NdimageError::DimensionError("Failed to convert to 1D".to_string()))?;
-            let result_1d = binary_hit_or_miss_1d(
-                &input_1d,
-                structure1,
-                structure2,
-                mask,
-                border_value,
-                origin1,
-                origin2,
-            )?;
-            Ok(result_1d.into_dimensionality::<D>().map_err(|_| {
-                NdimageError::DimensionError("Failed to convert from 1D".to_string())
-            })?)
-        }
-        2 => {
-            let input_2d = input
-                .clone()
-                .into_dimensionality::<scirs2_core::ndarray::Ix2>()
-                .map_err(|_| NdimageError::DimensionError("Failed to convert to 2D".to_string()))?;
-            let result_2d = binary_hit_or_miss_2d(
-                &input_2d,
-                structure1,
-                structure2,
-                mask,
-                border_value,
-                origin1,
-                origin2,
-            )?;
-            Ok(result_2d.into_dimensionality::<D>().map_err(|_| {
-                NdimageError::DimensionError("Failed to convert from 2D".to_string())
-            })?)
-        }
-        _ => {
-            // N-D hit-or-miss: implemented via IxDyn brute-force
-            let input_dyn = input
-                .clone()
-                .into_dimensionality::<scirs2_core::ndarray::IxDyn>()
-                .map_err(|_| {
-                    NdimageError::DimensionError("Failed to convert to IxDyn".to_string())
-                })?;
-
-            // Build N-D foreground structure (default: cross with centre + face-neighbours)
-            let ndim = input.ndim();
-            let s1_dyn: scirs2_core::ndarray::Array<bool, scirs2_core::ndarray::IxDyn> =
-                if let Some(s) = structure1 {
-                    s.clone()
-                        .into_dimensionality::<scirs2_core::ndarray::IxDyn>()
-                        .map_err(|_| {
-                            NdimageError::DimensionError(
-                                "Failed to convert structure1 to IxDyn".to_string(),
-                            )
-                        })?
-                } else {
-                    // Default: 3^ndim array with centre and face-connected neighbours = True
-                    let side = vec![3usize; ndim];
-                    let mut cross = scirs2_core::ndarray::Array::from_elem(
-                        scirs2_core::ndarray::IxDyn(&side),
-                        false,
-                    );
-                    // Centre
-                    let center_idx: Vec<usize> = vec![1; ndim];
-                    cross[scirs2_core::ndarray::IxDyn(&center_idx)] = true;
-                    // Face neighbours: for each axis, ±1 from centre
-                    for ax in 0..ndim {
-                        let mut lo = center_idx.clone();
-                        lo[ax] = 0;
-                        cross[scirs2_core::ndarray::IxDyn(&lo)] = true;
-                        let mut hi = center_idx.clone();
-                        hi[ax] = 2;
-                        cross[scirs2_core::ndarray::IxDyn(&hi)] = true;
-                    }
-                    cross
-                };
-
-            let s2_dyn: scirs2_core::ndarray::Array<bool, scirs2_core::ndarray::IxDyn> =
-                if let Some(s) = structure2 {
-                    s.clone()
-                        .into_dimensionality::<scirs2_core::ndarray::IxDyn>()
-                        .map_err(|_| {
-                            NdimageError::DimensionError(
-                                "Failed to convert structure2 to IxDyn".to_string(),
-                            )
-                        })?
-                } else {
-                    // Complement of s1
-                    s1_dyn.mapv(|v| !v)
-                };
-
-            let border = border_value.unwrap_or(false);
-
-            // Centre offsets
-            let center1: Vec<isize> = if let Some(o) = origin1 {
-                o.to_vec()
-            } else {
-                s1_dyn.shape().iter().map(|&s| s as isize / 2).collect()
-            };
-            let center2: Vec<isize> = if let Some(o) = origin2 {
-                o.to_vec()
-            } else {
-                s2_dyn.shape().iter().map(|&s| s as isize / 2).collect()
-            };
-
-            let input_shape = input_dyn.shape().to_vec();
-            let mut result_dyn = scirs2_core::ndarray::Array::from_elem(
-                scirs2_core::ndarray::IxDyn(&input_shape),
-                false,
-            );
-
-            // Iterate over all positions using IxDyn indices
-            for out_idx in scirs2_core::ndarray::indices(scirs2_core::ndarray::IxDyn(&input_shape))
-            {
-                let pos: Vec<isize> = out_idx.slice().iter().map(|&x| x as isize).collect();
-
-                // Optionally check mask
-                if let Some(m) = mask {
-                    let m_dyn = m
-                        .clone()
-                        .into_dimensionality::<scirs2_core::ndarray::IxDyn>()
-                        .map_err(|_| {
-                            NdimageError::DimensionError(
-                                "Failed to convert mask to IxDyn".to_string(),
-                            )
-                        })?;
-                    if !m_dyn[out_idx.clone()] {
-                        continue;
-                    }
-                }
-
-                // Check foreground structure
-                let mut fg_hit = true;
-                'fg: for s_idx in scirs2_core::ndarray::indices(s1_dyn.raw_dim()) {
-                    if !s1_dyn[s_idx.clone()] {
-                        continue;
-                    }
-                    let src: Vec<isize> = s_idx
-                        .slice()
-                        .iter()
-                        .enumerate()
-                        .map(|(ax, &si)| pos[ax] + si as isize - center1[ax])
-                        .collect();
-                    let val = if src
-                        .iter()
-                        .enumerate()
-                        .all(|(ax, &c)| c >= 0 && c < input_shape[ax] as isize)
-                    {
-                        let idx_vec: Vec<usize> = src.iter().map(|&c| c as usize).collect();
-                        input_dyn[scirs2_core::ndarray::IxDyn(&idx_vec)]
-                    } else {
-                        border
-                    };
-                    if !val {
-                        fg_hit = false;
-                        break 'fg;
-                    }
-                }
-
-                // Check background structure (only if foreground hit)
-                let mut bg_miss = true;
-                if fg_hit {
-                    'bg: for s_idx in scirs2_core::ndarray::indices(s2_dyn.raw_dim()) {
-                        if !s2_dyn[s_idx.clone()] {
-                            continue;
-                        }
-                        let src: Vec<isize> = s_idx
-                            .slice()
-                            .iter()
-                            .enumerate()
-                            .map(|(ax, &si)| pos[ax] + si as isize - center2[ax])
-                            .collect();
-                        let val = if src
-                            .iter()
-                            .enumerate()
-                            .all(|(ax, &c)| c >= 0 && c < input_shape[ax] as isize)
-                        {
-                            let idx_vec: Vec<usize> = src.iter().map(|&c| c as usize).collect();
-                            input_dyn[scirs2_core::ndarray::IxDyn(&idx_vec)]
-                        } else {
-                            border
-                        };
-                        if val {
-                            bg_miss = false;
-                            break 'bg;
-                        }
-                    }
-                }
-
-                result_dyn[out_idx] = fg_hit && bg_miss;
-            }
-
-            result_dyn.into_dimensionality::<D>().map_err(|_| {
-                NdimageError::DimensionError("Failed to convert result from IxDyn".to_string())
-            })
-        }
+    let rank = input.ndim();
+    let first = match structure1 {
+        Some(structure) => structure.clone().into_dyn(),
+        None => generate_binary_structure_dyn(rank)?,
+    };
+    let second = match structure2 {
+        Some(structure) => structure.clone().into_dyn(),
+        None => first.mapv(|active| !active),
+    };
+    if first.ndim() != rank || second.ndim() != rank {
+        return Err(NdimageError::DimensionError(format!(
+            "Structures must have same rank as input (got {} and {} expected {rank})",
+            first.ndim(),
+            second.ndim()
+        )));
     }
-}
-
-/// Apply binary hit-or-miss transform to a 1D array
-#[allow(dead_code)]
-fn binary_hit_or_miss_1d<D>(
-    input: &Array<bool, scirs2_core::ndarray::Ix1>,
-    _structure1: Option<&Array<bool, D>>,
-    _structure2: Option<&Array<bool, D>>,
-    _mask: Option<&Array<bool, D>>,
-    _border_value: Option<bool>,
-    _origin1: Option<&[isize]>,
-    _origin2: Option<&[isize]>,
-) -> NdimageResult<Array<bool, scirs2_core::ndarray::Ix1>>
-where
-    D: Dimension + 'static,
-{
-    // For simplicity, not fully implemented for 1D yet
-    Ok(input.clone())
-}
-
-/// Apply binary hit-or-miss transform to a 2D array
-#[allow(dead_code)]
-fn binary_hit_or_miss_2d<D>(
-    input: &Array<bool, scirs2_core::ndarray::Ix2>,
-    structure1: Option<&Array<bool, D>>,
-    structure2: Option<&Array<bool, D>>,
-    mask: Option<&Array<bool, D>>,
-    border_value: Option<bool>,
-    origin1: Option<&[isize]>,
-    origin2: Option<&[isize]>,
-) -> NdimageResult<Array<bool, scirs2_core::ndarray::Ix2>>
-where
-    D: Dimension + 'static,
-{
-    use scirs2_core::ndarray::Array2;
-
-    let border = border_value.unwrap_or(false);
-    let (rows, cols) = input.dim();
-
-    // Default 2D cross structure if none provided
-    let default_structure1 = if let Some(s) = structure1 {
-        // Convert the provided structure to 2D
-        if s.ndim() != 2 {
-            return Err(NdimageError::DimensionError(
-                "Foreground structure must be 2D for 2D input".into(),
-            ));
+    let border_value = border_value.unwrap_or(false);
+    let hit = Element::new(first, origin1)?.all_equal(input, true, border_value)?;
+    let missed = Element::new(second, origin2)?.all_equal(input, false, border_value)?;
+    let mut result = hit;
+    result.zip_mut_with(&missed, |r, &m| *r &= m);
+    if let Some(mask) = mask {
+        if mask.shape() != input.shape() {
+            return Err(NdimageError::DimensionError(format!(
+                "Mask must have the shape of the input (got {:?} expected {:?})",
+                mask.shape(),
+                input.shape()
+            )));
         }
-        s.clone()
-            .into_dimensionality::<scirs2_core::ndarray::Ix2>()
-            .map_err(|_| {
-                NdimageError::DimensionError("Failed to convert structure to 2D".to_string())
-            })?
-    } else {
-        // Default 3x3 cross
-        let mut cross = Array2::from_elem((3, 3), false);
-        cross[[1, 0]] = true; // left
-        cross[[1, 1]] = true; // center
-        cross[[1, 2]] = true; // right
-        cross[[0, 1]] = true; // top
-        cross[[2, 1]] = true; // bottom
-        cross
-    };
-
-    // Background structure
-    let default_structure2 = if let Some(s) = structure2 {
-        if s.ndim() != 2 {
-            return Err(NdimageError::DimensionError(
-                "Background structure must be 2D for 2D input".into(),
-            ));
-        }
-        s.clone()
-            .into_dimensionality::<scirs2_core::ndarray::Ix2>()
-            .map_err(|_| {
-                NdimageError::DimensionError("Failed to convert structure to 2D".to_string())
-            })?
-    } else {
-        // Create complement of structure1
-        let mut complement = Array2::from_elem(default_structure1.raw_dim(), false);
-        for ((i, j), &val) in default_structure1.indexed_iter() {
-            complement[[i, j]] = !val;
-        }
-        complement
-    };
-
-    // Structure centers
-    let center1 = if let Some(orig) = origin1 {
-        if orig.len() != 2 {
-            return Err(NdimageError::InvalidInput(
-                "Origin must be 2D for 2D structure".into(),
-            ));
-        }
-        [orig[0], orig[1]]
-    } else {
-        [
-            default_structure1.nrows() as isize / 2,
-            default_structure1.ncols() as isize / 2,
-        ]
-    };
-
-    let center2 = if let Some(orig) = origin2 {
-        if orig.len() != 2 {
-            return Err(NdimageError::InvalidInput(
-                "Origin must be 2D for 2D structure".into(),
-            ));
-        }
-        [orig[0], orig[1]]
-    } else {
-        [
-            default_structure2.nrows() as isize / 2,
-            default_structure2.ncols() as isize / 2,
-        ]
-    };
-
-    // Create result array (initially all false)
-    let mut result = Array2::from_elem((rows, cols), false);
-
-    // Iterate through all positions in the input array
-    for i in 0..rows {
-        for j in 0..cols {
-            // Check mask
-            if let Some(m) = mask {
-                if m.ndim() != 2 {
-                    return Err(NdimageError::DimensionError(
-                        "Mask must be 2D for 2D input".into(),
-                    ));
-                }
-                let m_2d = m
-                    .clone()
-                    .into_dimensionality::<scirs2_core::ndarray::Ix2>()
-                    .map_err(|_| {
-                        NdimageError::DimensionError("Failed to convert mask to 2D".to_string())
-                    })?;
-                if !m_2d[[i, j]] {
-                    continue;
-                }
-            }
-
-            // Check if foreground structure "hits"
-            let mut foreground_hit = true;
-            for (si, sj) in scirs2_core::ndarray::indices(default_structure1.dim()) {
-                if !default_structure1[[si, sj]] {
-                    continue; // Skip false elements in structure
-                }
-
-                let input_i = i as isize + si as isize - center1[0];
-                let input_j = j as isize + sj as isize - center1[1];
-
-                let val = if input_i >= 0
-                    && input_i < rows as isize
-                    && input_j >= 0
-                    && input_j < cols as isize
-                {
-                    input[[input_i as usize, input_j as usize]]
-                } else {
-                    border
-                };
-
-                if !val {
-                    foreground_hit = false;
-                    break;
-                }
-            }
-
-            // Check if background structure "misses"
-            let mut background_miss = true;
-            if foreground_hit {
-                for (si, sj) in scirs2_core::ndarray::indices(default_structure2.dim()) {
-                    if !default_structure2[[si, sj]] {
-                        continue; // Skip false elements in structure
-                    }
-
-                    let input_i = i as isize + si as isize - center2[0];
-                    let input_j = j as isize + sj as isize - center2[1];
-
-                    let val = if input_i >= 0
-                        && input_i < rows as isize
-                        && input_j >= 0
-                        && input_j < cols as isize
-                    {
-                        input[[input_i as usize, input_j as usize]]
-                    } else {
-                        border
-                    };
-
-                    if val {
-                        background_miss = false;
-                        break;
-                    }
-                }
-            }
-
-            result[[i, j]] = foreground_hit && background_miss;
-        }
+        result.zip_mut_with(mask, |r, &m| *r &= m);
     }
-
     Ok(result)
 }
 

@@ -68,7 +68,7 @@ mod generic;
 mod median;
 mod memory_efficient;
 mod memory_efficient_v2;
-mod rank;
+pub(crate) mod rank;
 #[cfg(feature = "simd")]
 mod simd_enhanced_optimizations;
 #[cfg(feature = "simd")]

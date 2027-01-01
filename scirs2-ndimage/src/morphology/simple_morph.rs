@@ -44,8 +44,30 @@ use scirs2_core::ndarray::Array2;
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::Debug;
 
+use super::element::{full_box, Element};
 use crate::error::NdimageResult;
-use crate::utils::safe_f64_to_float;
+use crate::filters::BorderMode;
+
+/// A given value outside of the array, else the array reflected at its edges
+fn grey_border<T: Float>(border_value: Option<T>) -> (BorderMode, T) {
+    match border_value {
+        Some(value) => (BorderMode::Constant, value),
+        None => (BorderMode::Reflect, T::zero()),
+    }
+}
+
+/// The structure, or a box of three by three elements
+fn element_2d(
+    structure: Option<&Array2<bool>>,
+    origin: Option<&[isize; 2]>,
+) -> NdimageResult<Element> {
+    Element::from_structure(
+        structure,
+        || Ok(full_box(&[3, 3])),
+        2,
+        origin.map(|origin| origin.as_slice()),
+    )
+}
 
 /// Erode a 2D grayscale array using a structuring element
 ///
@@ -57,7 +79,7 @@ use crate::utils::safe_f64_to_float;
 /// * `input` - Input array
 /// * `structure` - Structuring element shape (if None, uses a 3x3 box)
 /// * `iterations` - Number of iterations to apply (if None, uses 1)
-/// * `border_value` - Value to use for pixels outside the image (if None, uses 0.0)
+/// * `border_value` - Value of the pixels outside the image (if None, the image is reflected at its edges)
 /// * `origin` - Origin of the structuring element (if None, uses the center)
 ///
 /// # Returns
@@ -72,92 +94,22 @@ pub fn grey_erosion_2d<T>(
     origin: Option<&[isize; 2]>,
 ) -> NdimageResult<Array2<T>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + 'static,
+    T: Float
+        + FromPrimitive
+        + Debug
+        + std::ops::AddAssign
+        + std::ops::DivAssign
+        + Send
+        + Sync
+        + 'static,
 {
-    // Default parameter values
-    let iters = iterations.unwrap_or(1);
-    let border_val =
-        border_value.unwrap_or_else(|| safe_f64_to_float::<T>(0.0).unwrap_or_else(|_| T::zero()));
-
-    // Create default structure if none is provided (3x3 box)
-    let default_structure = Array2::from_elem((3, 3), true);
-    let struct_elem = structure.unwrap_or(&default_structure);
-
-    // Calculate origin if not provided (center of the structure)
-    let default_origin = [
-        (struct_elem.shape()[0] / 2) as isize,
-        (struct_elem.shape()[1] / 2) as isize,
-    ];
-    let struct_origin = origin.unwrap_or(&default_origin);
-
-    // Get input dimensions
-    let (height, width) = input.dim();
-
-    // Get structure dimensions
-    let (s_height, s_width) = struct_elem.dim();
-
-    // Prepare the result array (initially a copy of the input)
-    let mut result = input.to_owned();
-
-    // Apply erosion the specified number of times
-    for _ in 0..iters {
-        let prev = result.clone();
-        let mut temp = Array2::from_elem(
-            (height, width),
-            safe_f64_to_float::<T>(0.0).unwrap_or_else(|_| T::zero()),
-        );
-
-        // Process each pixel in the array
-        for i in 0..height {
-            for j in 0..width {
-                // Start with infinity to find minimum
-                let mut min_val = T::infinity();
-
-                // Apply the structuring element
-                for si in 0..s_height {
-                    for sj in 0..s_width {
-                        // Skip false values in structure
-                        if !struct_elem[[si, sj]] {
-                            continue;
-                        }
-
-                        // Calculate corresponding position in input
-                        let ni = i as isize + (si as isize - struct_origin[0]);
-                        let nj = j as isize + (sj as isize - struct_origin[1]);
-
-                        // Get _value (with border handling)
-                        let val =
-                            if ni >= 0 && ni < height as isize && nj >= 0 && nj < width as isize {
-                                // In bounds - get _value directly
-                                prev[[ni as usize, nj as usize]]
-                            } else {
-                                // Outside bounds - use proper border handling
-                                // For simplicity, we'll use a Reflect border mode
-                                // Reflect at the border
-                                let ri =
-                                    ni.abs().min(2 * (height as isize) - ni.abs() - 2) as usize;
-                                let rj = nj.abs().min(2 * (width as isize) - nj.abs() - 2) as usize;
-                                prev[[ri, rj]]
-                            };
-
-                        // Update minimum
-                        min_val = min_val.min(val);
-                    }
-                }
-
-                // If no valid values were found (should not happen in normal cases)
-                if min_val.is_infinite() {
-                    min_val = border_val;
-                }
-
-                temp[[i, j]] = min_val;
-            }
-        }
-
-        result = temp;
+    let (mode, fill) = grey_border(border_value);
+    let element = element_2d(structure, origin)?;
+    let mut current = input.to_owned();
+    for _ in 0..iterations.unwrap_or(1) {
+        current = element.minimum(&current, mode, fill)?;
     }
-
-    Ok(result)
+    Ok(current)
 }
 
 /// Dilate a 2D grayscale array using a structuring element
@@ -170,7 +122,7 @@ where
 /// * `input` - Input array
 /// * `structure` - Structuring element shape (if None, uses a 3x3 box)
 /// * `iterations` - Number of iterations to apply (if None, uses 1)
-/// * `border_value` - Value to use for pixels outside the image (if None, uses 0.0)
+/// * `border_value` - Value of the pixels outside the image (if None, the image is reflected at its edges)
 /// * `origin` - Origin of the structuring element (if None, uses the center)
 ///
 /// # Returns
@@ -185,92 +137,22 @@ pub fn grey_dilation_2d<T>(
     origin: Option<&[isize; 2]>,
 ) -> NdimageResult<Array2<T>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + 'static,
+    T: Float
+        + FromPrimitive
+        + Debug
+        + std::ops::AddAssign
+        + std::ops::DivAssign
+        + Send
+        + Sync
+        + 'static,
 {
-    // Default parameter values
-    let iters = iterations.unwrap_or(1);
-    let border_val =
-        border_value.unwrap_or_else(|| safe_f64_to_float::<T>(0.0).unwrap_or_else(|_| T::zero()));
-
-    // Create default structure if none is provided (3x3 box)
-    let default_structure = Array2::from_elem((3, 3), true);
-    let struct_elem = structure.unwrap_or(&default_structure);
-
-    // Calculate origin if not provided (center of the structure)
-    let default_origin = [
-        (struct_elem.shape()[0] / 2) as isize,
-        (struct_elem.shape()[1] / 2) as isize,
-    ];
-    let struct_origin = origin.unwrap_or(&default_origin);
-
-    // Get input dimensions
-    let (height, width) = input.dim();
-
-    // Get structure dimensions
-    let (s_height, s_width) = struct_elem.dim();
-
-    // Prepare the result array (initially a copy of the input)
-    let mut result = input.to_owned();
-
-    // Apply dilation the specified number of times
-    for _ in 0..iters {
-        let prev = result.clone();
-        let mut temp = Array2::from_elem(
-            (height, width),
-            safe_f64_to_float::<T>(0.0).unwrap_or_else(|_| T::zero()),
-        );
-
-        // Process each pixel in the array
-        for i in 0..height {
-            for j in 0..width {
-                // Start with negative infinity to find maximum
-                let mut max_val = T::neg_infinity();
-
-                // Apply the structuring element
-                for si in 0..s_height {
-                    for sj in 0..s_width {
-                        // Skip false values in structure
-                        if !struct_elem[[si, sj]] {
-                            continue;
-                        }
-
-                        // For dilation, we reflect the structuring element
-                        let ni = i as isize - (si as isize - struct_origin[0]);
-                        let nj = j as isize - (sj as isize - struct_origin[1]);
-
-                        // Get _value (with border handling)
-                        let val =
-                            if ni >= 0 && ni < height as isize && nj >= 0 && nj < width as isize {
-                                // In bounds - get _value directly
-                                prev[[ni as usize, nj as usize]]
-                            } else {
-                                // Outside bounds - use proper border handling
-                                // For simplicity, we'll use a Reflect border mode
-                                // Reflect at the border
-                                let ri =
-                                    ni.abs().min(2 * (height as isize) - ni.abs() - 2) as usize;
-                                let rj = nj.abs().min(2 * (width as isize) - nj.abs() - 2) as usize;
-                                prev[[ri, rj]]
-                            };
-
-                        // Update maximum
-                        max_val = max_val.max(val);
-                    }
-                }
-
-                // If no valid values were found (should not happen in normal cases)
-                if max_val.is_infinite() && max_val.is_sign_negative() {
-                    max_val = border_val;
-                }
-
-                temp[[i, j]] = max_val;
-            }
-        }
-
-        result = temp;
+    let (mode, fill) = grey_border(border_value);
+    let element = element_2d(structure, origin)?.reflected();
+    let mut current = input.to_owned();
+    for _ in 0..iterations.unwrap_or(1) {
+        current = element.maximum(&current, mode, fill)?;
     }
-
-    Ok(result)
+    Ok(current)
 }
 
 /// Open a 2D grayscale array using a structuring element
@@ -284,7 +166,7 @@ where
 /// * `input` - Input array
 /// * `structure` - Structuring element shape (if None, uses a 3x3 box)
 /// * `iterations` - Number of iterations to apply (if None, uses 1)
-/// * `border_value` - Value to use for pixels outside the image (if None, uses 0.0)
+/// * `border_value` - Value of the pixels outside the image (if None, the image is reflected at its edges)
 /// * `origin` - Origin of the structuring element (if None, uses the center)
 ///
 /// # Returns
@@ -299,7 +181,14 @@ pub fn grey_opening_2d<T>(
     origin: Option<&[isize; 2]>,
 ) -> NdimageResult<Array2<T>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + 'static,
+    T: Float
+        + FromPrimitive
+        + Debug
+        + std::ops::AddAssign
+        + std::ops::DivAssign
+        + Send
+        + Sync
+        + 'static,
 {
     // Apply erosion first
     let eroded = grey_erosion_2d(input, structure, iterations, border_value, origin)?;
@@ -319,7 +208,7 @@ where
 /// * `input` - Input array
 /// * `structure` - Structuring element shape (if None, uses a 3x3 box)
 /// * `iterations` - Number of iterations to apply (if None, uses 1)
-/// * `border_value` - Value to use for pixels outside the image (if None, uses 0.0)
+/// * `border_value` - Value of the pixels outside the image (if None, the image is reflected at its edges)
 /// * `origin` - Origin of the structuring element (if None, uses the center)
 ///
 /// # Returns
@@ -334,7 +223,14 @@ pub fn grey_closing_2d<T>(
     origin: Option<&[isize; 2]>,
 ) -> NdimageResult<Array2<T>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + 'static,
+    T: Float
+        + FromPrimitive
+        + Debug
+        + std::ops::AddAssign
+        + std::ops::DivAssign
+        + Send
+        + Sync
+        + 'static,
 {
     // Apply dilation first
     let dilated = grey_dilation_2d(input, structure, iterations, border_value, origin)?;
@@ -354,7 +250,7 @@ where
 /// * `input` - Input array
 /// * `structure` - Structuring element shape (if None, uses a 3x3 box)
 /// * `iterations` - Number of iterations to apply (if None, uses 1)
-/// * `border_value` - Value to use for pixels outside the image (if None, uses 0.0)
+/// * `border_value` - Value of the pixels outside the image (if None, the image is reflected at its edges)
 /// * `origin` - Origin of the structuring element (if None, uses the center)
 ///
 /// # Returns
@@ -369,17 +265,21 @@ pub fn morphological_gradient_2d<T>(
     origin: Option<&[isize; 2]>,
 ) -> NdimageResult<Array2<T>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + 'static,
+    T: Float
+        + FromPrimitive
+        + Debug
+        + std::ops::AddAssign
+        + std::ops::DivAssign
+        + Send
+        + Sync
+        + 'static,
 {
     // Apply dilation and erosion
     let dilated = grey_dilation_2d(input, structure, iterations, border_value, origin)?;
     let eroded = grey_erosion_2d(input, structure, iterations, border_value, origin)?;
 
     // Calculate gradient as the difference between dilation and erosion
-    let mut result = Array2::from_elem(
-        input.dim(),
-        safe_f64_to_float::<T>(0.0).unwrap_or_else(|_| T::zero()),
-    );
+    let mut result = Array2::zeros(input.dim());
 
     for i in 0..input.shape()[0] {
         for j in 0..input.shape()[1] {
@@ -401,7 +301,7 @@ where
 /// * `input` - Input array
 /// * `structure` - Structuring element shape (if None, uses a 3x3 box)
 /// * `iterations` - Number of iterations to apply (if None, uses 1)
-/// * `border_value` - Value to use for pixels outside the image (if None, uses 0.0)
+/// * `border_value` - Value of the pixels outside the image (if None, the image is reflected at its edges)
 /// * `origin` - Origin of the structuring element (if None, uses the center)
 ///
 /// # Returns
@@ -416,16 +316,20 @@ pub fn white_tophat_2d<T>(
     origin: Option<&[isize; 2]>,
 ) -> NdimageResult<Array2<T>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + 'static,
+    T: Float
+        + FromPrimitive
+        + Debug
+        + std::ops::AddAssign
+        + std::ops::DivAssign
+        + Send
+        + Sync
+        + 'static,
 {
     // Apply opening
     let opened = grey_opening_2d(input, structure, iterations, border_value, origin)?;
 
     // Calculate white tophat as input - opened
-    let mut result = Array2::from_elem(
-        input.dim(),
-        safe_f64_to_float::<T>(0.0).unwrap_or_else(|_| T::zero()),
-    );
+    let mut result = Array2::zeros(input.dim());
 
     for i in 0..input.shape()[0] {
         for j in 0..input.shape()[1] {
@@ -447,7 +351,7 @@ where
 /// * `input` - Input array
 /// * `structure` - Structuring element shape (if None, uses a 3x3 box)
 /// * `iterations` - Number of iterations to apply (if None, uses 1)
-/// * `border_value` - Value to use for pixels outside the image (if None, uses 0.0)
+/// * `border_value` - Value of the pixels outside the image (if None, the image is reflected at its edges)
 /// * `origin` - Origin of the structuring element (if None, uses the center)
 ///
 /// # Returns
@@ -462,16 +366,20 @@ pub fn black_tophat_2d<T>(
     origin: Option<&[isize; 2]>,
 ) -> NdimageResult<Array2<T>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + 'static,
+    T: Float
+        + FromPrimitive
+        + Debug
+        + std::ops::AddAssign
+        + std::ops::DivAssign
+        + Send
+        + Sync
+        + 'static,
 {
     // Apply closing
     let closed = grey_closing_2d(input, structure, iterations, border_value, origin)?;
 
     // Calculate black tophat as closed - input
-    let mut result = Array2::from_elem(
-        input.dim(),
-        safe_f64_to_float::<T>(0.0).unwrap_or_else(|_| T::zero()),
-    );
+    let mut result = Array2::zeros(input.dim());
 
     for i in 0..input.shape()[0] {
         for j in 0..input.shape()[1] {
@@ -505,76 +413,15 @@ pub fn binary_erosion_2d(
     border_value: Option<bool>,
     origin: Option<&[isize; 2]>,
 ) -> NdimageResult<Array2<bool>> {
-    // Default parameter values
-    let iters = iterations.unwrap_or(1);
-    let border_val = border_value.unwrap_or(false);
-
-    // Create default structure if none is provided (3x3 box)
-    let default_structure = Array2::from_elem((3, 3), true);
-    let struct_elem = structure.unwrap_or(&default_structure);
-
-    // Calculate origin if not provided (center of the structure)
-    let default_origin = [
-        (struct_elem.shape()[0] / 2) as isize,
-        (struct_elem.shape()[1] / 2) as isize,
-    ];
-    let struct_origin = origin.unwrap_or(&default_origin);
-
-    // Get input dimensions
-    let (height, width) = input.dim();
-
-    // Get structure dimensions
-    let (s_height, s_width) = struct_elem.dim();
-
-    // Prepare the result array (initially a copy of the input)
-    let mut result = input.to_owned();
-
-    // Apply erosion the specified number of times
-    for _ in 0..iters {
-        let prev = result.clone();
-        let mut temp = Array2::from_elem((height, width), false);
-
-        // Process each pixel in the array
-        for i in 0..height {
-            for j in 0..width {
-                // Assume the structure fits until proven otherwise
-                let mut fits = true;
-
-                // Apply the structuring element
-                'outer: for si in 0..s_height {
-                    for sj in 0..s_width {
-                        // Skip false values in structure
-                        if !struct_elem[[si, sj]] {
-                            continue;
-                        }
-
-                        // Calculate corresponding position in input
-                        let ni = i as isize + (si as isize - struct_origin[0]);
-                        let nj = j as isize + (sj as isize - struct_origin[1]);
-
-                        // Check if position is within bounds
-                        if ni < 0 || ni >= height as isize || nj < 0 || nj >= width as isize {
-                            // Outside bounds - use border _value
-                            if !border_val {
-                                fits = false;
-                                break 'outer;
-                            }
-                        } else if !prev[[ni as usize, nj as usize]] {
-                            // Position is within bounds but _value is false
-                            fits = false;
-                            break 'outer;
-                        }
-                    }
-                }
-
-                temp[[i, j]] = fits;
-            }
-        }
-
-        result = temp;
-    }
-
-    Ok(result)
+    super::binary_erosion(
+        input,
+        Some(structure.unwrap_or(&Array2::from_elem((3, 3), true))),
+        iterations,
+        None,
+        border_value,
+        origin.map(|origin| origin.as_slice()),
+        None,
+    )
 }
 
 /// Dilate a binary array using a structuring element
@@ -600,79 +447,15 @@ pub fn binary_dilation_2d(
     border_value: Option<bool>,
     origin: Option<&[isize; 2]>,
 ) -> NdimageResult<Array2<bool>> {
-    // Default parameter values
-    let iters = iterations.unwrap_or(1);
-    let border_val = border_value.unwrap_or(false);
-
-    // Create default structure if none is provided (3x3 box)
-    let default_structure = Array2::from_elem((3, 3), true);
-    let struct_elem = structure.unwrap_or(&default_structure);
-
-    // Calculate origin if not provided (center of the structure)
-    let default_origin = [
-        (struct_elem.shape()[0] / 2) as isize,
-        (struct_elem.shape()[1] / 2) as isize,
-    ];
-    let struct_origin = origin.unwrap_or(&default_origin);
-
-    // Get input dimensions
-    let (height, width) = input.dim();
-
-    // Get structure dimensions
-    let (s_height, s_width) = struct_elem.dim();
-
-    // Prepare the result array (initially a copy of the input)
-    let mut result = input.to_owned();
-
-    // Apply dilation the specified number of times
-    for _ in 0..iters {
-        let prev = result.clone();
-        let mut temp = Array2::from_elem((height, width), false);
-
-        // Process each pixel in the array
-        for i in 0..height {
-            for j in 0..width {
-                // Copy current _value first
-                temp[[i, j]] = prev[[i, j]];
-
-                // If already true, skip checking neighbors
-                if temp[[i, j]] {
-                    continue;
-                }
-
-                // Apply the structuring element
-                'outer: for si in 0..s_height {
-                    for sj in 0..s_width {
-                        // Skip false values in structure
-                        if !struct_elem[[si, sj]] {
-                            continue;
-                        }
-
-                        // For dilation, we reflect the structuring element
-                        let ni = i as isize - (si as isize - struct_origin[0]);
-                        let nj = j as isize - (sj as isize - struct_origin[1]);
-
-                        // Check if position is within bounds
-                        if ni < 0 || ni >= height as isize || nj < 0 || nj >= width as isize {
-                            // Outside bounds - use border _value
-                            if border_val {
-                                temp[[i, j]] = true;
-                                break 'outer;
-                            }
-                        } else if prev[[ni as usize, nj as usize]] {
-                            // Position is within bounds and _value is true
-                            temp[[i, j]] = true;
-                            break 'outer;
-                        }
-                    }
-                }
-            }
-        }
-
-        result = temp;
-    }
-
-    Ok(result)
+    super::binary_dilation(
+        input,
+        Some(structure.unwrap_or(&Array2::from_elem((3, 3), true))),
+        iterations,
+        None,
+        border_value,
+        origin.map(|origin| origin.as_slice()),
+        None,
+    )
 }
 
 /// Open a binary array using a structuring element

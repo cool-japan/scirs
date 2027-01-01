@@ -23,7 +23,7 @@ use crate::error::{NdimageError, NdimageResult};
 pub fn pad_array<T, D>(
     input: &Array<T, D>,
     pad_width: &[(usize, usize)],
-    _mode: &MorphBorderMode,
+    mode: &MorphBorderMode,
     value: T,
 ) -> NdimageResult<Array<T, D>>
 where
@@ -45,14 +45,7 @@ where
         )));
     }
 
-    // No padding needed - return copy of input
-    if pad_width.iter().all(|&(a, b)| a == 0 && b == 0) {
-        return Ok(input.to_owned());
-    }
-
-    // Placeholder implementation returning a copy of the input
-    // This will be properly implemented with padding logic
-    Ok(input.to_owned())
+    crate::filters::pad_array(input, pad_width, &(*mode).into(), Some(value))
 }
 
 /// Check if an array is a valid structuring element

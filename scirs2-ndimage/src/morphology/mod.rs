@@ -14,10 +14,8 @@
 //!    - For 1D arrays, the generic `binary_*` functions will automatically use optimized 1D implementations
 //!    - For 2D arrays, prefer the functions in the `simple_morph` module, like `binary_erosion_2d` and `grey_dilation_2d`
 //!
-//! 2. For n-dimensional arrays of arbitrary dimension:
-//!    - Use the generic functions (`binary_erosion`, `grey_dilation`, etc.), but be aware of limitations
-//!    - Convert your arrays to `IxDyn` dimension type before passing to these functions
-//!    - Some operations for dimensions greater than 2 are limited in functionality
+//! 2. For n-dimensional arrays of arbitrary dimension, use the generic functions
+//!    (`binary_erosion`, `grey_dilation`, etc.)
 //!
 //! # Example
 //!
@@ -41,6 +39,7 @@ mod advanced_morph;
 mod connected;
 mod distance_transform;
 mod distance_transform_optimized;
+mod element;
 pub mod morphology_optimized;
 pub mod simple_morph;
 mod structuring;
@@ -67,10 +66,10 @@ pub enum MorphBorderMode {
     /// Pad with constant value (default is 0 for binary morphology)
     Constant,
 
-    /// Reflect values at border
+    /// Reflect at the outer edge of the last element: `d c b a | a b c d | d c b a`
     Reflect,
 
-    /// Mirror values at border (reflects and repeats edge values)
+    /// Mirror at the center of the last element: `d c b | a b c d | c b a`
     Mirror,
 
     /// Wrap around to opposite edge (periodic)
@@ -78,6 +77,18 @@ pub enum MorphBorderMode {
 
     /// Use nearest edge values
     Nearest,
+}
+
+impl From<MorphBorderMode> for crate::filters::BorderMode {
+    fn from(mode: MorphBorderMode) -> Self {
+        match mode {
+            MorphBorderMode::Constant => Self::Constant,
+            MorphBorderMode::Reflect => Self::Reflect,
+            MorphBorderMode::Mirror => Self::Mirror,
+            MorphBorderMode::Wrap => Self::Wrap,
+            MorphBorderMode::Nearest => Self::Nearest,
+        }
+    }
 }
 
 /// Structuring element connectivity for binary morphology

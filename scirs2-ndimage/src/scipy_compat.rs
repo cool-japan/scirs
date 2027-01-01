@@ -11,7 +11,7 @@ use scirs2_core::numeric::{Float, FromPrimitive, NumAssign};
 use std::fmt::Debug;
 
 use crate::error::{NdimageError, NdimageResult};
-use crate::filters::{self, BorderMode as FilterBoundaryMode};
+use crate::filters::{self, border, BorderMode as FilterBoundaryMode};
 use crate::interpolation::interpolator::{resample, Interpolator, Settings};
 use crate::interpolation::{self, BoundaryMode as InterpolationBoundaryMode};
 use crate::measurements;
@@ -60,7 +60,7 @@ impl Mode {
     /// Convert from string representation
     pub fn from_str(s: &str) -> NdimageResult<Self> {
         match s.to_lowercase().as_str() {
-            "reflect" => Ok(Mode::Reflect),
+            "reflect" | "grid-mirror" => Ok(Mode::Reflect),
             "constant" => Ok(Mode::Constant),
             "nearest" | "edge" => Ok(Mode::Nearest),
             "mirror" => Ok(Mode::Mirror),
@@ -168,13 +168,41 @@ where
     // each axis, each with its own sigma. Unlike a single isotropic scalar
     // sigma, this correctly supports anisotropic blur requests and honors
     // `order` instead of silently ignoring it.
-    let mut result = input.to_owned();
-    for axis in 0..ndim {
-        let kernel = gaussian_kernel1d_generic(sigma_per_axis[axis], deriv_order, truncate)?;
-        result = convolve1d_along_axis(&result, &kernel, axis, boundary_mode, cval)?;
-    }
+    gaussian_axes(
+        input,
+        &sigma_per_axis,
+        &vec![deriv_order; ndim],
+        boundary_mode,
+        cval,
+        truncate,
+    )
+}
 
-    Ok(result)
+/// One (derivative of a) Gaussian for each axis
+pub(crate) fn gaussian_axes<T, D>(
+    input: &ArrayBase<impl Data<Elem = T>, D>,
+    sigma: &[T],
+    order: &[usize],
+    mode: FilterBoundaryMode,
+    cval: Option<T>,
+    truncate: T,
+) -> NdimageResult<Array<T, D>>
+where
+    T: Float + FromPrimitive + NumAssign,
+    D: Dimension,
+{
+    let fill = cval.unwrap_or_else(T::zero);
+    let mut result = input.to_owned().into_dyn();
+    for (axis, (&sigma, &order)) in sigma.iter().zip(order).enumerate() {
+        let mut kernel = gaussian_kernel1d_generic(sigma, order, truncate)?;
+        // Derivatives are convolutions, and the filter below is a correlation
+        kernel.reverse();
+        let center = kernel.len() / 2;
+        result = border::correlate_axis(&result, &kernel, center, axis, mode, fill);
+    }
+    result
+        .into_dimensionality()
+        .map_err(|e| NdimageError::DimensionError(e.to_string()))
 }
 
 /// Build a 1D (derivative-of-)Gaussian convolution kernel for arbitrary
@@ -262,44 +290,98 @@ where
     Ok(kernel)
 }
 
-/// Apply a 1D kernel as a correlation along a specific axis of an
-/// n-dimensional array, honoring the requested `BorderMode` for the padding
-/// this introduces at that axis's boundaries.
-fn convolve1d_along_axis<T, D>(
-    input: &Array<T, D>,
-    kernel: &[T],
-    axis: usize,
-    mode: FilterBoundaryMode,
-    cval: Option<T>,
+/// `function` of the samples in the window around every element, for a window given by its
+/// size (three elements along every axis if there is none) or by its footprint
+fn windows<T, D>(
+    input: &ArrayBase<impl Data<Elem = T>, D>,
+    size: Option<&[usize]>,
+    footprint: Option<&ArrayBase<impl Data<Elem = bool>, D>>,
+    (mode, fill): (FilterBoundaryMode, T),
+    origin: Option<&[isize]>,
+    function: impl Fn(&mut [T]) -> T + Sync,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + Clone + NumAssign,
+    T: Float + Send + Sync,
     D: Dimension,
 {
-    let radius = kernel.len() / 2;
-    let mut pad_width = vec![(0usize, 0usize); input.ndim()];
-    pad_width[axis] = (radius, radius);
-
-    let padded = filters::pad_array(input, &pad_width, &mode, cval)?;
-
-    let mut output = input.to_owned();
-    let axis_len = input.shape()[axis];
-
-    for (mut out_lane, in_lane) in output
-        .lanes_mut(Axis(axis))
-        .into_iter()
-        .zip(padded.lanes(Axis(axis)))
-    {
-        for out_i in 0..axis_len {
-            let mut sum = T::zero();
-            for (k, &coeff) in kernel.iter().enumerate() {
-                sum += coeff * in_lane[out_i + k];
-            }
-            out_lane[out_i] = sum;
+    let active = footprint.map(|f| f.view().into_dyn());
+    let size = match &active {
+        Some(active) if active.ndim() != input.ndim() || !active.iter().any(|&a| a) => {
+            return Err(NdimageError::InvalidInput(
+                "Footprint must have the rank of the input and a true element".into(),
+            ));
         }
-    }
+        Some(active) => active.shape().to_vec(),
+        None => border::window_size(size.unwrap_or(&[3]), input.ndim())?,
+    };
+    let reach = border::window_reach(&size, origin)?;
+    border::map_windows(input, &size, active, &reach, mode, fill, function)?
+        .into_dimensionality()
+        .map_err(|e| NdimageError::DimensionError(e.to_string()))
+}
 
-    Ok(output)
+/// The sample of the rank that `rank` names for the number of samples in the window
+pub(crate) fn generic_rank<T, D>(
+    input: &ArrayBase<impl Data<Elem = T>, D>,
+    size: Option<&[usize]>,
+    footprint: Option<&ArrayBase<impl Data<Elem = bool>, D>>,
+    mode: Option<&str>,
+    cval: Option<T>,
+    origin: Option<&[isize]>,
+    rank: impl Fn(usize) -> usize + Sync,
+) -> NdimageResult<Array<T, D>>
+where
+    T: Float + Send + Sync,
+    D: Dimension,
+{
+    let mode = mode
+        .map(Mode::from_str)
+        .transpose()?
+        .unwrap_or(Mode::Reflect);
+    let mode = mode.to_filter_boundary_mode();
+    let fill = cval.unwrap_or_else(T::zero);
+    windows(input, size, footprint, (mode, fill), origin, |window| {
+        let rank = rank(window.len());
+        filters::rank::select_rank(window, rank)
+    })
+}
+
+/// Difference along one axis, smoothed with the weights 1, `middle`, 1 along the others.
+/// SciPy continues the array anew before every pass, which shows for `cval` other than 0.
+fn derivative<T, D>(
+    input: &ArrayBase<impl Data<Elem = T>, D>,
+    axis: Option<usize>,
+    middle: f64,
+    mode: FilterBoundaryMode,
+    fill: T,
+) -> NdimageResult<Array<T, D>>
+where
+    T: Float + FromPrimitive,
+    D: Dimension,
+{
+    let Some(last) = input.ndim().checked_sub(1) else {
+        return Err(NdimageError::InvalidInput(
+            "Input array cannot be 0-dimensional".into(),
+        ));
+    };
+    let axis = axis.unwrap_or(last);
+    if axis > last {
+        return Err(NdimageError::InvalidInput(format!(
+            "Axis {axis} is out of bounds for array of dimension {}",
+            last + 1
+        )));
+    }
+    let middle = T::from_f64(middle)
+        .ok_or_else(|| NdimageError::ComputationError("Weight out of range".into()))?;
+    let difference = [-T::one(), T::zero(), T::one()];
+    let mut output = border::correlate_axis(input, &difference, 1, axis, mode, fill);
+    for other in (0..=last).filter(|&other| other != axis) {
+        let weights = [T::one(), middle, T::one()];
+        output = border::correlate_axis(&output, &weights, 1, other, mode, fill);
+    }
+    output
+        .into_dimensionality()
+        .map_err(|e| NdimageError::DimensionError(e.to_string()))
 }
 
 /// Uniform filter with SciPy-compatible interface
@@ -319,19 +401,27 @@ pub fn uniform_filter<T, D>(
     origin: Option<Vec<isize>>,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + Clone + NumAssign + Send + Sync + 'static,
+    T: Float + FromPrimitive + Debug + Clone + Send + Sync + 'static,
     D: Dimension + 'static,
 {
-    let size = size.into();
     let mode = mode
         .map(Mode::from_str)
         .transpose()?
         .unwrap_or(Mode::Reflect);
-    let boundary_mode = mode.to_filter_boundary_mode();
-
-    let input_array = input.to_owned();
-    let origin_vec = origin.unwrap_or_else(|| vec![0; input.ndim()]);
-    crate::filters::uniform_filter(&input_array, &size, Some(boundary_mode), Some(&origin_vec))
+    let mode = mode.to_filter_boundary_mode();
+    let fill = cval.unwrap_or_else(T::zero);
+    let size = border::window_size(&size.into(), input.ndim())?;
+    let reach = border::window_reach(&size, origin.as_deref())?;
+    let mut output = input.to_owned().into_dyn();
+    for (axis, (&n, &(before, _))) in size.iter().zip(&reach).enumerate() {
+        let weight = T::from_usize(n).map(T::recip).ok_or_else(|| {
+            NdimageError::ComputationError(format!("Cannot divide by the window size {n}"))
+        })?;
+        output = border::correlate_axis(&output, &vec![weight; n], before, axis, mode, fill);
+    }
+    output
+        .into_dimensionality()
+        .map_err(|e| NdimageError::DimensionError(e.to_string()))
 }
 
 /// Median filter with SciPy-compatible interface
@@ -347,13 +437,15 @@ where
     D: Dimension + 'static,
 {
     let size = size.into();
-    let mode = mode
-        .map(Mode::from_str)
-        .transpose()?
-        .unwrap_or(Mode::Reflect);
-    let boundary_mode = mode.to_filter_boundary_mode();
-
-    crate::filters::median_filter(&input.to_owned(), &size, Some(boundary_mode))
+    generic_rank(
+        input,
+        Some(size.as_slice()),
+        None::<&Array<bool, D>>,
+        mode,
+        cval,
+        None,
+        |count| count / 2,
+    )
 }
 
 /// Sobel filter with SciPy-compatible interface
@@ -365,17 +457,41 @@ pub fn sobel<T, D>(
     cval: Option<T>,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + Clone + NumAssign + Send + Sync + 'static,
+    T: Float + FromPrimitive + Debug + Clone + Send + Sync + 'static,
     D: Dimension + 'static,
 {
     let mode = mode
         .map(Mode::from_str)
         .transpose()?
         .unwrap_or(Mode::Reflect);
-    let boundary_mode = mode.to_filter_boundary_mode();
+    let mode = mode.to_filter_boundary_mode();
+    let fill = cval.unwrap_or_else(T::zero);
+    derivative(input, axis, 2.0, mode, fill)
+}
 
-    let input_array = input.to_owned();
-    crate::filters::sobel(&input_array, axis.unwrap_or(0), Some(boundary_mode))
+/// The index of the element of a structure that SciPy's `origin` names
+pub(crate) fn element_origin(shape: &[usize], origin: &[isize]) -> NdimageResult<Vec<isize>> {
+    if shape.len() != origin.len() {
+        return Err(NdimageError::DimensionError(format!(
+            "Origin must have one value for each axis (got {} expected {})",
+            origin.len(),
+            shape.len()
+        )));
+    }
+    Ok(shape
+        .iter()
+        .zip(origin)
+        .map(|(&n, &shift)| (n / 2) as isize + shift)
+        .collect())
+}
+
+/// SciPy repeats an operation until nothing changes if the number of iterations is below one
+pub(crate) fn scipy_iterations(iterations: Option<usize>) -> Option<usize> {
+    Some(match iterations {
+        None => 1,
+        Some(0) => usize::MAX,
+        Some(n) => n,
+    })
 }
 
 /// Binary erosion with SciPy-compatible interface
@@ -397,9 +513,9 @@ where
     crate::morphology::binary_erosion(
         &input_array,
         structure_array.as_ref(),
-        Some(iterations.unwrap_or(1)),
+        scipy_iterations(iterations),
         mask_array.as_ref(),
-        Some(border_value.unwrap_or(true)),
+        Some(border_value.unwrap_or(false)),
         None, // origin
         None, // brute_force
     )
@@ -424,7 +540,7 @@ where
     crate::morphology::binary_dilation(
         &input_array,
         structure_array.as_ref(),
-        Some(iterations.unwrap_or(1)),
+        scipy_iterations(iterations),
         mask_array.as_ref(),
         Some(border_value.unwrap_or(false)),
         None, // origin
@@ -449,49 +565,21 @@ where
         .map(Mode::from_str)
         .transpose()?
         .unwrap_or(Mode::Reflect);
-    let _boundary_mode = mode.to_filter_boundary_mode();
-
-    // Use grey_erosion_2d for 2D arrays from simple_morph module
-    if input.ndim() == 2 {
-        let input_2d = input
-            .to_owned()
-            .into_dimensionality::<Ix2>()
-            .map_err(|_| NdimageError::DimensionError("Failed to reshape to 2D".to_string()))?;
-
-        let structure_2d: Array2<bool> = match footprint {
-            Some(fp) => fp
-                .to_owned()
-                .into_dimensionality::<Ix2>()
-                .map_err(|_| NdimageError::DimensionError("Footprint must be 2D".to_string()))?,
-            None => {
-                // Build a default all-true structuring element from `size`
-                let (r, c) = match &size {
-                    Some(s) if s.len() >= 2 => (s[0], s[1]),
-                    Some(s) if s.len() == 1 => (s[0], s[0]),
-                    _ => (3, 3),
-                };
-                Array2::from_elem((r, c), true)
-            }
-        };
-
-        crate::morphology::simple_morph::grey_erosion_2d(
-            &input_2d,
-            Some(&structure_2d),
-            None,                            // iterations
-            Some(cval.unwrap_or(T::zero())), // border_value
-            None,                            // origin
-        )
-        .map(|arr| {
-            arr.into_dimensionality::<D>().map_err(|_| {
-                NdimageError::DimensionError("Failed to restore dimension".to_string())
-            })
-        })
-        .and_then(|r| r)
-    } else {
-        Err(NdimageError::DimensionError(
-            "grayscale_erosion only supports 2D arrays".to_string(),
-        ))
-    }
+    let mode = match mode {
+        Mode::Reflect => morphology::MorphBorderMode::Reflect,
+        Mode::Constant => morphology::MorphBorderMode::Constant,
+        Mode::Nearest => morphology::MorphBorderMode::Nearest,
+        Mode::Mirror => morphology::MorphBorderMode::Mirror,
+        Mode::Wrap => morphology::MorphBorderMode::Wrap,
+    };
+    morphology::grey_erosion(
+        &input.to_owned(),
+        size.as_deref(),
+        footprint.map(|f| f.to_owned()).as_ref(),
+        Some(mode),
+        cval,
+        None,
+    )
 }
 
 /// Label connected components with SciPy-compatible interface
@@ -1189,17 +1277,22 @@ pub fn laplace<T, D>(
     cval: Option<T>,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + Clone + NumAssign + Send + Sync + 'static,
+    T: Float + FromPrimitive + Debug + Clone + Send + Sync + 'static,
     D: Dimension + 'static,
 {
     let mode = mode
         .map(Mode::from_str)
         .transpose()?
         .unwrap_or(Mode::Reflect);
-    let boundary_mode = mode.to_filter_boundary_mode();
-
-    let input_array = input.to_owned();
-    crate::filters::laplace(&input_array, Some(boundary_mode), None)
+    let mode = mode.to_filter_boundary_mode();
+    let fill = cval.unwrap_or_else(T::zero);
+    let weights = [T::one(), -(T::one() + T::one()), T::one()];
+    let mut sum = Array::zeros(IxDyn(input.shape()));
+    for axis in 0..input.ndim() {
+        sum = sum + border::correlate_axis(input, &weights, 1, axis, mode, fill);
+    }
+    sum.into_dimensionality()
+        .map_err(|e| NdimageError::DimensionError(e.to_string()))
 }
 
 /// Prewitt filter with SciPy-compatible interface
@@ -1211,17 +1304,16 @@ pub fn prewitt<T, D>(
     cval: Option<T>,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + Clone + NumAssign + Send + Sync + 'static,
+    T: Float + FromPrimitive + Debug + Clone + Send + Sync + 'static,
     D: Dimension + 'static,
 {
     let mode = mode
         .map(Mode::from_str)
         .transpose()?
         .unwrap_or(Mode::Reflect);
-    let boundary_mode = mode.to_filter_boundary_mode();
-
-    let input_array = input.to_owned();
-    crate::filters::prewitt(&input_array, axis.unwrap_or(0), Some(boundary_mode))
+    let mode = mode.to_filter_boundary_mode();
+    let fill = cval.unwrap_or_else(T::zero);
+    derivative(input, axis, 1.0, mode, fill)
 }
 
 /// Generic filter with SciPy-compatible interface
@@ -1253,18 +1345,15 @@ where
         .map(Mode::from_str)
         .transpose()?
         .unwrap_or(Mode::Reflect);
-    let boundary_mode = mode.to_filter_boundary_mode();
-
-    // generic_filter doesn't support footprint, so we'll just use size
-    let size = size.unwrap_or_else(|| vec![3; input.ndim()]);
-    // Convert to Array for generic_filter which expects &Array not ArrayView
-    let input_array = input.to_owned();
-    crate::filters::generic_filter(
-        &input_array,
-        function,
-        &size,
-        Some(boundary_mode),
-        Some(cval.unwrap_or(T::zero())),
+    let mode = mode.to_filter_boundary_mode();
+    let fill = cval.unwrap_or_else(T::zero);
+    windows(
+        input,
+        size.as_deref(),
+        footprint,
+        (mode, fill),
+        origin.as_deref(),
+        |window| function(window),
     )
 }
 
@@ -1286,16 +1375,16 @@ where
         .map(Mode::from_str)
         .transpose()?
         .unwrap_or(Mode::Reflect);
-    let boundary_mode = match mode {
-        Mode::Constant => FilterBoundaryMode::Constant,
-        _ => mode.to_filter_boundary_mode(),
-    };
-
-    // maximum_filter doesn't support footprint directly
-    let size = size.unwrap_or_else(|| vec![3; input.ndim()]);
-    let input_array = input.to_owned();
-    let origin_ref = origin.as_ref().map(|o| o.as_slice());
-    crate::filters::maximum_filter(&input_array, &size, Some(boundary_mode), origin_ref)
+    let mode = mode.to_filter_boundary_mode();
+    let fill = cval.unwrap_or_else(T::zero);
+    windows(
+        input,
+        size.as_deref(),
+        footprint,
+        (mode, fill),
+        origin.as_deref(),
+        |window| window.iter().copied().fold(T::neg_infinity(), T::max),
+    )
 }
 
 /// Minimum filter with SciPy-compatible interface
@@ -1316,16 +1405,16 @@ where
         .map(Mode::from_str)
         .transpose()?
         .unwrap_or(Mode::Reflect);
-    let boundary_mode = match mode {
-        Mode::Constant => FilterBoundaryMode::Constant,
-        _ => mode.to_filter_boundary_mode(),
-    };
-
-    // minimum_filter doesn't support footprint directly
-    let size = size.unwrap_or_else(|| vec![3; input.ndim()]);
-    let input_array = input.to_owned();
-    let origin_ref = origin.as_ref().map(|o| o.as_slice());
-    crate::filters::minimum_filter(&input_array, &size, Some(boundary_mode), origin_ref)
+    let mode = mode.to_filter_boundary_mode();
+    let fill = cval.unwrap_or_else(T::zero);
+    windows(
+        input,
+        size.as_deref(),
+        footprint,
+        (mode, fill),
+        origin.as_deref(),
+        |window| window.iter().copied().fold(T::infinity(), T::min),
+    )
 }
 
 /// Percentile filter with SciPy-compatible interface
@@ -1343,25 +1432,25 @@ where
     T: Float + FromPrimitive + Debug + Clone + PartialOrd + NumAssign + Send + Sync + 'static,
     D: Dimension + 'static,
 {
-    let mode = mode
-        .map(Mode::from_str)
-        .transpose()?
-        .unwrap_or(Mode::Reflect);
-    let boundary_mode = mode.to_filter_boundary_mode();
-
-    if let Some(fp) = footprint {
-        crate::filters::percentile_filter_footprint(
-            input.view(),
-            percentile,
-            fp.view(),
-            boundary_mode,
-            origin.unwrap_or_else(|| vec![0; input.ndim()]),
-        )
+    let percentile = if percentile < 0.0 {
+        percentile + 100.0
     } else {
-        let size = size.unwrap_or_else(|| vec![3; input.ndim()]);
-        let input_array = input.to_owned();
-        crate::filters::percentile_filter(&input_array, percentile, &size, Some(boundary_mode))
+        percentile
+    };
+    if !(0.0..=100.0).contains(&percentile) {
+        return Err(NdimageError::InvalidInput(
+            "Percentile must lie between -100 and 100".into(),
+        ));
     }
+    generic_rank(
+        input,
+        size.as_deref(),
+        footprint,
+        mode,
+        cval,
+        origin.as_deref(),
+        |count| filters::rank::percentile_rank(percentile, count),
+    )
 }
 
 /// Find objects with SciPy-compatible interface

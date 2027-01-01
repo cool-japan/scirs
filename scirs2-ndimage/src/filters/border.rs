@@ -269,14 +269,15 @@ pub(crate) fn map_windows<T, S, D, F>(
     function: F,
 ) -> NdimageResult<ArrayD<T>>
 where
-    T: Float + Send + Sync,
+    T: Copy + Send + Sync,
     S: Data<Elem = T>,
     D: Dimension,
     F: Fn(&mut [T]) -> T + Sync,
 {
     let shape = input.shape();
     if input.is_empty() {
-        return Ok(ArrayD::zeros(IxDyn(shape)));
+        return ArrayD::from_shape_vec(IxDyn(shape), Vec::new())
+            .map_err(|e| NdimageError::DimensionError(e.to_string()));
     }
     let extended = extend(input, reach, mode, fill)
         .as_standard_layout()

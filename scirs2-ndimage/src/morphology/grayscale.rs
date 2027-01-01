@@ -1,20 +1,7 @@
 //! Grayscale morphological operations for arrays
 //!
-//! This implementation focuses on 1D and 2D arrays to simplify dimensionality handling.
-//! For more general n-dimensional arrays (3D and above), the implementation
-//! currently returns a NotImplementedError.
-//!
-//! # Important Implementation Notes
-//!
-//! 1. Dimensions and handling:
-//!    - 1D arrays: Fully supported with optimized implementation
-//!    - 2D arrays: Fully supported with optimized implementation
-//!    - nD arrays (n > 2): Support is limited and may result in NotImplementedError
-//!
-//! 2. Border handling:
-//!    - Multiple border modes are supported: Constant, Reflect, Mirror, Wrap, Nearest
-//!    - Default border mode is Constant with value 0.0
-//!    - Border handling is critical for correct morphological operations
+//! The functions take arrays of any number of dimensions. Without a border mode, the array is
+//! reflected at its edges, as in SciPy.
 //!
 //! # Grayscale Morphological Operations
 //!
@@ -28,89 +15,44 @@
 //! - **Morphological Laplace**: Sum of differences between input and opening/closing
 //! - **White Tophat**: Difference between input and opening, extracts small bright details
 //! - **Black Tophat**: Difference between closing and input, extracts small dark details
-//!
-//! # Recommended Usage
-//!
-//! - For 2D arrays (typical images): Prefer the functions in simple_morph module
-//! - For higher-dimensional arrays: Be aware of current limitations
-//!
 
-use scirs2_core::ndarray::{Array, Array2, Dimension, Ix2};
+use scirs2_core::ndarray::{Array, Dimension, Zip};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::Debug;
 
+use super::element::{full_box, Element};
 use super::MorphBorderMode;
 use crate::error::{NdimageError, NdimageResult};
-use crate::utils::safe_f64_to_float;
+use crate::filters::BorderMode;
 
-/// Internal enum for specifying morphological operation type
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum MorphOperation {
-    Erosion,
-    Dilation,
+/// The structure, or a box of the given size
+fn grey_element<D: Dimension>(
+    rank: usize,
+    size: Option<&[usize]>,
+    structure: Option<&Array<bool, D>>,
+    origin: Option<&[isize]>,
+) -> NdimageResult<Element> {
+    let default = || match size {
+        None => Ok(full_box(&vec![3; rank])),
+        Some([n]) => Ok(full_box(&vec![*n; rank])),
+        Some(size) => Ok(full_box(size)),
+    };
+    Element::from_structure(structure, default, rank, origin)
 }
 
-/// Reflect border mode: mirror values at boundaries (duplicates edge)
-/// For position p outside [0, size), reflects it back into the array
-/// Example: [-1, 0, 1, 2, 3, 4] for size=3 → [1, 0, 1, 2, 2, 1]
-#[inline]
-fn reflect_index(pos: isize, size: isize) -> usize {
-    if pos < 0 {
-        // Reflect negative indices
-        (-pos).min(size - 1) as usize
-    } else if pos >= size {
-        // Reflect indices beyond array
-        let overflow = pos - size + 1;
-        (size - 1 - overflow).max(0) as usize
-    } else {
-        pos as usize
-    }
-}
-
-/// Mirror border mode: reflect without duplicating edge
-/// For position p outside [0, size), mirrors it without edge duplication
-/// Example: [-1, 0, 1, 2, 3, 4] for size=3 → [0, 0, 1, 2, 2, 1]
-#[inline]
-fn mirror_index(pos: isize, size: isize) -> usize {
-    if size == 1 {
-        return 0;
-    }
-
-    let period = 2 * (size - 1);
-    let mut adjusted = pos;
-
-    // Bring into range [0, period)
-    if adjusted < 0 {
-        adjusted = period - (-adjusted % period);
-    }
-    adjusted %= period;
-
-    // Mirror around center
-    if adjusted < size {
-        adjusted as usize
-    } else {
-        (period - adjusted) as usize
-    }
-}
-
-/// Wrap border mode: periodic boundary conditions
-/// For position p outside [0, size), wraps around periodically
-/// Example: [-1, 0, 1, 2, 3, 4] for size=3 → [2, 0, 1, 2, 0, 1]
-#[inline]
-fn wrap_index(pos: isize, size: isize) -> usize {
-    let mut adjusted = pos % size;
-    if adjusted < 0 {
-        adjusted += size;
-    }
-    adjusted as usize
-}
-
-/// Nearest border mode: clamp to edge values
-/// For position p outside [0, size), uses the nearest edge value
-/// Example: [-1, 0, 1, 2, 3, 4] for size=3 → [0, 0, 1, 2, 2, 2]
-#[inline]
-fn nearest_index(pos: isize, size: isize) -> usize {
-    pos.max(0).min(size - 1) as usize
+/// `function` of the elements at the same place in two arrays of the same shape
+fn combine<T, D>(
+    first: &Array<T, D>,
+    second: &Array<T, D>,
+    function: impl Fn(T, T) -> T,
+) -> Array<T, D>
+where
+    T: Float,
+    D: Dimension,
+{
+    Zip::from(first)
+        .and(second)
+        .map_collect(|&a, &b| function(a, b))
 }
 
 /// Erode a grayscale array using a structuring element
@@ -159,157 +101,19 @@ pub fn grey_erosion<T, D>(
     origin: Option<&[isize]>,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + 'static,
+    T: Float
+        + FromPrimitive
+        + Debug
+        + std::ops::AddAssign
+        + std::ops::DivAssign
+        + Send
+        + Sync
+        + 'static,
     D: Dimension + 'static,
 {
-    // Only handles 2D arrays for simplicity - convert to 2D for handling
-    if let Ok(input_2d) = input.clone().into_dimensionality::<Ix2>() {
-        // Convert structure to 2D if provided
-        let structure_2d = match structure {
-            Some(s) => match s.clone().into_dimensionality::<Ix2>() {
-                Ok(s2d) => Some(s2d),
-                Err(_) => {
-                    return Err(NdimageError::DimensionError(
-                        "Failed to convert structure to 2D".to_string(),
-                    ))
-                }
-            },
-            None => None,
-        };
-
-        // Create a default structure if none is provided
-        let owned_structure_2d;
-        let struct_elem_2d = if let Some(s) = structure_2d {
-            s
-        } else {
-            // Size vector for default structure
-            let size_vec = size.unwrap_or(&[3, 3]);
-            let size_arr = if size_vec.len() == 2 {
-                [size_vec[0], size_vec[1]]
-            } else {
-                [3, 3]
-            };
-
-            // Create box structure
-            owned_structure_2d = Array2::<bool>::from_elem((size_arr[0], size_arr[1]), true);
-            owned_structure_2d
-        };
-
-        // Calculate origin if not provided
-        let origin_vec = if let Some(o) = origin {
-            if o.len() >= 2 {
-                [o[0], o[1]]
-            } else {
-                // Default origin is center
-                [
-                    (struct_elem_2d.shape()[0] as isize) / 2,
-                    (struct_elem_2d.shape()[1] as isize) / 2,
-                ]
-            }
-        } else {
-            // Default origin is center
-            [
-                (struct_elem_2d.shape()[0] as isize) / 2,
-                (struct_elem_2d.shape()[1] as isize) / 2,
-            ]
-        };
-
-        // Default border mode
-        let border_mode = mode.unwrap_or(MorphBorderMode::Reflect);
-        let border_val =
-            cval.unwrap_or_else(|| safe_f64_to_float::<T>(0.0).unwrap_or_else(|_| T::zero()));
-
-        // Apply 2D erosion
-        let (height, width) = (input_2d.shape()[0], input_2d.shape()[1]);
-        let mut result_2d = Array2::from_elem((height, width), safe_f64_to_float::<T>(0.0)?);
-
-        // For each output position
-        for i in 0..height {
-            for j in 0..width {
-                let mut min_val = T::infinity();
-
-                // Apply structuring element centered at this position
-                for ((si, sj), &val) in struct_elem_2d.indexed_iter() {
-                    // Skip false values in structure
-                    if !val {
-                        continue;
-                    }
-
-                    // Calculate position in input
-                    let ni = i as isize + (si as isize - origin_vec[0]);
-                    let nj = j as isize + (sj as isize - origin_vec[1]);
-
-                    // Get value with border handling
-                    let val = if ni >= 0 && ni < height as isize && nj >= 0 && nj < width as isize {
-                        // In bounds - get value directly
-                        input_2d[[ni as usize, nj as usize]]
-                    } else {
-                        // Out of bounds - use border mode
-                        match border_mode {
-                            MorphBorderMode::Constant => border_val,
-                            MorphBorderMode::Reflect => {
-                                // Reflect at the border
-                                let ri =
-                                    ni.abs().min(2 * (height as isize) - ni.abs() - 2) as usize;
-                                let rj = nj.abs().min(2 * (width as isize) - nj.abs() - 2) as usize;
-                                input_2d[[ri, rj]]
-                            }
-                            MorphBorderMode::Mirror => {
-                                // Mirror at the border (reflect and include border value)
-                                let ri =
-                                    ni.abs().min(2 * (height as isize) - ni.abs() - 1) as usize;
-                                let rj = nj.abs().min(2 * (width as isize) - nj.abs() - 1) as usize;
-                                input_2d[[ri, rj]]
-                            }
-                            MorphBorderMode::Wrap => {
-                                // Wrap around (periodic boundary)
-                                let ri =
-                                    ((ni % height as isize) + height as isize) % height as isize;
-                                let rj = ((nj % width as isize) + width as isize) % width as isize;
-                                input_2d[[ri as usize, rj as usize]]
-                            }
-                            MorphBorderMode::Nearest => {
-                                // Use nearest in-bounds value
-                                let ri = ni.max(0).min(height as isize - 1) as usize;
-                                let rj = nj.max(0).min(width as isize - 1) as usize;
-                                input_2d[[ri, rj]]
-                            }
-                        }
-                    };
-
-                    // Update minimum
-                    min_val = T::min(min_val, val);
-                }
-
-                // If no valid values were found
-                if min_val.is_infinite() {
-                    min_val = border_val;
-                }
-
-                result_2d[[i, j]] = min_val;
-            }
-        }
-
-        // Convert back to original dimensionality
-        return result_2d.into_dimensionality().map_err(|_| {
-            NdimageError::DimensionError(
-                "Failed to convert result back to original dimensionality".to_string(),
-            )
-        });
-    }
-
-    // For n-dimensional arrays, apply erosion with IxDyn
-    apply_grey_morphology_nd(
-        input,
-        structure,
-        size.and_then(|s| s.first().copied()),
-        None,
-        1,
-        mode,
-        cval,
-        origin.and_then(|o| o.first().copied()),
-        MorphOperation::Erosion,
-    )
+    let mode = BorderMode::from(mode.unwrap_or(MorphBorderMode::Reflect));
+    let fill = cval.unwrap_or_else(T::zero);
+    grey_element(input.ndim(), size, structure, origin)?.minimum(input, mode, fill)
 }
 
 /// Dilate a grayscale array using a structuring element
@@ -361,157 +165,21 @@ pub fn grey_dilation<T, D>(
     origin: Option<&[isize]>,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + 'static,
+    T: Float
+        + FromPrimitive
+        + Debug
+        + std::ops::AddAssign
+        + std::ops::DivAssign
+        + Send
+        + Sync
+        + 'static,
     D: Dimension + 'static,
 {
-    // Only handles 2D arrays for simplicity - convert to 2D for handling
-    if let Ok(input_2d) = input.clone().into_dimensionality::<Ix2>() {
-        // Convert structure to 2D if provided
-        let structure_2d = match structure {
-            Some(s) => match s.clone().into_dimensionality::<Ix2>() {
-                Ok(s2d) => Some(s2d),
-                Err(_) => {
-                    return Err(NdimageError::DimensionError(
-                        "Failed to convert structure to 2D".to_string(),
-                    ))
-                }
-            },
-            None => None,
-        };
-
-        // Create a default structure if none is provided
-        let owned_structure_2d;
-        let struct_elem_2d = if let Some(s) = structure_2d {
-            s
-        } else {
-            // Size vector for default structure
-            let size_vec = size.unwrap_or(&[3, 3]);
-            let size_arr = if size_vec.len() == 2 {
-                [size_vec[0], size_vec[1]]
-            } else {
-                [3, 3]
-            };
-
-            // Create box structure
-            owned_structure_2d = Array2::<bool>::from_elem((size_arr[0], size_arr[1]), true);
-            owned_structure_2d
-        };
-
-        // Calculate origin if not provided
-        let origin_vec = if let Some(o) = origin {
-            if o.len() >= 2 {
-                [o[0], o[1]]
-            } else {
-                // Default origin is center
-                [
-                    (struct_elem_2d.shape()[0] as isize) / 2,
-                    (struct_elem_2d.shape()[1] as isize) / 2,
-                ]
-            }
-        } else {
-            // Default origin is center
-            [
-                (struct_elem_2d.shape()[0] as isize) / 2,
-                (struct_elem_2d.shape()[1] as isize) / 2,
-            ]
-        };
-
-        // Default border mode
-        let border_mode = mode.unwrap_or(MorphBorderMode::Reflect);
-        let border_val =
-            cval.unwrap_or_else(|| safe_f64_to_float::<T>(0.0).unwrap_or_else(|_| T::zero()));
-
-        // Apply 2D dilation
-        let (height, width) = (input_2d.shape()[0], input_2d.shape()[1]);
-        let mut result_2d = Array2::from_elem((height, width), safe_f64_to_float::<T>(0.0)?);
-
-        // For each output position
-        for i in 0..height {
-            for j in 0..width {
-                let mut max_val = T::neg_infinity();
-
-                // Apply structuring element centered at this position
-                for ((si, sj), &val) in struct_elem_2d.indexed_iter() {
-                    // Skip false values in structure
-                    if !val {
-                        continue;
-                    }
-
-                    // Calculate position in input, flipped for dilation
-                    let ni = i as isize - (si as isize - origin_vec[0]);
-                    let nj = j as isize - (sj as isize - origin_vec[1]);
-
-                    // Get value with border handling
-                    let val = if ni >= 0 && ni < height as isize && nj >= 0 && nj < width as isize {
-                        // In bounds - get value directly
-                        input_2d[[ni as usize, nj as usize]]
-                    } else {
-                        // Out of bounds - use border mode
-                        match border_mode {
-                            MorphBorderMode::Constant => border_val,
-                            MorphBorderMode::Reflect => {
-                                // Reflect at the border
-                                let ri =
-                                    ni.abs().min(2 * (height as isize) - ni.abs() - 2) as usize;
-                                let rj = nj.abs().min(2 * (width as isize) - nj.abs() - 2) as usize;
-                                input_2d[[ri, rj]]
-                            }
-                            MorphBorderMode::Mirror => {
-                                // Mirror at the border (reflect and include border value)
-                                let ri =
-                                    ni.abs().min(2 * (height as isize) - ni.abs() - 1) as usize;
-                                let rj = nj.abs().min(2 * (width as isize) - nj.abs() - 1) as usize;
-                                input_2d[[ri, rj]]
-                            }
-                            MorphBorderMode::Wrap => {
-                                // Wrap around (periodic boundary)
-                                let ri =
-                                    ((ni % height as isize) + height as isize) % height as isize;
-                                let rj = ((nj % width as isize) + width as isize) % width as isize;
-                                input_2d[[ri as usize, rj as usize]]
-                            }
-                            MorphBorderMode::Nearest => {
-                                // Use nearest in-bounds value
-                                let ri = ni.max(0).min(height as isize - 1) as usize;
-                                let rj = nj.max(0).min(width as isize - 1) as usize;
-                                input_2d[[ri, rj]]
-                            }
-                        }
-                    };
-
-                    // Update maximum
-                    max_val = T::max(max_val, val);
-                }
-
-                // If no valid values were found
-                if max_val.is_infinite() && max_val.is_sign_negative() {
-                    max_val = border_val;
-                }
-
-                result_2d[[i, j]] = max_val;
-            }
-        }
-
-        // Convert back to original dimensionality
-        return result_2d.into_dimensionality().map_err(|_| {
-            NdimageError::DimensionError(
-                "Failed to convert result back to original dimensionality".to_string(),
-            )
-        });
-    }
-
-    // For n-dimensional arrays, apply dilation with IxDyn
-    apply_grey_morphology_nd(
-        input,
-        structure,
-        size.and_then(|s| s.first().copied()),
-        None,
-        1,
-        mode,
-        cval,
-        origin.and_then(|o| o.first().copied()),
-        MorphOperation::Dilation,
-    )
+    let mode = BorderMode::from(mode.unwrap_or(MorphBorderMode::Reflect));
+    let fill = cval.unwrap_or_else(T::zero);
+    grey_element(input.ndim(), size, structure, origin)?
+        .reflected()
+        .maximum(input, mode, fill)
 }
 
 /// Open a grayscale array using a structuring element
@@ -560,7 +228,14 @@ pub fn grey_opening<T, D>(
     origin: Option<&[isize]>,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + 'static,
+    T: Float
+        + FromPrimitive
+        + Debug
+        + std::ops::AddAssign
+        + std::ops::DivAssign
+        + Send
+        + Sync
+        + 'static,
     D: Dimension + 'static,
 {
     // Apply erosion first
@@ -615,7 +290,14 @@ pub fn grey_closing<T, D>(
     origin: Option<&[isize]>,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + 'static,
+    T: Float
+        + FromPrimitive
+        + Debug
+        + std::ops::AddAssign
+        + std::ops::DivAssign
+        + Send
+        + Sync
+        + 'static,
     D: Dimension + 'static,
 {
     // Apply dilation first
@@ -670,50 +352,19 @@ pub fn morphological_gradient<T, D>(
     origin: Option<&[isize]>,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + 'static,
+    T: Float
+        + FromPrimitive
+        + Debug
+        + std::ops::AddAssign
+        + std::ops::DivAssign
+        + Send
+        + Sync
+        + 'static,
     D: Dimension + 'static,
 {
-    // Default border mode to Reflect for better edge detection
-    let border_mode = mode.unwrap_or(MorphBorderMode::Reflect);
-
-    // Apply dilation and erosion
-    let dilated = grey_dilation(input, size, structure, Some(border_mode), cval, origin)?;
-    let eroded = grey_erosion(input, size, structure, Some(border_mode), cval, origin)?;
-
-    // Convert to 2D arrays for element-wise operation
-    if let (Ok(dilated_2d), Ok(eroded_2d)) = (
-        dilated.clone().into_dimensionality::<Ix2>(),
-        eroded.clone().into_dimensionality::<Ix2>(),
-    ) {
-        // Calculate gradient
-        let mut result_2d = Array2::from_elem(dilated_2d.dim(), safe_f64_to_float::<T>(0.0)?);
-
-        // Compute difference
-        for ((d, e), r) in dilated_2d
-            .iter()
-            .zip(eroded_2d.iter())
-            .zip(result_2d.iter_mut())
-        {
-            *r = *d - *e;
-        }
-
-        // Convert back to original dimensionality
-        return result_2d.into_dimensionality().map_err(|_| {
-            NdimageError::DimensionError(
-                "Failed to convert result back to original dimensionality".to_string(),
-            )
-        });
-    }
-
-    // If we couldn't convert to 2D, compute element-wise without 2D conversion
-    let mut result = Array::from_elem(input.raw_dim(), safe_f64_to_float::<T>(0.0)?);
-
-    // Calculate gradient as the difference between dilation and erosion
-    for ((d, e), r) in dilated.iter().zip(eroded.iter()).zip(result.iter_mut()) {
-        *r = *d - *e;
-    }
-
-    Ok(result)
+    let dilated = grey_dilation(input, size, structure, mode, cval, origin)?;
+    let eroded = grey_erosion(input, size, structure, mode, cval, origin)?;
+    Ok(combine(&dilated, &eroded, |d, e| d - e))
 }
 
 /// Apply morphological Laplace to a grayscale array
@@ -763,61 +414,20 @@ pub fn morphological_laplace<T, D>(
     origin: Option<&[isize]>,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + 'static,
+    T: Float
+        + FromPrimitive
+        + Debug
+        + std::ops::AddAssign
+        + std::ops::DivAssign
+        + Send
+        + Sync
+        + 'static,
     D: Dimension + 'static,
 {
-    // Default border mode to Reflect for better edge detection
-    let border_mode = mode.unwrap_or(MorphBorderMode::Reflect);
-
-    // Apply dilation and erosion
-    let dilated = grey_dilation(input, size, structure, Some(border_mode), cval, origin)?;
-    let eroded = grey_erosion(input, size, structure, Some(border_mode), cval, origin)?;
-
-    // Convert to 2D arrays for element-wise operation
-    if let (Ok(dilated_2d), Ok(eroded_2d), Ok(input_2d)) = (
-        dilated.clone().into_dimensionality::<Ix2>(),
-        eroded.clone().into_dimensionality::<Ix2>(),
-        input.clone().into_dimensionality::<Ix2>(),
-    ) {
-        // Calculate Laplace
-        let mut result_2d = Array2::from_elem(dilated_2d.dim(), safe_f64_to_float::<T>(0.0)?);
-        let two: T = crate::utils::safe_f64_to_float::<T>(2.0)?;
-
-        // Compute (dilated + eroded) - 2 * input
-        for (((d, e), i), r) in dilated_2d
-            .iter()
-            .zip(eroded_2d.iter())
-            .zip(input_2d.iter())
-            .zip(result_2d.iter_mut())
-        {
-            // Take absolute value to ensure peaks and valleys are both positive
-            *r = (*d + *e - two * *i).abs();
-        }
-
-        // Convert back to original dimensionality
-        return result_2d.into_dimensionality().map_err(|_| {
-            NdimageError::DimensionError(
-                "Failed to convert result back to original dimensionality".to_string(),
-            )
-        });
-    }
-
-    // If we couldn't convert to 2D, compute element-wise without 2D conversion
-    let mut result = Array::from_elem(input.raw_dim(), safe_f64_to_float::<T>(0.0)?);
-
-    // Calculate Laplace as (dilated + eroded) - 2 * input
-    let two = safe_f64_to_float::<T>(2.0)?;
-    for (((d, e), inp), r) in dilated
-        .iter()
-        .zip(eroded.iter())
-        .zip(input.iter())
-        .zip(result.iter_mut())
-    {
-        // Take absolute value to ensure peaks and valleys are both positive
-        *r = (*d + *e - two * *inp).abs();
-    }
-
-    Ok(result)
+    let dilated = grey_dilation(input, size, structure, mode, cval, origin)?;
+    let eroded = grey_erosion(input, size, structure, mode, cval, origin)?;
+    let sum = combine(&dilated, &eroded, |d, e| d + e);
+    Ok(combine(&sum, input, |s, x| s - x - x))
 }
 
 /// Apply white tophat transformation to a grayscale array
@@ -869,46 +479,18 @@ pub fn white_tophat<T, D>(
     origin: Option<&[isize]>,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + 'static,
+    T: Float
+        + FromPrimitive
+        + Debug
+        + std::ops::AddAssign
+        + std::ops::DivAssign
+        + Send
+        + Sync
+        + 'static,
     D: Dimension + 'static,
 {
-    // Apply opening
     let opened = grey_opening(input, size, structure, mode, cval, origin)?;
-
-    // Convert to 2D arrays for element-wise operation
-    if let (Ok(input_2d), Ok(opened_2d)) = (
-        input.clone().into_dimensionality::<Ix2>(),
-        opened.clone().into_dimensionality::<Ix2>(),
-    ) {
-        // Calculate white tophat
-        let mut result_2d = Array2::from_elem(input_2d.dim(), safe_f64_to_float::<T>(0.0)?);
-
-        // Compute input - opened
-        for ((i, o), r) in input_2d
-            .iter()
-            .zip(opened_2d.iter())
-            .zip(result_2d.iter_mut())
-        {
-            *r = *i - *o;
-        }
-
-        // Convert back to original dimensionality
-        return result_2d.into_dimensionality().map_err(|_| {
-            NdimageError::DimensionError(
-                "Failed to convert result back to original dimensionality".to_string(),
-            )
-        });
-    }
-
-    // If we couldn't convert to 2D, compute element-wise without 2D conversion
-    let mut result = Array::from_elem(input.raw_dim(), safe_f64_to_float::<T>(0.0)?);
-
-    // Calculate white tophat as input - opened
-    for ((inp, op), r) in input.iter().zip(opened.iter()).zip(result.iter_mut()) {
-        *r = *inp - *op;
-    }
-
-    Ok(result)
+    Ok(combine(input, &opened, |x, o| x - o))
 }
 
 /// Apply black tophat transformation to a grayscale array
@@ -960,242 +542,18 @@ pub fn black_tophat<T, D>(
     origin: Option<&[isize]>,
 ) -> NdimageResult<Array<T, D>>
 where
-    T: Float + FromPrimitive + Debug + std::ops::AddAssign + std::ops::DivAssign + 'static,
+    T: Float
+        + FromPrimitive
+        + Debug
+        + std::ops::AddAssign
+        + std::ops::DivAssign
+        + Send
+        + Sync
+        + 'static,
     D: Dimension + 'static,
 {
-    // Default border mode to Reflect for better handling at edges
-    let border_mode = mode.unwrap_or(MorphBorderMode::Reflect);
-
-    // Apply closing
-    let closed = grey_closing(input, size, structure, Some(border_mode), cval, origin)?;
-
-    // Convert to 2D arrays for element-wise operation
-    if let (Ok(closed_2d), Ok(input_2d)) = (
-        closed.clone().into_dimensionality::<Ix2>(),
-        input.clone().into_dimensionality::<Ix2>(),
-    ) {
-        // Calculate black tophat
-        let mut result_2d = Array2::from_elem(input_2d.dim(), safe_f64_to_float::<T>(0.0)?);
-
-        // Compute closed - input
-        for ((c, i), r) in closed_2d
-            .iter()
-            .zip(input_2d.iter())
-            .zip(result_2d.iter_mut())
-        {
-            *r = *c - *i;
-        }
-
-        // Convert back to original dimensionality
-        return result_2d.into_dimensionality().map_err(|_| {
-            NdimageError::DimensionError(
-                "Failed to convert result back to original dimensionality".to_string(),
-            )
-        });
-    }
-
-    // If we couldn't convert to 2D, compute element-wise without 2D conversion
-    let mut result = Array::from_elem(input.raw_dim(), safe_f64_to_float::<T>(0.0)?);
-
-    // Calculate black tophat as closed - input
-    for ((cl, inp), r) in closed.iter().zip(input.iter()).zip(result.iter_mut()) {
-        *r = *cl - *inp;
-    }
-
-    Ok(result)
-}
-
-/// Apply a grayscale morphological operation to an n-dimensional array
-#[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
-fn apply_grey_morphology_nd<T, D>(
-    input: &Array<T, D>,
-    structure: Option<&Array<bool, D>>,
-    size: Option<usize>,
-    footprint: Option<&Array<bool, D>>,
-    iterations: usize,
-    mode: Option<MorphBorderMode>,
-    cval: Option<T>,
-    origin: Option<isize>,
-    operation: MorphOperation,
-) -> NdimageResult<Array<T, D>>
-where
-    T: Float + FromPrimitive + Debug + Clone,
-    D: Dimension,
-{
-    let border_mode = mode.unwrap_or(MorphBorderMode::Constant);
-    let constant_value = cval.unwrap_or(T::zero());
-
-    // For generic dimensional operations, convert to IxDyn and process
-    let input_dyn = input
-        .to_owned()
-        .into_shape_with_order(scirs2_core::ndarray::IxDyn(input.shape()))
-        .map_err(|_| {
-            NdimageError::DimensionError("Failed to convert to dynamic dimension".to_string())
-        })?;
-
-    // Get or create structure element
-    let struct_elem = if let Some(s) = structure {
-        s.to_owned()
-            .into_shape_with_order(scirs2_core::ndarray::IxDyn(s.shape()))
-            .map_err(|_| {
-                NdimageError::DimensionError(
-                    "Failed to convert structure to dynamic dimension".to_string(),
-                )
-            })?
-    } else if let Some(f) = footprint {
-        f.to_owned()
-            .into_shape_with_order(scirs2_core::ndarray::IxDyn(f.shape()))
-            .map_err(|_| {
-                NdimageError::DimensionError(
-                    "Failed to convert footprint to dynamic dimension".to_string(),
-                )
-            })?
-    } else {
-        // Generate default structure based on size
-        let kernel_size = size.unwrap_or(3);
-        if kernel_size % 2 == 0 {
-            return Err(NdimageError::InvalidInput(
-                "Kernel size must be odd".to_string(),
-            ));
-        }
-
-        // Create a box structure of the specified size
-        let shape: Vec<_> = (0..input.ndim()).map(|_| kernel_size).collect();
-        Array::from_elem(scirs2_core::ndarray::IxDyn(&shape), true)
-    };
-
-    // Get structure center
-    let center = origin.unwrap_or((struct_elem.shape()[0] as isize) / 2);
-    let center_vec = vec![center; struct_elem.ndim()];
-
-    // Apply operation iteratively
-    let mut result = input_dyn.clone();
-
-    for _ in 0..iterations {
-        let temp = result.clone();
-
-        // Apply morphological operation to each pixel
-        for idx in scirs2_core::ndarray::indices(input_dyn.shape().to_vec()) {
-            let idx_vec: Vec<_> = idx.slice().to_vec();
-
-            // Initialize with appropriate value based on operation
-            let init_val = match operation {
-                MorphOperation::Erosion => T::infinity(),
-                MorphOperation::Dilation => T::neg_infinity(),
-            };
-
-            let mut extrema = init_val;
-
-            // Check neighborhood defined by structure element
-            for str_idx in scirs2_core::ndarray::indices(struct_elem.shape()) {
-                let str_idx_vec: Vec<_> = str_idx.slice().to_vec();
-
-                // Skip if structure element is false
-                let struct_val = struct_elem.get(str_idx_vec.as_slice());
-                if let Some(&false) = struct_val {
-                    continue;
-                }
-
-                // Calculate corresponding input position
-                let mut input_pos = vec![0isize; input.ndim()];
-                for d in 0..input.ndim() {
-                    input_pos[d] = idx_vec[d] as isize + str_idx_vec[d] as isize - center_vec[d];
-                }
-
-                // Check if position is within bounds
-                let mut within_bounds = true;
-                for (d, &pos) in input_pos.iter().enumerate().take(input.ndim()) {
-                    if pos < 0 || pos >= input.shape()[d] as isize {
-                        within_bounds = false;
-                        break;
-                    }
-                }
-
-                // Get the value with proper border handling
-                let val = if within_bounds {
-                    let input_idx: Vec<_> = input_pos.iter().map(|&x| x as usize).collect();
-                    temp[scirs2_core::ndarray::IxDyn(&input_idx)]
-                } else {
-                    match border_mode {
-                        MorphBorderMode::Constant => constant_value,
-                        MorphBorderMode::Reflect => {
-                            // Reflect: mirror values at boundaries (duplicates edge)
-                            let reflected_idx: Vec<_> = input_pos
-                                .iter()
-                                .enumerate()
-                                .map(|(d, &pos)| {
-                                    let size = input.shape()[d] as isize;
-                                    reflect_index(pos, size)
-                                })
-                                .collect();
-                            temp[scirs2_core::ndarray::IxDyn(&reflected_idx)]
-                        }
-                        MorphBorderMode::Mirror => {
-                            // Mirror: reflect without duplicating edge
-                            let mirrored_idx: Vec<_> = input_pos
-                                .iter()
-                                .enumerate()
-                                .map(|(d, &pos)| {
-                                    let size = input.shape()[d] as isize;
-                                    mirror_index(pos, size)
-                                })
-                                .collect();
-                            temp[scirs2_core::ndarray::IxDyn(&mirrored_idx)]
-                        }
-                        MorphBorderMode::Wrap => {
-                            // Wrap: periodic boundary conditions
-                            let wrapped_idx: Vec<_> = input_pos
-                                .iter()
-                                .enumerate()
-                                .map(|(d, &pos)| {
-                                    let size = input.shape()[d] as isize;
-                                    wrap_index(pos, size)
-                                })
-                                .collect();
-                            temp[scirs2_core::ndarray::IxDyn(&wrapped_idx)]
-                        }
-                        MorphBorderMode::Nearest => {
-                            // Nearest: clamp to edge values
-                            let clamped_idx: Vec<_> = input_pos
-                                .iter()
-                                .enumerate()
-                                .map(|(d, &pos)| {
-                                    let size = input.shape()[d] as isize;
-                                    nearest_index(pos, size)
-                                })
-                                .collect();
-                            temp[scirs2_core::ndarray::IxDyn(&clamped_idx)]
-                        }
-                    }
-                };
-
-                // Update extrema based on operation
-                match operation {
-                    MorphOperation::Erosion => {
-                        if val < extrema {
-                            extrema = val;
-                        }
-                    }
-                    MorphOperation::Dilation => {
-                        if val > extrema {
-                            extrema = val;
-                        }
-                    }
-                }
-            }
-
-            // Set result
-            result[scirs2_core::ndarray::IxDyn(&idx_vec)] = extrema;
-        }
-    }
-
-    // Convert back to original type
-    result.into_shape_with_order(input.raw_dim()).map_err(|_| {
-        NdimageError::DimensionError(
-            "Failed to convert back to original dimensionality".to_string(),
-        )
-    })
+    let closed = grey_closing(input, size, structure, mode, cval, origin)?;
+    Ok(combine(&closed, input, |c, x| c - x))
 }
 
 #[cfg(test)]
@@ -1348,9 +706,9 @@ mod tests {
         let result = morphological_laplace(&input, None, None, None, None, None)
             .expect("morphological_laplace should succeed for test");
 
-        // Both peak and valley should be highlighted
-        assert!(result[[2, 2]] > 0.0);
-        assert!(result[[4, 4]] > 0.0);
+        // Negative on the peak (2 + 1 - 4), positive in the valley (1 + 0 - 0)
+        assert_eq!(result[[2, 2]], -1.0);
+        assert_eq!(result[[4, 4]], 1.0);
 
         // Uniform regions should have low response
         assert!(result[[0, 0]].abs() < 0.1);

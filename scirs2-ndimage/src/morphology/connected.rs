@@ -3,6 +3,8 @@
 use scirs2_core::ndarray::{Array, Dimension, IxDyn};
 use std::collections::HashMap;
 
+use super::element::{flood, Element};
+use super::structuring::generate_binary_structure;
 use super::Connectivity;
 use crate::error::{NdimageError, NdimageResult};
 
@@ -42,21 +44,6 @@ impl UnionFind {
                 self.rank[root_x] += 1;
             }
         }
-    }
-
-    fn get_component_mapping(&mut self) -> HashMap<usize, usize> {
-        let mut mapping = HashMap::new();
-        let mut next_label = 1;
-
-        for i in 0..self.parent.len() {
-            let root = self.find(i);
-            if !mapping.contains_key(&root) {
-                mapping.insert(root, next_label);
-                next_label += 1;
-            }
-        }
-
-        mapping
     }
 }
 
@@ -230,13 +217,15 @@ fn unravel_index(_flatindex: usize, shape: &[usize]) -> Vec<usize> {
 /// # Arguments
 ///
 /// * `input` - Input binary array
-/// * `structure` - Structuring element (if None, uses a box with connectivity 1)
-/// * `connectivity` - Connectivity type (default: Face)
-/// * `background` - Whether to consider background as a feature (default: false)
+/// * `structure` - The elements that are connected to the one in the center: three elements
+///   along every axis, symmetric about the center
+/// * `connectivity` - Connectivity type, if no structure is given (default: Face)
+/// * `background` - Label the background instead of the objects (default: false)
 ///
 /// # Returns
 ///
-/// * `Result<(Array<usize, D>, usize)>` - Labeled array and number of labels
+/// * `Result<(Array<usize, D>, usize)>` - Labeled array and number of labels, which count
+///   from 1 in the order in which the components begin
 #[allow(dead_code)]
 pub fn label<D>(
     input: &Array<bool, D>,
@@ -254,84 +243,56 @@ where
         ));
     }
 
-    let conn = connectivity.unwrap_or(Connectivity::Face);
-    let bg = background.unwrap_or(false);
+    let structure = match structure {
+        Some(structure) => structure.clone().into_dyn(),
+        None => {
+            generate_binary_structure(input.ndim(), connectivity.unwrap_or(Connectivity::Face))?
+        }
+    };
+    if structure.ndim() != input.ndim() {
+        return Err(NdimageError::DimensionError(format!(
+            "Structure must have same rank as input (got {} expected {})",
+            structure.ndim(),
+            input.ndim()
+        )));
+    }
+    if structure.shape().iter().any(|&n| n != 3) {
+        return Err(NdimageError::InvalidInput(
+            "Structure must have three elements along every axis".into(),
+        ));
+    }
+    let steps = Element::new(structure, None)?.steps();
+    // Neighbourhood has to be mutual, else the components depend on the order of the scan
+    if steps
+        .iter()
+        .zip(steps.iter().rev())
+        .any(|(a, b)| a.iter().zip(b).any(|(a, b)| *a != -b))
+    {
+        return Err(NdimageError::InvalidInput(
+            "Structure must be symmetric about its center".into(),
+        ));
+    }
 
-    // Structure must have same rank as input
-    if let Some(struct_elem) = structure {
-        if struct_elem.ndim() != input.ndim() {
-            return Err(NdimageError::DimensionError(format!(
-                "Structure must have same rank as input (got {} expected {})",
-                struct_elem.ndim(),
-                input.ndim()
-            )));
+    let wanted = !background.unwrap_or(false);
+    let pixels: Vec<bool> = input.iter().map(|&pixel| pixel == wanted).collect();
+    let mut labels = vec![0; pixels.len()];
+    let mut count = 0;
+    for at in 0..pixels.len() {
+        if pixels[at] && labels[at] == 0 {
+            count += 1;
+            flood(
+                input.shape(),
+                &steps,
+                vec![at],
+                |to| pixels[to],
+                &mut labels,
+                count,
+            );
         }
     }
-
-    let shape = input.shape();
-    let total_elements: usize = shape.iter().product();
-
-    if total_elements == 0 {
-        let output = Array::<usize, D>::zeros(input.raw_dim());
-        return Ok((output, 0));
-    }
-
-    // Initialize Union-Find data structure
-    let mut uf = UnionFind::new(total_elements);
-
-    // Convert to dynamic array for easier indexing
-    let input_dyn = input.clone().into_dyn();
-
-    // First pass: scan all pixels and union adjacent foreground pixels
-    for flat_idx in 0..total_elements {
-        let indices = unravel_index(flat_idx, shape);
-        let current_pixel = input_dyn[IxDyn(&indices)];
-
-        // Only process foreground pixels (or background if bg=true)
-        if current_pixel == !bg {
-            // Get neighbors based on connectivity
-            let neighbors = get_neighbors(&indices, shape, conn);
-
-            for neighbor_indices in neighbors {
-                let neighbor_pixel = input_dyn[IxDyn(&neighbor_indices)];
-
-                // If neighbor is also foreground, union them
-                if neighbor_pixel == current_pixel {
-                    let neighbor_flat_idx = ravel_index(&neighbor_indices, shape);
-                    uf.union(flat_idx, neighbor_flat_idx);
-                }
-            }
-        }
-    }
-
-    // Get component mapping (root -> label)
-    let component_mapping = uf.get_component_mapping();
-
-    // Create output array
-    let mut output = Array::<usize, D>::zeros(input.raw_dim());
-    let mut num_labels = 0;
-
-    // Second pass: assign labels
-    let mut output_dyn = output.clone().into_dyn();
-    for flat_idx in 0..total_elements {
-        let indices = unravel_index(flat_idx, shape);
-        let pixel = input_dyn[IxDyn(&indices)];
-
-        if pixel == !bg {
-            let root = uf.find(flat_idx);
-            if let Some(&label) = component_mapping.get(&root) {
-                output_dyn[IxDyn(&indices)] = label;
-                num_labels = num_labels.max(label);
-            }
-        }
-    }
-
-    // Convert back to original dimension type
-    output = output_dyn.into_dimensionality::<D>().map_err(|_| {
-        NdimageError::DimensionError("Failed to convert back to original dimension type".into())
-    })?;
-
-    Ok((output, num_labels))
+    let labels = Array::from_shape_vec(input.raw_dim(), labels)
+        .map_err(|e| NdimageError::DimensionError(e.to_string()))?;
+    Ok((labels, count))
 }
 
 /// Find the boundaries of objects in a labeled array

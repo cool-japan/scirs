@@ -5,9 +5,7 @@
 //! It includes wrapper functions, parameter mappings, and migration utilities.
 
 use crate::error::{NdimageError, NdimageResult};
-use crate::filters::*;
-use crate::interpolation::BoundaryMode;
-use scirs2_core::ndarray::{Array, ArrayView, ArrayViewMut, Dimension};
+use scirs2_core::ndarray::{Array, ArrayD, ArrayView, ArrayViewMut, Dimension};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -18,6 +16,46 @@ use std::fmt::Debug;
 /// function signatures and parameter names that SciPy users are familiar with.
 pub mod scipy_ndimage {
     use super::*;
+
+    /// Give the result the dimension of the input, and copy it to `output` if there is one
+    fn finish<T: Clone, D: Dimension>(
+        result: ArrayD<T>,
+        output: Option<&mut ArrayViewMut<T, D>>,
+    ) -> NdimageResult<Array<T, D>> {
+        let result = result
+            .into_dimensionality::<D>()
+            .map_err(|e| NdimageError::DimensionError(e.to_string()))?;
+        if let Some(output) = output {
+            if output.shape() != result.shape() {
+                return Err(NdimageError::DimensionError(format!(
+                    "Output must have the shape {:?} (got {:?})",
+                    result.shape(),
+                    output.shape()
+                )));
+            }
+            output.assign(&result);
+        }
+        Ok(result)
+    }
+
+    /// The structure, by default the element and its direct neighbours, with the index of
+    /// the element that SciPy's `origin` names
+    fn element<D: Dimension>(
+        rank: usize,
+        structure: Option<ArrayView<bool, D>>,
+        origin: Option<Vec<isize>>,
+    ) -> NdimageResult<(ArrayD<bool>, Vec<isize>)> {
+        let structure = match structure {
+            Some(structure) => structure.to_owned().into_dyn(),
+            None => crate::morphology::generate_binary_structure(
+                rank,
+                crate::morphology::Connectivity::Face,
+            )?,
+        };
+        let origin = origin.unwrap_or_else(|| vec![0; rank]);
+        let origin = crate::scipy_compat::element_origin(structure.shape(), &origin)?;
+        Ok((structure, origin))
+    }
 
     /// SciPy-compatible gaussian_filter function
     ///
@@ -35,44 +73,19 @@ pub mod scipy_ndimage {
         T: Float + FromPrimitive + Debug + Clone + Send + Sync,
         D: Dimension,
     {
-        // Convert SciPy parameters to scirs2-ndimage parameters
-        let boundary_mode = match mode.unwrap_or("reflect") {
-            "constant" => BorderMode::Constant,
-            "reflect" => BorderMode::Reflect,
-            "mirror" => BorderMode::Mirror,
-            "wrap" => BorderMode::Wrap,
-            "nearest" => BorderMode::Nearest,
-            _ => BorderMode::Reflect, // Default fallback
-        };
-
-        // For now, handle 2D case (can be extended to n-dimensional)
-        if D::NDIM == Some(2) {
-            let input_2d = input
-                .into_dimensionality::<scirs2_core::ndarray::Ix2>()
-                .map_err(|_| NdimageError::InvalidInput("Expected 2D array".to_string()))?;
-
-            // Convert to f64, apply filter, convert back
-            let input_f64 = input_2d.mapv(|x| x.to_f64().unwrap_or(0.0));
-
-            let result_f64 = crate::filters::gaussian_filter(
-                &input_f64,
-                sigma,
-                Some(boundary_mode),
-                None, // truncate parameter
-            )?;
-
-            // Convert back to type T
-            let result = result_f64.mapv(|x| T::from_f64(x).unwrap_or_else(|| T::zero()));
-
-            // Convert back to original dimension type
-            result.into_dimensionality::<D>().map_err(|_| {
-                NdimageError::ComputationError("Failed to convert result dimension".to_string())
-            })
-        } else {
-            Err(NdimageError::InvalidInput(
-                "Only 2D arrays are currently supported in compatibility layer".to_string(),
-            ))
-        }
+        let sigma = vec![sigma];
+        let result = crate::scipy_compat::gaussian_filter(
+            &input.mapv(|x| x.to_f64().unwrap_or(f64::NAN)).into_dyn(),
+            sigma,
+            order,
+            mode,
+            cval.and_then(|c| c.to_f64()),
+            truncate,
+        )?;
+        finish(
+            result.mapv(|x| T::from_f64(x).unwrap_or_else(T::nan)),
+            output,
+        )
     }
 
     /// SciPy-compatible median_filter function
@@ -98,41 +111,16 @@ pub mod scipy_ndimage {
             + 'static,
         D: Dimension + 'static,
     {
-        let boundary_mode = match mode.unwrap_or("reflect") {
-            "constant" => BorderMode::Constant,
-            "reflect" => BorderMode::Reflect,
-            "mirror" => BorderMode::Mirror,
-            "wrap" => BorderMode::Wrap,
-            "nearest" => BorderMode::Nearest,
-            _ => BorderMode::Reflect,
-        };
-
-        if D::NDIM == Some(2) {
-            let input_2d = input
-                .into_dimensionality::<scirs2_core::ndarray::Ix2>()
-                .map_err(|_| NdimageError::InvalidInput("Expected 2D array".to_string()))?;
-
-            let kernel_size = size.unwrap_or(vec![3, 3]);
-            if kernel_size.len() != 2 {
-                return Err(NdimageError::InvalidInput(
-                    "Size must have 2 elements for 2D arrays".to_string(),
-                ));
-            }
-
-            let result = crate::filters::median_filter(
-                &input_2d.to_owned(),
-                &kernel_size,
-                Some(boundary_mode),
-            )?;
-
-            result.into_dimensionality::<D>().map_err(|_| {
-                NdimageError::ComputationError("Failed to convert result dimension".to_string())
-            })
-        } else {
-            Err(NdimageError::InvalidInput(
-                "Only 2D arrays are currently supported in compatibility layer".to_string(),
-            ))
-        }
+        let result = crate::scipy_compat::generic_rank(
+            &input.into_dyn(),
+            size.as_deref(),
+            footprint.map(|f| f.into_dyn()).as_ref(),
+            mode,
+            cval,
+            origin.as_deref(),
+            |count| count / 2,
+        )?;
+        finish(result, output)
     }
 
     /// SciPy-compatible uniform_filter function
@@ -156,42 +144,10 @@ pub mod scipy_ndimage {
             + 'static,
         D: Dimension + 'static,
     {
-        let boundary_mode = match mode.unwrap_or("reflect") {
-            "constant" => BorderMode::Constant,
-            "reflect" => BorderMode::Reflect,
-            "mirror" => BorderMode::Mirror,
-            "wrap" => BorderMode::Wrap,
-            "nearest" => BorderMode::Nearest,
-            _ => BorderMode::Reflect,
-        };
-
-        if D::NDIM == Some(2) {
-            let input_2d = input
-                .into_dimensionality::<scirs2_core::ndarray::Ix2>()
-                .map_err(|_| NdimageError::InvalidInput("Expected 2D array".to_string()))?;
-
-            let kernel_size = size.unwrap_or(vec![3, 3]);
-            if kernel_size.len() != 2 {
-                return Err(NdimageError::InvalidInput(
-                    "Size must have 2 elements for 2D arrays".to_string(),
-                ));
-            }
-
-            let result = crate::filters::uniform_filter(
-                &input_2d.to_owned(),
-                &kernel_size,
-                Some(boundary_mode),
-                None,
-            )?;
-
-            result.into_dimensionality::<D>().map_err(|_| {
-                NdimageError::ComputationError("Failed to convert result dimension".to_string())
-            })
-        } else {
-            Err(NdimageError::InvalidInput(
-                "Only 2D arrays are currently supported in compatibility layer".to_string(),
-            ))
-        }
+        let size = size.unwrap_or_else(|| vec![3]);
+        let result =
+            crate::scipy_compat::uniform_filter(&input.into_dyn(), size, mode, cval, origin)?;
+        finish(result, output)
     }
 
     /// SciPy-compatible sobel function
@@ -214,32 +170,16 @@ pub mod scipy_ndimage {
             + 'static,
         D: Dimension + 'static,
     {
-        let boundary_mode = match mode.unwrap_or("reflect") {
-            "constant" => BorderMode::Constant,
-            "reflect" => BorderMode::Reflect,
-            "mirror" => BorderMode::Mirror,
-            "wrap" => BorderMode::Wrap,
-            "nearest" => BorderMode::Nearest,
-            _ => BorderMode::Reflect,
-        };
-
-        if D::NDIM == Some(2) {
-            let input_2d = input
-                .into_dimensionality::<scirs2_core::ndarray::Ix2>()
-                .map_err(|_| NdimageError::InvalidInput("Expected 2D array".to_string()))?;
-
-            let axis_usize = axis.unwrap_or(0) as usize;
-            let result =
-                crate::filters::sobel(&input_2d.to_owned(), axis_usize, Some(boundary_mode))?;
-
-            result.into_dimensionality::<D>().map_err(|_| {
-                NdimageError::ComputationError("Failed to convert result dimension".to_string())
-            })
-        } else {
-            Err(NdimageError::InvalidInput(
-                "Only 2D arrays are currently supported in compatibility layer".to_string(),
+        let rank = input.ndim() as isize;
+        let axis = axis.unwrap_or(-1);
+        let counted = if axis < 0 { axis + rank } else { axis };
+        let counted = usize::try_from(counted).map_err(|_| {
+            NdimageError::InvalidInput(format!(
+                "Axis {axis} is out of bounds for array of dimension {rank}"
             ))
-        }
+        })?;
+        let result = crate::scipy_compat::sobel(&input.into_dyn(), Some(counted), mode, cval)?;
+        finish(result, output)
     }
 
     /// SciPy-compatible binary_erosion function
@@ -256,45 +196,17 @@ pub mod scipy_ndimage {
     where
         D: Dimension,
     {
-        if D::NDIM == Some(2) {
-            let input_2d = input
-                .into_dimensionality::<scirs2_core::ndarray::Ix2>()
-                .map_err(|_| NdimageError::InvalidInput("Expected 2D array".to_string()))?
-                .to_owned();
-
-            let structure_2d = structure
-                .map(|s| {
-                    s.into_dimensionality::<scirs2_core::ndarray::Ix2>()
-                        .ok()
-                        .map(|arr| arr.to_owned())
-                })
-                .flatten();
-            let mask_2d = mask
-                .map(|m| {
-                    m.into_dimensionality::<scirs2_core::ndarray::Ix2>()
-                        .ok()
-                        .map(|arr| arr.to_owned())
-                })
-                .flatten();
-
-            let result = crate::morphology::binary_erosion(
-                &input_2d,
-                structure_2d.as_ref(),
-                iterations,
-                mask_2d.as_ref(),
-                border_value,
-                None, // origin parameter not directly supported
-                brute_force,
-            )?;
-
-            result.into_dimensionality::<D>().map_err(|_| {
-                NdimageError::ComputationError("Failed to convert result dimension".to_string())
-            })
-        } else {
-            Err(NdimageError::InvalidInput(
-                "Only 2D arrays are currently supported in compatibility layer".to_string(),
-            ))
-        }
+        let (structure, origin) = element(input.ndim(), structure, origin)?;
+        let result = crate::morphology::binary_erosion(
+            &input.to_owned().into_dyn(),
+            Some(&structure),
+            crate::scipy_compat::scipy_iterations(iterations),
+            mask.map(|m| m.to_owned().into_dyn()).as_ref(),
+            border_value,
+            Some(&origin),
+            brute_force,
+        )?;
+        finish(result, output)
     }
 
     /// SciPy-compatible binary_dilation function
@@ -311,45 +223,17 @@ pub mod scipy_ndimage {
     where
         D: Dimension,
     {
-        if D::NDIM == Some(2) {
-            let input_2d = input
-                .into_dimensionality::<scirs2_core::ndarray::Ix2>()
-                .map_err(|_| NdimageError::InvalidInput("Expected 2D array".to_string()))?
-                .to_owned();
-
-            let structure_2d = structure
-                .map(|s| {
-                    s.into_dimensionality::<scirs2_core::ndarray::Ix2>()
-                        .ok()
-                        .map(|arr| arr.to_owned())
-                })
-                .flatten();
-            let mask_2d = mask
-                .map(|m| {
-                    m.into_dimensionality::<scirs2_core::ndarray::Ix2>()
-                        .ok()
-                        .map(|arr| arr.to_owned())
-                })
-                .flatten();
-
-            let result = crate::morphology::binary_dilation(
-                &input_2d,
-                structure_2d.as_ref(),
-                iterations,
-                mask_2d.as_ref(),
-                border_value,
-                None, // origin parameter not directly supported
-                brute_force,
-            )?;
-
-            result.into_dimensionality::<D>().map_err(|_| {
-                NdimageError::ComputationError("Failed to convert result dimension".to_string())
-            })
-        } else {
-            Err(NdimageError::InvalidInput(
-                "Only 2D arrays are currently supported in compatibility layer".to_string(),
-            ))
-        }
+        let (structure, origin) = element(input.ndim(), structure, origin)?;
+        let result = crate::morphology::binary_dilation(
+            &input.to_owned().into_dyn(),
+            Some(&structure),
+            crate::scipy_compat::scipy_iterations(iterations),
+            mask.map(|m| m.to_owned().into_dyn()).as_ref(),
+            border_value,
+            Some(&origin),
+            brute_force,
+        )?;
+        finish(result, output)
     }
 
     /// SciPy-compatible zoom function
@@ -438,38 +322,13 @@ pub mod scipy_ndimage {
     where
         D: Dimension,
     {
-        if D::NDIM == Some(2) {
-            let input_2d = input
-                .into_dimensionality::<scirs2_core::ndarray::Ix2>()
-                .map_err(|_| NdimageError::InvalidInput("Expected 2D array".to_string()))?
-                .to_owned();
-
-            let structure_2d = structure
-                .map(|s| {
-                    s.into_dimensionality::<scirs2_core::ndarray::Ix2>()
-                        .ok()
-                        .map(|arr| arr.to_owned())
-                })
-                .flatten();
-
-            let (labeled, num_features) = crate::morphology::label(
-                &input_2d,
-                structure_2d.as_ref(),
-                None, // connectivity
-                None, // background
-            )?;
-
-            let labeled_i32 = labeled.mapv(|v| v as i32);
-            let labeled_nd = labeled_i32.into_dimensionality::<D>().map_err(|_| {
-                NdimageError::ComputationError("Failed to convert result dimension".to_string())
-            })?;
-
-            Ok((labeled_nd, num_features))
-        } else {
-            Err(NdimageError::InvalidInput(
-                "Only 2D arrays are currently supported in compatibility layer".to_string(),
-            ))
-        }
+        let (labels, count) = crate::morphology::label(
+            &input.to_owned().into_dyn(),
+            structure.map(|s| s.to_owned().into_dyn()).as_ref(),
+            None,
+            None,
+        )?;
+        Ok((finish(labels.mapv(|label| label as i32), output)?, count))
     }
 
     /// SciPy-compatible center_of_mass function
