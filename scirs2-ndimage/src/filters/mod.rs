@@ -63,7 +63,7 @@ mod edge;
 mod edge_optimized;
 mod extrema;
 mod fourier;
-mod gaussian;
+pub(crate) mod gaussian;
 mod generic;
 mod median;
 mod memory_efficient;

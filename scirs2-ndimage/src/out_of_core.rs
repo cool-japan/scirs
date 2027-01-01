@@ -145,12 +145,8 @@ impl<T: Float + FromPrimitive + Clone + Send + Sync> ComposedPipeline<T> {
     }
 
     /// Get the maximum required overlap
-    pub fn max_overlap(&self) -> usize {
-        self.stages
-            .iter()
-            .map(|s| s.required_overlap())
-            .max()
-            .unwrap_or(0)
+    pub fn total_overlap(&self) -> usize {
+        self.stages.iter().map(|s| s.required_overlap()).sum()
     }
 
     /// Get the number of stages
@@ -523,13 +519,9 @@ where
         self
     }
 
-    /// Get the maximum required overlap across all stages
-    fn max_overlap(&self) -> usize {
-        self.stages
-            .iter()
-            .map(|s| s.required_overlap())
-            .max()
-            .unwrap_or(0)
+    /// The overlap for all stages in sequence, each of which spoils the edge of a chunk anew
+    fn total_overlap(&self) -> usize {
+        self.stages.iter().map(|s| s.required_overlap()).sum()
     }
 
     /// Calculate chunk size based on configuration
@@ -555,7 +547,7 @@ where
 
         let element_size = std::mem::size_of::<T>();
         let chunk_size = self.calculate_chunk_size(element_size);
-        let overlap = self.max_overlap();
+        let overlap = self.total_overlap();
 
         let chunk_iter = ChunkRegionIterator::new(shape, (chunk_size, chunk_size), overlap);
         let total_chunks = chunk_iter.total_chunks();
@@ -630,7 +622,7 @@ where
 
         let element_size = std::mem::size_of::<T>();
         let chunk_size = self.calculate_chunk_size(element_size);
-        let overlap = self.max_overlap();
+        let overlap = self.total_overlap();
         let shape = (input.nrows(), input.ncols());
 
         // If image is small enough, process directly

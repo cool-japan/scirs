@@ -121,7 +121,8 @@ impl ChunkedMorphology {
         let processor = ChunkedImageProcessor::new(self.chunking_config.clone());
         let operation =
             ChunkedGreyErosion::new(size, self.config.border_mode, self.config.iterations);
-        processor.process(input, &operation)
+        let wraps = self.config.border_mode == MorphBorderMode::Wrap;
+        processor.process_with_border(input, &operation, wraps)
     }
 
     /// Apply grey-scale dilation with chunked processing
@@ -132,7 +133,8 @@ impl ChunkedMorphology {
         let processor = ChunkedImageProcessor::new(self.chunking_config.clone());
         let operation =
             ChunkedGreyDilation::new(size, self.config.border_mode, self.config.iterations);
-        processor.process(input, &operation)
+        let wraps = self.config.border_mode == MorphBorderMode::Wrap;
+        processor.process_with_border(input, &operation, wraps)
     }
 
     /// Apply grey-scale opening (erosion followed by dilation)
@@ -164,7 +166,8 @@ impl ChunkedMorphology {
     {
         let processor = ChunkedImageProcessor::new(self.chunking_config.clone());
         let operation = ChunkedMorphGradient::new(size, self.config.border_mode);
-        processor.process(input, &operation)
+        let wraps = self.config.border_mode == MorphBorderMode::Wrap;
+        processor.process_with_border(input, &operation, wraps)
     }
 
     /// Apply white top-hat (image - opening)

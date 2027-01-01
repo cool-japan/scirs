@@ -112,7 +112,10 @@ pub fn gaussian_kernel1d_f64(sigma: f64, truncate: f64) -> NdimageResult<Array1<
 }
 
 /// Gaussian weights out to `int(truncate * sigma + 0.5)` samples on each side, as in SciPy
-fn gaussian_kernel<T: Float + FromPrimitive>(sigma: T, truncate: T) -> NdimageResult<Vec<T>> {
+pub(crate) fn gaussian_kernel<T: Float + FromPrimitive>(
+    sigma: T,
+    truncate: T,
+) -> NdimageResult<Vec<T>> {
     if !sigma.is_finite() || sigma <= T::zero() {
         return Err(NdimageError::InvalidInput("Sigma must be positive".into()));
     }

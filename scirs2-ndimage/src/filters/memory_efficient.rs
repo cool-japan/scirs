@@ -9,9 +9,11 @@ use std::fmt::Debug;
 
 use crate::chunked::{process_chunked, ChunkConfig, ChunkPosition, ChunkProcessor};
 use crate::error::{NdimageError, NdimageResult};
+use crate::filters::border::with_wrapped_border;
 use crate::filters::{median_filter, uniform_filter, BorderMode};
 
 /// Chunk processor for uniform filtering
+#[derive(Debug, Clone)]
 pub struct UniformChunkProcessor<T> {
     size: Vec<usize>,
     border_mode: BorderMode,
@@ -73,6 +75,7 @@ where
 }
 
 /// Chunk processor for median filtering
+#[derive(Debug, Clone)]
 pub struct MedianChunkProcessor<T> {
     size: Vec<usize>,
     border_mode: BorderMode,
@@ -170,8 +173,12 @@ where
     D: Dimension + 'static,
 {
     let config = config.unwrap_or_default();
-    let mut processor = UniformChunkProcessor::new(size.to_vec(), border_mode);
-    process_chunked(&input.view(), &mut processor, &config)
+    let processor = UniformChunkProcessor::new(size.to_vec(), border_mode);
+    let reach = ChunkProcessor::<T, D>::required_overlap(&processor);
+    let wraps = border_mode == BorderMode::Wrap;
+    with_wrapped_border(&input.view(), wraps, reach, |input| {
+        process_chunked(input, &mut processor.clone(), &config)
+    })
 }
 
 /// Memory-efficient median filter
@@ -211,8 +218,12 @@ where
     D: Dimension + 'static,
 {
     let config = config.unwrap_or_default();
-    let mut processor = MedianChunkProcessor::new(size.to_vec(), border_mode);
-    process_chunked(&input.view(), &mut processor, &config)
+    let processor = MedianChunkProcessor::new(size.to_vec(), border_mode);
+    let reach = ChunkProcessor::<T, D>::required_overlap(&processor);
+    let wraps = border_mode == BorderMode::Wrap;
+    with_wrapped_border(&input.view(), wraps, reach, |input| {
+        process_chunked(input, &mut processor.clone(), &config)
+    })
 }
 
 /// Memory-efficient Gaussian filter
@@ -243,9 +254,13 @@ where
     D: Dimension + 'static,
 {
     let config = config.unwrap_or_default();
-    let mut processor =
+    let processor =
         crate::chunked::GaussianChunkProcessor::new(sigma.to_vec(), truncate, border_mode);
-    process_chunked(&input.view(), &mut processor, &config)
+    let reach = ChunkProcessor::<T, D>::required_overlap(&processor);
+    let wraps = border_mode == BorderMode::Wrap;
+    with_wrapped_border(&input.view(), wraps, reach, |input| {
+        process_chunked(input, &mut processor.clone(), &config)
+    })
 }
 
 /// Helper function to combine chunks with overlap handling

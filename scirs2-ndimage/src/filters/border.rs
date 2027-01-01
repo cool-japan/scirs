@@ -3,7 +3,9 @@
 //! Every filter of this module takes the samples outside of an array from
 //! [`BorderMode::source_index`], so that the modes mean the same everywhere.
 
-use scirs2_core::ndarray::{ArrayBase, ArrayD, ArrayViewD, Axis, Data, Dimension, IxDyn};
+use scirs2_core::ndarray::{
+    Array, ArrayBase, ArrayD, ArrayView, ArrayViewD, Axis, Data, Dimension, IxDyn, Slice,
+};
 use scirs2_core::numeric::Float;
 use scirs2_core::parallel_ops::parallel_map_result;
 use scirs2_core::CoreError;
@@ -67,6 +69,37 @@ impl From<BoundaryMode> for BorderMode {
             BoundaryMode::Nearest => BorderMode::Nearest,
         }
     }
+}
+
+/// Apply a filter that works in pieces to an input whose border wraps
+///
+/// A piece does not hold the samples of the opposite side, so the input is extended by `reach`
+/// samples first. The other modes need no more than the piece at the border itself.
+pub(crate) fn with_wrapped_border<T, D>(
+    input: &ArrayView<T, D>,
+    wraps: bool,
+    reach: usize,
+    filter: impl Fn(&ArrayView<T, D>) -> NdimageResult<Array<T, D>>,
+) -> NdimageResult<Array<T, D>>
+where
+    T: Float,
+    D: Dimension,
+{
+    if !wraps {
+        return filter(input);
+    }
+    let pad_width = vec![(reach, reach); input.ndim()];
+    let typed = |array: ArrayD<T>| {
+        array
+            .into_dimensionality::<D>()
+            .map_err(|e| NdimageError::DimensionError(e.to_string()))
+    };
+    let extended = typed(extend(input, &pad_width, BorderMode::Wrap, T::zero()))?;
+    let mut filtered = filter(&extended.view())?;
+    for (axis, &len) in input.shape().iter().enumerate() {
+        filtered.slice_axis_inplace(Axis(axis), Slice::from(reach..reach + len));
+    }
+    Ok(filtered)
 }
 
 /// Continue an array on all sides

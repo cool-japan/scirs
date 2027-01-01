@@ -47,6 +47,7 @@ use scirs2_core::numeric::{Float, FromPrimitive, NumCast, Zero};
 use scirs2_core::parallel_ops::*;
 
 use crate::error::{NdimageError, NdimageResult};
+use crate::filters::border::with_wrapped_border;
 use crate::filters::BorderMode;
 use crate::morphology::MorphBorderMode;
 
@@ -63,7 +64,10 @@ pub struct ChunkingConfig {
     /// Minimum chunk size in pixels per dimension (default: 32)
     pub min_chunk_pixels: usize,
 
-    /// Maximum overlap in pixels per dimension (default: 64)
+    /// Overlap in pixels per dimension that operations are expected to stay below (default: 64)
+    ///
+    /// An operation that needs more gets more: with less than it requires, the seams of the
+    /// chunks would show in the result.
     pub max_overlap_pixels: usize,
 
     /// Whether to enable parallel chunk processing (default: true)
@@ -429,9 +433,7 @@ impl ChunkedImageProcessor {
         T: Float + FromPrimitive + Debug + Clone + Send + Sync,
         Op: ChunkOperation<T> + ?Sized,
     {
-        operation
-            .required_overlap()
-            .min(self.config.max_overlap_pixels)
+        operation.required_overlap()
     }
 
     /// Process an image using a chunk operation
@@ -460,6 +462,21 @@ impl ChunkedImageProcessor {
         Ok(output)
     }
 
+    /// Process an image whose border wraps, where `wraps` is true
+    pub(crate) fn process_with_border<T, Op>(
+        &self,
+        input: &ArrayView2<T>,
+        operation: &Op,
+        wraps: bool,
+    ) -> NdimageResult<Array2<T>>
+    where
+        T: Float + FromPrimitive + Debug + Clone + Send + Sync + Zero + 'static,
+        Op: ChunkOperation<T> + ?Sized,
+    {
+        let reach = operation.required_overlap();
+        with_wrapped_border(input, wraps, reach, |input| self.process(input, operation))
+    }
+
     /// Process a binary image using a binary chunk operation
     pub fn process_binary<Op>(
         &self,
@@ -472,9 +489,7 @@ impl ChunkedImageProcessor {
         let image_shape = (input.nrows(), input.ncols());
         let element_size = std::mem::size_of::<bool>();
         let chunk_size = self.calculate_chunk_size(image_shape, element_size);
-        let overlap = operation
-            .required_overlap()
-            .min(self.config.max_overlap_pixels);
+        let overlap = operation.required_overlap();
 
         // Create output array
         let mut output = Array2::from_elem(image_shape, false);
@@ -884,9 +899,9 @@ impl ChunkedImageProcessor {
             + std::ops::AddAssign
             + std::ops::DivAssign,
     {
-        let operation =
-            GaussianFilterOperation::new(sigma, border_mode.unwrap_or(BorderMode::Reflect));
-        self.process(input, &operation)
+        let border_mode = border_mode.unwrap_or(BorderMode::Reflect);
+        let operation = GaussianFilterOperation::new(sigma, border_mode);
+        self.process_with_border(input, &operation, border_mode == BorderMode::Wrap)
     }
 
     /// Apply uniform (box) filter in chunks
@@ -908,9 +923,9 @@ impl ChunkedImageProcessor {
             + std::ops::AddAssign
             + std::ops::DivAssign,
     {
-        let operation =
-            UniformFilterOperation::new(size, border_mode.unwrap_or(BorderMode::Reflect));
-        self.process(input, &operation)
+        let border_mode = border_mode.unwrap_or(BorderMode::Reflect);
+        let operation = UniformFilterOperation::new(size, border_mode);
+        self.process_with_border(input, &operation, border_mode == BorderMode::Wrap)
     }
 
     /// Apply median filter in chunks
@@ -932,9 +947,9 @@ impl ChunkedImageProcessor {
     where
         T: Float + FromPrimitive + Debug + Clone + Send + Sync + Zero + 'static + PartialOrd,
     {
-        let operation =
-            MorphErosionOperation::new(size, border_mode.unwrap_or(MorphBorderMode::Constant));
-        self.process(input, &operation)
+        let border_mode = border_mode.unwrap_or(MorphBorderMode::Constant);
+        let operation = MorphErosionOperation::new(size, border_mode);
+        self.process_with_border(input, &operation, border_mode == MorphBorderMode::Wrap)
     }
 
     /// Apply morphological dilation in chunks
@@ -947,9 +962,9 @@ impl ChunkedImageProcessor {
     where
         T: Float + FromPrimitive + Debug + Clone + Send + Sync + Zero + 'static + PartialOrd,
     {
-        let operation =
-            MorphDilationOperation::new(size, border_mode.unwrap_or(MorphBorderMode::Constant));
-        self.process(input, &operation)
+        let border_mode = border_mode.unwrap_or(MorphBorderMode::Constant);
+        let operation = MorphDilationOperation::new(size, border_mode);
+        self.process_with_border(input, &operation, border_mode == MorphBorderMode::Wrap)
     }
 }
 
@@ -1212,14 +1227,9 @@ where
         self
     }
 
-    /// Get the maximum required overlap across all operations
-    fn max_overlap(&self) -> usize {
-        self.operations
-            .iter()
-            .map(|op| op.required_overlap())
-            .max()
-            .unwrap_or(0)
-            .min(self.config.max_overlap_pixels)
+    /// The overlap for all operations in sequence, each of which spoils the edge of a chunk anew
+    fn total_overlap(&self) -> usize {
+        self.operations.iter().map(|op| op.required_overlap()).sum()
     }
 
     /// Process an image stored as a file
@@ -1232,7 +1242,25 @@ where
         let element_size = std::mem::size_of::<T>();
         let processor = ChunkedImageProcessor::new(self.config.clone());
         let chunk_size = processor.calculate_chunk_size(image_shape, element_size);
-        let overlap = self.max_overlap();
+        let overlap = self.total_overlap();
+
+        // The chunks are written one by one into a file of the final size
+        let output = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(output_path)
+            .map_err(NdimageError::IoError)?;
+        let same = input_path.canonicalize().map_err(NdimageError::IoError)?
+            == output_path.canonicalize().map_err(NdimageError::IoError)?;
+        if same {
+            return Err(NdimageError::InvalidInput(
+                "The output cannot replace the input: later chunks still read from it".into(),
+            ));
+        }
+        output
+            .set_len((image_shape.0 * image_shape.1 * element_size) as u64)
+            .map_err(NdimageError::IoError)?;
 
         // Create chunk iterator
         let chunk_iter = ChunkRegionIterator::new(image_shape, chunk_size, overlap);
@@ -1403,8 +1431,6 @@ fn write_chunk_to_raw_file<T: Float + Clone>(
     let element_size = std::mem::size_of::<T>();
     let file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
         .open(path)
         .map_err(NdimageError::IoError)?;
     let mut writer = BufWriter::new(file);

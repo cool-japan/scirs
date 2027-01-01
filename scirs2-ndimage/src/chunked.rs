@@ -10,7 +10,10 @@ use std::fmt::Debug;
 use std::sync::Mutex;
 
 use crate::error::{NdimageError, NdimageResult};
+use crate::filters::border::correlate_axis;
+use crate::filters::gaussian::gaussian_kernel;
 use crate::filters::BorderMode;
+use crate::utils::safe_f64_to_float;
 
 /// Configuration for chunked processing
 #[derive(Debug, Clone)]
@@ -214,7 +217,7 @@ fn generate_chunk_positions(
             let start = if indices[dim] == 0 {
                 0
             } else {
-                indices[dim] * chunk_sizes[dim] - overlap
+                (indices[dim] * chunk_sizes[dim]).saturating_sub(overlap)
             };
             let end = (start + chunk_sizes[dim] + overlap).min(shape[dim]);
 
@@ -280,7 +283,8 @@ where
         .map_err(|_| NdimageError::DimensionError("Failed to convert chunk dimension".into()))?)
 }
 
-/// Example chunk processor for Gaussian filtering
+/// Chunk processor for Gaussian filtering
+#[derive(Debug, Clone)]
 pub struct GaussianChunkProcessor<T> {
     sigma: Vec<T>,
     truncate: Option<T>,
@@ -298,6 +302,10 @@ where
             bordermode,
         }
     }
+
+    fn truncate(&self) -> NdimageResult<T> {
+        self.truncate.map_or_else(|| safe_f64_to_float(4.0), Ok)
+    }
 }
 
 impl<T, D> ChunkProcessor<T, D> for GaussianChunkProcessor<T>
@@ -310,25 +318,35 @@ where
         chunk: ArrayView<T, D>,
         _position: &ChunkPosition,
     ) -> NdimageResult<Array<T, D>> {
-        // Apply Gaussian filter to the chunk
-        // This is a placeholder - actual implementation would call the gaussian filter
-        Ok(chunk.to_owned())
+        if self.sigma.len() != 1 && self.sigma.len() != chunk.ndim() {
+            return Err(NdimageError::InvalidInput(format!(
+                "Expected one sigma or one for each of the {} axes, got {}",
+                chunk.ndim(),
+                self.sigma.len()
+            )));
+        }
+        let mut result = chunk.to_owned().into_dyn();
+        for axis in 0..chunk.ndim() {
+            let sigma = self.sigma[axis % self.sigma.len()];
+            if sigma == T::zero() {
+                continue;
+            }
+            let kernel = gaussian_kernel(sigma, self.truncate()?)?;
+            let center = kernel.len() / 2;
+            result = correlate_axis(&result, &kernel, center, axis, self.bordermode, T::zero());
+        }
+        result
+            .into_dimensionality()
+            .map_err(|e| NdimageError::DimensionError(e.to_string()))
     }
 
     fn required_overlap(&self) -> usize {
-        // Calculate required overlap based on sigma and truncate
-        let max_sigma = self
-            .sigma
-            .iter()
-            .map(|&s| NumCast::from(s).unwrap_or(0.0))
-            .fold(0.0f64, |a, b| a.max(b));
-
-        let truncate = self
-            .truncate
-            .map(|t| NumCast::from(t).unwrap_or(4.0))
-            .unwrap_or(4.0);
-
-        ((truncate * max_sigma).ceil() as usize).max(1)
+        // Half of the overlap is dropped on each side of a seam, and that half has to hold the
+        // radius of the widest kernel
+        let truncate = self.truncate.and_then(|t| t.to_f64()).unwrap_or(4.0);
+        let max_sigma = self.sigma.iter().filter_map(|s| s.to_f64());
+        let max_sigma = max_sigma.fold(0.0, f64::max);
+        2 * ((truncate * max_sigma).ceil() as usize).max(1)
     }
 
     fn combine_chunks(
