@@ -392,7 +392,8 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Layer
 
         // Flatten to [total_tokens, d_model]
         let flat = input
-            .clone()
+            .as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[total_tokens, dm]))
             .map_err(|e| NeuralError::InferenceError(format!("flatten: {e}")))?;
 

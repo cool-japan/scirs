@@ -453,7 +453,8 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
         // Ensure 2D
         let input_2d = if input.ndim() == 1 {
             input
-                .clone()
+                .as_standard_layout()
+                .into_owned()
                 .into_shape_with_order(IxDyn(&[1, self.config.hidden_dim]))
                 .map_err(|e| NeuralError::InferenceError(format!("Failed to reshape input: {e}")))?
         } else {
@@ -592,7 +593,8 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
         } else {
             let input_2d = if cached_input.ndim() == 1 {
                 cached_input
-                    .clone()
+                    .as_standard_layout()
+                    .into_owned()
                     .into_shape_with_order(IxDyn(&[1, hidden_dim]))
                     .map_err(|e| NeuralError::InferenceError(format!("Reshape failed: {e}")))?
             } else {

@@ -279,7 +279,8 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Multi
         let seq_len = shape[1];
 
         input
-            .clone()
+            .as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[
                 batch_size,
                 seq_len,

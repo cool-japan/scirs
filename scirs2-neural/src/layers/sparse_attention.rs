@@ -764,7 +764,8 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Axial
 
         // --- Row attention ---
         // Reshape: [batch, height, width, dm] -> [batch * height, width, dm]
-        let x_rows = x.clone()
+        let x_rows = x.as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[batch * height, width, dm]))
             .map_err(|e| NeuralError::InferenceError(format!("row reshape: {e}")))?;
 

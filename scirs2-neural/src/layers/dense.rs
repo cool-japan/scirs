@@ -3,7 +3,7 @@
 use crate::activations_minimal::Activation;
 use crate::error::{NeuralError, Result};
 use crate::layers::{replace_params, Layer, ParamLayer};
-use scirs2_core::ndarray::{Array, Axis, Ix2, IxDyn, ScalarOperand};
+use scirs2_core::ndarray::{Array, Array2, Axis, Ix2, IxDyn, ScalarOperand};
 use scirs2_core::numeric::{Float, NumAssign};
 use scirs2_core::random::{Distribution, Uniform};
 use std::fmt::Debug;
@@ -285,7 +285,8 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
         // Ensure input is 2D
         let input_2d = if input.ndim() == 1 {
             input
-                .clone()
+                .as_standard_layout()
+                .into_owned()
                 .into_shape_with_order(IxDyn(&[1, self.input_dim]))
                 .map_err(|e| NeuralError::InferenceError(format!("Failed to reshape input: {e}")))?
         } else {
@@ -377,6 +378,8 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
                 .into_dimensionality::<Ix2>()
                 .map_err(|e| NeuralError::InferenceError(format!("The {what} is no matrix: {e}")))
         };
+        // `dot` may give a column-major array, which other layers cannot reshape.
+        let standard = |product: Array2<F>| product.as_standard_layout().into_owned().into_dyn();
         let grad_2d = matrix(grad_2d, "gradient")?;
         let input_2d = matrix(input_2d, "input")?;
         if grad_2d.dim() != (input_2d.nrows(), self.output_dim) {
@@ -389,7 +392,7 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
         }
 
         // dW = input.T @ grad_output, db = sum(grad_output, axis=0)
-        let dweights = input_2d.t().dot(&grad_2d).into_dyn();
+        let dweights = standard(input_2d.t().dot(&grad_2d));
         let dbiases = grad_2d.sum_axis(Axis(0)).into_dyn();
 
         // Update internal gradients
@@ -404,7 +407,7 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
 
         // Gradient of the input: grad_output @ weights.T
         let weights = matrix(self.weights.clone(), "weight array")?;
-        Ok(grad_2d.dot(&weights.t()).into_dyn())
+        Ok(standard(grad_2d.dot(&weights.t())))
     }
 
     fn update(&mut self, learningrate: F) -> Result<()> {

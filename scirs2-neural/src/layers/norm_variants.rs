@@ -107,7 +107,8 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Layer
 
         let outer: usize = shape[..ndim - 1].iter().product();
         let flat = input
-            .clone()
+            .as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[outer, feat]))
             .map_err(|e| NeuralError::InferenceError(format!("reshape: {e}")))?;
 
@@ -165,11 +166,13 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Layer
 
         let outer: usize = shape[..ndim - 1].iter().product();
         let flat_in = input
-            .clone()
+            .as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[outer, feat]))
             .map_err(|e| NeuralError::InferenceError(format!("reshape: {e}")))?;
         let flat_grad = grad
-            .clone()
+            .as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[outer, feat]))
             .map_err(|e| NeuralError::InferenceError(format!("reshape grad: {e}")))?;
 
@@ -782,7 +785,8 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Layer
 
         // Flatten spatial: [batch, channels, spatial]
         let flat = input
-            .clone()
+            .as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[batch, channels, spatial]))
             .map_err(|e| NeuralError::InferenceError(format!("reshape: {e}")))?;
 
@@ -859,11 +863,13 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Layer
         let n = F::from(spatial).unwrap_or(F::one());
 
         let flat_in = input
-            .clone()
+            .as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[batch, channels, spatial]))
             .map_err(|e| NeuralError::InferenceError(format!("reshape: {e}")))?;
         let flat_grad = grad
-            .clone()
+            .as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[batch, channels, spatial]))
             .map_err(|e| NeuralError::InferenceError(format!("reshape grad: {e}")))?;
 
@@ -1135,7 +1141,8 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Layer
         // Generalized matmul: (..., in) @ (in, out) -> (..., out)
         let outer: usize = shape[..shape.len() - 1].iter().product();
         let flat = input
-            .clone()
+            .as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[outer, self.in_features]))
             .map_err(|e| NeuralError::InferenceError(format!("reshape: {e}")))?;
 
@@ -1196,11 +1203,13 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Layer
 
         let outer: usize = shape[..shape.len() - 1].iter().product();
         let flat_in = input
-            .clone()
+            .as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[outer, self.in_features]))
             .map_err(|e| NeuralError::InferenceError(format!("reshape: {e}")))?;
         let flat_grad = grad
-            .clone()
+            .as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[outer, self.out_features]))
             .map_err(|e| NeuralError::InferenceError(format!("reshape grad: {e}")))?;
 

@@ -494,7 +494,8 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + 'static + NumAssign>
         let d_model = input.shape()[2];
 
         let input_2d = input
-            .clone()
+            .as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[batch * seq, d_model]))
             .map_err(|e| NeuralError::InferenceError(format!("reshape: {e}")))?;
 

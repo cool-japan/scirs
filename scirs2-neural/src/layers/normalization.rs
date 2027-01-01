@@ -166,7 +166,8 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + SimdUnifiedOps + 'static +
 
         // Reshape input to 2D: [batch_size, features]
         let reshaped = input
-            .to_owned()
+            .as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[batch_size, feat_dim]))
             .map_err(|e| NeuralError::InferenceError(format!("Failed to reshape input: {e}")))?;
 
@@ -298,7 +299,8 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + SimdUnifiedOps + 'static +
         }
 
         let grad2d = grad_output
-            .to_owned()
+            .as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[batch_size, feat_dim]))
             .map_err(|e| {
                 NeuralError::InferenceError(format!("Failed to reshape output gradient: {e}"))
@@ -667,7 +669,8 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + 'static + NumAssign> Layer
         let (n, c, s) = self.split_shape(&inputshape)?;
 
         let flat = input
-            .to_owned()
+            .as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[n, c, s]))
             .map_err(|e| NeuralError::InferenceError(format!("Failed to reshape input: {e}")))?;
 
@@ -850,7 +853,8 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + 'static + NumAssign> Layer
         }
 
         let grad_flat = grad_output
-            .to_owned()
+            .as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[n, c, s]))
             .map_err(|e| {
                 NeuralError::InferenceError(format!("Failed to reshape output gradient: {e}"))
@@ -1030,5 +1034,29 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + 'static + NumAssign> Param
         self.beta = params[1].clone();
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scirs2_core::ndarray::ShapeBuilder;
+
+    /// Arrays in column-major order, as matrix products may give them
+    #[test]
+    fn layer_norm_accepts_every_memory_layout() {
+        let mut rng = scirs2_core::random::rng();
+        let layer = LayerNorm::<f64>::new(4, 1e-5, &mut rng).expect("layer");
+        let value = |(i, j): (usize, usize)| ((3 * i + j) as f64).sin();
+        let rows = Array::from_shape_fn((3, 4), value).into_dyn();
+        let columns = Array::from_shape_fn((3, 4).f(), value).into_dyn();
+        assert!(columns.as_slice().is_none());
+        let output = layer.forward(&rows).expect("output");
+        let gradient = layer.backward(&rows, &rows).expect("gradient");
+        assert_eq!(output, layer.forward(&columns).expect("output"));
+        assert_eq!(
+            gradient,
+            layer.backward(&columns, &columns).expect("gradient")
+        );
     }
 }

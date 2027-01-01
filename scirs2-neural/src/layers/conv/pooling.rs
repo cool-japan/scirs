@@ -596,7 +596,8 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + SimdUnifiedOps + NumAssign
                     let channel_slice = input.slice(scirs2_core::ndarray::s![b, c, .., ..]);
                     // Flatten to 1D for SIMD sum
                     let flat_view = channel_slice
-                        .to_owned()
+                        .as_standard_layout()
+                        .into_owned()
                         .into_shape_with_order(spatial_size)
                         .expect("Operation failed");
                     let view_1d: ArrayView1<F> = flat_view.view();

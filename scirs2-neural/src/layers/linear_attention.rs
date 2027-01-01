@@ -1123,12 +1123,14 @@ impl<F: Float + Debug + Send + Sync + ScalarOperand + NumAssign + 'static> Layer
         // Slice E to match the actual sequence length.
         let e_k_slice = self.e_key
             .slice(scirs2_core::ndarray::s![0..k, 0..seq])
-            .to_owned()
+            .as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[k, seq]))
             .map_err(|e| NeuralError::InferenceError(format!("e_k slice: {e}")))?;
         let e_v_slice = self.e_val
             .slice(scirs2_core::ndarray::s![0..k, 0..seq])
-            .to_owned()
+            .as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[k, seq]))
             .map_err(|e| NeuralError::InferenceError(format!("e_v slice: {e}")))?;
 

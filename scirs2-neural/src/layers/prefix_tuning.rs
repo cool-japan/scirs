@@ -457,7 +457,8 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
                     )));
                 }
                 input
-                    .clone()
+                    .as_standard_layout()
+                    .into_owned()
                     .into_shape_with_order(IxDyn(&[batch, 1, dim]))
                     .map_err(|e| {
                         NeuralError::InferenceError(format!("Failed to reshape input: {e}"))

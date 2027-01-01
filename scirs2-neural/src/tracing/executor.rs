@@ -11,7 +11,7 @@
 use crate::error::{Error, Result};
 use crate::tracing::types::{OpAttr, OpNode, OpType, StaticGraph};
 use scirs2_core::ndarray::{ArrayView, IxDyn};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{hash_map::Entry, HashMap, HashSet, VecDeque};
 
 // ---------------------------------------------------------------------------
 // Weight store key conventions
@@ -74,10 +74,10 @@ impl GraphExecutor {
         for node in &self.graph.nodes {
             // Skip placeholder input nodes (already in cache)
             if node.op_type == OpType::Constant {
-                if !tensor_cache.contains_key(&node.id) {
+                if let Entry::Vacant(entry) = tensor_cache.entry(node.id) {
                     let value = self.weight(&format!("constant_{}", node.id))?;
                     check_length("constant", value.len(), node.output_spec.num_elements())?;
-                    tensor_cache.insert(node.id, value.clone());
+                    entry.insert(value.clone());
                 }
                 continue;
             }
@@ -518,7 +518,7 @@ fn actual_shape(traced: &[usize], elements: usize) -> Result<Vec<usize>> {
     let mut shape = traced.to_vec();
     if shape.iter().product::<usize>() != elements {
         let rest: usize = shape.iter().skip(1).product();
-        if shape.is_empty() || rest == 0 || elements % rest != 0 {
+        if shape.is_empty() || rest == 0 || !elements.is_multiple_of(rest) {
             return Err(Error::InvalidArgument(format!(
                 "{elements} elements do not fit the shape {traced:?}"
             )));
@@ -1086,7 +1086,7 @@ mod tests {
         let perm = OpAttr::IntList(vec![1, 2, 0]);
         let graph = single(OpType::Transpose, &[2, 3, 4], &[3, 4, 2], &[("perm", perm)]);
         let found = GraphExecutor::new(graph, HashMap::new())
-            .run(&[data.clone()])
+            .run(std::slice::from_ref(&data))
             .expect("run");
         let expected: Vec<f64> = (0..24).map(|i| data[(i % 2) * 12 + i / 2]).collect();
         close(&found[0], &expected);

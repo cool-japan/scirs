@@ -543,7 +543,8 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
         // Ensure input is 2D
         let input_2d = if input.ndim() == 1 {
             input
-                .clone()
+                .as_standard_layout()
+                .into_owned()
                 .into_shape_with_order(IxDyn(&[1, self.config.input_dim]))
                 .map_err(|e| NeuralError::InferenceError(format!("Failed to reshape input: {e}")))?
         } else {

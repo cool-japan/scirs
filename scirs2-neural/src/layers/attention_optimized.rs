@@ -42,7 +42,8 @@ where
         let flat_batch_size = inputshape.iter().take(input.ndim() - 2).product();
         let features = inputshape[input.ndim() - 1];
         input
-            .clone()
+            .as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[flat_batch_size, seq_len, features]))
             .map_err(|e| {
                 NeuralError::InferenceError(format!("Failed to reshape input: {}", e))
@@ -52,7 +53,8 @@ where
     };
     // Convert to 2D for efficient batched matrix multiplication
     let input_2d = input_3d
-        .clone()
+        .as_standard_layout()
+        .into_owned()
         .into_shape_with_order((batch_size * seq_len, d_model))
         .map_err(|e| {
             NeuralError::InferenceError(format!("Failed to reshape input for matmul: {}", e))

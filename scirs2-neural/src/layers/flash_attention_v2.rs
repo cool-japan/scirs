@@ -600,7 +600,8 @@ where
         let head_dim = self.config.head_dim;
 
         let input_2d = input
-            .clone()
+            .as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[batch_size * seq_len, d_model]))
             .map_err(|e| NeuralError::InferenceError(format!("reshape input: {e}")))?;
 
@@ -654,17 +655,20 @@ where
             for h in 0..num_heads {
                 let q_head: Array2<F> = q_4d
                     .slice(s![b, .., h, ..])
-                    .to_owned()
+                    .as_standard_layout()
+                    .into_owned()
                     .into_shape_with_order((seq_len, head_dim))
                     .map_err(|e| NeuralError::InferenceError(format!("Q head: {e}")))?;
                 let k_head: Array2<F> = k_4d
                     .slice(s![b, .., h, ..])
-                    .to_owned()
+                    .as_standard_layout()
+                    .into_owned()
                     .into_shape_with_order((seq_len, head_dim))
                     .map_err(|e| NeuralError::InferenceError(format!("K head: {e}")))?;
                 let v_head: Array2<F> = v_4d
                     .slice(s![b, .., h, ..])
-                    .to_owned()
+                    .as_standard_layout()
+                    .into_owned()
                     .into_shape_with_order((seq_len, head_dim))
                     .map_err(|e| NeuralError::InferenceError(format!("V head: {e}")))?;
 
@@ -684,7 +688,8 @@ where
 
         // Save cache for backward
         let o4d_dyn = output_4d
-            .clone()
+            .as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[batch_size, seq_len, num_heads, head_dim]))
             .map_err(|e| NeuralError::InferenceError(format!("cache o4d: {e}")))?;
 
@@ -765,7 +770,8 @@ where
         // Step 1: backprop through W_O
         // ----------------------------------------------------------------
         let grad_2d = grad_output
-            .clone()
+            .as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[batch_size * seq_len, d_model]))
             .map_err(|e| NeuralError::InferenceError(format!("reshape grad_output: {e}")))?;
 
@@ -786,7 +792,8 @@ where
         // dW_O = o4d_2d^T @ grad_2d
         let o4d_2d = fc
             .o4d
-            .clone()
+            .as_standard_layout()
+            .into_owned()
             .into_shape_with_order(IxDyn(&[batch_size * seq_len, d_model]))
             .map_err(|e| NeuralError::InferenceError(format!("o4d to 2d: {e}")))?;
 
@@ -828,30 +835,35 @@ where
                 let q_head: Array2<F> = fc
                     .q4d
                     .slice(s![b, .., h, ..])
-                    .to_owned()
+                    .as_standard_layout()
+                    .into_owned()
                     .into_shape_with_order((seq_len, head_dim))
                     .map_err(|e| NeuralError::InferenceError(format!("q_head bwd: {e}")))?;
                 let k_head: Array2<F> = fc
                     .k4d
                     .slice(s![b, .., h, ..])
-                    .to_owned()
+                    .as_standard_layout()
+                    .into_owned()
                     .into_shape_with_order((seq_len, head_dim))
                     .map_err(|e| NeuralError::InferenceError(format!("k_head bwd: {e}")))?;
                 let v_head: Array2<F> = fc
                     .v4d
                     .slice(s![b, .., h, ..])
-                    .to_owned()
+                    .as_standard_layout()
+                    .into_owned()
                     .into_shape_with_order((seq_len, head_dim))
                     .map_err(|e| NeuralError::InferenceError(format!("v_head bwd: {e}")))?;
                 let o_head: Array2<F> = fc
                     .o4d
                     .slice(s![b, .., h, ..])
-                    .to_owned()
+                    .as_standard_layout()
+                    .into_owned()
                     .into_shape_with_order((seq_len, head_dim))
                     .map_err(|e| NeuralError::InferenceError(format!("o_head bwd: {e}")))?;
                 let do_head: Array2<F> = do_4d
                     .slice(s![b, .., h, ..])
-                    .to_owned()
+                    .as_standard_layout()
+                    .into_owned()
                     .into_shape_with_order((seq_len, head_dim))
                     .map_err(|e| NeuralError::InferenceError(format!("do_head bwd: {e}")))?;
 

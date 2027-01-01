@@ -207,7 +207,8 @@ struct Mlp {
 }
 
 /// Gradients of the weights and biases of all layers, and of the input
-type MlpGradients = (Vec<(Array2<f64>, Array1<f64>)>, Array2<f64>);
+type LayerGradients = Vec<(Array2<f64>, Array1<f64>)>;
+type MlpGradients = (LayerGradients, Array2<f64>);
 
 impl Mlp {
     fn new(in_d: usize, hidden: &[usize], out_d: usize, rng: &mut XorShift64) -> Self {
@@ -361,7 +362,7 @@ impl StochasticActor {
         obs: &Array2<f64>,
         noise: &Array2<f64>,
         alpha: f64,
-    ) -> (f64, Vec<(Array2<f64>, Array1<f64>)>, f64) {
+    ) -> (f64, LayerGradients, f64) {
         let (out, cache) = self.net.forward_cache(obs);
         let (actions, log_probs) = self.squash(&out, noise);
         let (q, slopes) = Critic::minimum(critics, obs, &actions);
