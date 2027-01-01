@@ -9,7 +9,11 @@
 //! - **γ > 0** (scale): analogous to standard deviation for the Normal.
 //! - **δ ∈ ℝ** (location / shift).
 //!
-//! # Characteristic function (Zolotarev S₀ parameterisation)
+//! # Characteristic function (S₁ parameterisation)
+//!
+//! This is the parameterisation of Samorodnitsky & Taqqu, `S(α, β, γ, δ; 1)` of Nolan, and the
+//! default of SciPy's `levy_stable`. For α > 1 the location δ is the mean. For β ≠ 0 the bulk of
+//! the distribution is near `δ + β γ tan(πα/2)`, which goes to infinity for α → 1.
 //!
 //! For α ≠ 1:
 //! ```text
@@ -26,8 +30,9 @@
 //!
 //! # PDF / CDF
 //!
-//! No closed-form expressions exist for general (α, β). This implementation
-//! uses numerical Fourier inversion of the characteristic function.
+//! No closed-form expressions exist for general (α, β). This implementation uses the integral
+//! representations of Zolotarev and Nolan (1997), in a form that keeps both tails accurate and
+//! covers α close to 1. The quantile function inverts the smaller of the two tails.
 //!
 //! # Special cases (closed-form)
 //!
@@ -37,12 +42,11 @@
 //! | 1 | 0 | Cauchy(δ, γ) |
 //! | 0.5 | 1 | Lévy(δ, γ) |
 
+use super::stable_kernel::{standard_quantile, standard_sample, standard_stable};
 use crate::error::{StatsError, StatsResult};
 use crate::sampling::SampleableDistribution;
 use scirs2_core::numeric::{Float, NumCast};
 use scirs2_core::random::prelude::*;
-use scirs2_core::random::rand_distributions::Distribution as _;
-use scirs2_core::random::Uniform as RandUniform;
 
 /// Lévy alpha-stable distribution S(α, β, γ, δ)
 ///
@@ -66,7 +70,6 @@ pub struct StableDistribution<F: Float> {
     pub gamma: F,
     /// Location δ ∈ ℝ
     pub delta: F,
-    uniform_distr: RandUniform<f64>,
 }
 
 impl<F: Float + NumCast + std::fmt::Display> StableDistribution<F> {
@@ -79,36 +82,37 @@ impl<F: Float + NumCast + std::fmt::Display> StableDistribution<F> {
     /// * `gamma` - Scale (> 0)
     /// * `delta` - Location (shift)
     pub fn new(alpha: F, beta: F, gamma: F, delta: F) -> StatsResult<Self> {
-        let alpha_f64: f64 = NumCast::from(alpha).unwrap_or(0.0);
-        let beta_f64: f64 = NumCast::from(beta).unwrap_or(0.0);
-        let gamma_f64: f64 = NumCast::from(gamma).unwrap_or(0.0);
+        let alpha_f64: f64 = NumCast::from(alpha).unwrap_or(f64::NAN);
+        let beta_f64: f64 = NumCast::from(beta).unwrap_or(f64::NAN);
+        let gamma_f64: f64 = NumCast::from(gamma).unwrap_or(f64::NAN);
 
-        if alpha_f64 <= 0.0 || alpha_f64 > 2.0 {
+        // Written so that NaN is rejected, too
+        if !(alpha_f64 > 0.0 && alpha_f64 <= 2.0) {
             return Err(StatsError::DomainError(
                 "Stability index alpha must be in (0, 2]".to_string(),
             ));
         }
-        if beta_f64 < -1.0 || beta_f64 > 1.0 {
+        if !(-1.0..=1.0).contains(&beta_f64) {
             return Err(StatsError::DomainError(
                 "Skewness beta must be in [-1, 1]".to_string(),
             ));
         }
-        if gamma_f64 <= 0.0 {
+        if !(gamma_f64 > 0.0 && gamma_f64.is_finite()) {
             return Err(StatsError::DomainError(
-                "Scale gamma must be positive".to_string(),
+                "Scale gamma must be positive and finite".to_string(),
             ));
         }
-
-        let uniform_distr = RandUniform::new(0.0_f64, 1.0_f64).map_err(|_| {
-            StatsError::ComputationError("Failed to create uniform distribution".to_string())
-        })?;
+        if !delta.is_finite() {
+            return Err(StatsError::DomainError(
+                "Location delta must be finite".to_string(),
+            ));
+        }
 
         Ok(Self {
             alpha,
             beta,
             gamma,
             delta,
-            uniform_distr,
         })
     }
 
@@ -117,247 +121,95 @@ impl<F: Float + NumCast + std::fmt::Display> StableDistribution<F> {
         Self::new(alpha, beta, F::one(), F::zero())
     }
 
-    /// Generate one sample from the standard S(α, β, 1, 0) distribution
-    /// using the Chambers-Mallows-Stuck (CMS) algorithm.
-    fn cms_sample_standard<R: Rng + ?Sized>(&self, rng: &mut R) -> f64 {
-        let alpha_f64: f64 = NumCast::from(self.alpha).unwrap_or(2.0);
-        let beta_f64: f64 = NumCast::from(self.beta).unwrap_or(0.0);
-        let pi = std::f64::consts::PI;
-
-        // Draw U ~ Uniform(-π/2, π/2) and W ~ Exp(1)
-        let u_raw: f64 = self.uniform_distr.sample(rng);
-        let w_raw: f64 = self.uniform_distr.sample(rng);
-
-        let u = pi * (u_raw - 0.5); // Uniform(-π/2, π/2)
-        let w = -w_raw.ln().max(-1e300); // Exp(1), guarded against log(0)
-
-        if (alpha_f64 - 1.0).abs() < 1e-10 {
-            // α = 1 case (generalised Cauchy)
-            let b_term = if beta_f64.abs() < 1e-15 {
-                0.0
-            } else {
-                let zeta = beta_f64;
-                zeta * (pi / 2.0 + beta_f64 * u).tan()
-            };
-            let term1 = (pi / 2.0 + beta_f64 * u) * u.tan();
-            let term2 = beta_f64 * (w * u.cos() / (pi / 2.0 + beta_f64 * u)).ln();
-            (term1 + term2) * (2.0 / pi) + b_term
-        } else {
-            // General α ≠ 1
-            let zeta = -beta_f64 * (alpha_f64 * pi / 2.0).tan();
-            let xi = (1.0_f64 / alpha_f64) * (-zeta).atan();
-
-            let sin_a_u_xi = (alpha_f64 * (u + xi)).sin();
-            let cos_u = u.cos();
-
-            if cos_u.abs() < 1e-300 {
-                return zeta; // degenerate
-            }
-
-            let a = sin_a_u_xi / cos_u.powf(1.0 / alpha_f64);
-            let cos_diff = ((1.0 - alpha_f64) * u - alpha_f64 * xi).cos();
-
-            let b_arg = cos_diff / w;
-            if b_arg <= 0.0 {
-                return zeta + a;
-            }
-            let b = b_arg.powf((1.0 - alpha_f64) / alpha_f64);
-
-            a * b - zeta
-        }
-    }
-
-    /// Generate one sample from S(α, β, γ, δ).
-    fn sample_one<R: Rng + ?Sized>(&self, rng: &mut R) -> f64 {
-        let alpha_f64: f64 = NumCast::from(self.alpha).unwrap_or(2.0);
-        let gamma_f64: f64 = NumCast::from(self.gamma).unwrap_or(1.0);
-        let delta_f64: f64 = NumCast::from(self.delta).unwrap_or(0.0);
-        let beta_f64: f64 = NumCast::from(self.beta).unwrap_or(0.0);
-
-        let z = self.cms_sample_standard(rng);
-
-        // Scale and shift: X = γ·Z + δ' where δ' accounts for the S₀ parameterisation
-        if (alpha_f64 - 1.0).abs() < 1e-10 {
-            gamma_f64 * z
-                + delta_f64
-                + (2.0 / std::f64::consts::PI) * beta_f64 * gamma_f64 * gamma_f64.ln()
-        } else {
-            gamma_f64 * z + delta_f64
-        }
-    }
-
-    /// Compute the characteristic function log φ(t) at frequency `t`.
-    fn log_char_fn(&self, t: f64) -> (f64, f64) {
-        let alpha_f64: f64 = NumCast::from(self.alpha).unwrap_or(2.0);
-        let beta_f64: f64 = NumCast::from(self.beta).unwrap_or(0.0);
-        let gamma_f64: f64 = NumCast::from(self.gamma).unwrap_or(1.0);
-        let delta_f64: f64 = NumCast::from(self.delta).unwrap_or(0.0);
-        let pi = std::f64::consts::PI;
-
-        let sign_t = if t > 0.0 {
-            1.0
-        } else if t < 0.0 {
-            -1.0
-        } else {
-            0.0
-        };
-        let abs_t = t.abs();
-        let g_t = gamma_f64.powf(alpha_f64) * abs_t.powf(alpha_f64);
-
-        let (re_log_phi, im_log_phi) = if (alpha_f64 - 1.0).abs() < 1e-10 {
-            let re = -gamma_f64 * abs_t;
-            let im =
-                delta_f64 * t - (2.0 / pi) * beta_f64 * gamma_f64 * sign_t * abs_t.ln().max(-700.0);
-            (re, im)
-        } else {
-            let tan_term = (alpha_f64 * pi / 2.0).tan();
-            let re = -g_t;
-            let im = delta_f64 * t + g_t * beta_f64 * sign_t * tan_term;
-            (re, im)
-        };
-
-        (re_log_phi, im_log_phi)
-    }
-
-    /// Numerically invert the characteristic function to compute the PDF.
+    /// The parameters as `f64`: α, β, γ and the location of the standard variable
     ///
-    /// Uses a truncated Fourier integral with adaptive step size.
-    fn pdf_by_inversion(&self, x: F) -> F {
-        let x_f64: f64 = NumCast::from(x).unwrap_or(0.0);
-        let pi = std::f64::consts::PI;
-
-        // Integration parameters — more points for higher accuracy
-        let n_points = 4096_usize;
-        let t_max = 50.0_f64;
-        let dt = t_max / n_points as f64;
-
-        let mut integral = 0.0_f64;
-
-        // Trapezoidal rule: ∫₀^T Re[φ(t) e^{-itx}] dt / π
-        for k in 1..n_points {
-            let t = k as f64 * dt;
-            let (re_log, im_log) = self.log_char_fn(t);
-            let amp = re_log.exp();
-            let phase = im_log - t * x_f64;
-            let re_integrand = amp * phase.cos();
-
-            let weight = if k == 0 || k == n_points - 1 {
-                0.5
-            } else {
-                1.0
-            };
-            integral += weight * re_integrand * dt;
-        }
-
-        let pdf_val = integral / pi;
-        F::from(pdf_val.max(0.0)).unwrap_or(F::zero())
+    /// For α = 1 and β ≠ 0, a scaled stable variable is shifted as well.
+    fn parameters(&self) -> (f64, f64, f64, f64) {
+        let to_f64 = |value: F| value.to_f64().unwrap_or(f64::NAN);
+        let (alpha, beta) = (to_f64(self.alpha), to_f64(self.beta));
+        let (gamma, delta) = (to_f64(self.gamma), to_f64(self.delta));
+        let location = if alpha == 1.0 && beta != 0.0 {
+            delta + std::f64::consts::FRAC_2_PI * beta * gamma * gamma.ln()
+        } else {
+            delta
+        };
+        (alpha, beta, gamma, location)
     }
 
-    /// Numerically integrate the PDF to compute the CDF.
-    fn cdf_by_integration(&self, x: F) -> F {
-        let x_f64: f64 = NumCast::from(x).unwrap_or(0.0);
+    fn standard_point(&self, x: F) -> super::stable_kernel::StablePoint {
+        let (alpha, beta, gamma, location) = self.parameters();
+        let z = (x.to_f64().unwrap_or(f64::NAN) - location) / gamma;
+        standard_stable(alpha, beta, z)
+    }
 
-        // We numerically integrate the PDF from a far-left point to x
-        let delta_f64: f64 = NumCast::from(self.delta).unwrap_or(0.0);
-        let gamma_f64: f64 = NumCast::from(self.gamma).unwrap_or(1.0);
-
-        let x_low = delta_f64 - 100.0 * gamma_f64;
-        let n_steps = 2000_usize;
-        let h = (x_f64 - x_low) / n_steps as f64;
-
-        if h <= 0.0 {
-            return F::zero();
-        }
-
-        let mut sum = 0.0_f64;
-        for k in 0..=n_steps {
-            let xi = x_low + k as f64 * h;
-            let xi_f = F::from(xi).unwrap_or(F::zero());
-            let pdf_val: f64 = NumCast::from(self.pdf(xi_f)).unwrap_or(0.0);
-            let weight = if k == 0 || k == n_steps { 0.5 } else { 1.0 };
-            sum += weight * pdf_val * h;
-        }
-
-        F::from(sum.clamp(0.0, 1.0)).unwrap_or(F::zero())
+    /// Generate one sample from S(α, β, γ, δ) with the Chambers-Mallows-Stuck method.
+    fn sample_one<R: Rng + ?Sized>(&self, rng: &mut R) -> f64 {
+        let (alpha, beta, gamma, location) = self.parameters();
+        // Both uniforms are in (0, 1]
+        let angle = 1.0 - rng.random::<f64>();
+        let exponential = -(1.0 - rng.random::<f64>()).ln();
+        // Away from 0 and 1, where the variable is infinite
+        let angle = angle.min(1.0 - 0.5 * f64::EPSILON);
+        let exponential = exponential.max(f64::MIN_POSITIVE);
+        gamma * standard_sample(alpha, beta, angle, exponential) + location
     }
 
     /// Probability density function.
-    ///
-    /// For α=2 (Normal) and α=1 (Cauchy) closed-form expressions are used.
-    /// For all other α the PDF is computed via Fourier inversion.
     pub fn pdf(&self, x: F) -> F {
-        let alpha_f64: f64 = NumCast::from(self.alpha).unwrap_or(2.0);
-
-        if (alpha_f64 - 2.0).abs() < 1e-10 {
-            // Normal(δ, √2·γ)
-            return self.pdf_normal(x);
-        }
-
-        if (alpha_f64 - 1.0).abs() < 1e-10 {
-            let beta_f64: f64 = NumCast::from(self.beta).unwrap_or(0.0);
-            if beta_f64.abs() < 1e-10 {
-                return self.pdf_cauchy(x);
-            }
-        }
-
-        self.pdf_by_inversion(x)
+        let gamma = self.gamma.to_f64().unwrap_or(f64::NAN);
+        F::from(self.standard_point(x).density / gamma).unwrap_or_else(F::nan)
     }
 
-    /// CDF.
+    /// Cumulative distribution function.
     pub fn cdf(&self, x: F) -> F {
-        let alpha_f64: f64 = NumCast::from(self.alpha).unwrap_or(2.0);
+        F::from(self.standard_point(x).below).unwrap_or_else(F::nan)
+    }
 
-        if (alpha_f64 - 2.0).abs() < 1e-10 {
-            return self.cdf_normal(x);
+    /// Survival function `P(X > x)`, accurate also where the CDF rounds to 1.
+    pub fn sf(&self, x: F) -> F {
+        F::from(self.standard_point(x).above).unwrap_or_else(F::nan)
+    }
+
+    /// Quantile function, the inverse of [`Self::cdf`].
+    ///
+    /// The quantiles of 0 and 1 are the ends of the support. They are infinite, except for the
+    /// one-sided laws with α < 1 and β = ±1, whose support ends at δ.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use scirs2_stats::distributions::stable::StableDistribution;
+    ///
+    /// let stable = StableDistribution::new(1.5f64, 0.5, 2.0, 1.0).expect("valid params");
+    /// let x = stable.ppf(0.9).expect("valid probability");
+    /// assert!((stable.cdf(x) - 0.9).abs() < 1e-12);
+    /// ```
+    pub fn ppf(&self, p: F) -> StatsResult<F> {
+        if !(p >= F::zero() && p <= F::one()) {
+            return Err(StatsError::DomainError(
+                "Probability must be between 0 and 1".to_string(),
+            ));
         }
-        if (alpha_f64 - 1.0).abs() < 1e-10 {
-            let beta_f64: f64 = NumCast::from(self.beta).unwrap_or(0.0);
-            if beta_f64.abs() < 1e-10 {
-                return self.cdf_cauchy(x);
+        let (alpha, beta, gamma, location) = self.parameters();
+        let p = p.to_f64().unwrap_or(f64::NAN);
+        let z = if p == 0.0 {
+            if alpha < 1.0 && beta == 1.0 {
+                0.0
+            } else {
+                f64::NEG_INFINITY
             }
-        }
-
-        self.cdf_by_integration(x)
-    }
-
-    // ── Closed-form helpers ────────────────────────────────────────────────────
-
-    fn pdf_normal(&self, x: F) -> F {
-        let delta_f64: f64 = NumCast::from(self.delta).unwrap_or(0.0);
-        let gamma_f64: f64 = NumCast::from(self.gamma).unwrap_or(1.0);
-        let x_f64: f64 = NumCast::from(x).unwrap_or(0.0);
-        let sigma = 2.0_f64.sqrt() * gamma_f64;
-        let z = (x_f64 - delta_f64) / sigma;
-        let pdf = (-0.5 * z * z).exp() / (sigma * (2.0 * std::f64::consts::PI).sqrt());
-        F::from(pdf).unwrap_or(F::zero())
-    }
-
-    fn cdf_normal(&self, x: F) -> F {
-        let delta_f64: f64 = NumCast::from(self.delta).unwrap_or(0.0);
-        let gamma_f64: f64 = NumCast::from(self.gamma).unwrap_or(1.0);
-        let x_f64: f64 = NumCast::from(x).unwrap_or(0.0);
-        let sigma = 2.0_f64.sqrt() * gamma_f64;
-        let z = (x_f64 - delta_f64) / sigma;
-        let cdf = scirs2_core::numeric::erf::norm_cdf(z);
-        F::from(cdf).unwrap_or(F::zero())
-    }
-
-    fn pdf_cauchy(&self, x: F) -> F {
-        let delta_f64: f64 = NumCast::from(self.delta).unwrap_or(0.0);
-        let gamma_f64: f64 = NumCast::from(self.gamma).unwrap_or(1.0);
-        let x_f64: f64 = NumCast::from(x).unwrap_or(0.0);
-        let z = (x_f64 - delta_f64) / gamma_f64;
-        let pdf = 1.0 / (std::f64::consts::PI * gamma_f64 * (1.0 + z * z));
-        F::from(pdf).unwrap_or(F::zero())
-    }
-
-    fn cdf_cauchy(&self, x: F) -> F {
-        let delta_f64: f64 = NumCast::from(self.delta).unwrap_or(0.0);
-        let gamma_f64: f64 = NumCast::from(self.gamma).unwrap_or(1.0);
-        let x_f64: f64 = NumCast::from(x).unwrap_or(0.0);
-        let z = (x_f64 - delta_f64) / gamma_f64;
-        let cdf = 0.5 + z.atan() / std::f64::consts::PI;
-        F::from(cdf).unwrap_or(F::zero())
+        } else if p == 1.0 {
+            if alpha < 1.0 && beta == -1.0 {
+                0.0
+            } else {
+                f64::INFINITY
+            }
+        } else {
+            standard_quantile(alpha, beta, p, 1.0 - p)
+        };
+        F::from(location + gamma * z).ok_or_else(|| {
+            StatsError::ComputationError("The quantile is not representable".to_string())
+        })
     }
 
     /// Generate random samples.
@@ -390,7 +242,7 @@ impl<F: Float + NumCast + std::fmt::Display> StableDistribution<F> {
     /// Exists and is finite only when α = 2. For α < 2 the variance is infinite.
     pub fn variance(&self) -> Option<F> {
         let alpha_f64: f64 = NumCast::from(self.alpha).unwrap_or(0.0);
-        if (alpha_f64 - 2.0).abs() < 1e-10 {
+        if alpha_f64 == 2.0 {
             let two = F::from(2.0).unwrap_or(F::one() + F::one());
             Some(two * self.gamma * self.gamma)
         } else {
@@ -415,7 +267,11 @@ impl<F: Float + NumCast + std::fmt::Display> SampleableDistribution<F> for Stabl
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scirs2_core::random::{rngs::SmallRng, SeedableRng};
+    use scirs2_core::random::{
+        rngs::{SmallRng, StdRng},
+        SeedableRng,
+    };
+    use std::f64::consts::{FRAC_2_PI, FRAC_PI_2, PI};
 
     #[test]
     fn test_normal_special_case() {
@@ -474,5 +330,402 @@ mod tests {
         assert!(StableDistribution::new(2.5f64, 0.0, 1.0, 0.0).is_err()); // α>2
         assert!(StableDistribution::new(1.5f64, 1.5, 1.0, 0.0).is_err()); // |β|>1
         assert!(StableDistribution::new(1.5f64, 0.0, -1.0, 0.0).is_err()); // γ≤0
+    }
+
+    fn close(got: f64, want: f64, tolerance: f64, what: &str) {
+        assert!(
+            (got - want).abs() <= tolerance * want.abs(),
+            "{what}: {got:e} instead of {want:e}"
+        );
+    }
+
+    /// References: inversion integrals of the characteristic function in the documentation on a
+    /// rotated contour (mpmath, 45 digits); columns alpha, beta, x, pdf, cdf, 1 - cdf
+    #[test]
+    fn references() {
+        for (alpha, beta, x, pdf, cdf, sf) in [
+            (
+                1.5,
+                0.0,
+                -2.0,
+                0.08453962312613752,
+                0.10503982965482917,
+                0.89496017034517083,
+            ),
+            (
+                1.5,
+                0.0,
+                20.0,
+                0.00017336690689247097,
+                0.99772944696004865,
+                0.0022705530399513484,
+            ),
+            (
+                1.5,
+                0.5,
+                0.0,
+                0.25411268660222945,
+                0.59838907843362218,
+                0.40161092156637782,
+            ),
+            (
+                1.5,
+                0.5,
+                -2.0,
+                0.13330660809619309,
+                0.11629980196823656,
+                0.88370019803176344,
+            ),
+            (
+                1.5,
+                0.5,
+                3.0,
+                0.029413663451496111,
+                0.93901647768248263,
+                0.060983522317517371,
+            ),
+            (
+                1.5,
+                -1.0,
+                2.0,
+                0.21448383283298982,
+                0.83740104474802148,
+                0.16259895525197852,
+            ),
+            (
+                1.5,
+                1.0,
+                -4.0,
+                0.0046698198495145724,
+                0.0012038892273291323,
+                0.99879611077267087,
+            ),
+            (
+                1.0,
+                0.5,
+                -2.0,
+                0.040886666216885513,
+                0.075011203747582558,
+                0.92498879625241744,
+            ),
+            (
+                1.0,
+                0.5,
+                3.0,
+                0.045800034810538935,
+                0.84020019597055338,
+                0.15979980402944662,
+            ),
+            (
+                1.0,
+                0.5,
+                20.0,
+                0.0012681709075651157,
+                0.97516859696081782,
+                0.024831403039182179,
+            ),
+            (
+                0.8,
+                0.3,
+                -2.0,
+                0.022447432006229323,
+                0.090609311552943077,
+                0.90939068844705692,
+            ),
+            (
+                0.5,
+                -0.5,
+                20.0,
+                0.00085738997897089473,
+                0.96080769445190255,
+                0.039192305548097451,
+            ),
+            (
+                1.9,
+                -0.9,
+                5.0,
+                0.00051150255117679661,
+                0.99957326301869783,
+                0.0004267369813021738,
+            ),
+            (
+                0.99,
+                0.5,
+                30.0,
+                0.049686429699756177,
+                0.083123155150814306,
+                0.91687684484918569,
+            ),
+            (
+                1.5,
+                0.5,
+                1000.0,
+                1.4193336563738686e-8,
+                0.99999053801432554,
+                9.4619856744646721e-6,
+            ),
+            (
+                1.0,
+                1.0,
+                5.0,
+                0.026558893129344276,
+                0.85880422708086209,
+                0.14119577291913791,
+            ),
+            (
+                0.8,
+                0.3,
+                3.0,
+                0.062753934682522737,
+                0.78202759798478326,
+                0.21797240201521674,
+            ),
+            (
+                0.3,
+                1.0,
+                0.05,
+                1.3466068191151888,
+                0.074046628722069785,
+                0.92595337127793021,
+            ),
+            (
+                1.01,
+                0.5,
+                -32.0,
+                0.30431462287662656,
+                0.38655260436477459,
+                0.61344739563522541,
+            ),
+            (
+                1.001,
+                0.0,
+                1.0,
+                0.15927987176910896,
+                0.75002199410150527,
+                0.24997800589849473,
+            ),
+            (
+                1.0,
+                0.5,
+                100000.0,
+                4.7749702086826879e-11,
+                0.99999522518315222,
+                4.7748168477774727e-6,
+            ),
+            (
+                1.0,
+                -0.01,
+                0.3,
+                0.29286473342270908,
+                0.59408596005826128,
+                0.40591403994173872,
+            ),
+            (
+                0.5,
+                1.0,
+                0.7,
+                0.33346684575982147,
+                0.2319977236287341,
+                0.7680022763712659,
+            ),
+            (
+                1.9,
+                0.5,
+                1.0,
+                0.20772188304137952,
+                0.76661501571318812,
+                0.23338498428681188,
+            ),
+            (
+                1.01,
+                0.5,
+                -30.0,
+                0.091116757771723996,
+                0.76586541972030502,
+                0.23413458027969498,
+            ),
+            (
+                1.001,
+                1.0,
+                -634.0,
+                0.070095778236956445,
+                0.75513669857727791,
+                0.24486330142272209,
+            ),
+            (
+                1.2,
+                -0.3,
+                -500.0,
+                5.0001529900932354e-7,
+                0.00020843240866952729,
+                0.99979156759133047,
+            ),
+            (
+                0.99,
+                1.0,
+                62.0,
+                0.045545766123780931,
+                0.00780257502696656,
+                0.99219742497303344,
+            ),
+            (
+                0.3,
+                0.5,
+                0.1,
+                0.70244897894611474,
+                0.36562653846224906,
+                0.63437346153775094,
+            ),
+            (
+                0.5,
+                0.25,
+                1e6,
+                2.4918972141252616e-10,
+                0.99950147135464765,
+                0.00049852864535235293,
+            ),
+        ] {
+            let d = StableDistribution::standard(alpha, beta).expect("valid");
+            let what = format!("alpha={alpha} beta={beta} x={x}");
+            // The location moves with tan(pi alpha / 2), which magnifies rounding near alpha = 1
+            let tolerance = 1e-13 * (1.0 + x.abs() * pdf / cdf.min(sf));
+            close(d.pdf(x), pdf, tolerance, &what);
+            close(d.cdf(x), cdf, tolerance, &what);
+            close(d.sf(x), sf, tolerance, &what);
+            if x != 0.0 {
+                close(d.ppf(cdf).expect("valid"), x, 1e-9, &what);
+            }
+            // Reflection, location and scale
+            let (gamma, delta) = (2.5, -1.5);
+            let moved = StableDistribution::new(alpha, -beta, gamma, delta).expect("valid");
+            let extra = if alpha == 1.0 {
+                FRAC_2_PI * -beta * gamma * gamma.ln()
+            } else {
+                0.0
+            };
+            let y = delta + extra - gamma * x;
+            close(moved.cdf(y), sf, 1e-11, &what);
+            close(moved.pdf(y), pdf / gamma, 1e-11, &what);
+        }
+    }
+
+    #[test]
+    fn closed_forms() {
+        let levy = StableDistribution::standard(0.5, 1.0).expect("valid");
+        let cauchy = StableDistribution::standard(1.0, 0.0).expect("valid");
+        let normal = StableDistribution::standard(2.0, 0.7).expect("valid");
+        for x in [0.01_f64, 0.3, 1.0, 7.0, 1e4] {
+            let density = (-0.5 / x).exp() / (2.0 * PI * x.powi(3)).sqrt();
+            close(levy.pdf(x), density, 1e-12, "Levy");
+            close(cauchy.pdf(x), 1.0 / (PI * (1.0 + x * x)), 1e-14, "Cauchy");
+            close(cauchy.sf(x), (1.0 / x).atan() / PI, 1e-14, "Cauchy");
+        }
+        assert_eq!(levy.cdf(0.0), 0.0);
+        assert_eq!(levy.pdf(-1.0), 0.0);
+        assert_eq!(levy.ppf(0.0).expect("valid"), 0.0);
+        close(
+            normal.pdf(1.0),
+            (-0.25_f64).exp() / (4.0 * PI).sqrt(),
+            1e-14,
+            "normal",
+        );
+        // erfc(5) / 2 (mpmath)
+        close(normal.sf(10.0), 7.6872989721401743e-13, 1e-12, "normal");
+    }
+
+    /// In this parameterization the location runs away with beta tan(pi alpha / 2)
+    #[test]
+    fn continuous_at_alpha_one() {
+        for beta in [-1.0, -0.4, 0.0, 0.7] {
+            let one = StableDistribution::standard(1.0, beta).expect("valid");
+            for epsilon in [-1e-7, 1e-7] {
+                let alpha: f64 = 1.0 + epsilon;
+                let near = StableDistribution::standard(alpha, beta).expect("valid");
+                let location = -beta / (FRAC_PI_2 * (alpha - 1.0)).tan();
+                for x in [-3.0, 0.2, 10.0] {
+                    assert!((near.cdf(location + x) - one.cdf(x)).abs() < 1e-6);
+                    assert!((near.pdf(location + x) - one.pdf(x)).abs() < 1e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quantiles_invert_the_masses() {
+        for alpha in [0.1, 0.5, 0.95, 1.0, 1.01, 1.5, 1.999] {
+            for beta in [-1.0, -0.3, 0.0, 1e-6, 1.0] {
+                let d = StableDistribution::standard(alpha, beta).expect("valid");
+                let mut last = f64::NEG_INFINITY;
+                for p in [1e-300, 1e-20, 1e-3, 0.2, 0.5, 0.9, 1.0 - 1e-9] {
+                    let x = d.ppf(p).expect("valid");
+                    assert!(x >= last, "alpha={alpha} beta={beta} p={p}");
+                    last = x;
+                    if !x.is_finite() || x == 0.0 {
+                        continue;
+                    }
+                    let what = format!("alpha={alpha} beta={beta} p={p}");
+                    if p < 0.5 {
+                        close(d.cdf(x), p, 1e-9, &what);
+                    } else {
+                        close(d.sf(x), 1.0 - p, 1e-9, &what);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Kolmogorov-Smirnov distance, which exceeds 1.95 / sqrt(n) with probability 0.001
+    #[test]
+    fn samples_follow_the_cdf() {
+        let n = 4000;
+        for (alpha, beta, gamma, delta) in [
+            (0.4, 0.8, 1.0, 0.0),
+            (0.7, -1.0, 2.0, 1.0),
+            (0.999, 0.5, 1.0, 0.0),
+            (1.0, 0.6, 3.0, -2.0),
+            (1.0, -1.0, 0.2, 1.0),
+            (1.001, 0.5, 2.0, 0.0),
+            (1.5, 0.9, 2.0, 5.0),
+            (2.0, 0.0, 1.5, -1.0),
+        ] {
+            let d = StableDistribution::new(alpha, beta, gamma, delta).expect("valid");
+            let mut rng = StdRng::seed_from_u64(20240607);
+            let mut samples = d.rvs(n, &mut rng).expect("samples");
+            samples.sort_by(f64::total_cmp);
+            let size = n as f64;
+            let distance = samples
+                .iter()
+                .enumerate()
+                .map(|(i, &x)| {
+                    let p: f64 = d.cdf(x);
+                    (p - i as f64 / size).max((i + 1) as f64 / size - p)
+                })
+                .fold(0.0, f64::max);
+            assert!(
+                distance < 1.95 / size.sqrt(),
+                "alpha={alpha} beta={beta}: {distance}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_arguments() {
+        for (alpha, beta, gamma, delta) in [
+            (0.0, 0.0, 1.0, 0.0),
+            (2.1, 0.0, 1.0, 0.0),
+            (1.5, 1.1, 1.0, 0.0),
+            (1.5, 0.0, 0.0, 0.0),
+            (f64::NAN, 0.0, 1.0, 0.0),
+            (1.5, f64::NAN, 1.0, 0.0),
+            (1.5, 0.0, f64::INFINITY, 0.0),
+            (1.5, 0.0, 1.0, f64::NAN),
+        ] {
+            assert!(StableDistribution::new(alpha, beta, gamma, delta).is_err());
+        }
+        let d = StableDistribution::standard(1.5, 0.3).expect("valid");
+        assert!(d.ppf(-0.1).is_err() && d.ppf(f64::NAN).is_err());
+        assert_eq!((d.cdf(f64::NEG_INFINITY), d.cdf(f64::INFINITY)), (0.0, 1.0));
+        assert_eq!(d.pdf(f64::INFINITY), 0.0);
+        assert!(d.pdf(f64::NAN).is_nan());
     }
 }

@@ -266,6 +266,9 @@ fn gauss_legendre(f: &dyn Fn(f64) -> f64, a: f64, b: f64) -> (f64, f64) {
     (half * sum, half * sum_abs)
 }
 
+/// Far more than a smooth function needs; rounding errors of the integrand must not be resolved
+const MAX_BISECTIONS: u32 = 400;
+
 /// `integral_0^length f` by bisection until halving an interval no longer changes its value
 ///
 /// The variation near 0 may be confined to a length of order 1, which the rule would not notice
@@ -282,7 +285,9 @@ fn adaptive(f: &dyn Fn(f64) -> f64, length: f64) -> f64 {
         pending.push((start, end, value, 0_u32));
         end = start;
     }
+    let mut steps = 0;
     while let Some((a, b, coarse, depth)) = pending.pop() {
+        steps += 1;
         let middle = 0.5 * (a + b);
         let (left, left_abs) = gauss_legendre(f, a, middle);
         let (right, right_abs) = gauss_legendre(f, middle, b);
@@ -291,7 +296,7 @@ fn adaptive(f: &dyn Fn(f64) -> f64, length: f64) -> f64 {
         let fine = left + right;
         // For a smooth function, halving divides the error of the rule by about 2^40, so that
         // `fine` is exact to rounding long before the two values agree to rounding
-        if (fine - coarse).abs() <= 1e-12 * scale || depth >= 60 {
+        if (fine - coarse).abs() <= 1e-12 * scale || depth >= 60 || steps > MAX_BISECTIONS {
             total += fine;
         } else {
             pending.push((middle, b, right, depth + 1));

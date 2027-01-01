@@ -30,6 +30,7 @@ mod normal_tail;
 pub mod pareto;
 pub mod poisson;
 mod special;
+mod stable_kernel;
 pub mod student_t;
 pub mod uniform;
 pub mod weibull;
