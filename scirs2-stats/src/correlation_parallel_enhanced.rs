@@ -293,14 +293,14 @@ where
     };
 
     // Check for zero variances
-    if sum_x2 <= F::epsilon() || sum_y2 <= F::epsilon() {
+    if crate::correlation::is_constant(x) || crate::correlation::is_constant(y) {
         return Err(StatsError::InvalidArgument(
             "Cannot compute correlation when one or both variables have zero variance".to_string(),
         ));
     }
 
     // Calculate correlation coefficient
-    let corr = sum_xy / (sum_x2 * sum_y2).sqrt();
+    let corr = sum_xy / (sum_x2.sqrt() * sum_y2.sqrt());
 
     // Clamp to valid range [-1, 1]
     let corr = if corr > F::one() {

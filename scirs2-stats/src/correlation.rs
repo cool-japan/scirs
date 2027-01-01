@@ -10,7 +10,12 @@ mod pvalue;
 
 use crate::error::StatsResult;
 use crate::error_standardization::ErrorMessages;
-use crate::{mean, std};
+use crate::mean;
+use crate::rank_tests::{
+    from_f64,
+    kendall::{self, PairCounts},
+    Tail,
+};
 use scirs2_core::ndarray::{s, Array1, Array2, ArrayBase, Data, Dimension, Ix1, Ix2};
 use scirs2_core::numeric::{Float, NumCast};
 use scirs2_core::parallel_ops::*;
@@ -19,6 +24,32 @@ use scirs2_core::parallel_ops::*;
 #[inline(always)]
 fn const_f64<F: Float + NumCast>(value: f64) -> F {
     F::from(value).expect("Failed to convert constant to target float type")
+}
+
+/// Whether every element equals the first one. A threshold on the sum of
+/// squares cannot decide this: it depends on the units of the data.
+pub(crate) fn is_constant<F: Float, D: Data<Elem = F>>(x: &ArrayBase<D, Ix1>) -> bool {
+    x.first().is_none_or(|first| x.iter().all(|v| v == first))
+}
+
+/// Pearson correlation of deviations whose squares left the floating-point
+/// range: the units are divided out first.
+fn rescaled_correlation<F, D>(x: &ArrayBase<D, Ix1>, y: &ArrayBase<D, Ix1>, means: (F, F)) -> F
+where
+    F: Float,
+    D: Data<Elem = F>,
+{
+    let largest =
+        |a: &ArrayBase<D, Ix1>, mean: F| a.iter().fold(F::zero(), |m, &v| m.max((v - mean).abs()));
+    let (scale_x, scale_y) = (largest(x, means.0), largest(y, means.1));
+    let (mut xy, mut xx, mut yy) = (F::zero(), F::zero(), F::zero());
+    for (&a, &b) in x.iter().zip(y.iter()) {
+        let (a, b) = ((a - means.0) / scale_x, (b - means.1) / scale_y);
+        xy = xy + a * b;
+        xx = xx + a * a;
+        yy = yy + b * b;
+    }
+    xy / xx.sqrt() / yy.sqrt()
 }
 
 /// Compute the Pearson correlation coefficient between two arrays.
@@ -166,7 +197,7 @@ where
     }
 
     // Check for zero variances
-    if sum_x2 <= F::epsilon() || sum_y2 <= F::epsilon() {
+    if is_constant(x) || is_constant(y) {
         return Err(ErrorMessages::numerical_instability(
             "correlation calculation", 
             "Cannot compute correlation when one or both variables have zero variance. Check that your data has sufficient variation."
@@ -174,7 +205,14 @@ where
     }
 
     // Calculate correlation coefficient
-    let corr = sum_xy / (sum_x2 * sum_y2).sqrt();
+    // The square root of the product, not the product of the roots: it is exact
+    // for identical sums, so perfect correlation gives exactly 1.
+    let product = sum_x2 * sum_y2;
+    let corr = if sum_x2.is_normal() && sum_y2.is_normal() && product.is_normal() {
+        sum_xy / product.sqrt()
+    } else {
+        rescaled_correlation(x, y, (mean_x, mean_y))
+    };
 
     // Ensure correlation is in the range [-1, 1]
     let corr = if corr > F::one() {
@@ -312,7 +350,8 @@ fn assign_ranks<F: Float>(sorteddata: &[(F, usize)], ranks: &mut [F]) -> StatsRe
 ///
 /// * `x` - First input array
 /// * `y` - Second input array
-/// * `method` - Optional method specification: "b" (default) or "c"
+/// * `method` - "b" (tau-b, corrects for ties) or "c" (Stuart's tau-c, for
+///   variables with different numbers of distinct values)
 ///
 /// # Returns
 ///
@@ -364,64 +403,41 @@ where
         return Err(ErrorMessages::length_mismatch("x", x.len(), "y", y.len()));
     }
 
-    // Compute concordant and discordant pairs
-    let mut concordant = 0;
-    let mut discordant = 0;
-    let mut ties_x = 0;
-    let mut ties_y = 0;
-    let mut _ties_xy = 0;
-
-    for i in 0..x.len() {
-        for j in (i + 1)..x.len() {
-            let x_diff = x[j] - x[i];
-            let y_diff = y[j] - y[i];
-
-            if x_diff.is_zero() && y_diff.is_zero() {
-                _ties_xy += 1;
-            } else if x_diff.is_zero() {
-                ties_x += 1;
-            } else if y_diff.is_zero() {
-                ties_y += 1;
-            } else if (x_diff > F::zero() && y_diff > F::zero())
-                || (x_diff < F::zero() && y_diff < F::zero())
-            {
-                concordant += 1;
-            } else {
-                discordant += 1;
-            }
-        }
+    let xs = as_f64(x);
+    let ys = as_f64(y);
+    if xs.iter().chain(&ys).any(|v| v.is_nan()) {
+        return Ok(F::nan());
     }
-
-    // Calculate denominator based on method
-    let n = x.len();
-    let _n0 = F::from(n * (n - 1) / 2).expect("Test/example failed");
+    let counts = PairCounts::new(&xs, &ys);
 
     let tau = match method {
-        "b" => {
-            // Kendall's tau-b (accounts for ties)
-            let n1 = F::from(concordant + discordant + ties_x).expect("Failed to convert to float");
-            let n2 = F::from(concordant + discordant + ties_y).expect("Failed to convert to float");
-
-            if n1 == F::zero() || n2 == F::zero() {
-                return Err(crate::error::StatsError::InvalidArgument(
-                    "Cannot compute Kendall's tau-b when all values are tied in one variable. Ensure both variables have some variation.".to_string(),
-                ));
-            }
-
-            F::from(concordant - discordant).expect("Failed to convert to float") / (n1 * n2).sqrt()
+        // Kendall's tau-b (accounts for ties)
+        "b" => counts.tau_b(),
+        // Stuart's tau-c for an r x c table with m = min(r, c):
+        // 2 m (C - D) / (n^2 (m - 1))
+        _ => {
+            let m = distinct(&xs).min(distinct(&ys)) as f64;
+            let n = xs.len() as f64;
+            (m > 1.0).then(|| 2.0 * counts.score() / (n * n) * (m / (m - 1.0)))
         }
-        "c" => {
-            // Kendall's tau-c (more suitable for rectangular tables)
-            let m = F::from(n.min(2)).expect("Test/example failed");
-            (const_f64::<F>(2.0)
-                * m
-                * F::from(concordant - discordant).expect("Failed to convert to float"))
-                / (F::from(n).expect("Failed to convert to float").powi(2) * (m - F::one()))
-        }
-        _ => unreachable!(), // We validated the method parameter earlier
     };
+    tau.map(from_f64).ok_or_else(|| {
+        crate::error::StatsError::InvalidArgument(format!(
+            "Cannot compute Kendall's tau-{method} when all values are tied in one variable. \
+             Ensure both variables have some variation."
+        ))
+    })
+}
 
-    Ok(tau)
+fn as_f64<F: Float + NumCast, D: Data<Elem = F>>(x: &ArrayBase<D, Ix1>) -> Vec<f64> {
+    x.iter()
+        .map(|&v| <f64 as NumCast>::from(v).unwrap_or(f64::NAN))
+        .collect()
+}
+
+/// Number of distinct values
+fn distinct(x: &[f64]) -> usize {
+    crate::rank_tests::average_ranks(x).1.len()
 }
 
 /// Compute the partial correlation coefficient between two variables,
@@ -520,7 +536,7 @@ where
 /// * `x` - First input data array
 /// * `y` - Second input data array
 /// * `z` - Array of control variables (each column is a control variable)
-/// * `alternative` - The alternative hypothesis: "two-sided" (default), "less", or "greater"
+/// * `alternative` - The alternative hypothesis: "two-sided", "less", or "greater"
 ///
 /// # Returns
 ///
@@ -564,6 +580,8 @@ where
     D1: Data<Elem = F>,
     D2: Data<Elem = F>,
 {
+    let tail = Tail::parse(alternative)?;
+
     // Calculate the partial correlation coefficient
     let pr = partial_corr::<F, D1, D2>(x, y, z)?;
 
@@ -573,50 +591,18 @@ where
 
     // Calculate degrees of freedom (adjusted for control variables)
     // df = n - 2 - p (where p is the number of control variables)
-    let df = F::from(n - 2 - p).expect("Failed to convert to float");
-
-    // For very small sample sizes or limited degrees of freedom, p-value calculation becomes unreliable
-    if df <= const_f64::<F>(2.0) {
+    let df = n.checked_sub(p + 2).unwrap_or(0);
+    if df == 0 {
+        // The residuals are perfectly correlated whatever the data are.
         return Ok((pr, F::one()));
     }
-
-    // Validate alternative parameter
-    match alternative {
-        "two-sided" | "less" | "greater" => {}
-        _ => {
-            return Err(crate::error::StatsError::InvalidArgument(format!(
-                "Invalid alternative parameter: '{}'. Use 'two-sided', 'less', or 'greater'.",
-                alternative
-            )));
-        }
-    }
+    let df = F::from(df).expect("Failed to convert to float");
 
     // Calculate p-value from the t-distribution tail of
     // t = r * sqrt(df/(1-r^2)). `pvalue` evaluates that tail directly from
     // the coefficient, which stays finite for large samples and for perfect
     // correlations (no `1e6` stand-in for an infinite t-statistic needed).
-    let p_value = match alternative {
-        "less" => {
-            // One-sided test: correlation is negative (less than zero)
-            if pr >= F::zero() {
-                F::one() // r is non-negative, so p-value = 1
-            } else {
-                pvalue::tail_probability(pr, df)
-            }
-        }
-        "greater" => {
-            // One-sided test: correlation is positive (greater than zero)
-            if pr <= F::zero() {
-                F::one() // r is non-positive, so p-value = 1
-            } else {
-                pvalue::tail_probability(pr, df)
-            }
-        }
-        _ => {
-            // Two-sided test: correlation is nonzero
-            pvalue::two_sided(pr, df)
-        }
-    };
+    let p_value = pvalue::for_alternative(pr, df, tail);
 
     Ok((pr, p_value))
 }
@@ -853,30 +839,29 @@ where
         ));
     }
 
-    // Calculate means for each group
-    let mut mean1 = F::zero();
-    let mut mean0 = F::zero();
-
-    for i in 0..binary.len() {
-        if binary[i] == F::one() {
-            mean1 = mean1 + continuous[i];
-        } else {
-            mean0 = mean0 + continuous[i];
-        }
+    if is_constant(continuous) {
+        return Err(crate::error::StatsError::InvalidArgument(
+            "Continuous variable must have some variation for meaningful correlation.".to_string(),
+        ));
     }
 
-    mean1 = mean1 / F::from(n1).expect("Failed to convert to float");
-    mean0 = mean0 / F::from(n0).expect("Failed to convert to float");
-
-    // Calculate standard deviation of continuous variable
-    let std_y = std(&continuous.view(), 0, None)?;
-
-    // Calculate point-biserial correlation
-    let n = F::from(binary.len()).expect("Test/example failed");
-    let n1_f = F::from(n1).expect("Failed to convert to float");
-    let n0_f = F::from(n0).expect("Failed to convert to float");
-
-    let corr = ((mean1 - mean0) / std_y) * (n1_f * n0_f / (n * n)).sqrt();
+    // Pearson correlation of the 0/1 codes with the continuous variable
+    let mean_b = mean(&binary.view())?;
+    let mean_c = mean(&continuous.view())?;
+    let (mut bc, mut bb, mut cc) = (F::zero(), F::zero(), F::zero());
+    for (&b, &c) in binary.iter().zip(continuous.iter()) {
+        let (b, c) = (b - mean_b, c - mean_c);
+        bc = bc + b * c;
+        bb = bb + b * b;
+        cc = cc + c * c;
+    }
+    let product = bb * cc;
+    let corr = if cc.is_normal() && product.is_normal() {
+        bc / product.sqrt()
+    } else {
+        rescaled_correlation(binary, continuous, (mean_b, mean_c))
+    };
+    let corr = corr.max(-F::one()).min(F::one());
 
     Ok(corr)
 }
@@ -893,7 +878,7 @@ where
 ///
 /// * `binary` - Binary variable (should only contain 0 and 1)
 /// * `continuous` - Continuous variable
-/// * `alternative` - The alternative hypothesis: "two-sided" (default), "less", or "greater"
+/// * `alternative` - The alternative hypothesis: "two-sided", "less", or "greater"
 ///
 /// # Returns
 ///
@@ -935,26 +920,17 @@ where
         + scirs2_core::simd_ops::SimdUnifiedOps,
     D: Data<Elem = F>,
 {
+    let tail = Tail::parse(alternative)?;
+
     // Calculate the point-biserial correlation coefficient
     let rpb = point_biserial::<F, D>(binary, continuous)?;
 
     // Get sample size
     let n = binary.len();
 
-    // For very small sample sizes, p-value calculation becomes unreliable
-    if n <= 3 {
+    // Two points always lie on a line, so r = ±1 is no evidence
+    if n <= 2 {
         return Ok((rpb, F::one()));
-    }
-
-    // Validate alternative parameter
-    match alternative {
-        "two-sided" | "less" | "greater" => {}
-        _ => {
-            return Err(crate::error::StatsError::InvalidArgument(format!(
-                "Invalid alternative parameter: '{}'. Use 'two-sided', 'less', or 'greater'.",
-                alternative
-            )));
-        }
     }
 
     // The t-statistic for point-biserial correlation is calculated using the
@@ -964,28 +940,7 @@ where
     let df = F::from(n - 2).expect("Failed to convert to float");
 
     // Calculate p-value based on t-distribution
-    let p_value = match alternative {
-        "less" => {
-            // One-sided test: correlation is negative (less than zero)
-            if rpb >= F::zero() {
-                F::one() // r is non-negative, so p-value = 1
-            } else {
-                pvalue::tail_probability(rpb, df)
-            }
-        }
-        "greater" => {
-            // One-sided test: correlation is positive (greater than zero)
-            if rpb <= F::zero() {
-                F::one() // r is non-positive, so p-value = 1
-            } else {
-                pvalue::tail_probability(rpb, df)
-            }
-        }
-        _ => {
-            // Two-sided test: correlation is nonzero
-            pvalue::two_sided(rpb, df)
-        }
-    };
+    let p_value = pvalue::for_alternative(rpb, df, tail);
 
     Ok((rpb, p_value))
 }
@@ -1427,7 +1382,7 @@ mod tests {
 ///
 /// * `x` - First input data array
 /// * `y` - Second input data array
-/// * `alternative` - The alternative hypothesis: "two-sided" (default), "less", or "greater"
+/// * `alternative` - The alternative hypothesis: "two-sided", "less", or "greater"
 ///
 /// # Returns
 ///
@@ -1492,16 +1447,7 @@ where
         ));
     }
 
-    // Validate alternative parameter
-    match alternative {
-        "two-sided" | "less" | "greater" => {}
-        _ => {
-            return Err(crate::error::StatsError::InvalidArgument(format!(
-                "Invalid alternative parameter: '{}'. Use 'two-sided', 'less', or 'greater'.",
-                alternative
-            )));
-        }
-    }
+    let tail = Tail::parse(alternative)?;
 
     // Calculate correlation coefficient
     let r = pearson_r::<F, D>(x, y)?;
@@ -1521,28 +1467,7 @@ where
     let df = F::from(n - 2).expect("Failed to convert to float");
 
     // Calculate p-value based on t-distribution
-    let p_value = match alternative {
-        "less" => {
-            // One-sided test: correlation is negative (less than zero)
-            if r >= F::zero() {
-                F::one() // r is non-negative, so p-value = 1
-            } else {
-                pvalue::tail_probability(r, df)
-            }
-        }
-        "greater" => {
-            // One-sided test: correlation is positive (greater than zero)
-            if r <= F::zero() {
-                F::one() // r is non-positive, so p-value = 1
-            } else {
-                pvalue::tail_probability(r, df)
-            }
-        }
-        _ => {
-            // Two-sided test: correlation is nonzero
-            pvalue::two_sided(r, df)
-        }
-    };
+    let p_value = pvalue::for_alternative(r, df, tail);
 
     Ok((r, p_value))
 }
@@ -1559,7 +1484,7 @@ where
 ///
 /// * `x` - First input data array
 /// * `y` - Second input data array
-/// * `alternative` - The alternative hypothesis: "two-sided" (default), "less", or "greater"
+/// * `alternative` - The alternative hypothesis: "two-sided", "less", or "greater"
 ///
 /// # Returns
 ///
@@ -1600,26 +1525,17 @@ where
         + 'static,
     D: Data<Elem = F>,
 {
+    let tail = Tail::parse(alternative)?;
+
     // Calculate Spearman's rank correlation coefficient (rho)
     let rho = spearman_r::<F, D>(x, y)?;
 
     // Get sample size
     let n = x.len();
 
-    // For very small sample sizes, p-value calculation becomes unreliable
-    if n <= 3 {
+    // Two points always lie on a line, so rho = ±1 is no evidence
+    if n <= 2 {
         return Ok((rho, F::one()));
-    }
-
-    // Validate alternative parameter
-    match alternative {
-        "two-sided" | "less" | "greater" => {}
-        _ => {
-            return Err(crate::error::StatsError::InvalidArgument(format!(
-                "Invalid alternative parameter: '{}'. Use 'two-sided', 'less', or 'greater'.",
-                alternative
-            )));
-        }
     }
 
     // Calculate p-value based on the t-statistic
@@ -1632,28 +1548,7 @@ where
     let df = F::from(n - 2).expect("Failed to convert to float");
 
     // Calculate p-value based on t-distribution
-    let p_value = match alternative {
-        "less" => {
-            // One-sided test: correlation is negative (less than zero)
-            if rho >= F::zero() {
-                F::one() // rho is non-negative, so p-value = 1
-            } else {
-                pvalue::tail_probability(rho, df)
-            }
-        }
-        "greater" => {
-            // One-sided test: correlation is positive (greater than zero)
-            if rho <= F::zero() {
-                F::one() // rho is non-positive, so p-value = 1
-            } else {
-                pvalue::tail_probability(rho, df)
-            }
-        }
-        _ => {
-            // Two-sided test: correlation is nonzero
-            pvalue::two_sided(rho, df)
-        }
-    };
+    let p_value = pvalue::for_alternative(rho, df, tail);
 
     Ok((rho, p_value))
 }
@@ -1664,14 +1559,17 @@ where
 /// between two variables. It assesses the similarity of the orderings when ranked
 /// by each quantity, based on the number of concordant and discordant pairs.
 ///
-/// This function also computes a p-value for testing the hypothesis of no correlation.
+/// This function also computes a p-value for testing the hypothesis of no correlation,
+/// like `scipy.stats.kendalltau(method="auto")`: exact for samples without ties that
+/// have at most 33 observations or at most one discordant (or concordant) pair,
+/// otherwise from the normal approximation with the tie-corrected variance.
 ///
 /// # Arguments
 ///
 /// * `x` - First input data array
 /// * `y` - Second input data array
-/// * `method` - The calculation method: "b" (default) or "c"
-/// * `alternative` - The alternative hypothesis: "two-sided" (default), "less", or "greater"
+/// * `method` - The variant of the coefficient: "b" or "c", see [`kendall_tau`]
+/// * `alternative` - The alternative hypothesis: "two-sided", "less", or "greater"
 ///
 /// # Returns
 ///
@@ -1707,124 +1605,17 @@ where
     F: Float + std::fmt::Debug + NumCast + std::iter::Sum<F> + std::fmt::Display,
     D: Data<Elem = F>,
 {
+    let tail = Tail::parse(alternative)?;
+
     // Calculate Kendall's tau correlation coefficient
     let tau = kendall_tau::<F, D>(x, y, method)?;
-
-    // Get sample size
-    let n = x.len();
-
-    // For very small sample sizes, p-value calculation becomes unreliable
-    if n <= 3 {
-        return Ok((tau, F::one()));
+    if tau.is_nan() {
+        return Ok((tau, F::nan()));
     }
 
-    // Validate alternative parameter
-    match alternative {
-        "two-sided" | "less" | "greater" => {}
-        _ => {
-            return Err(crate::error::StatsError::InvalidArgument(format!(
-                "Invalid alternative parameter: '{}'. Use 'two-sided', 'less', or 'greater'.",
-                alternative
-            )));
-        }
-    }
-
-    // Calculate p-value
-    // For Kendall's tau, we can use a normal approximation for n ≥ 10
-    let n_f = F::from(n).expect("Failed to convert to float");
-
-    // Set up for ties handling
-    let mut concordant = 0;
-    let mut discordant = 0;
-    let mut ties_x = 0;
-    let mut ties_y = 0;
-    let mut _ties_xy = 0;
-
-    // Count concordant and discordant pairs, and ties
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let x_diff = x[j] - x[i];
-            let y_diff = y[j] - y[i];
-
-            if x_diff.is_zero() && y_diff.is_zero() {
-                _ties_xy += 1;
-            } else if x_diff.is_zero() {
-                ties_x += 1;
-            } else if y_diff.is_zero() {
-                ties_y += 1;
-            } else if (x_diff > F::zero() && y_diff > F::zero())
-                || (x_diff < F::zero() && y_diff < F::zero())
-            {
-                concordant += 1;
-            } else {
-                discordant += 1;
-            }
-        }
-    }
-
-    // Calculate variance under the null hypothesis (accounting for ties)
-    let n0 = n * (n - 1) / 2;
-    let n1 = concordant + discordant + ties_x;
-    let n2 = concordant + discordant + ties_y;
-
-    // Standard variance formula for Kendall's tau
-    let var_tau = if method == "b" {
-        let n1_f = F::from(n1).expect("Failed to convert to float");
-        let n2_f = F::from(n2).expect("Failed to convert to float");
-        let n0_f = F::from(n0).expect("Failed to convert to float");
-
-        // Variance for tau-b (accounting for ties)
-        if n1 == 0 || n2 == 0 {
-            // No variance possible, can't calculate p-value
-            return Ok((tau, F::one()));
-        }
-
-        // Calculate variance under H0 for tau-b
-        let v0 =
-            F::from(n * (n - 1) * (2 * n + 5)).expect("Operation failed") / const_f64::<F>(18.0);
-        let v1 = F::from(ties_x * (ties_x - 1) * (2 * ties_x + 5)).expect("Operation failed")
-            / const_f64::<F>(18.0);
-        let v2 = F::from(ties_y * (ties_y - 1) * (2 * ties_y + 5)).expect("Operation failed")
-            / const_f64::<F>(18.0);
-
-        let v = (v0 - v1 - v2) / (n1_f * n2_f).sqrt();
-        v / n0_f
-    } else {
-        // Variance for tau-c
-        let m = n.min(2);
-        let m_f = F::from(m).expect("Failed to convert to float");
-
-        (const_f64::<F>(2.0) * (const_f64::<F>(2.0) * m_f + const_f64::<F>(1.0)))
-            / (const_f64::<F>(9.0) * m_f * n_f * (n_f - F::one()))
-    };
-
-    // Calculate z-score
-    let z = tau / var_tau.sqrt();
-
-    // Calculate p-value using normal distribution
-    let p_value = match alternative {
-        "less" => {
-            // One-sided test: correlation is negative (less than zero)
-            if tau >= F::zero() {
-                F::one() // tau is non-negative, so p-value = 1
-            } else {
-                scirs2_core::numeric::erf::norm_cdf_generic(z)
-            }
-        }
-        "greater" => {
-            // One-sided test: correlation is positive (greater than zero)
-            if tau <= F::zero() {
-                F::one() // tau is non-positive, so p-value = 1
-            } else {
-                scirs2_core::numeric::erf::norm_sf_generic(z)
-            }
-        }
-        _ => {
-            // Two-sided test: correlation is nonzero
-            // min(Phi(|z|), 1 - Phi(|z|)) is the upper tail Q(|z|)
-            const_f64::<F>(2.0) * scirs2_core::numeric::erf::norm_sf_generic(z.abs())
-        }
-    };
-
-    Ok((tau, p_value))
+    // Both variants of tau are multiples of C - D and share its null
+    // distribution.
+    let (xs, ys) = (as_f64(x), as_f64(y));
+    let counts = PairCounts::new(&xs, &ys);
+    Ok((tau, from_f64(kendall::p_value(&xs, &ys, &counts, tail))))
 }

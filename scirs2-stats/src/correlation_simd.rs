@@ -80,14 +80,14 @@ where
         let sum_y2 = F::simd_sum(&y_dev_sq.view());
 
         // Check for zero variances
-        if sum_x2 <= F::epsilon() || sum_y2 <= F::epsilon() {
+        if crate::correlation::is_constant(x) || crate::correlation::is_constant(y) {
             return Err(StatsError::invalid_argument(
                 "Cannot compute correlation when one or both variables have zero variance",
             ));
         }
 
         // Calculate correlation coefficient
-        let corr = sum_xy / (sum_x2 * sum_y2).sqrt();
+        let corr = sum_xy / (sum_x2.sqrt() * sum_y2.sqrt());
 
         // Clamp to [-1, 1] range
         Ok(corr.max(-F::one()).min(F::one()))
@@ -106,13 +106,13 @@ where
             sum_y2 = sum_y2 + y_dev * y_dev;
         }
 
-        if sum_x2 <= F::epsilon() || sum_y2 <= F::epsilon() {
+        if crate::correlation::is_constant(x) || crate::correlation::is_constant(y) {
             return Err(StatsError::invalid_argument(
                 "Cannot compute correlation when one or both variables have zero variance",
             ));
         }
 
-        let corr = sum_xy / (sum_x2 * sum_y2).sqrt();
+        let corr = sum_xy / (sum_x2.sqrt() * sum_y2.sqrt());
         Ok(corr.max(-F::one()).min(F::one()))
     }
 }

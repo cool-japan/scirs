@@ -29,6 +29,7 @@
 //! log-gamma prefactor with a modified Lentz continued fraction and the
 //! standard symmetry switch, so it stays finite for arbitrarily large `df`.
 
+use crate::rank_tests::Tail;
 use scirs2_core::numeric::{Float, NumCast};
 use statrs::function::beta::beta_reg;
 
@@ -64,6 +65,25 @@ pub(super) fn two_sided<F: Float + NumCast>(r: F, df: F) -> F {
         F::one()
     } else {
         p
+    }
+}
+
+/// p-value of `r` for the given alternative.
+///
+/// "greater" is `P(T >= t)`, "less" is `P(T <= t)`: an observation in the
+/// direction opposite to the alternative gives a p-value between 1/2 and 1,
+/// not 1.
+pub(super) fn for_alternative<F: Float + NumCast>(r: F, df: F, alternative: Tail) -> F {
+    let supports = match alternative {
+        Tail::TwoSided => return two_sided(r, df),
+        Tail::Greater => r > F::zero(),
+        Tail::Less => r < F::zero(),
+    };
+    let tail = tail_probability(r, df);
+    if supports {
+        tail
+    } else {
+        F::one() - tail
     }
 }
 
@@ -167,6 +187,17 @@ mod tests {
                     "tail_probability({r}, {df}) = {tail} is out of range"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_one_sided_p_values_are_complementary() {
+        for &(r, df) in &[(0.8, 2.0), (-0.3, 48.0), (0.0, 7.0), (0.99, 48.0)] {
+            let greater = for_alternative(r, df, Tail::Greater);
+            let less = for_alternative(r, df, Tail::Less);
+            assert_close(greater + less, 1.0, 1e-15);
+            assert_close(greater.min(less), tail_probability(r, df), 1e-15);
+            assert_eq!(greater < less, r > 0.0);
         }
     }
 
