@@ -199,6 +199,8 @@ impl BetaProcess {
     /// # Parameters
     /// - `feature_counts`: m_k for each atom k
     /// - `n_obs`: total number of observations
+    /// - `rng`: random number generator for drawing the posterior atom
+    ///   probabilities
     ///
     /// # Returns
     /// A new `BetaProcess` with posterior parameters.

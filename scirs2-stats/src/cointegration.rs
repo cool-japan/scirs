@@ -654,9 +654,12 @@ fn residualize(y: &Array2<f64>, x: &Array2<f64>, xtx: &Array2<f64>) -> StatsResu
 /// estimated rank at the given significance level.
 ///
 /// # Arguments
-/// * `johansen_result` - Result from `johansen_test`
-/// * `significance` - Significance level (default 0.05)
-/// * `method` - "trace" or "max_eig"
+/// * `result` - Result from `johansen_test`
+/// * `significance` - Significance level. Critical values exist for 1%, 5% and
+///   10%: up to 0.01 selects the first, up to 0.05 the second, anything above
+///   the third
+/// * `method` - "max_eig" for the maximum eigenvalue statistics; anything else
+///   selects the trace statistics
 pub fn determine_rank(
     result: &JohansenResult,
     significance: f64,

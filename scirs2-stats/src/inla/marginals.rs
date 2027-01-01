@@ -242,6 +242,8 @@ fn compute_simplified_laplace(
 /// * `design` - Design matrix
 /// * `likelihood` - Likelihood family
 /// * `component` - Which component x_i to compute marginal for
+/// * `n_trials` - Number of trials (for Binomial)
+/// * `obs_precision` - Observation precision (for Gaussian)
 ///
 /// # Returns
 /// Tuple of (corrected_mean, corrected_variance)

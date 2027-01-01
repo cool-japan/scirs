@@ -111,6 +111,7 @@ impl HierarchicalLinearModel {
     ///   `0..n_groups`.
     /// - `n_iter`: total number of MCMC iterations (including warmup).
     /// - `n_warmup`: number of warmup ("burn-in") iterations to discard.
+    /// - `seed`: seed of the random number generator.
     ///
     /// # Returns
     /// A [`HierarchicalLinearResult`] with posterior summaries and diagnostics.

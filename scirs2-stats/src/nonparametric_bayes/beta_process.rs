@@ -376,7 +376,8 @@ impl BetaProcess {
     ///
     /// # Parameters
     /// - `data`: N × D observation matrix
-    /// - `config`: sampler configuration (uses `self.config` if not overridden)
+    ///
+    /// The sampler is configured by `self.config`.
     ///
     /// # Returns
     /// [`IbpResult`] with posterior summary statistics.

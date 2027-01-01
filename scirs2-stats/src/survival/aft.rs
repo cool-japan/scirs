@@ -256,6 +256,7 @@ impl AftModel {
     /// T_q = exp(xβ + σ × F_ε^{-1}(q))
     ///
     /// # Arguments
+    /// * `x_new` – covariates, one observation per row, as in the fit.
     /// * `q` – quantile level in [0, 1]. `q = 0` gives 0 and `q = 1` gives
     ///   `+inf` (the support bounds of the survival time) for every error
     ///   distribution; `q` outside [0, 1] or NaN gives NaN for every

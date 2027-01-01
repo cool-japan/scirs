@@ -109,11 +109,11 @@ where
     ///
     /// # Arguments
     ///
-    /// * `x_new` - New independent variables data (must have the same number of columns as the original x data)
+    /// * `xnew` - New independent variables data (must have the same number of columns as the original x data)
     ///
     /// # Returns
     ///
-    /// Array of predicted values for each row in x_new.
+    /// Array of predicted values for each row in `xnew`.
     ///
     /// # Examples
     ///

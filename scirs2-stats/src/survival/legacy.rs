@@ -783,8 +783,8 @@ impl ExtendedCoxModel {
     /// * `covariates` - Covariate matrix (n_samples_ x n_features)
     /// * `strata` - Optional stratification variable
     /// * `time_varying_indices` - Indices of time-varying covariates
-    /// * `time_points` - Time points for time-varying covariates (if any)
-    /// * `time_varying_values` - Values of time-varying covariates at each time point
+    /// * `max_iter` - Maximum number of Newton iterations (default: 100)
+    /// * `tol` - Convergence tolerance for the log-likelihood (default: 1e-6)
     pub fn fit_stratified(
         durations: ArrayView1<f64>,
         events: ArrayView1<bool>,
@@ -1163,6 +1163,8 @@ impl CompetingRisksModel {
     /// * `covariates` - Covariate matrix
     /// * `n_risks` - Number of competing risks
     /// * `target_risk` - Risk of interest for modeling
+    /// * `max_iter` - Maximum number of iterations (default: 100)
+    /// * `tol` - Convergence tolerance for the log-likelihood (default: 1e-6)
     pub fn fit(
         durations: ArrayView1<f64>,
         events: ArrayView1<usize>,
