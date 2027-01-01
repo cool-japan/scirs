@@ -592,7 +592,8 @@ where
 /// Exact (within floating-point) for polynomials.
 ///
 /// # Errors
-/// Returns an error if `a >= b`, `max_steps == 0`, or `tol <= 0`.
+/// Returns an error if `a >= b`, `max_steps == 0`, `tol <= 0`, or if `max_steps` refinements do
+/// not reach the tolerance.
 ///
 /// # Examples
 /// ```
@@ -654,7 +655,8 @@ pub fn romberg<F: Fn(f64) -> f64>(
         }
 
         // Check convergence
-        if i >= 2 {
+        // Few points can agree by coincidence, as those of x³ sin x on [0, 2π].
+        if i >= 5.min(max_steps) {
             let diff = (r[i][i] - r[i - 1][i - 1]).abs();
             if diff <= tol * r[i][i].abs().max(1.0) {
                 return Ok(r[i][i]);
@@ -662,8 +664,11 @@ pub fn romberg<F: Fn(f64) -> f64>(
         }
     }
 
-    // Return best estimate
-    Ok(r[max_steps][max_steps])
+    Err(IntegrateError::ConvergenceError(format!(
+        "romberg: {} after {max_steps} refinements differs from the estimate before by more than \
+         the tolerance",
+        r[max_steps][max_steps]
+    )))
 }
 
 // ---------------------------------------------------------------------------

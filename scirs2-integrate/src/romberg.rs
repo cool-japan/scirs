@@ -55,7 +55,24 @@ pub struct RombergResult<F: IntegrateFloat> {
     pub converged: bool,
 }
 
+/// Refinements before the first check of convergence
+const MIN_LEVEL: usize = 5;
+
+/// Fill the row i of a Romberg table, whose first column holds the trapezoidal rule
+fn richardson<F: IntegrateFloat>(table: &mut Array2<F>, i: usize) {
+    let mut power = F::one();
+    let four = F::from_f64(4.0).unwrap_or_else(F::one);
+    for j in 1..=i {
+        power *= four;
+        let change = table[[i, j - 1]] - table[[i - 1, j - 1]];
+        table[[i, j]] = table[[i, j - 1]] + change / (power - F::one());
+    }
+}
+
 /// Compute the definite integral of a function using Romberg integration
+///
+/// At least 33 equidistant points are used (if `max_iters` allows that many). A peak narrower than
+/// their distance can be missed, see [`quad`](crate::quad::quad) for other rules.
 ///
 /// # Arguments
 ///
@@ -91,54 +108,47 @@ where
 {
     let opts = options.unwrap_or_default();
     let max_iters = opts.max_iters;
-
-    // Initialize the Romberg table
-    let mut r_table = Array2::zeros((max_iters, max_iters));
-
-    // Initial computation with h = b-a
-    r_table[[0, 0]] = trapezoid(f, a, b, 1);
-
-    let mut converged = false;
-    let mut n_iters = 1;
-
-    for i in 1..max_iters {
-        // Compute next level of trapezoid approximation with step size h = (b-a)/2^i
-        let n_intervals = 1 << i; // 2^i
-        r_table[[i, 0]] = trapezoid(f, a, b, n_intervals);
-
-        // Apply Richardson extrapolation to compute the Romberg table
-        for j in 1..=i {
-            // R(i,j) = R(i,j-1) + (R(i,j-1) - R(i-1,j-1))/(4^j - 1)
-            let coef = F::from_f64(4.0_f64.powi(j as i32) - 1.0).expect("Operation failed");
-            r_table[[i, j]] =
-                r_table[[i, j - 1]] + (r_table[[i, j - 1]] - r_table[[i - 1, j - 1]]) / coef;
-        }
-
-        // Check for convergence
-        let current = r_table[[i, i]];
-        let previous = r_table[[i - 1, i - 1]];
-        let abs_diff = (current - previous).abs();
-        let abs_criterion = abs_diff <= opts.abs_tol;
-        let rel_criterion = abs_diff <= opts.rel_tol * current.abs();
-
-        if abs_criterion || rel_criterion {
-            converged = true;
-            n_iters = i + 1;
-            break;
-        }
-
-        n_iters = i + 1;
+    if max_iters == 0 || max_iters > 40 {
+        return Err(IntegrateError::ValueError(
+            "max_iters must be between 1 and 40".to_string(),
+        ));
     }
 
-    // Final value is in the bottom-right corner of the used portion of the table
-    let value = r_table[[n_iters - 1, n_iters - 1]];
+    let half = F::from_f64(0.5).unwrap_or_else(F::one);
+    let mut r_table = Array2::zeros((max_iters, max_iters));
+    r_table[[0, 0]] = trapezoid(f, a, b, 1);
 
-    // Estimate error as the difference between the last two diagonal elements
+    // With few points, equal results are often a coincidence: x³ sin x is zero at all of the
+    // first five points on [0, 2π].
+    let first_check = MIN_LEVEL.min(max_iters - 1);
+    let mut converged = false;
+    let mut n_iters = 1;
+    for i in 1..max_iters {
+        // Only the points in the middle of the previous intervals are new.
+        let new_points = 1usize << (i - 1);
+        let h = (b - a) / F::from_usize(new_points).unwrap_or_else(F::one);
+        let sum: F = (0..new_points)
+            .map(|k| f(a + (F::from_usize(k).unwrap_or_else(F::zero) + half) * h))
+            .sum();
+        r_table[[i, 0]] = half * (r_table[[i - 1, 0]] + h * sum);
+        richardson(&mut r_table, i);
+        n_iters = i + 1;
+
+        let value = r_table[[i, i]];
+        let tolerance = opts.abs_tol.max(opts.rel_tol * value.abs());
+        let change = |k: usize| (r_table[[k, k]] - r_table[[k - 1, k - 1]]).abs();
+        if i >= first_check && change(i) <= tolerance {
+            converged = true;
+            break;
+        }
+    }
+
+    let value = r_table[[n_iters - 1, n_iters - 1]];
     let abs_error = if n_iters >= 2 {
         (value - r_table[[n_iters - 2, n_iters - 2]]).abs()
     } else {
-        // If we only have one iteration, use a conservative error estimate
-        F::from_f64(1.0e-3).expect("Operation failed") * value.abs()
+        // Nothing to compare a single estimate with
+        F::infinity()
     };
 
     // Create a new array with just the used portion of the table
@@ -266,7 +276,7 @@ where
         });
     }
 
-    // For 2D up to max_true_dimension: Use adaptive integration with caching
+    // For 2D up to max_true_dimension: extrapolation of the trapezoidal rule on a grid
     if n_dims <= opts.max_true_dimension && n_dims <= 3 {
         return integrate_adaptive_nested(f, ranges, &opts);
     }
@@ -276,7 +286,7 @@ where
     monte_carlo_high_dimensions(f, ranges, &opts)
 }
 
-/// Integrate a function using adaptive nested integration for dimensions 2-3
+/// Romberg integration on a grid for dimensions 2-3
 #[allow(dead_code)]
 fn integrate_adaptive_nested<F, Func>(
     f: Func,
@@ -288,168 +298,68 @@ where
     Func: Fn(ArrayView1<F>) -> F + Copy,
 {
     let n_dims = ranges.len();
-
-    if n_dims == 2 {
-        // 2D case: Use a direct grid-based approach with refined grid
-        let (a1, b1) = ranges[0];
-        let (a2, b2) = ranges[1];
-
-        // Use a grid-based approach with an appropriate number of points
-        let n_points = (opts.max_iters + 1).min(31); // Cap at a reasonable max to avoid excessive memory use
-
-        let h1 = (b1 - a1) / F::from_usize(n_points - 1).expect("Operation failed");
-        let h2 = (b2 - a2) / F::from_usize(n_points - 1).expect("Operation failed");
-
-        let mut sum = F::zero();
-        let mut sum_refined = F::zero(); // For error estimation
-
-        // First pass: Calculate on coarse grid
-        for i in 0..n_points {
-            let x = a1 + F::from_usize(i).expect("Operation failed") * h1;
-            let weight_x = if i == 0 || i == n_points - 1 {
-                F::from_f64(0.5).expect("Operation failed")
-            } else {
-                F::one()
-            };
-
-            for j in 0..n_points {
-                let y = a2 + F::from_usize(j).expect("Operation failed") * h2;
-                let weight_y = if j == 0 || j == n_points - 1 {
-                    F::from_f64(0.5).expect("Operation failed")
-                } else {
-                    F::one()
-                };
-
-                // Evaluate function at grid point
-                let point = Array1::from_vec(vec![x, y]);
-                let value = f(point.view());
-
-                // Add weighted value to sum
-                sum += weight_x * weight_y * value;
+    // The error of the trapezoidal rule on a grid has an expansion in h² in any dimension.
+    const MAX_POINTS: usize = 300_000;
+    let levels = (1..opts.max_iters.max(2))
+        .take_while(|i| ((1usize << i) + 1).checked_pow(n_dims as u32) <= Some(MAX_POINTS))
+        .last()
+        .unwrap_or(1);
+    let mut table = Array2::zeros((levels + 1, levels + 1));
+    let mut value = F::zero();
+    let mut abs_error = F::infinity();
+    for i in 0..=levels {
+        table[[i, 0]] = grid_trapezoid(&f, ranges, 1 << i);
+        richardson(&mut table, i);
+        value = table[[i, i]];
+        if i > 0 {
+            abs_error = (value - table[[i - 1, i - 1]]).abs();
+            let tolerance = opts.abs_tol.max(opts.rel_tol * value.abs());
+            if i >= MIN_LEVEL.min(levels) && abs_error <= tolerance {
+                break;
             }
         }
-
-        // Scale by grid spacing
-        let result = sum * h1 * h2;
-
-        // Second pass for refined grid (use every other point from the first grid)
-        // This gives us an error estimate without doubling the function evaluations
-        if n_points > 4 {
-            let refined_n = n_points / 2 + (n_points % 2);
-            let refined_h1 = (b1 - a1) / F::from_usize(refined_n - 1).expect("Operation failed");
-            let refined_h2 = (b2 - a2) / F::from_usize(refined_n - 1).expect("Operation failed");
-
-            for i in 0..refined_n {
-                let x = a1 + F::from_usize(i).expect("Operation failed") * refined_h1;
-                let weight_x = if i == 0 || i == refined_n - 1 {
-                    F::from_f64(0.5).expect("Operation failed")
-                } else {
-                    F::one()
-                };
-
-                for j in 0..refined_n {
-                    let y = a2 + F::from_usize(j).expect("Operation failed") * refined_h2;
-                    let weight_y = if j == 0 || j == refined_n - 1 {
-                        F::from_f64(0.5).expect("Operation failed")
-                    } else {
-                        F::one()
-                    };
-
-                    // Evaluate function at grid point
-                    let point = Array1::from_vec(vec![x, y]);
-                    let value = f(point.view());
-
-                    // Add weighted value to sum
-                    sum_refined += weight_x * weight_y * value;
-                }
-            }
-
-            let refined_result = sum_refined * refined_h1 * refined_h2;
-
-            // Error estimate based on difference between full and refined grids
-            let abs_error = (result - refined_result).abs();
-
-            return Ok(MultiRombergResult {
-                value: result,
-                abs_error,
-                method: IntegrationMethod::GridTrapezoid,
-            });
-        }
-
-        // If we don't have enough points for a refined grid, use a conservative error estimate
-        let abs_error = result.abs() * F::from_f64(1e-3).expect("Operation failed");
-
-        return Ok(MultiRombergResult {
-            value: result,
-            abs_error,
-            method: IntegrationMethod::GridTrapezoid,
-        });
-    } else if n_dims == 3 {
-        // 3D case: Use an approach with caching of innermost integral
-        let (a1, b1) = ranges[0];
-        let (a2, b2) = ranges[1];
-        let (a3, b3) = ranges[2];
-
-        // Use fewer grid points for 3D to keep performance reasonable
-        let n_points = (opts.max_iters / 2 + 1).min(11);
-
-        let h1 = (b1 - a1) / F::from_usize(n_points - 1).expect("Operation failed");
-        let h2 = (b2 - a2) / F::from_usize(n_points - 1).expect("Operation failed");
-        let h3 = (b3 - a3) / F::from_usize(n_points - 1).expect("Operation failed");
-
-        let mut sum = F::zero();
-
-        // First, compute all grid points
-        for i in 0..n_points {
-            let x = a1 + F::from_usize(i).expect("Operation failed") * h1;
-            let weight_x = if i == 0 || i == n_points - 1 {
-                F::from_f64(0.5).expect("Operation failed")
-            } else {
-                F::one()
-            };
-
-            for j in 0..n_points {
-                let y = a2 + F::from_usize(j).expect("Operation failed") * h2;
-                let weight_y = if j == 0 || j == n_points - 1 {
-                    F::from_f64(0.5).expect("Operation failed")
-                } else {
-                    F::one()
-                };
-
-                for k in 0..n_points {
-                    let z = a3 + F::from_usize(k).expect("Operation failed") * h3;
-                    let weight_z = if k == 0 || k == n_points - 1 {
-                        F::from_f64(0.5).expect("Operation failed")
-                    } else {
-                        F::one()
-                    };
-
-                    // Evaluate function at grid point
-                    let point = Array1::from_vec(vec![x, y, z]);
-                    let value = f(point.view());
-
-                    // Add weighted value to sum
-                    sum += weight_x * weight_y * weight_z * value;
-                }
-            }
-        }
-
-        // Scale by grid spacing
-        let result = sum * h1 * h2 * h3;
-
-        // Error estimate based on some sampling
-        // We'll use a rough approximation since a full refinement would be too expensive
-        let abs_error = result.abs() * F::from_f64(1e-2).expect("Operation failed");
-
-        return Ok(MultiRombergResult {
-            value: result,
-            abs_error,
-            method: IntegrationMethod::AdaptiveNested,
-        });
     }
+    Ok(MultiRombergResult {
+        value,
+        abs_error,
+        method: match n_dims {
+            2 => IntegrationMethod::GridTrapezoid,
+            _ => IntegrationMethod::AdaptiveNested,
+        },
+    })
+}
 
-    // Should not reach here if max dimensions is 3, but just in case
-    monte_carlo_high_dimensions(f, ranges, opts)
+/// The trapezoidal rule with n intervals in each direction
+fn grid_trapezoid<F: IntegrateFloat>(
+    f: &impl Fn(ArrayView1<F>) -> F,
+    ranges: &[(F, F)],
+    n: usize,
+) -> F {
+    let half = F::from_f64(0.5).unwrap_or_else(F::one);
+    let steps: Vec<F> = ranges
+        .iter()
+        .map(|(a, b)| (*b - *a) / F::from_usize(n).unwrap_or_else(F::one))
+        .collect();
+    let mut point = Array1::zeros(ranges.len());
+    let mut sum = F::zero();
+    for flat in 0..(n + 1).pow(ranges.len() as u32) {
+        let mut rest = flat;
+        let mut weight = F::one();
+        for (k, (a, b)) in ranges.iter().enumerate() {
+            let i = rest % (n + 1);
+            rest /= n + 1;
+            point[k] = if i == n {
+                *b
+            } else {
+                *a + F::from_usize(i).unwrap_or_else(F::zero) * steps[k]
+            };
+            if i == 0 || i == n {
+                weight *= half;
+            }
+        }
+        sum += weight * f(point.view());
+    }
+    steps.into_iter().fold(sum, |product, h| product * h)
 }
 
 /// High-dimensional integration using Monte Carlo with variance reduction techniques
@@ -505,9 +415,6 @@ where
         // Evaluate the function with antithetic sampling
         // This reduces variance by evaluating at x and 1-x
         let value = f(point.view());
-        sum += value;
-        sum_squares += value * value;
-        n_actual_samples += 1;
 
         // Generate the "opposite" point (antithetic variates)
         for i in 0..n_dims {
@@ -515,9 +422,10 @@ where
             point[i] = a + b - point[i]; // Reflect around midpoint
         }
 
-        let antithetic_value = f(point.view());
-        sum += antithetic_value;
-        sum_squares += antithetic_value * antithetic_value;
+        // Both values of a pair depend on each other, so that only their mean is a sample.
+        let mean = (value + f(point.view())) / F::from_f64(2.0).unwrap_or_else(F::one);
+        sum += mean;
+        sum_squares += mean * mean;
         n_actual_samples += 1;
     }
 

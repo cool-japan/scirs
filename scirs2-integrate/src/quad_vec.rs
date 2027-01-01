@@ -58,7 +58,7 @@ pub struct QuadVecOptions {
     pub epsrel: f64,
     /// Norm to use for error estimation
     pub norm: NormType,
-    /// Maximum number of subintervals
+    /// Maximum number of subintervals. It starts with 4, unless there are `points`.
     pub limit: usize,
     /// Quadrature rule to use
     pub rule: QuadRule,
@@ -99,6 +99,113 @@ pub enum QuadRule {
     Trapezoid,
 }
 
+/// 15-point Kronrod rule with the 7-point Gauss rule at every other point
+pub(crate) const GK15_NODES: [f64; 15] = [
+    -0.9914553711208126,
+    -0.9491079123427585,
+    -0.8648644233597691,
+    -0.7415311855993944,
+    -0.5860872354676911,
+    -0.4058451513773972,
+    -0.2077849550078985,
+    0.0,
+    0.2077849550078985,
+    0.4058451513773972,
+    0.5860872354676911,
+    0.7415311855993944,
+    0.8648644233597691,
+    0.9491079123427585,
+    0.9914553711208126,
+];
+pub(crate) const GK15_KRONROD: [f64; 15] = [
+    0.022935322010529224,
+    0.063_092_092_629_978_56,
+    0.10479001032225018,
+    0.14065325971552592,
+    0.169_004_726_639_267_9,
+    0.190_350_578_064_785_4,
+    0.20443294007529889,
+    0.20948214108472782,
+    0.20443294007529889,
+    0.190_350_578_064_785_4,
+    0.169_004_726_639_267_9,
+    0.14065325971552592,
+    0.10479001032225018,
+    0.063_092_092_629_978_56,
+    0.022935322010529224,
+];
+pub(crate) const GK15_GAUSS: [f64; 7] = [
+    0.129_484_966_168_869_7,
+    0.27970539148927664,
+    0.381_830_050_505_118_9,
+    0.417_959_183_673_469_4,
+    0.381_830_050_505_118_9,
+    0.27970539148927664,
+    0.129_484_966_168_869_7,
+];
+/// 21-point Kronrod rule with the 10-point Gauss rule at every other point
+pub(crate) const GK21_NODES: [f64; 21] = [
+    -0.9956571630258081,
+    -0.9739065285171717,
+    -0.9301574913557082,
+    -0.8650633666889845,
+    -0.7808177265864169,
+    -0.6794095682990244,
+    -0.5627571346686047,
+    -0.4333953941292472,
+    -0.2943928627014602,
+    -0.1488743389816312,
+    0.0,
+    0.1488743389816312,
+    0.2943928627014602,
+    0.4333953941292472,
+    0.5627571346686047,
+    0.6794095682990244,
+    0.7808177265864169,
+    0.8650633666889845,
+    0.9301574913557082,
+    0.9739065285171717,
+    0.9956571630258081,
+];
+pub(crate) const GK21_KRONROD: [f64; 21] = [
+    0.011694638867371874,
+    0.032558162307964725,
+    0.054755896574351995,
+    0.075_039_674_810_919_96,
+    0.093_125_454_583_697_6,
+    0.109_387_158_802_297_64,
+    0.123_491_976_262_065_84,
+    0.134_709_217_311_473_34,
+    0.142_775_938_577_060_09,
+    0.147_739_104_901_338_49,
+    0.149_445_554_002_916_9,
+    0.147_739_104_901_338_49,
+    0.142_775_938_577_060_09,
+    0.134_709_217_311_473_34,
+    0.123_491_976_262_065_84,
+    0.109_387_158_802_297_64,
+    0.093_125_454_583_697_6,
+    0.075_039_674_810_919_96,
+    0.054755896574351995,
+    0.032558162307964725,
+    0.011694638867371874,
+];
+pub(crate) const GK21_GAUSS: [f64; 10] = [
+    0.066_671_344_308_688_14,
+    0.149_451_349_150_580_6,
+    0.219_086_362_515_982_04,
+    0.269_266_719_309_996_36,
+    0.295_524_224_714_752_9,
+    0.295_524_224_714_752_9,
+    0.269_266_719_309_996_36,
+    0.219_086_362_515_982_04,
+    0.149_451_349_150_580_6,
+    0.066_671_344_308_688_14,
+];
+
+/// Number of equal pieces of the interval at the beginning
+pub(crate) const INITIAL_PIECES: usize = 4;
+
 /// Subinterval for adaptive quadrature
 #[derive(Clone, Debug)]
 struct Subinterval {
@@ -130,11 +237,8 @@ impl PartialOrd for Subinterval {
 
 impl Ord for Subinterval {
     fn cmp(&self, other: &Self) -> Ordering {
-        // We want a max heap, so reverse the ordering
-        other
-            .error_norm
-            .partial_cmp(&self.error_norm)
-            .unwrap_or(Ordering::Equal)
+        // `BinaryHeap` gives the greatest element first, and that is the one to split.
+        self.error_norm.total_cmp(&other.error_norm)
     }
 }
 
@@ -166,6 +270,9 @@ fn compute_norm(array: &Array1<f64>, normtype: NormType) -> f64 {
 ///
 /// This function is similar to `quad`, but for functions that return
 /// arrays (vectors) rather than scalars.
+///
+/// A peak much narrower than a hundredth of the interval can escape every rule that evaluates the
+/// integrand at chosen points. Give its position in `points` then.
 ///
 /// # Parameters
 ///
@@ -262,8 +369,16 @@ where
 
         intervals
     } else {
-        // Just use the whole interval
-        vec![(a, b)]
+        // Several pieces, so that a narrow peak does not fall between the points of a single rule
+        let pieces = INITIAL_PIECES.min(options.limit.max(1));
+        let end = |k: usize| {
+            if k == pieces {
+                b
+            } else {
+                a + (b - a) * (k as f64 / pieces as f64)
+            }
+        };
+        (0..pieces).map(|k| (end(k), end(k + 1))).collect()
     };
 
     // Evaluate function once to determine output size
@@ -410,157 +525,40 @@ where
     F: Fn(f64) -> Array1<f64>,
 {
     match rule {
-        QuadRule::GK15 => {
-            // Gauss-Kronrod 15-point rule (7-point Gauss, 15-point Kronrod)
-            // Points and weights from SciPy
-            let nodes = [
-                -0.9914553711208126f64,
-                -0.9491079123427585,
-                -0.8648644233597691,
-                -0.7415311855993944,
-                -0.5860872354676911,
-                -0.4058451513773972,
-                -0.2077849550078985,
-                0.0,
-                0.2077849550078985,
-                0.4058451513773972,
-                0.5860872354676911,
-                0.7415311855993944,
-                0.8648644233597691,
-                0.9491079123427585,
-                0.9914553711208126,
-            ];
-
-            let weights_k = [
-                0.022935322010529224f64,
-                0.063_092_092_629_978_56,
-                0.10479001032225018,
-                0.14065325971552592,
-                0.169_004_726_639_267_9,
-                0.190_350_578_064_785_4,
-                0.20443294007529889,
-                0.20948214108472782,
-                0.20443294007529889,
-                0.190_350_578_064_785_4,
-                0.169_004_726_639_267_9,
-                0.14065325971552592,
-                0.10479001032225018,
-                0.063_092_092_629_978_56,
-                0.022935322010529224,
-            ];
-
-            // Abscissae for the 7-point Gauss rule (odd indices of xgk)
-            let weights_g = [
-                0.129_484_966_168_869_7_f64,
-                0.27970539148927664,
-                0.381_830_050_505_118_9,
-                0.417_959_183_673_469_4,
-                0.381_830_050_505_118_9,
-                0.27970539148927664,
-                0.129_484_966_168_869_7,
-            ];
-
-            evaluate_rule(f, a, b, output_size, &nodes, &weights_g, &weights_k)
-        }
-        QuadRule::GK21 => {
-            // Gauss-Kronrod 21-point rule (10-point Gauss, 21-point Kronrod)
-            // Points and weights from SciPy
-            let nodes = [
-                -0.9956571630258081f64,
-                -0.9739065285171717,
-                -0.9301574913557082,
-                -0.8650633666889845,
-                -0.7808177265864169,
-                -0.6794095682990244,
-                -0.5627571346686047,
-                -0.4333953941292472,
-                -0.2943928627014602,
-                -0.1488743389816312,
-                0.0,
-                0.1488743389816312,
-                0.2943928627014602,
-                0.4333953941292472,
-                0.5627571346686047,
-                0.6794095682990244,
-                0.7808177265864169,
-                0.8650633666889845,
-                0.9301574913557082,
-                0.9739065285171717,
-                0.9956571630258081,
-            ];
-
-            let weights_k = [
-                0.011694638867371874f64,
-                0.032558162307964725,
-                0.054755896574351995,
-                0.075_039_674_810_919_96,
-                0.093_125_454_583_697_6,
-                0.109_387_158_802_297_64,
-                0.123_491_976_262_065_84,
-                0.134_709_217_311_473_34,
-                0.142_775_938_577_060_09,
-                0.147_739_104_901_338_49,
-                0.149_445_554_002_916_9,
-                0.147_739_104_901_338_49,
-                0.142_775_938_577_060_09,
-                0.134_709_217_311_473_34,
-                0.123_491_976_262_065_84,
-                0.109_387_158_802_297_64,
-                0.093_125_454_583_697_6,
-                0.075_039_674_810_919_96,
-                0.054755896574351995,
-                0.032558162307964725,
-                0.011694638867371874,
-            ];
-
-            // Abscissae for the 10-point Gauss rule (every other point)
-            let weights_g = [
-                0.066_671_344_308_688_14f64,
-                0.149_451_349_150_580_6,
-                0.219_086_362_515_982_04,
-                0.269_266_719_309_996_36,
-                0.295_524_224_714_752_9,
-                0.295_524_224_714_752_9,
-                0.269_266_719_309_996_36,
-                0.219_086_362_515_982_04,
-                0.149_451_349_150_580_6,
-                0.066_671_344_308_688_14,
-            ];
-
-            evaluate_rule(f, a, b, output_size, &nodes, &weights_g, &weights_k)
-        }
+        QuadRule::GK15 => evaluate_rule(
+            f,
+            a,
+            b,
+            output_size,
+            &GK15_NODES,
+            &GK15_GAUSS,
+            &GK15_KRONROD,
+        ),
+        QuadRule::GK21 => evaluate_rule(
+            f,
+            a,
+            b,
+            output_size,
+            &GK21_NODES,
+            &GK21_GAUSS,
+            &GK21_KRONROD,
+        ),
         QuadRule::Trapezoid => {
-            // Simple trapezoid rule with 15 points
+            // 14 intervals, and 7 intervals for the error estimate
             let n = 15;
-            let mut integral = Array1::zeros(output_size);
-            let mut error = Array1::zeros(output_size);
-
-            let h = (b - a) / (n as f64 - 1.0);
-            let fa = f(a);
-            let fb = f(b);
-
-            // Add endpoints with half weight
-            for (i, (&fa_i, &fb_i)) in fa.iter().zip(fb.iter()).enumerate() {
-                integral[i] = 0.5 * (fa_i + fb_i);
-            }
-
-            // Add interior points
-            for j in 1..n - 1 {
-                let x = a + (j as f64) * h;
-                let fx = f(x);
-
-                for (i, &fx_i) in fx.iter().enumerate() {
-                    integral[i] += fx_i;
+            let h = (b - a) / (n - 1) as f64;
+            let mut fine = Array1::<f64>::zeros(output_size);
+            let mut coarse = Array1::<f64>::zeros(output_size);
+            for j in 0..n {
+                let half = if j == 0 || j == n - 1 { 0.5 } else { 1.0 };
+                let fx = f(a + j as f64 * h);
+                fine.scaled_add(half * h, &fx);
+                if j % 2 == 0 {
+                    coarse.scaled_add(half * 2.0 * h, &fx);
                 }
             }
-
-            // Scale by h
-            for i in 0..output_size {
-                integral[i] *= h;
-
-                // Crude error estimate
-                error[i] = 1e-2 * integral[i].abs();
-            }
+            let error = (&fine - &coarse).mapv(|d| d.abs() / 3.0);
+            let integral = fine;
 
             Ok((integral, error, n))
         }
@@ -581,56 +579,60 @@ fn evaluate_rule<F>(
 where
     F: Fn(f64) -> Array1<f64>,
 {
-    let _n = nodes.len();
-
-    let mut integral_k = Array1::zeros(output_size);
-    let mut integral_g = Array1::zeros(output_size);
-
-    // Map nodes to [a, b]
     let mid = (a + b) / 2.0;
     let half_length = (b - a) / 2.0;
-
-    let mut nfev = 0;
-
-    // For GK rules, Gauss points are at odd indices (1, 3, 5, ...)
-    let mut gauss_idx = 0;
-
-    // Evaluate at all Kronrod points
-    for (i, &node) in nodes.iter().enumerate() {
-        let x = mid + half_length * node;
-        let fx = f(x);
-        nfev += 1;
-
-        // Add to Kronrod integral
-        for (j, &fx_j) in fx.iter().enumerate() {
-            integral_k[j] += weights_k[i] * fx_j;
-        }
-
-        // Check if this is also a Gauss point
-        // For GK15: Gauss points are at indices 1, 3, 5, 7, 9, 11, 13
-        // For GK21: Gauss points are at indices 1, 3, 5, 7, 9, 11, 13, 15, 17, 19
-        if i % 2 == 1 && gauss_idx < weights_g.len() {
-            for (j, &fx_j) in fx.iter().enumerate() {
-                integral_g[j] += weights_g[gauss_idx] * fx_j;
-            }
-            gauss_idx += 1;
-        }
+    let values: Vec<Array1<f64>> = nodes.iter().map(|x| f(mid + half_length * x)).collect();
+    if values.iter().any(|v| v.len() != output_size) {
+        return Err(IntegrateError::DimensionMismatch(
+            "The integrand returned arrays of different lengths".to_string(),
+        ));
     }
 
-    // Scale by half-length
-    integral_k *= half_length;
-    integral_g *= half_length;
-
-    // Compute error estimate
-    // Error is estimated as (200 * |I_k - I_g|)^1.5
+    let mut integral = Array1::zeros(output_size);
     let mut error = Array1::zeros(output_size);
-    for i in 0..output_size {
-        let diff = (integral_k[i] - integral_g[i]).abs();
-        error[i] = (200.0 * diff).powf(1.5_f64);
+    for j in 0..output_size {
+        let of_component = |i: usize| values[i][j];
+        let (value, estimate) = gauss_kronrod(of_component, weights_g, weights_k);
+        integral[j] = value * half_length;
+        error[j] = estimate * half_length.abs();
     }
-
-    Ok((integral_k, error, nfev))
+    Ok((integral, error, nodes.len()))
 }
+
+/// Integral over [-1, 1] and its error from the values at the nodes of a Gauss-Kronrod rule
+///
+/// The difference of both rules is the error of the worse one. It is scaled by the variation of
+/// the integrand as in QUADPACK (Piessens et al., 1983, section 3.4.1).
+pub(crate) fn gauss_kronrod(
+    value: impl Fn(usize) -> f64,
+    gauss: &[f64],
+    kronrod: &[f64],
+) -> (f64, f64) {
+    let sum = |g: &dyn Fn(f64) -> f64| -> f64 {
+        kronrod
+            .iter()
+            .enumerate()
+            .map(|(i, w)| w * g(value(i)))
+            .sum()
+    };
+    let integral = sum(&|v| v);
+    let rough: f64 = gauss
+        .iter()
+        .enumerate()
+        .map(|(i, w)| w * value(2 * i + 1))
+        .sum();
+    let size = sum(&f64::abs);
+    let variation = sum(&|v| (v - integral / 2.0).abs());
+    let difference = (integral - rough).abs();
+    let mut error = difference;
+    if variation > 0.0 && difference > 0.0 {
+        error = variation * (200.0 * difference / variation).powf(1.5).min(1.0);
+    }
+    (integral, error.max(ROUNDING * size))
+}
+
+/// Part of the integral of |f| below which an error estimate says nothing
+pub(crate) const ROUNDING: f64 = 50.0 * f64::EPSILON;
 
 #[cfg(test)]
 mod tests {

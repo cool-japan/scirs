@@ -4,6 +4,9 @@
 //! for approximating the definite integral of a function.
 
 use crate::error::{IntegrateError, IntegrateResult};
+use crate::quad_vec::{
+    gauss_kronrod, GK21_GAUSS, GK21_KRONROD, GK21_NODES, INITIAL_PIECES, ROUNDING,
+};
 use crate::IntegrateFloat;
 use std::f64::consts::PI;
 use std::fmt::Debug;
@@ -19,7 +22,7 @@ pub struct QuadOptions<F: IntegrateFloat> {
     pub max_evals: usize,
     /// Use absolute error as the convergence criterion
     pub use_abs_error: bool,
-    /// Use Simpson's rule instead of the default adaptive algorithm
+    /// Use Simpson's rule with 1000 intervals instead of the default adaptive algorithm
     pub use_simpson: bool,
 }
 
@@ -28,7 +31,7 @@ impl<F: IntegrateFloat> Default for QuadOptions<F> {
         Self {
             abs_tol: F::from_f64(1.49e-8).expect("Operation failed"), // Default from SciPy
             rel_tol: F::from_f64(1.49e-8).expect("Operation failed"), // Default from SciPy
-            max_evals: 500, // Increased from 50 to ensure convergence
+            max_evals: 10_000,
             use_abs_error: false,
             use_simpson: false,
         }
@@ -153,6 +156,13 @@ where
 
 /// Compute the definite integral of a function using adaptive quadrature
 ///
+/// The interval is split where the error of the 21-point Gauss-Kronrod rule is largest. Needing
+/// more than `max_evals` evaluations or a value that is not finite is an error. `converged` is
+/// false if rounding prevents the accuracy that was asked for.
+///
+/// A peak much narrower than a hundredth of the interval can escape every rule that evaluates the
+/// integrand at chosen points. Split the interval at its position then.
+///
 /// # Arguments
 ///
 /// * `f` - The function to integrate
@@ -186,161 +196,110 @@ where
     Func: Fn(F) -> F + Copy,
 {
     let opts = options.unwrap_or_default();
+    if !a.is_finite() || !b.is_finite() {
+        return Err(IntegrateError::ValueError(
+            "Integration limits must be finite".to_string(),
+        ));
+    }
+    let tolerance = |value: F| {
+        if opts.use_abs_error {
+            opts.abs_tol
+        } else {
+            opts.abs_tol + opts.rel_tol * value.abs()
+        }
+    };
 
     if opts.use_simpson {
-        // Use Simpson's rule with a reasonable number of intervals
-        let n = 1000; // Even number for Simpson's rule
-        let result = simpson(f, a, b, n)?;
-
+        let n = 1000;
+        let value = simpson(f, a, b, n)?;
+        let abs_error = (value - simpson(f, a, b, n / 2)?).abs();
         return Ok(QuadResult {
-            value: result,
-            abs_error: F::from_f64(1e-8).expect("Operation failed"), // Rough estimate
-            n_evals: n + 1, // n+1 evaluations for n intervals
-            converged: true,
+            value,
+            abs_error,
+            n_evals: n + n / 2 + 2,
+            converged: abs_error <= tolerance(value),
         });
     }
 
-    // Default to adaptive quadrature using Simpson's rule
-    let mut n_evals = 0;
-
-    // Execute the adaptive integration with a mutable counter
-    let (value, error, converged) = adaptive_quad_impl(f, a, b, &mut n_evals, &opts)?;
-
-    Ok(QuadResult {
-        value,
-        abs_error: error,
-        n_evals,
-        converged,
-    })
-}
-
-/// Internal implementation of adaptive quadrature
-#[allow(dead_code)]
-fn adaptive_quad_impl<F, Func>(
-    f: Func,
-    a: F,
-    b: F,
-    n_evals: &mut usize,
-    options: &QuadOptions<F>,
-) -> IntegrateResult<(F, F, bool)>
-// (value, error, converged)
-where
-    F: IntegrateFloat,
-    Func: Fn(F) -> F + Copy,
-{
-    // Calculate coarse estimate
-    let n_initial = 10; // Starting with 10 intervals
-    let mut eval_count_coarse = 0;
-    let coarse_result = {
-        // A scope to limit the lifetime of the closure
-        let f_with_count = |x: F| {
-            eval_count_coarse += 1;
-            f(x)
-        };
-        simpson(f_with_count, a, b, n_initial)?
-    };
-    *n_evals += eval_count_coarse;
-
-    // Calculate refined estimate
-    let n_refined = 20; // Double the number of intervals
-    let mut eval_count_refined = 0;
-    let refined_result = {
-        // A scope to limit the lifetime of the closure
-        let f_with_count = |x: F| {
-            eval_count_refined += 1;
-            f(x)
-        };
-        simpson(f_with_count, a, b, n_refined)?
-    };
-    *n_evals += eval_count_refined;
-
-    // Error estimation
-    let error = (refined_result - coarse_result).abs();
-    let tolerance = if options.use_abs_error {
-        options.abs_tol
-    } else {
-        options.abs_tol + options.rel_tol * refined_result.abs()
+    let number = |x: f64| F::from_f64(x).unwrap_or_else(F::nan);
+    let piece = |a: F, b: F| -> IntegrateResult<Piece<F>> {
+        let (middle, half) = ((a + b) * number(0.5), (b - a) * number(0.5));
+        let values = GK21_NODES.map(|x| f(middle + half * number(x)).to_f64().unwrap_or(f64::NAN));
+        if let Some(k) = values.iter().position(|v| !v.is_finite()) {
+            let x = middle + half * number(GK21_NODES[k]);
+            return Err(IntegrateError::ComputationError(format!(
+                "The integrand is not finite at {x}"
+            )));
+        }
+        let (value, error) = gauss_kronrod(|i| values[i], &GK21_GAUSS, &GK21_KRONROD);
+        let size: f64 = GK21_KRONROD
+            .iter()
+            .zip(values)
+            .map(|(w, v)| w * v.abs())
+            .sum();
+        Ok(Piece {
+            a,
+            b,
+            value: number(value) * half,
+            error: number(error) * half.abs(),
+            can_improve: error > 2.0 * ROUNDING * size && middle != a && middle != b,
+        })
     };
 
-    // Check for convergence
-    let converged = error <= tolerance || *n_evals >= options.max_evals;
-
-    if *n_evals >= options.max_evals && error > tolerance {
-        return Err(IntegrateError::ConvergenceError(format!(
-            "Failed to converge after {} function evaluations",
-            *n_evals
-        )));
-    }
-
-    // If we haven't reached desired accuracy, divide and conquer
-    if !converged {
-        let mid = (a + b) / F::from_f64(2.0).expect("Operation failed");
-
-        // Recursively integrate the two halves
-        let (left_value, left_error, left_converged) =
-            adaptive_quad_impl(f, a, mid, n_evals, options)?;
-        let (right_value, right_error, right_converged) =
-            adaptive_quad_impl(f, mid, b, n_evals, options)?;
-
-        // Combine the results
-        let value = left_value + right_value;
-        let abs_error = left_error + right_error;
-        let sub_converged = left_converged && right_converged;
-
-        return Ok((value, abs_error, sub_converged));
-    }
-
-    Ok((refined_result, error, converged))
-}
-
-// Simple implementation of Simpson's rule with step counting
-#[allow(dead_code)] // Kept for future reference
-fn simpson_with_count<F, Func>(
-    f: &mut Func,
-    a: F,
-    b: F,
-    n: usize,
-    count: &mut usize,
-) -> IntegrateResult<F>
-where
-    F: IntegrateFloat,
-    Func: FnMut(F) -> F,
-{
-    if n == 0 {
-        return Ok(F::zero());
-    }
-
-    if !n.is_multiple_of(2) {
-        return Err(IntegrateError::ValueError(
-            "Number of intervals must be even".to_string(),
-        ));
-    }
-
-    let h = (b - a) / F::from_usize(n).expect("Operation failed");
-    let mut sum_even = F::zero();
-    let mut sum_odd = F::zero();
-
-    *count += 2; // Count endpoints
-    let fa = f(a);
-    let fb = f(b);
-
-    for i in 1..n {
-        let x = a + F::from_usize(i).expect("Operation failed") * h;
-        *count += 1;
-        if i % 2 == 0 {
-            sum_even += f(x);
-        } else {
-            sum_odd += f(x);
+    // Several pieces, so that a narrow peak does not fall between the points of a single rule
+    let end = |k: usize| match k == INITIAL_PIECES {
+        true => b,
+        false => a + (b - a) * number(k as f64 / INITIAL_PIECES as f64),
+    };
+    let mut pieces = (0..INITIAL_PIECES)
+        .map(|k| piece(end(k), end(k + 1)))
+        .collect::<IntegrateResult<Vec<_>>>()?;
+    loop {
+        let value: F = pieces.iter().map(|p| p.value).sum();
+        let abs_error: F = pieces.iter().map(|p| p.error).sum();
+        let converged = abs_error <= tolerance(value);
+        let worst = pieces
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.can_improve)
+            .fold(None, |worst: Option<(usize, F)>, (k, p)| match worst {
+                Some((_, error)) if error >= p.error => worst,
+                _ => Some((k, p.error)),
+            });
+        // Each split costs two rules and adds one piece.
+        let evals = (2 * pieces.len() - INITIAL_PIECES) * GK21_NODES.len();
+        match worst {
+            Some((k, _)) if !converged => {
+                if evals + 2 * GK21_NODES.len() > opts.max_evals {
+                    return Err(IntegrateError::ConvergenceError(format!(
+                        "Failed to converge after {evals} function evaluations: {value} with the \
+                         error {abs_error}"
+                    )));
+                }
+                let Piece { a, b, .. } = pieces[k];
+                let middle = (a + b) * number(0.5);
+                pieces[k] = piece(a, middle)?;
+                pieces.push(piece(middle, b)?);
+            }
+            _ => {
+                return Ok(QuadResult {
+                    value,
+                    abs_error,
+                    n_evals: evals,
+                    converged,
+                })
+            }
         }
     }
+}
 
-    let result = (fa
-        + fb
-        + F::from_f64(2.0).expect("Operation failed") * sum_even
-        + F::from_f64(4.0).expect("Operation failed") * sum_odd)
-        * h
-        / F::from_f64(3.0).expect("Operation failed");
-    Ok(result)
+struct Piece<F> {
+    a: F,
+    b: F,
+    value: F,
+    error: F,
+    /// False once the error is that of rounding
+    can_improve: bool,
 }
 
 #[cfg(test)]
