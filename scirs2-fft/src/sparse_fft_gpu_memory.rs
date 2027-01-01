@@ -9,7 +9,7 @@ use scirs2_core::numeric::Complex64;
 use scirs2_core::numeric::NumCast;
 use std::collections::HashMap;
 use std::fmt::Debug;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 // CUDA support temporarily disabled until cudarc dependency is enabled
 // #[cfg(feature = "cuda")]
@@ -86,37 +86,57 @@ pub enum AllocationStrategy {
 }
 
 /// Memory buffer descriptor
-#[derive(Debug, Clone)]
+///
+/// The descriptor owns its memory. The sizes are fixed at construction and can only be
+/// read, because the bounds checks of the copy functions rely on them.
+#[derive(Debug)]
 pub struct BufferDescriptor {
-    /// Size of the buffer in elements
-    pub size: usize,
-    /// Element size in bytes
-    pub element_size: usize,
-    /// Buffer location
-    pub location: BufferLocation,
-    /// Buffer type
-    pub buffer_type: BufferType,
-    /// Buffer ID
-    pub id: usize,
-    /// GPU backend used for this buffer
-    pub backend: GPUBackend,
-    /// Device memory pointer (for CUDA)
-    #[cfg(feature = "cuda")]
-    cuda_device_ptr: Option<*mut u8>, // Placeholder type for disabled CUDA
-    /// Device memory pointer (for HIP)
-    #[cfg(feature = "hip")]
-    hip_device_ptr: Option<*mut u8>, // Placeholder type for disabled HIP
-    /// Device memory pointer (for SYCL)
-    #[cfg(feature = "sycl")]
-    sycl_device_ptr: Option<SyclDevicePtr>,
-    /// Host memory pointer (for CPU fallback or pinned memory)
-    host_ptr: Option<*mut std::os::raw::c_void>,
+    size: usize,
+    element_size: usize,
+    /// Where the memory was actually allocated: `Device` is replaced by `Host` if the
+    /// requested backend is not available.
+    location: BufferLocation,
+    buffer_type: BufferType,
+    id: usize,
+    backend: GPUBackend,
+    /// `size * element_size` bytes. No device runtime is linked, so this also stands in for
+    /// the memory of a simulated device. The copy functions take `&self`, hence the lock.
+    memory: Mutex<Box<[u8]>>,
 }
 
-// SAFETY: BufferDescriptor manages memory through proper allocation/deallocation
-// Raw pointers are only used within controlled contexts
-unsafe impl Send for BufferDescriptor {}
-unsafe impl Sync for BufferDescriptor {}
+impl Clone for BufferDescriptor {
+    /// Copies the contents to a new allocation, so both descriptors own their memory.
+    fn clone(&self) -> Self {
+        Self {
+            size: self.size,
+            element_size: self.element_size,
+            location: self.location,
+            buffer_type: self.buffer_type,
+            id: self.id,
+            backend: self.backend,
+            memory: Mutex::new(self.lock_memory().clone()),
+        }
+    }
+}
+
+/// Number of bytes of a buffer, if it does not overflow
+fn buffer_bytes(size: usize, element_size: usize) -> FFTResult<usize> {
+    size.checked_mul(element_size).ok_or_else(|| {
+        FFTError::MemoryError(format!(
+            "Buffer size overflows: {size} elements of {element_size} bytes"
+        ))
+    })
+}
+
+/// Allocate zeroed memory, reporting a failure as an error
+fn allocate_zeroed(bytes: usize) -> FFTResult<Box<[u8]>> {
+    let mut memory = Vec::new();
+    memory.try_reserve_exact(bytes).map_err(|e| {
+        FFTError::MemoryError(format!("Failed to allocate a buffer of {bytes} bytes: {e}"))
+    })?;
+    memory.resize(bytes, 0);
+    Ok(memory.into_boxed_slice())
+}
 
 /// Initialize CUDA device (call once at startup)
 #[cfg(feature = "cuda")]
@@ -267,24 +287,17 @@ impl BufferDescriptor {
         id: usize,
         backend: GPUBackend,
     ) -> FFTResult<Self> {
-        let mut descriptor = Self {
+        let memory = allocate_zeroed(buffer_bytes(size, element_size)?)?;
+        let (location, backend) = Self::placement(location, backend);
+        Ok(Self {
             size,
             element_size,
             location,
             buffer_type,
             id,
             backend,
-            #[cfg(feature = "cuda")]
-            cuda_device_ptr: None,
-            #[cfg(feature = "hip")]
-            hip_device_ptr: None,
-            #[cfg(feature = "sycl")]
-            sycl_device_ptr: None,
-            host_ptr: None,
-        };
-
-        descriptor.allocate()?;
-        Ok(descriptor)
+            memory: Mutex::new(memory),
+        })
     }
 
     /// Create a new buffer descriptor with auto-detected backend
@@ -299,439 +312,131 @@ impl BufferDescriptor {
         Self::new(size, element_size, location, buffer_type, id, backend)
     }
 
-    /// Allocate the actual memory based on location and backend
-    fn allocate(&mut self) -> FFTResult<()> {
-        let total_size = self.size * self.element_size;
-
-        match self.location {
-            BufferLocation::Device => {
-                match self.backend {
-                    GPUBackend::CUDA => {
-                        #[cfg(feature = "cuda")]
-                        {
-                            if let Some(_device) = CUDA_DEVICE.get().and_then(|d| d.as_ref()) {
-                                // CUDA API calls temporarily disabled until cudarc dependency is enabled
-                                /*
-                                let device_mem = device.alloc::<u8>(total_size).map_err(|e| {
-                                    FFTError::ComputationError(format!(
-                                        "Failed to allocate CUDA memory: {:?}",
-                                        e
-                                    ))
-                                })?;
-                                self.cuda_device_ptr = Some(device_mem);
-                                return Ok(());
-                                */
-                            }
-                        }
-
-                        // Fallback to host memory if CUDA is not available
-                        self.backend = GPUBackend::CPUFallback;
-                        self.location = BufferLocation::Host;
-                        self.allocate_host_memory(total_size)?;
-                    }
-                    GPUBackend::HIP => {
-                        #[cfg(feature = "hip")]
-                        {
-                            if HIP_DEVICE.get().map(|d| d.is_some()).unwrap_or(false) {
-                                // use hiprt::*; // Temporarily disabled
-                                // HIP API calls temporarily disabled until hiprt dependency is available
-                                /*
-                                unsafe {
-                                    let mut device_ptr: hipDeviceptr_t = std::ptr::null_mut();
-                                    let result = hipMalloc(&mut device_ptr, total_size);
-                                    if result == hipError_t::hipSuccess {
-                                        self.hip_device_ptr = Some(device_ptr);
-                                        return Ok(());
-                                    } else {
-                                        return Err(FFTError::ComputationError(format!(
-                                            "Failed to allocate HIP memory: {:?}",
-                                            result
-                                        )));
-                                    }
-                                }
-                                */
-                            }
-                        }
-
-                        // Fallback to host memory if HIP is not available
-                        self.backend = GPUBackend::CPUFallback;
-                        self.location = BufferLocation::Host;
-                        self.allocate_host_memory(total_size)?;
-                    }
-                    GPUBackend::SYCL => {
-                        #[cfg(feature = "sycl")]
-                        {
-                            if SYCL_DEVICE.get().map(|d| d.is_some()).unwrap_or(false) {
-                                // In a real SYCL implementation, this would:
-                                // 1. Use sycl::malloc_device() to allocate device memory
-                                // 2. Store the device pointer for later use
-                                // 3. Handle allocation errors appropriately
-
-                                // For placeholder implementation, simulate successful allocation
-                                let device_ptr = Box::into_raw(Box::new(vec![0u8; total_size]))
-                                    as *mut std::os::raw::c_void;
-                                self.sycl_device_ptr = Some(device_ptr);
-                                return Ok(());
-                            }
-                        }
-
-                        // Fallback to host memory if SYCL is not available
-                        self.backend = GPUBackend::CPUFallback;
-                        self.location = BufferLocation::Host;
-                        self.allocate_host_memory(total_size)?;
-                    }
-                    GPUBackend::CPUFallback => {
-                        self.location = BufferLocation::Host;
-                        self.allocate_host_memory(total_size)?;
-                    }
-                }
-            }
-            BufferLocation::Host | BufferLocation::PinnedHost | BufferLocation::Unified => {
-                self.allocate_host_memory(total_size)?;
-            }
+    /// Where a buffer really goes: device memory needs an initialized device, otherwise the
+    /// buffer falls back to host memory.
+    fn placement(location: BufferLocation, backend: GPUBackend) -> (BufferLocation, GPUBackend) {
+        if location != BufferLocation::Device {
+            return (location, backend);
         }
-
-        Ok(())
+        match backend {
+            // The SYCL device is simulated in host memory. There is no runtime for CUDA and
+            // HIP in this module (see the imports), so they always fall back.
+            GPUBackend::SYCL if is_sycl_available() => (location, backend),
+            _ => (BufferLocation::Host, GPUBackend::CPUFallback),
+        }
     }
 
-    /// Allocate host memory
-    fn allocate_host_memory(&mut self, size: usize) -> FFTResult<()> {
-        let vec = vec![0u8; size];
-        let boxed_slice = vec.into_boxed_slice();
-        let ptr = Box::into_raw(boxed_slice) as *mut std::os::raw::c_void;
-        self.host_ptr = Some(ptr);
-        Ok(())
+    fn lock_memory(&self) -> MutexGuard<'_, Box<[u8]>> {
+        // A byte buffer has no invariant that a panicking thread could have broken.
+        self.memory.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Get host pointer and size
+    /// Size of the buffer in elements
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Element size in bytes
+    pub fn element_size(&self) -> usize {
+        self.element_size
+    }
+
+    /// Size of the buffer in bytes
+    pub fn size_in_bytes(&self) -> usize {
+        // Checked at construction
+        self.size * self.element_size
+    }
+
+    /// Location of the memory. This is `Host` for a buffer that was requested on a device
+    /// which is not available.
+    pub fn location(&self) -> BufferLocation {
+        self.location
+    }
+
+    /// Buffer type
+    pub fn buffer_type(&self) -> BufferType {
+        self.buffer_type
+    }
+
+    /// Buffer ID
+    pub fn id(&self) -> usize {
+        self.id
+    }
+
+    /// Backend used for this buffer
+    pub fn backend(&self) -> GPUBackend {
+        self.backend
+    }
+
+    /// Get host pointer and size in bytes
+    ///
+    /// The pointer is valid until the descriptor is dropped. Accesses through it are not
+    /// synchronized with the copy functions. For a buffer in device memory, which the host
+    /// cannot access, the result is a null pointer and 0.
     pub fn get_host_ptr(&self) -> (*mut std::os::raw::c_void, usize) {
-        match self.host_ptr {
-            Some(ptr) => (ptr, self.size * self.element_size),
-            None => {
-                // This shouldn't happen with proper allocation
-                panic!("Attempted to get host pointer from unallocated buffer");
-            }
+        if self.has_device_memory() {
+            return (std::ptr::null_mut(), 0);
         }
+        let pointer = self.lock_memory().as_mut_ptr();
+        (pointer.cast(), self.size_in_bytes())
     }
 
-    /// Get device pointer (CUDA)
+    /// Get device pointer (CUDA); `None` without a CUDA runtime
     #[cfg(feature = "cuda")]
     pub fn get_cuda_device_ptr(&self) -> Option<*mut u8> {
-        self.cuda_device_ptr
+        None
     }
 
-    /// Get device pointer (HIP)
+    /// Get device pointer (HIP); `None` without a HIP runtime
     #[cfg(feature = "hip")]
     pub fn get_hip_device_ptr(&self) -> Option<*mut u8> {
-        self.hip_device_ptr
+        None
     }
 
     /// Get device pointer (SYCL)
+    ///
+    /// The pointer is valid until the descriptor is dropped.
     #[cfg(feature = "sycl")]
     pub fn get_sycl_device_ptr(&self) -> Option<SyclDevicePtr> {
-        self.sycl_device_ptr
+        (self.has_device_memory() && self.backend == GPUBackend::SYCL)
+            .then(|| self.lock_memory().as_mut_ptr().cast())
     }
 
     /// Check if this buffer has GPU memory allocated
     pub fn has_device_memory(&self) -> bool {
-        match self.backend {
-            GPUBackend::CUDA => {
-                #[cfg(feature = "cuda")]
-                return self.cuda_device_ptr.is_some();
-                #[cfg(not(feature = "cuda"))]
-                return false;
-            }
-            GPUBackend::HIP => {
-                #[cfg(feature = "hip")]
-                return self.hip_device_ptr.is_some();
-                #[cfg(not(feature = "hip"))]
-                return false;
-            }
-            GPUBackend::SYCL => {
-                #[cfg(feature = "sycl")]
-                return self.sycl_device_ptr.is_some();
-                #[cfg(not(feature = "sycl"))]
-                return false;
-            }
-            _ => false,
-        }
+        self.location == BufferLocation::Device
     }
 
-    /// Copy data from host to device
+    fn check_copy_size(&self, bytes: usize) -> FFTResult<()> {
+        if bytes > self.size_in_bytes() {
+            return Err(FFTError::ValueError(format!(
+                "Cannot copy {bytes} bytes: the buffer has {} bytes",
+                self.size_in_bytes()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Copy data from host to the start of the buffer
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `hostdata` is larger than the buffer.
     pub fn copy_host_to_device(&self, hostdata: &[u8]) -> FFTResult<()> {
-        match self.location {
-            BufferLocation::Device => {
-                match self.backend {
-                    GPUBackend::CUDA => {
-                        #[cfg(feature = "cuda")]
-                        {
-                            if let (Some(_device_ptr), Some(_device)) = (
-                                self.cuda_device_ptr.as_ref(),
-                                CUDA_DEVICE.get().and_then(|d| d.as_ref()),
-                            ) {
-                                // CUDA API calls temporarily disabled until cudarc dependency is enabled
-                                /*
-                                device.htod_copy(hostdata, device_ptr).map_err(|e| {
-                                    FFTError::ComputationError(format!(
-                                        "Failed to copy _data to CUDA GPU: {:?}",
-                                        e
-                                    ))
-                                })?;
-                                return Ok(());
-                                */
-                            }
-                        }
-
-                        // Fallback to host memory
-                        self.copy_to_host_memory(hostdata)?;
-                    }
-                    GPUBackend::HIP => {
-                        #[cfg(feature = "hip")]
-                        {
-                            if let Some(_device_ptr) = self.hip_device_ptr {
-                                // use hiprt::*; // Temporarily disabled
-                                // HIP API calls temporarily disabled until hiprt dependency is available
-                                /*
-                                unsafe {
-                                    let result = hipMemcpyHtoD(
-                                        device_ptr,
-                                        hostdata.as_ptr() as *const std::os::raw::c_void,
-                                        hostdata.len(),
-                                    );
-                                    if result == hipError_t::hipSuccess {
-                                        return Ok(());
-                                    } else {
-                                        return Err(FFTError::ComputationError(format!(
-                                            "Failed to copy _data to HIP GPU: {:?}",
-                                            result
-                                        )));
-                                    }
-                                }
-                                */
-                            }
-                        }
-
-                        // Fallback to host memory
-                        self.copy_to_host_memory(hostdata)?;
-                    }
-                    GPUBackend::SYCL => {
-                        #[cfg(feature = "sycl")]
-                        {
-                            if let Some(device_ptr) = self.sycl_device_ptr {
-                                // In a real SYCL implementation, this would:
-                                // 1. Use sycl::queue::memcpy() or similar to copy _data
-                                // 2. Handle synchronization appropriately
-                                // 3. Return appropriate error codes
-
-                                // For placeholder implementation, simulate the copy
-                                unsafe {
-                                    std::ptr::copy_nonoverlapping(
-                                        hostdata.as_ptr(),
-                                        device_ptr as *mut u8,
-                                        hostdata.len(),
-                                    );
-                                }
-                                return Ok(());
-                            }
-                        }
-
-                        // Fallback to host memory
-                        self.copy_to_host_memory(hostdata)?;
-                    }
-                    _ => {
-                        // CPU fallback
-                        self.copy_to_host_memory(hostdata)?;
-                    }
-                }
-            }
-            BufferLocation::Host | BufferLocation::PinnedHost | BufferLocation::Unified => {
-                self.copy_to_host_memory(hostdata)?;
-            }
-        }
-
+        self.check_copy_size(hostdata.len())?;
+        self.lock_memory()[..hostdata.len()].copy_from_slice(hostdata);
         Ok(())
     }
 
-    /// Helper to copy data to host memory
-    fn copy_to_host_memory(&self, hostdata: &[u8]) -> FFTResult<()> {
-        if let Some(host_ptr) = self.host_ptr {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    hostdata.as_ptr(),
-                    host_ptr as *mut u8,
-                    hostdata.len(),
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// Copy data from device to host
+    /// Fill `hostdata` from the start of the buffer
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `hostdata` is larger than the buffer.
     pub fn copy_device_to_host(&self, hostdata: &mut [u8]) -> FFTResult<()> {
-        match self.location {
-            BufferLocation::Device => {
-                match self.backend {
-                    GPUBackend::CUDA => {
-                        #[cfg(feature = "cuda")]
-                        {
-                            if let (Some(_device_ptr), Some(_device)) = (
-                                self.cuda_device_ptr.as_ref(),
-                                CUDA_DEVICE.get().and_then(|d| d.as_ref()),
-                            ) {
-                                // CUDA API calls temporarily disabled until cudarc dependency is enabled
-                                /*
-                                device.dtoh_copy(device_ptr, hostdata).map_err(|e| {
-                                    FFTError::ComputationError(format!(
-                                        "Failed to copy _data from CUDA GPU: {:?}",
-                                        e
-                                    ))
-                                })?;
-                                return Ok(());
-                                */
-                            }
-                        }
-
-                        // Fallback to host memory
-                        self.copy_from_host_memory(hostdata)?;
-                    }
-                    GPUBackend::HIP => {
-                        #[cfg(feature = "hip")]
-                        {
-                            if let Some(_device_ptr) = self.hip_device_ptr {
-                                // use hiprt::*; // Temporarily disabled
-                                // HIP API calls temporarily disabled until hiprt dependency is available
-                                /*
-                                unsafe {
-                                    let result = hipMemcpyDtoH(
-                                        hostdata.as_mut_ptr() as *mut std::os::raw::c_void,
-                                        device_ptr,
-                                        hostdata.len(),
-                                    );
-                                    if result == hipError_t::hipSuccess {
-                                        return Ok(());
-                                    } else {
-                                        return Err(FFTError::ComputationError(format!(
-                                            "Failed to copy _data from HIP GPU: {:?}",
-                                            result
-                                        )));
-                                    }
-                                }
-                                */
-                            }
-                        }
-
-                        // Fallback to host memory
-                        self.copy_from_host_memory(hostdata)?;
-                    }
-                    GPUBackend::SYCL => {
-                        #[cfg(feature = "sycl")]
-                        {
-                            if let Some(device_ptr) = self.sycl_device_ptr {
-                                // In a real SYCL implementation, this would:
-                                // 1. Use sycl::queue::memcpy() to copy from device to host
-                                // 2. Handle synchronization and error checking
-                                // 3. Wait for completion if needed
-
-                                // For placeholder implementation, simulate the copy
-                                unsafe {
-                                    std::ptr::copy_nonoverlapping(
-                                        device_ptr as *const u8,
-                                        hostdata.as_mut_ptr(),
-                                        hostdata.len(),
-                                    );
-                                }
-                                return Ok(());
-                            }
-                        }
-
-                        // Fallback to host memory
-                        self.copy_from_host_memory(hostdata)?;
-                    }
-                    _ => {
-                        // CPU fallback
-                        self.copy_from_host_memory(hostdata)?;
-                    }
-                }
-            }
-            BufferLocation::Host | BufferLocation::PinnedHost | BufferLocation::Unified => {
-                self.copy_from_host_memory(hostdata)?;
-            }
-        }
-
+        self.check_copy_size(hostdata.len())?;
+        hostdata.copy_from_slice(&self.lock_memory()[..hostdata.len()]);
         Ok(())
-    }
-
-    /// Helper to copy data from host memory
-    fn copy_from_host_memory(&self, hostdata: &mut [u8]) -> FFTResult<()> {
-        if let Some(host_ptr) = self.host_ptr {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    host_ptr as *const u8,
-                    hostdata.as_mut_ptr(),
-                    hostdata.len(),
-                );
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Drop for BufferDescriptor {
-    fn drop(&mut self) {
-        // Clean up host memory
-        if let Some(ptr) = self.host_ptr.take() {
-            unsafe {
-                // Convert back to Box<[u8]> to drop properly
-                let vec_size = self.size * self.element_size;
-                let _ = Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr as *mut u8, vec_size));
-            }
-        }
-
-        // Clean up device memory based on backend
-        match self.backend {
-            GPUBackend::CUDA => {
-                // CUDA device memory is automatically dropped when DevicePtr goes out of scope
-                #[cfg(feature = "cuda")]
-                {
-                    self.cuda_device_ptr.take();
-                }
-            }
-            GPUBackend::HIP => {
-                // Clean up HIP device memory
-                #[cfg(feature = "hip")]
-                {
-                    if let Some(_device_ptr) = self.hip_device_ptr.take() {
-                        // use hiprt::*; // Temporarily disabled
-                        // HIP API calls temporarily disabled until hiprt dependency is available
-                        /*
-                        unsafe {
-                            let _ = hipFree(device_ptr);
-                        }
-                        */
-                    }
-                }
-            }
-            GPUBackend::SYCL => {
-                // Clean up SYCL device memory
-                #[cfg(feature = "sycl")]
-                {
-                    if let Some(device_ptr) = self.sycl_device_ptr.take() {
-                        // In a real SYCL implementation, this would:
-                        // 1. Use sycl::free() to deallocate device memory
-                        // 2. Handle any synchronization requirements
-                        // 3. Clean up associated SYCL resources
-
-                        // For placeholder implementation, free the allocated memory
-                        unsafe {
-                            let _ = Box::from_raw(device_ptr as *mut u8);
-                        }
-                    }
-                }
-            }
-            _ => {
-                // No GPU memory to clean up for CPU fallback
-            }
-        }
     }
 }
 
@@ -790,10 +495,11 @@ impl GPUMemoryManager {
         location: BufferLocation,
         buffer_type: BufferType,
     ) -> FFTResult<BufferDescriptor> {
-        let total_size = size * element_size;
+        let total_size = buffer_bytes(size, element_size)?;
+        let new_usage = self.current_memory.saturating_add(total_size);
 
         // Check if we're going to exceed the memory limit
-        if self.max_memory > 0 && self.current_memory + total_size > self.max_memory {
+        if self.max_memory > 0 && new_usage > self.max_memory {
             return Err(FFTError::MemoryError(format!(
                 "Memory limit exceeded: cannot allocate {} bytes (current usage: {} bytes, limit: {} bytes)",
                 total_size, self.current_memory, self.max_memory
@@ -805,7 +511,11 @@ impl GPUMemoryManager {
             if let Some(buffers) = self.buffer_cache.get_mut(&size) {
                 if let Some(descriptor) = buffers
                     .iter()
-                    .position(|b| b.buffer_type == buffer_type && b.location == location)
+                    .position(|b| {
+                        b.buffer_type == buffer_type
+                            && b.location == location
+                            && b.element_size == element_size
+                    })
                     .map(|idx| buffers.remove(idx))
                 {
                     return Ok(descriptor);
@@ -816,7 +526,6 @@ impl GPUMemoryManager {
         // Allocate a new buffer with proper memory allocation
         let buffer_id = self.next_buffer_id;
         self.next_buffer_id += 1;
-        self.current_memory += total_size;
 
         // Create descriptor with actual memory allocation
         let descriptor = BufferDescriptor::new(
@@ -827,13 +536,14 @@ impl GPUMemoryManager {
             buffer_id,
             self.backend,
         )?;
+        self.current_memory = new_usage;
 
         Ok(descriptor)
     }
 
     /// Release a buffer
     pub fn release_buffer(&mut self, descriptor: BufferDescriptor) -> FFTResult<()> {
-        let buffer_size = descriptor.size * descriptor.element_size;
+        let buffer_size = descriptor.size_in_bytes();
 
         // If using cache strategy, add to cache but don't decrement memory (it's still allocated)
         if self.allocation_strategy == AllocationStrategy::CacheBySize {
@@ -854,7 +564,7 @@ impl GPUMemoryManager {
         // Free all cached buffers and update memory usage
         for (_, buffers) in self.buffer_cache.drain() {
             for descriptor in buffers {
-                let buffer_size = descriptor.size * descriptor.element_size;
+                let buffer_size = descriptor.size_in_bytes();
                 self.current_memory = self.current_memory.saturating_sub(buffer_size);
                 // The BufferDescriptor's Drop implementation will handle actual memory cleanup
             }
@@ -1025,6 +735,132 @@ mod tests {
         assert!(result.is_err());
     }
 
+    fn host_buffer(size: usize, element_size: usize) -> FFTResult<BufferDescriptor> {
+        BufferDescriptor::new(
+            size,
+            element_size,
+            BufferLocation::Host,
+            BufferType::Work,
+            7,
+            GPUBackend::CPUFallback,
+        )
+    }
+
+    #[test]
+    fn copies_stay_within_the_buffer() {
+        let buffer = host_buffer(3, 4).expect("buffer");
+        assert_eq!(buffer.size_in_bytes(), 12);
+        let data: Vec<u8> = (1..=12).collect();
+        buffer.copy_host_to_device(&data).expect("full copy");
+        buffer.copy_host_to_device(&[50, 51]).expect("partial copy");
+
+        let mut read = vec![0; 12];
+        buffer.copy_device_to_host(&mut read).expect("read back");
+        assert_eq!(read[..2], [50, 51]);
+        assert_eq!(read[2..], data[2..]);
+
+        assert!(buffer.copy_host_to_device(&[0; 13]).is_err());
+        assert!(buffer.copy_device_to_host(&mut [0; 13]).is_err());
+        buffer.copy_device_to_host(&mut read).expect("read back");
+        assert_eq!(read[2..], data[2..], "a rejected copy must not write");
+    }
+
+    #[test]
+    fn impossible_sizes_are_errors() {
+        assert!(host_buffer(usize::MAX, 2).is_err());
+        assert!(host_buffer(usize::MAX / 2 + 1, 2).is_err());
+        assert!(host_buffer(usize::MAX, 1).is_err());
+        let empty = host_buffer(0, 16).expect("empty buffer");
+        empty.copy_host_to_device(&[]).expect("empty copy");
+        assert!(empty.copy_host_to_device(&[1]).is_err());
+
+        let mut manager = GPUMemoryManager::new(
+            GPUBackend::CPUFallback,
+            -1,
+            AllocationStrategy::AlwaysAllocate,
+            1024,
+        );
+        for (size, element_size) in [(usize::MAX, 2), (usize::MAX, 1)] {
+            assert!(manager
+                .allocate_buffer(size, element_size, BufferLocation::Host, BufferType::Work)
+                .is_err());
+            assert_eq!(manager.current_memory_usage(), 0);
+        }
+    }
+
+    #[test]
+    fn clones_own_their_memory() {
+        let original = host_buffer(4, 1).expect("buffer");
+        original.copy_host_to_device(&[1, 2, 3, 4]).expect("write");
+        let copy = original.clone();
+        assert_ne!(original.get_host_ptr().0, copy.get_host_ptr().0);
+        original.copy_host_to_device(&[9; 4]).expect("write");
+        drop(original);
+        let mut read = [0; 4];
+        copy.copy_device_to_host(&mut read).expect("read");
+        assert_eq!(read, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn concurrent_copies_are_not_torn() {
+        let buffer = host_buffer(4096, 1).expect("buffer");
+        std::thread::scope(|scope| {
+            for value in 1..=2_u8 {
+                let buffer = &buffer;
+                scope.spawn(move || {
+                    for _ in 0..200 {
+                        buffer.copy_host_to_device(&[value; 4096]).expect("write");
+                        let mut read = [0; 4096];
+                        buffer.copy_device_to_host(&mut read).expect("read");
+                        assert!(read.iter().all(|&b| b == read[0]));
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn device_buffers_of_every_backend_are_usable() {
+        init_sycl_device().expect("sycl");
+        for backend in [
+            GPUBackend::CUDA,
+            GPUBackend::HIP,
+            GPUBackend::SYCL,
+            GPUBackend::CPUFallback,
+        ] {
+            let buffer =
+                BufferDescriptor::new(5, 8, BufferLocation::Device, BufferType::Input, 0, backend)
+                    .expect("buffer");
+            let simulated = backend == GPUBackend::SYCL && cfg!(feature = "sycl");
+            assert_eq!(buffer.has_device_memory(), simulated);
+            assert_eq!(buffer.get_host_ptr().1, if simulated { 0 } else { 40 });
+            let data: Vec<u8> = (0..40).collect();
+            buffer.copy_host_to_device(&data).expect("write");
+            let mut read = vec![0; 40];
+            buffer.copy_device_to_host(&mut read).expect("read");
+            assert_eq!(read, data);
+            assert!(buffer.copy_host_to_device(&[0; 41]).is_err());
+        }
+    }
+
+    #[test]
+    fn cached_buffers_fit_the_requested_element_size() {
+        let mut manager = GPUMemoryManager::new(
+            GPUBackend::CPUFallback,
+            -1,
+            AllocationStrategy::CacheBySize,
+            0,
+        );
+        let small = manager
+            .allocate_buffer(16, 4, BufferLocation::Host, BufferType::Work)
+            .expect("buffer");
+        manager.release_buffer(small).expect("release");
+        let large = manager
+            .allocate_buffer(16, 16, BufferLocation::Host, BufferType::Work)
+            .expect("buffer");
+        assert_eq!(large.size_in_bytes(), 256);
+    }
+
     #[test]
     fn test_memory_manager_allocation() {
         let mut manager = GPUMemoryManager::new(
@@ -1044,10 +880,10 @@ mod tests {
             )
             .expect("Operation failed");
 
-        assert_eq!(buffer.size, 1024);
-        assert_eq!(buffer.element_size, 8);
-        assert_eq!(buffer.location, BufferLocation::Host);
-        assert_eq!(buffer.buffer_type, BufferType::Input);
+        assert_eq!(buffer.size(), 1024);
+        assert_eq!(buffer.element_size(), 8);
+        assert_eq!(buffer.location(), BufferLocation::Host);
+        assert_eq!(buffer.buffer_type(), BufferType::Input);
         assert_eq!(manager.current_memory_usage(), 1024 * 8);
 
         // Release buffer
@@ -1119,7 +955,7 @@ mod tests {
             .allocate_buffer(1024, 8, BufferLocation::Host, BufferType::Input)
             .expect("Operation failed");
 
-        assert_eq!(buffer.size, 1024);
+        assert_eq!(buffer.size(), 1024);
         manager.release_buffer(buffer).expect("Operation failed");
     }
 }

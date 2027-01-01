@@ -99,12 +99,12 @@ fn test_memory_management() -> FFTResult<()> {
         ) {
             Ok(buffer) => {
                 println!("✓ Buffer allocation successful");
-                println!("  Backend: {:?}", buffer.backend);
-                println!("  Location: {:?}", buffer.location);
+                println!("  Backend: {:?}", buffer.backend());
+                println!("  Location: {:?}", buffer.location());
                 println!(
                     "  Size: {} elements ({} bytes)",
-                    buffer.size,
-                    buffer.size * buffer.element_size
+                    buffer.size(),
+                    buffer.size_in_bytes()
                 );
                 println!("  Has device memory: {}", buffer.has_device_memory());
 
