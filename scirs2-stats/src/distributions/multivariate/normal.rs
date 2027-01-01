@@ -24,8 +24,8 @@ pub struct MultivariateNormal {
     pub dim: usize,
     /// Cholesky decomposition of the covariance matrix (lower triangular)
     cholesky_l: Array2<f64>,
-    /// Determinant of the covariance matrix
-    cov_det: f64,
+    /// Logarithm of the determinant of the covariance matrix
+    cov_ln_det: f64,
     /// Inverse of the covariance matrix
     cov_inv: Array2<f64>,
 }
@@ -77,14 +77,7 @@ impl MultivariateNormal {
             StatsError::DomainError("Covariance matrix must be positive definite".to_string())
         })?;
 
-        // For positive definite matrix, det(Σ) = det(L)^2 = prod(diag(L))^2
-        let cov_det = {
-            let mut det = 1.0;
-            for i in 0..dim {
-                det *= cholesky_l[[i, i]];
-            }
-            det * det // Square it since det(Σ) = det(L)^2
-        };
+        let cov_ln_det = cholesky_ln_det(&cholesky_l);
 
         // Compute inverse using Cholesky decomposition
         let cov_inv = compute_inverse_from_cholesky(&cholesky_l).map_err(|_| {
@@ -96,7 +89,7 @@ impl MultivariateNormal {
             cov,
             dim,
             cholesky_l,
-            cov_det,
+            cov_ln_det,
             cov_inv,
         })
     }
@@ -133,16 +126,7 @@ impl MultivariateNormal {
             return 0.0; // Return zero for invalid dimensions
         }
 
-        let pi = std::f64::consts::PI;
-        let two = 2.0;
-        let constant_factor = 1.0 / ((two * pi).powf(self.dim as f64 / two) * self.cov_det.sqrt());
-
-        // Calculate Mahalanobis distance: (x - μ)^T Σ^-1 (x - μ)
-        let diff = x - &self.mean;
-        let mahalanobis_squared = self.mahalanobis_distance_squared(&diff.view());
-
-        // PDF = (2π)^(-k/2) |Σ|^(-1/2) exp(-1/2 * mahalanobis^2)
-        constant_factor * (-mahalanobis_squared / two).exp()
+        self.logpdf(x).exp()
     }
 
     /// Calculate the Mahalanobis distance squared: (x - μ)^T Σ^-1 (x - μ)
@@ -270,7 +254,7 @@ impl MultivariateNormal {
         let two = 2.0;
 
         // log of normalization constant: -k/2 * ln(2π) - 1/2 * ln(|Σ|)
-        let log_const = -(self.dim as f64) / two * (two * pi).ln() - self.cov_det.ln() / two;
+        let log_const = -(self.dim as f64) / two * (two * pi).ln() - self.cov_ln_det / two;
 
         // Calculate Mahalanobis distance: (x - μ)^T Σ^-1 (x - μ)
         let diff = x - &self.mean;
@@ -328,6 +312,12 @@ pub fn compute_cholesky(a: &Array2<f64>) -> Result<Array2<f64>, String> {
     }
 
     Ok(l)
+}
+
+/// `ln det(A)` from the Cholesky factor of A. The determinant itself leaves the range of `f64`
+/// already for moderate dimensions if the entries of A are far from 1.
+pub(super) fn cholesky_ln_det(l: &Array2<f64>) -> f64 {
+    2.0 * l.diag().iter().map(|value| value.ln()).sum::<f64>()
 }
 
 /// Compute the inverse of a symmetric positive definite matrix A from its Cholesky decomposition L
@@ -443,7 +433,7 @@ impl DistributionTrait<f64> for MultivariateNormal {
         let k = self.dim as f64;
         let pi = std::f64::consts::PI;
 
-        k / 2.0 + k / 2.0 * (2.0 * pi).ln() + 0.5 * self.cov_det.ln()
+        k / 2.0 + k / 2.0 * (2.0 * pi).ln() + 0.5 * self.cov_ln_det
     }
 }
 
@@ -651,5 +641,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn scale4() -> Array2<f64> {
+        array![
+            [2.0, 0.5, 0.25, 0.0],
+            [0.5, 1.0, 0.0, 0.25],
+            [0.25, 0.0, 3.0, 0.5],
+            [0.0, 0.25, 0.5, 1.0]
+        ]
+    }
+
+    /// The determinant of this covariance matrix is about 1e-480. Reference: mpmath.
+    #[test]
+    fn test_mvn_extreme_scale() {
+        let normal = MultivariateNormal::new(Array1::zeros(4), scale4() * 1e-120).expect("valid");
+        let x = array![1e-60, 0.0, 2e-60, -1e-60];
+        assert_relative_eq!(normal.logpdf(&x), 546.40571675840999, max_relative = 1e-14);
+        assert!(DistributionTrait::entropy(&normal).is_finite());
     }
 }

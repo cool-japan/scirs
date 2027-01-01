@@ -2,76 +2,13 @@
 //!
 //! This module provides functionality for the Dirichlet distribution.
 
+use super::super::special::ln_gamma;
 use crate::error::{StatsError, StatsResult};
 use crate::sampling::SampleableDistribution;
 use scirs2_core::ndarray::{Array1, ArrayBase, Data, Ix1};
 use scirs2_core::random::prelude::*;
 use scirs2_core::random::{Distribution, Gamma as RandGamma};
 use std::fmt::Debug;
-
-/// Implementation of the natural logarithm of the gamma function
-///
-/// This is a workaround for the unstable gamma function in Rust
-#[allow(dead_code)]
-fn lgamma(x: f64) -> f64 {
-    if x <= 0.0 {
-        panic!("lgamma requires positive input");
-    }
-
-    // For integers, we can use a simpler calculation
-    if x.fract() == 0.0 && x <= 20.0 {
-        let n = x as usize;
-        if n == 1 || n == 2 {
-            return 0.0; // ln(1) = 0
-        }
-
-        let mut result = 0.0;
-        for i in 2..n {
-            result += (i as f64).ln();
-        }
-        return result;
-    }
-
-    // For x = 0.5, we have Γ(0.5) = sqrt(π)
-    if (x - 0.5).abs() < 1e-10 {
-        return (std::f64::consts::PI.sqrt()).ln();
-    }
-
-    // For x > 1, use the recurrence relation: Γ(x+1) = x * Γ(x)
-    if x > 1.0 {
-        return (x - 1.0).ln() + lgamma(x - 1.0);
-    }
-
-    // For 0 < x < 1, use the reflection formula: Γ(x) * Γ(1-x) = π/sin(πx)
-    if x < 1.0 {
-        return (std::f64::consts::PI / (std::f64::consts::PI * x).sin()).ln() - lgamma(1.0 - x);
-    }
-
-    // Lanczos approximation for other values around 1
-    let p = [
-        676.5203681218851,
-        -1259.1392167224028,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507343278686905,
-        -0.13857109526572012,
-        9.984_369_578_019_572e-6,
-        1.5056327351493116e-7,
-    ];
-
-    let x_adj = x - 1.0;
-    let t = x_adj + 7.5;
-
-    let mut sum = 0.0;
-    for (i, &coef) in p.iter().enumerate() {
-        sum += coef / (x_adj + (i + 1) as f64);
-    }
-
-    let pi = std::f64::consts::PI;
-    let sqrt_2pi = (2.0 * pi).sqrt();
-
-    sqrt_2pi.ln() + sum.ln() + (x_adj + 0.5) * t.ln() - t
-}
 
 /// Dirichlet distribution structure
 #[derive(Debug, Clone)]
@@ -114,7 +51,7 @@ impl Dirichlet {
 
         // Check that all _alpha values are positive
         for &a in alpha_owned.iter() {
-            if a <= 0.0 {
+            if !(a > 0.0 && a.is_finite()) {
                 return Err(StatsError::DomainError(
                     "All concentration parameters must be positive".to_string(),
                 ));
@@ -129,11 +66,11 @@ impl Dirichlet {
 
         // Sum of log(Gamma(alpha_i))
         for &a in alpha_owned.iter() {
-            log_norm_const += lgamma(a);
+            log_norm_const += ln_gamma(a);
         }
 
         // Subtract log(Gamma(sum(alpha_i)))
-        log_norm_const -= lgamma(alpha_sum);
+        log_norm_const -= ln_gamma(alpha_sum);
 
         Ok(Dirichlet {
             alpha: alpha_owned,
@@ -516,5 +453,28 @@ mod tests {
         for &val in sample.iter() {
             assert!(val >= 0.0 && val <= 1.0);
         }
+    }
+
+    /// Concentrations in (0, 1) recursed without end in the former log-gamma. References: mpmath.
+    #[test]
+    fn test_dirichlet_fractional_concentrations() {
+        let d = Dirichlet::new(array![0.25, 0.75]).expect("valid parameters");
+        let pdf = d.pdf(&array![0.5, 0.5]);
+        assert_relative_eq!(pdf, 0.45015815807855303, max_relative = 1e-14);
+
+        for (alpha, x, want) in [
+            (
+                vec![0.1, 2.5, 30.25],
+                vec![0.125, 0.25, 0.625],
+                -7.5610363870906753,
+            ),
+            (vec![1e-3, 1e4], vec![0.25, 0.75], -2882.0461029735614),
+            (vec![0.5; 4], vec![0.25; 4], 0.48312895054098089),
+        ] {
+            let d = Dirichlet::new(Array1::from(alpha)).expect("valid parameters");
+            let got = d.logpdf(&Array1::from(x));
+            assert_relative_eq!(got, want, max_relative = 1e-13);
+        }
+        assert!(Dirichlet::new(array![f64::NAN, 1.0]).is_err());
     }
 }

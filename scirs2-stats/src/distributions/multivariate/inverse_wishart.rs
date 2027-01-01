@@ -8,7 +8,7 @@ use scirs2_core::ndarray::{Array2, ArrayBase, Data, Ix2};
 use std::fmt::Debug;
 
 // Import helper functions from the multivariate module
-use super::normal::{compute_cholesky, compute_inverse_from_cholesky};
+use super::normal::{cholesky_ln_det, compute_cholesky, compute_inverse_from_cholesky};
 use super::wishart::Wishart;
 
 /// Inverse Wishart distribution structure
@@ -21,10 +21,9 @@ pub struct InverseWishart {
     /// Dimension of the distribution (p x p)
     pub dim: usize,
     /// Cholesky decomposition of the scale matrix
-    #[allow(dead_code)]
     scale_chol: Array2<f64>,
-    /// Determinant of the scale matrix
-    scale_det: f64,
+    /// Logarithm of the determinant of the scale matrix
+    scale_ln_det: f64,
 }
 
 impl InverseWishart {
@@ -78,21 +77,14 @@ impl InverseWishart {
             StatsError::DomainError("Scale matrix must be positive definite".to_string())
         })?;
 
-        // Compute determinant of the _scale matrix
-        let scale_det = {
-            let mut det = 1.0;
-            for i in 0..dim {
-                det *= scale_chol[[i, i]];
-            }
-            det * det // Square it since det(Σ) = det(L)^2
-        };
+        let scale_ln_det = cholesky_ln_det(&scale_chol);
 
         Ok(InverseWishart {
             scale: scale_owned,
             df,
             dim,
             scale_chol,
-            scale_det,
+            scale_ln_det,
         })
     }
 
@@ -144,13 +136,6 @@ impl InverseWishart {
     where
         D: Data<Elem = f64>,
     {
-        // Calculate determinant of _x
-        let mut x_det = 1.0;
-        for i in 0..self.dim {
-            x_det *= xchol[[i, i]];
-        }
-        x_det = x_det * x_det; // Square it since det(X) = det(L)^2
-
         // Compute x_inv using its Cholesky decomposition
         let x_inv = compute_inverse_from_cholesky(xchol).expect("Failed to compute matrix inverse");
 
@@ -163,17 +148,16 @@ impl InverseWishart {
         }
 
         // Calculate log PDF
-        // ln(PDF) = -0.5 * [tr(Ψ·X^-1) + ln|Ψ| + p ln 2 + 2 ln Γₚ((n+p+1)/2)]
+        // ln(PDF) = -0.5 * [tr(Ψ·X^-1) - n ln|Ψ| + n p ln 2 + 2 ln Γₚ(n/2)]
         //           - 0.5 * (n + p + 1) ln|X|
-        // Note: For Inverse Wishart, we use n+p+1 as the effective degree of freedom
         let p = self.dim as f64;
         let n = self.df;
 
         let term1 = -0.5 * trace;
-        let term2 = -0.5 * self.scale_det.ln();
-        let term3 = -0.5 * p * (2.0f64).ln();
+        let term2 = 0.5 * n * self.scale_ln_det;
+        let term3 = -0.5 * n * p * std::f64::consts::LN_2;
         let term4 = -super::wishart::lmultigamma(n, self.dim);
-        let term5 = -0.5 * (n + p + 1.0) * x_det.ln();
+        let term5 = -0.5 * (n + p + 1.0) * cholesky_ln_det(xchol);
 
         term1 + term2 + term3 + term4 + term5
     }
@@ -246,8 +230,11 @@ impl InverseWishart {
     /// assert_eq!(samples[0].shape(), &[2, 2]);
     /// ```
     pub fn rvs(&self, size: usize) -> StatsResult<Vec<Array2<f64>>> {
-        // Create a corresponding Wishart distribution
-        let wishart = Wishart::new(self.scale.clone(), self.df)?;
+        // X ~ IW(Ψ, ν) exactly if X^-1 ~ W(Ψ^-1, ν)
+        let scale_inv = compute_inverse_from_cholesky(&self.scale_chol).map_err(|_| {
+            StatsError::ComputationError("Failed to compute matrix inverse".to_string())
+        })?;
+        let wishart = Wishart::new(scale_inv, self.df)?;
 
         // Generate samples from the Wishart distribution and invert them
         let wishart_samples = wishart.rvs(size)?;
@@ -569,5 +556,66 @@ mod tests {
 
         // Check that sample is positive definite (can compute Cholesky)
         assert!(compute_cholesky(&sample).is_ok());
+    }
+
+    fn scale4() -> Array2<f64> {
+        array![
+            [2.0, 0.5, 0.25, 0.0],
+            [0.5, 1.0, 0.0, 0.25],
+            [0.25, 0.0, 3.0, 0.5],
+            [0.0, 0.25, 0.5, 1.0]
+        ]
+    }
+
+    fn point4() -> Array2<f64> {
+        array![
+            [5.0, 1.0, 0.5, 0.5],
+            [1.0, 4.0, 0.25, 0.0],
+            [0.5, 0.25, 6.0, 1.0],
+            [0.5, 0.0, 1.0, 3.0]
+        ]
+    }
+
+    /// References: mpmath
+    #[test]
+    fn test_logpdf_references() {
+        let s2 = array![[2.0, 0.5], [0.5, 1.0]];
+        let x2 = array![[1.5, 0.25], [0.25, 3.0]];
+        let s3 = array![[2.0, 0.5, 0.3], [0.5, 1.0, 0.1], [0.3, 0.1, 1.5]];
+        let x3 = array![[4.0, 1.0, 0.5], [1.0, 3.0, 0.25], [0.5, 0.25, 5.0]];
+        for (scale, x, df, want) in [
+            (array![[2.0]], array![[3.0]], 2.5, -2.706939146414767),
+            (s2.clone(), x2.clone(), 7.0, -13.627217914435733),
+            (s2, x2, 3.5, -7.4960771501109106),
+            (s3, x3, 5.25, -24.075551186820498),
+            (scale4(), point4(), 6.75, -44.175437184334826),
+            (scale4() * 1e-120, point4() * 1e-120, 6.75, 2718.92667440852),
+            (
+                scale4() * 1e120,
+                point4() * 1e120,
+                6.75,
+                -2807.2775487771896,
+            ),
+        ] {
+            let got = InverseWishart::new(scale, df).expect("valid").logpdf(&x);
+            assert_relative_eq!(got, want, max_relative = 1e-13);
+        }
+    }
+
+    /// The samples used Ψ where its inverse belongs
+    #[test]
+    fn test_inverse_wishart_sample_mean_scales_with_psi() {
+        let scale = array![[100.0, 20.0], [20.0, 50.0]];
+        let dist = InverseWishart::new(scale.clone(), 30.0).expect("valid");
+        let samples = dist.rvs(4000).expect("sampling");
+        let mut mean = Array2::<f64>::zeros((2, 2));
+        for sample in &samples {
+            mean += sample;
+        }
+        mean /= samples.len() as f64;
+        let expected = scale / 27.0;
+        for (got, want) in mean.iter().zip(expected.iter()) {
+            assert!((got - want).abs() < 0.15, "got {got}, want {want}");
+        }
     }
 }

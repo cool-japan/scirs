@@ -2,6 +2,7 @@
 //!
 //! This module provides functionality for the Wishart distribution.
 
+use super::super::special::ln_gamma;
 use crate::error::{StatsError, StatsResult};
 use crate::sampling::SampleableDistribution;
 use scirs2_core::ndarray::{Array1, Array2, ArrayBase, Data, Ix2};
@@ -10,70 +11,7 @@ use scirs2_core::random::{ChiSquared, Distribution, Normal as RandNormal};
 use std::fmt::Debug;
 
 // Import helper functions from the multivariate module
-use super::normal::{compute_cholesky, compute_inverse_from_cholesky};
-
-/// Implementation of the natural logarithm of the gamma function
-/// This is a workaround for the unstable gamma function in Rust
-#[allow(dead_code)]
-fn lgamma(x: f64) -> f64 {
-    if x <= 0.0 {
-        panic!("lgamma requires positive input");
-    }
-
-    // For integers, we can use a simpler calculation
-    if x.fract() == 0.0 && x <= 20.0 {
-        let n = x as usize;
-        if n == 1 || n == 2 {
-            return 0.0; // ln(1) = 0
-        }
-
-        let mut result = 0.0;
-        for i in 2..n {
-            result += (i as f64).ln();
-        }
-        return result;
-    }
-
-    // For x = 0.5, we have Γ(0.5) = sqrt(π)
-    if (x - 0.5).abs() < 1e-10 {
-        return (std::f64::consts::PI.sqrt()).ln();
-    }
-
-    // For x > 1, use the recurrence relation: Γ(x+1) = x * Γ(x)
-    if x > 1.0 {
-        return (x - 1.0).ln() + lgamma(x - 1.0);
-    }
-
-    // For 0 < x < 1, use the reflection formula: Γ(x) * Γ(1-x) = π/sin(πx)
-    if x < 1.0 {
-        return (std::f64::consts::PI / (std::f64::consts::PI * x).sin()).ln() - lgamma(1.0 - x);
-    }
-
-    // Lanczos approximation for other values around 1
-    let p = [
-        676.5203681218851,
-        -1259.1392167224028,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507343278686905,
-        -0.13857109526572012,
-        9.984_369_578_019_572e-6,
-        1.5056327351493116e-7,
-    ];
-
-    let x_adj = x - 1.0;
-    let t = x_adj + 7.5;
-
-    let mut sum = 0.0;
-    for (i, &coef) in p.iter().enumerate() {
-        sum += coef / (x_adj + (i + 1) as f64);
-    }
-
-    let pi = std::f64::consts::PI;
-    let sqrt_2pi = (2.0 * pi).sqrt();
-
-    sqrt_2pi.ln() + sum.ln() + (x_adj + 0.5) * t.ln() - t
-}
+use super::normal::{cholesky_ln_det, compute_cholesky, compute_inverse_from_cholesky};
 
 /// Calculates the multivariate gamma function (natural log)
 ///
@@ -91,7 +29,7 @@ pub fn lmultigamma(n: f64, p: usize) -> f64 {
     let mut term2 = 0.0;
     for i in 1..=p {
         let arg = (n + 1.0 - i as f64) / 2.0;
-        term2 += lgamma(arg);
+        term2 += ln_gamma(arg);
     }
 
     term1 + term2
@@ -108,8 +46,8 @@ pub struct Wishart {
     pub dim: usize,
     /// Cholesky decomposition of the scale matrix
     scale_chol: Array2<f64>,
-    /// Determinant of the scale matrix
-    scale_det: f64,
+    /// Logarithm of the determinant of the scale matrix
+    scale_ln_det: f64,
 }
 
 impl Wishart {
@@ -118,7 +56,7 @@ impl Wishart {
     /// # Arguments
     ///
     /// * `scale` - Scale matrix (p x p, symmetric positive-definite)
-    /// * `df` - Degrees of freedom (must be greater than or equal to the dimension)
+    /// * `df` - Degrees of freedom (must be greater than the dimension minus 1; may be fractional)
     ///
     /// # Returns
     ///
@@ -149,11 +87,12 @@ impl Wishart {
             ));
         }
 
-        // Check the degrees of freedom constraint: df >= dim
-        if df < dim as f64 {
+        // The density is integrable for every real df > dim - 1
+        if !(df > dim as f64 - 1.0 && df.is_finite()) {
             return Err(StatsError::DomainError(format!(
-                "Degrees of freedom ({}) must be greater than or equal to dimension ({})",
-                df, dim
+                "Degrees of freedom ({}) must be greater than dimension - 1 ({})",
+                df,
+                dim as f64 - 1.0
             )));
         }
 
@@ -162,21 +101,14 @@ impl Wishart {
             StatsError::DomainError("Scale matrix must be positive definite".to_string())
         })?;
 
-        // Compute determinant of the _scale matrix
-        let scale_det = {
-            let mut det = 1.0;
-            for i in 0..dim {
-                det *= scale_chol[[i, i]];
-            }
-            det * det // Square it since det(Σ) = det(L)^2
-        };
+        let scale_ln_det = cholesky_ln_det(&scale_chol);
 
         Ok(Wishart {
             scale: scale_owned,
             df,
             dim,
             scale_chol,
-            scale_det,
+            scale_ln_det,
         })
     }
 
@@ -228,13 +160,6 @@ impl Wishart {
     where
         D: Data<Elem = f64>,
     {
-        // Calculate determinant of x
-        let mut x_det = 1.0;
-        for i in 0..self.dim {
-            x_det *= xchol[[i, i]];
-        }
-        x_det = x_det * x_det; // Square it since det(X) = det(L)^2
-
         // Calculate trace(Σ^-1 X)
         let scale_inv = compute_inverse_from_cholesky(&self.scale_chol)
             .expect("Failed to compute matrix inverse");
@@ -247,15 +172,15 @@ impl Wishart {
         }
 
         // Calculate log PDF
-        // ln(PDF) = -0.5 * [tr(Σ^-1 X) + n ln|Σ| + p ln 2 + 2 ln Γₚ(n/2)] + 0.5 * (n - p - 1) ln|X|
+        // ln(PDF) = -0.5 * [tr(Σ^-1 X) + n ln|Σ| + n p ln 2 + 2 ln Γₚ(n/2)] + 0.5 * (n - p - 1) ln|X|
         let p = self.dim as f64;
         let n = self.df;
 
         let term1 = -0.5 * trace;
-        let term2 = -0.5 * n * self.scale_det.ln();
-        let term3 = -0.5 * p * (2.0f64).ln();
+        let term2 = -0.5 * n * self.scale_ln_det;
+        let term3 = -0.5 * n * p * std::f64::consts::LN_2;
         let term4 = -lmultigamma(n, self.dim);
-        let term5 = 0.5 * (n - p - 1.0) * x_det.ln();
+        let term5 = 0.5 * (n - p - 1.0) * cholesky_ln_det(xchol);
 
         term1 + term2 + term3 + term4 + term5
     }
@@ -498,7 +423,7 @@ impl Wishart {
 /// # Arguments
 ///
 /// * `scale` - Scale matrix (p x p, symmetric positive-definite)
-/// * `df` - Degrees of freedom (must be greater than or equal to the dimension)
+/// * `df` - Degrees of freedom (must be greater than the dimension minus 1; may be fractional)
 ///
 /// # Returns
 ///
@@ -703,5 +628,54 @@ mod tests {
 
         // Check that sample is positive definite (can compute Cholesky)
         assert!(compute_cholesky(&sample).is_ok());
+    }
+
+    fn scale4() -> Array2<f64> {
+        array![
+            [2.0, 0.5, 0.25, 0.0],
+            [0.5, 1.0, 0.0, 0.25],
+            [0.25, 0.0, 3.0, 0.5],
+            [0.0, 0.25, 0.5, 1.0]
+        ]
+    }
+
+    fn point4() -> Array2<f64> {
+        array![
+            [5.0, 1.0, 0.5, 0.5],
+            [1.0, 4.0, 0.25, 0.0],
+            [0.5, 0.25, 6.0, 1.0],
+            [0.5, 0.0, 1.0, 3.0]
+        ]
+    }
+
+    /// References: mpmath
+    #[test]
+    fn test_logpdf_references() {
+        let s2 = array![[2.0, 0.5], [0.5, 1.0]];
+        let x2 = array![[1.5, 0.25], [0.25, 3.0]];
+        let s3 = array![[2.0, 0.5, 0.3], [0.5, 1.0, 0.1], [0.3, 0.1, 1.5]];
+        let x3 = array![[4.0, 1.0, 0.5], [1.0, 3.0, 0.25], [0.5, 0.25, 5.0]];
+        for (scale, x, df, want) in [
+            (array![[2.0]], array![[3.0]], 0.5, -3.2085553314791324),
+            (s2.clone(), x2.clone(), 7.0, -8.3684175093508193),
+            (s2, x2, 3.5, -5.4939405290573875),
+            (s3, x3, 5.25, -11.724812249491511),
+            (scale4(), point4(), 6.75, -20.915175145413386),
+            (
+                scale4() * 1e-120,
+                point4() * 1e-120,
+                6.75,
+                2742.1869364474414,
+            ),
+            (
+                scale4() * 1e120,
+                point4() * 1e120,
+                6.75,
+                -2784.0172867382682,
+            ),
+        ] {
+            let got = Wishart::new(scale, df).expect("valid").logpdf(&x);
+            assert_relative_eq!(got, want, max_relative = 1e-13);
+        }
     }
 }

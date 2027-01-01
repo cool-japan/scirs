@@ -29,6 +29,7 @@
 //!   Communications in Statistics — Simulation and Computation 23(1): 157–164.
 //! - Mardia, K. V. & Jupp, P. E. (2000). Directional Statistics. Wiley.
 
+use super::super::special::ln_gamma;
 use crate::error::{StatsError, StatsResult};
 use scirs2_core::ndarray::{Array1, Array2};
 use scirs2_core::random::prelude::*;
@@ -133,33 +134,6 @@ fn log_c_p(p: usize, kappa: f64) -> f64 {
     (half_p - 1.0) * kappa.ln() - half_p * (2.0 * std::f64::consts::PI).ln() - log_bessel
 }
 
-/// Lanczos approximation of log Γ(x) for x > 0.
-fn ln_gamma(x: f64) -> f64 {
-    // Coefficients from Lanczos (g=7)
-    let coeffs = [
-        0.99999999999980993,
-        676.5203681218851,
-        -1259.1392167224028,
-        771.32342877765313,
-        -176.61502916214059,
-        12.507343278686905,
-        -0.13857109526572012,
-        9.9843695780195716e-6,
-        1.5056327351493116e-7,
-    ];
-    if x < 0.5 {
-        let pi = std::f64::consts::PI;
-        return pi.ln() - (pi * x).sin().ln() - ln_gamma(1.0 - x);
-    }
-    let xm1 = x - 1.0;
-    let mut s = coeffs[0];
-    for (k, &c) in coeffs[1..].iter().enumerate() {
-        s += c / (xm1 + k as f64 + 1.0);
-    }
-    let t = xm1 + 7.5; // g + 0.5
-    0.5 * (2.0 * std::f64::consts::PI).ln() + (xm1 + 0.5) * t.ln() - t + s.ln()
-}
-
 // ──────────────────────────────────────────────────────────────────────────────
 // Main struct
 // ──────────────────────────────────────────────────────────────────────────────
@@ -230,7 +204,9 @@ impl VonMisesFisher {
         let log_nc = if kappa == 0.0 {
             // Uniform: log C_p(0) = -log surface_area(S^{p-1})
             // Surface area = 2 π^{p/2} / Γ(p/2)
-            0.5 * (p as f64) * std::f64::consts::PI.ln() - ln_gamma(p as f64 / 2.0) - (2.0_f64).ln()
+            ln_gamma(p as f64 / 2.0)
+                - 0.5 * (p as f64) * std::f64::consts::PI.ln()
+                - std::f64::consts::LN_2
         } else {
             log_c_p(p, kappa)
         };
@@ -719,5 +695,16 @@ mod tests {
         let vmf5 = VonMisesFisher::new(mu3, 5.0)?;
         assert!((vmf5.mean_resultant_length() - 0.80009080398201938).abs() < 1e-12);
         Ok(())
+    }
+
+    /// κ = 0 is the uniform distribution on the sphere, with density 1 / area
+    #[test]
+    fn test_uniform_limit_density() {
+        let mu = scirs2_core::ndarray::array![0.0, 0.0, 1.0];
+        let uniform = VonMisesFisher::new(mu.clone(), 0.0).expect("valid");
+        let want = -(4.0 * std::f64::consts::PI).ln();
+        assert!((uniform.log_pdf(&mu) - want).abs() < 1e-14);
+        let nearly = VonMisesFisher::new(mu.clone(), 1e-9).expect("valid");
+        assert!((nearly.log_pdf(&mu) - want).abs() < 1e-8);
     }
 }

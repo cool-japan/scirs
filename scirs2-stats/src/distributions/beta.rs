@@ -2,6 +2,7 @@
 //!
 //! This module provides functionality for the Beta distribution.
 
+use super::special::ln_gamma_generic;
 use crate::error::{StatsError, StatsResult};
 use crate::sampling::SampleableDistribution;
 use crate::traits::{ContinuousCDF, ContinuousDistribution, Distribution as ScirsDist};
@@ -359,61 +360,6 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> Beta<F> {
     }
 }
 
-// Calculate the beta function B(a,b) = Γ(a)Γ(b)/Γ(a+b)
-//
-// Only usable for small parameters: `gamma_fn` overflows to `inf` above ~142,
-// so this returns 0 (then `NaN`) for `a + b` beyond that. Anything that may
-// see large parameters must use `ln_beta_fn` and stay in log space.
-#[allow(dead_code)]
-fn beta_function<F: Float + NumCast>(a: F, b: F) -> F {
-    let ga = gamma_fn(a);
-    let gb = gamma_fn(b);
-    let gab = gamma_fn(a + b);
-
-    ga * gb / gab
-}
-
-// Helper function to calculate the gamma function for a value
-// Uses the Lanczos approximation for gamma function
-#[allow(dead_code)]
-fn gamma_fn<F: Float + NumCast>(x: F) -> F {
-    // Lanczos coefficients
-    let p = [
-        const_f64::<F>(676.520_368_121_885_1),
-        const_f64::<F>(-1_259.139_216_722_403),
-        const_f64::<F>(771.323_428_777_653_1),
-        const_f64::<F>(-176.615_029_162_140_6),
-        const_f64::<F>(12.507_343_278_686_9),
-        const_f64::<F>(-0.138_571_095_265_72),
-        const_f64::<F>(9.984_369_578_019_572e-6),
-        const_f64::<F>(1.505_632_735_149_31e-7),
-    ];
-
-    let one = F::one();
-    let half = const_f64::<F>(0.5);
-    let sqrt_2pi = const_f64::<F>(2.506_628_274_631); // sqrt(2*pi)
-    let g = const_f64::<F>(7.0); // Lanczos parameter
-
-    // Reflection formula for negative values
-    if x < half {
-        let sinpx = (const_f64::<F>(std::f64::consts::PI) * x).sin();
-        return const_f64::<F>(std::f64::consts::PI) / (sinpx * gamma_fn(one - x));
-    }
-
-    // Shift x down by 1 for the Lanczos approximation
-    let z = x - one;
-
-    // Calculate the approximation
-    let mut acc = const_f64::<F>(0.999_999_999_999_809_9);
-    for (i, &coef) in p.iter().enumerate() {
-        let i_f = const_f64::<F>(i as f64);
-        acc = acc + coef / (z + i_f + one);
-    }
-
-    let t = z + g + half;
-    sqrt_2pi * t.powf(z + half) * (-t).exp() * acc
-}
-
 // Initial guess for beta distribution quantile function
 #[allow(dead_code)]
 fn initial_beta_quantile_guess<F: Float + NumCast>(p: F, alpha: F, beta: F) -> F {
@@ -563,45 +509,7 @@ fn regularized_incomplete_beta<F: Float + NumCast>(x: F, a: F, b: F) -> F {
 /// Natural logarithm of the Beta function: ln B(a,b) = ln Γ(a) + ln Γ(b) - ln Γ(a+b)
 #[allow(dead_code)]
 fn ln_beta_fn<F: Float + NumCast>(a: F, b: F) -> F {
-    ln_gamma_fn(a) + ln_gamma_fn(b) - ln_gamma_fn(a + b)
-}
-
-/// Lanczos approximation for the log-gamma function
-#[allow(dead_code)]
-fn ln_gamma_fn<F: Float + NumCast>(x: F) -> F {
-    let one = F::one();
-    let half = const_f64::<F>(0.5);
-    let pi = const_f64::<F>(std::f64::consts::PI);
-
-    if x < half {
-        let sin_val = (pi * x).sin();
-        if sin_val == F::zero() {
-            return F::infinity();
-        }
-        return pi.ln() - sin_val.abs().ln() - ln_gamma_fn(one - x);
-    }
-
-    let g = const_f64::<F>(7.0);
-    let coefficients: [f64; 9] = [
-        0.99999999999980993,
-        676.5203681218851,
-        -1259.1392167224028,
-        771.32342877765313,
-        -176.61502916214059,
-        12.507343278686905,
-        -0.13857109526572012,
-        9.9843695780195716e-6,
-        1.5056327351493116e-7,
-    ];
-
-    let xx = x - one;
-    let mut sum = const_f64::<F>(coefficients[0]);
-    for (i, &c) in coefficients.iter().enumerate().skip(1) {
-        sum = sum + const_f64::<F>(c) / (xx + const_f64::<F>(i as f64));
-    }
-
-    let t = xx + g + half;
-    half * (const_f64::<F>(2.0) * pi).ln() + (xx + half) * t.ln() - t + sum.ln()
+    ln_gamma_generic(a) + ln_gamma_generic(b) - ln_gamma_generic(a + b)
 }
 
 /// Implementation of SampleableDistribution for Beta
@@ -874,12 +782,16 @@ mod tests {
     #[test]
     fn test_beta_function() {
         // Test special cases and known values
-        assert_relative_eq!(beta_function(1.0, 1.0), 1.0, epsilon = 1e-10);
-        assert_relative_eq!(beta_function(1.0, 2.0), 0.5, epsilon = 1e-10);
-        assert_relative_eq!(beta_function(2.0, 1.0), 0.5, epsilon = 1e-10);
-        assert_relative_eq!(beta_function(2.0, 3.0), 1.0 / 12.0, epsilon = 1e-10);
+        assert_relative_eq!(ln_beta_fn::<f64>(1.0, 1.0).exp(), 1.0, epsilon = 1e-10);
+        assert_relative_eq!(ln_beta_fn::<f64>(1.0, 2.0).exp(), 0.5, epsilon = 1e-10);
+        assert_relative_eq!(ln_beta_fn::<f64>(2.0, 1.0).exp(), 0.5, epsilon = 1e-10);
         assert_relative_eq!(
-            beta_function(0.5, 0.5),
+            ln_beta_fn::<f64>(2.0, 3.0).exp(),
+            1.0 / 12.0,
+            epsilon = 1e-10
+        );
+        assert_relative_eq!(
+            ln_beta_fn::<f64>(0.5, 0.5).exp(),
             std::f64::consts::PI,
             epsilon = 1e-6
         );

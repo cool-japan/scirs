@@ -2,6 +2,7 @@
 //!
 //! This module provides functionality for the Chi-square distribution.
 
+use super::special::ln_gamma_generic;
 use crate::error::{StatsError, StatsResult};
 use crate::sampling::SampleableDistribution;
 use crate::traits::{ContinuousCDF, ContinuousDistribution, Distribution as ScirsDist};
@@ -132,7 +133,7 @@ impl<F: Float + NumCast + Send + Sync + 'static + std::fmt::Display> ChiSquare<F
         let ln_pdf = (df_half - one) * x_std.ln()
             - x_std * half
             - df_half * two.ln()
-            - ln_gamma_chi(df_half)
+            - ln_gamma_generic(df_half)
             - self.scale.ln();
 
         ln_pdf.exp()
@@ -343,93 +344,6 @@ impl<F: Float + NumCast + Send + Sync + 'static + std::fmt::Display> ChiSquare<F
         }
         samples
     }
-}
-
-/// Log-gamma function for chi-square internal use
-#[inline]
-#[allow(dead_code)]
-fn ln_gamma_chi<F: Float>(x: F) -> F {
-    let one = F::one();
-    let half = const_f64::<F>(0.5);
-    let pi = const_f64::<F>(PI);
-
-    if x < half {
-        let sin_val = (pi * x).sin();
-        if sin_val.abs() < const_f64::<F>(1e-300) {
-            return F::infinity();
-        }
-        return pi.ln() - sin_val.abs().ln() - ln_gamma_chi(one - x);
-    }
-
-    let g = const_f64::<F>(7.0);
-    let coefficients: [f64; 9] = [
-        0.99999999999980993,
-        676.5203681218851,
-        -1259.1392167224028,
-        771.32342877765313,
-        -176.61502916214059,
-        12.507343278686905,
-        -0.13857109526572012,
-        9.9843695780195716e-6,
-        1.5056327351493116e-7,
-    ];
-
-    let xx = x - one;
-    let mut sum = const_f64::<F>(coefficients[0]);
-    for (i, &c) in coefficients.iter().enumerate().skip(1) {
-        sum = sum + const_f64::<F>(c) / (xx + const_f64::<F>(i as f64));
-    }
-
-    let t = xx + g + half;
-    half * (const_f64::<F>(2.0) * pi).ln() + (xx + half) * t.ln() - t + sum.ln()
-}
-
-/// Approximation of the gamma function for floating point types
-///
-/// Only usable for small arguments: the recurrence below reaches the f64
-/// overflow threshold at x ~ 171 (and this Lanczos form already returns `inf`
-/// above ~142). Anything that may see a large `df/2` must use
-/// [`ln_gamma_chi`] and stay in log space -- see the note on `pdf`.
-#[inline]
-#[allow(dead_code)]
-fn gamma_function<F: Float>(x: F) -> F {
-    if x == F::one() {
-        return F::one();
-    }
-
-    if x == const_f64::<F>(0.5) {
-        return const_f64::<F>(PI).sqrt();
-    }
-
-    // For integers and half-integers, use recurrence relation
-    if x > F::one() {
-        return (x - F::one()) * gamma_function(x - F::one());
-    }
-
-    // Use Lanczos approximation for other values
-    let p = [
-        const_f64::<F>(676.5203681218851),
-        const_f64::<F>(-1259.1392167224028),
-        const_f64::<F>(771.323_428_777_653_1),
-        const_f64::<F>(-176.615_029_162_140_6),
-        const_f64::<F>(12.507343278686905),
-        const_f64::<F>(-0.13857109526572012),
-        const_f64::<F>(9.984_369_578_019_572e-6),
-        const_f64::<F>(1.5056327351493116e-7),
-    ];
-
-    let x_adj = x - F::one();
-    let t = x_adj + const_f64::<F>(7.5);
-
-    let mut sum = F::zero();
-    for (i, &coef) in p.iter().enumerate() {
-        sum = sum + coef / (x_adj + const_f64::<F>((i + 1) as f64));
-    }
-
-    let pi = const_f64::<F>(PI);
-    let sqrt_2pi = (const_f64::<F>(2.0) * pi).sqrt();
-
-    sqrt_2pi * sum * t.powf(x_adj + const_f64::<F>(0.5)) * (-t).exp()
 }
 
 /// Implementation of Distribution trait for ChiSquare
@@ -706,9 +620,13 @@ mod tests {
     #[test]
     fn test_gamma_function() {
         // Check known values
-        assert_relative_eq!(gamma_function(1.0), 1.0, epsilon = 1e-10);
-        assert_relative_eq!(gamma_function(0.5), 1.772453850905516, epsilon = 1e-6);
-        assert_relative_eq!(gamma_function(5.0), 24.0, epsilon = 1e-10);
+        assert_relative_eq!(ln_gamma_generic::<f64>(1.0).exp(), 1.0, epsilon = 1e-10);
+        assert_relative_eq!(
+            ln_gamma_generic::<f64>(0.5).exp(),
+            1.772453850905516,
+            epsilon = 1e-6
+        );
+        assert_relative_eq!(ln_gamma_generic::<f64>(5.0).exp(), 24.0, epsilon = 1e-10);
     }
 
     /// Regression test for the numerical-stability defect class of

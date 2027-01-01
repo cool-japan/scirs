@@ -2,6 +2,7 @@
 //!
 //! This module provides functionality for the F distribution.
 
+use super::special::ln_gamma_generic;
 use crate::error::{StatsError, StatsResult};
 use crate::sampling::SampleableDistribution;
 use scirs2_core::numeric::{Float, NumCast};
@@ -335,12 +336,6 @@ impl<T: Float + NumCast> F<T> {
     }
 }
 
-/// Beta function B(a,b) = Γ(a)Γ(b)/Γ(a+b)
-#[allow(dead_code)]
-fn beta_function<T: Float>(a: T, b: T) -> T {
-    gamma_function(a) * gamma_function(b) / gamma_function(a + b)
-}
-
 /// Regularized incomplete beta function I_x(a,b) using Lentz's continued fraction
 /// from Numerical Recipes / DLMF 8.17.22.
 #[allow(dead_code)]
@@ -440,88 +435,7 @@ fn regularized_beta<T: Float>(x: T, a: T, b: T) -> T {
 /// Natural logarithm of the Beta function: ln B(a,b) = ln Γ(a) + ln Γ(b) - ln Γ(a+b)
 #[allow(dead_code)]
 fn ln_beta<T: Float>(a: T, b: T) -> T {
-    ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b)
-}
-
-/// Lanczos approximation for the log-gamma function
-#[allow(dead_code)]
-fn ln_gamma<T: Float>(x: T) -> T {
-    let one = T::one();
-    let half = const_f64::<T>(0.5);
-    let pi = const_f64::<T>(std::f64::consts::PI);
-
-    // For x < 0.5, use the reflection formula
-    if x < half {
-        let sin_val = (pi * x).sin();
-        if sin_val == T::zero() {
-            return T::infinity();
-        }
-        return pi.ln() - sin_val.abs().ln() - ln_gamma(one - x);
-    }
-
-    let g = const_f64::<T>(7.0); // g parameter for Lanczos
-    let coefficients: [f64; 9] = [
-        0.99999999999980993,
-        676.5203681218851,
-        -1259.1392167224028,
-        771.32342877765313,
-        -176.61502916214059,
-        12.507343278686905,
-        -0.13857109526572012,
-        9.9843695780195716e-6,
-        1.5056327351493116e-7,
-    ];
-
-    let xx = x - one;
-    let mut sum = const_f64::<T>(coefficients[0]);
-    for (i, &c) in coefficients.iter().enumerate().skip(1) {
-        sum = sum + const_f64::<T>(c) / (xx + T::from(i as f64).expect("conv"));
-    }
-
-    let t = xx + g + half;
-    half * (const_f64::<T>(2.0) * pi).ln() + (xx + half) * t.ln() - t + sum.ln()
-}
-
-/// Approximation of the gamma function for floating point types
-#[allow(dead_code)]
-fn gamma_function<T: Float>(x: T) -> T {
-    if x == T::one() {
-        return T::one();
-    }
-
-    if x == const_f64::<T>(0.5) {
-        return T::from(PI).expect("Failed to convert to float").sqrt();
-    }
-
-    // For integers and half-integers, use recurrence relation
-    if x > T::one() {
-        return (x - T::one()) * gamma_function(x - T::one());
-    }
-
-    // Use Lanczos approximation for other values
-    let p = [
-        const_f64::<T>(676.5203681218851),
-        const_f64::<T>(-1259.1392167224028),
-        T::from(771.323_428_777_653_1).expect("Failed to convert to float"),
-        T::from(-176.615_029_162_140_6).expect("Failed to convert to float"),
-        const_f64::<T>(12.507343278686905),
-        const_f64::<T>(-0.13857109526572012),
-        T::from(9.984_369_578_019_572e-6).expect("Failed to convert to float"),
-        const_f64::<T>(1.5056327351493116e-7),
-    ];
-
-    let x_adj = x - T::one();
-    let t = x_adj + const_f64::<T>(7.5);
-
-    let mut sum = T::zero();
-    for (i, &coef) in p.iter().enumerate() {
-        sum = sum + coef / (x_adj + T::from(i + 1).expect("Failed to convert to float"));
-    }
-
-    let pi = T::from(PI).expect("Failed to convert to float");
-    let sqrt_2pi = (const_f64::<T>(2.0) * pi).sqrt();
-
-    sqrt_2pi * sum * t.powf(x_adj + const_f64::<T>(0.5)) * (-t).exp()
+    ln_gamma_generic(a) + ln_gamma_generic(b) - ln_gamma_generic(a + b)
 }
 
 /// Implementation of SampleableDistribution for F
@@ -635,9 +549,9 @@ mod tests {
     #[test]
     fn test_beta_function() {
         // Check known values
-        assert_relative_eq!(beta_function(1.0, 1.0), 1.0, epsilon = 1e-10);
-        assert_relative_eq!(beta_function(2.0, 3.0), 1.0 / 12.0, epsilon = 1e-10);
-        assert_relative_eq!(beta_function(0.5, 0.5), PI, epsilon = 1e-10);
+        assert_relative_eq!(ln_beta::<f64>(1.0, 1.0).exp(), 1.0, epsilon = 1e-10);
+        assert_relative_eq!(ln_beta::<f64>(2.0, 3.0).exp(), 1.0 / 12.0, epsilon = 1e-10);
+        assert_relative_eq!(ln_beta::<f64>(0.5, 0.5).exp(), PI, epsilon = 1e-10);
     }
 
     // ──────────────────────────────────────────────────────────────────────
