@@ -90,66 +90,30 @@ impl<F: Float + NumCast + std::fmt::Display> GeneralizedPareto<F> {
 
     /// Probability density function.
     pub fn pdf(&self, x: F) -> F {
-        let z = (x - self.mu) / self.sigma;
-        if z < F::zero() {
-            return F::zero();
-        }
-        if let Some(ub) = self.upper_bound() {
-            if x > ub {
-                return F::zero();
-            }
-        }
-
-        let xi_f64: f64 = NumCast::from(self.xi).unwrap_or(0.0);
-        let abs_xi: f64 = xi_f64.abs();
-
-        if abs_xi < 1e-10 {
-            // ξ → 0: Exponential limit
-            let exp_term = (-z).exp();
-            exp_term / self.sigma
-        } else {
-            let one = F::one();
-            let base = one + self.xi * z;
-            if base <= F::zero() {
-                return F::zero();
-            }
-            let exponent = -(one / self.xi + one);
-            base.powf(exponent) / self.sigma
-        }
+        self.logpdf(x).exp()
     }
 
     /// Cumulative distribution function.
     pub fn cdf(&self, x: F) -> F {
-        let z = (x - self.mu) / self.sigma;
-        if z <= F::zero() {
-            return F::zero();
-        }
-        if let Some(ub) = self.upper_bound() {
-            if x >= ub {
-                return F::one();
-            }
-        }
-
-        let xi_f64: f64 = NumCast::from(self.xi).unwrap_or(0.0);
-        let abs_xi: f64 = xi_f64.abs();
-
-        if abs_xi < 1e-10 {
-            // ξ → 0: Exponential
-            -(-z).exp_m1()
-        } else {
-            let one = F::one();
-            let base = one + self.xi * z;
-            if base <= F::zero() {
-                return F::one();
-            }
-            let exponent = -one / self.xi;
-            -(exponent * (self.xi * z).ln_1p()).exp_m1()
-        }
+        -self.ln_sf(x).exp_m1()
     }
 
     /// Survival function (1 - CDF).
     pub fn sf(&self, x: F) -> F {
-        F::one() - self.cdf(x)
+        self.ln_sf(x).exp()
+    }
+
+    fn ln_sf(&self, x: F) -> F {
+        let z = (x - self.mu) / self.sigma;
+        if z <= F::zero() {
+            F::zero()
+        } else if self.xi == F::zero() {
+            -z
+        } else if self.xi * z <= -F::one() {
+            F::neg_infinity()
+        } else {
+            -(self.xi * z).ln_1p() / self.xi
+        }
     }
 
     /// Percent point function (inverse CDF / quantile function).
@@ -179,12 +143,14 @@ impl<F: Float + NumCast + std::fmt::Display> GeneralizedPareto<F> {
 
     /// Log probability density function.
     pub fn logpdf(&self, x: F) -> F {
-        let pdf_val = self.pdf(x);
-        if pdf_val <= F::zero() {
-            F::from(f64::NEG_INFINITY).unwrap_or(F::zero())
-        } else {
-            pdf_val.ln()
+        let z = (x - self.mu) / self.sigma;
+        if z < F::zero() || self.xi * z <= -F::one() || z == F::infinity() {
+            return F::neg_infinity();
         }
+        if self.xi == F::zero() {
+            return -z - self.sigma.ln();
+        }
+        -(F::one() + self.xi.recip()) * (self.xi * z).ln_1p() - self.sigma.ln()
     }
 
     /// Mean of the distribution.
@@ -380,5 +346,37 @@ mod tests {
             assert!((cdf / 1e-20 - 1.0).abs() < 1e-15, "{xi}: {cdf:e}");
             assert!((ppf / 1e-20 - 1.0).abs() < 1e-15, "{xi}: {ppf:e}");
         }
+    }
+
+    /// References: mpmath; columns xi, x, ln pdf, sf
+    #[test]
+    fn test_gpd_far_tails() {
+        for (xi, x, logpdf, sf) in [
+            (0.5, 1e200, -1378.0853198936277, 0.0),
+            (0.0, 2001.0, -1000.6931471805599, 0.0),
+            (-0.5, 4.9999, -11.289781913658349, 6.2499999999708677e-10),
+            (1e-8, 101.0, -50.693135180563987, 1.928773957479665e-22),
+            (-1e-12, 1201.0, -600.69314735995995, 2.650396075932974e-261),
+            (1e-12, 1201.0, -600.69314700115995, 2.6503970300757331e-261),
+            (2.0, 1.5, -1.3013448427221919, 0.81649658092772603),
+            (0.1, 1e6, -119.71091730708758, 1.0238054603299805e-47),
+        ] {
+            let gpd = GeneralizedPareto::new(xi, 2.0_f64, 1.0).expect("valid parameters");
+            let (got_log, got_sf) = (gpd.logpdf(x), gpd.sf(x));
+            assert!((got_log / logpdf - 1.0).abs() < 1e-13, "{xi}: {got_log:e}");
+            // 4.9999 is rounded close to the end of the support at 5
+            assert!((got_sf - sf).abs() <= 1e-11 * sf, "{xi}: {got_sf:e}");
+            let pdf = logpdf.exp();
+            assert!((gpd.pdf(x) - pdf).abs() <= 2e-12 * pdf, "{xi}");
+        }
+        let bounded = GeneralizedPareto::new(-0.5, 2.0, 1.0).expect("valid parameters");
+        for x in [0.5, 5.0, 6.0, f64::INFINITY] {
+            assert_eq!(bounded.logpdf(x), f64::NEG_INFINITY);
+            assert_eq!(bounded.pdf(x), 0.0);
+        }
+        assert_eq!(
+            (bounded.sf(0.5), bounded.sf(6.0), bounded.cdf(6.0)),
+            (1.0, 0.0, 1.0)
+        );
     }
 }
