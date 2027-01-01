@@ -23,6 +23,7 @@ use std::f64::consts::{FRAC_2_PI, FRAC_PI_4, LN_2, PI};
 
 use scirs2_core::arithmetic::DoubleDouble;
 
+use crate::constants::f64::EULER_MASCHERONI;
 use crate::error::{SpecialError, SpecialResult};
 use crate::gamma::gamma;
 
@@ -666,9 +667,6 @@ fn integral_series(x: f64, sign: f64, integrations: usize) -> SpecialResult<Esti
 
 /// `∫_0^x H_0(t) dt` for large x, as `∫_0^x (H_0 - Y_0) dt + ∫_0^x Y_0 dt`.
 fn integral_struve0_large_argument(x: f64) -> Estimate {
-    /// Euler-Mascheroni constant
-    const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
-
     // DLMF 11.6.3: (2/π) [ln(2x) + γ + Σ_{k≥1} (-1)^(k+1) (2k)! (2k-1)! / ((k!)^2 (2x)^(2k))]
     let x_inverse = 1.0 / x;
     let mut term = 0.5 * x_inverse * x_inverse;
@@ -688,7 +686,7 @@ fn integral_struve0_large_argument(x: f64) -> Estimate {
             break;
         }
     }
-    let smooth = FRAC_2_PI * (LN_2 + x.ln() + EULER_GAMMA + difference);
+    let smooth = FRAC_2_PI * (LN_2 + x.ln() + EULER_MASCHERONI + difference);
 
     // Integrating Hankel's expansion Y_0 + (...) = Im[sqrt(2/(πt)) e^(i(t-π/4)) Σ i^k a_k / t^k]
     // term by term gives -i sqrt(2/(πx)) e^(i(x-π/4)) Σ i^k b_k / x^k with
