@@ -3,57 +3,12 @@
 //! Provides Discrete Wavelet Transform (DWT) and Continuous Wavelet Transform (CWT)
 //! for signal analysis in browser/Node.js environments.
 //!
-//! Convention (follows PyWavelets / Mallat):
-//! - Analysis:  x → (cA, cD) via downsampling convolution with (lo_d, hi_d)
-//! - Synthesis: (cA, cD) → x via upsampling convolution with (lo_r, hi_r)
-//!   where lo_r = reverse(lo_d), hi_r = reverse(hi_d)
-//!
-//! For orthogonal filters (Haar, Daubechies) the QMF relationship ensures
-//! perfect reconstruction up to boundary effects.
+//! The discrete transforms are those of scirs2-signal: a level turns `n` samples into
+//! `(n + filter length - 1) / 2` approximation and as many detail coefficients, and the inverse
+//! gives the samples back for every wavelet, padding mode and length.
 
 use crate::error::{WasmError, WasmResult};
-
-// ─── Filter coefficient tables ────────────────────────────────────────────────
-
-/// Haar scaling coefficients (lo_d) — normalised
-const HAAR_LO_D: [f64; 2] = [
-    std::f64::consts::FRAC_1_SQRT_2,
-    std::f64::consts::FRAC_1_SQRT_2,
-];
-const HAAR_HI_D: [f64; 2] = [
-    -std::f64::consts::FRAC_1_SQRT_2,
-    std::f64::consts::FRAC_1_SQRT_2,
-];
-
-/// Daubechies D4 (db2) — orthonormal
-const DB4_LO_D: [f64; 4] = [
-    0.4829629131445341_f64,
-    0.8365163037378079_f64,
-    0.2241438680420134_f64,
-    -0.1294095225512604_f64,
-];
-
-/// Daubechies D6 (db3) — orthonormal
-const DB6_LO_D: [f64; 6] = [
-    0.3326705529500827_f64,
-    0.8068915093110925_f64,
-    0.4598775021184915_f64,
-    -0.1350110200102546_f64,
-    -0.0854412738820267_f64,
-    0.0352262918857095_f64,
-];
-
-/// Daubechies D8 (db4) — orthonormal
-const DB8_LO_D: [f64; 8] = [
-    0.2303778133088965_f64,
-    0.7148465705529156_f64,
-    0.630_880_767_929_859_f64,
-    -0.0279837694168599_f64,
-    -0.1870348117190931_f64,
-    0.0308413818359870_f64,
-    0.0328830116668852_f64,
-    -0.0105974017849973_f64,
-];
+use scirs2_signal::dwt::{extend_signal, Wavelet, WaveletFilters};
 
 // ─── Public enums and structs ─────────────────────────────────────────────────
 
@@ -63,13 +18,13 @@ const DB8_LO_D: [f64; 8] = [
 pub enum WaveletFamily {
     /// Haar wavelet (simplest orthogonal wavelet)
     Haar,
-    /// Daubechies wavelets (filter length N = 4, 6, or 8)
+    /// Daubechies wavelets (even filter length N = 2 to 40)
     Daubechies(u8),
-    /// Symlet wavelets — shares filter with equivalent Daubechies order
+    /// Symlet wavelets (even filter length N = 4 to 40)
     Symlet(u8),
-    /// Coiflet wavelets
+    /// Coiflet wavelets (order 1 to 5, with filters of the length 6 * order)
     Coiflet(u8),
-    /// Biorthogonal wavelets (p, q orders)
+    /// Biorthogonal spline wavelets (orders of the reconstruction and of the decomposition)
     Biorthogonal(u8, u8),
     /// Mexican Hat (Ricker wavelet) — CWT only
     MexicanHat,
@@ -84,7 +39,7 @@ pub enum PaddingMode {
     /// Periodic / wrap-around extension (default)
     #[default]
     Periodic,
-    /// Symmetric (mirror) extension
+    /// Symmetric extension, which repeats the edge
     Symmetric,
     /// Zero-padding
     ZeroPad,
@@ -137,116 +92,99 @@ pub struct Dwt2dResult {
 
 // ─── Filter helpers ───────────────────────────────────────────────────────────
 
-/// Return analysis filters (lo_d, hi_d) for the given family.
-fn get_filters(family: &WaveletFamily) -> WasmResult<(Vec<f64>, Vec<f64>)> {
-    match family {
-        WaveletFamily::Haar => {
-            let lo_d = HAAR_LO_D.to_vec();
-            let hi_d = HAAR_HI_D.to_vec();
-            Ok((lo_d, hi_d))
+/// Return the filters of the given family.
+fn get_filters(family: &WaveletFamily) -> WasmResult<WaveletFilters> {
+    let half = |length: u8, name: &str| {
+        if length.is_multiple_of(2) {
+            Ok(usize::from(length / 2))
+        } else {
+            Err(WasmError::InvalidParameter(format!(
+                "{name} filters have an even length, got {length}"
+            )))
         }
-        WaveletFamily::Daubechies(n) => {
-            let lo_d: Vec<f64> = match n {
-                4 => DB4_LO_D.to_vec(),
-                6 => DB6_LO_D.to_vec(),
-                8 => DB8_LO_D.to_vec(),
-                _ => {
-                    return Err(WasmError::InvalidParameter(format!(
-                        "Daubechies order {n} not supported; use 4, 6, or 8"
-                    )))
-                }
-            };
-            let hi_d = qmf(&lo_d);
-            Ok((lo_d, hi_d))
+    };
+    let wavelet = match *family {
+        WaveletFamily::Haar => Wavelet::Haar,
+        WaveletFamily::Daubechies(n) => Wavelet::DB(half(n, "Daubechies")?),
+        WaveletFamily::Symlet(n) => Wavelet::Sym(half(n, "Symlet")?),
+        WaveletFamily::Coiflet(n) => Wavelet::Coif(usize::from(n)),
+        WaveletFamily::Biorthogonal(p, q) => Wavelet::BiorNrNd {
+            nr: usize::from(p),
+            nd: usize::from(q),
+        },
+        WaveletFamily::MexicanHat | WaveletFamily::Morlet => {
+            return Err(WasmError::InvalidParameter(
+                "MexicanHat and Morlet are CWT-only wavelets; not supported for DWT".to_string(),
+            ))
         }
-        WaveletFamily::Symlet(n) => {
-            // Use equivalent Daubechies coefficients (same filter length)
-            let equiv = WaveletFamily::Daubechies((*n).clamp(4, 8) & !1 | 4);
-            get_filters(&equiv)
-        }
-        WaveletFamily::Coiflet(_) => {
-            // Coiflet-1 (6 coefficients)
-            let lo_d: Vec<f64> = vec![
-                -0.0156557281999_f64,
-                -0.0727326213410_f64,
-                0.3848648468_f64,
-                0.8525720202_f64,
-                0.3378976625_f64,
-                -0.0727326213410_f64,
-            ];
-            let hi_d = qmf(&lo_d);
-            Ok((lo_d, hi_d))
-        }
-        WaveletFamily::Biorthogonal(_, _) => {
-            // Biorthogonal 2.2 (CDF 5/3 used in JPEG 2000 lossless)
-            let lo_d: Vec<f64> = vec![-0.125_f64, 0.25, 0.75, 0.25, -0.125];
-            let hi_d: Vec<f64> = vec![0.0_f64, -0.5, 1.0, -0.5, 0.0];
-            Ok((lo_d, hi_d))
-        }
-        WaveletFamily::MexicanHat | WaveletFamily::Morlet => Err(WasmError::InvalidParameter(
-            "MexicanHat and Morlet are CWT-only wavelets; not supported for DWT".to_string(),
-        )),
-    }
-}
-
-/// Quadrature Mirror Filter: hi_d[k] = (−1)^k · lo_d[N−1−k]
-fn qmf(lo_d: &[f64]) -> Vec<f64> {
-    let n = lo_d.len();
-    (0..n)
-        .map(|k| {
-            let sign: f64 = if k % 2 == 0 { 1.0 } else { -1.0 };
-            sign * lo_d[n - 1 - k]
-        })
-        .collect()
+    };
+    wavelet
+        .filters()
+        .map_err(|e| WasmError::InvalidParameter(e.to_string()))
 }
 
 // ─── 1-D operations ──────────────────────────────────────────────────────────
 
-/// Periodically-extended dot product of `signal` starting at `pos` with `filter`.
+/// One level of the decomposition: approximation and detail.
 ///
-/// Computes Σ_j filter[j] * signal[(pos + j) mod n]
-fn periodic_dot(signal: &[f64], pos: usize, filter: &[f64]) -> f64 {
-    let n = signal.len();
-    filter
-        .iter()
-        .enumerate()
-        .map(|(j, &h)| h * signal[(pos + j) % n])
-        .sum()
+/// `approx[i]` is the sum of `dec_lo[k] * signal[2 * i + 1 - k]`, where the padding provides the
+/// samples outside of the signal.
+fn analyse(
+    signal: &[f64],
+    filters: &WaveletFilters,
+    mode: &PaddingMode,
+) -> WasmResult<(Vec<f64>, Vec<f64>)> {
+    let length = filters.dec_lo.len();
+    let mode = match mode {
+        PaddingMode::Periodic => "periodic",
+        PaddingMode::Symmetric => "symmetric",
+        PaddingMode::ZeroPad => "zero",
+    };
+    let extended = extend_signal(signal, length, mode)
+        .map_err(|e| WasmError::ComputationError(e.to_string()))?;
+    let filtered = |filter: &[f64]| -> Vec<f64> {
+        extended[1..]
+            .windows(length)
+            .step_by(2)
+            .take((signal.len() + length - 1) / 2)
+            .map(|window| {
+                let products = window.iter().zip(filter.iter().rev());
+                products.map(|(x, h)| x * h).sum()
+            })
+            .collect()
+    };
+    Ok((filtered(&filters.dec_lo), filtered(&filters.dec_hi)))
 }
 
-/// Analysis convolution + downsample using periodic extension.
-///
-/// Output length = ceil(signal.len() / 2)
-fn aconv_down(signal: &[f64], filter: &[f64]) -> Vec<f64> {
-    let n = signal.len();
-    let out_len = n.div_ceil(2);
-    (0..out_len)
-        .map(|k| periodic_dot(signal, 2 * k, filter))
-        .collect()
-}
-
-/// Synthesis: scatter each coefficient into output using the analysis filter.
-///
-/// The perfect-reconstruction formula (paired with `aconv_down`) is:
-///   y[2k + j] += filter[j] * coeff[k]   for j = 0..filter_len
-///
-/// This is NOT the textbook "upsample then convolve" — it's an equivalent
-/// scatter that avoids explicit upsampling and gives the same result.
-/// Returns a vector of length 2*n (caller trims to target length).
-fn sconv_up(coeff: &[f64], filter: &[f64]) -> Vec<f64> {
-    let n = coeff.len();
-    let _f = filter.len();
-    // Output length: 2*n accommodates filter overhang for short filters;
-    // for longer filters the extra tail is handled by periodic wrapping.
-    let out_len = 2 * n;
-    let mut out = vec![0.0_f64; out_len];
-    for (k, &c) in coeff.iter().enumerate() {
-        for (j, &h) in filter.iter().enumerate() {
-            let t = (2 * k + j) % out_len;
-            out[t] += h * c;
+/// The inverse of `analyse`. For a signal of odd length the result has one sample more than the
+/// signal had: the coefficients do not tell the two cases apart.
+fn synthesise(approx: &[f64], detail: &[f64], filters: &WaveletFilters) -> WasmResult<Vec<f64>> {
+    let length = filters.rec_lo.len();
+    let count = detail.len();
+    // The approximation comes from a coarser level, where an odd length was not known either
+    if approx.len() != count && approx.len() != count + 1 {
+        return Err(WasmError::InvalidParameter(format!(
+            "{} approximation and {count} detail coefficients do not belong together",
+            approx.len()
+        )));
+    }
+    if 2 * count < length {
+        return Err(WasmError::InvalidParameter(format!(
+            "A filter of {length} elements needs at least {} coefficients, got {count}",
+            length / 2
+        )));
+    }
+    let mut sum = vec![0.0_f64; 2 * count + length];
+    for (i, (a, d)) in approx.iter().zip(detail).enumerate() {
+        let taps = filters.rec_lo.iter().zip(&filters.rec_hi);
+        for (target, (low, high)) in sum[2 * i..].iter_mut().zip(taps) {
+            *target += a * low + d * high;
         }
     }
-    out
+    // Decomposition and reconstruction together delay the signal by `length - 2` samples
+    sum.drain(..length - 2);
+    sum.truncate(2 * count + 2 - length);
+    Ok(sum)
 }
 
 // ─── Public DWT API ───────────────────────────────────────────────────────────
@@ -259,7 +197,7 @@ pub fn dwt_1d(signal: &[f64], config: &DwtConfig) -> WasmResult<DwtResult> {
         ));
     }
 
-    let (lo_d, hi_d) = get_filters(&config.family)?;
+    let filters = get_filters(&config.family)?;
     let n_original = signal.len();
     let mut approx = signal.to_vec();
     let mut details = Vec::with_capacity(config.n_levels);
@@ -268,9 +206,9 @@ pub fn dwt_1d(signal: &[f64], config: &DwtConfig) -> WasmResult<DwtResult> {
         if approx.len() < 2 {
             break;
         }
-        let detail = aconv_down(&approx, &hi_d);
-        approx = aconv_down(&approx, &lo_d);
-        details.push(detail);
+        let (low, high) = analyse(&approx, &filters, &config.mode)?;
+        approx = low;
+        details.push(high);
     }
 
     Ok(DwtResult {
@@ -282,22 +220,22 @@ pub fn dwt_1d(signal: &[f64], config: &DwtConfig) -> WasmResult<DwtResult> {
 
 /// One-dimensional multi-level IDWT reconstruction.
 pub fn idwt_1d(result: &DwtResult, config: &DwtConfig) -> WasmResult<Vec<f64>> {
-    let (lo_d, hi_d) = get_filters(&config.family)?;
+    let filters = get_filters(&config.family)?;
     let mut approx = result.approximation.clone();
 
     // Reconstruct from coarsest detail to finest (reverse of decomposition).
     for detail in result.details.iter().rev() {
-        let rec_lo = sconv_up(&approx, &lo_d);
-        let rec_hi = sconv_up(detail, &hi_d);
-        let len = rec_lo.len().min(rec_hi.len()).min(detail.len() * 2);
-        approx = (0..len).map(|i| rec_lo[i] + rec_hi[i]).collect();
+        approx = synthesise(&approx, detail, &filters)?;
     }
 
-    // Trim to original length
-    approx.truncate(result.n_original);
-    if approx.len() < result.n_original {
-        approx.resize(result.n_original, 0.0);
+    if approx.len() != result.n_original && approx.len() != result.n_original + 1 {
+        return Err(WasmError::InvalidParameter(format!(
+            "The coefficients give {} samples, not {}",
+            approx.len(),
+            result.n_original
+        )));
     }
+    approx.truncate(result.n_original);
     Ok(approx)
 }
 
@@ -314,37 +252,37 @@ pub fn wavedec(
     };
     let result = dwt_1d(signal, &config)?;
     let mut out = Vec::with_capacity(1 + result.details.len());
-    out.push(result.approximation.clone());
-    for d in result.details.iter().rev() {
-        out.push(d.clone());
-    }
+    out.push(result.approximation);
+    out.extend(result.details.into_iter().rev());
     Ok(out)
 }
 
 /// Wavelet reconstruction from `wavedec` output.
+///
+/// A signal of odd length comes back with one sample more, as the coefficients do not hold its
+/// length; `idwt_1d` knows it.
 pub fn waverec(coeffs: &[Vec<f64>], family: &WaveletFamily) -> WasmResult<Vec<f64>> {
-    if coeffs.is_empty() {
+    let Some((approx, details)) = coeffs.split_first() else {
         return Err(WasmError::InvalidParameter(
             "coeffs must not be empty".to_string(),
         ));
-    }
-    if coeffs.len() == 1 {
-        return Ok(coeffs[0].clone());
-    }
-
-    let (lo_d, hi_d) = get_filters(family)?;
+    };
+    let filters = get_filters(family)?;
     // coeffs = [approx, detail_n, ..., detail_1]  (coarsest detail is first)
-    let mut approx = coeffs[0].clone();
-    for detail in &coeffs[1..] {
-        let rec_lo = sconv_up(&approx, &lo_d);
-        let rec_hi = sconv_up(detail, &hi_d);
-        let len = rec_lo.len().min(rec_hi.len()).min(detail.len() * 2);
-        approx = (0..len).map(|i| rec_lo[i] + rec_hi[i]).collect();
-    }
-    Ok(approx)
+    details.iter().try_fold(approx.clone(), |approx, detail| {
+        synthesise(&approx, detail, &filters)
+    })
 }
 
 // ─── 2-D DWT ─────────────────────────────────────────────────────────────────
+
+/// Swap rows and columns; all rows have the same length.
+fn transposed(rows: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let cols = rows.first().map_or(0, Vec::len);
+    (0..cols)
+        .map(|c| rows.iter().map(|row| row[c]).collect())
+        .collect()
+}
 
 /// Single-level 2-D DWT: apply 1-D DWT along rows then columns.
 pub fn dwt_2d(image: &[Vec<f64>], config: &DwtConfig) -> WasmResult<Dwt2dResult> {
@@ -353,53 +291,54 @@ pub fn dwt_2d(image: &[Vec<f64>], config: &DwtConfig) -> WasmResult<Dwt2dResult>
             "Image must not be empty".to_string(),
         ));
     }
-    let (lo_d, hi_d) = get_filters(&config.family)?;
-    let rows = image.len();
-    let cols = image[0].len();
-
-    // Step 1: row-wise DWT
-    let mut row_lo: Vec<Vec<f64>> = Vec::with_capacity(rows);
-    let mut row_hi: Vec<Vec<f64>> = Vec::with_capacity(rows);
-    for row in image {
-        row_lo.push(aconv_down(row, &lo_d));
-        row_hi.push(aconv_down(row, &hi_d));
+    if image.iter().any(|row| row.len() != image[0].len()) {
+        return Err(WasmError::InvalidParameter(
+            "All rows of the image must have the same length".to_string(),
+        ));
     }
+    let filters = get_filters(&config.family)?;
+    let split = |rows: &[Vec<f64>]| -> WasmResult<(Vec<Vec<f64>>, Vec<Vec<f64>>)> {
+        let bands: WasmResult<Vec<_>> = rows
+            .iter()
+            .map(|row| analyse(row, &filters, &config.mode))
+            .collect();
+        Ok(bands?.into_iter().unzip())
+    };
 
-    let half_cols = cols.div_ceil(2);
-    let half_rows = rows.div_ceil(2);
+    let (row_lo, row_hi) = split(image)?;
+    let (ll, hl) = split(&transposed(&row_lo))?;
+    let (lh, hh) = split(&transposed(&row_hi))?;
+    Ok(Dwt2dResult {
+        ll: transposed(&ll),
+        lh: transposed(&lh),
+        hl: transposed(&hl),
+        hh: transposed(&hh),
+    })
+}
 
-    let mut ll = vec![vec![0.0_f64; half_cols]; half_rows];
-    let mut lh = vec![vec![0.0_f64; half_cols]; half_rows];
-    let mut hl = vec![vec![0.0_f64; half_cols]; half_rows];
-    let mut hh = vec![vec![0.0_f64; half_cols]; half_rows];
-
-    // Step 2: column-wise DWT on row_lo and row_hi
-    for c in 0..half_cols {
-        let col_lo: Vec<f64> = row_lo.iter().map(|r| r[c]).collect();
-        let col_hi: Vec<f64> = row_hi.iter().map(|r| r[c]).collect();
-
-        let ll_col = aconv_down(&col_lo, &lo_d);
-        let hl_col = aconv_down(&col_lo, &hi_d);
-        let lh_col = aconv_down(&col_hi, &lo_d);
-        let hh_col = aconv_down(&col_hi, &hi_d);
-
-        for r in 0..half_rows {
-            if r < ll_col.len() {
-                ll[r][c] = ll_col[r];
-            }
-            if r < hl_col.len() {
-                hl[r][c] = hl_col[r];
-            }
-            if r < lh_col.len() {
-                lh[r][c] = lh_col[r];
-            }
-            if r < hh_col.len() {
-                hh[r][c] = hh_col[r];
-            }
-        }
+/// The inverse of `dwt_2d`. An axis of odd length comes back with one sample more.
+pub fn idwt_2d(result: &Dwt2dResult, config: &DwtConfig) -> WasmResult<Vec<Vec<f64>>> {
+    let (rows, cols) = (result.ll.len(), result.ll.first().map_or(0, Vec::len));
+    let fits =
+        |band: &Vec<Vec<f64>>| band.len() == rows && band.iter().all(|row| row.len() == cols);
+    if ![&result.ll, &result.lh, &result.hl, &result.hh]
+        .into_iter()
+        .all(fits)
+    {
+        return Err(WasmError::InvalidParameter(
+            "The four subbands must have the same shape".to_string(),
+        ));
     }
-
-    Ok(Dwt2dResult { ll, lh, hl, hh })
+    let filters = get_filters(&config.family)?;
+    let merge = |low: &[Vec<f64>], high: &[Vec<f64>]| -> WasmResult<Vec<Vec<f64>>> {
+        low.iter()
+            .zip(high)
+            .map(|(low, high)| synthesise(low, high, &filters))
+            .collect()
+    };
+    let row_lo = transposed(&merge(&transposed(&result.ll), &transposed(&result.hl))?);
+    let row_hi = transposed(&merge(&transposed(&result.lh), &transposed(&result.hh))?);
+    merge(&row_lo, &row_hi)
 }
 
 // ─── CWT ──────────────────────────────────────────────────────────────────────
@@ -455,7 +394,7 @@ pub fn cwt(signal: &[f64], wavelet: &WaveletFamily, scales: &[f64]) -> WasmResul
                 "Scale must be positive, got {scale}"
             )));
         }
-        let kernel_len = ((10.0 * scale) as usize).clamp(3, n);
+        let kernel_len = ((10.0 * scale) as usize).min(n).max(3);
         let kernel = wavelet_kernel(wavelet, scale, kernel_len)?;
 
         let k = kernel.len();
@@ -645,5 +584,135 @@ mod tests {
             (ratio - 1.0).abs() < 0.05,
             "Energy ratio = {ratio} (expected ≈ 1.0)"
         );
+    }
+
+    fn families() -> Vec<WaveletFamily> {
+        vec![
+            WaveletFamily::Haar,
+            WaveletFamily::Daubechies(4),
+            WaveletFamily::Daubechies(6),
+            WaveletFamily::Daubechies(8),
+            WaveletFamily::Symlet(10),
+            WaveletFamily::Coiflet(1),
+            WaveletFamily::Coiflet(3),
+            WaveletFamily::Biorthogonal(2, 2),
+            WaveletFamily::Biorthogonal(6, 8),
+        ]
+    }
+
+    const MODES: [PaddingMode; 3] = [
+        PaddingMode::Periodic,
+        PaddingMode::Symmetric,
+        PaddingMode::ZeroPad,
+    ];
+
+    fn assert_close(found: &[f64], expected: &[f64]) {
+        assert_eq!(found.len(), expected.len());
+        for (a, b) in found.iter().zip(expected) {
+            assert!((a - b).abs() < 1e-7, "{found:?} instead of {expected:?}");
+        }
+    }
+
+    /// Reference: numpy.pad and numpy.convolve with the filters of db2
+    #[test]
+    fn dwt_follows_the_definition() {
+        let signal = [3.0, 1.0, -2.0, 4.0, 0.0, 5.0, 7.0];
+        let expected = [
+            [
+                [3.91447129, 0.09473435, 3.57020908, 8.42522221, -0.36284458],
+                [2.63895843, -0.68172279, 3.66494343, 2.22534587, -0.8365163],
+            ],
+            [
+                [3.53553391, 0.09473435, 3.57020908, 10.35707386, 4.84572194],
+                [1.22474487, -0.68172279, 3.66494343, 1.70770778, 1.35415439],
+            ],
+            [
+                [2.99251182, 0.09473435, 3.57020908, 6.97633347, -0.90586666],
+                [
+                    -0.80184113,
+                    -0.68172279,
+                    3.66494343,
+                    2.61357444,
+                    -3.38074039,
+                ],
+            ],
+        ];
+        for (mode, [low, high]) in MODES.into_iter().zip(expected) {
+            let config = DwtConfig {
+                family: WaveletFamily::Daubechies(4),
+                n_levels: 1,
+                mode,
+            };
+            let result = dwt_1d(&signal, &config).expect("dwt_1d");
+            assert_close(&result.approximation, &low);
+            assert_close(&result.details[0], &high);
+        }
+    }
+
+    #[test]
+    fn every_length_comes_back() {
+        for family in families() {
+            for mode in MODES {
+                for n in 2..45 {
+                    let signal: Vec<f64> = (0..n).map(|i| ((i * i * 37) % 101) as f64).collect();
+                    let config = DwtConfig {
+                        family: family.clone(),
+                        n_levels: 3,
+                        mode: mode.clone(),
+                    };
+                    let result = dwt_1d(&signal, &config).expect("dwt_1d");
+                    assert_close(&idwt_1d(&result, &config).expect("idwt_1d"), &signal);
+                }
+            }
+            let signal: Vec<f64> = (0..37).map(|i| ((i * i * 37) % 101) as f64).collect();
+            let coeffs = wavedec(&signal, &family, 3).expect("wavedec");
+            let restored = waverec(&coeffs, &family).expect("waverec");
+            assert_eq!(restored.len(), 38);
+            assert_close(&restored[..37], &signal);
+        }
+    }
+
+    #[test]
+    fn images_come_back() {
+        let image: Vec<Vec<f64>> = (0..12)
+            .map(|r| {
+                (0..17)
+                    .map(|c| ((r * r * 37 + c * 29) % 101) as f64)
+                    .collect()
+            })
+            .collect();
+        for family in families() {
+            for mode in MODES {
+                let config = DwtConfig {
+                    family: family.clone(),
+                    n_levels: 1,
+                    mode,
+                };
+                let result = dwt_2d(&image, &config).expect("dwt_2d");
+                let restored = idwt_2d(&result, &config).expect("idwt_2d");
+                assert_eq!(restored.len(), 12);
+                for (found, expected) in restored.iter().zip(&image) {
+                    assert_close(&found[..17], expected);
+                }
+            }
+        }
+        assert!(dwt_2d(&[vec![1.0, 2.0], vec![1.0]], &DwtConfig::default()).is_err());
+    }
+
+    #[test]
+    fn unknown_wavelets_are_errors() {
+        for family in [
+            WaveletFamily::Daubechies(5),
+            WaveletFamily::Coiflet(9),
+            WaveletFamily::Biorthogonal(7, 7),
+        ] {
+            assert!(wavedec(&[1.0; 16], &family, 1).is_err());
+        }
+    }
+
+    #[test]
+    fn cwt_of_two_samples() {
+        let result = cwt(&[1.0, 2.0], &WaveletFamily::Morlet, &[1.0]).expect("cwt");
+        assert_eq!(result[0].len(), 2);
     }
 }
