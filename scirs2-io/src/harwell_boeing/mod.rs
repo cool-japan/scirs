@@ -874,6 +874,29 @@ mod tests {
         assert!(read_harwell_boeing(&path).is_err());
     }
 
+    /// Lines of `scipy.io.hb_write`, whose numbers are narrower than its format says
+    #[test]
+    fn test_fields_narrower_than_the_format() {
+        let format = fortran::Format::parse("(3E25.16)").expect("format");
+        let read = |text: &str, count| {
+            format.read(&mut text.as_bytes(), count, |field| {
+                format.parse_real(field)
+            })
+        };
+        let text = " -1.8845861627863284E+04  1.4064453500706051E+05 -8.5962451510301779E+05\n \
+                    -2.3557638659673419E+07 -5.0399687215030417E-04\n";
+        let expected = [
+            -1.8845861627863284e4,
+            1.4064453500706051e5,
+            -8.5962451510301779e5,
+            -2.3557638659673419e7,
+            -5.0399687215030417e-4,
+        ];
+        assert_eq!(read(text, 5).expect("numbers"), expected);
+        assert!(read(text, 6).is_err());
+        assert!(read(" 1.0E+00 2.0E+00 x\n", 3).is_err());
+    }
+
     #[test]
     fn test_fortran_formats() {
         for (text, normal) in [

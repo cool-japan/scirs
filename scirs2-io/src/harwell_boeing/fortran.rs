@@ -144,16 +144,24 @@ impl Format {
                 )));
             }
             let text = line.trim_end();
-            for field in 0..self.per_line.min(count - values.len()) {
+            let wanted = self.per_line.min(count - values.len());
+            let fixed = (0..wanted).map(|field| {
                 let start = field * self.width;
                 let end = (start + self.width).min(text.len());
-                let value = text
-                    .get(start..end)
+                text.get(start..end)
                     .and_then(|field| parse(field.trim()))
-                    .ok_or_else(|| {
+                    .ok_or(field)
+            });
+            match fixed.collect::<std::result::Result<Vec<T>, usize>>() {
+                Ok(fields) => values.extend(fields),
+                // SciPy states a width of one more than it writes.
+                Err(field) => {
+                    let words: Option<Vec<T>> = text.split_whitespace().map(&parse).collect();
+                    let words = words.filter(|words| words.len() == wanted).ok_or_else(|| {
                         format_error(format!("Field {} is no number in {text:?}", field + 1))
                     })?;
-                values.push(value);
+                    values.extend(words);
+                }
             }
         }
         Ok(values)
