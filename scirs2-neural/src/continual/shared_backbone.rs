@@ -3,12 +3,29 @@
 //! This module implements the architectural components for multi-task learning
 //! including shared feature extractors and task-specific heads.
 
+use super::stack;
 use crate::error::{NeuralError, Result};
 use crate::layers::{Dense, Layer};
 use scirs2_core::ndarray::prelude::*;
 use scirs2_core::ndarray::IxDyn;
 use scirs2_core::random::rng;
 use std::collections::HashMap;
+
+/// Copies of dense layers, the only ones in this module
+fn copy_layers(layers: &stack::Layers) -> Result<Vec<Box<dyn Layer<f32> + Send + Sync>>> {
+    layers
+        .iter()
+        .map(|layer| {
+            let dense = layer.as_any().downcast_ref::<Dense<f32>>().ok_or_else(|| {
+                NeuralError::InvalidArchitecture(format!(
+                    "A layer of type {} cannot be copied",
+                    layer.layer_type()
+                ))
+            })?;
+            Ok(Box::new(dense.clone()) as Box<dyn Layer<f32> + Send + Sync>)
+        })
+        .collect()
+}
 
 /// Shared backbone network for multi-task learning
 pub struct SharedBackbone {
@@ -48,6 +65,14 @@ impl SharedBackbone {
         current_output
             .into_dimensionality()
             .map_err(|e| NeuralError::ShapeMismatch(format!("Shape conversion error: {:?}", e)))
+    }
+
+    pub(super) fn layers(&self) -> &stack::Layers {
+        &self.layers
+    }
+
+    pub(super) fn layers_mut(&mut self) -> &mut stack::Layers {
+        &mut self.layers
     }
 
     /// Get output dimension
@@ -167,6 +192,14 @@ impl TaskSpecificHead {
     /// Get task type
     pub fn task_type(&self) -> &TaskType {
         &self.task_type
+    }
+
+    pub(super) fn layers(&self) -> &stack::Layers {
+        &self.layers
+    }
+
+    pub(super) fn layers_mut(&mut self) -> &mut stack::Layers {
+        &mut self.layers
     }
 
     /// Get output dimension
@@ -291,6 +324,86 @@ impl MultiTaskArchitecture {
             task_heads,
             task_weights,
             training: true,
+        })
+    }
+
+    pub(super) fn backbone(&self) -> &SharedBackbone {
+        &self.shared_backbone
+    }
+
+    pub(super) fn backbone_mut(&mut self) -> &mut SharedBackbone {
+        &mut self.shared_backbone
+    }
+
+    pub(super) fn head(&self, task_name: &str) -> Result<&TaskSpecificHead> {
+        self.task_heads
+            .get(task_name)
+            .ok_or_else(|| NeuralError::InvalidArgument(format!("Task '{task_name}' not found")))
+    }
+
+    pub(super) fn head_mut(&mut self, task_name: &str) -> Result<&mut TaskSpecificHead> {
+        self.task_heads
+            .get_mut(task_name)
+            .ok_or_else(|| NeuralError::InvalidArgument(format!("Task '{task_name}' not found")))
+    }
+
+    /// Add a head for a classification task with the given labels
+    pub(super) fn add_classifier(
+        &mut self,
+        task_name: &str,
+        head_layers: &[usize],
+        output_dim: usize,
+        task_type: TaskType,
+    ) -> Result<()> {
+        if !matches!(task_type, TaskType::Classification { .. }) {
+            return Err(NeuralError::InvalidArgument(format!(
+                "Labels are classes, which a task of type {task_type:?} does not have"
+            )));
+        }
+        if self.task_heads.contains_key(task_name) {
+            return Err(NeuralError::InvalidArgument(format!(
+                "Task '{task_name}' exists already"
+            )));
+        }
+        let head = TaskSpecificHead::new(
+            task_name.to_string(),
+            self.shared_backbone.output_dim(),
+            head_layers,
+            output_dim,
+            task_type,
+        )?;
+        self.task_heads.insert(task_name.to_string(), head);
+        self.task_weights.insert(task_name.to_string(), 1.0);
+        Ok(())
+    }
+
+    pub(super) fn remove_task(&mut self, task_name: &str) {
+        self.task_heads.remove(task_name);
+        self.task_weights.remove(task_name);
+    }
+
+    /// A copy with parameters of its own
+    pub(super) fn duplicate(&self) -> Result<Self> {
+        let mut task_heads = HashMap::new();
+        for (name, head) in &self.task_heads {
+            let copy = TaskSpecificHead {
+                task_name: head.task_name.clone(),
+                layers: copy_layers(&head.layers)?,
+                input_dim: head.input_dim,
+                output_dim: head.output_dim,
+                task_type: head.task_type.clone(),
+            };
+            task_heads.insert(name.clone(), copy);
+        }
+        Ok(Self {
+            shared_backbone: SharedBackbone {
+                layers: copy_layers(&self.shared_backbone.layers)?,
+                input_dim: self.shared_backbone.input_dim,
+                output_dim: self.shared_backbone.output_dim,
+            },
+            task_heads,
+            task_weights: self.task_weights.clone(),
+            training: self.training,
         })
     }
 

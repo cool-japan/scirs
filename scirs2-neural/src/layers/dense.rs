@@ -3,7 +3,7 @@
 use crate::activations_minimal::Activation;
 use crate::error::{NeuralError, Result};
 use crate::layers::{replace_params, Layer, ParamLayer};
-use scirs2_core::ndarray::{Array, IxDyn, ScalarOperand};
+use scirs2_core::ndarray::{Array, Axis, Ix2, IxDyn, ScalarOperand};
 use scirs2_core::numeric::{Float, NumAssign};
 use scirs2_core::random::{Distribution, Uniform};
 use std::fmt::Debug;
@@ -372,29 +372,25 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
             cached_input
         };
 
-        let batch_size = grad_2d.shape()[0];
-
-        // Compute weight gradients: dW = input.T @ grad_output
-        let mut dweights = Array::zeros(IxDyn(&[self.input_dim, self.output_dim]));
-        for i in 0..self.input_dim {
-            for j in 0..self.output_dim {
-                let mut sum = F::zero();
-                for b in 0..batch_size {
-                    sum += input_2d[[b, i]] * grad_2d[[b, j]];
-                }
-                dweights[[i, j]] = sum;
-            }
+        let matrix = |array: Array<F, IxDyn>, what: &str| {
+            array
+                .into_dimensionality::<Ix2>()
+                .map_err(|e| NeuralError::InferenceError(format!("The {what} is no matrix: {e}")))
+        };
+        let grad_2d = matrix(grad_2d, "gradient")?;
+        let input_2d = matrix(input_2d, "input")?;
+        if grad_2d.dim() != (input_2d.nrows(), self.output_dim) {
+            return Err(NeuralError::InferenceError(format!(
+                "Gradient of shape {:?} for {} samples and {} outputs",
+                grad_2d.shape(),
+                input_2d.nrows(),
+                self.output_dim
+            )));
         }
 
-        // Compute bias gradients: db = sum(grad_output, axis=0)
-        let mut dbiases = Array::zeros(IxDyn(&[self.output_dim]));
-        for j in 0..self.output_dim {
-            let mut sum = F::zero();
-            for b in 0..batch_size {
-                sum += grad_2d[[b, j]];
-            }
-            dbiases[j] = sum;
-        }
+        // dW = input.T @ grad_output, db = sum(grad_output, axis=0)
+        let dweights = input_2d.t().dot(&grad_2d).into_dyn();
+        let dbiases = grad_2d.sum_axis(Axis(0)).into_dyn();
 
         // Update internal gradients
         {
@@ -406,19 +402,9 @@ impl<F: Float + Debug + ScalarOperand + Send + Sync + NumAssign + 'static> Layer
             *dbiases_guard = dbiases;
         }
 
-        // Compute gradient w.r.t. _input: grad_input = grad_output @ weights.T
-        let mut grad_input = Array::zeros(IxDyn(&[batch_size, self.input_dim]));
-        for b in 0..batch_size {
-            for i in 0..self.input_dim {
-                let mut sum = F::zero();
-                for j in 0..self.output_dim {
-                    sum += grad_2d[[b, j]] * self.weights[[i, j]];
-                }
-                grad_input[[b, i]] = sum;
-            }
-        }
-
-        Ok(grad_input)
+        // Gradient of the input: grad_output @ weights.T
+        let weights = matrix(self.weights.clone(), "weight array")?;
+        Ok(grad_2d.dot(&weights.t()).into_dyn())
     }
 
     fn update(&mut self, learningrate: F) -> Result<()> {
