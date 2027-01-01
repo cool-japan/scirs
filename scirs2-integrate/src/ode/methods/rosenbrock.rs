@@ -460,12 +460,13 @@ where
     let fac_max: F = to_f(2.5); // conservative growth for Rosenbrock
 
     while t < tf && step_count < max_steps {
-        // Clamp step to not overshoot
-        if t + h > tf {
-            h = tf - t;
-        }
+        // The end of the interval comes last: a remainder below `h_min` must not be
+        // widened, or the step would pass `tf`.
         if h < h_min {
             h = h_min;
+        }
+        if t + h > tf {
+            h = tf - t;
         }
 
         // Build the matrix W = I - h*gamma*J
@@ -1087,5 +1088,36 @@ mod tests {
             RosenbrockVariant::ROS34PW2,
         );
         assert!(res.is_err(), "t_end < t_start should error");
+    }
+
+    #[test]
+    fn a_large_minimum_step_does_not_pass_the_end() {
+        for variant in [
+            RosenbrockVariant::ROS3w,
+            RosenbrockVariant::ROS34PW2,
+            RosenbrockVariant::RODAS3,
+        ] {
+            let opts = ODEOptions {
+                h0: Some(0.3),
+                min_step: Some(0.3),
+                max_step: Some(0.3),
+                rtol: 1e3,
+                atol: 1e3,
+                ..Default::default()
+            };
+            let result = rosenbrock_method(
+                |_t, y| y.mapv(|v| -v),
+                [0.0, 1.0],
+                array![1.0],
+                opts,
+                variant,
+            )
+            .expect("solve");
+            let t_last: f64 = *result.t.last().expect("time points");
+            assert!(
+                (t_last - 1.0).abs() < 1e-12,
+                "{variant:?} ended at {t_last}"
+            );
+        }
     }
 }
