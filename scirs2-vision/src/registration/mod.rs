@@ -352,9 +352,13 @@ pub fn ransac_estimate_transform(
         )));
     }
 
-    let mut _best_transform = identity_transform();
-    let mut best_inliers = Vec::new();
-    let mut best_cost = f64::INFINITY;
+    let estimate = |matches: &[PointMatch]| match transform_type {
+        TransformType::Rigid => estimate_rigid_transform(matches),
+        TransformType::Similarity => estimate_similarity_transform(matches),
+        TransformType::Affine => estimate_affine_transform(matches),
+        TransformType::Homography => estimate_homography_transform(matches),
+    };
+    let mut best: Option<Consensus> = None;
 
     use scirs2_core::random::prelude::*;
     let mut rng = thread_rng();
@@ -367,63 +371,82 @@ pub fn ransac_estimate_transform(
 
         let sample_matches: Vec<_> = sample_indices.iter().map(|&i| matches[i].clone()).collect();
 
-        // Estimate transformation from sample
-        let transform = match transform_type {
-            TransformType::Rigid => estimate_rigid_transform(&sample_matches)?,
-            TransformType::Similarity => estimate_similarity_transform(&sample_matches)?,
-            TransformType::Affine => estimate_affine_transform(&sample_matches)?,
-            TransformType::Homography => estimate_homography_transform(&sample_matches)?,
+        // A sample of coinciding or collinear points determines no transformation
+        let Ok(transform) = estimate(&sample_matches) else {
+            continue;
         };
-
-        // Find inliers
-        let mut inliers = Vec::new();
-        let mut total_error = 0.0;
-
-        for (i, m) in matches.iter().enumerate() {
-            let transformed = transform_point(m.source, &transform);
-            let error = ((transformed.x - m.target.x).powi(2)
-                + (transformed.y - m.target.y).powi(2))
-            .sqrt();
-
-            if error < params.ransac_threshold {
-                inliers.push(i);
-                total_error += error;
-            }
-        }
-
-        if inliers.len() >= min_samples {
-            let cost = total_error / inliers.len() as f64;
-            if cost < best_cost {
-                best_cost = cost;
-                _best_transform = transform;
-                best_inliers = inliers;
-            }
+        let consensus = Consensus::new(transform, matches, params.ransac_threshold);
+        if consensus.inliers.len() >= min_samples
+            && best.as_ref().is_none_or(|best| consensus.beats(best))
+        {
+            best = Some(consensus);
         }
     }
 
-    if best_inliers.is_empty() {
+    let Some(mut best) = best else {
         return Err(VisionError::OperationError(
             "RANSAC failed to find valid transformation".to_string(),
         ));
-    }
-
-    // Refine using all inliers
-    let inlier_matches: Vec<_> = best_inliers.iter().map(|&i| matches[i].clone()).collect();
-
-    let refined_transform = match transform_type {
-        TransformType::Rigid => estimate_rigid_transform(&inlier_matches)?,
-        TransformType::Similarity => estimate_similarity_transform(&inlier_matches)?,
-        TransformType::Affine => estimate_affine_transform(&inlier_matches)?,
-        TransformType::Homography => estimate_homography_transform(&inlier_matches)?,
     };
 
+    // Refine using all inliers, as long as that brings in more matches or a smaller error
+    for _ in 0..REFINEMENTS {
+        let inlier_matches: Vec<_> = best.inliers.iter().map(|&i| matches[i].clone()).collect();
+        let Ok(transform) = estimate(&inlier_matches) else {
+            break;
+        };
+        let refined = Consensus::new(transform, matches, params.ransac_threshold);
+        if !refined.beats(&best) {
+            break;
+        }
+        best = refined;
+    }
+
     Ok(RegistrationResult {
-        transform: refined_transform,
-        final_cost: best_cost,
+        transform: best.transform,
+        final_cost: best.mean_error,
         iterations: params.ransac_iterations,
         converged: true,
-        inliers: best_inliers,
+        inliers: best.inliers,
     })
+}
+
+/// Upper limit for the repeated estimation from the inliers, which mostly settles at once
+const REFINEMENTS: usize = 10;
+
+/// A transformation together with the matches that agree with it
+struct Consensus {
+    transform: TransformMatrix,
+    inliers: Vec<usize>,
+    mean_error: f64,
+}
+
+impl Consensus {
+    fn new(transform: TransformMatrix, matches: &[PointMatch], threshold: f64) -> Self {
+        let errors = matches.iter().map(|m| {
+            let found = transform_point(m.source, &transform);
+            (found.x - m.target.x).hypot(found.y - m.target.y)
+        });
+        let (inliers, errors): (Vec<usize>, Vec<f64>) = errors
+            .enumerate()
+            .filter(|&(_, error)| error < threshold)
+            .unzip();
+        let mean_error = errors.iter().sum::<f64>() / errors.len().max(1) as f64;
+        Self {
+            transform,
+            inliers,
+            mean_error,
+        }
+    }
+
+    /// The number of matches decides and the error only between equal numbers: a minimal sample
+    /// has an error of zero, however wrong its matches are (Fischler and Bolles, 1981)
+    fn beats(&self, other: &Self) -> bool {
+        match self.inliers.len().cmp(&other.inliers.len()) {
+            std::cmp::Ordering::Equal => self.mean_error < other.mean_error,
+            order => order.is_gt(),
+        }
+    }
 }
 
 /// Estimate rigid transformation (translation + rotation)
@@ -531,7 +554,7 @@ fn estimate_similarity_transform(matches: &[PointMatch]) -> Result<TransformMatr
         ));
     }
 
-    let scale = (sxx + syy) / source_var;
+    let scale = (sxx + syy).hypot(sxy - syx) / source_var;
     let angle = (sxy - syx).atan2(sxx + syy);
 
     let cos_a = scale * angle.cos();
@@ -898,5 +921,83 @@ mod tests {
                 assert!((composed[[i, j]] - expected).abs() < 1e-10);
             }
         }
+    }
+
+    /// 18 of 20 matches belong to one map, two are far off
+    #[test]
+    fn test_ransac_takes_the_model_with_most_inliers() {
+        let maps = [
+            (
+                TransformType::Rigid,
+                [0.6, -0.8, 5.0, 0.8, 0.6, -3.0, 0.0, 0.0],
+            ),
+            (
+                TransformType::Similarity,
+                [1.2, -1.6, 5.0, 1.6, 1.2, -3.0, 0.0, 0.0],
+            ),
+            (
+                TransformType::Affine,
+                [1.1, 0.2, 5.0, -0.1, 0.9, -3.0, 0.0, 0.0],
+            ),
+            (
+                TransformType::Homography,
+                [1.1, 0.2, 5.0, -0.1, 0.9, -3.0, 1e-3, 2e-3],
+            ),
+        ];
+        for (transform_type, h) in maps {
+            let matches: Vec<PointMatch> = (0..20)
+                .map(|i| {
+                    let (x, y) = (((i * 37) % 101) as f64, ((i * i * 13) % 89) as f64);
+                    let w = h[6] * x + h[7] * y + 1.0;
+                    // Noise below the threshold, so that minimal samples fit better than the rest
+                    let noise = ((i * 7) % 5) as f64 * 0.05 - 0.1;
+                    let wrong = if i % 10 == 4 { 40.0 } else { 0.0 };
+                    PointMatch {
+                        source: Point2D::new(x, y),
+                        target: Point2D::new(
+                            (h[0] * x + h[1] * y + h[2]) / w + noise + wrong,
+                            (h[3] * x + h[4] * y + h[5]) / w - noise - wrong,
+                        ),
+                        confidence: 1.0,
+                    }
+                })
+                .collect();
+            let params = RegistrationParams {
+                ransac_threshold: 1.5,
+                ransac_iterations: 500,
+                ..Default::default()
+            };
+            let result = ransac_estimate_transform(&matches, transform_type, &params)
+                .expect("ransac_estimate_transform");
+            let expected: Vec<usize> = (0..20).filter(|i| i % 10 != 4).collect();
+            assert_eq!(result.inliers, expected, "{transform_type:?}");
+            assert!(result.final_cost < 0.2);
+            for (i, m) in matches.iter().enumerate().filter(|(i, _)| i % 10 != 4) {
+                let found = transform_point(m.source, &result.transform);
+                let error = (found.x - m.target.x).hypot(found.y - m.target.y);
+                assert!(error < 0.5, "{transform_type:?}, match {i}: {error}");
+            }
+        }
+    }
+
+    /// Samples of one point repeated have no transformation, the others still decide
+    #[test]
+    fn test_ransac_skips_degenerate_samples() {
+        let matches: Vec<PointMatch> = [(0, 0), (0, 0), (0, 0), (0, 0), (10, 0), (0, 10), (7, 9)]
+            .iter()
+            .map(|&(x, y)| PointMatch {
+                source: Point2D::new(f64::from(x), f64::from(y)),
+                target: Point2D::new(f64::from(2 * x + 1), f64::from(2 * y - 4)),
+                confidence: 1.0,
+            })
+            .collect();
+        let result = ransac_estimate_transform(
+            &matches,
+            TransformType::Similarity,
+            &RegistrationParams::default(),
+        )
+        .expect("ransac_estimate_transform");
+        assert_eq!(result.inliers.len(), 7);
+        assert!((result.transform[[0, 0]] - 2.0).abs() < 1e-9);
     }
 }

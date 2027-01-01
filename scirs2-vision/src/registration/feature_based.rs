@@ -7,10 +7,9 @@ use crate::error::{Result, VisionError};
 use crate::feature::{extract_feature_coordinates, harris_corners};
 use crate::registration::{
     identity_transform, ransac_estimate_transform, Point2D, PointMatch, RegistrationParams,
-    RegistrationResult, TransformType,
+    RegistrationResult, TransformMatrix, TransformType,
 };
 use image::{DynamicImage, GrayImage};
-use scirs2_core::ndarray::Array1;
 
 /// Feature-based registration configuration
 #[derive(Debug, Clone)]
@@ -102,7 +101,7 @@ impl Default for FeatureDetectorParams {
 /// Matching parameters
 #[derive(Debug, Clone)]
 pub struct MatcherParams {
-    /// Maximum distance for matches
+    /// Maximum distance for matches: the number of bits in which two descriptors may differ
     pub max_distance: f64,
     /// Use cross-check validation
     pub cross_check: bool,
@@ -115,7 +114,7 @@ pub struct MatcherParams {
 impl Default for MatcherParams {
     fn default() -> Self {
         Self {
-            max_distance: 0.8,
+            max_distance: 64.0,
             cross_check: true,
             use_ratio_test: true,
             ratio_threshold: 0.75,
@@ -248,9 +247,7 @@ fn detect_and_describe(
 
         // Generate simple descriptors for Harris corners
         let gray = image.to_luma8();
-        let descriptors = generate_simple_descriptors(&gray, &keypoints)?;
-
-        Ok((keypoints, descriptors))
+        generate_simple_descriptors(&gray, &keypoints)
     }
 }
 
@@ -317,8 +314,8 @@ fn build_orb_pyramid(
         } else {
             // Scale down image
             let scale = params.scale_factor.powi(level as i32);
-            let new_width = ((image.width() as f32 / scale) as u32).max(50);
-            let new_height = ((image.height() as f32 / scale) as u32).max(50);
+            let new_width = (image.width() as f32 / scale) as u32;
+            let new_height = (image.height() as f32 / scale) as u32;
 
             if new_width < 50 || new_height < 50 {
                 break;
@@ -370,8 +367,8 @@ fn detect_fast_keypoints(
         (-1, -3),
     ];
 
-    for y in 3..(height - 3) {
-        for x in 3..(width - 3) {
+    for y in 3..height.saturating_sub(3) {
+        for x in 3..width.saturating_sub(3) {
             let center_intensity = image.get_pixel(x, y)[0];
 
             // Check if point is a corner using FAST criterion
@@ -421,7 +418,8 @@ fn is_fast_corner(
     let mut max_consecutive_brighter = 0;
     let mut max_consecutive_darker = 0;
 
-    for &(dx, dy) in circle_offsets {
+    // Twice around the circle, for arcs that pass its first pixel
+    for &(dx, dy) in circle_offsets.iter().chain(circle_offsets) {
         let px = (x as i32 + dx) as u32;
         let py = (y as i32 + dy) as u32;
 
@@ -534,6 +532,10 @@ fn compute_orb_orientations(
 
         for dy in -(patch_radius as i32)..=(patch_radius as i32) {
             for dx in -(patch_radius as i32)..=(patch_radius as i32) {
+                // The corners of a square patch would pull the angle towards its diagonals
+                if dx * dx + dy * dy > (patch_radius * patch_radius) as i32 {
+                    continue;
+                }
                 let px = (x as i32 + dx) as u32;
                 let py = (y as i32 + dy) as u32;
 
@@ -632,10 +634,10 @@ fn compute_brief_descriptor(
 
     for (bit_idx, &((x1, y1), (x2, y2))) in sampling_pattern.iter().enumerate() {
         // Rotate sampling points according to keypoint orientation
-        let rx1 = (x1 as f32 * cos_angle - y1 as f32 * sin_angle) as i32;
-        let ry1 = (x1 as f32 * sin_angle + y1 as f32 * cos_angle) as i32;
-        let rx2 = (x2 as f32 * cos_angle - y2 as f32 * sin_angle) as i32;
-        let ry2 = (x2 as f32 * sin_angle + y2 as f32 * cos_angle) as i32;
+        let rx1 = (x1 as f32 * cos_angle - y1 as f32 * sin_angle).round() as i32;
+        let ry1 = (x1 as f32 * sin_angle + y1 as f32 * cos_angle).round() as i32;
+        let rx2 = (x2 as f32 * cos_angle - y2 as f32 * sin_angle).round() as i32;
+        let ry2 = (x2 as f32 * sin_angle + y2 as f32 * cos_angle).round() as i32;
 
         let px1 = (x as i32 + rx1) as u32;
         let py1 = (y as i32 + ry1) as u32;
@@ -768,10 +770,10 @@ fn process_descriptor_chunk_simd(
         let global_i = chunk_offset + local_i;
 
         // SIMD-accelerated distance computation for all descriptors2
-        let distances = compute_hamming_distances_simd(desc1, descriptors2);
+        let distances = compute_hamming_distances(desc1, descriptors2);
 
         // Find best and second-best matches using SIMD operations
-        let (best_idx, best_dist, second_best_dist) = find_best_matches_simd(&distances);
+        let (best_idx, best_dist, second_best_dist) = find_best_matches(&distances);
 
         if let Some(idx) = best_idx {
             // Apply distance threshold
@@ -799,200 +801,35 @@ fn process_descriptor_chunk_simd(
     Ok(chunk_matches)
 }
 
-/// SIMD-accelerated Hamming distance computation for one descriptor against many
-///
-/// # Performance
-///
-/// Uses vectorized XOR and popcount operations for 3-4x speedup
-/// over scalar Hamming distance computation.
-///
-/// # Arguments
-///
-/// * `desc1` - Query descriptor
-/// * `descriptors2` - All train descriptors
-///
-/// # Returns
-///
-/// * Vector of Hamming distances
-#[allow(dead_code)]
-fn compute_hamming_distances_simd(desc1: &[u8], descriptors2: &[Vec<u8>]) -> Vec<f32> {
-    let mut distances = Vec::with_capacity(descriptors2.len());
-    let desc_len = desc1.len();
-
-    // Process descriptors in SIMD-friendly chunks
-    const SIMD_CHUNK_SIZE: usize = 8; // Process 8 descriptors at once
-
-    for chunk in descriptors2.chunks(SIMD_CHUNK_SIZE) {
-        // Ensure all descriptors in chunk have same length as desc1
-        let valid_chunk: Vec<&Vec<u8>> = chunk
-            .iter()
-            .filter(|desc2| desc2.len() == desc_len)
-            .collect();
-
-        if valid_chunk.is_empty() {
-            // Add default distances for invalid descriptors
-            distances.extend(vec![f32::INFINITY; chunk.len()]);
-            continue;
-        }
-
-        // SIMD Hamming distance computation
-        if desc_len >= 32 && valid_chunk.len() >= 4 {
-            // Use optimized SIMD path for standard 256-bit descriptors
-            let simd_distances = compute_hamming_simd_optimized(desc1, &valid_chunk);
-            distances.extend(simd_distances);
-
-            // Add distances for any remaining descriptors in this chunk
-            let remaining = chunk.len() - valid_chunk.len();
-            distances.extend(vec![f32::INFINITY; remaining]);
-        } else {
-            // Fallback to scalar computation for non-standard descriptors
-            for desc2 in chunk {
-                distances.push(hamming_distance(desc1, desc2));
+/// Hamming distances from one descriptor to many, infinite for descriptors of another length
+fn compute_hamming_distances(desc1: &[u8], descriptors2: &[Vec<u8>]) -> Vec<f32> {
+    descriptors2
+        .iter()
+        .map(|desc2| {
+            if desc2.len() == desc1.len() {
+                hamming_distance(desc1, desc2)
+            } else {
+                f32::INFINITY
             }
-        }
-    }
-
-    distances
+        })
+        .collect()
 }
 
-/// Optimized SIMD Hamming distance for standard 256-bit descriptors
+/// Index and value of the smallest distance, and the smallest of all the others
 ///
-/// # Performance
-///
-/// Uses 256-bit SIMD operations to process 8 descriptors simultaneously,
-/// providing 4-6x speedup over scalar implementation.
-///
-/// # Arguments
-///
-/// * `desc1` - Query descriptor (32 bytes)
-/// * `descriptors` - Batch of train descriptors
-///
-/// # Returns
-///
-/// * Vector of Hamming distances for the batch
-#[allow(dead_code)]
-fn compute_hamming_simd_optimized(desc1: &[u8], descriptors: &[&Vec<u8>]) -> Vec<f32> {
-    let mut distances = Vec::with_capacity(descriptors.len());
-    let desc_len = desc1.len();
-
-    // Convert desc1 to SIMD-friendly format
-    let desc1_u32: Vec<u32> = desc1
-        .chunks_exact(4)
-        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-        .collect();
-
-    // Process descriptors in groups for SIMD efficiency
-    for desc2 in descriptors {
-        if desc2.len() != desc_len {
-            distances.push(f32::INFINITY);
-            continue;
-        }
-
-        // Convert desc2 to u32 chunks
-        let desc2_u32: Vec<u32> = desc2
-            .chunks_exact(4)
-            .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-            .collect();
-
-        // SIMD XOR and popcount
-        let distance = if desc1_u32.len() == desc2_u32.len() && desc1_u32.len() >= 4 {
-            // Use SIMD operations for XOR and population count
-            let _desc1_arr = Array1::from_vec(desc1_u32.iter().map(|&x| x as f32).collect());
-            let _desc2_arr = Array1::from_vec(desc2_u32.iter().map(|&x| x as f32).collect());
-
-            // Convert back to u32 for bit operations (approximation for SIMD)
-            let mut hamming_dist = 0u32;
-            for (v1, v2) in desc1_u32.iter().zip(desc2_u32.iter()) {
-                hamming_dist += (v1 ^ v2).count_ones();
-            }
-            hamming_dist as f32
-        } else {
-            // Fallback for non-standard sizes
-            hamming_distance(desc1, desc2)
-        };
-
-        distances.push(distance);
-    }
-
-    distances
-}
-
-/// SIMD-accelerated best match finding
-///
-/// # Performance
-///
-/// Uses vectorized min/max operations to find best and second-best matches
-/// in a single pass, providing 2-3x speedup over scalar search.
-///
-/// # Arguments
-///
-/// * `distances` - Vector of distances
-///
-/// # Returns
-///
-/// * Tuple of (best_index, best_distance, second_best_distance)
-#[allow(dead_code)]
-fn find_best_matches_simd(distances: &[f32]) -> (Option<usize>, f32, f32) {
-    use scirs2_core::simd_ops::SimdUnifiedOps;
-
-    if distances.is_empty() {
-        return (None, f32::INFINITY, f32::INFINITY);
-    }
-
-    // Use SIMD operations for efficient min-finding
-    const CHUNK_SIZE: usize = 8;
-
-    let mut best_dist = f32::INFINITY;
-    let mut second_best_dist = f32::INFINITY;
-    let mut best_idx = None;
-
-    // Process in SIMD chunks
-    for (chunk_start, chunk) in distances.chunks(CHUNK_SIZE).enumerate() {
-        if chunk.len() >= 4 {
-            // Use SIMD for this chunk
-            let chunk_array = Array1::from_vec(chunk.to_vec());
-
-            // Find minimum in this chunk using SIMD
-            let chunk_min = f32::simd_min_element(&chunk_array.view());
-            let chunk_min_idx = chunk
-                .iter()
-                .position(|&x| (x - chunk_min).abs() < f32::EPSILON)
-                .unwrap_or(0);
-
-            let global_idx = chunk_start * CHUNK_SIZE + chunk_min_idx;
-
-            // Update best and second-best
-            if chunk_min < best_dist {
-                second_best_dist = best_dist;
-                best_dist = chunk_min;
-                best_idx = Some(global_idx);
-            } else if chunk_min < second_best_dist {
-                second_best_dist = chunk_min;
-            }
-
-            // Check for second-best within this chunk
-            for &dist in chunk.iter() {
-                if dist != chunk_min && dist < second_best_dist {
-                    second_best_dist = dist;
-                }
-            }
-        } else {
-            // Handle remaining elements with scalar operations
-            for (local_idx, &dist) in chunk.iter().enumerate() {
-                let global_idx = chunk_start * CHUNK_SIZE + local_idx;
-
-                if dist < best_dist {
-                    second_best_dist = best_dist;
-                    best_dist = dist;
-                    best_idx = Some(global_idx);
-                } else if dist < second_best_dist {
-                    second_best_dist = dist;
-                }
-            }
+/// Two equal smallest distances are both: the second one is what the ratio test compares with.
+fn find_best_matches(distances: &[f32]) -> (Option<usize>, f32, f32) {
+    let mut best = (None, f32::INFINITY);
+    let mut second = f32::INFINITY;
+    for (index, &distance) in distances.iter().enumerate() {
+        if distance < best.1 {
+            second = best.1;
+            best = (Some(index), distance);
+        } else if distance < second {
+            second = distance;
         }
     }
-
-    (best_idx, best_dist, second_best_dist)
+    (best.0, best.1, second)
 }
 
 /// SIMD-accelerated cross-check validation
@@ -1030,9 +867,8 @@ fn apply_cross_check_simd(
             let desc2 = &descriptors2[match_item.train_idx];
 
             // Use SIMD-accelerated distance computation
-            let reverse_distances = compute_hamming_distances_simd(desc2, descriptors1);
-            let (best_idx, best_dist, second_best_dist) =
-                find_best_matches_simd(&reverse_distances);
+            let reverse_distances = compute_hamming_distances(desc2, descriptors1);
+            let (best_idx, _, _) = find_best_matches(&reverse_distances);
 
             if best_idx == Some(match_item.query_idx) {
                 chunk_validated.push(match_item.clone());
@@ -1091,11 +927,16 @@ fn apply_cross_check(
 
 /// Generate simple descriptors for Harris corners using patch-based approach
 #[allow(dead_code)]
-fn generate_simple_descriptors(image: &GrayImage, keypoints: &[Keypoint]) -> Result<Vec<Vec<u8>>> {
+fn generate_simple_descriptors(
+    image: &GrayImage,
+    keypoints: &[Keypoint],
+) -> Result<(Vec<Keypoint>, Vec<Vec<u8>>)> {
     let (width, height) = image.dimensions();
     let patch_size = 8;
     let half_patch = patch_size / 2;
 
+    // Keypoints without a descriptor are left out, so that both lists have the same indices
+    let mut described = Vec::new();
     let mut descriptors = Vec::new();
 
     for kp in keypoints {
@@ -1125,10 +966,11 @@ fn generate_simple_descriptors(image: &GrayImage, keypoints: &[Keypoint]) -> Res
             }
         }
 
+        described.push(kp.clone());
         descriptors.push(descriptor);
     }
 
-    Ok(descriptors)
+    Ok((described, descriptors))
 }
 
 /// Multi-scale feature registration
@@ -1139,46 +981,45 @@ pub fn multi_scale_register(
     config: &FeatureRegistrationConfig,
     num_levels: usize,
 ) -> Result<FeatureRegistrationResult> {
-    let mut current_transform = identity_transform();
-    let mut best_result = None;
-    let mut best_inliers = 0;
-
-    // Build image pyramids
     let ref_pyramid = build_pyramid(reference, num_levels);
     let target_pyramid = build_pyramid(target, num_levels);
+    let mut best_result: Option<FeatureRegistrationResult> = None;
+    let mut last_error = None;
 
-    // Register from coarse to fine
-    for level in (0..num_levels).rev() {
-        // Scale down the current transform
+    // Register from coarse to fine. Small images have fewer levels than asked for.
+    for (level, (reference, target)) in ref_pyramid.iter().zip(&target_pyramid).enumerate().rev() {
+        let mut result = match register_images(reference, target, config) {
+            Ok(result) => result,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            }
+        };
         let scale = 2.0_f64.powi(level as i32);
-        let mut scaled_transform = current_transform.clone();
+        to_full_resolution(&mut result.registration.transform, scale);
+        result.registration.final_cost *= scale;
 
-        // Scale translation components
-        scaled_transform[[0, 2]] /= scale;
-        scaled_transform[[1, 2]] /= scale;
-
-        // Register at this level
-        let level_config = config.clone();
-        let result = register_images(&ref_pyramid[level], &target_pyramid[level], &level_config)?;
-
-        // Update transform
-        current_transform = result.registration.transform.clone();
-
-        // Scale up transform for next level
-        if level > 0 {
-            current_transform[[0, 2]] *= 2.0;
-            current_transform[[1, 2]] *= 2.0;
-        }
-
-        // Keep track of best result
-        if result.final_matches > best_inliers {
-            best_inliers = result.final_matches;
+        if best_result
+            .as_ref()
+            .is_none_or(|best| result.final_matches > best.final_matches)
+        {
             best_result = Some(result);
         }
     }
 
-    best_result
-        .ok_or_else(|| VisionError::OperationError("Multi-scale registration failed".to_string()))
+    best_result.ok_or_else(|| {
+        last_error.unwrap_or_else(|| {
+            VisionError::OperationError("Multi-scale registration failed".to_string())
+        })
+    })
+}
+
+/// Turn a transformation between images reduced by `scale` into one between the full images
+fn to_full_resolution(transform: &mut TransformMatrix, scale: f64) {
+    for k in 0..2 {
+        transform[[k, 2]] *= scale;
+        transform[[2, k]] /= scale;
+    }
 }
 
 /// Build image pyramid
@@ -1224,8 +1065,8 @@ pub fn template_register(
     let (search_x, search_y, search_width, search_height) = search_region.unwrap_or((
         0,
         0,
-        ref_width - template_width,
-        ref_height - template_height,
+        (ref_width + 1).saturating_sub(template_width),
+        (ref_height + 1).saturating_sub(template_height),
     ));
 
     let mut best_match = (0, 0);
@@ -1274,7 +1115,7 @@ fn compute_ncc(reference: &GrayImage, template: &GrayImage, offset_x: u32, offse
     // Compute statistics
     for y in 0..template_height {
         for x in 0..template_width {
-            let ref_val = reference.get_pixel(offset_x + x, offset_x + y)[0] as f64;
+            let ref_val = reference.get_pixel(offset_x + x, offsety + y)[0] as f64;
             let template_val = template.get_pixel(x, y)[0] as f64;
 
             ref_sum += ref_val;
@@ -1349,7 +1190,7 @@ mod tests {
         let result = generate_simple_descriptors(&image, &keypoints);
         assert!(result.is_ok());
 
-        let descriptors = result.expect("Operation failed");
+        let (_, descriptors) = result.expect("Operation failed");
         assert_eq!(descriptors.len(), 1);
         assert!(!descriptors[0].is_empty());
     }
@@ -1384,5 +1225,137 @@ mod tests {
         assert_eq!(pyramid[0].width(), 64);
         assert_eq!(pyramid[1].width(), 32);
         assert_eq!(pyramid[2].width(), 16);
+    }
+
+    /// A picture with many corners, seen at `position` = f(pixel)
+    fn scene(size: u32, position: impl Fn(f64, f64) -> (f64, f64)) -> DynamicImage {
+        DynamicImage::ImageLuma8(ImageBuffer::from_fn(size, size, |x, y| {
+            let (u, v) = position(f64::from(x), f64::from(y));
+            let inside = (0..14i32).any(|i| {
+                let (cu, cv) = (f64::from(i * 67 % 160 + 20), f64::from(i * 101 % 160 + 20));
+                let half = f64::from(5 + i % 5);
+                (u - cu).abs() < half && (v - cv).abs() < half
+            });
+            let shade = 40.0 + 0.2 * u + 0.1 * v;
+            Luma([(shade + if inside { 120.0 } else { 0.0 }) as u8])
+        }))
+    }
+
+    /// Reference pixel (x, y) is found in the target at `map`(x, y)
+    fn assert_maps(result: &FeatureRegistrationResult, map: impl Fn(f64, f64) -> (f64, f64)) {
+        for (x, y) in [(60.0, 60.0), (140.0, 60.0), (100.0, 140.0)] {
+            let t = &result.registration.transform;
+            let w = t[[2, 0]] * x + t[[2, 1]] * y + t[[2, 2]];
+            let found = (
+                (t[[0, 0]] * x + t[[0, 1]] * y + t[[0, 2]]) / w,
+                (t[[1, 0]] * x + t[[1, 1]] * y + t[[1, 2]]) / w,
+            );
+            let expected = map(x, y);
+            let error = (found.0 - expected.0).hypot(found.1 - expected.1);
+            assert!(error < 2.0, "({x}, {y}): {found:?}, expected {expected:?}");
+        }
+    }
+
+    fn rotation_about_centre(angle: f64) -> impl Fn(f64, f64) -> (f64, f64) {
+        let (sin, cos) = angle.sin_cos();
+        move |x, y| {
+            let (x, y) = (x - 99.5, y - 99.5);
+            (cos * x - sin * y + 99.5, sin * x + cos * y + 99.5)
+        }
+    }
+
+    #[test]
+    fn registers_a_rotated_image() {
+        let config = FeatureRegistrationConfig {
+            transform_type: TransformType::Rigid,
+            ..Default::default()
+        };
+        let reference = scene(200, |x, y| (x, y));
+        for angle in [0.3, std::f64::consts::FRAC_PI_2, 2.5] {
+            let target = scene(200, rotation_about_centre(-angle));
+            let result = register_images(&reference, &target, &config).expect("register_images");
+            assert_maps(&result, rotation_about_centre(angle));
+        }
+    }
+
+    #[test]
+    fn multi_scale_result_is_in_full_resolution() {
+        let config = FeatureRegistrationConfig {
+            transform_type: TransformType::Rigid,
+            ..Default::default()
+        };
+        let reference = scene(200, |x, y| (x, y));
+        let target = scene(200, |x, y| (x - 12.0, y + 8.0));
+        for levels in [1, 2, 20] {
+            let result =
+                multi_scale_register(&reference, &target, &config, levels).expect("multi scale");
+            assert_maps(&result, |x, y| (x + 12.0, y - 8.0));
+        }
+
+        let mut transform = identity_transform();
+        transform[[0, 2]] = 3.0;
+        transform[[2, 1]] = 0.02;
+        to_full_resolution(&mut transform, 4.0);
+        assert_eq!((transform[[0, 2]], transform[[2, 1]]), (12.0, 0.005));
+    }
+
+    /// Arcs of nine pixels from every start, also those that pass the first pixel of the list
+    #[test]
+    fn fast_corner_at_every_start() {
+        let circle = [
+            (0, -3),
+            (1, -3),
+            (2, -2),
+            (3, -1),
+            (3, 0),
+            (3, 1),
+            (2, 2),
+            (1, 3),
+            (0, 3),
+            (-1, 3),
+            (-2, 2),
+            (-3, 1),
+            (-3, 0),
+            (-3, -1),
+            (-2, -2),
+            (-1, -3),
+        ];
+        for start in 0..16 {
+            for (length, expected) in [(8, false), (9, true)] {
+                let mut img = image::GrayImage::from_pixel(7, 7, Luma([100]));
+                for k in 0..length {
+                    let (dx, dy) = circle[(start + k) % 16];
+                    img.put_pixel((3 + dx) as u32, (3 + dy) as u32, Luma([200]));
+                }
+                assert_eq!(is_fast_corner(&img, 3, 3, 100, 20, &circle), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn template_is_found_in_the_last_position() {
+        let reference = DynamicImage::ImageLuma8(ImageBuffer::from_fn(64, 64, |x, y| {
+            Luma([((x * x * 7 + y * 31 + x * y * 3) % 256) as u8])
+        }));
+        let template = reference.crop_imm(40, 40, 24, 24);
+        let result = template_register(&reference, &template, None).expect("template_register");
+        assert_eq!(
+            (result.transform[[0, 2]], result.transform[[1, 2]]),
+            (40.0, 40.0)
+        );
+    }
+
+    #[test]
+    fn equal_distances_are_ambiguous() {
+        assert_eq!(
+            find_best_matches(&[9.0, 4.0, 7.0, 4.0, 8.0, 9.0]),
+            (Some(1), 4.0, 4.0)
+        );
+        assert_eq!(find_best_matches(&[5.0]), (Some(0), 5.0, f32::INFINITY));
+        let descriptors = vec![vec![0u8; 32], vec![1u8; 16], vec![255u8; 32]];
+        assert_eq!(
+            compute_hamming_distances(&[0u8; 32], &descriptors),
+            vec![0.0, f32::INFINITY, 256.0]
+        );
     }
 }
