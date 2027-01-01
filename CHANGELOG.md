@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.6.9] - Unreleased
 
+Results change wherever the old ones were wrong. SciPy 1.18, NumPy, mpmath and astropy were the judges; their numbers are in the new tests.
+
+### Fixed
+- **scirs2-io**, FITS: files can be read. Headers (`CONTINUE`, `HIERARCH`, quotes), all `BITPIX`, `BSCALE`/`BZERO`/`BLANK`, binary and ASCII tables, tile compression (RICE_1, GZIP_1, GZIP_2, with dithering), linear axes and TAN with CD, PC and CROTA2, `.fits.gz`. `read_column` returned invented data. Damaged files are an error, without a panic or a large allocation. HCOMPRESS_1, PLIO_1 and other projections are an error. Written files have `NAXIS1` and `NAXIS2` in the order of the data, the other way round than before; a missing `CRPIX` is 0 and a missing `CTYPE` a linear axis
+- **scirs2-io**, VOTable: `read` returned an empty table for every file, and `write` did not escape text
+- **scirs2-special**: `struve`, `mod_struve` and their integrals are new; `mod_struve` could call itself without an end. Every value has an error estimate; overflow is infinite, and a negative argument with an order that is not whole is a `DomainError`
+- **scirs2-fft**: `BufferDescriptor` owns its memory; safe code could free it with a wrong size or twice. Its public fields are methods now (`size()`, `element_size()`, `location()`, `buffer_type()`, `id()`, `backend()`)
+- **scirs2-integrate**: the Rosenbrock methods have the orders that they state, and treat forced problems (∂f/∂t) rightly. RODAS3 has its four stages, ROS34PW2 is 3(2), and the coefficients of ROS3w are derived here, not the published ones. A `min_step` no longer carries them past the end
+- **scirs2-vision**: ORB descriptors follow the rotation of the image, and FAST-9 no longer drops valid corners. Descriptors stored with older versions do not match the new ones
+- **scirs2-cluster**: the labels of BIRCH index the returned centroids
+- **scirs2-spatial**: `Rotation::random` is uniform; half of the rotations never came up
+- **scirs2-stats**, tests: `mann_whitney` (U is that of the first sample), `wilcoxon` (one-sided: the positive rank sum), `ks_2samp` ("greater" as in SciPy; exact for small samples), `kstest`, `friedman`, `sign_test`, `dagostino_k2`, `anderson_darling`, `tukey_hsd`, `chi2_gof`, `chi2_contingency`, one-sided p-values of the correlations, `kendalltau` (exact for small samples, tau-c), `theilslopes`, `linregress` in small units, Sidak, the masked statistics; `ttest_ind` and `ttest_rel` ignored `alternative` and `nan_policy`
+- **scirs2-stats**, quantiles: all nine methods agree with NumPy; the SIMD selection and sorting returned wrong values
+- **scirs2-stats**, distributions: Poisson, multinomial, truncated exponential, gamma and beta, Tweedie, Dirichlet, multivariate t, Wishart and its inverse, von Mises (`mu` is kept as given), wrapped Cauchy, geometric, Student t near the centre, binomial, negative binomial, and entropies or means of normal, beta, gamma and inverse Gaussian
+- **scirs2-stats**, `kde`: weights count in the likelihoods, bad weights are an error, and quantiles in the tails are not cut off
+
+### Added
+- **scirs2-stats**: `mann_whitney_u_exact`, `shapiro_wilk_with_scores` with `NormalScores::Exact`, `Uniform::new_closed`
+- **scirs2-io**: `FitsWriter::write_image_2d_with_header`
+
+### Performance
+- **scirs2-sparse**: `CsrMatrix<f64>::dot` checks the bounds once for each row; the results are the same bit for bit
+
+### Thanks
+- For the reports in #134, #136 to #147, #149 to #151 and #153 to #171
+
 ## [0.6.8] - 2026-12-29
 
 The faults that 0.6.7 lists as known issues are repaired. The judges were mpmath, SciPy, scikit-learn and PyTorch; their numbers are in the new tests.
