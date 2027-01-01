@@ -5,11 +5,12 @@
 use crate::error::{StatsError, StatsResult};
 use crate::sampling::SampleableDistribution;
 use scirs2_core::ndarray::{Array2, ArrayBase, Data, Ix2};
+use scirs2_core::random::prelude::*;
+use scirs2_core::random::{ChiSquared, Distribution, Normal as RandNormal};
 use std::fmt::Debug;
 
 // Import helper functions from the multivariate module
 use super::normal::{cholesky_ln_det, compute_cholesky, compute_inverse_from_cholesky};
-use super::wishart::Wishart;
 
 /// Inverse Wishart distribution structure
 #[derive(Debug, Clone)]
@@ -32,7 +33,7 @@ impl InverseWishart {
     /// # Arguments
     ///
     /// * `scale` - Scale matrix (p x p, symmetric positive-definite)
-    /// * `df` - Degrees of freedom (must be greater than p + 1)
+    /// * `df` - Degrees of freedom (must be greater than p - 1; the mean exists above p + 1 only)
     ///
     /// # Returns
     ///
@@ -63,12 +64,12 @@ impl InverseWishart {
             ));
         }
 
-        // Check the degrees of freedom constraint: df > p + 1
-        if df <= dim as f64 + 1.0 {
+        // The density is integrable for every real df > p - 1
+        if !(df > dim as f64 - 1.0 && df.is_finite()) {
             return Err(StatsError::DomainError(format!(
-                "Degrees of freedom ({}) must be greater than dimension + 1 ({})",
+                "Degrees of freedom ({}) must be finite and greater than dimension - 1 ({})",
                 df,
-                dim + 1
+                dim as f64 - 1.0
             )));
         }
 
@@ -230,28 +231,36 @@ impl InverseWishart {
     /// assert_eq!(samples[0].shape(), &[2, 2]);
     /// ```
     pub fn rvs(&self, size: usize) -> StatsResult<Vec<Array2<f64>>> {
-        // X ~ IW(Ψ, ν) exactly if X^-1 ~ W(Ψ^-1, ν)
-        let scale_inv = compute_inverse_from_cholesky(&self.scale_chol).map_err(|_| {
-            StatsError::ComputationError("Failed to compute matrix inverse".to_string())
-        })?;
-        let wishart = Wishart::new(scale_inv, self.df)?;
+        // X ~ IW(Ψ, ν) exactly if X^-1 ~ W(Ψ^-1, ν). With Bartlett's triangular factor A of a
+        // W(I, ν) matrix and Ψ = L·L', X = C·C' for C·A' = L. The Wishart matrix itself is not
+        // formed, because for a small ν it is often singular to working precision.
+        let computation_error = |message: &str| StatsError::ComputationError(message.to_string());
+        let mut rng = thread_rng();
+        let normal = RandNormal::new(0.0, 1.0)
+            .map_err(|_| computation_error("Failed to create normal distribution"))?;
+        let chi_squared = (0..self.dim)
+            .map(|i| {
+                ChiSquared::new(self.df - i as f64)
+                    .map_err(|_| computation_error("Failed to create chi-square distribution"))
+            })
+            .collect::<StatsResult<Vec<_>>>()?;
 
-        // Generate samples from the Wishart distribution and invert them
-        let wishart_samples = wishart.rvs(size)?;
         let mut inv_wishart_samples = Vec::with_capacity(size);
-
-        for sample in wishart_samples {
-            // Compute Cholesky decomposition of the Wishart sample
-            let sample_chol = compute_cholesky(&sample).map_err(|_| {
-                StatsError::ComputationError("Failed to compute Cholesky decomposition".to_string())
-            })?;
-
-            // Compute the inverse
-            let inv_sample = compute_inverse_from_cholesky(&sample_chol).map_err(|_| {
-                StatsError::ComputationError("Failed to compute matrix inverse".to_string())
-            })?;
-
-            inv_wishart_samples.push(inv_sample);
+        for _ in 0..size {
+            let mut c = self.scale_chol.clone();
+            for j in 0..self.dim {
+                let row: Vec<f64> = (0..j).map(|_| normal.sample(&mut rng)).collect();
+                let diagonal: f64 = chi_squared[j].sample(&mut rng);
+                for i in 0..self.dim {
+                    let known: f64 = row.iter().enumerate().map(|(k, a)| c[[i, k]] * a).sum();
+                    c[[i, j]] = (c[[i, j]] - known) / diagonal.sqrt();
+                }
+            }
+            let sample = c.dot(&c.t());
+            if !sample.iter().all(|x| x.is_finite()) {
+                return Err(computation_error("A sample is not representable"));
+            }
+            inv_wishart_samples.push(sample);
         }
 
         Ok(inv_wishart_samples)
@@ -355,7 +364,7 @@ impl InverseWishart {
 /// # Arguments
 ///
 /// * `scale` - Scale matrix (p x p, symmetric positive-definite)
-/// * `df` - Degrees of freedom (must be greater than dimension + 1)
+/// * `df` - Degrees of freedom (must be greater than dimension - 1)
 ///
 /// # Returns
 ///
@@ -421,7 +430,9 @@ mod tests {
 
         // Degrees of freedom too small
         let scale = array![[1.0, 0.0], [0.0, 1.0]];
-        assert!(InverseWishart::new(scale.clone(), 3.0).is_err()); // df <= dim + 1
+        for df in [1.0, 0.5, f64::NAN, f64::INFINITY] {
+            assert!(InverseWishart::new(scale.clone(), df).is_err());
+        }
 
         // Non-positive definite scale matrix
         let non_pd_scale = array![[1.0, 2.0], [2.0, 1.0]]; // Not positive definite
@@ -586,6 +597,8 @@ mod tests {
         for (scale, x, df, want) in [
             (array![[2.0]], array![[3.0]], 2.5, -2.706939146414767),
             (s2.clone(), x2.clone(), 7.0, -13.627217914435733),
+            (s2.clone(), x2.clone(), 1.25, -7.4526320166116934),
+            (s3.clone(), x3.clone(), 2.5, -18.077656836094966),
             (s2, x2, 3.5, -7.4960771501109106),
             (s3, x3, 5.25, -24.075551186820498),
             (scale4(), point4(), 6.75, -44.175437184334826),
@@ -616,6 +629,24 @@ mod tests {
         let expected = scale / 27.0;
         for (got, want) in mean.iter().zip(expected.iter()) {
             assert!((got - want).abs() < 0.15, "got {got}, want {want}");
+        }
+    }
+
+    /// Between p - 1 and p + 1 the law exists but its mean does not
+    #[test]
+    fn inverse_wishart_without_mean() {
+        let scale = array![[2.0, 0.5], [0.5, 1.0]];
+        for df in [1.25, 3.0] {
+            let dist = InverseWishart::new(scale.clone(), df).expect("valid");
+            assert!(dist.mean().is_err());
+            assert_relative_eq!(dist.mode()[[0, 0]], 2.0 / (df + 3.0), epsilon = 1e-15);
+            // Ψ₁₁ / X₁₁ has the chi-squared distribution with df - p + 1 degrees of freedom
+            let n = 4000;
+            let samples = dist.rvs(n).expect("samples");
+            let mean = samples.iter().map(|x| 2.0 / x[[0, 0]]).sum::<f64>() / n as f64;
+            let want = df - 1.0;
+            let error = (2.0 * want / n as f64).sqrt();
+            assert!((mean - want).abs() < 5.0 * error, "df={df}: {mean}");
         }
     }
 }
