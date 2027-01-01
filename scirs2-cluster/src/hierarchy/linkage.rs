@@ -7,343 +7,140 @@ use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::Debug;
 
 use crate::error::{ClusteringError, Result};
-use crate::hierarchy::{coords_to_condensed_index, LinkageMethod};
+use crate::hierarchy::{lance_williams_ward_update, LinkageMethod};
 
-/// Structure to represent a cluster
-#[derive(Debug)]
-pub(crate) struct Cluster {
-    /// Number of observations in the cluster
-    pub size: usize,
-
-    /// Indices of observations in the cluster
-    pub members: Vec<usize>,
-    // Commented out unused fields to avoid warnings
-    // /// Unique ID for the cluster (not needed after refactoring)
-    // pub id: usize,
-    // /// Centroid of the cluster (for centroid-based methods)
-    // pub centroid: Option<Array1<F>>,
-}
-
-/// Main hierarchical clustering algorithm
+/// Agglomerative clustering of observations given by their condensed distance matrix
+///
+/// After each merge the distances to the new cluster follow from those to its two parts by the
+/// recurrence of Lance and Williams (A General Theory of Classificatory Sorting Strategies,
+/// 1967). `Ward`, `Centroid` and `Median` presuppose Euclidean distances.
 pub(crate) fn hierarchical_clustering<F: Float + FromPrimitive + Debug + PartialOrd>(
     distances: &Array1<F>,
     n_samples: usize,
     method: LinkageMethod,
 ) -> Result<Array2<F>> {
-    // Initialize clusters (each observation starts in its own cluster)
-    let mut clusters: Vec<Cluster> = (0..n_samples)
-        .map(|i| Cluster {
-            size: 1,
-            members: vec![i],
-        })
-        .collect();
-
-    // The linkage matrix format: [cluster1, cluster2, distance, size]
-    let mut linkage_matrix = Array2::zeros((n_samples - 1, 4));
-
-    // Initialize active clusters (all clusters are initially active)
-    let mut activeclusters: Vec<usize> = (0..n_samples).collect();
-
-    // For method-specific calculations
-    let mut centroids: Option<Array2<F>> = None;
-    if matches!(method, LinkageMethod::Centroid | LinkageMethod::Median) {
-        // Need to maintain centroids for these methods
-        centroids = Some(Array2::from_elem(
-            (2 * n_samples - 1, distances.len()),
-            F::zero(),
+    if n_samples < 2 || distances.len() != n_samples * (n_samples - 1) / 2 {
+        return Err(ClusteringError::InvalidInput(format!(
+            "{} distances do not belong to {n_samples} observations",
+            distances.len()
+        )));
+    }
+    if distances.iter().any(|d| !d.is_finite()) {
+        return Err(ClusteringError::InvalidInput(
+            "Distances between observations must be finite".into(),
         ));
     }
 
-    // Main loop - merge clusters until only one remains
-    for i in 0..(n_samples - 1) {
-        // Find the two closest clusters
-        let (cluster1_idx, cluster2_idx, min_dist) = find_closestclusters(
-            &activeclusters,
-            &clusters,
-            distances,
-            method,
-            centroids.as_ref(),
-            n_samples,
-        )?;
+    let to_float = |value: usize| {
+        F::from_usize(value).ok_or_else(|| {
+            ClusteringError::ComputationError(format!("{value} is out of range of the float type"))
+        })
+    };
+    let index = |i: usize, j: usize| {
+        let (i, j) = if i < j { (i, j) } else { (j, i) };
+        n_samples * i - i * (i + 1) / 2 + j - i - 1
+    };
+    let mut distances = distances.to_vec();
 
-        // Get the actual cluster indices (original indices, not positions in activeclusters)
-        let cluster1 = activeclusters[cluster1_idx];
-        let cluster2 = activeclusters[cluster2_idx];
+    // Each slot holds a cluster as (number in the linkage matrix, size) until it is merged away
+    let mut clusters: Vec<Option<(usize, usize)>> = (0..n_samples).map(|i| Some((i, 1))).collect();
 
-        // Ensure cluster1 < cluster2 for consistency
-        let (cluster1, cluster2) = if cluster1 < cluster2 {
-            (cluster1, cluster2)
-        } else {
-            (cluster2, cluster1)
+    // The closest active slot behind each slot
+    let closest_behind = |i: usize, clusters: &[Option<(usize, usize)>], distances: &[F]| {
+        (i + 1..n_samples)
+            .filter(|&j| clusters[j].is_some())
+            .map(|j| (j, distances[index(i, j)]))
+            .reduce(|best, next| if next.1 < best.1 { next } else { best })
+    };
+    let mut closest: Vec<Option<(usize, F)>> = (0..n_samples)
+        .map(|i| closest_behind(i, &clusters, &distances))
+        .collect();
+
+    let mut linkage_matrix = Array2::zeros((n_samples - 1, 4));
+    for step in 0..n_samples - 1 {
+        let (i, j, distance) = (0..n_samples)
+            .filter_map(|i| closest[i].map(|(j, distance)| (i, j, distance)))
+            .reduce(|best, next| if next.2 < best.2 { next } else { best })
+            .ok_or_else(|| {
+                ClusteringError::ComputationError(
+                    "Could not find minimum distance between clusters".into(),
+                )
+            })?;
+        let (Some((number_i, size_i)), Some((number_j, size_j))) = (clusters[i], clusters[j])
+        else {
+            return Err(ClusteringError::ComputationError(
+                "Merged clusters must be active".into(),
+            ));
         };
 
-        // Create a new cluster by merging the two closest clusters
-        let new_cluster_id = n_samples + i;
-        let mut new_members = clusters[cluster1].members.clone();
-        new_members.extend(clusters[cluster2].members.clone());
+        linkage_matrix[[step, 0]] = to_float(number_i.min(number_j))?;
+        linkage_matrix[[step, 1]] = to_float(number_i.max(number_j))?;
+        linkage_matrix[[step, 2]] = distance;
+        linkage_matrix[[step, 3]] = to_float(size_i + size_j)?;
 
-        let new_cluster = Cluster {
-            size: clusters[cluster1].size + clusters[cluster2].size,
-            members: new_members,
-        };
-
-        // Update centroids if needed
-        if let Some(ref mut cents) = centroids {
-            update_centroid(cents, method, n_samples, new_cluster_id);
+        // The new cluster takes the slot of the second one
+        clusters[i] = None;
+        clusters[j] = Some((n_samples + step, size_i + size_j));
+        closest[i] = None;
+        for k in 0..n_samples {
+            if k == j {
+                continue;
+            }
+            if let Some((_, size_k)) = clusters[k] {
+                distances[index(j, k)] = merged_distance(
+                    method,
+                    (distances[index(i, k)], distances[index(j, k)], distance),
+                    (size_i, size_j, size_k),
+                    to_float,
+                )?;
+            }
         }
 
-        // Add the new cluster
-        clusters.push(new_cluster);
-
-        // Remove the merged clusters and add the new one
-        activeclusters.remove(cluster1_idx.max(cluster2_idx));
-        activeclusters.remove(cluster1_idx.min(cluster2_idx));
-        activeclusters.push(new_cluster_id);
-
-        // Update the linkage matrix
-        // [cluster1, cluster2, distance, size]
-        linkage_matrix[[i, 0]] = F::from_usize(cluster1).expect("Operation failed");
-        linkage_matrix[[i, 1]] = F::from_usize(cluster2).expect("Operation failed");
-        linkage_matrix[[i, 2]] = min_dist;
-        linkage_matrix[[i, 3]] =
-            F::from_usize(clusters[new_cluster_id].size).expect("Operation failed");
+        closest[j] = closest_behind(j, &clusters, &distances);
+        for k in 0..j {
+            if clusters[k].is_none() {
+                continue;
+            }
+            let to_new = distances[index(k, j)];
+            match closest[k] {
+                Some((slot, _)) if slot == i || slot == j => {
+                    closest[k] = closest_behind(k, &clusters, &distances);
+                }
+                Some((_, best)) if best <= to_new => {}
+                _ => closest[k] = Some((j, to_new)),
+            }
+        }
     }
 
     Ok(linkage_matrix)
 }
 
-/// Finds the two closest clusters based on the given linkage method
-#[allow(dead_code)]
-fn find_closestclusters<F: Float + FromPrimitive + Debug + PartialOrd>(
-    activeclusters: &[usize],
-    clusters: &[Cluster],
-    distances: &Array1<F>,
+/// Distance from the union of clusters i and j to cluster k
+///
+/// `distances` are those between i and k, j and k, and i and j.
+fn merged_distance<F: Float + FromPrimitive>(
     method: LinkageMethod,
-    centroids: Option<&Array2<F>>,
-    n_samples: usize,
-) -> Result<(usize, usize, F)> {
-    let mut min_dist = F::infinity();
-    let mut min_i = 0;
-    let mut min_j = 0;
-
-    // Loop through all pairs of active clusters
-    for (i, &cluster_i) in activeclusters.iter().enumerate() {
-        for (j, &cluster_j) in activeclusters.iter().enumerate() {
-            if i >= j {
-                continue; // Only need to check each pair once
-            }
-
-            // Calculate distance between clusters based on the linkage method
-            let dist = match method {
-                LinkageMethod::Single => single_linkage(
-                    &clusters[cluster_i],
-                    &clusters[cluster_j],
-                    distances,
-                    n_samples,
-                )?,
-                LinkageMethod::Complete => complete_linkage(
-                    &clusters[cluster_i],
-                    &clusters[cluster_j],
-                    distances,
-                    n_samples,
-                )?,
-                LinkageMethod::Average => average_linkage(
-                    &clusters[cluster_i],
-                    &clusters[cluster_j],
-                    distances,
-                    n_samples,
-                )?,
-                LinkageMethod::Ward => ward_linkage(
-                    &clusters[cluster_i],
-                    &clusters[cluster_j],
-                    distances,
-                    n_samples,
-                )?,
-                LinkageMethod::Centroid => {
-                    centroid_linkage(cluster_i, cluster_j, centroids.expect("Operation failed"))
-                }
-                LinkageMethod::Median => {
-                    median_linkage(cluster_i, cluster_j, centroids.expect("Operation failed"))
-                }
-                LinkageMethod::Weighted => weighted_linkage(
-                    &clusters[cluster_i],
-                    &clusters[cluster_j],
-                    distances,
-                    n_samples,
-                )?,
-            };
-
-            // Update minimum distance
-            if dist < min_dist {
-                min_dist = dist;
-                min_i = i;
-                min_j = j;
-            }
-        }
-    }
-
-    if min_dist == F::infinity() {
-        return Err(ClusteringError::ComputationError(
-            "Could not find minimum distance between clusters".into(),
-        ));
-    }
-
-    Ok((min_i, min_j, min_dist))
-}
-
-/// Single linkage: minimum distance between any two points in the clusters
-pub(crate) fn single_linkage<F: Float + PartialOrd>(
-    cluster1: &Cluster,
-    cluster2: &Cluster,
-    distances: &Array1<F>,
-    n_samples: usize,
+    (ik, jk, ij): (F, F, F),
+    (size_i, size_j, size_k): (usize, usize, usize),
+    to_float: impl Fn(usize) -> Result<F>,
 ) -> Result<F> {
-    let mut min_dist = F::infinity();
+    let half = F::one() / (F::one() + F::one());
+    let share_i = to_float(size_i)? / to_float(size_i + size_j)?;
+    let share_j = to_float(size_j)? / to_float(size_i + size_j)?;
 
-    for &i in &cluster1.members {
-        for &j in &cluster2.members {
-            // Get the distance between observations i and j from the condensed matrix
-            let (min_idx, max_idx) = if i < j { (i, j) } else { (j, i) };
-            let idx = coords_to_condensed_index(n_samples, min_idx, max_idx)?;
-            let dist = distances[idx];
+    // Squared distance from k to the point that divides the line between the centres
+    let to_point_between = |weight_i: F, weight_j: F| {
+        let squared = weight_i * ik * ik + weight_j * jk * jk - weight_i * weight_j * ij * ij;
+        squared.max(F::zero()).sqrt()
+    };
 
-            if dist < min_dist {
-                min_dist = dist;
-            }
-        }
-    }
-
-    Ok(min_dist)
-}
-
-/// Complete linkage: maximum distance between any two points in the clusters
-pub(crate) fn complete_linkage<F: Float + PartialOrd>(
-    cluster1: &Cluster,
-    cluster2: &Cluster,
-    distances: &Array1<F>,
-    n_samples: usize,
-) -> Result<F> {
-    let mut max_dist = F::neg_infinity();
-
-    for &i in &cluster1.members {
-        for &j in &cluster2.members {
-            // Get the distance between observations i and j from the condensed matrix
-            let (min_idx, max_idx) = if i < j { (i, j) } else { (j, i) };
-            let idx = coords_to_condensed_index(n_samples, min_idx, max_idx)?;
-            let dist = distances[idx];
-
-            if dist > max_dist {
-                max_dist = dist;
-            }
-        }
-    }
-
-    Ok(max_dist)
-}
-
-/// Average linkage: average distance between all pairs of points in the clusters
-pub(crate) fn average_linkage<F: Float + FromPrimitive>(
-    cluster1: &Cluster,
-    cluster2: &Cluster,
-    distances: &Array1<F>,
-    n_samples: usize,
-) -> Result<F> {
-    let mut sum_dist = F::zero();
-    let mut count = 0;
-
-    for &i in &cluster1.members {
-        for &j in &cluster2.members {
-            // Get the distance between observations i and j from the condensed matrix
-            let (min_idx, max_idx) = if i < j { (i, j) } else { (j, i) };
-            let idx = coords_to_condensed_index(n_samples, min_idx, max_idx)?;
-            sum_dist = sum_dist + distances[idx];
-            count += 1;
-        }
-    }
-
-    Ok(sum_dist / F::from_usize(count).expect("Operation failed"))
-}
-
-/// Ward's linkage: minimizes the increase in variance when merging clusters
-pub(crate) fn ward_linkage<F: Float + FromPrimitive>(
-    cluster1: &Cluster,
-    cluster2: &Cluster,
-    distances: &Array1<F>,
-    n_samples: usize,
-) -> Result<F> {
-    // For Ward's method, we need to calculate the increase in variance
-    // This is proportional to the distance between centroids weighted by the size of clusters
-
-    let size1 = F::from_usize(cluster1.size).expect("Operation failed");
-    let size2 = F::from_usize(cluster2.size).expect("Operation failed");
-
-    // Find the squared distance between the centroids
-    // For simplicity, we'll calculate it based on the original distances
-
-    let mut sum_dist = F::zero();
-
-    for &i in &cluster1.members {
-        for &j in &cluster2.members {
-            let (min_idx, max_idx) = if i < j { (i, j) } else { (j, i) };
-            let idx = coords_to_condensed_index(n_samples, min_idx, max_idx)?;
-            let dist = distances[idx];
-            sum_dist = sum_dist + dist * dist;
-        }
-    }
-
-    let avg_dist_sq = sum_dist / (size1 * size2);
-
-    // Ward's formula: sqrt[(n_i * n_j) / (n_i + n_j)] * d(i,j)
-    let factor = (size1 * size2) / (size1 + size2);
-    Ok((factor * avg_dist_sq).sqrt())
-}
-
-/// Centroid linkage: distance between cluster centroids
-pub(crate) fn centroid_linkage<F: Float>(
-    cluster1: usize,
-    cluster2: usize,
-    centroids: &Array2<F>,
-) -> F {
-    // For the centroid method, we simply return the distance between centroids
-    // which is pre-computed and stored in the centroids matrix
-    centroids[[cluster1, cluster2]]
-}
-
-/// Median linkage: uses weighted centroids
-pub(crate) fn median_linkage<F: Float>(
-    cluster1: usize,
-    cluster2: usize,
-    centroids: &Array2<F>,
-) -> F {
-    // Similar to centroid method, but with different centroid update rule
-    centroids[[cluster1, cluster2]]
-}
-
-/// Weighted average linkage: weights by cluster size
-pub(crate) fn weighted_linkage<F: Float + FromPrimitive>(
-    cluster1: &Cluster,
-    cluster2: &Cluster,
-    distances: &Array1<F>,
-    n_samples: usize,
-) -> Result<F> {
-    // Weighted average gives equal weights to each cluster regardless of size
-    average_linkage(cluster1, cluster2, distances, n_samples)
-}
-
-/// Updates the centroid for centroid-based methods
-pub(crate) fn update_centroid<F: Float + FromPrimitive>(
-    centroids: &mut Array2<F>,
-    _method: LinkageMethod,
-    n_samples: usize,
-    new_cluster_id: usize,
-) {
-    // This is a simplified placeholder. For a complete implementation,
-    // we would need to store actual centroids and update them.
-
-    // In a real implementation:
-    // 1. For centroid _method: new_centroid = (n1*c1 + n2*c2)/(n1 + n2)
-    // 2. For median _method: new_centroid = (c1 + c2)/2
-
-    // For now, we'll just set a dummy value to satisfy the type system
-    centroids[[new_cluster_id, 0]] = F::one();
+    Ok(match method {
+        LinkageMethod::Single => ik.min(jk),
+        LinkageMethod::Complete => ik.max(jk),
+        LinkageMethod::Average => share_i * ik + share_j * jk,
+        LinkageMethod::Weighted => half * (ik + jk),
+        LinkageMethod::Ward => lance_williams_ward_update(ik, jk, ij, size_i, size_j, size_k),
+        LinkageMethod::Centroid => to_point_between(share_i, share_j),
+        LinkageMethod::Median => to_point_between(half, half),
+    })
 }

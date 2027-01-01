@@ -30,7 +30,7 @@
 //! println!("Cluster assignments: {:?}", labels);
 //! ```
 
-use scirs2_core::ndarray::{Array1, Array2, ArrayView2};
+use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::Debug;
 
@@ -93,10 +93,10 @@ pub enum LinkageMethod {
     /// Centroid method (distance between cluster centroids)
     Centroid,
 
-    /// Median method (uses weighted centroids)
+    /// Median method (the centre of a cluster is halfway between those of its two parts)
     Median,
 
-    /// Weighted average (weights by cluster size)
+    /// Weighted average (both parts of a cluster count the same, whatever their sizes)
     Weighted,
 }
 
@@ -135,118 +135,130 @@ pub enum ClusterCriterion {
 /// Computes distances between observations
 #[allow(dead_code)]
 fn compute_distances<F: Float + FromPrimitive>(data: ArrayView2<F>, metric: Metric) -> Array1<F> {
-    let n_samples = data.shape()[0];
-    let n_features = data.shape()[1];
+    let n_samples = data.nrows();
+    (0..n_samples)
+        .flat_map(|i| (i + 1..n_samples).map(move |j| (i, j)))
+        .map(|(i, j)| distance_between(data.row(i), data.row(j), metric))
+        .collect()
+}
 
-    // For n samples, we need n*(n-1)/2 distances (condensed distance matrix)
-    let num_distances = n_samples * (n_samples - 1) / 2;
-    let mut distances = Array1::zeros(num_distances);
-
-    let mut idx = 0;
-    for i in 0..n_samples {
-        for j in (i + 1)..n_samples {
-            let dist = match metric {
-                Metric::Euclidean => {
-                    // Euclidean distance
-                    let mut sum = F::zero();
-                    for k in 0..n_features {
-                        let diff = data[[i, k]] - data[[j, k]];
-                        sum = sum + diff * diff;
-                    }
-                    sum.sqrt()
+/// Distance between two observations
+fn distance_between<F: Float + FromPrimitive>(
+    a: ArrayView1<F>,
+    b: ArrayView1<F>,
+    metric: Metric,
+) -> F {
+    let n_features = a.len();
+    match metric {
+        Metric::Euclidean => {
+            // Euclidean distance
+            let mut sum = F::zero();
+            for k in 0..n_features {
+                let diff = a[k] - b[k];
+                sum = sum + diff * diff;
+            }
+            sum.sqrt()
+        }
+        Metric::Manhattan => {
+            // Manhattan distance
+            let mut sum = F::zero();
+            for k in 0..n_features {
+                let diff = (a[k] - b[k]).abs();
+                sum = sum + diff;
+            }
+            sum
+        }
+        Metric::Chebyshev => {
+            // Chebyshev distance
+            let mut max_diff = F::zero();
+            for k in 0..n_features {
+                let diff = (a[k] - b[k]).abs();
+                if diff > max_diff {
+                    max_diff = diff;
                 }
-                Metric::Manhattan => {
-                    // Manhattan distance
-                    let mut sum = F::zero();
-                    for k in 0..n_features {
-                        let diff = (data[[i, k]] - data[[j, k]]).abs();
-                        sum = sum + diff;
-                    }
-                    sum
-                }
-                Metric::Chebyshev => {
-                    // Chebyshev distance
-                    let mut max_diff = F::zero();
-                    for k in 0..n_features {
-                        let diff = (data[[i, k]] - data[[j, k]]).abs();
-                        if diff > max_diff {
-                            max_diff = diff;
-                        }
-                    }
-                    max_diff
-                }
-                Metric::Cosine => {
-                    // Cosine distance
-                    // Formula: 1 - cosine similarity
-                    let mut dot_product = F::zero();
-                    let mut norm_i = F::zero();
-                    let mut norm_j = F::zero();
+            }
+            max_diff
+        }
+        Metric::Cosine => {
+            // Cosine distance
+            // Formula: 1 - cosine similarity
+            let mut dot_product = F::zero();
+            let mut norm_i = F::zero();
+            let mut norm_j = F::zero();
 
-                    for k in 0..n_features {
-                        let val_i = data[[i, k]];
-                        let val_j = data[[j, k]];
+            for k in 0..n_features {
+                let val_i = a[k];
+                let val_j = b[k];
 
-                        dot_product = dot_product + val_i * val_j;
-                        norm_i = norm_i + val_i * val_i;
-                        norm_j = norm_j + val_j * val_j;
-                    }
+                dot_product = dot_product + val_i * val_j;
+                norm_i = norm_i + val_i * val_i;
+                norm_j = norm_j + val_j * val_j;
+            }
 
-                    let norm_product = (norm_i * norm_j).sqrt();
+            let norm_product = (norm_i * norm_j).sqrt();
 
-                    if norm_product < F::from_f64(1e-10).expect("Operation failed") {
-                        // If either vector is zero, distance is 1
-                        F::one()
-                    } else {
-                        F::one() - (dot_product / norm_product)
-                    }
-                }
-                Metric::Correlation => {
-                    // Correlation distance
-                    // Formula: 1 - correlation coefficient
+            if norm_product < F::from_f64(1e-10).expect("Operation failed") {
+                // If either vector is zero, distance is 1
+                F::one()
+            } else {
+                F::one() - (dot_product / norm_product)
+            }
+        }
+        Metric::Correlation => {
+            // Correlation distance
+            // Formula: 1 - correlation coefficient
 
-                    // Compute means for both vectors
-                    let mut mean_i = F::zero();
-                    let mut mean_j = F::zero();
+            // Compute means for both vectors
+            let mut mean_i = F::zero();
+            let mut mean_j = F::zero();
 
-                    for k in 0..n_features {
-                        mean_i = mean_i + data[[i, k]];
-                        mean_j = mean_j + data[[j, k]];
-                    }
+            for k in 0..n_features {
+                mean_i = mean_i + a[k];
+                mean_j = mean_j + b[k];
+            }
 
-                    mean_i = mean_i / F::from_usize(n_features).expect("Operation failed");
-                    mean_j = mean_j / F::from_usize(n_features).expect("Operation failed");
+            mean_i = mean_i / F::from_usize(n_features).expect("Operation failed");
+            mean_j = mean_j / F::from_usize(n_features).expect("Operation failed");
 
-                    // Compute correlation coefficient
-                    let mut numerator = F::zero();
-                    let mut denom_i = F::zero();
-                    let mut denom_j = F::zero();
+            // Compute correlation coefficient
+            let mut numerator = F::zero();
+            let mut denom_i = F::zero();
+            let mut denom_j = F::zero();
 
-                    for k in 0..n_features {
-                        let diff_i = data[[i, k]] - mean_i;
-                        let diff_j = data[[j, k]] - mean_j;
+            for k in 0..n_features {
+                let diff_i = a[k] - mean_i;
+                let diff_j = b[k] - mean_j;
 
-                        numerator = numerator + diff_i * diff_j;
-                        denom_i = denom_i + diff_i * diff_i;
-                        denom_j = denom_j + diff_j * diff_j;
-                    }
+                numerator = numerator + diff_i * diff_j;
+                denom_i = denom_i + diff_i * diff_i;
+                denom_j = denom_j + diff_j * diff_j;
+            }
 
-                    let denom = (denom_i * denom_j).sqrt();
+            let denom = (denom_i * denom_j).sqrt();
 
-                    if denom < F::from_f64(1e-10).expect("Operation failed") {
-                        // If vectors are constant, distance is 0
-                        F::zero()
-                    } else {
-                        F::one() - (numerator / denom)
-                    }
-                }
-            };
-
-            distances[idx] = dist;
-            idx += 1;
+            if denom < F::from_f64(1e-10).expect("Operation failed") {
+                // If vectors are constant, distance is 0
+                F::zero()
+            } else {
+                F::one() - (numerator / denom)
+            }
         }
     }
+}
 
-    distances
+/// The methods that work with centres of clusters know distances between observations only as
+/// Euclidean ones
+fn check_metric(method: LinkageMethod, metric: Metric) -> Result<()> {
+    let needs_euclidean = matches!(
+        method,
+        LinkageMethod::Ward | LinkageMethod::Centroid | LinkageMethod::Median
+    );
+    if needs_euclidean && metric != Metric::Euclidean {
+        return Err(ClusteringError::InvalidInput(format!(
+            "{method:?} linkage is defined for the Euclidean metric only, got {metric:?}"
+        )));
+    }
+    Ok(())
 }
 
 /// Converts a condensed distance matrix index to (i, j) coordinates
@@ -301,7 +313,7 @@ pub fn coords_to_condensed_index(n: usize, i: usize, j: usize) -> Result<usize> 
 ///
 /// * `data` - The input data as a 2D array (n_samples x n_features)
 /// * `method` - The linkage method to use
-/// * `metric` - The distance metric to use
+/// * `metric` - The distance metric to use; `Ward`, `Centroid` and `Median` need `Euclidean`
 ///
 /// # Returns
 ///
@@ -335,6 +347,8 @@ pub fn linkage<
         eprintln!("Warning: Performing hierarchical clustering on {n_samples} samples. This may be slow and memory-intensive.");
     }
 
+    check_metric(method, metric)?;
+
     // Use optimized Ward's method if requested
     if method == LinkageMethod::Ward {
         return optimized_ward::optimized_ward_linkage(data, metric);
@@ -349,14 +363,14 @@ pub fn linkage<
 
 /// Performs parallel hierarchical clustering using the specified linkage method
 ///
-/// This function uses parallelization to speed up the clustering process,
-/// particularly beneficial for large datasets and computationally intensive linkage methods.
+/// The distances between the observations are computed in parallel. The result is the one of
+/// [`linkage`].
 ///
 /// # Arguments
 ///
 /// * `data` - The input data as a 2D array (n_samples x n_features)
 /// * `method` - The linkage method to use
-/// * `metric` - The distance metric to use
+/// * `metric` - The distance metric to use; `Ward`, `Centroid` and `Median` need `Euclidean`
 ///
 /// # Returns
 ///
@@ -413,16 +427,18 @@ pub fn parallel_linkage<
         eprintln!("Warning: Performing parallel hierarchical clustering on {n_samples} samples. This may still be slow for very large datasets.");
     }
 
+    check_metric(method, metric)?;
+
     // Use optimized Ward's method if requested (already parallel-optimized)
     if method == LinkageMethod::Ward {
         return optimized_ward::optimized_ward_linkage(data, metric);
     }
 
     // Calculate distances between observations
-    let distances = compute_distances(data, metric);
+    let distances = parallel_linkage::parallel_distances(data, metric);
 
-    // Run the parallel clustering
-    parallel_linkage::parallel_hierarchical_clustering(&distances, n_samples, method)
+    // Run the clustering
+    linkage::hierarchical_clustering(&distances, n_samples, method)
 }
 
 /// Forms flat clusters from a hierarchical clustering result

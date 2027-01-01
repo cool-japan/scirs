@@ -101,16 +101,15 @@ impl<F: Float + FromPrimitive + ScalarOperand + 'static> WardCluster<F> {
         let n2 = F::from(other.size).expect("Failed to convert to float");
         let n_total = n1 + n2;
 
-        // Calculate the increase in within-cluster sum of squares
-        // Ward's formula: ESS = n1*n2/(n1+n2) * ||c1 - c2||^2
-        // where c1, c2 are the centroids
+        // The sum of squares within the clusters grows by n1*n2/(n1+n2) * ||c1 - c2||^2, where
+        // c1, c2 are the centroids. Twice that is the squared distance for two single points.
 
         let centroid1 = self.centroid();
         let centroid2 = other.centroid();
         let diff = &centroid1 - &centroid2;
         let dist_sq = diff.dot(&diff);
 
-        let ward_dist = (n1 * n2 / n_total) * dist_sq;
+        let ward_dist = (F::one() + F::one()) * (n1 * n2 / n_total) * dist_sq;
         ward_dist.sqrt()
     }
 }
