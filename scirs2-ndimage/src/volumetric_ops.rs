@@ -33,8 +33,8 @@
 //! * Foley et al., "Computer Graphics: Principles and Practice", 2nd ed.
 //! * Gonzalez & Woods, "Digital Image Processing", 3rd ed.
 
-use crate::filters::BorderMode;
 use crate::error::{NdimageError, NdimageResult};
+use crate::filters::BorderMode;
 use scirs2_core::ndarray::{Array2, Array3};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1116,9 +1116,8 @@ mod tests {
             .expect("pad3d reflect");
         let planes = [1, 1, 0, 0, 1, 1, 0, 0, 1];
         let columns = [0, 0, 1, 2, 2, 1];
-        let expected = Array3::from_shape_fn((9, 1, 6), |(z, _, x)| {
-            (10 * planes[z] + columns[x]) as f64
-        });
+        let expected =
+            Array3::from_shape_fn((9, 1, 6), |(z, _, x)| (10 * planes[z] + columns[x]) as f64);
         assert_eq!(padded, expected);
     }
 }

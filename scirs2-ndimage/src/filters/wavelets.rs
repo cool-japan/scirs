@@ -4,11 +4,13 @@
 //! operations for image processing. Wavelets are particularly useful for
 //! denoising, compression, and multi-scale analysis.
 
-use scirs2_core::ndarray::{s, Array1, Array2, ArrayView1, ArrayView2};
-use scirs2_core::numeric::{Float, FromPrimitive, Zero};
+use scirs2_core::ndarray::{s, Array1, Array2, ArrayView1, ArrayView2, Axis, Dimension};
+use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::Debug;
 
 use crate::error::{NdimageError, NdimageResult};
+use crate::filters::border::correlate_axis;
+use crate::filters::wavelet_tables::{BIORTHOGONAL, COIFLETS, DAUBECHIES};
 use crate::filters::BorderMode;
 use crate::utils::safe_f64_to_float;
 
@@ -18,9 +20,9 @@ pub enum WaveletFamily {
     /// Daubechies wavelets
     Daubechies(usize), // Number of vanishing moments
     /// Biorthogonal wavelets
-    Biorthogonal(usize, usize), // (reconstruction, decomposition) filter lengths
+    Biorthogonal(usize, usize), // Orders of the splines: (reconstruction, decomposition)
     /// Coiflets
-    Coiflets(usize),
+    Coiflets(usize), // Number of vanishing moments: 2, 4, 6, 8 or 10
     /// Haar wavelet (simplest case)
     Haar,
 }
@@ -54,593 +56,121 @@ where
 
     /// Haar wavelet coefficients
     fn haar() -> NdimageResult<Self> {
-        let sqrt2_inv = safe_f64_to_float::<T>(1.0 / std::f64::consts::SQRT_2)?;
-
-        Ok(Self {
-            low_dec: vec![sqrt2_inv, sqrt2_inv],
-            high_dec: vec![sqrt2_inv, -sqrt2_inv],
-            low_rec: vec![sqrt2_inv, sqrt2_inv],
-            high_rec: vec![-sqrt2_inv, sqrt2_inv],
-        })
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        Self::from_f64([&[s, s], &[-s, s], &[s, s], &[s, -s]])
     }
 
     /// Daubechies wavelet coefficients
     fn daubechies(n: usize) -> NdimageResult<Self> {
-        if n == 1 {
-            return Self::haar();
+        match n {
+            1 => Self::haar(),
+            2..=15 => Self::orthogonal(DAUBECHIES[n - 1]),
+            _ => Err(NdimageError::NotImplementedError(format!(
+                "Daubechies wavelet with {n} vanishing moments not implemented. Supported: 1-15"
+            ))),
         }
-
-        if n > 15 {
-            return Err(NdimageError::InvalidInput(
-                "Daubechies wavelets with more than 15 vanishing moments not supported".into(),
-            ));
-        }
-
-        // Pre-computed Daubechies coefficients for common cases
-        let coeffs = match n {
-            2 => vec![
-                safe_f64_to_float::<T>(0.48296291314469025)?,
-                safe_f64_to_float::<T>(0.8365163037378079)?,
-                safe_f64_to_float::<T>(0.22414386804185735)?,
-                safe_f64_to_float::<T>(-0.12940952255092145)?,
-            ],
-            3 => vec![
-                safe_f64_to_float::<T>(0.3326705529509569)?,
-                safe_f64_to_float::<T>(0.8068915093133388)?,
-                safe_f64_to_float::<T>(0.4598775021193313)?,
-                safe_f64_to_float::<T>(-0.13501102001039084)?,
-                safe_f64_to_float::<T>(-0.08544127388224149)?,
-                safe_f64_to_float::<T>(0.035226291882100656)?,
-            ],
-            4 => vec![
-                safe_f64_to_float::<T>(0.23037781330885523)?,
-                safe_f64_to_float::<T>(0.7148465705525415)?,
-                safe_f64_to_float::<T>(0.6308807679295904)?,
-                safe_f64_to_float::<T>(-0.02798376941698385)?,
-                safe_f64_to_float::<T>(-0.18703481171888114)?,
-                safe_f64_to_float::<T>(0.030841381835986965)?,
-                safe_f64_to_float::<T>(0.032883011666982945)?,
-                safe_f64_to_float::<T>(-0.010597401784997278)?,
-            ],
-            5 => vec![
-                safe_f64_to_float::<T>(0.1601023979741929)?,
-                safe_f64_to_float::<T>(0.6038292697971895)?,
-                safe_f64_to_float::<T>(0.7243085284385744)?,
-                safe_f64_to_float::<T>(0.13842814590110342)?,
-                safe_f64_to_float::<T>(-0.24229488706619015)?,
-                safe_f64_to_float::<T>(-0.03224486958502952)?,
-                safe_f64_to_float::<T>(0.07757149384006515)?,
-                safe_f64_to_float::<T>(-0.006241490213011705)?,
-                safe_f64_to_float::<T>(-0.012580751999015526)?,
-                safe_f64_to_float::<T>(0.003335725285001549)?,
-            ],
-            6 => vec![
-                safe_f64_to_float::<T>(0.11154074335008017)?,
-                safe_f64_to_float::<T>(0.4946238903983854)?,
-                safe_f64_to_float::<T>(0.7511339080210959)?,
-                safe_f64_to_float::<T>(0.3152503517092432)?,
-                safe_f64_to_float::<T>(-0.22626469396516913)?,
-                safe_f64_to_float::<T>(-0.12976686756709563)?,
-                safe_f64_to_float::<T>(0.09750160558707936)?,
-                safe_f64_to_float::<T>(0.02752286553001629)?,
-                safe_f64_to_float::<T>(-0.031582039318031156)?,
-                safe_f64_to_float::<T>(0.000553842201161602)?,
-                safe_f64_to_float::<T>(0.004777257511010651)?,
-                safe_f64_to_float::<T>(-0.001077301085308479)?,
-            ],
-            7 => vec![
-                safe_f64_to_float::<T>(0.07785205408506236)?,
-                safe_f64_to_float::<T>(0.39653931948230575)?,
-                safe_f64_to_float::<T>(0.7291320908465551)?,
-                safe_f64_to_float::<T>(0.4697822874053586)?,
-                safe_f64_to_float::<T>(-0.14390600392910627)?,
-                safe_f64_to_float::<T>(-0.22403618499416572)?,
-                safe_f64_to_float::<T>(0.07130921926705004)?,
-                safe_f64_to_float::<T>(0.08061434390295413)?,
-                safe_f64_to_float::<T>(-0.03802993693503463)?,
-                safe_f64_to_float::<T>(-0.01657454163101562)?,
-                safe_f64_to_float::<T>(0.012550998556013784)?,
-                safe_f64_to_float::<T>(-0.00042957797300470274)?,
-                safe_f64_to_float::<T>(-0.0018016407039998328)?,
-                safe_f64_to_float::<T>(0.0003537138000010399)?,
-            ],
-            8 => vec![
-                safe_f64_to_float::<T>(0.05441584224308161)?,
-                safe_f64_to_float::<T>(0.3128715909144659)?,
-                safe_f64_to_float::<T>(0.6756307362980128)?,
-                safe_f64_to_float::<T>(0.5853546836548691)?,
-                safe_f64_to_float::<T>(-0.015829105256023893)?,
-                safe_f64_to_float::<T>(-0.2840155429624281)?,
-                safe_f64_to_float::<T>(0.00047248457399797254)?,
-                safe_f64_to_float::<T>(0.128747426620186)?,
-                safe_f64_to_float::<T>(-0.017369301002022108)?,
-                safe_f64_to_float::<T>(-0.04408825393106472)?,
-                safe_f64_to_float::<T>(0.013981027917015516)?,
-                safe_f64_to_float::<T>(0.008746094047015655)?,
-                safe_f64_to_float::<T>(-0.004870352993451574)?,
-                safe_f64_to_float::<T>(-0.000391740373376096)?,
-                safe_f64_to_float::<T>(0.0006754494059985568)?,
-                safe_f64_to_float::<T>(-0.00011747678400228192)?,
-            ],
-            9 => vec![
-                safe_f64_to_float::<T>(0.03807794736316728)?,
-                safe_f64_to_float::<T>(0.24383467463766728)?,
-                safe_f64_to_float::<T>(0.6048231236767786)?,
-                safe_f64_to_float::<T>(0.6572880780366389)?,
-                safe_f64_to_float::<T>(0.13319738582208895)?,
-                safe_f64_to_float::<T>(-0.29327378327258685)?,
-                safe_f64_to_float::<T>(-0.09684078322087904)?,
-                safe_f64_to_float::<T>(0.14854074933476008)?,
-                safe_f64_to_float::<T>(0.030725681478322865)?,
-                safe_f64_to_float::<T>(-0.06763282905952446)?,
-                safe_f64_to_float::<T>(0.00047374508707894396)?,
-                safe_f64_to_float::<T>(0.022361662123515244)?,
-                safe_f64_to_float::<T>(-0.004723204757894831)?,
-                safe_f64_to_float::<T>(-0.004281503682463429)?,
-                safe_f64_to_float::<T>(0.0018476468829611268)?,
-                safe_f64_to_float::<T>(0.00023038576399541288)?,
-                safe_f64_to_float::<T>(-0.00025196318894271934)?,
-                safe_f64_to_float::<T>(0.000039347319995026124)?,
-            ],
-            10 => vec![
-                safe_f64_to_float::<T>(0.026670057900950818)?,
-                safe_f64_to_float::<T>(0.18817680007762133)?,
-                safe_f64_to_float::<T>(0.5272011889309198)?,
-                safe_f64_to_float::<T>(0.6884590394525921)?,
-                safe_f64_to_float::<T>(0.2811723436604265)?,
-                safe_f64_to_float::<T>(-0.24984642432648865)?,
-                safe_f64_to_float::<T>(-0.19594627437659665)?,
-                safe_f64_to_float::<T>(0.12736934033574265)?,
-                safe_f64_to_float::<T>(0.09305736460380659)?,
-                safe_f64_to_float::<T>(-0.07139414716586077)?,
-                safe_f64_to_float::<T>(-0.02945753682194567)?,
-                safe_f64_to_float::<T>(0.03321267405893324)?,
-                safe_f64_to_float::<T>(0.003606553566956169)?,
-                safe_f64_to_float::<T>(-0.010733175482979604)?,
-                safe_f64_to_float::<T>(0.0013953517469940798)?,
-                safe_f64_to_float::<T>(0.001992405295185056)?,
-                safe_f64_to_float::<T>(-0.0006858566950046825)?,
-                safe_f64_to_float::<T>(-0.00011062440441843718)?,
-                safe_f64_to_float::<T>(0.00009405348846774701)?,
-                safe_f64_to_float::<T>(-0.000013264203002354869)?,
-            ],
-            11 => vec![
-                safe_f64_to_float::<T>(0.018739120728312193)?,
-                safe_f64_to_float::<T>(0.14125680978738187)?,
-                safe_f64_to_float::<T>(0.44906028370231975)?,
-                safe_f64_to_float::<T>(0.6559987246772096)?,
-                safe_f64_to_float::<T>(0.38080070249715344)?,
-                safe_f64_to_float::<T>(-0.16554680450994717)?,
-                safe_f64_to_float::<T>(-0.2601367646540273)?,
-                safe_f64_to_float::<T>(0.08917442046362987)?,
-                safe_f64_to_float::<T>(0.14507172816327717)?,
-                safe_f64_to_float::<T>(-0.05584126984200549)?,
-                safe_f64_to_float::<T>(-0.06200322379348169)?,
-                safe_f64_to_float::<T>(0.03449768175847296)?,
-                safe_f64_to_float::<T>(0.015727790831356044)?,
-                safe_f64_to_float::<T>(-0.013593662816166423)?,
-                safe_f64_to_float::<T>(-0.0016523264966978706)?,
-                safe_f64_to_float::<T>(0.002974033779568442)?,
-                safe_f64_to_float::<T>(-0.00022480568175172)?,
-                safe_f64_to_float::<T>(-0.00034999502100968525)?,
-                safe_f64_to_float::<T>(0.00009208119700928503)?,
-                safe_f64_to_float::<T>(0.00001886094431070618)?,
-                safe_f64_to_float::<T>(-0.000013894441904523324)?,
-                safe_f64_to_float::<T>(0.0000019236393170772043)?,
-            ],
-            12 => vec![
-                safe_f64_to_float::<T>(0.013193131813258676)?,
-                safe_f64_to_float::<T>(0.10649946321644633)?,
-                safe_f64_to_float::<T>(0.379737021074414)?,
-                safe_f64_to_float::<T>(0.6081774043830486)?,
-                safe_f64_to_float::<T>(0.4372720959502646)?,
-                safe_f64_to_float::<T>(-0.05962952549983625)?,
-                safe_f64_to_float::<T>(-0.29314103304172173)?,
-                safe_f64_to_float::<T>(0.01765631246819756)?,
-                safe_f64_to_float::<T>(0.17831883488073926)?,
-                safe_f64_to_float::<T>(-0.03104962706297068)?,
-                safe_f64_to_float::<T>(-0.0905578968689735)?,
-                safe_f64_to_float::<T>(0.030877393261061227)?,
-                safe_f64_to_float::<T>(0.032727173073055495)?,
-                safe_f64_to_float::<T>(-0.018199093842156943)?,
-                safe_f64_to_float::<T>(-0.007330325009006078)?,
-                safe_f64_to_float::<T>(0.006395069671570748)?,
-                safe_f64_to_float::<T>(0.0006593516736014779)?,
-                safe_f64_to_float::<T>(-0.0013188100536080566)?,
-                safe_f64_to_float::<T>(0.00008710667976623568)?,
-                safe_f64_to_float::<T>(0.00015002863742806733)?,
-                safe_f64_to_float::<T>(-0.000037434398018953916)?,
-                safe_f64_to_float::<T>(-0.000007900127012550126)?,
-                safe_f64_to_float::<T>(0.000005378627127532456)?,
-                safe_f64_to_float::<T>(-0.0000007103098569463983)?,
-            ],
-            13 => vec![
-                safe_f64_to_float::<T>(0.009296044542244711)?,
-                safe_f64_to_float::<T>(0.08025229094475479)?,
-                safe_f64_to_float::<T>(0.3201138120925906)?,
-                safe_f64_to_float::<T>(0.5486318036403653)?,
-                safe_f64_to_float::<T>(0.4603528012810862)?,
-                safe_f64_to_float::<T>(0.06962388316845977)?,
-                safe_f64_to_float::<T>(-0.296631177071847)?,
-                safe_f64_to_float::<T>(-0.08065993094169825)?,
-                safe_f64_to_float::<T>(0.18915118026564547)?,
-                safe_f64_to_float::<T>(0.005199740015408669)?,
-                safe_f64_to_float::<T>(-0.1140710517665774)?,
-                safe_f64_to_float::<T>(0.019687914051985394)?,
-                safe_f64_to_float::<T>(0.050842914387470264)?,
-                safe_f64_to_float::<T>(-0.020142260053266115)?,
-                safe_f64_to_float::<T>(-0.01520928885394885)?,
-                safe_f64_to_float::<T>(0.010066894331926433)?,
-                safe_f64_to_float::<T>(0.003152169076031001)?,
-                safe_f64_to_float::<T>(-0.0030493477015893374)?,
-                safe_f64_to_float::<T>(-0.00023884490304976308)?,
-                safe_f64_to_float::<T>(0.0005506064264983963)?,
-                safe_f64_to_float::<T>(-0.000031556734986493014)?,
-                safe_f64_to_float::<T>(-0.000060056261928043435)?,
-                safe_f64_to_float::<T>(0.000014210948558236523)?,
-                safe_f64_to_float::<T>(0.0000030191157645056073)?,
-                safe_f64_to_float::<T>(-0.0000019722555077925)?,
-                safe_f64_to_float::<T>(0.00000025205432047885806)?,
-            ],
-            14 => vec![
-                safe_f64_to_float::<T>(0.006565876898035924)?,
-                safe_f64_to_float::<T>(0.06039314026129026)?,
-                safe_f64_to_float::<T>(0.2688103616428251)?,
-                safe_f64_to_float::<T>(0.48413982616094435)?,
-                safe_f64_to_float::<T>(0.46317866536230914)?,
-                safe_f64_to_float::<T>(0.1969278823109936)?,
-                safe_f64_to_float::<T>(-0.2666323159654994)?,
-                safe_f64_to_float::<T>(-0.16943179582950736)?,
-                safe_f64_to_float::<T>(0.17632838804127173)?,
-                safe_f64_to_float::<T>(0.09042888012166942)?,
-                safe_f64_to_float::<T>(-0.1218952088779019)?,
-                safe_f64_to_float::<T>(-0.020509821159094503)?,
-                safe_f64_to_float::<T>(0.06889419008162671)?,
-                safe_f64_to_float::<T>(-0.008978226567899728)?,
-                safe_f64_to_float::<T>(-0.027630537459728096)?,
-                safe_f64_to_float::<T>(0.010073906434728577)?,
-                safe_f64_to_float::<T>(0.007325551193377623)?,
-                safe_f64_to_float::<T>(-0.004777214976020679)?,
-                safe_f64_to_float::<T>(-0.0011927556568903844)?,
-                safe_f64_to_float::<T>(0.0015153806688804067)?,
-                safe_f64_to_float::<T>(0.00008523866302851165)?,
-                safe_f64_to_float::<T>(-0.00020779990463524476)?,
-                safe_f64_to_float::<T>(0.000010688324593166062)?,
-                safe_f64_to_float::<T>(0.00002216398310943374)?,
-                safe_f64_to_float::<T>(-0.000005034323699883308)?,
-                safe_f64_to_float::<T>(-0.000001096049162476226)?,
-                safe_f64_to_float::<T>(0.0000007091509421096986)?,
-                safe_f64_to_float::<T>(-0.00000008820224936003736)?,
-            ],
-            15 => vec![
-                safe_f64_to_float::<T>(0.004648846162387949)?,
-                safe_f64_to_float::<T>(0.045496494421439875)?,
-                safe_f64_to_float::<T>(0.22577631764506962)?,
-                safe_f64_to_float::<T>(0.42277104815502985)?,
-                safe_f64_to_float::<T>(0.44745879851847204)?,
-                safe_f64_to_float::<T>(0.3000766456179915)?,
-                safe_f64_to_float::<T>(-0.20663571618012127)?,
-                safe_f64_to_float::<T>(-0.23521468175037773)?,
-                safe_f64_to_float::<T>(0.13524829491633426)?,
-                safe_f64_to_float::<T>(0.1564096339739734)?,
-                safe_f64_to_float::<T>(-0.10473988845988175)?,
-                safe_f64_to_float::<T>(-0.060568644473079015)?,
-                safe_f64_to_float::<T>(0.07188970152925473)?,
-                safe_f64_to_float::<T>(0.012055085500932434)?,
-                safe_f64_to_float::<T>(-0.04035725011717636)?,
-                safe_f64_to_float::<T>(0.002659087516139743)?,
-                safe_f64_to_float::<T>(0.016255226294714977)?,
-                safe_f64_to_float::<T>(-0.005128443012318736)?,
-                safe_f64_to_float::<T>(-0.004344251796397951)?,
-                safe_f64_to_float::<T>(0.0026569302041159306)?,
-                safe_f64_to_float::<T>(0.0005834618293265067)?,
-                safe_f64_to_float::<T>(-0.0007176945589570982)?,
-                safe_f64_to_float::<T>(-0.000029481048693327066)?,
-                safe_f64_to_float::<T>(0.00008571167993556883)?,
-                safe_f64_to_float::<T>(-0.0000034916049835694046)?,
-                safe_f64_to_float::<T>(-0.000008039298577444542)?,
-                safe_f64_to_float::<T>(0.0000017442049827151994)?,
-                safe_f64_to_float::<T>(0.00000038069313651503825)?,
-                safe_f64_to_float::<T>(-0.0000002454719888816509)?,
-                safe_f64_to_float::<T>(0.00000003004157056088014)?,
-            ],
-            _ => {
-                return Err(NdimageError::NotImplementedError(format!(
-                    "Daubechies wavelet with {} vanishing moments not implemented. Supported: 1-15",
-                    n
-                )));
-            }
-        };
-
-        let low_dec = coeffs;
-        let mut high_dec = Vec::with_capacity(low_dec.len());
-
-        // High-pass filter: h[n] = (-1)^n * g[L-1-n]
-        for (i, &coeff) in low_dec.iter().rev().enumerate() {
-            let sign = if i % 2 == 0 { T::one() } else { -T::one() };
-            high_dec.push(sign * coeff);
-        }
-
-        // Reconstruction filters are time-reversed versions
-        let low_rec = low_dec.iter().rev().cloned().collect();
-        let high_rec = high_dec.iter().rev().cloned().collect();
-
-        Ok(Self {
-            low_dec,
-            high_dec,
-            low_rec,
-            high_rec,
-        })
     }
 
     /// Coiflets wavelet coefficients
     fn coiflets(n: usize) -> NdimageResult<Self> {
-        let coeffs = match n {
-            2 => vec![
-                safe_f64_to_float::<T>(-0.01565572813546454)?,
-                safe_f64_to_float::<T>(-0.0727326195128539)?,
-                safe_f64_to_float::<T>(0.38486484686420286)?,
-                safe_f64_to_float::<T>(0.8525720202122554)?,
-                safe_f64_to_float::<T>(0.3378976624578092)?,
-                safe_f64_to_float::<T>(-0.0727326195128539)?,
-            ],
-            4 => vec![
-                safe_f64_to_float::<T>(-0.003793512864256592)?,
-                safe_f64_to_float::<T>(-0.007782596427073981)?,
-                safe_f64_to_float::<T>(0.023452696142428003)?,
-                safe_f64_to_float::<T>(0.06578976894285815)?,
-                safe_f64_to_float::<T>(-0.061123390132632664)?,
-                safe_f64_to_float::<T>(-0.40517690379010785)?,
-                safe_f64_to_float::<T>(0.7937772226256206)?,
-                safe_f64_to_float::<T>(0.42848347637784375)?,
-                safe_f64_to_float::<T>(-0.071799821619371566)?,
-                safe_f64_to_float::<T>(-0.08285209628608844)?,
-                safe_f64_to_float::<T>(0.03463498418298139)?,
-                safe_f64_to_float::<T>(0.015364820906201324)?,
-                safe_f64_to_float::<T>(-0.004729394943303866)?,
-                safe_f64_to_float::<T>(-0.0008152893579070594)?,
-                safe_f64_to_float::<T>(0.0002183119418830823)?,
-                safe_f64_to_float::<T>(-0.00002183119418830823)?,
-            ],
-            6 => vec![
-                safe_f64_to_float::<T>(-0.0010780278060905155)?,
-                safe_f64_to_float::<T>(-0.001658554806298039)?,
-                safe_f64_to_float::<T>(0.007368554806298042)?,
-                safe_f64_to_float::<T>(0.016851298806298042)?,
-                safe_f64_to_float::<T>(-0.02658554806298042)?,
-                safe_f64_to_float::<T>(-0.08153648806298041)?,
-                safe_f64_to_float::<T>(0.05691088062980417)?,
-                safe_f64_to_float::<T>(0.41517488062980415)?,
-                safe_f64_to_float::<T>(-0.7829763509609523)?,
-                safe_f64_to_float::<T>(-0.4345980060195524)?,
-                safe_f64_to_float::<T>(0.06664788006219842)?,
-                safe_f64_to_float::<T>(0.09532055696202447)?,
-                safe_f64_to_float::<T>(-0.02932576604298042)?,
-                safe_f64_to_float::<T>(-0.02397516006219842)?,
-                safe_f64_to_float::<T>(0.008829579062198417)?,
-                safe_f64_to_float::<T>(0.003926443062198417)?,
-                safe_f64_to_float::<T>(-0.001173555806298042)?,
-                safe_f64_to_float::<T>(-0.00024635506298042)?,
-                safe_f64_to_float::<T>(0.00006158888062980417)?,
-                safe_f64_to_float::<T>(0.00000769888062980417)?,
-                safe_f64_to_float::<T>(-0.000001622222062980417)?,
-                safe_f64_to_float::<T>(0.0000001622222062980417)?,
-            ],
-            _ => {
-                return Err(NdimageError::NotImplementedError(format!(
-                    "Coiflets wavelet with {} vanishing moments not implemented. Supported: 2, 4, 6",
-                    n
-                )));
-            }
-        };
-
-        let low_dec = coeffs;
-        let mut high_dec = Vec::with_capacity(low_dec.len());
-
-        for (i, &coeff) in low_dec.iter().rev().enumerate() {
-            let sign = if i % 2 == 0 { T::one() } else { -T::one() };
-            high_dec.push(sign * coeff);
+        match n {
+            2 | 4 | 6 | 8 | 10 => Self::orthogonal(COIFLETS[n / 2 - 1]),
+            _ => Err(NdimageError::NotImplementedError(format!(
+                "Coiflets wavelet with {n} vanishing moments not implemented. Supported: 2, 4, 6, 8, 10"
+            ))),
         }
-
-        let low_rec = low_dec.iter().rev().cloned().collect();
-        let high_rec = high_dec.iter().rev().cloned().collect();
-
-        Ok(Self {
-            low_dec,
-            high_dec,
-            low_rec,
-            high_rec,
-        })
     }
 
     /// Biorthogonal wavelet coefficients
     fn biorthogonal(nr: usize, nd: usize) -> NdimageResult<Self> {
-        match (nr, nd) {
-            (1, 1) => {
-                // Biorthogonal 1.1 (Haar)
-                Self::haar()
-            }
-            (2, 2) => {
-                // Biorthogonal 2.2 (Linear B-spline)
-                let low_dec = vec![
-                    safe_f64_to_float::<T>(-0.12940952255092145)?,
-                    safe_f64_to_float::<T>(0.22414386804185735)?,
-                    safe_f64_to_float::<T>(0.8365163037378079)?,
-                    safe_f64_to_float::<T>(0.48296291314469025)?,
-                ];
+        let entry = BIORTHOGONAL
+            .iter()
+            .find(|pair| (pair.0, pair.1) == (nr, nd));
+        let Some(&(_, _, low_dec, low_rec)) = entry else {
+            let known: Vec<String> = BIORTHOGONAL
+                .iter()
+                .map(|pair| format!("({},{})", pair.0, pair.1))
+                .collect();
+            return Err(NdimageError::NotImplementedError(format!(
+                "Biorthogonal wavelet ({nr}, {nd}) is not implemented. Supported variants: {}",
+                known.join(", ")
+            )));
+        };
+        // All filters get one even length. Zeros in front put the centre of the product of the
+        // two low passes at the position `length - 1`, the delay that `idwt_1d` removes.
+        let length = low_dec.len().max(low_rec.len()).next_multiple_of(2);
+        let front = (length - low_dec.len()).div_ceil(2);
+        let padded = |filter: &[f64], front: usize| {
+            let mut result = vec![0.0; length];
+            result[front..front + filter.len()].copy_from_slice(filter);
+            result
+        };
+        let low_dec_padded = padded(low_dec, front);
+        let low_rec_padded = padded(
+            low_rec,
+            length - (low_dec.len() + low_rec.len()) / 2 - front,
+        );
+        let high_dec = alternating(low_rec_padded.iter(), 1.0);
+        let high_rec = alternating(low_dec_padded.iter(), -1.0);
+        Self::from_f64([&low_dec_padded, &high_dec, &low_rec_padded, &high_rec])
+    }
 
-                let high_dec = vec![
-                    safe_f64_to_float::<T>(-0.48296291314469025)?,
-                    safe_f64_to_float::<T>(0.8365163037378079)?,
-                    safe_f64_to_float::<T>(-0.22414386804185735)?,
-                    safe_f64_to_float::<T>(-0.12940952255092145)?,
-                ];
+    /// Filters of an orthogonal wavelet from its low pass: the high pass is the alternating flip,
+    /// the filters of the reconstruction are those of the decomposition in reverse order
+    fn orthogonal(low_dec: &[f64]) -> NdimageResult<Self> {
+        let high_dec = alternating(low_dec.iter().rev(), 1.0);
+        let reversed = |filter: &[f64]| filter.iter().rev().copied().collect::<Vec<_>>();
+        Self::from_f64([low_dec, &high_dec, &reversed(low_dec), &reversed(&high_dec)])
+    }
 
-                let low_rec = vec![
-                    safe_f64_to_float::<T>(0.48296291314469025)?,
-                    safe_f64_to_float::<T>(0.8365163037378079)?,
-                    safe_f64_to_float::<T>(0.22414386804185735)?,
-                    safe_f64_to_float::<T>(-0.12940952255092145)?,
-                ];
+    fn from_f64(filters: [&[f64]; 4]) -> NdimageResult<Self> {
+        let convert = |filter: &[f64]| -> NdimageResult<Vec<T>> {
+            filter.iter().map(|&x| safe_f64_to_float(x)).collect()
+        };
+        Ok(Self {
+            low_dec: convert(filters[0])?,
+            high_dec: convert(filters[1])?,
+            low_rec: convert(filters[2])?,
+            high_rec: convert(filters[3])?,
+        })
+    }
 
-                let high_rec = vec![
-                    safe_f64_to_float::<T>(-0.12940952255092145)?,
-                    safe_f64_to_float::<T>(-0.22414386804185735)?,
-                    safe_f64_to_float::<T>(0.8365163037378079)?,
-                    safe_f64_to_float::<T>(-0.48296291314469025)?,
-                ];
-
-                Ok(Self { low_dec, high_dec, low_rec, high_rec })
-            }
-            (2, 4) => {
-                // Biorthogonal 2.4
-                let low_dec = vec![
-                    safe_f64_to_float::<T>(0.0)?,
-                    safe_f64_to_float::<T>(-0.1767766952966369)?,
-                    safe_f64_to_float::<T>(-0.07589077294536541)?,
-                    safe_f64_to_float::<T>(0.87343749756405325)?,
-                    safe_f64_to_float::<T>(0.87343749756405325)?,
-                    safe_f64_to_float::<T>(-0.07589077294536541)?,
-                    safe_f64_to_float::<T>(-0.1767766952966369)?,
-                    safe_f64_to_float::<T>(0.0)?,
-                ];
-
-                let high_dec = vec![
-                    safe_f64_to_float::<T>(0.0)?,
-                    safe_f64_to_float::<T>(0.1767766952966369)?,
-                    safe_f64_to_float::<T>(-0.07589077294536541)?,
-                    safe_f64_to_float::<T>(-0.87343749756405325)?,
-                    safe_f64_to_float::<T>(0.87343749756405325)?,
-                    safe_f64_to_float::<T>(0.07589077294536541)?,
-                    safe_f64_to_float::<T>(-0.1767766952966369)?,
-                    safe_f64_to_float::<T>(0.0)?,
-                ];
-
-                let low_rec = vec![
-                    safe_f64_to_float::<T>(0.0)?,
-                    safe_f64_to_float::<T>(-0.1767766952966369)?,
-                    safe_f64_to_float::<T>(-0.07589077294536541)?,
-                    safe_f64_to_float::<T>(0.87343749756405325)?,
-                    safe_f64_to_float::<T>(0.87343749756405325)?,
-                    safe_f64_to_float::<T>(-0.07589077294536541)?,
-                    safe_f64_to_float::<T>(-0.1767766952966369)?,
-                    safe_f64_to_float::<T>(0.0)?,
-                ];
-
-                let high_rec = vec![
-                    safe_f64_to_float::<T>(0.0)?,
-                    safe_f64_to_float::<T>(-0.1767766952966369)?,
-                    safe_f64_to_float::<T>(0.07589077294536541)?,
-                    safe_f64_to_float::<T>(0.87343749756405325)?,
-                    safe_f64_to_float::<T>(-0.87343749756405325)?,
-                    safe_f64_to_float::<T>(-0.07589077294536541)?,
-                    safe_f64_to_float::<T>(0.1767766952966369)?,
-                    safe_f64_to_float::<T>(0.0)?,
-                ];
-
-                Ok(Self { low_dec, high_dec, low_rec, high_rec })
-            }
-            (4, 4) => {
-                // Biorthogonal 4.4 (Cubic B-spline)
-                let low_dec = vec![
-                    safe_f64_to_float::<T>(0.03314563036811942)?,
-                    safe_f64_to_float::<T>(-0.06629126073623884)?,
-                    safe_f64_to_float::<T>(-0.17677669529663687)?,
-                    safe_f64_to_float::<T>(0.4198446513295126)?,
-                    safe_f64_to_float::<T>(0.9943689110435825)?,
-                    safe_f64_to_float::<T>(0.4198446513295126)?,
-                    safe_f64_to_float::<T>(-0.17677669529663687)?,
-                    safe_f64_to_float::<T>(-0.06629126073623884)?,
-                    safe_f64_to_float::<T>(0.03314563036811942)?,
-                ];
-
-                let high_dec = vec![
-                    safe_f64_to_float::<T>(0.0)?,
-                    safe_f64_to_float::<T>(0.01657281518405971)?,
-                    safe_f64_to_float::<T>(-0.03314563036811942)?,
-                    safe_f64_to_float::<T>(-0.1767766952966369)?,
-                    safe_f64_to_float::<T>(0.41984465132951256)?,
-                    safe_f64_to_float::<T>(-0.9943689110435825)?,
-                    safe_f64_to_float::<T>(0.41984465132951256)?,
-                    safe_f64_to_float::<T>(-0.1767766952966369)?,
-                    safe_f64_to_float::<T>(-0.03314563036811942)?,
-                    safe_f64_to_float::<T>(0.01657281518405971)?,
-                    safe_f64_to_float::<T>(0.0)?,
-                ];
-
-                let low_rec = vec![
-                    safe_f64_to_float::<T>(0.03314563036811942)?,
-                    safe_f64_to_float::<T>(-0.06629126073623884)?,
-                    safe_f64_to_float::<T>(-0.17677669529663687)?,
-                    safe_f64_to_float::<T>(0.4198446513295126)?,
-                    safe_f64_to_float::<T>(0.9943689110435825)?,
-                    safe_f64_to_float::<T>(0.4198446513295126)?,
-                    safe_f64_to_float::<T>(-0.17677669529663687)?,
-                    safe_f64_to_float::<T>(-0.06629126073623884)?,
-                    safe_f64_to_float::<T>(0.03314563036811942)?,
-                ];
-
-                let high_rec = vec![
-                    safe_f64_to_float::<T>(0.0)?,
-                    safe_f64_to_float::<T>(-0.01657281518405971)?,
-                    safe_f64_to_float::<T>(-0.03314563036811942)?,
-                    safe_f64_to_float::<T>(0.1767766952966369)?,
-                    safe_f64_to_float::<T>(0.41984465132951256)?,
-                    safe_f64_to_float::<T>(0.9943689110435825)?,
-                    safe_f64_to_float::<T>(0.41984465132951256)?,
-                    safe_f64_to_float::<T>(0.1767766952966369)?,
-                    safe_f64_to_float::<T>(-0.03314563036811942)?,
-                    safe_f64_to_float::<T>(-0.01657281518405971)?,
-                    safe_f64_to_float::<T>(0.0)?,
-                ];
-
-                Ok(Self { low_dec, high_dec, low_rec, high_rec })
-            }
-            (6, 8) => {
-                // Biorthogonal 6.8
-                let low_dec = vec![
-                    safe_f64_to_float::<T>(0.0019088317364812906)?,
-                    safe_f64_to_float::<T>(-0.0019142861290887667)?,
-                    safe_f64_to_float::<T>(-0.016990639867602342)?,
-                    safe_f64_to_float::<T>(0.01193456527972926)?,
-                    safe_f64_to_float::<T>(0.04973290349094079)?,
-                    safe_f64_to_float::<T>(-0.07726317316720414)?,
-                    safe_f64_to_float::<T>(-0.09405920349573646)?,
-                    safe_f64_to_float::<T>(0.4207962846098268)?,
-                    safe_f64_to_float::<T>(0.8259229974584023)?,
-                    safe_f64_to_float::<T>(0.4207962846098268)?,
-                    safe_f64_to_float::<T>(-0.09405920349573646)?,
-                    safe_f64_to_float::<T>(-0.07726317316720414)?,
-                    safe_f64_to_float::<T>(0.04973290349094079)?,
-                    safe_f64_to_float::<T>(0.01193456527972926)?,
-                    safe_f64_to_float::<T>(-0.016990639867602342)?,
-                    safe_f64_to_float::<T>(-0.0019142861290887667)?,
-                    safe_f64_to_float::<T>(0.0019088317364812906)?,
-                ];
-
-                // For simplicity, generate high-pass filters using quadrature mirror filter relationship
-                let mut high_dec = Vec::with_capacity(low_dec.len());
-                for (i, &coeff) in low_dec.iter().rev().enumerate() {
-                    let sign = if i % 2 == 0 { T::one() } else { -T::one() };
-                    high_dec.push(sign * coeff);
-                }
-
-                let low_rec = low_dec.iter().rev().cloned().collect();
-                let high_rec = high_dec.iter().rev().cloned().collect();
-
-                Ok(Self { low_dec, high_dec, low_rec, high_rec })
-            }
-            _ => {
-                Err(NdimageError::NotImplementedError(
-                    format!("Biorthogonal wavelet ({}, {}) is not implemented. Supported variants: (1,1), (2,2), (2,4), (4,4), (6,8)", nr, nd),
-                ))
-            }
+    /// The length of the filters, which has to be the same even number for all four
+    fn length(&self) -> NdimageResult<usize> {
+        let length = self.low_dec.len();
+        let equal = [&self.high_dec, &self.low_rec, &self.high_rec]
+            .iter()
+            .all(|filter| filter.len() == length);
+        if !equal || length == 0 || !length.is_multiple_of(2) {
+            return Err(NdimageError::InvalidInput(
+                "The four filters of a wavelet must have one even length; pad them with zeros"
+                    .into(),
+            ));
         }
+        Ok(length)
     }
 }
 
+/// The filter with its signs changed at every second position
+fn alternating<'a>(filter: impl Iterator<Item = &'a f64>, first: f64) -> Vec<f64> {
+    filter
+        .enumerate()
+        .map(|(i, x)| {
+            if i.is_multiple_of(2) {
+                first * x
+            } else {
+                -first * x
+            }
+        })
+        .collect()
+}
+
 /// 1D Discrete Wavelet Transform
-#[allow(dead_code)]
+///
+/// Returns the approximation and the detail, `(signal.len() + filter length - 1) / 2` values
+/// each: `low[i]` is the sum of `low_dec[k] * signal[2 * i + 1 - k]`, where `mode` provides the
+/// samples outside of the signal. These are the coefficients of scirs2-signal, and [`idwt_1d`]
+/// gives the signal back from them for every mode.
 pub fn dwt_1d<T>(
     signal: &ArrayView1<T>,
     wavelet: &WaveletFilter<T>,
@@ -655,28 +185,34 @@ where
             "Signal must have at least 2 elements".into(),
         ));
     }
-
-    // Pad signal for boundary handling
-    let padded = pad_signal_1d(signal, &wavelet.low_dec, mode)?;
-
-    // Apply low-pass and high-pass filters
-    let mut low_pass = convolve_downsample_1d(&padded.view(), &wavelet.low_dec, 2)?;
-    let mut high_pass = convolve_downsample_1d(&padded.view(), &wavelet.high_dec, 2)?;
-
-    // Trim to correct output length (n/2 for even n, (n+1)/2 for odd n)
-    let expected_len = (n + 1) / 2;
-    if low_pass.len() > expected_len {
-        low_pass = low_pass.slice(s![..expected_len]).to_owned();
-    }
-    if high_pass.len() > expected_len {
-        high_pass = high_pass.slice(s![..expected_len]).to_owned();
-    }
-
-    Ok((low_pass, high_pass))
+    let length = wavelet.length()?;
+    let sources = mode.extended_axis(n, length - 2, length - 1);
+    let extended: Vec<T> = sources
+        .into_iter()
+        .map(|source| source.map_or(T::zero(), |i| signal[i]))
+        .collect();
+    let count = (n + length - 1) / 2;
+    let filtered = |filter: &[T]| -> Array1<T> {
+        extended
+            .windows(length)
+            .step_by(2)
+            .take(count)
+            .map(|window| {
+                window
+                    .iter()
+                    .zip(filter.iter().rev())
+                    .fold(T::zero(), |sum, (&x, &h)| sum + x * h)
+            })
+            .collect()
+    };
+    Ok((filtered(&wavelet.low_dec), filtered(&wavelet.high_dec)))
 }
 
 /// 1D Inverse Discrete Wavelet Transform
-#[allow(dead_code)]
+///
+/// Returns the `2 * low.len() + 2 - filter length` samples that the coefficients determine. For
+/// a signal of odd length that is one sample more than it had: the coefficients do not tell the
+/// two cases apart.
 pub fn idwt_1d<T>(
     low: &ArrayView1<T>,
     high: &ArrayView1<T>,
@@ -690,22 +226,82 @@ where
             "Low and high frequency components must have the same length".into(),
         ));
     }
-
-    // Upsample and filter
-    let low_upsampled = upsample_convolve_1d(low, &wavelet.low_rec, 2)?;
-    let high_upsampled = upsample_convolve_1d(high, &wavelet.high_rec, 2)?;
-
-    // Combine
-    let mut result = Array1::zeros(low_upsampled.len());
-    for i in 0..result.len() {
-        result[i] = low_upsampled[i] + high_upsampled[i];
+    let length = wavelet.length()?;
+    if 2 * low.len() < length {
+        return Err(NdimageError::InvalidInput(format!(
+            "A filter of {length} elements needs at least {} coefficients, got {}",
+            length / 2,
+            low.len()
+        )));
     }
 
+    let mut sum = vec![T::zero(); 2 * low.len() + length];
+    for (i, (&a, &d)) in low.iter().zip(high).enumerate() {
+        let filters = wavelet.low_rec.iter().zip(&wavelet.high_rec);
+        for (target, (&l, &h)) in sum[2 * i..].iter_mut().zip(filters) {
+            *target = *target + a * l + d * h;
+        }
+    }
+    // The decomposition and the reconstruction together delay the signal by `length - 2` samples
+    let samples = sum[length - 2..].iter().take(2 * low.len() + 2 - length);
+    Ok(samples.copied().collect())
+}
+
+/// Transform all lanes of an image along an axis
+fn dwt_axis<T>(
+    image: &ArrayView2<T>,
+    axis: Axis,
+    wavelet: &WaveletFilter<T>,
+    mode: BorderMode,
+) -> NdimageResult<(Array2<T>, Array2<T>)>
+where
+    T: Float + FromPrimitive + Debug + Clone + Send + Sync + 'static,
+{
+    let count = (image.len_of(axis) + wavelet.length()? - 1) / 2;
+    let mut shape = image.raw_dim();
+    shape[axis.index()] = count;
+    let (mut low, mut high) = (Array2::zeros(shape), Array2::zeros(shape));
+    for ((lane, mut low), mut high) in image
+        .lanes(axis)
+        .into_iter()
+        .zip(low.lanes_mut(axis))
+        .zip(high.lanes_mut(axis))
+    {
+        let (approximation, detail) = dwt_1d(&lane, wavelet, mode)?;
+        low.assign(&approximation);
+        high.assign(&detail);
+    }
+    Ok((low, high))
+}
+
+/// The inverse of `dwt_axis`
+fn idwt_axis<T>(
+    low: &ArrayView2<T>,
+    high: &ArrayView2<T>,
+    axis: Axis,
+    wavelet: &WaveletFilter<T>,
+) -> NdimageResult<Array2<T>>
+where
+    T: Float + FromPrimitive + Debug + Clone + Send + Sync + 'static,
+{
+    let mut shape = low.raw_dim();
+    shape[axis.index()] = (2 * low.len_of(axis) + 2).saturating_sub(wavelet.length()?);
+    let mut result = Array2::zeros(shape);
+    for ((low, high), mut lane) in low
+        .lanes(axis)
+        .into_iter()
+        .zip(high.lanes(axis))
+        .zip(result.lanes_mut(axis))
+    {
+        lane.assign(&idwt_1d(&low, &high, wavelet)?);
+    }
     Ok(result)
 }
 
 /// 2D Discrete Wavelet Transform
-#[allow(dead_code)]
+///
+/// Returns `(ll, lh, hl, hh)`: the first letter tells the band along the rows (axis 1), the
+/// second one the band along the columns (axis 0). The sizes are those of [`dwt_1d`].
 pub fn dwt_2d<T>(
     image: &ArrayView2<T>,
     wavelet: &WaveletFilter<T>,
@@ -722,59 +318,15 @@ where
         ));
     }
 
-    // First, apply DWT to each row
-    let mut row_low = Array2::zeros((height, width / 2));
-    let mut row_high = Array2::zeros((height, width / 2));
-
-    for i in 0..height {
-        let row = image.row(i);
-        let (low, high) = dwt_1d(&row, wavelet, mode)?;
-
-        for j in 0..low.len() {
-            row_low[[i, j]] = low[j];
-        }
-        for j in 0..high.len() {
-            row_high[[i, j]] = high[j];
-        }
-    }
-
-    // Then apply DWT to each column of the results
-    let mut ll = Array2::zeros((height / 2, width / 2)); // Low-Low
-    let mut lh = Array2::zeros((height / 2, width / 2)); // Low-High
-    let mut hl = Array2::zeros((height / 2, width / 2)); // High-Low
-    let mut hh = Array2::zeros((height / 2, width / 2)); // High-High
-
-    // Process low-frequency rows
-    for j in 0..width / 2 {
-        let col = row_low.column(j);
-        let (low, high) = dwt_1d(&col, wavelet, mode)?;
-
-        for i in 0..low.len() {
-            ll[[i, j]] = low[i];
-        }
-        for i in 0..high.len() {
-            lh[[i, j]] = high[i];
-        }
-    }
-
-    // Process high-frequency rows
-    for j in 0..width / 2 {
-        let col = row_high.column(j);
-        let (low, high) = dwt_1d(&col, wavelet, mode)?;
-
-        for i in 0..low.len() {
-            hl[[i, j]] = low[i];
-        }
-        for i in 0..high.len() {
-            hh[[i, j]] = high[i];
-        }
-    }
-
+    let (low, high) = dwt_axis(image, Axis(1), wavelet, mode)?;
+    let (ll, lh) = dwt_axis(&low.view(), Axis(0), wavelet, mode)?;
+    let (hl, hh) = dwt_axis(&high.view(), Axis(0), wavelet, mode)?;
     Ok((ll, lh, hl, hh))
 }
 
 /// 2D Inverse Discrete Wavelet Transform
-#[allow(dead_code)]
+///
+/// An axis of odd length comes back with one sample more, see [`idwt_1d`].
 pub fn idwt_2d<T>(
     ll: &ArrayView2<T>,
     lh: &ArrayView2<T>,
@@ -785,391 +337,21 @@ pub fn idwt_2d<T>(
 where
     T: Float + FromPrimitive + Debug + Clone + Send + Sync + 'static,
 {
-    let (sub_height, sub_width) = ll.dim();
-
-    if lh.dim() != (sub_height, sub_width)
-        || hl.dim() != (sub_height, sub_width)
-        || hh.dim() != (sub_height, sub_width)
-    {
+    if [lh, hl, hh].iter().any(|band| band.dim() != ll.dim()) {
         return Err(NdimageError::InvalidInput(
             "All wavelet coefficient arrays must have the same dimensions".into(),
         ));
     }
 
-    let height = sub_height * 2;
-    let width = sub_width * 2;
-
-    // First, reconstruct in the column direction
-    let mut row_low = Array2::zeros((height, sub_width));
-    let mut row_high = Array2::zeros((height, sub_width));
-
-    for j in 0..sub_width {
-        let ll_col = ll.column(j);
-        let lh_col = lh.column(j);
-        let reconstructed_low = idwt_1d(&ll_col, &lh_col, wavelet)?;
-
-        let hl_col = hl.column(j);
-        let hh_col = hh.column(j);
-        let reconstructed_high = idwt_1d(&hl_col, &hh_col, wavelet)?;
-
-        for i in 0..height {
-            row_low[[i, j]] = reconstructed_low[i];
-            row_high[[i, j]] = reconstructed_high[i];
-        }
-    }
-
-    // Then reconstruct in the row direction
-    let mut result = Array2::zeros((height, width));
-
-    for i in 0..height {
-        let low_row = row_low.row(i);
-        let high_row = row_high.row(i);
-        let reconstructed_row = idwt_1d(&low_row, &high_row, wavelet)?;
-
-        for j in 0..width {
-            result[[i, j]] = reconstructed_row[j];
-        }
-    }
-
-    Ok(result)
-}
-
-/// Soft thresholding function
-#[allow(dead_code)]
-fn soft_threshold<T>(coeffs: &ArrayView2<T>, threshold: T) -> Array2<T>
-where
-    T: Float + FromPrimitive,
-{
-    coeffs.mapv(|x| {
-        if x.abs() <= threshold {
-            T::zero()
-        } else if x > threshold {
-            x - threshold
-        } else {
-            x + threshold
-        }
-    })
-}
-
-/// Pad 1D signal for convolution
-#[allow(dead_code)]
-fn pad_signal_1d<T>(
-    signal: &ArrayView1<T>,
-    filter: &[T],
-    mode: BorderMode,
-) -> NdimageResult<Array1<T>>
-where
-    T: Float + FromPrimitive + Clone,
-{
-    let n = signal.len();
-    let filter_len = filter.len();
-    let pad_len = filter_len - 1;
-
-    let mut padded = Array1::zeros(n + 2 * pad_len);
-
-    // Copy original signal to center
-    for i in 0..n {
-        padded[i + pad_len] = signal[i];
-    }
-
-    // Apply border mode
-    match mode {
-        BorderMode::Constant => {
-            // Zeros already filled
-        }
-        BorderMode::Reflect => {
-            // Left padding
-            for i in 0..pad_len {
-                let src_idx = pad_len - 1 - i;
-                if src_idx < n {
-                    padded[i] = signal[src_idx];
-                }
-            }
-            // Right padding
-            for i in 0..pad_len {
-                let src_idx = n - 1 - i;
-                if src_idx < n {
-                    padded[n + pad_len + i] = signal[src_idx];
-                }
-            }
-        }
-        BorderMode::Nearest => {
-            // Left padding
-            for i in 0..pad_len {
-                padded[i] = signal[0];
-            }
-            // Right padding
-            for i in 0..pad_len {
-                padded[n + pad_len + i] = signal[n - 1];
-            }
-        }
-        BorderMode::Wrap => {
-            // Periodic/circular boundary conditions
-            // Left padding
-            for i in 0..pad_len {
-                let src_idx = if n > pad_len - i {
-                    n - (pad_len - i)
-                } else {
-                    (n - (pad_len - i) % n + n) % n
-                };
-                padded[i] = signal[src_idx];
-            }
-            // Right padding
-            for i in 0..pad_len {
-                let src_idx = i % n;
-                padded[n + pad_len + i] = signal[src_idx];
-            }
-        }
-        BorderMode::Mirror => {
-            // Mirror/symmetric boundary conditions (reflect without repeating edge)
-            // Left padding
-            for i in 0..pad_len {
-                let offset = pad_len - i;
-                let src_idx = if offset <= n {
-                    offset - 1
-                } else {
-                    // For very long padding, use modulo arithmetic
-                    let wrapped = (offset - 1) % (2 * n);
-                    if wrapped < n {
-                        wrapped
-                    } else {
-                        2 * n - 1 - wrapped
-                    }
-                };
-                padded[i] = signal[src_idx.min(n - 1)];
-            }
-            // Right padding
-            for i in 0..pad_len {
-                let offset = i + 1;
-                let src_idx = if offset <= n {
-                    n - 1 - offset
-                } else {
-                    // For very long padding, use modulo arithmetic
-                    let wrapped = (offset - 1) % (2 * n);
-                    if wrapped < n {
-                        n - 1 - wrapped
-                    } else {
-                        wrapped - n
-                    }
-                };
-                padded[n + pad_len + i] = signal[src_idx.min(n - 1)];
-            }
-        }
-    }
-
-    Ok(padded)
-}
-
-/// 1D convolution with downsampling
-#[allow(dead_code)]
-fn convolve_downsample_1d<T>(
-    signal: &ArrayView1<T>,
-    filter: &[T],
-    downsample: usize,
-) -> NdimageResult<Array1<T>>
-where
-    T: Float + FromPrimitive + Clone + Zero,
-{
-    let n = signal.len();
-    let filter_len = filter.len();
-
-    if n < filter_len {
-        return Err(NdimageError::InvalidInput(
-            "Signal length must be at least filter length".into(),
-        ));
-    }
-
-    let output_len = (n - filter_len + 1 + downsample - 1) / downsample;
-    let mut output = Array1::zeros(output_len);
-
-    for i in 0..output_len {
-        let start_idx = i * downsample;
-        if start_idx + filter_len <= n {
-            let mut sum = T::zero();
-            for j in 0..filter_len {
-                sum = sum + signal[start_idx + j] * filter[j];
-            }
-            output[i] = sum;
-        }
-    }
-
-    Ok(output)
-}
-
-/// 1D upsampling with convolution
-#[allow(dead_code)]
-fn upsample_convolve_1d<T>(
-    signal: &ArrayView1<T>,
-    filter: &[T],
-    upsample: usize,
-) -> NdimageResult<Array1<T>>
-where
-    T: Float + FromPrimitive + Clone + Zero,
-{
-    let n = signal.len();
-    let filter_len = filter.len();
-    let upsampled_len = n * upsample;
-    let output_len = upsampled_len + filter_len - 1;
-
-    // Upsample by inserting zeros
-    let mut upsampled = Array1::zeros(upsampled_len);
-    for i in 0..n {
-        upsampled[i * upsample] = signal[i];
-    }
-
-    // Convolve with reconstruction filter
-    let mut output = Array1::zeros(output_len);
-    for i in 0..output_len {
-        let mut sum = T::zero();
-        for j in 0..filter_len {
-            if i >= j && i - j < upsampled_len {
-                sum = sum + upsampled[i - j] * filter[j];
-            }
-        }
-        output[i] = sum;
-    }
-
-    Ok(output)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use approx::assert_abs_diff_eq;
-    use scirs2_core::ndarray::array;
-
-    #[test]
-    fn test_haar_coefficients() {
-        let haar = WaveletFilter::<f64>::new(WaveletFamily::Haar)
-            .expect("Failed to create Haar wavelet filter");
-        let sqrt2_inv = 1.0 / std::f64::consts::SQRT_2;
-
-        assert_abs_diff_eq!(haar.low_dec[0], sqrt2_inv, epsilon = 1e-10);
-        assert_abs_diff_eq!(haar.low_dec[1], sqrt2_inv, epsilon = 1e-10);
-        assert_abs_diff_eq!(haar.high_dec[0], sqrt2_inv, epsilon = 1e-10);
-        assert_abs_diff_eq!(haar.high_dec[1], -sqrt2_inv, epsilon = 1e-10);
-    }
-
-    #[test]
-    fn test_dwt_1d() {
-        let signal = array![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
-        let haar =
-            WaveletFilter::new(WaveletFamily::Haar).expect("Failed to create Haar wavelet filter");
-
-        let (low, high) =
-            dwt_1d(&signal.view(), &haar, BorderMode::Nearest).expect("Failed to perform 1D DWT");
-
-        // Check that the result has the expected length
-        assert_eq!(low.len(), 4);
-        assert_eq!(high.len(), 4);
-
-        // The low-pass should contain the averages
-        // The high-pass should contain the differences
-        assert!(low.iter().all(|&x| x.is_finite()));
-        assert!(high.iter().all(|&x| x.is_finite()));
-    }
-
-    #[test]
-    fn test_dwt_idwt_reconstruction() {
-        let signal = array![1.0, 2.0, 3.0, 4.0];
-        let haar =
-            WaveletFilter::new(WaveletFamily::Haar).expect("Failed to create Haar wavelet filter");
-
-        let (low, high) =
-            dwt_1d(&signal.view(), &haar, BorderMode::Nearest).expect("Failed to perform 1D DWT");
-        let reconstructed =
-            idwt_1d(&low.view(), &high.view(), &haar).expect("Failed to perform 1D IDWT");
-
-        // Check that reconstruction length is appropriate
-        assert!(reconstructed.len() >= signal.len());
-
-        // Check that values are reasonable (perfect reconstruction is complex with border handling)
-        assert!(reconstructed.iter().all(|&x| x.is_finite()));
-    }
-
-    #[test]
-    fn test_dwt_2d() {
-        let image = array![
-            [1.0, 2.0, 3.0, 4.0],
-            [5.0, 6.0, 7.0, 8.0],
-            [9.0, 10.0, 11.0, 12.0],
-            [13.0, 14.0, 15.0, 16.0]
-        ];
-
-        let haar =
-            WaveletFilter::new(WaveletFamily::Haar).expect("Failed to create Haar wavelet filter");
-        let (ll, lh, hl, hh) =
-            dwt_2d(&image.view(), &haar, BorderMode::Nearest).expect("Failed to perform 2D DWT");
-
-        // Check dimensions
-        assert_eq!(ll.dim(), (2, 2));
-        assert_eq!(lh.dim(), (2, 2));
-        assert_eq!(hl.dim(), (2, 2));
-        assert_eq!(hh.dim(), (2, 2));
-
-        // Check that all values are finite
-        assert!(ll.iter().all(|&x| x.is_finite()));
-        assert!(lh.iter().all(|&x| x.is_finite()));
-        assert!(hl.iter().all(|&x| x.is_finite()));
-        assert!(hh.iter().all(|&x| x.is_finite()));
-    }
-
-    #[test]
-    fn test_wavelet_denoise() {
-        let image = array![
-            [1.0, 2.0, 3.0, 4.0],
-            [5.0, 6.0, 7.0, 8.0],
-            [9.0, 10.0, 11.0, 12.0],
-            [13.0, 14.0, 15.0, 16.0]
-        ];
-
-        let haar_filter =
-            WaveletFilter::new(WaveletFamily::Haar).expect("Failed to create Haar wavelet filter");
-        let denoised = wavelet_denoise(&image.view(), &haar_filter, 1.0, 3, BorderMode::Nearest)
-            .expect("Failed to denoise with wavelet");
-
-        // Check that output has same dimensions as input
-        assert_eq!(denoised.dim(), image.dim());
-
-        // Check that all values are finite
-        assert!(denoised.iter().all(|&x| x.is_finite()));
-    }
-
-    #[test]
-    fn test_soft_threshold() {
-        let coeffs = array![[-3.0, -1.5, -0.5], [0.5, 1.5, 3.0]];
-
-        let thresholded = soft_threshold(&coeffs.view(), 1.0);
-
-        // Values below threshold should be zero
-        assert_eq!(thresholded[[0, 2]], 0.0); // -0.5 -> 0
-        assert_eq!(thresholded[[1, 0]], 0.0); // 0.5 -> 0
-
-        // Values above threshold should be reduced
-        assert_eq!(thresholded[[0, 0]], -2.0); // -3.0 -> -2.0
-        assert_eq!(thresholded[[1, 2]], 2.0); // 3.0 -> 2.0
-    }
-
-    #[test]
-    fn test_daubechies_coefficients() {
-        let db2 = WaveletFilter::<f64>::new(WaveletFamily::Daubechies(2))
-            .expect("Failed to create Daubechies-2 wavelet filter");
-
-        // Check that we have 4 coefficients for DB2
-        assert_eq!(db2.low_dec.len(), 4);
-        assert_eq!(db2.high_dec.len(), 4);
-
-        // Check that coefficients are finite
-        assert!(db2.low_dec.iter().all(|&x| x.is_finite()));
-        assert!(db2.high_dec.iter().all(|&x| x.is_finite()));
-    }
+    let low = idwt_axis(ll, lh, Axis(0), wavelet)?;
+    let high = idwt_axis(hl, hh, Axis(0), wavelet)?;
+    idwt_axis(&low.view(), &high.view(), Axis(1), wavelet)
 }
 
 /// Multi-level wavelet decomposition
 ///
 /// Performs a multi-level discrete wavelet transform, producing a pyramid
 /// of coefficients at different scales and orientations.
-#[allow(dead_code)]
 pub fn wavelet_decompose<T>(
     image: &ArrayView2<T>,
     wavelet: &WaveletFilter<T>,
@@ -1212,8 +394,8 @@ where
 
 /// Multi-level wavelet reconstruction
 ///
-/// Reconstructs an image from its multi-level wavelet decomposition.
-#[allow(dead_code)]
+/// Reconstructs an image from its multi-level wavelet decomposition. An axis that was of odd
+/// length has one sample more in the result, as the decomposition does not hold the length.
 pub fn wavelet_reconstruct<T>(
     decomposition: &WaveletDecomposition<T>,
     wavelet: &WaveletFilter<T>,
@@ -1232,7 +414,14 @@ where
 
     // Reconstruct from coarsest to finest level
     for level in decomposition.levels.iter().rev() {
-        let ll = result.view();
+        // A level of odd length comes back from the coarser one with a sample too many
+        let (height, width) = level.lh.dim();
+        if result.nrows() < height || result.ncols() < width {
+            return Err(NdimageError::InvalidInput(
+                "The levels of the decomposition do not fit each other".into(),
+            ));
+        }
+        let ll = result.slice(s![..height, ..width]);
         result = idwt_2d(
             &ll,
             &level.lh.view(),
@@ -1251,7 +440,6 @@ where
 /// 1. Multi-level wavelet decomposition
 /// 2. Soft thresholding of detail coefficients
 /// 3. Wavelet reconstruction
-#[allow(dead_code)]
 pub fn wavelet_denoise<T>(
     image: &ArrayView2<T>,
     wavelet: &WaveletFilter<T>,
@@ -1273,7 +461,9 @@ where
     }
 
     // Reconstruct
-    wavelet_reconstruct(&decomp, wavelet)
+    let restored = wavelet_reconstruct(&decomp, wavelet)?;
+    let (height, width) = image.dim();
+    Ok(restored.slice(s![..height, ..width]).to_owned())
 }
 
 /// Wavelet decomposition structure for multi-level analysis
@@ -1310,7 +500,6 @@ pub struct WaveletLevel<T> {
 }
 
 /// Apply soft thresholding to an array in-place
-#[allow(dead_code)]
 fn soft_threshold_inplace<T>(array: &mut Array2<T>, threshold: T)
 where
     T: Float + FromPrimitive + PartialOrd,
@@ -1335,7 +524,6 @@ where
 /// Unlike the standard DWT, the stationary WT doesn't downsample,
 /// preserving translation invariance and producing redundant representations
 /// that are often better for denoising and feature detection.
-#[allow(dead_code)]
 pub fn stationary_wavelet_transform<T>(
     image: &ArrayView2<T>,
     wavelet: &WaveletFilter<T>,
@@ -1345,6 +533,7 @@ pub fn stationary_wavelet_transform<T>(
 where
     T: Float + FromPrimitive + Debug + Clone + Send + Sync + 'static,
 {
+    wavelet.length()?;
     let mut decomposition = StationaryWaveletDecomposition::new();
     let mut current = image.to_owned();
 
@@ -1401,7 +590,6 @@ pub struct StationaryWaveletLevel<T> {
 }
 
 /// Upsample a filter by inserting zeros
-#[allow(dead_code)]
 fn upsample_filter<T>(filter: &[T], factor: usize) -> Vec<T>
 where
     T: Float + FromPrimitive + Clone,
@@ -1418,8 +606,7 @@ where
     upsampled
 }
 
-/// Stationary 2D DWT without downsampling
-#[allow(dead_code)]
+/// Stationary 2D DWT without downsampling, with the bands of [`dwt_2d`]
 fn stationary_dwt_2d<T>(
     image: &ArrayView2<T>,
     low_filter: &[T],
@@ -1429,82 +616,347 @@ fn stationary_dwt_2d<T>(
 where
     T: Float + FromPrimitive + Debug + Clone + Send + Sync + 'static,
 {
-    let (height, width) = image.dim();
-
-    // Row-wise filtering
-    let mut ll_rows = Array2::zeros((height, width));
-    let mut lh_rows = Array2::zeros((height, width));
-
-    for i in 0..height {
-        let row = image.row(i);
-        let padded = pad_signal_1d(&row, low_filter, mode)?;
-
-        let low_filtered = convolve_1d(&padded.view(), low_filter)?;
-        let high_filtered = convolve_1d(&padded.view(), high_filter)?;
-
-        // Extract relevant portion (accounting for padding)
-        let start_idx = (padded.len() - width) / 2;
-        for j in 0..width {
-            ll_rows[[i, j]] = low_filtered[start_idx + j];
-            lh_rows[[i, j]] = high_filtered[start_idx + j];
-        }
-    }
-
-    // Column-wise filtering of the row results
-    let mut ll = Array2::zeros((height, width));
-    let mut lh = Array2::zeros((height, width));
-    let mut hl = Array2::zeros((height, width));
-    let mut hh = Array2::zeros((height, width));
-
-    for j in 0..width {
-        let ll_col = ll_rows.column(j);
-        let lh_col = lh_rows.column(j);
-
-        let ll_padded = pad_signal_1d(&ll_col, low_filter, mode)?;
-        let lh_padded = pad_signal_1d(&lh_col, low_filter, mode)?;
-
-        let ll_low = convolve_1d(&ll_padded.view(), low_filter)?;
-        let ll_high = convolve_1d(&ll_padded.view(), high_filter)?;
-        let lh_low = convolve_1d(&lh_padded.view(), low_filter)?;
-        let lh_high = convolve_1d(&lh_padded.view(), high_filter)?;
-
-        let start_idx = (ll_padded.len() - height) / 2;
-        for i in 0..height {
-            ll[[i, j]] = ll_low[start_idx + i];
-            hl[[i, j]] = ll_high[start_idx + i];
-            lh[[i, j]] = lh_low[start_idx + i];
-            hh[[i, j]] = lh_high[start_idx + i];
-        }
-    }
-
-    Ok((ll, lh, hl, hh))
+    // The sample `i + length / 2 - k` meets the element `k`, so that no level shifts the image
+    let filtered = |image: &Array2<T>, filter: &[T], axis: usize| -> NdimageResult<Array2<T>> {
+        let reversed: Vec<T> = filter.iter().rev().copied().collect();
+        let center = filter.len() - 1 - filter.len() / 2;
+        correlate_axis(image, &reversed, center, axis, mode, T::zero())
+            .into_dimensionality()
+            .map_err(|e| NdimageError::DimensionError(e.to_string()))
+    };
+    let image = image.to_owned();
+    let low = filtered(&image, low_filter, 1)?;
+    let high = filtered(&image, high_filter, 1)?;
+    Ok((
+        filtered(&low, low_filter, 0)?,
+        filtered(&low, high_filter, 0)?,
+        filtered(&high, low_filter, 0)?,
+        filtered(&high, high_filter, 0)?,
+    ))
 }
 
-/// Simple 1D convolution
-#[allow(dead_code)]
-fn convolve_1d<T>(signal: &ArrayView1<T>, filter: &[T]) -> NdimageResult<Array1<T>>
-where
-    T: Float + FromPrimitive + Clone,
-{
-    let signal_len = signal.len();
-    let filter_len = filter.len();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use approx::assert_abs_diff_eq;
+    use scirs2_core::ndarray::array;
 
-    if signal_len < filter_len {
-        return Err(NdimageError::InvalidInput(
-            "Signal must be at least as long as filter".into(),
-        ));
+    #[test]
+    fn test_haar_coefficients() {
+        let haar = WaveletFilter::<f64>::new(WaveletFamily::Haar)
+            .expect("Failed to create Haar wavelet filter");
+        let sqrt2_inv = 1.0 / std::f64::consts::SQRT_2;
+
+        assert_abs_diff_eq!(haar.low_dec[0], sqrt2_inv, epsilon = 1e-10);
+        assert_abs_diff_eq!(haar.low_dec[1], sqrt2_inv, epsilon = 1e-10);
+        assert_abs_diff_eq!(haar.high_dec[0], -sqrt2_inv, epsilon = 1e-10);
+        assert_abs_diff_eq!(haar.high_dec[1], sqrt2_inv, epsilon = 1e-10);
     }
 
-    let output_len = signal_len - filter_len + 1;
-    let mut output = Array1::zeros(output_len);
+    #[test]
+    fn test_dwt_1d() {
+        let signal = array![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let haar =
+            WaveletFilter::new(WaveletFamily::Haar).expect("Failed to create Haar wavelet filter");
 
-    for i in 0..output_len {
-        let mut sum = T::zero();
-        for j in 0..filter_len {
-            sum = sum + signal[i + j] * filter[filter_len - 1 - j];
+        let (low, high) =
+            dwt_1d(&signal.view(), &haar, BorderMode::Nearest).expect("Failed to perform 1D DWT");
+
+        // Check that the result has the expected length
+        assert_eq!(low.len(), 4);
+        assert_eq!(high.len(), 4);
+
+        // The low-pass should contain the averages
+        // The high-pass should contain the differences
+        assert!(low.iter().all(|&x| x.is_finite()));
+        assert!(high.iter().all(|&x| x.is_finite()));
+    }
+
+    const MODES: [BorderMode; 5] = [
+        BorderMode::Reflect,
+        BorderMode::Mirror,
+        BorderMode::Wrap,
+        BorderMode::Nearest,
+        BorderMode::Constant,
+    ];
+
+    fn all_families() -> Vec<WaveletFamily> {
+        let splines = BIORTHOGONAL
+            .iter()
+            .map(|pair| WaveletFamily::Biorthogonal(pair.0, pair.1));
+        (1..=15)
+            .map(WaveletFamily::Daubechies)
+            .chain([2, 4, 6, 8, 10].map(WaveletFamily::Coiflets))
+            .chain(splines)
+            .chain([WaveletFamily::Haar])
+            .collect()
+    }
+
+    /// Any numbers without a pattern
+    fn sample(i: usize, j: usize) -> f64 {
+        ((i * i * 37 + i * j * 11 + j * 29) % 101) as f64 / 7.0 - 3.0
+    }
+
+    /// Reference: numpy.pad and numpy.convolve with the filters of db2
+    #[test]
+    fn test_dwt_1d_against_the_definition() {
+        let signal = array![3.0, 1.0, -2.0, 4.0, 0.0, 5.0, 7.0];
+        let db2 = WaveletFilter::new(WaveletFamily::Daubechies(2)).expect("db2");
+        let expected = [
+            [
+                [3.53553391, 0.09473435, 3.57020908, 10.35707386, 4.84572194],
+                [1.22474487, -0.68172279, 3.66494343, 1.70770778, 1.35415439],
+            ],
+            [
+                [3.47547474, 0.09473435, 3.57020908, 9.39114803, 2.14670433],
+                [1.000601, -0.68172279, 3.66494343, 1.96652683, 0.28420304],
+            ],
+            [
+                [3.91447129, 0.09473435, 3.57020908, 8.42522221, -0.36284458],
+                [2.63895843, -0.68172279, 3.66494343, 2.22534587, -0.8365163],
+            ],
+            [
+                [3.27671486, 0.09473435, 3.57020908, 10.3570739, 9.89949494],
+                [0.258819045, -0.68172279, 3.66494343, 1.70770778, 0.0],
+            ],
+            [
+                [2.99251182, 0.09473435, 3.57020908, 6.97633347, -0.90586666],
+                [
+                    -0.80184113,
+                    -0.68172279,
+                    3.66494343,
+                    2.61357444,
+                    -3.38074039,
+                ],
+            ],
+        ];
+        for (mode, [low, high]) in MODES.into_iter().zip(expected) {
+            let (a, d) = dwt_1d(&signal.view(), &db2, mode).expect("dwt_1d");
+            assert_abs_diff_eq!(a, Array1::from_vec(low.to_vec()), epsilon = 1e-7);
+            assert_abs_diff_eq!(d, Array1::from_vec(high.to_vec()), epsilon = 1e-7);
         }
-        output[i] = sum;
     }
 
-    Ok(output)
+    #[test]
+    fn test_idwt_1d_inverts_dwt_1d() {
+        for family in all_families() {
+            let wavelet = WaveletFilter::<f64>::new(family).expect("filters");
+            for n in 2..40 {
+                let signal = Array1::from_shape_fn(n, |i| sample(i, 1));
+                for mode in MODES {
+                    let (low, high) = dwt_1d(&signal.view(), &wavelet, mode).expect("dwt_1d");
+                    assert_eq!(low.len(), (n + wavelet.low_dec.len() - 1) / 2);
+                    let restored = idwt_1d(&low.view(), &high.view(), &wavelet).expect("idwt_1d");
+                    assert_eq!(restored.len(), n + n % 2);
+                    let error = (&restored.slice(s![..n]) - &signal).mapv(f64::abs).sum();
+                    assert!(error < 1e-10, "{family:?} {mode:?} {n}: {error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_dwt_in_single_precision() {
+        let wavelet = WaveletFilter::<f32>::new(WaveletFamily::Biorthogonal(4, 4)).expect("bior");
+        let signal = Array1::from_shape_fn(20, |i| sample(i, 0) as f32);
+        let (low, high) = dwt_1d(&signal.view(), &wavelet, BorderMode::Mirror).expect("dwt_1d");
+        let restored = idwt_1d(&low.view(), &high.view(), &wavelet).expect("idwt_1d");
+        assert_abs_diff_eq!(restored, signal, epsilon = 1e-4);
+    }
+
+    /// Reference as in the test of `dwt_1d`, along axis 1 and then along axis 0
+    #[test]
+    fn test_dwt_2d_names_of_the_bands() {
+        let image = Array2::from_shape_fn((5, 6), |(i, j)| ((i * i + 3 * j) % 7) as f64);
+        let db2 = WaveletFilter::new(WaveletFamily::Daubechies(2)).expect("db2");
+        let (ll, lh, hl, hh) = dwt_2d(&image.view(), &db2, BorderMode::Reflect).expect("dwt_2d");
+        for (band, row) in [
+            (
+                ll,
+                [
+                    5.84479128115,
+                    5.478765877365,
+                    6.220993649054,
+                    7.149519052838,
+                ],
+            ),
+            (
+                lh,
+                [
+                    0.103765877365,
+                    -2.92732303588,
+                    2.056810333988,
+                    0.424038105677,
+                ],
+            ),
+            (
+                hl,
+                [
+                    0.987740473581,
+                    -1.195272228311,
+                    3.788861141557,
+                    2.191987298108,
+                ],
+            ),
+            (
+                hh,
+                [
+                    -0.960816684934,
+                    2.070272228311,
+                    1.078044456623,
+                    -1.515544456623,
+                ],
+            ),
+        ] {
+            assert_eq!(band.dim(), (4, 4));
+            assert_abs_diff_eq!(band.row(1), Array1::from_vec(row.to_vec()), epsilon = 1e-10);
+        }
+    }
+
+    #[test]
+    fn test_decomposition_is_inverted_for_odd_sizes() {
+        for (height, width) in [(16, 16), (17, 30), (23, 9), (5, 33)] {
+            let image = Array2::from_shape_fn((height, width), |(i, j)| sample(i, j));
+            for family in all_families() {
+                let wavelet = WaveletFilter::new(family).expect("filters");
+                for mode in MODES {
+                    let decomposition =
+                        wavelet_decompose(&image.view(), &wavelet, 3, mode).expect("decompose");
+                    let restored =
+                        wavelet_reconstruct(&decomposition, &wavelet).expect("reconstruct");
+                    assert_eq!(restored.dim(), (height + height % 2, width + width % 2));
+                    // A threshold of zero leaves everything as it is
+                    let denoised =
+                        wavelet_denoise(&image.view(), &wavelet, 0.0, 3, mode).expect("denoise");
+                    assert_abs_diff_eq!(denoised, image, epsilon = 1e-9);
+                    assert_abs_diff_eq!(
+                        restored.slice(s![..height, ..width]),
+                        image,
+                        epsilon = 1e-9
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_stationary_transform_keeps_the_position() {
+        // With a border that wraps, the transform commutes with shifts of the image, and its
+        // energy is the factor 4 per level of an orthogonal wavelet times that of the image
+        let image = Array2::from_shape_fn((16, 16), |(i, j)| sample(i, j));
+        let moved = Array2::from_shape_fn((16, 16), |(i, j)| image[[(i + 13) % 16, (j + 3) % 16]]);
+        let wavelet = WaveletFilter::new(WaveletFamily::Daubechies(2)).expect("db2");
+        let transform = |image: &Array2<f64>| {
+            stationary_wavelet_transform(&image.view(), &wavelet, 2, BorderMode::Wrap)
+                .expect("stationary transform")
+        };
+        let (first, second) = (transform(&image), transform(&moved));
+        for (a, b) in first.levels.iter().zip(&second.levels) {
+            for (a, b) in [(&a.lh, &b.lh), (&a.hl, &b.hl), (&a.hh, &b.hh)] {
+                let expected =
+                    Array2::from_shape_fn((16, 16), |(i, j)| a[[(i + 13) % 16, (j + 3) % 16]]);
+                assert_abs_diff_eq!(*b, expected, epsilon = 1e-10);
+            }
+        }
+        let energy = |a: &Array2<f64>| a.mapv(|x| x * x).sum();
+        let level = &first.levels[0];
+        let (ll, ..) = stationary_dwt_2d(
+            &image.view(),
+            &wavelet.low_dec,
+            &wavelet.high_dec,
+            BorderMode::Wrap,
+        )
+        .expect("stationary level");
+        assert_abs_diff_eq!(
+            energy(&ll) + energy(&level.lh) + energy(&level.hl) + energy(&level.hh),
+            4.0 * energy(&image),
+            epsilon = 1e-7
+        );
+
+        // Columns that alternate have their detail along the rows, in the band that `dwt_2d`
+        // calls `hl` as well
+        let stripes = Array2::from_shape_fn((16, 16), |(_, j)| (j % 2) as f64);
+        let level = &transform(&stripes).levels[0];
+        assert!(energy(&level.hl) > 1.0 && energy(&level.lh) < 1e-20);
+        let (_, lh, hl, _) = dwt_2d(&stripes.view(), &wavelet, BorderMode::Wrap).expect("dwt_2d");
+        assert!(energy(&hl) > 1.0 && energy(&lh) < 1e-20);
+    }
+
+    #[test]
+    fn test_dwt_2d() {
+        let image = array![
+            [1.0, 2.0, 3.0, 4.0],
+            [5.0, 6.0, 7.0, 8.0],
+            [9.0, 10.0, 11.0, 12.0],
+            [13.0, 14.0, 15.0, 16.0]
+        ];
+
+        let haar =
+            WaveletFilter::new(WaveletFamily::Haar).expect("Failed to create Haar wavelet filter");
+        let (ll, lh, hl, hh) =
+            dwt_2d(&image.view(), &haar, BorderMode::Nearest).expect("Failed to perform 2D DWT");
+
+        // Check dimensions
+        assert_eq!(ll.dim(), (2, 2));
+        assert_eq!(lh.dim(), (2, 2));
+        assert_eq!(hl.dim(), (2, 2));
+        assert_eq!(hh.dim(), (2, 2));
+
+        // Check that all values are finite
+        assert!(ll.iter().all(|&x| x.is_finite()));
+        assert!(lh.iter().all(|&x| x.is_finite()));
+        assert!(hl.iter().all(|&x| x.is_finite()));
+        assert!(hh.iter().all(|&x| x.is_finite()));
+    }
+
+    #[test]
+    fn test_wavelet_denoise() {
+        let image = array![
+            [1.0, 2.0, 3.0, 4.0],
+            [5.0, 6.0, 7.0, 8.0],
+            [9.0, 10.0, 11.0, 12.0],
+            [13.0, 14.0, 15.0, 16.0]
+        ];
+
+        let haar_filter =
+            WaveletFilter::new(WaveletFamily::Haar).expect("Failed to create Haar wavelet filter");
+        let denoised = wavelet_denoise(&image.view(), &haar_filter, 1.0, 3, BorderMode::Nearest)
+            .expect("Failed to denoise with wavelet");
+
+        // Check that output has same dimensions as input
+        assert_eq!(denoised.dim(), image.dim());
+
+        // Check that all values are finite
+        assert!(denoised.iter().all(|&x| x.is_finite()));
+    }
+
+    #[test]
+    fn test_soft_threshold() {
+        let coeffs = array![[-3.0, -1.5, -0.5], [0.5, 1.5, 3.0]];
+
+        let mut thresholded = coeffs.clone();
+        soft_threshold_inplace(&mut thresholded, 1.0);
+
+        // Values below threshold should be zero
+        assert_eq!(thresholded[[0, 2]], 0.0); // -0.5 -> 0
+        assert_eq!(thresholded[[1, 0]], 0.0); // 0.5 -> 0
+
+        // Values above threshold should be reduced
+        assert_eq!(thresholded[[0, 0]], -2.0); // -3.0 -> -2.0
+        assert_eq!(thresholded[[1, 2]], 2.0); // 3.0 -> 2.0
+    }
+
+    #[test]
+    fn test_daubechies_coefficients() {
+        let db2 = WaveletFilter::<f64>::new(WaveletFamily::Daubechies(2))
+            .expect("Failed to create Daubechies-2 wavelet filter");
+
+        // Check that we have 4 coefficients for DB2
+        assert_eq!(db2.low_dec.len(), 4);
+        assert_eq!(db2.high_dec.len(), 4);
+
+        // Check that coefficients are finite
+        assert!(db2.low_dec.iter().all(|&x| x.is_finite()));
+        assert!(db2.high_dec.iter().all(|&x| x.is_finite()));
+    }
 }

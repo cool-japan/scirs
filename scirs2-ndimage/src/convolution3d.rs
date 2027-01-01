@@ -20,8 +20,8 @@
 //! successive 1D convolutions along z, y, and x.  This reduces the per-voxel
 //! work from O(k³) to O(3k) where k is the 1D kernel half-width.
 
-use crate::filters::BorderMode;
 use crate::error::{NdimageError, NdimageResult};
+use crate::filters::BorderMode;
 use scirs2_core::ndarray::{Array1, Array3};
 
 // ─────────────────────────────────────────────────────────────────────────────

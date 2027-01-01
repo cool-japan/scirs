@@ -77,6 +77,7 @@ mod tests;
 mod uniform;
 mod utils;
 mod vectorized;
+mod wavelet_tables;
 pub mod wavelets;
 
 // Convolve module exports

@@ -472,10 +472,9 @@ mod tests {
                 (ChunkingStrategy::FixedBytes(64), vec![8; 3]),
                 (ChunkingStrategy::Auto, vec![1; 24]),
             ] {
-                let chunks = process_mmap_chunks(&mmap, strategy, |chunk, index| {
-                    (index, chunk.to_vec())
-                })
-                .expect("Operation failed");
+                let chunks =
+                    process_mmap_chunks(&mmap, strategy, |chunk, index| (index, chunk.to_vec()))
+                        .expect("Operation failed");
                 let found: Vec<usize> = chunks.iter().map(|(_, chunk)| chunk.len()).collect();
                 assert_eq!(found, lengths);
                 assert!(chunks.iter().enumerate().all(|(i, (index, _))| i == *index));
