@@ -71,11 +71,11 @@ fn all_methods_keep_the_values() {
             assert_near(&fake_quantize(&a.view(), 8, method), &a, bound, &what);
             let column = a.column(2);
             let (q, p) = quantize_vector(&column, 8, method);
-            assert_near(&dequantize_vector(&q, &p), &column, bound, &what);
+            assert_near(&dequantize_vector(&q, &p), column, bound, &what);
             // Views that are not contiguous
             let part = a.slice(s![..;2, 1..;3]);
             let (q, p) = quantize_matrix(&part, 8, method);
-            assert_near(&dequantize_matrix(&q, &p), &part, bound, &what);
+            assert_near(&dequantize_matrix(&q, &p), part, bound, &what);
         }
     }
 }

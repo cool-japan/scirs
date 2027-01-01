@@ -456,11 +456,65 @@ where
     Ok(narrow(&Riccati::new(a, b, q, r)?.continuous()?))
 }
 
+/// Stages 2 to 7 of the Runge-Kutta pair of orders 5 and 4 of J. R. Dormand and P. J. Prince, "A
+/// family of embedded Runge-Kutta formulae", J. Comput. Appl. Math. 6 (1980) 19-26: the time and
+/// the weights of the stages before. The last one starts from the result of order 5.
+const DORMAND_PRINCE: [(f64, &[f64]); 6] = [
+    (1.0 / 5.0, &[1.0 / 5.0]),
+    (3.0 / 10.0, &[3.0 / 40.0, 9.0 / 40.0]),
+    (4.0 / 5.0, &[44.0 / 45.0, -56.0 / 15.0, 32.0 / 9.0]),
+    (
+        8.0 / 9.0,
+        &[
+            19372.0 / 6561.0,
+            -25360.0 / 2187.0,
+            64448.0 / 6561.0,
+            -212.0 / 729.0,
+        ],
+    ),
+    (
+        1.0,
+        &[
+            9017.0 / 3168.0,
+            -355.0 / 33.0,
+            46732.0 / 5247.0,
+            49.0 / 176.0,
+            -5103.0 / 18656.0,
+        ],
+    ),
+    (
+        1.0,
+        &[
+            35.0 / 384.0,
+            0.0,
+            500.0 / 1113.0,
+            125.0 / 192.0,
+            -2187.0 / 6784.0,
+            11.0 / 84.0,
+        ],
+    ),
+];
+
+/// Weights of the difference between the results of orders 5 and 4
+const DORMAND_PRINCE_ERROR: [f64; 7] = [
+    71.0 / 57600.0,
+    0.0,
+    -71.0 / 16695.0,
+    71.0 / 1920.0,
+    -17253.0 / 339200.0,
+    22.0 / 525.0,
+    -1.0 / 40.0,
+];
+
 /// Solve matrix ODE: dX/dt = F(t, X) with adaptive time-stepping
 ///
-/// This function integrates a system of matrix ordinary differential equations
-/// using adaptive Runge-Kutta methods with error control. It supports both
-/// linear and nonlinear matrix ODEs.
+/// The Runge-Kutta pair of orders 5 and 4 of Dormand and Prince makes steps whose estimated error
+/// (Frobenius norm) is at most `atol + rtol * |X|`. Without `adaptive_error_control` all steps have
+/// the length `dt_initial`.
+///
+/// `t_span` may go backwards. `success` is false if the end was not reached: after `max_steps`
+/// steps, rejected ones included, or because no step of at least `dt_min` is accurate enough. The
+/// trajectory then ends at `final_time`.
 ///
 /// # Arguments
 ///
@@ -471,7 +525,7 @@ where
 ///
 /// # Returns
 ///
-/// `ODEResult` containing the solution trajectory and metadata
+/// `ODEResult` containing the solution after every accepted step and metadata
 ///
 /// # Examples
 ///
@@ -488,6 +542,9 @@ where
 /// };
 ///
 /// let result = matrix_ode_solve(f, &x0.view(), [0.0, 1.0], &DynamicsConfig::default()).expect("Operation failed");
+/// assert!(result.success);
+/// let last = &result.trajectory[result.steps_taken];
+/// assert!((last[[0, 0]] - (-1.0_f64).exp()).abs() < 1e-7);
 /// ```
 #[allow(dead_code)]
 pub fn matrix_ode_solve<F, E>(
@@ -501,133 +558,135 @@ where
     E: std::fmt::Debug,
 {
     let [t_start, t_end] = t_span;
-    let mut t = t_start;
-    let mut x = x0.to_owned();
-    let mut dt = F::from(config.dt_initial).expect("Failed to convert to float");
+    let number = |x: f64| F::from(x).unwrap_or_else(F::nan);
+    let evaluate = |t: F, x: &Array2<F>| -> LinalgResult<Array2<F>> {
+        let slope = f(t, &x.view()).map_err(|e| {
+            LinalgError::ComputationError(format!("ODE function evaluation failed: {e:?}"))
+        })?;
+        if slope.dim() != x.dim() {
+            return Err(LinalgError::DimensionError(format!(
+                "ODE function returned a matrix of shape {:?} for one of shape {:?}",
+                slope.dim(),
+                x.dim()
+            )));
+        }
+        Ok(slope)
+    };
+    let norm = |m: &Array2<F>| m.iter().map(|&v| v * v).sum::<F>().sqrt();
+    if !(t_start.is_finite() && t_end.is_finite()) {
+        return Err(LinalgError::ValueError(
+            "The time span must be finite".to_string(),
+        ));
+    }
+    if !(config.dt_initial > 0.0 && config.dt_max > 0.0) {
+        return Err(LinalgError::ValueError(
+            "dt_initial and dt_max must be positive".to_string(),
+        ));
+    }
 
+    let direction = (t_end - t_start).signum();
+    let (dt_min, dt_max) = (number(config.dt_min), number(config.dt_max));
+    let safety = number(config.safety_factor);
+    // Rounding errors of one step cannot be told from its error.
+    let rtol = number(config.rtol).max(number(10.0) * F::epsilon());
+    let atol = number(config.atol);
+
+    let mut x = x0.to_owned();
+    let mut t = t_start;
+    let mut dt = number(config.dt_initial).min(dt_max);
     let mut trajectory = vec![x.clone()];
     let mut times = vec![t];
-    let mut error_estimates = if config.adaptive_error_control {
-        Some(Vec::new())
+    let mut errors = Vec::new();
+    let mut success = t_start == t_end;
+    let mut first = if success {
+        Array2::zeros(x.dim())
     } else {
-        None
+        evaluate(t, &x)?
     };
 
-    let dt_min = F::from(config.dt_min).expect("Failed to convert to float");
-    let dt_max = F::from(config.dt_max).expect("Failed to convert to float");
-    let safety = F::from(config.safety_factor).expect("Failed to convert to float");
-    let rtol = F::from(config.rtol).expect("Failed to convert to float");
-    let atol = F::from(config.atol).expect("Failed to convert to float");
-
-    let mut steps_taken = 0;
-    let mut success = true;
-
-    while t < t_end && steps_taken < config.max_steps {
-        // Ensure we don't step past the end time
-        if t + dt > t_end {
-            dt = t_end - t;
+    for _ in 0..config.max_steps {
+        if success {
+            break;
+        }
+        let remaining = (t_end - t).abs();
+        // No tiny last step because of rounding
+        let last = dt * number(1.0 + 1e-6) >= remaining;
+        let length = if last { remaining } else { dt };
+        let h = direction * length;
+        let t_new = if last { t_end } else { t + h };
+        if t_new == t {
+            break;
         }
 
-        // Runge-Kutta 4(5) step with error estimation
-        let k1 = f(t, &x.view()).map_err(|_| {
-            LinalgError::SingularMatrixError("ODE function evaluation failed".to_string())
-        })?;
-
-        let x_temp = &x + &k1 * (dt / F::from(2.0).expect("Failed to convert constant to float"));
-        let k2 = f(
-            t + dt / F::from(2.0).expect("Failed to convert constant to float"),
-            &x_temp.view(),
-        )
-        .map_err(|_| {
-            LinalgError::SingularMatrixError("ODE function evaluation failed".to_string())
-        })?;
-
-        let x_temp = &x + &k2 * (dt / F::from(2.0).expect("Failed to convert constant to float"));
-        let k3 = f(
-            t + dt / F::from(2.0).expect("Failed to convert constant to float"),
-            &x_temp.view(),
-        )
-        .map_err(|_| {
-            LinalgError::SingularMatrixError("ODE function evaluation failed".to_string())
-        })?;
-
-        let x_temp = &x + &k3 * dt;
-        let k4 = f(t + dt, &x_temp.view()).map_err(|_| {
-            LinalgError::SingularMatrixError("ODE function evaluation failed".to_string())
-        })?;
-
-        // Fourth-order solution
-        let factor = dt / F::from(6.0).expect("Failed to convert constant to float");
-        let k_sum = &k1
-            + &k2.mapv(|x| x * F::from(2.0).expect("Failed to convert constant to float"))
-            + &k3.mapv(|x| x * F::from(2.0).expect("Failed to convert constant to float"))
-            + &k4;
-        let x_new = &x + &k_sum.mapv(|x| x * factor);
+        let mut slopes = Vec::with_capacity(7);
+        slopes.push(first.clone());
+        let mut x_new = x.clone();
+        for (node, weights) in DORMAND_PRINCE {
+            x_new.assign(&x);
+            for (slope, &weight) in slopes.iter().zip(weights) {
+                x_new.scaled_add(h * number(weight), slope);
+            }
+            slopes.push(evaluate(t + h * number(node), &x_new)?);
+        }
 
         if config.adaptive_error_control {
-            // Estimate error using embedded formula
-            let k_embedded_sum = &k1
-                .mapv(|x| x * F::from(2.0).expect("Failed to convert constant to float"))
-                + &k2.mapv(|x| x * F::from(3.0).expect("Failed to convert constant to float"))
-                + &k3.mapv(|x| x * F::from(3.0).expect("Failed to convert constant to float"));
-            let embedded_factor = dt / F::from(8.0).expect("Failed to convert constant to float");
-            let x_embedded = &x + &k_embedded_sum.mapv(|x| x * embedded_factor);
-            let errormatrix = &x_new - &x_embedded;
-            let error = matrix_norm(&errormatrix.view(), "fro", None).unwrap_or(F::zero());
-            let tolerance = atol + rtol * matrix_norm(&x.view(), "fro", None).unwrap_or(F::zero());
-
-            if let Some(ref mut errors) = error_estimates {
-                errors.push(error);
+            let mut difference = Array2::<F>::zeros(x.dim());
+            for (slope, weight) in slopes.iter().zip(DORMAND_PRINCE_ERROR) {
+                difference.scaled_add(h * number(weight), slope);
             }
-
-            if error > tolerance && dt > dt_min {
-                // Reject step and reduce step size
-                dt = (safety
-                    * dt
-                    * (tolerance / error)
-                        .powf(F::from(0.2).expect("Failed to convert constant to float")))
-                .max(dt_min);
+            let error = norm(&difference);
+            let ratio = error / (atol + rtol * norm(&x).max(norm(&x_new)));
+            // Written so that a NaN counts as a failure
+            let accepted = error == F::zero() || ratio <= F::one();
+            let factor = if error == F::zero() {
+                number(5.0)
+            } else if ratio.is_finite() {
+                (safety * ratio.powf(number(-0.2)))
+                    .max(number(0.2))
+                    .min(number(if accepted { 5.0 } else { 0.9 }))
+            } else {
+                number(0.2)
+            };
+            if !accepted {
+                if length <= dt_min {
+                    break;
+                }
+                dt = (length * factor).max(dt_min);
                 continue;
-            } else if error
-                < tolerance / F::from(10.0).expect("Failed to convert constant to float")
-                && dt < dt_max
-            {
-                // Accept step and possibly increase step size
-                dt = (safety
-                    * dt
-                    * (tolerance / error)
-                        .powf(F::from(0.25).expect("Failed to convert constant to float")))
-                .min(dt_max);
             }
+            dt = (length * factor).max(dt_min).min(dt_max);
+            errors.push(error);
+        } else if !x_new.iter().all(|v| v.is_finite()) {
+            break;
         }
 
-        // Quantum mode: ensure unitarity preservation
+        t = t_new;
+        success = last;
         if config.quantum_mode {
-            // Project onto unitary group (simplified approach)
-            let (u_s, _, vt) = svd(&x_new.view(), false, None)?;
-            x = u_s.dot(&vt);
+            // The closest matrix with orthonormal columns
+            let (u, _, vt) = svd(&x_new.view(), false, None)?;
+            x = u.dot(&vt);
+            if !success {
+                first = evaluate(t, &x)?;
+            }
         } else {
             x = x_new;
+            // The last stage is the first one of the next step.
+            if let Some(slope) = slopes.pop() {
+                first = slope;
+            }
         }
-
-        t += dt;
-        steps_taken += 1;
-
         trajectory.push(x.clone());
         times.push(t);
     }
 
-    if steps_taken >= config.max_steps {
-        success = false;
-    }
-
     Ok(ODEResult {
+        steps_taken: trajectory.len() - 1,
         trajectory,
         times,
-        steps_taken,
         final_time: t,
         success,
-        error_estimates,
+        error_estimates: config.adaptive_error_control.then_some(errors),
     })
 }
 
@@ -908,6 +967,110 @@ mod tests {
             stability_analysis(&a_unstable.view()).expect("Operation failed");
         assert!(!stable);
         assert!(margin > 0.0);
+    }
+
+    /// dX/dt = a X from the unit matrix; the exact solution is exp(a t).
+    fn integrate(a: Array2<f64>, span: [f64; 2], config: &DynamicsConfig) -> ODEResult<f64> {
+        let f = |_: f64, x: &ArrayView2<f64>| Ok::<_, String>(a.dot(x));
+        matrix_ode_solve(f, &Array2::eye(a.nrows()).view(), span, config).expect("ode")
+    }
+
+    #[test]
+    fn ode_reaches_the_end_with_the_tolerance_asked_for() {
+        let a = array![[-1.0, 2.0], [0.0, -3.0]];
+        let exact = |t: f64| {
+            let (p, q) = ((-t).exp(), (-3.0 * t).exp());
+            array![[p, p - q], [0.0, q]]
+        };
+        for end in [0.3, 1.0, 10.0, 100.0] {
+            for rtol in [1e-5, 1e-8, 1e-11] {
+                let config = DynamicsConfig {
+                    rtol,
+                    atol: 1e-4 * rtol,
+                    ..Default::default()
+                };
+                let result = integrate(a.clone(), [0.0, end], &config);
+                assert!(result.success, "end {end}, rtol {rtol}");
+                assert_eq!(result.final_time, end);
+                assert_eq!(result.times.len(), result.steps_taken + 1);
+                // Every point of the trajectory belongs to its time.
+                for (t, x) in result.times.iter().zip(&result.trajectory) {
+                    let error = (x - &exact(*t)).mapv(|v| v.abs()).sum();
+                    assert!(error < 50.0 * rtol, "{error:e} at {t}, rtol {rtol}");
+                }
+                assert!(result.steps_taken < 3000, "{}", result.steps_taken);
+            }
+        }
+    }
+
+    #[test]
+    fn ode_backwards_nonlinear_and_with_time() {
+        let config = DynamicsConfig::default();
+        let a = array![[0.0, 1.0], [-1.0, 0.0]];
+        for end in [20.0_f64, -20.0] {
+            let result = integrate(a.clone(), [0.0, end], &config);
+            assert!(result.success);
+            let x = result.trajectory.last().expect("last");
+            assert!((x[[0, 0]] - end.cos()).abs() < 1e-6);
+            assert!((x[[0, 1]] - end.sin()).abs() < 1e-6);
+        }
+        // x' = t x^2, x(0) = 1: x = 1 / (1 - t^2/2), with a pole at sqrt(2)
+        let f = |t: f64, x: &ArrayView2<f64>| Ok::<_, String>(x.mapv(|v| t * v * v));
+        let one = array![[1.0]];
+        let result = matrix_ode_solve(f, &one.view(), [0.0, 1.2], &config).expect("ode");
+        let x = result.trajectory.last().expect("last")[[0, 0]];
+        assert!((x * (1.0 - 0.72) - 1.0).abs() < 1e-6, "{x}");
+        let result = matrix_ode_solve(f, &one.view(), [0.0, 2.0], &config).expect("ode");
+        assert!(!result.success);
+        assert!(result.final_time < 1.4143, "{}", result.final_time);
+    }
+
+    #[test]
+    fn ode_steps_without_control_have_order_five() {
+        let a = array![[0.0, 1.0], [-1.0, 0.0]];
+        let error = |dt: f64| {
+            let config = DynamicsConfig {
+                adaptive_error_control: false,
+                dt_initial: dt,
+                ..Default::default()
+            };
+            let result = integrate(a.clone(), [0.0, 2.0], &config);
+            assert!(result.success && result.error_estimates.is_none());
+            let x = &result.trajectory[result.steps_taken];
+            (x[[0, 0]] - 2.0_f64.cos()).hypot(x[[0, 1]] - 2.0_f64.sin())
+        };
+        let ratio = error(0.1) / error(0.05);
+        assert!(ratio > 28.0, "{ratio}");
+    }
+
+    #[test]
+    fn ode_in_single_precision_and_empty_span() {
+        let a = array![[-1.0_f32]];
+        let f = |_: f32, x: &ArrayView2<f32>| Ok::<_, String>(a.dot(x));
+        let config = DynamicsConfig::default();
+        let one = array![[1.0_f32]];
+        let result = matrix_ode_solve(f, &one.view(), [0.0, 5.0], &config).expect("ode");
+        assert!(result.success);
+        let x = result.trajectory.last().expect("last")[[0, 0]];
+        assert!((x - (-5.0_f32).exp()).abs() < 2e-6, "{x}");
+        let result = matrix_ode_solve(f, &one.view(), [3.0, 3.0], &config).expect("ode");
+        assert!(result.success && result.steps_taken == 0);
+    }
+
+    #[test]
+    fn ode_in_quantum_mode_stays_orthogonal() {
+        let a = array![[0.0, 2.0, 0.5], [-2.0, 0.0, 1.0], [-0.5, -1.0, 0.0]];
+        let result = integrate(a.clone(), [0.0, 30.0], &DynamicsConfig::quantum());
+        assert!(result.success);
+        let x = result.trajectory.last().expect("last");
+        let exact = expm(&(&a * 30.0).view(), None).expect("expm");
+        for (found, e) in x.iter().zip(&exact) {
+            assert!((found - e).abs() < 1e-9);
+        }
+        for (i, v) in x.t().dot(x).indexed_iter() {
+            let unit = f64::from(u8::from(i.0 == i.1));
+            assert!((v - unit).abs() < 1e-13);
+        }
     }
 
     #[test]
