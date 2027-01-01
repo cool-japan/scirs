@@ -2,6 +2,7 @@
 //!
 //! This module provides functionality for the Student's t distribution.
 
+use super::special::{inc_beta, ln_gamma_ratio};
 use crate::error::{StatsError, StatsResult};
 use crate::sampling::SampleableDistribution;
 use crate::traits::{ContinuousCDF, ContinuousDistribution, Distribution as ScirsDist};
@@ -138,11 +139,9 @@ impl<F: Float + NumCast + Send + Sync + 'static + std::fmt::Display> StudentT<F>
         }
 
         let df_half = df_f64 / 2.0;
-        // `ln_1p` keeps the last digits for |x| << sqrt(df).
-        let ln_pdf = ln_gamma(df_half + 0.5)
-            - ln_gamma(df_half)
+        let ln_pdf = ln_gamma_ratio(df_half, 0.5)
             - 0.5 * (df_f64 * PI).ln()
-            - (df_half + 0.5) * (x_f64 * x_f64 / df_f64).ln_1p()
+            - (df_half + 0.5) * ln_1p_square(x_f64 / df_f64.sqrt())
             - scale_f64.ln();
 
         F::from(ln_pdf.exp()).unwrap_or_else(F::nan)
@@ -179,31 +178,13 @@ impl<F: Float + NumCast + Send + Sync + 'static + std::fmt::Display> StudentT<F>
             return F::nan();
         }
 
-        // Handle infinities
-        if x_std == F::infinity() {
-            return F::one();
-        }
-        if x_std == F::neg_infinity() {
-            return F::zero();
-        }
-
-        // For t-distribution, CDF at 0 is exactly 0.5 by symmetry
-        if x_std == F::zero() {
-            return const_f64::<F>(0.5);
-        }
-
-        // Convert to f64 for statrs beta_reg computation
-        let x_f64: f64 = NumCast::from(x_std).unwrap_or(0.0);
-        let df_f64: f64 = NumCast::from(self.df).unwrap_or(1.0);
-
-        // Regularized incomplete beta function approach:
-        // h = df / (df + x^2)
-        // ib = 0.5 * I_h(df/2, 0.5)
-        // CDF = ib if x <= 0, 1 - ib if x > 0
-        let h = df_f64 / (df_f64 + x_f64 * x_f64);
-        let ib = 0.5 * beta_reg(df_f64 / 2.0, 0.5, h);
-
-        let result = if x_f64 <= 0.0 { ib } else { 1.0 - ib };
+        let (Some(t), Some(df)) = (x_std.to_f64(), self.df.to_f64()) else {
+            return F::nan();
+        };
+        // Near the centre the mass between 0 and t is the accurate quantity, and below it the
+        // tail itself.
+        let (central, tail) = half_masses(df, t.abs());
+        let result = if t <= 0.0 { tail } else { 0.5 + central };
 
         const_f64::<F>(result)
     }
@@ -223,18 +204,9 @@ impl<F: Float + NumCast + Send + Sync + 'static + std::fmt::Display> StudentT<F>
         if t.is_nan() || df.is_nan() {
             return F::nan();
         }
-        if t == f64::INFINITY {
-            return F::zero();
-        }
-        if t == f64::NEG_INFINITY {
-            return F::one();
-        }
-        // One tail is 0.5 * I_{df/(df+t^2)}(df/2, 1/2); take it directly for
-        // t > 0 and its complement (no cancellation: it is >= 0.5) otherwise.
-        let h = (df / (df + t * t)).clamp(0.0, 1.0);
-        let tail = 0.5 * beta_reg(df / 2.0, 0.5, h);
-        let sf = if t > 0.0 { tail } else { 1.0 - tail };
-        F::from(sf.clamp(0.0, 1.0)).unwrap_or_else(F::nan)
+        let (central, tail) = half_masses(df, t.abs());
+        let sf = if t > 0.0 { tail } else { 0.5 + central };
+        F::from(sf).unwrap_or_else(F::nan)
     }
 
     /// Inverse survival function: the `x` with `sf(x) = q`.
@@ -472,6 +444,37 @@ impl<F: Float + NumCast + Send + Sync + 'static + std::fmt::Display> SampleableD
     fn rvs(&self, size: usize) -> StatsResult<Vec<F>> {
         self.rvs_vec(size)
     }
+}
+
+/// `ln(1 + r^2)`, also where the square overflows
+fn ln_1p_square(r: f64) -> f64 {
+    if r.abs() > 1e8 {
+        2.0 * r.abs().ln()
+    } else {
+        (r * r).ln_1p()
+    }
+}
+
+/// `(P(0 < T < t), P(T > t))` for `t >= 0`; the smaller one has full relative accuracy.
+fn half_masses(df: f64, t: f64) -> (f64, f64) {
+    if t == f64::INFINITY {
+        return (0.5, 0.0);
+    }
+    // Beyond this df the distribution is the normal one to double precision, and df + 1 is
+    // no longer distinct from df.
+    let df = df.min(1e17);
+    let half_df = 0.5 * df;
+    let r = t / df.sqrt();
+    if r > 1e8 {
+        // Leading term of the tail, the next one is smaller by 1 / r^2:
+        // r^(-df) / (df B(df/2, 1/2)), with B(a, 1/2) = sqrt(pi) Γ(a) / Γ(a + 1/2)
+        let ln_tail = ln_gamma_ratio(half_df, 0.5) - 0.5 * PI.ln() - df.ln() - df * r.ln();
+        let tail = ln_tail.exp().min(0.5);
+        return (0.5 - tail, tail);
+    }
+    let square = r * r;
+    let (central, tail) = inc_beta(0.5, half_df, square / (1.0 + square), 1.0 / (1.0 + square));
+    (0.5 * central, 0.5 * tail)
 }
 
 /// The t > 0 with `P(T > t) = q` for 0 < q < 1/2, by a safeguarded Newton iteration in `ln t`
@@ -816,5 +819,64 @@ mod tests {
             ScirsDist::entropy(&standard) + 3.0_f64.ln(),
             epsilon = 1e-12
         );
+    }
+
+    /// `1 - ib / 2` returned exactly 1/2 for small t. References: mpmath.
+    #[test]
+    fn test_student_t_centre() {
+        let d1 = StudentT::new(1.0, 0.0, 1.0).expect("valid parameters");
+        assert_relative_eq!(d1.cdf(1e-8) - 0.5, 3.1830988618379067e-9, epsilon = 1.2e-16);
+        // df, t, P(0 < T < t)
+        for (df, t, want) in [
+            (1.0, 1e-08, 3.1830988618379067e-9),
+            (0.01, 1e-08, 4.9656651972511409e-10),
+            (0.01, 0.5, 0.011409823315320286),
+            (3.0, 0.001, 0.000367552515269531),
+            (3.0, 0.9, 0.28277448379098147),
+            (30.0, 0.5, 0.18963849755743636),
+            (10000000000.0, 1e-05, 3.9894228038481012e-6),
+            (10000000000.0, 0.9, 0.3159398746424042),
+        ] {
+            let (central, _) = half_masses(df, t);
+            assert_relative_eq!(central, want, max_relative = 2e-14);
+            let dist = StudentT::new(df, 0.0, 1.0).expect("valid parameters");
+            assert_relative_eq!(dist.cdf(t), 0.5 + want, max_relative = 1e-14);
+            assert_relative_eq!(dist.cdf(-t), 0.5 - want, max_relative = 1e-14);
+            assert_relative_eq!(dist.sf(t), 0.5 - want, max_relative = 1e-14);
+            assert_relative_eq!(dist.sf(-t), 0.5 + want, max_relative = 1e-14);
+        }
+    }
+
+    /// References: mpmath; the last one is the normal distribution
+    #[test]
+    fn test_student_t_tails() {
+        for (df, t, want) in [
+            (1.0, 1.0, 0.25),
+            (0.01, 1000.0, 0.45287404843916678),
+            (0.1, 30.0, 0.29704248667997645),
+            (3.0, 1.1, 0.17584159746732547),
+            (3.0, 40.0, 1.7190340394579264e-5),
+            (30.0, 1.2, 0.11976517544483121),
+            (30.0, 20.0, 3.3745418328856432e-19),
+            (1000.0, 6.0, 1.3776845866887346e-9),
+            (1e10, 1.0, 0.15865525394355559),
+            (1e10, 5.0, 2.8665157671103237e-7),
+            (0.5, 1e30, 3.207009754142229e-16),
+            (3.0, 1e9, 1.1026577908435841e-27),
+            (1.0, 1e200, 3.1830988618379067e-201),
+            (1e300, 5.0, 2.8665157187919391e-7),
+        ] {
+            let dist = StudentT::new(df, 0.0, 1.0).expect("valid parameters");
+            assert_relative_eq!(dist.sf(t), want, max_relative = 1e-13);
+            assert_relative_eq!(dist.cdf(-t), want, max_relative = 1e-13);
+        }
+        for (df, t, want) in [
+            (1e10, 1.0, 0.24197072450704481),
+            (0.01, 3.0, 0.0015989740482235635),
+            (5.0, 0.0, 0.37960668982249443),
+        ] {
+            let dist = StudentT::new(df, 0.0, 1.0).expect("valid parameters");
+            assert_relative_eq!(dist.pdf(t), want, max_relative = 1e-14);
+        }
     }
 }
