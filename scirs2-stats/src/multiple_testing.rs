@@ -367,13 +367,13 @@ pub fn sidak(pvalues: &[f64], alpha: f64) -> StatsResult<MultipleCorrectionResul
     let corrected: Vec<f64> = pvalues
         .iter()
         .map(|&p| {
-            // 1 - (1 - p)^m, but handle edge cases
+            // 1 - (1 - p)^m without rounding 1 - p, which would lose p < 1e-16
             if p >= 1.0 {
                 1.0
             } else if p <= 0.0 {
                 0.0
             } else {
-                (1.0 - (1.0 - p).powf(m)).min(1.0)
+                (-(m * (-p).ln_1p()).exp_m1()).min(1.0)
             }
         })
         .collect();
