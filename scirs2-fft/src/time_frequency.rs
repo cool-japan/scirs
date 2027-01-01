@@ -1,8 +1,17 @@
 //! Advanced Time-Frequency Analysis Tools
 //!
-//! This module provides advanced time-frequency analysis tools that extend beyond
-//! basic spectrograms, including synchrosqueezing transforms, reassignment methods,
-//! and other high-resolution time-frequency representations.
+//! Short-time Fourier and wavelet transforms, their reassigned and synchrosqueezed
+//! forms, and the Wigner-Ville distribution.
+//!
+//! # References
+//!
+//! * C. Torrence, G. P. Compo, "A practical guide to wavelet analysis", Bull. Amer.
+//!   Meteor. Soc. 79 (1998) 61-78.
+//! * F. Auger, P. Flandrin, "Improving the readability of time-frequency and
+//!   time-scale representations by the reassignment method", IEEE Trans. Signal
+//!   Process. 43 (1995) 1068-1089.
+//! * I. Daubechies, J. Lu, H.-T. Wu, "Synchrosqueezed wavelet transforms: an empirical
+//!   mode decomposition-like tool", Appl. Comput. Harmon. Anal. 30 (2011) 243-261.
 
 use crate::error::{FFTError, FFTResult};
 use crate::fft::{fft, ifft};
@@ -11,43 +20,56 @@ use scirs2_core::ndarray::Array2;
 use scirs2_core::numeric::Complex64;
 use scirs2_core::numeric::NumCast;
 use std::collections::HashMap;
+use std::f64::consts::PI;
 use std::fmt::Debug;
 
 /// Type of wavelet for continuous wavelet transform
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaveletType {
-    /// Morlet wavelet (Gabor)
+    /// Morlet wavelet (Gabor) with the angular frequency 6
     Morlet,
 
     /// Mexican hat wavelet (negative second derivative of a Gaussian)
     MexicanHat,
 
-    /// Paul wavelet
+    /// Paul wavelet of order 4
     Paul,
 
-    /// Derivative of Gaussian (DOG)
+    /// Derivative of Gaussian (DOG) of order 2, the same as the Mexican hat
     DOG,
 }
 
 /// Type of transform for time-frequency analysis
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TFTransform {
-    /// Short-Time Fourier Transform (STFT)
+    /// Short-Time Fourier Transform (STFT); rows are times
     STFT,
 
-    /// Continuous Wavelet Transform (CWT)
+    /// Continuous Wavelet Transform (CWT); rows are frequencies
+    ///
+    /// The wavelets have unit energy (Torrence and Compo 1998), and the signal is taken
+    /// as periodic.
     CWT,
 
-    /// Reassigned spectrogram
+    /// Reassigned spectrogram; rows are times
+    ///
+    /// The energy of every value of the STFT is moved to its centre of gravity in time
+    /// and frequency. The coefficients are energies, with zero imaginary part.
     ReassignedSpectrogram,
 
-    /// Synchrosqueezed wavelet transform
+    /// Synchrosqueezed wavelet transform; rows are frequencies
+    ///
+    /// The values of the CWT are added up at their instantaneous frequency. The sum over
+    /// the frequencies is the analytic signal, as far as the frequency range covers it.
     SynchrosqueezedWT,
 
-    /// Wigner-Ville Distribution (WVD)
+    /// Wigner-Ville Distribution (WVD); rows are times
     WVD,
 
-    /// Smoothed Pseudo Wigner-Ville Distribution (SPWVD)
+    /// Smoothed Pseudo Wigner-Ville Distribution (SPWVD); rows are times
+    ///
+    /// The lags are limited to half of `window_size`, and the distribution is averaged
+    /// over `hop_size` samples to both sides.
     SPWVD,
 }
 
@@ -72,16 +94,17 @@ pub struct TFConfig {
     /// Wavelet type for CWT
     pub wavelet_type: WaveletType,
 
-    /// Frequency range for CWT (in Hz, if sample rate is provided)
+    /// Frequency range for CWT (in Hz, if sample rate is provided), at most up to half of
+    /// the sample rate
     pub frequency_range: (f64, f64),
 
     /// Number of frequency bins for CWT
     pub frequency_bins: usize,
 
-    /// Re-sampling factor for reassignment
+    /// Re-sampling factor for reassignment (not used)
     pub resample_factor: usize,
 
-    /// Maximum size for computation to avoid test timeouts
+    /// Longest signal; longer ones return an error. No limit by default.
     pub max_size: usize,
 }
 
@@ -97,7 +120,7 @@ impl Default for TFConfig {
             frequency_range: (20.0, 500.0),
             frequency_bins: 64,
             resample_factor: 4,
-            max_size: 1024,
+            max_size: usize::MAX,
         }
     }
 }
@@ -105,7 +128,8 @@ impl Default for TFConfig {
 /// Result of a time-frequency transform
 #[derive(Debug, Clone)]
 pub struct TFResult {
-    /// Time points (in samples or seconds if sample rate is provided)
+    /// Time points (in samples or seconds if sample rate is provided); the middle of the
+    /// windows for the STFT and the reassigned spectrogram
     pub times: Vec<f64>,
 
     /// Frequency points (in normalized units or Hz if sample rate is provided)
@@ -125,7 +149,11 @@ pub struct TFResult {
 }
 
 /// Compute a time-frequency representation of a signal
-#[allow(dead_code)]
+///
+/// # Errors
+///
+/// Returns an error if the signal is longer than `max_size` or too short for the
+/// transform, or if a size or the frequency range in the configuration is not valid.
 pub fn time_frequency_transform<T>(
     signal: &[T],
     config: &TFConfig,
@@ -134,41 +162,57 @@ pub fn time_frequency_transform<T>(
 where
     T: NumCast + Copy + Debug,
 {
-    // Convert input to f64
-    let signal_f64: Vec<f64> = signal
+    if signal.len() > config.max_size {
+        return Err(FFTError::ValueError(format!(
+            "{} samples are more than max_size = {}",
+            signal.len(),
+            config.max_size
+        )));
+    }
+    if sample_rate.is_some_and(|fs| !(fs > 0.0 && fs.is_finite())) {
+        return Err(FFTError::ValueError(
+            "The sample rate must be positive".to_string(),
+        ));
+    }
+    let signal: Vec<f64> = signal
         .iter()
         .map(|&val| {
             NumCast::from(val)
-                .ok_or_else(|| FFTError::ValueError(format!("Could not convert {:?} to f64", val)))
+                .ok_or_else(|| FFTError::ValueError(format!("Could not convert {val:?} to f64")))
         })
         .collect::<FFTResult<Vec<_>>>()?;
 
-    match config.transform_type {
-        TFTransform::STFT => compute_stft(&signal_f64, config, sample_rate),
-        TFTransform::CWT => compute_cwt(&signal_f64, config, sample_rate),
-        TFTransform::ReassignedSpectrogram => {
-            compute_reassigned_spectrogram(&signal_f64, config, sample_rate)
-        }
-        TFTransform::SynchrosqueezedWT => {
-            compute_synchrosqueezed_wt(&signal_f64, config, sample_rate)
-        }
-        TFTransform::WVD => compute_wvd(&signal_f64, config, sample_rate),
-        TFTransform::SPWVD => compute_spwvd(&signal_f64, config, sample_rate),
-    }
+    let (times, frequencies, coefficients, metadata) = match config.transform_type {
+        TFTransform::STFT => stft(&signal, config)?,
+        TFTransform::CWT => cwt(&signal, config, sample_rate)?,
+        TFTransform::ReassignedSpectrogram => reassigned_spectrogram(&signal, config)?,
+        TFTransform::SynchrosqueezedWT => synchrosqueezed(&signal, config, sample_rate)?,
+        TFTransform::WVD => wigner_ville(&signal, signal.len(), 0)?,
+        TFTransform::SPWVD => wigner_ville(&signal, config.window_size / 2, config.hop_size)?,
+    };
+    let fs = sample_rate.unwrap_or(1.0);
+    Ok(TFResult {
+        times: times.iter().map(|t| t / fs).collect(),
+        frequencies: frequencies.iter().map(|f| f * fs).collect(),
+        coefficients,
+        sample_rate,
+        transform_type: config.transform_type,
+        metadata: metadata
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect(),
+    })
 }
 
-/// Compute Short-Time Fourier Transform (STFT)
-#[allow(dead_code)]
-fn compute_stft<T>(signal: &[T], config: &TFConfig, sample_rate: Option<f64>) -> FFTResult<TFResult>
-where
-    T: NumCast + Copy + Debug,
-{
-    // Get parameters from config
-    let window_size = config.window_size.min(config.max_size);
-    let hop_size = config.hop_size.min(window_size / 2);
-    let padded_size = window_size * config.zero_padding;
+/// Times in samples, frequencies in cycles per sample, coefficients, metadata
+type Parts = (
+    Vec<f64>,
+    Vec<f64>,
+    Array2<Complex64>,
+    Vec<(&'static str, f64)>,
+);
 
-    // Create window function
+fn window_values(config: &TFConfig) -> FFTResult<Vec<f64>> {
     let window_type = match config.window_function {
         WindowFunction::None => crate::window::Window::Rectangular,
         WindowFunction::Hann => crate::window::Window::Hann,
@@ -177,688 +221,336 @@ where
         WindowFunction::FlatTop => crate::window::Window::FlatTop,
         WindowFunction::Kaiser => crate::window::Window::Kaiser(5.0), // Default beta
     };
-    let window = window::get_window(window_type, window_size, true)?;
-
-    // Calculate number of frames based on _signal length, window size, and hop size
-    let num_frames = ((signal.len() - window_size) / hop_size) + 1;
-
-    // Limit number of frames for testing to avoid timeouts
-    let num_frames = num_frames.min(config.max_size / window_size);
-
-    // Calculate number of frequency bins (half of padded window size + 1)
-    let num_bins = padded_size / 2 + 1;
-
-    // Create arrays for time and frequency points
-    let mut times = Vec::with_capacity(num_frames);
-    let mut frequencies = Vec::with_capacity(num_bins);
-
-    // Initialize result matrix
-    let mut coefficients = Array2::zeros((num_frames, num_bins));
-
-    // Calculate time points
-    for i in 0..num_frames {
-        let time = (i * hop_size) as f64;
-        times.push(if let Some(fs) = sample_rate {
-            time / fs
-        } else {
-            time
-        });
-    }
-
-    // Calculate frequency points
-    for k in 0..num_bins {
-        let freq = k as f64 / padded_size as f64;
-        frequencies.push(if let Some(fs) = sample_rate {
-            freq * fs
-        } else {
-            freq
-        });
-    }
-
-    // Compute STFT frame by frame
-    for (frame, &time) in times.iter().enumerate().take(num_frames) {
-        // Extract frame
-        let start = (time * sample_rate.unwrap_or(1.0)) as usize;
-
-        // Skip if frame would go beyond _signal bounds
-        if start + window_size > signal.len() {
-            continue;
-        }
-
-        // Apply window function
-        let mut windowed_frame = Vec::with_capacity(padded_size);
-
-        // Copy frame and apply window
-        for i in 0..window_size {
-            let _signal_val: f64 = NumCast::from(signal[start + i]).ok_or_else(|| {
-                FFTError::ValueError("Failed to convert _signal value to f64".to_string())
-            })?;
-            windowed_frame.push(Complex64::new(_signal_val * window[i], 0.0));
-        }
-
-        // Zero-padding
-        windowed_frame.resize(padded_size, Complex64::new(0.0, 0.0));
-
-        // Compute FFT
-        let spectrum = fft(&windowed_frame, None)?;
-
-        // Store result
-        for (bin, &coef) in spectrum.iter().enumerate().take(num_bins) {
-            coefficients[[frame, bin]] = coef;
-        }
-    }
-
-    // Create metadata
-    let mut metadata = HashMap::new();
-    metadata.insert("window_size".to_string(), window_size as f64);
-    metadata.insert("hop_size".to_string(), hop_size as f64);
-    metadata.insert("zero_padding".to_string(), config.zero_padding as f64);
-    metadata.insert(
-        "time_resolution".to_string(),
-        hop_size as f64 / sample_rate.unwrap_or(1.0),
-    );
-    metadata.insert(
-        "freq_resolution".to_string(),
-        sample_rate.unwrap_or(1.0) / padded_size as f64,
-    );
-
-    Ok(TFResult {
-        times,
-        frequencies,
-        coefficients,
-        sample_rate,
-        transform_type: TFTransform::STFT,
-        metadata,
-    })
+    Ok(window::get_window(window_type, config.window_size, true)?.to_vec())
 }
 
-/// Compute Continuous Wavelet Transform (CWT)
-#[allow(dead_code)]
-fn compute_cwt<T>(signal: &[T], config: &TFConfig, sample_rate: Option<f64>) -> FFTResult<TFResult>
-where
-    T: NumCast + Copy + Debug,
-{
-    // Signal length
-    let n = signal.len().min(config.max_size);
-
-    // Calculate frequencies (scales)
-    let min_freq = config.frequency_range.0;
-    let max_freq = config.frequency_range.1;
-    let num_freqs = config.frequency_bins.min(config.max_size / 4);
-
-    // Create logarithmically spaced frequencies
-    let log_min = min_freq.ln();
-    let log_max = max_freq.ln();
-    let log_step = (log_max - log_min) / (num_freqs as f64 - 1.0);
-
-    let mut frequencies = Vec::with_capacity(num_freqs);
-    for i in 0..num_freqs {
-        let log_freq = log_min + i as f64 * log_step;
-        frequencies.push(log_freq.exp());
+/// The spectra of all frames, each with time 0 at its first sample
+///
+/// The frames are moved by `shift` samples, and samples outside of the signal are zero.
+fn frames(
+    signal: &[f64],
+    window: &[f64],
+    config: &TFConfig,
+    shift: isize,
+) -> FFTResult<Array2<Complex64>> {
+    let size = window.len();
+    if size == 0 || config.hop_size == 0 || config.zero_padding == 0 {
+        return Err(FFTError::ValueError(
+            "window_size, hop_size and zero_padding must not be 0".to_string(),
+        ));
     }
-
-    // Calculate times
-    let mut times = Vec::with_capacity(n);
-    for i in 0..n {
-        let time = i as f64;
-        times.push(if let Some(fs) = sample_rate {
-            time / fs
-        } else {
-            time
-        });
+    if signal.len() < size {
+        return Err(FFTError::ValueError(format!(
+            "{} samples are fewer than window_size = {size}",
+            signal.len()
+        )));
     }
-
-    // For each scale/frequency (limit for testing to avoid timeouts)
-    let max_freqs = frequencies.len().min(32); // Increased to cover full range for better accuracy
-
-    // Initialize result matrix - only for the frequencies we'll actually compute
-    let mut coefficients = Array2::zeros((max_freqs, n));
-
-    // Adjust frequencies array to match what we compute
-    frequencies.truncate(max_freqs);
-
-    // Convert _signal to complex for FFT
-    let mut signal_complex = Vec::with_capacity(n);
-    for &val in signal.iter().take(n) {
-        let val_f64: f64 = NumCast::from(val).ok_or_else(|| {
-            FFTError::ValueError("Failed to convert _signal value to f64".to_string())
-        })?;
-        signal_complex.push(Complex64::new(val_f64, 0.0));
-    }
-
-    // Compute FFT of _signal
-    let signal_fft = fft(&signal_complex, None)?;
-
-    for (i, &scale_freq) in frequencies.iter().enumerate() {
-        // Create wavelet for this scale
-        let wavelet_fft = create_wavelet_fft(
-            config.wavelet_type,
-            scale_freq,
-            n,
-            sample_rate.unwrap_or(1.0),
-        )?;
-
-        // Multiply _signal FFT with wavelet FFT (convolution in time domain)
-        let mut product = Vec::with_capacity(n);
-        for j in 0..n {
-            product.push(signal_fft[j] * wavelet_fft[j].conj()); // Use conjugate for proper convolution
+    let count = (signal.len() - size) / config.hop_size + 1;
+    let padded = size * config.zero_padding;
+    let mut result = Array2::zeros((count, padded / 2 + 1));
+    for (frame, mut row) in result.rows_mut().into_iter().enumerate() {
+        let mut values = vec![Complex64::new(0.0, 0.0); padded];
+        for (i, (value, w)) in values.iter_mut().zip(window).enumerate() {
+            let sample = (frame * config.hop_size + i)
+                .checked_add_signed(shift)
+                .and_then(|index| signal.get(index));
+            value.re = sample.map_or(0.0, |x| x * w);
         }
-
-        // Inverse FFT to get CWT coefficients at this scale
-        let result = ifft(&product, None)?;
-
-        // Store result
-        for (j, &coef) in result.iter().enumerate().take(n) {
-            coefficients[[i, j]] = coef;
-        }
+        let spectrum = fft(&values, None)?;
+        row.iter_mut().zip(spectrum).for_each(|(r, v)| *r = v);
     }
-
-    // Create metadata
-    let mut metadata = HashMap::new();
-    metadata.insert("min_freq".to_string(), min_freq);
-    metadata.insert("max_freq".to_string(), max_freq);
-    metadata.insert("num_freqs".to_string(), max_freqs as f64);
-    metadata.insert(
-        "wavelet_type".to_string(),
-        match config.wavelet_type {
-            WaveletType::Morlet => 0.0,
-            WaveletType::MexicanHat => 1.0,
-            WaveletType::Paul => 2.0,
-            WaveletType::DOG => 3.0,
-        },
-    );
-
-    Ok(TFResult {
-        times,
-        frequencies,
-        coefficients,
-        sample_rate,
-        transform_type: TFTransform::CWT,
-        metadata,
-    })
+    Ok(result)
 }
 
-/// Create the FFT of a wavelet at a given scale/frequency
-#[allow(dead_code)]
-fn create_wavelet_fft(
-    wavelet_type: WaveletType,
-    scale_freq: f64,
-    n: usize,
-    sample_rate: f64,
-) -> FFTResult<Vec<Complex64>> {
-    let dt = 1.0 / sample_rate;
-
-    // Normalized frequency vector in Hz
-    let mut freqs = Vec::with_capacity(n);
-    for k in 0..n {
-        let freq = if k <= n / 2 {
-            k as f64 / (n as f64 * dt)
-        } else {
-            -((n - k) as f64) / (n as f64 * dt)
-        };
-        freqs.push(freq);
-    }
-
-    // Initialize wavelet in frequency domain
-    let mut wavelet_fft = vec![Complex64::new(0.0, 0.0); n];
-
-    match wavelet_type {
-        WaveletType::Morlet => {
-            // Morlet wavelet central angular frequency (dimensionless)
-            let omega0 = 6.0;
-            // Scale is chosen so that norm_freq = freq * scale peaks at freq = scale_freq.
-            // norm_freq == omega0 when freq == scale_freq  =>  scale = omega0 / scale_freq
-            let scale = omega0 / scale_freq;
-
-            for (k, &freq) in freqs.iter().enumerate().take(n) {
-                let norm_freq = freq * scale;
-                if norm_freq > 0.0 {
-                    // Morlet wavelet in frequency domain:
-                    // Ψ̂(ω) ∝ exp(-½(ω - ω₀)²)  (admissibility correction negligible for ω₀≥5)
-                    let exp_term = (-0.5 * (norm_freq - omega0).powi(2)).exp();
-                    wavelet_fft[k] = Complex64::new(exp_term * scale.sqrt(), 0.0);
-                }
-            }
-        }
-        WaveletType::MexicanHat => {
-            // Mexican hat (Ricker) wavelet: Ψ̂(ω) ∝ ω² exp(-½ω²)
-            // Peaks at |ω| = √2  =>  scale = √2 / scale_freq
-            let scale = 2.0_f64.sqrt() / scale_freq;
-
-            for (k, &freq) in freqs.iter().enumerate().take(n) {
-                let norm_freq = freq * scale;
-                if norm_freq > 0.0 {
-                    let exp_term = (-0.5 * norm_freq.powi(2)).exp();
-                    wavelet_fft[k] =
-                        Complex64::new(exp_term * norm_freq.powi(2) * scale.sqrt(), 0.0);
-                }
-            }
-        }
-        WaveletType::Paul => {
-            // Paul wavelet of order m: Ψ̂(ω) ∝ ωᵐ exp(-ω)
-            // Peaks at ω = m  =>  scale = m / scale_freq
-            let m = 4i32; // Order of the wavelet
-            let scale = m as f64 / scale_freq;
-
-            for (k, &freq) in freqs.iter().enumerate().take(n) {
-                let norm_freq = freq * scale;
-                if norm_freq > 0.0 {
-                    let exp_term = (-norm_freq).exp();
-                    wavelet_fft[k] =
-                        Complex64::new(scale.sqrt() * norm_freq.powi(m) * exp_term, 0.0);
-                }
-            }
-        }
-        WaveletType::DOG => {
-            // Derivative-of-Gaussian wavelet of order m: Ψ̂(ω) ∝ (iω)ᵐ exp(-½ω²)
-            // Magnitude peaks at |ω| = √m  =>  scale = √m / scale_freq
-            let m = 2i32; // Order of the derivative
-            let scale = (m as f64).sqrt() / scale_freq;
-
-            for (k, &freq) in freqs.iter().enumerate().take(n) {
-                let norm_freq = freq * scale;
-                if norm_freq > 0.0 {
-                    let exp_term = (-0.5 * norm_freq.powi(2)).exp();
-                    let real_part = exp_term * norm_freq.powi(m) * scale.sqrt();
-                    let complex_part = Complex64::i().powi(m);
-                    wavelet_fft[k] = Complex64::new(real_part, 0.0) * complex_part;
-                }
-            }
-        }
-    }
-
-    Ok(wavelet_fft)
+/// Compute Short-Time Fourier Transform (STFT)
+fn stft(signal: &[f64], config: &TFConfig) -> FFTResult<Parts> {
+    let window = window_values(config)?;
+    let coefficients = frames(signal, &window, config, 0)?;
+    let (count, bins) = coefficients.dim();
+    let padded = (config.window_size * config.zero_padding) as f64;
+    let middle = (config.window_size - 1) as f64 / 2.0;
+    Ok((
+        (0..count)
+            .map(|i| (i * config.hop_size) as f64 + middle)
+            .collect(),
+        (0..bins).map(|k| k as f64 / padded).collect(),
+        coefficients,
+        vec![
+            ("window_size", config.window_size as f64),
+            ("hop_size", config.hop_size as f64),
+            ("zero_padding", config.zero_padding as f64),
+        ],
+    ))
 }
 
 /// Compute reassigned spectrogram
-#[allow(dead_code)]
-fn compute_reassigned_spectrogram(
-    signal: &[f64],
-    config: &TFConfig,
-    sample_rate: Option<f64>,
-) -> FFTResult<TFResult> {
-    // For simplicity, we'll implement a basic version of the reassigned spectrogram
-    // just to demonstrate the concept. A full implementation would be more complex.
+fn reassigned_spectrogram(signal: &[f64], config: &TFConfig) -> FFTResult<Parts> {
+    let (times, frequencies, values, mut metadata) = stft(signal, config)?;
+    let window = window_values(config)?;
+    let middle = (config.window_size - 1) as f64 / 2.0;
+    let ramp: Vec<f64> = window
+        .iter()
+        .enumerate()
+        .map(|(i, w)| w * (i as f64 - middle))
+        .collect();
+    let weighted = frames(signal, &ramp, config, 0)?;
+    let before = frames(signal, &window, config, -1)?;
+    let after = frames(signal, &window, config, 1)?;
 
-    // First, compute regular STFT
-    let stft_result = compute_stft(signal, config, sample_rate)?;
+    let (count, bins) = values.dim();
+    let padded = (config.window_size * config.zero_padding) as f64;
+    let nearest = |x: f64, size: usize| (x.round().max(0.0) as usize).min(size - 1);
+    let mut energy = Array2::zeros((count, bins));
+    for ((i, k), &value) in values.indexed_iter() {
+        let power = value.norm_sqr();
+        if power == 0.0 {
+            continue;
+        }
+        let delay = (weighted[[i, k]] * value.conj()).re / power;
+        // Advance of the phase in one sample, beyond the one of bin k. This needs no
+        // derivative of the window, and is exact for a single oscillation.
+        let bin = Complex64::cis(-2.0 * PI * frequencies[k]);
+        let advance = (after[[i, k]] * value.conj() * bin).arg()
+            + (value * before[[i, k]].conj() * bin).arg();
+        let frequency = frequencies[k] + advance / (4.0 * PI);
+        // The spectrum of a real signal is symmetric about 0 and 1/2.
+        let folded = 0.5 - (0.5 - frequency.abs()).abs();
+        let row = nearest(i as f64 + delay / config.hop_size as f64, count);
+        energy[[row, nearest(folded * padded, bins)]] += Complex64::new(power, 0.0);
+    }
+    metadata.push(("reassigned", 1.0));
+    Ok((times, frequencies, energy, metadata))
+}
 
-    // Get dimensions
-    let num_frames = stft_result.times.len();
-    let num_bins = stft_result.frequencies.len();
-
-    // Create reassigned spectrogram with the same dimensions
-    let mut reassigned = Array2::zeros((num_frames, num_bins));
-
-    // For demonstration, we'll just simulate reassignment by slightly shifting energy
-    // In a real implementation, we would compute instantaneous frequency and group delay
-
-    // Limit processing to avoid timeouts
-    let max_frames = num_frames.min(config.max_size / num_bins);
-    let max_bins = num_bins.min(config.max_size / 2);
-
-    for i in 1..max_frames - 1 {
-        for j in 1..max_bins - 1 {
-            // Get magnitude from original STFT
-            let mag = stft_result.coefficients[[i, j]].norm();
-
-            // Find the maximum magnitude among neighbors (simple approach)
-            let neighbors = [
-                stft_result.coefficients[[i - 1, j - 1]].norm(),
-                stft_result.coefficients[[i - 1, j]].norm(),
-                stft_result.coefficients[[i - 1, j + 1]].norm(),
-                stft_result.coefficients[[i, j - 1]].norm(),
-                stft_result.coefficients[[i, j + 1]].norm(),
-                stft_result.coefficients[[i + 1, j - 1]].norm(),
-                stft_result.coefficients[[i + 1, j]].norm(),
-                stft_result.coefficients[[i + 1, j + 1]].norm(),
-            ];
-
-            let max_idx = neighbors
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.partial_cmp(b).expect("Operation failed"))
-                .map(|(idx, _)| idx)
-                .unwrap_or(0);
-
-            // Reassign energy to the maximum neighbor
-            match max_idx {
-                0 => reassigned[[i - 1, j - 1]] += mag,
-                1 => reassigned[[i - 1, j]] += mag,
-                2 => reassigned[[i - 1, j + 1]] += mag,
-                3 => reassigned[[i, j - 1]] += mag,
-                4 => reassigned[[i, j + 1]] += mag,
-                5 => reassigned[[i + 1, j - 1]] += mag,
-                6 => reassigned[[i + 1, j]] += mag,
-                7 => reassigned[[i + 1, j + 1]] += mag,
-                _ => reassigned[[i, j]] += mag,
-            }
+/// Fourier transform of a wavelet of unit energy, for a positive angular frequency
+fn wavelet_spectrum(wavelet: WaveletType, omega: f64) -> f64 {
+    match wavelet {
+        WaveletType::Morlet => PI.powf(-0.25) * (-0.5 * (omega - 6.0).powi(2)).exp(),
+        // 2^4 / sqrt(4 * 7!)
+        WaveletType::Paul => 16.0 / 20160.0_f64.sqrt() * omega.powi(4) * (-omega).exp(),
+        // 1 / sqrt(Gamma(5/2)), with Gamma(5/2) = 3 sqrt(pi) / 4
+        WaveletType::MexicanHat | WaveletType::DOG => {
+            (0.75 * PI.sqrt()).sqrt().recip() * omega.powi(2) * (-0.5 * omega.powi(2)).exp()
         }
     }
+}
 
-    // Convert back to complex (using phase from original STFT)
-    let mut coefficients = Array2::zeros((num_frames, num_bins));
-    for i in 0..max_frames {
-        for j in 0..max_bins {
-            let phase = stft_result.coefficients[[i, j]].arg();
-            coefficients[[i, j]] = Complex64::from_polar(reassigned[[i, j]], phase);
-        }
+/// Angular frequency at which the spectrum of the wavelet is largest
+fn wavelet_peak(wavelet: WaveletType) -> f64 {
+    match wavelet {
+        WaveletType::Morlet => 6.0,
+        WaveletType::Paul => 4.0,
+        WaveletType::MexicanHat | WaveletType::DOG => 2.0_f64.sqrt(),
     }
+}
 
-    // Create metadata
-    let mut metadata = HashMap::new();
-    metadata.insert("window_size".to_string(), config.window_size as f64);
-    metadata.insert("hop_size".to_string(), config.hop_size as f64);
-    metadata.insert("reassigned".to_string(), 1.0);
+/// Logarithmically spaced frequencies in cycles per sample
+fn wavelet_frequencies(config: &TFConfig, sample_rate: Option<f64>) -> FFTResult<Vec<f64>> {
+    let (low, high) = config.frequency_range;
+    let fs = sample_rate.unwrap_or(1.0);
+    if !(0.0 < low && low <= high && high <= fs / 2.0) {
+        return Err(FFTError::ValueError(format!(
+            "The frequency range {low} to {high} is not between 0 and {}",
+            fs / 2.0
+        )));
+    }
+    let bins = config.frequency_bins;
+    if bins == 0 {
+        return Err(FFTError::ValueError(
+            "frequency_bins must not be 0".to_string(),
+        ));
+    }
+    let step = (high / low).ln() / (bins.max(2) - 1) as f64;
+    Ok((0..bins)
+        .map(|i| low / fs * (step * i as f64).exp())
+        .collect())
+}
 
-    Ok(TFResult {
-        times: stft_result.times,
-        frequencies: stft_result.frequencies,
-        coefficients,
-        sample_rate,
-        transform_type: TFTransform::ReassignedSpectrogram,
-        metadata,
-    })
+fn spectrum_of(signal: &[f64]) -> FFTResult<Vec<Complex64>> {
+    if signal.is_empty() {
+        return Err(FFTError::ValueError("The signal is empty".to_string()));
+    }
+    let values: Vec<Complex64> = signal.iter().map(|&v| Complex64::new(v, 0.0)).collect();
+    fft(&values, None)
+}
+
+/// Compute Continuous Wavelet Transform (CWT)
+fn cwt(signal: &[f64], config: &TFConfig, sample_rate: Option<f64>) -> FFTResult<Parts> {
+    let n = signal.len();
+    let frequencies = wavelet_frequencies(config, sample_rate)?;
+    let spectrum = spectrum_of(signal)?;
+    let wavelet = config.wavelet_type;
+    // These wavelets are real, so their spectrum is the same for negative frequencies.
+    let real = matches!(wavelet, WaveletType::MexicanHat | WaveletType::DOG);
+    let mut coefficients = Array2::zeros((frequencies.len(), n));
+    for (mut row, frequency) in coefficients.rows_mut().into_iter().zip(&frequencies) {
+        let scale = wavelet_peak(wavelet) / frequency;
+        let product: Vec<Complex64> = spectrum
+            .iter()
+            .enumerate()
+            .map(|(k, v)| {
+                let positive = 2 * k <= n;
+                if k == 0 || !(positive || real) {
+                    return Complex64::new(0.0, 0.0);
+                }
+                let omega = k.min(n - k) as f64 / n as f64 * scale;
+                v * wavelet_spectrum(wavelet, omega) * scale.sqrt()
+            })
+            .collect();
+        row.iter_mut()
+            .zip(ifft(&product, None)?)
+            .for_each(|(r, v)| *r = v);
+    }
+    let metadata = vec![
+        ("min_freq", config.frequency_range.0),
+        ("max_freq", config.frequency_range.1),
+        ("num_freqs", frequencies.len() as f64),
+        (
+            "wavelet_type",
+            match wavelet {
+                WaveletType::Morlet => 0.0,
+                WaveletType::MexicanHat => 1.0,
+                WaveletType::Paul => 2.0,
+                WaveletType::DOG => 3.0,
+            },
+        ),
+    ];
+    let times = (0..n).map(|i| i as f64).collect();
+    Ok((times, frequencies, coefficients, metadata))
 }
 
 /// Compute synchrosqueezed wavelet transform
-#[allow(dead_code)]
-fn compute_synchrosqueezed_wt(
+fn synchrosqueezed(
     signal: &[f64],
     config: &TFConfig,
     sample_rate: Option<f64>,
-) -> FFTResult<TFResult> {
-    // First, compute CWT
-    let cwt_result = compute_cwt(signal, config, sample_rate)?;
+) -> FFTResult<Parts> {
+    let n = signal.len();
+    let frequencies = wavelet_frequencies(config, sample_rate)?;
+    let bins = frequencies.len();
+    let step = (frequencies[bins - 1] / frequencies[0]).ln() / (bins.max(2) - 1) as f64;
+    if step == 0.0 {
+        return Err(FFTError::ValueError(
+            "Synchrosqueezing requires at least two frequencies".to_string(),
+        ));
+    }
+    let spectrum = spectrum_of(signal)?;
+    let wavelet = config.wavelet_type;
+    // The integral of the spectrum of the wavelet over the logarithm of the frequency.
+    // The trapezoidal rule converges exponentially here.
+    let integral: f64 = (-4000..=500)
+        .map(|i| 0.01 * wavelet_spectrum(wavelet, (0.01 * i as f64).exp()))
+        .sum();
 
-    // Get dimensions
-    let num_scales = cwt_result.frequencies.len();
-    let num_times = cwt_result.times.len();
-
-    // Create synchrosqueezed transform with the same dimensions
-    let mut synchro = Array2::zeros((num_scales, num_times));
-
-    // For demonstration, we'll just simulate synchrosqueezing by slightly
-    // redistributing energy. In a real implementation, we would compute
-    // the instantaneous frequency at each time-frequency point.
-
-    // Limit processing to avoid timeouts
-    let max_scales = num_scales.min(3); // Use only a few scales to avoid timeouts
-    let max_times = num_times.min(config.max_size);
-
-    for i in 1..max_scales - 1 {
-        for j in 1..max_times - 1 {
-            // Get magnitude from original CWT
-            let mag = cwt_result.coefficients[[i, j]].norm();
-
-            // Compute approximate "instantaneous frequency"
-            // In a real implementation, this would be the phase derivative
-            let phase_diff = (cwt_result.coefficients[[i, j + 1]].arg()
-                - cwt_result.coefficients[[i, j - 1]].arg())
-                / 2.0;
-
-            // Find nearest frequency bin
-            let inst_freq = phase_diff / (2.0 * std::f64::consts::PI) * sample_rate.unwrap_or(1.0);
-            let closest_bin = cwt_result
-                .frequencies
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| {
-                    (*a - inst_freq)
-                        .abs()
-                        .partial_cmp(&(*b - inst_freq).abs())
-                        .expect("Operation failed")
-                })
-                .map(|(idx, _)| idx)
-                .unwrap_or(i);
-
-            // Reassign energy to the closest frequency bin
-            synchro[[closest_bin, j]] += mag;
+    let mut coefficients = Array2::zeros((bins, n));
+    for frequency in &frequencies {
+        let scale = wavelet_peak(wavelet) / frequency;
+        // The transform with an analytic wavelet, and its derivative in time
+        let mut values = Vec::with_capacity(n);
+        let mut derivative = Vec::with_capacity(n);
+        for (k, v) in spectrum.iter().enumerate() {
+            let position = k as f64 / n as f64;
+            let weight = if k == 0 || 2 * k > n {
+                0.0
+            } else if 2 * k == n {
+                0.5
+            } else {
+                1.0
+            };
+            let value = v * weight * wavelet_spectrum(wavelet, position * scale);
+            values.push(value);
+            derivative.push(value * position);
+        }
+        let values = ifft(&values, None)?;
+        let derivative = ifft(&derivative, None)?;
+        for (time, (value, derivative)) in values.iter().zip(&derivative).enumerate() {
+            let power = value.norm_sqr();
+            if power == 0.0 {
+                continue;
+            }
+            let instantaneous = (derivative * value.conj()).re / power;
+            let bin = ((instantaneous / frequencies[0]).ln() / step).round();
+            if bin >= 0.0 && bin < bins as f64 {
+                coefficients[[bin as usize, time]] += value * (2.0 * step / integral);
+            }
         }
     }
-
-    // Convert back to complex (using phase from original CWT)
-    let mut coefficients = Array2::zeros((num_scales, num_times));
-    for i in 0..max_scales {
-        for j in 0..max_times {
-            let phase = cwt_result.coefficients[[i, j]].arg();
-            coefficients[[i, j]] = Complex64::from_polar(synchro[[i, j]], phase);
-        }
-    }
-
-    // Create metadata
-    let mut metadata = HashMap::new();
-    metadata.insert("synchrosqueezed".to_string(), 1.0);
-    metadata.insert("min_freq".to_string(), config.frequency_range.0);
-    metadata.insert("max_freq".to_string(), config.frequency_range.1);
-    metadata.insert("num_freqs".to_string(), config.frequency_bins as f64);
-
-    Ok(TFResult {
-        times: cwt_result.times,
-        frequencies: cwt_result.frequencies,
-        coefficients,
-        sample_rate,
-        transform_type: TFTransform::SynchrosqueezedWT,
-        metadata,
-    })
+    let metadata = vec![
+        ("synchrosqueezed", 1.0),
+        ("min_freq", config.frequency_range.0),
+        ("max_freq", config.frequency_range.1),
+        ("num_freqs", bins as f64),
+    ];
+    let times = (0..n).map(|i| i as f64).collect();
+    Ok((times, frequencies, coefficients, metadata))
 }
 
-/// Compute analytic signal (Hilbert transform via FFT)
-///
-/// Returns a complex array where the real part is the original signal and the imaginary
-/// part is the 90-degree phase-shifted version. Uses the one-sided spectrum approach.
+/// The signal without its negative frequencies; the real part is the signal
 fn compute_analytic_signal(signal: &[f64]) -> FFTResult<Vec<Complex64>> {
     let n = signal.len();
-    if n == 0 {
-        return Ok(vec![]);
-    }
-
-    // Build complex signal and compute FFT
-    let complex_signal: Vec<Complex64> = signal.iter().map(|&v| Complex64::new(v, 0.0)).collect();
-
-    let mut spectrum = fft(&complex_signal, None)?;
-
-    // Double positive frequencies (analytic signal: zero-out negative freqs, double positive)
-    // spectrum[0] and spectrum[n/2] (if n even) are kept unchanged
-    // indices 1..(n/2) are doubled
-    // indices (n/2+1)..n are zeroed
-    let half = n / 2;
-    for k in 1..half {
-        spectrum[k] *= 2.0;
-    }
-    // Negative frequencies start at index (half+1) for both even and odd n
-    let neg_start = half + 1;
-    for k in neg_start..n {
-        spectrum[k] = Complex64::new(0.0, 0.0);
-    }
-
-    // Inverse FFT to get analytic signal
-    let analytic = ifft(&spectrum, None)?;
-    Ok(analytic)
-}
-
-/// Compute Wigner-Ville Distribution (WVD)
-///
-/// The WVD is defined as:
-///   W(t, f) = ∫ z(t + τ/2) · z*(t - τ/2) · exp(-j·2π·f·τ) dτ
-///
-/// where z is the analytic signal. This is implemented via a per-time FFT of the
-/// instantaneous autocorrelation kernel R(t, τ) = z(t + τ/2) · z*(t - τ/2).
-fn compute_wvd(signal: &[f64], config: &TFConfig, sample_rate: Option<f64>) -> FFTResult<TFResult> {
-    let n = signal.len().min(config.max_size);
-    if n < 2 {
-        return Err(FFTError::ValueError(
-            "Signal too short for WVD computation".to_string(),
-        ));
-    }
-
-    // Get analytic signal
-    let z = compute_analytic_signal(&signal[..n])?;
-
-    // Number of frequency bins; use the signal length (full resolution)
-    let nfft = n;
-    let num_bins = nfft / 2 + 1; // one-sided
-
-    // Times: each sample is a time bin
-    let times: Vec<f64> = (0..n)
-        .map(|i| {
-            let t = i as f64;
-            sample_rate.map_or(t, |fs| t / fs)
-        })
-        .collect();
-
-    // Frequencies: one-sided
-    let frequencies: Vec<f64> = (0..num_bins)
-        .map(|k| {
-            let f = k as f64 / nfft as f64;
-            sample_rate.map_or(f, |fs| f * fs)
-        })
-        .collect();
-
-    let mut coefficients = Array2::zeros((n, num_bins));
-
-    // For each time t, form the kernel and FFT it
-    for t in 0..n {
-        // Lag range: -(t).min(n-1-t) .. (t).min(n-1-t)
-        let max_lag = t.min(n - 1 - t);
-
-        // Build the full two-sided autocorrelation kernel of length nfft
-        let mut kernel = vec![Complex64::new(0.0, 0.0); nfft];
-
-        for lag in 0..=max_lag {
-            let t_plus = (t + lag) % n;
-            let t_minus = (t + n - lag) % n;
-            let val = z[t_plus] * z[t_minus].conj();
-
-            kernel[lag] = val;
-            if lag > 0 {
-                // Wrap negative lag to index nfft - lag
-                kernel[nfft - lag] = val.conj();
-            }
-        }
-
-        // FFT the kernel to get WVD at time t
-        let wvd_row = fft(&kernel, None)?;
-
-        // Store positive-frequency bins
-        for k in 0..num_bins {
-            coefficients[[t, k]] = wvd_row[k];
+    let mut spectrum = spectrum_of(signal)?;
+    for (k, value) in spectrum.iter_mut().enumerate().skip(1) {
+        if 2 * k < n {
+            *value *= 2.0;
+        } else if 2 * k > n {
+            *value = Complex64::new(0.0, 0.0);
         }
     }
-
-    let mut metadata = HashMap::new();
-    metadata.insert("nfft".to_string(), nfft as f64);
-    metadata.insert("num_time_bins".to_string(), n as f64);
-
-    Ok(TFResult {
-        times,
-        frequencies,
-        coefficients,
-        sample_rate,
-        transform_type: TFTransform::WVD,
-        metadata,
-    })
+    ifft(&spectrum, None)
 }
 
-/// Compute Smoothed Pseudo Wigner-Ville Distribution (SPWVD)
+/// Compute the Wigner-Ville distribution
 ///
-/// SPWVD extends WVD by applying separable smoothing windows in both time and
-/// frequency lag directions, reducing cross-term interference at the cost of
-/// resolution. Here a rectangular window is used for the lag domain (controlled by
-/// `config.window_size`) and an optional time-smoothing average is applied
-/// by accumulating WVD slices over a neighbourhood of `config.hop_size` samples.
-fn compute_spwvd(
-    signal: &[f64],
-    config: &TFConfig,
-    sample_rate: Option<f64>,
-) -> FFTResult<TFResult> {
-    let n = signal.len().min(config.max_size);
+/// ```text
+/// W(t, f) = ∫ z(t + τ/2) · z*(t - τ/2) · exp(-j·2π·f·τ) dτ
+/// ```
+///
+/// with the analytic signal z, for even τ with |τ/2| up to `lags`, and averaged over
+/// `smoothing` samples to both sides.
+fn wigner_ville(signal: &[f64], lags: usize, smoothing: usize) -> FFTResult<Parts> {
+    let n = signal.len();
     if n < 2 {
         return Err(FFTError::ValueError(
-            "Signal too short for SPWVD computation".to_string(),
+            "Signal too short for the Wigner-Ville distribution".to_string(),
         ));
     }
-
-    // Get analytic signal
-    let z = compute_analytic_signal(&signal[..n])?;
-
-    let nfft = n;
-    let num_bins = nfft / 2 + 1;
-
-    let times: Vec<f64> = (0..n)
-        .map(|i| {
-            let t = i as f64;
-            sample_rate.map_or(t, |fs| t / fs)
-        })
-        .collect();
-
-    let frequencies: Vec<f64> = (0..num_bins)
-        .map(|k| {
-            let f = k as f64 / nfft as f64;
-            sample_rate.map_or(f, |fs| f * fs)
-        })
-        .collect();
-
-    // Frequency-smoothing lag window half-length
-    let lag_half = (config.window_size / 2).min(n / 2).max(1);
-    // Time-smoothing half-width (use hop_size as surrogate)
-    let time_half = config.hop_size.min(n / 4);
-
-    let mut coefficients = Array2::zeros((n, num_bins));
-
-    // Accumulate smoothed WVD
-    for t in 0..n {
-        // Time-smoothing: average over neighbouring time points
-        let t_start = t.saturating_sub(time_half);
-        let t_end = (t + time_half + 1).min(n);
-        let t_count = (t_end - t_start) as f64;
-
-        let mut accum = vec![Complex64::new(0.0, 0.0); nfft];
-
-        for t_centre in t_start..t_end {
-            let max_lag = lag_half.min(t_centre).min(n - 1 - t_centre);
-            let mut kernel = vec![Complex64::new(0.0, 0.0); nfft];
-
-            for lag in 0..=max_lag {
-                let t_plus = t_centre + lag;
-                let t_minus = t_centre + n - lag; // equiv to (t_centre - lag + n) % n
-                let val = z[t_plus % n] * z[t_minus % n].conj();
-
-                kernel[lag] += val;
-                if lag > 0 {
-                    kernel[nfft - lag] += val.conj();
+    let z = compute_analytic_signal(signal)?;
+    let bins = n / 2 + 1;
+    let mut coefficients = Array2::zeros((n, bins));
+    for (t, mut row) in coefficients.rows_mut().into_iter().enumerate() {
+        let first = t.saturating_sub(smoothing);
+        let last = t.saturating_add(smoothing).min(n - 1);
+        let mut kernel = vec![Complex64::new(0.0, 0.0); n];
+        for middle in first..=last {
+            for half in 0..=lags.min(middle).min(n - 1 - middle) {
+                let value = z[middle + half] * z[middle - half].conj();
+                // τ = 2 half, modulo n because only the frequencies k/n are needed
+                let index = 2 * half % n;
+                kernel[index] += value;
+                if half > 0 {
+                    kernel[(n - index) % n] += value.conj();
                 }
             }
-
-            let row = fft(&kernel, None)?;
-            for k in 0..nfft {
-                accum[k] += row[k];
-            }
         }
-
-        // Normalise by number of time frames accumulated
-        for k in 0..num_bins {
-            coefficients[[t, k]] = accum[k] / t_count;
-        }
+        let scale = 2.0 / (last - first + 1) as f64;
+        row.iter_mut()
+            .zip(fft(&kernel, None)?)
+            .for_each(|(r, v)| *r = v * scale);
     }
-
-    let mut metadata = HashMap::new();
-    metadata.insert("nfft".to_string(), nfft as f64);
-    metadata.insert("lag_half".to_string(), lag_half as f64);
-    metadata.insert("time_half".to_string(), time_half as f64);
-
-    Ok(TFResult {
-        times,
-        frequencies,
+    let metadata = vec![
+        ("nfft", n as f64),
+        ("lag_half", lags.min(n / 2) as f64),
+        ("time_half", smoothing as f64),
+    ];
+    Ok((
+        (0..n).map(|i| i as f64).collect(),
+        (0..bins).map(|k| k as f64 / n as f64).collect(),
         coefficients,
-        sample_rate,
-        transform_type: TFTransform::SPWVD,
         metadata,
-    })
+    ))
 }
 
 /// Calculate the spectrogram (magnitude squared of STFT)
-#[allow(dead_code)]
 pub fn spectrogram<T>(
     signal: &[T],
     config: &TFConfig,
@@ -867,17 +559,10 @@ pub fn spectrogram<T>(
 where
     T: NumCast + Copy + Debug,
 {
-    // Compute STFT
-    let stft_result = compute_stft(signal, config, sample_rate)?;
-
-    // Calculate magnitude squared (power)
-    let power = stft_result.coefficients.mapv(|c| c.norm_sqr());
-
-    Ok((stft_result.times, stft_result.frequencies, power))
+    power_of(signal, config, TFTransform::STFT, sample_rate)
 }
 
 /// Calculate the scalogram (magnitude squared of CWT)
-#[allow(dead_code)]
 pub fn scalogram<T>(
     signal: &[T],
     config: &TFConfig,
@@ -886,48 +571,54 @@ pub fn scalogram<T>(
 where
     T: NumCast + Copy + Debug,
 {
-    // Compute CWT
-    let cwt_result = compute_cwt(signal, config, sample_rate)?;
+    power_of(signal, config, TFTransform::CWT, sample_rate)
+}
 
-    // Calculate magnitude squared (power)
-    let power = cwt_result.coefficients.mapv(|c| c.norm_sqr());
-
-    Ok((cwt_result.times, cwt_result.frequencies, power))
+fn power_of<T>(
+    signal: &[T],
+    config: &TFConfig,
+    transform_type: TFTransform,
+    sample_rate: Option<f64>,
+) -> FFTResult<(Vec<f64>, Vec<f64>, Array2<f64>)>
+where
+    T: NumCast + Copy + Debug,
+{
+    let config = TFConfig {
+        transform_type,
+        ..config.clone()
+    };
+    let result = time_frequency_transform(signal, &config, sample_rate)?;
+    let power = result.coefficients.mapv(|c| c.norm_sqr());
+    Ok((result.times, result.frequencies, power))
 }
 
 /// Extract ridge (maximum energy path) from a time-frequency representation
-#[allow(dead_code)]
+///
+/// Returns the time and the frequency with the largest coefficient for every time.
 pub fn extract_ridge(tf_result: &TFResult) -> Vec<(f64, f64)> {
-    let num_times = tf_result.times.len();
-    let num_freqs = tf_result.frequencies.len();
-
-    // Limit processing to avoid timeouts
-    let max_times = num_times.min(500);
-
-    let mut ridge = Vec::with_capacity(max_times);
-
-    // For each time point, find the frequency with maximum energy
-    for j in 0..max_times {
-        let mut max_energy = 0.0;
-        let mut max_freq_idx = 0;
-
-        for i in 0..num_freqs {
-            let energy = tf_result.coefficients[[i, j]].norm_sqr();
-            if energy > max_energy {
-                max_energy = energy;
-                max_freq_idx = i;
-            }
-        }
-
-        // Add (time, frequency) point to ridge
-        ridge.push((tf_result.times[j], tf_result.frequencies[max_freq_idx]));
-    }
-
-    ridge
+    let rows_are_frequencies = matches!(
+        tf_result.transform_type,
+        TFTransform::CWT | TFTransform::SynchrosqueezedWT
+    );
+    let by_time = if rows_are_frequencies {
+        tf_result.coefficients.t()
+    } else {
+        tf_result.coefficients.view()
+    };
+    by_time
+        .rows()
+        .into_iter()
+        .zip(&tf_result.times)
+        .filter_map(|(row, &time)| {
+            row.iter()
+                .zip(&tf_result.frequencies)
+                .max_by(|(a, _), (b, _)| a.norm_sqr().total_cmp(&b.norm_sqr()))
+                .map(|(_, &frequency)| (time, frequency))
+        })
+        .collect()
 }
 
 #[cfg(test)]
-#[cfg(feature = "never")] // Disable tests to avoid timeouts
 mod tests {
     use super::*;
 
@@ -957,7 +648,8 @@ mod tests {
         };
 
         // Compute STFT
-        let result = compute_stft(&signal, &config, Some(sample_rate)).expect("Operation failed");
+        let result = time_frequency_transform(&signal, &config, Some(sample_rate))
+            .expect("Operation failed");
 
         // Check dimensions
         assert!(!result.times.is_empty());
@@ -1010,66 +702,17 @@ mod tests {
         };
 
         // Compute CWT
-        let result = compute_cwt(&signal, &config, Some(sample_rate)).expect("Operation failed");
+        let result = time_frequency_transform(&signal, &config, Some(sample_rate))
+            .expect("Operation failed");
 
-        // Check dimensions
-        assert_eq!(result.times.len(), signal.len().min(config.max_size));
-        // Note: CWT may limit frequencies to avoid timeouts
-        assert!(
-            result.frequencies.len() <= config.frequency_bins.min(config.max_size / 4),
-            "Expected at most {} frequencies, got {}",
-            config.frequency_bins.min(config.max_size / 4),
-            result.frequencies.len()
-        );
+        assert_eq!(result.times.len(), signal.len());
+        assert_eq!(result.frequencies.len(), 32);
+        assert_eq!(result.coefficients.dim(), (32, n));
 
-        // Check if peak frequency is close to the input frequency
-        let mut peak_scale = 0;
-        let mut max_energy = 0.0;
-
-        // Use the middle time point
-        let mid_time = result.times.len() / 2;
-
-        eprintln!(
-            "Test CWT: Available frequencies: {:?}",
-            &result.frequencies[..result.frequencies.len().min(16)]
-        );
-
-        // Only check frequencies that were actually computed (limited by max_freqs)
-        let computed_freqs = result.coefficients.shape()[0];
-        eprintln!(
-            "Test CWT: Number of computed frequencies: {}",
-            computed_freqs
-        );
-
-        for scale in 0..computed_freqs {
-            let energy = result.coefficients[[scale, mid_time]].norm_sqr();
-            if scale < 16 {
-                // Debug output for first 16
-                eprintln!(
-                    "  Freq[{}] = {:.1} Hz, Energy = {:.6}",
-                    scale, result.frequencies[scale], energy
-                );
-            }
-            if energy > max_energy {
-                max_energy = energy;
-                peak_scale = scale;
-            }
+        // The step of the frequencies is 4.6 percent.
+        for (time, frequency) in &extract_ridge(&result)[100..400] {
+            assert!((frequency / freq - 1.0).abs() < 0.04, "{time}: {frequency}");
         }
-
-        let peak_freq = result.frequencies[peak_scale];
-        eprintln!(
-            "Test CWT: Expected freq: {}, Found peak freq: {}, Error: {:.2}%",
-            freq,
-            peak_freq,
-            ((peak_freq - freq).abs() / freq * 100.0)
-        );
-        assert!(
-            (peak_freq - freq).abs() / freq < 0.35,
-            "Peak frequency {} is too far from expected {} (error: {:.2}%)",
-            peak_freq,
-            freq,
-            ((peak_freq - freq).abs() / freq * 100.0)
-        ); // Allow 35% margin due to scale resolution
     }
 }
 
@@ -1109,8 +752,7 @@ mod wvd_tests {
 
     #[test]
     fn test_wvd_is_real_for_real_signal() {
-        // For a real signal, WVD auto-correlation kernel is Hermitian →
-        // the positive-frequency bins should be nearly real.
+        // The autocorrelation kernel is Hermitian in the lag.
         let n = 16;
         let signal: Vec<f64> = (0..n)
             .map(|i| (2.0 * std::f64::consts::PI * 4.0 * i as f64 / n as f64).sin())
@@ -1122,15 +764,8 @@ mod wvd_tests {
         };
         let result = time_frequency_transform(&signal, &config, None).expect("WVD should succeed");
 
-        // Imaginary parts of WVD coefficients should be small for a real analytic input
-        for row in 0..result.times.len() {
-            for col in 0..result.frequencies.len() {
-                let imag = result.coefficients[[row, col]].im.abs();
-                assert!(
-                    imag < 10.0,
-                    "WVD imaginary part too large at ({row},{col}): {imag}"
-                );
-            }
+        for value in &result.coefficients {
+            assert!(value.im.abs() < 1e-12, "{value}");
         }
     }
 
@@ -1159,5 +794,249 @@ mod wvd_tests {
         let sig = vec![1.0, 0.0, -1.0, 0.0];
         let analytic = super::compute_analytic_signal(&sig).expect("should succeed");
         assert_eq!(analytic.len(), sig.len());
+        for n in [7, 8, 9] {
+            let angle = |i: usize| 2.0 * PI * 3.0 * i as f64 / n as f64;
+            let sig: Vec<f64> = (0..n).map(|i| angle(i).cos()).collect();
+            let analytic = super::compute_analytic_signal(&sig).expect("should succeed");
+            for (i, value) in analytic.iter().enumerate() {
+                assert!((value - Complex64::cis(angle(i))).norm() < 1e-14, "{n} {i}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod reference_tests {
+    use super::*;
+
+    fn config(transform_type: TFTransform) -> TFConfig {
+        TFConfig {
+            transform_type,
+            window_size: 64,
+            hop_size: 16,
+            ..Default::default()
+        }
+    }
+
+    /// Nothing is cut beyond the former limits of 1024 samples, 32 scales, 500 times, ...
+    #[test]
+    fn long_signals() {
+        let n = 3000;
+        let fs = 1000.0;
+        let signal: Vec<f64> = (0..n).map(|i| (2.0 * PI * 0.1 * i as f64).sin()).collect();
+        for (transform_type, times) in [
+            (TFTransform::STFT, (n - 64) / 16 + 1),
+            (TFTransform::ReassignedSpectrogram, (n - 64) / 16 + 1),
+            (TFTransform::CWT, n),
+            (TFTransform::SynchrosqueezedWT, n),
+        ] {
+            let result = time_frequency_transform(&signal, &config(transform_type), Some(fs))
+                .expect("valid configuration");
+            let ridge = extract_ridge(&result);
+            assert_eq!(ridge.len(), times);
+            for (time, frequency) in &ridge[5..times - 5] {
+                assert!((frequency / 100.0 - 1.0).abs() < 0.1, "{time} {frequency}");
+            }
+            let limited = TFConfig {
+                max_size: 1024,
+                ..config(transform_type)
+            };
+            assert!(time_frequency_transform(&signal, &limited, Some(fs)).is_err());
+        }
+    }
+
+    /// The sum of the signal times the wavelet
+    #[test]
+    fn cwt_in_the_time_domain() {
+        let n = 400;
+        // Zero at the ends
+        let signal: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = i as f64 - 190.0;
+                (-(t / 30.0).powi(2)).exp() * (0.5 * t + 0.002 * t * t).cos()
+            })
+            .collect();
+        let morlet = |x: f64| Complex64::from_polar(PI.powf(-0.25) * (-x * x / 2.0).exp(), 6.0 * x);
+        let hat = |x: f64| {
+            let norm = 2.0 / (3.0_f64.sqrt() * PI.powf(0.25));
+            Complex64::new(norm * (1.0 - x * x) * (-x * x / 2.0).exp(), 0.0)
+        };
+        // 2^4 4! / sqrt(pi 8!) (1 - ix)^-5
+        let paul = |x: f64| Complex64::new(1.0, -x).powi(-5) * (384.0 / (PI * 40320.0).sqrt());
+        type Wavelet<'a> = &'a dyn Fn(f64) -> Complex64;
+        for (wavelet_type, peak, wavelet, tolerance) in [
+            (WaveletType::Morlet, 6.0, &morlet as Wavelet, 1e-7),
+            (WaveletType::MexicanHat, 2.0_f64.sqrt(), &hat, 1e-10),
+            (WaveletType::DOG, 2.0_f64.sqrt(), &hat, 1e-10),
+            (WaveletType::Paul, 4.0, &paul, 2e-3),
+        ] {
+            let config = TFConfig {
+                wavelet_type,
+                frequency_range: (0.03, 0.1),
+                frequency_bins: 5,
+                ..config(TFTransform::CWT)
+            };
+            let result = time_frequency_transform(&signal, &config, None).expect("valid");
+            for (i, frequency) in result.frequencies.iter().enumerate() {
+                let scale = peak / (2.0 * PI * frequency);
+                for t in (100..300).step_by(7) {
+                    let expected: Complex64 = (0..n)
+                        .map(|j| {
+                            signal[j] * wavelet((j as f64 - t as f64) / scale).conj() / scale.sqrt()
+                        })
+                        .sum();
+                    let error = (result.coefficients[[i, t]] - expected).norm();
+                    assert!(
+                        error < tolerance,
+                        "{wavelet_type:?} {frequency} {t}: {error}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reassignment_collects_the_energy() {
+        let n = 1000;
+        // Exactly in the middle between two frequencies of the STFT, and a pulse
+        let frequency = 10.5 / 64.0;
+        let tone: Vec<f64> = (0..n)
+            .map(|i| (2.0 * PI * frequency * i as f64).cos())
+            .collect();
+        let config = TFConfig {
+            zero_padding: 8,
+            hop_size: 1,
+            // The image at the negative frequency is out of reach of its side lobes.
+            window_function: WindowFunction::Blackman,
+            ..config(TFTransform::ReassignedSpectrogram)
+        };
+        let result = time_frequency_transform(&tone, &config, None).expect("valid");
+        let plain = TFConfig {
+            transform_type: TFTransform::STFT,
+            ..config.clone()
+        };
+        let (_, _, power) = spectrogram(&tone, &plain, None).expect("valid");
+        let total: f64 = result.coefficients.iter().map(|c| c.re).sum();
+        assert!((total / power.sum() - 1.0).abs() < 1e-12);
+        let near: f64 = result.coefficients.column(84).iter().map(|c| c.re).sum();
+        assert_eq!(result.frequencies[84], frequency);
+        assert!(near / total > 0.99, "{}", near / total);
+
+        let mut pulse = vec![0.0; n];
+        pulse[500] = 1.0;
+        let result = time_frequency_transform(&pulse, &config, None).expect("valid");
+        for (time, row) in result.times.iter().zip(result.coefficients.rows()) {
+            let energy: f64 = row.iter().map(|c| c.re).sum();
+            // The middle of a window of 64 samples is between two samples. Without the
+            // reassignment 64 rows have energy.
+            assert!(
+                energy == 0.0 || (time - 500.0).abs() <= 0.5,
+                "{time}: {energy}"
+            );
+        }
+    }
+
+    #[test]
+    fn synchrosqueezing_gives_back_the_signal() {
+        let n = 1024;
+        let parts = [(0.03125, 1.0), (0.1875, 0.5)];
+        let signal: Vec<f64> = (0..n)
+            .map(|i| {
+                parts
+                    .iter()
+                    .map(|(f, a)| a * (2.0 * PI * f * i as f64).cos())
+                    .sum()
+            })
+            .collect();
+        let config = TFConfig {
+            frequency_range: (0.005, 0.45),
+            frequency_bins: 200,
+            ..config(TFTransform::SynchrosqueezedWT)
+        };
+        let result = time_frequency_transform(&signal, &config, None).expect("valid");
+        for t in [0, 300, 777] {
+            for (frequency, amplitude) in parts {
+                let sum: Complex64 = result
+                    .frequencies
+                    .iter()
+                    .zip(result.coefficients.column(t))
+                    .filter(|(f, _)| (*f / frequency - 1.0).abs() < 0.03)
+                    .map(|(_, v)| v)
+                    .sum();
+                let angle = 2.0 * PI * frequency * t as f64;
+                let expected = Complex64::from_polar(amplitude, angle);
+                assert!(
+                    (sum - expected).norm() < 1e-3,
+                    "{t} {frequency}: {sum} {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wigner_ville_distribution() {
+        for n in [64, 65] {
+            let fs = 100.0;
+            let angle = |i: usize| 2.0 * PI * 12.0 * i as f64 / n as f64;
+            let signal: Vec<f64> = (0..n).map(|i| angle(i).cos()).collect();
+            let wvd = time_frequency_transform(&signal, &config(TFTransform::WVD), Some(fs))
+                .expect("valid");
+            for (k, f) in wvd.frequencies.iter().enumerate() {
+                assert!((f - k as f64 * fs / n as f64).abs() < 1e-12);
+            }
+            // The sum over the lags for an oscillation is twice their number.
+            for t in 0..n {
+                let lags = 2 * t.min(n - 1 - t) + 1;
+                let value = wvd.coefficients[[t, 12]];
+                assert!((value.re - 2.0 * lags as f64).abs() < 1e-10, "{t}: {value}");
+            }
+            for (_, frequency) in &extract_ridge(&wvd)[10..n - 10] {
+                assert!((frequency - 12.0 * fs / n as f64).abs() < 1e-12);
+            }
+
+            let smooth = TFConfig {
+                window_size: 16,
+                hop_size: 3,
+                ..config(TFTransform::SPWVD)
+            };
+            let spwvd = time_frequency_transform(&signal, &smooth, Some(fs)).expect("valid");
+            // 17 lags, and the whole average is free of the ends
+            for t in 11..n - 11 {
+                let value = spwvd.coefficients[[t, 12]];
+                assert!((value.re - 34.0).abs() < 1e-10, "{t}: {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_arguments() {
+        let signal = vec![1.0; 100];
+        for invalid in [
+            TFConfig {
+                window_size: 101,
+                ..config(TFTransform::STFT)
+            },
+            TFConfig {
+                hop_size: 0,
+                ..config(TFTransform::STFT)
+            },
+            TFConfig {
+                zero_padding: 0,
+                ..config(TFTransform::ReassignedSpectrogram)
+            },
+            TFConfig {
+                frequency_range: (0.1, 0.6),
+                ..config(TFTransform::CWT)
+            },
+            TFConfig {
+                frequency_range: (0.0, 0.4),
+                ..config(TFTransform::SynchrosqueezedWT)
+            },
+        ] {
+            let result = time_frequency_transform(&signal, &invalid, None);
+            assert!(result.is_err(), "{invalid:?}");
+        }
+        assert!(time_frequency_transform(&[1.0], &config(TFTransform::WVD), None).is_err());
+        assert!(time_frequency_transform(&signal, &config(TFTransform::STFT), Some(0.0)).is_err());
     }
 }
