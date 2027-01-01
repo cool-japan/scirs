@@ -1,17 +1,16 @@
+//! Deconvolution: Wiener and Tikhonov filters, Richardson-Lucy, CLEAN, maximum entropy, total variation and
+//! blind deconvolution
+//!
+//! All functions suppose that the observed signal is `convolve(x, psf, "same")`, so that the element
+//! `(len - 1) / 2` of the point spread function (PSF) is its origin, in each dimension. The result is an
+//! estimate of `x` at the same places. With `config.pad_signal`, the signal `x` is 0 outside of the observed range;
+//! without it, `x` is periodic and the observed signal is a circular convolution.
+
 use crate::convolve;
 use crate::error::{SignalError, SignalResult};
-use oxifft::{Complex as OxiComplex, Direction, Flags, Plan};
-use scirs2_core::ndarray::s;
-use scirs2_core::ndarray::{Array1, Array2, Array3};
+use scirs2_core::ndarray::{s, Array1, Array2, Array3, Axis};
 use scirs2_core::numeric::Complex64;
 
-// Signal deconvolution module
-//
-// This module implements various deconvolution techniques for signal processing,
-// including Wiener deconvolution, Richardson-Lucy deconvolution, regularized deconvolution,
-// and blind deconvolution.
-
-#[allow(unused_imports)]
 /// Deconvolution configuration
 #[derive(Debug, Clone)]
 pub struct DeconvolutionConfig {
@@ -23,9 +22,9 @@ pub struct DeconvolutionConfig {
     pub convergence_threshold: f64,
     /// Whether to apply positivity constraint
     pub positivity_constraint: bool,
-    /// Whether to use FFT-based method (true) or direct method (false)
+    /// Not used: the same convolutions are computed by either method
     pub use_fft: bool,
-    /// Whether to pad the signal to avoid edge effects
+    /// Whether the signal is 0 outside of the observed range (true) or periodic (false)
     pub pad_signal: bool,
     /// Whether to optimize the regularization parameter automatically
     pub auto_regularization: bool,
@@ -33,7 +32,7 @@ pub struct DeconvolutionConfig {
     pub prefilter: bool,
     /// Sigma parameter for Gaussian prefilter
     pub prefilter_sigma: f64,
-    /// Whether to enforce boundary conditions for image deconvolution
+    /// Not used: `pad_signal` chooses the boundary condition
     pub enforce_boundary: bool,
 }
 
@@ -54,412 +53,252 @@ impl Default for DeconvolutionConfig {
     }
 }
 
+/// Two-dimensional discrete Fourier transform in place, without a factor
+fn transform(grid: &mut Array2<Complex64>, inverse: bool) -> SignalResult<()> {
+    for axis in [1, 0] {
+        if grid.len_of(Axis(axis)) == 1 {
+            continue;
+        }
+        for mut lane in grid.lanes_mut(Axis(axis)) {
+            let values = lane.to_vec();
+            let result = if inverse {
+                scirs2_fft::ifft(&values, None)
+            } else {
+                scirs2_fft::fft(&values, None)
+            }
+            .map_err(|e| SignalError::ComputationError(format!("FFT failed: {e}")))?;
+            for (old, new) in lane.iter_mut().zip(result) {
+                *old = new;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Convolution with a PSF, computed with Fourier transforms on a grid without wrap-around or on the periodic one
+struct Blur {
+    /// Fourier transform of the PSF with its origin at the index 0
+    spectrum: Array2<Complex64>,
+    /// Shape of the signal
+    shape: (usize, usize),
+}
+
+impl Blur {
+    fn new(psf: &Array2<f64>, shape: (usize, usize), pad: bool) -> SignalResult<Self> {
+        let (rows, columns) = psf.dim();
+        if rows == 0 || columns == 0 || rows > shape.0 || columns > shape.1 {
+            return Err(SignalError::ValueError(format!(
+                "A PSF of the shape {:?} does not fit to a signal of the shape {shape:?}",
+                psf.dim()
+            )));
+        }
+        let size = |n: usize, m: usize| {
+            if pad && m > 1 {
+                (n + m - 1).next_power_of_two()
+            } else {
+                n
+            }
+        };
+        let grid = (size(shape.0, rows), size(shape.1, columns));
+        let mut spectrum = Array2::zeros(grid);
+        let origin = ((rows - 1) / 2, (columns - 1) / 2);
+        for ((i, j), value) in psf.indexed_iter() {
+            let place = (
+                (i + grid.0 - origin.0) % grid.0,
+                (j + grid.1 - origin.1) % grid.1,
+            );
+            spectrum[place] = Complex64::new(*value, 0.0);
+        }
+        transform(&mut spectrum, false)?;
+        Ok(Self { spectrum, shape })
+    }
+
+    /// Fourier transform of the signal, which is continued with zeros
+    fn forward(&self, x: &Array2<f64>) -> SignalResult<Array2<Complex64>> {
+        let mut grid = Array2::zeros(self.spectrum.dim());
+        for (place, value) in x.indexed_iter() {
+            grid[place] = Complex64::new(*value, 0.0);
+        }
+        transform(&mut grid, false)?;
+        Ok(grid)
+    }
+
+    /// Real part of the signal with a Fourier transform, within the observed range
+    fn backward(&self, mut grid: Array2<Complex64>) -> SignalResult<Array2<f64>> {
+        transform(&mut grid, true)?;
+        let range = s![..self.shape.0, ..self.shape.1];
+        Ok(grid.slice(range).mapv(|z| z.re))
+    }
+
+    /// `convolve(x, psf, "same")`
+    fn apply(&self, x: &Array2<f64>) -> SignalResult<Array2<f64>> {
+        self.backward(self.forward(x)? * &self.spectrum)
+    }
+
+    /// The transposed operator
+    fn adjoint(&self, y: &Array2<f64>) -> SignalResult<Array2<f64>> {
+        self.backward(self.forward(y)? * &self.spectrum.mapv(|h| h.conj()))
+    }
+
+    /// Estimate with the spectrum `Y H* / (|H|^2 + penalty)` for a penalty that depends on the place in the grid
+    fn filter(
+        &self,
+        y: &Array2<f64>,
+        penalty: impl Fn(usize, usize) -> f64,
+    ) -> SignalResult<Array2<f64>> {
+        let mut grid = self.forward(y)?;
+        let largest = self
+            .spectrum
+            .iter()
+            .fold(0.0, |m: f64, h| m.max(h.norm_sqr()));
+        for ((i, j), value) in grid.indexed_iter_mut() {
+            let h = self.spectrum[[i, j]];
+            let denominator = h.norm_sqr() + penalty(i, j);
+            *value = if denominator > 1e-24 * largest {
+                *value * h.conj() / denominator
+            } else {
+                Complex64::new(0.0, 0.0)
+            };
+        }
+        self.backward(grid)
+    }
+}
+
+fn row(x: &Array1<f64>) -> Array2<f64> {
+    x.clone().insert_axis(Axis(0))
+}
+
+fn from_row(x: Array2<f64>) -> Array1<f64> {
+    x.index_axis_move(Axis(0), 0)
+}
+
+fn check(signal: &Array2<f64>, psf: &Array2<f64>) -> SignalResult<()> {
+    if signal.is_empty() || signal.iter().chain(psf).any(|x| !x.is_finite()) {
+        return Err(SignalError::ValueError(
+            "The signal must not be empty, and all values must be finite".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Regularization parameters and noise levels
+fn check_level(name: &str, value: f64) -> SignalResult<()> {
+    if value >= 0.0 && value.is_finite() {
+        Ok(())
+    } else {
+        Err(SignalError::ValueError(format!(
+            "{name} must not be negative, got {value}"
+        )))
+    }
+}
+
+fn constrained(x: Array2<f64>, config: &DeconvolutionConfig) -> Array2<f64> {
+    if config.positivity_constraint {
+        x.mapv_into(|x| x.max(0.0))
+    } else {
+        x
+    }
+}
+
 /// Apply Wiener deconvolution to a 1D signal
 ///
 /// Wiener deconvolution is a frequency-domain approach that incorporates
-/// prior knowledge about the noise level.
+/// prior knowledge about the noise level: the spectrum of the result is `Y H* / (|H|^2 + noise_level)`.
 ///
 /// # Arguments
 ///
 /// * `signal` - The observed signal
-/// * `psf` - The point spread function (impulse response)
+/// * `psf` - The point spread function (impulse response), with the origin in its middle
 /// * `noise_level` - The noise-to-signal power ratio
 /// * `config` - Deconvolution configuration
 ///
 /// # Returns
 ///
 /// * The deconvolved signal
-#[allow(dead_code)]
 pub fn wiener_deconvolution_1d(
     signal: &Array1<f64>,
     psf: &Array1<f64>,
     noise_level: f64,
     config: &DeconvolutionConfig,
 ) -> SignalResult<Array1<f64>> {
-    let n = signal.len();
-
-    // Check inputs
-    if psf.len() > n {
-        return Err(SignalError::ValueError(
-            "PSF length cannot be greater than signal length".to_string(),
-        ));
-    }
-
-    // Pad signals if requested
-    let (padded_signal, padded_psf, pad_amount) = if config.pad_signal {
-        let pad_len = n + psf.len() - 1;
-        let mut padded_signal = Array1::<f64>::zeros(pad_len);
-        let mut padded_psf = Array1::<f64>::zeros(pad_len);
-
-        padded_signal.slice_mut(s![..n]).assign(signal);
-        padded_psf.slice_mut(s![..psf.len()]).assign(psf);
-
-        (padded_signal, padded_psf, (pad_len - n) / 2)
-    } else {
-        let mut padded_signal = Array1::<f64>::zeros(n);
-        let mut padded_psf = Array1::<f64>::zeros(n);
-
-        padded_signal.assign(signal);
-
-        // Center the PSF
-        let start = (n - psf.len()) / 2;
-        padded_psf
-            .slice_mut(s![start..start + psf.len()])
-            .assign(psf);
-
-        (padded_signal, padded_psf, 0)
-    };
-
-    let pad_len = padded_signal.len();
-
-    // Apply Gaussian prefilter if requested
-    let filtered_signal = if config.prefilter {
-        gaussian_filter_1d(&padded_signal, config.prefilter_sigma)
-    } else {
-        padded_signal.clone()
-    };
-
-    // Compute FFT of signal and PSF using scirs2_fft
-    let filtered_signal_slice = filtered_signal.as_slice().ok_or_else(|| {
-        SignalError::ComputationError("filtered_signal is not contiguous".to_string())
-    })?;
-    let padded_psf_slice = padded_psf
-        .as_slice()
-        .ok_or_else(|| SignalError::ComputationError("padded_psf is not contiguous".to_string()))?;
-    let signal_complex = scirs2_fft::fft(filtered_signal_slice, Some(pad_len))
-        .map_err(|e| SignalError::ComputationError(format!("FFT failed: {}", e)))?;
-    let psf_complex = scirs2_fft::fft(padded_psf_slice, Some(pad_len))
-        .map_err(|e| SignalError::ComputationError(format!("FFT failed: {}", e)))?;
-
-    // Apply Wiener deconvolution in frequency domain
-    let result_complex: Vec<Complex64> = signal_complex
-        .iter()
-        .zip(psf_complex.iter())
-        .map(|(&sig, &psf)| {
-            let h_conj = psf.conj();
-            let h_abs_sq = psf.norm_sqr();
-            let denom = h_abs_sq + noise_level;
-            if denom > 1e-10 {
-                sig * h_conj / denom
-            } else {
-                Complex64::new(0.0, 0.0)
-            }
-        })
-        .collect();
-
-    // Inverse FFT to get the deconvolved signal
-    let result_ifft = scirs2_fft::ifft(&result_complex, Some(pad_len))
-        .map_err(|e| SignalError::ComputationError(format!("IFFT failed: {}", e)))?;
-
-    // Convert back to real (ifft already normalizes)
-    let mut deconvolved = Array1::<f64>::zeros(n);
-
-    if config.pad_signal {
-        for i in 0..n {
-            let val = result_ifft[i + pad_amount].re;
-            deconvolved[i] = if config.positivity_constraint {
-                val.max(0.0)
-            } else {
-                val
-            };
-        }
-    } else {
-        for i in 0..n {
-            let val = result_ifft[i].re;
-            deconvolved[i] = if config.positivity_constraint {
-                val.max(0.0)
-            } else {
-                val
-            };
-        }
-    }
-
-    Ok(deconvolved)
+    wiener_deconvolution_2d(&row(signal), &row(psf), noise_level, config).map(from_row)
 }
 
 /// Apply Tikhonov regularized deconvolution to a 1D signal
 ///
 /// Tikhonov regularization adds a smoothness constraint to stabilize
-/// the deconvolution process.
+/// the deconvolution process: `alpha` times the sum of squares of the second differences.
 ///
 /// # Arguments
 ///
 /// * `signal` - The observed signal
-/// * `psf` - The point spread function (impulse response)
+/// * `psf` - The point spread function (impulse response), with the origin in its middle
 /// * `alpha` - Regularization parameter (0 for no regularization)
 /// * `config` - Deconvolution configuration
 ///
 /// # Returns
 ///
 /// * The deconvolved signal
-#[allow(dead_code)]
 pub fn tikhonov_deconvolution_1d(
     signal: &Array1<f64>,
     psf: &Array1<f64>,
     alpha: Option<f64>,
     config: &DeconvolutionConfig,
 ) -> SignalResult<Array1<f64>> {
-    let n = signal.len();
+    let alpha = alpha.unwrap_or(config.reg_param);
+    check_level("The regularization parameter", alpha)?;
+    let (signal, psf) = (row(signal), row(psf));
+    check(&signal, &psf)?;
+    let blur = Blur::new(&psf, signal.dim(), config.pad_signal)?;
+    let length = blur.spectrum.ncols();
+    let filtered = prefiltered(&signal, config);
+    let result = blur.filter(&filtered, |_, j| alpha * second_difference(j, length))?;
+    Ok(from_row(constrained(result, config)))
+}
 
-    // Check inputs
-    if psf.len() > n {
-        return Err(SignalError::ValueError(
-            "PSF length cannot be greater than signal length".to_string(),
-        ));
-    }
-
-    // Use provided alpha or config value
-    let reg_param = alpha.unwrap_or(config.reg_param);
-
-    // Pad signals if requested
-    let (padded_signal, padded_psf, pad_amount) = if config.pad_signal {
-        let pad_len = n + psf.len() - 1;
-        let mut padded_signal = Array1::<f64>::zeros(pad_len);
-        let mut padded_psf = Array1::<f64>::zeros(pad_len);
-
-        padded_signal.slice_mut(s![..n]).assign(signal);
-        padded_psf.slice_mut(s![..psf.len()]).assign(psf);
-
-        (padded_signal, padded_psf, (pad_len - n) / 2)
-    } else {
-        let mut padded_signal = Array1::<f64>::zeros(n);
-        let mut padded_psf = Array1::<f64>::zeros(n);
-
-        padded_signal.assign(signal);
-
-        // Center the PSF
-        let start = (n - psf.len()) / 2;
-        padded_psf
-            .slice_mut(s![start..start + psf.len()])
-            .assign(psf);
-
-        (padded_signal, padded_psf, 0)
-    };
-
-    let pad_len = padded_signal.len();
-
-    // Apply Gaussian prefilter if requested
-    let filtered_signal = if config.prefilter {
-        gaussian_filter_1d(&padded_signal, config.prefilter_sigma)
-    } else {
-        padded_signal.clone()
-    };
-
-    // Convert to complex arrays for FFT
-    let mut signal_complex = vec![Complex64::new(0.0, 0.0); pad_len];
-    let mut psf_complex = vec![Complex64::new(0.0, 0.0); pad_len];
-    let mut l_complex = vec![Complex64::new(0.0, 0.0); pad_len];
-
-    for i in 0..pad_len {
-        signal_complex[i] = Complex64::new(filtered_signal[i], 0.0);
-        psf_complex[i] = Complex64::new(padded_psf[i], 0.0);
-    }
-
-    // Create second derivative operator for regularization
-    // This is a simple approximation to the Laplacian
-    l_complex[0] = Complex64::new(1.0, 0.0);
-    l_complex[1] = Complex64::new(-2.0, 0.0);
-    l_complex[2] = Complex64::new(1.0, 0.0);
-
-    // Forward FFT of signal, PSF, and regularization operator using scirs2_fft
-    let signal_complex = scirs2_fft::fft(&signal_complex, Some(pad_len))
-        .map_err(|e| SignalError::ComputationError(format!("FFT failed: {}", e)))?;
-    let psf_complex = scirs2_fft::fft(&psf_complex, Some(pad_len))
-        .map_err(|e| SignalError::ComputationError(format!("FFT failed: {}", e)))?;
-    let l_complex = scirs2_fft::fft(&l_complex, Some(pad_len))
-        .map_err(|e| SignalError::ComputationError(format!("FFT failed: {}", e)))?;
-
-    // Apply Tikhonov regularized deconvolution in frequency domain
-    let mut result_complex = vec![Complex64::new(0.0, 0.0); pad_len];
-
-    for i in 0..pad_len {
-        let h = psf_complex[i];
-        let h_conj = h.conj();
-        let h_abs_sq = h.norm_sqr();
-        let l_abs_sq = l_complex[i].norm_sqr();
-
-        // Tikhonov filter
-        let denom = h_abs_sq + reg_param * l_abs_sq;
-        if denom > 1e-10 {
-            result_complex[i] = signal_complex[i] * h_conj / denom;
-        } else {
-            result_complex[i] = Complex64::new(0.0, 0.0);
-        }
-    }
-
-    // Inverse FFT to get the deconvolved signal
-    let result_ifft = scirs2_fft::ifft(&result_complex, Some(pad_len))
-        .map_err(|e| SignalError::ComputationError(format!("IFFT failed: {}", e)))?;
-
-    // Convert back to real (ifft already normalizes)
-    let mut deconvolved = Array1::<f64>::zeros(n);
-
-    if config.pad_signal {
-        for i in 0..n {
-            let val = result_ifft[i + pad_amount].re;
-            deconvolved[i] = if config.positivity_constraint {
-                val.max(0.0)
-            } else {
-                val
-            };
-        }
-    } else {
-        for i in 0..n {
-            let val = result_ifft[i].re;
-            deconvolved[i] = if config.positivity_constraint {
-                val.max(0.0)
-            } else {
-                val
-            };
-        }
-    }
-
-    Ok(deconvolved)
+/// Squared magnitude of the Fourier transform of `1, -2, 1`
+fn second_difference(index: usize, length: usize) -> f64 {
+    let angle = 2.0 * std::f64::consts::PI * index as f64 / length as f64;
+    (2.0 - 2.0 * angle.cos()).powi(2)
 }
 
 /// Apply Richardson-Lucy deconvolution to a 1D signal
 ///
 /// Richardson-Lucy deconvolution is an iterative method derived from
 /// Bayesian probability theory. It enforces positivity and is well-suited
-/// for Poisson noise.
+/// for Poisson noise. Signal and PSF must not be negative; negative values of the signal count as 0.
 ///
 /// # Arguments
 ///
 /// * `signal` - The observed signal
-/// * `psf` - The point spread function (impulse response)
+/// * `psf` - The point spread function (impulse response), with the origin in its middle
 /// * `iterations` - Number of iterations (or None to use config default)
 /// * `config` - Deconvolution configuration
 ///
 /// # Returns
 ///
 /// * The deconvolved signal
-#[allow(dead_code)]
 pub fn richardson_lucy_deconvolution_1d(
     signal: &Array1<f64>,
     psf: &Array1<f64>,
     iterations: Option<usize>,
     config: &DeconvolutionConfig,
 ) -> SignalResult<Array1<f64>> {
-    let n = signal.len();
-
-    // Check inputs
-    if psf.len() > n {
-        return Err(SignalError::ValueError(
-            "PSF length cannot be greater than signal length".to_string(),
-        ));
-    }
-
-    // Use provided iterations or config value
-    let max_iter = iterations.unwrap_or(config.max_iterations);
-
-    // Pad signals if requested
-    let (padded_signal, padded_psf, pad_amount) = if config.pad_signal {
-        let pad_len = n + psf.len() - 1;
-        let mut padded_signal = Array1::<f64>::zeros(pad_len);
-        let mut padded_psf = Array1::<f64>::zeros(pad_len);
-
-        padded_signal.slice_mut(s![..n]).assign(signal);
-        padded_psf.slice_mut(s![..psf.len()]).assign(psf);
-
-        (padded_signal, padded_psf, (pad_len - n) / 2)
-    } else {
-        let mut padded_signal = Array1::<f64>::zeros(n);
-        let mut padded_psf = Array1::<f64>::zeros(n);
-
-        padded_signal.assign(signal);
-
-        // Center the PSF
-        let start = (n - psf.len()) / 2;
-        padded_psf
-            .slice_mut(s![start..start + psf.len()])
-            .assign(psf);
-
-        (padded_signal, padded_psf, 0)
-    };
-
-    let pad_len = padded_signal.len();
-
-    // Flip the PSF for convolution (correlation)
-    let mut flipped_psf = Array1::<f64>::zeros(pad_len);
-    for i in 0..psf.len() {
-        flipped_psf[pad_len - 1 - i] = padded_psf[i];
-    }
-
-    // Initialize estimate with uniform positive values
-    let signal_mean = padded_signal.sum() / (pad_len as f64);
-    let mut estimate = Array1::<f64>::zeros(pad_len);
-    estimate.fill(signal_mean.max(1e-6));
-
-    // Normalize the PSF
-    let psf_sum = padded_psf.sum();
-    let mut normalized_psf = padded_psf.clone();
-    if psf_sum > 0.0 {
-        normalized_psf /= psf_sum;
-    }
-
-    let mut prev_estimate = Array1::<f64>::zeros(pad_len);
-
-    // Iterative Richardson-Lucy algorithm
-    for _iter in 0..max_iter {
-        // Save previous estimate for convergence check
-        prev_estimate.assign(&estimate);
-
-        // Compute the predicted signal
-        let predicted = convolve::convolve(
-            estimate.as_slice().expect("Operation failed"),
-            normalized_psf.as_slice().expect("Operation failed"),
-            "same",
-        )?;
-
-        // Compute the correction factor
-        let mut correction = Array1::<f64>::zeros(pad_len);
-        for i in 0..pad_len {
-            let pred_val = predicted[i].max(1e-10);
-            correction[i] = padded_signal[i] / pred_val;
-        }
-
-        // Apply the correction
-        let correction_blurred = convolve::convolve(
-            correction.as_slice().expect("Operation failed"),
-            flipped_psf.as_slice().expect("Operation failed"),
-            "same",
-        )?;
-        for i in 0..pad_len {
-            estimate[i] *= correction_blurred[i];
-        }
-
-        // Check for convergence
-        if config.convergence_threshold > 0.0 {
-            let diff = (&estimate - &prev_estimate).mapv(|x| x.abs()).sum()
-                / prev_estimate.mapv(|x| x.abs()).sum();
-            if diff < config.convergence_threshold {
-                break;
-            }
-        }
-    }
-
-    // Extract result
-    let mut deconvolved = Array1::<f64>::zeros(n);
-    if config.pad_signal {
-        for i in 0..n {
-            deconvolved[i] = estimate[i + pad_amount];
-        }
-    } else {
-        deconvolved.assign(&estimate.slice(s![..n]));
-    }
-
-    Ok(deconvolved)
+    richardson_lucy_deconvolution_2d(&row(signal), &row(psf), iterations, config).map(from_row)
 }
 
 /// Apply CLEAN deconvolution to a 1D signal
 ///
 /// CLEAN is an iterative deconvolution algorithm commonly used in radio astronomy.
-/// It works by successively subtracting the PSF from the brightest components.
+/// It works by successively subtracting the PSF from the brightest components. Here, the brightest component
+/// is the one that explains most of the rest (Schwarz, Astron. Astrophys. 65, 345, 1978), so that the rest becomes
+/// smaller with each step for every PSF. The components are smoothed with a Gaussian of unit sum, and the rest
+/// is added, divided by the sum of the PSF. `config.max_iterations` limits the number of components.
 ///
 /// # Arguments
 ///
 /// * `signal` - The observed signal
-/// * `psf` - The point spread function (impulse response)
+/// * `psf` - The point spread function (impulse response), with the origin in its middle
 /// * `gain` - Loop gain factor (0 < gain ≤ 1)
 /// * `threshold` - Stopping threshold (fraction of peak)
 /// * `config` - Deconvolution configuration
@@ -467,7 +306,6 @@ pub fn richardson_lucy_deconvolution_1d(
 /// # Returns
 ///
 /// * The deconvolved signal
-#[allow(dead_code)]
 pub fn clean_deconvolution_1d(
     signal: &Array1<f64>,
     psf: &Array1<f64>,
@@ -475,273 +313,218 @@ pub fn clean_deconvolution_1d(
     threshold: f64,
     config: &DeconvolutionConfig,
 ) -> SignalResult<Array1<f64>> {
-    let n = signal.len();
-
-    // Check inputs
-    if psf.len() > n {
-        return Err(SignalError::ValueError(
-            "PSF length cannot be greater than signal length".to_string(),
-        ));
-    }
-
-    if gain <= 0.0 || gain > 1.0 {
+    if !(gain > 0.0 && gain <= 1.0) {
         return Err(SignalError::ValueError(
             "Gain must be between 0 and 1".to_string(),
         ));
     }
-
-    if threshold <= 0.0 || threshold >= 1.0 {
+    if !(threshold > 0.0 && threshold < 1.0) {
         return Err(SignalError::ValueError(
             "Threshold must be between 0 and 1".to_string(),
         ));
     }
-
-    // Pad signals if requested
-    let (padded_signal, padded_psf, pad_amount) = if config.pad_signal {
-        let pad_len = n + psf.len() - 1;
-        let mut padded_signal = Array1::<f64>::zeros(pad_len);
-        let mut padded_psf = Array1::<f64>::zeros(pad_len);
-
-        padded_signal.slice_mut(s![..n]).assign(signal);
-        padded_psf.slice_mut(s![..psf.len()]).assign(psf);
-
-        (padded_signal, padded_psf, (pad_len - n) / 2)
-    } else {
-        let mut padded_signal = Array1::<f64>::zeros(n);
-        let mut padded_psf = Array1::<f64>::zeros(n);
-
-        padded_signal.assign(signal);
-
-        // Center the PSF
-        let start = (n - psf.len()) / 2;
-        padded_psf
-            .slice_mut(s![start..start + psf.len()])
-            .assign(psf);
-
-        (padded_signal, padded_psf, 0)
+    check(&row(signal), &row(psf))?;
+    let blur = Blur::new(&row(psf), (1, signal.len()), config.pad_signal)?;
+    let (n, length) = (signal.len(), psf.len());
+    let origin = (length - 1) / 2;
+    // Places and values of the observed PSF around a component
+    let around = |place: usize| {
+        psf.iter().enumerate().filter_map(move |(k, h)| {
+            if config.pad_signal {
+                let target = (place + k).checked_sub(origin)?;
+                (target < n).then_some((target, *h))
+            } else {
+                Some(((place + k + n - origin) % n, *h))
+            }
+        })
     };
-
-    let pad_len = padded_signal.len();
-
-    // Initialize model (clean components) and residual
-    let mut model = Array1::<f64>::zeros(pad_len);
-    let mut residual = padded_signal.clone();
-
-    // Normalize the PSF
-    let psf_max = padded_psf.iter().fold(0.0, |m, &x| f64::max(m, x.abs()));
-    let mut normalized_psf = padded_psf.clone();
-    if psf_max > 0.0 {
-        normalized_psf /= psf_max;
-    }
-
-    // Calculate initial peak value in the signal
-    let signal_peak = padded_signal.iter().fold(0.0, |m, &x| f64::max(m, x.abs()));
-    let stop_threshold = signal_peak * threshold;
-
-    // CLEAN iterative algorithm
+    let powers: Vec<f64> = (0..n)
+        .map(|place| around(place).map(|(_, h)| h * h).sum())
+        .collect();
+    let mut model = Array1::<f64>::zeros(n);
+    let mut residual = signal.clone();
+    let peak = |x: &Array1<f64>| x.iter().fold(0.0, |m: f64, x| m.max(x.abs()));
+    let stop = threshold * peak(signal);
+    let mut products = from_row(blur.adjoint(&row(&residual))?);
     for _ in 0..config.max_iterations {
-        // Find the peak in the residual
-        let (peak_idx, peak_val) = {
-            let (idx, val) = residual
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).expect("Operation failed"))
-                .expect("Operation failed");
-            (idx, *val)
-        };
-
-        // Check if peak is below threshold
-        if peak_val.abs() < stop_threshold {
+        if peak(&residual) <= stop {
             break;
         }
-
-        // Update the model
-        model[peak_idx] += gain * peak_val;
-
-        // Subtract the scaled PSF from the residual
-        for i in 0..pad_len {
-            let psf_idx =
-                (i as isize - peak_idx as isize + pad_len as isize / 2) as usize % pad_len;
-            residual[i] -= gain * peak_val * normalized_psf[psf_idx];
+        let explained = |place: usize| {
+            let power = powers[place];
+            if power > 0.0 {
+                products[place].powi(2) / power
+            } else {
+                0.0
+            }
+        };
+        let Some(place) = (0..n).max_by(|&i, &j| explained(i).total_cmp(&explained(j))) else {
+            break;
+        };
+        if explained(place) <= 0.0 {
+            break;
+        }
+        let size = gain * products[place] / powers[place];
+        model[place] += size;
+        for (target, h) in around(place) {
+            residual[target] -= size * h;
+            // Each changed element of the rest changes the products of the places that see it
+            for (k, h_other) in psf.iter().enumerate() {
+                let source = if config.pad_signal {
+                    (target + origin).checked_sub(k).filter(|s| *s < n)
+                } else {
+                    Some((target + origin + n - k) % n)
+                };
+                if let Some(source) = source {
+                    products[source] -= size * h * h_other;
+                }
+            }
         }
     }
-
-    // Convolve model with a restoring beam (Gaussian)
-    let restoring_beam = create_gaussian_kernel((psf.len() / 2).max(3));
-    let restored_vec = convolve::convolve(
-        model.as_slice().expect("Operation failed"),
-        restoring_beam.as_slice().expect("Operation failed"),
-        "same",
-    )?;
-    let restored = Array1::from_vec(restored_vec);
-
-    // Add residual back to the model
-    let result = restored + residual;
-
-    // Extract final result
-    let mut deconvolved = Array1::<f64>::zeros(n);
-    if config.pad_signal {
-        for i in 0..n {
-            deconvolved[i] = result[i + pad_amount];
-        }
+    let beam = create_gaussian_kernel((length / 2).max(3) | 1);
+    let restored = convolve::convolve(&model.to_vec(), &beam.to_vec(), "same")?;
+    let total = psf.sum();
+    let scale = if total.abs() > 1e-12 * psf.mapv(f64::abs).sum() {
+        1.0 / total
     } else {
-        deconvolved.assign(&result.slice(s![..n]));
-    }
-
-    Ok(deconvolved)
+        0.0
+    };
+    Ok(Array1::from(restored) + residual * scale)
 }
 
 /// Apply Maximum Entropy Method (MEM) deconvolution to a 1D signal
 ///
 /// MEM is a Bayesian approach that selects the most probable solution
-/// consistent with the data while maximizing entropy.
+/// consistent with the data while maximizing entropy: of all positive `x` whose squared deviations from the data have
+/// the sum `n noise_level^2`, the one with the largest entropy `sum(x - m - x ln(x / m))` relative to a constant
+/// `m` with the flux of the data (Skilling and Bryan, MNRAS 211, 111, 1984). If no `x` comes so near to the data,
+/// the result is close to the best fit.
 ///
 /// # Arguments
 ///
 /// * `signal` - The observed signal
-/// * `psf` - The point spread function (impulse response)
-/// * `noise_level` - Estimate of the noise level in the signal
+/// * `psf` - The point spread function (impulse response), with the origin in its middle
+/// * `noise_level` - Standard deviation of the noise in the signal
 /// * `config` - Deconvolution configuration
 ///
 /// # Returns
 ///
 /// * The deconvolved signal
-#[allow(dead_code)]
 pub fn mem_deconvolution_1d(
     signal: &Array1<f64>,
     psf: &Array1<f64>,
     noise_level: f64,
     config: &DeconvolutionConfig,
 ) -> SignalResult<Array1<f64>> {
-    let n = signal.len();
-
-    // Check inputs
-    if psf.len() > n {
+    let (y, psf) = (row(signal), row(psf));
+    check(&y, &psf)?;
+    if !(noise_level > 0.0 && noise_level.is_finite()) {
         return Err(SignalError::ValueError(
-            "PSF length cannot be greater than signal length".to_string(),
+            "The noise level must be positive".to_string(),
         ));
     }
-
-    // Pad signals if requested
-    let (padded_signal, padded_psf, pad_amount) = if config.pad_signal {
-        let pad_len = n + psf.len() - 1;
-        let mut padded_signal = Array1::<f64>::zeros(pad_len);
-        let mut padded_psf = Array1::<f64>::zeros(pad_len);
-
-        padded_signal.slice_mut(s![..n]).assign(signal);
-        padded_psf.slice_mut(s![..psf.len()]).assign(psf);
-
-        (padded_signal, padded_psf, (pad_len - n) / 2)
-    } else {
-        let mut padded_signal = Array1::<f64>::zeros(n);
-        let mut padded_psf = Array1::<f64>::zeros(n);
-
-        padded_signal.assign(signal);
-
-        // Center the PSF
-        let start = (n - psf.len()) / 2;
-        padded_psf
-            .slice_mut(s![start..start + psf.len()])
-            .assign(psf);
-
-        (padded_signal, padded_psf, 0)
-    };
-
-    let pad_len = padded_signal.len();
-
-    // Normalize the PSF
-    let psf_sum = padded_psf.sum();
-    let mut normalized_psf = padded_psf.clone();
-    if psf_sum > 0.0 {
-        normalized_psf /= psf_sum;
+    let blur = Blur::new(&psf, y.dim(), config.pad_signal)?;
+    let n = y.len() as f64;
+    let flat = y.sum() / (n * psf.sum());
+    if !(flat > 0.0 && flat.is_finite()) {
+        return Err(SignalError::ValueError(
+            "The maximum entropy method needs a signal and a PSF with positive sums".to_string(),
+        ));
     }
-
-    // Initialize with flat positive spectrum
-    let total_flux = padded_signal.sum().max(1e-6);
-    let mut model = Array1::<f64>::zeros(pad_len);
-    model.fill(total_flux / (pad_len as f64));
-
-    let mut prev_model = model.clone();
-    let mut lagrange_multiplier = 0.0;
-
-    // MEM iterative algorithm
-    for _iter in 0..config.max_iterations {
-        // Save previous model for convergence check
-        prev_model.assign(&model);
-
-        // Calculate model response
-        let response = convolve::convolve(
-            model.as_slice().expect("Operation failed"),
-            normalized_psf.as_slice().expect("Operation failed"),
-            "same",
-        )?;
-
-        // Calculate chi-squared
-        let mut chi_squared = 0.0;
-        for i in 0..pad_len {
-            let diff = response[i] - padded_signal[i];
-            chi_squared += (diff * diff) / (noise_level * noise_level);
-        }
-
-        // Adjust Lagrange multiplier to meet the chi-squared constraint
-        let target_chi_squared = pad_len as f64;
-        if chi_squared < target_chi_squared {
-            lagrange_multiplier *= 0.9;
-        } else {
-            lagrange_multiplier = f64::max(lagrange_multiplier * 1.1, 1e-6);
-        }
-
-        // Update the model using gradient descent on the entropy
-        for i in 0..pad_len {
-            // Calculate the gradient of chi-squared term
-            let mut chi_grad = 0.0;
-            for j in 0..pad_len {
-                let k = (j as isize - i as isize + pad_len as isize) as usize % pad_len;
-                let diff = response[j] - padded_signal[j];
-                chi_grad += diff * normalized_psf[k] / (noise_level * noise_level);
+    let variance = noise_level * noise_level;
+    let dot = |a: &Array2<f64>, b: &Array2<f64>| (a * b).sum();
+    // For the weight `w` of the data, `x = m exp(A^T q)` with the maximum `q` of the concave function
+    // `q y - variance / (2 w) q^2 - sum(x)`; then `q = w (y - A x) / variance`
+    let model = |q: &Array2<f64>| -> SignalResult<Array2<f64>> {
+        Ok(blur.adjoint(q)?.mapv(|e| flat * e.min(700.0).exp()))
+    };
+    let solve = |q: &mut Array2<f64>, weight: f64| -> SignalResult<f64> {
+        let ridge = variance / weight;
+        let value =
+            |q: &Array2<f64>, x: &Array2<f64>| dot(q, &y) - 0.5 * ridge * dot(q, q) - x.sum();
+        let mut x = model(q)?;
+        let mut current = value(q, &x);
+        for _ in 0..config.max_iterations.max(1) {
+            let gradient = &y - &blur.apply(&x)? - &(&*q * ridge);
+            let norm = dot(&gradient, &gradient).sqrt();
+            if norm <= 1e-10 * dot(&y, &y).sqrt() {
+                break;
             }
-
-            // Entropy gradient (assuming uniform default model)
-            let entropy_grad = -1.0 - model[i].ln();
-
-            // Update model
-            let update = entropy_grad - lagrange_multiplier * chi_grad;
-            model[i] *= (1.0 + update * 0.1).max(0.1);
-        }
-
-        // Normalize the model to conserve total flux
-        let model_sum = model.sum();
-        if model_sum > 0.0 {
-            model *= total_flux / model_sum;
-        }
-
-        // Check for convergence
-        if config.convergence_threshold > 0.0 {
-            let diff =
-                (&model - &prev_model).mapv(|x| x.abs()).sum() / prev_model.mapv(|x| x.abs()).sum();
-            if diff < config.convergence_threshold {
+            // Newton step by conjugate gradients
+            let mut step = Array2::<f64>::zeros(y.dim());
+            let mut rest = gradient.clone();
+            let mut direction = rest.clone();
+            let mut power = norm * norm;
+            for _ in 0..500 {
+                let image = blur.apply(&(&x * &blur.adjoint(&direction)?))? + &(&direction * ridge);
+                let length = power / dot(&direction, &image);
+                step.scaled_add(length, &direction);
+                rest.scaled_add(-length, &image);
+                let next = dot(&rest, &rest);
+                if next.sqrt() <= 1e-3 * norm * norm.min(1.0) {
+                    break;
+                }
+                direction = &rest + &(direction * (next / power));
+                power = next;
+            }
+            let slope = dot(&gradient, &step);
+            let mut length = 1.0;
+            loop {
+                let trial = &*q + &(&step * length);
+                let x_trial = model(&trial)?;
+                let next = value(&trial, &x_trial);
+                if next >= current + 1e-4 * length * slope || length < 1e-12 {
+                    (*q, x, current) = (trial, x_trial, next);
+                    break;
+                }
+                length *= 0.5;
+            }
+            if length < 1e-12 {
                 break;
             }
         }
-    }
-
-    // Extract final result
-    let mut deconvolved = Array1::<f64>::zeros(n);
-    if config.pad_signal {
-        for i in 0..n {
-            deconvolved[i] = model[i + pad_amount];
+        let rest = &y - &blur.apply(&x)?;
+        Ok(dot(&rest, &rest) / variance)
+    };
+    let mut q = Array2::<f64>::zeros(y.dim());
+    let rest = &y - &blur.apply(&model(&q)?)?;
+    if dot(&rest, &rest) / variance > n {
+        // The deviation decreases with the weight
+        let mut low = 1e-6 * variance / (flat * y.iter().fold(0.0, |m: f64, y| m.max(y.abs())));
+        let mut high = low;
+        for _ in 0..40 {
+            high *= 10.0;
+            if solve(&mut q, high)? <= n {
+                break;
+            }
+            low = high;
         }
-    } else {
-        deconvolved.assign(&model.slice(s![..n]));
+        if high > low {
+            for _ in 0..60 {
+                let middle = (low * high).sqrt();
+                let deviation = solve(&mut q, middle)?;
+                if deviation > n {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+                if (deviation / n - 1.0).abs() < 1e-6 {
+                    break;
+                }
+            }
+        }
     }
-
-    Ok(deconvolved)
+    Ok(from_row(model(&q)?))
 }
 
 /// Apply blind deconvolution to a 1D signal
 ///
 /// Blind deconvolution attempts to recover both the original signal and the PSF
-/// from the observed signal.
+/// from the observed signal. Steps of the Richardson-Lucy method for the signal and for the PSF alternate (Fish et
+/// al., J. Opt. Soc. Am. A 12, 58, 1995). They start with a constant PSF and many steps for the signal: a
+/// narrow PSF at the start would stay narrow, and leave the blur in the signal. Signal and PSF are not determined by the
+/// data alone. Signals of isolated peaks are found, smooth ones are not: then the result only explains the
+/// data. The PSF has the sum 1.
 ///
 /// # Arguments
 ///
@@ -751,553 +534,258 @@ pub fn mem_deconvolution_1d(
 ///
 /// # Returns
 ///
-/// * Tuple containing (deconvolved signal, estimated PSF)
-#[allow(dead_code)]
+/// * A tuple containing (deconvolved_signal, estimated_psf)
 pub fn blind_deconvolution_1d(
     signal: &Array1<f64>,
     psf_size: usize,
     config: &DeconvolutionConfig,
 ) -> SignalResult<(Array1<f64>, Array1<f64>)> {
-    let n = signal.len();
-
-    // Check inputs
-    if psf_size >= n {
-        return Err(SignalError::ValueError(
-            "PSF _size must be smaller than signal length".to_string(),
-        ));
-    }
-
-    // Pad signal if requested
-    let (padded_signal, pad_amount) = if config.pad_signal {
-        let pad_len = n + psf_size - 1;
-        let mut padded_signal = Array1::<f64>::zeros(pad_len);
-
-        padded_signal.slice_mut(s![..n]).assign(signal);
-
-        (padded_signal, (pad_len - n) / 2)
-    } else {
-        (signal.clone(), 0)
-    };
-
-    let pad_len = padded_signal.len();
-
-    // Initialize with a Gaussian PSF
-    let mut estimated_psf = create_gaussian_kernel(psf_size);
-
-    // Normalize the PSF
-    let psf_sum = estimated_psf.sum();
-    if psf_sum > 0.0 {
-        estimated_psf /= psf_sum;
-    }
-
-    // Initialize model with a deconvolution using the initial PSF
-    let mut estimated_signal =
-        wiener_deconvolution_1d(&padded_signal, &estimated_psf, 0.1, config)?;
-
-    // Alternating minimization
-    for _iter in 0..config.max_iterations {
-        // Save previous estimates for convergence check
-        let prev_signal = estimated_signal.clone();
-        let prev_psf = estimated_psf.clone();
-
-        // Update signal estimate (keeping PSF fixed)
-        estimated_signal = richardson_lucy_deconvolution_1d(
-            &padded_signal,
-            &estimated_psf,
-            Some(5), // Just a few iterations per outer iteration
-            config,
-        )?;
-
-        // Apply constraints to the signal
-        if config.positivity_constraint {
-            estimated_signal = estimated_signal.mapv(|x| x.max(0.0));
-        }
-
-        // Update PSF estimate (keeping signal fixed)
-        // This is essentially solving the same deconvolution with roles reversed
-        let temp_psf =
-            richardson_lucy_deconvolution_1d(&padded_signal, &estimated_signal, Some(5), config)?;
-
-        // Constrain PSF to its expected _size
-        let _centered_psf = Array1::<f64>::zeros(pad_len);
-        let start = (pad_len - psf_size) / 2;
-        let mut psf_cropped = temp_psf.slice(s![start..start + psf_size]).to_owned();
-
-        // Apply constraints to the PSF
-        if config.positivity_constraint {
-            psf_cropped = psf_cropped.mapv(|x| x.max(0.0));
-        }
-
-        // Normalize PSF
-        let psf_cropped_sum = psf_cropped.sum();
-        if psf_cropped_sum > 0.0 {
-            psf_cropped /= psf_cropped_sum;
-        }
-
-        estimated_psf = psf_cropped;
-
-        // Check for convergence
-        if config.convergence_threshold > 0.0 {
-            let signal_diff = (&estimated_signal - &prev_signal).mapv(|x| x.abs()).sum()
-                / prev_signal.mapv(|x| x.abs()).sum();
-
-            let psf_diff = (&estimated_psf - &prev_psf).mapv(|x| x.abs()).sum()
-                / prev_psf.mapv(|x| x.abs()).sum();
-
-            if signal_diff < config.convergence_threshold && psf_diff < config.convergence_threshold
-            {
-                break;
-            }
-        }
-    }
-
-    // Extract final signal result
-    let mut deconvolved = Array1::<f64>::zeros(n);
-    if config.pad_signal {
-        for i in 0..n {
-            deconvolved[i] = estimated_signal[i + pad_amount];
-        }
-    } else {
-        deconvolved.assign(&estimated_signal.slice(s![..n]));
-    }
-
-    Ok((deconvolved, estimated_psf))
+    let (x, psf) = blind_deconvolution(&row(signal), (1, psf_size), config)?;
+    Ok((from_row(x), from_row(psf)))
 }
 
 /// Apply Wiener deconvolution to a 2D image
 ///
-/// Wiener deconvolution is a frequency-domain approach that incorporates
-/// prior knowledge about the noise level.
-///
 /// # Arguments
 ///
 /// * `image` - The observed image
-/// * `psf` - The point spread function
+/// * `psf` - The point spread function, with the origin in its middle
 /// * `noise_level` - The noise-to-signal power ratio
 /// * `config` - Deconvolution configuration
 ///
 /// # Returns
 ///
 /// * The deconvolved image
-#[allow(dead_code)]
 pub fn wiener_deconvolution_2d(
     image: &Array2<f64>,
     psf: &Array2<f64>,
     noise_level: f64,
     config: &DeconvolutionConfig,
 ) -> SignalResult<Array2<f64>> {
-    let (height, width) = image.dim();
-    let (psf_h, psf_w) = psf.dim();
+    check_level("The noise level", noise_level)?;
+    check(image, psf)?;
+    let blur = Blur::new(psf, image.dim(), config.pad_signal)?;
+    let result = blur.filter(&prefiltered(image, config), |_, _| noise_level)?;
+    Ok(constrained(result, config))
+}
 
-    // Check inputs
-    if psf_h > height || psf_w > width {
+/// Divides by the values, with 0 for a denominator that is 0 but for rounding errors
+fn ratio(numerator: &Array2<f64>, denominator: &Array2<f64>) -> Array2<f64> {
+    let largest = denominator.iter().fold(0.0, |m: f64, d| m.max(*d));
+    let mut result = numerator.clone();
+    result.zip_mut_with(denominator, |n, d| {
+        *n = if *d > 1e-13 * largest {
+            (*n / d).max(0.0)
+        } else {
+            0.0
+        };
+    });
+    result
+}
+
+fn relative_change(new: &Array2<f64>, old: &Array2<f64>) -> f64 {
+    let size = old.iter().map(|x| x.abs()).sum::<f64>();
+    (new - old).iter().map(|x| x.abs()).sum::<f64>() / size.max(f64::MIN_POSITIVE)
+}
+
+fn check_positive_psf(psf: &Array2<f64>) -> SignalResult<()> {
+    if psf.iter().any(|h| *h < 0.0) || psf.sum() <= 0.0 {
         return Err(SignalError::ValueError(
-            "PSF dimensions cannot be greater than image dimensions".to_string(),
+            "The Richardson-Lucy method needs a PSF without negative values and with a positive sum".to_string(),
         ));
     }
-
-    // Pad image and PSF if requested
-    let (padded_image, padded_psf, pad_h, pad_w) = if config.pad_signal {
-        let pad_h = psf_h - 1;
-        let pad_w = psf_w - 1;
-        let pad_height = height + pad_h;
-        let pad_width = width + pad_w;
-
-        let mut padded_image = Array2::<f64>::zeros((pad_height, pad_width));
-        let mut padded_psf = Array2::<f64>::zeros((pad_height, pad_width));
-
-        // Copy original image
-        padded_image.slice_mut(s![..height, ..width]).assign(image);
-
-        // Copy PSF to the center (centered at top-left corner)
-        padded_psf.slice_mut(s![..psf_h, ..psf_w]).assign(psf);
-
-        (padded_image, padded_psf, pad_h / 2, pad_w / 2)
-    } else {
-        let padded_image = image.clone();
-        let mut padded_psf = Array2::<f64>::zeros((height, width));
-
-        // Center the PSF
-        let start_h = (height - psf_h) / 2;
-        let start_w = (width - psf_w) / 2;
-        padded_psf
-            .slice_mut(s![start_h..start_h + psf_h, start_w..start_w + psf_w])
-            .assign(psf);
-
-        (padded_image, padded_psf, 0, 0)
-    };
-
-    let (pad_height, pad_width) = padded_image.dim();
-
-    // Apply prefilter if requested
-    let filtered_image = if config.prefilter {
-        gaussian_filter_2d(&padded_image, config.prefilter_sigma)
-    } else {
-        padded_image.clone()
-    };
-
-    // We'll use the 2D FFT by reshaping data into 1D arrays
-    // Convert to complex arrays for FFT
-    let mut image_complex = vec![Complex64::new(0.0, 0.0); pad_height * pad_width];
-    let mut psf_complex = vec![Complex64::new(0.0, 0.0); pad_height * pad_width];
-
-    for i in 0..pad_height {
-        for j in 0..pad_width {
-            let idx = i * pad_width + j;
-            image_complex[idx] = Complex64::new(filtered_image[[i, j]], 0.0);
-            psf_complex[idx] = Complex64::new(padded_psf[[i, j]], 0.0);
-        }
-    }
-
-    // Forward FFT of image and PSF using scirs2_fft
-    let image_complex = scirs2_fft::fft(&image_complex, Some(image_complex.len()))
-        .map_err(|e| SignalError::ComputationError(format!("FFT failed: {}", e)))?;
-    let psf_complex = scirs2_fft::fft(&psf_complex, Some(psf_complex.len()))
-        .map_err(|e| SignalError::ComputationError(format!("FFT failed: {}", e)))?;
-
-    // Apply Wiener deconvolution in frequency domain
-    let mut result_complex = vec![Complex64::new(0.0, 0.0); pad_height * pad_width];
-
-    for i in 0..pad_height * pad_width {
-        let h = psf_complex[i];
-        let h_conj = h.conj();
-        let h_abs_sq = h.norm_sqr();
-
-        // Wiener filter
-        let denom = h_abs_sq + noise_level;
-        if denom > 1e-10 {
-            result_complex[i] = image_complex[i] * h_conj / denom;
-        } else {
-            result_complex[i] = Complex64::new(0.0, 0.0);
-        }
-    }
-
-    // Inverse FFT to get the deconvolved image
-    let result_complex = scirs2_fft::ifft(&result_complex, Some(result_complex.len()))
-        .map_err(|e| SignalError::ComputationError(format!("IFFT failed: {}", e)))?;
-
-    // Convert back to real (ifft already normalizes)
-    let mut deconvolved = Array2::<f64>::zeros((height, width));
-
-    for i in 0..height {
-        for j in 0..width {
-            let idx = (i + pad_h) * pad_width + (j + pad_w);
-            let val = result_complex[idx].re;
-            deconvolved[[i, j]] = if config.positivity_constraint {
-                val.max(0.0)
-            } else {
-                val
-            };
-        }
-    }
-
-    Ok(deconvolved)
+    Ok(())
 }
 
 /// Apply Richardson-Lucy deconvolution to a 2D image
 ///
-/// Richardson-Lucy deconvolution is an iterative method derived from
-/// Bayesian probability theory. It enforces positivity and is well-suited
-/// for Poisson noise.
+/// Signal and PSF must not be negative; negative values of the image count as 0.
 ///
 /// # Arguments
 ///
 /// * `image` - The observed image
-/// * `psf` - The point spread function
+/// * `psf` - The point spread function, with the origin in its middle
 /// * `iterations` - Number of iterations (or None to use config default)
 /// * `config` - Deconvolution configuration
 ///
 /// # Returns
 ///
 /// * The deconvolved image
-#[allow(dead_code)]
 pub fn richardson_lucy_deconvolution_2d(
     image: &Array2<f64>,
     psf: &Array2<f64>,
     iterations: Option<usize>,
     config: &DeconvolutionConfig,
 ) -> SignalResult<Array2<f64>> {
-    let (height, width) = image.dim();
-    let (psf_h, psf_w) = psf.dim();
-
-    // Check inputs
-    if psf_h > height || psf_w > width {
-        return Err(SignalError::ValueError(
-            "PSF dimensions cannot be greater than image dimensions".to_string(),
-        ));
-    }
-
-    // Use provided iterations or config value
-    let max_iter = iterations.unwrap_or(config.max_iterations);
-
-    // Pad image and PSF if requested
-    let (padded_image, padded_psf, pad_h, pad_w) = if config.pad_signal {
-        let pad_h = psf_h - 1;
-        let pad_w = psf_w - 1;
-        let pad_height = height + pad_h;
-        let pad_width = width + pad_w;
-
-        let mut padded_image = Array2::<f64>::zeros((pad_height, pad_width));
-        let mut padded_psf = Array2::<f64>::zeros((pad_height, pad_width));
-
-        // Copy original image
-        padded_image.slice_mut(s![..height, ..width]).assign(image);
-
-        // Copy PSF to the center
-        padded_psf.slice_mut(s![..psf_h, ..psf_w]).assign(psf);
-
-        (padded_image, padded_psf, pad_h / 2, pad_w / 2)
-    } else {
-        let padded_image = image.clone();
-        let mut padded_psf = Array2::<f64>::zeros((height, width));
-
-        // Center the PSF
-        let start_h = (height - psf_h) / 2;
-        let start_w = (width - psf_w) / 2;
-        padded_psf
-            .slice_mut(s![start_h..start_h + psf_h, start_w..start_w + psf_w])
-            .assign(psf);
-
-        (padded_image, padded_psf, 0, 0)
-    };
-
-    let (pad_height, pad_width) = padded_image.dim();
-
-    // Flip the PSF for convolution (correlation)
-    let mut flipped_psf = Array2::<f64>::zeros((pad_height, pad_width));
-    for i in 0..psf_h {
-        for j in 0..psf_w {
-            flipped_psf[[pad_height - 1 - i, pad_width - 1 - j]] = padded_psf[[i, j]];
+    check(image, psf)?;
+    check_positive_psf(psf)?;
+    let y = image.mapv(|y| y.max(0.0));
+    let blur = Blur::new(psf, y.dim(), config.pad_signal)?;
+    let mut x = Array2::from_elem(y.dim(), y.sum() / (y.len() as f64 * psf.sum()));
+    // Part of the PSF within the observed range
+    let seen = blur.adjoint(&Array2::ones(y.dim()))?;
+    for _ in 0..iterations.unwrap_or(config.max_iterations) {
+        let next = richardson_lucy_step(&blur, &y, &x, &seen)?;
+        let change = relative_change(&next, &x);
+        x = next;
+        if change < config.convergence_threshold {
+            break;
         }
     }
-
-    // Initialize estimate with uniform positive values
-    let image_mean = padded_image.sum() / (pad_height * pad_width) as f64;
-    let mut estimate = Array2::<f64>::zeros((pad_height, pad_width));
-    estimate.fill(image_mean.max(1e-6));
-
-    // Normalize the PSF
-    let psf_sum = padded_psf.sum();
-    let mut normalized_psf = padded_psf.clone();
-    if psf_sum > 0.0 {
-        normalized_psf /= psf_sum;
-    }
-
-    let mut prev_estimate = Array2::<f64>::zeros((pad_height, pad_width));
-
-    // Iterative Richardson-Lucy algorithm
-    for _iter in 0..max_iter {
-        // Save previous estimate for convergence check
-        prev_estimate.assign(&estimate);
-
-        // Compute the predicted image
-        let predicted = convolve::convolve2d(&estimate, &normalized_psf, "same")?;
-
-        // Compute the correction factor
-        let mut correction = Array2::<f64>::zeros((pad_height, pad_width));
-        for i in 0..pad_height {
-            for j in 0..pad_width {
-                let pred_val = predicted[[i, j]].max(1e-10);
-                correction[[i, j]] = padded_image[[i, j]] / pred_val;
-            }
-        }
-
-        // Apply the correction
-        let correction_blurred = convolve::convolve2d(&correction, &flipped_psf, "same")?;
-        for i in 0..pad_height {
-            for j in 0..pad_width {
-                estimate[[i, j]] *= correction_blurred[[i, j]];
-            }
-        }
-
-        // Check for convergence
-        if config.convergence_threshold > 0.0 {
-            let diff = (&estimate - &prev_estimate).mapv(|x| x.abs()).sum()
-                / prev_estimate.mapv(|x| x.abs()).sum();
-            if diff < config.convergence_threshold {
-                break;
-            }
-        }
-    }
-
-    // Extract result
-    let mut deconvolved = Array2::<f64>::zeros((height, width));
-    for i in 0..height {
-        for j in 0..width {
-            deconvolved[[i, j]] = estimate[[i + pad_h, j + pad_w]];
-        }
-    }
-
-    Ok(deconvolved)
+    Ok(x)
 }
 
-/// Apply total variation regularized deconvolution to a 2D image
+/// `x A^T(y / A x) / A^T 1`, which increases the likelihood of Poisson data (Shepp and Vardi, 1982)
+fn richardson_lucy_step(
+    blur: &Blur,
+    y: &Array2<f64>,
+    x: &Array2<f64>,
+    seen: &Array2<f64>,
+) -> SignalResult<Array2<f64>> {
+    let correction = blur.adjoint(&ratio(y, &blur.apply(x)?))?;
+    Ok(x * &ratio(&correction, seen))
+}
+
+/// Apply Total Variation (TV) deconvolution to a 2D image
 ///
-/// Total variation regularization preserves edges while suppressing noise.
+/// The result minimizes `sum((A x - y)^2) / 2 + reg_param TV(x)` with the isotropic total variation, for
+/// `x >= 0` with `config.positivity_constraint`, by the alternating direction method of multipliers
+/// (Afonso, Bioucas-Dias and Figueiredo, IEEE Trans. Image Process. 20, 681, 2011).
 ///
 /// # Arguments
 ///
 /// * `image` - The observed image
-/// * `psf` - The point spread function
-/// * `reg_param` - Regularization parameter
+/// * `psf` - The point spread function, with the origin in its middle
+/// * `reg_param` - Regularization parameter for TV
 /// * `config` - Deconvolution configuration
 ///
 /// # Returns
 ///
 /// * The deconvolved image
-#[allow(dead_code)]
 pub fn tv_deconvolution_2d(
     image: &Array2<f64>,
     psf: &Array2<f64>,
     reg_param: f64,
     config: &DeconvolutionConfig,
 ) -> SignalResult<Array2<f64>> {
-    let (height, width) = image.dim();
-    let (psf_h, psf_w) = psf.dim();
-
-    // Check inputs
-    if psf_h > height || psf_w > width {
-        return Err(SignalError::ValueError(
-            "PSF dimensions cannot be greater than image dimensions".to_string(),
-        ));
-    }
-
-    // Pad image and PSF if requested
-    let (padded_image, padded_psf, pad_h, pad_w) = if config.pad_signal {
-        let pad_h = psf_h - 1;
-        let pad_w = psf_w - 1;
-        let pad_height = height + pad_h;
-        let pad_width = width + pad_w;
-
-        let mut padded_image = Array2::<f64>::zeros((pad_height, pad_width));
-        let mut padded_psf = Array2::<f64>::zeros((pad_height, pad_width));
-
-        // Copy original image
-        padded_image.slice_mut(s![..height, ..width]).assign(image);
-
-        // Copy PSF to the center
-        padded_psf.slice_mut(s![..psf_h, ..psf_w]).assign(psf);
-
-        (padded_image, padded_psf, pad_h / 2, pad_w / 2)
-    } else {
-        let padded_image = image.clone();
-        let mut padded_psf = Array2::<f64>::zeros((height, width));
-
-        // Center the PSF
-        let start_h = (height - psf_h) / 2;
-        let start_w = (width - psf_w) / 2;
-        padded_psf
-            .slice_mut(s![start_h..start_h + psf_h, start_w..start_w + psf_w])
-            .assign(psf);
-
-        (padded_image, padded_psf, 0, 0)
+    check_level("The regularization parameter", reg_param)?;
+    check(image, psf)?;
+    let shape = image.dim();
+    let inner = Blur::new(psf, shape, config.pad_signal)?;
+    let grid = inner.spectrum.dim();
+    // The whole grid takes part, so that the quadratic problem is solved by Fourier transforms
+    let blur = Blur {
+        spectrum: inner.spectrum,
+        shape: grid,
     };
-
-    let (pad_height, pad_width) = padded_image.dim();
-
-    // Flip the PSF for convolution (correlation)
-    let mut flipped_psf = Array2::<f64>::zeros((pad_height, pad_width));
-    for i in 0..psf_h {
-        for j in 0..psf_w {
-            flipped_psf[[pad_height - 1 - i, pad_width - 1 - j]] = padded_psf[[i, j]];
-        }
+    let inside = |i: usize, j: usize| i < shape.0 && j < shape.1;
+    let largest = image.iter().fold(0.0, |m: f64, y| m.max(y.abs()));
+    if largest == 0.0 {
+        return Ok(Array2::zeros(shape));
     }
+    let gain = blur
+        .spectrum
+        .iter()
+        .fold(0.0, |m: f64, h| m.max(h.norm_sqr()));
+    // Penalties of the constraints: blurred signal, differences, signal
+    let data = 1.0;
+    let differences = (10.0 * reg_param / largest).clamp(1e-3 * gain, 10.0 * gain);
+    let signal = differences;
+    let angle = |k: usize, n: usize| (2.0 * std::f64::consts::PI * k as f64 / n as f64).cos();
+    let inverse = Array2::from_shape_fn(grid, |(i, j)| {
+        let laplacian = 4.0 - 2.0 * angle(i, grid.0) - 2.0 * angle(j, grid.1);
+        1.0 / (data * blur.spectrum[[i, j]].norm_sqr() + differences * laplacian + signal)
+    });
+    let next_row = |i: usize| (i + 1) % grid.0;
+    let next_column = |j: usize| (j + 1) % grid.1;
+    let down =
+        |x: &Array2<f64>| Array2::from_shape_fn(grid, |(i, j)| x[[next_row(i), j]] - x[[i, j]]);
+    let right =
+        |x: &Array2<f64>| Array2::from_shape_fn(grid, |(i, j)| x[[i, next_column(j)]] - x[[i, j]]);
+    let transposed = |p: &Array2<f64>, q: &Array2<f64>| {
+        Array2::from_shape_fn(grid, |(i, j)| {
+            let (up, left) = ((i + grid.0 - 1) % grid.0, (j + grid.1 - 1) % grid.1);
+            p[[up, j]] - p[[i, j]] + q[[i, left]] - q[[i, j]]
+        })
+    };
+    let zeros = || Array2::<f64>::zeros(grid);
+    let start = Array2::from_shape_fn(
+        grid,
+        |(i, j)| if inside(i, j) { image[[i, j]] } else { 0.0 },
+    );
+    let scale = 1.0 / psf.sum();
+    let mut z = if scale.is_finite() {
+        start.mapv(|y| y * scale)
+    } else {
+        zeros()
+    };
+    let mut a = blur.apply(&z)?;
+    let (mut p, mut q) = (down(&z), right(&z));
+    let (mut za, mut zz, mut zp, mut zq) = (zeros(), zeros(), zeros(), zeros());
+    let periodic = (
+        !config.pad_signal || psf.nrows() == 1,
+        !config.pad_signal || psf.ncols() == 1,
+    );
+    for _ in 0..config.max_iterations {
+        let previous = z.clone();
+        let right_side = blur.adjoint(&(&a - &za))? * data
+            + transposed(&(&p - &zp), &(&q - &zq)) * differences
+            + (&z - &zz) * signal;
+        let mut spectrum = blur.forward(&right_side)?;
+        spectrum.zip_mut_with(&inverse, |s, i| *s *= *i);
+        let x = blur.backward(spectrum)?;
 
-    // Initialize with a standard non-regularized deconvolution
-    let mut estimate = wiener_deconvolution_2d(&padded_image, &padded_psf, 0.01, config)?;
+        let (blurred, x_down, x_right) = (blur.apply(&x)?, down(&x), right(&x));
+        for i in 0..grid.0 {
+            for j in 0..grid.1 {
+                let at = [i, j];
+                let value = blurred[at] + za[at];
+                a[at] = if inside(i, j) {
+                    (image[at] + data * value) / (1.0 + data)
+                } else {
+                    value
+                };
+                za[at] = value - a[at];
 
-    // Normalize the PSF
-    let psf_sum = padded_psf.sum();
-    let mut normalized_psf = padded_psf.clone();
-    if psf_sum > 0.0 {
-        normalized_psf /= psf_sum;
-    }
+                let value = x[at] + zz[at];
+                z[at] = match inside(i, j) {
+                    true if config.positivity_constraint => value.max(0.0),
+                    true => value,
+                    false => 0.0,
+                };
+                zz[at] = value - z[at];
 
-    let mut prev_estimate = Array2::<f64>::zeros((pad_height, pad_width));
-
-    // Small constant to avoid division by zero
-    let eps = 1e-6;
-
-    // Iterative total variation minimization
-    for _iter in 0..config.max_iterations {
-        // Save previous estimate for convergence check
-        prev_estimate.assign(&estimate);
-
-        // Compute the predicted image
-        let predicted = convolve::convolve2d(&estimate, &normalized_psf, "same")?;
-
-        // Compute the data fidelity gradient
-        let diff = &predicted - &padded_image;
-        let fidelity_grad = convolve::convolve2d(&diff, &flipped_psf, "same")?;
-
-        // Compute the total variation gradient
-        let mut tv_grad = Array2::<f64>::zeros((pad_height, pad_width));
-
-        for i in 1..pad_height - 1 {
-            for j in 1..pad_width - 1 {
-                // Compute horizontal and vertical derivatives
-                let dx = estimate[[i, j + 1]] - estimate[[i, j]];
-                let dy = estimate[[i + 1, j]] - estimate[[i, j]];
-
-                // Compute the gradient magnitude
-                let grad_mag = (dx * dx + dy * dy).sqrt() + eps;
-
-                // Compute the divergence of the normalized gradient
-                let div_x = (estimate[[i, j]] - estimate[[i, j - 1]])
-                    / ((estimate[[i, j]] - estimate[[i, j - 1]]).powi(2)
-                        + (estimate[[i, j]] - estimate[[i - 1, j]]).powi(2))
-                    .sqrt()
-                    - dx / grad_mag;
-
-                let div_y = (estimate[[i, j]] - estimate[[i - 1, j]])
-                    / ((estimate[[i, j]] - estimate[[i, j - 1]]).powi(2)
-                        + (estimate[[i, j]] - estimate[[i - 1, j]]).powi(2))
-                    .sqrt()
-                    - dy / grad_mag;
-
-                tv_grad[[i, j]] = div_x + div_y;
+                // Differences at the border of the image are free, unless the image is periodic
+                let value = (x_down[at] + zp[at], x_right[at] + zq[at]);
+                let has_down =
+                    inside(i, j) && (i + 1 < shape.0 || (periodic.0 && grid.0 == shape.0));
+                let has_right =
+                    inside(i, j) && (j + 1 < shape.1 || (periodic.1 && grid.1 == shape.1));
+                let size = (if has_down { value.0.powi(2) } else { 0.0 }
+                    + if has_right { value.1.powi(2) } else { 0.0 })
+                .sqrt();
+                let limit = reg_param / differences;
+                let factor = if size > limit {
+                    1.0 - limit / size
+                } else {
+                    0.0
+                };
+                p[at] = if has_down { factor * value.0 } else { value.0 };
+                q[at] = if has_right { factor * value.1 } else { value.1 };
+                zp[at] = value.0 - p[at];
+                zq[at] = value.1 - q[at];
             }
         }
-
-        // Update estimate with combined gradients
-        let step_size = 0.1;
-        for i in 0..pad_height {
-            for j in 0..pad_width {
-                estimate[[i, j]] -=
-                    step_size * (fidelity_grad[[i, j]] - reg_param * tv_grad[[i, j]]);
-
-                // Apply positivity constraint if requested
-                if config.positivity_constraint {
-                    estimate[[i, j]] = estimate[[i, j]].max(0.0);
-                }
-            }
-        }
-
-        // Check for convergence
-        if config.convergence_threshold > 0.0 {
-            let diff = (&estimate - &prev_estimate).mapv(|x| x.abs()).sum()
-                / prev_estimate.mapv(|x| x.abs()).sum();
-            if diff < config.convergence_threshold {
-                break;
-            }
+        if relative_change(&z, &previous) < config.convergence_threshold {
+            break;
         }
     }
-
-    // Extract result
-    let mut deconvolved = Array2::<f64>::zeros((height, width));
-    for i in 0..height {
-        for j in 0..width {
-            deconvolved[[i, j]] = estimate[[i + pad_h, j + pad_w]];
-        }
-    }
-
-    Ok(deconvolved)
+    Ok(z.slice(s![..shape.0, ..shape.1]).to_owned())
 }
 
 /// Apply blind deconvolution to a 2D image
 ///
-/// Blind deconvolution attempts to recover both the original image and the PSF
-/// from the observed image.
+/// See [`blind_deconvolution_1d`] for the method.
 ///
 /// # Arguments
 ///
@@ -1308,317 +796,211 @@ pub fn tv_deconvolution_2d(
 ///
 /// # Returns
 ///
-/// * Tuple containing (deconvolved image, estimated PSF)
-#[allow(dead_code)]
+/// * A tuple containing (deconvolved_image, estimated_psf)
 pub fn blind_deconvolution_2d(
     image: &Array2<f64>,
     psf_size_h: usize,
     psf_size_w: usize,
     config: &DeconvolutionConfig,
 ) -> SignalResult<(Array2<f64>, Array2<f64>)> {
-    let (height, width) = image.dim();
+    blind_deconvolution(image, (psf_size_h, psf_size_w), config)
+}
 
-    // Check inputs
-    if psf_size_h >= height || psf_size_w >= width {
+fn blind_deconvolution(
+    image: &Array2<f64>,
+    size: (usize, usize),
+    config: &DeconvolutionConfig,
+) -> SignalResult<(Array2<f64>, Array2<f64>)> {
+    let shape = image.dim();
+    if size.0 == 0 || size.1 == 0 || size.0 > shape.0 || size.1 > shape.1 || size == shape {
         return Err(SignalError::ValueError(
             "PSF dimensions must be smaller than image dimensions".to_string(),
         ));
     }
-
-    // Pad image if requested
-    let (padded_image, pad_h, pad_w) = if config.pad_signal {
-        let pad_h = psf_size_h - 1;
-        let pad_w = psf_size_w - 1;
-        let pad_height = height + pad_h;
-        let pad_width = width + pad_w;
-
-        let mut padded_image = Array2::<f64>::zeros((pad_height, pad_width));
-
-        // Copy original image
-        padded_image.slice_mut(s![..height, ..width]).assign(image);
-
-        (padded_image, pad_h / 2, pad_w / 2)
-    } else {
-        (image.clone(), 0, 0)
-    };
-
-    let (pad_height, pad_width) = padded_image.dim();
-
-    // Initialize with a Gaussian PSF
-    let mut estimated_psf = create_gaussian_kernel_2d(psf_size_h, psf_size_w);
-
-    // Normalize the PSF
-    let psf_sum = estimated_psf.sum();
-    if psf_sum > 0.0 {
-        estimated_psf /= psf_sum;
+    let mut psf = Array2::from_elem(size, 1.0 / (size.0 * size.1) as f64);
+    check(image, &psf)?;
+    let y = image.mapv(|y| y.max(0.0));
+    let mut x = Array2::from_elem(shape, y.sum() / y.len() as f64);
+    let origin = [(size.0 - 1) / 2, (size.1 - 1) / 2];
+    let ones = Array2::ones(shape);
+    for iteration in 0..config.max_iterations {
+        let (old_x, old_psf) = (x.clone(), psf.clone());
+        let blur = Blur::new(&psf, shape, config.pad_signal)?;
+        let seen = blur.adjoint(&ones)?;
+        for _ in 0..if iteration == 0 { 200 } else { 5 } {
+            x = richardson_lucy_step(&blur, &y, &x, &seen)?;
+        }
+        // Correlation with the signal, for the places of the PSF
+        let correlate = |z: &Array2<f64>| {
+            Array2::from_shape_fn(size, |(k, l)| {
+                let source = |i: usize, k: usize, origin: usize, n: usize| {
+                    if config.pad_signal {
+                        (i + origin).checked_sub(k).filter(|s| *s < n)
+                    } else {
+                        Some((i + origin + n - k) % n)
+                    }
+                };
+                let mut sum = 0.0;
+                for i in 0..shape.0 {
+                    let Some(row) = source(i, k, origin[0], shape.0) else {
+                        continue;
+                    };
+                    for j in 0..shape.1 {
+                        if let Some(column) = source(j, l, origin[1], shape.1) {
+                            sum += z[[i, j]] * x[[row, column]];
+                        }
+                    }
+                }
+                sum
+            })
+        };
+        let seen = correlate(&ones);
+        for _ in 0..5 {
+            let predicted = Blur::new(&psf, shape, config.pad_signal)?.apply(&x)?;
+            psf = &psf * &ratio(&correlate(&ratio(&y, &predicted)), &seen);
+        }
+        let total = psf.sum();
+        if !(total > 0.0) {
+            return Err(SignalError::ComputationError(
+                "The estimate of the PSF is 0".to_string(),
+            ));
+        }
+        psf /= total;
+        x *= total;
+        if relative_change(&x, &old_x).max(relative_change(&psf, &old_psf))
+            < config.convergence_threshold
+        {
+            break;
+        }
     }
+    Ok((x, psf))
+}
 
-    // Initialize padded PSF
-    let mut padded_psf = Array2::<f64>::zeros((pad_height, pad_width));
-    padded_psf
-        .slice_mut(s![..psf_size_h, ..psf_size_w])
-        .assign(&estimated_psf);
+/// Gaussian kernel with the sum 1 and the standard deviation `size / 6`
+fn create_gaussian_kernel(size: usize) -> Array1<f64> {
+    from_row(create_gaussian_kernel_2d(1, size))
+}
 
-    // Initialize image with a deconvolution using the initial PSF
-    let mut estimated_image = wiener_deconvolution_2d(&padded_image, &padded_psf, 0.1, config)?;
+fn create_gaussian_kernel_2d(height: usize, width: usize) -> Array2<f64> {
+    let profile = |i: usize, size: usize| {
+        let x = i as f64 - (size - 1) as f64 / 2.0;
+        (-18.0 * (x / size as f64).powi(2)).exp()
+    };
+    let kernel = Array2::from_shape_fn((height, width), |(i, j)| {
+        profile(i, height) * profile(j, width)
+    });
+    let sum = kernel.sum();
+    kernel / sum
+}
 
-    // Alternating minimization
-    for _iter in 0..config.max_iterations {
-        // Save previous estimates for convergence check
-        let prev_image = estimated_image.clone();
-        let prev_psf = estimated_psf.clone();
-
-        // Update image estimate (keeping PSF fixed)
-        estimated_image = richardson_lucy_deconvolution_2d(
-            &padded_image,
-            &padded_psf,
-            Some(5), // Just a few iterations per outer iteration
-            config,
-        )?;
-
-        // Apply constraints to the image
-        if config.positivity_constraint {
-            estimated_image = estimated_image.mapv(|x| x.max(0.0));
+/// The signal after the Gaussian filter of the configuration, if it is used
+fn prefiltered(signal: &Array2<f64>, config: &DeconvolutionConfig) -> Array2<f64> {
+    if !config.prefilter || !(config.prefilter_sigma > 0.0) {
+        return signal.clone();
+    }
+    let sigma = config.prefilter_sigma;
+    let mut result = signal.clone();
+    let radius = (4.0 * sigma).ceil() as isize;
+    for axis in [0, 1] {
+        let n = result.len_of(Axis(axis)) as isize;
+        if n == 1 {
+            continue;
         }
-
-        // Update PSF estimate (keeping image fixed)
-        // This is essentially solving the same deconvolution with roles reversed
-        let temp_psf =
-            richardson_lucy_deconvolution_2d(&padded_image, &estimated_image, Some(5), config)?;
-
-        // Constrain PSF to its expected size
-        let start_h = (pad_height - psf_size_h) / 2;
-        let start_w = (pad_width - psf_size_w) / 2;
-        let mut psf_cropped = temp_psf
-            .slice(s![
-                start_h..start_h + psf_size_h,
-                start_w..start_w + psf_size_w
-            ])
-            .to_owned();
-
-        // Apply constraints to the PSF
-        if config.positivity_constraint {
-            psf_cropped = psf_cropped.mapv(|x| x.max(0.0));
-        }
-
-        // Normalize PSF
-        let psf_cropped_sum = psf_cropped.sum();
-        if psf_cropped_sum > 0.0 {
-            psf_cropped /= psf_cropped_sum;
-        }
-
-        estimated_psf = psf_cropped;
-
-        // Update padded PSF for next iteration
-        padded_psf.fill(0.0);
-        padded_psf
-            .slice_mut(s![..psf_size_h, ..psf_size_w])
-            .assign(&estimated_psf);
-
-        // Check for convergence
-        if config.convergence_threshold > 0.0 {
-            let image_diff = (&estimated_image - &prev_image).mapv(|x| x.abs()).sum()
-                / prev_image.mapv(|x| x.abs()).sum();
-
-            let psf_diff = (&estimated_psf - &prev_psf).mapv(|x| x.abs()).sum()
-                / prev_psf.mapv(|x| x.abs()).sum();
-
-            if image_diff < config.convergence_threshold && psf_diff < config.convergence_threshold
-            {
-                break;
+        let weights: Vec<f64> = (-radius..=radius)
+            .map(|k| (-0.5 * (k as f64 / sigma).powi(2)).exp())
+            .collect();
+        let total: f64 = weights.iter().sum();
+        for mut lane in result.lanes_mut(Axis(axis)) {
+            let old = lane.to_vec();
+            for (i, value) in lane.iter_mut().enumerate() {
+                let sum = |(k, w): (isize, &f64)| {
+                    let place = i as isize + k - radius;
+                    match config.pad_signal {
+                        true if place < 0 || place >= n => 0.0,
+                        true => w * old[place as usize],
+                        false => w * old[place.rem_euclid(n) as usize],
+                    }
+                };
+                *value = (0..).zip(&weights).map(sum).sum::<f64>() / total;
             }
         }
     }
-
-    // Extract final image result
-    let mut deconvolved = Array2::<f64>::zeros((height, width));
-    for i in 0..height {
-        for j in 0..width {
-            deconvolved[[i, j]] = estimated_image[[i + pad_h, j + pad_w]];
-        }
-    }
-
-    Ok((deconvolved, estimated_psf))
+    result
 }
 
-/// Helper function to create a Gaussian kernel for a PSF
-#[allow(dead_code)]
-fn create_gaussian_kernel(size: usize) -> Array1<f64> {
-    let half_size = size as isize / 2;
-    let mut kernel = Array1::<f64>::zeros(size);
-
-    let sigma = size as f64 / 6.0; // Standard deviation
-    let two_sigma_sq = 2.0 * sigma * sigma;
-
-    for i in 0..size {
-        let x = (i as isize - half_size) as f64;
-        kernel[i] = (-x * x / two_sigma_sq).exp();
+/// Each channel of a color image by itself
+fn by_channel(
+    image: &Array3<f64>,
+    method: impl Fn(&Array2<f64>) -> SignalResult<Array2<f64>>,
+) -> SignalResult<Array3<f64>> {
+    let mut result = Array3::zeros(image.dim());
+    for (channel, mut target) in image.axis_iter(Axis(2)).zip(result.axis_iter_mut(Axis(2))) {
+        target.assign(&method(&channel.to_owned())?);
     }
-
-    // Normalize
-    let sum = kernel.sum();
-    if sum > 0.0 {
-        kernel /= sum;
-    }
-
-    kernel
+    Ok(result)
 }
 
-/// Helper function to create a 2D Gaussian kernel for a PSF
-#[allow(dead_code)]
-fn create_gaussian_kernel_2d(height: usize, width: usize) -> Array2<f64> {
-    let half_h = height as isize / 2;
-    let half_w = width as isize / 2;
-    let mut kernel = Array2::<f64>::zeros((height, width));
-
-    let sigma_h = height as f64 / 6.0; // Standard deviation for _height
-    let sigma_w = width as f64 / 6.0; // Standard deviation for width
-    let two_sigma_h_sq = 2.0 * sigma_h * sigma_h;
-    let two_sigma_w_sq = 2.0 * sigma_w * sigma_w;
-
-    for i in 0..height {
-        let y = (i as isize - half_h) as f64;
-        for j in 0..width {
-            let x = (j as isize - half_w) as f64;
-            kernel[[i, j]] = (-x * x / two_sigma_w_sq - y * y / two_sigma_h_sq).exp();
-        }
-    }
-
-    // Normalize
-    let sum = kernel.sum();
-    if sum > 0.0 {
-        kernel /= sum;
-    }
-
-    kernel
-}
-
-/// Helper function to apply Gaussian filtering to a 1D signal
-#[allow(dead_code)]
-fn gaussian_filter_1d(signal: &Array1<f64>, sigma: f64) -> Array1<f64> {
-    let _n = signal.len();
-    let kernel_size = (6.0 * sigma).ceil() as usize;
-    let kernel_size = kernel_size + (1 - kernel_size % 2); // Ensure odd size
-
-    let kernel = create_gaussian_kernel(kernel_size);
-
-    match convolve::convolve(
-        signal.as_slice().expect("Operation failed"),
-        kernel.as_slice().expect("Operation failed"),
-        "same",
-    ) {
-        Ok(filtered) => Array1::from_vec(filtered),
-        Err(_) => signal.clone(),
-    }
-}
-
-/// Helper function to apply Gaussian filtering to a 2D image
-#[allow(dead_code)]
-fn gaussian_filter_2d(image: &Array2<f64>, sigma: f64) -> Array2<f64> {
-    let kernel_size = (6.0 * sigma).ceil() as usize;
-    let kernel_size = kernel_size + (1 - kernel_size % 2); // Ensure odd size
-
-    let kernel = create_gaussian_kernel_2d(kernel_size, kernel_size);
-
-    match convolve::convolve2d(image, &kernel, "same") {
-        Ok(filtered) => filtered,
-        Err(_) => image.clone(),
-    }
-}
-
-/// Apply Wiener deconvolution to a 3D color image
+/// Apply Wiener deconvolution to a color image
 ///
 /// # Arguments
 ///
-/// * `image` - The observed color image (3D array with last axis being color channels)
-/// * `psf` - The point spread function (2D array)
+/// * `image` - The observed color image (height x width x channels)
+/// * `psf` - The point spread function, with the origin in its middle
 /// * `noise_level` - The noise-to-signal power ratio
 /// * `config` - Deconvolution configuration
 ///
 /// # Returns
 ///
 /// * The deconvolved color image
-#[allow(dead_code)]
 pub fn wiener_deconvolution_color(
     image: &Array3<f64>,
     psf: &Array2<f64>,
     noise_level: f64,
     config: &DeconvolutionConfig,
 ) -> SignalResult<Array3<f64>> {
-    let (height, width, channels) = image.dim();
-
-    // Process each channel independently
-    let mut deconvolved = Array3::zeros((height, width, channels));
-
-    for c in 0..channels {
-        let channel = image.slice(s![.., .., c]).to_owned();
-        let deconvolved_channel = wiener_deconvolution_2d(&channel, psf, noise_level, config)?;
-
-        // Copy result to output
-        for i in 0..height {
-            for j in 0..width {
-                deconvolved[[i, j, c]] = deconvolved_channel[[i, j]];
-            }
-        }
-    }
-
-    Ok(deconvolved)
+    by_channel(image, |channel| {
+        wiener_deconvolution_2d(channel, psf, noise_level, config)
+    })
 }
 
-/// Apply Richardson-Lucy deconvolution to a 3D color image
+/// Apply Richardson-Lucy deconvolution to a color image
 ///
 /// # Arguments
 ///
-/// * `image` - The observed color image (3D array with last axis being color channels)
-/// * `psf` - The point spread function (2D array)
+/// * `image` - The observed color image (height x width x channels)
+/// * `psf` - The point spread function, with the origin in its middle
 /// * `iterations` - Number of iterations (or None to use config default)
 /// * `config` - Deconvolution configuration
 ///
 /// # Returns
 ///
 /// * The deconvolved color image
-#[allow(dead_code)]
 pub fn richardson_lucy_deconvolution_color(
     image: &Array3<f64>,
     psf: &Array2<f64>,
     iterations: Option<usize>,
     config: &DeconvolutionConfig,
 ) -> SignalResult<Array3<f64>> {
-    let (height, width, channels) = image.dim();
-
-    // Process each channel independently
-    let mut deconvolved = Array3::zeros((height, width, channels));
-
-    for c in 0..channels {
-        let channel = image.slice(s![.., .., c]).to_owned();
-        let deconvolved_channel =
-            richardson_lucy_deconvolution_2d(&channel, psf, iterations, config)?;
-
-        // Copy result to output
-        for i in 0..height {
-            for j in 0..width {
-                deconvolved[[i, j, c]] = deconvolved_channel[[i, j]];
-            }
-        }
-    }
-
-    Ok(deconvolved)
+    by_channel(image, |channel| {
+        richardson_lucy_deconvolution_2d(channel, psf, iterations, config)
+    })
 }
 
-/// Automatically estimate the regularization parameter for deconvolution
+/// Estimate the regularization parameter of the Wiener filter by generalized cross-validation (GCV)
+///
+/// This is the value of `noise_level` for [`wiener_deconvolution_1d`] with `pad_signal`.
 ///
 /// # Arguments
 ///
 /// * `signal` - The observed signal
-/// * `psf` - The point spread function
-/// * `min_param` - Minimum regularization parameter to try
-/// * `max_param` - Maximum regularization parameter to try
-/// * `num_values` - Number of parameter values to evaluate
+/// * `psf` - The point spread function (impulse response)
+/// * `min_param` - Minimum regularization parameter to consider
+/// * `max_param` - Maximum regularization parameter to consider
+/// * `num_values` - Number of parameter values to try
 ///
 /// # Returns
 ///
-/// * The optimal regularization parameter based on GCV
-#[allow(dead_code)]
+/// * The optimal regularization parameter
 pub fn estimate_regularization_param(
     signal: &Array1<f64>,
     psf: &Array1<f64>,
@@ -1626,149 +1008,101 @@ pub fn estimate_regularization_param(
     max_param: f64,
     num_values: usize,
 ) -> SignalResult<f64> {
-    let n = signal.len();
-
-    // Generate logarithmically spaced parameter _values
-    let log_min = min_param.ln();
-    let log_max = max_param.ln();
-    let step = (log_max - log_min) / (num_values - 1) as f64;
-
-    let mut param_values = Vec::with_capacity(num_values);
-    for i in 0..num_values {
-        param_values.push((log_min + i as f64 * step).exp());
-    }
-
-    // Set up for FFT-based deconvolution
-    let padded_signal = signal.clone();
-    let mut padded_psf = Array1::<f64>::zeros(n);
-
-    // Center the PSF
-    let start = (n - psf.len()) / 2;
-    padded_psf
-        .slice_mut(s![start..start + psf.len()])
-        .assign(psf);
-
-    // Convert to complex arrays for FFT
-    let mut signal_complex = vec![Complex64::new(0.0, 0.0); n];
-    let mut psf_complex = vec![Complex64::new(0.0, 0.0); n];
-
-    for i in 0..n {
-        signal_complex[i] = Complex64::new(padded_signal[i], 0.0);
-        psf_complex[i] = Complex64::new(padded_psf[i], 0.0);
-    }
-
-    // Forward FFT of signal and PSF using scirs2_fft
-    let signal_complex = scirs2_fft::fft(&signal_complex, Some(n))
-        .map_err(|e| SignalError::ComputationError(format!("FFT failed: {}", e)))?;
-    let psf_complex = scirs2_fft::fft(&psf_complex, Some(n))
-        .map_err(|e| SignalError::ComputationError(format!("FFT failed: {}", e)))?;
-
-    // Evaluate GCV function for each parameter value
-    let mut best_param = min_param;
-    let mut min_gcv = f64::INFINITY;
-
-    for &param in &param_values {
-        let mut result_complex = vec![Complex64::new(0.0, 0.0); n];
-        let mut filter_diag = vec![0.0; n];
-
-        // Apply Tikhonov regularized filter
-        for i in 0..n {
-            let h = psf_complex[i];
-            let h_conj = h.conj();
-            let h_abs_sq = h.norm_sqr();
-
-            // Filter diagonal element (for effective degrees of freedom)
-            let filter_elem = h_abs_sq / (h_abs_sq + param);
-            filter_diag[i] = filter_elem;
-
-            // Apply filter to signal
-            let denom = h_abs_sq + param;
-            if denom > 1e-10 {
-                result_complex[i] = signal_complex[i] * h_conj / denom;
-            } else {
-                result_complex[i] = Complex64::new(0.0, 0.0);
-            }
-        }
-
-        // Inverse FFT to get the solution
-        let result_ifft = scirs2_fft::ifft(&result_complex, Some(n))
-            .map_err(|e| SignalError::ComputationError(format!("IFFT failed: {}", e)))?;
-
-        // Convert back to real (ifft already normalizes)
-        let mut solution = Array1::<f64>::zeros(n);
-
-        for i in 0..n {
-            solution[i] = result_ifft[i].re;
-        }
-
-        // Compute residual sum of squares (RSS)
-        let predicted = convolve::convolve(
-            solution.as_slice().expect("Operation failed"),
-            padded_psf.as_slice().expect("Operation failed"),
-            "same",
-        )?;
-        let mut rss = 0.0;
-
-        for i in 0..n {
-            let diff = predicted[i] - padded_signal[i];
-            rss += diff * diff;
-        }
-
-        // Compute effective degrees of freedom
-        let mut df = 0.0;
-        for &f in &filter_diag {
-            df += f;
-        }
-
-        // Compute GCV score
-        let gcv = n as f64 * rss / (n as f64 - df).powi(2);
-
-        if gcv < min_gcv {
-            min_gcv = gcv;
-            best_param = param;
-        }
-    }
-
-    Ok(best_param)
+    cross_validated(
+        signal,
+        psf,
+        (min_param, max_param),
+        num_values,
+        true,
+        |_, _| 1.0,
+    )
 }
 
-/// Apply deconvolution to a 1D signal with optimal parameter selection
+/// Minimum of `|y - A x|^2 / (1 - mean(f))^2` with `f = |H|^2 / (|H|^2 + parameter * penalty)`
+fn cross_validated(
+    signal: &Array1<f64>,
+    psf: &Array1<f64>,
+    (low, high): (f64, f64),
+    count: usize,
+    pad: bool,
+    penalty: impl Fn(usize, usize) -> f64,
+) -> SignalResult<f64> {
+    if !(low > 0.0 && high >= low && high.is_finite()) || count == 0 {
+        return Err(SignalError::ValueError(
+            "The parameters must be positive, and at least one is needed".to_string(),
+        ));
+    }
+    let (signal, psf) = (row(signal), row(psf));
+    check(&signal, &psf)?;
+    let blur = Blur::new(&psf, signal.dim(), pad)?;
+    let spectrum = blur.forward(&signal)?;
+    let n = spectrum.len();
+    let score = |parameter: f64| {
+        let (mut rest, mut free) = (0.0, 0.0);
+        for (j, (y, h)) in spectrum.iter().zip(&blur.spectrum).enumerate() {
+            let added = parameter * penalty(j, n);
+            let total = h.norm_sqr() + added;
+            let removed = if total > 0.0 { added / total } else { 1.0 };
+            rest += y.norm_sqr() * removed * removed;
+            free += removed;
+        }
+        rest / (free * free)
+    };
+    let step = (high / low).ln() / (count.max(2) - 1) as f64;
+    let values = (0..count).map(|i| low * (i as f64 * step).exp());
+    let best = values
+        .map(|v| (score(v), v))
+        .min_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(best.map_or(low, |best| best.1))
+}
+
+/// Automatic deconvolution with the selected method
+///
+/// With `config.auto_regularization`, the regularization parameter minimizes the generalized cross-validation of
+/// the filter; otherwise it is `config.reg_param`. For the maximum entropy method, its square root times the
+/// root mean square of the signal is the standard deviation of the noise.
 ///
 /// # Arguments
 ///
 /// * `signal` - The observed signal
-/// * `psf` - The point spread function
+/// * `psf` - The point spread function (impulse response), with the origin in its middle
 /// * `method` - Deconvolution method to use
 /// * `config` - Deconvolution configuration
 ///
 /// # Returns
 ///
 /// * The deconvolved signal
-#[allow(dead_code)]
 pub fn optimal_deconvolution_1d(
     signal: &Array1<f64>,
     psf: &Array1<f64>,
     method: DeconvolutionMethod,
     config: &DeconvolutionConfig,
 ) -> SignalResult<Array1<f64>> {
-    // Estimate optimal regularization parameter if requested
-    let reg_param = if config.auto_regularization {
-        estimate_regularization_param(signal, psf, 1e-6, 1.0, 20)?
-    } else {
-        config.reg_param
+    let parameter = || match (config.auto_regularization, method) {
+        (false, _) => Ok(config.reg_param),
+        (true, DeconvolutionMethod::Tikhonov) => cross_validated(
+            signal,
+            psf,
+            (1e-8, 1e2),
+            41,
+            config.pad_signal,
+            second_difference,
+        ),
+        (true, _) => cross_validated(signal, psf, (1e-8, 1e2), 41, config.pad_signal, |_, _| 1.0),
     };
-
-    // Apply the selected deconvolution method
     match method {
-        DeconvolutionMethod::Wiener => wiener_deconvolution_1d(signal, psf, reg_param, config),
+        DeconvolutionMethod::Wiener => wiener_deconvolution_1d(signal, psf, parameter()?, config),
         DeconvolutionMethod::Tikhonov => {
-            tikhonov_deconvolution_1d(signal, psf, Some(reg_param), config)
+            tikhonov_deconvolution_1d(signal, psf, Some(parameter()?), config)
         }
         DeconvolutionMethod::RichardsonLucy => {
             richardson_lucy_deconvolution_1d(signal, psf, None, config)
         }
         DeconvolutionMethod::CLEAN => clean_deconvolution_1d(signal, psf, 0.1, 0.01, config),
-        DeconvolutionMethod::MaximumEntropy => mem_deconvolution_1d(signal, psf, reg_param, config),
+        DeconvolutionMethod::MaximumEntropy => {
+            let power = signal.iter().map(|y| y * y).sum::<f64>() / signal.len().max(1) as f64;
+            mem_deconvolution_1d(signal, psf, (parameter()? * power).sqrt(), config)
+        }
         DeconvolutionMethod::Blind => {
             let (deconvolved, _) = blind_deconvolution_1d(signal, psf.len(), config)?;
             Ok(deconvolved)
@@ -1776,19 +1110,23 @@ pub fn optimal_deconvolution_1d(
     }
 }
 
-/// Deconvolution methods
+/// Deconvolution method enum
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DeconvolutionMethod {
-    /// Wiener deconvolution (frequency domain)
+    /// Wiener deconvolution
     Wiener,
-    /// Tikhonov regularized deconvolution
+    /// Tikhonov regularization
     Tikhonov,
-    /// Richardson-Lucy iterative deconvolution
+    /// Richardson-Lucy algorithm
     RichardsonLucy,
-    /// CLEAN algorithm (iterative component subtraction)
+    /// CLEAN algorithm
     CLEAN,
     /// Maximum Entropy Method
     MaximumEntropy,
-    /// Blind deconvolution (estimates PSF)
+    /// Blind deconvolution
     Blind,
 }
+
+#[cfg(test)]
+#[path = "deconvolution_tests.rs"]
+mod tests;
