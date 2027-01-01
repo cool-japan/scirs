@@ -175,8 +175,7 @@ fn test_bdf_semi_explicit_pendulum() {
 /// y' + y + z = 0
 /// y - z = t
 ///
-/// Analytical solution: y(t) = c*e^(-t) + t, z(t) = c*e^(-t)
-/// With initial condition y(0) = 1, we get c = 1
+/// Analytical solution with y(0) = 1: y(t) = (5/4) e^(-2t) + t/2 - 1/4, z = y - t
 #[test]
 #[allow(dead_code)]
 fn test_bdf_implicit_dae_simple() {
@@ -193,12 +192,9 @@ fn test_bdf_implicit_dae_simple() {
     };
 
     // Initial conditions
-    let y0 = array![1.0, 0.0]; // y(0) = 1, z(0) = 0 (which satisfies y - z = t at t=0)
+    // z(0) has to be 1. The solver corrects it, as z' does not occur in the equations.
+    let y0 = array![1.0, 0.0];
 
-    // Initial derivatives (obtained from the system equations)
-    // At t=0: y(0) = 1, z(0) = 0
-    // From y' + y + z = 0: y'(0) = -y(0) - z(0) = -1
-    // z' can be obtained by differentiating y - z = t: y' - z' = 1, so z'(0) = y'(0) - 1 = -2
     let y_prime0 = array![-1.0, -2.0];
 
     // Time span
@@ -245,8 +241,8 @@ fn test_bdf_implicit_dae_simple() {
     let expected_y = 1.25 * (-2.0 * final_t).exp() + 0.5 * final_t - 0.25;
     let expected_z = expected_y - final_t;
 
-    assert_relative_eq!(final_y, expected_y, epsilon = 1e-2);
-    assert_relative_eq!(final_z, expected_z, epsilon = 1e-2);
+    assert_relative_eq!(final_y, expected_y, epsilon = 1e-3);
+    assert_relative_eq!(final_z, expected_z, epsilon = 1e-3);
 
     // Check algebraic constraint satisfaction: y - z = t
     let constraint_error = final_y - final_z - final_t;

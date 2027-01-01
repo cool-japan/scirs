@@ -10,6 +10,7 @@
 //! - Projection methods for constraint satisfaction
 
 use crate::dae::bipartite_matching::{alternating_reachable, hopcroft_karp};
+use crate::dae::integration::project;
 use crate::dae::types::DAEIndex;
 use crate::dae::utils::{compute_constraint_jacobian, is_singular_matrix};
 use crate::error::{IntegrateError, IntegrateResult};
@@ -1144,7 +1145,7 @@ impl<
 
     /// Project the solution onto the constraint manifold
     ///
-    /// This ensures that the solution satisfies the constraints exactly.
+    /// Changes only `y` where that is enough, else `x` and `y` as little as possible.
     pub fn project_solution<GFunc>(
         &self,
         t: F,
@@ -1155,47 +1156,9 @@ impl<
     where
         GFunc: Fn(F, ArrayView1<F>, ArrayView1<F>) -> Array1<F>,
     {
-        // Evaluate the constraint
-        let g_val = g(t, x.view(), y.view());
-
-        // Check if already satisfying the constraint
-        let g_norm = g_val
-            .iter()
-            .fold(F::zero(), |acc, &val| acc + val.powi(2))
-            .sqrt();
-
-        if g_norm <= self.constraint_tol {
-            // Already on the constraint manifold
-            return Ok(());
-        }
-
-        // Compute the constraint Jacobian
-        // Convert ArrayView1 to slices for the constraint function
-        let x_slice: Vec<F> = x.to_vec();
-        let y_slice: Vec<F> = y.to_vec();
-        let g_y = compute_constraint_jacobian(
-            &|t, x, y| g(t, ArrayView1::from(x), ArrayView1::from(y)).to_vec(),
-            t,
-            &x_slice,
-            &y_slice,
-        );
-
-        // Solve the correction equation: g_y * Δy = -g
-        let neg_g = g_val.mapv(|val| -val);
-
-        // Use a constrained least-squares approach for the projection
-        let (delta_y, residual) = solve_constrained_least_squares(g_y.view(), neg_g.view())?;
-
-        // Apply the correction
-        *y = y.clone() + delta_y;
-
-        // Check if the projection was successful
-        if residual > self.constraint_tol {
-            return Err(IntegrateError::ComputationError(format!(
-                "Failed to project solution onto constraint manifold. Residual: {residual}"
-            )));
-        }
-
+        let (new_x, new_y) = project(g, t, x, y, self.constraint_tol)?;
+        *x = new_x;
+        *y = new_y;
         Ok(())
     }
 
@@ -1212,46 +1175,7 @@ impl<
     where
         GFunc: Fn(F, ArrayView1<F>, ArrayView1<F>) -> Array1<F>,
     {
-        // For consistent initialization, we use the same projection method
-        // but may need more iterations to achieve high accuracy
-        let max_iter = 10;
-        let mut iter = 0;
-
-        while iter < max_iter {
-            // Evaluate the constraint
-            let g_val = g(t, x.view(), y.view());
-
-            // Check if already satisfying the constraint
-            let g_norm = g_val
-                .iter()
-                .fold(F::zero(), |acc, &val| acc + val.powi(2))
-                .sqrt();
-
-            if g_norm <= self.constraint_tol {
-                // Already on the constraint manifold
-                return Ok(());
-            }
-
-            // Project onto the constraint manifold
-            self.project_solution(t, x, y, g)?;
-
-            iter += 1;
-        }
-
-        // Final check
-        let g_val = g(t, x.view(), y.view());
-        let g_norm = g_val
-            .iter()
-            .fold(F::zero(), |acc, &val| acc + val.powi(2))
-            .sqrt();
-
-        if g_norm > self.constraint_tol {
-            return Err(IntegrateError::ComputationError(format!(
-                "Failed to find consistent initial conditions after {max_iter} iterations. Residual: {g_norm}"
-            )));
-        }
-
-        Ok(())
+        self.project_solution(t, x, y, g)
     }
 }
 
@@ -1341,59 +1265,6 @@ where
     }
 
     Ok(jac)
-}
-
-/// Solve a constrained least-squares problem for projection
-///
-/// Solves the problem: min ||Δy|| subject to J·Δy = b
-#[allow(dead_code)]
-fn solve_constrained_least_squares<F>(
-    j: ArrayView2<F>,
-    b: ArrayView1<F>,
-) -> IntegrateResult<(Array1<F>, F)>
-where
-    F: Float
-        + FromPrimitive
-        + Debug
-        + ScalarOperand
-        + std::ops::AddAssign
-        + std::ops::SubAssign
-        + std::ops::MulAssign
-        + std::ops::DivAssign
-        + Display
-        + LowerExp
-        + std::iter::Sum
-        + crate::common::IntegrateFloat,
-{
-    use crate::dae::utils::linear_solvers::solve_linear_system;
-
-    // For underconstrained systems, we use the pseudoinverse (minimum norm solution)
-    // J·J^T·λ = b
-    // Δy = J^T·λ
-
-    // Compute J·J^T
-    let j_jt = j.dot(&j.t());
-
-    // Solve for the Lagrange multiplier λ
-    let lambda = match solve_linear_system(&j_jt.view(), &b.view()) {
-        Ok(sol) => sol,
-        Err(e) => {
-            return Err(IntegrateError::ComputationError(format!(
-                "Failed to solve least squares system: {e}"
-            )))
-        }
-    };
-
-    // Compute the correction Δy = J^T·λ
-    let delta_y = j.t().dot(&lambda);
-
-    // Compute the residual ||J·Δy - b||
-    let residual = (&j.dot(&delta_y) - &b)
-        .iter()
-        .fold(F::zero(), |acc, &val| acc + val.powi(2))
-        .sqrt();
-
-    Ok((delta_y, residual))
 }
 
 /// Generate combinations of indices for equation subset analysis

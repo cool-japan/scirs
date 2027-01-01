@@ -86,7 +86,7 @@ fn test_pendulum_dae() -> IntegrateResult<()> {
                 i, result.t[i], constraint_value, x[0], x[1]
             );
         }
-        assert!(constraint_value.abs() < 1.5e-1);
+        assert!(constraint_value.abs() < 1e-5);
     }
 
     // Verify energy conservation
@@ -160,7 +160,7 @@ fn test_linear_dae() -> IntegrateResult<()> {
                 i, result.t[i], constraint_value, result.x[i][0], result.y[i][0]
             );
         }
-        assert!(constraint_value.abs() < 1.5e-1);
+        assert!(constraint_value.abs() < 1e-5);
     }
 
     // Verify solution against analytical result
@@ -177,8 +177,8 @@ fn test_linear_dae() -> IntegrateResult<()> {
         let x_error = (x_numerical - x_analytical).abs();
         let y_error = (y_numerical - y_analytical).abs();
 
-        assert!(x_error < 3e-2, "X error at t={t}: {x_error}");
-        assert!(y_error < 2e-1, "Y error at t={t}: {y_error}");
+        assert!(x_error < 1e-3, "X error at t={t}: {x_error}");
+        assert!(y_error < 1e-3, "Y error at t={t}: {y_error}");
     }
 
     Ok(())
@@ -250,13 +250,13 @@ fn test_implicit_linear_dae() -> IntegrateResult<()> {
         let y_error = (y_numerical - y_analytical).abs();
 
         // Use a slightly larger tolerance for the implicit solver
-        assert!(x_error < 2.5e-1, "X error at t={t}: {x_error}");
-        assert!(y_error < 2e-1, "Y error at t={t}: {y_error}");
+        assert!(x_error < 1e-5, "X error at t={t}: {x_error}");
+        assert!(y_error < 1e-5, "Y error at t={t}: {y_error}");
 
         // Verify that the algebraic constraint is satisfied
         let constraint_value = x_numerical + y_numerical - 1.0;
         assert!(
-            constraint_value.abs() < 3e-3,
+            constraint_value.abs() < 1e-7,
             "Constraint error at t={t}: {constraint_value}"
         );
     }
@@ -311,60 +311,14 @@ fn test_higher_index_dae() -> IntegrateResult<()> {
     // Verify that the system is correctly identified as index-2
     assert_eq!(detected_index, DAEIndex::Index2);
 
-    // Solve the DAE system - expect it to fail because Index2 is not implemented
-    let result_or_err = solve_higher_index_dae(f, g, t_span, x0, y0, Some(options));
-    match result_or_err {
-        Err(e) => {
-            // We expect NotImplementedError for Index2 systems
-            assert!(e
-                .to_string()
-                .contains("Index2 systems are not yet implemented"));
-            return Ok(());
-        }
-        Ok(result) => {
-            // If the solve actually succeeded (e.g., via fallback), test the result
-
-            // Check that the solution exists and has at least some time points
-            assert!(!result.t.is_empty());
-
-            // Verify solution against analytical result
-            // With projection, we expect to be close to the true solution
-            for i in 0..result.t.len() {
-                let t = result.t[i];
-                let x_analytical = t * t;
-                let y_analytical = 2.0 * t;
-
-                // For projection method, tolerance needs to be higher
-                // If full index reduction is implemented, this could be tightened
-                let tolerance = 1e-1;
-
-                if i > 0 {
-                    // Skip initial point as projection may not be perfect
-                    let x_numerical = result.x[i][0];
-                    let _x_error = (x_numerical - x_analytical).abs();
-
-                    // Check that constraint is approximately satisfied
-                    let constraint_value = g(t, result.x[i].view(), result.y[i].view())[0].abs();
-
-                    // Looser tolerance since we're using projection
-                    assert!(
-                        constraint_value < tolerance,
-                        "Constraint violation at t={t}: {constraint_value}"
-                    );
-
-                    // If we can access y_i, check it too
-                    if !result.y[i].is_empty() {
-                        let y_numerical = result.y[i][0];
-                        let y_error = (y_numerical - y_analytical).abs();
-
-                        assert!(
-                            y_error < tolerance,
-                            "Y error at t={t}: {y_error} (expected {y_analytical}, got {y_numerical})"
-                        );
-                    }
-                }
-            }
-        }
+    let result = solve_higher_index_dae(f, g, t_span, x0, y0, Some(options))?;
+    assert!(result.success, "{:?}", result.message);
+    assert_eq!(result.t.last(), Some(&0.1));
+    for (i, &t) in result.t.iter().enumerate() {
+        let x_error = (result.x[i][0] - t * t).abs();
+        let y_error = (result.y[i][0] - 2.0 * t).abs();
+        assert!(x_error < 1e-8, "x at {t}: {x_error:e}");
+        assert!(y_error < 1e-5, "y at {t}: {y_error:e}");
     }
 
     Ok(())

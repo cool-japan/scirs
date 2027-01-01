@@ -41,6 +41,7 @@ pub mod tarjan_scc;
 
 // Public modules
 pub mod index_reduction;
+mod integration;
 pub mod methods;
 pub mod solvers;
 pub mod utils;

@@ -41,7 +41,7 @@ pub struct DAEOptions<F: IntegrateFloat> {
     /// The DAE system type
     pub dae_type: DAEType,
 
-    /// The DAE index (classification)
+    /// Without effect: the index is found from the equations
     pub index: DAEIndex,
 
     /// The ODE solver method to use for the differential part
@@ -65,10 +65,10 @@ pub struct DAEOptions<F: IntegrateFloat> {
     /// Minimum step size (optional)
     pub min_step: Option<F>,
 
-    /// Maximum iterations for the nonlinear solver
+    /// Without effect: chosen by the solver
     pub max_newton_iterations: usize,
 
-    /// Tolerance for the nonlinear solver
+    /// Without effect: follows from `rtol` and `atol`
     pub newton_tol: F,
 
     /// Maximum BDF order (optional, defaults to 5)

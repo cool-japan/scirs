@@ -204,6 +204,51 @@ pub(crate) fn differences<F: IntegrateFloat>(
     Ok(matrix)
 }
 
+/// Difference quotients where the size of a variable that is zero is not known
+///
+/// For such variables, [`differences`] takes increments of the size of the absolute tolerance,
+/// which can vanish in the rounding errors of the function. Here they increase until two
+/// quotients agree. This matters for constraints, whose derivatives decide on the index.
+pub(crate) fn careful_differences<F: IntegrateFloat>(
+    part: &mut dyn FnMut(&Array1<F>) -> IntegrateResult<Array1<F>>,
+    y: &Array1<F>,
+    yp: &Array1<F>,
+    step: F,
+    settings: &Settings<F>,
+) -> IntegrateResult<Array2<F>> {
+    let mut matrix = differences(part, y, yp, step, settings, None)?;
+    let base = part(y)?;
+    let root = F::epsilon().sqrt();
+    let scale = settings.scale(y, y);
+    let largest = y.iter().fold(F::one(), |m, v| m.max(v.abs())) * real(10.0);
+    for j in 0..y.len() {
+        if y[j].abs() > scale[j] {
+            continue;
+        }
+        let mut open: Vec<usize> = (0..base.len()).collect();
+        let mut size = scale[j].max((step * yp[j]).abs());
+        while !open.is_empty() && size <= largest {
+            let mut quotient = |size: F| -> IntegrateResult<Array1<F>> {
+                let mut probe = y.clone();
+                probe[j] += root * size;
+                let increment = probe[j] - y[j];
+                Ok((part(&probe)? - &base) / increment)
+            };
+            let (near, far) = (quotient(size)?, quotient(size * real(10.0))?);
+            open.retain(|&i| {
+                let agree = far[i] != F::zero()
+                    && (near[i] - far[i]).abs() <= real::<F>(0.1) * far[i].abs();
+                if agree {
+                    matrix[[i, j]] = far[i];
+                }
+                !agree
+            });
+            size *= real(1e3);
+        }
+    }
+    Ok(matrix)
+}
+
 /// Triangular factors of a matrix whose rows have been scaled and exchanged
 pub(crate) struct Lu<F: IntegrateFloat> {
     factors: Array2<F>,
