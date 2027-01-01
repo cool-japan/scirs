@@ -4,6 +4,7 @@
 //! following SciPy's `stats.mstats` module.
 
 use crate::error::{StatsError, StatsResult};
+use crate::rank_tests::{average_ranks, kendall::PairCounts};
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
 
 /// Masked array structure
@@ -83,11 +84,72 @@ impl<T: Copy> MaskedArray2<T> {
     }
 }
 
+/// A [`MaskedArray`] is one-dimensional, so 0 is its only axis.
+fn check_axis(axis: Option<usize>) -> StatsResult<()> {
+    match axis {
+        None | Some(0) => Ok(()),
+        Some(axis) => Err(StatsError::InvalidArgument(format!(
+            "axis {axis} is out of bounds for a one-dimensional masked array"
+        ))),
+    }
+}
+
+/// Valid values in ascending order, or `None` if one of them is NaN.
+fn sorted_valid<T: Copy + Into<f64>>(maskedarray: &MaskedArray<T>) -> Option<Vec<f64>> {
+    let mut values = valid_f64(maskedarray);
+    if values.iter().any(|v| v.is_nan()) {
+        return None;
+    }
+    values.sort_by(f64::total_cmp);
+    Some(values)
+}
+
+fn valid_f64<T: Copy + Into<f64>>(maskedarray: &MaskedArray<T>) -> Vec<f64> {
+    maskedarray
+        .valid_values()
+        .into_iter()
+        .map(Into::into)
+        .collect()
+}
+
+/// Deviations from the mean, divided by the largest of them so that their powers
+/// neither under- nor overflow; `None` if all values are equal.
+fn scaled_deviations(values: &[f64]) -> Option<Vec<f64>> {
+    let first = *values.first()?;
+    if values.iter().all(|&v| v == first) {
+        return None;
+    }
+    let magnitude = values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let mean = values.iter().map(|v| v / magnitude).sum::<f64>() / values.len() as f64;
+    let deviations: Vec<f64> = values.iter().map(|v| v / magnitude - mean).collect();
+    let scale = deviations.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    Some(deviations.into_iter().map(|d| d / scale).collect())
+}
+
+/// Correlation coefficient of two samples; 0 if one of them is constant.
+fn pearson(x: &[f64], y: &[f64]) -> f64 {
+    let (Some(dx), Some(dy)) = (scaled_deviations(x), scaled_deviations(y)) else {
+        return 0.0;
+    };
+    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+    let r = dot(&dx, &dy) / (dot(&dx, &dx).sqrt() * dot(&dy, &dy).sqrt());
+    r.clamp(-1.0, 1.0)
+}
+
+/// `m_p / m_2^(p/2)` with the central moments `m_p = mean((x - mean)^p)`;
+/// `None` if all values are equal.
+fn standardized_moment(values: &[f64], power: i32) -> Option<f64> {
+    let d = scaled_deviations(values)?;
+    let n = d.len() as f64;
+    let moment = |p: i32| d.iter().map(|v| v.powi(p)).sum::<f64>() / n;
+    Some(moment(power) / moment(2).sqrt().powi(power))
+}
+
 /// Compute the mean of a masked array
 ///
 /// # Arguments
 /// * `maskedarray` - The masked array
-/// * `axis` - Axis along which to compute the mean (None for overall mean)
+/// * `axis` - Axis along which to compute the mean (`None` or `Some(0)`; the array is one-dimensional)
 ///
 /// # Returns
 /// * Mean of valid values
@@ -110,6 +172,7 @@ pub fn masked_mean<T>(maskedarray: &MaskedArray<T>, axis: Option<usize>) -> Stat
 where
     T: Copy + Into<f64>,
 {
+    check_axis(axis)?;
     if !maskedarray.has_valid_values() {
         return Err(StatsError::InvalidArgument(
             "Array has no valid values".to_string(),
@@ -126,7 +189,7 @@ where
 /// # Arguments
 /// * `maskedarray` - The masked array
 /// * `ddof` - Delta degrees of freedom (0 for population variance, 1 for sample variance)
-/// * `axis` - Axis along which to compute the variance (None for overall variance)
+/// * `axis` - Axis along which to compute the variance (`None` or `Some(0)`; the array is one-dimensional)
 ///
 /// # Returns
 /// * Variance of valid values
@@ -139,6 +202,7 @@ pub fn masked_var<T>(
 where
     T: Copy + Into<f64>,
 {
+    check_axis(axis)?;
     if !maskedarray.has_valid_values() {
         return Err(StatsError::InvalidArgument(
             "Array has no valid values".to_string(),
@@ -171,7 +235,7 @@ where
 /// # Arguments
 /// * `maskedarray` - The masked array
 /// * `ddof` - Delta degrees of freedom (0 for population std, 1 for sample std)
-/// * `axis` - Axis along which to compute the std (None for overall std)
+/// * `axis` - Axis along which to compute the std (`None` or `Some(0)`; the array is one-dimensional)
 ///
 /// # Returns
 /// * Standard deviation of valid values
@@ -206,15 +270,16 @@ where
         ));
     }
 
-    let mut valid_values = maskedarray.valid_values();
-    valid_values.sort_by(|a, b| a.partial_cmp(b).expect("Operation failed"));
+    let Some(valid_values) = sorted_valid(maskedarray) else {
+        return Ok(f64::NAN);
+    };
 
     let n = valid_values.len();
     let median = if n % 2 == 1 {
-        valid_values[n / 2].into()
+        valid_values[n / 2]
     } else {
-        let mid1 = valid_values[n / 2 - 1].into();
-        let mid2 = valid_values[n / 2].into();
+        let mid1 = valid_values[n / 2 - 1];
+        let mid2 = valid_values[n / 2];
         (mid1 + mid2) / 2.0
     };
 
@@ -225,7 +290,7 @@ where
 ///
 /// # Arguments
 /// * `maskedarray` - The masked array
-/// * `q` - Quantile or sequence of quantiles to compute (0.0 to 1.0)
+/// * `q` - Quantiles to compute (0.0 to 1.0)
 ///
 /// # Returns
 /// * Array of quantiles
@@ -251,8 +316,9 @@ where
         }
     }
 
-    let mut valid_values = maskedarray.valid_values();
-    valid_values.sort_by(|a, b| a.partial_cmp(b).expect("Operation failed"));
+    let Some(valid_values) = sorted_valid(maskedarray) else {
+        return Ok(Array1::from_elem(q.len(), f64::NAN));
+    };
 
     let n = valid_values.len() as f64;
     let mut quantiles = Array1::zeros(q.len());
@@ -264,10 +330,10 @@ where
         let fraction = index - lower as f64;
 
         if lower == upper {
-            quantiles[i] = valid_values[lower].into();
+            quantiles[i] = valid_values[lower];
         } else {
-            let lower_val = valid_values[lower].into();
-            let upper_val = valid_values[upper].into();
+            let lower_val = valid_values[lower];
+            let upper_val = valid_values[upper];
             quantiles[i] = lower_val + fraction * (upper_val - lower_val);
         }
     }
@@ -275,15 +341,32 @@ where
     Ok(quantiles)
 }
 
+/// Values of the positions that are valid in both arrays
+fn valid_pairs<T: Copy + Into<f64>>(
+    x: &MaskedArray<T>,
+    y: &MaskedArray<T>,
+) -> (Vec<f64>, Vec<f64>) {
+    let values = x.data.iter().zip(&y.data);
+    let valid = x.mask.iter().zip(&y.mask);
+    values
+        .zip(valid)
+        .filter(|(_, (&x_valid, &y_valid))| x_valid && y_valid)
+        .map(|((&x, &y), _)| (x.into(), y.into()))
+        .unzip()
+}
+
 /// Compute the correlation coefficient between two masked arrays
+///
+/// Only positions that are valid in both arrays are used.
 ///
 /// # Arguments
 /// * `x` - First masked array
 /// * `y` - Second masked array
-/// * `method` - Correlation method ("pearson", "spearman", or "kendall")
+/// * `method` - Correlation method: "pearson", "spearman" (average ranks for
+///   ties), or "kendall" (tau-b)
 ///
 /// # Returns
-/// * Correlation coefficient
+/// * Correlation coefficient, 0 if one of the variables is constant
 #[allow(dead_code)]
 pub fn masked_corrcoef<T>(x: &MaskedArray<T>, y: &MaskedArray<T>, method: &str) -> StatsResult<f64>
 where
@@ -295,142 +378,24 @@ where
         ));
     }
 
-    // Combine masks (both values must be valid)
-    let combined_mask: Array1<bool> = x
-        .mask
-        .iter()
-        .zip(y.mask.iter())
-        .map(|(&x_valid, &y_valid)| x_valid && y_valid)
-        .collect();
-
-    let valid_pairs: Vec<(T, T)> = x
-        .data
-        .iter()
-        .zip(y.data.iter())
-        .zip(combined_mask.iter())
-        .filter_map(
-            |((&x_val, &y_val), &is_valid)| {
-                if is_valid {
-                    Some((x_val, y_val))
-                } else {
-                    None
-                }
-            },
-        )
-        .collect();
-
-    if valid_pairs.is_empty() {
+    let (x_values, y_values) = valid_pairs(x, y);
+    if x_values.is_empty() {
         return Err(StatsError::InvalidArgument(
             "No valid pairs found".to_string(),
         ));
     }
-
-    let n = valid_pairs.len() as f64;
+    let undefined = x_values.iter().chain(&y_values).any(|v| v.is_nan());
 
     match method {
-        "pearson" => {
-            let x_values: Vec<f64> = valid_pairs.iter().map(|(x, _)| (*x).into()).collect();
-            let y_values: Vec<f64> = valid_pairs.iter().map(|(_, y)| (*y).into()).collect();
-
-            let x_mean: f64 = x_values.iter().sum::<f64>() / n;
-            let y_mean: f64 = y_values.iter().sum::<f64>() / n;
-
-            let mut numerator = 0.0;
-            let mut x_var = 0.0;
-            let mut y_var = 0.0;
-
-            for (&x_val, &y_val) in x_values.iter().zip(y_values.iter()) {
-                let x_diff = x_val - x_mean;
-                let y_diff = y_val - y_mean;
-                numerator += x_diff * y_diff;
-                x_var += x_diff * x_diff;
-                y_var += y_diff * y_diff;
-            }
-
-            if x_var == 0.0 || y_var == 0.0 {
-                return Ok(0.0);
-            }
-
-            Ok(numerator / (x_var * y_var).sqrt())
-        }
-        "spearman" => {
-            // Convert to ranks
-            let mut x_values: Vec<(f64, usize)> = valid_pairs
-                .iter()
-                .enumerate()
-                .map(|(i, (x, _))| ((*x).into(), i))
-                .collect();
-            let mut y_values: Vec<(f64, usize)> = valid_pairs
-                .iter()
-                .enumerate()
-                .map(|(i, (_, y))| ((*y).into(), i))
-                .collect();
-
-            x_values.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("Operation failed"));
-            y_values.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("Operation failed"));
-
-            let mut x_ranks = vec![0.0; valid_pairs.len()];
-            let mut y_ranks = vec![0.0; valid_pairs.len()];
-
-            for (rank, (_, original_idx)) in x_values.iter().enumerate() {
-                x_ranks[*original_idx] = rank as f64 + 1.0;
-            }
-            for (rank, (_, original_idx)) in y_values.iter().enumerate() {
-                y_ranks[*original_idx] = rank as f64 + 1.0;
-            }
-
-            // Calculate Pearson correlation on ranks
-            let x_rank_mean = x_ranks.iter().sum::<f64>() / n;
-            let y_rank_mean = y_ranks.iter().sum::<f64>() / n;
-
-            let mut numerator = 0.0;
-            let mut x_var = 0.0;
-            let mut y_var = 0.0;
-
-            for (&x_rank, &y_rank) in x_ranks.iter().zip(y_ranks.iter()) {
-                let x_diff = x_rank - x_rank_mean;
-                let y_diff = y_rank - y_rank_mean;
-                numerator += x_diff * y_diff;
-                x_var += x_diff * x_diff;
-                y_var += y_diff * y_diff;
-            }
-
-            if x_var == 0.0 || y_var == 0.0 {
-                return Ok(0.0);
-            }
-
-            Ok(numerator / (x_var * y_var).sqrt())
-        }
-        "kendall" => {
-            // Kendall's tau
-            let mut concordant = 0;
-            let mut discordant = 0;
-
-            for i in 0..valid_pairs.len() {
-                for j in (i + 1)..valid_pairs.len() {
-                    let (x1, y1) = valid_pairs[i];
-                    let (x2, y2) = valid_pairs[j];
-
-                    let x1_f64 = x1.into();
-                    let y1_f64 = y1.into();
-                    let x2_f64 = x2.into();
-                    let y2_f64 = y2.into();
-
-                    let x_diff = x2_f64 - x1_f64;
-                    let y_diff = y2_f64 - y1_f64;
-
-                    if x_diff * y_diff > 0.0 {
-                        concordant += 1;
-                    } else if x_diff * y_diff < 0.0 {
-                        discordant += 1;
-                    }
-                    // Ties contribute 0
-                }
-            }
-
-            let total_pairs = valid_pairs.len() * (valid_pairs.len() - 1) / 2;
-            Ok((concordant - discordant) as f64 / total_pairs as f64)
-        }
+        "pearson" | "spearman" | "kendall" if undefined => Ok(f64::NAN),
+        "pearson" => Ok(pearson(&x_values, &y_values)),
+        // Ranks are assigned after the pairwise deletion; equal values share
+        // their average rank.
+        "spearman" => Ok(pearson(
+            &average_ranks(&x_values).0,
+            &average_ranks(&y_values).0,
+        )),
+        "kendall" => Ok(PairCounts::new(&x_values, &y_values).tau_b().unwrap_or(0.0)),
         _ => Err(StatsError::InvalidArgument(
             "Method must be one of 'pearson', 'spearman', or 'kendall'".to_string(),
         )),
@@ -457,39 +422,14 @@ where
         ));
     }
 
-    // Combine masks (both values must be valid)
-    let combined_mask: Array1<bool> = x
-        .mask
-        .iter()
-        .zip(y.mask.iter())
-        .map(|(&x_valid, &y_valid)| x_valid && y_valid)
-        .collect();
-
-    let valid_pairs: Vec<(T, T)> = x
-        .data
-        .iter()
-        .zip(y.data.iter())
-        .zip(combined_mask.iter())
-        .filter_map(
-            |((&x_val, &y_val), &is_valid)| {
-                if is_valid {
-                    Some((x_val, y_val))
-                } else {
-                    None
-                }
-            },
-        )
-        .collect();
-
-    if valid_pairs.len() <= ddof {
+    let (x_values, y_values) = valid_pairs(x, y);
+    if x_values.len() <= ddof {
         return Err(StatsError::InvalidArgument(
             "Number of valid pairs must be greater than ddof".to_string(),
         ));
     }
 
-    let n = valid_pairs.len() as f64;
-    let x_values: Vec<f64> = valid_pairs.iter().map(|(x, _)| (*x).into()).collect();
-    let y_values: Vec<f64> = valid_pairs.iter().map(|(_, y)| (*y).into()).collect();
+    let n = x_values.len() as f64;
 
     let x_mean: f64 = x_values.iter().sum::<f64>() / n;
     let y_mean: f64 = y_values.iter().sum::<f64>() / n;
@@ -508,7 +448,8 @@ where
 ///
 /// # Arguments
 /// * `maskedarray` - The masked array
-/// * `bias` - If false, use bias-corrected formula
+/// * `bias` - If true, the biased estimator from the central moments; if false,
+///   the bias-corrected one
 ///
 /// # Returns
 /// * Skewness of valid values
@@ -523,7 +464,7 @@ where
         ));
     }
 
-    let valid_values = maskedarray.valid_values();
+    let valid_values = valid_f64(maskedarray);
     let n = valid_values.len() as f64;
 
     if n < 3.0 {
@@ -532,21 +473,9 @@ where
         ));
     }
 
-    let mean = masked_mean(maskedarray, None)?;
-    let std_dev = masked_std(maskedarray, 1, None)?;
-
-    if std_dev == 0.0 {
+    let Some(m3) = standardized_moment(&valid_values, 3) else {
         return Ok(0.0);
-    }
-
-    let m3: f64 = valid_values
-        .iter()
-        .map(|&x| {
-            let z = (x.into() - mean) / std_dev;
-            z.powi(3)
-        })
-        .sum::<f64>()
-        / n;
+    };
 
     if bias {
         Ok(m3)
@@ -562,7 +491,8 @@ where
 /// # Arguments
 /// * `maskedarray` - The masked array
 /// * `fisher` - If true, return Fisher's kurtosis (excess kurtosis)
-/// * `bias` - If false, use bias-corrected formula
+/// * `bias` - If true, the biased estimator from the central moments; if false,
+///   the bias-corrected one
 ///
 /// # Returns
 /// * Kurtosis of valid values
@@ -581,7 +511,7 @@ where
         ));
     }
 
-    let valid_values = maskedarray.valid_values();
+    let valid_values = valid_f64(maskedarray);
     let n = valid_values.len() as f64;
 
     if n < 4.0 {
@@ -590,31 +520,15 @@ where
         ));
     }
 
-    let mean = masked_mean(maskedarray, None)?;
-    let std_dev = masked_std(maskedarray, 1, None)?;
-
-    if std_dev == 0.0 {
-        return Err(StatsError::InvalidArgument(
-            "Standard deviation is zero".to_string(),
-        ));
-    }
-
-    let m4: f64 = valid_values
-        .iter()
-        .map(|&x| {
-            let z = (x.into() - mean) / std_dev;
-            z.powi(4)
-        })
-        .sum::<f64>()
-        / n;
+    let m4 = standardized_moment(&valid_values, 4)
+        .ok_or_else(|| StatsError::InvalidArgument("Standard deviation is zero".to_string()))?;
 
     let kurtosis = if bias {
         m4
     } else {
-        // Bias-corrected kurtosis
-        let term1 = (n - 1.0) / ((n - 2.0) * (n - 3.0));
-        let term2 = (n + 1.0) * m4 - 3.0 * (n - 1.0);
-        term1 * term2 + 3.0
+        // Unbiased cumulant ratio k4 / k2^2 (Joanes & Gill 1998, G2), plus 3
+        let excess = (n + 1.0) * (m4 - 3.0) + 6.0;
+        (n - 1.0) / ((n - 2.0) * (n - 3.0)) * excess + 3.0
     };
 
     if fisher {
@@ -649,8 +563,9 @@ where
         ));
     }
 
-    let mut valid_values = maskedarray.valid_values();
-    valid_values.sort_by(|a, b| a.partial_cmp(b).expect("Operation failed"));
+    let Some(valid_values) = sorted_valid(maskedarray) else {
+        return Ok(f64::NAN);
+    };
 
     let n = valid_values.len();
     let ncut = (n as f64 * proportiontocut).floor() as usize;
@@ -662,7 +577,7 @@ where
     }
 
     let trimmed_values = &valid_values[ncut..(n - ncut)];
-    let sum: f64 = trimmed_values.iter().map(|&x| x.into()).sum();
+    let sum: f64 = trimmed_values.iter().sum();
 
     Ok(sum / trimmed_values.len() as f64)
 }
