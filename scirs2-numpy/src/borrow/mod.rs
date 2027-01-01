@@ -606,6 +606,10 @@ where
     ///
     /// Safe wrapper for `PyArray::resize`.
     ///
+    /// Like NumPy, this is an error while anything else refers to the array, for its memory can
+    /// move: a view, a Python variable, or another [`Bound`][pyo3::Bound] such as the one that the
+    /// borrow was made from.
+    ///
     /// # Example
     ///
     /// ```
@@ -616,9 +620,11 @@ where
     ///     let pyarray = PyArray::arange(py, 0, 10, 1);
     ///     assert_eq!(pyarray.len(), 10);
     ///
-    ///     let pyarray = pyarray.readwrite();
-    ///     let pyarray = pyarray.resize(100).expect("Operation failed");
-    ///     assert_eq!(pyarray.len(), 100);
+    ///     let borrow = pyarray.readwrite();
+    ///     // Only the borrow may refer to the array.
+    ///     drop(pyarray);
+    ///     let borrow = borrow.resize(100).expect("Operation failed");
+    ///     assert_eq!(borrow.len(), 100);
     /// });
     /// ```
     pub fn resize<ID: IntoDimension>(self, dims: ID) -> PyResult<Self> {
@@ -726,6 +732,25 @@ mod tests {
 
             let exclusive = array.readwrite();
             assert!(exclusive.resize(100).is_err());
+        });
+    }
+
+    #[test]
+    fn resize_of_the_only_reference() {
+        Python::attach(|py| {
+            let array = PyArray::<i32, _>::arange(py, 0, 10, 1);
+            let exclusive = array.readwrite();
+            drop(array);
+            let exclusive = exclusive.resize(1000).expect("Operation failed");
+            let values = exclusive.as_array().to_vec();
+            assert!(values[..10].iter().copied().eq(0..10));
+            assert!(values.len() == 1000 && values[10..].iter().all(|x| *x == 0));
+
+            // The borrow follows the array to its new place.
+            let array = Bound::<PyArray1<i32>>::clone(&exclusive);
+            assert!(array.try_readonly().is_err());
+            drop(exclusive);
+            assert!(array.try_readwrite().is_ok());
         });
     }
 
