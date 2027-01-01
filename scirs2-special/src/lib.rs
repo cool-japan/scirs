@@ -110,6 +110,7 @@ pub use error::{SpecialError, SpecialResult};
 // Modules
 pub mod advanced_performance_enhancement;
 mod airy;
+mod airy_kernel;
 mod anger_weber;
 #[cfg(feature = "high-precision")]
 pub mod arbitrary_precision;

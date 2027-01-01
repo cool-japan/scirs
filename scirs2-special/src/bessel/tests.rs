@@ -93,10 +93,10 @@ mod bessel_tests {
 
     #[test]
     fn test_i0_moderate_values() {
-        // Values from the enhanced implementation
-        assert_relative_eq!(i0(0.5), 1.0634833439946074, epsilon = 1e-10);
-        assert_relative_eq!(i0(1.0), 1.2660658480342601, epsilon = 1e-10);
-        assert_relative_eq!(i0(5.0), 27.239871894394888, epsilon = 1e-10);
+        // mpmath
+        assert_relative_eq!(i0(0.5), 1.0634833707413236, epsilon = 1e-10);
+        assert_relative_eq!(i0(1.0), 1.2660658777520084, epsilon = 1e-10);
+        assert_relative_eq!(i0(5.0), 27.239871823604446, epsilon = 1e-10);
     }
 
     #[test]
@@ -126,10 +126,10 @@ mod bessel_tests {
 
     #[test]
     fn test_i1_moderate_values() {
-        // Values from the enhanced implementation
-        assert_relative_eq!(i1(0.5), 0.25789430328903556, epsilon = 1e-10);
-        assert_relative_eq!(i1(1.0), 0.5651590975819435, epsilon = 1e-10);
-        assert_relative_eq!(i1(5.0), 24.335641845705506, epsilon = 1e-8);
+        // mpmath
+        assert_relative_eq!(i1(0.5), 0.2578943053908963, epsilon = 1e-10);
+        assert_relative_eq!(i1(1.0), 0.565159103992485, epsilon = 1e-10);
+        assert_relative_eq!(i1(5.0), 24.335642142450528, epsilon = 1e-8);
     }
 
     #[test]

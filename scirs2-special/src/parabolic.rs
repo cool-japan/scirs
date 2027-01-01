@@ -1,24 +1,406 @@
-//! Parabolic Cylinder Functions
+//! Parabolic cylinder functions
 //!
-//! This module provides implementations of the Parabolic Cylinder functions,
-//! which are solutions to the differential equation:
+//! Real solutions of `y'' = (x²/4 + a) y` (`D_v = U(-v-1/2, ·)` and
+//! `V_v = V(-v-1/2, ·)`) and of `y'' = (a - x²/4) y` (`W(a, ·)`), in the
+//! notation of DLMF chapter 12.
 //!
-//! d²y/dx² + (v + 1/2 - x²/4)y = 0
+//! # Method
 //!
-//! These functions have applications in quantum mechanics, wave propagation,
-//! and other areas of mathematical physics.
-
-use std::f64::consts::{PI, SQRT_2};
-// use scirs2_core::numeric::Float;
-// use scirs2_core::numeric::Complex64;
+//! The functions and their first derivatives are known in closed form at the
+//! origin (DLMF 12.2.6-9, 12.14.2-3).  From there the differential equation is
+//! integrated with Taylor steps of adaptive order, whose coefficients follow
+//! from a four-term recurrence.  Each solution is followed only in a direction
+//! in which it does not decay relative to the other solution:
+//!
+//! * `V(a, x)`, `x ≥ 0`, outwards from the origin;
+//! * `U(a, x)`, `x ≥ 0`, inwards from a point where an arbitrary start has
+//!   forgotten its growing part, scaled with the closed form at the origin;
+//! * `W(a, x)`, `x > 0`, `a > 1/2`, inwards from the asymptotic expansion
+//!   beyond the turning point; every other case of `W` outwards.
+//!
+//! Negative arguments of `U` and `V` use the connection formulas
+//! (DLMF 12.2.15-16), and large arguments the asymptotic expansions
+//! (DLMF 12.9.1-2, 12.14.17-20) wherever they reach rounding level.
 
 use crate::error::{SpecialError, SpecialResult};
-use crate::gamma::{gamma, gammaln};
+use crate::gamma::real_kernels::{gammasgn_f64, lgamma_f64, rgamma_f64, sinpi};
+use scirs2_core::numeric::Complex64;
+use std::f64::consts::{FRAC_PI_4, LN_2, PI};
+
+/// Phase or decay (in units of one radian or one factor e) covered by a Taylor step.
+const STEP_PHASE: f64 = 0.8;
+
+/// Largest number of Taylor steps that is attempted (roughly one second of work).
+const MAX_STEPS: f64 = 4.0e6;
+
+/// Decay after which the growing part of an arbitrary start is below rounding.
+const FORGET: f64 = 20.0;
+
+/// Smallest argument for which the asymptotic expansions are tried.
+const ASYMPTOTIC_MIN: f64 = 12.0;
+
+/// A solution and its derivative, both multiplied by `exp(ln_scale)`.
+#[derive(Clone, Copy, Debug)]
+struct Scaled {
+    y: f64,
+    dy: f64,
+    ln_scale: f64,
+}
+
+impl Scaled {
+    const ZERO: Self = Self {
+        y: 0.0,
+        dy: 0.0,
+        ln_scale: 0.0,
+    };
+
+    fn times(self, sign: f64, ln_factor: f64) -> Self {
+        Self {
+            y: self.y * sign,
+            dy: self.dy * sign,
+            ln_scale: self.ln_scale + ln_factor,
+        }
+    }
+
+    /// Reflection `x → -x` of the argument.
+    fn mirrored(self) -> Self {
+        Self {
+            dy: -self.dy,
+            ..self
+        }
+    }
+
+    fn plus(self, other: Self) -> Self {
+        let zero = |s: &Self| s.y == 0.0 && s.dy == 0.0;
+        if zero(&self) {
+            return other;
+        }
+        if zero(&other) {
+            return self;
+        }
+        let ln_scale = self.ln_scale.max(other.ln_scale);
+        let (p, q) = (
+            (self.ln_scale - ln_scale).exp(),
+            (other.ln_scale - ln_scale).exp(),
+        );
+        Self {
+            y: self.y * p + other.y * q,
+            dy: self.dy * p + other.dy * q,
+            ln_scale,
+        }
+    }
+
+    fn unscaled(self) -> (f64, f64) {
+        // Two half factors keep representable results finite when exp(ln_scale) is not
+        let half = (0.5 * self.ln_scale).exp();
+        let apply = |t: f64| if t == 0.0 { 0.0 } else { t * half * half };
+        (apply(self.y), apply(self.dy))
+    }
+}
+
+/// `y'' = (sign·x²/4 + a) y`
+#[derive(Clone, Copy)]
+struct Weber {
+    sign: f64,
+    a: f64,
+}
+
+impl Weber {
+    fn coefficient(&self, x: f64) -> f64 {
+        self.sign * 0.25 * x * x + self.a
+    }
+
+    /// Advance `(y, y')` from `x` to `x + h` with the Taylor series about `x`.
+    fn step(&self, x: f64, h: f64, y: f64, dy: f64) -> (f64, f64) {
+        // Terms t_n = c_n hⁿ, (n+1)(n+2) t_{n+2} = q0 t_n + q1 t_{n-1} + q2 t_{n-2}
+        let q0 = self.coefficient(x) * h * h;
+        let q1 = self.sign * 0.5 * x * h * h * h;
+        let q2 = self.sign * 0.25 * h * h * h * h;
+        let (mut t3, mut t2, mut t1, mut t0) = (0.0, 0.0, y, dy * h);
+        let mut sum = t1 + t0;
+        let mut dsum = t0;
+        let scale = y.abs() + (dy * h).abs();
+        let mut quiet = 0;
+        for n in 0..200u32 {
+            let k = f64::from(n);
+            let next = (q0 * t1 + q1 * t2 + q2 * t3) / ((k + 1.0) * (k + 2.0));
+            sum += next;
+            dsum += (k + 2.0) * next;
+            t3 = t2;
+            t2 = t1;
+            t1 = t0;
+            t0 = next;
+            quiet = if (k + 2.0) * next.abs() <= 1e-18 * scale {
+                quiet + 1
+            } else {
+                0
+            };
+            if quiet == 4 {
+                break;
+            }
+        }
+        (sum, dsum / h)
+    }
+
+    /// Follow a solution from `from` to `to`.
+    fn integrate(&self, from: f64, to: f64, start: Scaled) -> SpecialResult<Scaled> {
+        let mut x = from;
+        let mut s = start;
+        let direction = if to >= from { 1.0 } else { -1.0 };
+        let mut steps = 0.0;
+        while x != to {
+            steps += 1.0;
+            if steps > MAX_STEPS {
+                return Err(too_large());
+            }
+            // |q| ≤ rate² holds on the whole step because h ≤ 1
+            let reach = x.abs() + 1.0;
+            let rate = (0.25 * reach * reach).max(self.a.abs()).max(1.0);
+            let bound = (self.coefficient(x).abs() + reach).min(2.0 * rate).max(1.0);
+            let h_max = STEP_PHASE / bound.sqrt();
+            let remaining = (to - x).abs();
+            let (h, end) = if remaining <= h_max {
+                (to - x, to)
+            } else {
+                let end = x + direction * h_max;
+                (end - x, end)
+            };
+            let (y, dy) = self.step(x, h, s.y, s.dy);
+            s.y = y;
+            s.dy = dy;
+            x = end;
+            let size = y.abs().max(dy.abs());
+            if !(1e-60..=1e60).contains(&size) && size > 0.0 && size.is_finite() {
+                s.y /= size;
+                s.dy /= size;
+                s.ln_scale += size.ln();
+            }
+        }
+        Ok(s)
+    }
+}
+
+fn too_large() -> SpecialError {
+    SpecialError::ComputationError(
+        "parabolic cylinder function: order and argument are both too large".to_string(),
+    )
+}
+
+/// `sin(πt)` and `cos(πt)` without the rounding error of `πt`.
+fn sin_cos_pi(t: f64) -> (f64, f64) {
+    (sinpi(t), if t.abs() < 1e15 { sinpi(t + 0.5) } else { 1.0 })
+}
+
+/// `1/Γ(t)` as sign (zero at the poles) and logarithm of the magnitude.
+fn reciprocal_gamma(t: f64) -> (f64, f64) {
+    if t <= 0.0 && t == t.floor() {
+        return (0.0, 0.0);
+    }
+    let r = rgamma_f64(t);
+    if r.is_normal() {
+        (r.signum(), r.abs().ln())
+    } else {
+        (gammasgn_f64(t), -lgamma_f64(t))
+    }
+}
+
+/// `U(a, x)` at the origin (DLMF 12.2.6-7).
+fn u_at_zero(a: f64) -> Scaled {
+    let (s0, l0) = reciprocal_gamma(0.75 + 0.5 * a);
+    let (s1, l1) = reciprocal_gamma(0.25 + 0.5 * a);
+    let half_ln_pi = 0.5 * PI.ln();
+    initial(
+        (s0, l0 + half_ln_pi - (0.5 * a + 0.25) * LN_2),
+        (-s1, l1 + half_ln_pi - (0.5 * a - 0.25) * LN_2),
+    )
+}
+
+/// `V(a, x)` at the origin (DLMF 12.2.8-9).
+fn v_at_zero(a: f64) -> Scaled {
+    let (s0, l0) = reciprocal_gamma(0.75 - 0.5 * a);
+    let (s1, l1) = reciprocal_gamma(0.25 - 0.5 * a);
+    // (3/4 - a/2) and (1/4 - a/2) in units of π; exact zeros where 1/Γ has them
+    let sin0 = sin_cos_pi(0.75 - 0.5 * a).0;
+    let sin1 = sin_cos_pi(0.25 - 0.5 * a).0;
+    let part = |sine: f64, sign: f64, ln: f64| {
+        if sine == 0.0 {
+            (0.0, 0.0)
+        } else {
+            (sign * sine.signum(), ln + sine.abs().ln())
+        }
+    };
+    let (p0, m0) = part(sin0, s0, l0);
+    let (p1, m1) = part(sin1, s1, l1);
+    initial(
+        (p0, m0 + (0.5 * a + 0.25) * LN_2),
+        (p1, m1 + (0.5 * a + 0.75) * LN_2),
+    )
+}
+
+/// Build a scaled pair from (sign, logarithm) of the value and of the derivative.
+fn initial(y: (f64, f64), dy: (f64, f64)) -> Scaled {
+    let ln_scale = match (y.0 == 0.0, dy.0 == 0.0) {
+        (true, true) => return Scaled::ZERO,
+        (true, false) => dy.1,
+        (false, true) => y.1,
+        (false, false) => y.1.max(dy.1),
+    };
+    let part = |(sign, ln): (f64, f64)| {
+        if sign == 0.0 {
+            0.0
+        } else {
+            sign * (ln - ln_scale).exp()
+        }
+    };
+    Scaled {
+        y: part(y),
+        dy: part(dy),
+        ln_scale,
+    }
+}
+
+/// Sum `S = Σ t_s` and `x S'` for terms with `t_s ∝ x^{-2s}`, where
+/// `t_{s+1}/t_s = factor · (c + 2s)(c + 2s + 1) / ((s + 1) 2x²)`.
+///
+/// `None` if the terms do not reach rounding level.
+fn asymptotic_sum(c: Complex64, factor: Complex64, x: f64) -> Option<(Complex64, Complex64)> {
+    let step = factor / (2.0 * x * x);
+    let mut term = Complex64::new(1.0, 0.0);
+    let mut sum = term;
+    let mut dsum = Complex64::new(0.0, 0.0);
+    for s in 0..400u32 {
+        let k = f64::from(s);
+        let ratio = step * (c + 2.0 * k) * (c + 2.0 * k + 1.0) / (k + 1.0);
+        // Terms may not grow first: that would cancel digits
+        if ratio.norm() > 1.0 {
+            return None;
+        }
+        term *= ratio;
+        sum += term;
+        dsum -= term * (2.0 * (k + 1.0));
+        if term.norm() * (k + 2.0) <= 1e-17 * sum.norm() {
+            return Some((sum, dsum));
+        }
+    }
+    None
+}
+
+/// `U(a, x)` for `x ≥ 0`.
+fn u_positive(a: f64, x: f64) -> SpecialResult<Scaled> {
+    if x == 0.0 {
+        return Ok(u_at_zero(a));
+    }
+    if x >= ASYMPTOTIC_MIN {
+        // DLMF 12.9.1
+        let sum = asymptotic_sum(Complex64::new(a + 0.5, 0.0), Complex64::new(-1.0, 0.0), x);
+        if let Some((s, xds)) = sum {
+            let (s, ds) = (s.re, xds.re / x);
+            return Ok(Scaled {
+                y: s,
+                dy: (-0.5 * x - (a + 0.5) / x) * s + ds,
+                ln_scale: -0.25 * x * x - (a + 0.5) * x.ln(),
+            });
+        }
+    }
+
+    let ode = Weber { sign: 1.0, a };
+    // Beyond the turning point and x, far enough out to forget the start values
+    let mut start = x.max(2.0 * (-a).max(0.0).sqrt()) + 0.5;
+    let mut decay = 0.0;
+    while decay < FORGET {
+        let rate = ode.coefficient(start).max(0.0).sqrt();
+        decay += 0.25 * rate;
+        start += 0.25;
+    }
+    let slope = -ode.coefficient(start).max(0.0).sqrt();
+    let outer = Scaled {
+        y: 1.0,
+        dy: slope,
+        ln_scale: 0.0,
+    };
+    let at_x = ode.integrate(start, x, outer)?;
+    let at_zero = ode.integrate(x, 0.0, at_x)?;
+    let exact = u_at_zero(a);
+    // Project the unnormalised solution on the exact one; the weight makes value and
+    // derivative comparable in size
+    let w = 1.0 / a.abs().max(0.25);
+    let ratio = (at_zero.y * exact.y + w * at_zero.dy * exact.dy)
+        / (at_zero.y * at_zero.y + w * at_zero.dy * at_zero.dy);
+    Ok(at_x.times(ratio, exact.ln_scale - at_zero.ln_scale))
+}
+
+/// `V(a, x)` for `x ≥ 0`.
+fn v_positive(a: f64, x: f64) -> SpecialResult<Scaled> {
+    if x >= ASYMPTOTIC_MIN {
+        // DLMF 12.9.2
+        let sum = asymptotic_sum(Complex64::new(0.5 - a, 0.0), Complex64::new(1.0, 0.0), x);
+        if let Some((s, xds)) = sum {
+            let (s, ds) = (s.re, xds.re / x);
+            return Ok(Scaled {
+                y: s,
+                dy: (0.5 * x + (a - 0.5) / x) * s + ds,
+                ln_scale: 0.25 * x * x + (a - 0.5) * x.ln() + 0.5 * (2.0 / PI).ln(),
+            });
+        }
+    }
+    Weber { sign: 1.0, a }.integrate(0.0, x, v_at_zero(a))
+}
+
+/// `U(a, x)` for every real `x`.
+fn u_real(a: f64, x: f64) -> SpecialResult<Scaled> {
+    if x >= 0.0 {
+        return u_positive(a, x);
+    }
+    // U(a,-t) = -sin(πa) U(a,t) + π/Γ(1/2+a) V(a,t)   (DLMF 12.2.15)
+    let t = -x;
+    let sine = sin_cos_pi(a).0;
+    let (sign, ln) = reciprocal_gamma(0.5 + a);
+    let mut result = Scaled::ZERO;
+    if sine != 0.0 {
+        result = u_positive(a, t)?.times(-sine, 0.0);
+    }
+    if sign != 0.0 {
+        result = result.plus(v_positive(a, t)?.times(sign, ln + PI.ln()));
+    }
+    Ok(result.mirrored())
+}
+
+/// `V(a, x)` for every real `x`.
+fn v_real(a: f64, x: f64) -> SpecialResult<Scaled> {
+    if x >= 0.0 {
+        return v_positive(a, x);
+    }
+    // V(a,-t) = sin(πa) V(a,t) + cos(πa)/Γ(1/2-a) U(a,t), from DLMF 12.2.15-16 and the
+    // reflection formula of Γ
+    let t = -x;
+    let (sine, cosine) = sin_cos_pi(a);
+    let (sign, ln) = reciprocal_gamma(0.5 - a);
+    let mut result = Scaled::ZERO;
+    if sine != 0.0 {
+        result = v_positive(a, t)?.times(sine, 0.0);
+    }
+    if cosine * sign != 0.0 {
+        result = result.plus(u_positive(a, t)?.times(cosine * sign, ln));
+    }
+    Ok(result.mirrored())
+}
+
+fn check_arguments(name: &str, order: f64, x: f64) -> SpecialResult<()> {
+    if order.is_nan() || x.is_nan() {
+        return Err(SpecialError::DomainError(format!("NaN input to {name}")));
+    }
+    if order.is_infinite() || x.is_infinite() {
+        return Err(SpecialError::DomainError(format!(
+            "{name} needs a finite order and argument"
+        )));
+    }
+    Ok(())
+}
 
 /// Parabolic cylinder function D_v(x) and its derivative.
 ///
-/// The parabolic cylinder function D_v(x) is a solution to the differential equation:
-/// d²y/dx² + (v + 1/2 - x²/4)y = 0
+/// The parabolic cylinder function D_v(x) = U(-v-1/2, x) is the solution of
+/// d²y/dx² + (v + 1/2 - x²/4)y = 0 that decays for x → ∞.
 ///
 /// # Arguments
 ///
@@ -29,512 +411,31 @@ use crate::gamma::{gamma, gammaln};
 ///
 /// * A tuple containing (D_v(x), D_v'(x))
 ///
+/// # Errors
+///
+/// `DomainError` for NaN or infinite input; `ComputationError` if order and
+/// argument are so large that the integration would not finish in reasonable time.
+///
 /// # Examples
 ///
 /// ```
 /// use scirs2_special::pbdv;
 ///
 /// let (d, dp) = pbdv(1.0, 0.5).unwrap();
-/// println!("D_1(0.5) = {}, D_1'(0.5) = {}", d, dp);
+/// // D_1(x) = x exp(-x²/4)
+/// assert!((d - 0.5 * (-0.0625_f64).exp()).abs() < 1e-15);
+/// assert!((dp - 0.875 * (-0.0625_f64).exp()).abs() < 1e-15);
 /// ```
-#[allow(dead_code)]
 pub fn pbdv(v: f64, x: f64) -> SpecialResult<(f64, f64)> {
-    if v.is_nan() || x.is_nan() {
-        return Err(SpecialError::DomainError("NaN input to pbdv".to_string()));
-    }
-
-    // Special cases for v = 0, ±1, ±2
-    if v == 0.0 {
-        return pbdv_0(x);
-    } else if v == 1.0 {
-        return pbdv_1(x);
-    } else if v == 2.0 {
-        return pbdv_2(x);
-    } else if v == -1.0 {
-        return pbdv_m1(x);
-    } else if v == -2.0 {
-        return pbdv_m2(x);
-    }
-
-    // General case
-    if v.floor() == v && (-20.0..=20.0).contains(&v) {
-        // Integer case - use recurrence relations
-        pbdv_integer(v as i32, x)
-    } else {
-        // General case - use series expansion
-        pbdv_general(v, x)
-    }
-}
-
-/// Implementation of D_0(x) for v = 0
-#[allow(dead_code)]
-fn pbdv_0(x: f64) -> SpecialResult<(f64, f64)> {
-    // D_0(x) = e^(-x²/4)
-    let x2 = x * x;
-    let d = (-x2 / 4.0).exp();
-    // D_0'(x) = -x/2 * e^(-x²/4)
-    let dp = -x / 2.0 * d;
-
-    Ok((d, dp))
-}
-
-/// Implementation of D_1(x) for v = 1
-#[allow(dead_code)]
-fn pbdv_1(x: f64) -> SpecialResult<(f64, f64)> {
-    // D_1(x) = x * e^(-x²/4)
-    let x2 = x * x;
-    let exp_term = (-x2 / 4.0).exp();
-    let d = x * exp_term;
-    // D_1'(x) = (1 - x²/2) * e^(-x²/4)
-    let dp = (1.0 - x2 / 2.0) * exp_term;
-
-    Ok((d, dp))
-}
-
-/// Implementation of D_2(x) for v = 2
-#[allow(dead_code)]
-fn pbdv_2(x: f64) -> SpecialResult<(f64, f64)> {
-    // D_2(x) = (x² - 2) * e^(-x²/4)
-    let x2 = x * x;
-    let exp_term = (-x2 / 4.0).exp();
-    let d = (x2 - 2.0) * exp_term;
-    // D_2'(x) = x * (x² - 4) * e^(-x²/4) / 2
-    let dp = x * (x2 - 4.0) * exp_term / 2.0;
-
-    Ok((d, dp))
-}
-
-/// Implementation of D_{-1}(x) for v = -1
-#[allow(dead_code)]
-fn pbdv_m1(x: f64) -> SpecialResult<(f64, f64)> {
-    // D_{-1}(x) = √(π/2) · e^(x²/4) · erfc(x/√2)
-    let sqrt_pi_over_2 = (PI / 2.0).sqrt();
-    let exp_neg = (-x * x / 4.0).exp();
-    let z = x / SQRT_2;
-
-    let d = if z <= 0.0 {
-        // erfc(z) ∈ [1, 2]: no underflow, no cancellation
-        sqrt_pi_over_2 * (x * x / 4.0).exp() * crate::erf::erfc(z)
-    } else {
-        // e^(x²/4)·erfc(x/√2) = erfcx(x/√2)·e^(-x²/4): no overflow / underflow
-        sqrt_pi_over_2 * crate::erf::erfcx(z) * exp_neg
-    };
-
-    // D_v'(x) = (x/2)·D_v(x) - D_{v+1}(x), with D_0(x) = e^(-x²/4)
-    let dp = x * d / 2.0 - exp_neg;
-
-    Ok((d, dp))
-}
-
-/// Implementation of D_{-2}(x) for v = -2
-#[allow(dead_code)]
-fn pbdv_m2(x: f64) -> SpecialResult<(f64, f64)> {
-    // Recurrence D_{v+1} - x·D_v + v·D_{v-1} = 0 at v = -1:
-    // D_{-2}(x) = D_0(x) - x·D_{-1}(x)
-    let (d_m1, _) = pbdv_m1(x)?;
-    let (d_0, _) = pbdv_0(x)?;
-
-    let d = d_0 - x * d_m1;
-    // D_v'(x) = (x/2)·D_v(x) - D_{v+1}(x)
-    let dp = x * d / 2.0 - d_m1;
-
-    Ok((d, dp))
-}
-
-/// Implementation of D_v(x) for integer v using recurrence relations
-#[allow(dead_code)]
-fn pbdv_integer(v: i32, x: f64) -> SpecialResult<(f64, f64)> {
-    if v >= 0 {
-        // Forward recurrence for positive v
-        let (d0, d0p) = pbdv_0(x)?;
-        let (d1, d1p) = pbdv_1(x)?;
-
-        let mut d_prev = d0;
-        let mut d = d1;
-        let mut dp_prev = d0p;
-        let mut dp = d1p;
-
-        for k in 1..v {
-            let d_next = x * d - k as f64 * d_prev;
-            let dp_next = x * dp - k as f64 * dp_prev - d;
-
-            d_prev = d;
-            d = d_next;
-            dp_prev = dp;
-            dp = dp_next;
-        }
-
-        Ok((d, dp))
-    } else {
-        // Backward recurrence for negative v
-        let (d0, d0p) = pbdv_0(x)?;
-        let (dm1, dm1p) = pbdv_m1(x)?;
-
-        let mut d_prev = dm1;
-        let mut d = d0;
-        let mut dp_prev = dm1p;
-        let mut dp = d0p;
-
-        for k in 0..(-v - 1) {
-            let d_next = (x * d + d_prev) / (k as f64 + 1.0);
-            let dp_next = (x * dp + dp_prev - d) / (k as f64 + 1.0);
-
-            d_prev = d;
-            d = d_next;
-            dp_prev = dp;
-            dp = dp_next;
-        }
-
-        Ok((d, dp))
-    }
-}
-
-/// General implementation of D_v(x) for any v using series expansions
-#[allow(dead_code)]
-fn pbdv_general(v: f64, x: f64) -> SpecialResult<(f64, f64)> {
-    // For small |x|, use power series
-    if x.abs() < 5.0 {
-        return pbdv_series(v, x);
-    }
-
-    // For large positive x, use asymptotic expansion
-    if x > 0.0 && x.abs() > (2.0 * v.abs()).max(20.0) {
-        return pbdv_asymptotic_pos(v, x);
-    }
-
-    // For large negative x, use relationship with V_v
-    if x < 0.0 && x.abs() > (2.0 * v.abs()).max(20.0) {
-        return pbdv_asymptotic_neg(v, x);
-    }
-
-    // Fallback to numerical integration using the series expansion
-    pbdv_series(v, x)
-}
-
-/// Power series implementation for D_v(x) with enhanced numerical stability
-#[allow(dead_code)]
-fn pbdv_series(v: f64, x: f64) -> SpecialResult<(f64, f64)> {
-    // Special case for x = 0
-    if x == 0.0 {
-        // When x = 0, D_v(0) = 2^(-v/2) * Γ((1+v)/2) / Γ(1)
-        // And D_v'(0) = 0 for v > 0, and infinity for v <= 0
-        let gamma_1_plus_v_half = gamma((1.0 + v) / 2.0);
-        let gamma_1 = 1.0; // gamma(1.0) is always 1.0
-        let d_at_zero = 2_f64.powf(-v / 2.0) * gamma_1_plus_v_half / gamma_1;
-        let dp_at_zero = if v > 0.0 { 0.0 } else { f64::INFINITY };
-        return Ok((d_at_zero, dp_at_zero));
-    }
-
-    // Special case for very large |x|
-    if x.abs() > 100.0 {
-        // For very large |x|, use the asymptotic form instead
-        return if x > 0.0 {
-            pbdv_asymptotic_pos(v, x)
-        } else {
-            pbdv_asymptotic_neg(v, x)
-        };
-    }
-
-    // For normal range of x, use enhanced series method
-    let x2 = x * x;
-
-    // Use log-based computation for the exponential term to avoid underflow
-    let log_exp_term = -x2 / 4.0;
-
-    // Only compute the actual exponent if it won't underflow
-    let exp_term = if log_exp_term < -700.0 {
-        0.0 // Effectively zero due to underflow
-    } else {
-        log_exp_term.exp()
-    };
-
-    // Series for D_v(x)
-    let mut d_sum; // Will be set in the loop
-    let mut dp_sum = 0.0;
-
-    // For numerical stability, keep track of previous sums to detect stagnation
-    let mut prev_d_sum = 0.0;
-    let mut prev_dp_sum = 0.0;
-    let mut stagnation_count = 0;
-
-    // Initial coefficient computation, using log-space for better precision
-    let v_half = v / 2.0;
-    let log_first_term = -v_half * 2.0_f64.ln() + gammaln(1.0 + v_half) - gammaln(1.0);
-    let first_term = log_first_term.exp();
-
-    let mut term = first_term;
-    let mut dp_term = 0.0;
-    d_sum = term;
-
-    // Extended iteration limit for more challenging cases
-    for k in 1..100 {
-        // Different handling for odd and even k
-        if k % 2 == 0 {
-            // Even k - computation in log space to avoid overflow/underflow
-            let k_f64 = k as f64;
-            let log_coef = (k / 2) as f64 * (-(k_f64) / 2.0).ln() - log_factorial(k);
-            let coef = log_coef.exp();
-
-            // For x^k, use log-space if k is large
-            let sign_correction = if x < 0.0 && k % 2 == 1 { -1.0 } else { 1.0 };
-            let log_x_pow_k = k_f64 * x.abs().ln();
-            let x_pow_k = sign_correction * log_x_pow_k.exp();
-
-            // Compute terms with protection against overflow
-            let new_term = coef * x_pow_k;
-
-            // For derivatives, we need x^(k-1)
-            let x_pow_kminus_1 = if k > 0 { x_pow_k / x } else { 1.0 };
-            let new_dp_term = coef * x_pow_kminus_1 * k_f64;
-
-            if new_term.is_finite() {
-                term = new_term;
-                d_sum += term;
-            }
-
-            if new_dp_term.is_finite() {
-                dp_term = new_dp_term;
-                dp_sum += dp_term;
-            }
-        } else {
-            // Odd k - similar approach
-            let k_f64 = k as f64;
-            let log_coef = ((k - 1) / 2) as f64 * (-(k_f64) / 2.0).ln() - log_factorial(k);
-            let coef = log_coef.exp();
-
-            // For x^k
-            let sign_correction = if x < 0.0 && k % 2 == 1 { -1.0 } else { 1.0 };
-            let log_x_pow_k = k_f64 * x.abs().ln();
-            let x_pow_k = sign_correction * log_x_pow_k.exp();
-
-            let new_term = coef * x_pow_k;
-
-            if new_term.is_finite() {
-                term = new_term;
-                d_sum += term;
-
-                // For odd k, the derivative term is calculated differently
-                dp_term = term * k_f64 / x;
-                dp_sum += dp_term;
-            }
-        }
-
-        // Multiple convergence criteria
-
-        // Absolute tolerance
-        let abs_tol = 1e-15;
-
-        // Relative tolerance (protecting against division by zero)
-        let d_rel_tol = 1e-15 * d_sum.abs().max(1e-300);
-        let dp_rel_tol = 1e-15 * dp_sum.abs().max(1e-300);
-
-        // First convergence check: terms becoming small relative to sum
-        if (term.abs() < abs_tol || term.abs() < d_rel_tol)
-            && (dp_term.abs() < abs_tol || dp_term.abs() < dp_rel_tol)
-        {
-            break;
-        }
-
-        // Second check: detect series stagnation
-        if (d_sum - prev_d_sum).abs() < d_rel_tol && (dp_sum - prev_dp_sum).abs() < dp_rel_tol {
-            stagnation_count += 1;
-            if stagnation_count >= 3 {
-                // Series has stopped making meaningful progress
-                break;
-            }
-        } else {
-            stagnation_count = 0;
-        }
-
-        // Safety check for very small terms that won't affect the result
-        if k > 50 && term.abs() < 1e-30 && dp_term.abs() < 1e-30 {
-            break;
-        }
-
-        prev_d_sum = d_sum;
-        prev_dp_sum = dp_sum;
-    }
-
-    // Final calculation with careful handling of potential overflow/underflow
-    let d = d_sum * exp_term;
-
-    // Derivative calculation: D_v'(x) = derivative of series - x/2 * D_v(x)
-    let dp = dp_sum * exp_term - x / 2.0 * d;
-
-    // Check for any NaN or Inf results (can happen for extreme parameter values)
-    if !d.is_finite() || !dp.is_finite() {
-        // Fall back to direct evaluation for specific orders if series fails
-        if v.floor() == v && (-5.0..=5.0).contains(&v) {
-            return pbdv_integer(v as i32, x);
-        }
-
-        // For non-integer v that causes overflow, make a best approximation
-        let d_approx = if v < 0.0 && x.abs() > 10.0 {
-            // For large |x| and negative v, D_v(x) grows very large
-            if x > 0.0 {
-                0.0 // Approaches 0
-            } else {
-                f64::INFINITY.copysign(if v.floor() as i32 % 2 == 0 { 1.0 } else { -1.0 })
-            }
-        } else if v > 0.0 && x.abs() > 10.0 {
-            // For large |x| and positive v, D_v(x) approaches 0
-            0.0
-        } else {
-            // Other cases - use direct formula for moderate v
-            let gamma_val = gamma((1.0 + v) / 2.0);
-            2_f64.powf(-v / 2.0) * gamma_val * (-x2 / 4.0).exp()
-        };
-
-        let dp_approx = -x / 2.0 * d_approx; // Simple approximation for the derivative
-
-        return Ok((d_approx, dp_approx));
-    }
-
-    Ok((d, dp))
-}
-
-/// Asymptotic expansion for D_v(x) for large positive x with enhanced numerical stability
-#[allow(dead_code)]
-fn pbdv_asymptotic_pos(v: f64, x: f64) -> SpecialResult<(f64, f64)> {
-    // For extremely large x
-    if x > 100.0 && v > 0.0 {
-        // For large positive x and v > 0, D_v(x) approaches 0 exponentially
-        return Ok((0.0, 0.0));
-    }
-
-    // Scale to avoid overflow
-    let z = x / SQRT_2;
-    let v2 = v * v;
-
-    // Calculate the asymptotic series in log space to avoid overflow/underflow
-    let log_pre_factor = -z * z / 2.0 - (v + 0.5) * z.abs().ln() - (v / 2.0) * 2.0_f64.ln();
-
-    // Compute the sum for the asymptotic expansion
-    let mut sum = 1.0;
-    let mut term = 1.0;
-    let mut prev_sum = 0.0;
-    let mut stagnation_count = 0;
-
-    // Keep track of the derivative term
-    let mut deriv_term = 0.0;
-
-    // Extended iteration limit for better accuracy
-    for k in 1..30 {
-        // Calculate the numerator carefully to avoid overflow
-        let numerator = v2 - (2 * k - 1) as f64 * (2 * k - 1) as f64;
-        let denominator = 2.0 * k as f64 * z * z;
-
-        // Check for potential numerical issues
-        if denominator.abs() < 1e-300 {
-            // Avoid division by zero
-            break;
-        }
-
-        let term_factor = numerator / denominator;
-        let new_term = term * term_factor;
-
-        // Check for numerical stability
-        if !new_term.is_finite() {
-            // If the term would cause overflow, stop here
-            break;
-        }
-
-        term = new_term;
-        sum += term;
-
-        // Save this term for derivative calculation
-        deriv_term = term;
-
-        // Multiple convergence criteria
-
-        // Absolute tolerance
-        let abs_tol = 1e-15;
-
-        // Relative tolerance with protection against zero division
-        let rel_tol = 1e-15 * sum.abs().max(1e-300);
-
-        // First convergence check
-        if term.abs() < abs_tol || term.abs() < rel_tol {
-            break;
-        }
-
-        // Check for series stagnation
-        if (sum - prev_sum).abs() < rel_tol {
-            stagnation_count += 1;
-            if stagnation_count >= 3 {
-                break;
-            }
-        } else {
-            stagnation_count = 0;
-        }
-
-        // Check for potential divergence in the asymptotic series
-        if k > 5 && term.abs() > prev_sum.abs() {
-            // Series may be starting to diverge, use the value before divergence
-            sum = prev_sum;
-            break;
-        }
-
-        prev_sum = sum;
-    }
-
-    // Calculate function value in log space, then exponentiate
-    // Only exponentiate if it won't overflow
-    let d = if log_pre_factor < -700.0 {
-        0.0 // Underflow to zero
-    } else if log_pre_factor > 700.0 {
-        f64::INFINITY.copysign(if v.floor() as i32 % 2 == 0 { 1.0 } else { -1.0 })
-    // Overflow
-    } else {
-        log_pre_factor.exp() * sum
-    };
-
-    // Compute the derivative more carefully
-    let dp = if d.abs() < 1e-300 {
-        // For very small function values, the derivative is also near zero
-        0.0
-    } else {
-        // Derivative calculation: D_v'(x) = D_v(x) * (-z - (v+0.5)/z + correction)
-        // where correction accounts for the derivative of the sum
-        let correction = deriv_term * z / sum;
-        -d * (z + (v + 0.5) / z - correction)
-    };
-
-    // Final validation for potential numerical errors
-    if !d.is_finite() || !dp.is_finite() {
-        // For extreme cases, approximation for v >> 0 or x >> 0
-        let d_approx = 0.0; // D_v(x) → 0 for large positive x
-        let dp_approx = 0.0; // Similarly for the derivative
-        return Ok((d_approx, dp_approx));
-    }
-
-    Ok((d, dp))
-}
-
-/// Asymptotic expansion for D_v(x) for large negative x
-#[allow(dead_code)]
-fn pbdv_asymptotic_neg(v: f64, x: f64) -> SpecialResult<(f64, f64)> {
-    // For large negative x, use relationship with V_v(x)
-    let (v_val, vp_val) = pbvv(v, -x)?;
-
-    // Relationship: D_v(-x) = (sin(πv) * V_v(x) + V_{v-1}(x) / cos(πv/2)) / sin(π(v+1)/2)
-    let pi_v = PI * v;
-    let sin_pi_v = pi_v.sin();
-    let sin_pi_v_plus_1_half = (PI * (v + 1.0) / 2.0).sin();
-    let cos_pi_v_half = (PI * v / 2.0).cos();
-
-    let (v_val_prev, _) = pbvv(v - 1.0, -x)?;
-
-    let d = (sin_pi_v * v_val + v_val_prev / cos_pi_v_half) / sin_pi_v_plus_1_half;
-    let dp = -vp_val; // Derivative needs sign change due to x → -x
-
-    Ok((d, dp))
+    check_arguments("pbdv", v, x)?;
+    Ok(u_real(-v - 0.5, x)?.unscaled())
 }
 
 /// Parabolic cylinder function V_v(x) and its derivative.
 ///
-/// The parabolic cylinder function V_v(x) is another solution to the differential equation:
-/// d²y/dx² + (v + 1/2 - x²/4)y = 0
+/// V_v(x) = V(-v-1/2, x) is the second solution of
+/// d²y/dx² + (v + 1/2 - x²/4)y = 0; it grows like exp(x²/4) for x → ∞
+/// (DLMF 12.2.20, same convention as SciPy's `pbvv`).
 ///
 /// # Arguments
 ///
@@ -550,435 +451,13 @@ fn pbdv_asymptotic_neg(v: f64, x: f64) -> SpecialResult<(f64, f64)> {
 /// ```
 /// use scirs2_special::pbvv;
 ///
-/// let (v, vp) = pbvv(1.0, 0.5).unwrap();
-/// println!("V_1(0.5) = {}, V_1'(0.5) = {}", v, vp);
+/// let (v, vp) = pbvv(1.7, 1.0).unwrap();
+/// assert!((v + 0.560_975_532_230_422_1).abs() < 1e-14);
+/// assert!((vp - 0.281_883_689_345_255_7).abs() < 1e-14);
 /// ```
-#[allow(dead_code)]
 pub fn pbvv(v: f64, x: f64) -> SpecialResult<(f64, f64)> {
-    if v.is_nan() || x.is_nan() {
-        return Err(SpecialError::DomainError("NaN input to pbvv".to_string()));
-    }
-
-    // V_v can be expressed in terms of D_v for certain cases
-    if v.floor() == v && (-20.0..=20.0).contains(&v) {
-        // Integer case - can be derived from D_v
-        pbvv_integer(v as i32, x)
-    } else {
-        // General case - use series expansion or asymptotic forms
-        pbvv_general(v, x)
-    }
-}
-
-/// Implementation of V_v(x) for integer v
-#[allow(dead_code)]
-fn pbvv_integer(v: i32, x: f64) -> SpecialResult<(f64, f64)> {
-    // For integer v, V_v can be expressed in terms of D_v and D_{-v-1}
-    let (d_v, d_v_prime) = pbdv(v as f64, x)?;
-
-    if v >= 0 {
-        // For v ≥ 0
-        let (d_neg_vminus_1, d_neg_vminus_1_prime) = pbdv(-(v as f64) - 1.0, x)?;
-
-        let gamma_arg1 = v as f64 + 1.0;
-        let gamma_v_plus_1 = gamma(gamma_arg1);
-
-        // Formula: V_v(x) = D_v(x)·cos(πv) - D_{-v-1}(x)·√(2/π)·Γ(v+1)
-        let v_val =
-            d_v * (PI * v as f64).cos() - d_neg_vminus_1 * (2.0 / PI).sqrt() * gamma_v_plus_1;
-        let vp_val = d_v_prime * (PI * v as f64).cos()
-            - d_neg_vminus_1_prime * (2.0 / PI).sqrt() * gamma_v_plus_1;
-
-        Ok((v_val, vp_val))
-    } else {
-        // For v < 0
-        let (d_neg_vminus_1, d_neg_vminus_1_prime) = pbdv(-(v as f64) - 1.0, x)?;
-
-        let gamma_arg1 = -(v as f64);
-        let _gamma_neg_v = gamma(gamma_arg1);
-
-        // Formula for v < 0
-        let v_val = d_neg_vminus_1;
-        let vp_val = d_neg_vminus_1_prime;
-
-        Ok((v_val, vp_val))
-    }
-}
-
-/// General implementation of V_v(x) using series or asymptotic forms
-#[allow(dead_code)]
-fn pbvv_general(v: f64, x: f64) -> SpecialResult<(f64, f64)> {
-    // For small |x|, use series expansion
-    if x.abs() < 5.0 {
-        return pbvv_series(v, x);
-    }
-
-    // For large |x|, use asymptotic forms
-    if x.abs() > (2.0 * v.abs()).max(20.0) {
-        return pbvv_asymptotic(v, x);
-    }
-
-    // Fallback to series implementation
-    pbvv_series(v, x)
-}
-
-/// Series implementation for V_v(x) with enhanced numerical stability
-#[allow(dead_code)]
-fn pbvv_series(v: f64, x: f64) -> SpecialResult<(f64, f64)> {
-    // Special case for x = 0
-    if x == 0.0 {
-        // For x = 0, V_v(0) depends on gamma function
-        let sqrt_2_pi = (2.0 / PI).sqrt();
-        let gamma_term = gamma(v + 0.5);
-
-        // V_v(0) = sqrt(2/π) / Γ(v+1/2)
-        let v_at_zero = sqrt_2_pi / gamma_term;
-
-        // V_v'(0) depends on whether v is odd or even
-        let vp_at_zero = if v.floor() == v && v >= 0.0 {
-            if (v as i32) % 2 == 0 {
-                0.0 // Even v
-            } else {
-                // Odd v, calculate from recurrence relation
-                let mut val = sqrt_2_pi;
-                for k in 1..((v as i32 + 1) / 2) {
-                    val *= (2 * k - 1) as f64 / 2.0;
-                }
-                val
-            }
-        } else {
-            // For non-integer v, approximate
-            0.0
-        };
-
-        return Ok((v_at_zero, vp_at_zero));
-    }
-
-    // Special case for very large |x|
-    if x.abs() > 100.0 {
-        // For very large |x|, use the asymptotic form instead
-        return pbvv_asymptotic(v, x);
-    }
-
-    // For normal range of x, use enhanced series method
-    let x2 = x * x;
-
-    // Use log-based calculation for exponential to avoid overflow
-    let log_exp_term = x2 / 4.0;
-
-    // Check for potential overflow
-    let exp_term = if log_exp_term > 700.0 {
-        // For very large x², handle the exponential carefully
-        // V_v(x) grows very large for large |x|
-        f64::INFINITY
-    } else {
-        log_exp_term.exp()
-    };
-
-    // Coefficient calculation in log space for better precision
-    let sqrt_2_pi = (2.0 / PI).sqrt();
-
-    // Handle potential issues with gamma function
-    let gamma_term = if v + 0.5 > 170.0 {
-        // For large v, use logarithmic gamma
-        gammaln(v + 0.5).exp()
-    } else {
-        gamma(v + 0.5)
-    };
-
-    // Check for potential division by zero or infinity
-    let leading = if gamma_term.abs() < 1e-300 {
-        f64::INFINITY
-    } else if gamma_term.is_infinite() {
-        0.0
-    } else {
-        sqrt_2_pi * exp_term / gamma_term
-    };
-
-    // Series for V_v(x)
-    let mut v_sum; // Will be set below
-    let mut vp_sum = 0.0;
-
-    // For numerical stability, track previous sums
-    let mut prev_v_sum = 0.0;
-    let mut prev_vp_sum = 0.0;
-    let mut stagnation_count = 0;
-
-    // Initial term
-    let mut term = 1.0;
-    let mut vp_term = 0.0;
-    v_sum = term;
-
-    // Extended iteration limit for challenging cases
-    for k in 1..80 {
-        // Calculate coefficient in log space for better precision
-        let k_f64 = k as f64;
-
-        if k <= 20 {
-            // For small k, direct calculation is stable
-            let coef = (k_f64 / 2.0).powi(k / 2) / factorial(k as usize);
-
-            // Calculate x^k safely
-            let x_pow_k = x.powi(k);
-            let new_term = coef * x_pow_k;
-
-            // For derivatives, we need x^(k-1)
-            let x_pow_kminus_1 = if k > 0 { x_pow_k / x } else { 1.0 };
-            let new_vp_term = coef * x_pow_kminus_1 * k_f64;
-
-            if new_term.is_finite() {
-                term = new_term;
-                v_sum += term;
-            }
-
-            if new_vp_term.is_finite() {
-                vp_term = new_vp_term;
-                vp_sum += vp_term;
-            }
-        } else {
-            // For large k, use logarithmic calculation
-            let log_coef = (k / 2) as f64 * (k_f64 / 2.0).ln() - log_factorial(k as usize);
-            let coef = log_coef.exp();
-
-            // For x^k
-            let sign_correction = if x < 0.0 && k % 2 == 1 { -1.0 } else { 1.0 };
-            let log_x_pow_k = k_f64 * x.abs().ln();
-            let x_pow_k = sign_correction * log_x_pow_k.exp();
-
-            let new_term = coef * x_pow_k;
-
-            // For derivatives
-            let sign_correctionminus_1 = if x < 0.0 && (k - 1) % 2 == 1 {
-                -1.0
-            } else {
-                1.0
-            };
-            let log_x_pow_kminus_1 = (k_f64 - 1.0) * x.abs().ln();
-            let x_pow_kminus_1 = sign_correctionminus_1 * log_x_pow_kminus_1.exp();
-            let new_vp_term = coef * x_pow_kminus_1 * k_f64;
-
-            if new_term.is_finite() {
-                term = new_term;
-                v_sum += term;
-            }
-
-            if new_vp_term.is_finite() {
-                vp_term = new_vp_term;
-                vp_sum += vp_term;
-            }
-        }
-
-        // Multiple convergence criteria
-
-        // Absolute tolerance
-        let abs_tol = 1e-15;
-
-        // Relative tolerance with protection against zero division
-        let v_rel_tol = 1e-15 * v_sum.abs().max(1e-300);
-        let vp_rel_tol = 1e-15 * vp_sum.abs().max(1e-300);
-
-        // First check: terms becoming small
-        if (term.abs() < abs_tol || term.abs() < v_rel_tol)
-            && (vp_term.abs() < abs_tol || vp_term.abs() < vp_rel_tol)
-        {
-            break;
-        }
-
-        // Second check: sum stagnation
-        if (v_sum - prev_v_sum).abs() < v_rel_tol && (vp_sum - prev_vp_sum).abs() < vp_rel_tol {
-            stagnation_count += 1;
-            if stagnation_count >= 3 {
-                break;
-            }
-        } else {
-            stagnation_count = 0;
-        }
-
-        // Safety check for very small terms
-        if k > 50 && term.abs() < 1e-30 && vp_term.abs() < 1e-30 {
-            break;
-        }
-
-        prev_v_sum = v_sum;
-        prev_vp_sum = vp_sum;
-    }
-
-    // Final multiplication with the leading term
-    let v_val = leading * v_sum;
-
-    // Derivative calculation: V_v'(x) = V_v(x) * x/2 + derivative of series
-    let vp_val = leading * (vp_sum + v_sum * x / 2.0);
-
-    // Check for numerical issues
-    if !v_val.is_finite() || !vp_val.is_finite() {
-        // Handle extreme cases
-        if x.abs() > 20.0 {
-            // For large |x|, V_v(x) grows very rapidly
-            let sign = if x >= 0.0 { 1.0 } else { -1.0 };
-            let v_approx = sign * f64::INFINITY;
-            let vp_approx = sign * f64::INFINITY;
-            return Ok((v_approx, vp_approx));
-        } else if v > 100.0 {
-            // For large v, approximate behavior
-            let v_approx = 0.0;
-            let vp_approx = 0.0;
-            return Ok((v_approx, vp_approx));
-        }
-    }
-
-    Ok((v_val, vp_val))
-}
-
-/// Asymptotic expansion for V_v(x) with enhanced numerical stability
-#[allow(dead_code)]
-fn pbvv_asymptotic(v: f64, x: f64) -> SpecialResult<(f64, f64)> {
-    // For extremely large |x|
-    if x.abs() > 100.0 {
-        // For very large |x|, V_v(x) grows exponentially
-        let sign = if x >= 0.0 { 1.0 } else { -1.0 };
-
-        // For extremely large |x|, V_v(x) approaches sign * infinity
-        if x.abs() > 700.0 {
-            return Ok((sign * f64::INFINITY, sign * f64::INFINITY));
-        }
-    }
-
-    // Scale to avoid overflow
-    let z = x.abs() / SQRT_2;
-    let v2 = v * v;
-    let sign = if x >= 0.0 { 1.0 } else { -1.0 };
-
-    // Calculate the asymptotic series in log space to avoid overflow/underflow
-    // Compute the sum for the asymptotic expansion with enhanced stability
-    let mut sum = 1.0;
-    let mut term = 1.0;
-    let mut prev_sum = 0.0;
-    let mut stagnation_count = 0;
-
-    // Keep track of the derivative term
-    let mut deriv_term = 0.0;
-
-    // Extended iteration limit for better accuracy
-    for k in 1..30 {
-        // Calculate the numerator carefully to avoid overflow
-        let numerator = v2 - (2 * k - 1) as f64 * (2 * k - 1) as f64;
-        let denominator = 2.0 * k as f64 * z * z;
-
-        // Check for potential numerical issues
-        if denominator.abs() < 1e-300 {
-            // Avoid division by zero
-            break;
-        }
-
-        let term_factor = numerator / denominator;
-        let new_term = term * term_factor;
-
-        // Check for numerical stability
-        if !new_term.is_finite() {
-            // If the term would cause overflow, stop here
-            break;
-        }
-
-        term = new_term;
-        sum += term;
-
-        // Save this term for derivative calculation
-        deriv_term = term;
-
-        // Multiple convergence criteria
-
-        // Absolute tolerance
-        let abs_tol = 1e-15;
-
-        // Relative tolerance with protection against zero division
-        let rel_tol = 1e-15 * sum.abs().max(1e-300);
-
-        // First convergence check
-        if term.abs() < abs_tol || term.abs() < rel_tol {
-            break;
-        }
-
-        // Check for series stagnation
-        if (sum - prev_sum).abs() < rel_tol {
-            stagnation_count += 1;
-            if stagnation_count >= 3 {
-                break;
-            }
-        } else {
-            stagnation_count = 0;
-        }
-
-        // Check for potential divergence in the asymptotic series
-        if k > 5 && term.abs() > prev_sum.abs() {
-            // Series may be starting to diverge, use the value before divergence
-            sum = prev_sum;
-            break;
-        }
-
-        prev_sum = sum;
-    }
-
-    // For V_v, the leading term differs from D_v
-    let _sqrt_2_pi = (2.0 / PI).sqrt();
-
-    // Carefully handle gamma function for large v
-    let gamma_term = if v + 0.5 > 170.0 {
-        // For large v, use logarithmic gamma
-        gammaln(v + 0.5).exp()
-    } else {
-        gamma(v + 0.5)
-    };
-
-    // Calculate in log space to avoid overflow/underflow
-    // log(V_v(x)) = log(sqrt(2/π)) + log(exp(z²/2)) - log(z^(v+0.5)) + log(sum) - log(gamma_term)
-    let log_sqrt_2_pi = (2.0 / PI).sqrt().ln();
-    let log_exp_term = z * z / 2.0;
-    let log_z_term = (v + 0.5) * z.ln();
-    let log_sum = sum.ln();
-    let log_gamma = gamma_term.ln();
-
-    // Combined log calculation
-    let log_v_val = log_sqrt_2_pi + log_exp_term - log_z_term + log_sum - log_gamma;
-
-    // Only exponentiate if it won't overflow/underflow
-    let v_val = if log_v_val > 700.0 {
-        sign * f64::INFINITY
-    } else if log_v_val < -700.0 {
-        0.0
-    } else {
-        sign * log_v_val.exp()
-    };
-
-    // Enhanced derivative calculation that handles extreme cases
-    let vp_val = if !v_val.is_finite() {
-        // For infinite function values, the derivative is also infinite
-        v_val
-    } else if v_val.abs() < 1e-300 {
-        // For very small function values, the derivative is also near zero
-        0.0
-    } else {
-        // Standard derivative calculation with correction term
-        let correction = if sum.abs() < 1e-300 {
-            0.0 // Avoid division by zero
-        } else {
-            deriv_term * z / sum
-        };
-
-        v_val * (sign * z + (v + 0.5) / z - correction)
-    };
-
-    // Final validation for potential numerical errors
-    if !v_val.is_finite() && x.abs() < 100.0 {
-        // For cases where we get overflow but x isn't extremely large
-        // This can happen for some combinations of v and x
-        // Provide a reasoned approximation
-        let asymptotic_sign = if x >= 0.0 { 1.0 } else { -1.0 };
-        let v_approx = asymptotic_sign * f64::MAX * 0.1; // Large but not infinity
-        let vp_approx = v_approx; // Derivative grows at similar rate
-
-        return Ok((v_approx, vp_approx));
-    }
-
-    Ok((v_val, vp_val))
+    check_arguments("pbvv", v, x)?;
+    Ok(v_real(-v - 0.5, x)?.unscaled())
 }
 
 /// Compute a sequence of parabolic cylinder functions D_v(x) for v = 0, 1, ..., vmax.
@@ -1001,44 +480,12 @@ fn pbvv_asymptotic(v: f64, x: f64) -> SpecialResult<(f64, f64)> {
 /// println!("D_0(0.5) = {}, D_1(0.5) = {}, D_2(0.5) = {}, D_3(0.5) = {}",
 ///         d_values[0], d_values[1], d_values[2], d_values[3]);
 /// ```
-#[allow(dead_code)]
 pub fn pbdv_seq(vmax: usize, x: f64) -> SpecialResult<(Vec<f64>, Vec<f64>)> {
-    if x.is_nan() {
-        return Err(SpecialError::DomainError(
-            "NaN input to pbdv_seq".to_string(),
-        ));
-    }
-
-    if vmax == 0 {
-        let (d0, d0p) = pbdv(0.0, x)?;
-        return Ok((vec![d0], vec![d0p]));
-    }
-
-    // Initialize arrays to hold function values and derivatives
-    let mut d_values = vec![0.0; vmax + 1];
-    let mut dp_values = vec![0.0; vmax + 1];
-
-    // Compute D_0 and D_1 directly
-    let (d0, d0p) = pbdv(0.0, x)?;
-    let (d1, d1p) = pbdv(1.0, x)?;
-
-    d_values[0] = d0;
-    dp_values[0] = d0p;
-
-    if vmax >= 1 {
-        d_values[1] = d1;
-        dp_values[1] = d1p;
-    }
-
-    // Use recurrence relation to compute higher orders
-    for v in 2..=vmax {
-        // Recurrence relation: D_{v+1}(x) = x*D_v(x) - v*D_{v-1}(x)
-        d_values[v] = x * d_values[v - 1] - (v as f64 - 1.0) * d_values[v - 2];
-        // Derivative recurrence: D'_{v+1}(x) = x*D'_v(x) - v*D'_{v-1}(x) + D_v(x)
-        dp_values[v] = x * dp_values[v - 1] - (v as f64 - 1.0) * dp_values[v - 2] + d_values[v - 1];
-    }
-
-    Ok((d_values, dp_values))
+    // The recurrence in v loses all digits for x² > 4v, so every order stands alone
+    let pairs = (0..=vmax)
+        .map(|v| pbdv(v as f64, x))
+        .collect::<SpecialResult<Vec<_>>>()?;
+    Ok(pairs.into_iter().unzip())
 }
 
 /// Compute a sequence of parabolic cylinder functions V_v(x) for v = 0, 1, ..., vmax.
@@ -1061,33 +508,63 @@ pub fn pbdv_seq(vmax: usize, x: f64) -> SpecialResult<(Vec<f64>, Vec<f64>)> {
 /// println!("V_0(0.5) = {}, V_1(0.5) = {}, V_2(0.5) = {}, V_3(0.5) = {}",
 ///         v_values[0], v_values[1], v_values[2], v_values[3]);
 /// ```
-#[allow(dead_code)]
 pub fn pbvv_seq(vmax: usize, x: f64) -> SpecialResult<(Vec<f64>, Vec<f64>)> {
-    if x.is_nan() {
-        return Err(SpecialError::DomainError(
-            "NaN input to pbvv_seq".to_string(),
-        ));
-    }
-
-    // Initialize arrays to hold function values and derivatives
-    let mut v_values = vec![0.0; vmax + 1];
-    let mut vp_values = vec![0.0; vmax + 1];
-
-    // Compute each V_v individually - this can be optimized further
-    for v in 0..=vmax {
-        let (v_val, vp_val) = pbvv(v as f64, x)?;
-        v_values[v] = v_val;
-        vp_values[v] = vp_val;
-    }
-
-    Ok((v_values, vp_values))
+    let pairs = (0..=vmax)
+        .map(|v| pbvv(v as f64, x))
+        .collect::<SpecialResult<Vec<_>>>()?;
+    Ok(pairs.into_iter().unzip())
 }
 
-/// Compute parabolic cylinder function W(a,x) and its derivative.
+/// `ln Γ(re + i·im)` for `re > 0`, continuous in `im`.
+fn ln_gamma_right(re: f64, im: f64) -> Complex64 {
+    /// B_{2k} / (2k (2k-1)), k = 1, 2, ... (DLMF 5.11.1)
+    const STIRLING: [f64; 7] = [
+        1.0 / 12.0,
+        -1.0 / 360.0,
+        1.0 / 1260.0,
+        -1.0 / 1680.0,
+        1.0 / 1188.0,
+        -691.0 / 360_360.0,
+        1.0 / 156.0,
+    ];
+    let mut z = Complex64::new(re, im);
+    let mut shift = Complex64::new(0.0, 0.0);
+    while z.re < 12.0 {
+        shift += z.ln();
+        z.re += 1.0;
+    }
+    let inverse = z.inv();
+    let square = inverse * inverse;
+    let mut tail = Complex64::new(0.0, 0.0);
+    for &c in STIRLING.iter().rev() {
+        tail = tail * square + c;
+    }
+    (z - 0.5) * z.ln() - z + 0.5 * (2.0 * PI).ln() + tail * inverse - shift
+}
+
+/// The complex solution `E(a,x) = k^{-1/2} W(a,x) + i k^{1/2} W(a,-x)` for large `x > 0`
+/// (DLMF 12.14.17-20), or `None` if its expansion does not reach rounding level.
+fn e_asymptotic(a: f64, x: f64) -> Option<(Complex64, Complex64)> {
+    let (s, xds) = asymptotic_sum(Complex64::new(0.5, a), Complex64::new(0.0, -1.0), x)?;
+    let phase = 0.25 * x * x - a * x.ln() + 0.5 * ln_gamma_right(0.5, a).im + FRAC_PI_4;
+    let wave = Complex64::from_polar((2.0 / x).sqrt(), phase);
+    let slope = Complex64::new(-0.5 / x, 0.5 * x - a / x);
+    Some((wave * s, wave * (slope * s + xds / x)))
+}
+
+/// `ln k`, `k = sqrt(1 + e^{2πa}) - e^{πa} = exp(-asinh e^{πa})` (DLMF 12.14.7).
+fn ln_k(a: f64) -> f64 {
+    if a > 100.0 {
+        -(PI * a + LN_2)
+    } else {
+        -(PI * a).exp().asinh()
+    }
+}
+
+/// Parabolic cylinder function W(a,x) and its derivative.
 ///
-/// The function W(a,x) is related to the parabolic cylinder functions
-/// D_v(x) and satisfies the differential equation:
-/// d²W/dx² + (a - x²/4)W = 0
+/// W(a,x) is the standard real solution of
+/// d²W/dx² + (x²/4 - a)W = 0 (DLMF 12.14, same function as SciPy's `pbwa`).
 ///
 /// # Arguments
 ///
@@ -1103,60 +580,56 @@ pub fn pbvv_seq(vmax: usize, x: f64) -> SpecialResult<(Vec<f64>, Vec<f64>)> {
 /// ```
 /// use scirs2_special::pbwa;
 ///
-/// let (w, wp) = pbwa(1.0, 0.5).unwrap();
-/// println!("W(1.0, 0.5) = {}, W'(1.0, 0.5) = {}", w, wp);
+/// let (w, _) = pbwa(0.0, 0.0).unwrap();
+/// // W(0,0) = 2^(-3/4) |Γ(1/4)/Γ(3/4)|^(1/2)
+/// assert!((w - 1.022_765_672_113_168_7).abs() < 1e-14);
 /// ```
-#[allow(dead_code)]
 pub fn pbwa(a: f64, x: f64) -> SpecialResult<(f64, f64)> {
-    if a.is_nan() || x.is_nan() {
-        return Err(SpecialError::DomainError("NaN input to pbwa".to_string()));
-    }
-
-    // W(a,x) is related to D_v(x) by: W(a,x) = D_{-a-1/2}(x)
-    let v = -a - 0.5;
-    pbdv(v, x)
-}
-
-// Helper function to calculate factorial with overflow protection
-#[allow(dead_code)]
-fn factorial(n: usize) -> f64 {
-    if n <= 1 {
-        return 1.0;
-    }
-
-    // For small values, direct computation is fine
-    if n <= 20 {
-        let mut result = 1.0;
-        for i in 2..=n {
-            result *= i as f64;
+    check_arguments("pbwa", a, x)?;
+    let t = x.abs();
+    let half_ln_k = 0.5 * ln_k(a);
+    let select = |(e, de): (Complex64, Complex64)| {
+        if x >= 0.0 {
+            Scaled {
+                y: e.re,
+                dy: de.re,
+                ln_scale: half_ln_k,
+            }
+        } else {
+            Scaled {
+                y: e.im,
+                dy: -de.im,
+                ln_scale: -half_ln_k,
+            }
         }
-        return result;
+    };
+    if t >= ASYMPTOTIC_MIN {
+        if let Some(pair) = e_asymptotic(a, t) {
+            return Ok(select(pair).unscaled());
+        }
     }
 
-    // For larger values, use the logarithmic approach to avoid overflow
-    // Switch to gammaln for large factorials, since n! = Γ(n+1)
-    let result = gammaln(n as f64 + 1.0).exp();
-
-    // Check if the result is finite
-    if result.is_finite() {
-        result
-    } else {
-        // For extremely large n that would overflow even with gammaln,
-        // use Stirling's approximation: n! ≈ sqrt(2πn) * (n/e)^n
-        let n_f64 = n as f64;
-        (2.0 * PI * n_f64).sqrt() * (n_f64 / std::f64::consts::E).powf(n_f64)
+    let ode = Weber { sign: -1.0, a };
+    if a > 0.5 && x > 0.0 {
+        // W(a,x) decays from the origin to the turning point 2√a, so it is followed inwards
+        let mut start = t.max(ASYMPTOTIC_MIN).max(3.0 * a.sqrt());
+        loop {
+            if let Some(pair) = e_asymptotic(a, start) {
+                return Ok(ode.integrate(start, x, select(pair))?.unscaled());
+            }
+            start *= 1.1;
+            if 0.25 * start * start > MAX_STEPS {
+                return Err(too_large());
+            }
+        }
     }
-}
-
-// Log factorial function for use with very large factorials
-#[allow(dead_code)]
-fn log_factorial(n: usize) -> f64 {
-    if n <= 1 {
-        return 0.0; // log(1) = 0
-    }
-
-    // Use gammaln for log(n!)
-    gammaln(n as f64 + 1.0)
+    // DLMF 12.14.2-3
+    let ln_ratio = ln_gamma_right(0.25, 0.5 * a).re - ln_gamma_right(0.75, 0.5 * a).re;
+    let origin = initial(
+        (1.0, 0.5 * ln_ratio - 0.75 * LN_2),
+        (-1.0, -0.5 * ln_ratio - 0.25 * LN_2),
+    );
+    Ok(ode.integrate(0.0, x, origin)?.unscaled())
 }
 
 #[cfg(test)]

@@ -1,0 +1,141 @@
+//! Special functions against reference values on a grid of arguments.
+//!
+//! The files in `tests/data/reference_grid` hold lines
+//! `function|arguments|values|scales`. The values were computed with mpmath at
+//! 30 to 700 digits (defining series, differential equations or mpmath's own
+//! functions) and, for the Carlson integrals, the distributions and the
+//! ellipsoidal harmonics, with SciPy. The scale is the magnitude to which an
+//! error is compared: the value itself, except near the zeros of oscillating
+//! functions.
+
+use scirs2_core::numeric::Complex64;
+use scirs2_special::*;
+
+/// Largest accepted error relative to the scale.
+const TOLERANCE: f64 = 1e-10;
+
+fn one(r: SpecialResult<f64>) -> Vec<f64> {
+    r.map_or_else(|_| Vec::new(), |v| vec![v])
+}
+
+fn two(r: SpecialResult<(f64, f64)>) -> Vec<f64> {
+    r.map_or_else(|_| Vec::new(), |(a, b)| vec![a, b])
+}
+
+fn complex(z: Complex64) -> Vec<f64> {
+    vec![z.re, z.im]
+}
+
+fn evaluate(name: &str, a: &[f64]) -> Option<Vec<f64>> {
+    Some(match name {
+        "ber" => one(ber(a[0])),
+        "bei" => one(bei(a[0])),
+        "berp" => one(berp(a[0])),
+        "beip" => one(beip(a[0])),
+        "ker" => one(ker(a[0])),
+        "kei" => one(kei(a[0])),
+        "kerp" => one(kerp(a[0])),
+        "keip" => one(keip(a[0])),
+        "pbdv" => two(pbdv(a[0], a[1])),
+        "pbvv" => two(pbvv(a[0], a[1])),
+        "pbwa" => two(pbwa(a[0], a[1])),
+        "elliprc" => one(elliprc(a[0], a[1])),
+        "elliprd" => one(elliprd(a[0], a[1], a[2])),
+        "elliprf" => one(elliprf(a[0], a[1], a[2])),
+        "elliprg" => one(elliprg(a[0], a[1], a[2])),
+        "elliprj" => one(elliprj(a[0], a[1], a[2], a[3])),
+        "ai" => vec![ai(a[0])],
+        "aip" => vec![aip(a[0])],
+        "bi" => vec![bi(a[0])],
+        "bip" => vec![bip(a[0])],
+        "airye" => {
+            let (p, q, r, s) = airye(a[0]);
+            vec![p, q, r, s]
+        }
+        "itairy" => {
+            let (p, q) = itairy(a[0]);
+            vec![p, q]
+        }
+        "ai_zeros" => one(ai_zeros(a[0] as usize)),
+        "bi_zeros" => one(bi_zeros(a[0] as usize)),
+        "ai_complex" => complex(ai_complex(Complex64::new(a[0], a[1]))),
+        "aip_complex" => complex(aip_complex(Complex64::new(a[0], a[1]))),
+        "bi_complex" => complex(bi_complex(Complex64::new(a[0], a[1]))),
+        "bip_complex" => complex(bip_complex(Complex64::new(a[0], a[1]))),
+        "iv" => vec![iv(a[0], a[1])],
+        "ive" => vec![ive(a[0], a[1])],
+        "kv" => vec![kv(a[0], a[1])],
+        "kve" => vec![kve(a[0], a[1])],
+        "i0" => vec![i0(a[0])],
+        "i0e" => vec![i0e(a[0])],
+        "i1" => vec![i1(a[0])],
+        "i1e" => vec![i1e(a[0])],
+        "k0" => vec![k0(a[0])],
+        "k0e" => vec![k0e(a[0])],
+        "k1" => vec![k1(a[0])],
+        "k1e" => vec![k1e(a[0])],
+        _ => return None,
+    })
+}
+
+fn check(data: &str) {
+    let numbers = |field: Option<&str>| -> Vec<f64> {
+        field
+            .unwrap_or("")
+            .split_whitespace()
+            .map(|t| t.parse().expect("number in the reference file"))
+            .collect()
+    };
+    let mut failures = Vec::new();
+    for line in data.lines() {
+        let mut fields = line.split('|');
+        let name = fields.next().unwrap_or("");
+        let (arguments, values, scales) = (
+            numbers(fields.next()),
+            numbers(fields.next()),
+            numbers(fields.next()),
+        );
+        let got = evaluate(name, &arguments).unwrap_or_else(|| panic!("unknown function {name}"));
+        let good = got.len() == values.len()
+            && got
+                .iter()
+                .zip(&values)
+                .zip(&scales)
+                .all(|((g, v), s)| (g - v).abs() <= TOLERANCE * s);
+        if !good {
+            failures.push(format!("{name}{arguments:?} = {got:?}, want {values:?}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} deviations:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn kelvin_functions() {
+    check(include_str!("data/reference_grid/kelvin.txt"));
+}
+
+#[test]
+fn parabolic_cylinder_functions() {
+    check(include_str!("data/reference_grid/parabolic.txt"));
+    check(include_str!("data/reference_grid/pbwa.txt"));
+}
+
+#[test]
+fn carlson_integrals() {
+    check(include_str!("data/reference_grid/carlson.txt"));
+}
+
+#[test]
+fn airy_functions() {
+    check(include_str!("data/reference_grid/airy.txt"));
+}
+
+#[test]
+fn modified_bessel_functions() {
+    check(include_str!("data/reference_grid/iv.txt"));
+}

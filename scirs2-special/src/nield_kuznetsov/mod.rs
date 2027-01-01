@@ -59,226 +59,27 @@ impl Default for NkConfig {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Airy functions  (local implementations for self-containedness)
+// Airy functions
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Airy function of the first kind Ai(x).
-///
-/// For |x| < 5: power series expansion.
-/// For x ≥ 5 (large positive): asymptotic expansion (decaying).
-/// For x ≤ -5 (large negative): asymptotic oscillatory expansion.
 pub fn airy_ai(x: f64) -> f64 {
-    let ai0 = 0.355028053887817_f64; // Ai(0)
-    let aip0 = -0.258819403792807_f64; // Ai'(0)
-
-    if x.abs() < 5.0 {
-        // Power series: Ai(x) = ai0 * f(x) + aip0 * g(x)
-        // f(x) = Σ_{k=0}^∞ 3^k * x^{3k} / (3k)! * a_k
-        // Actually use the standard forms:
-        // Ai(x) = c₁ f(x) - c₂ g(x) where
-        //   f(x) = 1 + x³/3! + x⁶*2/(6!) + ... = Σ_{n=0}^∞ (x^{3n}/(3n)!) * Π_{k=0}^{n-1}(3k+1)/(3^n n!)
-        // Simpler: use the Taylor series at x=0 with recurrence
-        // y'' = x y → c_{n+2} = c_{n-1} / ((n+1)(n+2)) for n ≥ 1
-        // Two independent solutions starting with y(0)=1,y'(0)=0 and y(0)=0,y'(0)=1
-        airy_series(x, ai0, aip0)
-    } else if x > 0.0 {
-        // Asymptotic for x → +∞: Ai(x) ~ (1/2) π^{-1/2} x^{-1/4} exp(-2x^{3/2}/3)
-        let xi = 2.0 / 3.0 * x.powf(1.5);
-        let prefactor = 0.5 / PI.sqrt() * x.powf(-0.25);
-        prefactor * (-xi).exp() * airy_asymp_factor(xi, 1)
-    } else {
-        // x < -5: Ai(x) ~ π^{-1/2} |x|^{-1/4} sin(2|x|^{3/2}/3 + π/4)
-        let ax = (-x).powf(0.75);
-        let xi = 2.0 / 3.0 * ax;
-        let prefactor = PI.powf(-0.5) * (-x).powf(-0.25);
-        prefactor * (xi + PI / 4.0).sin() * airy_osc_factor(xi, 1)
-    }
+    crate::airy_kernel::airy(x).ai
 }
 
 /// Airy function of the second kind Bi(x).
 pub fn airy_bi(x: f64) -> f64 {
-    let bi0 = 0.614926627446001_f64; // Bi(0)
-    let bip0 = 0.448288356353826_f64; // Bi'(0)
-
-    if x.abs() < 5.0 {
-        airy_series(x, bi0, bip0)
-    } else if x > 0.0 {
-        // Bi(x) ~ π^{-1/2} x^{-1/4} exp(2x^{3/2}/3)
-        let xi = 2.0 / 3.0 * x.powf(1.5);
-        let prefactor = PI.powf(-0.5) * x.powf(-0.25);
-        // Cap xi to avoid overflow
-        if xi > 700.0 {
-            return f64::INFINITY;
-        }
-        prefactor * xi.exp() * airy_asymp_factor(xi, -1)
-    } else {
-        // x < -5: Bi(x) ~ π^{-1/2} |x|^{-1/4} cos(2|x|^{3/2}/3 + π/4)
-        let ax = (-x).powf(0.75);
-        let xi = 2.0 / 3.0 * ax;
-        let prefactor = PI.powf(-0.5) * (-x).powf(-0.25);
-        prefactor * (xi + PI / 4.0).cos() * airy_osc_factor(xi, -1)
-    }
+    crate::airy_kernel::airy(x).bi
 }
 
 /// Derivative of Airy function Ai'(x).
 pub fn airy_ai_prime(x: f64) -> f64 {
-    let ai0 = 0.355028053887817_f64;
-    let aip0 = -0.258819403792807_f64;
-
-    if x.abs() < 5.0 {
-        airy_series_prime(x, ai0, aip0)
-    } else if x > 0.0 {
-        // Ai'(x) ~ -(1/2) π^{-1/2} x^{1/4} exp(-2x^{3/2}/3)
-        let xi = 2.0 / 3.0 * x.powf(1.5);
-        let prefactor = -0.5 / PI.sqrt() * x.powf(0.25);
-        prefactor * (-xi).exp() * airy_asymp_factor(xi, 1)
-    } else {
-        // Ai'(x) ~ -π^{-1/2} |x|^{1/4} cos(2|x|^{3/2}/3 + π/4)
-        let ax = (-x).powf(0.75);
-        let xi = 2.0 / 3.0 * ax;
-        let prefactor = -PI.powf(-0.5) * (-x).powf(0.25);
-        prefactor * (xi + PI / 4.0).cos() * airy_osc_factor(xi, 1)
-    }
+    crate::airy_kernel::airy(x).aip
 }
 
 /// Derivative of Airy function Bi'(x).
 pub fn airy_bi_prime(x: f64) -> f64 {
-    let bi0 = 0.614926627446001_f64;
-    let bip0 = 0.448288356353826_f64;
-
-    if x.abs() < 5.0 {
-        airy_series_prime(x, bi0, bip0)
-    } else if x > 0.0 {
-        // Bi'(x) ~ π^{-1/2} x^{1/4} exp(2x^{3/2}/3)
-        let xi = 2.0 / 3.0 * x.powf(1.5);
-        if xi > 700.0 {
-            return f64::INFINITY;
-        }
-        let prefactor = PI.powf(-0.5) * x.powf(0.25);
-        prefactor * xi.exp() * airy_asymp_factor(xi, -1)
-    } else {
-        // Bi'(x) ~ π^{-1/2} |x|^{1/4} sin(2|x|^{3/2}/3 + π/4) (note: different sign)
-        let ax = (-x).powf(0.75);
-        let xi = 2.0 / 3.0 * ax;
-        let prefactor = PI.powf(-0.5) * (-x).powf(0.25);
-        // Bi'(x) oscillates: derivative of Bi(x) involves cos → -sin relationship
-        -prefactor * (xi + PI / 4.0).sin() * airy_osc_factor(xi, -1)
-    }
-}
-
-/// Compute Ai/Bi via power series using the recurrence y'' = x y.
-///
-/// Two linearly independent solutions:
-///   f(x) with f(0)=1, f'(0)=0
-///   g(x) with g(0)=0, g'(0)=1
-/// Then: Ai(x) = ai0 * f(x) + aip0 * g(x)
-///        Bi(x) = bi0 * f(x) + bip0 * g(x)
-fn airy_series(x: f64, c0: f64, c1: f64) -> f64 {
-    // f series: c_0=1, c_1=0, c_{n+2} = x * c_{n-1} / ((n+1)(n+2)) — but actually
-    // y'' = x y → y_{n+2} = c_{n-1} / ((n+1)(n+2))
-    // where y(x) = Σ y_n x^n
-    // f: a_0=1, a_1=0; a_{n+2} = a_{n-1}/((n+1)(n+2)) for n>=1, special case n=0: a_2=0
-    // g: a_0=0, a_1=1; similar
-
-    let n_terms = 60usize;
-    let mut f_coeffs = vec![0.0_f64; n_terms + 3];
-    let mut g_coeffs = vec![0.0_f64; n_terms + 3];
-
-    f_coeffs[0] = 1.0;
-    f_coeffs[1] = 0.0;
-    g_coeffs[0] = 0.0;
-    g_coeffs[1] = 1.0;
-
-    // Recurrence: a_{n+2} = a_{n-1} / ((n+1)(n+2))
-    for n in 0..n_terms {
-        if n >= 1 {
-            f_coeffs[n + 2] = f_coeffs[n - 1] / ((n + 1) * (n + 2)) as f64;
-            g_coeffs[n + 2] = g_coeffs[n - 1] / ((n + 1) * (n + 2)) as f64;
-        } else {
-            // n=0: a_2 = a_{-1} → not defined, set to 0
-            f_coeffs[2] = 0.0;
-            g_coeffs[2] = 0.0;
-        }
-    }
-
-    // Evaluate via Horner (manual, since variable-length)
-    let mut f_val = 0.0_f64;
-    let mut g_val = 0.0_f64;
-    // Sum from highest to lowest to reduce rounding
-    for i in (0..=n_terms).rev() {
-        f_val = f_val * x + f_coeffs[n_terms - i];
-        g_val = g_val * x + g_coeffs[n_terms - i];
-    }
-
-    // This Horner ordering is wrong, fix with direct Horner
-    f_val = 0.0;
-    g_val = 0.0;
-    for i in (0..=n_terms).rev() {
-        f_val = f_val * x + f_coeffs[i];
-        g_val = g_val * x + g_coeffs[i];
-    }
-
-    c0 * f_val + c1 * g_val
-}
-
-/// Compute Ai'/Bi' via power series (derivative of the series above).
-fn airy_series_prime(x: f64, c0: f64, c1: f64) -> f64 {
-    let n_terms = 60usize;
-    let mut f_coeffs = vec![0.0_f64; n_terms + 3];
-    let mut g_coeffs = vec![0.0_f64; n_terms + 3];
-
-    f_coeffs[0] = 1.0;
-    f_coeffs[1] = 0.0;
-    g_coeffs[0] = 0.0;
-    g_coeffs[1] = 1.0;
-
-    for n in 0..n_terms {
-        if n >= 1 {
-            f_coeffs[n + 2] = f_coeffs[n - 1] / ((n + 1) * (n + 2)) as f64;
-            g_coeffs[n + 2] = g_coeffs[n - 1] / ((n + 1) * (n + 2)) as f64;
-        } else {
-            f_coeffs[2] = 0.0;
-            g_coeffs[2] = 0.0;
-        }
-    }
-
-    // Derivative: d/dx Σ a_n x^n = Σ_{n=1} n a_n x^{n-1}
-    let mut fp_val = 0.0_f64;
-    let mut gp_val = 0.0_f64;
-    for n in 1..=n_terms {
-        fp_val += n as f64 * f_coeffs[n] * x.powi((n - 1) as i32);
-        gp_val += n as f64 * g_coeffs[n] * x.powi((n - 1) as i32);
-    }
-
-    c0 * fp_val + c1 * gp_val
-}
-
-/// Asymptotic correction factor for Ai (sign=1) or Bi (sign=-1) at large positive x.
-/// Factor = 1 + Σ_{s=1}^{S} u_s / xi^s * (-1)^{s} (for Ai)
-/// u_s = (6s-1)(6s-3)(6s-5) / (216 s) * u_{s-1}, u_0 = 1
-fn airy_asymp_factor(xi: f64, sign: i32) -> f64 {
-    let mut result = 1.0_f64;
-    let mut u = 1.0_f64;
-    let mut xi_pow = xi;
-    for s in 1..=8usize {
-        let num = ((6 * s - 1) * (6 * s - 3) * (6 * s - 5)) as f64;
-        let den = 216.0 * s as f64;
-        u *= num / den;
-        let term = (sign as f64).powi(s as i32) * u / xi_pow;
-        result += term;
-        if term.abs() < 1e-15 * result.abs() {
-            break;
-        }
-        xi_pow *= xi;
-    }
-    result
-}
-
-/// Oscillatory correction factor for large negative x.
-fn airy_osc_factor(xi: f64, _sign: i32) -> f64 {
-    // Simple: 1 to first order
-    let _ = xi;
-    1.0
+    crate::airy_kernel::airy(x).bip
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -654,13 +455,16 @@ mod tests {
     }
 
     #[test]
-    fn test_airy_series_consistency() {
-        // Cross-check series airy vs known values
-        let ai_series = airy_series(1.0, 0.355028053887817, -0.258819403792807);
-        // Ai(1) ≈ 0.1352924163
-        assert!(
-            (ai_series - 0.1352924163).abs() < 1e-7,
-            "Ai(1) series = {ai_series}"
-        );
+    fn test_airy_beyond_the_maclaurin_range() {
+        // mpmath: Ai(-20), Ai'(-20), Bi(7.5), Bi'(7.5)
+        let cases = [
+            (airy_ai(-20.0), -0.1764061270779847),
+            (airy_ai_prime(-20.0), 0.8928628567364713),
+            (airy_bi(7.5), 303229.6151125334),
+            (airy_bi_prime(7.5), 819987.8353587997),
+        ];
+        for (got, want) in cases {
+            assert!(((got - want) / want).abs() < 1e-12, "{got} != {want}");
+        }
     }
 }
