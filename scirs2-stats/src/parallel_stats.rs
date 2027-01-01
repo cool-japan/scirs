@@ -148,7 +148,7 @@ where
 
     // Validate quantiles
     for &q in quantiles {
-        if q < F::zero() || q > F::one() {
+        if !(q >= F::zero() && q <= F::one()) {
             return Err(StatsError::domain("Quantiles must be between 0 and 1"));
         }
     }

@@ -337,7 +337,7 @@ where
         }
 
         for &q in quantiles {
-            if q < F::zero() || q > F::one() {
+            if !(q >= F::zero() && q <= F::one()) {
                 return Err(StatsError::InvalidArgument(
                     "Quantiles must be in [0, 1]".to_string(),
                 ));
