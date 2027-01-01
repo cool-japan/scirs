@@ -78,7 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(options),
     )?
     .with_advection(move |_x: f64, _t: f64, u: f64| -> f64 {
-        velocity // Advection velocity (positive = right to left)
+        velocity // Advection velocity (positive = left to right)
     });
 
     // Solve the PDE

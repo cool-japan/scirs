@@ -40,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ∂u/∂t = ε * ∂²u/∂x² - v * ∂u/∂x - k*u
     let diffusion_coeff = move |_x: f64, _t: f64, _u: f64| epsilon;
     let advection_coeff = move |_x: f64, _t: f64, _u: f64| velocity;
-    let reaction_term = move |_x: f64, _t: f64, _u: f64| reaction;
+    let reaction_term = move |_x: f64, _t: f64, u: f64| -reaction * u;
 
     // Define the initial condition: u(x, 0) = sin(π*x)
     let initial_condition = |x: f64| (PI * x).sin();

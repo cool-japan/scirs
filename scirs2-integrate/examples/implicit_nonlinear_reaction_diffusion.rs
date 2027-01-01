@@ -44,14 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ∂u/∂t = D * ∂²u/∂x² + r * u * (1 - u)
     let diffusion_coeff = move |_x: f64, _t: f64, _u: f64| diffusion;
 
-    // For nonlinear reaction terms, we need to be careful with the implementation
-    // Here, we linearize the nonlinear term r*u*(1-u) using the previous time step value
-    // For full nonlinear treatment, Newton iterations would be needed
-    let reaction_term = move |_x: f64, _t: f64, u: f64| {
-        // Return the effective reaction rate k for linearization around u
-        // From r*u*(1-u) = ku + c, where k = r*(1-2u) and c = r*u²
-        growth_rate * (1.0 - 2.0 * u)
-    };
+    let reaction_term = move |_x: f64, _t: f64, u: f64| growth_rate * u * (1.0 - u);
 
     // Initial condition: localized population at center
     // u(x, 0) = exp(-(x-5)²)

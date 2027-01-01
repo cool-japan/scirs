@@ -12,10 +12,11 @@
 //! * Alternating Direction Implicit (ADI) method: An efficient operator splitting method for
 //!   multi-dimensional problems
 
-use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
+use scirs2_core::ndarray::{Array1, Array2};
 use std::time::Instant;
 
 use crate::pde::finite_difference::FiniteDifferenceScheme;
+use crate::pde::grid_line::{time_steps, Line, LineSystem};
 use crate::pde::{
     BoundaryCondition, BoundaryConditionType, BoundaryLocation, Domain, PDEError, PDEResult,
     PDESolution, PDESolverInfo,
@@ -53,22 +54,22 @@ pub struct ImplicitOptions {
     /// Implicit time-stepping method to use
     pub method: ImplicitMethod,
 
-    /// Tolerance for iterative solvers
+    /// Relative tolerance for the equations of a time step
     pub tolerance: f64,
 
-    /// Maximum number of iterations for linear system solver
+    /// Maximum number of iterations for the equations of a time step
     pub max_iterations: usize,
 
-    /// Fixed time step (if None, adaptive time-stepping will be used)
+    /// Time step (0.01 if not given). It is shortened a little where the interval is no multiple.
     pub dt: Option<f64>,
 
-    /// Minimum time step for adaptive time-stepping
+    /// Without effect: the time steps are equal
     pub min_dt: Option<f64>,
 
-    /// Maximum time step for adaptive time-stepping
+    /// Without effect: the time steps are equal
     pub max_dt: Option<f64>,
 
-    /// Time steps to save (if None, all steps will be saved)
+    /// Save every n-th step and the last one (if None, all steps will be saved)
     pub save_every: Option<usize>,
 
     /// Print detailed progress information
@@ -92,7 +93,7 @@ impl Default for ImplicitOptions {
 
 /// Result of implicit method solution
 pub struct ImplicitResult {
-    /// Time points
+    /// Time points of the solution values
     pub t: Array1<f64>,
 
     /// Solution values, indexed as [time, space...]
@@ -113,6 +114,8 @@ pub struct ImplicitResult {
 
 /// Crank-Nicolson solver for 1D parabolic PDEs
 ///
+/// Solves ∂u/∂t + v(x, t, u) ∂u/∂x = D(x, t, u) ∂²u/∂x² + f(x, t, u).
+///
 /// This solver uses the Crank-Nicolson method, which is a second-order
 /// implicit method that is unconditionally stable for the heat equation.
 pub struct CrankNicolson1D {
@@ -125,7 +128,7 @@ pub struct CrankNicolson1D {
     /// Diffusion coefficient function D(x, t, u) for ∂²u/∂x²
     diffusion_coeff: CoefficientFunction,
 
-    /// Advection coefficient function v(x, t, u) for ∂u/∂x
+    /// Speed v(x, t, u) of the advection
     advection_coeff: Option<CoefficientFunction>,
 
     /// Reaction term function f(x, t, u)
@@ -205,7 +208,8 @@ impl CrankNicolson1D {
         })
     }
 
-    /// Add an advection term to the PDE
+    /// Add the advection term `v ∂u/∂x` on the side of `∂u/∂t`: a positive `v` moves the solution
+    /// toward larger `x`.
     pub fn with_advection(
         mut self,
         advection_coeff: impl Fn(f64, f64, f64) -> f64 + Send + Sync + 'static,
@@ -214,7 +218,7 @@ impl CrankNicolson1D {
         self
     }
 
-    /// Add a reaction term to the PDE
+    /// Add the reaction term `f(x, t, u)` on the right-hand side
     pub fn with_reaction(
         mut self,
         reaction_term: impl Fn(f64, f64, f64) -> f64 + Send + Sync + 'static,
@@ -224,6 +228,8 @@ impl CrankNicolson1D {
     }
 
     /// Set the finite difference scheme for spatial discretization
+    ///
+    /// `Upwind` is taken into account, for all others the differences are central.
     pub fn with_fd_scheme(mut self, scheme: FiniteDifferenceScheme) -> Self {
         self.fd_scheme = scheme;
         self
@@ -231,513 +237,22 @@ impl CrankNicolson1D {
 
     /// Solve the PDE using the Crank-Nicolson method
     pub fn solve(&self) -> PDEResult<ImplicitResult> {
-        let start_time = Instant::now();
-
-        // Generate spatial grid
-        let x_grid = self.domain.grid(0)?;
-        let nx = x_grid.len();
-        let dx = self.domain.grid_spacing(0)?;
-
-        // Time step
-        let dt = self.options.dt.unwrap_or(0.01);
-
-        // Calculate number of time steps
-        let t_start = self.time_range[0];
-        let t_end = self.time_range[1];
-        let num_steps = ((t_end - t_start) / dt).ceil() as usize;
-
-        // Initialize time array
-        let mut t_values = Vec::with_capacity(num_steps + 1);
-        t_values.push(t_start);
-
-        // Initialize solution arrays
-        let mut u_current = Array1::zeros(nx);
-
-        // Apply initial condition
-        for (i, &x) in x_grid.iter().enumerate() {
-            u_current[i] = (self.initial_condition)(x);
+        Stepper {
+            line: Line::new(&self.domain, 0, &self.boundary_conditions)?,
+            diffusion: &self.diffusion_coeff,
+            speed: self.advection_coeff.as_ref(),
+            source: self.reaction_term.as_ref(),
+            implicit_part: 0.5,
+            scheme: self.fd_scheme,
+            options: &self.options,
         }
-
-        // Apply Dirichlet boundary conditions to initial condition
-        apply_dirichlet_conditions_to_initial_1d(&mut u_current, &self.boundary_conditions);
-
-        // Store solutions
-        let save_every = self.options.save_every.unwrap_or(1);
-        let mut solutions = Vec::with_capacity((num_steps + 1) / save_every + 1);
-        solutions.push(
-            u_current
-                .clone()
-                .into_shape_with_order((nx, 1))
-                .expect("Operation failed"),
-        );
-
-        // Initialize matrices for Crank-Nicolson method
-        let mut a_matrix = Array2::zeros((nx, nx));
-        let mut b_matrix = Array2::zeros((nx, nx));
-
-        // Track solver statistics
-        let mut num_linear_solves = 0;
-
-        // Time-stepping loop
-        for step in 0..num_steps {
-            let t_current = t_start + step as f64 * dt;
-            let t_next = t_current + dt;
-
-            // Set up coefficient matrices based on PDE terms and boundary conditions
-            self.setup_coefficient_matrices(
-                &mut a_matrix,
-                &mut b_matrix,
-                &x_grid,
-                dx,
-                dt,
-                t_current,
-            );
-
-            // Right-hand side vector
-            let rhs = b_matrix.dot(&u_current);
-
-            // Solve the linear system: A * u_{n+1} = B * u_n
-            let u_next = self.solve_linear_system(&a_matrix, &rhs.view())?;
-            num_linear_solves += 1;
-
-            // Update current solution and time
-            u_current = u_next;
-            t_values.push(t_next);
-
-            // Save solution if needed
-            if (step + 1) % save_every == 0 || step == num_steps - 1 {
-                solutions.push(
-                    u_current
-                        .clone()
-                        .into_shape_with_order((nx, 1))
-                        .expect("Operation failed"),
-                );
-            }
-
-            // Print progress if verbose
-            if self.options.verbose && (step + 1) % 10 == 0 {
-                println!(
-                    "Step {}/{} completed, t = {:.4}",
-                    step + 1,
-                    num_steps,
-                    t_next
-                );
-            }
-        }
-
-        // Convert time values to Array1
-        let t_array = Array1::from_vec(t_values);
-
-        // Compute solution time
-        let computation_time = start_time.elapsed().as_secs_f64();
-
-        // Create result
-        let info = Some(format!(
-            "Time steps: {num_steps}, Linear system solves: {num_linear_solves}"
-        ));
-
-        Ok(ImplicitResult {
-            t: t_array,
-            u: solutions,
-            info,
-            computation_time,
-            num_steps,
-            num_linear_solves,
-        })
-    }
-
-    /// Set up coefficient matrices for the Crank-Nicolson method
-    fn setup_coefficient_matrices(
-        &self,
-        a_matrix: &mut Array2<f64>,
-        b_matrix: &mut Array2<f64>,
-        x_grid: &Array1<f64>,
-        dx: f64,
-        dt: f64,
-        t: f64,
-    ) {
-        let nx = x_grid.len();
-
-        // Clear matrices
-        a_matrix.fill(0.0);
-        b_matrix.fill(0.0);
-
-        // Set up implicit (A) and explicit (B) matrices for interior points
-        for i in 1..nx - 1 {
-            let x = x_grid[i];
-            let u_val = 0.0; // Used for linearization around previous state if needed
-
-            // Diffusion coefficient at the current point
-            let d = (self.diffusion_coeff)(x, t, u_val);
-
-            // Crank-Nicolson coefficients for diffusion term
-            let r = 0.5 * d * dt / (dx * dx);
-
-            // Implicit part (left-hand side)
-            a_matrix[[i, i - 1]] = -r; // Coefficient for u_{i-1}^{n+1}
-            a_matrix[[i, i]] = 1.0 + 2.0 * r; // Coefficient for u_{i}^{n+1}
-            a_matrix[[i, i + 1]] = -r; // Coefficient for u_{i+1}^{n+1}
-
-            // Explicit part (right-hand side)
-            b_matrix[[i, i - 1]] = r; // Coefficient for u_{i-1}^{n}
-            b_matrix[[i, i]] = 1.0 - 2.0 * r; // Coefficient for u_{i}^{n}
-            b_matrix[[i, i + 1]] = r; // Coefficient for u_{i+1}^{n}
-
-            // Add advection term if present
-            if let Some(advection) = &self.advection_coeff {
-                let v = advection(x, t, u_val);
-
-                // Coefficient for advection term (central difference)
-                let c = 0.25 * v * dt / dx;
-
-                // Implicit part
-                a_matrix[[i, i - 1]] -= c; // Additional term for u_{i-1}^{n+1}
-                a_matrix[[i, i + 1]] += c; // Additional term for u_{i+1}^{n+1}
-
-                // Explicit part
-                b_matrix[[i, i - 1]] -= c; // Additional term for u_{i-1}^{n}
-                b_matrix[[i, i + 1]] += c; // Additional term for u_{i+1}^{n}
-            }
-
-            // Add reaction term if present
-            if let Some(reaction) = &self.reaction_term {
-                // For linear reaction terms of the form R(u) = ku
-                // For nonlinear terms, would need to linearize around previous state
-                let k = reaction(x, t, u_val);
-
-                // Coefficient for reaction term
-                let s = 0.5 * k * dt;
-
-                // Implicit part
-                a_matrix[[i, i]] += s; // Additional term for u_{i}^{n+1}
-
-                // Explicit part
-                b_matrix[[i, i]] += s; // Additional term for u_{i}^{n}
-            }
-        }
-
-        // Apply boundary conditions
-        for bc in &self.boundary_conditions {
-            match bc.location {
-                BoundaryLocation::Lower => {
-                    // Apply boundary condition at x[0]
-                    match bc.bc_type {
-                        BoundaryConditionType::Dirichlet => {
-                            // u(a, t) = bc.value
-                            // Set the row to enforce u_0^{n+1} = bc.value
-                            for j in 0..nx {
-                                a_matrix[[0, j]] = 0.0;
-                                b_matrix[[0, j]] = 0.0;
-                            }
-                            a_matrix[[0, 0]] = 1.0;
-                            b_matrix[[0, 0]] = 0.0;
-
-                            // Add boundary value to RHS
-                            b_matrix[[0, 0]] = bc.value;
-                        }
-                        BoundaryConditionType::Neumann => {
-                            // du/dx(a, t) = bc.value
-                            // Use second-order one-sided difference:
-                            // (-3u_0 + 4u_1 - u_2)/(2dx) = bc.value
-
-                            for j in 0..nx {
-                                a_matrix[[0, j]] = 0.0;
-                                b_matrix[[0, j]] = 0.0;
-                            }
-
-                            // Implicit part
-                            a_matrix[[0, 0]] = -3.0;
-                            a_matrix[[0, 1]] = 4.0;
-                            a_matrix[[0, 2]] = -1.0;
-
-                            // RHS is the boundary value scaled by 2*dx
-                            b_matrix[[0, 0]] = 2.0 * dx * bc.value;
-                        }
-                        BoundaryConditionType::Robin => {
-                            // a*u + b*du/dx = c
-                            if let Some([a_val, b_val, c_val]) = bc.coefficients {
-                                // Use second-order one-sided difference for the derivative:
-                                // (-3u_0 + 4u_1 - u_2)/(2dx)
-
-                                for j in 0..nx {
-                                    a_matrix[[0, j]] = 0.0;
-                                    b_matrix[[0, j]] = 0.0;
-                                }
-
-                                // Implicit part: a*u_0 + b*(-3u_0 + 4u_1 - u_2)/(2dx) = c
-                                a_matrix[[0, 0]] = a_val - 3.0 * b_val / (2.0 * dx);
-                                a_matrix[[0, 1]] = 4.0 * b_val / (2.0 * dx);
-                                a_matrix[[0, 2]] = -b_val / (2.0 * dx);
-
-                                // RHS is the boundary value c
-                                b_matrix[[0, 0]] = c_val;
-                            }
-                        }
-                        BoundaryConditionType::Periodic => {
-                            // For periodic BCs, special handling at both boundaries together is needed
-                            // (see below)
-                        }
-                    }
-                }
-                BoundaryLocation::Upper => {
-                    // Apply boundary condition at x[nx-1]
-                    let i = nx - 1;
-
-                    match bc.bc_type {
-                        BoundaryConditionType::Dirichlet => {
-                            // u(b, t) = bc.value
-                            // Set the row to enforce u_{nx-1}^{n+1} = bc.value
-                            for j in 0..nx {
-                                a_matrix[[i, j]] = 0.0;
-                                b_matrix[[i, j]] = 0.0;
-                            }
-                            a_matrix[[i, i]] = 1.0;
-                            b_matrix[[i, i]] = 0.0;
-
-                            // Add boundary value to RHS
-                            b_matrix[[i, i]] = bc.value;
-                        }
-                        BoundaryConditionType::Neumann => {
-                            // du/dx(b, t) = bc.value
-                            // Use second-order one-sided difference:
-                            // (3u_{nx-1} - 4u_{nx-2} + u_{nx-3})/(2dx) = bc.value
-
-                            for j in 0..nx {
-                                a_matrix[[i, j]] = 0.0;
-                                b_matrix[[i, j]] = 0.0;
-                            }
-
-                            // Implicit part
-                            a_matrix[[i, i]] = 3.0;
-                            a_matrix[[i, i - 1]] = -4.0;
-                            a_matrix[[i, i - 2]] = 1.0;
-
-                            // RHS is the boundary value scaled by 2*dx
-                            b_matrix[[i, i]] = 2.0 * dx * bc.value;
-                        }
-                        BoundaryConditionType::Robin => {
-                            // a*u + b*du/dx = c
-                            if let Some([a_val, b_val, c_val]) = bc.coefficients {
-                                // Use second-order one-sided difference for the derivative:
-                                // (3u_{nx-1} - 4u_{nx-2} + u_{nx-3})/(2dx)
-
-                                for j in 0..nx {
-                                    a_matrix[[i, j]] = 0.0;
-                                    b_matrix[[i, j]] = 0.0;
-                                }
-
-                                // Implicit part: a*u_{nx-1} + b*(3u_{nx-1} - 4u_{nx-2} + u_{nx-3})/(2dx) = c
-                                a_matrix[[i, i]] = a_val + 3.0 * b_val / (2.0 * dx);
-                                a_matrix[[i, i - 1]] = -4.0 * b_val / (2.0 * dx);
-                                a_matrix[[i, i - 2]] = b_val / (2.0 * dx);
-
-                                // RHS is the boundary value c
-                                b_matrix[[i, i]] = c_val;
-                            }
-                        }
-                        BoundaryConditionType::Periodic => {
-                            // Handle periodic boundary conditions
-                            // We need to make u_0 = u_{nx-1} and ensure the fluxes match at the boundaries
-
-                            // First, clear the boundary rows
-                            for j in 0..nx {
-                                a_matrix[[0, j]] = 0.0;
-                                a_matrix[[i, j]] = 0.0;
-                                b_matrix[[0, j]] = 0.0;
-                                b_matrix[[i, j]] = 0.0;
-                            }
-
-                            // For the lower boundary (i=0), set up equation connecting to upper boundary
-                            // Use periodic stencil for diffusion
-                            let x = x_grid[0];
-                            let u_val = 0.0; // Used for linearization if needed
-                            let d = (self.diffusion_coeff)(x, t, u_val);
-                            let r = 0.5 * d * dt / (dx * dx);
-
-                            a_matrix[[0, i]] = -r; // Coefficient for u_{nx-1}^{n+1}
-                            a_matrix[[0, 0]] = 1.0 + 2.0 * r; // Coefficient for u_{0}^{n+1}
-                            a_matrix[[0, 1]] = -r; // Coefficient for u_{1}^{n+1}
-
-                            b_matrix[[0, i]] = r; // Coefficient for u_{nx-1}^{n}
-                            b_matrix[[0, 0]] = 1.0 - 2.0 * r; // Coefficient for u_{0}^{n}
-                            b_matrix[[0, 1]] = r; // Coefficient for u_{1}^{n}
-
-                            // For the upper boundary (i=nx-1), set up equation connecting to lower boundary
-                            let x = x_grid[i];
-                            let d = (self.diffusion_coeff)(x, t, u_val);
-                            let r = 0.5 * d * dt / (dx * dx);
-
-                            a_matrix[[i, i - 1]] = -r; // Coefficient for u_{nx-2}^{n+1}
-                            a_matrix[[i, i]] = 1.0 + 2.0 * r; // Coefficient for u_{nx-1}^{n+1}
-                            a_matrix[[i, 0]] = -r; // Coefficient for u_{0}^{n+1}
-
-                            b_matrix[[i, i - 1]] = r; // Coefficient for u_{nx-2}^{n}
-                            b_matrix[[i, i]] = 1.0 - 2.0 * r; // Coefficient for u_{nx-1}^{n}
-                            b_matrix[[i, 0]] = r; // Coefficient for u_{0}^{n}
-
-                            // Add advection term if present
-                            if let Some(advection) = &self.advection_coeff {
-                                // Lower boundary
-                                let v = advection(x_grid[0], t, u_val);
-                                let c = 0.25 * v * dt / dx;
-
-                                a_matrix[[0, i]] -= c; // Additional term for u_{nx-1}^{n+1}
-                                a_matrix[[0, 1]] += c; // Additional term for u_{1}^{n+1}
-
-                                b_matrix[[0, i]] -= c; // Additional term for u_{nx-1}^{n}
-                                b_matrix[[0, 1]] += c; // Additional term for u_{1}^{n}
-
-                                // Upper boundary
-                                let v = advection(x_grid[i], t, u_val);
-                                let c = 0.25 * v * dt / dx;
-
-                                a_matrix[[i, i - 1]] -= c; // Additional term for u_{nx-2}^{n+1}
-                                a_matrix[[i, 0]] += c; // Additional term for u_{0}^{n+1}
-
-                                b_matrix[[i, i - 1]] -= c; // Additional term for u_{nx-2}^{n}
-                                b_matrix[[i, 0]] += c; // Additional term for u_{0}^{n}
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Special case for periodic boundary conditions
-        // If we have both lower and upper periodic boundary conditions,
-        // we need to make sure they're consistent
-        let has_periodic_lower = self.boundary_conditions.iter().any(|bc| {
-            bc.location == BoundaryLocation::Lower && bc.bc_type == BoundaryConditionType::Periodic
-        });
-
-        let has_periodic_upper = self.boundary_conditions.iter().any(|bc| {
-            bc.location == BoundaryLocation::Upper && bc.bc_type == BoundaryConditionType::Periodic
-        });
-
-        if has_periodic_lower && has_periodic_upper {
-            // Already handled in the boundary condition loop
-        }
-    }
-
-    /// Solve the linear system Ax = b
-    fn solve_linear_system(&self, a: &Array2<f64>, b: &ArrayView1<f64>) -> PDEResult<Array1<f64>> {
-        let n = b.len();
-
-        // Simple tridiagonal solver for Crank-Nicolson matrices
-        // For a general solver, use a specialized linear algebra library
-
-        // Check if the matrix is tridiagonal
-        let is_tridiagonal = a
-            .indexed_iter()
-            .filter(|((i, j), &val)| val != 0.0 && (*i as isize - *j as isize).abs() > 1)
-            .count()
-            == 0;
-
-        if is_tridiagonal {
-            // Extract the tridiagonal elements
-            let mut lower = Array1::zeros(n - 1);
-            let mut diagonal = Array1::zeros(n);
-            let mut upper = Array1::zeros(n - 1);
-
-            for i in 0..n {
-                diagonal[i] = a[[i, i]];
-                if i < n - 1 {
-                    upper[i] = a[[i, i + 1]];
-                }
-                if i > 0 {
-                    lower[i - 1] = a[[i, i - 1]];
-                }
-            }
-
-            // Solve tridiagonal system using Thomas algorithm
-            let mut solution = Array1::zeros(n);
-            let mut temp_diag = diagonal.clone();
-            let mut temp_rhs = b.to_owned();
-
-            // Forward sweep
-            for i in 1..n {
-                let w = lower[i - 1] / temp_diag[i - 1];
-                temp_diag[i] -= w * upper[i - 1];
-                temp_rhs[i] -= w * temp_rhs[i - 1];
-            }
-
-            // Backward sweep
-            solution[n - 1] = temp_rhs[n - 1] / temp_diag[n - 1];
-            for i in (0..n - 1).rev() {
-                solution[i] = (temp_rhs[i] - upper[i] * solution[i + 1]) / temp_diag[i];
-            }
-
-            Ok(solution)
-        } else {
-            // General case: Gaussian elimination with partial pivoting
-            // For a real implementation, use a specialized linear algebra library
-
-            // Create copies of A and b
-            let mut a_copy = a.clone();
-            let mut b_copy = b.to_owned();
-
-            // Forward elimination
-            for i in 0..n {
-                // Find pivot
-                let mut max_val = a_copy[[i, i]].abs();
-                let mut max_row = i;
-
-                for k in i + 1..n {
-                    if a_copy[[k, i]].abs() > max_val {
-                        max_val = a_copy[[k, i]].abs();
-                        max_row = k;
-                    }
-                }
-
-                // Check if matrix is singular
-                if max_val < 1e-10 {
-                    return Err(PDEError::Other(
-                        "Matrix is singular or nearly singular".to_string(),
-                    ));
-                }
-
-                // Swap rows if necessary
-                if max_row != i {
-                    for j in i..n {
-                        let temp = a_copy[[i, j]];
-                        a_copy[[i, j]] = a_copy[[max_row, j]];
-                        a_copy[[max_row, j]] = temp;
-                    }
-
-                    let temp = b_copy[i];
-                    b_copy[i] = b_copy[max_row];
-                    b_copy[max_row] = temp;
-                }
-
-                // Eliminate below
-                for k in i + 1..n {
-                    let factor = a_copy[[k, i]] / a_copy[[i, i]];
-
-                    for j in i..n {
-                        a_copy[[k, j]] -= factor * a_copy[[i, j]];
-                    }
-
-                    b_copy[k] -= factor * b_copy[i];
-                }
-            }
-
-            // Back substitution
-            let mut x = Array1::zeros(n);
-            for i in (0..n).rev() {
-                let mut sum = 0.0;
-                for j in i + 1..n {
-                    sum += a_copy[[i, j]] * x[j];
-                }
-
-                x[i] = (b_copy[i] - sum) / a_copy[[i, i]];
-            }
-
-            Ok(x)
-        }
+        .solve(self.time_range, &self.initial_condition)
     }
 }
 
 /// Backward Euler solver for 1D parabolic PDEs
+///
+/// Solves ∂u/∂t + v(x, t, u) ∂u/∂x = D(x, t, u) ∂²u/∂x² + f(x, t, u).
 ///
 /// This solver uses the Backward Euler method, which is a first-order
 /// fully implicit method that is L-stable and well-suited for stiff problems.
@@ -751,7 +266,7 @@ pub struct BackwardEuler1D {
     /// Diffusion coefficient function D(x, t, u) for ∂²u/∂x²
     diffusion_coeff: CoefficientFunction,
 
-    /// Advection coefficient function v(x, t, u) for ∂u/∂x
+    /// Speed v(x, t, u) of the advection
     advection_coeff: Option<CoefficientFunction>,
 
     /// Reaction term function f(x, t, u)
@@ -831,7 +346,8 @@ impl BackwardEuler1D {
         })
     }
 
-    /// Add an advection term to the PDE
+    /// Add the advection term `v ∂u/∂x` on the side of `∂u/∂t`: a positive `v` moves the solution
+    /// toward larger `x`.
     pub fn with_advection(
         mut self,
         advection_coeff: impl Fn(f64, f64, f64) -> f64 + Send + Sync + 'static,
@@ -840,7 +356,7 @@ impl BackwardEuler1D {
         self
     }
 
-    /// Add a reaction term to the PDE
+    /// Add the reaction term `f(x, t, u)` on the right-hand side
     pub fn with_reaction(
         mut self,
         reaction_term: impl Fn(f64, f64, f64) -> f64 + Send + Sync + 'static,
@@ -850,6 +366,9 @@ impl BackwardEuler1D {
     }
 
     /// Set the finite difference scheme for spatial discretization
+    ///
+    /// With `Upwind`, and where advection dominates diffusion on the scale of the grid, the
+    /// advection is taken from the side where it comes from. All other differences are central.
     pub fn with_fd_scheme(mut self, scheme: FiniteDifferenceScheme) -> Self {
         self.fd_scheme = scheme;
         self
@@ -857,519 +376,153 @@ impl BackwardEuler1D {
 
     /// Solve the PDE using the Backward Euler method
     pub fn solve(&self) -> PDEResult<ImplicitResult> {
+        Stepper {
+            line: Line::new(&self.domain, 0, &self.boundary_conditions)?,
+            diffusion: &self.diffusion_coeff,
+            speed: self.advection_coeff.as_ref(),
+            source: self.reaction_term.as_ref(),
+            implicit_part: 1.0,
+            scheme: self.fd_scheme,
+            options: &self.options,
+        }
+        .solve(self.time_range, &self.initial_condition)
+    }
+}
+
+/// The steps of both methods
+struct Stepper<'a> {
+    line: Line,
+    diffusion: &'a CoefficientFunction,
+    speed: Option<&'a CoefficientFunction>,
+    source: Option<&'a CoefficientFunction>,
+    /// 1/2 for the Crank-Nicolson and 1 for the backward Euler method
+    implicit_part: f64,
+    scheme: FiniteDifferenceScheme,
+    options: &'a ImplicitOptions,
+}
+
+impl Stepper<'_> {
+    fn solve(&self, time_range: [f64; 2], initial: &InitialCondition) -> PDEResult<ImplicitResult> {
         let start_time = Instant::now();
-
-        // Generate spatial grid
-        let x_grid = self.domain.grid(0)?;
-        let nx = x_grid.len();
-        let dx = self.domain.grid_spacing(0)?;
-
-        // Time step
-        let dt = self.options.dt.unwrap_or(0.01);
-
-        // Calculate number of time steps
-        let t_start = self.time_range[0];
-        let t_end = self.time_range[1];
-        let num_steps = ((t_end - t_start) / dt).ceil() as usize;
-
-        // Initialize time array
-        let mut t_values = Vec::with_capacity(num_steps + 1);
-        t_values.push(t_start);
-
-        // Initialize solution arrays
-        let mut u_current = Array1::zeros(nx);
-
-        // Apply initial condition
-        for (i, &x) in x_grid.iter().enumerate() {
-            u_current[i] = (self.initial_condition)(x);
-        }
-
-        // Apply Dirichlet boundary conditions to initial condition
-        apply_dirichlet_conditions_to_initial_1d(&mut u_current, &self.boundary_conditions);
-
-        // Store solutions
-        let save_every = self.options.save_every.unwrap_or(1);
-        let mut solutions = Vec::with_capacity((num_steps + 1) / save_every + 1);
-        solutions.push(
-            u_current
-                .clone()
-                .into_shape_with_order((nx, 1))
-                .expect("Operation failed"),
-        );
-
-        // Initialize coefficient matrix for Backward Euler method
-        let mut a_matrix = Array2::zeros((nx, nx));
-
-        // Track solver statistics
+        let (num_steps, dt) = time_steps(time_range, self.options.dt.unwrap_or(0.01))?;
+        let save_every = self.options.save_every.unwrap_or(1).max(1);
+        let line = &self.line;
+        let mut u: Vec<f64> = (0..line.len())
+            .map(|i| line.fixed(i).unwrap_or_else(|| initial(line.points[i])))
+            .collect();
+        let column = |u: &[f64]| Array2::from_shape_fn((u.len(), 1), |(i, _)| u[i]);
+        let (mut times, mut solutions) = (vec![time_range[0]], vec![column(&u)]);
         let mut num_linear_solves = 0;
-
-        // Time-stepping loop
-        for step in 0..num_steps {
-            let t_current = t_start + step as f64 * dt;
-            let t_next = t_current + dt;
-
-            // Set up coefficient matrix based on PDE terms and boundary conditions
-            self.setup_coefficient_matrix(
-                &mut a_matrix,
-                &x_grid,
-                dx,
-                dt,
-                t_next, // Use t_{n+1} for fully implicit scheme
-            );
-
-            // Right-hand side vector is just the current solution
-            let rhs = u_current.clone();
-
-            // Solve the linear system: A * u_{n+1} = u_n
-            let u_next = self.solve_linear_system(&a_matrix, &rhs.view())?;
-            num_linear_solves += 1;
-
-            // Update current solution and time
-            u_current = u_next;
-            t_values.push(t_next);
-
-            // Save solution if needed
-            if (step + 1) % save_every == 0 || step == num_steps - 1 {
-                solutions.push(
-                    u_current
-                        .clone()
-                        .into_shape_with_order((nx, 1))
-                        .expect("Operation failed"),
-                );
+        for step in 1..=num_steps {
+            let before = time_range[0] + (step - 1) as f64 * dt;
+            let t = if step == num_steps {
+                time_range[1]
+            } else {
+                time_range[0] + step as f64 * dt
+            };
+            let (next, solves) = self.step(&u, before, t, dt)?;
+            u = next;
+            num_linear_solves += solves;
+            if step % save_every == 0 || step == num_steps {
+                times.push(t);
+                solutions.push(column(&u));
             }
-
-            // Print progress if verbose
-            if self.options.verbose && (step + 1) % 10 == 0 {
-                println!(
-                    "Step {}/{} completed, t = {:.4}",
-                    step + 1,
-                    num_steps,
-                    t_next
-                );
+            if self.options.verbose && step % 10 == 0 {
+                println!("Step {step}/{num_steps} completed, t = {t:.4}");
             }
         }
-
-        // Convert time values to Array1
-        let t_array = Array1::from_vec(t_values);
-
-        // Compute solution time
-        let computation_time = start_time.elapsed().as_secs_f64();
-
-        // Create result
-        let info = Some(format!(
-            "Time steps: {num_steps}, Linear system solves: {num_linear_solves}"
-        ));
-
         Ok(ImplicitResult {
-            t: t_array,
+            t: times.into(),
             u: solutions,
-            info,
-            computation_time,
+            info: Some(format!(
+                "Time steps: {num_steps}, Linear system solves: {num_linear_solves}"
+            )),
+            computation_time: start_time.elapsed().as_secs_f64(),
             num_steps,
             num_linear_solves,
         })
     }
 
-    /// Set up coefficient matrix for the Backward Euler method
-    fn setup_coefficient_matrix(
-        &self,
-        a_matrix: &mut Array2<f64>,
-        x_grid: &Array1<f64>,
-        dx: f64,
-        dt: f64,
-        t: f64,
-    ) {
-        let nx = x_grid.len();
+    fn coefficients(&self, i: usize, t: f64, u: f64) -> [f64; 2] {
+        let x = self.line.points[i];
+        [
+            (self.diffusion)(x, t, u),
+            self.speed.map_or(0.0, |v| v(x, t, u)),
+        ]
+    }
 
-        // Clear _matrix
-        a_matrix.fill(0.0);
+    /// Central differences let the solution oscillate where the advection dominates. That only
+    /// matters for the backward Euler method, which has the order one anyway.
+    fn is_upwind(&self, [diffusion, speed]: [f64; 2]) -> bool {
+        self.scheme == FiniteDifferenceScheme::Upwind
+            || self.implicit_part == 1.0 && speed.abs() * self.line.spacing > 2.0 * diffusion.abs()
+    }
 
-        // Set up implicit _matrix for interior points
-        for i in 1..nx - 1 {
-            let x = x_grid[i];
-            let u_val = 0.0; // Used for linearization around previous state if needed
-
-            // Diffusion coefficient at the current point
-            let d = (self.diffusion_coeff)(x, t, u_val);
-
-            // Backward Euler coefficients for diffusion term
-            let r = d * dt / (dx * dx);
-
-            // Coefficient _matrix for implicit scheme
-            a_matrix[[i, i - 1]] = -r; // Coefficient for u_{i-1}^{n+1}
-            a_matrix[[i, i]] = 1.0 + 2.0 * r; // Coefficient for u_{i}^{n+1}
-            a_matrix[[i, i + 1]] = -r; // Coefficient for u_{i+1}^{n+1}
-
-            // Add advection term if present
-            if let Some(advection) = &self.advection_coeff {
-                let v = advection(x, t, u_val);
-
-                // Coefficient for advection term (upwind for stability)
-                if v > 0.0 {
-                    // Use backward difference for positive velocity
-                    let c = v * dt / dx;
-                    a_matrix[[i, i]] += c;
-                    a_matrix[[i, i - 1]] -= c;
+    /// The solution after a time step and the number of linear systems
+    fn step(&self, u: &[f64], before: f64, t: f64, dt: f64) -> PDEResult<(Vec<f64>, usize)> {
+        let line = &self.line;
+        let (now, explicit) = (self.implicit_part * dt, (1.0 - self.implicit_part) * dt);
+        let known: Vec<f64> = (0..u.len())
+            .map(|i| {
+                if explicit == 0.0 || line.fixed(i).is_some() {
+                    return u[i];
+                }
+                let [diffusion, speed] = self.coefficients(i, before, u[i]);
+                // What upwind differences add to the central ones acts like diffusion.
+                let extra = if self.is_upwind([diffusion, speed]) {
+                    speed.abs() * line.spacing / 2.0
                 } else {
-                    // Use forward difference for negative velocity
-                    let c = -v * dt / dx;
-                    a_matrix[[i, i]] += c;
-                    a_matrix[[i, i + 1]] -= c;
+                    0.0
+                };
+                let source = self.source.map_or(0.0, |f| f(line.points[i], before, u[i]));
+                let rate = line.transport(i, diffusion + extra, speed, |j| u[j]) + source;
+                u[i] + explicit * rate
+            })
+            .collect();
+
+        // Newton's method for the source term; the coefficients are those of the last iterate.
+        let mut guess = u.to_vec();
+        for iteration in 1..=self.options.max_iterations.max(2) {
+            let mut system = LineSystem::new(line);
+            for i in 0..u.len() {
+                if let Some(value) = line.fixed(i) {
+                    system.fix(i, value);
+                    continue;
                 }
+                let at = guess[i];
+                let coefficients = self.coefficients(i, t, at);
+                let (source, slope) = self.source.map_or((0.0, 0.0), |f| {
+                    let x = line.points[i];
+                    let change = (at + f64::EPSILON.sqrt() * at.abs().max(1.0)) - at;
+                    let source = f(x, t, at);
+                    (source, (f(x, t, at + change) - source) / change)
+                });
+                system.implicit(
+                    line,
+                    i,
+                    now,
+                    coefficients,
+                    self.is_upwind(coefficients),
+                    -now * slope,
+                    known[i] + now * (source - slope * at),
+                );
             }
-
-            // Add reaction term if present
-            if let Some(reaction) = &self.reaction_term {
-                // For linear reaction terms of the form R(u) = ku
-                // For nonlinear terms, would need to linearize around previous state
-                let k = reaction(x, t, u_val);
-
-                // Coefficient for reaction term
-                let s = k * dt;
-                a_matrix[[i, i]] += s; // Additional term for u_{i}^{n+1}
-            }
-        }
-
-        // Apply boundary conditions
-        for bc in &self.boundary_conditions {
-            match bc.location {
-                BoundaryLocation::Lower => {
-                    // Apply boundary condition at x[0]
-                    match bc.bc_type {
-                        BoundaryConditionType::Dirichlet => {
-                            // u(a, t) = bc.value
-                            // Replace the equation with u_0^{n+1} = bc.value
-                            for j in 0..nx {
-                                a_matrix[[0, j]] = 0.0;
-                            }
-                            a_matrix[[0, 0]] = 1.0;
-
-                            // Right-hand side will have the boundary value
-                            // For Backward Euler, we directly modify the solution vector
-                            // to enforce the boundary condition
-                        }
-                        BoundaryConditionType::Neumann => {
-                            // du/dx(a, t) = bc.value
-                            // Use second-order one-sided difference:
-                            // (-3u_0 + 4u_1 - u_2)/(2dx) = bc.value
-
-                            for j in 0..nx {
-                                a_matrix[[0, j]] = 0.0;
-                            }
-
-                            a_matrix[[0, 0]] = -3.0;
-                            a_matrix[[0, 1]] = 4.0;
-                            a_matrix[[0, 2]] = -1.0;
-
-                            // Right-hand side will have the boundary value scaled by 2*dx
-                            // For Backward Euler, we directly modify the solution vector
-                        }
-                        BoundaryConditionType::Robin => {
-                            // a*u + b*du/dx = c
-                            if let Some([a_val, b_val, c_val]) = bc.coefficients {
-                                // Use second-order one-sided difference for the derivative:
-                                // (-3u_0 + 4u_1 - u_2)/(2dx)
-
-                                for j in 0..nx {
-                                    a_matrix[[0, j]] = 0.0;
-                                }
-
-                                a_matrix[[0, 0]] = a_val - 3.0 * b_val / (2.0 * dx);
-                                a_matrix[[0, 1]] = 4.0 * b_val / (2.0 * dx);
-                                a_matrix[[0, 2]] = -b_val / (2.0 * dx);
-
-                                // Right-hand side will have the boundary value c
-                                // For Backward Euler, we directly modify the solution vector
-                            }
-                        }
-                        BoundaryConditionType::Periodic => {
-                            // For periodic BCs, special handling at both boundaries together is needed
-                            // (see below)
-                        }
-                    }
-                }
-                BoundaryLocation::Upper => {
-                    // Apply boundary condition at x[nx-1]
-                    let i = nx - 1;
-
-                    match bc.bc_type {
-                        BoundaryConditionType::Dirichlet => {
-                            // u(b, t) = bc.value
-                            // Replace the equation with u_{nx-1}^{n+1} = bc.value
-                            for j in 0..nx {
-                                a_matrix[[i, j]] = 0.0;
-                            }
-                            a_matrix[[i, i]] = 1.0;
-
-                            // Right-hand side will have the boundary value
-                            // For Backward Euler, we directly modify the solution vector
-                        }
-                        BoundaryConditionType::Neumann => {
-                            // du/dx(b, t) = bc.value
-                            // Use second-order one-sided difference:
-                            // (3u_{nx-1} - 4u_{nx-2} + u_{nx-3})/(2dx) = bc.value
-
-                            for j in 0..nx {
-                                a_matrix[[i, j]] = 0.0;
-                            }
-
-                            a_matrix[[i, i]] = 3.0;
-                            a_matrix[[i, i - 1]] = -4.0;
-                            a_matrix[[i, i - 2]] = 1.0;
-
-                            // Right-hand side will have the boundary value scaled by 2*dx
-                            // For Backward Euler, we directly modify the solution vector
-                        }
-                        BoundaryConditionType::Robin => {
-                            // a*u + b*du/dx = c
-                            if let Some([a_val, b_val, c_val]) = bc.coefficients {
-                                // Use second-order one-sided difference for the derivative:
-                                // (3u_{nx-1} - 4u_{nx-2} + u_{nx-3})/(2dx)
-
-                                for j in 0..nx {
-                                    a_matrix[[i, j]] = 0.0;
-                                }
-
-                                a_matrix[[i, i]] = a_val + 3.0 * b_val / (2.0 * dx);
-                                a_matrix[[i, i - 1]] = -4.0 * b_val / (2.0 * dx);
-                                a_matrix[[i, i - 2]] = b_val / (2.0 * dx);
-
-                                // Right-hand side will have the boundary value c
-                                // For Backward Euler, we directly modify the solution vector
-                            }
-                        }
-                        BoundaryConditionType::Periodic => {
-                            // Handle periodic boundary conditions
-                            // We need to make u_0 = u_{nx-1} and ensure the fluxes match at the boundaries
-
-                            // First, clear the boundary rows
-                            for j in 0..nx {
-                                a_matrix[[0, j]] = 0.0;
-                                a_matrix[[i, j]] = 0.0;
-                            }
-
-                            // For the lower boundary (i=0), set up equation connecting to upper boundary
-                            // Use periodic stencil for diffusion
-                            let x = x_grid[0];
-                            let u_val = 0.0; // Used for linearization if needed
-                            let d = (self.diffusion_coeff)(x, t, u_val);
-                            let r = d * dt / (dx * dx);
-
-                            a_matrix[[0, i]] = -r; // Coefficient for u_{nx-1}^{n+1}
-                            a_matrix[[0, 0]] = 1.0 + 2.0 * r; // Coefficient for u_{0}^{n+1}
-                            a_matrix[[0, 1]] = -r; // Coefficient for u_{1}^{n+1}
-
-                            // For the upper boundary (i=nx-1), set up equation connecting to lower boundary
-                            let x = x_grid[i];
-                            let d = (self.diffusion_coeff)(x, t, u_val);
-                            let r = d * dt / (dx * dx);
-
-                            a_matrix[[i, i - 1]] = -r; // Coefficient for u_{nx-2}^{n+1}
-                            a_matrix[[i, i]] = 1.0 + 2.0 * r; // Coefficient for u_{nx-1}^{n+1}
-                            a_matrix[[i, 0]] = -r; // Coefficient for u_{0}^{n+1}
-
-                            // Add advection term if present
-                            if let Some(advection) = &self.advection_coeff {
-                                // Lower boundary
-                                let v = advection(x_grid[0], t, u_val);
-
-                                if v > 0.0 {
-                                    // Use backward difference for positive velocity
-                                    let c = v * dt / dx;
-                                    a_matrix[[0, 0]] += c;
-                                    a_matrix[[0, i]] -= c;
-                                } else {
-                                    // Use forward difference for negative velocity
-                                    let c = -v * dt / dx;
-                                    a_matrix[[0, 0]] += c;
-                                    a_matrix[[0, 1]] -= c;
-                                }
-
-                                // Upper boundary
-                                let v = advection(x_grid[i], t, u_val);
-
-                                if v > 0.0 {
-                                    // Use backward difference for positive velocity
-                                    let c = v * dt / dx;
-                                    a_matrix[[i, i]] += c;
-                                    a_matrix[[i, i - 1]] -= c;
-                                } else {
-                                    // Use forward difference for negative velocity
-                                    let c = -v * dt / dx;
-                                    a_matrix[[i, i]] += c;
-                                    a_matrix[[i, 0]] -= c;
-                                }
-                            }
-                        }
-                    }
-                }
+            let next = system.solve()?;
+            let size = next.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let change = next
+                .iter()
+                .zip(&guess)
+                .fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+            guess = next;
+            if change <= (self.options.tolerance * 1e-3).max(1e-14) * size {
+                return Ok((guess, iteration));
             }
         }
-
-        // Special handling for Dirichlet boundary conditions
-        // For Backward Euler, we need to modify the RHS vector with the boundary values
-        // This is done in the solve method when applying the boundary conditions to the solution
-    }
-
-    /// Solve the linear system Ax = b
-    fn solve_linear_system(&self, a: &Array2<f64>, b: &ArrayView1<f64>) -> PDEResult<Array1<f64>> {
-        let n = b.len();
-
-        // Simple tridiagonal solver for Backward Euler matrices
-        // For a general solver, use a specialized linear algebra library
-
-        // Check if the matrix is tridiagonal
-        let is_tridiagonal = a
-            .indexed_iter()
-            .filter(|((i, j), &val)| val != 0.0 && (*i as isize - *j as isize).abs() > 1)
-            .count()
-            == 0;
-
-        if is_tridiagonal {
-            // Extract the tridiagonal elements
-            let mut lower = Array1::zeros(n - 1);
-            let mut diagonal = Array1::zeros(n);
-            let mut upper = Array1::zeros(n - 1);
-
-            for i in 0..n {
-                diagonal[i] = a[[i, i]];
-                if i < n - 1 {
-                    upper[i] = a[[i, i + 1]];
-                }
-                if i > 0 {
-                    lower[i - 1] = a[[i, i - 1]];
-                }
-            }
-
-            // Solve tridiagonal system using Thomas algorithm
-            let mut solution = Array1::zeros(n);
-            let mut temp_diag = diagonal.clone();
-            let mut temp_rhs = b.to_owned();
-
-            // Forward sweep
-            for i in 1..n {
-                let w = lower[i - 1] / temp_diag[i - 1];
-                temp_diag[i] -= w * upper[i - 1];
-                temp_rhs[i] -= w * temp_rhs[i - 1];
-            }
-
-            // Backward sweep
-            solution[n - 1] = temp_rhs[n - 1] / temp_diag[n - 1];
-            for i in (0..n - 1).rev() {
-                solution[i] = (temp_rhs[i] - upper[i] * solution[i + 1]) / temp_diag[i];
-            }
-
-            // Apply Dirichlet boundary conditions directly
-            for bc in &self.boundary_conditions {
-                if bc.bc_type == BoundaryConditionType::Dirichlet {
-                    match bc.location {
-                        BoundaryLocation::Lower => solution[0] = bc.value,
-                        BoundaryLocation::Upper => solution[n - 1] = bc.value,
-                    }
-                }
-            }
-
-            Ok(solution)
-        } else {
-            // General case: Gaussian elimination with partial pivoting
-            // For a real implementation, use a specialized linear algebra library
-
-            // Create copies of A and b
-            let mut a_copy = a.clone();
-            let mut b_copy = b.to_owned();
-
-            // Forward elimination
-            for i in 0..n {
-                // Find pivot
-                let mut max_val = a_copy[[i, i]].abs();
-                let mut max_row = i;
-
-                for k in i + 1..n {
-                    if a_copy[[k, i]].abs() > max_val {
-                        max_val = a_copy[[k, i]].abs();
-                        max_row = k;
-                    }
-                }
-
-                // Check if matrix is singular
-                if max_val < 1e-10 {
-                    return Err(PDEError::Other(
-                        "Matrix is singular or nearly singular".to_string(),
-                    ));
-                }
-
-                // Swap rows if necessary
-                if max_row != i {
-                    for j in i..n {
-                        let temp = a_copy[[i, j]];
-                        a_copy[[i, j]] = a_copy[[max_row, j]];
-                        a_copy[[max_row, j]] = temp;
-                    }
-
-                    let temp = b_copy[i];
-                    b_copy[i] = b_copy[max_row];
-                    b_copy[max_row] = temp;
-                }
-
-                // Eliminate below
-                for k in i + 1..n {
-                    let factor = a_copy[[k, i]] / a_copy[[i, i]];
-
-                    for j in i..n {
-                        a_copy[[k, j]] -= factor * a_copy[[i, j]];
-                    }
-
-                    b_copy[k] -= factor * b_copy[i];
-                }
-            }
-
-            // Back substitution
-            let mut x = Array1::zeros(n);
-            for i in (0..n).rev() {
-                let mut sum = 0.0;
-                for j in i + 1..n {
-                    sum += a_copy[[i, j]] * x[j];
-                }
-
-                x[i] = (b_copy[i] - sum) / a_copy[[i, i]];
-            }
-
-            // Apply Dirichlet boundary conditions directly
-            for bc in &self.boundary_conditions {
-                if bc.bc_type == BoundaryConditionType::Dirichlet {
-                    match bc.location {
-                        BoundaryLocation::Lower => x[0] = bc.value,
-                        BoundaryLocation::Upper => x[n - 1] = bc.value,
-                    }
-                }
-            }
-
-            Ok(x)
-        }
-    }
-}
-
-/// Helper function to apply Dirichlet boundary conditions to initial condition
-#[allow(dead_code)]
-fn apply_dirichlet_conditions_to_initial_1d(
-    u0: &mut Array1<f64>,
-    boundary_conditions: &[BoundaryCondition<f64>],
-) {
-    let nx = u0.len();
-
-    for bc in boundary_conditions {
-        if bc.bc_type == BoundaryConditionType::Dirichlet {
-            match bc.location {
-                BoundaryLocation::Lower => {
-                    // Lower boundary (x = x[0])
-                    u0[0] = bc.value;
-                }
-                BoundaryLocation::Upper => {
-                    // Upper boundary (x = x[nx-1])
-                    u0[nx - 1] = bc.value;
-                }
-            }
-        }
+        Err(PDEError::ComputationError(format!(
+            "The equations of the time step to t = {t} were not solved within {} iterations; try \
+             a shorter step",
+            self.options.max_iterations.max(2)
+        )))
     }
 }
 

@@ -268,8 +268,7 @@ fn try_explicit_method(
         boundary_conditions.to_vec(),
         Some(mol_options),
     )?
-    // This solver adds the term `b ∂u/∂x` to the right-hand side, so that b = -v
-    .with_advection(move |x, t, u| -advection_coeff(x, t, u))
+    .with_advection(advection_coeff)
     .with_reaction(reaction_term);
 
     let result = mol_solver.solve()?;

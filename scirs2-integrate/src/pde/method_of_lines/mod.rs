@@ -27,8 +27,9 @@ use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::ode::{solve_ivp, ODEMethod, ODEOptions};
+use crate::ode::{solve_ivp, ODEMethod, ODEOptions, ODEResult};
 use crate::pde::finite_difference::FiniteDifferenceScheme;
+use crate::pde::grid_line::{Coefficient, Equation, Line};
 use crate::pde::{BoundaryCondition, Domain, PDEError, PDEResult, PDESolution, PDESolverInfo};
 
 /// Type alias for 1D coefficient function taking (x, t, u) and returning a value
@@ -46,7 +47,7 @@ pub struct MOLOptions {
     /// Relative tolerance for the ODE solver
     pub rtol: f64,
 
-    /// Maximum number of ODE steps
+    /// Maximum number of ODE steps (a million if not given)
     pub max_steps: Option<usize>,
 
     /// Print detailed progress information
@@ -82,7 +83,7 @@ pub struct MOLResult {
 
 /// Method of Lines solver for 1D parabolic PDEs (e.g., heat equation)
 ///
-/// Solves equations of the form: u/t = �(ab(x, t, u) u/x) + f(x, t, u)
+/// Solves equations of the form: ∂u/∂t + v(x, t, u) ∂u/∂x = D(x, t, u) ∂²u/∂x² + f(x, t, u)
 #[derive(Clone)]
 pub struct MOLParabolicSolver1D {
     /// Spatial domain
@@ -91,10 +92,10 @@ pub struct MOLParabolicSolver1D {
     /// Time range [t_start, t_end]
     time_range: [f64; 2],
 
-    /// Diffusion coefficient function a(x, t, u) for �u/x�
+    /// Diffusion coefficient function D(x, t, u) for ∂²u/∂x²
     diffusion_coeff: CoeffFn1D,
 
-    /// Advection coefficient function b(x, t, u) for u/x
+    /// Speed v(x, t, u) of the advection
     advection_coeff: Option<CoeffFn1D>,
 
     /// Reaction term function f(x, t, u)
@@ -171,7 +172,8 @@ impl MOLParabolicSolver1D {
         })
     }
 
-    /// Add an advection term to the PDE
+    /// Add the advection term `v ∂u/∂x` on the side of `∂u/∂t`: a positive `v` moves the solution
+    /// toward larger `x`.
     pub fn with_advection(
         mut self,
         advection_coeff: impl Fn(f64, f64, f64) -> f64 + Send + Sync + 'static,
@@ -190,6 +192,8 @@ impl MOLParabolicSolver1D {
     }
 
     /// Set the finite difference scheme for spatial discretization
+    ///
+    /// Without effect: the differences are always central.
     pub fn with_fd_scheme(mut self, scheme: FiniteDifferenceScheme) -> Self {
         self.fd_scheme = scheme;
         self
@@ -198,318 +202,68 @@ impl MOLParabolicSolver1D {
     /// Solve the PDE
     pub fn solve(&self) -> PDEResult<MOLResult> {
         let start_time = Instant::now();
-
-        // Generate spatial grid
-        let x_grid = self.domain.grid(0)?;
-        let nx = x_grid.len();
-        let dx = self.domain.grid_spacing(0)?;
-
-        // Create initial condition vector
-        let mut u0 = Array1::zeros(nx);
-        for (i, &x) in x_grid.iter().enumerate() {
-            u0[i] = (self.initial_condition)(x);
-        }
-
-        // Extract data before moving self
-        let _fd_scheme = self.fd_scheme;
-        let x_grid = x_grid.clone();
-        let time_range = self.time_range;
-        let boundary_conditions = self.boundary_conditions.clone();
-
-        // Extract options before moving self
-        let ode_options = ODEOptions {
-            method: self.options.ode_method,
-            rtol: self.options.rtol,
-            atol: self.options.atol,
-            max_steps: self.options.max_steps.unwrap_or(500),
-            h0: None,
-            max_step: None,
-            min_step: None,
-            dense_output: true,
-            max_order: None,
-            jac: None,
-            use_banded_jacobian: false,
-            ml: None,
-            mu: None,
-            mass_matrix: None,
-            jacobian_strategy: None,
+        let equation = Equation {
+            lines: vec![Line::new(&self.domain, 0, &self.boundary_conditions)?],
+            diffusion: vec![Box::new(|[x, ..], t, u| (self.diffusion_coeff)(x, t, u))],
+            speed: self
+                .advection_coeff
+                .iter()
+                .map(|v| -> Coefficient { Box::new(move |[x, ..], t, u| v(x, t, u)) })
+                .collect(),
+            source: self
+                .reaction_term
+                .as_ref()
+                .map(|f| -> Coefficient { Box::new(move |[x, ..], t, u| f(x, t, u)) }),
         };
-
-        // Move self into closure
-        let solver = self;
-
-        // Construct the ODE function that represents the PDE after spatial discretization
-        let ode_func = move |t: f64, u: ArrayView1<f64>| -> Array1<f64> {
-            let mut dudt = Array1::zeros(nx);
-
-            // Apply finite difference approximations for interior points
-            for i in 1..nx - 1 {
-                let x = x_grid[i];
-                let u_i = u[i];
-
-                // Second derivative term (diffusion)
-                let d2u_dx2 = (u[i + 1] - 2.0 * u[i] + u[i - 1]) / (dx * dx);
-                let diffusion_term = (solver.diffusion_coeff)(x, t, u_i) * d2u_dx2;
-
-                // First derivative term (advection)
-                let advection_term = if let Some(advection) = &solver.advection_coeff {
-                    let du_dx = (u[i + 1] - u[i - 1]) / (2.0 * dx);
-                    advection(x, t, u_i) * du_dx
-                } else {
-                    0.0
-                };
-
-                // Reaction term
-                let reaction_term = if let Some(reaction) = &solver.reaction_term {
-                    reaction(x, t, u_i)
-                } else {
-                    0.0
-                };
-
-                dudt[i] = diffusion_term + advection_term + reaction_term;
-            }
-
-            // Apply boundary conditions
-            for bc in &solver.boundary_conditions {
-                match bc.location {
-                    crate::pde::BoundaryLocation::Lower => {
-                        // Apply boundary condition at x[0]
-                        match bc.bc_type {
-                            crate::pde::BoundaryConditionType::Dirichlet => {
-                                // Fixed value: u(x_0, t) = bc.value
-                                // For Dirichlet, we set dudt[0] = 0 to maintain the fixed value
-                                dudt[0] = 0.0;
-                            }
-                            crate::pde::BoundaryConditionType::Neumann => {
-                                // Fixed gradient: u/x|_{x_0} = bc.value
-                                // Use one-sided difference to approximate second derivative
-                                let du_dx = bc.value; // Given Neumann value
-                                let u_ghost = u[0] - dx * du_dx; // Ghost point value
-
-                                // Now use central difference for diffusion term
-                                let d2u_dx2 = (u[1] - 2.0 * u[0] + u_ghost) / (dx * dx);
-                                let diffusion_term =
-                                    (solver.diffusion_coeff)(x_grid[0], t, u[0]) * d2u_dx2;
-
-                                // Other terms
-                                let advection_term =
-                                    if let Some(advection) = &solver.advection_coeff {
-                                        let du_dx_forward = (u[1] - u[0]) / dx;
-                                        advection(x_grid[0], t, u[0]) * du_dx_forward
-                                    } else {
-                                        0.0
-                                    };
-
-                                let reaction_term = if let Some(reaction) = &solver.reaction_term {
-                                    reaction(x_grid[0], t, u[0])
-                                } else {
-                                    0.0
-                                };
-
-                                dudt[0] = diffusion_term + advection_term + reaction_term;
-                            }
-                            crate::pde::BoundaryConditionType::Robin => {
-                                // Robin boundary condition: a*u + b*du/dx = c
-                                if let Some([a, b, c]) = bc.coefficients {
-                                    // Solve for ghost point value using Robin condition
-                                    let du_dx = (c - a * u[0]) / b;
-                                    let u_ghost = u[0] - dx * du_dx;
-
-                                    // Use central difference with ghost point
-                                    let d2u_dx2 = (u[1] - 2.0 * u[0] + u_ghost) / (dx * dx);
-                                    let diffusion_term =
-                                        (solver.diffusion_coeff)(x_grid[0], t, u[0]) * d2u_dx2;
-
-                                    // Other terms
-                                    let advection_term =
-                                        if let Some(advection) = &solver.advection_coeff {
-                                            let du_dx_forward = (u[1] - u[0]) / dx;
-                                            advection(x_grid[0], t, u[0]) * du_dx_forward
-                                        } else {
-                                            0.0
-                                        };
-
-                                    let reaction_term =
-                                        if let Some(reaction) = &solver.reaction_term {
-                                            reaction(x_grid[0], t, u[0])
-                                        } else {
-                                            0.0
-                                        };
-
-                                    dudt[0] = diffusion_term + advection_term + reaction_term;
-                                }
-                            }
-                            crate::pde::BoundaryConditionType::Periodic => {
-                                // Periodic boundary: u(x_0, t) = u(x_n, t)
-                                // Use values from the other end of the domain
-                                let d2u_dx2 = (u[1] - 2.0 * u[0] + u[nx - 1]) / (dx * dx);
-                                let diffusion_term =
-                                    (solver.diffusion_coeff)(x_grid[0], t, u[0]) * d2u_dx2;
-
-                                // Other terms
-                                let advection_term =
-                                    if let Some(advection) = &solver.advection_coeff {
-                                        let du_dx = (u[1] - u[nx - 1]) / (2.0 * dx);
-                                        advection(x_grid[0], t, u[0]) * du_dx
-                                    } else {
-                                        0.0
-                                    };
-
-                                let reaction_term = if let Some(reaction) = &solver.reaction_term {
-                                    reaction(x_grid[0], t, u[0])
-                                } else {
-                                    0.0
-                                };
-
-                                dudt[0] = diffusion_term + advection_term + reaction_term;
-                            }
-                        }
-                    }
-                    crate::pde::BoundaryLocation::Upper => {
-                        // Apply boundary condition at x[nx-1]
-                        match bc.bc_type {
-                            crate::pde::BoundaryConditionType::Dirichlet => {
-                                // Fixed value: u(x_n, t) = bc.value
-                                // For Dirichlet, we set dudt[nx-1] = 0 to maintain the fixed value
-                                dudt[nx - 1] = 0.0;
-                            }
-                            crate::pde::BoundaryConditionType::Neumann => {
-                                // Fixed gradient: u/x|_{x_n} = bc.value
-                                // Use one-sided difference to approximate second derivative
-                                let du_dx = bc.value; // Given Neumann value
-                                let u_ghost = u[nx - 1] + dx * du_dx; // Ghost point value
-
-                                // Now use central difference for diffusion term
-                                let d2u_dx2 = (u_ghost - 2.0 * u[nx - 1] + u[nx - 2]) / (dx * dx);
-                                let diffusion_term =
-                                    (solver.diffusion_coeff)(x_grid[nx - 1], t, u[nx - 1])
-                                        * d2u_dx2;
-
-                                // Other terms
-                                let advection_term =
-                                    if let Some(advection) = &solver.advection_coeff {
-                                        let du_dx_backward = (u[nx - 1] - u[nx - 2]) / dx;
-                                        advection(x_grid[nx - 1], t, u[nx - 1]) * du_dx_backward
-                                    } else {
-                                        0.0
-                                    };
-
-                                let reaction_term = if let Some(reaction) = &solver.reaction_term {
-                                    reaction(x_grid[nx - 1], t, u[nx - 1])
-                                } else {
-                                    0.0
-                                };
-
-                                dudt[nx - 1] = diffusion_term + advection_term + reaction_term;
-                            }
-                            crate::pde::BoundaryConditionType::Robin => {
-                                // Robin boundary condition: a*u + b*du/dx = c
-                                if let Some([a, b, c]) = bc.coefficients {
-                                    // Solve for ghost point value using Robin condition
-                                    let du_dx = (c - a * u[nx - 1]) / b;
-                                    let u_ghost = u[nx - 1] + dx * du_dx;
-
-                                    // Use central difference with ghost point
-                                    let d2u_dx2 =
-                                        (u_ghost - 2.0 * u[nx - 1] + u[nx - 2]) / (dx * dx);
-                                    let diffusion_term =
-                                        (solver.diffusion_coeff)(x_grid[nx - 1], t, u[nx - 1])
-                                            * d2u_dx2;
-
-                                    // Other terms
-                                    let advection_term =
-                                        if let Some(advection) = &solver.advection_coeff {
-                                            let du_dx_backward = (u[nx - 1] - u[nx - 2]) / dx;
-                                            advection(x_grid[nx - 1], t, u[nx - 1]) * du_dx_backward
-                                        } else {
-                                            0.0
-                                        };
-
-                                    let reaction_term =
-                                        if let Some(reaction) = &solver.reaction_term {
-                                            reaction(x_grid[nx - 1], t, u[nx - 1])
-                                        } else {
-                                            0.0
-                                        };
-
-                                    dudt[nx - 1] = diffusion_term + advection_term + reaction_term;
-                                }
-                            }
-                            crate::pde::BoundaryConditionType::Periodic => {
-                                // Periodic boundary: u(x_n, t) = u(x_0, t)
-                                // Use values from the other end of the domain
-                                let d2u_dx2 = (u[0] - 2.0 * u[nx - 1] + u[nx - 2]) / (dx * dx);
-                                let diffusion_term =
-                                    (solver.diffusion_coeff)(x_grid[nx - 1], t, u[nx - 1])
-                                        * d2u_dx2;
-
-                                // Other terms
-                                let advection_term =
-                                    if let Some(advection) = &solver.advection_coeff {
-                                        let du_dx = (u[0] - u[nx - 2]) / (2.0 * dx);
-                                        advection(x_grid[nx - 1], t, u[nx - 1]) * du_dx
-                                    } else {
-                                        0.0
-                                    };
-
-                                let reaction_term = if let Some(reaction) = &solver.reaction_term {
-                                    reaction(x_grid[nx - 1], t, u[nx - 1])
-                                } else {
-                                    0.0
-                                };
-
-                                dudt[nx - 1] = diffusion_term + advection_term + reaction_term;
-                            }
-                        }
-                    }
-                }
-            }
-
-            dudt
-        };
-
-        // Set up ODE solver options
-        let ode_options = ode_options;
-
-        // Apply Dirichlet boundary conditions to initial condition
-        for bc in &boundary_conditions {
-            if bc.bc_type == crate::pde::BoundaryConditionType::Dirichlet {
-                match bc.location {
-                    crate::pde::BoundaryLocation::Lower => u0[0] = bc.value,
-                    crate::pde::BoundaryLocation::Upper => u0[nx - 1] = bc.value,
-                }
-            }
-        }
-
-        // Solve the ODE system
-        let ode_result = solve_ivp(ode_func, time_range, u0, Some(ode_options))?;
-
-        // Extract results
-        let computation_time = start_time.elapsed().as_secs_f64();
-
-        // Reshape the ODE result to match the spatial grid
-        let t = ode_result.t.clone();
-        let mut u = Vec::new();
-
-        // Create a single 2D array with dimensions [time, space]
-        let u_2d =
-            Array2::from_shape_vec((t.len(), nx), ode_result.y.into_iter().flatten().collect())
-                .map_err(|e| PDEError::Other(format!("Error reshaping result: {e}")))?;
-
-        u.push(u_2d);
-
-        let ode_info = Some(format!(
-            "ODE steps: {}, function evaluations: {}, successful steps: {}",
-            ode_result.n_steps, ode_result.n_eval, ode_result.n_accepted,
-        ));
-
+        let u0 = equation.initial(|[x, ..]| (self.initial_condition)(x));
+        let nx = u0.len();
+        let rate = |t: f64, u: &[f64]| equation.rate(t, u);
+        let (ode_result, ode_info) = integrate(&rate, self.time_range, u0, &self.options)?;
+        let u = Array2::from_shape_vec(
+            (ode_result.t.len(), nx),
+            ode_result.y.into_iter().flatten().collect(),
+        )
+        .map_err(|e| PDEError::Other(format!("Error reshaping result: {e}")))?;
         Ok(MOLResult {
             t: ode_result.t.into(),
-            u,
-            ode_info,
-            computation_time,
+            u: vec![u],
+            ode_info: Some(ode_info),
+            computation_time: start_time.elapsed().as_secs_f64(),
         })
     }
+}
+
+/// Solve the ODEs for the grid points
+pub(super) fn integrate(
+    rate: &dyn Fn(f64, &[f64]) -> Array1<f64>,
+    time_range: [f64; 2],
+    u0: Array1<f64>,
+    options: &MOLOptions,
+) -> PDEResult<(ODEResult<f64>, String)> {
+    let f = |t: f64, u: ArrayView1<f64>| match u.as_slice() {
+        Some(u) => rate(t, u),
+        None => rate(t, &u.to_vec()),
+    };
+    let ode_options = ODEOptions {
+        method: options.ode_method,
+        rtol: options.rtol,
+        atol: options.atol,
+        max_steps: options.max_steps.unwrap_or(1_000_000),
+        ..Default::default()
+    };
+    let result = solve_ivp(f, time_range, u0, Some(ode_options))?;
+    if !result.success {
+        let reason = result.message.unwrap_or_default();
+        let t = result.t.last().copied().unwrap_or(time_range[0]);
+        return Err(PDEError::MOLError(format!(
+            "The time integration ended at t = {t}: {reason}"
+        )));
+    }
+    let info = format!(
+        "ODE steps: {}, function evaluations: {}, successful steps: {}",
+        result.n_steps, result.n_eval, result.n_accepted,
+    );
+    Ok((result, info))
 }
 
 /// Convert a MOLResult to a PDESolution
