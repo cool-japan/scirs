@@ -117,7 +117,7 @@ macro_rules! eliminate {
                 let change = matrix[i][c] * rhs[c];
                 rhs[i] -= change;
             }
-            rhs[i] = rhs[i] / matrix[i][i];
+            rhs[i] /= matrix[i][i];
         }
     }};
 }
