@@ -5,12 +5,10 @@
 //! and comprehensive GPU memory management.
 
 use crate::error::{Error, Result};
-use scirs2_core::ndarray::{s, Array, Array1, Array2, ArrayD};
+use scirs2_core::ndarray::{s, Array, Array1, Array2, ArrayD, Axis};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
-use std::thread;
-use std::time::Duration;
 
 /// GPU device information
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,9 +238,8 @@ where
 
     /// Copy tensor to different device
     pub fn to_device(&self, target_device: u32, context: &GpuContext) -> Result<Self> {
-        let new_tensor = Self::new(self.shape.clone(), target_device, context)?;
-        // In a real implementation, this would perform a device-to-device copy.
-        Ok(new_tensor)
+        Self::new(self.shape.clone(), target_device, context)?;
+        Err(no_runtime("the copy of a tensor between devices"))
     }
 }
 
@@ -252,6 +249,13 @@ pub struct MultiGpuTrainer {
     #[allow(dead_code)]
     communication_backend: String,
     reduction_strategy: ReductionStrategy,
+}
+
+/// The error of every operation that only a linked GPU runtime could do
+fn no_runtime(operation: &str) -> Error {
+    Error::DeviceError(format!(
+        "{operation} is unavailable: no GPU runtime is linked. Use scirs2_core::gpu"
+    ))
 }
 
 /// Gradient reduction strategy for multi-GPU training
@@ -302,33 +306,7 @@ impl MultiGpuTrainer {
                 "Number of tensors must match number of devices".to_string(),
             ));
         }
-        match self.reduction_strategy {
-            ReductionStrategy::AllReduce => self.all_reduce_impl(tensors),
-            ReductionStrategy::ParameterServer => self.parameter_server_reduce(tensors),
-            ReductionStrategy::Hierarchical => self.hierarchical_reduce(tensors),
-        }
-    }
-
-    fn all_reduce_impl<T>(&self, _tensors: &mut [CudaTensor<T>]) -> Result<()>
-    where
-        T: Copy + Default + Send + Sync,
-    {
-        // All-reduce communication is performed by the linked GPU runtime
-        // (e.g. NCCL). Without a runtime, simulate the latency only.
-        thread::sleep(Duration::from_millis(1));
-        Ok(())
-    }
-
-    fn parameter_server_reduce<T>(&self, _tensors: &mut [CudaTensor<T>]) -> Result<()> {
-        // Parameter server reduction latency placeholder.
-        thread::sleep(Duration::from_millis(2));
-        Ok(())
-    }
-
-    fn hierarchical_reduce<T>(&self, _tensors: &mut [CudaTensor<T>]) -> Result<()> {
-        // Hierarchical reduction latency placeholder.
-        thread::sleep(Duration::from_millis(1));
-        Ok(())
+        Err(no_runtime("the reduction of tensors between devices"))
     }
 
     /// Get number of devices
@@ -526,7 +504,7 @@ impl NeuralOps {
             ));
         }
         // Assume channel-last format (NHWC) - last dimension is channels
-        if inputshape[inputshape.len() - 1] != channels {
+        if inputshape.last() != Some(&channels) {
             return Err(Error::DimensionMismatch(
                 "Channel dimension mismatch in batch normalization".to_string(),
             ));
@@ -540,7 +518,7 @@ impl NeuralOps {
             let channel_beta = beta[c];
             let std_dev = (channel_var + epsilon).sqrt();
             // Create a slice for the current channel across all other dimensions
-            let mut channel_slice = normalized.slice_mut(s![.., c]);
+            let mut channel_slice = normalized.index_axis_mut(Axis(inputshape.len() - 1), c);
             channel_slice
                 .mapv_inplace(|x| (x - channel_mean) / std_dev * channel_gamma + channel_beta);
         }
@@ -557,7 +535,7 @@ impl NeuralOps {
         }
         let mut output = input.clone();
         // Apply softmax along the last axis (features)
-        for mut row in output.axis_iter_mut(scirs2_core::ndarray::Axis(0)) {
+        for mut row in output.lanes_mut(Axis(inputshape.len() - 1)) {
             // Find max for numerical stability
             let max_val = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
             // Subtract max and compute exp
@@ -597,6 +575,16 @@ impl NeuralOps {
             return Err(Error::DimensionMismatch(
                 "Input and kernel channel dimensions must match".to_string(),
             ));
+        }
+        if stride.0 == 0
+            || stride.1 == 0
+            || in_height + 2 * padding.0 < kernel_height
+            || in_width + 2 * padding.1 < kernel_width
+        {
+            return Err(Error::InvalidArgument(format!(
+                "Conv2D: a kernel of {kernel_height}x{kernel_width} with stride {stride:?} does not \
+                 fit an input of {in_height}x{in_width} with padding {padding:?}"
+            )));
         }
         // Calculate output dimensions
         let out_height = (in_height + 2 * padding.0 - kernel_height) / stride.0 + 1;
@@ -668,10 +656,8 @@ impl NeuralOps {
             )));
         }
         let resultshape = vec![ashape[0], bshape[1]];
-        let result = CudaTensor::new(resultshape, a.device_id(), context)?;
-        // A real implementation would launch CUDA kernels here.
-        thread::sleep(Duration::from_micros(100));
-        Ok(result)
+        CudaTensor::<T>::new(resultshape, a.device_id(), context)?;
+        Err(no_runtime("the matrix multiplication of device tensors"))
     }
 
     /// GPU-accelerated ReLU activation
@@ -683,10 +669,8 @@ impl NeuralOps {
             .gpu_context
             .as_ref()
             .ok_or_else(|| Error::ComputationError("GPU context not available".to_string()))?;
-        let result = CudaTensor::new(input.shape().to_vec(), input.device_id(), context)?;
-        // Simulate GPU kernel launch
-        thread::sleep(Duration::from_micros(10));
-        Ok(result)
+        CudaTensor::<T>::new(input.shape().to_vec(), input.device_id(), context)?;
+        Err(no_runtime("the ReLU function of device tensors"))
     }
 
     /// GPU-accelerated softmax
@@ -698,10 +682,8 @@ impl NeuralOps {
             .gpu_context
             .as_ref()
             .ok_or_else(|| Error::ComputationError("GPU context not available".to_string()))?;
-        let result = CudaTensor::new(input.shape().to_vec(), input.device_id(), context)?;
-        // Simulate GPU softmax kernel
-        thread::sleep(Duration::from_micros(50));
-        Ok(result)
+        CudaTensor::<T>::new(input.shape().to_vec(), input.device_id(), context)?;
+        Err(no_runtime("the softmax function of device tensors"))
     }
 
     /// GPU-accelerated convolution
@@ -729,17 +711,14 @@ impl NeuralOps {
         let out_height = (inputshape[2] + 2 * padding.0 - kernelshape[2]) / stride.0 + 1;
         let out_width = (inputshape[3] + 2 * padding.1 - kernelshape[3]) / stride.1 + 1;
         let outputshape = vec![inputshape[0], kernelshape[0], out_height, out_width];
-        let result = CudaTensor::new(outputshape, input.device_id(), context)?;
-        // Simulate GPU convolution kernel (would use cuDNN in real implementation)
-        thread::sleep(Duration::from_micros(100));
-        Ok(result)
+        CudaTensor::<T>::new(outputshape, input.device_id(), context)?;
+        Err(no_runtime("the convolution of device tensors"))
     }
 
     /// Synchronize GPU operations
     pub fn synchronize(&self) -> Result<()> {
         if self.gpu_context.is_some() {
-            // Simulate GPU synchronization
-            thread::sleep(Duration::from_micros(1));
+            return Err(no_runtime("the synchronization of a device"));
         }
         Ok(())
     }
@@ -844,8 +823,14 @@ mod tests {
         let result = ops
             .batch_normalize(&input, &mean, &var, &gamma, &beta, 1e-5)
             .expect("Operation failed");
-        // Result should be normalized
-        assert!(result.shape() == input.shape());
+        let c = 1.0 / 1.00001_f32.sqrt();
+        assert_eq!(result, array![[-c, -c], [c, c]].into_dyn());
+
+        let images = Array::from_shape_fn((2, 2, 3, 2), |(n, h, w, c)| (n + h + w + 9 * c) as f32);
+        let result = ops
+            .batch_normalize(&images.clone().into_dyn(), &mean, &var, &gamma, &beta, 0.0)
+            .expect("Operation failed");
+        assert_eq!(result, (images - &mean).into_dyn());
     }
 
     #[test]
@@ -862,6 +847,35 @@ mod tests {
         for &val in result.iter() {
             assert!(val > 0.0);
         }
+    }
+
+    #[test]
+    fn test_softmax_of_three_axes_is_along_the_last() {
+        let ops = create_neural_ops().expect("Operation failed");
+        let input =
+            Array::from_shape_fn((2, 3, 4), |(i, j, k)| ((i * 5 + j * 3 + k * 7) % 4) as f32);
+        let result = ops
+            .softmax_forward(&input.clone().into_dyn())
+            .expect("Operation failed");
+        for ((i, j, k), x) in input.indexed_iter() {
+            let sum: f32 = input.slice(s![i, j, ..]).iter().map(|x| x.exp()).sum();
+            assert!((result[[i, j, k]] - x.exp() / sum).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn test_conv2d_forward_checks_its_sizes() {
+        let ops = create_neural_ops().expect("Operation failed");
+        let input =
+            Array::from_shape_fn((1, 1, 3, 3), |(_, _, i, j)| (i * 3 + j) as f32).into_dyn();
+        let kernel = array![[[[1.0_f32, 2.0], [3.0, 4.0]]]].into_dyn();
+        let result = ops
+            .conv2d_forward(&input, &kernel, (2, 2), (1, 1))
+            .expect("Operation failed");
+        assert_eq!(result, array![[[[0.0, 11.0], [30.0, 67.0]]]].into_dyn());
+        assert!(ops.conv2d_forward(&input, &kernel, (0, 1), (0, 0)).is_err());
+        let large = Array::zeros((1, 1, 4, 4)).into_dyn();
+        assert!(ops.conv2d_forward(&input, &large, (1, 1), (0, 0)).is_err());
     }
 
     #[test]

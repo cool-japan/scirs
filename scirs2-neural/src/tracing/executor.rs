@@ -10,6 +10,7 @@
 
 use crate::error::{Error, Result};
 use crate::tracing::types::{OpAttr, OpNode, OpType, StaticGraph};
+use scirs2_core::ndarray::{ArrayView, IxDyn};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 // ---------------------------------------------------------------------------
@@ -23,6 +24,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 // For LayerNorm with id N:
 //   "layer_norm_{N}_gamma"  shape: [features]
 //   "layer_norm_{N}_beta"   shape: [features]
+//
+// For BatchNorm with id N, over the channels on axis 1 (the last axis of a matrix):
+//   "batch_norm_{N}_mean", "batch_norm_{N}_var"     running statistics, shape: [channels]
+//   "batch_norm_{N}_gamma", "batch_norm_{N}_beta"   optional, shape: [channels]
+//
+// For a Constant with id N that is no graph input:
+//   "constant_{N}"   the elements of its output specification
 
 // ---------------------------------------------------------------------------
 // GraphExecutor
@@ -66,11 +74,11 @@ impl GraphExecutor {
         for node in &self.graph.nodes {
             // Skip placeholder input nodes (already in cache)
             if node.op_type == OpType::Constant {
-                tensor_cache.entry(node.id).or_insert_with(|| {
-                    // Constant with no inputs: return zeros
-                    let n = node.output_spec.num_elements();
-                    vec![0.0_f64; n]
-                });
+                if !tensor_cache.contains_key(&node.id) {
+                    let value = self.weight(&format!("constant_{}", node.id))?;
+                    check_length("constant", value.len(), node.output_spec.num_elements())?;
+                    tensor_cache.insert(node.id, value.clone());
+                }
                 continue;
             }
 
@@ -108,24 +116,31 @@ impl GraphExecutor {
             OpType::Softmax => self.exec_softmax(node, cache),
             OpType::LayerNorm => self.exec_layer_norm(node, cache),
             OpType::FusedLinearReLU => self.exec_fused_linear_relu(node, cache),
-            OpType::Transpose => self.exec_reshape(node, cache), // simplified
-            OpType::BatchNorm => {
-                // Simplified: treat as identity for executor tests
-                let inp_id = node
-                    .inputs
-                    .first()
-                    .ok_or_else(|| Error::InvalidArgument("BatchNorm has no inputs".to_string()))?;
-                Ok(cache
-                    .get(inp_id)
-                    .ok_or_else(|| Error::InvalidArgument(format!("Input {} not found", inp_id)))?
-                    .clone())
-            }
+            OpType::Transpose => self.exec_transpose(node, cache),
+            OpType::BatchNorm => self.exec_batch_norm(node, cache),
             OpType::Conv1d => self.exec_conv1d(node, cache),
             _ => Err(Error::NotImplemented(format!(
                 "OpType {:?} not implemented in executor",
                 node.op_type
             ))),
         }
+    }
+
+    fn weight(&self, key: &str) -> Result<&Vec<f64>> {
+        self.weight_map
+            .get(key)
+            .ok_or_else(|| Error::InvalidArgument(format!("Missing weight '{key}'")))
+    }
+
+    /// Traced shape of an input. The executed tensor can have another length of the first axis.
+    fn input_shape(&self, node: &OpNode, idx: usize) -> Result<&[usize]> {
+        node.inputs
+            .get(idx)
+            .and_then(|&id| self.graph.nodes.iter().find(|n| n.id == id))
+            .map(|n| n.output_spec.shape.as_slice())
+            .ok_or_else(|| {
+                Error::InvalidArgument(format!("Node {} has no input at index {idx}", node.id))
+            })
     }
 
     fn get_input<'a>(
@@ -172,8 +187,74 @@ impl GraphExecutor {
 
     fn exec_reshape(&self, node: &OpNode, cache: &HashMap<usize, Vec<f64>>) -> Result<Vec<f64>> {
         let input = self.get_input(node, 0, cache)?;
-        // Reshape is a no-op on the flat data; just return a clone
+        // The elements stay in their order; only their number can be wrong.
+        check_length(
+            "reshaped input",
+            self.input_shape(node, 0)?.iter().product(),
+            node.output_spec.num_elements(),
+        )?;
         Ok(input.clone())
+    }
+
+    /// Permutes the axes as the attribute `perm` says (output axis `i` is input axis `perm[i]`),
+    /// or reverses them without it.
+    fn exec_transpose(&self, node: &OpNode, cache: &HashMap<usize, Vec<f64>>) -> Result<Vec<f64>> {
+        let input = self.get_input(node, 0, cache)?;
+        let shape = actual_shape(self.input_shape(node, 0)?, input.len())?;
+        let perm: Vec<usize> = match node.attrs.get("perm") {
+            None => (0..shape.len()).rev().collect(),
+            Some(OpAttr::IntList(axes)) => axes
+                .iter()
+                .map(|&axis| usize::try_from(axis).unwrap_or(usize::MAX))
+                .collect(),
+            Some(_) => {
+                return Err(Error::InvalidArgument(
+                    "Attribute 'perm' is not a list of integers".to_string(),
+                ))
+            }
+        };
+        let mut sorted = perm.clone();
+        sorted.sort_unstable();
+        if !sorted.into_iter().eq(0..shape.len()) {
+            return Err(Error::InvalidArgument(format!(
+                "{perm:?} is no permutation of the axes of {shape:?}"
+            )));
+        }
+        let view = ArrayView::from_shape(IxDyn(&shape), input)
+            .map_err(|e| Error::InvalidArgument(e.to_string()))?;
+        Ok(view.permuted_axes(IxDyn(&perm)).iter().copied().collect())
+    }
+
+    /// Batch normalization with the running statistics, as in inference.
+    fn exec_batch_norm(&self, node: &OpNode, cache: &HashMap<usize, Vec<f64>>) -> Result<Vec<f64>> {
+        let input = self.get_input(node, 0, cache)?;
+        let shape = actual_shape(self.input_shape(node, 0)?, input.len())?;
+        let (&channels, inner) = match shape.as_slice() {
+            [channels] => (channels, 1),
+            [_, channels, rest @ ..] => (channels, rest.iter().product::<usize>()),
+            [] => {
+                return Err(Error::InvalidArgument(
+                    "BatchNorm needs an axis of channels".to_string(),
+                ))
+            }
+        };
+        let eps = float_attr(&node.attrs, "eps", 1e-5);
+        let name = |part: &str| format!("batch_norm_{}_{part}", node.id);
+        let (mean, var) = (self.weight(&name("mean"))?, self.weight(&name("var"))?);
+        let gamma = self.weight_map.get(&name("gamma"));
+        let beta = self.weight_map.get(&name("beta"));
+        for values in [Some(mean), Some(var), gamma, beta].into_iter().flatten() {
+            check_length("BatchNorm parameter", values.len(), channels)?;
+        }
+        Ok(input
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| {
+                let c = i / inner % channels;
+                let normalized = (x - mean[c]) / (var[c] + eps).sqrt();
+                normalized * gamma.map_or(1.0, |g| g[c]) + beta.map_or(0.0, |b| b[c])
+            })
+            .collect())
     }
 
     fn exec_linear(&self, node: &OpNode, cache: &HashMap<usize, Vec<f64>>) -> Result<Vec<f64>> {
@@ -217,11 +298,13 @@ impl GraphExecutor {
             )));
         }
 
+        check_length("bias", bias.len(), out_feat)?;
+
         // y[b, o] = Σ_i W[o, i] * x[b, i] + bias[o]
         let mut output = vec![0.0_f64; batch * out_feat];
         for b in 0..batch {
             for o in 0..out_feat {
-                let mut acc = bias.get(o).copied().unwrap_or(0.0);
+                let mut acc = bias[o];
                 for i in 0..in_feat {
                     acc += weight[o * in_feat + i] * input[b * in_feat + i];
                 }
@@ -242,36 +325,37 @@ impl GraphExecutor {
 
     fn exec_softmax(&self, node: &OpNode, cache: &HashMap<usize, Vec<f64>>) -> Result<Vec<f64>> {
         let input = self.get_input(node, 0, cache)?;
-        let dim = get_attr_int(&node.attrs, "dim").unwrap_or(1) as usize;
-
-        // Determine row size along the softmax dimension
-        let shape = &node.output_spec.shape;
+        let shape = actual_shape(&node.output_spec.shape, input.len())?;
         if shape.is_empty() {
-            return Ok(input.clone());
+            return Ok(vec![1.0; input.len()]);
         }
-
-        // Compute softmax over each "row" of size = shape[dim]
-        let row_size = if dim < shape.len() {
-            shape[dim]
+        let rank = shape.len() as i64;
+        let dim = if node.attrs.contains_key("dim") {
+            get_attr_int(&node.attrs, "dim")?
         } else {
-            input.len()
+            rank - 1
         };
-        if row_size == 0 {
-            return Ok(input.clone());
+        if !(-rank..rank).contains(&dim) {
+            return Err(Error::InvalidArgument(format!(
+                "Softmax dimension {dim} is out of range for a tensor with {rank} axes"
+            )));
         }
+        let axis = dim.rem_euclid(rank) as usize;
 
-        let n_rows = input.len() / row_size;
-        let mut output = vec![0.0_f64; input.len()];
-
-        for r in 0..n_rows {
-            let row = &input[r * row_size..(r + 1) * row_size];
-            // Numerically stable: subtract max
-            let max_val = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-            let exp_vals: Vec<f64> = row.iter().map(|&v| (v - max_val).exp()).collect();
-            let sum: f64 = exp_vals.iter().sum();
-            let sum_safe = if sum > 0.0 { sum } else { 1.0 };
-            for (i, &e) in exp_vals.iter().enumerate() {
-                output[r * row_size + i] = e / sum_safe;
+        let size = shape[axis];
+        let inner: usize = shape[axis + 1..].iter().product();
+        let mut output = input.clone();
+        if input.is_empty() {
+            return Ok(output);
+        }
+        for block in output.chunks_mut(size * inner) {
+            for start in 0..inner {
+                let lane = || (start..size * inner).step_by(inner);
+                // Without the maximum, exp would overflow.
+                let max = lane().map(|i| block[i]).fold(f64::NEG_INFINITY, f64::max);
+                lane().for_each(|i| block[i] = (block[i] - max).exp());
+                let sum: f64 = lane().map(|i| block[i]).sum();
+                lane().for_each(|i| block[i] /= sum);
             }
         }
         Ok(output)
@@ -279,14 +363,7 @@ impl GraphExecutor {
 
     fn exec_layer_norm(&self, node: &OpNode, cache: &HashMap<usize, Vec<f64>>) -> Result<Vec<f64>> {
         let input = self.get_input(node, 0, cache)?;
-        let eps = node
-            .attrs
-            .get("eps")
-            .and_then(|a| match a {
-                OpAttr::Float(f) => Some(*f),
-                _ => None,
-            })
-            .unwrap_or(1e-5);
+        let eps = float_attr(&node.attrs, "eps", 1e-5);
 
         let shape = &node.output_spec.shape;
         let last_dim = shape.last().copied().unwrap_or(input.len());
@@ -294,6 +371,7 @@ impl GraphExecutor {
             return Ok(input.clone());
         }
 
+        check_length("last axis of LayerNorm", input.len() % last_dim, 0)?;
         let n_rows = input.len() / last_dim;
 
         // Fetch optional affine parameters
@@ -301,6 +379,9 @@ impl GraphExecutor {
         let beta_key = format!("layer_norm_{}_beta", node.id);
         let gamma = self.weight_map.get(&gamma_key);
         let beta = self.weight_map.get(&beta_key);
+        for values in [gamma, beta].into_iter().flatten() {
+            check_length("LayerNorm parameter", values.len(), last_dim)?;
+        }
 
         let mut output = vec![0.0_f64; input.len()];
         for r in 0..n_rows {
@@ -323,21 +404,24 @@ impl GraphExecutor {
     /// ## Weight-store key convention
     ///
     /// Weights for a `Conv1d` node with id `N` must be stored as:
-    /// - `"conv1d_{N}_weight"` — flat row-major `[out_channels, kernel_size]`
+    /// - `"conv1d_{N}_weight"` — flat row-major `[out_channels, in_channels, kernel_size]`
     /// - `"conv1d_{N}_bias"`   — flat `[out_channels]` (all zeros if absent)
     ///
     /// ## Formula
     ///
-    /// For each output channel `oc` and output position `o`:
+    /// For each item `b` of the batch, output channel `oc` and output position `o`:
     /// ```text
-    /// out[oc * out_len + o] =
-    ///     sum_{k=0}^{kernel_size-1} input[o * stride + k] * weight[oc * kernel_size + k]
-    ///     + bias[oc]
+    /// out[b, oc, o] = bias[oc]
+    ///     + sum_{ic, k} input[b, ic, o * stride + k - padding] * weight[oc, ic, k]
     /// ```
-    /// where `input` is optionally zero-padded by `padding` elements on each side.
+    /// where elements outside of the input are zero.
     fn exec_conv1d(&self, node: &OpNode, cache: &HashMap<usize, Vec<f64>>) -> Result<Vec<f64>> {
         let input = self.get_input(node, 0, cache)?;
 
+        let in_channels = match node.attrs.get("in_channels") {
+            Some(_) => get_attr_int(&node.attrs, "in_channels")? as usize,
+            None => 1,
+        };
         let out_channels = get_attr_int(&node.attrs, "out_channels")? as usize;
         let kernel_size = get_attr_int(&node.attrs, "kernel_size")? as usize;
         let stride = {
@@ -349,7 +433,18 @@ impl GraphExecutor {
         };
         let padding = get_attr_int(&node.attrs, "padding").unwrap_or(0) as usize;
 
-        let in_len = input.len();
+        let in_len = self
+            .input_shape(node, 0)?
+            .last()
+            .copied()
+            .unwrap_or(input.len());
+        let item = in_channels * in_len;
+        if item == 0 || input.len() % item != 0 {
+            return Err(Error::InvalidArgument(format!(
+                "Conv1d: {} elements are no batch of {in_channels} channels of length {in_len}",
+                input.len()
+            )));
+        }
         let padded_len = in_len + 2 * padding;
 
         if kernel_size == 0 {
@@ -374,46 +469,31 @@ impl GraphExecutor {
             .get(&weight_key)
             .ok_or_else(|| Error::InvalidArgument(format!("Missing weight '{}'", weight_key)))?;
 
-        if weight.len() != out_channels * kernel_size {
-            return Err(Error::InvalidArgument(format!(
-                "Conv1d weight shape mismatch: expected {}×{}, got {}",
-                out_channels,
-                kernel_size,
-                weight.len()
-            )));
+        check_length(
+            "Conv1d weight",
+            weight.len(),
+            out_channels * in_channels * kernel_size,
+        )?;
+        let bias = self.weight_map.get(&bias_key);
+        if let Some(bias) = bias {
+            check_length("Conv1d bias", bias.len(), out_channels)?;
         }
 
-        let bias = self.weight_map.get(&bias_key);
-
-        // Build zero-padded input view.
-        let padded: Vec<f64> = if padding > 0 {
-            let mut p = vec![0.0_f64; padded_len];
-            p[padding..padding + in_len].copy_from_slice(input);
-            p
-        } else {
-            // No allocation — we'll index into `input` directly via the closure below.
-            // Use an empty Vec as a sentinel; the indexing branch uses `input` instead.
-            Vec::new()
-        };
-
-        let sample = |idx: usize| -> f64 {
-            if padding > 0 {
-                padded[idx]
-            } else {
-                input[idx]
-            }
-        };
-
-        // output layout: [out_channels, out_len] row-major
-        let mut output = vec![0.0_f64; out_channels * out_len];
-        for oc in 0..out_channels {
-            let bias_val = bias.and_then(|b| b.get(oc).copied()).unwrap_or(0.0);
-            for o in 0..out_len {
-                let mut acc = bias_val;
-                for k in 0..kernel_size {
-                    acc += sample(o * stride + k) * weight[oc * kernel_size + k];
+        let mut output = Vec::with_capacity(input.len() / item * out_channels * out_len);
+        for signal in input.chunks(item) {
+            for oc in 0..out_channels {
+                let kernels = &weight[oc * in_channels * kernel_size..];
+                for o in 0..out_len {
+                    let mut acc = bias.map_or(0.0, |b| b[oc]);
+                    for (channel, kernel) in signal.chunks(in_len).zip(kernels.chunks(kernel_size))
+                    {
+                        for (k, w) in kernel.iter().enumerate() {
+                            let position = (o * stride + k).checked_sub(padding);
+                            acc += w * position.and_then(|p| channel.get(p)).unwrap_or(&0.0);
+                        }
+                    }
+                    output.push(acc);
                 }
-                output[oc * out_len + o] = acc;
             }
         }
         Ok(output)
@@ -423,6 +503,37 @@ impl GraphExecutor {
 // ---------------------------------------------------------------------------
 // Attribute helpers
 // ---------------------------------------------------------------------------
+
+fn check_length(name: &str, found: usize, expected: usize) -> Result<()> {
+    if found == expected {
+        return Ok(());
+    }
+    Err(Error::InvalidArgument(format!(
+        "{name}: {found} elements instead of {expected}"
+    )))
+}
+
+/// The traced shape with the length of the first axis that the executed tensor has.
+fn actual_shape(traced: &[usize], elements: usize) -> Result<Vec<usize>> {
+    let mut shape = traced.to_vec();
+    if shape.iter().product::<usize>() != elements {
+        let rest: usize = shape.iter().skip(1).product();
+        if shape.is_empty() || rest == 0 || elements % rest != 0 {
+            return Err(Error::InvalidArgument(format!(
+                "{elements} elements do not fit the shape {traced:?}"
+            )));
+        }
+        shape[0] = elements / rest;
+    }
+    Ok(shape)
+}
+
+fn float_attr(attrs: &HashMap<String, OpAttr>, key: &str, default: f64) -> f64 {
+    match attrs.get(key) {
+        Some(OpAttr::Float(value)) => *value,
+        _ => default,
+    }
+}
 
 fn get_attr_int(attrs: &HashMap<String, OpAttr>, key: &str) -> Result<i64> {
     match attrs.get(key) {
@@ -544,7 +655,8 @@ fn operator_fusion(graph: &StaticGraph) -> StaticGraph {
             .iter()
             .filter(|n| n.inputs.contains(&relu_input_id))
             .count();
-        if linear_output_count == 1 {
+        // The value of the Linear node alone is still needed if the graph returns it.
+        if linear_output_count == 1 && !graph.output_node_ids.contains(&relu_input_id) {
             to_fuse.push((linear_idx, relu_idx));
         }
     }
@@ -892,5 +1004,160 @@ mod tests {
             "o=2 expected 2, got {}",
             out[2]
         );
+    }
+
+    fn close(found: &[f64], expected: &[f64]) {
+        assert_eq!(found.len(), expected.len());
+        for (x, y) in found.iter().zip(expected) {
+            assert!((x - y).abs() < 1e-12, "{found:?} instead of {expected:?}");
+        }
+    }
+
+    fn numbers(n: usize) -> Vec<f64> {
+        (0..n).map(|i| ((i * 7) % 11) as f64 / 4.0).collect()
+    }
+
+    #[test]
+    fn test_softmax_along_every_axis() {
+        let run = |shape: Vec<usize>, dim: usize, data: Vec<f64>| {
+            let mut builder = GraphBuilder::new();
+            let input = builder.input(TensorSpec::new(shape, DType::F64));
+            let out = builder.softmax(input, dim);
+            let graph = builder.build(vec![out]);
+            GraphExecutor::new(graph, HashMap::new()).run(&[data])
+        };
+        let matrix = vec![1.0, 2.0, 3.0, 4.0, 6.0, 8.0];
+        // 1 / (1 + e^3), 1 / (1 + e^4), 1 / (1 + e^5)
+        let first = [
+            0.04742587317756678,
+            0.01798620996209156,
+            0.006692850924284855,
+        ];
+        let expected: Vec<f64> = first
+            .iter()
+            .copied()
+            .chain(first.iter().map(|x| 1.0 - x))
+            .collect();
+        close(
+            &run(vec![2, 3], 0, matrix.clone()).expect("a value")[0],
+            &expected,
+        );
+        // The batch may be larger than the traced one.
+        close(
+            &run(vec![1, 3], 0, matrix.clone()).expect("a value")[0],
+            &expected,
+        );
+        assert!(run(vec![2, 3], 2, matrix).is_err());
+
+        let data = numbers(24);
+        let shape = [2, 3, 4];
+        let strides = [12, 4, 1];
+        for dim in 0..3 {
+            let found = &run(shape.to_vec(), dim, data.clone()).expect("a value")[0];
+            for (i, x) in found.iter().enumerate() {
+                let position = i / strides[dim] % shape[dim];
+                let sum: f64 = (0..shape[dim])
+                    .map(|k| data[i - position * strides[dim] + k * strides[dim]].exp())
+                    .sum();
+                assert!((x - data[i].exp() / sum).abs() < 1e-14);
+            }
+        }
+    }
+
+    /// A graph with one node of a type that the builder has no method for
+    fn single(op: OpType, shape: &[usize], out: &[usize], attrs: &[(&str, OpAttr)]) -> StaticGraph {
+        let mut builder = GraphBuilder::new();
+        let input = builder.input(TensorSpec::new(shape.to_vec(), DType::F64));
+        let node = builder.relu(input);
+        let mut graph = builder.build(vec![node]);
+        let node = &mut graph.nodes[1];
+        node.op_type = op;
+        node.output_spec.shape = out.to_vec();
+        node.attrs = attrs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        graph
+    }
+
+    #[test]
+    fn test_transpose() {
+        let data = numbers(24);
+        let perm = OpAttr::IntList(vec![1, 2, 0]);
+        let graph = single(OpType::Transpose, &[2, 3, 4], &[3, 4, 2], &[("perm", perm)]);
+        let found = GraphExecutor::new(graph, HashMap::new())
+            .run(&[data.clone()])
+            .expect("run");
+        let expected: Vec<f64> = (0..24).map(|i| data[(i % 2) * 12 + i / 2]).collect();
+        close(&found[0], &expected);
+        let graph = single(OpType::Transpose, &[2, 3], &[3, 2], &[]);
+        let found = GraphExecutor::new(graph, HashMap::new())
+            .run(&[vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]])
+            .expect("run");
+        close(&found[0], &[1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+        let perm = OpAttr::IntList(vec![1, 1]);
+        let graph = single(OpType::Transpose, &[2, 3], &[3, 2], &[("perm", perm)]);
+        assert!(GraphExecutor::new(graph, HashMap::new())
+            .run(&[numbers(6)])
+            .is_err());
+    }
+
+    #[test]
+    fn test_batch_norm_uses_its_statistics() {
+        let graph = single(
+            OpType::BatchNorm,
+            &[1, 2, 2],
+            &[1, 2, 2],
+            &[("eps", OpAttr::Float(0.0))],
+        );
+        assert!(GraphExecutor::new(graph.clone(), HashMap::new())
+            .run(&[numbers(4)])
+            .is_err());
+        let weights = [
+            ("mean", vec![1.0, 2.0]),
+            ("var", vec![4.0, 0.25]),
+            ("gamma", vec![2.0, 1.0]),
+            ("beta", vec![0.0, 10.0]),
+        ];
+        let weights = weights.map(|(k, v)| (format!("batch_norm_1_{k}"), v));
+        let found = GraphExecutor::new(graph, weights.into_iter().collect())
+            .run(&[vec![1.0, 3.0, 2.0, 3.0, 5.0, -1.0, 1.0, 2.5]])
+            .expect("run");
+        close(&found[0], &[0.0, 2.0, 10.0, 12.0, 4.0, -2.0, 8.0, 11.0]);
+    }
+
+    /// numpy: sum over the input channels of np.correlate(padded channel, kernel)[::stride] + bias
+    #[test]
+    fn test_conv1d_with_batch_and_channels() {
+        let mut builder = GraphBuilder::new();
+        let input = builder.input(TensorSpec::new(vec![2, 2, 4], DType::F64));
+        let out = builder.conv1d(input, 2, 2, 3, 2, 1);
+        let graph = builder.build(vec![out]);
+        assert_eq!(graph.outputs[0].shape, [2, 2, 2]);
+        let weight = vec![1.0, 2.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.5, 0.5, 0.5];
+        let weights = [("weight", weight), ("bias", vec![0.0, 100.0])]
+            .map(|(k, v)| (format!("conv1d_1_{k}"), v));
+        let data: Vec<f64> = (0..16).map(f64::from).collect();
+        let found = GraphExecutor::new(graph, weights.into_iter().collect())
+            .run(&[data])
+            .expect("run");
+        close(
+            &found[0],
+            &[5.0, 7.0, 104.5, 111.0, 29.0, 31.0, 120.5, 131.0],
+        );
+    }
+
+    #[test]
+    fn test_optimize_keeps_every_output() {
+        let mut builder = GraphBuilder::new();
+        let input = builder.input(TensorSpec::new(vec![1, 2], DType::F64));
+        let linear = builder.linear(input, 2, 2);
+        let relu = builder.relu(linear);
+        let graph = optimize(&builder.build(vec![linear, relu]));
+        let found = GraphExecutor::new(graph, linear_weights(linear.id, 2, 2))
+            .run(&[vec![-1.0, 2.0]])
+            .expect("run");
+        close(&found[0], &[-1.0, 2.0]);
+        close(&found[1], &[0.0, 2.0]);
     }
 }
