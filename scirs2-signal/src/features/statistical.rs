@@ -84,7 +84,7 @@ pub fn extract_statistical_features(
     Ok(())
 }
 
-/// Calculate skewness of a signal
+/// Calculate skewness of a signal; `std_dev` is the one of [`calculate_std`], with the divisor `n`
 #[allow(dead_code)]
 pub fn calculate_skewness(signal: &[f64], mean: f64, std_dev: f64) -> f64 {
     if std_dev <= 0.0 || signal.len() < 3 {
@@ -94,10 +94,10 @@ pub fn calculate_skewness(signal: &[f64], mean: f64, std_dev: f64) -> f64 {
     let n = signal.len() as f64;
     let sum_cubed_diff: f64 = signal.iter().map(|&x| (x - mean).powi(3)).sum();
 
-    sum_cubed_diff / ((n - 1.0) * std_dev.powi(3))
+    sum_cubed_diff / (n * std_dev.powi(3))
 }
 
-/// Calculate kurtosis of a signal
+/// Calculate excess kurtosis of a signal; `std_dev` is the one of [`calculate_std`], with the divisor `n`
 #[allow(dead_code)]
 pub fn calculate_kurtosis(signal: &[f64], mean: f64, std_dev: f64) -> f64 {
     if std_dev <= 0.0 || signal.len() < 4 {
@@ -107,7 +107,7 @@ pub fn calculate_kurtosis(signal: &[f64], mean: f64, std_dev: f64) -> f64 {
     let n = signal.len() as f64;
     let sum_quartic_diff: f64 = signal.iter().map(|&x| (x - mean).powi(4)).sum();
 
-    sum_quartic_diff / ((n - 1.0) * std_dev.powi(4)) - 3.0 // Excess kurtosis
+    sum_quartic_diff / (n * std_dev.powi(4)) - 3.0 // Excess kurtosis
 }
 
 /// Calculate a quantile (percentile) of a sorted array

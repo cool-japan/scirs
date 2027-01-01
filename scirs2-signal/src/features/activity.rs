@@ -49,16 +49,25 @@ where
         features.insert("signal_magnitude_area".to_string(), sma);
     }
 
-    // 2. Energy in specific frequency bands (e.g., for accelerometer data)
-    let bands = [(0.0, 1.0), (1.0, 3.0), (3.0, 5.0), (5.0, 8.0), (8.0, 12.0)];
-
-    if let Some(&energy_ratio) = features.get("low_freq_energy_ratio") {
-        for (low, high) in bands.iter() {
-            features.insert(
-                format!("band_{}_{}Hz_energy", low, high),
-                energy_ratio * (1.0 - (*low / bands[bands.len() - 1].1).powi(2)),
-            );
-        }
+    // 2. Mean square of the signal's variation in specific frequency bands (e.g., for accelerometer data)
+    let (freqs, psd) = crate::periodogram(
+        _signal,
+        Some(fs),
+        Some("hann"),
+        None,
+        Some("constant"),
+        Some("density"),
+    )?;
+    let step = freqs.get(1).copied().unwrap_or(0.0);
+    for (low, high) in [(0.0, 1.0), (1.0, 3.0), (3.0, 5.0), (5.0, 8.0), (8.0, 12.0)] {
+        let inside = freqs
+            .iter()
+            .zip(&psd)
+            .filter(|(f, _)| (low..high).contains(*f));
+        features.insert(
+            format!("band_{low}_{high}Hz_energy"),
+            step * inside.map(|(_, p)| p).sum::<f64>(),
+        );
     }
 
     // 3. Autocorrelation features
@@ -143,4 +152,49 @@ fn find_first_peak(signal: &[f64]) -> (usize, f64) {
     }
 
     (0, signal[0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reference: SciPy (`skew`, `kurtosis`, `periodogram`) and the definitions with NumPy
+    #[test]
+    fn reference_values() {
+        let noise = crate::prediction_error::tests::noise(200, 12);
+        let signal: Vec<f64> = noise
+            .iter()
+            .enumerate()
+            .map(|(i, x)| x + (0.3 * i as f64).sin())
+            .collect();
+        let features = activity_recognition_features(&signal, 25.0).expect("features");
+        for (name, expected) in [
+            ("skewness", -0.16500383669992202),
+            ("kurtosis", -1.1405496356217955),
+            ("sample_entropy", 1.5251775688163605),
+            ("spectral_centroid", 1.7742022249905534),
+            ("spectral_spread", 2.131426442522685),
+            ("spectral_skewness", 3.605041569673274),
+            ("spectral_kurtosis", 12.068122269866011),
+            ("spectral_rolloff", 1.25),
+            ("spectral_slope", -0.015572999116474655),
+            ("spectral_decrease", 0.08852337863532467),
+            ("dominant_frequency", 1.25),
+            ("dominant_frequency_magnitude", 2.01023627611641),
+            ("band_0_1Hz_energy", 0.014136850575852324),
+            ("band_1_3Hz_energy", 0.5231355656379962),
+            ("band_3_5Hz_energy", 0.00500028490630806),
+            ("band_5_8Hz_energy", 0.013077086220024124),
+            ("band_8_12Hz_energy", 0.024715438338911294),
+        ] {
+            let found = features[name];
+            let limit = 1e-9 * expected.abs().max(1e-3);
+            assert!(
+                (found - expected).abs() < limit,
+                "{name} {found} {expected}"
+            );
+        }
+        let long = crate::features::entropy::calculate_permutation_entropy(&signal, 12);
+        assert!(long > 0.0 && long < 1.0);
+    }
 }

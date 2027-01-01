@@ -33,7 +33,7 @@ use std::fmt::Debug;
 /// let signal = vec![1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0, 0.0];
 /// let fs = 8.0; // Sample rate in Hz
 ///
-/// let (psd, freqs) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
+/// let (freqs, psd) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
 /// let esd = energy_spectral_density(&psd, fs).expect("Operation failed");
 ///
 /// // ESD is proportional to PSD but scaled by the sample interval
@@ -89,7 +89,7 @@ where
 /// let signal = vec![1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0, 0.0];
 /// let fs = 8.0; // Sample rate in Hz
 ///
-/// let (psd, freqs) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
+/// let (freqs, psd) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
 /// let norm_psd = normalized_psd(&psd).expect("Operation failed");
 ///
 /// // Sum of normalized PSD should be approximately 1.0
@@ -153,7 +153,7 @@ where
 /// let signal = vec![1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0, 0.0];
 /// let fs = 8.0; // Sample rate in Hz
 ///
-/// let (psd, freqs) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
+/// let (freqs, psd) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
 /// let centroid = spectral_centroid(&psd, &freqs).expect("Operation failed");
 ///
 /// // Basic sanity check - centroid should be finite
@@ -242,7 +242,7 @@ where
 /// let signal = vec![1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0, 0.0];
 /// let fs = 8.0; // Sample rate in Hz
 ///
-/// let (psd, freqs) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
+/// let (freqs, psd) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
 /// let spread = spectral_spread(&psd, &freqs, None).expect("Operation failed");
 ///
 /// // Spread should be non-negative
@@ -339,7 +339,7 @@ where
 /// let signal = vec![1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0, 0.0];
 /// let fs = 8.0; // Sample rate in Hz
 ///
-/// let (psd, freqs) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
+/// let (freqs, psd) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
 /// let skewness = spectral_skewness(&psd, &freqs, None, None).expect("Operation failed");
 /// ```
 #[allow(dead_code)]
@@ -450,7 +450,7 @@ where
 /// let signal = vec![1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0, 0.0];
 /// let fs = 8.0; // Sample rate in Hz
 ///
-/// let (psd, freqs) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
+/// let (freqs, psd) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
 /// let kurtosis = spectral_kurtosis(&psd, &freqs, None, None).expect("Operation failed");
 ///
 /// // Kurtosis should be greater than or equal to -2.0 (theoretical lower bound)
@@ -563,7 +563,7 @@ where
 /// let signal = vec![1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0, 0.0];
 /// let fs = 8.0; // Sample rate in Hz
 ///
-/// let (psd, _freqs) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
+/// let (_freqs, psd) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
 /// let flatness = spectral_flatness(&psd).expect("Operation failed");
 ///
 /// // Flatness should be between 0 and 1
@@ -641,8 +641,8 @@ where
 /// let signal2 = vec![0.0, 1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0];
 /// let fs = 8.0; // Sample rate in Hz
 ///
-/// let (psd1, _freqs1) = periodogram(&signal1, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
-/// let (psd2, _freqs2) = periodogram(&signal2, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
+/// let (_freqs1, psd1) = periodogram(&signal1, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
+/// let (_freqs2, psd2) = periodogram(&signal2, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
 ///
 /// let flux = spectral_flux(&psd1, &psd2, "l2").expect("Operation failed");
 ///
@@ -741,7 +741,7 @@ where
 /// let signal = vec![1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0, 0.0];
 /// let fs = 8.0; // Sample rate in Hz
 ///
-/// let (psd, freqs) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
+/// let (freqs, psd) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
 /// let rolloff = spectral_rolloff(&psd, &freqs, 0.85).expect("Operation failed");
 ///
 /// // Basic sanity check - rolloff should be finite
@@ -838,7 +838,7 @@ where
 /// let signal = vec![1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0, 0.0];
 /// let fs = 8.0; // Sample rate in Hz
 ///
-/// let (psd, _freqs) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
+/// let (_freqs, psd) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
 /// let crest = spectral_crest(&psd).expect("Operation failed");
 ///
 /// // Crest factor should be greater than or equal to 1.0
@@ -904,7 +904,7 @@ where
 /// let signal = vec![1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0, 0.0];
 /// let fs = 8.0; // Sample rate in Hz
 ///
-/// let (psd, freqs) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
+/// let (freqs, psd) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
 /// let decrease = spectral_decrease(&psd, &freqs).expect("Operation failed");
 /// ```
 #[allow(dead_code)]
@@ -935,40 +935,19 @@ where
         })
         .collect::<SignalResult<Vec<_>>>()?;
 
-    let freqs_f64: Vec<f64> = freqs
-        .iter()
-        .map(|&val| {
-            NumCast::from(val).ok_or_else(|| {
-                SignalError::ValueError(format!("Could not convert {:?} to f64", val))
-            })
-        })
-        .collect::<SignalResult<Vec<_>>>()?;
-
     if psd_f64.len() < 2 {
         return Err(SignalError::ValueError(
             "Need at least 2 points to calculate spectral decrease".to_string(),
         ));
     }
 
-    let first_value = psd_f64[0];
-    if first_value == 0.0 {
-        // Handle the case where first value is zero
-        return Ok(0.0);
-    }
-
-    // Calculate weighted sum of amplitude differences
-    let mut weighted_sum = 0.0;
-    let mut amplitude_sum = 0.0;
-
-    for i in 1..psd_f64.len() {
-        weighted_sum += (psd_f64[i] - psd_f64[0]) / freqs_f64[i];
-        amplitude_sum += psd_f64[i];
-    }
-
-    // Calculate spectral decrease
-    let decrease = weighted_sum / amplitude_sum;
-
-    Ok(decrease)
+    // Peeters, A large set of audio features for sound description, 2004: the distances are bin numbers, so that
+    // the result has no unit
+    let first = psd_f64[0];
+    let others = psd_f64.iter().enumerate().skip(1);
+    let sum: f64 = others.clone().map(|(k, x)| (x - first) / k as f64).sum();
+    let total: f64 = others.map(|(_, x)| x).sum();
+    Ok(if total == 0.0 { 0.0 } else { sum / total })
 }
 
 /// Calculate the spectral slope of a signal.
@@ -994,7 +973,7 @@ where
 /// let signal = vec![1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0, 0.0];
 /// let fs = 8.0; // Sample rate in Hz
 ///
-/// let (psd, freqs) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
+/// let (freqs, psd) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
 /// let slope = spectral_slope(&psd, &freqs).expect("Operation failed");
 /// ```
 #[allow(dead_code)]
@@ -1087,7 +1066,7 @@ where
 /// let signal = vec![1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0, 0.0];
 /// let fs = 8.0; // Sample rate in Hz
 ///
-/// let (psd, freqs) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
+/// let (freqs, psd) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
 /// let contrast = spectral_contrast(&psd, &freqs, 4).expect("Operation failed");
 ///
 /// assert_eq!(contrast.len(), 4);
@@ -1224,7 +1203,7 @@ where
 /// let signal = vec![1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0, 0.0];
 /// let fs = 8.0; // Sample rate in Hz
 ///
-/// let (psd, freqs) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
+/// let (freqs, psd) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
 /// let bandwidth = spectral_bandwidth(&psd, &freqs, -3.0).expect("Operation failed");
 ///
 /// // Basic sanity check - bandwidth should be finite
@@ -1330,7 +1309,7 @@ where
 /// let signal = vec![1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0, 0.0];
 /// let fs = 8.0; // Sample rate in Hz
 ///
-/// let (psd, freqs) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
+/// let (freqs, psd) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
 /// let (dominant_freq, magnitude) = dominant_frequency(&psd, &freqs).expect("Operation failed");
 ///
 /// // Basic sanity check - just verify function succeeds
@@ -1408,7 +1387,7 @@ where
 /// let signal = vec![1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0, 0.0];
 /// let fs = 8.0; // Sample rate in Hz
 ///
-/// let (psd, freqs) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
+/// let (freqs, psd) = periodogram(&signal, Some(fs), Some("hamming"), Some(16), None, None).expect("Operation failed");
 /// let peaks = dominant_frequencies(&psd, &freqs, 3, 0.5).expect("Operation failed");
 ///
 /// // There might be fewer than n peaks if not enough can be found

@@ -155,43 +155,26 @@ pub fn calculate_sample_entropy(signal: &[f64], m: usize, r: f64) -> f64 {
         return 0.0;
     }
 
-    // Count matches for m and m+1
-    let count_m = count_matches(signal, m, tolerance);
-    let count_m_plus_1 = count_matches(signal, m + 1, tolerance);
+    // Richman and Moorman, Am. J. Physiol. 278, H2039, 2000: the same templates for both lengths
+    let count_m = count_matches(signal, m, n - m, tolerance);
+    let count_m_plus_1 = count_matches(signal, m + 1, n - m, tolerance);
 
-    // Return sample entropy
+    // Undefined without any pair of similar templates, infinite if none of them stays similar
     if count_m > 0.0 {
-        -((count_m_plus_1 / count_m).ln())
+        (count_m / count_m_plus_1).ln()
     } else {
-        f64::MAX
+        f64::NAN
     }
 }
 
-/// Helper function for sample entropy calculation
-#[allow(dead_code)]
-fn count_matches(signal: &[f64], m: usize, tolerance: f64) -> f64 {
-    let n = signal.len();
-    let mut match_count = 0.0;
-
-    for i in 0..n - m {
-        let template_i = &signal[i..i + m];
-
-        for j in i + 1..n - m + 1 {
-            let template_j = &signal[j..j + m];
-            let mut max_diff: f64 = 0.0;
-
-            for k in 0..m {
-                let diff = (template_i[k] - template_j[k]).abs();
-                max_diff = if diff > max_diff { diff } else { max_diff };
-            }
-
-            if max_diff <= tolerance {
-                match_count += 1.0;
-            }
-        }
-    }
-
-    match_count * 2.0 / ((n - m) as f64 * (n - m - 1) as f64)
+/// Number of pairs of similar templates of length `m` among the first `count`
+fn count_matches(signal: &[f64], m: usize, count: usize, tolerance: f64) -> f64 {
+    let similar = |i: usize, j: usize| {
+        let pairs = signal[i..i + m].iter().zip(&signal[j..j + m]);
+        pairs.into_iter().all(|(a, b)| (a - b).abs() <= tolerance)
+    };
+    let partners = |i: usize| (i + 1..count).filter(|&j| similar(i, j)).count();
+    (0..count).map(partners).sum::<usize>() as f64
 }
 
 /// Calculate permutation entropy of a signal
@@ -226,14 +209,8 @@ pub fn calculate_permutation_entropy(signal: &[f64], order: usize) -> f64 {
                 .expect("Operation failed")
         });
 
-        // Convert rank order to a hash key
-        let key: String = idx
-            .iter()
-            .map(|&i| char::from_digit(i as u32, 10).expect("Operation failed"))
-            .collect();
-
         // Update count for this pattern
-        *pattern_counts.entry(key).or_insert(0) += 1;
+        *pattern_counts.entry(idx).or_insert(0) += 1;
     }
 
     // Calculate entropy

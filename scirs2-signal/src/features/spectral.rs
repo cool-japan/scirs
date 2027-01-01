@@ -57,19 +57,19 @@ pub fn extract_spectral_features(
     features.insert("spectral_power".to_string(), total_power);
 
     // Calculate spectral centroid
-    let centroid = spectral::spectral_centroid(&freqs, &psd)?;
+    let centroid = spectral::spectral_centroid(&psd, &freqs)?;
     features.insert("spectral_centroid".to_string(), centroid);
 
     // Calculate spectral spread
-    let spread = spectral::spectral_spread(&freqs, &psd, Some(centroid))?;
+    let spread = spectral::spectral_spread(&psd, &freqs, Some(centroid))?;
     features.insert("spectral_spread".to_string(), spread);
 
     // Calculate spectral skewness
-    let skew = spectral::spectral_skewness(&freqs, &psd, Some(centroid), Some(spread))?;
+    let skew = spectral::spectral_skewness(&psd, &freqs, Some(centroid), Some(spread))?;
     features.insert("spectral_skewness".to_string(), skew);
 
     // Calculate spectral kurtosis
-    let kurt = spectral::spectral_kurtosis(&freqs, &psd, Some(centroid), Some(spread))?;
+    let kurt = spectral::spectral_kurtosis(&psd, &freqs, Some(centroid), Some(spread))?;
     features.insert("spectral_kurtosis".to_string(), kurt);
 
     // Calculate spectral flatness
@@ -77,19 +77,19 @@ pub fn extract_spectral_features(
     features.insert("spectral_flatness".to_string(), flatness);
 
     // Calculate spectral rolloff
-    let rolloff = spectral::spectral_rolloff(&freqs, &psd, 0.85)?;
+    let rolloff = spectral::spectral_rolloff(&psd, &freqs, 0.85)?;
     features.insert("spectral_rolloff".to_string(), rolloff);
 
     // Calculate spectral slope
-    let slope = spectral::spectral_slope(&freqs, &psd)?;
+    let slope = spectral::spectral_slope(&psd, &freqs)?;
     features.insert("spectral_slope".to_string(), slope);
 
     // Calculate spectral decrease
-    let decrease = spectral::spectral_decrease(&freqs, &psd)?;
+    let decrease = spectral::spectral_decrease(&psd, &freqs)?;
     features.insert("spectral_decrease".to_string(), decrease);
 
     // Get dominant frequency
-    let (dom_freq, dom_magnitude) = spectral::dominant_frequency(&freqs, &psd)?;
+    let (dom_freq, dom_magnitude) = spectral::dominant_frequency(&psd, &freqs)?;
     features.insert("dominant_frequency".to_string(), dom_freq);
     features.insert("dominant_frequency_magnitude".to_string(), dom_magnitude);
 
