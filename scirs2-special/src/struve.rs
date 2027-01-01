@@ -1,38 +1,551 @@
 //! Struve functions
 //!
-//! This module provides implementations of the Struve functions H_v(x) and L_v(x).
-//! Struve functions are solutions to certain differential equations that arise
-//! in cylindrical wave propagation problems and are related to Bessel functions.
+//! This module computes the Struve function H_v(x), the modified Struve function
+//! L_v(x) and integrals of H_0 and L_0 (DLMF chapter 11).
 //!
-//! The implementation follows the approach used in SciPy's special module,
-//! using series expansions for small arguments and asymptotic forms for large arguments.
+//! # Method
+//!
+//! * Power series (DLMF 11.2.1, 11.2.2), summed in double-double arithmetic. The sum
+//!   also records its largest term, which measures the digits lost by cancellation.
+//! * For H_v at larger arguments, H_v = Y_v + K_v, with the asymptotic expansion of K_v
+//!   (DLMF 11.6.1). Y_v comes from Hankel's expansion (DLMF 10.17) for an order
+//!   in `[-1/2, 1/2]` and the three-term recurrence.
+//!
+//! Every value carries an error estimate. A result whose estimate is too large is reported
+//! as [`SpecialError::ConvergenceError`], never returned silently.
+//!
+//! # Accuracy
+//!
+//! The target is a relative error of 1e-12. Near a zero of H_v at larger arguments, the error is relative
+//! to the amplitude `sqrt(2/(π x))` of the oscillation.
 
-use std::f64::consts::{FRAC_2_PI, PI};
-// use scirs2_core::numeric::Float;
+use std::f64::consts::{FRAC_2_PI, FRAC_PI_4, LN_2, PI};
 
-use crate::bessel::{j0, j1, y0, y1, yn};
+use scirs2_core::arithmetic::DoubleDouble;
+
 use crate::error::{SpecialError, SpecialResult};
 use crate::gamma::gamma;
 
-// Constants
-const LN_PI: f64 = 1.1447298858494002; // ln(π)
+/// Largest accepted error estimate.
+const TOLERANCE: f64 = 5e-13;
+
+/// Error estimate up to which the asymptotic expansion is used without trying the slower
+/// power series.
+const PREFERRED_TOLERANCE: f64 = 2e-14;
+
+/// Bound for the relative error of one double-double operation (2^-104).
+const DD_EPSILON: f64 = 4.930_380_657_631_324e-32;
+
+/// Orders above this need too many recurrence steps for the target accuracy.
+const MAX_ORDER: f64 = 1e5;
+
+/// Below this argument the smallest term of the asymptotic expansions is too large.
+const MIN_ASYMPTOTIC_X: f64 = 30.0;
+
+/// From this argument on, the integrals of H_0 use the asymptotic expansion, whose
+/// smallest term has the size `exp(-x)`.
+const MIN_ASYMPTOTIC_X_INTEGRAL: f64 = 38.0;
+
+/// Limit for the number of series terms.
+const MAX_TERMS: usize = 200_000;
+
+/// Natural logarithm above which a result is certain to exceed the range of `f64`.
+const CERTAIN_OVERFLOW_LN: f64 = 800.0;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// `2^exponent` for `-1022 <= exponent <= 1023`.
+fn pow2(exponent: i64) -> f64 {
+    f64::from_bits(((exponent.clamp(-1022, 1023) + 1023) as u64) << 52)
+}
+
+/// `value * 2^exponent`; overflows to infinity and underflows to zero.
+fn scale_by_pow2(value: f64, exponent: i64) -> f64 {
+    let mut result = value;
+    let mut left = exponent.clamp(-4000, 4000);
+    while left != 0 && result != 0.0 && result.is_finite() {
+        let step = left.clamp(-1022, 1023);
+        result *= pow2(step);
+        left -= step;
+    }
+    result
+}
+
+/// A double-double number with a separate binary exponent, for products such as
+/// `(x/2)^v / Γ(v)` whose factors leave the range of `f64` before the product does.
+#[derive(Debug, Clone, Copy)]
+struct Scaled {
+    mantissa: DoubleDouble,
+    exponent: i64,
+}
+
+impl Scaled {
+    fn new(value: DoubleDouble) -> Self {
+        Self {
+            mantissa: value,
+            exponent: 0,
+        }
+        .normalized()
+    }
+
+    fn normalized(self) -> Self {
+        // Exact for powers of two. `mul_f64` would overflow internally for the large ones.
+        let scale = |x: DoubleDouble, power: f64| DoubleDouble {
+            hi: x.hi * power,
+            lo: x.lo * power,
+        };
+        let mut mantissa = self.mantissa;
+        let mut exponent = self.exponent;
+        if mantissa.hi == 0.0 || !mantissa.hi.is_finite() {
+            return self;
+        }
+        if mantissa.hi.abs() < f64::MIN_POSITIVE {
+            mantissa = scale(mantissa, pow2(64));
+            exponent -= 64;
+        }
+        let shift = ((mantissa.hi.to_bits() >> 52) & 0x7ff) as i64 - 1023;
+        // The factor 2^-1023 would be subnormal, so the shift stops one short of it.
+        let shift = shift.min(1022);
+        Self {
+            mantissa: scale(mantissa, pow2(-shift)),
+            exponent: exponent + shift,
+        }
+    }
+
+    fn times(self, factor: DoubleDouble) -> Self {
+        Self {
+            mantissa: self.mantissa * factor,
+            exponent: self.exponent,
+        }
+        .normalized()
+    }
+
+    fn over(self, divisor: DoubleDouble) -> Self {
+        Self {
+            mantissa: self.mantissa / divisor,
+            exponent: self.exponent,
+        }
+        .normalized()
+    }
+
+    fn product(self, other: Self) -> Self {
+        Self {
+            mantissa: self.mantissa * other.mantissa,
+            exponent: self.exponent + other.exponent,
+        }
+        .normalized()
+    }
+
+    fn powi(self, n: i64) -> Self {
+        let mut result = Self::new(DoubleDouble::ONE);
+        let mut base = self;
+        let mut left = n.unsigned_abs();
+        while left > 0 {
+            if left & 1 == 1 {
+                result = result.product(base);
+            }
+            left >>= 1;
+            if left > 0 {
+                base = base.product(base);
+            }
+        }
+        if n < 0 {
+            let inverse = Self::new(DoubleDouble::ONE / result.mantissa);
+            return Self {
+                exponent: inverse.exponent - result.exponent,
+                ..inverse
+            };
+        }
+        result
+    }
+
+    fn to_f64(self) -> f64 {
+        scale_by_pow2(self.mantissa.to_f64(), self.exponent)
+    }
+}
+
+/// An order split as `integer + fraction` with `|fraction| <= 1/2`, which is exact in `f64`.
+///
+/// Forming `v + 3/2` directly would round, and that error grows without bound near the
+/// poles of the gamma function.
+#[derive(Debug, Clone, Copy)]
+struct Order {
+    integer: i64,
+    fraction: f64,
+}
+
+impl Order {
+    fn new(v: f64) -> SpecialResult<Self> {
+        if v.is_nan() || v.abs() > MAX_ORDER {
+            return Err(SpecialError::DomainError(format!(
+                "Struve functions are implemented for orders of magnitude up to {MAX_ORDER}, got {v}"
+            )));
+        }
+        let integer = v.round();
+        Ok(Self {
+            integer: integer as i64,
+            fraction: v - integer,
+        })
+    }
+
+    fn zero() -> Self {
+        Self {
+            integer: 0,
+            fraction: 0.0,
+        }
+    }
+
+    fn value(self) -> f64 {
+        self.integer as f64 + self.fraction
+    }
+
+    /// `v + 1/2 + shift`.
+    fn half_plus(self, shift: i64) -> DoubleDouble {
+        DoubleDouble::from_f64(self.fraction, 0.5)
+            + DoubleDouble::new((self.integer + shift) as f64)
+    }
+
+    /// `(-1)^(v+1)`, the parity of both functions, if the order is an integer.
+    fn parity(self) -> Option<f64> {
+        (self.fraction == 0.0).then(|| if self.integer % 2 == 0 { -1.0 } else { 1.0 })
+    }
+
+    /// `z^(v + power) / Γ(v + 1/2 + shift)`, zero at the poles of Γ.
+    fn power_over_gamma(self, z: f64, power: i64, shift: i64) -> Scaled {
+        let base = DoubleDouble::from_f64(self.fraction, 0.5);
+        // The argument of Γ is reduced to `reduced` in [1, 2].
+        let reduced = base + DoubleDouble::ONE;
+        let steps = self.integer + shift - 1;
+        let mut result =
+            Scaled::new(DoubleDouble::ONE / DoubleDouble::new(gamma(reduced.to_f64())));
+        for j in 0..steps {
+            result = result.over(reduced + DoubleDouble::new(j as f64));
+        }
+        for j in steps..0 {
+            let factor = reduced + DoubleDouble::new(j as f64);
+            if factor.is_zero() {
+                return Scaled::new(DoubleDouble::ZERO);
+            }
+            result = result.times(factor);
+        }
+        let z_scaled = Scaled::new(DoubleDouble::new(z));
+        result
+            .times(DoubleDouble::new(z.powf(self.fraction)))
+            .product(z_scaled.powi(self.integer + power))
+    }
+}
+
+/// A computed value with an estimate of its absolute error.
+#[derive(Debug, Clone, Copy)]
+struct Estimate {
+    value: f64,
+    error: f64,
+}
+
+impl Estimate {
+    /// The value, if its error is at most `tolerance * max(|value|, amplitude)`.
+    fn accept(self, tolerance: f64, amplitude: f64) -> Option<f64> {
+        let reference = self.value.abs().max(amplitude);
+        let reliable = self.value.is_infinite() && self.error == 0.0
+            || self.value.is_finite() && self.error <= tolerance * reference;
+        reliable.then_some(self.value)
+    }
+}
+
+fn accuracy_error(name: &str, v: f64, x: f64) -> SpecialError {
+    SpecialError::ConvergenceError(format!(
+        "{name} cannot be computed to the required accuracy for order {v} at x = {x}"
+    ))
+}
+
+/// Sums `1 + r_1 + r_1 r_2 + ...` for the term ratios `r_k = ratio(k)`.
+///
+/// `settled(k)` tells that the ratios decrease from index `k` on. Returns the sum, a bound for the relative error of the sum, and
+/// the binary exponent by which the sum has been scaled.
+fn sum_series(
+    ratio: impl Fn(usize) -> DoubleDouble,
+    settled: impl Fn(usize) -> bool,
+) -> SpecialResult<(DoubleDouble, f64, i64)> {
+    const RESCALE_LIMIT: f64 = 1e200;
+    const RESCALE_EXPONENT: i64 = 600;
+
+    let mut term = DoubleDouble::ONE;
+    let mut sum = DoubleDouble::ONE;
+    let mut largest = 1.0_f64;
+    let mut exponent = 0;
+    for k in 1..MAX_TERMS {
+        let factor = ratio(k);
+        term = term * factor;
+        sum = sum + term;
+        largest = largest.max(term.hi.abs());
+
+        if factor.hi.abs() < 0.5
+            && settled(k)
+            && (term.hi.abs() < DD_EPSILON * sum.hi.abs()
+                || term.hi.abs() < DD_EPSILON * DD_EPSILON * largest)
+        {
+            let error = 4.0 * (k + 4) as f64 * DD_EPSILON * largest / sum.hi.abs();
+            return Ok((sum, error, exponent));
+        }
+        if largest > RESCALE_LIMIT {
+            let down = pow2(-RESCALE_EXPONENT);
+            term = term.mul_f64(down);
+            sum = sum.mul_f64(down);
+            largest *= down;
+            exponent += RESCALE_EXPONENT;
+        }
+    }
+    Err(SpecialError::ConvergenceError(
+        "Struve series did not converge".to_string(),
+    ))
+}
+
+/// Power series of H_v (`sign = -1`) or L_v (`sign = 1`) for `x > 0`.
+///
+/// DLMF 11.2.1 and 11.2.2:
+/// `(x/2)^(v+1) Σ sign^k (x/2)^(2k) / [Γ(k+3/2) Γ(k+v+3/2)]`
+fn power_series(order: Order, x: f64, sign: f64) -> SpecialResult<Estimate> {
+    let z = 0.5 * x;
+    let z_squared = {
+        let z = DoubleDouble::new(z);
+        (z * z).mul_f64(sign)
+    };
+
+    // At a half-integer order below -1, the leading terms vanish and the sum starts at the
+    // first index with k + v + 3/2 = 1.
+    let start_argument = order.half_plus(1);
+    let start =
+        if start_argument.hi <= 0.0 && start_argument.hi.fract() == 0.0 && start_argument.lo == 0.0
+        {
+            1 - start_argument.hi as i64
+        } else {
+            0
+        };
+
+    let (sum, sum_error, exponent) = sum_series(
+        |k| {
+            let k = k as i64 + start;
+            z_squared
+                / ((DoubleDouble::new(k as f64) + DoubleDouble::new(0.5)) * order.half_plus(k))
+        },
+        |k| k as i64 + start + order.integer > 1,
+    )?;
+
+    let leading = order
+        .power_over_gamma(z, 1 + 2 * start, 1 + start)
+        .product(Order::zero().power_over_gamma(1.0, 0, 1 + start));
+    let sign = if start % 2 == 0 { 1.0 } else { sign };
+    let mut total = leading.times(sum.mul_f64(sign));
+    total.exponent += exponent;
+    let value = total.to_f64();
+    let error = if value.is_infinite() && sum_error < TOLERANCE {
+        0.0
+    } else {
+        value.abs() * (sum_error + 8.0 * f64::EPSILON)
+    };
+    Ok(Estimate { value, error })
+}
+
+/// Hankel's expansion of `(J_v(x), Y_v(x))` for `|v| <= 3/2`, DLMF 10.17.3 and 10.17.4.
+fn hankel_expansion(v: f64, x: f64) -> (f64, f64) {
+    let mu = 4.0 * v * v;
+    let mut p = 1.0;
+    let mut q = 0.0;
+    let mut term = 1.0_f64;
+    for k in 1..200 {
+        let odd = (2 * k - 1) as f64;
+        let next = term * ((mu - odd * odd) / (8.0 * k as f64)) / x;
+        if next == 0.0 || (k > 2 && next.abs() >= term.abs()) {
+            break;
+        }
+        term = next;
+        // i^k: the even terms belong to P, the odd ones to Q, with alternating signs.
+        match k % 4 {
+            0 => p += term,
+            1 => q += term,
+            2 => p -= term,
+            _ => q -= term,
+        }
+        if term.abs() < 1e-18 {
+            break;
+        }
+    }
+
+    // The phase is x - (v/2 + 1/4)π. Subtracting inside sin and cos would lose the digits
+    // of the shift for large x.
+    let (sin_x, cos_x) = x.sin_cos();
+    let (sin_shift, cos_shift) = ((0.5 * v + 0.25) * PI).sin_cos();
+    let sin_phase = sin_x * cos_shift - cos_x * sin_shift;
+    let cos_phase = cos_x * cos_shift + sin_x * sin_shift;
+    let amplitude = (FRAC_2_PI / x).sqrt();
+    (
+        amplitude * (cos_phase * p - sin_phase * q),
+        amplitude * (sin_phase * p + cos_phase * q),
+    )
+}
+
+/// Y_v(x) for `x >= MIN_ASYMPTOTIC_X` from Hankel's expansion and the recurrence
+/// `C_(v+1) + C_(v-1) = (2v/x) C_v` (DLMF 10.6.1).
+fn bessel_y_large_argument(order: Order, x: f64) -> Estimate {
+    let direction = if order.integer < 0 { -1.0 } else { 1.0 };
+    let first = hankel_expansion(order.fraction, x);
+    let mut magnitude = first.0.hypot(first.1);
+    let mut value = first.1;
+
+    if order.integer != 0 {
+        let second = hankel_expansion(order.fraction + direction, x);
+        let to_dd = |pair: (f64, f64)| (DoubleDouble::new(pair.0), DoubleDouble::new(pair.1));
+        let mut previous = to_dd(first);
+        let mut current = to_dd(second);
+        let factor = DoubleDouble::new(2.0) / DoubleDouble::new(x);
+        for step in 1..order.integer.abs() {
+            let mu = DoubleDouble::from_f64(step as f64 * direction, order.fraction) * factor;
+            let next = (mu * current.0 - previous.0, mu * current.1 - previous.1);
+            previous = current;
+            current = next;
+        }
+        value = current.1.to_f64();
+        // An error of the start values contains both solutions of the recurrence, so it
+        // grows like the larger of J and Y.
+        magnitude = current.0.to_f64().hypot(value);
+    }
+    Estimate {
+        value,
+        error: 16.0 * f64::EPSILON * magnitude,
+    }
+}
+
+/// `H_v(x) - Y_v(x)` for large x, DLMF 11.6.1:
+/// `(1/π) Σ Γ(k+1/2) (x/2)^(v-2k-1) / Γ(v+1/2-k)`
+fn struve_minus_bessel_y(order: Order, x: f64) -> Estimate {
+    let z = 0.5 * x;
+    let leading = order.power_over_gamma(z, -1, 0);
+    if leading.mantissa.is_zero() {
+        // v + 1/2 is a pole of Γ and H_v equals Y_v.
+        return Estimate {
+            value: 0.0,
+            error: 0.0,
+        };
+    }
+
+    let z_inverse = DoubleDouble::ONE / DoubleDouble::new(z);
+    let mut term = DoubleDouble::ONE;
+    let mut sum = DoubleDouble::ONE;
+    let mut truncation = 0.0;
+    for k in 0..MAX_TERMS {
+        // While v - 1/2 - k is positive, all terms are positive and can grow; the
+        // expansion is asymptotic only beyond that index.
+        let remaining = order.half_plus(-1 - k as i64);
+        let next = term
+            * ((DoubleDouble::new(k as f64) + DoubleDouble::new(0.5)) * z_inverse)
+            * (remaining * z_inverse);
+        if next.is_zero() {
+            truncation = 0.0;
+            break;
+        }
+        truncation = next.hi.abs();
+        let alternating = remaining.hi < 0.0;
+        if !next.is_finite() || (alternating && next.hi.abs() >= term.hi.abs()) {
+            break;
+        }
+        sum = sum + next;
+        term = next;
+        if (alternating || order.value() < z) && next.hi.abs() < 1e-20 * sum.hi.abs() {
+            break;
+        }
+    }
+
+    let scale = leading.times(DoubleDouble::ONE / DoubleDouble::new(PI.sqrt()));
+    let value = scale.times(sum).to_f64();
+    let error = if value.is_infinite() {
+        0.0
+    } else {
+        8.0 * f64::EPSILON * value.abs() + scale.times(DoubleDouble::new(truncation)).to_f64().abs()
+    };
+    Estimate { value, error }
+}
+
+fn large_argument(order: Order, x: f64) -> Estimate {
+    let bessel = bessel_y_large_argument(order, x);
+    let difference = struve_minus_bessel_y(order, x);
+    Estimate {
+        value: bessel.value + difference.value,
+        error: bessel.error + difference.error,
+    }
+}
+
+/// `ln I_v(x)` from the leading term of the uniform expansion, DLMF 10.41.3.
+fn ln_bessel_i_estimate(v: f64, x: f64) -> f64 {
+    let v = v.abs();
+    let root = v.hypot(x);
+    root - v * (v / x).asinh() - 0.5 * (2.0 * PI * root).ln()
+}
+
+/// Limit of both functions at x = 0.
+fn value_at_zero(order: Order) -> f64 {
+    let v = order.value();
+    // At half-integer orders below -1, both functions are Bessel functions of positive
+    // order (DLMF 11.4.3, 11.4.4).
+    if v > -1.0 || order.fraction.abs() == 0.5 {
+        0.0
+    } else if v == -1.0 {
+        FRAC_2_PI
+    } else {
+        order.power_over_gamma(1.0, 0, 1).mantissa.hi.signum() * f64::INFINITY
+    }
+}
+
+/// Handles the cases common to both functions and calls `positive` with `|x|`.
+fn evaluate(
+    name: &str,
+    v: f64,
+    x: f64,
+    positive: impl Fn(Order, f64) -> SpecialResult<f64>,
+) -> SpecialResult<f64> {
+    if x.is_nan() || v.is_nan() {
+        return Err(SpecialError::DomainError(format!("NaN input to {name}")));
+    }
+    let order = Order::new(v)?;
+    if x == 0.0 {
+        return Ok(value_at_zero(order));
+    }
+    if x > 0.0 {
+        return positive(order, x);
+    }
+    match order.parity() {
+        Some(parity) => Ok(parity * positive(order, -x)?),
+        None => Err(SpecialError::DomainError(format!(
+            "{name} is not real for the non-integer order {v} at the negative argument {x}"
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public functions
+// ---------------------------------------------------------------------------
 
 /// Compute the Struve function H_v(x)
 ///
-/// The Struve function H_v(x) is defined as:
+/// The Struve function H_v(x) is defined as (DLMF 11.2.1):
 ///
-/// H_v(x) = (z/2)^(v+1) / (sqrt(π) * Γ(v+3/2)) * ∫_0_^π sin(z*cos(θ)) * (sin(θ))^(2v+1) dθ
-///
-/// where Γ is the gamma function.
+/// H_v(x) = (x/2)^(v+1) Σ_{k≥0} (-1)^k (x/2)^(2k) / [Γ(k+3/2) Γ(k+v+3/2)]
 ///
 /// # Arguments
 ///
-/// * `v` - Order parameter (can be any real number)
-/// * `x` - Argument (must be non-negative)
+/// * `v` - Order parameter (real, `|v| <= 1e5`)
+/// * `x` - Argument (negative values are allowed for integer orders only)
 ///
 /// # Returns
 ///
-/// * `f64` - Value of the Struve function H_v(x)
+/// * `f64` - Value of the Struve function H_v(x), infinite if it exceeds the range of `f64`
+///
+/// # Errors
+///
+/// * [`SpecialError::DomainError`] for NaN, for an order out of range, and for a negative
+///   argument with a non-integer order
+/// * [`SpecialError::ConvergenceError`] if the accuracy target cannot be met
 ///
 /// # Examples
 ///
@@ -40,443 +553,62 @@ const LN_PI: f64 = 1.1447298858494002; // ln(π)
 /// use scirs2_special::struve;
 ///
 /// let h0_1 = struve(0.0, 1.0).expect("struve failed");
-/// println!("H_0(1.0) = {}", h0_1);
+/// assert!((h0_1 - 0.568_656_627_048_287_95).abs() < 1e-15);
 /// ```
-#[allow(dead_code)]
 pub fn struve(v: f64, x: f64) -> SpecialResult<f64> {
-    if x.is_nan() || v.is_nan() {
-        return Err(SpecialError::DomainError("NaN input to struve".to_string()));
-    }
-
-    // Special case for x=0
-    if x == 0.0 {
-        if v > -1.0 {
-            return Ok(0.0);
-        } else if v == -1.0 {
-            return Ok(FRAC_2_PI); // 2/π
+    evaluate("struve", v, x, |order, x| {
+        if x.is_infinite() {
+            // Y_v tends to 0, and the difference to (x/2)^(v-1) / [√π Γ(v+1/2)].
+            return Ok(match v {
+                v if v < 1.0 => 0.0,
+                v if v > 1.0 => f64::INFINITY,
+                _ => FRAC_2_PI,
+            });
+        }
+        // The amplitude of the oscillation, which only exists for x > |v|.
+        let amplitude = if x > v.abs() {
+            (FRAC_2_PI / x).sqrt()
         } else {
-            return Ok(f64::INFINITY);
+            0.0
+        };
+        if x < MIN_ASYMPTOTIC_X {
+            return power_series(order, x, -1.0)?
+                .accept(TOLERANCE, 0.0)
+                .ok_or_else(|| accuracy_error("struve", v, x));
         }
-    }
-
-    // Special case for v=0, integer case
-    if v == 0.0 {
-        return struve_h0(x);
-    }
-
-    // Special case for v=1, integer case
-    if v == 1.0 {
-        return struve_h1(x);
-    }
-
-    // For small x, use the power series
-    if x.abs() < 20.0 {
-        return struve_series(v, x);
-    }
-
-    // For large x, use the asymptotic approximation
-    struve_asymptotic(v, x)
-}
-
-/// Struve function H_0(x) for order v=0.
-///
-/// Uses the DLMF 11.2.1 series:
-///   H_0(x) = (2/pi) * sum_{k=0}^inf (-1)^k * (x/2)^(2k+1) / [Gamma(k+3/2)]^2
-/// which simplifies to:
-///   H_0(x) = (2/pi) * sum_{k=0}^inf (-1)^k * (x/2)^(2k+1) / [(k+1/2)*k!*sqrt(pi)/2]^2
-/// but more practically, using the explicit Gamma ratios.
-#[allow(dead_code)]
-fn struve_h0(x: f64) -> SpecialResult<f64> {
-    if x.abs() < 20.0 {
-        // Use the general series for v=0
-        return struve_series(0.0, x);
-    }
-    // For large x, use the asymptotic approximation with Bessel functions
-    let y0_val = y0(x);
-    Ok(y0_val + 2.0 / (PI * x))
-}
-
-/// Struve function H_1(x) for order v=1.
-#[allow(dead_code)]
-fn struve_h1(x: f64) -> SpecialResult<f64> {
-    if x.abs() < 20.0 {
-        // Use the general series for v=1
-        return struve_series(1.0, x);
-    }
-    // For large x, use the asymptotic approximation with Bessel functions
-    let y1_val = y1(x);
-    Ok(y1_val + 2.0 / PI - 2.0 / (PI * x * x))
-}
-
-/// Compute the Struve function H_v(x) using series expansion.
-///
-/// Uses DLMF 11.2.1:
-///   H_v(x) = (x/2)^(v+1) * sum_{k=0}^inf (-1)^k (x/2)^{2k} / [Gamma(k+3/2) Gamma(k+v+3/2)]
-///
-/// We compute the series using recurrence for successive terms to avoid
-/// recomputing gamma functions from scratch each iteration.
-#[allow(dead_code)]
-fn struve_series(v: f64, x: f64) -> SpecialResult<f64> {
-    let z = 0.5 * x;
-    let z_squared = z * z;
-
-    // Check for potential overflow or high exponents
-    if z.abs() > 100.0 && v > 10.0 {
-        return struve_asymptotic(v, x);
-    }
-
-    // Special case for x near zero
-    if z.abs() < 1e-15 {
-        if v > -1.0 {
-            return Ok(0.0);
+        let asymptotic = large_argument(order, x);
+        if let Some(value) = asymptotic.accept(PREFERRED_TOLERANCE, amplitude) {
+            return Ok(value);
         }
-        if v == -1.0 {
-            return Ok(FRAC_2_PI);
-        }
-        return Ok(f64::INFINITY);
-    }
-
-    // Compute the k=0 term: 1 / [Gamma(3/2) * Gamma(v + 3/2)]
-    let g1_0: f64 = gamma(1.5); // Gamma(3/2) = sqrt(pi)/2
-    let g2_0: f64 = gamma(v + 1.5); // Gamma(v + 3/2)
-    if g2_0 == 0.0 || !g2_0.is_finite() {
-        return Err(SpecialError::ComputationError(
-            "Gamma function overflow in struve_series".to_string(),
-        ));
-    }
-
-    // Accumulate using term recurrence:
-    //   term_{k+1}/term_k = -z^2 / [(k+3/2)(k+v+3/2)]
-    // This avoids recomputing gamma functions each step.
-    let mut term = 1.0 / (g1_0 * g2_0); // unsigned term magnitude for k=0
-    let mut sum = term; // k=0 is positive
-
-    for k in 1..200 {
-        let k_f = k as f64;
-        // Ratio of successive unsigned terms (the (-1)^k sign is handled separately):
-        //   |term_k| = z^{2k} / [Gamma(k+3/2) * Gamma(k+v+3/2)]
-        // Using Gamma(x+1) = x*Gamma(x):
-        //   Gamma(k+3/2) = (k+1/2)*Gamma(k+1/2) = (k+1/2)*(k-1/2)*...*Gamma(3/2)
-        // So the ratio is:
-        //   |term_k| / |term_{k-1}| = z^2 / [(k+1/2)*(k+v+1/2)]
-        let ratio = z_squared / ((k_f + 0.5) * (k_f + v + 0.5));
-        term *= ratio;
-
-        if !term.is_finite() {
-            break;
-        }
-
-        let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
-        sum += sign * term;
-
-        // Convergence: when the term is small enough relative to sum
-        if term < 1e-15 * sum.abs().max(1e-300) && k > 3 {
-            break;
-        }
-    }
-
-    // Multiply by (x/2)^(v+1)
-    let log_z = z.ln();
-    let z_pow_v_plus_1 = if log_z > 0.0 && (v + 1.0) * log_z > 700.0 {
-        f64::INFINITY
-    } else {
-        z.powf(v + 1.0)
-    };
-
-    Ok(sum * z_pow_v_plus_1)
-}
-
-/// Compute the Struve function H_v(x) using asymptotic approximation for large x.
-#[allow(dead_code)]
-fn struve_asymptotic(v: f64, x: f64) -> SpecialResult<f64> {
-    // Enhanced asymptotic expansion for large x
-    // Uses multiple approaches based on the parameter regime
-
-    // Safety checks
-    if x.is_nan() || v.is_nan() {
-        return Err(SpecialError::DomainError(
-            "NaN input to struve_asymptotic".to_string(),
-        ));
-    }
-
-    if x <= 0.0 {
-        return Err(SpecialError::DomainError(
-            "Positive argument expected for asymptotic approximation".to_string(),
-        ));
-    }
-
-    // Choose the best asymptotic method based on parameters
-    if x > 50.0 && v.abs() < x / 4.0 {
-        // Use full asymptotic series for very large x and moderate v
-        struve_asymptotic_series(v, x)
-    } else if x > 20.0 {
-        // Use Bessel-based approximation with corrections for large x
-        struve_asymptotic_bessel_based(v, x)
-    } else {
-        // For borderline cases, use series expansion which is more reliable
-        struve_series(v, x)
-    }
-}
-
-/// Full asymptotic series expansion for Struve functions
-#[allow(dead_code)]
-fn struve_asymptotic_series(v: f64, x: f64) -> SpecialResult<f64> {
-    // For large x, use the complete asymptotic expansion:
-    // H_v(x) = Y_v(x) + (2/π) * Σ_{k=0}^∞ (-1)^k * U_k(v) / x^{2k+1}
-    // where U_k(v) are the asymptotic coefficients
-
-    // Get the Bessel Y function
-    let bessel_y = if v == 0.0 {
-        y0(x)
-    } else if v == 1.0 {
-        y1(x)
-    } else if v.fract() == 0.0 && v.abs() < 20.0 {
-        yn(v as i32, x)
-    } else {
-        // Use asymptotic form of Y_v for non-integer v
-        struve_bessel_y_asymptotic(v, x)?
-    };
-
-    // Compute the asymptotic series correction
-    let mut correction = 0.0;
-    let x_inv = 1.0 / x;
-    let x_inv_sq = x_inv * x_inv;
-    let mut x_power = x_inv; // 1/x
-
-    // Compute first several terms of the asymptotic series
-    for k in 0..8 {
-        let u_k = struve_asymptotic_coefficient(k, v);
-        let term = u_k * x_power;
-
-        correction += if k % 2 == 0 { term } else { -term };
-
-        // Check for convergence
-        if term.abs() < 1e-15 * correction.abs() || term.abs() < 1e-15 {
-            break;
-        }
-
-        x_power *= x_inv_sq; // Update for next term
-    }
-
-    let result = bessel_y + (2.0 / PI) * correction;
-
-    // Final check for NaN (which might happen from 0*∞ or ∞-∞)
-    if result.is_nan() {
-        Err(SpecialError::DomainError(
-            "Result is NaN in asymptotic approximation".to_string(),
-        ))
-    } else {
-        Ok(result)
-    }
-}
-
-/// Bessel-based approximation with higher-order corrections
-#[allow(dead_code)]
-fn struve_asymptotic_bessel_based(v: f64, x: f64) -> SpecialResult<f64> {
-    // Get the Bessel Y function
-    let bessel_y = if v == 0.0 {
-        y0(x)
-    } else if v == 1.0 {
-        y1(x)
-    } else if v.fract() == 0.0 && v.abs() < 20.0 {
-        yn(v as i32, x)
-    } else {
-        struve_bessel_y_asymptotic(v, x)?
-    };
-
-    // Enhanced correction term with higher-order terms
-    let correction = struve_correction_term_enhanced(v, x)?;
-
-    Ok(bessel_y + correction)
-}
-
-/// Asymptotic form of Y_v(x) for non-integer v
-#[allow(dead_code)]
-fn struve_bessel_y_asymptotic(v: f64, x: f64) -> SpecialResult<f64> {
-    // For large x: Y_v(x) ~ sqrt(2/(πx)) * sin(x - vπ/2 - π/4)
-    if x < 10.0 {
-        return Err(SpecialError::DomainError(
-            "x too small for Y_v asymptotic approximation".to_string(),
-        ));
-    }
-
-    let phase = x - v * PI / 2.0 - PI / 4.0;
-    let amplitude = (2.0 / (PI * x)).sqrt();
-
-    // Add first-order correction for better accuracy
-    let correction = -(v * v - 0.25) / (8.0 * x);
-
-    Ok(amplitude * (phase.sin() + correction * phase.cos()))
-}
-
-/// Compute asymptotic coefficients U_k(v) for the Struve function expansion
-#[allow(dead_code)]
-fn struve_asymptotic_coefficient(k: usize, v: f64) -> f64 {
-    // The coefficients U_k(v) in the asymptotic expansion
-    // These are related to the Euler polynomials and Bernoulli numbers
-
-    match k {
-        0 => {
-            // U_0(v) = (4v^2 - 1) / 8
-            (4.0 * v * v - 1.0) / 8.0
-        }
-        1 => {
-            // U_1(v) = ((4v^2 - 1)(4v^2 - 9)) / 128
-            let v2 = v * v;
-            (4.0 * v2 - 1.0) * (4.0 * v2 - 9.0) / 128.0
-        }
-        2 => {
-            // U_2(v) = ((4v^2 - 1)(4v^2 - 9)(4v^2 - 25)) / 3072
-            let v2 = v * v;
-            (4.0 * v2 - 1.0) * (4.0 * v2 - 9.0) * (4.0 * v2 - 25.0) / 3072.0
-        }
-        3 => {
-            // U_3(v) = higher-order term
-            let v2 = v * v;
-            let factor1 = 4.0 * v2 - 1.0;
-            let factor2 = 4.0 * v2 - 9.0;
-            let factor3 = 4.0 * v2 - 25.0;
-            let factor4 = 4.0 * v2 - 49.0;
-            factor1 * factor2 * factor3 * factor4 / 73728.0
-        }
-        _ => {
-            // For higher orders, use the general recurrence relation
-            // U_k(v) = product of (4v^2 - (2n-1)^2) for n=1 to k+1, divided by appropriate factorial
-            let mut product = 1.0;
-            let v2 = v * v;
-
-            for n in 1..=(k + 1) {
-                let odd_num = (2 * n - 1) as f64;
-                let odd_square = odd_num * odd_num;
-                product *= 4.0 * v2 - odd_square;
-            }
-
-            // Divide by 8^{k+1} * (2k+1)!/(k!)
-            let denominator = 8.0_f64.powi(k as i32 + 1) * factorial_ratio(2 * k + 1, k);
-            product / denominator
-        }
-    }
-}
-
-/// Enhanced correction term with multiple orders
-#[allow(dead_code)]
-fn struve_correction_term_enhanced(v: f64, x: f64) -> SpecialResult<f64> {
-    if v == 0.0 {
-        // H_0(x) special case with higher-order corrections
-        let leading = 2.0 / (PI * x);
-        let correction = -1.0 / (2.0 * PI * x.powi(3)); // Next order term
-        Ok(leading + correction)
-    } else if v == 1.0 {
-        // H_1(x) special case with higher-order corrections
-        let leading = -2.0 / (PI * x) * (1.0 - 2.0 / (x * x));
-        let correction = 8.0 / (3.0 * PI * x.powi(5)); // Next order term
-        Ok(leading + correction)
-    } else {
-        // General case: compute (2/π) * (x/2)^{v-1} / [Γ(v+1/2) * √π]
-        // with higher-order corrections
-
-        // Use log space for stability
-        let log_gamma_v_plus_half = log_gamma(v + 0.5)?;
-        let log_sqrt_pi = 0.5 * PI.ln();
-        let log_x_half_pow = (v - 1.0) * (0.5 * x).ln();
-
-        let log_leading = (2.0 / PI).ln() + log_x_half_pow - log_gamma_v_plus_half - log_sqrt_pi;
-
-        // Check for overflow
-        if log_leading > 700.0 {
-            return Ok(f64::INFINITY);
-        } else if log_leading < -700.0 {
-            return Ok(0.0);
-        }
-
-        let leading_term = log_leading.exp();
-
-        // Add first-order correction: multiply by (1 - (v^2 - 1/4)/(2x^2))
-        let correction_factor = 1.0 - (v * v - 0.25) / (2.0 * x * x);
-
-        Ok(leading_term * correction_factor)
-    }
-}
-
-/// Compute factorial ratios efficiently to avoid overflow
-#[allow(dead_code)]
-fn factorial_ratio(n: usize, k: usize) -> f64 {
-    if k > n {
-        return 0.0;
-    }
-
-    let mut result = 1.0;
-    for i in (k + 1)..=n {
-        result *= i as f64;
-    }
-    result
-}
-
-/// Enhanced asymptotic approximation for integrated modified Struve function of order 1
-#[allow(dead_code)]
-fn it_mod_struve_1_asymptotic(x: f64) -> SpecialResult<f64> {
-    // For large x, use the more sophisticated asymptotic expansion
-    // that properly accounts for the oscillatory behavior and higher-order terms
-
-    if x < 5.0 {
-        return Err(SpecialError::DomainError(
-            "x too small for asymptotic approximation".to_string(),
-        ));
-    }
-
-    // Use the relation with L_0(x) and the asymptotic properties
-    // ∫L_1(t)dt = x*L_0(x) - ∫L_0(t)dt + corrections
-
-    let mod_struve_0 = mod_struve(0.0, x)?;
-    let it_mod_struve_0 = it_mod_struve0(x)?;
-
-    // Main asymptotic term
-    let main_term = x * mod_struve_0 - it_mod_struve_0;
-
-    // Add higher-order corrections for better accuracy
-    let correction1 = 2.0 / PI; // Constant correction
-    let correction2 = -1.0 / (PI * x); // 1/x correction
-    let correction3 = 1.0 / (2.0 * PI * x * x); // 1/x^2 correction
-
-    Ok(main_term + correction1 + correction2 + correction3)
-}
-
-/// Calculate the logarithm of the gamma function for large arguments.
-/// This is more stable than calling gamma and then taking the log.
-#[allow(dead_code)]
-fn log_gamma(x: f64) -> SpecialResult<f64> {
-    if x <= 0.0 {
-        return Err(SpecialError::DomainError(
-            "log_gamma requires positive argument".to_string(),
-        ));
-    }
-
-    if x > 170.0 {
-        // Use Stirling's approximation for large arguments
-        // log(Γ(x)) ≈ (x-0.5)*log(x) - x + 0.5*log(2π) + 1/(12x) - ...
-        let log_2pi = PI.ln() + 2.0_f64.ln();
-        let result = (x - 0.5) * x.ln() - x + 0.5 * log_2pi + 1.0 / (12.0 * x);
-        Ok(result)
-    } else {
-        // For smaller arguments, compute gamma and take log
-        let g = gamma(x);
-        Ok(g.ln())
-    }
+        power_series(order, x, -1.0)
+            .ok()
+            .and_then(|series| series.accept(TOLERANCE, amplitude))
+            .or_else(|| asymptotic.accept(TOLERANCE, amplitude))
+            .ok_or_else(|| accuracy_error("struve", v, x))
+    })
 }
 
 /// Compute the Modified Struve function L_v(x)
 ///
-/// The Modified Struve function L_v(x) is related to the Struve function H_v(x) but
-/// uses hyperbolic instead of trigonometric functions in the integral representation.
+/// The modified Struve function L_v(x) is defined as (DLMF 11.2.2):
+///
+/// L_v(x) = (x/2)^(v+1) Σ_{k≥0} (x/2)^(2k) / [Γ(k+3/2) Γ(k+v+3/2)]
 ///
 /// # Arguments
 ///
-/// * `v` - Order parameter (can be any real number)
-/// * `x` - Argument (must be non-negative)
+/// * `v` - Order parameter (real, `|v| <= 1e5`)
+/// * `x` - Argument (negative values are allowed for integer orders only)
 ///
 /// # Returns
 ///
-/// * `f64` - Value of the Modified Struve function L_v(x)
+/// * `f64` - Value of the Modified Struve function L_v(x), infinite if it exceeds the range
+///   of `f64` (for order 0 from about x = 713.987 on)
+///
+/// # Errors
+///
+/// * [`SpecialError::DomainError`] for NaN, for an order out of range, and for a negative
+///   argument with a non-integer order
+/// * [`SpecialError::ConvergenceError`] if the accuracy target cannot be met
 ///
 /// # Examples
 ///
@@ -484,353 +616,135 @@ fn log_gamma(x: f64) -> SpecialResult<f64> {
 /// use scirs2_special::mod_struve;
 ///
 /// let l0_1 = mod_struve(0.0, 1.0).expect("mod_struve failed");
-/// println!("L_0(1.0) = {}", l0_1);
+/// assert!((l0_1 - 0.710_243_185_937_891).abs() < 1e-14);
 /// ```
-#[allow(dead_code)]
 pub fn mod_struve(v: f64, x: f64) -> SpecialResult<f64> {
-    if x.is_nan() || v.is_nan() {
-        return Err(SpecialError::DomainError(
-            "NaN input to mod_struve".to_string(),
-        ));
-    }
-
-    // Special case for x=0
-    if x == 0.0 {
-        if v > -1.0 {
-            return Ok(0.0);
-        } else if v == -1.0 {
-            return Ok(FRAC_2_PI); // 2/π
-        } else {
+    evaluate("mod_struve", v, x, |order, x| {
+        // L_v(x) / I_|v|(x) differs from 1 at most by an algebraic factor, far less than the
+        // margin of the overflow limit. This also bounds the number of series terms.
+        if x.is_infinite() || ln_bessel_i_estimate(v, x) > CERTAIN_OVERFLOW_LN {
             return Ok(f64::INFINITY);
         }
-    }
-
-    // Modified Struve function follows similar computation to Struve function
-    // with changes to the sign pattern in the series
-
-    if x.abs() < 20.0 {
-        // Use the series expansion for small x
-        // L_v(x) = (x/2)^(v+1) * sum_{k=0}^inf (x/2)^{2k} / [Gamma(k+3/2) * Gamma(k+v+3/2)]
-        // Same as struve_series but without alternating signs (all terms positive)
-        let z = 0.5 * x;
-        let z_squared = z * z;
-
-        // Special case for x near zero
-        if z.abs() < 1e-15 {
-            if v > -1.0 {
-                return Ok(0.0);
-            }
-            if v == -1.0 {
-                return Ok(FRAC_2_PI);
-            }
-            return Ok(f64::INFINITY);
-        }
-
-        // k=0 term: 1 / [Gamma(3/2) * Gamma(v+3/2)]
-        let g1_0: f64 = gamma(1.5);
-        let g2_0: f64 = gamma(v + 1.5);
-        if g2_0 == 0.0 || !g2_0.is_finite() || !g1_0.is_finite() {
-            return Err(SpecialError::ComputationError(
-                "Gamma function overflow in mod_struve series".to_string(),
-            ));
-        }
-
-        let mut term = 1.0 / (g1_0 * g2_0);
-        let mut sum = term;
-
-        for k in 1..200 {
-            let k_f = k as f64;
-            // Ratio: term_k / term_{k-1} = z^2 / [(k+1/2)*(k+v+1/2)]
-            let ratio = z_squared / ((k_f + 0.5) * (k_f + v + 0.5));
-            term *= ratio;
-
-            if !term.is_finite() {
-                break;
-            }
-
-            sum += term; // all terms positive for modified Struve
-
-            if term < 1e-15 * sum && k > 3 {
-                break;
-            }
-        }
-
-        // Multiply by (x/2)^(v+1)
-        let log_z = z.ln();
-        let z_pow_v_plus_1 = if log_z > 0.0 && (v + 1.0) * log_z > 700.0 {
-            f64::INFINITY
-        } else {
-            z.powf(v + 1.0)
-        };
-
-        Ok(sum * z_pow_v_plus_1)
-    } else {
-        // For large x, use the asymptotic approximation
-        if x > 100.0 && v > 20.0 {
-            // For very large x and v, the asymptotic form may not be accurate
-            // Fall back to series calculation with extended precision
-            let z = 0.5 * x;
-
-            // Use a stabilized series calculation in log space
-            let mut log_sum = f64::NEG_INFINITY; // log(0)
-            let mut k = 0;
-
-            while k < 50 {
-                let k_f64 = k as f64;
-
-                // Calculate log of the term
-                let log_g1 = log_gamma(k_f64 + 1.5)?;
-                let log_g2 = log_gamma(k_f64 + v + 1.5)?;
-                let log_term = 2.0 * k as f64 * z.ln() - log_g1 - log_g2;
-
-                // Add terms in log space using log-sum-exp trick
-                if log_sum == f64::NEG_INFINITY {
-                    log_sum = log_term;
-                } else {
-                    let max_log = log_sum.max(log_term);
-                    log_sum = max_log
-                        + (log_sum - max_log).exp().ln_1p()
-                        + (log_term - max_log).exp().ln();
-                }
-
-                // Check for convergence in log space
-                if (log_term - log_sum).exp() < 1e-15 && k > 10 {
-                    break;
-                }
-
-                k += 1;
-            }
-
-            // Final result in log space, then convert back
-            let log_result = log_sum + (v + 1.0) * z.ln();
-
-            // Check for overflow before converting from log space
-            if log_result > 700.0 {
-                return Ok(f64::INFINITY);
-            }
-
-            return Ok(log_result.exp());
-        }
-
-        // Standard asymptotic approximation for moderate to large x
-        if v == 0.0
-            || v == 1.0
-            || (v.fract() == 0.0 && v.abs() < 20.0)
-            || (v > 0.0 && v < 100.0 && x > 10.0)
-        {
-            // Use the asymptotic relation between modified Struve and Bessel functions
-            // L_v(x) ≈ I_v(x) - 2/(π*Γ(v+1/2)*Γ(1/2)) * (x/2)^(v-1)
-
-            // Get the modified Bessel function I_v(x)
-            let i_v = bessel_i_approximation(v, x)?;
-
-            // Calculate the correction term with safe handling of large values
-            let correction_term = if v == 0.0 {
-                // For v=0, the correction is different
-                2.0 / (PI * x)
-            } else if v == 1.0 {
-                // For v=1, another specific correction
-                // For v=1, use special form that handles precision better
-                let base_term = 2.0 / (PI * x);
-
-                // Be careful with the formula (1.0 + 2.0/(x*x))
-                // For large x, we can lose precision
-                if x > 10.0 {
-                    base_term * (1.0 + 2.0 / (x * x))
-                } else {
-                    // For smaller x, compute more carefully
-                    let x_sq = x * x;
-                    base_term * ((x_sq + 2.0) / x_sq)
-                }
-            } else {
-                // For other values, compute in log space to avoid overflow
-                let log_gamma_v_plus_half = log_gamma(v + 0.5)?;
-                let log_sqrt_pi = 0.5 * PI.ln(); // log(Γ(1/2)) = log(√π)
-
-                // Calculate (x/2)^(v-1) in log space
-                let log_x_half_pow = (v - 1.0) * (0.5 * x).ln();
-
-                // Combine all terms in log space
-                let log_correction =
-                    (2.0 / PI).ln() + log_x_half_pow - log_gamma_v_plus_half - log_sqrt_pi;
-
-                // Check for overflow before converting back from log space
-                if log_correction > 700.0 {
-                    f64::INFINITY
-                } else if log_correction < -700.0 {
-                    0.0 // Effectively zero due to underflow
-                } else {
-                    log_correction.exp()
-                }
-            };
-
-            // Combine the Bessel function and correction carefully
-            // I_v can get very large for large x, so check carefully
-            if i_v.is_infinite() && correction_term.is_infinite() {
-                Err(SpecialError::DomainError(
-                    "Indeterminate result (∞ - ∞) in mod_struve".to_string(),
-                ))
-            } else if i_v.is_infinite() {
-                Ok(i_v) // If I_v is infinite but correction is finite, return I_v
-            } else {
-                let result = i_v - correction_term;
-
-                // Final result check
-                if result.is_nan() {
-                    Err(SpecialError::DomainError(
-                        "Result is NaN in mod_struve calculation".to_string(),
-                    ))
-                } else {
-                    Ok(result)
-                }
-            }
-        } else {
-            // For more complex cases, use the series expansion with greater care
-            // We already have a good implementation for the series, so redirect
-            mod_struve(v, x)
-        }
-    }
+        power_series(order, x, 1.0)?
+            .accept(TOLERANCE, 0.0)
+            .ok_or_else(|| accuracy_error("mod_struve", v, x))
+    })
 }
 
-/// Helper function to approximate the modified Bessel function I_v(x) for large arguments.
-#[allow(dead_code)]
-fn bessel_i_approximation(v: f64, x: f64) -> SpecialResult<f64> {
-    // Modified Bessel function I_v(x) for large x
-    // Using the asymptotic expansion I_v(x) ~ e^x / sqrt(2πx) * (1 + O(1/x))
-
-    if v.is_nan() || x.is_nan() {
-        return Err(SpecialError::DomainError(
-            "NaN input to bessel_i_approximation".to_string(),
-        ));
-    }
-
-    if x <= 0.0 {
-        return Err(SpecialError::DomainError(
-            "Argument must be positive in bessel_i_approximation".to_string(),
-        ));
-    }
-
-    // Handle small x separately to avoid inaccuracies in the asymptotic formula
-    if x < 5.0 {
-        // Use series expansion for small x
-        let mut sum = 1.0; // First term (k=0)
-        let x_half = x / 2.0;
-        let x_half_sq = x_half * x_half;
-
-        if v == 0.0 {
-            // I₀(x) = Σ (x/2)^(2k) / (k!)^2
-            let mut term: f64 = 1.0;
-
-            for k in 1..40 {
-                term *= x_half_sq / (k as f64 * k as f64);
-                sum += term;
-
-                if term < 1e-15 * sum && k > 10 {
-                    break;
-                }
-            }
-
-            return Ok(sum);
-        } else if v == 1.0 {
-            // I₁(x) = (x/2) * Σ (x/2)^(2k) / (k!(k+1)!)
-            sum = 0.0;
-            let mut term = x_half;
-            sum += term;
-
-            for k in 1..40 {
-                term *= x_half_sq / (k as f64 * (k + 1) as f64);
-                sum += term;
-
-                if term < 1e-15 * sum && k > 10 {
-                    break;
-                }
-            }
-
-            return Ok(sum);
-        }
-    }
-
-    // For large x, use asymptotic formula that's accurate for large arguments
-    // I_v(x) ~ e^x / sqrt(2πx) * (1 + (4v²-1)/(8x) + (4v²-1)(4v²-9)/(2!(8x)²) + ...)
-
-    // Compute the first few terms of the expansion
-    let _one_over_x = 1.0 / x;
-    let v_squared = v * v;
-    let mu = 4.0 * v_squared - 1.0;
-
-    // First few terms of the asymptotic series
-    let mut series = 1.0;
-
-    if x > 10.0 {
-        // For very large x, include more terms
-        series += mu / (8.0 * x);
-
-        if x > 20.0 {
-            let term2 = mu * (mu - 8.0) / (2.0 * 64.0 * x * x);
-            series += term2;
-
-            if x > 40.0 {
-                let term3 = mu * (mu - 8.0) * (mu - 24.0) / (6.0 * 512.0 * x * x * x);
-                series += term3;
-            }
-        }
-    }
-
-    // Main asymptotic formula
-    // Using exp() with safeguards to prevent overflow
-    let result = if x > 700.0 {
-        // Handle potential overflow in exp(x)
-        let log_result = x - 0.5 * (2.0 * PI * x).ln() + series.ln();
-        if log_result > 700.0 {
-            f64::INFINITY
-        } else {
-            log_result.exp()
-        }
-    } else {
-        (x.exp() / (2.0 * PI * x).sqrt()) * series
-    };
-
-    Ok(result)
-}
-
-/// Compute squared factorial for small integers.
+/// Series of the `integrations`-fold integral of H_0 (`sign = -1`) or L_0 (`sign = 1`) from 0,
+/// for `x > 0`.
 ///
-/// Returns (n!)² but computed in a way that avoids overflow for larger values of n.
-/// Uses a log-space calculation for large values of n.
-#[allow(dead_code)]
-fn fact_squared(n: usize) -> f64 {
-    if n == 0 {
-        return 1.0;
-    }
+/// From DLMF 11.2.1 with v = 0: `H_0(x) = (2/π) Σ (-1)^k x^(2k+1) / [(2k+1)!!]^2`, and each integration
+/// divides the term by its new power.
+fn integral_series(x: f64, sign: f64, integrations: usize) -> SpecialResult<Estimate> {
+    let x_squared = DoubleDouble::new(x).square().mul_f64(sign);
+    let (sum, sum_error, exponent) = sum_series(
+        |k| {
+            let odd = (2 * k + 1) as f64;
+            let mut ratio = x_squared / DoubleDouble::new(odd * odd);
+            for j in 0..integrations {
+                ratio =
+                    ratio.mul_f64((2 * k + j) as f64) / DoubleDouble::new((2 * k + j + 2) as f64);
+            }
+            ratio
+        },
+        |_| true,
+    )?;
+    let divisor: f64 = (0..integrations).map(|j| (j + 2) as f64).product();
+    let mut total = Scaled::new(DoubleDouble::new(x))
+        .powi(1 + integrations as i64)
+        .times(sum.mul_f64(FRAC_2_PI / divisor));
+    total.exponent += exponent;
+    let value = total.to_f64();
+    let error = if value.is_infinite() {
+        0.0
+    } else {
+        value.abs() * (sum_error + 8.0 * f64::EPSILON)
+    };
+    Ok(Estimate { value, error })
+}
 
-    // For small n, use direct computation to avoid logarithm overhead
-    if n <= 10 {
-        let mut result = 1.0;
-        for i in 1..=n {
-            let i_f64 = i as f64;
-            result *= i_f64 * i_f64;
+/// `∫_0^x H_0(t) dt` for large x, as `∫_0^x (H_0 - Y_0) dt + ∫_0^x Y_0 dt`.
+fn integral_struve0_large_argument(x: f64) -> Estimate {
+    /// Euler-Mascheroni constant
+    const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
+
+    // DLMF 11.6.3: (2/π) [ln(2x) + γ + Σ_{k≥1} (-1)^(k+1) (2k)! (2k-1)! / ((k!)^2 (2x)^(2k))]
+    let x_inverse = 1.0 / x;
+    let mut term = 0.5 * x_inverse * x_inverse;
+    let mut difference = term;
+    let mut truncation = term;
+    for k in 1..200 {
+        let k = k as f64;
+        let odd = 2.0 * k + 1.0;
+        let next = -term * (k * odd * odd / (k + 1.0) * x_inverse) * x_inverse;
+        truncation = next.abs();
+        if next.abs() >= term.abs() {
+            break;
         }
-        return result;
+        term = next;
+        difference += term;
+        if term.abs() < 1e-19 {
+            break;
+        }
     }
+    let smooth = FRAC_2_PI * (LN_2 + x.ln() + EULER_GAMMA + difference);
 
-    // For larger n, use logarithms to avoid overflow
-    let mut log_result = 0.0;
-    for i in 1..=n {
-        log_result += 2.0 * (i as f64).ln();
+    // Integrating Hankel's expansion Y_0 + (...) = Im[sqrt(2/(πt)) e^(i(t-π/4)) Σ i^k a_k / t^k]
+    // term by term gives -i sqrt(2/(πx)) e^(i(x-π/4)) Σ i^k b_k / x^k with
+    // b_k = a_k - (k - 1/2) b_(k-1). The constant is zero because ∫_0^∞ Y_0 dt = 0.
+    let mut a = 1.0;
+    let mut b = 1.0;
+    let mut power = 1.0;
+    let mut p = 1.0;
+    let mut q = 0.0;
+    let mut last = 1.0_f64;
+    for k in 1..200 {
+        let index = k as f64;
+        let odd = 2.0 * index - 1.0;
+        a *= -odd * odd / (8.0 * index);
+        b = a - (index - 0.5) * b;
+        power *= x_inverse;
+        let next = b * power;
+        if !next.is_finite() || next.abs() >= last.abs() {
+            break;
+        }
+        last = next;
+        match k % 4 {
+            0 => p += next,
+            1 => q += next,
+            2 => p -= next,
+            _ => q -= next,
+        }
+        if next.abs() < 1e-19 {
+            break;
+        }
     }
+    let (sin_x, cos_x) = x.sin_cos();
+    let (sin_shift, cos_shift) = FRAC_PI_4.sin_cos();
+    let sin_phase = sin_x * cos_shift - cos_x * sin_shift;
+    let cos_phase = cos_x * cos_shift + sin_x * sin_shift;
+    let amplitude = (FRAC_2_PI * x_inverse).sqrt();
+    let oscillating = amplitude * (sin_phase * q - cos_phase * p);
 
-    // Check for overflow before exponentiating
-    if log_result > 700.0 {
-        // Near ln(f64::MAX)
-        return f64::INFINITY;
+    let value = smooth + oscillating;
+    Estimate {
+        value,
+        error: 8.0 * f64::EPSILON * value.abs() + truncation + amplitude * last.abs(),
     }
+}
 
-    log_result.exp()
+fn integral_struve0(x: f64) -> SpecialResult<Estimate> {
+    if x < MIN_ASYMPTOTIC_X_INTEGRAL {
+        integral_series(x, -1.0, 1)
+    } else {
+        Ok(integral_struve0_large_argument(x))
+    }
 }
 
 /// Compute the integrated Struve function of order 0
 ///
-/// This function computes the integral of H_0(t) from 0 to x.
+/// This function computes the integral of H_0(t) from 0 to x. It is an even function of x.
 ///
 /// # Arguments
 ///
@@ -846,142 +760,31 @@ fn fact_squared(n: usize) -> f64 {
 /// use scirs2_special::it_struve0;
 ///
 /// let its0_1 = it_struve0(1.0).expect("it_struve0 failed");
-/// println!("∫_0_^1 H_0(t) dt = {}", its0_1);
+/// assert!((its0_1 - 0.301_090_426_708_055_5).abs() < 1e-15);
 /// ```
-#[allow(dead_code)]
 pub fn it_struve0(x: f64) -> SpecialResult<f64> {
     if x.is_nan() {
         return Err(SpecialError::DomainError(
             "NaN input to it_struve0".to_string(),
         ));
     }
-
     if x == 0.0 {
         return Ok(0.0);
     }
-
-    // Special case for x near zero - with extended precision
-    if x.abs() < 1e-15 {
-        return Ok(0.0);
+    if x.is_infinite() {
+        return Ok(f64::INFINITY);
     }
-
-    if x.abs() < 20.0 {
-        // Use the series expansion with improved numerical stability
-        let mut sum: f64 = 0.0;
-        let x2 = x * x;
-
-        // Starting conditions to ensure stable calculation
-        let mut prev_sum = 0.0;
-        let mut num_equal_terms = 0;
-
-        for k in 0..50 {
-            // Extended iteration limit for better precision
-            let factor = if k % 2 == 0 { 1.0 } else { -1.0 };
-            let k_f64 = k as f64;
-
-            // Calculate the term with protection against overflow
-            let denom1 = 2.0 * k_f64 + 1.0;
-            let denom2 = 2.0 * k_f64 + 3.0;
-
-            // Calculate term value - using scoping to ensure it's available throughout the loop
-            let term = if k > 15 {
-                // For large k, use log-space calculation
-                // Compute x^(2k) carefully to avoid overflow
-                let log_x2k = 2.0 * k_f64 * x2.ln();
-                let log_fact_squared = fact_squared_log(k);
-                let log_term = log_x2k - (denom1 * denom2).ln() - log_fact_squared;
-
-                // Convert back to linear space
-                factor * log_term.exp()
-            } else {
-                // For small k, direct calculation is stable
-                let fac_sq = fact_squared(k);
-                factor * x2.powi(k as i32) / (denom1 * denom2 * fac_sq)
-            };
-
-            // Skip terms that could cause numerical instability
-            if !term.is_finite() {
-                break;
-            }
-
-            sum += term;
-
-            // Multiple convergence criteria for robustness
-            let abs_term = term.abs();
-            let abs_sum = sum.abs().max(1e-300); // Avoid division by zero
-
-            // Absolute and relative tolerance checks
-            if (abs_term < 1e-15) || (abs_term < 1e-15 * abs_sum) {
-                break;
-            }
-
-            // Check if sum is stabilizing
-            if (sum - prev_sum).abs() < 1e-15 * abs_sum {
-                num_equal_terms += 1;
-                if num_equal_terms > 3 {
-                    // Exit after several iterations without significant change
-                    break;
-                }
-            } else {
-                num_equal_terms = 0;
-            }
-
-            prev_sum = sum;
-        }
-
-        Ok(sum * 2.0 * x * x / PI)
-    } else {
-        // For large x, use improved asymptotic approximation
-        let struve_0 = struve(0.0, x)?;
-        let bessel_j1 = j1(x);
-
-        // For very large x, the subtraction can lose precision, so compute more carefully
-        if x > 100.0 {
-            // For very large x, struve_0 ~ y0(x) and j1(x) ~ sqrt(2/πx) * cos(x-3π/4)
-            // The asymptotic behavior becomes approximately:
-            // it_struve0(x) ~ (y0(x) - j1(x)/x) * x + 1.0 - 2.0/π
-
-            // Compute in a way that preserves significant digits
-            let term1 = struve_0 * x;
-            let term2 = bessel_j1 * x;
-            let term3 = 1.0 - 2.0 / PI;
-
-            // Add terms in order of increasing magnitude
-            let result = term3 + (term1 - term2);
-
-            // Check for NaN (which could occur from 0*∞ or ∞-∞)
-            if result.is_nan() {
-                Err(SpecialError::DomainError(
-                    "NaN result in it_struve0 calculation".to_string(),
-                ))
-            } else {
-                Ok(result)
-            }
-        } else {
-            // For moderate x, the standard formula works well
-            Ok(struve_0 * x - bessel_j1 * x + 1.0 - 2.0 / PI)
-        }
-    }
-}
-
-/// Compute the logarithm of the squared factorial for larger values
-#[allow(dead_code)]
-fn fact_squared_log(n: usize) -> f64 {
-    if n == 0 {
-        return 0.0; // log(1) = 0
-    }
-
-    let mut result = 0.0;
-    for i in 1..=n {
-        result += 2.0 * (i as f64).ln();
-    }
-
-    result
+    integral_struve0(x.abs())?
+        .accept(TOLERANCE, 0.0)
+        .ok_or_else(|| accuracy_error("it_struve0", 0.0, x))
 }
 
 /// Compute the second integration of the Struve function of order 0
 ///
-/// This function computes the second integral of H_0(t) from 0 to x.
+/// This function computes the second integral of H_0(t) from 0 to x, i.e.
+/// `∫_0^x ∫_0^t H_0(s) ds dt`. It is an odd function of x.
+///
+/// This is not SciPy's `it2struve0`, which is the integral of `H_0(t)/t` from x to infinity.
 ///
 /// # Arguments
 ///
@@ -999,47 +802,45 @@ fn fact_squared_log(n: usize) -> f64 {
 /// let it2s0_1 = it2_struve0(1.0).expect("it2_struve0 failed");
 /// println!("∫_0_^x ∫_0_^t H_0(s) ds dt = {}", it2s0_1);
 /// ```
-#[allow(dead_code)]
 pub fn it2_struve0(x: f64) -> SpecialResult<f64> {
     if x.is_nan() {
         return Err(SpecialError::DomainError(
             "NaN input to it2_struve0".to_string(),
         ));
     }
-
     if x == 0.0 {
         return Ok(0.0);
     }
-
-    if x.abs() < 20.0 {
-        // Use the series expansion
-        let mut sum: f64 = 0.0;
-        let x2 = x * x;
-
-        for k in 0..30 {
-            let factor = if k % 2 == 0 { 1.0 } else { -1.0 };
-            let term = factor * x2.powi(k as i32)
-                / ((2.0 * k as f64 + 1.0)
-                    * (2.0 * k as f64 + 3.0)
-                    * (2.0 * k as f64 + 5.0)
-                    * fact_squared(k));
-            sum += term;
-
-            if term.abs() < 1e-15 * sum.abs() {
-                break;
-            }
-        }
-
-        Ok(sum * 2.0 * x * x * x / PI)
-    } else {
-        // For large x, use enhanced asymptotic approximation
-        it_mod_struve_1_asymptotic(x)
+    if x.is_infinite() {
+        return Ok(x);
     }
+    let magnitude = x.abs();
+    let estimate = if magnitude < MIN_ASYMPTOTIC_X_INTEGRAL {
+        integral_series(magnitude, -1.0, 2)?
+    } else {
+        // Integration by parts with d/dt [t H_1(t)] = t H_0(t) (DLMF 11.4.27).
+        let first = integral_struve0(magnitude)?;
+        let h1 = large_argument(
+            Order {
+                integer: 1,
+                fraction: 0.0,
+            },
+            magnitude,
+        );
+        Estimate {
+            value: magnitude * (first.value - h1.value),
+            error: magnitude * (first.error + h1.error),
+        }
+    };
+    let value = estimate
+        .accept(TOLERANCE, 0.0)
+        .ok_or_else(|| accuracy_error("it2_struve0", 0.0, x))?;
+    Ok(value.copysign(x))
 }
 
 /// Compute the integrated modified Struve function of order 0
 ///
-/// This function computes the integral of L_0(t) from 0 to x.
+/// This function computes the integral of L_0(t) from 0 to x. It is an even function of x.
 ///
 /// # Arguments
 ///
@@ -1047,7 +848,8 @@ pub fn it2_struve0(x: f64) -> SpecialResult<f64> {
 ///
 /// # Returns
 ///
-/// * `f64` - Value of the integrated modified Struve function
+/// * `f64` - Value of the integrated modified Struve function, infinite if it exceeds the
+///   range of `f64`
 ///
 /// # Examples
 ///
@@ -1057,42 +859,22 @@ pub fn it2_struve0(x: f64) -> SpecialResult<f64> {
 /// let itl0_1 = it_mod_struve0(1.0).expect("it_mod_struve0 failed");
 /// println!("∫_0_^1 L_0(t) dt = {}", itl0_1);
 /// ```
-#[allow(dead_code)]
 pub fn it_mod_struve0(x: f64) -> SpecialResult<f64> {
     if x.is_nan() {
         return Err(SpecialError::DomainError(
             "NaN input to it_mod_struve0".to_string(),
         ));
     }
-
     if x == 0.0 {
         return Ok(0.0);
     }
-
-    if x.abs() < 20.0 {
-        // Use the series expansion
-        let mut sum: f64 = 0.0;
-        let x2 = x * x;
-
-        for k in 0..30 {
-            let term = x2.powi(k as i32)
-                / ((2.0 * k as f64 + 1.0) * (2.0 * k as f64 + 3.0) * fact_squared(k));
-            sum += term;
-
-            if term.abs() < 1e-15 * sum.abs() {
-                break;
-            }
-        }
-
-        Ok(sum * 2.0 * x * x / PI)
-    } else {
-        // For large x, use asymptotic approximation
-        // This is a simplified version
-        let mod_struve_0 = mod_struve(0.0, x)?;
-        let bessel_i1 = bessel_i_approximation(1.0, x)?;
-
-        Ok(mod_struve_0 * x - bessel_i1 * x + 2.0 / PI * (x.exp() - 1.0))
+    let magnitude = x.abs();
+    if magnitude.is_infinite() || ln_bessel_i_estimate(0.0, magnitude) > CERTAIN_OVERFLOW_LN {
+        return Ok(f64::INFINITY);
     }
+    integral_series(magnitude, 1.0, 1)?
+        .accept(TOLERANCE, 0.0)
+        .ok_or_else(|| accuracy_error("it_mod_struve0", 0.0, x))
 }
 
 #[cfg(test)]
@@ -1369,5 +1151,234 @@ mod tests {
         let r3 = it_mod_struve0(3.0).expect("it_mod_struve0(3) failed");
         assert!(r2 > r1, "integral of L_0 should be increasing: {r1} < {r2}");
         assert!(r3 > r2, "integral of L_0 should be increasing: {r2} < {r3}");
+    }
+
+    // Reference values: the power series summed with mpmath at 70 and more digits.
+
+    fn assert_close(name: &str, value: SpecialResult<f64>, expected: f64) {
+        let value = value.unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(
+            (value - expected).abs() <= 1e-12 * expected.abs(),
+            "{name} = {value:e}, expected {expected:e}"
+        );
+    }
+
+    #[test]
+    fn struve_matches_reference_values() {
+        let cases = [
+            (0.0, 20.0, 0.09439369808132345),
+            (0.0, 30.0, -0.09609842155416211),
+            (0.0, 60.5, 0.008234972014039684),
+            (1.0, 25.0, 0.5388036213269295),
+            (1.0, 90.0, 0.6105110997378419),
+            (-1.0, 30.0, -0.08513060597940864),
+            (-20.0, 30.0, -0.1684815208058434),
+            (-20.0, 80.0, 0.004048440073729613),
+            (-3.5, 60.0, 0.094558348480472),
+            (-0.3, 25.0, -0.06482329762972444),
+            (-0.3, 1000.0, 0.01549382678809025),
+            (0.5, 40.0, 0.21029528177740342),
+            (2.3, 7.0, 1.9087588656455743),
+            (5.0, 35.0, 1018.6213657737663),
+            (9.5, 100.0, 430221259.1218899),
+            (20.0, 30.0, 24293.91525928226),
+            (33.3, 45.0, 6432282.102659868),
+            (50.0, 20.0, 1.6922884916884292e-15),
+            (50.0, 95.0, 1.9134027547103117e+18),
+            (80.0, 100.0, 1.1878186257366122e+16),
+            (100.0, 45.0, 5.130140527995116e-24),
+            (100.5, 50.0, 8.390236929691787e-20),
+            (100.0, 100.0, 97523575911.86113),
+            (-10.5, 12.0, 0.29469968409768454),
+            (-50.5, 40.0, 0.0004740924328653237),
+        ];
+        for (v, x, expected) in cases {
+            assert_close(&format!("H_{v}({x})"), struve(v, x), expected);
+        }
+    }
+
+    #[test]
+    fn mod_struve_matches_reference_values() {
+        let cases = [
+            (0.0, 0.5, 0.32724069939418077),
+            (0.0, 20.0, 43558282.52764104),
+            (0.0, 100.0, 1.0737517071310738e+42),
+            (0.0, 713.0, 6.705128263670996e+307),
+            (1.0, 20.0, 42454972.75011198),
+            (1.0, 300.0, 4.468381385036955e+128),
+            (5.0, 20.0, 23018286.731382865),
+            (50.0, 20.0, 2.144239466802569e-14),
+            (-0.3, 25.0, 5763958753.414073),
+            (-1.0, 40.0, 1.4707396163259352e+16),
+            (-1.5, 3.0, 3.0994834567256357),
+            (-7.7, 2.0, -199.61452715445463),
+            (-7.7, 60.0, 3.5836464562231196e+24),
+            (-20.0, 30.0, 1126985104.4483771),
+            (-20.0, 100.0, 1.4483461256427172e+41),
+            (-19.5, 5.0, 1.4401881360100127e-10),
+            (9.5, 100.0, 6.824790624459142e+41),
+            (20.0, 21.0, 12712.887493120468),
+            (20.0, 150.0, 1.19472199981988e+63),
+            (33.3, 45.0, 13528981890789.145),
+            (80.0, 100.0, 5.112982902822251e+28),
+            (100.5, 50.0, 1.3205692847515234e-16),
+            (100.0, 1.0, 4.758958132665197e-190),
+            (100.0, 100.0, 4.6415349415224987e+21),
+        ];
+        for (v, x, expected) in cases {
+            assert_close(&format!("L_{v}({x})"), mod_struve(v, x), expected);
+        }
+    }
+
+    #[test]
+    fn integrals_match_reference_values() {
+        let single = [
+            (0.1, 0.0031813309450793603),
+            (1.0, 0.30109042670805547),
+            (5.0, 2.044243662660234),
+            (20.0, 2.5484516922939573),
+            (37.5, 3.0460578788282384),
+            (38.5, 3.00451276084984),
+            (60.0, 3.5064226106670193),
+            (100.0, 3.720914252854685),
+            (1000.0, 5.181562994674866),
+        ];
+        for (x, expected) in single {
+            assert_close(&format!("∫ H_0 at {x}"), it_struve0(x), expected);
+            assert_close(&format!("∫ H_0 at -{x}"), it_struve0(-x), expected);
+        }
+        let double = [
+            (0.1, 0.00010606793436538061),
+            (1.0, 0.10263309050611108),
+            (5.0, 6.182158584330848),
+            (20.0, 41.515270160058286),
+            (37.5, 93.08120382069802),
+            (38.5, 96.09717144298598),
+            (60.0, 166.66539221168674),
+            (100.0, 310.46031495826713),
+            (1000.0, 4569.726916981774),
+        ];
+        for (x, expected) in double {
+            assert_close(&format!("∫∫ H_0 at {x}"), it2_struve0(x), expected);
+            assert_close(&format!("∫∫ H_0 at -{x}"), it2_struve0(-x), -expected);
+        }
+        let modified = [
+            (0.1, 0.0031848677217368717),
+            (1.0, 0.3364726286440384),
+            (5.0, 30.030788113159435),
+            (20.0, 44758596.19878038),
+            (37.5, 1280693999522079.0),
+            (38.5, 3434177845367658.5),
+            (60.0, 5.944696042175824e+24),
+            (100.0, 1.079217066847346e+42),
+            (700.0, 1.530688656412344e+302),
+        ];
+        for (x, expected) in modified {
+            assert_close(&format!("∫ L_0 at {x}"), it_mod_struve0(x), expected);
+            assert_close(&format!("∫ L_0 at -{x}"), it_mod_struve0(-x), expected);
+        }
+    }
+
+    #[test]
+    fn half_integer_orders_are_elementary() {
+        // DLMF 11.4.5 and 11.4.7: H_(1/2) and L_(1/2); DLMF 11.4.3 and 11.4.4 at n = 0
+        for x in [0.3_f64, 2.0, 11.0, 34.0, 36.0, 77.0] {
+            let factor = (2.0 / (PI * x)).sqrt();
+            assert_close(
+                "H_1/2",
+                struve(0.5, x),
+                2.0 * factor * (0.5 * x).sin().powi(2),
+            );
+            assert_close(
+                "L_1/2",
+                mod_struve(0.5, x),
+                2.0 * factor * (0.5 * x).sinh().powi(2),
+            );
+            assert_close("H_-1/2", struve(-0.5, x), factor * x.sin());
+            assert_close("L_-1/2", mod_struve(-0.5, x), factor * x.sinh());
+        }
+    }
+
+    #[test]
+    fn recurrence_holds_across_the_method_boundaries() {
+        // DLMF 11.4.23 and 11.4.25:
+        // C_(v-1) ± C_(v+1) = (2v/x) C_v + (x/2)^v / (√π Γ(v+3/2)) with ∓ on the last term
+        for x in [29.0_f64, 34.9, 35.1, 44.0, 61.0, 99.0] {
+            for v in [0.7_f64, 1.0, 3.5, 8.0, 17.3, 28.0] {
+                let inhomogeneous = (0.5 * x).powf(v) / (PI.sqrt() * gamma(v + 1.5));
+                let h = |v| struve(v, x).expect("struve");
+                let terms = [h(v - 1.0), h(v + 1.0), -2.0 * v / x * h(v), -inhomogeneous];
+                let size = terms.iter().fold(0.0_f64, |m, t| m.max(t.abs()));
+                assert!(
+                    terms.iter().sum::<f64>().abs() < 1e-12 * size,
+                    "H at order {v}, x = {x}"
+                );
+                let l = |v| mod_struve(v, x).expect("mod_struve");
+                let terms = [l(v - 1.0), -l(v + 1.0), -2.0 * v / x * l(v), -inhomogeneous];
+                let size = terms.iter().fold(0.0_f64, |m, t| m.max(t.abs()));
+                assert!(
+                    terms.iter().sum::<f64>().abs() < 1e-12 * size,
+                    "L at order {v}, x = {x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn whole_grid_is_computed() {
+        // Every point has to give a value (no error and no NaN), and L_v grows with x for v >= -1.
+        for v in -20..=100 {
+            for order in [f64::from(v), f64::from(v) + 0.37] {
+                let mut previous = 0.0;
+                for i in 1..=50 {
+                    let x = 2.0 * f64::from(i);
+                    let h = struve(order, x).unwrap_or_else(|e| panic!("{e}"));
+                    assert!(h.is_finite(), "H_{order}({x}) = {h}");
+                    let l = mod_struve(order, x).unwrap_or_else(|e| panic!("{e}"));
+                    assert!(l.is_finite(), "L_{order}({x}) = {l}");
+                    if order >= -1.0 {
+                        assert!(l > previous, "L_{order}({x}) = {l} after {previous}");
+                        previous = l;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mod_struve_overflows_to_infinity() {
+        assert!(mod_struve(0.0, 713.9).expect("finite").is_finite());
+        for (v, x) in [
+            (0.0, 714.0),
+            (-0.3, 720.0),
+            (-20.0, 1e4),
+            (100.5, 1e300),
+            (5.0, f64::INFINITY),
+        ] {
+            assert_eq!(mod_struve(v, x).expect("overflow"), f64::INFINITY);
+        }
+        assert_eq!(mod_struve(0.0, -714.0).expect("odd"), f64::NEG_INFINITY);
+        assert_eq!(it_mod_struve0(800.0).expect("overflow"), f64::INFINITY);
+    }
+
+    #[test]
+    fn limits_and_parity() {
+        assert_eq!(struve(0.0, f64::INFINITY).expect("limit"), 0.0);
+        assert_eq!(struve(1.0, f64::INFINITY).expect("limit"), FRAC_2_PI);
+        assert_eq!(struve(2.0, f64::INFINITY).expect("limit"), f64::INFINITY);
+        // H_(-3/2) = -J_(3/2) vanishes at 0; the sign of the pole is that of 1/Γ(v + 3/2).
+        for f in [struve, mod_struve] {
+            assert_eq!(f(-1.5, 0.0).expect("zero"), 0.0);
+            assert_eq!(f(-1.2, 0.0).expect("pole"), f64::INFINITY);
+            assert_eq!(f(-2.0, 0.0).expect("pole"), f64::NEG_INFINITY);
+            for x in [3.0, 40.0] {
+                let value = |v, x| f(v, x).expect("value");
+                assert_eq!(value(0.0, -x), -value(0.0, x));
+                assert_eq!(value(1.0, -x), value(1.0, x));
+                assert_eq!(value(-3.0, -x), value(-3.0, x));
+            }
+            assert!(f(0.5, -1.0).is_err());
+            assert!(f(1e6, 1.0).is_err());
+        }
     }
 }
