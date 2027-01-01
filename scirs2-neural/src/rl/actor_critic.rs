@@ -189,7 +189,7 @@ impl ActorNetwork {
     /// SGD update for the actor.
     ///
     /// `advantage` is A(s, a); `action` is the selected action index.
-    /// Gradient: `∇_θ [-log π(a|s) · A + β · H[π]]`
+    /// Gradient: `∇_θ [-log π(a|s) · A - β · H[π]]`
     pub fn update(
         &mut self,
         obs: &[f32],
@@ -208,33 +208,20 @@ impl ActorNetwork {
         let logits = cache.last().expect("non-empty");
         let probs = softmax(logits);
 
-        // Policy gradient delta at the softmax output layer:
-        // ∂L/∂logit_i = π_i · (-advantage) − entropy_coef · (1 - π_i + ln π_i · ... )
-        // Simplified: cross-entropy gradient for the chosen action, scaled by advantage,
-        // plus entropy gradient.
-        //
-        // L_policy = -log π(a) * advantage
-        // L_entropy = -entropy_coef * entropy
-        //
-        // Combined delta at softmax output (before softmax, i.e. at logits):
-        //   ∂L/∂z_i = π_i * (-advantage) + delta_{i,action} * advantage
-        //            + entropy_coef * (log π_i + 1) * π_i  ← entropy gradient
-        //
-        // Concisely: for cross-entropy term: δ_i = π_i  (i≠a), δ_a = π_a - 1
-        // scaled by advantage; entropy term: δ_i += entropy_coef * π_i * (ln π_i + 1)
-        let mut delta = vec![0.0_f32; self.num_actions];
-        for i in 0..self.num_actions {
-            let ce_grad = if i == action {
-                probs[i] - 1.0
-            } else {
-                probs[i]
-            };
-            let ent_grad = entropy_coef * probs[i] * (probs[i].max(1e-8).ln() + 1.0);
-            // Policy gradient loss L = -A·log π(a); gradient w.r.t. logit_i:
-            // ∂L/∂z_i = A·(π_i − 1_{i=a}), so delta = advantage * ce_grad
-            // (sgd_step subtracts lr*delta, driving logit_a up when A>0)
-            delta[i] = advantage * ce_grad + ent_grad;
-        }
+        // Gradient of `-A log π(a) - β H[π]` with respect to the logits:
+        //   A (π_i - 1_{i=a}) + β π_i (ln π_i + H)
+        let log_probs: Vec<f32> = probs.iter().map(|p| p.max(1e-30).ln()).collect();
+        let entropy: f32 = -probs
+            .iter()
+            .zip(&log_probs)
+            .map(|(p, l)| p * l)
+            .sum::<f32>();
+        let delta: Vec<f32> = (0..self.num_actions)
+            .map(|i| {
+                let chosen = if i == action { 1.0 } else { 0.0 };
+                advantage * (probs[i] - chosen) + entropy_coef * probs[i] * (log_probs[i] + entropy)
+            })
+            .collect();
 
         self.mlp.sgd_step(&cache, &delta, lr);
         Ok(-probs[action].max(1e-8).ln() * advantage)
@@ -727,5 +714,34 @@ mod tests {
             probs_before[0],
             probs_after[0]
         );
+    }
+
+    #[test]
+    fn actor_step_is_the_gradient_of_the_loss() {
+        let mut actor = ActorNetwork::new(4, &[], 3);
+        actor.mlp.biases[0] = vec![0.4, -0.3, 0.1];
+        let (action, advantage, beta) = (1, 0.7, 0.5);
+        let loss = |actor: &ActorNetwork| {
+            let p = actor.probs(&obs4()).expect("probs");
+            -advantage * p[action].ln() + beta * p.iter().map(|p| p * p.ln()).sum::<f32>()
+        };
+        let numeric: Vec<f32> = (0..3)
+            .map(|i| {
+                let shifted = |h: f32| {
+                    let mut actor = actor.clone();
+                    actor.mlp.biases[0][i] += h;
+                    loss(&actor)
+                };
+                (shifted(1e-2) - shifted(-1e-2)) / 2e-2
+            })
+            .collect();
+        let before = actor.mlp.biases[0].clone();
+        actor
+            .update(&obs4(), action, advantage, beta, 1.0)
+            .expect("update");
+        for i in 0..3 {
+            let step = before[i] - actor.mlp.biases[0][i];
+            assert!((step - numeric[i]).abs() < 1e-3, "{step} {}", numeric[i]);
+        }
     }
 }

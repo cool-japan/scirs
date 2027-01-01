@@ -574,14 +574,6 @@ impl<F: 'static> PPO<F> {
                 let mut clip_count = 0u64;
                 let mut kl_sum = 0.0_f64;
 
-                // We need gradients w.r.t. actor parameters.
-                // We use a numerical gradient approximation (REINFORCE-style
-                // weight update via log-prob gradient scaled by advantage).
-                //
-                // Full auto-diff would require a tape; here we compute the
-                // "pseudo-gradient" analytically for the Gaussian case and
-                // apply it via the chain rule through the MLP.
-
                 // Ratio r_t = exp(new_lp - old_lp)
                 let mut ratio_vec = Array1::zeros(mb_idx.len());
                 let mut clipped_ratio_vec = Array1::zeros(mb_idx.len());
@@ -615,9 +607,9 @@ impl<F: 'static> PPO<F> {
                 let ent_mean: f64 = entropy.sum() / batch_n;
 
                 // ── Actor gradient update (manual chain-rule) ──────────────
-                // Gradient of the clipped surrogate w.r.t. log_prob is:
-                //   g_lp[b] = -adv[b]  if ratio was NOT clipped
-                //             0         if ratio was clipped (gradient stops)
+                // The loss -min(r A, clip(r) A) has the gradient -r A with respect to the
+                // log-probability where the first term is the smaller one, as r' = r there,
+                // and zero where the clipped term is.
                 // Then g_log_prob flows back through the Gaussian log-prob
                 // to the mean network.
                 let mut g_mean = Array2::zeros((mb_idx.len(), self.act_dim));
@@ -629,9 +621,8 @@ impl<F: 'static> PPO<F> {
                 for b in 0..mb_idx.len() {
                     let ratio = ratio_vec[b];
                     let adv = advantage_used[b];
-                    // Was ratio clipped?
-                    let is_clipped = (ratio - 1.0).abs() > clip_eps;
-                    let g_surr = if is_clipped { 0.0 } else { -adv };
+                    let unclipped = ratio * adv <= clipped_ratio_vec[b] * adv;
+                    let g_surr = if unclipped { -ratio * adv } else { 0.0 };
 
                     for a in 0..self.act_dim {
                         let mu = means_out[[b, a]];
@@ -841,5 +832,51 @@ mod tests {
         // All advantages should be finite
         assert!(buf.advantages.iter().all(|a| a.is_finite()));
         assert!(buf.returns.iter().all(|r| r.is_finite()));
+    }
+
+    #[test]
+    fn ppo_step_is_the_gradient_of_the_clipped_loss() {
+        // Ratio and sign of the advantage, and whether the clipped term is the smaller one
+        for (ratio, advantage, clipped) in [
+            (1.1f64, 2.0, false),
+            (1.5, 2.0, true),
+            (1.5, -2.0, false),
+            (0.6, -2.0, true),
+            (0.6, 2.0, false),
+        ] {
+            let cfg = PPOConfig {
+                n_epochs: 1,
+                n_minibatches: 1,
+                lr: 1e-3,
+                ent_coef: 0.1,
+                ..Default::default()
+            };
+            let mut agent: PPO<f64> = PPO::new(2, 1, cfg);
+            let mut rollout = RolloutBuffer::new(1, 2, 1);
+            rollout.states.fill(0.3);
+            rollout.actions.fill(0.8);
+            rollout.advantages.fill(advantage);
+            let log_prob = |agent: &PPO<f64>| {
+                agent
+                    .policy
+                    .evaluate_actions(&rollout.states, &rollout.actions)
+                    .0[0]
+            };
+            let now = log_prob(&agent);
+            agent.policy.log_std[0] += 1e-6;
+            let slope = (log_prob(&agent) - now) / 1e-6;
+            agent.policy.log_std[0] -= 1e-6;
+
+            rollout.log_probs[0] = now - ratio.ln();
+            let before = agent.policy.log_std[0];
+            agent.update(&rollout);
+            let gradient = (before - agent.policy.log_std[0]) / 1e-3;
+            let expected = if clipped {
+                0.0
+            } else {
+                -ratio * advantage * slope
+            } - 0.1;
+            assert!((gradient - expected).abs() < 1e-4, "{gradient} {expected}");
+        }
     }
 }
