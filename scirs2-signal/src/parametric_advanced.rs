@@ -462,6 +462,13 @@ pub fn high_resolution_spectral_estimation(
     method: HighResolutionMethod,
     n_frequencies: usize,
 ) -> SignalResult<HighResolutionResult> {
+    let model_order = (signal.len() / 3).min(50);
+    if n_signals == 0 || n_signals >= model_order {
+        return Err(SignalError::ValueError(format!(
+            "The number of signals must be between 1 and {}",
+            model_order.saturating_sub(1)
+        )));
+    }
     match method {
         HighResolutionMethod::MUSIC => music_spectrum(signal, n_signals, n_frequencies),
         HighResolutionMethod::ESPRIT => esprit_estimation(signal, n_signals),
@@ -665,40 +672,132 @@ fn esprit_estimation(signal: &Array1<f64>, n_signals: usize) -> SignalResult<Hig
     })
 }
 
-/// Minimum norm algorithm
+/// Eigenvectors of the noise subspace
+fn noise_subspace(signal: &Array1<f64>, n_signals: usize) -> SignalResult<Vec<Array1<f64>>> {
+    let model_order = (signal.len() / 3).min(50);
+    let covariance = estimate_covariance_matrix_fb(signal, model_order)?;
+    let (eigenvalues, eigenvectors) = compute_eigendecomposition(&covariance)?;
+    let mut order: Vec<usize> = (0..model_order).collect();
+    order.sort_by(|&i, &j| eigenvalues[j].total_cmp(&eigenvalues[i]));
+    let columns = order[n_signals..].iter();
+    Ok(columns
+        .map(|&k| eigenvectors.column(k).to_owned())
+        .collect())
+}
+
+/// Minimum norm algorithm (Kumaresan and Tufts, IEEE Trans. AES 19, 134, 1983)
 ///
-/// NOTE: this currently reuses the MUSIC noise-subspace projection (both
-/// methods share the same eigendecomposition and differ only in how the
-/// noise-subspace projector is weighted) rather than implementing the
-/// distinct minimum-norm weighting; the `method` tag on the returned result
-/// is corrected to `MinNorm` so callers are not misled about which
-/// algorithm actually produced the spectrum.
-#[allow(dead_code)]
+/// Pseudospectrum, in dB below its maximum, of the shortest vector in the noise subspace with the first element 1
 fn min_norm_spectrum(
     signal: &Array1<f64>,
     n_signals: usize,
     n_frequencies: usize,
 ) -> SignalResult<HighResolutionResult> {
-    let mut result = music_spectrum(signal, n_signals, n_frequencies)?;
-    result.method = HighResolutionMethod::MinNorm;
-    Ok(result)
+    let noise = noise_subspace(signal, n_signals)?;
+    let model_order = noise[0].len();
+    let mut shortest = Array1::<f64>::zeros(model_order);
+    for vector in &noise {
+        shortest.scaled_add(vector[0], vector);
+    }
+    // The first element of the projected unit vector is the square of its length
+    if !(shortest[0] > 1e-14) {
+        return Err(SignalError::ComputationError(
+            "The noise subspace has no vector with the first element 1".to_string(),
+        ));
+    }
+    let frequencies: Vec<f64> = (0..n_frequencies)
+        .map(|i| i as f64 / n_frequencies as f64)
+        .collect();
+    let scale = 1.0 / shortest[0];
+    let levels: Vec<f64> = frequencies
+        .iter()
+        .map(|f| {
+            let terms = shortest.iter().enumerate();
+            let product: Complex64 = terms
+                .map(|(k, d)| Complex64::from_polar(scale * d, 2.0 * PI * f * k as f64))
+                .sum();
+            product.norm_sqr().max(1e-30)
+        })
+        .collect();
+    let lowest = levels.iter().copied().fold(f64::INFINITY, f64::min);
+    Ok(HighResolutionResult {
+        frequencies,
+        powers: levels.iter().map(|x| 10.0 * (lowest / x).log10()).collect(),
+        method: HighResolutionMethod::MinNorm,
+        model_order,
+        n_signals,
+    })
 }
 
-/// Root-MUSIC algorithm
+/// Root-MUSIC algorithm (Barabell, ICASSP 1983)
 ///
-/// NOTE: this currently reuses the ESPRIT rotational-invariance frequency
-/// estimator (a genuine eigenstructure method, not a fabricated stand-in)
-/// rather than the distinct polynomial-rooting formulation of Root-MUSIC;
-/// the `method` tag on the returned result is corrected to `RootMUSIC` so
-/// callers are not misled about which algorithm actually produced it.
-#[allow(dead_code)]
+/// The frequencies are the angles of the `n_signals` roots next to the unit circle, in it, of the polynomial whose values
+/// on the circle are the inverse of the MUSIC pseudospectrum. Of two conjugate roots only the one with the positive
+/// angle is returned. The powers are the moduli of the roots.
 fn root_music_estimation(
     signal: &Array1<f64>,
     n_signals: usize,
 ) -> SignalResult<HighResolutionResult> {
-    let mut result = esprit_estimation(signal, n_signals)?;
-    result.method = HighResolutionMethod::RootMUSIC;
-    Ok(result)
+    let noise = noise_subspace(signal, n_signals)?;
+    let model_order = noise[0].len();
+    // Autocorrelations of the eigenvectors, a symmetric polynomial
+    let lag = |k: usize| -> f64 {
+        let products = |v: &Array1<f64>| (0..model_order - k).map(|i| v[i] * v[i + k]).sum::<f64>();
+        noise.iter().map(products).sum()
+    };
+    let lags: Vec<f64> = (0..model_order).map(lag).collect();
+    let mut degree = model_order - 1;
+    while degree > 0 && lags[degree].abs() < 1e-14 * lags[0] {
+        degree -= 1;
+    }
+    let size = 2 * degree;
+    if size == 0 {
+        return Err(SignalError::ComputationError(
+            "The polynomial of the noise subspace is constant".to_string(),
+        ));
+    }
+    let mut companion = Array2::<f64>::zeros((size, size));
+    for i in 0..size {
+        companion[[i, size - 1]] = -lags[i.abs_diff(degree)] / lags[degree];
+        if i > 0 {
+            companion[[i, i - 1]] = 1.0;
+        }
+    }
+    let (roots, _) = linalg_eig(&companion.view(), None)
+        .map_err(|e| SignalError::ComputationError(format!("Root-MUSIC failed: {e}")))?;
+    // Roots come in pairs z, 1 / z*. Without noise both are on the circle, and rounding moves them by about 1e-8 in any
+    // direction
+    let mut candidates: Vec<Complex64> = roots
+        .iter()
+        .copied()
+        .filter(|z| z.norm() < 1.0 + 1e-5 && z.im > -1e-5)
+        .collect();
+    candidates.sort_by(|a, b| b.norm().total_cmp(&a.norm()));
+    let mut chosen: Vec<Complex64> = Vec::new();
+    let mut count = 0;
+    for z in candidates {
+        if count >= n_signals {
+            break;
+        }
+        if chosen.iter().any(|other| (z - other).norm() < 1e-5) {
+            continue;
+        }
+        count += if z.im.abs() < 1e-5 { 1 } else { 2 };
+        chosen.push(z);
+    }
+    let mut lines: Vec<(f64, f64)> = chosen
+        .iter()
+        .map(|z| (z.arg().abs() / (2.0 * PI), z.norm()))
+        .collect();
+    lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (frequencies, powers): (Vec<f64>, Vec<f64>) = lines.into_iter().unzip();
+    Ok(HighResolutionResult {
+        n_signals: frequencies.len(),
+        frequencies,
+        powers,
+        method: HighResolutionMethod::RootMUSIC,
+        model_order,
+    })
 }
 
 /// Helper function to solve the linear system `a * x = b` (or `a * X = B`
@@ -1100,4 +1199,64 @@ mod tests {
             }
         }
     }
+
+    /// Reference: the same quantities from `numpy.linalg.eigh` and `numpy.roots`
+    #[test]
+    fn min_norm_and_root_music() {
+        let noise = crate::prediction_error::tests::noise(120, 8);
+        let signal = |level: f64| -> Array1<f64> {
+            (0..120)
+                .map(|t| {
+                    let phase = 2.0 * PI * t as f64;
+                    (0.1 * phase).sin() + 0.8 * (0.23 * phase + 1.0).cos() + level * noise[t]
+                })
+                .collect()
+        };
+        let exact = high_resolution_spectral_estimation(
+            &signal(0.0),
+            4,
+            HighResolutionMethod::RootMUSIC,
+            64,
+        )
+        .expect("lines");
+        assert_eq!(exact.frequencies.len(), 2);
+        assert!((exact.frequencies[0] - 0.1).abs() < 1e-7);
+        assert!((exact.frequencies[1] - 0.23).abs() < 1e-7);
+
+        let root = high_resolution_spectral_estimation(
+            &signal(1.0),
+            4,
+            HighResolutionMethod::RootMUSIC,
+            64,
+        )
+        .expect("lines");
+        for (found, expected) in root.frequencies.iter().chain(&root.powers).zip(ROOTS) {
+            assert!((found - expected).abs() < 1e-8, "{found} {expected}");
+        }
+        let norm =
+            high_resolution_spectral_estimation(&signal(1.0), 4, HighResolutionMethod::MinNorm, 10)
+                .expect("spectrum");
+        for (found, expected) in norm.powers.iter().zip(MIN_NORM) {
+            assert!((found - expected).abs() < 1e-7, "{found} {expected}");
+        }
+    }
+
+    const ROOTS: [f64; 4] = [
+        0.10006500168742281,
+        0.2302801375464723,
+        0.9992004756344403,
+        0.9983460363267134,
+    ];
+    const MIN_NORM: [f64; 10] = [
+        -37.12608296846789,
+        -2.024123352295821e-12,
+        -36.20021170606099,
+        -37.8505445762299,
+        -37.573194276089936,
+        -37.53898024921564,
+        -37.57319427608995,
+        -37.85054457622985,
+        -36.20021170606099,
+        0.0,
+    ];
 }
