@@ -121,6 +121,7 @@ mod bessel_zeros;
 mod boxcox;
 mod carlson;
 mod combinatorial;
+mod confluent;
 mod constants;
 pub mod convenience;
 mod coulomb;

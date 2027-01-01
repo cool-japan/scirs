@@ -20,7 +20,9 @@
 //! This series converges for |z| < 1 but can be analytically continued
 //! to the entire complex plane (cut along [1, ∞)).
 
+use crate::confluent;
 use crate::error::{SpecialError, SpecialResult};
+use crate::gamma::real_kernels::{from_f64, to_f64};
 use crate::gamma::{gamma, gammaln};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::Debug;
@@ -396,74 +398,7 @@ where
         )));
     }
 
-    // Special case z = 0
-    if z == F::zero() {
-        return Ok(F::one());
-    }
-
-    // For large negative z, use Kummer transformation
-    // ₁F₁(a;b;z) = e^z ₁F₁(b-a;b;-z)
-    if z_f64 < -20.0 {
-        let exp_z = z.exp();
-        let transformed = hyp1f1_series(b - a, b, -z)?;
-        return Ok(exp_z * transformed);
-    }
-
-    // For large positive z, use asymptotic expansion
-    if z_f64 > 50.0 {
-        return hyp1f1_asymptotic(a, b, z);
-    }
-
-    // For moderate z, use direct series
-    hyp1f1_series(a, b, z)
-}
-
-/// Direct series for ₁F₁
-#[allow(dead_code)]
-fn hyp1f1_series<F>(a: F, b: F, z: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug + AddAssign + MulAssign,
-{
-    let mut sum = F::one();
-    let mut term = F::one();
-
-    for n in 1..MAX_SERIES_TERMS {
-        let n_f = const_f64::<F>(n as f64);
-        let n_minus_1 = const_f64::<F>((n - 1) as f64);
-
-        term = term * (a + n_minus_1) * z / ((b + n_minus_1) * n_f);
-        sum += term;
-
-        if term.abs() < const_f64::<F>(CONVERGENCE_TOL) * sum.abs() {
-            return Ok(sum);
-        }
-    }
-
-    Ok(sum)
-}
-
-/// Asymptotic expansion for large z
-#[allow(dead_code)]
-fn hyp1f1_asymptotic<F>(a: F, b: F, z: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug + AddAssign,
-{
-    // For large positive z:
-    // ₁F₁(a;b;z) ∼ Γ(b)/Γ(a) * e^z * z^(a-b) * (1 + O(1/z))
-
-    let gamma_b = gamma(b);
-    let gamma_a = gamma(a);
-
-    let exp_z = z.exp();
-    let z_power = z.powf(a - b);
-
-    // Leading term
-    let leading = gamma_b / gamma_a * exp_z * z_power;
-
-    // First correction term
-    let correction = (b - a) * (F::one() - a) / z;
-
-    Ok(leading * (F::one() + correction))
+    Ok(from_f64(confluent::hyp1f1(a_f64, b_f64, z_f64)?))
 }
 
 /// Enhanced confluent hypergeometric limit function ₀F₁(;a;z)
@@ -483,28 +418,7 @@ where
         )));
     }
 
-    // z = 0
-    if z == F::zero() {
-        return Ok(F::one());
-    }
-
-    // Direct series: ₀F₁(;a;z) = Σ z^n / ((a)_n * n!)
-    let mut sum = F::one();
-    let mut term = F::one();
-
-    for n in 1..MAX_SERIES_TERMS {
-        let n_f = const_f64::<F>(n as f64);
-        let n_minus_1 = const_f64::<F>((n - 1) as f64);
-
-        term = term * z / ((a + n_minus_1) * n_f);
-        sum += term;
-
-        if term.abs() < const_f64::<F>(CONVERGENCE_TOL) * sum.abs() {
-            return Ok(sum);
-        }
-    }
-
-    Ok(sum)
+    Ok(from_f64(confluent::hyp0f1(a_f64, to_f64(z))))
 }
 
 /// Regularized hypergeometric function ₂F₁(a,b;c;z) / Γ(c)
@@ -642,56 +556,11 @@ pub fn hyp1f1_regularized<F>(a: F, b: F, z: F) -> SpecialResult<F>
 where
     F: Float + FromPrimitive + Debug + AddAssign + MulAssign + SubAssign,
 {
-    let b_f64 = b
-        .to_f64()
-        .ok_or_else(|| SpecialError::ValueError("Failed to convert b to f64".to_string()))?;
-
-    // For b near a non-positive integer, compute specially
-    if b_f64 <= 0.0 && b_f64.fract().abs() < 1e-10 {
-        // At pole of Gamma(b): regularized form is finite
-        return hyp1f1_regularized_at_pole(a, b, z);
-    }
-
-    // For regular b, compute 1F1 / Gamma(b)
-    let gamma_b = gamma(b);
-    if gamma_b.abs() < const_f64::<F>(1e-300) {
-        return Ok(F::zero());
-    }
-    let hyp = hyp1f1_enhanced(a, b, z)?;
-    Ok(hyp / gamma_b)
-}
-
-/// Helper for regularized hyp1f1 at poles of Gamma(b)
-fn hyp1f1_regularized_at_pole<F>(a: F, b: F, z: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug + AddAssign + MulAssign,
-{
-    let b_f64 = b
-        .to_f64()
-        .ok_or_else(|| SpecialError::ValueError("Failed to convert b to f64".to_string()))?;
-    let m = (-b_f64).round() as usize;
-
-    // Compute the finite limit as b -> -m
-    // Using the series representation with careful cancellation
-    let mut sum = F::zero();
-    for n in (m + 1)..MAX_SERIES_TERMS {
-        let a_n = pochhammer_n(a, n);
-        let b_n = pochhammer_n(b, n);
-        let n_fact = factorial_n::<F>(n);
-
-        if b_n.abs() < const_f64::<F>(1e-300) {
-            continue;
-        }
-
-        let term = a_n * z.powi(n as i32) / (b_n * n_fact);
-        sum += term;
-
-        if n > m + 5 && term.abs() < const_f64::<F>(CONVERGENCE_TOL) * sum.abs() {
-            break;
-        }
-    }
-
-    Ok(sum)
+    Ok(from_f64(confluent::hyp1f1_regularized(
+        to_f64(a),
+        to_f64(b),
+        to_f64(z),
+    )?))
 }
 
 /// Whittaker function M_{kappa,mu}(z)
@@ -727,20 +596,16 @@ where
         ));
     }
 
-    let half = const_f64::<F>(0.5);
-    let one = F::one();
-    let two = const_f64::<F>(2.0);
-
-    // Parameters for 1F1
-    let a = mu - kappa + half;
-    let b = two * mu + one;
-
-    // Compute M_{k,m}(z) = exp(-z/2) * z^{m+1/2} * 1F1(a; b; z)
-    let exp_factor = (-z * half).exp();
-    let z_power = z.powf(mu + half);
-    let hyp = hyp1f1_enhanced(a, b, z)?;
-
-    Ok(exp_factor * z_power * hyp)
+    if z_f64.is_infinite() || z_f64.is_nan() {
+        return Err(SpecialError::DomainError("z must be finite".to_string()));
+    }
+    let (kappa, mu) = (to_f64(kappa), to_f64(mu));
+    Ok(from_f64(confluent::hyp1f1_times_exp(
+        mu - kappa + 0.5,
+        2.0 * mu + 1.0,
+        z_f64,
+        (mu + 0.5) * z_f64.ln() - 0.5 * z_f64,
+    )?))
 }
 
 /// Whittaker function W_{kappa,mu}(z)
@@ -776,22 +641,16 @@ where
         ));
     }
 
-    let half = const_f64::<F>(0.5);
-    let one = F::one();
-    let two = const_f64::<F>(2.0);
-
-    // Parameters for U
-    let a = mu - kappa + half;
-    let b = two * mu + one;
-
-    // W_{k,m}(z) = exp(-z/2) * z^{m+1/2} * U(a, b, z)
-    let exp_factor = (-z * half).exp();
-    let z_power = z.powf(mu + half);
-
-    // Use Tricomi U function from main hypergeometric module
-    let u_val = crate::hypergeometric::hyperu(a, b, z)?;
-
-    Ok(exp_factor * z_power * u_val)
+    if z_f64.is_infinite() || z_f64.is_nan() {
+        return Err(SpecialError::DomainError("z must be finite".to_string()));
+    }
+    let (kappa, mu) = (to_f64(kappa), to_f64(mu));
+    Ok(from_f64(confluent::hyperu_times_exp(
+        mu - kappa + 0.5,
+        2.0 * mu + 1.0,
+        z_f64,
+        (mu + 0.5) * z_f64.ln() - 0.5 * z_f64,
+    )?))
 }
 
 #[cfg(test)]

@@ -660,7 +660,8 @@ pub fn pochhammer_regularized(a: f64, n: usize) -> SpecialResult<f64> {
 
 /// Enhanced confluent hypergeometric function 1F1(a; b; z) with asymptotic expansion.
 ///
-/// For large |z|, uses the asymptotic expansion instead of the series:
+/// The same function as [`crate::hyp1f1`], which uses the asymptotic expansion for
+/// large |z| itself:
 /// ```text
 /// 1F1(a; b; z) ~ Gamma(b)/Gamma(a) * exp(z) * z^{a-b} * [1 + O(1/z)]
 ///              + Gamma(b)/Gamma(b-a) * (-z)^{-a} * [1 + O(1/z)]
@@ -680,73 +681,7 @@ pub fn hyp1f1_asymptotic(a: f64, b: f64, z: f64) -> SpecialResult<f64> {
         )));
     }
 
-    // For small |z|, use the standard series
-    if z.abs() < 50.0 {
-        return crate::hypergeometric::hyp1f1(a, b, z);
-    }
-
-    // Asymptotic expansion for large z > 0
-    if z > 0.0 {
-        // 1F1(a; b; z) ~ Gamma(b)/Gamma(a) * exp(z) * z^{a-b} * sum_s
-        let log_gamma_b = gammaln(b);
-        let log_gamma_a = gammaln(a);
-        let log_gamma_ba = gammaln(b - a);
-
-        // First asymptotic term
-        let log_term1 = log_gamma_b - log_gamma_a + z + (a - b) * z.ln();
-        // Second asymptotic term
-        let log_term2 = log_gamma_b - log_gamma_ba + (-a) * (-z).abs().ln();
-
-        // Compute the asymptotic sum for the first term
-        let mut sum1 = 1.0;
-        let mut coeff1 = 1.0;
-        for s in 1..20 {
-            let s_f = s as f64;
-            coeff1 *= (b - a + s_f - 1.0) * (1.0 - a + s_f - 1.0) / (s_f * z);
-            if coeff1.abs() < 1e-15 {
-                break;
-            }
-            sum1 += coeff1;
-            if coeff1.abs() > sum1.abs() {
-                // Asymptotic series starts to diverge
-                break;
-            }
-        }
-
-        // Compute second asymptotic term
-        let mut sum2 = 1.0;
-        let mut coeff2 = 1.0;
-        for s in 1..20 {
-            let s_f = s as f64;
-            coeff2 *= (a + s_f - 1.0) * (a - b + s_f) / (s_f * (-z));
-            if coeff2.abs() < 1e-15 {
-                break;
-            }
-            sum2 += coeff2;
-            if coeff2.abs() > sum2.abs() {
-                break;
-            }
-        }
-
-        let term1 = if log_term1.is_finite() {
-            log_term1.exp() * sum1
-        } else {
-            0.0
-        };
-
-        let sign2 = if ((-a) as i64) % 2 == 0 { 1.0 } else { -1.0 };
-        let term2 = if log_term2.is_finite() {
-            sign2 * log_term2.exp() * sum2
-        } else {
-            0.0
-        };
-
-        return Ok(term1 + term2);
-    }
-
-    // For large negative z, use Kummer's transformation: 1F1(a;b;z) = exp(z) * 1F1(b-a;b;-z)
-    let result = crate::hypergeometric::hyp1f1(b - a, b, -z)?;
-    Ok(z.exp() * result)
+    crate::confluent::hyp1f1(a, b, z)
 }
 
 /// Tricomi's confluent hypergeometric function U(a, b, z).

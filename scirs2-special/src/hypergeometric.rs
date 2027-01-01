@@ -139,9 +139,10 @@
 //! - **Probability theory**: Beta and gamma distributions
 //! - **Mathematical physics**: Solutions to many PDEs
 
-use crate::bessel::{iv, jv};
+use crate::confluent;
 use crate::error::{SpecialError, SpecialResult};
 use crate::gamma::gamma;
+use crate::gamma::real_kernels::{from_f64, to_f64};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::Debug;
 use std::ops::{AddAssign, MulAssign, SubAssign};
@@ -320,112 +321,11 @@ where
     F: Float + FromPrimitive + Debug + AddAssign + MulAssign,
 {
     // Handle poles: v ≤ 0 and v is an integer
-    if v <= F::zero() && v.to_f64().expect("test/example should not fail").fract() == 0.0 {
+    if v <= F::zero() && v == v.floor() {
         return Ok(F::nan());
     }
 
-    // Handle special case z = 0
-    if z == F::zero() {
-        return Ok(F::one());
-    }
-
-    let abs_z = z.abs();
-    let v_plus_one = F::from(1.0).expect("test/example should not fail") + abs_z;
-    let threshold = F::from(1e-6).expect("test/example should not fail") * v_plus_one;
-
-    // For very small |z|, use Taylor series expansion
-    if abs_z < threshold {
-        let z_over_v = z / v;
-        let v_plus_one = v + F::one();
-        let second_term =
-            z_over_v * z / (F::from(2.0).expect("test/example should not fail") * v_plus_one);
-
-        return Ok(F::one() + z_over_v + second_term);
-    }
-
-    // Use power series for all |z| ≤ 50 — correct and converges well.
-    // ₀F₁(;v;z) = Σ_{k=0}^∞ z^k / ((v)_k · k!)
-    if abs_z <= F::from(50.0).expect("float conversion") {
-        return hyp0f1_series(v, z, 500);
-    }
-
-    // For |z| > 50, use Bessel function representation for better numerical stability.
-    // The exact formula is: ₀F₁(;v;z) = Γ(v) · z^{(1-v)/2} · I_{v-1}(2√z)  for z > 0
-    //                       ₀F₁(;v;z) = Γ(v) · |z|^{(1-v)/2} · J_{v-1}(2√|z|)  for z < 0
-    let gamma_v = gamma(v);
-    let one_minus_v = F::one() - v;
-
-    if z >= F::zero() {
-        let sqrt_z = z.sqrt();
-        let nu = v - F::one();
-        let two_sqrt_z = F::from(2.0).expect("float conversion") * sqrt_z;
-        let bessel_val = iv(nu, two_sqrt_z);
-
-        let z_power = if one_minus_v.abs() < F::from(1e-10).expect("float conversion") {
-            F::one()
-        } else {
-            z.powf(one_minus_v / F::from(2.0).expect("float conversion"))
-        };
-
-        let result = gamma_v * z_power * bessel_val;
-        if result.is_finite() {
-            Ok(result)
-        } else {
-            hyp0f1_series(v, z, 500)
-        }
-    } else {
-        // z < 0: use J_{v-1}(2√|z|)
-        let neg_z = -z;
-        let sqrt_neg_z = neg_z.sqrt();
-        let nu = v - F::one();
-        let two_sqrt_neg_z = F::from(2.0).expect("float conversion") * sqrt_neg_z;
-        let bessel_val = jv(nu, two_sqrt_neg_z);
-
-        let z_power = if one_minus_v.abs() < F::from(1e-10).expect("float conversion") {
-            F::one()
-        } else {
-            neg_z.powf(one_minus_v / F::from(2.0).expect("float conversion"))
-        };
-
-        let result = gamma_v * z_power * bessel_val;
-        if result.is_finite() {
-            Ok(result)
-        } else {
-            hyp0f1_series(v, z, 500)
-        }
-    }
-}
-
-/// Power series for ₀F₁(;v;z) = Σ_{k=0}^∞ z^k / ((v)_k · k!)
-///
-/// Iterate until |term| < 1e-15 · |sum| or k > maxterms.
-#[allow(dead_code)]
-fn hyp0f1_series<F>(v: F, z: F, maxterms: usize) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug + AddAssign + MulAssign,
-{
-    let mut sum = F::one();
-    let mut term = F::one();
-    let tolerance = F::from(1e-15).expect("float conversion");
-    let tiny = F::from(1e-300).expect("float conversion");
-
-    for k in 1..maxterms {
-        let k_f = F::from(k).expect("float conversion");
-        // term_{k} = term_{k-1} * z / (k * (v + k - 1))
-        let denom = k_f * (v + k_f - F::one());
-        if denom == F::zero() {
-            // v is a non-positive integer — singularity
-            return Ok(F::infinity());
-        }
-        term = term * z / denom;
-        sum += term;
-
-        if term.abs() < tolerance * sum.abs().max(tiny) {
-            break;
-        }
-    }
-
-    Ok(sum)
+    Ok(from_f64(confluent::hyp0f1(to_f64(v), to_f64(z))))
 }
 
 /// Confluent hypergeometric function U(a,b,x) of the second kind
@@ -483,208 +383,39 @@ where
         ));
     }
 
-    // Handle special case a = 0
-    if a == F::zero() {
-        return Ok(F::one());
-    }
-
-    // Handle special case x = 0
-    if x == F::zero() {
-        let oneminus_b_plus_a = F::one() - b + a;
-        // Use Pochhammer symbol: U(a,b,0) = Γ(1-b+a)/Γ(a) = (1-b+a)_{-a}
-        return Ok(pochhammer(oneminus_b_plus_a, 0) / gamma(a));
-    }
-
-    // For small x and b=1, use recurrence relation to avoid numerical instability
-    if b == F::one() && x < F::one() && a.abs() < F::from(0.25).unwrap_or(F::zero()) {
-        return hyperu_recurrence_b1(a, x);
-    }
-
-    // For negative integer a, U becomes a polynomial
-    if a < F::zero() && a.to_f64().unwrap_or(0.0).fract() == 0.0 {
-        return hyperu_polynomial(a, b, x);
-    }
-
-    // General case using continued fraction or series
-    hyperu_general(a, b, x)
+    Ok(from_f64(confluent::hyperu(
+        to_f64(a),
+        to_f64(b),
+        to_f64(x),
+    )?))
 }
 
-/// Specialized computation for b=1 using recurrence relation
-#[allow(dead_code)]
-fn hyperu_recurrence_b1<F>(a: F, x: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug + AddAssign + MulAssign,
-{
-    // Use DLMF 13.3.7 recurrence: U(a,1,x) = (x + 1 + 2*a)*U(a+1,1,x) - (a+1)^2*U(a+2,1,x)
-    let a_plus_1 = a + F::one();
-    let a_plus_2 = a + F::from(2.0).unwrap_or(F::one());
-
-    let u_a2 = hyperu_general(a_plus_2, F::one(), x)?;
-    let u_a1 = hyperu_general(a_plus_1, F::one(), x)?;
-
-    let coeff1 = x + F::one() + F::from(2.0).unwrap_or(F::one()) * a;
-    let coeff2 = a_plus_1 * a_plus_1;
-
-    Ok(coeff1 * u_a1 - coeff2 * u_a2)
-}
-
-/// Computation for negative integer a (polynomial case)
-#[allow(dead_code)]
-fn hyperu_polynomial<F>(a: F, b: F, x: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug + AddAssign + MulAssign,
-{
-    let n = (-a).to_usize().unwrap_or(0);
-    let mut sum = F::zero();
-
-    for k in 0..=n {
-        let k_f = F::from(k).unwrap_or(F::zero());
-        let n_f = F::from(n).unwrap_or(F::zero());
-        let coeff = pochhammer(-n_f, k) / gamma(k_f + F::one());
-        let term = coeff * pochhammer(b - n_f, k) * x.powf(k_f);
-        sum += term;
-    }
-
-    Ok(sum)
-}
-
-/// General computation using asymptotic expansion, series, or numerical integration.
+/// Confluent hypergeometric function of the first kind M(a,b,z) = ₁F₁(a;b;z)
 ///
-/// Algorithm selection:
-/// - `x > 50`: Asymptotic expansion (20 terms with optimal truncation)
-/// - integer b and `x ≤ 50`: Richardson extrapolation on the two-term Kummer formula
-///   evaluated at b + ε (non-integer), using eps ≈ 1e-5 for best precision
-/// - non-integer b and `x ≤ 50`: Two-term Kummer connection formula directly
-#[allow(dead_code)]
-fn hyperu_general<F>(a: F, b: F, x: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug + AddAssign + MulAssign,
-{
-    let tolerance = F::from(1e-15).unwrap_or(F::zero());
-
-    // For large x (> 50), use asymptotic expansion:
-    //   U(a,b,x) ~ x^{-a} * Σ_{n=0}^N (-1)^n * (a)_n * (a-b+1)_n / (n! * x^n)
-    // This is a divergent (asymptotic) series; use optimal truncation.
-    if x > F::from(50.0).unwrap_or(F::from(2.0).unwrap_or(F::one())) {
-        return hyperu_asymptotic(a, b, x, tolerance);
-    }
-
-    // Check if b is a positive integer (Gamma(1-b) has poles for b = 1, 2, 3, ...)
-    let b_f64 = b.to_f64().unwrap_or(0.0);
-    let b_is_pos_int = b_f64 > 0.0 && b_f64.fract() == 0.0;
-
-    if b_is_pos_int {
-        // For integer b, use Richardson extrapolation on the two-term formula evaluated at
-        // b + ε with ε ≈ 1e-5, which avoids the Gamma(1-b) pole.
-        // Accuracy is ~1e-9 (confirmed numerically for b=1, z∈[0.1, 50]).
-        let eps1 = F::from(1e-5).unwrap_or(F::one());
-        let eps2 = F::from(2e-5).unwrap_or(F::one());
-        let b_p1 = b + eps1;
-        let b_p2 = b + eps2;
-
-        let u1 = hyperu_two_term(a, b_p1, x, tolerance)?;
-        let u2 = hyperu_two_term(a, b_p2, x, tolerance)?;
-
-        // First-order Richardson extrapolation: U(b) ≈ 2·U(b+ε) - U(b+2ε)
-        let result = F::from(2.0).unwrap_or(F::one()) * u1 - u2;
-        return Ok(result);
-    }
-
-    // Non-integer b: use the two-term Kummer connection formula directly
-    hyperu_two_term(a, b, x, tolerance)
-}
-
-/// Asymptotic expansion of U(a,b,x) for large x:
-///   U(a,b,x) ~ x^{-a} · Σ_{n=0}^N (-1)^n · (a)_n · (a-b+1)_n / (n! · x^n)
-/// Uses optimal truncation (stop when terms start growing).
-#[allow(dead_code)]
-fn hyperu_asymptotic<F>(a: F, b: F, x: F, tolerance: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug + AddAssign + MulAssign,
-{
-    let x_neg_a = x.powf(-a);
-    let x_inv = F::one() / x;
-    let a_minus_b_plus_1 = a - b + F::one();
-
-    let mut sum = F::one();
-    let mut term = F::one();
-    let mut best_sum = sum;
-    let mut best_term_abs = F::one();
-
-    for n in 1..=20 {
-        let n_f = F::from(n).unwrap_or(F::one());
-        // Recurrence: term_n = term_{n-1} * (a+n-1)*(a-b+n) / (n * (-x))
-        // The (-1)^n factor is incorporated via the (-x) in the denominator
-        term = term * (a + n_f - F::one()) * (a_minus_b_plus_1 + n_f - F::one()) / n_f * (-x_inv);
-        let new_sum = sum + term;
-
-        // Optimal truncation: stop when terms start growing (asymptotic series)
-        if term.abs() > best_term_abs && n > 2 {
-            break;
-        }
-        best_term_abs = term.abs();
-        best_sum = new_sum;
-        sum = new_sum;
-
-        if term.abs() < tolerance * sum.abs().max(F::from(1e-300).unwrap_or(F::zero())) {
-            break;
-        }
-    }
-
-    Ok(x_neg_a * best_sum)
-}
-
-/// Compute U(a, b, x) using the standard two-term relation.
-/// Only valid for non-integer b (Gamma(1-b) and Gamma(b-1) must not have poles).
+/// ```text
+/// ₁F₁(a;b;z) = Σ (a)ₖ zᵏ / ((b)ₖ k!)
+/// ```
 ///
-/// U(a, b, x) = Gamma(1-b)/Gamma(a+1-b) * 1F1(a, b, x)
-///            + Gamma(b-1)/Gamma(a) * x^(1-b) * 1F1(a+1-b, 2-b, x)
-#[allow(dead_code)]
-fn hyperu_two_term<F>(a: F, b: F, x: F, tolerance: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug + AddAssign + MulAssign,
-{
-    // Compute 1F1(a, b, x)
-    let hyp1 = {
-        let mut s = F::one();
-        let mut t = F::one();
-        for n in 1..200 {
-            let n_f = F::from(n).unwrap_or(F::one());
-            t = t * (a + n_f - F::one()) * x / (n_f * (b + n_f - F::one()));
-            s += t;
-            if t.abs() < tolerance * s.abs().max(F::from(1e-300).unwrap_or(F::zero())) {
-                break;
-            }
-        }
-        s
-    };
-
-    // Compute 1F1(a+1-b, 2-b, x)
-    let a2 = a + F::one() - b;
-    let b2 = F::from(2.0).unwrap_or(F::one()) - b;
-    let hyp2 = {
-        let mut s = F::one();
-        let mut t = F::one();
-        for n in 1..200 {
-            let n_f = F::from(n).unwrap_or(F::one());
-            t = t * (a2 + n_f - F::one()) * x / (n_f * (b2 + n_f - F::one()));
-            s += t;
-            if t.abs() < tolerance * s.abs().max(F::from(1e-300).unwrap_or(F::zero())) {
-                break;
-            }
-        }
-        s
-    };
-
-    let one_minus_b = F::one() - b;
-    let g1 = gamma(one_minus_b) / gamma(a + one_minus_b);
-    let g2 = gamma(b - F::one()) / gamma(a);
-    let x_1_minus_b = x.powf(one_minus_b);
-
-    Ok(g1 * hyp1 + g2 * x_1_minus_b * hyp2)
-}
-
-#[allow(dead_code)]
+/// Uses the series where it does not cancel, if necessary after Kummer's
+/// transformation, the recurrence of the Laguerre polynomials for negative
+/// integers a, the asymptotic expansion for large |z|, and otherwise Taylor
+/// steps along Kummer's differential equation.
+///
+/// # Arguments
+///
+/// * `a` - First parameter
+/// * `b` - Second parameter (must not be zero or a negative integer)
+/// * `z` - Argument
+///
+/// # Examples
+///
+/// ```
+/// use scirs2_special::hyp1f1;
+///
+/// // ₁F₁(1;2;z) = (e^z − 1)/z
+/// let value: f64 = hyp1f1(1.0, 2.0, -30.0).expect("valid arguments");
+/// assert!((value - (1.0 - (-30.0f64).exp()) / 30.0).abs() < 1e-16);
+/// ```
 pub fn hyp1f1<F>(a: F, b: F, z: F) -> SpecialResult<F>
 where
     F: Float + FromPrimitive + Debug + AddAssign + MulAssign,
@@ -697,107 +428,11 @@ where
         )));
     }
 
-    // Handle special cases
-    if z == F::zero() {
-        return Ok(F::one());
-    }
-
-    // For small |z|, use the series expansion
-    if z.abs() < F::from(20.0).expect("test/example should not fail") {
-        // Series method: 1F1(a;b;z) = ∑(k=0 to ∞) [(a)_k / ((b)_k * k!)] * z^k
-        let tol = F::from(1e-15).expect("test/example should not fail");
-        let max_iter = 200;
-
-        let mut sum = F::one(); // First term (k=0)
-        let mut term = F::one();
-        let mut k = F::zero();
-
-        for _ in 1..max_iter {
-            k += F::one();
-            term *= (a + k - F::one()) * z / ((b + k - F::one()) * k);
-
-            sum += term;
-
-            if term.abs() < tol * sum.abs() {
-                return Ok(sum);
-            }
-        }
-
-        // Didn't converge to desired precision, but return best estimate
-        Ok(sum)
-    } else {
-        // For large |z|, use asymptotic expansion or transformation
-        if z > F::zero() {
-            // For large positive z, use Kummer's transformation:
-            // 1F1(a;b;z) = exp(z) * 1F1(b-a;b;-z)
-            let exp_z = z.exp();
-            let transformed = hyp1f1(b - a, b, -z)?;
-            Ok(exp_z * transformed)
-        } else {
-            // For large negative z, use direct summation with more terms
-            // Series method with increased iterations
-            let tol = F::from(1e-15).expect("test/example should not fail");
-            let max_iter = 500;
-
-            let mut sum = F::one(); // First term (k=0)
-            let mut term = F::one();
-            let mut k = F::zero();
-
-            for _ in 1..max_iter {
-                k += F::one();
-                term *= (a + k - F::one()) * z / ((b + k - F::one()) * k);
-
-                sum += term;
-
-                if term.abs() < tol * sum.abs() {
-                    return Ok(sum);
-                }
-            }
-
-            // Fallback to approximation via continued fraction if series didn't converge
-            hyp1f1_continued_fraction(a, b, z)
-        }
-    }
-}
-
-/// Continued fraction approximation for confluent hypergeometric function
-///
-/// This is an internal function used when the series expansion doesn't converge quickly.
-#[allow(dead_code)]
-fn hyp1f1_continued_fraction<F>(a: F, b: F, z: F) -> SpecialResult<F>
-where
-    F: Float + FromPrimitive + Debug + AddAssign + MulAssign,
-{
-    let max_iter = 300;
-    let tol = F::from(1e-14).expect("test/example should not fail");
-
-    // Initial values for continued fraction
-    let mut c = F::one();
-    let mut d = F::one();
-    let mut h = F::one();
-
-    for i in 1..max_iter {
-        let i_f = F::from(i).expect("test/example should not fail");
-        let a_i = F::from(i * (i - 1)).expect("test/example should not fail") * z
-            / F::from(2).expect("test/example should not fail");
-        let b_i = b + F::from(i - 1).expect("test/example should not fail") - a + i_f * z;
-
-        // Update continued fraction
-        d = F::one() / (b_i + a_i * d);
-        c = b_i + a_i / c;
-        let del = c * d;
-        h *= del;
-
-        // Check for convergence
-        if (del - F::one()).abs() < tol {
-            return Ok(h);
-        }
-    }
-
-    // If no convergence, return best estimate
-    Err(SpecialError::ComputationError(format!(
-        "Continued fraction for 1F1({a:?},{b:?},{z:?}) did not converge"
-    )))
+    Ok(from_f64(confluent::hyp1f1(
+        to_f64(a),
+        to_f64(b),
+        to_f64(z),
+    )?))
 }
 
 /// Gaussian (ordinary) hypergeometric function 2F1(a,b;c;z)
