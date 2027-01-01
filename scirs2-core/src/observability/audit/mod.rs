@@ -29,7 +29,12 @@
 //! ```rust
 //! use scirs2_core::observability::audit::{AuditLogger, AuditEvent, EventCategory, AuditConfig};
 //!
-//! let config = AuditConfig::default();
+//! let directory = tempfile::tempdir()?;
+//! let config = AuditConfig {
+//!     // The default is `./auditlogs`.
+//!     log_directory: directory.path().to_path_buf(),
+//!     ..AuditConfig::default()
+//! };
 //! let audit_logger = AuditLogger::new(config)?;
 //!
 //! // Log a data access event

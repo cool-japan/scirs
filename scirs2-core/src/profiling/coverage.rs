@@ -24,6 +24,8 @@
 //!     CoverageAnalyzer, CoverageConfig, CoverageType, ReportFormat
 //! };
 //!
+//! # let directory = tempfile::tempdir()?;
+//! # let report_directory = directory.path();
 //! // Create coverage analyzer
 //! let config = CoverageConfig::production()
 //!     .with_coverage_types(vec![
@@ -32,7 +34,8 @@
 //!         CoverageType::Integration
 //!     ])
 //!     .with_threshold(80.0)
-//!     .with_report_format(ReportFormat::Html);
+//!     .with_report_format(ReportFormat::Html)
+//!     .with_output_directory(report_directory);
 //!
 //! let mut analyzer = CoverageAnalyzer::new(config)?;
 //!

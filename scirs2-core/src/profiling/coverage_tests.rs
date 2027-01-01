@@ -16,7 +16,8 @@ fn test_coverage_config_builder() {
 
 #[test]
 fn test_coverage_analyzer_creation() {
-    let config = CoverageConfig::default();
+    let directory = tempfile::tempdir().expect("Operation failed");
+    let config = CoverageConfig::default().with_output_directory(directory.path());
     let analyzer = CoverageAnalyzer::new(config);
     assert!(analyzer.is_ok());
 }
@@ -123,10 +124,12 @@ fn test_function_coverage_score() {
 
 #[test]
 fn test_quality_gate_evaluation() {
+    let directory = tempfile::tempdir().expect("Operation failed");
     let config = CoverageConfig {
         coverage_threshold: 80.0,
         branch_threshold: 70.0,
         integration_threshold: 60.0,
+        output_directory: directory.path().to_path_buf(),
         ..Default::default()
     };
 
@@ -159,7 +162,8 @@ fn test_quality_gate_evaluation() {
 
 #[test]
 fn test_coverage_recommendation_generation() {
-    let config = CoverageConfig::default();
+    let directory = tempfile::tempdir().expect("Operation failed");
+    let config = CoverageConfig::default().with_output_directory(directory.path());
     let analyzer = CoverageAnalyzer::new(config).expect("Operation failed");
 
     let stats = CoverageStatistics {
@@ -197,7 +201,8 @@ fn test_coverage_recommendation_generation() {
 
 #[test]
 fn test_coverage_trends() {
-    let config = CoverageConfig::default();
+    let directory = tempfile::tempdir().expect("Operation failed");
+    let config = CoverageConfig::default().with_output_directory(directory.path());
     let analyzer = CoverageAnalyzer::new(config).expect("Operation failed");
 
     // Add some historical data

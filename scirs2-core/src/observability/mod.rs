@@ -28,7 +28,11 @@
 //! tracing::init_tracing(tracing_config)?;
 //!
 //! // Initialize audit logging
-//! let audit_config = audit::AuditConfig::default();
+//! # let directory = tempfile::tempdir()?;
+//! let audit_config = audit::AuditConfig {
+//! #   log_directory: directory.path().to_path_buf(),
+//!     ..audit::AuditConfig::default()
+//! };
 //! let auditlogger = audit::AuditLogger::new(audit_config)?;
 //!
 //! // Use tracing
