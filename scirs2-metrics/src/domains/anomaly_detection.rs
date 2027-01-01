@@ -403,33 +403,11 @@ impl DistributionMetrics {
         samples1: &Array1<f64>,
         samples2: &Array1<f64>,
     ) -> Result<f64> {
-        let mut sorted1 = samples1.to_vec();
-        let mut sorted2 = samples2.to_vec();
-        sorted1.sort_by(|a, b| a.partial_cmp(b).expect("Operation failed"));
-        sorted2.sort_by(|a, b| a.partial_cmp(b).expect("Operation failed"));
-
-        // For equal-length samples, Wasserstein-1 is the L1 distance between sorted samples
-        if sorted1.len() == sorted2.len() {
-            let distance = sorted1
-                .iter()
-                .zip(sorted2.iter())
-                .map(|(a, b)| (a - b).abs())
-                .sum::<f64>()
-                / sorted1.len() as f64;
-            Ok(distance)
-        } else {
-            // For different lengths, use interpolation (simplified)
-            let n = sorted1.len().min(sorted2.len());
-            let distance = (0..n)
-                .map(|i| {
-                    let idx1 = i * sorted1.len() / n;
-                    let idx2 = i * sorted2.len() / n;
-                    (sorted1[idx1] - sorted2[idx2]).abs()
-                })
-                .sum::<f64>()
-                / n as f64;
-            Ok(distance)
-        }
+        Ok(crate::empirical::transport_cost(
+            &samples1.to_vec(),
+            &samples2.to_vec(),
+            1,
+        ))
     }
 
     /// Calculate Maximum Mean Discrepancy (simplified with RBF kernel)

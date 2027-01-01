@@ -425,36 +425,7 @@ impl<T: Float + NumCast> StableMetrics<T> {
             ));
         }
 
-        // Sort the values
-        let mut u_sorted = u_values.to_vec();
-        let mut v_sorted = vvalues.to_vec();
-
-        u_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        v_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-        // Compute the Wasserstein distance
-        let n_u = u_sorted.len();
-        let n_v = v_sorted.len();
-
-        let mut distance = T::zero();
-        for i in 0..n_u.max(n_v) {
-            let u_quantile = if i < n_u {
-                u_sorted[i]
-            } else {
-                u_sorted[n_u - 1]
-            };
-
-            let v_quantile = if i < n_v {
-                v_sorted[i]
-            } else {
-                v_sorted[n_v - 1]
-            };
-
-            distance = distance + (u_quantile - v_quantile).abs();
-        }
-
-        // Normalize by the number of points
-        Ok(distance / T::from(n_u.max(n_v)).expect("Operation failed"))
+        Ok(crate::empirical::transport_cost(u_values, vvalues, 1))
     }
 
     /// Compute maximum mean discrepancy (MMD) between samples
@@ -836,7 +807,8 @@ mod tests {
         let distance = stable
             .wasserstein_distance(&x, &y)
             .expect("Operation failed");
-        assert!(distance > 0.0);
+        // scipy.stats.wasserstein_distance
+        assert_abs_diff_eq!(distance, 2.0, epsilon = 1e-10);
     }
 
     #[test]

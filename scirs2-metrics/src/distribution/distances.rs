@@ -101,7 +101,7 @@ pub fn hellinger_distance(p: &[f64], q: &[f64]) -> Result<DistanceResult> {
 
 /// Kullback-Leibler divergence `KL(P || Q) = Σ p_i * log(p_i / q_i)`.
 ///
-/// Returns an error if `q_i = 0` where `p_i > 0` (the divergence would be infinite).
+/// The divergence is infinite if `q_i = 0` where `p_i > 0`.
 /// Elements where `p_i = 0` contribute 0 by convention (0 * log 0 = 0).
 ///
 /// By Gibbs' inequality, `KL(P || Q) >= 0` with equality iff P = Q.
@@ -117,8 +117,9 @@ pub fn kl_divergence(p: &[f64], q: &[f64]) -> Result<DistanceResult> {
             continue;
         }
         if qi <= 0.0 {
-            return Err(MetricsError::CalculationError(
-                "KL divergence is infinite: q_i = 0 where p_i > 0".to_string(),
+            return Ok(DistanceResult::new(
+                f64::INFINITY,
+                DistanceMethod::KullbackLeibler,
             ));
         }
         kl += pi * (pi / qi).ln();
@@ -436,7 +437,10 @@ mod tests {
     fn test_kl_zero_q_errors() {
         let p = vec![0.5, 0.5];
         let q = vec![1.0, 0.0];
-        assert!(kl_divergence(&p, &q).is_err());
+        assert_eq!(
+            kl_divergence(&p, &q).expect("should succeed").value,
+            f64::INFINITY
+        );
     }
 
     #[test]

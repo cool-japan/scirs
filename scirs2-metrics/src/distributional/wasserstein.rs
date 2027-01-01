@@ -52,89 +52,9 @@ pub fn wasserstein_1d(a: &[f64], b: &[f64], p: u32) -> Result<f64> {
         return Err(MetricsError::InvalidInput("p must be >= 1".to_string()));
     }
 
-    let mut a_sorted: Vec<f64> = a.to_vec();
-    let mut b_sorted: Vec<f64> = b.to_vec();
-    a_sorted.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
-    b_sorted.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
-
-    if a_sorted.len() == b_sorted.len() {
-        // Direct pairing of sorted samples
-        let n = a_sorted.len();
-        let p_f64 = f64::from(p);
-        let sum: f64 = a_sorted
-            .iter()
-            .zip(b_sorted.iter())
-            .map(|(ai, bi)| (ai - bi).abs().powf(p_f64))
-            .sum();
-        Ok((sum / n as f64).powf(1.0 / p_f64))
-    } else {
-        // Use quantile interpolation for different-sized samples
-        wasserstein_1d_quantile(&a_sorted, &b_sorted, p)
-    }
-}
-
-/// Wasserstein distance via quantile function interpolation (for unequal sample sizes).
-///
-/// We merge the CDF breakpoints of both distributions and integrate the
-/// |F_a^{-1}(t) - F_b^{-1}(t)|^p over [0, 1].
-fn wasserstein_1d_quantile(a_sorted: &[f64], b_sorted: &[f64], p: u32) -> Result<f64> {
-    let na = a_sorted.len();
-    let nb = b_sorted.len();
-    let p_f64 = f64::from(p);
-
-    // Merge all quantile breakpoints from both CDFs
-    let mut breakpoints: Vec<f64> = Vec::with_capacity(na + nb + 2);
-    breakpoints.push(0.0);
-    for i in 1..=na {
-        breakpoints.push(i as f64 / na as f64);
-    }
-    for i in 1..=nb {
-        breakpoints.push(i as f64 / nb as f64);
-    }
-    breakpoints.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
-    breakpoints.dedup_by(|a, b| (*a - *b).abs() < 1e-15);
-
-    let mut integral = 0.0;
-
-    for w in breakpoints.windows(2) {
-        let t_left = w[0];
-        let t_right = w[1];
-        let t_mid = (t_left + t_right) / 2.0;
-        let dt = t_right - t_left;
-
-        let qa = quantile_from_sorted(a_sorted, t_mid);
-        let qb = quantile_from_sorted(b_sorted, t_mid);
-
-        integral += (qa - qb).abs().powf(p_f64) * dt;
-    }
-
-    Ok(integral.powf(1.0 / p_f64))
-}
-
-/// Computes the quantile function (inverse CDF) for sorted samples at a given probability t.
-fn quantile_from_sorted(sorted: &[f64], t: f64) -> f64 {
-    let n = sorted.len();
-    if n == 0 {
-        return 0.0;
-    }
-    if t <= 0.0 {
-        return sorted[0];
-    }
-    if t >= 1.0 {
-        return sorted[n - 1];
-    }
-
-    // Index into sorted array: the i-th sample corresponds to CDF value i/n
-    let idx_f = t * n as f64 - 0.5;
-    let idx_low = idx_f.floor().max(0.0) as usize;
-    let idx_high = (idx_low + 1).min(n - 1);
-
-    if idx_low == idx_high {
-        return sorted[idx_low];
-    }
-
-    let frac = idx_f - idx_low as f64;
-    sorted[idx_low] * (1.0 - frac) + sorted[idx_high] * frac
+    let order =
+        i32::try_from(p).map_err(|_| MetricsError::InvalidInput(format!("p = {p} is too large")))?;
+    Ok(crate::empirical::transport_cost(a, b, order).powf(1.0 / f64::from(p)))
 }
 
 /// Computes the Earth Mover's Distance (EMD) between two empirical 1D distributions.
@@ -374,10 +294,8 @@ mod tests {
         let a = vec![1.0, 2.0, 3.0];
         let b = vec![1.5, 2.5, 3.5, 4.5];
         let d = wasserstein_1d(&a, &b, 1).expect("should succeed");
-        assert!(
-            d > 0.0,
-            "different distributions should have positive distance"
-        );
+        // scipy.stats.wasserstein_distance
+        assert!((d - 1.0).abs() < 1e-12, "got {d}");
     }
 
     #[test]

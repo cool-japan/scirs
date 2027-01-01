@@ -25,7 +25,8 @@ use crate::error::{MetricsError, Result};
 /// W_p = ( (1/n) * sum |x_sorted[i] - y_sorted[i]|^p )^{1/p}
 /// ```
 ///
-/// For unequal sizes, quantile interpolation on a merged grid is used.
+/// For unequal sizes, the difference of the quantile functions is integrated, which are
+/// constant between the multiples of 1/n and of 1/m.
 ///
 /// # Arguments
 /// * `x` - samples from first distribution
@@ -46,88 +47,11 @@ pub fn wasserstein_1d(x: &[f64], y: &[f64], order: usize) -> Result<f64> {
         ));
     }
 
-    let p = order as f64;
-
-    let mut xs: Vec<f64> = x.to_vec();
-    let mut ys: Vec<f64> = y.to_vec();
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-    if xs.len() == ys.len() {
-        let n = xs.len() as f64;
-        let sum: f64 = xs
-            .iter()
-            .zip(ys.iter())
-            .map(|(a, b)| (a - b).abs().powf(p))
-            .sum();
-        return Ok((sum / n).powf(1.0 / p));
-    }
-
-    // Unequal sizes: integrate |F_P^{-1}(t) - F_Q^{-1}(t)|^p over t in [0,1]
-    // using the merged CDF breakpoints approach.
-    let n = xs.len();
-    let m = ys.len();
-    let total_steps = n + m;
-
-    // Build quantile breakpoints
-    let mut breakpoints: Vec<f64> = Vec::with_capacity(total_steps + 1);
-    breakpoints.push(0.0);
-    let mut xi = 0usize;
-    let mut yi = 0usize;
-    while xi < n || yi < m {
-        let tx = if xi < n {
-            (xi + 1) as f64 / n as f64
-        } else {
-            2.0 // sentinel
-        };
-        let ty = if yi < m {
-            (yi + 1) as f64 / m as f64
-        } else {
-            2.0 // sentinel
-        };
-        if tx <= ty {
-            breakpoints.push(tx.min(1.0));
-            xi += 1;
-        } else {
-            breakpoints.push(ty.min(1.0));
-            yi += 1;
-        }
-    }
-    breakpoints.dedup_by(|a, b| (*a - *b).abs() < f64::EPSILON * 10.0);
-
-    let mut integral = 0.0f64;
-    for w in breakpoints.windows(2) {
-        let t_lo = w[0];
-        let t_hi = w[1];
-        let t_mid = 0.5 * (t_lo + t_hi);
-        let width = t_hi - t_lo;
-
-        // Quantile of xs at t_mid
-        let qx = quantile_sorted(&xs, t_mid);
-        let qy = quantile_sorted(&ys, t_mid);
-        integral += (qx - qy).abs().powf(p) * width;
-    }
-
-    Ok(integral.powf(1.0 / p))
-}
-
-/// Linear interpolation quantile on a pre-sorted slice.
-fn quantile_sorted(sorted: &[f64], t: f64) -> f64 {
-    let n = sorted.len();
-    if n == 0 {
-        return 0.0;
-    }
-    if n == 1 || t <= 0.0 {
-        return sorted[0];
-    }
-    if t >= 1.0 {
-        return sorted[n - 1];
-    }
-    let pos = t * (n - 1) as f64;
-    let lo = pos.floor() as usize;
-    let hi = (lo + 1).min(n - 1);
-    let frac = pos - lo as f64;
-    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+    let order = i32::try_from(order).map_err(|_| {
+        MetricsError::InvalidInput(format!("Wasserstein order {order} is too large"))
+    })?;
+    let cost = crate::empirical::transport_cost(x, y, order);
+    Ok(cost.powf(1.0 / f64::from(order)))
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -634,7 +558,8 @@ mod tests {
         let x = vec![0.0, 1.0, 2.0];
         let y = vec![0.0, 0.5, 1.0, 1.5, 2.0];
         let w = wasserstein_1d(&x, &y, 1).expect("should succeed");
-        assert!(w >= 0.0, "Wasserstein must be non-negative");
+        // scipy.stats.wasserstein_distance
+        assert!((w - 0.2).abs() < 1e-12, "got {w}");
     }
 
     #[test]

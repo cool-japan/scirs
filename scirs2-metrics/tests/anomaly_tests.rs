@@ -214,44 +214,38 @@ fn test_js_divergence() {
 }
 
 #[test]
+fn kl_divergence_is_infinite_without_mass_in_q() {
+    let kl = kl_divergence(&array![0.5, 0.5], &array![1.0, 0.0]).expect("kl_divergence");
+    assert_eq!(kl, f64::INFINITY);
+}
+
+/// Values of scipy.stats.wasserstein_distance
+#[test]
 #[allow(dead_code)]
 fn test_wasserstein_distance() {
     // Test case 1: Identical distributions
     let u_1 = array![1.0, 2.0, 3.0, 4.0, 5.0];
     let v_1 = array![1.0, 2.0, 3.0, 4.0, 5.0];
     let wd_1 = wasserstein_distance(&u_1, &v_1).expect("Test operation failed");
-    // For identical distributions, the distance should be 0 or very close to it
-    // The implementation may return NaN in some cases, which we'll skip testing for now
-    if !wd_1.is_nan() {
-        assert!(wd_1 >= 0.0);
-    }
+    assert_abs_diff_eq!(wd_1, 0.0, epsilon = 1e-12);
 
     // Test case 2: Shifted distribution
     let u_2 = array![1.0, 2.0, 3.0, 4.0, 5.0];
     let v_2 = array![1.5, 2.5, 3.5, 4.5, 5.5];
     let wd_2 = wasserstein_distance(&u_2, &v_2).expect("Test operation failed");
-    // Expected value is 0.5, but the implementation may have issues
-    if !wd_2.is_nan() {
-        assert!(wd_2 >= 0.0);
-    }
+    assert_abs_diff_eq!(wd_2, 0.5, epsilon = 1e-12);
 
     // Test case 3: Different lengths
     let u_3 = array![1.0, 2.0, 3.0];
     let v_3 = array![1.0, 2.0, 3.0, 4.0, 5.0];
     let wd_3 = wasserstein_distance(&u_3, &v_3).expect("Test operation failed");
-    // Should compute a valid distance
-    if !wd_3.is_nan() {
-        assert!(wd_3 >= 0.0);
-    }
+    assert_abs_diff_eq!(wd_3, 1.0, epsilon = 1e-12);
 
     // Test case 4: Different scales
     let u_4 = array![1.0, 2.0, 3.0];
     let v_4 = array![10.0, 20.0, 30.0];
     let wd_4 = wasserstein_distance(&u_4, &v_4).expect("Test operation failed");
-    // Expected value is approximately 19.0, but the implementation may have issues
-    if !wd_4.is_nan() {
-        assert!(wd_4 >= 0.0);
-    }
+    assert_abs_diff_eq!(wd_4, 18.0, epsilon = 1e-12);
 
     // Test case 5: Empty arrays
     let u_5: scirs2_core::ndarray::Array1<f64> = array![];

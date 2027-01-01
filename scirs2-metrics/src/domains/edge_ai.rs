@@ -628,7 +628,8 @@ impl EdgeAISuite {
 
         let mut kl = 0.0;
         for (pi, qi) in p.iter().zip(q.iter()) {
-            if *pi > 0.0 && *qi > 0.0 {
+            // Infinite where only q has no mass
+            if *pi > 0.0 {
                 kl += pi * (pi / qi).ln();
             }
         }

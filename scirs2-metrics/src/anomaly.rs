@@ -104,6 +104,7 @@ use scirs2_core::numeric::Float;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
+use crate::empirical::transport_cost;
 use crate::error::{MetricsError, Result};
 
 /// Calculates detection accuracy for anomaly detection.
@@ -547,7 +548,7 @@ where
 ///
 /// # Returns
 ///
-/// * The KL divergence (non-negative float)
+/// * The KL divergence (non-negative float), infinite if `q` is zero where `p` is not
 ///
 /// # Examples
 ///
@@ -595,13 +596,12 @@ where
     }
 
     let zero = T::zero();
-    let epsilon = 1e-10; // Small value to avoid log(0)
 
     // Calculate KL divergence: sum(p(i) * log(p(i) / q(i)))
     let mut kl = 0.0;
     for (p_i, q_i) in p.iter().zip(q.iter()) {
         let p_val = p_i.to_f64().unwrap_or(0.0);
-        let q_val = q_i.to_f64().unwrap_or(0.0).max(epsilon); // Avoid division by zero
+        let q_val = q_i.to_f64().unwrap_or(0.0);
 
         if p_i > &zero {
             kl += p_val * (p_val / q_val).ln();
@@ -686,18 +686,17 @@ where
     // Use a direct computation for JS divergence instead of calling kl_divergence
     // JS(P||Q) = 0.5 * (KL(P||M) + KL(Q||M))
     let mut js = 0.0;
-    let epsilon = 1e-10; // Small value to avoid log(0)
 
     for i in 0..p_f64.len() {
         let p_i = p_f64[i];
         let q_i = q_f64[i];
         let m_i = m[i];
 
-        if p_i > epsilon {
+        if p_i > 0.0 {
             js += 0.5 * p_i * (p_i / m_i).ln();
         }
 
-        if q_i > epsilon {
+        if q_i > 0.0 {
             js += 0.5 * q_i * (q_i / m_i).ln();
         }
     }
@@ -732,10 +731,7 @@ where
 ///
 /// // Calculate Wasserstein distance
 /// let w_dist = wasserstein_distance(&u_values, &v_values).expect("should succeed");
-/// // Check if the result is valid (might be NaN in some implementations)
-/// if !w_dist.is_nan() {
-///     assert!(w_dist >= 0.0);
-/// }
+/// assert!((w_dist - 0.5).abs() < 1e-12);
 /// ```
 #[allow(dead_code)]
 pub fn wasserstein_distance<T, S, R>(
@@ -753,49 +749,10 @@ where
         ));
     }
 
-    // Convert to f64 and sort _values
-    let mut u_sorted: Vec<f64> = u_values.iter().map(|x| x.to_f64().unwrap_or(0.0)).collect();
-    let mut v_sorted: Vec<f64> = v_values.iter().map(|x| x.to_f64().unwrap_or(0.0)).collect();
-
-    u_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-    v_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-
-    // Calculate empirical CDF differences
-    let n = u_sorted.len();
-    let m = v_sorted.len();
-
-    let mut i = 0;
-    let mut j = 0;
-    let mut u_cdf = 0.0;
-    let mut v_cdf = 0.0;
-    let mut emd = 0.0;
-    let mut prev_value = f64::NEG_INFINITY;
-
-    // Merge algorithm to compute differences between CDFs
-    while i < n || j < m {
-        let u_value = if i < n { u_sorted[i] } else { f64::INFINITY };
-        let v_value = if j < m { v_sorted[j] } else { f64::INFINITY };
-
-        let current_value = u_value.min(v_value);
-
-        if current_value > prev_value {
-            // Add area between CDFs
-            emd += (current_value - prev_value) * (u_cdf - v_cdf).abs();
-            prev_value = current_value;
-        }
-
-        if u_value <= v_value {
-            u_cdf += 1.0 / n as f64;
-            i += 1;
-        }
-
-        if v_value <= u_value {
-            v_cdf += 1.0 / m as f64;
-            j += 1;
-        }
-    }
-
-    Ok(emd)
+    let to_f64 = |x: &T| x.to_f64().unwrap_or(f64::NAN);
+    let u: Vec<f64> = u_values.iter().map(to_f64).collect();
+    let v: Vec<f64> = v_values.iter().map(to_f64).collect();
+    Ok(transport_cost(&u, &v, 1))
 }
 
 /// Calculates the Maximum Mean Discrepancy (MMD) between two sample sets.

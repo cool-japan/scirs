@@ -80,7 +80,8 @@ use crate::error::{MetricsError, Result};
 /// ```text
 /// W_1 = (1/n) * sum |x_sorted[i] - y_sorted[i]|
 /// ```
-/// when |x| == |y|. For unequal sizes, quantile interpolation is used.
+/// when |x| == |y|. For unequal sizes, the difference of the quantile functions is
+/// integrated.
 ///
 /// # Arguments
 ///
@@ -97,55 +98,7 @@ pub fn wasserstein_1d(x: &[f64], y: &[f64]) -> Result<f64> {
         ));
     }
 
-    let mut xs: Vec<f64> = x.to_vec();
-    let mut ys: Vec<f64> = y.to_vec();
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-    if xs.len() == ys.len() {
-        let n = xs.len() as f64;
-        let dist = xs
-            .iter()
-            .zip(ys.iter())
-            .map(|(a, b)| (a - b).abs())
-            .sum::<f64>()
-            / n;
-        return Ok(dist);
-    }
-
-    // Unequal sizes: use merged sorted array with CDF integration
-    // Build combined sorted unique breakpoints
-    let mut all_vals: Vec<f64> = xs.iter().chain(ys.iter()).cloned().collect();
-    all_vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    all_vals.dedup_by(|a, b| (*a - *b).abs() < f64::EPSILON * a.abs().max(1.0));
-
-    let nx = xs.len() as f64;
-    let ny = ys.len() as f64;
-
-    let mut total = 0.0;
-    let mut xi = 0usize;
-    let mut yi = 0usize;
-
-    for i in 0..all_vals.len().saturating_sub(1) {
-        let lo = all_vals[i];
-        let hi = all_vals[i + 1];
-        let width = hi - lo;
-
-        // Advance pointers past current lo
-        while xi < xs.len() && xs[xi] <= lo {
-            xi += 1;
-        }
-        while yi < ys.len() && ys[yi] <= lo {
-            yi += 1;
-        }
-
-        // CDF of xs at lo = xi / nx; similarly for ys
-        let fx = xi as f64 / nx;
-        let fy = yi as f64 / ny;
-        total += (fx - fy).abs() * width;
-    }
-
-    Ok(total)
+    Ok(crate::empirical::transport_cost(x, y, 1))
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -708,7 +661,7 @@ pub fn total_variation_distance(p: &[f64], q: &[f64]) -> Result<f64> {
 
 /// KL Divergence `KL(P||Q) = Σ p_i * log(p_i / q_i)`.
 ///
-/// Returns `Err` if any `q_i = 0` where `p_i > 0`.
+/// Infinite if any `q_i = 0` where `p_i > 0`.
 pub fn kl_divergence(p: &[f64], q: &[f64]) -> Result<f64> {
     check_lengths(p, q)?;
     let mut kl = 0.0_f64;
@@ -717,9 +670,7 @@ pub fn kl_divergence(p: &[f64], q: &[f64]) -> Result<f64> {
             continue;
         }
         if qi <= 0.0 {
-            return Err(MetricsError::CalculationError(
-                "KL divergence is infinite: q_i = 0 where p_i > 0".to_string(),
-            ));
+            return Ok(f64::INFINITY);
         }
         kl += pi * (pi / qi).ln();
     }
@@ -1127,5 +1078,13 @@ mod tests {
             normalize_distribution(&empty).is_err(),
             "empty normalize should fail"
         );
+    }
+
+    #[test]
+    fn kl_divergence_without_common_mass_is_infinite() {
+        let kl = |p: &[f64], q: &[f64]| kl_divergence(p, q).expect("kl_divergence");
+        assert_eq!(kl(&[1.0, 0.0], &[0.0, 1.0]), f64::INFINITY);
+        assert_eq!(kl(&[0.5, 0.5], &[1.0, 0.0]), f64::INFINITY);
+        assert!((kl(&[1.0, 0.0], &[0.5, 0.5]) - std::f64::consts::LN_2).abs() < 1e-15);
     }
 }

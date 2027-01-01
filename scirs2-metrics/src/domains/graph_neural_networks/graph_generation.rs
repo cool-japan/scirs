@@ -268,22 +268,14 @@ impl GraphGenerationMetrics {
         dist1: &HashMap<usize, f64>,
         dist2: &HashMap<usize, f64>,
     ) -> f64 {
-        let mut kl_div = 0.0;
-        let epsilon = 1e-10;
-
-        let all_keys: std::collections::HashSet<usize> =
-            dist1.keys().chain(dist2.keys()).cloned().collect();
-
-        for key in all_keys {
-            let p = dist1.get(&key).unwrap_or(&epsilon);
-            let q = dist2.get(&key).unwrap_or(&epsilon);
-
-            if *p > 0.0 && *q > 0.0 {
-                kl_div += p * (p / q).ln();
-            }
-        }
-
-        kl_div
+        dist1
+            .iter()
+            .filter(|(_, p)| **p > 0.0)
+            .map(|(key, p)| match dist2.get(key) {
+                Some(q) if *q > 0.0 => p * (p / q).ln(),
+                _ => f64::INFINITY,
+            })
+            .sum()
     }
 
     fn compute_clustering_coefficient(&self, graph: &[Vec<f64>]) -> f64 {

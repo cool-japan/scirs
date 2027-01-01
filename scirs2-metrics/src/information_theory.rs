@@ -274,8 +274,6 @@ where
     let mut kl = F::zero();
     let ln2 = NumCast::from(std::f64::consts::LN_2)
         .ok_or_else(|| MetricsError::InvalidInput("Failed to convert ln(2)".to_string()))?;
-    let epsilon = NumCast::from(1e-10)
-        .ok_or_else(|| MetricsError::InvalidInput("Failed to convert epsilon".to_string()))?;
 
     for (p_val, q_val) in p.iter().zip(q.iter()) {
         if *p_val < F::zero() || *q_val < F::zero() {
@@ -285,7 +283,7 @@ where
         }
 
         if *p_val > F::zero() {
-            if *q_val <= epsilon {
+            if *q_val == F::zero() {
                 // Q has zero probability where P has non-zero -> infinite divergence
                 return Err(MetricsError::InvalidInput(
                     "Q has zero probability where P is non-zero (infinite divergence)".to_string(),
