@@ -33,6 +33,7 @@
 //! * Foley et al., "Computer Graphics: Principles and Practice", 2nd ed.
 //! * Gonzalez & Woods, "Digital Image Processing", 3rd ed.
 
+use crate::filters::BorderMode;
 use crate::error::{NdimageError, NdimageResult};
 use scirs2_core::ndarray::{Array2, Array3};
 
@@ -626,7 +627,7 @@ pub enum PadMode3D {
     Zero,
     /// Replicate the edge voxel (clamp-to-edge).
     Edge,
-    /// Mirror-reflect around the boundary.
+    /// Reflect at the outer edge of the last voxel: `d c b a | a b c d | d c b a`.
     Reflect,
     /// Fill with a specified constant (use the `Zero` variant and a pre-filled
     /// array, or use the helper `pad3d_constant` for an arbitrary constant).
@@ -662,69 +663,12 @@ pub fn pad3d(
     mode: PadMode3D,
     constant: f64,
 ) -> NdimageResult<Array3<f64>> {
-    let vs = volume.shape();
-    let (in_z, in_y, in_x) = (vs[0], vs[1], vs[2]);
-
-    let out_z = in_z + pad_width[0].0 + pad_width[0].1;
-    let out_y = in_y + pad_width[1].0 + pad_width[1].1;
-    let out_x = in_x + pad_width[2].0 + pad_width[2].1;
-
-    let pz0 = pad_width[0].0;
-    let py0 = pad_width[1].0;
-    let px0 = pad_width[2].0;
-
-    let out = Array3::from_shape_fn((out_z, out_y, out_x), |(oz, oy, ox)| {
-        let src_z = oz as isize - pz0 as isize;
-        let src_y = oy as isize - py0 as isize;
-        let src_x = ox as isize - px0 as isize;
-
-        let in_bounds_z = src_z >= 0 && (src_z as usize) < in_z;
-        let in_bounds_y = src_y >= 0 && (src_y as usize) < in_y;
-        let in_bounds_x = src_x >= 0 && (src_x as usize) < in_x;
-
-        if in_bounds_z && in_bounds_y && in_bounds_x {
-            return volume[[src_z as usize, src_y as usize, src_x as usize]];
-        }
-
-        match mode {
-            PadMode3D::Zero | PadMode3D::Constant => constant,
-            PadMode3D::Edge => {
-                let cz = src_z.clamp(0, in_z as isize - 1) as usize;
-                let cy = src_y.clamp(0, in_y as isize - 1) as usize;
-                let cx = src_x.clamp(0, in_x as isize - 1) as usize;
-                volume[[cz, cy, cx]]
-            }
-            PadMode3D::Reflect => {
-                let rz = reflect_pad_index(src_z, in_z);
-                let ry = reflect_pad_index(src_y, in_y);
-                let rx = reflect_pad_index(src_x, in_x);
-                volume[[rz, ry, rx]]
-            }
-        }
-    });
-    Ok(out)
-}
-
-/// Reflect an out-of-range padded index into `[0, n-1]` using edge-inclusive
-/// reflection.
-#[inline]
-fn reflect_pad_index(i: isize, n: usize) -> usize {
-    if n == 0 {
-        return 0;
-    }
-    if n == 1 {
-        return 0;
-    }
-    let n = n as isize;
-    let period = 2 * n - 2;
-    let mut r = i % period;
-    if r < 0 {
-        r += period;
-    }
-    if r >= n {
-        r = period - r;
-    }
-    r as usize
+    let mode = match mode {
+        PadMode3D::Zero | PadMode3D::Constant => BorderMode::Constant,
+        PadMode3D::Edge => BorderMode::Nearest,
+        PadMode3D::Reflect => BorderMode::Reflect,
+    };
+    crate::filters::pad_array(volume, &pad_width, &mode, Some(constant))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1164,15 +1108,17 @@ mod tests {
         }
     }
 
+    /// numpy.pad(volume, ((3, 4), (0, 0), (1, 2)), mode="symmetric")
     #[test]
-    fn test_reflect_pad_index_boundary() {
-        // index 0 should stay 0
-        assert_eq!(reflect_pad_index(0, 5), 0);
-        // index n-1 should stay n-1
-        assert_eq!(reflect_pad_index(4, 5), 4);
-        // index -1 should reflect to 1
-        assert_eq!(reflect_pad_index(-1, 5), 1);
-        // index n should reflect to n-2
-        assert_eq!(reflect_pad_index(5, 5), 3);
+    fn test_pad3d_reflect_repeats_the_edge() {
+        let volume = Array3::from_shape_fn((2, 1, 3), |(z, _, x)| (10 * z + x) as f64);
+        let padded = pad3d(&volume, [(3, 4), (0, 0), (1, 2)], PadMode3D::Reflect, 0.0)
+            .expect("pad3d reflect");
+        let planes = [1, 1, 0, 0, 1, 1, 0, 0, 1];
+        let columns = [0, 0, 1, 2, 2, 1];
+        let expected = Array3::from_shape_fn((9, 1, 6), |(z, _, x)| {
+            (10 * planes[z] + columns[x]) as f64
+        });
+        assert_eq!(padded, expected);
     }
 }

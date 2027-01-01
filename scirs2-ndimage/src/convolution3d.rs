@@ -11,7 +11,7 @@
 //! | Variant     | Behaviour at the boundary                        |
 //! |-------------|--------------------------------------------------|
 //! | `Zero`      | Out-of-bounds indices map to 0.0                 |
-//! | `Reflect`   | Mirror reflection around the edge voxel          |
+//! | `Reflect`   | Reflection at the outer edge of the last voxel   |
 //! | `Replicate` | Clamp-to-edge (nearest-neighbour extrapolation)  |
 //!
 //! # Separable Filter Optimization
@@ -20,6 +20,7 @@
 //! successive 1D convolutions along z, y, and x.  This reduces the per-voxel
 //! work from O(k³) to O(3k) where k is the 1D kernel half-width.
 
+use crate::filters::BorderMode;
 use crate::error::{NdimageError, NdimageResult};
 use scirs2_core::ndarray::{Array1, Array3};
 
@@ -32,10 +33,8 @@ use scirs2_core::ndarray::{Array1, Array3};
 pub enum Padding3D {
     /// Zero-pad: out-of-bounds voxels are treated as 0.0.
     Zero,
-    /// Reflect: mirror the volume around the boundary.
-    ///
-    /// For an axis of length N the index `i` outside `[0, N-1]` is mapped to
-    /// the reflected position using the rule `reflect(i, N)`.
+    /// Reflect at the outer edge of the last voxel: `d c b a | a b c d | d c b a`, as
+    /// SciPy's "reflect".
     Reflect,
     /// Replicate (clamp-to-edge): clamp the index to `[0, N-1]`.
     Replicate,
@@ -45,51 +44,17 @@ pub enum Padding3D {
 // Index resolution helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Reflect an out-of-range index `i` into `[0, n-1]`.
-///
-/// Uses the "edge-inclusive" formula:  ...3 2 1 0 1 2 3...
-#[inline]
-fn reflect_index(i: isize, n: usize) -> Option<usize> {
-    if n == 0 {
-        return None;
-    }
-    let n = n as isize;
-    // Fold the index into the periodic double-length domain.
-    let period = 2 * n - 2;
-    if period <= 0 {
-        return Some(0); // single-element axis
-    }
-    // Reduce to [0, period)
-    let mut r = i % period;
-    if r < 0 {
-        r += period;
-    }
-    // Unfold second half
-    if r >= n {
-        r = period - r;
-    }
-    Some(r as usize)
-}
-
 /// Resolve a raw (possibly out-of-range) index according to the padding mode.
 ///
 /// Returns `None` when the mode is `Zero` and the index is out of bounds.
 #[inline]
 fn resolve_index(i: isize, n: usize, padding: Padding3D) -> Option<usize> {
-    if i >= 0 && (i as usize) < n {
-        return Some(i as usize);
-    }
-    match padding {
-        Padding3D::Zero => None,
-        Padding3D::Replicate => {
-            if n == 0 {
-                None
-            } else {
-                Some(i.clamp(0, n as isize - 1) as usize)
-            }
-        }
-        Padding3D::Reflect => reflect_index(i, n),
-    }
+    let mode = match padding {
+        Padding3D::Zero => BorderMode::Constant,
+        Padding3D::Reflect => BorderMode::Reflect,
+        Padding3D::Replicate => BorderMode::Nearest,
+    };
+    mode.source_index(i, n)
 }
 
 /// Read a voxel from `volume`, applying `padding` for out-of-bounds coordinates.
@@ -776,11 +741,13 @@ mod tests {
     }
 
     #[test]
-    fn test_reflect_index_symmetry() {
-        // reflect_index should map -1 -> 1, n -> n-2 for n > 1
-        assert_eq!(reflect_index(-1, 5), Some(1));
-        assert_eq!(reflect_index(5, 5), Some(3));
-        assert_eq!(reflect_index(0, 5), Some(0));
-        assert_eq!(reflect_index(4, 5), Some(4));
+    fn test_reflection_repeats_the_edge() {
+        // The edge itself is repeated: -1 -> 0, n -> n-1
+        let reflect = |i| resolve_index(i, 5, Padding3D::Reflect);
+        assert_eq!(reflect(-1), Some(0));
+        assert_eq!(reflect(5), Some(4));
+        assert_eq!(reflect(0), Some(0));
+        assert_eq!(reflect(4), Some(4));
+        assert_eq!(reflect(-7), Some(3));
     }
 }

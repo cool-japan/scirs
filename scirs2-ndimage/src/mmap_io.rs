@@ -134,10 +134,33 @@ where
     Ok((mmap, temp_path))
 }
 
+/// Hand the elements of an array of any dimension to `consumer`, in row-major order and cut
+/// into the pieces that the strategy asks for
+fn flat_chunks<T, R>(
+    mmap: &MemoryMappedArray<T>,
+    strategy: ChunkingStrategy,
+    consumer: impl FnOnce(std::slice::Chunks<'_, T>) -> R,
+) -> NdimageResult<R>
+where
+    T: Float + FromPrimitive + NumCast + Send + Sync + 'static,
+{
+    let size = match strategy {
+        ChunkingStrategy::Fixed(elements) => elements,
+        ChunkingStrategy::NumChunks(count) => mmap.size.div_ceil(count.max(1)),
+        ChunkingStrategy::FixedBytes(bytes) => bytes / std::mem::size_of::<T>().max(1),
+        ChunkingStrategy::Auto | ChunkingStrategy::Advanced(_) => mmap.size / 100,
+    };
+    let array = mmap.as_array::<IxDyn>().map_err(NdimageError::CoreError)?;
+    let elements = array.as_slice().ok_or_else(|| {
+        NdimageError::ProcessingError("The memory-mapped array is not contiguous".into())
+    })?;
+    Ok(consumer(elements.chunks(size.max(1))))
+}
+
 /// Process a memory-mapped image in chunks
 ///
-/// This function provides a convenient way to process large memory-mapped images
-/// using chunked processing.
+/// The chunks follow each other in row-major order, whatever the number of dimensions; the
+/// last one may be shorter.
 ///
 /// # Arguments
 ///
@@ -159,8 +182,12 @@ where
     F: Fn(&[T], usize) -> R,
     R: Send,
 {
-    let results = mmap.process_chunks(strategy, processor);
-    Ok(results)
+    flat_chunks(mmap, strategy, |chunks| {
+        chunks
+            .enumerate()
+            .map(|(index, chunk)| processor(chunk, index))
+            .collect()
+    })
 }
 
 /// Iterator over chunks of a memory-mapped image
@@ -183,8 +210,16 @@ where
     }
 
     /// Get an iterator over chunks
+    ///
+    /// It is empty if the array cannot be read; `process_mmap_chunks` reports the error.
     pub fn iter(&self) -> impl Iterator<Item = Array<T, Ix1>> + '_ {
-        self.mmap.chunks(self.strategy.clone())
+        flat_chunks(self.mmap, self.strategy, |chunks| {
+            chunks
+                .map(|chunk| Array::from_vec(chunk.to_vec()))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+        .into_iter()
     }
 }
 
@@ -355,25 +390,17 @@ pub fn process_largeimage_example<P: AsRef<Path>>(
     // Load input as memory-mapped
     let input_mmap = loadimage_mmap::<f64, Ix2, _>(input_path, shape, 0, AccessMode::ReadOnly)?;
 
-    // Create output memory-mapped array
-    let output_mmap = saveimage_mmap(
-        &Array::<f64, IxDyn>::zeros(IxDyn(shape)).view(),
-        output_path,
-        0,
+    // Process in chunks of 10 MB
+    let processed = process_mmap_chunks(
+        &input_mmap,
+        ChunkingStrategy::FixedBytes(10 * 1024 * 1024),
+        |chunk_data, _| -> Vec<f64> { chunk_data.iter().map(|&x| x * 2.0 + 1.0).collect() },
     )?;
 
-    // Process in chunks
-    let chunk_results = input_mmap.process_chunks(
-        ChunkingStrategy::FixedBytes(10 * 1024 * 1024), // 10 MB chunks
-        |chunk_data, chunk_idx| {
-            // Example: Apply some transformation
-            let processed: Vec<f64> = chunk_data.iter().map(|&x| x * 2.0 + 1.0).collect();
-            (chunk_idx, processed)
-        },
-    );
-
-    // Write results back (would need proper implementation)
-    println!("Processed {} chunks", chunk_results.len());
+    // Write the results back
+    let output = Array::from_shape_vec(IxDyn(shape), processed.concat())
+        .map_err(|e| NdimageError::DimensionError(e.to_string()))?;
+    saveimage_mmap(&output.view(), output_path, 0)?;
 
     Ok(())
 }
@@ -426,6 +453,53 @@ mod tests {
         assert_eq!(loaded_view[[0, 1]], data[[0, 1]]);
         assert_eq!(loaded_view[[25, 25]], data[[25, 25]]);
         assert_eq!(loaded_view[[49, 49]], data[[49, 49]]);
+    }
+
+    #[test]
+    fn test_process_mmap_chunks_in_every_dimension() {
+        let temp_dir = tempdir().expect("Operation failed");
+        for (number, shape) in [vec![24], vec![4, 6], vec![2, 3, 4]].iter().enumerate() {
+            let data = Array::from_shape_fn(IxDyn(shape), |position| {
+                position.slice().iter().fold(0, |sum, p| 10 * sum + p) as f64
+            });
+            let path = temp_dir.path().join(format!("{number}.bin"));
+            let mmap = saveimage_mmap(&data.view(), &path, 0).expect("Operation failed");
+            for (strategy, lengths) in [
+                (ChunkingStrategy::Fixed(10), vec![10, 10, 4]),
+                (ChunkingStrategy::NumChunks(5), vec![5, 5, 5, 5, 4]),
+                // No more chunks than there is data for: 24 elements in pieces of 3
+                (ChunkingStrategy::NumChunks(10), vec![3; 8]),
+                (ChunkingStrategy::FixedBytes(64), vec![8; 3]),
+                (ChunkingStrategy::Auto, vec![1; 24]),
+            ] {
+                let chunks = process_mmap_chunks(&mmap, strategy, |chunk, index| {
+                    (index, chunk.to_vec())
+                })
+                .expect("Operation failed");
+                let found: Vec<usize> = chunks.iter().map(|(_, chunk)| chunk.len()).collect();
+                assert_eq!(found, lengths);
+                assert!(chunks.iter().enumerate().all(|(i, (index, _))| i == *index));
+                let elements: Vec<f64> = chunks.into_iter().flat_map(|(_, chunk)| chunk).collect();
+                assert_eq!(elements, data.iter().copied().collect::<Vec<_>>());
+
+                let iterated: Vec<f64> = MmapChunkIterator::new(&mmap, strategy)
+                    .iter()
+                    .flatten()
+                    .collect();
+                assert_eq!(iterated, elements);
+            }
+        }
+    }
+
+    #[test]
+    fn test_process_largeimage_example_writes_its_output() {
+        let temp_dir = tempdir().expect("Operation failed");
+        let (input, output) = (temp_dir.path().join("in"), temp_dir.path().join("out"));
+        let data = Array2::<f64>::from_shape_fn((7, 9), |(i, j)| (9 * i + j) as f64);
+        saveimage_mmap(&data.view(), &input, 0).expect("Operation failed");
+        process_largeimage_example(&input, &output, &[7, 9]).expect("Operation failed");
+        let found = load_regular_array::<f64, Ix2, _>(&output, &[7, 9]).expect("Operation failed");
+        assert_eq!(found, data.mapv(|x| 2.0 * x + 1.0));
     }
 
     #[test]
