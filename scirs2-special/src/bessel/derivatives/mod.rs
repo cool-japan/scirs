@@ -7,9 +7,11 @@
 //! other Bessel functions using recurrence relations.
 
 use crate::bessel::first_kind::{j0, j1, jn, jv};
+use crate::bessel::kernel;
 use crate::bessel::modified::{i0, i1, iv, k0, k1, kv};
 use crate::bessel::second_kind::{y0, y1, yn};
-use scirs2_core::numeric::{Float, FromPrimitive};
+use crate::gamma::real_kernels::{from_f64, gammasgn_f64, to_f64};
+use scirs2_core::numeric::{Complex64, Float, FromPrimitive};
 use std::fmt::Debug;
 
 /// Compute the derivative of the Bessel function of the first kind of order 0.
@@ -162,17 +164,7 @@ pub fn jv_prime<F: Float + FromPrimitive + Debug + std::ops::AddAssign>(v: F, x:
 
     // Special case for x = 0
     if x == F::zero() {
-        if v == F::one() {
-            return F::from(0.5).expect("Failed to convert constant to float");
-        } else if v > F::one() {
-            return F::zero();
-        } else if v < F::zero() {
-            return F::infinity();
-        } else {
-            // 0 < v < 1
-            // For 0 < v < 1, the derivative at x=0 is 0
-            return F::zero();
-        }
+        return from_f64(slope_at_origin(to_f64(v), -0.5));
     }
 
     // Use the recurrence relation
@@ -379,16 +371,7 @@ pub fn iv_prime<F: Float + FromPrimitive + Debug + std::ops::AddAssign>(v: F, x:
 
     // Special case for x = 0
     if x == F::zero() {
-        if v == F::one() {
-            return F::from(0.5).expect("Failed to convert constant to float");
-        } else if v > F::one() {
-            return F::zero();
-        } else if v < F::zero() {
-            return F::infinity();
-        } else {
-            // 0 < v < 1
-            return F::zero();
-        }
+        return from_f64(slope_at_origin(to_f64(v), 0.5));
     }
 
     // Use the recurrence relation for modified Bessel functions
@@ -502,6 +485,20 @@ pub fn kv_prime<F: Float + FromPrimitive + Debug + std::ops::AddAssign>(v: F, x:
         / F::from(2.0).expect("Failed to convert constant to float")
 }
 
+/// Slope at the origin of `J_v` or `I_v`, which start with `(x/2)^v / Γ(v + 1)`.  The value
+/// for v = −1 is given, since `J_{-1} = −J₁` but `I_{-1} = I₁`.
+fn slope_at_origin(v: f64, minus_one: f64) -> f64 {
+    if v == 1.0 {
+        0.5
+    } else if v == -1.0 {
+        minus_one
+    } else if v > 1.0 || v == v.trunc() {
+        0.0
+    } else {
+        f64::INFINITY.copysign(gammasgn_f64(v))
+    }
+}
+
 // SciPy-compatible derivative function interfaces
 
 /// Compute the nth derivative of the Bessel function of the first kind Jv(x)
@@ -565,15 +562,20 @@ where
 {
     let n_usize = n as usize;
     let mut acc = F::zero();
+    // Overflowing term of the largest order; it dominates the sum
+    let mut overflow: Option<(F, F)> = None;
     for k in 0..=n_usize {
         let coeff = binomial_coefficient::<F>(n_usize, k);
         let order = v - F::from(n).expect("convert n") + F::from(2 * k).expect("convert 2k");
-        let term = coeff * base(order, x);
-        if k % 2 == 0 {
-            acc += term;
-        } else {
-            acc += -term;
+        let sign = if k % 2 == 0 { F::one() } else { -F::one() };
+        let term = sign * coeff * base(order, x);
+        if term.is_infinite() && overflow.is_none_or(|(largest, _)| order.abs() >= largest) {
+            overflow = Some((order.abs(), term));
         }
+        acc += term;
+    }
+    if let Some((_, term)) = overflow {
+        return term;
     }
     acc / F::from(2.0_f64.powi(n)).expect("convert 2^n")
 }
@@ -652,51 +654,14 @@ where
         return F::nan();
     }
 
-    // The Bessel function of the second kind of arbitrary (non-integer) order is
-    // not available in this module, so derivatives are only supported for integer
-    // orders. For non-integer `v` we honestly return NaN rather than fabricating a
-    // value.
-    let v_f64 = v.to_f64().expect("convert order to f64");
-    let is_integer_order = v_f64.fract() == 0.0;
-
     match n {
-        0 => {
-            if v == F::zero() {
-                y0(x)
-            } else if v == F::one() {
-                y1(x)
-            } else if is_integer_order {
-                yn(v_f64 as i32, x)
-            } else {
-                F::nan()
-            }
-        }
-        1 => {
-            if v == F::zero() {
-                y0_prime(x)
-            } else if v == F::one() {
-                y1_prime(x)
-            } else if is_integer_order {
-                // Y_v'(x) = (Y_{v-1}(x) - Y_{v+1}(x)) / 2
-                let m = v_f64 as i32;
-                (yn(m - 1, x) - yn(m + 1, x)) / F::from(2.0).expect("convert 2")
-            } else {
-                F::nan()
-            }
-        }
+        1 if v == F::zero() => y0_prime(x),
+        // y₁' without the cancellation of Y₀ and Y₂
+        1 if v == F::one() => y1_prime(x),
         _ => {
-            if is_integer_order {
-                // Higher-order derivative via the alternating recurrence
-                // (DLMF 10.6.7), evaluated with the integer-order Yn function:
-                //   d^n/dx^n Y_v(x) = (1/2^n) * sum_{k=0}^{n} (-1)^k C(n,k) Y_{v-n+2k}(x)
-                let yn_base = |order: F, arg: F| -> F {
-                    let order_i = order.to_f64().expect("convert order to f64").round() as i32;
-                    yn(order_i, arg)
-                };
-                bessel_derivative_alternating(yn_base, v, x, n)
-            } else {
-                F::nan()
-            }
+            // DLMF 10.6.7: d^n/dx^n Y_v = 2^{-n} Σ (-1)^k C(n,k) Y_{v-n+2k}
+            let base = |order: F, x: F| from_f64(kernel::yv(to_f64(order), to_f64(x)));
+            bessel_derivative_alternating(base, v, x, n)
         }
     }
 }
@@ -742,24 +707,8 @@ where
             // Higher-order derivative via the modified-Bessel recurrence
             // (DLMF 10.29.5):
             //   d^n/dx^n I_v(x) = (1/2^n) * sum_{k=0}^{n} C(n,k) I_{v-n+2k}(x)
-            //
-            // The recurrence visits orders `v - n + 2k`, which can be negative
-            // integers. For those, apply the exact reflection I_{-m}(x) = I_m(x)
-            // (DLMF 10.27.1), since the underlying `iv` only covers non-negative
-            // integer orders along its fast path.
-            bessel_derivative_modified(iv_reflected, v, x, n, F::one())
+            bessel_derivative_modified(iv, v, x, n, F::one())
         }
-    }
-}
-
-/// Evaluates `I_order(x)` with support for negative integer orders via the exact
-/// reflection `I_{-m}(x) = I_m(x)` (DLMF 10.27.1).
-fn iv_reflected<F: Float + FromPrimitive + Debug + std::ops::AddAssign>(order: F, x: F) -> F {
-    let order_f64 = order.to_f64().expect("convert order to f64");
-    if order_f64 < 0.0 && order_f64.fract() == 0.0 {
-        iv(-order, x)
-    } else {
-        iv(order, x)
     }
 }
 
@@ -822,15 +771,38 @@ where
 ///
 /// # Returns
 ///
-/// The nth derivative of H1v(x) (returns NaN for now as Hankel derivatives need implementation)
+/// Always NaN: the derivative is complex, and this signature can only return a
+/// real number.  Use [`h1vp_complex`].
 #[allow(dead_code)]
-pub fn h1vp<F>(_v: F, _x: F, n: Option<i32>) -> F
+pub fn h1vp<F>(_v: F, _x: F, _n: Option<i32>) -> F
 where
     F: Float + FromPrimitive + Debug + std::ops::AddAssign,
 {
-    let _n = n.unwrap_or(1);
-    // Placeholder - Hankel function derivatives need proper implementation
     F::nan()
+}
+
+/// nth derivative of the Hankel function of the first kind H1v(x) for `x > 0`
+///
+/// Equals `scipy.special.h1vp(v, x, n)`.
+///
+/// # Arguments
+///
+/// * `v` - Order of the Hankel function
+/// * `x` - Input value
+/// * `n` - Derivative order (default 1)
+///
+/// # Examples
+///
+/// ```
+/// use scirs2_special::{h1vp_complex, jvp, yvp};
+///
+/// // H1v = Jv + i Yv
+/// let w = h1vp_complex(0.3, 2.0, Some(1));
+/// assert_eq!(w.re, jvp(0.3, 2.0, Some(1)));
+/// assert_eq!(w.im, yvp(0.3, 2.0, Some(1)));
+/// ```
+pub fn h1vp_complex(v: f64, x: f64, n: Option<i32>) -> Complex64 {
+    Complex64::new(jvp(v, x, n), yvp(v, x, n))
 }
 
 /// Compute the nth derivative of the Hankel function of the second kind H2v(x)
@@ -846,15 +818,38 @@ where
 ///
 /// # Returns
 ///
-/// The nth derivative of H2v(x) (returns NaN for now as Hankel derivatives need implementation)
+/// Always NaN: the derivative is complex, and this signature can only return a
+/// real number.  Use [`h2vp_complex`].
 #[allow(dead_code)]
-pub fn h2vp<F>(_v: F, _x: F, n: Option<i32>) -> F
+pub fn h2vp<F>(_v: F, _x: F, _n: Option<i32>) -> F
 where
     F: Float + FromPrimitive + Debug + std::ops::AddAssign,
 {
-    let _n = n.unwrap_or(1);
-    // Placeholder - Hankel function derivatives need proper implementation
     F::nan()
+}
+
+/// nth derivative of the Hankel function of the second kind H2v(x) for `x > 0`
+///
+/// Equals `scipy.special.h2vp(v, x, n)`.
+///
+/// # Arguments
+///
+/// * `v` - Order of the Hankel function
+/// * `x` - Input value
+/// * `n` - Derivative order (default 1)
+///
+/// # Examples
+///
+/// ```
+/// use scirs2_special::{h2vp_complex, jvp, yvp};
+///
+/// // H2v = Jv - i Yv
+/// let w = h2vp_complex(0.3, 2.0, Some(1));
+/// assert_eq!(w.re, jvp(0.3, 2.0, Some(1)));
+/// assert_eq!(w.im, -yvp(0.3, 2.0, Some(1)));
+/// ```
+pub fn h2vp_complex(v: f64, x: f64, n: Option<i32>) -> Complex64 {
+    Complex64::new(jvp(v, x, n), -yvp(v, x, n))
 }
 
 #[cfg(test)]
@@ -984,11 +979,31 @@ mod tests {
     }
 
     #[test]
-    fn test_yvp_noninteger_returns_nan() {
-        // Non-integer order Y_v derivatives are honestly unsupported.
-        let x = 2.0_f64;
-        assert!(yvp(0.5_f64, x, Some(2)).is_nan());
-        assert!(yvp(1.5_f64, x, Some(1)).is_nan());
+    fn test_yvp_real_orders() {
+        // mpmath
+        let cases = [
+            (0.5, 2.0, 2, -0.4472714579859908),
+            (1.5, 2.0, 1, 0.5315031714252761),
+            (-0.3, 0.001, 1, 1684.348282991802),
+            (-2.5, 0.7, 1, 0.07307076236898269),
+            (0.3, 1e-05, 0, -37.052241917585754),
+            (7.25, 40.0, 3, 0.11733745440492718),
+            (1e-09, 1.5, 0, 0.3824489229937818),
+        ];
+        for (v, x, n, want) in cases {
+            assert_relative_eq!(yvp::<f64>(v, x, Some(n)), want, max_relative = 1e-12);
+        }
+        assert!(yvp(0.5_f64, -1.0, Some(0)).is_nan());
+    }
+
+    #[test]
+    fn test_slopes_at_the_origin() {
+        assert_eq!(jv_prime(-1.0_f64, 0.0), -0.5);
+        assert_eq!(iv_prime(-1.0_f64, 0.0), 0.5);
+        assert_eq!(jv_prime(-2.0_f64, 0.0), 0.0);
+        // √x has a vertical tangent, 1/√x falls and 1/Γ(−1/2) < 0
+        assert_eq!(jv_prime(0.5_f64, 0.0), f64::INFINITY);
+        assert_eq!(iv_prime(-0.5_f64, 0.0), f64::NEG_INFINITY);
     }
 
     #[test]

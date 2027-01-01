@@ -250,7 +250,9 @@ pub use anger_weber::{anger_j, anger_weber, lommel_s1, lommel_s2, weber_e};
 pub use airy::complex::{ai_complex, aip_complex, bi_complex, bip_complex};
 pub use bessel::{
     h1vp,
+    h1vp_complex,
     h2vp,
+    h2vp_complex,
     // Hankel functions
     hankel1,
     hankel1e,

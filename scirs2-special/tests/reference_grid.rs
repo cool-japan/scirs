@@ -90,6 +90,11 @@ fn evaluate(name: &str, a: &[f64]) -> Option<Vec<f64>> {
         "ellip_harm" => one(ellip_harm(a[0], a[1], a[2] as usize, a[3] as usize, a[4])),
         "ellip_harm_2" => one(ellip_harm_2(a[0], a[1], a[2] as usize, a[3] as usize, a[4])),
         "ellip_normal" => one(ellip_normal(a[0], a[1], a[2] as usize, a[3] as usize)),
+        "jvp" => vec![jvp(a[0], a[1], Some(a[2] as i32))],
+        "yvp" => vec![yvp(a[0], a[1], Some(a[2] as i32))],
+        "ivp" => vec![ivp(a[0], a[1], Some(a[2] as i32))],
+        "kvp" => vec![kvp(a[0], a[1], Some(a[2] as i32))],
+        "h1vp" => complex(h1vp_complex(a[0], a[1], Some(a[2] as i32))),
         _ => return None,
     })
 }
@@ -179,4 +184,9 @@ fn inverses_of_the_incomplete_beta_function() {
 #[test]
 fn ellipsoidal_harmonics() {
     check(include_str!("data/reference_grid/ellharm.txt"));
+}
+
+#[test]
+fn derivatives_of_bessel_functions() {
+    check(include_str!("data/reference_grid/bessel.txt"));
 }

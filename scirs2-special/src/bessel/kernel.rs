@@ -27,8 +27,9 @@
 //!    fractional part `μ` of the order. Negative orders continue the same
 //!    recurrence below `μ`, which is the stable direction there.
 
+use crate::gamma::real_kernels::sinpi;
 use scirs2_core::numeric::Float;
-use std::f64::consts::{E, PI};
+use std::f64::consts::{E, FRAC_PI_2, PI};
 
 /// Orders up to this magnitude use `Γ(ν+1)` directly in the series prefactor;
 /// larger ones switch to the logarithm of the gamma function.
@@ -119,6 +120,81 @@ pub(crate) fn yn(n: i32, x: f64) -> f64 {
     } else {
         f64::NAN
     }
+}
+
+/// `Y_μ(x)` and `Y_{μ+1}(x)` for `|μ| ≤ 1/2` and `0 < x < ∞`.
+///
+/// `H⁽¹⁾_ν(x) = (2/πi) e^{-iνπ/2} ∫₀^∞ e^{ix cosh t} cosh(νt) dt` (DLMF 10.9.10), taken along
+/// the path of steepest descent `cosh t = 1 + i sinh u tanh u`, which is `t = u + i gd(u)`.
+/// The integrand is even and analytic in `u`, and the trapezoidal rule converges
+/// exponentially for every x.
+fn y_pair(mu: f64, x: f64) -> (f64, f64) {
+    use scirs2_core::numeric::Complex64;
+    let h = (0.5 / x.sqrt()).min(0.12);
+    let mut sums = [Complex64::new(0.0, 0.0); 2];
+    for k in 0..200_000 {
+        let u = f64::from(k) * h;
+        let decay = x * u.sinh() * u.tanh();
+        if decay > 750.0 {
+            break;
+        }
+        let t = Complex64::new(u, u.sinh().atan());
+        let factor =
+            Complex64::new(1.0, 1.0 / u.cosh()) * ((-decay).exp() * if k == 0 { 0.5 } else { 1.0 });
+        let previous = sums[1].norm();
+        let terms = [(t * mu).cosh() * factor, (t * (mu + 1.0)).cosh() * factor];
+        sums[0] += terms[0];
+        sums[1] += terms[1];
+        if decay > 1.0 && terms[0].norm() + terms[1].norm() < 1e-18 * previous.min(sums[0].norm()) {
+            break;
+        }
+    }
+    let value = |nu: f64, sum: Complex64| {
+        let turn = Complex64::new(0.0, x).exp()
+            * Complex64::new(0.0, -FRAC_PI_2 * nu).exp()
+            * Complex64::new(0.0, -2.0 * h / PI);
+        (turn * sum).im
+    };
+    (value(mu, sums[0]), value(mu + 1.0, sums[1]))
+}
+
+/// `Y_ν(x)` for real order and `x ≥ 0`; NaN for `x < 0`, where it is complex.
+pub(crate) fn yv(nu: f64, x: f64) -> f64 {
+    if nu.is_nan() || x.is_nan() || nu.is_infinite() || x < 0.0 {
+        return f64::NAN;
+    }
+    if nu == nu.trunc() && nu.abs() <= f64::from(i32::MAX) {
+        return yn(nu as i32, x);
+    }
+    if x.is_infinite() {
+        return 0.0;
+    }
+    if nu < -0.5 {
+        // Y_{-ν} = sin(νπ) J_ν + cos(νπ) Y_ν (DLMF 10.4.6)
+        let (sine, cosine) = (sinpi(-nu), sinpi(0.5 - nu));
+        let first = if cosine == 0.0 {
+            0.0
+        } else {
+            cosine * yv(-nu, x)
+        };
+        return first + sine * jv(-nu, x);
+    }
+    if x == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    // Upward recurrence is stable for Y
+    let steps = nu.round().max(0.0);
+    let mu = nu - steps;
+    let (mut lower, mut upper) = y_pair(mu, x);
+    let mut k = 0.0;
+    while k < steps {
+        k += 1.0;
+        (lower, upper) = (upper, 2.0 * (mu + k) / x * upper - lower);
+        if !lower.is_finite() {
+            return f64::NEG_INFINITY;
+        }
+    }
+    lower
 }
 
 /// `J_ν(x)` for real order and real argument.
