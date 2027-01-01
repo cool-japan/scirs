@@ -420,29 +420,47 @@ where
     let x_mean = x.iter().cloned().sum::<F>() / F::from(n).expect("Failed to convert to float");
     let y_mean = y.iter().cloned().sum::<F>() / F::from(n).expect("Failed to convert to float");
 
+    // If there's no variation in x, we can't perform regression. Compare the
+    // values themselves: a threshold on the sum of squares would depend on the
+    // units of x.
+    if x.iter().all(|&v| v == x[0]) {
+        return Err(StatsError::ComputationError(
+            "No variation in input x (x values are all identical)".to_string(),
+        ));
+    }
+
+    // Deviations in units of the largest one, so that their squares neither
+    // under- nor overflow
+    let largest_deviation = |data: &ArrayView1<F>, mean: F| {
+        let largest = data.iter().fold(F::zero(), |m, &v| {
+            scirs2_core::numeric::Float::max(m, crate::regression::utils::float_abs(v - mean))
+        });
+        if largest > F::zero() {
+            largest
+        } else {
+            F::one()
+        }
+    };
+    let scale_x = largest_deviation(x, x_mean);
+    let scale_y = largest_deviation(y, y_mean);
+
     // Calculate sums of squares
     let mut ss_x = F::zero();
     let mut ss_y = F::zero();
     let mut ss_xy = F::zero();
 
     for i in 0..n {
-        let x_diff = x[i] - x_mean;
-        let y_diff = y[i] - y_mean;
+        let x_diff = (x[i] - x_mean) / scale_x;
+        let y_diff = (y[i] - y_mean) / scale_y;
 
-        ss_x = ss_x + scirs2_core::numeric::Float::powi(x_diff, 2);
-        ss_y = ss_y + scirs2_core::numeric::Float::powi(y_diff, 2);
+        ss_x = ss_x + x_diff * x_diff;
+        ss_y = ss_y + y_diff * y_diff;
         ss_xy = ss_xy + x_diff * y_diff;
     }
 
-    // If there's no variation in x, we can't perform regression
-    if ss_x <= F::epsilon() {
-        return Err(StatsError::ComputationError(
-            "No variation in input x (x values are all identical)".to_string(),
-        ));
-    }
-
     // Calculate slope and intercept
-    let slope = ss_xy / ss_x;
+    let units = scale_y / scale_x;
+    let slope = ss_xy / ss_x * units;
     let intercept = y_mean - slope * x_mean;
 
     // Calculate correlation coefficient
@@ -456,7 +474,8 @@ where
 
     // Standard error of the estimate
     let std_err = scirs2_core::numeric::Float::sqrt(residual_ss / df)
-        / scirs2_core::numeric::Float::sqrt(ss_x);
+        / scirs2_core::numeric::Float::sqrt(ss_x)
+        * units;
 
     // Calculate p-value from t-distribution
     // t = r * sqrt(df) / sqrt(1 - r^2)
