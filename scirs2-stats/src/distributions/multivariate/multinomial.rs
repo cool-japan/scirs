@@ -2,6 +2,7 @@
 //!
 //! This module provides functionality for the Multinomial distribution.
 
+use super::super::special::ln_poisson_kernel;
 use crate::error::{StatsError, StatsResult};
 use crate::sampling::SampleableDistribution;
 use scirs2_core::ndarray::{Array1, ArrayBase, Data, Ix1};
@@ -11,32 +12,6 @@ use scirs2_core::random::prelude::*;
 use scirs2_core::validation::{check_probabilities, check_probabilities_sum_to_one};
 use scirs2_core::Rng;
 use std::fmt::Debug;
-
-/// Implementation of the factorial function
-#[allow(dead_code)]
-fn factorial(n: u64) -> f64 {
-    if n <= 1 {
-        return 1.0;
-    }
-
-    let mut result = 1.0;
-    for i in 2..=n {
-        result *= i as f64;
-    }
-    result
-}
-
-/// Compute the multinomial coefficient
-///
-/// (n choose n₁, n₂, ..., nₖ) = n! / (n₁! * n₂! * ... * nₖ!)
-#[allow(dead_code)]
-fn multinomial_coef(n: u64, xs: &[u64]) -> f64 {
-    let mut denominator = 1.0;
-    for &x in xs {
-        denominator *= factorial(x);
-    }
-    factorial(n) / denominator
-}
 
 /// Multinomial distribution structure
 ///
@@ -131,46 +106,7 @@ impl Multinomial {
     where
         D: Data<Elem = f64>,
     {
-        let x_vec = x.to_owned();
-
-        // Check if x has the right dimension
-        if x_vec.len() != self.p.len() {
-            return 0.0;
-        }
-
-        // Convert x to u64 and check if all values are non-negative integers that sum to n
-        let mut x_u64 = Vec::with_capacity(x_vec.len());
-        let mut sum = 0;
-
-        for &val in x_vec.iter() {
-            // Check if value is a non-negative integer
-            if val < 0.0 || (val - val.floor()).abs() > 1e-10 {
-                return 0.0;
-            }
-
-            let val_u64 = val as u64;
-            x_u64.push(val_u64);
-            sum += val_u64;
-        }
-
-        // Check if values sum to n
-        if sum != self.n {
-            return 0.0;
-        }
-
-        // Calculate the multinomial PMF:
-        // P(X = x) = n! / (x₁! * x₂! * ... * xₖ!) * p₁^x₁ * p₂^x₂ * ... * pₖ^xₖ
-
-        // Multinomial coefficient
-        let coef = multinomial_coef(self.n, &x_u64);
-
-        // Product of p_i^x_i
-        let mut product = 1.0;
-        for (i, &count) in x_u64.iter().enumerate() {
-            product *= self.p[i].powf(count as f64);
-        }
-
-        coef * product
+        self.logpmf(x).exp()
     }
 
     /// Calculate the log probability mass function (log PMF) at a given point
@@ -201,52 +137,46 @@ impl Multinomial {
     where
         D: Data<Elem = f64>,
     {
-        let x_vec = x.to_owned();
-
-        // Check if x has the right dimension
-        if x_vec.len() != self.p.len() {
+        let Some(counts) = self.counts(x) else {
             return f64::NEG_INFINITY;
+        };
+        if self.n == 0 {
+            return 0.0;
         }
 
-        // Convert x to u64 and check if all values are non-negative integers that sum to n
-        let mut x_u64 = Vec::with_capacity(x_vec.len());
-        let mut sum = 0;
+        // With Stirling's formula for every factorial, the large parts of ln(n!), ln(xᵢ!) and
+        // xᵢ ln(pᵢ) combine into the deviances of the counts from their expected values. Each
+        // category is then a Poisson mass at xᵢ with mean n pᵢ, and the condition Σ xᵢ = n
+        // divides by the Poisson mass at n with mean n.
+        let n = self.n as f64;
+        let categories: f64 = counts
+            .iter()
+            .zip(self.p.iter())
+            .map(|(&count, &p)| ln_poisson_kernel(count, n * p))
+            .sum();
+        categories - ln_poisson_kernel(n, n)
+    }
 
-        for &val in x_vec.iter() {
-            // Check if value is a non-negative integer
-            if val < 0.0 || (val - val.floor()).abs() > 1e-10 {
-                return f64::NEG_INFINITY;
+    /// The point `x` as counts, or `None` if it is outside the support of the distribution
+    fn counts<D>(&self, x: &ArrayBase<D, Ix1>) -> Option<Vec<f64>>
+    where
+        D: Data<Elem = f64>,
+    {
+        if x.len() != self.p.len() {
+            return None;
+        }
+        let mut counts = Vec::with_capacity(x.len());
+        let mut remaining = self.n;
+        for &value in x.iter() {
+            let count = value.round();
+            // Written so that NaN is rejected, too
+            if !(count >= 0.0 && (value - count).abs() <= 1e-10) {
+                return None;
             }
-
-            let val_u64 = val as u64;
-            x_u64.push(val_u64);
-            sum += val_u64;
+            remaining = remaining.checked_sub(count as u64)?;
+            counts.push(count);
         }
-
-        // Check if values sum to n
-        if sum != self.n {
-            return f64::NEG_INFINITY;
-        }
-
-        // Calculate the log multinomial PMF:
-        // log(P(X = x)) = log(n! / (x₁! * x₂! * ... * xₖ!)) + x₁*log(p₁) + x₂*log(p₂) + ... + xₖ*log(pₖ)
-
-        // Log of multinomial coefficient
-        let log_coef = factorial(self.n).ln();
-        let mut log_denom = 0.0;
-        for &count in &x_u64 {
-            log_denom += factorial(count).ln();
-        }
-
-        // Sum of x_i*log(p_i)
-        let mut log_prob_sum = 0.0;
-        for (i, &count) in x_u64.iter().enumerate() {
-            if count > 0 {
-                log_prob_sum += (count as f64) * self.p[i].ln();
-            }
-        }
-
-        log_coef - log_denom + log_prob_sum
+        (remaining == 0).then_some(counts)
     }
 
     /// Generate random samples from the distribution
@@ -278,6 +208,9 @@ impl Multinomial {
         let mut rng = thread_rng();
         let mut samples = Vec::with_capacity(size);
         let k = self.p.len();
+        // Rounding can leave the probabilities summing to less than a uniform draw; the last
+        // category that can occur takes the rest.
+        let last = self.p.iter().rposition(|&prob| prob > 0.0).unwrap_or(0);
 
         for _ in 0..size {
             // Initialize counts to zero
@@ -288,10 +221,10 @@ impl Multinomial {
                 // Sample category using cumulative probability
                 let u: f64 = rng.random();
                 let mut cumulative = 0.0;
-                let mut category = 0;
+                let mut category = last;
                 for (i, &prob) in self.p.iter().enumerate() {
                     cumulative += prob;
-                    if u <= cumulative {
+                    if u < cumulative {
                         category = i;
                         break;
                     }
@@ -615,14 +548,44 @@ mod tests {
         assert_eq!(sum, n as f64);
     }
 
+    /// The coefficient n! / (x₁! x₂! ...) for n where it can be checked by hand
     #[test]
-    fn test_multinomial_coef() {
-        // (5 choose 2,3) = 5! / (2! * 3!)
-        let coef1 = multinomial_coef(5, &[2, 3]);
-        assert_eq!(coef1, 10.0);
+    fn test_multinomial_coefficients() {
+        let m = Multinomial::new(5, array![0.5, 0.5]).expect("valid parameters");
+        assert_relative_eq!(m.pmf(&array![2.0, 3.0]) * 32.0, 10.0, epsilon = 1e-13);
+        let m = Multinomial::new(8, array![0.25, 0.25, 0.5]).expect("valid parameters");
+        let p = 0.25_f64.powi(5) * 0.5_f64.powi(3);
+        assert_relative_eq!(m.pmf(&array![3.0, 2.0, 3.0]) / p, 560.0, epsilon = 1e-11);
+    }
 
-        // (8 choose 3,2,3) = 8! / (3! * 2! * 3!)
-        let coef2 = multinomial_coef(8, &[3, 2, 3]);
-        assert_eq!(coef2, 560.0);
+    /// Factorials beyond 170! overflowed and made the PMF NaN. References: mpmath.
+    #[test]
+    fn test_multinomial_large_counts() {
+        let m = Multinomial::new(200, array![0.5, 0.5]).expect("valid parameters");
+        let pmf = m.pmf(&array![100.0, 100.0]);
+        assert_relative_eq!(pmf, 0.056348479009256422, max_relative = 1e-14);
+
+        let m = Multinomial::new(1_000_000, array![0.3, 0.699, 0.001]).expect("valid parameters");
+        let logpmf = m.logpmf(&array![300_000.0, 699_000.0, 1000.0]);
+        assert_relative_eq!(logpmf, -11.41855496133835, max_relative = 1e-13);
+
+        let m = Multinomial::new(200, array![0.25, 0.75]).expect("valid parameters");
+        let logpmf = m.logpmf(&array![0.0, 200.0]);
+        assert_relative_eq!(logpmf, -57.536414490356185, max_relative = 1e-14);
+    }
+
+    #[test]
+    fn test_multinomial_zero_probability_category() {
+        let m = Multinomial::new(5, array![0.25, 0.0, 0.75]).expect("valid parameters");
+        let logpmf = m.logpmf(&array![3.0, 0.0, 2.0]);
+        assert_relative_eq!(logpmf, -2.431662135269188, max_relative = 1e-14);
+        assert_eq!(m.pmf(&array![2.0, 1.0, 2.0]), 0.0);
+        assert_eq!(m.pmf(&array![f64::NAN, 0.0, 5.0]), 0.0);
+        for sample in m.rvs(50).expect("sampling") {
+            assert_eq!(sample[1], 0.0);
+        }
+
+        let empty = Multinomial::new(0, array![0.25, 0.75]).expect("valid parameters");
+        assert_eq!(empty.pmf(&array![0.0, 0.0]), 1.0);
     }
 }
