@@ -775,8 +775,9 @@ pub use halfspace::{Halfspace, HalfspaceIntersection};
 // Boolean operations
 pub mod boolean_ops;
 pub use boolean_ops::{
-    compute_polygon_area, is_convex_polygon, is_self_intersecting, polygon_difference,
-    polygon_intersection, polygon_symmetric_difference, polygon_union,
+    compute_polygon_area, is_convex_polygon, is_self_intersecting, polygon_boolean,
+    polygon_difference, polygon_intersection, polygon_symmetric_difference, polygon_union,
+    BooleanOperation,
 };
 
 // Kriging interpolation

@@ -822,7 +822,7 @@ mod tests {
             std::f64::consts::FRAC_PI_2,
             2.0,
             3.0,
-            3.14,
+            3.1,
         ] {
             let point = array![2.0 * angle.cos(), 0.0, 2.0 * angle.sin()];
             let distance = sv
