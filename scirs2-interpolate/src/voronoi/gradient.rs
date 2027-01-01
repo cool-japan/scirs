@@ -2,12 +2,17 @@
 //!
 //! This module provides implementations for computing gradients of functions
 //! interpolated using natural neighbor interpolation.
+//!
+//! Within the convex hull of the data this is the derivative of the interpolant. At the
+//! data points, where the interpolant has a kink, and on the convex hull it is an estimate
+//! from the values of the natural neighbors, which is exact for linear functions.
 
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::Debug;
 
 use super::natural::{InterpolationMethod, NaturalNeighborInterpolator};
+use super::voronoi_cell::{from_f64, to_f64};
 use crate::error::{InterpolateError, InterpolateResult};
 
 /// Trait for interpolators that can calculate values at query points
@@ -35,6 +40,13 @@ impl<
 /// Trait for interpolators that can compute gradients
 pub trait GradientEstimation<F: Float + FromPrimitive + Debug + ordered_float::FloatCore> {
     /// Computes the gradient of the interpolated function at a query point
+    ///
+    /// For natural neighbor interpolation it is zero outside of the convex hull of the
+    /// data, where the interpolant is the constant value of the nearest data point.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error at a data point if all its neighbors lie in a plane with it.
     ///
     /// # Arguments
     /// * `query` - The point at which to compute the gradient
@@ -76,94 +88,49 @@ impl<
             )));
         }
 
-        // For natural neighbor interpolation, we can compute the gradient directly
-        // from the interpolation weights and the values at data points
+        let point: Vec<f64> = query
+            .iter()
+            .map(|&v| to_f64(v))
+            .collect::<InterpolateResult<_>>()?;
+        let is_sibson = self.method() == InterpolationMethod::Sibson;
+        let Some(neighbors) = self.voronoi_diagram().neighbors_of(&point, is_sibson)? else {
+            return Ok(Array1::zeros(dim));
+        };
 
-        // Get the natural neighbor weights
-        let neighbor_weights = self.voronoi_diagram().natural_neighbors(query)?;
-
-        if neighbor_weights.is_empty() {
-            // If no natural neighbors found, use finite difference approximation
-            return finite_difference_gradient(self, query);
-        }
-
-        // Compute the gradient based on the interpolation method
-        match self.method() {
-            InterpolationMethod::Sibson => {
-                // For Sibson's method, the gradient is computed as a weighted sum of
-                // value differences and point differences
-                let mut gradient = Array1::zeros(dim);
-
-                for (idx, weight) in neighbor_weights.iter() {
-                    let neighbor_point = self.points.row(*idx);
-                    let neighbor_value = self.values[*idx];
-
-                    // Compute contribution to gradient from this neighbor
-                    for d in 0..dim {
-                        let coordinate_diff = neighbor_point[d] - query[d];
-                        gradient[d] = gradient[d] + *weight * neighbor_value * coordinate_diff;
-                    }
-                }
-
-                // Normalize the gradient if necessary
-                let weight_sum: F = neighbor_weights.values().sum();
-                if weight_sum > F::zero() {
-                    gradient = gradient / weight_sum;
-                }
-
-                Ok(gradient)
+        let gradient = if neighbors.iter().any(|n| n.derivative.is_empty()) {
+            // A data point, or a point on the convex hull
+            let mut gradient = vec![0.0; dim];
+            for neighbor in &neighbors {
+                let weight = if is_sibson {
+                    neighbor.sibson
+                } else {
+                    neighbor.laplace
+                };
+                let part = gradient_at_site(self, neighbor.index)?;
+                gradient
+                    .iter_mut()
+                    .zip(part)
+                    .for_each(|(g, p)| *g += weight * p);
             }
-            InterpolationMethod::Laplace => {
-                // For Laplace's method, the gradient is approximated by a finite difference
-                // approach using the natural neighbors
-                let mut gradient = Array1::zeros(dim);
-
-                let center_value = self.interpolate(query)?;
-
-                // Compute a weighted average of finite differences
-                let mut total_weight = F::zero();
-
-                for (idx, weight) in neighbor_weights.iter() {
-                    let neighbor_point = self.points.row(*idx);
-                    let neighbor_value = self.values[*idx];
-
-                    // Compute distance from query to neighbor
-                    let mut distance = F::zero();
-                    for d in 0..dim {
-                        distance = distance
-                            + scirs2_core::numeric::Float::powi(neighbor_point[d] - query[d], 2);
-                    }
-                    distance = distance.sqrt();
-
-                    // Skip very close points to avoid numerical issues
-                    if distance < <F as scirs2_core::numeric::Float>::epsilon() {
-                        continue;
-                    }
-
-                    // Compute value difference
-                    let value_diff = neighbor_value - center_value;
-
-                    // Contribute to gradient
-                    for d in 0..dim {
-                        let coordinate_diff = neighbor_point[d] - query[d];
-                        // Directional derivative along the vector from query to neighbor
-                        let dir_deriv = value_diff / distance;
-                        // Project onto coordinate axis
-                        gradient[d] =
-                            gradient[d] + *weight * dir_deriv * coordinate_diff / distance;
-                    }
-
-                    total_weight = total_weight + *weight;
-                }
-
-                // Normalize the gradient
-                if total_weight > F::zero() {
-                    gradient = gradient / total_weight;
-                }
-
-                Ok(gradient)
-            }
-        }
+            gradient
+        } else if is_sibson {
+            // The derivative of the shares u_i / Σ u_j
+            let value: f64 = neighbors
+                .iter()
+                .map(|n| n.sibson * self.value(n.index))
+                .sum();
+            (0..dim)
+                .map(|axis| {
+                    neighbors
+                        .iter()
+                        .map(|n| n.derivative[axis] * (self.value(n.index) - value))
+                        .sum()
+                })
+                .collect()
+        } else {
+            laplace_gradient(self, &point)?
+        };
+        gradient.into_iter().map(from_f64).collect()
     }
 
     fn gradient_multi(&self, queries: &ArrayView2<F>) -> InterpolateResult<Array2<F>> {
@@ -191,82 +158,124 @@ impl<
     }
 }
 
-/// Computes a gradient using finite difference approximation
+/// Estimate of the gradient at a data point: the plane through the value there that is
+/// closest to the values of the natural neighbors
 ///
-/// This is a fallback method when natural neighbor weights are not available.
-///
-/// # Arguments
-/// * `interpolator` - The interpolator to use for function evaluations
-/// * `query` - The point at which to compute the gradient
-///
-/// # Returns
-/// The estimated gradient vector
-#[allow(dead_code)]
-fn finite_difference_gradient<F, T>(
-    interpolator: &T,
-    query: &ArrayView1<F>,
-) -> InterpolateResult<Array1<F>>
+/// The weights are the ones of R. Sibson (1981), the coordinates of the data point among
+/// the other ones divided by the square of the distance.
+fn gradient_at_site<F>(
+    interpolator: &NaturalNeighborInterpolator<F>,
+    site: usize,
+) -> InterpolateResult<Vec<f64>>
 where
-    F: Float + FromPrimitive + Debug + ordered_float::FloatCore,
-    T: GradientEstimation<F> + Interpolator<F>,
+    F: Float
+        + FromPrimitive
+        + Debug
+        + scirs2_core::ndarray::ScalarOperand
+        + 'static
+        + std::cmp::PartialOrd
+        + ordered_float::FloatCore,
 {
-    let dim = query.len();
-    let mut gradient = Array1::zeros(dim);
-
-    // Use central differences for better accuracy
-    let h = F::from(1e-6).expect("Failed to convert constant to float"); // Step size
-
-    // Compute the center value
-    let center_value = match interpolator.interpolate(query) {
-        Ok(v) => v,
-        Err(_) => {
-            // If interpolation at the center fails, use a one-sided difference
-            // by evaluating at nearby points only
-            for d in 0..dim {
-                let mut forward_query = query.to_owned();
-                forward_query[d] = forward_query[d] + h;
-
-                if let Ok(forward_value) = interpolator.interpolate(&forward_query.view()) {
-                    gradient[d] = forward_value / h; // Approximate slope
-                }
+    let dim = interpolator.points.ncols();
+    let center = interpolator.value(site);
+    // Normal equations for the unit vectors to the neighbors, so that the matrix has no
+    // dimension and a trace of 1
+    let mut matrix = vec![vec![0.0; dim + 1]; dim];
+    let neighbors = interpolator.voronoi_diagram().neighbors_of_site(site)?;
+    let total: f64 = neighbors.iter().map(|n| n.2).sum();
+    for (index, relative, weight) in &neighbors {
+        let distance = relative.iter().map(|r| r * r).sum::<f64>().sqrt();
+        let slope = (interpolator.value(*index) - center) / distance;
+        for (row, r) in matrix.iter_mut().zip(relative) {
+            let factor = weight / total * r / distance;
+            for (entry, c) in row.iter_mut().zip(relative) {
+                *entry += factor * c / distance;
             }
-            return Ok(gradient);
-        }
-    };
-
-    // Use central differences for each dimension
-    for d in 0..dim {
-        let mut forward_query = query.to_owned();
-        forward_query[d] = forward_query[d] + h;
-
-        let mut backward_query = query.to_owned();
-        backward_query[d] = backward_query[d] - h;
-
-        // Try to compute the forward and backward values
-        let forward_result = interpolator.interpolate(&forward_query.view());
-        let backward_result = interpolator.interpolate(&backward_query.view());
-
-        match (forward_result, backward_result) {
-            (Ok(forward_value), Ok(backward_value)) => {
-                // Central difference
-                gradient[d] = (forward_value - backward_value) / (h + h);
-            }
-            (Ok(forward_value), Err(_)) => {
-                // Forward difference
-                gradient[d] = (forward_value - center_value) / h;
-            }
-            (Err(_), Ok(backward_value)) => {
-                // Backward difference
-                gradient[d] = (center_value - backward_value) / h;
-            }
-            (Err(_), Err(_)) => {
-                // Can't compute gradient in this direction
-                gradient[d] = F::zero();
-            }
+            row[dim] += factor * slope;
         }
     }
-
+    for column in 0..dim {
+        let pivot = (column..dim)
+            .max_by(|&a, &b| matrix[a][column].abs().total_cmp(&matrix[b][column].abs()))
+            .unwrap_or(column);
+        matrix.swap(pivot, column);
+        // Also for NaN
+        if !(matrix[column][column].abs() > 1e-13) {
+            return Err(InterpolateError::NumericalError(format!(
+                "The neighbors of data point {site} do not determine a gradient"
+            )));
+        }
+        let (above, below) = matrix.split_at_mut(column + 1);
+        let pivot_row = &above[column];
+        for row in below {
+            let factor = row[column] / pivot_row[column];
+            row.iter_mut()
+                .zip(pivot_row)
+                .for_each(|(r, p)| *r -= factor * p);
+        }
+    }
+    let mut gradient = vec![0.0; dim];
+    for row in (0..dim).rev() {
+        let known: f64 = (row + 1..dim).map(|k| matrix[row][k] * gradient[k]).sum();
+        gradient[row] = (matrix[row][dim] - known) / matrix[row][row];
+    }
     Ok(gradient)
+}
+
+/// Derivative of the Laplace interpolant by differences of the second order
+///
+/// They are one-sided where a step leaves the convex hull.
+fn laplace_gradient<F>(
+    interpolator: &NaturalNeighborInterpolator<F>,
+    point: &[f64],
+) -> InterpolateResult<Vec<f64>>
+where
+    F: Float
+        + FromPrimitive
+        + Debug
+        + scirs2_core::ndarray::ScalarOperand
+        + 'static
+        + std::cmp::PartialOrd
+        + ordered_float::FloatCore,
+{
+    let diagram = interpolator.voronoi_diagram();
+    let mut nearest = f64::INFINITY;
+    for cell in &diagram.cells {
+        let mut square = 0.0;
+        for (&a, b) in cell.site.iter().zip(point) {
+            square += (to_f64(a)? - b).powi(2);
+        }
+        nearest = nearest.min(square.sqrt());
+    }
+    let value_at = |axis: usize, step: f64| -> InterpolateResult<Option<f64>> {
+        let mut moved = point.to_vec();
+        moved[axis] += step;
+        let weights = interpolator.weights(&moved)?;
+        Ok(weights.map(|w| interpolator.combine(&w)))
+    };
+    let center = value_at(0, 0.0)?;
+    (0..point.len())
+        .map(|axis| {
+            let mut step = 1e-5 * nearest;
+            // Close to a corner of the hull only small steps stay inside.
+            for _ in 0..4 {
+                let sides = (value_at(axis, step)?, value_at(axis, -step)?);
+                if let (Some(right), Some(left)) = sides {
+                    return Ok((right - left) / (2.0 * step));
+                }
+                let sign = if sides.0.is_some() { 1.0 } else { -1.0 };
+                let one_step = sides.0.or(sides.1);
+                let two_steps = value_at(axis, 2.0 * sign * step)?;
+                if let (Some(f0), Some(f1), Some(f2)) = (center, one_step, two_steps) {
+                    return Ok(sign * (4.0 * f1 - 3.0 * f0 - f2) / (2.0 * step));
+                }
+                step /= 10.0;
+            }
+            Err(InterpolateError::NumericalError(
+                "The point is too close to the convex hull for a gradient".to_string(),
+            ))
+        })
+        .collect()
 }
 
 /// Information returned by interpolation with gradient

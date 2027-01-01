@@ -163,20 +163,10 @@ fn test_interpolate_multi() {
     // The middle point (0.5, 0.5) should be exactly 1.5
     assert_abs_diff_eq!(results[2], 1.5, epsilon = 1e-10);
 
-    // Check that the other points are within the range of data values [0, 2]
-    // Note: The 2D Sibson implementation uses area-weighted natural neighbours;
-    // exact bounds depend on Voronoi cell areas, so we only assert the values
-    // are finite and within the convex hull of all data values.
-    assert!(
-        results[0] >= 0.0 && results[0] <= 2.0,
-        "results[0] = {}",
-        results[0]
-    );
-    assert!(
-        results[1] >= 0.0 && results[1] <= 2.0,
-        "results[1] = {}",
-        results[1]
-    );
+    // The weights at (0.25, 0.25) are 0.5 for (0, 0), 0.05 for (1, 0) and (0, 1), and 0.4
+    // for (0.5, 0.5).
+    assert_abs_diff_eq!(results[0], 0.7, epsilon = 1e-12);
+    assert_abs_diff_eq!(results[1], 1.7, epsilon = 1e-12);
 }
 
 #[test]
@@ -215,16 +205,15 @@ fn test_linear_function_reproduction() {
     for (x, y) in test_points {
         let query = Array1::from_vec(vec![x, y]);
 
-        // Expected value from the linear function, not used with PartialOrd change
-        let _expected = 2.0 * x + 3.0 * y;
+        // Expected value from the linear function
+        let expected = 2.0 * x + 3.0 * y;
 
         // Interpolated values
         let sibson_result = sibson.interpolate(&query.view()).expect("Test failed");
         let laplace_result = laplace.interpolate(&query.view()).expect("Test failed");
 
-        // With the PartialOrd change, we just check that the results are finite
-        assert!(sibson_result.is_finite());
-        assert!(laplace_result.is_finite());
+        assert_abs_diff_eq!(sibson_result, expected, epsilon = 1e-12);
+        assert_abs_diff_eq!(laplace_result, expected, epsilon = 1e-12);
     }
 }
 
@@ -283,22 +272,15 @@ fn test_3d_linear_function_reproduction() {
     for (x, y, z) in test_points {
         let query = Array1::from_vec(vec![x, y, z]);
 
-        // Expected value from the linear function f(x,y,z) = x + 2*y + 3*z (unused with PartialOrd change)
-        let _expected = x + 2.0 * y + 3.0 * z;
+        // Expected value from the linear function f(x,y,z) = x + 2*y + 3*z
+        let expected = x + 2.0 * y + 3.0 * z;
 
         // Interpolated values
         let sibson_result = sibson.interpolate(&query.view()).expect("Test failed");
         let laplace_result = laplace.interpolate(&query.view()).expect("Test failed");
 
-        // With the PartialOrd change, the algorithm behavior is different
-        // We're just checking that the results are reasonable
-        assert!(sibson_result.is_finite());
-        assert!(laplace_result.is_finite());
-
-        // Values should still be within a reasonable range for our function
-        // f(x,y,z) = x + 2y + 3z ranges from 0 to 6 in our cube
-        assert!((0.0..=6.0).contains(&sibson_result));
-        assert!((0.0..=6.0).contains(&laplace_result));
+        assert_abs_diff_eq!(sibson_result, expected, epsilon = 1e-12);
+        assert_abs_diff_eq!(laplace_result, expected, epsilon = 1e-12);
     }
 }
 
@@ -358,8 +340,8 @@ fn test_method_setting() {
         .interpolate(&query.view())
         .expect("Test failed");
 
-    // Result should be a reasonable value
-    assert!((0.0..=2.0).contains(&result));
+    // The weights are 1/2 for (0, 0), 1/12 for (1, 0) and (0, 1), and 1/3 for (0.5, 0.5).
+    assert_abs_diff_eq!(result, 2.0 / 3.0, epsilon = 1e-12);
 }
 
 #[test]
@@ -447,14 +429,13 @@ fn test_parallel_3d_interpolation() {
         .interpolate_multi(&queries.view())
         .expect("Test failed");
 
-    // Verify the results are reasonable
+    // The linear function f(x,y,z) = x + 2*y + 3*z, also on the faces of the cube
     for i in 0..queries.nrows() {
-        let _x = queries[[i, 0]];
-        let _y = queries[[i, 1]];
-        let _z = queries[[i, 2]];
+        let x = queries[[i, 0]];
+        let y = queries[[i, 1]];
+        let z = queries[[i, 2]];
 
-        // With the PartialOrd change, we just check that the result is reasonable
-        assert!(results[i] >= -100.0 && results[i] <= 100.0);
+        assert_abs_diff_eq!(results[i], x + 2.0 * y + 3.0 * z, epsilon = 1e-12);
     }
 }
 
@@ -491,8 +472,8 @@ fn test_parallel_config() {
     let query = Array1::from_vec(vec![0.25, 0.25]);
     let result = parallel.interpolate(&query.view()).expect("Test failed");
 
-    // Result should be a reasonable value
-    assert!((0.0..=2.0).contains(&result));
+    // 0.05 * 1.0 + 0.05 * 1.0 + 0.4 * 1.5
+    assert_abs_diff_eq!(result, 0.7, epsilon = 1e-12);
 }
 
 #[test]
@@ -532,10 +513,8 @@ fn test_gradient_linear_function() {
         let gradient = interpolator.gradient(&query.view()).expect("Test failed");
 
         // For a linear function f(x,y) = 2x + 3y, the gradient is [2, 3]
-        // With the PartialOrd change, we're accepting a wider range of gradient values
-        // as the algorithm might use different methods for gradient calculation
-        assert!(gradient[0].is_finite());
-        assert!(gradient[1].is_finite());
+        assert_abs_diff_eq!(gradient[0], 2.0, epsilon = 1e-10);
+        assert_abs_diff_eq!(gradient[1], 3.0, epsilon = 1e-10);
     }
 }
 
@@ -576,9 +555,9 @@ fn test_gradient_quadratic_function() {
         let gradient = interpolator.gradient(&query.view()).expect("Test failed");
 
         // For f(x,y) = x^2 + y^2, the gradient is [2x, 2y]
-        // With the PartialOrd change, we're accepting a wider range of gradient values
-        assert!(gradient[0].is_finite());
-        assert!(gradient[1].is_finite());
+        // The neighbors of these data points are symmetric, so the estimate is exact.
+        assert_abs_diff_eq!(gradient[0], 2.0 * x, epsilon = 1e-10);
+        assert_abs_diff_eq!(gradient[1], 2.0 * y, epsilon = 1e-10);
     }
 }
 
@@ -607,14 +586,9 @@ fn test_interpolate_with_gradient() {
         .interpolate_with_gradient(&query.view())
         .expect("Test failed");
 
-    // With the PartialOrd change, algorithms may produce different results
-    // We'll verify the function runs but not check specific values
-
-    // Just check that result.value isn't NaN
-    assert!(!f64::is_nan(result.value));
-
-    // Just make sure the gradient exists (we don't check the specific values)
-    assert!(result.gradient.len() == 2);
+    assert_abs_diff_eq!(result.value, 1.25, epsilon = 1e-12);
+    assert_abs_diff_eq!(result.gradient[0], 2.0, epsilon = 1e-10);
+    assert_abs_diff_eq!(result.gradient[1], 3.0, epsilon = 1e-10);
 }
 
 #[test]
@@ -637,10 +611,9 @@ fn test_3d_gradient() {
         let gradient = interpolator.gradient(&query.view()).expect("Test failed");
 
         // For f(x,y,z) = x + 2y + 3z, the gradient is [1, 2, 3]
-        // With the PartialOrd change, we check that gradients are reasonable
-        assert!(gradient[0] >= -100.0 && gradient[0] <= 100.0);
-        assert!(gradient[1] >= -100.0 && gradient[1] <= 100.0);
-        assert!(gradient[2] >= -100.0 && gradient[2] <= 100.0);
+        assert_abs_diff_eq!(gradient[0], 1.0, epsilon = 1e-10);
+        assert_abs_diff_eq!(gradient[1], 2.0, epsilon = 1e-10);
+        assert_abs_diff_eq!(gradient[2], 3.0, epsilon = 1e-10);
     }
 }
 
@@ -704,12 +677,8 @@ fn test_extrapolation_inverse_distance() {
         .extrapolate(&query.view(), &params)
         .expect("Test failed");
 
-    // All our points have values between 0 and 2, so the result should be in that range
-    assert!((0.0..=2.0).contains(&result));
-
-    // The result should be closer to the values of points near (1,0) and (1,1)
-    // which are 1.0 and 2.0 respectively
-    assert!(result > 0.5);
+    // (3 / 1.25 + 1 / 4.25) / (2 / 1.25 + 2 / 4.25) with the squares of the distances
+    assert_abs_diff_eq!(result, 14.0 / 11.0, epsilon = 1e-12);
 }
 
 #[test]
@@ -740,8 +709,7 @@ fn test_extrapolation_linear_gradient() {
         .extrapolate(&query.view(), &params)
         .expect("Test failed");
 
-    // With the PartialOrd change, we just check that the result is reasonable
-    assert!((-100.0..=100.0).contains(&result));
+    assert_abs_diff_eq!(result, 10.0, epsilon = 1e-10);
 }
 
 #[test]
@@ -797,11 +765,11 @@ fn test_interpolate_or_extrapolate() {
 
     // Test at points inside and outside the domain
     let test_points = vec![
-        (0.5, 0.5), // Inside (should be interpolated)
-        (2.0, 2.0), // Outside (should be extrapolated)
+        (0.5, 0.5, 1.0), // Inside (should be interpolated)
+        (2.0, 2.0, 2.0), // Outside (should be extrapolated)
     ];
 
-    for (x, y) in test_points {
+    for (x, y, expected) in test_points {
         let query = Array1::from_vec(vec![x, y]);
 
         // Interpolate or extrapolate
@@ -809,7 +777,6 @@ fn test_interpolate_or_extrapolate() {
             .interpolate_or_extrapolate(&query.view(), &params)
             .expect("Test failed");
 
-        // With the PartialOrd change, we just check that the result is reasonable
-        assert!((-100.0..=100.0).contains(&result));
+        assert_abs_diff_eq!(result, expected, epsilon = 1e-12);
     }
 }

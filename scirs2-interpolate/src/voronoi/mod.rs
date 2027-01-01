@@ -53,6 +53,7 @@ pub mod extrapolation;
 pub mod gradient;
 pub mod natural;
 pub mod parallel;
+mod polytope;
 pub mod voronoi_cell;
 
 #[cfg(test)]

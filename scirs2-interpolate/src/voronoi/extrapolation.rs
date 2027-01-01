@@ -87,8 +87,8 @@ pub trait Extrapolation<F: Float + FromPrimitive + Debug + ordered_float::FloatC
 
     /// Interpolate or extrapolate a value at a query point
     ///
-    /// This method first tries to interpolate the value. If the query point is outside
-    /// the domain and interpolation fails, it falls back to extrapolation.
+    /// The value is interpolated within the convex hull of the data points, and
+    /// extrapolated outside of it.
     ///
     /// # Arguments
     /// * `query` - The query point
@@ -104,8 +104,8 @@ pub trait Extrapolation<F: Float + FromPrimitive + Debug + ordered_float::FloatC
 
     /// Interpolate or extrapolate values at multiple query points
     ///
-    /// This method first tries to interpolate each value. If a query point is outside
-    /// the domain and interpolation fails, it falls back to extrapolation.
+    /// The values are interpolated within the convex hull of the data points, and
+    /// extrapolated outside of it.
     ///
     /// # Arguments
     /// * `queries` - The query points
@@ -186,7 +186,7 @@ impl<
                     }
 
                     // Avoid division by zero
-                    if dist_sq < <F as scirs2_core::numeric::Float>::epsilon() {
+                    if dist_sq == F::zero() {
                         return Ok(self.values[idx]);
                     }
 
@@ -289,13 +289,16 @@ impl<
         query: &ArrayView1<F>,
         params: &ExtrapolationParams<F>,
     ) -> InterpolateResult<F> {
-        // First try to interpolate
-        match self.interpolate(query) {
-            Ok(value) => Ok(value),
-            Err(_) => {
-                // If interpolation fails, try extrapolation
-                self.extrapolate(query, params)
-            }
+        if query.len() != self.points.ncols() {
+            return Err(InterpolateError::DimensionMismatch(format!(
+                "Query point dimension ({}) does not match data dimension ({})",
+                query.len(),
+                self.points.ncols()
+            )));
+        }
+        match self.interpolate_inside(query)? {
+            Some(value) => Ok(value),
+            None => self.extrapolate(query, params),
         }
     }
 

@@ -5,24 +5,31 @@
 //!
 //! Natural Neighbor interpolation is a spatial interpolation method that uses
 //! the concept of natural neighbors in a Voronoi diagram to determine weights
-//! for interpolation. It provides C¹ continuity except at the data points.
+//! for interpolation.
+//!
+//! Both variants take the values of the data at the data points and reproduce linear
+//! functions within the convex hull of the data. Sibson's interpolant is C¹ except at the
+//! data points. The one of Laplace is faster, but its derivatives also jump where the set
+//! of natural neighbors changes. Outside of the convex hull there are no natural
+//! neighbors: see [`NaturalNeighborInterpolator::interpolate`].
 
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use scirs2_core::numeric::{Float, FromPrimitive};
-use std::collections::HashMap;
 use std::fmt::Debug;
 
-use super::voronoi_cell::VoronoiDiagram;
+use super::voronoi_cell::{from_f64, to_f64, VoronoiDiagram};
 use crate::error::{InterpolateError, InterpolateResult};
 use crate::spatial::kdtree::KdTree;
 
 /// Defines the method used for Natural Neighbor interpolation
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InterpolationMethod {
-    /// Sibson's original natural neighbor interpolation algorithm
+    /// Sibson's original natural neighbor interpolation algorithm: the weight of a
+    /// neighbor is the share of its Voronoi cell in the cell of the query point
     Sibson,
 
-    /// Non-Sibsonian (Laplace) interpolation
+    /// Non-Sibsonian (Laplace) interpolation: the weight of a neighbor is the size of the
+    /// common face of the Voronoi cells divided by the distance to the query point
     Laplace,
 }
 
@@ -121,6 +128,10 @@ impl<
 
     /// Interpolates the value at a query point
     ///
+    /// Outside of the convex hull of the data points this is the value of the nearest data
+    /// point. [`Extrapolation`](super::extrapolation::Extrapolation) has other methods for
+    /// these points.
+    ///
     /// # Arguments
     /// * `query` - The query point
     ///
@@ -137,112 +148,52 @@ impl<
             )));
         }
 
-        // Check if the query point is one of the data points
-        for i in 0..self.points.nrows() {
-            let point = self.points.row(i);
-            let mut is_same = true;
-
-            for j in 0..dim {
-                if scirs2_core::numeric::Float::abs(point[j] - query[j])
-                    > <F as scirs2_core::numeric::Float>::epsilon()
-                {
-                    is_same = false;
-                    break;
-                }
-            }
-
-            if is_same {
-                return Ok(self.values[i]);
-            }
-        }
-
-        // Find the natural neighbors of the query point
-        let neighbor_weights = match self.voronoi_diagram.natural_neighbors(query) {
-            Ok(weights) => weights,
-            Err(_) => {
-                // Fallback to nearest neighbor for extrapolation
+        match self.interpolate_inside(query)? {
+            Some(value) => Ok(value),
+            None => {
                 let (idx, _) = self.kdtree.nearest_neighbor(&query.to_vec())?;
-                let mut weights = HashMap::new();
-                weights.insert(idx, F::one());
-                weights
+                Ok(self.values[idx])
             }
+        }
+    }
+
+    /// The value at a query point, or `None` outside of the convex hull of the data
+    pub(super) fn interpolate_inside(&self, query: &ArrayView1<F>) -> InterpolateResult<Option<F>> {
+        let point: Vec<f64> = query
+            .iter()
+            .map(|&v| to_f64(v))
+            .collect::<InterpolateResult<_>>()?;
+        let Some(weights) = self.weights(&point)? else {
+            return Ok(None);
         };
-
-        if neighbor_weights.is_empty() {
-            // If no natural neighbors found, use nearest neighbor
-            let (idx, _) = self.kdtree.nearest_neighbor(&query.to_vec())?;
-            return Ok(self.values[idx]);
+        if let [(index, _)] = weights[..] {
+            return Ok(Some(self.values[index]));
         }
+        from_f64(self.combine(&weights)).map(Some)
+    }
 
-        // Apply the appropriate interpolation method
-        match self.method {
-            InterpolationMethod::Sibson => {
-                // Sibson's natural neighbor interpolation
-                // This is a weighted average of the values at the natural neighbors,
-                // where the weights are the areas of the stolen Voronoi cells
+    /// The weights of the data points for the method, or `None` outside of the convex hull
+    pub(super) fn weights(&self, point: &[f64]) -> InterpolateResult<Option<Vec<(usize, f64)>>> {
+        let with_sibson = self.method == InterpolationMethod::Sibson;
+        let neighbors = self.voronoi_diagram.neighbors_of(point, with_sibson)?;
+        Ok(neighbors.map(|neighbors| {
+            neighbors
+                .iter()
+                .map(|n| (n.index, if with_sibson { n.sibson } else { n.laplace }))
+                .collect()
+        }))
+    }
 
-                let mut interpolated_value = F::zero();
-                let mut total_weight = F::zero();
+    /// Sum of the values times the weights; not finite values remain what they are
+    pub(super) fn combine(&self, weights: &[(usize, f64)]) -> f64 {
+        weights
+            .iter()
+            .map(|&(index, weight)| weight * self.value(index))
+            .sum()
+    }
 
-                for (idx, weight) in neighbor_weights.iter() {
-                    interpolated_value = interpolated_value + self.values[*idx] * *weight;
-                    total_weight = total_weight + *weight;
-                }
-
-                if total_weight > F::zero() {
-                    interpolated_value = interpolated_value / total_weight;
-                } else {
-                    return Err(InterpolateError::InterpolationFailed(
-                        "Total weight is zero in Sibson interpolation".to_string(),
-                    ));
-                }
-
-                Ok(interpolated_value)
-            }
-            InterpolationMethod::Laplace => {
-                // Non-Sibsonian (Laplace) natural neighbor interpolation
-                // This uses the ratio of distances to neighbors as weights
-
-                let mut interpolated_value = F::zero();
-                let mut total_weight = F::zero();
-
-                for (idx_, _) in neighbor_weights.iter() {
-                    // For Laplace method, we need to compute a different weight
-                    // based on the distances and Voronoi cell edge lengths
-                    let site = &self.voronoi_diagram.cells[*idx_].site;
-
-                    // Compute distance to the neighbor
-                    let mut distance = F::zero();
-                    for j in 0..dim {
-                        distance =
-                            distance + scirs2_core::numeric::Float::powi(site[j] - query[j], 2);
-                    }
-                    distance = distance.sqrt();
-
-                    if distance < <F as scirs2_core::numeric::Float>::epsilon() {
-                        // If the query point is very close to this site,
-                        // just return the value at this site
-                        return Ok(self.values[*idx_]);
-                    }
-
-                    // In the Laplace method, weight is inversely proportional to distance
-                    let weight = F::one() / distance;
-
-                    interpolated_value = interpolated_value + self.values[*idx_] * weight;
-                    total_weight = total_weight + weight;
-                }
-
-                if total_weight > F::zero() {
-                    interpolated_value = interpolated_value / total_weight;
-                } else {
-                    return Err(InterpolateError::InterpolationFailed(
-                        "Total weight is zero in Laplace interpolation".to_string(),
-                    ));
-                }
-
-                Ok(interpolated_value)
-            }
-        }
+    pub(super) fn value(&self, index: usize) -> f64 {
+        scirs2_core::numeric::ToPrimitive::to_f64(&self.values[index]).unwrap_or(f64::NAN)
     }
 
     /// Interpolates values at multiple query points

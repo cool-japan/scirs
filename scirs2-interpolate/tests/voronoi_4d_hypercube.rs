@@ -4,8 +4,7 @@
 //! plus unit vectors). These run in <5 s and validate correctness of the nD
 //! dispatch path.
 //!
-//! Expensive 16-site (all corners of [0,1]^4) tests are marked `#[ignore]`
-//! and can be run explicitly with `cargo nextest run --run-ignored`.
+//! The other tests use the 16 corners of [0,1]^4.
 
 use scirs2_core::ndarray::{Array1, Array2};
 
@@ -128,10 +127,6 @@ fn test_4d_simplex_vertices_are_4d() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "slow: Bowyer-Watson 4D Delaunay for 16 points measured ~83-84s consistently \
-            across all 6 tests in this file under load (0.6.5 ignore audit); already has a \
-            dedicated 600s override in .config/nextest.toml, so left ignored by default \
-            rather than adding ~500s to the routine test-suite run"]
 fn test_4d_hypercube_voronoi_diagram_creates() {
     let sites = hypercube_sites_4d();
     let values = Array1::from_vec(vec![1.0_f64; 16]);
@@ -144,10 +139,6 @@ fn test_4d_hypercube_voronoi_diagram_creates() {
 }
 
 #[test]
-#[ignore = "slow: Bowyer-Watson 4D Delaunay for 16 points measured ~83-84s consistently \
-            across all 6 tests in this file under load (0.6.5 ignore audit); already has a \
-            dedicated 600s override in .config/nextest.toml, so left ignored by default \
-            rather than adding ~500s to the routine test-suite run"]
 fn test_4d_hypercube_all_cells_have_vertices() {
     let sites = hypercube_sites_4d();
     let values = Array1::from_vec(vec![1.0_f64; 16]);
@@ -174,10 +165,6 @@ fn test_4d_hypercube_all_cells_have_vertices() {
 }
 
 #[test]
-#[ignore = "slow: Bowyer-Watson 4D Delaunay for 16 points measured ~83-84s consistently \
-            across all 6 tests in this file under load (0.6.5 ignore audit); already has a \
-            dedicated 600s override in .config/nextest.toml, so left ignored by default \
-            rather than adding ~500s to the routine test-suite run"]
 fn test_4d_hypercube_all_cells_have_non_negative_volume() {
     // Note: For the unit hypercube {0,1}^4, all corners are equidistant from
     // the center (0.5, 0.5, 0.5, 0.5). This means all Delaunay circumcentres
@@ -208,10 +195,6 @@ fn test_4d_hypercube_all_cells_have_non_negative_volume() {
 }
 
 #[test]
-#[ignore = "slow: Bowyer-Watson 4D Delaunay for 16 points measured ~83-84s consistently \
-            across all 6 tests in this file under load (0.6.5 ignore audit); already has a \
-            dedicated 600s override in .config/nextest.toml, so left ignored by default \
-            rather than adding ~500s to the routine test-suite run"]
 fn test_4d_hypercube_cell_volume_within_range() {
     let sites = hypercube_sites_4d();
     let values = Array1::from_vec(vec![1.0_f64; 16]);
@@ -237,10 +220,6 @@ fn test_4d_hypercube_cell_volume_within_range() {
 }
 
 #[test]
-#[ignore = "slow: Bowyer-Watson 4D Delaunay for 16 points measured ~83-84s consistently \
-            across all 6 tests in this file under load (0.6.5 ignore audit); already has a \
-            dedicated 600s override in .config/nextest.toml, so left ignored by default \
-            rather than adding ~500s to the routine test-suite run"]
 fn test_4d_hypercube_cells_have_neighbours() {
     let sites = hypercube_sites_4d();
     let values = Array1::from_vec(vec![1.0_f64; 16]);
@@ -256,50 +235,20 @@ fn test_4d_hypercube_cells_have_neighbours() {
 }
 
 #[test]
-#[ignore = "slow: Bowyer-Watson 4D Delaunay for 16 points measured ~83-84s consistently \
-            across all 6 tests in this file under load (0.6.5 ignore audit); already has a \
-            dedicated 600s override in .config/nextest.toml, so left ignored by default \
-            rather than adding ~500s to the routine test-suite run"]
 fn test_4d_hypercube_individual_cell_volume_approx() {
-    // Test that each cell's volume is approximately 1/16 = 0.0625.
-    // This uses the circumcentre-based Voronoi vertex computation.
+    // The cells divide the box into 16 equal parts: 1/16 for the unit hypercube itself, and
+    // (1.2 / 2)^4 with the default margin of 10 % on each side.
     let sites = hypercube_sites_4d();
     let values = Array1::from_vec(vec![1.0_f64; 16]);
-
-    let diagram = VoronoiDiagram::new(sites.view(), values.view(), None)
-        .expect("VoronoiDiagram::new should succeed");
-
-    let expected_volume = 1.0_f64 / 16.0;
-    let tolerance = 1e-4_f64;
-
-    let mut failed = 0;
-    for (i, cell) in diagram.cells.iter().enumerate() {
-        let vol = cell.volume_nd().expect("volume_nd should succeed");
-        if vol > 0.0 {
-            let diff = (vol - expected_volume).abs();
-            if diff > tolerance {
-                eprintln!(
-                    "Cell {} volume = {:.8}, expected = {:.8}, diff = {:.8e}",
-                    i, vol, expected_volume, diff
-                );
-                failed += 1;
-            }
+    let unit = Array1::from_shape_fn(8, |i| if i < 4 { 0.0 } else { 1.0 });
+    for (bounds, expected) in [(Some(unit), 1.0 / 16.0), (None, 0.1296)] {
+        let diagram = VoronoiDiagram::new(sites.view(), values.view(), bounds)
+            .expect("VoronoiDiagram::new should succeed");
+        for (i, cell) in diagram.cells.iter().enumerate() {
+            let vol = cell.volume_nd().expect("volume_nd should succeed");
+            assert!((vol - expected).abs() < 1e-12, "Cell {i} volume = {vol}");
+            assert_eq!(cell.vertices_nd().expect("vertices").len(), 16);
+            assert_eq!(cell.neighbours_nd().expect("neighbours").len(), 4);
         }
-    }
-    // Allow some cells to fail (border effects, approximation errors)
-    // but at least half should be close.
-    let cells_with_vertices = diagram
-        .cells
-        .iter()
-        .filter(|c| c.volume_nd().unwrap_or(0.0) > 0.0)
-        .count();
-
-    if cells_with_vertices > 0 {
-        assert!(
-            failed <= cells_with_vertices / 2,
-            "Too many cells with inaccurate volumes: {} out of {}",
-            failed,
-            cells_with_vertices
-        );
     }
 }
