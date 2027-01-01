@@ -276,6 +276,8 @@ pub fn waverec(coeffs: &[Vec<f64>], family: &WaveletFamily) -> WasmResult<Vec<f6
 
 // ─── 2-D DWT ─────────────────────────────────────────────────────────────────
 
+type Rows = Vec<Vec<f64>>;
+
 /// Swap rows and columns; all rows have the same length.
 fn transposed(rows: &[Vec<f64>]) -> Vec<Vec<f64>> {
     let cols = rows.first().map_or(0, Vec::len);
@@ -297,7 +299,7 @@ pub fn dwt_2d(image: &[Vec<f64>], config: &DwtConfig) -> WasmResult<Dwt2dResult>
         ));
     }
     let filters = get_filters(&config.family)?;
-    let split = |rows: &[Vec<f64>]| -> WasmResult<(Vec<Vec<f64>>, Vec<Vec<f64>>)> {
+    let split = |rows: &[Vec<f64>]| -> WasmResult<(Rows, Rows)> {
         let bands: WasmResult<Vec<_>> = rows
             .iter()
             .map(|row| analyse(row, &filters, &config.mode))
