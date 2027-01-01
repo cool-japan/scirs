@@ -288,74 +288,22 @@ where
         .collect::<Array1<F>>()
 }
 
-/// Find repeated elements in an array and return their indices
-pub(crate) fn find_repeats<F>(x: &ArrayView1<F>) -> Vec<Vec<usize>>
+/// Slopes between all pairs of points with different `x`, ascending
+pub(crate) fn pairwise_slopes<F>(x: &ArrayView1<F>, y: &ArrayView1<F>) -> Vec<F>
 where
     F: Float + 'static + std::fmt::Display,
 {
     let n = x.len();
-    let mut sorted_indices: Vec<usize> = (0..n).collect();
-
-    // Sort indices based on values in x
-    sorted_indices.sort_by(|&i, &j| x[i].partial_cmp(&x[j]).unwrap_or(std::cmp::Ordering::Equal));
-
-    // Find repeats
-    let mut result = Vec::new();
-    let mut i = 0;
-
-    while i < n {
-        let mut j = i + 1;
-        // Find end of repeated sequence
-        while j < n && (x[sorted_indices[j]] - x[sorted_indices[i]]).abs() < F::epsilon() {
-            j += 1;
-        }
-
-        // If we found repeats
-        if j - i > 1 {
-            let mut indices = Vec::new();
-            for &idx in sorted_indices.iter().skip(i).take(j - i) {
-                indices.push(idx);
-            }
-            result.push(indices);
-        }
-
-        i = j;
-    }
-
-    result
-}
-
-/// Compute the median of slopes between all pairs of points
-pub(crate) fn compute_median_slope<F>(x: &ArrayView1<F>, y: &ArrayView1<F>) -> F
-where
-    F: Float + std::iter::Sum<F> + 'static + std::fmt::Display,
-{
-    let n = x.len();
-    let mut slopes = Vec::with_capacity(n * (n - 1) / 2);
-
-    // Calculate slopes between all pairs of points
+    let mut slopes = Vec::with_capacity(n * n.saturating_sub(1) / 2);
     for i in 0..n {
         for j in (i + 1)..n {
-            let dx = x[j] - x[i];
-            if dx.abs() > F::epsilon() {
-                let dy = y[j] - y[i];
-                slopes.push(dy / dx);
+            if x[i] != x[j] {
+                slopes.push((y[j] - y[i]) / (x[j] - x[i]));
             }
         }
     }
-
-    // Sort slopes to find median
     slopes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-    // Get median slope
-    let mid = slopes.len() / 2;
-    if slopes.len() % 2 == 0 && !slopes.is_empty() {
-        (slopes[mid - 1] + slopes[mid]) / F::from(2.0).expect("Failed to convert constant to float")
-    } else if !slopes.is_empty() {
-        slopes[mid]
-    } else {
-        F::zero() // No valid slopes, return zero
-    }
+    slopes
 }
 
 /// Two-sided standard normal critical value for a confidence level `c`:

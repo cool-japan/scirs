@@ -1,6 +1,7 @@
 //! Robust regression implementations
 
 use crate::error::{StatsError, StatsResult};
+use crate::rank_tests::{average_ranks, kendall::inversion_probabilities};
 use crate::regression::stat_tests::{f_test_p_value, t_test_p_value};
 use crate::regression::utils::*;
 use crate::regression::{linregress, RegressionResults};
@@ -176,12 +177,20 @@ where
 ///
 /// * `x` - Independent variable data (1-dimensional)
 /// * `y` - Dependent variable data (must be same length as x)
-/// * `alpha` - Confidence level for confidence intervals (default: 0.95)
-/// * `method` - Method for confidence interval calculation (default: "approximate")
+/// * `alpha` - Confidence level of the interval for the slope, between 0 and 1
+///   (default: 0.95)
+/// * `method` - How the null distribution of Kendall's statistic behind the
+///   interval is evaluated: "approximate" (default) is the normal approximation
+///   of `scipy.stats.theilslopes`; "exact" is the exact distribution for up to
+///   100 observations without ties, and the approximation otherwise. The exact
+///   interval is infinite when the sample is too small for the level.
 ///
 /// # Returns
 ///
-/// A TheilSlopesResult containing the slope, intercept, and confidence intervals.
+/// A TheilSlopesResult containing the slope (median of the slopes of all pairs
+/// with different x), the intercept `median(y) - slope * median(x)`, and the
+/// confidence limits of the slope (Sen 1968). `slope_stderr` is derived from the
+/// interval: its half-width divided by the normal quantile of the level.
 ///
 /// # Examples
 ///
@@ -241,95 +250,37 @@ where
     // not a significance level: it must lie in (0, 1).
     crate::level_validation::check_open_unit("alpha", alpha)?;
 
-    // Default method is "approximate"
-    let method = method.unwrap_or("approximate");
-
-    // Find repeated x values
-    let repeated_x = find_repeats(x);
-
-    // Check if there are repeated x values
-    if !repeated_x.is_empty() {
-        // Average y values for the same x values
-        let mut x_vals = Vec::new();
-        let mut y_vals = Vec::new();
-
-        // Add points with unique x values directly
-        for i in 0..n {
-            let mut is_repeated = false;
-            for repeats in &repeated_x {
-                if repeats.contains(&i) {
-                    is_repeated = true;
-                    break;
-                }
-            }
-
-            if !is_repeated {
-                x_vals.push(x[i]);
-                y_vals.push(y[i]);
-            }
-        }
-
-        // Add averaged points for repeated x values
-        for repeats in &repeated_x {
-            let x_val = x[repeats[0]];
-            let mut y_sum = F::zero();
-
-            for &idx in repeats {
-                y_sum = y_sum + y[idx];
-            }
-
-            let y_avg = y_sum / F::from(repeats.len()).expect("Operation failed");
-
-            x_vals.push(x_val);
-            y_vals.push(y_avg);
-        }
-
-        // Create new arrays and call theilslopes recursively
-        let x_arr = Array1::from(x_vals);
-        let y_arr = Array1::from(y_vals);
-
-        return theilslopes(&x_arr.view(), &y_arr.view(), Some(alpha), Some(method));
-    }
-
-    // Compute the median slope
-    let slope = compute_median_slope(x, y);
-
-    // Compute the intercept
-    let x_median = compute_median(x);
-    let y_median = compute_median(y);
-    let intercept = y_median - slope * x_median;
-
-    // Compute confidence intervals for the slope
-    let z = two_sided_z("alpha", alpha)?;
-    let n_f = F::from(n).expect("Failed to convert to float");
-
-    // Compute standard error of the slope
-    let slope_stderr = match method {
-        "exact" => {
-            // Exact method using the distribution of the median of n(n-1)/2 slopes
-            // This is computationally expensive for large n
-            F::from(1.0).expect("Failed to convert constant to float")
-                / (F::from(6.0).expect("Failed to convert constant to float")
-                    * scirs2_core::numeric::Float::sqrt(n_f))
-        }
-        _ => {
-            // Approximate method (Sen, 1968)
-            let factor = scirs2_core::numeric::Float::sqrt(
-                F::from(3.0).expect("Failed to convert constant to float") * n_f * (n_f + F::one())
-                    / (F::from(0.5).expect("Failed to convert constant to float")
-                        * n_f
-                        * (n_f - F::one())),
-            );
-            factor
-                / (scirs2_core::numeric::Float::sqrt(n_f)
-                    * scirs2_core::numeric::Float::sqrt(n_f - F::one()))
+    let exact = match method.unwrap_or("approximate") {
+        "approximate" => false,
+        "exact" => true,
+        other => {
+            return Err(StatsError::InvalidArgument(format!(
+                "method must be 'approximate' or 'exact', got '{other}'"
+            )))
         }
     };
+    if x.iter().chain(y.iter()).any(|v| v.is_nan()) {
+        return Err(StatsError::InvalidArgument(
+            "theilslopes input contains NaN".to_string(),
+        ));
+    }
 
-    // Calculate confidence interval
-    let quant = z * slope_stderr;
-    let slope_low = slope - quant;
-    let slope_high = slope + quant;
+    let slopes = pairwise_slopes(x, y);
+    if slopes.is_empty() {
+        return Err(StatsError::ComputationError(
+            "No variation in input x (x values are all identical)".to_string(),
+        ));
+    }
+    let slope = median_of_sorted(&slopes);
+    let intercept = compute_median(y) - slope * compute_median(x);
+
+    let z = two_sided_z("alpha", alpha)?;
+    let level = <f64 as scirs2_core::numeric::NumCast>::from(alpha).unwrap_or(f64::NAN);
+    let (slope_low, slope_high) = slope_confidence_limits(x, y, &slopes, level, exact);
+
+    // The interval need not be symmetric; its half-width in units of z is the
+    // standard error of a normal estimator with the same interval width.
+    let slope_stderr = (slope_high - slope_low) / (z + z);
 
     Ok(TheilSlopesResult {
         slope,
@@ -338,6 +289,80 @@ where
         slope_high,
         slope_stderr,
     })
+}
+
+/// Confidence limits of the Theil-Sen slope by inverting Kendall's test (Sen
+/// 1968, "Estimates of the Regression Coefficient Based on Kendall's Tau"):
+/// they are order statistics of the pairwise slopes.
+fn slope_confidence_limits<F>(
+    x: &ArrayView1<F>,
+    y: &ArrayView1<F>,
+    slopes: &[F],
+    level: f64,
+    exact: bool,
+) -> (F, F)
+where
+    F: Float + 'static + std::fmt::Display,
+{
+    /// Beyond this the exact table gets slow and the approximation is good.
+    const MAX_EXACT_N: usize = 100;
+
+    let to_f64 = |a: &ArrayView1<F>| -> Vec<f64> {
+        a.iter()
+            .map(|&v| <f64 as scirs2_core::numeric::NumCast>::from(v).unwrap_or(f64::NAN))
+            .collect()
+    };
+    let (_, x_groups) = average_ranks(&to_f64(x));
+    let (_, y_groups) = average_ranks(&to_f64(y));
+    let n = x.len();
+    let count = slopes.len();
+
+    let untied = x_groups.len() == n && y_groups.len() == n;
+    if exact && untied && n <= MAX_EXACT_N {
+        // Leave out as many slopes on each side as the null distribution of the
+        // number of discordant pairs allows.
+        let side = (1.0 - level) / 2.0;
+        let excluded = inversion_probabilities(n, count / 2)
+            .into_iter()
+            .scan(0.0, |total, p| {
+                *total += p;
+                Some(*total)
+            })
+            .take_while(|&total| total <= side)
+            .count();
+        return if excluded == 0 {
+            // Not even the full range of slopes has the requested coverage.
+            (F::neg_infinity(), F::infinity())
+        } else {
+            (slopes[excluded - 1], slopes[count - excluded])
+        };
+    }
+
+    let term = |t: usize| {
+        let t = t as f64;
+        t * (t - 1.0) * (2.0 * t + 5.0)
+    };
+    let tied: f64 = x_groups.iter().chain(&y_groups).map(|&t| term(t)).sum();
+    let variance = (term(n) - tied) / 18.0;
+    if !(variance >= 0.0) {
+        return (F::nan(), F::nan());
+    }
+    let reach = scirs2_core::numeric::erf::norm_isf((1.0 - level) / 2.0) * variance.sqrt();
+    let total = count as f64;
+    let last = total - 1.0;
+    let upper = ((total + reach) / 2.0).round_ties_even().clamp(0.0, last);
+    let lower = (((total - reach) / 2.0).round_ties_even() - 1.0).clamp(0.0, last);
+    (slopes[lower as usize], slopes[upper as usize])
+}
+
+/// Median of a non-empty sorted slice
+fn median_of_sorted<F: Float>(sorted: &[F]) -> F {
+    let mid = sorted.len() / 2;
+    if sorted.len().is_multiple_of(2) {
+        (sorted[mid - 1] + sorted[mid]) / (F::one() + F::one())
+    } else {
+        sorted[mid]
+    }
 }
 
 /// Compute the median of an array
