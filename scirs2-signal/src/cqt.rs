@@ -176,6 +176,19 @@ pub struct SparseKernel {
 /// ```
 #[allow(dead_code)]
 pub fn constant_q_transform(signal: &Array1<f64>, config: &CqtConfig) -> SignalResult<CqtResult> {
+    let nyquist = config.fs / 2.0;
+    if !(config.f_min > 0.0 && config.f_max > config.f_min && config.f_max <= nyquist) {
+        return Err(SignalError::ValueError(format!(
+            "Frequencies must satisfy 0 < f_min < f_max <= fs / 2, got {} and {} for fs = {}",
+            config.f_min, config.f_max, config.fs
+        )));
+    }
+    if config.bins_per_octave == 0 || config.hop_size == Some(0) {
+        return Err(SignalError::ValueError(
+            "Bins per octave and hop size must be positive".to_string(),
+        ));
+    }
+
     // Calculate the Q factor if not provided
     let q = config.q_factor.unwrap_or_else(|| {
         // Q = 1 / (2^(1/bins_per_octave) - 1)
@@ -308,8 +321,7 @@ fn compute_cqt_kernel(
         }
 
         // Compute FFT
-        let kernel_fft = scirs2_fft::fft(&padded_kernel, Some(padded_kernel.len()))
-            .expect("FFT computation failed");
+        let kernel_fft = scirs2_fft::fft(&padded_kernel, None)?;
 
         // Create _sparse representation if requested
         if use_sparse {
@@ -355,83 +367,44 @@ fn compute_cqt_kernel(
 /// Compute the CQT of a single frame
 #[allow(dead_code)]
 fn compute_cqt_frame(signal: &Array1<f64>, kernel: &CqtKernel) -> SignalResult<Vec<Complex64>> {
-    let n_signal = signal.len();
+    // A long signal is processed in chunks of n_fft samples, whose coefficients are averaged
     let n_fft = kernel.n_fft;
-
-    // Check if signal is long enough
-    if n_signal < n_fft {
-        // Zero-pad the signal to n_fft
-        let mut padded_signal = vec![Complex64::new(0.0, 0.0); n_fft];
-        for i in 0..n_signal {
-            padded_signal[i] = Complex64::new(signal[i], 0.0);
+    let n_chunks = signal.len().div_ceil(n_fft).max(1);
+    let mut cqt = vec![Complex64::new(0.0, 0.0); kernel.kernels.len()];
+    for start in (0..signal.len()).step_by(n_fft) {
+        let chunk = signal.slice(s![start..(start + n_fft).min(signal.len())]);
+        let mut padded = vec![0.0; n_fft];
+        for (to, from) in padded.iter_mut().zip(chunk) {
+            *to = *from;
         }
-
-        // Compute FFT of padded _signal
-        let signal_fft = scirs2_fft::fft(&padded_signal, Some(padded_signal.len()))
-            .expect("FFT computation failed");
-
-        // Multiply with the kernels in the frequency domain
-        let n_bins = kernel.kernels.len();
-        let mut cqt = vec![Complex64::new(0.0, 0.0); n_bins];
-
-        for (k, sparse_kernel) in kernel.kernels.iter().enumerate() {
-            let mut sum = Complex64::new(0.0, 0.0);
-
-            for (&idx, &val) in sparse_kernel
-                .indices
-                .iter()
-                .zip(sparse_kernel.values.iter())
-            {
-                sum += signal_fft[idx] * val.conj();
-            }
-
-            cqt[k] = sum / sparse_kernel.normalization;
+        let spectrum = scirs2_fft::fft(&padded, None)?;
+        for (sum, sparse_kernel) in cqt.iter_mut().zip(&kernel.kernels) {
+            let terms = sparse_kernel.indices.iter().zip(&sparse_kernel.values);
+            let product: Complex64 = terms.map(|(&i, value)| spectrum[i] * value.conj()).sum();
+            *sum += product / (sparse_kernel.normalization * n_chunks as f64);
         }
-
-        Ok(cqt)
-    } else {
-        // For longer signals, process in chunks of n_fft
-        let n_chunks = (n_signal as f64 / n_fft as f64).ceil() as usize;
-        let mut cqt = vec![Complex64::new(0.0, 0.0); kernel.kernels.len()];
-
-        for chunk in 0..n_chunks {
-            let start = chunk * n_fft;
-            let end = (start + n_fft).min(n_signal);
-
-            // Extract chunk and zero-pad if needed
-            let mut padded_chunk = vec![Complex64::new(0.0, 0.0); n_fft];
-            for i in start..end {
-                padded_chunk[i - start] = Complex64::new(signal[i], 0.0);
-            }
-
-            // Compute FFT
-            let chunk_fft = scirs2_fft::fft(&padded_chunk, Some(padded_chunk.len()))
-                .expect("FFT computation failed");
-
-            // Multiply with the kernels
-            for (k, sparse_kernel) in kernel.kernels.iter().enumerate() {
-                let mut sum = Complex64::new(0.0, 0.0);
-
-                for (&idx, &val) in sparse_kernel
-                    .indices
-                    .iter()
-                    .zip(sparse_kernel.values.iter())
-                {
-                    sum += chunk_fft[idx] * val.conj();
-                }
-
-                // Accumulate results
-                cqt[k] += sum / sparse_kernel.normalization;
-            }
-        }
-
-        // Normalize by the number of chunks
-        for item in cqt.iter_mut() {
-            *item /= n_chunks as f64;
-        }
-
-        Ok(cqt)
     }
+    Ok(cqt)
+}
+
+/// Transpose of [`compute_cqt_frame`], for real signals of `length` samples
+fn transposed_cqt_frame(
+    coefficients: &[Complex64],
+    kernel: &CqtKernel,
+    length: usize,
+) -> SignalResult<Vec<f64>> {
+    let n_fft = kernel.n_fft;
+    let n_chunks = length.div_ceil(n_fft).max(1);
+    let mut spectrum = vec![Complex64::new(0.0, 0.0); n_fft];
+    for (coefficient, sparse_kernel) in coefficients.iter().zip(&kernel.kernels) {
+        // The transpose of a discrete Fourier transform is n_fft times its inverse
+        let gain = n_fft as f64 / (sparse_kernel.normalization * n_chunks as f64);
+        for (&i, value) in sparse_kernel.indices.iter().zip(&sparse_kernel.values) {
+            spectrum[i] += coefficient * value * gain;
+        }
+    }
+    let frame = scirs2_fft::ifft(&spectrum, None)?;
+    Ok((0..length).map(|i| frame[i % n_fft].re).collect())
 }
 
 /// Compute the CQT spectrogram (time-frequency representation)
@@ -460,8 +433,8 @@ fn compute_cqt_spectrogram(
         let start = frame * hop_size;
         let end = (start + n_fft).min(n_signal);
 
-        // Record time point (center of the frame)
-        times[frame] = (start + (end - start) / 2) as f64 / kernel.fs;
+        // Center of the frame, also if the signal ends within it: the times are equally spaced
+        times[frame] = (start + n_fft / 2) as f64 / kernel.fs;
 
         // Extract frame and zero-pad if needed
         let mut frame_signal = Array1::<f64>::zeros(n_fft);
@@ -576,10 +549,18 @@ pub fn cqt_phase(cqt: &CqtResult) -> Array2<f64> {
 
 /// Compute the inverse CQT to reconstruct a signal from CQT coefficients
 ///
+/// The result is the signal of the smallest energy whose transform has the given coefficients (in the
+/// sense of least squares, if there is none). It is the analysed signal if the coefficients determine it:
+/// its frequencies lie between `f_min` and `f_max`, and `hop_size` is not larger than the shortest
+/// kernel, about `q fs / f_max` samples. Without a `hop_size` there is a single coefficient for each
+/// frequency, far fewer numbers than samples. They determine only the component of the signal along the
+/// kernels, which is the result.
+///
 /// # Arguments
 ///
 /// * `cqt` - CQT result structure containing coefficients and kernel
-/// * `target_length` - Desired length of the reconstructed signal (default: original length)
+/// * `target_length` - Number of samples of the analysed signal (default: one transform length for a
+///   single frame, otherwise `hop_size` samples for each frame)
 ///
 /// # Returns
 ///
@@ -613,11 +594,11 @@ pub fn cqt_phase(cqt: &CqtResult) -> Array2<f64> {
 /// // Check that reconstruction has correct length
 /// assert_eq!(reconstructed.len(), signal.len());
 ///
-/// // Check that the reconstruction preserves signal energy
-/// let orig_energy: f64 = signal.iter().map(|x| x.powi(2)).sum();
-/// let rec_energy: f64 = reconstructed.iter().map(|x| x.powi(2)).sum();
-/// // CQT reconstruction can have significant energy loss, just check it's not empty
-/// assert!(rec_energy > 0.0);
+/// // The reconstruction has the coefficients of the signal
+/// let again = constant_q_transform(&reconstructed, &config).expect("Operation failed");
+/// for (a, b) in again.cqt.iter().zip(&cqt_result.cqt) {
+///     assert!((a - b).norm() < 1e-3); // The largest coefficient is above 1000
+/// }
 /// ```
 #[allow(dead_code)]
 pub fn inverse_constant_q_transform(
@@ -634,80 +615,71 @@ pub fn inverse_constant_q_transform(
         }
     };
 
-    let n_bins = cqt.frequencies.len();
-    let n_frames = cqt.cqt.shape()[1];
+    let (n_bins, n_frames) = cqt.cqt.dim();
+    if n_bins != kernel.kernels.len() {
+        return Err(SignalError::DimensionMismatch(format!(
+            "{n_bins} rows of coefficients for {} kernels",
+            kernel.kernels.len()
+        )));
+    }
     let n_fft = kernel.n_fft;
-
-    // For a spectrogram, we need the hop size
-    let hop_size = if n_frames > 1 && cqt.times.is_some() {
-        let times = cqt.times.as_ref().expect("Operation failed");
-        if times.len() > 1 {
-            // Estimate hop size from time differences
-            ((times[1] - times[0]) * kernel.fs).round() as usize
-        } else {
-            // Default to half the FFT size
-            n_fft / 2
+    // Without times, the coefficients are one average over the whole signal
+    let hop_size = match &cqt.times {
+        Some(times) if times.len() > 1 => ((times[1] - times[0]) * kernel.fs).round() as usize,
+        _ => n_fft,
+    };
+    let length = target_length.unwrap_or(n_frames * hop_size);
+    let frame_range = |frame: usize| match &cqt.times {
+        Some(_) => (frame * hop_size).min(length)..(frame * hop_size + n_fft).min(length),
+        None => 0..length,
+    };
+    let forward = |x: &Array1<f64>| -> SignalResult<Array2<Complex64>> {
+        let mut result = Array2::zeros((n_bins, n_frames));
+        for (frame, mut column) in result.columns_mut().into_iter().enumerate() {
+            let samples = x.slice(s![frame_range(frame)]).to_owned();
+            column.assign(&Array1::from(compute_cqt_frame(&samples, kernel)?));
         }
-    } else {
-        // For a single frame, hop size is not relevant
-        n_fft
+        Ok(result)
+    };
+    let transposed = |coefficients: &Array2<Complex64>| -> SignalResult<Array1<f64>> {
+        let mut result = Array1::zeros(length);
+        for (frame, column) in coefficients.columns().into_iter().enumerate() {
+            let range = frame_range(frame);
+            let samples = transposed_cqt_frame(&column.to_vec(), kernel, range.len())?;
+            let mut part = result.slice_mut(s![range]);
+            part += &Array1::from(samples);
+        }
+        Ok(result)
     };
 
-    // Initialize output signal
-    let output_length = target_length.unwrap_or_else(|| {
-        // Estimate from spectrogram dimensions
-        if n_frames > 1 {
-            (n_frames - 1) * hop_size + n_fft
-        } else {
-            n_fft
+    // Conjugate gradients for the least squares problem (Hestenes and Stiefel 1952). Started at 0, they
+    // stay in the span of the kernels, so that the solution has the smallest norm.
+    let mut x = Array1::<f64>::zeros(length);
+    let mut residual = cqt.cqt.clone();
+    let mut direction = transposed(&residual)?;
+    let mut gradient_norm = direction.dot(&direction);
+    let goal = gradient_norm * 1e-20;
+    let energy = |values: &Array2<Complex64>| values.iter().map(|v| v.norm_sqr()).sum::<f64>();
+    let misfit = energy(&residual) * 1e-16;
+    for _ in 0..200 {
+        if gradient_norm <= goal || energy(&residual) <= misfit {
+            break;
         }
-    });
-
-    let mut output = Array1::<f64>::zeros(output_length);
-
-    // For each frame
-    for frame in 0..n_frames {
-        // Initialize spectrum for this frame
-        let mut frame_spectrum = vec![Complex64::new(0.0, 0.0); n_fft];
-
-        // Compute the spectrum as a weighted sum of kernel spectra
-        for bin in 0..n_bins {
-            let cqt_value = cqt.cqt[[bin, frame]];
-            let sparse_kernel = &kernel.kernels[bin];
-
-            for (&idx, &val) in sparse_kernel
-                .indices
-                .iter()
-                .zip(sparse_kernel.values.iter())
-            {
-                frame_spectrum[idx] += cqt_value * val;
-            }
+        let image = forward(&direction)?;
+        let curvature = energy(&image);
+        if curvature == 0.0 {
+            break;
         }
-
-        // Inverse FFT
-        let frame_signal = scirs2_fft::ifft(&frame_spectrum, Some(frame_spectrum.len()))
-            .expect("IFFT computation failed");
-
-        // Overlap-add to output
-        let start = frame * hop_size;
-        let end = (start + n_fft).min(output_length);
-
-        for i in start..end {
-            // Take only the real part
-            output[i] += frame_signal[i - start].re;
-        }
+        let step = gradient_norm / curvature;
+        x.scaled_add(step, &direction);
+        residual.zip_mut_with(&image, |r, value| *r -= value * step);
+        let gradient = transposed(&residual)?;
+        let next = gradient.dot(&gradient);
+        direction *= next / gradient_norm;
+        direction += &gradient;
+        gradient_norm = next;
     }
-
-    // Normalize the output
-    let max_abs = output
-        .iter()
-        .map(|&x: &f64| x.abs())
-        .fold(0.0, |a: f64, b: f64| f64::max(a, b));
-    if max_abs > 0.0 {
-        output.iter_mut().for_each(|x| *x /= max_abs);
-    }
-
-    Ok(output)
+    Ok(x)
 }
 
 /// Compute a chromagram from CQT coefficients
@@ -735,7 +707,13 @@ pub fn chromagram(
 
     // Default parameters
     let n_chroma_bins = n_chroma.unwrap_or(12);
-    let reference = ref_note.unwrap_or(0) % n_chroma_bins;
+    if n_chroma_bins == 0 {
+        return Err(SignalError::ValueError(
+            "Number of chroma bins must be positive".to_string(),
+        ));
+    }
+    // Chroma bins per semitone
+    let resolution = n_chroma_bins as f64 / 12.0;
 
     // Calculate center frequencies in MIDI _note numbers
     let midi_frequencies = cqt.frequencies.mapv(|freq| {
@@ -747,10 +725,9 @@ pub fn chromagram(
 
     // Map CQT bins to chroma bins
     for i in 0..n_bins {
-        let midi_note = midi_frequencies[i];
-        let chroma_bin = ((midi_note as isize) % n_chroma_bins as isize + n_chroma_bins as isize
-            - reference as isize)
-            % n_chroma_bins as isize;
+        // The nearest chroma bin: a tuned note must not fall into the bin below by rounding
+        let note = (midi_frequencies[i] - ref_note.unwrap_or(0) as f64) * resolution;
+        let chroma_bin = (note.round() as isize).rem_euclid(n_chroma_bins as isize);
 
         if chroma_bin >= 0 && chroma_bin < n_chroma_bins as isize {
             for j in 0..n_frames {
@@ -998,6 +975,115 @@ mod tests {
         let frame_sum: f64 = (0..12).map(|i| chroma[[i, frame]]).sum();
         if frame_sum > 0.0 {
             assert_relative_eq!(frame_sum, 1.0, epsilon = 1e-6);
+        }
+    }
+
+    fn small_config(hop_size: Option<usize>) -> CqtConfig {
+        CqtConfig {
+            f_min: 100.0,
+            f_max: 1600.0,
+            bins_per_octave: 6,
+            fs: 4000.0,
+            hop_size,
+            ..Default::default()
+        }
+    }
+
+    /// Two bursts with frequencies between `f_min` and `f_max`
+    fn bursts(n: usize) -> Array1<f64> {
+        Array1::from_shape_fn(n, |i| {
+            let t = i as f64 / 4000.0;
+            let burst = |center: f64, width: f64, f: f64| {
+                (-0.5 * ((t - center) / width).powi(2)).exp() * (2.0 * PI * f * t).cos()
+            };
+            burst(0.05, 0.01, 300.0) + 0.5 * burst(0.09, 0.008, 700.0)
+        })
+    }
+
+    #[test]
+    fn coefficients_are_scalar_products_with_the_kernels() {
+        let x = bursts(600);
+        let result = constant_q_transform(&x, &small_config(Some(50))).expect("transform");
+        let q = 1.0 / (2.0f64.powf(1.0 / 6.0) - 1.0);
+        for (bin, frame) in [(0, 0), (7, 3), (20, 5)] {
+            let f = result.frequencies[bin];
+            let length = ((q * 4000.0 / f).ceil() as usize) | 1;
+            let window = window::hann(length, true).expect("window");
+            let norm = window.iter().map(|w| w * w).sum::<f64>().sqrt();
+            let center = (length - 1) as f64 / 2.0;
+            let product: Complex64 = (0..length)
+                .filter_map(|n| x.get(50 * frame + n).map(|x| (n, x)))
+                .map(|(n, x)| {
+                    let phase = 2.0 * PI * f * (n as f64 - center) / 4000.0;
+                    Complex64::from_polar(x * window[n] / norm, -phase)
+                })
+                .sum();
+            let n_fft = result.kernel.as_ref().expect("kernel").n_fft as f64;
+            let expected = product * n_fft;
+            assert!((result.cqt[[bin, frame]] - expected).norm() < 1e-5 * n_fft);
+        }
+    }
+
+    #[test]
+    fn inverse_gives_the_signal_back() {
+        // The shortest kernel has 23 samples
+        for n in [600] {
+            let x = bursts(n);
+            let result = constant_q_transform(&x, &small_config(Some(8))).expect("transform");
+            let y = inverse_constant_q_transform(&result, Some(n)).expect("inverse");
+            let error = (&y - &x).mapv(|d| d * d).sum().sqrt();
+            let norm = x.dot(&x).sqrt();
+            assert!(error < 1e-3 * norm, "{error} of {norm}");
+        }
+    }
+
+    #[test]
+    fn inverse_of_a_single_frame_has_its_coefficients() {
+        // Shorter than a frame, and several frames that are averaged
+        for n in [150, 600, 1300] {
+            let x = bursts(n);
+            let config = small_config(None);
+            let result = constant_q_transform(&x, &config).expect("transform");
+            let y = inverse_constant_q_transform(&result, Some(n)).expect("inverse");
+            assert!(y.dot(&y) <= x.dot(&x) * (1.0 + 1e-12), "smallest energy");
+            let again = constant_q_transform(&y, &config).expect("transform");
+            let largest = result.cqt.iter().fold(0.0, |m, c| f64::max(m, c.norm()));
+            for (a, b) in again.cqt.iter().zip(&result.cqt) {
+                assert!((a - b).norm() < 1e-6 * largest, "{n}: {a} {b}");
+            }
+            // Twice the transform, twice the signal: the amplitude is not normalized
+            let twice = CqtResult {
+                cqt: &result.cqt * 2.0,
+                ..result
+            };
+            let z = inverse_constant_q_transform(&twice, Some(n)).expect("inverse");
+            assert!((&z - &(&y * 2.0)).iter().all(|d| d.abs() < 1e-9));
+        }
+    }
+
+    #[test]
+    fn tuned_notes_are_in_their_chroma_bin() {
+        let config = CqtConfig {
+            f_min: 440.0 / 16.0,
+            f_max: 440.0 * 8.0,
+            ..Default::default()
+        };
+        let frequencies = Array1::from_shape_fn(84, |k| config.f_min * 2f64.powf(k as f64 / 12.0));
+        for (note, resolution) in [(9, 12), (18, 24)] {
+            for octave in 0..7 {
+                let mut cqt = Array2::zeros((84, 1));
+                cqt[[12 * octave, 0]] = Complex64::new(1.0, 0.0);
+                let result = CqtResult {
+                    cqt,
+                    frequencies: frequencies.clone(),
+                    kernel: None,
+                    times: None,
+                };
+                let chroma = chromagram(&result, Some(resolution), None).expect("chroma");
+                assert_eq!(chroma[[note, 0]], 1.0, "A{octave} with {resolution} bins");
+                let chroma = chromagram(&result, Some(resolution), Some(9)).expect("chroma");
+                assert_eq!(chroma[[0, 0]], 1.0);
+            }
         }
     }
 }
