@@ -21,8 +21,11 @@
 //! systems by operating at the lowest possible sampling rate.
 
 use crate::error::{SignalError, SignalResult};
-use scirs2_core::ndarray::s;
-use scirs2_core::ndarray::{Array1, Array2, Array3, ArrayView1};
+use crate::perfect_reconstruction::{
+    analyse_periodic, biorthogonal, cosine_modulated, distortions, fourier, linear_phase,
+    stopband_attenuation, synthesise_periodic,
+};
+use scirs2_core::ndarray::{Array1, Array2, Array3};
 use scirs2_core::numeric::Complex64;
 use std::f64::consts::PI;
 
@@ -94,9 +97,17 @@ impl PerfectReconstructionFilterBank {
             ));
         }
 
-        // Design analysis and synthesis filters
-        let (analysis_filters, synthesis_filters) =
+        let decimation = config.decimation_factor;
+        if decimation == 0 || config.num_channels % decimation != 0 {
+            return Err(SignalError::ValueError(
+                "Number of channels must be a multiple of the decimation factor".to_string(),
+            ));
+        }
+
+        let (analysis_filters, mut synthesis_filters) =
             Self::design_pr_filters(&config, design_method)?;
+        // With a smaller decimation, the subbands hold several complete critically sampled versions
+        synthesis_filters *= decimation as f64 / config.num_channels as f64;
 
         // Create polyphase decomposition
         let analysis_polyphase = Self::create_polyphase_matrix(&analysis_filters, &config)?;
@@ -116,302 +127,26 @@ impl PerfectReconstructionFilterBank {
         config: &PerfectReconstructionConfig,
         design_method: PrFilterDesign,
     ) -> SignalResult<(Array2<f64>, Array2<f64>)> {
+        let (length, channels) = (config.filter_length, config.num_channels);
+        let window = |beta| crate::window::families::exponential::kaiser(length, beta, true);
+        // More overlapping blocks allow lower side lobes
+        let overlap = length as f64 / (2 * channels) as f64;
         match design_method {
-            PrFilterDesign::Orthogonal => Self::design_orthogonal_filters(config),
-            PrFilterDesign::Biorthogonal => Self::design_biorthogonal_filters(config),
-            PrFilterDesign::LinearPhase => Self::design_linear_phase_filters(config),
-            PrFilterDesign::ModulatedDft => Self::design_modulated_dft_filters(config),
-            PrFilterDesign::CustomPrototype(ref prototype) => {
-                Self::design_from_prototype(config, prototype)
+            PrFilterDesign::Orthogonal => {
+                cosine_modulated(&window(3.0 * overlap)?, channels).map(|(filters, _)| filters)
+            }
+            PrFilterDesign::Biorthogonal => biorthogonal(&window(2.0)?, channels),
+            PrFilterDesign::LinearPhase => linear_phase(length, channels),
+            PrFilterDesign::ModulatedDft => fourier(length, channels),
+            PrFilterDesign::CustomPrototype(prototype) => {
+                if prototype.len() != length {
+                    return Err(SignalError::ValueError(
+                        "Prototype length must match filter length".to_string(),
+                    ));
+                }
+                cosine_modulated(&prototype.to_vec(), channels).map(|(filters, _)| filters)
             }
         }
-    }
-
-    /// Design orthogonal filters with perfect reconstruction
-    fn design_orthogonal_filters(
-        config: &PerfectReconstructionConfig,
-    ) -> SignalResult<(Array2<f64>, Array2<f64>)> {
-        let num_ch = config.num_channels;
-        let filter_len = config.filter_length;
-
-        let mut analysis_filters = Array2::zeros((num_ch, filter_len));
-        let mut synthesis_filters = Array2::zeros((num_ch, filter_len));
-
-        // Design prototype lowpass filter
-        let prototype = Self::design_prototype_lowpass(filter_len, num_ch)?;
-
-        // Generate orthogonal filter bank using DFT modulation
-        for k in 0..num_ch {
-            for n in 0..filter_len {
-                let phase = 2.0 * PI * k as f64 * (n as f64 - (filter_len - 1) as f64 / 2.0)
-                    / num_ch as f64;
-                let modulation = phase.cos();
-
-                // Analysis filters
-                analysis_filters[[k, n]] = prototype[n] * modulation;
-
-                // Synthesis filters (time-reversed for perfect reconstruction)
-                synthesis_filters[[k, filter_len - 1 - n]] = analysis_filters[[k, n]];
-            }
-        }
-
-        Ok((analysis_filters, synthesis_filters))
-    }
-
-    /// Design biorthogonal filters with perfect reconstruction
-    fn design_biorthogonal_filters(
-        config: &PerfectReconstructionConfig,
-    ) -> SignalResult<(Array2<f64>, Array2<f64>)> {
-        let num_ch = config.num_channels;
-        let filter_len = config.filter_length;
-
-        let mut analysis_filters = Array2::zeros((num_ch, filter_len));
-        let mut synthesis_filters = Array2::zeros((num_ch, filter_len));
-
-        // Design analysis prototype
-        let analysis_prototype = Self::design_prototype_lowpass(filter_len, num_ch)?;
-
-        // Design synthesis prototype (can be different for biorthogonal case)
-        let synthesis_prototype = Self::design_dual_prototype(&analysis_prototype, num_ch)?;
-
-        // Generate biorthogonal filter bank
-        for k in 0..num_ch {
-            for n in 0..filter_len {
-                let phase = PI * k as f64 * (2.0 * n as f64 + 1.0) / (2.0 * num_ch as f64);
-
-                // Analysis filters
-                analysis_filters[[k, n]] = analysis_prototype[n] * phase.cos();
-
-                // Synthesis filters (dual relationship)
-                synthesis_filters[[k, n]] = synthesis_prototype[n] * phase.cos();
-            }
-        }
-
-        Ok((analysis_filters, synthesis_filters))
-    }
-
-    /// Design linear phase filters with perfect reconstruction
-    fn design_linear_phase_filters(
-        config: &PerfectReconstructionConfig,
-    ) -> SignalResult<(Array2<f64>, Array2<f64>)> {
-        let num_ch = config.num_channels;
-        let filter_len = config.filter_length;
-
-        let mut analysis_filters = Array2::zeros((num_ch, filter_len));
-        let mut synthesis_filters = Array2::zeros((num_ch, filter_len));
-
-        // Design symmetric prototype for linear phase
-        let prototype = Self::design_linear_phase_prototype(filter_len, num_ch)?;
-
-        for k in 0..num_ch {
-            for n in 0..filter_len {
-                let center = (filter_len - 1) as f64 / 2.0;
-                let phase = PI * k as f64 * (n as f64 - center) / num_ch as f64;
-
-                // Analysis filters (ensure linear phase)
-                analysis_filters[[k, n]] = prototype[n] * phase.cos();
-
-                // Synthesis filters (maintain linear phase)
-                synthesis_filters[[k, n]] = analysis_filters[[k, n]];
-            }
-        }
-
-        Ok((analysis_filters, synthesis_filters))
-    }
-
-    /// Design modulated DFT filter bank
-    fn design_modulated_dft_filters(
-        config: &PerfectReconstructionConfig,
-    ) -> SignalResult<(Array2<f64>, Array2<f64>)> {
-        let num_ch = config.num_channels;
-        let filter_len = config.filter_length;
-
-        let mut analysis_filters = Array2::zeros((num_ch, filter_len));
-        let mut synthesis_filters = Array2::zeros((num_ch, filter_len));
-
-        // Extended DFT filter bank design
-        let prototype = Self::design_extended_prototype(filter_len, num_ch)?;
-
-        for k in 0..num_ch {
-            for n in 0..filter_len {
-                // Phase with proper offset for DFT filter bank
-                let phase = 2.0 * PI * k as f64 * (n as f64 + 0.5) / num_ch as f64;
-
-                // Analysis filters
-                analysis_filters[[k, n]] = prototype[n] * phase.cos();
-
-                // Synthesis filters (complex conjugate relationship)
-                synthesis_filters[[k, n]] = (2.0 / num_ch as f64) * analysis_filters[[k, n]];
-            }
-        }
-
-        Ok((analysis_filters, synthesis_filters))
-    }
-
-    /// Design filters from custom prototype
-    fn design_from_prototype(
-        config: &PerfectReconstructionConfig,
-        prototype: &Array1<f64>,
-    ) -> SignalResult<(Array2<f64>, Array2<f64>)> {
-        let num_ch = config.num_channels;
-        let filter_len = prototype.len();
-
-        if filter_len != config.filter_length {
-            return Err(SignalError::ValueError(
-                "Prototype length must match filter length".to_string(),
-            ));
-        }
-
-        let mut analysis_filters = Array2::zeros((num_ch, filter_len));
-        let mut synthesis_filters = Array2::zeros((num_ch, filter_len));
-
-        // Use prototype with cosine modulation
-        for k in 0..num_ch {
-            for n in 0..filter_len {
-                let phase = PI * (k as f64 + 0.5) * (n as f64 - (filter_len - 1) as f64 / 2.0)
-                    / num_ch as f64;
-
-                analysis_filters[[k, n]] = prototype[n] * phase.cos();
-                synthesis_filters[[k, n]] = (2.0 / num_ch as f64) * analysis_filters[[k, n]];
-            }
-        }
-
-        Ok((analysis_filters, synthesis_filters))
-    }
-
-    /// Design prototype lowpass filter
-    fn design_prototype_lowpass(
-        filter_len: usize,
-        num_channels: usize,
-    ) -> SignalResult<Array1<f64>> {
-        let mut prototype = Array1::zeros(filter_len);
-        let cutoff = PI / num_channels as f64;
-
-        // Design using windowed sinc function
-        let center = (filter_len - 1) as f64 / 2.0;
-
-        for n in 0..filter_len {
-            let t = n as f64 - center;
-            let sinc_val = if t == 0.0 {
-                cutoff / PI
-            } else {
-                (cutoff * t).sin() / (PI * t)
-            };
-
-            // Apply Kaiser window
-            let beta = 8.0; // Kaiser window parameter
-            let window_val = Self::kaiser_window(n, filter_len, beta);
-
-            prototype[n] = sinc_val * window_val;
-        }
-
-        // Normalize
-        let sum = prototype.sum();
-        if sum > 0.0 {
-            prototype /= sum;
-        }
-
-        Ok(prototype)
-    }
-
-    /// Design dual prototype for biorthogonal case
-    fn design_dual_prototype(
-        analysis_prototype: &Array1<f64>,
-        num_channels: usize,
-    ) -> SignalResult<Array1<f64>> {
-        // For simplicity, use a scaled version of the analysis _prototype
-        // In practice, this would involve solving for the dual _prototype
-        let scaling_factor = 2.0 / num_channels as f64;
-        Ok(analysis_prototype * scaling_factor)
-    }
-
-    /// Design linear phase prototype
-    fn design_linear_phase_prototype(
-        length: usize,
-        num_channels: usize,
-    ) -> SignalResult<Array1<f64>> {
-        let mut prototype = Array1::zeros(length);
-        let cutoff = PI / num_channels as f64;
-
-        // Ensure odd length for Type I linear phase
-        let center = (length - 1) / 2;
-
-        for n in 0..=center {
-            let t = (n as f64 - center as f64).abs();
-            let sinc_val = if t == 0.0 {
-                cutoff / PI
-            } else {
-                (cutoff * t).sin() / (PI * t)
-            };
-
-            // Apply Hamming window for better sidelobe performance
-            let window_val = 0.54 - 0.46 * (2.0 * PI * n as f64 / (length - 1) as f64).cos();
-
-            prototype[n] = sinc_val * window_val;
-
-            // Ensure symmetry for linear phase
-            if n != center {
-                prototype[length - 1 - n] = prototype[n];
-            }
-        }
-
-        // Normalize
-        let sum = prototype.sum();
-        if sum > 0.0 {
-            prototype /= sum;
-        }
-
-        Ok(prototype)
-    }
-
-    /// Design extended prototype for DFT filter bank
-    fn design_extended_prototype(
-        filter_len: usize,
-        num_channels: usize,
-    ) -> SignalResult<Array1<f64>> {
-        let mut prototype = Array1::zeros(filter_len);
-        let overlap = filter_len / num_channels;
-
-        // Design with extended filter_len for better frequency selectivity
-        for n in 0..filter_len {
-            let t = n as f64 - (filter_len - 1) as f64 / 2.0;
-            let normalized_t = t / overlap as f64;
-
-            // Modified Kaiser-Bessel derived window
-            let alpha = 5.0;
-            prototype[n] = Self::modified_kaiser_bessel(normalized_t, alpha);
-        }
-
-        // Normalize for unity gain
-        let sum = prototype.sum();
-        if sum > 0.0 {
-            prototype /= sum;
-        }
-
-        Ok(prototype)
-    }
-
-    /// Kaiser window function
-    fn kaiser_window(n: usize, length: usize, beta: f64) -> f64 {
-        let arg = 2.0 * n as f64 / (length - 1) as f64 - 1.0;
-        let i0_beta = Self::modified_bessel_i0(beta);
-        let i0_arg = Self::modified_bessel_i0(beta * (1.0 - arg * arg).sqrt());
-        i0_arg / i0_beta
-    }
-
-    /// Modified Kaiser-Bessel function
-    fn modified_kaiser_bessel(t: f64, alpha: f64) -> f64 {
-        if t.abs() > 1.0 {
-            0.0
-        } else {
-            let i0_alpha = Self::modified_bessel_i0(alpha);
-            let i0_arg = Self::modified_bessel_i0(alpha * (1.0 - t * t).sqrt());
-            i0_arg / i0_alpha
-        }
-    }
-
-    fn modified_bessel_i0(x: f64) -> f64 {
-        crate::window::families::exponential::modified_bessel_i0(x)
     }
 
     /// Create polyphase decomposition matrix
@@ -439,7 +174,10 @@ impl PerfectReconstructionFilterBank {
         Ok(polyphase_matrix)
     }
 
-    /// Perform analysis (decomposition) using polyphase implementation
+    /// Perform analysis (decomposition)
+    ///
+    /// The signal is continued periodically, after zeros up to a multiple of the decimation factor. So no
+    /// information is lost at the ends, with no more subband values than samples.
     ///
     /// # Arguments
     ///
@@ -450,12 +188,13 @@ impl PerfectReconstructionFilterBank {
     /// * Subband signals for each channel
     pub fn analysis(&self, input: &Array1<f64>) -> SignalResult<Vec<Array1<f64>>> {
         let decimation = self.config.decimation_factor;
-
-        // Use polyphase implementation for efficiency
-        self.polyphase_analysis(input, decimation)
+        let mut period = input.to_vec();
+        period.resize(input.len().next_multiple_of(decimation), 0.0);
+        let subbands = analyse_periodic(&self.analysis_filters, &period, decimation);
+        Ok(subbands.into_iter().map(Array1::from).collect())
     }
 
-    /// Perform synthesis (reconstruction) using polyphase implementation
+    /// Perform synthesis (reconstruction)
     ///
     /// # Arguments
     ///
@@ -463,11 +202,9 @@ impl PerfectReconstructionFilterBank {
     ///
     /// # Returns
     ///
-    /// * Reconstructed signal
+    /// * Reconstructed signal, delayed (periodically) by `reconstruction_delay` of the configuration
     pub fn synthesis(&self, subbands: &[Array1<f64>]) -> SignalResult<Array1<f64>> {
         let num_ch = self.config.num_channels;
-        let upsample_factor = self.config.decimation_factor; // Upsampling factor
-
         if subbands.len() != num_ch {
             return Err(SignalError::ValueError(format!(
                 "Expected {} subbands, got {}",
@@ -475,167 +212,17 @@ impl PerfectReconstructionFilterBank {
                 subbands.len()
             )));
         }
-
-        // Use polyphase implementation for efficiency
-        self.polyphase_synthesis(subbands, upsample_factor)
-    }
-
-    /// Polyphase analysis implementation
-    fn polyphase_analysis(
-        &self,
-        input: &Array1<f64>,
-        decimation: usize,
-    ) -> SignalResult<Vec<Array1<f64>>> {
-        let num_ch = self.config.num_channels;
-        let signal_len = input.len();
-        let output_length = signal_len.div_ceil(decimation);
-
-        let mut subbands = vec![Array1::zeros(output_length); num_ch];
-
-        // Polyphase decomposition of input
-        let polyphase_inputs = self.polyphase_decompose_input(input, decimation)?;
-
-        // Apply polyphase matrix
-        for k in 0..num_ch {
-            let mut output_vec = vec![0.0; output_length];
-
-            for m in 0..num_ch {
-                if m < polyphase_inputs.len() {
-                    let filtered = self.apply_polyphase_filter(
-                        &polyphase_inputs[m],
-                        &self.analysis_polyphase.slice(s![k, m, ..]),
-                    )?;
-
-                    for (i, &val) in filtered.iter().enumerate() {
-                        if i < output_length {
-                            output_vec[i] += val;
-                        }
-                    }
-                }
-            }
-
-            subbands[k] = Array1::from(output_vec);
+        if subbands.iter().any(|band| band.len() != subbands[0].len()) {
+            return Err(SignalError::DimensionMismatch(
+                "The subbands must have the same length".to_string(),
+            ));
         }
-
-        Ok(subbands)
-    }
-
-    /// Polyphase synthesis implementation
-    fn polyphase_synthesis(
-        &self,
-        subbands: &[Array1<f64>],
-        upsampling: usize,
-    ) -> SignalResult<Array1<f64>> {
-        let num_ch = self.config.num_channels;
-        let subband_length = subbands[0].len();
-
-        let mut polyphase_outputs = vec![Array1::zeros(subband_length); num_ch];
-
-        // Apply synthesis polyphase matrix
-        for m in 0..num_ch {
-            let mut output_vec = vec![0.0; subband_length];
-
-            for k in 0..num_ch {
-                let filtered = self.apply_polyphase_filter(
-                    &subbands[k],
-                    &self.synthesis_polyphase.slice(s![m, k, ..]),
-                )?;
-
-                for (i, &val) in filtered.iter().enumerate() {
-                    if i < subband_length {
-                        output_vec[i] += val;
-                    }
-                }
-            }
-
-            polyphase_outputs[m] = Array1::from(output_vec);
-        }
-
-        // Polyphase recomposition with upsampling
-        let output = self.polyphase_recompose_output(&polyphase_outputs, upsampling)?;
-
-        Ok(output)
-    }
-
-    /// Decompose input signal into polyphase components
-    fn polyphase_decompose_input(
-        &self,
-        input: &Array1<f64>,
-        decimation: usize,
-    ) -> SignalResult<Vec<Array1<f64>>> {
-        let num_ch = self.config.num_channels;
-        let signal_len = input.len();
-        let output_length = signal_len.div_ceil(decimation);
-
-        let mut polyphase_components = vec![Array1::zeros(output_length); num_ch];
-
-        for m in 0..num_ch {
-            let mut component_vec = vec![0.0; output_length];
-            let mut output_idx = 0;
-
-            let mut input_idx = m;
-            while input_idx < signal_len && output_idx < output_length {
-                component_vec[output_idx] = input[input_idx];
-                input_idx += decimation;
-                output_idx += 1;
-            }
-
-            polyphase_components[m] = Array1::from(component_vec);
-        }
-
-        Ok(polyphase_components)
-    }
-
-    /// Recompose output signal from polyphase components
-    fn polyphase_recompose_output(
-        &self,
-        polyphase_outputs: &[Array1<f64>],
-        upsampling: usize,
-    ) -> SignalResult<Array1<f64>> {
-        let num_ch = polyphase_outputs.len();
-        let subband_length = polyphase_outputs[0].len();
-        let output_length = subband_length * upsampling;
-
-        let mut output = Array1::zeros(output_length);
-
-        for m in 0..num_ch {
-            for (i, &val) in polyphase_outputs[m].iter().enumerate() {
-                let output_idx = i * upsampling + m;
-                if output_idx < output_length {
-                    output[output_idx] = val;
-                }
-            }
-        }
-
-        Ok(output)
-    }
-
-    /// Apply polyphase filter to signal
-    fn apply_polyphase_filter(
-        &self,
-        input: &Array1<f64>,
-        filter: &ArrayView1<f64>,
-    ) -> SignalResult<Array1<f64>> {
-        let input_len = input.len();
-        let filter_len = filter.len();
-
-        if filter_len == 0 {
-            return Ok(input.clone());
-        }
-
-        let output_len = input_len + filter_len - 1;
-        let mut output = Array1::zeros(output_len);
-
-        // Convolution
-        for i in 0..input_len {
-            for j in 0..filter_len {
-                if i + j < output_len {
-                    output[i + j] += input[i] * filter[j];
-                }
-            }
-        }
-
-        Ok(output)
+        let subbands: Vec<_> = subbands.iter().map(|band| band.view()).collect();
+        let decimation = self.config.decimation_factor;
+        let mut output = synthesise_periodic(&self.synthesis_filters, &subbands, decimation);
+        let delay = self.config.reconstruction_delay % output.len().max(1);
+        output.rotate_right(delay);
+        Ok(Array1::from(output))
     }
 
     /// Verify perfect reconstruction property
@@ -656,15 +243,18 @@ impl PerfectReconstructionFilterBank {
         let reconstructed = self.synthesis(&subbands)?;
 
         // Calculate reconstruction error
-        let min_len = test_signal.len().min(reconstructed.len());
-        let mut error = 0.0;
-
-        for i in 0..min_len {
-            let diff = test_signal[i] - reconstructed[i];
-            error += diff * diff;
+        let (n, period) = (test_signal.len(), reconstructed.len());
+        if n == 0 {
+            return Ok((0.0, true));
         }
-
-        error = error.sqrt() / min_len as f64;
+        let error: f64 = (0..period)
+            .map(|i| {
+                let expected = test_signal.get(i).copied().unwrap_or(0.0);
+                let position = (i + self.config.reconstruction_delay) % period;
+                (reconstructed[position] - expected).powi(2)
+            })
+            .sum();
+        let error = error.sqrt() / n as f64;
 
         let is_perfect = error < self.config.pr_tolerance;
 
@@ -690,17 +280,15 @@ impl PerfectReconstructionFilterBank {
         let freqs = Array1::linspace(0.0, PI, num_freqs);
         properties.frequency_responses = self.compute_frequency_responses(&freqs)?;
 
-        // Analyze aliasing and imaging
-        properties.aliasing_level = self.compute_aliasing_level(&properties.frequency_responses)?;
-        properties.imaging_level = self.compute_imaging_level(&properties.frequency_responses)?;
-
-        // Compute stopband attenuation
-        properties.stopband_attenuation =
-            self.compute_stopband_attenuation(&properties.frequency_responses)?;
-
-        // Compute passband ripple
-        properties.passband_ripple =
-            self.compute_passband_ripple(&properties.frequency_responses)?;
+        let found = distortions(
+            &self.analysis_filters,
+            &self.synthesis_filters,
+            self.config.decimation_factor,
+        );
+        properties.aliasing_level = found.aliasing;
+        properties.imaging_level = found.imaging;
+        properties.stopband_attenuation = stopband_attenuation(&self.analysis_filters);
+        properties.passband_ripple = self.compute_passband_ripple(&properties.frequency_responses);
 
         Ok(properties)
     }
@@ -726,112 +314,33 @@ impl PerfectReconstructionFilterBank {
         Ok(responses)
     }
 
-    /// Compute aliasing level
-    fn compute_aliasing_level(&self, responses: &Array2<Complex64>) -> SignalResult<f64> {
-        let num_ch = self.config.num_channels;
-        let num_freqs = responses.ncols();
-        let mut max_aliasing = 0.0f64;
-
-        for i in 0..num_freqs {
-            let mut sum_magnitude_squared = 0.0;
-            for k in 0..num_ch {
-                sum_magnitude_squared += responses[[k, i]].norm_sqr();
-            }
-
-            // Aliasing occurs when sum deviates significantly from num_ch
-            let aliasing = (sum_magnitude_squared - num_ch as f64).abs();
-            max_aliasing = max_aliasing.max(aliasing);
-        }
-
-        Ok(max_aliasing)
-    }
-
-    /// Compute imaging level
-    fn compute_imaging_level(&self, responses: &Array2<Complex64>) -> SignalResult<f64> {
-        let num_ch = self.config.num_channels;
-        let num_freqs = responses.ncols();
-        let mut max_imaging = 0.0f64;
-
-        // Check imaging effects in folded frequencies
-        for i in 0..num_freqs / 2 {
-            let folded_i = num_freqs - 1 - i;
-            let mut imaging = 0.0;
-
-            for k in 0..num_ch {
-                let original_response = responses[[k, i]].norm();
-                let folded_response = responses[[k, folded_i]].norm();
-                imaging += (original_response - folded_response).abs();
-            }
-
-            max_imaging = max_imaging.max(imaging);
-        }
-
-        Ok(max_imaging)
-    }
-
-    /// Compute stopband attenuation
-    fn compute_stopband_attenuation(&self, responses: &Array2<Complex64>) -> SignalResult<f64> {
-        let num_ch = self.config.num_channels;
-        let num_freqs = responses.ncols();
-        let mut min_attenuation = f64::INFINITY;
-
-        for k in 0..num_ch {
-            // Define stopband region (beyond passband)
-            let stopband_start = num_freqs / num_ch;
-
-            let mut max_stopband_response = 0.0f64;
-            for i in stopband_start..num_freqs {
-                max_stopband_response = max_stopband_response.max(responses[[k, i]].norm());
-            }
-
-            if max_stopband_response > 0.0 {
-                let attenuation = -20.0 * max_stopband_response.log10();
-                min_attenuation = min_attenuation.min(attenuation);
-            }
-        }
-
-        Ok(min_attenuation)
-    }
-
-    /// Compute passband ripple
-    fn compute_passband_ripple(&self, responses: &Array2<Complex64>) -> SignalResult<f64> {
-        let num_ch = self.config.num_channels;
-        let num_freqs = responses.ncols();
-        let mut max_ripple = 0.0f64;
-
-        for k in 0..num_ch {
-            // Define passband region
-            let passband_end = num_freqs / (2 * num_ch);
-
-            let mut passband_min = f64::INFINITY;
-            let mut passband_max = 0.0f64;
-
-            for i in 0..passband_end {
-                let magnitude = responses[[k, i]].norm();
-                passband_min = passband_min.min(magnitude);
-                passband_max = passband_max.max(magnitude);
-            }
-
-            let ripple = passband_max - passband_min;
-            max_ripple = max_ripple.max(ripple);
-        }
-
-        Ok(max_ripple)
+    /// Largest variation of the gain of a channel within a quarter of its width around its maximum
+    fn compute_passband_ripple(&self, responses: &Array2<Complex64>) -> f64 {
+        let width = responses.ncols() / (4 * self.config.num_channels);
+        let ripple = |channel: scirs2_core::ndarray::ArrayView1<Complex64>| {
+            let gains: Vec<f64> = channel.iter().map(|value| value.norm()).collect();
+            let peak = (0..gains.len())
+                .max_by(|&i, &j| gains[i].total_cmp(&gains[j]))
+                .unwrap_or(0);
+            let passband = &gains[peak.saturating_sub(width)..(peak + width + 1).min(gains.len())];
+            gains[peak] - passband.iter().copied().fold(f64::INFINITY, f64::min)
+        };
+        responses.outer_iter().map(ripple).fold(0.0, f64::max)
     }
 }
 
 /// Filter design methods for perfect reconstruction
 #[derive(Debug, Clone)]
 pub enum PrFilterDesign {
-    /// Orthogonal filter bank design
+    /// Cosine-modulated paraunitary bank with a prototype near a Kaiser window
     Orthogonal,
-    /// Biorthogonal filter bank design
+    /// Windowed cosines and their duals
     Biorthogonal,
-    /// Linear phase filter bank design
+    /// Lapped orthogonal transform; filters with linear phase
     LinearPhase,
-    /// Modulated DFT filter bank design
+    /// Real and imaginary parts of the discrete Fourier transform of blocks
     ModulatedDft,
-    /// Custom prototype filter
+    /// Cosine-modulated paraunitary bank with the possible prototype that is nearest to this one
     CustomPrototype(Array1<f64>),
 }
 
@@ -844,13 +353,13 @@ pub struct FilterBankProperties {
     pub perfect_reconstruction_satisfied: bool,
     /// Frequency responses of all filters
     pub frequency_responses: Array2<Complex64>,
-    /// Maximum aliasing level
+    /// Largest gain from other frequencies to one frequency, which the channels do not cancel
     pub aliasing_level: f64,
-    /// Maximum imaging level
+    /// Largest gain from another frequency in a single channel
     pub imaging_level: f64,
     /// Minimum stopband attenuation (dB)
     pub stopband_attenuation: f64,
-    /// Maximum passband ripple
+    /// Largest variation of the gain of a channel near its maximum
     pub passband_ripple: f64,
 }
 
@@ -887,6 +396,11 @@ impl MultirateConverter {
         downsampling_factor: usize,
         filter_length: usize,
     ) -> SignalResult<Self> {
+        if filter_length < 2 {
+            return Err(SignalError::ValueError(
+                "The filter needs at least 2 coefficients".to_string(),
+            ));
+        }
         if upsampling_factor == 0 || downsampling_factor == 0 {
             return Err(SignalError::ValueError(
                 "Conversion factors must be positive".to_string(),
@@ -1069,15 +583,12 @@ mod tests {
 
         // Test with impulse signal
         let impulse = Array1::from_vec(vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-        let (error, _is_perfect) = filter_bank
+        let (error, is_perfect) = filter_bank
             .verify_perfect_reconstruction(&impulse)
             .expect("verification should succeed");
 
-        // For a properly designed filter bank, reconstruction error should be reasonable.
-        // Note: Perfect reconstruction may not be achieved with this simple design, so we
-        // use a relaxed bound rather than requiring `is_perfect`.
-        assert!(error < 1.0, "reconstruction error too large: {error}");
-        assert!(error.is_finite());
+        assert!(error < 1e-14, "reconstruction error too large: {error}");
+        assert!(is_perfect);
     }
 
     #[test]

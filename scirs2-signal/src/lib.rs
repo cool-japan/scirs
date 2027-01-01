@@ -60,6 +60,7 @@ mod blocks;
 pub mod convolve;
 pub mod convolve_parallel;
 pub mod measurements;
+mod perfect_reconstruction;
 pub mod utils;
 
 // Window functions module

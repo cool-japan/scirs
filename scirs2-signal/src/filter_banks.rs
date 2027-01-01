@@ -45,9 +45,12 @@
 // # }
 // ```
 
-use crate::dwt::{analyse, extend_signal, sample_count, synthesise, Wavelet, WaveletFilters};
+use crate::dwt::{self, extend_signal, sample_count, Wavelet, WaveletFilters};
 use crate::error::{SignalError, SignalResult};
-use crate::filter::{butter, FilterType};
+use crate::perfect_reconstruction::{
+    analyse, binary_tree, biorthogonal, cosine_modulated, distortions, stopband_attenuation,
+    synthesise,
+};
 use scirs2_core::ndarray::{Array1, Array2};
 use scirs2_core::numeric::Complex64;
 use std::f64::consts::PI;
@@ -103,6 +106,11 @@ pub struct QmfBank {
 impl QmfBank {
     /// Create a new QMF filter bank
     ///
+    /// All types give the signal back. `Orthogonal` is the modulated lapped transform (sine window, two
+    /// blocks long); `PerfectReconstruction` and `CosineModulated` have the same structure with Kaiser
+    /// windows of 4 and 8 blocks; the filters of `Biorthogonal` have linear phase; `TreeStructured` is the
+    /// full binary tree of the Daubechies wavelet with 4 vanishing moments (a power of 2 channels).
+    ///
     /// # Arguments
     /// * `num_channels` - Number of filter bank channels
     /// * `bank_type` - Type of filter bank design
@@ -116,27 +124,17 @@ impl QmfBank {
             ));
         }
 
-        let filter_length = 2 * num_channels; // Default filter length
-        let decimation = num_channels; // Critical sampling
-
-        // Design prototype lowpass filter
         let prototype = Self::design_prototype_filter(num_channels, bank_type)?;
-
-        // Generate analysis and synthesis filters
-        let (analysis_filters, synthesis_filters) =
-            Self::generate_filter_bank(&prototype, num_channels, bank_type)?;
-
-        Ok(Self {
-            analysis_filters,
-            synthesis_filters,
-            num_channels,
-            filter_length,
-            bank_type,
-            decimation,
-        })
+        Self::with_prototype(&prototype, num_channels, bank_type)
     }
 
     /// Create QMF bank with custom prototype filter
+    ///
+    /// The bank gives the signal back, which only few prototypes allow. `PerfectReconstruction`,
+    /// `Orthogonal` and `CosineModulated` use the symmetric prototype with this property that is nearest to
+    /// the given one. `Biorthogonal` uses the middle of the prototype, one value per channel, which must
+    /// not have zeros. `TreeStructured` needs a lowpass that is orthogonal to its shifts by an even number
+    /// of samples, as that of an orthogonal wavelet.
     ///
     /// # Arguments
     /// * `prototype` - Prototype lowpass filter coefficients
@@ -156,20 +154,30 @@ impl QmfBank {
             ));
         }
 
-        let filter_length = prototype.len();
-        let decimation = num_channels;
-
         let (analysis_filters, synthesis_filters) =
             Self::generate_filter_bank(prototype, num_channels, bank_type)?;
 
-        Ok(Self {
+        Ok(Self::from_filters(
+            analysis_filters,
+            synthesis_filters,
+            bank_type,
+        ))
+    }
+
+    fn from_filters(
+        analysis_filters: Array2<f64>,
+        synthesis_filters: Array2<f64>,
+        bank_type: FilterBankType,
+    ) -> Self {
+        let (num_channels, filter_length) = analysis_filters.dim();
+        Self {
             analysis_filters,
             synthesis_filters,
             num_channels,
             filter_length,
             bank_type,
-            decimation,
-        })
+            decimation: num_channels, // Critical sampling
+        }
     }
 
     /// Design prototype lowpass filter
@@ -177,18 +185,19 @@ impl QmfBank {
         num_channels: usize,
         bank_type: FilterBankType,
     ) -> SignalResult<Array1<f64>> {
-        let cutoff = 1.0 / (2.0 * num_channels as f64); // Normalized cutoff frequency
-        let order = match bank_type {
-            FilterBankType::PerfectReconstruction => 2 * num_channels,
-            FilterBankType::Orthogonal => num_channels,
-            FilterBankType::Biorthogonal => 2 * num_channels,
-            FilterBankType::CosineModulated => 4 * num_channels,
-            FilterBankType::TreeStructured => num_channels,
+        let kaiser = |blocks: usize, beta: f64| {
+            crate::window::families::exponential::kaiser(blocks * num_channels, beta, true)
         };
-
-        // Design Butterworth prototype filter
-        let (b, a) = butter(order, cutoff, FilterType::Lowpass)?;
-        Ok(Array1::from(b))
+        let prototype = match bank_type {
+            FilterBankType::PerfectReconstruction => kaiser(4, 6.0)?,
+            FilterBankType::CosineModulated => kaiser(8, 12.0)?,
+            FilterBankType::Orthogonal => (0..2 * num_channels)
+                .map(|n| (PI * (n as f64 + 0.5) / (2 * num_channels) as f64).sin())
+                .collect(),
+            FilterBankType::Biorthogonal => kaiser(1, 2.0)?,
+            FilterBankType::TreeStructured => Wavelet::DB(4).filters()?.dec_lo,
+        };
+        Ok(Array1::from(prototype))
     }
 
     /// Generate filter bank from prototype
@@ -197,99 +206,16 @@ impl QmfBank {
         num_channels: usize,
         bank_type: FilterBankType,
     ) -> SignalResult<(Array2<f64>, Array2<f64>)> {
-        let filter_length = prototype.len();
-        let mut analysis_filters = Array2::<f64>::zeros((num_channels, filter_length));
-        let mut synthesis_filters = Array2::<f64>::zeros((num_channels, filter_length));
-
+        let prototype = prototype.to_vec();
         match bank_type {
-            FilterBankType::CosineModulated => {
-                // Cosine modulated filter bank (pseudo-QMF)
-                for k in 0..num_channels {
-                    for n in 0..filter_length {
-                        let phase =
-                            PI * (k as f64 + 0.5) * (n as f64 - filter_length as f64 / 2.0 + 0.5)
-                                / num_channels as f64;
-
-                        // Analysis filters
-                        analysis_filters[[k, n]] = prototype[n] * phase.cos();
-
-                        // Synthesis filters (same for pseudo-QMF)
-                        synthesis_filters[[k, n]] = analysis_filters[[k, n]];
-                    }
-                }
+            FilterBankType::PerfectReconstruction
+            | FilterBankType::Orthogonal
+            | FilterBankType::CosineModulated => {
+                cosine_modulated(&prototype, num_channels).map(|(filters, _)| filters)
             }
-            FilterBankType::Orthogonal => {
-                // Orthogonal filter bank using DFT modulation
-                for k in 0..num_channels {
-                    for n in 0..filter_length {
-                        let phase = 2.0 * PI * k as f64 * n as f64 / num_channels as f64;
-
-                        // Analysis filters
-                        analysis_filters[[k, n]] = prototype[n] * phase.cos();
-
-                        // Synthesis filters (time-reversed for perfect reconstruction)
-                        synthesis_filters[[k, filter_length - 1 - n]] = analysis_filters[[k, n]];
-                    }
-                }
-            }
-            FilterBankType::PerfectReconstruction => {
-                // Design for perfect reconstruction using alternating flip
-                for k in 0..num_channels {
-                    for n in 0..filter_length {
-                        if k % 2 == 0 {
-                            // Low-pass _type filters
-                            analysis_filters[[k, n]] = prototype[n];
-                            synthesis_filters[[k, n]] = prototype[n];
-                        } else {
-                            // High-pass _type filters (alternating signs)
-                            analysis_filters[[k, n]] = prototype[n] * (-1.0_f64).powi(n as i32);
-                            synthesis_filters[[k, n]] = analysis_filters[[k, n]];
-                        }
-                    }
-                }
-            }
-            FilterBankType::Biorthogonal => {
-                // Biorthogonal filter bank with different analysis/synthesis filters
-                for k in 0..num_channels {
-                    for n in 0..filter_length {
-                        let phase =
-                            PI * k as f64 * (2.0 * n as f64 + 1.0) / (2.0 * num_channels as f64);
-
-                        // Analysis filters
-                        analysis_filters[[k, n]] = prototype[n] * phase.cos();
-
-                        // Synthesis filters (dual relationship)
-                        synthesis_filters[[k, filter_length - 1 - n]] =
-                            2.0 * analysis_filters[[k, n]] / num_channels as f64;
-                    }
-                }
-            }
-            FilterBankType::TreeStructured => {
-                // Tree-structured filter bank (binary tree)
-                if num_channels.count_ones() != 1 {
-                    return Err(SignalError::ValueError(
-                        "Tree-structured filter banks require power-of-2 _channels".to_string(),
-                    ));
-                }
-
-                // Use simple high-pass/low-pass decomposition
-                for k in 0..num_channels {
-                    for n in 0..filter_length {
-                        if k < num_channels / 2 {
-                            // Low-pass branch
-                            analysis_filters[[k, n]] = prototype[n];
-                            synthesis_filters[[k, n]] = prototype[n];
-                        } else {
-                            // High-pass branch
-                            analysis_filters[[k, n]] = prototype[n] * (-1.0_f64).powi(n as i32);
-                            synthesis_filters[[k, n]] = analysis_filters[[k, n]];
-                        }
-                    }
-                }
-            }
+            FilterBankType::Biorthogonal => biorthogonal(&prototype, num_channels),
+            FilterBankType::TreeStructured => binary_tree(&prototype, num_channels),
         }
-
-        Ok((analysis_filters, synthesis_filters))
     }
 
     /// Perform analysis (decomposition) of input signal
@@ -300,15 +226,8 @@ impl QmfBank {
     /// # Returns
     /// * Subband signals for each channel
     pub fn analysis(&self, input: &Array1<f64>) -> SignalResult<Vec<Array1<f64>>> {
-        let mut subbands = Vec::with_capacity(self.num_channels);
-
-        for k in 0..self.num_channels {
-            let filter = self.analysis_filters.row(k);
-            let filtered = self.filter_and_downsample(input, &filter.to_owned())?;
-            subbands.push(filtered);
-        }
-
-        Ok(subbands)
+        let subbands = analyse(&self.analysis_filters, &input.to_vec(), self.decimation);
+        Ok(subbands.into_iter().map(Array1::from).collect())
     }
 
     /// Perform synthesis (reconstruction) from subband signals
@@ -317,7 +236,8 @@ impl QmfBank {
     /// * `subbands` - Subband signals from analysis
     ///
     /// # Returns
-    /// * Reconstructed signal
+    /// * Reconstructed signal without the delay of the filters. It is followed by zeros, because each
+    ///   subband value stands for `decimation` samples
     pub fn synthesis(&self, subbands: &[Array1<f64>]) -> SignalResult<Array1<f64>> {
         if subbands.len() != self.num_channels {
             return Err(SignalError::ValueError(format!(
@@ -327,79 +247,9 @@ impl QmfBank {
             )));
         }
 
-        // Determine output length
-        let max_upsampled_len = subbands
-            .iter()
-            .map(|s| s.len() * self.decimation)
-            .max()
-            .unwrap_or(0);
-
-        let output_len = max_upsampled_len + self.filter_length - 1;
-        let mut output = Array1::<f64>::zeros(output_len);
-
-        for (k, subband) in subbands.iter().enumerate() {
-            let filter = self.synthesis_filters.row(k);
-            let upsampled = self.upsample_and_filter(subband, &filter.to_owned())?;
-
-            // Add to output (overlap-add)
-            let add_len = upsampled.len().min(output.len());
-            for i in 0..add_len {
-                output[i] += upsampled[i];
-            }
-        }
-
-        Ok(output)
-    }
-
-    /// Filter and downsample signal
-    fn filter_and_downsample(
-        &self,
-        input: &Array1<f64>,
-        filter: &Array1<f64>,
-    ) -> SignalResult<Array1<f64>> {
-        // Convolve with filter
-        let filtered_vec = crate::convolve::convolve(
-            input.as_slice().expect("Operation failed"),
-            filter.as_slice().expect("Operation failed"),
-            "full",
-        )?;
-        let filtered = Array1::from(filtered_vec);
-
-        // Downsample by decimation factor
-        let downsampled_len = filtered.len().div_ceil(self.decimation);
-        let mut downsampled = Array1::<f64>::zeros(downsampled_len);
-
-        for i in 0..downsampled_len {
-            let idx = i * self.decimation;
-            if idx < filtered.len() {
-                downsampled[i] = filtered[idx];
-            }
-        }
-
-        Ok(downsampled)
-    }
-
-    /// Upsample and filter signal
-    fn upsample_and_filter(
-        &self,
-        input: &Array1<f64>,
-        filter: &Array1<f64>,
-    ) -> SignalResult<Array1<f64>> {
-        // Upsample by inserting zeros
-        let upsampled_len = input.len() * self.decimation;
-        let mut upsampled = Array1::<f64>::zeros(upsampled_len);
-
-        for i in 0..input.len() {
-            upsampled[i * self.decimation] = input[i] * self.decimation as f64; // Compensation gain
-        }
-
-        // Filter the upsampled signal
-        let filtered_vec = crate::convolve::convolve(
-            upsampled.as_slice().expect("Operation failed"),
-            filter.as_slice().expect("Operation failed"),
-            "full",
-        )?;
-        Ok(Array1::from(filtered_vec))
+        let subbands: Vec<_> = subbands.iter().map(|band| band.view()).collect();
+        let output = synthesise(&self.synthesis_filters, &subbands, self.decimation);
+        Ok(Array1::from(output))
     }
 
     /// Analyze filter bank properties
@@ -407,157 +257,17 @@ impl QmfBank {
     /// # Returns
     /// * Analysis result containing aliasing, distortion, and reconstruction error
     pub fn analyze_properties(&self) -> SignalResult<FilterBankAnalysis> {
-        let mut analysis = FilterBankAnalysis::default();
-
-        // Analyze frequency response of each filter
-        let num_freqs = 512;
-        let freqs = Array1::linspace(0.0, PI, num_freqs);
-
-        // Compute magnitude responses
-        let mut magnitude_responses = Array2::<f64>::zeros((self.num_channels, num_freqs));
-
-        for k in 0..self.num_channels {
-            let filter = self.analysis_filters.row(k);
-            let response = self.compute_frequency_response(&filter.to_owned(), &freqs)?;
-            for (i, &mag) in response.iter().enumerate() {
-                magnitude_responses[[k, i]] = mag.norm();
-            }
-        }
-
-        // Check for perfect reconstruction
-        analysis.perfect_reconstruction = self.check_perfect_reconstruction(&freqs)?;
-
-        // Compute aliasing distortion
-        analysis.aliasing_distortion = self.compute_aliasing_distortion(&magnitude_responses);
-
-        // Compute amplitude distortion
-        analysis.amplitude_distortion = self.compute_amplitude_distortion(&magnitude_responses);
-
-        // Compute stopband attenuation
-        analysis.stopband_attenuation = self.compute_stopband_attenuation(&magnitude_responses);
-
-        Ok(analysis)
-    }
-
-    /// Compute frequency response of a filter
-    fn compute_frequency_response(
-        &self,
-        filter: &Array1<f64>,
-        freqs: &Array1<f64>,
-    ) -> SignalResult<Array1<Complex64>> {
-        let mut response = Array1::<Complex64>::zeros(freqs.len());
-
-        for (i, &freq) in freqs.iter().enumerate() {
-            let mut sum = Complex64::new(0.0, 0.0);
-            for (n, &coeff) in filter.iter().enumerate() {
-                let phase = Complex64::new(0.0, -freq * n as f64);
-                sum += coeff * phase.exp();
-            }
-            response[i] = sum;
-        }
-
-        Ok(response)
-    }
-
-    /// Check perfect reconstruction property
-    fn check_perfect_reconstruction(&self, freqs: &Array1<f64>) -> SignalResult<bool> {
-        let tolerance = 1e-10;
-
-        for &freq in freqs.iter() {
-            let mut sum = Complex64::new(0.0, 0.0);
-
-            for k in 0..self.num_channels {
-                let analysis_filter = self.analysis_filters.row(k);
-                let synthesis_filter = self.synthesis_filters.row(k);
-
-                // Compute H_k(ω) * F_k(ω)
-                let mut h_response = Complex64::new(0.0, 0.0);
-                let mut f_response = Complex64::new(0.0, 0.0);
-
-                for (n, (&h_coeff, &f_coeff)) in analysis_filter
-                    .iter()
-                    .zip(synthesis_filter.iter())
-                    .enumerate()
-                {
-                    let phase = Complex64::new(0.0, -freq * n as f64);
-                    h_response += h_coeff * phase.exp();
-                    f_response += f_coeff * phase.exp();
-                }
-
-                sum += h_response * f_response;
-            }
-
-            // Check if sum equals M (decimation factor) for perfect reconstruction
-            let expected = self.decimation as f64;
-            if (sum.re - expected).abs() > tolerance || sum.im.abs() > tolerance {
-                return Ok(false);
-            }
-        }
-
-        Ok(true)
-    }
-
-    /// Compute aliasing distortion
-    fn compute_aliasing_distortion(&self, magnituderesponses: &Array2<f64>) -> f64 {
-        let mut max_aliasing = 0.0f64;
-
-        for i in 0..magnituderesponses.ncols() {
-            let mut sum = 0.0;
-            for k in 0..self.num_channels {
-                sum += magnituderesponses[[k, i]].powi(2);
-            }
-
-            // Aliasing occurs when sum deviates from constant
-            let deviation = ((sum - 1.0) as f64).abs();
-            max_aliasing = max_aliasing.max(deviation);
-        }
-
-        max_aliasing
-    }
-
-    /// Compute amplitude distortion
-    fn compute_amplitude_distortion(&self, magnituderesponses: &Array2<f64>) -> f64 {
-        let mut max_distortion = 0.0f64;
-
-        // Check passband ripple for each filter
-        for k in 0..self.num_channels {
-            let passband_end = magnituderesponses.ncols() / (2 * self.num_channels);
-            let mut passband_min = f64::INFINITY;
-            let mut passband_max = 0.0f64;
-
-            for i in 0..passband_end {
-                let mag = magnituderesponses[[k, i]];
-                passband_min = passband_min.min(mag);
-                passband_max = passband_max.max(mag);
-            }
-
-            let ripple = passband_max - passband_min;
-            max_distortion = max_distortion.max(ripple);
-        }
-
-        max_distortion
-    }
-
-    /// Compute stopband attenuation
-    fn compute_stopband_attenuation(&self, magnitude_responses: &Array2<f64>) -> f64 {
-        let mut min_attenuation = f64::INFINITY;
-
-        for k in 0..self.num_channels {
-            let stopband_start = magnitude_responses.ncols() / self.num_channels;
-            let mut max_stopband = 0.0f64;
-
-            for i in stopband_start..magnitude_responses.ncols() {
-                let mag = magnitude_responses[[k, i]];
-                max_stopband = max_stopband.max(mag);
-            }
-
-            if max_stopband > 0.0 {
-                let attenuation = -20.0 * max_stopband.log10();
-                min_attenuation = min_attenuation.min(attenuation);
-            }
-        }
-
-        min_attenuation
+        let found = distortions(
+            &self.analysis_filters,
+            &self.synthesis_filters,
+            self.decimation,
+        );
+        Ok(FilterBankAnalysis {
+            perfect_reconstruction: found.aliasing < 1e-10 && found.amplitude < 1e-10,
+            aliasing_distortion: found.aliasing,
+            amplitude_distortion: found.amplitude,
+            stopband_attenuation: stopband_attenuation(&self.analysis_filters),
+        })
     }
 }
 
@@ -656,7 +366,7 @@ impl WaveletFilterBank {
 
         for _level in 0..self.levels {
             let extended = extend_signal(&current, filters.dec_lo.len(), "zero")?;
-            let (approx, detail) = analyse(&extended, &filters);
+            let (approx, detail) = dwt::analyse(&extended, &filters);
             coeffs.push(Array1::from(detail));
             current = approx;
         }
@@ -697,7 +407,7 @@ impl WaveletFilterBank {
                     "The lengths of the coefficients of level {level} do not fit together"
                 )));
             }
-            current = synthesise(&current, &detail, &filters);
+            current = dwt::synthesise(&current, &detail, &filters);
             current.truncate(length);
         }
 
@@ -721,7 +431,7 @@ impl WaveletFilterBank {
 pub struct CosineModulatedFilterBank {
     /// QMF bank for implementation
     pub qmf_bank: QmfBank,
-    /// Prototype filter
+    /// Prototype filter in use
     pub prototype: Array1<f64>,
     /// Overlapping factor
     pub overlap_factor: usize,
@@ -733,7 +443,8 @@ impl CosineModulatedFilterBank {
     /// # Arguments
     /// * `num_channels` - Number of channels
     /// * `overlap_factor` - Overlapping factor (typically 2 or 4)
-    /// * `window` - Window type for prototype design
+    /// * `window` - Window type for prototype design. The symmetric prototype that gives the signal back and
+    ///   is nearest to this window is used
     ///
     /// # Returns
     /// * Cosine modulated filter bank instance
@@ -744,15 +455,12 @@ impl CosineModulatedFilterBank {
     ) -> SignalResult<Self> {
         // Design prototype filter with specified overlap
         let filter_length = overlap_factor * num_channels;
-        let prototype = Self::design_prototype_filter(filter_length, window)?;
-
-        // Create QMF bank with cosine modulation
-        let qmf_bank =
-            QmfBank::with_prototype(&prototype, num_channels, FilterBankType::CosineModulated)?;
+        let window = Self::design_prototype_filter(filter_length, window)?;
+        let ((analysis, synthesis), prototype) = cosine_modulated(&window.to_vec(), num_channels)?;
 
         Ok(Self {
-            qmf_bank,
-            prototype,
+            qmf_bank: QmfBank::from_filters(analysis, synthesis, FilterBankType::CosineModulated),
+            prototype: Array1::from(prototype),
             overlap_factor,
         })
     }
@@ -830,11 +538,11 @@ impl CosineModulatedFilterBank {
 pub struct FilterBankAnalysis {
     /// Perfect reconstruction property
     pub perfect_reconstruction: bool,
-    /// Aliasing distortion level
+    /// Largest gain from other frequencies to one frequency (root of the sum of squares)
     pub aliasing_distortion: f64,
-    /// Amplitude distortion level
+    /// Largest difference between the gain of the whole bank and 1
     pub amplitude_distortion: f64,
-    /// Stopband attenuation in dB
+    /// Smallest attenuation in dB of a channel far from its passband
     pub stopband_attenuation: f64,
 }
 
