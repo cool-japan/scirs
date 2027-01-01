@@ -750,11 +750,15 @@ impl CsrMatrix<f64> {
 
         let mut result = vec![0.0; self.rows];
 
-        for (row_idx, result_val) in result.iter_mut().enumerate() {
-            for j in self.indptr[row_idx]..self.indptr[row_idx + 1] {
-                let col_idx = self.indices[j];
-                *result_val += self.data[j] * vec[col_idx];
+        // One slice per row replaces the bounds checks of `indices` and `data` for every entry,
+        // and the local sum a store for every entry. The additions keep their order.
+        for (bounds, result_val) in self.indptr[..=self.rows].windows(2).zip(result.iter_mut()) {
+            let row = bounds[0]..bounds[1];
+            let mut sum = 0.0;
+            for (&col_idx, &value) in self.indices[row.clone()].iter().zip(&self.data[row]) {
+                sum += value * vec[col_idx];
             }
+            *result_val = sum;
         }
 
         Ok(result)
@@ -909,6 +913,26 @@ where {
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+
+    #[test]
+    fn dot_adds_the_entries_of_a_row_in_order() {
+        // 1e16 + 1 - 1e16 + 1 is 1 in this order of additions, but 2, 0 or 1 in others.
+        // The second row is empty.
+        let matrix = CsrMatrix::from_raw_csr(
+            vec![1e16, 1.0, -1e16, 1.0, 0.1, 0.2, 0.3],
+            vec![0, 4, 4, 7],
+            vec![0, 1, 2, 3, 1, 2, 3],
+            (3, 4),
+        )
+        .expect("matrix");
+        let x = [1.0, 1.0, 1.0, 1.0];
+        let result = matrix.dot(&x).expect("dot");
+        let expected = [1e16 + 1.0 - 1e16 + 1.0, 0.0, 0.1 + 0.2 + 0.3];
+        for (value, reference) in result.iter().zip(&expected) {
+            assert_eq!(value.to_bits(), f64::to_bits(*reference));
+        }
+        assert!(matrix.dot(&x[..3]).is_err());
+    }
 
     #[test]
     fn test_csr_create() {
