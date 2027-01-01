@@ -7,16 +7,20 @@
 //! This implementation provides:
 //! - Reading and writing Harwell-Boeing files
 //! - Support for real and complex matrices
-//! - Different storage schemes (assembled, elemental, etc.)
+//! - Assembled matrices; elemental ones and sparse right-hand sides are an error
 //! - Conversion to/from other sparse matrix formats
 //!
 //! The format specification:
-//! - Line 1: Title (72 characters)
-//! - Line 2: Key (8 chars), totcrd, ptrcrd, indcrd, valcrd, rhscrd
+//! - Line 1: Title (72 characters), key (8 characters)
+//! - Line 2: totcrd, ptrcrd, indcrd, valcrd, rhscrd
 //! - Line 3: mxtype, nrow, ncol, nnzero, neltvl
 //! - Line 4: ptrfmt, indfmt, valfmt, rhsfmt
 //! - Line 5: (optional) rhstyp, nrhs, nrhsix
 //! - Data: column pointers, row indices, values, right-hand sides
+//!
+//! Each part of the data is in the Fortran format that line 4 names for it, whose fields need no
+//! space between them (Duff, Grimes & Lewis, "Users' Guide for the Harwell-Boeing Sparse Matrix
+//! Collection", 1992).
 
 use scirs2_core::ndarray::{Array1, Array2};
 use std::fs::File;
@@ -25,6 +29,10 @@ use std::path::Path;
 use std::str::FromStr;
 
 use crate::error::{IoError, Result};
+
+mod fortran;
+
+use fortran::Format;
 
 /// Harwell-Boeing matrix type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,25 +61,37 @@ impl FromStr for HBMatrixType {
     type Err = IoError;
 
     fn from_str(s: &str) -> Result<Self> {
-        if s.len() < 3 {
-            return Err(IoError::FormatError(
-                "Matrix type string too short".to_string(),
-            ));
+        let code = s.trim().to_ascii_uppercase();
+        if code.len() == 3 && code.ends_with('E') {
+            return Err(IoError::FormatError(format!(
+                "Elemental matrices are not supported: {s}"
+            )));
         }
-
-        let chars: Vec<char> = s.chars().collect();
-
-        match (chars[0], chars[1], chars[2]) {
-            ('R', 'U', 'A') => Ok(HBMatrixType::RealUnsymmetric),
-            ('R', 'S', 'A') => Ok(HBMatrixType::RealSymmetric),
-            ('R', 'S', 'P') => Ok(HBMatrixType::RealSymmetricPositiveDefinite),
-            ('R', 'S', 'S') => Ok(HBMatrixType::RealSkewSymmetric),
-            ('C', 'U', 'A') => Ok(HBMatrixType::ComplexUnsymmetric),
-            ('C', 'S', 'A') => Ok(HBMatrixType::ComplexSymmetric),
-            ('C', 'H', 'A') => Ok(HBMatrixType::ComplexHermitian),
-            ('C', 'S', 'S') => Ok(HBMatrixType::ComplexSkewSymmetric),
-            ('P', _, _) => Ok(HBMatrixType::Pattern),
+        match code.as_str() {
+            "RUA" | "RRA" => Ok(HBMatrixType::RealUnsymmetric),
+            "RSA" => Ok(HBMatrixType::RealSymmetric),
+            "RSP" => Ok(HBMatrixType::RealSymmetricPositiveDefinite),
+            "RZA" | "RSS" => Ok(HBMatrixType::RealSkewSymmetric),
+            "CUA" | "CRA" => Ok(HBMatrixType::ComplexUnsymmetric),
+            "CSA" => Ok(HBMatrixType::ComplexSymmetric),
+            "CHA" => Ok(HBMatrixType::ComplexHermitian),
+            "CZA" | "CSS" => Ok(HBMatrixType::ComplexSkewSymmetric),
+            pattern if pattern.len() == 3 && pattern.starts_with('P') => Ok(HBMatrixType::Pattern),
             _ => Err(IoError::FormatError(format!("Unknown matrix type: {s}"))),
+        }
+    }
+}
+
+impl HBMatrixType {
+    /// Number of reals for each entry
+    fn reals(self) -> usize {
+        match self {
+            HBMatrixType::Pattern => 0,
+            HBMatrixType::ComplexUnsymmetric
+            | HBMatrixType::ComplexSymmetric
+            | HBMatrixType::ComplexHermitian
+            | HBMatrixType::ComplexSkewSymmetric => 2,
+            _ => 1,
         }
     }
 }
@@ -82,11 +102,11 @@ impl std::fmt::Display for HBMatrixType {
             HBMatrixType::RealUnsymmetric => write!(f, "RUA"),
             HBMatrixType::RealSymmetric => write!(f, "RSA"),
             HBMatrixType::RealSymmetricPositiveDefinite => write!(f, "RSP"),
-            HBMatrixType::RealSkewSymmetric => write!(f, "RSS"),
+            HBMatrixType::RealSkewSymmetric => write!(f, "RZA"),
             HBMatrixType::ComplexUnsymmetric => write!(f, "CUA"),
             HBMatrixType::ComplexSymmetric => write!(f, "CSA"),
             HBMatrixType::ComplexHermitian => write!(f, "CHA"),
-            HBMatrixType::ComplexSkewSymmetric => write!(f, "CSS"),
+            HBMatrixType::ComplexSkewSymmetric => write!(f, "CZA"),
             HBMatrixType::Pattern => write!(f, "PUA"),
         }
     }
@@ -99,7 +119,7 @@ pub struct HBHeader {
     pub title: String,
     /// Key (up to 8 characters)
     pub key: String,
-    /// Total number of lines
+    /// Total number of lines after the header
     pub totcrd: usize,
     /// Number of lines for column pointers
     pub ptrcrd: usize,
@@ -138,159 +158,123 @@ pub struct HBSparseMatrix<T> {
     pub colptr: Vec<usize>,
     /// Row indices (size nnzero)
     pub rowind: Vec<usize>,
-    /// Values (size nnzero, if not pattern matrix)
+    /// Values (size nnzero, if not pattern matrix; real and imaginary parts in turn, so twice as
+    /// many, for a complex matrix)
     pub values: Option<Vec<T>>,
     /// Right-hand side vectors (optional)
     pub rhs: Option<Array2<T>>,
 }
 
 impl HBHeader {
-    /// Parse Harwell-Boeing header from file
+    /// Parse the first four lines of a Harwell-Boeing file. If `rhscrd` is not zero, a fifth one
+    /// about the right-hand sides follows.
     pub fn parse_header<R: BufRead>(reader: &mut R) -> Result<Self> {
-        let mut lines = Vec::new();
+        let first = header_line(reader)?;
+        let (title, key) = (columns(&first, 0, 72), columns(&first, 72, 80));
 
-        // Read header lines
-        for _ in 0..5 {
-            let mut line = String::new();
-            reader
-                .read_line(&mut line)
-                .map_err(|e| IoError::FileError(e.to_string()))?;
-            lines.push(line.trim_end().to_string());
-        }
+        let counts = header_line(reader)?;
+        let count = |i: usize, name: &str| header_number(&counts, i * 14, name);
+        let dimensions = header_line(reader)?;
+        let dimension = |i: usize, name: &str| header_number(&dimensions, 14 * (i + 1), name);
 
-        if lines.len() < 4 {
-            return Err(IoError::FormatError("Incomplete header".to_string()));
-        }
-
-        // Parse line 1: Title
-        let title = if lines[0].len() > 72 {
-            lines[0][..72].to_string()
-        } else {
-            lines[0].clone()
-        };
-
-        // Parse line 2: Key and card counts
-        let line2_parts: Vec<&str> = lines[1].split_whitespace().collect();
-        if line2_parts.len() < 5 {
-            return Err(IoError::FormatError("Invalid line 2 format".to_string()));
-        }
-
-        let key = line2_parts[0].to_string();
-        let totcrd = line2_parts[1]
-            .parse::<usize>()
-            .map_err(|_| IoError::FormatError("Invalid totcrd".to_string()))?;
-        let ptrcrd = line2_parts[2]
-            .parse::<usize>()
-            .map_err(|_| IoError::FormatError("Invalid ptrcrd".to_string()))?;
-        let indcrd = line2_parts[3]
-            .parse::<usize>()
-            .map_err(|_| IoError::FormatError("Invalid indcrd".to_string()))?;
-        let valcrd = line2_parts[4]
-            .parse::<usize>()
-            .map_err(|_| IoError::FormatError("Invalid valcrd".to_string()))?;
-        let rhscrd = if line2_parts.len() > 5 {
-            line2_parts[5]
-                .parse::<usize>()
-                .map_err(|_| IoError::FormatError("Invalid rhscrd".to_string()))?
-        } else {
-            0
-        };
-
-        // Parse line 3: Matrix dimensions and type
-        let line3_parts: Vec<&str> = lines[2].split_whitespace().collect();
-        if line3_parts.len() < 4 {
-            return Err(IoError::FormatError("Invalid line 3 format".to_string()));
-        }
-
-        let mxtype = HBMatrixType::from_str(line3_parts[0])?;
-        let nrow = line3_parts[1]
-            .parse::<usize>()
-            .map_err(|_| IoError::FormatError("Invalid nrow".to_string()))?;
-        let ncol = line3_parts[2]
-            .parse::<usize>()
-            .map_err(|_| IoError::FormatError("Invalid ncol".to_string()))?;
-        let nnzero = line3_parts[3]
-            .parse::<usize>()
-            .map_err(|_| IoError::FormatError("Invalid nnzero".to_string()))?;
-        let neltvl = if line3_parts.len() > 4 {
-            line3_parts[4]
-                .parse::<usize>()
-                .map_err(|_| IoError::FormatError("Invalid neltvl".to_string()))?
-        } else {
-            0
-        };
-
-        // Parse line 4: Formats
-        let line4_parts: Vec<&str> = lines[3].split_whitespace().collect();
-        if line4_parts.len() < 2 {
-            return Err(IoError::FormatError("Invalid line 4 format".to_string()));
-        }
-
-        let ptrfmt = line4_parts[0].to_string();
-        let indfmt = line4_parts[1].to_string();
-        let valfmt = if line4_parts.len() > 2 {
-            line4_parts[2].to_string()
-        } else {
-            String::new()
-        };
-        let rhsfmt = if line4_parts.len() > 3 {
-            line4_parts[3].to_string()
-        } else {
-            String::new()
-        };
-
+        let formats = header_line(reader)?;
+        let format = |start, end| columns(&formats, start, end).to_string();
         Ok(HBHeader {
-            title,
-            key,
-            totcrd,
-            ptrcrd,
-            indcrd,
-            valcrd,
-            rhscrd,
-            mxtype,
-            nrow,
-            ncol,
-            nnzero,
-            neltvl,
-            ptrfmt,
-            indfmt,
-            valfmt,
-            rhsfmt,
+            title: title.to_string(),
+            key: key.to_string(),
+            totcrd: count(0, "totcrd")?,
+            ptrcrd: count(1, "ptrcrd")?,
+            indcrd: count(2, "indcrd")?,
+            valcrd: count(3, "valcrd")?,
+            rhscrd: count(4, "rhscrd")?,
+            mxtype: HBMatrixType::from_str(columns(&dimensions, 0, 3))?,
+            nrow: dimension(0, "nrow")?,
+            ncol: dimension(1, "ncol")?,
+            nnzero: dimension(2, "nnzero")?,
+            neltvl: dimension(3, "neltvl")?,
+            ptrfmt: format(0, 16),
+            indfmt: format(16, 32),
+            valfmt: format(32, 52),
+            rhsfmt: format(52, 72),
         })
     }
 
-    /// Write header to a writer
+    /// Write the first four lines of a Harwell-Boeing file
     pub fn write_header<W: Write>(&self, writer: &mut W) -> Result<()> {
-        // Line 1: Title (padded to 72 characters)
-        let padded_title = format!("{:<72}", self.title);
-        writeln!(writer, "{}", &padded_title[..72.min(padded_title.len())])
-            .map_err(|e| IoError::FileError(e.to_string()))?;
+        let cut = |text: &str, length: usize| -> String {
+            text.chars()
+                .map(|c| {
+                    if c.is_ascii() && !c.is_control() {
+                        c
+                    } else {
+                        '?'
+                    }
+                })
+                .take(length)
+                .collect()
+        };
+        for (name, format, length) in [
+            ("ptrfmt", &self.ptrfmt, 16),
+            ("indfmt", &self.indfmt, 16),
+            ("valfmt", &self.valfmt, 20),
+            ("rhsfmt", &self.rhsfmt, 20),
+        ] {
+            if format.len() > length {
+                return Err(IoError::FormatError(format!(
+                    "{name} has more than {length} characters: {format}"
+                )));
+            }
+        }
+        let text = format!(
+            "{:<72}{:<8}\n{:>14}{:>14}{:>14}{:>14}{:>14}\n{:<14}{:>14}{:>14}{:>14}{:>14}\n\
+             {:<16}{:<16}{:<20}{:<20}\n",
+            cut(&self.title, 72),
+            cut(&self.key, 8),
+            self.totcrd,
+            self.ptrcrd,
+            self.indcrd,
+            self.valcrd,
+            self.rhscrd,
+            self.mxtype.to_string(),
+            self.nrow,
+            self.ncol,
+            self.nnzero,
+            self.neltvl,
+            self.ptrfmt,
+            self.indfmt,
+            self.valfmt,
+            self.rhsfmt
+        );
+        writer
+            .write_all(text.as_bytes())
+            .map_err(|e| IoError::FileError(e.to_string()))
+    }
+}
 
-        // Line 2: Key and card counts
-        writeln!(
-            writer,
-            "{:<8} {:>7} {:>7} {:>7} {:>7} {:>7}",
-            self.key, self.totcrd, self.ptrcrd, self.indcrd, self.valcrd, self.rhscrd
-        )
+fn header_line<R: BufRead>(reader: &mut R) -> Result<String> {
+    let mut line = String::new();
+    let length = reader
+        .read_line(&mut line)
         .map_err(|e| IoError::FileError(e.to_string()))?;
+    if length == 0 {
+        return Err(IoError::FormatError("Incomplete header".to_string()));
+    }
+    Ok(line.trim_end().to_string())
+}
 
-        // Line 3: Matrix type and dimensions
-        writeln!(
-            writer,
-            "{:<3} {:>11} {:>11} {:>11} {:>11}",
-            self.mxtype, self.nrow, self.ncol, self.nnzero, self.neltvl
-        )
-        .map_err(|e| IoError::FileError(e.to_string()))?;
+/// The text in some columns of a line, which can be shorter
+fn columns(line: &str, start: usize, end: usize) -> &str {
+    let end = end.min(line.len());
+    line.get(start.min(end)..end).unwrap_or("").trim()
+}
 
-        // Line 4: Formats
-        writeln!(
-            writer,
-            "{:<16} {:<16} {:<20} {:<20}",
-            self.ptrfmt, self.indfmt, self.valfmt, self.rhsfmt
-        )
-        .map_err(|e| IoError::FileError(e.to_string()))?;
-
-        Ok(())
+/// A number with fourteen columns. Fortran reads blanks as zero.
+fn header_number(line: &str, start: usize, name: &str) -> Result<usize> {
+    match columns(line, start, start + 14) {
+        "" => Ok(0),
+        text => text
+            .parse()
+            .map_err(|_| IoError::FormatError(format!("Invalid {name}: {text:?}"))),
     }
 }
 
@@ -320,89 +304,57 @@ pub fn read_harwell_boeing<P: AsRef<Path>>(path: P) -> Result<HBSparseMatrix<f64
     // Parse header
     let header = HBHeader::parse_header(&mut reader)?;
 
-    // Read column pointers
-    let mut colptr = Vec::with_capacity(header.ncol + 1);
-    read_integer_data(&mut reader, header.ptrcrd, &mut colptr)?;
-
-    if colptr.len() != header.ncol + 1 {
-        return Err(IoError::FormatError(format!(
-            "Expected {} column pointers, got {}",
-            header.ncol + 1,
-            colptr.len()
-        )));
-    }
-
-    // Read row indices
-    let mut rowind = Vec::with_capacity(header.nnzero);
-    read_integer_data(&mut reader, header.indcrd, &mut rowind)?;
-
-    if rowind.len() != header.nnzero {
-        return Err(IoError::FormatError(format!(
-            "Expected {} row indices, got {}",
-            header.nnzero,
-            rowind.len()
-        )));
-    }
-
-    // Convert to 0-based indexing
-    for ptr in &mut colptr {
-        *ptr -= 1;
-    }
-    for idx in &mut rowind {
-        *idx -= 1;
-    }
-
-    // Read values (if not a pattern matrix)
-    let values = if header.mxtype == HBMatrixType::Pattern {
-        None
-    } else {
-        let mut vals = Vec::with_capacity(header.nnzero);
-        read_real_data(&mut reader, header.valcrd, &mut vals)?;
-
-        if vals.len() != header.nnzero {
-            return Err(IoError::FormatError(format!(
-                "Expected {} values, got {}",
-                header.nnzero,
-                vals.len()
-            )));
+    let rhs_type = if header.rhscrd > 0 {
+        let line = header_line(&mut reader)?;
+        let count = header_number(&line, 14, "nrhs")?;
+        if count > 0 && !columns(&line, 0, 1).eq_ignore_ascii_case("F") {
+            return Err(IoError::FormatError(
+                "Only full right-hand sides are supported".to_string(),
+            ));
         }
-
-        Some(vals)
+        if count > 0 && header.mxtype.reals() == 2 {
+            return Err(IoError::FormatError(
+                "Complex right-hand sides are not supported".to_string(),
+            ));
+        }
+        count
+    } else {
+        0
     };
 
-    // Read right-hand side vectors if present
-    let rhs = if header.rhscrd > 0 {
-        // Check if we need to read RHS type information
-        if !header.rhsfmt.is_empty() {
-            let mut rhs_data = Vec::new();
-            read_real_data(&mut reader, header.rhscrd, &mut rhs_data)?;
+    let pointers = header
+        .ncol
+        .checked_add(1)
+        .ok_or_else(|| IoError::FormatError("Invalid ncol".to_string()))?;
+    let integer = |field: &str| field.parse::<usize>().ok()?.checked_sub(1);
+    let colptr = Format::parse(&header.ptrfmt)?.read(&mut reader, pointers, integer)?;
+    let rowind = Format::parse(&header.indfmt)?.read(&mut reader, header.nnzero, integer)?;
+    check_structure(&header, &colptr, &rowind)?;
 
-            // For simplicity, assume single RHS vector
-            // In full implementation, would parse rhstyp, nrhs, nrhsix from line 5
-            let nrhs = 1; // Number of RHS vectors (should be parsed from header)
+    // A file can leave out the values of a matrix that is no pattern.
+    let values = if header.mxtype == HBMatrixType::Pattern || header.valcrd == 0 {
+        None
+    } else {
+        let format = Format::parse(&header.valfmt)?;
+        let count = header
+            .nnzero
+            .checked_mul(header.mxtype.reals())
+            .ok_or_else(|| IoError::FormatError("Invalid nnzero".to_string()))?;
+        Some(format.read(&mut reader, count, |field| format.parse_real(field))?)
+    };
 
-            if rhs_data.len() >= header.nrow * nrhs {
-                // Reshape into matrix: each column is an RHS vector
-                let mut rhsmatrix = Array2::zeros((header.nrow, nrhs));
-                for i in 0..header.nrow {
-                    for j in 0..nrhs {
-                        let idx = j * header.nrow + i; // Column-major ordering
-                        if idx < rhs_data.len() {
-                            rhsmatrix[[i, j]] = rhs_data[idx];
-                        }
-                    }
-                }
-                Some(rhsmatrix)
-            } else {
-                return Err(IoError::FormatError(format!(
-                    "Insufficient RHS data: expected at least {}, got {}",
-                    header.nrow * nrhs,
-                    rhs_data.len()
-                )));
-            }
-        } else {
-            None
-        }
+    // Starting guesses and solutions can follow them in the file.
+    let rhs = if rhs_type > 0 {
+        let format = Format::parse(&header.rhsfmt)?;
+        let count = header
+            .nrow
+            .checked_mul(rhs_type)
+            .ok_or_else(|| IoError::FormatError("Invalid nrhs".to_string()))?;
+        let data = format.read(&mut reader, count, |field| format.parse_real(field))?;
+        // One vector after the other
+        let transposed = Array2::from_shape_vec((rhs_type, header.nrow), data)
+            .map_err(|e| IoError::FormatError(e.to_string()))?;
+        Some(transposed.reversed_axes().as_standard_layout().into_owned())
     } else {
         None
     };
@@ -416,7 +368,53 @@ pub fn read_harwell_boeing<P: AsRef<Path>>(path: P) -> Result<HBSparseMatrix<f64
     })
 }
 
+fn check_structure(header: &HBHeader, colptr: &[usize], rowind: &[usize]) -> Result<()> {
+    let problem = if header.ncol.checked_add(1) != Some(colptr.len()) {
+        format!(
+            "{} column pointers for {} columns",
+            colptr.len(),
+            header.ncol
+        )
+    } else if rowind.len() != header.nnzero {
+        format!("{} row indices for {} entries", rowind.len(), header.nnzero)
+    } else if colptr.first() != Some(&0)
+        || colptr.last() != Some(&header.nnzero)
+        || colptr.windows(2).any(|pair| pair[0] > pair[1])
+    {
+        "The column pointers do not grow from zero to the number of entries".to_string()
+    } else if let Some(row) = rowind.iter().find(|&&row| row >= header.nrow) {
+        format!("The row index {row} of a matrix with {} rows", header.nrow)
+    } else {
+        return Ok(());
+    };
+    Err(IoError::FormatError(problem))
+}
+
+/// The format of the header if the numbers up to `largest` fit, or one where they do
+fn integer_format(text: &str, largest: usize) -> Format {
+    let width = largest.to_string().len();
+    Format::parse(text)
+        .ok()
+        .filter(|format| format.is_integer() && format!("{format}").len() <= 16)
+        .filter(|format| format.width() > width)
+        .unwrap_or_else(|| {
+            let width = (width + 1).max(10);
+            Format::integers(80 / width, width)
+        })
+}
+
+fn real_format(text: &str) -> Format {
+    Format::parse(text)
+        .ok()
+        .filter(|format| !format.is_integer() && format!("{format}").len() <= 20)
+        .unwrap_or_else(Format::exact_reals)
+}
+
 /// Write a Harwell-Boeing sparse matrix file
+///
+/// The formats are those of the header, and decide with how many digits the values are written;
+/// where one is missing or too narrow for the integers, a wide enough one takes its place. The
+/// numbers of lines in the file's header are counted anew.
 ///
 /// # Arguments
 ///
@@ -449,40 +447,58 @@ pub fn read_harwell_boeing<P: AsRef<Path>>(path: P) -> Result<HBSparseMatrix<f64
 /// ```
 #[allow(dead_code)]
 pub fn write_harwell_boeing<P: AsRef<Path>>(path: P, matrix: &HBSparseMatrix<f64>) -> Result<()> {
+    check_structure(&matrix.header, &matrix.colptr, &matrix.rowind)?;
+    let mut header = matrix.header.clone();
+    let invalid = |message: String| Err(IoError::FormatError(message));
+    let ptrfmt = integer_format(&header.ptrfmt, header.nnzero + 1);
+    let indfmt = integer_format(&header.indfmt, header.nrow);
+    header.ptrfmt = ptrfmt.to_string();
+    header.indfmt = indfmt.to_string();
+    header.ptrcrd = ptrfmt.lines(matrix.colptr.len());
+    header.indcrd = indfmt.lines(matrix.rowind.len());
+
+    let values = matrix.values.as_deref().unwrap_or_default();
+    let expected = header.nnzero * header.mxtype.reals();
+    if matrix.values.is_some() && values.len() != expected {
+        return invalid(format!("{} values instead of {expected}", values.len()));
+    }
+    let valfmt = real_format(&header.valfmt);
+    header.valcrd = valfmt.lines(values.len());
+    header.valfmt = if values.is_empty() {
+        String::new()
+    } else {
+        valfmt.to_string()
+    };
+
+    let rhsfmt = real_format(&header.rhsfmt);
+    let rhs = matrix.rhs.as_ref().filter(|rhs| !rhs.is_empty());
+    if let Some(rhs) = rhs {
+        if rhs.nrows() != header.nrow || header.mxtype.reals() == 2 {
+            return invalid(format!(
+                "Right-hand sides of the shape {:?} for a matrix {} with {} rows",
+                rhs.dim(),
+                header.mxtype,
+                header.nrow
+            ));
+        }
+    }
+    header.rhscrd = rhs.map_or(0, |rhs| rhsfmt.lines(rhs.len()));
+    header.rhsfmt = rhs.map_or_else(String::new, |_| rhsfmt.to_string());
+    header.totcrd = header.ptrcrd + header.indcrd + header.valcrd + header.rhscrd;
+
     let file = File::create(path).map_err(|e| IoError::FileError(e.to_string()))?;
     let mut writer = BufWriter::new(file);
-
-    // Write header
-    matrix.header.write_header(&mut writer)?;
-
-    // Write column pointers (convert to 1-based indexing)
-    let colptr_1based: Vec<usize> = matrix.colptr.iter().map(|&x| x + 1).collect();
-    write_integer_data(&mut writer, &colptr_1based, 8)?;
-
-    // Write row indices (convert to 1-based indexing)
-    let rowind_1based: Vec<usize> = matrix.rowind.iter().map(|&x| x + 1).collect();
-    write_integer_data(&mut writer, &rowind_1based, 8)?;
-
-    // Write values (if present)
-    if let Some(ref values) = matrix.values {
-        write_real_data(&mut writer, values, 16)?;
+    header.write_header(&mut writer)?;
+    if let Some(rhs) = rhs {
+        writeln!(writer, "{:<14}{:>14}{:>14}", "F", rhs.ncols(), 0)
+            .map_err(|e| IoError::FileError(e.to_string()))?;
     }
-
-    // Write right-hand side vectors if present
-    if let Some(ref rhsmatrix) = matrix.rhs {
-        if matrix.header.rhscrd > 0 && !matrix.header.rhsfmt.is_empty() {
-            // Convert RHS matrix to column-major vector format
-            let mut rhs_data = Vec::new();
-
-            for j in 0..rhsmatrix.ncols() {
-                for i in 0..rhsmatrix.nrows() {
-                    rhs_data.push(rhsmatrix[[i, j]]);
-                }
-            }
-
-            // Write RHS data using specified format
-            write_real_data(&mut writer, &rhs_data, 20)?; // 20-character field width
-        }
+    ptrfmt.write_integers(&mut writer, &matrix.colptr)?;
+    indfmt.write_integers(&mut writer, &matrix.rowind)?;
+    valfmt.write_reals(&mut writer, values)?;
+    if let Some(rhs) = rhs {
+        let data: Vec<f64> = rhs.t().iter().copied().collect();
+        rhsfmt.write_reals(&mut writer, &data)?;
     }
 
     writer
@@ -572,24 +588,13 @@ pub fn ccs_to_hb_with_rhs(
     let (nrow, ncol) = shape;
     let nnzero = rowind.len();
 
-    // Calculate RHS card count if RHS vectors are present
-    let rhscrd = if let Some(ref rhsmatrix) = rhs {
-        let total_rhs_elements = rhsmatrix.nrows() * rhsmatrix.ncols();
-        (total_rhs_elements + 3) / 4 // 4 reals per line
-    } else {
-        0
-    };
-
-    // Calculate header card counts (rough estimates)
-    let ptrcrd = ((ncol + 1) + 7) / 8; // 8 integers per line
-    let indcrd = (nnzero + 7) / 8; // 8 integers per line
-    let valcrd = if mxtype == HBMatrixType::Pattern {
-        0
-    } else {
-        (nnzero + 3) / 4 // 4 reals per line
-    };
-    let header_lines = if rhscrd > 0 { 5 } else { 4 }; // Include line 5 for RHS info if needed
-    let totcrd = header_lines + ptrcrd + indcrd + valcrd + rhscrd;
+    let integers = Format::integers(8, 10);
+    let reals = Format::exact_reals();
+    let rhscrd = rhs.as_ref().map_or(0, |rhs| reals.lines(rhs.len()));
+    let ptrcrd = integers.lines(ncol + 1);
+    let indcrd = integers.lines(nnzero);
+    let valcrd = reals.lines(nnzero * mxtype.reals());
+    let totcrd = ptrcrd + indcrd + valcrd + rhscrd;
 
     let header = HBHeader {
         title,
@@ -604,17 +609,17 @@ pub fn ccs_to_hb_with_rhs(
         ncol,
         nnzero,
         neltvl: 0,
-        ptrfmt: "(8I10)".to_string(),
-        indfmt: "(8I10)".to_string(),
-        valfmt: if mxtype == HBMatrixType::Pattern {
+        ptrfmt: integers.to_string(),
+        indfmt: integers.to_string(),
+        valfmt: if valcrd == 0 {
             String::new()
         } else {
-            "(4E20.12)".to_string()
+            reals.to_string()
         },
-        rhsfmt: if rhscrd > 0 {
-            "(4E20.12)".to_string()
-        } else {
+        rhsfmt: if rhscrd == 0 {
             String::new()
+        } else {
+            reals.to_string()
         },
     };
 
@@ -629,83 +634,6 @@ pub fn ccs_to_hb_with_rhs(
         },
         rhs,
     }
-}
-
-/// Read integer data from file
-#[allow(dead_code)]
-fn read_integer_data<R: BufRead>(
-    reader: &mut R,
-    num_lines: usize,
-    data: &mut Vec<usize>,
-) -> Result<()> {
-    for _ in 0..num_lines {
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .map_err(|e| IoError::FileError(e.to_string()))?;
-
-        // Parse integers from the line (assuming free format for simplicity)
-        for token in line.split_whitespace() {
-            if let Ok(value) = token.parse::<usize>() {
-                data.push(value);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Read real data from file
-#[allow(dead_code)]
-fn read_real_data<R: BufRead>(reader: &mut R, num_lines: usize, data: &mut Vec<f64>) -> Result<()> {
-    for _ in 0..num_lines {
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .map_err(|e| IoError::FileError(e.to_string()))?;
-
-        // Parse reals from the line (assuming free format for simplicity)
-        for token in line.split_whitespace() {
-            if let Ok(value) = token.parse::<f64>() {
-                data.push(value);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Write integer data to file
-#[allow(dead_code)]
-fn write_integer_data<W: Write>(writer: &mut W, data: &[usize], fieldwidth: usize) -> Result<()> {
-    const INTS_PER_LINE: usize = 8;
-
-    for chunk in data.chunks(INTS_PER_LINE) {
-        for (i, &value) in chunk.iter().enumerate() {
-            if i > 0 {
-                write!(writer, " ").map_err(|e| IoError::FileError(e.to_string()))?;
-            }
-            write!(writer, "{value:fieldwidth$}").map_err(|e| IoError::FileError(e.to_string()))?;
-        }
-        writeln!(writer).map_err(|e| IoError::FileError(e.to_string()))?;
-    }
-    Ok(())
-}
-
-/// Write real data to file
-#[allow(dead_code)]
-fn write_real_data<W: Write>(writer: &mut W, data: &[f64], fieldwidth: usize) -> Result<()> {
-    const REALS_PER_LINE: usize = 4;
-
-    for chunk in data.chunks(REALS_PER_LINE) {
-        for (i, &value) in chunk.iter().enumerate() {
-            if i > 0 {
-                write!(writer, " ").map_err(|e| IoError::FileError(e.to_string()))?;
-            }
-            write!(writer, "{value:fieldwidth$.6E}")
-                .map_err(|e| IoError::FileError(e.to_string()))?;
-        }
-        writeln!(writer).map_err(|e| IoError::FileError(e.to_string()))?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -824,5 +752,146 @@ mod tests {
         assert_eq!(header.nrow, 100);
         assert_eq!(header.ncol, 100);
         assert_eq!(header.nnzero, 500);
+    }
+
+    fn matrix(
+        mxtype: HBMatrixType,
+        values: Vec<f64>,
+        rhs: Option<Array2<f64>>,
+    ) -> HBSparseMatrix<f64> {
+        ccs_to_hb_with_rhs(
+            &Array1::from(vec![0, 2, 2, 3, 5]),
+            &Array1::from(vec![0, 4, 1, 2, 3]),
+            &Array1::from(values),
+            (5, 4),
+            "A title".to_string(),
+            "KEY".to_string(),
+            mxtype,
+            rhs,
+        )
+    }
+
+    /// Every bit of the values is the same after writing and reading.
+    #[test]
+    fn test_written_files_are_read() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let path = directory.path().join("matrix.hb");
+        let values = vec![
+            1.0 / 3.0,
+            -2.2250738585072014e-308,
+            1.7976931348623157e308,
+            0.0,
+            -5e-324,
+        ];
+        let rhs = Array2::from_shape_fn((5, 3), |(i, j)| (i as f64 + 0.1).powi(j as i32 - 1));
+        for rhs in [None, Some(rhs)] {
+            let original = matrix(HBMatrixType::RealUnsymmetric, values.clone(), rhs);
+            write_harwell_boeing(&path, &original).expect("written");
+            let found = read_harwell_boeing(&path).expect("read");
+            assert_eq!(found.colptr, original.colptr);
+            assert_eq!(found.rowind, original.rowind);
+            assert_eq!(found.values, original.values);
+            assert_eq!(found.rhs, original.rhs);
+            assert_eq!(
+                format!("{:?}", found.header),
+                format!("{:?}", original.header)
+            );
+            let text = std::fs::read_to_string(&path).expect("text");
+            let header = if original.rhs.is_some() { 5 } else { 4 };
+            assert_eq!(text.lines().count(), header + found.header.totcrd);
+        }
+        let pattern = matrix(HBMatrixType::Pattern, Vec::new(), None);
+        write_harwell_boeing(&path, &pattern).expect("written");
+        let found = read_harwell_boeing(&path).expect("read");
+        assert!(found.values.is_none() && found.rowind == pattern.rowind);
+
+        let parts: Vec<f64> = (0..10).map(f64::from).collect();
+        let complex = matrix(HBMatrixType::ComplexUnsymmetric, parts.clone(), None);
+        write_harwell_boeing(&path, &complex).expect("written");
+        assert_eq!(
+            read_harwell_boeing(&path).expect("read").values,
+            Some(parts)
+        );
+
+        let skew = matrix(HBMatrixType::RealSkewSymmetric, values.clone(), None);
+        write_harwell_boeing(&path, &skew).expect("written");
+        let found = read_harwell_boeing(&path).expect("read").header.mxtype;
+        assert_eq!(found, HBMatrixType::RealSkewSymmetric);
+
+        let mut narrow = matrix(
+            HBMatrixType::RealUnsymmetric,
+            vec![1.5, -2.0, 0.25, 3.0, 4.0],
+            None,
+        );
+        narrow.header.ptrfmt = "(40I1)".to_string();
+        narrow.header.valfmt = "(1P,2D12.3)".to_string();
+        write_harwell_boeing(&path, &narrow).expect("written");
+        let text = std::fs::read_to_string(&path).expect("text");
+        assert!(text.contains("\n   1.500D+00  -2.000D+00\n"), "{text}");
+        assert_eq!(
+            read_harwell_boeing(&path).expect("read").values,
+            narrow.values
+        );
+
+        let mut wrong = matrix(HBMatrixType::RealUnsymmetric, values, None);
+        wrong.rowind[1] = 5;
+        assert!(write_harwell_boeing(&path, &wrong).is_err());
+    }
+
+    /// A file as Fortran programs write it, without spaces between the fields
+    #[test]
+    fn test_fixed_width_fields() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let path = directory.path().join("fortran.rsa");
+        let counts = |n: &[usize]| n.iter().map(|n| format!("{n:>14}")).collect::<String>();
+        let text = [
+            format!("{:<72}{:<8}", "SYMMETRIC MATRIX, WITH SPACES", "MY KEY"),
+            counts(&[6, 1, 1, 2, 1]),
+            format!("RSA{:11}{}", "", counts(&[3, 3, 4, 0])),
+            format!("{:<16}{:<16}{:<20}{:<20}", "(3I3)", "(4I3)", "(1P,2D11.4)", "(4F8.3)"),
+            format!("F{:13}{}", "", counts(&[1, 0])),
+            "  1  3  4\n  5".to_string(),
+            "  1  3  2  3".to_string(),
+            " 1.5000D+00-2.5000D-01\n 1.0000+100 2.50E+00".to_string(),
+            "   1.000    2000  -0.125\n".to_string(),
+        ]
+        .join("\n");
+        std::fs::write(&path, &text).expect("written");
+        let found = read_harwell_boeing(&path).expect("read");
+        assert_eq!(found.header.title, "SYMMETRIC MATRIX, WITH SPACES");
+        assert_eq!(found.header.key, "MY KEY");
+        assert_eq!(found.colptr, [0, 2, 3, 4]);
+        assert_eq!(found.rowind, [0, 2, 1, 2]);
+        assert_eq!(found.values, Some(vec![1.5, -0.25, 1e100, 2.5]));
+        let rhs = found.rhs.expect("a right-hand side");
+        assert_eq!(rhs.iter().copied().collect::<Vec<_>>(), [1.0, 2.0, -0.125]);
+
+        let cut = text.len() - 40;
+        std::fs::write(&path, &text[..cut]).expect("written");
+        assert!(read_harwell_boeing(&path).is_err());
+    }
+
+    #[test]
+    fn test_fortran_formats() {
+        for (text, normal) in [
+            ("(16I5)", "(16I5)"),
+            ("(1P,5E15.8)", "(1P,5E15.8)"),
+            ("(1p5d16.8)", "(1P,5D16.8)"),
+            ("( 10F7.1 )", "(10F7.1)"),
+            ("(3E25.16E3)", "(3E25.16)"),
+            ("(4(G20.10))", "(4G20.10)"),
+            ("(I8)", "(1I8)"),
+        ] {
+            assert_eq!(Format::parse(text).expect(text).to_string(), normal);
+        }
+        for text in ["", "16I5", "(A8)", "(0I5)", "(4I5,F3.1)", "(5E)"] {
+            assert!(Format::parse(text).is_err(), "{text}");
+        }
+        // Without a point, the last digits are decimals; the scale factor divides then, too.
+        let format = Format::parse("(2P,4F8.3)").expect("a format");
+        assert_eq!(format.parse_real("12345"), Some(0.12345));
+        assert_eq!(format.parse_real("1.5-3"), Some(0.0015));
+        assert_eq!(format.parse_real("-7.D2"), Some(-700.0));
+        assert_eq!(format.parse_real("x"), None);
     }
 }
