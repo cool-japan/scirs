@@ -1,5 +1,6 @@
 //! Value-based reinforcement learning algorithms
 
+use crate::continual::stack::{self, Stepper, Tensors};
 use crate::error::{NeuralError, Result};
 use crate::layers::{Dense, Layer};
 use crate::reinforcement::{ExperienceBatch, LossInfo};
@@ -8,14 +9,14 @@ use scirs2_core::random::rng;
 
 /// Value function network (V(s))
 pub struct ValueNetwork {
-    layers: Vec<Box<dyn Layer<f32>>>,
+    layers: Vec<Box<dyn Layer<f32> + Send + Sync>>,
     output_dim: usize,
 }
 
 impl ValueNetwork {
     /// Create a new value network
     pub fn new(input_dim: usize, output_dim: usize, hidden_sizes: Vec<usize>) -> Result<Self> {
-        let mut layers: Vec<Box<dyn Layer<f32>>> = Vec::new();
+        let mut layers: Vec<Box<dyn Layer<f32> + Send + Sync>> = Vec::new();
         let mut current_dim = input_dim;
         for hidden_size in &hidden_sizes {
             layers.push(Box::new(Dense::new(
@@ -56,6 +57,86 @@ impl ValueNetwork {
     pub fn predict_batch(&self, states: &ArrayView2<f32>) -> Result<Array1<f32>> {
         let output = self.forward(states)?;
         Ok(output.column(0).to_owned())
+    }
+
+    /// Mean of `(V(x) - target)²` and its gradient for the parameters
+    pub(crate) fn squared_error(
+        &self,
+        inputs: &ArrayView2<f32>,
+        targets: &[f32],
+    ) -> Result<(f32, Tensors)> {
+        if inputs.nrows() != targets.len() || targets.is_empty() {
+            return Err(NeuralError::ShapeMismatch(format!(
+                "{} inputs with {} targets",
+                inputs.nrows(),
+                targets.len()
+            )));
+        }
+        let trace = stack::forward(&self.layers, inputs.to_owned().into_dyn())?;
+        let n = targets.len() as f32;
+        let mut grad = ArrayD::zeros(trace.output.raw_dim());
+        let mut loss = 0.0;
+        for (i, target) in targets.iter().enumerate() {
+            let error = trace.output[[i, 0]] - target;
+            loss += error * error / n;
+            grad[[i, 0]] = 2.0 * error / n;
+        }
+        let (gradients, _) = stack::backward(&self.layers, &trace, grad)?;
+        Ok((loss, gradients))
+    }
+
+    /// One step to smaller squared errors; the result is the mean error before it
+    pub(crate) fn fit_step(
+        &mut self,
+        inputs: &ArrayView2<f32>,
+        targets: &[f32],
+        stepper: &mut Stepper,
+    ) -> Result<f32> {
+        let (loss, gradients) = self.squared_error(inputs, targets)?;
+        let mut params = stack::parameters(&self.layers);
+        stepper.step(&mut params, &gradients);
+        stack::set_parameters(&mut self.layers, &params)?;
+        Ok(loss)
+    }
+
+    /// Adam for the parameters of this network
+    pub(crate) fn stepper(&self, rate: f32) -> Stepper {
+        Stepper::adam(rate, &stack::parameters(&self.layers))
+    }
+
+    /// Values of the inputs and their gradients with respect to the inputs
+    pub(crate) fn input_gradient(
+        &self,
+        inputs: &ArrayView2<f32>,
+    ) -> Result<(Vec<f32>, Array2<f32>)> {
+        let trace = stack::forward(&self.layers, inputs.to_owned().into_dyn())?;
+        let mut ones = ArrayD::zeros(trace.output.raw_dim());
+        for i in 0..inputs.nrows() {
+            ones[[i, 0]] = 1.0;
+        }
+        let (_, grad) = stack::backward(&self.layers, &trace, ones)?;
+        let grad = grad
+            .into_dimensionality::<Ix2>()
+            .map_err(|e| NeuralError::InvalidArgument(format!("value gradient: {e}")))?;
+        let values = (0..inputs.nrows()).map(|i| trace.output[[i, 0]]).collect();
+        Ok((values, grad))
+    }
+
+    pub(crate) fn duplicate(&self) -> Result<Self> {
+        Ok(Self {
+            layers: stack::copy_layers(&self.layers)?,
+            output_dim: self.output_dim,
+        })
+    }
+
+    /// Move the parameters towards those of another network: `θ ← (1 - τ) θ + τ θ'`
+    pub(crate) fn follow(&mut self, other: &Self, tau: f32) -> Result<()> {
+        let params = stack::mix(
+            &stack::parameters(&self.layers),
+            &stack::parameters(&other.layers),
+            tau,
+        );
+        stack::set_parameters(&mut self.layers, &params)
     }
 
     /// Output dimensionality
@@ -111,14 +192,14 @@ impl ValueNetwork {
 
 /// Action-value network Q(s, a)
 pub struct QNetwork {
-    layers: Vec<Box<dyn Layer<f32>>>,
+    layers: Vec<Box<dyn Layer<f32> + Send + Sync>>,
     state_dim: usize,
     action_dim: usize,
     dueling: bool,
     /// Advantage head layers (only in dueling mode)
-    advantage_layers: Vec<Box<dyn Layer<f32>>>,
+    advantage_layers: Vec<Box<dyn Layer<f32> + Send + Sync>>,
     /// Value head layers (only in dueling mode)
-    value_layers: Vec<Box<dyn Layer<f32>>>,
+    value_layers: Vec<Box<dyn Layer<f32> + Send + Sync>>,
 }
 
 impl QNetwork {
@@ -129,7 +210,7 @@ impl QNetwork {
         hidden_sizes: Vec<usize>,
         dueling: bool,
     ) -> Result<Self> {
-        let mut layers: Vec<Box<dyn Layer<f32>>> = Vec::new();
+        let mut layers: Vec<Box<dyn Layer<f32> + Send + Sync>> = Vec::new();
         let mut current_dim = state_dim;
 
         // All hidden layers except the last go into the shared trunk
@@ -149,8 +230,8 @@ impl QNetwork {
             current_dim = h;
         }
 
-        let mut advantage_layers: Vec<Box<dyn Layer<f32>>> = Vec::new();
-        let mut value_layers: Vec<Box<dyn Layer<f32>>> = Vec::new();
+        let mut advantage_layers: Vec<Box<dyn Layer<f32> + Send + Sync>> = Vec::new();
+        let mut value_layers: Vec<Box<dyn Layer<f32> + Send + Sync>> = Vec::new();
 
         if dueling {
             let last_hidden = hidden_sizes.last().copied().unwrap_or(64);

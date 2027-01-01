@@ -10,12 +10,13 @@ mod learner;
 mod meta;
 mod multi_task;
 pub mod shared_backbone;
-mod stack;
+pub(crate) mod stack;
 
 pub use advanced_continual_learning::{
     LateralConnection, LearningWithoutForgetting, LwFConfig, PackNet, PackNetConfig,
     ProgressiveConfig, ProgressiveNeuralNetwork, TaskColumn, TaskMask,
 };
+pub(crate) use elastic_weight_consolidation::as_matrix;
 pub use elastic_weight_consolidation::{EWCConfig, EWC};
 pub use learner::ContinualLearner;
 pub use meta::MetaContinualLearner;

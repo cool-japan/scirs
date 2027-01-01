@@ -11,22 +11,6 @@ use scirs2_core::ndarray::IxDyn;
 use scirs2_core::random::rng;
 use std::collections::HashMap;
 
-/// Copies of dense layers, the only ones in this module
-fn copy_layers(layers: &stack::Layers) -> Result<Vec<Box<dyn Layer<f32> + Send + Sync>>> {
-    layers
-        .iter()
-        .map(|layer| {
-            let dense = layer.as_any().downcast_ref::<Dense<f32>>().ok_or_else(|| {
-                NeuralError::InvalidArchitecture(format!(
-                    "A layer of type {} cannot be copied",
-                    layer.layer_type()
-                ))
-            })?;
-            Ok(Box::new(dense.clone()) as Box<dyn Layer<f32> + Send + Sync>)
-        })
-        .collect()
-}
-
 /// Shared backbone network for multi-task learning
 pub struct SharedBackbone {
     /// Layers of the shared backbone
@@ -388,7 +372,7 @@ impl MultiTaskArchitecture {
         for (name, head) in &self.task_heads {
             let copy = TaskSpecificHead {
                 task_name: head.task_name.clone(),
-                layers: copy_layers(&head.layers)?,
+                layers: stack::copy_layers(&head.layers)?,
                 input_dim: head.input_dim,
                 output_dim: head.output_dim,
                 task_type: head.task_type.clone(),
@@ -397,7 +381,7 @@ impl MultiTaskArchitecture {
         }
         Ok(Self {
             shared_backbone: SharedBackbone {
-                layers: copy_layers(&self.shared_backbone.layers)?,
+                layers: stack::copy_layers(&self.shared_backbone.layers)?,
                 input_dim: self.shared_backbone.input_dim,
                 output_dim: self.shared_backbone.output_dim,
             },

@@ -86,7 +86,7 @@ struct Anchor {
 }
 
 /// The tensor as a matrix: the first axis and all others; a vector is a row
-pub(super) fn as_matrix(tensor: ArrayD<f32>) -> Array2<f32> {
+pub(crate) fn as_matrix(tensor: ArrayD<f32>) -> Array2<f32> {
     let (rows, cols) = match tensor.shape() {
         [] => (1, 1),
         [n] => (1, *n),

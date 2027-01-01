@@ -1,7 +1,7 @@
 //! Parameters, gradients and optimizer steps of a stack of layers
 
 use crate::error::{NeuralError, Result};
-use crate::layers::Layer;
+use crate::layers::{Dense, Layer};
 use scirs2_core::ndarray::prelude::*;
 use scirs2_core::random::seq::SliceRandom;
 use scirs2_core::random::{rngs::StdRng, SeedableRng};
@@ -45,6 +45,22 @@ pub(crate) fn backward(
         gradients.push(layer.gradients());
     }
     Ok((gradients.into_iter().rev().flatten().collect(), grad))
+}
+
+/// Copies of dense layers, the only ones that can be copied
+pub(crate) fn copy_layers(layers: &Layers) -> Result<Vec<Box<dyn Layer<f32> + Send + Sync>>> {
+    layers
+        .iter()
+        .map(|layer| {
+            let dense = layer.as_any().downcast_ref::<Dense<f32>>().ok_or_else(|| {
+                NeuralError::InvalidArchitecture(format!(
+                    "A layer of type {} cannot be copied",
+                    layer.layer_type()
+                ))
+            })?;
+            Ok(Box::new(dense.clone()) as Box<dyn Layer<f32> + Send + Sync>)
+        })
+        .collect()
 }
 
 pub(crate) fn parameters(layers: &Layers) -> Tensors {
@@ -237,6 +253,44 @@ pub(crate) fn distillation(
     Ok((loss * temperature * temperature / n, grad.into_dyn()))
 }
 
+/// Solution of `A x = b` for a symmetric positive definite `A` by conjugate gradients (Hestenes
+/// and Stiefel, 1952), and `x·b = xᵀ A x`
+///
+/// Stops when `|b - A x|² < tolerance`, or after `iterations` products.
+pub(crate) fn conjugate_gradient(
+    product: impl Fn(&Tensors) -> Result<Tensors>,
+    b: &Tensors,
+    iterations: usize,
+    tolerance: f64,
+) -> Result<(Tensors, f64)> {
+    let mut x: Tensors = b.iter().map(|b| ArrayD::zeros(b.raw_dim())).collect();
+    let mut residual = b.clone();
+    let mut direction = b.clone();
+    let mut square = dot(b, b);
+    for _ in 0..iterations {
+        if square < tolerance || square == 0.0 {
+            break;
+        }
+        let image = product(&direction)?;
+        let curvature = dot(&direction, &image);
+        if !curvature.is_finite() || curvature <= 0.0 {
+            break;
+        }
+        let step = square / curvature;
+        add_scaled(&mut x, step as f32, &direction);
+        add_scaled(&mut residual, -step as f32, &image);
+        let next = dot(&residual, &residual);
+        let keep = (next / square) as f32;
+        for (d, r) in direction.iter_mut().zip(&residual) {
+            d.zip_mut_with(r, |d, r| *d = keep * *d + r);
+        }
+        square = next;
+    }
+    // The errors of conjugate gradients that stop early are orthogonal to A x.
+    let energy = dot(&x, b);
+    Ok((x, energy))
+}
+
 /// Adam (Kingma and Ba, 2015) with its usual constants, or plain gradient descent
 pub(crate) struct Stepper {
     rate: f32,
@@ -299,6 +353,14 @@ pub(crate) fn add_scaled(sum: &mut [ArrayD<f32>], factor: f32, other: &[ArrayD<f
     }
 }
 
+/// `(1 - share) a + share b`
+pub(crate) fn mix(a: &[ArrayD<f32>], b: &[ArrayD<f32>], share: f32) -> Tensors {
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| a * (1.0 - share) + b * share)
+        .collect()
+}
+
 pub(crate) fn dot(a: &[ArrayD<f32>], b: &[ArrayD<f32>]) -> f64 {
     a.iter()
         .zip(b)
@@ -321,7 +383,6 @@ pub(crate) fn seeded(seed: u64) -> StdRng {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::layers::Dense;
 
     pub(crate) fn classifier(sizes: &[usize], seed: u64) -> Vec<Box<dyn Layer<f32> + Send + Sync>> {
         let mut rng = seeded(seed);
