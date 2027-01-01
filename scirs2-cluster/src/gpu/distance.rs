@@ -1,15 +1,14 @@
-//! GPU-accelerated distance computations
+//! Distance matrices with the interface of a device computation
 //!
-//! This module provides GPU-accelerated distance matrix computations and
-//! various distance metrics optimized for GPU hardware.
+//! No device runtime is part of this crate: everything here is computed on the CPU, in tiles.
 
 use crate::error::{ClusteringError, Result};
 use scirs2_core::ndarray::{Array2, ArrayView1, ArrayView2};
 use scirs2_core::numeric::{Float, FromPrimitive};
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
 
-use super::core::{GpuConfig, GpuContext};
-use super::memory::{GpuMemoryManager, MemoryTransfer};
+use super::core::{GpuBackend, GpuConfig, GpuContext, GpuDevice};
 
 /// Distance metrics supported by GPU acceleration
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -50,74 +49,72 @@ impl std::fmt::Display for DistanceMetric {
     }
 }
 
-/// Enhanced GPU distance matrix for fast nearest neighbor computations
+/// Distance matrices and nearest neighbors, computed on the CPU
 #[derive(Debug)]
 pub struct GpuDistanceMatrix<F: Float> {
     /// GPU context
     context: GpuContext,
     /// Distance metric
     metric: DistanceMetric,
-    /// Pre-loaded GPU data
+    /// Copy of the data of `preload_data`
     gpu_data: Option<GpuArray<F>>,
     /// Tile size for blocked computations
     tile_size: usize,
-    /// Whether to use shared memory optimization
-    use_shared_memory: bool,
-    /// Memory manager
-    memory_manager: GpuMemoryManager,
 }
 
-/// GPU array abstraction.
+/// A two-dimensional array with the interface of a device array.
 ///
-/// When a native device runtime is bound, `device_ptr` addresses real device
-/// memory. In CPU-fallback builds (the default), the array additionally retains
-/// the host-side buffer so that round-trips (`copy_from_host` / `copy_to_host`)
-/// preserve the real data instead of fabricating zeros. This keeps every
-/// downstream computation (tiled distance assembly, etc.) numerically correct.
+/// The data stay in host memory, since no device runtime is part of this crate.
 #[derive(Debug)]
 pub struct GpuArray<F: Float> {
-    /// Device pointer
-    device_ptr: usize,
     /// Array shape (rows, cols)
     shape: [usize; 2],
-    /// Data type size in bytes
-    element_size: usize,
-    /// Whether data is currently on device
-    on_device: bool,
-    /// Host-resident copy of the data (authoritative in CPU-fallback builds)
+    /// The data, once they are copied
     host_data: Option<Array2<F>>,
-    _phantom: std::marker::PhantomData<F>,
 }
 
 impl<F: Float + FromPrimitive + Send + Sync> GpuDistanceMatrix<F> {
-    /// Create new GPU distance matrix
+    /// Create a new distance computation
+    ///
+    /// `tile_size` is the number of rows and columns of the blocks in which a matrix is computed.
+    /// An error if `gpu_config` asks for a device and does not allow the CPU instead of it, and
+    /// for a Minkowski exponent which is not positive.
     pub fn new(
         gpu_config: GpuConfig,
         metric: DistanceMetric,
         tile_size: Option<usize>,
     ) -> Result<Self> {
-        let device = Self::detect_gpu_device(&gpu_config)?;
-        let context = GpuContext::new(device, gpu_config)?;
-
-        let optimal_tile_size =
-            tile_size.unwrap_or_else(|| Self::calculate_optimal_tile_size(&context));
-
-        let memory_manager = GpuMemoryManager::new(256, 100);
-
+        if let DistanceMetric::Minkowski(p) = metric {
+            if p.is_nan() || p <= 0.0 {
+                return Err(ClusteringError::InvalidInput(format!(
+                    "the exponent of the Minkowski distance must be positive, got {p}"
+                )));
+            }
+        }
+        if tile_size == Some(0) {
+            return Err(ClusteringError::InvalidInput(
+                "the tile size must be positive".to_string(),
+            ));
+        }
+        if gpu_config.preferred_backend != GpuBackend::CpuFallback && !gpu_config.auto_fallback {
+            return Err(ClusteringError::ComputationError(format!(
+                "no {} device: scirs2-cluster contains no device runtime",
+                gpu_config.preferred_backend
+            )));
+        }
         Ok(Self {
-            context,
+            context: GpuContext::new(GpuDevice::host(), gpu_config)?,
             metric,
             gpu_data: None,
-            tile_size: optimal_tile_size,
-            use_shared_memory: true,
-            memory_manager,
+            tile_size: tile_size.unwrap_or(256),
         })
     }
 
-    /// Preload data to GPU for repeated distance computations
+    /// Keep a copy of the data for a device
+    ///
+    /// The computations on the CPU do not need it. They always use the data of their arguments.
     pub fn preload_data(&mut self, data: ArrayView2<F>) -> Result<()> {
-        let shape = [data.nrows(), data.ncols()];
-        let mut gpu_data = GpuArray::allocate(shape)?;
+        let mut gpu_data = GpuArray::allocate([data.nrows(), data.ncols()])?;
         gpu_data.copy_from_host(data)?;
         self.gpu_data = Some(gpu_data);
         Ok(())
@@ -125,39 +122,7 @@ impl<F: Float + FromPrimitive + Send + Sync> GpuDistanceMatrix<F> {
 
     /// Compute full distance matrix
     pub fn compute_distance_matrix(&mut self, data: ArrayView2<F>) -> Result<Array2<F>> {
-        let n_samples = data.nrows();
-        let mut result = Array2::zeros((n_samples, n_samples));
-
-        if !self.context.is_gpu_accelerated() {
-            // CPU fallback
-            return self.compute_distance_matrix_cpu(data);
-        }
-
-        // Use preloaded data if available
-        if self.gpu_data.is_none() {
-            self.preload_data(data)?;
-        }
-
-        // GPU computation with tiling
-        for i in (0..n_samples).step_by(self.tile_size) {
-            for j in (0..n_samples).step_by(self.tile_size) {
-                let i_end = (i + self.tile_size).min(n_samples);
-                let j_end = (j + self.tile_size).min(n_samples);
-
-                let tile_result = self.compute_distance_tile(i, i_end, j, j_end)?;
-
-                // Copy results back to host
-                for (ii, row) in tile_result.rows().into_iter().enumerate() {
-                    for (jj, &val) in row.iter().enumerate() {
-                        if i + ii < n_samples && j + jj < n_samples {
-                            result[[i + ii, j + jj]] = val;
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(result)
+        self.compute_distance_matrix_cpu(data)
     }
 
     /// Compute distances from points to centroids
@@ -166,36 +131,27 @@ impl<F: Float + FromPrimitive + Send + Sync> GpuDistanceMatrix<F> {
         data: ArrayView2<F>,
         centroids: ArrayView2<F>,
     ) -> Result<Array2<F>> {
-        let n_samples = data.nrows();
-        let n_centroids = centroids.nrows();
+        let (n_samples, n_centroids) = (data.nrows(), centroids.nrows());
         let mut result = Array2::zeros((n_samples, n_centroids));
-
-        if !self.context.is_gpu_accelerated() {
-            return self.compute_distances_to_centroids_cpu(data, centroids);
-        }
-
-        // GPU implementation
-        for i in (0..n_samples).step_by(self.tile_size) {
-            let i_end = (i + self.tile_size).min(n_samples);
-
-            for j in (0..n_centroids).step_by(self.tile_size) {
-                let j_end = (j + self.tile_size).min(n_centroids);
-
-                let tile_result =
-                    self.compute_centroid_distance_tile(data, centroids, i, i_end, j, j_end)?;
-
-                // Copy results
-                for (ii, row) in tile_result.rows().into_iter().enumerate() {
-                    for (jj, &val) in row.iter().enumerate() {
-                        if i + ii < n_samples && j + jj < n_centroids {
-                            result[[i + ii, j + jj]] = val;
-                        }
+        for rows in self.tiles(0, n_samples) {
+            for columns in self.tiles(0, n_centroids) {
+                for i in rows.clone() {
+                    for j in columns.clone() {
+                        result[[i, j]] =
+                            self.compute_single_distance(data.row(i), centroids.row(j))?;
                     }
                 }
             }
         }
-
         Ok(result)
+    }
+
+    /// The blocks of `start..end`
+    fn tiles(&self, start: usize, end: usize) -> impl Iterator<Item = Range<usize>> {
+        let size = self.tile_size;
+        (start..end)
+            .step_by(size)
+            .map(move |first| first..first.saturating_add(size).min(end))
     }
 
     /// Find k nearest neighbors
@@ -299,6 +255,11 @@ impl<F: Float + FromPrimitive + Send + Sync> GpuDistanceMatrix<F> {
                 .zip(point2.iter())
                 .map(|(&a, &b)| (a - b).abs())
                 .fold(F::zero(), |acc, x| if x > acc { x } else { acc }),
+            DistanceMetric::Minkowski(p) if p.is_infinite() => point1
+                .iter()
+                .zip(point2.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(F::zero(), |acc, x| if x > acc { x } else { acc }),
             DistanceMetric::Minkowski(p) => {
                 let p_f = F::from(p).unwrap_or(F::one());
                 let sum: F = point1
@@ -323,159 +284,35 @@ impl<F: Float + FromPrimitive + Send + Sync> GpuDistanceMatrix<F> {
         Ok(distance)
     }
 
-    /// CPU fallback for distance matrix computation
+    /// Compute full distance matrix on the CPU
     pub fn compute_distance_matrix_cpu(&self, data: ArrayView2<F>) -> Result<Array2<F>> {
         let n_samples = data.nrows();
         let mut result = Array2::zeros((n_samples, n_samples));
-
-        for i in 0..n_samples {
-            for j in i..n_samples {
-                let distance = self.compute_single_distance(data.row(i), data.row(j))?;
-                result[[i, j]] = distance;
-                result[[j, i]] = distance;
+        for rows in self.tiles(0, n_samples) {
+            for columns in self.tiles(rows.start, n_samples) {
+                for i in rows.clone() {
+                    for j in columns.start.max(i)..columns.end {
+                        let distance = self.compute_single_distance(data.row(i), data.row(j))?;
+                        result[[i, j]] = distance;
+                        result[[j, i]] = distance;
+                    }
+                }
             }
         }
-
         Ok(result)
-    }
-
-    /// CPU fallback for centroid distances
-    fn compute_distances_to_centroids_cpu(
-        &self,
-        data: ArrayView2<F>,
-        centroids: ArrayView2<F>,
-    ) -> Result<Array2<F>> {
-        let n_samples = data.nrows();
-        let n_centroids = centroids.nrows();
-        let mut result = Array2::zeros((n_samples, n_centroids));
-
-        for i in 0..n_samples {
-            for j in 0..n_centroids {
-                let distance = self.compute_single_distance(data.row(i), centroids.row(j))?;
-                result[[i, j]] = distance;
-            }
-        }
-
-        Ok(result)
-    }
-
-    /// Compute the distance sub-matrix for a tile `[i_start, i_end) x [j_start, j_end)`.
-    ///
-    /// A native GPU backend would launch a tiled kernel here. Since this build ships
-    /// without a bound device runtime, we compute the tile on the CPU using the exact
-    /// same metric as [`Self::compute_single_distance`]. This returns real pairwise
-    /// distances for the requested block instead of a fabricated empty array, so the
-    /// assembled distance matrix is mathematically correct on every backend.
-    fn compute_distance_tile(
-        &self,
-        i_start: usize,
-        i_end: usize,
-        j_start: usize,
-        j_end: usize,
-    ) -> Result<Array2<F>> {
-        let data = self.gpu_data.as_ref().ok_or_else(|| {
-            ClusteringError::ComputationError(
-                "Distance tile requested before data was loaded to the device".to_string(),
-            )
-        })?;
-        let host = data.copy_to_host()?;
-
-        let n_rows = i_end.saturating_sub(i_start);
-        let n_cols = j_end.saturating_sub(j_start);
-        let mut tile = Array2::zeros((n_rows, n_cols));
-
-        for (ti, i) in (i_start..i_end).enumerate() {
-            for (tj, j) in (j_start..j_end).enumerate() {
-                tile[[ti, tj]] = self.compute_single_distance(host.row(i), host.row(j))?;
-            }
-        }
-
-        Ok(tile)
-    }
-
-    /// Compute the point-to-centroid distance sub-matrix for a tile.
-    ///
-    /// CPU computation of the real block of distances between samples
-    /// `[i_start, i_end)` and centroids `[j_start, j_end)`, using the configured
-    /// metric. Replaces the previous empty-array stub that silently zeroed the
-    /// centroid distance matrix.
-    fn compute_centroid_distance_tile(
-        &self,
-        data: ArrayView2<F>,
-        centroids: ArrayView2<F>,
-        i_start: usize,
-        i_end: usize,
-        j_start: usize,
-        j_end: usize,
-    ) -> Result<Array2<F>> {
-        let n_rows = i_end.saturating_sub(i_start);
-        let n_cols = j_end.saturating_sub(j_start);
-        let mut tile = Array2::zeros((n_rows, n_cols));
-
-        for (ti, i) in (i_start..i_end).enumerate() {
-            for (tj, j) in (j_start..j_end).enumerate() {
-                tile[[ti, tj]] = self.compute_single_distance(data.row(i), centroids.row(j))?;
-            }
-        }
-
-        Ok(tile)
-    }
-
-    /// Detect available GPU device
-    fn detect_gpu_device(config: &GpuConfig) -> Result<super::core::GpuDevice> {
-        // Stub implementation - would detect actual GPU devices
-        Ok(super::core::GpuDevice::new(
-            0,
-            "Stub GPU".to_string(),
-            8_000_000_000,
-            6_000_000_000,
-            "1.0".to_string(),
-            1024,
-            config.preferred_backend,
-            true,
-        ))
-    }
-
-    /// Calculate optimal tile size based on GPU capabilities
-    fn calculate_optimal_tile_size(context: &GpuContext) -> usize {
-        // Calculate based on available memory and compute units
-        let (total_memory, available_memory) = context.memory_info();
-        let compute_units = context.device.compute_units as usize;
-
-        // Simple heuristic: balance memory usage and parallelism
-        let memory_based = (available_memory / (8 * std::mem::size_of::<F>())).min(1024);
-        let compute_based = (compute_units * 32).min(512);
-
-        memory_based.min(compute_based).max(32)
     }
 }
 
 impl<F: Float> GpuArray<F> {
-    /// Allocate GPU array
+    /// An array of this shape without data
     pub fn allocate(shape: [usize; 2]) -> Result<Self> {
-        let element_size = std::mem::size_of::<F>();
-        let _total_size = shape[0] * shape[1] * element_size;
-
-        // In a native-device build this would request real device memory; in the
-        // CPU-fallback build the host buffer (populated by `copy_from_host`) is
-        // authoritative, so the pointer is only a placeholder handle.
-        let device_ptr = 0x2000_0000;
-
         Ok(Self {
-            device_ptr,
             shape,
-            element_size,
-            on_device: false,
             host_data: None,
-            _phantom: std::marker::PhantomData,
         })
     }
 
-    /// Copy data from host to device.
-    ///
-    /// Retains a host-resident copy of the real data so it can be read back
-    /// faithfully on CPU-fallback backends. A native backend would additionally
-    /// issue the host-to-device transfer here.
+    /// Copy data into the array.
     pub fn copy_from_host(&mut self, data: ArrayView2<F>) -> Result<()> {
         if data.nrows() != self.shape[0] || data.ncols() != self.shape[1] {
             return Err(ClusteringError::InvalidInput(format!(
@@ -485,14 +322,10 @@ impl<F: Float> GpuArray<F> {
             )));
         }
         self.host_data = Some(data.to_owned());
-        self.on_device = true;
         Ok(())
     }
 
-    /// Copy data from device to host.
-    ///
-    /// Returns the real data previously uploaded with [`Self::copy_from_host`].
-    /// Errors honestly if nothing was uploaded rather than fabricating zeros.
+    /// The data of [`Self::copy_from_host`], or an error if there are none
     pub fn copy_to_host(&self) -> Result<Array2<F>> {
         self.host_data.clone().ok_or_else(|| {
             ClusteringError::ComputationError(
@@ -506,9 +339,9 @@ impl<F: Float> GpuArray<F> {
         self.shape
     }
 
-    /// Check if data is on device
+    /// Check if the array has data (in host memory, as all arrays here)
     pub fn is_on_device(&self) -> bool {
-        self.on_device
+        self.host_data.is_some()
     }
 }
 
@@ -564,47 +397,69 @@ mod tests {
     }
 
     #[test]
-    fn test_gpu_tile_path_matches_cpu() {
-        // Force the tiled "GPU" code path (preferred backend != CpuFallback makes the
-        // stub context report itself as accelerated) and verify the assembled matrix
-        // equals the direct CPU computation -- i.e. tiles carry real distances.
-        use super::super::core::GpuBackend;
-
+    fn tiles_give_the_distances_of_scipy() {
         let data = Array2::from_shape_vec(
             (5, 3),
             vec![
-                0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 1.0, 1.0, 1.0, 3.0, 0.0, 4.0,
+                0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 1.0, 1.0, 1.0, 3.0, 0.0, 4.0,
             ],
         )
         .expect("Operation failed");
-
-        let mut gpu_config = GpuConfig::new(GpuBackend::Cuda);
-        gpu_config.auto_fallback = true;
-        let mut gpu_matrix =
-            GpuDistanceMatrix::<f64>::new(gpu_config, DistanceMetric::Euclidean, Some(2))
-                .expect("Operation failed");
-        assert!(gpu_matrix.context.is_gpu_accelerated());
-        let gpu_result = gpu_matrix
-            .compute_distance_matrix(data.view())
-            .expect("Operation failed");
-
-        let cpu_matrix =
-            GpuDistanceMatrix::<f64>::new(GpuConfig::default(), DistanceMetric::Euclidean, None)
-                .expect("Operation failed");
-        let cpu_result = cpu_matrix
-            .compute_distance_matrix_cpu(data.view())
-            .expect("Operation failed");
-
-        assert_eq!(gpu_result.shape(), &[5, 5]);
-        for i in 0..5 {
-            for j in 0..5 {
-                assert!(
-                    (gpu_result[[i, j]] - cpu_result[[i, j]]).abs() < 1e-10,
-                    "tile mismatch at ({i},{j}): gpu={} cpu={}",
-                    gpu_result[[i, j]],
-                    cpu_result[[i, j]]
-                );
+        let (x, y) = (1, 4);
+        // scipy.spatial.distance: euclidean, cityblock, cosine, minkowski, chebyshev
+        for (metric, wanted) in [
+            (DistanceMetric::Euclidean, 4.47213595499958),
+            (DistanceMetric::SquaredEuclidean, 20.0),
+            (DistanceMetric::Manhattan, 6.0),
+            (DistanceMetric::Cosine, 0.4),
+            (DistanceMetric::Minkowski(3.0), 4.160167646103808),
+            (DistanceMetric::Minkowski(f64::INFINITY), 4.0),
+            (DistanceMetric::Chebyshev, 4.0),
+            (DistanceMetric::Hamming, 2.0),
+        ] {
+            let whole = GpuDistanceMatrix::<f64>::new(GpuConfig::default(), metric, None)
+                .expect("created")
+                .compute_distance_matrix(data.view())
+                .expect("distances");
+            assert!((whole[[x, y]] - wanted).abs() < 1e-14, "{metric}");
+            for tile in [1, 2, 3, 7] {
+                let mut tiled =
+                    GpuDistanceMatrix::new(GpuConfig::cuda(), metric, Some(tile)).expect("created");
+                assert!(!tiled.context.is_gpu_accelerated());
+                let matrix = tiled
+                    .compute_distance_matrix(data.view())
+                    .expect("distances");
+                assert_eq!(matrix, whole);
+                let matrix = tiled
+                    .compute_distances_to_centroids(data.view(), data.view())
+                    .expect("distances");
+                assert_eq!(matrix, whole);
             }
+        }
+    }
+
+    #[test]
+    fn preloaded_data_do_not_replace_the_argument() {
+        let mut matrix = GpuDistanceMatrix::new(GpuConfig::cuda(), DistanceMetric::Euclidean, None)
+            .expect("created");
+        matrix
+            .preload_data(Array2::<f64>::zeros((2, 1)).view())
+            .expect("copied");
+        let data = Array2::from_shape_vec((2, 1), vec![1.0, 4.0]).expect("shape");
+        let distances = matrix
+            .compute_distance_matrix(data.view())
+            .expect("distances");
+        assert_eq!(distances[[0, 1]], 3.0);
+    }
+
+    #[test]
+    fn what_cannot_be_computed_is_an_error() {
+        let new = |config, metric, tile| GpuDistanceMatrix::<f64>::new(config, metric, tile);
+        let euclidean = DistanceMetric::Euclidean;
+        assert!(new(GpuConfig::cuda().without_fallback(), euclidean, None).is_err());
+        assert!(new(GpuConfig::default(), euclidean, Some(0)).is_err());
+        for p in [0.0, -1.0, f64::NAN] {
+            assert!(new(GpuConfig::default(), DistanceMetric::Minkowski(p), None).is_err());
         }
     }
 

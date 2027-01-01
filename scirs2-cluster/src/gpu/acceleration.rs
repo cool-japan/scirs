@@ -1,22 +1,19 @@
-//! Advanced GPU Acceleration Module for v0.2.0
+//! Configuration of device computations, device selection, and K-means with this interface
 //!
-//! This module provides comprehensive GPU acceleration for clustering algorithms with:
-//! - Multiple backend support (CUDA, OpenCL, ROCm, Metal, OneAPI)
-//! - Advanced memory management strategies
-//! - Tensor core and mixed precision support
-//! - Automatic CPU fallback
-//! - GPU-accelerated K-means clustering
+//! No device runtime is part of this crate. [`GpuKMeans`] computes on the CPU and reports that,
+//! the memory managers only keep books, and [`detect_tensor_core_capabilities`] finds nothing.
 
 use crate::error::{ClusteringError, Result};
-use scirs2_core::ndarray::{Array1, Array2, ArrayView2, Axis};
+use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use scirs2_core::numeric::{Float, FromPrimitive};
+use scirs2_core::random::RngExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use super::core::{DeviceSelection, GpuBackend, GpuConfig, GpuContext, GpuDevice};
-use super::memory::{GpuMemoryBlock, GpuMemoryManager, MemoryStats, MemoryStrategy};
+use super::core::{DeviceSelection, GpuBackend, GpuConfig, GpuDevice};
+use super::memory::{GpuMemoryBlock, GpuMemoryManager};
 
 // ============================================================================
 // Advanced Memory Management
@@ -68,7 +65,9 @@ impl fmt::Display for AdvancedMemoryStrategy {
     }
 }
 
-/// Advanced GPU memory manager with multiple strategies
+/// Book-keeping of device memory with a limit and several strategies
+///
+/// Like [`GpuMemoryManager`], it reserves no memory.
 #[derive(Debug)]
 pub struct AdvancedGpuMemoryManager {
     /// Base memory manager
@@ -142,6 +141,10 @@ impl AdvancedGpuMemoryManager {
     }
 
     /// Allocate memory with strategy-aware logic
+    ///
+    /// An error if the blocks in use and in the pools would exceed the available memory. The size
+    /// of the block is a multiple of 256 bytes. With [`AdvancedMemoryStrategy::Streaming`] it is at
+    /// most that of a chunk, even if more is requested.
     pub fn allocate(&mut self, size: usize) -> Result<GpuMemoryBlock> {
         self.usage_stats.total_allocations += 1;
 
@@ -157,7 +160,7 @@ impl AdvancedGpuMemoryManager {
                 self.allocate_streaming(size, chunk_size)
             }
             AdvancedMemoryStrategy::Unified => self.allocate_unified(size),
-            AdvancedMemoryStrategy::Pool { .. } => self.base_manager.allocate(size),
+            AdvancedMemoryStrategy::Pool { .. } => self.allocate_conservative(size),
         };
 
         // Record allocation
@@ -169,10 +172,10 @@ impl AdvancedGpuMemoryManager {
             success,
         });
 
-        if success {
+        if let Ok(block) = &result {
             self.usage_stats.successful_allocations += 1;
-            self.usage_stats.total_bytes_allocated += size;
-            self.usage_stats.current_bytes_in_use += size;
+            self.usage_stats.total_bytes_allocated += block.size;
+            self.usage_stats.current_bytes_in_use += block.size;
             self.usage_stats.peak_bytes_in_use = self
                 .usage_stats
                 .peak_bytes_in_use
@@ -194,20 +197,27 @@ impl AdvancedGpuMemoryManager {
         Ok(())
     }
 
-    /// Conservative allocation strategy
+    /// Give the memory of the pools back if the limit is reached
     fn allocate_conservative(&mut self, size: usize) -> Result<GpuMemoryBlock> {
-        // Check if we have enough memory before allocating
-        if self.usage_stats.current_bytes_in_use + size > self.available_memory {
-            // Try to free unused memory first
+        if self.base_manager.current_usage().saturating_add(size) > self.available_memory {
             self.compact_memory()?;
         }
-        self.base_manager.allocate(size)
+        self.allocate_aggressive(size)
     }
 
-    /// Aggressive allocation strategy
+    /// Keep the memory of the pools
     fn allocate_aggressive(&mut self, size: usize) -> Result<GpuMemoryBlock> {
-        // Allocate without checking, rely on GPU driver
-        self.base_manager.allocate(size)
+        let block = self.base_manager.allocate(size)?;
+        if self.base_manager.current_usage() > self.available_memory {
+            let size = block.size;
+            self.base_manager.deallocate(block)?;
+            self.compact_memory()?;
+            return Err(ClusteringError::ComputationError(format!(
+                "out of memory: {size} bytes do not fit into the {} available bytes",
+                self.available_memory
+            )));
+        }
+        Ok(block)
     }
 
     /// Adaptive allocation strategy
@@ -223,14 +233,12 @@ impl AdvancedGpuMemoryManager {
 
     /// Streaming allocation for large datasets
     fn allocate_streaming(&mut self, size: usize, chunk_size: usize) -> Result<GpuMemoryBlock> {
-        let actual_size = size.min(chunk_size);
-        self.base_manager.allocate(actual_size)
+        self.allocate_conservative(size.min(chunk_size))
     }
 
-    /// Unified memory allocation
+    /// Unified memory has the same books
     fn allocate_unified(&mut self, size: usize) -> Result<GpuMemoryBlock> {
-        // In real implementation, would use CUDA managed memory
-        self.base_manager.allocate(size)
+        self.allocate_conservative(size)
     }
 
     /// Calculate current memory pressure (0.0 to 1.0)
@@ -398,53 +406,12 @@ impl Default for TensorCoreCapabilities {
     }
 }
 
-/// Detect tensor core capabilities for a GPU device
-pub fn detect_tensor_core_capabilities(device: &GpuDevice) -> TensorCoreCapabilities {
-    match device.backend {
-        GpuBackend::Cuda => {
-            // NVIDIA Tensor Core detection
-            TensorCoreCapabilities {
-                available: true,
-                supported_precisions: vec![
-                    PrecisionMode::Half,
-                    PrecisionMode::Mixed,
-                    PrecisionMode::BFloat16,
-                    PrecisionMode::TensorFloat32,
-                ],
-                supported_tile_sizes: vec![(16, 16, 16), (32, 8, 16), (8, 32, 16)],
-                supports_sparsity: true, // Ampere+ supports 2:4 sparsity
-                peak_tops: Some(312.0),  // Example for A100
-                architecture: "NVIDIA Tensor Cores".to_string(),
-            }
-        }
-        GpuBackend::Rocm => {
-            // AMD Matrix Cores
-            TensorCoreCapabilities {
-                available: true,
-                supported_precisions: vec![
-                    PrecisionMode::Half,
-                    PrecisionMode::Mixed,
-                    PrecisionMode::BFloat16,
-                ],
-                supported_tile_sizes: vec![(32, 32, 8), (16, 16, 16)],
-                supports_sparsity: false,
-                peak_tops: Some(383.0), // Example for MI250X
-                architecture: "AMD Matrix Cores".to_string(),
-            }
-        }
-        GpuBackend::Metal => {
-            // Apple Neural Engine / GPU
-            TensorCoreCapabilities {
-                available: true,
-                supported_precisions: vec![PrecisionMode::Half, PrecisionMode::Single],
-                supported_tile_sizes: vec![(16, 16, 16)],
-                supports_sparsity: false,
-                peak_tops: Some(15.8), // Example for M1
-                architecture: "Apple Neural Engine".to_string(),
-            }
-        }
-        _ => TensorCoreCapabilities::default(),
-    }
+/// Tensor core capabilities of a device: always the default, "not available"
+///
+/// A [`GpuDevice`] does not say which chip it is, and no device runtime is part of this crate that
+/// could be asked.
+pub fn detect_tensor_core_capabilities(_device: &GpuDevice) -> TensorCoreCapabilities {
+    TensorCoreCapabilities::default()
 }
 
 // ============================================================================
@@ -574,64 +541,52 @@ impl DeviceSelector {
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
             }
-            AdvancedDeviceSelection::Fastest => {
-                // Use benchmark results if available
-                if self.benchmarks.is_empty() {
-                    self.devices.first()
-                } else {
-                    let fastest_id = self
-                        .benchmarks
-                        .iter()
-                        .min_by(|a, b| {
-                            a.1.kmeans_time_ms
-                                .partial_cmp(&b.1.kmeans_time_ms)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        })
-                        .map(|(id, _)| *id);
-
-                    fastest_id.and_then(|id| self.devices.iter().find(|d| d.device_id == id))
-                }
-            }
-            AdvancedDeviceSelection::MostEfficient => {
-                // Use power efficiency if available
-                if self.benchmarks.is_empty() {
-                    self.devices.first()
-                } else {
-                    let most_efficient_id = self
-                        .benchmarks
-                        .iter()
-                        .filter_map(|(id, bench)| {
-                            bench.power_consumption.map(|power| {
-                                let efficiency = bench.distance_throughput / power;
-                                (*id, efficiency)
-                            })
-                        })
-                        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-                        .map(|(id, _)| id);
-
-                    most_efficient_id.and_then(|id| self.devices.iter().find(|d| d.device_id == id))
-                }
-            }
+            AdvancedDeviceSelection::Fastest => self
+                .best_benchmarked(|benchmark| Some(-benchmark.kmeans_time_ms))
+                .or(self.devices.first()),
+            AdvancedDeviceSelection::MostEfficient => self
+                .best_benchmarked(|benchmark| {
+                    benchmark
+                        .power_consumption
+                        .map(|power| benchmark.distance_throughput / power)
+                })
+                .or(self.devices.first()),
             AdvancedDeviceSelection::RoundRobin => {
                 let idx = self.round_robin_idx % self.devices.len();
                 self.round_robin_idx += 1;
                 self.devices.get(idx)
             }
             AdvancedDeviceSelection::LoadBalanced => {
-                // Select least utilized device
-                let least_utilized = self
-                    .utilization
+                let load = |device: &GpuDevice| {
+                    self.utilization
+                        .get(&device.device_id)
+                        .copied()
+                        .unwrap_or(0.0)
+                };
+                self.devices
                     .iter()
-                    .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-                    .map(|(id, _)| *id);
-
-                least_utilized.and_then(|id| self.devices.iter().find(|d| d.device_id == id))
+                    .min_by(|a, b| load(a).total_cmp(&load(b)))
             }
             AdvancedDeviceSelection::MultiGpu { max_gpus } => {
                 // For multi-GPU, return the first device (caller handles multi-GPU logic)
                 self.devices.iter().take(*max_gpus).next()
             }
         }
+    }
+
+    /// The device with the highest score among those that have a benchmark with one
+    fn best_benchmarked(
+        &self,
+        score: impl Fn(&DeviceBenchmark) -> Option<f64>,
+    ) -> Option<&GpuDevice> {
+        self.devices
+            .iter()
+            .filter_map(|device| {
+                let value = score(self.benchmarks.get(&device.device_id)?)?;
+                (!value.is_nan()).then_some((device, value))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(device, _)| device)
     }
 
     /// Update device utilization
@@ -828,28 +783,22 @@ impl Default for KernelOptimizations {
 // GPU Accelerated K-Means
 // ============================================================================
 
-/// GPU-accelerated K-means clustering
+/// K-means clustering (Lloyd's algorithm with K-means++ seeds), computed on the CPU
 #[derive(Debug)]
 pub struct GpuKMeans<F: Float> {
     /// Configuration
     config: GpuAccelerationConfig,
-    /// GPU context (if available)
-    context: Option<GpuContext>,
     /// Memory manager
     memory_manager: AdvancedGpuMemoryManager,
-    /// Device selector
-    device_selector: DeviceSelector,
     /// Tensor core capabilities
     tensor_caps: TensorCoreCapabilities,
-    /// Is GPU actually available
-    gpu_available: bool,
     /// Profiling data
     profiling_data: Vec<ProfilingRecord>,
     /// Phantom data for type
     _phantom: std::marker::PhantomData<F>,
 }
 
-/// Profiling record for GPU operations
+/// Profiling record of one operation
 #[derive(Debug, Clone)]
 pub struct ProfilingRecord {
     /// Operation name
@@ -864,7 +813,7 @@ pub struct ProfilingRecord {
     pub timestamp: Instant,
 }
 
-/// K-means result from GPU computation
+/// K-means result
 #[derive(Debug, Clone)]
 pub struct GpuKMeansResult<F: Float> {
     /// Final centroids
@@ -886,83 +835,49 @@ pub struct GpuKMeansResult<F: Float> {
 pub struct KMeansMetrics {
     /// Total computation time (ms)
     pub total_time_ms: f64,
-    /// Time for distance computation (ms)
+    /// Time for distance computation (ms): that of the label assignment, which computes them
     pub distance_time_ms: f64,
     /// Time for centroid update (ms)
     pub centroid_update_time_ms: f64,
     /// Time for label assignment (ms)
     pub label_assignment_time_ms: f64,
-    /// Data transfer time (ms)
+    /// Data transfer time (ms), zero because nothing is transferred to a device
     pub transfer_time_ms: f64,
     /// Used GPU acceleration
     pub used_gpu: bool,
     /// Backend used
     pub backend: String,
-    /// Memory used (bytes)
+    /// Memory of centroids, labels and distances (bytes)
     pub memory_used: usize,
     /// Throughput (samples/second)
     pub throughput: f64,
 }
 
 impl<F: Float + FromPrimitive + Send + Sync + 'static> GpuKMeans<F> {
-    /// Create new GPU-accelerated K-means
+    /// Create a K-means computation
+    ///
+    /// An error if the configuration asks for a device and does not allow the CPU instead of it.
     pub fn new(config: GpuAccelerationConfig) -> Result<Self> {
-        let device_selector = DeviceSelector::new(config.device_selection.clone());
-
-        // Try to create GPU context
-        let (context, gpu_available, tensor_caps) = Self::try_create_context(&config)?;
-
-        let available_memory = context
-            .as_ref()
-            .map(|ctx| ctx.device.available_memory)
-            .unwrap_or(1024 * 1024 * 1024); // 1GB default
-
-        let memory_manager =
-            AdvancedGpuMemoryManager::new(config.memory_strategy, available_memory);
-
+        if config.enabled && config.backend != GpuBackend::CpuFallback && !config.auto_fallback {
+            return Err(ClusteringError::ComputationError(format!(
+                "no {} device: scirs2-cluster contains no device runtime",
+                config.backend
+            )));
+        }
+        let memory_manager = AdvancedGpuMemoryManager::new(config.memory_strategy, 0);
         Ok(Self {
             config,
-            context,
             memory_manager,
-            device_selector,
-            tensor_caps,
-            gpu_available,
+            tensor_caps: TensorCoreCapabilities::default(),
             profiling_data: Vec::new(),
             _phantom: std::marker::PhantomData,
         })
     }
 
-    /// Try to create GPU context
-    fn try_create_context(
-        config: &GpuAccelerationConfig,
-    ) -> Result<(Option<GpuContext>, bool, TensorCoreCapabilities)> {
-        if !config.enabled || config.backend == GpuBackend::CpuFallback {
-            return Ok((None, false, TensorCoreCapabilities::default()));
-        }
-
-        // Create device and context
-        let device = GpuDevice::new(
-            0,
-            format!("{} Device", config.backend),
-            8_000_000_000,
-            6_000_000_000,
-            "1.0".to_string(),
-            1024,
-            config.backend,
-            true,
-        );
-
-        let tensor_caps = detect_tensor_core_capabilities(&device);
-        let basic_config = config.to_basic_config();
-
-        match GpuContext::new(device.clone(), basic_config) {
-            Ok(ctx) => Ok((Some(ctx), true, tensor_caps)),
-            Err(_) if config.auto_fallback => Ok((None, false, TensorCoreCapabilities::default())),
-            Err(e) => Err(e),
-        }
-    }
-
     /// Fit K-means to data
+    ///
+    /// The iteration ends when no centroid moves farther than `tol`. The labels are those of the
+    /// returned centroids, and the inertia is the sum of the squared distances to them.
     pub fn fit(
         &mut self,
         data: ArrayView2<F>,
@@ -971,173 +886,66 @@ impl<F: Float + FromPrimitive + Send + Sync + 'static> GpuKMeans<F> {
         tol: F,
     ) -> Result<GpuKMeansResult<F>> {
         let start_time = Instant::now();
-        let n_samples = data.nrows();
-        let n_features = data.ncols();
-
-        // Validate inputs
+        let (n_samples, n_features) = data.dim();
         if k == 0 || k > n_samples {
             return Err(ClusteringError::InvalidInput(format!(
-                "k must be between 1 and n_samples ({}), got {}",
-                n_samples, k
+                "k must be between 1 and n_samples ({n_samples}), got {k}"
             )));
         }
-
-        // Decide whether to use GPU
-        let use_gpu = self.should_use_gpu(n_samples, n_features);
-
-        if use_gpu && self.gpu_available {
-            self.fit_gpu(data, k, max_iter, tol, start_time)
-        } else {
-            self.fit_cpu(data, k, max_iter, tol, start_time)
+        if max_iter == 0 {
+            return Err(ClusteringError::InvalidInput(
+                "max_iter must be positive".to_string(),
+            ));
         }
-    }
+        if tol.is_nan() || tol < F::zero() {
+            return Err(ClusteringError::InvalidInput(
+                "tol must not be negative".to_string(),
+            ));
+        }
+        if data.iter().any(|x| !x.is_finite()) {
+            return Err(ClusteringError::InvalidInput(
+                "the data contain values which are not finite".to_string(),
+            ));
+        }
 
-    /// Decide whether to use GPU based on problem size
-    fn should_use_gpu(&self, n_samples: usize, n_features: usize) -> bool {
-        let problem_size = n_samples * n_features;
-        problem_size >= self.config.min_problem_size && self.config.enabled
-    }
-
-    /// GPU implementation of K-means
-    fn fit_gpu(
-        &mut self,
-        data: ArrayView2<F>,
-        k: usize,
-        max_iter: usize,
-        tol: F,
-        start_time: Instant,
-    ) -> Result<GpuKMeansResult<F>> {
-        let n_samples = data.nrows();
-        let n_features = data.ncols();
-
-        // Initialize centroids using K-means++
-        let mut centroids = self.initialize_centroids_gpu(data, k)?;
-        let mut labels = Array1::zeros(n_samples);
-        let mut inertia = F::infinity();
+        let operations = n_samples * n_features;
+        let mut centroids = self.initialize_centroids(data, k);
         let mut converged = false;
         let mut n_iterations = 0;
-
-        let mut distance_time = Duration::ZERO;
-        let mut centroid_time = Duration::ZERO;
         let mut label_time = Duration::ZERO;
+        let mut centroid_time = Duration::ZERO;
+        while !converged && n_iterations < max_iter {
+            n_iterations += 1;
+            let start = Instant::now();
+            let (mut labels, mut distances) = self.assign_labels(data, centroids.view());
+            label_time += self.record("assign_labels", start, operations * k);
 
-        // Main K-means loop
-        for iter in 0..max_iter {
-            n_iterations = iter + 1;
+            let start = Instant::now();
+            let new_centroids = self.update_centroids(data, &mut labels, &mut distances, k);
+            centroid_time += self.record("update_centroids", start, operations);
 
-            // Step 1: Compute distances and assign labels
-            let label_start = Instant::now();
-            let (new_labels, distances) = self.compute_labels_gpu(data, centroids.view())?;
-            labels = new_labels;
-            label_time += label_start.elapsed();
-
-            // Step 2: Compute new centroids
-            let centroid_start = Instant::now();
-            let new_centroids = self.compute_centroids_gpu(data, &labels, k)?;
-            centroid_time += centroid_start.elapsed();
-
-            // Step 3: Check convergence
-            let new_inertia = self.compute_inertia(&distances);
-            let centroid_shift =
-                self.compute_centroid_shift(centroids.view(), new_centroids.view());
-
+            converged = self.centroid_shift(centroids.view(), new_centroids.view()) <= tol;
             centroids = new_centroids;
-
-            if centroid_shift <= tol
-                || (inertia - new_inertia).abs() < tol * F::from(0.01).unwrap_or(tol)
-            {
-                converged = true;
-                inertia = new_inertia;
-                break;
-            }
-
-            inertia = new_inertia;
         }
+        let start = Instant::now();
+        let (labels, distances) = self.assign_labels(data, centroids.view());
+        label_time += self.record("assign_labels", start, operations * k);
+        let inertia = distances.iter().fold(F::zero(), |sum, &x| sum + x);
 
         let total_time = start_time.elapsed();
-
+        let milliseconds = |time: Duration| time.as_secs_f64() * 1000.0;
         let metrics = KMeansMetrics {
-            total_time_ms: total_time.as_secs_f64() * 1000.0,
-            distance_time_ms: distance_time.as_secs_f64() * 1000.0,
-            centroid_update_time_ms: centroid_time.as_secs_f64() * 1000.0,
-            label_assignment_time_ms: label_time.as_secs_f64() * 1000.0,
-            transfer_time_ms: 0.0, // Would be populated with actual transfer times
-            used_gpu: true,
-            backend: format!("{}", self.config.backend),
-            memory_used: self.memory_manager.get_stats().current_bytes_in_use,
-            throughput: n_samples as f64 / total_time.as_secs_f64(),
-        };
-
-        Ok(GpuKMeansResult {
-            centroids,
-            labels,
-            inertia,
-            n_iterations,
-            converged,
-            metrics,
-        })
-    }
-
-    /// CPU fallback implementation of K-means
-    fn fit_cpu(
-        &self,
-        data: ArrayView2<F>,
-        k: usize,
-        max_iter: usize,
-        tol: F,
-        start_time: Instant,
-    ) -> Result<GpuKMeansResult<F>> {
-        let n_samples = data.nrows();
-        let n_features = data.ncols();
-
-        // Initialize centroids using K-means++
-        let mut centroids = self.initialize_centroids_cpu(data, k)?;
-        let mut labels = Array1::zeros(n_samples);
-        let mut inertia = F::infinity();
-        let mut converged = false;
-        let mut n_iterations = 0;
-
-        // Main K-means loop
-        for iter in 0..max_iter {
-            n_iterations = iter + 1;
-
-            // Step 1: Assign labels
-            let (new_labels, distances) = self.assign_labels_cpu(data, centroids.view())?;
-            labels = new_labels;
-
-            // Step 2: Update centroids
-            let new_centroids = self.update_centroids_cpu(data, &labels, k, n_features)?;
-
-            // Step 3: Check convergence
-            let new_inertia = self.compute_inertia(&distances);
-            let centroid_shift =
-                self.compute_centroid_shift(centroids.view(), new_centroids.view());
-
-            centroids = new_centroids;
-
-            if centroid_shift <= tol {
-                converged = true;
-                inertia = new_inertia;
-                break;
-            }
-
-            inertia = new_inertia;
-        }
-
-        let total_time = start_time.elapsed();
-
-        let metrics = KMeansMetrics {
-            total_time_ms: total_time.as_secs_f64() * 1000.0,
-            distance_time_ms: 0.0,
-            centroid_update_time_ms: 0.0,
-            label_assignment_time_ms: 0.0,
+            total_time_ms: milliseconds(total_time),
+            distance_time_ms: milliseconds(label_time),
+            centroid_update_time_ms: milliseconds(centroid_time),
+            label_assignment_time_ms: milliseconds(label_time),
             transfer_time_ms: 0.0,
             used_gpu: false,
             backend: "CPU".to_string(),
-            memory_used: 0,
+            memory_used: (centroids.len() + distances.len()) * std::mem::size_of::<F>()
+                + labels.len() * std::mem::size_of::<usize>(),
             throughput: n_samples as f64 / total_time.as_secs_f64(),
         };
-
         Ok(GpuKMeansResult {
             centroids,
             labels,
@@ -1148,197 +956,129 @@ impl<F: Float + FromPrimitive + Send + Sync + 'static> GpuKMeans<F> {
         })
     }
 
-    /// Initialize centroids using K-means++ on GPU
-    fn initialize_centroids_gpu(&self, data: ArrayView2<F>, k: usize) -> Result<Array2<F>> {
-        // For now, use CPU initialization (GPU K-means++ is complex)
-        self.initialize_centroids_cpu(data, k)
+    /// The time since `start`, which is also kept if profiling is enabled
+    fn record(&mut self, operation: &str, start: Instant, compute_ops: usize) -> Duration {
+        let duration = start.elapsed();
+        if self.config.enable_profiling {
+            self.profiling_data.push(ProfilingRecord {
+                operation: operation.to_string(),
+                duration_us: u64::try_from(duration.as_micros()).unwrap_or(u64::MAX),
+                memory_transferred: 0,
+                compute_ops,
+                timestamp: start,
+            });
+        }
+        duration
     }
 
-    /// Initialize centroids using K-means++ on CPU
-    fn initialize_centroids_cpu(&self, data: ArrayView2<F>, k: usize) -> Result<Array2<F>> {
+    /// K-means++: each further centroid is a sample, drawn with a probability proportional to the
+    /// squared distance to the centroids so far (Arthur and Vassilvitskii, 2007)
+    fn initialize_centroids(&self, data: ArrayView2<F>, k: usize) -> Array2<F> {
         let n_samples = data.nrows();
-        let n_features = data.ncols();
-        let mut centroids = Array2::zeros((k, n_features));
+        let mut centroids = Array2::zeros((k, data.ncols()));
         let mut rng = scirs2_core::random::rng();
-
-        // Choose first centroid randomly
-        let first_idx = scirs2_core::random::RngExt::random_range(&mut rng, 0..n_samples);
-        for j in 0..n_features {
-            centroids[[0, j]] = data[[first_idx, j]];
-        }
-
-        if k == 1 {
-            return Ok(centroids);
-        }
-
-        // Choose remaining centroids with K-means++
-        let mut min_distances = Array1::from_elem(n_samples, F::infinity());
-
-        for i in 1..k {
-            // Update minimum distances
-            for sample_idx in 0..n_samples {
-                let dist =
-                    self.euclidean_distance_squared(data.row(sample_idx), centroids.row(i - 1));
-                if dist < min_distances[sample_idx] {
-                    min_distances[sample_idx] = dist;
-                }
+        let mut next = RngExt::random_range(&mut rng, 0..n_samples);
+        let mut distances = Array1::from_elem(n_samples, F::infinity());
+        for i in 0..k {
+            centroids.row_mut(i).assign(&data.row(next));
+            for (distance, sample) in distances.iter_mut().zip(data.rows()) {
+                *distance = distance.min(squared_distance(sample, centroids.row(i)));
             }
-
-            // Compute probability distribution
-            let sum_distances: F = min_distances.iter().copied().fold(F::zero(), |a, b| a + b);
-            if sum_distances <= F::zero() {
-                // All points are at centroids, pick random
-                let idx = scirs2_core::random::RngExt::random_range(&mut rng, 0..n_samples);
-                for j in 0..n_features {
-                    centroids[[i, j]] = data[[idx, j]];
-                }
+            let sum = distances.iter().fold(F::zero(), |sum, &x| sum + x);
+            if sum <= F::zero() {
+                // Every sample is a centroid already.
+                next = RngExt::random_range(&mut rng, 0..n_samples);
                 continue;
             }
-
-            // Sample next centroid
-            let threshold = F::from(scirs2_core::random::RngExt::random_range(
-                &mut rng,
-                0.0..1.0,
-            ))
-            .unwrap_or(F::zero())
-                * sum_distances;
-            let mut cumsum = F::zero();
-            let mut next_idx = 0;
-
-            for (idx, &dist) in min_distances.iter().enumerate() {
-                cumsum = cumsum + dist;
-                if cumsum >= threshold {
-                    next_idx = idx;
-                    break;
+            let uniform: f64 = RngExt::random_range(&mut rng, 0.0..1.0);
+            let threshold = F::from(uniform).unwrap_or_else(F::zero) * sum;
+            let mut cumulative = F::zero();
+            for (index, &distance) in distances.iter().enumerate() {
+                if distance > F::zero() {
+                    next = index;
+                    cumulative = cumulative + distance;
+                    if cumulative > threshold {
+                        break;
+                    }
                 }
             }
-
-            for j in 0..n_features {
-                centroids[[i, j]] = data[[next_idx, j]];
-            }
         }
-
-        Ok(centroids)
+        centroids
     }
 
-    /// Compute labels using GPU acceleration
-    fn compute_labels_gpu(
+    /// The nearest centroid of each sample, and the squared distance to it
+    fn assign_labels(
         &self,
         data: ArrayView2<F>,
         centroids: ArrayView2<F>,
-    ) -> Result<(Array1<usize>, Array1<F>)> {
-        // GPU-accelerated label assignment
-        // For now, use CPU implementation with the structure for GPU
-        self.assign_labels_cpu(data, centroids)
-    }
-
-    /// Compute centroids using GPU acceleration
-    fn compute_centroids_gpu(
-        &self,
-        data: ArrayView2<F>,
-        labels: &Array1<usize>,
-        k: usize,
-    ) -> Result<Array2<F>> {
-        let n_features = data.ncols();
-        self.update_centroids_cpu(data, labels, k, n_features)
-    }
-
-    /// Assign labels to each point (CPU implementation)
-    fn assign_labels_cpu(
-        &self,
-        data: ArrayView2<F>,
-        centroids: ArrayView2<F>,
-    ) -> Result<(Array1<usize>, Array1<F>)> {
-        let n_samples = data.nrows();
-        let n_centroids = centroids.nrows();
-        let mut labels = Array1::zeros(n_samples);
-        let mut distances = Array1::zeros(n_samples);
-
-        for i in 0..n_samples {
-            let mut min_dist = F::infinity();
-            let mut min_label = 0;
-
-            for j in 0..n_centroids {
-                let dist = self.euclidean_distance_squared(data.row(i), centroids.row(j));
-                if dist < min_dist {
-                    min_dist = dist;
-                    min_label = j;
+    ) -> (Array1<usize>, Array1<F>) {
+        let mut labels = Array1::zeros(data.nrows());
+        let mut distances = Array1::from_elem(data.nrows(), F::infinity());
+        for (i, sample) in data.rows().into_iter().enumerate() {
+            for (j, centroid) in centroids.rows().into_iter().enumerate() {
+                let distance = squared_distance(sample, centroid);
+                if distance < distances[i] {
+                    distances[i] = distance;
+                    labels[i] = j;
                 }
             }
-
-            labels[i] = min_label;
-            distances[i] = min_dist;
         }
-
-        Ok((labels, distances))
+        (labels, distances)
     }
 
-    /// Update centroids (CPU implementation)
-    fn update_centroids_cpu(
+    /// The means of the clusters
+    ///
+    /// An empty cluster has no mean. It gets the sample that is farthest from its centroid, which
+    /// lowers the inertia.
+    fn update_centroids(
         &self,
         data: ArrayView2<F>,
-        labels: &Array1<usize>,
+        labels: &mut Array1<usize>,
+        distances: &mut Array1<F>,
         k: usize,
-        n_features: usize,
-    ) -> Result<Array2<F>> {
-        let mut centroids = Array2::zeros((k, n_features));
+    ) -> Array2<F> {
         let mut counts = vec![0usize; k];
-
-        // Sum points in each cluster
-        for (i, &label) in labels.iter().enumerate() {
-            if label < k {
-                for j in 0..n_features {
-                    centroids[[label, j]] = centroids[[label, j]] + data[[i, j]];
-                }
-                counts[label] += 1;
-            }
+        for &label in labels.iter() {
+            counts[label] += 1;
         }
-
-        // Divide by counts
-        for i in 0..k {
-            if counts[i] > 0 {
-                let count = F::from(counts[i]).unwrap_or(F::one());
-                for j in 0..n_features {
-                    centroids[[i, j]] = centroids[[i, j]] / count;
+        for cluster in 0..k {
+            if counts[cluster] > 0 {
+                continue;
+            }
+            let mut farthest: Option<usize> = None;
+            for i in 0..labels.len() {
+                if counts[labels[i]] > 1 && farthest.is_none_or(|f| distances[i] > distances[f]) {
+                    farthest = Some(i);
                 }
             }
-        }
-
-        Ok(centroids)
-    }
-
-    /// Compute squared Euclidean distance
-    fn euclidean_distance_squared(
-        &self,
-        a: scirs2_core::ndarray::ArrayView1<F>,
-        b: scirs2_core::ndarray::ArrayView1<F>,
-    ) -> F {
-        a.iter()
-            .zip(b.iter())
-            .map(|(&x, &y)| {
-                let diff = x - y;
-                diff * diff
-            })
-            .fold(F::zero(), |acc, x| acc + x)
-    }
-
-    /// Compute inertia from distances
-    fn compute_inertia(&self, distances: &Array1<F>) -> F {
-        distances.iter().copied().fold(F::zero(), |a, b| a + b)
-    }
-
-    /// Compute centroid shift
-    fn compute_centroid_shift(&self, old: ArrayView2<F>, new: ArrayView2<F>) -> F {
-        let mut max_shift = F::zero();
-        for i in 0..old.nrows() {
-            let shift = self
-                .euclidean_distance_squared(old.row(i), new.row(i))
-                .sqrt();
-            if shift > max_shift {
-                max_shift = shift;
+            if let Some(i) = farthest {
+                counts[labels[i]] -= 1;
+                counts[cluster] = 1;
+                labels[i] = cluster;
+                distances[i] = F::zero();
             }
         }
-        max_shift
+
+        let mut centroids = Array2::zeros((k, data.ncols()));
+        for (sample, &label) in data.rows().into_iter().zip(labels.iter()) {
+            for (sum, &x) in centroids.row_mut(label).iter_mut().zip(sample) {
+                *sum = *sum + x;
+            }
+        }
+        for (mut centroid, &count) in centroids.rows_mut().into_iter().zip(&counts) {
+            let count = F::from(count).unwrap_or_else(F::one);
+            centroid.mapv_inplace(|sum| sum / count);
+        }
+        centroids
+    }
+
+    /// The largest distance between an old and a new centroid
+    fn centroid_shift(&self, old: ArrayView2<F>, new: ArrayView2<F>) -> F {
+        old.rows()
+            .into_iter()
+            .zip(new.rows())
+            .map(|(a, b)| squared_distance(a, b).sqrt())
+            .fold(F::zero(), F::max)
     }
 
     /// Get configuration
@@ -1346,9 +1086,9 @@ impl<F: Float + FromPrimitive + Send + Sync + 'static> GpuKMeans<F> {
         &self.config
     }
 
-    /// Check if GPU is available
+    /// Check if GPU is available: never, since no device runtime is part of this crate
     pub fn is_gpu_available(&self) -> bool {
-        self.gpu_available
+        false
     }
 
     /// Get tensor core capabilities
@@ -1356,15 +1096,21 @@ impl<F: Float + FromPrimitive + Send + Sync + 'static> GpuKMeans<F> {
         &self.tensor_caps
     }
 
-    /// Get memory statistics
+    /// Statistics of device memory: all zero, since none is used
     pub fn memory_stats(&self) -> &MemoryUsageStats {
         self.memory_manager.get_stats()
     }
 
-    /// Get profiling data
+    /// The operations so far, if `enable_profiling` is set
     pub fn profiling_data(&self) -> &[ProfilingRecord] {
         &self.profiling_data
     }
+}
+
+fn squared_distance<F: Float>(a: ArrayView1<F>, b: ArrayView1<F>) -> F {
+    a.iter()
+        .zip(b.iter())
+        .fold(F::zero(), |sum, (&x, &y)| sum + (x - y) * (x - y))
 }
 
 // ============================================================================
@@ -1494,6 +1240,158 @@ mod tests {
         assert_eq!(result.centroids.nrows(), 2);
         assert_eq!(result.labels.len(), 6);
         assert!(!result.metrics.used_gpu);
+        // 0.1 within the first cluster and 0.28/3 within the second
+        assert!((result.inertia - 0.58 / 3.0).abs() < 1e-14);
+        assert_eq!(result.labels[0], result.labels[2]);
+        assert_ne!(result.labels[0], result.labels[3]);
+    }
+
+    #[test]
+    fn labels_and_inertia_belong_to_the_centroids() {
+        let data = Array2::from_shape_fn((60, 2), |(i, j)| {
+            ((i * 37 + j * 11 + i * i * 5) % 101) as f64
+        });
+        let mut kmeans = GpuKMeans::new(GpuAccelerationConfig {
+            enable_profiling: true,
+            ..GpuAccelerationConfig::cuda()
+        })
+        .expect("falls back");
+        assert!(!kmeans.is_gpu_available());
+        // One iteration, so that the centroids have just moved.
+        let result = kmeans.fit(data.view(), 7, 1, 0.0).expect("fit");
+        assert!(!result.metrics.used_gpu);
+        assert_eq!(result.metrics.backend, "CPU");
+        assert_eq!(kmeans.profiling_data().len(), 3);
+        let mut inertia = 0.0;
+        for (sample, &label) in data.rows().into_iter().zip(&result.labels) {
+            let distances: Vec<f64> = result
+                .centroids
+                .rows()
+                .into_iter()
+                .map(|centroid| squared_distance(sample, centroid))
+                .collect();
+            assert!(distances.iter().all(|&d| d >= distances[label]));
+            inertia += distances[label];
+        }
+        assert!((result.inertia - inertia).abs() < 1e-9 * inertia);
+    }
+
+    #[test]
+    fn an_empty_cluster_gets_the_farthest_sample() {
+        let kmeans = GpuKMeans::<f64>::new(GpuAccelerationConfig::cpu()).expect("created");
+        let data = Array2::from_shape_vec((4, 1), vec![10.0, 11.0, 12.0, 19.0]).expect("shape");
+        let mut labels = Array1::zeros(4);
+        let mut distances = Array1::from_vec(vec![9.0, 4.0, 1.0, 36.0]);
+        // The mean of no samples was the origin.
+        let centroids = kmeans.update_centroids(data.view(), &mut labels, &mut distances, 2);
+        assert_eq!(centroids[[0, 0]], 11.0);
+        assert_eq!(centroids[[1, 0]], 19.0);
+    }
+
+    #[test]
+    fn kmeans_refuses_what_it_cannot_do() {
+        let config = GpuAccelerationConfig {
+            auto_fallback: false,
+            ..GpuAccelerationConfig::cuda()
+        };
+        assert!(GpuKMeans::<f64>::new(config).is_err());
+        let mut kmeans = GpuKMeans::<f64>::new(GpuAccelerationConfig::cpu()).expect("created");
+        let mut data = Array2::from_shape_fn((4, 1), |(i, _)| i as f64);
+        assert!(kmeans.fit(data.view(), 5, 10, 0.0).is_err());
+        assert!(kmeans.fit(data.view(), 2, 0, 0.0).is_err());
+        assert!(kmeans.fit(data.view(), 2, 10, f64::NAN).is_err());
+        data[[1, 0]] = f64::NAN;
+        assert!(kmeans.fit(data.view(), 2, 10, 0.0).is_err());
+        let same = Array2::from_elem((4, 1), 3.0);
+        let result = kmeans.fit(same.view(), 2, 10, 0.0).expect("fit");
+        assert_eq!(result.inertia, 0.0);
+        assert!(result.centroids.iter().all(|&x| x == 3.0));
+    }
+
+    #[test]
+    fn the_available_memory_is_a_limit() {
+        for strategy in [
+            AdvancedMemoryStrategy::Conservative,
+            AdvancedMemoryStrategy::Aggressive,
+            AdvancedMemoryStrategy::Adaptive,
+            AdvancedMemoryStrategy::Unified,
+            AdvancedMemoryStrategy::Pool { pool_size: 1 << 20 },
+        ] {
+            let mut manager = AdvancedGpuMemoryManager::new(strategy, 1024);
+            let first = manager.allocate(500).expect("fits");
+            let second = manager.allocate(512).expect("fits");
+            assert!(manager.allocate(1).is_err(), "{strategy}");
+            let stats = manager.get_stats();
+            assert_eq!((stats.failed_allocations, stats.efficiency), (1, 2.0 / 3.0));
+            assert_eq!(stats.current_bytes_in_use, 1024);
+            manager.deallocate(first).expect("returned");
+            manager.deallocate(second).expect("returned");
+            assert_eq!(manager.get_stats().current_bytes_in_use, 0);
+        }
+        let mut manager = AdvancedGpuMemoryManager::new(
+            AdvancedMemoryStrategy::Streaming { chunk_size: 256 },
+            512,
+        );
+        let block = manager.allocate(10_000).expect("a chunk");
+        assert_eq!(block.size, 256);
+        assert_eq!(manager.get_stats().current_bytes_in_use, 256);
+    }
+
+    #[test]
+    fn measurements_of_other_devices_do_not_matter() {
+        let device = |id| {
+            GpuDevice::new(
+                id,
+                format!("{id}"),
+                0,
+                0,
+                String::new(),
+                1,
+                GpuBackend::Cuda,
+                true,
+            )
+        };
+        let benchmark = |id, time, power| DeviceBenchmark {
+            device_id: id,
+            distance_throughput: 100.0,
+            kmeans_time_ms: time,
+            memory_bandwidth: 0.0,
+            power_consumption: power,
+            timestamp: std::time::SystemTime::now(),
+        };
+        let mut selector = DeviceSelector::new(AdvancedDeviceSelection::Fastest);
+        for id in 0..3 {
+            selector.add_device(device(id));
+        }
+        selector.add_benchmark(benchmark(1, 3.0, None));
+        selector.add_benchmark(benchmark(2, 2.0, None));
+        selector.add_benchmark(benchmark(7, 1.0, None));
+        let mut chosen = |strategy, selector: &mut DeviceSelector| {
+            selector.set_strategy(strategy);
+            selector.select_device().map(|device| device.device_id)
+        };
+        assert_eq!(
+            chosen(AdvancedDeviceSelection::Fastest, &mut selector),
+            Some(2)
+        );
+        // Nobody measured the power.
+        assert_eq!(
+            chosen(AdvancedDeviceSelection::MostEfficient, &mut selector),
+            Some(0)
+        );
+        selector.add_benchmark(benchmark(1, 3.0, Some(50.0)));
+        assert_eq!(
+            chosen(AdvancedDeviceSelection::MostEfficient, &mut selector),
+            Some(1)
+        );
+        selector.update_utilization(0, 0.5);
+        selector.update_utilization(1, 0.25);
+        selector.update_utilization(2, 0.5);
+        selector.update_utilization(7, 0.0);
+        assert_eq!(
+            chosen(AdvancedDeviceSelection::LoadBalanced, &mut selector),
+            Some(1)
+        );
     }
 
     #[test]
@@ -1556,8 +1454,8 @@ mod tests {
         );
 
         let caps = detect_tensor_core_capabilities(&cuda_device);
-        assert!(caps.available);
-        assert!(!caps.supported_precisions.is_empty());
+        assert!(!caps.available);
+        assert!(caps.peak_tops.is_none());
     }
 
     #[test]

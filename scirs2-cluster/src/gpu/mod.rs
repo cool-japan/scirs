@@ -1,20 +1,16 @@
 //! GPU acceleration interfaces and implementations for clustering algorithms
 //!
-//! This module provides GPU acceleration capabilities for clustering algorithms,
-//! supporting multiple backends including CUDA, OpenCL, ROCm, Intel OneAPI, and Metal.
-//! When GPU acceleration is not available, algorithms automatically fall back to
-//! optimized CPU implementations.
+//! **Everything here runs on the CPU.** No device runtime (CUDA, OpenCL, ROCm, OneAPI, Metal) is
+//! part of this crate. The configurations accept these backends, and the computations then use
+//! the CPU and say so (`used_gpu` is `false`), or are an error if the fallback is switched off.
+//! Nothing reports speeds or properties of a device that was not found.
 //!
-//! # Features
+//! # Contents
 //!
-//! * **Multiple GPU Backends**: Support for CUDA, OpenCL, ROCm, Intel OneAPI, and Metal
-//! * **Automatic Fallback**: Seamless fallback to CPU when GPU is not available
-//! * **Memory Management**: Efficient GPU memory allocation and pooling
-//! * **Distance Computations**: Optimized distance matrix calculations
-//! * **Performance Monitoring**: Built-in benchmarking and performance statistics
-//! * **Device Selection**: Automatic or manual GPU device selection strategies
-//! * **Tensor Core Support**: Mixed precision and tensor core acceleration (v0.2.0)
-//! * **Advanced Memory Strategies**: Conservative, aggressive, and adaptive memory management
+//! * Distance matrices, nearest neighbors and K-means with the interface of a device computation
+//! * Source text of device kernels, for programs which bring their own runtime
+//! * Book-keeping of device memory with pools, without reserving any
+//! * Selection among devices which the caller describes
 //!
 //! # Examples
 //!
@@ -46,9 +42,6 @@
 //! let config = GpuConfig::default();
 //! let mut gpu_matrix = GpuDistanceMatrix::new(config, DistanceMetric::Euclidean, None).expect("operation should succeed");
 //!
-//! // Preload data to GPU for faster repeated computations
-//! gpu_matrix.preload_data(data.view()).expect("operation should succeed");
-//!
 //! // Compute distance matrix
 //! let distances = gpu_matrix.compute_distance_matrix(data.view()).expect("operation should succeed");
 //! ```
@@ -61,7 +54,7 @@
 //! // Create memory manager with 256-byte alignment and pool size of 100
 //! let mut memory_manager = GpuMemoryManager::new(256, 100);
 //!
-//! // Allocate GPU memory
+//! // Plan a block of memory
 //! let block = memory_manager.allocate(1024 * 1024).expect("operation should succeed"); // 1MB
 //!
 //! // Memory is automatically pooled for reuse
@@ -72,25 +65,24 @@
 //! println!("Pool efficiency: {:.2}%", memory_manager.pool_efficiency() * 100.0);
 //! ```
 //!
-//! ## GPU-Accelerated K-means (v0.2.0)
+//! ## K-means
 //!
-//! ```rust,ignore
+//! ```rust
 //! use scirs2_cluster::gpu::{GpuKMeans, GpuAccelerationConfig};
 //! use scirs2_core::ndarray::Array2;
 //!
-//! // Create GPU K-means with CUDA backend
+//! // CUDA is not available, so the configuration falls back to the CPU
 //! let config = GpuAccelerationConfig::cuda();
 //! let mut kmeans = GpuKMeans::<f64>::new(config).expect("operation should succeed");
 //!
 //! // Create sample data
 //! let data = Array2::from_shape_fn((1000, 10), |(i, j)| (i + j) as f64);
 //!
-//! // Fit K-means with GPU acceleration
 //! let result = kmeans.fit(data.view(), 10, 100, 1e-4).expect("operation should succeed");
 //!
 //! println!("Converged: {}", result.converged);
 //! println!("Iterations: {}", result.n_iterations);
-//! println!("GPU used: {}", result.metrics.used_gpu);
+//! assert!(!result.metrics.used_gpu);
 //! ```
 
 pub mod acceleration;
@@ -148,37 +140,14 @@ pub fn auto_config() -> GpuConfig {
     GpuConfig::default()
 }
 
-/// Check if a specific GPU backend is available
+/// Check if a specific GPU backend is available: only the CPU is
 pub fn is_backend_available(backend: GpuBackend) -> bool {
-    match backend {
-        GpuBackend::CpuFallback => true,
-        _ => {
-            // This is a stub implementation
-            // Real implementation would check for:
-            // - CUDA: nvidia-ml-py, cupy, or pycuda availability
-            // - OpenCL: pyopencl availability
-            // - ROCm: rocm installation
-            // - Metal: Metal framework availability (macOS)
-            // - OneAPI: Intel OneAPI toolkit installation
-            false
-        }
-    }
+    matches!(backend, GpuBackend::CpuFallback)
 }
 
-/// List all available GPU devices
+/// List all available GPU devices: none, since no device runtime is part of this crate
 pub fn list_devices() -> Vec<GpuDevice> {
-    // This is a stub implementation
-    // Real implementation would enumerate actual devices
-    vec![GpuDevice::new(
-        0,
-        "Integrated GPU".to_string(),
-        4_000_000_000, // 4GB
-        3_500_000_000, // 3.5GB available
-        "1.0".to_string(),
-        512,
-        GpuBackend::CpuFallback,
-        false,
-    )]
+    Vec::new()
 }
 
 /// Get the best available GPU device
@@ -195,41 +164,17 @@ pub fn get_best_device() -> Option<GpuDevice> {
 }
 
 /// Benchmark GPU vs CPU performance for distance computations
+///
+/// An error, because there is no GPU computation to compare with.
 pub fn benchmark_gpu_vs_cpu(
     data_size: usize,
     n_features: usize,
     metric: DistanceMetric,
 ) -> Result<BenchmarkResult, crate::error::ClusteringError> {
-    use scirs2_core::ndarray::Array2;
-    use std::time::Instant;
-
-    // Generate test data
-    let data = Array2::from_shape_fn((data_size, n_features), |(i, j)| {
-        (i * n_features + j) as f64 / 1000.0
-    });
-
-    // CPU benchmark
-    let cpu_start = Instant::now();
-    let cpu_config = GpuConfig::new(GpuBackend::CpuFallback);
-    let cpu_matrix = GpuDistanceMatrix::new(cpu_config, metric, None)?;
-    let _cpu_result = cpu_matrix.compute_distance_matrix_cpu(data.view())?;
-    let cpu_duration = cpu_start.elapsed();
-
-    // GPU benchmark (will fallback to CPU in stub implementation)
-    let gpu_start = Instant::now();
-    let gpu_config = auto_config();
-    let mut gpu_matrix = GpuDistanceMatrix::new(gpu_config, metric, None)?;
-    let _gpu_result = gpu_matrix.compute_distance_matrix(data.view())?;
-    let gpu_duration = gpu_start.elapsed();
-
-    Ok(BenchmarkResult {
-        cpu_duration_ms: cpu_duration.as_millis() as f64,
-        gpu_duration_ms: gpu_duration.as_millis() as f64,
-        speedup: cpu_duration.as_secs_f64() / gpu_duration.as_secs_f64(),
-        data_size,
-        n_features,
-        metric,
-    })
+    Err(crate::error::ClusteringError::ComputationError(format!(
+        "cannot compare {metric} distances of {data_size} x {n_features} data on a GPU and on the \
+         CPU: scirs2-cluster contains no device runtime"
+    )))
 }
 
 /// Result of GPU vs CPU benchmark
@@ -314,27 +259,26 @@ impl GpuCapabilities {
         .filter(|&backend| is_backend_available(backend))
         .collect();
 
+        let devices = list_devices();
         let mut best_devices = std::collections::HashMap::new();
-        let mut total_memory = 0;
-        let mut supports_unified = false;
-        let mut supports_double = false;
-
-        // Stub implementation
-        for backend in available_backends.iter() {
-            if let Some(device) = Self::get_best_device_for_backend(*backend) {
-                total_memory += device.total_memory;
-                supports_unified |= *backend == GpuBackend::Cuda; // CUDA typically supports unified memory
-                supports_double |= device.supports_double_precision;
-                best_devices.insert(*backend, device);
+        for &backend in &available_backends {
+            let best = devices
+                .iter()
+                .filter(|device| device.backend == backend)
+                .max_by(|a, b| a.get_device_score().total_cmp(&b.get_device_score()));
+            if let Some(device) = best {
+                best_devices.insert(backend, device.clone());
             }
         }
 
         Self {
             available_backends,
             best_devices,
-            total_gpu_memory: total_memory,
-            supports_unified_memory: supports_unified,
-            supports_double_precision: supports_double,
+            total_gpu_memory: devices.iter().map(|device| device.total_memory).sum(),
+            supports_unified_memory: false,
+            supports_double_precision: devices
+                .iter()
+                .any(|device| device.supports_double_precision),
         }
     }
 
@@ -370,29 +314,14 @@ impl GpuCapabilities {
 
         summary
     }
-
-    fn get_best_device_for_backend(backend: GpuBackend) -> Option<GpuDevice> {
-        // Stub implementation
-        match backend {
-            GpuBackend::CpuFallback => None,
-            _ => Some(GpuDevice::new(
-                0,
-                format!("{} Device", backend),
-                8_000_000_000,
-                7_000_000_000,
-                "1.0".to_string(),
-                1024,
-                backend,
-                true,
-            )),
-        }
-    }
 }
 
-/// Convenience function to check if GPU acceleration is recommended for a given problem size
+/// Whether a problem is large enough for a device to be worth trying
+///
+/// A rule of thumb about the size alone. It does not say that a device exists.
 pub fn is_gpu_recommended(n_samples: usize, n_features: usize) -> bool {
     // Simple heuristic: GPU typically beneficial for larger problems
-    let problem_size = n_samples * n_features;
+    let problem_size = n_samples.saturating_mul(n_features);
     problem_size > 10_000 && n_samples > 100
 }
 
@@ -400,14 +329,12 @@ pub fn is_gpu_recommended(n_samples: usize, n_features: usize) -> bool {
 pub fn get_recommended_tile_size(device: &GpuDevice, element_size: usize) -> usize {
     // Calculate based on available memory and compute units
     let memory_per_tile = device.available_memory / 16; // Use 1/16 of available memory per tile
-    let elements_per_tile = memory_per_tile / element_size;
+    let elements_per_tile = memory_per_tile / element_size.max(1);
     let sqrt_elements = (elements_per_tile as f64).sqrt() as usize;
 
     // Clamp to reasonable range and align to compute units
     let base_tile_size = sqrt_elements.max(32).min(1024);
-    let compute_aligned = ((base_tile_size + device.compute_units as usize - 1)
-        / device.compute_units as usize)
-        * device.compute_units as usize;
+    let compute_aligned = base_tile_size.next_multiple_of(device.compute_units.max(1) as usize);
 
     compute_aligned.min(1024)
 }
@@ -425,14 +352,14 @@ mod tests {
     #[test]
     fn test_backend_availability() {
         assert!(is_backend_available(GpuBackend::CpuFallback));
-        // Other backends return false in stub implementation
         assert!(!is_backend_available(GpuBackend::Cuda));
     }
 
     #[test]
     fn test_list_devices() {
         let devices = list_devices();
-        assert!(!devices.is_empty());
+        assert!(devices.is_empty());
+        assert!(get_best_device().is_none());
     }
 
     #[test]
@@ -445,6 +372,9 @@ mod tests {
     fn test_capabilities_detection() {
         let caps = GpuCapabilities::detect();
         assert!(!caps.summary().is_empty());
+        assert!(caps.available_backends.is_empty() && caps.best_devices.is_empty());
+        assert_eq!(caps.total_gpu_memory, 0);
+        assert!(benchmark_gpu_vs_cpu(10, 2, DistanceMetric::Euclidean).is_err());
     }
 
     #[test]

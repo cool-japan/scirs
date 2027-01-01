@@ -88,6 +88,21 @@ impl GpuDevice {
         }
     }
 
+    /// The CPU as a device; its memory is not determined and therefore zero
+    pub fn host() -> Self {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        Self::new(
+            0,
+            "CPU".to_string(),
+            0,
+            0,
+            std::env::consts::ARCH.to_string(),
+            u32::try_from(threads).unwrap_or(u32::MAX),
+            GpuBackend::CpuFallback,
+            true,
+        )
+    }
+
     /// Get memory utilization as a percentage
     pub fn memory_utilization(&self) -> f64 {
         if self.total_memory == 0 {
@@ -259,11 +274,18 @@ pub struct GpuContext {
 
 impl GpuContext {
     /// Create a new GPU context
+    ///
+    /// No device runtime is part of this crate. For a device of another backend than
+    /// [`GpuBackend::CpuFallback`] the context is therefore one of the CPU if
+    /// `config.auto_fallback` is set, and an error otherwise.
     pub fn new(device: GpuDevice, config: GpuConfig) -> Result<Self> {
         config.validate()?;
 
-        let gpu_available = Self::check_gpu_availability(&device, &config);
-        let backend_context = BackendContext::new(&device.backend)?;
+        let (gpu_available, backend_context) = match BackendContext::new(&device.backend) {
+            Ok(context) => (device.backend != GpuBackend::CpuFallback, context),
+            Err(_) if config.auto_fallback => (false, BackendContext::CpuFallback),
+            Err(error) => return Err(error),
+        };
 
         Ok(Self {
             device,
@@ -271,16 +293,6 @@ impl GpuContext {
             gpu_available,
             backend_context,
         })
-    }
-
-    /// Check if GPU acceleration is available
-    fn check_gpu_availability(device: &GpuDevice, config: &GpuConfig) -> bool {
-        // Simplified availability check
-        match (device.backend, config.preferred_backend) {
-            (GpuBackend::CpuFallback, _) => false,
-            (backend1, backend2) if backend1 == backend2 => true,
-            _ => config.auto_fallback,
-        }
     }
 
     /// Get effective backend (considering fallback)
@@ -303,34 +315,38 @@ impl GpuContext {
     }
 }
 
-/// Backend-specific context (placeholder for actual implementations)
+/// Backend-specific context
+///
+/// The handles of the device variants belong to a device runtime, and a handle of zero is no
+/// handle. This crate contains no runtime, so [`BackendContext::new`] creates only
+/// [`BackendContext::CpuFallback`].
 #[derive(Debug)]
 pub enum BackendContext {
-    /// CUDA context placeholder
+    /// CUDA context
     Cuda {
         /// Device context handle
         context_handle: u64,
         /// Stream handle
         stream_handle: u64,
     },
-    /// OpenCL context placeholder
+    /// OpenCL context
     OpenCl {
         /// Context handle
         context_handle: u64,
         /// Command queue handle
         queue_handle: u64,
     },
-    /// ROCm context placeholder
+    /// ROCm context
     Rocm {
         /// HIP context handle
         context_handle: u64,
     },
-    /// OneAPI context placeholder
+    /// OneAPI context
     OneApi {
         /// SYCL context handle
         context_handle: u64,
     },
-    /// Metal context placeholder
+    /// Metal context
     Metal {
         /// Metal device handle
         device_handle: u64,
@@ -343,35 +359,36 @@ pub enum BackendContext {
 
 impl BackendContext {
     /// Create a new backend context
+    ///
+    /// An error for every backend except [`GpuBackend::CpuFallback`].
     pub fn new(backend: &GpuBackend) -> Result<Self> {
         match backend {
-            GpuBackend::Cuda => Ok(BackendContext::Cuda {
-                context_handle: 0, // Placeholder
-                stream_handle: 0,
-            }),
-            GpuBackend::OpenCl => Ok(BackendContext::OpenCl {
-                context_handle: 0, // Placeholder
-                queue_handle: 0,
-            }),
-            GpuBackend::Rocm => Ok(BackendContext::Rocm {
-                context_handle: 0, // Placeholder
-            }),
-            GpuBackend::OneApi => Ok(BackendContext::OneApi {
-                context_handle: 0, // Placeholder
-            }),
-            GpuBackend::Metal => Ok(BackendContext::Metal {
-                device_handle: 0, // Placeholder
-                queue_handle: 0,
-            }),
             GpuBackend::CpuFallback => Ok(BackendContext::CpuFallback),
+            _ => Err(ClusteringError::ComputationError(format!(
+                "no {backend} runtime is part of scirs2-cluster; the computations run on the CPU"
+            ))),
         }
     }
 
-    /// Check if context is valid
+    /// Check if context is valid: the CPU, or a device context whose handles are set
     pub fn is_valid(&self) -> bool {
-        match self {
+        match *self {
             BackendContext::CpuFallback => true,
-            _ => true, // Simplified for stub implementation
+            BackendContext::Cuda {
+                context_handle,
+                stream_handle,
+            } => context_handle != 0 && stream_handle != 0,
+            BackendContext::OpenCl {
+                context_handle,
+                queue_handle,
+            } => context_handle != 0 && queue_handle != 0,
+            BackendContext::Rocm { context_handle } | BackendContext::OneApi { context_handle } => {
+                context_handle != 0
+            }
+            BackendContext::Metal {
+                device_handle,
+                queue_handle,
+            } => device_handle != 0 && queue_handle != 0,
         }
     }
 }
@@ -420,10 +437,33 @@ mod tests {
 
     #[test]
     fn test_backend_context_creation() {
-        let cuda_context = BackendContext::new(&GpuBackend::Cuda).expect("Operation failed");
-        assert!(cuda_context.is_valid());
+        assert!(BackendContext::new(&GpuBackend::Cuda).is_err());
+        let no_handles = BackendContext::Cuda {
+            context_handle: 0,
+            stream_handle: 0,
+        };
+        assert!(!no_handles.is_valid());
 
         let cpu_context = BackendContext::new(&GpuBackend::CpuFallback).expect("Operation failed");
         assert!(cpu_context.is_valid());
+    }
+
+    #[test]
+    fn a_context_does_not_pretend_to_have_a_device() {
+        let device = GpuDevice::new(
+            0,
+            "GPU".to_string(),
+            8_000_000_000,
+            6_000_000_000,
+            "8.0".to_string(),
+            1024,
+            GpuBackend::Cuda,
+            true,
+        );
+        let context = GpuContext::new(device.clone(), GpuConfig::cuda()).expect("falls back");
+        assert!(!context.gpu_available);
+        assert!(!context.is_gpu_accelerated());
+        assert_eq!(context.effective_backend(), GpuBackend::CpuFallback);
+        assert!(GpuContext::new(device, GpuConfig::cuda().without_fallback()).is_err());
     }
 }

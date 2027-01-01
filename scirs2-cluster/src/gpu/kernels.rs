@@ -1,7 +1,8 @@
 //! GPU Kernel Implementations for Clustering Algorithms
 //!
-//! This module provides GPU kernel source code and execution wrappers for
-//! clustering operations including distance computation, K-means, and more.
+//! This module provides the source text of GPU kernels for distance matrices and K-means. This
+//! crate contains nothing that compiles or runs them: they are for programs which bring their
+//! own device runtime, and the tests here cannot execute them.
 
 use crate::error::{ClusteringError, Result};
 use serde::{Deserialize, Serialize};
@@ -59,22 +60,22 @@ extern "C" __global__ void squared_euclidean_distance_matrix(
     const int row = blockIdx.y * tile_size + threadIdx.y;
     const int col = blockIdx.x * tile_size + threadIdx.x;
 
-    if (row >= n_samples || col >= n_samples) return;
-
-    // Load tiles into shared memory
-    for (int k = 0; k < n_features; k += blockDim.x) {
-        int feat_idx = k + threadIdx.x;
-        if (feat_idx < n_features) {
-            if (threadIdx.y < tile_size && row < n_samples) {
-                tile_a[threadIdx.y * n_features + feat_idx] = data[row * n_features + feat_idx];
-            }
-            if (threadIdx.x < tile_size && col < n_samples) {
-                tile_b[threadIdx.x * n_features + feat_idx] = data[col * n_features + feat_idx];
-            }
+    // Load tiles into shared memory. The threads of a row share its features, so that also
+    // threads outside the matrix have to take part. The block is tile_size x tile_size.
+    if (row < n_samples) {
+        for (int k = threadIdx.x; k < n_features; k += blockDim.x) {
+            tile_a[threadIdx.y * n_features + k] = data[row * n_features + k];
+        }
+    }
+    if (col < n_samples) {
+        for (int k = threadIdx.y; k < n_features; k += blockDim.y) {
+            tile_b[threadIdx.x * n_features + k] = data[col * n_features + k];
         }
     }
 
     __syncthreads();
+
+    if (row >= n_samples || col >= n_samples) return;
 
     // Compute squared Euclidean distance
     float sum = 0.0f;
@@ -277,8 +278,8 @@ extern "C" __global__ void batch_squared_euclidean(
     distances[point_idx * n_centroids + centroid_idx] = sum;
 }
 
-// Tensor core accelerated version (for supported GPUs)
-extern "C" __global__ void batch_squared_euclidean_tc(
+// Half precision input, single precision sum
+extern "C" __global__ void batch_squared_euclidean_half(
     const half* __restrict__ points,
     const half* __restrict__ centroids,
     float* __restrict__ distances,
@@ -286,7 +287,6 @@ extern "C" __global__ void batch_squared_euclidean_tc(
     const int n_centroids,
     const int n_features
 ) {
-    // Simplified version - actual implementation would use WMMA intrinsics
     const int point_idx = blockIdx.y * blockDim.y + threadIdx.y;
     const int centroid_idx = blockIdx.x * blockDim.x + threadIdx.x;
 
@@ -623,19 +623,41 @@ pub enum KernelDataType {
 }
 
 /// Get kernel source for the specified backend and operation
+///
+/// The source contains a kernel `<distance>_distance_matrix`. An error if there is none for this
+/// distance on this backend.
 pub fn get_kernel_source(backend: GpuBackend, kernel_type: DistanceKernelType) -> Result<String> {
-    match backend {
-        GpuBackend::Cuda => Ok(generate_cuda_distance_matrix_kernel()),
-        GpuBackend::OpenCl => Ok(generate_opencl_distance_matrix_kernel()),
-        GpuBackend::Metal => Ok(generate_metal_distance_kernel()),
-        GpuBackend::Rocm => Ok(generate_rocm_distance_kernel()),
-        GpuBackend::CpuFallback => Err(ClusteringError::InvalidInput(
-            "CPU fallback does not use GPU kernels".to_string(),
-        )),
-        _ => Err(ClusteringError::InvalidInput(format!(
-            "Backend {:?} not supported for kernel generation",
-            backend
-        ))),
+    let source = match backend {
+        GpuBackend::Cuda => generate_cuda_distance_matrix_kernel(),
+        GpuBackend::OpenCl => generate_opencl_distance_matrix_kernel(),
+        GpuBackend::Metal => generate_metal_distance_kernel(),
+        GpuBackend::Rocm => generate_rocm_distance_kernel(),
+        GpuBackend::CpuFallback => {
+            return Err(ClusteringError::InvalidInput(
+                "CPU fallback does not use GPU kernels".to_string(),
+            ))
+        }
+        GpuBackend::OneApi => {
+            return Err(ClusteringError::InvalidInput(format!(
+                "Backend {backend:?} not supported for kernel generation"
+            )))
+        }
+    };
+    let name = match kernel_type {
+        DistanceKernelType::Euclidean => "euclidean",
+        DistanceKernelType::SquaredEuclidean => "squared_euclidean",
+        DistanceKernelType::Manhattan => "manhattan",
+        DistanceKernelType::Cosine => "cosine",
+        DistanceKernelType::Chebyshev => "chebyshev",
+        DistanceKernelType::Minkowski => "minkowski",
+        DistanceKernelType::Hamming => "hamming",
+    };
+    if source.contains(&format!(" {name}_distance_matrix(")) {
+        Ok(source)
+    } else {
+        Err(ClusteringError::InvalidInput(format!(
+            "there is no {kernel_type:?} distance kernel for {backend:?}"
+        )))
     }
 }
 
@@ -696,7 +718,8 @@ pub fn calculate_kernel_config(
         block_size,
         grid_size,
         shared_mem_size,
-        use_tensor_cores: matches!(backend, GpuBackend::Cuda | GpuBackend::Rocm),
+        // No kernel of this module contains tensor core instructions.
+        use_tensor_cores: false,
         data_type: KernelDataType::Float32,
     }
 }
@@ -752,6 +775,17 @@ mod tests {
 
         let cpu_source = get_kernel_source(GpuBackend::CpuFallback, DistanceKernelType::Euclidean);
         assert!(cpu_source.is_err());
+
+        // Every distance used to give the same source, whether it contained the kernel or not.
+        for (backend, kernel, found) in [
+            (GpuBackend::Cuda, DistanceKernelType::Manhattan, true),
+            (GpuBackend::Cuda, DistanceKernelType::Hamming, false),
+            (GpuBackend::OpenCl, DistanceKernelType::Cosine, false),
+            (GpuBackend::Rocm, DistanceKernelType::SquaredEuclidean, true),
+            (GpuBackend::Rocm, DistanceKernelType::Euclidean, false),
+        ] {
+            assert_eq!(get_kernel_source(backend, kernel).is_ok(), found);
+        }
     }
 
     #[test]
@@ -759,7 +793,7 @@ mod tests {
         let config = calculate_kernel_config(1000, 50, GpuBackend::Cuda);
         assert!(config.block_size.0 > 0);
         assert!(config.grid_size.0 > 0);
-        assert!(config.use_tensor_cores);
+        assert!(!config.use_tensor_cores);
     }
 
     #[test]
