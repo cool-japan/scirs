@@ -31,6 +31,7 @@ pub use chi2_test::{chi2_gof, chi2_independence, chi2_yates};
 pub use homogeneity::{bartlett, brown_forsythe, levene};
 pub use nonparametric::{friedman, kruskal_wallis, mann_whitney, wilcoxon};
 pub use normality::{anderson_darling, dagostino_k2, ks_2samp, shapiro_wilk};
+pub use swilk::NormalScores;
 // Re-export but rename to avoid conflicts with legacy functions
 pub use ttest::{
     ttest_1samp as enhanced_ttest_1samp, ttest_ind as enhanced_ttest_ind, ttest_ind_from_stats,
@@ -480,12 +481,45 @@ pub fn shapiro<F>(x: &ArrayView1<F>) -> StatsResult<(F, F)>
 where
     F: Float + std::iter::Sum<F> + std::ops::Div<Output = F> + NumCast + std::fmt::Display,
 {
-    swilk_generic(x)
+    shapiro_wilk_with_scores(x, NormalScores::default())
 }
 
-/// Shared entry of [`shapiro`] and [`shapiro_wilk`]: converts the sample to
-/// `f64`, runs the AS R94 kernel ([`swilk::swilk`]) and converts back.
-pub(crate) fn swilk_generic<F>(x: &ArrayView1<F>) -> StatsResult<(F, F)>
+/// Shapiro-Wilk test with a choice of the normal scores
+///
+/// The coefficients of the W statistic are built from the scores
+/// `Phi^{-1}((i - 3/8) / (n + 1/4))`. [`shapiro`] and [`shapiro_wilk`] use
+/// [`NormalScores::As111`]; pass [`NormalScores::Exact`] to reproduce
+/// `scipy.stats.shapiro` of SciPy 1.18 and later to rounding accuracy. W differs
+/// by about 1e-7 between the two, which matters for comparisons, not for
+/// decisions.
+///
+/// # Arguments
+///
+/// * `x` - Input data (any order), 3 to 5000 finite values
+/// * `scores` - How the normal scores are computed
+///
+/// # Returns
+///
+/// * A tuple containing (statistic, p-value)
+///
+/// # Errors
+///
+/// As [`shapiro`].
+///
+/// # Examples
+///
+/// ```
+/// use scirs2_core::ndarray::array;
+/// use scirs2_stats::{shapiro_wilk_with_scores, NormalScores};
+///
+/// let data = array![0.0f64, 1.0, 2.0, 4.0, 8.0];
+/// let (w, p) = shapiro_wilk_with_scores(&data.view(), NormalScores::Exact)
+///     .expect("Test operation failed");
+/// // scipy.stats.shapiro, SciPy 1.18
+/// assert!((w - 0.912400656158813).abs() < 1e-14);
+/// assert!((p - 0.482150530173392).abs() < 1e-12);
+/// ```
+pub fn shapiro_wilk_with_scores<F>(x: &ArrayView1<F>, scores: NormalScores) -> StatsResult<(F, F)>
 where
     F: Float + NumCast,
 {
@@ -503,7 +537,7 @@ where
                 "Shapiro-Wilk test input cannot be represented as f64".to_string(),
             )
         })?;
-    let (w, p) = swilk::swilk(&data)?;
+    let (w, p) = swilk::swilk(&data, scores)?;
     let to_f = |v: f64| {
         F::from(v).ok_or_else(|| {
             StatsError::ComputationError(format!(

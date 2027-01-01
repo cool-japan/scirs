@@ -37,6 +37,27 @@ const G: [f64; 2] = [-2.273, 0.459];
 /// a normal sample produces).
 const SMALL_SAMPLE_P_FLOOR: f64 = 1e-99;
 
+/// How the normal scores `Phi^{-1}((i - 3/8) / (n + 1/4))` behind the
+/// Shapiro-Wilk coefficients are computed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NormalScores {
+    /// Algorithm AS 111 (Beasley & Springer 1977), as in the published algorithm
+    /// AS R94 and in SciPy before 1.18; accurate to about 1e-7.
+    #[default]
+    As111,
+    /// The inverse normal CDF to full precision, as in SciPy 1.18.
+    Exact,
+}
+
+impl NormalScores {
+    fn quantile(self, p: f64) -> f64 {
+        match self {
+            Self::As111 => ppnd_as111(p),
+            Self::Exact => scirs2_core::numeric::erf::norm_ppf(p),
+        }
+    }
+}
+
 /// Evaluate `c[0] + c[1] x + c[2] x^2 + ...` (Horner).
 fn poly(c: &[f64], x: f64) -> f64 {
     c.iter().rev().fold(0.0, |acc, &ci| acc * x + ci)
@@ -91,7 +112,7 @@ fn ppnd_as111(p: f64) -> f64 {
 /// convention of AS R94 (`a_1 > 0` pairs with the smallest observation, i.e.
 /// the full antisymmetric vector is `(a_1, .., a_{n/2}, [0], -a_{n/2}, .., -a_1)`
 /// up to sign).
-fn coefficients(n: usize) -> Vec<f64> {
+fn coefficients(n: usize, scores: NormalScores) -> Vec<f64> {
     let nn2 = n / 2;
     if n == 3 {
         return vec![std::f64::consts::FRAC_1_SQRT_2];
@@ -99,7 +120,7 @@ fn coefficients(n: usize) -> Vec<f64> {
     let an = n as f64;
     let an25 = an + 0.25;
     let m: Vec<f64> = (1..=nn2)
-        .map(|i| ppnd_as111((i as f64 - 0.375) / an25))
+        .map(|i| scores.quantile((i as f64 - 0.375) / an25))
         .collect();
     let summ2 = 2.0 * m.iter().map(|v| v * v).sum::<f64>();
     let ssumm2 = summ2.sqrt();
@@ -130,7 +151,7 @@ fn coefficients(n: usize) -> Vec<f64> {
 /// Errors: fewer than 3 or more than [`SWILK_MAX_N`] observations, a
 /// non-finite value, or a sample of zero range (all values equal; SciPy
 /// returns `(1, 1)` with a warning there, which is not a test result).
-pub(crate) fn swilk(x: &[f64]) -> StatsResult<(f64, f64)> {
+pub(crate) fn swilk(x: &[f64], scores: NormalScores) -> StatsResult<(f64, f64)> {
     let n = x.len();
     if n < 3 {
         return Err(StatsError::InvalidArgument(format!(
@@ -165,7 +186,7 @@ pub(crate) fn swilk(x: &[f64]) -> StatsResult<(f64, f64)> {
         ));
     }
 
-    let a = coefficients(n);
+    let a = coefficients(n, scores);
     let an = n as f64;
 
     // Full antisymmetric coefficient vector in R94's sign convention:
@@ -242,7 +263,7 @@ mod tests {
     #[test]
     fn coefficient_vector_has_unit_norm() {
         for n in [3usize, 4, 5, 6, 7, 10, 11, 12, 50, 51, 1000, 5000] {
-            let a = coefficients(n);
+            let a = coefficients(n, NormalScores::As111);
             let norm2 = 2.0 * a.iter().map(|v| v * v).sum::<f64>();
             assert!((norm2 - 1.0).abs() < 1e-12, "n={n}: |a|^2 = {norm2}");
         }
