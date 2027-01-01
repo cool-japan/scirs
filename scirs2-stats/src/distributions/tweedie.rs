@@ -33,45 +33,14 @@
 //! - Dunn, P. K. & Smyth, G. K. (2005). Series evaluation of Tweedie exponential
 //!   dispersion model densities. Statistics and Computing 15: 267-280.
 
+use super::special::{ln_gamma, ln_poisson_kernel};
 use crate::error::{StatsError, StatsResult};
 use crate::sampling::SampleableDistribution;
 use scirs2_core::numeric::{Float, NumCast};
 use scirs2_core::random::prelude::*;
 use scirs2_core::random::rand_distributions::Distribution as _;
-use scirs2_core::random::Uniform as RandUniform;
+use scirs2_core::random::{Poisson as RandPoisson, Uniform as RandUniform};
 use std::f64::consts::PI;
-
-// ──────────────────────────────────────────────────────────────────────────────
-// Helper: log-gamma via Lanczos
-// ──────────────────────────────────────────────────────────────────────────────
-
-fn ln_gamma(x: f64) -> f64 {
-    let coeffs = [
-        0.99999999999980993_f64,
-        676.5203681218851,
-        -1259.1392167224028,
-        771.32342877765313,
-        -176.61502916214059,
-        12.507343278686905,
-        -0.13857109526572012,
-        9.9843695780195716e-6,
-        1.5056327351493116e-7,
-    ];
-    if x < 0.5 {
-        return PI.ln() - (PI * x).sin().ln() - ln_gamma(1.0 - x);
-    }
-    let xm1 = x - 1.0;
-    let mut s = coeffs[0];
-    for (k, &c) in coeffs[1..].iter().enumerate() {
-        s += c / (xm1 + k as f64 + 1.0);
-    }
-    let t = xm1 + 7.5;
-    0.5 * (2.0 * PI).ln() + (xm1 + 0.5) * t.ln() - t + s.ln()
-}
-
-fn gamma_fn(x: f64) -> f64 {
-    ln_gamma(x).exp()
-}
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Tweedie distribution
@@ -159,15 +128,23 @@ impl<F: Float + NumCast + std::fmt::Display> Tweedie<F> {
             return 0.0; // No point mass at 0 outside (1,2) range
         }
 
-        let lambda = mu_f64.powf(2.0 - p_f64) / (phi_f64 * (2.0 - p_f64));
-        (-lambda).exp()
+        (-CompoundParameters::new(mu_f64, phi_f64, p_f64).lambda).exp()
     }
 
-    /// Log probability density function (for p ∈ (1, 2), x > 0).
+    /// Logarithm of the probability density function.
     ///
-    /// Uses the Dunn-Smyth series expansion truncated to `max_terms` terms.
+    /// For p ∈ (1, 2) the density is a series over the number of gamma summands. It is summed
+    /// outwards from its largest term, and `max_terms` limits the number of terms: about
+    /// `10 sqrt(λ)` contribute, where λ is the Poisson rate (see [`Self::prob_zero`]); with a
+    /// smaller limit the result is too small. [`Self::pdf`] has no limit.
+    ///
+    /// The value at x = 0 is then the logarithm of the point mass at zero. For p = 1 the
+    /// distribution is discrete, `φ · Poisson(μ / φ)`, and this is the logarithm of its mass.
     pub fn log_pdf(&self, x: F, max_terms: usize) -> f64 {
-        let x_f64: f64 = NumCast::from(x).unwrap_or(0.0);
+        let x_f64: f64 = NumCast::from(x).unwrap_or(f64::NAN);
+        if x_f64.is_nan() {
+            return x_f64;
+        }
         let mu_f64: f64 = NumCast::from(self.mu).unwrap_or(1.0);
         let phi_f64: f64 = NumCast::from(self.phi).unwrap_or(1.0);
         let p_f64: f64 = NumCast::from(self.p).unwrap_or(1.5);
@@ -188,20 +165,23 @@ impl<F: Float + NumCast + std::fmt::Display> Tweedie<F> {
 
         // Compound Poisson-Gamma (1 < p < 2)
         if p_f64 > 1.0 && p_f64 < 2.0 {
-            if x_f64 <= 0.0 {
-                let lambda = mu_f64.powf(2.0 - p_f64) / (phi_f64 * (2.0 - p_f64));
-                return -lambda;
+            if x_f64 < 0.0 {
+                return f64::NEG_INFINITY;
             }
-            return self.log_pdf_cpg(x_f64, mu_f64, phi_f64, p_f64, max_terms);
+            let compound = CompoundParameters::new(mu_f64, phi_f64, p_f64);
+            if x_f64 == 0.0 {
+                return -compound.lambda;
+            }
+            return compound.log_pdf(x_f64, max_terms);
         }
 
         // General case (p > 2): no closed form, use saddlepoint approximation
         self.log_pdf_saddlepoint(x_f64, mu_f64, phi_f64, p_f64)
     }
 
-    /// PDF (wrapper that uses a default of 100 terms for the series).
+    /// Probability density function, see [`Self::log_pdf`].
     pub fn pdf(&self, x: F) -> f64 {
-        self.log_pdf(x, 100).exp()
+        self.log_pdf(x, usize::MAX).exp()
     }
 
     // ── Closed-form special cases ──────────────────────────────────────────────
@@ -212,10 +192,13 @@ impl<F: Float + NumCast + std::fmt::Display> Tweedie<F> {
     }
 
     fn log_pdf_poisson(&self, x: f64, mu: f64, phi: f64) -> f64 {
-        // Poisson(mu/phi): P(X=k) = e^{-λ} λ^k / k!  where λ = mu/phi
-        let k = x.round() as u64;
-        let lambda = mu / phi;
-        -(lambda) + k as f64 * lambda.ln() - ln_gamma(k as f64 + 1.0)
+        // X = φ N with N ~ Poisson(μ/φ), which has the variance φ μ of the family
+        let count = x / phi;
+        let k = count.round();
+        if k < 0.0 || (count - k).abs() > 1e-10 * k.max(1.0) {
+            return f64::NEG_INFINITY;
+        }
+        ln_poisson_kernel(k, mu / phi)
     }
 
     fn log_pdf_gamma(&self, x: f64, mu: f64, phi: f64) -> f64 {
@@ -236,40 +219,6 @@ impl<F: Float + NumCast + std::fmt::Display> Tweedie<F> {
         let lambda = 1.0 / phi;
         0.5 * (lambda.ln() - (2.0 * PI * x * x * x).ln())
             - lambda * (x - mu) * (x - mu) / (2.0 * mu * mu * x)
-    }
-
-    // ── Compound Poisson-Gamma series (Dunn & Smyth 2005) ─────────────────────
-
-    fn log_pdf_cpg(&self, x: f64, mu: f64, phi: f64, p: f64, max_terms: usize) -> f64 {
-        let alpha = (2.0 - p) / (p - 1.0); // > 0
-        let lambda = mu.powf(2.0 - p) / (phi * (2.0 - p));
-        let theta = -mu.powf(1.0 - p) / (1.0 - p);
-
-        // Constant part
-        let log_const = x * theta - mu.powf(2.0 - p) / (phi * (2.0 - p)) - x.ln();
-
-        // Series: log sum_{j=1}^∞ W_j
-        let mut log_w_vec: Vec<f64> = Vec::with_capacity(max_terms);
-
-        for j in 1..=max_terms {
-            let jf = j as f64;
-            let log_wj = jf * (alpha * x.ln() - (alpha * phi).ln() + lambda.ln())
-                - ln_gamma(jf * alpha + 1.0)
-                - ln_gamma(jf + 1.0);
-            log_w_vec.push(log_wj);
-
-            // Early stopping if contributions become negligible
-            if j > 5 && log_wj < log_w_vec[0] - 50.0 {
-                break;
-            }
-        }
-
-        // log-sum-exp
-        let max_lw = log_w_vec.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let sum_exp: f64 = log_w_vec.iter().map(|&lw| (lw - max_lw).exp()).sum();
-        let log_series = max_lw + sum_exp.ln();
-
-        log_const - (phi * x).ln() + log_series
     }
 
     // ── Saddlepoint approximation for p > 2 ───────────────────────────────────
@@ -300,6 +249,8 @@ impl<F: Float + NumCast + std::fmt::Display> Tweedie<F> {
 
         if p_f64 > 1.0 && p_f64 < 2.0 {
             self.sample_cpg(mu_f64, phi_f64, p_f64, rng)
+        } else if (p_f64 - 1.0).abs() < 1e-10 {
+            phi_f64 * self.sample_poisson(mu_f64 / phi_f64, rng)
         } else if (p_f64 - 2.0).abs() < 1e-10 {
             self.sample_gamma_dist(mu_f64, phi_f64, rng)
         } else if (p_f64 - 0.0).abs() < 1e-10 {
@@ -325,49 +276,24 @@ impl<F: Float + NumCast + std::fmt::Display> Tweedie<F> {
 
     /// Compound Poisson-Gamma sampling: N ~ Poisson(λ), Y = sum_{i=1}^N Gamma(α, β)
     fn sample_cpg<R: Rng + ?Sized>(&self, mu: f64, phi: f64, p: f64, rng: &mut R) -> f64 {
-        let lambda = mu.powf(2.0 - p) / (phi * (2.0 - p));
-        let alpha = (2.0 - p) / (p - 1.0);
-        let beta = phi * (p - 1.0) * mu.powf(p - 1.0);
-
-        // Sample N ~ Poisson(lambda)
+        let CompoundParameters {
+            lambda,
+            shape,
+            scale,
+        } = CompoundParameters::new(mu, phi, p);
         let n = self.sample_poisson(lambda, rng);
-
-        if n == 0 {
+        if n == 0.0 {
             return 0.0;
         }
-
-        // Sum N independent Gamma(alpha, beta) samples
-        let mut total = 0.0;
-        for _ in 0..n {
-            total += self.sample_gamma_raw(alpha, beta, rng);
-        }
-        total
+        // The sum of n gamma variables of equal scale is a gamma variable
+        self.sample_gamma_raw(n * shape, scale, rng)
     }
 
-    fn sample_poisson<R: Rng + ?Sized>(&self, lambda: f64, rng: &mut R) -> usize {
-        // Knuth's algorithm for small lambda; normal approximation for large
-        if lambda < 30.0 {
-            let target = (-lambda).exp();
-            let mut k = 0_usize;
-            let mut p = 1.0_f64;
-            loop {
-                p *= self.uniform_distr.sample(rng);
-                if p <= target {
-                    break;
-                }
-                k += 1;
-                if k > 10_000 {
-                    break;
-                }
-            }
-            k
-        } else {
-            // Normal approximation
-            let u1: f64 = self.uniform_distr.sample(rng).max(f64::EPSILON);
-            let u2: f64 = self.uniform_distr.sample(rng);
-            let z = (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos();
-            let sample = lambda + lambda.sqrt() * z;
-            sample.round().max(0.0) as usize
+    fn sample_poisson<R: Rng + ?Sized>(&self, lambda: f64, rng: &mut R) -> f64 {
+        match RandPoisson::new(lambda) {
+            Ok(poisson) => poisson.sample(rng),
+            // A rate beyond the sampler's range: the relative spread is below 1e-8
+            Err(_) => lambda,
         }
     }
 
@@ -413,6 +339,75 @@ impl<F: Float + NumCast + std::fmt::Display> Tweedie<F> {
             samples.push(f_s);
         }
         Ok(samples)
+    }
+}
+
+/// The distribution for 1 < p < 2 as the sum of N ~ Poisson(λ) independent gamma variables
+struct CompoundParameters {
+    lambda: f64,
+    shape: f64,
+    scale: f64,
+}
+
+impl CompoundParameters {
+    fn new(mu: f64, phi: f64, p: f64) -> Self {
+        Self {
+            lambda: mu.powf(2.0 - p) / (phi * (2.0 - p)),
+            shape: (2.0 - p) / (p - 1.0),
+            scale: phi * (p - 1.0) * mu.powf(p - 1.0),
+        }
+    }
+
+    /// Log-density at x > 0: the sum over j of P(N = j) and the density of j gamma variables
+    ///
+    /// The terms have a single maximum in j (Dunn & Smyth 2005), and the sum starts there.
+    fn log_pdf(&self, x: f64, max_terms: usize) -> f64 {
+        if x == f64::INFINITY {
+            return f64::NEG_INFINITY;
+        }
+        let y = x / self.scale;
+        let ln_term = |j: f64| {
+            let shape = j * self.shape;
+            ln_poisson_kernel(j, self.lambda) + ln_poisson_kernel(shape, y) + shape.ln()
+        };
+
+        // Without the slowly varying factors the maximum is where
+        // (λ / j) (y / (j α))^α = 1, with α the shape of one summand.
+        let alpha = self.shape;
+        let estimate = ((self.lambda.ln() + alpha * (y / alpha).ln()) / (1.0 + alpha)).exp();
+        let mut peak = estimate.round().max(1.0);
+        let mut ln_peak = ln_term(peak);
+        for direction in [1.0, -1.0] {
+            while peak + direction >= 1.0 {
+                let next = ln_term(peak + direction);
+                // `>` also ends the search where j + 1 == j
+                if !(next > ln_peak) {
+                    break;
+                }
+                peak += direction;
+                ln_peak = next;
+            }
+        }
+        if ln_peak == f64::NEG_INFINITY {
+            return ln_peak;
+        }
+
+        let mut sum = 1.0;
+        let mut terms = 1;
+        let (mut up, mut down) = (Some(peak + 1.0), Some(peak - 1.0).filter(|&j| j >= 1.0));
+        while (up.is_some() || down.is_some()) && terms < max_terms {
+            for (next, direction) in [(&mut up, 1.0), (&mut down, -1.0)] {
+                if let Some(j) = *next {
+                    let term = (ln_term(j) - ln_peak).exp();
+                    sum += term;
+                    terms += 1;
+                    let follower = j + direction;
+                    *next = (term > 1e-18 * sum && follower >= 1.0 && follower != j)
+                        .then_some(follower);
+                }
+            }
+        }
+        ln_peak + sum.ln() - x.ln()
     }
 }
 
@@ -516,5 +511,77 @@ mod tests {
         // log_pdf at x>0 should be finite
         let log_p1 = tw.log_pdf(1.0f64, 100);
         assert!(log_p1.is_finite(), "log_p1={}", log_p1);
+    }
+
+    /// The series had the wrong summands and normalization. References: direct summation of the
+    /// compound Poisson-gamma density with mpmath; the rates λ go from 0.2 to 7e5.
+    #[test]
+    fn test_compound_density_references() {
+        for (mu, phi, p, x, want) in [
+            (1.0, 1.0, 1.5, 1.0, -1.0286152203419826),
+            (1.0, 0.004, 1.5, 1.0, 1.8414167380621767),
+            (2.0, 1e-05, 1.25, 2.001, 4.3829762158320286),
+            (3.0, 2.0, 1.9, 0.01, 0.76961021886859287),
+            (0.5, 1.0, 1.05, 2.0, -2.3724175028771401),
+            (1.0, 1.0, 1.01, 0.5, -17.555711475741896),
+            (1.0, 1.0, 1.5, 1e-06, -0.61370563888077605),
+            (1.0, 1.0, 1.5, 500.0, -918.14139180463425),
+        ] {
+            let tw = Tweedie::new(mu, phi, p).expect("valid params");
+            let got = tw.log_pdf(x, usize::MAX);
+            assert!(
+                (got - want).abs() < 2e-13 * want.abs().max(1.0),
+                "({mu}, {phi}, {p}) at {x}: {got} vs {want}"
+            );
+            let pdf = tw.pdf(x);
+            assert!((pdf - want.exp()).abs() <= 1e-11 * want.exp(), "pdf {pdf}");
+        }
+    }
+
+    /// Point mass and density add up to 1, and the mean is μ
+    #[test]
+    fn test_compound_density_is_normalized() {
+        let tw = Tweedie::new(2.0f64, 0.5, 1.5).expect("valid params");
+        let n = 40_000;
+        let h = 40.0 / n as f64;
+        let (mut mass, mut mean) = (tw.prob_zero(), 0.0);
+        for i in 0..n {
+            let x = (i as f64 + 0.5) * h;
+            mass += h * tw.pdf(x);
+            mean += h * x * tw.pdf(x);
+        }
+        assert!((mass - 1.0).abs() < 1e-6, "mass {mass}");
+        assert!((mean - 2.0).abs() < 1e-6, "mean {mean}");
+    }
+
+    #[test]
+    fn test_support() {
+        let tw = Tweedie::new(1.0f64, 1.0, 1.5).expect("valid params");
+        assert_eq!(tw.pdf(-1.0), 0.0);
+        assert_eq!(tw.pdf(f64::INFINITY), 0.0);
+        assert!(tw.pdf(f64::NAN).is_nan());
+        assert_eq!(tw.pdf(0.0), tw.prob_zero());
+        // p = 1 is φ Poisson(μ/φ): P(X = 1) = P(N = 2) with mean 2
+        let poisson = Tweedie::new(1.0f64, 0.5, 1.0).expect("valid params");
+        assert!((poisson.pdf(1.0) - 2.0 * (-2.0_f64).exp()).abs() < 1e-15);
+        assert_eq!(poisson.pdf(-1.0), 0.0);
+        assert_eq!(poisson.pdf(0.75), 0.0);
+        let mut rng = SmallRng::seed_from_u64(7);
+        let samples = poisson.rvs(4000, &mut rng).expect("sampling");
+        assert!(samples.iter().all(|x| (2.0 * x).fract() == 0.0));
+        let mean = samples.iter().sum::<f64>() / 4000.0;
+        assert!((mean - 1.0).abs() < 0.06, "mean {mean}");
+    }
+
+    /// Mean and variance of the samples at a large Poisson rate
+    #[test]
+    fn test_sampling_moments_large_rate() {
+        let tw = Tweedie::new(1.0f64, 0.004, 1.5).expect("valid params");
+        let mut rng = SmallRng::seed_from_u64(11);
+        let samples = tw.rvs(20_000, &mut rng).expect("sampling");
+        let mean = samples.iter().sum::<f64>() / 20_000.0;
+        let var = samples.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / 20_000.0;
+        assert!((mean - 1.0).abs() < 0.0025, "mean {mean}");
+        assert!((var / 0.004 - 1.0).abs() < 0.05, "variance {var}");
     }
 }
