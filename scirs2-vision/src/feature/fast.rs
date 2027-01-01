@@ -103,7 +103,9 @@ pub fn fast_corners(
                 (x as i32 + circle16[12].0) as usize,
             ]];
 
-            // At least 3 of these 4 pixels must be either all brighter or all darker
+            // Every fourth pixel of the circle is tested, so an arc of n_consecutive pixels
+            // contains at least n_consecutive / 4 of them (2 for FAST-9, 3 for FAST-12).
+            let required = n_consecutive / 4;
             let mut brighter_count = 0;
             let mut darker_count = 0;
 
@@ -133,7 +135,7 @@ pub fn fast_corners(
             }
 
             // Quick rejection
-            if brighter_count < 3 && darker_count < 3 {
+            if brighter_count < required && darker_count < required {
                 continue;
             }
 
@@ -334,6 +336,44 @@ mod tests {
         // The algorithm should at least produce a valid output image
         let corners = result.expect("Operation failed");
         assert_eq!(corners.dimensions(), (20, 20));
+    }
+
+    #[test]
+    fn fast_accepts_every_arc_of_the_requested_length() {
+        let circle = [
+            (0, -3),
+            (1, -3),
+            (2, -2),
+            (3, -1),
+            (3, 0),
+            (3, 1),
+            (2, 2),
+            (1, 3),
+            (0, 3),
+            (-1, 3),
+            (-2, 2),
+            (-3, 1),
+            (-3, 0),
+            (-3, -1),
+            (-2, -2),
+            (-1, -3),
+        ];
+        for n in [9, 12] {
+            for start in 0..16 {
+                let mut img = GrayImage::from_pixel(9, 9, Luma([100u8]));
+                for k in 0..n {
+                    let (dx, dy) = circle[(start + k) % 16];
+                    img.put_pixel((4 + dx) as u32, (4 + dy) as u32, Luma([200u8]));
+                }
+                let img = DynamicImage::ImageLuma8(img);
+                let detected = |n| {
+                    let corners = fast_corners(&img, 20.0, n, false).expect("fast_corners");
+                    corners.get_pixel(4, 4)[0] > 0
+                };
+                assert!(detected(n), "arc of {n} from {start}");
+                assert!(!detected(n + 1), "arc of {n} from {start}");
+            }
+        }
     }
 
     #[test]

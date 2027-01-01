@@ -252,8 +252,10 @@ fn detect_fast(image: &Array2<f64>, threshold: u8, n: usize) -> Result<Vec<(usiz
             let bright_count = vals.iter().filter(|&&v| v > high).count();
             let dark_count = vals.iter().filter(|&&v| v < low).count();
 
-            if bright_count < 2 && dark_count < 2 {
-                continue; // fails pre-test: cannot have ≥9 contiguous
+            // Every fourth ring pixel is tested, so n contiguous pixels contain at least
+            // n / 4 of them.
+            if bright_count < n / 4 && dark_count < n / 4 {
+                continue;
             }
 
             // Full ring check – look for n contiguous above or below
@@ -434,6 +436,10 @@ fn generate_brief_pairs(patch_radius: usize) -> Vec<(i32, i32, i32, i32)> {
     let total = DESC_BITS; // 256 pairs
     let mut pairs = Vec::with_capacity(total);
 
+    // Points outside the disc are rejected: a rotation would move them out of the patch, and
+    // beyond the image for a keypoint near its border.
+    let in_disc = |r: i32, c: i32| r * r + c * c <= limit * limit;
+
     // Use LCG to generate reproducible Gaussian-like samples within [-limit, limit]
     let mut state: u64 = 0xDEAD_BEEF_CAFE_BABE;
 
@@ -459,7 +465,7 @@ fn generate_brief_pairs(patch_radius: usize) -> Vec<(i32, i32, i32, i32)> {
         let r2 = next_i32(&mut state).clamp(-limit, limit);
         let c2 = next_i32(&mut state).clamp(-limit, limit);
         // Avoid identical pairs
-        if !(r1 == r2 && c1 == c2) {
+        if !(r1 == r2 && c1 == c2) && in_disc(r1, c1) && in_disc(r2, c2) {
             pairs.push((r1, c1, r2, c2));
         }
     }
@@ -489,12 +495,19 @@ fn brief_descriptor(
 
     let mut words = [0u32; DESC_WORDS];
 
-    for (bit_idx, (dr1, dc1, dr2, dc2)) in pairs.iter().enumerate() {
-        // Rotate the offsets into the image frame
-        let rot_r1 = (cos_a * *dr1 as f64 - sin_a * *dc1 as f64).round() as i64;
-        let rot_c1 = (sin_a * *dr1 as f64 + cos_a * *dc1 as f64).round() as i64;
-        let rot_r2 = (cos_a * *dr2 as f64 - sin_a * *dc2 as f64).round() as i64;
-        let rot_c2 = (sin_a * *dr2 as f64 + cos_a * *dc2 as f64).round() as i64;
+    // The orientation is measured from the x axis (columns) towards the y axis (rows), so the
+    // pattern has to turn in the same direction.
+    let rotate = |dr: i32, dc: i32| -> (i64, i64) {
+        let (dr, dc) = (f64::from(dr), f64::from(dc));
+        (
+            (sin_a * dc + cos_a * dr).round() as i64,
+            (cos_a * dc - sin_a * dr).round() as i64,
+        )
+    };
+
+    for (bit_idx, &(dr1, dc1, dr2, dc2)) in pairs.iter().enumerate() {
+        let (rot_r1, rot_c1) = rotate(dr1, dc1);
+        let (rot_r2, rot_c2) = rotate(dr2, dc2);
 
         let nr1 = (row as i64 + rot_r1).clamp(0, rows as i64 - 1) as usize;
         let nc1 = (col as i64 + rot_c1).clamp(0, cols as i64 - 1) as usize;
@@ -649,6 +662,55 @@ mod tests {
             !corners.is_empty(),
             "Expected FAST corners on bright square"
         );
+    }
+
+    #[test]
+    fn descriptors_follow_rotations_of_the_image() {
+        let size = 41;
+        let radius = 15;
+        // Smooth texture without symmetry
+        let mut image = Array2::from_shape_fn((size, size), |(r, c)| {
+            let (r, c) = (r as f64, c as f64);
+            0.5 + 0.2 * (0.31 * r + 0.17 * c).sin()
+                + 0.2 * (0.23 * c - 0.11 * r + 1.0).cos()
+                + 0.004 * c
+        });
+        let center = size / 2;
+        let angle = intensity_centroid_orientation(&image, center, center, radius);
+        let descriptor =
+            brief_descriptor(&image, center, center, angle, radius).expect("descriptor");
+        for quarter in 1..=3 {
+            // A quarter turn from the x axis (columns) to the y axis (rows)
+            image = Array2::from_shape_fn((size, size), |(r, c)| image[[size - 1 - c, r]]);
+            let rotated_angle = intensity_centroid_orientation(&image, center, center, radius);
+            let turn = rotated_angle - angle - f64::from(quarter) * PI / 2.0;
+            assert!(turn.sin().abs() < 1e-9 && turn.cos() > 0.0, "turn {turn}");
+            let rotated = brief_descriptor(&image, center, center, rotated_angle, radius)
+                .expect("descriptor");
+            let distance = hamming_distance(&descriptor, &rotated);
+            assert!(
+                distance <= 4,
+                "{quarter} quarter turns: distance {distance}"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_accepts_every_arc_of_the_requested_length() {
+        for n in [5, 9, 12] {
+            for start in 0..16 {
+                let mut image = Array2::<f64>::from_elem((9, 9), 0.5);
+                for k in 0..n {
+                    let (dr, dc) = bresenham_circle_16()[(start + k) % 16];
+                    image[[(4 + dr) as usize, (4 + dc) as usize]] = 1.0;
+                }
+                let corners = detect_fast(&image, 20, n).expect("detect_fast");
+                assert_eq!(corners, vec![(4, 4)], "arc of {n} from {start}");
+                assert!(detect_fast(&image, 20, n + 1)
+                    .expect("detect_fast")
+                    .is_empty());
+            }
+        }
     }
 
     #[test]

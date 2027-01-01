@@ -22,9 +22,10 @@ pub struct ORBConfig {
     pub n_levels: usize,
     /// FAST corner threshold (pixel intensity difference).
     pub fast_threshold: u8,
-    /// Border margin (pixels) excluded from detection.
+    /// Border margin (pixels) excluded from detection. At least `patch_size / 2` is used,
+    /// so that the patch of a keypoint never extends beyond the image.
     pub edge_threshold: usize,
-    /// Patch radius for descriptor and orientation (pixels).
+    /// Diameter of the circular patch for descriptor and orientation (pixels).
     pub patch_size: usize,
 }
 
@@ -185,7 +186,8 @@ fn detect_fast(image: &[Vec<f32>], threshold: f32, edge: usize) -> Vec<(usize, u
             let hi = ip + threshold;
             let lo = ip - threshold;
 
-            // Fast reject: check pixels 1, 5, 9, 13 (compass directions).
+            // Fast reject: check pixels 1, 5, 9, 13 (compass directions). An arc of 9 pixels
+            // contains at least two of them. (Three hold only for FAST-12.)
             let compass = [CIRCLE_3[0], CIRCLE_3[4], CIRCLE_3[8], CIRCLE_3[12]];
             let n_above = compass
                 .iter()
@@ -195,7 +197,7 @@ fn detect_fast(image: &[Vec<f32>], threshold: f32, edge: usize) -> Vec<(usize, u
                 .iter()
                 .filter(|&&(dr, dc)| image[(r as i32 + dr) as usize][(c as i32 + dc) as usize] < lo)
                 .count();
-            if n_above < 3 && n_below < 3 {
+            if n_above < 2 && n_below < 2 {
                 continue;
             }
 
@@ -232,33 +234,71 @@ fn detect_fast(image: &[Vec<f32>], threshold: f32, edge: usize) -> Vec<(usize, u
 // ─── Orientation via intensity centroid ──────────────────────────────────────
 
 /// Compute patch orientation using the intensity centroid method.
+///
+/// The moments are taken over a disc: the corners of a square patch would favour
+/// its diagonals, and the angle would not follow a rotation of the image.
 fn compute_orientation(image: &[Vec<f32>], r: usize, c: usize, half_patch: usize) -> f32 {
     let rows = image.len();
     let cols = image.first().map_or(0, |r| r.len());
-    let mut m01 = 0.0_f32;
-    let mut m10 = 0.0_f32;
+    let radius = half_patch as i32;
+    let mut m01 = 0.0_f64;
+    let mut m10 = 0.0_f64;
 
-    for dr in -(half_patch as i32)..=(half_patch as i32) {
+    for dr in -radius..=radius {
         let rr = (r as i32 + dr).clamp(0, rows as i32 - 1) as usize;
-        for dc in -(half_patch as i32)..=(half_patch as i32) {
+        for dc in -radius..=radius {
+            if !in_disc(dr, dc, radius) {
+                continue;
+            }
             let cc = (c as i32 + dc).clamp(0, cols as i32 - 1) as usize;
-            let v = image[rr][cc];
-            m10 += dc as f32 * v;
-            m01 += dr as f32 * v;
+            let v = f64::from(image[rr][cc]);
+            m10 += f64::from(dc) * v;
+            m01 += f64::from(dr) * v;
         }
     }
-    m01.atan2(m10)
+    m01.atan2(m10) as f32
 }
 
 // ─── Steered BRIEF ───────────────────────────────────────────────────────────
 
-/// Rotate a test pair by `angle` (radians) and round to integer offsets.
+/// Whether an offset lies in the disc of the given radius.
 #[inline]
-fn rotate_pair(dy: i32, dx: i32, angle: f32) -> (i32, i32) {
-    let cos_a = angle.cos();
-    let sin_a = angle.sin();
-    let dy_r = (cos_a * dy as f32 - sin_a * dx as f32).round() as i32;
-    let dx_r = (sin_a * dy as f32 + cos_a * dx as f32).round() as i32;
+fn in_disc(dy: i32, dx: i32, radius: i32) -> bool {
+    dy * dy + dx * dx <= radius * radius
+}
+
+/// Generate `n_bits` test pairs whose points all lie in the disc inscribed in the patch.
+///
+/// A rotation moves points from the corners of a square patch out of it. Clamping them back
+/// would sample other places than in the unrotated patch.
+#[allow(clippy::type_complexity)]
+fn generate_disc_pairs(n_bits: usize, patch_size: usize) -> Vec<((i32, i32), (i32, i32))> {
+    let radius = (patch_size / 2) as i32;
+    let mut candidates = 2 * n_bits;
+    loop {
+        // A longer sequence starts with the same pairs, so the result does not depend on
+        // the number of candidates.
+        let mut pairs =
+            generate_test_pairs(candidates, patch_size, BRIEFPattern::Gaussian, 0x0EB31337);
+        pairs.retain(|&((py, px), (qy, qx))| in_disc(py, px, radius) && in_disc(qy, qx, radius));
+        if pairs.len() >= n_bits {
+            pairs.truncate(n_bits);
+            return pairs;
+        }
+        candidates *= 2;
+    }
+}
+
+/// Rotate an offset by `angle` (radians) and round it to integers.
+///
+/// The angle is measured like the orientation `atan2(m01, m10)`, from the x axis (columns)
+/// towards the y axis (rows).
+#[inline]
+fn rotate_offset(dy: i32, dx: i32, angle: f32) -> (i32, i32) {
+    let (sin_a, cos_a) = f64::from(angle).sin_cos();
+    let (dy, dx) = (f64::from(dy), f64::from(dx));
+    let dy_r = (sin_a * dx + cos_a * dy).round() as i32;
+    let dx_r = (cos_a * dx - sin_a * dy).round() as i32;
     (dy_r, dx_r)
 }
 
@@ -270,7 +310,6 @@ fn compute_steered_brief(
     c: usize,
     angle: f32,
     pairs: &[((i32, i32), (i32, i32))],
-    half_patch: i32,
 ) -> ORBDescriptor {
     let rows = image.len();
     let cols = image.first().map_or(0, |r| r.len());
@@ -285,14 +324,9 @@ fn compute_steered_brief(
     };
 
     for (i, &((dy_p, dx_p), (dy_q, dx_q))) in pairs.iter().enumerate() {
-        // Rotate offsets and clamp.
-        let (dy_p_r, dx_p_r) = rotate_pair(dy_p, dx_p, angle);
-        let (dy_q_r, dx_q_r) = rotate_pair(dy_q, dx_q, angle);
-        let dy_p_c = dy_p_r.clamp(-half_patch, half_patch);
-        let dx_p_c = dx_p_r.clamp(-half_patch, half_patch);
-        let dy_q_c = dy_q_r.clamp(-half_patch, half_patch);
-        let dx_q_c = dx_q_r.clamp(-half_patch, half_patch);
-        if get(dy_p_c, dx_p_c) < get(dy_q_c, dx_q_c) {
+        let (dy_p, dx_p) = rotate_offset(dy_p, dx_p, angle);
+        let (dy_q, dx_q) = rotate_offset(dy_q, dx_q, angle);
+        if get(dy_p, dx_p) < get(dy_q, dx_q) {
             bits[i / 64] |= 1_u64 << (i % 64);
         }
     }
@@ -349,13 +383,10 @@ pub fn detect_orb(
 
     // Pre-generate test pairs once.
     let n_bits = 256_usize;
-    let half_patch = (config.patch_size / 2) as i32;
-    let pairs = generate_test_pairs(
-        n_bits,
-        config.patch_size,
-        BRIEFPattern::Gaussian,
-        0x0EB31337,
-    );
+    let half_patch = config.patch_size / 2;
+    let pairs = generate_disc_pairs(n_bits, config.patch_size);
+    // The FAST circle needs 3 pixels.
+    let margin = config.edge_threshold.max(half_patch).max(4);
     let threshold = config.fast_threshold as f32 / 255.0;
     let kp_per_level = (config.n_keypoints / config.n_levels).max(1);
     let nms_radius = (config.patch_size / 4).max(3);
@@ -368,12 +399,12 @@ pub fn detect_orb(
         if current.is_empty() || current[0].is_empty() {
             break;
         }
-        let corners = detect_fast(&current, threshold, config.edge_threshold.max(4));
+        let corners = detect_fast(&current, threshold, margin);
         let selected = nms_keypoints(corners, kp_per_level, nms_radius);
 
         for (r, c, response) in selected {
-            let angle = compute_orientation(&current, r, c, config.patch_size / 2);
-            let desc = compute_steered_brief(&current, r, c, angle, &pairs, half_patch);
+            let angle = compute_orientation(&current, r, c, half_patch);
+            let desc = compute_steered_brief(&current, r, c, angle, &pairs);
             let kp = ORBKeypoint {
                 x: c as f32 * scale,
                 y: r as f32 * scale,
@@ -422,6 +453,149 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    /// Rectangles of pseudo-random position, size and brightness with a slight noise. Without
+    /// it, adjacent corners have equal scores, and the scan order decides between them.
+    fn rectangles_image(rows: usize, cols: usize) -> Vec<Vec<f32>> {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |bound: usize| -> usize {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % bound
+        };
+        let mut image = vec![vec![0.5_f32; cols]; rows];
+        for _ in 0..120 {
+            let (top, left) = (next(rows), next(cols));
+            let (height, width) = (5 + next(20), 5 + next(20));
+            let value = next(1000) as f32 / 1000.0;
+            for row in image.iter_mut().skip(top).take(height) {
+                for pixel in row.iter_mut().skip(left).take(width) {
+                    *pixel = value;
+                }
+            }
+        }
+        for pixel in image.iter_mut().flatten() {
+            *pixel += next(1000) as f32 * 2e-5;
+        }
+        image
+    }
+
+    /// Rotates the image by 90 degrees such that the x axis turns into the y axis. The pixel
+    /// `(r, c)` moves to `(c, rows - 1 - r)`.
+    fn rotate_quarter(image: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        let rows = image.len();
+        (0..image[0].len())
+            .map(|c| (0..rows).map(|r| image[rows - 1 - r][c]).collect())
+            .collect()
+    }
+
+    fn hamming(a: &ORBDescriptor, b: &ORBDescriptor) -> u32 {
+        a.bits
+            .iter()
+            .zip(&b.bits)
+            .map(|(x, y)| (x ^ y).count_ones())
+            .sum()
+    }
+
+    #[test]
+    fn descriptors_follow_rotations_of_the_image() {
+        for edge_threshold in [31, 0] {
+            // One level, because the grid of a downscaled image does not rotate with it.
+            let config = ORBConfig {
+                n_levels: 1,
+                n_keypoints: 1000,
+                edge_threshold,
+                ..Default::default()
+            };
+            let mut image = rectangles_image(150, 190);
+            let original = detect_orb(&image, &config).expect("detect_orb");
+            assert!(original.len() > 25, "only {} keypoints", original.len());
+
+            let mut positions: Vec<(f32, f32)> =
+                original.iter().map(|(kp, _)| (kp.x, kp.y)).collect();
+            for quarter in 1..=3 {
+                let rows = image.len() as f32;
+                image = rotate_quarter(&image);
+                for position in &mut positions {
+                    *position = (rows - 1.0 - position.1, position.0);
+                }
+                let rotated = detect_orb(&image, &config).expect("detect_orb");
+                assert_eq!(rotated.len(), original.len());
+
+                for ((kp, descriptor), &(x, y)) in original.iter().zip(&positions) {
+                    let (kp_rotated, descriptor_rotated) = rotated
+                        .iter()
+                        .find(|(k, _)| k.x == x && k.y == y)
+                        .unwrap_or_else(|| panic!("no keypoint at ({x}, {y})"));
+                    let turn =
+                        kp_rotated.angle - kp.angle - quarter as f32 * std::f32::consts::FRAC_PI_2;
+                    assert!(turn.sin().abs() < 1e-4 && turn.cos() > 0.0, "turn {turn}");
+                    // A rotated offset can fall on either side of a rounding boundary.
+                    let distance = hamming(descriptor, descriptor_rotated);
+                    assert!(
+                        distance <= 4,
+                        "{quarter} quarter turns: distance {distance}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn different_keypoints_have_different_descriptors() {
+        let config = ORBConfig {
+            n_levels: 1,
+            ..Default::default()
+        };
+        let keypoints = detect_orb(&rectangles_image(150, 190), &config).expect("detect_orb");
+        for (i, (_, a)) in keypoints.iter().enumerate() {
+            for (_, b) in &keypoints[i + 1..] {
+                assert!(hamming(a, b) > 20);
+            }
+        }
+    }
+
+    #[test]
+    fn fast_accepts_every_arc_of_nine() {
+        for value in [1.0, 0.0] {
+            for start in 0..16 {
+                for length in [8, 9] {
+                    let mut image = vec![vec![0.5_f32; 9]; 9];
+                    for k in 0..length {
+                        let (dr, dc) = CIRCLE_3[(start + k) % 16];
+                        image[(4 + dr) as usize][(4 + dc) as usize] = value;
+                    }
+                    let corners = detect_fast(&image, 0.1, 4);
+                    assert_eq!(
+                        corners.len(),
+                        usize::from(length == 9),
+                        "arc of {length} from {start}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rotated_offsets_stay_in_the_patch() {
+        for patch_size in [1, 9, 31] {
+            let radius = (patch_size / 2) as i32;
+            let pairs = generate_disc_pairs(256, patch_size);
+            assert_eq!(pairs.len(), 256);
+            for step in 0..64 {
+                let angle = step as f32 * 0.1;
+                for &(p, q) in &pairs {
+                    for (dy, dx) in [p, q] {
+                        let (ry, rx) = rotate_offset(dy, dx, angle);
+                        assert!(ry.abs() <= radius && rx.abs() <= radius);
+                    }
+                }
+            }
+        }
+        // A quarter turn from the x axis leads to the y axis.
+        assert_eq!(rotate_offset(0, 5, std::f32::consts::FRAC_PI_2), (5, 0));
     }
 
     #[test]
