@@ -4,9 +4,9 @@
 //! including the Wilcoxon signed-rank test, Mann-Whitney U test, and the Kruskal-Wallis test.
 
 use crate::error::{StatsError, StatsResult};
+use crate::rank_tests::{self, from_f64, to_ordered, wilcoxon::ZeroMethod, Tail};
 use scirs2_core::ndarray::ArrayView1;
 use scirs2_core::numeric::{Float, NumCast};
-use statrs::function::gamma::gamma_ur;
 use std::cmp::Ordering;
 
 /// Performs the Wilcoxon signed-rank test for paired samples.
@@ -20,12 +20,15 @@ use std::cmp::Ordering;
 ///
 /// * `x` - First array of observations
 /// * `y` - Second array of observations (paired with `x`)
-/// * `zero_method` - How to handle zero differences: "wilcox" (default), "pratt", or "zsplit"
+/// * `zero_method` - How to handle zero differences: "wilcox" drops them, "pratt"
+///   ranks them but drops their ranks, "zsplit" gives half of their ranks to each sign
 /// * `correction` - Whether to apply continuity correction
 ///
 /// # Returns
 ///
-/// A tuple containing (test statistic, p-value)
+/// A tuple containing (test statistic, p-value) of the two-sided test: the
+/// smaller of the positive and negative rank sums, and the p-value of the normal
+/// approximation (`scipy.stats.wilcoxon(method="asymptotic")`)
 ///
 /// # Examples
 ///
@@ -68,32 +71,10 @@ where
         ));
     }
 
-    // Calculate the differences between paired observations
-    let mut differences = Vec::with_capacity(x.len());
-    for i in 0..x.len() {
-        differences.push((x[i] - y[i], i));
-    }
-
-    // Handle zero differences according to the specified _method
-    let differences = match zero_method {
-        "wilcox" => {
-            // Remove zero differences
-            differences
-                .into_iter()
-                .filter(|(diff_, _)| !diff_.is_zero())
-                .collect::<Vec<_>>()
-        }
-        "pratt" => {
-            // Include zeros in ranking
-            differences
-        }
-        "zsplit" => {
-            // Split zeros evenly between positive and negative ranks
-            // This is more complex and would require special handling
-            return Err(StatsError::InvalidArgument(
-                "zsplit _method not implemented yet".to_string(),
-            ));
-        }
+    let zero_method = match zero_method {
+        "wilcox" => ZeroMethod::Wilcox,
+        "pratt" => ZeroMethod::Pratt,
+        "zsplit" => ZeroMethod::ZSplit,
         _ => {
             return Err(StatsError::InvalidArgument(format!(
                 "Unknown zero_method: {}. Use 'wilcox', 'pratt', or 'zsplit'",
@@ -102,83 +83,10 @@ where
         }
     };
 
-    // If no non-zero differences, return error
-    if differences.is_empty() {
-        return Err(StatsError::InvalidArgument(
-            "All differences are zero, cannot perform Wilcoxon test".to_string(),
-        ));
-    }
-
-    // Sort differences by absolute value for ranking
-    let mut ranked_diffs = differences;
-    ranked_diffs.sort_by(|(a, _), (b, _)| a.abs().partial_cmp(&b.abs()).unwrap_or(Ordering::Equal));
-
-    // Assign ranks, handling ties appropriately
-    let mut ranks = vec![F::zero(); ranked_diffs.len()];
-    let mut i = 0;
-    while i < ranked_diffs.len() {
-        let current_abs_diff = ranked_diffs[i].0.abs();
-        let mut j = i;
-
-        // Find the end of the tie group
-        while j < ranked_diffs.len() - 1 && ranked_diffs[j + 1].0.abs() == current_abs_diff {
-            j += 1;
-        }
-
-        // Calculate average rank for this tie group
-        let avg_rank = F::from(i + j).expect("Failed to convert to float")
-            / F::from(2.0).expect("Failed to convert constant to float")
-            + F::one();
-
-        // Assign ranks to all tied values
-        for (idx, rank) in ranks.iter_mut().enumerate().take(j + 1).skip(i) {
-            let _original_idx = ranked_diffs[idx].1;
-            *rank = avg_rank;
-        }
-
-        i = j + 1;
-    }
-
-    // Calculate the sum of positive ranks (W+) and negative ranks (W-)
-    let mut w_plus = F::zero();
-    let mut w_minus = F::zero();
-
-    for (i, (diff_, _)) in ranked_diffs.iter().enumerate() {
-        if diff_.is_sign_positive() {
-            w_plus = w_plus + ranks[i];
-        } else {
-            w_minus = w_minus + ranks[i];
-        }
-    }
-
-    // The test statistic is the smaller of W+ and W-
-    let w = if w_plus < w_minus { w_plus } else { w_minus };
-
-    // Calculate the p-value
-    let n = F::from(ranked_diffs.len()).expect("Operation failed");
-
-    // Expected value and standard deviation under the null hypothesis
-    let w_mean = n * (n + F::one()) / F::from(4.0).expect("Failed to convert constant to float");
-    let w_sd = (n
-        * (n + F::one())
-        * (F::from(2.0).expect("Failed to convert constant to float") * n + F::one())
-        / F::from(24.0).expect("Failed to convert constant to float"))
-    .sqrt();
-
-    // Apply continuity correction if requested
-    let correction_factor = if correction {
-        F::from(0.5).expect("Failed to convert constant to float")
-    } else {
-        F::zero()
-    };
-
-    // Calculate z-statistic
-    let z = (w - w_mean + correction_factor) / w_sd;
-
-    // Convert to p-value (two-tailed test)
-    let p_value = F::from(2.0).expect("Failed to convert constant to float") * normal_cdf(-z.abs());
-
-    Ok((w, p_value))
+    let differences = to_ordered(&(x - y).view(), "x - y")?;
+    let (w, p) =
+        rank_tests::wilcoxon::asymptotic(&differences, zero_method, Tail::TwoSided, correction)?;
+    Ok((from_f64(w), from_f64(p)))
 }
 
 /// Performs the Mann-Whitney U test for independent samples.
@@ -197,7 +105,10 @@ where
 ///
 /// # Returns
 ///
-/// A tuple containing (test statistic, p-value)
+/// A tuple containing (U statistic of the first sample, p-value of the
+/// tie-corrected normal approximation), as
+/// `scipy.stats.mannwhitneyu(method="asymptotic")`. For small untied samples see
+/// [`crate::mann_whitney_u_exact`].
 ///
 /// # Examples
 ///
@@ -238,152 +149,14 @@ where
         ));
     }
 
-    // Check alternative parameter
-    match alternative {
-        "two-sided" | "less" | "greater" => {}
-        _ => {
-            return Err(StatsError::InvalidArgument(format!(
-                "Unknown alternative: {}. Use 'two-sided', 'less', or 'greater'",
-                alternative
-            )))
-        }
-    }
-
-    // Get the sizes of the samples
-    let n1 = x.len();
-    let n2 = y.len();
-
-    // Combine all values into a single vector, keeping track of which sample they're from
-    let mut all_values = Vec::with_capacity(n1 + n2);
-
-    // 0 indicates group x, 1 indicates group y
-    for &value in x.iter() {
-        all_values.push((value, 0));
-    }
-    for &value in y.iter() {
-        all_values.push((value, 1));
-    }
-
-    // Sort the values
-    all_values.sort_by(|a_, b_| a_.partial_cmp(b_).unwrap_or(Ordering::Equal));
-
-    // Assign ranks, handling ties
-    let n = all_values.len();
-    let mut ranks = vec![F::zero(); n];
-
-    let mut i = 0;
-    while i < n {
-        let current_value = all_values[i].0;
-        let mut j = i;
-
-        // Find the end of the tie group
-        while j < n - 1 && all_values[j + 1].0 == current_value {
-            j += 1;
-        }
-
-        // Calculate average rank for this tie group
-        let avg_rank = F::from(i + j).expect("Failed to convert to float")
-            / F::from(2.0).expect("Failed to convert constant to float")
-            + F::one();
-
-        // Assign ranks to all tied values
-        for rank in ranks.iter_mut().take(j + 1).skip(i) {
-            *rank = avg_rank;
-        }
-
-        i = j + 1;
-    }
-
-    // Calculate the rank sum for group x
-    let mut rank_sum_x = F::zero();
-    for i in 0..n {
-        if all_values[i].1 == 0 {
-            rank_sum_x = rank_sum_x + ranks[i];
-        }
-    }
-
-    // Calculate the U statistics
-    let n1_f = F::from(n1).expect("Failed to convert to float");
-    let n2_f = F::from(n2).expect("Failed to convert to float");
-
-    let u1 = rank_sum_x
-        - (n1_f * (n1_f + F::one())) / F::from(2.0).expect("Failed to convert constant to float");
-    let u2 = n1_f * n2_f - u1;
-
-    // The Mann-Whitney U statistic is the minimum of U1 and U2
-    let u = u1.min(u2);
-
-    // Calculate the mean and standard deviation of U under the null hypothesis
-    let mean_u = n1_f * n2_f / F::from(2.0).expect("Failed to convert constant to float");
-
-    // Calculate tie correction factor
-    let mut tie_correction = F::zero();
-    if i < n {
-        let mut i = 0;
-        while i < n {
-            let current_value = all_values[i].0;
-            let mut j = i;
-
-            // Find the end of the tie group
-            while j < n - 1 && all_values[j + 1].0 == current_value {
-                j += 1;
-            }
-
-            // If there are ties, calculate the correction factor
-            if j > i {
-                let t = F::from(j - i + 1).expect("Failed to convert to float");
-                tie_correction = tie_correction + (t.powi(3) - t);
-            }
-
-            i = j + 1;
-        }
-    }
-
-    let n_f = F::from(n).expect("Failed to convert to float");
-    let tie_correction = tie_correction / (n_f.powi(3) - n_f);
-
-    let var_u = (n1_f * n2_f * (n_f + F::one())
-        / F::from(12.0).expect("Failed to convert constant to float"))
-        * (F::one() - tie_correction);
-    let std_dev_u = var_u.sqrt();
-
-    // Apply _continuity correction if requested
-    let correction = if use_continuity {
-        F::from(0.5).expect("Failed to convert constant to float")
-    } else {
-        F::zero()
-    };
-
-    // Calculate z-score based on the alternative hypothesis
-    let z = match alternative {
-        "less" => {
-            if u == u1 {
-                (u + correction - mean_u) / std_dev_u
-            } else {
-                (u - correction - mean_u) / std_dev_u
-            }
-        }
-        "greater" => {
-            if u == u1 {
-                (u - correction - mean_u) / std_dev_u
-            } else {
-                (u + correction - mean_u) / std_dev_u
-            }
-        }
-        _ => {
-            // "two-sided"
-            (u.abs() - correction - mean_u.abs()) / std_dev_u
-        }
-    };
-
-    // Calculate p-value based on the alternative hypothesis
-    let p_value = match alternative {
-        "less" => normal_cdf(z),
-        "greater" => scirs2_core::numeric::erf::norm_sf_generic(z),
-        _ => F::from(2.0).expect("Failed to convert constant to float") * normal_cdf(-z.abs()),
-    };
-
-    Ok((u, p_value))
+    let tail = Tail::parse(alternative)?;
+    let (u, p) = rank_tests::mann_whitney::asymptotic(
+        &to_ordered(x, "x")?,
+        &to_ordered(y, "y")?,
+        tail,
+        use_continuity,
+    );
+    Ok((from_f64(u), from_f64(p)))
 }
 
 /// Performs the Kruskal-Wallis H-test for independent samples.
@@ -579,95 +352,20 @@ where
         + std::ops::AddAssign
         + std::fmt::Display,
 {
-    // Get the number of subjects (n) and treatments (k)
-    let n = data.nrows();
-    let k = data.ncols();
-
     // Check if there are at least 2 subjects and 2 treatments
-    if n < 2 || k < 2 {
+    if data.nrows() < 2 || data.ncols() < 2 {
         return Err(StatsError::InvalidArgument(
             "At least 2 subjects and 2 treatments are required for Friedman test".to_string(),
         ));
     }
 
-    // Rank data within each subject (row)
-    let mut ranks = scirs2_core::ndarray::Array2::<F>::zeros((n, k));
-
-    for i in 0..n {
-        // Extract the row
-        let row = data.row(i);
-
-        // Create a vector of (value, column_index) pairs
-        let mut rowdata = Vec::with_capacity(k);
-        for j in 0..k {
-            rowdata.push((row[j], j));
-        }
-
-        // Sort by value
-        rowdata.sort_by(|a_, b_| a_.partial_cmp(b_).unwrap_or(Ordering::Equal));
-
-        // Assign ranks, handling ties
-        let mut rank_idx = 0;
-        while rank_idx < k {
-            let current_value = rowdata[rank_idx].0;
-            let mut tied_idx = rank_idx;
-
-            // Find the end of the tie group
-            while tied_idx < k - 1 && rowdata[tied_idx + 1].0 == current_value {
-                tied_idx += 1;
-            }
-
-            // Calculate average rank for this tie group
-            let _tie_count = tied_idx - rank_idx + 1;
-            let avg_rank = F::from(rank_idx + tied_idx).expect("Failed to convert to float")
-                / F::from(2.0).expect("Failed to convert constant to float")
-                + F::one();
-
-            // Assign average rank to all tied values
-            for data_item in rowdata.iter().take(tied_idx + 1).skip(rank_idx) {
-                let col_idx = data_item.1;
-                ranks[[i, col_idx]] = avg_rank;
-            }
-
-            // Move to the next group
-            rank_idx = tied_idx + 1;
-        }
-    }
-
-    // Calculate rank sums for each treatment (column)
-    let mut rank_sums = vec![F::zero(); k];
-    for j in 0..k {
-        let mut col_sum = F::zero();
-        for i in 0..n {
-            col_sum += ranks[[i, j]];
-        }
-        rank_sums[j] = col_sum;
-    }
-
-    // Calculate the test statistic
-    let n_f = F::from(n).expect("Failed to convert to float");
-    let k_f = F::from(k).expect("Failed to convert to float");
-
-    let mut sum_ranks_squared = F::zero();
-    for &rank_sum in &rank_sums {
-        sum_ranks_squared += rank_sum.powi(2);
-    }
-
-    let chi2 = (F::from(12.0).expect("Failed to convert constant to float")
-        / (n_f * k_f * (k_f + F::one())))
-        * sum_ranks_squared
-        - F::from(3.0).expect("Failed to convert constant to float") * n_f * (k_f + F::one());
-
-    // Calculate p-value (chi-square distribution with k-1 degrees of freedom)
-    let df = k_f - F::one();
-    let p_value = chi_square_sf(chi2, df);
-
-    Ok((chi2, p_value))
-}
-
-// Helper function: standard normal CDF (`scirs2_core::numeric::erf`)
-fn normal_cdf<F: Float + NumCast>(x: F) -> F {
-    scirs2_core::numeric::erf::norm_cdf_generic(x)
+    let rows = data
+        .rows()
+        .into_iter()
+        .map(|row| to_ordered(&row, "data"))
+        .collect::<StatsResult<Vec<_>>>()?;
+    let (chi2, p) = rank_tests::friedman(&rows);
+    Ok((from_f64(chi2), from_f64(p)))
 }
 
 // Helper function: Chi-square survival function (1 - CDF)
@@ -686,26 +384,7 @@ fn normal_cdf<F: Float + NumCast>(x: F) -> F {
 fn chi_square_sf<F: Float + NumCast>(x: F, df: F) -> F {
     let x_f64 = <f64 as NumCast>::from(x).expect("Operation failed");
     let df_f64 = <f64 as NumCast>::from(df).expect("Operation failed");
-
-    if x_f64.is_nan() || df_f64.is_nan() {
-        return F::nan();
-    }
-
-    if x_f64 <= 0.0 {
-        return F::one();
-    }
-
-    // Degree of freedom must be positive (`gamma_ur` panics otherwise)
-    if df_f64 <= 0.0 {
-        return F::zero();
-    }
-    if x_f64.is_infinite() {
-        return F::zero();
-    }
-
-    let p = gamma_ur(df_f64 / 2.0, x_f64 / 2.0).clamp(0.0, 1.0);
-
-    F::from(p).expect("Failed to convert to float")
+    from_f64(rank_tests::chi2_sf(x_f64, df_f64))
 }
 
 #[cfg(test)]

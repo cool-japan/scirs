@@ -16,7 +16,10 @@
 //! - **Sign test** (paired samples, median test)
 
 use crate::error::{StatsError, StatsResult};
-use scirs2_core::ndarray::{Array1, ArrayView1, ArrayView2};
+use crate::rank_tests::{self, from_f64, ks, mann_whitney, sign, to_ordered, wilcoxon, Tail};
+#[cfg(test)]
+use scirs2_core::ndarray::Array1;
+use scirs2_core::ndarray::{ArrayView1, ArrayView2};
 use scirs2_core::numeric::{Float, NumCast};
 use std::cmp::Ordering;
 
@@ -55,7 +58,12 @@ fn chi_square_sf_f64(x: f64, df: f64) -> f64 {
     // chi2 sf = 1 - P(df/2, x/2) = Q(df/2, x/2)
     let a = df / 2.0;
     let z = x / 2.0;
-    1.0 - regularized_gamma_p(a, z)
+    if z < a + 1.0 {
+        1.0 - regularized_gamma_p(a, z)
+    } else {
+        // Q itself: 1 - P would round small p-values to 0
+        gamma_cf(a, z)
+    }
 }
 
 /// Regularized lower incomplete gamma function P(a, x)
@@ -178,42 +186,6 @@ fn ln_gamma(x: f64) -> f64 {
     0.5 * (2.0 * std::f64::consts::PI).ln() + (xm + 0.5) * t.ln() - t + sum.ln()
 }
 
-/// Rank values with average-rank tie handling.
-/// Returns (ranks, tie_group_sizes).
-fn rank_data<F: Float + NumCast>(data: &[F]) -> (Vec<f64>, Vec<usize>) {
-    let n = data.len();
-    let mut indexed: Vec<(usize, F)> = data.iter().copied().enumerate().collect();
-    indexed.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-
-    let mut ranks = vec![0.0_f64; n];
-    let mut tie_sizes = Vec::new();
-    let mut i = 0;
-    while i < n {
-        let mut j = i;
-        while j < n - 1 && indexed[j + 1].1 == indexed[i].1 {
-            j += 1;
-        }
-        let tie_count = j - i + 1;
-        if tie_count > 1 {
-            tie_sizes.push(tie_count);
-        }
-        let avg_rank = (i + j) as f64 / 2.0 + 1.0;
-        for k in i..=j {
-            ranks[indexed[k].0] = avg_rank;
-        }
-        i = j + 1;
-    }
-    (ranks, tie_sizes)
-}
-
-/// Log-binomial coefficient ln(C(n, k))
-fn ln_binomial(n: u64, k: u64) -> f64 {
-    if k > n {
-        return f64::NEG_INFINITY;
-    }
-    ln_gamma(n as f64 + 1.0) - ln_gamma(k as f64 + 1.0) - ln_gamma((n - k) as f64 + 1.0)
-}
-
 // ========================================================================
 // Wilcoxon signed-rank test (paired)
 // ========================================================================
@@ -232,7 +204,10 @@ fn ln_binomial(n: u64, k: u64) -> f64 {
 ///
 /// # Returns
 ///
-/// A `NonparametricTestResult` with the W statistic (min of W+, W-) and p-value.
+/// A `NonparametricTestResult` with the statistic and the p-value of the normal
+/// approximation, as `scipy.stats.wilcoxon(method="asymptotic")`: `min(W+, W-)`
+/// for the two-sided alternative, `W+` for the one-sided ones. Zero differences
+/// are dropped; see [`crate::wilcoxon`] for the other zero methods.
 ///
 /// # Examples
 ///
@@ -268,113 +243,14 @@ where
             "Input arrays must have equal length for paired test".to_string(),
         ));
     }
-    if !["two-sided", "less", "greater"].contains(&alternative) {
-        return Err(StatsError::InvalidArgument(format!(
-            "alternative must be 'two-sided', 'less', or 'greater', got '{}'",
-            alternative
-        )));
-    }
-
-    // Compute nonzero differences
-    let mut diffs: Vec<f64> = Vec::with_capacity(x.len());
-    for i in 0..x.len() {
-        let d = <f64 as NumCast>::from(x[i] - y[i]).unwrap_or(0.0);
-        if d.abs() > 0.0 {
-            diffs.push(d);
-        }
-    }
-
-    let n = diffs.len();
-    if n == 0 {
-        return Err(StatsError::InvalidArgument(
-            "All differences are zero; cannot perform Wilcoxon signed-rank test".to_string(),
-        ));
-    }
-
-    // Rank absolute differences
-    let abs_diffs: Vec<f64> = diffs.iter().map(|d| d.abs()).collect();
-    let mut indexed: Vec<(usize, f64)> = abs_diffs.iter().copied().enumerate().collect();
-    indexed.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-
-    let mut ranks = vec![0.0_f64; n];
-    let mut tie_sizes = Vec::new();
-    let mut i = 0;
-    while i < n {
-        let mut j = i;
-        while j < n - 1 && (indexed[j + 1].1 - indexed[i].1).abs() < 1e-15 {
-            j += 1;
-        }
-        let tie_count = j - i + 1;
-        if tie_count > 1 {
-            tie_sizes.push(tie_count);
-        }
-        let avg_rank = (i + j) as f64 / 2.0 + 1.0;
-        for k in i..=j {
-            ranks[indexed[k].0] = avg_rank;
-        }
-        i = j + 1;
-    }
-
-    // Sum positive and negative signed ranks
-    let mut w_plus = 0.0_f64;
-    let mut w_minus = 0.0_f64;
-    for (idx, &d) in diffs.iter().enumerate() {
-        if d > 0.0 {
-            w_plus += ranks[idx];
-        } else {
-            w_minus += ranks[idx];
-        }
-    }
-
-    let w = w_plus.min(w_minus);
-    let nf = n as f64;
-
-    // Normal approximation
-    let mean_w = nf * (nf + 1.0) / 4.0;
-    // Tie correction for variance
-    let mut tie_term = 0.0_f64;
-    for &t in &tie_sizes {
-        let tf = t as f64;
-        tie_term += tf * tf * tf - tf;
-    }
-    let var_w = nf * (nf + 1.0) * (2.0 * nf + 1.0) / 24.0 - tie_term / 48.0;
-    let sd_w = var_w.sqrt();
-
-    if sd_w < 1e-30 {
-        let stat = F::from(w).unwrap_or(F::zero());
-        return Ok(NonparametricTestResult {
-            statistic: stat,
-            pvalue: F::one(),
-            test_name: "Wilcoxon signed-rank test".to_string(),
-            alternative: alternative.to_string(),
-        });
-    }
-
-    let cc = if correction { 0.5 } else { 0.0 };
-
-    let p = match alternative {
-        "two-sided" => {
-            let z = ((w - mean_w).abs() - cc) / sd_w;
-            2.0 * normal_cdf_f64(-z.abs())
-        }
-        "less" => {
-            // H1: location of x < location of y => W+ is small
-            let z = (w_plus - mean_w - cc) / sd_w;
-            normal_cdf_f64(z)
-        }
-        "greater" => {
-            // H1: location of x > location of y => W+ is large
-            let z = (w_plus - mean_w + cc) / sd_w;
-            scirs2_core::numeric::erf::norm_sf(z)
-        }
-        _ => 1.0,
-    };
-
-    let p = p.max(0.0).min(1.0);
+    let tail = Tail::parse(alternative)?;
+    let differences = to_ordered(&(x - y).view(), "x - y")?;
+    let (statistic, pvalue) =
+        wilcoxon::asymptotic(&differences, wilcoxon::ZeroMethod::Wilcox, tail, correction)?;
 
     Ok(NonparametricTestResult {
-        statistic: F::from(w).unwrap_or(F::zero()),
-        pvalue: F::from(p).unwrap_or(F::one()),
+        statistic: from_f64(statistic),
+        pvalue: from_f64(pvalue),
         test_name: "Wilcoxon signed-rank test".to_string(),
         alternative: alternative.to_string(),
     })
@@ -398,7 +274,10 @@ where
 ///
 /// # Returns
 ///
-/// A `NonparametricTestResult` with the U statistic and p-value.
+/// A `NonparametricTestResult` with the U statistic of the first sample (for
+/// every alternative) and the p-value of the tie-corrected normal
+/// approximation, as `scipy.stats.mannwhitneyu(method="asymptotic")`. For small
+/// untied samples see [`mann_whitney_u_exact`].
 ///
 /// # Examples
 ///
@@ -429,115 +308,87 @@ where
             "Input arrays cannot be empty".to_string(),
         ));
     }
-    if !["two-sided", "less", "greater"].contains(&alternative) {
-        return Err(StatsError::InvalidArgument(format!(
-            "alternative must be 'two-sided', 'less', or 'greater', got '{}'",
-            alternative
-        )));
-    }
-
-    let n1 = x.len();
-    let n2 = y.len();
-
-    // Combine and rank
-    let mut combined: Vec<f64> = Vec::with_capacity(n1 + n2);
-    for &v in x.iter() {
-        combined.push(<f64 as NumCast>::from(v).unwrap_or(0.0));
-    }
-    for &v in y.iter() {
-        combined.push(<f64 as NumCast>::from(v).unwrap_or(0.0));
-    }
-
-    let (ranks, tie_sizes) = rank_data_f64(&combined);
-
-    // Sum ranks for x
-    let rank_sum_x: f64 = ranks[..n1].iter().sum();
-
-    let n1f = n1 as f64;
-    let n2f = n2 as f64;
-
-    let u1 = rank_sum_x - n1f * (n1f + 1.0) / 2.0;
-    let u2 = n1f * n2f - u1;
-
-    // Normal approximation
-    let mean_u = n1f * n2f / 2.0;
-    let nf = (n1 + n2) as f64;
-
-    // Tie correction
-    let mut tie_term = 0.0_f64;
-    for &t in &tie_sizes {
-        let tf = t as f64;
-        tie_term += tf * tf * tf - tf;
-    }
-    let var_u = n1f * n2f / 12.0 * (nf + 1.0 - tie_term / (nf * (nf - 1.0)));
-    let sd_u = var_u.sqrt();
-
-    if sd_u < 1e-30 {
-        let u = u1.min(u2);
-        return Ok(NonparametricTestResult {
-            statistic: F::from(u).unwrap_or(F::zero()),
-            pvalue: F::one(),
-            test_name: "Mann-Whitney U test".to_string(),
-            alternative: alternative.to_string(),
-        });
-    }
-
-    let cc = if use_continuity { 0.5 } else { 0.0 };
-
-    let (u_stat, p) = match alternative {
-        "two-sided" => {
-            let u = u1.min(u2);
-            let z = ((u - mean_u).abs() - cc) / sd_u;
-            (u, 2.0 * normal_cdf_f64(-z.abs()))
-        }
-        "less" => {
-            // H1: F_x(t) > F_y(t) for some t, i.e. x tends smaller
-            let z = (u1 - mean_u + cc) / sd_u;
-            (u1, normal_cdf_f64(z))
-        }
-        "greater" => {
-            // H1: F_x(t) < F_y(t), i.e. x tends larger
-            let z = (u1 - mean_u - cc) / sd_u;
-            (u1, scirs2_core::numeric::erf::norm_sf(z))
-        }
-        _ => (u1.min(u2), 1.0),
-    };
-
-    let p = p.max(0.0).min(1.0);
+    let tail = Tail::parse(alternative)?;
+    let (statistic, pvalue) = mann_whitney::asymptotic(
+        &to_ordered(x, "x")?,
+        &to_ordered(y, "y")?,
+        tail,
+        use_continuity,
+    );
 
     Ok(NonparametricTestResult {
-        statistic: F::from(u_stat).unwrap_or(F::zero()),
-        pvalue: F::from(p).unwrap_or(F::one()),
+        statistic: from_f64(statistic),
+        pvalue: from_f64(pvalue),
         test_name: "Mann-Whitney U test".to_string(),
         alternative: alternative.to_string(),
     })
 }
 
-/// Internal rank function for f64 slices
-fn rank_data_f64(data: &[f64]) -> (Vec<f64>, Vec<usize>) {
-    let n = data.len();
-    let mut indexed: Vec<(usize, f64)> = data.iter().copied().enumerate().collect();
-    indexed.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-
-    let mut ranks = vec![0.0_f64; n];
-    let mut tie_sizes = Vec::new();
-    let mut i = 0;
-    while i < n {
-        let mut j = i;
-        while j < n - 1 && (indexed[j + 1].1 - indexed[i].1).abs() < 1e-15 {
-            j += 1;
-        }
-        let tie_count = j - i + 1;
-        if tie_count > 1 {
-            tie_sizes.push(tie_count);
-        }
-        let avg_rank = (i + j) as f64 / 2.0 + 1.0;
-        for k in i..=j {
-            ranks[indexed[k].0] = avg_rank;
-        }
-        i = j + 1;
+/// Performs the Mann-Whitney U test with the exact null distribution of U.
+///
+/// [`mann_whitney_u`] uses the normal approximation, which is poor for small
+/// samples and useless in their far tails. This function evaluates the
+/// distribution of U under the null hypothesis exactly (Mann & Whitney 1947),
+/// like `scipy.stats.mannwhitneyu(..., method="exact")`, and keeps the relative
+/// accuracy of very small p-values.
+///
+/// # Arguments
+///
+/// * `x` - First sample
+/// * `y` - Second sample
+/// * `alternative` - "two-sided", "less", or "greater"
+///
+/// # Returns
+///
+/// A `NonparametricTestResult` with the U statistic of the first sample and the
+/// exact p-value.
+///
+/// # Errors
+///
+/// * either sample is empty or contains NaN;
+/// * a value occurs more than once in the pooled samples: with ties the null
+///   distribution is a different one;
+/// * the samples are too large. The work grows like the square of
+///   `x.len() * y.len()`; about 170 observations in each sample always work.
+///
+/// # Examples
+///
+/// ```
+/// use scirs2_core::ndarray::array;
+/// use scirs2_stats::mann_whitney_u_exact;
+///
+/// let treated = array![1.1f64, 2.3, 3.5];
+/// let control = array![4.2f64, 5.0, 6.1, 7.7];
+///
+/// // Complete separation: 2 of the 35 arrangements are at least as extreme.
+/// let result = mann_whitney_u_exact(&treated.view(), &control.view(), "two-sided")
+///     .expect("Mann-Whitney test failed");
+/// assert_eq!(result.statistic, 0.0);
+/// assert!((result.pvalue - 2.0 / 35.0).abs() < 1e-15);
+/// ```
+pub fn mann_whitney_u_exact<F>(
+    x: &ArrayView1<F>,
+    y: &ArrayView1<F>,
+    alternative: &str,
+) -> StatsResult<NonparametricTestResult<F>>
+where
+    F: Float + NumCast,
+{
+    if x.is_empty() || y.is_empty() {
+        return Err(StatsError::InvalidArgument(
+            "Input arrays cannot be empty".to_string(),
+        ));
     }
-    (ranks, tie_sizes)
+    let tail = Tail::parse(alternative)?;
+    let (statistic, pvalue) =
+        mann_whitney::exact(&to_ordered(x, "x")?, &to_ordered(y, "y")?, tail)?;
+
+    Ok(NonparametricTestResult {
+        statistic: from_f64(statistic),
+        pvalue: from_f64(pvalue),
+        test_name: "Mann-Whitney U test (exact)".to_string(),
+        alternative: alternative.to_string(),
+    })
 }
 
 // ========================================================================
@@ -602,7 +453,7 @@ where
         }
     }
 
-    let (ranks, tie_sizes) = rank_data_f64(&combined);
+    let (ranks, tie_sizes) = rank_tests::average_ranks(&combined);
 
     // Compute rank sums per group
     let mut offset = 0;
@@ -679,54 +530,21 @@ pub fn friedman_test<F>(data: &ArrayView2<F>) -> StatsResult<NonparametricTestRe
 where
     F: Float + std::iter::Sum<F> + NumCast + std::fmt::Display,
 {
-    let n = data.nrows();
-    let k = data.ncols();
-
-    if n < 2 || k < 2 {
+    if data.nrows() < 2 || data.ncols() < 2 {
         return Err(StatsError::InvalidArgument(
             "At least 2 subjects and 2 treatments required for Friedman test".to_string(),
         ));
     }
-
-    let nf = n as f64;
-    let kf = k as f64;
-
-    // Rank within each row
-    let mut rank_sums = vec![0.0_f64; k];
-    for i in 0..n {
-        let mut row_vals: Vec<(usize, f64)> = (0..k)
-            .map(|j| (j, <f64 as NumCast>::from(data[[i, j]]).unwrap_or(0.0)))
-            .collect();
-        row_vals.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-
-        // Assign ranks with tie handling
-        let mut idx = 0;
-        while idx < k {
-            let mut end = idx;
-            while end < k - 1 && (row_vals[end + 1].1 - row_vals[idx].1).abs() < 1e-15 {
-                end += 1;
-            }
-            let avg_rank = (idx + end) as f64 / 2.0 + 1.0;
-            for r in idx..=end {
-                rank_sums[row_vals[r].0] += avg_rank;
-            }
-            idx = end + 1;
-        }
-    }
-
-    // Friedman statistic
-    let mut ss = 0.0_f64;
-    for &rs in &rank_sums {
-        ss += rs * rs;
-    }
-    let chi2 = 12.0 / (nf * kf * (kf + 1.0)) * ss - 3.0 * nf * (kf + 1.0);
-
-    let df = kf - 1.0;
-    let p = chi_square_sf_f64(chi2, df);
+    let rows = data
+        .rows()
+        .into_iter()
+        .map(|row| to_ordered(&row, "data"))
+        .collect::<StatsResult<Vec<_>>>()?;
+    let (statistic, pvalue) = rank_tests::friedman(&rows);
 
     Ok(NonparametricTestResult {
-        statistic: F::from(chi2).unwrap_or(F::zero()),
-        pvalue: F::from(p).unwrap_or(F::one()),
+        statistic: from_f64(statistic),
+        pvalue: from_f64(pvalue),
         test_name: "Friedman test".to_string(),
         alternative: "not all treatment effects are equal".to_string(),
     })
@@ -744,7 +562,8 @@ where
 ///
 /// * `x` - Sample data
 /// * `cdf` - Theoretical CDF function
-/// * `alternative` - "two-sided", "less", or "greater"
+/// * `alternative` - "two-sided"; "less" (the CDF of x lies below `cdf`
+///   somewhere); or "greater" (the CDF of x lies above `cdf` somewhere)
 ///
 /// # Returns
 ///
@@ -817,12 +636,12 @@ where
 
     let (d, p) = match alternative {
         "less" => {
-            // D+ statistic
-            (d_plus, ks_pvalue(d_plus, nf, "less"))
+            // D-: the empirical CDF falls below the theoretical one
+            (d_minus, ks_pvalue(d_minus, nf, "less"))
         }
         "greater" => {
-            // D- statistic
-            (d_minus, ks_pvalue(d_minus, nf, "greater"))
+            // D+: the empirical CDF rises above the theoretical one
+            (d_plus, ks_pvalue(d_plus, nf, "greater"))
         }
         _ => {
             let d = d_plus.max(d_minus);
@@ -885,11 +704,15 @@ fn ks_pvalue(d: f64, n: f64, alternative: &str) -> f64 {
 ///
 /// * `x` - First sample
 /// * `y` - Second sample
-/// * `alternative` - "two-sided", "less", or "greater"
+/// * `alternative` - "two-sided"; "less" (the CDF of x lies below that of y
+///   somewhere, so x tends to be larger); or "greater" (the CDF of x lies above
+///   that of y somewhere, so x tends to be smaller)
 ///
 /// # Returns
 ///
-/// A `NonparametricTestResult` with the KS statistic (D) and p-value.
+/// A `NonparametricTestResult` with the KS statistic (D) and p-value. The
+/// p-value is exact (for continuous distributions) up to `n1 * n2 = 10^8` and
+/// asymptotic beyond.
 ///
 /// # Examples
 ///
@@ -919,92 +742,12 @@ where
             "Input arrays cannot be empty".to_string(),
         ));
     }
-    if !["two-sided", "less", "greater"].contains(&alternative) {
-        return Err(StatsError::InvalidArgument(format!(
-            "alternative must be 'two-sided', 'less', or 'greater', got '{}'",
-            alternative
-        )));
-    }
-
-    let n1 = x.len();
-    let n2 = y.len();
-
-    let mut xs: Vec<f64> = x
-        .iter()
-        .map(|&v| <f64 as NumCast>::from(v).unwrap_or(0.0))
-        .collect();
-    let mut ys: Vec<f64> = y
-        .iter()
-        .map(|&v| <f64 as NumCast>::from(v).unwrap_or(0.0))
-        .collect();
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-    ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-
-    let n1f = n1 as f64;
-    let n2f = n2 as f64;
-
-    // Merge sorted arrays and track ECDFs
-    let mut d_plus = 0.0_f64;
-    let mut d_minus = 0.0_f64;
-    let mut i = 0_usize;
-    let mut j = 0_usize;
-    let mut ecdf1 = 0.0_f64;
-    let mut ecdf2 = 0.0_f64;
-
-    while i < n1 || j < n2 {
-        let v1 = if i < n1 { xs[i] } else { f64::INFINITY };
-        let v2 = if j < n2 { ys[j] } else { f64::INFINITY };
-
-        if v1 <= v2 {
-            i += 1;
-            ecdf1 = i as f64 / n1f;
-        }
-        if v2 <= v1 {
-            j += 1;
-            ecdf2 = j as f64 / n2f;
-        }
-
-        let diff = ecdf1 - ecdf2;
-        if diff > d_plus {
-            d_plus = diff;
-        }
-        if -diff > d_minus {
-            d_minus = -diff;
-        }
-    }
-
-    let en = (n1f * n2f / (n1f + n2f)).sqrt();
-
-    let (d, p) = match alternative {
-        "less" => (
-            d_plus,
-            (-2.0 * (en * d_plus).powi(2)).exp().max(0.0).min(1.0),
-        ),
-        "greater" => (
-            d_minus,
-            (-2.0 * (en * d_minus).powi(2)).exp().max(0.0).min(1.0),
-        ),
-        _ => {
-            let d = d_plus.max(d_minus);
-            let z = en * d;
-            // Kolmogorov distribution
-            let mut p = 0.0_f64;
-            for k in 1..100 {
-                let kf = k as f64;
-                let sign = if k % 2 == 0 { -1.0 } else { 1.0 };
-                let term = sign * (-2.0 * kf * kf * z * z).exp();
-                p += term;
-                if term.abs() < 1e-15 {
-                    break;
-                }
-            }
-            (d, (2.0 * p).max(0.0).min(1.0))
-        }
-    };
+    let tail = Tail::parse(alternative)?;
+    let (statistic, pvalue) = ks::two_sample(&to_ordered(x, "x")?, &to_ordered(y, "y")?, tail);
 
     Ok(NonparametricTestResult {
-        statistic: F::from(d).unwrap_or(F::zero()),
-        pvalue: F::from(p).unwrap_or(F::one()),
+        statistic: from_f64(statistic),
+        pvalue: from_f64(pvalue),
         test_name: "Kolmogorov-Smirnov two-sample test".to_string(),
         alternative: alternative.to_string(),
     })
@@ -1025,7 +768,10 @@ where
 ///
 /// # Returns
 ///
-/// A `NonparametricTestResult` with the A-squared statistic and approximate p-value.
+/// A `NonparametricTestResult` with the statistic modified for estimated mean and
+/// variance, `A*^2 = A^2 (1 + 0.75/n + 2.25/n^2)`, and its approximate p-value
+/// (D'Agostino & Stephens 1986, table 4.9). [`crate::anderson_darling`] is the
+/// same test.
 ///
 /// # Examples
 ///
@@ -1054,63 +800,17 @@ where
         ));
     }
 
-    // Convert to f64 and sort
-    let mut data: Vec<f64> = x
-        .iter()
-        .map(|&v| <f64 as NumCast>::from(v).unwrap_or(0.0))
-        .collect();
-    data.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-
-    let nf = n as f64;
-
-    // Compute mean and standard deviation
-    let mean = data.iter().sum::<f64>() / nf;
-    let var = data.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / (nf - 1.0);
-    let sd = var.sqrt();
-
-    if sd < 1e-30 {
-        return Err(StatsError::InvalidArgument(
-            "Standard deviation is zero; cannot perform Anderson-Darling test".to_string(),
-        ));
-    }
-
-    // Standardize
-    let z: Vec<f64> = data.iter().map(|&x| (x - mean) / sd).collect();
-
-    // Compute Anderson-Darling statistic
-    let mut a2 = 0.0_f64;
-    for i in 0..n {
-        let phi_i = normal_cdf_f64(z[i]);
-        // Upper tail 1 - Phi(z_{n-1-i}) taken directly (no cancellation)
-        let sf_ni = scirs2_core::numeric::erf::norm_sf(z[n - 1 - i]);
-        // Clamp to avoid log(0)
-        let phi_i = phi_i.max(1e-15).min(1.0 - 1e-15);
-        let sf_ni = sf_ni.max(1e-15).min(1.0 - 1e-15);
-
-        let coeff = 2.0 * (i as f64 + 1.0) - 1.0;
-        a2 += coeff * (phi_i.ln() + sf_ni.ln());
-    }
-    a2 = -nf - a2 / nf;
-
-    // Apply small-sample correction
-    let a2_star = a2 * (1.0 + 0.75 / nf + 2.25 / (nf * nf));
-
-    // Approximate p-value (D'Agostino & Stephens, 1986)
-    let p = if a2_star >= 0.6 {
-        (1.2937 - 5.709 * a2_star + 0.0186 * a2_star * a2_star).exp()
-    } else if a2_star >= 0.34 {
-        (0.9177 - 4.279 * a2_star - 1.38 * a2_star * a2_star).exp()
-    } else if a2_star >= 0.2 {
-        1.0 - (-8.318 + 42.796 * a2_star - 59.938 * a2_star * a2_star).exp()
-    } else {
-        1.0 - (-13.436 + 101.14 * a2_star - 223.73 * a2_star * a2_star).exp()
-    };
-
-    let p = p.max(0.0).min(1.0);
+    let data = to_ordered(x, "x")?;
+    let (statistic, pvalue) =
+        crate::tests::normality::anderson_darling_kernel(&data).ok_or_else(|| {
+            StatsError::InvalidArgument(
+                "Standard deviation is zero; cannot perform Anderson-Darling test".to_string(),
+            )
+        })?;
 
     Ok(NonparametricTestResult {
-        statistic: F::from(a2_star).unwrap_or(F::zero()),
-        pvalue: F::from(p).unwrap_or(F::one()),
+        statistic: from_f64(statistic),
+        pvalue: from_f64(pvalue),
         test_name: "Anderson-Darling test".to_string(),
         alternative: "data is not normally distributed".to_string(),
     })
@@ -1277,12 +977,7 @@ where
             "Input arrays must have equal length for paired test".to_string(),
         ));
     }
-    if !["two-sided", "less", "greater"].contains(&alternative) {
-        return Err(StatsError::InvalidArgument(format!(
-            "alternative must be 'two-sided', 'less', or 'greater', got '{}'",
-            alternative
-        )));
-    }
+    let tail = Tail::parse(alternative)?;
 
     // Count positive and negative differences (ignore zeros)
     let mut n_pos = 0_u64;
@@ -1303,24 +998,12 @@ where
         ));
     }
 
-    // Under H0, n_pos ~ Binomial(n, 0.5)
-    let p = match alternative {
-        "two-sided" => {
-            // Two-sided: P(|X - n/2| >= |observed - n/2|)
-            let k = n_pos.min(n_neg);
-            // P(X <= k) + P(X >= n-k) = 2 * P(X <= k) for symmetric binomial
-            let p_tail = binomial_cdf(k, n, 0.5);
-            (2.0 * p_tail).min(1.0)
-        }
-        "less" => {
-            // H1: median(x-y) < 0 => fewer positive diffs
-            binomial_cdf(n_pos, n, 0.5)
-        }
-        "greater" => {
-            // H1: median(x-y) > 0 => more positive diffs
-            1.0 - binomial_cdf(n_pos.saturating_sub(1), n, 0.5)
-        }
-        _ => 1.0,
+    // Under H0, n_pos ~ Binomial(n, 1/2), and by symmetry so is n_neg:
+    // P(X >= n_pos) = P(X <= n_neg).
+    let p = match tail {
+        Tail::TwoSided => (2.0 * sign::binomial_half_cdf(n_pos.min(n_neg), n)).min(1.0),
+        Tail::Less => sign::binomial_half_cdf(n_pos, n),
+        Tail::Greater => sign::binomial_half_cdf(n_neg, n),
     };
 
     Ok(NonparametricTestResult {
@@ -1329,19 +1012,6 @@ where
         test_name: "Sign test".to_string(),
         alternative: alternative.to_string(),
     })
-}
-
-/// Binomial CDF: P(X <= k) where X ~ Binomial(n, p)
-fn binomial_cdf(k: u64, n: u64, p: f64) -> f64 {
-    if k >= n {
-        return 1.0;
-    }
-    let mut cdf = 0.0_f64;
-    for i in 0..=k {
-        let ln_pmf = ln_binomial(n, i) + i as f64 * p.ln() + (n - i) as f64 * (1.0 - p).ln();
-        cdf += ln_pmf.exp();
-    }
-    cdf.min(1.0)
 }
 
 // ========================================================================
@@ -1670,15 +1340,15 @@ mod tests {
     #[test]
     fn test_binomial_cdf() {
         // P(X <= 5) where X ~ Binomial(10, 0.5) should be ~0.623
-        let p = binomial_cdf(5, 10, 0.5);
-        assert!((p - 0.623046875).abs() < 1e-6);
+        let p = sign::binomial_half_cdf(5, 10);
+        assert!((p - 0.623046875).abs() < 1e-15);
 
         // P(X <= 0) where X ~ Binomial(5, 0.5) = (0.5)^5 = 0.03125
-        let p = binomial_cdf(0, 5, 0.5);
-        assert!((p - 0.03125).abs() < 1e-6);
+        let p = sign::binomial_half_cdf(0, 5);
+        assert!((p - 0.03125).abs() < 1e-17);
 
         // P(X <= n) = 1.0
-        let p = binomial_cdf(10, 10, 0.5);
+        let p = sign::binomial_half_cdf(10, 10);
         assert!((p - 1.0).abs() < 1e-10);
     }
 

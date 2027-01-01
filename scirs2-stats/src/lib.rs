@@ -708,6 +708,7 @@ mod parallel_stats_enhanced;
 // mod propertybased_tests_extended;
 mod quantile_simd;
 mod quantum_advanced;
+mod rank_tests;
 mod simd_advanced;
 mod simd_comprehensive;
 mod simd_enhanced;
@@ -1167,8 +1168,8 @@ pub mod information;
 pub mod multiple_testing;
 pub mod nonparametric;
 pub use nonparametric::{
-    anderson_darling_test, friedman_test, kruskal_wallis_h, ks_1samp, mann_whitney_u, runs_test,
-    sign_test, wilcoxon_signed_rank,
+    anderson_darling_test, friedman_test, kruskal_wallis_h, ks_1samp, mann_whitney_u,
+    mann_whitney_u_exact, runs_test, sign_test, wilcoxon_signed_rank,
 };
 pub mod robust;
 pub mod spatial_stats;
