@@ -66,7 +66,8 @@ const TOLERANCE: f64 = 1e-15;
 /// * `y` - Second parameter (y != 0)
 ///
 /// # Returns
-/// Value of RC(x, y)
+/// Value of RC(x, y); for `y < 0` the Cauchy principal value
+/// `sqrt(x / (x - y)) RC(x - y, -y)` (DLMF 19.2.20)
 ///
 /// # Examples
 /// ```
@@ -103,15 +104,14 @@ where
         return Err(SpecialError::DomainError("y cannot be zero".to_string()));
     }
 
-    // Handle special case x == 0
+    if y < zero {
+        // DLMF 19.2.20; zero for x = 0
+        return Ok((x / (x - y)).sqrt() * elliprc(x - y, -y)?);
+    }
+
     if x == zero {
-        if y > zero {
-            let pi_half = T::from_f64(std::f64::consts::FRAC_PI_2).unwrap_or(one);
-            return Ok(pi_half / y.sqrt());
-        } else {
-            let pi_half = T::from_f64(std::f64::consts::FRAC_PI_2).unwrap_or(one);
-            return Ok(pi_half / (-y).sqrt());
-        }
+        let pi_half = T::from_f64(std::f64::consts::FRAC_PI_2).unwrap_or(one);
+        return Ok(pi_half / y.sqrt());
     }
 
     if x == y {
@@ -368,15 +368,15 @@ where
 /// * `z` - Third parameter (z >= 0)
 ///
 /// # Mathematical Definition
-/// RG(x,y,z) = [RF(x,y,z)*(x+y+z) - RD(x,y,z)*z - RD(y,z,x)*x - RD(z,x,y)*y] / 4
+/// 2 RG(x,y,z) = z RF(x,y,z) - (x-z)(y-z) RD(x,y,z)/3 + sqrt(xy/z)   (DLMF 19.21.10)
 ///
 /// # Examples
 /// ```
 /// use scirs2_special::elliprg;
 ///
-/// // Test basic functionality
-/// let result = elliprg(1.0, 2.0, 3.0).expect("Test/example failed");
-/// assert!(result > 0.0);
+/// // RG(0, 1, 1) = pi/4
+/// let result: f64 = elliprg(0.0, 1.0, 1.0).expect("Test/example failed");
+/// assert!((result - std::f64::consts::FRAC_PI_4).abs() < 1e-15);
 /// ```
 pub fn elliprg<T>(x: T, y: T, z: T) -> SpecialResult<T>
 where
@@ -388,7 +388,7 @@ where
 
     let zero = T::zero();
     let two = T::one() + T::one();
-    let four = two + two;
+    let three = two + T::one();
 
     if x < zero || y < zero || z < zero {
         return Err(SpecialError::DomainError(
@@ -396,36 +396,19 @@ where
         ));
     }
 
-    // Handle special cases where arguments are zero
-    let zero_count = (if x == zero { 1 } else { 0 })
-        + (if y == zero { 1 } else { 0 })
-        + (if z == zero { 1 } else { 0 });
-
-    if zero_count >= 2 {
-        return Ok(zero);
+    let low = x.min(y).min(z);
+    let high = x.max(y).max(z);
+    let middle = x.min(y).max(x.max(y).min(z));
+    if middle == zero {
+        return Ok(high.sqrt() / two);
     }
-
-    if zero_count == 1 {
-        // One argument is zero - use simplified formula
-        if x == zero {
-            return Ok((y * z).sqrt() * elliprf(zero, y, z)? / two);
-        } else if y == zero {
-            return Ok((x * z).sqrt() * elliprf(x, zero, z)? / two);
-        } else {
-            return Ok((x * y).sqrt() * elliprf(x, y, zero)? / two);
-        }
-    }
-
-    // General case: RG(x,y,z) = [RF(x,y,z)*(x+y+z) - RD(x,y,z)*z - RD(y,z,x)*x - RD(z,x,y)*y] / 4
-    let rf_val = elliprf(x, y, z)?;
-    let rd_xyz = elliprd(x, y, z)?;
-    let rd_yzx = elliprd(y, z, x)?;
-    let rd_zxy = elliprd(z, x, y)?;
-
-    let sum = x + y + z;
-    let rg = (rf_val * sum - rd_xyz * z - rd_yzx * x - rd_zxy * y) / four;
-
-    Ok(rg)
+    // With the middle argument singled out no term is negative
+    let rf = elliprf(low, high, middle)?;
+    let rd = elliprd(low, high, middle)?;
+    let sum = middle * rf
+        + (middle - low) * (high - middle) * rd / three
+        + (low / middle).sqrt() * high.sqrt();
+    Ok(sum / two)
 }
 
 /// Carlson elliptic integral RJ(x, y, z, p)
@@ -437,7 +420,8 @@ where
 /// * `x` - First parameter (x >= 0)
 /// * `y` - Second parameter (y >= 0)
 /// * `z` - Third parameter (z >= 0)
-/// * `p` - Fourth parameter (p > 0)
+/// * `p` - Fourth parameter (p != 0); for `p < 0` the result is the Cauchy
+///   principal value (DLMF 19.20.14)
 ///
 /// # Examples
 /// ```
@@ -483,6 +467,22 @@ where
         return Err(SpecialError::DomainError(
             "At most one of x, y, z can be zero".to_string(),
         ));
+    }
+
+    if p < zero {
+        // DLMF 19.20.14 with x, y <= z, so that the new fourth argument is positive
+        let q = -p;
+        let low = x.min(y).min(z);
+        let high = x.max(y).max(z);
+        let middle = x.min(y).max(x.max(y).min(z));
+        let positive = (high * (low + middle + q) - low * middle) / (high + q);
+        let rj = elliprj(low, middle, high, positive)?;
+        let rf = elliprf(low, middle, high)?;
+        let sum = low * middle + positive * q;
+        let rc = elliprc(sum, positive * q)?;
+        return Ok(((positive - high) * rj - three * rf
+            + three * (low * middle * high / sum).sqrt() * rc)
+            / (high + q));
     }
 
     // Duplication algorithm following Boost/Carlson 1995
