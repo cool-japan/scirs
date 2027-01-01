@@ -1,10 +1,13 @@
 //! Soft Actor-Critic (SAC) — off-policy maximum-entropy RL algorithm.
 //!
 //! Implements the variant from Haarnoja et al. 2018 (v2) with:
-//! - Dual soft Q-functions for pessimistic value estimation
-//! - Target Q-networks updated via Polyak averaging
-//! - Entropy temperature `α` (fixed or auto-tuned)
-//! - Squashed Gaussian policy (tanh transform of a Gaussian)
+//! - Dual soft Q-functions; the smaller value is used in the targets and for the policy
+//! - Target Q-networks, which start as copies and follow via Polyak averaging
+//! - Entropy temperature `α`, fixed or tuned for a target entropy
+//! - Squashed Gaussian policy (tanh transform of a Gaussian), trained through the
+//!   reparameterization `a = tanh(μ(s) + σ(s) ε)`
+//!
+//! All parameters are trained with Adam.
 //!
 //! # References
 //! Haarnoja, T., Zhou, A., Hartikainen, K., Tucker, G., Ha, S., Tan, J., ... & Levine, S. (2018).
@@ -33,7 +36,7 @@ pub struct SACConfig {
     pub gamma: f64,
     /// Polyak averaging coefficient τ for target-network updates (default 0.005).
     pub tau: f64,
-    /// Initial entropy temperature α (ignored when `auto_alpha = true`, default 0.2).
+    /// Entropy temperature α, or its initial value when `auto_alpha = true` (default 0.2).
     pub alpha: f64,
     /// Whether to automatically tune α (default `true`).
     pub auto_alpha: bool,
@@ -83,12 +86,50 @@ impl Default for SACConfig {
 pub struct SACInfo {
     /// Mean critic loss (average of critic1 and critic2).
     pub critic_loss: f64,
-    /// Actor loss.
+    /// Actor loss `E[α log π(a|s) - Q(s, a)]`.
     pub actor_loss: f64,
     /// Current entropy temperature α.
     pub alpha: f64,
-    /// Alpha loss (0 when `auto_alpha = false`).
+    /// Alpha loss `E[-α (log π(a|s) + target entropy)]` (0 when `auto_alpha = false`).
     pub alpha_loss: f64,
+}
+
+/// Rate of decay, first moment
+const BETA1: f64 = 0.9;
+/// Rate of decay, second moment
+const BETA2: f64 = 0.999;
+
+/// Moments of one parameter tensor for Adam (Kingma and Ba, 2015)
+#[derive(Debug, Clone)]
+struct Moments<D: scirs2_core::ndarray::Dimension> {
+    first: scirs2_core::ndarray::Array<f64, D>,
+    second: scirs2_core::ndarray::Array<f64, D>,
+}
+
+impl<D: scirs2_core::ndarray::Dimension> Moments<D> {
+    fn like(tensor: &scirs2_core::ndarray::Array<f64, D>) -> Self {
+        Self {
+            first: scirs2_core::ndarray::Array::zeros(tensor.raw_dim()),
+            second: scirs2_core::ndarray::Array::zeros(tensor.raw_dim()),
+        }
+    }
+
+    /// Step number `step`, counted from one
+    fn apply(
+        &mut self,
+        tensor: &mut scirs2_core::ndarray::Array<f64, D>,
+        gradient: &scirs2_core::ndarray::Array<f64, D>,
+        lr: f64,
+        step: i32,
+    ) {
+        let (c1, c2) = (1.0 - BETA1.powi(step), 1.0 - BETA2.powi(step));
+        let moments = self.first.iter_mut().zip(self.second.iter_mut());
+        for ((p, g), (m, v)) in tensor.iter_mut().zip(gradient).zip(moments) {
+            *m = BETA1 * *m + (1.0 - BETA1) * g;
+            *v = BETA2 * *v + (1.0 - BETA2) * g * g;
+            *p -= lr * (*m / c1) / ((*v / c2).sqrt() + 1e-8);
+        }
+    }
 }
 
 // Type alias for the complex return type of Mlp::forward_cache.
@@ -102,6 +143,8 @@ type MlpForwardCache = (Array2<f64>, Vec<(Array2<f64>, Array2<f64>)>);
 struct Linear {
     w: Array2<f64>,
     b: Array1<f64>,
+    w_moments: Moments<scirs2_core::ndarray::Ix2>,
+    b_moments: Moments<scirs2_core::ndarray::Ix1>,
 }
 
 impl Linear {
@@ -114,7 +157,12 @@ impl Linear {
             n * scale
         });
         let b = Array1::zeros(out_d);
-        Self { w, b }
+        Self {
+            w_moments: Moments::like(&w),
+            b_moments: Moments::like(&b),
+            w,
+            b,
+        }
     }
 
     fn forward(&self, x: &Array2<f64>) -> Array2<f64> {
@@ -129,9 +177,9 @@ impl Linear {
         (x.t().dot(g), g.sum_axis(Axis(0)), g.dot(&self.w.t()))
     }
 
-    fn apply(&mut self, gw: &Array2<f64>, gb: &Array1<f64>, lr: f64) {
-        self.w -= &gw.mapv(|v| v * lr);
-        self.b -= &gb.mapv(|v| v * lr);
+    fn apply(&mut self, gw: &Array2<f64>, gb: &Array1<f64>, lr: f64, step: i32) {
+        self.w_moments.apply(&mut self.w, gw, lr, step);
+        self.b_moments.apply(&mut self.b, gb, lr, step);
     }
 
     /// Polyak average: self ← τ·other + (1-τ)·self.
@@ -152,7 +200,12 @@ fn relu_bwd(pre: &Array2<f64>, g: &Array2<f64>) -> Array2<f64> {
 #[derive(Debug, Clone)]
 struct Mlp {
     layers: Vec<Linear>,
+    /// Steps of Adam so far
+    steps: i32,
 }
+
+/// Gradients of the weights and biases of all layers, and of the input
+type MlpGradients = (Vec<(Array2<f64>, Array1<f64>)>, Array2<f64>);
 
 impl Mlp {
     fn new(in_d: usize, hidden: &[usize], out_d: usize, rng: &mut XorShift64) -> Self {
@@ -163,7 +216,7 @@ impl Mlp {
             .windows(2)
             .map(|w| Linear::new(w[0], w[1], rng))
             .collect();
-        Self { layers }
+        Self { layers, steps: 0 }
     }
 
     fn forward_cache(&self, x: &Array2<f64>) -> MlpForwardCache {
@@ -186,11 +239,7 @@ impl Mlp {
         self.forward_cache(x).0
     }
 
-    fn backward(
-        &self,
-        cache: &[(Array2<f64>, Array2<f64>)],
-        g: Array2<f64>,
-    ) -> Vec<(Array2<f64>, Array1<f64>)> {
+    fn backward(&self, cache: &[(Array2<f64>, Array2<f64>)], g: Array2<f64>) -> MlpGradients {
         let n = self.layers.len();
         let mut grads = Vec::new();
         let mut g = g;
@@ -204,12 +253,13 @@ impl Mlp {
             g = gx;
         }
         grads.reverse();
-        grads
+        (grads, g)
     }
 
     fn apply_grads(&mut self, grads: &[(Array2<f64>, Array1<f64>)], lr: f64) {
+        self.steps = self.steps.saturating_add(1);
         for (l, (gw, gb)) in self.layers.iter_mut().zip(grads) {
-            l.apply(gw, gb, lr);
+            l.apply(gw, gb, lr, self.steps);
         }
     }
 
@@ -254,39 +304,40 @@ impl StochasticActor {
         }
     }
 
-    /// Sample a squashed action and its log-probability.
-    ///
-    /// Returns `(action, log_prob)` both of length `act_dim`.
-    fn sample(&self, obs: &Array2<f64>, rng: &mut XorShift64) -> (Array2<f64>, Array1<f64>) {
-        let out = self.net.forward(obs);
-        let batch = obs.shape()[0];
-        let mut actions = Array2::zeros((batch, self.act_dim));
-        let mut log_probs = Array1::zeros(batch);
-
-        for b in 0..batch {
-            let mut lp = 0.0_f64;
-            for a in 0..self.act_dim {
-                let mu = out[[b, a]];
-                let ls = out[[b, self.act_dim + a]].clamp(self.log_std_min, self.log_std_max);
-                let sig = ls.exp().max(1e-6);
-
-                // Box-Muller
-                let u1 = (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64 + 1e-20;
-                let u2 = (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
-                let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
-                let raw = mu + sig * z;
-                let act = raw.tanh();
-
-                // log π(a|s) = log N(raw|mu,sig) - log(1 - tanh(raw)^2 + ε)
-                let log_n = -0.5 * (z * z) - sig.ln() - 0.5 * (2.0 * std::f64::consts::PI).ln();
-                let log_jac = (1.0 - act * act + 1e-6).ln();
-                lp += log_n - log_jac;
-
-                actions[[b, a]] = act;
-            }
-            log_probs[b] = lp;
+    /// Actions of the policy for given standard normal noise, and their log-probabilities.
+    fn squash(&self, out: &Array2<f64>, noise: &Array2<f64>) -> (Array2<f64>, Array1<f64>) {
+        let mut actions = Array2::zeros(noise.raw_dim());
+        let mut log_probs = Array1::zeros(noise.nrows());
+        for ((b, a), &z) in noise.indexed_iter() {
+            let (raw, log_std, _) = self.raw_action(out, b, a, z);
+            actions[[b, a]] = raw.tanh();
+            // log π(a|s) = log N(raw; μ, σ) - log(1 - tanh(raw)²)
+            log_probs[b] +=
+                -0.5 * z * z - log_std - 0.5 * std::f64::consts::TAU.ln() - log_slope(raw);
         }
         (actions, log_probs)
+    }
+
+    /// `μ + σ z`, `log σ`, and whether the limits leave `log σ` free
+    fn raw_action(&self, out: &Array2<f64>, b: usize, a: usize, z: f64) -> (f64, f64, bool) {
+        let free = out[[b, self.act_dim + a]];
+        let log_std = free.clamp(self.log_std_min, self.log_std_max);
+        (out[[b, a]] + log_std.exp() * z, log_std, log_std == free)
+    }
+
+    fn noise(&self, batch: usize, rng: &mut XorShift64) -> Array2<f64> {
+        Array2::from_shape_simple_fn((batch, self.act_dim), || {
+            // Box-Muller
+            let u1 = (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64 + 1e-20;
+            let u2 = (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+            (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+        })
+    }
+
+    /// Sample squashed actions `[batch, act_dim]` and their log-probabilities `[batch]`.
+    fn sample(&self, obs: &Array2<f64>, rng: &mut XorShift64) -> (Array2<f64>, Array1<f64>) {
+        let noise = self.noise(obs.nrows(), rng);
+        self.squash(&self.net.forward(obs), &noise)
     }
 
     /// Deterministic action (tanh of mean) for evaluation.
@@ -296,73 +347,42 @@ impl StochasticActor {
         Array1::from_iter((0..self.act_dim).map(|a| out[[0, a]].tanh()))
     }
 
-    /// Actor gradient update given upstream gradient of the objective
-    /// w.r.t. the sampled action (via the reparameterisation trick).
-    ///
-    /// Returns actor loss (scalar, for logging).
-    fn update_actor(
-        &mut self,
+    /// Loss `E[α log π(a|s) - min Q(s, a)]` for given noise, the gradients of the network,
+    /// and the mean log-probability.
+    fn objective(
+        &self,
+        critics: [&Critic; 2],
         obs: &Array2<f64>,
-        actions: &Array2<f64>,
-        log_probs: &Array1<f64>,
-        q_min: &Array1<f64>,
+        noise: &Array2<f64>,
         alpha: f64,
-        lr: f64,
-    ) -> f64 {
-        let batch = obs.shape()[0] as f64;
-        // Actor loss: E[ α * log_prob - Q(s,a) ]
-        // d_loss / d_log_prob = α / batch  (constant w.r.t. network output)
-        // We approximate by flowing gradient through log_prob → net output.
+    ) -> (f64, Vec<(Array2<f64>, Array1<f64>)>, f64) {
+        let (out, cache) = self.net.forward_cache(obs);
+        let (actions, log_probs) = self.squash(&out, noise);
+        let (q, slopes) = Critic::minimum(critics, obs, &actions);
+        let n = obs.nrows() as f64;
+        let mean_log_prob = log_probs.sum() / n;
+        let loss = alpha * mean_log_prob - q.sum() / n;
 
-        // Gradient of actor objective w.r.t. the raw network output (mean part):
-        // We use the reparameterisation approximation:
-        //   g[b, a] ≈ -dQ/da * dtanh/draw / batch
-        // Here Q is treated as constant (stop-grad), so we use a finite-diff proxy.
-        // For simplicity we use the policy gradient: g = (α * log_prob - q) / batch.
-        // This is the "score function" direction for the mean — an approximation
-        // sufficient for pedagogical purposes.
-
-        let loss = log_probs
-            .iter()
-            .zip(q_min.iter())
-            .map(|(lp, q)| alpha * lp - q)
-            .sum::<f64>()
-            / batch;
-
-        // Gradient of loss w.r.t. net output (2*act_dim columns):
-        // For the mean column: d(alpha*log_prob - q) / d_mu ≈ 0 (gradient only via log_prob)
-        // We use a simplified gradient: push means towards actions that have higher Q.
-        let mut g_out = Array2::zeros((obs.shape()[0], self.act_dim * 2));
-        let out = self.net.forward(obs);
-        for b in 0..obs.shape()[0] {
-            for a in 0..self.act_dim {
-                let mu = out[[b, a]];
-                let ls = out[[b, self.act_dim + a]].clamp(self.log_std_min, self.log_std_max);
-                let sig = ls.exp().max(1e-6);
-                let act = actions[[b, a]]; // squashed action = tanh(raw)
-                let raw = act.clamp(-0.9999, 0.9999).atanh(); // inverse tanh
-
-                // Gradient of alpha * log_prob w.r.t. mu:
-                //   d/d_mu [log N(raw|mu,sig)] = (raw - mu) / sig^2
-                let g_mu_lp = (raw - mu) / (sig * sig);
-                // Gradient of alpha * log_prob w.r.t. log_sig:
-                //   d/d_ls [log N] = (raw-mu)^2/sig^2 - 1  (chain rule through sig)
-                let g_ls_lp = (raw - mu).powi(2) / (sig * sig) - 1.0;
-
-                g_out[[b, a]] = alpha * g_mu_lp / batch;
-                g_out[[b, self.act_dim + a]] = alpha * g_ls_lp / batch;
-                // Subtract Q gradient (Q is monotone w.r.t. action direction)
-                // Approximate: push action toward higher Q via tanh'·sign(q_advantage)
-                let dtanh = 1.0 - act * act + 1e-6;
-                g_out[[b, a]] -= q_min[b] * dtanh / batch;
+        let mut g_out = Array2::zeros(out.raw_dim());
+        for ((b, a), &z) in noise.indexed_iter() {
+            let (_, log_std, free) = self.raw_action(&out, b, a, z);
+            let action = actions[[b, a]];
+            // With raw = μ + σ z: ∂ log π/∂ raw = 2 tanh(raw), ∂ log π/∂ log σ = -1 besides
+            let d_raw = 2.0 * alpha * action - slopes[[b, a]] * (1.0 - action * action);
+            g_out[[b, a]] = d_raw / n;
+            if free {
+                g_out[[b, self.act_dim + a]] = (d_raw * log_std.exp() * z - alpha) / n;
             }
         }
-
-        let (_, cache) = self.net.forward_cache(obs);
-        let grads = self.net.backward(&cache, g_out);
-        self.net.apply_grads(&grads, lr);
-        loss
+        let (grads, _) = self.net.backward(&cache, g_out);
+        (loss, grads, mean_log_prob)
     }
+}
+
+/// `log(1 - tanh(u)²)`, without the cancellation for large `|u|`
+fn log_slope(u: f64) -> f64 {
+    let v = u.abs();
+    2.0 * (std::f64::consts::LN_2 - v - (-2.0 * v).exp().ln_1p())
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -370,6 +390,7 @@ impl StochasticActor {
 // ──────────────────────────────────────────────────────────────────────────────
 
 /// Soft Q-function: maps `(observation, action)` → scalar Q-value.
+#[derive(Clone)]
 pub struct Critic {
     net: Mlp,
 }
@@ -385,7 +406,33 @@ impl Critic {
         self.net.forward(&sa).column(0).to_owned()
     }
 
-    /// MSE update toward `targets`.  Returns (loss, cache_sa).
+    /// The smaller of both Q-values, and its gradient with respect to the actions.
+    fn minimum(
+        critics: [&Critic; 2],
+        obs: &Array2<f64>,
+        actions: &Array2<f64>,
+    ) -> (Array1<f64>, Array2<f64>) {
+        let sa = ndarray_hstack(obs, actions);
+        let [first, second] = critics.map(|critic| critic.net.forward_cache(&sa));
+        let q = Array1::from_shape_fn(sa.nrows(), |b| first.0[[b, 0]].min(second.0[[b, 0]]));
+        let mut slopes = Array2::zeros(actions.raw_dim());
+        for (critic, own, other) in [(critics[0], &first, &second), (critics[1], &second, &first)] {
+            let ties = if std::ptr::eq(own, &first) { 1.0 } else { 0.0 };
+            // One for the samples where this critic has the smaller value
+            let chosen = Array2::from_shape_fn(own.0.raw_dim(), |i| {
+                match own.0[i].partial_cmp(&other.0[i]) {
+                    Some(std::cmp::Ordering::Less) => 1.0,
+                    Some(std::cmp::Ordering::Equal) => ties,
+                    _ => 0.0,
+                }
+            });
+            let (_, gradient) = critic.net.backward(&own.1, chosen);
+            slopes += &gradient.slice(scirs2_core::ndarray::s![.., obs.ncols()..]);
+        }
+        (q, slopes)
+    }
+
+    /// MSE update toward `targets`.  Returns the loss before the step.
     fn update(
         &mut self,
         obs: &Array2<f64>,
@@ -407,7 +454,7 @@ impl Critic {
         }
         loss /= batch;
 
-        let grads = self.net.backward(&cache, g_out);
+        let (grads, _) = self.net.backward(&cache, g_out);
         self.net.apply_grads(&grads, lr);
         loss
     }
@@ -461,8 +508,11 @@ pub struct SAC<F> {
     pub replay_buffer: ReplayBuffer<f64>,
     /// Hyper-parameters.
     pub config: SACConfig,
-    /// Current entropy temperature.
+    /// Logarithm of the current entropy temperature.
     log_alpha: f64,
+    /// Moments and steps of Adam for `log_alpha`
+    alpha_moments: Moments<scirs2_core::ndarray::Ix1>,
+    alpha_steps: i32,
     target_entropy: f64,
     rng: XorShift64,
     obs_dim: usize,
@@ -483,8 +533,8 @@ impl<F: 'static> SAC<F> {
         );
         let critic1 = Critic::new(obs_dim, act_dim, &config.hidden_dims.clone(), &mut rng);
         let critic2 = Critic::new(obs_dim, act_dim, &config.hidden_dims.clone(), &mut rng);
-        let target_critic1 = Critic::new(obs_dim, act_dim, &config.hidden_dims.clone(), &mut rng);
-        let target_critic2 = Critic::new(obs_dim, act_dim, &config.hidden_dims.clone(), &mut rng);
+        let target_critic1 = critic1.clone();
+        let target_critic2 = critic2.clone();
 
         let replay_buffer = ReplayBuffer::new(config.buffer_size, obs_dim, act_dim);
         let target_entropy = config.target_entropy.unwrap_or(-(act_dim as f64));
@@ -499,6 +549,8 @@ impl<F: 'static> SAC<F> {
             target_critic2,
             replay_buffer,
             log_alpha,
+            alpha_moments: Moments::like(&Array1::zeros(1)),
+            alpha_steps: 0,
             target_entropy,
             config,
             rng,
@@ -522,22 +574,31 @@ impl<F: 'static> SAC<F> {
     /// Perform one gradient step using a mini-batch from the replay buffer.
     ///
     /// Returns diagnostic info.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the replay buffer is empty.
     pub fn train_step(&mut self) -> SACInfo {
-        let alpha = self.log_alpha.exp();
         let batch_size = self.config.batch_size;
+        let batch = self.replay_buffer.sample(batch_size, &mut self.rng);
+        self.train_on(batch)
+    }
+
+    /// Perform one gradient step with the given transitions.
+    pub(crate) fn train_on(&mut self, batch: Transition<f64>) -> SACInfo {
+        let alpha = self.log_alpha.exp();
         let gamma = self.config.gamma;
         let tau = self.config.tau;
         let critic_lr = self.config.critic_lr;
         let actor_lr = self.config.actor_lr;
 
-        let tr = self.replay_buffer.sample(batch_size, &mut self.rng);
         let Transition {
             states,
             actions,
             rewards,
             next_states,
             dones,
-        } = tr;
+        } = batch;
 
         // ── Critic targets ───────────────────────────────────────────────
         let (next_actions, next_log_probs) = self.actor.sample(&next_states, &mut self.rng);
@@ -566,31 +627,26 @@ impl<F: 'static> SAC<F> {
         let critic_loss = (c1_loss + c2_loss) * 0.5;
 
         // ── Actor update ─────────────────────────────────────────────────
-        let (new_actions, new_log_probs) = self.actor.sample(&states, &mut self.rng);
-        let q1_new = self.critic1.forward(&states, &new_actions);
-        let q2_new = self.critic2.forward(&states, &new_actions);
-        let q_min: Array1<f64> = q1_new
-            .iter()
-            .zip(q2_new.iter())
-            .map(|(a, b)| a.min(*b))
-            .collect();
-
-        let actor_loss = self.actor.update_actor(
-            &states,
-            &new_actions,
-            &new_log_probs,
-            &q_min,
-            alpha,
-            actor_lr,
-        );
+        let noise = self.actor.noise(states.nrows(), &mut self.rng);
+        let (actor_loss, grads, mean_log_prob) =
+            self.actor
+                .objective([&self.critic1, &self.critic2], &states, &noise, alpha);
+        self.actor.net.apply_grads(&grads, actor_lr);
 
         // ── Alpha update ─────────────────────────────────────────────────
         let alpha_loss = if self.config.auto_alpha {
-            let mean_lp = new_log_probs.mean().unwrap_or(0.0);
-            let g = -(mean_lp + self.target_entropy);
-            self.log_alpha += self.config.alpha_lr * g;
-            self.log_alpha = self.log_alpha.clamp(-20.0, 2.0);
-            g.abs()
+            // The loss is also its own derivative with respect to log α.
+            let loss = -alpha * (mean_log_prob + self.target_entropy);
+            self.alpha_steps = self.alpha_steps.saturating_add(1);
+            let mut log_alpha = Array1::from_elem(1, self.log_alpha);
+            self.alpha_moments.apply(
+                &mut log_alpha,
+                &Array1::from_elem(1, loss),
+                self.config.alpha_lr,
+                self.alpha_steps,
+            );
+            self.log_alpha = log_alpha[0];
+            loss
         } else {
             0.0
         };
@@ -750,5 +806,141 @@ mod tests {
         let mut env = ContinuousCartPole::new();
         let _rewards = agent.train(&mut env, 200);
         // Just ensure it runs without panic
+    }
+
+    /// Transitions of episodes with one step and the reward `-(a - target)²`
+    fn bandit(n: usize, target: f64, seed: u64) -> Transition<f64> {
+        let mut rng = XorShift64::new(seed);
+        let actions = Array2::from_shape_simple_fn((n, 1), || {
+            (rng.next_u64() >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+        });
+        Transition {
+            states: Array2::ones((n, 1)),
+            rewards: actions.iter().map(|a| -(a - target).powi(2)).collect(),
+            next_states: Array2::ones((n, 1)),
+            dones: Array1::from_elem(n, true),
+            actions,
+        }
+    }
+
+    #[test]
+    fn log_slope_is_accurate() {
+        for u in [0.0, 0.3, -2.0, 5.0f64] {
+            assert!((log_slope(u) - (1.0 - u.tanh().powi(2)).ln()).abs() < 1e-9);
+        }
+        // log(4) - 2 u for large u
+        assert!((log_slope(-400.0) - (4f64.ln() - 800.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn actor_gradient_is_the_derivative_of_its_loss() {
+        let config = SACConfig {
+            hidden_dims: vec![6],
+            ..small_config()
+        };
+        let mut agent: SAC<f64> = SAC::new(3, 2, config);
+        // One of the outputs for log σ beyond the limit
+        agent.actor.log_std_max = 0.2;
+        agent.actor.net.layers[1].b[3] = 5.0;
+        let mut rng = XorShift64::new(3);
+        let states = Array2::from_shape_fn((5, 3), |(i, j)| ((3 * i + 7 * j) as f64).sin());
+        let noise = agent.actor.noise(5, &mut rng);
+        let (_, grads, _) =
+            agent
+                .actor
+                .objective([&agent.critic1, &agent.critic2], &states, &noise, 0.7);
+        for layer in 0..2 {
+            let weights = agent.actor.net.layers[layer].w.dim();
+            for index in 0..weights.0 * weights.1 {
+                let at = (index / weights.1, index % weights.1);
+                let mut loss = |h: f64| {
+                    agent.actor.net.layers[layer].w[at] += h;
+                    let critics = [&agent.critic1, &agent.critic2];
+                    let loss = agent.actor.objective(critics, &states, &noise, 0.7).0;
+                    agent.actor.net.layers[layer].w[at] -= h;
+                    loss
+                };
+                let numeric = (loss(1e-6) - loss(-1e-6)) / 2e-6;
+                let exact = grads[layer].0[at];
+                assert!((numeric - exact).abs() < 1e-7, "{numeric} {exact}");
+            }
+        }
+    }
+
+    /// The optimal policy has a density proportional to `exp(reward / α)`
+    #[test]
+    fn learns_the_policy_of_maximal_entropy() {
+        let config = SACConfig {
+            hidden_dims: vec![16],
+            auto_alpha: false,
+            alpha: 0.05,
+            actor_lr: 5e-3,
+            critic_lr: 1e-2,
+            tau: 0.05,
+            ..small_config()
+        };
+        let mut agent: SAC<f64> = SAC::new(1, 1, config);
+        for step in 0..3000 {
+            agent.train_on(bandit(64, 0.4, step + 1));
+        }
+        // Moments of exp(-(a - 0.4)²/0.05) on (-1, 1)
+        let points: Vec<f64> = (0..2000)
+            .map(|i| (f64::from(i) + 0.5) / 1000.0 - 1.0)
+            .collect();
+        let density: Vec<f64> = points
+            .iter()
+            .map(|a| (-(a - 0.4f64).powi(2) / 0.05).exp())
+            .collect();
+        let mass: f64 = density.iter().sum();
+        let mean: f64 = points.iter().zip(&density).map(|(a, d)| a * d / mass).sum();
+        let variance: f64 = points
+            .iter()
+            .zip(&density)
+            .map(|(a, d)| (a - mean).powi(2) * d / mass)
+            .sum();
+
+        let mut rng = XorShift64::new(11);
+        let (actions, _) = agent.actor.sample(&Array2::ones((20_000, 1)), &mut rng);
+        let found = actions.mean().unwrap_or(f64::NAN);
+        let spread = actions.iter().map(|a| (a - found).powi(2)).sum::<f64>() / 20_000.0;
+        assert!((found - mean).abs() < 0.06, "{found} {mean}");
+        assert!(
+            (spread.sqrt() - variance.sqrt()).abs() < 0.04,
+            "{spread} {variance}"
+        );
+    }
+
+    #[test]
+    fn temperature_reaches_the_target_entropy() {
+        for initial in [0.01, 2.0] {
+            let config = SACConfig {
+                hidden_dims: vec![16],
+                alpha: initial,
+                actor_lr: 5e-3,
+                critic_lr: 1e-2,
+                alpha_lr: 1e-2,
+                tau: 0.05,
+                target_entropy: Some(-0.5),
+                ..small_config()
+            };
+            let mut agent: SAC<f64> = SAC::new(1, 1, config);
+            for step in 0..3000 {
+                agent.train_on(bandit(64, 0.4, step + 1));
+            }
+            let mut rng = XorShift64::new(11);
+            let (_, log_probs) = agent.actor.sample(&Array2::ones((20_000, 1)), &mut rng);
+            let entropy = -log_probs.mean().unwrap_or(f64::NAN);
+            assert!((entropy + 0.5).abs() < 0.15, "{initial}: {entropy}");
+        }
+    }
+
+    #[test]
+    fn target_critics_start_as_copies() {
+        let agent: SAC<f64> = SAC::new(3, 2, small_config());
+        let (obs, act) = (Array2::ones((2, 3)), Array2::ones((2, 2)));
+        assert_eq!(
+            agent.critic2.forward(&obs, &act),
+            agent.target_critic2.forward(&obs, &act)
+        );
     }
 }
