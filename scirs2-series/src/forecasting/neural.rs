@@ -2,11 +2,17 @@
 //!
 //! This module provides neural network architectures for time series forecasting,
 //! including LSTM, Transformer, and N-BEATS models.
+//!
+//! `fit` scales the series to lie between zero and one and trains the network on its windows with
+//! Adam. The last windows are held out: where the error on them stops falling, the training ends,
+//! and the best weights are kept. The bounds of a forecast assume normal errors with the standard
+//! deviation that the network has, for the same number of steps ahead, inside of the series.
 
-use scirs2_core::ndarray::{s, Array1, Array2};
+use scirs2_core::ndarray::Array1;
 use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::Debug;
 
+use super::neural_network::{Fitted, Lstm, NBeats, Network, Parameters, Transformer};
 use crate::error::{Result, TimeSeriesError};
 use crate::forecasting::ForecastResult;
 
@@ -23,11 +29,13 @@ pub struct NeuralConfig {
     pub learning_rate: f64,
     /// Batch size for training
     pub batch_size: usize,
-    /// Validation split ratio
+    /// Part of the windows, the last ones, that is for the validation and not for the training
     pub validation_split: f64,
-    /// Early stopping patience
+    /// Number of epochs without a smaller error on the validation windows (or, without any, a
+    /// smaller loss) after which the training ends with the best weights. `None` runs all epochs
+    /// and keeps the last weights.
     pub early_stopping_patience: Option<usize>,
-    /// Random seed for reproducibility
+    /// Random seed for reproducibility. `None` takes another one in each training.
     pub random_seed: Option<u64>,
 }
 
@@ -145,84 +153,12 @@ impl Default for NBeatsConfig {
     }
 }
 
-/// Simple matrix operations for neural networks
-mod simple_nn {
-    use super::*;
-    use scirs2_core::ndarray::Array2;
-    use scirs2_core::numeric::Float;
-    use scirs2_core::random::rngs::SmallRng;
-    use scirs2_core::random::{RngExt, SeedableRng};
-
-    /// Simple feedforward layer
-    #[derive(Debug, Clone)]
-    pub struct DenseLayer<F: Float> {
-        /// Weight matrix for the layer
-        pub weights: Array2<F>,
-        /// Bias vector for the layer
-        pub biases: Array1<F>,
-    }
-
-    impl<F: Float + FromPrimitive> DenseLayer<F> {
-        /// Create a new dense layer with random initialization
-        pub fn new(_input_size: usize, outputsize: usize) -> Self {
-            // Initialize with small random values (simplified Xavier initialization)
-            let scale = F::from(0.1).expect("Failed to convert constant to float");
-            // Uniform in -scale/2..scale/2, the same in each run
-            let mut rng = SmallRng::seed_from_u64((_input_size * 10007 + outputsize) as u64);
-            let mut uniform =
-                || scale * F::from(rng.random::<f64>() - 0.5).expect("Failed to convert to float");
-            let weights = Array2::from_shape_simple_fn((_input_size, outputsize), &mut uniform);
-            let biases = Array1::from_shape_simple_fn(outputsize, &mut uniform);
-
-            Self { weights, biases }
-        }
-
-        /// Forward pass through the layer
-        pub fn forward(&self, input: &Array1<F>) -> Array1<F> {
-            let mut output = Array1::zeros(self.biases.len());
-            for i in 0..self.weights.ncols() {
-                let mut sum = self.biases[i];
-                for j in 0..self.weights.nrows() {
-                    sum = sum + input[j] * self.weights[[j, i]];
-                }
-                output[i] = sum;
-            }
-            output
-        }
-    }
-
-    /// Hyperbolic tangent activation function
-    pub fn tanh<F: Float>(x: F) -> F {
-        x.tanh()
-    }
-
-    /// Sigmoid activation function
-    pub fn sigmoid<F: Float>(x: F) -> F {
-        F::one() / (F::one() + (-x).exp())
-    }
-
-    /// Rectified Linear Unit (ReLU) activation function
-    pub fn relu<F: Float>(x: F) -> F {
-        x.max(F::zero())
-    }
-
-    /// Apply activation function to an array element-wise
-    pub fn apply_activation<F: Float>(arr: &Array1<F>, activation: &str) -> Array1<F> {
-        match activation {
-            "tanh" => arr.mapv(tanh),
-            "sigmoid" => arr.mapv(sigmoid),
-            "relu" => arr.mapv(relu),
-            _ => arr.clone(),
-        }
-    }
-}
-
 /// Neural forecasting model trait
 pub trait NeuralForecaster<F: Float + Debug + FromPrimitive> {
-    /// Train the model on the given time series data
+    /// Train the model on the given time series data, from new weights on
     fn fit(&mut self, data: &Array1<F>) -> Result<()>;
 
-    /// Make forecasts for the specified number of steps
+    /// Make forecasts for the specified number of steps, with bounds for 95 %
     fn predict(&self, steps: usize) -> Result<ForecastResult<F>>;
 
     /// Make forecasts with confidence intervals
@@ -235,843 +171,200 @@ pub trait NeuralForecaster<F: Float + Debug + FromPrimitive> {
     /// Get model configuration
     fn get_config(&self) -> &dyn std::any::Any;
 
-    /// Get training loss history
+    /// Mean squared error of the scaled series in each epoch of the last training
     fn get_loss_history(&self) -> Option<&[F]>;
 }
 
-/// LSTM-based forecasting model
+/// Implements a forecaster whose network is built by `$network`.
+macro_rules! forecaster {
+    ($(#[$doc:meta])* $name:ident, $config:ident, $network:ident) => {
+        $(#[$doc])*
+        #[derive(Debug)]
+        pub struct $name<F: Float + Debug + FromPrimitive> {
+            /// Configuration parameters
+            config: $config,
+            /// Whether the model has been trained
+            trained: bool,
+            /// Training loss history
+            loss_history: Vec<F>,
+            /// The trained network with the scale of its values
+            model: Option<Model<F>>,
+        }
+
+        impl<F: Float + Debug + FromPrimitive> $name<F> {
+            /// Create a new forecaster
+            pub fn new(config: $config) -> Self {
+                Self {
+                    config,
+                    trained: false,
+                    loss_history: Vec::new(),
+                    model: None,
+                }
+            }
+
+            /// Create with default configuration
+            pub fn with_default_config() -> Self {
+                Self::new($config::default())
+            }
+
+            fn model(&self) -> Result<&Model<F>> {
+                self.model.as_ref().ok_or_else(|| {
+                    TimeSeriesError::InvalidModel("Model has not been trained".to_string())
+                })
+            }
+        }
+
+        impl<F: Float + Debug + FromPrimitive> NeuralForecaster<F> for $name<F> {
+            fn fit(&mut self, data: &Array1<F>) -> Result<()> {
+                self.trained = false;
+                self.model = None;
+                self.loss_history.clear();
+                let config = &self.config;
+                let (model, losses) = Model::train(data, &config.base, |parameters| {
+                    Ok(Box::new($network::new(config, parameters)?))
+                })?;
+                self.loss_history = losses;
+                self.model = Some(model);
+                self.trained = true;
+                Ok(())
+            }
+
+            fn predict(&self, steps: usize) -> Result<ForecastResult<F>> {
+                self.predict_with_uncertainty(steps, 0.95)
+            }
+
+            fn predict_with_uncertainty(
+                &self,
+                steps: usize,
+                confidence_level: f64,
+            ) -> Result<ForecastResult<F>> {
+                self.model()?.predict(steps, confidence_level)
+            }
+
+            fn get_config(&self) -> &dyn std::any::Any {
+                &self.config
+            }
+
+            fn get_loss_history(&self) -> Option<&[F]> {
+                (!self.loss_history.is_empty()).then_some(self.loss_history.as_slice())
+            }
+        }
+    };
+}
+
+/// A trained network and the function from its values to those of the series
 #[derive(Debug)]
-pub struct LSTMForecaster<F: Float + Debug + FromPrimitive> {
-    /// LSTM configuration parameters
-    config: LSTMConfig,
-    /// Whether the model has been trained
-    trained: bool,
-    /// Training loss history
-    loss_history: Vec<F>,
-    /// Input layer of the network
-    input_layer: Option<simple_nn::DenseLayer<F>>,
-    /// Hidden layer of the network
-    hidden_layer: Option<simple_nn::DenseLayer<F>>,
-    /// Output layer of the network
-    output_layer: Option<simple_nn::DenseLayer<F>>,
-    /// Last input window for forecasting
-    last_window: Option<Array1<F>>,
+struct Model<F> {
+    fitted: Fitted,
+    minimum: F,
+    range: F,
 }
 
-impl<F: Float + Debug + FromPrimitive> LSTMForecaster<F> {
-    /// Create a new LSTM forecaster
-    pub fn new(config: LSTMConfig) -> Self {
-        Self {
-            config,
-            trained: false,
-            loss_history: Vec::new(),
-            input_layer: None,
-            hidden_layer: None,
-            output_layer: None,
-            last_window: None,
-        }
-    }
-
-    /// Create with default configuration
-    pub fn with_default_config() -> Self {
-        Self::new(LSTMConfig::default())
-    }
-
-    /// Initialize network layers
-    fn initialize_network(&mut self) {
-        let window_size = self.config.base.lookback_window;
-        let hidden_size = self.config.hidden_size;
-        let output_size = self.config.base.forecast_horizon;
-
-        self.input_layer = Some(simple_nn::DenseLayer::new(window_size, hidden_size));
-        self.hidden_layer = Some(simple_nn::DenseLayer::new(hidden_size, hidden_size));
-        self.output_layer = Some(simple_nn::DenseLayer::new(hidden_size, output_size));
-    }
-
-    /// Simple training procedure using basic gradient approximation
-    fn train_simple(&mut self, x_train: &Array2<F>, ytrain: &Array2<F>) -> Result<()> {
-        if self.input_layer.is_none() {
-            self.initialize_network();
-        }
-
-        let epochs = self.config.base.epochs.min(50); // Limit epochs for simple implementation
-        let learning_rate =
-            F::from(self.config.base.learning_rate).expect("Failed to convert to float");
-
-        for epoch in 0..epochs {
-            let mut epoch_loss = F::zero();
-            let batch_size = self.config.base.batch_size.min(x_train.nrows());
-
-            for batch_start in (0..x_train.nrows()).step_by(batch_size) {
-                let batch_end = (batch_start + batch_size).min(x_train.nrows());
-                let mut batch_loss = F::zero();
-
-                for i in batch_start..batch_end {
-                    let input = x_train.row(i).to_owned();
-                    let target = ytrain.row(i).to_owned();
-
-                    // Forward pass (simplified LSTM as feedforward)
-                    let h1 = self
-                        .input_layer
-                        .as_ref()
-                        .expect("Layer should be initialized")
-                        .forward(&input);
-                    let h1_activated = simple_nn::apply_activation(&h1, "tanh");
-
-                    let h2 = self
-                        .hidden_layer
-                        .as_ref()
-                        .expect("Layer should be initialized")
-                        .forward(&h1_activated);
-                    let h2_activated = simple_nn::apply_activation(&h2, "tanh");
-
-                    let output = self
-                        .output_layer
-                        .as_ref()
-                        .expect("Layer should be initialized")
-                        .forward(&h2_activated);
-
-                    // Calculate loss (MSE)
-                    let mut loss = F::zero();
-                    for j in 0..target.len() {
-                        let diff = output[j] - target[j];
-                        loss = loss + diff * diff;
-                    }
-                    loss = loss / F::from(target.len()).expect("Failed to convert to float");
-                    batch_loss = batch_loss + loss;
-                }
-
-                epoch_loss = epoch_loss
-                    + batch_loss
-                        / F::from(batch_end - batch_start).expect("Failed to convert to float");
-            }
-
-            epoch_loss = epoch_loss
-                / F::from(x_train.nrows().div_ceil(batch_size))
-                    .expect("Failed to convert to float");
-            self.loss_history.push(epoch_loss);
-
-            // Simple weight update (very basic SGD approximation)
-            if epoch % 10 == 0 {
-                let decay_factor = F::from(0.95)
-                    .expect("Failed to convert constant to float")
-                    .powf(F::from(epoch / 10).expect("Failed to convert to float"));
-                self.update_weights_simple(learning_rate * decay_factor);
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Simplified weight update
-    fn update_weights_simple(&mut self, learningrate: F) {
-        let adjustment =
-            learningrate * F::from(0.001).expect("Failed to convert constant to float");
-
-        // Simple weight perturbation for demonstration
-        if let Some(ref mut layer) = self.input_layer {
-            for i in 0..layer.weights.nrows() {
-                for j in 0..layer.weights.ncols() {
-                    let perturbation = F::from((i + j) as f64 * 0.0001)
-                        .expect("Failed to convert to float")
-                        - F::from(0.00005).expect("Failed to convert constant to float");
-                    layer.weights[[i, j]] = layer.weights[[i, j]] + adjustment * perturbation;
-                }
-            }
-        }
-    }
+fn from_f64<F: FromPrimitive>(x: f64) -> Result<F> {
+    F::from_f64(x)
+        .ok_or_else(|| TimeSeriesError::ComputationError(format!("{x} has no value of this type")))
 }
 
-impl<F: Float + Debug + FromPrimitive> NeuralForecaster<F> for LSTMForecaster<F> {
-    fn fit(&mut self, data: &Array1<F>) -> Result<()> {
-        if data.len() < self.config.base.lookback_window + self.config.base.forecast_horizon {
+impl<F: Float + Debug + FromPrimitive> Model<F> {
+    fn train(
+        data: &Array1<F>,
+        config: &NeuralConfig,
+        build: impl FnOnce(&mut Parameters) -> Result<Box<dyn Network>>,
+    ) -> Result<(Self, Vec<F>)> {
+        let required = config.lookback_window + config.forecast_horizon;
+        if data.len() < required {
             return Err(TimeSeriesError::InsufficientData {
-                message: "Not enough data for LSTM training".to_string(),
-                required: self.config.base.lookback_window + self.config.base.forecast_horizon,
+                message: "Not enough data for the training of the network".to_string(),
+                required,
                 actual: data.len(),
             });
         }
-
-        // Normalize data
-        let (normalized_data, _min_val, _max_val) = utils::normalize_data(data)?;
-        let (x_norm, y_norm) = utils::create_sliding_windows(
-            &normalized_data,
-            self.config.base.lookback_window,
-            self.config.base.forecast_horizon,
-        )?;
-
-        // Train the model
-        self.train_simple(&x_norm, &y_norm)?;
-
-        // Store the last window for prediction
-        let start_idx = data.len() - self.config.base.lookback_window;
-        self.last_window = Some(normalized_data.slice(s![start_idx..]).to_owned());
-
-        self.trained = true;
-        Ok(())
-    }
-
-    fn predict(&self, steps: usize) -> Result<ForecastResult<F>> {
-        if !self.trained {
-            return Err(TimeSeriesError::InvalidModel(
-                "Model has not been trained".to_string(),
+        if data.iter().any(|x| !x.is_finite()) {
+            return Err(TimeSeriesError::InvalidInput(
+                "The series has values that are not finite".to_string(),
             ));
         }
-
-        if self.input_layer.is_none() || self.last_window.is_none() {
-            return Err(TimeSeriesError::InvalidModel(
-                "Model is not properly initialized".to_string(),
-            ));
-        }
-
-        let mut predictions = Array1::zeros(steps);
-        let mut current_window = self
-            .last_window
-            .as_ref()
-            .expect("Layer should be initialized")
-            .clone();
-
-        for step in 0..steps {
-            // Forward pass through the network
-            let h1 = self
-                .input_layer
-                .as_ref()
-                .expect("Layer should be initialized")
-                .forward(&current_window);
-            let h1_activated = simple_nn::apply_activation(&h1, "tanh");
-
-            let h2 = self
-                .hidden_layer
-                .as_ref()
-                .expect("Layer should be initialized")
-                .forward(&h1_activated);
-            let h2_activated = simple_nn::apply_activation(&h2, "tanh");
-
-            let output = self
-                .output_layer
-                .as_ref()
-                .expect("Layer should be initialized")
-                .forward(&h2_activated);
-
-            // Take the first prediction
-            let next_pred = output[0];
-            predictions[step] = next_pred;
-
-            // Update the window for next prediction (sliding window)
-            let window_len = current_window.len();
-            for i in 0..(window_len - 1) {
-                current_window[i] = current_window[i + 1];
-            }
-            current_window[window_len - 1] = next_pred;
-        }
-
-        // Create forecast result (note: this is normalized data,
-        // in practice you'd want to denormalize)
-        let dummy_ci = Array1::zeros(predictions.len());
-        Ok(ForecastResult {
-            forecast: predictions,
-            lower_ci: dummy_ci.clone(),
-            upper_ci: dummy_ci,
-        })
+        let (normalized, minimum, maximum) = utils::normalize_data(data)?;
+        let series = normalized
+            .iter()
+            .map(|x| x.to_f64())
+            .collect::<Option<Vec<f64>>>()
+            .ok_or_else(|| {
+                TimeSeriesError::InvalidInput("The series has values that are no f64".to_string())
+            })?;
+        let (fitted, losses) = Fitted::train(series, config, build)?;
+        let losses = losses.into_iter().map(from_f64).collect::<Result<_>>()?;
+        let range = maximum - minimum;
+        Ok((
+            Self {
+                fitted,
+                minimum,
+                range,
+            },
+            losses,
+        ))
     }
 
-    fn predict_with_uncertainty(
-        &self,
-        steps: usize,
-        confidence_level: f64,
-    ) -> Result<ForecastResult<F>> {
-        let base_forecast = self.predict(steps)?;
-
-        // Simple uncertainty estimation based on training loss
-        let uncertainty = if let Some(last_loss) = self.loss_history.last() {
-            last_loss.sqrt() * F::from(2.0).expect("Failed to convert constant to float")
-        // Simple heuristic
-        } else {
-            F::from(0.1).expect("Failed to convert constant to float")
-        };
-
-        let z_score = crate::utils::normal_quantile::z_critical_checked_as::<F>(
+    fn predict(&self, steps: usize, confidence_level: f64) -> Result<ForecastResult<F>> {
+        let z = crate::utils::normal_quantile::z_critical_checked_as::<F>(
             "confidence_level",
             confidence_level,
         )?;
-
-        let margin = uncertainty * z_score;
-        let lower_ci = base_forecast.forecast.mapv(|x| x - margin);
-        let upper_ci = base_forecast.forecast.mapv(|x| x + margin);
-
-        Ok(ForecastResult {
-            forecast: base_forecast.forecast,
-            lower_ci,
-            upper_ci,
-        })
-    }
-
-    fn get_config(&self) -> &dyn std::any::Any {
-        &self.config
-    }
-
-    fn get_loss_history(&self) -> Option<&[F]> {
-        if self.loss_history.is_empty() {
-            None
-        } else {
-            Some(&self.loss_history)
-        }
-    }
-}
-
-/// Transformer-based forecasting model
-#[derive(Debug)]
-pub struct TransformerForecaster<F: Float + Debug + FromPrimitive> {
-    /// Transformer configuration parameters
-    config: TransformerConfig,
-    /// Whether the model has been trained
-    trained: bool,
-    /// Training loss history
-    loss_history: Vec<F>,
-    /// Attention layer of the transformer
-    attention_layer: Option<simple_nn::DenseLayer<F>>,
-    /// Feedforward layer of the transformer
-    feedforward_layer: Option<simple_nn::DenseLayer<F>>,
-    /// Output layer of the network
-    output_layer: Option<simple_nn::DenseLayer<F>>,
-    /// Last input window for forecasting
-    last_window: Option<Array1<F>>,
-}
-
-impl<F: Float + Debug + FromPrimitive> TransformerForecaster<F> {
-    /// Create a new Transformer forecaster
-    pub fn new(config: TransformerConfig) -> Self {
-        Self {
-            config,
-            trained: false,
-            loss_history: Vec::new(),
-            attention_layer: None,
-            feedforward_layer: None,
-            output_layer: None,
-            last_window: None,
-        }
-    }
-
-    /// Create with default configuration
-    pub fn with_default_config() -> Self {
-        Self::new(TransformerConfig::default())
-    }
-
-    /// Initialize transformer layers
-    fn initialize_network(&mut self) {
-        let window_size = self.config.base.lookback_window;
-        let d_model = self.config.d_model;
-        let output_size = self.config.base.forecast_horizon;
-
-        // Simplified transformer as series of dense layers
-        self.attention_layer = Some(simple_nn::DenseLayer::new(window_size, d_model));
-        self.feedforward_layer = Some(simple_nn::DenseLayer::new(d_model, d_model));
-        self.output_layer = Some(simple_nn::DenseLayer::new(d_model, output_size));
-    }
-
-    /// Simple training using feedforward approximation of attention
-    fn train_simple(&mut self, x_train: &Array2<F>, ytrain: &Array2<F>) -> Result<()> {
-        if self.attention_layer.is_none() {
-            self.initialize_network();
-        }
-
-        let epochs = self.config.base.epochs.min(50);
-
-        for _epoch in 0..epochs {
-            let mut epoch_loss = F::zero();
-
-            for i in 0..x_train.nrows() {
-                let input = x_train.row(i).to_owned();
-                let target = ytrain.row(i).to_owned();
-
-                // Simplified transformer forward pass
-                let attention_out = self
-                    .attention_layer
-                    .as_ref()
-                    .expect("Layer should be initialized")
-                    .forward(&input);
-                let attention_activated = simple_nn::apply_activation(&attention_out, "relu");
-
-                let ff_out = self
-                    .feedforward_layer
-                    .as_ref()
-                    .expect("Layer should be initialized")
-                    .forward(&attention_activated);
-                let ff_activated = simple_nn::apply_activation(&ff_out, "relu");
-
-                let output = self
-                    .output_layer
-                    .as_ref()
-                    .expect("Layer should be initialized")
-                    .forward(&ff_activated);
-
-                // Calculate loss
-                let mut loss = F::zero();
-                for j in 0..target.len() {
-                    let diff = output[j] - target[j];
-                    loss = loss + diff * diff;
-                }
-                loss = loss / F::from(target.len()).expect("Failed to convert to float");
-                epoch_loss = epoch_loss + loss;
-            }
-
-            epoch_loss = epoch_loss / F::from(x_train.nrows()).expect("Failed to convert to float");
-            self.loss_history.push(epoch_loss);
-        }
-
-        Ok(())
-    }
-}
-
-impl<F: Float + Debug + FromPrimitive> NeuralForecaster<F> for TransformerForecaster<F> {
-    fn fit(&mut self, data: &Array1<F>) -> Result<()> {
-        if data.len() < self.config.base.lookback_window + self.config.base.forecast_horizon {
-            return Err(TimeSeriesError::InsufficientData {
-                message: "Not enough data for Transformer training".to_string(),
-                required: self.config.base.lookback_window + self.config.base.forecast_horizon,
-                actual: data.len(),
-            });
-        }
-
-        // Create sliding windows and normalize
-        let (normalized_data, _, _) = utils::normalize_data(data)?;
-        let (x_norm, y_norm) = utils::create_sliding_windows(
-            &normalized_data,
-            self.config.base.lookback_window,
-            self.config.base.forecast_horizon,
-        )?;
-
-        // Train the model
-        self.train_simple(&x_norm, &y_norm)?;
-
-        // Store the last window for prediction
-        let start_idx = data.len() - self.config.base.lookback_window;
-        self.last_window = Some(normalized_data.slice(s![start_idx..]).to_owned());
-
-        self.trained = true;
-        Ok(())
-    }
-
-    fn predict(&self, steps: usize) -> Result<ForecastResult<F>> {
-        if !self.trained {
-            return Err(TimeSeriesError::InvalidModel(
-                "Model has not been trained".to_string(),
-            ));
-        }
-
-        if self.attention_layer.is_none() || self.last_window.is_none() {
-            return Err(TimeSeriesError::InvalidModel(
-                "Model is not properly initialized".to_string(),
-            ));
-        }
-
-        let mut predictions = Array1::zeros(steps);
-        let mut current_window = self
-            .last_window
-            .as_ref()
-            .expect("Layer should be initialized")
-            .clone();
-
-        for step in 0..steps {
-            // Forward pass through simplified transformer
-            let attention_out = self
-                .attention_layer
-                .as_ref()
-                .expect("Layer should be initialized")
-                .forward(&current_window);
-            let attention_activated = simple_nn::apply_activation(&attention_out, "relu");
-
-            let ff_out = self
-                .feedforward_layer
-                .as_ref()
-                .expect("Layer should be initialized")
-                .forward(&attention_activated);
-            let ff_activated = simple_nn::apply_activation(&ff_out, "relu");
-
-            let output = self
-                .output_layer
-                .as_ref()
-                .expect("Layer should be initialized")
-                .forward(&ff_activated);
-
-            // Take the first prediction
-            let next_pred = output[0];
-            predictions[step] = next_pred;
-
-            // Update window
-            let window_len = current_window.len();
-            for i in 0..(window_len - 1) {
-                current_window[i] = current_window[i + 1];
-            }
-            current_window[window_len - 1] = next_pred;
-        }
-
-        let dummy_ci = Array1::zeros(predictions.len());
-        Ok(ForecastResult {
-            forecast: predictions,
-            lower_ci: dummy_ci.clone(),
-            upper_ci: dummy_ci,
-        })
-    }
-
-    fn predict_with_uncertainty(
-        &self,
-        steps: usize,
-        confidence_level: f64,
-    ) -> Result<ForecastResult<F>> {
-        let base_forecast = self.predict(steps)?;
-
-        // Simple uncertainty estimation
-        let uncertainty = if let Some(last_loss) = self.loss_history.last() {
-            last_loss.sqrt() * F::from(1.5).expect("Failed to convert constant to float")
-        } else {
-            F::from(0.1).expect("Failed to convert constant to float")
+        let scaled = |values: Vec<f64>| -> Result<Array1<F>> {
+            values
+                .into_iter()
+                .map(|x| Ok(from_f64::<F>(x)? * self.range))
+                .collect::<Result<Vec<F>>>()
+                .map(Array1::from_vec)
         };
-
-        let z_score = crate::utils::normal_quantile::z_critical_checked_as::<F>(
-            "confidence_level",
-            confidence_level,
-        )?;
-
-        let margin = uncertainty * z_score;
-        let lower_ci = base_forecast.forecast.mapv(|x| x - margin);
-        let upper_ci = base_forecast.forecast.mapv(|x| x + margin);
-
-        Ok(ForecastResult {
-            forecast: base_forecast.forecast,
-            lower_ci,
-            upper_ci,
-        })
-    }
-
-    fn get_config(&self) -> &dyn std::any::Any {
-        &self.config
-    }
-
-    fn get_loss_history(&self) -> Option<&[F]> {
-        if self.loss_history.is_empty() {
-            None
-        } else {
-            Some(&self.loss_history)
-        }
-    }
-}
-
-/// N-BEATS forecasting model
-#[derive(Debug)]
-pub struct NBeatsForecaster<F: Float + Debug + FromPrimitive> {
-    /// N-BEATS configuration parameters
-    config: NBeatsConfig,
-    /// Whether the model has been trained
-    trained: bool,
-    /// Training loss history
-    loss_history: Vec<F>,
-    /// Stack layers (blocks) of the N-BEATS model
-    stack_layers: Vec<simple_nn::DenseLayer<F>>,
-    /// Trend component layer
-    trend_layer: Option<simple_nn::DenseLayer<F>>,
-    /// Seasonality component layer
-    seasonality_layer: Option<simple_nn::DenseLayer<F>>,
-    /// Residual component layer
-    residual_layer: Option<simple_nn::DenseLayer<F>>,
-    /// Last input window for forecasting
-    last_window: Option<Array1<F>>,
-}
-
-impl<F: Float + Debug + FromPrimitive> NBeatsForecaster<F> {
-    /// Create a new N-BEATS forecaster
-    pub fn new(config: NBeatsConfig) -> Self {
-        Self {
-            config,
-            trained: false,
-            loss_history: Vec::new(),
-            stack_layers: Vec::new(),
-            trend_layer: None,
-            seasonality_layer: None,
-            residual_layer: None,
-            last_window: None,
-        }
-    }
-
-    /// Create with default configuration
-    pub fn with_default_config() -> Self {
-        Self::new(NBeatsConfig::default())
-    }
-
-    /// Initialize N-BEATS architecture
-    fn initialize_network(&mut self) {
-        let window_size = self.config.base.lookback_window;
-        let layer_width = self.config.layer_width;
-        let output_size = self.config.base.forecast_horizon;
-
-        // Create stack layers (simplified N-BEATS blocks)
-        for _ in 0..self.config.num_stacks {
-            self.stack_layers
-                .push(simple_nn::DenseLayer::new(window_size, layer_width));
-        }
-
-        // Decomposition layers for interpretable architecture
-        if !self.config.generic_architecture {
-            self.trend_layer = Some(simple_nn::DenseLayer::new(layer_width, output_size));
-            self.seasonality_layer = Some(simple_nn::DenseLayer::new(layer_width, output_size));
-        }
-
-        self.residual_layer = Some(simple_nn::DenseLayer::new(layer_width, output_size));
-    }
-
-    /// Training for N-BEATS model
-    fn train_simple(&mut self, x_train: &Array2<F>, ytrain: &Array2<F>) -> Result<()> {
-        if self.stack_layers.is_empty() {
-            self.initialize_network();
-        }
-
-        let epochs = self.config.base.epochs.min(30); // Reduced for N-BEATS complexity
-
-        for _epoch in 0..epochs {
-            let mut epoch_loss = F::zero();
-
-            for i in 0..x_train.nrows() {
-                let input = x_train.row(i).to_owned();
-                let target = ytrain.row(i).to_owned();
-
-                // Forward pass through N-BEATS stacks
-                let mut current_input = input.clone();
-                let mut stack_outputs = Vec::new();
-
-                for stack_layer in &self.stack_layers {
-                    let stack_out = stack_layer.forward(&current_input);
-                    let activated = simple_nn::apply_activation(&stack_out, "relu");
-                    stack_outputs.push(activated.clone());
-
-                    // Residual connection (simplified)
-                    if current_input.len() == activated.len() {
-                        for j in 0..current_input.len() {
-                            current_input[j] = current_input[j]
-                                + activated[j]
-                                    * F::from(0.1).expect("Failed to convert constant to float");
-                        }
-                    }
-                }
-
-                // Final prediction from last stack
-                let final_output = if let Some(last_stack) = stack_outputs.last() {
-                    self.residual_layer
-                        .as_ref()
-                        .expect("Layer should be initialized")
-                        .forward(last_stack)
-                } else {
-                    self.residual_layer
-                        .as_ref()
-                        .expect("Layer should be initialized")
-                        .forward(&current_input)
-                };
-
-                // Add decomposition components if interpretable architecture
-                let output = if !self.config.generic_architecture {
-                    if let (Some(trend_layer), Some(season_layer)) =
-                        (&self.trend_layer, &self.seasonality_layer)
-                    {
-                        let trend = trend_layer
-                            .forward(stack_outputs.last().expect("Array should not be empty"));
-                        let seasonal = season_layer
-                            .forward(stack_outputs.last().expect("Array should not be empty"));
-
-                        let mut combined = final_output;
-                        for j in 0..combined.len() {
-                            combined[j] = combined[j] + trend[j] + seasonal[j];
-                        }
-                        combined
-                    } else {
-                        final_output
-                    }
-                } else {
-                    final_output
-                };
-
-                // Calculate loss
-                let mut loss = F::zero();
-                for j in 0..target.len() {
-                    let diff = output[j] - target[j];
-                    loss = loss + diff * diff;
-                }
-                loss = loss / F::from(target.len()).expect("Failed to convert to float");
-                epoch_loss = epoch_loss + loss;
-            }
-
-            epoch_loss = epoch_loss / F::from(x_train.nrows()).expect("Failed to convert to float");
-            self.loss_history.push(epoch_loss);
-        }
-
-        Ok(())
-    }
-}
-
-impl<F: Float + Debug + FromPrimitive> NeuralForecaster<F> for NBeatsForecaster<F> {
-    fn fit(&mut self, data: &Array1<F>) -> Result<()> {
-        if data.len() < self.config.base.lookback_window + self.config.base.forecast_horizon {
-            return Err(TimeSeriesError::InsufficientData {
-                message: "Not enough data for N-BEATS training".to_string(),
-                required: self.config.base.lookback_window + self.config.base.forecast_horizon,
-                actual: data.len(),
-            });
-        }
-
-        // Create sliding windows and normalize
-        let (normalized_data, _, _) = utils::normalize_data(data)?;
-        let (x_norm, y_norm) = utils::create_sliding_windows(
-            &normalized_data,
-            self.config.base.lookback_window,
-            self.config.base.forecast_horizon,
-        )?;
-
-        // Train the model
-        self.train_simple(&x_norm, &y_norm)?;
-
-        // Store the last window for prediction
-        let start_idx = data.len() - self.config.base.lookback_window;
-        self.last_window = Some(normalized_data.slice(s![start_idx..]).to_owned());
-
-        self.trained = true;
-        Ok(())
-    }
-
-    fn predict(&self, steps: usize) -> Result<ForecastResult<F>> {
-        if !self.trained {
-            return Err(TimeSeriesError::InvalidModel(
-                "Model has not been trained".to_string(),
-            ));
-        }
-
-        if self.stack_layers.is_empty() || self.last_window.is_none() {
-            return Err(TimeSeriesError::InvalidModel(
-                "Model is not properly initialized".to_string(),
-            ));
-        }
-
-        let mut predictions = Array1::zeros(steps);
-        let mut current_window = self
-            .last_window
-            .as_ref()
-            .expect("Layer should be initialized")
-            .clone();
-
-        for step in 0..steps {
-            // Forward pass through N-BEATS stacks
-            let mut current_input = current_window.clone();
-            let mut stack_outputs = Vec::new();
-
-            for stack_layer in &self.stack_layers {
-                let stack_out = stack_layer.forward(&current_input);
-                let activated = simple_nn::apply_activation(&stack_out, "relu");
-                stack_outputs.push(activated.clone());
-
-                // Residual connection (simplified)
-                if current_input.len() == activated.len() {
-                    for j in 0..current_input.len() {
-                        current_input[j] = current_input[j]
-                            + activated[j]
-                                * F::from(0.1).expect("Failed to convert constant to float");
-                    }
-                }
-            }
-
-            // Final prediction from last stack
-            let final_output = if let Some(last_stack) = stack_outputs.last() {
-                self.residual_layer
-                    .as_ref()
-                    .expect("Layer should be initialized")
-                    .forward(last_stack)
-            } else {
-                self.residual_layer
-                    .as_ref()
-                    .expect("Layer should be initialized")
-                    .forward(&current_window)
-            };
-
-            // Add decomposition components if interpretable architecture
-            let output = if !self.config.generic_architecture {
-                if let (Some(trend_layer), Some(season_layer)) =
-                    (&self.trend_layer, &self.seasonality_layer)
-                {
-                    let trend = trend_layer
-                        .forward(stack_outputs.last().expect("Array should not be empty"));
-                    let seasonal = season_layer
-                        .forward(stack_outputs.last().expect("Array should not be empty"));
-
-                    let mut combined = final_output;
-                    for j in 0..combined.len() {
-                        combined[j] = combined[j] + trend[j] + seasonal[j];
-                    }
-                    combined
-                } else {
-                    final_output
-                }
-            } else {
-                final_output
-            };
-
-            // Take the first prediction
-            let next_pred = output[0];
-            predictions[step] = next_pred;
-
-            // Update window
-            let window_len = current_window.len();
-            for i in 0..(window_len - 1) {
-                current_window[i] = current_window[i + 1];
-            }
-            current_window[window_len - 1] = next_pred;
-        }
-
-        let dummy_ci = Array1::zeros(predictions.len());
-        Ok(ForecastResult {
-            forecast: predictions,
-            lower_ci: dummy_ci.clone(),
-            upper_ci: dummy_ci,
-        })
-    }
-
-    fn predict_with_uncertainty(
-        &self,
-        steps: usize,
-        confidence_level: f64,
-    ) -> Result<ForecastResult<F>> {
-        let base_forecast = self.predict(steps)?;
-
-        // Simple uncertainty estimation for N-BEATS
-        let uncertainty = if let Some(last_loss) = self.loss_history.last() {
-            last_loss.sqrt() * F::from(1.2).expect("Failed to convert constant to float")
-        } else {
-            F::from(0.08).expect("Failed to convert constant to float")
+        let forecast = scaled(self.fitted.forecast(steps)?)?.mapv(|x| x + self.minimum);
+        let margin = scaled(self.fitted.errors(steps)?)?.mapv(|x| x * z);
+        let bound = |sign: F| {
+            forecast
+                .iter()
+                .zip(&margin)
+                .map(|(&x, &m)| x + sign * m)
+                .collect()
         };
-
-        let z_score = crate::utils::normal_quantile::z_critical_checked_as::<F>(
-            "confidence_level",
-            confidence_level,
-        )?;
-
-        let margin = uncertainty * z_score;
-        let lower_ci = base_forecast.forecast.mapv(|x| x - margin);
-        let upper_ci = base_forecast.forecast.mapv(|x| x + margin);
-
         Ok(ForecastResult {
-            forecast: base_forecast.forecast,
-            lower_ci,
-            upper_ci,
+            lower_ci: bound(-F::one()),
+            upper_ci: bound(F::one()),
+            forecast,
         })
     }
-
-    fn get_config(&self) -> &dyn std::any::Any {
-        &self.config
-    }
-
-    fn get_loss_history(&self) -> Option<&[F]> {
-        if self.loss_history.is_empty() {
-            None
-        } else {
-            Some(&self.loss_history)
-        }
-    }
 }
+
+forecaster!(
+    /// LSTM-based forecasting model
+    ///
+    /// The layers read the window value by value, and a linear layer makes all values of the
+    /// horizon from the last hidden state (of both directions, if it is bidirectional). Dropout
+    /// is between the layers.
+    LSTMForecaster,
+    LSTMConfig,
+    Lstm
+);
+
+forecaster!(
+    /// Transformer-based forecasting model
+    ///
+    /// Encoder and decoder of Vaswani et al. (2017) with the normalization before each sublayer.
+    /// The values of the window are the tokens of the encoder; the decoder makes all values of the
+    /// horizon at once. Without decoder layers, they come from the last token of the encoder.
+    TransformerForecaster,
+    TransformerConfig,
+    Transformer
+);
+
+forecaster!(
+    /// N-BEATS forecasting model (Oreshkin et al. 2020)
+    ///
+    /// In the interpretable architecture the stacks are in turn for the trend (polynomials with
+    /// `expansion_coefficient_dim` coefficients) and the seasonality (Fourier series).
+    NBeatsForecaster,
+    NBeatsConfig,
+    NBeats
+);
 
 /// Utility functions for neural forecasting
 pub mod utils {

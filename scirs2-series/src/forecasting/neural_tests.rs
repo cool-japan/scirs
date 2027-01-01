@@ -1,7 +1,7 @@
 use super::*;
 
 use approx::assert_abs_diff_eq;
-use scirs2_core::ndarray::Array2;
+use scirs2_core::ndarray::{s, Array2};
 
 #[test]
 fn test_sliding_windows() {
@@ -68,7 +68,7 @@ fn test_lstm_forecaster_creation() {
     let forecaster = LSTMForecaster::<f64>::with_default_config();
     assert!(!forecaster.trained);
     assert!(forecaster.loss_history.is_empty());
-    assert!(forecaster.input_layer.is_none());
+    assert!(forecaster.model.is_none());
 }
 
 #[test]
@@ -76,7 +76,7 @@ fn test_transformer_forecaster_creation() {
     let forecaster = TransformerForecaster::<f64>::with_default_config();
     assert!(!forecaster.trained);
     assert!(forecaster.loss_history.is_empty());
-    assert!(forecaster.attention_layer.is_none());
+    assert!(forecaster.model.is_none());
 }
 
 #[test]
@@ -84,31 +84,199 @@ fn test_nbeats_forecaster_creation() {
     let forecaster = NBeatsForecaster::<f64>::with_default_config();
     assert!(!forecaster.trained);
     assert!(forecaster.loss_history.is_empty());
-    assert!(forecaster.stack_layers.is_empty());
+    assert!(forecaster.model.is_none());
 }
 
 #[test]
 fn test_simple_neural_network_training() {
-    // Test that neural forecasters can actually train on simple data
     let data = Array1::from_vec((0..50).map(|i| (i as f64 * 0.1).sin()).collect());
 
-    let mut lstm = LSTMForecaster::<f64>::with_default_config();
-    let result = lstm.fit(&data);
-
-    // Should succeed now instead of returning NotImplemented
-    assert!(result.is_ok(), "LSTM training should succeed");
+    let mut lstm = LSTMForecaster::<f64>::new(LSTMConfig {
+        base: small_config(60),
+        num_layers: 2,
+        hidden_size: 8,
+        ..Default::default()
+    });
+    lstm.fit(&data).expect("LSTM training should succeed");
     assert!(lstm.trained, "LSTM should be marked as trained");
+    check_training(&lstm, &data);
+}
+
+fn small_config(epochs: usize) -> NeuralConfig {
+    NeuralConfig {
+        lookback_window: 8,
+        forecast_horizon: 2,
+        epochs,
+        learning_rate: 0.01,
+        batch_size: 8,
+        early_stopping_patience: None,
+        ..Default::default()
+    }
+}
+
+/// The loss falls far below that of the mean, which is the variance of the scaled series.
+fn check_training(forecaster: &dyn NeuralForecaster<f64>, data: &Array1<f64>) {
+    let losses = forecaster.get_loss_history().expect("a history");
+    let (scaled, _, _) = utils::normalize_data(data).expect("scaled");
+    let last = losses[losses.len() - 1];
     assert!(
-        !lstm.loss_history.is_empty(),
-        "Loss history should not be empty"
+        last < 0.1 * scaled.var(0.0) && last < 0.2 * losses[0],
+        "{losses:?}"
     );
+}
+
+/// Forecasts of a sine are those of the sine in the scale of the data, unlike its mean.
+#[test]
+fn test_every_network_learns_a_sine() {
+    let truth = |i: usize| 20.0 + 5.0 * (i as f64 * 0.5).sin();
+    let data = Array1::from_shape_fn(90, truth);
+    let mut lstm = LSTMForecaster::new(LSTMConfig {
+        base: small_config(80),
+        num_layers: 1,
+        hidden_size: 10,
+        dropout: 0.0,
+        bidirectional: true,
+    });
+    let transformer = |decoder: usize| {
+        TransformerForecaster::new(TransformerConfig {
+            base: small_config(40),
+            d_model: 8,
+            num_heads: 2,
+            num_encoder_layers: 1,
+            num_decoder_layers: decoder,
+            d_ff: 16,
+            dropout: 0.0,
+            use_positional_encoding: true,
+        })
+    };
+    let nbeats = |generic: bool| {
+        NBeatsForecaster::new(NBeatsConfig {
+            base: small_config(40),
+            num_stacks: 2,
+            num_blocks_per_stack: 2,
+            num_layers_per_block: 2,
+            layer_width: 16,
+            expansion_coefficient_dim: 3,
+            share_weights_in_stack: !generic,
+            generic_architecture: generic,
+        })
+    };
+    let (mut with_decoder, mut without_decoder) = (transformer(1), transformer(0));
+    let (mut generic, mut interpretable) = (nbeats(true), nbeats(false));
+    let forecasters: [(&str, &mut dyn NeuralForecaster<f64>); 5] = [
+        ("LSTM", &mut lstm),
+        ("Transformer", &mut with_decoder),
+        ("encoder", &mut without_decoder),
+        ("N-BEATS", &mut generic),
+        ("interpretable N-BEATS", &mut interpretable),
+    ];
+    for (name, forecaster) in forecasters {
+        forecaster.fit(&data).expect("trained");
+        check_training(&*forecaster, &data);
+        let result = forecaster.predict(5).expect("a forecast");
+        for (k, x) in result.forecast.iter().enumerate() {
+            assert!(
+                (x - truth(90 + k)).abs() < 1.5,
+                "{name}: {}",
+                result.forecast
+            );
+        }
+        let wide = forecaster
+            .predict_with_uncertainty(5, 0.99)
+            .expect("a forecast");
+        assert_eq!(wide.forecast, result.forecast);
+        for k in 0..5 {
+            assert!(
+                wide.lower_ci[k] < result.lower_ci[k] && result.lower_ci[k] < result.forecast[k]
+            );
+            // 2.5758293035489 / 1.95996398454005
+            let (outer, inner) = (
+                wide.upper_ci[k] - wide.forecast[k],
+                result.upper_ci[k] - result.forecast[k],
+            );
+            assert!(
+                (outer / inner - 1.3142225050211).abs() < 1e-6,
+                "{outer} {inner}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_training_is_reproducible_and_starts_anew() {
+    let data = Array1::from_shape_fn(40, |i| (i as f32 * 0.7).sin() + i as f32 * 0.1);
+    let config = |seed| LSTMConfig {
+        base: NeuralConfig {
+            random_seed: seed,
+            ..small_config(4)
+        },
+        num_layers: 2,
+        hidden_size: 3,
+        ..Default::default()
+    };
+    let mut first = LSTMForecaster::<f32>::new(config(Some(3)));
+    first.fit(&data).expect("trained");
+    let forecast = first.predict(3).expect("a forecast").forecast;
+    first.fit(&data).expect("trained");
+    assert_eq!(first.loss_history.len(), 4);
+    assert_eq!(first.predict(3).expect("a forecast").forecast, forecast);
+    let mut second = LSTMForecaster::<f32>::new(config(Some(4)));
+    second.fit(&data).expect("trained");
+    assert_ne!(second.predict(3).expect("a forecast").forecast, forecast);
+    let mut random = LSTMForecaster::<f32>::new(config(None));
+    random.fit(&data).expect("trained");
+}
+
+#[test]
+fn test_configurations_that_cannot_work() {
+    let data = Array1::from_shape_fn(40, |i| (i as f64 * 0.7).sin());
+    let lstm = |change: fn(&mut LSTMConfig)| {
+        let mut config = LSTMConfig {
+            base: small_config(1),
+            hidden_size: 2,
+            ..Default::default()
+        };
+        change(&mut config);
+        LSTMForecaster::new(config).fit(&data)
+    };
+    assert!(lstm(|_| ()).is_ok());
+    assert!(lstm(|c| c.hidden_size = 0).is_err());
+    assert!(lstm(|c| c.dropout = 1.0).is_err());
+    assert!(lstm(|c| c.base.batch_size = 0).is_err());
+    assert!(lstm(|c| c.base.learning_rate = f64::NAN).is_err());
+    assert!(lstm(|c| c.base.epochs = 0).is_err());
+    assert!(lstm(|c| c.base.validation_split = 1.0).is_err());
+    assert!(lstm(|c| c.base.learning_rate = 1e300).is_err());
+    let mut transformer = TransformerForecaster::new(TransformerConfig {
+        base: small_config(1),
+        d_model: 6,
+        num_heads: 4,
+        ..Default::default()
+    });
+    assert!(transformer.fit(&data).is_err());
+    assert!(transformer.predict(1).is_err());
+    let mut with_nan = data.clone();
+    with_nan[7] = f64::NAN;
+    assert!(NBeatsForecaster::with_default_config()
+        .fit(&with_nan)
+        .is_err());
 }
 
 #[test]
 fn test_neural_prediction() {
     let data = Array1::from_vec((0..50).map(|i| (i as f64 * 0.1).sin()).collect());
 
-    let mut transformer = TransformerForecaster::<f64>::with_default_config();
+    let mut transformer = TransformerForecaster::<f64>::new(TransformerConfig {
+        base: NeuralConfig {
+            epochs: 2,
+            ..Default::default()
+        },
+        d_model: 16,
+        d_ff: 16,
+        num_encoder_layers: 1,
+        num_decoder_layers: 1,
+        ..Default::default()
+    });
     transformer.fit(&data).expect("Operation failed");
 
     let forecast = transformer.predict(5);
@@ -1719,21 +1887,4 @@ pub mod advanced {
             assert!(!forecaster.get_loss_history().is_empty());
         }
     }
-}
-
-/// Determinant of the first three rows and columns, divided by the cube of the size
-fn volume(w: impl Fn(usize, usize) -> f64) -> f64 {
-    let minor = |a: usize, b: usize| w(1, a) * w(2, b) - w(1, b) * w(2, a);
-    let det = w(0, 0) * minor(1, 2) - w(0, 1) * minor(0, 2) + w(0, 2) * minor(0, 1);
-    let squares: f64 = (0..9).map(|k| w(k / 3, k % 3).powi(2)).sum();
-    det.abs() / squares.sqrt().powi(3)
-}
-
-/// The weights once were a matrix of the rank two, and tanh gave NaN for large arguments.
-#[test]
-fn weights_and_activation_of_the_dense_layer() {
-    let layer = simple_nn::DenseLayer::<f64>::new(5, 4);
-    let found = volume(|i, j| layer.weights[[i, j]]);
-    assert!(found > 1e-4, "{found}");
-    assert_eq!(simple_nn::tanh(-800.0_f64), -1.0);
 }

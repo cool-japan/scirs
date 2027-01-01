@@ -8,6 +8,7 @@ pub mod functions_2;
 pub mod functions_3;
 pub mod functions_4;
 pub mod neural;
+mod neural_network;
 pub mod types;
 
 // Re-export all types
