@@ -8,6 +8,8 @@ use scirs2_core::ndarray::Array1;
 
 /// Calculate the closest STFT dual window
 ///
+/// The dual window next to `desired_dual` (default: ones) or, if `scaled`, next to a multiple of it
+///
 /// # Arguments
 ///
 /// * `win` - Analysis window
@@ -76,11 +78,12 @@ pub fn closest_stft_dual_window(
         return Ok((result.to_vec(), 1.0));
     }
 
-    // Calculate scaling factor
-    let numerator = (q_d.iter().map(|&x| x * x).sum::<f64>()).sqrt();
-    let denominator = q_d.iter().map(|&x| x * x).sum::<f64>();
+    // The duals are `w_d` and the vectors that have no component along `q_d` and its like: the distance of
+    // `w_d + alpha (desired - q_d)` from `alpha desired` is the one of `w_d` from `alpha q_d`
+    let numerator = w_d.dot(&q_d);
+    let denominator = q_d.dot(&q_d);
 
-    if !(numerator > 0.0 && denominator > f64::EPSILON) {
+    if !(denominator > f64::EPSILON * desired.dot(&desired)) {
         return Err(SignalError::ValueError(
             "Unable to calculate scaled closest dual window due to numerically unstable scaling factor!".to_string(),
         ));
@@ -116,30 +119,19 @@ pub fn create_cola_window(m: usize, hop: usize) -> SignalResult<Vec<f64>> {
 /// Internal function to calculate canonical dual window
 fn calc_dual_window_internal(win: &[f64], hop: usize) -> SignalResult<Array1<f64>> {
     let m = win.len();
-    let win_array = Array1::from_vec(win.to_vec());
-
-    // Calculate sum of shifted windows
-    let mut window_sum = Array1::<f64>::zeros(m);
-
-    // Add the window at different hop positions
-    for shift in (0..m).step_by(hop) {
-        for i in 0..m {
-            let shifted_idx = (i + shift) % m;
-            window_sum[i] += win[shifted_idx] * win[shifted_idx];
-        }
+    // The shifts go on over the ends and do not wrap around: samples with the same remainder meet
+    let mut sums = vec![0.0; hop];
+    for (i, w) in win.iter().enumerate() {
+        sums[i % hop] += w * w;
     }
-
-    // Calculate dual window
-    let mut dual_window = Array1::<f64>::zeros(m);
-    for i in 0..m {
-        if window_sum[i] > 1e-12 {
-            dual_window[i] = win[i] / window_sum[i];
-        } else {
-            dual_window[i] = 0.0;
-        }
+    let largest = sums.iter().copied().fold(0.0, f64::max);
+    if sums.iter().take(m).any(|sum| !(*sum > 1e-14 * largest)) {
+        return Err(SignalError::ValueError(
+            "The window has no dual for this hop: some samples have no weight in any frame"
+                .to_string(),
+        ));
     }
-
-    Ok(dual_window)
+    Ok((0..m).map(|i| win[i] / sums[i % hop]).collect())
 }
 
 /// Check if a window satisfies the COLA (Constant OverLap Add) condition
@@ -155,28 +147,15 @@ fn calc_dual_window_internal(win: &[f64], hop: usize) -> SignalResult<Array1<f64
 /// * True if COLA condition is satisfied
 #[allow(dead_code)]
 pub fn check_cola_condition(win: &[f64], hop: usize, tolerance: f64) -> bool {
-    let m = win.len();
-
-    // Calculate overlap-add sum
-    let mut ola_sum = vec![0.0; m];
-
-    for shift in (0..m).step_by(hop) {
-        for i in 0..m {
-            let ola_idx = (i + shift) % m;
-            ola_sum[ola_idx] += win[i];
-        }
+    if hop == 0 || win.is_empty() {
+        return false;
     }
-
-    // Check if sum is approximately constant
-    let mean_sum = ola_sum.iter().sum::<f64>() / m as f64;
-
-    for &sum_val in &ola_sum {
-        if (sum_val - mean_sum).abs() > tolerance {
-            return false;
-        }
+    let mut sums = vec![0.0; hop];
+    for (i, w) in win.iter().enumerate() {
+        sums[i % hop] += w;
     }
-
-    true
+    let mean = sums.iter().sum::<f64>() / hop as f64;
+    sums.iter().all(|sum| (sum - mean).abs() <= tolerance)
 }
 
 /// Calculate window normalization factor for different scaling modes
@@ -272,4 +251,98 @@ pub fn effective_window_length(win: &[f64], threshold: f64) -> usize {
     }
 
     end.saturating_sub(start)
+}
+
+#[cfg(test)]
+mod closest_dual_tests {
+    use super::*;
+
+    /// SciPy: `closest_STFT_dual_window`
+    #[test]
+    fn closest_dual_windows() {
+        let win: Vec<f64> = (0..8).map(|i| 0.3 + (i * i % 5) as f64).collect();
+        let desired: Vec<f64> = (0..8).map(|i| 1.0 + 0.2 * i as f64).collect();
+        for (given, scaled, factor, expected) in [
+            (
+                false,
+                false,
+                1.0,
+                [
+                    0.927479033053774,
+                    0.6492912665752172,
+                    0.16684607104413351,
+                    -0.03946719289590517,
+                    0.6492912665752172,
+                    0.9418729817007536,
+                    0.6857424765663543,
+                    -0.1600365797896659,
+                ],
+            ),
+            (
+                false,
+                true,
+                0.16970538861589657,
+                [
+                    0.16968671383295936,
+                    0.15954273036785852,
+                    0.22047112667712188,
+                    0.16943771672713012,
+                    0.15954273036785852,
+                    0.17324718429458671,
+                    0.16962446455650207,
+                    0.13609044210315535,
+                ],
+            ),
+            (
+                true,
+                false,
+                1.0,
+                [
+                    0.866206216082881,
+                    0.414174668495656,
+                    0.09935414424111944,
+                    -0.31771090281203707,
+                    1.014174668495656,
+                    1.9092572658772873,
+                    1.6202269363591517,
+                    -0.1992684042066748,
+                ],
+            ),
+            (
+                true,
+                true,
+                0.0905933269900327,
+                [
+                    0.0919319011935858,
+                    0.09157855650611219,
+                    0.21946630654286653,
+                    0.16413555343498024,
+                    0.1459345527001318,
+                    0.18764960621891336,
+                    0.20510580759346875,
+                    0.16075185070508907,
+                ],
+            ),
+        ] {
+            let desired = given.then_some(&desired[..]);
+            let (found, alpha) = closest_stft_dual_window(&win, 3, desired, scaled).expect("dual");
+            assert!((alpha - factor).abs() < 1e-12);
+            for (a, b) in found.iter().zip(expected) {
+                assert!((a - b).abs() < 1e-12, "{a} {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn cola_with_any_hop() {
+        // For the hop 3 the sums are 5, 6 and 5
+        let win = [0.0, 1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0];
+        assert!(check_cola_condition(&win, 4, 1e-12));
+        assert!(check_cola_condition(&win, 2, 1e-12));
+        assert!(!check_cola_condition(&win, 3, 0.1));
+        assert!(!check_cola_condition(&[1.0; 8], 3, 0.1));
+        assert!(check_cola_condition(&[1.0; 9], 3, 1e-12));
+        assert!(!check_cola_condition(&[1.0; 2], 3, 0.1));
+        assert!(closest_stft_dual_window(&[0.0, 1.0, 1.0, 1.0], 4, None, false).is_err());
+    }
 }

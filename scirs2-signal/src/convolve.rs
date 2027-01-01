@@ -341,11 +341,12 @@ where
 ///
 /// * `a` - First input array (output of convolution)
 /// * `v` - Second input array (convolution kernel)
-/// * `epsilon` - Regularization parameter to prevent division by zero
+/// * `epsilon` - Regularization relative to the largest power of the kernel's spectrum (default 1e-6)
 ///
 /// # Returns
 ///
-/// * Deconvolution result (approximation of the original input that was convolved with v)
+/// * Deconvolution result (approximation of the original input that was convolved with v) with the length of `a`, 0 after
+///   the original. SciPy's `deconvolve` is a division of polynomials, whose quotient is shorter.
 #[allow(dead_code)]
 pub fn deconvolve<T, U>(a: &[T], v: &[U], epsilon: Option<f64>) -> SignalResult<Vec<f64>>
 where
@@ -411,14 +412,20 @@ where
     // where V* is complex conjugate of V
     let mut result_fft = vec![Complex64::new(0.0, 0.0); fft_size];
 
+    let largest = v_padded.iter().fold(0.0_f64, |m, z| m.max(z.norm_sqr()));
+    if largest == 0.0 {
+        return Err(SignalError::ValueError(
+            "The kernel must not be zero".to_string(),
+        ));
+    }
     for i in 0..fft_size {
         let v_conj = v_padded[i].conj();
         let v_mag_sq = v_padded[i].norm_sqr();
 
         // Regularized Wiener filter
-        let denominator = v_mag_sq + epsilon;
+        let denominator = v_mag_sq + epsilon * largest;
 
-        if denominator > 1e-15 {
+        if denominator > 0.0 {
             let wiener_filter = v_conj / denominator;
             result_fft[i] = a_padded[i] * wiener_filter;
         } else {
@@ -432,7 +439,7 @@ where
         .map_err(|e| SignalError::ComputationError(format!("IFFT failed: {}", e)))?;
 
     // Extract real part (ifft already applies normalization)
-    let mut result: Vec<f64> = result_ifft
+    let result: Vec<f64> = result_ifft
         .iter()
         .take(a_f64.len()) // Return same length as input
         .map(|c| c.re)
@@ -445,16 +452,6 @@ where
                 "Non-finite value in deconvolution result at index {}: {}",
                 i, val
             )));
-        }
-    }
-
-    // Optional: Apply additional regularization if result is unstable
-    let max_val = result.iter().map(|x| x.abs()).fold(0.0, f64::max);
-    if max_val > 1e6 {
-        // Result might be unstable, apply gentle smoothing
-        for i in 1..result.len() - 1 {
-            let smoothed = (result[i - 1] + 2.0 * result[i] + result[i + 1]) / 4.0;
-            result[i] = 0.7 * result[i] + 0.3 * smoothed;
         }
     }
 
@@ -557,5 +554,24 @@ mod tests {
         assert_relative_eq!(result[1], 1.5, epsilon = 1e-10); // 2.0 * 0.5 + 1.0 * 0.5
         assert_relative_eq!(result[2], 2.5, epsilon = 1e-10); // 3.0 * 0.5 + 2.0 * 0.5
         assert_relative_eq!(result[3], 1.5, epsilon = 1e-10); // 3.0 * 0.5
+    }
+
+    /// The result is proportional to the signal and to the inverse of the kernel
+    #[test]
+    fn deconvolution_has_no_scale() {
+        let x = [1.0, -2.0, 0.5, 3.0, 1.5, 0.0, 2.0];
+        let kernel = [1.0, 0.4, 0.1];
+        for (a, b) in [(1.0, 1.0), (1e9, 1.0), (1.0, 1e-5), (1e-3, 1e6)] {
+            let signal = x.map(|x| a * x);
+            let kernel = kernel.map(|k| b * k);
+            let blurred = convolve(&signal, &kernel, "full").expect("convolution");
+            let found = deconvolve(&blurred, &kernel, Some(1e-10)).expect("deconvolution");
+            assert_eq!(found.len(), 9);
+            for (i, found) in found.iter().enumerate() {
+                let expected = x.get(i).copied().unwrap_or(0.0);
+                assert!((found / a - expected).abs() < 1e-7, "{a} {b} {i} {found}");
+            }
+        }
+        assert!(deconvolve(&x, &[0.0, 0.0], None).is_err());
     }
 }
