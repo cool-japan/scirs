@@ -215,7 +215,7 @@ pub fn bei(x: f64) -> SpecialResult<f64> {
 /// use scirs2_special::ker;
 ///
 /// let value = ker(1.5).unwrap();
-/// assert!((value - (-0.5569728003_f64)).abs() < 1e-7);
+/// assert!((value - 0.05293491548771046_f64).abs() < 1e-14);
 /// ```
 pub fn ker(x: f64) -> SpecialResult<f64> {
     Ok(kelvin(x)?.1.re)
@@ -237,7 +237,7 @@ pub fn ker(x: f64) -> SpecialResult<f64> {
 /// use scirs2_special::kei;
 ///
 /// let value = kei(1.5).unwrap();
-/// assert!((value - (-1.3676944418_f64)).abs() < 1e-7);
+/// assert!((value - (-0.3313955623385585_f64)).abs() < 1e-14);
 /// ```
 pub fn kei(x: f64) -> SpecialResult<f64> {
     Ok(kelvin(x)?.1.im)
@@ -259,7 +259,7 @@ pub fn kei(x: f64) -> SpecialResult<f64> {
 /// use scirs2_special::berp;
 ///
 /// let value = berp(1.5).unwrap();
-/// assert!((value - (-0.7302506739_f64)).abs() < 1e-7);
+/// assert!((value - (-0.21001101733128838_f64)).abs() < 1e-14);
 /// ```
 pub fn berp(x: f64) -> SpecialResult<f64> {
     Ok(kelvin(x)?.2.re)
@@ -281,7 +281,7 @@ pub fn berp(x: f64) -> SpecialResult<f64> {
 /// use scirs2_special::beip;
 ///
 /// let value = beip(1.5).unwrap();
-/// assert!((value - 0.2100110173_f64).abs() < 1e-7);
+/// assert!((value - 0.7302506739002735_f64).abs() < 1e-14);
 /// ```
 pub fn beip(x: f64) -> SpecialResult<f64> {
     Ok(kelvin(x)?.2.im)
@@ -303,7 +303,7 @@ pub fn beip(x: f64) -> SpecialResult<f64> {
 /// use scirs2_special::kerp;
 ///
 /// let value = kerp(1.5).unwrap();
-/// assert!((value - 0.3505138876_f64).abs() < 1e-7);
+/// assert!((value - (-0.29418159693160245_f64)).abs() < 1e-14);
 /// ```
 pub fn kerp(x: f64) -> SpecialResult<f64> {
     Ok(kelvin(x)?.3.re)
@@ -325,7 +325,7 @@ pub fn kerp(x: f64) -> SpecialResult<f64> {
 /// use scirs2_special::keip;
 ///
 /// let value = keip(1.5).unwrap();
-/// assert!((value - (-0.8020851757_f64)).abs() < 1e-7);
+/// assert!((value - 0.29560808726071125_f64).abs() < 1e-14);
 /// ```
 pub fn keip(x: f64) -> SpecialResult<f64> {
     Ok(kelvin(x)?.3.im)

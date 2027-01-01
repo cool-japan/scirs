@@ -124,19 +124,19 @@ where
 /// use scirs2_special::mathieu_even_coef;
 /// use approx::assert_relative_eq;
 ///
-/// // For q=0, only one non-zero coefficient
+/// // For q=0, only one non-zero coefficient; the norm 2 A_0² + A_2² + … is 1
 /// let coeffs = mathieu_even_coef(0, 0.0f64).unwrap();
 /// assert!(coeffs.len() > 0);
-/// assert_relative_eq!(coeffs[0], 1.0, epsilon = 1e-10);
+/// assert_relative_eq!(coeffs[0], std::f64::consts::FRAC_1_SQRT_2, epsilon = 1e-10);
 ///
 /// // For q=0, m=2: A_2^2 = 1 at index 1
 /// let coeffs2 = mathieu_even_coef(2, 0.0f64).unwrap();
 /// assert_relative_eq!(coeffs2[1], 1.0, epsilon = 1e-10);
 ///
-/// // For q=1, m=0: dominant coefficient is near 1 (normalized)
+/// // SciPy: mathieu_even_coef(0, 1)[:2]
 /// let coeffs_q1 = mathieu_even_coef(0, 1.0f64).unwrap();
-/// assert!(coeffs_q1[0].abs() > 0.9);
-/// assert!(coeffs_q1[1].abs() < 0.5);
+/// assert_relative_eq!(coeffs_q1[0], 0.6729896723164999, epsilon = 1e-12);
+/// assert_relative_eq!(coeffs_q1[1], -0.30630358003683744, epsilon = 1e-12);
 /// ```
 pub fn mathieu_even_coef<F>(m: usize, q: F) -> SpecialResult<Vec<F>>
 where
@@ -216,9 +216,9 @@ where
 /// use approx::assert_relative_eq;
 /// use std::f64::consts::PI;
 ///
-/// // ce_0(0, x) = 1 for all x (q=0)
+/// // ce_0(0, x) = 1/√2 for all x (q=0)
 /// let (ce0, ce0_p) = mathieu_cem(0, 0.0f64, PI/4.0).unwrap();
-/// assert_relative_eq!(ce0, 1.0, epsilon = 1e-10);
+/// assert_relative_eq!(ce0, std::f64::consts::FRAC_1_SQRT_2, epsilon = 1e-10);
 /// assert_relative_eq!(ce0_p, 0.0, epsilon = 1e-10);
 ///
 /// // ce_1(0, π/4) = cos(π/4) (q=0)

@@ -272,8 +272,8 @@ pub mod complex {
     ///
     /// let z = Complex64::new(1.0, 0.0);
     /// let result = aip_complex(z);
-    /// // For real arguments, should match real Ai'(1) ≈ -0.1605
-    /// assert!((result.re + 0.1604997574).abs() < 1e-8);
+    /// // For real arguments, should match real Ai'(1) ≈ -0.1591
+    /// assert!((result.re + 0.15914744129679328).abs() < 1e-14);
     /// assert!(result.im.abs() < 1e-10);
     /// ```
     pub fn aip_complex(z: Complex64) -> Complex64 {
@@ -330,8 +330,8 @@ pub mod complex {
     ///
     /// let z = Complex64::new(1.0, 0.0);
     /// let result = bip_complex(z);
-    /// // For real arguments, should match real Bi'(1) ≈ 1.0435
-    /// assert!((result.re - 1.0434774887).abs() < 1e-8);
+    /// // For real arguments, should match real Bi'(1) ≈ 0.9324
+    /// assert!((result.re - 0.9324359333927756).abs() < 1e-14);
     /// assert!(result.im.abs() < 1e-10);
     /// ```
     pub fn bip_complex(z: Complex64) -> Complex64 {

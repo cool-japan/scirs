@@ -248,7 +248,7 @@ pub fn jv_complex(v: f64, z: Complex64) -> Complex64 {
 /// let z = Complex64::new(1.0, 0.0);
 /// let result = i0_complex(z);
 /// // For real arguments, should match real I₀(1) ≈ 1.2661
-/// assert!((result.re - 1.2660658480).abs() < 1e-8);
+/// assert!((result.re - 1.2660658777520082).abs() < 1e-14);
 /// assert!(result.im.abs() < 1e-10);
 /// ```
 #[allow(dead_code)]
