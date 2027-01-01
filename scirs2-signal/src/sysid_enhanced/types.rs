@@ -28,7 +28,8 @@ pub enum SystemModel {
     TransferFunction(TransferFunction),
     /// State-space model
     StateSpace(StateSpace),
-    /// ARX model
+    /// ARX model. All polynomials `a`, `c`, `d`, `f` start with the coefficient 1, `b` with the one of
+    /// `u(t - delay)`
     ARX {
         a: Array1<f64>,
         b: Array1<f64>,

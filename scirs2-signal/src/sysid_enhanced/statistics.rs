@@ -10,7 +10,6 @@ use scirs2_core::ndarray::ArrayStatCompat;
 use scirs2_core::ndarray::{Array1, Array2};
 use scirs2_core::numeric::erf::norm_sf;
 use scirs2_core::numeric::gammainc::chi2_sf;
-use scirs2_core::numeric::Complex64;
 use scirs2_linalg::eig as linalg_eig;
 
 /// Jarque-Bera test for normality of residuals
@@ -282,34 +281,26 @@ fn compute_cross_correlation(
     cross_corr
 }
 
-/// Compute stability margin for different model types
+/// Distance of the largest pole from the unit circle, 0 for an unstable model
+///
+/// For a Box-Jenkins model, the poles of the disturbance count as well.
 pub fn compute_stability_margin(model: &SystemModel) -> SignalResult<f64> {
+    let margin = |polynomials: &[&[f64]]| -> SignalResult<f64> {
+        let mut largest = 0.0_f64;
+        for polynomial in polynomials {
+            for root in crate::poly::roots(polynomial)? {
+                largest = largest.max(root.norm());
+            }
+        }
+        Ok((1.0 - largest).max(0.0))
+    };
     match model {
-        SystemModel::ARX { a, .. } => {
-            // Check if AR polynomial roots are inside unit circle
-            let roots = compute_polynomial_roots(a)?;
-            let min_margin = roots
-                .iter()
-                .map(|r| 1.0 - r.norm())
-                .fold(f64::INFINITY, f64::min);
-            Ok(min_margin.max(0.0))
-        }
-        SystemModel::ARMAX { a, .. } => {
-            // Check AR polynomial stability
-            let roots = compute_polynomial_roots(a)?;
-            let min_margin = roots
-                .iter()
-                .map(|r| 1.0 - r.norm())
-                .fold(f64::INFINITY, f64::min);
-            Ok(min_margin.max(0.0))
-        }
+        SystemModel::ARX { a, .. } | SystemModel::ARMAX { a, .. } => margin(&[&a.to_vec()]),
+        SystemModel::OE { f, .. } => margin(&[&f.to_vec()]),
+        SystemModel::BJ { f, d, .. } => margin(&[&f.to_vec(), &d.to_vec()]),
+        SystemModel::TransferFunction(tf) => margin(&[&tf.den]),
+        SystemModel::HammersteinWiener { linear, .. } => compute_stability_margin(linear),
         SystemModel::StateSpace(ss) => {
-            // Genuine spectral-radius-based margin: build the state matrix A
-            // and compute its eigenvalues directly (mirroring the approach
-            // already used for the ARX/ARMAX cases above, and the sibling
-            // implementation in `legacy/functions_2.rs`), rather than a
-            // hardcoded "default stable" constant that cannot distinguish a
-            // marginally-stable system from a strongly-damped one.
             let n = ss.n_states;
             if n == 0 {
                 return Ok(1.0);
@@ -320,13 +311,9 @@ pub fn compute_stability_margin(model: &SystemModel) -> SignalResult<f64> {
             let (eigenvalues, _) = linalg_eig(&a_matrix.view(), None).map_err(|e| {
                 SignalError::ComputationError(format!("Eigenvalue computation failed: {e}"))
             })?;
-            let max_magnitude = eigenvalues
-                .iter()
-                .map(|lambda| lambda.norm())
-                .fold(f64::NEG_INFINITY, f64::max);
-            Ok((1.0 - max_magnitude).max(0.0))
+            let largest = eigenvalues.iter().fold(0.0, |m: f64, v| m.max(v.norm()));
+            Ok((1.0 - largest).max(0.0))
         }
-        _ => Ok(0.5), // Default margin for other models
     }
 }
 
@@ -341,8 +328,11 @@ fn chi_square_pvalue(x: f64, df: usize) -> f64 {
     chi2_sf(x, df as f64)
 }
 
+#[cfg(test)]
 /// Compute polynomial roots using companion matrix method
-fn compute_polynomial_roots(coeffs: &Array1<f64>) -> SignalResult<Vec<Complex64>> {
+fn compute_polynomial_roots(
+    coeffs: &Array1<f64>,
+) -> SignalResult<Vec<scirs2_core::numeric::Complex64>> {
     crate::poly::roots(&coeffs.to_vec())
 }
 

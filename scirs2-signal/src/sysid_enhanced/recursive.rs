@@ -14,6 +14,12 @@ use scirs2_core::numeric::erf::norm_isf;
 /// for online system identification. It maintains parameter estimates and their
 /// uncertainties as new data becomes available.
 ///
+/// The model is `y(t) = -a1 y(t-1) - ... - a_na y(t-na) + b0 u(t) + ... + b_(nb-1) u(t-nb+1) + e(t)`, and its
+/// parameters are in the order `a1, ..., a_na, b0, ..., b_(nb-1)` with `na = n / 2` and `nb = n - na` for `n`
+/// parameters. For a system that reacts one sample later, `b0` becomes 0. For
+/// `ModelStructure::ARMAX`, the last `n / 3` parameters belong to the past errors `e(t-1), ...`, and the
+/// others are divided in the same way (extended least squares). All other structures are treated as ARX.
+///
 /// # Examples
 ///
 /// ```rust
@@ -46,8 +52,12 @@ pub struct RecursiveSysId {
     covariance: Array2<f64>,
     /// Forgetting factor (0 < λ ≤ 1)
     lambda: f64,
-    /// Buffer for regression vector construction
-    phi_buffer: Vec<f64>,
+    /// Past outputs, latest first
+    outputs: Vec<f64>,
+    /// Past inputs, latest first
+    inputs: Vec<f64>,
+    /// Past errors, latest first
+    errors: Vec<f64>,
     /// Model structure being identified
     structure: ModelStructure,
     /// Number of parameter updates performed
@@ -72,7 +82,9 @@ impl RecursiveSysId {
             parameters: initial_params,
             covariance: Array2::eye(n_params) * 1000.0, // Large initial covariance
             lambda: config.forgetting_factor,
-            phi_buffer: vec![0.0; n_params],
+            outputs: vec![0.0; n_params],
+            inputs: vec![0.0; n_params],
+            errors: vec![0.0; n_params],
             structure: config.model_structure,
             n_updates: 0,
         }
@@ -99,10 +111,12 @@ impl RecursiveSysId {
     ///
     /// Returns error if numerical computations fail or matrix becomes singular
     pub fn update(&mut self, input: f64, output: f64) -> SignalResult<f64> {
-        // Update regression vector with new data
-        self.update_regression_vector(input, output)?;
-
-        let phi = Array1::from_vec(self.phi_buffer.clone());
+        if !(input.is_finite() && output.is_finite()) {
+            return Err(SignalError::ValueError(
+                "The samples must be finite".to_string(),
+            ));
+        }
+        let phi = self.regression_vector(input);
 
         // Compute prediction with current parameters
         let y_pred = self.parameters.dot(&phi);
@@ -130,49 +144,42 @@ impl RecursiveSysId {
             self.regularize_covariance();
         }
 
+        // The error with the new parameters is the better estimate of the disturbance
+        let rest = output - self.parameters.dot(&phi);
+        for (history, value) in [
+            (&mut self.outputs, output),
+            (&mut self.inputs, input),
+            (&mut self.errors, rest),
+        ] {
+            history.rotate_right(1);
+            if let Some(latest) = history.first_mut() {
+                *latest = value;
+            }
+        }
         self.n_updates += 1;
 
         Ok(error)
     }
 
-    /// Update the regression vector based on model structure
-    fn update_regression_vector(&mut self, input: f64, output: f64) -> SignalResult<()> {
-        // Shift existing values in buffer (FIFO queue)
-        for i in (1..self.phi_buffer.len()).rev() {
-            self.phi_buffer[i] = self.phi_buffer[i - 1];
-        }
-
-        // Update based on model structure
-        match self.structure {
-            ModelStructure::ARX => {
-                // ARX: φ(t) = [-y(t-1), ..., -y(t-na), u(t-1), ..., u(t-nb)]
-                let na = self.phi_buffer.len() / 2;
-                if self.phi_buffer.len() > 0 {
-                    self.phi_buffer[0] = -output;
-                }
-                if self.phi_buffer.len() > na {
-                    self.phi_buffer[na] = input;
-                }
-            }
-            ModelStructure::ARMAX => {
-                // ARMAX: φ(t) = [-y(t-1), ..., -y(t-na), u(t-1), ..., u(t-nb), e(t-1), ..., e(t-nc)]
-                // For simplicity, using output error as noise approximation
-                self.phi_buffer[0] = -output;
-                if self.phi_buffer.len() > 1 {
-                    self.phi_buffer[1] = input;
-                }
-                // Note: proper ARMAX requires maintaining error history
-            }
-            _ => {
-                // Default: simple ARX-like structure
-                self.phi_buffer[0] = -output;
-                if self.phi_buffer.len() > 1 {
-                    self.phi_buffer[1] = input;
-                }
-            }
-        }
-
-        Ok(())
+    /// Regression vector for the output that belongs to `input`
+    fn regression_vector(&self, input: f64) -> Array1<f64> {
+        let n = self.parameters.len();
+        let nc = if self.structure == ModelStructure::ARMAX {
+            n / 3
+        } else {
+            0
+        };
+        let na = (n - nc) / 2;
+        let nb = n - nc - na;
+        let outputs = self.outputs.iter().take(na).map(|y| -y);
+        let inputs = std::iter::once(&input)
+            .chain(&self.inputs)
+            .take(nb)
+            .copied();
+        outputs
+            .chain(inputs)
+            .chain(self.errors.iter().take(nc).copied())
+            .collect()
     }
 
     /// Regularize covariance matrix to maintain numerical stability
@@ -233,7 +240,9 @@ impl RecursiveSysId {
 
         self.parameters = initial_params;
         self.covariance = initial_covariance.unwrap_or_else(|| Array2::eye(n_params) * 1000.0);
-        self.phi_buffer = vec![0.0; n_params];
+        self.outputs = vec![0.0; n_params];
+        self.inputs = vec![0.0; n_params];
+        self.errors = vec![0.0; n_params];
         self.n_updates = 0;
     }
 
@@ -297,26 +306,7 @@ impl RecursiveSysId {
     ///
     /// * Predicted output value
     pub fn predict(&self, input: f64) -> f64 {
-        // Create regression vector for prediction
-        let mut phi = self.phi_buffer.clone();
-
-        // Update with current input (structure-dependent)
-        match self.structure {
-            ModelStructure::ARX => {
-                let na = phi.len() / 2;
-                if phi.len() > na {
-                    phi[na] = input;
-                }
-            }
-            _ => {
-                if phi.len() > 1 {
-                    phi[1] = input;
-                }
-            }
-        }
-
-        let phi_array = Array1::from_vec(phi);
-        self.parameters.dot(&phi_array)
+        self.parameters.dot(&self.regression_vector(input))
     }
 
     /// Compute information matrix condition number
@@ -325,16 +315,7 @@ impl RecursiveSysId {
     ///
     /// * Condition number of current information matrix (inverse of covariance)
     pub fn compute_condition_number(&self) -> f64 {
-        // Condition number is ratio of largest to smallest eigenvalue
-        // For simplicity, use trace/determinant approximation
-        let trace = self.covariance.diag().sum();
-        let det_approx = self.covariance.diag().iter().product::<f64>().abs();
-
-        if det_approx > 1e-15 {
-            trace / det_approx.powf(1.0 / self.covariance.nrows() as f64)
-        } else {
-            f64::INFINITY
-        }
+        super::core::covariance_condition_number(&self.covariance)
     }
 }
 
@@ -431,5 +412,76 @@ mod tests {
 
         let prediction = recursive_id.predict(1.0);
         assert!(prediction.is_finite());
+    }
+
+    fn noise(n: usize, mut state: u64) -> Vec<f64> {
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as f64 / u64::MAX as f64 - 0.5
+        };
+        (0..n).map(|_| next()).collect()
+    }
+
+    /// `y = 1.2 y1 - 0.5 y2 + 0.7 u1 + 0.3 u2 + e + c e1`
+    fn planted(n: usize, size: f64, c: f64) -> (Vec<f64>, Vec<f64>) {
+        let (u, e) = (noise(n, 12345), noise(n, 999));
+        let mut y = vec![0.0; n];
+        for t in 0..n {
+            let at = |x: &[f64], k: usize| if t >= k { x[t - k] } else { 0.0 };
+            let clean = 1.2 * at(&y, 1) - 0.5 * at(&y, 2) + 0.7 * at(&u, 1) + 0.3 * at(&u, 2);
+            y[t] = clean + size * (e[t] + c * at(&e, 1));
+        }
+        (u, y)
+    }
+
+    #[test]
+    fn planted_system_is_followed() {
+        let (u, y) = planted(200, 0.0, 0.0);
+        let config = EnhancedSysIdConfig::recursive();
+        let mut recursive = RecursiveSysId::new(Array1::zeros(5), &config);
+        for t in 0..200 {
+            let predicted = recursive.predict(u[t]);
+            let error = recursive.update(u[t], y[t]).expect("update");
+            assert!((y[t] - predicted - error).abs() < 1e-14);
+        }
+        let planted = [-1.2, 0.5, 0.0, 0.7, 0.3];
+        for (found, planted) in recursive.get_parameters().iter().zip(planted) {
+            assert!(
+                (found - planted).abs() < 1e-6,
+                "{}",
+                recursive.get_parameters()
+            );
+        }
+        assert!(
+            (recursive.predict(0.3) - {
+                1.2 * y[199] - 0.5 * y[198] + 0.7 * u[199] + 0.3 * u[198]
+            })
+            .abs()
+                < 1e-6
+        );
+    }
+
+    #[test]
+    fn extended_least_squares() {
+        let (u, y) = planted(6000, 0.3, 0.6);
+        let mut config = EnhancedSysIdConfig::armax();
+        config.forgetting_factor = 1.0;
+        let run = |config: &EnhancedSysIdConfig, n: usize| {
+            let mut recursive = RecursiveSysId::new(Array1::zeros(n), config);
+            for (u, y) in u.iter().zip(&y) {
+                recursive.update(*u, *y).expect("update");
+            }
+            recursive.get_parameters().to_vec()
+        };
+        // 7 parameters: two outputs, three inputs and two errors
+        let found = run(&config, 7);
+        for (found, planted) in found.iter().zip([-1.2, 0.5, 0.0, 0.7, 0.3, 0.6, 0.0]) {
+            assert!((found - planted).abs() < 0.05, "{found} {planted}");
+        }
+        // Least squares without the errors has a bias
+        config.model_structure = ModelStructure::ARX;
+        assert!((run(&config, 5)[0] + 1.2).abs() > 0.05);
     }
 }
