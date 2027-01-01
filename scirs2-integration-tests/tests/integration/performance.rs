@@ -252,13 +252,24 @@ fn test_image_processing_pipeline_performance() -> TestResult<()> {
                 .map_collect(|&ex, &ey| (ex * ex + ey * ey).sqrt());
             assert_eq!(edge_mag.dim(), image.dim());
 
-            // 3. Feature extraction: count significant edges
-            let max_edge = edge_mag.iter().cloned().fold(0.0_f64, f64::max);
-            let significant_edges = edge_mag.iter().filter(|&&v| v > max_edge * 0.1).count();
-            assert!(
-                significant_edges < edge_mag.len(),
-                "Some edges should be non-significant"
-            );
+            // 3. The image is a ramp with the slope 1/(2 size) along both axes, which smoothing
+            // keeps away from the border. The Sobel kernel multiplies a slope by 8.
+            let expected = 8.0 * 2.0_f64.sqrt() / (2.0 * size as f64);
+            let border = 5; // the Gaussian reaches 4 samples, the Sobel kernel one more
+            for ((i, j), &magnitude) in edge_mag.indexed_iter() {
+                if [i, j].iter().all(|k| (border..size - border).contains(k)) {
+                    assert!(
+                        (magnitude - expected).abs() < 1e-12,
+                        "edge at ({i}, {j}): {magnitude} instead of {expected}"
+                    );
+                }
+            }
+
+            // The border repeats its samples, so that the slope is smaller there but not zero.
+            // SciPy finds the minimum 0.32 times the maximum.
+            let largest = edge_mag.iter().copied().fold(0.0_f64, f64::max);
+            let smallest = edge_mag.iter().copied().fold(f64::INFINITY, f64::min);
+            assert!((smallest / largest - 0.32).abs() < 0.005);
 
             Ok(())
         })?;
