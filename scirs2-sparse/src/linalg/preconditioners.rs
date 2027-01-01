@@ -188,8 +188,52 @@ impl<F: Float + NumAssign + Sum + Debug + SparseElement + 'static> LinearOperato
         Ok(w)
     }
 
+    fn rmatvec(&self, x: &[F]) -> SparseResult<Vec<F>> {
+        let n = self.matrix.rows();
+        if x.len() != n {
+            return Err(SparseError::DimensionMismatch {
+                expected: n,
+                found: x.len(),
+            });
+        }
+
+        // (D + ωU)ᵀ y = x: a row of U is a column of Uᵀ.
+        let mut y = x.to_vec();
+        for i in 0..n {
+            y[i] /= self.diagonal[i];
+            let yi = y[i];
+            let row = self.matrix.row_range(i);
+            for (&j, &a) in self.matrix.indices[row.clone()]
+                .iter()
+                .zip(&self.matrix.data[row])
+            {
+                if j > i {
+                    y[j] -= self.omega * a * yi;
+                }
+            }
+        }
+        for (yi, &d) in y.iter_mut().zip(&self.diagonal) {
+            *yi *= d;
+        }
+        // (D + ωL)ᵀ w = D y
+        for i in (0..n).rev() {
+            y[i] /= self.diagonal[i];
+            let yi = y[i];
+            let row = self.matrix.row_range(i);
+            for (&j, &a) in self.matrix.indices[row.clone()]
+                .iter()
+                .zip(&self.matrix.data[row])
+            {
+                if j < i {
+                    y[j] -= self.omega * a * yi;
+                }
+            }
+        }
+        Ok(y)
+    }
+
     fn has_adjoint(&self) -> bool {
-        false // SSOR is not generally self-adjoint
+        true
     }
 }
 
@@ -374,8 +418,42 @@ impl<F: Float + NumAssign + Sum + Debug + SparseElement + 'static> LinearOperato
         Ok(z)
     }
 
+    fn rmatvec(&self, x: &[F]) -> SparseResult<Vec<F>> {
+        if x.len() != self.n {
+            return Err(SparseError::DimensionMismatch {
+                expected: self.n,
+                found: x.len(),
+            });
+        }
+
+        // Uᵀ y = x: a row of U is a column of Uᵀ.
+        let mut y = x.to_vec();
+        for i in 0..self.n {
+            let row = self.u_indptr[i]..self.u_indptr[i + 1];
+            for k in row.clone() {
+                if self.u_indices[k] == i {
+                    y[i] /= self.u_data[k];
+                }
+            }
+            let yi = y[i];
+            for k in row {
+                if self.u_indices[k] > i {
+                    y[self.u_indices[k]] -= self.u_data[k] * yi;
+                }
+            }
+        }
+        // Lᵀ z = y, where the diagonal of L is one.
+        for i in (0..self.n).rev() {
+            let yi = y[i];
+            for k in self.l_indptr[i]..self.l_indptr[i + 1] {
+                y[self.l_indices[k]] -= self.l_data[k] * yi;
+            }
+        }
+        Ok(y)
+    }
+
     fn has_adjoint(&self) -> bool {
-        false // ILU is not generally self-adjoint
+        true
     }
 }
 

@@ -25,6 +25,7 @@
 
 use crate::csr::CsrMatrix;
 use crate::error::{SparseError, SparseResult};
+use crate::linalg::krylov_core;
 use scirs2_core::ndarray::{Array1, ScalarOperand};
 use scirs2_core::numeric::{Float, NumAssign, SparseElement};
 use std::fmt::Debug;
@@ -445,6 +446,59 @@ fn spmv<F: Float + NumAssign + Sum + SparseElement + 'static>(
     Ok(y)
 }
 
+impl<F> From<krylov_core::Outcome<F>> for SolverResult<F> {
+    fn from(outcome: krylov_core::Outcome<F>) -> Self {
+        Self {
+            solution: Array1::from_vec(outcome.x),
+            n_iter: outcome.iterations,
+            residual_norm: outcome.residual_norm,
+            converged: outcome.converged,
+        }
+    }
+}
+
+/// Checks the shapes and returns the tolerance for the norm of the residual.
+fn check_system<F: Float + NumAssign + Sum + SparseElement + 'static>(
+    a: &CsrMatrix<F>,
+    b: &Array1<F>,
+    config: &IterativeSolverConfig,
+    method: &str,
+) -> SparseResult<F> {
+    let (m, n) = a.shape();
+    if m != n {
+        return Err(SparseError::ValueError(format!(
+            "{method} requires a square matrix"
+        )));
+    }
+    if b.len() != n {
+        return Err(SparseError::DimensionMismatch {
+            expected: n,
+            found: b.len(),
+        });
+    }
+    let tol = F::from(config.tol).ok_or_else(|| {
+        SparseError::ValueError("Failed to convert tolerance to float type".to_string())
+    })?;
+    Ok(tol * norm2_arr(b))
+}
+
+fn spmv_slice<F: Float + NumAssign + Sum + SparseElement + 'static>(
+    a: &CsrMatrix<F>,
+    x: &[F],
+) -> SparseResult<Vec<F>> {
+    Ok(spmv(a, &Array1::from_vec(x.to_vec()))?.to_vec())
+}
+
+fn apply_preconditioner<F: Float>(
+    precond: Option<&dyn Preconditioner<F>>,
+    x: &[F],
+) -> SparseResult<Vec<F>> {
+    match precond {
+        Some(m) => Ok(m.apply(&Array1::from_vec(x.to_vec()))?.to_vec()),
+        None => Ok(x.to_vec()),
+    }
+}
+
 /// Compute the dot product of two Array1 vectors.
 #[inline]
 fn dot_arr<F: Float + Sum>(a: &Array1<F>, b: &Array1<F>) -> F {
@@ -508,7 +562,7 @@ where
     // r = b - A x  (x = 0 initially, so r = b)
     let mut r = b.clone();
     let bnorm = norm2_arr(b);
-    if bnorm <= F::epsilon() {
+    if bnorm == F::sparse_zero() {
         return Ok(SolverResult {
             solution: x,
             n_iter: 0,
@@ -601,159 +655,19 @@ pub fn bicgstab<F>(
 where
     F: Float + NumAssign + Sum + SparseElement + Debug + 'static,
 {
-    let (m, n) = a.shape();
-    if m != n {
-        return Err(SparseError::ValueError(
-            "BiCGSTAB requires a square matrix".to_string(),
-        ));
-    }
-    if b.len() != n {
-        return Err(SparseError::DimensionMismatch {
-            expected: n,
-            found: b.len(),
-        });
-    }
-
-    let tol = F::from(config.tol).ok_or_else(|| {
-        SparseError::ValueError("Failed to convert tolerance to float type".to_string())
-    })?;
-
-    let mut x = Array1::zeros(n);
-    let mut r = b.clone();
-    let bnorm = norm2_arr(b);
-    if bnorm <= F::epsilon() {
-        return Ok(SolverResult {
-            solution: x,
-            n_iter: 0,
-            residual_norm: F::sparse_zero(),
-            converged: true,
-        });
-    }
-    let tolerance = tol * bnorm;
-
-    let r_hat = r.clone(); // shadow residual
-
-    let mut rho = F::sparse_one();
-    let mut alpha = F::sparse_one();
-    let mut omega = F::sparse_one();
-
-    let mut v = Array1::zeros(n);
-    let mut p = Array1::zeros(n);
-
-    let ten_eps = F::epsilon()
-        * F::from(10.0).ok_or_else(|| {
-            SparseError::ValueError("Failed to convert 10.0 to float".to_string())
-        })?;
-
-    for k in 0..config.max_iter {
-        let rho_new = dot_arr(&r_hat, &r);
-        if rho_new.abs() < ten_eps {
-            return Ok(SolverResult {
-                solution: x,
-                n_iter: k,
-                residual_norm: norm2_arr(&r),
-                converged: false,
-            });
-        }
-
-        let beta = (rho_new / rho) * (alpha / omega);
-
-        // p = r + beta * (p - omega * v)
-        for i in 0..n {
-            p[i] = r[i] + beta * (p[i] - omega * v[i]);
-        }
-
-        // Apply preconditioner
-        let p_hat = match precond {
-            Some(pc) => pc.apply(&p)?,
-            None => p.clone(),
-        };
-
-        v = spmv(a, &p_hat)?;
-
-        let den = dot_arr(&r_hat, &v);
-        if den.abs() < ten_eps {
-            return Ok(SolverResult {
-                solution: x,
-                n_iter: k,
-                residual_norm: norm2_arr(&r),
-                converged: false,
-            });
-        }
-        alpha = rho_new / den;
-
-        // s = r - alpha * v
-        let mut s = r.clone();
-        axpy(&mut s, -alpha, &v);
-
-        let snorm = norm2_arr(&s);
-        if snorm <= tolerance {
-            axpy(&mut x, alpha, &p_hat);
-            return Ok(SolverResult {
-                solution: x,
-                n_iter: k + 1,
-                residual_norm: snorm,
-                converged: true,
-            });
-        }
-
-        // Apply preconditioner to s
-        let s_hat = match precond {
-            Some(pc) => pc.apply(&s)?,
-            None => s.clone(),
-        };
-
-        let t = spmv(a, &s_hat)?;
-
-        let tt = dot_arr(&t, &t);
-        if tt < ten_eps {
-            axpy(&mut x, alpha, &p_hat);
-            return Ok(SolverResult {
-                solution: x,
-                n_iter: k + 1,
-                residual_norm: snorm,
-                converged: false,
-            });
-        }
-        omega = dot_arr(&t, &s) / tt;
-
-        // x = x + alpha * p_hat + omega * s_hat
-        axpy(&mut x, alpha, &p_hat);
-        axpy(&mut x, omega, &s_hat);
-
-        // r = s - omega * t
-        r = s;
-        axpy(&mut r, -omega, &t);
-
-        let rnorm = norm2_arr(&r);
-        if rnorm <= tolerance {
-            return Ok(SolverResult {
-                solution: x,
-                n_iter: k + 1,
-                residual_norm: rnorm,
-                converged: true,
-            });
-        }
-
-        if omega.abs() < ten_eps {
-            return Ok(SolverResult {
-                solution: x,
-                n_iter: k + 1,
-                residual_norm: rnorm,
-                converged: false,
-            });
-        }
-
-        rho = rho_new;
-    }
-
-    let rnorm = norm2_arr(&r);
-    Ok(SolverResult {
-        solution: x,
-        n_iter: config.max_iter,
-        residual_norm: rnorm,
-        converged: rnorm <= tolerance,
-    })
+    let tolerance = check_system(a, b, config, "BiCGSTAB")?;
+    let forward = |x: &[F]| apply_preconditioner(precond, x);
+    let outcome = krylov_core::bicgstab(
+        &|x| spmv_slice(a, x),
+        precond
+            .is_some()
+            .then_some(&forward as krylov_core::Apply<F>),
+        &b.to_vec(),
+        vec![F::sparse_zero(); b.len()],
+        tolerance,
+        config.max_iter,
+    )?;
+    Ok(outcome.into())
 }
 
 // ---------------------------------------------------------------------------
@@ -775,207 +689,20 @@ pub fn gmres<F>(
 where
     F: Float + NumAssign + Sum + SparseElement + ScalarOperand + Debug + 'static,
 {
-    let (m_rows, n) = a.shape();
-    if m_rows != n {
-        return Err(SparseError::ValueError(
-            "GMRES requires a square matrix".to_string(),
-        ));
-    }
-    if b.len() != n {
-        return Err(SparseError::DimensionMismatch {
-            expected: n,
-            found: b.len(),
-        });
-    }
-
-    let tol = F::from(config.tol).ok_or_else(|| {
-        SparseError::ValueError("Failed to convert tolerance to float type".to_string())
-    })?;
-
-    let restart_dim = restart.min(n).max(1);
-
-    let mut x = Array1::zeros(n);
-    let bnorm = norm2_arr(b);
-    if bnorm <= F::epsilon() {
-        return Ok(SolverResult {
-            solution: x,
-            n_iter: 0,
-            residual_norm: F::sparse_zero(),
-            converged: true,
-        });
-    }
-    let tolerance = tol * bnorm;
-    let ten_eps = F::epsilon()
-        * F::from(10.0).ok_or_else(|| {
-            SparseError::ValueError("Failed to convert 10.0 to float".to_string())
-        })?;
-
-    let mut total_iter = 0usize;
-
-    // Outer restart loop
-    while total_iter < config.max_iter {
-        // Compute residual
-        let ax = spmv(a, &x)?;
-        let mut r = b.clone();
-        axpy(&mut r, -F::sparse_one(), &ax);
-
-        // Apply preconditioner
-        r = match precond {
-            Some(pc) => pc.apply(&r)?,
-            None => r,
-        };
-
-        let mut rnorm = norm2_arr(&r);
-        if rnorm <= tolerance {
-            return Ok(SolverResult {
-                solution: x,
-                n_iter: total_iter,
-                residual_norm: rnorm,
-                converged: true,
-            });
-        }
-
-        // Arnoldi basis
-        let mut v_basis: Vec<Array1<F>> = Vec::with_capacity(restart_dim + 1);
-        v_basis.push(&r / rnorm);
-
-        // Hessenberg matrix (stored column-by-column)
-        let mut h = vec![vec![F::sparse_zero(); restart_dim]; restart_dim + 1];
-        // Givens rotation cosines and sines
-        let mut cs = vec![F::sparse_zero(); restart_dim];
-        let mut sn = vec![F::sparse_zero(); restart_dim];
-        // Right-hand side of the least-squares problem
-        let mut g = vec![F::sparse_zero(); restart_dim + 1];
-        g[0] = rnorm;
-
-        let mut inner_iter = 0usize;
-        while inner_iter < restart_dim && total_iter + inner_iter < config.max_iter {
-            let j = inner_iter;
-
-            // w = A * M^{-1} * v_j  (right preconditioned)
-            let mut w = spmv(a, &v_basis[j])?;
-            w = match precond {
-                Some(pc) => pc.apply(&w)?,
-                None => w,
-            };
-
-            // Modified Gram-Schmidt orthogonalisation
-            for i in 0..=j {
-                h[i][j] = dot_arr(&v_basis[i], &w);
-                axpy(&mut w, -h[i][j], &v_basis[i]);
-            }
-            h[j + 1][j] = norm2_arr(&w);
-
-            if h[j + 1][j] < ten_eps {
-                // Lucky breakdown: residual is in the Krylov subspace
-                inner_iter += 1;
-                break;
-            }
-
-            v_basis.push(&w / h[j + 1][j]);
-
-            // Apply previous Givens rotations to column j
-            for i in 0..j {
-                let temp = cs[i] * h[i][j] + sn[i] * h[i + 1][j];
-                h[i + 1][j] = -sn[i] * h[i][j] + cs[i] * h[i + 1][j];
-                h[i][j] = temp;
-            }
-
-            // Compute new Givens rotation for row j
-            let (c_val, s_val, r_val) = givens_rotation(h[j][j], h[j + 1][j]);
-            cs[j] = c_val;
-            sn[j] = s_val;
-            h[j][j] = r_val;
-            h[j + 1][j] = F::sparse_zero();
-
-            // Apply rotation to g
-            let temp = cs[j] * g[j] + sn[j] * g[j + 1];
-            g[j + 1] = -sn[j] * g[j] + cs[j] * g[j + 1];
-            g[j] = temp;
-
-            inner_iter += 1;
-
-            rnorm = g[j + 1].abs();
-            if rnorm <= tolerance {
-                break;
-            }
-        }
-
-        // Solve the upper triangular system H * y = g
-        let m_dim = inner_iter;
-        let mut y_vec = vec![F::sparse_zero(); m_dim];
-        for i in (0..m_dim).rev() {
-            y_vec[i] = g[i];
-            for jj in (i + 1)..m_dim {
-                y_vec[i] = y_vec[i] - h[i][jj] * y_vec[jj];
-            }
-            if h[i][i].abs() < ten_eps {
-                // Skip near-zero diagonal; keep current best
-                y_vec[i] = F::sparse_zero();
-            } else {
-                y_vec[i] /= h[i][i];
-            }
-        }
-
-        // Update solution: x = x + V * y
-        for (i, &yi) in y_vec.iter().enumerate() {
-            axpy(&mut x, yi, &v_basis[i]);
-        }
-
-        total_iter += inner_iter;
-
-        if rnorm <= tolerance {
-            return Ok(SolverResult {
-                solution: x,
-                n_iter: total_iter,
-                residual_norm: rnorm,
-                converged: true,
-            });
-        }
-    }
-
-    let ax = spmv(a, &x)?;
-    let mut r_final = b.clone();
-    axpy(&mut r_final, -F::sparse_one(), &ax);
-    let rnorm = norm2_arr(&r_final);
-
-    Ok(SolverResult {
-        solution: x,
-        n_iter: total_iter,
-        residual_norm: rnorm,
-        converged: rnorm <= tolerance,
-    })
-}
-
-/// Compute a Givens rotation (c, s, r) such that:
-///   [ c  s ] [ a ] = [ r ]
-///   [-s  c ] [ b ]   [ 0 ]
-fn givens_rotation<F: Float + SparseElement>(a: F, b: F) -> (F, F, F) {
-    let zero = F::sparse_zero();
-    let one = F::sparse_one();
-    if b == zero {
-        let c = if a >= zero { one } else { -one };
-        return (c, zero, a.abs());
-    }
-    if a == zero {
-        let s = if b >= zero { one } else { -one };
-        return (zero, s, b.abs());
-    }
-    if b.abs() > a.abs() {
-        let tau = a / b;
-        let s_sign = if b >= zero { one } else { -one };
-        let s = s_sign / (one + tau * tau).sqrt();
-        let c = s * tau;
-        let r = b / s;
-        (c, s, r)
-    } else {
-        let tau = b / a;
-        let c_sign = if a >= zero { one } else { -one };
-        let c = c_sign / (one + tau * tau).sqrt();
-        let s = c * tau;
-        let r = a / c;
-        (c, s, r)
-    }
+    let tolerance = check_system(a, b, config, "GMRES")?;
+    let forward = |x: &[F]| apply_preconditioner(precond, x);
+    let outcome = krylov_core::gmres(
+        &|x| spmv_slice(a, x),
+        precond
+            .is_some()
+            .then_some(&forward as krylov_core::Apply<F>),
+        &b.to_vec(),
+        vec![F::sparse_zero(); b.len()],
+        restart,
+        tolerance,
+        config.max_iter,
+    )?;
+    Ok(outcome.into())
 }
 
 // ---------------------------------------------------------------------------
@@ -1031,7 +758,7 @@ where
         .ok_or_else(|| SparseError::ValueError("Failed to convert 2.0 to float".to_string()))?;
 
     let bnorm = norm2_arr(b);
-    if bnorm <= F::epsilon() {
+    if bnorm == F::sparse_zero() {
         return Ok(SolverResult {
             solution: Array1::zeros(n),
             n_iter: 0,

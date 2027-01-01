@@ -4,6 +4,8 @@
 
 use crate::error::{SparseError, SparseResult};
 use crate::linalg::interface::LinearOperator;
+use crate::linalg::krylov_core::{self, initial_guess};
+pub(crate) use crate::linalg::krylov_core::{dot, norm2};
 use scirs2_core::numeric::{Float, NumAssign, SparseElement};
 use std::iter::Sum;
 
@@ -15,6 +17,86 @@ pub struct IterationResult<F> {
     pub residual_norm: F,
     pub converged: bool,
     pub message: String,
+}
+
+impl<F> IterationResult<F> {
+    pub(crate) fn from_outcome(outcome: krylov_core::Outcome<F>, method: &str) -> Self {
+        let message = if outcome.message.starts_with("breakdown") {
+            format!("{method} {}", outcome.message)
+        } else {
+            outcome.message
+        };
+        Self {
+            x: outcome.x,
+            iterations: outcome.iterations,
+            residual_norm: outcome.residual_norm,
+            converged: outcome.converged,
+            message,
+        }
+    }
+}
+
+/// An error unless `a` is square and `b` has as many entries as `a` has rows.
+pub(crate) fn check_square_system<F: Float>(
+    a: &dyn LinearOperator<F>,
+    b: &[F],
+    method: &str,
+) -> SparseResult<()> {
+    let (rows, cols) = a.shape();
+    if rows != cols {
+        return Err(SparseError::ValueError(format!(
+            "Matrix must be square for {method} solver"
+        )));
+    }
+    if b.len() != rows {
+        return Err(SparseError::DimensionMismatch {
+            expected: rows,
+            found: b.len(),
+        });
+    }
+    Ok(())
+}
+
+type Preconditioner<F> = Option<Box<dyn LinearOperator<F>>>;
+
+/// The preconditioner `M₂⁻¹ M₁⁻¹` made of a left and a right one.
+pub(crate) struct CombinedPreconditioner<'a, F: Float> {
+    first: Option<&'a dyn LinearOperator<F>>,
+    second: Option<&'a dyn LinearOperator<F>>,
+}
+
+impl<'a, F: Float> CombinedPreconditioner<'a, F> {
+    pub(crate) fn new(left: &'a Preconditioner<F>, right: &'a Preconditioner<F>) -> Self {
+        Self {
+            first: left.as_deref(),
+            second: right.as_deref(),
+        }
+    }
+
+    pub(crate) fn is_some(&self) -> bool {
+        self.first.is_some() || self.second.is_some()
+    }
+
+    pub(crate) fn matvec(&self, x: &[F]) -> SparseResult<Vec<F>> {
+        let mut y = x.to_vec();
+        for m in [self.first, self.second].into_iter().flatten() {
+            y = m.matvec(&y)?;
+        }
+        Ok(y)
+    }
+
+    pub(crate) fn rmatvec(&self, x: &[F]) -> SparseResult<Vec<F>> {
+        let mut y = x.to_vec();
+        for m in [self.second, self.first].into_iter().flatten() {
+            y = if m.has_adjoint() {
+                m.rmatvec(&y)?
+            } else {
+                // An operator that does not offer its transpose is taken as symmetric.
+                m.matvec(&y)?
+            };
+        }
+        Ok(y)
+    }
 }
 
 /// Options for conjugate gradient solver
@@ -201,155 +283,24 @@ pub fn bicg<F>(
 where
     F: Float + NumAssign + Sum + SparseElement + 'static,
 {
-    let (rows, cols) = a.shape();
-    if rows != cols {
-        return Err(SparseError::ValueError(
-            "Matrix must be square for BiCG solver".to_string(),
-        ));
-    }
-    if b.len() != rows {
-        return Err(SparseError::DimensionMismatch {
-            expected: rows,
-            found: b.len(),
-        });
-    }
-
-    let n = rows;
-
-    // Initialize solution
-    let mut x: Vec<F> = match &options.x0 {
-        Some(x0) => {
-            if x0.len() != n {
-                return Err(SparseError::DimensionMismatch {
-                    expected: n,
-                    found: x0.len(),
-                });
-            }
-            x0.clone()
-        }
-        None => vec![F::sparse_zero(); n],
-    };
-
-    // Compute initial residual: r = b - A*x
-    let ax = a.matvec(&x)?;
-    let mut r: Vec<F> = b.iter().zip(&ax).map(|(&bi, &axi)| bi - axi).collect();
-
-    // Initialize r_star (shadow residual) = r
-    let mut r_star = r.clone();
-
-    // Apply preconditioners to initial residuals
-    let mut z = if let Some(m1) = &options.left_preconditioner {
-        m1.matvec(&r)?
-    } else {
-        r.clone()
-    };
-
-    let mut z_star = if let Some(m2) = &options.right_preconditioner {
-        m2.matvec(&r_star)?
-    } else {
-        r_star.clone()
-    };
-
-    let mut p = z.clone();
-    let mut p_star = z_star.clone();
-
-    let mut rho_old = dot(&r_star, &z);
-
-    let bnorm = norm2(b);
-    let tolerance = F::max(options.atol, options.rtol * bnorm);
-
-    let mut iterations = 0;
-    while iterations < options.max_iter {
-        // Compute q = A*p and q_star = A^T*p_star
-        let mut q = a.matvec(&p)?;
-        if let Some(m2) = &options.right_preconditioner {
-            q = m2.matvec(&q)?;
-        }
-
-        let mut q_star = a.rmatvec(&p_star)?;
-        if let Some(m1) = &options.left_preconditioner {
-            q_star = m1.matvec(&q_star)?;
-        }
-
-        // Compute alpha = rho_old / (p_star, q)
-        let alpha_den = dot(&p_star, &q);
-        if alpha_den.abs()
-            < F::epsilon() * F::from(10).expect("Failed to convert constant to float")
-        {
-            return Ok(IterationResult {
-                x,
-                iterations,
-                residual_norm: norm2(&r),
-                converged: false,
-                message: "BiCG breakdown: (p_star, q) ≈ 0".to_string(),
-            });
-        }
-        let alpha = rho_old / alpha_den;
-
-        // Update solution and residuals
-        for i in 0..n {
-            x[i] += alpha * p[i];
-            r[i] -= alpha * q[i];
-            r_star[i] -= alpha * q_star[i];
-        }
-
-        // Check for convergence - compute residual norm BEFORE the next iteration
-        let rnorm = norm2(&r);
-        if rnorm <= tolerance {
-            return Ok(IterationResult {
-                x,
-                iterations: iterations + 1,
-                residual_norm: rnorm,
-                converged: true,
-                message: "Converged".to_string(),
-            });
-        }
-
-        // Apply preconditioners
-        z = if let Some(m1) = &options.left_preconditioner {
-            m1.matvec(&r)?
-        } else {
-            r.clone()
-        };
-
-        z_star = if let Some(m2) = &options.right_preconditioner {
-            m2.matvec(&r_star)?
-        } else {
-            r_star.clone()
-        };
-
-        // Compute new rho
-        let rho = dot(&r_star, &z);
-        if rho.abs() < F::epsilon() * F::from(10).expect("Failed to convert constant to float") {
-            return Ok(IterationResult {
-                x,
-                iterations: iterations + 1,
-                residual_norm: rnorm,
-                converged: false,
-                message: "BiCG breakdown: rho ≈ 0".to_string(),
-            });
-        }
-
-        // Compute beta = rho / rho_old
-        let beta = rho / rho_old;
-
-        // Update search directions
-        for i in 0..n {
-            p[i] = z[i] + beta * p[i];
-            p_star[i] = z_star[i] + beta * p_star[i];
-        }
-
-        rho_old = rho;
-        iterations += 1;
-    }
-
-    Ok(IterationResult {
-        x,
-        iterations,
-        residual_norm: norm2(&r),
-        converged: false,
-        message: "Maximum iterations reached".to_string(),
-    })
+    check_square_system(a, b, "BiCG")?;
+    let x0 = initial_guess(options.x0.as_ref(), b.len())?;
+    let tolerance = F::max(options.atol, options.rtol * norm2(b));
+    let m =
+        CombinedPreconditioner::new(&options.left_preconditioner, &options.right_preconditioner);
+    let forward = |x: &[F]| m.matvec(x);
+    let adjoint = |x: &[F]| m.rmatvec(x);
+    let outcome = krylov_core::bicg(
+        &|x| a.matvec(x),
+        &|x| a.rmatvec(x),
+        m.is_some().then_some(&forward as krylov_core::Apply<F>),
+        m.is_some().then_some(&adjoint as krylov_core::Apply<F>),
+        b,
+        x0,
+        tolerance,
+        options.max_iter,
+    )?;
+    Ok(IterationResult::from_outcome(outcome, "BiCG"))
 }
 
 /// Options for BiCGSTAB solver
@@ -391,235 +342,21 @@ pub fn bicgstab<F>(
 where
     F: Float + NumAssign + Sum + SparseElement + 'static,
 {
-    let (rows, cols) = a.shape();
-    if rows != cols {
-        return Err(SparseError::ValueError(
-            "Matrix must be square for BiCGSTAB solver".to_string(),
-        ));
-    }
-    if b.len() != rows {
-        return Err(SparseError::DimensionMismatch {
-            expected: rows,
-            found: b.len(),
-        });
-    }
-
-    let n = rows;
-
-    // Initialize solution
-    let mut x: Vec<F> = match &options.x0 {
-        Some(x0) => {
-            if x0.len() != n {
-                return Err(SparseError::DimensionMismatch {
-                    expected: n,
-                    found: x0.len(),
-                });
-            }
-            x0.clone()
-        }
-        None => vec![F::sparse_zero(); n],
-    };
-
-    // Compute initial residual: r = b - A*x
-    let ax = a.matvec(&x)?;
-    let mut r: Vec<F> = b.iter().zip(&ax).map(|(&bi, &axi)| bi - axi).collect();
-
-    // Check if initial guess is solution
-    let mut rnorm = norm2(&r);
-    let bnorm = norm2(b);
-    let tolerance = F::max(options.atol, options.rtol * bnorm);
-
-    if rnorm <= tolerance {
-        return Ok(BiCGSTABResult {
-            x,
-            iterations: 0,
-            residual_norm: rnorm,
-            converged: true,
-            message: "Converged with initial guess".to_string(),
-        });
-    }
-
-    // Choose shadow residual (r_hat) as r0
-    let r_hat = r.clone();
-
-    let mut v = vec![F::sparse_zero(); n];
-    let mut p = vec![F::sparse_zero(); n];
-    let mut y = vec![F::sparse_zero(); n];
-    let mut s = vec![F::sparse_zero(); n];
-    let mut t: Vec<F>;
-
-    let mut rho_old = F::sparse_one();
-    let mut alpha = F::sparse_zero();
-    let mut omega = F::sparse_one();
-
-    // Main iteration loop
-    let mut iterations = 0;
-    while iterations < options.max_iter {
-        // Compute rho = (r_hat, r)
-        let rho = dot(&r_hat, &r);
-
-        // Check for breakdown
-        if rho.abs() < F::epsilon() * F::from(10).expect("Failed to convert constant to float") {
-            return Ok(BiCGSTABResult {
-                x,
-                iterations,
-                residual_norm: rnorm,
-                converged: false,
-                message: "BiCGSTAB breakdown: rho ≈ 0".to_string(),
-            });
-        }
-
-        // Compute beta and update p
-        let beta = (rho / rho_old) * (alpha / omega);
-
-        // p = r + beta * (p - omega * v)
-        for i in 0..n {
-            p[i] = r[i] + beta * (p[i] - omega * v[i]);
-        }
-
-        // Apply left preconditioner if provided
-        let p_tilde = match &options.left_preconditioner {
-            Some(m1) => m1.matvec(&p)?,
-            None => p.clone(),
-        };
-
-        // Compute v = A * p_tilde
-        v = a.matvec(&p_tilde)?;
-
-        // Apply right preconditioner if provided
-        if let Some(m2) = &options.right_preconditioner {
-            v = m2.matvec(&v)?;
-        }
-
-        // Compute alpha = rho / (r_hat, v)
-        let den = dot(&r_hat, &v);
-        if den.abs() < F::epsilon() * F::from(10).expect("Failed to convert constant to float") {
-            return Ok(BiCGSTABResult {
-                x,
-                iterations,
-                residual_norm: rnorm,
-                converged: false,
-                message: "BiCGSTAB breakdown: (r_hat, v) ≈ 0".to_string(),
-            });
-        }
-        alpha = rho / den;
-
-        // Check if alpha is reasonable
-        if !alpha.is_finite() {
-            return Ok(BiCGSTABResult {
-                x,
-                iterations,
-                residual_norm: rnorm,
-                converged: false,
-                message: "BiCGSTAB breakdown: alpha is not finite".to_string(),
-            });
-        }
-
-        // Update solution and residual: s = r - alpha * v
-        for i in 0..n {
-            y[i] = x[i] + alpha * p_tilde[i];
-            s[i] = r[i] - alpha * v[i];
-        }
-
-        // Check convergence
-        let snorm = norm2(&s);
-        if snorm <= tolerance {
-            // Final update: x = y
-            x = y;
-
-            // Apply right preconditioner to final solution if provided
-            if let Some(m2) = &options.right_preconditioner {
-                x = m2.matvec(&x)?;
-            }
-
-            return Ok(BiCGSTABResult {
-                x,
-                iterations: iterations + 1,
-                residual_norm: snorm,
-                converged: true,
-                message: "Converged".to_string(),
-            });
-        }
-
-        // Apply left preconditioner to s if provided
-        let s_tilde = match &options.left_preconditioner {
-            Some(m1) => m1.matvec(&s)?,
-            None => s.clone(),
-        };
-
-        // Compute t = A * s_tilde
-        t = a.matvec(&s_tilde)?;
-
-        // Apply right preconditioner if provided
-        if let Some(m2) = &options.right_preconditioner {
-            t = m2.matvec(&t)?;
-        }
-
-        // Compute omega = (t, s) / (t, t)
-        let ts = dot(&t, &s);
-        let tt = dot(&t, &t);
-
-        if tt < F::epsilon() * F::from(10).expect("Failed to convert constant to float") {
-            return Ok(BiCGSTABResult {
-                x,
-                iterations,
-                residual_norm: rnorm,
-                converged: false,
-                message: "BiCGSTAB breakdown: (t, t) ≈ 0".to_string(),
-            });
-        }
-
-        omega = ts / tt;
-
-        // Check if omega is reasonable
-        if !omega.is_finite()
-            || omega.abs()
-                < F::epsilon() * F::from(10).expect("Failed to convert constant to float")
-        {
-            return Ok(BiCGSTABResult {
-                x,
-                iterations,
-                residual_norm: rnorm,
-                converged: false,
-                message: "BiCGSTAB breakdown: omega is not finite or too small".to_string(),
-            });
-        }
-
-        // Update solution: x = y + omega * s_tilde
-        for i in 0..n {
-            x[i] = y[i] + omega * s_tilde[i];
-            r[i] = s[i] - omega * t[i];
-        }
-
-        // Apply right preconditioner to final solution if provided
-        if let Some(m2) = &options.right_preconditioner {
-            x = m2.matvec(&x)?;
-        }
-
-        rnorm = norm2(&r);
-
-        // Check for convergence
-        if rnorm <= tolerance {
-            return Ok(BiCGSTABResult {
-                x,
-                iterations: iterations + 1,
-                residual_norm: rnorm,
-                converged: true,
-                message: "Converged".to_string(),
-            });
-        }
-
-        rho_old = rho;
-        iterations += 1;
-    }
-
-    Ok(BiCGSTABResult {
-        x,
-        iterations,
-        residual_norm: rnorm,
-        converged: false,
-        message: "Maximum iterations reached".to_string(),
-    })
+    check_square_system(a, b, "BiCGSTAB")?;
+    let x0 = initial_guess(options.x0.as_ref(), b.len())?;
+    let tolerance = F::max(options.atol, options.rtol * norm2(b));
+    let m =
+        CombinedPreconditioner::new(&options.left_preconditioner, &options.right_preconditioner);
+    let forward = |x: &[F]| m.matvec(x);
+    let outcome = krylov_core::bicgstab(
+        &|x| a.matvec(x),
+        m.is_some().then_some(&forward as krylov_core::Apply<F>),
+        b,
+        x0,
+        tolerance,
+        options.max_iter,
+    )?;
+    Ok(IterationResult::from_outcome(outcome, "BiCGSTAB"))
 }
 
 /// Options for GMRES solver
@@ -659,194 +396,32 @@ pub fn gmres<F>(
 where
     F: Float + NumAssign + Sum + SparseElement + 'static,
 {
-    let (rows, cols) = a.shape();
-    if rows != cols {
-        return Err(SparseError::ValueError(
-            "Matrix must be square for GMRES solver".to_string(),
-        ));
-    }
-    if b.len() != rows {
-        return Err(SparseError::DimensionMismatch {
-            expected: rows,
-            found: b.len(),
-        });
-    }
-
-    let n = rows;
-    let restart = options.restart.min(n);
-
-    // Initialize solution
-    let mut x: Vec<F> = match &options.x0 {
-        Some(x0) => {
-            if x0.len() != n {
-                return Err(SparseError::DimensionMismatch {
-                    expected: n,
-                    found: x0.len(),
-                });
-            }
-            x0.clone()
-        }
-        None => vec![F::sparse_zero(); n],
+    check_square_system(a, b, "GMRES")?;
+    let x0 = initial_guess(options.x0.as_ref(), b.len())?;
+    let tolerance = F::max(options.atol, options.rtol * norm2(b));
+    let forward = |x: &[F]| match &options.preconditioner {
+        Some(m) => m.matvec(x),
+        None => Ok(x.to_vec()),
     };
-
-    // Compute initial residual: r = b - A*x
-    let ax = a.matvec(&x)?;
-    let mut r: Vec<F> = b.iter().zip(&ax).map(|(&bi, &axi)| bi - axi).collect();
-
-    // Apply preconditioner if provided
-    if let Some(m) = &options.preconditioner {
-        r = m.matvec(&r)?;
-    }
-
-    let mut rnorm = norm2(&r);
-    let bnorm = norm2(b);
-    let tolerance = F::max(options.atol, options.rtol * bnorm);
-
-    let mut outer_iterations = 0;
-
-    // Outer iteration loop (restarts)
-    while outer_iterations < options.max_iter && rnorm > tolerance {
-        // Initialize Krylov subspace
-        let mut v = vec![vec![F::sparse_zero(); n]; restart + 1];
-        let mut h = vec![vec![F::sparse_zero(); restart]; restart + 1];
-        let mut cs = vec![F::sparse_zero(); restart]; // Cosines for Givens rotations
-        let mut sn = vec![F::sparse_zero(); restart]; // Sines for Givens rotations
-        let mut s = vec![F::sparse_zero(); restart + 1]; // RHS for triangular system
-
-        // Set up initial vector
-        v[0] = r.iter().map(|&ri| ri / rnorm).collect();
-        s[0] = rnorm;
-
-        // Arnoldi iteration
-        let mut inner_iter = 0;
-        while inner_iter < restart && inner_iter + outer_iterations < options.max_iter {
-            // Compute w = A * v[j]
-            let mut w = a.matvec(&v[inner_iter])?;
-
-            // Apply preconditioner if provided
-            if let Some(m) = &options.preconditioner {
-                w = m.matvec(&w)?;
-            }
-
-            // Orthogonalize against previous vectors
-            for i in 0..=inner_iter {
-                h[i][inner_iter] = dot(&v[i], &w);
-                for (k, w_elem) in w.iter_mut().enumerate().take(n) {
-                    *w_elem -= h[i][inner_iter] * v[i][k];
-                }
-            }
-
-            h[inner_iter + 1][inner_iter] = norm2(&w);
-
-            // Check for breakdown
-            if h[inner_iter + 1][inner_iter]
-                < F::epsilon() * F::from(10).expect("Failed to convert constant to float")
-            {
-                break;
-            }
-
-            // Normalize w and store in v[j+1]
-            v[inner_iter + 1] = w
-                .iter()
-                .map(|&wi| wi / h[inner_iter + 1][inner_iter])
-                .collect();
-
-            // Apply previous Givens rotations
-            for i in 0..inner_iter {
-                let temp = cs[i] * h[i][inner_iter] + sn[i] * h[i + 1][inner_iter];
-                h[i + 1][inner_iter] = -sn[i] * h[i][inner_iter] + cs[i] * h[i + 1][inner_iter];
-                h[i][inner_iter] = temp;
-            }
-
-            // Compute new Givens rotation
-            let rho = (h[inner_iter][inner_iter] * h[inner_iter][inner_iter]
-                + h[inner_iter + 1][inner_iter] * h[inner_iter + 1][inner_iter])
-                .sqrt();
-            cs[inner_iter] = h[inner_iter][inner_iter] / rho;
-            sn[inner_iter] = h[inner_iter + 1][inner_iter] / rho;
-
-            // Apply new Givens rotation
-            h[inner_iter][inner_iter] = rho;
-            h[inner_iter + 1][inner_iter] = F::sparse_zero();
-
-            let temp = cs[inner_iter] * s[inner_iter] + sn[inner_iter] * s[inner_iter + 1];
-            s[inner_iter + 1] =
-                -sn[inner_iter] * s[inner_iter] + cs[inner_iter] * s[inner_iter + 1];
-            s[inner_iter] = temp;
-
-            inner_iter += 1;
-
-            // Check for convergence
-            let residual = s[inner_iter].abs();
-            if residual <= tolerance {
-                break;
-            }
-        }
-
-        // Solve the upper triangular system
-        let mut y = vec![F::sparse_zero(); inner_iter];
-        for i in (0..inner_iter).rev() {
-            y[i] = s[i];
-            for j in i + 1..inner_iter {
-                let y_j = y[j];
-                y[i] -= h[i][j] * y_j;
-            }
-            y[i] /= h[i][i];
-        }
-
-        // Update solution
-        for i in 0..inner_iter {
-            for (j, x_val) in x.iter_mut().enumerate().take(n) {
-                *x_val += y[i] * v[i][j];
-            }
-        }
-
-        // Compute new residual
-        let ax = a.matvec(&x)?;
-        r = b.iter().zip(&ax).map(|(&bi, &axi)| bi - axi).collect();
-
-        // Apply preconditioner if provided
-        if let Some(m) = &options.preconditioner {
-            r = m.matvec(&r)?;
-        }
-
-        rnorm = norm2(&r);
-        outer_iterations += inner_iter;
-
-        if rnorm <= tolerance {
-            break;
-        }
-    }
-
-    Ok(IterationResult {
-        x,
-        iterations: outer_iterations,
-        residual_norm: rnorm,
-        converged: rnorm <= tolerance,
-        message: if rnorm <= tolerance {
-            "Converged".to_string()
-        } else {
-            "Maximum iterations reached".to_string()
-        },
-    })
+    let outcome = krylov_core::gmres(
+        &|x| a.matvec(x),
+        options
+            .preconditioner
+            .is_some()
+            .then_some(&forward as krylov_core::Apply<F>),
+        b,
+        x0,
+        options.restart,
+        tolerance,
+        options.max_iter,
+    )?;
+    Ok(IterationResult::from_outcome(outcome, "GMRES"))
 }
 
 /// Trait for iterative solvers
 pub trait IterativeSolver<F: Float> {
     /// Solve the linear system Ax = b
     fn solve(&self, a: &dyn LinearOperator<F>, b: &[F]) -> SparseResult<IterationResult<F>>;
-}
-
-// Helper functions
-
-/// Compute the dot product of two vectors
-pub(crate) fn dot<F: Float + Sum>(x: &[F], y: &[F]) -> F {
-    x.iter().zip(y).map(|(&xi, &yi)| xi * yi).sum()
-}
-
-/// Compute the 2-norm of a vector
-pub(crate) fn norm2<F: Float + Sum>(x: &[F]) -> F {
-    dot(x, x).sqrt()
 }
 
 /// Options for LSQR solver

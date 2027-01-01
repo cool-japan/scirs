@@ -14,6 +14,7 @@ mod gcrot;
 mod ic;
 mod interface;
 mod iterative;
+pub(crate) mod krylov_core;
 mod lgmres;
 mod lsmr;
 mod lsqr;

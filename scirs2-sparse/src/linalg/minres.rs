@@ -1,5 +1,7 @@
-use crate::error::{SparseError, SparseResult};
+use crate::error::SparseResult;
 use crate::linalg::interface::LinearOperator;
+use crate::linalg::iterative::{check_square_system, norm2};
+use crate::linalg::krylov_core::{self, initial_guess};
 use scirs2_core::numeric::{Float, NumAssign, SparseElement};
 use std::iter::Sum;
 
@@ -44,6 +46,8 @@ impl<F: Float> Default for MINRESOptions<F> {
 /// "Solution of sparse indefinite systems of linear equations",
 /// SIAM J. Numer. Anal. 12(4), pp. 617-629.
 ///
+/// The iteration has converged when `||b - A x|| <= max(rtol ||b||, atol)`.
+///
 /// # Arguments
 /// * `a` - The linear operator representing the matrix A
 /// * `b` - The right-hand side vector
@@ -72,217 +76,31 @@ pub fn minres<F>(
 where
     F: Float + NumAssign + Sum + SparseElement + 'static,
 {
-    let (m, n) = a.shape();
-    if m != n {
-        return Err(SparseError::DimensionMismatch {
-            expected: m,
-            found: n,
-        });
-    }
-
-    if b.len() != n {
-        return Err(SparseError::DimensionMismatch {
-            expected: n,
-            found: b.len(),
-        });
-    }
-
-    // Initial guess
-    let mut x = options
-        .x0
-        .clone()
-        .unwrap_or_else(|| vec![F::sparse_zero(); n]);
-    let bnorm = norm2(b);
-
-    if bnorm < options.atol {
-        return Ok(MINRESResult {
-            x,
-            iterations: 0,
-            residual_norm: F::sparse_zero(),
-            converged: true,
-            message: "System has zero right-hand side".to_string(),
-        });
-    }
-
-    // Compute initial residual
-    let r1 = compute_residual(a, b, &x)?;
-
-    // Apply preconditioner if available
-    let y = if let Some(ref prec) = options.preconditioner {
-        prec.matvec(&r1)?
-    } else {
-        r1.clone()
+    check_square_system(a, b, "MINRES")?;
+    let x0 = initial_guess(options.x0.as_ref(), b.len())?;
+    let tolerance = F::max(options.atol, options.rtol * norm2(b));
+    let forward = |x: &[F]| match &options.preconditioner {
+        Some(m) => m.matvec(x),
+        None => Ok(x.to_vec()),
     };
-
-    // beta1 = sqrt(r1' * M^{-1} * r1)
-    let beta1_sq = inner(&r1, &y);
-
-    if beta1_sq < F::sparse_zero() {
-        return Err(SparseError::ComputationError(
-            "Indefinite preconditioner".to_string(),
-        ));
-    }
-
-    if beta1_sq == F::sparse_zero() {
-        return Ok(MINRESResult {
-            x,
-            iterations: 0,
-            residual_norm: F::sparse_zero(),
-            converged: true,
-            message: "Initial residual is zero".to_string(),
-        });
-    }
-
-    let beta1 = beta1_sq.sqrt();
-
-    // Initialize quantities for the iteration
-    let mut oldb = F::sparse_zero();
-    let mut beta = beta1;
-    let mut dbar = F::sparse_zero();
-    let mut epsln = F::sparse_zero();
-    let mut phibar = beta1;
-    let mut cs = F::from(-1.0).expect("Failed to convert constant to float");
-    let mut sn = F::sparse_zero();
-    let mut w = vec![F::sparse_zero(); n];
-    let mut w2 = vec![F::sparse_zero(); n];
-    let mut r2 = r1.clone();
-    let mut v = vec![F::sparse_zero(); n];
-    let mut r1 = vec![F::sparse_zero(); n];
-    let mut y_vec = y;
-
-    let mut gmax = F::sparse_zero();
-    let mut gmin = F::max_value();
-    let mut tnorm2 = F::sparse_zero();
-    let mut qrnorm = beta1;
-
-    let eps = F::epsilon();
-
-    for itn in 0..options.max_iter {
-        // Lanczos iteration
-        let s = F::sparse_one() / beta;
-        for i in 0..n {
-            v[i] = s * y_vec[i];
-        }
-
-        let mut y_new = a.matvec(&v)?;
-
-        if itn >= 1 {
-            for i in 0..n {
-                y_new[i] -= (beta / oldb) * r1[i];
-            }
-        }
-
-        let alfa = inner(&v, &y_new);
-
-        for i in 0..n {
-            y_new[i] -= (alfa / beta) * r2[i];
-        }
-
-        r1 = r2;
-        r2 = y_new;
-
-        y_vec = if let Some(ref prec) = options.preconditioner {
-            prec.matvec(&r2)?
-        } else {
-            r2.clone()
-        };
-
-        oldb = beta;
-        let beta_sq = inner(&r2, &y_vec);
-
-        if beta_sq < F::sparse_zero() {
-            return Err(SparseError::ComputationError(
-                "Non-symmetric matrix".to_string(),
-            ));
-        }
-
-        beta = beta_sq.sqrt();
-        tnorm2 = tnorm2 + alfa * alfa + oldb * oldb + beta * beta;
-
-        // Apply previous rotation
-        let oldeps = epsln;
-        let delta = cs * dbar + sn * alfa;
-        let gbar = sn * dbar - cs * alfa;
-        epsln = sn * beta;
-        dbar = -cs * beta;
-
-        // Compute next rotation
-        let gamma = (gbar * gbar + beta * beta).sqrt();
-        let gamma_clamped = if gamma > eps { gamma } else { eps };
-        cs = gbar / gamma_clamped;
-        sn = beta / gamma_clamped;
-        let phi = cs * phibar;
-        phibar = sn * phibar;
-
-        // Update solution
-        let denom = F::sparse_one() / gamma_clamped;
-        let w1 = w2;
-        w2 = w;
-        w = vec![F::sparse_zero(); n];
-        for i in 0..n {
-            w[i] = (v[i] - oldeps * w1[i] - delta * w2[i]) * denom;
-            x[i] += phi * w[i];
-        }
-
-        // Update residual norm
-        gmax = gmax.max(gamma);
-        gmin = gmin.min(gamma);
-        qrnorm = phibar;
-        let rnorm = qrnorm;
-
-        // Check convergence
-        let anorm = tnorm2.sqrt();
-        let ynorm = norm2(&x);
-
-        let test1 = if ynorm == F::sparse_zero() || anorm == F::sparse_zero() {
-            F::infinity()
-        } else {
-            rnorm / (anorm * ynorm)
-        };
-
-        if test1 <= options.rtol || rnorm <= options.atol {
-            return Ok(MINRESResult {
-                x,
-                iterations: itn + 1,
-                residual_norm: rnorm,
-                converged: true,
-                message: "Converged".to_string(),
-            });
-        }
-    }
-
+    let outcome = krylov_core::minres(
+        &|x| a.matvec(x),
+        options
+            .preconditioner
+            .is_some()
+            .then_some(&forward as krylov_core::Apply<F>),
+        b,
+        x0,
+        tolerance,
+        options.max_iter,
+    )?;
     Ok(MINRESResult {
-        x,
-        iterations: options.max_iter,
-        residual_norm: qrnorm,
-        converged: false,
-        message: "Maximum iterations reached".to_string(),
+        x: outcome.x,
+        iterations: outcome.iterations,
+        residual_norm: outcome.residual_norm,
+        converged: outcome.converged,
+        message: outcome.message,
     })
-}
-
-/// Compute residual r = b - Ax
-#[allow(dead_code)]
-fn compute_residual<F>(a: &dyn LinearOperator<F>, b: &[F], x: &[F]) -> SparseResult<Vec<F>>
-where
-    F: Float + NumAssign,
-{
-    let ax = a.matvec(x)?;
-    Ok(b.iter()
-        .zip(ax.iter())
-        .map(|(&bi, &axi)| bi - axi)
-        .collect())
-}
-
-/// Compute 2-norm of a vector
-#[allow(dead_code)]
-fn norm2<F: Float + Sum>(v: &[F]) -> F {
-    v.iter().map(|&x| x * x).sum::<F>().sqrt()
-}
-
-/// Compute inner product of two vectors
-#[allow(dead_code)]
-fn inner<F: Float + Sum>(a: &[F], b: &[F]) -> F {
-    a.iter().zip(b.iter()).map(|(&ai, &bi)| ai * bi).sum()
 }
 
 #[cfg(test)]
