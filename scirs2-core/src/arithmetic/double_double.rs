@@ -59,6 +59,10 @@ fn two_sum(a: f64, b: f64) -> (f64, f64) {
 #[inline]
 fn two_product(a: f64, b: f64) -> (f64, f64) {
     let p = a * b;
+    // The split constant times a number above 2^996 is infinite.
+    if a.abs().max(b.abs()) > SPLIT_LIMIT {
+        return (p, if p.is_finite() { a.mul_add(b, -p) } else { 0.0 });
+    }
     // Veltkamp split of a.
     let c = 134_217_729.0_f64 * a; // 2^27 + 1
     let a_hi = c - (c - a);
@@ -70,6 +74,12 @@ fn two_product(a: f64, b: f64) -> (f64, f64) {
     let e = ((a_hi * b_hi - p) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo;
     (p, e)
 }
+
+/// 2^996
+const SPLIT_LIMIT: f64 = f64::from_bits((996 + 1023) << 52);
+
+/// A term of a series that is smaller than this part of the sum does not change a double-double.
+const SERIES_LIMIT: f64 = 1e-34;
 
 /// Veltkamp split: returns `(hi, lo)` such that `a == hi + lo` and
 /// `hi` has at most 26 significant bits.
@@ -126,7 +136,7 @@ impl DoubleDouble {
     /// Value: 2.71828182845904523536028747135266249...
     pub const E: Self = Self {
         hi: std::f64::consts::E,
-        lo: -2.842_170_943_040_400_8e-17,
+        lo: 1.445_646_891_729_250_2e-16,
     };
 
     // ── Constructors ───────────────────────────────────────────────────────────
@@ -150,8 +160,8 @@ impl DoubleDouble {
     #[must_use]
     pub fn from_i64(x: i64) -> Self {
         let hi = x as f64;
-        // Compute residual without overflow risk: works for i64 values fitting in f64.
-        let lo = (x - hi as i64) as f64;
+        // `hi` can be 2^63, which an `i64` cannot hold.
+        let lo = (i128::from(x) - hi as i128) as f64;
         Self::renorm(hi, lo)
     }
 
@@ -310,7 +320,8 @@ impl DoubleDouble {
 
     /// Compute `e^self` using range reduction and Taylor series in DD arithmetic.
     ///
-    /// Range reduction: `x = k*ln(2) + r`, then `exp(x) = 2^k * exp(r)`.
+    /// Range reduction: `x = k*ln(2) + r`, then `exp(x) = 2^k * exp(r)`. The result is infinite
+    /// above about 709.78, as that of `f64::exp`.
     pub fn exp(self) -> CoreResult<Self> {
         if !self.is_finite() {
             return Err(comp_err("DoubleDouble::exp — non-finite input"));
@@ -327,32 +338,55 @@ impl DoubleDouble {
         for n in 1..=n_terms {
             term = term.mul(r).div(Self::from_i64(n as i64))?;
             let new_sum = sum.add(term);
-            if term.abs().hi.abs() < sum.abs().hi * f64::EPSILON * 0.5 {
+            if term.hi.abs() < sum.hi * SERIES_LIMIT {
                 sum = new_sum;
                 break;
             }
             sum = new_sum;
         }
-        // Multiply by 2^k using ldexp.
-        let exp_k = k + 1023;
-        if exp_k <= 0 || exp_k >= 2047 {
-            // Underflow or overflow: use f64 as fallback.
-            let scale = f64::from(2.0_f32).powi(k as i32);
-            return Ok(Self::renorm(sum.hi * scale, sum.lo * scale));
+        // In two steps, because 2^k alone can be out of range although the result is not.
+        let k = k.clamp(-2200, 2200) as i32;
+        let (first, second) = (2.0_f64.powi(k / 2), 2.0_f64.powi(k - k / 2));
+        let hi = sum.hi * first * second;
+        if hi.is_infinite() {
+            return Ok(Self { hi, lo: 0.0 });
         }
-        let scale = f64::from_bits((exp_k as u64) << 52);
-        Ok(Self::renorm(sum.hi * scale, sum.lo * scale))
+        Ok(Self::renorm(hi, sum.lo * first * second))
     }
 
     /// Compute `ln(self)` for positive inputs.
     ///
-    /// Uses a Newton refinement of the f64 result.
+    /// Uses a Newton refinement of the f64 result, and near one the series of
+    /// `2 atanh((x - 1) / (x + 1))`, which keeps the relative precision of a small result.
     pub fn ln(self) -> CoreResult<Self> {
         if self.hi <= 0.0 {
             return Err(comp_err("DoubleDouble::ln — argument must be positive"));
         }
         if !self.is_finite() {
             return Err(comp_err("DoubleDouble::ln — non-finite input"));
+        }
+        let distance = self.sub(Self::ONE);
+        if distance.hi.abs() < 0.1 {
+            let t = distance.div(self.add(Self::ONE))?;
+            let t2 = t.square();
+            let (mut sum, mut power) = (t, t);
+            for n in 1..30_i32 {
+                power = power.mul(t2);
+                let term = power.div(Self::from(2 * n + 1))?;
+                sum = sum.add(term);
+                if term.hi.abs() <= sum.hi.abs() * SERIES_LIMIT {
+                    break;
+                }
+            }
+            return Ok(sum.mul_f64(2.0));
+        }
+        // ln(x) = ln(x / 2^k) + k ln 2. The low word of a very small number, such as the
+        // exponential function below would return, has lost its digits.
+        if !(0.5..=2.0).contains(&self.hi) {
+            let k = self.hi.log2().round() as i32;
+            let (first, second) = (2.0_f64.powi(-(k / 2)), 2.0_f64.powi(-(k - k / 2)));
+            let scaled = Self::renorm(self.hi * first * second, self.lo * first * second);
+            return Ok(scaled.ln()?.add(Self::ln2_const().mul_f64(f64::from(k))));
         }
         // Starting approximation.
         let a0 = Self::new(self.hi.ln());
@@ -380,10 +414,16 @@ impl DoubleDouble {
 
     /// Compute `(sin(self), cos(self))` simultaneously.
     ///
-    /// Uses argument reduction to `[-π/4, π/4]` followed by Taylor series.
+    /// Uses argument reduction to `[-π/4, π/4]` followed by Taylor series. The absolute error
+    /// grows with the argument, to about `|self|` times 1e-32; from 2^53 on it is an error.
     pub fn sincos(self) -> CoreResult<(Self, Self)> {
         if !self.is_finite() {
             return Err(comp_err("DoubleDouble::sincos — non-finite input"));
+        }
+        if self.hi.abs() >= 9_007_199_254_740_992.0 {
+            return Err(comp_err(
+                "DoubleDouble::sincos — the argument is too large for its reduction by π",
+            ));
         }
         let pi = Self::PI;
         let two = Self::new(2.0);
@@ -411,7 +451,8 @@ impl DoubleDouble {
                 .div(Self::from_i64((2 * i) as i64))?;
             let new_sin = sin_val.add(term_sin);
             let new_cos = cos_val.add(term_cos);
-            let conv = term_sin.abs().hi.abs() < sin_val.abs().hi * f64::EPSILON * 0.5;
+            let conv = term_sin.hi.abs() <= new_sin.hi.abs() * SERIES_LIMIT
+                && term_cos.hi.abs() <= SERIES_LIMIT;
             sin_val = new_sin;
             cos_val = new_cos;
             if conv {
@@ -438,11 +479,14 @@ impl DoubleDouble {
         }
         if n < 0 {
             let inv = Self::ONE.div(self)?;
-            return inv.powi(-n);
+            return Ok(inv.power(n.unsigned_abs()));
         }
+        Ok(self.power(n.unsigned_abs()))
+    }
+
+    fn power(self, mut exp: u32) -> Self {
         let mut result = Self::ONE;
         let mut base = self;
-        let mut exp = n as u32;
         while exp > 0 {
             if exp & 1 == 1 {
                 result = result.mul(base);
@@ -450,7 +494,7 @@ impl DoubleDouble {
             base = base.square();
             exp >>= 1;
         }
-        Ok(result)
+        result
     }
 
     // ── Comparison ──────────────────────────────────────────────────────────────
@@ -495,7 +539,7 @@ impl PartialEq for DoubleDouble {
 
 impl PartialOrd for DoubleDouble {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.compare(other))
+        (!self.is_nan() && !other.is_nan()).then(|| self.compare(other))
     }
 }
 
@@ -573,7 +617,8 @@ impl fmt::Display for DoubleDouble {
 ///
 /// # Panics
 ///
-/// Does not panic. Returns `DoubleDouble::ZERO` if either slice is empty or lengths differ.
+/// Does not panic. If the lengths differ, the elements of the longer slice without a partner are
+/// left out.
 ///
 /// # Example
 ///
@@ -785,5 +830,128 @@ mod tests {
         let e = DoubleDouble::E;
         let diff = (e.hi - std::f64::consts::E).abs();
         assert!(diff < f64::EPSILON * 2.0, "E hi part error: {diff}");
+    }
+
+    /// Every constant is the nearest pair of numbers (mpmath, 60 digits).
+    #[test]
+    fn test_constants_to_the_last_bit() {
+        for (found, hi, lo) in [
+            (DoubleDouble::PI, 3.141592653589793, 1.2246467991473532e-16),
+            (DoubleDouble::E, 2.718281828459045, 1.4456468917292502e-16),
+            (
+                DoubleDouble::ln2_const(),
+                0.6931471805599453,
+                2.3190468138462996e-17,
+            ),
+        ] {
+            assert_eq!((found.hi, found.lo), (hi, lo));
+        }
+    }
+
+    fn check(name: &str, x: f64, found: CoreResult<DoubleDouble>, hi: f64, lo: f64) {
+        let found = found.expect("a value");
+        let difference = ((found.hi - hi) + (found.lo - lo)).abs();
+        // A relative error of the argument becomes one of `|x|` times its size for exp.
+        let factor = if name == "exp" { x.abs().max(1.0) } else { 1.0 };
+        assert!(
+            difference <= 2e-31 * factor * hi.abs(),
+            "{name}({x}): {found:?} instead of {hi:e} + {lo:e}"
+        );
+    }
+
+    /// Values of mpmath with 60 digits
+    #[test]
+    fn test_functions_have_thirty_digits() {
+        for (x, hi, lo) in [
+            (1.0, 2.718281828459045, 1.4456468917292502e-16),
+            (-1.0, 0.36787944117144233, -1.2428753672788363e-17),
+            (0.5, 1.6487212707001282, -4.731568479435833e-17),
+            (0.3465, 1.4141094938303624, -2.5548934308836974e-17),
+            (10.25, 28282.541920334977, 1.6137346351068288e-12),
+            (-20.125, 1.8189616875530459e-09, 3.508617072894393e-26),
+            (700.0, 1.0142320547350045e+304, 1.6666571920734673e+287),
+            (709.7, 1.6549840276802644e+308, -4.1236453850611414e+291),
+        ] {
+            check("exp", x, DoubleDouble::new(x).exp(), hi, lo);
+        }
+        for (x, hi, lo) in [
+            (2.0, 0.6931471805599453, 2.3190468138462996e-17),
+            (10.0, 2.302585092994046, -2.1707562233822494e-16),
+            (0.1, -2.3025850929940455, -1.7150243628057985e-16),
+            (1e-300, -690.7755278982137, -2.3670096176709832e-14),
+            (1.5e300, 691.1809930063218, 2.7963626384349875e-14),
+            // Nearly 2^3.5
+            (
+                11.313708498984761,
+                2.4260151319598084,
+                2.0503587629249754e-16,
+            ),
+            (1.0000001, 9.999999505838704e-08, 1.5249709528441489e-24),
+        ] {
+            check("ln", x, DoubleDouble::new(x).ln(), hi, lo);
+        }
+        for (x, sin, cos) in [
+            (
+                1.0,
+                (0.8414709848078965, 1.776845092935536e-18),
+                (0.5403023058681398, -4.760954612604417e-17),
+            ),
+            (
+                -2.0,
+                (-0.9092974268256817, 1.4020906557816256e-17),
+                (-0.4161468365471424, 1.990596398957495e-17),
+            ),
+            (
+                100.0,
+                (-0.5063656411097588, -3.050947053792115e-18),
+                (0.8623188722876839, 4.334809858136501e-17),
+            ),
+            (
+                1e-8,
+                (1e-08, -1.6666666666666668e-25),
+                (1.0, -4.999999999999999958e-17),
+            ),
+            (
+                3.142857142857143,
+                (-0.00126448893037729, 3.411396749701841e-20),
+                (-0.999999200533553, 5.322271386143078e-17),
+            ),
+        ] {
+            let x_dd = DoubleDouble::new(x);
+            // π/2 has an error of 1e-33, which counts more for a small sine.
+            if f64::abs(sin.0) > 0.1 || x < 0.1 {
+                check("sin", x, x_dd.sin(), sin.0, sin.1);
+            }
+            check("cos", x, x_dd.cos(), cos.0, cos.1);
+        }
+        for (x, hi, lo) in [
+            (2.0, 1.4142135623730951, -9.667293313452913e-17),
+            (0.1, 0.31622776601683794, 8.004969469767158e-19),
+            (1e-200, 1e-100, -2.8941768603061505e-117),
+        ] {
+            check("sqrt", x, DoubleDouble::new(x).sqrt(), hi, lo);
+        }
+    }
+
+    #[test]
+    fn test_ends_of_the_range() {
+        let exp = |x: f64| DoubleDouble::new(x).exp().expect("a value");
+        assert_eq!((exp(800.0).hi, exp(800.0).lo), (f64::INFINITY, 0.0));
+        assert_eq!(exp(-730.0).hi, 9.226315e-318);
+        assert_eq!(exp(-800.0).hi, 0.0);
+        let largest = DoubleDouble::from_i64(i64::MAX);
+        assert_eq!(
+            (largest.hi, largest.lo),
+            (9_223_372_036_854_775_808.0, -1.0)
+        );
+        let product = DoubleDouble::new(1e305) * DoubleDouble::new(0.1);
+        assert!(product.is_finite() && (product.hi / 1e304 - 1.0).abs() < 1e-15);
+        assert!(DoubleDouble::new(1e17).sin().is_err());
+        assert_eq!(
+            DoubleDouble::new(2.0).powi(i32::MIN).map(|x| x.hi).ok(),
+            Some(0.0)
+        );
+        let nan = DoubleDouble::new(f64::NAN);
+        assert_eq!(nan.partial_cmp(&DoubleDouble::ONE), None);
     }
 }
