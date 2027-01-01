@@ -538,6 +538,8 @@ impl<F: Float + FromPrimitive + Debug + ScalarOperand> Birch<F> {
         // Collect leaf entries
         self.leaf_entries.clear();
         root.collect_leaf_entries(&mut self.leaf_entries);
+        // Phase 2 replaces the tree, so it has to be stored before.
+        self.root = Some(root);
 
         // Phase 2 (optional): Threshold auto-adjustment
         if let Some(max_entries) = self.options.max_leaf_entries {
@@ -545,8 +547,6 @@ impl<F: Float + FromPrimitive + Debug + ScalarOperand> Birch<F> {
                 self.rebuild_with_larger_threshold(&data, max_entries)?;
             }
         }
-
-        self.root = Some(root);
 
         Ok(())
     }
@@ -588,15 +588,14 @@ impl<F: Float + FromPrimitive + Debug + ScalarOperand> Birch<F> {
 
             self.leaf_entries.clear();
             root.collect_leaf_entries(&mut self.leaf_entries);
+            self.effective_threshold = Some(threshold);
+            self.root = Some(root);
 
             if self.leaf_entries.len() <= max_entries {
-                self.effective_threshold = Some(threshold);
-                self.root = Some(root);
-                return Ok(());
+                break;
             }
         }
 
-        self.effective_threshold = Some(threshold);
         Ok(())
     }
 
@@ -653,6 +652,9 @@ impl<F: Float + FromPrimitive + Debug + ScalarOperand> Birch<F> {
     }
 
     /// Predict cluster labels for data
+    ///
+    /// Each point gets the label of its nearest subcluster (leaf entry). The labels are the
+    /// row indices of the centroids returned by [`Birch::extract_clusters`].
     pub fn predict(&self, data: ArrayView2<F>) -> Result<Array1<i32>> {
         if self.leaf_entries.is_empty() {
             return Err(ClusteringError::InvalidInput(
@@ -660,16 +662,23 @@ impl<F: Float + FromPrimitive + Debug + ScalarOperand> Birch<F> {
             ));
         }
 
+        let (_centroids, cf_labels) = self.extract_clusters()?;
+        Ok(self.label_points(data, &cf_labels))
+    }
+
+    /// Assign to each point the cluster label of its nearest leaf entry
+    fn label_points(&self, data: ArrayView2<F>, cf_labels: &Array1<i32>) -> Array1<i32> {
         let n_samples = data.shape()[0];
         let mut labels = Array1::zeros(n_samples);
+        let cf_centroids: Vec<Array1<F>> =
+            self.leaf_entries.iter().map(|cf| cf.centroid()).collect();
 
         for i in 0..n_samples {
             let point = data.slice(s![i, ..]);
             let mut min_dist = F::infinity();
             let mut closest_cf = 0;
 
-            for (j, cf) in self.leaf_entries.iter().enumerate() {
-                let centroid = cf.centroid();
+            for (j, centroid) in cf_centroids.iter().enumerate() {
                 let dist = euclidean_distance(point, centroid.view());
 
                 if dist < min_dist {
@@ -678,16 +687,19 @@ impl<F: Float + FromPrimitive + Debug + ScalarOperand> Birch<F> {
                 }
             }
 
-            labels[i] = closest_cf as i32;
+            labels[i] = cf_labels[closest_cf];
         }
 
-        Ok(labels)
+        labels
     }
 
     /// Extract clusters from the CF-tree
     ///
     /// Phase 3: Apply k-means-style refinement on CF centroids
     /// Phase 4: Map CF clusters to actual cluster assignments
+    ///
+    /// Returns the centroids of the clusters and, for each leaf entry, the index of its
+    /// cluster. Use [`Birch::predict`] for the labels of data points.
     pub fn extract_clusters(&self) -> Result<(Array2<F>, Array1<i32>)> {
         if self.leaf_entries.is_empty() {
             return Err(ClusteringError::InvalidInput(
@@ -700,6 +712,11 @@ impl<F: Float + FromPrimitive + Debug + ScalarOperand> Birch<F> {
             .ok_or_else(|| ClusteringError::InvalidState("n_features not set".into()))?;
         let n_cf_entries = self.leaf_entries.len();
         let n_clusters = self.options.n_clusters.unwrap_or(n_cf_entries);
+        if n_clusters == 0 {
+            return Err(ClusteringError::InvalidInput(
+                "n_clusters must be positive".to_string(),
+            ));
+        }
 
         if n_clusters >= n_cf_entries {
             // Each CF is its own cluster
@@ -767,10 +784,8 @@ impl<F: Float + FromPrimitive + Debug + ScalarOperand> Birch<F> {
         }
 
         // Iterative refinement (weighted k-means on CFs)
-        let mut assignments = Array1::zeros(n_cfs);
-
-        for _iter in 0..self.options.n_refinement_iter {
-            // Assignment step
+        let assign = |cluster_centers: &Array2<F>| -> Array1<i32> {
+            let mut assignments = Array1::zeros(n_cfs);
             for i in 0..n_cfs {
                 let mut min_dist = F::infinity();
                 let mut closest_cluster = 0;
@@ -788,6 +803,16 @@ impl<F: Float + FromPrimitive + Debug + ScalarOperand> Birch<F> {
                 }
 
                 assignments[i] = closest_cluster as i32;
+            }
+            assignments
+        };
+
+        // The assignments belong to the initial centers if no refinement is requested.
+        let mut assignments = assign(&cluster_centers);
+
+        for iteration in 0..self.options.n_refinement_iter {
+            if iteration > 0 {
+                assignments = assign(&cluster_centers);
             }
 
             // Update step (weighted by CF sizes)
@@ -811,6 +836,11 @@ impl<F: Float + FromPrimitive + Debug + ScalarOperand> Birch<F> {
                     for f in 0..n_features {
                         new_centers[[c, f]] = new_centers[[c, f]] / weights[c];
                     }
+                } else {
+                    // Without members there is no mean; zero would be an invented center.
+                    new_centers
+                        .slice_mut(s![c, ..])
+                        .assign(&cluster_centers.slice(s![c, ..]));
                 }
             }
 
@@ -878,7 +908,8 @@ pub struct BirchStatistics<F: Float> {
 ///
 /// # Returns
 ///
-/// * Tuple of (centroids, labels)
+/// * Tuple of (centroids, labels). `labels[i]` is the row of `centroids` that point `i`
+///   belongs to.
 ///
 /// # Example
 ///
@@ -901,6 +932,9 @@ pub struct BirchStatistics<F: Float> {
 /// };
 ///
 /// let (centroids, labels) = birch(data.view(), options).expect("Operation failed");
+/// assert_eq!(centroids.nrows(), 2);
+/// assert_eq!(labels[0], labels[1]);
+/// assert_ne!(labels[0], labels[3]);
 /// ```
 pub fn birch<F>(data: ArrayView2<F>, options: BirchOptions<F>) -> Result<(Array2<F>, Array1<i32>)>
 where
@@ -908,8 +942,8 @@ where
 {
     let mut model = Birch::new(options);
     model.fit(data)?;
-    let (centroids, _cf_labels) = model.extract_clusters()?;
-    let labels = model.predict(data)?;
+    let (centroids, cf_labels) = model.extract_clusters()?;
+    let labels = model.label_points(data, &cf_labels);
     Ok((centroids, labels))
 }
 
@@ -924,6 +958,125 @@ mod tests {
             vec![1.0, 2.0, 1.2, 1.8, 0.8, 1.9, 4.0, 5.0, 4.2, 4.8, 3.9, 5.1],
         )
         .expect("Failed to create test data")
+    }
+
+    /// Three groups of 25 points in a grid of spacing 0.2, so that a threshold of 0.1 gives
+    /// many leaf entries per group. The groups are interleaved in the data.
+    fn make_three_group_data() -> (Array2<f64>, Vec<usize>, [[f64; 2]; 3]) {
+        let means = [[0.0, 0.0], [20.0, 0.0], [0.0, 20.0]];
+        let mut values = Vec::new();
+        let mut groups = Vec::new();
+        for i in 0..5 {
+            for j in 0..5 {
+                for (group, mean) in means.iter().enumerate() {
+                    values.push(mean[0] + 0.2 * (f64::from(i) - 2.0));
+                    values.push(mean[1] + 0.2 * (f64::from(j) - 2.0));
+                    groups.push(group);
+                }
+            }
+        }
+        let data = Array2::from_shape_vec((75, 2), values).expect("Failed to create test data");
+        (data, groups, means)
+    }
+
+    fn many_entries_options() -> BirchOptions<f64> {
+        BirchOptions {
+            threshold: 0.1,
+            branching_factor: 4,
+            n_clusters: Some(3),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn labels_index_the_centroids_of_the_groups() {
+        let (data, groups, means) = make_three_group_data();
+        for n_refinement_iter in [0, 1, 5] {
+            let options = BirchOptions {
+                n_refinement_iter,
+                ..many_entries_options()
+            };
+            let mut model = Birch::new(options.clone());
+            model.fit(data.view()).expect("fit");
+            assert!(model.get_statistics().num_cf_entries > 3);
+
+            let (centroids, labels) = birch(data.view(), options).expect("birch");
+            assert_eq!(centroids.nrows(), 3);
+            assert_eq!(model.predict(data.view()).expect("predict"), labels);
+            for (&label, &group) in labels.iter().zip(&groups) {
+                let centroid = centroids.row(label as usize);
+                let distance = (centroid[0] - means[group][0]).hypot(centroid[1] - means[group][1]);
+                // After a refinement the centroid is the mean of the group.
+                let limit = if n_refinement_iter == 0 { 0.6 } else { 1e-12 };
+                assert!(
+                    distance < limit,
+                    "label {label} for group {group}: {distance}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn labels_without_n_clusters_are_leaf_entries() {
+        let (data, _, _) = make_three_group_data();
+        let options = BirchOptions {
+            n_clusters: None,
+            ..many_entries_options()
+        };
+        let (centroids, labels) = birch(data.view(), options).expect("birch");
+        for (point, &label) in data.outer_iter().zip(labels.iter()) {
+            let nearest = centroids
+                .outer_iter()
+                .map(|c| euclidean_distance(point, c))
+                .fold(f64::INFINITY, f64::min);
+            assert_eq!(
+                euclidean_distance(point, centroids.row(label as usize)),
+                nearest
+            );
+        }
+    }
+
+    #[test]
+    fn clusters_of_identical_points_keep_their_centers() {
+        // More clusters than distinct positions among the leaf entries: the surplus cluster
+        // has no members, and its center must not move to the origin.
+        let mut model = Birch::new(BirchOptions {
+            n_clusters: Some(2),
+            ..Default::default()
+        });
+        let point = Array1::from_vec(vec![5.0, 5.0]);
+        model.n_features = Some(2);
+        model.leaf_entries = vec![ClusteringFeature::new(point.view()); 3];
+        let (centroids, labels) = model.extract_clusters().expect("extract");
+        assert!(centroids.iter().all(|&c| c == 5.0), "{centroids}");
+        assert!(labels.iter().all(|&l| l == labels[0]));
+    }
+
+    #[test]
+    fn partial_fit_continues_from_the_condensed_tree() {
+        let (data, _, _) = make_three_group_data();
+        let mut model = Birch::new(BirchOptions {
+            max_leaf_entries: Some(6),
+            ..many_entries_options()
+        });
+        model.fit(data.view()).expect("fit");
+        let before = model.get_statistics();
+        assert!(before.num_cf_entries <= 6);
+        model
+            .partial_fit(data.slice(s![0..1, ..]))
+            .expect("partial_fit");
+        let after = model.get_statistics();
+        assert_eq!(after.total_points, before.total_points + 1);
+        assert!(after.num_cf_entries <= before.num_cf_entries + 1);
+    }
+
+    #[test]
+    fn zero_clusters_is_an_error() {
+        let options = BirchOptions {
+            n_clusters: Some(0),
+            ..Default::default()
+        };
+        assert!(birch(make_two_cluster_data().view(), options).is_err());
     }
 
     #[test]
