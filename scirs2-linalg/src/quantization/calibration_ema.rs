@@ -3,6 +3,7 @@
 use super::calibration::{
     create_params_from_range, determine_data_type, find_min_max, find_min_max_vec,
 };
+use super::types::affine_zero_point;
 use super::{QuantizationMethod, QuantizationParams};
 use crate::error::{LinalgError, LinalgResult};
 use scirs2_core::ndarray::{Array2, ArrayView1, ArrayView2};
@@ -268,7 +269,7 @@ where
                 let min_val_f32 = to_f32(col_min);
                 let max_val_f32 = to_f32(col_max);
                 let scale_f32 = (max_val_f32 - min_val_f32) / ((1 << bits) - 1) as f32;
-                let zero_point = (-min_val_f32 / scale_f32).round() as i32;
+                let zero_point = affine_zero_point(min_val_f32, scale_f32, bits);
                 (scale_f32, zero_point)
             };
 
@@ -392,7 +393,7 @@ where
             let min_val_f32 = to_f32(col_min);
             let max_val_f32 = to_f32(col_max);
             let scale_f32 = (max_val_f32 - min_val_f32) / ((1 << bits) - 1) as f32;
-            let zero_point = (-min_val_f32 / scale_f32).round() as i32;
+            let zero_point = affine_zero_point(min_val_f32, scale_f32, bits);
             (scale_f32, zero_point)
         };
 
@@ -487,7 +488,7 @@ where
             let min_val_f32 = to_f32(min_val);
             let max_val_f32 = to_f32(max_val);
             let scale_f32 = (max_val_f32 - min_val_f32) / ((1 << bits) - 1) as f32;
-            let zero_point = (-min_val_f32 / scale_f32).round() as i32;
+            let zero_point = affine_zero_point(min_val_f32, scale_f32, bits);
             (scale_f32, zero_point)
         };
 
@@ -633,11 +634,14 @@ fn simulate_quantization_vector_f32(
         }
     } else {
         // Affine quantization
-        let clamp_max = ((1 << bits) - 1) as f32;
+        let clamp_min = -(1 << (bits - 1)) as f32;
+        let clamp_max = ((1 << (bits - 1)) - 1) as f32;
         let zero_point = zero_point as f32;
 
         for (i, &val) in vector.iter().enumerate() {
-            let quantized = ((val / scale) + zero_point).round().clamp(0.0, clamp_max);
+            let quantized = ((val / scale) + zero_point)
+                .round()
+                .clamp(clamp_min, clamp_max);
             result[[i, 0]] = (quantized - zero_point) * scale;
         }
     }
@@ -676,10 +680,13 @@ fn simulate_quantization(
         QuantizationMethod::Affine | QuantizationMethod::UInt4 => {
             let scale = params.scale;
             let zero_point = params.zero_point as f32;
-            let clamp_max = ((1 << bits) - 1) as f32;
+            let clamp_min = -(1 << (bits - 1)) as f32;
+            let clamp_max = ((1 << (bits - 1)) - 1) as f32;
 
             matrix.mapv(|x| {
-                let quantized = ((x / scale) + zero_point).round().clamp(0.0, clamp_max);
+                let quantized = ((x / scale) + zero_point)
+                    .round()
+                    .clamp(clamp_min, clamp_max);
                 (quantized - zero_point) * scale
             })
         }
@@ -704,7 +711,8 @@ fn simulate_quantization(
                         }
                     } else {
                         // Affine quantization (with zero point)
-                        let clamp_max = ((1 << bits) - 1) as f32;
+                        let clamp_min = -(1 << (bits - 1)) as f32;
+                        let clamp_max = ((1 << (bits - 1)) - 1) as f32;
                         let zero_point = params
                             .channel_zero_points
                             .as_ref()
@@ -712,8 +720,9 @@ fn simulate_quantization(
                             as f32;
 
                         for (row_idx, &val) in col_view.iter().enumerate() {
-                            let quantized =
-                                ((val / scale) + zero_point).round().clamp(0.0, clamp_max);
+                            let quantized = ((val / scale) + zero_point)
+                                .round()
+                                .clamp(clamp_min, clamp_max);
                             result[[row_idx, col_idx]] = (quantized - zero_point) * scale;
                         }
                     }

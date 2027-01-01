@@ -8,6 +8,7 @@
 use crate::error::{LinalgError, LinalgResult};
 use crate::matrixfree::MatrixFreeOp;
 use crate::quantization::calibration::determine_data_type;
+use crate::quantization::conversions::fit_params;
 use crate::quantization::quantized_matrixfree::QuantizedMatrixFreeOp;
 use crate::quantization::solvers::quantized_conjugate_gradient;
 use crate::quantization::{QuantizationMethod, QuantizationParams};
@@ -21,6 +22,9 @@ use std::iter::Sum;
 
 /// Chunk size for out-of-core processing (in number of matrix rows)
 const CHUNK_SIZE: usize = 1000;
+
+/// Rows, columns, scale and zero point
+const HEADER_SIZE: u64 = 24;
 
 /// A memory-mapped quantized matrix that operates on chunks of data
 /// to avoid loading the entire matrix into memory at once
@@ -82,68 +86,20 @@ where
         file_path: &str,
     ) -> LinalgResult<Self> {
         let shape = matrix.dim();
-        let rows = shape.0;
-        let cols = shape.1;
+        let (rows, cols) = shape;
 
-        // Analyze the matrix to determine global min/max values
-        let mut global_min = f32::INFINITY;
-        let mut global_max = f32::NEG_INFINITY;
-
-        for chunk_start in (0..rows).step_by(CHUNK_SIZE) {
-            let chunk_end = (chunk_start + CHUNK_SIZE).min(rows);
-            let chunk = matrix.slice(s![chunk_start..chunk_end, ..]);
-
-            // Convert to f32
-            let chunk_f32: Vec<f32> = chunk.iter().map(|&x| x.as_()).collect();
-
-            if method == QuantizationMethod::Symmetric {
-                // Find maximum absolute value
-                for &val in &chunk_f32 {
-                    let abs_val = val.abs();
-                    if abs_val > global_max {
-                        global_max = abs_val;
-                    }
-                }
-            } else {
-                // Find min and max
-                for &val in &chunk_f32 {
-                    if val < global_min {
-                        global_min = val;
-                    }
-                    if val > global_max {
-                        global_max = val;
-                    }
-                }
+        // The file holds 8-bit codes with one scale and one zero point, which
+        // is all that the other methods differ in.
+        let (method, bits) = match method {
+            QuantizationMethod::Int4 => (QuantizationMethod::Symmetric, 4),
+            QuantizationMethod::UInt4 => (QuantizationMethod::Affine, 4),
+            QuantizationMethod::Symmetric | QuantizationMethod::PerChannelSymmetric => {
+                (QuantizationMethod::Symmetric, bits)
             }
-        }
-
-        if method == QuantizationMethod::Symmetric {
-            global_min = -global_max;
-        }
-
-        // Calculate global quantization parameters
-        let (scale, zero_point) = if method == QuantizationMethod::Symmetric {
-            let scale = global_max / ((1 << (bits - 1)) - 1) as f32;
-            (scale, 0)
-        } else {
-            let scale = (global_max - global_min) / ((1 << bits) - 1) as f32;
-            let zero_point = (-global_min / scale).round() as i32;
-            (scale, zero_point)
+            _ => (QuantizationMethod::Affine, bits),
         };
-
-        // Create quantization parameters
-        let params = QuantizationParams {
-            bits,
-            scale,
-            zero_point,
-            min_val: global_min,
-            max_val: global_max,
-            method,
-            data_type: determine_data_type(bits),
-            channel_scales: None,
-            channel_zero_points: None,
-        };
-
+        let params = fit_params(matrix.iter().map(|v| v.as_()), bits, method);
+        let (scale, zero_point) = (params.scale, params.zero_point);
         // Write the quantized matrix to disk in chunks
         let file = OpenOptions::new()
             .create(true)
@@ -174,7 +130,7 @@ where
             let chunk = matrix.slice(s![chunk_start..chunk_end, ..]);
 
             // Quantize the chunk
-            let quantized_data = quantize_chunk(&chunk, &params)?;
+            let quantized_data = quantize_chunk(&chunk, &params);
 
             // Write the quantized chunk - convert i8 to u8 for writing
             // We need to use a bit representation conversion (reinterpret the bytes)
@@ -248,70 +204,7 @@ where
     ///
     /// Result vector
     pub fn apply(&self, x: &ArrayView1<F>) -> LinalgResult<Array1<F>> {
-        if x.len() != self.shape.1 {
-            return Err(LinalgError::ShapeError(format!(
-                "Input vector has wrong length: expected {}, got {}",
-                self.shape.1,
-                x.len()
-            )));
-        }
-
-        // Convert input to f32
-        let x_f32: Vec<f32> = x.iter().map(|&val| val.as_()).collect();
-
-        // Open the file for reading
-        let file = File::open(&self.file_path)
-            .map_err(|e| LinalgError::ComputationError(format!("Failed to open file: {e}")))?;
-
-        let mut reader = BufReader::new(file);
-
-        // Skip header information (2 u64 values for dimensions, f32 for scale, i32 for zero_point)
-        reader
-            .seek(SeekFrom::Start(24))
-            .map_err(|e| LinalgError::ComputationError(format!("Failed to seek: {e}")))?;
-
-        // Prepare result vector
-        let rows = self.shape.0;
-        let cols = self.shape.1;
-        let mut result = Array1::zeros(rows);
-
-        // Process the matrix in chunks
-        for chunk_start in (0..rows).step_by(CHUNK_SIZE) {
-            let chunk_end = (chunk_start + CHUNK_SIZE).min(rows);
-            let chunk_rows = chunk_end - chunk_start;
-
-            // Read the quantized chunk
-            let chunksize = chunk_rows * cols;
-            let mut u8_data = vec![0u8; chunksize];
-
-            reader
-                .read_exact(&mut u8_data)
-                .map_err(|e| LinalgError::ComputationError(format!("Failed to read chunk: {e}")))?;
-
-            // Convert back to i8 for processing using a bit pattern conversion
-            // rather than a numeric cast to preserve the sign bit
-            let quantized_data: Vec<i8> = u8_data.iter().map(|&x| x.cast_signed()).collect();
-
-            // Apply the chunk to the input vector
-            for i in 0..chunk_rows {
-                let mut sum = 0.0f32;
-
-                for j in 0..cols {
-                    let q_val = quantized_data[i * cols + j] as f32;
-                    let dequantized = if self.params.method == QuantizationMethod::Symmetric {
-                        q_val * self.params.scale
-                    } else {
-                        (q_val - self.params.zero_point as f32) * self.params.scale
-                    };
-
-                    sum += dequantized * x_f32[j];
-                }
-
-                result[chunk_start + i] = F::from_f32(sum).unwrap_or(F::zero());
-            }
-        }
-
-        Ok(result)
+        apply_file(&self.file_path, self.shape, &self.params, x)
     }
 
     /// Convert to a regular QuantizedMatrixFreeOp
@@ -333,72 +226,8 @@ where
         let positive_definite = self.positive_definite;
 
         // Create a new QuantizedMatrixFreeOp with a closure that reads from the file
-        let op_fn = move |x: &ArrayView1<F>| -> LinalgResult<Array1<F>> {
-            if x.len() != cols {
-                return Err(LinalgError::ShapeError(format!(
-                    "Input vector has wrong length: expected {}, got {}",
-                    cols,
-                    x.len()
-                )));
-            }
+        let op_fn = move |x: &ArrayView1<F>| apply_file(&file_path, (rows, cols), &params, x);
 
-            // Convert input to f32
-            let x_f32: Vec<f32> = x.iter().map(|&val| val.as_()).collect();
-
-            // Open the file for reading
-            let file = File::open(&file_path)
-                .map_err(|e| LinalgError::ComputationError(format!("Failed to open file: {e}")))?;
-
-            let mut reader = BufReader::new(file);
-
-            // Skip header information
-            reader
-                .seek(SeekFrom::Start(24))
-                .map_err(|e| LinalgError::ComputationError(format!("Failed to seek: {e}")))?;
-
-            // Prepare result vector
-            let mut result = Array1::zeros(rows);
-
-            // Process the matrix in chunks
-            for chunk_start in (0..rows).step_by(CHUNK_SIZE) {
-                let chunk_end = (chunk_start + CHUNK_SIZE).min(rows);
-                let chunk_rows = chunk_end - chunk_start;
-
-                // Read the quantized chunk
-                let chunksize = chunk_rows * cols;
-                let mut u8_data = vec![0u8; chunksize];
-
-                reader.read_exact(&mut u8_data).map_err(|e| {
-                    LinalgError::ComputationError(format!("Failed to read chunk: {e}"))
-                })?;
-
-                // Convert back to i8 for processing using a bit pattern conversion
-                // rather than a numeric cast to preserve the sign bit
-                let quantized_data: Vec<i8> = u8_data.iter().map(|&x| x.cast_signed()).collect();
-
-                // Apply the chunk to the input vector
-                for i in 0..chunk_rows {
-                    let mut sum = 0.0f32;
-
-                    for j in 0..cols {
-                        let q_val = quantized_data[i * cols + j] as f32;
-                        let dequantized = if params.method == QuantizationMethod::Symmetric {
-                            q_val * params.scale
-                        } else {
-                            (q_val - params.zero_point as f32) * params.scale
-                        };
-
-                        sum += dequantized * x_f32[j];
-                    }
-
-                    result[chunk_start + i] = F::from_f32(sum).unwrap_or(F::zero());
-                }
-            }
-
-            Ok(result)
-        };
-
-        // Create a QuantizedMatrixFreeOp with the closure
         let op =
             QuantizedMatrixFreeOp::new(rows, cols, self.params.bits, self.params.method, op_fn)?;
 
@@ -613,16 +442,14 @@ where
         // Create QuantizationParams
         // We need to infer min_val and max_val from scale and zero_point
         // We assume symmetric quantization if zero_point is 0
-        let (method, min_val, max_val) = if zero_point == 0 {
-            // Symmetric quantization
-            let max_val = scale * 127.0;
-            (QuantizationMethod::Symmetric, -max_val, max_val)
+        // The formula of the affine method holds for the symmetric one, too.
+        let (method, lowest) = if zero_point == 0 {
+            (QuantizationMethod::Symmetric, -127.0)
         } else {
-            // Affine quantization
-            let min_val = -zero_point as f32 * scale;
-            let max_val = (255 - zero_point) as f32 * scale;
-            (QuantizationMethod::Affine, min_val, max_val)
+            (QuantizationMethod::Affine, -128.0)
         };
+        let min_val = (lowest - zero_point as f32) * scale;
+        let max_val = (127.0 - zero_point as f32) * scale;
 
         let params = QuantizationParams {
             bits: 8, // We assume 8-bit quantization
@@ -709,36 +536,56 @@ where
     true
 }
 
-/// Quantize a chunk of a matrix
-#[allow(dead_code)]
-fn quantize_chunk<F>(chunk: &ArrayView2<F>, params: &QuantizationParams) -> LinalgResult<Vec<i8>>
+/// The codes of some rows, one after the other.
+fn quantize_chunk<F>(chunk: &ArrayView2<F>, params: &QuantizationParams) -> Vec<i8>
 where
     F: Float + AsPrimitive<f32>,
 {
-    let rows = chunk.dim().0;
-    let cols = chunk.dim().1;
-    let mut quantized = vec![0i8; rows * cols];
+    let coding = params.coding(0);
+    chunk.iter().map(|v| coding.encode(v.as_())).collect()
+}
 
-    for i in 0..rows {
-        for j in 0..cols {
-            let val = chunk[[i, j]].as_();
-            let q_val = if params.method == QuantizationMethod::Symmetric {
-                // For symmetric quantization, clamp to [-127, 127] for 8-bit
-                // or appropriate range for other bit widths
-                let min_val = -(1 << (params.bits - 1)) + 1;
-                let max_val = (1 << (params.bits - 1)) - 1;
-                ((val / params.scale).round()).clamp(min_val as f32, max_val as f32) as i8
-            } else {
-                // For affine quantization, clamp to [0, 2^bits - 1]
-                ((val / params.scale + params.zero_point as f32).round())
-                    .clamp(0.0, ((1 << params.bits) - 1) as f32) as i8
-            };
-
-            quantized[i * cols + j] = q_val;
-        }
+/// Multiplies the matrix in a file with a vector, some rows at a time.
+fn apply_file<F>(
+    path: &str,
+    (rows, cols): (usize, usize),
+    params: &QuantizationParams,
+    x: &ArrayView1<F>,
+) -> LinalgResult<Array1<F>>
+where
+    F: Float + AsPrimitive<f32> + 'static,
+    f32: AsPrimitive<F>,
+{
+    if x.len() != cols {
+        return Err(LinalgError::ShapeError(format!(
+            "Input vector has wrong length: expected {}, got {}",
+            cols,
+            x.len()
+        )));
     }
-
-    Ok(quantized)
+    let failed = |action: &str, e: std::io::Error| {
+        LinalgError::ComputationError(format!("Failed to {action}: {e}"))
+    };
+    let x: Vec<f32> = x.iter().map(|v| v.as_()).collect();
+    let coding = params.coding(0);
+    let mut reader = BufReader::new(File::open(path).map_err(|e| failed("open file", e))?);
+    reader
+        .seek(SeekFrom::Start(HEADER_SIZE))
+        .map_err(|e| failed("seek", e))?;
+    let mut row = vec![0u8; cols];
+    let mut result = Vec::with_capacity(rows);
+    for _ in 0..rows {
+        reader
+            .read_exact(&mut row)
+            .map_err(|e| failed("read row", e))?;
+        let sum: f32 = row
+            .iter()
+            .zip(&x)
+            .map(|(&code, &xj)| coding.decode(code.cast_signed()) * xj)
+            .sum();
+        result.push(sum.as_());
+    }
+    Ok(Array1::from_vec(result))
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@
 use half::{bf16, f16};
 use scirs2_core::ndarray::Array1;
 
-use super::types::QuantizedDataType;
+use super::types::{unpack, QuantizedDataType};
 
 /// A vector with quantized values
 #[derive(Debug, Clone)]
@@ -117,37 +117,11 @@ impl QuantizedVector {
     pub fn get_i8(&self, idx: usize) -> i8 {
         match &self.data {
             QuantizedData1D::Int8(arr) => {
+                let packed = |signed| unpack(|byte| arr[byte], idx, signed);
                 match self.data_type {
-                    QuantizedDataType::Int8 => arr[idx],
-                    QuantizedDataType::Int4 => {
-                        let byte_idx = idx / 2;
-                        let nibble_idx = idx % 2;
-                        let byte = arr[byte_idx];
-
-                        if nibble_idx == 0 {
-                            // Upper 4 bits (including sign bit)
-                            byte >> 4
-                        } else {
-                            // Lower 4 bits (including sign bit)
-                            byte & 0x0F
-                        }
-                    }
-                    QuantizedDataType::UInt4 => {
-                        let byte_idx = idx / 2;
-                        let nibble_idx = idx % 2;
-                        let byte = arr[byte_idx];
-
-                        if nibble_idx == 0 {
-                            // Upper 4 bits (no sign bit)
-                            (byte >> 4) & 0x0F
-                        } else {
-                            // Lower 4 bits (no sign bit)
-                            byte & 0x0F
-                        }
-                    }
-                    _ => unreachable!(
-                        "Invalid quantization type for Int8 storage: expected Int8, Int4, or UInt4"
-                    ),
+                    QuantizedDataType::Int4 => packed(true),
+                    QuantizedDataType::UInt4 => packed(false),
+                    _ => arr[idx],
                 }
             }
             _ => unreachable!("Cannot get i8 value from floating-point quantized vector"),

@@ -101,9 +101,11 @@ pub struct HSSMatrix<F> {
 /// HSS tree node containing generators
 #[derive(Debug, Clone)]
 pub struct HSSNode<F> {
-    /// Row generators (U matrices)
+    /// Row generators (U matrices) of an inner node: of the block in the upper
+    /// right, rows of the first and columns of the second child, then of the
+    /// one in the lower left
     pub u_generators: Vec<Array2<F>>,
-    /// Column generators (V matrices)  
+    /// Column generators (V matrices) of the same blocks, which are `U Vᵀ`
     pub v_generators: Vec<Array2<F>>,
     /// Diagonal block (for leaf nodes)
     pub diagonal_block: Option<Array2<F>>,
@@ -485,7 +487,7 @@ where
     /// # Arguments
     ///
     /// * `matrix` - Input dense matrix
-    /// * `tolerance` - Tolerance for approximation
+    /// * `tolerance` - Largest error of each compressed block in the spectral norm
     ///
     /// # Returns
     ///
@@ -538,39 +540,13 @@ where
         let left_child = Self::build_hss_tree(matrix, start, mid, level + 1, tolerance)?;
         let right_child = Self::build_hss_tree(matrix, mid, end, level + 1, tolerance)?;
 
-        // Extract off-diagonal blocks for generator computation
-        let leftsize = mid - start;
-        let rightsize = end - mid;
-
-        let upper_right = matrix.slice(scirs2_core::ndarray::s![start..mid, mid..end]);
-        let _lower_left = matrix.slice(scirs2_core::ndarray::s![mid..end, start..mid]);
-
-        // Compute generators using SVD
-        let mut u_generators = Vec::new();
-        let mut v_generators = Vec::new();
-
-        // Upper-right block: U1 * V2^T
-        if let Ok((u1, s1, vt1)) = svd(&upper_right, false, None) {
-            let rank = s1.iter().take_while(|&&s| s > tolerance).count().min(10);
-            if rank > 0 {
-                let mut u_gen = Array2::zeros((leftsize, rank));
-                let mut v_gen = Array2::zeros((rightsize, rank));
-
-                for i in 0..leftsize {
-                    for j in 0..rank {
-                        u_gen[[i, j]] = u1[[i, j]] * s1[j].sqrt();
-                    }
-                }
-
-                for i in 0..rightsize {
-                    for j in 0..rank {
-                        v_gen[[i, j]] = vt1[[j, i]] * s1[j].sqrt();
-                    }
-                }
-
-                u_generators.push(u_gen);
-                v_generators.push(v_gen);
-            }
+        let mut u_generators = Vec::with_capacity(2);
+        let mut v_generators = Vec::with_capacity(2);
+        for (rows, cols) in [(start..mid, mid..end), (mid..end, start..mid)] {
+            let block = matrix.slice(scirs2_core::ndarray::s![rows, cols]);
+            let (u, v) = compress(&block, tolerance)?;
+            u_generators.push(u);
+            v_generators.push(v);
         }
 
         Ok(HSSNode {
@@ -586,7 +562,7 @@ where
 
     /// Matrix-vector multiplication with HSS matrix
     ///
-    /// Achieves O(n) complexity for HSS matrices (even better than H-matrices)
+    /// Takes O(r n log n) operations for blocks of the rank r.
     ///
     /// # Arguments
     ///
@@ -632,27 +608,38 @@ where
                 self.matvec_hss_node(child, x, result)?;
             }
 
-            // Apply off-diagonal interactions via generators
-            for (u_gen, v_gen) in node.u_generators.iter().zip(node.v_generators.iter()) {
-                // This is a simplified version - full HSS would have more sophisticated generator application
-                let v_start = node.children[1].start;
-                let v_end = node.children[1].end;
-                let u_start = node.children[0].start;
-                let u_end = node.children[0].end;
-
-                let x_v = x.slice(scirs2_core::ndarray::s![v_start..v_end]);
-                let vt_x = v_gen.t().dot(&x_v);
-                let u_vt_x = u_gen.dot(&vt_x);
-
-                let mut result_u = result.slice_mut(scirs2_core::ndarray::s![u_start..u_end]);
-                for (i, &val) in u_vt_x.iter().enumerate() {
-                    result_u[i] += val;
-                }
+            // Blocks beside the diagonal: upper right, then lower left
+            let [first, second] = node.children.as_slice() else {
+                return Err(LinalgError::ShapeError(
+                    "An inner node of an HSS tree needs two children".to_string(),
+                ));
+            };
+            let blocks = [(first, second), (second, first)];
+            let generators = node.u_generators.iter().zip(&node.v_generators);
+            for ((u, v), (rows, cols)) in generators.zip(blocks) {
+                let part = x.slice(scirs2_core::ndarray::s![cols.start..cols.end]);
+                let y = u.dot(&v.t().dot(&part));
+                let mut target = result.slice_mut(scirs2_core::ndarray::s![rows.start..rows.end]);
+                target += &y;
             }
         }
 
         Ok(())
     }
+}
+
+/// `A ≈ U Vᵀ` with an error below `tolerance` in the spectral norm.
+fn compress<F>(block: &ArrayView2<F>, tolerance: F) -> LinalgResult<(Array2<F>, Array2<F>)>
+where
+    F: Float + NumAssign + Sum + scirs2_core::ndarray::ScalarOperand + 'static + Send + Sync,
+{
+    let (u, s, vt) = svd(block, false, None)?;
+    let rank = s.iter().take_while(|&&value| value > tolerance).count();
+    let root = |j: usize| s[j].sqrt();
+    Ok((
+        Array2::from_shape_fn((block.nrows(), rank), |(i, j)| u[[i, j]] * root(j)),
+        Array2::from_shape_fn((block.ncols(), rank), |(i, j)| vt[[j, i]] * root(j)),
+    ))
 }
 
 /// Build cluster tree for hierarchical matrix construction
@@ -773,14 +760,13 @@ mod tests {
         let v = array![[1.0, 2.0], [0.5, 1.5], [2.0, 0.5]];
         let matrix = u.dot(&v.t());
 
-        match adaptive_block_lowrank(&matrix.view(), 1e-10, 5) {
-            Ok(Some((u_approx, v_approx))) => {
-                let reconstruction = u_approx.dot(&v_approx.t());
-                assert_eq!(reconstruction.shape(), matrix.shape());
-            }
-            Ok(None) | Err(_) => {
-                // Low-rank approximation may fail due to numerical issues
-            }
+        let (u_approx, v_approx) = adaptive_block_lowrank(&matrix.view(), 1e-10, 5)
+            .expect("Operation failed")
+            .expect("low rank");
+        assert_eq!(u_approx.ncols(), 2);
+        let reconstruction = u_approx.dot(&v_approx.t());
+        for (x, y) in reconstruction.iter().zip(&matrix) {
+            assert_relative_eq!(x, y, epsilon = 1e-12);
         }
     }
 
@@ -844,6 +830,39 @@ mod tests {
         // HSS approximation should be reasonably accurate
         for i in 0..16 {
             assert_relative_eq!(y_dense[i], y_hss[i], epsilon = 1e-3);
+        }
+    }
+
+    #[test]
+    fn test_products_equal_the_dense_product() {
+        // Kernels with and without symmetry, of orders that do not halve evenly
+        for n in [33, 64, 101, 150] {
+            let kernels: [&dyn Fn(f64, f64) -> f64; 3] = [
+                &|x, y| 1.0 / (1.0 + (x - y).abs()),
+                &|x, y| (x - 2.0 * y).cos() / (1.0 + x),
+                &|x, y| if x > y { 1.0 } else { 0.0 },
+            ];
+            for kernel in kernels {
+                let matrix =
+                    Array2::from_shape_fn((n, n), |(i, j)| kernel(i as f64 * 0.3, j as f64 * 0.3));
+                let x = Array1::from_shape_fn(n, |i| (i as f64 * 0.7).sin() + 0.5);
+                let exact = matrix.dot(&x);
+                for tolerance in [1e-4, 1e-10] {
+                    let hss = HSSMatrix::from_dense(&matrix.view(), tolerance).expect("HSS");
+                    let h = HMatrix::from_dense(&matrix.view(), tolerance, 20, 16).expect("H");
+                    // Every level adds an error of tolerance * |x|.
+                    let bound = tolerance * 4.0 * x.dot(&x).sqrt() + 1e-11;
+                    let y = hss.matvec(&x.view()).expect("HSS product");
+                    for (a, b) in y.iter().zip(&exact) {
+                        assert!((a - b).abs() < bound, "HSS, n = {n}: {a} {b}");
+                    }
+                    // Here the tolerance is relative to the norm of the block.
+                    let y = h.matvec(&x.view()).expect("H product");
+                    for (a, b) in y.iter().zip(&exact) {
+                        assert!((a - b).abs() < 100.0 * bound, "H, n = {n}: {a} {b}");
+                    }
+                }
+            }
         }
     }
 

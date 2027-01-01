@@ -8,6 +8,7 @@
 //! - Per-channel quantization for improved accuracy
 
 #[cfg(test)]
+mod accuracy_tests;
 mod basic_tests;
 
 #[cfg(test)]

@@ -5,6 +5,7 @@
 //! to quantization parameters for better accuracy.
 
 use crate::error::{LinalgError, LinalgResult};
+use crate::quantization::types::affine_zero_point;
 use crate::quantization::QuantizationMethod;
 use scirs2_core::ndarray::{Array2, ArrayView2};
 use std::fmt::Debug;
@@ -124,7 +125,7 @@ where
         (scale, 0)
     } else {
         let scale = (max_val - min_val) / ((1 << bits) - 1) as f32;
-        let zero_point = (-min_val / scale).round() as i32;
+        let zero_point = affine_zero_point(min_val, scale, bits);
         (scale, zero_point)
     };
 
@@ -138,12 +139,13 @@ where
             quantized * scale
         })
     } else {
-        let clamp_max = ((1 << bits) - 1) as f32;
+        let clamp_min = -(1 << (bits - 1)) as f32;
+        let clamp_max = ((1 << (bits - 1)) - 1) as f32;
 
         matrix_f32.mapv(|x| {
             let quantized = ((x / scale) + zero_point as f32)
                 .round()
-                .clamp(0.0, clamp_max);
+                .clamp(clamp_min, clamp_max);
             (quantized - zero_point as f32) * scale
         })
     };

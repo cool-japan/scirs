@@ -3,6 +3,7 @@
 //! This module contains all matrix-specific calibration methods including
 //! both standard and per-channel calibration strategies.
 
+use super::super::types::affine_zero_point;
 use super::super::{QuantizationMethod, QuantizationParams};
 use super::utils::*;
 use crate::error::{LinalgError, LinalgResult};
@@ -284,7 +285,7 @@ where
             (scale, 0)
         } else {
             let scale = (col_max - col_min) / ((1 << bits) - 1) as f32;
-            let zero_point = (-col_min / scale).round() as i32;
+            let zero_point = affine_zero_point(col_min, scale, bits);
             (scale, zero_point)
         };
 
@@ -392,7 +393,7 @@ where
             (scale, 0)
         } else {
             let scale = (col_max - col_min) / ((1 << bits) - 1) as f32;
-            let zero_point = (-col_min / scale).round() as i32;
+            let zero_point = affine_zero_point(col_min, scale, bits);
             (scale, zero_point)
         };
 
@@ -500,7 +501,7 @@ where
             (scale, 0)
         } else {
             let scale = (col_max - col_min) / ((1 << bits) - 1) as f32;
-            let zero_point = (-col_min / scale).round() as i32;
+            let zero_point = affine_zero_point(col_min, scale, bits);
             (scale, zero_point)
         };
 
@@ -579,7 +580,7 @@ where
             (scale, 0)
         } else {
             let scale = (opt_max - opt_min) / ((1 << bits) - 1) as f32;
-            let zero_point = (-opt_min / scale).round() as i32;
+            let zero_point = affine_zero_point(opt_min, scale, bits);
             (scale, zero_point)
         };
 
@@ -653,7 +654,7 @@ where
         let base_zero_point = if symmetric {
             0
         } else {
-            (-col_min / base_scale).round() as i32
+            affine_zero_point(col_min, base_scale, bits)
         };
 
         // Optimize parameters for this channel

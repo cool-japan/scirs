@@ -7,11 +7,15 @@
 
 use crate::error::{LinalgError, LinalgResult};
 use crate::matrixfree::{LinearOperator, MatrixFreeOp};
-use crate::quantization::calibration::determine_data_type;
-use crate::quantization::{QuantizationMethod, QuantizationParams};
+use crate::quantization::conversions::fit_params;
+use crate::quantization::simd::simd_quantized_matvec;
+use crate::quantization::{
+    dequantize_vector, quantize_matrix, quantize_vector, QuantizationMethod, QuantizationParams,
+};
 use scirs2_core::ndarray::ScalarOperand;
 use scirs2_core::ndarray::{Array1, ArrayView1, ArrayView2};
 use scirs2_core::numeric::{AsPrimitive, Float, FromPrimitive, NumAssign, One, Zero};
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::iter::Sum;
 use std::sync::Arc;
@@ -82,31 +86,8 @@ where
     where
         O: Fn(&ArrayView1<F>) -> LinalgResult<Array1<F>> + Send + Sync + 'static,
     {
-        // Create default quantization parameters - these will be refined when data is observed
-        let min_val: f32 = 0.0;
-        let max_val: f32 = 1.0;
-        let (scale, zero_point) = if method == QuantizationMethod::Symmetric {
-            let abs_max = max_val.abs().max(min_val.abs());
-            let scale = abs_max / ((1 << (bits - 1)) - 1) as f32;
-            (scale, 0)
-        } else {
-            let scale = (max_val - min_val) / ((1 << bits) - 1) as f32;
-            let zero_point = (-min_val / scale).round() as i32;
-            (scale, zero_point)
-        };
-
-        // Create the quantization parameters
-        let params = QuantizationParams {
-            bits,
-            scale,
-            zero_point,
-            min_val,
-            max_val,
-            method,
-            data_type: determine_data_type(bits),
-            channel_scales: None,
-            channel_zero_points: None,
-        };
+        // The operator does not say which values it holds; these stand for 0 to 1.
+        let params = fit_params([0.0, 1.0].into_iter(), bits, method);
 
         Ok(QuantizedMatrixFreeOp {
             shape: (rows, cols),
@@ -136,103 +117,14 @@ where
         bits: u8,
         method: QuantizationMethod,
     ) -> LinalgResult<Self> {
-        // Convert matrix to f32 for quantization
-        let matrix_f32: Array1<f32> = matrix.iter().map(|&x| x.as_()).collect();
-
-        // Get min/max values for quantization parameters
-        let (min_val, max_val) = if method == QuantizationMethod::Symmetric {
-            let max_abs = matrix_f32.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()));
-            (-max_abs, max_abs)
-        } else {
-            let min_val = matrix_f32.iter().fold(f32::INFINITY, |acc, &x| acc.min(x));
-            let max_val = matrix_f32
-                .iter()
-                .fold(f32::NEG_INFINITY, |acc, &x| acc.max(x));
-            (min_val, max_val)
-        };
-
-        // Calculate quantization parameters
-        let (scale, zero_point) = if method == QuantizationMethod::Symmetric {
-            let abs_max = max_val.abs().max(min_val.abs());
-            let scale = abs_max / ((1 << (bits - 1)) - 1) as f32;
-            (scale, 0)
-        } else {
-            let scale = (max_val - min_val) / ((1 << bits) - 1) as f32;
-            let zero_point = (-min_val / scale).round() as i32;
-            (scale, zero_point)
-        };
-
-        // Create the quantization parameters
-        let params = QuantizationParams {
-            bits,
-            scale,
-            zero_point,
-            min_val,
-            max_val,
-            method,
-            data_type: determine_data_type(bits),
-            channel_scales: None,
-            channel_zero_points: None,
-        };
-
-        // Copy the dimensions before we move the matrix
         let shape = matrix.dim();
-
-        // Quantize matrix ahead of time
-        let quantized_data: Vec<i8> = matrix_f32
-            .iter()
-            .map(|&val| {
-                if method == QuantizationMethod::Symmetric {
-                    (val / scale)
-                        .round()
-                        .clamp(-(1 << (bits - 1)) as f32, ((1 << (bits - 1)) - 1) as f32)
-                        as i8
-                } else {
-                    ((val / scale) + zero_point as f32)
-                        .round()
-                        .clamp(0.0, ((1 << bits) - 1) as f32) as i8
-                }
-            })
-            .collect();
-
-        // Create the matrix-vector product function
+        let (quantized, params) = quantize_matrix(matrix, bits, method);
+        let op_params = params.clone();
         let op_fn = move |x: &ArrayView1<F>| -> LinalgResult<Array1<F>> {
-            if x.len() != shape.1 {
-                return Err(LinalgError::ShapeError(format!(
-                    "Input vector has wrong length: expected {}, got {}",
-                    shape.1,
-                    x.len()
-                )));
-            }
-
-            // Convert input to f32
-            let x_f32: Vec<f32> = x.iter().map(|&val| val.as_()).collect();
-
-            // Apply the quantized matrix-vector product
-            let mut result = Array1::zeros(shape.0);
-
-            // Implement matrix-vector product manually
-            for i in 0..shape.0 {
-                let mut sum = 0.0f32;
-                for j in 0..shape.1 {
-                    let q_val = quantized_data[i * shape.1 + j] as f32;
-                    let dequantized = if method == QuantizationMethod::Symmetric {
-                        q_val * scale
-                    } else {
-                        (q_val - zero_point as f32) * scale
-                    };
-                    sum += dequantized * x_f32[j];
-                }
-                result[i] = F::from_f32(sum).unwrap_or(F::zero());
-            }
-
-            Ok(result)
+            let x = x.mapv(|v| v.as_());
+            Ok(simd_quantized_matvec(&quantized, &op_params, &x.view())?.mapv(|v| v.as_()))
         };
-
-        // Determine if the operator is symmetric
-        let symmetric = method == QuantizationMethod::Symmetric
-            && shape.0 == shape.1
-            && ismatrix_symmetric(matrix);
+        let symmetric = method == QuantizationMethod::Symmetric && ismatrix_symmetric(matrix);
 
         Ok(QuantizedMatrixFreeOp {
             shape,
@@ -296,66 +188,19 @@ where
         if blocks.is_empty() {
             return Err(LinalgError::ValueError("Empty blocks vector".to_string()));
         }
+        let total_rows = blocks.iter().map(|b| b.nrows()).sum();
+        let total_cols = blocks.iter().map(|b| b.ncols()).sum();
+        let quantized: Vec<_> = blocks
+            .iter()
+            .map(|block| quantize_matrix(block, bits, method))
+            .collect();
 
-        // Calculate total dimensions
-        let total_rows = blocks.iter().map(|b| b.dim().0).sum();
-        let total_cols = blocks.iter().map(|b| b.dim().1).sum();
-
-        // Quantize each block separately
-        let mut block_data = Vec::new();
-
-        for block in &blocks {
-            // Convert to f32
-            let block_f32: Vec<f32> = block.iter().map(|&x| x.as_()).collect();
-
-            // Get min/max for this block
-            let (min_val, max_val) = if method == QuantizationMethod::Symmetric {
-                let max_abs = block_f32.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()));
-                (-max_abs, max_abs)
-            } else {
-                let min_val = block_f32.iter().fold(f32::INFINITY, |acc, &x| acc.min(x));
-                let max_val = block_f32
-                    .iter()
-                    .fold(f32::NEG_INFINITY, |acc, &x| acc.max(x));
-                (min_val, max_val)
-            };
-
-            // Calculate quantization parameters for this block
-            let (scale, zero_point) = if method == QuantizationMethod::Symmetric {
-                let abs_max = max_val.abs().max(min_val.abs());
-                let scale = abs_max / ((1 << (bits - 1)) - 1) as f32;
-                (scale, 0)
-            } else {
-                let scale = (max_val - min_val) / ((1 << bits) - 1) as f32;
-                let zero_point = (-min_val / scale).round() as i32;
-                (scale, zero_point)
-            };
-
-            // Quantize the block
-            let quantized: Vec<i8> = block_f32
-                .iter()
-                .map(|&val| {
-                    if method == QuantizationMethod::Symmetric {
-                        (val / scale)
-                            .round()
-                            .clamp(-(1 << (bits - 1)) as f32, ((1 << (bits - 1)) - 1) as f32)
-                            as i8
-                    } else {
-                        ((val / scale) + zero_point as f32)
-                            .round()
-                            .clamp(0.0, ((1 << bits) - 1) as f32) as i8
-                    }
-                })
-                .collect();
-
-            // Store the dimensions, quantized data, and quantization parameters
-            block_data.push((block.dim(), quantized, scale, zero_point));
-        }
-
-        // Create a function that applies the block-diagonal matrix
-        let block_data_clone = block_data.clone();
-        let blocks_method = method;
-
+        // Parameters of all blocks together, for information: each has its own.
+        let params = fit_params(
+            blocks.iter().flat_map(|b| b.iter().map(|v| v.as_())),
+            bits,
+            method,
+        );
         let op_fn = move |x: &ArrayView1<F>| -> LinalgResult<Array1<F>> {
             if x.len() != total_cols {
                 return Err(LinalgError::ShapeError(format!(
@@ -364,99 +209,20 @@ where
                     x.len()
                 )));
             }
-
-            // Convert input to f32
-            let x_f32: Vec<f32> = x.iter().map(|&val| val.as_()).collect();
-
-            // Prepare result vector
-            let mut result = Array1::zeros(total_rows);
-
-            // Process each block
-            let mut row_offset = 0;
-            let mut col_offset = 0;
-
-            for (shape, quantized, scale, zero_point) in block_data_clone.iter() {
-                let block_rows = shape.0;
-                let block_cols = shape.1;
-
-                // Apply this block to the corresponding section of the input vector
-                for i in 0..block_rows {
-                    let mut sum = 0.0f32;
-                    for j in 0..block_cols {
-                        let x_idx = col_offset + j;
-                        if x_idx < x_f32.len() {
-                            let q_val = quantized[i * block_cols + j] as f32;
-                            let dequantized = if blocks_method == QuantizationMethod::Symmetric {
-                                q_val * (*scale)
-                            } else {
-                                (q_val - (*zero_point) as f32) * (*scale)
-                            };
-                            sum += dequantized * x_f32[x_idx];
-                        }
-                    }
-
-                    let result_idx = row_offset + i;
-                    if result_idx < result.len() {
-                        result[result_idx] = F::from_f32(sum).unwrap_or(F::zero());
-                    }
-                }
-
-                row_offset += block_rows;
-                col_offset += block_cols;
+            let x = x.mapv(|v| v.as_());
+            let mut result = Vec::with_capacity(total_rows);
+            let mut start = 0;
+            for (block, block_params) in &quantized {
+                let end = start + block.ncols();
+                let part = x.slice(scirs2_core::ndarray::s![start..end]);
+                let y = simd_quantized_matvec(block, block_params, &part)?;
+                result.extend(y.iter().map(|v| -> F { v.as_() }));
+                start = end;
             }
-
-            Ok(result)
+            Ok(Array1::from_vec(result))
         };
-
-        // Calculate global min/max values for our parameters
-        let global_min_val = block_data
-            .iter()
-            .map(|(_, _, scale, zero_point)| {
-                if method == QuantizationMethod::Symmetric {
-                    -(*scale) * ((1 << (bits - 1)) - 1) as f32
-                } else {
-                    -(*zero_point) as f32 * (*scale)
-                }
-            })
-            .fold(f32::INFINITY, |a, b| a.min(b));
-
-        let global_max_val = block_data
-            .iter()
-            .map(|(_, _, scale_, _)| {
-                if method == QuantizationMethod::Symmetric {
-                    (*scale_) * ((1 << (bits - 1)) - 1) as f32
-                } else {
-                    (*scale_) * ((1 << bits) - 1) as f32
-                }
-            })
-            .fold(f32::NEG_INFINITY, |a, b| a.max(b));
-
-        // Create the quantization parameters
-        let (scale, zero_point) = if method == QuantizationMethod::Symmetric {
-            let abs_max = global_max_val.abs().max(global_min_val.abs());
-            let scale = abs_max / ((1 << (bits - 1)) - 1) as f32;
-            (scale, 0)
-        } else {
-            let scale = (global_max_val - global_min_val) / ((1 << bits) - 1) as f32;
-            let zero_point = (-global_min_val / scale).round() as i32;
-            (scale, zero_point)
-        };
-
-        let params = QuantizationParams {
-            bits,
-            scale,
-            zero_point,
-            min_val: global_min_val,
-            max_val: global_max_val,
-            method,
-            data_type: determine_data_type(bits),
-            channel_scales: None,
-            channel_zero_points: None,
-        };
-
-        // Check if all blocks are square and the operator could be symmetric
-        let all_square = blocks.iter().all(|b| b.dim().0 == b.dim().1);
-        let symmetric = method == QuantizationMethod::Symmetric && all_square;
+        let symmetric =
+            method == QuantizationMethod::Symmetric && blocks.iter().all(ismatrix_symmetric);
 
         Ok(QuantizedMatrixFreeOp {
             shape: (total_rows, total_cols),
@@ -507,54 +273,20 @@ where
             }
         }
 
-        // Convert values to f32 for quantization
-        let values_f32: Vec<f32> = values.iter().map(|&val| val.as_()).collect();
+        let (quantized, params) = quantize_vector(values, bits, method);
+        // Elements at the same place are added; a matrix is symmetric if the
+        // sums are.
+        let mut elements: HashMap<(usize, usize), F> = HashMap::with_capacity(indices.len());
+        for (&place, &value) in indices.iter().zip(values) {
+            *elements.entry(place).or_insert_with(F::zero) += value;
+        }
+        let symmetric = rows == cols
+            && method == QuantizationMethod::Symmetric
+            && elements.iter().all(|(&(i, j), &value)| {
+                value == elements.get(&(j, i)).copied().unwrap_or_else(F::zero)
+            });
 
-        // Get min/max values for quantization parameters
-        let (min_val, max_val) = if method == QuantizationMethod::Symmetric {
-            let max_abs = values_f32.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()));
-            (-max_abs, max_abs)
-        } else {
-            let min_val = values_f32.iter().fold(f32::INFINITY, |acc, &x| acc.min(x));
-            let max_val = values_f32
-                .iter()
-                .fold(f32::NEG_INFINITY, |acc, &x| acc.max(x));
-            (min_val, max_val)
-        };
-
-        // Calculate quantization parameters
-        let (scale, zero_point) = if method == QuantizationMethod::Symmetric {
-            let abs_max = max_val.abs().max(min_val.abs());
-            let scale = abs_max / ((1 << (bits - 1)) - 1) as f32;
-            (scale, 0)
-        } else {
-            let scale = (max_val - min_val) / ((1 << bits) - 1) as f32;
-            let zero_point = (-min_val / scale).round() as i32;
-            (scale, zero_point)
-        };
-
-        // Quantize the values
-        let quantized_data: Vec<i8> = values_f32
-            .iter()
-            .map(|&val| {
-                if method == QuantizationMethod::Symmetric {
-                    (val / scale)
-                        .round()
-                        .clamp(-(1 << (bits - 1)) as f32, ((1 << (bits - 1)) - 1) as f32)
-                        as i8
-                } else {
-                    ((val / scale) + zero_point as f32)
-                        .round()
-                        .clamp(0.0, ((1 << bits) - 1) as f32) as i8
-                }
-            })
-            .collect();
-
-        // Create a copy of indices for the closure
-        let indices_owned = indices.clone();
-        let sparse_method = method;
-
-        // Create a function that applies the sparse matrix
+        let op_params = params.clone();
         let op_fn = move |x: &ArrayView1<F>| -> LinalgResult<Array1<F>> {
             if x.len() != cols {
                 return Err(LinalgError::ShapeError(format!(
@@ -563,49 +295,14 @@ where
                     x.len()
                 )));
             }
-
-            // Convert input to f32
-            let x_f32: Vec<f32> = x.iter().map(|&val| val.as_()).collect();
-
-            // Prepare result vector
-            let mut result = Array1::zeros(rows);
-
-            // Apply the sparse matrix
-            for (idx, &(i, j)) in indices_owned.iter().enumerate() {
-                if idx < quantized_data.len() {
-                    let q_val = quantized_data[idx] as f32;
-                    let dequantized = if sparse_method == QuantizationMethod::Symmetric {
-                        q_val * scale
-                    } else {
-                        (q_val - zero_point as f32) * scale
-                    };
-
-                    result[i] += F::from_f32(dequantized * x_f32[j]).unwrap_or(F::zero());
-                }
+            let mut result = Array1::<f32>::zeros(rows);
+            let values = dequantize_vector(&quantized, &op_params);
+            for (&(i, j), value) in indices.iter().zip(&values) {
+                let xj: f32 = x[j].as_();
+                result[i] += value * xj;
             }
-
-            Ok(result)
+            Ok(result.mapv(|v| v.as_()))
         };
-
-        // Create quantization parameters
-        let params = QuantizationParams {
-            bits,
-            scale,
-            zero_point,
-            min_val,
-            max_val,
-            method,
-            data_type: determine_data_type(bits),
-            channel_scales: None,
-            channel_zero_points: None,
-        };
-
-        // Check if the matrix could be symmetric
-        let symmetric = rows == cols
-            && method == QuantizationMethod::Symmetric
-            && indices
-                .iter()
-                .all(|&(i, j)| i == j || indices.contains(&(j, i)));
 
         Ok(QuantizedMatrixFreeOp {
             shape: (rows, cols),
@@ -638,9 +335,12 @@ where
         bits: u8,
         method: QuantizationMethod,
     ) -> LinalgResult<Self> {
-        // Validate bands
-        for &(offset, ref band) in &bands {
-            let expected_len = n - offset.unsigned_abs();
+        for (offset, band) in &bands {
+            let expected_len = n.checked_sub(offset.unsigned_abs()).ok_or_else(|| {
+                LinalgError::ShapeError(format!(
+                    "Band with offset {offset} lies outside of a matrix of order {n}"
+                ))
+            })?;
             if band.len() != expected_len {
                 return Err(LinalgError::ShapeError(format!(
                     "Band with offset {} should have length {}, got {}",
@@ -650,162 +350,50 @@ where
                 )));
             }
         }
-
-        // Quantize each band
-        let mut band_data = Vec::new();
-
-        for (offset, band) in &bands {
-            // Convert to f32
-            let band_f32: Vec<f32> = band.iter().map(|&x| x.as_()).collect();
-
-            // Get min/max for this band
-            let (min_val, max_val) = if method == QuantizationMethod::Symmetric {
-                let max_abs = band_f32.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()));
-                (-max_abs, max_abs)
-            } else {
-                let min_val = band_f32.iter().fold(f32::INFINITY, |acc, &x| acc.min(x));
-                let max_val = band_f32
+        let quantized: Vec<_> = bands
+            .iter()
+            .map(|(offset, band)| {
+                let (codes, band_params) = quantize_vector(band, bits, method);
+                (*offset, codes, band_params)
+            })
+            .collect();
+        // Parameters of all bands together, for information: each has its own.
+        let params = fit_params(
+            bands.iter().flat_map(|(_, b)| b.iter().map(|v| v.as_())),
+            bits,
+            method,
+        );
+        let symmetric = method == QuantizationMethod::Symmetric
+            && bands.iter().all(|(offset, band)| {
+                let zero = band.iter().all(|v| v.is_zero());
+                zero || bands
                     .iter()
-                    .fold(f32::NEG_INFINITY, |acc, &x| acc.max(x));
-                (min_val, max_val)
-            };
-
-            // Calculate quantization parameters for this band
-            let (scale, zero_point) = if method == QuantizationMethod::Symmetric {
-                let abs_max = max_val.abs().max(min_val.abs());
-                let scale = abs_max / ((1 << (bits - 1)) - 1) as f32;
-                (scale, 0)
-            } else {
-                let scale = (max_val - min_val) / ((1 << bits) - 1) as f32;
-                let zero_point = (-min_val / scale).round() as i32;
-                (scale, zero_point)
-            };
-
-            // Quantize the band
-            let quantized: Vec<i8> = band_f32
-                .iter()
-                .map(|&val| {
-                    if method == QuantizationMethod::Symmetric {
-                        (val / scale)
-                            .round()
-                            .clamp(-(1 << (bits - 1)) as f32, ((1 << (bits - 1)) - 1) as f32)
-                            as i8
-                    } else {
-                        ((val / scale) + zero_point as f32)
-                            .round()
-                            .clamp(0.0, ((1 << bits) - 1) as f32) as i8
-                    }
-                })
-                .collect();
-
-            // Store the offset, quantized data, and quantization parameters
-            band_data.push((*offset, quantized, scale, zero_point));
-        }
-
-        // Create a function that applies the banded matrix
-        let band_data_clone = band_data.clone();
-        let banded_method = method;
+                    .any(|(other, mirrored)| *other == -*offset && mirrored == band)
+            });
 
         let op_fn = move |x: &ArrayView1<F>| -> LinalgResult<Array1<F>> {
             if x.len() != n {
                 return Err(LinalgError::ShapeError(format!(
-                    "Expected vector of length {}, got {}",
+                    "Input vector has wrong length: expected {}, got {}",
                     n,
                     x.len()
                 )));
             }
-
-            // Convert input to f32
-            let x_f32: Vec<f32> = x.iter().map(|&val| val.as_()).collect();
-
-            // Prepare result vector
-            let mut result = Array1::zeros(n);
-
-            // Apply each band
-            for (offset, quantized, scale, zero_point) in &band_data_clone {
-                let band_len = quantized.len();
-
-                if *offset >= 0 {
-                    // Super-diagonal or main diagonal
-                    let offset_usize = *offset as usize;
-                    for i in 0..band_len {
-                        if i < n && (i + offset_usize) < n {
-                            let q_val = quantized[i] as f32;
-                            let dequantized = if banded_method == QuantizationMethod::Symmetric {
-                                q_val * (*scale)
-                            } else {
-                                (q_val - (*zero_point) as f32) * (*scale)
-                            };
-
-                            result[i] += F::from_f32(dequantized * x_f32[i + offset_usize])
-                                .unwrap_or(F::zero());
-                        }
-                    }
+            let mut result = Array1::<f32>::zeros(n);
+            for (offset, codes, band_params) in &quantized {
+                let (down, right) = if *offset >= 0 {
+                    (0, offset.unsigned_abs())
                 } else {
-                    // Sub-diagonal
-                    let offset_usize = (-*offset) as usize;
-                    for i in 0..band_len {
-                        if (i + offset_usize) < n && i < n {
-                            let q_val = quantized[i] as f32;
-                            let dequantized = if banded_method == QuantizationMethod::Symmetric {
-                                q_val * (*scale)
-                            } else {
-                                (q_val - (*zero_point) as f32) * (*scale)
-                            };
-
-                            result[i + offset_usize] +=
-                                F::from_f32(dequantized * x_f32[i]).unwrap_or(F::zero());
-                        }
-                    }
+                    (offset.unsigned_abs(), 0)
+                };
+                let band = dequantize_vector(codes, band_params);
+                for (i, value) in band.iter().enumerate() {
+                    let xj: f32 = x[i + right].as_();
+                    result[i + down] += value * xj;
                 }
             }
-
-            Ok(result)
+            Ok(result.mapv(|v| v.as_()))
         };
-
-        // Calculate global min/max values for our parameters
-        let global_min_val = band_data
-            .iter()
-            .map(|(_, _, scale, zero_point)| {
-                if method == QuantizationMethod::Symmetric {
-                    -(*scale) * ((1 << (bits - 1)) - 1) as f32
-                } else {
-                    -(*zero_point) as f32 * (*scale)
-                }
-            })
-            .fold(f32::INFINITY, |a, b| a.min(b));
-
-        let global_max_val = band_data
-            .iter()
-            .map(|(_, _, scale_, _)| {
-                if method == QuantizationMethod::Symmetric {
-                    (*scale_) * ((1 << (bits - 1)) - 1) as f32
-                } else {
-                    (*scale_) * ((1 << bits) - 1) as f32
-                }
-            })
-            .fold(f32::NEG_INFINITY, |a, b| a.max(b));
-
-        // Create the quantization parameters
-        let params = QuantizationParams {
-            bits,
-            scale: 1.0, // These are placeholder values since we store per-band parameters
-            zero_point: 0,
-            min_val: global_min_val,
-            max_val: global_max_val,
-            method,
-            data_type: determine_data_type(bits),
-            channel_scales: None,
-            channel_zero_points: None,
-        };
-
-        // Check if the matrix could be symmetric
-        let symmetric = method == QuantizationMethod::Symmetric
-            && band_data.iter().all(|(offset, _, _, _)| {
-                // For a symmetric banded matrix, if there's a band at offset k,
-                // there must also be a band at offset -k
-                *offset == 0 || band_data.iter().any(|(o, _, _, _)| *o == -*offset)
-            });
 
         Ok(QuantizedMatrixFreeOp {
             shape: (n, n),

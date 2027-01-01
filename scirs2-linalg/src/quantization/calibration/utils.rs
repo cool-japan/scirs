@@ -4,6 +4,7 @@
 //! calibration methods including min/max finding, histograms, KL divergence
 //! optimization, and parameter creation.
 
+use super::super::types::affine_zero_point;
 use super::super::{QuantizationMethod, QuantizationParams};
 use crate::error::LinalgResult;
 use scirs2_core::ndarray::{ArrayView1, ArrayView2};
@@ -548,7 +549,7 @@ where
             let dequantized = matrix_f32.mapv(|x| {
                 let quantized = ((x / scale) + zero_point as f32)
                     .round()
-                    .clamp(0.0, ((1 << bits) - 1) as f32);
+                    .clamp(-(1 << (bits - 1)) as f32, ((1 << (bits - 1)) - 1) as f32);
                 (quantized - zero_point as f32) * scale
             });
 
@@ -638,7 +639,7 @@ where
             let dequantized = vector_f32.mapv(|x| {
                 let quantized = ((x / scale) + zero_point as f32)
                     .round()
-                    .clamp(0.0, ((1 << bits) - 1) as f32);
+                    .clamp(-(1 << (bits - 1)) as f32, ((1 << (bits - 1)) - 1) as f32);
                 (quantized - zero_point as f32) * scale
             });
 
@@ -671,7 +672,7 @@ pub fn create_params_from_range(
     } else {
         let method = QuantizationMethod::Affine;
         let scale = (max_val - min_val) / ((1 << bits) - 1) as f32;
-        let zero_point = (-min_val / scale).round() as i32;
+        let zero_point = affine_zero_point(min_val, scale, bits);
         (method, scale, zero_point)
     };
 
@@ -745,6 +746,10 @@ mod tests {
         let params = create_params_from_range(8, 1.0, 9.0, false).expect("Operation failed");
         assert_eq!(params.method, QuantizationMethod::Affine);
         assert_relative_eq!(params.scale, 8.0 / 255.0, epsilon = 1e-6);
-        assert_eq!(params.zero_point, (-1.0 / params.scale).round() as i32);
+        // The smallest value has the code -128.
+        assert_eq!(
+            params.zero_point,
+            (-1.0 / params.scale).round() as i32 - 128
+        );
     }
 }

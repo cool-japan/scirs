@@ -6,7 +6,7 @@
 use half::{bf16, f16};
 use scirs2_core::ndarray::{Array1, Array2};
 
-use super::types::QuantizedDataType;
+use super::types::{unpack, QuantizedDataType};
 
 /// A matrix with quantized values
 #[derive(Debug, Clone)]
@@ -24,7 +24,8 @@ pub struct QuantizedMatrix {
 /// Storage for quantized 2D data (matrices) in different formats
 #[derive(Debug, Clone)]
 pub enum QuantizedData2D {
-    /// 8-bit integer storage
+    /// 8-bit integer storage. Codes with four bits are packed in every row by
+    /// themselves, two in a byte, the first one in the upper half.
     Int8(Array2<i8>),
     /// 16-bit float storage (IEEE 754 half-precision)
     Float16(Array2<f16>),
@@ -122,39 +123,11 @@ impl QuantizedMatrix {
     pub fn get_i8(&self, row: usize, col: usize) -> i8 {
         match &self.data {
             QuantizedData2D::Int8(arr) => {
+                let packed = |signed| unpack(|byte| arr[[row, byte]], col, signed);
                 match self.data_type {
-                    QuantizedDataType::Int8 => arr[[row, col]],
-                    QuantizedDataType::Int4 => {
-                        let idx = row * self.shape.1 + col;
-                        let byte_idx = idx / 2;
-                        let nibble_idx = idx % 2;
-                        let byte = arr.as_slice().expect("Operation failed")[byte_idx];
-
-                        if nibble_idx == 0 {
-                            // Upper 4 bits
-                            byte >> 4
-                        } else {
-                            // Lower 4 bits
-                            byte & 0x0F
-                        }
-                    }
-                    QuantizedDataType::UInt4 => {
-                        let idx = row * self.shape.1 + col;
-                        let byte_idx = idx / 2;
-                        let nibble_idx = idx % 2;
-                        let byte = arr.as_slice().expect("Operation failed")[byte_idx];
-
-                        if nibble_idx == 0 {
-                            // Upper 4 bits
-                            (byte >> 4) & 0x0F
-                        } else {
-                            // Lower 4 bits
-                            byte & 0x0F
-                        }
-                    }
-                    _ => unreachable!(
-                        "Invalid quantization type for Int8 storage: expected Int8, Int4, or UInt4"
-                    ),
+                    QuantizedDataType::Int4 => packed(true),
+                    QuantizedDataType::UInt4 => packed(false),
+                    _ => arr[[row, col]],
                 }
             }
             _ => unreachable!("Cannot get i8 value from floating-point quantized matrix"),

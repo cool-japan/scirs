@@ -27,10 +27,9 @@
 //! // Dequantize back to floating point
 //! let a_dequantized = dequantize_matrix(&quantized, &params);
 //!
-//! // Check the error exists but is bounded
+//! // Check that the error is bounded
 //! let max_error = (&a - &a_dequantized).mapv(|x| x.abs()).fold(0.0_f32, |acc, &b| acc.max(b));
-//! assert!(max_error > 0.0); // There should be some quantization error
-//! assert!(max_error < 10.0); // But it should be bounded
+//! assert!(max_error < 0.021); // One step is 5.1 / 255
 //! ```
 //!
 //! Quantized matrix multiplication:
@@ -54,7 +53,7 @@
 //!
 //! // Check the error is acceptable
 //! let rel_error = (&c - &c_q).mapv(|x| x.abs()).sum() / c.sum();
-//! assert!(rel_error < 0.1); // Relative error should be small
+//! assert!(rel_error < 0.01); // Relative error should be small
 //! ```
 
 // Core type definitions
