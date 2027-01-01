@@ -22,10 +22,37 @@ Results change wherever the old ones were wrong. SciPy 1.18, NumPy, mpmath and a
 - **scirs2-stats**, quantiles: all nine methods agree with NumPy; the SIMD selection and sorting returned wrong values
 - **scirs2-stats**, distributions: Poisson, multinomial, truncated exponential, gamma and beta, Tweedie, Dirichlet, multivariate t, Wishart and its inverse, von Mises (`mu` is kept as given), wrapped Cauchy, geometric, Student t near the centre, binomial, negative binomial, and entropies or means of normal, beta, gamma and inverse Gaussian
 - **scirs2-stats**, `kde`: weights count in the likelihoods, bad weights are an error, and quantiles in the tails are not cut off
+- **scirs2-stats**: stable distributions (density, distribution function, sampling), tails of the generalized Pareto, the binomial median, and the bandwidths of Sheather-Jones and of cross-validation with kernels that are not Gaussian
+- **scirs2-special**: `ker` and `kei` are NaN for negative arguments; Mathieu, ellipsoidal harmonic and `itj0y0` functions, `sici` and `shichi` for arguments up to zero, `jnp_zeros`, `hyperu` at zero
+- **scirs2-sparse**: CGS, BiCG, BiCGSTAB, GMRES, QMR, GCROT and MINRES converge; `eigs`, `eigsh` and `svds` return the values that were asked for. An unknown `which` is an error, and so are complex eigenvalues in `eigs` (see `eigs_complex`)
+- **scirs2-linalg**: products of HSS and quantized matrices (`zero_point` refers to the signed codes), and `matrix_ode_solve`
+- **scirs2-fft**: length of `irfft`; `norm` and `axes` of `rfft2` and `irfft2`; `fht`, `ifht` and `fhtoffset` as in SciPy; orthonormal DST-III, `dctn`, `dstn`, types V to VIII. `frft` keeps the energy: order 1 is `fft` divided by √n. The distributed Neighbor and Hybrid patterns are an error
+- **scirs2-interpolate**: natural neighbours (Sibson and Laplace). Outside the hull the nearest value is returned; duplicate points and NaN are errors
+- **scirs2-optimize**: every method of `minimize_constrained`, `LBFGSB`, `SR1`, `TrustKrylov`, and bounds. Inequalities are ≥ 0 in `InteriorPoint` and `AugmentedLagrangian` too, as documented; they were reversed
+- **scirs2-integrate**, ODE and DAE: all methods end at `t_end`, also backwards, and a NaN is not a success. DAE of index 1 to 3 work; inconsistent start values are an error
+- **scirs2-integrate**, PDE and BVP: the method of lines solves u_t + v·∇u = D Δu + f, so **the sign of the advection changes**; Neumann and Robin derivatives are along the axis. `solve_bvp` uses Newton's method with error control; `ADI2D`, `CrankNicolson1D`, spectral methods
+- **scirs2-integrate**, quadrature: `quad`, `quad_vec`, `romberg`, and the Lebedev rules, whose `degree` is the true one. `quad` evaluates up to 10 000 times by default
+- **scirs2-signal**: `convolve2d`, parallel filters (equal to the serial ones), filter banks, inverse constant-Q transform, deconvolution, TV, NLM and Wiener denoising, Kalman filters, fractional delays, demodulation, `czt_points`, `ShortTimeFft` (as in SciPy), `phase_vocoder`, high-resolution spectra and signal features. AR and MA polynomials start with 1, and `estimate_arma` is exact maximum likelihood. Identification methods that invented their results (neural networks, reinforcement learning, NARX and others) are an error
+- **scirs2-ndimage**: `Reflect` and `Mirror` mean what they mean in SciPy; `label`, `binary_fill_holes`, `sobel` and `prewitt` (signs), percentile filters, chunked filters
+- **scirs2-ndimage**, **scirs2-transform**, **scirs2-wasm**: wavelet transforms can be inverted. Number, sign and order of the coefficients change, so stored coefficients do not fit the new inverses
+- **scirs2-vision**: RANSAC, SURF (`hessian_threshold` has another meaning), uniform LBP, Otsu, the threshold of ORB. `MatcherParams::max_distance` is 64 bits by default
+- **scirs2-cluster**: linkage as in SciPy; Ward, centroid and median need Euclidean distances. The quantum variants are simulated in full, up to 16 qubits
+- **scirs2-spatial**: `procrustes`, `HalfspaceIntersection` (`faces` has one polygon for each facet), `SphericalVoronoi`, and Boolean operations of polygons
+- **scirs2-metrics**: Wasserstein distances; Kullback-Leibler divergences are infinite where the definition says so
+- **scirs2-text**: `set_max_features` limits the features
 
 ### Added
 - **scirs2-stats**: `mann_whitney_u_exact`, `shapiro_wilk_with_scores` with `NormalScores::Exact`, `Uniform::new_closed`
 - **scirs2-io**: `FitsWriter::write_image_2d_with_header`
+- **scirs2-stats**: `sf` and `ppf` of `StableDistribution`
+- **scirs2-special**: `h1vp_complex`, `h2vp_complex`
+- **scirs2-sparse**: `eigs_complex`
+- **scirs2-fft**: `mdct_overlap_add`
+- **scirs2-transform**: `reconstruct2`, `waverec2`, `reconstruct3`; **scirs2-wasm**: `idwt_2d`
+- **scirs2-spatial**: `polygon_boolean` with `BooleanOperation`
+
+### Removed
+- **scirs2-signal**: the duplicate `legacy` module of `sysid_enhanced`
 
 ### Performance
 - **scirs2-sparse**: `CsrMatrix<f64>::dot` checks the bounds once for each row; the results are the same bit for bit
