@@ -7,7 +7,6 @@
 
 use crate::error::{SignalError, SignalResult};
 use crate::lombscargle_enhanced::WindowType;
-use crate::stft::{ShortTimeFft, StftConfig};
 use scirs2_core::numeric::Complex64;
 use scirs2_core::numeric::{Float, NumCast};
 use std::f64::consts::PI;
@@ -93,21 +92,15 @@ pub fn phase_vocoder<T>(signal: &[T], config: &PhaseVocoderConfig) -> SignalResu
 where
     T: Float + NumCast + Debug,
 {
-    // Validate input
     if signal.is_empty() {
-        return Err(SignalError::ValueError(
-            "Input _signal is empty".to_string(),
-        ));
+        return Err(SignalError::ValueError("Input signal is empty".to_string()));
     }
-
-    if config.time_stretch <= 0.0 {
+    if !(config.time_stretch > 0.0 && config.time_stretch.is_finite()) {
         return Err(SignalError::ValueError(
             "Time stretch factor must be positive".to_string(),
         ));
     }
-
-    // Convert input to f64
-    let signal_f64: Vec<f64> = signal
+    let x: Vec<f64> = signal
         .iter()
         .map(|&val| {
             NumCast::from(val).ok_or_else(|| {
@@ -115,496 +108,252 @@ where
             })
         })
         .collect::<SignalResult<Vec<_>>>()?;
-
-    // Apply pitch shift directly if no time stretch is needed
-    if ((config.time_stretch - 1.0) as f64).abs() < 1e-6 && config.pitch_shift.is_some() {
-        return pitch_shift(&signal_f64, config);
-    }
-
-    // Calculate hop sizes
-    let analysis_hop = config.hop_size;
-    let synthesis_hop = (analysis_hop as f64 / config.time_stretch).round() as usize;
-
-    if synthesis_hop == 0 {
-        return Err(SignalError::ValueError(
-            "Time stretch factor too large for given hop size".to_string(),
-        ));
-    }
-
-    // Create STFT processor
-    // Create window function
-    let window = create_window(&config.window, config.window_size)?;
-
-    // Create STFT configuration
-    let stft_config = StftConfig {
-        mfft: Some(config.window_size),
-        ..Default::default()
+    let frames = Frames::new(config)?;
+    let length = (x.len() as f64 * config.time_stretch).round() as usize;
+    let Some(semitones) = config.pitch_shift else {
+        return frames.stretch(&x, config.time_stretch, length);
     };
-
-    let stft = ShortTimeFft::new(
-        &window,
-        analysis_hop,
-        config.window_size as f64, // Use window size as sampling rate (will be normalized)
-        Some(stft_config),
-    )?;
-
-    // Compute STFT
-    let stft_frames = stft.stft(&signal_f64)?;
-    let num_frames = stft_frames.shape()[0];
-    let fft_size = stft_frames.shape()[1];
-
-    // Process each frame
-    let mut output_frames = Vec::new();
-    let mut phase_accumulation = vec![0.0; fft_size];
-    let mut prev_phase = vec![0.0; fft_size];
-
-    // Compute expected phase advance per hop for each bin
-    let bin_frequencies = (0..fft_size)
-        .map(|k| 2.0 * PI * k as f64 / config.window_size as f64 * analysis_hop as f64)
-        .collect::<Vec<_>>();
-
-    for frame_idx in 0..num_frames {
-        // Skip the first frame for phase processing
-        if frame_idx > 0 {
-            let mut new_frame = vec![Complex64::new(0.0, 0.0); fft_size];
-
-            for k in 0..fft_size {
-                // Get magnitude and phase of current frame
-                let magnitude = stft_frames[[frame_idx, k]].norm();
-                let phase = stft_frames[[frame_idx, k]].arg();
-
-                // Calculate phase difference between frames
-                let mut phase_diff = phase - prev_phase[k];
-
-                // Unwrap phase difference to [-PI, PI]
-                while phase_diff > PI {
-                    phase_diff -= 2.0 * PI;
-                }
-                while phase_diff < -PI {
-                    phase_diff += 2.0 * PI;
-                }
-
-                // Calculate deviation from expected phase advance
-                let deviation = phase_diff - bin_frequencies[k];
-
-                // Calculate the true frequency of this bin
-                let true_freq = bin_frequencies[k] + deviation / analysis_hop as f64;
-
-                // Accumulate the phase for synthesis
-                phase_accumulation[k] += true_freq * synthesis_hop as f64;
-
-                // Create the new frame with adjusted phase
-                new_frame[k] = Complex64::from_polar(magnitude, phase_accumulation[k]);
-            }
-
-            // Apply phase locking if enabled
-            if config.phase_locking {
-                new_frame = apply_phase_locking(new_frame);
-            }
-
-            output_frames.push(new_frame);
-        } else {
-            // First frame is copied directly
-            let mut first_frame = vec![Complex64::new(0.0, 0.0); fft_size];
-            for k in 0..fft_size {
-                first_frame[k] = stft_frames[[frame_idx, k]];
-            }
-            output_frames.push(first_frame);
-
-            // Initialize phase accumulation
-            for k in 0..fft_size {
-                phase_accumulation[k] = stft_frames[[frame_idx, k]].arg();
-            }
-        }
-
-        // Save current phase for next iteration
-        for k in 0..fft_size {
-            prev_phase[k] = stft_frames[[frame_idx, k]].arg();
-        }
+    let factor = 2.0_f64.powf(semitones / 12.0);
+    if !(factor > 0.0 && factor.is_finite()) {
+        return Err(SignalError::ValueError(format!(
+            "Invalid pitch shift of {semitones} semitones"
+        )));
     }
-
-    // Synthesize the output _signal
-    let mut overlap_add = vec![0.0; (output_frames.len() + 1) * synthesis_hop + config.window_size];
-
-    for (i, frame) in output_frames.iter().enumerate() {
-        // Perform IFFT
-        let ifft_result = compute_ifft(frame)?;
-
-        // Apply window again (for better reconstruction)
-        let window = create_window(&config.window, config.window_size)?;
-        let windowed: Vec<f64> = ifft_result
-            .iter()
-            .zip(window.iter())
-            .map(|(&x, &w)| x * w)
-            .collect();
-
-        // Overlap-add with bounds checking to avoid index out of bounds
-        let start_idx = i * synthesis_hop;
-        for j in 0..config.window_size {
-            // Make sure we don't go out of bounds for both source and destination
-            if start_idx + j < overlap_add.len() && j < windowed.len() {
-                overlap_add[start_idx + j] += windowed[j];
-            }
-        }
-    }
-
-    // Extract the actual output _signal (remove padding)
-    let output_length =
-        ((num_frames as f64) * (synthesis_hop as f64) / (analysis_hop as f64)) as usize;
-    let output_signal: Vec<f64> = overlap_add
-        .iter()
-        .take(output_length + config.window_size)
-        .copied()
-        .collect();
-
-    // Apply pitch shifting if requested
-    if let Some(pitch_shift_semitones) = config.pitch_shift {
-        // If we're going to pitch shift, we need to adjust the time stretch
-        // to compensate for the pitch shifting effect
-        let mut pitch_shift_config = config.clone();
-        pitch_shift_config.time_stretch = 1.0; // We've already time stretched
-        pitch_shift_config.pitch_shift = Some(pitch_shift_semitones);
-        return pitch_shift(&output_signal, &pitch_shift_config);
-    }
-
-    Ok(output_signal)
-}
-
-/// Pitch shift a signal using the phase vocoder
-///
-/// # Arguments
-///
-/// * `signal` - Input signal
-/// * `config` - Phase vocoder configuration
-///
-/// # Returns
-///
-/// * Pitch-shifted signal
-#[allow(dead_code)]
-fn pitch_shift<T>(signal: &[T], config: &PhaseVocoderConfig) -> SignalResult<Vec<f64>>
-where
-    T: Float + NumCast + Debug,
-{
-    // Validate input
-    if signal.is_empty() {
-        return Err(SignalError::ValueError(
-            "Input _signal is empty".to_string(),
-        ));
-    }
-
-    let pitch_shift_semitones = match config.pitch_shift {
-        Some(val) => val,
-        None => {
-            return Ok(signal
-                .iter()
-                .map(|&x| NumCast::from(x).unwrap_or(0.0))
-                .collect())
-        }
-    };
-
-    // Calculate pitch shift factor
-    let pitch_factor = 2.0_f64.powf(pitch_shift_semitones / 12.0);
-
-    // Convert input to f64
-    let signal_f64: Vec<f64> = signal
-        .iter()
-        .map(|&val| {
-            NumCast::from(val).ok_or_else(|| {
-                SignalError::ValueError(format!("Could not convert {:?} to f64", val))
-            })
-        })
-        .collect::<SignalResult<Vec<_>>>()?;
-
-    // Time stretch by the reciprocal of the pitch factor
-    let time_stretch_config = PhaseVocoderConfig {
-        time_stretch: 1.0 / pitch_factor,
-        pitch_shift: None, // We'll do pitch shifting by resampling
-        ..config.clone()
-    };
-
-    // Apply time stretching
-    let time_stretched = phase_vocoder(&signal_f64, &time_stretch_config)?;
-
-    // Now resample to get the pitch shift
-    let output = resample(&time_stretched, pitch_factor)?;
-
-    // If formant preservation is requested, we need an additional step
+    // Reading a signal faster shifts its frequencies and shortens it
+    let longer = (length as f64 * factor).ceil() as usize + 1;
+    let stretched = frames.stretch(&x, config.time_stretch * factor, longer)?;
+    let shifted = read_faster(&stretched, factor, length);
     if config.preserve_formants {
-        return preserve_formants(&output, pitch_factor, config);
+        let original = frames.stretch(&x, config.time_stretch, length)?;
+        return frames.with_envelope_of(&shifted, &original);
     }
-
-    Ok(output)
+    Ok(shifted)
 }
 
-/// Resample a signal by a given factor
-///
-/// # Arguments
-///
-/// * `signal` - Input signal
-/// * `factor` - Resampling factor (>1.0 upsamples, <1.0 downsamples)
-///
-/// # Returns
-///
-/// * Resampled signal
-#[allow(dead_code)]
-fn resample(signal: &[f64], factor: f64) -> SignalResult<Vec<f64>> {
-    if signal.is_empty() {
-        return Err(SignalError::ValueError(
-            "Input _signal is empty".to_string(),
-        ));
-    }
-
-    if factor <= 0.0 {
-        return Err(SignalError::ValueError(
-            "Resampling factor must be positive".to_string(),
-        ));
-    }
-
-    let signal_len = signal.len();
-    let new_n = (signal_len as f64 * factor).round() as usize;
-
-    if new_n == 0 {
-        return Err(SignalError::ValueError(
-            "Resampling factor too small for given _signal".to_string(),
-        ));
-    }
-
-    let mut output = vec![0.0; new_n];
-
-    // Simple linear interpolation resampling
-    output.iter_mut().enumerate().for_each(|(i, out)| {
-        let pos = i as f64 / factor;
-        let idx = pos.floor() as usize;
-        let frac = pos - idx as f64;
-
-        if idx + 1 < signal_len {
-            *out = signal[idx] * (1.0 - frac) + signal[idx + 1] * frac;
-        } else if idx < signal_len {
-            *out = signal[idx];
-        }
-    });
-
-    Ok(output)
+/// Short-time spectra around given samples and their overlap-add
+struct Frames {
+    window: Vec<f64>,
+    hop: usize,
+    phase_locking: bool,
 }
 
-/// Preserve formants during pitch shifting
-///
-/// # Arguments
-///
-/// * `signal` - Input signal
-/// * `pitch_factor` - Pitch shift factor
-/// * `config` - Phase vocoder configuration
-///
-/// # Returns
-///
-/// * Signal with preserved formants
-#[allow(dead_code)]
-fn preserve_formants(
-    signal: &[f64],
-    pitch_factor: f64,
-    config: &PhaseVocoderConfig,
-) -> SignalResult<Vec<f64>> {
-    // For formant preservation, we need to:
-    // 1. Compute the spectral envelope of the original signal
-    // 2. Compute the spectral envelope of the pitch shifted signal
-    // 3. Apply a filter to maintain the original formants
-
-    // For this implementation, we'll use a simplified approach with a basic spectral envelope
-    let window_size = config.window_size;
-    let hop_size = config.hop_size;
-
-    // Create STFT processor
-    // Create window function
-    let window = create_window(&config.window, window_size)?;
-
-    // Create STFT configuration
-    let stft_config = StftConfig {
-        mfft: Some(window_size),
-        ..Default::default()
-    };
-
-    let stft = ShortTimeFft::new(
-        &window,
-        hop_size,
-        window_size as f64, // Use window size as sampling rate (will be normalized)
-        Some(stft_config),
-    )?;
-
-    // Compute STFT
-    let stft_frames = stft.stft(signal)?;
-    let num_frames = stft_frames.shape()[0];
-    let fft_size = stft_frames.shape()[1];
-
-    // Process each frame to preserve formants
-    let mut output_frames = Vec::new();
-
-    for frame_idx in 0..num_frames {
-        // Extract frame and convert to vector
-        let mut frame_vec = Vec::with_capacity(fft_size);
-        for k in 0..fft_size {
-            frame_vec.push(stft_frames[[frame_idx, k]]);
+impl Frames {
+    fn new(config: &PhaseVocoderConfig) -> SignalResult<Self> {
+        if config.window_size < 4 || config.hop_size == 0 || config.hop_size >= config.window_size {
+            return Err(SignalError::ValueError(
+                "The window needs at least 4 samples and the hop must be between 0 and its size"
+                    .to_string(),
+            ));
         }
+        Ok(Self {
+            window: create_window(&config.window, config.window_size)?,
+            hop: config.hop_size,
+            phase_locking: config.phase_locking,
+        })
+    }
 
-        // Calculate formant envelope (using simple smoothing)
-        let formant_envelope = compute_spectral_envelope(&frame_vec, 20)?;
-
-        // Create a new frame with envelope correction
-        let mut new_frame = vec![Complex64::new(0.0, 0.0); fft_size];
-
-        for k in 0..fft_size {
-            // Calculate warped frequency bin
-            let warped_bin = (k as f64 * pitch_factor).floor() as usize;
-            if warped_bin < fft_size {
-                // Get magnitude and phase of current bin
-                let magnitude = frame_vec[k].norm();
-                let phase = frame_vec[k].arg();
-
-                // Calculate formant correction _factor
-                let correction_factor = if formant_envelope[warped_bin] > 1e-10 {
-                    formant_envelope[k] / formant_envelope[warped_bin]
+    /// Spectrum of the frame with the middle at `centre`; the signal is 0 outside
+    fn spectrum(&self, x: &[f64], centre: isize) -> SignalResult<Vec<Complex64>> {
+        let size = self.window.len();
+        let start = centre - (size / 2) as isize;
+        let frame: Vec<f64> = (0..size)
+            .map(|i| {
+                let place = start + i as isize;
+                let inside = place >= 0 && (place as usize) < x.len();
+                if inside {
+                    x[place as usize] * self.window[i]
                 } else {
-                    1.0
-                };
-
-                // Apply correction to preserve formants
-                new_frame[k] = Complex64::from_polar(magnitude * correction_factor.sqrt(), phase);
-            } else {
-                new_frame[k] = frame_vec[k];
-            }
-        }
-
-        output_frames.push(new_frame);
-    }
-
-    // Synthesize the output signal
-    let mut overlap_add = vec![0.0; (output_frames.len() + 1) * hop_size + window_size];
-
-    for (i, frame) in output_frames.iter().enumerate() {
-        // Perform IFFT
-        let ifft_result = compute_ifft(frame)?;
-
-        // Apply window again (for better reconstruction)
-        let window = create_window(&config.window, window_size)?;
-        let windowed: Vec<f64> = ifft_result
-            .iter()
-            .zip(window.iter())
-            .map(|(&x, &w)| x * w)
+                    0.0
+                }
+            })
             .collect();
-
-        // Overlap-add with bounds checking to avoid index out of bounds
-        let start_idx = i * hop_size;
-        for j in 0..window_size {
-            // Make sure we don't go out of bounds for both source and destination
-            if start_idx + j < overlap_add.len() && j < windowed.len() {
-                overlap_add[start_idx + j] += windowed[j];
-            }
-        }
+        Ok(scirs2_fft::rfft(&frame, Some(size))?)
     }
 
-    // Extract the actual output signal (remove padding)
-    let output_length = signal.len();
-    let output_signal: Vec<f64> = overlap_add.iter().take(output_length).copied().collect();
-
-    Ok(output_signal)
-}
-
-/// Compute the spectral envelope of a frame
-///
-/// # Arguments
-///
-/// * `frame` - STFT frame
-/// * `smoothing_width` - Width of the smoothing window
-///
-/// # Returns
-///
-/// * Spectral envelope
-#[allow(dead_code)]
-fn compute_spectral_envelope(
-    frame: &[Complex64],
-    smoothing_width: usize,
-) -> SignalResult<Vec<f64>> {
-    let n = frame.len();
-    let mut envelope = vec![0.0; n];
-
-    // Compute magnitude spectrum
-    envelope
-        .iter_mut()
-        .zip(frame.iter())
-        .for_each(|(env, &val)| {
-            *env = val.norm();
-        });
-
-    // Apply smoothing
-    let mut smoothed_envelope = vec![0.0; n];
-    smoothed_envelope
-        .iter_mut()
-        .enumerate()
-        .for_each(|(i, smooth)| {
-            let mut sum = 0.0;
-            let mut count = 0.0;
-
-            for j in 0..smoothing_width {
-                let idx = i.saturating_sub(smoothing_width / 2).saturating_add(j);
-                if idx < n {
-                    sum += envelope[idx];
-                    count += 1.0;
+    /// Signal whose frames around the multiples `p` of the hop have the spectra `frame(p)`, in the sense of least squares
+    /// (Griffin and Lim, IEEE Trans. ASSP 32, 236, 1984)
+    fn overlap_add(
+        &self,
+        length: usize,
+        mut frame: impl FnMut(isize) -> SignalResult<Vec<Complex64>>,
+    ) -> SignalResult<Vec<f64>> {
+        let (size, hop) = (self.window.len(), self.hop as isize);
+        let half = (size / 2) as isize;
+        let mut sum = vec![0.0; length];
+        let mut weight = vec![0.0; length];
+        let last = (length as isize + half) / hop + 1;
+        for p in -(size as isize / hop + 1)..=last {
+            let values = scirs2_fft::irfft(&frame(p)?, Some(size))?;
+            for (i, (value, w)) in values.iter().zip(&self.window).enumerate() {
+                let place = p * hop - half + i as isize;
+                if place >= 0 && (place as usize) < length {
+                    sum[place as usize] += value * w;
+                    weight[place as usize] += w * w;
                 }
             }
+        }
+        if weight.iter().any(|w| *w < 1e-9) {
+            return Err(SignalError::ValueError(
+                "The hop is too large for the window".to_string(),
+            ));
+        }
+        Ok(sum.iter().zip(&weight).map(|(s, w)| s / w).collect())
+    }
 
-            if count > 0.0 {
-                *smooth = sum / count;
+    /// Change the duration by `ratio`
+    ///
+    /// The frames of the result have the distance `hop`, and so have the two frames of the signal whose phases are
+    /// compared: the phase goes on by their difference, which needs no unwrapping. With phase locking, the bins around a
+    /// peak keep their phases relative to it (Laroche and Dolson, IEEE Trans. Speech Audio Process. 7, 323, 1999).
+    fn stretch(&self, x: &[f64], ratio: f64, length: usize) -> SignalResult<Vec<f64>> {
+        let centre = |p: isize| ((p * self.hop as isize) as f64 / ratio).round() as isize;
+        // Number of frames until the window has passed over an onset
+        let onset = (self.window.len() as f64 * ratio / self.hop as f64).ceil() as isize;
+        let pair = |p: isize| -> SignalResult<(Vec<Complex64>, Vec<Complex64>)> {
+            let here = self.spectrum(x, centre(p))?;
+            Ok((here, self.spectrum(x, centre(p) - self.hop as isize)?))
+        };
+        let steps = |here: &[Complex64], before: &[Complex64]| -> Vec<f64> {
+            let products = here.iter().zip(before).map(|(a, b)| a * b.conj());
+            products.map(|z| z.arg()).collect()
+        };
+        // None after a silent frame
+        let mut phases: Option<Vec<f64>> = None;
+        self.overlap_add(length, |p| {
+            let (here, before) = pair(p)?;
+            if here.iter().all(|z| z.norm_sqr() == 0.0) {
+                phases = None;
+                return Ok(here);
             }
-        });
+            let next: Vec<f64> = if let Some(phases) = &phases {
+                let steps = steps(&here, &before);
+                phases.iter().zip(steps).map(|(p, step)| p + step).collect()
+            } else {
+                // The bins of a sound have the right relation when it fills the window: from there the phases are followed
+                // backwards
+                let mut start: Vec<f64> = self
+                    .spectrum(x, centre(p + onset))?
+                    .iter()
+                    .map(|z| z.arg())
+                    .collect();
+                for later in p + 1..=p + onset {
+                    let (here, before) = pair(later)?;
+                    for (phase, step) in start.iter_mut().zip(steps(&here, &before)) {
+                        *phase -= step;
+                    }
+                }
+                start
+            };
+            let turned: Vec<Complex64> = if self.phase_locking {
+                let owner = nearest_peaks(&here);
+                here.iter()
+                    .zip(&owner)
+                    .map(|(z, &peak)| z * Complex64::from_polar(1.0, next[peak] - here[peak].arg()))
+                    .collect()
+            } else {
+                here.iter()
+                    .zip(&next)
+                    .map(|(z, phase)| Complex64::from_polar(z.norm(), *phase))
+                    .collect()
+            };
+            let angles = turned
+                .iter()
+                .zip(&next)
+                .map(|(z, p)| if z.norm_sqr() > 0.0 { z.arg() } else { *p })
+                .collect();
+            phases = Some(angles);
+            Ok(turned)
+        })
+    }
 
-    Ok(smoothed_envelope)
+    /// Give the spectra of `x` the envelopes of the ones of `reference`
+    fn with_envelope_of(&self, x: &[f64], reference: &[f64]) -> SignalResult<Vec<f64>> {
+        let width = 20.min(self.window.len() / 8).max(1);
+        self.overlap_add(x.len(), |p| {
+            let centre = p * self.hop as isize;
+            let mut spectrum = self.spectrum(x, centre)?;
+            let present = compute_spectral_envelope(&spectrum, width);
+            let wanted = compute_spectral_envelope(&self.spectrum(reference, centre)?, width);
+            // Where the spectrum is nearly empty there is nothing to amplify but noise
+            let floor = 1e-3 * present.iter().copied().fold(0.0, f64::max);
+            for (k, z) in spectrum.iter_mut().enumerate() {
+                if present[k] > floor {
+                    *z *= wanted[k] / present[k];
+                }
+            }
+            Ok(spectrum)
+        })
+    }
 }
 
-/// Apply phase locking to ensure phase coherence between frequency bins
-///
-/// # Arguments
-///
-/// * `frame` - STFT frame
-///
-/// # Returns
-///
-/// * Frame with phase locking applied
-#[allow(dead_code)]
-fn apply_phase_locking(frame: Vec<Complex64>) -> Vec<Complex64> {
-    let n = frame.len();
-    let mut output = vec![Complex64::new(0.0, 0.0); n];
-
-    // Apply phase locking using the principle of phase coherence
-    // with neighboring frequency bins to preserve transients
-    for i in 1..n - 1 {
-        let center_mag = frame[i].norm();
-        let center_phase = frame[i].arg();
-
-        let prev_mag = frame[i - 1].norm();
-        let prev_phase = frame[i - 1].arg();
-
-        let next_mag = frame[i + 1].norm();
-        let next_phase = frame[i + 1].arg();
-
-        // Find the bin with highest magnitude
-        let (reference_phase, mag) = if (center_mag >= prev_mag) && (center_mag >= next_mag) {
-            (center_phase, center_mag)
-        } else if prev_mag >= next_mag {
-            (prev_phase, prev_mag)
-        } else {
-            (next_phase, next_mag)
-        };
-
-        // Lock phases to reference bin
-        output[i] = Complex64::from_polar(center_mag, reference_phase);
+/// For each bin the peak of the magnitude to which it belongs; the borders are the minima between peaks
+fn nearest_peaks(spectrum: &[Complex64]) -> Vec<usize> {
+    let size: Vec<f64> = spectrum.iter().map(|z| z.norm()).collect();
+    let n = size.len();
+    let peaks: Vec<usize> = (0..n)
+        .filter(|&k| {
+            let around = k.saturating_sub(2)..(k + 3).min(n);
+            around.into_iter().all(|j| {
+                if j < k {
+                    size[j] < size[k]
+                } else {
+                    size[j] <= size[k]
+                }
+            })
+        })
+        .collect();
+    let mut owner = vec![peaks.first().copied().unwrap_or(0); n];
+    for pair in peaks.windows(2) {
+        let (low, high) = (pair[0], pair[1]);
+        let valley = (low..=high).min_by(|&a, &b| size[a].total_cmp(&size[b]));
+        owner[valley.unwrap_or(low)..].fill(high);
+        owner[low] = low;
     }
+    owner
+}
 
-    // Handle edge bins
-    if n > 0 {
-        output[0] = frame[0];
-        output[n - 1] = frame[n - 1];
-    }
+/// Values at the multiples of `factor`, without the frequencies that would be reflected
+fn read_faster(x: &[f64], factor: f64, length: usize) -> Vec<f64> {
+    const LOBES: f64 = 32.0;
+    let cutoff = (1.0 / factor).min(1.0);
+    let reach = LOBES / cutoff;
+    (0..length)
+        .map(|i| {
+            let place = i as f64 * factor;
+            let first = (place - reach).ceil().max(0.0) as usize;
+            let last = ((place + reach).floor() as usize + 1).min(x.len());
+            (first..last)
+                .map(|k| {
+                    let distance = place - k as f64;
+                    let angle = PI * cutoff * distance;
+                    let sinc = if angle.abs() < 1e-9 {
+                        1.0
+                    } else {
+                        angle.sin() / angle
+                    };
+                    let window = (0.5 * PI * distance / reach).cos().powi(2);
+                    x[k] * cutoff * sinc * window
+                })
+                .sum()
+        })
+        .collect()
+}
 
-    output
+/// Root mean square of the magnitudes around each bin, with weights that fall to 0 at the distance `width + 1`
+fn compute_spectral_envelope(frame: &[Complex64], width: usize) -> Vec<f64> {
+    let weight = |d: usize| (0.5 * PI * d as f64 / (width + 1) as f64).cos().powi(2);
+    (0..frame.len())
+        .map(|i| {
+            let range = i.saturating_sub(width)..(i + width + 1).min(frame.len());
+            let (mut sum, mut total) = (0.0, 0.0);
+            for k in range {
+                let w = weight(k.abs_diff(i));
+                sum += w * frame[k].norm_sqr();
+                total += w;
+            }
+            (sum / total).sqrt()
+        })
+        .collect()
 }
 
 /// Create a window function
@@ -658,30 +407,6 @@ fn create_window(windowtype: &str, length: usize) -> SignalResult<Vec<f64>> {
     }
 
     Ok(window)
-}
-
-/// Compute the inverse FFT of a complex signal
-///
-/// # Arguments
-///
-/// * `signal` - Complex input signal
-///
-/// # Returns
-///
-/// * Real-valued result of the inverse FFT
-#[allow(dead_code)]
-fn compute_ifft(signal: &[Complex64]) -> SignalResult<Vec<f64>> {
-    // Instead of using the library FFT implementation directly, which might have issues with
-    // numerical stability, use a more robust approach with rustfft
-
-    // Compute IFFT using scirs2_fft
-    let result = scirs2_fft::ifft(signal, Some(signal.len()))
-        .map_err(|e| SignalError::ComputationError(format!("IFFT failed: {}", e)))?;
-
-    // Extract real part (scirs2_fft::ifft already handles normalization)
-    let real_result: Vec<f64> = result.iter().map(|c| c.re).collect();
-
-    Ok(real_result)
 }
 
 #[cfg(test)]
@@ -744,40 +469,111 @@ mod tests {
     }
 
     #[test]
-    fn test_resample() {
-        // Test upsampling
-        let signal = vec![1.0, 2.0, 3.0, 4.0, 5.0];
-        let factor = 2.0;
+    fn reading_faster() {
+        let x: Vec<f64> = (0..400).map(|i| (0.4 * i as f64).sin()).collect();
+        for factor in [0.5, 0.8, 1.0, 1.5, 2.7] {
+            let length = (300.0 / factor) as usize;
+            let found = read_faster(&x, factor, length);
+            let first = (90.0 / factor) as usize;
+            for i in first..length {
+                let expected = (0.4 * factor * i as f64).sin();
+                assert!((found[i] - expected).abs() < 1e-3, "{factor} {i}");
+            }
+        }
+    }
 
-        let upsampled = resample(&signal, factor).expect("Operation failed");
+    fn configured(stretch: f64, pitch: Option<f64>, locking: bool) -> PhaseVocoderConfig {
+        PhaseVocoderConfig {
+            window_size: 256,
+            hop_size: 48,
+            time_stretch: stretch,
+            pitch_shift: pitch,
+            phase_locking: locking,
+            ..Default::default()
+        }
+    }
 
-        // Check length
-        assert_eq!(upsampled.len(), 10);
+    #[test]
+    fn nothing_to_change() {
+        let x = crate::prediction_error::tests::noise(1000, 6);
+        for locking in [false, true] {
+            for pitch in [None, Some(0.0)] {
+                let found = phase_vocoder(&x, &configured(1.0, pitch, locking)).expect("signal");
+                assert_eq!(found.len(), 1000);
+                assert!(found.iter().zip(&x).all(|(a, b)| (a - b).abs() < 1e-11));
+            }
+        }
+    }
 
-        // Check values (should be linearly interpolated)
-        assert_relative_eq!(upsampled[0], 1.0, epsilon = 1e-10);
-        assert_relative_eq!(upsampled[2], 2.0, epsilon = 1e-10);
-        assert_relative_eq!(upsampled[4], 3.0, epsilon = 1e-10);
-        assert_relative_eq!(upsampled[6], 4.0, epsilon = 1e-10);
-        assert_relative_eq!(upsampled[8], 5.0, epsilon = 1e-10);
+    /// A sinusoid of the expected frequency and amplitude is left
+    #[test]
+    fn sinusoids_are_stretched_and_shifted() {
+        let x: Vec<f64> = (0..4000).map(|i| (0.31 * i as f64).sin()).collect();
+        for locking in [false, true] {
+            for (stretch, pitch) in [
+                (0.6, None),
+                (1.37, None),
+                (2.0, None),
+                (1.0, Some(7.0)),
+                (1.0, Some(-5.0)),
+                (1.5, Some(3.0)),
+            ] {
+                let found =
+                    phase_vocoder(&x, &configured(stretch, pitch, locking)).expect("signal");
+                assert_eq!(found.len(), (4000.0 * stretch).round() as usize);
+                let frequency = 0.31 * 2.0_f64.powf(pitch.unwrap_or(0.0) / 12.0);
+                let middle = &found[500..found.len() - 500];
+                let columns = [f64::cos, f64::sin].map(|part: fn(f64) -> f64| -> Vec<f64> {
+                    (0..middle.len())
+                        .map(|i| part(frequency * i as f64))
+                        .collect()
+                });
+                let (fit, _) = crate::prediction_error::least_squares(&columns, middle);
+                let amplitude = fit[0].hypot(fit[1]);
+                assert!(
+                    (amplitude - 1.0).abs() < 0.01,
+                    "{locking} {stretch} {pitch:?} {amplitude}"
+                );
+                let worst = (0..middle.len())
+                    .map(|i| (middle[i] - fit[0] * columns[0][i] - fit[1] * columns[1][i]).abs())
+                    .fold(0.0, f64::max);
+                assert!(worst < 0.03, "{locking} {stretch} {pitch:?} {worst}");
+            }
+        }
+    }
 
-        // Check interpolated values
-        assert_relative_eq!(upsampled[1], 1.5, epsilon = 1e-10);
-        assert_relative_eq!(upsampled[3], 2.5, epsilon = 1e-10);
-        assert_relative_eq!(upsampled[5], 3.5, epsilon = 1e-10);
-        assert_relative_eq!(upsampled[7], 4.5, epsilon = 1e-10);
-        assert_relative_eq!(upsampled[9], 5.0, epsilon = 1e-10); // Last value repeats
-
-        // Test downsampling
-        let factor = 0.5;
-        let downsampled = resample(&signal, factor).expect("Operation failed");
-
-        // Check length
-        assert_eq!(downsampled.len(), 3);
-
-        // Check values
-        assert_relative_eq!(downsampled[0], 1.0, epsilon = 1e-10);
-        assert_relative_eq!(downsampled[1], 3.0, epsilon = 1e-10);
-        assert_relative_eq!(downsampled[2], 5.0, epsilon = 1e-10);
+    /// The maximum of the spectrum's envelope stays where it was
+    #[test]
+    fn formants_stay() {
+        let bump = |f: f64| (-((f - 0.8) / 0.25).powi(2)).exp();
+        let x: Vec<f64> = (0..6000)
+            .map(|i| {
+                (1..40)
+                    .map(|k| 0.07 * k as f64)
+                    .map(|f| bump(f) * (f * i as f64).sin())
+                    .sum()
+            })
+            .collect();
+        let centre = |x: &[f64]| {
+            let spectrum = scirs2_fft::rfft(&x[1000..5096], Some(4096)).expect("fft");
+            let powers = spectrum.iter().map(|z| z.norm_sqr()).enumerate();
+            let (sum, moment) = powers.fold((0.0, 0.0), |(s, m), (k, p)| (s + p, m + p * k as f64));
+            2.0 * PI * moment / sum / 4096.0
+        };
+        let before = centre(&x);
+        for semitones in [4.0, -4.0] {
+            // The harmonics must be resolved
+            let mut config = PhaseVocoderConfig {
+                window_size: 1024,
+                hop_size: 128,
+                ..configured(1.0, Some(semitones), true)
+            };
+            let factor = 2.0_f64.powf(semitones / 12.0);
+            let moved = centre(&phase_vocoder(&x, &config).expect("signal"));
+            assert!((moved / before - factor).abs() < 0.03, "{moved} {before}");
+            config.preserve_formants = true;
+            let kept = centre(&phase_vocoder(&x, &config).expect("signal"));
+            assert!((kept / before - 1.0).abs() < 0.05, "{kept} {before}");
+        }
     }
 }
