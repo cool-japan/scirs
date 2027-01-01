@@ -4,7 +4,7 @@
 //! learning algorithms, and quantum-inspired optimization for advanced tensor operations.
 
 use super::*;
-use crate::error::{CoreError, CoreResult};
+use crate::error::{CoreError, CoreResult, ErrorContext};
 
 #[cfg(feature = "gpu")]
 use std::collections::HashMap;
@@ -560,6 +560,10 @@ impl AIOptimizationEngine {
         })
     }
 
+    /// Choose the settings of an operation by fixed rules for its dimensions
+    ///
+    /// Nothing is trained or measured: `predicted_performance` is zero in all its values, and
+    /// so is `confidence_score`.
     pub fn optimize_with_ai(
         &self,
         operation: &TensorOperation,
@@ -574,24 +578,21 @@ impl AIOptimizationEngine {
         // Generate kernel parameters
         let kernel_params = self.generate_kernel_parameters(operation, &predicted_config)?;
 
-        // Predict performance
-        let predicted_performance = self.performance_model.predict_performance(&features)?;
-
         Ok(OptimizedTensorOperation {
             original_operation: operation.clone(),
             optimized_config: predicted_config,
             kernel_params,
-            predicted_performance,
-            optimization_strategy: "ai_optimized".to_string(),
-            confidence_score: 0.87, // Simplified
+            predicted_performance: PerformanceMetrics::default(),
+            optimization_strategy: "rules".to_string(),
+            confidence_score: 0.0,
         })
     }
 
     pub fn learn_from_result(&mut self, result: &TuningResult) -> CoreResult<()> {
-        // Simplified learning implementation
+        // Only a record of the result
         let data_point = PerformanceDataPoint {
-            workload_features: vec![1.0, 2.0, 3.0], // Simplified
-            hardware_config: "example".to_string(),
+            workload_features: Vec::new(),
+            hardware_config: String::new(),
             optimization_params: HashMap::new(),
             performance: result.best_performance.clone(),
             timestamp: Instant::now(),
@@ -691,63 +692,15 @@ impl PerformanceNeuralNetwork {
         })
     }
 
-    pub fn predict_performance(&self, features: &[f64]) -> CoreResult<PerformanceMetrics> {
-        // Sophisticated performance prediction using feature analysis
-        if features.is_empty() {
-            return Ok(PerformanceMetrics::default());
-        }
-
-        let batch_size = features.first().unwrap_or(&1.0);
-        let sequence_length = features.get(1).unwrap_or(&1.0);
-        let model_dim = features.get(2).unwrap_or(&512.0);
-        let memory_usage = *features.get(3).unwrap_or(&0.5);
-        let compute_intensity = *features.get(4).unwrap_or(&0.7);
-
-        // Calculate computational complexity
-        let ops_count = batch_size * sequence_length * model_dim * model_dim;
-
-        // Predict execution time based on complexity and hardware characteristics
-        let base_time_ms = (ops_count / 1_000_000.0) * 0.1; // Base time estimation
-        let memory_penalty = if memory_usage > 0.8 { 1.5 } else { 1.0 };
-        let compute_bonus = if compute_intensity > 0.8 { 0.7 } else { 1.0 };
-
-        let predicted_time_ms = base_time_ms * memory_penalty * compute_bonus;
-        let predicted_throughput = ops_count / (predicted_time_ms / 1000.0);
-
-        // Calculate energy efficiency metrics
-        let power_efficiency = if compute_intensity > 0.8 && memory_usage < 0.6 {
-            0.95 // High efficiency for compute-bound, memory-friendly workloads
-        } else if memory_usage > 0.8 {
-            0.75 // Lower efficiency for memory-bound workloads
-        } else {
-            0.85 // Balanced efficiency
-        };
-
-        // Estimate memory bandwidth utilization
-        let memory_bandwidth = model_dim * batch_size * 4.0; // Approximate bytes per operation
-        let bandwidth_utilization = (memory_bandwidth / 1_000_000.0).min(1.0); // Normalize to 0-1
-
-        #[cfg(feature = "gpu")]
-        let cache_metrics = crate::gpu::auto_tuning::CacheMetrics {
-            l1_hit_rate: if memory_usage < 0.5 { 0.95 } else { 0.85 },
-            l2_hit_rate: if memory_usage < 0.7 { 0.90 } else { 0.75 },
-            shared_memory_conflicts: 0,
-            coalescing_efficiency: 0.9,
-            memory_throughput: bandwidth_utilization * 1000.0, // GB/s
-            cache_pressure: memory_usage,
-        };
-
-        #[cfg(not(feature = "gpu"))]
-        let cache_metrics = Default::default();
-
-        Ok(PerformanceMetrics {
-            execution_time: Duration::from_millis(predicted_time_ms as u64),
-            throughput: predicted_throughput,
-            memorybandwidth_util: bandwidth_utilization,
-            compute_utilization: compute_intensity.min(1.0),
-            energy_efficiency: Some(power_efficiency * 1000.0), // Convert to GFLOPs/W equivalent
-            cache_metrics,
-        })
+    /// Not available: the model is not trained
+    ///
+    /// # Errors
+    ///
+    /// Always `NotImplementedError`.
+    pub fn predict_performance(&self, _features: &[f64]) -> CoreResult<PerformanceMetrics> {
+        Err(CoreError::NotImplementedError(ErrorContext::new(
+            "There is no trained model of the performance",
+        )))
     }
 }
 
@@ -866,6 +819,10 @@ impl QuantumInspiredOptimizer {
     }
 
     /// Perform quantum-inspired optimization step
+    /// One step of gradient descent with its own rate for each parameter
+    ///
+    /// The derivatives are central differences. "Amplitudes", "phases" and "entanglement" are
+    /// factors of the rates; nothing here is a simulation of a quantum system.
     pub fn optimize_step(
         &mut self,
         objective_function: &dyn Fn(&[f64]) -> f64,
@@ -877,8 +834,8 @@ impl QuantumInspiredOptimizer {
 
         // Estimate gradient using quantum-inspired finite differences
         for i in 0..new_params.len() {
-            let epsilon =
-                1e-8 * self.quantum_state.amplitudes[i % self.quantum_state.amplitudes.len()];
+            // Near the cube root of the rounding error, the best for central differences
+            let epsilon = 6e-6 * new_params[i].abs().max(1.0);
 
             new_params[i] += epsilon;
             let f_plus = objective_function(&new_params);
@@ -887,7 +844,7 @@ impl QuantumInspiredOptimizer {
             let f_minus = objective_function(&new_params);
 
             gradient[i] = (f_plus - f_minus) / (2.0 * epsilon);
-            new_params[i] += epsilon; // restore original value
+            new_params[i] = self.variational_params[i];
         }
 
         // Apply quantum-inspired momentum with entanglement effects

@@ -614,25 +614,9 @@ pub mod importance_sampling {
     }
 }
 
-/// GPU-accelerated random number generation (when available)
+/// The counter-based generator that is usual on GPUs, computed on the CPU
 #[cfg(feature = "gpu")]
-pub mod gpu {
-    // GPU acceleration implementation would go here
-    // This is a placeholder for future GPU support
-    pub struct GpuRng;
-
-    impl Default for GpuRng {
-        fn default() -> Self {
-            Self::new()
-        }
-    }
-
-    impl GpuRng {
-        pub fn new() -> Self {
-            Self
-        }
-    }
-}
+pub mod gpu;
 
 /// Legacy Random struct wrapper for backward compatibility
 /// This provides the same interface as the original Random struct

@@ -153,6 +153,9 @@ pub struct TensorCoreManager {
 impl TensorCoreManager {
     /// Create a new tensor core manager for the given backend
     pub fn new(backend: GpuBackend) -> Result<Self, TensorCoreError> {
+        if !backend.is_available() {
+            return Err(TensorCoreError::NotAvailable);
+        }
         let capabilities = Self::detect_capabilities(backend)?;
 
         if !capabilities.available {
@@ -305,9 +308,9 @@ impl TensorCoreManager {
                 supported_types: vec![TensorDataType::Float32],
                 supported_ops: vec![TensorCoreOp::MatrixMultiply],
                 supported_dimensions: vec![(16, 16, 16)],
-                peak_tops: Some(1.0),
-                memorybandwidth_gbps: Some(100.0),
-                arch_features: vec!["cpu_simulation".to_string()],
+                peak_tops: None,
+                memorybandwidth_gbps: None,
+                arch_features: vec!["cpu".to_string()],
             }),
             _ => Ok(TensorCoreCapabilities::default()),
         }
@@ -340,8 +343,8 @@ impl TensorCoreManager {
                 (32, 8, 16),  // Alternative configurations
                 (8, 32, 16),
             ],
-            peak_tops: Some(312.0),             // Example for A100
-            memorybandwidth_gbps: Some(2039.0), // Example for A100 HBM2e
+            peak_tops: None,
+            memorybandwidth_gbps: None,
             arch_features: vec![
                 "Sparsity 2:4".to_string(),
                 "Multi-precision".to_string(),
@@ -369,8 +372,8 @@ impl TensorCoreManager {
                 (32, 32, 8), // MFMA instruction size
                 (16, 16, 16),
             ],
-            peak_tops: Some(383.0),             // Example for MI250X
-            memorybandwidth_gbps: Some(3276.0), // Example for MI250X HBM2e
+            peak_tops: None,
+            memorybandwidth_gbps: None,
             arch_features: vec!["MFMA instructions".to_string(), "Matrix cores".to_string()],
         }
     }
@@ -390,8 +393,8 @@ impl TensorCoreManager {
                 TensorCoreOp::Attention,
             ],
             supported_dimensions: vec![(16, 16, 16)],
-            peak_tops: Some(15.8),             // Example for M1 Neural Engine
-            memorybandwidth_gbps: Some(68.25), // Example for M1 unified memory
+            peak_tops: None,
+            memorybandwidth_gbps: None,
             arch_features: vec!["Neural Engine".to_string(), "Unified memory".to_string()],
         }
     }
@@ -481,8 +484,15 @@ pub enum SparsePattern {
     Custom(String),
 }
 
-/// Tensor core optimized matrix multiplication
-#[allow(dead_code)]
+/// Matrix product `C = A B` of row-major buffers, with `A` of `m x k` and `B` of `k x n`
+///
+/// The product is computed on the CPU, whatever the backend of the manager is: there are no
+/// kernels for tensor cores. The entries must be `f32` or `f64`; the data type and the other
+/// settings of the manager have no effect on them.
+///
+/// # Errors
+///
+/// For buffers that are too small, and for other types of entries.
 pub fn tensor_core_gemm<T>(
     manager: &TensorCoreManager,
     a: &GpuBuffer<T>,
@@ -495,403 +505,57 @@ pub fn tensor_core_gemm<T>(
 where
     T: crate::gpu::GpuDataType,
 {
-    // Validate dimensions
-    if !manager.are_dimensions_optimal(m, n, k) {
-        let hints = manager.get_performance_hints(m, n, k);
-        for hint in hints {
-            eprintln!("Performance hint: {hint}");
-        }
-    }
-
-    // Check if operation is supported
     if !manager.is_operation_supported(TensorCoreOp::MatrixMultiply) {
         return Err(TensorCoreError::UnsupportedOperation(
             TensorCoreOp::MatrixMultiply,
         ));
     }
-
-    // Validate buffer sizes
-    if a.len() < m * k {
+    let fits = |buffer: &GpuBuffer<T>, rows: usize, columns: usize| {
+        rows.checked_mul(columns)
+            .is_some_and(|size| size <= buffer.len())
+    };
+    if !(fits(a, m, k) && fits(b, k, n) && fits(c, m, n)) {
         return Err(TensorCoreError::InvalidDimensions { m, n, k });
     }
-    if b.len() < k * n {
-        return Err(TensorCoreError::InvalidDimensions { m, n, k });
+    let (a, b, mut product) = (a.to_vec(), b.to_vec(), c.to_vec());
+    if !(multiply::<T, f32>(&a, &b, &mut product, (m, n, k))
+        || multiply::<T, f64>(&a, &b, &mut product, (m, n, k)))
+    {
+        return Err(TensorCoreError::GpuError(GpuError::InvalidParameter(
+            format!(
+                "matrices of {}: only f32 and f64 are available",
+                std::any::type_name::<T>()
+            ),
+        )));
     }
-    if c.len() < m * n {
-        return Err(TensorCoreError::InvalidDimensions { m, n, k });
-    }
-
-    // Generate optimized kernel for this configuration
-    let kernel_source = generate_tensor_core_gemm_kernel(manager, m, n, k)?;
-
-    // Execute tensor core GEMM
-    execute_tensor_core_operation(manager, &kernel_source, a, b, c, m, n, k)?;
-
+    c.copy_from_host(&product)?;
     Ok(())
 }
 
-/// Generate optimized tensor core GEMM kernel source
-#[allow(dead_code)]
-fn generate_tensor_core_gemm_kernel(
-    manager: &TensorCoreManager,
-    m: usize,
-    n: usize,
-    k: usize,
-) -> Result<String, TensorCoreError> {
-    let tile_size = manager.config().tile_size;
-    let datatype = &manager.config().datatype;
-    let use_mixed_precision = manager.config().use_mixed_precision;
-
-    match manager.backend {
-        GpuBackend::Cuda => generate_cuda_tensor_core_kernel(
-            datatype.clone(),
-            tile_size.0,
-            m,
-            n,
-            k,
-            use_mixed_precision,
-        ),
-        GpuBackend::Rocm => generate_rocmmatrix_core_kernel(
-            datatype.clone(),
-            tile_size.0,
-            m,
-            n,
-            k,
-            use_mixed_precision,
-        ),
-        GpuBackend::Metal => generate_metal_mps_kernel(datatype.clone(), tile_size.0, m, n, k),
-        _ => Err(TensorCoreError::UnsupportedOperation(
-            TensorCoreOp::MatrixMultiply,
-        )),
-    }
-}
-
-/// Generate CUDA tensor core kernel (placeholder implementation)
-fn generate_cuda_tensor_core_kernel(
-    datatype: TensorDataType,
-    _tile_size: usize,
-    _m: usize,
-    _n: usize,
-    _k: usize,
-    _use_mixed_precision: bool,
-) -> Result<String, TensorCoreError> {
-    // Placeholder implementation - would generate actual CUDA kernel code
-    Ok("/* CUDA tensor core kernel placeholder */".to_string())
-}
-
-/// Generate ROCm matrix core kernel (placeholder implementation)
-fn generate_rocmmatrix_core_kernel(
-    datatype: TensorDataType,
-    _tile_size: usize,
-    _m: usize,
-    _n: usize,
-    _k: usize,
-    _use_mixed_precision: bool,
-) -> Result<String, TensorCoreError> {
-    // Placeholder implementation - would generate actual ROCm kernel code
-    Ok("/* ROCm matrix core kernel placeholder */".to_string())
-}
-
-/// Generate Metal MPS kernel (placeholder implementation)
-fn generate_metal_mps_kernel(
-    datatype: TensorDataType,
-    _tile_size: usize,
-    _m: usize,
-    _n: usize,
-    _k: usize,
-) -> Result<String, TensorCoreError> {
-    // Placeholder implementation - would generate actual Metal kernel code
-    Ok("/* Metal MPS kernel placeholder */".to_string())
-}
-
-/// Generate CUDA tensor core kernel
-#[allow(dead_code)]
-fn generate_cuda_kernel(
-    datatype: TensorDataType,
-    tile_size: (usize, usize),
-    _m: usize,
-    _n: usize,
-    _k: usize,
-    use_mixed_precision: bool,
-) -> Result<String, TensorCoreError> {
-    let (tile_m, tile_n) = tile_size;
-    let dtype_str = match datatype {
-        TensorDataType::Float16 => "__half",
-        TensorDataType::BFloat16 => "__nv_bfloat16",
-        TensorDataType::Float32 => "float",
-        TensorDataType::Int8 => "int8_t",
-        _ => return Err(TensorCoreError::UnsupportedDataType(datatype.clone())),
-    };
-
-    let accumulator_type = if use_mixed_precision {
-        "float"
-    } else {
-        dtype_str
-    };
-
-    Ok(format!(
-        r#"
-#include <cuda_fp16.h>
-#include <cuda_bf16.h>
-#include <mma.h>
-
-using namespace nvcuda;
-
-__global__ void tensor_core_gemm(
-    const {dtype_str}* __restrict__ A,
-    const {dtype_str}* __restrict__ B,
-    {accumulator_type}* __restrict__ C,
-    int M, int N, int K
-) {{
-    // Tensor core fragment declarations
-    wmma::fragment<wmma::matrix_a, {tile_m}, {tile_n}, 16, {dtype_str}, wmma::row_major> a_frag;
-    wmma::fragment<wmma::matrix_b, {tile_m}, {tile_n}, 16, {dtype_str}, wmma::col_major> b_frag;
-    wmma::fragment<wmma::accumulator, {tile_m}, {tile_n}, 16, {accumulator_type}> acc_frag;
-    wmma::fragment<wmma::accumulator, {tile_m}, {tile_n}, 16, {accumulator_type}> c_frag;
-
-    // Thread block and warp coordinates
-    int warp_row = (blockIdx.y * blockDim.y + threadIdx.y) / 32;
-    int warp_col = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
-
-    // Bounds checking
-    if (warp_row * {tile_m} >= M || warp_col * {tile_n} >= N) return;
-
-    // Initialize accumulator
-    wmma::fill_fragment(acc_frag, 0.0f);
-
-    // Main computation loop
-    for (int i = 0; i < K; i += 16) {{
-        int a_row = warp_row * {tile_m};
-        int a_col = i;
-        int b_row = i;
-        int b_col = warp_col * {tile_n};
-
-        // Bounds checking for partial tiles
-        if (a_col + 16 <= K && b_row + 16 <= K) {{
-            // Load matrix fragments
-            wmma::loadmatrix_sync(a_frag, A + a_row * K + a_col, K);
-            wmma::loadmatrix_sync(b_frag, B + b_row * N + b_col, N);
-
-            // Perform matrix multiplication
-            wmma::mma_sync(acc_frag, a_frag, b_frag, acc_frag);
-        }}
-    }}
-
-    // Load existing C matrix values for accumulation
-    int c_row = warp_row * {tile_m};
-    int c_col = warp_col * {tile_n};
-    
-    if (c_row + {tile_m} <= M && c_col + {tile_n} <= N) {{
-        wmma::loadmatrix_sync(c_frag, C + c_row * N + c_col, N, wmma::mem_row_major);
-        
-        // Add to accumulator
-        for (int i = 0; i < c_frag.num_elements; i++) {{
-            c_frag.x[i] += acc_frag.x[i];
-        }}
-
-        // Store result
-        wmma::storematrix_sync(C + c_row * N + c_col, c_frag, N, wmma::mem_row_major);
-    }}
-}}
-"#
-    ))
-}
-
-/// Generate ROCm matrix core kernel
-#[allow(dead_code)]
-fn generate_rocm_kernel(
-    datatype: TensorDataType,
-    tile_size: (usize, usize),
-    _m: usize,
-    _n: usize,
-    _k: usize,
-    use_mixed_precision: bool,
-) -> Result<String, TensorCoreError> {
-    let (tile_m, tile_n) = tile_size;
-    let dtype_str = match datatype {
-        TensorDataType::Float16 => "_Float16",
-        TensorDataType::BFloat16 => "__bf16",
-        TensorDataType::Float32 => "float",
-        TensorDataType::Int8 => "int8_t",
-        _ => return Err(TensorCoreError::UnsupportedDataType(datatype.clone())),
-    };
-
-    let accumulator_type = if use_mixed_precision {
-        "float"
-    } else {
-        dtype_str
-    };
-
-    Ok(format!(
-        r#"
-#include <hip/hip_runtime.h>
-#include <hip/hip_fp16.h>
-
-__global__ void matrix_core_gemm(
-    const {dtype_str}* __restrict__ A,
-    const {dtype_str}* __restrict__ B,
-    {accumulator_type}* __restrict__ C,
-    int M, int N, int K
-) {{
-    // AMD MFMA intrinsics for matrix core operations
-    const int tid = threadIdx.x;
-    const int warp_id = tid / 64;  // AMD wavefront _size is 64
-    const int lane_id = tid % 64;
-    
-    const int block_row = blockIdx.y * {tile_m};
-    const int block_col = blockIdx.x * {tile_n};
-    
-    // Bounds checking
-    if (block_row >= M || block_col >= N) return;
-    
-    // Shared memory for tile loading
-    __shared__ {dtype_str} A_shared[{tile_m} * 32];
-    __shared__ {dtype_str} B_shared[32 * {tile_n}];
-    
-    {accumulator_type} accumulator[{acc_size}] = {{0}};
-    
-    // Main computation loop
-    for (int k_block = 0; k_block < K; k_block += 32) {{
-        // Cooperative loading to shared memory
-        if (tid < {tile_m} * 32 / 64) {{
-            int load_idx = tid * 64 + lane_id;
-            if (load_idx < {tile_m} * 32 && (block_row + load_idx / 32) < M && (k_block + load_idx % 32) < K) {{
-                A_shared[load_idx] = A[(block_row + load_idx / 32) * K + (k_block + load_idx % 32)];
-            }}
-        }}
-        
-        if (tid < 32 * {tile_n} / 64) {{
-            int load_idx = tid * 64 + lane_id;
-            if (load_idx < 32 * {tile_n} && (k_block + load_idx / {tile_n}) < K && (block_col + load_idx % {tile_n}) < N) {{
-                B_shared[load_idx] = B[(k_block + load_idx / {tile_n}) * N + (block_col + load_idx % {tile_n})];
-            }}
-        }}
-        
-        __syncthreads();
-        
-        // MFMA matrix multiplication (simplified)
-        // In practice, would use __builtin_amdgcn_mfma_* intrinsics
-        for (int i = 0; i < {tile_m}; i += 4) {{
-            for (int j = 0; j < {tile_n}; j += 4) {{
-                for (int k_inner = 0; k_inner < 32; k_inner++) {{
-                    accumulator[(i * {tile_n} + j) / 16] += 
-                        A_shared[i * 32 + k_inner] * B_shared[k_inner * {tile_n} + j];
-                }}
-            }}
-        }}
-        
-        __syncthreads();
-    }}
-    
-    // Store results
-    for (int i = 0; i < {tile_m}; i++) {{
-        for (int j = 0; j < {tile_n}; j++) {{
-            int global_row = block_row + i;
-            int global_col = block_col + j;
-            if (global_row < M && global_col < N) {{
-                C[global_row * N + global_col] += accumulator[(i * {tile_n} + j) / 16];
-            }}
-        }}
-    }}
-}}
-"#,
-        dtype_str = dtype_str,
-        accumulator_type = accumulator_type,
-        tile_m = tile_m,
-        tile_n = tile_n,
-        acc_size = (tile_m * tile_n) / 16,
-    ))
-}
-
-/// Generate Metal Performance Shaders kernel
-#[allow(dead_code)]
-fn generate_metal_kernel(
-    datatype: TensorDataType,
-    tile_size: (usize, usize),
-    _m: usize,
-    _n: usize,
-    _k: usize,
-) -> Result<String, TensorCoreError> {
-    let (tile_m, tile_n) = tile_size;
-    let dtype_str = match datatype {
-        TensorDataType::Float16 => "half",
-        TensorDataType::Float32 => "float",
-        TensorDataType::Int8 => "char",
-        _ => return Err(TensorCoreError::UnsupportedDataType(datatype.clone())),
-    };
-
-    Ok(format!(
-        r#"
-#include <metal_stdlib>
-using namespace metal;
-
-kernel void neural_engine_gemm(
-    device const {dtype_str}* A [[buffer(0)]],
-    device const {dtype_str}* B [[buffer(1)]],
-    device {dtype_str}* C [[buffer(2)]],
-    constant uint& M [[buffer(3)]],
-    constant uint& N [[buffer(4)]],
-    constant uint& K [[buffer(5)]],
-    uint2 gid [[thread_position_in_grid]],
-    uint2 tid [[thread_position_in_threadgroup]]
-) {{
-    const uint row = gid.y * {tile_m} + tid.y;
-    const uint col = gid.x * {tile_n} + tid.x;
-    
-    if (row >= M || col >= N) return;
-    
-    {dtype_str} sum = 0.0;
-    
-    // Use SIMD group matrix operations when available
-    for (uint _k = 0; _k < K; _k++) {{
-        sum += A[row * K + _k] * B[_k * N + col];
-    }}
-    
-    C[row * N + col] = sum;
-}}
-"#
-    ))
-}
-
-/// Execute tensor core operation
-#[allow(dead_code)]
-fn execute_tensor_core_operation<T>(
-    manager: &TensorCoreManager,
-    kernel_source: &str,
-    a: &GpuBuffer<T>,
-    b: &GpuBuffer<T>,
-    c: &mut GpuBuffer<T>,
-    m: usize,
-    n: usize,
-    k: usize,
-) -> Result<(), TensorCoreError>
+/// Product of matrices of `F`, or `false` if `T` is another type
+fn multiply<T, F>(a: &Vec<T>, b: &Vec<T>, c: &mut Vec<T>, (m, n, k): (usize, usize, usize)) -> bool
 where
-    T: crate::gpu::GpuDataType,
+    T: 'static,
+    F: Copy + Default + std::ops::AddAssign + std::ops::Mul<Output = F> + 'static,
 {
-    // In _a real implementation, this would:
-    // 1. Compile the kernel _source for the target backend
-    // 2. Set kernel arguments (buffers A, B, C and dimensions)
-    // 3. Calculate optimal grid and block dimensions
-    // 4. Launch the kernel with tensor core support
-    // 5. Synchronize and check for errors
-
-    let tile_size = manager.config().tile_size;
-    let grid_dim_x = n.div_ceil(tile_size.1);
-    let grid_dim_y = m.div_ceil(tile_size.0);
-
-    eprintln!("Executing tensor core GEMM:");
-    eprintln!(
-        "  Kernel _source length: {} characters",
-        kernel_source.len()
-    );
-    eprintln!("  Dimensions: {m}x{n}x{k}");
-    eprintln!("  Grid dimensions: {grid_dim_x}x{grid_dim_y}");
-    eprintln!("  Tile size: {tile_size:?}");
-    eprintln!("  Backend: {:?}", manager.backend);
-    eprintln!("  Data type: {}", manager.config().datatype);
-
-    // Placeholder for actual kernel execution
-    Ok(())
+    use std::any::Any;
+    let (Some(a), Some(b), Some(c)) = (
+        (a as &dyn Any).downcast_ref::<Vec<F>>(),
+        (b as &dyn Any).downcast_ref::<Vec<F>>(),
+        (c as &mut dyn Any).downcast_mut::<Vec<F>>(),
+    ) else {
+        return false;
+    };
+    c[..m * n].fill(F::default());
+    for i in 0..m {
+        for l in 0..k {
+            let factor = a[i * k + l];
+            for j in 0..n {
+                c[i * n + j] += factor * b[l * n + j];
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -938,5 +602,33 @@ mod tests {
         // Test that we can create a config
         assert!(config.auto_convert);
         assert_eq!(config.tile_size, (16, 16));
+    }
+
+    #[test]
+    fn products_are_computed() {
+        let manager = TensorCoreManager::new(GpuBackend::Cpu).expect("manager");
+        let context = crate::gpu::GpuContext::new(GpuBackend::Cpu).expect("context");
+        let a = context.create_buffer_from_slice(&[1.0f64, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let b = context.create_buffer_from_slice(&[1.0f64, -1.0, 0.5, 2.0, 0.0, 3.0]);
+        // One entry more than the product has
+        let mut c = context.create_buffer_from_slice(&[7.0f64; 5]);
+        tensor_core_gemm(&manager, &a, &b, &mut c, 2, 2, 3).expect("product");
+        assert_eq!(c.to_vec(), [2.0, 12.0, 6.5, 24.0, 7.0]);
+        assert!(tensor_core_gemm(&manager, &a, &b, &mut c, 3, 2, 3).is_err());
+
+        let bytes = context.create_buffer_from_slice(&[1u8; 4]);
+        let mut result = context.create_buffer_from_slice(&[9u8; 4]);
+        assert!(tensor_core_gemm(&manager, &bytes, &bytes, &mut result, 2, 2, 2).is_err());
+        assert_eq!(result.to_vec(), [9; 4]);
+    }
+
+    #[test]
+    fn absent_hardware_is_not_available() {
+        for backend in [GpuBackend::Cuda, GpuBackend::Rocm] {
+            assert!(matches!(
+                TensorCoreManager::new(backend),
+                Err(TensorCoreError::NotAvailable)
+            ));
+        }
     }
 }

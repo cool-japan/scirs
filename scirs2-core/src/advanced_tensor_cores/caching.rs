@@ -30,6 +30,13 @@ pub struct SmartCacheSystem {
     /// Cache analytics
     #[allow(dead_code)]
     cache_analytics: CacheAnalytics,
+    /// Lookups that found something, and all lookups with their time
+    hits: u64,
+    lookups: u64,
+    lookup_time: Duration,
+    /// Entries that were stored, and those that were evicted
+    stored: u64,
+    evicted: u64,
     /// Eviction policy
     #[allow(dead_code)]
     eviction_policy: EvictionPolicy,
@@ -257,13 +264,12 @@ impl SmartCacheSystem {
     pub fn new() -> CoreResult<Self> {
         Ok(Self {
             configuration_cache: HashMap::new(),
-            cache_analytics: CacheAnalytics {
-                hit_rate: 0.0,
-                miss_rate: 1.0,
-                avg_lookup_time: Duration::from_micros(10),
-                utilization: 0.0,
-                eviction_rate: 0.0,
-            },
+            cache_analytics: CacheAnalytics::default(),
+            hits: 0,
+            lookups: 0,
+            lookup_time: Duration::ZERO,
+            stored: 0,
+            evicted: 0,
             eviction_policy: EvictionPolicy::Adaptive,
             prefetch_engine: PrefetchEngine::new()?,
             cache_optimizer: CacheOptimizer::new()?,
@@ -274,29 +280,18 @@ impl SmartCacheSystem {
         &mut self,
         operation: &TensorOperation,
     ) -> CoreResult<Option<CachedConfiguration>> {
+        let start = Instant::now();
         let cache_key = self.generate_cache_key(operation)?;
-
-        if let Some(cached_config) = self.configuration_cache.get_mut(&cache_key) {
-            // Update access statistics
-            cached_config.last_accessed = Instant::now();
-            cached_config.usage_stats.access_count += 1;
-
-            // Clone the config before updating analytics to avoid borrow conflicts
-            let config_clone = cached_config.clone();
-
-            // Update analytics
-            self.update_hit_statistics();
-
-            Ok(Some(config_clone))
-        } else {
-            // Cache miss
-            self.update_miss_statistics();
-
-            // Try to predict what should be prefetched
-            self.predict_and_prefetch(operation)?;
-
-            Ok(None)
-        }
+        let found = self.configuration_cache.get_mut(&cache_key).map(|config| {
+            config.last_accessed = Instant::now();
+            config.usage_stats.access_count += 1;
+            config.clone()
+        });
+        self.hits += u64::from(found.is_some());
+        self.lookups += 1;
+        self.lookup_time += start.elapsed();
+        self.update_cache_analytics();
+        Ok(found)
     }
 
     pub fn store_configuration(
@@ -325,10 +320,13 @@ impl SmartCacheSystem {
 
         // Check if cache is full and eviction is needed
         if self.configuration_cache.len() >= self.get_max_cache_size() {
+            let before = self.configuration_cache.len();
             self.evict_entry()?;
+            self.evicted += (before - self.configuration_cache.len()) as u64;
         }
 
         self.configuration_cache.insert(cache_key, cached_config);
+        self.stored += 1;
         self.update_cache_analytics();
 
         Ok(())
@@ -337,12 +335,15 @@ impl SmartCacheSystem {
     fn generate_cache_key(&self, operation: &TensorOperation) -> CoreResult<String> {
         // Create a unique key based on operation characteristics
         let key = format!(
-            "{}_{}_{}_{}_{}",
+            "{}_{}_{}_{:?}_{:?}_{:?}_{}_{:?}",
             operation.dimensions.0, // batch_size equivalent
             operation.dimensions.1, // sequence_length equivalent
             operation.dimensions.2, // hidden_size equivalent
-            format!("{:?}", operation.input_type).len() as u8, // dtype equivalent (using debug format length)
-            format!("{:?}", operation.op_type).len() as u8 // operation_type equivalent (using debug format length)
+            operation.input_type,
+            operation.op_type,
+            operation.output_type,
+            operation.mixed_precision,
+            operation.sparsity
         );
         Ok(key)
     }
@@ -480,72 +481,18 @@ impl SmartCacheSystem {
         Ok(())
     }
 
-    fn update_hit_statistics(&mut self) {
-        let total_hits = self.cache_analytics.hit_rate * 100.0 + 1.0;
-        let total_accesses = total_hits / self.cache_analytics.hit_rate.max(0.01);
-        self.cache_analytics.hit_rate = total_hits / (total_accesses + 1.0);
-        self.cache_analytics.miss_rate = 1.0 - self.cache_analytics.hit_rate;
-    }
-
-    fn update_miss_statistics(&mut self) {
-        let total_misses = self.cache_analytics.miss_rate * 100.0 + 1.0;
-        let total_accesses = total_misses / self.cache_analytics.miss_rate.max(0.01);
-        self.cache_analytics.miss_rate = total_misses / (total_accesses + 1.0);
-        self.cache_analytics.hit_rate = 1.0 - self.cache_analytics.miss_rate;
-    }
-
     fn update_cache_analytics(&mut self) {
-        self.cache_analytics.utilization =
-            self.configuration_cache.len() as f64 / self.get_max_cache_size() as f64;
+        let share = |part: u64, all: u64| part as f64 / all.max(1) as f64;
+        let hit_rate = share(self.hits, self.lookups);
+        self.cache_analytics = CacheAnalytics {
+            hit_rate,
+            miss_rate: 1.0 - hit_rate,
+            avg_lookup_time: self.lookup_time.div_f64(self.lookups.max(1) as f64),
+            utilization: self.configuration_cache.len() as f64 / self.get_max_cache_size() as f64,
+            eviction_rate: share(self.evicted, self.stored),
+        };
     }
 
-    fn predict_and_prefetch(&mut self, operation: &TensorOperation) -> CoreResult<()> {
-        // Analyze access patterns and predict what to prefetch
-        let pattern = self.analyze_access_pattern(operation)?;
-
-        if let Some(prediction) = self.predict_next_access(&pattern)? {
-            // Prefetch the predicted configuration
-            self.prefetch_configuration(&prediction)?;
-        }
-
-        Ok(())
-    }
-
-    fn analyze_access_pattern(&self, operation: &TensorOperation) -> CoreResult<AccessPattern> {
-        // Simplified pattern analysis - map from actual TensorOperation fields
-        if operation.dimensions.0 > 32 {
-            // batch_size equivalent
-            Ok(AccessPattern::Sequential)
-        } else if operation.dimensions.1 > 512 {
-            // sequence_length equivalent
-            Ok(AccessPattern::Temporal)
-        } else {
-            Ok(AccessPattern::Random)
-        }
-    }
-
-    fn predict_next_access(&self, pattern: &AccessPattern) -> CoreResult<Option<String>> {
-        // Simplified prediction based on pattern
-        match pattern {
-            AccessPattern::Sequential => {
-                // Predict next sequential access
-                Ok(Some("next_sequential_config".to_string()))
-            }
-            AccessPattern::Temporal => {
-                // Predict based on temporal locality
-                Ok(Some("temporal_config".to_string()))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    fn prefetch_configuration(&mut self, config_id: &str) -> CoreResult<()> {
-        // Simplified prefetching - in practice would actually fetch and prepare configuration
-        println!("Prefetching configuration: {}", config_id);
-        Ok(())
-    }
-
-    /// Get cache statistics
     pub fn get_cache_analytics(&self) -> &CacheAnalytics {
         &self.cache_analytics
     }
@@ -553,13 +500,9 @@ impl SmartCacheSystem {
     /// Clear the cache
     pub fn clear_cache(&mut self) {
         self.configuration_cache.clear();
-        self.cache_analytics = CacheAnalytics {
-            hit_rate: 0.0,
-            miss_rate: 1.0,
-            avg_lookup_time: Duration::from_micros(10),
-            utilization: 0.0,
-            eviction_rate: 0.0,
-        };
+        (self.hits, self.lookups, self.stored, self.evicted) = (0, 0, 0, 0);
+        self.lookup_time = Duration::ZERO;
+        self.cache_analytics = CacheAnalytics::default();
     }
 
     /// Get cache size
@@ -575,9 +518,6 @@ impl SmartCacheSystem {
         if current_hit_rate < 0.5 {
             // Low hit rate - consider changing eviction policy
             self.eviction_policy = EvictionPolicy::Adaptive;
-        } else if current_hit_rate > 0.9 {
-            // Very high hit rate - might increase cache size if beneficial
-            // This would be implemented based on memory constraints
         }
 
         Ok(())
@@ -595,10 +535,10 @@ impl PrefetchEngine {
             },
             prefetch_decisions: Vec::new(),
             prefetch_metrics: PrefetchMetrics {
-                accuracy: 0.8,
-                hit_rate: 0.7,
-                bandwidth_saved: 0.3,
-                latency_reduction: Duration::from_millis(5),
+                accuracy: 0.0,
+                hit_rate: 0.0,
+                bandwidth_saved: 0.0,
+                latency_reduction: Duration::ZERO,
             },
         })
     }
@@ -725,12 +665,7 @@ impl PrefetchEngine {
             .count();
 
         self.prefetch_metrics.accuracy = successful_decisions as f64 / total_decisions as f64;
-        self.prefetch_metrics.hit_rate = self.prefetch_metrics.accuracy; // Simplified
-
-        // Update bandwidth and latency estimates based on success rate
-        self.prefetch_metrics.bandwidth_saved = self.prefetch_metrics.accuracy * 0.4;
-        self.prefetch_metrics.latency_reduction =
-            Duration::from_millis((self.prefetch_metrics.accuracy * 10.0) as u64);
+        self.prefetch_metrics.hit_rate = self.prefetch_metrics.accuracy;
     }
 
     /// Get prefetch effectiveness metrics
@@ -746,7 +681,7 @@ impl CacheOptimizer {
             performance_model: CachePerformanceModel {
                 parameters: HashMap::new(),
                 predictions: HashMap::new(),
-                accuracy: 0.85,
+                accuracy: 0.0,
             },
             optimization_history: Vec::new(),
         })
@@ -1070,7 +1005,7 @@ impl Default for CacheAnalytics {
         Self {
             hit_rate: 0.0,
             miss_rate: 1.0,
-            avg_lookup_time: Duration::from_micros(10),
+            avg_lookup_time: Duration::ZERO,
             utilization: 0.0,
             eviction_rate: 0.0,
         }

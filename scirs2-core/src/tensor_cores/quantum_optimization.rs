@@ -1,13 +1,13 @@
 //! Quantum-Inspired Optimization for Tensor Operations
 //!
-//! This module provides quantum-inspired optimization algorithms for enhancing
-//! tensor core performance through variational principles and quantum-like
-//! state management in classical systems.
+//! The optimizer is gradient descent with derivatives by central differences. "Amplitudes" and
+//! "phases" are numbers that change the length of the step of each parameter; nothing here is a
+//! simulation of a quantum system.
 
 use crate::error::CoreResult;
 use std::time::Duration;
 
-/// Quantum-inspired optimization engine for advanced tensor operations
+/// Gradient descent with its own, slowly changing rate for each parameter
 #[allow(dead_code)]
 #[derive(Debug)]
 pub struct QuantumInspiredOptimizer {
@@ -47,7 +47,7 @@ pub struct OptimizationStep {
     objective_value: f64,
     /// Gradient estimate
     gradient: Vec<f64>,
-    /// Uncertainty estimate
+    /// Length of the gradient
     uncertainty: f64,
 }
 
@@ -92,7 +92,10 @@ impl QuantumInspiredOptimizer {
         })
     }
 
-    /// Perform quantum-inspired optimization step
+    /// Perform one step of gradient descent
+    ///
+    /// The rate of a parameter is `learningrate * a (1 + cos φ)`, where `a` starts at `1 / sqrt(n)`
+    /// for `n` parameters and slowly falls, and `φ` starts at 0 and adds up 1 % of the gradients.
     pub fn optimize_step(
         &mut self,
         objective_function: &dyn Fn(&[f64]) -> f64,
@@ -153,7 +156,7 @@ impl QuantumInspiredOptimizer {
         Ok(step)
     }
 
-    /// Add entanglement pattern between parameters
+    /// Store an entanglement pattern between parameters; it has no effect on the optimization
     pub fn add_entanglement(
         &mut self,
         param_indices: Vec<usize>,
@@ -228,7 +231,7 @@ pub struct ConvergenceMetrics {
     pub convergence_rate: f64,
     /// Number of optimization steps
     pub optimization_steps: usize,
-    /// Quantum coherence measure
+    /// Sum of the amplitudes, which are factors of the learning rates
     pub quantum_coherence: f64,
 }
 

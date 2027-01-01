@@ -403,7 +403,7 @@ mod gpu_implementation {
             Ok(())
         }
 
-        /// Optimize tensor operation with AI-driven approach
+        /// Choose the settings of an operation, see [`AIOptimizationEngine::optimize_with_ai`]
         pub fn optimize_tensor_operation(
             &self,
             operation: &TensorOperation,
@@ -431,7 +431,7 @@ mod gpu_implementation {
                     kernel_params: cached_config.kernel_params,
                     predicted_performance: cached_config.performance.clone(),
                     optimization_strategy: "cached".to_string(),
-                    confidence_score: 0.95,
+                    confidence_score: 0.0,
                 });
             }
 
@@ -508,49 +508,24 @@ mod gpu_implementation {
             Ok(tuning_result)
         }
 
-        /// Get comprehensive performance analytics
+        /// Not available: the times, the throughput and the energy are not recorded
+        ///
+        /// # Errors
+        ///
+        /// Always `NotImplementedError`. For the cache see
+        /// [`SmartCacheSystem::get_cache_analytics`], and for one kernel
+        /// [`auto_tune_kernel`](Self::auto_tune_kernel).
         pub fn get_performance_analytics(&self) -> CoreResult<TensorCoreAnalytics> {
-            let analytics_engine = self.analytics_engine.lock().map_err(|e| {
-                CoreError::InvalidArgument(crate::error::ErrorContext::new(format!(
-                    "Failed to acquire analytics engine lock: {e}"
-                )))
-            })?;
-
-            // Create comprehensive analytics
-            Ok(TensorCoreAnalytics {
-                performance_stats: PerformanceStatistics {
-                    avg_execution_time: Duration::from_millis(100),
-                    throughput_stats: ThroughputStatistics {
-                        mean: 1000.0,
-                        std_dev: 100.0,
-                        p95: 1200.0,
-                        p99: 1300.0,
-                        max: 1500.0,
-                    },
-                    memory_utilization: 0.8,
-                    gpu_utilization: 0.9,
-                    error_rates: HashMap::new(),
-                },
-                optimization_effectiveness: 0.85,
-                cache_performance: CacheAnalytics::default(),
-                energy_efficiency: EnergyEfficiencyMetrics {
-                    operations_per_joule: 1000.0,
-                    performance_per_watt: 10.0,
-                    energy_trend: TrendDirection::Decreasing,
-                    carbon_footprint_grams: 50.0,
-                },
-                learning_progress: LearningProgress {
-                    total_iterations: 1000,
-                    successful_optimizations: 850,
-                    failed_optimizations: 150,
-                    average_improvement: 0.15,
-                    best_performance: 1500.0,
-                },
-                recommendations: vec![],
-            })
+            Err(CoreError::NotImplementedError(
+                crate::error::ErrorContext::new("The performance of operations is not recorded"),
+            ))
         }
 
-        /// Predict performance for a given configuration
+        /// Not available: see [`PerformancePredictor::predict_performance`]
+        ///
+        /// # Errors
+        ///
+        /// Always `NotImplementedError`.
         pub fn predict_performance(
             &self,
             _operation: &TensorOperation,
@@ -566,30 +541,20 @@ mod gpu_implementation {
             performance_predictor.predict_performance(kernel_params)
         }
 
-        /// Optimize energy consumption
+        /// Not available: the power is neither measured nor controlled
+        ///
+        /// # Errors
+        ///
+        /// Always `NotImplementedError`.
         pub fn optimize_energy_consumption(
             &self,
             backend: GpuBackend,
         ) -> CoreResult<EnergyOptimizationResult> {
-            let monitoring = self.monitoring.read().map_err(|e| {
-                CoreError::InvalidArgument(crate::error::ErrorContext::new(format!(
-                    "Failed to acquire monitoring lock: {e}"
-                )))
-            })?;
-
-            let power_info = monitoring.get_power_information(backend)?;
-
-            // Simple energy optimization simulation
-            let optimized_power = power_info.current_power_watts * 0.85; // 15% reduction
-            let power_savings = power_info.current_power_watts - optimized_power;
-
-            Ok(EnergyOptimizationResult {
-                original_power_watts: power_info.current_power_watts,
-                optimized_power_watts: optimized_power,
-                power_savings_watts: power_savings,
-                efficiency_improvement: 0.15,
-                power_info,
-            })
+            Err(CoreError::NotImplementedError(
+                crate::error::ErrorContext::new(format!(
+                    "The power of {backend:?} is neither measured nor controlled"
+                )),
+            ))
         }
 
         // Private helper methods
@@ -755,6 +720,156 @@ mod tests {
             "expected multiple real configurations to be benchmarked, got {}",
             result.evaluations
         );
+    }
+
+    #[test]
+    fn what_is_not_measured_is_an_error() {
+        fn refused<T>(result: CoreResult<T>) -> bool {
+            matches!(result, Err(CoreError::NotImplementedError(_)))
+        }
+        let coordinator = AdvancedTensorCoreCoordinator::default();
+        assert!(refused(coordinator.get_performance_analytics()));
+        assert!(refused(
+            coordinator.optimize_energy_consumption(GpuBackend::Cpu)
+        ));
+        assert!(refused(coordinator.predict_performance(
+            &TensorOperation::default(),
+            &TensorCoreConfig::default(),
+            &KernelParameters::default(),
+        )));
+        let mut environment = EnvironmentDetector::new().expect("detector");
+        assert!(refused(environment.update_system_load()));
+        assert!(environment.get_system_load().cpu_utilization.is_nan());
+        assert!(environment.get_system_health_score().is_nan());
+        let mut profiler = HardwareProfiler::new().expect("profiler");
+        assert!(refused(profiler.profile_device(GpuBackend::Cuda)));
+        assert!(profiler.get_device_specs(&GpuBackend::Cuda).is_none());
+        let mut analytics = RealTimeAnalytics::new().expect("analytics");
+        assert!(analytics.collect_data().expect("no collector").is_empty());
+        analytics
+            .add_collector(
+                "power".to_string(),
+                CollectorType::PowerMetrics,
+                Duration::ZERO,
+            )
+            .expect("collector");
+        assert!(refused(analytics.collect_data()));
+        let mut health = HealthMonitor::new().expect("monitor");
+        assert!(matches!(
+            health.update_health().expect("status"),
+            HealthStatus::Unknown
+        ));
+    }
+
+    #[test]
+    fn the_cache_counts_and_keeps_operations_apart() {
+        let mut cache = SmartCacheSystem::new().expect("cache");
+        let float16 = TensorOperation {
+            input_type: TensorDataType::Float16,
+            ..TensorOperation::default()
+        };
+        // The names of these types have the same length.
+        let float32 = TensorOperation::default();
+        cache
+            .store_configuration(
+                &float16,
+                TensorCoreConfig::default(),
+                KernelParameters::default(),
+                PerformanceMetrics::default(),
+            )
+            .expect("stored");
+        assert!(cache
+            .lookup_configuration(&float32)
+            .expect("miss")
+            .is_none());
+        for _ in 0..3 {
+            assert!(cache.lookup_configuration(&float16).expect("hit").is_some());
+        }
+        let analytics = cache.get_cache_analytics();
+        assert_eq!((analytics.hit_rate, analytics.miss_rate), (0.75, 0.25));
+        assert_eq!(analytics.utilization, 0.001);
+        assert_eq!(analytics.eviction_rate, 0.0);
+    }
+
+    #[test]
+    fn load_moves_from_the_busiest_to_the_idlest_device() {
+        let mut balancer = LoadBalancer::new().expect("balancer");
+        let load = |current_workload: f64| DeviceLoad {
+            current_workload,
+            queue_length: 0,
+            response_time: Duration::from_millis(4),
+            utilization: operations::ResourceUtilization {
+                compute_utilization: HashMap::new(),
+                memory_utilization: HashMap::new(),
+                bandwidth_utilization: HashMap::new(),
+                power_utilization: HashMap::new(),
+            },
+        };
+        balancer.update_device_load(GpuBackend::Cpu, load(1.0));
+        assert!(balancer.balance_load().expect("one device").is_none());
+        balancer.update_device_load(GpuBackend::Wgpu, load(4.0));
+        balancer.update_device_load(GpuBackend::Metal, load(2.0));
+        let decision = balancer.balance_load().expect("loads").expect("decision");
+        assert_eq!(decision.source_device, GpuBackend::Wgpu);
+        assert_eq!(decision.target_device, GpuBackend::Cpu);
+        assert_eq!(decision.workload_size, 1.5);
+    }
+
+    #[test]
+    fn aggregates_and_alerts() {
+        let data: Vec<AnalyticsDataPoint> = [4.0, 1.0, 3.0, 10.0]
+            .iter()
+            .map(|&value| AnalyticsDataPoint {
+                value,
+                ..AnalyticsDataPoint::default()
+            })
+            .collect();
+        // numpy.median, numpy.percentile(x, 75) and numpy.std
+        for (function, wanted) in [
+            (AggregationFunction::Median, 3.5),
+            (AggregationFunction::Percentile(75.0), 5.5),
+            (AggregationFunction::StandardDeviation, 3.3541019662496847),
+        ] {
+            let mut aggregator = DataAggregator::new(function, Duration::from_secs(60));
+            aggregator.process_data(&data).expect("aggregated");
+            assert!((aggregator.results()[0].value - wanted).abs() < 1e-14);
+        }
+
+        let rule = |condition| AlertRule {
+            id: "rule".to_string(),
+            name: "rule".to_string(),
+            condition,
+            severity: AlertSeverity::Low,
+            notifications: Vec::new(),
+        };
+        let above = || AlertCondition::Threshold {
+            metric: "default".to_string(),
+            operator: ComparisonOperator::GreaterThan,
+            value: 2.0,
+        };
+        let mut alerts = AlertSystem::new().expect("alerts");
+        alerts.add_rule(rule(above()));
+        alerts.add_rule(rule(above()));
+        let found = alerts.check_alerts(&data).expect("checked");
+        assert_eq!(found.len(), 2);
+        assert_ne!(found[0].id, found[1].id);
+        alerts.add_rule(rule(AlertCondition::Custom("other".to_string())));
+        assert!(alerts.check_alerts(&data).is_err());
+    }
+
+    #[test]
+    fn the_optimizers_reach_a_minimum() {
+        let objective = |x: &[f64]| (x[0] - 1.0).powi(2) + 2.0 * (x[1] + 0.5).powi(2);
+        let mut first = optimization::QuantumInspiredOptimizer::new(2).expect("optimizer");
+        let mut second = crate::tensor_cores::QuantumInspiredOptimizer::new(2).expect("optimizer");
+        for _ in 0..400 {
+            first.optimize_step(&objective, 0.1).expect("step");
+            second.optimize_step(&objective, 0.1).expect("step");
+        }
+        let best = first.get_convergence_metrics().best_objective_value;
+        assert!(best < 1e-8, "{best}");
+        let best = second.get_convergence_metrics().best_objective_value;
+        assert!(best < 1e-8, "{best}");
     }
 
     /// Without an initialized auto-tuner for the requested backend, tuning

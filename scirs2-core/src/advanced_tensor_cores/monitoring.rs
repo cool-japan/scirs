@@ -4,7 +4,7 @@
 //! performance monitoring, health tracking, anomaly detection, and alerting.
 
 use super::*;
-use crate::error::{CoreError, CoreResult};
+use crate::error::{CoreError, CoreResult, ErrorContext};
 
 #[cfg(feature = "gpu")]
 use std::collections::HashMap;
@@ -912,6 +912,11 @@ impl RealTimeAnalytics {
     }
 
     /// Collect analytics data
+    /// Collect the data of all collectors that are due
+    ///
+    /// # Errors
+    ///
+    /// `NotImplementedError` if a collector is due, as there are no sources of data.
     pub fn collect_data(&mut self) -> CoreResult<Vec<AnalyticsDataPoint>> {
         let mut all_data = Vec::new();
 
@@ -940,67 +945,11 @@ impl RealTimeAnalytics {
         &self,
         collector_type: &CollectorType,
     ) -> CoreResult<Vec<AnalyticsDataPoint>> {
-        let now = Instant::now();
-        let mut metadata = HashMap::new();
-
-        match collector_type {
-            CollectorType::PerformanceMetrics => {
-                metadata.insert("category".to_string(), "performance".to_string());
-                Ok(vec![
-                    AnalyticsDataPoint {
-                        timestamp: now,
-                        metric: "throughput".to_string(),
-                        value: 1000.0 + (rand::random::<f64>() * 200.0),
-                        metadata: metadata.clone(),
-                    },
-                    AnalyticsDataPoint {
-                        timestamp: now,
-                        metric: "latency".to_string(),
-                        value: 50.0 + (rand::random::<f64>() * 20.0),
-                        metadata: metadata.clone(),
-                    },
-                ])
-            }
-            CollectorType::ResourceUtilization => {
-                metadata.insert("category".to_string(), "resources".to_string());
-                Ok(vec![
-                    AnalyticsDataPoint {
-                        timestamp: now,
-                        metric: "cpu_utilization".to_string(),
-                        value: 0.7 + (rand::random::<f64>() * 0.3),
-                        metadata: metadata.clone(),
-                    },
-                    AnalyticsDataPoint {
-                        timestamp: now,
-                        metric: "memory_utilization".to_string(),
-                        value: 0.6 + (rand::random::<f64>() * 0.3),
-                        metadata: metadata.clone(),
-                    },
-                ])
-            }
-            CollectorType::ThermalMetrics => {
-                metadata.insert("category".to_string(), "thermal".to_string());
-                Ok(vec![AnalyticsDataPoint {
-                    timestamp: now,
-                    metric: "gpu_temperature".to_string(),
-                    value: 70.0 + (rand::random::<f64>() * 15.0),
-                    metadata: metadata.clone(),
-                }])
-            }
-            CollectorType::PowerMetrics => {
-                metadata.insert("category".to_string(), "power".to_string());
-                Ok(vec![AnalyticsDataPoint {
-                    timestamp: now,
-                    metric: "power_consumption".to_string(),
-                    value: 200.0 + (rand::random::<f64>() * 100.0),
-                    metadata: metadata.clone(),
-                }])
-            }
-            _ => Ok(vec![]),
-        }
+        Err(CoreError::NotImplementedError(ErrorContext::new(format!(
+            "There is no source of {collector_type:?}"
+        ))))
     }
 
-    /// Process aggregations
     pub fn process_aggregations(&mut self) -> CoreResult<()> {
         // First, collect the time windows for each aggregator
         let time_windows: Vec<Duration> = self.aggregators.iter().map(|a| a.time_window).collect();
@@ -1087,7 +1036,7 @@ impl AlertSystem {
 
                         if triggered {
                             return Ok(Some(Alert {
-                                id: format!("alert_{}", uuid::Uuid::new_v4()),
+                                id: next_alert_id(),
                                 rule_id: rule.id.clone(),
                                 message: format!(
                                     "Metric {} {} {}",
@@ -1122,7 +1071,7 @@ impl AlertSystem {
 
                     if rate > *rate_threshold {
                         return Ok(Some(Alert {
-                            id: format!("alert_{}", uuid::Uuid::new_v4()),
+                            id: next_alert_id(),
                             rule_id: rule.id.clone(),
                             message: format!("Rate of change for {} exceeded threshold", metric),
                             severity: rule.severity.clone(),
@@ -1133,8 +1082,11 @@ impl AlertSystem {
                     }
                 }
             }
-            _ => {
-                // Other condition types would be implemented here
+            AlertCondition::AnomalyDetection { .. } | AlertCondition::Custom(_) => {
+                return Err(CoreError::NotImplementedError(ErrorContext::new(format!(
+                    "The condition {:?}",
+                    rule.condition
+                ))));
             }
         }
 
@@ -1185,13 +1137,13 @@ impl VisualizationEngine {
     }
 
     /// Generate chart data
+    /// A description of the chart in words, without a picture
     pub fn generate_chart(
         &self,
         chart_name: &str,
         data: &[AnalyticsDataPoint],
     ) -> CoreResult<String> {
         if let Some(generator) = self.chart_generators.get(chart_name) {
-            // Simplified chart generation - in practice would create actual visualizations
             let chart_data = format!(
                 "Chart: {}\nType: {:?}\nData points: {}\nSample: {}",
                 generator.config.title,
@@ -1273,14 +1225,15 @@ impl TensorCoreMonitoring {
         Ok(())
     }
 
-    pub fn get_power_information(&self, _backend: GpuBackend) -> CoreResult<PowerInformation> {
-        Ok(PowerInformation {
-            current_power_watts: 150.0,
-            peak_power_watts: 300.0,
-            avg_power_watts: 180.0,
-            power_efficiency: 0.85,
-            temperature_celsius: 70.0,
-        })
+    /// Not available: the power is not measured
+    ///
+    /// # Errors
+    ///
+    /// Always `NotImplementedError`.
+    pub fn get_power_information(&self, backend: GpuBackend) -> CoreResult<PowerInformation> {
+        Err(CoreError::NotImplementedError(ErrorContext::new(format!(
+            "The power of {backend:?} is not measured"
+        ))))
     }
 
     /// Get current monitoring statistics
@@ -1300,23 +1253,13 @@ impl TensorCoreMonitoring {
 impl PerformanceMonitor {
     pub fn new() -> CoreResult<Self> {
         Ok(Self {
-            current_metrics: PerformanceMetrics {
-                execution_time: Duration::from_millis(100),
-                throughput: 1000.0,
-                memorybandwidth_util: 0.8,
-                compute_utilization: 0.9,
-                energy_efficiency: Some(500.0),
-                #[cfg(feature = "gpu")]
-                cache_metrics: crate::gpu::auto_tuning::CacheMetrics::default(),
-                #[cfg(not(feature = "gpu"))]
-                cache_metrics: Default::default(),
-            },
+            current_metrics: PerformanceMetrics::default(),
             historical_data: Vec::new(),
             trends: PerformanceTrends {
-                throughput_trend: TrendDirection::Increasing,
-                latency_trend: TrendDirection::Decreasing,
-                efficiency_trend: TrendDirection::Stable,
-                trend_confidence: 0.8,
+                throughput_trend: TrendDirection::Unknown,
+                latency_trend: TrendDirection::Unknown,
+                efficiency_trend: TrendDirection::Unknown,
+                trend_confidence: 0.0,
             },
             anomaly_detector: AnomalyDetector::new()?,
         })
@@ -1330,10 +1273,11 @@ impl PerformanceMonitor {
             metrics: self.current_metrics.clone(),
             workload_context: "tensor_operation".to_string(),
             environment: EnvironmentalConditions {
-                temperature: 70.0,
-                power_consumption: 200.0,
-                system_load: 0.7,
-                memory_pressure: 0.6,
+                // Not measured
+                temperature: f64::NAN,
+                power_consumption: f64::NAN,
+                system_load: f64::NAN,
+                memory_pressure: f64::NAN,
             },
         };
 
@@ -1419,19 +1363,13 @@ impl AnomalyDetector {
 impl HealthMonitor {
     pub fn new() -> CoreResult<Self> {
         Ok(Self {
-            current_health: HealthStatus::Healthy,
-            health_indicators: vec![HealthIndicator {
-                name: "temperature".to_string(),
-                value: 65.0,
-                healthy_range: (20.0, 85.0),
-                trend: TrendDirection::Stable,
-                last_updated: Instant::now(),
-            }],
+            current_health: HealthStatus::Unknown,
+            health_indicators: Vec::new(),
             health_trends: HealthTrends {
-                temperature_trend: TrendDirection::Stable,
-                error_rate_trend: TrendDirection::Decreasing,
-                degradation_trend: TrendDirection::Stable,
-                overall_trend: TrendDirection::Stable,
+                temperature_trend: TrendDirection::Unknown,
+                error_rate_trend: TrendDirection::Unknown,
+                degradation_trend: TrendDirection::Unknown,
+                overall_trend: TrendDirection::Unknown,
             },
             predictive_health: PredictiveHealthAnalysis::new()?,
         })
@@ -1457,7 +1395,9 @@ impl HealthMonitor {
             }
         }
 
-        self.current_health = if critical_count > 0 {
+        self.current_health = if self.health_indicators.is_empty() {
+            HealthStatus::Unknown
+        } else if critical_count > 0 {
             HealthStatus::Critical
         } else if warning_count > 0 {
             HealthStatus::Warning
@@ -1474,16 +1414,16 @@ impl PredictiveHealthAnalysis {
         Ok(Self {
             failure_model: FailurePredictionModel {
                 model_type: super::ModelType::RandomForest,
-                accuracy: 0.92,
+                accuracy: 0.0,
                 time_to_failure: HashMap::new(),
                 failure_probability: HashMap::new(),
             },
             maintenance_recommendations: vec![],
             reliability_metrics: ReliabilityMetrics {
-                mtbf: Duration::from_secs(365 * 24 * 3600), // 1 year
-                mttr: Duration::from_secs(4 * 3600),        // 4 hours
-                availability: 0.9999,
-                reliability_score: 0.95,
+                mtbf: Duration::ZERO,
+                mttr: Duration::ZERO,
+                availability: f64::NAN,
+                reliability_score: f64::NAN,
             },
         })
     }
@@ -1500,10 +1440,10 @@ impl UtilizationTracker {
                 seasonal_patterns: vec![],
             },
             efficiency_metrics: EfficiencyMetrics {
-                compute_efficiency: 0.85,
-                memory_efficiency: 0.78,
-                power_efficiency: 0.82,
-                overall_efficiency: 0.81,
+                compute_efficiency: f64::NAN,
+                memory_efficiency: f64::NAN,
+                power_efficiency: f64::NAN,
+                overall_efficiency: f64::NAN,
             },
         })
     }
@@ -1541,14 +1481,11 @@ impl UtilizationTracker {
                         / s.utilization.compute_utilization.len().max(1) as f64
                 })
                 .sum::<f64>()
-                / 10.0;
+                / self.utilization_history.len().min(10) as f64;
 
             self.efficiency_metrics.compute_efficiency = recent_avg;
-            self.efficiency_metrics.overall_efficiency =
-                (self.efficiency_metrics.compute_efficiency
-                    + self.efficiency_metrics.memory_efficiency
-                    + self.efficiency_metrics.power_efficiency)
-                    / 3.0;
+            // The other efficiencies are not measured.
+            self.efficiency_metrics.overall_efficiency = recent_avg;
         }
     }
 }
@@ -1560,6 +1497,11 @@ impl DataAggregator {
             time_window,
             results: Vec::new(),
         }
+    }
+
+    /// The values of the last calls of [`process_data`](Self::process_data), one for each metric
+    pub fn results(&self) -> &[AggregatedData] {
+        &self.results
     }
 
     pub fn process_data(&mut self, data: &[AnalyticsDataPoint]) -> CoreResult<()> {
@@ -1592,9 +1534,18 @@ impl DataAggregator {
                         points.iter().map(|p| p.value).fold(f64::INFINITY, f64::min)
                     }
                     AggregationFunction::Sum => points.iter().map(|p| p.value).sum(),
-                    _ => {
-                        // Default to mean for other functions
-                        points.iter().map(|p| p.value).sum::<f64>() / points.len() as f64
+                    AggregationFunction::StandardDeviation => {
+                        let n = points.len() as f64;
+                        let mean = points.iter().map(|p| p.value).sum::<f64>() / n;
+                        let squares = points.iter().map(|p| (p.value - mean).powi(2));
+                        (squares.sum::<f64>() / n).sqrt()
+                    }
+                    AggregationFunction::Median => quantile(&points, 0.5),
+                    AggregationFunction::Percentile(percent) => quantile(&points, percent / 100.0),
+                    AggregationFunction::Custom(name) => {
+                        return Err(CoreError::NotImplementedError(ErrorContext::new(format!(
+                            "The aggregation {name}"
+                        ))));
                     }
                 };
 
@@ -1602,7 +1553,7 @@ impl DataAggregator {
                     time_period: (window_start, now),
                     value: aggregated_value,
                     sample_count: points.len(),
-                    confidence_interval: Some((aggregated_value * 0.9, aggregated_value * 1.1)),
+                    confidence_interval: None,
                 };
 
                 self.results.push(aggregated_data);
@@ -1620,6 +1571,16 @@ impl DataAggregator {
 
 // Helper functions
 
+/// Quantile with linear interpolation between the sorted values
+fn quantile(points: &[&AnalyticsDataPoint], q: f64) -> f64 {
+    let mut values: Vec<f64> = points.iter().map(|p| p.value).collect();
+    values.sort_by(f64::total_cmp);
+    let position = q.clamp(0.0, 1.0) * (values.len() - 1) as f64;
+    let low = position.floor() as usize;
+    let high = position.ceil() as usize;
+    values[low] + (values[high] - values[low]) * (position - low as f64)
+}
+
 fn operator_to_str(op: &ComparisonOperator) -> &'static str {
     match op {
         ComparisonOperator::GreaterThan => ">",
@@ -1631,28 +1592,10 @@ fn operator_to_str(op: &ComparisonOperator) -> &'static str {
     }
 }
 
-// Mock random and UUID modules for compilation
-mod rand {
-    pub fn random<T>() -> T
-    where
-        T: Default,
-    {
-        T::default()
-    }
-}
-
-mod uuid {
-    pub struct Uuid;
-    impl Uuid {
-        pub fn new_v4() -> Self {
-            Uuid
-        }
-    }
-    impl std::fmt::Display for Uuid {
-        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            write!(f, "00000000-0000-0000-0000-000000000000")
-        }
-    }
+fn next_alert_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("alert_{number}")
 }
 
 impl Default for ChartConfig {

@@ -4,7 +4,7 @@
 //! adaptive scheduling, resource allocation, and load balancing across devices.
 
 use super::*;
-use crate::error::{CoreError, CoreResult};
+use crate::error::{CoreError, CoreResult, ErrorContext};
 
 #[cfg(feature = "gpu")]
 use std::collections::HashMap;
@@ -486,238 +486,21 @@ impl PerformancePredictor {
         })
     }
 
+    /// Not available: no model is trained
+    ///
+    /// # Errors
+    ///
+    /// Always `NotImplementedError`. Measure with
+    /// [`AutoTuner::tune`](crate::gpu::auto_tuning::AutoTuner::tune) instead.
     pub fn predict_performance(
         &self,
-        kernel_params: &KernelParameters,
+        _kernel_params: &KernelParameters,
     ) -> CoreResult<PerformancePrediction> {
-        // Advanced performance prediction using machine learning models
-
-        // Extract features from kernel parameters
-        let features = self.extract_features_from_kernel(kernel_params)?;
-
-        // Use ensemble of prediction models for robustness
-        let mut predictions = Vec::new();
-
-        for (model_name, model) in &self.prediction_models {
-            if let Ok(pred) = self.predict_with_model(model, &features) {
-                predictions.push(pred);
-            }
-        }
-
-        // If no models available, use heuristic prediction
-        if predictions.is_empty() {
-            return self.heuristic_prediction(kernel_params);
-        }
-
-        // Ensemble prediction - weighted average based on model accuracy
-        let weighted_prediction = self.ensemble_prediction(&predictions)?;
-
-        Ok(weighted_prediction)
+        Err(CoreError::NotImplementedError(ErrorContext::new(
+            "There is no trained model of the performance",
+        )))
     }
 
-    fn extract_features_from_kernel(
-        &self,
-        kernel_params: &KernelParameters,
-    ) -> CoreResult<Vec<f64>> {
-        // Extract numerical features from kernel parameters
-        let mut features = Vec::new();
-
-        // Basic kernel features - map from actual KernelParameters fields
-        features.push(kernel_params.work_group_size[0] as f64); // block_size.0 equivalent
-        features.push(kernel_params.work_group_size[1] as f64); // block_size.1 equivalent
-        features.push(kernel_params.global_work_size[0] as f64); // grid_size.0 equivalent
-        features.push(kernel_params.global_work_size[1] as f64); // grid_size.1 equivalent
-        features.push(if kernel_params.local_memory_size > 0 {
-            1.0
-        } else {
-            0.0
-        }); // use_shared_memory equivalent
-        features.push(1.0); // optimization_level placeholder
-
-        // Advanced features based on kernel parameters
-        let compute_density = (kernel_params.work_group_size[0] * kernel_params.work_group_size[1])
-            as f64
-            / (kernel_params.global_work_size[0] * kernel_params.global_work_size[1]) as f64;
-        features.push(compute_density);
-
-        // Memory access pattern features
-        let memory_coalescing_factor = if kernel_params.local_memory_size > 0 {
-            0.9
-        } else {
-            0.6
-        };
-        features.push(memory_coalescing_factor);
-
-        Ok(features)
-    }
-
-    fn predict_with_model(
-        &self,
-        model: &PredictionModel,
-        features: &[f64],
-    ) -> CoreResult<PerformancePrediction> {
-        // Simplified model prediction - in practice this would use actual ML models
-        match model.model_type {
-            PredictionModelType::LinearRegression => {
-                self.linear_regression_predict(model, features)
-            }
-            PredictionModelType::RandomForestRegressor => {
-                self.random_forest_predict(model, features)
-            }
-            PredictionModelType::NeuralNetworkRegressor => {
-                self.neural_network_predict(model, features)
-            }
-            _ => {
-                // Fallback to simple heuristic
-                let complexity = features.iter().sum::<f64>() / features.len() as f64;
-                Ok(PerformancePrediction {
-                    predicted_execution_time: Duration::from_millis((complexity * 10.0) as u64),
-                    predicted_throughput: 1000.0 / complexity,
-                    predicted_memory_usage: complexity * 100.0,
-                    predicted_power_consumption: complexity * 50.0,
-                    confidence_interval: (0.8, 1.2),
-                    prediction_accuracy: 0.75,
-                })
-            }
-        }
-    }
-
-    fn linear_regression_predict(
-        &self,
-        model: &PredictionModel,
-        features: &[f64],
-    ) -> CoreResult<PerformancePrediction> {
-        // Simple linear regression prediction
-        let mut prediction = 0.0;
-        for (i, &feature) in features.iter().enumerate() {
-            if i < model.parameters.len() {
-                prediction += feature * model.parameters[i];
-            }
-        }
-
-        Ok(PerformancePrediction {
-            predicted_execution_time: Duration::from_millis(prediction.max(1.0) as u64),
-            predicted_throughput: 1000.0 / prediction.max(1.0),
-            predicted_memory_usage: prediction * 50.0,
-            predicted_power_consumption: prediction * 25.0,
-            confidence_interval: (prediction * 0.9, prediction * 1.1),
-            prediction_accuracy: 0.8,
-        })
-    }
-
-    fn random_forest_predict(
-        &self,
-        _model: &PredictionModel,
-        features: &[f64],
-    ) -> CoreResult<PerformancePrediction> {
-        // Simplified random forest prediction
-        let complexity = features.iter().map(|f| f.abs()).sum::<f64>() / features.len() as f64;
-        let base_time = complexity * 5.0;
-
-        Ok(PerformancePrediction {
-            predicted_execution_time: Duration::from_millis(base_time as u64),
-            predicted_throughput: 2000.0 / base_time,
-            predicted_memory_usage: complexity * 75.0,
-            predicted_power_consumption: complexity * 30.0,
-            confidence_interval: (base_time * 0.85, base_time * 1.15),
-            prediction_accuracy: 0.85,
-        })
-    }
-
-    fn neural_network_predict(
-        &self,
-        _model: &PredictionModel,
-        features: &[f64],
-    ) -> CoreResult<PerformancePrediction> {
-        // Simplified neural network prediction with non-linear activation
-        let mut output = 0.0;
-        for &feature in features {
-            // Simple sigmoid-like activation
-            output += 1.0 / (1.0 + (-feature * 0.1).exp());
-        }
-        output *= 20.0; // Scale factor
-
-        Ok(PerformancePrediction {
-            predicted_execution_time: Duration::from_millis(output as u64),
-            predicted_throughput: 3000.0 / output.max(1.0),
-            predicted_memory_usage: output * 60.0,
-            predicted_power_consumption: output * 35.0,
-            confidence_interval: (output * 0.9, output * 1.1),
-            prediction_accuracy: 0.88,
-        })
-    }
-
-    fn ensemble_prediction(
-        &self,
-        predictions: &[PerformancePrediction],
-    ) -> CoreResult<PerformancePrediction> {
-        if predictions.is_empty() {
-            return Err(CoreError::InvalidInput(crate::error::ErrorContext::new(
-                "No predictions available for ensemble",
-            )));
-        }
-
-        let n = predictions.len() as f64;
-
-        // Weighted average based on prediction accuracy
-        let total_weight: f64 = predictions.iter().map(|p| p.prediction_accuracy).sum();
-
-        let mut weighted_time = 0.0;
-        let mut weighted_throughput = 0.0;
-        let mut weighted_memory = 0.0;
-        let mut weighted_power = 0.0;
-        let mut avg_accuracy = 0.0;
-
-        for pred in predictions {
-            let weight = pred.prediction_accuracy / total_weight;
-            weighted_time += pred.predicted_execution_time.as_millis() as f64 * weight;
-            weighted_throughput += pred.predicted_throughput * weight;
-            weighted_memory += pred.predicted_memory_usage * weight;
-            weighted_power += pred.predicted_power_consumption * weight;
-            avg_accuracy += pred.prediction_accuracy;
-        }
-
-        avg_accuracy /= n;
-
-        Ok(PerformancePrediction {
-            predicted_execution_time: Duration::from_millis(weighted_time as u64),
-            predicted_throughput: weighted_throughput,
-            predicted_memory_usage: weighted_memory,
-            predicted_power_consumption: weighted_power,
-            confidence_interval: (weighted_throughput * 0.9, weighted_throughput * 1.1),
-            prediction_accuracy: avg_accuracy,
-        })
-    }
-
-    fn heuristic_prediction(
-        &self,
-        kernel_params: &KernelParameters,
-    ) -> CoreResult<PerformancePrediction> {
-        // Fallback heuristic when no trained models are available
-        let total_threads = (kernel_params.work_group_size[0]
-            * kernel_params.work_group_size[1]
-            * kernel_params.global_work_size[0]
-            * kernel_params.global_work_size[1]) as f64;
-
-        let base_time_ms = (total_threads / 1000.0)
-            * if kernel_params.local_memory_size > 0 {
-                0.8
-            } else {
-                1.0
-            };
-        let estimated_throughput = total_threads * 100.0 / base_time_ms;
-
-        Ok(PerformancePrediction {
-            predicted_execution_time: Duration::from_millis(base_time_ms as u64),
-            predicted_throughput: estimated_throughput,
-            predicted_memory_usage: total_threads * 4.0, // 4 bytes per thread estimate
-            predicted_power_consumption: total_threads * 0.01, // 0.01W per thread estimate
-            confidence_interval: (estimated_throughput * 0.7, estimated_throughput * 1.3),
-            prediction_accuracy: 0.6, // Lower confidence for heuristic
-        })
-    }
-
-    /// Add historical performance data for model training
     pub fn add_historical_data(&mut self, data: super::PerformanceDataPoint) {
         self.historical_data.push(data);
 
@@ -759,63 +542,37 @@ impl AdaptiveScheduler {
         })
     }
 
+    /// Has no effect: operations are scheduled without regard to tuning results
     pub fn update_scheduling_policy(
         &mut self,
         _backend: GpuBackend,
         _kernel: &str,
         _result: &TuningResult,
     ) -> CoreResult<()> {
-        // Update scheduling policy based on tuning results
-        // This would analyze the performance and adjust scheduling strategies
         Ok(())
     }
 
     /// Schedule a tensor operation on the best available device
+    /// Schedule an operation on the preferred backend that is available
+    ///
+    /// The time of an operation is not known, so that `expected_completion` is the time of the
+    /// decision.
     pub fn schedule_operation(
         &mut self,
-        operation: &TensorOperation,
+        _operation: &TensorOperation,
     ) -> CoreResult<SchedulingDecision> {
-        // Analyze operation requirements
-        let requirements = self.analyze_operation_requirements(operation)?;
-
-        // Find best device based on current load and capabilities
-        let best_device = self.find_best_device(&requirements)?;
-
-        // Create scheduling decision
+        let now = Instant::now();
         let decision = SchedulingDecision {
-            task_id: format!("task_{}", operation.dimensions.0), // batch_size equivalent
-            device: best_device,
-            schedule_time: Instant::now(),
-            expected_completion: Instant::now() + Duration::from_millis(100),
+            task_id: format!("task_{}", self.scheduling_history.len()),
+            device: GpuBackend::preferred(),
+            schedule_time: now,
+            expected_completion: now,
             actual_completion: None,
             performance: None,
         };
 
         self.scheduling_history.push(decision.clone());
         Ok(decision)
-    }
-
-    fn analyze_operation_requirements(
-        &self,
-        operation: &TensorOperation,
-    ) -> CoreResult<ResourceRequirements> {
-        // Analyze tensor operation to determine resource requirements
-        let compute_complexity =
-            operation.dimensions.0 * operation.dimensions.1 * operation.dimensions.2; // batch_size * sequence_length * hidden_size
-
-        Ok(ResourceRequirements {
-            compute_units: (compute_complexity / 1000).max(1),
-            memory_gb: (compute_complexity as f64 * 4.0) / (1024.0 * 1024.0 * 1024.0), // 4 bytes per element
-            bandwidth_gbps: 100.0,                                                     // Estimate
-            energy_budget_joules: compute_complexity as f64 * 0.001,
-            max_latency_ms: 100.0,
-        })
-    }
-
-    fn find_best_device(&self, _requirements: &ResourceRequirements) -> CoreResult<GpuBackend> {
-        // Simple device selection - in practice this would consider actual device capabilities
-        // and current load from the load balancer
-        Ok(GpuBackend::Cuda) // Default to CUDA for simplicity
     }
 }
 
@@ -835,42 +592,22 @@ impl ResourceAllocator {
     }
 
     /// Allocate resources for a specific request
+    /// Not available: the resources of the devices are not known
+    ///
+    /// # Errors
+    ///
+    /// Always `NotImplementedError`.
     pub fn allocate_resources(
         &mut self,
-        request_id: String,
-        requirements: &ResourceRequirements,
+        _request_id: String,
+        _requirements: &ResourceRequirements,
     ) -> CoreResult<AllocationDecision> {
-        // Find best device that can satisfy requirements
-        let best_device = self.find_suitable_device(requirements)?;
-
-        // Create allocation
-        let allocation = AllocatedResources {
-            compute_units: requirements.compute_units,
-            memory_gb: requirements.memory_gb,
-            bandwidth_gbps: requirements.bandwidth_gbps,
-            power_watts: requirements.energy_budget_joules, // Simplified mapping
-        };
-
-        let decision = AllocationDecision {
-            request_id,
-            device: best_device,
-            allocated_resources: allocation,
-            allocation_time: Instant::now(),
-            expected_duration: Duration::from_millis(100),
-        };
-
-        self.allocation_history.push(decision.clone());
-        Ok(decision)
+        Err(CoreError::NotImplementedError(ErrorContext::new(
+            "The resources of the devices are not known",
+        )))
     }
 
-    fn find_suitable_device(&self, _requirements: &ResourceRequirements) -> CoreResult<GpuBackend> {
-        // Simple device selection based on available resources
-        // In practice, this would check actual resource availability
-        Ok(GpuBackend::Cuda)
-    }
-
-    /// Update resource utilization
-    pub fn update_utilization(&mut self, device: GpuBackend, utilization: ResourceUtilization) {
+    pub fn update_utilization(&mut self, _device: GpuBackend, utilization: ResourceUtilization) {
         self.resource_utilization = utilization;
     }
 }
@@ -882,10 +619,10 @@ impl LoadBalancer {
             device_loads: HashMap::new(),
             balancing_history: Vec::new(),
             balancing_metrics: BalancingMetrics {
-                load_variance: 0.1,
-                avg_response_time: Duration::from_millis(10),
-                throughput: 1000.0,
-                balancing_efficiency: 0.9,
+                load_variance: 0.0,
+                avg_response_time: Duration::ZERO,
+                throughput: 0.0,
+                balancing_efficiency: 0.0,
             },
         })
     }
@@ -893,39 +630,48 @@ impl LoadBalancer {
     /// Update device load information
     pub fn update_device_load(&mut self, device: GpuBackend, load: DeviceLoad) {
         self.device_loads.insert(device, load);
+        let n = self.device_loads.len() as f64;
+        let loads = self.device_loads.values();
+        let mean = loads.clone().map(|l| l.current_workload).sum::<f64>() / n;
+        self.balancing_metrics.load_variance = loads
+            .clone()
+            .map(|l| (l.current_workload - mean).powi(2))
+            .sum::<f64>()
+            / n;
+        self.balancing_metrics.avg_response_time =
+            loads.map(|l| l.response_time).sum::<Duration>() / n as u32;
     }
 
     /// Make load balancing decision
+    /// Move load from the device with the largest workload to that with the smallest one
+    ///
+    /// Returns `None` if the variance of the workloads, as given to
+    /// [`update_device_load`](Self::update_device_load), is at most 0.2. `workload_size` is half
+    /// of the difference, which makes the two equal.
     pub fn balance_load(&mut self) -> CoreResult<Option<BalancingDecision>> {
-        // Check if load balancing is needed
-        if !self.needs_balancing()? {
+        if self.balancing_metrics.load_variance.is_nan()
+            || self.balancing_metrics.load_variance <= 0.2
+        {
             return Ok(None);
         }
-
-        // Find source and target devices
-        let (source, target) = self.find_balancing_pair()?;
-
+        let workload =
+            |(device, load): (&GpuBackend, &DeviceLoad)| (*device, load.current_workload);
+        let loads = self.device_loads.iter().map(workload);
+        let by_load = |a: &(GpuBackend, f64), b: &(GpuBackend, f64)| a.1.total_cmp(&b.1);
+        let (Some((source, most)), Some((target, least))) =
+            (loads.clone().max_by(by_load), loads.min_by(by_load))
+        else {
+            return Ok(None);
+        };
         let decision = BalancingDecision {
             source_device: source,
             target_device: target,
-            workload_size: 0.3, // Move 30% of workload
+            workload_size: 0.5 * (most - least),
             decision_time: Instant::now(),
             reason: "Load imbalance detected".to_string(),
         };
-
         self.balancing_history.push(decision.clone());
         Ok(Some(decision))
-    }
-
-    fn needs_balancing(&self) -> CoreResult<bool> {
-        // Check if load variance exceeds threshold
-        Ok(self.balancing_metrics.load_variance > 0.2)
-    }
-
-    fn find_balancing_pair(&self) -> CoreResult<(GpuBackend, GpuBackend)> {
-        // Simple implementation - find highest and lowest loaded devices
-        // In practice, this would be more sophisticated
-        Ok((GpuBackend::Cuda, GpuBackend::OpenCL))
     }
 }
 
@@ -936,9 +682,9 @@ impl PriorityManager {
             task_priorities: HashMap::new(),
             priority_adjustments: Vec::new(),
             fairness_metrics: FairnessMetrics {
-                gini_coefficient: 0.3,
-                jains_index: 0.8,
-                avg_waiting_time: Duration::from_millis(50),
+                gini_coefficient: 0.0,
+                jains_index: 1.0,
+                avg_waiting_time: Duration::ZERO,
                 starvation_count: 0,
             },
         })
