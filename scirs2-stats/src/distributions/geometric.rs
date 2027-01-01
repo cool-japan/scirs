@@ -6,7 +6,6 @@ use crate::error::{StatsError, StatsResult};
 use crate::sampling::SampleableDistribution;
 use scirs2_core::numeric::{Float, NumCast};
 use scirs2_core::random::prelude::*;
-use scirs2_core::random::{Distribution, Geometric as RandGeometric};
 
 /// Geometric distribution structure
 ///
@@ -16,8 +15,6 @@ use scirs2_core::random::{Distribution, Geometric as RandGeometric};
 pub struct Geometric<F: Float> {
     /// Success probability (0 < p ≤ 1)
     pub p: F,
-    /// Random number generator
-    rand_distr: RandGeometric,
 }
 
 impl<F: Float + NumCast + std::fmt::Display> Geometric<F> {
@@ -40,24 +37,13 @@ impl<F: Float + NumCast + std::fmt::Display> Geometric<F> {
     /// ```
     pub fn new(p: F) -> StatsResult<Self> {
         // Validate parameters
-        if p <= F::zero() || p > F::one() {
+        if !(p > F::zero() && p <= F::one()) {
             return Err(StatsError::DomainError(
                 "Success probability must be between 0 and 1, exclusive of 0".to_string(),
             ));
         }
 
-        // Create RNG for Geometric distribution
-        let p_f64 = <f64 as scirs2_core::numeric::NumCast>::from(p).expect("Operation failed");
-        let rand_distr = match RandGeometric::new(p_f64) {
-            Ok(distr) => distr,
-            Err(_) => {
-                return Err(StatsError::ComputationError(
-                    "Failed to create Geometric distribution for sampling".to_string(),
-                ))
-            }
-        };
-
-        Ok(Geometric { p, rand_distr })
+        Ok(Geometric { p })
     }
 
     /// Calculate the probability mass function (PMF) at a given point
@@ -80,19 +66,13 @@ impl<F: Float + NumCast + std::fmt::Display> Geometric<F> {
     /// assert!((pmf_at_2 - 0.147).abs() < 1e-3);
     /// ```
     pub fn pmf(&self, k: F) -> F {
-        let zero = F::zero();
-        let one = F::one();
-
-        // Check if k is a non-negative integer
-        if k < zero || !Self::is_integer(k) {
-            return zero;
+        if k == F::zero() {
+            return self.p;
         }
-
-        let k_usize = k.to_usize().expect("Operation failed");
-
-        // PMF = p * (1 - p)^k
-        let q = one - self.p; // q = 1 - p
-        self.p * q.powf(F::from(k_usize).expect("Failed to convert to float"))
+        if k < F::zero() || !Self::is_integer(k) {
+            return F::zero();
+        }
+        self.p * (k * self.ln_failure()).exp()
     }
 
     /// Calculate the log of the probability mass function (log-PMF) at a given point
@@ -115,22 +95,16 @@ impl<F: Float + NumCast + std::fmt::Display> Geometric<F> {
     /// assert!((log_pmf_at_2 - (-1.9164)) < 1e-4);
     /// ```
     pub fn log_pmf(&self, k: F) -> F {
-        let zero = F::zero();
-        let neg_infinity = F::neg_infinity();
-
         // Check if k is a non-negative integer
-        if k < zero || !Self::is_integer(k) {
-            return neg_infinity;
+        if k < F::zero() || !Self::is_integer(k) {
+            return F::neg_infinity();
         }
 
-        let k_usize = k.to_usize().expect("Operation failed");
-        let k_f = F::from(k_usize).expect("Failed to convert to float");
-
-        // log-PMF = ln(p) + k * ln(1 - p)
-        let one = F::one();
-        let q = one - self.p; // q = 1 - p
-
-        self.p.ln() + k_f * q.ln()
+        // For k = 0 the failure probability does not enter, not even ln(0) at p = 1
+        if k == F::zero() {
+            return self.p.ln();
+        }
+        self.p.ln() + k * self.ln_failure()
     }
 
     /// Calculate the cumulative distribution function (CDF) at a given point
@@ -153,32 +127,24 @@ impl<F: Float + NumCast + std::fmt::Display> Geometric<F> {
     /// assert!((cdf_at_2 - 0.657).abs() < 1e-3);
     /// ```
     pub fn cdf(&self, k: F) -> F {
-        let zero = F::zero();
-        let one = F::one();
-
         // CDF = 0 for k < 0
-        if k < zero {
-            return zero;
+        if k < F::zero() {
+            return F::zero();
         }
 
-        // Floor k to handle non-integer values
-        let k_floor = k.floor();
-        let k_int = k_floor.to_usize().expect("Operation failed");
-
-        // Calculate CDF = 1 - (1 - p)^(k+1)
-        let q = one - self.p; // q = 1 - p
-        one - q.powf(F::from(k_int + 1).expect("Failed to convert to float"))
+        // CDF = 1 - (1 - p)^(floor(k) + 1), which would cancel for small p
+        -((k.floor() + F::one()) * self.ln_failure()).exp_m1()
     }
 
     /// Inverse of the cumulative distribution function (quantile function)
     ///
     /// # Arguments
     ///
-    /// * `p` - Probability value (between 0 and 1)
+    /// * `pval` - Probability value (between 0 and 1)
     ///
     /// # Returns
     ///
-    /// * The value k such that CDF(k) = p
+    /// * The smallest k with CDF(k) >= `pval` (infinity for `pval` = 1)
     ///
     /// # Examples
     ///
@@ -193,17 +159,17 @@ impl<F: Float + NumCast + std::fmt::Display> Geometric<F> {
         let zero = F::zero();
         let one = F::one();
 
-        if pval < zero || pval > one {
+        if !(pval >= zero && pval <= one) {
             return Err(StatsError::DomainError(
                 "Probability must be between 0 and 1".to_string(),
             ));
         }
 
         // Special cases
-        if pval <= zero {
+        if pval == zero {
             return Ok(zero);
         }
-        if pval >= one {
+        if pval == one {
             return Ok(F::infinity());
         }
 
@@ -212,13 +178,12 @@ impl<F: Float + NumCast + std::fmt::Display> Geometric<F> {
             return Ok(zero); // When p=1, X is always 0
         }
 
-        // For actual calculation, we need to find the smallest k where CDF(k) >= p_val
-        // We could use the formula: k = ceiling(log(1-p_val) / log(1-p)) - 1
-        // But we'll use a simpler iterative approach instead
-
-        // Calculate the quantile manually to avoid formula issues
-        let mut k = zero;
-        while self.cdf(k) < pval {
+        // Smallest k with 1 - (1 - p)^(k + 1) >= pval; rounding can shift the closed form by
+        // one, so it is checked against the CDF.
+        let mut k = (((-pval).ln_1p() / self.ln_failure()).ceil() - one).max(zero);
+        if k > zero && self.cdf(k - one) >= pval {
+            k = k - one;
+        } else if self.cdf(k) < pval {
             k = k + one;
         }
 
@@ -246,13 +211,17 @@ impl<F: Float + NumCast + std::fmt::Display> Geometric<F> {
     /// ```
     pub fn rvs(&self, size: usize) -> StatsResult<Vec<F>> {
         let mut rng = thread_rng();
+        // P(K >= k) = (1 - p)^k, so K = floor(ln(U) / ln(1 - p)) with U uniform on (0, 1].
+        // In f64 also for F = f32, whose p may not have a usable ln(1 - p).
+        let ln_failure = (-self.p.to_f64().unwrap_or(f64::NAN)).ln_1p();
         let mut samples = Vec::with_capacity(size);
 
         for _ in 0..size {
-            // Generate random Geometric sample
-            let sample = self.rand_distr.sample(&mut rng);
-            let sample_f = F::from(sample).expect("Failed to convert to float");
-            samples.push(sample_f);
+            let u: f64 = 1.0 - rng.random::<f64>();
+            let sample = (u.ln() / ln_failure).floor();
+            samples.push(F::from(sample).ok_or_else(|| {
+                StatsError::ComputationError("Failed to convert the sample".to_string())
+            })?);
         }
 
         Ok(samples)
@@ -388,9 +357,10 @@ impl<F: Float + NumCast + std::fmt::Display> Geometric<F> {
     pub fn entropy(&self) -> F {
         // Entropy = -[(1-p)*ln(1-p) + p*ln(p)] / p
         let one = F::one();
-        let q = one - self.p; // q = 1 - p
-
-        -(q * q.ln() + self.p * self.p.ln()) / self.p
+        if self.p == one {
+            return F::zero();
+        }
+        -(one - self.p) * self.ln_failure() / self.p - self.p.ln()
     }
 
     /// Calculate the median of the distribution
@@ -409,12 +379,10 @@ impl<F: Float + NumCast + std::fmt::Display> Geometric<F> {
     /// assert_eq!(median, 1.0);
     /// ```
     pub fn median(&self) -> F {
-        // Median = ceiling(ln(0.5)/ln(1-p)) - 1
-        let half = F::from(0.5).expect("Failed to convert constant to float");
-        let one = F::one();
-        let q = one - self.p; // q = 1 - p
-
-        (half.ln() / q.ln()).ceil() - one
+        // The smallest k with CDF(k) >= 1/2
+        F::from(0.5)
+            .and_then(|half| self.ppf(half).ok())
+            .unwrap_or_else(F::nan)
     }
 
     /// Calculate the mode of the distribution
@@ -435,6 +403,11 @@ impl<F: Float + NumCast + std::fmt::Display> Geometric<F> {
     pub fn mode(&self) -> F {
         // Mode = 0 (always for geometric distribution)
         F::zero()
+    }
+
+    /// `ln(1 - p)`, accurate for small p; negative infinity for p = 1
+    fn ln_failure(&self) -> F {
+        (-self.p).ln_1p()
     }
 
     // Helper method to check if a value is an integer
@@ -708,5 +681,53 @@ mod tests {
         // PPF is 0 for all p < 1, infinity for p=1
         assert_eq!(geom_p1.ppf(0.5).expect("Operation failed"), 0.0);
         assert!(geom_p1.ppf(1.0).expect("Operation failed").is_infinite());
+    }
+
+    /// 1 - p rounds to 1 for this p; every method has to work with ln(1 - p) instead
+    #[test]
+    fn test_geometric_tiny_probability() {
+        let p = 2.0_f64.powi(-56);
+        let geom = Geometric::new(p).expect("valid parameter");
+        assert_eq!(geom.cdf(0.0), p);
+        assert_eq!(geom.pmf(0.0), p);
+        // k p = 1: pmf = p / e and cdf = 1 - 1/e up to terms of order p
+        let k = 2.0_f64.powi(56);
+        assert_relative_eq!(geom.pmf(k), p * (-1.0_f64).exp(), max_relative = 1e-15);
+        assert_relative_eq!(geom.cdf(k), -(-1.0_f64).exp_m1(), max_relative = 1e-15);
+        // ln(2) / p
+        let median = geom.median();
+        assert_relative_eq!(median, k * std::f64::consts::LN_2, max_relative = 1e-15);
+        // 1 - ln(p)
+        let entropy = 1.0 + 56.0 * std::f64::consts::LN_2;
+        assert_relative_eq!(geom.entropy(), entropy, max_relative = 1e-15);
+        let samples = geom.rvs(2000).expect("sampling");
+        let mean = samples.iter().sum::<f64>() / 2000.0;
+        assert!((mean * p - 1.0).abs() < 0.2, "mean * p = {}", mean * p);
+    }
+
+    #[test]
+    fn test_geometric_certain_success() {
+        let geom = Geometric::new(1.0_f64).expect("valid parameter");
+        assert_eq!(geom.log_pmf(0.0), 0.0);
+        assert_eq!(geom.log_pmf(1.0), f64::NEG_INFINITY);
+        assert_eq!(geom.entropy(), 0.0);
+        assert_eq!(geom.median(), 0.0);
+        assert!(geom.rvs(20).expect("sampling").iter().all(|&k| k == 0.0));
+    }
+
+    #[test]
+    fn test_geometric_arguments_beyond_integers() {
+        for p in [0.3, 1.0] {
+            let geom = Geometric::new(p).expect("valid parameter");
+            for k in [1e30, f64::MAX, f64::INFINITY] {
+                assert_eq!(geom.pmf(k), 0.0);
+                assert_eq!(geom.cdf(k), 1.0);
+                assert!(geom.log_pmf(k) < -1e29);
+            }
+        }
+        assert!(Geometric::new(f64::NAN).is_err());
+        let geom = Geometric::new(0.3).expect("valid parameter");
+        assert!(geom.cdf(f64::NAN).is_nan());
+        assert!(geom.ppf(f64::NAN).is_err());
     }
 }
