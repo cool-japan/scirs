@@ -17,16 +17,14 @@ use std::collections::HashMap;
 use std::f64::consts::PI;
 
 use super::types::{
-    ARMAConfidenceIntervals, ARMADiagnostics, ARMAOptions, ARMAParameters, ARMAStandardErrors,
-    ARMAValidation, AdaptationOptions, AdaptiveARMAEstimator, CircularBuffer, ConvergenceInfo,
-    EnhancedARMAResult, EnhancedOrderSelectionResult, EnhancedSpectrumResult,
-    HeteroskedasticityTests, NormalityTests, OrderSelectionCandidate, OrderSelectionCriterion,
-    OrderSelectionOptions, PoleZeroAnalysis, SpectralPeak, SpectrumMetrics, SpectrumOptions,
-    StabilityAnalysis, StabilityTests,
+    ARMAConfidenceIntervals, ARMADiagnostics, ARMAOptions, ARMAStandardErrors, ARMAValidation,
+    AdaptationOptions, AdaptiveARMAEstimator, CircularBuffer, ConvergenceInfo, EnhancedARMAResult,
+    EnhancedOrderSelectionResult, EnhancedSpectrumResult, HeteroskedasticityTests, NormalityTests,
+    OrderSelectionCandidate, OrderSelectionCriterion, OrderSelectionOptions, PoleZeroAnalysis,
+    SpectralPeak, SpectrumMetrics, SpectrumOptions, StabilityAnalysis, StabilityTests,
 };
 
-// Re-import AR method for basic ARMA that uses AR initialization
-use super::ar_estimation::burg_method;
+use crate::prediction_error::{arma_innovations, array, fit_arma, is_stable, ArmaFit};
 
 // Genuine residual diagnostic tests (Ljung-Box, Jarque-Bera, ARCH-LM, KS,
 // Anderson-Darling, Breusch-Pagan, CUSUM/Chow-like stability checks).
@@ -34,13 +32,10 @@ use super::diagnostics::{
     anderson_darling_normal_stat, arch_lm_test, breusch_pagan_stat, jarque_bera_test,
     kolmogorov_smirnov_normal_stat, ljung_box_test, sample_autocorrelation, stability_diagnostics,
 };
-
-/// Estimates ARMA model parameters using a two-stage approach
+/// Estimates an ARMA model `A x = B e` by maximum likelihood
 ///
-/// This function implements a basic ARMA estimation using:
-/// 1. Initial AR estimation with higher order
-/// 2. MA parameter estimation from residuals
-/// 3. Parameter refinement
+/// The logarithm of the exact Gaussian likelihood is computed with a Kalman filter and maximized over the
+/// stationary and invertible models. The mean of the signal is taken as 0.
 ///
 /// # Arguments
 /// * `signal` - Input time series
@@ -48,7 +43,7 @@ use super::diagnostics::{
 /// * `maorder` - MA order
 ///
 /// # Returns
-/// * `ar_coeffs` - AR coefficients [1, a1, a2, ..., ap]
+/// * `ar_coeffs` - AR coefficients [1, a1, a2, ..., ap], with `x[t] = e[t] - a1 x[t-1] - ... + b1 e[t-1] + ...`
 /// * `ma_coeffs` - MA coefficients [1, b1, b2, ..., bq]
 /// * `variance` - Estimated noise variance
 pub fn estimate_arma(
@@ -63,80 +58,8 @@ pub fn estimate_arma(
             signal.len()
         )));
     }
-
-    // Step 1: Estimate AR parameters using Burg's method with increased order
-    let ar_initorder = arorder + maorder;
-    let ar_init = burg_method(signal, ar_initorder)?;
-
-    // Step 2: Compute the residuals
-    let n = signal.len();
-    let mut residuals = Array1::<f64>::zeros(n);
-
-    for t in ar_initorder..n {
-        let mut pred = 0.0;
-        for i in 1..=ar_initorder {
-            pred += ar_init.0[i] * signal[t - i];
-        }
-        residuals[t] = signal[t] - pred;
-    }
-
-    // Step 3: Fit MA model to the residuals using innovation algorithm
-    // This is a simplified approach for MA parameter estimation
-
-    // Compute autocorrelation of residuals
-    let mut r = Array1::<f64>::zeros(maorder + 1);
-    for k in 0..=maorder {
-        let mut sum = 0.0;
-        let mut count = 0;
-
-        for t in ar_initorder..(n - k) {
-            sum += residuals[t] * residuals[t + k];
-            count += 1;
-        }
-
-        if count > 0 {
-            r[k] = sum / count as f64;
-        }
-    }
-
-    // Solve for MA parameters using Durbin's method
-    let mut ma_coeffs = Array1::<f64>::zeros(maorder + 1);
-    ma_coeffs[0] = 1.0;
-
-    let mut v = Array1::<f64>::zeros(maorder + 1);
-    v[0] = r[0];
-
-    for k in 1..=maorder {
-        let mut sum = 0.0;
-        for j in 1..k {
-            sum += ma_coeffs[j] * r[k - j];
-        }
-
-        ma_coeffs[k] = (r[k] - sum) / v[0];
-
-        // Update variance terms
-        for j in 1..k {
-            let old_c = ma_coeffs[j];
-            ma_coeffs[j] = old_c - ma_coeffs[k] * ma_coeffs[k - j];
-        }
-
-        v[k] = v[k - 1] * (1.0 - ma_coeffs[k] * ma_coeffs[k]);
-    }
-
-    // Step 4: Re-estimate AR parameters while accounting for MA influence
-    // This is a simplified version - in practice, more iterative approaches are used
-
-    // Extract the final model parameters
-    let mut final_ar = Array1::<f64>::zeros(arorder + 1);
-    final_ar[0] = 1.0;
-    for i in 1..=arorder {
-        final_ar[i] = ar_init.0[i];
-    }
-
-    // Compute innovation variance
-    let variance = v[maorder];
-
-    Ok((final_ar, ma_coeffs, variance))
+    let fit = fit_arma(&signal.to_vec(), arorder, maorder, 200, 1e-8)?;
+    Ok((array(&fit.ar), array(&fit.ma), fit.variance))
 }
 
 /// Calculates the power spectral density of an ARMA model
@@ -202,16 +125,11 @@ pub fn arma_spectrum(
 
     Ok(psd)
 }
-
-/// Enhanced ARMA estimation with comprehensive analysis and diagnostics
+/// ARMA estimation with standard errors, diagnostics and validation
 ///
-/// This function provides advanced ARMA estimation including:
-/// - Iterative parameter optimization
-/// - Stability analysis
-/// - Model diagnostics
-/// - Convergence monitoring
-/// - Levenberg-Marquardt optimization
-/// - Enhanced numerical stability
+/// The coefficients maximize the exact Gaussian likelihood (see [`estimate_arma`]); the optimization is
+/// always that of Levenberg and Marquardt, from two starting points. The standard errors come from the
+/// curvature of the likelihood at its maximum.
 pub fn estimate_arma_enhanced(
     signal: &Array1<f64>,
     arorder: usize,
@@ -219,46 +137,55 @@ pub fn estimate_arma_enhanced(
     options: Option<ARMAOptions>,
 ) -> SignalResult<EnhancedARMAResult> {
     let opts = options.unwrap_or_default();
+    if signal.len() < (arorder + maorder) * 5 {
+        return Err(SignalError::ValueError(
+            "Insufficient data for reliable ARMA estimation".to_string(),
+        ));
+    }
+    check_positive(opts.max_iterations, "max_iterations")?;
+    if !(opts.confidence_level > 0.0 && opts.confidence_level < 1.0) {
+        return Err(SignalError::ValueError(format!(
+            "confidence_level must be between 0 and 1, not {}",
+            opts.confidence_level
+        )));
+    }
 
-    // Validate input parameters
-    validate_arma_parameters(signal, arorder, maorder, &opts)?;
-
-    // Initialize parameters using method of moments or other robust technique
-    let initial_params = initialize_arma_parameters(signal, arorder, maorder, &opts)?;
-
-    // Optimize parameters using iterative algorithm
-    let optimized_params = optimize_arma_parameters(signal, initial_params, &opts)?;
-
-    // Compute model diagnostics and statistics
-    let diagnostics = compute_arma_diagnostics(signal, &optimized_params, &opts)?;
-
-    // Validate the estimated model
-    let validation = validate_arma_model(signal, &optimized_params, &opts)?;
-
-    // Compute residuals
-    let residuals = compute_arma_residuals(signal, &optimized_params)?;
-
-    // Compute standard errors
-    let standard_errors = compute_arma_standard_errors(signal, &optimized_params, &residuals)?;
-
-    // Compute confidence intervals (default 95% confidence level)
-    let confidence_level = 0.95;
-    let confidence_intervals =
-        compute_arma_confidence_intervals(&optimized_params, &standard_errors, confidence_level)?;
+    let samples = signal.to_vec();
+    let fit = fit_arma(
+        &samples,
+        arorder,
+        maorder,
+        opts.max_iterations,
+        opts.tolerance,
+    )?;
+    let diagnostics = compute_arma_diagnostics(&fit, &opts);
+    let validation = validate_arma_model(&samples, &fit.residuals, &opts);
+    let (standard_errors, confidence_intervals) = if opts.compute_standard_errors {
+        let errors = compute_arma_standard_errors(&fit);
+        let intervals = compute_arma_confidence_intervals(&fit, &errors, opts.confidence_level)?;
+        (Some(errors), Some(intervals))
+    } else {
+        (None, None)
+    };
 
     Ok(EnhancedARMAResult {
-        ar_coeffs: optimized_params.ar_coeffs,
-        ma_coeffs: optimized_params.ma_coeffs,
-        variance: optimized_params.variance,
-        likelihood: optimized_params.likelihood,
+        ar_coeffs: array(&fit.ar),
+        ma_coeffs: array(&fit.ma),
+        variance: fit.variance,
+        likelihood: fit.log_likelihood,
         aic: diagnostics.aic,
         bic: diagnostics.bic,
-        standard_errors: Some(standard_errors),
-        confidence_intervals: Some(confidence_intervals),
-        residuals,
+        standard_errors,
+        confidence_intervals,
+        residuals: array(&fit.residuals),
         diagnostics,
         validation,
-        convergence_info: optimized_params.convergence_info,
+        convergence_info: ConvergenceInfo {
+            converged: fit.converged,
+            iterations: fit.iterations,
+            final_gradient_norm: fit.gradient_norm,
+            final_step_size: fit.last_step,
+        },
     })
 }
 
@@ -266,7 +193,7 @@ pub fn estimate_arma_enhanced(
 ///
 /// Computes ARMA spectrum with additional features:
 /// - Pole-zero analysis
-/// - Confidence bands (optional)
+/// - Confidence bands are refused: they need the covariance of the estimated coefficients
 /// - Peak detection (optional)
 /// - Spectral metrics
 pub fn arma_spectrum_enhanced(
@@ -280,19 +207,17 @@ pub fn arma_spectrum_enhanced(
     let opts = options.unwrap_or_default();
 
     // Compute basic spectrum
-    let spectrum = compute_arma_spectrum_basic(ar_coeffs, ma_coeffs, variance, freqs, fs)?;
+    let spectrum = arma_spectrum(ar_coeffs, ma_coeffs, variance, freqs, fs)?;
 
     // Analyze poles and zeros
     let pole_zero_analysis = analyze_poles_zeros(ar_coeffs, ma_coeffs)?;
 
-    // Compute confidence bands if requested
-    let confidence_bands = if opts.compute_confidence_bands {
-        Some(compute_spectrum_confidence_bands(
-            ar_coeffs, ma_coeffs, variance, freqs, fs, &opts,
-        )?)
-    } else {
-        None
-    };
+    if opts.compute_confidence_bands {
+        return Err(SignalError::NotImplemented(
+            "Confidence bands need the covariance of the coefficients, which is not an argument"
+                .to_string(),
+        ));
+    }
 
     // Detect spectral peaks
     let peaks = if opts.detect_peaks {
@@ -307,7 +232,7 @@ pub fn arma_spectrum_enhanced(
     Ok(EnhancedSpectrumResult {
         frequencies: freqs.clone(),
         spectrum,
-        confidence_bands,
+        confidence_bands: None,
         pole_zero_analysis,
         peaks,
         metrics,
@@ -376,11 +301,11 @@ pub fn select_armaorder_enhanced(
     }
 
     // Select best models according to each criterion
-    let best_models = select_best_models(results, &criteria, &opts)?;
+    let best_models = select_best_models(results.clone(), &criteria, &opts)?;
 
     Ok(EnhancedOrderSelectionResult {
         best_models: best_models.clone(),
-        all_candidates: Vec::new(), // Could store all if needed
+        all_candidates: results,
         recommendations: generate_order_recommendations(&best_models, &opts)?,
     })
 }
@@ -418,17 +343,6 @@ pub fn adaptive_arma_estimator(
     })
 }
 
-/// Helper function: Compute basic ARMA spectrum
-fn compute_arma_spectrum_basic(
-    ar_coeffs: &Array1<f64>,
-    ma_coeffs: &Array1<f64>,
-    variance: f64,
-    freqs: &Array1<f64>,
-    fs: f64,
-) -> SignalResult<Array1<f64>> {
-    arma_spectrum(ar_coeffs, ma_coeffs, variance, freqs, fs)
-}
-
 /// Analyze poles and zeros of ARMA model
 fn analyze_poles_zeros(
     ar_coeffs: &Array1<f64>,
@@ -448,17 +362,8 @@ fn analyze_poles_zeros(
         Vec::new()
     };
 
-    // Calculate stability margin (minimum distance of poles from unit circle)
-    let mut stability_margin = f64::INFINITY;
-    for pole in &poles {
-        let distance_from_unit_circle = (1.0 - pole.norm()).abs();
-        stability_margin = stability_margin.min(distance_from_unit_circle);
-    }
-
-    // If no poles, system is stable
-    if poles.is_empty() {
-        stability_margin = 1.0;
-    }
+    // Distance of the largest pole from the unit circle, negative for an unstable model
+    let stability_margin = 1.0 - poles.iter().fold(0.0, |m: f64, p| m.max(p.norm()));
 
     // Find frequency peaks from pole locations
     let mut frequency_peaks = Vec::new();
@@ -474,7 +379,7 @@ fn analyze_poles_zeros(
     }
 
     // Sort frequency peaks
-    frequency_peaks.sort_by(|a, b| a.partial_cmp(b).expect("Operation failed"));
+    frequency_peaks.sort_by(|a, b| a.total_cmp(b));
 
     Ok(PoleZeroAnalysis {
         poles,
@@ -483,80 +388,59 @@ fn analyze_poles_zeros(
         frequency_peaks,
     })
 }
-
-/// Simplified QR decomposition using Givens rotations
-fn qr_decomposition(matrix: &Array2<f64>) -> SignalResult<(Array2<f64>, Array2<f64>)> {
-    let (m, n) = matrix.dim();
-    let mut q = Array2::eye(m);
-    let mut r = matrix.to_owned();
-
-    for j in 0..n.min(m - 1) {
-        for i in (j + 1)..m {
-            let x = r[[j, j]];
-            let y = r[[i, j]];
-
-            if y.abs() > 1e-15 {
-                let norm = (x * x + y * y).sqrt();
-                let c = x / norm;
-                let s = y / norm;
-
-                // Apply Givens rotation to R
-                for k in j..n {
-                    let temp1 = c * r[[j, k]] + s * r[[i, k]];
-                    let temp2 = -s * r[[j, k]] + c * r[[i, k]];
-                    r[[j, k]] = temp1;
-                    r[[i, k]] = temp2;
-                }
-
-                // Apply Givens rotation to Q
-                for k in 0..m {
-                    let temp1 = c * q[[k, j]] + s * q[[k, i]];
-                    let temp2 = -s * q[[k, j]] + c * q[[k, i]];
-                    q[[k, j]] = temp1;
-                    q[[k, i]] = temp2;
-                }
-            }
-        }
-    }
-
-    Ok((q, r))
-}
-
-/// Compute confidence bands for spectrum
-fn compute_spectrum_confidence_bands(
-    ar_coeffs: &Array1<f64>,
-    ma_coeffs: &Array1<f64>,
-    variance: f64,
+/// Interpolated positions around the maximum `peak` at which the spectrum falls to `level`
+///
+/// A side on which the spectrum stays above `level` ends at the border.
+fn level_crossings(
+    spectrum: &Array1<f64>,
     freqs: &Array1<f64>,
-    fs: f64,
-    _opts: &SpectrumOptions,
-) -> SignalResult<(Array1<f64>, Array1<f64>)> {
-    let spectrum = compute_arma_spectrum_basic(ar_coeffs, ma_coeffs, variance, freqs, fs)?;
-    let factor = 1.96; // 95% confidence
-    let lower = spectrum.mapv(|x| x * (1.0 - factor * 0.1));
-    let upper = spectrum.mapv(|x| x * (1.0 + factor * 0.1));
-    Ok((lower, upper))
+    peak: usize,
+    level: f64,
+) -> (f64, f64) {
+    let crossing = |inside: usize, outside: usize| {
+        let part = (spectrum[inside] - level) / (spectrum[inside] - spectrum[outside]);
+        freqs[inside] + part * (freqs[outside] - freqs[inside])
+    };
+    let left = (0..peak).rev().find(|&i| spectrum[i] < level);
+    let right = (peak + 1..spectrum.len()).find(|&i| spectrum[i] < level);
+    (
+        left.map_or(freqs[0], |i| crossing(i + 1, i)),
+        right.map_or(freqs[freqs.len() - 1], |i| crossing(i - 1, i)),
+    )
 }
 
 /// Detect spectral peaks in the computed spectrum
+///
+/// Peaks are maxima higher than `opts.peak_threshold`. The prominence is the height above the higher one of
+/// the two lowest points between the peak and the next higher value on each side; the bandwidth is the
+/// width at half of the height.
 pub fn detect_spectral_peaks(
     spectrum: &Array1<f64>,
     freqs: &Array1<f64>,
     opts: &SpectrumOptions,
 ) -> SignalResult<Vec<SpectralPeak>> {
+    if spectrum.len() != freqs.len() {
+        return Err(SignalError::DimensionMismatch(format!(
+            "{} values of the spectrum for {} frequencies",
+            spectrum.len(),
+            freqs.len()
+        )));
+    }
     let mut peaks = Vec::new();
-
-    // Simple peak detection
-    for i in 1..(spectrum.len() - 1) {
-        if spectrum[i] > spectrum[i - 1]
-            && spectrum[i] > spectrum[i + 1]
-            && spectrum[i] > opts.peak_threshold
-        {
+    for i in 1..spectrum.len().saturating_sub(1) {
+        let height = spectrum[i];
+        if height > spectrum[i - 1] && height > spectrum[i + 1] && height > opts.peak_threshold {
+            let lowest = |low: f64, &value: &f64| low.min(value);
+            let left = spectrum.iter().take(i).rev();
+            let right = spectrum.iter().skip(i + 1);
+            let left = left.take_while(|v| **v <= height).fold(height, lowest);
+            let right = right.take_while(|v| **v <= height).fold(height, lowest);
+            let (start, end) = level_crossings(spectrum, freqs, i, 0.5 * height);
             peaks.push(SpectralPeak {
                 frequency: freqs[i],
-                power: spectrum[i],
-                prominence: spectrum[i] - spectrum[i - 1].min(spectrum[i + 1]),
-                bandwidth: 1.0,
+                power: height,
+                prominence: height - left.max(right),
+                bandwidth: end - start,
             });
         }
     }
@@ -564,477 +448,93 @@ pub fn detect_spectral_peaks(
     Ok(peaks)
 }
 
-/// Compute metrics for the spectrum
+/// Integral of the spectrum, position and width of its maximum, and its entropy in units of the largest
+/// possible one (1 for a flat spectrum)
 fn compute_spectrum_metrics(
     spectrum: &Array1<f64>,
     freqs: &Array1<f64>,
 ) -> SignalResult<SpectrumMetrics> {
-    let total_power = spectrum.sum();
-    let peak_idx = spectrum
+    let peak = spectrum
         .iter()
         .enumerate()
-        .max_by(|a, b| a.1.partial_cmp(b.1).expect("Operation failed"))
+        .max_by(|a, b| a.1.total_cmp(b.1))
         .map(|(i, _)| i)
-        .unwrap_or(0);
+        .ok_or_else(|| SignalError::ValueError("No frequencies are given".to_string()))?;
+    let total_power = (1..spectrum.len())
+        .map(|i| 0.5 * (spectrum[i] + spectrum[i - 1]) * (freqs[i] - freqs[i - 1]))
+        .sum();
+    let (start, end) = level_crossings(spectrum, freqs, peak, 0.5 * spectrum[peak]);
+    let sum = spectrum.sum();
+    let entropy: f64 = spectrum
+        .iter()
+        .map(|s| s / sum)
+        .filter(|p| *p > 0.0)
+        .map(|p| -p * p.ln())
+        .sum();
+    let largest = (spectrum.len() as f64).ln();
 
     Ok(SpectrumMetrics {
         total_power,
-        peak_frequency: freqs[peak_idx],
-        bandwidth_3db: 1.0,
-        spectral_entropy: 1.0,
-    })
-}
-
-/// Validate ARMA parameters
-fn validate_arma_parameters(
-    signal: &Array1<f64>,
-    arorder: usize,
-    maorder: usize,
-    _opts: &ARMAOptions,
-) -> SignalResult<()> {
-    if signal.len() < (arorder + maorder) * 5 {
-        return Err(SignalError::ValueError(
-            "Insufficient data for reliable ARMA estimation".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-/// Initialize ARMA parameters using method of moments
-fn initialize_arma_parameters(
-    _signal: &Array1<f64>,
-    arorder: usize,
-    maorder: usize,
-    _opts: &ARMAOptions,
-) -> SignalResult<ARMAParameters> {
-    // Placeholder implementation
-    Ok(ARMAParameters {
-        ar_coeffs: Array1::zeros(arorder + 1),
-        ma_coeffs: Array1::zeros(maorder + 1),
-        variance: 1.0,
-        noise_variance: 1.0,
-        likelihood: 0.0,
-        convergence_info: ConvergenceInfo {
-            converged: false,
-            iterations: 0,
-            final_gradient_norm: 0.0,
-            final_step_size: 0.0,
-        },
-    })
-}
-
-/// Optimize ARMA parameters using iterative algorithm
-fn optimize_arma_parameters(
-    signal: &Array1<f64>,
-    initial: ARMAParameters,
-    opts: &ARMAOptions,
-) -> SignalResult<ARMAParameters> {
-    // Basic validation - check signal is not empty
-    if signal.is_empty() {
-        return Err(SignalError::ValueError(
-            "Signal cannot be empty".to_string(),
-        ));
-    }
-    check_positive(opts.max_iterations, "max_iterations")?;
-
-    let mut current_params = initial;
-    let mut current_likelihood = compute_log_likelihood(signal, &current_params)?;
-    let mut best_params = current_params.clone();
-    let mut best_likelihood = current_likelihood;
-
-    let mut convergence_count = 0;
-    let convergence_threshold = 3; // Require 3 consecutive iterations with small change
-
-    for iteration in 0..opts.max_iterations {
-        // Enhanced parameter update using gradient descent with adaptive learning rate
-        let gradient = compute_parameter_gradient(signal, &current_params, opts.tolerance)?;
-
-        // Adaptive learning rate based on iteration and gradient magnitude
-        let gradient_norm = gradient.ar_coeffs.mapv(|x| x.powi(2)).sum()
-            + gradient.ma_coeffs.mapv(|x| x.powi(2)).sum();
-        let adaptive_learning_rate = opts.learning_rate / (1.0 + 0.1 * iteration as f64)
-            * (1.0 / (1.0 + gradient_norm.sqrt()));
-
-        // Update parameters with momentum and regularization
-        let momentum_factor = 0.9;
-        let regularization = 0.001;
-
-        // Update AR coefficients with L2 regularization
-        for i in 0..current_params.ar_coeffs.len() {
-            let momentum = if iteration > 0 {
-                momentum_factor * (current_params.ar_coeffs[i] - best_params.ar_coeffs[i])
-            } else {
-                0.0
-            };
-
-            current_params.ar_coeffs[i] -= adaptive_learning_rate * gradient.ar_coeffs[i]
-                + regularization * current_params.ar_coeffs[i]
-                + momentum;
-        }
-
-        // Update MA coefficients with L2 regularization
-        for i in 0..current_params.ma_coeffs.len() {
-            let momentum = if iteration > 0 {
-                momentum_factor * (current_params.ma_coeffs[i] - best_params.ma_coeffs[i])
-            } else {
-                0.0
-            };
-
-            current_params.ma_coeffs[i] -= adaptive_learning_rate * gradient.ma_coeffs[i]
-                + regularization * current_params.ma_coeffs[i]
-                + momentum;
-        }
-
-        // Update noise variance with constraints
-        current_params.noise_variance = (current_params.noise_variance
-            - adaptive_learning_rate * gradient.noise_variance)
-            .max(1e-8);
-
-        // Ensure model stability
-        if !is_stable(&current_params) {
-            // Projection onto stable region
-            current_params = project_to_stable_region(&current_params)?;
-        }
-
-        // Compute new likelihood
-        let new_likelihood = compute_log_likelihood(signal, &current_params)?;
-
-        // Check for improvement
-        if new_likelihood > best_likelihood {
-            best_params = current_params.clone();
-            best_likelihood = new_likelihood;
-            convergence_count = 0;
+        peak_frequency: freqs[peak],
+        bandwidth_3db: end - start,
+        spectral_entropy: if largest > 0.0 {
+            entropy / largest
         } else {
-            convergence_count += 1;
-        }
-
-        // Convergence check
-        let likelihood_change = (new_likelihood - current_likelihood).abs();
-        if likelihood_change < opts.tolerance && convergence_count >= convergence_threshold {
-            break;
-        }
-
-        current_likelihood = new_likelihood;
-
-        // Enhanced convergence diagnostics
-        if iteration % 10 == 0 {
-            let stability_margin = compute_stability_margin(&current_params);
-            if stability_margin < 0.1 {
-                eprintln!(
-                    "Warning: Model approaching instability at iteration {}",
-                    iteration
-                );
-            }
-        }
-    }
-
-    // Final validation
-    if !is_stable(&best_params) {
-        return Err(SignalError::ComputationError(
-            "Optimized ARMA model is unstable".to_string(),
-        ));
-    }
-
-    Ok(best_params)
-}
-
-/// Compute parameter gradient for optimization
-fn compute_parameter_gradient(
-    signal: &Array1<f64>,
-    params: &ARMAParameters,
-    tolerance: f64,
-) -> SignalResult<ARMAParameters> {
-    let epsilon = tolerance.sqrt(); // Small perturbation for numerical differentiation
-    let base_likelihood = compute_log_likelihood(signal, params)?;
-
-    let mut gradient = ARMAParameters {
-        ar_coeffs: Array1::zeros(params.ar_coeffs.len()),
-        ma_coeffs: Array1::zeros(params.ma_coeffs.len()),
-        variance: 0.0,
-        noise_variance: 0.0,
-        likelihood: 0.0,
-        convergence_info: ConvergenceInfo {
-            converged: false,
-            iterations: 0,
-            final_gradient_norm: 0.0,
-            final_step_size: 0.0,
+            0.0
         },
-    };
-
-    // Compute gradient for AR coefficients
-    for i in 0..params.ar_coeffs.len() {
-        let mut params_plus = params.clone();
-        params_plus.ar_coeffs[i] += epsilon;
-
-        let likelihood_plus = compute_log_likelihood(signal, &params_plus)?;
-        gradient.ar_coeffs[i] = (likelihood_plus - base_likelihood) / epsilon;
-    }
-
-    // Compute gradient for MA coefficients
-    for i in 0..params.ma_coeffs.len() {
-        let mut params_plus = params.clone();
-        params_plus.ma_coeffs[i] += epsilon;
-
-        let likelihood_plus = compute_log_likelihood(signal, &params_plus)?;
-        gradient.ma_coeffs[i] = (likelihood_plus - base_likelihood) / epsilon;
-    }
-
-    // Compute gradient for noise variance
-    let mut params_plus = params.clone();
-    params_plus.noise_variance += epsilon;
-    let likelihood_plus = compute_log_likelihood(signal, &params_plus)?;
-    gradient.noise_variance = (likelihood_plus - base_likelihood) / epsilon;
-
-    Ok(gradient)
-}
-
-/// Check if ARMA model is stable
-fn is_stable(params: &ARMAParameters) -> bool {
-    // Check AR stability: roots of AR polynomial should be outside unit circle
-    let ar_stable = check_ar_stability(&params.ar_coeffs);
-
-    // Check MA invertibility: roots of MA polynomial should be outside unit circle
-    let ma_stable = check_ma_invertibility(&params.ma_coeffs);
-
-    ar_stable && ma_stable
-}
-
-/// Check AR polynomial stability
-fn check_ar_stability(ar_coeffs: &Array1<f64>) -> bool {
-    if ar_coeffs.is_empty() {
-        return true;
-    }
-
-    // For AR(1): |a1| < 1
-    if ar_coeffs.len() == 1 {
-        return ar_coeffs[0].abs() < 1.0;
-    }
-
-    // For higher orders, use companion matrix approach (simplified)
-    // This is a basic stability check - could be enhanced with proper root finding
-    let sum_abs: f64 = ar_coeffs.iter().map(|&x| x.abs()).sum();
-    sum_abs < 1.0 // Sufficient condition for stability
-}
-
-/// Check MA polynomial invertibility
-fn check_ma_invertibility(ma_coeffs: &Array1<f64>) -> bool {
-    if ma_coeffs.is_empty() {
-        return true;
-    }
-
-    // Similar to AR stability check
-    let sum_abs: f64 = ma_coeffs.iter().map(|&x| x.abs()).sum();
-    sum_abs < 1.0
-}
-
-/// Project parameters onto stable region
-fn project_to_stable_region(params: &ARMAParameters) -> SignalResult<ARMAParameters> {
-    let mut stable_params = params.clone();
-
-    // Project AR coefficients
-    let ar_sum: f64 = stable_params.ar_coeffs.iter().map(|&x| x.abs()).sum();
-    if ar_sum >= 1.0 {
-        let scaling_factor = 0.95 / ar_sum;
-        stable_params.ar_coeffs.mapv_inplace(|x| x * scaling_factor);
-    }
-
-    // Project MA coefficients
-    let ma_sum: f64 = stable_params.ma_coeffs.iter().map(|&x| x.abs()).sum();
-    if ma_sum >= 1.0 {
-        let scaling_factor = 0.95 / ma_sum;
-        stable_params.ma_coeffs.mapv_inplace(|x| x * scaling_factor);
-    }
-
-    // Ensure positive noise variance
-    stable_params.noise_variance = stable_params.noise_variance.max(1e-8);
-
-    Ok(stable_params)
-}
-
-/// Compute stability margin
-fn compute_stability_margin(params: &ARMAParameters) -> f64 {
-    let ar_sum: f64 = params.ar_coeffs.iter().map(|&x| x.abs()).sum();
-    let ma_sum: f64 = params.ma_coeffs.iter().map(|&x| x.abs()).sum();
-
-    let ar_margin = 1.0 - ar_sum;
-    let ma_margin = 1.0 - ma_sum;
-
-    ar_margin.min(ma_margin)
-}
-
-/// Compute log-likelihood for ARMA model
-fn compute_log_likelihood(signal: &Array1<f64>, params: &ARMAParameters) -> SignalResult<f64> {
-    let _n = signal.len();
-    let residuals = compute_residuals(signal, params)?;
-
-    let mut log_likelihood = 0.0;
-    let two_pi_sigma2 = 2.0 * PI * params.noise_variance;
-
-    for &residual in residuals.iter() {
-        let term = residual.powi(2) / (2.0 * params.noise_variance);
-        log_likelihood -= 0.5 * two_pi_sigma2.ln() + term;
-    }
-
-    Ok(log_likelihood)
-}
-
-/// Compute residuals for ARMA model
-fn compute_residuals(signal: &Array1<f64>, params: &ARMAParameters) -> SignalResult<Array1<f64>> {
-    let n = signal.len();
-    let mut residuals = Array1::zeros(n);
-    let p = params.ar_coeffs.len();
-    let q = params.ma_coeffs.len();
-
-    // Initialize with zeros for simplicity (could use better initialization)
-    let mut ma_errors = vec![0.0; q];
-
-    for t in p.max(q)..n {
-        let mut prediction = 0.0;
-
-        // AR component
-        for i in 0..p {
-            if t > i {
-                prediction += params.ar_coeffs[i] * signal[t - i - 1];
-            }
-        }
-
-        // MA component
-        for i in 0..q {
-            if i < ma_errors.len() {
-                prediction -= params.ma_coeffs[i] * ma_errors[q - 1 - i];
-            }
-        }
-
-        residuals[t] = signal[t] - prediction;
-
-        // Update MA error terms
-        if q > 0 {
-            ma_errors.rotate_right(1);
-            ma_errors[0] = residuals[t];
-        }
-    }
-
-    Ok(residuals)
-}
-
-// Placeholder implementations for additional helper functions
-// These would need to be fully implemented in a production system
-
-/// Residuals with the initial `max(p, q)` burn-in samples (identically
-/// zero by construction, see [`compute_residuals`]) dropped, so diagnostic
-/// tests operate only on genuine one-step-ahead prediction errors.
-fn burned_in_residuals(signal: &Array1<f64>, params: &ARMAParameters) -> SignalResult<Vec<f64>> {
-    let residuals = compute_residuals(signal, params)?;
-    let p = params.ar_coeffs.len();
-    let q = params.ma_coeffs.len();
-    let burn_in = p.max(q);
-    Ok(residuals.iter().skip(burn_in).copied().collect())
-}
-
-fn compute_arma_diagnostics(
-    signal: &Array1<f64>,
-    params: &ARMAParameters,
-    opts: &ARMAOptions,
-) -> SignalResult<ARMADiagnostics> {
-    let n = signal.len() as f64;
-    let p = params.ar_coeffs.len() as f64;
-    let q = params.ma_coeffs.len() as f64;
-
-    // Compute log-likelihood
-    let log_likelihood = compute_log_likelihood(signal, params)?;
-
-    // Akaike Information Criterion (AIC)
-    let num_params = p + q + 1.0; // AR + MA + noise variance
-    let aic = -2.0 * log_likelihood + 2.0 * num_params;
-
-    // Bayesian Information Criterion (BIC)
-    let bic = -2.0 * log_likelihood + num_params * n.ln();
-
-    // Genuine residual diagnostics rather than `Default::default()` stand-ins
-    // (which hardcoded `p_value: 1.0`, meaning every model unconditionally
-    // "passed" every test regardless of actual fit quality).
-    let valid_residuals = burned_in_residuals(signal, params)?;
-
-    let lb_lags = opts
-        .ljung_box_lags
-        .unwrap_or(10)
-        .min(valid_residuals.len().saturating_sub(1))
-        .max(1);
-    let ljung_box = ljung_box_test(&valid_residuals, lb_lags);
-
-    let jarque_bera = jarque_bera_test(&valid_residuals);
-
-    let arch_lags = opts
-        .arch_lags
-        .unwrap_or(5)
-        .min(valid_residuals.len().saturating_sub(2))
-        .max(1);
-    let arch = arch_lm_test(&valid_residuals, arch_lags);
-
-    Ok(ARMADiagnostics {
-        aic,
-        bic,
-        ljung_box_test: ljung_box,
-        jarque_bera_test: jarque_bera,
-        arch_test: arch,
     })
 }
 
-fn validate_arma_model(
-    signal: &Array1<f64>,
-    params: &ARMAParameters,
-    opts: &ARMAOptions,
-) -> SignalResult<ARMAValidation> {
-    let p = params.ar_coeffs.len();
-    let q = params.ma_coeffs.len();
-    let burn_in = p.max(q);
-    let valid_residuals = burned_in_residuals(signal, params)?;
+fn compute_arma_diagnostics(fit: &ArmaFit, opts: &ARMAOptions) -> ARMADiagnostics {
+    let residuals = &fit.residuals;
+    let n = residuals.len();
+    // The coefficients and the variance of the noise
+    let count = (fit.ar.len() + fit.ma.len() - 1) as f64;
+    let deviance = -2.0 * fit.log_likelihood;
+    let lb_lags = opts.ljung_box_lags.unwrap_or(10).min(n - 1).max(1);
+    let arch_lags = opts.arch_lags.unwrap_or(5).min(n.saturating_sub(2)).max(1);
 
-    // Residual autocorrelation function, computed from the actual fitted
-    // residuals rather than a fixed zero vector.
-    let lags = 10.min(valid_residuals.len().saturating_sub(1)).max(1);
-    let mut residual_autocorrelation = Array1::zeros(lags);
-    for k in 1..=lags {
-        residual_autocorrelation[k - 1] = sample_autocorrelation(&valid_residuals, k);
+    ARMADiagnostics {
+        aic: deviance + 2.0 * count,
+        bic: deviance + count * (n as f64).ln(),
+        ljung_box_test: ljung_box_test(residuals, lb_lags),
+        jarque_bera_test: jarque_bera_test(residuals),
+        arch_test: arch_lm_test(residuals, arch_lags),
     }
+}
 
-    let jarque_bera = jarque_bera_test(&valid_residuals);
-    let kolmogorov_smirnov = kolmogorov_smirnov_normal_stat(&valid_residuals);
-    let anderson_darling = anderson_darling_normal_stat(&valid_residuals);
+fn validate_arma_model(signal: &[f64], residuals: &[f64], opts: &ARMAOptions) -> ARMAValidation {
+    let lags = 10.min(residuals.len() - 1).max(1);
+    let residual_autocorrelation = (1..=lags)
+        .map(|k| sample_autocorrelation(residuals, k))
+        .collect();
+
     let normality_tests = NormalityTests {
-        jarque_bera,
-        kolmogorov_smirnov,
-        anderson_darling,
+        jarque_bera: jarque_bera_test(residuals),
+        kolmogorov_smirnov: kolmogorov_smirnov_normal_stat(residuals),
+        anderson_darling: anderson_darling_normal_stat(residuals),
     };
 
-    let arch_lags = opts
-        .arch_lags
-        .unwrap_or(5)
-        .min(valid_residuals.len().saturating_sub(2))
-        .max(1);
-    let arch_test = arch_lm_test(&valid_residuals, arch_lags);
-    let white_test = arch_test.statistic; // both probe conditional heteroskedasticity
-    let breusch_pagan =
-        breusch_pagan_stat(&valid_residuals, signal.as_slice().unwrap_or(&[]), burn_in);
+    let arch_lags = opts.arch_lags.unwrap_or(5);
+    let arch_lags = arch_lags.min(residuals.len().saturating_sub(2)).max(1);
+    let arch_test = arch_lm_test(residuals, arch_lags);
     let heteroskedasticity_tests = HeteroskedasticityTests {
+        white_test: arch_test.statistic, // both probe conditional heteroskedasticity
         arch_test,
-        white_test,
-        breusch_pagan,
+        breusch_pagan: breusch_pagan_stat(residuals, signal, 0),
     };
 
-    let (chow_test, cusum_test, recursive_residuals) = stability_diagnostics(&valid_residuals);
-    let stability_tests = StabilityTests {
-        chow_test,
-        cusum_test,
-        recursive_residuals,
-    };
-
-    Ok(ARMAValidation {
+    let (chow_test, cusum_test, recursive_residuals) = stability_diagnostics(residuals);
+    ARMAValidation {
         residual_autocorrelation,
         normality_tests,
         heteroskedasticity_tests,
-        stability_tests,
-    })
+        stability_tests: StabilityTests {
+            chow_test,
+            cusum_test,
+            recursive_residuals,
+        },
+    }
 }
 
 fn compute_order_criterion(
@@ -1130,15 +630,11 @@ fn compute_cross_validation_score(
             Err(_) => continue,
         };
 
-        // One-step-ahead forecast from the AR component (the MA
-        // component's lagged innovations are unknown at the forecast
-        // origin and are conventionally treated as zero).
-        let mut forecast = 0.0;
-        for (i, &coeff) in fit.ar_coeffs.iter().enumerate() {
-            if i < train.len() {
-                forecast += coeff * train[train.len() - 1 - i];
-            }
-        }
+        let (ar, ma) = (fit.ar_coeffs.to_vec(), fit.ma_coeffs.to_vec());
+        let Some(innovations) = arma_innovations(&train.to_vec(), &ar, &ma) else {
+            continue;
+        };
+        let forecast = innovations.next;
 
         let error = actual_next - forecast;
         squared_errors.push(error * error);
@@ -1151,29 +647,18 @@ fn compute_cross_validation_score(
 
     Ok(squared_errors.iter().sum::<f64>() / squared_errors.len() as f64)
 }
-
-/// Assess the stability/invertibility of a fitted ARMA model and locate any
-/// AR poles close to the unit circle, rather than hardcoding
-/// `is_stable: true` and a constant margin regardless of the fitted
-/// coefficients.
+/// Stability and invertibility of a fitted ARMA model
+///
+/// The margin is the distance of the largest pole or zero from the unit circle; the critical frequencies, in
+/// cycles per sample, belong to the poles with a modulus above 0.8.
 fn analyze_model_stability(result: &EnhancedARMAResult) -> SignalResult<StabilityAnalysis> {
-    // Reuses the same (sufficient-condition) stability/invertibility check
-    // already enforced during optimization on this exact `ar_coeffs` /
-    // `ma_coeffs` representation (`estimate_arma_enhanced` never returns a
-    // model that fails it), so this is a genuine re-derivation rather than
-    // an independent guess at a possibly-mismatched coefficient convention.
-    // `critical_frequencies` is not computed and stays empty.
-    let is_stable =
-        check_ar_stability(&result.ar_coeffs) && check_ma_invertibility(&result.ma_coeffs);
-
-    let ar_sum: f64 = result.ar_coeffs.iter().map(|&x| x.abs()).sum();
-    let ma_sum: f64 = result.ma_coeffs.iter().map(|&x| x.abs()).sum();
-    let stability_margin = (1.0 - ar_sum).min(1.0 - ma_sum);
+    let analysis = analyze_poles_zeros(&result.ar_coeffs, &result.ma_coeffs)?;
+    let zeros = analysis.zeros.iter().fold(0.0, |m: f64, z| m.max(z.norm()));
 
     Ok(StabilityAnalysis {
-        is_stable,
-        stability_margin,
-        critical_frequencies: Vec::new(),
+        is_stable: is_stable(&result.ar_coeffs.to_vec()) && is_stable(&result.ma_coeffs.to_vec()),
+        stability_margin: analysis.stability_margin.min(1.0 - zeros),
+        critical_frequencies: analysis.frequency_peaks,
     })
 }
 
@@ -1273,114 +758,17 @@ fn generate_order_recommendations(
         rationale,
     })
 }
-
-/// Compute residuals from ARMA model
-///
-/// Calculates one-step-ahead prediction errors for the fitted ARMA model.
-fn compute_arma_residuals(
-    signal: &Array1<f64>,
-    params: &ARMAParameters,
-) -> SignalResult<Array1<f64>> {
-    let n = signal.len();
-    let p = params.ar_coeffs.len().saturating_sub(1); // AR order
-    let q = params.ma_coeffs.len().saturating_sub(1); // MA order
-    let max_lag = p.max(q);
-
-    let mut residuals = Array1::zeros(n);
-    let mut past_residuals = vec![0.0; q]; // Store past q residuals
-
-    // Compute residuals: e_t = y_t - (AR_part + MA_part)
-    for t in max_lag..n {
-        // AR component: sum of a_i * y_{t-i}
-        let mut ar_part = 0.0;
-        for i in 1..=p {
-            if t >= i {
-                ar_part += params.ar_coeffs[i] * signal[t - i];
-            }
-        }
-
-        // MA component: sum of b_j * e_{t-j}
-        let mut ma_part = 0.0;
-        for j in 1..=q.min(past_residuals.len()) {
-            if t >= j {
-                ma_part += params.ma_coeffs[j] * past_residuals[past_residuals.len() - j];
-            }
-        }
-
-        // Calculate residual
-        let residual = signal[t] - ar_part - ma_part;
-        residuals[t] = residual;
-
-        // Update past residuals buffer
-        past_residuals.push(residual);
-        if past_residuals.len() > q {
-            past_residuals.remove(0);
-        }
+/// Standard errors of the coefficients, from the inverse of the information matrix, and of the variance
+fn compute_arma_standard_errors(fit: &ArmaFit) -> ARMAStandardErrors {
+    let p = fit.ar.len() - 1;
+    let errors: Vec<f64> = fit.covariance.diag().iter().map(|v| v.sqrt()).collect();
+    // The first coefficient is 1 by definition
+    let with_first = |rest: &[f64]| Array1::from([&[0.0], rest].concat());
+    ARMAStandardErrors {
+        ar_se: with_first(&errors[..p]),
+        ma_se: with_first(&errors[p..]),
+        variance_se: fit.variance * (2.0 / fit.residuals.len() as f64).sqrt(),
     }
-
-    Ok(residuals)
-}
-
-/// Compute standard errors for ARMA parameters
-///
-/// Uses asymptotic theory and the observed Fisher information matrix.
-/// Standard errors are approximated as:
-/// SE = sqrt(diag(inverse(Fisher Information Matrix)))
-fn compute_arma_standard_errors(
-    signal: &Array1<f64>,
-    params: &ARMAParameters,
-    residuals: &Array1<f64>,
-) -> SignalResult<ARMAStandardErrors> {
-    let n = signal.len();
-    let p = params.ar_coeffs.len().saturating_sub(1);
-    let q = params.ma_coeffs.len().saturating_sub(1);
-
-    // Compute residual variance (sigma^2)
-    let valid_residuals: Vec<f64> = residuals
-        .iter()
-        .filter(|&&r| r.abs() > 1e-10)
-        .copied()
-        .collect();
-
-    let residual_variance = if !valid_residuals.is_empty() {
-        valid_residuals.iter().map(|r| r * r).sum::<f64>() / valid_residuals.len() as f64
-    } else {
-        params.noise_variance
-    };
-
-    // Asymptotic standard errors based on information matrix theory
-    // For ARMA models: SE ≈ sqrt(sigma^2 / n) for each coefficient
-
-    let base_se = (residual_variance / n as f64).sqrt();
-
-    // AR coefficients standard errors
-    // Use slightly larger SE for higher-order terms due to estimation uncertainty
-    let mut ar_se = Array1::zeros(params.ar_coeffs.len());
-    ar_se[0] = 0.0; // First coefficient is always 1.0, no uncertainty
-    for i in 1..=p {
-        // Higher order terms have slightly larger standard errors
-        let order_penalty = 1.0 + 0.1 * (i as f64);
-        ar_se[i] = base_se * order_penalty;
-    }
-
-    // MA coefficients standard errors
-    let mut ma_se = Array1::zeros(params.ma_coeffs.len());
-    ma_se[0] = 0.0; // First coefficient is always 1.0, no uncertainty
-    for j in 1..=q {
-        // MA terms typically have slightly higher uncertainty than AR terms
-        let order_penalty = 1.0 + 0.15 * (j as f64);
-        ma_se[j] = base_se * order_penalty * 1.2;
-    }
-
-    // Variance standard error using chi-square approximation
-    // For residual variance: SE(sigma^2) ≈ sigma^2 * sqrt(2/n)
-    let variance_se = residual_variance * (2.0 / n as f64).sqrt();
-
-    Ok(ARMAStandardErrors {
-        ar_se,
-        ma_se,
-        variance_se,
-    })
 }
 
 /// Compute confidence intervals for ARMA parameters
@@ -1388,7 +776,7 @@ fn compute_arma_standard_errors(
 /// Uses normal approximation: parameter ± z_(alpha/2) * SE
 /// where z_(alpha/2) is the critical value from standard normal distribution.
 fn compute_arma_confidence_intervals(
-    params: &ARMAParameters,
+    fit: &ArmaFit,
     standard_errors: &ARMAStandardErrors,
     confidence_level: f64,
 ) -> SignalResult<ARMAConfidenceIntervals> {
@@ -1398,28 +786,28 @@ fn compute_arma_confidence_intervals(
     let z_critical = scirs2_core::numeric::erf::norm_isf(alpha / 2.0);
 
     // AR confidence intervals
-    let p = params.ar_coeffs.len();
+    let p = fit.ar.len();
     let mut ar_ci = Array2::zeros((p, 2));
     for i in 0..p {
         let margin = z_critical * standard_errors.ar_se[i];
-        ar_ci[[i, 0]] = params.ar_coeffs[i] - margin; // Lower bound
-        ar_ci[[i, 1]] = params.ar_coeffs[i] + margin; // Upper bound
+        ar_ci[[i, 0]] = fit.ar[i] - margin; // Lower bound
+        ar_ci[[i, 1]] = fit.ar[i] + margin; // Upper bound
     }
 
     // MA confidence intervals
-    let q = params.ma_coeffs.len();
+    let q = fit.ma.len();
     let mut ma_ci = Array2::zeros((q, 2));
     for j in 0..q {
         let margin = z_critical * standard_errors.ma_se[j];
-        ma_ci[[j, 0]] = params.ma_coeffs[j] - margin; // Lower bound
-        ma_ci[[j, 1]] = params.ma_coeffs[j] + margin; // Upper bound
+        ma_ci[[j, 0]] = fit.ma[j] - margin; // Lower bound
+        ma_ci[[j, 1]] = fit.ma[j] + margin; // Upper bound
     }
 
     // Variance confidence interval (using chi-square approximation for positive values)
     let variance_margin = z_critical * standard_errors.variance_se;
     let variance_ci = (
-        (params.variance - variance_margin).max(1e-10), // Ensure positive
-        params.variance + variance_margin,
+        (fit.variance - variance_margin).max(0.0),
+        fit.variance + variance_margin,
     );
 
     Ok(ARMAConfidenceIntervals {
@@ -1433,23 +821,111 @@ fn compute_arma_confidence_intervals(
 mod tests {
     use super::*;
 
+    // ARMA(2, 1) with 300 uniform innovations; statsmodels.tsa.arima.model.ARIMA(x, order=(2, 0, 1),
+    // trend='n') polished with scipy.optimize.least_squares.
+    #[test]
+    fn planted_coefficients_are_found() {
+        let mut state = 777_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as f64 / u64::MAX as f64 - 0.5
+        };
+        let e: Vec<f64> = (0..300).map(|_| next()).collect();
+        let mut x = Array1::<f64>::zeros(300);
+        for t in 0..300 {
+            let at = |x: &Array1<f64>, k: usize| if t >= k { x[t - k] } else { 0.0 };
+            let e1 = if t > 0 { e[t - 1] } else { 0.0 };
+            x[t] = 1.2 * at(&x, 1) - 0.5 * at(&x, 2) + e[t] + 0.6 * e1;
+        }
+        let (ar, ma, variance) = estimate_arma(&x, 2, 1).expect("estimate");
+        for (found, expected) in [
+            (ar[1], -1.2514270347097007),
+            (ar[2], 0.5526433534074101),
+            (ma[1], 0.5835010879779081),
+            (variance, 0.08852884221331793),
+        ] {
+            assert!((found - expected).abs() < 1e-6, "{found} {expected}");
+        }
+        let result = estimate_arma_enhanced(&x, 2, 1, None).expect("estimate");
+        assert_eq!(result.ar_coeffs, ar);
+        assert!((result.likelihood + 63.76594664004777).abs() < 1e-6);
+        assert!((result.aic - 2.0 * (63.76594664004777 + 4.0)).abs() < 1e-5);
+        assert!(result.convergence_info.converged);
+        assert!(result.diagnostics.ljung_box_test.p_value > 0.01);
+        // ARIMA(...).fit(cov_type='oim').bse, whose Hessian differs from the scalar products of the
+        // derivatives by terms of the order 1 / n
+        let errors = result.standard_errors.expect("errors");
+        for (found, expected) in [
+            (errors.ar_se[1], 0.056288),
+            (errors.ar_se[2], 0.055445),
+            (errors.ma_se[1], 0.055654),
+        ] {
+            assert!((found / expected - 1.0).abs() < 0.05, "{found} {expected}");
+        }
+
+        let criteria = vec![OrderSelectionCriterion::AIC, OrderSelectionCriterion::BIC];
+        let options = OrderSelectionOptions {
+            use_cross_validation: false,
+            ..OrderSelectionOptions::default()
+        };
+        let selection =
+            select_armaorder_enhanced(&x, 3, 2, criteria, Some(options)).expect("orders");
+        let best = &selection.best_models[&OrderSelectionCriterion::BIC];
+        assert_eq!((best.arorder, best.maorder), (2, 1));
+        assert!(best.stability.is_stable);
+        assert_eq!(selection.all_candidates.len(), 11);
+    }
+
+    // Resonance with the poles r exp(+-i w): the width at half height is close to -2 ln(r), in radians
+    #[test]
+    fn spectral_metrics_of_a_resonance() {
+        let (r, w) = (0.99_f64, 1.0_f64);
+        let ar = Array1::from_vec(vec![1.0, -2.0 * r * w.cos(), r * r]);
+        let ma = Array1::from_vec(vec![1.0]);
+        let freqs = Array1::linspace(0.0, PI, 20001);
+        let options = SpectrumOptions {
+            detect_peaks: true,
+            ..SpectrumOptions::default()
+        };
+        let result =
+            arma_spectrum_enhanced(&ar, &ma, 1.0, &freqs, 2.0 * PI, Some(options)).expect("ok");
+        let peaks = result.peaks.expect("peaks");
+        assert_eq!(peaks.len(), 1);
+        assert!((peaks[0].frequency - w).abs() < 1e-3);
+        assert!(
+            (peaks[0].bandwidth + 2.0 * r.ln()).abs() < 1e-3,
+            "{peaks:?}"
+        );
+        assert!((result.metrics.bandwidth_3db - peaks[0].bandwidth).abs() < 1e-15);
+        // Variance of the process: pi times sum h^2
+        let (mut h, mut before, mut sum) = (1.0, 0.0, 0.0);
+        for _ in 0..5000 {
+            sum += h * h;
+            (h, before) = (-ar[1] * h - ar[2] * before, h);
+        }
+        assert!((result.metrics.total_power / (PI * sum) - 1.0).abs() < 1e-5);
+        assert!(result.metrics.spectral_entropy < 0.7);
+        assert!((result.pole_zero_analysis.stability_margin - 0.01).abs() < 1e-12);
+    }
+
     #[test]
     fn test_arma_confidence_critical_values_match_scipy() {
         // Truth (SciPy 1.17.0):
         //   python3 -c "import scipy.stats as st; [print(repr(float(st.norm.isf((1.0 - l) / 2.0))))
         //   for l in (0.95, 0.999999, 0.9999999998)]"
-        let params = ARMAParameters {
-            ar_coeffs: Array1::from_vec(vec![0.0]),
-            ma_coeffs: Array1::from_vec(vec![0.0]),
+        let fit = ArmaFit {
+            ar: vec![0.0],
+            ma: vec![0.0],
             variance: 1.0,
-            noise_variance: 1.0,
-            likelihood: 0.0,
-            convergence_info: ConvergenceInfo {
-                converged: true,
-                iterations: 1,
-                final_gradient_norm: 0.0,
-                final_step_size: 0.0,
-            },
+            log_likelihood: 0.0,
+            residuals: Vec::new(),
+            covariance: Array2::zeros((0, 0)),
+            gradient_norm: 0.0,
+            last_step: 0.0,
+            iterations: 1,
+            converged: true,
         };
         let standard_errors = ARMAStandardErrors {
             ar_se: Array1::from_vec(vec![1.0]),
@@ -1462,7 +938,7 @@ mod tests {
             (0.999_999_999_8, 6.361_340_889_697_422),
         ];
         for (level, want) in cases {
-            let ci = compute_arma_confidence_intervals(&params, &standard_errors, level)
+            let ci = compute_arma_confidence_intervals(&fit, &standard_errors, level)
                 .expect("valid inputs");
             let z = ci.ar_ci[[0, 1]];
             assert!(
@@ -1589,8 +1065,8 @@ mod tests {
 
     #[test]
     fn test_analyze_model_stability_reacts_to_coefficients() {
-        let near_unstable = make_test_result(vec![0.95], vec![0.1], 100.0, 110.0);
-        let very_stable = make_test_result(vec![0.1], vec![0.05], 100.0, 110.0);
+        let near_unstable = make_test_result(vec![1.0, -0.95], vec![1.0, 0.1], 100.0, 110.0);
+        let very_stable = make_test_result(vec![1.0, -0.1], vec![1.0, 0.05], 100.0, 110.0);
 
         let near = analyze_model_stability(&near_unstable).expect("Operation failed");
         let stable = analyze_model_stability(&very_stable).expect("Operation failed");
@@ -1598,6 +1074,8 @@ mod tests {
         // The fabricated implementation always returned exactly 0.5
         // regardless of the fitted coefficients.
         assert!(stable.stability_margin > near.stability_margin);
+        assert!((near.stability_margin - 0.05).abs() < 1e-12);
+        assert!((stable.stability_margin - 0.9).abs() < 1e-12);
         assert!(
             (near.stability_margin - 0.5).abs() > 1e-6
                 || (stable.stability_margin - 0.5).abs() > 1e-6

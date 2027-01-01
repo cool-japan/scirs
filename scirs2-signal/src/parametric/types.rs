@@ -638,14 +638,3 @@ pub struct VARResult {
     pub cross_spectral_density: Option<Array2<Complex64>>,
     pub stability_eigenvalues: Array1<Complex64>,
 }
-
-/// Private struct for internal ARMA parameter representation
-#[derive(Debug, Clone)]
-pub(crate) struct ARMAParameters {
-    pub ar_coeffs: Array1<f64>,
-    pub ma_coeffs: Array1<f64>,
-    pub variance: f64,
-    pub noise_variance: f64,
-    pub likelihood: f64,
-    pub convergence_info: ConvergenceInfo,
-}
