@@ -5,7 +5,7 @@
 
 use crate::error::{Result, TransformError};
 use crate::signal_transforms::dwt::{BoundaryMode, WaveletType, DWT};
-use scirs2_core::ndarray::{Array1, ArrayView1};
+use scirs2_core::ndarray::{s, Array1, ArrayView1};
 use std::collections::HashMap;
 
 /// Wavelet packet node
@@ -205,7 +205,8 @@ impl WPT {
     /// Performs inverse WPT from a set of leaf nodes (e.g. a best-basis selection).
     /// The algorithm works bottom-up: it places each basis node at its position in the
     /// packet tree, then repeatedly merges pairs of sibling nodes using the inverse DWT
-    /// until the root (level 0) is reached.
+    /// until the root (level 0) is reached. If this instance holds the decomposition of the
+    /// signal, the result has its length; otherwise a signal of odd length gets one sample more.
     pub fn reconstruct(&self, nodes: &[WaveletPacketNode]) -> Result<Array1<f64>> {
         if nodes.is_empty() {
             return Err(TransformError::InvalidInput(
@@ -268,7 +269,24 @@ impl WPT {
                     TransformError::InvalidInput(format!("Missing detail node: {}", detail_key))
                 })?;
 
-                let reconstructed = dwt.reconstruct(&approx.view(), &detail.view())?;
+                // A reconstructed child of odd length has one sample more than it had, its
+                // sibling may be an unchanged node
+                let n = approx.len().min(detail.len());
+                if approx.len().max(detail.len()) > n + 1 {
+                    return Err(TransformError::InvalidInput(format!(
+                        "The children of the node '{parent}' have {} and {} coefficients",
+                        approx.len(),
+                        detail.len()
+                    )));
+                }
+                let mut reconstructed =
+                    dwt.reconstruct(&approx.slice(s![..n]), &detail.slice(s![..n]))?;
+                // The decomposition remembers how long the node was
+                if let Some(original) = self.nodes.get(&parent) {
+                    if original.data.len() + 1 == reconstructed.len() {
+                        reconstructed.slice_collapse(s![..-1]);
+                    }
+                }
                 tree.insert(parent, reconstructed);
             }
         }
@@ -464,6 +482,36 @@ mod tests {
         let result = wpt.reconstruct(&[root])?;
         assert_eq!(result.len(), data.len());
         assert_abs_diff_eq!(result[0], data[0], epsilon = 1e-10);
+        Ok(())
+    }
+
+    #[test]
+    fn test_wpt_is_inverted() -> Result<()> {
+        for wavelet in [
+            WaveletType::Haar,
+            WaveletType::Daubechies(4),
+            WaveletType::Symlet(5),
+            WaveletType::Coiflet(2),
+            WaveletType::Biorthogonal(4, 4),
+        ] {
+            for n in [8, 21, 33, 64] {
+                let signal = Array1::from_shape_fn(n, |i| ((i * i * 37 + 5) % 101) as f64 / 9.0);
+                let mut wpt = WPT::new(wavelet, 3);
+                wpt.decompose(&signal.view())?;
+                for level in 1..=3 {
+                    let nodes: Vec<_> = wpt.get_level(level).into_iter().cloned().collect();
+                    assert_abs_diff_eq!(wpt.reconstruct(&nodes)?, signal, epsilon = 1e-9);
+                }
+                // Nodes of different levels
+                let mixed: Vec<_> = ["a", "daa", "dad", "dd"]
+                    .iter()
+                    .filter_map(|path| wpt.get_node(path).cloned())
+                    .collect();
+                assert_abs_diff_eq!(wpt.reconstruct(&mixed)?, signal, epsilon = 1e-9);
+                let denoised = denoise_wpt(&signal.view(), wavelet, 3, 0.0)?;
+                assert_abs_diff_eq!(denoised, signal, epsilon = 1e-9);
+            }
+        }
         Ok(())
     }
 }

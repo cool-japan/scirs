@@ -1,7 +1,6 @@
 //! Auto-generated test module (consolidated from inline `#[cfg(test)] mod` blocks)
 
 use crate::error::Result;
-use rayon::prelude::*;
 use scirs2_core::ndarray::{Array1, Array2, Array3};
 
 use super::*;
@@ -455,10 +454,11 @@ mod tests_2 {
     fn symlet_n_differs_from_daubechies_n_for_all_supported_orders() -> Result<()> {
         // Before the fix, `Symlet(n)` silently returned `Daubechies(n)`'s
         // coefficients verbatim. sym{n} and db{n} share a length and several
-        // invariants but are numerically different filters for n >= 3 (sym2
-        // == db2 exactly, since length-4 is the unique real orthogonal
-        // solution, so we check n = 3..=8 where they must differ).
-        for n in 3..=8usize {
+        // invariants but are numerically different filters for n >= 4. For n = 2
+        // and 3 they are the same: the polynomial that is factorised has one
+        // real or complex pair of roots, which leaves a single filter and its
+        // time reversal.
+        for n in 2..=8usize {
             let sym = WaveletFilters::from_wavelet(WaveletType::Symlet(n))?;
             let db = WaveletFilters::from_wavelet(WaveletType::Daubechies(n))?;
             assert_eq!(sym.dec_lo.len(), db.dec_lo.len());
@@ -467,9 +467,10 @@ mod tests_2 {
                 .iter()
                 .zip(db.dec_lo.iter())
                 .all(|(a, b)| (a - b).abs() < 1e-12);
-            assert!(
-                !identical,
-                "Symlet({n}) must not be identical to Daubechies({n})"
+            assert_eq!(
+                identical,
+                n < 4,
+                "Symlet({n}) compared with Daubechies({n})"
             );
         }
         Ok(())
@@ -657,6 +658,130 @@ mod tests_2 {
                 "sym{n} failed perfect reconstruction: rec={rec:?} vs x={x:?}"
             );
         }
+        Ok(())
+    }
+
+    const BOUNDARIES: [BoundaryMode; 5] = [
+        BoundaryMode::Symmetric,
+        BoundaryMode::Reflect,
+        BoundaryMode::Periodic,
+        BoundaryMode::Constant,
+        BoundaryMode::Zero,
+    ];
+
+    fn all_wavelets() -> Vec<WaveletType> {
+        let splines = BIORTHOGONAL
+            .iter()
+            .map(|pair| WaveletType::Biorthogonal(pair.0, pair.1));
+        (1..=10)
+            .map(WaveletType::Daubechies)
+            .chain((2..=8).map(WaveletType::Symlet))
+            .chain((1..=5).map(WaveletType::Coiflet))
+            .chain(splines)
+            .chain([WaveletType::Haar])
+            .collect()
+    }
+
+    /// Any numbers without a pattern
+    fn sample(i: usize, j: usize, k: usize) -> f64 {
+        ((i * i * 37 + i * j * 11 + j * 29 + k * k * 17) % 101) as f64 / 7.0 - 3.0
+    }
+
+    /// Reference: numpy.pad and numpy.convolve with the filters of db2
+    #[test]
+    fn decompose_follows_the_definition() -> Result<()> {
+        let signal = Array1::from_vec(vec![3.0, 1.0, -2.0, 4.0, 0.0, 5.0, 7.0]);
+        let expected = [
+            [
+                [3.53553391, 0.09473435, 3.57020908, 10.35707386, 4.84572194],
+                [1.22474487, -0.68172279, 3.66494343, 1.70770778, 1.35415439],
+            ],
+            [
+                [3.47547474, 0.09473435, 3.57020908, 9.39114803, 2.14670433],
+                [1.000601, -0.68172279, 3.66494343, 1.96652683, 0.28420304],
+            ],
+            [
+                [3.91447129, 0.09473435, 3.57020908, 8.42522221, -0.36284458],
+                [2.63895843, -0.68172279, 3.66494343, 2.22534587, -0.8365163],
+            ],
+            [
+                [3.27671486, 0.09473435, 3.57020908, 10.3570739, 9.89949494],
+                [0.258819045, -0.68172279, 3.66494343, 1.70770778, 0.0],
+            ],
+            [
+                [2.99251182, 0.09473435, 3.57020908, 6.97633347, -0.90586666],
+                [
+                    -0.80184113,
+                    -0.68172279,
+                    3.66494343,
+                    2.61357444,
+                    -3.38074039,
+                ],
+            ],
+        ];
+        for (boundary, [low, high]) in BOUNDARIES.into_iter().zip(expected) {
+            let dwt = DWT::new(WaveletType::Daubechies(2))?.with_boundary(boundary);
+            let (approx, detail) = dwt.decompose(&signal.view())?;
+            assert_abs_diff_eq!(approx, Array1::from_vec(low.to_vec()), epsilon = 1e-7);
+            assert_abs_diff_eq!(detail, Array1::from_vec(high.to_vec()), epsilon = 1e-7);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_wavelet_is_inverted_for_every_length() -> Result<()> {
+        for wavelet in all_wavelets() {
+            for boundary in BOUNDARIES {
+                let dwt = DWT::new(wavelet)?.with_boundary(boundary);
+                for n in (2..34).chain([101, 256]) {
+                    let signal = Array1::from_shape_fn(n, |i| sample(i, 1, 0));
+                    let (approx, detail) = dwt.decompose(&signal.view())?;
+                    let restored = dwt.reconstruct(&approx.view(), &detail.view())?;
+                    assert_eq!(restored.len(), n + n % 2);
+                    let restored = restored.slice_move(scirs2_core::ndarray::s![..n]);
+                    assert_abs_diff_eq!(restored, signal, epsilon = 1e-10);
+
+                    let levels = dwt.wavedec(&signal.view())?;
+                    let restored = dwt.waverec(&levels)?;
+                    let restored = restored.slice_move(scirs2_core::ndarray::s![..n]);
+                    assert_abs_diff_eq!(restored, signal, epsilon = 1e-9);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn images_and_volumes_are_inverted() -> Result<()> {
+        use scirs2_core::ndarray::s;
+        for wavelet in all_wavelets() {
+            for (rows, cols) in [(16, 16), (37, 50), (9, 21)] {
+                let image = Array2::from_shape_fn((rows, cols), |(i, j)| sample(i, j, 0));
+                let dwt = DWT2D::new(wavelet)?;
+                let restored = dwt.reconstruct2(&dwt.decompose2(&image.view())?)?;
+                assert_abs_diff_eq!(restored.slice(s![..rows, ..cols]), image, epsilon = 1e-10);
+                let levels = dwt.wavedec2(&image.view())?;
+                if !levels.is_empty() {
+                    let restored = dwt.waverec2(&levels)?;
+                    assert_abs_diff_eq!(restored.slice(s![..rows, ..cols]), image, epsilon = 1e-9);
+                }
+            }
+            let volume = Array3::from_shape_fn((6, 9, 4), |(i, j, k)| sample(i, j, k));
+            let dwt = DWTN::new(wavelet).with_boundary(BoundaryMode::Periodic);
+            let restored = dwt.reconstruct3(&dwt.decompose3(&volume)?)?;
+            assert_abs_diff_eq!(restored.slice(s![.., ..9, ..]), volume, epsilon = 1e-10);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn coefficients_that_do_not_belong_together_are_rejected() -> Result<()> {
+        let dwt = DWT::new(WaveletType::Daubechies(4))?;
+        let (short, long) = (Array1::zeros(5), Array1::zeros(9));
+        assert!(dwt.reconstruct(&short.view(), &long.view()).is_err());
+        assert!(dwt.waverec(&[short.clone(), long]).is_err());
+        let (a, d) = (Array1::zeros(3), Array1::zeros(3));
+        assert!(dwt.reconstruct(&a.view(), &d.view()).is_err());
         Ok(())
     }
 }
