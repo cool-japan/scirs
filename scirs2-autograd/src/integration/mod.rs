@@ -327,6 +327,21 @@ pub fn list_registered_modules() -> Result<Vec<ModuleInfo>, IntegrationError> {
     Ok(registry_guard.list_modules().into_iter().cloned().collect())
 }
 
+/// The shape of a tensor if the graph knows it before the evaluation. That of the result of
+/// another operation is usually unknown; the operation itself checks it when it is evaluated.
+pub(crate) fn known_shape<F: crate::Float>(tensor: &crate::Tensor<'_, F>) -> Option<Vec<usize>> {
+    let inner = tensor.inner();
+    let known = inner.knownshape.as_ref()?;
+    known
+        .get()
+        .iter()
+        .map(|&x| usize::try_from(x).ok())
+        .collect()
+}
+
+#[cfg(test)]
+mod value_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

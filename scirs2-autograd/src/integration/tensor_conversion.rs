@@ -411,10 +411,21 @@ impl<F: Float> TensorView<F> {
             ));
         }
 
-        // Simplified slicing - in practice would compute proper data pointer and strides
+        let mut offset = 0;
+        let mut shape = Vec::with_capacity(ranges.len());
+        for ((&(start, end), &size), &stride) in ranges.iter().zip(&self.shape).zip(&self.strides) {
+            if start > end || end > size {
+                return Err(IntegrationError::TensorConversion(format!(
+                    "the range {start}..{end} is not a part of an axis of the length {size}"
+                )));
+            }
+            offset += start * stride;
+            shape.push(end - start);
+        }
+        // The strides stay those of the whole tensor, so that the data only begin later.
         Ok(TensorView {
-            data: self.data.clone(),
-            shape: ranges.iter().map(|(start, end)| end - start).collect(),
+            data: self.data.get(offset..).unwrap_or_default().to_vec(),
+            shape,
             strides: self.strides.clone(),
             metadata: self.metadata.clone(),
         })

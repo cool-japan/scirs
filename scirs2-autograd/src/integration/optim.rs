@@ -17,6 +17,10 @@ pub trait AutogradOptimizer<F: Float> {
     fn initialize(&mut self, parameters: &[&Tensor<F>]) -> Result<(), IntegrationError>;
 
     /// Perform optimization step
+    ///
+    /// Every parameter is replaced by a new tensor of its graph with the new values. The
+    /// gradients must have a value without a context, that is, not depend on variables or
+    /// placeholders.
     fn step(
         &mut self,
         parameters: &mut [&mut Tensor<F>],
@@ -32,10 +36,10 @@ pub trait AutogradOptimizer<F: Float> {
     /// Set learning rate
     fn set_learning_rate(&mut self, lr: f64);
 
-    /// Get optimizer state
+    /// Get optimizer state: the numbers of steps and the configuration, without the moments
     fn state(&self) -> OptimizerState<'_, F>;
 
-    /// Set optimizer state
+    /// Set optimizer state; the moments start again from zero
     fn set_state(&mut self, state: OptimizerState<'_, F>);
 
     /// Get parameter groups
@@ -254,6 +258,7 @@ pub struct SGDOptimizer<'a, F: Float> {
     state: OptimizerState<'a, F>,
     /// Parameter groups
     parameter_groups: Vec<ParameterGroup<F>>,
+    buffers: Vec<Buffers<F>>,
 }
 
 impl<F: Float> SGDOptimizer<'_, F> {
@@ -269,6 +274,7 @@ impl<F: Float> SGDOptimizer<'_, F> {
             _config: config,
             state: OptimizerState::new(),
             parameter_groups: Vec::new(),
+            buffers: Vec::new(),
         }
     }
 
@@ -291,6 +297,7 @@ impl<F: Float> AutogradOptimizer<F> for SGDOptimizer<'_, F> {
             // Skip shape-based initialization to avoid lazy evaluation issues
             self.state.set_param_state(param_id, param_state);
         }
+        self.buffers.clear();
         Ok(())
     }
 
@@ -299,32 +306,20 @@ impl<F: Float> AutogradOptimizer<F> for SGDOptimizer<'_, F> {
         parameters: &mut [&mut Tensor<F>],
         gradients: &[&Tensor<F>],
     ) -> Result<(), IntegrationError> {
-        if parameters.len() != gradients.len() {
-            return Err(IntegrationError::ModuleCompatibility(
-                "Parameter and gradient count mismatch".to_string(),
-            ));
-        }
-
-        // Collect parameter states first to avoid borrowing conflicts
-        let mut param_updates = Vec::new();
-        for (i, (param, grad)) in parameters.iter_mut().zip(gradients.iter()).enumerate() {
-            let param_id = format!("param_{i}");
-            param_updates.push((param, grad, param_id));
-        }
-
-        // Now update parameters
-        for (param, grad, param_id) in param_updates {
-            if let Some(param_state) = self.state.param_state.get_mut(&param_id) {
-                Self::update_parameter(&self._config, param, grad, param_state)?;
-            }
-        }
-
+        sgd_step(&self._config, &mut self.buffers, parameters, gradients)?;
         self.state.increment_step();
+        for index in 0..parameters.len() {
+            self.state
+                .param_state
+                .entry(format!("param_{index}"))
+                .or_default()
+                .step += 1;
+        }
         Ok(())
     }
 
     fn zero_grad(&mut self) {
-        // In practice, would clear gradient buffers
+        // The gradients are tensors of the caller; the optimizer keeps none of them.
     }
 
     fn learning_rate(&self) -> f64 {
@@ -348,6 +343,7 @@ impl<F: Float> AutogradOptimizer<F> for SGDOptimizer<'_, F> {
             config: state.config,
         };
         self.state = converted_state;
+        self.buffers.clear();
     }
 
     fn parameter_groups(&self) -> &[ParameterGroup<F>] {
@@ -359,40 +355,6 @@ impl<F: Float> AutogradOptimizer<F> for SGDOptimizer<'_, F> {
     }
 }
 
-impl<'a, F: Float> SGDOptimizer<'a, F> {
-    fn update_parameter(
-        config: &OptimizerConfig,
-        _param: &mut Tensor<F>,
-        _grad: &Tensor<F>,
-        param_state: &mut ParameterState<'a, F>,
-    ) -> Result<(), IntegrationError> {
-        // Simplified SGD update: _param = _param - lr * _grad
-        // In practice, would implement proper momentum and weight decay
-
-        let _lr = F::from(config.learning_rate).expect("Failed to convert to float");
-
-        // Apply weight decay if configured
-        if config.weight_decay > 0.0 {
-            let _decay = F::from(config.weight_decay).expect("Failed to convert to float");
-            // param_data = param_data - decay * param_data (simplified)
-        }
-
-        // Update with momentum if configured
-        if config.momentum > 0.0 {
-            if let Some(ref mut momentum_buffer) = param_state.momentum {
-                let _momentum = F::from(config.momentum).expect("Failed to convert to float");
-                // momentum_buffer = momentum * momentum_buffer + lr * _grad
-                // param_data = param_data - momentum_buffer
-            }
-        } else {
-            // Simple update: _param = _param - lr * _grad
-            // This is a placeholder - actual implementation would modify _param data
-        }
-
-        Ok(())
-    }
-}
-
 /// Adam optimizer implementation
 pub struct AdamOptimizer<'a, F: Float> {
     /// Optimizer configuration
@@ -401,6 +363,7 @@ pub struct AdamOptimizer<'a, F: Float> {
     state: OptimizerState<'a, F>,
     /// Parameter groups
     parameter_groups: Vec<ParameterGroup<F>>,
+    buffers: Vec<Buffers<F>>,
 }
 
 impl<F: Float> AdamOptimizer<'_, F> {
@@ -418,6 +381,7 @@ impl<F: Float> AdamOptimizer<'_, F> {
             config,
             state: OptimizerState::new(),
             parameter_groups: Vec::new(),
+            buffers: Vec::new(),
         }
     }
 
@@ -439,6 +403,7 @@ impl<F: Float> AutogradOptimizer<F> for AdamOptimizer<'_, F> {
             // Skip shape-based initialization to avoid lazy evaluation issues
             self.state.set_param_state(param_id, param_state);
         }
+        self.buffers.clear();
         Ok(())
     }
 
@@ -447,26 +412,20 @@ impl<F: Float> AutogradOptimizer<F> for AdamOptimizer<'_, F> {
         parameters: &mut [&mut Tensor<F>],
         gradients: &[&Tensor<F>],
     ) -> Result<(), IntegrationError> {
-        if parameters.len() != gradients.len() {
-            return Err(IntegrationError::ModuleCompatibility(
-                "Parameter and gradient count mismatch".to_string(),
-            ));
-        }
-
-        for (i, (param, grad)) in parameters.iter_mut().zip(gradients.iter()).enumerate() {
-            let param_id = format!("param_{i}");
-
-            if let Some(param_state) = self.state.param_state.get_mut(&param_id) {
-                Self::update_parameter_adam(&self.config, param, grad, param_state)?;
-            }
-        }
-
+        adam_step(&self.config, &mut self.buffers, parameters, gradients)?;
         self.state.increment_step();
+        for index in 0..parameters.len() {
+            self.state
+                .param_state
+                .entry(format!("param_{index}"))
+                .or_default()
+                .step += 1;
+        }
         Ok(())
     }
 
     fn zero_grad(&mut self) {
-        // Clear gradients
+        // The gradients are tensors of the caller; the optimizer keeps none of them.
     }
 
     fn learning_rate(&self) -> f64 {
@@ -490,6 +449,7 @@ impl<F: Float> AutogradOptimizer<F> for AdamOptimizer<'_, F> {
             config: state.config,
         };
         self.state = converted_state;
+        self.buffers.clear();
     }
 
     fn parameter_groups(&self) -> &[ParameterGroup<F>] {
@@ -501,34 +461,152 @@ impl<F: Float> AutogradOptimizer<F> for AdamOptimizer<'_, F> {
     }
 }
 
-impl<'a, F: Float> AdamOptimizer<'a, F> {
-    fn update_parameter_adam(
-        _config: &OptimizerConfig,
-        _param: &mut Tensor<F>,
-        _grad: &Tensor<F>,
-        param_state: &mut ParameterState<'a, F>,
-    ) -> Result<(), IntegrationError> {
-        // GitHub Issue #98: Adam algorithm implementation
-        // This is a functional optimizer interface that works with scirs2-autograd's
-        // tape-based computation graph. The actual Adam update is performed by
-        // FunctionalAdam in the optimizers module, which properly handles:
-        //
-        // Algorithm:
-        // m_t = β1 * m_{t-1} + (1-β1) * g_t
-        // v_t = β2 * v_{t-1} + (1-β2) * g_t^2
-        // m̂_t = m_t / (1-β1^t)
-        // v̂_t = v_t / (1-β2^t)
-        // θ_t = θ_{t-1} - α * m̂_t / (√v̂_t + ε)
-        //
-        // Note: This integration module provides a bridge to scirs2-optim.
-        // For actual autograd-based Adam optimization, use FunctionalAdam from
-        // the optimizers module, which is specifically designed for tensor operations
-        // and handles scalar/1×1 parameters correctly (GitHub Issue #98).
+/// What an optimizer remembers about a parameter from one step to the next
+///
+/// These are values and not tensors, because a tensor would tie the optimizer to one graph.
+#[derive(Debug, Clone)]
+struct Buffers<F: Float> {
+    /// Momentum, or for Adam the mean of the gradient
+    first: Option<crate::NdArray<F>>,
+    /// Mean of the squared gradient
+    second: Option<crate::NdArray<F>>,
+    /// Largest mean of the squared gradient so far (AMSGrad)
+    largest: Option<crate::NdArray<F>>,
+    step: i32,
+}
 
-        param_state.step += 1;
-
-        Ok(())
+impl<F: Float> Default for Buffers<F> {
+    fn default() -> Self {
+        Self {
+            first: None,
+            second: None,
+            largest: None,
+            step: 0,
+        }
     }
+}
+
+fn real<F: Float>(value: f64) -> F {
+    F::from(value).unwrap_or_else(F::nan)
+}
+
+/// The values of a parameter and its gradient, which have to be known without a context
+fn values<F: Float>(
+    parameter: &Tensor<F>,
+    gradient: &Tensor<F>,
+    index: usize,
+) -> Result<(crate::NdArray<F>, crate::NdArray<F>), IntegrationError> {
+    let value = |tensor: &Tensor<F>, what: &str| {
+        tensor.eval(tensor.graph()).map_err(|error| {
+            IntegrationError::TensorConversion(format!(
+                "the {what} {index} has no value ({error:?}); variables and placeholders cannot \
+                 be used here"
+            ))
+        })
+    };
+    let (parameter, gradient) = (value(parameter, "parameter")?, value(gradient, "gradient")?);
+    if parameter.shape() != gradient.shape() {
+        return Err(IntegrationError::TensorConversion(format!(
+            "parameter {index} has the shape {:?}, its gradient {:?}",
+            parameter.shape(),
+            gradient.shape()
+        )));
+    }
+    Ok((parameter, gradient))
+}
+
+/// Replace every parameter by a new one in the same graph. `update` changes the values of the
+/// parameter; it gets the gradient with the weight decay added to it. Nothing is changed if one of
+/// the parameters or gradients is not valid.
+fn update_all<F: Float>(
+    config: &OptimizerConfig,
+    buffers: &mut Vec<Buffers<F>>,
+    parameters: &mut [&mut Tensor<F>],
+    gradients: &[&Tensor<F>],
+    update: impl Fn(&mut Buffers<F>, &mut crate::NdArray<F>, &crate::NdArray<F>),
+) -> Result<(), IntegrationError> {
+    if parameters.len() != gradients.len() {
+        return Err(IntegrationError::ModuleCompatibility(
+            "Parameter and gradient count mismatch".to_string(),
+        ));
+    }
+    let decay: F = real(config.weight_decay);
+    let mut pairs = Vec::with_capacity(parameters.len());
+    for (index, (parameter, gradient)) in parameters.iter().zip(gradients).enumerate() {
+        let (value, mut gradient) = values(parameter, gradient, index)?;
+        if config.weight_decay != 0.0 {
+            gradient.zip_mut_with(&value, |g, &p| *g += decay * p);
+        }
+        let kept = buffers.get(index).and_then(|buffer| buffer.first.as_ref());
+        if kept.is_some_and(|kept| kept.shape() != value.shape()) {
+            return Err(IntegrationError::TensorConversion(format!(
+                "parameter {index} has another shape than in the step before"
+            )));
+        }
+        pairs.push((value, gradient));
+    }
+    buffers.resize_with(buffers.len().max(parameters.len()), Buffers::default);
+    for ((parameter, buffer), (mut value, gradient)) in
+        parameters.iter_mut().zip(buffers).zip(pairs)
+    {
+        update(buffer, &mut value, &gradient);
+        let graph = parameter.graph();
+        **parameter = super::neural::parameter(value, graph);
+    }
+    Ok(())
+}
+
+/// `v = momentum * v + g`, `p = p - lr * v`
+fn sgd_step<F: Float>(
+    config: &OptimizerConfig,
+    buffers: &mut Vec<Buffers<F>>,
+    parameters: &mut [&mut Tensor<F>],
+    gradients: &[&Tensor<F>],
+) -> Result<(), IntegrationError> {
+    let (lr, momentum): (F, F) = (real(config.learning_rate), real(config.momentum));
+    update_all(config, buffers, parameters, gradients, |buffer, p, g| {
+        let velocity = match buffer.first.take() {
+            Some(mut velocity) => {
+                velocity.zip_mut_with(g, |v, &g| *v = momentum * *v + g);
+                velocity
+            }
+            None => g.clone(),
+        };
+        p.zip_mut_with(&velocity, |p, &v| *p -= lr * v);
+        buffer.first = Some(velocity);
+    })
+}
+
+/// Kingma and Ba 2015, algorithm 1; with `amsgrad` Reddi, Kale and Kumar 2018
+fn adam_step<F: Float>(
+    config: &OptimizerConfig,
+    buffers: &mut Vec<Buffers<F>>,
+    parameters: &mut [&mut Tensor<F>],
+    gradients: &[&Tensor<F>],
+) -> Result<(), IntegrationError> {
+    let (beta1, beta2): (F, F) = (real(config.beta1), real(config.beta2));
+    let eps: F = real(config.eps);
+    update_all(config, buffers, parameters, gradients, |buffer, p, g| {
+        buffer.step = buffer.step.saturating_add(1);
+        let zeros = || crate::NdArray::zeros(g.raw_dim());
+        let mut mean = buffer.first.take().unwrap_or_else(zeros);
+        let mut square = buffer.second.take().unwrap_or_else(zeros);
+        mean.zip_mut_with(g, |m, &g| *m = beta1 * *m + (F::one() - beta1) * g);
+        square.zip_mut_with(g, |v, &g| *v = beta2 * *v + (F::one() - beta2) * g * g);
+        let rate: F = real(config.learning_rate / (1.0 - config.beta1.powi(buffer.step)));
+        let correction: F = real(1.0 - config.beta2.powi(buffer.step));
+        if config.amsgrad {
+            let mut largest = buffer.largest.take().unwrap_or_else(zeros);
+            largest.zip_mut_with(&square, |a, &b| *a = a.max(b));
+            buffer.largest = Some(largest);
+        }
+        let scale = buffer.largest.as_ref().unwrap_or(&square);
+        for ((p, &m), &v) in p.iter_mut().zip(&mean).zip(scale) {
+            *p -= rate * m / ((v / correction).sqrt() + eps);
+        }
+        buffer.first = Some(mean);
+        buffer.second = Some(square);
+    })
 }
 
 /// Learning rate scheduler for autograd optimizers

@@ -193,7 +193,7 @@ mod special_decompositions;
 mod symmetric_ops;
 
 // New advanced linear algebra modules
-mod advanced_decompositions;
+pub(crate) mod advanced_decompositions;
 mod iterative_solvers;
 mod matrix_functions;
 mod matrix_trig_functions;
