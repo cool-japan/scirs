@@ -89,10 +89,10 @@ impl<F: Float + NumCast + FloatConst + std::fmt::Display> Hypergeometric<F> {
     /// # Errors
     ///
     /// Returns an error if any of the parameters are invalid:
-    /// - if n_population, n_success, or n_draws is 0
+    /// - if n_population is 0
     /// - if n_success > n_population
     /// - if n_draws > n_population
-    pub fn new(n_population: usize, n_success: usize, ndraws: usize, loc: F) -> StatsResult<Self> {
+    pub fn new(n_population: usize, n_success: usize, n_draws: usize, loc: F) -> StatsResult<Self> {
         // Check parameter validity
         if n_population == 0 {
             return Err(StatsError::InvalidArgument(
@@ -106,7 +106,7 @@ impl<F: Float + NumCast + FloatConst + std::fmt::Display> Hypergeometric<F> {
             ));
         }
 
-        if ndraws > n_population {
+        if n_draws > n_population {
             return Err(StatsError::InvalidArgument(
                 "Number of draws cannot exceed population size".to_string(),
             ));
@@ -115,7 +115,7 @@ impl<F: Float + NumCast + FloatConst + std::fmt::Display> Hypergeometric<F> {
         Ok(Hypergeometric {
             n_population,
             n_success,
-            n_draws: ndraws,
+            n_draws,
             loc,
         })
     }
