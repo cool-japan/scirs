@@ -95,6 +95,10 @@ fn evaluate(name: &str, a: &[f64]) -> Option<Vec<f64>> {
         "ivp" => vec![ivp(a[0], a[1], Some(a[2] as i32))],
         "kvp" => vec![kvp(a[0], a[1], Some(a[2] as i32))],
         "h1vp" => complex(h1vp_complex(a[0], a[1], Some(a[2] as i32))),
+        "spherical_jn" => vec![spherical_jn(a[0] as i32, a[1])],
+        "spherical_yn" => vec![spherical_yn(a[0] as i32, a[1])],
+        "spherical_in" => one(spherical_in(a[0] as i32, a[1])),
+        "spherical_kn" => one(spherical_kn(a[0] as i32, a[1])),
         _ => return None,
     })
 }
@@ -189,4 +193,9 @@ fn ellipsoidal_harmonics() {
 #[test]
 fn derivatives_of_bessel_functions() {
     check(include_str!("data/reference_grid/bessel.txt"));
+}
+
+#[test]
+fn spherical_bessel_functions() {
+    check(include_str!("data/reference_grid/spherical.txt"));
 }

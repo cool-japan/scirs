@@ -32,6 +32,7 @@
 //! 1. Abramowitz, M. and Stegun, I. A. (1972). Handbook of Mathematical Functions, Ch. 10.
 //! 2. NIST Digital Library of Mathematical Functions, Ch. 10.47-10.49.
 
+use crate::bessel::modified::kernel::i_scaled;
 use crate::bessel::spherical::{spherical_jn, spherical_yn};
 use crate::error::{SpecialError, SpecialResult};
 use std::f64::consts::PI;
@@ -77,120 +78,25 @@ pub fn spherical_in(n: i32, x: f64) -> SpecialResult<f64> {
         ));
     }
 
-    // Special case x = 0
     if x == 0.0 {
         return Ok(if n == 0 { 1.0 } else { 0.0 });
     }
-
-    // For very small |x|, use series expansion
-    if x.abs() < 1e-15 {
-        return Ok(if n == 0 { 1.0 } else { 0.0 });
-    }
-
-    // Direct formulas for n = 0 and n = 1
-    if n == 0 {
-        return spherical_i0(x);
-    }
-    if n == 1 {
-        return spherical_i1(x);
-    }
-
-    // For small |x|, use power series
-    if x.abs() < 0.5 * (n as f64 + 1.0) {
-        return spherical_in_series(n, x);
-    }
-
-    // For moderate to large arguments, use recurrence relation
-    // Forward recurrence: i_{n+1}(x) = -(2n+1)/x * i_n(x) + i_{n-1}(x)
-    // This is stable in the forward direction for i_n
-    let mut i_prev = spherical_i0(x)?;
-    let mut i_curr = spherical_i1(x)?;
-
-    for k in 1..n {
-        let i_next = i_prev - (2.0 * k as f64 + 1.0) / x * i_curr;
-        i_prev = i_curr;
-        i_curr = i_next;
-
-        // Safety check
-        if !i_curr.is_finite() {
-            return Ok(f64::INFINITY);
-        }
-    }
-
-    Ok(i_curr)
+    let value = modified_first_kind(n, x.abs());
+    Ok(if x < 0.0 && n % 2 != 0 { -value } else { value })
 }
 
-/// i_0(x) = sinh(x)/x
-fn spherical_i0(x: f64) -> SpecialResult<f64> {
-    if x.abs() < 1e-8 {
-        // Series: sinh(x)/x = 1 + x^2/6 + x^4/120 + ...
-        let x2 = x * x;
-        return Ok(1.0 + x2 / 6.0 + x2 * x2 / 120.0);
+/// `i_n(x) = √(π/(2x)) I_{n+1/2}(x)` for x > 0
+fn modified_first_kind(n: i32, x: f64) -> f64 {
+    if x.is_infinite() {
+        return f64::INFINITY;
     }
-    Ok(x.sinh() / x)
-}
-
-/// i_1(x) = cosh(x)/x - sinh(x)/x^2 = -sinh(x)/x^2 + cosh(x)/x
-fn spherical_i1(x: f64) -> SpecialResult<f64> {
-    if x.abs() < 1e-8 {
-        // Series: i_1(x) = x/3 + x^3/30 + x^5/840 + ...
-        let x2 = x * x;
-        return Ok(x / 3.0 + x * x2 / 30.0 + x * x2 * x2 / 840.0);
+    if x < 1e-4 {
+        // The square roots of tiny arguments would underflow before the result does
+        let prefix: f64 = (1..=n).map(|k| x / (2.0 * f64::from(k) + 1.0)).product();
+        return prefix * (1.0 + 0.5 * x * x / (2.0 * f64::from(n) + 3.0));
     }
-    Ok(x.cosh() / x - x.sinh() / (x * x))
-}
-
-/// Power series for i_n(x) for small arguments
-fn spherical_in_series(n: i32, x: f64) -> SpecialResult<f64> {
-    // i_n(x) = (x^n) / (2n+1)!! * sum_{k=0}^inf x^{2k} / (2^k * k! * prod_{j=1}^k (2n+2j+1))
-    // Simplified: use the relation i_n(x) = (-i)^n * j_n(ix) where j_n is spherical Bessel
-    // But that involves complex arithmetic. Instead, use the direct series:
-    //
-    // i_n(x) = sqrt(pi/(2x)) * I_{n+1/2}(x)
-    // I_v(x) = (x/2)^v * sum_{k=0}^inf (x/2)^{2k} / (k! * Gamma(v+k+1))
-    //
-    // For the modified function, all signs are positive (no alternating).
-
-    let x_half = x / 2.0;
-    let v = n as f64 + 0.5;
-
-    // Compute (x/2)^v
-    let log_prefix = v * x_half.abs().ln();
-    if log_prefix > 700.0 {
-        return Ok(f64::INFINITY);
-    }
-    if log_prefix < -700.0 {
-        return Ok(0.0);
-    }
-
-    let x_half_sq = x_half * x_half;
-
-    // First term: 1/Gamma(v+1)
-    let log_gamma_v_plus_1 = crate::gamma::gammaln(v + 1.0);
-
-    let mut term = (-log_gamma_v_plus_1).exp();
-    let mut sum = term;
-
-    for k in 1..100 {
-        term *= x_half_sq / (k as f64 * (v + k as f64));
-        sum += term;
-
-        if term.abs() < 1e-16 * sum.abs() && k > 3 {
-            break;
-        }
-        if !term.is_finite() {
-            break;
-        }
-    }
-
-    // i_n(x) = sqrt(pi/(2x)) * (x/2)^v * sum
-    // But we need to handle x = 0 specially (already done above)
-    let prefix = (PI / (2.0 * x.abs())).sqrt() * x_half.abs().powf(v);
-
-    // Handle sign for negative x
-    let sign = if x < 0.0 && n % 2 != 0 { -1.0 } else { 1.0 };
-
-    Ok(sign * prefix * sum)
+    // The factor belongs into the exponent: I may overflow where i does not
+    i_scaled(f64::from(n) + 0.5, x).value(x + 0.5 * (PI / (2.0 * x)).ln())
 }
 
 /// Modified spherical Bessel function of the second kind k_n(x).
@@ -275,7 +181,7 @@ pub fn spherical_kn(n: i32, x: f64) -> SpecialResult<f64> {
 /// Derivative of the modified spherical Bessel function of the first kind.
 ///
 /// Computes d/dx [i_n(x)] using the recurrence relation:
-/// i_n'(x) = i_{n-1}(x) - (n+1)/x * i_n(x)  (for n >= 1)
+/// (2n+1) i_n'(x) = n i_{n-1}(x) + (n+1) i_{n+1}(x)
 /// i_0'(x) = i_1(x)
 ///
 /// # Arguments
@@ -321,11 +227,12 @@ pub fn spherical_in_derivative(n: i32, x: f64) -> SpecialResult<f64> {
         return Ok(0.0);
     }
 
-    // Use recurrence: i_n'(x) = i_{n-1}(x) - (n+1)/x * i_n(x)
-    let i_n = spherical_in(n, x)?;
-    let i_nm1 = spherical_in(n - 1, x)?;
-
-    Ok(i_nm1 - (n as f64 + 1.0) / x * i_n)
+    // (2n+1) i_n' = n i_{n-1} + (n+1) i_{n+1}, a sum of positive terms (DLMF 10.51.4)
+    let order = f64::from(n);
+    Ok(
+        (order * spherical_in(n - 1, x)? + (order + 1.0) * spherical_in(n + 1, x)?)
+            / (2.0 * order + 1.0),
+    )
 }
 
 /// Derivative of the modified spherical Bessel function of the second kind.

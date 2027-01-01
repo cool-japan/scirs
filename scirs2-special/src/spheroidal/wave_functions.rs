@@ -285,7 +285,6 @@ pub fn angular_spheroidal(
 ///
 /// j_0(x) = sin(x)/x
 /// j_1(x) = sin(x)/x² - cos(x)/x
-/// Forward recurrence: j_{l+1}(x) = (2l+1)/x j_l(x) - j_{l-1}(x)
 ///
 /// # Arguments
 /// * `l` - Order l ≥ 0
@@ -294,32 +293,7 @@ pub fn angular_spheroidal(
 /// # Returns
 /// j_l(x)
 pub fn spherical_bessel_j(l: usize, x: f64) -> f64 {
-    if x.abs() < 1e-300 {
-        if l == 0 {
-            return 1.0; // lim j_0(x) = 1 as x→0
-        } else {
-            return 0.0;
-        }
-    }
-
-    let j0 = x.sin() / x;
-    if l == 0 {
-        return j0;
-    }
-    let j1 = x.sin() / (x * x) - x.cos() / x;
-    if l == 1 {
-        return j1;
-    }
-
-    // Forward recurrence (can overflow for large l with small x, but good for moderate values)
-    let mut jm1 = j0;
-    let mut jc = j1;
-    for k in 1..l {
-        let jp1 = (2 * k + 1) as f64 / x * jc - jm1;
-        jm1 = jc;
-        jc = jp1;
-    }
-    jc
+    crate::bessel::spherical::kernel::jn(i32::try_from(l).unwrap_or(i32::MAX), x)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
