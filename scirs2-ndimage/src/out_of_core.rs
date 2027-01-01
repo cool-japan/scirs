@@ -145,8 +145,12 @@ impl<T: Float + FromPrimitive + Clone + Send + Sync> ComposedPipeline<T> {
     }
 
     /// Get the maximum required overlap
-    pub fn total_overlap(&self) -> usize {
-        self.stages.iter().map(|s| s.required_overlap()).sum()
+    pub fn max_overlap(&self) -> usize {
+        self.stages
+            .iter()
+            .map(|s| s.required_overlap())
+            .max()
+            .unwrap_or(0)
     }
 
     /// Get the number of stages
