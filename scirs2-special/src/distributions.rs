@@ -4,6 +4,7 @@
 //! and their inverses for various statistical distributions, matching SciPy's special module.
 
 use crate::error::{SpecialError, SpecialResult};
+use crate::gamma::incomplete_beta;
 use crate::gamma::real_kernels::{from_f64, to_f64};
 use crate::gamma::{betainc_regularized, gamma};
 use crate::incomplete_gamma::{gammainc, gammaincc};
@@ -121,6 +122,12 @@ pub fn ndtri_exp<T: Float + FromPrimitive + Display>(y: T) -> SpecialResult<T> {
 
 // Binomial distribution functions
 
+/// P(X ≤ k) = I_{1-p}(n − k, k + 1) and its complement, for k < n.
+fn bdtr_tails<T: Float>(k: usize, n: usize, p: T) -> SpecialResult<(f64, f64)> {
+    let p = to_f64(p);
+    incomplete_beta::tails((n - k) as f64, k as f64 + 1.0, 1.0 - p, p)
+}
+
 /// Binomial cumulative distribution function
 ///
 /// Computes the cumulative distribution function of the binomial distribution.
@@ -144,13 +151,7 @@ pub fn bdtr<T: Float + FromPrimitive + Display + Debug + AddAssign + SubAssign +
         return Ok(T::one());
     }
 
-    // Use the regularized incomplete beta function
-    // P(X <= k) = I_{1-p}(n-k, k+1)
-    let nminus_k = T::from_usize(n - k).expect("Failed to convert usize to Float type");
-    let k_plus_1 = T::from_usize(k + 1).expect("Failed to convert usize to Float type");
-    let oneminus_p = T::one() - p;
-
-    betainc_regularized(oneminus_p, nminus_k, k_plus_1)
+    bdtr_tails(k, n, p).map(|(cdf, _)| from_f64(cdf))
 }
 
 /// Binomial survival function (complement of CDF)
@@ -174,11 +175,7 @@ pub fn bdtrc<T: Float + FromPrimitive + Display + Debug + AddAssign + SubAssign 
         return Ok(T::zero());
     }
 
-    // P(X > k) = I_p(k+1, n-k)
-    let k_plus_1 = T::from_usize(k + 1).expect("Failed to convert usize to Float type");
-    let nminus_k = T::from_usize(n - k).expect("Failed to convert usize to Float type");
-
-    betainc_regularized(p, k_plus_1, nminus_k)
+    bdtr_tails(k, n, p).map(|(_, survival)| from_f64(survival))
 }
 
 /// Inverse of binomial CDF with respect to k
@@ -388,6 +385,37 @@ pub fn stdtr<T: Float + FromPrimitive + Display + Debug + AddAssign + SubAssign 
 
 // F distribution functions
 
+/// The cumulative distribution function and its complement.
+fn fdtr_tails<T: Float + Display + Debug>(dfn: T, dfd: T, x: T) -> SpecialResult<(f64, f64)> {
+    check_finite(dfn, "dfn value")?;
+    check_finite(dfd, "dfd value")?;
+    check_finite(x, "x value")?;
+
+    if dfn <= T::zero() || dfd <= T::zero() {
+        return Err(SpecialError::DomainError(
+            "fdtr: degrees of freedom must be positive".to_string(),
+        ));
+    }
+
+    if x <= T::zero() {
+        return Ok((0.0, 1.0));
+    }
+
+    let (dfn, dfd, x) = (to_f64(dfn), to_f64(dfd), to_f64(x));
+    f_tails(dfn, dfd, x)
+}
+
+/// `I_u(dfn/2, dfd/2)` with `u = dfn x / (dfn x + dfd)`.
+fn f_tails(dfn: f64, dfd: f64, x: f64) -> SpecialResult<(f64, f64)> {
+    let ratio = dfn / dfd * x;
+    incomplete_beta::tails(
+        0.5 * dfn,
+        0.5 * dfd,
+        1.0 / (1.0 + 1.0 / ratio),
+        1.0 / (1.0 + ratio),
+    )
+}
+
 /// F cumulative distribution function
 ///
 /// # Arguments
@@ -403,26 +431,7 @@ pub fn fdtr<T: Float + FromPrimitive + Display + Debug + AddAssign + SubAssign +
     dfd: T,
     x: T,
 ) -> SpecialResult<T> {
-    check_finite(dfn, "dfn value")?;
-    check_finite(dfd, "dfd value")?;
-    check_finite(x, "x value")?;
-
-    if dfn <= T::zero() || dfd <= T::zero() {
-        return Err(SpecialError::DomainError(
-            "fdtr: degrees of freedom must be positive".to_string(),
-        ));
-    }
-
-    if x <= T::zero() {
-        return Ok(T::zero());
-    }
-
-    // Use the relationship with incomplete beta function
-    let half_dfn = dfn / const_f64::<T>(2.0);
-    let half_dfd = dfd / const_f64::<T>(2.0);
-    let y = (dfn * x) / (dfn * x + dfd);
-
-    betainc_regularized(y, half_dfn, half_dfd)
+    fdtr_tails(dfn, dfd, x).map(|(cdf, _)| from_f64(cdf))
 }
 
 /// F survival function
@@ -432,8 +441,7 @@ pub fn fdtrc<T: Float + FromPrimitive + Display + Debug + AddAssign + SubAssign 
     dfd: T,
     x: T,
 ) -> SpecialResult<T> {
-    let cdf = fdtr(dfn, dfd, x)?;
-    Ok(T::one() - cdf)
+    fdtr_tails(dfn, dfd, x).map(|(_, survival)| from_f64(survival))
 }
 
 // Gamma distribution functions
@@ -747,27 +755,35 @@ where
     check_probability(y, "y")?;
     check_probability(p, "p")?;
 
-    // Use binary search to find k
-    let mut low = T::zero();
-    let mut high = n;
-    let tolerance = const_f64::<T>(1e-10);
-
-    for _ in 0..50 {
-        let mid = (low + high) / const_f64::<T>(2.0);
-        let cdf_val = bdtr(mid.to_usize().unwrap_or(0), n.to_usize().unwrap_or(0), p)?;
-
-        if (cdf_val - y).abs() < tolerance {
-            return Ok(mid);
-        }
-
-        if cdf_val < y {
-            low = mid;
-        } else {
-            high = mid;
-        }
+    let (y, n, p) = (to_f64(y), to_f64(n), to_f64(p));
+    if n.is_nan() || n <= 0.0 || n.is_infinite() {
+        return Err(SpecialError::DomainError(
+            "bdtrik: n must be positive and finite".to_string(),
+        ));
     }
-
-    Ok((low + high) / const_f64::<T>(2.0))
+    if y == 1.0 {
+        return Ok(from_f64(n));
+    }
+    // The distribution is concentrated in k = 0 or k = n
+    if p == 0.0 {
+        return Ok(T::zero());
+    }
+    if p == 1.0 {
+        return Ok(if y == 0.0 { T::zero() } else { from_f64(n) });
+    }
+    // bdtr(k, n, p) = I_{1-p}(n − k, k + 1), continued to real k
+    let tails = |k: f64| {
+        if k >= n {
+            Ok((1.0, 0.0))
+        } else {
+            incomplete_beta::tails(n - k, k + 1.0, 1.0 - p, p)
+        }
+    };
+    if tails(0.0)?.0 >= y {
+        return Ok(T::zero());
+    }
+    let found = incomplete_beta::solve(tails, y, true, n * p, (0.0, n))?;
+    found.map(from_f64).ok_or_else(|| no_solution("bdtrik"))
 }
 
 /// Inverse of binomial distribution CDF with respect to n
@@ -781,41 +797,33 @@ where
     check_probability(y, "y")?;
     check_probability(p, "p")?;
 
-    // Use Newton's method for finding n
-    let mut n = k + const_f64::<T>(10.0); // Initial guess
-    let tolerance = const_f64::<T>(1e-10);
-
-    for _ in 0..50 {
-        let f_val = bdtr(k.to_usize().unwrap_or(0), n.to_usize().unwrap_or(0), p)? - y;
-
-        if f_val.abs() < tolerance {
-            return Ok(n);
-        }
-
-        // Approximate derivative
-        let delta = const_f64::<T>(1e-6);
-        let f_prime = (bdtr(
-            k.to_usize().unwrap_or(0),
-            (n + delta).to_usize().unwrap_or(0),
-            p,
-        )? - bdtr(
-            k.to_usize().unwrap_or(0),
-            (n - delta).to_usize().unwrap_or(0),
-            p,
-        )?) / (const_f64::<T>(2.0) * delta);
-
-        if f_prime.abs() < T::epsilon() {
-            break;
-        }
-
-        n -= f_val / f_prime;
-
-        if n < k {
-            n = k + const_f64::<T>(0.1);
-        }
+    let (y, k, p) = (to_f64(y), to_f64(k), to_f64(p));
+    if k.is_nan() || k < 0.0 || k.is_infinite() {
+        return Err(SpecialError::DomainError(
+            "bdtrin: k must be non-negative and finite".to_string(),
+        ));
     }
+    if p == 0.0 || p == 1.0 {
+        return Err(no_solution("bdtrin"));
+    }
+    // bdtr(k, n, p) = I_{1-p}(n − k, k + 1)
+    shape_parameter("bdtrin", y, k + 1.0, 1.0 - p, p).map(|more| from_f64(k + more))
+}
 
-    Ok(n)
+fn no_solution(name: &str) -> SpecialError {
+    SpecialError::DomainError(format!("{name}: no parameter gives this probability"))
+}
+
+/// The `a` with `I_x(a, b) = y`.
+fn shape_parameter(name: &str, y: f64, b: f64, x: f64, x_complement: f64) -> SpecialResult<f64> {
+    // The function falls from 1 to 0 as a grows
+    if y == 1.0 {
+        return Ok(0.0);
+    }
+    if y == 0.0 {
+        return Ok(f64::INFINITY);
+    }
+    incomplete_beta::inverse_a(y, b, x, x_complement)?.ok_or_else(|| no_solution(name))
 }
 
 /// Inverse of incomplete beta function with respect to a
@@ -835,35 +843,12 @@ where
         ));
     }
 
-    // Use Newton's method
-    let mut a = T::one(); // Initial guess
-    let tolerance = const_f64::<T>(1e-10);
-
-    for _ in 0..50 {
-        let f_val = betainc_regularized(a, b, x)? - y;
-
-        if f_val.abs() < tolerance {
-            return Ok(a);
-        }
-
-        // Approximate derivative using finite differences
-        let delta = const_f64::<T>(1e-6);
-        let f_plus = betainc_regularized(a + delta, b, x)?;
-        let fminus = betainc_regularized(a - delta, b, x)?;
-        let f_prime = (f_plus - fminus) / (const_f64::<T>(2.0) * delta);
-
-        if f_prime.abs() < T::epsilon() {
-            break;
-        }
-
-        a -= f_val / f_prime;
-
-        if a <= T::zero() {
-            a = const_f64::<T>(0.01);
-        }
+    let (y, x, b) = (to_f64(y), to_f64(x), to_f64(b));
+    if x == 0.0 || x == 1.0 {
+        // I_0 = 0 and I_1 = 1 for every a
+        return Err(no_solution("btdtria"));
     }
-
-    Ok(a)
+    shape_parameter("btdtria", y, b, x, 1.0 - x).map(from_f64)
 }
 
 /// Inverse of incomplete beta function with respect to b
@@ -883,35 +868,27 @@ where
         ));
     }
 
-    // Use Newton's method
-    let mut b = T::one(); // Initial guess
-    let tolerance = const_f64::<T>(1e-10);
-
-    for _ in 0..50 {
-        let f_val = betainc_regularized(a, b, x)? - y;
-
-        if f_val.abs() < tolerance {
-            return Ok(b);
-        }
-
-        // Approximate derivative using finite differences
-        let delta = const_f64::<T>(1e-6);
-        let f_plus = betainc_regularized(a, b + delta, x)?;
-        let fminus = betainc_regularized(a, b - delta, x)?;
-        let f_prime = (f_plus - fminus) / (const_f64::<T>(2.0) * delta);
-
-        if f_prime.abs() < T::epsilon() {
-            break;
-        }
-
-        b -= f_val / f_prime;
-
-        if b <= T::zero() {
-            b = const_f64::<T>(0.01);
-        }
+    let (y, x, a) = (to_f64(y), to_f64(x), to_f64(a));
+    if x == 0.0 || x == 1.0 {
+        return Err(no_solution("btdtrib"));
     }
-
-    Ok(b)
+    // I_x(a, b) = 1 − I_{1−x}(b, a) grows with b
+    if y == 0.0 {
+        return Ok(T::zero());
+    }
+    if y == 1.0 {
+        return Ok(T::infinity());
+    }
+    let start = (a * (1.0 - x) / x).ln().clamp(-20.0, 20.0);
+    incomplete_beta::solve(
+        |t| incomplete_beta::tails(a, t.exp(), x, 1.0 - x),
+        y,
+        true,
+        start,
+        (-690.0, 690.0),
+    )?
+    .map(|t| from_f64(t.exp()))
+    .ok_or_else(|| no_solution("btdtrib"))
 }
 
 /// Inverse of F distribution CDF with respect to dfn
@@ -930,35 +907,28 @@ where
         ));
     }
 
-    // Use Newton's method
-    let mut dfn = const_f64::<T>(5.0); // Initial guess
-    let tolerance = const_f64::<T>(1e-10);
-
-    for _ in 0..50 {
-        let f_val = fdtr(dfn, dfd, x)? - y;
-
-        if f_val.abs() < tolerance {
-            return Ok(dfn);
-        }
-
-        // Approximate derivative
-        let delta = const_f64::<T>(1e-6);
-        let f_plus = fdtr(dfn + delta, dfd, x)?;
-        let fminus = fdtr(dfn - delta, dfd, x)?;
-        let f_prime = (f_plus - fminus) / (const_f64::<T>(2.0) * delta);
-
-        if f_prime.abs() < T::epsilon() {
-            break;
-        }
-
-        dfn -= f_val / f_prime;
-
-        if dfn <= T::zero() {
-            dfn = const_f64::<T>(0.1);
+    let (y, x, dfd) = (to_f64(y), to_f64(x), to_f64(dfd));
+    // As a function of dfn the distribution function starts at 1 and ends at the chi-square
+    // limit.  It need not be monotonic, so the crossing with the smallest dfn is bracketed.
+    let below = |t: f64| -> SpecialResult<bool> { Ok(f_tails(t.exp(), dfd, x)?.0 < y) };
+    let (start, end, step) = (-30.0_f64, 30.0_f64, 0.25);
+    let first = below(start)?;
+    let mut low = start;
+    while below(low + step)? == first {
+        low += step;
+        if low >= end {
+            return Err(no_solution("fdtridfd"));
         }
     }
-
-    Ok(dfn)
+    incomplete_beta::solve(
+        |t| f_tails(t.exp(), dfd, x),
+        y,
+        first,
+        low + 0.5 * step,
+        (low, low + step),
+    )?
+    .map(|t| from_f64(t.exp()))
+    .ok_or_else(|| no_solution("fdtridfd"))
 }
 
 /// Inverse of gamma distribution CDF with respect to a
@@ -1336,8 +1306,16 @@ pub fn nbdtrc<T>(k: T, r: T, p: T) -> SpecialResult<T>
 where
     T: Float + FromPrimitive + Display + Debug + AddAssign + SubAssign + MulAssign,
 {
-    let cdf = nbdtr(k, r, p)?;
-    Ok(T::one() - cdf)
+    if k < T::zero() || r <= T::zero() {
+        return Err(SpecialError::DomainError(
+            "k must be non-negative and r must be positive".to_string(),
+        ));
+    }
+    check_finite(k, "k value")?;
+    check_finite(r, "r value")?;
+    check_probability(p, "p")?;
+    let (k, r, p) = (to_f64(k), to_f64(r), to_f64(p));
+    Ok(from_f64(incomplete_beta::tails(r, k + 1.0, p, 1.0 - p)?.1))
 }
 
 /// Inverse of negative binomial CDF vs p
@@ -1366,20 +1344,9 @@ where
         ));
     }
 
-    // Use the relationship with incomplete beta function
-    // This is an inverse problem that typically requires iterative methods
-    // For now, provide a simple approximation
-    if y == T::zero() {
-        return Ok(T::zero());
-    }
-    if y == T::one() {
-        return Ok(T::one());
-    }
-
-    // Simple approximation: use the mean relationship
-    // Mean of negative binomial is r(1-p)/p, so solve for p
-    let total_trials = k + r;
-    Ok(r / total_trials)
+    // nbdtr(k, r, p) = I_p(r, k + 1)
+    let (p, _) = incomplete_beta::inverse_x(to_f64(y), to_f64(r), to_f64(k) + 1.0)?;
+    Ok(from_f64(p))
 }
 
 #[cfg(test)]
@@ -1426,7 +1393,49 @@ mod tests {
     fn test_f_distribution() {
         // Test F distribution CDF
         let cdf = fdtr(5.0, 10.0, 1.0).expect("test should not fail");
-        assert_relative_eq!(cdf, 0.5417926019448583, epsilon = 0.5);
+        assert_relative_eq!(cdf, 0.5348805734621996, max_relative = 1e-13);
+    }
+
+    #[test]
+    fn test_beta_type_inverses_match_scipy() {
+        let close = |a: f64, b: f64| assert_relative_eq!(a, b, max_relative = 1e-12);
+        close(nbdtri(0.01, 7.0, 2.5).expect("value"), 0.03127294086490241);
+        close(btdtria(0.2, 0.3, 3.5).expect("value"), 3.055503709240649);
+        close(btdtrib(0.2, 0.3, 3.5).expect("value"), 4.2322978104351705);
+        close(bdtrin(0.2, 2.0, 0.4).expect("value"), 9.458634029128437);
+        close(bdtrik(0.2, 10.0, 0.4).expect("value"), 2.1810661490739163);
+        // Upper tails keep their relative accuracy
+        close(
+            fdtrc(3.0, 7.0, 150.0).expect("value"),
+            1.029332234982186e-06,
+        );
+        close(
+            nbdtrc(40.0, 3.0, 0.5).expect("value"),
+            1.0766143532237037e-10,
+        );
+    }
+
+    #[test]
+    fn test_beta_type_inverses_at_the_ends() {
+        assert_eq!(btdtria(1.0, 0.3, 2.0).expect("value"), 0.0);
+        assert!(btdtria(0.0, 0.3, 2.0).expect("value").is_infinite());
+        assert_eq!(btdtrib(0.0, 0.3, 2.0).expect("value"), 0.0);
+        assert!(btdtria(0.5, 0.0, 2.0).is_err(), "I_0(a, b) = 0 for every a");
+        // P(X ≤ 0) = 0.9³ already exceeds the target
+        assert_eq!(bdtrik(0.5, 3.0, 0.1).expect("value"), 0.0);
+        assert_eq!(bdtrik(1.0, 3.0, 0.1).expect("value"), 3.0);
+        assert_eq!(bdtrin(1.0, 3.0, 0.1).expect("value"), 3.0);
+        assert!(bdtrin(0.5, 3.0, 0.0).is_err());
+    }
+
+    #[test]
+    fn test_fdtridfd_roundtrip() {
+        for (dfn, dfd, x) in [(3.0, 7.0, 2.0), (0.5, 20.0, 0.3), (40.0, 5.0, 1.7)] {
+            let y: f64 = fdtr(dfn, dfd, x).expect("value");
+            let found = fdtridfd(y, x, dfd).expect("value");
+            assert_relative_eq!(fdtr(found, dfd, x).expect("value"), y, max_relative = 1e-11);
+        }
+        assert!(fdtridfd(1e-9, 2.0, 7.0).is_err());
     }
 
     /// Regression test for the `pdtr`/`pdtrc` swap bug: `pdtr` (documented

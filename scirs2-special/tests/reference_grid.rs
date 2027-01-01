@@ -81,6 +81,12 @@ fn evaluate(name: &str, a: &[f64]) -> Option<Vec<f64>> {
         // SciPy's sign convention
         "wright_bessel" => one(wright_bessel(a[0], a[1], -a[2])),
         "itj0y0" => two(itj0y0(a[0], 0)),
+        "nbdtri" => one(nbdtri(a[0], a[1], a[2])),
+        "btdtria" => one(btdtria(a[0], a[1], a[2])),
+        "btdtrib" => one(btdtrib(a[0], a[1], a[2])),
+        "bdtrin" => one(bdtrin(a[0], a[1], a[2])),
+        "bdtrik" => one(bdtrik(a[0], a[1], a[2])),
+        "betaincinv" => one(betaincinv(a[0], a[1], a[2])),
         _ => return None,
     })
 }
@@ -160,4 +166,9 @@ fn mathieu_functions() {
 #[test]
 fn wright_bessel_function() {
     check(include_str!("data/reference_grid/wright.txt"));
+}
+
+#[test]
+fn inverses_of_the_incomplete_beta_function() {
+    check(include_str!("data/reference_grid/inverses.txt"));
 }

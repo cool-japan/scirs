@@ -6,6 +6,7 @@ use scirs2_core::numeric::{Float, FromPrimitive};
 use std::fmt::{Debug, Display};
 
 use super::core::{betaln, gammaln};
+use super::incomplete_beta;
 use super::real_kernels::{beta_general, from_f64, to_f64};
 
 /// Helper to convert f64 constants to generic Float type
@@ -256,10 +257,7 @@ pub fn betainc<
 ///
 /// I(x; a, b) = B(x; a, b) / B(a, b)
 ///
-/// This implementation features enhanced handling of:
-/// - Extreme parameter values
-/// - Improved convergence of continued fraction evaluation
-/// - Better handling of near-boundary values of x
+/// The value is accurate to about 1e-13 relative for both small and large parameters.
 ///
 /// # Arguments
 ///
@@ -313,55 +311,15 @@ pub fn betainc_regularized<
         return Ok(F::one());
     }
 
-    // Enhanced handling of near-boundary values
-    let epsilon = const_f64::<F>(1e-14);
-    if x < epsilon {
-        // For x very close to 0: I(x; a, b) ≈ (x^a)/a·B(a,b) + O(x^(a+1))
-        return Ok(x.powf(a) / (a * beta(a, b)));
-    }
-
-    if x > F::one() - epsilon {
-        // For x very close to 1: I(x; a, b) ≈ 1 - (1-x)^b/b·B(a,b) + O((1-x)^(b+1))
-        return Ok(F::one() - (F::one() - x).powf(b) / (b * beta(a, b)));
-    }
-
-    let a_f64 = a.to_f64().expect("Test/example failed");
-    let b_f64 = b.to_f64().expect("Test/example failed");
-    let x_f64 = x.to_f64().expect("Test/example failed");
-
-    // Direct computation for a=1 case (which is just the CDF of Beta(1,b) distribution)
-    if (a_f64 - 1.0).abs() < 1e-14 {
-        return Ok(F::one() - (F::one() - x).powf(b));
-    }
-
-    // Direct computation for a=2 case
-    if (a_f64 - 2.0).abs() < 1e-14 {
-        // For I(x, 2, b), we have a simple formula
-        return Ok(F::one() - (F::one() - x).powf(b) * (F::one() + b * x));
-    }
-
-    // Use transformation for better numerical stability
-    // Following Numerical Recipes: use direct formula when x < (a+1)/(a+b+2)
-    // Otherwise use the symmetry relationship I(x;a,b) = 1 - I(1-x;b,a)
-    let threshold = (a + F::one()) / (a + b + const_f64::<F>(2.0));
-
-    if x < threshold {
-        improved_continued_fraction_betainc(x, a, b)
-    } else {
-        let result = F::one() - improved_continued_fraction_betainc(F::one() - x, b, a)?;
-        Ok(result)
-    }
+    let (x, a, b) = (to_f64(x), to_f64(a), to_f64(b));
+    Ok(from_f64(incomplete_beta::tails(a, b, x, 1.0 - x)?.0))
 }
 
 /// Inverse of the regularized incomplete beta function with enhanced numerical stability.
 ///
 /// For given y, a, b, computes x such that betainc_regularized(x, a, b) = y.
 ///
-/// This implementation features enhanced handling of:
-/// - Edge cases (y = 0, y = 1)
-/// - Special parameter values (a=1, b=1, a=b)
-/// - Improved search bounds and convergence
-/// - Better handling of extreme parameter values
+/// The equation is solved for ln(x / (1 − x)) on the smaller of the two tails.
 ///
 /// # Arguments
 ///
@@ -415,227 +373,7 @@ pub fn betaincinv<
         return Ok(F::one());
     }
 
-    // Handle symmetric case where a = b
-    let a_f64 = a.to_f64().expect("Test/example failed");
-    let b_f64 = b.to_f64().expect("Test/example failed");
-
-    if (a_f64 - b_f64).abs() < 1e-14 && y.to_f64().expect("Failed to convert to f64") == 0.5 {
-        return Ok(const_f64::<F>(0.5));
-    }
-
-    // Special cases for common parameter values
-    if (a_f64 - 1.0).abs() < 1e-14 {
-        // For a=1, I(x; 1, b) = 1 - (1-x)^b
-        // So x = 1 - (1-y)^(1/b)
-        return Ok(F::one() - (F::one() - y).powf(F::one() / b));
-    }
-
-    if (b_f64 - 1.0).abs() < 1e-14 {
-        // For b=1, I(x; a, 1) = x^a
-        // So x = y^(1/a)
-        return Ok(y.powf(F::one() / a));
-    }
-
-    // Enhanced initial guess
-    let mut x = improved_initial_guess(y, a, b);
-
-    // Now improve the estimate using a hybrid algorithm:
-    // 1. First use a robust search method to get close
-    // 2. Then switch to Newton's method for faster convergence
-
-    // Step 1: Use a modified bisection-secant method to get close
-    let tolerance = const_f64::<F>(1e-10);
-    let mut low = const_f64::<F>(0.0);
-    let mut high = F::one();
-
-    // Maximum iterations to prevent infinite loops
-    let max_iter = 50;
-
-    for _ in 0..max_iter {
-        // Evaluate I(x; a, b) - y
-        let i_x = match betainc_regularized(x, a, b) {
-            Ok(val) => val - y,
-            Err(_) => {
-                // If there's a numerical issue, adjust x and try again
-                x = (low + high) / const_f64::<F>(2.0);
-                continue;
-            }
-        };
-
-        // Check if we're close enough
-        if i_x.abs() < tolerance {
-            return Ok(x);
-        }
-
-        // Update bounds and estimate
-        if i_x > F::zero() {
-            high = x;
-        } else {
-            low = x;
-        }
-
-        // Update estimate using a combination of bisection and secant methods
-        // This keeps the robustness of bisection while gaining some speed from secant
-        if high - low < const_f64::<F>(0.1) {
-            // Near convergence, use bisection for safety
-            x = (low + high) / const_f64::<F>(2.0);
-        } else {
-            // Otherwise, use a more aggressive approach
-            // Use a weighted average that favors the side with smaller function value
-            let i_low = match betainc_regularized(low, a, b) {
-                Ok(val) => (val - y).abs(),
-                Err(_) => F::one(), // If error, don't favor this direction
-            };
-
-            let i_high = match betainc_regularized(high, a, b) {
-                Ok(val) => (val - y).abs(),
-                Err(_) => F::one(), // If error, don't favor this direction
-            };
-
-            // Weight based on function values (smaller value gets more weight)
-            let weight_low = i_high / (i_low + i_high);
-            let weight_high = i_low / (i_low + i_high);
-
-            x = low * weight_low + high * weight_high;
-
-            // Safety check to make sure x remains in bounds
-            if x <= low || x >= high {
-                x = (low + high) / const_f64::<F>(2.0);
-            }
-        }
-    }
-
-    // Final check: if we've reached here, we've used all iterations
-    // Check if our current estimate is close enough
-    if let Ok(val) = betainc_regularized(x, a, b) {
-        if (val - y).abs() < const_f64::<F>(1e-8) {
-            return Ok(x);
-        }
-    }
-
-    // If not converged but we're close, return our best estimate with a warning
-    Err(SpecialError::ComputationError(format!(
-        "Failed to fully converge finding x where I(x; {a:?}, {b:?}) = {y:?}. Best estimate: {x:?}"
-    )))
-}
-
-/// Improved continued fraction for regularized incomplete beta function
-fn improved_continued_fraction_betainc<
-    F: Float + FromPrimitive + Debug + std::ops::MulAssign + std::ops::AddAssign,
->(
-    x: F,
-    a: F,
-    b: F,
-) -> SpecialResult<F> {
-    let max_iterations = 300; // Increased for difficult cases
-    let epsilon = const_f64::<F>(1e-15);
-
-    // Compute the leading factor with care to avoid overflow
-    let factor_exp = a * x.ln() + b * (F::one() - x).ln() - betaln(a, b);
-
-    // Only exponentiate if it won't overflow
-    let factor = if factor_exp
-        < F::from(f64::MAX.ln() * 0.9).expect("Failed to convert to target float type")
-    {
-        factor_exp.exp()
-    } else {
-        return Ok(F::infinity());
-    };
-
-    // Initialize variables for Lentz's algorithm with beta function specific initialization
-    // Following Numerical Recipes approach
-    let mut c = const_f64::<F>(1.0);
-    let mut d = const_f64::<F>(1.0) - (a + b) * x / (a + const_f64::<F>(1.0));
-    if d.abs() < const_f64::<F>(1e-30) {
-        d = const_f64::<F>(1e-30);
-    }
-    d = const_f64::<F>(1.0) / d;
-    let mut h = d;
-
-    for m in 1..max_iterations {
-        let m_f = F::from(m).expect("Failed to convert to float");
-        let m2 = F::from(2 * m).expect("Failed to convert to float");
-
-        // Calculate a_m
-        let a_m = m_f * (b - m_f) * x / ((a + m2 - F::one()) * (a + m2));
-
-        // Apply a_m to the recurrence with safeguards
-        d = F::one() / (F::one() + a_m * d);
-        if d.abs() < const_f64::<F>(1e-30) {
-            d = const_f64::<F>(1e-30); // Avoid division by zero
-        }
-
-        c = F::one() + a_m / c;
-        if c.abs() < const_f64::<F>(1e-30) {
-            c = const_f64::<F>(1e-30); // Avoid division by zero
-        }
-
-        h = h * d * c;
-
-        // Calculate b_m
-        let b_m = -(a + m_f) * (a + b + m_f) * x / ((a + m2) * (a + m2 + F::one()));
-
-        // Apply b_m to the recurrence with safeguards
-        d = F::one() / (F::one() + b_m * d);
-        if d.abs() < const_f64::<F>(1e-30) {
-            d = const_f64::<F>(1e-30); // Avoid division by zero
-        }
-
-        c = F::one() + b_m / c;
-        if c.abs() < const_f64::<F>(1e-30) {
-            c = const_f64::<F>(1e-30); // Avoid division by zero
-        }
-
-        let del = d * c;
-        h *= del;
-
-        // Check for convergence with increased robustness
-        if (del - F::one()).abs() < epsilon {
-            return Ok(factor * h / a);
-        }
-
-        // Additional convergence check for difficult cases
-        if m > 50 && (del - F::one()).abs() < const_f64::<F>(1e-10) {
-            return Ok(factor * h / a);
-        }
-    }
-
-    // If we didn't converge but got close enough, return the result with a warning
-    // In case of difficult convergence, use a more flexible criterion
-    Err(SpecialError::ComputationError(format!(
-        "Failed to fully converge for x={x:?}, a={a:?}, b={b:?}. Consider using a different approach."
-    )))
-}
-
-/// Improved initial guess for the inverse regularized incomplete beta function.
-/// This function provides a better starting point for numerical methods.
-#[allow(dead_code)]
-fn improved_initial_guess<F: Float + FromPrimitive>(y: F, a: F, b: F) -> F {
-    let a_f64 = a.to_f64().expect("Test/example failed");
-    let b_f64 = b.to_f64().expect("Test/example failed");
-    let y_f64 = y.to_f64().expect("Test/example failed");
-
-    // For symmetric beta distribution with a = b
-    if (a_f64 - b_f64).abs() < 1e-8 {
-        // Handle case where regularized incomplete beta is symmetric
-        return F::from(y_f64).expect("Failed to convert to float");
-    }
-
-    // Use mean of beta distribution as a starting point
-    let mean = a_f64 / (a_f64 + b_f64);
-
-    // Adjust based on y's position relative to the mean
-    if y_f64 > mean {
-        // For y > mean, use an adjusted estimate that recognizes
-        // the regularized incomplete beta function rises more quickly near 1
-        let t = (-2.0 * (1.0 - y_f64).ln()).sqrt();
-        let x = 1.0 - (b_f64 / (a_f64 + b_f64 * t)) / (1.0 + (1.0 - mean) * t);
-        F::from(x.clamp(0.05, 0.95)).expect("Failed to convert to target float type")
-    } else {
-        // For y < mean, use an adjusted estimate that recognizes
-        // the regularized incomplete beta function rises more slowly near 0
-        let t = (-2.0 * y_f64.ln()).sqrt();
-        let x = (a_f64 / (b_f64 + a_f64 * t)) / (1.0 + mean * t);
-        F::from(x.clamp(0.05, 0.95)).expect("Failed to convert to target float type")
-    }
+    Ok(from_f64(
+        incomplete_beta::inverse_x(to_f64(y), to_f64(a), to_f64(b))?.0,
+    ))
 }

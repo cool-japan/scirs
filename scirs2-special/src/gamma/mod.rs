@@ -79,6 +79,7 @@ pub mod constants;
 pub mod core;
 pub mod digamma;
 pub mod enhanced;
+pub(crate) mod incomplete_beta;
 pub(crate) mod real_kernels;
 pub mod utils;
 
