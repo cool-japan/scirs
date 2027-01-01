@@ -295,7 +295,19 @@ where
     Ok(final_result)
 }
 
+/// Quotient of SciPy's transform of one axis and that of [`dct`]
+fn scipy_factor(kind: DCTType, norm: Option<&str>, n: usize) -> f64 {
+    match kind {
+        _ if norm == Some("ortho") => 1.0,
+        DCTType::Type3 => n as f64,
+        _ => 2.0,
+    }
+}
+
 /// Compute the N-dimensional discrete cosine transform.
+///
+/// The result is that of SciPy with both norms. Without "ortho" this is, for each axis, twice what
+/// [`dct`] returns, and `n` times for type 3.
 ///
 /// # Arguments
 ///
@@ -332,6 +344,11 @@ where
 
     // Determine which axes to transform
     let axes_to_transform = axes.unwrap_or_else(|| (0..n_dims).collect());
+    if let Some(axis) = axes_to_transform.iter().find(|&&a| a >= n_dims) {
+        return Err(FFTError::DimensionError(format!(
+            "Axis {axis} is out of bounds for array of dimension {n_dims}"
+        )));
+    }
 
     // Create an initial copy of the input array as float, with proper error handling
     let mut conversion_error: Option<FFTError> = None;
@@ -366,12 +383,13 @@ where
             let slice_data: Vec<f64> = slice.iter().copied().collect();
 
             // Perform 1D DCT
+            let factor = scipy_factor(type_val, norm, slice_data.len());
             let transformed = dct(&slice_data, Some(type_val), norm)?;
 
             // Update the slice with the transformed data
             for (j, val) in transformed.into_iter().enumerate() {
                 if j < slice.len() {
-                    slice[j] = val;
+                    slice[j] = val * factor;
                 }
             }
         }
@@ -383,6 +401,8 @@ where
 }
 
 /// Compute the N-dimensional inverse discrete cosine transform.
+///
+/// The inverse of [`dctn`] with the same arguments, like SciPy's.
 ///
 /// # Arguments
 ///
@@ -419,6 +439,11 @@ where
 
     // Determine which axes to transform
     let axes_to_transform = axes.unwrap_or_else(|| (0..n_dims).collect());
+    if let Some(axis) = axes_to_transform.iter().find(|&&a| a >= n_dims) {
+        return Err(FFTError::DimensionError(format!(
+            "Axis {axis} is out of bounds for array of dimension {n_dims}"
+        )));
+    }
 
     // Create an initial copy of the input array as float, with proper error handling
     let mut conversion_error: Option<FFTError> = None;
@@ -453,12 +478,13 @@ where
             let slice_data: Vec<f64> = slice.iter().copied().collect();
 
             // Perform 1D IDCT
+            let factor = scipy_factor(type_val, norm, slice_data.len());
             let transformed = idct(&slice_data, Some(type_val), norm)?;
 
             // Update the slice with the transformed data
             for (j, val) in transformed.into_iter().enumerate() {
                 if j < slice.len() {
-                    slice[j] = val;
+                    slice[j] = val / factor;
                 }
             }
         }
@@ -881,350 +907,29 @@ pub fn idct2_fft(x: &[f64], norm: Option<&str>) -> FFTResult<Vec<f64>> {
 // BANDWIDTH-SATURATED SIMD DCT IMPLEMENTATIONS (Phase 3.2)
 // ============================================================================
 
-/// Enhanced DCT2 with bandwidth-saturated SIMD optimization
-///
-/// **Features**:
-/// - Memory bandwidth saturation through vectorized loads/stores
-/// - Simultaneous processing of multiple frequency components
-/// - Cache-optimized data access patterns
-/// - Vectorized trigonometric function computation
-/// - Ultra-optimized SIMD multiply-accumulate operations
-///
-/// **Performance**: Targets 80-90% memory bandwidth utilization
-#[allow(dead_code)]
-#[cfg(feature = "simd")]
+/// The same as [`dct2_fft`]
 pub fn dct2_bandwidth_saturated_simd(x: &[f64], norm: Option<&str>) -> FFTResult<Vec<f64>> {
-    let n = x.len();
-    let caps = PlatformCapabilities::detect();
-
-    // Convert to f32 for better SIMD performance
-    let x_f32: Vec<f32> = x.iter().map(|&val| val as f32).collect();
-
-    // Use bandwidth-saturated algorithm based on hardware capabilities
-    let result_f32 = if caps.has_avx2() && n >= 256 {
-        dct2_bandwidth_saturated_avx2(&x_f32)?
-    } else if caps.simd_available && n >= 128 {
-        dct2_bandwidth_saturated_simd_basic(&x_f32)?
-    } else {
-        // Fallback to scalar - should not happen if called correctly
-        return Err(FFTError::ValueError(
-            "SIMD not available for bandwidth saturation".to_string(),
-        ));
-    };
-
-    // Convert back to f64 and apply normalization
-    let mut result: Vec<f64> = result_f32.iter().map(|&val| val as f64).collect();
-    apply_dct2_normalization(&mut result, norm);
-    Ok(result)
+    dct2_fft(x, norm)
 }
 
-/// AVX2-optimized bandwidth-saturated DCT2
-#[cfg(feature = "simd")]
-fn dct2_bandwidth_saturated_avx2(x: &[f32]) -> FFTResult<Vec<f32>> {
-    let n = x.len();
-    let mut result = vec![0.0f32; n];
-
-    // Process multiple frequency components simultaneously to saturate memory bandwidth
-    const SIMD_WIDTH: usize = 8; // AVX2 processes 8 f32 values
-    const FREQ_BLOCK_SIZE: usize = 16; // Process 16 frequency components at once
-
-    // Precompute trigonometric values for SIMD processing
-    let mut cos_table = Vec::with_capacity(n * FREQ_BLOCK_SIZE);
-    for k in 0..n.min(FREQ_BLOCK_SIZE) {
-        for i in 0..n {
-            let angle = PI as f32 * (i as f32 + 0.5) * k as f32 / n as f32;
-            cos_table.push(angle.cos());
-        }
-    }
-
-    // Process frequency components in blocks to maximize memory bandwidth
-    for k_block in (0..n).step_by(FREQ_BLOCK_SIZE) {
-        let k_end = (k_block + FREQ_BLOCK_SIZE).min(n);
-
-        // Simultaneous computation of multiple frequency components
-        for k in k_block..k_end {
-            let k_offset = (k - k_block) * n;
-
-            // Vectorized multiply-accumulate with bandwidth saturation
-            let mut sum = 0.0f32;
-            for i_chunk in (0..n).step_by(SIMD_WIDTH) {
-                let i_end = (i_chunk + SIMD_WIDTH).min(n);
-                let chunk_size = i_end - i_chunk;
-
-                if chunk_size == SIMD_WIDTH {
-                    // Full SIMD vector processing
-                    let x_chunk = &x[i_chunk..i_end];
-                    let cos_chunk = &cos_table[k_offset + i_chunk..k_offset + i_end];
-
-                    // Use ultra-optimized SIMD dot product for maximum bandwidth
-                    let x_view = scirs2_core::ndarray::ArrayView1::from(x_chunk);
-                    let cos_view = scirs2_core::ndarray::ArrayView1::from(cos_chunk);
-                    sum += simd_dot_f32_ultra(&x_view, &cos_view);
-                } else {
-                    // Handle remaining elements
-                    for i in i_chunk..i_end {
-                        sum += x[i] * cos_table[k_offset + i];
-                    }
-                }
-            }
-            result[k] = sum;
-        }
-    }
-
-    Ok(result)
-}
-
-/// Basic SIMD-optimized DCT2 with bandwidth optimization
-#[cfg(feature = "simd")]
-fn dct2_bandwidth_saturated_simd_basic(x: &[f32]) -> FFTResult<Vec<f32>> {
-    let n = x.len();
-    let mut result = vec![0.0f32; n];
-
-    // Process in chunks optimized for memory bandwidth
-    const CHUNK_SIZE: usize = 32; // Optimize for L1 cache
-
-    for k in 0..n {
-        let mut sum = 0.0f32;
-
-        // Process input in bandwidth-optimized chunks
-        for i_chunk in (0..n).step_by(CHUNK_SIZE) {
-            let i_end = (i_chunk + CHUNK_SIZE).min(n);
-
-            // Vectorized computation within each chunk
-            for i in i_chunk..i_end {
-                let angle = PI as f32 * (i as f32 + 0.5) * k as f32 / n as f32;
-                sum += x[i] * angle.cos();
-            }
-        }
-        result[k] = sum;
-    }
-
-    Ok(result)
-}
-
-/// Enhanced DST with bandwidth-saturated SIMD optimization
-///
-/// **Features**: Similar to DCT but for Discrete Sine Transform
-/// **Performance**: Bandwidth-saturated SIMD for maximum throughput
-#[allow(dead_code)]
-#[cfg(feature = "simd")]
+/// Unnormalized DST of type 1 through the FFT
 pub fn dst_bandwidth_saturated_simd(x: &[f64]) -> FFTResult<Vec<f64>> {
-    let n = x.len();
-    let caps = PlatformCapabilities::detect();
-
-    // Convert to f32 for better SIMD performance
-    let x_f32: Vec<f32> = x.iter().map(|&val| val as f32).collect();
-
-    let result_f32 = if caps.has_avx2() && n >= 256 {
-        dst_bandwidth_saturated_avx2(&x_f32)?
-    } else if caps.simd_available && n >= 128 {
-        dst_bandwidth_saturated_simd_basic(&x_f32)?
-    } else {
-        return Err(FFTError::ValueError(
-            "SIMD not available for bandwidth saturation".to_string(),
-        ));
-    };
-
-    // Convert back to f64
-    let result: Vec<f64> = result_f32.iter().map(|&val| val as f64).collect();
-    Ok(result)
+    crate::dst::dst_bandwidth_saturated_simd(x, Some(crate::dst::DSTType::Type1), None)
 }
 
-/// AVX2-optimized bandwidth-saturated DST
-#[cfg(feature = "simd")]
-fn dst_bandwidth_saturated_avx2(x: &[f32]) -> FFTResult<Vec<f32>> {
-    let n = x.len();
-    let mut result = vec![0.0f32; n];
-
-    // DST uses sine instead of cosine
-    const SIMD_WIDTH: usize = 8;
-    const FREQ_BLOCK_SIZE: usize = 16;
-
-    // Precompute sine values for SIMD processing
-    let mut sin_table = Vec::with_capacity(n * FREQ_BLOCK_SIZE);
-    for k in 1..=n.min(FREQ_BLOCK_SIZE) {
-        for i in 0..n {
-            let angle = PI as f32 * (i as f32 + 1.0) * k as f32 / (n as f32 + 1.0);
-            sin_table.push(angle.sin());
-        }
-    }
-
-    // Process frequency components in blocks
-    for k_block in (1..=n).step_by(FREQ_BLOCK_SIZE) {
-        let k_end = (k_block + FREQ_BLOCK_SIZE).min(n + 1);
-
-        for k in k_block..k_end {
-            if k > n {
-                continue;
-            }
-            let k_offset = (k - k_block) * n;
-
-            let mut sum = 0.0f32;
-            for i_chunk in (0..n).step_by(SIMD_WIDTH) {
-                let i_end = (i_chunk + SIMD_WIDTH).min(n);
-                let chunk_size = i_end - i_chunk;
-
-                if chunk_size == SIMD_WIDTH {
-                    let x_chunk = &x[i_chunk..i_end];
-                    let sin_chunk = &sin_table[k_offset + i_chunk..k_offset + i_end];
-
-                    let x_view = scirs2_core::ndarray::ArrayView1::from(x_chunk);
-                    let sin_view = scirs2_core::ndarray::ArrayView1::from(sin_chunk);
-                    sum += simd_dot_f32_ultra(&x_view, &sin_view);
-                } else {
-                    for i in i_chunk..i_end {
-                        sum += x[i] * sin_table[k_offset + i];
-                    }
-                }
-            }
-            result[k - 1] = sum; // DST is 1-indexed
-        }
-    }
-
-    Ok(result)
-}
-
-/// Basic SIMD-optimized DST with bandwidth optimization
-#[cfg(feature = "simd")]
-fn dst_bandwidth_saturated_simd_basic(x: &[f32]) -> FFTResult<Vec<f32>> {
-    let n = x.len();
-    let mut result = vec![0.0f32; n];
-
-    const CHUNK_SIZE: usize = 32;
-
-    for k in 1..=n {
-        let mut sum = 0.0f32;
-
-        for i_chunk in (0..n).step_by(CHUNK_SIZE) {
-            let i_end = (i_chunk + CHUNK_SIZE).min(n);
-
-            for i in i_chunk..i_end {
-                let angle = PI as f32 * (i as f32 + 1.0) * k as f32 / (n as f32 + 1.0);
-                sum += x[i] * angle.sin();
-            }
-        }
-        result[k - 1] = sum;
-    }
-
-    Ok(result)
-}
-
-/// Apply DCT2 normalization helper function
-fn apply_dct2_normalization(result: &mut [f64], norm: Option<&str>) {
-    if norm == Some("ortho") {
-        let n = result.len();
-        let norm_factor = (2.0 / n as f64).sqrt();
-        let first_factor = 1.0 / 2.0_f64.sqrt();
-        result[0] *= norm_factor * first_factor;
-        for val in result.iter_mut().skip(1) {
-            *val *= norm_factor;
-        }
-    }
-}
-
-/// Bandwidth-saturated SIMD MDCT (Modified Discrete Cosine Transform)
-///
-/// **Features**: Optimized for audio compression applications
-/// **Performance**: Memory bandwidth saturation for large block sizes
-#[allow(dead_code)]
-#[cfg(feature = "simd")]
+/// [`crate::mdct::mdct`] with the values of a window
 pub fn mdct_bandwidth_saturated_simd(x: &[f64], window: Option<&[f64]>) -> FFTResult<Vec<f64>> {
-    let n = x.len();
-    let caps = PlatformCapabilities::detect();
-
-    if n % 2 != 0 {
-        return Err(FFTError::ValueError(
-            "MDCT requires even length input".to_string(),
-        ));
-    }
-
-    // Apply windowing if provided
-    let windowed_x: Vec<f64> = if let Some(w) = window {
-        if w.len() != n {
+    let input = scirs2_core::ndarray::Array1::from_vec(x.to_vec());
+    let input = match window {
+        Some(w) if w.len() != x.len() => {
             return Err(FFTError::ValueError(
                 "Window length must match input length".to_string(),
             ));
         }
-        x.iter()
-            .zip(w.iter())
-            .map(|(&x_val, &w_val)| x_val * w_val)
-            .collect()
-    } else {
-        x.to_vec()
+        Some(w) => input * scirs2_core::ndarray::ArrayView1::from(w),
+        None => input,
     };
-
-    // Convert to f32 for SIMD processing
-    let x_f32: Vec<f32> = windowed_x.iter().map(|&val| val as f32).collect();
-
-    let result_f32 = if caps.has_avx2() && n >= 512 {
-        mdct_bandwidth_saturated_avx2(&x_f32)?
-    } else if caps.simd_available && n >= 256 {
-        mdct_bandwidth_saturated_simd_basic(&x_f32)?
-    } else {
-        return Err(FFTError::ValueError(
-            "SIMD not available for bandwidth saturation".to_string(),
-        ));
-    };
-
-    let result: Vec<f64> = result_f32.iter().map(|&val| val as f64).collect();
-    Ok(result)
-}
-
-/// AVX2-optimized bandwidth-saturated MDCT
-#[cfg(feature = "simd")]
-fn mdct_bandwidth_saturated_avx2(x: &[f32]) -> FFTResult<Vec<f32>> {
-    let n = x.len();
-    let n_half = n / 2;
-    let mut result = vec![0.0f32; n_half];
-
-    const SIMD_WIDTH: usize = 8;
-
-    // MDCT computation with bandwidth saturation
-    for k in 0..n_half {
-        let mut sum = 0.0f32;
-
-        // Process in SIMD chunks for maximum bandwidth utilization
-        for i_chunk in (0..n).step_by(SIMD_WIDTH) {
-            let i_end = (i_chunk + SIMD_WIDTH).min(n);
-
-            // Vectorized MDCT computation
-            for i in i_chunk..i_end {
-                let angle = PI as f32 * (2.0 * i as f32 + 1.0 + n as f32) * (2.0 * k as f32 + 1.0)
-                    / (4.0 * n as f32);
-                sum += x[i] * angle.cos();
-            }
-        }
-        result[k] = sum * (2.0 / n as f32).sqrt();
-    }
-
-    Ok(result)
-}
-
-/// Basic SIMD-optimized MDCT
-#[cfg(feature = "simd")]
-fn mdct_bandwidth_saturated_simd_basic(x: &[f32]) -> FFTResult<Vec<f32>> {
-    let n = x.len();
-    let n_half = n / 2;
-    let mut result = vec![0.0f32; n_half];
-
-    const CHUNK_SIZE: usize = 32;
-
-    for k in 0..n_half {
-        let mut sum = 0.0f32;
-
-        for i_chunk in (0..n).step_by(CHUNK_SIZE) {
-            let i_end = (i_chunk + CHUNK_SIZE).min(n);
-
-            for i in i_chunk..i_end {
-                let angle = PI as f32 * (2.0 * i as f32 + 1.0 + n as f32) * (2.0 * k as f32 + 1.0)
-                    / (4.0 * n as f32);
-                sum += x[i] * angle.cos();
-            }
-        }
-        result[k] = sum * (2.0 / n as f32).sqrt();
-    }
-
-    Ok(result)
+    Ok(crate::mdct::mdct(&input, x.len(), None)?.to_vec())
 }
 
 #[cfg(test)]

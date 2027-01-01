@@ -70,6 +70,12 @@ pub fn fast_dct1(x: &[f64], norm: Option<&str>) -> FFTResult<Vec<f64>> {
         extended[ext_len - i] = Complex64::new(x[i], 0.0);
     }
 
+    if norm == Some("ortho") {
+        // The ends count half as often as the others in the extension.
+        extended[0] *= 2.0_f64.sqrt();
+        extended[n - 1] *= 2.0_f64.sqrt();
+    }
+
     // FFT of the extended sequence
     let fft_result = crate::fft::fft(&extended, None)?;
 
@@ -78,10 +84,6 @@ pub fn fast_dct1(x: &[f64], norm: Option<&str>) -> FFTResult<Vec<f64>> {
     for k in 0..n {
         result[k] = fft_result[k].re / 2.0;
     }
-
-    // Endpoints need special handling
-    result[0] = fft_result[0].re / 2.0;
-    result[n - 1] = fft_result[n - 1].re / 2.0;
 
     if norm == Some("ortho") {
         let scale = (2.0 / (n - 1) as f64).sqrt();

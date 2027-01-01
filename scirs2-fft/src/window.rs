@@ -129,7 +129,7 @@ where
         Window::Bartlett => bartlett(n, sym),
         Window::FlatTop => flattop(n, sym),
         Window::Parzen => parzen(n, sym),
-        Window::Bohman => bohman(n),
+        Window::Bohman => bohman(n, sym),
         Window::BlackmanHarris => blackmanharris(n, sym),
         Window::Nuttall => nuttall(n, sym),
         Window::Barthann => barthann(n, sym),
@@ -297,13 +297,13 @@ fn parzen(n: usize, sym: bool) -> FFTResult<Array1<f64>> {
 ///
 /// The Bohman window is the convolution of two half-duration cosine lobes.
 #[allow(dead_code)]
-fn bohman(n: usize) -> FFTResult<Array1<f64>> {
+fn bohman(n: usize, sym: bool) -> FFTResult<Array1<f64>> {
     if n == 1 {
         return Ok(Array1::ones(1));
     }
 
     let mut w = Array1::zeros(n);
-    let half_n = (n as f64 - 1.0) / 2.0;
+    let half_n = if sym { n - 1 } else { n } as f64 / 2.0;
 
     for i in 0..n {
         let x = ((i as f64) - half_n).abs() / half_n;
@@ -356,7 +356,7 @@ fn barthann(n: usize, sym: bool) -> FFTResult<Array1<f64>> {
 
     for i in 0..n {
         let x = i as f64 * fac;
-        w[i] = 0.62 - 0.48 * (2.0 * x - 1.0).abs() + 0.38 * (2.0 * PI * (2.0 * x - 1.0)).cos();
+        w[i] = 0.62 - 0.24 * (2.0 * x - 1.0).abs() + 0.38 * (PI * (2.0 * x - 1.0)).cos();
     }
 
     if !sym {
@@ -373,23 +373,11 @@ fn barthann(n: usize, sym: bool) -> FFTResult<Array1<f64>> {
 /// Simple cosine (half-cycle) window.
 #[allow(dead_code)]
 fn cosine(n: usize, sym: bool) -> FFTResult<Array1<f64>> {
-    if n == 1 {
-        return Ok(Array1::ones(1));
-    }
-
-    let mut w = Array1::zeros(n);
-
-    let range: Vec<f64> = if sym {
-        (0..n).map(|i| i as f64 / (n as f64 - 1.0)).collect()
-    } else {
-        (0..n).map(|i| i as f64 / n as f64).collect()
-    };
-
-    for (i, &x) in range.iter().enumerate() {
-        w[i] = (PI * x).sin();
-    }
-
-    Ok(w)
+    // Half a step inside of the zeros, also without symmetry
+    let period = if sym { n } else { n + 1 } as f64;
+    Ok(Array1::from_shape_fn(n, |i| {
+        (PI * (i as f64 + 0.5) / period).sin()
+    }))
 }
 
 /// Exponential window
@@ -454,23 +442,13 @@ fn tukey(n: usize, sym: bool, alpha: f64) -> FFTResult<Array1<f64>> {
         return hann(n, sym);
     }
 
-    let mut w = Array1::ones(n);
-    let width = (alpha * (n as f64 - 1.0) / 2.0).floor() as usize;
-
-    // Left taper
-    for i in 0..width {
-        let x = 0.5 * (1.0 + ((PI * i as f64) / width as f64).cos());
-        w[i] = x;
-    }
-
-    // Right taper
-    for i in 0..width {
-        let idx = n - 1 - i;
-        let x = 0.5 * (1.0 + ((PI * i as f64) / width as f64).cos());
-        w[idx] = x;
-    }
-
-    Ok(w)
+    // The distance from the nearer end, as a part of the tapered width
+    let length = if sym { n - 1 } else { n } as f64;
+    Ok(Array1::from_shape_fn(n, |i| {
+        let distance = (i as f64).min(length - i as f64);
+        let x = (2.0 * distance / (alpha * length)).min(1.0);
+        0.5 * (1.0 - (PI * x).cos())
+    }))
 }
 
 /// Kaiser window
@@ -795,5 +773,82 @@ mod tests {
 
         let hamming_enbw = enbw(Window::Hamming, 1024).expect("Operation failed");
         assert_relative_eq!(hamming_enbw, 1.36, epsilon = 0.01);
+    }
+
+    /// Values of `scipy.signal.windows`, rounded to 8 digits
+    #[test]
+    fn test_values_of_scipy() {
+        let cases: [(Window, bool, &[f64]); 8] = [
+            (
+                Window::Cosine,
+                true,
+                &[
+                    0.22252093, 0.62348980, 0.90096887, 1.00000000, 0.90096887, 0.62348980,
+                    0.22252093,
+                ],
+            ),
+            (
+                Window::Cosine,
+                false,
+                &[
+                    0.19509032, 0.55557023, 0.83146961, 0.98078528, 0.98078528, 0.83146961,
+                    0.55557023,
+                ],
+            ),
+            (
+                Window::Barthann,
+                true,
+                &[
+                    0.00000000, 0.27000000, 0.73000000, 1.00000000, 0.73000000, 0.27000000,
+                    0.00000000,
+                ],
+            ),
+            (
+                Window::Barthann,
+                false,
+                &[
+                    0.00000000, 0.21164530, 0.60170081, 0.92808246, 0.92808246, 0.60170081,
+                    0.21164530,
+                ],
+            ),
+            (
+                Window::Bohman,
+                true,
+                &[
+                    0.00000000, 0.10899778, 0.60899778, 1.00000000, 0.60899778, 0.10899778,
+                    0.00000000,
+                ],
+            ),
+            (
+                Window::Bohman,
+                false,
+                &[
+                    0.00000000, 0.07072475, 0.43748401, 0.91036851, 0.91036851, 0.43748401,
+                    0.07072475,
+                ],
+            ),
+            (
+                Window::Tukey(0.4),
+                true,
+                &[
+                    0.00000000, 0.93301270, 1.00000000, 1.00000000, 1.00000000, 0.93301270,
+                    0.00000000,
+                ],
+            ),
+            (
+                Window::Tukey(0.4),
+                false,
+                &[
+                    0.00000000, 0.81174490, 1.00000000, 1.00000000, 1.00000000, 1.00000000,
+                    0.81174490,
+                ],
+            ),
+        ];
+        for (window, sym, exact) in cases {
+            let w = get_window(window.clone(), exact.len(), sym).expect("window");
+            for (f, e) in w.iter().zip(exact) {
+                assert!((f - e).abs() < 6e-9, "{window:?} {sym}: {f} {e}");
+            }
+        }
     }
 }
