@@ -87,16 +87,22 @@ fn runs_test_alternating_sequence() {
 
 #[test]
 fn kendalltau_perfect_concordance() {
-    // n = 50, no ties: var = n (n-1) (2n+5) / 18 / (n (n-1) / 2)^2 ;
-    // z = 1 / sqrt(var) = 10.246950765959598 ;  p = 2 * mp.ncdf(-z)
-    // scipy.stats.kendalltau(arange(50), arange(50), method='asymptotic')
-    //   .pvalue = 1.2213583807296404e-24
-    const EXPECTED: f64 = 1.221_358_380_729_666_4e-24;
+    // Without ties the p-value is exact here: 2 / 50! (as scipy.stats.kendalltau)
+    const EXACT: f64 = 6.575_898_833_266_317e-65;
     let x: Array1<f64> = (0..50).map(|i| i as f64).collect();
     let (tau, p) =
         scirs2_stats::kendalltau(&x.view(), &x.view(), "b", "two-sided").expect("valid input");
     assert!((tau - 1.0).abs() < 1e-15);
-    assert_rel(p, EXPECTED, "kendalltau two-sided p-value");
+    assert_rel(p, EXACT, "kendalltau exact p-value");
+
+    // A tie selects the normal approximation.
+    // scipy.stats.kendalltau(arange(50), y).pvalue = 1.326763704741265e-24
+    const ASYMPTOTIC: f64 = 1.326_763_704_741_265e-24;
+    let mut y = x.clone();
+    y[0] = y[1];
+    let (_, p) =
+        scirs2_stats::kendalltau(&x.view(), &y.view(), "b", "two-sided").expect("valid input");
+    assert_rel(p, ASYMPTOTIC, "kendalltau two-sided p-value");
 }
 
 #[test]

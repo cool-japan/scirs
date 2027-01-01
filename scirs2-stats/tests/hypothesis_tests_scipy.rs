@@ -111,8 +111,7 @@ fn evaluate(case: &Value) -> Vec<(f64, f64)> {
 }
 
 fn floats_or_empty(case: &Value, key: &str) -> Array1<f64> {
-    case.get(key)
-        .map_or_else(|| Array1::zeros(0), |v| floats(v))
+    case.get(key).map_or_else(|| Array1::zeros(0), floats)
 }
 
 fn table() -> Vec<Value> {
