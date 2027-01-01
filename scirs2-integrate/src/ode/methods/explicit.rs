@@ -4,6 +4,8 @@
 //! including Euler's method and the classic 4th-order Runge-Kutta method.
 
 use crate::error::IntegrateResult;
+use crate::ode::engine::explicit::march;
+use crate::ode::engine::{in_forward_time, real, Interval};
 use crate::ode::types::{ODEMethod, ODEOptions, ODEResult};
 use crate::IntegrateFloat;
 use scirs2_core::ndarray::{Array1, ArrayView1};
@@ -17,7 +19,7 @@ use scirs2_core::ndarray::{Array1, ArrayView1};
 /// # Arguments
 ///
 /// * `f` - ODE function dy/dt = f(t, y)
-/// * `t_span` - Time span [t_start, t_end]
+/// * `t_span` - Time span [t_start, t_end], which may run backward
 /// * `y0` - Initial condition
 /// * `h` - Step size
 /// * `opts` - Solver options
@@ -37,75 +39,15 @@ where
     F: IntegrateFloat,
     Func: Fn(F, ArrayView1<F>) -> Array1<F>,
 {
-    // Initialize
-    let [t_start, t_end] = t_span;
-    let step_size = h;
-
-    // Compute number of steps
-    let mut t = t_start;
-    let mut y = y0.clone();
-
-    // Storage for results
-    let mut t_values = vec![t_start];
-    let mut y_values = vec![y0.clone()];
-
-    // Statistics
-    let mut func_evals = 0;
-    let mut step_count = 0;
-
-    // Main integration loop
-    while t < t_end && step_count < opts.max_steps {
-        // Calculate next time point
-        let next_t = if t + step_size > t_end {
-            t_end
-        } else {
-            t + step_size
-        };
-
-        // Calculate step size for this iteration
-        let h_actual = next_t - t;
-
-        // Compute the derivative at the current point
-        let dy = f(t, y.view());
-        func_evals += 1;
-
-        // Euler step: y_{n+1} = y_n + h * f(t_n, y_n)
-        let y_next = y.clone() + dy * h_actual;
-
-        // Store results
-        t = next_t;
-        y = y_next;
-        t_values.push(t);
-        y_values.push(y.clone());
-
-        step_count += 1;
+    if t_span[0] > t_span[1] {
+        return in_forward_time(&f, t_span, |f, t_span| euler_method(f, t_span, y0, h, opts));
     }
-
-    // Check if integration was successful
-    let success = t >= t_end;
-    let message = if !success {
-        Some(format!(
-            "Maximum number of steps ({}) reached",
-            opts.max_steps
-        ))
-    } else {
-        None
-    };
-
-    // Return the solution
-    Ok(ODEResult {
-        t: t_values,
-        y: y_values,
-        success,
-        message,
-        n_eval: func_evals,
-        n_steps: step_count,
-        n_accepted: step_count, // All steps are accepted in fixed-step methods
-        n_rejected: 0,          // No steps are rejected in fixed-step methods
-        n_lu: 0,                // No LU decompositions in explicit methods
-        n_jac: 0,               // No Jacobian evaluations in explicit methods
-        method: ODEMethod::Euler,
-    })
+    let interval = Interval::new(t_span, None, None)?;
+    let mut trajectory = march(&interval, y0, h, opts.max_steps, |t, y, h| {
+        y + &(f(t, y.view()) * h)
+    });
+    trajectory.n_eval = 1 * trajectory.accepted;
+    Ok(trajectory.into_result(ODEMethod::Euler, opts.max_steps))
 }
 
 /// Solve ODE using the classical 4th-order Runge-Kutta method
@@ -116,7 +58,7 @@ where
 /// # Arguments
 ///
 /// * `f` - ODE function dy/dt = f(t, y)
-/// * `t_span` - Time span [t_start, t_end]
+/// * `t_span` - Time span [t_start, t_end], which may run backward
 /// * `y0` - Initial condition
 /// * `h` - Step size
 /// * `opts` - Solver options
@@ -136,86 +78,20 @@ where
     F: IntegrateFloat,
     Func: Fn(F, ArrayView1<F>) -> Array1<F>,
 {
-    // Initialize
-    let [t_start, t_end] = t_span;
-    let step_size = h;
-
-    // Compute number of steps
-    let mut t = t_start;
-    let mut y = y0.clone();
-
-    // Storage for results
-    let mut t_values = vec![t_start];
-    let mut y_values = vec![y0.clone()];
-
-    // Statistics
-    let mut func_evals = 0;
-    let mut step_count = 0;
-
-    // Constants for RK4
-    let two = F::from_f64(2.0).expect("Operation failed");
-    let six = F::from_f64(6.0).expect("Operation failed");
-
-    // Main integration loop
-    while t < t_end && step_count < opts.max_steps {
-        // Calculate next time point
-        let next_t = if t + step_size > t_end {
-            t_end
-        } else {
-            t + step_size
-        };
-
-        // Calculate step size for this iteration
-        let h_actual = next_t - t;
-        let half_step = h_actual / two;
-
-        // RK4 stages
-        let k1 = f(t, y.view());
-        let k2 = f(t + half_step, (y.clone() + k1.clone() * half_step).view());
-        let k3 = f(t + half_step, (y.clone() + k2.clone() * half_step).view());
-        let k4 = f(t + h_actual, (y.clone() + k3.clone() * h_actual).view());
-        func_evals += 4;
-
-        // Combine the stages with appropriate weights
-        let slope = (k1 + k2.clone() * two + k3.clone() * two + k4) / six;
-
-        // RK4 step: y_{n+1} = y_n + h * (k1 + 2*k2 + 2*k3 + k4)/6
-        let y_next = y.clone() + slope * h_actual;
-
-        // Store results
-        t = next_t;
-        y = y_next;
-        t_values.push(t);
-        y_values.push(y.clone());
-
-        step_count += 1;
+    if t_span[0] > t_span[1] {
+        return in_forward_time(&f, t_span, |f, t_span| rk4_method(f, t_span, y0, h, opts));
     }
-
-    // Check if integration was successful
-    let success = t >= t_end;
-    let message = if !success {
-        Some(format!(
-            "Maximum number of steps ({}) reached",
-            opts.max_steps
-        ))
-    } else {
-        None
-    };
-
-    // Return the solution
-    Ok(ODEResult {
-        t: t_values,
-        y: y_values,
-        success,
-        message,
-        n_eval: func_evals,
-        n_steps: step_count,
-        n_accepted: step_count, // All steps are accepted in fixed-step methods
-        n_rejected: 0,          // No steps are rejected in fixed-step methods
-        n_lu: 0,                // No LU decompositions in explicit methods
-        n_jac: 0,               // No Jacobian evaluations in explicit methods
-        method: ODEMethod::RK4,
-    })
+    let interval = Interval::new(t_span, None, None)?;
+    let mut trajectory = march(&interval, y0, h, opts.max_steps, |t, y, h| {
+        let half = h * real(0.5);
+        let k1 = f(t, y.view());
+        let k2 = f(t + half, (y + &(&k1 * half)).view());
+        let k3 = f(t + half, (y + &(&k2 * half)).view());
+        let k4 = f(t + h, (y + &(&k3 * h)).view());
+        y + &((k1 + (k2 + k3) * real::<F>(2.0) + k4) * (h / real(6.0)))
+    });
+    trajectory.n_eval = 4 * trajectory.accepted;
+    Ok(trajectory.into_result(ODEMethod::RK4, opts.max_steps))
 }
 
 /// Advance state by one time step using Strong Stability Preserving Runge-Kutta (3rd order).

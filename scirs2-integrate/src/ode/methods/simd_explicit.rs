@@ -7,9 +7,17 @@
 use crate::common::IntegrateFloat;
 use crate::error::IntegrateResult;
 use crate::ode::types::{ODEOptions, ODEResult};
-use crate::ode::utils::common::{estimate_initial_step, ODEState, StepResult};
+use crate::ode::utils::common::estimate_initial_step;
 use scirs2_core::ndarray::{Array1, ArrayView1};
 
+#[cfg(feature = "simd")]
+use super::adaptive::largest_error;
+#[cfg(feature = "simd")]
+use crate::ode::engine::explicit::{adapt, march, Control};
+#[cfg(feature = "simd")]
+use crate::ode::engine::{in_forward_time, real, Interval};
+#[cfg(feature = "simd")]
+use crate::ode::types::ODEMethod;
 #[cfg(feature = "simd")]
 use crate::ode::utils::simd_ops::SimdOdeOps;
 use scirs2_core::simd_ops::SimdUnifiedOps;
@@ -42,63 +50,27 @@ where
     F: IntegrateFloat + SimdUnifiedOps,
     Func: Fn(F, ArrayView1<F>) -> Array1<F>,
 {
-    let [t_start, t_end] = t_span;
-    let n_dim = y0.len();
-
-    // Determine step size
-    let h = opts.h0.unwrap_or_else(|| {
-        let dy0 = f(t_start, y0.view());
-        let tol = opts.atol + opts.rtol;
-        estimate_initial_step(&f, t_start, &y0, &dy0, tol, t_end)
-    });
-
-    // Storage for solution
-    let mut t_values = vec![t_start];
-    let mut y_values = vec![y0.clone()];
-
-    let mut t = t_start;
-    let mut y = y0;
-    let mut steps = 0;
-    let mut func_evals = 0;
-
-    while t < t_end {
-        // Adjust step size near the end
-        let h_current = if t + h > t_end { t_end - t } else { h };
-
-        // SIMD-accelerated RK4 step
-        let (y_new, n_evals) = simd_rk4_step(&f, t, &y.view(), h_current)?;
-        func_evals += n_evals;
-
-        // Update state
-        t += h_current;
-        y = y_new;
-        steps += 1;
-
-        // Store solution
-        t_values.push(t);
-        y_values.push(y.clone());
-
-        // Safety check
-        if steps > 1_000_000 {
-            return Err(crate::error::IntegrateError::ConvergenceError(
-                "Maximum number of steps exceeded in SIMD RK4 method".to_string(),
-            ));
-        }
+    if t_span[0] > t_span[1] {
+        return in_forward_time(&f, t_span, |f, t_span| simd_rk4_method(f, t_span, y0, opts));
     }
-
-    Ok(ODEResult {
-        t: t_values,
-        y: y_values,
-        n_steps: steps,
-        n_eval: func_evals,
-        n_accepted: steps,
-        n_rejected: 0,
-        n_lu: 0,
-        n_jac: 0,
-        method: crate::ode::types::ODEMethod::RK4,
-        success: true,
-        message: Some("Integration completed successfully".to_string()),
-    })
+    const MAX_STEPS: usize = 1_000_000;
+    let interval = Interval::new(t_span, None, None)?;
+    let h = first_step(&f, &interval, &y0, &opts);
+    let mut failure = None;
+    let mut trajectory = march(&interval, y0, h, MAX_STEPS, |t, y, h| {
+        simd_rk4_step(&f, t, &y.view(), h).map_or_else(
+            |error| {
+                failure = Some(error);
+                Array1::from_elem(y.len(), F::nan())
+            },
+            |(y_new, _)| y_new,
+        )
+    });
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    trajectory.n_eval = 4 * trajectory.accepted;
+    Ok(trajectory.into_result(ODEMethod::RK4, MAX_STEPS))
 }
 
 /// SIMD-accelerated adaptive Runge-Kutta method (RK45)
@@ -128,113 +100,41 @@ where
     F: IntegrateFloat + SimdUnifiedOps,
     Func: Fn(F, ArrayView1<F>) -> Array1<F>,
 {
-    let [t_start, t_end] = t_span;
-
-    // Initial step size
-    let mut h = opts.h0.unwrap_or_else(|| {
-        let dy0 = f(t_start, y0.view());
-        let tol = opts.atol + opts.rtol;
-        estimate_initial_step(&f, t_start, &y0, &dy0, tol, t_end)
-    });
-
-    let min_step = opts
-        .min_step
-        .unwrap_or(F::from_f64(1e-12).expect("Operation failed"));
-    let max_step = opts
-        .max_step
-        .unwrap_or((t_end - t_start) / F::from_f64(10.0).expect("Operation failed"));
-    let abs_tol = opts.atol;
-    let rel_tol = opts.rtol;
-
-    // Storage for solution
-    let mut t_values = vec![t_start];
-    let mut y_values = vec![y0.clone()];
-
-    let mut t = t_start;
-    let mut y = y0;
-    let mut steps = 0;
-    let mut func_evals = 0;
-    let mut rejected_steps = 0;
-
-    while t < t_end {
-        // Adjust step size near the end
-        if t + h > t_end {
-            h = t_end - t;
-        }
-
-        // Limit step size to bounds
-        h = h.min(max_step).max(min_step);
-
-        // SIMD-accelerated RK45 step with error estimation
-        let (y_new, y_star, n_evals) = simd_rk45_step(&f, t, &y.view(), h)?;
-        func_evals += n_evals;
-
-        // Compute scaled error norm (matching non-SIMD version)
-        let mut err_norm = F::zero();
-        for i in 0..y_new.len() {
-            let sc = abs_tol + rel_tol * y_new[i].abs();
-            let err = (y_new[i] - y_star[i]).abs() / sc;
-            err_norm = err_norm.max(err);
-        }
-
-        // Step size control (matching non-SIMD version)
-        let order = F::from_f64(5.0).expect("Operation failed");
-        let exponent = F::one() / (order + F::one());
-        let safety = F::from_f64(0.9).expect("Operation failed");
-        let factor = safety * (F::one() / err_norm).powf(exponent);
-        let factor_min = F::from_f64(0.2).expect("Operation failed");
-        let factor_max = F::from_f64(5.0).expect("Operation failed");
-        let factor = factor.min(factor_max).max(factor_min);
-
-        if err_norm <= F::one() {
-            // Accept step
-            t += h;
-            y = y_new;
-            steps += 1;
-
-            // Store solution
-            t_values.push(t);
-            y_values.push(y.clone());
-
-            // Adjust step size for next step
-            if err_norm <= F::from_f64(0.1).expect("Operation failed") {
-                h *= factor.max(F::from_f64(2.0).expect("Operation failed"));
-            } else {
-                h *= factor;
-            }
-        } else {
-            // Reject step
-            rejected_steps += 1;
-            h *= factor.min(F::one());
-
-            // Check minimum step size
-            if h < min_step {
-                return Err(crate::error::IntegrateError::StepSizeTooSmall(
-                    "Step size became too small in SIMD RK45 method".to_string(),
-                ));
-            }
-        }
-
-        // Safety check
-        if steps > 100_000 {
-            return Err(crate::error::IntegrateError::ConvergenceError(
-                "Maximum number of steps exceeded in SIMD RK45 method".to_string(),
-            ));
-        }
+    if t_span[0] > t_span[1] {
+        return in_forward_time(&f, t_span, |f, t_span| {
+            simd_rk45_method(f, t_span, y0, opts)
+        });
     }
+    const MAX_STEPS: usize = 100_000;
+    let interval = Interval::new(t_span, opts.min_step, opts.max_step)?;
+    let h = first_step(&f, &interval, &y0, &opts);
+    let control = Control {
+        alpha: real::<F>(0.2),
+        beta: F::zero(),
+        safety: real(0.9),
+        smallest: real(0.2),
+        largest: real(5.0),
+    };
+    let mut trajectory = adapt(&interval, y0, h, MAX_STEPS, &control, |t, y, h| {
+        let (y_new, y_star, _) = simd_rk45_step(&f, t, &y.view(), h)?;
+        let error = largest_error(&(&y_new - &y_star), y, &y_new, &opts);
+        Ok((y_new, error))
+    })?;
+    trajectory.n_eval = 7 * (trajectory.accepted + trajectory.rejected);
+    Ok(trajectory.into_result(ODEMethod::RK45, MAX_STEPS))
+}
 
-    Ok(ODEResult {
-        t: t_values,
-        y: y_values,
-        n_steps: steps,
-        n_eval: func_evals,
-        n_accepted: steps - rejected_steps,
-        n_rejected: rejected_steps,
-        n_lu: 0,
-        n_jac: 0,
-        method: crate::ode::types::ODEMethod::RK45,
-        success: true,
-        message: Some("Integration completed successfully".to_string()),
+#[cfg(feature = "simd")]
+fn first_step<F: IntegrateFloat>(
+    f: &impl Fn(F, ArrayView1<F>) -> Array1<F>,
+    interval: &Interval<F>,
+    y0: &Array1<F>,
+    opts: &ODEOptions<F>,
+) -> F {
+    opts.h0.unwrap_or_else(|| {
+        let slope = f(interval.start, y0.view());
+        let tolerance = opts.atol + opts.rtol;
+        estimate_initial_step(f, interval.start, y0, &slope, tolerance, interval.end)
     })
 }
 
@@ -508,5 +408,28 @@ mod tests {
         assert_relative_eq!(final_y[1], 0.0, epsilon = 1e-6);
         assert!(result.success);
         // Check that it's using SIMD RK45 method (would need method tracking)
+    }
+
+    #[test]
+    fn the_end_of_the_interval_wins_over_the_smallest_step() {
+        let f = |_: f64, y: ArrayView1<f64>| -> Array1<f64> { -y.to_owned() };
+        for end in [1.0, -1.0] {
+            let opts = ODEOptions {
+                h0: Some(0.3),
+                min_step: Some(0.3),
+                max_step: Some(0.3),
+                ..Default::default()
+            };
+            for result in [
+                simd_rk4_method(f, [0.0, end], arr1(&[1.0]), opts.clone()),
+                simd_rk45_method(f, [0.0, end], arr1(&[1.0]), opts.clone()),
+            ] {
+                let result = result.expect("a solution");
+                assert!(result.success);
+                assert_eq!(result.t.len(), 5);
+                assert_eq!(result.t[4], end);
+                assert_relative_eq!(result.y[4][0], (-end).exp(), epsilon = 1e-3);
+            }
+        }
     }
 }

@@ -4,8 +4,11 @@
 //! extrapolation and Gragg-Bulirsch-Stoer methods, to achieve higher accuracy
 //! in ODE integration by combining results from different step sizes.
 
+use super::adaptive::largest_error;
 use crate::common::IntegrateFloat;
 use crate::error::{IntegrateError, IntegrateResult};
+use crate::ode::engine::explicit::{adapt, Control};
+use crate::ode::engine::{in_forward_time, real, Interval};
 use crate::ode::types::{ODEMethod, ODEOptions, ODEResult};
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
 use std::fmt::Debug;
@@ -99,226 +102,151 @@ where
     F: IntegrateFloat,
     Func: Fn(F, ArrayView1<F>) -> Array1<F>,
 {
-    let [t_start, t_end] = t_span;
-    let ext_options = ext_opts.unwrap_or_default();
+    if t_span[0] > t_span[1] {
+        return in_forward_time(&f, t_span, |f, t_span| {
+            gragg_bulirsch_stoer_method(f, t_span, y0, opts, ext_opts)
+        });
+    }
+    const MAX_STEPS: usize = 100_000;
+    let options = ext_opts.unwrap_or_default();
+    let interval = Interval::new(t_span, opts.min_step, opts.max_step)?;
+    let h0 = opts.h0.unwrap_or((t_span[1] - t_span[0]) / real(100.0));
+    let mut evaluations = 0;
+    let orders = options.max_order.max(2);
+    let control = Control {
+        alpha: F::one() / real(options.base_method.order(orders - 1) as f64),
+        beta: F::zero(),
+        safety: options.safety_factor,
+        smallest: options.max_decrease_factor.min(real(0.95)),
+        largest: options.max_increase_factor,
+    };
+    let mut trajectory = adapt(&interval, y0, h0, MAX_STEPS, &control, |t, y, h| {
+        let result = extrapolation_step(&f, t, y, h, &options, &opts)?;
+        evaluations += options.base_method.evaluations(result.final_order);
+        Ok((result.y, result.error_estimate))
+    })?;
+    trajectory.n_eval = evaluations;
+    // Default to RK45 since this is extrapolation-based
+    Ok(trajectory.into_result(ODEMethod::RK45, MAX_STEPS))
+}
 
-    // Initialize step size
-    let mut h = opts.h0.unwrap_or_else(|| {
-        let _span = t_end - t_start;
-        _span / F::from_usize(100).expect("Operation failed")
-    });
-
-    let min_step = opts.min_step.unwrap_or_else(|| {
-        let _span = t_end - t_start;
-        _span / F::from_usize(1_000_000).expect("Operation failed")
-    });
-
-    let max_step = opts.max_step.unwrap_or_else(|| {
-        let _span = t_end - t_start;
-        _span / F::from_usize(10).expect("Operation failed")
-    });
-
-    // Storage for solution
-    let mut t_values = vec![t_start];
-    let mut y_values = vec![y0.clone()];
-
-    let mut t = t_start;
-    let mut y = y0;
-    let mut steps = 0;
-    let mut func_evals = 0;
-    let mut rejected_steps = 0;
-
-    while t < t_end {
-        // Adjust step size near the end
-        if t + h > t_end {
-            h = t_end - t;
-        }
-
-        // Perform extrapolation step
-        let result = extrapolation_step(&f, t, &y, h, &ext_options)?;
-        func_evals += result.n_substeps * (result.n_substeps + 1); // Rough estimate
-
-        // Check if step is accepted
-        let error_estimate = result.error_estimate;
-        let tolerance =
-            opts.atol + opts.rtol * y.iter().map(|&x| x.abs()).fold(F::zero(), |a, b| a.max(b));
-
-        if error_estimate <= tolerance {
-            // Accept step
-            t += h;
-            y = result.y;
-            steps += 1;
-
-            // Store solution point
-            t_values.push(t);
-            y_values.push(y.clone());
-
-            // Adjust step size for next step (conservative approach)
-            if result.converged && result.final_order >= ext_options.min_order {
-                h *= ext_options.max_increase_factor.min(
-                    (tolerance / error_estimate.max(F::from_f64(1e-14).expect("Operation failed")))
-                        .powf(
-                            F::one()
-                                / F::from_usize(result.final_order + 1).expect("Operation failed"),
-                        )
-                        * ext_options.safety_factor,
-                );
-            }
-        } else {
-            // Reject step
-            rejected_steps += 1;
-            h *= ext_options.max_decrease_factor.max(
-                (tolerance / error_estimate).powf(
-                    F::one() / F::from_usize(result.final_order + 1).expect("Operation failed"),
-                ) * ext_options.safety_factor,
-            );
-        }
-
-        // Check minimum step size
-        if h < min_step {
-            return Err(IntegrateError::StepSizeTooSmall(
-                "Step size became too small in extrapolation method".to_string(),
-            ));
-        }
-
-        // Check maximum step size
-        h = h.min(max_step);
-
-        // Safety check for infinite loops
-        if steps > 100000 {
-            return Err(IntegrateError::ComputationError(
-                "Maximum number of steps exceeded in extrapolation method".to_string(),
-            ));
+impl ExtrapolationBaseMethod {
+    /// The error is a series in `x = (1/n)^power` that starts with `x^first`: `(power, first)`
+    fn expansion(self) -> (i32, i32) {
+        match self {
+            // Gragg, SIAM J. Numer. Anal. 2, 1965: only even powers of the step size
+            ExtrapolationBaseMethod::ModifiedMidpoint => (2, 1),
+            ExtrapolationBaseMethod::Euler => (1, 1),
+            ExtrapolationBaseMethod::RungeKutta4 => (1, 4),
         }
     }
 
-    Ok(ODEResult {
-        t: t_values,
-        y: y_values,
-        success: true,
-        message: Some("Integration completed successfully".to_string()),
-        n_eval: func_evals,
-        n_steps: steps,
-        n_accepted: steps,
-        n_rejected: rejected_steps,
-        n_lu: 0,
-        n_jac: 0,
-        method: ODEMethod::RK45, // Default to RK45 since this is extrapolation-based
-    })
+    /// The order of the solution after `j` extrapolations
+    fn order(self, j: usize) -> usize {
+        let (power, first) = self.expansion();
+        power as usize * (first as usize + j)
+    }
+
+    /// The weights of the results with these numbers of steps in the extrapolated value
+    ///
+    /// With `y(x) = y + x^first q(x)`, the divided difference of `y(x) / x^first` has no part of
+    /// the polynomial `q`, as long as its degree is low enough.
+    fn weights(self, steps: &[usize]) -> Vec<f64> {
+        let (power, first) = self.expansion();
+        let x: Vec<f64> = steps
+            .iter()
+            .map(|n| (steps[0] as f64 / *n as f64).powi(power))
+            .collect();
+        let weights: Vec<f64> = (0..x.len())
+            .map(|k| {
+                let others = (0..x.len()).filter(|m| *m != k);
+                others.fold(x[k].powi(-first), |w, m| w / (x[k] - x[m]))
+            })
+            .collect();
+        let sum: f64 = weights.iter().sum();
+        weights.iter().map(|w| w / sum).collect()
+    }
+
+    /// Evaluations for the sequences with 2, 4, ..., `2 rows` steps
+    fn evaluations(self, rows: usize) -> usize {
+        let steps = rows * (rows + 1);
+        match self {
+            ExtrapolationBaseMethod::ModifiedMidpoint => steps + rows,
+            ExtrapolationBaseMethod::Euler => steps,
+            ExtrapolationBaseMethod::RungeKutta4 => 4 * steps,
+        }
+    }
 }
 
 /// Perform a single extrapolation step
-#[allow(dead_code)]
+///
+/// The error estimate is relative to the tolerances of `opts`, and the table holds the norms of
+/// the extrapolated values.
 fn extrapolation_step<F, Func>(
     f: &Func,
     t: F,
     y: &Array1<F>,
     h: F,
     options: &ExtrapolationOptions<F>,
+    opts: &ODEOptions<F>,
 ) -> IntegrateResult<ExtrapolationResult<F>>
 where
     F: IntegrateFloat,
     Func: Fn(F, ArrayView1<F>) -> Array1<F>,
 {
-    let _n_dim = y.len();
-    let max_order = options.max_order;
-
-    // Subsequence of step sizes: [2, 4, 6, 8, 10, 12, ...]
-    let step_sequence: Vec<usize> = (1..=max_order).map(|i| 2 * i).collect();
-
-    // Extrapolation table T[i][j] where i is the step sequence index and j is the extrapolation order
+    let max_order = options.max_order.max(2);
     let mut table = Array2::zeros((max_order, max_order));
-    let mut y_table = Vec::new();
-
-    let mut converged = false;
-    let mut final_order = 0;
+    let mut bases: Vec<Array1<F>> = Vec::new();
+    let mut step_numbers = Vec::new();
     let mut error_estimate = F::infinity();
-
-    // Compute base approximations with different step sizes
-    for (i, &n_steps) in step_sequence.iter().enumerate() {
-        if i >= max_order {
-            break;
-        }
-
-        // Compute solution with n_steps substeps
-        let h_sub = h / F::from_usize(n_steps).expect("Operation failed");
-        let y_approx = match options.base_method {
+    for i in 0..max_order {
+        let n_steps = 2 * (i + 1);
+        let h_sub = h / real(n_steps as f64);
+        let base = match options.base_method {
             ExtrapolationBaseMethod::ModifiedMidpoint => {
                 modified_midpoint_sequence(f, t, y, h_sub, n_steps)?
             }
             ExtrapolationBaseMethod::Euler => euler_sequence(f, t, y, h_sub, n_steps)?,
             ExtrapolationBaseMethod::RungeKutta4 => rk4_sequence(f, t, y, h_sub, n_steps)?,
         };
-
-        y_table.push(y_approx.clone());
-
-        // Store the L2 norm for extrapolation (could also work component-wise)
-        let norm = y_approx
-            .iter()
-            .map(|&x| x * x)
-            .fold(F::zero(), |a, b| a + b)
-            .sqrt();
-        table[[i, 0]] = norm;
-
-        // Apply Richardson extrapolation
-        for j in 1..=i {
-            if j >= max_order {
-                break;
-            }
-
-            // For step sequence [2, 4, 6, ...], the extrapolation formula is:
-            // T[i,j] = T[i,j-1] + (T[i,j-1] - T[i-1,j-1]) / ((n_i/n_{i-1})^{2j} - 1)
-            let ratio = F::from_usize(step_sequence[i]).expect("Operation failed")
-                / F::from_usize(step_sequence[i - 1]).expect("Operation failed");
-            let denominator =
-                ratio.powf(F::from_usize(2 * j).expect("Operation failed")) - F::one();
-
-            if denominator.abs() > F::from_f64(1e-14).expect("Operation failed") {
-                table[[i, j]] =
-                    table[[i, j - 1]] + (table[[i, j - 1]] - table[[i - 1, j - 1]]) / denominator;
-            } else {
-                table[[i, j]] = table[[i, j - 1]];
-            }
-        }
-
-        // Check convergence of extrapolation
-        if i >= options.min_order - 1 {
-            let current_order = i;
-            if current_order > 0 {
-                let current_est = table[[current_order, current_order]];
-                let prev_est = table[[current_order - 1, current_order - 1]];
-                error_estimate = (current_est - prev_est).abs();
-
-                if error_estimate <= options.extrapolation_tol * current_est.abs() {
-                    converged = true;
-                    final_order = current_order + 1;
-                    break;
+        bases.push(base);
+        step_numbers.push(n_steps);
+        // Column j combines the last j + 1 results.
+        let mut row: Vec<Array1<F>> = (0..=i)
+            .map(|j| {
+                let weights = options.base_method.weights(&step_numbers[i - j..]);
+                let mut sum = Array1::zeros(y.len());
+                for (weight, base) in weights.iter().zip(&bases[i - j..]) {
+                    sum.scaled_add(real(*weight), base);
                 }
+                sum
+            })
+            .collect();
+        for (j, value) in row.iter().enumerate() {
+            table[[i, j]] = value.iter().map(|v| *v * *v).sum::<F>().sqrt();
+        }
+        if i > 0 {
+            let change = &row[i] - &row[i - 1];
+            error_estimate = largest_error(&change, y, &row[i], opts);
+            let size = |v: &Array1<F>| v.iter().fold(F::zero(), |m, v| m.max(v.abs()));
+            let converged = error_estimate <= F::one()
+                || size(&change) <= options.extrapolation_tol * size(&row[i]);
+            let last = i + 1 == max_order || error_estimate.is_nan();
+            if last || (converged && i + 1 >= options.min_order) {
+                return Ok(ExtrapolationResult {
+                    y: row.swap_remove(i),
+                    error_estimate,
+                    table,
+                    n_substeps: n_steps,
+                    final_order: i + 1,
+                    converged,
+                });
             }
         }
-
-        final_order = i + 1;
     }
-
-    // The final solution is the most accurate extrapolated value
-    let final_y = if final_order > 0 && !y_table.is_empty() {
-        // Use the last computed approximation (could be improved with actual extrapolated values)
-        y_table[final_order - 1].clone()
-    } else {
-        y.clone()
-    };
-
-    Ok(ExtrapolationResult {
-        y: final_y,
-        error_estimate,
-        table,
-        n_substeps: step_sequence
-            .get(final_order.saturating_sub(1))
-            .copied()
-            .unwrap_or(2),
-        final_order,
-        converged,
-    })
+    Err(IntegrateError::ComputationError(format!(
+        "The extrapolation did not end; its error estimate is {error_estimate:e}"
+    )))
 }
 
 /// Modified midpoint method sequence (optimal for extrapolation)
@@ -433,7 +361,7 @@ where
 /// Simple Richardson extrapolation for any ODE method
 ///
 /// Takes a step with size h and two steps with size h/2, then extrapolates
-/// to get a higher-order approximation.
+/// to get a higher-order approximation. The method has to be of order 2.
 #[allow(dead_code)]
 pub fn richardson_extrapolation_step<F, Func, Method>(
     method: Method,
@@ -456,7 +384,7 @@ where
     let y2 = method(f, t + h_half, &y_mid, h_half)?;
 
     // Richardson extrapolation: y_extrapolated = (4*y2 - y1) / 3
-    // This assumes the method has order 2 (like Euler or midpoint)
+    // This assumes that the method has order 2, like the midpoint rule.
     let y_extrapolated = (&y2 * F::from_f64(4.0).expect("Operation failed") - &y1)
         / F::from_f64(3.0).expect("Operation failed");
 
@@ -518,5 +446,83 @@ mod tests {
         assert_eq!(opts.max_order, 10);
         assert_eq!(opts.min_order, 3);
         assert_eq!(opts.safety_factor, 0.9);
+    }
+
+    const BASES: [ExtrapolationBaseMethod; 3] = [
+        ExtrapolationBaseMethod::ModifiedMidpoint,
+        ExtrapolationBaseMethod::Euler,
+        ExtrapolationBaseMethod::RungeKutta4,
+    ];
+
+    /// The error of `n` extrapolations falls with the power that the theory gives.
+    #[test]
+    fn extrapolation_raises_the_order() {
+        let f = |t: f64, y: ArrayView1<f64>| y.mapv(|y| y * t.cos());
+        for (base, order) in BASES.into_iter().zip([6, 3, 6]) {
+            let options = ExtrapolationOptions {
+                max_order: 3,
+                base_method: base,
+                ..Default::default()
+            };
+            let opts = ODEOptions {
+                rtol: 1e-30,
+                atol: 1e-30,
+                ..Default::default()
+            };
+            let error = |h: f64| {
+                let y = Array1::from_vec(vec![1.0]);
+                let step = extrapolation_step(&f, 0.3, &y, h, &options, &opts).expect("a step");
+                (step.y[0] - ((0.3 + h).sin() - 0.3f64.sin()).exp()).abs()
+            };
+            let observed = (error(0.4) / error(0.2)).log2();
+            assert!(
+                observed > f64::from(order) + 0.5,
+                "{base:?}: {observed} for one step, expected {}",
+                order + 1
+            );
+        }
+    }
+
+    #[test]
+    fn oscillator_in_both_directions() {
+        let f = |_: f64, y: ArrayView1<f64>| Array1::from_vec(vec![y[1], -y[0]]);
+        for base in BASES {
+            for end in [5.0, -5.0] {
+                let options = ExtrapolationOptions {
+                    base_method: base,
+                    ..Default::default()
+                };
+                let opts = ODEOptions {
+                    rtol: 1e-9,
+                    atol: 1e-11,
+                    ..Default::default()
+                };
+                let y0 = Array1::from_vec(vec![1.0, 0.0]);
+                let result = gragg_bulirsch_stoer_method(f, [0.0, end], y0, opts, Some(options))
+                    .expect("a solution");
+                assert!(result.success);
+                assert_eq!(result.t.last(), Some(&end));
+                let y = result.y.last().expect("a value");
+                let error = (y[0] - end.cos()).abs() + (y[1] + end.sin()).abs();
+                assert!(error < 1e-7, "{base:?}: {error:e}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_end_of_the_interval_wins_over_the_smallest_step() {
+        let f = |_: f64, y: ArrayView1<f64>| -y.to_owned();
+        for end in [1.0, -1.0] {
+            let opts = ODEOptions {
+                h0: Some(0.3),
+                min_step: Some(0.3),
+                max_step: Some(0.3),
+                ..Default::default()
+            };
+            let y0 = Array1::from_vec(vec![1.0]);
+            let result = gragg_bulirsch_stoer_method(f, [0.0, end], y0, opts, None).expect("ok");
+            assert_eq!(result.t.last(), Some(&end));
+            assert_relative_eq!(result.y[4][0], (-end).exp(), epsilon = 1e-6);
+        }
     }
 }

@@ -6,8 +6,123 @@
 
 use crate::common::IntegrateFloat;
 use crate::error::IntegrateResult;
+use crate::ode::engine::explicit::{adapt, Control};
+use crate::ode::engine::{in_forward_time, real, Interval};
 use crate::ode::types::{ODEMethod, ODEOptions, ODEResult};
 use scirs2_core::ndarray::{Array1, ArrayView1};
+
+/// Dormand & Prince, "A family of embedded Runge-Kutta formulae", J. Comput. Appl. Math. 6, 1980
+const RK45_C: [f64; 7] = [0.0, 0.2, 0.3, 0.8, 8.0 / 9.0, 1.0, 1.0];
+
+/// The last row gives the solution of order 5, at which the last stage is evaluated.
+const RK45_A: [[f64; 7]; 7] = [
+    [0.0; 7],
+    [0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [3.0 / 40.0, 9.0 / 40.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [44.0 / 45.0, -56.0 / 15.0, 32.0 / 9.0, 0.0, 0.0, 0.0, 0.0],
+    [
+        19372.0 / 6561.0,
+        -25360.0 / 2187.0,
+        64448.0 / 6561.0,
+        -212.0 / 729.0,
+        0.0,
+        0.0,
+        0.0,
+    ],
+    [
+        9017.0 / 3168.0,
+        -355.0 / 33.0,
+        46732.0 / 5247.0,
+        49.0 / 176.0,
+        -5103.0 / 18656.0,
+        0.0,
+        0.0,
+    ],
+    [
+        35.0 / 384.0,
+        0.0,
+        500.0 / 1113.0,
+        125.0 / 192.0,
+        -2187.0 / 6784.0,
+        11.0 / 84.0,
+        0.0,
+    ],
+];
+
+/// Solution of order 5 minus that of order 4
+const RK45_E: [f64; 7] = [
+    35.0 / 384.0 - 5179.0 / 57600.0,
+    0.0,
+    500.0 / 1113.0 - 7571.0 / 16695.0,
+    125.0 / 192.0 - 393.0 / 640.0,
+    -2187.0 / 6784.0 + 92097.0 / 339200.0,
+    11.0 / 84.0 - 187.0 / 2100.0,
+    -1.0 / 40.0,
+];
+
+const RK23_C: [f64; 4] = [0.0, 0.5, 0.75, 1.0];
+
+const RK23_A: [[f64; 4]; 4] = [
+    [0.0; 4],
+    [0.5, 0.0, 0.0, 0.0],
+    [0.0, 0.75, 0.0, 0.0],
+    [2.0 / 9.0, 1.0 / 3.0, 4.0 / 9.0, 0.0],
+];
+
+/// Solution of order 2 minus that of order 3
+const RK23_E: [f64; 4] = [5.0 / 72.0, -1.0 / 12.0, -1.0 / 9.0, 0.125];
+
+/// The slopes at all stages of an explicit method
+fn stages<F: IntegrateFloat, const N: usize>(
+    f: &impl Fn(F, ArrayView1<F>) -> Array1<F>,
+    t: F,
+    y: &Array1<F>,
+    h: F,
+    c: &[f64; N],
+    a: &[[f64; N]; N],
+) -> Vec<Array1<F>> {
+    let mut k = Vec::with_capacity(N);
+    for (c, row) in c.iter().zip(a) {
+        let at = advance(y, h, row, &k);
+        k.push(f(t + real::<F>(*c) * h, at.view()));
+    }
+    k
+}
+
+/// `y + h Σ weightᵢ kᵢ`
+fn advance<F: IntegrateFloat>(y: &Array1<F>, h: F, weights: &[f64], k: &[Array1<F>]) -> Array1<F> {
+    let mut sum = y.clone();
+    for (weight, k) in weights.iter().zip(k) {
+        if *weight != 0.0 {
+            sum.scaled_add(h * real(*weight), k);
+        }
+    }
+    sum
+}
+
+/// The largest error relative to the tolerances; not a number if any is none
+pub(super) fn largest_error<F: IntegrateFloat>(
+    error: &Array1<F>,
+    y: &Array1<F>,
+    y_new: &Array1<F>,
+    opts: &ODEOptions<F>,
+) -> F {
+    let mut largest = F::zero();
+    for ((error, a), b) in error.iter().zip(y).zip(y_new) {
+        let scale = opts.atol + opts.rtol * a.abs().max(b.abs());
+        // Zero errors are fine even without a tolerance.
+        let size = if *error == F::zero() {
+            F::zero()
+        } else {
+            (*error / scale).abs()
+        };
+        if size.is_nan() {
+            return size;
+        }
+        largest = largest.max(size);
+    }
+    largest
+}
 
 /// Solve ODE using the Dormand-Prince method (RK45)
 ///
@@ -17,7 +132,7 @@ use scirs2_core::ndarray::{Array1, ArrayView1};
 /// # Arguments
 ///
 /// * `f` - ODE function dy/dt = f(t, y)
-/// * `t_span` - Time span [t_start, t_end]
+/// * `t_span` - Time span [t_start, t_end], which may run backward
 /// * `y0` - Initial condition
 /// * `opts` - Solver options
 ///
@@ -35,275 +150,27 @@ where
     F: IntegrateFloat,
     Func: Fn(F, ArrayView1<F>) -> Array1<F>,
 {
-    // Initialize
-    let [t_start, t_end] = t_span;
-    let n_dim = y0.len();
-
-    // Determine initial step size if not provided
-    let h0 = opts.h0.unwrap_or_else(|| {
-        // Simple heuristic for initial step size
-        let _span = t_end - t_start;
-        _span / F::from_usize(100).expect("Operation failed")
-    });
-
-    // Determine minimum and maximum step sizes
-    let min_step = opts.min_step.unwrap_or_else(|| {
-        let _span = t_end - t_start;
-        _span * F::from_f64(1e-8).expect("Operation failed") // Minimal step size
-    });
-
-    let max_step = opts.max_step.unwrap_or_else(|| {
-        t_end - t_start // Maximum step can be the whole interval
-    });
-
-    // Current state
-    let mut t = t_start;
-    let mut y = y0.clone();
-    let mut h = h0;
-
-    // Storage for results
-    let mut t_values = vec![t_start];
-    let mut y_values = vec![y0.clone()];
-
-    // Statistics
-    let mut func_evals = 0;
-    let mut step_count = 0;
-    let mut accepted_steps = 0;
-    let mut rejected_steps = 0;
-
-    // Dormand-Prince coefficients
-    // Time steps
-    let c2 = F::from_f64(1.0 / 5.0).expect("Operation failed");
-    let c3 = F::from_f64(3.0 / 10.0).expect("Operation failed");
-    let c4 = F::from_f64(4.0 / 5.0).expect("Operation failed");
-    let c5 = F::from_f64(8.0 / 9.0).expect("Operation failed");
-    let c6 = F::one();
-
-    // Main integration loop
-    while t < t_end && step_count < opts.max_steps {
-        // Adjust step size for the last step if needed
-        if t + h > t_end {
-            h = t_end - t;
-        }
-
-        // Limit step size to bounds
-        h = h.min(max_step).max(min_step);
-
-        // Runge-Kutta stages
-        let k1 = f(t, y.view());
-
-        // Manually compute the stages to avoid type mismatches
-        let mut y_stage = y.clone();
-        for i in 0..n_dim {
-            y_stage[i] = y[i] + h * F::from_f64(1.0 / 5.0).expect("Operation failed") * k1[i];
-        }
-        let k2 = f(t + c2 * h, y_stage.view());
-
-        let mut y_stage = y.clone();
-        for i in 0..n_dim {
-            y_stage[i] = y[i]
-                + h * (F::from_f64(3.0 / 40.0).expect("Operation failed") * k1[i]
-                    + F::from_f64(9.0 / 40.0).expect("Operation failed") * k2[i]);
-        }
-        let k3 = f(t + c3 * h, y_stage.view());
-
-        let mut y_stage = y.clone();
-        for i in 0..n_dim {
-            y_stage[i] = y[i]
-                + h * (F::from_f64(44.0 / 45.0).expect("Operation failed") * k1[i]
-                    + F::from_f64(-56.0 / 15.0).expect("Operation failed") * k2[i]
-                    + F::from_f64(32.0 / 9.0).expect("Operation failed") * k3[i]);
-        }
-        let k4 = f(t + c4 * h, y_stage.view());
-
-        let mut y_stage = y.clone();
-        for i in 0..n_dim {
-            y_stage[i] = y[i]
-                + h * (F::from_f64(19372.0 / 6561.0).expect("Operation failed") * k1[i]
-                    + F::from_f64(-25360.0 / 2187.0).expect("Operation failed") * k2[i]
-                    + F::from_f64(64448.0 / 6561.0).expect("Operation failed") * k3[i]
-                    + F::from_f64(-212.0 / 729.0).expect("Operation failed") * k4[i]);
-        }
-        let k5 = f(t + c5 * h, y_stage.view());
-
-        let mut y_stage = y.clone();
-        for i in 0..n_dim {
-            y_stage[i] = y[i]
-                + h * (F::from_f64(9017.0 / 3168.0).expect("Operation failed") * k1[i]
-                    + F::from_f64(-355.0 / 33.0).expect("Operation failed") * k2[i]
-                    + F::from_f64(46732.0 / 5247.0).expect("Operation failed") * k3[i]
-                    + F::from_f64(49.0 / 176.0).expect("Operation failed") * k4[i]
-                    + F::from_f64(-5103.0 / 18656.0).expect("Operation failed") * k5[i]);
-        }
-        let k6 = f(t + c6 * h, y_stage.view());
-
-        let mut y_stage = y.clone();
-        for i in 0..n_dim {
-            y_stage[i] = y[i]
-                + h * (F::from_f64(35.0 / 384.0).expect("Operation failed") * k1[i]
-                    + F::zero() * k2[i]
-                    + F::from_f64(500.0 / 1113.0).expect("Operation failed") * k3[i]
-                    + F::from_f64(125.0 / 192.0).expect("Operation failed") * k4[i]
-                    + F::from_f64(-2187.0 / 6784.0).expect("Operation failed") * k5[i]
-                    + F::from_f64(11.0 / 84.0).expect("Operation failed") * k6[i]);
-        }
-        let k7 = f(t + h, y_stage.view());
-
-        func_evals += 7;
-
-        // 5th order solution
-        let mut y5 = y.clone();
-        for i in 0..n_dim {
-            y5[i] = y[i]
-                + h * (F::from_f64(35.0 / 384.0).expect("Operation failed") * k1[i]
-                    + F::zero() * k2[i]
-                    + F::from_f64(500.0 / 1113.0).expect("Operation failed") * k3[i]
-                    + F::from_f64(125.0 / 192.0).expect("Operation failed") * k4[i]
-                    + F::from_f64(-2187.0 / 6784.0).expect("Operation failed") * k5[i]
-                    + F::from_f64(11.0 / 84.0).expect("Operation failed") * k6[i]
-                    + F::zero() * k7[i]);
-        }
-
-        // 4th order solution
-        let mut y4 = y.clone();
-        for i in 0..n_dim {
-            y4[i] = y[i]
-                + h * (F::from_f64(5179.0 / 57600.0).expect("Operation failed") * k1[i]
-                    + F::zero() * k2[i]
-                    + F::from_f64(7571.0 / 16695.0).expect("Operation failed") * k3[i]
-                    + F::from_f64(393.0 / 640.0).expect("Operation failed") * k4[i]
-                    + F::from_f64(-92097.0 / 339200.0).expect("Operation failed") * k5[i]
-                    + F::from_f64(187.0 / 2100.0).expect("Operation failed") * k6[i]
-                    + F::from_f64(1.0 / 40.0).expect("Operation failed") * k7[i]);
-        }
-
-        // Error estimation
-        let mut err_norm = F::zero();
-        for i in 0..n_dim {
-            let sc = opts.atol + opts.rtol * y5[i].abs();
-            let err = (y5[i] - y4[i]).abs() / sc;
-            err_norm = err_norm.max(err);
-        }
-
-        // Step size control
-        let order = F::from_f64(5.0).expect("Operation failed"); // 5th order method
-        let exponent = F::one() / (order + F::one());
-        let safety = F::from_f64(0.9).expect("Operation failed");
-        let factor = safety * (F::one() / err_norm).powf(exponent);
-        let factor_min = F::from_f64(0.2).expect("Operation failed");
-        let factor_max = F::from_f64(5.0).expect("Operation failed");
-        let factor = factor.min(factor_max).max(factor_min);
-
-        if err_norm <= F::one() {
-            // Step accepted
-            t += h;
-            y = y5; // Use higher order solution
-
-            // Store results
-            t_values.push(t);
-            y_values.push(y.clone());
-
-            // Increase step size for next step
-            if err_norm <= F::from_f64(0.1).expect("Operation failed") {
-                // For very accurate steps, try a larger increase
-                h *= factor.max(F::from_f64(2.0).expect("Operation failed"));
-            } else {
-                h *= factor;
-            }
-
-            step_count += 1;
-            accepted_steps += 1;
-        } else {
-            // Step rejected
-            h *= factor.min(F::one());
-            rejected_steps += 1;
-
-            // If step size is too small, return error
-            if h < min_step {
-                return Err(crate::error::IntegrateError::StepSizeTooSmall(format!(
-                    "Step size {h} too small at t {t}"
-                )));
-            }
-        }
+    if t_span[0] > t_span[1] {
+        return in_forward_time(&f, t_span, |f, t_span| rk45_method(f, t_span, y0, opts));
     }
-
-    // Check if integration was successful
-    let success = t >= t_end;
-    let message = if !success {
-        Some(format!(
-            "Maximum number of steps ({}) reached",
-            opts.max_steps
-        ))
-    } else {
-        None
+    let interval = Interval::new(t_span, opts.min_step, opts.max_step)?;
+    let h0 = opts.h0.unwrap_or((t_span[1] - t_span[0]) / real(100.0));
+    let control = Control {
+        alpha: real::<F>(0.2),
+        beta: F::zero(),
+        safety: real(0.9),
+        smallest: real(0.2),
+        largest: real(5.0),
     };
-
-    // Return the solution
-    Ok(ODEResult {
-        t: t_values,
-        y: y_values,
-        success,
-        message,
-        n_eval: func_evals,
-        n_steps: step_count,
-        n_accepted: accepted_steps,
-        n_rejected: rejected_steps,
-        n_lu: 0,  // No LU decompositions in explicit methods
-        n_jac: 0, // No Jacobian evaluations in explicit methods
-        method: ODEMethod::RK45,
-    })
-}
-
-/// Shared PI (proportional-integral) step-size controller in the style of
-/// Hairer, Nørsett & Wanner's "Lund stabilization" (see e.g. the reference
-/// `dopri5.f`/`dop853.f` codes and Gustafsson (1991), "Control theoretic
-/// techniques for stepsize selection in explicit Runge-Kutta methods",
-/// ACM TOMS 17(4)).
-///
-/// The controller combines the current step's tolerance-normalized local
-/// error norm (`err_norm`, where `<= 1` means "accept") with the *previous
-/// accepted* step's error norm (`err_prev`) to damp the step-size
-/// oscillations that a purely elementary (integral-only) controller can
-/// exhibit. `beta_gain = 0` degenerates it to a plain elementary
-/// controller (used for DOP853, matching the reference implementation's
-/// own default of no Lund stabilization).
-///
-/// Returns `(step_size_factor, updated_err_prev)`, where `step_size_factor`
-/// is the multiplier to apply to `h`. `err_prev` is only advanced when
-/// `accepted` is true, mirroring the reference behavior of only updating
-/// the controller's memory on accepted steps.
-#[allow(clippy::too_many_arguments)]
-fn pi_step_factor<F: IntegrateFloat>(
-    err_norm: F,
-    err_prev: F,
-    accepted: bool,
-    just_recovered_from_rejection: bool,
-    alpha: F,
-    beta_gain: F,
-    safety: F,
-    growth_min: F,
-    growth_max: F,
-) -> (F, F) {
-    let tiny = F::from_f64(1e-300).expect("Operation failed");
-    let err_eff = err_norm.max(tiny);
-    let fac_elementary = err_eff.powf(alpha);
-
-    if accepted {
-        let history = err_prev.max(tiny).powf(beta_gain);
-        let mut factor = safety / (fac_elementary * history);
-        factor = factor.min(growth_max).max(growth_min);
-        if just_recovered_from_rejection {
-            // Never grow immediately after recovering from a rejection.
-            factor = factor.min(F::one());
-        }
-        let updated_err_prev = err_norm.max(F::from_f64(1e-10).expect("Operation failed"));
-        (factor, updated_err_prev)
-    } else {
-        // On rejection, ignore step-size history entirely (matches the
-        // reference codes) and guarantee an actual shrink.
-        let factor = (safety / fac_elementary).min(F::one()).max(growth_min);
-        (factor, err_prev)
-    }
+    let mut trajectory = adapt(&interval, y0, h0, opts.max_steps, &control, |t, y, h| {
+        let k = stages(&f, t, y, h, &RK45_C, &RK45_A);
+        let y_new = advance(y, h, &RK45_A[6], &k);
+        let error = advance(&Array1::zeros(y.len()), h, &RK45_E, &k);
+        let error = largest_error(&error, y, &y_new, &opts);
+        Ok((y_new, error))
+    })?;
+    trajectory.n_eval = 7 * (trajectory.accepted + trajectory.rejected);
+    Ok(trajectory.into_result(ODEMethod::RK45, opts.max_steps))
 }
 
 /// Solve ODE using the Bogacki-Shampine method (RK23)
@@ -320,7 +187,7 @@ fn pi_step_factor<F: IntegrateFloat>(
 /// # Arguments
 ///
 /// * `f` - ODE function dy/dt = f(t, y)
-/// * `t_span` - Time span [t_start, t_end]
+/// * `t_span` - Time span [t_start, t_end], which may run backward
 /// * `y0` - Initial condition
 /// * `opts` - Solver options
 ///
@@ -343,181 +210,27 @@ where
     F: IntegrateFloat,
     Func: Fn(F, ArrayView1<F>) -> Array1<F>,
 {
-    // Initialize
-    let [t_start, t_end] = t_span;
-    let n_dim = y0.len();
-
-    // Determine initial step size if not provided
-    let h0 = opts.h0.unwrap_or_else(|| {
-        // Simple heuristic for initial step size
-        let _span = t_end - t_start;
-        _span / F::from_usize(100).expect("Operation failed")
-    });
-
-    // Determine minimum and maximum step sizes
-    let min_step = opts.min_step.unwrap_or_else(|| {
-        let _span = t_end - t_start;
-        _span * F::from_f64(1e-8).expect("Operation failed") // Minimal step size
-    });
-
-    let max_step = opts.max_step.unwrap_or_else(|| {
-        t_end - t_start // Maximum step can be the whole interval
-    });
-
-    // Current state
-    let mut t = t_start;
-    let mut y = y0.clone();
-    let mut h = h0;
-
-    // Storage for results
-    let mut t_values = vec![t_start];
-    let mut y_values = vec![y0.clone()];
-
-    // Statistics
-    let mut func_evals = 0;
-    let mut step_count = 0;
-    let mut accepted_steps = 0;
-    let mut rejected_steps = 0;
-
-    // Bogacki-Shampine (1989) coefficients.
-    let c2 = F::from_f64(0.5).expect("Operation failed");
-    let c3 = F::from_f64(0.75).expect("Operation failed");
-    let a21 = F::from_f64(0.5).expect("Operation failed");
-    let a32 = F::from_f64(0.75).expect("Operation failed");
-    let b1 = F::from_f64(2.0 / 9.0).expect("Operation failed");
-    let b2 = F::from_f64(1.0 / 3.0).expect("Operation failed");
-    let b3 = F::from_f64(4.0 / 9.0).expect("Operation failed");
-    // Embedded error-estimator weights: err = h * (e1*k1+e2*k2+e3*k3+e4*k4)
-    let e1 = F::from_f64(5.0 / 72.0).expect("Operation failed");
-    let e2 = F::from_f64(-1.0 / 12.0).expect("Operation failed");
-    let e3 = F::from_f64(-1.0 / 9.0).expect("Operation failed");
-    let e4 = F::from_f64(0.125).expect("Operation failed");
-
-    // PI step-size controller parameters. `alpha` is the elementary
-    // exponent 1/(error_order+1) with error_order=2 (the embedded
-    // 2nd-order solution); `beta_gain` is the PI (history feedback) gain.
-    let alpha = F::one() / F::from_f64(3.0).expect("Operation failed");
-    let beta_gain = F::from_f64(0.08).expect("Operation failed");
-    let safety = F::from_f64(0.9).expect("Operation failed");
-    let growth_min = F::from_f64(0.2).expect("Operation failed");
-    let growth_max = F::from_f64(10.0).expect("Operation failed");
-    let mut err_prev = F::one();
-    let mut just_rejected = false;
-
-    // Main integration loop
-    while t < t_end && step_count < opts.max_steps {
-        // Adjust step size for the last step if needed
-        if t + h > t_end {
-            h = t_end - t;
-        }
-
-        // Limit step size to bounds
-        h = h.min(max_step).max(min_step);
-
-        // Stage 1
-        let k1 = f(t, y.view());
-
-        // Stage 2
-        let mut y_stage = y.clone();
-        for i in 0..n_dim {
-            y_stage[i] = y[i] + h * a21 * k1[i];
-        }
-        let k2 = f(t + c2 * h, y_stage.view());
-
-        // Stage 3
-        let mut y_stage = y.clone();
-        for i in 0..n_dim {
-            y_stage[i] = y[i] + h * a32 * k2[i];
-        }
-        let k3 = f(t + c3 * h, y_stage.view());
-
-        // 3rd order solution (the point at which the FSAL stage is
-        // evaluated).
-        let mut y3 = y.clone();
-        for i in 0..n_dim {
-            y3[i] = y[i] + h * (b1 * k1[i] + b2 * k2[i] + b3 * k3[i]);
-        }
-
-        // FSAL stage: derivative at the accepted 3rd-order point.
-        let k4 = f(t + h, y3.view());
-        func_evals += 4;
-
-        // Embedded error estimate (2nd order vs. 3rd order), WRMS-style.
-        let mut err_norm = F::zero();
-        for i in 0..n_dim {
-            let sc = opts.atol + opts.rtol * y3[i].abs().max(y[i].abs());
-            let err_i = e1 * k1[i] + e2 * k2[i] + e3 * k3[i] + e4 * k4[i];
-            err_norm = err_norm.max((h * err_i / sc).abs());
-        }
-
-        let accepted = err_norm <= F::one();
-        let (factor, new_err_prev) = pi_step_factor(
-            err_norm,
-            err_prev,
-            accepted,
-            just_rejected,
-            alpha,
-            beta_gain,
-            safety,
-            growth_min,
-            growth_max,
-        );
-
-        if accepted {
-            // Step accepted
-            t += h;
-            y = y3;
-
-            // Store results
-            t_values.push(t);
-            y_values.push(y.clone());
-
-            err_prev = new_err_prev;
-            just_rejected = false;
-            h *= factor;
-
-            step_count += 1;
-            accepted_steps += 1;
-        } else {
-            // Step rejected
-            h *= factor;
-            just_rejected = true;
-            rejected_steps += 1;
-
-            // If step size is too small, return error
-            if h < min_step {
-                return Err(crate::error::IntegrateError::StepSizeTooSmall(format!(
-                    "Step size {h} too small at t {t}"
-                )));
-            }
-        }
+    if t_span[0] > t_span[1] {
+        return in_forward_time(&f, t_span, |f, t_span| rk23_method(f, t_span, y0, opts));
     }
-
-    // Check if integration was successful
-    let success = t >= t_end;
-    let message = if !success {
-        Some(format!(
-            "Maximum number of steps ({}) reached",
-            opts.max_steps
-        ))
-    } else {
-        None
+    let interval = Interval::new(t_span, opts.min_step, opts.max_step)?;
+    let h0 = opts.h0.unwrap_or((t_span[1] - t_span[0]) / real(100.0));
+    let control = Control {
+        alpha: real::<F>(1.0 / 3.0),
+        beta: real(0.08),
+        safety: real(0.9),
+        smallest: real(0.2),
+        largest: real(10.0),
     };
-
-    // Return the solution
-    Ok(ODEResult {
-        t: t_values,
-        y: y_values,
-        success,
-        message,
-        n_eval: func_evals,
-        n_steps: step_count,
-        n_accepted: accepted_steps,
-        n_rejected: rejected_steps,
-        n_lu: 0,  // No LU decompositions in explicit methods
-        n_jac: 0, // No Jacobian evaluations in explicit methods
-        method: ODEMethod::RK23,
-    })
+    let mut trajectory = adapt(&interval, y0, h0, opts.max_steps, &control, |t, y, h| {
+        let k = stages(&f, t, y, h, &RK23_C, &RK23_A);
+        let y_new = advance(y, h, &RK23_A[3], &k);
+        let error = advance(&Array1::zeros(y.len()), h, &RK23_E, &k);
+        let error = largest_error(&error, y, &y_new, &opts);
+        Ok((y_new, error))
+    })?;
+    trajectory.n_eval = 4 * (trajectory.accepted + trajectory.rejected);
+    Ok(trajectory.into_result(ODEMethod::RK23, opts.max_steps))
 }
 
 /// Number of stages used to advance the DOP853 solution.
@@ -771,7 +484,7 @@ const DOP853_E3_ADJUST: [(usize, f64); 3] = [
 /// # Arguments
 ///
 /// * `f` - ODE function dy/dt = f(t, y)
-/// * `t_span` - Time span [t_start, t_end]
+/// * `t_span` - Time span [t_start, t_end], which may run backward
 /// * `y0` - Initial condition
 /// * `opts` - Solver options
 ///
@@ -794,41 +507,18 @@ where
     F: IntegrateFloat,
     Func: Fn(F, ArrayView1<F>) -> Array1<F>,
 {
-    // Initialize
-    let [t_start, t_end] = t_span;
-    let n_dim = y0.len();
-
-    // Determine initial step size if not provided
-    let h0 = opts.h0.unwrap_or_else(|| {
-        // Simple heuristic for initial step size
-        let _span = t_end - t_start;
-        _span / F::from_usize(100).expect("Operation failed")
-    });
-
-    // Determine minimum and maximum step sizes
-    let min_step = opts.min_step.unwrap_or_else(|| {
-        let _span = t_end - t_start;
-        _span * F::from_f64(1e-8).expect("Operation failed") // Minimal step size
-    });
-
-    let max_step = opts.max_step.unwrap_or_else(|| {
-        t_end - t_start // Maximum step can be the whole interval
-    });
-
-    // Current state
-    let mut t = t_start;
-    let mut y = y0.clone();
-    let mut h = h0;
-
-    // Storage for results
-    let mut t_values = vec![t_start];
-    let mut y_values = vec![y0.clone()];
-
-    // Statistics
-    let mut func_evals = 0;
-    let mut step_count = 0;
-    let mut accepted_steps = 0;
-    let mut rejected_steps = 0;
+    if t_span[0] > t_span[1] {
+        return in_forward_time(&f, t_span, |f, t_span| dop853_method(f, t_span, y0, opts));
+    }
+    let interval = Interval::new(t_span, opts.min_step, opts.max_step)?;
+    let h0 = opts.h0.unwrap_or((t_span[1] - t_span[0]) / real(100.0));
+    let control = Control {
+        alpha: real::<F>(0.125),
+        beta: F::zero(),
+        safety: real(0.9),
+        smallest: real(1.0 / 3.0),
+        largest: real(6.0),
+    };
 
     // Secondary 3rd-order check weight vector: E3 = B with 3 tabulated
     // adjustments (Hairer, Nørsett & Wanner).
@@ -837,169 +527,36 @@ where
         e3[idx] -= adjust;
     }
 
-    // Step-size controller parameters. `alpha` is the reference
-    // implementation's `expo1` with its default `beta = 0` (i.e. no
-    // Lund/PI stabilization for DOP853 by default).
-    let alpha = F::from_f64(0.125).expect("Operation failed");
-    let beta_gain = F::zero();
-    let safety = F::from_f64(0.9).expect("Operation failed");
-    let growth_min = F::from_f64(1.0 / 3.0).expect("Operation failed");
-    let growth_max = F::from_f64(6.0).expect("Operation failed");
-    let mut err_prev = F::one();
-    let mut just_rejected = false;
-
-    let n_dim_f = F::from_usize(n_dim).expect("Operation failed");
-    let err3_weight = F::from_f64(0.01).expect("Operation failed");
-    let non_finite_penalty = F::from_f64(1e30).expect("Operation failed");
-
-    // Main integration loop
-    while t < t_end && step_count < opts.max_steps {
-        // Adjust step size for the last step if needed
-        if t + h > t_end {
-            h = t_end - t;
-        }
-
-        // Limit step size to bounds
-        h = h.min(max_step).max(min_step);
-
-        // Compute the 12 stages of the DOP853 tableau.
-        let mut k_stages: Vec<Array1<F>> = Vec::with_capacity(DOP853_STAGES);
-        k_stages.push(f(t, y.view()));
-        for s in 1..DOP853_STAGES {
-            let mut y_stage = y.clone();
-            for (j, k_j) in k_stages.iter().enumerate().take(s) {
-                let a_sj = DOP853_A[s][j];
-                if a_sj != 0.0 {
-                    let a_sj = F::from_f64(a_sj).expect("Operation failed");
-                    for d in 0..n_dim {
-                        y_stage[d] += h * a_sj * k_j[d];
-                    }
-                }
-            }
-            let c_s = F::from_f64(DOP853_C[s]).expect("Operation failed");
-            k_stages.push(f(t + c_s * h, y_stage.view()));
-        }
-        func_evals += DOP853_STAGES;
-
-        // 8th-order solution.
-        let mut y8 = y.clone();
-        for (j, k_j) in k_stages.iter().enumerate() {
-            let b_j = DOP853_B[j];
-            if b_j != 0.0 {
-                let b_j = F::from_f64(b_j).expect("Operation failed");
-                for d in 0..n_dim {
-                    y8[d] += h * b_j * k_j[d];
-                }
-            }
-        }
+    let mut trajectory = adapt(&interval, y0, h0, opts.max_steps, &control, |t, y, h| {
+        let k = stages(&f, t, y, h, &DOP853_C, &DOP853_A);
+        let y_new = advance(y, h, &DOP853_B, &k);
 
         // Blended 5th/3rd-order error estimate.
-        let mut err5_sq = F::zero();
-        let mut err3_sq = F::zero();
-        for d in 0..n_dim {
-            let scale = opts.atol + opts.rtol * y[d].abs().max(y8[d].abs());
-            let mut e5_d = F::zero();
-            let mut e3_d = F::zero();
-            for (j, k_j) in k_stages.iter().enumerate() {
-                let kjd = k_j[d];
-                let e5j = DOP853_E5[j];
-                if e5j != 0.0 {
-                    e5_d += F::from_f64(e5j).expect("Operation failed") * kjd;
-                }
-                let e3j = e3[j];
-                if e3j != 0.0 {
-                    e3_d += F::from_f64(e3j).expect("Operation failed") * kjd;
-                }
-            }
-            let e5s = e5_d / scale;
-            let e3s = e3_d / scale;
-            err5_sq += e5s * e5s;
-            err3_sq += e3s * e3s;
+        let (mut err5, mut err3) = (F::zero(), F::zero());
+        for i in 0..y.len() {
+            let scale = opts.atol + opts.rtol * y[i].abs().max(y_new[i].abs());
+            let weighted = |weights: &[f64]| {
+                weights
+                    .iter()
+                    .zip(&k)
+                    .filter(|(weight, _)| **weight != 0.0)
+                    .map(|(weight, k)| real::<F>(*weight) * k[i])
+                    .sum::<F>()
+                    / scale
+            };
+            err5 += weighted(&DOP853_E5).powi(2);
+            err3 += weighted(&e3).powi(2);
         }
-        let denom = err5_sq + err3_weight * err3_sq;
-        let err_norm = if denom <= F::zero() {
+        let denominator = err5 + real::<F>(0.01) * err3;
+        let error = if denominator == F::zero() {
             F::zero()
         } else {
-            let raw = h.abs() * err5_sq / (denom * n_dim_f).sqrt();
-            if raw.is_finite() {
-                raw
-            } else {
-                // A diverging/blown-up derivative produced a non-finite
-                // error estimate; treat it as maximally bad so the
-                // controller shrinks the step aggressively instead of
-                // stalling.
-                non_finite_penalty
-            }
+            h * err5 / (denominator * real(y.len() as f64)).sqrt()
         };
-
-        let accepted = err_norm <= F::one();
-        let (factor, new_err_prev) = pi_step_factor(
-            err_norm,
-            err_prev,
-            accepted,
-            just_rejected,
-            alpha,
-            beta_gain,
-            safety,
-            growth_min,
-            growth_max,
-        );
-
-        if accepted {
-            // Step accepted
-            t += h;
-            y = y8;
-
-            // Store results
-            t_values.push(t);
-            y_values.push(y.clone());
-
-            err_prev = new_err_prev;
-            just_rejected = false;
-            h *= factor;
-
-            step_count += 1;
-            accepted_steps += 1;
-        } else {
-            // Step rejected
-            h *= factor;
-            just_rejected = true;
-            rejected_steps += 1;
-
-            // If step size is too small, return error
-            if h < min_step {
-                return Err(crate::error::IntegrateError::StepSizeTooSmall(format!(
-                    "Step size {h} too small at t {t}"
-                )));
-            }
-        }
-    }
-
-    // Check if integration was successful
-    let success = t >= t_end;
-    let message = if !success {
-        Some(format!(
-            "Maximum number of steps ({}) reached",
-            opts.max_steps
-        ))
-    } else {
-        None
-    };
-
-    // Return the solution
-    Ok(ODEResult {
-        t: t_values,
-        y: y_values,
-        success,
-        message,
-        n_eval: func_evals,
-        n_steps: step_count,
-        n_accepted: accepted_steps,
-        n_rejected: rejected_steps,
-        n_lu: 0,  // No LU decompositions in explicit methods
-        n_jac: 0, // No Jacobian evaluations in explicit methods
-        method: ODEMethod::DOP853,
-    })
+        Ok((y_new, error))
+    })?;
+    trajectory.n_eval = DOP853_STAGES * (trajectory.accepted + trajectory.rejected);
+    Ok(trajectory.into_result(ODEMethod::DOP853, opts.max_steps))
 }
 
 #[cfg(test)]
@@ -1008,8 +565,8 @@ mod tests {
 
     /// Classical fixed-step convergence-order check: setting
     /// `min_step == max_step == h` pins every attempted step to exactly
-    /// `h`, since the `h.min(max_step).max(min_step)` clamp at the top of
-    /// the main loop wins regardless of what the adaptive controller's
+    /// `h`, since these limits
+    /// win regardless of what the adaptive controller's
     /// accept/reject decision would otherwise have chosen. A very loose
     /// tolerance guarantees every fixed-size step is accepted, so this
     /// isolates the raw Butcher tableau's truncation-error order: halving

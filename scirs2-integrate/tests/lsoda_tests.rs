@@ -1,6 +1,6 @@
 use scirs2_core::ndarray::array;
 use scirs2_core::ndarray::ArrayView1;
-use scirs2_integrate::ode::{solve_ivp, ODEMethod, ODEOptions};
+use scirs2_integrate::ode::{solve_ivp, ODEMethod, ODEOptions, ODEResult};
 
 #[test]
 #[allow(dead_code)]
@@ -30,20 +30,15 @@ fn test_lsoda_basic() {
 
     let result = result.expect("Operation failed");
 
-    // Print the message if available
-    if let Some(msg) = &result.message {
-        println!("LSODA info: {msg}");
-    }
-
-    // We don't strictly require success as long as we got a reasonable result
-    // This happens if we reached max_steps but still got a good answer
+    assert!(result.success, "{:?}", result.message);
+    assert_eq!(result.t.last(), Some(&2.0));
 
     // Check accuracy - should be close to exp(-2)
     let exact = (-2.0f64).exp();
     let computed = result.y.last().expect("Operation failed")[0];
     let relative_error = (computed - exact).abs() / exact;
     println!("Computed: {computed}, Exact: {exact}, Relative error: {relative_error}");
-    assert!(relative_error < 2e-2, "Error too large: {relative_error}");
+    assert!(relative_error < 1e-3, "Error too large: {relative_error}");
 }
 
 #[test]
@@ -78,26 +73,23 @@ fn test_lsoda_with_stiffness_change() {
 
     let result = result.expect("Operation failed");
 
-    // Print debug info
-    if let Some(msg) = &result.message {
-        println!("LSODA info: {msg}");
-    }
+    assert!(result.success, "{:?}", result.message);
+    assert!(switches_to_stiff(&result) > 0, "{:?}", result.message);
 
-    // Check if we reached the end of integration
-    if !result.success {
-        println!(
-            "Warning: integration did not complete successfully, took {} steps",
-            result.n_steps
-        );
-    }
+    // From SciPy's Radau method with rtol = 1e-12
+    let y = result.y.last().expect("Operation failed");
+    assert!((y[0] + 1.971206957).abs() < 2e-2, "{y}");
+    assert!((y[1] - 0.068173232).abs() < 2e-2, "{y}");
+}
 
-    // Expect method switching for this problem (may not be exact count due to implementation changes)
-    if let Some(msg) = result.message {
-        assert!(
-            msg.contains("Method switches"),
-            "Expected method switching in result message"
-        );
-    }
+fn switches_to_stiff(result: &ODEResult<f64>) -> usize {
+    result
+        .message
+        .as_deref()
+        .and_then(|message| message.strip_prefix("Method switches: "))
+        .and_then(|rest| rest.split_once(" (non-stiff to stiff)"))
+        .and_then(|(number, _)| number.parse().ok())
+        .expect("the message tells the number of switches")
 }
 
 #[test]
@@ -137,40 +129,14 @@ fn test_lsoda_method_switching() {
 
     let result = result.expect("Operation failed");
 
-    // Print debug info
-    if let Some(msg) = &result.message {
-        println!("LSODA varying stiffness info: {msg}");
-    }
+    assert!(result.success, "{:?}", result.message);
+    assert!(switches_to_stiff(&result) > 0, "{:?}", result.message);
 
-    // We don't strictly require success - the test might reach max_steps
-    // but still produce a reasonable result
-
-    // Should have switched methods at least once from non-stiff to stiff
-    if let Some(msg) = result.message {
-        // Extract the number of non-stiff to stiff switches
-        if let Some(start_idx) = msg.find("Method switches: ") {
-            if let Some(mid_idx) = msg[start_idx..].find(" (non-stiff to stiff), ") {
-                let num_switch_str =
-                    &msg[start_idx + "Method switches: ".len()..start_idx + mid_idx];
-                if let Ok(num_switches) = num_switch_str.parse::<usize>() {
-                    assert!(
-                        num_switches > 0,
-                        "Expected at least one method switch but found {num_switches}"
-                    );
-                    println!("Method switched {num_switches} times");
-                }
-            }
-        }
-    } else {
-        panic!("Result message missing - expected method switching statistics");
-    }
-
-    // Basic accuracy check - value should be very small at t=10
-    // But be more lenient since we may not have fully converged
+    // The exact value is exp(-10 - 1e5 / 3).
     let final_value = result.y.last().expect("Operation failed")[0];
     println!("Final value at t=10: {final_value}");
     assert!(
-        final_value.abs() < 1e-2,
+        final_value.abs() < 1e-5,
         "Final value should be close to zero, got {final_value}"
     );
 }

@@ -235,93 +235,32 @@ fn test_radau_time_dependent_mass_matrix() -> IntegrateResult<()> {
     Ok(())
 }
 
-/// Debug test to understand Radau mass matrix issue
+/// Without a mass matrix, with the identity and with `M = diag(2, 1)`: `M (x, v)' = (v, -x)`
 #[test]
-#[allow(dead_code)]
-fn test_radau_debug() -> IntegrateResult<()> {
-    // Simple test case: 2D oscillator with mass matrix
-    // M·[x', v']^T = [v, -x]^T where M = [2 0; 0 1]
-
+fn test_radau_with_and_without_mass() -> IntegrateResult<()> {
     let f = |_t: f64, y: ArrayView1<f64>| array![y[1], -y[0]];
-    let y0 = array![1.0, 0.0];
-    let t_span = [0.0, 0.1]; // Very short time span
-
-    println!("Testing Radau without mass matrix (should work):");
-    let opts_no_mass = ODEOptions {
-        method: ODEMethod::Radau,
-        rtol: 1e-6,
-        atol: 1e-8,
-        h0: Some(0.01),
-        ..Default::default()
-    };
-
-    match solve_ivp(f, t_span, y0.clone(), Some(opts_no_mass)) {
-        Ok(result) => {
-            println!(
-                "  Success! Final state: {:?}",
-                result.y.last().expect("Operation failed")
-            );
-            println!(
-                "  Steps: {}, Function evals: {}",
-                result.n_steps, result.n_eval
-            );
-        }
-        Err(e) => println!("  Failed: {e:?}"),
+    let end = 0.1_f64;
+    let diagonal = MassMatrix::constant(array![[2.0, 0.0], [0.0, 1.0]]);
+    for (mass_matrix, mass) in [
+        (None, 1.0_f64),
+        (Some(MassMatrix::identity()), 1.0),
+        (Some(diagonal), 2.0),
+    ] {
+        let opts = ODEOptions {
+            method: ODEMethod::Radau,
+            rtol: 1e-6,
+            atol: 1e-8,
+            h0: Some(0.01),
+            mass_matrix,
+            ..Default::default()
+        };
+        let result = solve_ivp(f, [0.0, end], array![1.0, 0.0], Some(opts))?;
+        assert!(result.success, "{:?}", result.message);
+        let y = result.y.last().expect("Operation failed");
+        let omega = mass.sqrt().recip();
+        assert_relative_eq!(y[0], (omega * end).cos(), epsilon = 1e-7);
+        assert_relative_eq!(y[1], -(omega * end).sin() / omega, epsilon = 1e-7);
     }
-
-    println!("\nTesting Radau with identity mass matrix (should work):");
-    let identity_mass = MassMatrix::identity();
-    let opts_identity = ODEOptions {
-        method: ODEMethod::Radau,
-        rtol: 1e-6,
-        atol: 1e-8,
-        h0: Some(0.01),
-        mass_matrix: Some(identity_mass),
-        ..Default::default()
-    };
-
-    match solve_ivp(f, t_span, y0.clone(), Some(opts_identity)) {
-        Ok(result) => {
-            println!(
-                "  Success! Final state: {:?}",
-                result.y.last().expect("Operation failed")
-            );
-            println!(
-                "  Steps: {}, Function evals: {}",
-                result.n_steps, result.n_eval
-            );
-        }
-        Err(e) => println!("  Failed: {e:?}"),
-    }
-
-    println!("\nTesting Radau with non-identity mass matrix (currently fails):");
-    let mut mass_matrix = Array2::<f64>::eye(2);
-    mass_matrix[[0, 0]] = 2.0;
-    let mass = MassMatrix::constant(mass_matrix);
-
-    let opts_mass = ODEOptions {
-        method: ODEMethod::Radau,
-        rtol: 1e-6,
-        atol: 1e-8,
-        h0: Some(0.01),
-        mass_matrix: Some(mass),
-        ..Default::default()
-    };
-
-    match solve_ivp(f, t_span, y0.clone(), Some(opts_mass)) {
-        Ok(result) => {
-            println!(
-                "  Success! Final state: {:?}",
-                result.y.last().expect("Operation failed")
-            );
-            println!(
-                "  Steps: {}, Function evals: {}",
-                result.n_steps, result.n_eval
-            );
-        }
-        Err(e) => println!("  Failed: {e:?}"),
-    }
-
     Ok(())
 }
 

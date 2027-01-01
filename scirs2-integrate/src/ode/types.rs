@@ -30,7 +30,7 @@ pub enum ODEMethod {
     RK23,
     /// Backward Differentiation Formula (BDF) method
     /// Implicit method for stiff equations
-    /// Default is BDF order 2
+    /// Orders 1 to 5, chosen by the solver
     Bdf,
     /// Dormand-Prince method of order 8(5,3)
     /// 8th order method with 5th order error estimate
@@ -44,14 +44,9 @@ pub enum ODEMethod {
     /// Automatically switches between Adams methods (non-stiff) and BDF (stiff)
     /// Efficiently handles problems that change character during integration
     LSODA,
-    /// Enhanced LSODA method with improved stiffness detection and method switching
-    /// Features better Jacobian handling, adaptive order selection, and robust error control
-    /// Provides detailed diagnostics about method switching decisions
+    /// The same method as [`ODEMethod::LSODA`]
     EnhancedLSODA,
-    /// Enhanced BDF method with improved Jacobian handling and error estimation
-    /// Features intelligent Jacobian strategy selection based on problem size
-    /// Supports multiple Newton solver variants and provides better convergence
-    /// Includes specialized handling for banded matrices and adaptive order selection
+    /// The same method as [`ODEMethod::Bdf`]
     EnhancedBDF,
 }
 
@@ -116,6 +111,18 @@ impl<F: IntegrateFloat> Clone for MassMatrix<F> {
 }
 
 impl<F: IntegrateFloat> MassMatrix<F> {
+    /// The mass matrix as a function of `-t`
+    pub(crate) fn mirrored(&self) -> Self {
+        let mut mirrored = self.clone();
+        if let Some(f) = self.time_function.clone() {
+            mirrored.time_function = Some(Arc::new(move |t| f(-t)));
+        }
+        if let Some(f) = self.state_function.clone() {
+            mirrored.state_function = Some(Arc::new(move |t, y| f(-t, y)));
+        }
+        mirrored
+    }
+
     /// Create a new identity mass matrix (standard ODE)
     pub fn identity() -> Self {
         MassMatrix {
@@ -219,9 +226,9 @@ pub struct ODEOptions<F: IntegrateFloat> {
     pub min_step: Option<F>,
     /// Dense output flag - whether to enable dense output
     pub dense_output: bool,
-    /// Maximum order for BDF method (1-5)
+    /// Maximum order of the multistep methods (1-5 for BDF, 1-12 for the Adams methods of LSODA)
     pub max_order: Option<usize>,
-    /// Jacobian matrix (optional, for implicit methods)
+    /// Without effect: a matrix at one point would not help the implicit methods
     pub jac: Option<Array1<F>>,
     /// Whether to use a banded Jacobian matrix
     pub use_banded_jacobian: bool,
@@ -231,7 +238,8 @@ pub struct ODEOptions<F: IntegrateFloat> {
     pub mu: Option<usize>,
     /// Mass matrix for M(t,y)·y' = f(t,y) form (optional)
     pub mass_matrix: Option<MassMatrix<F>>,
-    /// Strategy for Jacobian approximation/computation
+    /// Without effect: the implicit methods use finite differences, by groups of columns for a
+    /// banded matrix, and renew them when Newton's method becomes slow
     pub jacobian_strategy: Option<crate::ode::utils::jacobian::JacobianStrategy>,
 }
 
