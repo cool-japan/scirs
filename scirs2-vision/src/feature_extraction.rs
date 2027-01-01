@@ -223,7 +223,7 @@ fn compute_gradients(image: &Array2<f64>) -> (Array2<f64>, Array2<f64>) {
 /// # Errors
 ///
 /// Returns [`VisionError::InvalidParameter`] when `radius < 1` or
-/// `n_points < 2`.
+/// `n_points` is not from 2 to 32.
 ///
 /// # Example
 ///
@@ -241,9 +241,9 @@ pub fn lbp_features(image: &Array2<f64>, radius: usize, n_points: usize) -> Resu
             "radius must be >= 1".to_string(),
         ));
     }
-    if n_points < 2 {
+    if !(2..=32).contains(&n_points) {
         return Err(VisionError::InvalidParameter(
-            "n_points must be >= 2".to_string(),
+            "n_points must be from 2 to 32".to_string(),
         ));
     }
 
@@ -315,10 +315,10 @@ fn bilinear_sample(image: &Array2<f64>, y: f64, x: f64) -> f64 {
     let fy = y_clamped - y0 as f64;
     let fx = x_clamped - x0 as f64;
 
-    image[[y0, x0]] * (1.0 - fy) * (1.0 - fx)
-        + image[[y0, x1]] * (1.0 - fy) * fx
-        + image[[y1, x0]] * fy * (1.0 - fx)
-        + image[[y1, x1]] * fy * fx
+    // In this form equal values give exactly their value, which the comparisons of LBP need
+    let upper = image[[y0, x0]] + (image[[y0, x1]] - image[[y0, x0]]) * fx;
+    let lower = image[[y1, x0]] + (image[[y1, x1]] - image[[y1, x0]]) * fx;
+    upper + (lower - upper) * fy
 }
 
 /// Count bit transitions in an LBP code (circular).

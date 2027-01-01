@@ -4,10 +4,9 @@
 //! of an image by thresholding the neighborhood of each pixel and considers
 //! the result as a binary number.
 
-use crate::error::Result;
+use crate::error::{Result, VisionError};
 use image::{DynamicImage, GrayImage, ImageBuffer, Luma};
 use scirs2_core::ndarray::Array1;
-use std::collections::HashMap;
 
 /// LBP variant types
 #[derive(Debug, Clone, Copy)]
@@ -126,88 +125,74 @@ fn compute_lbp_original(gray: &GrayImage) -> Result<GrayImage> {
     Ok(lbp_img)
 }
 
+/// The LBP codes of all pixels whose circle lies within the image, as (x, y, code)
+///
+/// Bit i of a code is set if sampling point i is not darker than the pixel.
+fn circular_codes(
+    gray: &GrayImage,
+    radius: f32,
+    points: usize,
+) -> Result<impl Iterator<Item = (u32, u32, u32)> + '_> {
+    if !(radius.is_finite() && radius > 0.0) {
+        return Err(VisionError::InvalidParameter(format!(
+            "LBP radius must be positive, got {radius}"
+        )));
+    }
+    if !(1..=32).contains(&points) {
+        return Err(VisionError::InvalidParameter(format!(
+            "LBP needs 1 to 32 sampling points, got {points}"
+        )));
+    }
+
+    let (width, height) = gray.dimensions();
+    let neighbors = compute_circular_neighbors(radius, points);
+    let border = radius.ceil() as u32;
+    let rows = border..height.saturating_sub(border);
+    let columns = border..width.saturating_sub(border);
+
+    Ok(rows.flat_map(move |y| {
+        let neighbors = neighbors.clone();
+        columns.clone().map(move |x| {
+            let center = f32::from(gray.get_pixel(x, y)[0]);
+            let code = neighbors
+                .iter()
+                .enumerate()
+                .filter(|(_, &(dy, dx))| {
+                    bilinear_interpolate(gray, x as f32 + dx, y as f32 + dy) >= center
+                })
+                .fold(0u32, |code, (i, _)| code | 1 << i);
+            (x, y, code)
+        })
+    }))
+}
+
 /// Compute extended LBP with circular neighborhood
 #[allow(dead_code)]
 fn compute_lbp_extended(gray: &GrayImage, radius: f32, points: usize) -> Result<GrayImage> {
-    let (width, height) = gray.dimensions();
-    let mut lbp_img = ImageBuffer::new(width, height);
-
-    // Compute neighbor positions
-    let neighbors = compute_circular_neighbors(radius, points);
-
-    let border = radius.ceil() as u32;
-
-    for y in border..height - border {
-        for x in border..width - border {
-            let center = gray.get_pixel(x, y)[0];
-            let mut pattern = 0u32;
-
-            // Sample neighbors using bilinear interpolation
-            for (i, &(dy, dx)) in neighbors.iter().enumerate() {
-                let ny = y as f32 + dy;
-                let nx = x as f32 + dx;
-                let neighbor = bilinear_interpolate(gray, nx, ny);
-
-                if neighbor >= center as f32 {
-                    pattern |= 1 << i;
-                }
-            }
-
-            // Map to 8-bit range
-            let value = if points <= 8 {
-                pattern as u8
-            } else {
-                // For more than 8 points, use modulo to fit in u8
-                (pattern % 256) as u8
-            };
-
-            lbp_img.put_pixel(x, y, Luma([value]));
-        }
+    let mut lbp_img = ImageBuffer::new(gray.width(), gray.height());
+    for (x, y, code) in circular_codes(gray, radius, points)? {
+        // For more than 8 points, use modulo to fit in u8
+        lbp_img.put_pixel(x, y, Luma([(code % 256) as u8]));
     }
-
     Ok(lbp_img)
 }
 
 /// Compute uniform LBP (patterns with at most 2 transitions)
 #[allow(dead_code)]
 fn compute_lbp_uniform(gray: &GrayImage, radius: f32, points: usize) -> Result<GrayImage> {
-    let (width, height) = gray.dimensions();
-    let mut lbp_img = ImageBuffer::new(width, height);
-
-    // Compute neighbor positions
-    let neighbors = compute_circular_neighbors(radius, points);
-
-    // Build uniform pattern lookup table
-    let uniform_map = build_uniform_pattern_map(points);
-
-    let border = radius.ceil() as u32;
-
-    for y in border..height - border {
-        for x in border..width - border {
-            let center = gray.get_pixel(x, y)[0];
-            let mut pattern = 0u32;
-
-            // Sample neighbors
-            for (i, &(dy, dx)) in neighbors.iter().enumerate() {
-                let ny = y as f32 + dy;
-                let nx = x as f32 + dx;
-                let neighbor = bilinear_interpolate(gray, nx, ny);
-
-                if neighbor >= center as f32 {
-                    pattern |= 1 << i;
-                }
-            }
-
-            // Map to uniform pattern
-            let value = uniform_map
-                .get(&pattern)
-                .copied()
-                .unwrap_or(points as u8 + 1);
-
-            lbp_img.put_pixel(x, y, Luma([value]));
-        }
+    let mut lbp_img = ImageBuffer::new(gray.width(), gray.height());
+    let codes = circular_codes(gray, radius, points)?;
+    let labels = UniformLabels::new(points);
+    if labels.len() > 256 {
+        return Err(VisionError::InvalidParameter(format!(
+            "uniform LBP with {points} points has {} labels, more than an 8-bit image can hold; \
+             use at most 16 points, or multi_scale_lbp for the histogram",
+            labels.len()
+        )));
     }
-
+    for (x, y, code) in codes {
+        lbp_img.put_pixel(x, y, Luma([labels.label(code) as u8]));
+    }
     Ok(lbp_img)
 }
 
@@ -218,44 +203,12 @@ fn compute_lbp_rotation_invariant(
     radius: f32,
     points: usize,
 ) -> Result<GrayImage> {
-    let (width, height) = gray.dimensions();
-    let mut lbp_img = ImageBuffer::new(width, height);
-
-    // Compute neighbor positions
-    let neighbors = compute_circular_neighbors(radius, points);
-
-    let border = radius.ceil() as u32;
-
-    for y in border..height - border {
-        for x in border..width - border {
-            let center = gray.get_pixel(x, y)[0];
-            let mut pattern = 0u32;
-
-            // Sample neighbors
-            for (i, &(dy, dx)) in neighbors.iter().enumerate() {
-                let ny = y as f32 + dy;
-                let nx = x as f32 + dx;
-                let neighbor = bilinear_interpolate(gray, nx, ny);
-
-                if neighbor >= center as f32 {
-                    pattern |= 1 << i;
-                }
-            }
-
-            // Find minimum rotation
-            let min_pattern = find_min_rotation(pattern, points);
-
-            // Map to 8-bit range
-            let value = if points <= 8 {
-                min_pattern as u8
-            } else {
-                (min_pattern % 256) as u8
-            };
-
-            lbp_img.put_pixel(x, y, Luma([value]));
-        }
+    let mut lbp_img = ImageBuffer::new(gray.width(), gray.height());
+    for (x, y, code) in circular_codes(gray, radius, points)? {
+        // For more than 8 points, use modulo to fit in u8
+        let value = find_min_rotation(code, points) % 256;
+        lbp_img.put_pixel(x, y, Luma([value as u8]));
     }
-
     Ok(lbp_img)
 }
 
@@ -294,26 +247,43 @@ fn bilinear_interpolate(img: &GrayImage, x: f32, y: f32) -> f32 {
     let v01 = img.get_pixel(x0, y1)[0] as f32;
     let v11 = img.get_pixel(x1, y1)[0] as f32;
 
-    let v0 = v00 * (1.0 - fx) + v10 * fx;
-    let v1 = v01 * (1.0 - fx) + v11 * fx;
+    // In this form equal grey values give exactly their value, which the comparison needs
+    let v0 = v00 + (v10 - v00) * fx;
+    let v1 = v01 + (v11 - v01) * fx;
 
-    v0 * (1.0 - fy) + v1 * fy
+    v0 + (v1 - v0) * fy
 }
 
-/// Build uniform pattern lookup table
-#[allow(dead_code)]
-fn build_uniform_pattern_map(points: usize) -> HashMap<u32, u8> {
-    let mut map = HashMap::new();
-    let mut label = 0u8;
+/// Labels of the codes: the uniform patterns by size from 0, then one label for all others
+struct UniformLabels {
+    patterns: Vec<u32>,
+}
 
-    for pattern in 0..(1 << points) {
-        if is_uniform_pattern(pattern, points) {
-            map.insert(pattern, label);
-            label += 1;
+impl UniformLabels {
+    fn new(points: usize) -> Self {
+        // A uniform pattern is a run of ones somewhere on the circle
+        let mut patterns = vec![0, low_bits(points)];
+        for ones in 1..points {
+            patterns.extend((0..points).map(|n| rotate_pattern(low_bits(ones), n, points)));
         }
+        patterns.sort_unstable();
+        Self { patterns }
     }
 
-    map
+    fn len(&self) -> usize {
+        self.patterns.len() + 1
+    }
+
+    fn label(&self, code: u32) -> usize {
+        self.patterns
+            .binary_search(&code)
+            .unwrap_or(self.patterns.len())
+    }
+}
+
+/// The number whose lowest `count` bits are set, for a count from 1 to 32
+fn low_bits(count: usize) -> u32 {
+    u32::MAX >> (32 - count)
 }
 
 /// Check if a pattern is uniform (at most 2 transitions)
@@ -351,8 +321,10 @@ fn find_min_rotation(pattern: u32, points: usize) -> u32 {
 /// Rotate a pattern by n positions
 #[allow(dead_code)]
 fn rotate_pattern(pattern: u32, n: usize, points: usize) -> u32 {
-    let mask = (1 << points) - 1;
-    ((pattern >> n) | (pattern << (points - n))) & mask
+    if n == 0 {
+        return pattern;
+    }
+    ((pattern >> n) | (pattern << (points - n))) & low_bits(points)
 }
 
 /// Compute LBP histogram for texture analysis
@@ -391,26 +363,32 @@ pub fn lbp_histogram(lbp_img: &GrayImage, nbins: usize, normalize: bool) -> Resu
 
 /// Compute multi-scale LBP features
 ///
+/// Each scale contributes the normalized histogram of its uniform patterns: for P points
+/// P(P - 1) + 2 uniform patterns and one bin for all others. Pixels whose circle leaves the
+/// image are not counted.
+///
 /// # Arguments
 ///
 /// * `img` - Input image
-/// * `scales` - List of (radius, points) pairs
+/// * `scales` - List of (radius, points) pairs, with up to 32 points
 ///
 /// # Returns
 ///
 /// * Result containing concatenated histogram features
 #[allow(dead_code)]
 pub fn multi_scale_lbp(img: &DynamicImage, scales: &[(f32, usize)]) -> Result<Array1<f32>> {
+    let gray = img.to_luma8();
     let mut features = Vec::new();
 
     for &(radius, points) in scales {
-        let lbp_img = lbp(img, LBPType::Uniform { radius, points })?;
-
-        // Uniform patterns + 1 non-uniform bin
-        let nbins = points * (points - 1) + 3;
-        let hist = lbp_histogram(&lbp_img, nbins, true)?;
-
-        features.extend(hist.iter());
+        let codes = circular_codes(&gray, radius, points)?;
+        let labels = UniformLabels::new(points);
+        let mut counts = vec![0usize; labels.len()];
+        for (_, _, code) in codes {
+            counts[labels.label(code)] += 1;
+        }
+        let total = counts.iter().sum::<usize>().max(1) as f32;
+        features.extend(counts.iter().map(|&count| count as f32 / total));
     }
 
     Ok(Array1::from_vec(features))
@@ -470,5 +448,84 @@ mod tests {
         let hist = lbp_histogram(&img, 16, true).expect("Operation failed");
         assert_eq!(hist.len(), 16);
         assert!((hist.sum() - 1.0).abs() < 1e-6); // Should sum to 1 when normalized
+    }
+
+    #[test]
+    fn uniform_labels_are_distinct() {
+        for points in [1, 2, 4, 8, 11, 16] {
+            let labels = UniformLabels::new(points);
+            let mut next = 0;
+            for code in 0..1u32 << points {
+                if is_uniform_pattern(code, points) {
+                    assert_eq!(labels.label(code), next, "{code:b} of {points}");
+                    next += 1;
+                } else {
+                    assert_eq!(labels.label(code), labels.len() - 1);
+                }
+            }
+            assert_eq!(labels.len(), next + 1);
+        }
+        assert_eq!(UniformLabels::new(24).len(), 24 * 23 + 3);
+        assert_eq!(UniformLabels::new(32).len(), 32 * 31 + 3);
+    }
+
+    fn texture() -> DynamicImage {
+        DynamicImage::ImageLuma8(GrayImage::from_fn(40, 30, |x, y| {
+            Luma([((x * x * 7 + y * 31 + x * y * 3) % 256) as u8])
+        }))
+    }
+
+    #[test]
+    fn uniform_lbp_with_many_points() {
+        let uniform = |points| {
+            lbp(
+                &texture(),
+                LBPType::Uniform {
+                    radius: 3.0,
+                    points,
+                },
+            )
+        };
+        assert!(uniform(16).is_ok());
+        for points in [0, 17, 24, 32, 33] {
+            assert!(uniform(points).is_err(), "{points} points");
+        }
+
+        let scales = [(1.0, 8), (2.0, 16), (3.0, 24), (3.0, 32)];
+        let features = multi_scale_lbp(&texture(), &scales).expect("multi_scale_lbp");
+        assert_eq!(features.len(), 59 + 243 + 555 + 995);
+        assert!((features.sum() - 4.0).abs() < 1e-4);
+        assert!(features.iter().filter(|&&f| f > 0.0).count() > 20);
+    }
+
+    /// A pixel is not darker than its equal neighbours: every code of an even image is all ones
+    #[test]
+    fn even_image_has_one_pattern() {
+        let img = DynamicImage::ImageLuma8(GrayImage::from_pixel(30, 30, Luma([77])));
+        let features = multi_scale_lbp(&img, &[(3.0, 24)]).expect("multi_scale_lbp");
+        // The last uniform pattern
+        assert_eq!(features[24 * 23 + 1], 1.0);
+    }
+
+    #[test]
+    fn image_smaller_than_the_circle() {
+        let img = DynamicImage::new_luma8(3, 3);
+        for lbptype in [
+            LBPType::Extended {
+                radius: 2.0,
+                points: 8,
+            },
+            LBPType::Uniform {
+                radius: 2.0,
+                points: 8,
+            },
+            LBPType::RotationInvariant {
+                radius: 2.0,
+                points: 32,
+            },
+        ] {
+            let result = lbp(&img, lbptype).expect("lbp");
+            assert!(result.pixels().all(|p| p[0] == 0));
+        }
     }
 }

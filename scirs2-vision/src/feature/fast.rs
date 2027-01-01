@@ -80,8 +80,8 @@ pub fn fast_corners(
     ];
 
     // Process each pixel (skip border pixels)
-    for y in 3..(height - 3) {
-        for x in 3..(width - 3) {
+    for y in 3..height.saturating_sub(3) {
+        for x in 3..width.saturating_sub(3) {
             let center = array[[y, x]];
 
             // Quick rejection test using pixels 0, 4, 8, 12
@@ -243,8 +243,8 @@ fn apply_non_max_suppression(corners: &Array2<f32>, windowsize: usize) -> Array2
     let mut result = Array2::zeros((height, width));
     let radius = windowsize / 2;
 
-    for y in radius..(height - radius) {
-        for x in radius..(width - radius) {
+    for y in radius..height.saturating_sub(radius) {
+        for x in radius..width.saturating_sub(radius) {
             let center_score = corners[[y, x]];
             if center_score == 0.0 {
                 continue;
@@ -403,5 +403,41 @@ mod tests {
 
         // Shouldn't find 10 consecutive darker pixels
         assert!(!check_consecutive_pixels(&pixels, center, threshold, 10));
+    }
+
+    /// Each corner of a square parallel to the axes, and nothing along its sides
+    #[test]
+    fn corners_of_a_square() {
+        let img = GrayImage::from_fn(40, 40, |x, y| {
+            let inside = (12..28).contains(&x) && (12..28).contains(&y);
+            Luma([if inside { 200 } else { 30 }])
+        });
+        let img = DynamicImage::ImageLuma8(img);
+        for n in [9, 10, 11] {
+            let corners = fast_corners(&img, 20.0, n, true).expect("fast_corners");
+            let found: Vec<(u32, u32)> = corners
+                .enumerate_pixels()
+                .filter(|(_, _, pixel)| pixel[0] > 0)
+                .map(|(x, y, _)| (x, y))
+                .collect();
+            for (cx, cy) in [(12u32, 12u32), (27, 12), (12, 27), (27, 27)] {
+                assert!(
+                    found
+                        .iter()
+                        .any(|&(x, y)| x.abs_diff(cx) <= 1 && y.abs_diff(cy) <= 1),
+                    "arc of {n}: no corner at ({cx}, {cy}) in {found:?}"
+                );
+            }
+            for (x, y) in found {
+                let near = |v: u32| v.abs_diff(12).min(v.abs_diff(27)) <= 3;
+                assert!(near(x) && near(y), "arc of {n}: ({x}, {y}) is no corner");
+            }
+        }
+    }
+
+    #[test]
+    fn image_smaller_than_the_circle() {
+        let corners = fast_corners(&DynamicImage::new_luma8(4, 2), 20.0, 9, true);
+        assert_eq!(corners.expect("fast_corners").dimensions(), (4, 2));
     }
 }

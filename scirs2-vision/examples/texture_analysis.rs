@@ -109,7 +109,7 @@ fn compare_regions(img: &DynamicImage) -> Result<(), Box<dyn Error>> {
         )?;
 
         // Compute histogram
-        let hist = lbp_histogram(&lbp_img, 59, true)?; // 58 uniform patterns + 1
+        let hist = lbp_histogram(&lbp_img, 256, true)?; // Labels 0 to 58, one bin each
         let entropy = compute_entropy(&hist);
 
         println!("   {name} - Entropy: {entropy:.4}");

@@ -165,9 +165,12 @@ fn create_pyramid(_image: &Array2<f32>, num_levels: usize, scalefactor: f32) -> 
 }
 
 /// FAST keypoint detection
+///
+/// The threshold is a difference of grey values from 0 to 255, the image has values from 0 to 1.
 #[allow(dead_code)]
 fn detect_fast_keypoints(image: &Array2<f32>, threshold: u8) -> Result<Vec<KeyPoint>> {
     let (height, width) = image.dim();
+    let threshold = f32::from(threshold) / 255.0;
     let mut keypoints = Vec::new();
 
     // FAST detector uses a circle of radius 3 pixels
@@ -195,10 +198,10 @@ fn detect_fast_keypoints(image: &Array2<f32>, threshold: u8) -> Result<Vec<KeyPo
                 let pixel_val = image[[py as usize, px as usize]];
                 let diff = pixel_val - center_val;
 
-                if diff > threshold as f32 {
+                if diff > threshold {
                     consecutive_brighter += 1;
                     consecutive_darker = 0;
-                } else if diff < -(threshold as f32) {
+                } else if diff < -threshold {
                     consecutive_darker += 1;
                     consecutive_brighter = 0;
                 } else {
@@ -461,4 +464,63 @@ fn hamming_distance(desc1: &[u32], desc2: &[u32]) -> u32 {
     }
 
     distance
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{GrayImage, Luma};
+
+    fn rotated_squares(quarter_turns: u32) -> DynamicImage {
+        let size = 100;
+        let mut img = GrayImage::from_fn(size, size, |x, y| {
+            let inside = |cx: u32, cy: u32| x.abs_diff(cx) < 2 && y.abs_diff(cy) < 2;
+            let shade = (x + 2 * y) / 8;
+            Luma([(if inside(45, 50) || inside(62, 38) {
+                150
+            } else {
+                30
+            } + shade) as u8])
+        });
+        for _ in 0..quarter_turns {
+            img = image::imageops::rotate90(&img);
+        }
+        DynamicImage::ImageLuma8(img)
+    }
+
+    /// The threshold counts in grey values: a contrast of 120 is above 20 and below 200
+    #[test]
+    fn fast_threshold_is_a_difference_of_grey_values() {
+        let found = |fast_threshold| {
+            let config = OrbConfig {
+                fast_threshold,
+                num_levels: 1,
+                ..Default::default()
+            };
+            detect_and_compute_orb(&rotated_squares(0), &config)
+                .expect("orb")
+                .len()
+        };
+        assert!(found(20) >= 4);
+        assert_eq!(found(200), 0);
+    }
+
+    #[test]
+    fn descriptors_match_after_a_quarter_turn() {
+        let config = OrbConfig {
+            num_levels: 1,
+            ..Default::default()
+        };
+        let first = detect_and_compute_orb(&rotated_squares(0), &config).expect("orb");
+        let second = detect_and_compute_orb(&rotated_squares(1), &config).expect("orb");
+        assert!(first.len() >= 4);
+        for a in &first {
+            let b = second
+                .iter()
+                .find(|b| (b.keypoint.x, b.keypoint.y) == (99.0 - a.keypoint.y, a.keypoint.x))
+                .expect("turned keypoint");
+            let distance = hamming_distance(&a.descriptor, &b.descriptor);
+            assert!(distance < 20, "distance {distance}");
+        }
+    }
 }

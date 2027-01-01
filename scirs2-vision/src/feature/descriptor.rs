@@ -181,9 +181,9 @@ fn compute_descriptor(
     // For each position in the 16x16 patch around the keypoint
     for i in -8..8 {
         for j in -8..8 {
-            // Rotate the patch coordinate
-            let rotated_i = (cos_angle * i as f32 - sin_angle * j as f32).round() as isize;
-            let rotated_j = (sin_angle * i as f32 + cos_angle * j as f32).round() as isize;
+            // The columns j of the patch run along the orientation of the keypoint
+            let rotated_i = (sin_angle * j as f32 + cos_angle * i as f32).round() as isize;
+            let rotated_j = (cos_angle * j as f32 - sin_angle * i as f32).round() as isize;
 
             // Calculate image coordinates
             let img_y = keypoint.y as isize + rotated_i;
@@ -326,4 +326,50 @@ fn euclidean_distance(vec1: &[f32], vec2: &[f32]) -> f32 {
     }
 
     sum_sq.sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The patch turns with its keypoint: a picture turned by any angle has the same descriptor
+    #[test]
+    fn descriptor_follows_the_rotation_of_the_image() {
+        let descriptor = |angle: f32| {
+            let (sin, cos) = angle.sin_cos();
+            let centre = 30.0;
+            let value = |x: f32, y: f32| {
+                let (x, y) = (x - centre, y - centre);
+                let (u, v) = (cos * x + sin * y, cos * y - sin * x);
+                let blob = |cu: f32, cv: f32, r: f32| {
+                    (-((u - cu).powi(2) + (v - cv).powi(2)) / (2.0 * r * r)).exp()
+                };
+                0.1 * u + blob(4.0, 3.0, 2.0) + 0.6 * blob(-3.0, 5.0, 3.0) - blob(2.0, -5.0, 2.5)
+            };
+            let image = Array2::from_shape_fn((60, 60), |(y, x)| value(x as f32, y as f32));
+            let mut magnitude = Array2::zeros((60, 60));
+            let mut orientation = Array2::zeros((60, 60));
+            for y in 1..59 {
+                for x in 1..59 {
+                    let dx: f32 = image[[y, x + 1]] - image[[y, x - 1]];
+                    let dy: f32 = image[[y + 1, x]] - image[[y - 1, x]];
+                    magnitude[[y, x]] = dx.hypot(dy);
+                    orientation[[y, x]] = dy.atan2(dx);
+                }
+            }
+            let keypoint = KeyPoint {
+                x: centre,
+                y: centre,
+                scale: 1.0,
+                orientation: angle + 0.2,
+                response: 1.0,
+            };
+            compute_descriptor(&image, &magnitude, &orientation, &keypoint).expect("descriptor")
+        };
+        let upright = descriptor(0.0);
+        for angle in [0.5, 1.2, PI / 2.0, 2.0] {
+            let distance = euclidean_distance(&upright, &descriptor(angle));
+            assert!(distance < 0.45, "{angle}: {distance}");
+        }
+    }
 }

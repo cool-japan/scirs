@@ -174,7 +174,9 @@ impl SurfDetector {
         Ok(integral)
     }
 
-    /// Compute box filter response using integral image
+    /// Sum of the pixels in the box of `w` by `h` pixels that starts at (x, y)
+    ///
+    /// Parts of the box beyond the edge of the image count as zero.
     fn box_filter(&self, integral: &Array2<f64>, x: i32, y: i32, w: i32, h: i32) -> f64 {
         let (height, width) = integral.dim();
 
@@ -188,34 +190,28 @@ impl SurfDetector {
         integral[[y2, x2]] + integral[[y1, x1]] - integral[[y1, x2]] - integral[[y2, x1]]
     }
 
-    /// Compute Hessian response at a point using box filters
-    fn hessian_response(&self, integral: &Array2<f64>, x: usize, y: usize, scale: usize) -> f64 {
-        let s = scale as i32;
+    /// Determinant of the Hessian approximated by box filters of side 3 · `lobe`
+    ///
+    /// The weights of every filter sum to zero and the result is divided by the area of the
+    /// filter, so that even areas give zero and the scales can be compared (Bay, Ess,
+    /// Tuytelaars, Van Gool: Speeded-Up Robust Features, 2008, section 3.2).
+    fn hessian_response(&self, integral: &Array2<f64>, x: usize, y: usize, lobe: usize) -> f64 {
+        let l = lobe as i32;
         let x = x as i32;
         let y = y as i32;
+        let side = 3 * l;
+        let area = f64::from(side * side);
 
-        // Box filter sizes based on scale
-        let filter_size = 3 * s;
-        let half_filter = filter_size / 2;
+        let dxx = self.box_filter(integral, x - side / 2, y - (l - 1), side, 2 * l - 1)
+            - 3.0 * self.box_filter(integral, x - l / 2, y - (l - 1), l, 2 * l - 1);
+        let dyy = self.box_filter(integral, x - (l - 1), y - side / 2, 2 * l - 1, side)
+            - 3.0 * self.box_filter(integral, x - (l - 1), y - l / 2, 2 * l - 1, l);
+        let dxy = self.box_filter(integral, x + 1, y + 1, l, l)
+            + self.box_filter(integral, x - l, y - l, l, l)
+            - self.box_filter(integral, x - l, y + 1, l, l)
+            - self.box_filter(integral, x + 1, y - l, l, l);
 
-        // Dxx: second derivative in x direction
-        let dxx = self.box_filter(integral, x - half_filter, y - s, filter_size, 2 * s)
-            - 3.0 * self.box_filter(integral, x - s, y - s, 2 * s, 2 * s);
-
-        // Dyy: second derivative in y direction
-        let dyy = self.box_filter(integral, x - s, y - half_filter, 2 * s, filter_size)
-            - 3.0 * self.box_filter(integral, x - s, y - s, 2 * s, 2 * s);
-
-        // Dxy: cross derivative
-        let dxy1 = self.box_filter(integral, x + 1, y + 1, s, s);
-        let dxy2 = self.box_filter(integral, x - s, y - s, s, s);
-        let dxy3 = self.box_filter(integral, x - s, y + 1, s, s);
-        let dxy4 = self.box_filter(integral, x + 1, y - s, s, s);
-        let dxy = dxy1 + dxy2 - dxy3 - dxy4;
-
-        // Hessian determinant approximation
-
-        dxx * dyy - 0.81 * dxy * dxy
+        (dxx * dyy - 0.81 * dxy * dxy) / (area * area)
     }
 
     /// Detect keypoints across scale space
@@ -225,66 +221,55 @@ impl SurfDetector {
         width: usize,
         height: usize,
     ) -> Result<Vec<SurfKeyPoint>> {
-        let mut all_responses = Vec::new();
-
-        // Build scale space
-        for octave in 0..self.config.num_octaves {
-            for scale_idx in 0..self.config.num_scales {
-                // Scale increases with octave and scale index
-                let scale = self.config.initial_step * (1 << octave) * (scale_idx + 1);
-
-                if scale * 3 >= width.min(height) {
-                    continue;
-                }
-
-                let mut responses = Array2::zeros((height, width));
-
-                // Compute Hessian responses
-                for y in scale * 2..height.saturating_sub(scale * 2) {
-                    for x in scale * 2..width.saturating_sub(scale * 2) {
-                        let response = self.hessian_response(integral, x, y, scale);
-                        responses[[y, x]] = response;
-                    }
-                }
-
-                all_responses.push((octave, scale_idx, scale, responses));
-            }
-        }
-
-        // Find local maxima across space and scale
         let mut keypoints = Vec::new();
 
-        for i in 1..all_responses.len().saturating_sub(1) {
-            let (octave, scale_idx, scale, ref current) = all_responses[i];
-            let (_, _, _, ref prev) = all_responses[i - 1];
-            let (_, _, _, ref next) = all_responses[i + 1];
-
-            for y in scale * 2..height.saturating_sub(scale * 2) {
-                for x in scale * 2..width.saturating_sub(scale * 2) {
-                    let response = current[[y, x]];
-
-                    // Threshold check
-                    if response < self.config.hessian_threshold as f64 {
-                        continue;
+        for octave in 0..self.config.num_octaves {
+            // Filter sides 9, 15, 21, 27 for an initial step of 1, and wider by the octave
+            let levels: Vec<(usize, usize, Array2<f64>)> = (0..self.config.num_scales)
+                .map(|index| self.config.initial_step * (1 << octave) * (index + 1))
+                .map(|scale| (scale, 2 * scale + 1))
+                .take_while(|(_, lobe)| 3 * lobe <= width.min(height))
+                .map(|(scale, lobe)| {
+                    let margin = 3 * lobe / 2;
+                    let mut responses = Array2::zeros((height, width));
+                    for y in margin..height - margin {
+                        for x in margin..width - margin {
+                            responses[[y, x]] = self.hessian_response(integral, x, y, lobe);
+                        }
                     }
+                    (scale, margin, responses)
+                })
+                .collect();
 
-                    // Check if local maximum in 3x3x3 neighborhood
-                    if self.is_local_maximum(response, current, prev, next, x, y) {
+            // Only levels of one octave follow each other in scale
+            for (index, window) in levels.windows(3).enumerate() {
+                let (_, _, prev) = &window[0];
+                let (scale, _, current) = &window[1];
+                let (_, margin, next) = &window[2];
+                let margin = margin + 1;
+
+                for y in margin..height.saturating_sub(margin) {
+                    for x in margin..width.saturating_sub(margin) {
+                        let response = current[[y, x]];
+                        if response <= 0.0
+                            || response < f64::from(self.config.hessian_threshold)
+                            || !self.is_local_maximum(response, current, prev, next, x, y)
+                        {
+                            continue;
+                        }
                         let orientation = if self.config.upright {
                             0.0
                         } else {
-                            self.compute_orientation(integral, x, y, scale)
-                                .unwrap_or(0.0)
+                            self.compute_orientation(integral, x, y, *scale)
                         };
-
                         keypoints.push(SurfKeyPoint {
                             x: x as f32,
                             y: y as f32,
-                            scale: scale as f32,
+                            scale: *scale as f32,
                             orientation,
                             response: response as f32,
                             octave,
-                            scale_index: scale_idx,
+                            scale_index: index + 1,
                         });
                     }
                 }
@@ -304,208 +289,134 @@ impl SurfDetector {
         x: usize,
         y: usize,
     ) -> bool {
-        // Check current scale level
-        for dy in 0..3 {
-            let ny = y + dy - 1;
-            for dx in 0..3 {
-                let nx = x + dx - 1;
-                if (dx != 1 || dy != 1) && current[[ny, nx]] >= value {
+        for ny in y - 1..=y + 1 {
+            for nx in x - 1..=x + 1 {
+                // Of equal neighbours, as box filters give them on artificial images, the
+                // first one counts
+                let here = current[[ny, nx]];
+                if here > value
+                    || (here == value && (ny, nx) < (y, x))
+                    || prev[[ny, nx]] >= value
+                    || next[[ny, nx]] > value
+                {
                     return false;
                 }
             }
         }
-
-        // Check previous scale level
-        for dy in 0..3 {
-            let ny = y + dy - 1;
-            for dx in 0..3 {
-                let nx = x + dx - 1;
-                if prev[[ny, nx]] >= value {
-                    return false;
-                }
-            }
-        }
-
-        // Check next scale level
-        for dy in 0..3 {
-            let ny = y + dy - 1;
-            for dx in 0..3 {
-                let nx = x + dx - 1;
-                if next[[ny, nx]] >= value {
-                    return false;
-                }
-            }
-        }
-
         true
     }
 
     /// Compute dominant orientation for a keypoint
-    fn compute_orientation(
-        &self,
-        integral: &Array2<f64>,
-        x: usize,
-        y: usize,
-        scale: usize,
-    ) -> Result<f32> {
-        let radius = (scale * 6).min(integral.dim().0.min(integral.dim().1) / 4);
-
-        // Haar wavelet responses in circular region
-        const NUM_BINS: usize = 36;
-        let mut histogram = [0.0f32; NUM_BINS];
-
-        for dy in 0..radius * 2 {
-            let py = y + dy - radius;
-            for dx in 0..radius * 2 {
-                let px = x + dx - radius;
-
-                // Check if within circular region
-                let dist_sq =
-                    (dx as i32 - radius as i32).pow(2) + (dy as i32 - radius as i32).pow(2);
-                if dist_sq > (radius as i32).pow(2) {
+    ///
+    /// The wavelet responses within 6 scales of the keypoint are summed over a window of 60
+    /// degrees that turns around the keypoint; the longest sum gives the direction.
+    fn compute_orientation(&self, integral: &Array2<f64>, x: usize, y: usize, scale: usize) -> f32 {
+        let step = scale as i32;
+        let mut responses = Vec::new();
+        for v in -6..=6i32 {
+            for u in -6..=6i32 {
+                let distance_sq = u * u + v * v;
+                if distance_sq > 36 {
                     continue;
                 }
-
-                // Compute Haar wavelets
-                let dx_response = self.haar_x(integral, px, py, scale);
-                let dy_response = self.haar_y(integral, px, py, scale);
-
-                // Compute angle and magnitude
-                let angle = (dy_response as f32).atan2(dx_response as f32);
-                let magnitude = (dx_response.powi(2) + dy_response.powi(2)).sqrt() as f32;
-
-                // Add to histogram
-                let bin = (((angle + PI) / (2.0 * PI) * NUM_BINS as f32) as usize) % NUM_BINS;
-                histogram[bin] += magnitude;
+                let (px, py) = (x as i32 + u * step, y as i32 + v * step);
+                if let Some((dx, dy)) = self.haar(integral, px, py, scale) {
+                    // Gaussian with a standard deviation of 2 scales
+                    let weight = (-f64::from(distance_sq) / 8.0).exp();
+                    responses.push((dy.atan2(dx), weight * dx, weight * dy));
+                }
             }
         }
 
-        // Find dominant orientation
-        let max_bin = histogram
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(idx, _)| idx)
-            .ok_or(VisionError::OperationError(
-                "Failed to find dominant orientation".to_string(),
-            ))?;
-
-        let orientation = (max_bin as f32 / NUM_BINS as f32) * 2.0 * PI - PI;
-        Ok(orientation)
+        const WINDOW: f64 = std::f64::consts::FRAC_PI_3;
+        let mut longest = (0.0f64, 0.0f64, 0.0f64);
+        for &(start, _, _) in &responses {
+            let (sum_x, sum_y) = responses
+                .iter()
+                .filter(|(angle, _, _)| {
+                    (angle - start).rem_euclid(2.0 * std::f64::consts::PI) < WINDOW
+                })
+                .fold((0.0, 0.0), |(sx, sy), &(_, dx, dy)| (sx + dx, sy + dy));
+            let length = sum_x.hypot(sum_y);
+            if length > longest.0 {
+                longest = (length, sum_x, sum_y);
+            }
+        }
+        longest.2.atan2(longest.1) as f32
     }
 
-    /// Compute Haar wavelet response in x direction
-    fn haar_x(&self, integral: &Array2<f64>, x: usize, y: usize, scale: usize) -> f64 {
+    /// Haar wavelet responses in x and y direction, centred on a pixel
+    ///
+    /// `None` where the wavelet leaves the image: its missing part would look like an edge.
+    fn haar(&self, integral: &Array2<f64>, x: i32, y: i32, scale: usize) -> Option<(f64, f64)> {
         let s = scale as i32;
-        let x = x as i32;
-        let y = y as i32;
-
-        let left = self.box_filter(integral, x - s, y - s, s, 2 * s);
-        let right = self.box_filter(integral, x, y - s, s, 2 * s);
-
-        right - left
-    }
-
-    /// Compute Haar wavelet response in y direction
-    fn haar_y(&self, integral: &Array2<f64>, x: usize, y: usize, scale: usize) -> f64 {
-        let s = scale as i32;
-        let x = x as i32;
-        let y = y as i32;
-
-        let top = self.box_filter(integral, x - s, y - s, 2 * s, s);
-        let bottom = self.box_filter(integral, x - s, y, 2 * s, s);
-
-        bottom - top
+        let (rows, cols) = integral.dim();
+        if x < s || y < s || x + s + 1 >= cols as i32 || y + s + 1 >= rows as i32 {
+            return None;
+        }
+        let side = 2 * s + 1;
+        let dx = self.box_filter(integral, x + 1, y - s, s, side)
+            - self.box_filter(integral, x - s, y - s, s, side);
+        let dy = self.box_filter(integral, x - s, y + 1, side, s)
+            - self.box_filter(integral, x - s, y - s, side, s);
+        Some((dx, dy))
     }
 
     /// Compute SURF descriptor for a keypoint
+    ///
+    /// The square of 20 scales around the keypoint is turned to its orientation and has 4x4
+    /// cells of 5x5 samples each.
     fn compute_descriptor(&self, integral: &Array2<f64>, kp: &SurfKeyPoint) -> Result<Vec<f32>> {
-        let scale = kp.scale as usize;
-        let x = kp.x as usize;
-        let y = kp.y as usize;
+        const CELLS: usize = 4;
+        const SAMPLES: usize = 5;
 
-        let descriptor_size = if self.config.extended { 128 } else { 64 };
-        let mut descriptor = vec![0.0f32; descriptor_size];
+        let scale = (kp.scale.round() as usize).max(1);
+        let per_cell = if self.config.extended { 8 } else { 4 };
+        let mut descriptor = vec![0.0f64; CELLS * CELLS * per_cell];
+        let (sin_theta, cos_theta) = f64::from(kp.orientation).sin_cos();
 
-        // Rotation matrix for orientation normalization
-        let cos_theta = kp.orientation.cos();
-        let sin_theta = kp.orientation.sin();
+        // Distance of a sample from the keypoint along an axis of the turned square, in scales
+        let offset = |k: usize| k as f64 - (CELLS * SAMPLES - 1) as f64 / 2.0;
 
-        // Sample region around keypoint
-        let region_size = 20 * scale;
-        let sub_region_size = region_size / 4;
+        for i in 0..CELLS * SAMPLES {
+            for j in 0..CELLS * SAMPLES {
+                let (u, v) = (offset(i), offset(j));
+                let s = scale as f64;
+                let px = f64::from(kp.x) + s * (cos_theta * u - sin_theta * v);
+                let py = f64::from(kp.y) + s * (sin_theta * u + cos_theta * v);
+                let Some((gx, gy)) =
+                    self.haar(integral, px.round() as i32, py.round() as i32, scale)
+                else {
+                    continue;
+                };
 
-        for i in 0..4 {
-            for j in 0..4 {
-                let mut dx_sum = 0.0f32;
-                let mut dy_sum = 0.0f32;
-                let mut abs_dx_sum = 0.0f32;
-                let mut abs_dy_sum = 0.0f32;
+                // Gaussian with a standard deviation of 3.3 scales
+                let weight = (-(u * u + v * v) / (2.0 * 3.3 * 3.3)).exp();
+                let dx = weight * (cos_theta * gx + sin_theta * gy);
+                let dy = weight * (cos_theta * gy - sin_theta * gx);
 
-                // Sample within sub-region
-                for sy in 0..5 {
-                    for sx in 0..5 {
-                        let sample_x = x as i32
-                            + ((i * sub_region_size + sx * sub_region_size / 5) as i32
-                                - region_size as i32 / 2);
-                        let sample_y = y as i32
-                            + ((j * sub_region_size + sy * sub_region_size / 5) as i32
-                                - region_size as i32 / 2);
-
-                        if sample_x < 0 || sample_y < 0 {
-                            continue;
-                        }
-
-                        // Rotate coordinates
-                        let rx = ((sample_x - x as i32) as f32 * cos_theta
-                            + (sample_y - y as i32) as f32 * sin_theta)
-                            as usize;
-                        let ry = (-(sample_x - x as i32) as f32 * sin_theta
-                            + (sample_y - y as i32) as f32 * cos_theta)
-                            as usize;
-
-                        if rx >= integral.dim().1 || ry >= integral.dim().0 {
-                            continue;
-                        }
-
-                        // Compute Haar wavelets
-                        let dx = self.haar_x(integral, rx, ry, scale) as f32;
-                        let dy = self.haar_y(integral, rx, ry, scale) as f32;
-
-                        dx_sum += dx;
-                        dy_sum += dy;
-                        abs_dx_sum += dx.abs();
-                        abs_dy_sum += dy.abs();
-                    }
-                }
-
-                // Store in descriptor
-                let idx = (i * 4 + j) * 4;
-                descriptor[idx] = dx_sum;
-                descriptor[idx + 1] = dy_sum;
-                descriptor[idx + 2] = abs_dx_sum;
-                descriptor[idx + 3] = abs_dy_sum;
-
-                // For extended descriptor, add second-order statistics
-                if self.config.extended && descriptor_size == 128 {
-                    let ext_idx = 64 + idx;
-                    descriptor[ext_idx] = dx_sum;
-                    descriptor[ext_idx + 1] = dy_sum;
-                    descriptor[ext_idx + 2] = abs_dx_sum;
-                    descriptor[ext_idx + 3] = abs_dy_sum;
+                let start = (i / SAMPLES * CELLS + j / SAMPLES) * per_cell;
+                let cell = &mut descriptor[start..start + per_cell];
+                if self.config.extended {
+                    // The sums over dx are split by the sign of dy and the other way round
+                    let by_dy = if dy < 0.0 { 0 } else { 2 };
+                    let by_dx = if dx < 0.0 { 4 } else { 6 };
+                    cell[by_dy] += dx;
+                    cell[by_dy + 1] += dx.abs();
+                    cell[by_dx] += dy;
+                    cell[by_dx + 1] += dy.abs();
+                } else {
+                    cell[0] += dx;
+                    cell[1] += dy;
+                    cell[2] += dx.abs();
+                    cell[3] += dy.abs();
                 }
             }
         }
 
-        // Normalize descriptor
-        let norm: f32 = descriptor.iter().map(|x| x * x).sum::<f32>().sqrt();
-        if norm > 0.0 {
-            for val in &mut descriptor {
-                *val /= norm;
-            }
-        }
-
-        Ok(descriptor)
+        let norm = descriptor.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let factor = if norm > 0.0 { 1.0 / norm } else { 0.0 };
+        Ok(descriptor.iter().map(|v| (v * factor) as f32).collect())
     }
 }
 
@@ -655,6 +566,131 @@ mod tests {
         if let Ok(kps) = keypoints {
             for kp in kps {
                 assert_eq!(kp.orientation, 0.0);
+            }
+        }
+    }
+
+    /// Bright square of side `side` on a dark ground
+    fn square(size: u32, left: u32, top: u32, side: u32) -> DynamicImage {
+        DynamicImage::ImageLuma8(GrayImage::from_fn(size, size, |x, y| {
+            let inside = (left..left + side).contains(&x) && (top..top + side).contains(&y);
+            image::Luma([if inside { 200 } else { 30 }])
+        }))
+    }
+
+    #[test]
+    fn even_image_has_no_keypoints() {
+        let img = DynamicImage::ImageLuma8(GrayImage::from_pixel(80, 80, image::Luma([180])));
+        let config = SurfConfig {
+            hessian_threshold: 0.0,
+            ..Default::default()
+        };
+        assert!(detect_surf(&img, &config).expect("detect_surf").is_empty());
+    }
+
+    #[test]
+    fn square_is_found_at_its_centre() {
+        let config = SurfConfig {
+            initial_step: 1,
+            ..Default::default()
+        };
+        let keypoints = detect_surf(&square(80, 30, 40, 7), &config).expect("detect_surf");
+        let best = keypoints
+            .iter()
+            .max_by(|a, b| a.response.total_cmp(&b.response))
+            .expect("keypoint");
+        assert!((best.x - 33.0).abs() <= 1.0 && (best.y - 43.0).abs() <= 1.0);
+    }
+
+    /// Wavelets around these keypoints reach beyond every edge of the image
+    #[test]
+    fn keypoints_near_the_edge() {
+        for initial_step in [1, 2] {
+            for (left, top) in [(10, 10), (43, 10), (10, 43), (43, 43), (26, 10)] {
+                for extended in [false, true] {
+                    let config = SurfConfig {
+                        initial_step,
+                        extended,
+                        hessian_threshold: 1.0,
+                        ..Default::default()
+                    };
+                    let step = initial_step as u32;
+                    let img = square(60 * step, left * step, top * step, 7 * step);
+                    let found = detect_and_compute_surf(&img, &config).expect("surf");
+                    assert!(!found.is_empty(), "step {initial_step} at {left}, {top}");
+                    for surf in found {
+                        let norm: f32 = surf.vector.iter().map(|v| v * v).sum();
+                        assert!((norm - 1.0).abs() < 1e-4);
+                    }
+                }
+            }
+        }
+        // Keypoints given by the caller may lie on the edge itself
+        let detector = SurfDetector::default();
+        for (x, y) in [(0.0, 0.0), (59.0, 0.0), (0.0, 59.0), (59.0, 59.0)] {
+            let keypoint = SurfKeyPoint {
+                x,
+                y,
+                scale: 2.0,
+                orientation: 0.7,
+                response: 1.0,
+                octave: 0,
+                scale_index: 1,
+            };
+            let found = detector
+                .compute(&square(60, 20, 20, 9), &[keypoint])
+                .expect("compute");
+            assert!(found[0].vector.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    /// The image turned by 90 degrees has the same keypoints with the same descriptors
+    #[test]
+    fn descriptors_follow_the_rotation_of_the_image() {
+        let size = 90u32;
+        let value = |x: u32, y: u32| {
+            let (x, y) = (f64::from(x), f64::from(y));
+            let blob = |cx: f64, cy: f64, r: f64, h: f64| {
+                h * (-((x - cx).powi(2) + (y - cy).powi(2)) / (2.0 * r * r)).exp()
+            };
+            (40.0
+                + blob(40.0, 44.0, 4.0, 120.0)
+                + blob(55.0, 40.0, 6.0, 60.0)
+                + blob(44.0, 62.0, 5.0, 45.0)) as u8
+        };
+        let img = GrayImage::from_fn(size, size, |x, y| image::Luma([value(x, y)]));
+        let turned = GrayImage::from_fn(size, size, |x, y| *img.get_pixel(y, size - 1 - x));
+        for extended in [false, true] {
+            let config = SurfConfig {
+                extended,
+                initial_step: 1,
+                ..Default::default()
+            };
+            let compute = |img: &GrayImage| {
+                detect_and_compute_surf(&DynamicImage::ImageLuma8(img.clone()), &config)
+                    .expect("surf")
+            };
+            let (first, second) = (compute(&img), compute(&turned));
+            assert!(!first.is_empty());
+            assert_eq!(first.len(), second.len());
+            for a in &first {
+                let position = (size as f32 - 1.0 - a.keypoint.y, a.keypoint.x);
+                let b = second
+                    .iter()
+                    .find(|b| {
+                        (b.keypoint.x, b.keypoint.y) == position
+                            && b.keypoint.scale == a.keypoint.scale
+                    })
+                    .expect("turned keypoint");
+                let turn = b.keypoint.orientation - a.keypoint.orientation;
+                assert!((turn.cos()).abs() < 1e-4 && turn.sin() > 0.0, "turn {turn}");
+                let distance: f32 = a
+                    .vector
+                    .iter()
+                    .zip(&b.vector)
+                    .map(|(p, q)| (p - q).powi(2))
+                    .sum();
+                assert!(distance.sqrt() < 0.05, "distance {}", distance.sqrt());
             }
         }
     }

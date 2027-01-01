@@ -79,7 +79,8 @@ pub fn threshold_binary(img: &DynamicImage, threshold: f32) -> Result<GrayImage>
 ///
 /// # Returns
 ///
-/// * Result containing a binary image and the computed threshold
+/// * Result containing a binary image and the computed threshold: the brightest grey value of
+///   the background, divided by 255. Pixels brighter than the threshold are white.
 #[allow(dead_code)]
 pub fn otsu_threshold(img: &DynamicImage) -> Result<(GrayImage, f32)> {
     let gray = img.to_luma8();
@@ -93,7 +94,7 @@ pub fn otsu_threshold(img: &DynamicImage) -> Result<(GrayImage, f32)> {
     }
 
     // Calculate running sum and weighted sum
-    let mut sum = 0;
+    let mut sum = 0usize;
     for (i, &count) in histogram.iter().enumerate() {
         sum += i * count;
     }
@@ -119,12 +120,12 @@ pub fn otsu_threshold(img: &DynamicImage) -> Result<(GrayImage, f32)> {
         sum_background += i * histogram[i];
 
         // Calculate means
-        let mean_background = sum_background as f32 / weight_background as f32;
-        let mean_foreground = (sum - sum_background) as f32 / weight_foreground as f32;
+        let mean_background = sum_background as f64 / weight_background as f64;
+        let mean_foreground = (sum - sum_background) as f64 / weight_foreground as f64;
 
         // Calculate between-class variance
-        let variance = weight_background as f32
-            * weight_foreground as f32
+        let variance = weight_background as f64
+            * weight_foreground as f64
             * (mean_background - mean_foreground).powi(2);
 
         // Update threshold if variance is higher
@@ -135,10 +136,12 @@ pub fn otsu_threshold(img: &DynamicImage) -> Result<(GrayImage, f32)> {
     }
 
     // Create binary image using the computed threshold
-    let threshold_f32 = threshold as f32 / 255.0;
-    let binary = threshold_binary(img, threshold_f32)?;
+    let binary = ImageBuffer::from_fn(width, height, |x, y| {
+        let object = usize::from(gray.get_pixel(x, y)[0]) > threshold;
+        Luma([if object { 255 } else { 0 }])
+    });
 
-    Ok((binary, threshold_f32))
+    Ok((binary, threshold as f32 / 255.0))
 }
 
 /// Apply adaptive thresholding
@@ -359,5 +362,25 @@ fn union(labels: &mut [u16], x: u16, y: u16) {
         labels[root_y as usize] = root_x;
     } else {
         labels[root_x as usize] = root_y;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn otsu_image_shows_the_objects_only() {
+        let object = |x: u32, y: u32| {
+            ((5..15).contains(&x) && (5..15).contains(&y))
+                || ((25..33).contains(&x) && (20..30).contains(&y))
+        };
+        let img = GrayImage::from_fn(40, 40, |x, y| Luma([if object(x, y) { 200 } else { 30 }]));
+        let (binary, threshold) =
+            otsu_threshold(&DynamicImage::ImageLuma8(img)).expect("otsu_threshold");
+        for (x, y, pixel) in binary.enumerate_pixels() {
+            assert_eq!(pixel[0] == 255, object(x, y), "({x}, {y})");
+        }
+        assert!((threshold - 30.0 / 255.0).abs() < 1e-6);
     }
 }
