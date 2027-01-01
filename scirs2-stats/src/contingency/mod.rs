@@ -4,6 +4,7 @@
 //! following SciPy's `stats.contingency` module.
 
 use crate::error::{StatsError, StatsResult};
+use crate::rank_tests::chi2_p_value;
 use scirs2_core::ndarray::{Array2, ArrayView2, Axis};
 use scirs2_core::numeric::Float;
 
@@ -12,8 +13,10 @@ use scirs2_core::numeric::Float;
 /// # Arguments
 ///
 /// * `observed` - Contingency table in the form of a 2D array
-/// * `correction` - If true, apply Yates' correction for continuity
-/// * `lambda_` - Optional parameter for log-likelihood ratio (use "log-likelihood" for G-test)
+/// * `correction` - If true, apply Yates' correction for continuity. It is defined
+///   for 2x2 tables only and has no effect on larger ones.
+/// * `lambda_` - `None` for Pearson's statistic, `Some("log-likelihood")` for the
+///   G-test statistic
 ///
 /// # Returns
 ///
@@ -95,54 +98,50 @@ where
         }
     }
 
-    // Calculate the chi-square statistic
+    // Yates' correction moves the observed counts of a 2x2 table towards the
+    // expected ones, by at most 1/2 and never past them. It therefore applies
+    // to every statistic of the power-divergence family.
+    let half = F::from(0.5).expect("Failed to convert constant to float");
+    let yates = correction && nrows == 2 && ncols == 2;
+    let corrected = |obs: F, exp: F| {
+        if yates {
+            obs + (exp - obs).max(-half).min(half)
+        } else {
+            obs
+        }
+    };
+
+    if observed.iter().any(|&obs| !(obs >= F::zero())) {
+        return Err(StatsError::InvalidArgument(
+            "All observed frequencies must be non-negative".to_string(),
+        ));
+    }
+
     let mut chi2 = F::zero();
-
-    if let Some(lambda_str) = lambda_ {
+    match lambda_ {
         // G-test statistic
-        if lambda_str == "log-likelihood" {
-            for i in 0..nrows {
-                for j in 0..ncols {
-                    let obs = observed[[i, j]];
-                    let exp = expected[[i, j]];
-
-                    if obs > F::zero() {
-                        chi2 = chi2 + obs * (obs / exp).ln();
-                    }
+        Some("log-likelihood") => {
+            for (&obs, &exp) in observed.iter().zip(expected.iter()) {
+                let obs = corrected(obs, exp);
+                if obs > F::zero() {
+                    chi2 = chi2 + obs * (obs / exp).ln();
                 }
             }
-            chi2 = chi2 * F::from(2.0).expect("Failed to convert constant to float");
-        } else {
+            chi2 = (chi2 + chi2).max(F::zero());
+        }
+        Some(other) => {
             return Err(StatsError::InvalidArgument(format!(
-                "lambda_ must be \"log-likelihood\" or None, got {:?}",
-                lambda_str
+                "lambda_ must be \"log-likelihood\" or None, got {other:?}"
             )));
         }
-    } else {
         // Regular chi-square statistic
-        for i in 0..nrows {
-            for j in 0..ncols {
-                let obs = observed[[i, j]];
-                let exp = expected[[i, j]];
-
+        None => {
+            for (&obs, &exp) in observed.iter().zip(expected.iter()) {
+                // An expected count of zero means an empty row or column, whose
+                // observed counts are zero as well.
                 if exp > F::zero() {
-                    let mut diff = obs - exp;
-
-                    // Apply Yates' correction if requested and it's a 2x2 table
-                    if correction && nrows == 2 && ncols == 2 {
-                        diff = (diff.abs()
-                            - F::from(0.5).expect("Failed to convert constant to float"))
-                        .max(F::zero())
-                            * diff.signum();
-                    }
-
+                    let diff = corrected(obs, exp) - exp;
                     chi2 = chi2 + diff * diff / exp;
-                } else if obs > F::zero() {
-                    // If expected is zero but observed is not, return infinity
-                    return Err(StatsError::InvalidArgument(
-                        "Expected frequency is zero while observed frequency is non-zero"
-                            .to_string(),
-                    ));
                 }
             }
         }
@@ -151,15 +150,7 @@ where
     // Calculate degrees of freedom
     let dof = (nrows - 1) * (ncols - 1);
 
-    // Calculate p-value using the chi-square distribution
-    let p_value = match crate::distributions::chi2(
-        F::from(dof).expect("Failed to convert to float"),
-        F::zero(),
-        F::one(),
-    ) {
-        Ok(dist) => F::one() - dist.cdf(chi2),
-        Err(_) => F::zero(), // This should never happen with valid parameters
-    };
+    let p_value = chi2_p_value(chi2, dof);
 
     Ok((chi2, p_value, dof, expected))
 }

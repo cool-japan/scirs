@@ -3,8 +3,8 @@
 //! This module provides functions for performing chi-square tests
 //! for categorical data analysis.
 
-use crate::distributions::chi2;
 use crate::error::{StatsError, StatsResult};
+use crate::rank_tests::chi2_p_value;
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 use scirs2_core::numeric::{Float, NumCast, PrimInt};
 use std::fmt::Debug;
@@ -126,12 +126,7 @@ where
     let df = observed.len() - 1;
 
     // Calculate p-value from chi-square distribution
-    let chi2_dist = chi2(
-        F::from(df).expect("Failed to convert to float"),
-        F::zero(),
-        F::one(),
-    )?;
-    let p_value = F::one() - chi2_dist.cdf(chi2_stat);
+    let p_value = chi2_p_value(chi2_stat, df);
 
     // Create and return result
     Ok(ChiSquareResult {
@@ -253,12 +248,7 @@ where
     let df = (rows - 1) * (cols - 1);
 
     // Calculate p-value from chi-square distribution
-    let chi2_dist = chi2(
-        F::from(df).expect("Failed to convert to float"),
-        F::zero(),
-        F::one(),
-    )?;
-    let p_value = F::one() - chi2_dist.cdf(chi2_stat);
+    let p_value = chi2_p_value(chi2_stat, df);
 
     // Create and return result
     Ok(ChiSquareResult {
@@ -374,12 +364,7 @@ where
     let df = 1;
 
     // Calculate p-value from chi-square distribution
-    let chi2_dist = chi2(
-        F::from(df).expect("Failed to convert to float"),
-        F::zero(),
-        F::one(),
-    )?;
-    let p_value = F::one() - chi2_dist.cdf(chi2_stat);
+    let p_value = chi2_p_value(chi2_stat, df);
 
     // Create and return result
     Ok(ChiSquareResult {
