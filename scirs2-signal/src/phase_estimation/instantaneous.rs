@@ -7,73 +7,16 @@ use super::types::InstantaneousFreq;
 
 // ─── Radix-2 FFT (internal, no external dependency) ──────────────────────────
 
-/// Bit-reversal permutation for FFT.
-fn bit_reverse_permute(data: &mut [(f64, f64)]) {
-    let n = data.len();
-    let bits = (n as f64).log2() as usize;
-    for i in 0..n {
-        let j = reverse_bits(i, bits);
-        if i < j {
-            data.swap(i, j);
-        }
-    }
-}
-
-fn reverse_bits(mut x: usize, bits: usize) -> usize {
-    let mut result = 0usize;
-    for _ in 0..bits {
-        result = (result << 1) | (x & 1);
-        x >>= 1;
-    }
-    result
-}
-
-/// In-place Cooley-Tukey radix-2 DIT FFT on complex data (power-of-2 length).
-/// `inverse` flag controls sign of the twiddle exponent; caller must scale by 1/N for IFFT.
-fn fft_inplace(data: &mut [(f64, f64)], inverse: bool) {
-    let n = data.len();
-    debug_assert!(n.is_power_of_two());
-    bit_reverse_permute(data);
-
-    let mut len = 2usize;
-    while len <= n {
-        let half = len / 2;
-        let sign = if inverse { 1.0 } else { -1.0 };
-        let angle_unit = sign * PI / half as f64;
-        for i in (0..n).step_by(len) {
-            for k in 0..half {
-                let theta = angle_unit * k as f64;
-                let (wre, wim) = (theta.cos(), theta.sin());
-                let (ure, uim) = data[i + k];
-                let (vre, vim) = data[i + k + half];
-                let twid_re = wre * vre - wim * vim;
-                let twid_im = wre * vim + wim * vre;
-                data[i + k] = (ure + twid_re, uim + twid_im);
-                data[i + k + half] = (ure - twid_re, uim - twid_im);
-            }
-        }
-        len *= 2;
-    }
-}
-
-/// Next power of two ≥ n.
-fn next_pow2(n: usize) -> usize {
-    if n <= 1 {
-        1
-    } else {
-        1 << (usize::BITS - (n - 1).leading_zeros()) as usize
-    }
-}
-
 // ─── Hilbert transform ────────────────────────────────────────────────────────
 
 /// Compute the analytic signal imaginary part (Hilbert transform) of `signal`.
 ///
 /// The algorithm:
-/// 1. Zero-pad to the next power of two.
-/// 2. Forward FFT.
-/// 3. Set negative-frequency bins to zero; double positive-frequency bins.
-/// 4. Inverse FFT → imaginary part is the Hilbert transform.
+/// 1. Forward FFT of the length of the signal.
+/// 2. Set negative-frequency bins to zero; double positive-frequency bins.
+/// 3. Inverse FFT → imaginary part is the Hilbert transform.
+///
+/// The values are NaN if the FFT fails.
 ///
 /// Returns a `Vec<f64>` of the same length as `signal`.
 pub fn hilbert_transform(signal: &[f64]) -> Vec<f64> {
@@ -82,37 +25,21 @@ pub fn hilbert_transform(signal: &[f64]) -> Vec<f64> {
         return Vec::new();
     }
 
-    let n_fft = next_pow2(n);
-
-    // Build complex input, zero-padded.
-    let mut buf: Vec<(f64, f64)> = (0..n_fft)
-        .map(|i| if i < n { (signal[i], 0.0) } else { (0.0, 0.0) })
-        .collect();
-
-    fft_inplace(&mut buf, false);
-
-    // Apply Hilbert weighting in frequency domain.
-    // DC (k=0) and Nyquist (k=N/2 for even N): weight = 1.
-    // Positive freqs (k=1..N/2-1): weight = 2.
-    // Negative freqs (k=N/2+1..N-1): weight = 0.
-    let n_half = n_fft / 2;
-    // k=0 DC: unchanged.
-    // k=1..n_half-1: double.
-    for k in 1..n_half {
-        buf[k] = (buf[k].0 * 2.0, buf[k].1 * 2.0);
+    // Padding with zeros would disturb the ends
+    let Ok(mut spectrum) = scirs2_fft::fft(signal, Some(n)) else {
+        return vec![f64::NAN; n];
+    };
+    for (k, value) in spectrum.iter_mut().enumerate() {
+        if k > 0 && 2 * k < n {
+            *value *= 2.0;
+        } else if 2 * k > n {
+            *value *= 0.0;
+        }
     }
-    // k=n_half (Nyquist): unchanged.
-    // k=n_half+1..n_fft-1: zero out.
-    for k in (n_half + 1)..n_fft {
-        buf[k] = (0.0, 0.0);
+    match scirs2_fft::ifft(&spectrum, Some(n)) {
+        Ok(analytic) => analytic.iter().map(|z| z.im).collect(),
+        Err(_) => vec![f64::NAN; n],
     }
-
-    // Inverse FFT.
-    fft_inplace(&mut buf, true);
-    let scale = 1.0 / n_fft as f64;
-
-    // The imaginary part of the IFFT is the Hilbert transform.
-    buf.iter().take(n).map(|&(_, im)| im * scale).collect()
 }
 
 // ─── Phase unwrapping ────────────────────────────────────────────────────────
@@ -178,11 +105,11 @@ fn moving_average_5(data: &[f64]) -> Vec<f64> {
 ///
 /// Algorithm:
 /// 1. Compute unwrapped phase φ(n).
-/// 2. Differentiate: δφ(n) = φ(n) - φ(n-1).
+/// 2. Differentiate: δφ(n) = (φ(n+1) - φ(n-1)) / 2, one-sided at the ends.
 /// 3. IF(n) = fs · δφ(n) / (2π).
 /// 4. Smooth with 5-point moving average.
 ///
-/// Output length equals `signal.len()` (first sample is duplicated from second).
+/// Output length equals `signal.len()`.
 pub fn instantaneous_frequency(signal: &[f64], fs: f64) -> InstantaneousFreq {
     if signal.len() < 2 {
         return InstantaneousFreq::new(vec![0.0; signal.len()], fs);
@@ -191,13 +118,12 @@ pub fn instantaneous_frequency(signal: &[f64], fs: f64) -> InstantaneousFreq {
     let phase = instantaneous_phase(signal);
     let n = phase.len();
 
-    // First-order difference.
-    let mut if_raw = Vec::with_capacity(n);
-    // Edge: replicate second sample at index 0.
-    if_raw.push((phase[1] - phase[0]) * fs / (2.0 * PI));
-    for i in 1..n {
-        if_raw.push((phase[i] - phase[i - 1]) * fs / (2.0 * PI));
-    }
+    let if_raw: Vec<f64> = (0..n)
+        .map(|i| {
+            let (before, after) = (i.saturating_sub(1), (i + 1).min(n - 1));
+            (phase[after] - phase[before]) / (after - before) as f64 * fs / (2.0 * PI)
+        })
+        .collect();
 
     let smoothed = moving_average_5(&if_raw);
     InstantaneousFreq::new(smoothed, fs)
@@ -449,5 +375,37 @@ mod tests {
             (mean - freq).abs() < 5.0,
             "TKEO IF mean {mean:.2} ≠ expected {freq}"
         );
+    }
+
+    #[test]
+    fn same_as_the_analytic_signal() {
+        for n in [100, 101, 128, 777] {
+            let x: Vec<f64> = crate::prediction_error::tests::noise(n, 3);
+            let expected = crate::hilbert::hilbert(&x).expect("hilbert");
+            for (found, z) in hilbert_transform(&x).iter().zip(&expected) {
+                assert!((found - z.im).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn frequency_of_periodic_modulation() {
+        let (n, fs) = (1000, 500.0);
+        let phase = |t: f64| 2.0 * PI * 80.0 * t + 1.5 * (2.0 * PI * 2.0 * t).sin();
+        let x: Vec<f64> = (0..n).map(|i| phase(i as f64 / fs).cos()).collect();
+        let found = instantaneous_phase(&x);
+        let frequency = instantaneous_frequency(&x, fs);
+        for i in 0..n {
+            let t = i as f64 / fs;
+            assert!((found[i] - phase(t)).abs() < 1e-9, "{i}");
+            let expected = 80.0 + 3.0 * (2.0 * PI * 2.0 * t).cos();
+            // The moving average takes about 1e-3 of the modulation away, more at the ends
+            let limit = if (3..n - 3).contains(&i) { 0.01 } else { 0.05 };
+            assert!(
+                (frequency.samples[i] - expected).abs() < limit,
+                "{i} {}",
+                frequency.samples[i]
+            );
+        }
     }
 }

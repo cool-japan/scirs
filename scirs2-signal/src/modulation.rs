@@ -91,6 +91,10 @@ pub fn am_modulate(
 
 /// Demodulate an AM signal back to baseband
 ///
+/// The analytic signal is shifted down by the carrier, whose phase must be that of [`am_modulate`], and everything above the
+/// largest possible frequency of the message is removed. With a carrier (`DsbFc`) the message is
+/// relative to its largest value, as [`am_modulate`] uses it, and its mean is taken to be 0.
+///
 /// # Arguments
 ///
 /// * `modulated` - AM modulated signal
@@ -109,40 +113,25 @@ pub fn am_demodulate(
 ) -> SignalResult<Vec<f64>> {
     validate_mod_params(modulated, carrier_freq, sample_rate)?;
 
-    let n = modulated.len();
-    let omega_c = 2.0 * PI * carrier_freq / sample_rate;
-
     match mode {
-        AmMode::DsbSc => {
-            // Coherent detection: multiply by carrier then low-pass
-            let mut baseband = vec![0.0; n];
-            for (i, out) in baseband.iter_mut().enumerate() {
-                *out = 2.0 * modulated[i] * (omega_c * i as f64).cos();
+        AmMode::DsbFc(mod_index) => {
+            if !(mod_index > 0.0) {
+                return Err(SignalError::ValueError(
+                    "Modulation index must be positive".to_string(),
+                ));
             }
-            // Simple moving-average low-pass filter
-            let cutoff_samples = (sample_rate / carrier_freq).ceil() as usize;
-            let filtered = moving_average_lowpass(&baseband, cutoff_samples.max(2));
-            Ok(filtered)
-        }
-        AmMode::DsbFc(_mod_index) => {
-            // Envelope detection (rectify + low-pass)
-            let envelope: Vec<f64> = modulated.iter().map(|x| x.abs()).collect();
-            let cutoff_samples = (sample_rate / carrier_freq).ceil() as usize;
-            let filtered = moving_average_lowpass(&envelope, cutoff_samples.max(2));
-            // Remove DC offset (the carrier component)
-            let mean: f64 = filtered.iter().sum::<f64>() / filtered.len() as f64;
-            Ok(filtered.iter().map(|x| x - mean).collect())
-        }
-        AmMode::SsbUpper | AmMode::SsbLower => {
-            // Coherent SSB demodulation
-            let mut baseband = vec![0.0; n];
-            for (i, out) in baseband.iter_mut().enumerate() {
-                *out = 2.0 * modulated[i] * (omega_c * i as f64).cos();
+            let baseband = coherent_demodulation(modulated, carrier_freq, sample_rate, mode)?;
+            // The level of the carrier is the mean, because the message has none
+            let level = baseband.iter().sum::<f64>() / baseband.len() as f64;
+            if level == 0.0 {
+                return Err(SignalError::ValueError("There is no carrier".to_string()));
             }
-            let cutoff_samples = (sample_rate / carrier_freq).ceil() as usize;
-            let filtered = moving_average_lowpass(&baseband, cutoff_samples.max(2));
-            Ok(filtered)
+            Ok(baseband
+                .iter()
+                .map(|x| (x / level - 1.0) / mod_index)
+                .collect())
         }
+        _ => coherent_demodulation(modulated, carrier_freq, sample_rate, mode),
     }
 }
 
@@ -252,7 +241,8 @@ pub fn fm_demodulate(
     };
 
     let mut demodulated = Vec::with_capacity(n);
-    demodulated.push(0.0); // first sample
+    // The phase before the first sample is not known
+    demodulated.push((unwrapped[1] - unwrapped[0]) * scale);
     for i in 1..n {
         let diff = unwrapped[i] - unwrapped[i - 1];
         demodulated.push(diff * scale);
@@ -633,32 +623,67 @@ fn hilbert_transform_approx(signal: &[f64]) -> SignalResult<Vec<f64>> {
     Ok(analytic.iter().map(|c| c.im).collect())
 }
 
-/// Simple moving average low-pass filter
-fn moving_average_lowpass(signal: &[f64], window_size: usize) -> Vec<f64> {
-    let n = signal.len();
-    if window_size == 0 || n == 0 {
-        return signal.to_vec();
-    }
-    let w = window_size.min(n);
-    let mut output = Vec::with_capacity(n);
-
-    let mut sum = 0.0;
-    // Initialize with first w samples
-    for i in 0..w.min(n) {
-        sum += signal[i];
-    }
-
-    for i in 0..n {
-        if i >= w {
-            sum += signal[i] - signal[i - w];
-        } else if i > 0 {
-            sum += signal[i.min(n - 1)];
+/// Message whose modulation is the given signal, among those below the largest frequency for which the side bands fit
+/// between 0 and the Nyquist frequency
+fn coherent_demodulation(
+    modulated: &[f64],
+    carrier_freq: f64,
+    sample_rate: f64,
+    mode: AmMode,
+) -> SignalResult<Vec<f64>> {
+    let n = modulated.len();
+    let omega = 2.0 * PI * carrier_freq / sample_rate;
+    let room = 0.5 * sample_rate - carrier_freq;
+    let band = match mode {
+        AmMode::SsbUpper => room,
+        AmMode::SsbLower => carrier_freq,
+        _ => room.min(carrier_freq),
+    };
+    // The edge itself would meet its own image
+    let bins = band * n as f64 / sample_rate * (1.0 - 1e-9);
+    let detect = |x: &[f64]| -> SignalResult<Vec<f64>> {
+        let quadrature = hilbert_transform_approx(x)?;
+        let product: Vec<f64> = x
+            .iter()
+            .zip(&quadrature)
+            .enumerate()
+            .map(|(i, (x, y))| {
+                let (sin, cos) = (omega * i as f64).sin_cos();
+                x * cos + y * sin
+            })
+            .collect();
+        let mut spectrum = scirs2_fft::fft(&product, Some(n))?;
+        for (k, value) in spectrum.iter_mut().enumerate() {
+            if k.min(n - k) as f64 > bins {
+                *value *= 0.0;
+            }
         }
-        let count = (i + 1).min(w);
-        output.push(sum / count as f64);
+        let filtered = scirs2_fft::ifft(&spectrum, Some(n))?;
+        Ok(filtered.iter().map(|z| z.re).collect())
+    };
+    let plain = if matches!(mode, AmMode::DsbFc(_)) {
+        AmMode::DsbSc
+    } else {
+        mode
+    };
+    let mut message = detect(modulated)?;
+    // If there is no whole number of periods, the analytic signal is not exact at the ends. What the
+    // modulation of the message leaves of the signal is demodulated again.
+    let mut last = f64::INFINITY;
+    for _ in 0..50 {
+        let again = am_modulate(&message, carrier_freq, sample_rate, plain)?;
+        let rest: Vec<f64> = modulated.iter().zip(&again).map(|(x, y)| x - y).collect();
+        let correction = detect(&rest)?;
+        let size = correction.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if size >= last || size == 0.0 {
+            break;
+        }
+        last = size;
+        for (x, d) in message.iter_mut().zip(&correction) {
+            *x += d;
+        }
     }
-
-    output
+    Ok(message)
 }
 
 /// Unwrap phase angles to avoid discontinuities
@@ -1187,17 +1212,6 @@ mod tests {
     }
 
     #[test]
-    fn test_moving_average_lowpass() {
-        let signal = vec![1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0];
-        let filtered = moving_average_lowpass(&signal, 4);
-        assert_eq!(filtered.len(), signal.len());
-        // Filtered signal should be smoother (less variation)
-        let raw_var: f64 = signal.windows(2).map(|w| (w[1] - w[0]).abs()).sum();
-        let filt_var: f64 = filtered.windows(2).map(|w| (w[1] - w[0]).abs()).sum();
-        assert!(filt_var < raw_var);
-    }
-
-    #[test]
     fn test_unwrap_phase_vec() {
         let phases = vec![0.0, 1.0, 2.0, 3.0, -3.0, -2.0, -1.0, 0.0];
         let unwrapped = unwrap_phase_vec(&phases);
@@ -1206,6 +1220,52 @@ mod tests {
         for w in unwrapped.windows(2) {
             let diff = w[1] - w[0];
             assert!(diff > -PI && diff <= PI, "diff = {} out of range", diff);
+        }
+    }
+
+    #[test]
+    fn messages_are_found() {
+        let (n, fs) = (1000, 8000.0);
+        let message: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = i as f64 * 2.0 * PI / n as f64;
+                (5.0 * t).sin() + 0.4 * (23.0 * t).cos()
+            })
+            .collect();
+        let largest = message.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+        for carrier in [1000.0, 1003.3, 2000.0, 617.0, 3100.0] {
+            for mode in [
+                AmMode::DsbSc,
+                AmMode::SsbUpper,
+                AmMode::SsbLower,
+                AmMode::DsbFc(0.5),
+                AmMode::DsbFc(1.5),
+            ] {
+                let modulated = am_modulate(&message, carrier, fs, mode).expect("modulation");
+                let found = am_demodulate(&modulated, carrier, fs, mode).expect("demodulation");
+                let scale = if matches!(mode, AmMode::DsbFc(_)) {
+                    largest
+                } else {
+                    1.0
+                };
+                for i in 0..n {
+                    let error = found[i] * scale - message[i];
+                    // A lower side band that reaches 0 Hz converges slowly for carriers between the bins
+                    let limit = if mode == AmMode::SsbLower { 2e-3 } else { 1e-6 };
+                    assert!(error.abs() < limit, "{mode:?} {carrier} {i} {error}");
+                }
+            }
+        }
+        // The phase advances by a whole number of turns
+        let modulated = fm_modulate(&message, 1000.0, fs, 75.0).expect("modulation");
+        let found = fm_demodulate(&modulated, fs, 75.0).expect("demodulation");
+        for i in 1..n {
+            assert!(
+                (found[i] - message[i]).abs() < 2e-3,
+                "{i} {} {}",
+                found[i],
+                message[i]
+            );
         }
     }
 }

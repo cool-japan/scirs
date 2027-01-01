@@ -516,7 +516,7 @@ pub fn complete_kalman_decomposition(ss: &StateSpace) -> SignalResult<KalmanDeco
 ///
 /// * `sys1` - First system
 /// * `sys2` - Second system
-/// * `tolerance` - Tolerance for numerical comparison
+/// * `tolerance` - Tolerance for numerical comparison, relative to the largest coefficient
 ///
 /// # Returns
 ///
@@ -546,44 +546,25 @@ pub fn systems_equivalent(
         return Ok(false);
     }
 
-    // Check if numerator and denominator coefficients are proportional
-    if tf1.num.len() != tf2.num.len() || tf1.den.len() != tf2.den.len() {
-        return Ok(false);
-    }
-
-    // Find scaling factor from leading non-zero coefficients
-    let scale_num = if !tf1.num.is_empty() && !tf2.num.is_empty() && tf1.num[0].abs() > tolerance {
-        tf2.num[0] / tf1.num[0]
-    } else {
-        1.0
-    };
-
-    let scale_den = if !tf1.den.is_empty() && !tf2.den.is_empty() && tf1.den[0].abs() > tolerance {
-        tf2.den[0] / tf1.den[0]
-    } else {
-        1.0
-    };
-
-    // The overall scaling should be the same for both numerator and denominator
-    if (scale_num - scale_den).abs() > tolerance {
-        return Ok(false);
-    }
-
-    // Check if all numerator coefficients match after scaling
-    for (&a, &b) in tf1.num.iter().zip(&tf2.num) {
-        if (b - scale_num * a).abs() > tolerance {
-            return Ok(false);
+    // n1 / d1 = n2 / d2 if n1 d2 = n2 d1, whatever factors the fractions have in common. The tolerance is relative
+    // to the largest coefficient.
+    let product = |a: &[f64], b: &[f64]| {
+        let mut result = vec![0.0; (a.len() + b.len()).saturating_sub(1)];
+        for (i, x) in a.iter().enumerate() {
+            for (j, y) in b.iter().enumerate() {
+                result[i + j] += x * y;
+            }
         }
-    }
-
-    // Check if all denominator coefficients match after scaling
-    for (&c, &d) in tf1.den.iter().zip(&tf2.den) {
-        if (d - scale_den * c).abs() > tolerance {
-            return Ok(false);
-        }
-    }
-
-    Ok(true)
+        result
+    };
+    let size = |a: &[f64]| a.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+    let left = product(&tf1.num, &tf2.den);
+    let right = product(&tf2.num, &tf1.den);
+    let limit = tolerance * size(&left).max(size(&right));
+    // Coefficients of equal powers stand at equal distances from the end
+    let length = left.len().max(right.len());
+    let at = |a: &[f64], k: usize| a.iter().rev().nth(k).copied().unwrap_or(0.0);
+    Ok((0..length).all(|k| (at(&left, k) - at(&right, k)).abs() <= limit))
 }
 
 /// Calculate the condition number of a matrix
@@ -787,6 +768,29 @@ mod tests {
         assert_relative_eq!(result[0][1], 22.0);
         assert_relative_eq!(result[1][0], 43.0);
         assert_relative_eq!(result[1][1], 50.0);
+    }
+
+    #[test]
+    fn common_factors_do_not_matter() {
+        let tf = |num: &[f64], den: &[f64]| {
+            TransferFunction::new(num.to_vec(), den.to_vec(), None).expect("system")
+        };
+        let plain = tf(&[1.0], &[1.0, 1.0]);
+        // (s + 2) / ((s + 1) (s + 2)), and three times that in both
+        for other in [
+            tf(&[1.0, 2.0], &[1.0, 3.0, 2.0]),
+            tf(&[3.0, 6.0], &[3.0, 9.0, 6.0]),
+        ] {
+            assert!(systems_equivalent(&plain, &other, 1e-9).expect("comparison"));
+            assert!(systems_equivalent(&other, &plain, 1e-9).expect("comparison"));
+        }
+        for other in [
+            tf(&[1.0, 2.001], &[1.0, 3.0, 2.0]),
+            tf(&[2.0], &[1.0, 1.0]),
+            tf(&[1.0], &[1.0, 1.0, 0.0]),
+        ] {
+            assert!(!systems_equivalent(&plain, &other, 1e-6).expect("comparison"));
+        }
     }
 }
 

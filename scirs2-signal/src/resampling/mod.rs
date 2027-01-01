@@ -476,7 +476,7 @@ pub fn lagrange_delay_filter(delay: f64, order: usize) -> SignalResult<Vec<f64>>
 /// interpolation for longer filters.
 ///
 /// # Arguments
-/// * `delay` - Fractional delay in samples
+/// * `delay` - Delay in samples in addition to that of the centre, `half_length`; best between -0.5 and 0.5
 /// * `half_length` - Half-length of the filter (total length = 2*half_length + 1)
 /// * `window` - Window type
 ///
@@ -506,8 +506,13 @@ pub fn sinc_delay_filter(
             (PI * delta).sin() / (PI * delta)
         };
 
-        let win_pos = i as f64 / (len.max(1) - 1).max(1) as f64;
-        let win_val = window_at(win_pos, window);
+        // The window belongs to the sinc function and moves with it
+        let win_pos = (n - delay) / (len - 1) as f64;
+        let win_val = if (0.0..=1.0).contains(&win_pos) {
+            window_at(win_pos, window)
+        } else {
+            0.0
+        };
 
         h[i] = sinc_val * win_val;
     }
@@ -523,12 +528,14 @@ pub fn sinc_delay_filter(
     Ok(h)
 }
 
-/// Apply a fractional delay to a signal using a delay filter.
+/// Delay a signal by a number of samples that need not be whole.
+///
+/// The result at `n` is the interpolated value at `n - delay`. The signal is 0 outside.
 ///
 /// # Arguments
 /// * `signal` - Input signal
-/// * `delay` - Fractional delay in samples
-/// * `method` - "lagrange" or "sinc"
+/// * `delay` - Delay in samples (negative: advance)
+/// * `method` - "lagrange" (polynomial through the `order + 1` nearest samples) or "sinc"
 /// * `order` - Filter order / half-length
 pub fn fractional_delay(
     signal: &[f64],
@@ -540,9 +547,24 @@ pub fn fractional_delay(
         return Err(SignalError::ValueError("Signal must not be empty".into()));
     }
 
-    let filter = match method {
-        "lagrange" => lagrange_delay_filter(delay, order)?,
-        "sinc" => sinc_delay_filter(delay, order, WindowType::Kaiser { beta: 6.0 })?,
+    if !delay.is_finite() {
+        return Err(SignalError::InvalidArgument("Delay must be finite".into()));
+    }
+
+    // `whole` samples of the delay are a shift, such that the rest is in the middle of the filter
+    let (whole, filter) = match method {
+        "lagrange" => {
+            let whole = (delay - 0.5 * (order.max(1) - 1) as f64).floor();
+            (whole, lagrange_delay_filter(delay - whole, order)?)
+        }
+        "sinc" => {
+            let whole = delay.round();
+            let window = WindowType::Kaiser { beta: 6.0 };
+            (
+                whole - order as f64,
+                sinc_delay_filter(delay - whole, order, window)?,
+            )
+        }
         other => {
             return Err(SignalError::InvalidArgument(format!(
                 "Unknown delay method: {}. Use 'lagrange' or 'sinc'.",
@@ -551,8 +573,23 @@ pub fn fractional_delay(
         }
     };
 
-    // Apply FIR filter
-    apply_fir(signal, &filter)
+    let n = signal.len();
+    let value = |i: usize| -> f64 {
+        filter
+            .iter()
+            .enumerate()
+            .map(|(k, h)| {
+                let place = i as f64 - whole - k as f64;
+                let inside = place >= 0.0 && place < n as f64;
+                if inside {
+                    h * signal[place as usize]
+                } else {
+                    0.0
+                }
+            })
+            .sum()
+    };
+    Ok((0..n).map(value).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -981,5 +1018,34 @@ mod tests {
         let filter = vec![0.0, 1.0, 0.0]; // identity (centered)
         let result = apply_fir(&signal, &filter).expect("fir");
         assert!((result[2] - 1.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn delays_are_those_asked_for() {
+        let n = 200;
+        let x = |t: f64| (0.3 * t).sin() + 0.5 * (0.7 * t + 1.0).cos();
+        let signal: Vec<f64> = (0..n).map(|i| x(i as f64)).collect();
+        for delay in [0.0, 0.25, 0.5, 0.9, 1.0, 2.3, 7.75, 41.5, -3.4] {
+            for (method, order, limit) in [
+                ("lagrange", 5, 2e-3),
+                ("lagrange", 6, 1e-3),
+                ("lagrange", 11, 1e-5),
+                ("sinc", 16, 1e-3),
+            ] {
+                let found = fractional_delay(&signal, delay, method, order).expect("delay");
+                for i in 65..n - 20 {
+                    let error = found[i] - x(i as f64 - delay);
+                    assert!(error.abs() < limit, "{method} {order} {delay} {i} {error}");
+                }
+            }
+        }
+        let found = fractional_delay(&signal, 3.0, "sinc", 8).expect("delay");
+        assert!((0..n).all(|i| (found[i] - if i < 3 { 0.0 } else { signal[i - 3] }).abs() < 1e-14));
+        // A parabola is exact for the order 2
+        let parabola: Vec<f64> = (0..20).map(|i| (i * i) as f64).collect();
+        let found = fractional_delay(&parabola, 1.3, "lagrange", 2).expect("delay");
+        for i in 3..20 {
+            assert!((found[i] - (i as f64 - 1.3).powi(2)).abs() < 1e-11);
+        }
     }
 }

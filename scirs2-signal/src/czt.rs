@@ -26,7 +26,7 @@ use std::collections::VecDeque;
 use std::f64::consts::PI;
 use std::fmt::Debug;
 
-/// Calculate the points at which the chirp z-transform is computed
+/// Calculate the points at which the chirp z-transform is computed: `z[k] = a * w^(-k)`
 ///
 /// # Arguments
 ///
@@ -66,7 +66,7 @@ pub fn czt_points(
 
     for _ in 0..m {
         points.push(current);
-        current *= w_val;
+        current /= w_val;
     }
 
     Ok(points)
@@ -223,11 +223,12 @@ fn czt_bluestein(
     let mut hn: Vec<Complex64> = vec![Complex64::new(0.0, 0.0); conv_len];
     for ki in 0..m {
         let c = chirp_w(ki as i64);
-        hn[ki] = Complex64::new(c.re, -c.im); // conjugate = w^{-k^2/2}
+        // The conjugate is the inverse only for |w| = 1
+        hn[ki] = c.inv();
     }
     for ni in 1..n {
         let c = chirp_w(ni as i64);
-        hn[conv_len - ni] = Complex64::new(c.re, -c.im);
+        hn[conv_len - ni] = c.inv();
     }
 
     // FFT-based convolution
@@ -714,9 +715,9 @@ mod tests {
         assert_relative_eq!(points[0].re, 1.0, epsilon = 1e-10);
         assert_relative_eq!(points[0].im, 0.0, epsilon = 1e-10);
 
-        // Check that points are evenly spaced on unit circle (W = exp(-j*2π/4))
+        // z = W^-k with W = exp(-j*2π/4)
         points.iter().enumerate().take(4).for_each(|(i, point)| {
-            let angle = -2.0 * PI * i as f64 / 4.0;
+            let angle = 2.0 * PI * i as f64 / 4.0;
             let expected = Complex64::new(angle.cos(), angle.sin());
 
             assert_relative_eq!(point.re, expected.re, epsilon = 1e-10);
@@ -1080,5 +1081,23 @@ mod tests {
         assert_relative_eq!(sdft.fs(), fs, epsilon = 1e-10);
         assert_eq!(sdft.window_size(), window);
         assert_eq!(sdft.buffered(), 0);
+    }
+
+    /// The transform is the polynomial in 1 / z at these points
+    #[test]
+    fn points_of_the_transform() {
+        let x = [1.0, -2.0, 0.5, 3.0, 1.5];
+        let w = Complex64::from_polar(0.98, -0.3);
+        let a = Complex64::from_polar(1.1, 0.4);
+        let points = czt_points(7, Some(w), Some(a)).expect("points");
+        let transform = czt(&x, Some(7), Some(w), Some(a), None).expect("czt");
+        for (z, found) in points.iter().zip(&transform) {
+            let inverse = 1.0 / z;
+            let value = x
+                .iter()
+                .rev()
+                .fold(Complex64::new(0.0, 0.0), |s, x| s * inverse + x);
+            assert!((found - value).norm() < 1e-12, "{found} {value}");
+        }
     }
 }
