@@ -657,7 +657,7 @@ mod tests {
     #[test]
     fn test_polygamma_wrapper() {
         // ψ^{(0)}(1) = -γ
-        let euler_gamma = 0.577_215_664_901_532_9_f64;
+        let euler_gamma = std::f64::consts::EULER_GAMMA;
         let psi0 = polygamma_local(0, 1.0_f64);
         assert_relative_eq!(psi0, -euler_gamma, epsilon = 1e-8);
 

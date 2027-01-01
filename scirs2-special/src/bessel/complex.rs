@@ -509,7 +509,7 @@ fn k0_series_complex(z: Complex64) -> Complex64 {
     // Psi function values for small integers
     let psi_values = [
         0.0,
-        -0.5772156649015329,
+        -std::f64::consts::EULER_GAMMA,
         0.4227843350984671,
         0.9227843350984671,
     ];
@@ -519,7 +519,7 @@ fn k0_series_complex(z: Complex64) -> Complex64 {
         let psi_k = if k < psi_values.len() {
             psi_values[k]
         } else {
-            harmonic_number(k) - 0.5772156649015329 // Approximate psi function
+            harmonic_number(k) - std::f64::consts::EULER_GAMMA // Approximate psi function
         };
 
         series_part += term * Complex64::new(psi_k, 0.0);

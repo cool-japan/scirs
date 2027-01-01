@@ -1,7 +1,7 @@
 //! High-precision constants for gamma function computation
 
 /// Euler-Mascheroni constant with high precision
-pub const EULER_MASCHERONI: f64 = 0.577_215_664_901_532_9;
+pub const EULER_MASCHERONI: f64 = std::f64::consts::EULER_GAMMA;
 
 /// sqrt(2π) with high precision
 pub const SQRT_2PI: f64 = 2.506_628_274_631_000_7;

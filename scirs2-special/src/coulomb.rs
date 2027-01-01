@@ -107,7 +107,7 @@ fn coulomb_phase_shift_l0(eta: f64) -> SpecialResult<f64> {
         // σ_0(η) = η * [γ + ln(2|η|) - Re(ψ(1+iη))]
         // where γ is Euler's constant and ψ is the digamma function
 
-        let euler_gamma = 0.5772156649015329;
+        let euler_gamma = std::f64::consts::EULER_GAMMA;
         let mut sigma = eta * (euler_gamma + (2.0 * eta.abs()).ln());
 
         // Add series terms for digamma function
@@ -253,7 +253,7 @@ fn coulomb_phase_shift_improved_asymptotic(eta: f64) -> SpecialResult<f64> {
     // Enhanced asymptotic series with more terms
     // σ_0(η) ≈ η * [ln(2|η|) - 1 + γ] + corrections
 
-    let euler_gamma = 0.5772156649015329;
+    let euler_gamma = std::f64::consts::EULER_GAMMA;
     let eta_abs = eta.abs();
 
     // Main asymptotic term
@@ -672,7 +672,7 @@ fn coulomb_g_series(l: f64, eta: f64, rho: f64) -> SpecialResult<f64> {
     if l == 0.0 {
         // G_0(η,ρ) has a logarithmic singularity at ρ=0
         // G_0(η,ρ) ≈ -[ln(2ρ) + 2η·(γ + ln(2η))] + O(ρ²)
-        let euler_gamma = 0.5772156649015329;
+        let euler_gamma = std::f64::consts::EULER_GAMMA;
         let log_term = (2.0 * rho).ln();
         let eta_term = if eta.abs() > 1e-15 {
             2.0 * eta * (euler_gamma + (2.0 * eta.abs()).ln())

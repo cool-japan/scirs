@@ -19,7 +19,7 @@ lazy_static::lazy_static! {
     static ref SPECIAL_VALUES: Mutex<HashMap<&'static str, f64>> = {
         let mut m = HashMap::new();
         // Common constants
-        m.insert("euler_mascheroni", 0.577_215_664_901_532_9);
+        m.insert("euler_mascheroni", std::f64::consts::EULER_GAMMA);
         m.insert("pi_squared_div_6", PI * PI / 6.0);
         m.insert("pi_squared_div_12", PI * PI / 12.0);
         m.insert("pi_fourth_div_90", PI.powi(4) / 90.0);
@@ -66,7 +66,7 @@ pub fn get_constant(name: &'static str) -> f64 {
 
     // Compute and cache common mathematical constants
     let value = match name {
-        "euler_mascheroni" => 0.577_215_664_901_532_9,
+        "euler_mascheroni" => std::f64::consts::EULER_GAMMA,
         "pi_squared_div_6" => PI * PI / 6.0,
         "pi_squared_div_12" => PI * PI / 12.0,
         "pi_fourth_div_90" => PI.powi(4) / 90.0,

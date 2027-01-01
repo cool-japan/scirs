@@ -7,7 +7,7 @@
 use scirs2_core::numeric::Complex64;
 use std::f64::consts::{FRAC_PI_2, PI};
 
-const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
+const EULER_GAMMA: f64 = std::f64::consts::EULER_GAMMA;
 
 /// `exp(x) / x` without an overflow before the quotient itself overflows
 fn exp_over(x: f64) -> f64 {

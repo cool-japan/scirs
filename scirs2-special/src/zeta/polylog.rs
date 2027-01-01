@@ -33,7 +33,7 @@ use super::kernels::{hurwitz_em, sinpi, zeta_f64, zeta_minus_pole};
 use std::f64::consts::PI;
 
 /// Euler's constant γ.
-const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
+const EULER_GAMMA: f64 = std::f64::consts::EULER_GAMMA;
 
 /// Li_s(x) for real s and real x in [−1, 1].
 ///

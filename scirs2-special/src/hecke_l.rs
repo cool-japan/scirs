@@ -381,7 +381,7 @@ impl MaassForm {
                 (PI / (2.0 * t)).sqrt() * (-t).exp()
             } else {
                 // Small-t: use K_0(t) ~ -ln(t/2) - 0.5772... as crude fallback
-                -(t / 2.0).ln() - 0.5772156649
+                -(t / 2.0).ln() - std::f64::consts::EULER_GAMMA
             };
             let whittaker_w = y.sqrt() * k_approx;
             let phase = 2.0 * PI * (n as f64) * x;

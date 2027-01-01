@@ -486,7 +486,7 @@ impl GammaBenchmarks {
         }
 
         // Calculate speedup factors relative to CPU baseline
-        for (_, group) in size_groups.iter_mut() {
+        for group in size_groups.values_mut() {
             if let Some(cpu_result) = group.iter().find(|r| r.implementation == "CPU") {
                 let cpu_time = cpu_result.average_time;
 

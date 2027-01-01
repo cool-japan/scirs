@@ -115,7 +115,7 @@ pub fn test_polygamma_properties() -> Result<(), String> {
 
     // Test known values
     // polygamma(0, 1) = -γ (Euler-Mascheroni constant)
-    let euler_gamma = 0.5772156649015329;
+    let euler_gamma = std::f64::consts::EULER_GAMMA;
     assert_relative_eq!(polygamma(0, 1.0), -euler_gamma, epsilon = 1e-8);
 
     // polygamma(1, 1) = π²/6 (Basel problem solution)
@@ -220,8 +220,8 @@ pub fn test_reference_values() -> Result<(), String> {
 
     // Polygamma reference values (basic validation)
     let polygamma_ref_values = vec![
-        (0, 1.0, -0.5772156649015329), // -γ (correct)
-        (0, 2.0, 0.4227843350984671),  // ψ(2) = 1 - γ (should be correct)
+        (0, 1.0, -std::f64::consts::EULER_GAMMA), // -γ (correct)
+        (0, 2.0, 0.4227843350984671),             // ψ(2) = 1 - γ (should be correct)
     ];
 
     for (n, x, expected) in polygamma_ref_values {

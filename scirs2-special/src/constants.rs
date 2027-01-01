@@ -52,7 +52,7 @@ pub mod f64 {
     pub const LN_SQRT_2PI: f64 = 0.918_938_533_204_672_8;
 
     /// γ (Euler-Mascheroni constant) with high precision
-    pub const EULER_MASCHERONI: f64 = 0.577_215_664_901_532_9;
+    pub const EULER_MASCHERONI: f64 = std::f64::consts::EULER_GAMMA;
 
     /// ζ(3) (Riemann zeta function at 3) with high precision, a.k.a. Apéry's constant
     pub const ZETA_3: f64 = 1.202_056_903_159_594_2;
@@ -122,7 +122,7 @@ pub mod f32 {
     pub const LN_SQRT_2PI: f32 = 0.918_938_5;
 
     /// γ (Euler-Mascheroni constant) with high precision
-    pub const EULER_MASCHERONI: f32 = 0.577_215_7;
+    pub const EULER_MASCHERONI: f32 = std::f32::consts::EULER_GAMMA;
 
     /// ζ(3) (Riemann zeta function at 3) with high precision, a.k.a. Apéry's constant
     pub const ZETA_3: f32 = 1.202_056_9;
@@ -345,7 +345,7 @@ pub mod lookup {
         pub const AT_0_5: f64 = -1.963_510_026_021_423_5;
 
         /// ψ(1) = -γ = -0.577216...
-        pub const AT_1: f64 = -0.577_215_664_901_532_9;
+        pub const AT_1: f64 = -std::f64::consts::EULER_GAMMA;
 
         /// ψ(2) = 1 - γ = 0.422784...
         pub const AT_2: f64 = 0.422_784_335_098_467_1;

@@ -311,7 +311,7 @@ mod tests {
     #[test]
     fn test_zeta_near_pole() {
         // ζ(1 + ε) = 1/ε + γ + O(ε)
-        let euler_gamma = 0.577_215_664_901_532_9;
+        let euler_gamma = std::f64::consts::EULER_GAMMA;
         let eps = 1e-8;
         assert_rel(
             zeta::<f64>(1.0 + eps).expect("zeta(1+eps)"),
