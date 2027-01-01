@@ -128,7 +128,7 @@ impl Kernel {
     /// Integral of K(u)^2 du — the roughness of the kernel.
     fn roughness(&self) -> f64 {
         match self {
-            Kernel::Gaussian => 1.0 / (2.0 * std::f64::consts::PI).sqrt(),
+            Kernel::Gaussian => 0.5 / std::f64::consts::PI.sqrt(),
             Kernel::Epanechnikov => 3.0 / 5.0,
             Kernel::Triangular => 2.0 / 3.0,
             Kernel::Uniform => 0.5,
@@ -140,6 +140,51 @@ impl Kernel {
                 std::f64::consts::PI * std::f64::consts::PI / 16.0
             }
         }
+    }
+
+    /// The convolution `∫ K(s) K(s - u) ds`, a density with twice the support radius
+    fn convolution(&self, u: f64) -> f64 {
+        use std::f64::consts::PI;
+        let t = u.abs();
+        if let Kernel::Gaussian = self {
+            return (-0.25 * t * t).exp() * self.roughness();
+        }
+        if t >= 2.0 {
+            return 0.0;
+        }
+        // The polynomials have a zero at the end of the support
+        let d = 2.0 - t;
+        match self {
+            Kernel::Gaussian => 0.0,
+            Kernel::Epanechnikov => 3.0 / 160.0 * d.powi(3) * (4.0 + t * (6.0 + t)),
+            Kernel::Triangular => {
+                if t <= 1.0 {
+                    2.0 / 3.0 - t * t * (1.0 - 0.5 * t)
+                } else {
+                    d.powi(3) / 6.0
+                }
+            }
+            Kernel::Uniform => 0.25 * d,
+            Kernel::Biweight => {
+                5.0 / 3584.0 * d.powi(5) * (16.0 + t * (40.0 + t * (36.0 + t * (10.0 + t))))
+            }
+            Kernel::Triweight => {
+                let factor = 320.0
+                    + t * (1120.0
+                        + t * (1616.0 + t * (1176.0 + t * (404.0 + t * (70.0 + 5.0 * t)))));
+                35.0 / 1757184.0 * d.powi(7) * factor
+            }
+            Kernel::Cosine => {
+                let (sin, cos) = (0.5 * PI * t).sin_cos();
+                PI * PI / 32.0 * (d * cos + 2.0 / PI * sin)
+            }
+        }
+    }
+
+    /// Scale `(R(K) / μ₂(K)²)^(1/5)`, to which the optimal bandwidth of the kernel is proportional
+    /// (the canonical bandwidth of Marron & Nolan 1988)
+    fn canonical_bandwidth(&self) -> f64 {
+        (self.roughness() / self.variance().powi(2)).powf(0.2)
     }
 
     /// Logarithm of the kernel function, also where the Gaussian kernel itself underflows.
@@ -521,10 +566,13 @@ pub fn scott_bandwidth(data: &[f64]) -> f64 {
     1.059 * sigma * (n as f64).powf(-0.2)
 }
 
-/// Improved Sheather-Jones (ISJ) bandwidth selector.
+/// Sheather-Jones plug-in bandwidth for the Gaussian kernel.
 ///
-/// This method uses a plug-in approach that iteratively estimates the density of
-/// the second derivative of the density to determine the optimal bandwidth.
+/// The bandwidth `h = (R(K) / (n ψ₄))^(1/5)` with the smallest asymptotic mean integrated squared
+/// error contains the functional `ψ₄ = ∫ f⁗ f = ∫ (f'')²` of the unknown density. It is estimated
+/// with a kernel too, whose bandwidth depends on `ψ₆`, and only `ψ₈` in the bandwidth for `ψ₆`
+/// comes from a normal reference: the two-stage direct plug-in method (Sheather & Jones 1991;
+/// Wand & Jones 1995, section 3.6.1).
 /// It is generally considered more accurate than Silverman's or Scott's rule
 /// for multimodal or non-Gaussian data.
 pub fn improved_sheather_jones(data: &[f64]) -> f64 {
@@ -541,53 +589,27 @@ pub fn improved_sheather_jones(data: &[f64]) -> f64 {
     // Standardize data
     let mean = data.iter().sum::<f64>() / n as f64;
     let z: Vec<f64> = data.iter().map(|&x| (x - mean) / sigma).collect();
-
-    // Estimate the second derivative of the density using a pilot bandwidth
-    // Direct plug-in method (Sheather & Jones 1991)
     let n_f = n as f64;
 
-    // Step 1: Initial estimate using normal reference rule for psi_6 and psi_8
-    // psi_r for a standard normal is: (-1)^(r/2) * r! / (2^(r/2) * (r/2)! * sqrt(2*pi))
-    // psi_6 (6th derivative at normal) = 15 / (16 sqrt(pi)) for standard normal
-    // psi_8 = -105 / (32 sqrt(pi))
-    let sqrt_2pi = (2.0 * std::f64::consts::PI).sqrt();
-    let psi_6_normal = -15.0 / (16.0 * std::f64::consts::PI.sqrt());
-    let psi_8_normal = 105.0 / (32.0 * std::f64::consts::PI.sqrt());
-
-    // Step 2: Compute pilot bandwidth for estimating psi_4
-    // g_1 = (-6 * sqrt(2) * psi_6 / (n * psi_8))^(1/9)  -- formula from Wand & Jones
-    let g2 = if psi_8_normal.abs() > 1e-30 {
-        ((-2.0 * psi_6_normal) / (n_f * psi_8_normal))
-            .abs()
-            .powf(1.0 / 9.0)
+    // The same robust scale as in Silverman's rule
+    let iqr = interquartile_range(&z);
+    let scale = if iqr > 0.0 {
+        (iqr / 1.34).min(1.0)
     } else {
-        silverman_bandwidth(&z)
+        1.0
     };
-    let g1 = if psi_6_normal.abs() > 1e-30 {
-        (-6.0_f64.sqrt() / (n_f * psi_6_normal * estimate_psi_internal(&z, 4, g2)))
-            .abs()
-            .powf(1.0 / 7.0)
-    } else {
-        silverman_bandwidth(&z)
+    let psi_8 = 105.0 / (32.0 * std::f64::consts::PI.sqrt() * scale.powi(9));
+
+    // The bandwidth for ψᵣ that cancels the leading bias: g^(r+3) = -2 φ^(r)(0) / (n ψᵣ₊₂)
+    let pilot = |r: usize, next: f64| {
+        (-2.0 * gaussian_derivative(0.0, r) / (n_f * next)).powf(1.0 / (r as f64 + 3.0))
     };
+    let psi_6 = estimate_psi_internal(&z, 6, pilot(6, psi_8));
+    let psi_4 = estimate_psi_internal(&z, 4, pilot(4, psi_6));
 
-    // Step 3: Estimate psi_4 using the pilot bandwidth g1
-    let psi_4_est = estimate_psi_internal(&z, 4, g1);
-
-    // Step 4: AMISE-optimal bandwidth
-    // h = (R(K) / (n * mu_2(K)^2 * psi_4))^{1/5}
-    // For Gaussian kernel: R(K)=1/(2 sqrt(pi)), mu_2(K)=1
-    let r_k = 1.0 / (2.0 * sqrt_2pi);
-    let h_opt = if psi_4_est.abs() > 1e-30 {
-        (r_k / (n_f * psi_4_est.abs())).powf(0.2)
-    } else {
-        silverman_bandwidth(&z)
-    };
-
-    // Scale back to original data scale
-    let result = h_opt * sigma;
-    if result.is_finite() && result > 0.0 {
-        result
+    let h = (Kernel::Gaussian.roughness() / (n_f * psi_4)).powf(0.2) * sigma;
+    if h.is_finite() && h > 0.0 {
+        h
     } else {
         silverman_bandwidth(data)
     }
@@ -596,19 +618,21 @@ pub fn improved_sheather_jones(data: &[f64]) -> f64 {
 /// Least-squares cross-validation (LSCV) bandwidth selection.
 ///
 /// Searches over a grid of candidate bandwidths and returns the one that
-/// minimizes the integrated squared error proxy.
+/// minimizes `∫ f̂² - (2/n) Σᵢ f̂₋ᵢ(xᵢ)`, an unbiased estimate of the integrated squared error up
+/// to a constant. The grid goes from 0.1 to 3 times Silverman's bandwidth, converted from the
+/// Gaussian to the given kernel.
 pub fn cross_validation_bandwidth(data: &[f64], kernel: &Kernel) -> f64 {
     let n = data.len();
     if n < 2 {
         return 1.0;
     }
 
-    let h_ref = silverman_bandwidth(data);
+    let h_ref = silverman_bandwidth(data) * kernel.canonical_bandwidth()
+        / Kernel::Gaussian.canonical_bandwidth();
     if h_ref <= 0.0 {
         return 1.0;
     }
 
-    // Grid of candidate bandwidths from 0.1 * h_ref to 3.0 * h_ref
     let n_grid = 40;
     let mut best_h = h_ref;
     let mut best_score = f64::INFINITY;
@@ -620,49 +644,7 @@ pub fn cross_validation_bandwidth(data: &[f64], kernel: &Kernel) -> f64 {
             continue;
         }
 
-        // LSCV score = integral f_h^2 - 2/n sum_i f_{-i}(x_i)
-        // We approximate the first term using the data-based estimate:
-        //   integral f_h^2 approx 1/(n^2 h) sum_i sum_j K_2((x_i - x_j)/h)
-        //   where K_2 is the convolution kernel K*K.
-        // For simplicity we use the leave-one-out density directly.
-
-        // Leave-one-out cross-validation score
-        let mut loo_sum = 0.0;
-        let radius = kernel.support_radius();
-
-        for i_pt in 0..n {
-            let xi = data[i_pt];
-            let mut density = 0.0;
-            for (j_pt, &xj) in data.iter().enumerate() {
-                if i_pt == j_pt {
-                    continue;
-                }
-                let u = (xi - xj) / h;
-                if radius.is_infinite() || u.abs() <= radius {
-                    density += kernel.evaluate(u);
-                }
-            }
-            density /= (n - 1) as f64 * h;
-            loo_sum += density;
-        }
-        let loo_mean = loo_sum / n as f64;
-
-        // Approximate integral f^2: use all-pairs kernel convolution
-        let mut integral_f2 = 0.0;
-        for i_pt in 0..n {
-            for j_pt in 0..n {
-                let u = (data[i_pt] - data[j_pt]) / h;
-                if radius.is_infinite() || u.abs() <= 2.0 * radius {
-                    // K*K convolution evaluated at u: for simplicity we approximate
-                    integral_f2 +=
-                        kernel.evaluate(u / std::f64::consts::SQRT_2) / std::f64::consts::SQRT_2;
-                }
-            }
-        }
-        integral_f2 /= (n as f64) * (n as f64) * h;
-
-        let score = integral_f2 - 2.0 * loo_mean;
-
+        let score = lscv_score(data, kernel, h);
         if score < best_score {
             best_score = score;
             best_h = h;
@@ -674,6 +656,22 @@ pub fn cross_validation_bandwidth(data: &[f64], kernel: &Kernel) -> f64 {
     } else {
         h_ref
     }
+}
+
+/// `∫ f̂² - (2/n) Σᵢ f̂₋ᵢ(xᵢ)` for the bandwidth `h` and at least two points
+fn lscv_score(data: &[f64], kernel: &Kernel, h: f64) -> f64 {
+    let n = data.len() as f64;
+    // Sums over the pairs i < j
+    let (mut overlaps, mut densities) = (0.0, 0.0);
+    for (i, &xi) in data.iter().enumerate() {
+        for &xj in &data[i + 1..] {
+            let u = (xi - xj) / h;
+            overlaps += kernel.convolution(u);
+            densities += kernel.evaluate(u);
+        }
+    }
+    let integral = (kernel.roughness() + 2.0 * overlaps / n) / (n * h);
+    integral - 4.0 * densities / (n * (n - 1.0) * h)
 }
 
 // ---------------------------------------------------------------------------
@@ -1624,6 +1622,146 @@ mod tests {
                     assert_eq!(plain.quantile(p).ok(), other.quantile(p).ok());
                 }
             }
+        }
+    }
+
+    const ALL_KERNELS: [Kernel; 7] = [
+        Kernel::Gaussian,
+        Kernel::Epanechnikov,
+        Kernel::Triangular,
+        Kernel::Uniform,
+        Kernel::Biweight,
+        Kernel::Triweight,
+        Kernel::Cosine,
+    ];
+
+    /// Midpoint rule, whose error for these integrands is far below the tolerances used
+    fn integrate<G: Fn(f64) -> f64>(f: G, lo: f64, hi: f64) -> f64 {
+        let n = 200_000;
+        let step = (hi - lo) / n as f64;
+        (0..n).map(|i| f(lo + (i as f64 + 0.5) * step)).sum::<f64>() * step
+    }
+
+    #[test]
+    fn test_kernel_constants_match_the_kernel() {
+        for kernel in ALL_KERNELS {
+            let reach = kernel.support_radius().min(12.0);
+            let variance = integrate(|u| u * u * kernel.evaluate(u), -reach, reach);
+            let roughness = integrate(|u| kernel.evaluate(u).powi(2), -reach, reach);
+            assert_close(kernel.variance(), variance, 1e-9);
+            assert_close(kernel.roughness(), roughness, 1e-9);
+            assert_close(kernel.convolution(0.0), roughness, 1e-9);
+            for t in [0.3_f64, 0.9, 1.1, 1.7] {
+                // The product is only different from 0 where both supports overlap
+                let (lo, hi) = (t - reach, reach);
+                let want = integrate(|s| kernel.evaluate(s) * kernel.evaluate(s - t), lo, hi);
+                assert_close(kernel.convolution(t), want, 1e-8);
+                assert_eq!(kernel.convolution(t), kernel.convolution(-t));
+            }
+        }
+        assert_eq!(Kernel::Epanechnikov.convolution(2.5), 0.0);
+    }
+
+    /// Two normal samples without randomness: quantiles of N(-2, 1/4) and N(2, 1)
+    fn bimodal_data() -> Vec<f64> {
+        let quantiles = |n: usize, mean: f64, sd: f64| {
+            (0..n).map(move |i| {
+                mean + sd * scirs2_core::numeric::erf::norm_ppf((i as f64 + 0.5) / n as f64)
+            })
+        };
+        quantiles(80, -2.0, 0.5)
+            .chain(quantiles(120, 2.0, 1.0))
+            .collect()
+    }
+
+    fn exponential_data() -> Vec<f64> {
+        (0..200)
+            .map(|i| -(-(i as f64 + 0.5) / 200.0).ln_1p())
+            .collect()
+    }
+
+    /// References: the formulas of Wand & Jones (1995), section 3.6.1, in NumPy
+    #[test]
+    fn test_sheather_jones_references() {
+        assert_close(
+            improved_sheather_jones(&bimodal_data()),
+            0.3762906153270349,
+            1e-9,
+        );
+        assert_close(
+            improved_sheather_jones(&exponential_data()),
+            0.173617712464033,
+            1e-9,
+        );
+    }
+
+    /// References: the score with its integral by piecewise Gauss-Legendre quadrature of the
+    /// squared density estimate between all ends of supports (NumPy)
+    #[test]
+    fn test_cross_validation_references() {
+        let (bimodal, exponential) = (bimodal_data(), exponential_data());
+        for (kernel, h, score, best_bimodal, best_exponential) in [
+            (
+                Kernel::Gaussian,
+                0.8,
+                -0.164608361423813,
+                0.363569684807429,
+                0.138824247584798,
+            ),
+            (
+                Kernel::Epanechnikov,
+                0.8,
+                -0.181031599822895,
+                0.80487215297653,
+                0.265486710296114,
+            ),
+            (
+                Kernel::Triangular,
+                0.8,
+                -0.178975025925995,
+                0.884200789665862,
+                0.291653224703453,
+            ),
+            (
+                Kernel::Uniform,
+                0.8,
+                -0.179645839525116,
+                0.546499001023776,
+                0.175784635266492,
+            ),
+            (
+                Kernel::Biweight,
+                0.8,
+                -0.180176581562177,
+                0.953503428472438,
+                0.314512668310187,
+            ),
+            (
+                Kernel::Triweight,
+                0.8,
+                -0.178897370932672,
+                1.08274903240968,
+                0.357144271456896,
+            ),
+            (
+                Kernel::Cosine,
+                0.8,
+                -0.180897912746652,
+                0.827112552970402,
+                0.27282269602777,
+            ),
+        ] {
+            assert_close(lscv_score(&bimodal, &kernel, h), score, 1e-9);
+            assert_close(
+                cross_validation_bandwidth(&bimodal, &kernel),
+                best_bimodal,
+                1e-9,
+            );
+            assert_close(
+                cross_validation_bandwidth(&exponential, &kernel),
+                best_exponential,
+                1e-9,
+            );
         }
     }
 }
