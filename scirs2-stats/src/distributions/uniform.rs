@@ -10,11 +10,17 @@ use scirs2_core::numeric::{Float, NumCast};
 use scirs2_core::random::{Distribution as RandDistribution, Uniform as RandUniform};
 
 /// Uniform distribution structure
+///
+/// The density of [`Uniform::new`] is zero at the upper bound. [`Uniform::new_closed`] includes
+/// it. The bound has probability zero, so this is the only difference: the distribution function
+/// and its inverse are the same.
 pub struct Uniform<F: Float> {
     /// Lower bound (inclusive)
     pub low: F,
-    /// Upper bound (exclusive)
+    /// Upper bound (exclusive unless the interval is closed)
     pub high: F,
+    /// Whether the density at the upper bound is that of the interior
+    closed: bool,
     /// Random number generator for this distribution
     rand_distr: RandUniform<f64>,
 }
@@ -53,12 +59,45 @@ impl<F: Float + NumCast + std::fmt::Display> Uniform<F> {
             Ok(rand_distr) => Ok(Uniform {
                 low,
                 high,
+                closed: false,
                 rand_distr,
             }),
             Err(_) => Err(StatsError::ComputationError(
                 "Failed to create uniform distribution".to_string(),
             )),
         }
+    }
+
+    /// Create a uniform distribution on the closed interval `[low, high]`
+    ///
+    /// The density at `high` is that of the interior, as in SciPy, instead of zero.
+    ///
+    /// # Arguments
+    ///
+    /// * `low` - Lower bound (inclusive)
+    /// * `high` - Upper bound (inclusive)
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use scirs2_stats::distributions::uniform::Uniform;
+    ///
+    /// let closed = Uniform::new_closed(0.0f64, 2.0).expect("valid bounds");
+    /// assert_eq!(closed.pdf(2.0), 0.5);
+    ///
+    /// let half_open = Uniform::new(0.0f64, 2.0).expect("valid bounds");
+    /// assert_eq!(half_open.pdf(2.0), 0.0);
+    /// ```
+    pub fn new_closed(low: F, high: F) -> StatsResult<Self> {
+        Ok(Self {
+            closed: true,
+            ..Self::new(low, high)?
+        })
+    }
+
+    /// Whether the upper bound belongs to the interval, see [`Self::new_closed`]
+    pub fn is_closed(&self) -> bool {
+        self.closed
     }
 
     /// Calculate the probability density function (PDF) at a given point
@@ -81,8 +120,8 @@ impl<F: Float + NumCast + std::fmt::Display> Uniform<F> {
     /// assert!((pdf_at_one - 0.5).abs() < 1e-10);
     /// ```
     pub fn pdf(&self, x: F) -> F {
-        // PDF is 1/(high-low) for x in [low, high), 0 otherwise
-        if x >= self.low && x < self.high {
+        let inside = x >= self.low && (x < self.high || (self.closed && x == self.high));
+        if inside {
             F::one() / (self.high - self.low)
         } else {
             F::zero()
@@ -393,5 +432,20 @@ mod tests {
         for &sample in samples.iter() {
             assert!((0.0..=1.0).contains(&sample));
         }
+    }
+
+    #[test]
+    fn test_uniform_closed_interval() {
+        let half_open = Uniform::new(2.0f64, 4.0).expect("valid bounds");
+        let closed = Uniform::new_closed(2.0f64, 4.0).expect("valid bounds");
+        assert!(!half_open.is_closed() && closed.is_closed());
+        assert_eq!((half_open.pdf(4.0), closed.pdf(4.0)), (0.0, 0.5));
+        for x in [1.0, 2.0, 3.0, 4.0 + 1e-12, f64::NAN] {
+            assert_eq!(half_open.pdf(x), closed.pdf(x));
+        }
+        for x in [1.0, 2.5, 4.0, 5.0] {
+            assert_eq!(half_open.cdf(x), closed.cdf(x));
+        }
+        assert!(Uniform::new_closed(1.0, 1.0).is_err());
     }
 }
