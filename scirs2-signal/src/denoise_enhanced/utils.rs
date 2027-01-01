@@ -161,7 +161,7 @@ pub fn memory_optimized_denoise_1d(
     }
 
     // Process in blocks
-    let block_size = config.block_size.unwrap_or(4096);
+    let block_size = config.block_size.unwrap_or(4096).max(1024);
     let overlap = 256; // Overlap to handle boundary effects
 
     let mut denoised_signal = Array1::zeros(n);
@@ -170,7 +170,7 @@ pub fn memory_optimized_denoise_1d(
     let mut combined_retention_rate = 0.0;
     let mut block_count = 0;
 
-    for start in (0..n).step_by(block_size - overlap) {
+    for start in (0..n).step_by(block_size.saturating_sub(overlap).max(1)) {
         let end = (start + block_size).min(n);
         let block = signal
             .slice(scirs2_core::ndarray::s![start..end])
@@ -200,6 +200,9 @@ pub fn memory_optimized_denoise_1d(
         }
         combined_retention_rate += block_result.retention_rate;
         block_count += 1;
+        if end == n {
+            break;
+        }
     }
 
     // Average the results
@@ -291,16 +294,15 @@ pub fn compute_patch_similarity_1d(
     let n = signal.len();
     let half_patch = patch_size / 2;
 
-    let start_i = i.saturating_sub(half_patch);
-    let end_i = (i + half_patch + 1).min(n);
-    let start_j = j.saturating_sub(half_patch);
-    let end_j = (j + half_patch + 1).min(n);
+    // Places that are in the signal for both patches
+    let before = half_patch.min(i).min(j);
+    let after = half_patch.min(n - 1 - i.max(j));
 
     // Compute patch difference
     let mut diff_sum = 0.0;
     let mut count = 0;
 
-    for (ki, kj) in (start_i..end_i).zip(start_j..end_j) {
+    for (ki, kj) in (i - before..=i + after).zip(j - before..=j + after) {
         let diff = signal[ki] - signal[kj];
         diff_sum += diff * diff;
         count += 1;

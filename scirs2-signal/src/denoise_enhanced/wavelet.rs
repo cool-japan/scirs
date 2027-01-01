@@ -32,6 +32,12 @@ pub fn denoise_wavelet_2d(
         check_finite(*val, "image")?;
     }
 
+    if config.threshold_rule == ThresholdRule::CrossValidation {
+        return Err(SignalError::NotImplemented(
+            "Cross-validation for images".to_string(),
+        ));
+    }
+
     let (rows, cols) = image.dim();
     // Guard against underflow: need at least rows/cols >= 4 to compute max_levels
     let min_dim = rows.min(cols);
@@ -141,8 +147,12 @@ fn standard_denoise_1d(
     let noise_sigma = estimate_noise_mad(finest);
 
     // Apply thresholding
+    let validated = match config.threshold_rule {
+        ThresholdRule::CrossValidation => cross_validated_thresholds(signal, &coeffs, config)?,
+        _ => None,
+    };
     let (thresholded_coeffs, thresholds, retention_rates) =
-        apply_thresholding(&coeffs, noise_sigma, config)?;
+        threshold_levels(&coeffs, noise_sigma, config, validated.as_deref())?;
 
     // Reconstruct signal
     let waverec_input = thresholded_coeffs.to_wavedec();
@@ -284,11 +294,87 @@ pub fn estimate_noise_2d(detail: &Array2<f64>) -> f64 {
     estimate_noise_mad(&flat_array)
 }
 
+/// Thresholds of all levels by twofold cross-validation (Nason, J. R. Stat. Soc. B 58, 463, 1996), or nothing for
+/// signals that are too short
+///
+/// The even and the odd samples have independent noise. At each level the thresholded coefficients of
+/// one half are compared with those of the other half, interpolated to the same places.
+fn cross_validated_thresholds(
+    signal: &Array1<f64>,
+    coeffs: &DecompositionResult,
+    config: &DenoiseConfig,
+) -> SignalResult<Option<Vec<f64>>> {
+    let n = signal.len() / 2;
+    let count = coeffs.details.len();
+    if n < 32 || count < 2 {
+        return Ok(None);
+    }
+    // The levels of a half are the coarser ones of the whole
+    let decompose = |half: &dyn Fn(usize) -> f64| -> SignalResult<DecompositionResult> {
+        let half: Vec<f64> = (0..n).map(half).collect();
+        let result = wavedec(&half, config.wavelet, Some(count - 1), None)?;
+        Ok(DecompositionResult::from_wavedec(result))
+    };
+    let even = |i: usize| signal[2 * i];
+    let odd = |i: usize| signal[2 * i + 1];
+    let pairs = [
+        (
+            decompose(&even)?,
+            decompose(&|i| 0.5 * (odd(i.saturating_sub(1)) + odd(i)))?,
+        ),
+        (
+            decompose(&odd)?,
+            decompose(&|i| 0.5 * (even(i) + even((i + 1).min(n - 1))))?,
+        ),
+    ];
+    // Correction for the smaller number of samples
+    let factor = (1.0 - 2.0_f64.ln() / (2.0 * n as f64).ln()).powf(-0.5);
+    let mut thresholds = Vec::with_capacity(count);
+    for level in 0..count - 1 {
+        let values: Vec<(f64, f64)> = pairs
+            .iter()
+            .filter_map(|(a, b)| Some((a.details.get(level)?, b.details.get(level)?)))
+            .flat_map(|(a, b)| a.iter().copied().zip(b.iter().copied()))
+            .collect();
+        let error = |threshold: f64| -> f64 {
+            values
+                .iter()
+                .map(|(x, y)| {
+                    let shrunk = x.signum() * (x.abs() - threshold).max(0.0);
+                    (shrunk - y) * (shrunk - y)
+                })
+                .sum()
+        };
+        let candidates = values.iter().map(|(x, _)| x.abs());
+        let best = candidates.fold((error(0.0), 0.0), |best, threshold| {
+            let error = error(threshold);
+            if error < best.0 {
+                (error, threshold)
+            } else {
+                best
+            }
+        });
+        thresholds.push(factor * best.1);
+    }
+    // No half has the finest level, whose noise is the same as that of the next one
+    thresholds.extend(thresholds.last().copied());
+    Ok((thresholds.len() == count).then_some(thresholds))
+}
+
 /// Apply thresholding to wavelet coefficients
 pub fn apply_thresholding(
     coeffs: &DecompositionResult,
     noise_sigma: f64,
     config: &DenoiseConfig,
+) -> SignalResult<(DecompositionResult, Vec<f64>, Vec<f64>)> {
+    threshold_levels(coeffs, noise_sigma, config, None)
+}
+
+fn threshold_levels(
+    coeffs: &DecompositionResult,
+    noise_sigma: f64,
+    config: &DenoiseConfig,
+    given: Option<&[f64]>,
 ) -> SignalResult<(DecompositionResult, Vec<f64>, Vec<f64>)> {
     let mut thresholded = coeffs.clone();
     let mut thresholds = Vec::new();
@@ -296,71 +382,16 @@ pub fn apply_thresholding(
 
     // Process each detail level
     for (level, detail) in coeffs.details.iter().enumerate() {
-        let n = detail.len() as f64;
-
-        // Compute threshold based on selection rule
-        let threshold = match config.threshold_rule {
-            ThresholdRule::Universal => noise_sigma * (2.0 * n.ln()).sqrt(),
-            ThresholdRule::SURE => {
-                crate::denoise_enhanced::thresholding::compute_sure_threshold(detail, noise_sigma)?
+        let (level_threshold, thresholded_detail, retention_rate) = match given {
+            Some(given) => {
+                let config = DenoiseConfig {
+                    threshold_rule: ThresholdRule::Custom(given[level]),
+                    level_dependent: false,
+                    ..config.clone()
+                };
+                threshold_detail(detail, noise_sigma, level, &config)?
             }
-            ThresholdRule::Bayes => {
-                crate::denoise_enhanced::thresholding::compute_bayes_threshold(detail, noise_sigma)
-            }
-            ThresholdRule::Minimax => {
-                crate::denoise_enhanced::thresholding::compute_minimax_threshold(n, noise_sigma)
-            }
-            ThresholdRule::CrossValidation => {
-                crate::denoise_enhanced::thresholding::compute_cv_threshold(detail, noise_sigma)?
-            }
-            ThresholdRule::FDR { q } => {
-                crate::denoise_enhanced::thresholding::compute_fdr_threshold(
-                    detail,
-                    noise_sigma,
-                    q,
-                )?
-            }
-            ThresholdRule::Custom(t) => t,
-        };
-
-        // Apply level-dependent scaling if enabled
-        let level_threshold = if config.level_dependent {
-            threshold * (2.0_f64).powf(level as f64 / 2.0)
-        } else {
-            threshold
-        };
-
-        // Apply thresholding method
-        let (thresholded_detail, retention_rate) = match config.method {
-            ThresholdMethod::Soft => {
-                crate::denoise_enhanced::thresholding::soft_threshold(detail, level_threshold)
-            }
-            ThresholdMethod::Hard => {
-                crate::denoise_enhanced::thresholding::hard_threshold(detail, level_threshold)
-            }
-            ThresholdMethod::Garotte => {
-                crate::denoise_enhanced::thresholding::garotte_threshold(detail, level_threshold)
-            }
-            ThresholdMethod::SCAD { a } => {
-                crate::denoise_enhanced::thresholding::scad_threshold(detail, level_threshold, a)
-            }
-            ThresholdMethod::Firm { alpha } => {
-                crate::denoise_enhanced::thresholding::firm_threshold(
-                    detail,
-                    level_threshold,
-                    alpha,
-                )
-            }
-            ThresholdMethod::Hyperbolic => {
-                crate::denoise_enhanced::thresholding::hyperbolic_threshold(detail, level_threshold)
-            }
-            ThresholdMethod::Block { block_size } => {
-                crate::denoise_enhanced::thresholding::block_threshold(
-                    detail,
-                    level_threshold,
-                    block_size,
-                )?
-            }
+            None => threshold_detail(detail, noise_sigma, level, config)?,
         };
 
         thresholded.details[level] = thresholded_detail;
@@ -371,6 +402,75 @@ pub fn apply_thresholding(
     Ok((thresholded, thresholds, retention_rates))
 }
 
+/// Threshold the detail coefficients of one level: threshold, coefficients and share of those kept
+fn threshold_detail(
+    detail: &Array1<f64>,
+    noise_sigma: f64,
+    level: usize,
+    config: &DenoiseConfig,
+) -> SignalResult<(f64, Array1<f64>, f64)> {
+    let n = detail.len() as f64;
+
+    // Compute threshold based on selection rule
+    let threshold = match config.threshold_rule {
+        ThresholdRule::Universal => noise_sigma * (2.0 * n.ln()).sqrt(),
+        ThresholdRule::SURE => {
+            crate::denoise_enhanced::thresholding::compute_sure_threshold(detail, noise_sigma)?
+        }
+        ThresholdRule::Bayes => {
+            crate::denoise_enhanced::thresholding::compute_bayes_threshold(detail, noise_sigma)
+        }
+        ThresholdRule::Minimax => {
+            crate::denoise_enhanced::thresholding::compute_minimax_threshold(n, noise_sigma)
+        }
+        ThresholdRule::CrossValidation => {
+            crate::denoise_enhanced::thresholding::compute_cv_threshold(detail, noise_sigma)?
+        }
+        ThresholdRule::FDR { q } => {
+            crate::denoise_enhanced::thresholding::compute_fdr_threshold(detail, noise_sigma, q)?
+        }
+        ThresholdRule::Custom(t) => t,
+    };
+
+    // Apply level-dependent scaling if enabled
+    let level_threshold = if config.level_dependent {
+        threshold * (2.0_f64).powf(level as f64 / 2.0)
+    } else {
+        threshold
+    };
+
+    // Apply thresholding method
+    let (thresholded_detail, retention_rate) = match config.method {
+        ThresholdMethod::Soft => {
+            crate::denoise_enhanced::thresholding::soft_threshold(detail, level_threshold)
+        }
+        ThresholdMethod::Hard => {
+            crate::denoise_enhanced::thresholding::hard_threshold(detail, level_threshold)
+        }
+        ThresholdMethod::Garotte => {
+            crate::denoise_enhanced::thresholding::garotte_threshold(detail, level_threshold)
+        }
+        ThresholdMethod::SCAD { a } => {
+            crate::denoise_enhanced::thresholding::scad_threshold(detail, level_threshold, a)
+        }
+        ThresholdMethod::Firm { alpha } => {
+            crate::denoise_enhanced::thresholding::firm_threshold(detail, level_threshold, alpha)
+        }
+        ThresholdMethod::Hyperbolic => {
+            crate::denoise_enhanced::thresholding::hyperbolic_threshold(detail, level_threshold)
+        }
+        ThresholdMethod::Block { block_size } => {
+            crate::denoise_enhanced::thresholding::block_threshold(
+                detail,
+                level_threshold,
+                block_size,
+            )?
+        }
+    };
+
+    Ok((level_threshold, thresholded_detail, retention_rate))
+}
+
 /// Threshold a 2D subband
 pub fn threshold_subband(
     subband: &Array2<f64>,
@@ -378,46 +478,11 @@ pub fn threshold_subband(
     level: usize,
     config: &DenoiseConfig,
 ) -> SignalResult<(f64, Array2<f64>, f64)> {
-    let n = subband.len() as f64;
-
-    // Compute threshold
-    let threshold = match config.threshold_rule {
-        ThresholdRule::Universal => noise_sigma * (2.0 * n.ln()).sqrt(),
-        ThresholdRule::Bayes => {
-            // Simplified Bayes threshold for 2D
-            noise_sigma * noise_sigma / (subband.var(0.0) + noise_sigma * noise_sigma).sqrt()
-        }
-        ThresholdRule::Custom(t) => t,
-        _ => noise_sigma * (2.0 * n.ln()).sqrt(), // Default to universal
-    };
-
-    // Apply level-dependent scaling
-    let level_threshold = if config.level_dependent {
-        threshold * (2.0_f64).powf(level as f64 / 2.0)
-    } else {
-        threshold
-    };
-
-    // Apply thresholding (soft thresholding for simplicity)
-    let mut thresholded = subband.clone();
-    let mut retained_count = 0;
-
-    for val in thresholded.iter_mut() {
-        if val.abs() > level_threshold {
-            if val.abs() > level_threshold {
-                *val = val.signum() * (val.abs() - level_threshold);
-                retained_count += 1;
-            } else {
-                *val = 0.0;
-            }
-        } else {
-            *val = 0.0;
-        }
-    }
-
-    let retention_rate = retained_count as f64 / subband.len() as f64;
-
-    Ok((level_threshold, thresholded, retention_rate))
+    let flat = Array1::from_iter(subband.iter().copied());
+    let (threshold, flat, retention_rate) = threshold_detail(&flat, noise_sigma, level, config)?;
+    let thresholded = Array2::from_shape_vec(subband.dim(), flat.to_vec())
+        .map_err(|e| SignalError::ComputationError(e.to_string()))?;
+    Ok((threshold, thresholded, retention_rate))
 }
 
 /// Compute effective degrees of freedom
@@ -492,7 +557,7 @@ pub fn compute_quality_metrics(
     v_retention: &[f64],
     d_retention: &[f64],
 ) -> QualityMetrics {
-    // Compute SNR improvement (simplified)
+    // The clean image is unknown: ratio of the image to what was removed
     let noise_power: f64 = original
         .iter()
         .zip(denoised.iter())

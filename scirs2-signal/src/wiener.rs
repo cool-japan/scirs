@@ -295,8 +295,9 @@ pub fn wiener_filter_time(
 
 /// Applies an iterative Wiener filter for enhanced signal restoration.
 ///
-/// The iterative approach refines the signal estimate in each iteration,
-/// potentially achieving better restoration than a single-pass filter.
+/// The first iteration is [`wiener_filter_freq`]; the next ones filter the signal again with the power spectrum of the
+/// last estimate (Lim and Oppenheim, Proc. IEEE 67, 1586, 1979). In the time domain
+/// ([`wiener_filter_time`]) there is nothing to iterate.
 ///
 /// # Arguments
 /// * `signal` - Noisy input signal
@@ -315,35 +316,38 @@ pub fn iterative_wiener_filter(
         None => estimate_noise_power(signal)?,
     };
 
-    // Initialize with noisy signal
-    let mut current_estimate = signal.clone();
-
-    // Iterative refinement
-    for _ in 0..config.max_iterations {
-        // Create config with current estimate of SNR
-        let mut iter_config = config.clone();
-
-        // Estimate signal power from current estimate
-        let signal_power = estimate_signal_power(&current_estimate)?;
-
-        // Skip iteration if signal power is too small
-        if signal_power < config.regularization {
-            break;
-        }
-
-        // Update SNR estimate for this iteration
-        let snr = signal_power / noise_power;
-        iter_config.prior_snr = Some(snr);
-
-        // Apply Wiener filter with updated parameters
-        if config.frequency_domain {
-            current_estimate = wiener_filter_freq(&current_estimate, &iter_config)?;
-        } else {
-            current_estimate = wiener_filter_time(&current_estimate, &iter_config)?;
-        }
+    let fixed = WienerConfig {
+        noise_power: Some(noise_power),
+        ..config.clone()
+    };
+    if config.max_iterations == 0 {
+        return Ok(signal.clone());
     }
-
-    Ok(current_estimate)
+    if !config.frequency_domain {
+        // The local means and variances do not depend on the estimate
+        return wiener_filter_time(signal, &fixed);
+    }
+    let mut estimate = wiener_filter_freq(signal, &fixed)?;
+    let spectrum = scirs2_fft::fft(&signal.to_vec(), Some(signal.len()))?;
+    let noise = signal.len() as f64 * noise_power / config.prior_snr.unwrap_or(1.0);
+    for _ in 1..config.max_iterations {
+        let powers = scirs2_fft::fft(&estimate.to_vec(), Some(signal.len()))?;
+        let filtered: Vec<_> = spectrum
+            .iter()
+            .zip(&powers)
+            .map(|(bin, power)| {
+                let power = power.norm_sqr();
+                bin * if power > 0.0 {
+                    power / (power + noise)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let filtered = scirs2_fft::ifft(&filtered, Some(signal.len()))?;
+        estimate = filtered.iter().map(|c| c.re).collect();
+    }
+    Ok(estimate)
 }
 
 /// Applies a 2D Wiener filter to a noisy image.
@@ -378,11 +382,7 @@ pub fn wiener_filter_2d(
     // Estimate noise _power if not provided
     let noise_var = match noise_power {
         Some(np) => np,
-        None => {
-            // Flatten image and estimate noise
-            let flat_image = Array1::from_iter(image.iter().cloned());
-            estimate_noise_power(&flat_image)?
-        }
+        None => estimate_noise_power_2d(image)?,
     };
 
     // Initialize denoised image
@@ -561,8 +561,9 @@ pub fn spectral_subtraction(
 ///
 /// # Arguments
 /// * `signal` - Noisy input signal
-/// * `signal_psd` - Power spectral density of the clean signal (None = estimate)
-/// * `noise_psd` - Power spectral density of the noise (None = estimate)
+/// * `signal_psd` - Power spectral density of the clean signal at the frequencies 0 to n/2, scaled so that white noise
+///   has its variance at each frequency (None = smoothed periodogram less the noise)
+/// * `noise_psd` - Power spectral density of the noise (None = white noise, estimated)
 ///
 /// # Returns
 /// * The denoised signal
@@ -586,6 +587,18 @@ pub fn psd_wiener_filter(
         }
     };
 
+    // Estimate noise PSD if not provided
+    let n_psd = match noise_psd {
+        Some(psd) => psd.clone(),
+        None => {
+            // Use noise estimation method
+            let noise_var = estimate_noise_power(signal)?;
+
+            // Create flat noise PSD
+            Array1::from_elem(n / 2 + 1, noise_var)
+        }
+    };
+
     // Estimate signal PSD if not provided
     let s_psd = match signal_psd {
         Some(psd) => psd.clone(),
@@ -597,20 +610,13 @@ pub fn psd_wiener_filter(
                 psd_est[i] = fft_result[i].norm_sqr() / n as f64;
             }
 
-            // Apply smoothing
-            smooth_psd(&psd_est)
-        }
-    };
-
-    // Estimate noise PSD if not provided
-    let n_psd = match noise_psd {
-        Some(psd) => psd.clone(),
-        None => {
-            // Use noise estimation method
-            let noise_var = estimate_noise_power(signal)?;
-
-            // Create flat noise PSD
-            Array1::from_elem(n / 2 + 1, noise_var)
+            // Smoothed power, less that of the noise
+            let mut psd_est = smooth_psd(&psd_est);
+            for (i, power) in psd_est.iter_mut().enumerate() {
+                let noise = n_psd.get(i).copied().unwrap_or(0.0);
+                *power = (*power - noise).max(0.0);
+            }
+            psd_est
         }
     };
 
@@ -666,8 +672,9 @@ pub fn psd_wiener_filter(
 
 /// Applies a Kalman-Wiener filter for time-varying noise conditions.
 ///
-/// This implementation combines aspects of Kalman filtering and Wiener filtering
-/// to handle non-stationary noise conditions.
+/// The signal is a random walk whose steps have the variance `process_var`. A Kalman filter and the backward recursion
+/// of Rauch, Tung and Striebel give the estimate with the least mean square error from all samples,
+/// i.e. the Wiener filter (smoother) of this model; the first value is not known before.
 ///
 /// # Arguments
 /// * `signal` - Noisy input signal
@@ -691,75 +698,56 @@ pub fn kalman_wiener_filter(
         ));
     }
 
-    // Initialize filter state
-    let mut x_est = 0.0; // State estimate
-    let mut p_est = 1.0; // Error covariance
-
-    // Initialize output array
-    let mut filtered = Array1::zeros(n);
-
-    // Apply Kalman filter
-    for i in 0..n {
-        // Prediction step
-        let x_pred = x_est;
-        let p_pred = p_est + process_var;
-
-        // Update step
-        let k_gain = p_pred / (p_pred + measurement_var);
-        x_est = x_pred + k_gain * (signal[i] - x_pred);
-        p_est = (1.0 - k_gain) * p_pred;
-
-        // Store filtered value
-        filtered[i] = x_est;
+    if n == 0 {
+        return Ok(signal.clone());
     }
-
+    let mut filtered = signal.clone();
+    let mut variances = vec![measurement_var; n];
+    for i in 1..n {
+        let predicted = variances[i - 1] + process_var;
+        let gain = predicted / (predicted + measurement_var);
+        filtered[i] = filtered[i - 1] + gain * (signal[i] - filtered[i - 1]);
+        variances[i] = gain * measurement_var;
+    }
+    for i in (0..n - 1).rev() {
+        let gain = variances[i] / (variances[i] + process_var);
+        filtered[i] += gain * (filtered[i + 1] - filtered[i]);
+    }
     Ok(filtered)
 }
 
-/// Helper function to estimate the noise power from a signal
-#[allow(dead_code)]
+/// Variance of white noise in a signal, from the median size of differences that vanish for smooth signals
 fn estimate_noise_power(signal: &Array1<f64>) -> SignalResult<f64> {
-    // Compute _signal median
-    let mut values = signal.to_vec();
-    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-    let median = if values.len() % 2 == 0 {
-        (values[values.len() / 2 - 1] + values[values.len() / 2]) / 2.0
-    } else {
-        values[values.len() / 2]
-    };
-
-    // Compute median absolute deviation (MAD)
-    let mut deviations = values
-        .iter()
-        .map(|&x| (x - median).abs())
-        .collect::<Vec<f64>>();
-    deviations.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-    let mad = if deviations.len() % 2 == 0 {
-        (deviations[deviations.len() / 2 - 1] + deviations[deviations.len() / 2]) / 2.0
-    } else {
-        deviations[deviations.len() / 2]
-    };
-
-    // Estimate noise variance (for Gaussian noise)
-    // Scale factor 1.4826 makes MAD consistent with standard deviation for normal distribution
-    let noise_std = 1.4826 * mad;
-    let noise_var = noise_std.powi(2);
-
-    Ok(noise_var)
+    let differences = signal.windows(3).into_iter();
+    let sizes = differences.map(|w| (w[0] - 2.0 * w[1] + w[2]).abs() / 6.0_f64.sqrt());
+    Ok(variance_from_sizes(sizes.collect()))
 }
 
-/// Helper function to estimate the signal power
-#[allow(dead_code)]
-fn estimate_signal_power(signal: &Array1<f64>) -> SignalResult<f64> {
-    // Compute mean
-    let mean = signal.mean_or(0.0);
+/// The same for an image, with second differences in both directions (Immerkaer, 1996)
+fn estimate_noise_power_2d(image: &Array2<f64>) -> SignalResult<f64> {
+    if image.nrows() < 3 || image.ncols() < 3 {
+        return estimate_noise_power(&Array1::from_iter(image.iter().copied()));
+    }
+    let weights = [1.0, -2.0, 1.0];
+    let sizes = image.windows((3, 3)).into_iter().map(|window| {
+        let sum: f64 = window
+            .indexed_iter()
+            .map(|((i, j), x)| weights[i] * weights[j] * x)
+            .sum();
+        sum.abs() / 6.0
+    });
+    Ok(variance_from_sizes(sizes.collect()))
+}
 
-    // Compute variance (_signal power)
-    let power = signal.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / signal.len() as f64;
-
-    Ok(power)
+/// Variance of normal variables whose absolute values are given, from the median
+fn variance_from_sizes(mut sizes: Vec<f64>) -> f64 {
+    if sizes.is_empty() {
+        return 0.0;
+    }
+    sizes.sort_by(f64::total_cmp);
+    let n = sizes.len();
+    let median = 0.5 * (sizes[(n - 1) / 2] + sizes[n / 2]);
+    (1.482602218505602 * median).powi(2)
 }
 
 /// Helper function to pad a signal for boundary handling
@@ -806,4 +794,75 @@ fn smooth_psd(psd: &Array1<f64>) -> Array1<f64> {
     }
 
     smoothed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prediction_error::tests::noise;
+
+    fn squares<'a>(x: impl IntoIterator<Item = &'a f64>) -> f64 {
+        x.into_iter().map(|x| x * x).sum()
+    }
+
+    /// The smoother solves `(x - y) / r + D^T D x / q = 0` with the first differences D
+    #[test]
+    fn random_walk() {
+        let n = 200;
+        let mut level = 3.0;
+        let clean: Array1<f64> = noise(n, 5)
+            .into_iter()
+            .map(|step| {
+                level += 0.3 * step;
+                level
+            })
+            .collect();
+        let noisy = &clean + &Array1::from(noise(n, 9));
+        let (q, r) = (0.09 / 12.0, 1.0 / 12.0);
+        let x = kalman_wiener_filter(&noisy, q, r).expect("smoother");
+        for i in 0..n {
+            let mut rest = (x[i] - noisy[i]) / r;
+            if i > 0 {
+                rest += (x[i] - x[i - 1]) / q;
+            }
+            if i + 1 < n {
+                rest += (x[i] - x[i + 1]) / q;
+            }
+            assert!(rest.abs() < 1e-11, "{i} {rest}");
+        }
+        let ratio = squares(&(&x - &clean)) / squares(&(&noisy - &clean));
+        assert!(ratio < 0.25, "{ratio}");
+    }
+
+    #[test]
+    fn estimated_noise_and_spectra() {
+        let n = 512;
+        let clean = Array1::from_shape_fn(n, |i| {
+            let t = i as f64 * std::f64::consts::TAU / n as f64;
+            2.0 * (6.0 * t).sin() + (17.0 * t).cos()
+        });
+        // Nearly normal: the estimate supposes so
+        let parts = [21, 22, 23, 24].map(|seed| Array1::from(noise(n, seed)));
+        let disturbance = (&parts[0] + &parts[1] + &parts[2] + &parts[3]) / 2.0;
+        let noisy = &clean + &disturbance;
+        let variance = estimate_noise_power(&noisy).expect("noise");
+        assert!((variance * 12.0 - 1.0).abs() < 0.3, "{}", variance * 12.0);
+        let config = |max_iterations| WienerConfig {
+            max_iterations,
+            ..WienerConfig::default()
+        };
+        let ratio = |x: Array1<f64>| squares(&(x - &clean)) / squares(&disturbance);
+        let one = ratio(iterative_wiener_filter(&noisy, &config(1)).expect("Wiener"));
+        let many = ratio(iterative_wiener_filter(&noisy, &config(10)).expect("Wiener"));
+        assert!(one < 0.3 && many < 0.1, "{one} {many}");
+        let found = ratio(psd_wiener_filter(&noisy, None, None).expect("Wiener"));
+        assert!(found < 0.3, "{found}");
+
+        let clean =
+            Array2::from_shape_fn((40, 30), |(i, j)| (i as f64 / 9.0).sin() + 0.02 * j as f64);
+        let disturbance = Array2::from_shape_vec((40, 30), noise(1200, 2)).expect("shape");
+        let found = wiener_filter_2d(&(&clean + &disturbance), None, None).expect("Wiener");
+        let ratio = squares(&(&found - &clean)) / squares(&disturbance);
+        assert!(ratio < 0.5, "{ratio}");
+    }
 }

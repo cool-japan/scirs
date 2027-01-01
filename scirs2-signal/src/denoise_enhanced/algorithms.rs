@@ -5,6 +5,7 @@
 //! filtering, Wiener filtering, and adaptive LMS filtering.
 
 use super::types::*;
+use super::utils::compute_patch_similarity_1d;
 use crate::error::{SignalError, SignalResult};
 use scirs2_core::ndarray::{s, Array1, Array2};
 use scirs2_core::parallel_ops::*;
@@ -85,79 +86,7 @@ pub fn denoise_total_variation_1d(
     config: &TotalVariationConfig,
 ) -> SignalResult<Array1<f64>> {
     check_positive(config.lambda, "lambda")?;
-
-    let n = signal.len();
-    let mut denoised = signal.clone();
-    let lambda = config.lambda;
-    let max_iter = config.max_iterations;
-    let tolerance = config.tolerance;
-
-    // Iterative solution using projected gradient descent
-    for _iter in 0..max_iter {
-        let mut gradient = Array1::zeros(n);
-        let mut tv_term = Array1::zeros(n);
-
-        // Compute total variation gradient
-        for i in 1..n - 1 {
-            let left_diff = denoised[i] - denoised[i - 1];
-            let right_diff = denoised[i + 1] - denoised[i];
-
-            // TV regularization term (finite differences)
-            let left_sign = if left_diff.abs() > 1e-12 {
-                left_diff.signum()
-            } else {
-                0.0
-            };
-            let right_sign = if right_diff.abs() > 1e-12 {
-                right_diff.signum()
-            } else {
-                0.0
-            };
-
-            tv_term[i] = lambda * (left_sign - right_sign);
-        }
-
-        // Handle boundary conditions
-        if n > 1 {
-            let first_diff = denoised[1] - denoised[0];
-            tv_term[0] = -lambda
-                * if first_diff.abs() > 1e-12 {
-                    first_diff.signum()
-                } else {
-                    0.0
-                };
-
-            let last_diff = denoised[n - 1] - denoised[n - 2];
-            tv_term[n - 1] = lambda
-                * if last_diff.abs() > 1e-12 {
-                    last_diff.signum()
-                } else {
-                    0.0
-                };
-        }
-
-        // Compute full gradient
-        for i in 0..n {
-            gradient[i] = denoised[i] - signal[i] + tv_term[i];
-        }
-
-        // Update with step size
-        let step_size = config.step_size;
-        let mut max_change = 0.0f64;
-
-        for i in 0..n {
-            let old_val = denoised[i];
-            denoised[i] -= step_size * gradient[i];
-            max_change = max_change.max((denoised[i] - old_val).abs());
-        }
-
-        // Check convergence
-        if max_change < tolerance {
-            break;
-        }
-    }
-
-    Ok(denoised)
+    crate::tv::tv_denoise_1d(signal, config.lambda, &crate::tv::TvConfig::default())
 }
 
 /// Bilateral filtering for 1D signals
@@ -244,58 +173,41 @@ pub fn denoise_bilateral_1d(
 /// Wiener filtering for signal denoising
 pub fn denoise_wiener_1d(signal: &Array1<f64>, config: &WienerConfig) -> SignalResult<Array1<f64>> {
     let n = signal.len();
-
-    // Pad to power of 2 for efficient FFT
-    let padded_size = n.next_power_of_two();
-    let mut padded_signal = vec![0.0; padded_size];
-    padded_signal[..n].copy_from_slice(signal.as_slice().expect("Operation failed"));
-
-    // Convert to complex for FFT
-    let complex_signal: Vec<_> = padded_signal
-        .iter()
-        .map(|&x| scirs2_core::numeric::Complex64::new(x, 0.0))
-        .collect();
-
-    // Compute FFT
-    let signal_fft = fft(&complex_signal, Some(complex_signal.len()))?;
+    if n == 0 {
+        return Ok(signal.clone());
+    }
+    let signal_fft = fft(&signal.to_vec(), Some(n))?;
 
     // Estimate noise power spectral density
+    let powers: Vec<f64> = signal_fft.iter().map(|c| c.norm_sqr()).collect();
+    let mean = |bins: &[f64]| bins.iter().sum::<f64>() / bins.len() as f64;
     let noise_psd = match config.noise_estimation {
-        WienerNoiseEstimation::Constant(noise_power) => noise_power,
+        // White noise has n times its variance in each bin
+        WienerNoiseEstimation::Constant(noise_power) => n as f64 * noise_power,
         WienerNoiseEstimation::HighFrequency => {
-            // Estimate from high-frequency components
-            let high_freq_start = padded_size * 3 / 4;
-            let high_freq_power: f64 = signal_fft[high_freq_start..]
-                .iter()
-                .map(|c| c.norm_sqr())
-                .sum::<f64>()
-                / (padded_size - high_freq_start) as f64;
-            high_freq_power
+            // The upper quarter of the frequencies on both sides of the Nyquist frequency n / 2
+            let first = (3 * n).div_ceil(8);
+            mean(&powers[first..(n - first + 1).max(first + 1).min(n)])
         }
-        WienerNoiseEstimation::MinimumStatistics => {
-            // Estimate using minimum statistics in frequency domain
-            let window_size = padded_size / 8;
-            let mut min_power = f64::INFINITY;
-
-            for i in 0..padded_size - window_size {
-                let window_power: f64 = signal_fft[i..i + window_size]
-                    .iter()
-                    .map(|c| c.norm_sqr())
-                    .sum::<f64>()
-                    / window_size as f64;
-                min_power = min_power.min(window_power);
-            }
-            min_power
-        }
+        WienerNoiseEstimation::MinimumStatistics => powers[..n / 2 + 1]
+            .windows((n / 16).max(1))
+            .map(mean)
+            .fold(f64::INFINITY, f64::min),
     };
 
-    // Apply Wiener filter
-    let mut filtered_fft = Vec::with_capacity(padded_size);
-    for i in 0..padded_size {
-        let signal_power = signal_fft[i].norm_sqr();
-        let wiener_gain = signal_power / (signal_power + noise_psd);
-        filtered_fft.push(signal_fft[i] * wiener_gain);
-    }
+    // The power of the signal is what exceeds that of the noise
+    let filtered_fft: Vec<_> = signal_fft
+        .iter()
+        .zip(&powers)
+        .map(|(bin, &power)| {
+            let gain = if power > noise_psd {
+                1.0 - noise_psd / power
+            } else {
+                0.0
+            };
+            bin * gain
+        })
+        .collect();
 
     // Inverse FFT
     let filtered_complex = ifft(&filtered_fft, Some(filtered_fft.len()))?;
@@ -333,20 +245,31 @@ pub fn denoise_adaptive_lms(
     }
 
     // LMS adaptation
-    for i in filter_length..n {
-        // Extract input vector
-        let input = &signal.as_slice().expect("Operation failed")[i - filter_length..i];
+    if weights.len() != filter_length {
+        return Err(SignalError::ValueError(
+            "The initial weights must have the length of the filter".to_string(),
+        ));
+    }
+    let delay = if config.prediction_mode {
+        1
+    } else {
+        config.delay
+    };
+    if delay == 0 {
+        return Err(SignalError::ValueError(
+            "The delay of the reference must be positive".to_string(),
+        ));
+    }
+    let first = filter_length + delay - 1;
+    let samples = signal.to_vec();
+    for i in first..n {
+        // Samples up to the delay before the present one
+        let input = &samples[i - first..i + 1 - delay];
 
         // Compute filter output
         let output: f64 = weights.iter().zip(input.iter()).map(|(w, x)| w * x).sum();
 
-        // Desired signal (delayed version for prediction)
-        let desired = if config.prediction_mode {
-            signal[i]
-        } else {
-            // For noise cancellation, use a reference or delayed signal
-            signal[i - config.delay]
-        };
+        let desired = signal[i];
 
         // Error signal
         let error = desired - output;
@@ -360,12 +283,13 @@ pub fn denoise_adaptive_lms(
         denoised[i] = if config.prediction_mode {
             output // Predicted signal
         } else {
-            desired - output // Noise-reduced signal
+            // What is not predictable over the delay: periodic interference is removed
+            desired - output
         };
     }
 
     // Handle initial samples
-    for i in 0..filter_length {
+    for i in 0..first.min(n) {
         denoised[i] = signal[i];
     }
 
@@ -452,40 +376,6 @@ pub fn denoise_median_1d(signal: &Array1<f64>, window_size: usize) -> SignalResu
     }
 
     Ok(denoised)
-}
-
-/// Compute patch similarity for non-local means
-fn compute_patch_similarity_1d(
-    signal: &Array1<f64>,
-    i: usize,
-    j: usize,
-    patch_size: usize,
-    h_sq: f64,
-) -> f64 {
-    let n = signal.len();
-    let half_patch = patch_size / 2;
-
-    let start_i = i.saturating_sub(half_patch);
-    let end_i = (i + half_patch + 1).min(n);
-    let start_j = j.saturating_sub(half_patch);
-    let end_j = (j + half_patch + 1).min(n);
-
-    // Compute patch difference
-    let mut diff_sum = 0.0;
-    let mut count = 0;
-
-    for (ki, kj) in (start_i..end_i).zip(start_j..end_j) {
-        let diff = signal[ki] - signal[kj];
-        diff_sum += diff * diff;
-        count += 1;
-    }
-
-    if count > 0 {
-        let normalized_diff = diff_sum / count as f64;
-        (-normalized_diff / h_sq).exp()
-    } else {
-        1.0
-    }
 }
 
 /// Box filter (moving average) implementation
@@ -583,5 +473,72 @@ mod tests {
         assert_eq!(denoised.len(), signal.len());
         // Median filter should reduce the spike
         assert!(denoised[1] < signal[1]);
+    }
+
+    #[test]
+    fn noise_is_removed() {
+        use crate::denoise_enhanced::wavelet::denoise_wavelet_1d;
+        let n = 1000;
+        let clean = Array1::from_shape_fn(n, |i| {
+            let t = i as f64 * std::f64::consts::TAU / 1000.0;
+            2.0 * (5.0 * t).sin() + (13.0 * t).cos()
+        });
+        let noise = Array1::from(crate::prediction_error::tests::noise(n, 3));
+        let noisy = &clean + &noise;
+        let energy = |x: &Array1<f64>| x.iter().map(|x| x * x).sum::<f64>();
+        let ratio = |x: Array1<f64>| energy(&(x - &clean)) / energy(&noise);
+
+        for translation_invariant in [false, true] {
+            let config = DenoiseConfig {
+                threshold_rule: ThresholdRule::CrossValidation,
+                translation_invariant,
+                ..Default::default()
+            };
+            let found = ratio(denoise_wavelet_1d(&noisy, &config).expect("wavelet").signal);
+            assert!(found < 0.15, "{found}");
+        }
+        for noise_estimation in [
+            WienerNoiseEstimation::HighFrequency,
+            WienerNoiseEstimation::MinimumStatistics,
+            WienerNoiseEstimation::Constant(1.0 / 12.0),
+        ] {
+            let name = format!("{noise_estimation:?}");
+            let config = WienerConfig { noise_estimation };
+            let found = ratio(denoise_wiener_1d(&noisy, &config).expect("Wiener"));
+            assert!(found < 0.45, "{name} {found}");
+        }
+        let config = NonLocalMeansConfig {
+            filtering_parameter: 0.4,
+            ..Default::default()
+        };
+        let found = ratio(denoise_non_local_means_1d(&noisy, &config).expect("NLM"));
+        assert!(found < 0.3, "{found}");
+
+        let steps = clean.mapv(f64::signum);
+        let config = TotalVariationConfig {
+            lambda: 1.0,
+            ..Default::default()
+        };
+        let found = denoise_total_variation_1d(&(&steps + &noise), &config).expect("TV");
+        assert!(energy(&(found - &steps)) < 0.1 * energy(&noise));
+    }
+
+    /// A sine is predictable over any delay, white noise is not
+    #[test]
+    fn periodic_interference_is_removed() {
+        let n = 20000;
+        let noise = Array1::from(crate::prediction_error::tests::noise(n, 3));
+        let sine = Array1::from_shape_fn(n, |i| 2.0 * (0.3 * i as f64).sin());
+        let config = AdaptiveLMSConfig {
+            step_size: 1e-3,
+            prediction_mode: false,
+            delay: 3,
+            ..Default::default()
+        };
+        let found = denoise_adaptive_lms(&(&noise + &sine), &config).expect("LMS");
+        let last = n - 2000;
+        let rest: f64 = (last..n).map(|i| (found[i] - noise[i]).powi(2)).sum();
+        let before: f64 = (last..n).map(|i| sine[i].powi(2)).sum();
+        assert!(rest < 0.01 * before, "{}", rest / before);
     }
 }

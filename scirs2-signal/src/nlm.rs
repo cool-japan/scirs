@@ -1,5 +1,4 @@
 use scirs2_core::ndarray::s;
-use std::f64::consts::PI;
 // Non-Local Means denoising module
 //
 // This module implements Non-Local Means (NLM) denoising techniques for signal and image
@@ -38,9 +37,7 @@ use std::f64::consts::PI;
 // ```
 
 use crate::error::{SignalError, SignalResult};
-use scirs2_core::ndarray::{Array1, Array2, Array3, Axis};
-use scirs2_core::random::{Rng, RngExt};
-use std::cmp;
+use scirs2_core::ndarray::{Array1, Array2, Array3, ArrayView2, Axis};
 
 #[allow(unused_imports)]
 /// Configuration for Non-Local Means denoising
@@ -103,148 +100,13 @@ impl Default for NlmConfig {
 /// let config = NlmConfig::default();
 /// let denoised = nlm_denoise_1d(&signal, &config).expect("operation should succeed");
 /// ```
-#[allow(dead_code)]
 pub fn nlm_denoise_1d(signal: &Array1<f64>, config: &NlmConfig) -> SignalResult<Array1<f64>> {
-    let n = signal.len();
-
-    // Ensure patch size is valid
-    if config.patch_size < 3 || config.patch_size % 2 == 0 {
-        return Err(SignalError::ValueError(
-            "Patch size must be odd and at least 3".to_string(),
-        ));
-    }
-
-    // Ensure search window is valid
-    if config.search_window < config.patch_size {
-        return Err(SignalError::ValueError(
-            "Search window must be at least as large as patch size".to_string(),
-        ));
-    }
-
-    // Compute half sizes
-    let half_patch = config.patch_size / 2;
-    let half_search = config.search_window / 2;
-
-    // Pad _signal for boundary handling
-    let padded_signal = if config.boundary {
-        pad_signal_1d(signal, cmp::max(half_patch, half_search))
-    } else {
-        signal.clone()
-    };
-
-    // Initialize denoised _signal
-    let mut denoised = Array1::zeros(n);
-
-    // Determine step size for fast mode
-    let step = if config.fast_mode {
-        config.step_size
-    } else {
-        1
-    };
-
-    // Precompute Gaussian kernel for distance weighting if enabled
-    let distance_kernel = if config.distance_weighting {
-        let sigma_d = half_search as f64 / 3.0;
-        let mut kernel = Array1::zeros(config.search_window);
-        for i in 0..config.search_window {
-            let d = (i as f64 - half_search as f64).powi(2);
-            kernel[i] = (-d / (2.0 * sigma_d.powi(2))).exp();
-        }
-        Some(kernel)
-    } else {
-        None
-    };
-
-    // Compute estimated noise variance
-    let estimated_sigma = estimate_noise_sigma(&padded_signal);
-
-    // Adjust filtering parameter based on noise level
-    let h_adjusted = config.h.powi(2) * estimated_sigma.powi(2) * config.patch_size as f64;
-
-    // Process each point in the _signal
-    for i in 0..n {
-        // Get patch centered at current point
-        let center_idx = i + (if config.boundary { half_search } else { 0 });
-        let center_patch = extract_patch_1d(&padded_signal, center_idx, config.patch_size);
-
-        // Determine search region boundaries
-        let search_start = if config.boundary {
-            center_idx - half_search
-        } else {
-            cmp::max(half_patch, center_idx.saturating_sub(half_search))
-        };
-
-        let search_end = if config.boundary {
-            center_idx + half_search + 1
-        } else {
-            cmp::min(
-                padded_signal.len() - half_patch,
-                center_idx + half_search + 1,
-            )
-        };
-
-        // Initialize weight sum and weighted sum
-        let mut weight_sum = 0.0;
-        let mut weighted_sum = 0.0;
-
-        // Search for similar patches
-        for j in (search_start..search_end).step_by(step) {
-            // Skip if the same position in fast mode (use center pixel weight 1.0)
-            if config.fast_mode && j == center_idx {
-                continue;
-            }
-
-            // Extract patch at search position
-            let search_patch = extract_patch_1d(&padded_signal, j, config.patch_size);
-
-            // Compute patch distance
-            let dist = compute_patch_distance(&center_patch, &search_patch);
-
-            // Apply spatial distance weighting if enabled
-            let dist_weight =
-                if let (true, Some(kernel)) = (config.distance_weighting, &distance_kernel) {
-                    // Safe calculation to avoid overflow
-                    let offset = j.saturating_sub(center_idx);
-                    let idx = offset.saturating_add(half_search);
-                    if idx < kernel.len() {
-                        kernel[idx]
-                    } else {
-                        1.0
-                    }
-                } else {
-                    1.0
-                };
-
-            // Compute weight using Gaussian kernel
-            let weight = (-dist / h_adjusted).exp() * dist_weight;
-
-            // Accumulate weighted contribution
-            let idx = if config.boundary {
-                j.saturating_sub(half_search)
-            } else {
-                j
-            };
-            if idx < padded_signal.len() {
-                weighted_sum += weight * padded_signal[idx];
-                weight_sum += weight;
-            }
-        }
-
-        // Add self-weight if using fast mode
-        if config.fast_mode {
-            weighted_sum += padded_signal[center_idx];
-            weight_sum += 1.0;
-        }
-
-        // Normalize and store result
-        if weight_sum > 1e-10 {
-            denoised[i] = weighted_sum / weight_sum;
-        } else {
-            denoised[i] = padded_signal[center_idx];
-        }
-    }
-
-    Ok(denoised)
+    let image = signal.clone().insert_axis(Axis(0)).insert_axis(Axis(2));
+    let sigma = estimate_noise_sigma(signal);
+    let result = non_local_means(&image, config, true, sigma * sigma)?;
+    Ok(result
+        .index_axis_move(Axis(2), 0)
+        .index_axis_move(Axis(0), 0))
 }
 
 /// Applies Non-Local Means denoising to a 2D image.
@@ -268,175 +130,11 @@ pub fn nlm_denoise_1d(signal: &Array1<f64>, config: &NlmConfig) -> SignalResult<
 /// let config = NlmConfig::default();
 /// let denoised = nlm_denoise_2d(&image, &config).expect("operation should succeed");
 /// ```
-#[allow(dead_code)]
 pub fn nlm_denoise_2d(image: &Array2<f64>, config: &NlmConfig) -> SignalResult<Array2<f64>> {
-    let (height, width) = image.dim();
-
-    // Ensure patch size is valid
-    if config.patch_size < 3 || config.patch_size % 2 == 0 {
-        return Err(SignalError::ValueError(
-            "Patch size must be odd and at least 3".to_string(),
-        ));
-    }
-
-    // Ensure search window is valid
-    if config.search_window < config.patch_size {
-        return Err(SignalError::ValueError(
-            "Search window must be at least as large as patch size".to_string(),
-        ));
-    }
-
-    // Compute half sizes
-    let half_patch = config.patch_size / 2;
-    let half_search = config.search_window / 2;
-
-    // Pad _image for boundary handling
-    let padded_image = if config.boundary {
-        pad_image_2d(image, cmp::max(half_patch, half_search))
-    } else {
-        image.clone()
-    };
-
-    // Initialize denoised _image
-    let mut denoised = Array2::zeros((height, width));
-
-    // Determine step size for fast mode
-    let step = if config.fast_mode {
-        config.step_size
-    } else {
-        1
-    };
-
-    // Compute estimated noise variance
-    let estimated_sigma = estimate_noise_sigma_2d(&padded_image);
-
-    // Adjust filtering parameter based on noise level
-    let h_adjusted = config.h.powi(2) * estimated_sigma.powi(2) * config.patch_size.pow(2) as f64;
-
-    // Precompute Gaussian kernel for patch comparisons (patch weights)
-    let mut patch_weights = Array2::zeros((config.patch_size, config.patch_size));
-    let sigma_g = config.patch_size as f64 / 6.0;
-    let gauss_norm = 2.0 * PI * sigma_g.powi(2);
-
-    for i in 0..config.patch_size {
-        for j in 0..config.patch_size {
-            let di = (i as f64 - half_patch as f64).powi(2);
-            let dj = (j as f64 - half_patch as f64).powi(2);
-            patch_weights[[i, j]] = (-0.5 * (di + dj) / sigma_g.powi(2)).exp() / gauss_norm;
-        }
-    }
-
-    // Process each pixel in the _image
-    for i in 0..height {
-        for j in 0..width {
-            // Get patch centered at current pixel
-            let center_i = i + (if config.boundary { half_search } else { 0 });
-            let center_j = j + (if config.boundary { half_search } else { 0 });
-            let center_patch =
-                extract_patch_2d(&padded_image, center_i, center_j, config.patch_size);
-
-            // Determine search region boundaries
-            let search_i_start = if config.boundary {
-                center_i - half_search
-            } else {
-                cmp::max(half_patch, center_i.saturating_sub(half_search))
-            };
-
-            let search_i_end = if config.boundary {
-                center_i + half_search + 1
-            } else {
-                cmp::min(
-                    padded_image.dim().0 - half_patch,
-                    center_i + half_search + 1,
-                )
-            };
-
-            let search_j_start = if config.boundary {
-                center_j - half_search
-            } else {
-                cmp::max(half_patch, center_j.saturating_sub(half_search))
-            };
-
-            let search_j_end = if config.boundary {
-                center_j + half_search + 1
-            } else {
-                cmp::min(
-                    padded_image.dim().1 - half_patch,
-                    center_j + half_search + 1,
-                )
-            };
-
-            // Initialize weight sum and weighted sum
-            let mut weight_sum = 0.0;
-            let mut weighted_sum = 0.0;
-
-            // Search for similar patches
-            for si in (search_i_start..search_i_end).step_by(step) {
-                for sj in (search_j_start..search_j_end).step_by(step) {
-                    // Skip if the same position in fast mode
-                    if config.fast_mode && si == center_i && sj == center_j {
-                        continue;
-                    }
-
-                    // Extract patch at search position
-                    let search_patch = extract_patch_2d(&padded_image, si, sj, config.patch_size);
-
-                    // Compute weighted patch distance
-                    let dist = compute_patch_distance_2d(
-                        &center_patch,
-                        &search_patch,
-                        Some(&patch_weights),
-                    );
-
-                    // Apply spatial distance weighting if enabled
-                    let dist_weight = if config.distance_weighting {
-                        let di = (si as f64 - center_i as f64).powi(2);
-                        let dj = (sj as f64 - center_j as f64).powi(2);
-                        let spatial_dist = (di + dj).sqrt();
-                        let spatial_sigma = half_search as f64 / 3.0;
-                        (-spatial_dist / (2.0 * spatial_sigma.powi(2))).exp()
-                    } else {
-                        1.0
-                    };
-
-                    // Compute weight using Gaussian kernel
-                    let weight = (-dist / h_adjusted).exp() * dist_weight;
-
-                    // Accumulate weighted contribution
-                    let idx_i = if config.boundary {
-                        si.saturating_sub(half_search)
-                    } else {
-                        si
-                    };
-                    let idx_j = if config.boundary {
-                        sj.saturating_sub(half_search)
-                    } else {
-                        sj
-                    };
-
-                    if idx_i < padded_image.dim().0 && idx_j < padded_image.dim().1 {
-                        weighted_sum += weight * padded_image[[idx_i, idx_j]];
-                        weight_sum += weight;
-                    }
-                }
-            }
-
-            // Add self-weight if using fast mode
-            if config.fast_mode {
-                weighted_sum += padded_image[[center_i, center_j]];
-                weight_sum += 1.0;
-            }
-
-            // Normalize and store result
-            if weight_sum > 1e-10 {
-                denoised[[i, j]] = weighted_sum / weight_sum;
-            } else {
-                denoised[[i, j]] = padded_image[[center_i, center_j]];
-            }
-        }
-    }
-
-    Ok(denoised)
+    let sigma = estimate_noise_sigma_2d(&image.view());
+    let image = image.clone().insert_axis(Axis(2));
+    let result = non_local_means(&image, config, false, sigma * sigma)?;
+    Ok(result.index_axis_move(Axis(2), 0))
 }
 
 /// Fast implementation of Non-Local Means for 2D images using block-matching.
@@ -451,165 +149,75 @@ pub fn nlm_denoise_2d(image: &Array2<f64>, config: &NlmConfig) -> SignalResult<A
 ///
 /// # Returns
 /// * The denoised image
-#[allow(dead_code)]
 pub fn nlm_block_matching_2d(
     image: &Array2<f64>,
     config: &NlmConfig,
     max_blocks: usize,
 ) -> SignalResult<Array2<f64>> {
+    let sigma = estimate_noise_sigma_2d(&image.view());
     let (height, width) = image.dim();
-
-    // Ensure patch size is valid
-    if config.patch_size < 3 || config.patch_size % 2 == 0 {
-        return Err(SignalError::ValueError(
-            "Patch size must be odd and at least 3".to_string(),
-        ));
+    let source = image.clone().insert_axis(Axis(2));
+    check(&source, config)?;
+    if image.is_empty() {
+        return Ok(image.clone());
     }
-
-    // Ensure search window is valid
-    if config.search_window < config.patch_size {
-        return Err(SignalError::ValueError(
-            "Search window must be at least as large as patch size".to_string(),
-        ));
-    }
-
-    // Compute half sizes
-    let half_patch = config.patch_size / 2;
-    let half_search = config.search_window / 2;
-
-    // Pad image for boundary handling
-    let padded_image = if config.boundary {
-        pad_image_2d(image, cmp::max(half_patch, half_search))
-    } else {
-        image.clone()
+    let patches = Patches::new(&source, config, false, sigma * sigma);
+    // Patches must overlap, and the last ones reach the border
+    let step = config.step_size.min(config.patch_size);
+    let centres = |n: usize| -> Vec<usize> {
+        let mut all: Vec<usize> = (0..n).step_by(step).collect();
+        if all.last() != Some(&(n - 1)) {
+            all.push(n - 1);
+        }
+        all
     };
-
-    // Compute estimated noise variance
-    let estimated_sigma = estimate_noise_sigma_2d(&padded_image);
-
-    // Adjust filtering parameter based on noise level
-    let h_adjusted = config.h.powi(2) * estimated_sigma.powi(2) * config.patch_size.pow(2) as f64;
-
-    // Initialize denoised image and weight accumulator
-    let mut denoised = Array2::zeros((height, width));
-    let mut weight_sum = Array2::<f64>::zeros((height, width));
-
-    // Determine step size for processing (subsampling the image)
-    let step = config.step_size;
-
-    // Process the image in _blocks
-    for i in (half_patch..height + half_search - half_patch).step_by(step) {
-        for j in (half_patch..width + half_search - half_patch).step_by(step) {
-            // Get reference patch
-            let ref_patch = extract_patch_2d(&padded_image, i, j, config.patch_size);
-
-            // Find similar patches within search window
-            let mut similar_blocks = Vec::new();
-            let mut block_weights = Vec::new();
-
-            // Search for similar patches
-            for si in i.saturating_sub(half_search)
-                ..cmp::min(i + half_search + 1, height + 2 * half_search)
-            {
-                for sj in j.saturating_sub(half_search)
-                    ..cmp::min(j + half_search + 1, width + 2 * half_search)
-                {
-                    // Skip if the same position
-                    if si == i && sj == j {
-                        continue;
-                    }
-
-                    // Extract patch at search position
-                    let search_patch = extract_patch_2d(&padded_image, si, sj, config.patch_size);
-
-                    // Compute patch distance
-                    let dist = compute_patch_distance_2d(&ref_patch, &search_patch, None);
-
-                    // Apply distance weighting if enabled
-                    let dist_weight = if config.distance_weighting {
-                        let di = (si as f64 - i as f64).powi(2);
-                        let dj = (sj as f64 - j as f64).powi(2);
-                        let spatial_dist = (di + dj).sqrt();
-                        let spatial_sigma = half_search as f64 / 3.0;
-                        (-spatial_dist / (2.0 * spatial_sigma.powi(2))).exp()
-                    } else {
-                        1.0
-                    };
-
-                    // Compute weight
-                    let weight = (-dist / h_adjusted).exp() * dist_weight;
-
-                    // Store block and weight if significant
-                    if weight > 0.01 {
-                        similar_blocks.push((si, sj));
-                        block_weights.push(weight);
-
-                        // Limit the number of _blocks
-                        if similar_blocks.len() >= max_blocks {
-                            break;
-                        }
-                    }
-                }
-
-                if similar_blocks.len() >= max_blocks {
-                    break;
-                }
-            }
-
-            // Always include reference patch
-            similar_blocks.push((i, j));
-            block_weights.push(1.0);
-
-            // Normalize weights
-            let total_weight: f64 = block_weights.iter().sum();
-            let normalized_weights: Vec<f64> =
-                block_weights.iter().map(|&w| w / total_weight).collect();
-
-            // Apply weighted average to each pixel in the patch
-            for pi in 0..config.patch_size {
-                for pj in 0..config.patch_size {
-                    let global_i =
-                        i + pi - half_patch - (if config.boundary { half_search } else { 0 });
-                    let global_j =
-                        j + pj - half_patch - (if config.boundary { half_search } else { 0 });
-
-                    // Skip if outside image bounds
-                    if global_i >= height || global_j >= width {
-                        continue;
-                    }
-
-                    // Compute weighted average for this pixel across all similar patches
-                    let mut pixel_sum = 0.0;
-                    for (block_idx, &(si, sj)) in similar_blocks.iter().enumerate() {
-                        let si_adj = si + pi - half_patch;
-                        let sj_adj = sj + pj - half_patch;
-                        pixel_sum += normalized_weights[block_idx] * padded_image[[si_adj, sj_adj]];
-                    }
-
-                    // Accumulate weighted result
-                    denoised[[global_i, global_j]] += pixel_sum;
-                    weight_sum[[global_i, global_j]] += 1.0;
-                }
+    let (rows, columns) = (centres(height), centres(width));
+    let mut similar = vec![Vec::new(); rows.len() * columns.len()];
+    for offset in offsets(config, false, 1) {
+        let distances = patches.distances(offset);
+        for (k, list) in similar.iter_mut().enumerate() {
+            let place = (rows[k / columns.len()], columns[k % columns.len()]);
+            let weight = patches.weight(distances[place], offset);
+            if weight > 0.01 && !patches.value(place, offset, 0).is_nan() {
+                list.push((weight, offset));
             }
         }
     }
-
-    // Normalize accumulated weights
-    for i in 0..height {
-        for j in 0..width {
-            if weight_sum[[i, j]] > 0.0 {
-                denoised[[i, j]] /= weight_sum[[i, j]];
-            } else {
-                // If no contribution, use original pixel
-                denoised[[i, j]] = padded_image[[
-                    i + (if config.boundary { half_search } else { 0 }),
-                    j + (if config.boundary { half_search } else { 0 }),
-                ]];
+    let half = (config.patch_size / 2) as isize;
+    let mut sums = Array2::<f64>::zeros((height, width));
+    let mut counts = Array2::<f64>::zeros((height, width));
+    for (k, list) in similar.iter_mut().enumerate() {
+        let centre = (rows[k / columns.len()], columns[k % columns.len()]);
+        list.sort_by(|a, b| b.0.total_cmp(&a.0));
+        list.truncate(max_blocks);
+        let own = list.first().map_or(1.0, |first| first.0);
+        list.push((own, (0, 0)));
+        for i in -half..=half {
+            for j in -half..=half {
+                let (Some(row), Some(column)) = (
+                    centre.0.checked_add_signed(i),
+                    centre.1.checked_add_signed(j),
+                ) else {
+                    continue;
+                };
+                if row >= height || column >= width {
+                    continue;
+                }
+                let (mut sum, mut total) = (0.0, 0.0);
+                for &(weight, offset) in list.iter() {
+                    let value = patches.value((row, column), offset, 0);
+                    if !value.is_nan() {
+                        sum += weight * value;
+                        total += weight;
+                    }
+                }
+                // Groups with many members have less noise
+                sums[[row, column]] += sum / total * list.len() as f64;
+                counts[[row, column]] += list.len() as f64;
             }
         }
     }
-
-    Ok(denoised)
+    Ok(sums / counts)
 }
 
 /// Implements a multi-scale NLM approach for improved denoising.
@@ -624,71 +232,31 @@ pub fn nlm_block_matching_2d(
 ///
 /// # Returns
 /// * The denoised image
-#[allow(dead_code)]
 pub fn nlm_multiscale_2d(
     image: &Array2<f64>,
     config: &NlmConfig,
     num_scales: usize,
 ) -> SignalResult<Array2<f64>> {
-    let (height, width) = image.dim();
-
-    // Initialize result image
-    let mut result = Array2::zeros((height, width));
-
-    // Process each scale
-    for scale in 0..num_scales {
-        // Create scale-specific configuration
-        let mut scale_config = config.clone();
-
-        // Adjust patch and search window sizes for current scale
-        let scale_factor = 2u32.pow(scale as u32) as usize;
-        scale_config.patch_size = cmp::max(3, config.patch_size / scale_factor);
-        scale_config.search_window = cmp::max(
-            scale_config.patch_size + 2,
-            config.search_window / scale_factor,
-        );
-
-        // Adjust filtering parameter
-        scale_config.h = config.h * scale_factor as f64;
-
-        // Resize image for current scale if not the first scale
-        let scale_image = if scale == 0 {
-            image.clone()
-        } else {
-            // Downsample image for this scale
-            let scaled_height = height / scale_factor;
-            let scaled_width = width / scale_factor;
-            downsample_image(image, scaled_height, scaled_width)?
-        };
-
-        // Apply NLM at current scale
-        let denoised_scale = nlm_denoise_2d(&scale_image, &scale_config)?;
-
-        // Upsample denoised result to original size if needed
-        let upsampled = if scale == 0 {
-            denoised_scale
-        } else {
-            upsample_image(&denoised_scale, height, width)?
-        };
-
-        // Compute weight for this scale (higher weights for finer scales)
-        let scale_weight = 1.0 / (2.0_f64.powi(scale as i32));
-
-        // Accumulate weighted result
-        for i in 0..height {
-            for j in 0..width {
-                result[[i, j]] += scale_weight * upsampled[[i, j]];
-            }
+    let mut scales = vec![image.clone()];
+    for _ in 1..num_scales {
+        let last = &scales[scales.len() - 1];
+        // Coarser images are too small for patches
+        if last.nrows().min(last.ncols()) < 2 * config.patch_size {
+            break;
         }
+        let coarser = halved(last);
+        scales.push(coarser);
     }
-
-    // Normalize by total weight
-    let total_weight: f64 = (0..num_scales)
-        .map(|s| 1.0 / (2.0_f64.powi(s as i32)))
-        .sum();
-    result.mapv_inplace(|x| x / total_weight);
-
-    Ok(result)
+    let mut coarser: Option<Array2<f64>> = None;
+    for scale in scales.iter().rev() {
+        let mut found = nlm_denoise_2d(scale, config)?;
+        if let Some(coarser) = coarser {
+            let correction = coarser - &halved(&found);
+            found = found + doubled(&correction, scale.dim());
+        }
+        coarser = Some(found);
+    }
+    Ok(coarser.unwrap_or_else(|| image.clone()))
 }
 
 /// Color image NLM denoising that preserves color relationships.
@@ -702,393 +270,207 @@ pub fn nlm_multiscale_2d(
 ///
 /// # Returns
 /// * The denoised color image
-#[allow(dead_code)]
 pub fn nlm_color_image(image: &Array3<f64>, config: &NlmConfig) -> SignalResult<Array3<f64>> {
-    let (height, width, channels) = image.dim();
-
+    let channels = image.dim().2;
     if channels != 3 {
         return Err(SignalError::ValueError(
-            "Input must be a 3-channel color _image".to_string(),
+            "Input must be a 3-channel color image".to_string(),
         ));
     }
+    let squares = image.axis_iter(Axis(2)).map(|channel| {
+        let sigma = estimate_noise_sigma_2d(&channel);
+        sigma * sigma
+    });
+    let variance = squares.sum::<f64>() / channels as f64;
+    non_local_means(image, config, false, variance)
+}
 
-    // Compute half sizes
-    let half_patch = config.patch_size / 2;
-    let half_search = config.search_window / 2;
-
-    // Pad _image for boundary handling
-    let padded_image = if config.boundary {
-        pad_color_image(image, cmp::max(half_patch, half_search))
+fn check(image: &Array3<f64>, config: &NlmConfig) -> SignalResult<()> {
+    let message = if config.patch_size < 3 || config.patch_size % 2 == 0 {
+        "Patch size must be odd and at least 3"
+    } else if config.search_window < config.patch_size {
+        "Search window must be at least as large as patch size"
+    } else if !(config.h > 0.0 && config.h.is_finite()) {
+        "The filtering parameter must be positive"
+    } else if config.step_size == 0 {
+        "The step size must be positive"
+    } else if image.iter().any(|x| !x.is_finite()) {
+        "All values must be finite"
     } else {
-        image.clone()
+        return Ok(());
     };
+    Err(SignalError::ValueError(message.to_string()))
+}
 
-    // Initialize denoised _image
-    let mut denoised = Array3::zeros((height, width, channels));
+/// Comparison of the patches of an image with the patches at an offset
+struct Patches {
+    /// The image with a margin, reflected at the border or not a number
+    extended: Array3<f64>,
+    half_patch: (usize, usize),
+    margin: (usize, usize),
+    size: (usize, usize),
+    noise_variance: f64,
+    /// Scale of the differences
+    scale: f64,
+    /// Variance of the weight for the spatial distance
+    spread: Option<f64>,
+}
 
-    // Compute estimated noise variance per channel
-    let mut channel_sigma = Vec::with_capacity(channels);
-    for c in 0..channels {
-        let channel = padded_image.index_axis(Axis(2), c).to_owned();
-        channel_sigma.push(estimate_noise_sigma_2d(&channel));
+impl Patches {
+    /// Signals of one dimension are images with one row and patches of one row (`flat`)
+    fn new(image: &Array3<f64>, config: &NlmConfig, flat: bool, noise_variance: f64) -> Self {
+        let (height, width, channels) = image.dim();
+        let half = (config.patch_size / 2, config.search_window / 2);
+        let (half_patch, rows) = if flat {
+            ((0, half.0), 0)
+        } else {
+            ((half.0, half.0), half.0 + half.1)
+        };
+        let margin = (rows, half.0 + half.1);
+        let place = |index: usize, margin: usize, n: usize| {
+            if (margin..margin + n).contains(&index) {
+                return Some(index - margin);
+            }
+            // The period of the signal and its reflection is 2 n
+            let position = (index + 2 * n * margin.div_ceil(2 * n) - margin) % (2 * n);
+            config
+                .boundary
+                .then_some(position.min(2 * n - 1 - position))
+        };
+        let extended = Array3::from_shape_fn(
+            (height + 2 * margin.0, width + 2 * margin.1, channels),
+            |(i, j, c)| match (place(i, margin.0, height), place(j, margin.1, width)) {
+                (Some(i), Some(j)) => image[[i, j, c]],
+                _ => f64::NAN,
+            },
+        );
+        let sigma = half.1 as f64 / 3.0;
+        Self {
+            extended,
+            half_patch,
+            margin,
+            size: (height, width),
+            noise_variance,
+            scale: config.h * config.h * noise_variance * config.patch_size as f64,
+            spread: config.distance_weighting.then_some(sigma * sigma),
+        }
     }
 
-    // Adjust filtering parameter based on noise level (average across channels)
-    let avg_sigma = channel_sigma.iter().sum::<f64>() / channels as f64;
-    let h_adjusted =
-        config.h.powi(2) * avg_sigma.powi(2) * config.patch_size.pow(2) as f64 * channels as f64;
+    /// Mean squares of the differences between the patches of all pixels and those at an offset
+    fn distances(&self, offset: (isize, isize)) -> Array2<f64> {
+        let (height, width) = self.size;
+        let (a, b) = self.half_patch;
+        let channels = self.extended.dim().2;
+        let corner = (self.margin.0 - a, self.margin.1 - b);
+        let moved = (
+            corner.0.wrapping_add_signed(offset.0),
+            corner.1.wrapping_add_signed(offset.1),
+        );
+        // Sums over the rows of the patches, and the numbers of pixels for which both values are known
+        let mut sums = Array2::<(f64, f64)>::from_elem((height, width + 2 * b), (0.0, 0.0));
+        for i in 0..height + 2 * a {
+            for j in 0..width + 2 * b {
+                let mut difference = 0.0;
+                for c in 0..channels {
+                    let d = self.extended[[corner.0 + i, corner.1 + j, c]]
+                        - self.extended[[moved.0 + i, moved.1 + j, c]];
+                    difference += d * d;
+                }
+                if difference.is_nan() {
+                    continue;
+                }
+                for row in i.saturating_sub(2 * a)..(i + 1).min(height) {
+                    let sum = &mut sums[[row, j]];
+                    sum.0 += difference;
+                    sum.1 += channels as f64;
+                }
+            }
+        }
+        Array2::from_shape_fn((height, width), |(i, j)| {
+            let (sum, count) = (j..=j + 2 * b)
+                .map(|j| sums[[i, j]])
+                .fold((0.0, 0.0), |s, t| (s.0 + t.0, s.1 + t.1));
+            if count > 0.0 {
+                sum / count
+            } else {
+                f64::INFINITY
+            }
+        })
+    }
 
-    // Determine step size for fast mode
+    /// Weight of a patch. Equal patches have the mean square 2 sigma^2 because of the noise in both.
+    fn weight(&self, distance: f64, offset: (isize, isize)) -> f64 {
+        let excess = distance - 2.0 * self.noise_variance;
+        let similarity = if excess <= 0.0 {
+            1.0
+        } else {
+            (-excess / self.scale).exp()
+        };
+        let place = (offset.0 * offset.0 + offset.1 * offset.1) as f64;
+        similarity * self.spread.map_or(1.0, |s| (-place / (2.0 * s)).exp())
+    }
+
+    fn value(&self, place: (usize, usize), offset: (isize, isize), channel: usize) -> f64 {
+        let i = (self.margin.0 + place.0).wrapping_add_signed(offset.0);
+        let j = (self.margin.1 + place.1).wrapping_add_signed(offset.1);
+        self.extended[[i, j, channel]]
+    }
+}
+
+/// Offsets in the search window other than (0, 0)
+fn offsets(config: &NlmConfig, flat: bool, step: usize) -> Vec<(isize, isize)> {
+    let count = (config.search_window / 2 / step) as isize;
+    let step = step as isize;
+    let rows = if flat { 0 } else { count };
+    (-rows..=rows)
+        .flat_map(|i| (-count..=count).map(move |j| (step * i, step * j)))
+        .filter(|&offset| offset != (0, 0))
+        .collect()
+}
+
+/// Non-local means of Buades, Coll and Morel (SIAM Multiscale Model. Simul. 4, 490, 2005; weights as in Image
+/// Processing On Line 1, 208, 2011): the pixel itself has the weight of the most similar other patch
+fn non_local_means(
+    image: &Array3<f64>,
+    config: &NlmConfig,
+    flat: bool,
+    noise_variance: f64,
+) -> SignalResult<Array3<f64>> {
+    check(image, config)?;
+    if image.is_empty() {
+        return Ok(image.clone());
+    }
+    let patches = Patches::new(image, config, flat, noise_variance);
     let step = if config.fast_mode {
         config.step_size
     } else {
         1
     };
-
-    // Process each pixel in the _image
-    for i in 0..height {
-        for j in 0..width {
-            // Current coordinates in padded _image
-            let center_i = i + (if config.boundary { half_search } else { 0 });
-            let center_j = j + (if config.boundary { half_search } else { 0 });
-
-            // Determine search region boundaries
-            let search_i_start = if config.boundary {
-                center_i - half_search
-            } else {
-                cmp::max(half_patch, center_i.saturating_sub(half_search))
-            };
-
-            let search_i_end = if config.boundary {
-                center_i + half_search + 1
-            } else {
-                cmp::min(
-                    padded_image.dim().0 - half_patch,
-                    center_i + half_search + 1,
-                )
-            };
-
-            let search_j_start = if config.boundary {
-                center_j - half_search
-            } else {
-                cmp::max(half_patch, center_j.saturating_sub(half_search))
-            };
-
-            let search_j_end = if config.boundary {
-                center_j + half_search + 1
-            } else {
-                cmp::min(
-                    padded_image.dim().1 - half_patch,
-                    center_j + half_search + 1,
-                )
-            };
-
-            // Initialize weight sum and weighted sum for each channel
-            let mut weight_sum = 0.0;
-            let mut weighted_sums = vec![0.0; channels];
-
-            // Search for similar patches
-            for si in (search_i_start..search_i_end).step_by(step) {
-                for sj in (search_j_start..search_j_end).step_by(step) {
-                    // Skip if the same position in fast mode
-                    if config.fast_mode && si == center_i && sj == center_j {
-                        continue;
-                    }
-
-                    // Compute patch distance (summed across all channels)
-                    let mut total_dist = 0.0;
-
-                    for c in 0..channels {
-                        // Extract patches from each channel
-                        let channel_view = padded_image.index_axis(Axis(2), c).to_owned();
-                        let center_patch =
-                            extract_patch_2d(&channel_view, center_i, center_j, config.patch_size);
-
-                        let search_patch =
-                            extract_patch_2d(&channel_view, si, sj, config.patch_size);
-
-                        // Add weighted channel distance
-                        total_dist += compute_patch_distance_2d(&center_patch, &search_patch, None);
-                    }
-
-                    // Apply spatial distance weighting if enabled
-                    let dist_weight = if config.distance_weighting {
-                        let di = (si as f64 - center_i as f64).powi(2);
-                        let dj = (sj as f64 - center_j as f64).powi(2);
-                        let spatial_dist = (di + dj).sqrt();
-                        let spatial_sigma = half_search as f64 / 3.0;
-                        (-spatial_dist / (2.0 * spatial_sigma.powi(2))).exp()
-                    } else {
-                        1.0
-                    };
-
-                    // Compute weight using Gaussian kernel
-                    let weight = (-total_dist / h_adjusted).exp() * dist_weight;
-
-                    // Accumulate weighted contribution for each channel
-                    let idx_i = si - (if config.boundary { half_search } else { 0 });
-                    let idx_j = sj - (if config.boundary { half_search } else { 0 });
-
-                    if idx_i < padded_image.dim().0 && idx_j < padded_image.dim().1 {
-                        for c in 0..channels {
-                            weighted_sums[c] += weight * padded_image[[idx_i, idx_j, c]];
-                        }
-                        weight_sum += weight;
-                    }
-                }
-            }
-
-            // Add self-weight if using fast mode
-            if config.fast_mode {
-                for c in 0..channels {
-                    weighted_sums[c] += padded_image[[center_i, center_j, c]];
-                }
-                weight_sum += 1.0;
-            }
-
-            // Normalize and store result for each channel
-            if weight_sum > 1e-10 {
-                for c in 0..channels {
-                    denoised[[i, j, c]] = weighted_sums[c] / weight_sum;
-                }
-            } else {
-                for c in 0..channels {
-                    denoised[[i, j, c]] = padded_image[[center_i, center_j, c]];
-                }
-            }
-        }
-    }
-
-    Ok(denoised)
-}
-
-/// Helper function to pad a 1D signal with reflection at boundaries
-#[allow(dead_code)]
-fn pad_signal_1d(signal: &Array1<f64>, padsize: usize) -> Array1<f64> {
-    let n = signal.len();
-    let mut padded = Array1::zeros(n + 2 * padsize);
-
-    // Copy original _signal
-    for i in 0..n {
-        padded[i + padsize] = signal[i];
-    }
-
-    // Reflect boundaries
-    for i in 0..padsize {
-        // Left boundary
-        padded[padsize - 1 - i] = signal[i.min(n - 1)];
-
-        // Right boundary
-        padded[n + padsize + i] = signal[n - 1 - i.min(n - 1)];
-    }
-
-    padded
-}
-
-/// Helper function to pad a 2D image with reflection at boundaries
-#[allow(dead_code)]
-fn pad_image_2d(image: &Array2<f64>, padsize: usize) -> Array2<f64> {
-    let (height, width) = image.dim();
-    let mut padded = Array2::zeros((height + 2 * padsize, width + 2 * padsize));
-
-    // Copy original _image
-    for i in 0..height {
-        for j in 0..width {
-            padded[[i + padsize, j + padsize]] = image[[i, j]];
-        }
-    }
-
-    // Pad top and bottom edges
-    for i in 0..padsize {
-        for j in 0..width {
-            // Top edge
-            padded[[padsize - 1 - i, j + padsize]] = image[[i.min(height - 1), j]];
-
-            // Bottom edge
-            padded[[height + padsize + i, j + padsize]] =
-                image[[height - 1 - i.min(height - 1), j]];
-        }
-    }
-
-    // Pad left and right edges
-    for i in 0..height + 2 * padsize {
-        for j in 0..padsize {
-            // Handle corner cases
-            let src_i = if i < padsize {
-                i.min(padsize - 1)
-            } else if i >= height + padsize {
-                height - 1 - (i - (height + padsize)).min(height - 1)
-            } else {
-                i - padsize
-            };
-
-            // Left edge
-            padded[[i, padsize - 1 - j]] = padded[[i, padsize + j.min(width - 1)]];
-
-            // Right edge
-            padded[[i, width + padsize + j]] = padded[[i, width + padsize - 1 - j.min(width - 1)]];
-        }
-    }
-
-    padded
-}
-
-/// Helper function to pad a 3D color image with reflection at boundaries
-#[allow(dead_code)]
-fn pad_color_image(image: &Array3<f64>, padsize: usize) -> Array3<f64> {
     let (height, width, channels) = image.dim();
-    let mut padded = Array3::zeros((height + 2 * padsize, width + 2 * padsize, channels));
-
-    // Pad each channel separately
-    for c in 0..channels {
-        let channel = image.index_axis(Axis(2), c).to_owned();
-        let padded_channel = pad_image_2d(&channel, padsize);
-
-        for i in 0..padded_channel.dim().0 {
-            for j in 0..padded_channel.dim().1 {
-                padded[[i, j, c]] = padded_channel[[i, j]];
+    let mut sums = Array3::<f64>::zeros(image.dim());
+    let mut weights = Array2::<f64>::zeros((height, width));
+    let mut largest = Array2::<f64>::zeros((height, width));
+    for offset in offsets(config, flat, step) {
+        for (place, &distance) in patches.distances(offset).indexed_iter() {
+            if patches.value(place, offset, 0).is_nan() {
+                continue;
             }
+            let weight = patches.weight(distance, offset);
+            for c in 0..channels {
+                sums[[place.0, place.1, c]] += weight * patches.value(place, offset, c);
+            }
+            weights[place] += weight;
+            largest[place] = weight.max(largest[place]);
         }
     }
-
-    padded
-}
-
-/// Helper function to extract a patch from a 1D signal
-#[allow(dead_code)]
-fn extract_patch_1d(signal: &Array1<f64>, center: usize, size: usize) -> Array1<f64> {
-    let half_size = size / 2;
-
-    // Check bounds to avoid panic
-    if center < half_size || center + half_size >= signal.len() {
-        // Handle boundary case
-        let mut patch = Array1::zeros(size);
-        for i in 0..size {
-            let idx = center as isize - half_size as isize + i as isize;
-            if idx >= 0 && idx < signal.len() as isize {
-                patch[i] = signal[idx as usize];
-            }
+    Ok(Array3::from_shape_fn(image.dim(), |(i, j, c)| {
+        let own = largest[[i, j]];
+        // Nothing similar
+        if own < 1e-100 {
+            return image[[i, j, c]];
         }
-        patch
-    } else {
-        let start = center - half_size;
-        let end = start + size;
-        signal.slice(s![start..end]).to_owned()
-    }
-}
-
-/// Helper function to extract a patch from a 2D image
-#[allow(dead_code)]
-fn extract_patch_2d(
-    image: &Array2<f64>,
-    center_i: usize,
-    center_j: usize,
-    size: usize,
-) -> Array2<f64> {
-    let half_size = size / 2;
-
-    // Check bounds to avoid panic
-    if center_i < half_size
-        || center_j < half_size
-        || center_i + half_size >= image.dim().0
-        || center_j + half_size >= image.dim().1
-    {
-        // Handle boundary case
-        let mut patch = Array2::zeros((size, size));
-        for _i in 0..size {
-            for _j in 0..size {
-                let idx_i = center_i as isize - half_size as isize + _i as isize;
-                let idx_j = center_j as isize - half_size as isize + _j as isize;
-
-                if idx_i >= 0
-                    && idx_j >= 0
-                    && idx_i < image.dim().0 as isize
-                    && idx_j < image.dim().1 as isize
-                {
-                    patch[[_i, _j]] = image[[idx_i as usize, idx_j as usize]];
-                }
-            }
-        }
-        patch
-    } else {
-        let start_i = center_i - half_size;
-        let end_i = start_i + size;
-        let start_j = center_j - half_size;
-        let end_j = start_j + size;
-
-        image.slice(s![start_i..end_i, start_j..end_j]).to_owned()
-    }
-}
-
-/// Helper function to compute distance between two 1D patches
-#[allow(dead_code)]
-fn compute_patch_distance(patch1: &Array1<f64>, patch2: &Array1<f64>) -> f64 {
-    // Ensure patches have the same size
-    if patch1.len() != patch2.len() {
-        return f64::INFINITY;
-    }
-
-    // Compute mean square difference
-    let n = patch1.len();
-    let mut sum_diff_sq = 0.0;
-
-    for i in 0..n {
-        let diff = patch1[i] - patch2[i];
-        sum_diff_sq += diff * diff;
-    }
-
-    sum_diff_sq / n as f64
-}
-
-/// Helper function to compute weighted distance between two 2D patches
-#[allow(dead_code)]
-fn compute_patch_distance_2d(
-    patch1: &Array2<f64>,
-    patch2: &Array2<f64>,
-    weights: Option<&Array2<f64>>,
-) -> f64 {
-    // Ensure patches have the same size
-    if patch1.dim() != patch2.dim() {
-        return f64::INFINITY;
-    }
-
-    let (height, width) = patch1.dim();
-    let n = height * width;
-
-    // Compute weighted mean square difference
-    let mut sum_diff_sq = 0.0;
-    let mut sum_weights = 0.0;
-
-    match weights {
-        Some(w) => {
-            // Weighted distance
-            for i in 0..height {
-                for j in 0..width {
-                    let diff = patch1[[i, j]] - patch2[[i, j]];
-                    let weight = w[[i, j]];
-                    sum_diff_sq += weight * diff * diff;
-                    sum_weights += weight;
-                }
-            }
-
-            if sum_weights > 0.0 {
-                sum_diff_sq / sum_weights
-            } else {
-                0.0
-            }
-        }
-        None => {
-            // Unweighted distance
-            for i in 0..height {
-                for j in 0..width {
-                    let diff = patch1[[i, j]] - patch2[[i, j]];
-                    sum_diff_sq += diff * diff;
-                }
-            }
-
-            sum_diff_sq / n as f64
-        }
-    }
+        (sums[[i, j, c]] + own * image[[i, j, c]]) / (weights[[i, j]] + own)
+    }))
 }
 
 /// Helper function to estimate noise standard deviation in a 1D signal
@@ -1123,7 +505,7 @@ fn estimate_noise_sigma(signal: &Array1<f64>) -> f64 {
 
 /// Helper function to estimate noise standard deviation in a 2D image
 #[allow(dead_code)]
-fn estimate_noise_sigma_2d(image: &Array2<f64>) -> f64 {
+fn estimate_noise_sigma_2d(image: &ArrayView2<f64>) -> f64 {
     // Use median absolute deviation of Laplacian for robust estimation
     let (height, width) = image.dim();
     if height < 3 || width < 3 {
@@ -1154,107 +536,213 @@ fn estimate_noise_sigma_2d(image: &Array2<f64>) -> f64 {
         laplacian[laplacian.len() / 2]
     };
 
-    // Scale factor for Gaussian noise estimation from Laplacian
-    median / 0.6745 / std::f64::consts::SQRT_2
+    // The Laplacian has 20 = 16 + 4 times the variance of the noise
+    median / 0.6745 / 20.0_f64.sqrt()
 }
 
-/// Helper function to downsample a 2D image
-#[allow(dead_code)]
-fn downsample_image(
-    image: &Array2<f64>,
-    new_height: usize,
-    new_width: usize,
-) -> SignalResult<Array2<f64>> {
+/// Means of squares of 2 x 2 pixels, or of fewer at the end
+fn halved(image: &Array2<f64>) -> Array2<f64> {
     let (height, width) = image.dim();
+    Array2::from_shape_fn((height.div_ceil(2), width.div_ceil(2)), |(i, j)| {
+        let rows = 2 * i..(2 * i + 2).min(height);
+        let part = image.slice(s![rows, 2 * j..(2 * j + 2).min(width)]);
+        part.sum() / part.len() as f64
+    })
+}
 
-    if new_height > height || new_width > width {
-        return Err(SignalError::ValueError(
-            "Downsampled dimensions must be smaller than original".to_string(),
-        ));
+/// Bilinear interpolation between the centres of the squares of [`halved`]
+fn doubled(image: &Array2<f64>, size: (usize, usize)) -> Array2<f64> {
+    // The neighbours of a pixel with their weights 3/4 and 1/4
+    let neighbours = |i: usize, n: usize| {
+        let near = i / 2;
+        let other = if i % 2 == 0 {
+            near.saturating_sub(1)
+        } else {
+            (near + 1).min(n - 1)
+        };
+        [(near, 0.75), (other, 0.25)]
+    };
+    Array2::from_shape_fn(size, |(i, j)| {
+        let mut sum = 0.0;
+        for (row, a) in neighbours(i, image.nrows()) {
+            for (column, b) in neighbours(j, image.ncols()) {
+                sum += a * b * image[[row, column]];
+            }
+        }
+        sum
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prediction_error::tests::noise;
+    use scirs2_core::ndarray::{Array, Dimension};
+
+    fn squares<D: Dimension>(x: &Array<f64, D>) -> f64 {
+        x.iter().map(|x| x * x).sum()
     }
 
-    // Initialize downsampled image
-    let mut downsampled = Array2::zeros((new_height, new_width));
+    fn steps(n: usize) -> Array1<f64> {
+        Array1::from_shape_fn(n, |i| f64::from((5 * i / n) as u32 % 3))
+    }
 
-    // Compute scale factors
-    let h_scale = height as f64 / new_height as f64;
-    let w_scale = width as f64 / new_width as f64;
+    fn image(height: usize, width: usize) -> (Array2<f64>, Array2<f64>) {
+        let clean = Array2::from_shape_fn((height, width), |(i, j)| {
+            let inside = i > height / 4 && i < 3 * height / 4 && j > width / 4;
+            f64::from(inside) + 0.3 * (i as f64 / 9.0).sin()
+        });
+        let disturbance = noise(height * width, 5);
+        let disturbance = Array2::from_shape_vec((height, width), disturbance).expect("shape");
+        (&clean + &disturbance * 0.6, clean)
+    }
 
-    // Perform area-based downsampling
-    for i in 0..new_height {
-        for j in 0..new_width {
-            // Determine source area
-            let src_i_start = (i as f64 * h_scale).floor() as usize;
-            let src_i_end = ((i + 1) as f64 * h_scale).ceil() as usize;
-            let src_j_start = (j as f64 * w_scale).floor() as usize;
-            let src_j_end = ((j + 1) as f64 * w_scale).ceil() as usize;
+    /// The definition evaluated with loops in NumPy: sum, sum of squares and some values
+    #[test]
+    fn values_of_the_definition() {
+        let signal = steps(40) + Array1::from(noise(40, 3)) * 0.6;
+        let (picture, _) = image(14, 17);
+        let plain = NlmConfig {
+            patch_size: 3,
+            search_window: 7,
+            h: 0.6,
+            ..NlmConfig::default()
+        };
+        let mut found = Vec::new();
+        for (boundary, distance_weighting, fast_mode) in [
+            (true, true, false),
+            (false, true, false),
+            (true, false, true),
+        ] {
+            let config = NlmConfig {
+                boundary,
+                distance_weighting,
+                fast_mode,
+                step_size: 2,
+                ..plain.clone()
+            };
+            let x = nlm_denoise_1d(&signal, &config).expect("NLM");
+            found.extend([squares(&x), x[0], x[9]]);
+            let x = nlm_denoise_2d(&picture, &config).expect("NLM");
+            found.extend([squares(&x), x[[0, 0]], x[[13, 7]]]);
+        }
+        for (k, (found, expected)) in found.iter().zip(DEFINITION).enumerate() {
+            assert!((found - expected).abs() < 1e-11, "{k} {found} {expected}");
+        }
+    }
 
-            // Compute average over area
-            let mut sum = 0.0;
-            let mut count = 0;
+    const DEFINITION: [f64; 18] = [
+        43.27854655135367,
+        -0.24003843037806225,
+        0.982997373980278,
+        100.83772768221576,
+        -0.11348198785163817,
+        0.42604839617265894,
+        43.32284581227231,
+        -0.23150080154656588,
+        0.982997373980278,
+        100.75473546450277,
+        -0.052894436829725874,
+        0.4177710670730566,
+        44.88732939531103,
+        -0.154399580674509,
+        0.9324386791663755,
+        103.93190112512085,
+        0.03391272703252616,
+        0.24478461978030397,
+    ];
 
-            for si in src_i_start..cmp::min(src_i_end, height) {
-                for sj in src_j_start..cmp::min(src_j_end, width) {
-                    sum += image[[si, sj]];
-                    count += 1;
+    #[test]
+    fn noise_is_removed() {
+        let clean = steps(500);
+        let noisy = &clean + &Array1::from(noise(500, 7)) * 0.6;
+        let found = nlm_denoise_1d(&noisy, &NlmConfig::default()).expect("NLM");
+        let ratio = squares(&(&found - &clean)) / squares(&(&noisy - &clean));
+        assert!(ratio < 0.3, "{ratio}");
+
+        let (noisy, clean) = image(50, 43);
+        let before = squares(&(&noisy - &clean));
+        for (distance_weighting, fast_mode, boundary) in [
+            (true, false, true),
+            (false, true, true),
+            (true, false, false),
+        ] {
+            let config = NlmConfig {
+                distance_weighting,
+                fast_mode,
+                boundary,
+                ..NlmConfig::default()
+            };
+            let one = nlm_denoise_2d(&noisy, &config).expect("NLM");
+            let blocks = nlm_block_matching_2d(&noisy, &config, 40).expect("NLM");
+            let scales = nlm_multiscale_2d(&noisy, &config, 3).expect("NLM");
+            for (name, x) in [("one", one), ("blocks", blocks), ("scales", scales)] {
+                let ratio = squares(&(x - &clean)) / before;
+                let limit = if name == "blocks" { 0.4 } else { 0.25 };
+                assert!(ratio < limit, "{name} {boundary} {fast_mode} {ratio}");
+            }
+        }
+    }
+
+    #[test]
+    fn colours() {
+        let (noisy, clean) = image(30, 30);
+        let stack = |x: &Array2<f64>, turned: bool| {
+            Array3::from_shape_fn((30, 30, 3), |(i, j, c)| {
+                if turned {
+                    x[[(i + 7 * c) % 30, (j + 11 * c) % 30]]
+                } else {
+                    x[[i, j]] * (c + 1) as f64
+                }
+            })
+        };
+        let disturbance = stack(&(&noisy - &clean), true);
+        let clean = stack(&clean, false);
+        let noisy = &clean + &disturbance;
+        for boundary in [true, false] {
+            let config = NlmConfig {
+                boundary,
+                ..NlmConfig::default()
+            };
+            let found = nlm_color_image(&noisy, &config).expect("NLM");
+            let ratio = squares(&(&found - &clean)) / squares(&disturbance);
+            assert!(ratio < 0.25, "{ratio}");
+        }
+        assert!(nlm_color_image(&Array3::zeros((4, 4, 2)), &NlmConfig::default()).is_err());
+    }
+
+    #[test]
+    fn without_noise_and_for_small_images_nothing_changes() {
+        let signal = steps(50);
+        let found = nlm_denoise_1d(&signal, &NlmConfig::default()).expect("NLM");
+        assert!(squares(&(&found - &signal)) < 1e-25);
+        for size in [(1, 1), (2, 5), (9, 3)] {
+            for boundary in [true, false] {
+                for patch_size in [3, 7] {
+                    let config = NlmConfig {
+                        boundary,
+                        patch_size,
+                        step_size: 20,
+                        ..NlmConfig::default()
+                    };
+                    let image = Array2::from_elem(size, 1.5);
+                    for found in [
+                        nlm_denoise_2d(&image, &config),
+                        nlm_block_matching_2d(&image, &config, 8),
+                        nlm_multiscale_2d(&image, &config, 3),
+                    ] {
+                        assert!(squares(&(found.expect("NLM") - &image)) < 1e-25);
+                    }
+                    let image = Array3::from_elem((size.0, size.1, 3), 1.5);
+                    let found = nlm_color_image(&image, &config).expect("NLM");
+                    assert!(squares(&(found - &image)) < 1e-25);
                 }
             }
-
-            if count > 0 {
-                downsampled[[i, j]] = sum / count as f64;
-            }
         }
+        let even = NlmConfig {
+            patch_size: 4,
+            ..NlmConfig::default()
+        };
+        assert!(nlm_color_image(&Array3::zeros((9, 9, 3)), &even).is_err());
     }
-
-    Ok(downsampled)
-}
-
-/// Helper function to upsample a 2D image
-#[allow(dead_code)]
-fn upsample_image(
-    image: &Array2<f64>,
-    new_height: usize,
-    new_width: usize,
-) -> SignalResult<Array2<f64>> {
-    let (height, width) = image.dim();
-
-    if new_height < height || new_width < width {
-        return Err(SignalError::ValueError(
-            "Upsampled dimensions must be larger than original".to_string(),
-        ));
-    }
-
-    // Initialize upsampled image
-    let mut upsampled = Array2::zeros((new_height, new_width));
-
-    // Compute scale factors
-    let h_scale = (height - 1) as f64 / (new_height - 1) as f64;
-    let w_scale = (width - 1) as f64 / (new_width - 1) as f64;
-
-    // Perform bilinear interpolation
-    for i in 0..new_height {
-        for j in 0..new_width {
-            // Compute source coordinates
-            let src_i = i as f64 * h_scale;
-            let src_j = j as f64 * w_scale;
-
-            // Get integer and fractional parts
-            let i0 = src_i.floor() as usize;
-            let j0 = src_j.floor() as usize;
-            let di = src_i - i0 as f64;
-            let dj = src_j - j0 as f64;
-
-            // Handle boundary cases
-            let i1 = cmp::min(i0 + 1, height - 1);
-            let j1 = cmp::min(j0 + 1, width - 1);
-
-            // Bilinear interpolation
-            upsampled[[i, j]] = (1.0 - di) * (1.0 - dj) * image[[i0, j0]]
-                + di * (1.0 - dj) * image[[i1, j0]]
-                + (1.0 - di) * dj * image[[i0, j1]]
-                + di * dj * image[[i1, j1]];
-        }
-    }
-
-    Ok(upsampled)
 }

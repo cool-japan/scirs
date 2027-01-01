@@ -90,7 +90,8 @@ pub enum ThresholdRule {
     Bayes,
     /// Minimax threshold
     Minimax,
-    /// Cross-validation
+    /// Cross-validation between the even and the odd samples, for each level by itself (only for signals of one
+    /// dimension)
     CrossValidation,
     /// False Discovery Rate
     FDR { q: f64 },
@@ -157,7 +158,7 @@ pub struct SubbandRetention {
 /// Quality metrics for denoising
 #[derive(Debug, Clone)]
 pub struct QualityMetrics {
-    /// Estimated SNR improvement (dB)
+    /// Energy of the noisy image relative to that of the removed part (dB)
     pub snr_improvement: f64,
     /// Edge preservation index
     pub edge_preservation: f64,
@@ -194,9 +195,9 @@ impl Default for NonLocalMeansConfig {
 pub struct TotalVariationConfig {
     /// Regularization parameter (controls smoothness vs. fidelity trade-off)
     pub lambda: f64,
-    /// Maximum number of iterations
+    /// Maximum number of iterations (not used: the minimum is computed exactly)
     pub max_iterations: usize,
-    /// Step size for gradient descent
+    /// Step size for gradient descent (not used)
     pub step_size: f64,
     /// Convergence tolerance
     pub tolerance: f64,

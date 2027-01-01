@@ -776,7 +776,9 @@ pub fn tv_deconvolution_2d(
                 zq[at] = value.1 - q[at];
             }
         }
-        if relative_change(&z, &previous) < config.convergence_threshold {
+        // The constraints hold at the end, but not after the first step, which does not move the start
+        let violation = relative_change(&blurred, &a).max(relative_change(&x, &z));
+        if relative_change(&z, &previous).max(violation) < config.convergence_threshold {
             break;
         }
     }

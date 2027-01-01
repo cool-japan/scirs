@@ -5,6 +5,7 @@
 
 use crate::error::{SignalError, SignalResult};
 use scirs2_core::ndarray::Array1;
+use scirs2_core::numeric::erf::norm_ppf;
 
 /// Soft thresholding function
 pub fn soft_threshold(coeffs: &Array1<f64>, threshold: f64) -> (Array1<f64>, f64) {
@@ -119,9 +120,8 @@ pub fn hyperbolic_threshold(coeffs: &Array1<f64>, threshold: f64) -> (Array1<f64
     for val in thresholded.iter_mut() {
         let abs_val = val.abs();
         if abs_val > 1e-12 {
-            let hyperbolic_factor = 1.0 - threshold / abs_val;
-            if hyperbolic_factor > 0.0 {
-                *val *= hyperbolic_factor;
+            if abs_val > threshold {
+                *val = val.signum() * ((abs_val - threshold) * (abs_val + threshold)).sqrt();
                 retained_count += 1;
             } else {
                 *val = 0.0;
@@ -222,12 +222,8 @@ pub fn compute_bayes_threshold(coeffs: &Array1<f64>, noise_sigma: f64) -> f64 {
 
 /// Compute minimax threshold
 pub fn compute_minimax_threshold(n: f64, noise_sigma: f64) -> f64 {
-    if n >= 32.0 {
-        noise_sigma * (2.0 * n.ln()).sqrt()
-    } else {
-        // For small n, use a more conservative threshold
-        noise_sigma * (2.0 * n.ln() + 0.5).sqrt()
-    }
+    // Approximation of Donoho and Johnstone (Biometrika 81, 425, 1994)
+    noise_sigma * (0.3936 + 0.1829 * n.log2())
 }
 
 /// Compute FDR (False Discovery Rate) threshold
@@ -242,75 +238,45 @@ pub fn compute_fdr_threshold(coeffs: &Array1<f64>, noise_sigma: f64, q: f64) -> 
     let mut abs_coeffs: Vec<f64> = coeffs.iter().map(|&x| x.abs()).collect();
     abs_coeffs.sort_by(|a, b| b.partial_cmp(a).expect("Operation failed")); // Sort in descending order
 
-    // Convert to normalized z-scores
-    let z_scores: Vec<f64> = abs_coeffs.iter().map(|&x| x / noise_sigma).collect();
-
-    // Find largest k such that z_k >= sqrt(2*ln(n*q/k))
-    for (k, &z_k) in z_scores.iter().enumerate() {
-        let k_idx = k + 1; // 1-indexed
-        let threshold_z = (2.0 * ((n as f64 * q) / k_idx as f64).ln()).sqrt();
-
-        if z_k >= threshold_z {
-            return Ok(z_k * noise_sigma);
-        }
-    }
-
-    // If no threshold found, return universal threshold
-    Ok(noise_sigma * (2.0 * (n as f64).ln()).sqrt())
+    // Abramovich and Benjamini (Comput. Stat. Data Anal. 22, 351, 1996): the largest k whose coefficient
+    // exceeds the quantile for the two-sided level q k / n gives the threshold
+    let quantile = |k: usize| -norm_ppf(0.5 * q * k as f64 / n as f64);
+    let last = (1..=n)
+        .rev()
+        .find(|&k| abs_coeffs[k - 1] >= noise_sigma * quantile(k));
+    Ok(noise_sigma * quantile(last.unwrap_or(1)))
 }
 
-/// Compute cross-validation threshold
+/// Compute cross-validation threshold of coefficients most of which are noise
+///
+/// Minimum of the generalized cross-validation for soft thresholds `t`,
+/// `mean((w - w_t)^2) / (share of the coefficients that become 0)^2` (Jansen, Malfait and Bultheel, Signal Process. 56,
+/// 33, 1997), which does not need the noise level. Less than 10 coefficients do not suffice: they
+/// get the universal threshold. At least a quarter of the coefficients becomes 0, because the ratio of two small
+/// numbers is not reliable.
 pub fn compute_cv_threshold(coeffs: &Array1<f64>, noise_sigma: f64) -> SignalResult<f64> {
     let n = coeffs.len();
     if n < 10 {
         return Ok(noise_sigma * (2.0 * (n as f64).ln()).sqrt());
     }
 
-    let fold_size = n / 5; // 5-fold cross-validation
-    let mut candidate_thresholds: Vec<f64> = coeffs.iter().map(|&x| x.abs()).collect();
-    candidate_thresholds.sort_by(|a, b| a.partial_cmp(b).expect("Operation failed"));
-    candidate_thresholds.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
-
-    let mut best_threshold = candidate_thresholds[candidate_thresholds.len() / 2];
-    let mut best_cv_error = f64::INFINITY;
-
-    for &threshold in &candidate_thresholds {
-        let mut total_error = 0.0;
-
-        // 5-fold cross-validation
-        for fold in 0..5 {
-            let test_start = fold * fold_size;
-            let test_end = if fold == 4 { n } else { (fold + 1) * fold_size };
-
-            // Training set (all except current fold)
-            let mut train_coeffs = Vec::new();
-            for i in 0..n {
-                if i < test_start || i >= test_end {
-                    train_coeffs.push(coeffs[i]);
-                }
-            }
-
-            // Apply threshold to training set
-            let (thresholded_train, _) = soft_threshold(&Array1::from_vec(train_coeffs), threshold);
-
-            // Compute error on test set
-            for i in test_start..test_end {
-                let predicted = if coeffs[i].abs() > threshold {
-                    coeffs[i] - coeffs[i].signum() * threshold
-                } else {
-                    0.0
-                };
-                total_error += (coeffs[i] - predicted).powi(2);
-            }
+    let mut sizes: Vec<f64> = coeffs.iter().map(|x| x.abs()).collect();
+    sizes.sort_by(f64::total_cmp);
+    let mut best = (f64::INFINITY, 0.0);
+    let mut squares = 0.0;
+    for (i, &size) in sizes.iter().enumerate() {
+        squares += size * size;
+        // The largest of equal coefficients counts them all
+        if size == 0.0 || 4 * (i + 1) < n || sizes.get(i + 1) == Some(&size) {
+            continue;
         }
-
-        if total_error < best_cv_error {
-            best_cv_error = total_error;
-            best_threshold = threshold;
+        let zeros = (i + 1) as f64;
+        let score = (squares + (n as f64 - zeros) * size * size) / (zeros * zeros);
+        if score < best.0 {
+            best = (score, size);
         }
     }
-
-    Ok(best_threshold)
+    Ok(best.1)
 }
 
 /// Compute SURE risk for given threshold
@@ -417,5 +383,21 @@ mod tests {
 
         let result = compute_fdr_threshold(&coeffs, 0.1, -0.1);
         assert!(result.is_err());
+    }
+
+    /// Reference values from the definitions in NumPy and SciPy
+    #[test]
+    fn values_of_the_rules() {
+        let coeffs: Array1<f64> = crate::prediction_error::tests::noise(200, 3)
+            .into_iter()
+            .enumerate()
+            .map(|(i, x)| if i % 20 == 0 { 2.0 + x } else { x })
+            .collect();
+        let cv = compute_cv_threshold(&coeffs, 0.3).expect("threshold");
+        assert!((cv - 0.49698064276070497).abs() < 1e-12, "{cv}");
+        let fdr = compute_fdr_threshold(&coeffs, 0.3, 0.1).expect("threshold");
+        assert!((fdr - 0.8421101305031412).abs() < 1e-12, "{fdr}");
+        let (x, _) = hyperbolic_threshold(&Array1::from(vec![5.0, -5.0, 2.0]), 3.0);
+        assert_eq!(x.to_vec(), [4.0, -4.0, 0.0]);
     }
 }
