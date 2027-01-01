@@ -27,15 +27,19 @@ mod tests {
         let config = QuantumConfig::default();
         let mut analyzer = AdvancedQuantumAnalyzer::<f64>::new(config);
         let data = array![[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]];
-        let result = analyzer.quantum_amplitude_estimation(&data.view());
-        assert!(result.is_ok());
+        let result = analyzer
+            .quantum_amplitude_estimation(&data.view())
+            .expect("mean");
+        assert!((result.amplitude - 0.5).abs() < 1e-15);
     }
     #[test]
     fn test_quantum_pca() {
         let config = QuantumConfig::default();
         let mut analyzer = AdvancedQuantumAnalyzer::<f64>::new(config);
         let data = array![[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]];
-        let result = analyzer.quantum_pca(&data.view());
-        assert!(result.is_ok());
+        let result = analyzer.quantum_pca(&data.view()).expect("components");
+        // The samples are on a line.
+        assert!((result.eigenvalues[0] - 8.0).abs() < 1e-14);
+        assert!((result.explained_variance_ratio[0] - 1.0).abs() < 1e-14);
     }
 }

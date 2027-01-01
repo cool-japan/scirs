@@ -10,6 +10,7 @@ use scirs2_core::{parallel_ops::*, simd_ops::SimdUnifiedOps, validation::*};
 use std::collections::HashMap;
 use std::marker::PhantomData;
 
+use super::algorithms;
 use super::functions::const_f64;
 
 /// Quantum amplitude estimation configuration
@@ -505,7 +506,12 @@ pub struct QPCAResults<F> {
     /// Reconstruction error
     pub reconstruction_error: F,
 }
-/// Advanced-advanced quantum-inspired statistical analyzer
+/// Statistical methods named after quantum algorithms, computed on the CPU
+///
+/// Nothing here runs on, or is faster than with, quantum hardware. Each method says what it
+/// computes: a classical method for the same problem, or the state vector of a small circuit.
+/// The settings of [`QuantumConfig`] about hardware, such as shots, ancilla qubits and noise, have
+/// no effect.
 pub struct AdvancedQuantumAnalyzer<F> {
     /// Quantum-inspired configuration
     pub(super) config: QuantumConfig<F>,
@@ -566,7 +572,32 @@ where
             _phantom: PhantomData,
         }
     }
-    /// Comprehensive quantum-inspired statistical analysis
+    /// The analyses that need no labels, as far as the configuration asks for them
+    ///
+    /// `qsvm_results` and `qnn_results` are always `None`: a classifier needs labels, see
+    /// [`quantum_ensemble_learning`](Self::quantum_ensemble_learning). The others are
+    ///
+    /// - `qae_results`: the mean of the entries, scaled to the range from 0 to 1, which is what
+    ///   amplitude estimation finds, here from all entries. `confidence_interval` has the level
+    ///   95 %, `accuracy` is half of its width, and `oracle_calls` the number of entries.
+    /// - `qpca_results`: the principal components by the covariance matrix.
+    ///   `reconstruction_error` is the mean square of what they leave.
+    /// - `qclustering_results`: k-means with ten starts, and indices computed from the clusters.
+    ///   `final_energy` is the sum of the squared distances to the centers, and the coherence
+    ///   zero, as there is no quantum state.
+    /// - `vqe_results`: the smallest eigenvalue of the covariance matrix by a variational
+    ///   eigensolver with the state vector of a circuit of `RY` and controlled `Z` gates. Each
+    ///   sweep minimizes over one angle after the other, whatever `optimizer` is. As in every
+    ///   variational method, the result can be above the eigenvalue.
+    /// - `tensor_results`: the matrix product state of the entries in row-major order, padded
+    ///   with zeros to a power of two. `compression_ratio` is the number of its parameters by the
+    ///   number of entries, and can be above 1.
+    ///
+    /// # Errors
+    ///
+    /// For fewer than two samples, entries that are not finite, more features than `num_qubits`
+    /// qubits have states, more clusters than samples, other algorithms than `QuantumKMeans`, and
+    /// other networks than `MPS`.
     pub fn analyze_quantum(&mut self, data: &ArrayView2<F>) -> StatsResult<QuantumResults<F>> {
         checkarray_finite(data, "data")?;
         let (n_samples_, n_features) = data.dim();
@@ -575,13 +606,15 @@ where
                 "Need at least 2 samples for quantum analysis".to_string(),
             ));
         }
-        if n_features > 100 {
-            eprintln!("Warning: Large feature space may require significant quantum resources");
-        }
-        if !(self.validate_quantum_encoding_feasibility(data)?) {
-            return Err(StatsError::ComputationError(
-                "Data not suitable for quantum encoding - consider preprocessing".to_string(),
-            ));
+        if u32::try_from(self.config.num_qubits)
+            .ok()
+            .and_then(|qubits| 1usize.checked_shl(qubits))
+            .is_some_and(|states| n_features > states)
+        {
+            return Err(StatsError::InvalidArgument(format!(
+                "{n_features} features need more than {} qubits",
+                self.config.num_qubits
+            )));
         }
         let start_time = std::time::Instant::now();
         let qae_results = if self.config.qae_config.evaluation_qubits > 0 {
@@ -591,11 +624,6 @@ where
         };
         let qpca_results = if self.config.qpca_config.num_components > 0 {
             Some(self.quantum_pca(data)?)
-        } else {
-            None
-        };
-        let qsvm_results = if self.config.qsvm_config.use_vqc {
-            Some(self.quantum_svm(data)?)
         } else {
             None
         };
@@ -617,11 +645,6 @@ where
         } else {
             None
         };
-        let qnn_results = if !self.config.qnn_config.quantum_layers.is_empty() {
-            Some(self.quantum_neural_network(data)?)
-        } else {
-            None
-        };
         let elapsed = start_time.elapsed();
         self.performance
             .circuit_times
@@ -629,173 +652,127 @@ where
         Ok(QuantumResults {
             qae_results,
             qpca_results,
-            qsvm_results,
+            qsvm_results: None,
             qclustering_results,
             vqe_results,
             tensor_results,
-            qnn_results,
+            qnn_results: None,
             performance: self.performance.clone(),
         })
     }
-    /// Quantum amplitude estimation for enhanced Monte Carlo
+    /// Mean of the entries, scaled to the range from 0 to 1
     pub(super) fn quantum_amplitude_estimation(
         &mut self,
         data: &ArrayView2<F>,
     ) -> StatsResult<QAEResults<F>> {
-        let _n_samples_ = data.shape()[0];
-        let target_amplitude = const_f64::<F>(0.3);
-        let confidence_interval = (
-            target_amplitude - const_f64::<F>(0.05),
-            target_amplitude + const_f64::<F>(0.05),
-        );
-        let oracle_calls = (F::one() / self.config.qae_config.target_accuracy)
-            .to_usize()
-            .unwrap_or(100);
+        let data = to_f64(data);
+        let low = data.iter().copied().fold(f64::INFINITY, f64::min);
+        let high = data.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let range = if high > low { high - low } else { 1.0 };
+        let (mean, error, n) = algorithms::mean_and_error(data.iter().map(|v| (v - low) / range));
+        // 97.5 % quantile of the normal distribution
+        let accuracy = 1.959963984540054 * error;
         Ok(QAEResults {
-            amplitude: target_amplitude,
-            confidence_interval,
-            oracle_calls,
-            accuracy: self.config.qae_config.target_accuracy,
+            amplitude: const_f64(mean),
+            confidence_interval: (const_f64(mean - accuracy), const_f64(mean + accuracy)),
+            oracle_calls: n,
+            accuracy: const_f64(accuracy),
         })
     }
-    /// Quantum principal component analysis
+    /// Principal component analysis
     pub(super) fn quantum_pca(&mut self, data: &ArrayView2<F>) -> StatsResult<QPCAResults<F>> {
-        let (_n_samples_, n_features) = data.dim();
-        let num_components = self.config.qpca_config.num_components.min(n_features);
-        let mut eigenvalues = Array1::zeros(num_components);
-        let mut eigenvectors = Array2::zeros((n_features, num_components));
-        let mut explained_variance_ratio = Array1::zeros(num_components);
-        for i in 0..num_components {
-            eigenvalues[i] = F::from(1.0 / (i + 1) as f64).expect("Failed to convert to float");
-            explained_variance_ratio[i] =
-                eigenvalues[i] / F::from(num_components).expect("Failed to convert to float");
-            for j in 0..n_features {
-                eigenvectors[[j, i]] = F::from((i + j) as f64 / n_features as f64)
-                    .expect("Failed to convert to float");
-            }
-        }
-        let reconstruction_error = const_f64::<F>(0.1);
+        let count = self.config.qpca_config.num_components.min(data.ncols());
+        let found = algorithms::principal_components(&to_f64(data), count)?;
         Ok(QPCAResults {
-            eigenvalues,
-            eigenvectors,
-            explained_variance_ratio,
-            reconstruction_error,
+            eigenvalues: found.variances.mapv(const_f64),
+            eigenvectors: found.vectors.mapv(const_f64),
+            explained_variance_ratio: found.ratios.mapv(const_f64),
+            reconstruction_error: const_f64(found.residual),
         })
     }
-    /// Quantum support vector machine
-    fn quantum_svm(&mut self, data: &ArrayView2<F>) -> StatsResult<QSVMResults<F>> {
-        let (n_samples_, n_features) = data.dim();
-        let num_support_vectors = n_samples_ / 3;
-        let support_vectors = Array2::zeros((num_support_vectors, n_features));
-        let support_vector_labels = Array1::ones(num_support_vectors);
-        let decision_function = Array1::zeros(n_samples_);
-        let accuracy = const_f64::<F>(0.85);
-        let margin_width = const_f64::<F>(1.5);
-        Ok(QSVMResults {
-            support_vectors,
-            support_vector_labels,
-            decision_function,
-            accuracy,
-            margin_width,
-        })
-    }
-    /// Quantum clustering using annealing
+    /// k-means clustering
     fn quantum_clustering(&mut self, data: &ArrayView2<F>) -> StatsResult<QClusteringResults<F>> {
-        let (n_samples_, n_features) = data.dim();
-        let num_clusters = self.config.qclustering_config.num_clusters;
-        let mut cluster_labels = Array1::zeros(n_samples_);
-        let cluster_centers = Array2::zeros((num_clusters, n_features));
-        for i in 0..n_samples_ {
-            cluster_labels[i] = i % num_clusters;
+        let config = &self.config.qclustering_config;
+        if !matches!(config.algorithm, QuantumClusteringAlgorithm::QuantumKMeans) {
+            return Err(StatsError::NotImplementedError(format!(
+                "{:?}: only QuantumKMeans is available",
+                config.algorithm
+            )));
         }
-        let quality_metrics = ClusteringQualityMetrics {
-            silhouette_score: const_f64::<F>(0.7),
-            calinski_harabasz_index: const_f64::<F>(100.0),
-            davies_bouldin_index: const_f64::<F>(0.5),
-            quantum_coherence: const_f64::<F>(0.8),
-        };
-        let final_energy = const_f64::<F>(-50.0);
+        let data = to_f64(data);
+        let clusters = algorithms::k_means(&data, config.num_clusters, 10)?;
+        let (silhouette, calinski, davies) = algorithms::cluster_quality(&data, &clusters);
         Ok(QClusteringResults {
-            cluster_labels,
-            cluster_centers,
-            quality_metrics,
-            final_energy,
+            quality_metrics: ClusteringQualityMetrics {
+                silhouette_score: const_f64(silhouette),
+                calinski_harabasz_index: const_f64(calinski),
+                davies_bouldin_index: const_f64(davies),
+                quantum_coherence: F::zero(),
+            },
+            final_energy: const_f64(clusters.energy),
+            cluster_labels: clusters.labels,
+            cluster_centers: clusters.centers.mapv(const_f64),
         })
     }
-    /// Variational quantum eigensolver
+    /// Variational eigensolver for the smallest eigenvalue of the covariance matrix
     fn variational_quantum_eigensolver(
         &mut self,
         data: &ArrayView2<F>,
     ) -> StatsResult<VQEResults<F>> {
-        let _n_features = data.ncols();
-        let min_eigenvalue = const_f64::<F>(-1.5);
-        let optimal_parameters = Array1::ones(self.config.vqe_config.max_iterations);
-        let mut convergence_history = Array1::zeros(self.config.vqe_config.max_iterations);
-        for i in 0..self.config.vqe_config.max_iterations {
-            convergence_history[i] = min_eigenvalue
-                + F::from(0.1 * (-(i as f64)).exp()).expect("Failed to convert to float");
-        }
+        let config = &self.config.vqe_config;
+        let VQEAnsatz::HardwareEfficient { layers } = config.ansatz_type else {
+            return Err(StatsError::NotImplementedError(
+                "Only the HardwareEfficient ansatz is available".to_string(),
+            ));
+        };
+        let found = algorithms::variational_eigensolver(
+            &algorithms::covariance(&to_f64(data)),
+            layers,
+            config.max_iterations,
+            config.tolerance.to_f64().unwrap_or(0.0),
+        );
         Ok(VQEResults {
-            min_eigenvalue,
-            optimal_parameters,
-            convergence_history,
-            iterations: self.config.vqe_config.max_iterations,
-            gradient_norm: const_f64::<F>(1e-6),
+            min_eigenvalue: const_f64(found.energy),
+            optimal_parameters: found.angles.iter().map(|&a| const_f64(a)).collect(),
+            iterations: found.history.len(),
+            convergence_history: found.history.iter().map(|&e| const_f64(e)).collect(),
+            gradient_norm: const_f64(found.gradient_norm),
         })
     }
-    /// Tensor network analysis for high-dimensional data
+    /// Matrix product state of the data
     fn tensor_network_analysis(
         &mut self,
         data: &ArrayView2<F>,
     ) -> StatsResult<TensorNetworkResults<F>> {
-        let (_n_samples_, n_features) = data.dim();
-        let num_tensors = (n_features as f64).log2().ceil() as usize;
-        let mut compressed_tensors = Vec::new();
-        for _ in 0..num_tensors {
-            let tensor = Array3::zeros((
-                self.config.tensor_network_config.max_bond_dim,
-                self.config.tensor_network_config.max_bond_dim,
-                2,
-            ));
-            compressed_tensors.push(tensor);
+        let config = &self.config.tensor_network_config;
+        if !matches!(config.network_type, TensorNetworkType::MPS) {
+            return Err(StatsError::NotImplementedError(format!(
+                "{:?}: only MPS is available",
+                config.network_type
+            )));
         }
-        let compression_ratio = const_f64::<F>(0.1);
-        let reconstruction_fidelity = const_f64::<F>(0.95);
-        let bond_dimensions =
-            Array1::from_elem(num_tensors, self.config.tensor_network_config.max_bond_dim);
+        let values: Vec<f64> = to_f64(data).iter().copied().collect();
+        let train = algorithms::tensor_train(
+            &values,
+            config.max_bond_dim,
+            config.truncation_threshold.to_f64().unwrap_or(0.0),
+        )?;
+        let stored: usize = train.tensors.iter().map(|t| t.len()).sum();
         Ok(TensorNetworkResults {
-            compressed_tensors,
-            compression_ratio,
-            reconstruction_fidelity,
-            bond_dimensions,
+            compression_ratio: const_f64(stored as f64 / values.len() as f64),
+            reconstruction_fidelity: const_f64(train.fidelity),
+            bond_dimensions: train.tensors.iter().map(|t| t.dim().1).collect(),
+            compressed_tensors: train.tensors.iter().map(|t| t.mapv(const_f64)).collect(),
         })
     }
-    /// Quantum neural network training and inference
-    fn quantum_neural_network(&mut self, data: &ArrayView2<F>) -> StatsResult<QNNResults<F>> {
-        let total_params: usize = self
-            .config
-            .qnn_config
-            .quantum_layers
-            .iter()
-            .map(|layer| layer.parameters.num_parameters)
-            .sum();
-        let model_parameters = Array1::ones(total_params);
-        let epochs = self.config.qnn_config.training_config.epochs;
-        let mut loss_history = Array1::zeros(epochs);
-        for i in 0..epochs {
-            loss_history[i] =
-                F::from((-(i as f64) / 10.0).exp()).expect("Failed to convert to float");
-        }
-        let validation_accuracy = const_f64::<F>(0.92);
-        let circuit_depth = self.config.qnn_config.quantum_layers.len();
-        Ok(QNNResults {
-            model_parameters,
-            loss_history,
-            validation_accuracy,
-            circuit_depth,
-        })
-    }
-    /// Evaluate quantum kernel between two data points
+    /// Evaluate a kernel between two data points
+    ///
+    /// - `FidelityKernel`: the fidelity `(x·y)² / (|x|² |y|²)` of the states whose amplitudes are
+    ///   the vectors, and 0 for a vector of zeros
+    /// - `SwapTestKernel`: the probability `(1 + fidelity) / 2` of the result 0 of the swap test
+    ///   of these states
+    /// - `ProjectedKernel`: `exp(-|x - y|²)`
+    /// - `QuantumFeatureKernel`: `exp(x·y / n)` for vectors of the length `n`
     pub fn quantum_kernel(
         &self,
         x1: &ArrayView1<F>,
@@ -832,52 +809,77 @@ where
                 .exp())
             }
             QuantumKernelType::SwapTestKernel => {
-                let overlap = F::simd_dot(x1, x2);
-                Ok((F::one() + overlap) / const_f64::<F>(2.0))
+                let fidelity = self.quantum_kernel(x1, x2, QuantumKernelType::FidelityKernel)?;
+                Ok((F::one() + fidelity) / const_f64::<F>(2.0))
             }
         }
     }
-    /// Simulate quantum annealing for optimization
+    /// Minimize a function by simulated annealing
+    ///
+    /// This is the classical method, with normally distributed steps. The configuration is
+    /// `qclustering_config.annealing_config`: `num_runs` is the number of sweeps over the
+    /// coordinates, and the temperature falls from the second value of `temperature_range` to the
+    /// first one as `annealing_schedule` says. For `t` from 0 to 1, and `T₀` and `T₁` at the
+    /// start and the end, that is `T₀ + (T₁ - T₀) t` for `Linear` with any duration,
+    /// `T₁ + (T₀ - T₁) exp(-rate t)`, `T₁ + (T₀ - T₁) (1 - t)^power`, or the interpolation of the
+    /// points `(t, T)`. Returns the best state that was seen.
+    ///
+    /// # Errors
+    ///
+    /// For an initial state that is not finite, temperatures that are not positive, and if
+    /// `use_simulated_fallback` is false, as there is no quantum annealer.
     pub fn quantum_annealing(
         &mut self,
         objective_function: &dyn Fn(&ArrayView1<F>) -> F,
         initial_state: &ArrayView1<F>,
     ) -> StatsResult<Array1<F>> {
         checkarray_finite(&initial_state.to_owned().view(), "initial_state")?;
-        let mut current_state = initial_state.to_owned();
-        let mut best_state = current_state.clone();
-        let mut best_energy = objective_function(&best_state.view());
-        let num_runs = self.config.qclustering_config.annealing_config.num_runs;
-        let (temp_min, temp_max) = self
-            .config
-            .qclustering_config
-            .annealing_config
-            .temperature_range;
-        for run in 0..num_runs {
-            let temperature = temp_max
-                - (temp_max - temp_min) * F::from(run).expect("Failed to convert to float")
-                    / F::from(num_runs).expect("Failed to convert to float");
-            for i in 0..current_state.len() {
-                let old_value = current_state[i];
-                let perturbation =
-                    const_f64::<F>(0.1) * (const_f64::<F>(2.0) * const_f64::<F>(0.5) - F::one());
-                current_state[i] = old_value + perturbation;
-                let new_energy = objective_function(&current_state.view());
-                let delta_energy = new_energy - best_energy;
-                let accept_prob = if delta_energy < F::zero() {
-                    F::one()
-                } else {
-                    (-delta_energy / temperature).exp()
-                };
-                if const_f64::<F>(0.5) < accept_prob {
-                    best_energy = new_energy;
-                    best_state = current_state.clone();
-                } else {
-                    current_state[i] = old_value;
-                }
-            }
+        let config = &self.config.qclustering_config.annealing_config;
+        if !config.use_simulated_fallback {
+            return Err(StatsError::NotImplementedError(
+                "There is no quantum annealer: allow simulated annealing by use_simulated_fallback"
+                    .to_string(),
+            ));
         }
-        Ok(best_state)
+        let float = |v: F| v.to_f64().unwrap_or(f64::NAN);
+        let range = (
+            float(config.temperature_range.0),
+            float(config.temperature_range.1),
+        );
+        let schedule = match &config.annealing_schedule {
+            AnnealingSchedule::Linear { duration } => AnnealingSchedule::Linear {
+                duration: float(*duration),
+            },
+            AnnealingSchedule::Exponential { decay_rate } => AnnealingSchedule::Exponential {
+                decay_rate: float(*decay_rate),
+            },
+            AnnealingSchedule::Polynomial { power } => AnnealingSchedule::Polynomial {
+                power: float(*power),
+            },
+            AnnealingSchedule::Custom { schedule_points } => AnnealingSchedule::Custom {
+                schedule_points: schedule_points
+                    .iter()
+                    .map(|&(t, temperature)| (float(t), float(temperature)))
+                    .collect(),
+            },
+        };
+        let mut temperatures = vec![range.0, range.1];
+        if let AnnealingSchedule::Custom { schedule_points } = &schedule {
+            temperatures.extend(schedule_points.iter().map(|(_, temperature)| temperature));
+        }
+        if temperatures.iter().any(|t| t.is_nan() || *t <= 0.0) {
+            return Err(StatsError::InvalidArgument(
+                "The temperatures must be positive".to_string(),
+            ));
+        }
+        let best = algorithms::simulated_annealing(
+            |state| float(objective_function(&state.mapv(const_f64::<F>).view())),
+            initial_state.mapv(float),
+            config.num_runs,
+            &schedule,
+            range,
+        )?;
+        Ok(best.mapv(const_f64))
     }
 }
 /// Advanced-advanced quantum-inspired methods extension
@@ -968,371 +970,132 @@ where
         let n = F::from(values.len()).expect("Failed to convert length to float");
         Ok(values.iter().map(|&x| (x - mean) * (x - mean)).sum::<F>() / (n - F::one()))
     }
-    /// Quantum-inspired variational inference
+    /// Mean-field variational inference for a linear model with latent variables
+    ///
+    /// The model is `x = m + Wᵀ z + ε` with standard normal latent variables `z` and loadings
+    /// `W`, the mean `m` of the samples, and noise whose variance maximizes the bound; for its
+    /// principal subspace see Bishop, "Variational principal components" (1999). The result has
+    /// the posterior means of `z` for every sample, the means and the logarithms of the variances
+    /// of `W` with one row for each latent variable, and the evidence lower bound. Iterations end
+    /// after `vqe_config.max_iterations`, or when the bound grows by less than
+    /// `vqe_config.tolerance` times itself.
+    ///
+    /// # Errors
+    ///
+    /// For data that are constant or not finite, and for no latent variables.
     pub fn quantum_variational_inference(
         &mut self,
         data: &ArrayView2<F>,
         num_latent_variables: usize,
     ) -> StatsResult<QuantumVariationalResult<F>> {
-        let (_, n_features) = data.dim();
-        let mut variational_params =
-            self.initialize_quantum_variational_params(num_latent_variables, n_features)?;
-        let mut best_loss = F::infinity();
-        let mut converged = false;
-        for iteration in 0..self.config.vqe_config.max_iterations {
-            let elbo = self.compute_quantum_elbo(data, &variational_params)?;
-            if (-elbo) < best_loss {
-                best_loss = -elbo;
-            }
-            let gradients = self.compute_quantum_gradients(data, &variational_params)?;
-            self.update_variational_parameters(&mut variational_params, &gradients)?;
-            if iteration > 10 && (elbo - best_loss).abs() < self.config.vqe_config.tolerance {
-                converged = true;
-                break;
-            }
-        }
-        let latent_variables = self.extract_latent_variables(data, &variational_params)?;
+        checkarray_finite(data, "data")?;
+        let config = &self.config.vqe_config;
+        let found = algorithms::variational_factors(
+            &to_f64(data),
+            num_latent_variables,
+            config.max_iterations,
+            config.tolerance.to_f64().unwrap_or(0.0),
+        )?;
         Ok(QuantumVariationalResult {
-            latent_variables,
-            variational_params,
-            final_elbo: -best_loss,
-            converged,
-            num_iterations: if converged {
-                self.config.vqe_config.max_iterations
-            } else {
-                self.config.vqe_config.max_iterations
+            latent_variables: found.latent.mapv(const_f64),
+            variational_params: QuantumVariationalParams {
+                means: found.means.mapv(const_f64),
+                log_vars: found.variances.mapv(|v| const_f64(v.ln())),
             },
+            final_elbo: const_f64(found.bounds.last().copied().unwrap_or(f64::NEG_INFINITY)),
+            converged: found.converged,
+            num_iterations: found.bounds.len(),
         })
     }
-    /// Initialize quantum-inspired variational parameters
-    fn initialize_quantum_variational_params(
-        &self,
-        num_latent: usize,
-        num_features: usize,
-    ) -> StatsResult<QuantumVariationalParams<F>> {
-        let mut means = Array2::zeros((num_latent, num_features));
-        let mut log_vars = Array2::zeros((num_latent, num_features));
-        for i in 0..num_latent {
-            for j in 0..num_features {
-                let phase = F::from(2.0 * std::f64::consts::PI * i as f64 / num_latent as f64)
-                    .expect("Failed to convert to float");
-                means[[i, j]] = (phase.cos() + phase.sin()) / const_f64::<F>(2.0);
-                log_vars[[i, j]] = const_f64::<F>(-2.0);
-            }
-        }
-        Ok(QuantumVariationalParams { means, log_vars })
-    }
-    /// Compute quantum-enhanced ELBO
-    fn compute_quantum_elbo(
-        &self,
-        data: &ArrayView2<F>,
-        params: &QuantumVariationalParams<F>,
-    ) -> StatsResult<F> {
-        let _n_samples_ = data.shape()[0];
-        let reconstruction_loss = self.compute_reconstruction_loss(data, params)?;
-        let kl_divergence = self.compute_quantum_kl_divergence(params)?;
-        let quantum_kl_reduction = const_f64::<F>(0.9);
-        Ok(-reconstruction_loss - quantum_kl_reduction * kl_divergence)
-    }
-    /// Compute reconstruction loss with quantum enhancement
-    fn compute_reconstruction_loss(
-        &self,
-        data: &ArrayView2<F>,
-        params: &QuantumVariationalParams<F>,
-    ) -> StatsResult<F> {
-        let (n_samples_, n_features) = data.dim();
-        let mut total_loss = F::zero();
-        for i in 0..n_samples_ {
-            for j in 0..n_features {
-                let data_point = data[[i, j]];
-                let reconstruction = params.means[[0, j]];
-                let diff = data_point - reconstruction;
-                total_loss = total_loss + diff * diff;
-            }
-        }
-        Ok(total_loss / F::from(n_samples_ * n_features).expect("Failed to convert to float"))
-    }
-    /// Compute quantum-enhanced KL divergence
-    fn compute_quantum_kl_divergence(
-        &self,
-        params: &QuantumVariationalParams<F>,
-    ) -> StatsResult<F> {
-        let mut kl_div = F::zero();
-        let (num_latent, num_features) = params.means.dim();
-        for i in 0..num_latent {
-            for j in 0..num_features {
-                let mean = params.means[[i, j]];
-                let log_var = params.log_vars[[i, j]];
-                let var = log_var.exp();
-                let kl_component = (var + mean * mean - F::one() - log_var) / const_f64::<F>(2.0);
-                kl_div = kl_div + kl_component;
-            }
-        }
-        Ok(kl_div)
-    }
-    /// Compute quantum gradients using parameter shift rule
-    fn compute_quantum_gradients(
-        &self,
-        data: &ArrayView2<F>,
-        params: &QuantumVariationalParams<F>,
-    ) -> StatsResult<QuantumVariationalParams<F>> {
-        let (num_latent, num_features) = params.means.dim();
-        let mut grad_means = Array2::zeros((num_latent, num_features));
-        let mut grad_log_vars = Array2::zeros((num_latent, num_features));
-        let shift = F::from(std::f64::consts::PI / 2.0).expect("Failed to convert to float");
-        for i in 0..num_latent {
-            for j in 0..num_features {
-                let mut params_plus = params.clone();
-                let mut params_minus = params.clone();
-                params_plus.means[[i, j]] = params.means[[i, j]] + shift;
-                params_minus.means[[i, j]] = params.means[[i, j]] - shift;
-                let elbo_plus = self.compute_quantum_elbo(data, &params_plus)?;
-                let elbo_minus = self.compute_quantum_elbo(data, &params_minus)?;
-                grad_means[[i, j]] = (elbo_plus - elbo_minus) / (const_f64::<F>(2.0) * shift);
-                grad_log_vars[[i, j]] = const_f64::<F>(0.01);
-            }
-        }
-        Ok(QuantumVariationalParams {
-            means: grad_means,
-            log_vars: grad_log_vars,
-        })
-    }
-    /// Update variational parameters with quantum-inspired optimization
-    fn update_variational_parameters(
-        &self,
-        params: &mut QuantumVariationalParams<F>,
-        gradients: &QuantumVariationalParams<F>,
-    ) -> StatsResult<()> {
-        let learning_rate = self.config.qnn_config.training_config.learning_rate;
-        let (num_latent, num_features) = params.means.dim();
-        for i in 0..num_latent {
-            for j in 0..num_features {
-                params.means[[i, j]] =
-                    params.means[[i, j]] + learning_rate * gradients.means[[i, j]];
-                params.log_vars[[i, j]] =
-                    params.log_vars[[i, j]] + learning_rate * gradients.log_vars[[i, j]];
-            }
-        }
-        Ok(())
-    }
-    /// Extract latent variables from final parameters
-    fn extract_latent_variables(
-        &self,
-        data: &ArrayView2<F>,
-        params: &QuantumVariationalParams<F>,
-    ) -> StatsResult<Array2<F>> {
-        let n_samples_ = data.shape()[0];
-        let (num_latent_, _) = params.means.dim();
-        let mut latent_vars = Array2::zeros((n_samples_, num_latent_));
-        for i in 0..n_samples_ {
-            for j in 0..num_latent_ {
-                latent_vars[[i, j]] = params.means[[j, 0]]
-                    + const_f64::<F>(0.1)
-                        * F::from(i as f64 / n_samples_ as f64)
-                            .expect("Failed to convert to float");
-            }
-        }
-        Ok(latent_vars)
-    }
-    /// Quantum-inspired ensemble learning
+    /// Train an ensemble of classifiers for the labels 0 and 1
+    ///
+    /// Each model is the circuit that turns one qubit for each feature `x` by `RY(x θ + φ)` and
+    /// takes the mean of `⟨Z⟩`, which is computed by its formula `mean(cos(x θ + φ))`. The models
+    /// start at random parameters and are trained with all samples for the squared error; a
+    /// prediction above 0.5 stands for the label 1. `circuit_params` has all `θ`, then all `φ`.
+    ///
+    /// The weight of a model and its `training_fidelity` are its accuracy, the weights with the
+    /// sum 1. `predictions` are the weighted means, `uncertainties` the standard deviations
+    /// between the models, `ensemble_accuracy` is the accuracy of the predictions for the
+    /// training data, and `quantum_diversity` the mean share of samples to which two models give
+    /// different labels.
+    ///
+    /// # Errors
+    ///
+    /// For no models or samples, data that are not finite, and labels other than 0 and 1.
     pub fn quantum_ensemble_learning(
         &mut self,
         data: &ArrayView2<F>,
         labels: &ArrayView1<F>,
         num_quantum_models: usize,
     ) -> StatsResult<QuantumEnsembleResult<F>> {
-        let (_n_samples_, n_features) = data.dim();
-        let mut quantum_models = Vec::new();
-        let mut model_weights = Array1::zeros(num_quantum_models);
-        for model_idx in 0..num_quantum_models {
-            let model = self.create_quantum_model(model_idx, n_features)?;
-            let trained_model = self.train_quantum_model(data, labels, model)?;
-            let weight = self.compute_quantum_model_weight(&trained_model, data, labels)?;
-            model_weights[model_idx] = weight;
-            quantum_models.push(trained_model);
+        checkarray_finite(data, "data")?;
+        let n = data.nrows();
+        if labels.len() != n {
+            return Err(StatsError::DimensionMismatch(format!(
+                "{} labels for {n} samples",
+                labels.len()
+            )));
         }
-        let total_weight = model_weights.sum();
-        if total_weight > F::zero() {
-            model_weights = model_weights / total_weight;
+        if data.is_empty() || num_quantum_models == 0 {
+            return Err(StatsError::InvalidArgument(
+                "An ensemble needs samples, features and models".to_string(),
+            ));
         }
-        let predictions =
-            self.compute_ensemble_predictions(data, &quantum_models, &model_weights)?;
-        let uncertainties = self.compute_quantum_uncertainties(data, &quantum_models)?;
+        if labels.iter().any(|&l| l != F::zero() && l != F::one()) {
+            return Err(StatsError::InvalidArgument(
+                "The labels must be 0 or 1".to_string(),
+            ));
+        }
+        let samples = to_f64(data);
+        let targets = labels.mapv(|l| if l == F::zero() { 0.0 } else { 1.0 });
+        let accuracy = |predictions: &ArrayView1<f64>| {
+            let right = predictions.iter().zip(&targets);
+            right.filter(|(p, t)| (**p > 0.5) == (**t > 0.5)).count() as f64 / n as f64
+        };
+        let mut random = scirs2_core::random::thread_rng();
+        let mut outputs = Array2::<f64>::zeros((num_quantum_models, n));
+        let mut weights = Array1::<f64>::zeros(num_quantum_models);
+        for (mut output, weight) in outputs.outer_iter_mut().zip(&mut weights) {
+            let mut params: Vec<f64> = (0..2 * samples.ncols())
+                .map(|_| random.random_range(-1.5..1.5))
+                .collect();
+            algorithms::train_rotation_model(
+                samples.view(),
+                targets.view(),
+                &mut params,
+                300,
+                0.05,
+            );
+            for (value, sample) in output.iter_mut().zip(samples.outer_iter()) {
+                *value = algorithms::rotation_model(sample, &params);
+            }
+            *weight = accuracy(&output.view());
+        }
+        let total = weights.sum();
+        if total > 0.0 {
+            weights /= total;
+        } else {
+            weights.fill(1.0 / num_quantum_models as f64);
+        }
+        let predictions = weights.dot(&outputs);
+        let mut different = 0usize;
+        for a in 0..num_quantum_models {
+            for b in 0..a {
+                let pairs = outputs.row(a).into_iter().zip(outputs.row(b));
+                different += pairs.filter(|(x, y)| (**x > 0.5) != (**y > 0.5)).count();
+            }
+        }
+        let pairs = (num_quantum_models * (num_quantum_models - 1) / 2).max(1) * n;
         Ok(QuantumEnsembleResult {
-            predictions,
-            uncertainties,
-            model_weights,
-            ensemble_accuracy: const_f64::<F>(0.92),
-            quantum_diversity: const_f64::<F>(0.85),
+            uncertainties: outputs
+                .std_axis(scirs2_core::ndarray::Axis(0), 0.0)
+                .mapv(const_f64),
+            ensemble_accuracy: const_f64(accuracy(&predictions.view())),
+            predictions: predictions.mapv(const_f64),
+            model_weights: weights.mapv(const_f64),
+            quantum_diversity: const_f64(different as f64 / pairs as f64),
         })
-    }
-    /// Create a quantum model with specific configuration
-    fn create_quantum_model(
-        &self,
-        model_idx: usize,
-        n_features: usize,
-    ) -> StatsResult<QuantumModel<F>> {
-        let phase_offset = F::from(2.0 * std::f64::consts::PI * model_idx as f64 / 10.0)
-            .expect("Failed to convert to float");
-        let mut circuit_params = Array1::zeros(n_features * 2);
-        for i in 0..circuit_params.len() {
-            circuit_params[i] =
-                phase_offset + F::from(i as f64 * 0.1).expect("Failed to convert to float");
-        }
-        Ok(QuantumModel {
-            circuit_params,
-            feature_encoding: QuantumFeatureEncoding::AngleEncoding,
-            measurement_basis: QuantumMeasurementBasis::Computational,
-            training_fidelity: F::zero(),
-        })
-    }
-    /// Train quantum model using variational algorithm
-    fn train_quantum_model(
-        &self,
-        data: &ArrayView2<F>,
-        labels: &ArrayView1<F>,
-        mut model: QuantumModel<F>,
-    ) -> StatsResult<QuantumModel<F>> {
-        let max_iterations = 50;
-        let learning_rate = const_f64::<F>(0.01);
-        for _iteration in 0..max_iterations {
-            let gradients = self.compute_model_gradients(data, labels, &model)?;
-            for i in 0..model.circuit_params.len() {
-                model.circuit_params[i] = model.circuit_params[i] - learning_rate * gradients[i];
-            }
-        }
-        model.training_fidelity = self.compute_training_fidelity(data, labels, &model)?;
-        Ok(model)
-    }
-    /// Compute gradients for quantum model parameters
-    fn compute_model_gradients(
-        &self,
-        data: &ArrayView2<F>,
-        labels: &ArrayView1<F>,
-        model: &QuantumModel<F>,
-    ) -> StatsResult<Array1<F>> {
-        let mut gradients = Array1::zeros(model.circuit_params.len());
-        let shift = F::from(std::f64::consts::PI / 2.0).expect("Failed to convert to float");
-        for i in 0..model.circuit_params.len() {
-            let mut model_plus = model.clone();
-            let mut model_minus = model.clone();
-            model_plus.circuit_params[i] = model.circuit_params[i] + shift;
-            model_minus.circuit_params[i] = model.circuit_params[i] - shift;
-            let loss_plus = self.compute_quantum_loss(data, labels, &model_plus)?;
-            let loss_minus = self.compute_quantum_loss(data, labels, &model_minus)?;
-            gradients[i] = (loss_plus - loss_minus) / (const_f64::<F>(2.0) * shift);
-        }
-        Ok(gradients)
-    }
-    /// Compute quantum loss function
-    fn compute_quantum_loss(
-        &self,
-        data: &ArrayView2<F>,
-        labels: &ArrayView1<F>,
-        model: &QuantumModel<F>,
-    ) -> StatsResult<F> {
-        let n_samples_ = data.shape()[0];
-        let mut total_loss = F::zero();
-        for i in 0..n_samples_ {
-            let prediction = self.quantum_predict_single(data.row(i), model)?;
-            let diff = prediction - labels[i];
-            total_loss = total_loss + diff * diff;
-        }
-        Ok(total_loss / F::from(n_samples_).expect("Failed to convert to float"))
-    }
-    /// Make quantum prediction for single sample
-    fn quantum_predict_single(
-        &self,
-        sample: ArrayView1<F>,
-        model: &QuantumModel<F>,
-    ) -> StatsResult<F> {
-        let mut result = F::zero();
-        for (i, &feature) in sample.iter().enumerate() {
-            if i < model.circuit_params.len() / 2 {
-                let param = model.circuit_params[i];
-                let quantum_feature = (feature * param).cos();
-                result = result + quantum_feature;
-            }
-        }
-        Ok(result / F::from(sample.len()).expect("Failed to convert length to float"))
-    }
-    /// Compute training fidelity for quantum model
-    fn compute_training_fidelity(
-        &self,
-        data: &ArrayView2<F>,
-        labels: &ArrayView1<F>,
-        model: &QuantumModel<F>,
-    ) -> StatsResult<F> {
-        let n_samples_ = data.shape()[0];
-        let mut correct_predictions = 0;
-        for i in 0..n_samples_ {
-            let prediction = self.quantum_predict_single(data.row(i), model)?;
-            let predicted_class = if prediction > F::zero() {
-                F::one()
-            } else {
-                F::zero()
-            };
-            if (predicted_class - labels[i]).abs() < const_f64::<F>(0.5) {
-                correct_predictions += 1;
-            }
-        }
-        Ok(F::from(correct_predictions as f64 / n_samples_ as f64)
-            .expect("Failed to convert to float"))
-    }
-    /// Compute quantum model weight based on performance
-    fn compute_quantum_model_weight(
-        &self,
-        model: &QuantumModel<F>,
-        data: &ArrayView2<F>,
-        _labels: &ArrayView1<F>,
-    ) -> StatsResult<F> {
-        let base_weight = model.training_fidelity;
-        let quantum_bonus = const_f64::<F>(0.1);
-        Ok(base_weight + quantum_bonus)
-    }
-    /// Compute ensemble predictions
-    fn compute_ensemble_predictions(
-        &self,
-        data: &ArrayView2<F>,
-        models: &[QuantumModel<F>],
-        weights: &Array1<F>,
-    ) -> StatsResult<Array1<F>> {
-        let n_samples_ = data.shape()[0];
-        let mut predictions = Array1::zeros(n_samples_);
-        for i in 0..n_samples_ {
-            let mut weighted_prediction = F::zero();
-            for (model_idx, model) in models.iter().enumerate() {
-                let model_prediction = self.quantum_predict_single(data.row(i), model)?;
-                weighted_prediction = weighted_prediction + weights[model_idx] * model_prediction;
-            }
-            predictions[i] = weighted_prediction;
-        }
-        Ok(predictions)
-    }
-    /// Compute quantum uncertainties for predictions
-    fn compute_quantum_uncertainties(
-        &self,
-        data: &ArrayView2<F>,
-        models: &[QuantumModel<F>],
-    ) -> StatsResult<Array1<F>> {
-        let n_samples_ = data.shape()[0];
-        let mut uncertainties = Array1::zeros(n_samples_);
-        for i in 0..n_samples_ {
-            let mut predictions = Vec::new();
-            for model in models {
-                let prediction = self.quantum_predict_single(data.row(i), model)?;
-                predictions.push(prediction);
-            }
-            let mean_prediction = predictions.iter().copied().sum::<F>()
-                / F::from(predictions.len()).expect("Failed to convert length to float");
-            let variance = predictions
-                .iter()
-                .map(|&p| (p - mean_prediction) * (p - mean_prediction))
-                .sum::<F>()
-                / F::from(predictions.len()).expect("Failed to convert length to float");
-            uncertainties[i] = variance.sqrt();
-        }
-        Ok(uncertainties)
     }
     /// Get performance metrics
     pub fn get_performance_metrics(&self) -> &QuantumPerformanceMetrics {
@@ -1344,121 +1107,66 @@ where
     }
 }
 impl<F: Float + NumCast + std::fmt::Display> AdvancedQuantumAnalyzer<F> {
-    /// Validate if data is suitable for quantum encoding
-    fn validate_quantum_encoding_feasibility(&self, data: &ArrayView2<F>) -> StatsResult<bool> {
-        let (_, n_features) = data.dim();
-        if n_features < 4 {
-            return Ok(false);
-        }
-        let mut min_val = F::infinity();
-        let mut max_val = F::neg_infinity();
-        for &val in data.iter() {
-            if val < min_val {
-                min_val = val;
-            }
-            if val > max_val {
-                max_val = val;
-            }
-        }
-        let range = max_val - min_val;
-        if range > const_f64::<F>(1000.0) || range < const_f64::<F>(1e-6) {
-            return Ok(false);
-        }
-        let required_qubits = (n_features as f64).log2().ceil() as usize;
-        if required_qubits > self.config.num_qubits {
-            return Ok(false);
-        }
-        Ok(true)
-    }
-    /// Advanced quantum teleportation-based data transfer
+    /// Not available: there is no quantum channel
+    ///
+    /// # Errors
+    ///
+    /// Always `NotImplementedError`. Without noise, teleportation does not change the data.
     pub fn quantum_teleportation_transfer(
         &mut self,
-        sourcedata: &ArrayView2<F>,
+        _sourcedata: &ArrayView2<F>,
         _target_encoding: QuantumFeatureEncoding,
     ) -> StatsResult<Array2<F>> {
-        let (n_samples_, n_features) = sourcedata.dim();
-        let mut transferreddata = Array2::zeros((n_samples_, n_features));
-        for i in 0..n_samples_ {
-            for j in 0..n_features {
-                let original_value = sourcedata[[i, j]];
-                let fidelity = const_f64::<F>(0.95);
-                let noise = const_f64::<F>(0.01) * self.generate_quantum_noise();
-                let teleported_value = original_value * fidelity + noise;
-                transferreddata[[i, j]] = teleported_value;
-            }
-        }
-        Ok(transferreddata)
+        Err(StatsError::NotImplementedError(
+            "Quantum teleportation needs quantum hardware".to_string(),
+        ))
     }
-    /// Quantum entanglement-based correlation analysis
+    /// Entanglement entropy of every pair of features, in nats
+    ///
+    /// For the features `a` and `b`, this is the entropy of entanglement of the state with the
+    /// amplitudes `x_ij / |x|` of the matrix `x` with the columns `a` and `b`, between the sample
+    /// and the qubit for the feature. It is 0 for features that are multiples of each other, also
+    /// on the diagonal, and has its largest value `ln 2` for orthogonal ones of the same length.
+    ///
+    /// # Errors
+    ///
+    /// For data that are not finite.
     pub fn quantum_entanglement_correlation(
         &mut self,
         data: &ArrayView2<F>,
     ) -> StatsResult<Array2<F>> {
-        let (_, n_features) = data.dim();
-        let mut entanglement_matrix = Array2::zeros((n_features, n_features));
-        for i in 0..n_features {
-            for j in i..n_features {
-                let feature_i = data.column(i);
-                let feature_j = data.column(j);
-                let entanglement = self.compute_entanglement_entropy(&feature_i, &feature_j)?;
-                entanglement_matrix[[i, j]] = entanglement;
-                entanglement_matrix[[j, i]] = entanglement;
+        checkarray_finite(data, "data")?;
+        let data = to_f64(data);
+        let d = data.ncols();
+        Ok(Array2::from_shape_fn((d, d), |(i, j)| {
+            let (i, j) = (i.min(j), i.max(j));
+            if i == j {
+                F::zero()
+            } else {
+                const_f64(algorithms::entanglement_entropy(
+                    data.column(i),
+                    data.column(j),
+                ))
             }
-        }
-        Ok(entanglement_matrix)
+        }))
     }
-    /// Quantum error correction for statistical computations
+    /// Not available: the errors of values do not follow from syndromes of an unknown code
+    ///
+    /// # Errors
+    ///
+    /// Always `NotImplementedError`.
     pub fn quantum_error_correction(
         &mut self,
-        noisy_results: &ArrayView1<F>,
-        syndrome_measurements: &ArrayView1<F>,
+        _noisy_results: &ArrayView1<F>,
+        _syndrome_measurements: &ArrayView1<F>,
     ) -> StatsResult<Array1<F>> {
-        let n_results = noisy_results.len();
-        let mut corrected_results = Array1::zeros(n_results);
-        for i in 0..n_results {
-            let noisy_value = noisy_results[i];
-            let syndrome = syndrome_measurements[i];
-            let correction = self.compute_error_correction(syndrome)?;
-            corrected_results[i] = noisy_value - correction;
-        }
-        self.performance.quantum_advantage.quality_improvement = 1.15;
-        Ok(corrected_results)
+        Err(StatsError::NotImplementedError(
+            "Error correction needs the code to which the syndromes belong".to_string(),
+        ))
     }
-    /// Generate quantum-inspired random noise
-    fn generate_quantum_noise(&self) -> F {
-        let mut rng = scirs2_core::random::thread_rng();
-        let noise: f64 = rng.random_range(-0.01..0.01);
-        F::from(noise).expect("Failed to convert to float")
-    }
-    /// Compute entanglement entropy between two features
-    fn compute_entanglement_entropy(
-        &self,
-        feature1: &ArrayView1<F>,
-        feature2: &ArrayView1<F>,
-    ) -> StatsResult<F> {
-        let n = feature1.len();
-        let mut correlation_sum = F::zero();
-        for i in 0..n {
-            let val1 = feature1[i];
-            let val2 = feature2[i];
-            correlation_sum = correlation_sum + val1 * val2;
-        }
-        let normalized_correlation =
-            correlation_sum / F::from(n as f64).expect("Failed to convert to float");
-        let entropy = -normalized_correlation * normalized_correlation.ln();
-        Ok(entropy.abs())
-    }
-    /// Compute quantum error correction
-    fn compute_error_correction(&self, syndrome: F) -> StatsResult<F> {
-        let correction = if syndrome > const_f64::<F>(0.5) {
-            const_f64::<F>(0.1)
-        } else if syndrome > const_f64::<F>(0.2) {
-            const_f64::<F>(0.05)
-        } else {
-            F::zero()
-        };
-        Ok(correction)
-    }
+}
+fn to_f64<F: Float>(data: &ArrayView2<F>) -> Array2<f64> {
+    data.mapv(|v| v.to_f64().unwrap_or(f64::NAN))
 }
 /// Quantum layer configuration
 #[derive(Debug, Clone)]
@@ -1521,7 +1229,7 @@ pub struct QNNResults<F> {
     /// Quantum circuit depth
     pub circuit_depth: usize,
 }
-/// Quantum advantage metrics
+/// Quantum advantage metrics: always 1, as everything runs on the CPU
 #[derive(Debug, Clone)]
 pub struct QuantumAdvantageMetrics {
     /// Speedup over classical methods
