@@ -390,7 +390,8 @@ pub fn polylog(s: f64, x: f64) -> SpecialResult<f64> {
 ///
 /// # Returns
 ///
-/// * `SpecialResult<(f64, f64)>` - Tuple of (Si(x), Ci(x))
+/// * `SpecialResult<(f64, f64)>` - Tuple of (Si(x), Ci(x)).  For negative x the
+///   second value is the real part Ci(|x|), and for x = 0 it is −∞
 ///
 /// # Examples
 ///
@@ -404,7 +405,15 @@ pub fn polylog(s: f64, x: f64) -> SpecialResult<f64> {
 /// ```
 #[allow(dead_code)]
 pub fn sici(x: f64) -> SpecialResult<(f64, f64)> {
-    Ok((si(x)?, ci(x)?))
+    if x == 0.0 {
+        return Ok((x, f64::NEG_INFINITY));
+    }
+    if x.is_infinite() {
+        let si = std::f64::consts::FRAC_PI_2.copysign(x);
+        return Ok((si, if x > 0.0 { 0.0 } else { f64::NAN }));
+    }
+    let (si, ci) = kernels::sine_cosine_integrals(x.abs());
+    Ok((si.copysign(x), ci))
 }
 
 /// Computes both hyperbolic sine and cosine integrals simultaneously: (Shi(x), Chi(x))
@@ -418,7 +427,8 @@ pub fn sici(x: f64) -> SpecialResult<(f64, f64)> {
 ///
 /// # Returns
 ///
-/// * `SpecialResult<(f64, f64)>` - Tuple of (Shi(x), Chi(x))
+/// * `SpecialResult<(f64, f64)>` - Tuple of (Shi(x), Chi(x)).  For negative x the
+///   second value is the real part Chi(|x|), and for x = 0 it is −∞
 ///
 /// # Examples
 ///
@@ -432,7 +442,14 @@ pub fn sici(x: f64) -> SpecialResult<(f64, f64)> {
 /// ```
 #[allow(dead_code)]
 pub fn shichi(x: f64) -> SpecialResult<(f64, f64)> {
-    Ok((shi(x)?, chi(x)?))
+    if x == 0.0 {
+        return Ok((x, f64::NEG_INFINITY));
+    }
+    if x.is_infinite() {
+        return Ok((x, f64::INFINITY));
+    }
+    let size = x.abs();
+    Ok((kernels::shi(size).copysign(x), kernels::chi(size)))
 }
 
 /// Spence's function (dilogarithm): Li₂(x) = -∫₀ˣ ln(1-t)/t dt
@@ -497,6 +514,31 @@ mod tests {
     use super::*;
     use approx::assert_relative_eq;
     use scirs2_core::numeric::Complex64;
+
+    #[test]
+    fn integral_pairs_on_the_whole_axis() {
+        // mpmath: si(2), re(ci(-2)), shi(2), re(chi(-2))
+        let (si, ci) = sici(-2.0).expect("real part");
+        assert!((si + 1.6054129768026948).abs() < 1e-14 && (ci - 0.422980828774865).abs() < 1e-14);
+        let (shi, chi) = shichi(-2.0).expect("real part");
+        assert!(
+            (shi + 2.5015674333549756).abs() < 1e-14 && (chi - 2.4526669226469147).abs() < 1e-14
+        );
+        for pair in [sici(0.0), shichi(0.0)] {
+            assert_eq!(pair.expect("limit"), (0.0, f64::NEG_INFINITY));
+        }
+        assert_eq!(
+            sici(f64::INFINITY).expect("limit"),
+            (std::f64::consts::FRAC_PI_2, 0.0)
+        );
+        assert!(sici(f64::NEG_INFINITY).expect("limit").1.is_nan());
+        assert_eq!(
+            shichi(f64::NEG_INFINITY).expect("limit"),
+            (f64::NEG_INFINITY, f64::INFINITY)
+        );
+        assert!(sici(f64::NAN).expect("propagates").0.is_nan());
+        assert!(shichi(f64::NAN).expect("propagates").1.is_nan());
+    }
 
     #[test]
     fn test_logarithmic_integral_real() {

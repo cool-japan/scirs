@@ -99,6 +99,14 @@ fn evaluate(name: &str, a: &[f64]) -> Option<Vec<f64>> {
         "spherical_yn" => vec![spherical_yn(a[0] as i32, a[1])],
         "spherical_in" => one(spherical_in(a[0] as i32, a[1])),
         "spherical_kn" => one(spherical_kn(a[0] as i32, a[1])),
+        "hyp0f1" => one(hyp0f1(a[0], a[1])),
+        "hyp1f1" => one(hyp1f1(a[0], a[1], a[2])),
+        "hyp1f1_regularized" => one(hyp1f1_regularized(a[0], a[1], a[2])),
+        "hyperu" => one(hyperu(a[0], a[1], a[2])),
+        "whittaker_m" => one(whittaker_m(a[0], a[1], a[2])),
+        "whittaker_w" => one(whittaker_w(a[0], a[1], a[2])),
+        "sici" => sici(a[0]).map_or_else(|_| Vec::new(), |(s, c)| vec![s, c]),
+        "shichi" => shichi(a[0]).map_or_else(|_| Vec::new(), |(s, c)| vec![s, c]),
         _ => return None,
     })
 }
@@ -198,4 +206,15 @@ fn derivatives_of_bessel_functions() {
 #[test]
 fn spherical_bessel_functions() {
     check(include_str!("data/reference_grid/spherical.txt"));
+}
+
+#[test]
+fn confluent_hypergeometric_functions() {
+    check(include_str!("data/reference_grid/hyp.txt"));
+    check(include_str!("data/reference_grid/confluent.txt"));
+}
+
+#[test]
+fn sine_and_cosine_integrals() {
+    check(include_str!("data/reference_grid/sici.txt"));
 }
