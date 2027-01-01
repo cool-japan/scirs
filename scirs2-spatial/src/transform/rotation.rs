@@ -882,25 +882,23 @@ impl Rotation {
         use scirs2_core::random::{Rng, RngExt};
         let mut rng = scirs2_core::random::rng();
 
-        // Generate random quaternion using method from:
-        // http://planning.cs.uiuc.edu/node198.html
-        let u1 = rng.random_range(0.0..1.0);
-        let u2 = rng.random_range(0.0..1.0);
-        let u3 = rng.random_range(0.0..1.0);
+        // K. Shoemake, "Uniform random rotations", Graphics Gems III (1992): the unit
+        // quaternions are uniform on the sphere S^3 if both angles cover the full circle.
+        let u = rng.random_range(0.0..1.0);
+        let angle1 = rng.random_range(0.0..2.0 * PI);
+        let angle2 = rng.random_range(0.0..2.0 * PI);
 
-        let sqrt_u1 = u1.sqrt();
-        let sqrt_1_minus_u1 = (1.0 - u1).sqrt();
-        let two_pi_u2 = 2.0 * PI * u2;
-        let two_pi_u3 = 2.0 * PI * u3;
+        let radius1 = f64::sqrt(1.0 - u);
+        let radius2 = f64::sqrt(u);
 
-        let quat = array![
-            sqrt_1_minus_u1 * (two_pi_u2 / 2.0).sin(),
-            sqrt_1_minus_u1 * (two_pi_u2 / 2.0).cos(),
-            sqrt_u1 * (two_pi_u3 / 2.0).sin(),
-            sqrt_u1 * (two_pi_u3 / 2.0).cos()
-        ];
-
-        Rotation { quat }
+        Rotation {
+            quat: array![
+                radius1 * angle1.sin(),
+                radius1 * angle1.cos(),
+                radius2 * angle2.sin(),
+                radius2 * angle2.cos()
+            ],
+        }
     }
 
     /// Spherical linear interpolation (SLERP) between two rotations
@@ -1013,6 +1011,53 @@ impl Rotation {
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+
+    #[test]
+    fn random_rotations_are_uniform() {
+        // For the uniform distribution, every entry of the rotation matrix has mean 0 and
+        // variance 1/3, and the rotation angle has the density (1 - cos a)/π, hence
+        // the mean π/2 + 2/π and P(a < π/2) = 1/2 - 1/π.
+        const SAMPLES: usize = 20_000;
+        let mut mean = [[0.0_f64; 3]; 3];
+        let mut square = [[0.0_f64; 3]; 3];
+        let mut angle_sum = 0.0;
+        let mut small_angles = 0;
+        for _ in 0..SAMPLES {
+            let rotation = Rotation::random();
+            let matrix = rotation.as_matrix();
+            for i in 0..3 {
+                for j in 0..3 {
+                    mean[i][j] += matrix[[i, j]] / SAMPLES as f64;
+                    square[i][j] += matrix[[i, j]].powi(2) / SAMPLES as f64;
+                }
+            }
+            let trace = matrix[[0, 0]] + matrix[[1, 1]] + matrix[[2, 2]];
+            let angle = (0.5 * (trace - 1.0)).clamp(-1.0, 1.0).acos();
+            angle_sum += angle;
+            if angle < PI / 2.0 {
+                small_angles += 1;
+            }
+        }
+
+        // The standard deviations are below 0.0041 for the means and 0.0022 for the squares.
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!(mean[i][j].abs() < 0.03, "mean[{i}][{j}] = {}", mean[i][j]);
+                assert!(
+                    (square[i][j] - 1.0 / 3.0).abs() < 0.03,
+                    "mean square [{i}][{j}] = {}",
+                    square[i][j]
+                );
+            }
+        }
+        let mean_angle = angle_sum / SAMPLES as f64;
+        assert!(
+            (mean_angle - (PI / 2.0 + 2.0 / PI)).abs() < 0.04,
+            "{mean_angle}"
+        );
+        let fraction = small_angles as f64 / SAMPLES as f64;
+        assert!((fraction - (0.5 - 1.0 / PI)).abs() < 0.03, "{fraction}");
+    }
 
     #[test]
     fn test_rotation_identity() {
