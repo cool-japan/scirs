@@ -848,7 +848,10 @@ mod tests {
             format!("{:<72}{:<8}", "SYMMETRIC MATRIX, WITH SPACES", "MY KEY"),
             counts(&[6, 1, 1, 2, 1]),
             format!("RSA{:11}{}", "", counts(&[3, 3, 4, 0])),
-            format!("{:<16}{:<16}{:<20}{:<20}", "(3I3)", "(4I3)", "(1P,2D11.4)", "(4F8.3)"),
+            format!(
+                "{:<16}{:<16}{:<20}{:<20}",
+                "(3I3)", "(4I3)", "(1P,2D11.4)", "(4F8.3)"
+            ),
             format!("F{:13}{}", "", counts(&[1, 0])),
             "  1  3  4\n  5".to_string(),
             "  1  3  2  3".to_string(),
