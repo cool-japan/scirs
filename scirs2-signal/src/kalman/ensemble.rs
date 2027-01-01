@@ -19,7 +19,8 @@
 //!   Kalman filter". *Monthly Weather Review*, 126(6), 1719–1724.
 
 use super::matrix_utils::{
-    mat_add, mat_eye, mat_inv, mat_mul, mat_scale, mat_transpose, mat_vec_mul, outer_product,
+    cholesky_semidefinite, mat_eye, mat_inv, mat_mul, mat_scale, mat_vec_mul, outer_product,
+    vec_add, vec_scale, vec_sub,
 };
 use crate::error::{SignalError, SignalResult};
 
@@ -62,6 +63,8 @@ pub struct EnsembleKalmanFilter {
     observation: Box<dyn Fn(&[f64]) -> Vec<f64>>,
     /// Measurement noise covariance R (dim_z × dim_z)
     r: Vec<Vec<f64>>,
+    /// Factor L of the process noise covariance Q = L L^T (dim_x × dim_x)
+    q_factor: Vec<Vec<f64>>,
     /// Random state for reproducible perturbations (LCG)
     rng_state: u64,
 }
@@ -91,6 +94,7 @@ impl EnsembleKalmanFilter {
             model: Box::new(identity_model),
             observation: Box::new(identity_obs),
             r: mat_eye(dim_z),
+            q_factor: mat_eye(dim_x),
             rng_state: 0xdeadbeef_cafebabe,
         }
     }
@@ -115,6 +119,46 @@ impl EnsembleKalmanFilter {
         }
         self.r = r;
         Ok(())
+    }
+
+    /// Set the process noise covariance Q, which may be singular. It is the identity matrix before.
+    ///
+    /// [`Self::predict`] adds noise with the covariance `noise_scale^2 Q`.
+    #[allow(non_snake_case)]
+    pub fn set_Q(&mut self, q: Vec<Vec<f64>>) -> SignalResult<()> {
+        if q.len() != self.dim_x || q.iter().any(|row| row.len() != self.dim_x) {
+            return Err(SignalError::ValueError(
+                "Q must be dim_x × dim_x".to_string(),
+            ));
+        }
+        self.q_factor = cholesky_semidefinite(&q)?;
+        Ok(())
+    }
+
+    /// Initialize ensemble from a Gaussian prior N(mean, P).
+    pub fn initialize_from_covariance(
+        &mut self,
+        mean: &[f64],
+        covariance: &[Vec<f64>],
+    ) -> SignalResult<()> {
+        let square = covariance.iter().all(|row| row.len() == self.dim_x);
+        if mean.len() != self.dim_x || covariance.len() != self.dim_x || !square {
+            return Err(SignalError::ValueError(
+                "The mean and the covariance must have the dimension of the state".to_string(),
+            ));
+        }
+        let factor = cholesky_semidefinite(covariance)?;
+        for i in 0..self.n_ensemble {
+            let deviation = self.normal_vector(&factor)?;
+            self.ensemble[i] = vec_add(mean, &deviation);
+        }
+        Ok(())
+    }
+
+    /// Normal variables with the covariance `factor factor^T`
+    fn normal_vector(&mut self, factor: &[Vec<f64>]) -> SignalResult<Vec<f64>> {
+        let values: Vec<f64> = (0..factor.len()).map(|_| self.lcg_normal()).collect();
+        mat_vec_mul(factor, &values)
     }
 
     /// Initialize ensemble from a Gaussian prior N(mean, sigma²I).
@@ -170,23 +214,19 @@ impl EnsembleKalmanFilter {
     ///
     /// # Arguments
     ///
-    /// * `noise_scale` - Standard deviation of additive process noise
+    /// * `noise_scale` - Standard deviation of additive process noise; with a covariance from [`Self::set_Q`] the
+    ///   factor of its standard deviations (1 for Q as it is)
     pub fn predict(&mut self, noise_scale: f64) -> SignalResult<()> {
-        // Pre-generate noise for all members to avoid borrow conflict on self inside loop
-        let noise_vecs: Vec<Vec<f64>> = (0..self.n_ensemble)
-            .map(|_| {
-                (0..self.dim_x)
-                    .map(|_| noise_scale * self.lcg_normal())
-                    .collect()
-            })
-            .collect();
-        for (member, noise_vec) in self.ensemble.iter_mut().zip(noise_vecs.iter()) {
-            // Propagate through model
-            let propagated = (self.model)(member);
-            // Add process noise
-            for (j, val) in propagated.into_iter().enumerate() {
-                member[j] = val + noise_vec[j];
+        let factor = self.q_factor.clone();
+        for i in 0..self.n_ensemble {
+            let noise = self.normal_vector(&factor)?;
+            let propagated = (self.model)(&self.ensemble[i]);
+            if propagated.len() != self.dim_x {
+                return Err(SignalError::DimensionMismatch(
+                    "The model must return a state".to_string(),
+                ));
             }
+            self.ensemble[i] = vec_add(&propagated, &vec_scale(&noise, noise_scale));
         }
         Ok(())
     }
@@ -211,6 +251,12 @@ impl EnsembleKalmanFilter {
                 z.len(),
                 self.dim_z
             )));
+        }
+
+        if self.n_ensemble < 2 {
+            return Err(SignalError::ValueError(
+                "The covariance needs at least two members".to_string(),
+            ));
         }
 
         // Compute ensemble mean
@@ -261,39 +307,12 @@ impl EnsembleKalmanFilter {
         let s_inv = mat_inv(&s)?;
         let k = mat_mul(&t_cross, &s_inv)?;
 
-        // Update each ensemble member with perturbed observation
-        // Generate all perturbations using Cholesky of R
-        let r_chol = super::matrix_utils::cholesky_decomp(&self.r)?;
-
-        // Pre-generate all perturbation noise vectors before mutably iterating over ensemble
-        let perturbed_observations: Vec<Vec<f64>> = (0..self.n_ensemble)
-            .map(|_| {
-                let noise: Vec<f64> = (0..self.dim_z).map(|_| self.lcg_normal()).collect();
-                let perturbed_noise = mat_vec_mul(&r_chol, &noise)
-                    .unwrap_or_else(|_| noise.iter().map(|&v| v * 0.01).collect());
-                z.iter()
-                    .zip(perturbed_noise.iter())
-                    .map(|(zi, vi)| zi + vi)
-                    .collect()
-            })
-            .collect();
-
-        let h_members_clone = h_members.clone();
-        let ensemble_snapshot: Vec<Vec<f64>> = self.ensemble.clone();
-
-        for (i, member) in self.ensemble.iter_mut().enumerate() {
-            // Innovation y_i - h(x_i)
-            let innovation: Vec<f64> = perturbed_observations[i]
-                .iter()
-                .zip(h_members_clone[i].iter())
-                .map(|(y, hx)| y - hx)
-                .collect();
-
-            // Update: x_i = x_i + K * innovation
-            let k_innov = mat_vec_mul(&k, &innovation).unwrap_or_else(|_| vec![0.0; self.dim_x]);
-            for j in 0..self.dim_x {
-                member[j] = ensemble_snapshot[i][j] + k_innov[j];
-            }
+        // Update each ensemble member with its own perturbed observation
+        let r_factor = cholesky_semidefinite(&self.r)?;
+        for i in 0..self.n_ensemble {
+            let observed = vec_add(z, &self.normal_vector(&r_factor)?);
+            let innovation = vec_sub(&observed, &h_members[i]);
+            self.ensemble[i] = vec_add(&self.ensemble[i], &mat_vec_mul(&k, &innovation)?);
         }
 
         Ok(())
@@ -350,12 +369,12 @@ impl EnsembleKalmanFilter {
             .rng_state
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
-        let u1 = (self.rng_state >> 33) as f64 / (u32::MAX as f64 + 1.0);
+        let u1 = (self.rng_state >> 11) as f64 / (1u64 << 53) as f64;
         self.rng_state = self
             .rng_state
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
-        let u2 = (self.rng_state >> 33) as f64 / (u32::MAX as f64 + 1.0);
+        let u2 = (self.rng_state >> 11) as f64 / (1u64 << 53) as f64;
         let u1 = u1.max(1e-300);
         (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
     }
@@ -456,5 +475,48 @@ mod tests {
         assert!((mean[0] - 1.0).abs() < 0.5, "Mean[0] ≈ 1.0");
         assert!((mean[1] - 2.0).abs() < 0.5, "Mean[1] ≈ 2.0");
         assert!((mean[2] - 3.0).abs() < 0.5, "Mean[2] ≈ 3.0");
+    }
+
+    /// Two states with different noise against the Kalman filter itself
+    #[test]
+    fn noise_of_each_state() {
+        use crate::kalman::KalmanFilter;
+        let f = vec![vec![1.0, 1.0], vec![0.0, 0.9]];
+        let q = vec![vec![1e-4, 2e-3], vec![2e-3, 0.09]];
+        let p = vec![vec![4.0, 1.0], vec![1.0, 1.0]];
+        let r = vec![vec![0.25]];
+        let mut exact = KalmanFilter::new(2, 1);
+        exact.set_F(f.clone()).expect("F");
+        exact.set_H(vec![vec![1.0, 0.0]]).expect("H");
+        exact.set_Q(q.clone()).expect("Q");
+        exact.set_R(r.clone()).expect("R");
+        exact.set_initial_state(&[1.0, 2.0]).expect("x");
+        exact.set_P(p.clone()).expect("P");
+        let mut filter = EnsembleKalmanFilter::new(2, 1, 20000);
+        filter.set_model(Box::new(move |x| vec![x[0] + x[1], 0.9 * x[1]]));
+        filter.set_Q(q).expect("Q");
+        filter.set_R(r).expect("R");
+        filter
+            .initialize_from_covariance(&[1.0, 2.0], &p)
+            .expect("prior");
+        for z in [3.5, 4.0, 6.5, 6.0, 8.0] {
+            exact.predict().expect("predict");
+            filter.predict(1.0).expect("predict");
+            exact.update(&[z]).expect("update");
+            filter.update(&[z]).expect("update");
+            let covariance = filter.ensemble_covariance();
+            for i in 0..2 {
+                let deviation = exact.covariance()[i][i].sqrt();
+                let error = filter.mean_state()[i] - exact.state()[i];
+                assert!(error.abs() < 0.05 * deviation, "{error} {deviation}");
+                for j in 0..2 {
+                    let expected = exact.covariance()[i][j];
+                    let scale = deviation * exact.covariance()[j][j].sqrt();
+                    let error = (covariance[i][j] - expected) / scale;
+                    assert!(error.abs() < 0.05, "{i} {j} {error}");
+                }
+            }
+        }
+        assert!(filter.set_Q(vec![vec![1.0, 2.0], vec![2.0, 1.0]]).is_err());
     }
 }

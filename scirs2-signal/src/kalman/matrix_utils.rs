@@ -297,6 +297,33 @@ pub fn cholesky_decomp(a: &[Vec<f64>]) -> SignalResult<Vec<Vec<f64>>> {
     Ok(l)
 }
 
+/// Lower triangular `L` with `L L^T = A` for symmetric matrices that may be singular, e.g. covariances of noise that
+/// acts on some states only
+pub(crate) fn cholesky_semidefinite(a: &[Vec<f64>]) -> SignalResult<Vec<Vec<f64>>> {
+    let n = a.len();
+    let largest = (0..n).fold(0.0_f64, |m, i| m.max(a[i][i].abs()));
+    let limit = 1e-12 * largest;
+    let failure =
+        || SignalError::ComputationError("Covariance is not positive semidefinite".to_string());
+    let mut l = vec![vec![0.0; n]; n];
+    for j in 0..n {
+        let pivot = a[j][j] - l[j][..j].iter().map(|x| x * x).sum::<f64>();
+        if !(pivot >= -limit) {
+            return Err(failure());
+        }
+        l[j][j] = pivot.max(0.0).sqrt();
+        for i in j + 1..n {
+            let rest = a[i][j] - dot(&l[i][..j], &l[j][..j]);
+            if pivot > limit {
+                l[i][j] = rest / l[j][j];
+            } else if rest.abs() > 1e-6 * largest {
+                return Err(failure());
+            }
+        }
+    }
+    Ok(l)
+}
+
 /// Compute the dot product of two vectors
 pub fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()

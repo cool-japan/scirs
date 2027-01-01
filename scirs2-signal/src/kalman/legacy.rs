@@ -1,8 +1,8 @@
 use crate::error::{SignalError, SignalResult};
 use scirs2_core::ndarray::s;
-use scirs2_core::ndarray::{Array1, Array2, Array3};
+use scirs2_core::ndarray::{Array1, Array2, Array3, Axis};
 use scirs2_core::random::{Rng, RngExt};
-use scirs2_linalg::{cholesky, inv};
+use scirs2_linalg::{cholesky, eigh, inv};
 use statrs::statistics::Statistics;
 
 // Kalman filtering module
@@ -27,7 +27,7 @@ pub struct KalmanConfig {
     pub process_noise_scale: f64,
     /// Measurement noise scaling
     pub measurement_noise_scale: f64,
-    /// Whether to adapt Q and R matrices during filtering
+    /// Whether to adapt the sizes of Q and R during filtering
     pub adaptive: bool,
     /// Window size for adaptive estimation
     pub adaptive_window: usize,
@@ -93,8 +93,32 @@ pub fn kalman_filter(
     initial_x: Option<Array1<f64>>,
     config: &KalmanConfig,
 ) -> SignalResult<Array2<f64>> {
+    Ok(filter_with_covariances(z, f, h, initial_x, config)?.states)
+}
+
+/// States of the Kalman filter with what the smoother needs
+struct Filtered {
+    states: Array2<f64>,
+    covariances: Vec<Array2<f64>>,
+    /// States and covariances before the measurement of each step
+    predictions: Vec<(Array1<f64>, Array2<f64>)>,
+}
+
+fn filter_with_covariances(
+    z: &Array1<f64>,
+    f: &Array2<f64>,
+    h: &Array2<f64>,
+    initial_x: Option<Array1<f64>>,
+    config: &KalmanConfig,
+) -> SignalResult<Filtered> {
     let n_samples = z.len();
     let n_states = f.shape()[0];
+
+    if h.shape()[0] != 1 {
+        return Err(SignalError::DimensionMismatch(
+            "Measurement matrix H must have one row for a signal of numbers".to_string(),
+        ));
+    }
 
     // Validate input dimensions
     if f.shape()[0] != f.shape()[1] {
@@ -164,10 +188,13 @@ pub fn kalman_filter(
     // Prepare results
     let mut x_history = Array2::<f64>::zeros((n_samples, n_states));
 
+    let mut covariances = Vec::with_capacity(n_samples);
+    let mut predictions = Vec::with_capacity(n_samples);
+
     // Adaptive filtering variables
     let mut adaptive_q = q.clone();
     let mut adaptive_r = r.clone();
-    let mut innovation_history = Vec::with_capacity(config.adaptive_window);
+    let mut innovation_history: Vec<f64> = Vec::new();
 
     // Run Kalman filter
     for i in 0..n_samples {
@@ -200,62 +227,45 @@ pub fn kalman_filter(
             x_history[[i, j]] = x_state[j];
         }
 
+        covariances.push(p.clone());
+        predictions.push((x_pred.clone(), p_pred));
+
         // Adaptive filtering (if enabled)
         if config.adaptive {
-            // Store innovation for adaptive estimation
-            innovation_history.push(innovation.to_owned());
-            if innovation_history.len() > config.adaptive_window {
+            // The innovations v of a filter with the right noise have the variance S and no correlation. With
+            // the covariances C0 and C1 of v, the true covariance P H^T is K C0 plus what follows
+            // from C1 = H F (P H^T - K C0) (Mehra, IEEE Trans. Autom. Control 15, 175, 1970). Only the sizes
+            // of Q and R are adapted: P is supposed to be g times the present one.
+            innovation_history.push(innovation[0]);
+            if innovation_history.len() > config.adaptive_window.max(3) {
                 innovation_history.remove(0);
             }
-
+            let count = innovation_history.len() as f64;
             if innovation_history.len() >= 3 {
-                // Adaptive estimation of R
-                let mut innovation_sum = Array1::<f64>::zeros(innovation.len());
-                for inn in &innovation_history {
-                    innovation_sum += inn;
+                let c0 = innovation_history.iter().map(|v| v * v).sum::<f64>() / count;
+                let pairs = innovation_history.windows(2).map(|v| v[0] * v[1]);
+                let c1 = pairs.sum::<f64>() / (count - 1.0);
+                let s = innovation_cov[[0, 0]];
+                let own = s - adaptive_r[[0, 0]];
+                let next = h.dot(f).dot(&predictions[i].1).dot(&h.t())[[0, 0]];
+                let mut g = c0 / s;
+                if next.abs() > 1e-6 * own {
+                    g += c1 / next;
                 }
-                let innovation_mean = innovation_sum / (innovation_history.len() as f64);
-
-                // Compute sample covariance
-                let mut r_estimate = Array2::<f64>::zeros(adaptive_r.dim());
-                for inn in &innovation_history {
-                    let centered = inn - &innovation_mean;
-                    let centered_col = centered
-                        .clone()
-                        .into_shape_with_order((centered.len(), 1))
-                        .expect("Operation failed");
-                    let centered_row = centered
-                        .clone()
-                        .into_shape_with_order((1, centered.len()))
-                        .expect("Operation failed");
-                    r_estimate += &centered_col.dot(&centered_row);
-                }
-                r_estimate /= innovation_history.len() as f64;
-
-                // Update R with forgetting factor
-                adaptive_r = &adaptive_r * (1.0 - config.forgetting_factor)
-                    + &r_estimate * config.forgetting_factor;
-
-                // Adaptive estimation of Q
-                // This is a simplified approach - in practice, estimating Q is more complex
-                // than estimating R and might require more sophisticated techniques
-                let pred_err = &x_state - &x_pred;
-                let pred_err_col = pred_err
-                    .clone()
-                    .into_shape_with_order((pred_err.len(), 1))
-                    .expect("Operation failed");
-                let pred_err_row = pred_err
-                    .clone()
-                    .into_shape_with_order((1, pred_err.len()))
-                    .expect("Operation failed");
-                let q_update = pred_err_col.dot(&pred_err_row);
-                adaptive_q = &adaptive_q * (1.0 - config.forgetting_factor)
-                    + &q_update * config.forgetting_factor;
+                let g = g.clamp(0.1, 10.0);
+                let r_estimate = (c0 - g * own).max(0.01 * c0);
+                let weight = config.forgetting_factor;
+                adaptive_r.mapv_inplace(|r| r * (1.0 - weight) + r_estimate * weight);
+                adaptive_q *= 1.0 + weight * (g - 1.0);
             }
         }
     }
 
-    Ok(x_history)
+    Ok(Filtered {
+        states: x_history,
+        covariances,
+        predictions,
+    })
 }
 
 /// Extended Kalman filter for nonlinear systems
@@ -627,7 +637,8 @@ fn generate_sigma_points(
 /// # Arguments
 ///
 /// * `z` - Measurement signal
-/// * `f_func` - State transition function (potentially stochastic)
+/// * `f_func` - State transition function; the process noise `config.q` is added to its values (for a
+///   stochastic function set it to zero)
 /// * `h_func` - Measurement function
 /// * `initial_x` - Initial state estimate
 /// * `n_ensemble` - Number of ensemble members
@@ -666,31 +677,6 @@ where
         None => Array2::<f64>::eye(n_states) * 1.0,
     };
 
-    // Initialize ensemble
-    let mut ensemble = Vec::with_capacity(n_ensemble);
-    let mut rng = scirs2_core::random::rng();
-
-    for _ in 0..n_ensemble {
-        // Generate random perturbation based on initial covariance
-        let mut perturbation = Array1::<f64>::zeros(n_states);
-        for j in 0..n_states {
-            perturbation[j] = rng.sample(scirs2_core::random::StandardNormal);
-        }
-
-        // Apply Cholesky decomposition to ensure correct covariance structure
-        let sqrt_p = match cholesky(&initial_p.view(), None) {
-            Ok(l) => l,
-            Err(_) => {
-                return Err(SignalError::ComputationError(
-                    "Failed to compute Cholesky decomposition of initial covariance".to_string(),
-                ));
-            }
-        };
-
-        let x_perturbed = &initial_x + &sqrt_p.dot(&perturbation);
-        ensemble.push(x_perturbed);
-    }
-
     // Measurement noise covariance
     let r = match &config.r {
         Some(r) => {
@@ -704,6 +690,39 @@ where
         None => Array2::<f64>::eye(n_measurements) * config.measurement_noise_scale,
     };
 
+    // Process noise covariance
+    let q = match &config.q {
+        Some(q) => {
+            if q.shape()[0] != n_states || q.shape()[1] != n_states {
+                return Err(SignalError::DimensionMismatch(
+                    "Process noise covariance dimension mismatch".to_string(),
+                ));
+            }
+            q.clone()
+        }
+        None => Array2::<f64>::eye(n_states) * config.process_noise_scale,
+    };
+
+    if n_ensemble < 2 {
+        return Err(SignalError::ValueError(
+            "The covariance needs at least two members".to_string(),
+        ));
+    }
+
+    let mut rng = scirs2_core::random::rng();
+    let mut normal = |factor: &Array2<f64>| -> Array1<f64> {
+        let values: Array1<f64> = (0..factor.ncols())
+            .map(|_| rng.sample::<f64, _>(scirs2_core::random::StandardNormal))
+            .collect();
+        factor.dot(&values)
+    };
+    let p_factor = covariance_factor(&initial_p)?;
+    let q_factor = covariance_factor(&q)?;
+    let r_factor = covariance_factor(&r)?;
+    let mut ensemble: Vec<_> = (0..n_ensemble)
+        .map(|_| &initial_x + &normal(&p_factor))
+        .collect();
+
     // Prepare results
     let mut x_history = Array2::<f64>::zeros((n_samples, n_states));
 
@@ -711,7 +730,7 @@ where
     for i in 0..n_samples {
         // Forecast step
         for ensemble_item in ensemble.iter_mut().take(n_ensemble) {
-            *ensemble_item = f_func(ensemble_item);
+            *ensemble_item = f_func(ensemble_item) + normal(&q_factor);
         }
 
         // Calculate ensemble mean
@@ -779,20 +798,7 @@ where
         // Update ensemble members
         for j in 0..n_ensemble {
             // Generate perturbed observation
-            let perturbed_z = &z.slice(s![i, ..]).to_owned()
-                + &{
-                    let std_dev = config.measurement_noise_scale.sqrt();
-                    let mut noise = Array1::<f64>::zeros(n_measurements);
-                    let normal_dist = scirs2_core::random::RandNormal::new(0.0, std_dev)
-                        .unwrap_or_else(|_| {
-                            scirs2_core::random::RandNormal::new(0.0, 1.0)
-                                .expect("Operation failed")
-                        });
-                    for nk in 0..n_measurements {
-                        noise[nk] = rng.sample(normal_dist);
-                    }
-                    noise
-                };
+            let perturbed_z = z.slice(s![i, ..]).to_owned() + normal(&r_factor);
 
             // Update ensemble member
             let innovation = &perturbed_z - &measured_ensemble[j];
@@ -815,7 +821,19 @@ where
     Ok(x_history)
 }
 
-/// Apply Kalman filter to a 1D signal for denoising
+/// Lower triangular factor of a covariance, which may be singular
+fn covariance_factor(covariance: &Array2<f64>) -> SignalResult<Array2<f64>> {
+    let rows: Vec<Vec<f64>> = covariance.outer_iter().map(|row| row.to_vec()).collect();
+    let factor = super::matrix_utils::cholesky_semidefinite(&rows)?;
+    Ok(Array2::from_shape_fn(covariance.dim(), |(i, j)| {
+        factor[i][j]
+    }))
+}
+
+/// Denoise a 1D signal with a Kalman filter and the following smoother
+///
+/// The state is the value and its slope, which both change by independent steps with the process variance. All
+/// samples contribute to each value, so that the result has no delay.
 ///
 /// # Arguments
 ///
@@ -826,54 +844,35 @@ where
 /// # Returns
 ///
 /// * Denoised signal
-#[allow(dead_code)]
 pub fn kalman_denoise_1d(
     signal: &Array1<f64>,
     process_variance: Option<f64>,
     measurement_variance: Option<f64>,
 ) -> SignalResult<Array1<f64>> {
-    let _n = signal.len();
-
-    // Define a simple constant-velocity model
-    let f = match Array2::from_shape_vec((2, 2), vec![1.0, 1.0, 0.0, 1.0]) {
-        Ok(arr) => arr,
-        Err(e) => {
-            return Err(SignalError::InvalidArgument(format!(
-                "Invalid shape: {}",
-                e
-            )))
-        }
-    };
-    let h = match Array2::from_shape_vec((1, 2), vec![1.0, 0.0]) {
-        Ok(arr) => arr,
-        Err(e) => {
-            return Err(SignalError::InvalidArgument(format!(
-                "Invalid shape: {}",
-                e
-            )))
-        }
-    };
-
-    // Configuration
+    let process = process_variance.unwrap_or(1e-5);
+    let measurement = measurement_variance.unwrap_or(1e-1);
+    if !(process > 0.0 && measurement > 0.0) {
+        return Err(SignalError::ValueError(
+            "Variance parameters must be positive".to_string(),
+        ));
+    }
+    if signal.is_empty() {
+        return Ok(signal.clone());
+    }
+    let f = Array2::from_shape_fn((2, 2), |(i, j)| if i > j { 0.0 } else { 1.0 });
+    let h = Array2::from_shape_fn((1, 2), |(_, j)| if j == 0 { 1.0 } else { 0.0 });
     let config = KalmanConfig {
-        process_noise_scale: process_variance.unwrap_or(1e-5),
-        measurement_noise_scale: measurement_variance.unwrap_or(1e-1),
+        // Nothing is known before the first sample
+        initial_p: Some(Array2::eye(2) * 1e6 * (process + measurement)),
+        q: Some(Array2::eye(2) * process),
+        r: Some(Array2::eye(1) * measurement),
         ..KalmanConfig::default()
     };
-
-    // Initial state (position and velocity)
-    let initial_x = Array1::from_vec(vec![signal[0], 0.0]);
-
-    // Apply Kalman filter
-    let state_history = kalman_filter(signal, &f, &h, Some(initial_x), &config)?;
-
-    // Extract position component (first state variable)
-    let denoised = state_history.slice(s![.., 0]).to_owned();
-
-    Ok(denoised)
+    let initial = Array1::from(vec![signal[0], 0.0]);
+    smooth_from(signal, &f, &h, Some(initial), &config)
 }
 
-/// Apply Kalman filter to a 2D signal (image) for denoising
+/// Denoise a 2D signal (image) with the smoother of [`kalman_denoise_1d`] along the rows and then along the columns
 ///
 /// # Arguments
 ///
@@ -884,49 +883,36 @@ pub fn kalman_denoise_1d(
 /// # Returns
 ///
 /// * Denoised image
-#[allow(dead_code)]
 pub fn kalman_denoise_2d(
     image: &Array2<f64>,
     process_variance: Option<f64>,
     measurement_variance: Option<f64>,
 ) -> SignalResult<Array2<f64>> {
-    let (n_rows, n_cols) = image.dim();
-    let mut denoised = Array2::<f64>::zeros((n_rows, n_cols));
-
-    // Process each row independently
-    for i in 0..n_rows {
-        let row = image.slice(s![i, ..]).to_owned();
-        let denoised_row = kalman_denoise_1d(&row, process_variance, measurement_variance)?;
-        denoised.slice_mut(s![i, ..]).assign(&denoised_row);
+    let mut denoised = image.clone();
+    for axis in [1, 0] {
+        for mut lane in denoised.lanes_mut(Axis(axis)) {
+            let smooth =
+                kalman_denoise_1d(&lane.to_owned(), process_variance, measurement_variance)?;
+            lane.assign(&smooth);
+        }
     }
-
-    // Process each column independently
-    let mut column_denoised = Array2::<f64>::zeros((n_rows, n_cols));
-    for j in 0..n_cols {
-        let col = denoised.slice(s![.., j]).to_owned();
-        let denoised_col = kalman_denoise_1d(&col, process_variance, measurement_variance)?;
-        column_denoised.slice_mut(s![.., j]).assign(&denoised_col);
-    }
-
-    // Average the results from row and column processing
-    let output = (&denoised + &column_denoised) / 2.0;
-
-    Ok(output)
+    Ok(denoised)
 }
 
-/// Apply Kalman filter to a 3D signal (color image) for denoising
+/// Denoise a 3D signal (color image) with [`kalman_denoise_2d`]
 ///
 /// # Arguments
 ///
 /// * `image` - Input color image (shape: [height, width, channels])
 /// * `process_variance` - Process noise variance (default: 1e-5)
 /// * `measurement_variance` - Measurement noise variance (default: 1e-1)
-/// * `joint_channels` - Whether to process color channels jointly (default: false)
+/// * `joint_channels` - Whether to process color channels jointly (default: false). The covariance of the process
+///   is then proportional to that of the channels in the image, with the mean variance
+///   `process_variance`: what the channels have in common is followed faster than the differences.
 ///
 /// # Returns
 ///
 /// * Denoised color image
-#[allow(dead_code)]
 pub fn kalman_denoise_color(
     image: &Array3<f64>,
     process_variance: Option<f64>,
@@ -934,219 +920,48 @@ pub fn kalman_denoise_color(
     joint_channels: bool,
 ) -> SignalResult<Array3<f64>> {
     let (height, width, channels) = image.dim();
-    let mut output = Array3::<f64>::zeros((height, width, channels));
-
-    if joint_channels {
-        // Process each pixel as a vector measurement
-        let f = Array2::<f64>::eye(channels) * 1.0;
-        let h = Array2::<f64>::eye(channels) * 1.0;
-
-        let config = KalmanConfig {
-            process_noise_scale: process_variance.unwrap_or(1e-5),
-            measurement_noise_scale: measurement_variance.unwrap_or(1e-1),
-            ..KalmanConfig::default()
-        };
-
-        // Process each row
-        for i in 0..height {
-            for j in 0..width {
-                // Create a time series of neighboring pixels horizontally
-                let mut neighbors = Vec::new();
-                for k in j.saturating_sub(2)..std::cmp::min(j + 3, width) {
-                    neighbors.push(image.slice(s![i, k, ..]).to_owned());
-                }
-
-                // Create a measurement array
-                let n_neighbors = neighbors.len();
-                let mut z = Array2::<f64>::zeros((n_neighbors, channels));
-                for (idx, neighbor) in neighbors.iter().enumerate() {
-                    z.slice_mut(s![idx, ..]).assign(neighbor);
-                }
-
-                // Apply Kalman filter
-                let initial_x = image.slice(s![i, j, ..]).to_owned();
-                let state_history =
-                    kalman_filter_vector_measurement(&z, &f, &h, Some(initial_x), &config)?;
-
-                // Use the smoothed estimate for the center pixel
-                let center_idx = std::cmp::min(2, n_neighbors - 1);
-                output
-                    .slice_mut(s![i, j, ..])
-                    .assign(&state_history.slice(s![center_idx, ..]));
-            }
+    let process = process_variance.unwrap_or(1e-5);
+    // The measurement noise is the same in each orthogonal basis of the channels: in the principal one they are
+    // independent
+    let pixels = (height * width) as f64;
+    let mut basis = Array2::<f64>::eye(channels);
+    let mut variances = vec![process; channels];
+    if joint_channels && pixels > 0.0 {
+        let mut centred = image.clone();
+        for mut channel in centred.axis_iter_mut(Axis(2)) {
+            let mean = channel.sum() / pixels;
+            channel.mapv_inplace(|x| x - mean);
         }
-
-        // Process each column to further smooth the result
-        let mut column_output = Array3::<f64>::zeros((height, width, channels));
-        for j in 0..width {
-            for i in 0..height {
-                // Create a time series of neighboring pixels vertically
-                let mut neighbors = Vec::new();
-                for k in i.saturating_sub(2)..std::cmp::min(i + 3, height) {
-                    neighbors.push(output.slice(s![k, j, ..]).to_owned());
-                }
-
-                // Create a measurement array
-                let n_neighbors = neighbors.len();
-                let mut z = Array2::<f64>::zeros((n_neighbors, channels));
-                for (idx, neighbor) in neighbors.iter().enumerate() {
-                    z.slice_mut(s![idx, ..]).assign(neighbor);
-                }
-
-                // Apply Kalman filter
-                let initial_x = output.slice(s![i, j, ..]).to_owned();
-                let state_history =
-                    kalman_filter_vector_measurement(&z, &f, &h, Some(initial_x), &config)?;
-
-                // Use the smoothed estimate for the center pixel
-                let center_idx = std::cmp::min(2, n_neighbors - 1);
-                column_output
-                    .slice_mut(s![i, j, ..])
-                    .assign(&state_history.slice(s![center_idx, ..]));
+        let covariance = Array2::from_shape_fn((channels, channels), |(a, b)| {
+            (&centred.index_axis(Axis(2), a) * &centred.index_axis(Axis(2), b)).sum() / pixels
+        });
+        let total = covariance.diag().sum() / channels as f64;
+        if total > 0.0 {
+            let (values, vectors) = eigh(&covariance.view(), None)
+                .map_err(|e| SignalError::ComputationError(e.to_string()))?;
+            basis = vectors;
+            for (variance, value) in variances.iter_mut().zip(&values) {
+                *variance = process * (value / total).max(1e-6);
             }
-        }
-
-        // Average the results from horizontal and vertical processing
-        output = (&output + &column_output) / 2.0;
-    } else {
-        // Process each channel independently
-        for c in 0..channels {
-            let channel = image.slice(s![.., .., c]).to_owned();
-            let denoised_channel =
-                kalman_denoise_2d(&channel, process_variance, measurement_variance)?;
-            output.slice_mut(s![.., .., c]).assign(&denoised_channel);
         }
     }
-
+    let mut output = Array3::<f64>::zeros(image.dim());
+    for (column, variance) in basis.columns().into_iter().zip(variances) {
+        let mut component = Array2::<f64>::zeros((height, width));
+        for (channel, &weight) in image.axis_iter(Axis(2)).zip(&column) {
+            component.scaled_add(weight, &channel);
+        }
+        let denoised = kalman_denoise_2d(&component, Some(variance), measurement_variance)?;
+        for (mut channel, &weight) in output.axis_iter_mut(Axis(2)).zip(&column) {
+            channel.scaled_add(weight, &denoised);
+        }
+    }
     Ok(output)
 }
 
-/// Apply Kalman filter to a vector measurement
-///
-/// # Arguments
-///
-/// * `z` - Measurements (vector time series)
-/// * `f` - State transition matrix
-/// * `h` - Measurement matrix
-/// * `initial_x` - Initial state (optional)
-/// * `config` - Kalman filter configuration
-///
-/// # Returns
-///
-/// * Filtered state history
-#[allow(dead_code)]
-fn kalman_filter_vector_measurement(
-    z: &Array2<f64>,
-    f: &Array2<f64>,
-    h: &Array2<f64>,
-    initial_x: Option<Array1<f64>>,
-    config: &KalmanConfig,
-) -> SignalResult<Array2<f64>> {
-    let n_samples = z.shape()[0];
-    let n_states = f.shape()[0];
-    let n_measurements = z.shape()[1];
-
-    // Validate input dimensions
-    if f.shape()[0] != f.shape()[1] {
-        return Err(SignalError::DimensionMismatch(
-            "State transition matrix F must be square".to_string(),
-        ));
-    }
-
-    if h.shape()[0] != n_measurements || h.shape()[1] != n_states {
-        return Err(SignalError::DimensionMismatch(
-            "Measurement matrix H dimensions mismatch".to_string(),
-        ));
-    }
-
-    // Initialize state estimate
-    let mut _x = match initial_x {
-        Some(x0) => {
-            if x0.len() != n_states {
-                return Err(SignalError::DimensionMismatch(
-                    "Initial state dimension mismatch".to_string(),
-                ));
-            }
-            x0
-        }
-        None => Array1::<f64>::zeros(n_states),
-    };
-
-    // Initialize state covariance
-    let mut p = match &config.initial_p {
-        Some(p0) => {
-            if p0.shape()[0] != n_states || p0.shape()[1] != n_states {
-                return Err(SignalError::DimensionMismatch(
-                    "Initial covariance dimension mismatch".to_string(),
-                ));
-            }
-            p0.clone()
-        }
-        None => Array2::<f64>::eye(n_states) * 1.0,
-    };
-
-    // Process noise covariance
-    let q = match &config.q {
-        Some(q) => {
-            if q.shape()[0] != n_states || q.shape()[1] != n_states {
-                return Err(SignalError::DimensionMismatch(
-                    "Process noise covariance dimension mismatch".to_string(),
-                ));
-            }
-            q.clone()
-        }
-        None => Array2::<f64>::eye(n_states) * config.process_noise_scale,
-    };
-
-    // Measurement noise covariance
-    let r = match &config.r {
-        Some(r) => {
-            if r.shape()[0] != n_measurements || r.shape()[1] != n_measurements {
-                return Err(SignalError::DimensionMismatch(
-                    "Measurement noise covariance dimension mismatch".to_string(),
-                ));
-            }
-            r.clone()
-        }
-        None => Array2::<f64>::eye(n_measurements) * config.measurement_noise_scale,
-    };
-
-    // Prepare results
-    let mut x_history = Array2::<f64>::zeros((n_samples, n_states));
-
-    // Run Kalman filter
-    for i in 0..n_samples {
-        // Predict step
-        let x_pred = f.dot(&_x);
-        let p_pred = f.dot(&p).dot(&f.t()) + &q;
-
-        // Update step
-        let z_pred = h.dot(&x_pred);
-        let innovation = z.slice(s![i, ..]).to_owned() - z_pred;
-        let innovation_cov = h.dot(&p_pred).dot(&h.t()) + &r;
-
-        // Kalman gain
-        let k = match inv(&innovation_cov.view(), None) {
-            Ok(inn_cov_inv) => p_pred.dot(&h.t()).dot(&inn_cov_inv),
-            Err(_) => {
-                return Err(SignalError::ComputationError(
-                    "Failed to invert innovation covariance matrix".to_string(),
-                ));
-            }
-        };
-
-        // State and covariance update
-        _x = &x_pred + &k.dot(&innovation);
-        p = &p_pred - &k.dot(&innovation_cov).dot(&k.t());
-
-        // Store state
-        x_history.slice_mut(s![i, ..]).assign(&_x);
-    }
-
-    Ok(x_history)
-}
-
 /// Estimate noise parameters from signal
+///
+/// The model is a random walk observed with white noise; the variances are medians over the windows.
 ///
 /// # Arguments
 ///
@@ -1169,39 +984,30 @@ pub fn estimate_noise_parameters(
         ));
     }
 
-    // Estimate measurement noise from high-frequency components
-    let mut local_variances = Vec::new();
-
-    for i in 0..n - window_size {
-        let window = signal.slice(s![i..i + window_size]);
-        let window_mean = window.mean();
-        let window_var = window
-            .iter()
-            .fold(0.0, |acc, &x| acc + (x - window_mean).powi(2))
-            / window_size as f64;
-        local_variances.push(window_var);
+    if window_size < 3 {
+        return Err(SignalError::InvalidArgument(
+            "Window size must be at least 3".to_string(),
+        ));
     }
 
-    // Sort local variances and take the median as a robust estimate
-    local_variances.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let measurement_var = local_variances[local_variances.len() / 2];
+    // The differences of a random walk with noise have the variance q + 2 r and the covariance -r with the
+    // next one
+    let differences: Vec<f64> = (1..n).map(|i| signal[i] - signal[i - 1]).collect();
+    let median = |mut values: Vec<f64>| {
+        values.sort_by(f64::total_cmp);
+        0.5 * (values[(values.len() - 1) / 2] + values[values.len() / 2])
+    };
+    let (process, measurement) = differences
+        .windows(window_size - 1)
+        .map(|w| {
+            let variance = w.iter().map(|x| x * x).sum::<f64>() / w.len() as f64;
+            let products = w.windows(2).map(|x| x[0] * x[1]);
+            let covariance = products.sum::<f64>() / (w.len() - 1) as f64;
+            (variance + 2.0 * covariance, -covariance)
+        })
+        .unzip();
 
-    // Estimate process noise from the signal's first difference (approximation of derivative)
-    let mut diff = Vec::with_capacity(n - 1);
-    for i in 0..n - 1 {
-        diff.push(signal[i + 1] - signal[i]);
-    }
-
-    let diff_mean = diff.iter().sum::<f64>() / diff.len() as f64;
-    let process_var = diff
-        .iter()
-        .fold(0.0, |acc, &x| acc + (x - diff_mean).powi(2))
-        / diff.len() as f64;
-
-    // Heuristic adjustment: process variance is typically much smaller than measurement variance
-    let adjusted_process_var = process_var.min(measurement_var) / 10.0;
-
-    Ok((adjusted_process_var, measurement_var))
+    Ok((median(process).max(0.0), median(measurement).max(0.0)))
 }
 
 /// Apply an optimal-smoothing Kalman filter (RTS smoother)
@@ -1215,7 +1021,7 @@ pub fn estimate_noise_parameters(
 ///
 /// # Returns
 ///
-/// * Smoothed signal
+/// * Smoothed signal `h x`
 #[allow(dead_code)]
 pub fn kalman_smooth(
     signal: &Array1<f64>,
@@ -1223,97 +1029,30 @@ pub fn kalman_smooth(
     h: &Array2<f64>,
     config: &KalmanConfig,
 ) -> SignalResult<Array1<f64>> {
-    let n = signal.len();
-    let n_states = f.shape()[0];
+    smooth_from(signal, f, h, None, config)
+}
 
-    // Forward pass (Kalman filter)
-    let filtered_states = kalman_filter(signal, f, h, None, config)?;
-
-    // Initialize smoothed states with the filtered states
-    let mut smoothed_states = filtered_states.clone();
-
-    // Extract state covariances from forward pass
-    let mut filtered_covs = Vec::with_capacity(n);
-
-    // Initialize state covariance
-    let mut p = match &config.initial_p {
-        Some(p0) => p0.clone(),
-        None => Array2::<f64>::eye(n_states) * 1.0,
-    };
-
-    // Process noise covariance
-    let q = match &config.q {
-        Some(q) => q.clone(),
-        None => Array2::<f64>::eye(n_states) * config.process_noise_scale,
-    };
-
-    // Measurement noise covariance
-    let r = match &config.r {
-        Some(r) => r.clone(),
-        None => Array2::<f64>::eye(h.shape()[0]) * config.measurement_noise_scale,
-    };
-
-    // Recompute filtered covariances (we need them for smoothing)
-    for i in 0..n {
-        // Store the current covariance
-        filtered_covs.push(p.clone());
-
-        // Predict
-        let x_pred = if i > 0 {
-            f.dot(&filtered_states.slice(s![i - 1, ..]))
-        } else {
-            Array1::<f64>::zeros(n_states)
-        };
-
-        let p_pred = f.dot(&p).dot(&f.t()) + &q;
-
-        // Update
-        let z_pred = h.dot(&x_pred);
-        let signal_value = signal.slice(s![i]).to_owned();
-        let _innovation = &signal_value - &z_pred;
-        let innovation_cov = h.dot(&p_pred).dot(&h.t()) + &r;
-
-        // Kalman gain
-        let k = match inv(&innovation_cov.view(), None) {
-            Ok(inn_cov_inv) => p_pred.dot(&h.t()).dot(&inn_cov_inv),
-            Err(_) => {
-                return Err(SignalError::ComputationError(
-                    "Failed to invert innovation covariance matrix".to_string(),
-                ));
-            }
-        };
-
-        // Update covariance
-        p = &p_pred - &k.dot(&innovation_cov).dot(&k.t());
+fn smooth_from(
+    signal: &Array1<f64>,
+    f: &Array2<f64>,
+    h: &Array2<f64>,
+    initial_x: Option<Array1<f64>>,
+    config: &KalmanConfig,
+) -> SignalResult<Array1<f64>> {
+    let filtered = filter_with_covariances(signal, f, h, initial_x, config)?;
+    let mut states = filtered.states;
+    for i in (0..signal.len().saturating_sub(1)).rev() {
+        let (predicted, covariance) = &filtered.predictions[i + 1];
+        let inverse = inv(&covariance.view(), None).map_err(|_| {
+            SignalError::ComputationError(
+                "Failed to invert predicted covariance matrix".to_string(),
+            )
+        })?;
+        let gain = filtered.covariances[i].dot(&f.t()).dot(&inverse);
+        let correction = gain.dot(&(&states.row(i + 1) - predicted));
+        states.row_mut(i).scaled_add(1.0, &correction);
     }
-
-    // Backward pass (RTS smoother)
-    for i in (0..n - 1).rev() {
-        // Predict next state and covariance
-        let x_pred = f.dot(&filtered_states.slice(s![i, ..]));
-        let p_pred = f.dot(&filtered_covs[i]).dot(&f.t()) + &q;
-
-        // Smoother gain
-        let g = match inv(&p_pred.view(), None) {
-            Ok(p_pred_inv) => filtered_covs[i].dot(&f.t()).dot(&p_pred_inv),
-            Err(_) => {
-                return Err(SignalError::ComputationError(
-                    "Failed to invert predicted covariance matrix".to_string(),
-                ));
-            }
-        };
-
-        // Smooth state
-        let state_diff = &smoothed_states.slice(s![i + 1, ..]).to_owned() - &x_pred;
-        smoothed_states
-            .slice_mut(s![i, ..])
-            .assign(&(&filtered_states.slice(s![i, ..]).to_owned() + &g.dot(&state_diff)));
-    }
-
-    // Extract the first component (assuming it's the actual signal)
-    let smoothed_signal = smoothed_states.slice(s![.., 0]).to_owned();
-
-    Ok(smoothed_signal)
+    Ok(states.dot(&h.row(0)))
 }
 
 /// Adaptive Kalman filtering for signals with time-varying noise characteristics
@@ -1355,6 +1094,10 @@ pub fn adaptive_kalman_filter(
 }
 
 /// Apply robust Kalman filter that can handle outliers
+///
+/// The model is a random walk with steps of the variance 1e-4, observed with noise of the variance 1e-2.
+/// Innovations of more than the threshold count as if they were at the threshold (Masreliez and Martin, IEEE Trans.
+/// Autom. Control 22, 361, 1977), so that the filter still follows lasting changes.
 ///
 /// # Arguments
 ///
@@ -1411,16 +1154,16 @@ pub fn robust_kalman_filter(
 
         let nis = innovation.dot(&s_inv).dot(&innovation);
 
-        // Check for outliers
-        if nis > outlier_threshold * outlier_threshold {
-            // Skip update for outliers
-            x = x_pred;
+        // Limited influence of outliers
+        let size = nis.max(0.0).sqrt();
+        let factor = if size > outlier_threshold {
+            outlier_threshold / size
         } else {
-            // Regular Kalman update for inliers
-            let k = p_pred.dot(&h.t()).dot(&s_inv);
-            x = &x_pred + &k.dot(&innovation);
-            p = &p_pred - &k.dot(&innovation_cov).dot(&k.t());
-        }
+            1.0
+        };
+        let k = p_pred.dot(&h.t()).dot(&s_inv);
+        x = &x_pred + &(k.dot(&innovation) * factor);
+        p = &p_pred - &k.dot(&innovation_cov).dot(&k.t());
 
         // Store state
         x_history.slice_mut(s![i, ..]).assign(&x);
@@ -1429,3 +1172,7 @@ pub fn robust_kalman_filter(
     // Extract filtered signal
     Ok(x_history.slice(s![.., 0]).to_owned())
 }
+
+#[cfg(test)]
+#[path = "legacy_tests.rs"]
+mod tests;
