@@ -56,6 +56,7 @@ pub mod error;
 pub use error::{SignalError, SignalResult};
 
 // Core modules
+mod blocks;
 pub mod convolve;
 pub mod convolve_parallel;
 pub mod measurements;

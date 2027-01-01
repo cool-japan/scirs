@@ -3,16 +3,17 @@
 //! This module provides parallel implementations of convolution operations
 //! including 1D and 2D convolution with various modes and boundary conditions.
 
+use crate::blocks::{convolution_row, convolve_range, mode_range};
 use crate::error::{SignalError, SignalResult};
-use scirs2_core::ndarray::{Array1, Array2};
+use scirs2_core::ndarray::Array2;
 use scirs2_core::numeric::{Float, NumCast};
 use scirs2_core::parallel_ops::*;
 use std::fmt::Debug;
 
-/// Parallel convolution using overlap-save method
+/// Parallel convolution
 ///
-/// Performs convolution of two signals using parallel processing
-/// with the overlap-save method for efficiency.
+/// The samples of the result are computed in blocks, in parallel; the result is that of
+/// [`convolve`](crate::convolve::convolve).
 ///
 /// # Arguments
 ///
@@ -34,145 +35,18 @@ where
     T: Float + NumCast + Debug + Send + Sync,
     U: Float + NumCast + Debug + Send + Sync,
 {
-    // Convert inputs to Array1
-    let a_array = Array1::from_iter(
-        a.iter()
-            .map(|&val| NumCast::from(val).unwrap_or(0.0))
-            .collect::<Vec<f64>>(),
-    );
-
-    let v_array = Array1::from_iter(
-        v.iter()
-            .map(|&val| NumCast::from(val).unwrap_or(0.0))
-            .collect::<Vec<f64>>(),
-    );
-
-    // Use overlap-save for efficiency with long signals
-    if a_array.len() > 1000 && v_array.len() > 10 {
-        parallel_convolve_overlap_save(&a_array, &v_array, mode, chunk_size)
-    } else {
-        // For small signals, use direct convolution
-        parallel_convolve_direct(&a_array, &v_array, mode)
-    }
-}
-
-/// Overlap-save convolution for parallel processing
-pub(crate) fn parallel_convolve_overlap_save(
-    a: &Array1<f64>,
-    v: &Array1<f64>,
-    mode: &str,
-    chunk_size: Option<usize>,
-) -> SignalResult<Vec<f64>> {
-    let na = a.len();
-    let nv = v.len();
-
-    // For overlap-save, process in chunks
-    let chunk = chunk_size.unwrap_or(4096);
-    let overlap = nv - 1;
-
-    // Full convolution length
-    let n_full = na + nv - 1;
-    let mut result = vec![0.0; n_full];
-
-    // Process chunks sequentially (simplified version)
-    let n_chunks = (na + chunk - overlap - 1) / (chunk - overlap);
-    let mut chunk_results = Vec::with_capacity(n_chunks);
-
-    for i in 0..n_chunks {
-        let start = i * (chunk - overlap);
-        let end = (start + chunk).min(na);
-
-        // Extract chunk with zero padding if needed
-        let mut chunk_data = vec![0.0; chunk];
-        for j in start..end {
-            chunk_data[j - start] = a[j];
-        }
-
-        // Convolve chunk with kernel
-        let mut chunk_result = vec![0.0; chunk + nv - 1];
-        for j in 0..chunk {
-            for k in 0..nv {
-                chunk_result[j + k] += chunk_data[j] * v[k];
-            }
-        }
-
-        chunk_results.push(chunk_result);
-    }
-
-    // Combine chunk results
-    for (i, chunk_res) in chunk_results.iter().enumerate() {
-        let start = i * (chunk - overlap);
-        for (j, &val) in chunk_res.iter().enumerate() {
-            if start + j < n_full {
-                result[start + j] += val;
-            }
-        }
-    }
-
-    // Apply mode
-    match mode {
-        "full" => Ok(result),
-        "same" => {
-            let start = (nv - 1) / 2;
-            let end = start + na;
-            Ok(result[start..end].to_vec())
-        }
-        "valid" => {
-            if nv > na {
-                return Err(SignalError::ValueError(
-                    "In 'valid' mode, kernel must not be larger than signal".to_string(),
-                ));
-            }
-            let start = nv - 1;
-            let end = n_full - (nv - 1);
-            Ok(result[start..end].to_vec())
-        }
-        _ => Err(SignalError::ValueError(format!("Unknown mode: {}", mode))),
-    }
-}
-
-/// Direct convolution for small signals
-pub(crate) fn parallel_convolve_direct(
-    a: &Array1<f64>,
-    v: &Array1<f64>,
-    mode: &str,
-) -> SignalResult<Vec<f64>> {
-    let na = a.len();
-    let nv = v.len();
-    let n_full = na + nv - 1;
-
-    // Use sequential iteration (simplified version)
-    let mut result = Vec::with_capacity(n_full);
-    for i in 0..n_full {
-        let mut sum = 0.0;
-        for j in 0..nv {
-            if i >= j && i - j < na {
-                sum += a[i - j] * v[j];
-            }
-        }
-        result.push(sum);
-    }
-
-    // Apply mode
-    match mode {
-        "full" => Ok(result),
-        "same" => {
-            let start = (nv - 1) / 2;
-            let end = start + na;
-            Ok(result[start..end].to_vec())
-        }
-        "valid" => {
-            if nv > na {
-                return Err(SignalError::ValueError(
-                    "In 'valid' mode, kernel must not be larger than signal".to_string(),
-                ));
-            }
-            let start = nv - 1;
-            let end = n_full - (nv - 1);
-            Ok(result[start..end].to_vec())
-        }
-        _ => Err(SignalError::ValueError(format!("Unknown mode: {}", mode))),
-    }
+    let to_f64 = |x: Option<f64>| {
+        x.ok_or_else(|| SignalError::ValueError("Could not convert the input to f64".to_string()))
+    };
+    let a: Vec<f64> = a
+        .iter()
+        .map(|&x| to_f64(NumCast::from(x)))
+        .collect::<SignalResult<_>>()?;
+    let v: Vec<f64> = v
+        .iter()
+        .map(|&x| to_f64(NumCast::from(x)))
+        .collect::<SignalResult<_>>()?;
+    convolve_range(&a, &v, mode_range(a.len(), v.len(), mode)?, chunk_size)
 }
 
 /// Parallel 2D convolution for image filtering
@@ -182,7 +56,8 @@ pub(crate) fn parallel_convolve_direct(
 /// * `image` - 2D input array (image)
 /// * `kernel` - 2D convolution kernel
 /// * `mode` - Convolution mode
-/// * `boundary` - Boundary handling ("zero", "reflect", "wrap")
+/// * `boundary` - Boundary handling: "zero", "reflect" or "wrap" ("fill", "symm" and "wrap" of
+///   `scipy.signal.convolve2d`)
 ///
 /// # Returns
 ///
@@ -196,79 +71,25 @@ pub fn parallel_convolve2d(
     let (img_rows, img_cols) = image.dim();
     let (ker_rows, ker_cols) = kernel.dim();
 
-    // Validate inputs
-    if ker_rows > img_rows || ker_cols > img_cols {
-        return Err(SignalError::ValueError(
-            "Kernel dimensions must not exceed image dimensions".to_string(),
-        ));
-    }
+    let rows: Vec<usize> = mode_range(img_rows, ker_rows, mode)?.collect();
+    let columns = mode_range(img_cols, ker_cols, mode)?;
 
-    // Determine output size based on mode
-    let (out_rows, out_cols) = match mode {
-        "full" => (img_rows + ker_rows - 1, img_cols + ker_cols - 1),
-        "same" => (img_rows, img_cols),
-        "valid" => (img_rows - ker_rows + 1, img_cols - ker_cols + 1),
-        _ => return Err(SignalError::ValueError(format!("Unknown mode: {}", mode))),
-    };
-
-    // Padding for boundary handling
-    let pad_rows = ker_rows - 1;
-    let pad_cols = ker_cols - 1;
-
-    // Create padded image based on boundary condition
+    // Sample (i, j) of the convolution of the image is sample (i + pad, j + pad) of that of the
+    // image with its continuation
+    let (pad_rows, pad_cols) = (ker_rows - 1, ker_cols - 1);
     let padded = pad_image(image, pad_rows, pad_cols, boundary)?;
-
-    // Sequential convolution over rows (simplified version)
-    let mut result_vec = Vec::with_capacity(out_rows);
-
-    for i in 0..out_rows {
-        let mut row_result = vec![0.0; out_cols];
-
-        // Adjust indices based on mode
-        let row_offset = match mode {
-            "full" => 0,
-            "same" => ker_rows / 2,
-            "valid" => ker_rows - 1,
-            _ => 0,
-        };
-
-        let col_offset = match mode {
-            "full" => 0,
-            "same" => ker_cols / 2,
-            "valid" => ker_cols - 1,
-            _ => 0,
-        };
-
-        for j in 0..out_cols {
-            let mut sum = 0.0;
-
-            // Convolution at position (i, j)
-            for ki in 0..ker_rows {
-                for kj in 0..ker_cols {
-                    let pi = i + row_offset + ki;
-                    let pj = j + col_offset + kj;
-
-                    if pi < padded.nrows() && pj < padded.ncols() {
-                        sum += padded[[pi, pj]] * kernel[[ker_rows - 1 - ki, ker_cols - 1 - kj]];
-                    }
-                }
-            }
-
-            row_result[j] = sum;
-        }
-
-        result_vec.push(row_result);
-    }
-
-    // Convert to Array2
-    let mut output = Array2::zeros((out_rows, out_cols));
-    for (i, row) in result_vec.iter().enumerate() {
-        for (j, &val) in row.iter().enumerate() {
-            output[[i, j]] = val;
-        }
-    }
-
-    Ok(output)
+    let shape = (rows.len(), columns.len());
+    let columns = columns.start + pad_cols..columns.end + pad_cols;
+    let values = parallel_map(&rows, |&row| {
+        convolution_row(
+            padded.view(),
+            kernel.view(),
+            row + pad_rows,
+            columns.clone(),
+        )
+    });
+    Array2::from_shape_vec(shape, values.concat())
+        .map_err(|e| SignalError::DimensionMismatch(e.to_string()))
 }
 
 /// Pad image for boundary handling
@@ -278,61 +99,29 @@ pub(crate) fn pad_image(
     pad_cols: usize,
     boundary: &str,
 ) -> SignalResult<Array2<f64>> {
-    let (rows, cols) = image.dim();
-    let padded_rows = rows + 2 * pad_rows;
-    let padded_cols = cols + 2 * pad_cols;
-
-    let mut padded = Array2::zeros((padded_rows, padded_cols));
-
-    // Copy original image to center
-    for i in 0..rows {
-        for j in 0..cols {
-            padded[[i + pad_rows, j + pad_cols]] = image[[i, j]];
-        }
-    }
-
-    // Apply boundary condition
-    match boundary {
-        "zero" => {
-            // Already zero-padded
-        }
-        "reflect" => {
-            // Reflect padding
-            // Top and bottom
-            for i in 0..pad_rows {
-                for j in 0..cols {
-                    padded[[i, j + pad_cols]] = image[[pad_rows - i - 1, j]];
-                    padded[[rows + pad_rows + i, j + pad_cols]] = image[[rows - i - 1, j]];
-                }
-            }
-
-            // Left and right (including corners)
-            for i in 0..padded_rows {
-                for j in 0..pad_cols {
-                    padded[[i, j]] = padded[[i, 2 * pad_cols - j - 1]];
-                    padded[[i, cols + pad_cols + j]] = padded[[i, cols + pad_cols - j - 1]];
-                }
-            }
-        }
-        "wrap" => {
-            // Periodic boundary
-            for i in 0..padded_rows {
-                for j in 0..padded_cols {
-                    let src_i = (i + rows - pad_rows) % rows;
-                    let src_j = (j + cols - pad_cols) % cols;
-                    padded[[i, j]] = image[[src_i, src_j]];
-                }
-            }
-        }
+    // Sample of `n` samples at a position that can be outside; continuations repeat as often as needed
+    let source: fn(isize, isize) -> Option<usize> = match boundary {
+        "zero" => |at, n| (0..n).contains(&at).then_some(at as usize),
+        "wrap" => |at, n| Some(at.rem_euclid(n) as usize),
+        "reflect" => |at, n| {
+            let at = at.rem_euclid(2 * n);
+            Some(at.min(2 * n - 1 - at) as usize)
+        },
         _ => {
             return Err(SignalError::ValueError(format!(
-                "Unknown boundary condition: {}",
-                boundary
-            )));
+                "Unknown boundary condition: {boundary}"
+            )))
         }
-    }
-
-    Ok(padded)
+    };
+    let (rows, cols) = image.dim();
+    Ok(Array2::from_shape_fn(
+        (rows + 2 * pad_rows, cols + 2 * pad_cols),
+        |(i, j)| {
+            let row = source(i as isize - pad_rows as isize, rows as isize);
+            let column = source(j as isize - pad_cols as isize, cols as isize);
+            row.zip(column).map_or(0.0, |index| image[index])
+        },
+    ))
 }
 
 #[cfg(test)]

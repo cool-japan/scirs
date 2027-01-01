@@ -8,8 +8,7 @@ use scirs2_core::numeric::Complex64;
 
 /// Parallel adaptive filter implementation
 ///
-/// Implements LMS adaptive filtering with parallel processing for
-/// the convolution operations.
+/// Implements LMS adaptive filtering.
 ///
 /// # Arguments
 ///
@@ -17,7 +16,7 @@ use scirs2_core::numeric::Complex64;
 /// * `desired` - Desired response signal
 /// * `filter_length` - Length of adaptive filter
 /// * `step_size` - LMS step size (learning rate)
-/// * `chunk_size` - Chunk size for parallel processing
+/// * `_chunk_size` - Not used: the algorithm is sequential
 ///
 /// # Returns
 ///
@@ -27,7 +26,7 @@ pub fn parallel_adaptive_lms_filter(
     desired: &[f64],
     filter_length: usize,
     step_size: f64,
-    chunk_size: Option<usize>,
+    _chunk_size: Option<usize>,
 ) -> SignalResult<(Vec<f64>, Vec<f64>, Vec<f64>)> {
     if signal.len() != desired.len() {
         return Err(SignalError::ValueError(
@@ -42,40 +41,31 @@ pub fn parallel_adaptive_lms_filter(
     }
 
     let n = signal.len();
-    let chunk = chunk_size.unwrap_or(1024.min(n / 4));
 
     let mut coeffs = vec![0.0; filter_length];
     let mut output = vec![0.0; n];
     let mut error = vec![0.0; n];
     let mut delay_line = vec![0.0; filter_length];
 
-    // Process in chunks for parallel efficiency
-    let n_chunks = n.div_ceil(chunk);
+    // Each step needs the coefficients of the step before, so the samples run one after the other
+    for i in 0..n {
+        // Update delay line efficiently (rotate instead of copying)
+        delay_line.rotate_right(1);
+        delay_line[0] = signal[i];
 
-    for chunk_idx in 0..n_chunks {
-        let start = chunk_idx * chunk;
-        let end = (start + chunk).min(n);
+        // Filter output using efficient dot product (avoid array allocation)
+        output[i] = delay_line
+            .iter()
+            .zip(coeffs.iter())
+            .map(|(&d, &c)| d * c)
+            .sum();
 
-        // Process each sample in the chunk
-        for i in start..end {
-            // Update delay line efficiently (rotate instead of copying)
-            delay_line.rotate_right(1);
-            delay_line[0] = signal[i];
+        // Error calculation
+        error[i] = desired[i] - output[i];
 
-            // Filter output using efficient dot product (avoid array allocation)
-            output[i] = delay_line
-                .iter()
-                .zip(coeffs.iter())
-                .map(|(&d, &c)| d * c)
-                .sum();
-
-            // Error calculation
-            error[i] = desired[i] - output[i];
-
-            // Coefficient update using parallel operations
-            for j in 0..filter_length {
-                coeffs[j] += 2.0 * step_size * error[i] * delay_line[j];
-            }
+        // Coefficient update using parallel operations
+        for j in 0..filter_length {
+            coeffs[j] += 2.0 * step_size * error[i] * delay_line[j];
         }
     }
 
@@ -94,7 +84,7 @@ pub fn parallel_adaptive_lms_filter(
 /// * `filter_length` - Length of adaptive filter
 /// * `step_size` - NLMS step size (learning rate)
 /// * `regularization` - Small regularization constant to avoid division by zero
-/// * `chunk_size` - Chunk size for parallel processing
+/// * `_chunk_size` - Not used: the algorithm is sequential
 ///
 /// # Returns
 ///
@@ -105,7 +95,7 @@ pub fn parallel_adaptive_nlms_filter(
     filter_length: usize,
     step_size: f64,
     regularization: f64,
-    chunk_size: Option<usize>,
+    _chunk_size: Option<usize>,
 ) -> SignalResult<(Vec<f64>, Vec<f64>, Vec<f64>)> {
     if signal.len() != desired.len() {
         return Err(SignalError::ValueError(
@@ -120,44 +110,35 @@ pub fn parallel_adaptive_nlms_filter(
     }
 
     let n = signal.len();
-    let chunk = chunk_size.unwrap_or(1024.min(n / 4));
 
     let mut coeffs = vec![0.0; filter_length];
     let mut output = vec![0.0; n];
     let mut error = vec![0.0; n];
     let mut delay_line = vec![0.0; filter_length];
 
-    // Process in chunks for parallel efficiency
-    let n_chunks = n.div_ceil(chunk);
+    // Each step needs the coefficients of the step before, so the samples run one after the other
+    for i in 0..n {
+        // Update delay line efficiently
+        delay_line.rotate_right(1);
+        delay_line[0] = signal[i];
 
-    for chunk_idx in 0..n_chunks {
-        let start = chunk_idx * chunk;
-        let end = (start + chunk).min(n);
+        // Filter output
+        output[i] = delay_line
+            .iter()
+            .zip(coeffs.iter())
+            .map(|(&d, &c)| d * c)
+            .sum();
 
-        // Process each sample in the chunk
-        for i in start..end {
-            // Update delay line efficiently
-            delay_line.rotate_right(1);
-            delay_line[0] = signal[i];
+        // Error calculation
+        error[i] = desired[i] - output[i];
 
-            // Filter output
-            output[i] = delay_line
-                .iter()
-                .zip(coeffs.iter())
-                .map(|(&d, &c)| d * c)
-                .sum();
+        // Calculate input power for normalization
+        let input_power: f64 = delay_line.iter().map(|&x| x * x).sum();
+        let normalized_step = step_size / (regularization + input_power);
 
-            // Error calculation
-            error[i] = desired[i] - output[i];
-
-            // Calculate input power for normalization
-            let input_power: f64 = delay_line.iter().map(|&x| x * x).sum();
-            let normalized_step = step_size / (regularization + input_power);
-
-            // Coefficient update with normalization
-            for j in 0..filter_length {
-                coeffs[j] += normalized_step * error[i] * delay_line[j];
-            }
+        // Coefficient update with normalization
+        for j in 0..filter_length {
+            coeffs[j] += normalized_step * error[i] * delay_line[j];
         }
     }
 
@@ -259,6 +240,8 @@ pub fn parallel_block_lms_filter(
 /// - 50%-overlap-save: FFT size `N` = next power of 2 ≥ `2 * filter_length`.
 ///   Each block processes `N/2` new samples.
 /// - All convolutions and gradient computations are done in the DFT domain.
+/// - The result is that of [`parallel_block_lms_filter`] with blocks of `N/2` samples and half the step
+///   size.
 /// - A time-domain constraint zeros out the last `N - filter_length` coefficients
 ///   after each weight update to enforce causality.
 ///
@@ -394,17 +377,9 @@ pub fn parallel_fda_lms_filter(
         // Recompute W_k from constrained w.
         w_k = compute_w_k(&w)?;
 
-        // --- (i) Slide prev_block forward ---
-        let slide_start = start + current_len - new_samples;
-        if slide_start + new_samples <= n_signal {
-            prev_block.copy_from_slice(&signal[slide_start..slide_start + new_samples]);
-        } else {
-            // Edge: partial last block — fill with zeros.
-            let avail = n_signal.saturating_sub(slide_start);
-            prev_block.fill(0.0);
-            if avail > 0 {
-                prev_block[..avail].copy_from_slice(&signal[slide_start..slide_start + avail]);
-            }
+        // --- (i) Slide prev_block forward (after a short block, the signal is over) ---
+        if current_len == new_samples {
+            prev_block.copy_from_slice(&signal[start..end]);
         }
     }
 

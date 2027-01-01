@@ -3,31 +3,36 @@
 //! This module provides parallel implementations of FFT-based filtering
 //! for efficient frequency-domain processing of signals.
 
+use crate::blocks::map_blocks;
 use crate::error::{SignalError, SignalResult};
 use scirs2_core::numeric::Complex64;
-use scirs2_core::parallel_ops::*;
+use scirs2_core::parallel_ops::parallel_map_result;
 
-/// Helper for parallel operations (temporary replacement)
-fn par_iter_with_setup<I, IT, S, F, R, RF, E>(
-    items: I,
-    _setup: S,
-    map_fn: F,
-    reduce_fn: RF,
-) -> Result<Vec<R>, E>
-where
-    I: IntoIterator<Item = IT>,
-    IT: Copy,
-    S: Fn(),
-    F: Fn((), IT) -> Result<R, E>,
-    RF: Fn(&mut Vec<R>, Result<R, E>) -> Result<(), E>,
-    E: std::fmt::Debug,
-{
-    let mut results = Vec::new();
-    for item in items {
-        let result = map_fn((), item);
-        reduce_fn(&mut results, result)?;
+/// Transform of a kernel filled up with zeros to the size of a block
+fn kernel_spectrum(kernel: &[f64], fft_size: usize) -> SignalResult<Vec<Complex64>> {
+    if kernel.is_empty() || fft_size < kernel.len() {
+        return Err(SignalError::ValueError(format!(
+            "FFT size {fft_size} does not fit a kernel of length {}",
+            kernel.len()
+        )));
     }
-    Ok(results)
+    let mut padded = kernel.to_vec();
+    padded.resize(fft_size, 0.0);
+    scirs2_fft::fft(&padded, Some(fft_size))
+        .map_err(|e| SignalError::ComputationError(format!("FFT failed: {}", e)))
+}
+
+/// Circular convolution of a block with the kernel of the given spectrum
+fn filter_block(block: &[f64], spectrum: &[Complex64]) -> SignalResult<Vec<f64>> {
+    let size = Some(spectrum.len());
+    let mut product = scirs2_fft::fft(block, size)
+        .map_err(|e| SignalError::ComputationError(format!("FFT failed: {}", e)))?;
+    for (value, factor) in product.iter_mut().zip(spectrum) {
+        *value *= factor;
+    }
+    let filtered = scirs2_fft::ifft(&product, size)
+        .map_err(|e| SignalError::ComputationError(format!("IFFT failed: {}", e)))?;
+    Ok(filtered.iter().map(|c| c.re).collect())
 }
 
 /// Parallel frequency-domain filtering using FFT convolution
@@ -48,90 +53,23 @@ pub fn parallel_fft_filter(
     impulse_response: &[f64],
     chunk_size: Option<usize>,
 ) -> SignalResult<Vec<f64>> {
-    let fft_size = chunk_size.unwrap_or(4096);
-    let ir_len = impulse_response.len();
-
-    if fft_size < ir_len {
-        return Err(SignalError::ValueError(
-            "FFT size too small for impulse response length".to_string(),
-        ));
-    }
-
-    let useful_size = fft_size - ir_len + 1;
-
-    // Zero-pad and FFT the impulse response using scirs2_fft
-    let mut ir_padded: Vec<f64> = impulse_response.to_vec();
-    ir_padded.resize(fft_size, 0.0);
-
-    let ir_fft = scirs2_fft::fft(&ir_padded, Some(fft_size))
-        .map_err(|e| SignalError::ComputationError(format!("FFT failed: {}", e)))?;
-
-    // Calculate number of chunks needed
-    let n_chunks = signal.len().div_ceil(useful_size);
-
-    // Process chunks in parallel
-    let chunk_results: Vec<Vec<f64>> = par_iter_with_setup(
-        0..n_chunks,
-        || {},
-        |_, chunk_idx| {
-            let start = chunk_idx * useful_size;
-            let end = (start + useful_size).min(signal.len());
-
-            // Prepare input chunk
-            let mut chunk_data: Vec<f64> = (start..end).map(|i| signal[i]).collect();
-            chunk_data.resize(fft_size, 0.0);
-
-            // FFT of input chunk
-            let chunk_fft = scirs2_fft::fft(&chunk_data, Some(fft_size))
-                .map_err(|e| SignalError::ComputationError(format!("FFT failed: {}", e)))?;
-
-            // Frequency domain multiplication
-            let product: Vec<Complex64> = chunk_fft
-                .iter()
-                .zip(ir_fft.iter())
-                .map(|(a, b)| a * b)
-                .collect();
-
-            // IFFT to get time domain result
-            let chunk_ifft = scirs2_fft::ifft(&product, Some(fft_size))
-                .map_err(|e| SignalError::ComputationError(format!("IFFT failed: {}", e)))?;
-
-            // Extract real part (ifft already normalizes)
-            let chunk_result: Vec<f64> = chunk_ifft.iter().map(|c| c.re).collect();
-
-            Ok(chunk_result)
-        },
-        |results, chunk_result: Result<Vec<f64>, SignalError>| {
-            results.push(chunk_result?);
-            Ok(())
-        },
-    )?;
-
-    // Overlap-add to combine results
-    let output_len = signal.len() + ir_len - 1;
-    let mut output = vec![0.0; output_len];
-
-    for (chunk_idx, chunk_result) in chunk_results.iter().enumerate() {
-        let start = chunk_idx * useful_size;
-        for (i, &val) in chunk_result.iter().enumerate() {
-            if start + i < output_len {
-                output[start + i] += val;
-            }
-        }
-    }
-
-    // Trim to input signal length for "same" mode
+    let fft_size =
+        chunk_size.unwrap_or_else(|| (2 * impulse_response.len()).next_power_of_two().max(4096));
+    let mut output = parallel_overlap_add_convolution(signal, impulse_response, fft_size)?;
+    // The causal filter gives one output for each input
     output.truncate(signal.len());
     Ok(output)
 }
 
 /// Parallel FFT-based filter design
 ///
-/// Design a filter in frequency domain and convert to time domain.
+/// Design a filter by the window method: the filter has the given frequency response, delayed by
+/// `(filter_length - 1) / 2` samples and smoothed by the window.
 ///
 /// # Arguments
 ///
-/// * `frequency_response` - Desired frequency response (complex)
+/// * `frequency_response` - Desired frequency response at the frequencies of a DFT, `H[N - k]` being
+///   the complex conjugate of `H[k]`; real values give a filter with linear phase
 /// * `filter_length` - Length of resulting FIR filter
 /// * `window_type` - Window function to apply ("rectangular", "hamming", "hanning", "blackman")
 ///
@@ -150,12 +88,29 @@ pub fn parallel_fft_filter_design(
     }
 
     let fft_size = frequency_response.len();
+    if filter_length > fft_size {
+        return Err(SignalError::ValueError(
+            "The filter cannot be longer than the frequency response".to_string(),
+        ));
+    }
 
-    // IFFT using scirs2_fft
-    let freq_data = scirs2_fft::ifft(frequency_response, Some(fft_size))
+    // The samples around the time 0 are the largest ones; the delay moves them into the middle
+    let delay = (filter_length - 1) as f64 / 2.0;
+    let delayed: Vec<Complex64> = frequency_response
+        .iter()
+        .enumerate()
+        .map(|(k, value)| {
+            let k = if 2 * k > fft_size {
+                k as f64 - fft_size as f64
+            } else {
+                k as f64
+            };
+            let angle = -2.0 * std::f64::consts::PI * k * delay / fft_size as f64;
+            value * Complex64::from_polar(1.0, angle)
+        })
+        .collect();
+    let freq_data = scirs2_fft::ifft(&delayed, Some(fft_size))
         .map_err(|e| SignalError::ComputationError(format!("IFFT failed: {}", e)))?;
-
-    // Extract real part (ifft already normalizes)
     let mut impulse_response: Vec<f64> =
         freq_data.iter().take(filter_length).map(|c| c.re).collect();
 
@@ -183,76 +138,25 @@ pub fn parallel_overlap_add_convolution(
     kernel: &[f64],
     fft_size: usize,
 ) -> SignalResult<Vec<f64>> {
-    let kernel_len = kernel.len();
-    let useful_size = fft_size - kernel_len + 1;
-
-    if fft_size < kernel_len {
-        return Err(SignalError::ValueError(
-            "FFT size must be at least as large as kernel length".to_string(),
-        ));
+    let spectrum = kernel_spectrum(kernel, fft_size)?;
+    if signal.is_empty() {
+        return Ok(Vec::new());
     }
+    let useful_size = fft_size - kernel.len() + 1;
 
-    // Zero-pad and FFT the kernel using scirs2_fft
-    let mut kernel_padded: Vec<f64> = kernel.to_vec();
-    kernel_padded.resize(fft_size, 0.0);
+    let blocks: Vec<&[f64]> = signal.chunks(useful_size).collect();
+    let filtered = parallel_map_result(&blocks, |block| {
+        let mut data = block.to_vec();
+        data.resize(fft_size, 0.0);
+        filter_block(&data, &spectrum)
+    })?;
 
-    let kernel_fft = scirs2_fft::fft(&kernel_padded, Some(fft_size))
-        .map_err(|e| SignalError::ComputationError(format!("FFT failed: {}", e)))?;
-
-    // Calculate number of chunks
-    let n_chunks = signal.len().div_ceil(useful_size);
-
-    // Process chunks in parallel
-    let chunk_results: Vec<Vec<f64>> = par_iter_with_setup(
-        0..n_chunks,
-        || {},
-        |_, chunk_idx| {
-            let start = chunk_idx * useful_size;
-            let end = (start + useful_size).min(signal.len());
-
-            // Prepare input chunk
-            let mut chunk_data: Vec<f64> = (start..end).map(|i| signal[i]).collect();
-            chunk_data.resize(fft_size, 0.0);
-
-            // FFT of input chunk
-            let chunk_fft = scirs2_fft::fft(&chunk_data, Some(fft_size))
-                .map_err(|e| SignalError::ComputationError(format!("FFT failed: {}", e)))?;
-
-            // Frequency domain multiplication
-            let product: Vec<Complex64> = chunk_fft
-                .iter()
-                .zip(kernel_fft.iter())
-                .map(|(a, b)| a * b)
-                .collect();
-
-            // IFFT to get result
-            let chunk_ifft = scirs2_fft::ifft(&product, Some(fft_size))
-                .map_err(|e| SignalError::ComputationError(format!("IFFT failed: {}", e)))?;
-
-            // Extract real part (ifft already normalizes)
-            let chunk_result: Vec<f64> = chunk_ifft.iter().map(|c| c.re).collect();
-
-            Ok(chunk_result)
-        },
-        |results, chunk_result: Result<Vec<f64>, SignalError>| {
-            results.push(chunk_result?);
-            Ok(())
-        },
-    )?;
-
-    // Overlap-add to combine results
-    let output_len = signal.len() + kernel_len - 1;
-    let mut output = vec![0.0; output_len];
-
-    for (chunk_idx, chunk_result) in chunk_results.iter().enumerate() {
-        let start = chunk_idx * useful_size;
-        for (i, &val) in chunk_result.iter().enumerate() {
-            if start + i < output_len {
-                output[start + i] += val;
-            }
+    let mut output = vec![0.0; signal.len() + kernel.len() - 1];
+    for (i, block) in filtered.iter().enumerate() {
+        for (sum, value) in output[i * useful_size..].iter_mut().zip(block) {
+            *sum += value;
         }
     }
-
     Ok(output)
 }
 
@@ -268,96 +172,34 @@ pub fn parallel_overlap_add_convolution(
 ///
 /// # Returns
 ///
-/// * Convolution result
+/// * The first `signal.len()` samples of the full convolution, that is, the output of the FIR filter
+///   with the coefficients `kernel`
 pub fn parallel_overlap_save_convolution(
     signal: &[f64],
     kernel: &[f64],
     fft_size: usize,
 ) -> SignalResult<Vec<f64>> {
-    let kernel_len = kernel.len();
-    let overlap_len = kernel_len - 1;
-    let useful_size = fft_size - overlap_len;
-
-    if fft_size < kernel_len {
-        return Err(SignalError::ValueError(
-            "FFT size must be at least as large as kernel length".to_string(),
-        ));
-    }
-
-    // Zero-pad and FFT the kernel using scirs2_fft
-    let mut kernel_padded: Vec<f64> = kernel.to_vec();
-    kernel_padded.resize(fft_size, 0.0);
-
-    let kernel_fft = scirs2_fft::fft(&kernel_padded, Some(fft_size))
-        .map_err(|e| SignalError::ComputationError(format!("FFT failed: {}", e)))?;
-
-    // Calculate number of chunks
-    let n_chunks = signal.len().div_ceil(useful_size);
-
-    // Process chunks in parallel
-    let chunk_results: Vec<Vec<f64>> = par_iter_with_setup(
-        0..n_chunks,
-        || {},
-        |_, chunk_idx| {
-            let start = chunk_idx * useful_size;
-            let end = (start + fft_size).min(signal.len() + overlap_len);
-
-            // Prepare input chunk with overlap
-            let mut chunk_data = vec![0.0; fft_size];
-            for i in 0..fft_size {
-                let signal_idx = start + i;
-                if signal_idx < signal.len() && signal_idx >= chunk_idx * useful_size {
-                    chunk_data[i] = signal[signal_idx];
-                } else if signal_idx < signal.len() {
-                    chunk_data[i] = signal[signal_idx];
-                }
-            }
-
-            // FFT of input chunk
-            let chunk_fft = scirs2_fft::fft(&chunk_data, Some(fft_size))
-                .map_err(|e| SignalError::ComputationError(format!("FFT failed: {}", e)))?;
-
-            // Frequency domain multiplication
-            let product: Vec<Complex64> = chunk_fft
-                .iter()
-                .zip(kernel_fft.iter())
-                .map(|(a, b)| a * b)
-                .collect();
-
-            // IFFT to get result
-            let chunk_ifft = scirs2_fft::ifft(&product, Some(fft_size))
-                .map_err(|e| SignalError::ComputationError(format!("IFFT failed: {}", e)))?;
-
-            // Extract useful part (discard overlap)
-            let useful_start = if chunk_idx == 0 { 0 } else { overlap_len };
-            let chunk_result: Vec<f64> = chunk_ifft[useful_start..]
-                .iter()
-                .take(useful_size)
-                .map(|c| c.re)
-                .collect();
-
-            Ok(chunk_result)
-        },
-        |results, chunk_result: Result<Vec<f64>, SignalError>| {
-            results.push(chunk_result?);
-            Ok(())
-        },
-    )?;
-
-    // Concatenate results
-    let mut output = Vec::with_capacity(signal.len());
-    for chunk_result in chunk_results {
-        output.extend(chunk_result);
-    }
-
-    // Trim to input signal length
-    output.truncate(signal.len());
-    Ok(output)
+    let spectrum = kernel_spectrum(kernel, fft_size)?;
+    let overlap = kernel.len() - 1;
+    // The first `overlap` samples of a circular convolution are wrapped around, therefore a block
+    // begins `overlap` samples before the first sample that it is computed for
+    map_blocks(signal.len(), Some(fft_size - overlap), |part| {
+        let data: Vec<f64> = (0..fft_size)
+            .map(|i| (part.start + i).checked_sub(overlap))
+            .map(|i| i.and_then(|i| signal.get(i)).copied().unwrap_or(0.0))
+            .collect();
+        let filtered = filter_block(&data, &spectrum)?;
+        Ok(filtered[overlap..overlap + part.len()].to_vec())
+    })
 }
 
 /// Apply window function to filter coefficients
 fn apply_window(coefficients: &mut [f64], window_type: &str) -> SignalResult<()> {
     let n = coefficients.len();
+    if n < 2 {
+        return Ok(());
+    }
+    let last = (n - 1) as f64;
 
     match window_type {
         "rectangular" => {
@@ -365,21 +207,19 @@ fn apply_window(coefficients: &mut [f64], window_type: &str) -> SignalResult<()>
         }
         "hamming" => {
             for (i, coeff) in coefficients.iter_mut().enumerate() {
-                let window_val =
-                    0.54 - 0.46 * (2.0 * std::f64::consts::PI * i as f64 / (n - 1) as f64).cos();
+                let window_val = 0.54 - 0.46 * (2.0 * std::f64::consts::PI * i as f64 / last).cos();
                 *coeff *= window_val;
             }
         }
         "hanning" => {
             for (i, coeff) in coefficients.iter_mut().enumerate() {
-                let window_val =
-                    0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / (n - 1) as f64).cos());
+                let window_val = 0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / last).cos());
                 *coeff *= window_val;
             }
         }
         "blackman" => {
             for (i, coeff) in coefficients.iter_mut().enumerate() {
-                let t = 2.0 * std::f64::consts::PI * i as f64 / (n - 1) as f64;
+                let t = 2.0 * std::f64::consts::PI * i as f64 / last;
                 let window_val = 0.42 - 0.5 * t.cos() + 0.08 * (2.0 * t).cos();
                 *coeff *= window_val;
             }

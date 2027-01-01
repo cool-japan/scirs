@@ -115,7 +115,7 @@ impl Default for StreamingStats {
     }
 }
 
-/// Multi-rate parallel filter bank with perfect reconstruction
+/// Multi-rate parallel filter bank
 #[derive(Debug)]
 pub struct ParallelMultiRateFilterBank {
     /// Analysis filter bank (decimators)
@@ -131,14 +131,13 @@ pub struct ParallelMultiRateFilterBank {
 }
 
 impl ParallelMultiRateFilterBank {
-    /// Create a new multi-rate filter bank.
+    /// Create a new multi-rate filter bank from its analysis and synthesis filters.
     ///
-    /// The provided `synthesis_filters` are accepted for API compatibility but the
-    /// constructor derives **PR-correct** synthesis filters from the analysis filters
-    /// using the orthogonal QMF formula `G_k[n] = 2 · H_k[N_k - 1 - n]` (time-reverse
-    /// and scale by 2).  This satisfies the alias-cancellation + distortion-free
-    /// condition `Σ_k H_k(z) G_k(z) = 2 z^{-1}` for a two-band M=2 filter bank,
-    /// ensuring perfect reconstruction up to a one-sample delay.
+    /// Whether the bank gives the signal back depends on the filters. Two channels with the analysis
+    /// filters `h0`, `h1` need `h0(z) g0(z) + h1(z) g1(z) = 2 z^-d` and
+    /// `h0(-z) g0(z) + h1(-z) g1(z) = 0` (P. P. Vaidyanathan, Multirate Systems and Filter Banks,
+    /// 1993, section 5.6); for orthogonal filters, that is `g[n] = h[N - 1 - n]`.
+    /// [`validate_perfect_reconstruction`](Self::validate_perfect_reconstruction) measures it.
     pub fn new(
         analysis_filters: Vec<Vec<f64>>,
         synthesis_filters: Vec<Vec<f64>>,
@@ -152,31 +151,20 @@ impl ParallelMultiRateFilterBank {
             ));
         }
 
+        if decimation_factors.contains(&0) {
+            return Err(SignalError::ValueError(
+                "Decimation factors must be positive".to_string(),
+            ));
+        }
+
         let num_bands = analysis_filters.len();
         let filter_states = (0..num_bands)
             .map(|i| VecDeque::with_capacity(analysis_filters[i].len()))
             .collect();
 
-        // Derive PR-correct synthesis filters from analysis filters.
-        // For each band k with analysis filter H_k of length N:
-        //   G_k[n] = 2 * H_k[N - 1 - n]   (time-reverse + scale)
-        // This satisfies the PR condition: Σ_k H_k(z) G_k(z) = 2 z^{-1}
-        // for a 2-band M=2 QMF filter bank (perfect reconstruction with 1-sample delay).
-        // The user-supplied synthesis_filters are kept in the struct field for
-        // introspection; the PR-derived filters are used internally during processing.
-        let pr_synthesis_filters: Vec<Vec<f64>> = analysis_filters
-            .iter()
-            .map(|h| {
-                let n = h.len();
-                (0..n).map(|i| 2.0 * h[n - 1 - i]).collect()
-            })
-            .collect();
-
-        let _ = synthesis_filters; // accepted for API compatibility, replaced by PR-derived filters
-
         Ok(Self {
             analysis_filters,
-            synthesis_filters: pr_synthesis_filters,
+            synthesis_filters,
             decimation_factors,
             filter_states,
             pr_error: 0.0,
@@ -239,18 +227,27 @@ impl ParallelMultiRateFilterBank {
         Ok(reconstructed)
     }
 
-    /// Validate perfect reconstruction property
+    /// Root mean square of the error of the reconstruction, also stored in `pr_error`
+    ///
+    /// The output of a filter bank is delayed. The delay is not known here: it is the one with the
+    /// smallest error among those that the lengths of the filters allow, and the error is taken over
+    /// the samples that both signals have.
     pub fn validate_perfect_reconstruction(&mut self, testsignal: &[f64]) -> SignalResult<f64> {
         let config = AdvancedParallelConfig::default();
         let reconstructed = self.process(testsignal, &config)?;
 
-        // Calculate reconstruction error
-        let mut error = 0.0;
-        let len = testsignal.len().min(reconstructed.len());
-        for i in 0..len {
-            error += (testsignal[i] - reconstructed[i]).powi(2);
-        }
-        self.pr_error = (error / len as f64).sqrt();
+        let longest = |filters: &[Vec<f64>]| filters.iter().map(Vec::len).max().unwrap_or(0);
+        let delays = longest(&self.analysis_filters) + longest(&self.synthesis_filters);
+        self.pr_error = (0..delays.min(testsignal.len()))
+            .map(|delay| {
+                let pairs = testsignal.iter().zip(&reconstructed[delay..]);
+                let sum: f64 = pairs.map(|(x, y)| (x - y).powi(2)).sum();
+                (sum / (testsignal.len() - delay) as f64).sqrt()
+            })
+            .min_by(f64::total_cmp)
+            .ok_or_else(|| {
+                SignalError::ValueError("The test needs filters and a signal".to_string())
+            })?;
 
         Ok(self.pr_error)
     }
@@ -342,7 +339,10 @@ impl SparseParallelFilter {
     }
 }
 
-/// Real-time streaming filter with lock-free processing
+/// Real-time streaming filter
+///
+/// The state of the filter is protected by a lock, whatever `lock_free` says; only the measurement of
+/// the processing time gives way when another thread holds its lock.
 pub struct LockFreeStreamingFilter {
     /// Filter state
     state: Arc<RwLock<StreamingFilterState>>,
@@ -356,7 +356,20 @@ pub struct LockFreeStreamingFilter {
 
 impl LockFreeStreamingFilter {
     /// Create a new lock-free streaming filter
-    pub fn new(b: Vec<f64>, a: Vec<f64>, config: AdvancedParallelConfig) -> SignalResult<Self> {
+    pub fn new(
+        mut b: Vec<f64>,
+        mut a: Vec<f64>,
+        config: AdvancedParallelConfig,
+    ) -> SignalResult<Self> {
+        let Some(first) = a.first().copied().filter(|c| *c != 0.0 && !b.is_empty()) else {
+            return Err(SignalError::ValueError(
+                "The filter needs a numerator and a first denominator coefficient that is not zero"
+                    .to_string(),
+            ));
+        };
+        for c in b.iter_mut().chain(a.iter_mut()) {
+            *c /= first;
+        }
         let state = Arc::new(RwLock::new(StreamingFilterState {
             b: b.clone(),
             a: a.clone(),
@@ -388,11 +401,7 @@ impl LockFreeStreamingFilter {
     pub fn process_sample(&self, input: f64) -> SignalResult<f64> {
         let start_time = Instant::now();
 
-        let result = if self.config.lock_free {
-            self.process_sample_lock_free(input)?
-        } else {
-            self.process_sample_locked(input)?
-        };
+        let result = self.filter_sample(input)?;
 
         // Update performance metrics
         let processing_time = start_time.elapsed();
@@ -404,36 +413,10 @@ impl LockFreeStreamingFilter {
         Ok(result)
     }
 
-    /// Lock-free sample processing using RCU-like approach
-    fn process_sample_lock_free(&self, input: f64) -> SignalResult<f64> {
-        // This is a simplified lock-free implementation
-        // In practice, would use atomic operations and careful memory ordering
-        let state = self.state.read().map_err(|_| {
-            SignalError::ComputationError("Failed to acquire read lock".to_string())
-        })?;
-
-        // Simple IIR computation (would need proper lock-free state management)
-        let mut output = state.b[0] * input;
-
-        // Add previous inputs (if available)
-        for (i, &coeff) in state.b.iter().skip(1).enumerate() {
-            if i < state.input_history.len() {
-                output += coeff * state.input_history[i];
-            }
-        }
-
-        // Subtract previous outputs (if available)
-        for (i, &coeff) in state.a.iter().skip(1).enumerate() {
-            if i < state.output_history.len() {
-                output -= coeff * state.output_history[i];
-            }
-        }
-
-        Ok(output)
-    }
-
-    /// Locked sample processing for consistency
-    fn process_sample_locked(&self, input: f64) -> SignalResult<f64> {
+    /// One step of the filter (direct form I)
+    ///
+    /// Each output changes the state that the next one needs, so the steps exclude each other.
+    fn filter_sample(&self, input: f64) -> SignalResult<f64> {
         let mut state = self.state.write().map_err(|_| {
             SignalError::ComputationError("Failed to acquire write lock".to_string())
         })?;
@@ -523,11 +506,15 @@ impl ParallelSpectralFilter {
             ));
         }
 
+        if !(overlap_factor > 0.0 && overlap_factor < 1.0) {
+            return Err(SignalError::ValueError(
+                "The Hann windows need an overlap factor between 0 and 1".to_string(),
+            ));
+        }
+
         // Create Hann window for overlap-add
         let window: Vec<f64> = (0..fft_size)
-            .map(|i| {
-                0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / (fft_size - 1) as f64).cos())
-            })
+            .map(|i| 0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / fft_size as f64).cos()))
             .collect();
 
         Ok(Self {
@@ -544,20 +531,29 @@ impl ParallelSpectralFilter {
         signal: &[f64],
         config: &AdvancedParallelConfig,
     ) -> SignalResult<Vec<f64>> {
-        let hop_size = (self.fft_size as f64 * (1.0 - self.overlap_factor)) as usize;
-        let num_frames = signal.len().div_ceil(hop_size);
+        let overlap = (self.fft_size as f64 * self.overlap_factor).round() as usize;
+        if overlap == 0 || overlap >= self.fft_size {
+            return Err(SignalError::ValueError(format!(
+                "An overlap of {overlap} samples does not fit frames of {} samples",
+                self.fft_size
+            )));
+        }
+        let hop_size = self.fft_size - overlap;
+        // The first frame begins `overlap` samples before the signal, so that the first samples are in
+        // as many frames as all others
+        let num_frames = (signal.len() + overlap).div_ceil(hop_size);
 
         // Process frames in parallel
         let frame_results: Result<Vec<_>, SignalError> = (0..num_frames)
             .into_par_iter()
             .map(|frame_idx| {
                 let start = frame_idx * hop_size;
-                let end = (start + self.fft_size).min(signal.len());
 
                 // Extract and window frame
                 let mut frame = vec![Complex64::new(0.0, 0.0); self.fft_size];
-                for i in 0..(end - start) {
-                    frame[i] = Complex64::new(signal[start + i] * self.window[i], 0.0);
+                for (i, value) in frame.iter_mut().enumerate() {
+                    let sample = (start + i).checked_sub(overlap).and_then(|i| signal.get(i));
+                    value.re = sample.copied().unwrap_or(0.0) * self.window[i];
                 }
 
                 // Forward FFT using scirs2_fft
@@ -592,7 +588,7 @@ impl ParallelSpectralFilter {
                 // Apply window and extract real part
                 let mut windowed_frame = vec![0.0; self.fft_size];
                 for i in 0..self.fft_size {
-                    windowed_frame[i] = frame[i].re * self.window[i] / self.fft_size as f64;
+                    windowed_frame[i] = frame[i].re * self.window[i];
                 }
 
                 Ok::<(usize, Vec<f64>), SignalError>((start, windowed_frame))
@@ -602,19 +598,23 @@ impl ParallelSpectralFilter {
         let frames = frame_results?;
 
         // Overlap-add reconstruction
-        let output_len = signal.len() + self.fft_size - hop_size;
-        let mut output = vec![0.0; output_len];
-
+        let mut output = vec![0.0; signal.len()];
+        let mut weights = vec![0.0; signal.len()];
         for (start, frame) in frames {
             for (i, &val) in frame.iter().enumerate() {
-                if start + i < output.len() {
-                    output[start + i] += val;
+                if let Some(i_out) = (start + i).checked_sub(overlap) {
+                    if i_out < signal.len() {
+                        output[i_out] += val;
+                        weights[i_out] += self.window[i].powi(2);
+                    }
                 }
             }
         }
 
-        // Trim to original length
-        output.truncate(signal.len());
+        // The squared windows do not add up to a constant for every overlap
+        for (value, weight) in output.iter_mut().zip(weights) {
+            *value /= weight;
+        }
         Ok(output)
     }
 }
@@ -633,7 +633,7 @@ fn parallel_convolve_decimated(
         ));
     }
 
-    let output_len = signal.len() / decimation_factor;
+    let output_len = signal.len().div_ceil(decimation_factor);
 
     // Process only samples that will be kept after decimation
     let sample_indices: Vec<usize> = (0..output_len).map(|i| i * decimation_factor).collect();
@@ -835,7 +835,7 @@ mod tests {
         ];
         let synthesis_filters = vec![
             vec![1.0, 1.0],  // Lowpass reconstruction
-            vec![1.0, -1.0], // Highpass reconstruction
+            vec![-1.0, 1.0], // Highpass reconstruction
         ];
         let decimation_factors = vec![2, 2];
 
@@ -861,7 +861,7 @@ mod tests {
         let pr_error = filter_bank
             .validate_perfect_reconstruction(&test_signal)
             .expect("Operation failed");
-        assert!(pr_error < 0.5); // Should have reasonably low reconstruction error
+        assert!(pr_error < 1e-14, "{pr_error}");
     }
 
     #[test]

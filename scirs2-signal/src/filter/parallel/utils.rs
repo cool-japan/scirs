@@ -3,6 +3,7 @@
 //! This module provides helper functions and utilities used across
 //! the parallel filtering modules.
 
+use crate::convolve::correlate;
 use crate::error::{SignalError, SignalResult};
 use scirs2_core::random::{Rng, RngExt};
 
@@ -53,40 +54,16 @@ pub fn generate_test_signal(
 
     // Add noise if requested
     if noise_level > 0.0 {
+        let mut rng = scirs2_core::random::rng();
         for sample in signal.iter_mut() {
-            *sample += generate_gaussian_noise(noise_level);
+            // Box-Muller; 1 - u lies in (0, 1]
+            let radius = (-2.0 * (1.0 - rng.random::<f64>()).ln()).sqrt();
+            let angle = 2.0 * std::f64::consts::PI * rng.random::<f64>();
+            *sample += noise_level * radius * angle.cos();
         }
     }
 
     Ok(signal)
-}
-
-/// Generate white Gaussian noise sample
-fn generate_gaussian_noise(noise_level: f64) -> f64 {
-    // Box-Muller transform for Gaussian noise
-    use std::f64::consts::PI;
-
-    static mut HAVE_SPARE: bool = false;
-    static mut SPARE: f64 = 0.0;
-
-    unsafe {
-        if HAVE_SPARE {
-            HAVE_SPARE = false;
-            return SPARE;
-        }
-
-        HAVE_SPARE = true;
-
-        let mut rng = scirs2_core::random::rng();
-        let u = rng.random::<f64>();
-        let v = rng.random::<f64>();
-
-        let magnitude = noise_level * (-2.0_f64 * u.ln()).sqrt();
-        let angle = 2.0 * PI * v;
-
-        SPARE = magnitude * angle.cos();
-        magnitude * angle.sin()
-    }
 }
 
 /// Compute signal-to-noise ratio (SNR)
@@ -280,7 +257,8 @@ pub fn zero_pad_signal(signal: &[f64], target_length: usize, mode: &str) -> Sign
 ///
 /// # Returns
 ///
-/// * Cross-correlation result
+/// * Cross-correlation result, that of [`correlate`]: `sum_j x[k - (y.len() - 1) + j] y[j]` for the
+///   sample `k` of the mode "full"
 pub fn cross_correlation(x: &[f64], y: &[f64], mode: &str) -> SignalResult<Vec<f64>> {
     if x.is_empty() || y.is_empty() {
         return Err(SignalError::ValueError(
@@ -288,68 +266,7 @@ pub fn cross_correlation(x: &[f64], y: &[f64], mode: &str) -> SignalResult<Vec<f
         ));
     }
 
-    let m = x.len();
-    let n = y.len();
-
-    match mode {
-        "full" => {
-            let output_len = m + n - 1;
-            let mut result = vec![0.0; output_len];
-
-            for i in 0..output_len {
-                let mut sum = 0.0;
-                let start_j = i.saturating_sub(n - 1);
-                let end_j = (i + 1).min(m);
-
-                for j in start_j..end_j {
-                    let y_idx = i - j;
-                    sum += x[j] * y[y_idx];
-                }
-                result[i] = sum;
-            }
-            Ok(result)
-        }
-        "valid" => {
-            if n > m {
-                return Err(SignalError::ValueError(
-                    "In 'valid' mode, first signal must not be shorter than second".to_string(),
-                ));
-            }
-
-            let output_len = m - n + 1;
-            let mut result = vec![0.0; output_len];
-
-            for i in 0..output_len {
-                let mut sum = 0.0;
-                for j in 0..n {
-                    sum += x[i + j] * y[j];
-                }
-                result[i] = sum;
-            }
-            Ok(result)
-        }
-        "same" => {
-            let output_len = m;
-            let mut result = vec![0.0; output_len];
-            let offset = (n - 1) / 2;
-
-            for i in 0..output_len {
-                let mut sum = 0.0;
-                for j in 0..n {
-                    let x_idx = i + j;
-                    if x_idx >= offset && x_idx - offset < m {
-                        sum += x[x_idx - offset] * y[j];
-                    }
-                }
-                result[i] = sum;
-            }
-            Ok(result)
-        }
-        _ => Err(SignalError::ValueError(format!(
-            "Unknown correlation mode: {}",
-            mode
-        ))),
-    }
+    correlate(x, y, mode)
 }
 
 /// Find local maxima in a signal
@@ -357,32 +274,28 @@ pub fn cross_correlation(x: &[f64], y: &[f64], mode: &str) -> SignalResult<Vec<f
 /// # Arguments
 ///
 /// * `signal` - Input signal
-/// * `min_distance` - Minimum distance between peaks
+/// * `min_distance` - Minimum distance between peaks; of two that are closer, the higher one is kept
 /// * `threshold` - Minimum height threshold
 ///
 /// # Returns
 ///
 /// * Indices of detected peaks
 pub fn find_peaks(signal: &[f64], min_distance: usize, threshold: f64) -> Vec<usize> {
-    if signal.len() < 3 {
-        return Vec::new();
-    }
+    let mut candidates: Vec<usize> = (1..signal.len().saturating_sub(1))
+        .filter(|&i| {
+            signal[i] > signal[i - 1] && signal[i] > signal[i + 1] && signal[i] > threshold
+        })
+        .collect();
 
-    let mut peaks = Vec::new();
-
-    for i in 1..signal.len() - 1 {
-        if signal[i] > signal[i - 1] && signal[i] > signal[i + 1] && signal[i] > threshold {
-            // Check minimum distance constraint
-            let too_close = peaks
-                .iter()
-                .any(|&peak_idx| (i as isize - peak_idx as isize).abs() < min_distance as isize);
-
-            if !too_close {
-                peaks.push(i);
-            }
+    // From the highest peak down; a peak that is too close to a higher one is dropped
+    candidates.sort_by(|&i, &j| signal[j].total_cmp(&signal[i]));
+    let mut peaks: Vec<usize> = Vec::new();
+    for i in candidates {
+        if peaks.iter().all(|peak| peak.abs_diff(i) >= min_distance) {
+            peaks.push(i);
         }
     }
-
+    peaks.sort_unstable();
     peaks
 }
 
@@ -396,7 +309,7 @@ pub fn find_peaks(signal: &[f64], min_distance: usize, threshold: f64) -> Vec<us
 ///
 /// # Returns
 ///
-/// * Power spectral density estimate
+/// * Power spectral density estimate (one-sided, sampling rate 1, Hann window, no detrending)
 pub fn welch_psd_estimate(
     signal: &[f64],
     window_size: usize,
@@ -414,68 +327,24 @@ pub fn welch_psd_estimate(
         ));
     }
 
-    let step_size = ((1.0 - overlap_factor) * window_size as f64) as usize;
-    if step_size == 0 {
-        return Err(SignalError::ValueError(
-            "Step size cannot be zero".to_string(),
-        ));
-    }
-
-    let n_windows = (signal.len() - window_size) / step_size + 1;
-    if n_windows == 0 {
+    if signal.len() < window_size {
         return Err(SignalError::ValueError(
             "Signal too short for analysis".to_string(),
         ));
     }
 
-    // Initialize PSD accumulator
-    let mut psd = vec![0.0; window_size / 2 + 1];
-
-    // Process each window
-    for window_idx in 0..n_windows {
-        let start = window_idx * step_size;
-        let end = (start + window_size).min(signal.len());
-
-        if end - start < window_size {
-            break;
-        }
-
-        let window_data = &signal[start..end];
-
-        // Apply Hanning window
-        let windowed: Vec<f64> = window_data
-            .iter()
-            .enumerate()
-            .map(|(i, &x)| {
-                let w = 0.5
-                    * (1.0
-                        - (2.0 * std::f64::consts::PI * i as f64 / (window_size - 1) as f64).cos());
-                x * w
-            })
-            .collect();
-
-        // Compute FFT (simplified - in practice would use efficient FFT)
-        for k in 0..psd.len() {
-            let mut real = 0.0;
-            let mut imag = 0.0;
-
-            for (n, &x) in windowed.iter().enumerate() {
-                let angle = -2.0 * std::f64::consts::PI * k as f64 * n as f64 / window_size as f64;
-                real += x * angle.cos();
-                imag += x * angle.sin();
-            }
-
-            let magnitude_squared = real * real + imag * imag;
-            psd[k] += magnitude_squared;
-        }
-    }
-
-    // Normalize by number of windows
-    for p in psd.iter_mut() {
-        *p /= n_windows as f64;
-    }
-
-    Ok(psd)
+    let overlap = (overlap_factor * window_size as f64) as usize;
+    crate::spectral::welch(
+        signal,
+        Some(1.0),
+        Some("hann"),
+        Some(window_size),
+        Some(overlap),
+        None,
+        Some("none"),
+        Some("density"),
+    )
+    .map(|(_, density)| density)
 }
 
 #[cfg(test)]

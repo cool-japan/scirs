@@ -11,7 +11,9 @@
 //! - SIMD-accelerated filter operations
 //! - Memory-efficient streaming filters
 
+use crate::blocks::{convolve_range, sorted_windows, Edge};
 use crate::error::{SignalError, SignalResult};
+use crate::filter::application::{lfilter, zero_phase, Continuation};
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
 use scirs2_core::numeric::Complex64;
 use scirs2_core::parallel_ops::*;
@@ -66,13 +68,13 @@ pub enum FIRFilterMethod {
 pub struct ParallelIIRConfig {
     /// Minimum signal length to enable parallel processing
     pub parallel_threshold: usize,
-    /// Block size for block processing
+    /// Not used: a recursion cannot be split into blocks
     pub block_size: usize,
     /// Number of worker threads
     pub num_threads: Option<usize>,
     /// Use forward-backward filtering (zero phase)
     pub zero_phase: bool,
-    /// Padding mode for edge effects
+    /// Continuation of the signal at its ends for `zero_phase`
     pub pad_mode: PaddingMode,
 }
 
@@ -174,11 +176,8 @@ pub fn parallel_fir_filter(
     // Choose method based on configuration and sizes
     match config.method {
         FIRFilterMethod::Direct => {
-            if n < config.parallel_threshold {
-                direct_fir_filter(signal, coefficients)
-            } else {
-                parallel_direct_fir_filter(signal, coefficients)
-            }
+            let block = (n < config.parallel_threshold).then_some(n);
+            convolve_range(&signal.to_vec(), coefficients, 0..n, block).map(Array1::from_vec)
         }
         FIRFilterMethod::OverlapSave => {
             overlap_save_fir_filter(signal, coefficients, config.block_size)
@@ -188,63 +187,6 @@ pub fn parallel_fir_filter(
         }
         FIRFilterMethod::FFTBased => fft_fir_filter(signal, coefficients),
     }
-}
-
-/// Direct FIR filtering (sequential)
-fn direct_fir_filter(signal: &Array1<f64>, coefficients: &[f64]) -> SignalResult<Array1<f64>> {
-    let n = signal.len();
-    let m = coefficients.len();
-    let mut output = Array1::zeros(n);
-
-    for i in 0..n {
-        let mut sum = 0.0;
-        for (j, &coeff) in coefficients.iter().enumerate() {
-            if i >= j {
-                sum += coeff * signal[i - j];
-            }
-        }
-        output[i] = sum;
-    }
-
-    Ok(output)
-}
-
-/// Parallel direct FIR filtering
-#[cfg(feature = "parallel")]
-fn parallel_direct_fir_filter(
-    signal: &Array1<f64>,
-    coefficients: &[f64],
-) -> SignalResult<Array1<f64>> {
-    let n = signal.len();
-    let m = coefficients.len();
-
-    let signal_vec: Vec<f64> = signal.to_vec();
-    let coeff_vec: Vec<f64> = coefficients.to_vec();
-
-    let indices: Vec<usize> = (0..n).collect();
-
-    let output_vec: Vec<f64> = indices
-        .par_iter()
-        .map(|&i| {
-            let mut sum = 0.0;
-            for (j, &coeff) in coeff_vec.iter().enumerate() {
-                if i >= j {
-                    sum += coeff * signal_vec[i - j];
-                }
-            }
-            sum
-        })
-        .collect();
-
-    Ok(Array1::from_vec(output_vec))
-}
-
-#[cfg(not(feature = "parallel"))]
-fn parallel_direct_fir_filter(
-    signal: &Array1<f64>,
-    coefficients: &[f64],
-) -> SignalResult<Array1<f64>> {
-    direct_fir_filter(signal, coefficients)
 }
 
 /// Overlap-save FIR filtering
@@ -434,10 +376,11 @@ fn fft_fir_filter(signal: &Array1<f64>, coefficients: &[f64]) -> SignalResult<Ar
 
 /// Parallel IIR filter with block processing
 ///
-/// IIR filters are inherently sequential, but can be parallelized by:
-/// 1. Processing multiple signals in parallel
-/// 2. Using block processing with state propagation
-/// 3. Applying zero-phase filtering (forward-backward)
+/// Each output of an IIR filter depends on all outputs before it, therefore one signal is filtered
+/// sequentially; [`batch_iir_filter`] filters several signals in parallel. The result is that of
+/// [`lfilter`](crate::filter::lfilter) or, with `zero_phase`, of a filter that runs forward and
+/// backward over the signal with the continuation `pad_mode` at both ends. (The continuation of
+/// [`filtfilt`](crate::filter::filtfilt) is an odd reflection; `PaddingMode` does not have it.)
 ///
 /// # Arguments
 ///
@@ -473,142 +416,17 @@ pub fn parallel_iir_filter(
         ));
     }
 
-    // Apply padding if needed
-    let padded_signal = apply_padding(signal, a.len().max(b.len()), config.pad_mode)?;
-
-    // Apply IIR filter
-    let filtered = if config.zero_phase {
-        // Forward-backward filtering
-        let forward = iir_filter_direct(&padded_signal, b, a)?;
-        let mut backward_input = forward.to_vec();
-        backward_input.reverse();
-        let backward = iir_filter_direct(&Array1::from_vec(backward_input), b, a)?;
-        let mut result = backward.to_vec();
-        result.reverse();
-        Array1::from_vec(result)
-    } else {
-        iir_filter_direct(&padded_signal, b, a)?
+    let x = signal.to_vec();
+    if !config.zero_phase {
+        return lfilter(b, a, &x).map(Array1::from_vec);
+    }
+    let continuation = match config.pad_mode {
+        PaddingMode::Zero => Continuation::Zero,
+        PaddingMode::Reflect => Continuation::Even,
+        PaddingMode::Edge => Continuation::Constant,
+        PaddingMode::Symmetric => Continuation::Symmetric,
     };
-
-    // Remove padding
-    let pad_len = padded_signal.len() - n;
-    let output = if pad_len > 0 {
-        filtered
-            .slice(scirs2_core::ndarray::s![pad_len..pad_len + n])
-            .to_owned()
-    } else {
-        filtered
-    };
-
-    Ok(output)
-}
-
-/// Direct IIR filtering (sequential)
-fn iir_filter_direct(signal: &Array1<f64>, b: &[f64], a: &[f64]) -> SignalResult<Array1<f64>> {
-    let n = signal.len();
-    let nb = b.len();
-    let na = a.len();
-
-    // Normalize by a[0]
-    let a0 = a[0];
-    let b_norm: Vec<f64> = b.iter().map(|&x| x / a0).collect();
-    let a_norm: Vec<f64> = a.iter().map(|&x| x / a0).collect();
-
-    let mut output = Array1::zeros(n);
-    let mut x_history = vec![0.0; nb];
-    let mut y_history = vec![0.0; na];
-
-    for i in 0..n {
-        // Shift histories
-        for j in (1..nb).rev() {
-            x_history[j] = x_history[j - 1];
-        }
-        x_history[0] = signal[i];
-
-        // Compute output
-        let mut y = 0.0;
-
-        // FIR part (b coefficients)
-        for (j, &coeff) in b_norm.iter().enumerate() {
-            y += coeff * x_history[j];
-        }
-
-        // IIR part (a coefficients, excluding a[0])
-        for j in 1..na {
-            y -= a_norm[j] * y_history[j - 1];
-        }
-
-        // Shift y history
-        for j in (1..na).rev() {
-            y_history[j] = y_history[j - 1];
-        }
-        if na > 0 {
-            y_history[0] = y;
-        }
-
-        output[i] = y;
-    }
-
-    Ok(output)
-}
-
-/// Apply padding to signal for edge handling
-fn apply_padding(
-    signal: &Array1<f64>,
-    pad_length: usize,
-    mode: PaddingMode,
-) -> SignalResult<Array1<f64>> {
-    let n = signal.len();
-    let total_len = n + 2 * pad_length;
-    let mut padded = Array1::zeros(total_len);
-
-    // Copy original signal
-    for i in 0..n {
-        padded[pad_length + i] = signal[i];
-    }
-
-    match mode {
-        PaddingMode::Zero => {
-            // Already zeros
-        }
-        PaddingMode::Reflect => {
-            // Reflect at boundaries (excluding boundary)
-            for i in 0..pad_length {
-                let idx = pad_length - 1 - i;
-                if idx + 1 < n {
-                    padded[i] = signal[idx + 1];
-                }
-                let idx = n - 2 - i;
-                if idx < n {
-                    padded[pad_length + n + i] = signal[n - 2 - i];
-                }
-            }
-        }
-        PaddingMode::Edge => {
-            // Extend edge values
-            let first = signal[0];
-            let last = signal[n - 1];
-            for i in 0..pad_length {
-                padded[i] = first;
-                padded[pad_length + n + i] = last;
-            }
-        }
-        PaddingMode::Symmetric => {
-            // Symmetric reflection (including boundary)
-            for i in 0..pad_length {
-                let idx = pad_length - i;
-                if idx < n {
-                    padded[i] = signal[idx];
-                }
-                let idx = n - 1 - i;
-                if idx < n {
-                    padded[pad_length + n + i] = signal[idx];
-                }
-            }
-        }
-    }
-
-    Ok(padded)
+    zero_phase(b, a, &x, continuation, None).map(Array1::from_vec)
 }
 
 // ============================================================================
@@ -780,82 +598,32 @@ pub fn parallel_moving_average(
 /// # Arguments
 ///
 /// * `signal` - Input signal
-/// * `window_size` - Median filter window size (should be odd)
+/// * `window_size` - Median filter window size (should be odd; the median of an even number of
+///   samples is the mean of the two in the middle)
 ///
 /// # Returns
 ///
-/// Median filtered signal
-#[cfg(feature = "parallel")]
+/// Median filtered signal; at the ends, the signal is continued by its reflection (`c b a | a b c`),
+/// as by [`median_filter_1d`](crate::median::median_filter_1d) and `scipy.ndimage.median_filter`
 pub fn parallel_median_filter(
     signal: &Array1<f64>,
     window_size: usize,
 ) -> SignalResult<Array1<f64>> {
-    let n = signal.len();
-
-    if window_size == 0 {
-        return Err(SignalError::ValueError(
-            "Window size must be positive".to_string(),
-        ));
-    }
-
-    let half_window = window_size / 2;
-    let signal_vec: Vec<f64> = signal.to_vec();
-    let indices: Vec<usize> = (0..n).collect();
-
-    let output_vec: Vec<f64> = indices
-        .par_iter()
-        .map(|&i| {
-            let start = i.saturating_sub(half_window);
-            let end = (i + half_window + 1).min(n);
-
-            let mut window_values: Vec<f64> = signal_vec[start..end].to_vec();
-            window_values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-            let len = window_values.len();
-            if len % 2 == 0 {
-                (window_values[len / 2 - 1] + window_values[len / 2]) / 2.0
+    let middle = window_size / 2;
+    sorted_windows(
+        &signal.to_vec(),
+        window_size,
+        Edge::Reflect,
+        None,
+        |window| {
+            if window_size % 2 == 0 {
+                0.5 * (window[middle - 1] + window[middle])
             } else {
-                window_values[len / 2]
+                window[middle]
             }
-        })
-        .collect();
-
-    Ok(Array1::from_vec(output_vec))
-}
-
-#[cfg(not(feature = "parallel"))]
-pub fn parallel_median_filter(
-    signal: &Array1<f64>,
-    window_size: usize,
-) -> SignalResult<Array1<f64>> {
-    let n = signal.len();
-
-    if window_size == 0 {
-        return Err(SignalError::ValueError(
-            "Window size must be positive".to_string(),
-        ));
-    }
-
-    let half_window = window_size / 2;
-    let mut output = Array1::zeros(n);
-
-    for i in 0..n {
-        let start = i.saturating_sub(half_window);
-        let end = (i + half_window + 1).min(n);
-
-        let mut window_values: Vec<f64> =
-            signal.slice(scirs2_core::ndarray::s![start..end]).to_vec();
-        window_values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-        let len = window_values.len();
-        output[i] = if len % 2 == 0 {
-            (window_values[len / 2 - 1] + window_values[len / 2]) / 2.0
-        } else {
-            window_values[len / 2]
-        };
-    }
-
-    Ok(output)
+        },
+    )
+    .map(Array1::from_vec)
 }
 
 /// Parallel Savitzky-Golay filter

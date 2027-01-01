@@ -3,6 +3,7 @@
 // This module provides functions for convolution, correlation, and deconvolution
 // of signals.
 
+use crate::blocks::{convolution_row, convolve_range, mode_range};
 use crate::error::{SignalError, SignalResult};
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
 use scirs2_core::numeric::Complex64;
@@ -63,42 +64,12 @@ where
         })
         .collect::<SignalResult<Vec<_>>>()?;
 
-    // Direct implementation of convolution
-    let n_a = a_f64.len();
-    let n_v = v_f64.len();
-    let n_result = n_a + n_v - 1;
-    let mut result = vec![0.0; n_result];
-
-    // Compute full convolution
-    for i in 0..n_result {
-        for j in 0..n_v {
-            if i >= j && i - j < n_a {
-                result[i] += a_f64[i - j] * v_f64[j];
-            }
-        }
+    if a_f64.is_empty() || v_f64.is_empty() {
+        return Ok(Vec::new());
     }
-
-    // Handle different modes
-    match mode {
-        "full" => Ok(result),
-        "same" => {
-            let start_idx = (n_v - 1) / 2;
-            let end_idx = start_idx + n_a;
-            Ok(result[start_idx..end_idx].to_vec())
-        }
-        "valid" => {
-            if n_v > n_a {
-                return Err(SignalError::ValueError(
-                    "In 'valid' mode, second input must not be larger than first input".to_string(),
-                ));
-            }
-
-            let start_idx = n_v - 1;
-            let end_idx = n_result - (n_v - 1);
-            Ok(result[start_idx..end_idx].to_vec())
-        }
-        _ => Err(SignalError::ValueError(format!("Unknown mode: {}", mode))),
-    }
+    let range = mode_range(a_f64.len(), v_f64.len(), mode)?;
+    let length = range.len();
+    convolve_range(&a_f64, &v_f64, range, Some(length))
 }
 
 /// Ultra-optimized SIMD convolution using scirs2-core's enhanced SIMD operations
@@ -513,105 +484,21 @@ fn next_power_of_two(n: usize) -> usize {
 ///
 /// # Returns
 ///
-/// * 2D convolution result
+/// * 2D convolution result; `same` is the centre of `full` with the shape of `a`, as in
+///   `scipy.signal.convolve2d` with `boundary="fill"`
 #[allow(dead_code)]
 pub fn convolve2d(
     a: &scirs2_core::ndarray::Array2<f64>,
     v: &scirs2_core::ndarray::Array2<f64>,
     mode: &str,
 ) -> SignalResult<scirs2_core::ndarray::Array2<f64>> {
-    let (n_rows_a, n_cols_a) = a.dim();
-    let (n_rows_v, n_cols_v) = v.dim();
-
-    let (n_rows_out, n_cols_out) = match mode {
-        "full" => (n_rows_a + n_rows_v - 1, n_cols_a + n_cols_v - 1),
-        "same" => (n_rows_a, n_cols_a),
-        "valid" => {
-            if n_rows_a < n_rows_v || n_cols_a < n_cols_v {
-                return Err(SignalError::ValueError(
-                    "Cannot use 'valid' mode when first array is smaller than second array"
-                        .to_string(),
-                ));
-            }
-            (n_rows_a - n_rows_v + 1, n_cols_a - n_cols_v + 1)
-        }
-        _ => return Err(SignalError::ValueError(format!("Unknown mode: {}", mode))),
-    };
-
-    let mut result = Array2::<f64>::zeros((n_rows_out, n_cols_out));
-
-    // Perform the convolution
-    match mode {
-        "full" => {
-            for i in 0..n_rows_out {
-                for j in 0..n_cols_out {
-                    let mut sum = 0.0;
-
-                    for k in 0..n_rows_v {
-                        for l in 0..n_cols_v {
-                            let row_a = i as isize - k as isize;
-                            let col_a = j as isize - l as isize;
-
-                            if row_a >= 0
-                                && row_a < n_rows_a as isize
-                                && col_a >= 0
-                                && col_a < n_cols_a as isize
-                            {
-                                sum += a[[row_a as usize, col_a as usize]] * v[[k, l]];
-                            }
-                        }
-                    }
-
-                    result[[i, j]] = sum;
-                }
-            }
-        }
-        "same" => {
-            let pad_rows = n_rows_v / 2;
-            let pad_cols = n_cols_v / 2;
-
-            for i in 0..n_rows_a {
-                for j in 0..n_cols_a {
-                    let mut sum = 0.0;
-
-                    for k in 0..n_rows_v {
-                        for l in 0..n_cols_v {
-                            let row_a = i as isize + k as isize - pad_rows as isize;
-                            let col_a = j as isize + l as isize - pad_cols as isize;
-
-                            if row_a >= 0
-                                && row_a < n_rows_a as isize
-                                && col_a >= 0
-                                && col_a < n_cols_a as isize
-                            {
-                                sum += a[[row_a as usize, col_a as usize]] * v[[k, l]];
-                            }
-                        }
-                    }
-
-                    result[[i, j]] = sum;
-                }
-            }
-        }
-        "valid" => {
-            for i in 0..n_rows_out {
-                for j in 0..n_cols_out {
-                    let mut sum = 0.0;
-
-                    for k in 0..n_rows_v {
-                        for l in 0..n_cols_v {
-                            sum += a[[i + k, j + l]] * v[[k, l]];
-                        }
-                    }
-
-                    result[[i, j]] = sum;
-                }
-            }
-        }
-        _ => return Err(SignalError::ValueError(format!("Unknown mode: {}", mode))),
-    }
-
-    Ok(result)
+    let rows = mode_range(a.nrows(), v.nrows(), mode)?;
+    let columns = mode_range(a.ncols(), v.ncols(), mode)?;
+    let shape = (rows.len(), columns.len());
+    let values: Vec<f64> = rows
+        .flat_map(|row| convolution_row(a.view(), v.view(), row, columns.clone()))
+        .collect();
+    Array2::from_shape_vec(shape, values).map_err(|e| SignalError::DimensionMismatch(e.to_string()))
 }
 
 #[cfg(test)]

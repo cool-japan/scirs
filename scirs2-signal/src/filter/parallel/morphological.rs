@@ -4,36 +4,14 @@
 //! including erosion, dilation, opening, and closing for shape-based filtering.
 
 use super::types::MorphologicalOperation;
+use crate::blocks::map_blocks;
 use crate::error::{SignalError, SignalResult};
-use scirs2_core::parallel_ops::*;
-
-/// Helper for parallel operations (temporary replacement)
-fn par_iter_with_setup<I, IT, S, F, R, RF, E>(
-    items: I,
-    _setup: S,
-    map_fn: F,
-    reduce_fn: RF,
-) -> Result<Vec<R>, E>
-where
-    I: IntoIterator<Item = IT>,
-    IT: Copy,
-    S: Fn(),
-    F: Fn((), IT) -> Result<R, E>,
-    RF: Fn(&mut Vec<R>, Result<R, E>) -> Result<(), E>,
-    E: std::fmt::Debug,
-{
-    let mut results = Vec::new();
-    for item in items {
-        let result = map_fn((), item);
-        reduce_fn(&mut results, result)?;
-    }
-    Ok(results)
-}
 
 /// Parallel morphological filtering operations
 ///
 /// Applies morphological operations (erosion, dilation, opening, closing)
-/// in parallel for efficient shape-based filtering.
+/// in parallel for efficient shape-based filtering. The structuring element is flat: its positive
+/// values mark the samples that belong to it. Samples beyond the ends of the signal are left out.
 ///
 /// # Arguments
 ///
@@ -51,74 +29,24 @@ pub fn parallel_morphological_filter(
     operation: MorphologicalOperation,
     chunk_size: Option<usize>,
 ) -> SignalResult<Vec<f64>> {
-    let n = signal.len();
-    let se_len = structuring_element.len();
-    let half_se = se_len / 2;
-    let chunk = chunk_size.unwrap_or(1024.min((n / num_cpus::get()).max(n / 4).max(1)));
-    let overlap = half_se;
-
-    // Process signal in overlapping chunks (safe arithmetic to prevent overflow)
-    let effective_chunk = chunk.saturating_sub(overlap).max(1); // Ensure at least size 1
-    let n_chunks = n.div_ceil(effective_chunk);
-
-    let results = par_iter_with_setup(
-        0..n_chunks,
-        || {},
-        |_, i| {
-            let start = i * effective_chunk;
-            let end = (start + chunk).min(n);
-            let chunk_start = start.saturating_sub(overlap);
-            let chunk_end = (end + overlap).min(n);
-
-            // Extract chunk with padding
-            let chunk_data = &signal[chunk_start..chunk_end];
-            let mut chunk_result = Vec::with_capacity(end - start);
-
-            // Apply morphological operation to chunk
-            for j in 0..(end - start) {
-                let global_idx = start + j;
-                let local_idx = global_idx - chunk_start;
-
-                let result_val = match operation {
-                    MorphologicalOperation::Erosion => {
-                        apply_erosion(chunk_data, local_idx, structuring_element, se_len)
-                    }
-                    MorphologicalOperation::Dilation => {
-                        apply_dilation(chunk_data, local_idx, structuring_element, se_len)
-                    }
-                    MorphologicalOperation::Opening => {
-                        // Opening = erosion followed by dilation
-                        let eroded =
-                            apply_erosion(chunk_data, local_idx, structuring_element, se_len);
-                        apply_dilation(&[eroded], 0, structuring_element, se_len)
-                    }
-                    MorphologicalOperation::Closing => {
-                        // Closing = dilation followed by erosion
-                        let dilated =
-                            apply_dilation(chunk_data, local_idx, structuring_element, se_len);
-                        apply_erosion(&[dilated], 0, structuring_element, se_len)
-                    }
-                };
-
-                chunk_result.push(result_val);
-            }
-
-            Ok(chunk_result)
-        },
-        |results, result: SignalResult<Vec<f64>>| {
-            results.push(result?);
-            Ok(())
-        },
-    )?;
-
-    // Concatenate results
-    let mut output = Vec::with_capacity(n);
-    for chunk_result in results {
-        output.extend(chunk_result);
+    let size = structuring_element.len();
+    if !structuring_element.iter().any(|value| *value > 0.0) {
+        return Err(SignalError::ValueError(
+            "The structuring element needs a positive value".to_string(),
+        ));
     }
-    output.truncate(n);
 
-    Ok(output)
+    let apply = |x: &[f64], at: fn(&[f64], usize, &[f64], usize) -> f64| {
+        map_blocks(x.len(), chunk_size, |part| {
+            Ok(part.map(|i| at(x, i, structuring_element, size)).collect())
+        })
+    };
+    match operation {
+        MorphologicalOperation::Erosion => apply(signal, apply_erosion),
+        MorphologicalOperation::Dilation => apply(signal, apply_dilation),
+        MorphologicalOperation::Opening => apply(&apply(signal, apply_erosion)?, apply_dilation),
+        MorphologicalOperation::Closing => apply(&apply(signal, apply_dilation)?, apply_erosion),
+    }
 }
 
 /// Apply erosion operation at a specific index
@@ -143,23 +71,23 @@ pub(crate) fn apply_erosion(signal: &[f64], idx: usize, se: &[f64], selen: usize
 }
 
 /// Apply dilation operation at a specific index
+///
+/// The structuring element is reflected: sample `j` of the signal counts for `idx` if `idx` lies in
+/// the window that [`apply_erosion`] uses for `j`. Only so are openings and closings idempotent for
+/// structuring elements that are not symmetric.
 pub(crate) fn apply_dilation(signal: &[f64], idx: usize, se: &[f64], selen: usize) -> f64 {
     let half_se = selen / 2;
-    let mut max_val = f64::NEG_INFINITY;
+    let largest = se
+        .iter()
+        .enumerate()
+        .filter(|(_, value)| **value > 0.0)
+        .filter_map(|(k, _)| signal.get((idx + half_se).checked_sub(k)?))
+        .fold(f64::NEG_INFINITY, |max, value| max.max(*value));
 
-    for (k, &se_val) in se.iter().enumerate() {
-        if se_val > 0.0 {
-            let sig_idx = idx + k;
-            if sig_idx >= half_se && sig_idx - half_se < signal.len() {
-                max_val = max_val.max(signal[sig_idx - half_se]);
-            }
-        }
-    }
-
-    if max_val == f64::NEG_INFINITY {
+    if largest == f64::NEG_INFINITY {
         0.0
     } else {
-        max_val
+        largest
     }
 }
 
@@ -192,6 +120,16 @@ pub fn parallel_morphological_reconstruction(
         ));
     }
 
+    // The marker grows (or shrinks) by the elementary operation; an opening or a closing would not
+    // spread it at all
+    let operation = match operation {
+        MorphologicalOperation::Dilation | MorphologicalOperation::Closing => {
+            MorphologicalOperation::Dilation
+        }
+        MorphologicalOperation::Erosion | MorphologicalOperation::Opening => {
+            MorphologicalOperation::Erosion
+        }
+    };
     let mut current = marker.to_vec();
     let mut previous;
 
@@ -312,26 +250,10 @@ pub fn parallel_morphological_gradient(
     signal: &[f64],
     structuring_element: &[f64],
 ) -> SignalResult<Vec<f64>> {
-    // Compute dilation and erosion in parallel
-    let operations = [
-        MorphologicalOperation::Dilation,
-        MorphologicalOperation::Erosion,
-    ];
-
-    let results: Vec<Vec<f64>> = par_iter_with_setup(
-        operations.iter().enumerate(),
-        || {},
-        |_, (_idx, &operation)| {
-            parallel_morphological_filter(signal, structuring_element, operation, None)
-        },
-        |results, result: SignalResult<Vec<f64>>| {
-            results.push(result?);
-            Ok(())
-        },
-    )?;
-
-    let dilated = &results[0];
-    let eroded = &results[1];
+    let filter =
+        |operation| parallel_morphological_filter(signal, structuring_element, operation, None);
+    let dilated = filter(MorphologicalOperation::Dilation)?;
+    let eroded = filter(MorphologicalOperation::Erosion)?;
 
     // Compute gradient = dilation - erosion
     let gradient: Vec<f64> = dilated

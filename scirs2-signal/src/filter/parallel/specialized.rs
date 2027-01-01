@@ -4,39 +4,15 @@
 //! including CIC filters, minimum phase conversion, group delay calculation,
 //! and matched filtering.
 
+use crate::blocks::{convolution_at, convolve_range, map_blocks};
 use crate::error::{SignalError, SignalResult};
-use scirs2_core::numeric::Complex64;
-use scirs2_core::parallel_ops::*;
-use std::f64::consts::PI;
-
-/// Helper for parallel operations (temporary replacement)
-fn par_iter_with_setup<I, IT, S, F, R, RF, E>(
-    items: I,
-    _setup: S,
-    map_fn: F,
-    reduce_fn: RF,
-) -> Result<Vec<R>, E>
-where
-    I: IntoIterator<Item = IT>,
-    IT: Copy,
-    S: Fn(),
-    F: Fn((), IT) -> Result<R, E>,
-    RF: Fn(&mut Vec<R>, Result<R, E>) -> Result<(), E>,
-    E: std::fmt::Debug,
-{
-    let mut results = Vec::new();
-    for item in items {
-        let result = map_fn((), item);
-        reduce_fn(&mut results, result)?;
-    }
-    Ok(results)
-}
+use crate::filter::application::group_delay;
 
 /// Parallel cascaded integrator-comb (CIC) filter
 ///
 /// Implements a CIC filter with parallel processing for efficient
 /// decimation filtering. CIC filters are particularly useful for
-/// high decimation ratios in digital down-conversion.
+/// high decimation ratios in digital down-conversion. The combs delay by one output sample.
 ///
 /// # Arguments
 ///
@@ -47,7 +23,8 @@ where
 ///
 /// # Returns
 ///
-/// * CIC filtered and decimated signal
+/// * CIC filtered and decimated signal; as usual for this filter, its gain is
+///   `decimation_factor` to the power of `num_stages`
 pub fn parallel_cic_filter(
     signal: &[f64],
     decimation_factor: usize,
@@ -60,97 +37,28 @@ pub fn parallel_cic_filter(
         ));
     }
 
-    let n = signal.len();
-    let chunk = chunk_size.unwrap_or(2048.min(n / num_cpus::get()));
-
-    // Process signal in chunks for integrator stages
-    let mut integrator_output = signal.to_vec();
-
-    // Apply integrator stages in parallel chunks
+    // N integrators, the decimation by R and N combs with a delay of one output sample are the filter
+    // (1 + z^-1 + ... + z^-(R - 1))^N and the decimation. This form has no sums that grow with the
+    // length of the signal.
+    let boxcar = vec![1.0; decimation_factor];
+    let mut coefficients = vec![1.0];
     for _ in 0..num_stages {
-        let chunk_results: Vec<Vec<f64>> = par_iter_with_setup(
-            (0..n).step_by(chunk).enumerate(),
-            || {},
-            |_, (chunk_idx, start)| {
-                let end = (start + chunk).min(n);
-                let mut chunk_result = vec![0.0; end - start];
-                let mut accumulator = if chunk_idx == 0 {
-                    0.0
-                } else {
-                    integrator_output[start - 1]
-                };
-
-                for (i, &val) in integrator_output[start..end].iter().enumerate() {
-                    accumulator += val;
-                    chunk_result[i] = accumulator;
-                }
-
-                Ok(chunk_result)
-            },
-            |results, chunk_result: Result<Vec<f64>, SignalError>| {
-                results.push(chunk_result?);
-                Ok(())
-            },
+        coefficients = convolve_range(
+            &coefficients,
+            &boxcar,
+            0..coefficients.len() + decimation_factor - 1,
+            None,
         )?;
-
-        // Reassemble integrator output
-        integrator_output.clear();
-        for chunk_result in chunk_results {
-            integrator_output.extend(chunk_result);
-        }
     }
-
-    // Decimate
-    let decimated: Vec<f64> = integrator_output
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, val)| {
-            if i % decimation_factor == 0 {
-                Some(val)
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    // Apply comb stages in parallel
-    let mut comb_output = decimated;
-
-    for _ in 0..num_stages {
-        let comb_chunk_size = chunk.min(comb_output.len() / num_cpus::get().max(1));
-        let comb_results: Vec<Vec<f64>> = par_iter_with_setup(
-            (0..comb_output.len()).step_by(comb_chunk_size).enumerate(),
-            || {},
-            |_, (_chunk_idx, start)| {
-                let end = (start + comb_chunk_size).min(comb_output.len());
-                let mut chunk_result = vec![0.0; end - start];
-
-                for (i, &val) in comb_output[start..end].iter().enumerate() {
-                    let global_idx = start + i;
-                    let delayed_val = if global_idx >= decimation_factor {
-                        comb_output[global_idx - decimation_factor]
-                    } else {
-                        0.0
-                    };
-                    chunk_result[i] = val - delayed_val;
-                }
-
-                Ok(chunk_result)
-            },
-            |results, chunk_result: Result<Vec<f64>, SignalError>| {
-                results.push(chunk_result?);
-                Ok(())
-            },
-        )?;
-
-        // Reassemble comb output
-        comb_output.clear();
-        for chunk_result in comb_results {
-            comb_output.extend(chunk_result);
-        }
-    }
-
-    Ok(comb_output)
+    map_blocks(
+        signal.len().div_ceil(decimation_factor),
+        chunk_size,
+        |part| {
+            Ok(part
+                .map(|i| convolution_at(signal, &coefficients, i * decimation_factor))
+                .collect())
+        },
+    )
 }
 
 /// Parallel implementation of minimum phase conversion
@@ -181,38 +89,16 @@ pub fn parallel_group_delay(
         ));
     }
 
-    let n = w.len();
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-
-    // For small arrays, use sequential processing
-    if n < 100 {
-        return sequential_group_delay(b, a, w);
-    }
-
-    let effective_chunk_size = chunk_size.unwrap_or_else(|| (n / num_cpus::get()).max(10));
-
-    let w_chunks: Vec<_> = w.chunks(effective_chunk_size).collect();
-
-    let delay_chunks: Vec<Vec<f64>> = parallel_map(&w_chunks, |freq_chunk| {
-        let mut delays = Vec::with_capacity(freq_chunk.len());
-        for &frequency in *freq_chunk {
-            let delay = compute_group_delay_at_frequency(b, a, frequency)?;
-            delays.push(delay);
-        }
-        Ok(delays)
-    })
-    .into_iter()
-    .collect::<Result<Vec<_>, SignalError>>()?;
-
-    Ok(delay_chunks.into_iter().flatten().collect())
+    map_blocks(w.len(), chunk_size, |part| group_delay(b, a, &w[part]))
 }
 
 /// Parallel matched filter implementation
 ///
 /// Creates a matched filter for the given template with parallel processing
 /// for correlation computation.
+///
+/// Output `i` is the scalar product of the template with the signal from sample `i` on, divided by the
+/// norm of the template if `normalize` is set.
 pub fn parallel_matched_filter(
     template: &[f64],
     signal: &[f64],
@@ -234,41 +120,24 @@ pub fn parallel_matched_filter(
         ));
     }
 
-    // For small signals, use sequential processing
-    if signal_len < 1000 {
-        return sequential_matched_filter(template, signal, normalize);
-    }
-
-    let effective_chunk_size =
-        chunk_size.unwrap_or_else(|| (signal_len / num_cpus::get()).max(template_len * 2));
-
-    // Create overlapping chunks for matched filtering
-    let overlap_size = template_len - 1;
-    let chunks: Vec<_> = signal
-        .windows(effective_chunk_size + overlap_size)
-        .step_by(effective_chunk_size)
-        .collect();
-
-    let result_chunks: Vec<Vec<f64>> = parallel_map(&chunks, |chunk| {
-        compute_matched_filter_chunk(template, chunk, normalize)
+    let energy: f64 = template.iter().map(|x| x * x).sum();
+    let scale = if !normalize {
+        1.0
+    } else if energy > 0.0 {
+        energy.sqrt().recip()
+    } else {
+        return Err(SignalError::ValueError(
+            "A template of zeros cannot be normalized".to_string(),
+        ));
+    };
+    map_blocks(signal_len - template_len + 1, chunk_size, |part| {
+        Ok(part
+            .map(|i| {
+                let products = template.iter().zip(&signal[i..]).map(|(t, x)| t * x);
+                products.sum::<f64>() * scale
+            })
+            .collect())
     })
-    .into_iter()
-    .collect::<Result<Vec<_>, SignalError>>()?;
-
-    // Combine results
-    let mut result = Vec::new();
-    for (i, chunk_result) in result_chunks.iter().enumerate() {
-        if i == 0 {
-            result.extend_from_slice(chunk_result);
-        } else {
-            // Skip overlap region
-            result.extend_from_slice(&chunk_result[overlap_size..]);
-        }
-    }
-
-    // Adjust final size
-    result.truncate(signal_len - template_len + 1);
-    Ok(result)
 }
 
 /// Parallel Wiener filter implementation
@@ -276,12 +145,17 @@ pub fn parallel_matched_filter(
 /// Implements Wiener filtering for noise reduction using parallel processing.
 /// Wiener filter minimizes mean square error between desired and actual output.
 ///
+/// The two powers are all that is known here: signal and noise are taken as white. The samples beside
+/// the current one then hold no information about it, and the best filter of every length is the
+/// factor `signal_power / (signal_power + noise_power)`. For a signal with correlated samples use
+/// [`crate::wiener`].
+///
 /// # Arguments
 ///
 /// * `signal` - Input noisy signal
 /// * `noise_power` - Estimated noise power
 /// * `signal_power` - Estimated signal power
-/// * `filter_length` - Length of the Wiener filter
+/// * `filter_length` - Length of the Wiener filter; all its coefficients but the first are 0
 /// * `chunk_size` - Size of chunks for parallel processing
 ///
 /// # Returns
@@ -306,124 +180,10 @@ pub fn parallel_wiener_filter(
         ));
     }
 
-    let n = signal.len();
-    let chunk = chunk_size.unwrap_or((n / num_cpus::get()).max(filter_length * 2));
-
-    // Compute Wiener filter coefficients
-    let snr = signal_power / noise_power;
-    let wiener_gain = snr / (1.0 + snr);
-
-    // Simple Wiener filter implementation
-    // In practice, this would involve autocorrelation estimation and matrix inversion
-    let mut wiener_coeffs = vec![0.0; filter_length];
-    wiener_coeffs[0] = wiener_gain; // Simplified: just a gain at zero lag
-
-    // Apply Wiener filter using convolution
-    let chunks: Vec<_> = signal.chunks(chunk).collect();
-
-    let filtered_chunks: Vec<Vec<f64>> = parallel_map(&chunks, |chunk| {
-        let mut filtered_chunk = Vec::with_capacity(chunk.len());
-
-        for i in 0..chunk.len() {
-            let mut output = 0.0;
-            for (j, &coeff) in wiener_coeffs.iter().enumerate() {
-                if i >= j {
-                    output += coeff * chunk[i - j];
-                }
-            }
-            filtered_chunk.push(output);
-        }
-
-        Ok(filtered_chunk)
+    let gain = signal_power / (signal_power + noise_power);
+    map_blocks(signal.len(), chunk_size, |part| {
+        Ok(signal[part].iter().map(|x| gain * x).collect())
     })
-    .into_iter()
-    .collect::<Result<Vec<_>, SignalError>>()?;
-
-    // Concatenate results
-    let filtered: Vec<f64> = filtered_chunks.into_iter().flatten().collect();
-    Ok(filtered)
-}
-
-// Helper functions for parallel implementations
-
-fn sequential_group_delay(b: &[f64], a: &[f64], w: &[f64]) -> SignalResult<Vec<f64>> {
-    let mut delays = Vec::with_capacity(w.len());
-
-    for &frequency in w {
-        let delay = compute_group_delay_at_frequency(b, a, frequency)?;
-        delays.push(delay);
-    }
-
-    Ok(delays)
-}
-
-fn compute_group_delay_at_frequency(b: &[f64], a: &[f64], w: f64) -> SignalResult<f64> {
-    // Compute group delay using derivative of phase
-    let exp_jw = Complex64::new(0.0, -w).exp();
-
-    // Evaluate numerator and denominator
-    let mut num = Complex64::new(0.0, 0.0);
-    let mut den = Complex64::new(0.0, 0.0);
-    let mut num_deriv = Complex64::new(0.0, 0.0);
-    let mut den_deriv = Complex64::new(0.0, 0.0);
-
-    for (k, &bk) in b.iter().enumerate() {
-        let exp_term = exp_jw.powi(k as i32);
-        num += bk * exp_term;
-        num_deriv += bk * Complex64::new(0.0, -(k as f64)) * exp_term;
-    }
-
-    for (k, &ak) in a.iter().enumerate() {
-        let exp_term = exp_jw.powi(k as i32);
-        den += ak * exp_term;
-        den_deriv += ak * Complex64::new(0.0, -(k as f64)) * exp_term;
-    }
-
-    // Group delay formula: -d(phase)/dw
-    let h = num / den;
-    let h_deriv = (num_deriv * den - num * den_deriv) / (den * den);
-
-    let group_delay = -(h_deriv / h).im;
-    Ok(group_delay)
-}
-
-fn sequential_matched_filter(
-    template: &[f64],
-    signal: &[f64],
-    normalize: bool,
-) -> SignalResult<Vec<f64>> {
-    let template_len = template.len();
-    let signal_len = signal.len();
-    let output_len = signal_len - template_len + 1;
-
-    let mut result = Vec::with_capacity(output_len);
-
-    // Normalize template if requested
-    let template_norm = if normalize {
-        let energy: f64 = template.iter().map(|&x| x * x).sum();
-        energy.sqrt()
-    } else {
-        1.0
-    };
-
-    for i in 0..output_len {
-        let mut correlation = 0.0;
-        for j in 0..template_len {
-            correlation += template[j] * signal[i + j];
-        }
-
-        result.push(correlation / template_norm);
-    }
-
-    Ok(result)
-}
-
-fn compute_matched_filter_chunk(
-    template: &[f64],
-    chunk: &[f64],
-    normalize: bool,
-) -> SignalResult<Vec<f64>> {
-    sequential_matched_filter(template, chunk, normalize)
 }
 
 #[cfg(test)]

@@ -6,10 +6,12 @@
 // initial-condition computation for second-order-section (SOS) filters
 // (sosfilt_zi).
 
+use crate::blocks::convolve_range;
 use crate::error::{SignalError, SignalResult};
 use scirs2_core::ndarray::Array2;
 use scirs2_core::numeric::Complex64;
 use scirs2_core::numeric::{Float, NumCast, Zero};
+use scirs2_core::parallel_ops::num_threads;
 use std::fmt::Debug;
 
 #[allow(unused_imports)]
@@ -65,32 +67,113 @@ where
         })
         .collect::<SignalResult<Vec<_>>>()?;
 
+    zero_phase(b, a, &x_f64, Continuation::Odd, None)
+}
+
+/// Continuation of a signal at both ends before it is filtered forward and backward
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Continuation {
+    /// Reflection in the point at the end, `2 x[0] - x[k]`
+    Odd,
+    /// `x[k]`, without the sample at the end
+    Even,
+    /// `x[k - 1]`, the sample at the end is repeated
+    Symmetric,
+    /// The value at the end
+    Constant,
+    /// Zeros
+    Zero,
+}
+
+/// Filter forward and backward; see [`filtfilt`]
+///
+/// Without feedback, the samples are computed in blocks if `block` is given.
+pub(crate) fn zero_phase(
+    b: &[f64],
+    a: &[f64],
+    x: &[f64],
+    continuation: Continuation,
+    block: Option<usize>,
+) -> SignalResult<Vec<f64>> {
     let taps = a.len().max(b.len());
-    if taps == 1 || x_f64.len() < 2 {
+    if taps == 1 || x.len() < 2 {
         let gain = b.first().copied().unwrap_or(0.0) / a[0];
-        return Ok(x_f64.iter().map(|x| x * gain * gain).collect());
+        return Ok(x.iter().map(|x| x * gain * gain).collect());
     }
 
-    // Extend the signal at both ends with its reflection in the point at the end
-    let extent = (3 * taps).min(x_f64.len() - 1);
-    let (first, last) = (x_f64[0], x_f64[x_f64.len() - 1]);
-    let before = x_f64[1..=extent].iter().rev().map(|x| 2.0 * first - x);
-    let after = x_f64[x_f64.len() - 1 - extent..x_f64.len() - 1]
-        .iter()
-        .rev()
-        .map(|x| 2.0 * last - x);
-    let mut y: Vec<f64> = before.chain(x_f64.iter().copied()).chain(after).collect();
+    // Reflections cannot be longer than the signal
+    let extent = match continuation {
+        Continuation::Odd | Continuation::Even => (3 * taps).min(x.len() - 1),
+        Continuation::Symmetric => (3 * taps).min(x.len()),
+        Continuation::Constant | Continuation::Zero => 3 * taps,
+    };
+    // Sample k = 1, 2, ... beyond the end; `inside(i)` is sample i counted from that end
+    let beyond = |k: usize, inside: &dyn Fn(usize) -> f64| match continuation {
+        Continuation::Odd => 2.0 * inside(0) - inside(k),
+        Continuation::Even => inside(k),
+        Continuation::Symmetric => inside(k - 1),
+        Continuation::Constant => inside(0),
+        Continuation::Zero => 0.0,
+    };
+    let before = (1..=extent).rev().map(|k| beyond(k, &|i| x[i]));
+    let after = (1..=extent).map(|k| beyond(k, &|i| x[x.len() - 1 - i]));
+    let mut y: Vec<f64> = before.chain(x.iter().copied()).chain(after).collect();
 
     // Filter forward and backward, each time from the steady state for the first value
     let (b, a) = normalized(b, a);
     let steady = steady_state(&b, &a)?;
     for _ in 0..2 {
         let start = y[0];
-        y = filter_from(&b, &a, &y, steady.iter().map(|z| z * start).collect());
+        let state = steady.iter().map(|z| z * start).collect();
+        y = filter_blocks(&b, &a, &y, state, block)?;
         y.reverse();
     }
 
-    Ok(y[extent..extent + x_f64.len()].to_vec())
+    Ok(y[extent..extent + x.len()].to_vec())
+}
+
+/// [`filter_from`], in blocks if a block size is given and the filter has no feedback
+fn filter_blocks(
+    b: &[f64],
+    a: &[f64],
+    x: &[f64],
+    state: Vec<f64>,
+    block: Option<usize>,
+) -> SignalResult<Vec<f64>> {
+    if block.is_none() || a[1..].iter().any(|c| *c != 0.0) {
+        return Ok(filter_from(b, a, x, state));
+    }
+    let mut y = convolve_range(x, b, 0..x.len(), block)?;
+    for (y, z) in y.iter_mut().zip(state) {
+        *y += z;
+    }
+    Ok(y)
+}
+
+/// [`lfilter`] with the samples computed in blocks, if the filter has no feedback
+///
+/// Each output of a recursive filter depends on all outputs before it, therefore such a filter runs
+/// over the whole signal once.
+pub(crate) fn lfilter_blocks(
+    b: &[f64],
+    a: &[f64],
+    x: &[f64],
+    block: usize,
+) -> SignalResult<Vec<f64>> {
+    if b.is_empty() || a.is_empty() || a[0] == 0.0 {
+        return Err(SignalError::ValueError(
+            "The filter needs a numerator and a first denominator coefficient that is not zero"
+                .to_string(),
+        ));
+    }
+    let (b, a) = normalized(b, a);
+    let state = vec![0.0; a.len() - 1];
+    filter_blocks(&b, &a, x, state, Some(block))
+}
+
+/// Block size for [`lfilter_blocks`]: the given one, or one block per thread
+pub(crate) fn block_size(n: usize, given: Option<usize>) -> usize {
+    given.unwrap_or_else(|| n.div_ceil(num_threads().max(1)).max(1024))
 }
 
 /// Apply a digital filter to a signal (direct form II transposed)

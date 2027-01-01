@@ -102,20 +102,13 @@ pub fn parallel_filter_advanced(
 ) -> crate::error::SignalResult<Vec<f64>> {
     match filter_type {
         ParallelFilterType::FIR { coeffs } => {
-            let dummy_denom = vec![1.0];
-            let signal_array = scirs2_core::ndarray::Array1::from(signal.to_vec());
-            parallel_filter_overlap_save(coeffs, &dummy_denom, &signal_array, config.chunk_size)
-                .map(|result| result.to_vec())
+            parallel_lfilter(coeffs, &[1.0], signal, config.chunk_size)
         }
 
         ParallelFilterType::IIR {
             numerator,
             denominator,
-        } => {
-            let signal_array = scirs2_core::ndarray::Array1::from(signal.to_vec());
-            parallel_filter_overlap_save(numerator, denominator, &signal_array, config.chunk_size)
-                .map(|result| result.to_vec())
-        }
+        } => parallel_lfilter(numerator, denominator, signal, config.chunk_size),
 
         ParallelFilterType::Adaptive {
             desired,

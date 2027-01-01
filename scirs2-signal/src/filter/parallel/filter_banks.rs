@@ -3,33 +3,11 @@
 //! This module provides parallel implementations of filter banks including
 //! FIR, IIR, wavelet, and polyphase filter banks for efficient multi-band processing.
 
-use super::core::parallel_filter_overlap_save;
+use crate::blocks::{convolution_at, map_blocks};
 use crate::error::{SignalError, SignalResult};
+use crate::filter::application::{block_size, lfilter_blocks};
 use scirs2_core::ndarray::Array1;
-use scirs2_core::parallel_ops::*;
-
-/// Helper for parallel operations (temporary replacement)
-fn par_iter_with_setup<I, IT, S, F, R, RF, E>(
-    items: I,
-    _setup: S,
-    map_fn: F,
-    reduce_fn: RF,
-) -> Result<Vec<R>, E>
-where
-    I: IntoIterator<Item = IT>,
-    IT: Copy,
-    S: Fn(),
-    F: Fn((), IT) -> Result<R, E>,
-    RF: Fn(&mut Vec<R>, Result<R, E>) -> Result<(), E>,
-    E: std::fmt::Debug,
-{
-    let mut results = Vec::new();
-    for item in items {
-        let result = map_fn((), item);
-        reduce_fn(&mut results, result)?;
-    }
-    Ok(results)
-}
+use scirs2_core::parallel_ops::parallel_map_result;
 
 /// Parallel FIR filter bank processing
 ///
@@ -56,23 +34,14 @@ pub fn parallel_fir_filter_bank(
         ));
     }
 
-    let signal_array = Array1::from(signal.to_vec());
-
-    // Process each filter sequentially (simplified version)
-    let mut results = Vec::with_capacity(filter_bank.len());
-    for filter_coeffs in filter_bank.iter() {
-        // Use parallel convolution for each filter
-        let dummy_denominator = vec![1.0]; // FIR filter has denominator [1.0]
-        let filter_result = parallel_filter_overlap_save(
-            filter_coeffs,
-            &dummy_denominator,
-            &signal_array,
-            chunk_size,
-        )?;
-        results.push(filter_result.to_vec());
-    }
-
-    Ok(results)
+    parallel_map_result(filter_bank, |coefficients| {
+        lfilter_blocks(
+            coefficients,
+            &[1.0],
+            signal,
+            block_size(signal.len(), chunk_size),
+        )
+    })
 }
 
 /// Parallel IIR filter bank processing
@@ -108,23 +77,10 @@ pub fn parallel_iir_filter_bank(
         ));
     }
 
-    let signal_array = Array1::from(signal.to_vec());
-
-    // Process each filter in parallel
-    let results: Vec<Vec<f64>> = par_iter_with_setup(
-        numerators.iter().zip(denominators.iter()).enumerate(),
-        || {},
-        |_, (_i, (num_coeffs, den_coeffs))| {
-            parallel_filter_overlap_save(num_coeffs, den_coeffs, &signal_array, chunk_size)
-                .map(|result| result.to_vec())
-        },
-        |results, filter_result| {
-            results.push(filter_result?);
-            Ok(())
-        },
-    )?;
-
-    Ok(results)
+    let filters: Vec<(&Vec<f64>, &Vec<f64>)> = numerators.iter().zip(denominators).collect();
+    parallel_map_result(&filters, |(b, a)| {
+        lfilter_blocks(b, a, signal, block_size(signal.len(), chunk_size))
+    })
 }
 
 /// Parallel wavelet filter bank
@@ -159,42 +115,13 @@ pub fn parallel_wavelet_filter_bank(
     let mut current_signal = signal.to_vec();
 
     for _level in 0..levels {
-        // Apply both filters in parallel
-        let filter_outputs: Vec<Vec<f64>> = par_iter_with_setup(
-            [lowpass, highpass].iter().enumerate(),
-            || {},
-            |_, (_filter_idx, filter_coeffs)| {
-                let signal_array = Array1::from(current_signal.clone());
-                let dummy_denominator = vec![1.0];
-                parallel_filter_overlap_save(
-                    filter_coeffs,
-                    &dummy_denominator,
-                    &signal_array,
-                    chunk_size,
-                )
-                .map(|result| result.to_vec())
-            },
-            |outputs, filter_result| {
-                outputs.push(filter_result?);
-                Ok(())
-            },
-        )?;
-
-        let approximation = &filter_outputs[0];
-        let detail = &filter_outputs[1];
-
-        // Downsample both outputs by 2 (critical sampling)
-        let approx_downsampled: Vec<f64> = approximation
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &val)| if i % 2 == 0 { Some(val) } else { None })
-            .collect();
-
-        let detail_downsampled: Vec<f64> = detail
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &val)| if i % 2 == 0 { Some(val) } else { None })
-            .collect();
+        let block = block_size(current_signal.len(), chunk_size);
+        let mut bands = parallel_map_result(&[lowpass, highpass], |filter| {
+            lfilter_blocks(filter, &[1.0], &current_signal, block)
+                .map(|band| band.into_iter().step_by(2).collect::<Vec<f64>>())
+        })?;
+        let detail_downsampled = bands.pop().unwrap_or_default();
+        let approx_downsampled = bands.pop().unwrap_or_default();
 
         results.push((approx_downsampled.clone(), detail_downsampled));
 
@@ -218,18 +145,19 @@ pub fn parallel_wavelet_filter_bank(
 /// # Arguments
 ///
 /// * `signal` - Input signal
-/// * `polyphase_filters` - Array of polyphase filter coefficients
+/// * `polyphase_filters` - The coefficients of the filter, phase by phase: phase `p` of `P` holds the
+///   coefficients `p`, `p + P`, `p + 2 P`, ...
 /// * `decimation_factor` - Decimation factor
 /// * `chunk_size` - Chunk size for parallel processing
 ///
 /// # Returns
 ///
-/// * Filtered and decimated output
+/// * Every `decimation_factor`-th output of the filter, from the first one on
 pub fn parallel_polyphase_filter(
     signal: &[f64],
     polyphase_filters: &[Vec<f64>],
     decimation_factor: usize,
-    _chunk_size: Option<usize>,
+    chunk_size: Option<usize>,
 ) -> SignalResult<Vec<f64>> {
     if polyphase_filters.is_empty() || decimation_factor == 0 {
         return Err(SignalError::ValueError(
@@ -249,43 +177,19 @@ pub fn parallel_polyphase_filter(
         }
     }
 
-    let output_length = signal.len() / decimation_factor;
-    let output_indices: Vec<usize> = (0..output_length).collect();
-
-    let parallel_results: Vec<f64> = par_iter_with_setup(
-        output_indices.iter(),
-        || {},
-        |_, &out_idx| {
-            let input_idx = out_idx * decimation_factor;
-            if input_idx >= signal.len() {
-                return Ok(0.0);
-            }
-
-            let mut sample_sum = 0.0;
-
-            // Sum contributions from all polyphase filters
-            for (phase, filter_coeffs) in polyphase_filters.iter().enumerate() {
-                let mut filter_sum = 0.0;
-
-                for (tap, &coeff) in filter_coeffs.iter().enumerate() {
-                    let signal_idx = input_idx + phase + tap * n_phases;
-                    if signal_idx < signal.len() {
-                        filter_sum += coeff * signal[signal_idx];
-                    }
-                }
-
-                sample_sum += filter_sum;
-            }
-
-            Ok(sample_sum)
+    // Phase p holds the coefficients p, p + P, p + 2 P, ... of the filter
+    let coefficients: Vec<f64> = (0..filter_length)
+        .flat_map(|tap| polyphase_filters.iter().map(move |phase| phase[tap]))
+        .collect();
+    map_blocks(
+        signal.len().div_ceil(decimation_factor),
+        chunk_size,
+        |part| {
+            Ok(part
+                .map(|i| convolution_at(signal, &coefficients, i * decimation_factor))
+                .collect())
         },
-        |results, sample: Result<f64, SignalError>| {
-            results.push(sample?);
-            Ok(())
-        },
-    )?;
-
-    Ok(parallel_results)
+    )
 }
 
 /// Parallel Savitzky-Golay filtering for smoothing large datasets
