@@ -74,6 +74,10 @@ fn evaluate(name: &str, a: &[f64]) -> Option<Vec<f64>> {
         "k0e" => vec![k0e(a[0])],
         "k1" => vec![k1(a[0])],
         "k1e" => vec![k1e(a[0])],
+        "mathieu_a" => one(mathieu_a(a[0] as usize, a[1])),
+        "mathieu_b" => one(mathieu_b(a[0] as usize, a[1])),
+        "mathieu_cem" => two(mathieu_cem(a[0] as usize, a[1], a[2])),
+        "mathieu_sem" => two(mathieu_sem(a[0] as usize, a[1], a[2])),
         _ => return None,
     })
 }
@@ -138,4 +142,9 @@ fn airy_functions() {
 #[test]
 fn modified_bessel_functions() {
     check(include_str!("data/reference_grid/iv.txt"));
+}
+
+#[test]
+fn mathieu_functions() {
+    check(include_str!("data/reference_grid/mathieu.txt"));
 }
